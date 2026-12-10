@@ -170,7 +170,7 @@ class TestIVFDisk(unittest.TestCase):
             train = [[float(i + d) * 0.1 for d in range(dim)] for i in range(16)]
             server = GrpcServer(
                 db._db,
-                GrpcConfig(port=50219, bind_address="127.0.0.1"),
+                GrpcConfig(port=50219, bind_address="127.0.0.1", allow_unauthenticated=True),
             )
             try:
                 server.start()

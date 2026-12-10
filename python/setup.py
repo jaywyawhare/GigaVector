@@ -55,11 +55,20 @@ def _cmake_generator(env: dict) -> str:
     return ""  # let CMake figure it out
 
 
+def _simd_level(env: dict) -> str:
+    """SIMD baseline for the bundled library: portable unless GV_SIMD says otherwise."""
+    level = env.get("GV_SIMD", "portable").strip() or "portable"
+    if level not in ("portable", "avx2", "native"):
+        raise ValueError(f"GV_SIMD must be portable, avx2 or native, not {level!r}")
+    return level
+
+
 class BuildPyWithMake(build_py):
-    """Run `make lib` in the repository root and copy the .so into the package."""
+    """Build the shared library (or take GV_PREBUILT_LIB) and copy it into the package."""
 
     def run(self):
-        pkg_dir = Path(__file__).resolve().parent / "src" / "gigavector"
+        setup_dir = Path(__file__).resolve().parent
+        pkg_dir = setup_dir / "src" / "gigavector"
         if os.name == "nt":
             lib_filename = "GigaVector.dll"
         elif sys.platform == "darwin":
@@ -68,100 +77,86 @@ class BuildPyWithMake(build_py):
             lib_filename = "libGigaVector.so"
 
         package_lib_path = pkg_dir / lib_filename
+        env = os.environ.copy()
+        simd = _simd_level(env)
+        lib_path = None
+        prebuilt = env.get("GV_PREBUILT_LIB", "").strip()
 
-        # Prefer an already-packaged library to avoid rebuilding inside sdist.
-        if package_lib_path.exists():
-            self.announce(f"Found packaged lib at {package_lib_path}", level=3)
-            lib_path = package_lib_path
+        if prebuilt:
+            lib_path = Path(prebuilt).resolve()
+            if not lib_path.exists():
+                raise FileNotFoundError(f"GV_PREBUILT_LIB={prebuilt} does not exist")
+            self.announce(f"Using GV_PREBUILT_LIB={lib_path}", level=3)
+        elif os.name == "nt":
+            self.announce("Building GigaVector shared library via CMake (Windows)", level=3)
+            repo_root = _find_repo_root()
+            build_dir = setup_dir / "build-cmake-py"
+            build_dir.mkdir(parents=True, exist_ok=True)
+
+            extra_cflags = env.get("HARDENING_FLAGS", "").strip()
+            cmake_c_flags = env.get("CMAKE_C_FLAGS", "").strip()
+            combined_c_flags = " ".join([x for x in [cmake_c_flags, extra_cflags] if x])
+
+            cmake_gen = _cmake_generator(env)
+            is_multi_config = not cmake_gen or cmake_gen.startswith(
+                ("Visual Studio", "Ninja Multi-Config", "Xcode"))
+
+            cmake_args = [
+                "cmake", "-S", str(repo_root), "-B", str(build_dir),
+                "-DBUILD_TESTS=OFF", "-DBUILD_BENCHMARKS=OFF", f"-DGV_SIMD={simd}",
+            ]
+            if cmake_gen:
+                cmake_args += ["-G", cmake_gen]
+            if not is_multi_config:
+                cmake_args += ["-DCMAKE_BUILD_TYPE=Release"]
+            if combined_c_flags:
+                cmake_args.append(f"-DCMAKE_C_FLAGS={combined_c_flags}")
+
+            subprocess.check_call(cmake_args, env=env)
+
+            build_cmd = ["cmake", "--build", str(build_dir), "--target", "GigaVector"]
+            if is_multi_config:
+                build_cmd += ["--config", "Release"]
+            subprocess.check_call(build_cmd, env=env)
+
+            candidates = [
+                build_dir / "Release" / "GigaVector.dll",
+                build_dir / "GigaVector.dll",
+                build_dir / "libGigaVector.dll",
+            ]
+            lib_path = next((p for p in candidates if p.exists()), None)
+            if lib_path is None:
+                raise FileNotFoundError(f"{lib_filename} not found after CMake build in {build_dir}")
         else:
-            lib_path = None
+            repo_root = _find_repo_root()
+            if not (repo_root / "Makefile").exists():
+                raise FileNotFoundError(f"Makefile not found in {repo_root}; cannot build {lib_filename}")
+            build_dir = setup_dir / "build-make-py"
+            self.announce(f"Building GigaVector shared library via make (GV_SIMD={simd})", level=3)
+            make_args = ["make", "-C", str(repo_root), "lib",
+                         f"BUILD_DIR={build_dir}", f"GV_SIMD={simd}"]
+            env.pop("SIMD_FLAGS", None)
+            if env.get("GV_SIMD_FLAGS") is not None:
+                make_args.append(f"SIMD_FLAGS={env['GV_SIMD_FLAGS']}")
+            jobs = os.cpu_count() or 1
+            make_args.insert(1, f"-j{jobs}")
+            subprocess.check_call(make_args, env=env)
+            lib_path = build_dir / "lib" / lib_filename
+            if not lib_path.exists():
+                raise FileNotFoundError(f"{lib_filename} not found after make in {build_dir}")
 
-            if os.name == "nt":
-                self.announce("Building GigaVector shared library via CMake (Windows)", level=3)
-                repo_root = _find_repo_root()
-                build_dir = Path(__file__).resolve().parent / "build-cmake-py"
-                build_dir.mkdir(parents=True, exist_ok=True)
-
-                env = os.environ.copy()
-                hardening = env.get("HARDENING_FLAGS", "")
-                extra_cflags = hardening.strip()
-                cmake_c_flags = env.get("CMAKE_C_FLAGS", "").strip()
-                combined_c_flags = " ".join([x for x in [cmake_c_flags, extra_cflags] if x])
-
-                cmake_gen = _cmake_generator(env)
-                # Multi-config generators (Visual Studio, Ninja Multi-Config) pass
-                # --config at build time; single-config generators (MinGW Makefiles,
-                # Ninja, NMake) require CMAKE_BUILD_TYPE at configure time.
-                _MULTI_CONFIG = {"Visual Studio", "Ninja Multi-Config", "Xcode"}
-                is_multi_config = not cmake_gen or any(
-                    cmake_gen.startswith(mc) for mc in _MULTI_CONFIG if mc
-                ) or cmake_gen == ""
-
-                cmake_args = [
-                    "cmake", "-S", str(repo_root), "-B", str(build_dir),
-                    "-DBUILD_TESTS=OFF", "-DBUILD_BENCHMARKS=OFF",
-                ]
-                if cmake_gen:
-                    cmake_args += ["-G", cmake_gen]
-                if not is_multi_config:
-                    # Single-config generators need CMAKE_BUILD_TYPE at configure time.
-                    cmake_args += ["-DCMAKE_BUILD_TYPE=Release"]
-                if combined_c_flags:
-                    cmake_args.append(f"-DCMAKE_C_FLAGS={combined_c_flags}")
-
-                subprocess.check_call(cmake_args, env=env)
-
-                build_cmd = ["cmake", "--build", str(build_dir)]
-                if is_multi_config:
-                    # Multi-config generators select the config at build time.
-                    build_cmd += ["--config", "Release"]
-                subprocess.check_call(build_cmd, env=env)
-
-                # MSVC puts the DLL in <build>/Release/; MinGW puts it at <build>/ with a lib prefix.
-                candidates = [
-                    build_dir / "Release" / "GigaVector.dll",
-                    build_dir / "GigaVector.dll",
-                    build_dir / "libGigaVector.dll",
-                ]
-                lib_path = next((p for p in candidates if p.exists()), None)
-                if lib_path is None:
-                    hits = glob.glob(str(build_dir / "**" / "*.dll"), recursive=True)
-                    dll_hits = [h for h in hits if "GigaVector" in Path(h).name]
-                    if dll_hits:
-                        lib_path = Path(dll_hits[0])
-                if lib_path is None:
-                    raise FileNotFoundError(f"{lib_filename} not found after CMake build in {build_dir}")
-
-            else:
-                repo_root = _find_repo_root()
-                # POSIX: build via Makefile
-                candidate = repo_root / "build" / "lib" / lib_filename
-                if candidate.exists():
-                    lib_path = candidate
-                    self.announce("Using prebuilt GigaVector shared library", level=3)
-                elif (repo_root / "Makefile").exists():
-                    self.announce("Building GigaVector shared library via make", level=3)
-                    env = os.environ.copy()
-                    subprocess.check_call(["make", "-C", str(repo_root), "lib"], env=env)
-                    candidate = repo_root / "build" / "lib" / lib_filename
-                    if candidate.exists():
-                        lib_path = candidate
-                if lib_path is None:
-                    raise FileNotFoundError(f"{lib_filename} not found and build failed at {repo_root}")
-
-        # Avoid copying onto itself inside sdist build trees.
-        if lib_path.resolve() != package_lib_path.resolve():
-            package_lib_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(lib_path, package_lib_path)
-            self.announce(f"Copied {lib_path} -> {package_lib_path}", level=3)
-        else:
-            self.announce(f"Library already present at {package_lib_path}", level=3)
+        package_lib_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(lib_path, package_lib_path)
+        self.announce(f"Copied {lib_path} -> {package_lib_path}", level=3)
 
         super().run()
 
 
+_PREBUILT_LIBS = ("libGigaVector.so", "libGigaVector.dylib", "GigaVector.dll")
+
+
 class sdist(_sdist):
-    """Bundle C sources into the sdist so Windows can build from source."""
+    """Bundle the C sources and build files so any platform can build from source."""
 
     def run(self):
         repo_root = Path(__file__).resolve().parent.parent
@@ -171,11 +166,22 @@ class sdist(_sdist):
                     shutil.rmtree(_CSRC_DIR)
                 shutil.copytree(repo_root / "src", _CSRC_DIR / "src")
                 shutil.copytree(repo_root / "include", _CSRC_DIR / "include")
+                (_CSRC_DIR / "scripts").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo_root / "scripts" / "gen_exports.py",
+                             _CSRC_DIR / "scripts" / "gen_exports.py")
                 shutil.copy2(repo_root / "CMakeLists.txt", _CSRC_DIR / "CMakeLists.txt")
+                shutil.copy2(repo_root / "Makefile", _CSRC_DIR / "Makefile")
             super().run()
         finally:
             if _CSRC_DIR.exists():
                 shutil.rmtree(_CSRC_DIR)
+
+    def make_release_tree(self, base_dir, files):
+        super().make_release_tree(base_dir, files)
+        for name in _PREBUILT_LIBS:
+            stale = Path(base_dir) / "src" / "gigavector" / name
+            if stale.exists() or stale.is_symlink():
+                stale.unlink()
 
 
 class bdist_wheel(_bdist_wheel):

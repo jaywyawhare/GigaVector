@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import IntEnum
 from types import TracebackType
@@ -254,6 +255,94 @@ def _metadata_to_dict(meta_ptr: CData) -> dict[str, str]:
     return out
 
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
+
+
+def _as_float_buffer(values: Any) -> CData:
+    """Return a C ``float[]`` view of ``values``, without copying when possible."""
+    if _np is not None and not isinstance(values, (list, tuple)):
+        arr = _np.ascontiguousarray(values, dtype=_np.float32)
+        return ffi.from_buffer("float[]", arr)
+    if isinstance(values, memoryview) and values.format == "f" and values.c_contiguous:
+        return ffi.from_buffer("float[]", values)
+    return ffi.new("float[]", list(values))
+
+
+def _metadata_value(value: Any) -> bytes:
+    """Encode a metadata value as the UTF-8 string the C layer stores."""
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, bool):
+        return b"true" if value else b"false"
+    return str(value).encode()
+
+
+_FILTER_FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*\Z")
+_FILTER_OPS = {"$eq": "==", "$ne": "!=", "$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}
+
+
+def _filter_literal(value: Any) -> str:
+    """Render a Python value as a literal of the C filter grammar."""
+    if isinstance(value, bool):
+        return '"true"' if value else '"false"'
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("filter values must be finite numbers")
+        text = repr(value)
+        if "e" in text or "E" in text:
+            text = f"{value:.17f}".rstrip("0").rstrip(".")
+        return text
+    text = value.decode() if isinstance(value, bytes) else str(value)
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _where_to_expr(where: dict) -> str:
+    """Translate a Chroma/Mongo-style ``where`` dict into a filter expression."""
+    clauses = []
+    for key, cond in where.items():
+        if key in ("$and", "$or"):
+            parts = [_where_to_expr(c) for c in cond]
+            if not parts:
+                raise ValueError(f"{key} needs at least one condition")
+            joiner = " AND " if key == "$and" else " OR "
+            clauses.append("(" + joiner.join(parts) + ")")
+            continue
+        if key == "$not":
+            clauses.append("NOT (" + _where_to_expr(cond) + ")")
+            continue
+        if not _FILTER_FIELD.match(key):
+            raise ValueError(f"invalid filter field name {key!r}")
+        if not isinstance(cond, dict):
+            clauses.append(f"{key} == {_filter_literal(cond)}")
+            continue
+        for op, arg in cond.items():
+            if op in _FILTER_OPS:
+                clauses.append(f"{key} {_FILTER_OPS[op]} {_filter_literal(arg)}")
+            elif op in ("$in", "$nin"):
+                items = ", ".join(_filter_literal(v) for v in arg)
+                expr = f"{key} IN [{items}]"
+                clauses.append(expr if op == "$in" else f"NOT ({expr})")
+            elif op == "$exists":
+                clauses.append(f"{key} IS NOT NULL" if arg else f"{key} IS NULL")
+            else:
+                raise ValueError(f"unsupported filter operator {op!r}")
+    if not clauses:
+        raise ValueError("empty filter")
+    return clauses[0] if len(clauses) == 1 else "(" + " AND ".join(clauses) + ")"
+
+
+def _filter_text(filter_expr: Any) -> bytes:
+    """Accept a filter expression string or a ``where`` dict; return encoded text."""
+    if isinstance(filter_expr, dict):
+        return _where_to_expr(filter_expr).encode()
+    return filter_expr.encode()
+
+
 def _copy_vector(vec_ptr: CData) -> Vector:
     """Copy a C GV_Vector into a Python Vector."""
     try:
@@ -266,7 +355,7 @@ def _copy_vector(vec_ptr: CData) -> Vector:
             raise ValueError(f"Invalid vector dimension: {dim}")
         if vec_ptr.data == ffi.NULL:
             return Vector(data=[], metadata={})
-        data = [vec_ptr.data[i] for i in range(dim)]
+        data = ffi.unpack(vec_ptr.data, dim)
         metadata = _metadata_to_dict(vec_ptr.metadata)
         return Vector(data=data, metadata=metadata)
     except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
@@ -455,7 +544,7 @@ class Database:
         
         if db == ffi.NULL:
             raise RuntimeError("gv_db_open failed")
-        return cls(db, dimension)
+        return cls(db, int(lib.gv_database_dimension(db)) or dimension)
 
     @classmethod
     def open_auto(cls, path: str | None, dimension: int,
@@ -499,7 +588,7 @@ class Database:
         db = lib.gv_db_open_mmap(c_path, dimension, int(index))
         if db == ffi.NULL:
             raise RuntimeError("gv_db_open_mmap failed")
-        return cls(db, dimension)
+        return cls(db, int(lib.gv_database_dimension(db)) or dimension)
 
     def close(self) -> None:
         """Close the database and release resources."""
@@ -532,9 +621,6 @@ class Database:
         rc = lib.gv_db_save(self._db, c_path)
         if rc != 0:
             raise RuntimeError("gv_db_save failed")
-        # Truncate WAL to avoid replaying already-saved inserts
-        if self._db.wal != ffi.NULL:
-            lib.gv_wal_truncate(self._db.wal)
 
     def set_exact_search_threshold(self, threshold: int) -> None:
         """
@@ -864,7 +950,7 @@ class Database:
 
     def _add_vector_once(self, vector: Sequence[float], metadata: dict[str, str] | None) -> None:
         self._check_dimension(vector)
-        buf = ffi.new("float[]", list(vector))
+        buf = _as_float_buffer(vector)
         
         if not metadata:
             rc = lib.gv_db_add_vector(self._db, buf, self.dimension)
@@ -875,13 +961,13 @@ class Database:
         metadata_items = list(metadata.items())
         if len(metadata_items) == 1:
             k, v = metadata_items[0]
-            rc = lib.gv_db_add_vector_with_metadata(self._db, buf, self.dimension, k.encode(), v.encode())
+            rc = lib.gv_db_add_vector_with_metadata(self._db, buf, self.dimension, k.encode(), _metadata_value(v))
             if rc != 0:
                 raise RuntimeError("gv_db_add_vector_with_metadata failed")
             return
         
         key_cdatas = [ffi.new("char[]", k.encode()) for k, _ in metadata_items]
-        val_cdatas = [ffi.new("char[]", v.encode()) for _, v in metadata_items]
+        val_cdatas = [ffi.new("char[]", _metadata_value(v)) for _, v in metadata_items]
         keys_c = ffi.new("const char * []", key_cdatas)
         vals_c = ffi.new("const char * []", val_cdatas)
         rc = lib.gv_db_add_vector_with_rich_metadata(
@@ -907,14 +993,78 @@ class Database:
         )
 
     def _add_vectors_once(self, vectors: Iterable[Sequence[float]]) -> None:
-        data = [item for vec in vectors for item in vec]
-        count = len(data) // self.dimension if self.dimension else 0
-        if count * self.dimension != len(data):
-            raise ValueError("all vectors must have the configured dimension")
-        buf = ffi.new("float[]", data)
+        if _np is not None and hasattr(vectors, "shape"):
+            arr = _np.ascontiguousarray(vectors, dtype=_np.float32)
+            if arr.ndim != 2 or arr.shape[1] != self.dimension:
+                raise ValueError("all vectors must have the configured dimension")
+            count = int(arr.shape[0])
+            buf = ffi.from_buffer("float[]", arr)
+        else:
+            data = [item for vec in vectors for item in vec]
+            count = len(data) // self.dimension if self.dimension else 0
+            if count * self.dimension != len(data):
+                raise ValueError("all vectors must have the configured dimension")
+            buf = ffi.new("float[]", data)
         rc = lib.gv_db_add_vectors(self._db, buf, count, self.dimension)
         if rc != 0:
             raise RuntimeError("gv_db_add_vectors failed")
+
+    def add_vectors_batch(
+        self,
+        vectors: Sequence[Sequence[float]],
+        metadata: Sequence[dict[str, str] | None] | None = None,
+    ) -> list[tuple[int | None, int]]:
+        """Insert vectors with per-item metadata, reporting each item's outcome.
+
+        Bad items (wrong dimension, NaN/Inf, limits reached) are skipped and the
+        rest of the batch is still applied, with one WAL fsync for the whole batch.
+
+        Args:
+            vectors: Vectors to insert.
+            metadata: Optional per-vector metadata dicts, parallel to ``vectors``.
+
+        Returns:
+            One ``(index, status)`` per vector: ``index`` is the assigned slot, or
+            None when ``status`` is non-zero (-1 invalid, -2 non-finite,
+            -3 resource limit, -4 insert or WAL failure).
+
+        Raises:
+            ValueError: If ``metadata`` is not parallel to ``vectors``.
+            RuntimeError: On a fatal error (e.g. the batch WAL fsync failed).
+        """
+        vectors = list(vectors)
+        n = len(vectors)
+        if metadata is not None and len(metadata) != n:
+            raise ValueError("metadata must have one entry per vector")
+        if n == 0:
+            return []
+        items = ffi.new("GV_BatchItem[]", n)
+        keep: list[Any] = []
+        for i, vec in enumerate(vectors):
+            buf = _as_float_buffer(vec)
+            keep.append(buf)
+            items[i].data = buf
+            items[i].dimension = len(buf)
+            meta = metadata[i] if metadata is not None else None
+            if meta:
+                pairs = list(meta.items())
+                key_cdatas = [ffi.new("char[]", str(k).encode()) for k, _ in pairs]
+                val_cdatas = [ffi.new("char[]", _metadata_value(v)) for _, v in pairs]
+                keys_c = ffi.new("const char * []", key_cdatas)
+                vals_c = ffi.new("const char * []", val_cdatas)
+                keep.extend((key_cdatas, val_cdatas, keys_c, vals_c))
+                items[i].keys = keys_c
+                items[i].values = vals_c
+                items[i].n_meta = len(pairs)
+        out_indices = ffi.new("size_t[]", n)
+        out_status = ffi.new("int[]", n)
+        rc = lib.gv_db_add_vectors_ex(self._db, items, n, out_indices, out_status)
+        if rc < 0:
+            raise RuntimeError("gv_db_add_vectors_ex failed")
+        return [
+            (int(out_indices[i]) if out_status[i] == 0 else None, int(out_status[i]))
+            for i in range(n)
+        ]
 
     def delete_vector(self, vector_index: int) -> None:
         """Delete a vector from the database by its index (insertion order).
@@ -941,7 +1091,7 @@ class Database:
             RuntimeError: If update fails.
         """
         self._check_dimension(new_data)
-        buf = ffi.new("float[]", list(new_data))
+        buf = _as_float_buffer(new_data)
         rc = lib.gv_db_update_vector(self._db, vector_index, buf, self.dimension)
         if rc != 0:
             raise RuntimeError(f"gv_db_update_vector failed for index {vector_index}")
@@ -961,7 +1111,7 @@ class Database:
         
         metadata_items = list(metadata.items())
         key_cdatas = [ffi.new("char[]", k.encode()) for k, _ in metadata_items]
-        val_cdatas = [ffi.new("char[]", v.encode()) for _, v in metadata_items]
+        val_cdatas = [ffi.new("char[]", _metadata_value(v)) for _, v in metadata_items]
         keys_c = ffi.new("const char * []", key_cdatas)
         vals_c = ffi.new("const char * []", val_cdatas)
         rc = lib.gv_db_update_vector_metadata(
@@ -973,11 +1123,11 @@ class Database:
     def search(self, query: Sequence[float], k: int, distance: DistanceType = DistanceType.EUCLIDEAN,
                filter_metadata: tuple[str, str] | None = None) -> list[SearchHit]:
         self._check_dimension(query)
-        qbuf = ffi.new("float[]", list(query))
+        qbuf = _as_float_buffer(query)
         results = ffi.new("GV_SearchResult[]", k)
         if filter_metadata:
             key, value = filter_metadata
-            n = lib.gv_db_search_filtered(self._db, qbuf, k, results, int(distance), key.encode(), value.encode())
+            n = lib.gv_db_search_filtered(self._db, qbuf, k, results, int(distance), key.encode(), _metadata_value(value))
         else:
             n = lib.gv_db_search(self._db, qbuf, k, results, int(distance))
         if n < 0:
@@ -1016,7 +1166,7 @@ class Database:
         Raises:
             RuntimeError: If a test is already running or start fails.
         """
-        type_b = int(index_b) if index_b is not None else int(self._db.index_type)
+        type_b = int(index_b) if index_b is not None else int(lib.gv_database_index_type(self._db))
         rc = lib.gv_db_ab_test_start(self._db, name.encode(), type_b, float(split))
         if rc != 0:
             raise RuntimeError("gv_db_ab_test_start failed (already running?)")
@@ -1105,7 +1255,7 @@ class Database:
         self._check_dimension(query)
         qbuf = ffi.new("float[]", list(query))
         results = ffi.new("GV_SearchResult[]", k)
-        n = lib.gv_db_search_with_filter_expr(self._db, qbuf, k, results, int(distance), filter_expr.encode())
+        n = lib.gv_db_search_with_filter_expr(self._db, qbuf, k, results, int(distance), _filter_text(filter_expr))
         if n < 0:
             raise RuntimeError("gv_db_search_with_filter_expr failed")
         out: list[SearchHit] = []
@@ -1260,8 +1410,17 @@ class Database:
 
     @property
     def count(self) -> int:
-        """Get the number of vectors in the database."""
+        """Number of storage slots, including deleted vectors (valid indexes are below this)."""
         return int(lib.gv_database_count(self._db))
+
+    @property
+    def live_count(self) -> int:
+        """Number of vectors that have not been deleted."""
+        return int(lib.gv_database_live_count(self._db))
+
+    def is_deleted(self, index: int) -> bool:
+        """True if slot @p index held a vector that has since been deleted."""
+        return lib.gv_database_is_deleted(self._db, index) == 1
 
     def get_dimension(self) -> int:
         """Get the dimension of vectors in the database."""
@@ -1291,11 +1450,11 @@ class Database:
             metadata: Optional metadata dictionary.
         """
         self._check_dimension(vector)
-        buf = ffi.new("float[]", list(vector))
+        buf = _as_float_buffer(vector)
         if metadata:
             items = list(metadata.items())
             key_cdatas = [ffi.new("char[]", k.encode()) for k, _ in items]
-            val_cdatas = [ffi.new("char[]", v.encode()) for _, v in items]
+            val_cdatas = [ffi.new("char[]", _metadata_value(v)) for _, v in items]
             keys_c = ffi.new("const char * []", key_cdatas)
             vals_c = ffi.new("const char * []", val_cdatas)
             rc = lib.gv_db_upsert_with_metadata(
@@ -4469,6 +4628,7 @@ class FusionType(IntEnum):
     LINEAR = 0
     RRF = 1
     WEIGHTED_RRF = 2
+    DBSF = 3
 
 
 @dataclass(frozen=True)
@@ -5531,6 +5691,42 @@ class Cache:
     def __del__(self) -> None:
         self.close()
 
+    def generation(self) -> int:
+        """Generation to pass to store(); capture it before running the search."""
+        return int(lib.gv_cache_generation(self._cache))
+
+    def lookup(self, query: Sequence[float], k: int,
+               distance: DistanceType = DistanceType.EUCLIDEAN
+               ) -> Optional[tuple[list[int], list[float]]]:
+        """Return the cached (indices, distances) for this query, or None on a miss."""
+        qbuf = _as_float_buffer(query)
+        result = ffi.new("GV_CachedResult *")
+        rc = lib.gv_cache_lookup(self._cache, qbuf, len(qbuf), k, int(distance), result)
+        if rc < 0:
+            raise RuntimeError("cache lookup failed")
+        if rc == 0:
+            return None
+        try:
+            return ([int(result.indices[i]) for i in range(result.count)],
+                    [float(result.distances[i]) for i in range(result.count)])
+        finally:
+            lib.gv_cache_free_result(result)
+
+    def store(self, query: Sequence[float], k: int, indices: Sequence[int],
+              distances: Sequence[float], generation: int,
+              distance: DistanceType = DistanceType.EUCLIDEAN) -> bool:
+        """Cache a result computed at `generation`; returns False if it went stale meanwhile."""
+        if len(indices) != len(distances):
+            raise ValueError("indices and distances must have the same length")
+        qbuf = _as_float_buffer(query)
+        ibuf = ffi.new("size_t[]", list(indices) or [0])
+        dbuf = ffi.new("float[]", list(distances) or [0.0])
+        rc = lib.gv_cache_store(self._cache, generation, qbuf, len(qbuf), k, int(distance),
+                                ibuf, dbuf, len(indices))
+        if rc < 0:
+            raise RuntimeError("cache store failed")
+        return rc == 0
+
     def notify_mutation(self) -> None:
         lib.gv_cache_notify_mutation(self._cache)
 
@@ -5845,7 +6041,7 @@ class NamedVectorStore:
 
 
 def delete_by_filter(db: 'Database', filter_expr: str) -> int:
-    result = lib.gv_db_delete_by_filter(db._db, filter_expr.encode())
+    result = lib.gv_db_delete_by_filter(db._db, _filter_text(filter_expr))
     if result < 0:
         raise RuntimeError("Delete by filter failed")
     return result
@@ -5857,7 +6053,7 @@ def update_metadata_by_filter(db: 'Database', filter_expr: str,
     c_vals = [ffi.new("char[]", v.encode()) for v in values]
     c_keys_arr = ffi.new("char *[]", c_keys)
     c_vals_arr = ffi.new("char *[]", c_vals)
-    result = lib.gv_db_update_metadata_by_filter(db._db, filter_expr.encode(),
+    result = lib.gv_db_update_metadata_by_filter(db._db, _filter_text(filter_expr),
                                                   c_keys_arr, c_vals_arr, len(keys))
     if result < 0:
         raise RuntimeError("Update metadata by filter failed")
@@ -5865,7 +6061,7 @@ def update_metadata_by_filter(db: 'Database', filter_expr: str,
 
 
 def count_by_filter(db: 'Database', filter_expr: str) -> int:
-    result = lib.gv_db_count_by_filter(db._db, filter_expr.encode())
+    result = lib.gv_db_count_by_filter(db._db, _filter_text(filter_expr))
     if result < 0:
         raise RuntimeError("Count by filter failed")
     return result
@@ -5879,6 +6075,12 @@ class GrpcConfig:
     max_message_bytes: int = 16 * 1024 * 1024
     thread_pool_size: int = 4
     enable_compression: bool = False
+    auth_token: Optional[str] = None
+    allow_unauthenticated: bool = False
+    max_requests_per_second: float = 0.0
+    request_timeout_ms: int = 0
+    tls_cert_file: Optional[str] = None
+    tls_key_file: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -5976,6 +6178,7 @@ class GrpcServer:
         c_cfg = ffi.new("GV_GrpcConfig *")
         lib.gv_grpc_config_init(c_cfg)
         self._bind_address = None
+        self._keepalive = []
         if config:
             c_cfg.port = config.port
             c_cfg.max_connections = config.max_connections
@@ -5984,6 +6187,17 @@ class GrpcServer:
             c_cfg.enable_compression = 1 if config.enable_compression else 0
             self._bind_address = ffi.new("char[]", config.bind_address.encode())
             c_cfg.bind_address = self._bind_address
+            c_cfg.allow_unauthenticated = 1 if config.allow_unauthenticated else 0
+            if config.max_requests_per_second:
+                c_cfg.max_requests_per_second = config.max_requests_per_second
+            if config.request_timeout_ms:
+                c_cfg.request_timeout_ms = config.request_timeout_ms
+            for field in ("auth_token", "tls_cert_file", "tls_key_file"):
+                value = getattr(config, field)
+                if value is not None:
+                    buf = ffi.new("char[]", value.encode())
+                    self._keepalive.append(buf)
+                    setattr(c_cfg, field, buf)
         self._server = lib.gv_grpc_create(db_ptr, c_cfg)
         if self._server == ffi.NULL:
             raise RuntimeError("Failed to create gRPC server")
@@ -8520,6 +8734,14 @@ class GraphDB:
         n = lib.gv_graph_get_neighbors(self._g, node_id, out, max_count)
         if n < 0:
             raise RuntimeError("Failed to get neighbors")
+        return [out[i] for i in range(n)]
+
+    def all_node_ids(self, max_count: int = 4096) -> List[int]:
+        """IDs of every node in the graph, up to @p max_count."""
+        out = ffi.new("uint64_t[]", max_count)
+        n = lib.gv_graph_get_all_node_ids(self._g, out, max_count)
+        if n < 0:
+            raise RuntimeError("Failed to list nodes")
         return [out[i] for i in range(n)]
 
     def bfs(self, start: int, max_depth: int = 10, max_count: int = 4096) -> List[int]:
