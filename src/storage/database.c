@@ -1075,6 +1075,32 @@ static int db_create_fresh_index(GV_Database *db, const char *filepath, const Db
     return db->hnsw_index != NULL ? 0 : -1;
 }
 
+/** @brief Finish opening @p db at a path with no snapshot yet: fresh index, then WAL replay. */
+static GV_Database *db_open_without_snapshot(GV_Database *db, const char *filepath, const DbIndexConfig *cfg) {
+    if (db_create_fresh_index(db, filepath, cfg) != 0) {
+        db_free_open_failure(db);
+        return NULL;
+    }
+    if (db->wal_path != NULL) {
+        db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
+        if (db->wal == NULL) {
+            GV_LOG_ERROR("db_open: wal_open failed for '%s' (errno=%d)",
+                         db->wal_path, errno);
+            db_free_open_failure(db);
+            return NULL;
+        }
+        if (db_replay_wal(db) != 0) {
+            GV_LOG_ERROR("db_open: WAL replay failed for new db from '%s'", filepath);
+            wal_close(db->wal);
+            db->wal = NULL;
+            db_free_open_failure(db);
+            return NULL;
+        }
+        db_recover_id_map(db);
+    }
+    return db;
+}
+
 static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_IndexType index_type,
                                  const DbIndexConfig *cfg);
 
@@ -1225,30 +1251,7 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
 
     FILE *in = fopen(filepath, "rb");
     if (in == NULL) {
-        if (errno == ENOENT) {
-            if (db_create_fresh_index(db, filepath, cfg) != 0) {
-                db_free_open_failure(db);
-                return NULL;
-            }
-            if (db->wal_path != NULL) {
-                db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
-                if (db->wal == NULL) {
-                    GV_LOG_ERROR("db_open: wal_open failed for '%s' (errno=%d)",
-                                 db->wal_path, errno);
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-                if (db_replay_wal(db) != 0) {
-                    GV_LOG_ERROR("db_open: WAL replay failed for new db from '%s'", filepath);
-                    wal_close(db->wal);
-                    db->wal = NULL;
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-                db_recover_id_map(db);
-            }
-            return db;
-        }
+        if (errno == ENOENT) return db_open_without_snapshot(db, filepath, cfg);
         /* fopen failed with errno != ENOENT. db->hnsw_index is NULL here; route
          * through the helper so soa_storage (created above for some index
          * types) is not leaked. */
@@ -1256,6 +1259,11 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
         db_free_open_failure(db);
         return NULL;
     }
+    if (fseek(in, 0, SEEK_END) == 0 && ftell(in) == 0) {
+        fclose(in);
+        return db_open_without_snapshot(db, filepath, cfg);
+    }
+    rewind(in);
 
     uint32_t file_dim = 0;
     uint64_t file_count = 0;
