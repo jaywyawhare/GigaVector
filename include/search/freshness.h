@@ -26,6 +26,7 @@ typedef struct {
     double freshness_weight;  /**< Weight for the freshness score (e.g. 0.3). */
     double half_life_sec;     /**< Half-life of decay in seconds (default 86400 = 1 day). */
     GV_RankOp decay_type;     /**< Decay function: GV_RANK_DECAY_EXP, _GAUSS, or _LINEAR. */
+    int distance_type;        /**< GV_DistanceType for retrieval and similarity. */
 } GV_FreshnessParams;
 
 /**

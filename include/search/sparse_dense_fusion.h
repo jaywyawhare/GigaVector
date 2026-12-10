@@ -29,6 +29,8 @@ typedef struct {
     float sparse_weight;             /**< Weight for sparse results (default 0.5). */
     float dense_weight;              /**< Weight for dense results (default 0.5). */
     int   rrf_k;                     /**< RRF constant k (default 60). */
+    int   inputs_are_distances;      /**< Non-zero when inputs are lower-is-better distances. */
+    GV_DistanceType dense_metric;    /**< Metric of the dense distances (default EUCLIDEAN). */
 } GV_SparseDenseFusionConfig;
 
 /**
@@ -43,9 +45,6 @@ void sparse_dense_fusion_config_init(GV_SparseDenseFusionConfig *config);
 /**
  * @brief Fuse sparse and dense search results into a unified ranking.
  *
- * Results from each source must be sorted by score descending.
- * Duplicate vector_ids are deduplicated; the entry with the higher
- * individual source score is kept (and receives the fused score).
  *
  * @param sparse_results  Sparse search results (sorted by score desc).
  * @param sparse_count    Number of sparse results.
@@ -62,21 +61,17 @@ int sparse_dense_fuse(const GV_SearchResult *sparse_results, size_t sparse_count
                       const GV_SparseDenseFusionConfig *config);
 
 /**
- * @brief Convenience: run both sparse and dense search, then fuse.
+ * @brief Convenience: run a learned-sparse and a dense search, then fuse.
  *
- * This is the "one-call" hybrid search for learned sparse + dense.
- * Requires external index handles typed as void* to avoid coupling to
- * specific index implementations.
- *
- * @param sparse_index    Learned sparse index handle.
- * @param dense_index     Dense vector index handle (HNSW, etc.).
- * @param sparse_terms    Term strings for the sparse query.
- * @param sparse_weights  Learned weights for each term.
+ * @param sparse_index    GV_LearnedSparseIndex handle (may be NULL to skip the sparse leg).
+ * @param dense_index     GV_Database handle (may be NULL to skip the dense leg).
+ * @param sparse_terms    Vocabulary token ids as decimal strings.
+ * @param sparse_weights  Learned weight of each term.
  * @param sparse_term_count Number of terms.
  * @param dense_query     Dense query vector.
- * @param dimension       Dense query vector dimension.
+ * @param dimension       Dense query dimension (must match the database).
  * @param k               Number of final results desired.
- * @param fused           Output fused results (pre-allocated with >= k elements).
+ * @param fused           Output (>= k elements); distance is the negated fused score.
  * @param config          Fusion configuration (NULL for defaults).
  * @return Number of results written, or -1 on error.
  */

@@ -8,11 +8,14 @@
  */
 
 #include "search/ranking.h"
+#include "core/heap.h"
 #include "core/memory.h"
 #include "core/arena.h"
 #include "core/scope.h"
 #include "storage/database.h"
+#include "storage/db_index_ops.h"
 #include "core/utils.h"
+#include "core/numfmt.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -39,11 +42,13 @@ struct GV_RankExpr {
 /** Sentinel op value used for leaf nodes that hold a numeric constant. */
 #define GV_RANK_OP_CONST   ((GV_RankOp)101)
 
-/** Sentinel for binary subtraction (parsed as ADD with negated right). */
+/** Sentinel for binary subtraction. */
 #define GV_RANK_OP_SUB     ((GV_RankOp)102)
 
-/** Sentinel for binary division (parsed as MUL with reciprocal right). */
+/** Sentinel for binary division. */
 #define GV_RANK_OP_DIV     ((GV_RankOp)103)
+
+#define GV_RANK_OP_SCORE   ((GV_RankOp)104)
 
 static GV_RankNode *node_alloc(GV_Arena *arena) {
     return (GV_RankNode *)gv_arena_calloc(arena, 1, sizeof(GV_RankNode));
@@ -60,6 +65,10 @@ static GV_RankNode *node_const(GV_Arena *arena, double value) {
 static GV_RankNode *node_signal(GV_Arena *arena, const char *name) {
     GV_RankNode *n = node_alloc(arena);
     if (!n) return NULL;
+    if (strcmp(name, "_score") == 0) {
+        n->op = GV_RANK_OP_SCORE;
+        return n;
+    }
     n->op = GV_RANK_OP_SIGNAL;
     n->operand.signal_name = gv_arena_strdup(arena, name);
     if (!n->operand.signal_name) {
@@ -110,8 +119,11 @@ typedef struct {
     size_t      pos;
     Token       cur;
     int         has_error;
+    int         depth;
     GV_Arena   *arena;
 } Parser;
+
+#define GV_RANK_MAX_DEPTH 64
 
 static void skip_ws(Parser *p) {
     while (p->src[p->pos] && isspace((unsigned char)p->src[p->pos])) {
@@ -143,7 +155,7 @@ static void next_token(Parser *p) {
     /* Numeric literal. */
     if (isdigit((unsigned char)c) || c == '.') {
         char *end = NULL;
-        double val = strtod(p->src + p->pos, &end);
+        double val = gv_strtod_c(p->src + p->pos, &end);
         if (end == p->src + p->pos) {
             p->cur.type = TOK_ERROR;
             p->has_error = 1;
@@ -357,8 +369,21 @@ static GV_RankNode *parse_func(Parser *p, const char *name) {
  *
  * factor := NUMBER | IDENT | func '(' args ')' | '(' expr ')' | '-' factor
  */
+static GV_RankNode *parse_factor_inner(Parser *p);
+
+/** @brief parse_factor_inner bounded to GV_RANK_MAX_DEPTH levels of nesting. */
 static GV_RankNode *parse_factor(Parser *p) {
     if (p->has_error) return NULL;
+    if (++p->depth > GV_RANK_MAX_DEPTH) {
+        p->has_error = 1;
+        return NULL;
+    }
+    GV_RankNode *n = parse_factor_inner(p);
+    p->depth--;
+    return n;
+}
+
+static GV_RankNode *parse_factor_inner(Parser *p) {
 
     /* Unary minus. */
     if (p->cur.type == TOK_MINUS) {
@@ -420,15 +445,7 @@ static GV_RankNode *parse_term(Parser *p) {
         if (!right || p->has_error) {  return NULL;
         }
 
-        if (op_tok == TOK_STAR) {
-            left = node_binary(p->arena, GV_RANK_MUL, left, right);
-        } else {
-            /* Division: represent as MUL(left, POW(right, -1)). */
-            GV_RankNode *neg_one = node_const(p->arena, -1.0);
-            GV_RankNode *recip = node_binary(p->arena, GV_RANK_POW, right, neg_one);
-            if (!recip) { return NULL; }
-            left = node_binary(p->arena, GV_RANK_MUL, left, recip);
-        }
+        left = node_binary(p->arena, op_tok == TOK_STAR ? GV_RANK_MUL : GV_RANK_OP_DIV, left, right);
         if (!left) return NULL;
     }
 
@@ -450,14 +467,7 @@ static GV_RankNode *parse_expr(Parser *p) {
         if (!right || p->has_error) {  return NULL;
         }
 
-        if (op_tok == TOK_PLUS) {
-            left = node_binary(p->arena, GV_RANK_ADD, left, right);
-        } else {
-            /* Subtraction: ADD(left, NEG(right)). */
-            GV_RankNode *neg = node_unary(p->arena, GV_RANK_NEG, right);
-            if (!neg) { return NULL; }
-            left = node_binary(p->arena, GV_RANK_ADD, left, neg);
-        }
+        left = node_binary(p->arena, op_tok == TOK_PLUS ? GV_RANK_ADD : GV_RANK_OP_SUB, left, right);
         if (!left) return NULL;
     }
 
@@ -552,18 +562,8 @@ void rank_expr_destroy(GV_RankExpr *expr) {
     gv_free(expr);
 }
 
-/**
- * @brief Look up a signal value by name from the signal array.
- *
- * @return The signal value, or 0.0 if not found.
- */
-static double lookup_signal(const char *name, float vector_score,
-                            const GV_RankSignal *signals, size_t signal_count) {
-    /* Built-in: _score */
-    if (strcmp(name, "_score") == 0) {
-        return (double)vector_score;
-    }
-
+/** Value of the named signal in @p signals, or 0.0 if absent. */
+static double lookup_signal(const char *name, const GV_RankSignal *signals, size_t signal_count) {
     if (signals) {
         for (size_t i = 0; i < signal_count; i++) {
             if (signals[i].name && strcmp(signals[i].name, name) == 0) {
@@ -571,7 +571,6 @@ static double lookup_signal(const char *name, float vector_score,
             }
         }
     }
-
     return 0.0;
 }
 
@@ -610,19 +609,31 @@ static double eval_node(const GV_RankNode *n, float vector_score,
     case GV_RANK_OP_CONST:
         return n->operand.constant;
 
+    case GV_RANK_OP_SCORE:
+        return (double)vector_score;
+
     case GV_RANK_OP_SIGNAL:
-        return lookup_signal(n->operand.signal_name, vector_score,
-                             signals, signal_count);
+        return lookup_signal(n->operand.signal_name, signals, signal_count);
 
     case GV_RANK_ADD: {
         double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
         double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
         return l + r;
     }
+    case GV_RANK_OP_SUB: {
+        double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
+        double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
+        return l - r;
+    }
     case GV_RANK_MUL: {
         double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
         double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
         return l * r;
+    }
+    case GV_RANK_OP_DIV: {
+        double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
+        double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
+        return l / r;
     }
     case GV_RANK_MAX: {
         double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
@@ -706,12 +717,13 @@ typedef struct {
     double final_score;
 } RankCandidate;
 
+/** Order candidates by final score descending, then by search rank. */
 static int compare_ranked_desc(const void *a, const void *b) {
     const RankCandidate *ca = (const RankCandidate *)a;
     const RankCandidate *cb = (const RankCandidate *)b;
     if (cb->final_score > ca->final_score) return 1;
     if (cb->final_score < ca->final_score) return -1;
-    return 0;
+    return (ca->index > cb->index) - (ca->index < cb->index);
 }
 
 int rank_search(const void *db, const float *query, size_t dimension,
@@ -737,8 +749,8 @@ int rank_search(const void *db, const float *query, size_t dimension,
     if (!search_results) return -1;
 
     /* Step 1: Oversample with db_search. */
-    int found = db_search(database, query, fetch_k, search_results,
-                             (GV_DistanceType)distance_type);
+    int found = db_search_scored(database, query, fetch_k, search_results,
+                                 (GV_DistanceType)distance_type);
     if (found < 0) {
         gv_tls_free_or_heap(search_results, search_on_heap);
         return -1;
@@ -757,23 +769,19 @@ int rank_search(const void *db, const float *query, size_t dimension,
         return -1;
     }
 
+    size_t db_count = db_count_locked(database);
     for (int i = 0; i < found; i++) {
-        /*
-         * Convert distance to a similarity score for the expression.
-         * GigaVector stores distances where lower = more similar, so we
-         * convert: similarity = 1 / (1 + distance).
-         */
-        float dist = search_results[i].distance;
-        float similarity = 1.0f / (1.0f + dist);
+        float similarity = gv_distance_to_similarity(search_results[i].distance,
+                                                     (GV_DistanceType)distance_type);
 
-        candidates[i].index = (size_t)i;
+        size_t id = search_results[i].id;
+        candidates[i].index = id;
         candidates[i].vector_score = similarity;
 
-        /* Locate per-vector signals for this candidate. */
         const GV_RankSignal *signals = NULL;
         size_t sig_count = 0;
-        if (per_vector_signals && signal_stride > 0) {
-            signals = per_vector_signals + (size_t)i * signal_stride;
+        if (per_vector_signals && signal_stride > 0 && id < db_count) {
+            signals = per_vector_signals + id * signal_stride;
             sig_count = signal_stride;
         }
 
@@ -781,14 +789,10 @@ int rank_search(const void *db, const float *query, size_t dimension,
                                                        signals, sig_count);
     }
 
-    if (found > 0) gv_search_results_free(search_results, (size_t)found);
     gv_tls_free_or_heap(search_results, search_on_heap);
 
-    /* Step 3: Sort by final_score descending. */
-    qsort(candidates, (size_t)found, sizeof(RankCandidate), compare_ranked_desc);
-
-    /* Step 4: Copy top-k into output. */
-    size_t result_count = (size_t)found < k ? (size_t)found : k;
+    size_t result_count = gv_topk_select(candidates, (size_t)found, sizeof(RankCandidate), k,
+                                         compare_ranked_desc);
     for (size_t i = 0; i < result_count; i++) {
         results[i].index        = candidates[i].index;
         results[i].final_score  = (float)candidates[i].final_score;

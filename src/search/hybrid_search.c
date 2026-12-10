@@ -5,11 +5,16 @@
 
 #include "search/hybrid_search.h"
 #include "core/scope.h"
+#include "core/heap.h"
+#include "core/id_map.h"
 #include "core/memory.h"
 #include "storage/database.h"
+#include "storage/db_index_ops.h"
+#include "search/fusion.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <float.h>
 #include <pthread.h>
 #ifndef _WIN32
@@ -82,52 +87,24 @@ double hybrid_linear_fusion(double vector_score, double text_score,
 
 double hybrid_rrf_fusion(size_t vector_rank, size_t text_rank, double k) {
     double score = 0.0;
-    if (vector_rank > 0) {
-        score += 1.0 / (k + (double)vector_rank);
-    }
-    if (text_rank > 0) {
-        score += 1.0 / (k + (double)text_rank);
-    }
+    if (vector_rank > 0) score += gv_fuse_rrf_term((double)vector_rank, k, 1.0);
+    if (text_rank > 0) score += gv_fuse_rrf_term((double)text_rank, k, 1.0);
     return score;
 }
 
 double hybrid_normalize_score(double score, double min_score, double max_score) {
-    if (max_score <= min_score) return 0.5;
-    return (score - min_score) / (max_score - min_score);
+    return gv_fuse_minmax(score, min_score, max_score);
 }
 
-typedef struct {
-    size_t id;
-    double vector_score;
-    double text_score;
-    size_t vector_rank;
-    size_t text_rank;
-    double combined_score;
-} CandidateEntry;
-
-static int compare_candidates(const void *a, const void *b) {
-    const CandidateEntry *ca = (const CandidateEntry *)a;
-    const CandidateEntry *cb = (const CandidateEntry *)b;
-    if (cb->combined_score > ca->combined_score) return 1;
-    if (cb->combined_score < ca->combined_score) return -1;
-    return 0;
-}
-
-static CandidateEntry *find_or_add_candidate(CandidateEntry *candidates, size_t *count,
-                                              size_t capacity, size_t id) {
-    for (size_t i = 0; i < *count; i++) {
-        if (candidates[i].id == id) {
-            return &candidates[i];
-        }
+/** @brief Map the public fusion selector onto the shared fusion module. */
+static GV_FuseMethod hybrid_fuse_method(GV_FusionType t) {
+    switch (t) {
+    case GV_FUSION_RRF:          return GV_FUSE_RRF;
+    case GV_FUSION_WEIGHTED_RRF: return GV_FUSE_WEIGHTED_RRF;
+    case GV_FUSION_DBSF:         return GV_FUSE_DBSF;
+    case GV_FUSION_LINEAR:
+    default:                     return GV_FUSE_LINEAR;
     }
-
-    if (*count >= capacity) return NULL;
-
-    CandidateEntry *entry = &candidates[*count];
-    memset(entry, 0, sizeof(*entry));
-    entry->id = id;
-    (*count)++;
-    return entry;
 }
 
 int hybrid_search(GV_HybridSearcher *searcher, const float *query_vector,
@@ -146,160 +123,93 @@ int hybrid_search_with_stats(GV_HybridSearcher *searcher, const float *query_vec
     double vector_time = 0.0, text_time = 0.0;
 
     pthread_mutex_lock(&searcher->mutex);
+    GV_HybridConfig config = searcher->config;
+    pthread_mutex_unlock(&searcher->mutex);
+    const GV_HybridConfig *cfg = &config;
 
-    GV_HybridConfig *cfg = &searcher->config;
-
-    /* Determine prefetch size */
     size_t prefetch_k = cfg->prefetch_k > 0 ? cfg->prefetch_k : k * 3;
     if (prefetch_k < k) prefetch_k = k;
 
-    /* Allocate candidates (max 2 * prefetch_k) */
-    size_t max_candidates = prefetch_k * 2;
-    /* Heap-allocate: db_search()/bm25_search reset the TLS scratch arena, which
-     * would clobber this accumulator (it must survive across both searches). */
-    int candidates_on_heap = 1;
-    CandidateEntry *candidates = (CandidateEntry *)gv_calloc(
-        max_candidates, sizeof(CandidateEntry));
-    if (!candidates) {
-        pthread_mutex_unlock(&searcher->mutex);
+    GV_FuseItem *vec_items = (GV_FuseItem *)gv_calloc(prefetch_k, sizeof(GV_FuseItem));
+    GV_FuseItem *txt_items = (GV_FuseItem *)gv_calloc(prefetch_k, sizeof(GV_FuseItem));
+    GV_FusedHit *fused = (GV_FusedHit *)gv_calloc(k, sizeof(GV_FusedHit));
+    if (!vec_items || !txt_items || !fused) {
+        gv_free(vec_items);
+        gv_free(txt_items);
+        gv_free(fused);
         return -1;
     }
-    size_t candidate_count = 0;
+    size_t vec_n = 0, txt_n = 0;
 
-    /* Vector search */
-    double vec_min = DBL_MAX, vec_max = -DBL_MAX;
     if (query_vector) {
         double vec_start = get_time_ms();
-
-        /* Heap-allocate: db_search() resets the TLS scratch arena on entry. */
-        int vec_on_heap = 1;
-        GV_SearchResult *vec_results = (GV_SearchResult *)gv_calloc(
-            prefetch_k, sizeof(GV_SearchResult));
+        GV_SearchResult *vec_results = (GV_SearchResult *)gv_calloc(prefetch_k, sizeof(GV_SearchResult));
         if (vec_results) {
-            /* Fusion ranks by id + distance only and never reads the result
-             * vector, so use the scored path that skips the per-hit vector +
-             * metadata copy (nothing to free afterwards). */
-            int vec_found = db_search_scored(searcher->db, query_vector, prefetch_k,
+            int vec_found = db_search_ids(searcher->db, query_vector, prefetch_k,
                                           vec_results, cfg->distance_type);
-
-            for (int i = 0; i < vec_found; i++) {
-                /* For distance, lower is better. Convert to similarity. */
-                double sim = 1.0 / (1.0 + vec_results[i].distance);
-
-                if (sim < vec_min) vec_min = sim;
-                if (sim > vec_max) vec_max = sim;
-
-                /* Key on the real vector id (GV_SearchResult.id), not the rank
-                 * position: text candidates are keyed by doc_id, so using `i`
-                 * here merged vector hit #i with the unrelated BM25 doc #i. */
-                CandidateEntry *entry = find_or_add_candidate(candidates, &candidate_count,
-                                                               max_candidates, vec_results[i].id);
-                if (entry) {
-                    entry->vector_score = sim;
-                    entry->vector_rank = i + 1;
-                }
+            if (vec_found > 0) {
+                vec_n = (size_t)vec_found;
+                gv_fuse_items_from_results(vec_results, vec_n, 1, cfg->distance_type, vec_items);
             }
-            /* db_search_scored leaves result vectors NULL - nothing to free. */
-            gv_tls_free_or_heap(vec_results, vec_on_heap);
+            gv_free(vec_results);
         }
-
         vector_time = get_time_ms() - vec_start;
     }
 
-    /* Text search */
-    double txt_min = DBL_MAX, txt_max = -DBL_MAX;
     if (query_text) {
         double txt_start = get_time_ms();
-
-        int txt_on_heap = 0;
-        GV_BM25Result *txt_results = (GV_BM25Result *)gv_tls_alloc_or_heap(
-            prefetch_k * sizeof(GV_BM25Result), sizeof(GV_BM25Result), &txt_on_heap);
+        GV_BM25Result *txt_results = (GV_BM25Result *)gv_calloc(prefetch_k, sizeof(GV_BM25Result));
         if (txt_results) {
             int txt_found = bm25_search(searcher->bm25, query_text, prefetch_k, txt_results);
-
             for (int i = 0; i < txt_found; i++) {
-                if (txt_results[i].score < txt_min) txt_min = txt_results[i].score;
-                if (txt_results[i].score > txt_max) txt_max = txt_results[i].score;
-
-                CandidateEntry *entry = find_or_add_candidate(candidates, &candidate_count,
-                                                               max_candidates, txt_results[i].doc_id);
-                if (entry) {
-                    entry->text_score = txt_results[i].score;
-                    entry->text_rank = i + 1;
-                }
+                txt_items[i].id = txt_results[i].doc_id;
+                txt_items[i].score = (float)txt_results[i].score;
             }
-            gv_tls_free_or_heap(txt_results, txt_on_heap);
+            if (txt_found > 0) txt_n = (size_t)txt_found;
+            gv_free(txt_results);
         }
-
         text_time = get_time_ms() - txt_start;
     }
 
-    /* Normalize scores and compute fusion */
     double fusion_start = get_time_ms();
-
-    for (size_t i = 0; i < candidate_count; i++) {
-        CandidateEntry *c = &candidates[i];
-
-        double norm_vec = 0.0, norm_txt = 0.0;
-
-        if (query_vector && c->vector_rank > 0) {
-            norm_vec = hybrid_normalize_score(c->vector_score, vec_min, vec_max);
-        }
-        if (query_text && c->text_rank > 0) {
-            norm_txt = hybrid_normalize_score(c->text_score, txt_min, txt_max);
-        }
-
-        switch (cfg->fusion_type) {
-            case GV_FUSION_LINEAR:
-                c->combined_score = hybrid_linear_fusion(norm_vec, norm_txt,
-                                                             cfg->vector_weight, cfg->text_weight);
-                break;
-
-            case GV_FUSION_RRF:
-                c->combined_score = hybrid_rrf_fusion(c->vector_rank, c->text_rank, cfg->rrf_k);
-                break;
-
-            case GV_FUSION_WEIGHTED_RRF:
-                c->combined_score = cfg->vector_weight * (c->vector_rank > 0 ?
-                    1.0 / (cfg->rrf_k + c->vector_rank) : 0.0) +
-                    cfg->text_weight * (c->text_rank > 0 ?
-                    1.0 / (cfg->rrf_k + c->text_rank) : 0.0);
-                break;
-        }
-    }
-
+    GV_FuseList lists[2] = {
+        { vec_items, vec_n, cfg->vector_weight },
+        { txt_items, txt_n, cfg->text_weight },
+    };
+    int result_count = gv_fuse(lists, 2, hybrid_fuse_method(cfg->fusion_type), cfg->rrf_k, fused, k);
     double fusion_time = get_time_ms() - fusion_start;
 
-    /* Sort by combined score */
-    qsort(candidates, candidate_count, sizeof(CandidateEntry), compare_candidates);
-
-    /* Copy top k to results */
-    size_t result_count = candidate_count < k ? candidate_count : k;
-    for (size_t i = 0; i < result_count; i++) {
-        results[i].vector_index = candidates[i].id;
-        results[i].combined_score = candidates[i].combined_score;
-        results[i].vector_score = candidates[i].vector_score;
-        results[i].text_score = candidates[i].text_score;
-        results[i].vector_rank = candidates[i].vector_rank;
-        results[i].text_rank = candidates[i].text_rank;
+    for (int i = 0; i < result_count; i++) {
+        results[i].vector_index = fused[i].id;
+        results[i].combined_score = fused[i].fused;
+        results[i].vector_score = fused[i].raw[0];
+        results[i].text_score = fused[i].raw[1];
+        results[i].vector_rank = fused[i].rank[0];
+        results[i].text_rank = fused[i].rank[1];
     }
 
-    gv_tls_free_or_heap(candidates, candidates_on_heap);
-
-    pthread_mutex_unlock(&searcher->mutex);
-
-    /* Fill statistics */
     if (stats) {
+        size_t unique = vec_n + txt_n;
+        GV_IdMap seen = {0};
+        if (gv_id_map_reserve(&seen, vec_n + 1) == 0) {
+            for (size_t i = 0; i < vec_n; i++) (void)gv_id_map_put(&seen, (uint64_t)vec_items[i].id, i);
+            for (size_t j = 0; j < txt_n; j++)
+                if (gv_id_map_get(&seen, (uint64_t)txt_items[j].id) != GV_ID_MAP_NONE) unique--;
+        }
+        gv_id_map_free(&seen);
         stats->vector_candidates = query_vector ? prefetch_k : 0;
         stats->text_candidates = query_text ? prefetch_k : 0;
-        stats->unique_candidates = candidate_count;
+        stats->unique_candidates = unique;
         stats->vector_search_time_ms = vector_time;
         stats->text_search_time_ms = text_time;
         stats->fusion_time_ms = fusion_time;
         stats->total_time_ms = get_time_ms() - start_time;
     }
 
-    return (int)result_count;
+    gv_free(vec_items);
+    gv_free(txt_items);
+    gv_free(fused);
+    return result_count;
 }
 
 int hybrid_search_vector_only(GV_HybridSearcher *searcher, const float *query_vector,

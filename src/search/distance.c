@@ -3,13 +3,9 @@
 
 #include "search/distance.h"
 #include "core/config.h"
+#include "core/simd_target.h"
 
-#ifdef __SSE4_2__
-#include <nmmintrin.h>
-#include <emmintrin.h>
-#endif
-
-#if defined(__AVX2__) || defined(__AVX512F__)
+#if GV_HAVE_TARGET_AVX2
 #include <immintrin.h>
 #endif
 
@@ -18,32 +14,9 @@
 #define GV_HAVE_NEON 1
 #endif
 
-/*
- * Hot-path SIMD dispatch read. cpu_detect_features() is correct but does an
- * atomic acquire load through a cross-TU call on every invocation; the distance
- * kernels below ran it 2-3x per call, which cost ~6% of all instructions in an
- * e2e search profile. The CPU feature set is immutable after first detection,
- * so cache it in a file-local the first time and read it directly thereafter.
- * Accessed with relaxed atomics so parallel searches don't data-race the cache
- * (ThreadSanitizer-clean); on x86 a relaxed load/store is a plain mov with no
- * barrier, so the fast path stays as cheap as a bare read. The first-use
- * recompute is idempotent, matching the contract cpu_detect_features documents.
- * Callers fetch it ONCE into a local and bit-test, instead of calling
- * cpu_has_feature() per candidate kernel.
- */
-static unsigned s_dist_feats = (unsigned)-1;
-static inline unsigned dist_features(void) {
-    unsigned f = __atomic_load_n(&s_dist_feats, __ATOMIC_RELAXED);
-    if (f == (unsigned)-1) {
-        f = cpu_detect_features();
-        __atomic_store_n(&s_dist_feats, f, __ATOMIC_RELAXED);
-    }
-    return f;
-}
-
-#ifdef __AVX2__
-/* Horizontal sum of an 8-lane vector. */
-static inline float hsum256_ps(__m256 v) {
+#if GV_HAVE_TARGET_AVX2
+/** Horizontal sum of an 8-lane vector. */
+GV_TARGET_AVX2 static inline float hsum256_ps(__m256 v) {
     __m128 lo = _mm256_extractf128_ps(v, 0);
     __m128 hi = _mm256_extractf128_ps(v, 1);
     __m128 s = _mm_add_ps(lo, hi);
@@ -53,42 +26,49 @@ static inline float hsum256_ps(__m256 v) {
 }
 #endif
 
+#if GV_HAVE_TARGET_SSE42
+/** Horizontal sum of a 4-lane vector. */
+GV_TARGET_SSE42 static inline float hsum128_ps(__m128 v) {
+    v = _mm_hadd_ps(v, v);
+    v = _mm_hadd_ps(v, v);
+    return _mm_cvtss_f32(v);
+}
+#endif
+
 #ifdef GV_HAVE_NEON
+/** Dot product of two float arrays using NEON with two accumulators. */
 static float vector_dot_neon(const float *a, const float *b, size_t dimension) {
-    float32x4_t acc = vdupq_n_f32(0.0f);
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
     size_t i = 0;
-    for (; i + 4 <= dimension; i += 4) {
-        acc = vfmaq_f32(acc, vld1q_f32(&a[i]), vld1q_f32(&b[i]));
+    for (; i + 8 <= dimension; i += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(&a[i]), vld1q_f32(&b[i]));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(&a[i + 4]), vld1q_f32(&b[i + 4]));
     }
-    float sum = vaddvq_f32(acc);
+    for (; i + 4 <= dimension; i += 4) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(&a[i]), vld1q_f32(&b[i]));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
     for (; i < dimension; ++i) {
         sum += a[i] * b[i];
     }
     return sum;
 }
 
-static float vector_norm_neon(const float *v, size_t dimension) {
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    size_t i = 0;
-    for (; i + 4 <= dimension; i += 4) {
-        float32x4_t vv = vld1q_f32(&v[i]);
-        acc = vfmaq_f32(acc, vv, vv);
-    }
-    float sum_sq = vaddvq_f32(acc);
-    for (; i < dimension; ++i) {
-        sum_sq += v[i] * v[i];
-    }
-    return sqrtf(sum_sq);
-}
-
+/** Euclidean distance of two float arrays using NEON with two accumulators. */
 static float distance_euclidean_neon(const float *a, const float *b, size_t dimension) {
-    float32x4_t acc = vdupq_n_f32(0.0f);
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
     size_t i = 0;
+    for (; i + 8 <= dimension; i += 8) {
+        float32x4_t d0 = vsubq_f32(vld1q_f32(&a[i]), vld1q_f32(&b[i]));
+        float32x4_t d1 = vsubq_f32(vld1q_f32(&a[i + 4]), vld1q_f32(&b[i + 4]));
+        acc0 = vfmaq_f32(acc0, d0, d0);
+        acc1 = vfmaq_f32(acc1, d1, d1);
+    }
     for (; i + 4 <= dimension; i += 4) {
         float32x4_t diff = vsubq_f32(vld1q_f32(&a[i]), vld1q_f32(&b[i]));
-        acc = vfmaq_f32(acc, diff, diff);
+        acc0 = vfmaq_f32(acc0, diff, diff);
     }
-    float sum_sq_diff = vaddvq_f32(acc);
+    float sum_sq_diff = vaddvq_f32(vaddq_f32(acc0, acc1));
     for (; i < dimension; ++i) {
         float diff = a[i] - b[i];
         sum_sq_diff += diff * diff;
@@ -96,6 +76,7 @@ static float distance_euclidean_neon(const float *a, const float *b, size_t dime
     return sqrtf(sum_sq_diff);
 }
 
+/** Manhattan distance of two float arrays using NEON. */
 static float distance_manhattan_neon(const float *a, const float *b, size_t dimension) {
     float32x4_t acc = vdupq_n_f32(0.0f);
     size_t i = 0;
@@ -111,8 +92,9 @@ static float distance_manhattan_neon(const float *a, const float *b, size_t dime
     return sum;
 }
 
-static void jaccard_sums_neon(const float *a, const float *b, size_t dimension,
-                              float *out_dot, float *out_na, float *out_nb) {
+/** Fused single pass computing a.b, |a|^2 and |b|^2 with NEON. */
+static void dot_norms_neon(const float *a, const float *b, size_t dimension,
+                           float *out_dot, float *out_na, float *out_nb) {
     float32x4_t vdot = vdupq_n_f32(0.0f), vna = vdupq_n_f32(0.0f), vnb = vdupq_n_f32(0.0f);
     size_t i = 0;
     for (; i + 4 <= dimension; i += 4) {
@@ -131,152 +113,161 @@ static void jaccard_sums_neon(const float *a, const float *b, size_t dimension,
 }
 #endif /* GV_HAVE_NEON */
 
-#ifdef __AVX512F__
-static float vector_dot_avx512(const float *a, const float *b, size_t dimension) {
-    __m512 sum_vec = _mm512_setzero_ps();
+#if GV_HAVE_TARGET_AVX512
+/** Dot product of two float arrays using AVX-512 with two accumulators. */
+GV_TARGET_AVX512 static float vector_dot_avx512(const float *a, const float *b, size_t dimension) {
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
     size_t i = 0;
-
+    for (; i + 32 <= dimension; i += 32) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(&a[i]), _mm512_loadu_ps(&b[i]), acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(&a[i + 16]), _mm512_loadu_ps(&b[i + 16]), acc1);
+    }
     for (; i + 16 <= dimension; i += 16) {
-        __m512 va = _mm512_loadu_ps(&a[i]);
-        __m512 vb = _mm512_loadu_ps(&b[i]);
-        sum_vec = _mm512_fmadd_ps(va, vb, sum_vec);
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(&a[i]), _mm512_loadu_ps(&b[i]), acc0);
     }
-
-    float tmp[16];
-    _mm512_storeu_ps(tmp, sum_vec);
-    float sum = 0.0f;
-    for (int t = 0; t < 16; ++t) {
-        sum += tmp[t];
-    }
-
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
     for (; i < dimension; ++i) {
         sum += a[i] * b[i];
     }
-
     return sum;
 }
 
-static float vector_norm_avx512(const float *v, size_t dimension) {
-    __m512 sum_vec = _mm512_setzero_ps();
+/** Euclidean distance of two float arrays using AVX-512 with two accumulators. */
+GV_TARGET_AVX512 static float distance_euclidean_avx512(const float *a, const float *b, size_t dimension) {
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
     size_t i = 0;
-
+    for (; i + 32 <= dimension; i += 32) {
+        __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(&a[i]), _mm512_loadu_ps(&b[i]));
+        __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(&a[i + 16]), _mm512_loadu_ps(&b[i + 16]));
+        acc0 = _mm512_fmadd_ps(d0, d0, acc0);
+        acc1 = _mm512_fmadd_ps(d1, d1, acc1);
+    }
     for (; i + 16 <= dimension; i += 16) {
-        __m512 vv = _mm512_loadu_ps(&v[i]);
-        sum_vec = _mm512_fmadd_ps(vv, vv, sum_vec);
+        __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(&a[i]), _mm512_loadu_ps(&b[i]));
+        acc0 = _mm512_fmadd_ps(diff, diff, acc0);
     }
-
-    float tmp[16];
-    _mm512_storeu_ps(tmp, sum_vec);
-    float sum_sq = 0.0f;
-    for (int t = 0; t < 16; ++t) {
-        sum_sq += tmp[t];
-    }
-
+    float sum_sq_diff = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
     for (; i < dimension; ++i) {
-        float val = v[i];
-        sum_sq += val * val;
+        float diff = a[i] - b[i];
+        sum_sq_diff += diff * diff;
     }
-
-    return sqrtf(sum_sq);
+    return sqrtf(sum_sq_diff);
 }
 #endif
 
-#ifdef __AVX2__
-static float vector_dot_avx2(const float *a, const float *b, size_t dimension) {
-    __m256 sum_vec = _mm256_setzero_ps();
+#if GV_HAVE_TARGET_AVX2
+/** Dot product of two float arrays using AVX2/FMA with four accumulators. */
+GV_TARGET_AVX2 static float vector_dot_avx2(const float *a, const float *b, size_t dimension) {
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
     size_t i = 0;
-    
-    for (; i + 8 <= dimension; i += 8) {
-        __m256 va = _mm256_loadu_ps(&a[i]);
-        __m256 vb = _mm256_loadu_ps(&b[i]);
-        sum_vec = _mm256_fmadd_ps(va, vb, sum_vec);
+    for (; i + 32 <= dimension; i += 32) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i]), _mm256_loadu_ps(&b[i]), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i + 8]), _mm256_loadu_ps(&b[i + 8]), acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i + 16]), _mm256_loadu_ps(&b[i + 16]), acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i + 24]), _mm256_loadu_ps(&b[i + 24]), acc3);
     }
-    
-    float sum = 0.0f;
-    __m128 sum_low = _mm256_extractf128_ps(sum_vec, 0);
-    __m128 sum_high = _mm256_extractf128_ps(sum_vec, 1);
-    __m128 sum_128 = _mm_add_ps(sum_low, sum_high);
-    sum_128 = _mm_hadd_ps(sum_128, sum_128);
-    sum_128 = _mm_hadd_ps(sum_128, sum_128);
-    sum = _mm_cvtss_f32(sum_128);
-    
+    for (; i + 8 <= dimension; i += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i]), _mm256_loadu_ps(&b[i]), acc0);
+    }
+    float sum = hsum256_ps(_mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3)));
     for (; i < dimension; ++i) {
         sum += a[i] * b[i];
     }
-    
     return sum;
 }
 
-static float vector_norm_avx2(const float *v, size_t dimension) {
-    __m256 sum_vec = _mm256_setzero_ps();
+/** Euclidean distance of two float arrays using AVX2/FMA with four accumulators. */
+GV_TARGET_AVX2 static float distance_euclidean_avx2(const float *a, const float *b, size_t dimension) {
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
     size_t i = 0;
-    
+    for (; i + 32 <= dimension; i += 32) {
+        __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(&a[i]), _mm256_loadu_ps(&b[i]));
+        __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(&a[i + 8]), _mm256_loadu_ps(&b[i + 8]));
+        __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(&a[i + 16]), _mm256_loadu_ps(&b[i + 16]));
+        __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(&a[i + 24]), _mm256_loadu_ps(&b[i + 24]));
+        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+        acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+        acc2 = _mm256_fmadd_ps(d2, d2, acc2);
+        acc3 = _mm256_fmadd_ps(d3, d3, acc3);
+    }
     for (; i + 8 <= dimension; i += 8) {
-        __m256 vv = _mm256_loadu_ps(&v[i]);
-        sum_vec = _mm256_fmadd_ps(vv, vv, sum_vec);
+        __m256 diff = _mm256_sub_ps(_mm256_loadu_ps(&a[i]), _mm256_loadu_ps(&b[i]));
+        acc0 = _mm256_fmadd_ps(diff, diff, acc0);
     }
-    
-    float sum_sq = 0.0f;
-    __m128 sum_low = _mm256_extractf128_ps(sum_vec, 0);
-    __m128 sum_high = _mm256_extractf128_ps(sum_vec, 1);
-    __m128 sum_128 = _mm_add_ps(sum_low, sum_high);
-    sum_128 = _mm_hadd_ps(sum_128, sum_128);
-    sum_128 = _mm_hadd_ps(sum_128, sum_128);
-    sum_sq = _mm_cvtss_f32(sum_128);
-    
+    float sum_sq_diff = hsum256_ps(_mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3)));
     for (; i < dimension; ++i) {
-        sum_sq += v[i] * v[i];
+        float diff = a[i] - b[i];
+        sum_sq_diff += diff * diff;
     }
-    
-    return sqrtf(sum_sq);
+    return sqrtf(sum_sq_diff);
+}
+
+/** Fused single pass computing a.b, |a|^2 and |b|^2 with AVX2/FMA. */
+GV_TARGET_AVX2 static void dot_norms_avx2(const float *a, const float *b, size_t dimension,
+                                          float *out_dot, float *out_na, float *out_nb) {
+    __m256 vdot = _mm256_setzero_ps(), vna = _mm256_setzero_ps(), vnb = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 8 <= dimension; i += 8) {
+        __m256 x = _mm256_loadu_ps(&a[i]);
+        __m256 y = _mm256_loadu_ps(&b[i]);
+        vdot = _mm256_fmadd_ps(x, y, vdot);
+        vna  = _mm256_fmadd_ps(x, x, vna);
+        vnb  = _mm256_fmadd_ps(y, y, vnb);
+    }
+    float dot = hsum256_ps(vdot), na = hsum256_ps(vna), nb = hsum256_ps(vnb);
+    for (; i < dimension; i++) {
+        float x = a[i], y = b[i];
+        dot += x * y; na += x * x; nb += y * y;
+    }
+    *out_dot = dot; *out_na = na; *out_nb = nb;
 }
 #endif
 
-#ifdef __SSE4_2__
-static float vector_dot_sse(const float *a, const float *b, size_t dimension) {
-    __m128 sum_vec = _mm_setzero_ps();
+#if GV_HAVE_TARGET_SSE42
+/** Dot product of two float arrays using SSE with two accumulators. */
+GV_TARGET_SSE42 static float vector_dot_sse(const float *a, const float *b, size_t dimension) {
+    __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
     size_t i = 0;
-    
-    for (; i + 4 <= dimension; i += 4) {
-        __m128 va = _mm_loadu_ps(&a[i]);
-        __m128 vb = _mm_loadu_ps(&b[i]);
-        sum_vec = _mm_add_ps(sum_vec, _mm_mul_ps(va, vb));
+    for (; i + 8 <= dimension; i += 8) {
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(&a[i]), _mm_loadu_ps(&b[i])));
+        acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(&a[i + 4]), _mm_loadu_ps(&b[i + 4])));
     }
-    
-    float sum = 0.0f;
-    sum_vec = _mm_hadd_ps(sum_vec, sum_vec);
-    sum_vec = _mm_hadd_ps(sum_vec, sum_vec);
-    sum = _mm_cvtss_f32(sum_vec);
-    
+    for (; i + 4 <= dimension; i += 4) {
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(&a[i]), _mm_loadu_ps(&b[i])));
+    }
+    float sum = hsum128_ps(_mm_add_ps(acc0, acc1));
     for (; i < dimension; ++i) {
         sum += a[i] * b[i];
     }
-    
     return sum;
 }
 
-static float vector_norm_sse(const float *v, size_t dimension) {
-    __m128 sum_vec = _mm_setzero_ps();
+/** Euclidean distance of two float arrays using SSE with two accumulators. */
+GV_TARGET_SSE42 static float distance_euclidean_sse(const float *a, const float *b, size_t dimension) {
+    __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
     size_t i = 0;
-    
+    for (; i + 8 <= dimension; i += 8) {
+        __m128 d0 = _mm_sub_ps(_mm_loadu_ps(&a[i]), _mm_loadu_ps(&b[i]));
+        __m128 d1 = _mm_sub_ps(_mm_loadu_ps(&a[i + 4]), _mm_loadu_ps(&b[i + 4]));
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(d0, d0));
+        acc1 = _mm_add_ps(acc1, _mm_mul_ps(d1, d1));
+    }
     for (; i + 4 <= dimension; i += 4) {
-        __m128 vv = _mm_loadu_ps(&v[i]);
-        sum_vec = _mm_add_ps(sum_vec, _mm_mul_ps(vv, vv));
+        __m128 diff = _mm_sub_ps(_mm_loadu_ps(&a[i]), _mm_loadu_ps(&b[i]));
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(diff, diff));
     }
-    
-    float sum_sq = 0.0f;
-    sum_vec = _mm_hadd_ps(sum_vec, sum_vec);
-    sum_vec = _mm_hadd_ps(sum_vec, sum_vec);
-    sum_sq = _mm_cvtss_f32(sum_vec);
-    
+    float sum_sq_diff = hsum128_ps(_mm_add_ps(acc0, acc1));
     for (; i < dimension; ++i) {
-        sum_sq += v[i] * v[i];
+        float diff = a[i] - b[i];
+        sum_sq_diff += diff * diff;
     }
-    
-    return sqrtf(sum_sq);
+    return sqrtf(sum_sq_diff);
 }
 #endif
 
+/** Scalar dot product of two float arrays. */
 static float vector_dot_scalar(const float *a, const float *b, size_t dimension) {
     float sum = 0.0f;
     for (size_t i = 0; i < dimension; ++i) {
@@ -285,29 +276,33 @@ static float vector_dot_scalar(const float *a, const float *b, size_t dimension)
     return sum;
 }
 
-static float vector_norm_scalar(const float *v, size_t dimension) {
-    float sum_sq = 0.0f;
-    for (size_t i = 0; i < dimension; ++i) {
-        sum_sq += v[i] * v[i];
+/** Scalar fused pass computing a.b, |a|^2 and |b|^2. */
+static void dot_norms_scalar(const float *a, const float *b, size_t dimension,
+                             float *out_dot, float *out_na, float *out_nb) {
+    float dot = 0.0f, na = 0.0f, nb = 0.0f;
+    for (size_t i = 0; i < dimension; i++) {
+        float x = a[i], y = b[i];
+        dot += x * y; na += x * x; nb += y * y;
     }
-    return sqrtf(sum_sq);
+    *out_dot = dot; *out_na = na; *out_nb = nb;
 }
 
+/** Dispatch a dot product to the widest available kernel. */
 static float vector_dot(const GV_Vector *a, const GV_Vector *b) {
-    unsigned feats = dist_features();
+    unsigned feats = gv_cpu_features();
     (void)feats;
-#ifdef __AVX512F__
-    if ((feats & GV_CPU_FEATURE_AVX512F) && a->dimension >= 32 && (a->dimension % 16 == 0)) {
+#if GV_HAVE_TARGET_AVX512
+    if ((feats & GV_CPU_FEATURE_AVX512F) && a->dimension >= 32) {
         return vector_dot_avx512(a->data, b->data, a->dimension);
     }
 #endif
-#ifdef __AVX2__
-    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA) && a->dimension >= 16 && (a->dimension % 8 == 0)) {
+#if GV_HAVE_TARGET_AVX2
+    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA) && a->dimension >= 16) {
         return vector_dot_avx2(a->data, b->data, a->dimension);
     }
 #endif
-#ifdef __SSE4_2__
-    if ((feats & GV_CPU_FEATURE_SSE4_2) && a->dimension >= 8 && (a->dimension % 4 == 0)) {
+#if GV_HAVE_TARGET_SSE42
+    if ((feats & GV_CPU_FEATURE_SSE4_2) && a->dimension >= 8) {
         return vector_dot_sse(a->data, b->data, a->dimension);
     }
 #endif
@@ -319,114 +314,31 @@ static float vector_dot(const GV_Vector *a, const GV_Vector *b) {
     return vector_dot_scalar(a->data, b->data, a->dimension);
 }
 
-static float vector_norm(const GV_Vector *v) {
-    unsigned feats = dist_features();
+/** Compute a.b, |a|^2 and |b|^2 in one fused pass on the widest available kernel. */
+void gv_dot_norms(const float *a, const float *b, size_t dim,
+                  float *dot, float *na, float *nb) {
+    unsigned feats = gv_cpu_features();
     (void)feats;
-#ifdef __AVX512F__
-    if ((feats & GV_CPU_FEATURE_AVX512F) && v->dimension >= 32 && (v->dimension % 16 == 0)) {
-        return vector_norm_avx512(v->data, v->dimension);
-    }
-#endif
-#ifdef __AVX2__
-    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA) && v->dimension >= 16 && (v->dimension % 8 == 0)) {
-        return vector_norm_avx2(v->data, v->dimension);
-    }
-#endif
-#ifdef __SSE4_2__
-    if ((feats & GV_CPU_FEATURE_SSE4_2) && v->dimension >= 8 && (v->dimension % 4 == 0)) {
-        return vector_norm_sse(v->data, v->dimension);
+#if GV_HAVE_TARGET_AVX2
+    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA) && dim >= 8) {
+        dot_norms_avx2(a, b, dim, dot, na, nb);
+        return;
     }
 #endif
 #ifdef GV_HAVE_NEON
-    if ((feats & GV_CPU_FEATURE_NEON) && v->dimension >= 4) {
-        return vector_norm_neon(v->data, v->dimension);
+    if ((feats & GV_CPU_FEATURE_NEON) && dim >= 4) {
+        dot_norms_neon(a, b, dim, dot, na, nb);
+        return;
     }
 #endif
-    return vector_norm_scalar(v->data, v->dimension);
+    dot_norms_scalar(a, b, dim, dot, na, nb);
 }
 
-#ifdef __AVX512F__
-static float distance_euclidean_avx512(const float *a, const float *b, size_t dimension) {
-    __m512 sum_vec = _mm512_setzero_ps();
-    size_t i = 0;
-
-    for (; i + 16 <= dimension; i += 16) {
-        __m512 va = _mm512_loadu_ps(&a[i]);
-        __m512 vb = _mm512_loadu_ps(&b[i]);
-        __m512 diff = _mm512_sub_ps(va, vb);
-        sum_vec = _mm512_fmadd_ps(diff, diff, sum_vec);
-    }
-
-    float tmp[16];
-    _mm512_storeu_ps(tmp, sum_vec);
-    float sum_sq_diff = 0.0f;
-    for (int t = 0; t < 16; ++t) {
-        sum_sq_diff += tmp[t];
-    }
-
-    for (; i < dimension; ++i) {
-        float diff = a[i] - b[i];
-        sum_sq_diff += diff * diff;
-    }
-
-    return sqrtf(sum_sq_diff);
+/** Cosine distance from precomputed a.b, |a|^2 and |b|^2; 1 when either norm is zero. */
+static float cosine_from_sums(float dot, float na, float nb) {
+    if (na == 0.0f || nb == 0.0f) return 1.0f;
+    return 1.0f - dot / (sqrtf(na) * sqrtf(nb));
 }
-#endif
-
-#ifdef __AVX2__
-static float distance_euclidean_avx2(const float *a, const float *b, size_t dimension) {
-    __m256 sum_vec = _mm256_setzero_ps();
-    size_t i = 0;
-    
-    for (; i + 8 <= dimension; i += 8) {
-        __m256 va = _mm256_loadu_ps(&a[i]);
-        __m256 vb = _mm256_loadu_ps(&b[i]);
-        __m256 diff = _mm256_sub_ps(va, vb);
-        sum_vec = _mm256_fmadd_ps(diff, diff, sum_vec);
-    }
-    
-    float sum_sq_diff = 0.0f;
-    __m128 sum_low = _mm256_extractf128_ps(sum_vec, 0);
-    __m128 sum_high = _mm256_extractf128_ps(sum_vec, 1);
-    __m128 sum_128 = _mm_add_ps(sum_low, sum_high);
-    sum_128 = _mm_hadd_ps(sum_128, sum_128);
-    sum_128 = _mm_hadd_ps(sum_128, sum_128);
-    sum_sq_diff = _mm_cvtss_f32(sum_128);
-    
-    for (; i < dimension; ++i) {
-        float diff = a[i] - b[i];
-        sum_sq_diff += diff * diff;
-    }
-    
-    return sqrtf(sum_sq_diff);
-}
-#endif
-
-#ifdef __SSE4_2__
-static float distance_euclidean_sse(const float *a, const float *b, size_t dimension) {
-    __m128 sum_vec = _mm_setzero_ps();
-    size_t i = 0;
-    
-    for (; i + 4 <= dimension; i += 4) {
-        __m128 va = _mm_loadu_ps(&a[i]);
-        __m128 vb = _mm_loadu_ps(&b[i]);
-        __m128 diff = _mm_sub_ps(va, vb);
-        sum_vec = _mm_add_ps(sum_vec, _mm_mul_ps(diff, diff));
-    }
-    
-    float sum_sq_diff = 0.0f;
-    sum_vec = _mm_hadd_ps(sum_vec, sum_vec);
-    sum_vec = _mm_hadd_ps(sum_vec, sum_vec);
-    sum_sq_diff = _mm_cvtss_f32(sum_vec);
-    
-    for (; i < dimension; ++i) {
-        float diff = a[i] - b[i];
-        sum_sq_diff += diff * diff;
-    }
-    
-    return sqrtf(sum_sq_diff);
-}
-#endif
 
 static float distance_euclidean_scalar(const float *a, const float *b, size_t dimension) {
     float sum_sq_diff = 0.0f;
@@ -449,20 +361,20 @@ static inline int dist_args_ok(const GV_Vector *a, const GV_Vector *b) {
 float distance_euclidean(const GV_Vector *a, const GV_Vector *b) {
     if (!dist_args_ok(a, b)) return -1.0f;
 
-    unsigned feats = dist_features();
+    unsigned feats = gv_cpu_features();
     (void)feats;
-#ifdef __AVX512F__
-    if ((feats & GV_CPU_FEATURE_AVX512F) && a->dimension >= 16 && (a->dimension % 16 == 0)) {
+#if GV_HAVE_TARGET_AVX512
+    if ((feats & GV_CPU_FEATURE_AVX512F) && a->dimension >= 16) {
         return distance_euclidean_avx512(a->data, b->data, a->dimension);
     }
 #endif
-#ifdef __AVX2__
-    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA) && a->dimension >= 8 && (a->dimension % 8 == 0)) {
+#if GV_HAVE_TARGET_AVX2
+    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA) && a->dimension >= 8) {
         return distance_euclidean_avx2(a->data, b->data, a->dimension);
     }
 #endif
-#ifdef __SSE4_2__
-    if ((feats & GV_CPU_FEATURE_SSE4_2) && a->dimension >= 4 && (a->dimension % 4 == 0)) {
+#if GV_HAVE_TARGET_SSE42
+    if ((feats & GV_CPU_FEATURE_SSE4_2) && a->dimension >= 4) {
         return distance_euclidean_sse(a->data, b->data, a->dimension);
     }
 #endif
@@ -477,19 +389,13 @@ float distance_euclidean(const GV_Vector *a, const GV_Vector *b) {
 float distance_cosine(const GV_Vector *a, const GV_Vector *b) {
     if (!dist_args_ok(a, b)) return -2.0f;
 
-    float dot_product = vector_dot(a, b);
-    float norm_a = vector_norm(a);
-    float norm_b = vector_norm(b);
-
-    if (norm_a == 0.0f || norm_b == 0.0f) {
-        return 1.0f;
-    }
-
-    return 1.0f - (dot_product / (norm_a * norm_b));
+    float dot, na, nb;
+    gv_dot_norms(a->data, b->data, a->dimension, &dot, &na, &nb);
+    return cosine_from_sums(dot, na, nb);
 }
 
-#ifdef __AVX2__
-static float distance_manhattan_avx2(const float *a, const float *b, size_t dimension) {
+#if GV_HAVE_TARGET_AVX2
+GV_TARGET_AVX2 static float distance_manhattan_avx2(const float *a, const float *b, size_t dimension) {
     __m256 sum_vec = _mm256_setzero_ps();
     __m256 sign_mask = _mm256_set1_ps(-0.0f);
     size_t i = 0;
@@ -519,8 +425,8 @@ static float distance_manhattan_avx2(const float *a, const float *b, size_t dime
 }
 #endif
 
-#ifdef __SSE4_2__
-static float distance_manhattan_sse(const float *a, const float *b, size_t dimension) {
+#if GV_HAVE_TARGET_SSE42
+GV_TARGET_SSE42 static float distance_manhattan_sse(const float *a, const float *b, size_t dimension) {
     __m128 sum_vec = _mm_setzero_ps();
     __m128 sign_mask = _mm_set1_ps(-0.0f);
     size_t i = 0;
@@ -559,14 +465,14 @@ static float distance_manhattan_scalar(const float *a, const float *b, size_t di
 float distance_manhattan(const GV_Vector *a, const GV_Vector *b) {
     if (!dist_args_ok(a, b)) return -1.0f;
 
-    unsigned feats = dist_features();
+    unsigned feats = gv_cpu_features();
     (void)feats;
-#ifdef __AVX2__
-    if (feats & GV_CPU_FEATURE_AVX2) {
+#if GV_HAVE_TARGET_AVX2
+    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA)) {
         return distance_manhattan_avx2(a->data, b->data, a->dimension);
     }
 #endif
-#ifdef __SSE4_2__
+#if GV_HAVE_TARGET_SSE42
     if (feats & GV_CPU_FEATURE_SSE4_2) {
         return distance_manhattan_sse(a->data, b->data, a->dimension);
     }
@@ -586,11 +492,11 @@ float distance_dot_product(const GV_Vector *a, const GV_Vector *b) {
     return -dot;
 }
 
-#ifdef __AVX2__
+#if GV_HAVE_TARGET_AVX2
 /* Binarize (>0) eight lanes at a time, XOR the sign masks, popcount the
  * differing lanes. Replaces a per-element data-dependent branch that mispredicts
  * ~50% of the time on real (sign-balanced) data - the dominant cost. */
-static float distance_hamming_avx2(const float *a, const float *b, size_t dimension) {
+GV_TARGET_AVX2 static float distance_hamming_avx2(const float *a, const float *b, size_t dimension) {
     const __m256 zero = _mm256_setzero_ps();
     int diff = 0;
     size_t i = 0;
@@ -608,8 +514,9 @@ static float distance_hamming_avx2(const float *a, const float *b, size_t dimens
 float distance_hamming(const GV_Vector *a, const GV_Vector *b) {
     if (!dist_args_ok(a, b)) return -1.0f;
 
-#ifdef __AVX2__
-    if (dist_features() & GV_CPU_FEATURE_AVX2) {
+#if GV_HAVE_TARGET_AVX2
+    unsigned feats = gv_cpu_features();
+    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA)) {
         return distance_hamming_avx2(a->data, b->data, a->dimension);
     }
 #endif
@@ -621,51 +528,13 @@ float distance_hamming(const GV_Vector *a, const GV_Vector *b) {
     return (float)diff;
 }
 
-#ifdef __AVX2__
-/* Fused single pass accumulating dot, |a|^2 and |b|^2 together (three FMAs per
- * 8 lanes) instead of a scalar triple-accumulate loop. */
-static void jaccard_sums_avx2(const float *a, const float *b, size_t dimension,
-                              float *out_dot, float *out_na, float *out_nb) {
-    __m256 vdot = _mm256_setzero_ps(), vna = _mm256_setzero_ps(), vnb = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= dimension; i += 8) {
-        __m256 x = _mm256_loadu_ps(&a[i]);
-        __m256 y = _mm256_loadu_ps(&b[i]);
-        vdot = _mm256_fmadd_ps(x, y, vdot);
-        vna  = _mm256_fmadd_ps(x, x, vna);
-        vnb  = _mm256_fmadd_ps(y, y, vnb);
-    }
-    float dot = hsum256_ps(vdot), na = hsum256_ps(vna), nb = hsum256_ps(vnb);
-    for (; i < dimension; i++) {
-        float x = a[i], y = b[i];
-        dot += x * y; na += x * x; nb += y * y;
-    }
-    *out_dot = dot; *out_na = na; *out_nb = nb;
-}
-#endif
-
 float distance_jaccard(const GV_Vector *a, const GV_Vector *b) {
     if (!dist_args_ok(a, b)) return -1.0f;
 
     /* Continuous Tanimoto: dot / (|a|^2 + |b|^2 - dot). For binary inputs this is
      * exactly intersection/union. Both-zero vectors are identical (distance 0). */
-    float dot = 0.0f, na = 0.0f, nb = 0.0f;
-#ifdef __AVX2__
-    if ((dist_features() & GV_CPU_FEATURE_AVX2) && (dist_features() & GV_CPU_FEATURE_FMA)) {
-        jaccard_sums_avx2(a->data, b->data, a->dimension, &dot, &na, &nb);
-    } else
-#endif
-#ifdef GV_HAVE_NEON
-    if ((dist_features() & GV_CPU_FEATURE_NEON) && a->dimension >= 4) {
-        jaccard_sums_neon(a->data, b->data, a->dimension, &dot, &na, &nb);
-    } else
-#endif
-    for (size_t i = 0; i < a->dimension; i++) {
-        float x = a->data[i], y = b->data[i];
-        dot += x * y;
-        na  += x * x;
-        nb  += y * y;
-    }
+    float dot, na, nb;
+    gv_dot_norms(a->data, b->data, a->dimension, &dot, &na, &nb);
     float denom = na + nb - dot;
     if (denom <= 0.0f) return 0.0f;         /* a == b == 0 */
     float t = dot / denom;
@@ -707,13 +576,9 @@ float distance_scalar(const GV_Vector *a, const GV_Vector *b, GV_DistanceType ty
         case GV_DISTANCE_DOT_PRODUCT:
             return -vector_dot_scalar(a->data, b->data, a->dimension);
         case GV_DISTANCE_COSINE: {
-            float dot = vector_dot_scalar(a->data, b->data, a->dimension);
-            float norm_a = vector_norm_scalar(a->data, a->dimension);
-            float norm_b = vector_norm_scalar(b->data, b->dimension);
-            if (norm_a == 0.0f || norm_b == 0.0f) {
-                return 1.0f;
-            }
-            return 1.0f - (dot / (norm_a * norm_b));
+            float dot, na, nb;
+            dot_norms_scalar(a->data, b->data, a->dimension, &dot, &na, &nb);
+            return cosine_from_sums(dot, na, nb);
         }
         case GV_DISTANCE_HAMMING:
             /* Hamming has no SIMD variant; distance() is already scalar. */
@@ -742,7 +607,7 @@ static void dist_batch4_fallback(const float *q,
     cv.data = (float *)v3; *d3 = distance(&qv, &cv, type);
 }
 
-#if defined(__AVX2__) || defined(GV_HAVE_NEON)
+#if GV_HAVE_TARGET_AVX2 || defined(GV_HAVE_NEON)
 /**
  * @brief Fold the [i, dim) scalar remainder of the four candidates into the
  *        sums the SIMD body accumulated; COSINE also folds the query and
@@ -800,33 +665,15 @@ static void batch4_finalize(GV_DistanceType type,
         return;
     }
 }
-#endif /* __AVX2__ || GV_HAVE_NEON */
+#endif /* GV_HAVE_TARGET_AVX2 || GV_HAVE_NEON */
 
-void gv_distance_batch4(const float *q,
-                        const float *v0, const float *v1,
-                        const float *v2, const float *v3,
-                        size_t dim, GV_DistanceType type,
-                        float *d0, float *d1, float *d2, float *d3) {
-#ifdef __AVX2__
-    unsigned feats = dist_features();
-    /* Require FMA as well as AVX2: the EUCLIDEAN/DOT/COSINE batches below use
-     * _mm256_fmadd_ps, so gating on AVX2 alone would SIGILL on an AVX2-without-
-     * FMA CPU - every other kernel in this file checks both. */
-    if (!((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA)) || dim < 8) {
-        dist_batch4_fallback(q, v0, v1, v2, v3, dim, type, d0, d1, d2, d3);
-        return;
-    }
-    switch (type) {
-    case GV_DISTANCE_EUCLIDEAN:
-    case GV_DISTANCE_DOT_PRODUCT:
-    case GV_DISTANCE_COSINE:
-    case GV_DISTANCE_MANHATTAN:
-        break;
-    default:
-        dist_batch4_fallback(q, v0, v1, v2, v3, dim, type, d0, d1, d2, d3);
-        return;
-    }
-
+#if GV_HAVE_TARGET_AVX2
+/** Four-candidate distance batch for EUCLIDEAN/DOT/COSINE/MANHATTAN with AVX2/FMA (dim >= 8). */
+GV_TARGET_AVX2 static void dist_batch4_avx2(const float *q,
+                                            const float *v0, const float *v1,
+                                            const float *v2, const float *v3,
+                                            size_t dim, GV_DistanceType type,
+                                            float *d0, float *d1, float *d2, float *d3) {
     /* Four independent accumulators hide FMA latency across candidates. For
      * COSINE we also need each candidate's norm plus the shared query norm. */
     __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
@@ -870,11 +717,28 @@ void gv_distance_batch4(const float *q,
     batch4_scalar_tail(q, v0, v1, v2, v3, i, dim, type,
                        &s0, &s1, &s2, &s3, &q2, &c0, &c1, &c2, &c3);
     batch4_finalize(type, s0, s1, s2, s3, q2, c0, c1, c2, c3, d0, d1, d2, d3);
-    return;
+}
+#endif
+
+void gv_distance_batch4(const float *q,
+                        const float *v0, const float *v1,
+                        const float *v2, const float *v3,
+                        size_t dim, GV_DistanceType type,
+                        float *d0, float *d1, float *d2, float *d3) {
+#if GV_HAVE_TARGET_AVX2
+    {
+        unsigned feats = gv_cpu_features();
+        int supported = (type == GV_DISTANCE_EUCLIDEAN || type == GV_DISTANCE_DOT_PRODUCT ||
+                         type == GV_DISTANCE_COSINE || type == GV_DISTANCE_MANHATTAN);
+        if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA) && dim >= 8 && supported) {
+            dist_batch4_avx2(q, v0, v1, v2, v3, dim, type, d0, d1, d2, d3);
+            return;
+        }
+    }
 #endif
 #ifdef GV_HAVE_NEON
     {
-        unsigned feats = dist_features();
+        unsigned feats = gv_cpu_features();
         int supported = (type == GV_DISTANCE_EUCLIDEAN || type == GV_DISTANCE_DOT_PRODUCT ||
                          type == GV_DISTANCE_COSINE || type == GV_DISTANCE_MANHATTAN);
         if ((feats & GV_CPU_FEATURE_NEON) && dim >= 4 && supported) {
@@ -925,3 +789,31 @@ void gv_distance_batch4(const float *q,
     dist_batch4_fallback(q, v0, v1, v2, v3, dim, type, d0, d1, d2, d3);
 }
 
+
+float gv_distance_raw(const float *a, const float *b, size_t dim, GV_DistanceType type) {
+    GV_Vector va = {0}, vb = {0};
+    va.dimension = dim; va.data = (float *)a;
+    vb.dimension = dim; vb.data = (float *)b;
+    return distance(&va, &vb, type);
+}
+
+void gv_distance_gather(const float *q, const float *const *vecs, size_t n, size_t dim,
+                        GV_DistanceType type, float *out) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        gv_distance_batch4(q, vecs[i], vecs[i + 1], vecs[i + 2], vecs[i + 3], dim, type,
+                           &out[i], &out[i + 1], &out[i + 2], &out[i + 3]);
+    }
+    for (; i < n; ++i) out[i] = gv_distance_raw(q, vecs[i], dim, type);
+}
+
+void gv_distance_rows(const float *q, const float *base, size_t n, size_t dim,
+                      GV_DistanceType type, float *out) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float *r = base + i * dim;
+        gv_distance_batch4(q, r, r + dim, r + 2 * dim, r + 3 * dim, dim, type,
+                           &out[i], &out[i + 1], &out[i + 2], &out[i + 3]);
+    }
+    for (; i < n; ++i) out[i] = gv_distance_raw(q, base + i * dim, dim, type);
+}

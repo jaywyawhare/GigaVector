@@ -7,8 +7,14 @@
 #include "search/filter.h"
 #include "schema/metadata.h"
 #include "core/arena.h"
+#include "core/id_bitmap.h"
+#include "core/numfmt.h"
+#include "multimodal/metadata_index.h"
 
 #define GV_FILTER_ARENA_BYTES (64u * 1024u)
+#define GV_FILTER_MAX_DEPTH 64
+#define GV_FILTER_MAX_NODES 4096
+#define GV_FILTER_MAX_KEYS 16
 
 typedef enum {
     GV_FILTER_NODE_COMPARISON,
@@ -44,16 +50,20 @@ typedef struct GV_FilterNode {
     double numeric_value;
     double numeric_value2;        /* upper bound for BETWEEN; center lon for GEORADIUS */
     double numeric_value3;        /* radius for GEORADIUS; max lat for GEOBBOX */
-    double numeric_value4;        /* max lon for GEOBBOX */
+    double numeric_value4;
     char **values;               /* arena-allocated list for IN */
+    double *num_values;
     size_t n_values;
     int is_numeric;
+    int key_slot;
     GV_FilterOp op;
 } GV_FilterNode;
 
 struct GV_Filter {
     GV_FilterNode *root;
     GV_Arena arena;
+    const char *keys[GV_FILTER_MAX_KEYS];
+    size_t n_keys;
 };
 
 typedef struct {
@@ -100,6 +110,8 @@ typedef struct {
     GV_FilterLexer lexer;
     GV_FilterToken current;
     GV_Arena *arena;
+    int depth;
+    size_t nodes;
 } GV_FilterParser;
 
 static void filter_free_token(GV_FilterToken *tok) {
@@ -213,6 +225,15 @@ static GV_FilterToken filter_lexer_next(GV_Arena *arena, GV_FilterLexer *lx) {
             tok.type = TOK_ERROR;
             return tok;
         }
+        size_t w = 0;
+        for (size_t r = 0; r < len; r++) {
+            if (text[r] == '\\' && r + 1 < len &&
+                (text[r + 1] == '\\' || text[r + 1] == '"' || text[r + 1] == '\'')) {
+                r++;
+            }
+            text[w++] = text[r];
+        }
+        text[w] = '\0';
         lx->pos++;
 
         tok.type = TOK_STRING;
@@ -310,8 +331,9 @@ static int filter_expect(GV_FilterParser *p, GV_FilterTokenType type) {
     return 1;
 }
 
-static GV_FilterNode *filter_node_new(GV_Arena *arena, GV_FilterNodeType type) {
-    GV_FilterNode *n = (GV_FilterNode *)gv_arena_calloc(arena, 1, sizeof(GV_FilterNode));
+static GV_FilterNode *filter_node_new(GV_FilterParser *p, GV_FilterNodeType type) {
+    if (++p->nodes > GV_FILTER_MAX_NODES) return NULL;
+    GV_FilterNode *n = (GV_FilterNode *)gv_arena_calloc(p->arena, 1, sizeof(GV_FilterNode));
     if (!n) return NULL;
     n->type = type;
     return n;
@@ -321,8 +343,10 @@ static GV_FilterNode *filter_parse_expr(GV_FilterParser *p);
 
 static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
     if (p->current.type == TOK_LPAREN) {
+        if (++p->depth > GV_FILTER_MAX_DEPTH) return NULL;
         filter_parser_advance(p);
         GV_FilterNode *node = filter_parse_expr(p);
+        p->depth--;
         if (!node) return NULL;
         if (!filter_expect(p, TOK_RPAREN)) {
             return NULL;
@@ -356,15 +380,22 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
             if (p->current.type != TOK_RBRACK) return NULL;
         }
         filter_parser_advance(p); /* consume ] */
-        GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_COMPARISON);
+        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) return NULL;
         node->key = key;
         node->op = GV_FILTER_OP_IN;
         node->n_values = nv;
         node->values = (char **)gv_arena_alloc(p->arena,
                               (nv ? nv : 1) * sizeof(char *), sizeof(char *));
-        if (!node->values) return NULL;
-        for (size_t i = 0; i < nv; i++) node->values[i] = tmp[i];
+        node->num_values = (double *)gv_arena_alloc(p->arena,
+                              (nv ? nv : 1) * sizeof(double), sizeof(double));
+        if (!node->values || !node->num_values) return NULL;
+        for (size_t i = 0; i < nv; i++) {
+            char *end = NULL;
+            node->values[i] = tmp[i];
+            node->num_values[i] = tmp[i] ? gv_strtod_c(tmp[i], &end) : NAN;
+            if (tmp[i] && (end == tmp[i] || *end != '\0')) node->num_values[i] = NAN;
+        }
         return node;
     }
 
@@ -372,14 +403,14 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
     if (p->current.type == TOK_BETWEEN) {
         filter_parser_advance(p);
         if (p->current.type != TOK_NUMBER) return NULL;
-        double lo = strtod(p->current.text, NULL);
+        double lo = gv_strtod_c(p->current.text, NULL);
         filter_parser_advance(p);
         if (p->current.type != TOK_AND) return NULL;
         filter_parser_advance(p);
         if (p->current.type != TOK_NUMBER) return NULL;
-        double hi = strtod(p->current.text, NULL);
+        double hi = gv_strtod_c(p->current.text, NULL);
         filter_parser_advance(p);
-        GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_COMPARISON);
+        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) return NULL;
         node->key = key;
         node->op = GV_FILTER_OP_BETWEEN;
@@ -396,7 +427,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         double nums[3];
         for (int i = 0; i < 3; i++) {
             if (p->current.type != TOK_NUMBER) return NULL;
-            nums[i] = strtod(p->current.text, NULL);
+            nums[i] = gv_strtod_c(p->current.text, NULL);
             filter_parser_advance(p);
             if (i < 2) {
                 if (p->current.type != TOK_COMMA) return NULL;
@@ -404,13 +435,14 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
             }
         }
         if (nums[2] < 0) return NULL; /* radius must be non-negative */
-        GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_COMPARISON);
+        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) return NULL;
         node->key = key;
         node->op = GV_FILTER_OP_GEORADIUS;
         node->numeric_value = nums[0];   /* center lat  */
         node->numeric_value2 = nums[1];  /* center lon  */
         node->numeric_value3 = nums[2];  /* radius (m)  */
+        node->numeric_value4 = cos(nums[0] * (3.14159265358979323846 / 180.0));
         node->is_numeric = 1;
         return node;
     }
@@ -422,7 +454,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         double nums[4];
         for (int i = 0; i < 4; i++) {
             if (p->current.type != TOK_NUMBER) return NULL;
-            nums[i] = strtod(p->current.text, NULL);
+            nums[i] = gv_strtod_c(p->current.text, NULL);
             filter_parser_advance(p);
             if (i < 3) {
                 if (p->current.type != TOK_COMMA) return NULL;
@@ -430,7 +462,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
             }
         }
         if (nums[0] > nums[2] || nums[1] > nums[3]) return NULL; /* min must be <= max */
-        GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_COMPARISON);
+        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) return NULL;
         node->key = key;
         node->op = GV_FILTER_OP_GEOBBOX;
@@ -449,7 +481,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         if (p->current.type == TOK_NOT) { negate = 1; filter_parser_advance(p); }
         if (p->current.type != TOK_NULL) return NULL;
         filter_parser_advance(p);
-        GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_COMPARISON);
+        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) return NULL;
         node->key = key;
         node->op = negate ? GV_FILTER_OP_ISNOTNULL : GV_FILTER_OP_ISNULL;
@@ -487,7 +519,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         p->current.text = NULL;
         filter_parser_advance(p);
 
-        GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_COMPARISON);
+        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) {
             return NULL;
         }
@@ -507,7 +539,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
     GV_FilterTokenType vtype = p->current.type;
     filter_parser_advance(p);
 
-    GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_COMPARISON);
+    GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
     if (!node) {
         return NULL;
     }
@@ -516,7 +548,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
     node->op = op;
     if (vtype == TOK_NUMBER) {
         char *endptr = NULL;
-        node->numeric_value = strtod(node->value, &endptr);
+        node->numeric_value = gv_strtod_c(node->value, &endptr);
         node->is_numeric = 1;
     } else {
         node->is_numeric = 0;
@@ -526,10 +558,12 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
 
 static GV_FilterNode *filter_parse_not(GV_FilterParser *p) {
     if (p->current.type == TOK_NOT) {
+        if (++p->depth > GV_FILTER_MAX_DEPTH) return NULL;
         filter_parser_advance(p);
         GV_FilterNode *child = filter_parse_not(p);
+        p->depth--;
         if (!child) return NULL;
-        GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_NOT);
+        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_NOT);
         if (!node) {
             return NULL;
         }
@@ -548,7 +582,7 @@ static GV_FilterNode *filter_parse_and(GV_FilterParser *p) {
         if (!right) {
             return NULL;
         }
-        GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_AND);
+        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_AND);
         if (!node) {
             return NULL;
         }
@@ -568,7 +602,7 @@ static GV_FilterNode *filter_parse_expr(GV_FilterParser *p) {
         if (!right) {
             return NULL;
         }
-        GV_FilterNode *node = filter_node_new(p->arena, GV_FILTER_NODE_OR);
+        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_OR);
         if (!node) {
             return NULL;
         }
@@ -577,6 +611,25 @@ static GV_FilterNode *filter_parse_expr(GV_FilterParser *p) {
         left = node;
     }
     return left;
+}
+
+/** @brief Assign every comparison node a per-filter key slot so evaluation resolves each key once. */
+static void filter_intern_keys(GV_Filter *filter, GV_FilterNode *node) {
+    if (!node) return;
+    if (node->type == GV_FILTER_NODE_COMPARISON) {
+        node->key_slot = -1;
+        for (size_t i = 0; i < filter->n_keys; i++) {
+            if (strcmp(filter->keys[i], node->key) == 0) { node->key_slot = (int)i; return; }
+        }
+        if (filter->n_keys < GV_FILTER_MAX_KEYS) {
+            filter->keys[filter->n_keys] = node->key;
+            node->key_slot = (int)filter->n_keys++;
+        }
+        return;
+    }
+    filter_intern_keys(filter, node->left);
+    filter_intern_keys(filter, node->right);
+    filter_intern_keys(filter, node->child);
 }
 
 GV_Filter *filter_parse(const char *expr) {
@@ -600,6 +653,8 @@ GV_Filter *filter_parse(const char *expr) {
     parser.current.type = TOK_EOF;
     parser.current.text = NULL;
     parser.arena = &filter->arena;
+    parser.depth = 0;
+    parser.nodes = 0;
     filter_parser_advance(&parser);
 
     GV_FilterNode *root = filter_parse_expr(&parser);
@@ -612,144 +667,278 @@ GV_Filter *filter_parse(const char *expr) {
     filter_free_token(&parser.current);
 
     filter->root = root;
+    filter_intern_keys(filter, root);
     return filter;
 }
 
-static int filter_eval_node(const GV_FilterNode *node, const GV_Vector *vector) {
-    if (!node || !vector) {
-        return -1;
+typedef struct {
+    const char *val;
+    double num;
+    unsigned char parsed;
+    unsigned char has_num;
+    unsigned char full_num;
+} GV_FilterValue;
+
+typedef struct {
+    const GV_Metadata *meta;
+    GV_FilterValue slots[GV_FILTER_MAX_KEYS];
+    unsigned char resolved[GV_FILTER_MAX_KEYS];
+} GV_FilterEvalCtx;
+
+/** @brief First value stored under @p key in a metadata list, or NULL. */
+static const char *filter_meta_lookup(const GV_Metadata *m, const char *key) {
+    for (; m; m = m->next) {
+        if (m->key && m->key[0] == key[0] && strcmp(m->key, key) == 0) return m->value;
     }
+    return NULL;
+}
+
+static void filter_value_parse(GV_FilterValue *fv) {
+    if (fv->parsed) return;
+    fv->parsed = 1;
+    if (!fv->val) return;
+    char *end = NULL;
+    fv->num = gv_strtod_c(fv->val, &end);
+    fv->has_num = end != fv->val;
+    fv->full_num = fv->has_num && *end == '\0';
+}
+
+/** @brief Parse "lat,lon"; 0 on success. */
+static int filter_parse_latlon(const char *v, double *lat, double *lon) {
+    char *e1 = NULL;
+    *lat = gv_strtod_c(v, &e1);
+    if (e1 == v || *e1 != ',') return -1;
+    char *e2 = NULL;
+    *lon = gv_strtod_c(e1 + 1, &e2);
+    return e2 == e1 + 1 ? -1 : 0;
+}
+
+/** @brief Apply comparison @p node to a present value; shared by row evaluation and index-side bitmap building. */
+static int filter_compare(const GV_FilterNode *node, GV_FilterValue *fv) {
+    const char *meta_val = fv->val;
+    switch (node->op) {
+    case GV_FILTER_OP_ISNULL:
+        return meta_val[0] == '\0';
+    case GV_FILTER_OP_ISNOTNULL:
+        return meta_val[0] != '\0';
+    case GV_FILTER_OP_IN:
+        filter_value_parse(fv);
+        for (size_t i = 0; i < node->n_values; i++) {
+            const char *cand = node->values[i];
+            if (!cand) continue;
+            if (strcmp(meta_val, cand) == 0) return 1;
+            if (fv->full_num && fv->num == node->num_values[i]) return 1;
+        }
+        return 0;
+    case GV_FILTER_OP_BETWEEN:
+        filter_value_parse(fv);
+        if (!fv->has_num) return 0;
+        return fv->num >= node->numeric_value && fv->num <= node->numeric_value2;
+    case GV_FILTER_OP_GEORADIUS: {
+        double lat, lon;
+        if (filter_parse_latlon(meta_val, &lat, &lon) != 0) return 0;
+        const double R = 6371000.0;
+        const double rad = 3.14159265358979323846 / 180.0;
+        double dlat = (lat - node->numeric_value) * rad;
+        double dlon = (lon - node->numeric_value2) * rad;
+        double a = sin(dlat / 2) * sin(dlat / 2) +
+                   node->numeric_value4 * cos(lat * rad) * sin(dlon / 2) * sin(dlon / 2);
+        double dist = 2.0 * R * atan2(sqrt(a), sqrt(1.0 - a));
+        return dist <= node->numeric_value3;
+    }
+    case GV_FILTER_OP_GEOBBOX: {
+        double lat, lon;
+        if (filter_parse_latlon(meta_val, &lat, &lon) != 0) return 0;
+        return lat >= node->numeric_value && lat <= node->numeric_value3 &&
+               lon >= node->numeric_value2 && lon <= node->numeric_value4;
+    }
+    case GV_FILTER_OP_CONTAINS:
+        return node->value ? strstr(meta_val, node->value) != NULL : 0;
+    case GV_FILTER_OP_PREFIX:
+        return node->value ? strncmp(meta_val, node->value, strlen(node->value)) == 0 : 0;
+    default:
+        break;
+    }
+    if (node->is_numeric) {
+        filter_value_parse(fv);
+        if (!fv->has_num) return 0;
+        double v = fv->num, ref = node->numeric_value;
+        switch (node->op) {
+        case GV_FILTER_OP_EQ: return v == ref;
+        case GV_FILTER_OP_NE: return v != ref;
+        case GV_FILTER_OP_LT: return v < ref;
+        case GV_FILTER_OP_LE: return v <= ref;
+        case GV_FILTER_OP_GT: return v > ref;
+        case GV_FILTER_OP_GE: return v >= ref;
+        default: return 0;
+        }
+    }
+    if (!node->value) return 0;
+    int cmp = strcmp(meta_val, node->value);
+    if (node->op == GV_FILTER_OP_EQ) return cmp == 0;
+    if (node->op == GV_FILTER_OP_NE) return cmp != 0;
+    return 0;
+}
+
+/** @brief Resolve (once per evaluation) the value of a comparison node's key. */
+static GV_FilterValue *filter_ctx_value(GV_FilterEvalCtx *ctx, const GV_FilterNode *node,
+                                        GV_FilterValue *scratch) {
+    int slot = node->key_slot;
+    if (slot < 0) {
+        memset(scratch, 0, sizeof(*scratch));
+        scratch->val = filter_meta_lookup(ctx->meta, node->key);
+        return scratch;
+    }
+    if (!ctx->resolved[slot]) {
+        ctx->resolved[slot] = 1;
+        memset(&ctx->slots[slot], 0, sizeof(ctx->slots[slot]));
+        ctx->slots[slot].val = filter_meta_lookup(ctx->meta, node->key);
+    }
+    return &ctx->slots[slot];
+}
+
+static int filter_eval_node(const GV_FilterNode *node, GV_FilterEvalCtx *ctx) {
+    if (!node) return -1;
     switch (node->type) {
     case GV_FILTER_NODE_AND: {
-        int l = filter_eval_node(node->left, vector);
+        int l = filter_eval_node(node->left, ctx);
         if (l <= 0) return l;
-        int r = filter_eval_node(node->right, vector);
+        int r = filter_eval_node(node->right, ctx);
         if (r < 0) return r;
         return l && r;
     }
     case GV_FILTER_NODE_OR: {
-        int l = filter_eval_node(node->left, vector);
+        int l = filter_eval_node(node->left, ctx);
         if (l < 0) return l;
         if (l == 1) return 1;
-        int r = filter_eval_node(node->right, vector);
+        int r = filter_eval_node(node->right, ctx);
         if (r < 0) return r;
         return r ? 1 : 0;
     }
     case GV_FILTER_NODE_NOT: {
-        int v = filter_eval_node(node->child, vector);
+        int v = filter_eval_node(node->child, ctx);
         if (v < 0) return v;
         return v ? 0 : 1;
     }
     case GV_FILTER_NODE_COMPARISON: {
-        const char *meta_val = vector_get_metadata(vector, node->key);
-        /* Presence tests must run before the missing-key early return: a key is
-         * NULL when absent or stored as an empty string. */
-        if (node->op == GV_FILTER_OP_ISNULL) {
-            return (!meta_val || meta_val[0] == '\0') ? 1 : 0;
-        }
-        if (node->op == GV_FILTER_OP_ISNOTNULL) {
-            return (meta_val && meta_val[0] != '\0') ? 1 : 0;
-        }
-        if (!meta_val) {
-            return 0;
-        }
-        if (node->op == GV_FILTER_OP_IN) {
-            for (size_t i = 0; i < node->n_values; i++) {
-                const char *cand = node->values[i];
-                if (!cand) continue;
-                if (strcmp(meta_val, cand) == 0) return 1;
-                /* numeric-equality fallback when both sides parse as numbers */
-                char *e1 = NULL, *e2 = NULL;
-                double a = strtod(meta_val, &e1);
-                double b = strtod(cand, &e2);
-                if (e1 != meta_val && *e1 == '\0' && e2 != cand && *e2 == '\0' && a == b)
-                    return 1;
-            }
-            return 0;
-        }
-        if (node->op == GV_FILTER_OP_BETWEEN) {
-            char *endptr = NULL;
-            double v = strtod(meta_val, &endptr);
-            if (endptr == meta_val) return 0;
-            return (v >= node->numeric_value && v <= node->numeric_value2) ? 1 : 0;
-        }
-        if (node->op == GV_FILTER_OP_GEORADIUS) {
-            /* meta_val is "lat,lon"; match if within numeric_value3 meters of the
-             * center via the haversine great-circle distance. */
-            char *e1 = NULL;
-            double lat = strtod(meta_val, &e1);
-            if (e1 == meta_val || *e1 != ',') return 0;
-            char *e2 = NULL;
-            double lon = strtod(e1 + 1, &e2);
-            if (e2 == e1 + 1) return 0;
-            const double R = 6371000.0; /* Earth mean radius, meters */
-            const double rad = 3.14159265358979323846 / 180.0;
-            double dlat = (lat - node->numeric_value) * rad;
-            double dlon = (lon - node->numeric_value2) * rad;
-            double a = sin(dlat / 2) * sin(dlat / 2) +
-                       cos(node->numeric_value * rad) * cos(lat * rad) *
-                           sin(dlon / 2) * sin(dlon / 2);
-            double dist = 2.0 * R * atan2(sqrt(a), sqrt(1.0 - a));
-            return dist <= node->numeric_value3 ? 1 : 0;
-        }
-        if (node->op == GV_FILTER_OP_GEOBBOX) {
-            /* meta_val is "lat,lon"; match if inside [minLat,maxLat]x[minLon,maxLon]. */
-            char *e1 = NULL;
-            double lat = strtod(meta_val, &e1);
-            if (e1 == meta_val || *e1 != ',') return 0;
-            char *e2 = NULL;
-            double lon = strtod(e1 + 1, &e2);
-            if (e2 == e1 + 1) return 0;
-            return (lat >= node->numeric_value && lat <= node->numeric_value3 &&
-                    lon >= node->numeric_value2 && lon <= node->numeric_value4)
-                       ? 1 : 0;
-        }
-        if (node->op == GV_FILTER_OP_CONTAINS) {
-            if (!node->value) return 0;
-            return strstr(meta_val, node->value) != NULL;
-        }
-        if (node->op == GV_FILTER_OP_PREFIX) {
-            if (!node->value) return 0;
-            size_t want = strlen(node->value);
-            return strncmp(meta_val, node->value, want) == 0;
-        }
-        if (node->is_numeric) {
-            char *endptr = NULL;
-            double v = strtod(meta_val, &endptr);
-            if (endptr == meta_val) {
-                return 0;
-            }
-            double ref = node->numeric_value;
-            switch (node->op) {
-            case GV_FILTER_OP_EQ: return v == ref;
-            case GV_FILTER_OP_NE: return v != ref;
-            case GV_FILTER_OP_LT: return v < ref;
-            case GV_FILTER_OP_LE: return v <= ref;
-            case GV_FILTER_OP_GT: return v > ref;
-            case GV_FILTER_OP_GE: return v >= ref;
-            default: return 0;
-            }
-        } else {
-            if (!node->value) return 0;
-            int cmp = strcmp(meta_val, node->value);
-            switch (node->op) {
-            case GV_FILTER_OP_EQ: return cmp == 0;
-            case GV_FILTER_OP_NE: return cmp != 0;
-            default:
-                return 0;
-            }
-        }
+        GV_FilterValue scratch;
+        GV_FilterValue *fv = filter_ctx_value(ctx, node, &scratch);
+        if (!fv->val) return node->op == GV_FILTER_OP_ISNULL ? 1 : 0;
+        return filter_compare(node, fv) ? 1 : 0;
     }
     default:
         return -1;
     }
 }
 
+int filter_eval_metadata(const GV_Filter *filter, const GV_Metadata *metadata) {
+    if (!filter || !filter->root) return -1;
+    GV_FilterEvalCtx ctx;
+    ctx.meta = metadata;
+    memset(ctx.resolved, 0, sizeof(ctx.resolved));
+    return filter_eval_node(filter->root, &ctx);
+}
+
 int filter_eval(const GV_Filter *filter, const GV_Vector *vector) {
     if (!filter || !filter->root || !vector) {
         return -1;
     }
-    return filter_eval_node(filter->root, vector);
+    return filter_eval_metadata(filter, vector->metadata);
+}
+
+typedef struct {
+    const GV_FilterNode *node;
+    GV_IdBitmap *out;
+    int failed;
+} GV_FilterBitmapScan;
+
+/** @brief Union the posting of every indexed value of the node's key that satisfies the comparison. */
+static int filter_bitmap_visit(const char *value, const GV_IdBitmap *ids, void *ctx) {
+    GV_FilterBitmapScan *scan = (GV_FilterBitmapScan *)ctx;
+    GV_FilterValue fv;
+    memset(&fv, 0, sizeof(fv));
+    fv.val = value;
+    if (filter_compare(scan->node, &fv) && gv_id_bitmap_or_into(scan->out, ids) != 0) {
+        scan->failed = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/** @brief Candidate bitmap for @p node; NULL when the index cannot bound it. *exact is cleared when it is only a superset. */
+static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_MetadataIndex *mi,
+                                       int *exact) {
+    if (!node) return NULL;
+    switch (node->type) {
+    case GV_FILTER_NODE_COMPARISON: {
+        if (node->op == GV_FILTER_OP_ISNULL) return NULL;
+        if (node->op == GV_FILTER_OP_EQ && !node->is_numeric && node->value) {
+            const GV_IdBitmap *posting = metadata_index_query_bitmap(mi, node->key, node->value);
+            return posting ? gv_id_bitmap_clone(posting) : gv_id_bitmap_create();
+        }
+        GV_FilterBitmapScan scan = { node, gv_id_bitmap_create(), 0 };
+        if (!scan.out) return NULL;
+        if (metadata_index_foreach_key(mi, node->key, filter_bitmap_visit, &scan) != 0 || scan.failed) {
+            gv_id_bitmap_free(scan.out);
+            return NULL;
+        }
+        return scan.out;
+    }
+    case GV_FILTER_NODE_AND: {
+        int le = 1, re = 1;
+        GV_IdBitmap *l = filter_node_bitmap(node->left, mi, &le);
+        GV_IdBitmap *r = filter_node_bitmap(node->right, mi, &re);
+        if (l && r) {
+            GV_IdBitmap *both = gv_id_bitmap_and(l, r);
+            gv_id_bitmap_free(l);
+            gv_id_bitmap_free(r);
+            if (!both) return NULL;
+            *exact = *exact && le && re;
+            return both;
+        }
+        *exact = 0;
+        return l ? l : r;
+    }
+    case GV_FILTER_NODE_OR: {
+        int le = 1, re = 1;
+        GV_IdBitmap *l = filter_node_bitmap(node->left, mi, &le);
+        GV_IdBitmap *r = l ? filter_node_bitmap(node->right, mi, &re) : NULL;
+        if (!l || !r) {
+            gv_id_bitmap_free(l);
+            gv_id_bitmap_free(r);
+            return NULL;
+        }
+        if (gv_id_bitmap_or_into(l, r) != 0) {
+            gv_id_bitmap_free(l);
+            gv_id_bitmap_free(r);
+            return NULL;
+        }
+        gv_id_bitmap_free(r);
+        *exact = *exact && le && re;
+        return l;
+    }
+    default:
+        return NULL;
+    }
+}
+
+GV_IdBitmap *filter_build_bitmap(const GV_Filter *filter, const struct GV_MetadataIndex *index,
+                                 int *exact) {
+    int ex = 1;
+    GV_IdBitmap *b = (filter && filter->root && index) ? filter_node_bitmap(filter->root, index, &ex)
+                                                       : NULL;
+    if (exact) *exact = b ? ex : 0;
+    return b;
+}
+
+int filter_single_equality(const GV_Filter *filter, const char **key, const char **value) {
+    if (!filter || !filter->root) return 0;
+    const GV_FilterNode *n = filter->root;
+    if (n->type != GV_FILTER_NODE_COMPARISON || n->op != GV_FILTER_OP_EQ || n->is_numeric || !n->value)
+        return 0;
+    if (key) *key = n->key;
+    if (value) *value = n->value;
+    return 1;
 }
 
 void filter_destroy(GV_Filter *filter) {

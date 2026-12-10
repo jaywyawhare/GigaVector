@@ -1,6 +1,7 @@
 #ifndef GIGAVECTOR_GV_DISTANCE_H
 #define GIGAVECTOR_GV_DISTANCE_H
 
+#include <math.h>
 #include <stddef.h>
 
 #include "core/types.h"
@@ -107,6 +108,22 @@ float distance(const GV_Vector *a, const GV_Vector *b, GV_DistanceType type);
  */
 float distance_scalar(const GV_Vector *a, const GV_Vector *b, GV_DistanceType type);
 
+/** @brief Map a @p type distance to a similarity in [0, 1] where larger means closer. */
+static inline float gv_distance_to_similarity(float dist, GV_DistanceType type) {
+    switch (type) {
+        case GV_DISTANCE_COSINE:
+            return 1.0f - dist / 2.0f;
+        case GV_DISTANCE_DOT_PRODUCT:
+            return 1.0f / (1.0f + expf(dist));
+        default:
+            return 1.0f / (1.0f + (dist < 0.0f ? 0.0f : dist));
+    }
+}
+
+/** @brief Compute a.b, |a|^2 and |b|^2 of two @p dim float arrays in one pass. */
+void gv_dot_norms(const float *a, const float *b, size_t dim,
+                  float *dot, float *na, float *nb);
+
 /**
  * @brief Compute one query's distance to four candidate vectors at once.
  *
@@ -123,9 +140,27 @@ void gv_distance_batch4(const float *q,
                         size_t dim, GV_DistanceType type,
                         float *d0, float *d1, float *d2, float *d3);
 
+/** @brief ::distance over two raw @p dim float arrays. */
+float gv_distance_raw(const float *a, const float *b, size_t dim, GV_DistanceType type);
+
+/** @brief Distances from @p q to @p n vectors given by pointer. */
+void gv_distance_gather(const float *q, const float *const *vecs, size_t n, size_t dim,
+                        GV_DistanceType type, float *out);
+
+/** @brief Distances from @p q to @p n contiguous row-major vectors starting at @p base. */
+void gv_distance_rows(const float *q, const float *base, size_t n, size_t dim,
+                      GV_DistanceType type, float *out);
+
+/** @brief Cosine similarity of two @p dim float arrays; 0 when either norm is near zero. */
+static inline float cosine_similarity(const float *a, const float *b, size_t dim) {
+    float dot, na, nb;
+    gv_dot_norms(a, b, dim, &dot, &na, &nb);
+    if (na < 1e-12f || nb < 1e-12f) return 0.0f;
+    return dot / (sqrtf(na) * sqrtf(nb));
+}
+
 #ifdef __cplusplus
 }
 #endif
 
 #endif
-

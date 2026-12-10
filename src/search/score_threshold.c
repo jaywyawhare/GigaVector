@@ -6,6 +6,7 @@
 #include "search/score_threshold.h"
 #include "core/scope.h"
 #include "storage/database.h"
+#include "storage/db_index_ops.h"
 
 /*
  * All distance metrics in GigaVector are stored so that lower values indicate
@@ -50,39 +51,53 @@ int db_search_with_threshold(const void *db, const float *query_data, size_t k,
     }
 
     const GV_Database *database = (const GV_Database *)db;
-
-    /* Heap-allocate: db_search() resets the TLS scratch arena on entry, which
-     * would clobber a TLS-allocated results buffer. */
     GV_SearchResult *search_results =
         (GV_SearchResult *)gv_calloc(k, sizeof(GV_SearchResult));
-    int search_results_on_heap = 1;
     if (!search_results) return -1;
 
-    int found = db_search(database, query_data, k, search_results,
-                             (GV_DistanceType)distance_type);
+    int found = db_search_ids(database, query_data, k, search_results,
+                              (GV_DistanceType)distance_type);
     if (found < 0) {
-        if (search_results_on_heap) {
-            gv_free(search_results);
-        }
+        gv_free(search_results);
         return -1;
     }
-
-    /* db_search returns fresh heap copies of each result vector owned by the
-     * caller; this API only surfaces index/distance, so free them all. */
-    gv_search_results_free(search_results, (size_t)found);
 
     size_t passed = 0;
     for (int i = 0; i < found; i++) {
         float dist = search_results[i].distance;
         if (threshold_passes(dist, score_threshold, distance_type)) {
-            results[passed].index = search_results[i].id;  /* real vector id, not the rank position */
+            results[passed].index = search_results[i].id;
             results[passed].distance = dist;
             passed++;
         }
     }
-
-    if (search_results_on_heap) {
-        gv_free(search_results);
-    }
+    gv_free(search_results);
     return (int)passed;
+}
+
+size_t gv_autocut(const float *distances, size_t count, int jumps) {
+    if (distances == NULL || count <= 2 || jumps <= 0) {
+        return count;
+    }
+    float first = distances[0];
+    float last = distances[count - 1];
+    float span = last - first;
+    if (!(span > 0.0f)) {
+        return count;
+    }
+    float step = 1.0f / (float)(count - 1);
+    float prev = 0.0f, cur = 0.0f;
+    int seen = 0;
+    for (size_t i = 0; i < count; i++) {
+        float norm = (last - distances[i]) / span;
+        float diff = norm - (1.0f - (float)i * step);
+        if (i >= 2 && cur > prev && cur > diff) {
+            if (++seen >= jumps) {
+                return i;
+            }
+        }
+        prev = cur;
+        cur = diff;
+    }
+    return count;
 }

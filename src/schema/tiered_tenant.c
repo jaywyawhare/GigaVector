@@ -124,7 +124,7 @@ static void qps_tracker_advance(QPSTracker *q, uint64_t now) {
         return;
     }
 
-    for (uint64_t i = 0; i < elapsed; i++) {
+    for (uint64_t i = 1; i <= elapsed; i++) {
         size_t slot = (size_t)((q->base_time + i) % QPS_SLOTS);
         q->total -= q->counts[slot];
         q->counts[slot] = 0;
@@ -143,13 +143,17 @@ static void qps_tracker_record(QPSTracker *q) {
     q->total++;
 }
 
-/**
- * @brief Compute average QPS over the sliding window.
- */
-static double qps_tracker_average(QPSTracker *q) {
+/** @brief Average QPS over the sliding window at the current time, without mutating the tracker. */
+static double qps_tracker_average(const QPSTracker *q) {
+    if (q->base_time == 0) return 0.0;
     uint64_t now = now_seconds();
-    qps_tracker_advance(q, now);
-    return (double)q->total / (double)QPS_SLOTS;
+    uint64_t elapsed = now > q->base_time ? now - q->base_time : 0;
+    if (elapsed >= QPS_SLOTS) return 0.0;
+    uint64_t total = q->total;
+    for (uint64_t i = 1; i <= elapsed; i++) {
+        total -= q->counts[(q->base_time + i) % QPS_SLOTS];
+    }
+    return (double)total / (double)QPS_SLOTS;
 }
 
 void tiered_config_init(GV_TieredTenantConfig *config) {

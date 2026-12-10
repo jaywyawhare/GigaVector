@@ -10,6 +10,7 @@
 
 #include "search/cross_encoder_rerank.h"
 #include "multimodal/onnx.h"
+#include "core/heap.h"
 #include "core/memory.h"
 
 #include <stdlib.h>
@@ -26,83 +27,36 @@ struct GV_CrossEncoder {
     int           using_fallback;
 };
 
-/* ── Simple term bag for fallback scoring ──────────────────────────────── */
-
 typedef struct {
-    char  words[CE_MAX_TERMS][CE_MAX_TOKEN_LEN];
-    float tf[CE_MAX_TERMS];
-    int   count;
-} TermBag;
+    char   word[CE_MAX_TOKEN_LEN];
+    size_t len;
+} CETerm;
 
-static void termbag_init(TermBag *bag) {
-    bag->count = 0;
-}
-
-static void termbag_add(TermBag *bag, const char *word) {
-    if (bag->count >= CE_MAX_TERMS) return;
-
-    for (int i = 0; i < bag->count; i++) {
-        if (strcmp(bag->words[i], word) == 0) {
-            bag->tf[i] += 1.0f;
-            return;
-        }
-    }
-
-    size_t len = strlen(word);
-    if (len >= CE_MAX_TOKEN_LEN) len = CE_MAX_TOKEN_LEN - 1;
-    memcpy(bag->words[bag->count], word, len);
-    bag->words[bag->count][len] = '\0';
-    bag->tf[bag->count] = 1.0f;
-    bag->count++;
-}
-
-static float termbag_tf(const TermBag *bag, const char *word) {
-    for (int i = 0; i < bag->count; i++) {
-        if (strcmp(bag->words[i], word) == 0) return bag->tf[i];
-    }
-    return 0.0f;
-}
-
-static void tokenize_to_bag(const char *text, TermBag *bag) {
-    termbag_init(bag);
-    if (!text) return;
-
-    const char *p = text;
-    while (*p) {
+/** Return the next lowercase alphabetic token of at least 3 letters from @p *pp into @p token, or 0 at end of text. */
+static size_t next_token(const char **pp, char *token) {
+    const char *p = *pp;
+    for (;;) {
         while (*p && !isalpha((unsigned char)*p)) p++;
-        if (!*p) break;
-
-        char token[CE_MAX_TOKEN_LEN];
-        size_t tlen = 0;
-        while (*p && isalpha((unsigned char)*p) &&
-               tlen < CE_MAX_TOKEN_LEN - 1) {
-            token[tlen++] = (char)tolower((unsigned char)*p);
-            p++;
+        if (!*p) {
+            *pp = p;
+            return 0;
         }
+        size_t tlen = 0;
+        while (*p && isalpha((unsigned char)*p) && tlen < CE_MAX_TOKEN_LEN - 1)
+            token[tlen++] = (char)tolower((unsigned char)*p++);
         token[tlen] = '\0';
         if (tlen >= 3) {
-            termbag_add(bag, token);
+            *pp = p;
+            return tlen;
         }
     }
 }
 
-/**
- * @brief TF-IDF overlap score of a document against the query.
- *
- * Per query term: document_tf * idf[term], where idf is the real inverse
- * document frequency computed across the reranked batch (see the batch loop).
- * Normalised by query length.
- */
-static float fallback_score(const TermBag *query, const TermBag *doc, const float *idf) {
-    if (query->count == 0) return 0.0f;
-
-    float score = 0.0f;
-    for (int i = 0; i < query->count; i++) {
-        float doc_tf = termbag_tf(doc, query->words[i]);
-        if (doc_tf > 0.0f) score += doc_tf * idf[i];
-    }
-
-    return score / (float)query->count;
+/** Index of @p token among the @p count query terms, or -1. */
+static int find_term(const CETerm *terms, size_t count, const char *token, size_t len) {
+    for (size_t i = 0; i < count; i++)
+        if (terms[i].len == len && memcmp(terms[i].word, token, len) == 0) return (int)i;
+    return -1;
 }
 
 /* ── Public API ────────────────────────────────────────────────────────── */
@@ -150,50 +104,66 @@ int cross_encoder_rerank_batch(GV_CrossEncoder *ce, const char *query,
         return onnx_rerank(ce->model, query, document_texts, doc_count, out_scores);
     }
 
-    /* Fallback: TF-IDF overlap scoring with a real IDF computed over this batch
-     * (the only corpus the reranker has). Memory stays constant in doc_count:
-     * pass 1 counts document frequency per query term with one reused bag; pass
-     * 2 re-tokenises each document to score it. */
-    TermBag qbag;
-    tokenize_to_bag(query, &qbag);
-
-    size_t df[CE_MAX_TERMS];
-    for (int t = 0; t < qbag.count; t++) df[t] = 0;
-    for (size_t i = 0; i < doc_count; i++) {
-        TermBag dbag;
-        tokenize_to_bag(document_texts[i], &dbag);
-        for (int t = 0; t < qbag.count; t++)
-            if (termbag_tf(&dbag, qbag.words[t]) > 0.0f) df[t]++;
+    size_t qlen = strlen(query);
+    size_t qcap = qlen / 3 + 1 < CE_MAX_TERMS ? qlen / 3 + 1 : CE_MAX_TERMS;
+    CETerm *terms = (CETerm *)gv_alloc(qcap * sizeof(CETerm));
+    if (!terms) return -1;
+    size_t qcount = 0;
+    char token[CE_MAX_TOKEN_LEN];
+    const char *p = query;
+    size_t tlen;
+    while (qcount < qcap && (tlen = next_token(&p, token)) != 0) {
+        if (find_term(terms, qcount, token, tlen) >= 0) continue;
+        memcpy(terms[qcount].word, token, tlen + 1);
+        terms[qcount++].len = tlen;
+    }
+    if (qcount == 0) {
+        gv_free(terms);
+        memset(out_scores, 0, doc_count * sizeof(float));
+        return 0;
     }
 
-    float idf[CE_MAX_TERMS];
-    for (int t = 0; t < qbag.count; t++) /* smoothed IDF: rarer-in-batch weighs more, always >= 0 */
-        idf[t] = logf(((float)doc_count + 1.0f) / ((float)df[t] + 1.0f)) + 1.0f;
-
+    float *tf = (float *)gv_calloc(doc_count * qcount + 2 * qcount, sizeof(float));
+    if (!tf) {
+        gv_free(terms);
+        return -1;
+    }
+    float *df = tf + doc_count * qcount;
+    float *idf = df + qcount;
     for (size_t i = 0; i < doc_count; i++) {
-        TermBag dbag;
-        tokenize_to_bag(document_texts[i], &dbag);
-        out_scores[i] = fallback_score(&qbag, &dbag, idf);
+        float *row = tf + i * qcount;
+        p = document_texts[i] ? document_texts[i] : "";
+        while ((tlen = next_token(&p, token)) != 0) {
+            int t = find_term(terms, qcount, token, tlen);
+            if (t >= 0 && row[t]++ == 0.0f) df[t] += 1.0f;
+        }
+    }
+    for (size_t t = 0; t < qcount; t++)
+        idf[t] = logf(((float)doc_count + 1.0f) / (df[t] + 1.0f)) + 1.0f;
+    for (size_t i = 0; i < doc_count; i++) {
+        const float *row = tf + i * qcount;
+        float score = 0.0f;
+        for (size_t t = 0; t < qcount; t++) score += row[t] * idf[t];
+        out_scores[i] = score / (float)qcount;
     }
 
+    gv_free(tf);
+    gv_free(terms);
     return 0;
 }
 
-/* Comparison struct for sorting results with their scores. */
 typedef struct {
     size_t index;
     float  score;
 } CEScoreEntry;
 
+/** Order entries by score descending, then by original position. */
 static int compare_scores_desc(const void *a, const void *b) {
     const CEScoreEntry *ea = (const CEScoreEntry *)a;
     const CEScoreEntry *eb = (const CEScoreEntry *)b;
     if (eb->score > ea->score) return  1;
     if (eb->score < ea->score) return -1;
-    /* Stable tiebreak: preserve original result order for equal scores. */
-    if (ea->index < eb->index) return -1;
-    if (ea->index > eb->index) return  1;
-    return 0;
+    return (ea->index > eb->index) - (ea->index < eb->index);
 }
 
 int cross_encoder_rerank(GV_CrossEncoder *ce, const char *query,
@@ -202,68 +172,36 @@ int cross_encoder_rerank(GV_CrossEncoder *ce, const char *query,
     if (!ce || !query || !results || !text_getter) return -1;
     if (count == 0) return 0;
 
-    /* Extract texts via callback */
     const char **texts = (const char **)gv_calloc(count, sizeof(char *));
     CEScoreEntry *entries = (CEScoreEntry *)gv_calloc(count, sizeof(CEScoreEntry));
-    if (!texts || !entries) {
-        gv_free(texts);
-        gv_free(entries);
-        return -1;
-    }
+    float *scores = (float *)gv_calloc(count, sizeof(float));
+    GV_SearchResult *tmp = (GV_SearchResult *)gv_calloc(count, sizeof(GV_SearchResult));
+    int rc = -1;
+    if (!texts || !entries || !scores || !tmp) goto out;
 
     for (size_t i = 0; i < count; i++) {
         texts[i] = text_getter(i, user_data);
         if (!texts[i]) texts[i] = "";
-        entries[i].index = i;
     }
+    if (cross_encoder_rerank_batch(ce, query, texts, count, scores) != 0) goto out;
 
-    /* Score all documents */
-    float *scores = (float *)gv_calloc(count, sizeof(float));
-    if (!scores) {
-        gv_free(texts);
-        gv_free(entries);
-        return -1;
-    }
-
-    int rc = cross_encoder_rerank_batch(ce, query, texts, count, scores);
-    if (rc != 0) {
-        gv_free(texts);
-        gv_free(entries);
-        gv_free(scores);
-        return -1;
-    }
-
-    /* Record scores and build sortable entries */
     for (size_t i = 0; i < count; i++) {
+        entries[i].index = i;
         entries[i].score = scores[i];
     }
-
-    /* Sort entries by descending score */
-    qsort(entries, count, sizeof(CEScoreEntry), compare_scores_desc);
-
-    /* Reorder results in-place and update distance to reflect new score.
-     * We use a scratch buffer to avoid overwriting results we haven't read yet. */
-    GV_SearchResult *tmp = (GV_SearchResult *)gv_calloc(count, sizeof(GV_SearchResult));
-    if (!tmp) {
-        gv_free(texts);
-        gv_free(entries);
-        gv_free(scores);
-        return -1;
-    }
+    gv_topk_select(entries, count, sizeof(CEScoreEntry), count, compare_scores_desc);
 
     for (size_t i = 0; i < count; i++) {
         tmp[i] = results[entries[i].index];
-        /* Store reranker score in distance field (convention: higher = better here,
-         * unlike raw distance where lower = better; caller should interpret). */
         tmp[i].distance = entries[i].score;
     }
-
     memcpy(results, tmp, count * sizeof(GV_SearchResult));
+    rc = 0;
 
+out:
     gv_free(tmp);
     gv_free(texts);
     gv_free(entries);
     gv_free(scores);
-
-    return 0;
+    return rc;
 }

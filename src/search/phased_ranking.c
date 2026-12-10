@@ -3,7 +3,7 @@
  * @brief Multi-stage phased ranking pipeline implementation.
  *
  * Executes a configurable sequence of ranking phases:
- *   1. ANN -- fast approximate nearest-neighbor retrieval via db_search().
+ *   1. ANN -- fast approximate nearest-neighbor retrieval (id + distance only).
  *   2. RERANK_EXPR -- expression-based reranking via ranking.h.
  *   3. RERANK_MMR  -- diversity reranking via mmr.h.
  *   4. RERANK_CALLBACK -- user-supplied scoring function.
@@ -12,22 +12,24 @@
  * Each phase consumes the previous phase's output candidates, refines or
  * reorders them, and passes forward at most output_k results.
  *
- * Thread safety is ensured via a pthread_mutex_t on the pipeline.
+ * Phases are guarded by a rwlock held shared for a whole execution; the
+ * per-phase statistics are published under a separate mutex.
  * Per-phase timing uses CLOCK_MONOTONIC via clock_gettime().
  */
 
 #include "search/phased_ranking.h"
 #include "core/scope.h"
+#include "core/heap.h"
 #include "core/memory.h"
 #include "search/quant_rerank.h"
 #include "storage/database.h"
+#include "storage/db_index_ops.h"
 #include "search/distance.h"
 #include "search/ranking.h"
 #include "search/mmr.h"
 #include "search/filter.h"
 #include "core/types.h"
 #include "schema/vector.h"
-#include "storage/soa_storage.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -56,12 +58,15 @@ struct GV_Pipeline {
     const GV_Database *db;
 
     GV_PhaseConfig phases[GV_PIPELINE_MAX_PHASES];
+    GV_RankExpr   *exprs[GV_PIPELINE_MAX_PHASES];
+    GV_Filter     *filters[GV_PIPELINE_MAX_PHASES];
     size_t         phase_count;
 
     PhaseStats     stats[GV_PIPELINE_MAX_PHASES];
     double         total_latency_ms;
 
-    pthread_mutex_t mutex;
+    pthread_rwlock_t phase_lock;
+    pthread_mutex_t  mutex;
 };
 
 /**
@@ -81,35 +86,47 @@ static double elapsed_ms(const struct timespec *start, const struct timespec *en
     return timespec_to_ms(end) - timespec_to_ms(start);
 }
 
+/** @brief Turn distance scores into similarities (larger = closer) so score-maximising phases rank correctly. */
+static void candidates_to_similarity(Candidate *c, size_t n, GV_DistanceType metric) {
+    for (size_t i = 0; i < n; i++) {
+        c[i].score = gv_distance_to_similarity(c[i].score, metric);
+    }
+}
+
+/** Order candidates by score ascending, then by database index. */
 static int compare_candidates_asc(const void *a, const void *b) {
     const Candidate *ca = (const Candidate *)a;
     const Candidate *cb = (const Candidate *)b;
     if (ca->score < cb->score) return -1;
     if (ca->score > cb->score) return  1;
-    return 0;
+    return (ca->index > cb->index) - (ca->index < cb->index);
 }
 
+/** Order candidates by score descending, then by database index. */
 static int compare_candidates_desc(const void *a, const void *b) {
     const Candidate *ca = (const Candidate *)a;
     const Candidate *cb = (const Candidate *)b;
     if (cb->score > ca->score) return  1;
     if (cb->score < ca->score) return -1;
-    return 0;
+    return (ca->index > cb->index) - (ca->index < cb->index);
 }
 
-/**
- * @brief Recover the SoA storage index from a GV_SearchResult.
- *
- * The index layer sets GV_SearchResult.id to the SoA storage index of the
- * matched vector. db_search results hold freshly heap-copied vectors that
- * are unrelated to the contiguous SoA storage, so the index cannot be
- * reconstructed by pointer arithmetic on sr->vector->data. Use the id field
- * directly (mirrors quant_rerank.c).
- */
-static size_t result_to_soa_index(const GV_Database *db, const GV_SearchResult *sr) {
-    (void)db;
-    if (!sr) return (size_t)-1;
-    return sr->id;
+/** Keep the best min(output_k, count) candidates in sorted order and store that count. */
+static void keep_top(const GV_PhaseConfig *config, Candidate *candidates, size_t count,
+                     int (*cmp)(const void *, const void *), size_t *out_count) {
+    size_t keep = config->output_k;
+    if (keep == 0 || keep > count) keep = count;
+    *out_count = gv_topk_select(candidates, count, sizeof(Candidate), keep, cmp);
+}
+
+/** Release the compiled expression and filter of every phase. */
+static void free_compiled_phases(GV_Pipeline *pipe) {
+    for (size_t i = 0; i < pipe->phase_count; i++) {
+        rank_expr_destroy(pipe->exprs[i]);
+        filter_destroy(pipe->filters[i]);
+        pipe->exprs[i] = NULL;
+        pipe->filters[i] = NULL;
+    }
 }
 
 GV_Pipeline *pipeline_create(const void *db) {
@@ -124,7 +141,12 @@ GV_Pipeline *pipeline_create(const void *db) {
     pipe->phase_count = 0;
     pipe->total_latency_ms = 0.0;
 
+    if (pthread_rwlock_init(&pipe->phase_lock, NULL) != 0) {
+        gv_db_free((GV_Database *)database, pipe);
+        return NULL;
+    }
     if (pthread_mutex_init(&pipe->mutex, NULL) != 0) {
+        pthread_rwlock_destroy(&pipe->phase_lock);
         gv_db_free((GV_Database *)database, pipe);
         return NULL;
     }
@@ -135,6 +157,8 @@ GV_Pipeline *pipeline_create(const void *db) {
 void pipeline_destroy(GV_Pipeline *pipe) {
     if (!pipe) return;
     GV_Database *db = (GV_Database *)pipe->db;
+    free_compiled_phases(pipe);
+    pthread_rwlock_destroy(&pipe->phase_lock);
     pthread_mutex_destroy(&pipe->mutex);
     if (db != NULL) {
         gv_db_free(db, pipe);
@@ -146,35 +170,39 @@ void pipeline_destroy(GV_Pipeline *pipe) {
 int pipeline_add_phase(GV_Pipeline *pipe, const GV_PhaseConfig *config) {
     if (!pipe || !config) return -1;
 
-    pthread_mutex_lock(&pipe->mutex);
+    pthread_rwlock_wrlock(&pipe->phase_lock);
 
-    if (pipe->phase_count >= GV_PIPELINE_MAX_PHASES) {
-        pthread_mutex_unlock(&pipe->mutex);
+    if (pipe->phase_count >= GV_PIPELINE_MAX_PHASES ||
+        (pipe->phase_count == 0 && config->type != GV_PHASE_ANN)) {
+        pthread_rwlock_unlock(&pipe->phase_lock);
         return -1;
     }
 
-    /* First phase must be ANN. */
-    if (pipe->phase_count == 0 && config->type != GV_PHASE_ANN) {
-        pthread_mutex_unlock(&pipe->mutex);
-        return -1;
-    }
-
-    int phase_id = (int)pipe->phase_count;
-    pipe->phases[pipe->phase_count] = *config;
+    size_t phase_id = pipe->phase_count;
+    pipe->phases[phase_id] = *config;
+    pipe->exprs[phase_id] = NULL;
+    pipe->filters[phase_id] = NULL;
+    if (config->type == GV_PHASE_RERANK_EXPR && config->params.expr.expression)
+        pipe->exprs[phase_id] = rank_expr_parse(config->params.expr.expression);
+    if (config->type == GV_PHASE_FILTER && config->params.filter.filter_expr)
+        pipe->filters[phase_id] = filter_parse(config->params.filter.filter_expr);
     pipe->phase_count++;
 
-    pthread_mutex_unlock(&pipe->mutex);
-    return phase_id;
+    pthread_rwlock_unlock(&pipe->phase_lock);
+    return (int)phase_id;
 }
 
 void pipeline_clear_phases(GV_Pipeline *pipe) {
     if (!pipe) return;
 
-    pthread_mutex_lock(&pipe->mutex);
+    pthread_rwlock_wrlock(&pipe->phase_lock);
+    free_compiled_phases(pipe);
     pipe->phase_count = 0;
+    pthread_mutex_lock(&pipe->mutex);
     memset(pipe->stats, 0, sizeof(pipe->stats));
     pipe->total_latency_ms = 0.0;
     pthread_mutex_unlock(&pipe->mutex);
+    pthread_rwlock_unlock(&pipe->phase_lock);
 }
 
 size_t pipeline_phase_count(const GV_Pipeline *pipe) {
@@ -196,19 +224,14 @@ static int execute_ann_phase(const GV_Database *db,
     size_t fetch_k = config->output_k;
     if (fetch_k == 0) fetch_k = 100;
 
-    /* NOTE: db_search() resets the TLS scratch arena on entry, so this results
-     * buffer must NOT live in that arena (it would be clobbered by db_search's
-     * own scratch). Allocate it on the heap. */
     GV_SearchResult *search_res =
         (GV_SearchResult *)gv_calloc(fetch_k, sizeof(GV_SearchResult));
-    int search_on_heap = 1;
     if (!search_res) return -1;
 
     GV_DistanceType dist = (GV_DistanceType)config->params.ann.distance_type;
-
-    int found = db_search(db, query, fetch_k, search_res, dist);
+    int found = db_search_ids(db, query, fetch_k, search_res, dist);
     if (found <= 0) {
-        gv_tls_free_or_heap(search_res, search_on_heap);
+        gv_free(search_res);
         return (found == 0) ? 0 : -1;
     }
 
@@ -216,70 +239,36 @@ static int execute_ann_phase(const GV_Database *db,
     Candidate *candidates = (Candidate *)gv_tls_alloc_or_heap(
         (size_t)found * sizeof(Candidate), sizeof(Candidate), &candidates_on_heap);
     if (!candidates) {
-        /* Free each result's owned vector (data+metadata) before the array. */
-        gv_search_results_free(search_res, (size_t)found);
-        gv_tls_free_or_heap(search_res, search_on_heap);
+        gv_free(search_res);
         return -1;
     }
-
-    size_t valid = 0;
     for (int i = 0; i < found; i++) {
-        size_t soa_idx = result_to_soa_index(db, &search_res[i]);
-        if (soa_idx == (size_t)-1) continue;
-
-        candidates[valid].index    = soa_idx;
-        candidates[valid].score    = search_res[i].distance;
-        candidates[valid].phase_id = 0;
-        valid++;
+        candidates[i].index    = search_res[i].id;
+        candidates[i].score    = search_res[i].distance;
+        candidates[i].phase_id = 0;
     }
-
-    /* Free each result's owned vector (data+metadata), then the array. */
-    gv_search_results_free(search_res, (size_t)found);
-    gv_tls_free_or_heap(search_res, search_on_heap);
-
-    if (valid == 0) {
-        gv_tls_free_or_heap(candidates, candidates_on_heap);
-        *out_candidates = NULL;
-        return 0;
-    }
+    gv_free(search_res);
 
     *out_candidates = candidates;
     if (out_on_heap) {
         *out_on_heap = candidates_on_heap;
     }
-    return (int)valid;
+    return found;
 }
 
-/**
- * @brief Execute expression-based reranking phase.
- *
- * Parses the expression, evaluates it on each candidate using the current
- * score as _score, sorts descending, and keeps top output_k.
- */
+/** Rescore candidates with the phase's compiled expression and keep the top output_k. */
 static int execute_rerank_expr_phase(const GV_PhaseConfig *config,
+                                     const GV_RankExpr *expr,
                                      int phase_id,
                                      Candidate *candidates, size_t count,
                                      size_t *out_count) {
-    if (!config->params.expr.expression) return -1;
-
-    GV_RankExpr *expr = rank_expr_parse(config->params.expr.expression);
     if (!expr) return -1;
 
     for (size_t i = 0; i < count; i++) {
-        float vector_score = candidates[i].score;
-        double new_score = rank_expr_eval(expr, vector_score, NULL, 0);
-        candidates[i].score = (float)new_score;
+        candidates[i].score = (float)rank_expr_eval(expr, candidates[i].score, NULL, 0);
         candidates[i].phase_id = phase_id;
     }
-
-    rank_expr_destroy(expr);
-
-    qsort(candidates, count, sizeof(Candidate), compare_candidates_desc);
-
-    size_t keep = config->output_k;
-    if (keep == 0 || keep > count) keep = count;
-    *out_count = keep;
-
+    keep_top(config, candidates, count, compare_candidates_desc, out_count);
     return 0;
 }
 
@@ -316,16 +305,27 @@ static int execute_rerank_mmr_phase(const GV_Database *db,
         return -1;
     }
 
+    unsigned char *ok = (unsigned char *)gv_alloc(count ? count : 1);
+    if (!ok) {
+        gv_tls_free_or_heap(cand_vectors, cand_on_heap);
+        gv_tls_free_or_heap(cand_indices, idx_on_heap);
+        gv_tls_free_or_heap(cand_distances, dist_on_heap);
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) cand_indices[i] = candidates[i].index;
+    if (db_copy_vectors(db, cand_indices, count, cand_vectors, ok) != 0) memset(ok, 0, count);
     size_t valid = 0;
     for (size_t i = 0; i < count; i++) {
-        const float *vec = database_get_vector(db, candidates[i].index);
-        if (!vec) continue;
-
-        memcpy(cand_vectors + valid * dimension, vec, dimension * sizeof(float));
+        if (!ok[i]) continue;
+        if (valid != i) {
+            memmove(cand_vectors + valid * dimension, cand_vectors + i * dimension,
+                    dimension * sizeof(float));
+        }
         cand_indices[valid]   = candidates[i].index;
         cand_distances[valid] = candidates[i].score;
         valid++;
     }
+    gv_free(ok);
 
     if (valid == 0) {
         gv_tls_free_or_heap(cand_vectors, cand_on_heap);
@@ -411,12 +411,7 @@ static int execute_rerank_callback_phase(const GV_PhaseConfig *config,
         candidates[i].phase_id = phase_id;
     }
 
-    qsort(candidates, count, sizeof(Candidate), compare_candidates_desc);
-
-    size_t keep = config->output_k;
-    if (keep == 0 || keep > count) keep = count;
-    *out_count = keep;
-
+    keep_top(config, candidates, count, compare_candidates_desc, out_count);
     return 0;
 }
 
@@ -427,34 +422,34 @@ static int execute_rerank_callback_phase(const GV_PhaseConfig *config,
  * removes non-matching candidates.
  */
 static int execute_filter_phase(const GV_Database *db,
-                                const GV_PhaseConfig *config,
+                                const GV_Filter *filter,
                                 int phase_id,
                                 Candidate *candidates, size_t count,
                                 size_t *out_count) {
-    if (!config->params.filter.filter_expr) return -1;
-
-    GV_Filter *filter = filter_parse(config->params.filter.filter_expr);
     if (!filter) return -1;
+
+    size_t *ids = (size_t *)gv_alloc((count ? count : 1) * sizeof(size_t));
+    int *match = (int *)gv_alloc((count ? count : 1) * sizeof(int));
+    if (!ids || !match) {
+        gv_free(ids);
+        gv_free(match);
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) ids[i] = candidates[i].index;
+    if (db_filter_match_ids(db, filter, ids, count, match) != 0) {
+        for (size_t i = 0; i < count; i++) match[i] = 0;
+    }
 
     size_t write_idx = 0;
     for (size_t i = 0; i < count; i++) {
-        GV_Vector view;
-        memset(&view, 0, sizeof(view));
-
-        const GV_SoAStorage *storage = db->soa_storage;
-        if (storage) {
-            soa_storage_get_vector_view(storage, candidates[i].index, &view);
-        }
-
-        int match = filter_eval(filter, &view);
-        if (match == 1) {
+        if (match[i] == 1) {
             candidates[write_idx] = candidates[i];
             candidates[write_idx].phase_id = phase_id;
             write_idx++;
         }
     }
-
-    filter_destroy(filter);
+    gv_free(ids);
+    gv_free(match);
     *out_count = write_idx;
     return 0;
 }
@@ -472,6 +467,7 @@ static int execute_filter_phase(const GV_Database *db,
 static int execute_rerank_quant_phase(const GV_Database *db,
                                       const GV_PhaseConfig *config,
                                       const float *query,
+                                      GV_DistanceType metric,
                                       int phase_id,
                                       Candidate *candidates, size_t count,
                                       size_t *out_count) {
@@ -488,33 +484,27 @@ static int execute_rerank_quant_phase(const GV_Database *db,
     size_t                  stride = config->params.quant.code_stride;
     size_t                  codes_count = config->params.quant.codes_count;
 
+    GV_QuantQuery prepared;
+    if (quant_prepare_query_metric(cb, query, dim, metric, &prepared) != 0) return -1;
+
     size_t valid = 0;
     for (size_t i = 0; i < count; i++) {
-        /* Guard against candidates whose SoA id was inserted after the codes
-         * array was encoded - indexing past codes_count would read OOB. */
         if (candidates[i].index >= codes_count) continue;
-        const uint8_t *code = codes + candidates[i].index * stride;
-        float refined = quant_distance(cb, query, dim, code);
-        if (refined < 0.0f) refined = candidates[i].score; /* quant error: keep prior score, don't drop the candidate */
-
-        /* Replace score with refined value; store in same slot. */
+        float refined = quant_distance_prepared(&prepared, codes + candidates[i].index * stride);
+        if (isnan(refined)) refined = candidates[i].score;
         candidates[valid].index    = candidates[i].index;
         candidates[valid].score    = refined;
         candidates[valid].phase_id = phase_id;
         valid++;
     }
+    quant_query_destroy(&prepared);
 
     if (valid == 0) {
         *out_count = 0;
         return 0;
     }
 
-    /* Sort ascending (lower refined distance = better). */
-    qsort(candidates, valid, sizeof(Candidate), compare_candidates_asc);
-
-    size_t keep = config->output_k;
-    if (keep == 0 || keep > valid) keep = valid;
-    *out_count = keep;
+    keep_top(config, candidates, valid, compare_candidates_asc, out_count);
     return 0;
 }
 
@@ -523,30 +513,24 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
                         GV_PhasedResult *results) {
     if (!pipe || !query || !results || final_k == 0) return -1;
 
-    pthread_mutex_lock(&pipe->mutex);
+    pthread_rwlock_rdlock(&pipe->phase_lock);
 
-    if (pipe->phase_count == 0) {
-        pthread_mutex_unlock(&pipe->mutex);
+    if (pipe->phase_count == 0 || pipe->phases[0].type != GV_PHASE_ANN ||
+        dimension != database_dimension(pipe->db)) {
+        pthread_rwlock_unlock(&pipe->phase_lock);
         return -1;
     }
 
-    if (pipe->phases[0].type != GV_PHASE_ANN) {
-        pthread_mutex_unlock(&pipe->mutex);
-        return -1;
-    }
-
-    if (dimension != database_dimension(pipe->db)) {
-        pthread_mutex_unlock(&pipe->mutex);
-        return -1;
-    }
-
-    memset(pipe->stats, 0, sizeof(pipe->stats));
-    pipe->total_latency_ms = 0.0;
+    PhaseStats stats[GV_PIPELINE_MAX_PHASES];
+    double total_latency_ms = 0.0;
+    memset(stats, 0, sizeof(stats));
 
     Candidate *candidates = NULL;
     size_t     cand_count = 0;
     int        candidates_on_heap = 0;
     int        rc = 0;
+    int        score_is_distance = 0;
+    GV_DistanceType score_metric = GV_DISTANCE_EUCLIDEAN;
 
     for (size_t p = 0; p < pipe->phase_count; p++) {
         const GV_PhaseConfig *cfg = &pipe->phases[p];
@@ -554,7 +538,7 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
 
         clock_gettime(CLOCK_MONOTONIC, &t_start);
 
-        pipe->stats[p].input_count = cand_count;
+        stats[p].input_count = cand_count;
 
         switch (cfg->type) {
         case GV_PHASE_ANN: {
@@ -569,16 +553,22 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
                 candidates = ann_cands;
                 candidates_on_heap = ann_on_heap;
                 cand_count = (size_t)ann_count;
-                pipe->stats[p].input_count = 0; /* ANN has no input candidates. */
+                stats[p].input_count = 0;
+                score_is_distance = 1;
+                score_metric = (GV_DistanceType)cfg->params.ann.distance_type;
             }
             break;
         }
 
         case GV_PHASE_RERANK_EXPR: {
             if (!candidates || cand_count == 0) break;
+            if (score_is_distance) {
+                candidates_to_similarity(candidates, cand_count, score_metric);
+                score_is_distance = 0;
+            }
             size_t new_count = cand_count;
-            if (execute_rerank_expr_phase(cfg, (int)p, candidates, cand_count,
-                                          &new_count) < 0) {
+            if (execute_rerank_expr_phase(cfg, pipe->exprs[p], (int)p, candidates,
+                                          cand_count, &new_count) < 0) {
                 rc = -1;
             } else {
                 cand_count = new_count;
@@ -601,12 +591,17 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
                 candidates = new_cands;
                 candidates_on_heap = new_on_heap;
                 cand_count = new_count;
+                score_is_distance = 0;
             }
             break;
         }
 
         case GV_PHASE_RERANK_CALLBACK: {
             if (!candidates || cand_count == 0) break;
+            if (score_is_distance) {
+                candidates_to_similarity(candidates, cand_count, score_metric);
+                score_is_distance = 0;
+            }
             size_t new_count = cand_count;
             if (execute_rerank_callback_phase(cfg, (int)p, candidates,
                                               cand_count, &new_count) < 0) {
@@ -620,7 +615,7 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
         case GV_PHASE_FILTER: {
             if (!candidates || cand_count == 0) break;
             size_t new_count = cand_count;
-            if (execute_filter_phase(pipe->db, cfg, (int)p, candidates,
+            if (execute_filter_phase(pipe->db, pipe->filters[p], (int)p, candidates,
                                      cand_count, &new_count) < 0) {
                 rc = -1;
             } else {
@@ -632,12 +627,13 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
         case GV_PHASE_RERANK_QUANT: {
             if (!candidates || cand_count == 0) break;
             size_t new_count = cand_count;
-            if (execute_rerank_quant_phase(pipe->db, cfg, query, (int)p,
+            if (execute_rerank_quant_phase(pipe->db, cfg, query, score_metric, (int)p,
                                            candidates, cand_count,
                                            &new_count) < 0) {
                 rc = -1;
             } else {
                 cand_count = new_count;
+                score_is_distance = 1;
             }
             break;
         }
@@ -650,9 +646,9 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
         clock_gettime(CLOCK_MONOTONIC, &t_end);
 
         double phase_ms = elapsed_ms(&t_start, &t_end);
-        pipe->stats[p].output_count = cand_count;
-        pipe->stats[p].latency_ms   = phase_ms;
-        pipe->total_latency_ms      += phase_ms;
+        stats[p].output_count = cand_count;
+        stats[p].latency_ms   = phase_ms;
+        total_latency_ms     += phase_ms;
 
         if (rc < 0) break;
     }
@@ -669,7 +665,12 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
     }
 
     gv_tls_free_or_heap(candidates, candidates_on_heap);
+
+    pthread_mutex_lock(&pipe->mutex);
+    memcpy(pipe->stats, stats, sizeof(stats));
+    pipe->total_latency_ms = total_latency_ms;
     pthread_mutex_unlock(&pipe->mutex);
+    pthread_rwlock_unlock(&pipe->phase_lock);
 
     return (rc < 0) ? -1 : result_count;
 }
@@ -679,10 +680,11 @@ int pipeline_get_stats(const GV_Pipeline *pipe, GV_PipelineStats *stats) {
 
     memset(stats, 0, sizeof(*stats));
 
+    GV_Pipeline *mut = (GV_Pipeline *)pipe;
+    pthread_rwlock_rdlock(&mut->phase_lock);
     size_t n = pipe->phase_count;
     if (n == 0) {
-        stats->phase_count = 0;
-        stats->total_latency_ms = 0.0;
+        pthread_rwlock_unlock(&mut->phase_lock);
         return 0;
     }
 
@@ -692,6 +694,7 @@ int pipeline_get_stats(const GV_Pipeline *pipe, GV_PipelineStats *stats) {
 
     if (!stats->phase_input_counts || !stats->phase_output_counts ||
         !stats->phase_latencies_ms) {
+        pthread_rwlock_unlock(&mut->phase_lock);
         gv_free(stats->phase_input_counts);
         gv_free(stats->phase_output_counts);
         gv_free(stats->phase_latencies_ms);
@@ -699,15 +702,17 @@ int pipeline_get_stats(const GV_Pipeline *pipe, GV_PipelineStats *stats) {
         return -1;
     }
 
+    pthread_mutex_lock(&mut->mutex);
     for (size_t i = 0; i < n; i++) {
         stats->phase_input_counts[i]  = pipe->stats[i].input_count;
         stats->phase_output_counts[i] = pipe->stats[i].output_count;
         stats->phase_latencies_ms[i]  = pipe->stats[i].latency_ms;
     }
-
-    stats->phase_count      = n;
     stats->total_latency_ms = pipe->total_latency_ms;
+    pthread_mutex_unlock(&mut->mutex);
+    pthread_rwlock_unlock(&mut->phase_lock);
 
+    stats->phase_count = n;
     return 0;
 }
 

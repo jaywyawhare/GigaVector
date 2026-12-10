@@ -181,6 +181,11 @@ static int test_execute_callback(void) {
     GV_PhasedResult results[3];
     int n = pipeline_execute(pipe, query, DIM, 3, results);
     ASSERT(n >= 0, "execute with callback should return non-negative");
+    for (int i = 1; i < n; i++) {
+        ASSERT(results[i - 1].score >= results[i].score,
+               "callback phase sees similarities, so results are best-first");
+    }
+    ASSERT(n == 0 || results[0].score >= bonus, "callback score adds a non-negative similarity to the bonus");
 
     pipeline_destroy(pipe);
     db_close(db);

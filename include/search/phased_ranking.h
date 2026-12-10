@@ -60,7 +60,7 @@ typedef enum {
  * Called once per candidate during a GV_PHASE_RERANK_CALLBACK phase.
  *
  * @param index         Vector index of the candidate in the database.
- * @param current_score Current score from the previous phase.
+ * @param current_score Similarity score from the previous phase (larger is closer).
  * @param user_data     Opaque pointer supplied in GV_PhaseConfig.params.callback.data.
  * @return New score for this candidate.
  */

@@ -224,7 +224,8 @@ static int test_timestamp_refresh_on_update(void)
     float v[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     ASSERT(db_add_vector(db, v, 4) == 0, "insert should succeed");
 
-    uint64_t ts_before = db->soa_storage->insert_timestamps[0];
+    size_t off;
+    uint64_t ts_before = soa_storage_seg(db->soa_storage, 0, &off)->insert_timestamps[off];
 
     /* Advance time and update the vector. */
     gv_sim_time_advance_sec(3600ULL);
@@ -232,7 +233,7 @@ static int test_timestamp_refresh_on_update(void)
     ASSERT(db_update_vector(db, 0, v2, 4) == 0, "update should succeed");
 
     /* The timestamp should be newer now. */
-    uint64_t ts_after = db->soa_storage->insert_timestamps[0];
+    uint64_t ts_after = soa_storage_seg(db->soa_storage, 0, &off)->insert_timestamps[off];
     ASSERT(ts_after > ts_before, "timestamp should be refreshed after update");
 
     db_close(db);

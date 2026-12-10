@@ -26,7 +26,8 @@ typedef struct GV_Database GV_Database;
 typedef enum {
     GV_FUSION_LINEAR = 0,           /**< Weighted linear combination. */
     GV_FUSION_RRF = 1,              /**< Reciprocal Rank Fusion. */
-    GV_FUSION_WEIGHTED_RRF = 2      /**< RRF with custom weights. */
+    GV_FUSION_WEIGHTED_RRF = 2,     /**< RRF with custom weights. */
+    GV_FUSION_DBSF = 3              /**< Distribution-based score fusion. */
 } GV_FusionType;
 
 typedef struct {

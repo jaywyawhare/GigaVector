@@ -27,161 +27,203 @@
 #include "core/compat.h"
 #include "core/utils.h"
 #include "core/scope.h"
+#include "core/numfmt.h"
 
 #include "search/importance.h"
 
 #define BM25_K1 1.5    /* Term frequency saturation parameter */
 #define BM25_B  0.75   /* Length normalization parameter */
 
-static size_t count_words(const char *text, size_t len) {
-    size_t count = 0;
-    int in_word = 0;
+typedef struct {
+    uint32_t h;
+    uint32_t len;
+    const char *p;
+} WordSlot;
 
-    for (size_t i = 0; i < len; i++) {
-        if (isalnum((unsigned char)text[i])) {
-            if (!in_word) {
-                in_word = 1;
-                count++;
-            }
-        } else {
-            in_word = 0;
-        }
-    }
-    return count;
-}
+typedef struct {
+    WordSlot stack[256];
+    WordSlot *slots;
+    size_t cap;
+    size_t count;
+    int frozen;
+} WordSet;
 
-/**
- * @brief Count unique tokens using hash-based deduplication.
- * This is language-agnostic - works on any tokenized text.
- */
-/* Case-insensitive compare of two words of equal length. */
+typedef struct {
+    size_t words;
+    size_t unique_words;
+    size_t letters;
+    size_t sentence_ends;
+    int numbers;
+    int capitalized;
+    double alpha_len_sum;
+    double alpha_len_sq;
+    int alpha_words;
+    int short_words;
+    int caps_words;
+    int exclamations;
+    int questions;
+    int quotes;
+    int parens;
+    int colons;
+    int possessives;
+    int has_date;
+    int sentence_count;
+    double sent_len_sum;
+    double sent_len_sq;
+} TextStats;
+
+/** Case-insensitive compare of two words of equal length. */
 static int word_ci_eq(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; i++)
         if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return 0;
     return 1;
 }
 
-static size_t count_unique_words(const char *text, size_t len) {
-    /* Open-addressing set of distinct words, grown with the token count. The
-     * previous fixed 256-slot table keyed on hash%256 silently undercounted on
-     * collision. Here each slot stores the full hash AND a pointer+length into
-     * the (stable) text, and a hash match is confirmed by a case-insensitive
-     * word comparison, so two distinct words that happen to share a hash are
-     * still counted separately. */
-    size_t cap = 64, count = 0;
-    uint32_t    *keys = (uint32_t *)gv_calloc(cap, sizeof(uint32_t));
-    const char **wptr = (const char **)gv_calloc(cap, sizeof(const char *));
-    size_t      *wlen = (size_t *)gv_calloc(cap, sizeof(size_t));
-    unsigned char *used = (unsigned char *)gv_calloc(cap, 1);
-    if (!keys || !wptr || !wlen || !used) {
-        gv_free(keys); gv_free(wptr); gv_free(wlen); gv_free(used); return 0;
-    }
-
-    const char *start = text;
-    const char *end = text + len;
-
-    while (start < end) {
-        while (start < end && !isalnum((unsigned char)*start)) start++;
-        if (start >= end) break;
-        const char *word_start = start;
-        while (start < end && isalnum((unsigned char)*start)) start++;
-        size_t word_len = (size_t)(start - word_start);
-        if (word_len == 0 || word_len > 63) continue;
-
-        uint32_t h = 2166136261u; /* FNV-1a over the lowercased word */
-        for (size_t i = 0; i < word_len; i++) {
-            h ^= (unsigned char)tolower((unsigned char)word_start[i]);
-            h *= 16777619u;
-        }
-
-        if ((count + 1) * 10 >= cap * 7) { /* grow at 70% load factor */
-            size_t ncap = cap * 2;
-            uint32_t    *nk = (uint32_t *)gv_calloc(ncap, sizeof(uint32_t));
-            const char **np = (const char **)gv_calloc(ncap, sizeof(const char *));
-            size_t      *nl = (size_t *)gv_calloc(ncap, sizeof(size_t));
-            unsigned char *nu = (unsigned char *)gv_calloc(ncap, 1);
-            if (!nk || !np || !nl || !nu) {
-                gv_free(nk); gv_free(np); gv_free(nl); gv_free(nu); break; /* OOM: stop growing */
-            }
-            for (size_t i = 0; i < cap; i++) {
-                if (!used[i]) continue;
-                size_t j = keys[i] & (ncap - 1);
-                while (nu[j]) j = (j + 1) & (ncap - 1);
-                nk[j] = keys[i]; np[j] = wptr[i]; nl[j] = wlen[i]; nu[j] = 1;
-            }
-            gv_free(keys); gv_free(wptr); gv_free(wlen); gv_free(used);
-            keys = nk; wptr = np; wlen = nl; used = nu; cap = ncap;
-        }
-
-        size_t j = h & (cap - 1);
-        while (used[j] && !(keys[j] == h && wlen[j] == word_len &&
-                            word_ci_eq(wptr[j], word_start, word_len)))
-            j = (j + 1) & (cap - 1);
-        if (!used[j]) {
-            used[j] = 1; keys[j] = h; wptr[j] = word_start; wlen[j] = word_len;
-            count++;
-        }
-    }
-
-    gv_free(keys); gv_free(wptr); gv_free(wlen); gv_free(used);
-    return count;
+/** Start an empty word set backed by its inline stack slots. */
+static void word_set_init(WordSet *s) {
+    memset(s->stack, 0, sizeof(s->stack));
+    s->slots = s->stack;
+    s->cap = sizeof(s->stack) / sizeof(s->stack[0]);
+    s->count = 0;
+    s->frozen = 0;
 }
 
-/**
- * @brief Count capitalized words (potential named entities).
- * Language-agnostic: capitalization is a structural feature.
- */
-static int count_capitalized_words(const char *text, size_t len) {
-    int count = 0;
-    int at_word_start = 1;
-    int word_is_capitalized = 0;
-    int after_sentence_end = 1;  /* Don't count first word of sentences */
-
-    for (size_t i = 0; i < len; i++) {
-        if (isalpha((unsigned char)text[i])) {
-            if (at_word_start) {
-                word_is_capitalized = isupper((unsigned char)text[i]);
-                at_word_start = 0;
-            }
-        } else if (isspace((unsigned char)text[i])) {
-            if (word_is_capitalized && !after_sentence_end) {
-                count++;
-            }
-            at_word_start = 1;
-            word_is_capitalized = 0;
-            after_sentence_end = 0;
-        } else if (text[i] == '.' || text[i] == '!' || text[i] == '?') {
-            if (word_is_capitalized && !after_sentence_end) {
-                count++;
-            }
-            at_word_start = 1;
-            word_is_capitalized = 0;
-            after_sentence_end = 1;
-        }
-    }
-
-    return count;
+/** Release any heap slots the word set spilled into. */
+static void word_set_fini(WordSet *s) {
+    if (s->slots != s->stack) gv_free(s->slots);
 }
 
-/**
- * @brief Count numeric sequences (dates, amounts, IDs).
- * Language-agnostic: numbers are universal.
- */
-static int count_number_sequences(const char *text, size_t len) {
-    int count = 0;
-    int in_number = 0;
+/** Add a word case-insensitively; words over 63 bytes are ignored and growth stops on OOM. */
+static void word_set_add(WordSet *s, const char *w, size_t n) {
+    if (s->frozen || n == 0 || n > 63) return;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)tolower((unsigned char)w[i]);
+        h *= 16777619u;
+    }
+    if ((s->count + 1) * 10 >= s->cap * 7) {
+        size_t ncap = s->cap * 2;
+        WordSlot *ns = (WordSlot *)gv_calloc(ncap, sizeof(WordSlot));
+        if (!ns) {
+            s->frozen = 1;
+            return;
+        }
+        for (size_t i = 0; i < s->cap; i++) {
+            if (!s->slots[i].p) continue;
+            size_t j = s->slots[i].h & (ncap - 1);
+            while (ns[j].p) j = (j + 1) & (ncap - 1);
+            ns[j] = s->slots[i];
+        }
+        word_set_fini(s);
+        s->slots = ns;
+        s->cap = ncap;
+    }
+    size_t j = h & (s->cap - 1);
+    while (s->slots[j].p && !(s->slots[j].h == h && s->slots[j].len == n &&
+                              word_ci_eq(s->slots[j].p, w, n)))
+        j = (j + 1) & (s->cap - 1);
+    if (!s->slots[j].p) {
+        s->slots[j].h = h;
+        s->slots[j].len = (uint32_t)n;
+        s->slots[j].p = w;
+        s->count++;
+    }
+}
 
-    for (size_t i = 0; i < len; i++) {
-        if (isdigit((unsigned char)text[i])) {
-            if (!in_number) {
-                count++;
-                in_number = 1;
+/** Gather every structural text feature in one pass over @p t; unique words only when @p want_unique. */
+static void text_stats(const char *t, size_t len, int want_unique, TextStats *st) {
+    memset(st, 0, sizeof(*st));
+    WordSet set;
+    if (want_unique) word_set_init(&set);
+    size_t alnum_start = 0, alpha_start = 0, digit_start = 0;
+    int in_alnum = 0, in_alpha = 0, in_digit = 0, all_upper = 0;
+    int cap_at_start = 1, cap_word = 0, cap_after_end = 1, sent_words = 0;
+
+    for (size_t i = 0; i <= len; i++) {
+        unsigned char c = i < len ? (unsigned char)t[i] : 0;
+        int is_alnum = isalnum(c) != 0, is_alpha = isalpha(c) != 0, is_digit = isdigit(c) != 0;
+
+        if (is_alnum && !in_alnum) {
+            in_alnum = 1;
+            alnum_start = i;
+            st->words++;
+            sent_words++;
+        } else if (!is_alnum && in_alnum) {
+            in_alnum = 0;
+            if (want_unique) word_set_add(&set, t + alnum_start, i - alnum_start);
+        }
+
+        if (is_alpha) {
+            st->letters++;
+            if (!in_alpha) {
+                in_alpha = 1;
+                alpha_start = i;
+                all_upper = 1;
             }
-        } else {
-            in_number = 0;
+            if (!isupper(c)) all_upper = 0;
+            if (cap_at_start) {
+                cap_word = isupper(c) != 0;
+                cap_at_start = 0;
+            }
+        } else if (in_alpha) {
+            in_alpha = 0;
+            size_t wl = i - alpha_start;
+            st->alpha_len_sum += (double)wl;
+            st->alpha_len_sq += (double)(wl * wl);
+            st->alpha_words++;
+            if (wl <= 3) st->short_words++;
+            if (all_upper && wl >= 2) st->caps_words++;
+        }
+
+        if (is_digit && !in_digit) {
+            in_digit = 1;
+            digit_start = i;
+            st->numbers++;
+        } else if (!is_digit && in_digit) {
+            in_digit = 0;
+            if (digit_start + 4 < len && i + 1 < len && (c == '/' || c == '-') &&
+                isdigit((unsigned char)t[i + 1]))
+                st->has_date = 1;
+        }
+
+        if (is_alpha) continue;
+        if (isspace(c)) {
+            if (cap_word && !cap_after_end) st->capitalized++;
+            cap_at_start = 1;
+            cap_word = 0;
+            cap_after_end = 0;
+        } else if (c == '.' || c == '!' || c == '?') {
+            if (cap_word && !cap_after_end) st->capitalized++;
+            cap_at_start = 1;
+            cap_word = 0;
+            cap_after_end = 1;
+            st->sentence_ends++;
+            if (sent_words > 0) {
+                st->sent_len_sum += sent_words;
+                st->sent_len_sq += sent_words * sent_words;
+                st->sentence_count++;
+                sent_words = 0;
+            }
+            if (c == '!') st->exclamations++;
+            if (c == '?') st->questions++;
+        } else if (c == '"' || c == '\'') {
+            st->quotes++;
+            if (c == '\'' && i + 1 < len && (t[i + 1] == 's' || t[i + 1] == 'S')) st->possessives++;
+        } else if (c == '(' || c == ')') {
+            st->parens++;
+        } else if (c == ':') {
+            st->colons++;
         }
     }
-    return count;
+    if (sent_words > 0) {
+        st->sent_len_sum += sent_words;
+        st->sent_len_sq += sent_words * sent_words;
+        st->sentence_count++;
+    }
+    if (want_unique) {
+        st->unique_words = set.count;
+        word_set_fini(&set);
+    }
 }
 
 static double sigmoid(double x, double midpoint, double steepness) {
@@ -231,405 +273,133 @@ GV_ImportanceConfig importance_config_default(void) {
     return config;
 }
 
-/**
- * @brief Calculate informativeness using Type-Token Ratio (TTR).
- *
- * TTR = unique_words / total_words
- * Higher TTR indicates more diverse vocabulary = more informative.
- * This is the standard measure from corpus linguistics.
- */
-double importance_informativeness(const char *content, size_t len) {
-    if (content == NULL || len == 0) {
-        return 0.0;
-    }
-
-    size_t total_words = count_words(content, len);
-    if (total_words == 0) return 0.0;
-
-    /* Factor 1: Lexical diversity (Type-Token Ratio) */
-    size_t unique_words = count_unique_words(content, len);
-    double ttr = (double)unique_words / (double)total_words;
-    /* Normalize TTR - typical range is 0.3-0.8 for natural text */
+/** Type-token ratio, word length and sentence structure score from @p st. */
+static double informativeness_from(const TextStats *st) {
+    if (st->words == 0) return 0.0;
+    double ttr = (double)st->unique_words / (double)st->words;
     double diversity_score = clamp((ttr - 0.2) / 0.6, 0.0, 1.0);
-
-    /* Factor 2: Average word length (vocabulary sophistication) */
-    size_t total_letters = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (isalpha((unsigned char)content[i])) {
-            total_letters++;
-        }
-    }
-    double avg_word_len = (double)total_letters / (double)total_words;
-    /* Optimal range is 4-7 characters (Zipf's law) */
-    double length_score = 1.0 - fabs(avg_word_len - 5.5) / 4.0;
-    length_score = clamp(length_score, 0.0, 1.0);
-
-    /* Factor 3: Sentence structure (punctuation density) */
-    size_t sentence_ends = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (content[i] == '.' || content[i] == '!' || content[i] == '?') {
-            sentence_ends++;
-        }
-    }
-    double words_per_sentence = (sentence_ends > 0) ?
-        (double)total_words / (double)sentence_ends : (double)total_words;
-    /* Optimal range is 10-25 words per sentence */
-    double structure_score = 1.0 - fabs(words_per_sentence - 17.5) / 15.0;
-    structure_score = clamp(structure_score, 0.0, 1.0);
-
-    /* Combine factors */
+    double avg_word_len = (double)st->letters / (double)st->words;
+    double length_score = clamp(1.0 - fabs(avg_word_len - 5.5) / 4.0, 0.0, 1.0);
+    double words_per_sentence = (st->sentence_ends > 0) ?
+        (double)st->words / (double)st->sentence_ends : (double)st->words;
+    double structure_score = clamp(1.0 - fabs(words_per_sentence - 17.5) / 15.0, 0.0, 1.0);
     return 0.4 * diversity_score + 0.3 * length_score + 0.3 * structure_score;
 }
 
-/**
- * @brief Calculate specificity using structural features only.
- *
- * Specific content has:
- * - Numbers (dates, quantities, IDs)
- * - Capitalized words (proper nouns, names)
- * - Structured patterns (emails, URLs, dates)
- * - Higher word length variance
- *
- * No keyword lists used - purely structural analysis.
- */
-double importance_specificity(const char *content, size_t len) {
-    if (content == NULL || len == 0) {
-        return 0.0;
-    }
-
+/** Numbers, capitals, word-length variance and pattern score from @p st over @p content. */
+static double specificity_from(const TextStats *st, const char *content) {
+    if (st->words == 0) return 0.0;
     double score = 0.5;
-    size_t word_count = count_words(content, len);
-    if (word_count == 0) return 0.0;
-
-    /* Factor 1: Number density (dates, quantities, IDs are specific) */
-    int num_count = count_number_sequences(content, len);
-    double number_density = (double)num_count / (double)word_count;
-    score += clamp(number_density * 0.8, 0.0, 0.2);
-
-    /* Factor 2: Capitalized word ratio (proper nouns are specific) */
-    int cap_count = count_capitalized_words(content, len);
-    double cap_ratio = (double)cap_count / (double)word_count;
-    score += clamp(cap_ratio * 0.5, 0.0, 0.2);
-
-    /* Factor 3: Word length variance (specific text has varied vocabulary) */
-    double total_word_len = 0.0;
-    double total_word_len_sq = 0.0;
-    int wc = 0;
-    const char *p = content;
-    const char *end = content + len;
-    while (p < end) {
-        while (p < end && !isalpha((unsigned char)*p)) p++;
-        if (p >= end) break;
-        const char *word_start = p;
-        while (p < end && isalpha((unsigned char)*p)) p++;
-        size_t wlen = p - word_start;
-        if (wlen > 0) {
-            total_word_len += (double)wlen;
-            total_word_len_sq += (double)(wlen * wlen);
-            wc++;
-        }
+    score += clamp((double)st->numbers / (double)st->words * 0.8, 0.0, 0.2);
+    score += clamp((double)st->capitalized / (double)st->words * 0.5, 0.0, 0.2);
+    if (st->alpha_words > 1) {
+        double mean_len = st->alpha_len_sum / st->alpha_words;
+        double variance = (st->alpha_len_sq / st->alpha_words) - (mean_len * mean_len);
+        score += clamp((1.0 - exp(-variance / 10.0)) * 0.15, 0.0, 0.15);
     }
-    if (wc > 1) {
-        double mean_len = total_word_len / wc;
-        double variance = (total_word_len_sq / wc) - (mean_len * mean_len);
-        /* Higher variance = more specific vocabulary */
-        double variance_score = 1.0 - exp(-variance / 10.0);
-        score += clamp(variance_score * 0.15, 0.0, 0.15);
-    }
-
-    /* Factor 4: Structural patterns (language-agnostic) */
-    /* Email pattern: @ followed by . */
     const char *at_pos = strchr(content, '@');
-    if (at_pos != NULL && strchr(at_pos, '.') != NULL) {
-        score += 0.1;
-    }
-
-    /* URL pattern: :// or www. */
-    if (strstr(content, "://") != NULL || strstr(content, "www.") != NULL) {
-        score += 0.1;
-    }
-
-    /* Date-like patterns: digits separated by / or - */
-    for (size_t i = 0; i + 4 < len; i++) {
-        if (isdigit((unsigned char)content[i])) {
-            size_t j = i;
-            while (j < len && isdigit((unsigned char)content[j])) j++;
-            if (j < len && (content[j] == '/' || content[j] == '-')) {
-                j++;
-                if (j < len && isdigit((unsigned char)content[j])) {
-                    score += 0.1;
-                    break;
-                }
-            }
-        }
-    }
-
-    /* Factor 5: Short word ratio (high ratio = less specific) */
-    int short_words = 0;  /* Words <= 3 chars */
-    p = content;
-    while (p < end) {
-        while (p < end && !isalpha((unsigned char)*p)) p++;
-        if (p >= end) break;
-        int wlen = 0;
-        while (p < end && isalpha((unsigned char)*p)) {
-            wlen++;
-            p++;
-        }
-        if (wlen > 0 && wlen <= 3) {
-            short_words++;
-        }
-    }
-    double short_ratio = (double)short_words / (double)word_count;
-    /* Penalize high short-word ratio (function words are short) */
-    score -= clamp(short_ratio * 0.2, 0.0, 0.1);
-
+    if (at_pos != NULL && strchr(at_pos, '.') != NULL) score += 0.1;
+    if (strstr(content, "://") != NULL || strstr(content, "www.") != NULL) score += 0.1;
+    if (st->has_date) score += 0.1;
+    score -= clamp((double)st->short_words / (double)st->words * 0.2, 0.0, 0.1);
     return clamp(score, 0.0, 1.0);
 }
 
-/**
- * @brief Calculate salience using structural and statistical features.
- *
- * Salient content has:
- * - Emphasis markers (!, ?, ALL CAPS)
- * - Structural emphasis (quotation marks, parentheses)
- * - Position markers (starts with capital)
- * - Possessive patterns ('s)
- *
- * No keyword lists - purely structural analysis.
- */
-double importance_salience(const char *content, size_t len) {
-    if (content == NULL || len == 0) {
-        return 0.0;
-    }
-
+/** Punctuation, emphasis and sentence-variance salience score from @p st. */
+static double salience_from(const TextStats *st) {
+    if (st->words == 0) return 0.0;
     double score = 0.0;
-    size_t word_count = count_words(content, len);
-    if (word_count == 0) return 0.0;
-
-    /* Factor 1: Punctuation emphasis (universal across languages) */
-    int exclamation_count = 0;
-    int question_count = 0;
-    int quote_count = 0;
-    int parenthesis_count = 0;
-
-    for (size_t i = 0; i < len; i++) {
-        if (content[i] == '!') exclamation_count++;
-        if (content[i] == '?') question_count++;
-        if (content[i] == '"' || content[i] == '\'') quote_count++;
-        if (content[i] == '(' || content[i] == ')') parenthesis_count++;
+    score += clamp((double)st->exclamations * 0.12, 0.0, 0.2);
+    score += clamp((double)st->questions * 0.1, 0.0, 0.15);
+    score += clamp((double)st->quotes * 0.03, 0.0, 0.1);
+    score += clamp((double)st->parens * 0.02, 0.0, 0.05);
+    score += clamp((double)st->caps_words / (double)st->words * 1.5, 0.0, 0.2);
+    score += clamp((double)st->possessives * 0.1, 0.0, 0.15);
+    score += clamp((double)st->colons * 0.08, 0.0, 0.1);
+    if (st->sentence_count > 1) {
+        double mean_sent = st->sent_len_sum / st->sentence_count;
+        double variance = (st->sent_len_sq / st->sentence_count) - (mean_sent * mean_sent);
+        score += clamp((1.0 - exp(-variance / 50.0)) * 0.1, 0.0, 0.1);
     }
-
-    /* Exclamations indicate emphasis/emotion */
-    score += clamp((double)exclamation_count * 0.12, 0.0, 0.2);
-    /* Questions indicate engagement/importance */
-    score += clamp((double)question_count * 0.1, 0.0, 0.15);
-    /* Quotes indicate cited/important content */
-    score += clamp((double)quote_count * 0.03, 0.0, 0.1);
-    /* Parentheses indicate additional context */
-    score += clamp((double)parenthesis_count * 0.02, 0.0, 0.05);
-
-    /* Factor 2: ALL CAPS words (emphasis) */
-    int caps_word_count = 0;
-    const char *p = content;
-    const char *end = content + len;
-    while (p < end) {
-        while (p < end && !isalpha((unsigned char)*p)) p++;
-        if (p >= end) break;
-        int all_caps = 1;
-        int word_len = 0;
-        while (p < end && isalpha((unsigned char)*p)) {
-            if (!isupper((unsigned char)*p)) all_caps = 0;
-            word_len++;
-            p++;
-        }
-        /* Only count 2+ char words */
-        if (all_caps && word_len >= 2) {
-            caps_word_count++;
-        }
-    }
-    double caps_ratio = (double)caps_word_count / (double)word_count;
-    score += clamp(caps_ratio * 1.5, 0.0, 0.2);
-
-    /* Factor 3: Possessive patterns ('s) - indicates ownership/personal */
-    int possessive_count = 0;
-    for (size_t i = 0; i + 1 < len; i++) {
-        if (content[i] == '\'' && (content[i+1] == 's' || content[i+1] == 'S')) {
-            possessive_count++;
-        }
-    }
-    score += clamp((double)possessive_count * 0.1, 0.0, 0.15);
-
-    /* Factor 4: Colon usage (often introduces important info) */
-    int colon_count = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (content[i] == ':') colon_count++;
-    }
-    score += clamp((double)colon_count * 0.08, 0.0, 0.1);
-
-    /* Factor 5: Sentence length variance (varied = more engaging/salient) */
-    int sentence_count = 0;
-    int words_in_sentence = 0;
-    double total_sent_len = 0.0;
-    double total_sent_len_sq = 0.0;
-
-    p = content;
-    while (p < end) {
-        if (isalnum((unsigned char)*p)) {
-            while (p < end && isalnum((unsigned char)*p)) p++;
-            words_in_sentence++;
-        } else if (*p == '.' || *p == '!' || *p == '?') {
-            if (words_in_sentence > 0) {
-                total_sent_len += words_in_sentence;
-                total_sent_len_sq += words_in_sentence * words_in_sentence;
-                sentence_count++;
-                words_in_sentence = 0;
-            }
-            p++;
-        } else {
-            p++;
-        }
-    }
-    if (words_in_sentence > 0) {
-        total_sent_len += words_in_sentence;
-        total_sent_len_sq += words_in_sentence * words_in_sentence;
-        sentence_count++;
-    }
-
-    if (sentence_count > 1) {
-        double mean_sent = total_sent_len / sentence_count;
-        double variance = (total_sent_len_sq / sentence_count) - (mean_sent * mean_sent);
-        double variance_score = 1.0 - exp(-variance / 50.0);
-        score += clamp(variance_score * 0.1, 0.0, 0.1);
-    }
-
     return clamp(score, 0.0, 1.0);
 }
 
-/**
- * @brief Calculate entity density based on structural markers.
- *
- * Entities are identified by:
- * - Capitalized words (names, places, organizations)
- * - Number sequences (dates, amounts, IDs)
- *
- * No NER model or keyword lists - purely structural.
- */
-double importance_entity_density(const char *content, size_t len) {
-    if (content == NULL || len == 0) {
-        return 0.0;
-    }
-
-    size_t word_count = count_words(content, len);
-    if (word_count == 0) return 0.0;
-
-    int entity_count = 0;
-
-    /* Count capitalized words (potential named entities) */
-    entity_count += count_capitalized_words(content, len);
-
-    /* Count number sequences (dates, amounts, IDs) */
-    entity_count += count_number_sequences(content, len);
-
-    /* Calculate density */
-    double density = (double)entity_count / (double)word_count;
-
-    /* Optimal density is around 0.1-0.3 */
-    /* Use sigmoid for smooth transition */
+/** Sigmoid of capitalized-word plus number-sequence density from @p st. */
+static double entity_density_from(const TextStats *st) {
+    if (st->words == 0) return 0.0;
+    double density = (double)(st->capitalized + st->numbers) / (double)st->words;
     return sigmoid(density, 0.15, 15.0);
 }
 
-/**
- * @brief Calculate combined content score.
- *
- * Combines:
- * - Informativeness (TTR, word length, sentence structure)
- * - Specificity (numbers, capitals, patterns)
- * - Salience (punctuation, emphasis)
- * - Entity density (named entities)
- */
+/** Informativeness of @p content via type-token ratio, word length and sentence structure. */
+double importance_informativeness(const char *content, size_t len) {
+    if (content == NULL || len == 0) return 0.0;
+    TextStats st;
+    text_stats(content, len, 1, &st);
+    return informativeness_from(&st);
+}
+
+/** Specificity of @p content from structural features only. */
+double importance_specificity(const char *content, size_t len) {
+    if (content == NULL || len == 0) return 0.0;
+    TextStats st;
+    text_stats(content, len, 0, &st);
+    return specificity_from(&st, content);
+}
+
+/** Salience of @p content from punctuation and emphasis markers. */
+double importance_salience(const char *content, size_t len) {
+    if (content == NULL || len == 0) return 0.0;
+    TextStats st;
+    text_stats(content, len, 0, &st);
+    return salience_from(&st);
+}
+
+/** Entity density of @p content from capitalized words and number sequences. */
+double importance_entity_density(const char *content, size_t len) {
+    if (content == NULL || len == 0) return 0.0;
+    TextStats st;
+    text_stats(content, len, 0, &st);
+    return entity_density_from(&st);
+}
+
+/** Combined content score with a word-count length factor. */
 double importance_score_content(const char *content, size_t len) {
-    if (content == NULL || len == 0) {
-        return 0.0;
-    }
-
-    /* Get individual scores */
-    double informativeness = importance_informativeness(content, len);
-    double specificity = importance_specificity(content, len);
-    double salience = importance_salience(content, len);
-    double entity_density = importance_entity_density(content, len);
-
-    /* Word count factor (optimal length: 5-100 words) */
-    size_t word_count = count_words(content, len);
+    if (content == NULL || len == 0) return 0.0;
+    TextStats st;
+    text_stats(content, len, 1, &st);
+    size_t word_count = st.words;
     double length_factor;
     if (word_count < 5) {
         length_factor = (double)word_count / 5.0;
     } else if (word_count <= 100) {
         length_factor = 1.0;
     } else {
-        length_factor = 1.0 - (double)(word_count - 100) / 200.0;
-        length_factor = clamp(length_factor, 0.5, 1.0);
+        length_factor = clamp(1.0 - (double)(word_count - 100) / 200.0, 0.5, 1.0);
     }
-
-    /* Combine with weights */
-    double base_score = 0.30 * informativeness +
-                        0.25 * specificity +
-                        0.25 * salience +
-                        0.20 * entity_density;
-
+    double base_score = 0.30 * informativeness_from(&st) +
+                        0.25 * specificity_from(&st, content) +
+                        0.25 * salience_from(&st) +
+                        0.20 * entity_density_from(&st);
     return clamp(base_score * length_factor, 0.0, 1.0);
 }
 
-/**
- * @brief Score extracted facts (optimized for short LLM-extracted content).
- *
- * This function is designed for short extracted facts like:
- * - "Name is John"
- * - "Works at Google"
- * - "Favorite color is blue"
- *
- * Key differences from importance_score_content():
- * - NO length penalty (LLM already filtered for important facts)
- * - Higher weight on specificity and entity density
- * - Bonus for proper nouns and concrete details
- */
+/** Score a short LLM-extracted fact with a 0.4 floor and no length penalty. */
 double importance_score_extracted(const char *content, size_t len) {
-    if (content == NULL || len == 0) {
-        return 0.0;
-    }
-
-    /* Get individual scores */
-    double specificity = importance_specificity(content, len);
-    double entity_density = importance_entity_density(content, len);
-    double informativeness = importance_informativeness(content, len);
-
-    /* Count structural features that indicate valuable extracted facts */
-    size_t word_count = count_words(content, len);
-    int capitalized = count_capitalized_words(content, len);
-    int numbers = count_number_sequences(content, len);
-
-    /* Bonus for having proper nouns or numbers (concrete facts) */
+    if (content == NULL || len == 0) return 0.0;
+    TextStats st;
+    text_stats(content, len, 1, &st);
     double concrete_bonus = 0.0;
-    if (word_count > 0) {
-        /* Proportion of concrete elements */
-        double concrete_ratio = (double)(capitalized + numbers) / (double)word_count;
+    if (st.words > 0) {
+        double concrete_ratio = (double)(st.capitalized + st.numbers) / (double)st.words;
         concrete_bonus = clamp(concrete_ratio * 0.3, 0.0, 0.3);
     }
-
-    /* Base score with emphasis on specificity and entities
-     * (more important for extracted facts than raw text) */
-    double base_score = 0.35 * specificity +
-                        0.30 * entity_density +
-                        0.20 * informativeness +
+    double base_score = 0.35 * specificity_from(&st, content) +
+                        0.30 * entity_density_from(&st) +
+                        0.20 * informativeness_from(&st) +
                         0.15 * concrete_bonus;
-
-    /* Minimum floor of 0.4 for any extracted fact
-     * (LLM extraction implies some importance) */
     double floor = 0.4;
-
-    /* Scale to range [floor, 1.0] */
-    double final_score = floor + (1.0 - floor) * base_score;
-
-    return clamp(final_score, floor, 1.0);
+    return clamp(floor + (1.0 - floor) * base_score, floor, 1.0);
 }
 
 /**
@@ -818,7 +588,7 @@ char *access_history_serialize(const GV_AccessHistory *history) {
         return NULL;
     }
 
-    int pos = snprintf(buffer, buffer_size,
+    int pos = gv_snprintf_c(buffer, buffer_size,
         "{\"total_accesses\":%u,"
         "\"last_access\":%ld,"
         "\"avg_relevance\":%.4f,"
@@ -831,7 +601,7 @@ char *access_history_serialize(const GV_AccessHistory *history) {
         if (i > 0) {
             buffer[pos++] = ',';
         }
-        pos += snprintf(buffer + pos, buffer_size - pos,
+        pos += gv_snprintf_c(buffer + pos, buffer_size - pos,
             "{\"ts\":%ld,\"rel\":%.4f,\"type\":%d}",
             (long)history->events[i].timestamp,
             history->events[i].relevance_at_access,
@@ -864,7 +634,7 @@ int access_history_deserialize(const char *json, GV_AccessHistory *history) {
 
     p = strstr(json, "\"avg_relevance\":");
     if (p) {
-        history->avg_relevance = strtod(p + 16, NULL);
+        history->avg_relevance = gv_strtod_c(p + 16, NULL);
     }
 
     p = strstr(json, "\"events\":[");
@@ -878,7 +648,7 @@ int access_history_deserialize(const char *json, GV_AccessHistory *history) {
                 const char *type = strstr(p, "\"type\":");
 
                 if (ts) event.timestamp = (time_t)strtol(ts + 5, NULL, 10);
-                if (rel) event.relevance_at_access = strtod(rel + 6, NULL);
+                if (rel) event.relevance_at_access = gv_strtod_c(rel + 6, NULL);
                 if (type) event.access_type = (int)strtol(type + 7, NULL, 10);
 
                 if (history->event_count >= history->event_capacity) {
@@ -922,14 +692,12 @@ int importance_calculate(const GV_ImportanceConfig *config,
 
     /* Calculate content-based score */
     if (context->content != NULL && context->content_length > 0) {
-        result->informativeness = importance_informativeness(context->content,
-                                                                  context->content_length);
-        result->specificity = importance_specificity(context->content,
-                                                          context->content_length);
-        result->salience_score = importance_salience(context->content,
-                                                          context->content_length);
-        result->entity_density = importance_entity_density(context->content,
-                                                                context->content_length);
+        TextStats st;
+        text_stats(context->content, context->content_length, 1, &st);
+        result->informativeness = informativeness_from(&st);
+        result->specificity = specificity_from(&st, context->content);
+        result->salience_score = salience_from(&st);
+        result->entity_density = entity_density_from(&st);
 
         result->content_score = 0.35 * result->informativeness +
                                 0.25 * result->specificity +
@@ -1063,6 +831,19 @@ int importance_calculate_batch(const GV_ImportanceConfig *config,
     return success_count;
 }
 
+typedef struct {
+    double score;
+    size_t idx;
+} RerankEntry;
+
+/** Order rerank entries by descending score, then ascending original index. */
+static int compare_rerank_desc(const void *a, const void *b) {
+    const RerankEntry *x = (const RerankEntry *)a, *y = (const RerankEntry *)b;
+    if (x->score > y->score) return -1;
+    if (x->score < y->score) return 1;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
 int importance_rerank(const GV_ImportanceConfig *config,
                           const GV_ImportanceContext *contexts,
                           GV_ImportanceResult *results,
@@ -1076,32 +857,22 @@ int importance_rerank(const GV_ImportanceConfig *config,
     /* Calculate importance for all */
     importance_calculate_batch(config, contexts, results, count);
 
-    /* Combine importance with similarity */
     double importance_weight = 1.0 - similarity_weight;
     int scores_on_heap = 0;
-    double *combined_scores = (double *)gv_tls_alloc_or_heap(
-        count * sizeof(double), sizeof(double), &scores_on_heap);
-    if (combined_scores == NULL) {
+    RerankEntry *entries = (RerankEntry *)gv_tls_alloc_or_heap(
+        count * sizeof(RerankEntry), sizeof(double), &scores_on_heap);
+    if (entries == NULL) {
         return -1;
     }
 
     for (size_t i = 0; i < count; i++) {
-        combined_scores[i] = importance_weight * results[i].final_score +
-                             similarity_weight * contexts[i].semantic_similarity;
-        indices[i] = i;
+        entries[i].score = importance_weight * results[i].final_score +
+                           similarity_weight * contexts[i].semantic_similarity;
+        entries[i].idx = i;
     }
+    qsort(entries, count, sizeof(RerankEntry), compare_rerank_desc);
+    for (size_t i = 0; i < count; i++) indices[i] = entries[i].idx;
 
-    /* Sort by combined score (descending) */
-    for (size_t i = 0; i < count - 1; i++) {
-        for (size_t j = 0; j < count - i - 1; j++) {
-            if (combined_scores[indices[j]] < combined_scores[indices[j + 1]]) {
-                size_t temp = indices[j];
-                indices[j] = indices[j + 1];
-                indices[j + 1] = temp;
-            }
-        }
-    }
-
-    gv_tls_free_or_heap(combined_scores, scores_on_heap);
+    gv_tls_free_or_heap(entries, scores_on_heap);
     return 0;
 }

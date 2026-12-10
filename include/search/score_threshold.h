@@ -39,6 +39,12 @@ size_t threshold_filter(GV_ThresholdResult *results, size_t count,
                             float threshold, int distance_type);
 
 /**
+ * @brief Count how many ascending @p distances to keep before the @p jumps-th sharp relevance drop.
+ * @return Number to keep; @p count when there is no such drop.
+ */
+size_t gv_autocut(const float *distances, size_t count, int jumps);
+
+/**
  * Check if a distance value passes the threshold for a given metric.
  * For euclidean/manhattan: distance <= threshold
  * For cosine/dot_product: distance >= threshold (higher = more similar, but these
