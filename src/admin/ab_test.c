@@ -9,6 +9,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "admin/ab_test.h"
+#include "core/memory.h"
 #include "storage/database.h"
 #include "core/utils.h"
 #include "admin/tracing.h"
@@ -36,7 +37,7 @@ GV_ABTest *ab_test_create(GV_Database *db, const char *name, int type_b, float s
     if (split < 0.0f) split = 0.0f;
     if (split > 1.0f) split = 1.0f;
 
-    GV_ABTest *test = (GV_ABTest *)calloc(1, sizeof(GV_ABTest));
+    GV_ABTest *test = (GV_ABTest *)gv_calloc(1, sizeof(GV_ABTest));
     if (!test) {
         return NULL;
     }
@@ -62,27 +63,34 @@ GV_ABTest *ab_test_create(GV_Database *db, const char *name, int type_b, float s
      * Paired with db->ab_mutex at use sites.
      */
     if (pthread_cond_init(&test->inflight_cv, NULL) != 0) {
-        free(test);
+        gv_free(test);
         return NULL;
     }
     test->cv_inited = 1;
 
     /* Create the shadow database with the same dimension but different type. */
-    GV_Database *shadow = db_open(NULL, db->dimension, (GV_IndexType)type_b);
+    size_t dim = database_dimension(db);
+    GV_Database *shadow = db_open(NULL, dim, (GV_IndexType)type_b);
     if (!shadow) {
         pthread_cond_destroy(&test->inflight_cv);
-        free(test);
+        gv_free(test);
         return NULL;
     }
 
-    /* Copy all existing vectors from the primary into the shadow. */
+    float *vec = (float *)gv_alloc(dim * sizeof(float));
+    if (!vec) {
+        db_close(shadow);
+        pthread_cond_destroy(&test->inflight_cv);
+        gv_free(test);
+        return NULL;
+    }
     size_t count = database_count(db);
     for (size_t i = 0; i < count; i++) {
-        const float *vec = database_get_vector(db, i);
-        if (vec && db_add_vector(shadow, vec, db->dimension) != 0) {
-            break;
-        }
+        int rc = db_get_vector_copy(db, i, vec, dim, NULL);
+        if (rc == -2) continue;
+        if (rc != 0 || db_add_vector(shadow, vec, dim) != 0) break;
     }
+    gv_free(vec);
 
     test->shadow_db = shadow;
     return test;
@@ -186,7 +194,7 @@ void ab_test_destroy(GV_ABTest *test) {
         pthread_cond_destroy(&test->inflight_cv);
         test->cv_inited = 0;
     }
-    free(test);
+    gv_free(test);
 }
 
 int gv_db_ab_test_start(GV_Database *db, const char *name, int type_b, float split) {

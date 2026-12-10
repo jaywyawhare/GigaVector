@@ -17,6 +17,7 @@
 #include "core/memory.h"
 #include "core/http_client.h"
 #include "core/utils.h"
+#include "core/datetime.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,9 @@
 #define MAX_GROUPS          64
 #define MAX_JWT_SEGMENTS    3
 #define BASE64_DECODE_MAX   8192
+#define JWKS_MAX_KEYS       16
+#define JWKS_TTL_SEC        300
+#define JWKS_MIN_REFETCH_SEC 10
 
 /**
  * @brief Discovered OIDC endpoints.
@@ -61,6 +65,13 @@ typedef struct {
     int discovered;
 } OIDCEndpoints;
 
+#ifdef GV_HAVE_OPENSSL
+typedef struct {
+    char kid[256];
+    EVP_PKEY *pkey;
+} JWKSKey;
+#endif
+
 /**
  * @brief SSO manager internal structure.
  */
@@ -68,6 +79,12 @@ struct GV_SSOManager {
     GV_SSOConfig config;
     OIDCEndpoints endpoints;
     pthread_mutex_t mutex;
+#ifdef GV_HAVE_OPENSSL
+    EVP_PKEY *pem_pkey;
+    JWKSKey jwks[JWKS_MAX_KEYS];
+    size_t jwks_count;
+    time_t jwks_fetched_at;
+#endif
 };
 
 static GV_SSOToken *alloc_token(void);
@@ -85,7 +102,6 @@ static int json_extract_string_array(const char *json, const char *key,
 static GV_SSOToken *decode_jwt_claims(const char *jwt);
 
 /* ISO 8601 timestamp parsing */
-static uint64_t parse_iso8601(const char *ts);
 
 /*
  * Verify a JWT signature.  Dispatches on the JWT header "alg":
@@ -96,6 +112,11 @@ static uint64_t parse_iso8601(const char *ts);
  * Needs the manager for keys/JWKS/endpoints, so it takes it by const pointer.
  */
 static int verify_jwt_signature(const GV_SSOManager *mgr, const char *jwt);
+
+#ifdef GV_HAVE_OPENSSL
+static EVP_PKEY *rsa_pkey_from_pem(const char *pem);
+static void jwks_keys_free(JWKSKey *keys, size_t count);
+#endif
 
 /* SAML helpers */
 static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
@@ -163,12 +184,20 @@ GV_SSOManager *sso_create(const GV_SSOConfig *config) {
         return NULL;
     }
 
+#ifdef GV_HAVE_OPENSSL
+    mgr->pem_pkey = rsa_pkey_from_pem(mgr->config.oidc_rsa_public_key_pem);
+#endif
+
     return mgr;
 }
 
 void sso_destroy(GV_SSOManager *mgr) {
     if (!mgr) return;
 
+#ifdef GV_HAVE_OPENSSL
+    EVP_PKEY_free(mgr->pem_pkey);
+    jwks_keys_free(mgr->jwks, mgr->jwks_count);
+#endif
     pthread_mutex_destroy(&mgr->mutex);
     gv_free(mgr);
 }
@@ -219,6 +248,9 @@ int sso_discover(GV_SSOManager *mgr) {
     if (ok) {
         mgr->endpoints.discovered = 1;
     }
+#ifdef GV_HAVE_OPENSSL
+    mgr->jwks_fetched_at = 0;
+#endif
 
     pthread_mutex_unlock(&mgr->mutex);
     gv_free(response);
@@ -689,57 +721,6 @@ static int json_extract_string_array(const char *json, const char *key,
     return 0;
 }
 
-/**
- * Parse an ISO 8601 timestamp (e.g. "2024-03-15T12:30:00Z") into a Unix epoch.
- * Handles the format: YYYY-MM-DDThh:mm:ssZ (with optional fractional seconds).
- */
-static uint64_t parse_iso8601(const char *ts) {
-    if (!ts) return 0;
-
-    int year = 0, month = 0, day = 0, hour = 0, min = 0, sec = 0;
-    /* NOLINTNEXTLINE(cert-err34-c): return value is validated below (matched < 3). */
-    int matched = sscanf(ts, "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &min, &sec);
-    if (matched < 3) return 0;
-
-    /* Convert to Unix timestamp using a simplified calculation */
-    struct tm tm_val;
-    memset(&tm_val, 0, sizeof(tm_val));
-    tm_val.tm_year = year - 1900;
-    tm_val.tm_mon = month - 1;
-    tm_val.tm_mday = day;
-    tm_val.tm_hour = hour;
-    tm_val.tm_min = min;
-    tm_val.tm_sec = sec;
-    tm_val.tm_isdst = 0;
-
-    /* timegm is a GNU extension exposed by _GNU_SOURCE; not available under
-     * strict POSIX mode on macOS, so fall back to mktime with TZ override. */
-#if defined(_GNU_SOURCE) && defined(__linux__)
-    time_t t = timegm(&tm_val);
-#else
-    /* Portable fallback: temporarily set TZ to UTC.
-     * Windows lacks setenv/unsetenv; use _putenv_s/_tzset instead. */
-    const char *tz_save = getenv("TZ");
-#ifdef _WIN32
-    _putenv_s("TZ", "UTC");
-    _tzset();
-    time_t t = mktime(&tm_val);
-    if (tz_save) _putenv_s("TZ", tz_save);
-    else         _putenv_s("TZ", "");
-    _tzset();
-#else
-    setenv("TZ", "UTC", 1);
-    tzset();
-    time_t t = mktime(&tm_val);
-    if (tz_save) setenv("TZ", tz_save, 1);
-    else         unsetenv("TZ");
-    tzset();
-#endif
-#endif
-
-    return (t == (time_t)-1) ? 0 : (uint64_t)t;
-}
-
 /*
  * Parse a JWT header segment and extract its "alg" and (optionally) "kid".
  *
@@ -882,34 +863,35 @@ done:
     return pkey;
 }
 
-#ifdef HAVE_CURL
-/*
- * Fetch the JWKS document, locate the key whose "kid" matches `want_kid`
- * (or the first RSA key if no kid was present in the JWT header), extract its
- * base64url "n" and "e", and build an RSA public EVP_PKEY.
- * Returns NULL on any failure (including "no HTTP client / fetch failed").
- */
-static EVP_PKEY *rsa_pkey_from_jwks(const char *jwks_uri, int verify_ssl,
-                                    const char *want_kid) {
-    if (!jwks_uri || !jwks_uri[0]) return NULL;
+/** Free @p count cached JWKS keys. */
+static void jwks_keys_free(JWKSKey *keys, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        EVP_PKEY_free(keys[i].pkey);
+        keys[i].pkey = NULL;
+    }
+}
 
+#ifdef HAVE_CURL
+/** Return a referenced cached key matching @p want_kid, or NULL; caller holds mgr->mutex. */
+static EVP_PKEY *jwks_find(const GV_SSOManager *mgr, const char *want_kid) {
+    for (size_t i = 0; i < mgr->jwks_count; i++) {
+        const JWKSKey *k = &mgr->jwks[i];
+        if (!want_kid || !want_kid[0] || !k->kid[0] || strcmp(k->kid, want_kid) == 0) {
+            return EVP_PKEY_up_ref(k->pkey) == 1 ? k->pkey : NULL;
+        }
+    }
+    return NULL;
+}
+
+/** Fetch the JWKS at @p jwks_uri into @p keys; returns the key count, or -1 on fetch failure. */
+static int jwks_fetch(const char *jwks_uri, int verify_ssl, JWKSKey *keys, size_t max_keys) {
     char *doc = NULL;
     size_t doc_len = 0;
-    if (http_get(jwks_uri, verify_ssl, &doc, &doc_len) != 0) return NULL;
-    if (!doc) return NULL;
+    if (http_get(jwks_uri, verify_ssl, &doc, &doc_len) != 0 || !doc) return -1;
 
-    /*
-     * Minimal JWKS scan.  The document is {"keys":[{...},{...}]}.  We walk each
-     * object between successive '{' markers, matching kid (if requested) and
-     * reading n/e via the existing flat json_extract_string helper.  This is a
-     * pragmatic parser matching the style of the other JSON helpers in this
-     * file; it does not do full JSON parsing but is sufficient for JWKS.
-     */
-    EVP_PKEY *pkey = NULL;
+    size_t n = 0;
     const char *scan = doc;
-    while ((scan = strchr(scan, '{')) != NULL) {
-        /* Bound this object at the next '{' so json_extract_string does not
-         * accidentally read fields from a later key. */
+    while (n < max_keys && (scan = strchr(scan, '{')) != NULL) {
         const char *next_obj = strchr(scan + 1, '{');
         size_t obj_len = next_obj ? (size_t)(next_obj - scan) : strlen(scan);
         if (obj_len >= 8192) obj_len = 8191;
@@ -919,39 +901,56 @@ static EVP_PKEY *rsa_pkey_from_jwks(const char *jwks_uri, int verify_ssl,
         obj[obj_len] = '\0';
 
         char kty[16];
+        char n_b64[1400];
+        char e_b64[64];
         if (gv_json_extract_string(obj, "kty", kty, sizeof(kty)) == 0 &&
-            strcmp(kty, "RSA") == 0) {
-            char kid[256];
-            if (gv_json_extract_string(obj, "kid", kid, sizeof(kid)) != 0) {
-                kid[0] = '\0';
-            }
-            int kid_ok = (!want_kid || !want_kid[0] || kid[0] == '\0' ||
-                          strcmp(kid, want_kid) == 0);
-            if (kid_ok) {
-                char n_b64[1400];
-                char e_b64[64];
-                if (gv_json_extract_string(obj, "n", n_b64, sizeof(n_b64)) == 0 &&
-                    gv_json_extract_string(obj, "e", e_b64, sizeof(e_b64)) == 0) {
-                    pkey = rsa_pkey_from_jwk(n_b64, e_b64);
-                    if (pkey) break;
+            strcmp(kty, "RSA") == 0 &&
+            gv_json_extract_string(obj, "n", n_b64, sizeof(n_b64)) == 0 &&
+            gv_json_extract_string(obj, "e", e_b64, sizeof(e_b64)) == 0) {
+            EVP_PKEY *pkey = rsa_pkey_from_jwk(n_b64, e_b64);
+            if (pkey) {
+                if (gv_json_extract_string(obj, "kid", keys[n].kid, sizeof(keys[n].kid)) != 0) {
+                    keys[n].kid[0] = '\0';
                 }
+                keys[n++].pkey = pkey;
             }
         }
         scan = next_obj ? next_obj : (scan + obj_len);
     }
 
     gv_free(doc);
+    return (int)n;
+}
+
+/** Resolve the JWKS key for @p kid, refetching when stale or unknown; returns a referenced key or NULL. */
+static EVP_PKEY *jwks_resolve(GV_SSOManager *mgr, const char *kid) {
+    char uri[MAX_ENDPOINT_LEN];
+    pthread_mutex_lock(&mgr->mutex);
+    memcpy(uri, mgr->endpoints.jwks_uri, sizeof(uri));
+    time_t now = time(NULL);
+    time_t age = now - mgr->jwks_fetched_at;
+    int fresh = mgr->jwks_fetched_at != 0 && age < JWKS_TTL_SEC;
+    EVP_PKEY *pkey = fresh ? jwks_find(mgr, kid) : NULL;
+    int verify_ssl = !mgr->config.disable_tls_verify;
+    pthread_mutex_unlock(&mgr->mutex);
+    if (pkey || !uri[0] || (fresh && age < JWKS_MIN_REFETCH_SEC)) return pkey;
+
+    JWKSKey fetched[JWKS_MAX_KEYS];
+    int n = jwks_fetch(uri, verify_ssl, fetched, JWKS_MAX_KEYS);
+    if (n < 0) return NULL;
+
+    pthread_mutex_lock(&mgr->mutex);
+    jwks_keys_free(mgr->jwks, mgr->jwks_count);
+    memcpy(mgr->jwks, fetched, (size_t)n * sizeof(fetched[0]));
+    mgr->jwks_count = (size_t)n;
+    mgr->jwks_fetched_at = now;
+    pkey = jwks_find(mgr, kid);
+    pthread_mutex_unlock(&mgr->mutex);
     return pkey;
 }
 #endif /* HAVE_CURL */
 
-/*
- * Verify an RS256 JWT signature.  Sources the RSA public key from (in order):
- *   1. the configured PEM public key (config.oidc_rsa_public_key_pem), then
- *   2. the JWKS endpoint (only when built WITH libcurl), matching the header
- *      kid to a JWKS entry's n/e.
- * Returns 0 iff a key was obtained AND the signature verifies.
- */
+/** Verify an RS256 JWT signature with the configured PEM key or the JWKS key for @p kid; 0 if valid. */
 static int verify_jwt_signature_rs256(const GV_SSOManager *mgr,
                                        const char *jwt, size_t signed_len,
                                        const unsigned char *decoded_sig,
@@ -959,33 +958,21 @@ static int verify_jwt_signature_rs256(const GV_SSOManager *mgr,
                                        const char *kid) {
     int result = -1;
 
-    /* 1. Configured PEM public key (works without libcurl). */
-    if (mgr->config.oidc_rsa_public_key_pem &&
-        mgr->config.oidc_rsa_public_key_pem[0]) {
-        EVP_PKEY *pkey = rsa_pkey_from_pem(mgr->config.oidc_rsa_public_key_pem);
-        if (pkey) {
-            result = rs256_verify_with_pkey(pkey, (const unsigned char *)jwt,
-                                            signed_len, decoded_sig,
-                                            decoded_sig_len);
-            EVP_PKEY_free(pkey);
-            if (result == 0) return 0;
-        }
+    if (mgr->pem_pkey) {
+        result = rs256_verify_with_pkey(mgr->pem_pkey, (const unsigned char *)jwt,
+                                        signed_len, decoded_sig, decoded_sig_len);
+        if (result == 0) return 0;
     }
 
-    /* 2. JWKS endpoint (requires an HTTP client; falls back to PEM otherwise). */
 #ifdef HAVE_CURL
-    if (mgr->endpoints.jwks_uri[0]) {
-        EVP_PKEY *pkey = rsa_pkey_from_jwks(mgr->endpoints.jwks_uri,
-                                            !mgr->config.disable_tls_verify, kid);
-        if (pkey) {
-            result = rs256_verify_with_pkey(pkey, (const unsigned char *)jwt,
-                                            signed_len, decoded_sig,
-                                            decoded_sig_len);
-            EVP_PKEY_free(pkey);
-        }
+    EVP_PKEY *pkey = jwks_resolve((GV_SSOManager *)mgr, kid);
+    if (pkey) {
+        result = rs256_verify_with_pkey(pkey, (const unsigned char *)jwt,
+                                        signed_len, decoded_sig, decoded_sig_len);
+        EVP_PKEY_free(pkey);
     }
 #else
-    (void)kid;  /* No HTTP client in this build: PEM is the only RS256 source. */
+    (void)kid;
 #endif
 
     return result;
@@ -1900,12 +1887,12 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
         const char *not_before = strstr(conditions, "NotBefore=\"");
         if (not_before) {
             not_before += strlen("NotBefore=\"");
-            token->issued_at = parse_iso8601(not_before);
+            token->issued_at = gv_parse_xs_datetime(not_before);
         }
         const char *not_after = strstr(conditions, "NotOnOrAfter=\"");
         if (not_after) {
             not_after += strlen("NotOnOrAfter=\"");
-            token->expires_at = parse_iso8601(not_after);
+            token->expires_at = gv_parse_xs_datetime(not_after);
         }
     }
 
@@ -1920,7 +1907,7 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
      * with a small clock-skew tolerance.
      *
      * token->issued_at holds NotBefore and token->expires_at holds
-     * NotOnOrAfter (parse_iso8601 returns 0 on failure).
+     * NotOnOrAfter (gv_parse_xs_datetime returns 0 on failure).
      */
     {
         const uint64_t skew = 60;  /* seconds of allowed clock skew */

@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "admin/ttl.h"
+#include "storage/database.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -144,6 +145,89 @@ static int test_bulk_and_stats(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
+static int test_cleanup_deletes_expired(void) {
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_KDTREE);
+    ASSERT(db != NULL, "open db");
+    const float v[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    ASSERT(db_add_vector(db, v, 4) == 0, "add vector");
+
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create mgr");
+    ASSERT(ttl_set_absolute(mgr, 0, 1) == 0, "expire vector 0 in the past");
+    ASSERT(ttl_cleanup_expired(mgr, db) == 1, "cleanup deletes the expired vector");
+
+    uint64_t at = 1;
+    ASSERT(ttl_get(mgr, 0, &at) == 0 && at == 0, "entry removed after delete");
+    ASSERT(ttl_cleanup_expired(mgr, db) == 0, "nothing left to expire");
+
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
+static int test_failed_delete_releases_claim(void) {
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_KDTREE);
+    ASSERT(db != NULL, "open empty db");
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create mgr");
+
+    ASSERT(ttl_set_absolute(mgr, 7, 1) == 0, "expire a vector the db does not hold");
+    ASSERT(ttl_cleanup_expired(mgr, db) == 0, "delete fails, nothing counted");
+    ASSERT(ttl_set(mgr, 7, 600) == 0, "claim released: ttl can be extended");
+    ASSERT(ttl_remove(mgr, 7) == 0, "claim released: ttl can be removed");
+
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
+static int test_cleanup_with_zero_batch(void) {
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_KDTREE);
+    ASSERT(db != NULL, "open db");
+    GV_TTLConfig cfg;
+    ttl_config_init(&cfg);
+    cfg.max_expired_per_cleanup = 0;
+    GV_TTLManager *mgr = ttl_create(&cfg);
+    ASSERT(mgr != NULL, "create mgr");
+    ASSERT(ttl_set_absolute(mgr, 0, 1) == 0, "set expired ttl");
+    ASSERT(ttl_cleanup_expired(mgr, db) == 0, "zero batch is a no-op, not an error");
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
+static int test_heap_order_tracks_updates(void) {
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create");
+    for (size_t i = 0; i < 200; i++)
+        ASSERT(ttl_set_absolute(mgr, i, 10000 + (i * 7919) % 1000) == 0, "set");
+    GV_TTLStats st;
+    ASSERT(ttl_get_stats(mgr, &st) == 0 && st.next_expiration_time == 10000, "min is 10000");
+
+    ASSERT(ttl_set_absolute(mgr, 150, 500) == 0, "lower one entry");
+    ASSERT(ttl_get_stats(mgr, &st) == 0 && st.next_expiration_time == 500, "lowered entry becomes min");
+    ASSERT(ttl_set_absolute(mgr, 150, 99999) == 0, "raise it again");
+    ASSERT(ttl_get_stats(mgr, &st) == 0 && st.next_expiration_time == 10000, "min restored after raise");
+
+    ASSERT(ttl_remove(mgr, 0) == 0, "remove min entry");
+    ASSERT(ttl_get_stats(mgr, &st) == 0 && st.next_expiration_time > 10000, "min moves after removal");
+    ASSERT(st.total_vectors_with_ttl == 199, "count after removal");
+
+    size_t out[256];
+    int n = ttl_get_expiring_before(mgr, 10100, out, 256);
+    int want = 0;
+    for (size_t i = 1; i < 200; i++)
+        if (i != 150 && 10000 + (i * 7919) % 1000 < 10100) want++;
+    ASSERT(n == want, "expiring_before matches brute force");
+    for (int i = 0; i < n; i++) {
+        uint64_t at = 0;
+        ttl_get(mgr, out[i], &at);
+        ASSERT(at < 10100, "every reported entry is before the cutoff");
+    }
+    ttl_destroy(mgr);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing config_init...",       test_config_init},
@@ -154,6 +238,10 @@ int main(void) {
         {"Testing is_expired...",        test_is_expired},
         {"Testing get_remaining...",     test_get_remaining},
         {"Testing bulk_and_stats...",    test_bulk_and_stats},
+        {"Testing cleanup_deletes_expired...",    test_cleanup_deletes_expired},
+        {"Testing failed_delete_releases_claim...", test_failed_delete_releases_claim},
+        {"Testing cleanup_with_zero_batch...",    test_cleanup_with_zero_batch},
+        {"Testing heap_order_tracks_updates...",  test_heap_order_tracks_updates},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

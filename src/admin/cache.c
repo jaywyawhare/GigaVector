@@ -5,6 +5,7 @@
 
 #include "admin/cache.h"
 #include "core/memory.h"
+#include "core/utils.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -25,13 +26,24 @@ typedef struct CacheEntry {
     uint64_t created_at;        /* seconds */
     uint64_t last_access;
     uint64_t access_count;      /* for LFU */
+    uint64_t generation;
 
     size_t memory_size;
 
     struct CacheEntry *lru_prev;  /* Doubly-linked list for LRU ordering */
     struct CacheEntry *lru_next;
     struct CacheEntry *hash_next;
+
+    struct FreqNode *freq;
+    struct CacheEntry *f_prev;
+    struct CacheEntry *f_next;
 } CacheEntry;
+
+typedef struct FreqNode {
+    uint64_t count;
+    CacheEntry *head, *tail;
+    struct FreqNode *prev, *next;
+} FreqNode;
 
 #define CACHE_BUCKETS 1024
 
@@ -44,6 +56,8 @@ struct GV_Cache {
     CacheEntry *lru_head;
     CacheEntry *lru_tail;
 
+    FreqNode *freq_head;
+
     uint64_t hits;
     uint64_t misses;
     uint64_t evictions;
@@ -51,26 +65,28 @@ struct GV_Cache {
     size_t current_entries;
     size_t current_memory;
 
-    uint64_t mutation_count;
+    uint64_t generation;
 
     pthread_mutex_t lock;
 };
 
-static uint64_t fnv1a_64(const void *data, size_t len) {
-    const uint8_t *bytes = (const uint8_t *)data;
-    uint64_t hash = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ULL;
-    }
-    return hash;
-}
-
+/** Hash a query vector and its search parameters eight bytes at a time. */
 static uint64_t compute_cache_key(const float *query_data, size_t dimension,
                                    size_t k, int distance_type) {
-    uint64_t hash = fnv1a_64(query_data, dimension * sizeof(float));
-    hash ^= fnv1a_64(&k, sizeof(k));
-    hash ^= fnv1a_64(&distance_type, sizeof(distance_type));
+    const unsigned char *bytes = (const unsigned char *)query_data;
+    size_t len = dimension * sizeof(float);
+    uint64_t hash = gv_mix64(((uint64_t)k << 8) ^ (uint64_t)(unsigned)distance_type ^ ((uint64_t)len << 32));
+    size_t i = 0;
+    for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, bytes + i, sizeof(word));
+        hash = gv_mix64(hash ^ word);
+    }
+    if (i < len) {
+        uint64_t word = 0;
+        memcpy(&word, bytes + i, len - i);
+        hash = gv_mix64(hash ^ word);
+    }
     return hash;
 }
 
@@ -119,6 +135,72 @@ static void lru_touch(GV_Cache *cache, CacheEntry *entry) {
     if (!cache->lru_tail) cache->lru_tail = entry;
 }
 
+static void freq_unlink_node(GV_Cache *cache, FreqNode *n) {
+    if (n->prev) n->prev->next = n->next; else cache->freq_head = n->next;
+    if (n->next) n->next->prev = n->prev;
+    gv_free(n);
+}
+
+/** @brief Push @p e at the head of bucket @p n. */
+static void freq_push(FreqNode *n, CacheEntry *e) {
+    e->freq = n;
+    e->f_prev = NULL;
+    e->f_next = n->head;
+    if (n->head) n->head->f_prev = e; else n->tail = e;
+    n->head = e;
+}
+
+/** @brief Detach @p e from its bucket without freeing an emptied bucket. */
+static void freq_detach(CacheEntry *e) {
+    FreqNode *n = e->freq;
+    if (e->f_prev) e->f_prev->f_next = e->f_next; else n->head = e->f_next;
+    if (e->f_next) e->f_next->f_prev = e->f_prev; else n->tail = e->f_prev;
+    e->f_prev = e->f_next = NULL;
+    e->freq = NULL;
+}
+
+/** @brief Allocate a bucket for @p count linked after @p after (NULL = at the front). */
+static FreqNode *freq_new_after(GV_Cache *cache, FreqNode *after, uint64_t count) {
+    FreqNode *n = gv_calloc(1, sizeof(FreqNode));
+    if (!n) return NULL;
+    n->count = count;
+    n->prev = after;
+    n->next = after ? after->next : cache->freq_head;
+    if (n->next) n->next->prev = n;
+    if (after) after->next = n; else cache->freq_head = n;
+    return n;
+}
+
+/** @brief Place a fresh entry in the count-1 bucket in O(1). */
+static int freq_insert(GV_Cache *cache, CacheEntry *e) {
+    FreqNode *n = cache->freq_head;
+    if (!n || n->count != 1) n = freq_new_after(cache, NULL, 1);
+    if (!n) return -1;
+    freq_push(n, e);
+    return 0;
+}
+
+/** @brief Move @p e to the next-higher count bucket in O(1); stays put if allocation fails. */
+static void freq_bump(GV_Cache *cache, CacheEntry *e) {
+    FreqNode *cur = e->freq;
+    if (!cur) return;
+    FreqNode *next = cur->next;
+    if (!next || next->count != cur->count + 1) {
+        next = freq_new_after(cache, cur, cur->count + 1);
+        if (!next) return;
+    }
+    freq_detach(e);
+    freq_push(next, e);
+    if (!cur->head) freq_unlink_node(cache, cur);
+}
+
+static void freq_remove(GV_Cache *cache, CacheEntry *e) {
+    FreqNode *n = e->freq;
+    if (!n) return;
+    freq_detach(e);
+    if (!n->head) freq_unlink_node(cache, n);
+}
+
 static void hash_remove(GV_Cache *cache, CacheEntry *entry) {
     size_t bi = bucket_idx(entry->key_hash);
     CacheEntry *prev = NULL;
@@ -144,35 +226,31 @@ static void free_entry(CacheEntry *entry) {
     gv_free(entry);
 }
 
-/* Evict the least valuable entry based on policy */
-static void evict_one(GV_Cache *cache) {
-    CacheEntry *victim = NULL;
-
-    if (cache->config.policy == GV_CACHE_LRU) {
-        victim = cache->lru_tail;
-    } else {
-        /* LFU: find entry with lowest access count */
-        uint64_t min_access = UINT64_MAX;
-        CacheEntry *cur = cache->lru_tail;
-        while (cur) {
-            if (cur->access_count < min_access) {
-                min_access = cur->access_count;
-                victim = cur;
-            }
-            cur = cur->lru_prev;
-        }
-    }
-
-    if (!victim) return;
-
-    lru_remove(cache, victim);
-    hash_remove(cache, victim);
-
+/** @brief Unlink @p entry from every index, update accounting and free it. */
+static void drop_entry(GV_Cache *cache, CacheEntry *entry) {
+    lru_remove(cache, entry);
+    hash_remove(cache, entry);
+    freq_remove(cache, entry);
     cache->current_entries--;
-    cache->current_memory -= victim->memory_size;
-    cache->evictions++;
+    cache->current_memory -= entry->memory_size;
+    free_entry(entry);
+}
 
-    free_entry(victim);
+/** @brief Evict one entry according to the cache policy. */
+static void evict_one(GV_Cache *cache) {
+    CacheEntry *victim = cache->lru_tail;
+    if (cache->config.policy != GV_CACHE_LRU && cache->freq_head)
+        victim = cache->freq_head->tail;
+    if (!victim) return;
+    cache->evictions++;
+    drop_entry(cache, victim);
+}
+
+/** @brief True once enough mutations happened since the entry was cached. */
+static int is_stale(const GV_Cache *cache, const CacheEntry *entry) {
+    uint64_t limit = cache->config.invalidate_after_mutations;
+    if (limit == 0) limit = 1;
+    return cache->generation - entry->generation >= limit;
 }
 
 static int is_expired(const GV_Cache *cache, const CacheEntry *entry) {
@@ -218,6 +296,11 @@ void cache_destroy(GV_Cache *cache) {
             cur = next;
         }
     }
+    while (cache->freq_head) {
+        FreqNode *next = cache->freq_head->next;
+        gv_free(cache->freq_head);
+        cache->freq_head = next;
+    }
 
     pthread_mutex_destroy(&cache->lock);
     gv_free(cache);
@@ -227,25 +310,19 @@ int cache_lookup(GV_Cache *cache, const float *query_data, size_t dimension,
                     size_t k, int distance_type, GV_CachedResult *result) {
     if (!cache || !query_data || !result || dimension == 0 || k == 0) return -1;
 
+    uint64_t hash = compute_cache_key(query_data, dimension, k, distance_type);
+
     pthread_mutex_lock(&cache->lock);
 
-    uint64_t hash = compute_cache_key(query_data, dimension, k, distance_type);
     size_t bi = bucket_idx(hash);
 
-    CacheEntry *prev = NULL;
     CacheEntry *cur = cache->buckets[bi];
 
     while (cur) {
         if (cur->key_hash == hash && entries_match(cur, query_data, dimension, k, distance_type)) {
-            if (is_expired(cache, cur)) {
-                if (prev) prev->hash_next = cur->hash_next;
-                else cache->buckets[bi] = cur->hash_next;
-
-                lru_remove(cache, cur);
-                cache->current_entries--;
-                cache->current_memory -= cur->memory_size;
+            if (is_expired(cache, cur) || is_stale(cache, cur)) {
                 cache->invalidations++;
-                free_entry(cur);
+                drop_entry(cache, cur);
 
                 cache->misses++;
                 pthread_mutex_unlock(&cache->lock);
@@ -270,12 +347,12 @@ int cache_lookup(GV_Cache *cache, const float *query_data, size_t dimension,
             cur->last_access = current_time_seconds();
             cur->access_count++;
             lru_touch(cache, cur);
+            freq_bump(cache, cur);
 
             cache->hits++;
             pthread_mutex_unlock(&cache->lock);
             return 1;
         }
-        prev = cur;
         cur = cur->hash_next;
     }
 
@@ -284,14 +361,29 @@ int cache_lookup(GV_Cache *cache, const float *query_data, size_t dimension,
     return 0;
 }
 
-int cache_store(GV_Cache *cache, const float *query_data, size_t dimension,
+uint64_t cache_generation(const GV_Cache *cache) {
+    if (!cache) return 0;
+    pthread_mutex_lock((pthread_mutex_t *)&cache->lock);
+    uint64_t generation = cache->generation;
+    pthread_mutex_unlock((pthread_mutex_t *)&cache->lock);
+    return generation;
+}
+
+int cache_store(GV_Cache *cache, uint64_t generation,
+                   const float *query_data, size_t dimension,
                    size_t k, int distance_type,
                    const size_t *indices, const float *distances, size_t count) {
     if (!cache || !query_data || !indices || !distances || dimension == 0) return -1;
 
     size_t mem_needed = entry_memory_size(dimension, count);
+    uint64_t hash = compute_cache_key(query_data, dimension, k, distance_type);
 
     pthread_mutex_lock(&cache->lock);
+
+    if (generation != cache->generation) {
+        pthread_mutex_unlock(&cache->lock);
+        return 1;
+    }
 
     while (cache->current_entries >= cache->config.max_entries && cache->current_entries > 0) {
         evict_one(cache);
@@ -307,7 +399,7 @@ int cache_store(GV_Cache *cache, const float *query_data, size_t dimension,
         return -1;
     }
 
-    entry->key_hash = compute_cache_key(query_data, dimension, k, distance_type);
+    entry->key_hash = hash;
     entry->dimension = dimension;
     entry->k = k;
     entry->distance_type = distance_type;
@@ -337,26 +429,22 @@ int cache_store(GV_Cache *cache, const float *query_data, size_t dimension,
     entry->created_at = current_time_seconds();
     entry->last_access = entry->created_at;
     entry->access_count = 1;
+    entry->generation = generation;
     entry->memory_size = mem_needed;
+    if (cache->config.policy != GV_CACHE_LRU && freq_insert(cache, entry) != 0) {
+        free_entry(entry);
+        pthread_mutex_unlock(&cache->lock);
+        return -1;
+    }
 
     /* Replace any existing entry with the same key */
     size_t bi = bucket_idx(entry->key_hash);
-    CacheEntry *cur = cache->buckets[bi];
-    CacheEntry *prev = NULL;
-    while (cur) {
+    for (CacheEntry *cur = cache->buckets[bi]; cur; cur = cur->hash_next) {
         if (cur->key_hash == entry->key_hash &&
             entries_match(cur, query_data, dimension, k, distance_type)) {
-            if (prev) prev->hash_next = cur->hash_next;
-            else cache->buckets[bi] = cur->hash_next;
-
-            lru_remove(cache, cur);
-            cache->current_entries--;
-            cache->current_memory -= cur->memory_size;
-            free_entry(cur);
+            drop_entry(cache, cur);
             break;
         }
-        prev = cur;
-        cur = cur->hash_next;
     }
 
     entry->hash_next = cache->buckets[bi];
@@ -376,39 +464,8 @@ int cache_store(GV_Cache *cache, const float *query_data, size_t dimension,
     return 0;
 }
 
-void cache_notify_mutation(GV_Cache *cache) {
-    if (!cache) return;
-
-    pthread_mutex_lock(&cache->lock);
-    cache->mutation_count++;
-
-    if (cache->config.invalidate_after_mutations > 0 &&
-        cache->mutation_count >= cache->config.invalidate_after_mutations) {
-        for (size_t i = 0; i < CACHE_BUCKETS; i++) {
-            CacheEntry *cur = cache->buckets[i];
-            while (cur) {
-                CacheEntry *next = cur->hash_next;
-                cache->invalidations++;
-                free_entry(cur);
-                cur = next;
-            }
-            cache->buckets[i] = NULL;
-        }
-        cache->lru_head = NULL;
-        cache->lru_tail = NULL;
-        cache->current_entries = 0;
-        cache->current_memory = 0;
-        cache->mutation_count = 0;
-    }
-
-    pthread_mutex_unlock(&cache->lock);
-}
-
-void cache_invalidate_all(GV_Cache *cache) {
-    if (!cache) return;
-
-    pthread_mutex_lock(&cache->lock);
-
+/** Drop every entry; the caller holds cache->lock. */
+static void flush_locked(GV_Cache *cache) {
     for (size_t i = 0; i < CACHE_BUCKETS; i++) {
         CacheEntry *cur = cache->buckets[i];
         while (cur) {
@@ -419,13 +476,31 @@ void cache_invalidate_all(GV_Cache *cache) {
         }
         cache->buckets[i] = NULL;
     }
-
+    while (cache->freq_head) {
+        FreqNode *next = cache->freq_head->next;
+        gv_free(cache->freq_head);
+        cache->freq_head = next;
+    }
     cache->lru_head = NULL;
     cache->lru_tail = NULL;
     cache->current_entries = 0;
     cache->current_memory = 0;
-    cache->mutation_count = 0;
+}
 
+void cache_notify_mutation(GV_Cache *cache) {
+    if (!cache) return;
+
+    pthread_mutex_lock(&cache->lock);
+    cache->generation++;
+    pthread_mutex_unlock(&cache->lock);
+}
+
+void cache_invalidate_all(GV_Cache *cache) {
+    if (!cache) return;
+
+    pthread_mutex_lock(&cache->lock);
+    cache->generation++;
+    flush_locked(cache);
     pthread_mutex_unlock(&cache->lock);
 }
 

@@ -6,7 +6,9 @@
 #include "admin/ttl.h"
 #include "core/memory.h"
 #include "storage/database.h"
+#include "core/utils.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -20,12 +22,13 @@ typedef struct GV_TTLEntry {
     size_t vector_index;           /**< Index of the vector. */
     uint64_t expire_at;            /**< Unix timestamp when vector expires. */
     struct GV_TTLEntry *next;      /**< Next entry in hash bucket. */
+    size_t heap_pos;
+    int expiring;
 } GV_TTLEntry;
 
-/**
- * @brief Hash table bucket count.
- */
-#define TTL_HASH_BUCKETS 1024
+#define TTL_NOT_IN_HEAP ((size_t)-1)
+
+#define TTL_INITIAL_BUCKETS 1024
 
 /**
  * @brief TTL manager internal structure.
@@ -33,8 +36,12 @@ typedef struct GV_TTLEntry {
 struct GV_TTLManager {
     GV_TTLConfig config;
 
-    GV_TTLEntry *buckets[TTL_HASH_BUCKETS];
+    GV_TTLEntry **buckets;
+    size_t bucket_count;
     size_t entry_count;
+    GV_TTLEntry **heap;
+    size_t heap_size;
+    size_t heap_cap;
     pthread_mutex_t mutex;
 
     uint64_t total_expired;
@@ -48,8 +55,93 @@ struct GV_TTLManager {
     GV_Database *cleanup_db;
 };
 
-static size_t hash_index(size_t vector_index) {
-    return vector_index % TTL_HASH_BUCKETS;
+/** Bucket of @p vector_index in a power-of-two table of @p bucket_count buckets. */
+static size_t hash_index(size_t vector_index, size_t bucket_count) {
+    return (size_t)gv_mix64((uint64_t)vector_index) & (bucket_count - 1);
+}
+
+/** Double the bucket table once entries reach one per bucket. */
+static void maybe_grow(GV_TTLManager *mgr) {
+    if (mgr->entry_count < mgr->bucket_count) return;
+    size_t new_count = mgr->bucket_count * 2;
+    GV_TTLEntry **nb = gv_calloc(new_count, sizeof(GV_TTLEntry *));
+    if (!nb) return;
+    for (size_t i = 0; i < mgr->bucket_count; i++) {
+        GV_TTLEntry *entry = mgr->buckets[i];
+        while (entry) {
+            GV_TTLEntry *next = entry->next;
+            size_t b = hash_index(entry->vector_index, new_count);
+            entry->next = nb[b];
+            nb[b] = entry;
+            entry = next;
+        }
+    }
+    gv_free(mgr->buckets);
+    mgr->buckets = nb;
+    mgr->bucket_count = new_count;
+}
+
+static void heap_place(GV_TTLManager *mgr, size_t i, GV_TTLEntry *e) {
+    mgr->heap[i] = e;
+    e->heap_pos = i;
+}
+
+static void heap_sift_up(GV_TTLManager *mgr, size_t i) {
+    GV_TTLEntry *e = mgr->heap[i];
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+        if (mgr->heap[parent]->expire_at <= e->expire_at) break;
+        heap_place(mgr, i, mgr->heap[parent]);
+        i = parent;
+    }
+    heap_place(mgr, i, e);
+}
+
+static void heap_sift_down(GV_TTLManager *mgr, size_t i) {
+    GV_TTLEntry *e = mgr->heap[i];
+    for (;;) {
+        size_t l = 2 * i + 1, r = l + 1, m = i;
+        uint64_t best = e->expire_at;
+        if (l < mgr->heap_size && mgr->heap[l]->expire_at < best) { m = l; best = mgr->heap[l]->expire_at; }
+        if (r < mgr->heap_size && mgr->heap[r]->expire_at < best) m = r;
+        if (m == i) break;
+        heap_place(mgr, i, mgr->heap[m]);
+        i = m;
+    }
+    heap_place(mgr, i, e);
+}
+
+/** @brief Insert @p e into the expiry heap; -1 if the heap cannot grow. */
+static int heap_push(GV_TTLManager *mgr, GV_TTLEntry *e) {
+    if (mgr->heap_size == mgr->heap_cap) {
+        size_t nc = mgr->heap_cap ? mgr->heap_cap * 2 : TTL_INITIAL_BUCKETS;
+        GV_TTLEntry **nh = gv_realloc(mgr->heap, nc * sizeof(GV_TTLEntry *));
+        if (!nh) return -1;
+        mgr->heap = nh;
+        mgr->heap_cap = nc;
+    }
+    heap_place(mgr, mgr->heap_size++, e);
+    heap_sift_up(mgr, e->heap_pos);
+    return 0;
+}
+
+/** @brief Remove @p e from the expiry heap in O(log n). */
+static void heap_remove(GV_TTLManager *mgr, GV_TTLEntry *e) {
+    size_t i = e->heap_pos;
+    if (i == TTL_NOT_IN_HEAP) return;
+    e->heap_pos = TTL_NOT_IN_HEAP;
+    GV_TTLEntry *last = mgr->heap[--mgr->heap_size];
+    if (i == mgr->heap_size) return;
+    heap_place(mgr, i, last);
+    heap_sift_up(mgr, i);
+    heap_sift_down(mgr, last->heap_pos);
+}
+
+/** @brief Restore heap order after @p e's expire_at changed. */
+static void heap_update(GV_TTLManager *mgr, GV_TTLEntry *e) {
+    if (e->heap_pos == TTL_NOT_IN_HEAP) return;
+    heap_sift_up(mgr, e->heap_pos);
+    heap_sift_down(mgr, e->heap_pos);
 }
 
 static const GV_TTLConfig DEFAULT_CONFIG = {
@@ -70,13 +162,22 @@ GV_TTLManager *ttl_create(const GV_TTLConfig *config) {
 
     mgr->config = config ? *config : DEFAULT_CONFIG;
 
+    mgr->bucket_count = TTL_INITIAL_BUCKETS;
+    mgr->buckets = gv_calloc(mgr->bucket_count, sizeof(GV_TTLEntry *));
+    if (!mgr->buckets) {
+        gv_free(mgr);
+        return NULL;
+    }
+
     if (pthread_mutex_init(&mgr->mutex, NULL) != 0) {
+        gv_free(mgr->buckets);
         gv_free(mgr);
         return NULL;
     }
 
     if (pthread_cond_init(&mgr->cleanup_cond, NULL) != 0) {
         pthread_mutex_destroy(&mgr->mutex);
+        gv_free(mgr->buckets);
         gv_free(mgr);
         return NULL;
     }
@@ -89,7 +190,7 @@ void ttl_destroy(GV_TTLManager *mgr) {
 
     ttl_stop_background_cleanup(mgr);
 
-    for (size_t i = 0; i < TTL_HASH_BUCKETS; i++) {
+    for (size_t i = 0; i < mgr->bucket_count; i++) {
         GV_TTLEntry *entry = mgr->buckets[i];
         while (entry) {
             GV_TTLEntry *next = entry->next;
@@ -97,6 +198,8 @@ void ttl_destroy(GV_TTLManager *mgr) {
             entry = next;
         }
     }
+    gv_free(mgr->buckets);
+    gv_free(mgr->heap);
 
     pthread_cond_destroy(&mgr->cleanup_cond);
     pthread_mutex_destroy(&mgr->mutex);
@@ -104,7 +207,7 @@ void ttl_destroy(GV_TTLManager *mgr) {
 }
 
 static GV_TTLEntry *find_entry(GV_TTLManager *mgr, size_t vector_index) {
-    size_t bucket = hash_index(vector_index);
+    size_t bucket = hash_index(vector_index, mgr->bucket_count);
     GV_TTLEntry *entry = mgr->buckets[bucket];
     while (entry) {
         if (entry->vector_index == vector_index) {
@@ -116,13 +219,14 @@ static GV_TTLEntry *find_entry(GV_TTLManager *mgr, size_t vector_index) {
 }
 
 static int remove_entry(GV_TTLManager *mgr, size_t vector_index) {
-    size_t bucket = hash_index(vector_index);
+    size_t bucket = hash_index(vector_index, mgr->bucket_count);
     GV_TTLEntry **pp = &mgr->buckets[bucket];
 
     while (*pp) {
         if ((*pp)->vector_index == vector_index) {
             GV_TTLEntry *to_free = *pp;
             *pp = (*pp)->next;
+            heap_remove(mgr, to_free);
             gv_free(to_free);
             mgr->entry_count--;
             return 0;
@@ -158,9 +262,13 @@ int ttl_set_absolute(GV_TTLManager *mgr, size_t vector_index, uint64_t expire_at
 
     GV_TTLEntry *entry = find_entry(mgr, vector_index);
     if (entry) {
-        entry->expire_at = expire_at_unix;
+        int claimed = entry->expiring;
+        if (!claimed) {
+            entry->expire_at = expire_at_unix;
+            heap_update(mgr, entry);
+        }
         pthread_mutex_unlock(&mgr->mutex);
-        return 0;
+        return claimed ? -1 : 0;
     }
 
     entry = gv_alloc(sizeof(GV_TTLEntry));
@@ -171,11 +279,19 @@ int ttl_set_absolute(GV_TTLManager *mgr, size_t vector_index, uint64_t expire_at
 
     entry->vector_index = vector_index;
     entry->expire_at = expire_at_unix;
+    entry->expiring = 0;
+    entry->heap_pos = TTL_NOT_IN_HEAP;
+    if (heap_push(mgr, entry) != 0) {
+        pthread_mutex_unlock(&mgr->mutex);
+        gv_free(entry);
+        return -1;
+    }
 
-    size_t bucket = hash_index(vector_index);
+    size_t bucket = hash_index(vector_index, mgr->bucket_count);
     entry->next = mgr->buckets[bucket];
     mgr->buckets[bucket] = entry;
     mgr->entry_count++;
+    maybe_grow(mgr);
 
     pthread_mutex_unlock(&mgr->mutex);
     return 0;
@@ -201,7 +317,8 @@ int ttl_remove(GV_TTLManager *mgr, size_t vector_index) {
     if (!mgr) return -1;
 
     pthread_mutex_lock(&mgr->mutex);
-    int result = remove_entry(mgr, vector_index);
+    GV_TTLEntry *entry = find_entry(mgr, vector_index);
+    int result = (entry && !entry->expiring) ? remove_entry(mgr, vector_index) : -1;
     pthread_mutex_unlock(&mgr->mutex);
 
     return result;
@@ -251,6 +368,11 @@ int ttl_cleanup_expired(GV_TTLManager *mgr, GV_Database *db) {
     uint64_t now = current_time_unix();
     size_t expired_count = 0;
     size_t max_expire = mgr->config.max_expired_per_cleanup;
+    if (max_expire == 0) {
+        mgr->last_cleanup_time = now;
+        pthread_mutex_unlock(&mgr->mutex);
+        return 0;
+    }
 
     size_t *expired_indices = gv_alloc(max_expire * sizeof(size_t));
     if (!expired_indices) {
@@ -258,25 +380,31 @@ int ttl_cleanup_expired(GV_TTLManager *mgr, GV_Database *db) {
         return -1;
     }
 
-    for (size_t bucket = 0; bucket < TTL_HASH_BUCKETS && expired_count < max_expire; bucket++) {
-        GV_TTLEntry *entry = mgr->buckets[bucket];
-        while (entry && expired_count < max_expire) {
-            if (entry->expire_at <= now) {
-                expired_indices[expired_count++] = entry->vector_index;
-            }
-            entry = entry->next;
-        }
+    while (expired_count < max_expire && mgr->heap_size > 0 && mgr->heap[0]->expire_at <= now) {
+        GV_TTLEntry *entry = mgr->heap[0];
+        heap_remove(mgr, entry);
+        entry->expiring = 1;
+        expired_indices[expired_count++] = entry->vector_index;
     }
 
     pthread_mutex_unlock(&mgr->mutex);
 
+    int deleted_count = 0;
     for (size_t i = 0; i < expired_count; i++) {
-        if (db_delete_vector_by_index(db, expired_indices[i]) == 0) {
-            pthread_mutex_lock(&mgr->mutex);
+        int deleted = db_delete_vector_by_index(db, expired_indices[i]) == 0;
+        pthread_mutex_lock(&mgr->mutex);
+        if (deleted) {
             remove_entry(mgr, expired_indices[i]);
             mgr->total_expired++;
-            pthread_mutex_unlock(&mgr->mutex);
+            deleted_count++;
+        } else {
+            GV_TTLEntry *entry = find_entry(mgr, expired_indices[i]);
+            if (entry) {
+                entry->expiring = 0;
+                if (heap_push(mgr, entry) != 0) remove_entry(mgr, expired_indices[i]);
+            }
         }
+        pthread_mutex_unlock(&mgr->mutex);
     }
 
     gv_free(expired_indices);
@@ -285,7 +413,7 @@ int ttl_cleanup_expired(GV_TTLManager *mgr, GV_Database *db) {
     mgr->last_cleanup_time = now;
     pthread_mutex_unlock(&mgr->mutex);
 
-    return (int)expired_count;
+    return deleted_count;
 }
 
 static void *cleanup_thread_func(void *arg) {
@@ -304,8 +432,7 @@ static void *cleanup_thread_func(void *arg) {
             break;
         }
 
-        if (rc == 0 || rc == 110 /* ETIMEDOUT */) {
-            /* Perform cleanup (release lock during cleanup) */
+        if (rc == 0 || rc == ETIMEDOUT) {
             pthread_mutex_unlock(&mgr->mutex);
             ttl_cleanup_expired(mgr, mgr->cleanup_db);
             pthread_mutex_lock(&mgr->mutex);
@@ -384,18 +511,7 @@ int ttl_get_stats(const GV_TTLManager *mgr, GV_TTLStats *stats) {
     stats->total_expired = mgr->total_expired;
     stats->last_cleanup_time = mgr->last_cleanup_time;
 
-    /* Find next expiration time */
-    uint64_t min_expire = UINT64_MAX;
-    for (size_t bucket = 0; bucket < TTL_HASH_BUCKETS; bucket++) {
-        GV_TTLEntry *entry = mgr->buckets[bucket];
-        while (entry) {
-            if (entry->expire_at < min_expire) {
-                min_expire = entry->expire_at;
-            }
-            entry = entry->next;
-        }
-    }
-    stats->next_expiration_time = (min_expire == UINT64_MAX) ? 0 : min_expire;
+    stats->next_expiration_time = mgr->heap_size ? mgr->heap[0]->expire_at : 0;
 
     pthread_mutex_unlock((pthread_mutex_t *)&mgr->mutex);
     return 0;
@@ -421,15 +537,19 @@ int ttl_get_expiring_before(const GV_TTLManager *mgr, uint64_t before_unix,
     pthread_mutex_lock((pthread_mutex_t *)&mgr->mutex);
 
     size_t found = 0;
-    for (size_t bucket = 0; bucket < TTL_HASH_BUCKETS && found < max_indices; bucket++) {
-        GV_TTLEntry *entry = mgr->buckets[bucket];
-        while (entry && found < max_indices) {
-            if (entry->expire_at < before_unix) {
-                indices[found++] = entry->vector_index;
-            }
-            entry = entry->next;
-        }
+    size_t *stack = mgr->heap_size ? gv_alloc(mgr->heap_size * sizeof(size_t)) : NULL;
+    size_t sp = 0;
+    if (stack) stack[sp++] = 0;
+    while (sp > 0 && found < max_indices) {
+        size_t i = stack[--sp];
+        const GV_TTLEntry *entry = mgr->heap[i];
+        if (entry->expire_at >= before_unix) continue;
+        indices[found++] = entry->vector_index;
+        size_t l = 2 * i + 1;
+        if (l + 1 < mgr->heap_size) stack[sp++] = l + 1;
+        if (l < mgr->heap_size) stack[sp++] = l;
     }
+    gv_free(stack);
 
     pthread_mutex_unlock((pthread_mutex_t *)&mgr->mutex);
     return (int)found;

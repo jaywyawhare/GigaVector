@@ -183,6 +183,20 @@ int cluster_search(GV_Cluster *cluster, const float *query_data, size_t dim,
                    GV_DistanceType distance_type);
 
 /**
+ * @brief cluster_search() that also reports which node produced each result.
+ * @param result_nodes Optional output of @p k raft node indexes or shard ids.
+ */
+int cluster_search_ex(GV_Cluster *cluster, const float *query_data, size_t dim,
+                      size_t k, GV_SearchResult *results,
+                      GV_DistanceType distance_type, int *result_nodes);
+
+/**
+ * @brief Set the HMAC secret for raft traffic; call before cluster_enable_raft().
+ * @return 0 on success, -1 on error.
+ */
+int cluster_set_secret(GV_Cluster *cluster, const char *secret);
+
+/**
  * @brief Attach this node's local database as shard 0 (the node's own data).
  *
  * Call before cluster_start(). The database is served to peers over the RPC
@@ -222,10 +236,10 @@ int cluster_is_raft_leader(GV_Cluster *cluster);
 /**
  * @brief Replicate a shard-placement assignment through the raft log.
  *
- * Leader-only: proposes "shard @p shard_id is owned by node @p node_index".
- * On commit the assignment is applied on every node (see cluster_shard_owner).
+ * Leader-only: proposes "shard @p shard_id is owned by node @p node_index" and
+ * waits up to 5 s for it to commit.
  *
- * @return 0 if accepted (this node is leader), -1 otherwise.
+ * @return 0 once committed, 1 if the wait expired, -1 if rejected.
  */
 int cluster_assign_shard(GV_Cluster *cluster, uint64_t shard_id, int node_index);
 
@@ -234,6 +248,13 @@ int cluster_assign_shard(GV_Cluster *cluster, uint64_t shard_id, int node_index)
  *        -1 if unassigned. Converges on all nodes once the assignment commits.
  */
 int cluster_shard_owner(GV_Cluster *cluster, uint64_t shard_id);
+
+/**
+ * @brief Route @p shard_id through the replicated placement.
+ * @param addr Optional output for the owner's "host:port" (NUL-terminated).
+ * @return Owner node index, or -1 if unassigned / raft disabled.
+ */
+int cluster_shard_route(GV_Cluster *cluster, uint64_t shard_id, char *addr, size_t addr_sz);
 
 /**
  * @brief Online resharding: (leader-only) assign shards 0..num_shards-1 evenly
@@ -246,8 +267,7 @@ int cluster_shard_owner(GV_Cluster *cluster, uint64_t shard_id);
  *
  * @param cluster    Cluster instance with raft enabled.
  * @param num_shards Number of shards to place (must be > 0).
- * @return 0 if every assignment was accepted (this node is the leader), -1
- *         otherwise (not leader, raft disabled, or a proposal was rejected).
+ * @return 0 once every assignment committed, 1 if the wait expired, -1 otherwise.
  */
 int cluster_rebalance_shards(GV_Cluster *cluster, uint64_t num_shards);
 

@@ -4,6 +4,7 @@
  */
 
 #include "admin/repl_transport.h"
+#include "admin/shard_rpc.h"
 #include "core/memory.h"
 #include "admin/replication.h"
 #include "storage/database.h"
@@ -29,13 +30,14 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include "core/net_io.h"
 #endif
 
 #define REPL_MAX_MSG_BYTES (16 * 1024 * 1024)
 #define REPL_MAX_CONNECTIONS 32
 /* Cap the per-connection pending-WAL queue so a stalled/slow follower can't
- * grow the leader's memory without bound. A follower that falls this far behind
- * is dropped-frame and must resync, which is the correct degradation. */
+ * grow the leader's memory without bound. On overflow the queue is discarded
+ * and the connection re-sends the missing range from the WAL. */
 #define REPL_MAX_PENDING_WAL 4096
 /* Generous headroom over REPL_MAX_CONNECTIONS: a connection is tracked here
  * from the instant accept() returns (before it has done any handshake I/O and
@@ -43,13 +45,34 @@
  * transiently in flight than there are registered connections at once. */
 #define REPL_MAX_HANDLER_THREADS (REPL_MAX_CONNECTIONS * 2)
 
+#define REPL_NONCE_LEN 16
+#define REPL_MAC_LEN 32
+#define REPL_WAL_TRAILER 40
+#define REPL_ACK_LEN 25
+#define REPL_ACK_BATCH 64
+#define REPL_ACK_OK 0
+#define REPL_ACK_REJECT 1
+#define REPL_ACK_STALE 2
+
+typedef struct {
+    _Atomic int refs;
+    size_t len;
+    uint8_t data[];
+} SharedFrame;
+
 /* One queued WAL frame awaiting delivery to a follower. */
 typedef struct PendingWal {
-    uint8_t *data;
-    size_t   len;
-    uint32_t req_id;
+    SharedFrame *frame;
+    uint64_t entry;
     struct PendingWal *next;
 } PendingWal;
+
+typedef struct {
+    int keyed;
+    uint8_t key[REPL_MAC_LEN];
+    uint8_t send_dir, recv_dir;
+    uint64_t send_seq, recv_seq;
+} ReplSession;
 
 /*
  * Tracks one repl_client_handler_thread from the moment it is created (see
@@ -83,9 +106,9 @@ typedef struct {
     PendingWal *wal_head;
     PendingWal *wal_tail;
     size_t wal_pending;         /* queue length; bounded by REPL_MAX_PENDING_WAL */
-    uint32_t last_wal_req_id;   /* req_id of the most recently flushed WAL frame */
-    uint8_t pending_heartbeat[16];
+    int resync;
     int pending_heartbeat_ready;
+    int wake_rd, wake_wr;
 } ReplConnection;
 
 struct GV_ReplTransport {
@@ -128,50 +151,19 @@ static uint64_t read_u64_be(const uint8_t *buf) {
 
 #ifndef _WIN32
 
-/*
- * Optional replication shared secret.
- *
- * Backward-compatible auth: if the GV_REPL_SECRET environment variable is set
- * and non-empty, the leader requires every connecting replica to present the
- * same secret (appended to the HELLO frame after the node id) and rejects the
- * connection otherwise, using a constant-time comparison. If the variable is
- * unset/empty the transport behaves exactly as before (no auth), so existing
- * deployments and tests are unaffected.
- *
- * The env var is read once on first use and cached; the returned pointer is
- * either NULL (no secret) or a stable string owned by the environment.
- */
+static pthread_once_t repl_secret_once = PTHREAD_ONCE_INIT;
+static const char *repl_secret;
+
+/** Read GV_REPL_SECRET once; an unset or empty value disables replica auth. */
+static void repl_secret_load(void) {
+    const char *s = getenv("GV_REPL_SECRET");
+    repl_secret = (s && s[0] != '\0') ? s : NULL;
+}
+
+/** Return the replication shared secret, or NULL when replica auth is off. */
 static const char *repl_shared_secret(void) {
-    static const char *cached = NULL;
-    static int initialized = 0;
-    if (!initialized) {
-        const char *s = getenv("GV_REPL_SECRET");
-        if (s && s[0] != '\0') {
-            cached = s;
-        }
-        initialized = 1;
-    }
-    return cached;
-}
-
-static int recv_exact(int fd, uint8_t *buf, size_t len) {
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = recv(fd, buf + total, len - total, 0);
-        if (n <= 0) return -1;
-        total += (size_t)n;
-    }
-    return 0;
-}
-
-static int send_exact(int fd, const uint8_t *buf, size_t len) {
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = send(fd, buf + total, len - total, MSG_NOSIGNAL);
-        if (n <= 0) return -1;
-        total += (size_t)n;
-    }
-    return 0;
+    pthread_once(&repl_secret_once, repl_secret_load);
+    return repl_secret;
 }
 
 static int repl_send_message(int fd, uint8_t msg_type, uint32_t request_id,
@@ -181,9 +173,9 @@ static int repl_send_message(int fd, uint8_t msg_type, uint32_t request_id,
     gv_put_u32_be(header, length);
     header[4] = msg_type;
     gv_put_u32_be(header + 5, request_id);
-    if (send_exact(fd, header, 9) != 0) return -1;
+    if (gv_net_write_all(fd, header, 9) != 0) return -1;
     if (payload_len > 0 && payload) {
-        if (send_exact(fd, payload, payload_len) != 0) return -1;
+        if (gv_net_write_all(fd, payload, payload_len) != 0) return -1;
     }
     return 0;
 }
@@ -191,12 +183,12 @@ static int repl_send_message(int fd, uint8_t msg_type, uint32_t request_id,
 static int repl_recv_message(int fd, uint8_t *msg_type, uint32_t *request_id,
                              uint8_t **payload, size_t *payload_len) {
     uint8_t header[4];
-    if (recv_exact(fd, header, 4) != 0) return -1;
+    if (gv_net_read_all(fd, header, 4) != 0) return -1;
     uint32_t length = gv_get_u32_be(header);
     if (length < 5 || length > REPL_MAX_MSG_BYTES) return -1;
 
     uint8_t meta[5];
-    if (recv_exact(fd, meta, 5) != 0) return -1;
+    if (gv_net_read_all(fd, meta, 5) != 0) return -1;
     *msg_type = meta[0];
     *request_id = gv_get_u32_be(meta + 1);
     size_t plen = length - 5;
@@ -207,7 +199,7 @@ static int repl_recv_message(int fd, uint8_t *msg_type, uint32_t *request_id,
     }
     *payload = (uint8_t *)gv_alloc(plen);
     if (!*payload) return -1;
-    if (recv_exact(fd, *payload, plen) != 0) {
+    if (gv_net_read_all(fd, *payload, plen) != 0) {
         gv_free(*payload);
         *payload = NULL;
         return -1;
@@ -232,21 +224,68 @@ static GV_ReplTransportHooks repl_transport_hooks_snapshot(GV_ReplTransport *tra
     return hooks;
 }
 
-static int repl_transport_send(GV_ReplTransport *transport, int fd, uint8_t msg_type,
-                               uint32_t request_id, const uint8_t *payload, size_t payload_len) {
+static void shared_frame_release(SharedFrame *f) {
+    if (f && atomic_fetch_sub(&f->refs, 1) == 1) gv_free(f);
+}
+
+/** @brief MAC of one frame under the session key. */
+static int repl_frame_mac(const ReplSession *s, uint8_t dir, uint64_t seq, uint8_t msg_type,
+                          uint32_t request_id, const uint8_t *payload, size_t payload_len,
+                          uint8_t *mac) {
+    uint8_t *buf = (uint8_t *)gv_alloc(14 + payload_len);
+    if (!buf) return -1;
+    buf[0] = dir;
+    write_u64_be(buf + 1, seq);
+    buf[9] = msg_type;
+    gv_put_u32_be(buf + 10, request_id);
+    if (payload_len) memcpy(buf + 14, payload, payload_len);
+    int rc = crypto_hmac_sha256(s->key, sizeof(s->key), buf, 14 + payload_len, mac);
+    gv_free(buf);
+    return rc;
+}
+
+static int repl_transport_send(GV_ReplTransport *transport, ReplSession *sess, int fd,
+                               uint8_t msg_type, uint32_t request_id,
+                               const uint8_t *payload, size_t payload_len) {
     GV_ReplTransportHooks hooks = repl_transport_hooks_snapshot(transport);
     if (hooks.filter_outbound) {
         if (hooks.filter_outbound(hooks.ctx, msg_type, payload, payload_len) != 0) {
             return 0;
         }
     }
-    return repl_send_message(fd, msg_type, request_id, payload, payload_len);
+    if (!sess || !sess->keyed)
+        return repl_send_message(fd, msg_type, request_id, payload, payload_len);
+    uint8_t *out = (uint8_t *)gv_alloc(payload_len + REPL_MAC_LEN);
+    if (!out) return -1;
+    if (payload_len) memcpy(out, payload, payload_len);
+    int rc = repl_frame_mac(sess, sess->send_dir, sess->send_seq, msg_type, request_id,
+                            payload, payload_len, out + payload_len);
+    if (rc == 0) rc = repl_send_message(fd, msg_type, request_id, out, payload_len + REPL_MAC_LEN);
+    if (rc == 0) sess->send_seq++;
+    gv_free(out);
+    return rc;
 }
 
-static int repl_transport_recv(GV_ReplTransport *transport, int fd, uint8_t *msg_type,
-                               uint32_t *request_id, uint8_t **payload, size_t *payload_len) {
+static int repl_transport_recv(GV_ReplTransport *transport, ReplSession *sess, int fd,
+                               uint8_t *msg_type, uint32_t *request_id,
+                               uint8_t **payload, size_t *payload_len) {
     if (repl_recv_message(fd, msg_type, request_id, payload, payload_len) != 0) {
         return -1;
+    }
+    if (sess && sess->keyed) {
+        uint8_t want[REPL_MAC_LEN];
+        size_t body = *payload_len >= REPL_MAC_LEN ? *payload_len - REPL_MAC_LEN : 0;
+        if (*payload_len < REPL_MAC_LEN ||
+            repl_frame_mac(sess, sess->recv_dir, sess->recv_seq, *msg_type, *request_id,
+                           *payload, body, want) != 0 ||
+            crypto_constant_time_compare(want, *payload + body, REPL_MAC_LEN) != 0) {
+            gv_free(*payload);
+            *payload = NULL;
+            *payload_len = 0;
+            return -1;
+        }
+        sess->recv_seq++;
+        *payload_len = body;
     }
     GV_ReplTransportHooks hooks = repl_transport_hooks_snapshot(transport);
     if (hooks.filter_inbound && *payload_len > 0) {
@@ -260,74 +299,92 @@ static int repl_transport_recv(GV_ReplTransport *transport, int fd, uint8_t *msg
     return 0;
 }
 
+/** @brief HMAC(secret, label | a | b | c) for handshake proofs and the session key. */
+static int repl_auth_mac(const char *secret, const char *label, const uint8_t *a, const uint8_t *b,
+                         const char *nid, uint8_t *out) {
+    size_t ll = strlen(label), nl = nid ? strlen(nid) : 0;
+    uint8_t *buf = (uint8_t *)gv_alloc(ll + 2 * REPL_NONCE_LEN + nl);
+    if (!buf) return -1;
+    memcpy(buf, label, ll);
+    memcpy(buf + ll, a, REPL_NONCE_LEN);
+    memcpy(buf + ll + REPL_NONCE_LEN, b, REPL_NONCE_LEN);
+    if (nl) memcpy(buf + ll + 2 * REPL_NONCE_LEN, nid, nl);
+    int rc = crypto_hmac_sha256((const unsigned char *)secret, strlen(secret), buf,
+                                ll + 2 * REPL_NONCE_LEN + nl, out);
+    gv_free(buf);
+    return rc;
+}
+
+/** @brief Build the WAL frame for entry @p idx; NULL on failure. */
+static SharedFrame *repl_build_wal_frame(GV_ReplicationManager *mgr, const char *path, uint64_t idx) {
+    uint8_t type = 0;
+    uint8_t *record = NULL;
+    size_t record_len = 0;
+    if (wal_read_entry_at(path, idx, &type, &record, &record_len) != 0) {
+        gv_free(record);
+        return NULL;
+    }
+    size_t len = 12 + record_len + REPL_WAL_TRAILER;
+    SharedFrame *f = (SharedFrame *)gv_alloc(sizeof(SharedFrame) + len);
+    if (!f) { gv_free(record); return NULL; }
+    atomic_init(&f->refs, 1);
+    f->len = len;
+    uint8_t *p = f->data;
+    write_u64_be(p, idx);
+    gv_put_u32_be(p + 8, (uint32_t)record_len);
+    memcpy(p + 12, record, record_len);
+    gv_free(record);
+    uint64_t commit = 0, term = 0;
+    replication_leader_state(mgr, NULL, &commit, &term);
+    p += 12 + record_len;
+    write_u64_be(p, replication_entry_term(mgr, idx));
+    write_u64_be(p + 8, idx);
+    write_u64_be(p + 16, idx > 0 ? replication_entry_term(mgr, idx - 1) : 0);
+    write_u64_be(p + 24, term);
+    write_u64_be(p + 32, commit);
+    return f;
+}
+
+static int repl_send_heartbeat(GV_ReplTransport *transport, ReplSession *sess, int fd,
+                               uint64_t next_entry) {
+    uint8_t hb[24];
+    uint64_t wal = 0, commit = 0, term = 0;
+    replication_leader_state(transport->mgr, &wal, &commit, &term);
+    write_u64_be(hb, wal);
+    write_u64_be(hb + 8, commit);
+    write_u64_be(hb + 16, term);
+    return repl_transport_send(transport, sess, fd, REPL_MSG_HEARTBEAT, (uint32_t)(next_entry + 1),
+                               hb, sizeof(hb));
+}
+
+static uint64_t repl_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void repl_wake(ReplConnection *conn) {
+    if (conn->wake_wr >= 0) {
+        uint8_t b = 1;
+        ssize_t w = write(conn->wake_wr, &b, 1);
+        (void)w;
+    }
+}
+
+/** @brief Split a "host:port" address, rejecting port 0. */
 static int parse_host_port(const char *address, char *host, size_t host_cap, uint16_t *port) {
-    if (!address || !host || !port) return -1;
-    const char *colon = strrchr(address, ':');
-    if (!colon || colon == address) return -1;
-    size_t hlen = (size_t)(colon - address);
-    if (hlen >= host_cap) return -1;
-    memcpy(host, address, hlen);
-    host[hlen] = '\0';
-    *port = (uint16_t)(int)strtol(colon + 1, NULL, 10);
-    return (*port > 0) ? 0 : -1;
+    if (shard_rpc_split_addr(address, host, host_cap, port) != 0) return -1;
+    return *port > 0 ? 0 : -1;
 }
 
 #define REPL_CONNECT_TIMEOUT_MS 3000
-
-static int repl_connect_host(const char *host, uint16_t port) {
-    char port_str[16];
-    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
-
-    struct addrinfo hints;
-    struct addrinfo *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return -1;
-
-    int fd = -1;
-    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0) {
-            (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        }
-
-        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
-        if (rc == 0) {
-            if (flags >= 0) {
-                (void)fcntl(fd, F_SETFL, flags);
-            }
-            break;
-        }
-        if (errno == EINPROGRESS) {
-            struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-            if (poll(&pfd, 1, REPL_CONNECT_TIMEOUT_MS) > 0) {
-                int err = 0;
-                socklen_t errlen = sizeof(err);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen) == 0 && err == 0) {
-                    if (flags >= 0) {
-                        (void)fcntl(fd, F_SETFL, flags);
-                    }
-                    break;
-                }
-            }
-        }
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    return fd;
-}
+#define REPL_IO_TIMEOUT_MS 10000
 
 static void repl_tune_socket(int fd) {
     if (fd < 0) return;
     int flag = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
-    struct timeval tv = {.tv_sec = 10, .tv_usec = 0};
+    struct timeval tv = {.tv_sec = REPL_IO_TIMEOUT_MS / 1000, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
@@ -335,93 +392,66 @@ static void repl_tune_socket(int fd) {
 static void repl_clear_connection_pending(ReplConnection *conn) {
     if (!conn) return;
     PendingWal *p = conn->wal_head;
-    while (p) { PendingWal *n = p->next; gv_free(p->data); gv_free(p); p = n; }
+    while (p) { PendingWal *n = p->next; shared_frame_release(p->frame); gv_free(p); p = n; }
     conn->wal_head = NULL;
     conn->wal_tail = NULL;
     conn->wal_pending = 0;
+    conn->resync = 0;
     conn->pending_heartbeat_ready = 0;
 }
 
-static void repl_flush_connection_pending(GV_ReplTransport *transport, ReplConnection *conn) {
-    if (!conn) return;
-    /* Detach the pending queue + heartbeat under conn_mutex, then do the
-     * (possibly blocking) network sends OUTSIDE the lock. Holding conn_mutex
-     * across a slow/stalled follower's send was a head-of-line stall: it
-     * blocked repl_transport_broadcast_entry (the leader write path, which
-     * takes conn_mutex) for every other follower. Frames enqueued during the
-     * send land in a fresh queue and flush on the next poll iteration. */
+static int repl_send_catchup(GV_ReplTransport *transport, ReplSession *sess, int fd,
+                             GV_Database *db, uint64_t *next_entry);
+
+/** @brief Send this connection's queued frames in entry order, filling gaps from the WAL; -1 on failure. */
+static int repl_flush_connection_pending(GV_ReplTransport *transport, ReplSession *sess,
+                                         ReplConnection *conn, GV_Database *db,
+                                         uint64_t *next_entry, int force_resync, int force_hb) {
     pthread_mutex_lock(&transport->conn_mutex);
-    if (!conn->active || conn->fd < 0) { pthread_mutex_unlock(&transport->conn_mutex); return; }
+    if (!conn->active || conn->fd < 0) { pthread_mutex_unlock(&transport->conn_mutex); return -1; }
     int fd = conn->fd;
     PendingWal *head = conn->wal_head;
     conn->wal_head = NULL;
     conn->wal_tail = NULL;
     conn->wal_pending = 0;
-    int hb_ready = conn->pending_heartbeat_ready;
-    uint8_t hb[16];
-    memcpy(hb, conn->pending_heartbeat, sizeof(hb));
+    int resync = conn->resync || force_resync;
+    conn->resync = 0;
+    int hb_ready = conn->pending_heartbeat_ready || force_hb;
     conn->pending_heartbeat_ready = 0;
-    uint32_t last_req = conn->last_wal_req_id;
     pthread_mutex_unlock(&transport->conn_mutex);
 
-    /* Send every detached WAL frame in order, lock-free. */
+    int rc = resync ? repl_send_catchup(transport, sess, fd, db, next_entry) : 0;
     while (head) {
         PendingWal *p = head;
         head = p->next;
-        repl_transport_send(transport, fd, REPL_MSG_WAL, p->req_id, p->data, p->len);
-        last_req = p->req_id;
-        gv_free(p->data);
+        if (rc == 0 && p->entry > *next_entry) rc = repl_send_catchup(transport, sess, fd, db, next_entry);
+        if (rc == 0 && p->entry == *next_entry) {
+            rc = repl_transport_send(transport, sess, fd, REPL_MSG_WAL, (uint32_t)(p->entry + 1),
+                                     p->frame->data, p->frame->len);
+            if (rc == 0) (*next_entry)++;
+        }
+        shared_frame_release(p->frame);
         gv_free(p);
     }
-    if (hb_ready) {
-        repl_transport_send(transport, fd, REPL_MSG_HEARTBEAT, last_req + 1, hb, sizeof(hb));
-    }
-
-    pthread_mutex_lock(&transport->conn_mutex);
-    conn->last_wal_req_id = last_req;
-    pthread_mutex_unlock(&transport->conn_mutex);
+    if (rc == 0 && hb_ready) rc = repl_send_heartbeat(transport, sess, fd, *next_entry);
+    return rc;
 }
 
-static void repl_update_replica_ack(GV_ReplicationManager *mgr, const char *node_id,
-                                    uint64_t entry_index) {
-    replication_replica_ack(mgr, node_id, entry_index);
-}
-
-static void repl_handle_wal_on_follower(GV_ReplicationManager *mgr, uint64_t entry_index,
-                                        const uint8_t *record, size_t record_len) {
-    replication_follower_apply_entry(mgr, entry_index, record, record_len);
-}
-
-static int repl_send_catchup(GV_ReplTransport *transport, int fd, GV_Database *db,
-                             uint64_t from_entry) {
+/** @brief Stream WAL entries from *next_entry to the end, advancing *next_entry. */
+static int repl_send_catchup(GV_ReplTransport *transport, ReplSession *sess, int fd,
+                             GV_Database *db, uint64_t *next_entry) {
     const char *path = db_wal_path(db);
     if (!path) return 0;
 
     uint64_t total = wal_count_entries(path);
-    for (uint64_t i = from_entry; i < total; i++) {
-        uint8_t type = 0;
-        uint8_t *record = NULL;
-        size_t record_len = 0;
-        if (wal_read_entry_at(path, i, &type, &record, &record_len) != 0) {
-            gv_free(record);
-            return -1;
-        }
-
-        size_t payload_len = 12 + record_len;
-        uint8_t *payload = (uint8_t *)gv_alloc(payload_len);
-        if (!payload) {
-            gv_free(record);
-            return -1;
-        }
-        write_u64_be(payload, i);
-        gv_put_u32_be(payload + 8, (uint32_t)record_len);
-        memcpy(payload + 12, record, record_len);
-        gv_free(record);
-
-        int rc = repl_transport_send(transport, fd, REPL_MSG_WAL, (uint32_t)(i + 1),
-                                       payload, payload_len);
-        gv_free(payload);
+    for (uint64_t i = *next_entry; i < total; i++) {
+        SharedFrame *f = repl_build_wal_frame(transport->mgr, path, i);
+        if (!f) return -1;
+        int rc = repl_transport_send(transport, sess, fd, REPL_MSG_WAL, (uint32_t)(i + 1),
+                                     f->data, f->len);
+        shared_frame_release(f);
         if (rc != 0) return -1;
+        *next_entry = i + 1;
     }
     return 0;
 }
@@ -453,12 +483,17 @@ static void repl_release_fd(GV_ReplTransport *transport, int tslot, int fd) {
  * (repl_client_handler_thread) after this function returns. */
 static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
     GV_ReplicationManager *mgr = transport->mgr;
+    GV_Database *db = replication_get_db(mgr);
     repl_tune_socket(fd);
     char node_id[256] = {0};
     uint8_t msg_type = 0;
     uint32_t req_id = 0;
     uint8_t *payload = NULL;
     size_t payload_len = 0;
+    ReplSession sess;
+    memset(&sess, 0, sizeof(sess));
+    sess.send_dir = 'L';
+    sess.recv_dir = 'F';
 
     if (repl_recv_message(fd, &msg_type, &req_id, &payload, &payload_len) != 0 ||
         msg_type != REPL_MSG_HELLO || payload_len < 4) {
@@ -467,49 +502,77 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
         return;
     }
     uint32_t nid_len = gv_get_u32_be(payload);
-    if (nid_len >= sizeof(node_id) || payload_len < 4 + nid_len) {
+    if (nid_len >= sizeof(node_id) || payload_len != 4 + (size_t)nid_len + REPL_NONCE_LEN + 1) {
         gv_free(payload);
         repl_release_fd(transport, tslot, fd);
         return;
     }
     memcpy(node_id, payload + 4, nid_len);
     node_id[nid_len] = '\0';
+    uint8_t cnonce[REPL_NONCE_LEN], snonce[REPL_NONCE_LEN];
+    memcpy(cnonce, payload + 4 + nid_len, REPL_NONCE_LEN);
+    gv_free(payload);
+    payload = NULL;
 
-    /*
-     * Optional shared-secret authentication (backward compatible). When a
-     * secret is configured, the replica must append exactly that secret to the
-     * HELLO frame after the node id. Reject any client that omits it or
-     * presents a wrong one, using a constant-time comparison. When no secret is
-     * configured this check is skipped and any trailing bytes are ignored,
-     * preserving the previous (unauthenticated) behavior.
-     */
     const char *secret = repl_shared_secret();
+    uint8_t chal[REPL_NONCE_LEN + 1];
+    if (gv_secure_random_bytes(snonce, sizeof(snonce)) != 0) {
+        repl_release_fd(transport, tslot, fd);
+        return;
+    }
+    memcpy(chal, snonce, REPL_NONCE_LEN);
+    chal[REPL_NONCE_LEN] = secret ? 1 : 0;
+    if (repl_send_message(fd, REPL_MSG_CHALLENGE, req_id, chal, sizeof(chal)) != 0 ||
+        repl_recv_message(fd, &msg_type, &req_id, &payload, &payload_len) != 0 ||
+        msg_type != REPL_MSG_AUTH) {
+        gv_free(payload);
+        repl_release_fd(transport, tslot, fd);
+        return;
+    }
+    uint8_t proof[REPL_MAC_LEN];
     if (secret) {
-        size_t secret_len = strlen(secret);
-        size_t offered_off = 4 + (size_t)nid_len;
-        size_t offered_len = payload_len - offered_off;
-        if (offered_len != secret_len ||
-            crypto_constant_time_compare((const unsigned char *)(payload + offered_off),
-                                         (const unsigned char *)secret, secret_len) != 0) {
+        uint8_t want[REPL_MAC_LEN];
+        int ok = payload_len == REPL_MAC_LEN &&
+                 repl_auth_mac(secret, "gv-repl-client", snonce, cnonce, node_id, want) == 0 &&
+                 crypto_constant_time_compare(want, payload, REPL_MAC_LEN) == 0 &&
+                 repl_auth_mac(secret, "gv-repl-server", cnonce, snonce, node_id, proof) == 0 &&
+                 repl_auth_mac(secret, "gv-repl-session", cnonce, snonce, NULL, sess.key) == 0;
+        if (!ok) {
             gv_free(payload);
             repl_release_fd(transport, tslot, fd);
             return;
         }
     }
     gv_free(payload);
+    payload = NULL;
+    if (repl_send_message(fd, REPL_MSG_AUTH_OK, req_id, secret ? proof : NULL,
+                          secret ? REPL_MAC_LEN : 0) != 0) {
+        repl_release_fd(transport, tslot, fd);
+        return;
+    }
+    sess.keyed = secret != NULL;
 
     uint64_t catchup_from = 0;
     replication_replica_handshake(mgr, node_id, &catchup_from);
 
-    if (repl_recv_message(fd, &msg_type, &req_id, &payload, &payload_len) == 0 &&
+    if (repl_transport_recv(transport, &sess, fd, &msg_type, &req_id, &payload, &payload_len) == 0 &&
         msg_type == REPL_MSG_CATCHUP && payload_len >= 8) {
         catchup_from = read_u64_be(payload);
+    } else if (sess.keyed) {
         gv_free(payload);
-    } else {
-        gv_free(payload);
+        repl_release_fd(transport, tslot, fd);
+        return;
     }
+    gv_free(payload);
+    payload = NULL;
 
-    repl_send_catchup(transport, fd, replication_get_db(mgr), catchup_from);
+    int wake[2] = {-1, -1};
+    if (pipe(wake) == 0) {
+        fcntl(wake[0], F_SETFL, fcntl(wake[0], F_GETFL) | O_NONBLOCK);
+        fcntl(wake[1], F_SETFL, fcntl(wake[1], F_GETFL) | O_NONBLOCK);
+    } else {
+        wake[0] = wake[1] = -1;
+    }
 
     int slot = -1;
     pthread_mutex_lock(&transport->conn_mutex);
@@ -524,32 +587,63 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
         transport->connections[slot].node_id = gv_dup_cstr(node_id);
         transport->connections[slot].active = 1;
         repl_clear_connection_pending(&transport->connections[slot]);
+        transport->connections[slot].resync = 1;
+        transport->connections[slot].wake_rd = wake[0];
+        transport->connections[slot].wake_wr = wake[1];
     }
     pthread_mutex_unlock(&transport->conn_mutex);
 
     if (slot < 0) {
+        if (wake[0] >= 0) { close(wake[0]); close(wake[1]); }
         repl_release_fd(transport, tslot, fd);
         return;
     }
 
+    const GV_ReplicationConfig *cfg = replication_get_config(mgr);
+    uint32_t hb_ms = cfg && cfg->heartbeat_interval_ms ? cfg->heartbeat_interval_ms : 500;
+    if (hb_ms < 10) hb_ms = 10;
+    if (hb_ms > 1000) hb_ms = 1000;
+    uint64_t last_hb = 0;
+    int force_resync = 0;
+
     while (!atomic_load(&transport->stop_requested)) {
-        /* flush locks conn_mutex ITSELF (just long enough to detach the queue)
-         * and sends outside the lock - see its comment. Holding conn_mutex
-         * across the blocking sends here was a head-of-line stall: one slow
-         * follower blocked the leader's broadcast to every other follower. */
-        repl_flush_connection_pending(transport, &transport->connections[slot]);
+        uint64_t now = repl_mono_ms();
+        int force_hb = now - last_hb >= hb_ms;
+        if (force_hb) last_hb = now;
+        if (repl_flush_connection_pending(transport, &sess, &transport->connections[slot],
+                                          db, &catchup_from, force_resync, force_hb) != 0)
+            break;
+        force_resync = 0;
 
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int prc = poll(&pfd, 1, 100);
-        if (prc < 0) break;
-        if (prc == 0) continue;
-        if (!(pfd.revents & POLLIN)) continue;
+        struct pollfd pfd[2] = {{.fd = fd, .events = POLLIN}, {.fd = wake[0], .events = POLLIN}};
+        int prc = poll(pfd, wake[0] >= 0 ? 2 : 1, wake[0] >= 0 ? (int)hb_ms : 20);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (wake[0] >= 0 && (pfd[1].revents & POLLIN)) {
+            uint8_t drain[64];
+            while (read(wake[0], drain, sizeof(drain)) > 0) {}
+        }
+        if (!(pfd[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
 
-        if (repl_transport_recv(transport, fd, &msg_type, &req_id, &payload, &payload_len) != 0) break;
+        if (repl_transport_recv(transport, &sess, fd, &msg_type, &req_id, &payload, &payload_len) != 0) break;
         if (msg_type == REPL_MSG_ACK && payload_len >= 8) {
-            repl_update_replica_ack(mgr, node_id, read_u64_be(payload));
+            uint64_t last = read_u64_be(payload);
+            uint8_t status = payload_len >= REPL_ACK_LEN ? payload[8] : REPL_ACK_OK;
+            uint64_t next = payload_len >= REPL_ACK_LEN ? read_u64_be(payload + 9) : last + 1;
+            uint64_t fterm = payload_len >= REPL_ACK_LEN ? read_u64_be(payload + 17) : 0;
+            if (fterm) replication_leader_observe_term(mgr, fterm);
+            if (status == REPL_ACK_OK) {
+                replication_replica_ack(mgr, node_id, last);
+            } else if (status == REPL_ACK_REJECT) {
+                if (next > 0) replication_replica_ack(mgr, node_id, next - 1);
+                catchup_from = next;
+                force_resync = 1;
+            }
         }
         gv_free(payload);
+        payload = NULL;
     }
 
     int own_fd = -1;
@@ -557,19 +651,19 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
     if (slot >= 0 && slot < REPL_MAX_CONNECTIONS) {
         repl_clear_connection_pending(&transport->connections[slot]);
         /* Capture-and-clear the fd before dropping `active`: once active is 0
-         * this slot is eligible for reuse by a new connection, and exchanging
-         * the fd after that point could steal or clobber the new occupant's fd. */
+         * this slot is eligible for reuse by a new connection. */
         own_fd = atomic_exchange(&transport->connections[slot].fd, -1);
         transport->connections[slot].active = 0;
+        transport->connections[slot].wake_rd = -1;
+        transport->connections[slot].wake_wr = -1;
         gv_free(transport->connections[slot].node_id);
         transport->connections[slot].node_id = NULL;
     }
-    /* Clear handler_threads[tslot].fd in this same critical section, before
-     * own_fd is physically closed below - see repl_release_fd for why. */
     if (tslot >= 0) {
         transport->handler_threads[tslot].fd = -1;
     }
     pthread_mutex_unlock(&transport->conn_mutex);
+    if (wake[0] >= 0) { close(wake[0]); close(wake[1]); }
     if (own_fd >= 0) {
         shutdown(own_fd, SHUT_RDWR);
         close(own_fd);
@@ -689,12 +783,11 @@ static void *repl_follower_thread_func(void *arg) {
     }
 
     while (!atomic_load(&transport->stop_requested)) {
-        int fd = repl_connect_host(host, port);
+        int fd = gv_net_connect(host, port, REPL_CONNECT_TIMEOUT_MS, REPL_IO_TIMEOUT_MS);
         if (fd < 0) {
             usleep(500000);
             continue;
         }
-        repl_tune_socket(fd);
         pthread_mutex_lock(&transport->conn_mutex);
         if (atomic_load(&transport->stop_requested)) {
             /*
@@ -717,63 +810,126 @@ static void *repl_follower_thread_func(void *arg) {
         const char *node_id = replication_get_node_id(mgr);
         if (!node_id) node_id = "follower";
         size_t nid_len = strlen(node_id);
-        /*
-         * If a shared secret is configured, append it to the HELLO frame after
-         * the node id so the leader can authenticate this replica. When no
-         * secret is configured the frame is identical to before.
-         */
+        if (nid_len >= 256) nid_len = 255;
         const char *secret = repl_shared_secret();
-        size_t secret_len = secret ? strlen(secret) : 0;
-        size_t hello_len = 4 + nid_len + secret_len;
-        uint8_t *hello = (uint8_t *)gv_alloc(hello_len);
-        if (!hello) {
-            close(fd);
-            continue;
+        ReplSession sess;
+        memset(&sess, 0, sizeof(sess));
+        sess.send_dir = 'F';
+        sess.recv_dir = 'L';
+        uint8_t cnonce[REPL_NONCE_LEN], snonce[REPL_NONCE_LEN];
+        uint8_t hello[4 + 255 + REPL_NONCE_LEN + 1];
+        char nid[256];
+        memcpy(nid, node_id, nid_len);
+        nid[nid_len] = '\0';
+        uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        uint8_t msg_type = 0;
+        uint32_t req_id = 0;
+        int ok = gv_secure_random_bytes(cnonce, sizeof(cnonce)) == 0;
+        if (ok) {
+            gv_put_u32_be(hello, (uint32_t)nid_len);
+            memcpy(hello + 4, nid, nid_len);
+            memcpy(hello + 4 + nid_len, cnonce, REPL_NONCE_LEN);
+            hello[4 + nid_len + REPL_NONCE_LEN] = secret ? 1 : 0;
+            ok = repl_send_message(fd, REPL_MSG_HELLO, 1, hello, 4 + nid_len + REPL_NONCE_LEN + 1) == 0 &&
+                 repl_recv_message(fd, &msg_type, &req_id, &payload, &payload_len) == 0 &&
+                 msg_type == REPL_MSG_CHALLENGE && payload_len == REPL_NONCE_LEN + 1 &&
+                 payload[REPL_NONCE_LEN] == (secret ? 1 : 0);
         }
-        gv_put_u32_be(hello, (uint32_t)nid_len);
-        memcpy(hello + 4, node_id, nid_len);
-        if (secret_len > 0) {
-            memcpy(hello + 4 + nid_len, secret, secret_len);
+        if (ok) {
+            memcpy(snonce, payload, REPL_NONCE_LEN);
+            uint8_t proof[REPL_MAC_LEN];
+            if (secret)
+                ok = repl_auth_mac(secret, "gv-repl-client", snonce, cnonce, nid, proof) == 0;
+            ok = ok && repl_send_message(fd, REPL_MSG_AUTH, 2, secret ? proof : NULL,
+                                         secret ? REPL_MAC_LEN : 0) == 0;
         }
-        repl_send_message(fd, REPL_MSG_HELLO, 1, hello, hello_len);
-        gv_free(hello);
+        gv_free(payload);
+        payload = NULL;
+        if (ok) {
+            ok = repl_recv_message(fd, &msg_type, &req_id, &payload, &payload_len) == 0 &&
+                 msg_type == REPL_MSG_AUTH_OK;
+            if (ok && secret) {
+                uint8_t want[REPL_MAC_LEN];
+                ok = payload_len == REPL_MAC_LEN &&
+                     repl_auth_mac(secret, "gv-repl-server", cnonce, snonce, nid, want) == 0 &&
+                     crypto_constant_time_compare(want, payload, REPL_MAC_LEN) == 0 &&
+                     repl_auth_mac(secret, "gv-repl-session", cnonce, snonce, NULL, sess.key) == 0;
+                sess.keyed = ok;
+            }
+        }
+        gv_free(payload);
+        payload = NULL;
 
         uint64_t catchup_from = 0;
         replication_get_positions(mgr, &catchup_from, NULL);
-
         uint8_t catchup_payload[8];
         write_u64_be(catchup_payload, catchup_from);
-        repl_send_message(fd, REPL_MSG_CATCHUP, 2, catchup_payload, sizeof(catchup_payload));
+        if (ok)
+            ok = repl_transport_send(transport, &sess, fd, REPL_MSG_CATCHUP, 3, catchup_payload,
+                                     sizeof(catchup_payload)) == 0;
 
-        while (!atomic_load(&transport->stop_requested)) {
-            uint8_t msg_type = 0;
-            uint32_t req_id = 0;
-            uint8_t *payload = NULL;
-            size_t payload_len = 0;
-            if (repl_transport_recv(transport, fd, &msg_type, &req_id, &payload, &payload_len) != 0) {
+        uint64_t pending_ack = UINT64_MAX;
+        uint64_t next_expected = catchup_from;
+        unsigned unacked = 0;
+        while (ok && !atomic_load(&transport->stop_requested)) {
+            if (repl_transport_recv(transport, &sess, fd, &msg_type, &req_id, &payload, &payload_len) != 0)
                 break;
-            }
 
+            uint8_t status = REPL_ACK_OK;
+            int send_now = 0;
             if (msg_type == REPL_MSG_WAL && payload_len >= 12) {
                 uint64_t entry_index = read_u64_be(payload);
                 uint32_t record_len = gv_get_u32_be(payload + 8);
-                /*
-                 * Bound check written to avoid 32-bit unsigned overflow:
-                 * `12 + record_len` would wrap for record_len near UINT32_MAX
-                 * and spuriously pass. payload_len >= 12 is guaranteed by the
-                 * outer condition, so `payload_len - 12` cannot underflow.
-                 */
-                if (record_len <= payload_len - 12) {
-                    repl_handle_wal_on_follower(mgr, entry_index, payload + 12, record_len);
-                    uint8_t ack[8];
-                    write_u64_be(ack, entry_index);
-                    repl_transport_send(transport, fd, REPL_MSG_ACK, req_id, ack, sizeof(ack));
+                if (record_len > payload_len - 12) { gv_free(payload); break; }
+                const uint8_t *rec = payload + 12;
+                int rc;
+                if (payload_len - 12 - record_len >= REPL_WAL_TRAILER) {
+                    const uint8_t *t = rec + record_len;
+                    GV_ReplFrameMeta meta = {
+                        .index = entry_index,
+                        .term = read_u64_be(t),
+                        .prev_index = read_u64_be(t + 8),
+                        .prev_term = read_u64_be(t + 16),
+                        .leader_term = read_u64_be(t + 24),
+                        .leader_commit = read_u64_be(t + 32),
+                    };
+                    rc = replication_follower_receive(mgr, &meta, rec, record_len, &next_expected);
+                } else {
+                    rc = replication_follower_apply_entry(mgr, entry_index, rec, record_len);
+                    if (rc >= 0) next_expected = entry_index + 1;
                 }
+                if (rc == -2) { status = REPL_ACK_STALE; send_now = 1; }
+                else if (rc < 0) { status = REPL_ACK_REJECT; send_now = 1; }
+                else if (next_expected > 0) { pending_ack = next_expected - 1; unacked++; }
             } else if (msg_type == REPL_MSG_HEARTBEAT) {
                 replication_note_leader_heartbeat(mgr);
+                if (payload_len >= 24 &&
+                    replication_follower_heartbeat(mgr, read_u64_be(payload + 16),
+                                                   read_u64_be(payload + 8)) == -2) {
+                    status = REPL_ACK_STALE;
+                    send_now = 1;
+                }
             }
-
             gv_free(payload);
+            payload = NULL;
+
+            if (!send_now && pending_ack != UINT64_MAX) {
+                struct pollfd pfd = {.fd = fd, .events = POLLIN};
+                send_now = unacked >= REPL_ACK_BATCH || poll(&pfd, 1, 0) <= 0;
+            }
+            if (send_now) {
+                uint8_t ack[REPL_ACK_LEN];
+                write_u64_be(ack, pending_ack != UINT64_MAX ? pending_ack
+                                  : (next_expected ? next_expected - 1 : 0));
+                ack[8] = status;
+                write_u64_be(ack + 9, next_expected);
+                write_u64_be(ack + 17, replication_follower_term(mgr));
+                if (repl_transport_send(transport, &sess, fd, REPL_MSG_ACK, req_id, ack, sizeof(ack)) != 0)
+                    break;
+                pending_ack = UINT64_MAX;
+                unacked = 0;
+            }
         }
 
         /*
@@ -846,6 +1002,8 @@ GV_ReplTransport *repl_transport_create(GV_ReplicationManager *mgr) {
     pthread_mutex_init(&t->hooks_mutex, NULL);
     for (int i = 0; i < REPL_MAX_CONNECTIONS; i++) {
         t->connections[i].fd = -1;
+        t->connections[i].wake_rd = -1;
+        t->connections[i].wake_wr = -1;
     }
     for (int i = 0; i < REPL_MAX_HANDLER_THREADS; i++) {
         t->handler_threads[i].fd = -1;
@@ -1030,65 +1188,72 @@ int repl_parse_frame_buffer(const uint8_t *data, size_t len, size_t max_bytes,
 
 int repl_transport_broadcast_entry(GV_ReplTransport *transport, GV_Database *db,
                                    uint64_t entry_index) {
+    return repl_transport_broadcast_range(transport, db, entry_index, 1);
+}
+
+int repl_transport_broadcast_range(GV_ReplTransport *transport, GV_Database *db,
+                                   uint64_t first, uint64_t count) {
     if (!transport || !db) return -1;
     const char *path = db_wal_path(db);
-    if (!path) return 0;
+    if (!path || count == 0) return 0;
 
 #ifndef _WIN32
-    uint8_t type = 0;
-    uint8_t *record = NULL;
-    size_t record_len = 0;
-    if (wal_read_entry_at(path, entry_index, &type, &record, &record_len) != 0) {
-        gv_free(record);
-        return -1;
+    int rc = 0;
+    for (uint64_t k = 0; k < count; k++) {
+        SharedFrame *f = repl_build_wal_frame(transport->mgr, path, first + k);
+        if (!f) {
+            pthread_mutex_lock(&transport->conn_mutex);
+            for (int i = 0; i < REPL_MAX_CONNECTIONS; i++) {
+                ReplConnection *conn = &transport->connections[i];
+                if (!conn->active) continue;
+                conn->resync = 1;
+                repl_wake(conn);
+            }
+            pthread_mutex_unlock(&transport->conn_mutex);
+            rc = -1;
+            break;
+        }
+        pthread_mutex_lock(&transport->conn_mutex);
+        for (int i = 0; i < REPL_MAX_CONNECTIONS; i++) {
+            ReplConnection *conn = &transport->connections[i];
+            if (!conn->active || conn->resync) continue;
+            if (conn->wal_pending >= REPL_MAX_PENDING_WAL) {
+                repl_clear_connection_pending(conn);
+                conn->resync = 1;
+                repl_wake(conn);
+                continue;
+            }
+            PendingWal *node = (PendingWal *)gv_alloc(sizeof(PendingWal));
+            if (!node) continue;
+            atomic_fetch_add(&f->refs, 1);
+            node->frame = f;
+            node->entry = first + k;
+            node->next = NULL;
+            if (conn->wal_tail) conn->wal_tail->next = node; else conn->wal_head = node;
+            conn->wal_tail = node;
+            conn->wal_pending++;
+            if (k + 1 == count) repl_wake(conn);
+        }
+        pthread_mutex_unlock(&transport->conn_mutex);
+        shared_frame_release(f);
     }
+    return rc;
+#else
+    (void)first;
+    return -1;
+#endif
+}
 
-    size_t payload_len = 12 + record_len;
-    uint8_t *payload = (uint8_t *)gv_alloc(payload_len);
-    if (!payload) {
-        gv_free(record);
-        return -1;
-    }
-    write_u64_be(payload, entry_index);
-    gv_put_u32_be(payload + 8, (uint32_t)record_len);
-    memcpy(payload + 12, record, record_len);
-    gv_free(record);
-
-    uint8_t heartbeat[16];
-    {
-        uint64_t wal_pos = 0, commit_pos = 0;
-        replication_get_positions(transport->mgr, &wal_pos, &commit_pos);
-        write_u64_be(heartbeat, wal_pos);
-        write_u64_be(heartbeat + 8, commit_pos);
-    }
-
+void repl_transport_notify(GV_ReplTransport *transport) {
+    if (!transport) return;
+#ifndef _WIN32
     pthread_mutex_lock(&transport->conn_mutex);
     for (int i = 0; i < REPL_MAX_CONNECTIONS; i++) {
-        if (!transport->connections[i].active) continue;
         ReplConnection *conn = &transport->connections[i];
-        /* Bound the queue: drop this frame for a follower that is too far
-         * behind (it will resync) rather than grow leader memory unbounded. */
-        if (conn->wal_pending >= REPL_MAX_PENDING_WAL) continue;
-        PendingWal *node = (PendingWal *)gv_alloc(sizeof(PendingWal));
-        if (!node) continue;
-        node->data = (uint8_t *)gv_alloc(payload_len);
-        if (!node->data) { gv_free(node); continue; }
-        memcpy(node->data, payload, payload_len);
-        node->len = payload_len;
-        node->req_id = (uint32_t)(entry_index + 1);
-        node->next = NULL;
-        if (conn->wal_tail) conn->wal_tail->next = node; else conn->wal_head = node;
-        conn->wal_tail = node;
-        conn->wal_pending++;
-        memcpy(conn->pending_heartbeat, heartbeat, sizeof(heartbeat));
+        if (!conn->active) continue;
         conn->pending_heartbeat_ready = 1;
+        repl_wake(conn);
     }
     pthread_mutex_unlock(&transport->conn_mutex);
-
-    gv_free(payload);
-    return 0;
-#else
-    (void)entry_index;
-    return -1;
 #endif
 }

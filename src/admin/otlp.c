@@ -10,8 +10,11 @@
  * the fallback pattern in webhook.c).
  */
 
+#include "core/numfmt.h"
 #include "admin/otlp.h"
+#include "core/memory.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 #include "core/http_client.h"
 
 #include <stdio.h>
@@ -51,7 +54,7 @@ static int buf_append(char **buf, size_t *len, size_t *capacity, const char *src
         if (new_cap < *len + src_len + 128) {
             new_cap = *len + src_len + 128;
         }
-        char *nb = realloc(*buf, new_cap);
+        char *nb = gv_realloc(*buf, new_cap);
         if (!nb) return -1;
         *buf = nb;
         *capacity = new_cap;
@@ -68,17 +71,17 @@ static int buf_appendf(char **buf, size_t *len, size_t *capacity,
     char tmp[512];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    int n = gv_vsnprintf_c(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
     if (n < 0 || (size_t)n >= sizeof(tmp)) {
         /* Fall back to a large stack buffer. */
-        char *big = malloc((size_t)n + 1);
+        char *big = gv_alloc((size_t)n + 1);
         if (!big) return -1;
         va_start(ap, fmt);
-        vsnprintf(big, (size_t)n + 1, fmt, ap);
+        gv_vsnprintf_c(big, (size_t)n + 1, fmt, ap);
         va_end(ap);
         int rc = buf_append(buf, len, capacity, big);
-        free(big);
+        gv_free(big);
         return rc;
     }
     return buf_append(buf, len, capacity, tmp);
@@ -89,7 +92,7 @@ char *otlp_build_trace_json(const GV_QueryTrace *trace) {
 
     size_t cap = 2048;
     size_t len = 0;
-    char *buf = malloc(cap);
+    char *buf = gv_alloc(cap);
     if (!buf) return NULL;
     buf[0] = '\0';
 
@@ -147,63 +150,30 @@ char *otlp_build_trace_json(const GV_QueryTrace *trace) {
     return buf;
 
 oom:
-    free(buf);
+    gv_free(buf);
     return NULL;
 }
 
 char *otlp_build_metrics_json(const struct GV_Database *db) {
     if (!db) return NULL;
 
-    /*
-     * Snapshot all observability fields into locals under
-     * observability_mutex so we get a consistent, non-torn view even while
-     * db_record_latency() concurrently mutates them. The histogram buckets
-     * and boundaries are deep-copied because they are read in loops below
-     * (outside the lock). Uses the same const-cast-to-lock pattern as
-     * db_stats.c.
-     */
-    pthread_mutex_t *lock = (pthread_mutex_t *)&db->observability_mutex;
-    pthread_mutex_lock(lock);
+    uint64_t snap_total_inserts  = __atomic_load_n(&db->total_inserts, __ATOMIC_RELAXED);
+    uint64_t snap_total_queries  = __atomic_load_n(&db->total_queries, __ATOMIC_RELAXED);
+    uint64_t snap_now_us         = db_get_time_us();
+    double   snap_current_qps    = db_rate_window_rate(&db->query_rate, snap_now_us);
+    double   snap_current_ips    = db_rate_window_rate(&db->insert_rate, snap_now_us);
 
-    uint64_t snap_total_inserts  = db->total_inserts;
-    uint64_t snap_total_queries  = db->total_queries;
-    double   snap_current_qps    = db->current_qps;
-    double   snap_current_ips    = db->current_ips;
-
-    size_t   hist_bucket_count   = db->search_latency_hist.bucket_count;
-    uint64_t hist_total_samples  = db->search_latency_hist.total_samples;
-    uint64_t hist_sum_latency_us = db->search_latency_hist.sum_latency_us;
-
-    uint64_t *hist_buckets    = NULL;
-    double   *hist_boundaries = NULL;
-    int hist_valid = 0;
-    if (hist_bucket_count > 0 &&
-        db->search_latency_hist.buckets != NULL &&
-        db->search_latency_hist.bucket_boundaries != NULL) {
-        hist_buckets    = malloc(hist_bucket_count * sizeof(uint64_t));
-        hist_boundaries = malloc(hist_bucket_count * sizeof(double));
-        if (hist_buckets && hist_boundaries) {
-            memcpy(hist_buckets, db->search_latency_hist.buckets,
-                   hist_bucket_count * sizeof(uint64_t));
-            memcpy(hist_boundaries, db->search_latency_hist.bucket_boundaries,
-                   hist_bucket_count * sizeof(double));
-            hist_valid = 1;
-        }
-    }
-
-    pthread_mutex_unlock(lock);
-
-    if (hist_bucket_count > 0 && !hist_valid) {
-        /* Copy allocation failed; free partials and skip histogram export. */
-        free(hist_buckets);
-        free(hist_boundaries);
-        hist_buckets = NULL;
-        hist_boundaries = NULL;
-    }
+    GV_LatencyHistogram hist;
+    if (db_latency_snapshot(db, 0, &hist) != 0) memset(&hist, 0, sizeof(hist));
+    size_t   hist_bucket_count   = hist.bucket_count;
+    uint64_t hist_total_samples  = hist.total_samples;
+    uint64_t hist_sum_latency_us = hist.sum_latency_us;
+    uint64_t *hist_buckets       = hist.buckets;
+    double   *hist_boundaries    = hist.bucket_boundaries;
 
     size_t cap = 2048;
     size_t len = 0;
-    char *buf = malloc(cap);
+    char *buf = gv_alloc(cap);
     if (!buf) goto oom;
     buf[0] = '\0';
 
@@ -265,7 +235,7 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
      * the +Inf overflow bucket. This satisfies the length invariant and the
      * non-cumulative bucketCounts semantics OTLP expects.
      */
-    if (hist_valid && hist_bucket_count > 0) {
+    if (hist_buckets && hist_boundaries && hist_bucket_count > 0) {
 
         if (buf_append(&buf, &len, &cap,
                        ",{\"name\":\"gigavector.search_latency_us\","
@@ -308,14 +278,14 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
 
     if (buf_append(&buf, &len, &cap, "]}]}]}") != 0) goto oom;
 
-    free(hist_buckets);
-    free(hist_boundaries);
+    gv_free(hist_buckets);
+    gv_free(hist_boundaries);
     return buf;
 
 oom:
-    free(hist_buckets);
-    free(hist_boundaries);
-    free(buf);
+    gv_free(hist_buckets);
+    gv_free(hist_boundaries);
+    gv_free(buf);
     return NULL;
 }
 
@@ -348,7 +318,7 @@ int otlp_export_trace(const GV_OtlpConfig *config, const GV_QueryTrace *trace) {
     if (!json) return -1;
 
     int rc = otlp_post_json(config->endpoint, json, 5000);
-    free(json);
+    gv_free(json);
     return rc;
 }
 
@@ -364,26 +334,31 @@ int otlp_export_metrics(const GV_OtlpConfig *config, const struct GV_Database *d
     if (!json) return -1;
 
     int rc = otlp_post_json(url, json, 5000);
-    free(json);
+    gv_free(json);
     return rc;
 }
 
 void gv_db_set_otlp_endpoint(struct GV_Database *db, const char *endpoint) {
     if (!db) return;
 
+    pthread_mutex_lock(&db->observability_mutex);
     if (!endpoint || !endpoint[0]) {
         db->otlp_config.enabled = 0;
         db->otlp_config.endpoint[0] = '\0';
-        return;
+    } else {
+        strncpy(db->otlp_config.endpoint, endpoint,
+                sizeof(db->otlp_config.endpoint) - 1);
+        db->otlp_config.endpoint[sizeof(db->otlp_config.endpoint) - 1] = '\0';
+        db->otlp_config.enabled = 1;
     }
-
-    strncpy(db->otlp_config.endpoint, endpoint,
-            sizeof(db->otlp_config.endpoint) - 1);
-    db->otlp_config.endpoint[sizeof(db->otlp_config.endpoint) - 1] = '\0';
-    db->otlp_config.enabled = 1;
+    pthread_mutex_unlock(&db->observability_mutex);
 }
 
 int gv_db_otlp_flush(struct GV_Database *db) {
     if (!db) return -1;
-    return otlp_export_metrics(&db->otlp_config, db);
+    GV_OtlpConfig cfg;
+    pthread_mutex_lock(&db->observability_mutex);
+    cfg = db->otlp_config;
+    pthread_mutex_unlock(&db->observability_mutex);
+    return otlp_export_metrics(&cfg, db);
 }

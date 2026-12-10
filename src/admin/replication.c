@@ -14,6 +14,8 @@
 #include "admin/repl_transport.h"
 #include "storage/database.h"
 #include "storage/memory_layer.h"
+#include "storage/repl_log.h"
+#include "core/log.h"
 #include "core/utils.h"
 #include "core/sim_time.h"
 
@@ -28,6 +30,19 @@
 #include "core/compat.h"
 
 #define MAX_REPLICAS 16
+#define REPL_MAX_EPOCHS 64
+#define REPL_MAX_FOLLOWER_PENDING 8192
+
+typedef struct {
+    uint64_t term;
+    uint8_t *rec;
+    size_t   len;
+} FollowerPending;
+
+typedef struct {
+    uint64_t first_index;
+    uint64_t term;
+} LeaderEpoch;
 
 typedef struct {
     char *node_id;
@@ -64,7 +79,7 @@ struct GV_ReplicationManager {
     uint64_t max_read_lag;
     GV_Database *follower_dbs[MAX_REPLICAS];
     GV_MemoryLayer *follower_memories[MAX_REPLICAS];
-    size_t round_robin_next;
+    _Atomic size_t round_robin_next;
 
     /*
      * Per-follower in-flight read pin count. Incremented under rwlock by
@@ -73,7 +88,7 @@ struct GV_ReplicationManager {
      * done. replication_remove_follower() blocks (on pin_cond) until the target
      * slot's pin reaches 0 before freeing/reusing it, preventing use-after-free.
      */
-    int follower_pin[MAX_REPLICAS];
+    _Atomic int follower_pin[MAX_REPLICAS];
 
     /* Threads */
     pthread_t replication_thread;
@@ -83,6 +98,7 @@ struct GV_ReplicationManager {
     pthread_rwlock_t rwlock;
     pthread_mutex_t election_mutex;
     pthread_cond_t sync_cond;
+    pthread_mutex_t sync_mutex;
 
     /* Guards follower_pin[] transitions to zero and wakes remove_follower(). */
     pthread_mutex_t pin_mutex;
@@ -104,6 +120,16 @@ struct GV_ReplicationManager {
     struct RaftInboxMsg *raft_inbox_tail;
     pthread_mutex_t raft_mutex;   /* guards the raft core */
     pthread_mutex_t raft_inbox_mutex;  /* leaf lock guarding the inbox queue only */
+    uint64_t raft_applied_cmds;
+
+    LeaderEpoch epochs[REPL_MAX_EPOCHS];
+    size_t epoch_count;
+
+    pthread_mutex_t follower_mutex;
+    FollowerPending *pending;
+    size_t pending_n, pending_cap;
+    uint64_t leader_term_seen;
+    GV_ReplLog *repl_log;
 };
 
 /* A raft message queued for in-process delivery to a peer manager. */
@@ -115,6 +141,7 @@ typedef struct RaftInboxMsg {
 } RaftInboxMsg;
 
 static void repl_raft_free_inbox_msg(RaftInboxMsg *qm);
+static void repl_raft_sync_role(GV_ReplicationManager *mgr);
 
 static const GV_ReplicationConfig DEFAULT_CONFIG = {
     .node_id = NULL,
@@ -223,60 +250,56 @@ static void *replication_thread_func(void *arg) {
                     mgr->replicas[i].last_heartbeat = now;
                 }
             }
-        } else if (!mgr->raft && mgr->role == GV_REPL_FOLLOWER) {
-            /* Ad-hoc election is the default only when Raft is not driving this
-             * manager. With Raft enabled, role/term transitions come solely from
-             * replication_raft_tick(); running this timeout here would fight it. */
-            uint64_t timeout_sec = mgr->config.election_timeout_ms / 1000;
-            if (timeout_sec == 0) timeout_sec = 3;  /* Default 3 seconds */
-
-            if (mgr->leader_id) {
-                uint64_t leader_last_heartbeat = 0;
-                for (size_t i = 0; i < mgr->replica_count; i++) {
-                    if (mgr->replicas[i].node_id &&
-                        strcmp(mgr->replicas[i].node_id, mgr->leader_id) == 0) {
-                        leader_last_heartbeat = mgr->replicas[i].last_heartbeat;
-                        break;
-                    }
-                }
-
-                if (leader_last_heartbeat > 0 && now > leader_last_heartbeat) {
-                    uint64_t elapsed = now - leader_last_heartbeat;
-                    if (elapsed > timeout_sec) {
-                        mgr->role = GV_REPL_CANDIDATE;
-                        mgr->term++;
-                        gv_free(mgr->leader_id);
-                        mgr->leader_id = NULL;
-                        gv_free(mgr->voted_for);
-                        mgr->voted_for = mgr->node_id ? gv_dup_cstr(mgr->node_id) : NULL;
-                    }
-                }
-            } else if (mgr->config.leader_address && mgr->last_leader_contact > 0) {
-                /* TCP follower (connected to a leader_address, no in-process leader
-                 * replica): detect leader failure from the last heartbeat/WAL frame
-                 * received over the wire, then stand for election. */
-                if (now > mgr->last_leader_contact &&
-                    (now - mgr->last_leader_contact) > timeout_sec) {
-                    mgr->role = GV_REPL_CANDIDATE;
-                    mgr->term++;
-                    gv_free(mgr->voted_for);
-                    mgr->voted_for = mgr->node_id ? gv_dup_cstr(mgr->node_id) : NULL;
-                }
-            }
-        } else if (!mgr->raft && mgr->role == GV_REPL_CANDIDATE) {
-            /* Tally votes under the Raft election restriction (see helper). */
-            if (replication_candidate_has_quorum_locked(mgr)) {
-                mgr->role = GV_REPL_LEADER;
-                gv_free(mgr->leader_id);
-                mgr->leader_id = mgr->node_id ? gv_dup_cstr(mgr->node_id) : NULL;
-                replication_embedded_followers_catch_up_locked(mgr);
-            }
         }
 
         pthread_rwlock_unlock(&mgr->rwlock);
     }
 
     return NULL;
+}
+
+/** @brief Buffer one entry restored from the durable follower log (load callback). */
+static int follower_restore_entry(void *ctx, uint64_t index, uint64_t term,
+                                  const uint8_t *record, size_t len) {
+    GV_ReplicationManager *mgr = (GV_ReplicationManager *)ctx;
+    (void)index;
+    if (mgr->pending_n == REPL_MAX_FOLLOWER_PENDING) return 0;
+    if (mgr->pending_n == mgr->pending_cap) {
+        size_t nc = mgr->pending_cap ? mgr->pending_cap * 2 : 64;
+        FollowerPending *np = (FollowerPending *)gv_realloc(mgr->pending, nc * sizeof(FollowerPending));
+        if (!np) return -1;
+        mgr->pending = np;
+        mgr->pending_cap = nc;
+    }
+    uint8_t *copy = (uint8_t *)gv_alloc(len);
+    if (!copy) return -1;
+    memcpy(copy, record, len);
+    mgr->pending[mgr->pending_n].term = term;
+    mgr->pending[mgr->pending_n].rec = copy;
+    mgr->pending[mgr->pending_n].len = len;
+    mgr->pending_n++;
+    return 0;
+}
+
+/** @brief Open the durable follower log and restore its position and buffered entries. */
+static void follower_restore(GV_ReplicationManager *mgr) {
+    mgr->repl_log = repl_log_open(mgr->db);
+    if (!mgr->repl_log) return;
+    uint64_t applied = 0;
+    if (repl_log_load(mgr->repl_log, &applied, follower_restore_entry, mgr) != 0) {
+        GV_LOG_ERROR("replication: follower log reload failed; resyncing from the leader");
+        for (size_t i = 0; i < mgr->pending_n; i++) gv_free(mgr->pending[i].rec);
+        mgr->pending_n = 0;
+        return;
+    }
+    uint64_t term = 0;
+    for (size_t i = 0; i < mgr->pending_n; i++)
+        if (mgr->pending[i].term > term) term = mgr->pending[i].term;
+    if (applied > mgr->wal_position) {
+        mgr->wal_position = applied;
+        mgr->commit_position = applied;
+    }
+    if (term > mgr->term) mgr->term = term;
 }
 
 GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationConfig *config) {
@@ -350,6 +373,9 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
 
     pthread_mutex_init(&mgr->raft_mutex, NULL);
     pthread_mutex_init(&mgr->raft_inbox_mutex, NULL);
+    pthread_mutex_init(&mgr->sync_mutex, NULL);
+    pthread_mutex_init(&mgr->follower_mutex, NULL);
+    follower_restore(mgr);
 
     return mgr;
 }
@@ -379,9 +405,16 @@ void replication_destroy(GV_ReplicationManager *mgr) {
     pthread_mutex_destroy(&mgr->raft_mutex);
     pthread_mutex_destroy(&mgr->raft_inbox_mutex);
 
+    for (size_t i = 0; i < mgr->pending_n; i++) gv_free(mgr->pending[i].rec);
+    gv_free(mgr->pending);
+    repl_log_close(mgr->repl_log);
+    mgr->repl_log = NULL;
+    pthread_mutex_destroy(&mgr->follower_mutex);
+
     pthread_cond_destroy(&mgr->pin_cond);
     pthread_mutex_destroy(&mgr->pin_mutex);
     pthread_cond_destroy(&mgr->sync_cond);
+    pthread_mutex_destroy(&mgr->sync_mutex);
     pthread_mutex_destroy(&mgr->election_mutex);
     pthread_rwlock_destroy(&mgr->rwlock);
 
@@ -487,6 +520,15 @@ int replication_step_down(GV_ReplicationManager *mgr) {
 
 int replication_request_leadership(GV_ReplicationManager *mgr) {
     if (!mgr) return -1;
+
+    pthread_mutex_lock(&mgr->raft_mutex);
+    if (mgr->raft) {
+        int rc = raft_campaign(mgr->raft);
+        repl_raft_sync_role(mgr);
+        pthread_mutex_unlock(&mgr->raft_mutex);
+        return rc == 0 ? 0 : -1;
+    }
+    pthread_mutex_unlock(&mgr->raft_mutex);
 
     pthread_mutex_lock(&mgr->election_mutex);
     pthread_rwlock_wrlock(&mgr->rwlock);
@@ -684,6 +726,30 @@ void replication_free_replicas(GV_ReplicaInfo *replicas, size_t count) {
     gv_free(replicas);
 }
 
+/** @brief Wake sync waiters after a replica position changed (rwlock not held). */
+static void replication_signal_progress(GV_ReplicationManager *mgr) {
+    pthread_mutex_lock(&mgr->sync_mutex);
+    pthread_cond_broadcast(&mgr->sync_cond);
+    pthread_mutex_unlock(&mgr->sync_mutex);
+}
+
+/** @brief Wait up to @p ms for progress (sync_mutex held). */
+static void replication_wait_progress(GV_ReplicationManager *mgr, uint64_t ms) {
+    if (gv_sim_time_get_mode() == GV_TIME_SIM) {
+        gv_time_sleep_ms(10);
+        return;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(ms / 1000);
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&mgr->sync_cond, &mgr->sync_mutex, &ts);
+}
+
 int replication_sync_commit(GV_ReplicationManager *mgr, uint32_t timeout_ms) {
     if (!mgr) return -1;
 
@@ -722,7 +788,8 @@ int replication_sync_commit(GV_ReplicationManager *mgr, uint32_t timeout_ms) {
     uint64_t start_time = gv_time_now_ms();
     uint64_t deadline = start_time + timeout_ms;
 
-    while (gv_time_now_ms() < deadline) {
+    pthread_mutex_lock(&mgr->sync_mutex);
+    for (uint64_t now = start_time; now < deadline; now = gv_time_now_ms()) {
         pthread_rwlock_rdlock(&mgr->rwlock);
 
         size_t acks = 0;
@@ -736,16 +803,19 @@ int replication_sync_commit(GV_ReplicationManager *mgr, uint32_t timeout_ms) {
         pthread_rwlock_unlock(&mgr->rwlock);
 
         if (acks >= required_acks) {
+            pthread_mutex_unlock(&mgr->sync_mutex);
             pthread_rwlock_wrlock(&mgr->rwlock);
-            if (current_wal > mgr->commit_position) {
-                mgr->commit_position = current_wal;
-            }
+            int advanced = current_wal > mgr->commit_position;
+            if (advanced) mgr->commit_position = current_wal;
+            GV_ReplTransport *transport = mgr->transport;
             pthread_rwlock_unlock(&mgr->rwlock);
+            if (advanced && transport) repl_transport_notify(transport);
             return 0;
         }
 
-        gv_time_sleep_ms(10);
+        replication_wait_progress(mgr, deadline - now);
     }
+    pthread_mutex_unlock(&mgr->sync_mutex);
 
     return -1;  /* Timeout */
 }
@@ -777,7 +847,8 @@ int replication_wait_sync(GV_ReplicationManager *mgr, size_t max_lag, uint32_t t
     uint64_t start_time = gv_time_now_ms();
     uint64_t deadline = start_time + timeout_ms;
 
-    while (gv_time_now_ms() < deadline) {
+    pthread_mutex_lock(&mgr->sync_mutex);
+    for (uint64_t now = start_time; now < deadline; now = gv_time_now_ms()) {
         pthread_rwlock_rdlock(&mgr->rwlock);
 
         int all_synced = 1;
@@ -798,11 +869,13 @@ int replication_wait_sync(GV_ReplicationManager *mgr, size_t max_lag, uint32_t t
         pthread_rwlock_unlock(&mgr->rwlock);
 
         if (all_synced) {
+            pthread_mutex_unlock(&mgr->sync_mutex);
             return 0;
         }
 
-        gv_time_sleep_ms(10);   /* sim-time aware (matches the deadline clock) */
+        replication_wait_progress(mgr, deadline - now);
     }
+    pthread_mutex_unlock(&mgr->sync_mutex);
 
     return -1;  /* Timeout - not all replicas synced */
 }
@@ -949,7 +1022,7 @@ typedef struct {
 } GV_ReadRouteTarget;
 
 /*
- * Select a target under mgr->rwlock (write lock). If a follower slot is chosen,
+ * Select a target under mgr->rwlock (read lock; the counters are atomic). If a follower slot is chosen,
  * its in-flight pin count is incremented before returning; the caller
  * (replication_route_read) is then responsible for pairing that with
  * replication_release_read() once done with the returned handle. When the leader
@@ -982,8 +1055,8 @@ static void replication_route_read_locked(GV_ReplicationManager *mgr,
 
     switch (mgr->read_policy) {
         case GV_READ_ROUND_ROBIN:
-            chosen = mgr->round_robin_next % eligible_count;
-            mgr->round_robin_next++;
+            chosen = atomic_fetch_add_explicit(&mgr->round_robin_next, 1, memory_order_relaxed)
+                     % eligible_count;
             break;
 
         case GV_READ_LEAST_LAG: {
@@ -1015,7 +1088,7 @@ static void replication_route_read_locked(GV_ReplicationManager *mgr,
     target->memory = mgr->follower_memories[slot];
     /* Pin the follower so remove_follower() cannot free it out from under the
      * caller until replication_release_read() decrements this. */
-    mgr->follower_pin[slot]++;
+    atomic_fetch_add(&mgr->follower_pin[slot], 1);
     target->pinned_slot = (int)slot;
 }
 
@@ -1037,7 +1110,7 @@ GV_Database *replication_route_read(GV_ReplicationManager *mgr) {
     if (!mgr) return NULL;
 
     GV_ReadRouteTarget target;
-    pthread_rwlock_wrlock(&mgr->rwlock);
+    pthread_rwlock_rdlock(&mgr->rwlock);
     replication_route_read_locked(mgr, &target);
     pthread_rwlock_unlock(&mgr->rwlock);
     /*
@@ -1055,7 +1128,7 @@ int replication_release_read(GV_ReplicationManager *mgr, GV_Database *db) {
     /* The leader DB is never pinned by route_read; releasing it is a no-op. */
     if (db == mgr->db) return 0;
 
-    pthread_rwlock_wrlock(&mgr->rwlock);
+    pthread_rwlock_rdlock(&mgr->rwlock);
 
     int slot = -1;
     for (size_t i = 0; i < mgr->replica_count; i++) {
@@ -1065,14 +1138,12 @@ int replication_release_read(GV_ReplicationManager *mgr, GV_Database *db) {
         }
     }
 
-    if (slot < 0 || mgr->follower_pin[slot] <= 0) {
-        /* Unknown handle or nothing pinned: nothing to release. */
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;
+    int now = slot < 0 ? 0 : atomic_load(&mgr->follower_pin[slot]);
+    while (now > 0 && !atomic_compare_exchange_weak(&mgr->follower_pin[slot], &now, now - 1)) {
     }
-
-    int now = --mgr->follower_pin[slot];
     pthread_rwlock_unlock(&mgr->rwlock);
+    if (now <= 0) return -1;
+    now--;
 
     /*
      * If this was the last in-flight pin, wake any remove_follower() waiting for
@@ -1092,7 +1163,7 @@ GV_MemoryLayer *replication_route_read_memory(GV_ReplicationManager *mgr) {
     if (!mgr) return NULL;
 
     GV_ReadRouteTarget target;
-    pthread_rwlock_wrlock(&mgr->rwlock);
+    pthread_rwlock_rdlock(&mgr->rwlock);
     replication_route_read_locked(mgr, &target);
     /*
      * This entry point returns a borrowed memory-layer pointer and has no
@@ -1105,7 +1176,7 @@ GV_MemoryLayer *replication_route_read_memory(GV_ReplicationManager *mgr) {
      * returned memory pointer is unchanged by this fix.)
      */
     if (target.pinned_slot >= 0) {
-        mgr->follower_pin[target.pinned_slot]--;
+        atomic_fetch_sub(&mgr->follower_pin[target.pinned_slot], 1);
     }
     pthread_rwlock_unlock(&mgr->rwlock);
     return target.memory;
@@ -1123,6 +1194,16 @@ int replication_leader_append_wal(GV_ReplicationManager *mgr,
         return -1;
     }
 
+    if (entry_delta > 0 &&
+        (mgr->epoch_count == 0 || mgr->epochs[mgr->epoch_count - 1].term != mgr->term)) {
+        if (mgr->epoch_count == REPL_MAX_EPOCHS) {
+            memmove(mgr->epochs, mgr->epochs + 1, (REPL_MAX_EPOCHS - 1) * sizeof(LeaderEpoch));
+            mgr->epoch_count--;
+        }
+        mgr->epochs[mgr->epoch_count].first_index = mgr->wal_position;
+        mgr->epochs[mgr->epoch_count].term = mgr->term;
+        mgr->epoch_count++;
+    }
     mgr->wal_position += entry_delta;
     mgr->bytes_replicated += byte_delta;
     if (!mgr->dst_simulation_mode) {
@@ -1136,11 +1217,8 @@ int replication_leader_append_wal(GV_ReplicationManager *mgr,
 
     pthread_rwlock_unlock(&mgr->rwlock);
 
-    if (transport && db && entry_delta > 0) {
-        for (uint64_t i = 0; i < entry_delta; i++) {
-            repl_transport_broadcast_entry(transport, db, entry_index + i);
-        }
-    }
+    if (transport && db && entry_delta > 0)
+        repl_transport_broadcast_range(transport, db, entry_index, entry_delta);
     return 0;
 }
 
@@ -1191,20 +1269,194 @@ int replication_replica_ack(GV_ReplicationManager *mgr, const char *node_id,
         }
     }
     pthread_rwlock_unlock(&mgr->rwlock);
+    replication_signal_progress(mgr);
     return 0;
 }
 
 int replication_follower_apply_entry(GV_ReplicationManager *mgr, uint64_t entry_index,
                                      const uint8_t *record, size_t len) {
     if (!mgr || !mgr->db || !record || len == 0) return -1;
-    if (db_apply_wal_record(mgr->db, record, len) != 0) return -1;
-    pthread_rwlock_wrlock(&mgr->rwlock);
-    if (entry_index + 1 > mgr->wal_position) {
-        mgr->wal_position = entry_index + 1;
+    pthread_mutex_lock(&mgr->follower_mutex);
+    uint64_t expected = 0;
+    replication_get_positions(mgr, &expected, NULL);
+    int rc = 0;
+    if (entry_index < expected) rc = 1;
+    else if (entry_index > expected || mgr->pending_n > 0) rc = -1;
+    else if (db_apply_wal_record(mgr->db, record, len) != 0) rc = -1;
+    if (rc == 0) {
+        pthread_rwlock_wrlock(&mgr->rwlock);
+        if (mgr->wal_position == entry_index) mgr->wal_position = entry_index + 1;
+        mgr->commit_position = mgr->wal_position;
+        pthread_rwlock_unlock(&mgr->rwlock);
+        if (mgr->repl_log && repl_log_commit(mgr->repl_log, entry_index + 1, 1) != 0)
+            GV_LOG_ERROR("replication: follower commit marker write failed (entry re-applied on restart)");
     }
+    pthread_mutex_unlock(&mgr->follower_mutex);
+    if (rc == 0) replication_signal_progress(mgr);
+    return rc;
+}
+
+/** @brief Drop buffered entries from absolute index @p from onward (follower_mutex held). */
+static void follower_truncate_pending(GV_ReplicationManager *mgr, uint64_t applied, uint64_t from) {
+    size_t keep = from > applied ? (size_t)(from - applied) : 0;
+    for (size_t i = keep; i < mgr->pending_n; i++) gv_free(mgr->pending[i].rec);
+    if (keep < mgr->pending_n) {
+        mgr->pending_n = keep;
+        if (mgr->repl_log && repl_log_truncate(mgr->repl_log, applied + keep) != 0)
+            GV_LOG_ERROR("replication: follower log truncate failed");
+    }
+}
+
+/** @brief Apply buffered entries up to the leader's commit point (follower_mutex held). */
+static int follower_commit_to(GV_ReplicationManager *mgr, uint64_t leader_commit) {
+    uint64_t applied = 0;
+    replication_get_positions(mgr, &applied, NULL);
+    size_t n = 0;
+    int rc = 0;
+    while (n < mgr->pending_n && applied + n < leader_commit) {
+        if (db_apply_wal_record(mgr->db, mgr->pending[n].rec, mgr->pending[n].len) != 0) {
+            rc = -1;
+            break;
+        }
+        gv_free(mgr->pending[n].rec);
+        n++;
+    }
+    if (n == 0) return rc;
+    memmove(mgr->pending, mgr->pending + n, (mgr->pending_n - n) * sizeof(FollowerPending));
+    mgr->pending_n -= n;
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    mgr->wal_position = applied + n;
     mgr->commit_position = mgr->wal_position;
     pthread_rwlock_unlock(&mgr->rwlock);
+    if (mgr->repl_log && repl_log_commit(mgr->repl_log, applied + n, mgr->pending_n == 0) != 0)
+        GV_LOG_ERROR("replication: follower commit marker write failed (entries re-applied on restart)");
+    replication_signal_progress(mgr);
+    return rc;
+}
+
+/** @brief Record contact from a leader of @p leader_term; -2 if that leader is stale (follower_mutex held). */
+static int follower_observe_leader(GV_ReplicationManager *mgr, uint64_t leader_term) {
+    if (leader_term < mgr->leader_term_seen) return -2;
+    mgr->leader_term_seen = leader_term;
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    if (leader_term > mgr->term) mgr->term = leader_term;
+    mgr->role = GV_REPL_FOLLOWER;
+    mgr->last_leader_contact = gv_time_now_sec();
+    pthread_rwlock_unlock(&mgr->rwlock);
     return 0;
+}
+
+int replication_follower_receive(GV_ReplicationManager *mgr, const GV_ReplFrameMeta *meta,
+                                 const uint8_t *record, size_t len, uint64_t *next_out) {
+    if (!mgr || !mgr->db || !meta || !record || len == 0 || !next_out) return -1;
+    pthread_mutex_lock(&mgr->follower_mutex);
+    uint64_t applied = 0;
+    replication_get_positions(mgr, &applied, NULL);
+    uint64_t idx = meta->index;
+    int rc = follower_observe_leader(mgr, meta->leader_term);
+    if (rc != 0) goto out;
+    if (meta->prev_index != idx) { rc = -1; goto out; }
+    if (idx < applied) { rc = 1; goto commit; }
+    uint64_t end = applied + mgr->pending_n;
+    if (idx > end) { rc = -1; goto out; }
+    if (idx > applied && mgr->pending[idx - 1 - applied].term != meta->prev_term) {
+        follower_truncate_pending(mgr, applied, idx - 1);
+        rc = -1;
+        goto out;
+    }
+    if (idx < end) {
+        if (mgr->pending[idx - applied].term == meta->term) { rc = 1; goto commit; }
+        follower_truncate_pending(mgr, applied, idx);
+    }
+    if (mgr->pending_n == REPL_MAX_FOLLOWER_PENDING) { rc = -1; goto commit; }
+    if (mgr->pending_n == mgr->pending_cap) {
+        size_t nc = mgr->pending_cap ? mgr->pending_cap * 2 : 64;
+        FollowerPending *np = (FollowerPending *)gv_realloc(mgr->pending, nc * sizeof(FollowerPending));
+        if (!np) { rc = -1; goto commit; }
+        mgr->pending = np;
+        mgr->pending_cap = nc;
+    }
+    uint8_t *copy = (uint8_t *)gv_alloc(len);
+    if (!copy) { rc = -1; goto commit; }
+    memcpy(copy, record, len);
+    mgr->pending[mgr->pending_n].term = meta->term;
+    mgr->pending[mgr->pending_n].rec = copy;
+    mgr->pending[mgr->pending_n].len = len;
+    if (mgr->repl_log && repl_log_append(mgr->repl_log, idx, meta->term, record, len) != 0) {
+        gv_free(copy);
+        rc = -1;
+        goto commit;
+    }
+    mgr->pending_n++;
+commit:
+    if (follower_commit_to(mgr, meta->leader_commit) != 0) {
+        replication_get_positions(mgr, &applied, NULL);
+        follower_truncate_pending(mgr, applied, applied);
+        rc = -1;
+    }
+out:
+    replication_get_positions(mgr, &applied, NULL);
+    *next_out = applied + mgr->pending_n;
+    pthread_mutex_unlock(&mgr->follower_mutex);
+    return rc;
+}
+
+int replication_follower_heartbeat(GV_ReplicationManager *mgr, uint64_t leader_term,
+                                   uint64_t leader_commit) {
+    if (!mgr) return -1;
+    pthread_mutex_lock(&mgr->follower_mutex);
+    int rc = follower_observe_leader(mgr, leader_term);
+    if (rc == 0 && follower_commit_to(mgr, leader_commit) != 0) {
+        uint64_t applied = 0;
+        replication_get_positions(mgr, &applied, NULL);
+        follower_truncate_pending(mgr, applied, applied);
+        rc = -1;
+    }
+    pthread_mutex_unlock(&mgr->follower_mutex);
+    return rc;
+}
+
+uint64_t replication_follower_term(GV_ReplicationManager *mgr) {
+    if (!mgr) return 0;
+    pthread_mutex_lock(&mgr->follower_mutex);
+    uint64_t t = mgr->leader_term_seen;
+    pthread_mutex_unlock(&mgr->follower_mutex);
+    return t;
+}
+
+void replication_leader_state(const GV_ReplicationManager *mgr, uint64_t *wal_position,
+                              uint64_t *commit_position, uint64_t *term) {
+    if (!mgr) return;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
+    if (wal_position) *wal_position = mgr->wal_position;
+    if (commit_position) *commit_position = mgr->commit_position;
+    if (term) *term = mgr->term;
+    pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
+}
+
+uint64_t replication_entry_term(const GV_ReplicationManager *mgr, uint64_t entry_index) {
+    if (!mgr) return 0;
+    uint64_t term = 0;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
+    for (size_t i = mgr->epoch_count; i > 0; i--) {
+        if (mgr->epochs[i - 1].first_index <= entry_index) { term = mgr->epochs[i - 1].term; break; }
+    }
+    pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
+    return term;
+}
+
+void replication_leader_observe_term(GV_ReplicationManager *mgr, uint64_t term) {
+    if (!mgr) return;
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    if (term > mgr->term) {
+        mgr->term = term;
+        if (mgr->role == GV_REPL_LEADER) {
+            mgr->role = GV_REPL_FOLLOWER;
+            gv_free(mgr->leader_id);
+            mgr->leader_id = NULL;
+        }
+    }
+    pthread_rwlock_unlock(&mgr->rwlock);
 }
 
 void replication_get_positions(const GV_ReplicationManager *mgr,
@@ -1236,7 +1488,8 @@ static void repl_raft_send(void *ctx, int to, const GV_RaftMsg *msg) {
     qm->from = mgr->raft_self_id;
     qm->msg = *msg;
     qm->next = NULL;
-    if (msg->type == GV_RAFT_MSG_APPEND_ENTRIES && msg->n_entries > 0) {
+    if ((msg->type == GV_RAFT_MSG_APPEND_ENTRIES || msg->type == GV_RAFT_MSG_INSTALL_SNAPSHOT) &&
+        msg->n_entries > 0) {
         qm->entries = (GV_RaftEntry *)gv_calloc(msg->n_entries, sizeof(GV_RaftEntry));
         if (!qm->entries) { gv_free(qm); return; }
         for (size_t i = 0; i < msg->n_entries; i++) {
@@ -1263,12 +1516,13 @@ static void repl_raft_send(void *ctx, int to, const GV_RaftMsg *msg) {
     pthread_mutex_unlock(&peer->raft_inbox_mutex);
 }
 
-/* raft apply callback: a committed entry advances the replication commit position. */
 static void repl_raft_apply(void *ctx, uint64_t index, const void *data, size_t len) {
-    (void)data; (void)len;
+    (void)index; (void)data;
+    if (len == 0) return;
     GV_ReplicationManager *mgr = (GV_ReplicationManager *)ctx;
     pthread_rwlock_wrlock(&mgr->rwlock);
-    if (index > mgr->commit_position) mgr->commit_position = index;
+    mgr->raft_applied_cmds++;
+    mgr->commit_position = mgr->raft_applied_cmds;
     pthread_rwlock_unlock(&mgr->rwlock);
 }
 

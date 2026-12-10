@@ -7,6 +7,8 @@
 #include "admin/replication.h"
 #include "schema/vector.h"
 #include "storage/database.h"
+#include "storage/wal.h"
+#include "core/memory.h"
 #include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
@@ -90,6 +92,79 @@ static int test_tcp_wal_replication(void) {
     return 0;
 }
 
+static int test_follower_commit_gating(void) {
+    char lpath[512], fpath[512];
+    ASSERT(gv_test_make_temp_path(lpath, sizeof(lpath), "gv_gate_leader", ".gv") == 0, "leader path");
+    ASSERT(gv_test_make_temp_path(fpath, sizeof(fpath), "gv_gate_follower", ".gv") == 0, "follower path");
+    gv_test_remove_db(lpath);
+    gv_test_remove_db(fpath);
+    GV_Database *ldb = db_open(lpath, 4, GV_INDEX_TYPE_FLAT);
+    GV_Database *fdb = db_open(fpath, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(ldb && fdb, "open dbs");
+    for (int i = 0; i < 2; i++) {
+        float v[4] = {(float)i, 1.0f, 0.0f, 0.0f};
+        ASSERT(db_add_vector(ldb, v, 4) == 0, "leader add");
+    }
+    uint8_t *rec[2] = {NULL, NULL};
+    size_t rlen[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        uint8_t type = 0;
+        ASSERT(wal_read_entry_at(db_wal_path(ldb), (uint64_t)i, &type, &rec[i], &rlen[i]) == 0,
+               "read leader WAL record");
+    }
+
+    GV_ReplicationConfig cfg;
+    replication_config_init(&cfg);
+    cfg.node_id = "gated";
+    cfg.leader_address = "127.0.0.1:1";
+    GV_ReplicationManager *f = replication_create(fdb, &cfg);
+    ASSERT(f != NULL, "create follower manager");
+
+    uint64_t next = 0, wal = 0, commit = 0;
+    GV_ReplFrameMeta m = {.index = 0, .term = 1, .prev_index = 0, .prev_term = 0,
+                          .leader_term = 1, .leader_commit = 0};
+    ASSERT(replication_follower_receive(f, &m, rec[0], rlen[0], &next) == 0 && next == 1,
+           "entry 0 buffered");
+    replication_get_positions(f, &wal, &commit);
+    ASSERT(wal == 0 && commit == 0 && database_count(fdb) == 0, "uncommitted entry not applied or exposed");
+
+    m = (GV_ReplFrameMeta){.index = 1, .term = 2, .prev_index = 1, .prev_term = 2,
+                           .leader_term = 2, .leader_commit = 0};
+    ASSERT(replication_follower_receive(f, &m, rec[1], rlen[1], &next) == -1 && next == 0,
+           "prev_term mismatch rejected and uncommitted suffix truncated");
+
+    m = (GV_ReplFrameMeta){.index = 0, .term = 2, .prev_index = 0, .prev_term = 0,
+                           .leader_term = 1, .leader_commit = 1};
+    ASSERT(replication_follower_receive(f, &m, rec[0], rlen[0], &next) == -2,
+           "frame from a stale leader term refused");
+
+    m.leader_term = 2;
+    ASSERT(replication_follower_receive(f, &m, rec[0], rlen[0], &next) == 0 && next == 1,
+           "entry 0 re-sent by the new leader and committed");
+    replication_get_positions(f, &wal, &commit);
+    ASSERT(wal == 1 && commit == 1 && database_count(fdb) == 1, "committed entry applied");
+
+    m = (GV_ReplFrameMeta){.index = 1, .term = 2, .prev_index = 1, .prev_term = 2,
+                           .leader_term = 2, .leader_commit = 1};
+    ASSERT(replication_follower_receive(f, &m, rec[1], rlen[1], &next) == 0 && next == 2, "entry 1 buffered");
+    ASSERT(database_count(fdb) == 1, "entry 1 waits for the commit point");
+    ASSERT(replication_follower_heartbeat(f, 2, 2) == 0, "heartbeat advances the commit point");
+    replication_get_positions(f, &wal, &commit);
+    ASSERT(wal == 2 && database_count(fdb) == 2, "heartbeat commit applied the buffered entry");
+    ASSERT(replication_follower_heartbeat(f, 1, 5) == -2, "stale heartbeat refused");
+
+    replication_destroy(f);
+    gv_free(rec[0]);
+    gv_free(rec[1]);
+    db_close(fdb);
+    db_close(ldb);
+    gv_test_remove_db(lpath);
+    gv_test_remove_db(fpath);
+    return 0;
+}
+
 int main(void) {
+    setenv("GV_REPL_SECRET", "test-cluster-secret", 1);
+    if (test_follower_commit_gating() != 0) return 1;
     return test_tcp_wal_replication();
 }

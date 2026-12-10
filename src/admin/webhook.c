@@ -56,6 +56,8 @@ typedef struct {
     char *secret;             /* HMAC secret   (owned, may be NULL) */
     int max_retries;
     int timeout_ms;
+    int attempt;
+    uint64_t next_attempt_ms;
 } DeliveryWork;
 
 struct GV_WebhookManager {
@@ -75,6 +77,9 @@ struct GV_WebhookManager {
     size_t queue_head;
     size_t queue_tail;
     size_t queue_size;
+
+    DeliveryWork retry[WORK_QUEUE_SIZE];
+    size_t retry_count;
 
     /* Thread pool */
     pthread_t workers[DELIVERY_THREADS];
@@ -155,6 +160,11 @@ void webhook_destroy(GV_WebhookManager *mgr) {
         mgr->queue_head = (mgr->queue_head + 1) % WORK_QUEUE_SIZE;
         mgr->queue_size--;
     }
+    for (size_t i = 0; i < mgr->retry_count; i++) {
+        free_delivery_work(&mgr->retry[i]);
+        mgr->stats.webhooks_failed++;
+    }
+    mgr->retry_count = 0;
 
     /* Free webhook entries */
     for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
@@ -387,17 +397,19 @@ int webhook_unsubscribe(GV_WebhookManager *mgr, GV_ChangeCallback cb) {
 int webhook_fire(GV_WebhookManager *mgr, const GV_Event *event) {
     if (!mgr || !event) return -1;
 
-    char *json = build_json_payload(event);
-    if (!json) return -1;
-
     pthread_mutex_lock(&mgr->mutex);
     mgr->stats.events_fired++;
+    if (mgr->webhook_count == 0 && mgr->subscriber_count == 0) {
+        pthread_mutex_unlock(&mgr->mutex);
+        return 0;
+    }
 
-    /* Webhooks: enqueue background delivery for each matching hook */
-    for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
+    char *json = NULL;
+    for (size_t i = 0; i < MAX_WEBHOOKS && mgr->webhook_count > 0; i++) {
         WebhookEntry *wh = &mgr->webhooks[i];
         if (!wh->in_use || !wh->config.active) continue;
         if (!(wh->config.event_mask & (int)event->event_type)) continue;
+        if (!json && !(json = build_json_payload(event))) break;
 
         DeliveryWork work;
         memset(&work, 0, sizeof(work));
@@ -419,15 +431,13 @@ int webhook_fire(GV_WebhookManager *mgr, const GV_Event *event) {
         }
     }
 
-    /* Change stream: invoke matching callbacks synchronously */
-    for (size_t i = 0; i < MAX_SUBSCRIBERS; i++) {
+    for (size_t i = 0; i < MAX_SUBSCRIBERS && mgr->subscriber_count > 0; i++) {
         SubscriberEntry *sub = &mgr->subscribers[i];
         if (!sub->in_use) continue;
         if (!(sub->mask & (int)event->event_type)) continue;
 
         mgr->stats.callbacks_invoked++;
 
-        /* Unlock while calling user code to avoid deadlock */
         GV_ChangeCallback cb = sub->cb;
         void *ud = sub->user_data;
         pthread_mutex_unlock(&mgr->mutex);
@@ -539,25 +549,26 @@ static int deliver_webhook(const DeliveryWork *work) {
         .discard_body = 1,
     };
 
-    int attempts = work->max_retries > 0 ? work->max_retries : DEFAULT_MAX_RETRIES;
-    for (int attempt = 0; attempt < attempts; attempt++) {
-        GV_HttpResponse resp;
-        GV_HttpResult r = gv_http_perform(&req, &resp);
-        if (r == GV_HTTP_OK && resp.status >= 200 && resp.status < 300) {
-            return 0;
-        }
-        /* No libcurl means no POST is possible, so every retry fails the same
-         * way; bail rather than sleeping through backoff that cannot succeed. */
-        if (r == GV_HTTP_ERR_NO_CURL) break;
+    GV_HttpResponse resp;
+    GV_HttpResult r = gv_http_perform(&req, &resp);
+    if (r == GV_HTTP_OK && resp.status >= 200 && resp.status < 300) return 0;
+    return r == GV_HTTP_ERR_NO_CURL ? -2 : -1;
+}
 
-        /* Exponential backoff: 1s, 2s, 4s, ... */
-        if (attempt + 1 < attempts) {
-            unsigned int delay_sec = 1u << (unsigned)attempt;
-            sleep(delay_sec);
-        }
-    }
+static uint64_t webhook_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 
-    return -1;
+/** @brief Wait on queue_cond for at most @p ms. */
+static void webhook_timed_wait(GV_WebhookManager *mgr, uint64_t ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(ms / 1000u);
+    ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&mgr->queue_cond, &mgr->mutex, &ts);
 }
 
 /**
@@ -585,43 +596,60 @@ static void free_delivery_work(DeliveryWork *work) {
     work->secret = NULL;
 }
 
+/** @brief Worker: deliver fresh items first, then retries whose backoff has expired. */
 static void *delivery_thread_func(void *arg) {
     GV_WebhookManager *mgr = (GV_WebhookManager *)arg;
 
+    pthread_mutex_lock(&mgr->mutex);
     for (;;) {
-        pthread_mutex_lock(&mgr->mutex);
-
-        /* Wait for work or shutdown */
-        while (mgr->queue_size == 0 && !mgr->stop_requested) {
+        DeliveryWork work;
+        int have = 0;
+        if (mgr->queue_size > 0) {
+            work = mgr->queue[mgr->queue_head];
+            mgr->queue_head = (mgr->queue_head + 1) % WORK_QUEUE_SIZE;
+            mgr->queue_size--;
+            have = 1;
+        } else if (mgr->stop_requested) {
+            break;
+        } else if (mgr->retry_count > 0) {
+            size_t best = 0;
+            for (size_t i = 1; i < mgr->retry_count; i++)
+                if (mgr->retry[i].next_attempt_ms < mgr->retry[best].next_attempt_ms) best = i;
+            uint64_t now = webhook_mono_ms();
+            if (mgr->retry[best].next_attempt_ms <= now) {
+                work = mgr->retry[best];
+                mgr->retry[best] = mgr->retry[--mgr->retry_count];
+                have = 1;
+            } else {
+                webhook_timed_wait(mgr, mgr->retry[best].next_attempt_ms - now);
+            }
+        } else {
             pthread_cond_wait(&mgr->queue_cond, &mgr->mutex);
         }
-
-        if (mgr->stop_requested && mgr->queue_size == 0) {
-            pthread_mutex_unlock(&mgr->mutex);
-            break;
-        }
-
-        /* Dequeue one item */
-        DeliveryWork work = mgr->queue[mgr->queue_head];
-        mgr->queue_head = (mgr->queue_head + 1) % WORK_QUEUE_SIZE;
-        mgr->queue_size--;
+        if (!have) continue;
 
         pthread_mutex_unlock(&mgr->mutex);
-
-        /* Deliver outside the lock */
         int rc = deliver_webhook(&work);
-
-        /* Update statistics */
         pthread_mutex_lock(&mgr->mutex);
+
+        work.attempt++;
+        int limit = work.max_retries > 0 ? work.max_retries : DEFAULT_MAX_RETRIES;
         if (rc == 0) {
             mgr->stats.webhooks_delivered++;
+        } else if (rc == -1 && work.attempt < limit && !mgr->stop_requested &&
+                   mgr->retry_count < WORK_QUEUE_SIZE) {
+            unsigned shift = work.attempt - 1 < 10 ? (unsigned)(work.attempt - 1) : 10u;
+            work.next_attempt_ms = webhook_mono_ms() + (1000u << shift);
+            mgr->retry[mgr->retry_count++] = work;
+            pthread_cond_signal(&mgr->queue_cond);
+            continue;
         } else {
             mgr->stats.webhooks_failed++;
         }
         pthread_mutex_unlock(&mgr->mutex);
-
         free_delivery_work(&work);
+        pthread_mutex_lock(&mgr->mutex);
     }
-
+    pthread_mutex_unlock(&mgr->mutex);
     return NULL;
 }

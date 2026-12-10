@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 
 #ifdef _WIN32
@@ -70,7 +71,7 @@ struct GV_Namespace {
     size_t max_vectors;
     size_t max_memory_bytes;
     uint64_t created_at;
-    uint64_t last_modified;
+    _Atomic uint64_t last_modified;
     char *filepath;
     pthread_mutex_t mutex;
 };
@@ -323,7 +324,7 @@ GV_Namespace *namespace_create(GV_NamespaceManager *mgr, const GV_NamespaceConfi
     ns->max_vectors = config->max_vectors;
     ns->max_memory_bytes = config->max_memory_bytes;
     ns->created_at = (uint64_t)time(NULL);
-    ns->last_modified = ns->created_at;
+    atomic_init(&ns->last_modified, ns->created_at);
 
     if (pthread_mutex_init(&ns->mutex, NULL) != 0) {
         gv_free(ns);
@@ -453,7 +454,7 @@ int namespace_get_info(const GV_Namespace *ns, GV_NamespaceInfo *info) {
     info->vector_count = ns->db ? ns->db->count : 0;
     info->memory_bytes = ns->db ? db_get_memory_usage(ns->db) : 0;
     info->created_at = ns->created_at;
-    info->last_modified = ns->last_modified;
+    info->last_modified = atomic_load_explicit(&ns->last_modified, memory_order_relaxed);
 
     /* Determine index type */
     if (ns->db) {
@@ -504,7 +505,7 @@ int namespace_add_vector(GV_Namespace *ns, const float *data, size_t dimension) 
 
     int result = db_add_vector(ns->db, data, dimension);
     if (result == 0) {
-        ns->last_modified = (uint64_t)time(NULL);
+        atomic_store_explicit(&ns->last_modified, (uint64_t)time(NULL), memory_order_relaxed);
     }
 
     pthread_mutex_unlock(&ns->mutex);
@@ -526,7 +527,7 @@ int namespace_add_vector_with_metadata(GV_Namespace *ns, const float *data, size
 
     int result = db_add_vector_with_rich_metadata(ns->db, data, dimension, keys, values, meta_count);
     if (result == 0) {
-        ns->last_modified = (uint64_t)time(NULL);
+        atomic_store_explicit(&ns->last_modified, (uint64_t)time(NULL), memory_order_relaxed);
     }
 
     pthread_mutex_unlock(&ns->mutex);
@@ -537,11 +538,7 @@ int namespace_search(const GV_Namespace *ns, const float *query, size_t k,
                         GV_SearchResult *results, GV_DistanceType distance_type) {
     if (!ns || !ns->db || !query || !results) return -1;
 
-    pthread_mutex_lock((pthread_mutex_t *)&ns->mutex);
-    int found = db_search(ns->db, query, k, results, distance_type);
-    pthread_mutex_unlock((pthread_mutex_t *)&ns->mutex);
-
-    return found;
+    return db_search(ns->db, query, k, results, distance_type);
 }
 
 int namespace_search_filtered(const GV_Namespace *ns, const float *query, size_t k,
@@ -549,11 +546,7 @@ int namespace_search_filtered(const GV_Namespace *ns, const float *query, size_t
                                   const char *filter_key, const char *filter_value) {
     if (!ns || !ns->db || !query || !results) return -1;
 
-    pthread_mutex_lock((pthread_mutex_t *)&ns->mutex);
-    int found = db_search_filtered(ns->db, query, k, results, distance_type, filter_key, filter_value);
-    pthread_mutex_unlock((pthread_mutex_t *)&ns->mutex);
-
-    return found;
+    return db_search_filtered(ns->db, query, k, results, distance_type, filter_key, filter_value);
 }
 
 int namespace_delete_vector(GV_Namespace *ns, size_t vector_index) {
@@ -562,7 +555,7 @@ int namespace_delete_vector(GV_Namespace *ns, size_t vector_index) {
     pthread_mutex_lock(&ns->mutex);
     int result = db_delete_vector_by_index(ns->db, vector_index);
     if (result == 0) {
-        ns->last_modified = (uint64_t)time(NULL);
+        atomic_store_explicit(&ns->last_modified, (uint64_t)time(NULL), memory_order_relaxed);
     }
     pthread_mutex_unlock(&ns->mutex);
 
@@ -572,11 +565,7 @@ int namespace_delete_vector(GV_Namespace *ns, size_t vector_index) {
 size_t namespace_count(const GV_Namespace *ns) {
     if (!ns || !ns->db) return 0;
 
-    pthread_mutex_lock((pthread_mutex_t *)&ns->mutex);
-    size_t count = ns->db->count;
-    pthread_mutex_unlock((pthread_mutex_t *)&ns->mutex);
-
-    return count;
+    return __atomic_load_n(&ns->db->count, __ATOMIC_RELAXED);
 }
 
 int namespace_save(GV_Namespace *ns) {

@@ -30,9 +30,9 @@ typedef struct GV_ShardRpcServer GV_ShardRpcServer;
 /**
  * @brief Start a search-serving listener bound to a shard manager.
  *
- * Accepts connections on a background thread; each request is answered by
- * shard_search() over @p mgr's local shards. Pass port 0 to bind an ephemeral
- * port (retrieve it with shard_rpc_server_port()).
+ * A worker pool answers requests with shard_search() over @p mgr's local shards;
+ * raft links get a dedicated thread each. Pass port 0 to bind an ephemeral port
+ * (retrieve it with shard_rpc_server_port()).
  *
  * @return Server handle, or NULL on error.
  */
@@ -62,12 +62,24 @@ void shard_rpc_set_members_provider(GV_ShardRpcServer *server,
 int shard_rpc_fetch_members(const char *host, uint16_t port,
                             char *out, size_t out_sz);
 
+/** @brief shard_rpc_fetch_members() with an explicit connect/IO timeout in milliseconds. */
+int shard_rpc_fetch_members_timeout(const char *host, uint16_t port,
+                                    char *out, size_t out_sz, uint32_t timeout_ms);
+
 /** @brief Handler for an inbound raft message payload. */
 typedef void (*GV_RaftMsgHandler)(const void *bytes, size_t len, void *ctx);
 
-/** @brief Register a handler for inbound raft messages on this listener. */
+/** @brief Handler for an inbound raft message that also receives the sender's numeric IP. */
+typedef void (*GV_RaftMsgHandlerEx)(const void *bytes, size_t len,
+                                    const char *peer_ip, void *ctx);
+
+/** @brief Register a handler for inbound raft messages; NULL unregisters and waits for in-flight calls. */
 void shard_rpc_set_raft_handler(GV_ShardRpcServer *server,
                                 GV_RaftMsgHandler fn, void *ctx);
+
+/** @brief Like shard_rpc_set_raft_handler() but the handler also gets the peer IP. */
+void shard_rpc_set_raft_handler_ex(GV_ShardRpcServer *server,
+                                   GV_RaftMsgHandlerEx fn, void *ctx);
 
 /**
  * @brief Fire-and-forget delivery of a serialized raft message to a peer.
@@ -75,6 +87,26 @@ void shard_rpc_set_raft_handler(GV_ShardRpcServer *server,
  */
 int shard_rpc_send_raft(const char *host, uint16_t port,
                         const void *bytes, size_t len);
+
+/**
+ * @brief Open a persistent raft link to a peer.
+ * @param io_timeout_ms Write stall timeout (0 = none).
+ * @return Connected socket, or -1.
+ */
+int shard_rpc_raft_connect(const char *host, uint16_t port, uint32_t connect_timeout_ms,
+                           uint32_t io_timeout_ms);
+
+/**
+ * @brief Send one raft frame over a link from shard_rpc_raft_connect().
+ * @return 0 on success, -1 if the link must be closed.
+ */
+int shard_rpc_raft_write(int fd, const void *bytes, size_t len);
+
+/**
+ * @brief Split "host:port" into @p host and @p port.
+ * @return 0 on success, -1 on a malformed address.
+ */
+int shard_rpc_split_addr(const char *addr, char *host, size_t hostsz, uint16_t *port);
 
 /** @brief Stop the listener, join its thread, and free the handle (NULL-safe). */
 void shard_rpc_server_stop(GV_ShardRpcServer *server);
@@ -119,6 +151,25 @@ int shard_rpc_search_distributed(GV_ShardManager *mgr, const float *query,
                                  size_t dim, size_t k,
                                  GV_DistanceType distance_type,
                                  GV_SearchResult *results);
+
+/** @brief One remote node to query in shard_rpc_search_targets(). */
+typedef struct {
+    const char *address;   /**< "host:port" of the node's shard_rpc listener. */
+    int         node_id;   /**< Id echoed into result_nodes. */
+} GV_ShardRpcTarget;
+
+/**
+ * @brief k-NN over @p targets (and optionally local shards), merged into a global top-k.
+ * @param include_local  Non-zero to also search @p mgr's local shards.
+ * @param local_node_id  Node id reported for local hits.
+ * @param result_nodes   Optional output of @p k node ids.
+ * @return Number of neighbours written (0..k), or -1 on error.
+ */
+int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_node_id,
+                             const GV_ShardRpcTarget *targets, size_t n_targets,
+                             const float *query, size_t dim, size_t k,
+                             GV_DistanceType distance_type,
+                             GV_SearchResult *results, int *result_nodes);
 
 #ifdef __cplusplus
 }

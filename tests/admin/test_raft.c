@@ -50,7 +50,8 @@ static void sim_send(void *ctx, int to, const GV_RaftMsg *msg) {
     qm->from = msg->from;
     qm->msg = *msg;
     qm->entries = NULL;
-    if (msg->type == GV_RAFT_MSG_APPEND_ENTRIES && msg->n_entries > 0) {
+    if ((msg->type == GV_RAFT_MSG_APPEND_ENTRIES || msg->type == GV_RAFT_MSG_INSTALL_SNAPSHOT) &&
+        msg->n_entries > 0) {
         qm->entries = (GV_RaftEntry *)malloc(msg->n_entries * sizeof(GV_RaftEntry));
         for (size_t i = 0; i < msg->n_entries; i++) {
             qm->entries[i].term = msg->entries[i].term;
@@ -76,6 +77,13 @@ static void sim_apply(void *ctx, uint64_t index, const void *data, size_t len) {
 }
 
 static int g_ids[MAXN];
+static int g_snap_installs[MAXN];
+
+static int sim_install_snapshot(void *ctx, uint64_t index, uint64_t term, const void *data, size_t len) {
+    (void)index; (void)term; (void)data; (void)len;
+    g_snap_installs[*(int *)ctx]++;
+    return 0;
+}
 
 static void qmsg_free(QMsg *qm) {
     if (qm->entries) {
@@ -128,7 +136,9 @@ static void sim_init(int n) {
         int peers[MAXN]; size_t np = 0;
         for (int j = 0; j < n; j++) if (j != i) peers[np++] = j;
         GV_RaftCallbacks cb; memset(&cb, 0, sizeof(cb));
-        cb.send = sim_send; cb.apply = sim_apply; cb.ctx = &g_ids[i];
+        cb.send = sim_send; cb.apply = sim_apply; cb.install_snapshot = sim_install_snapshot;
+        cb.ctx = &g_ids[i];
+        g_snap_installs[i] = 0;
         g_sim.nodes[i] = raft_create(i, peers, np, &cfg, &cb);
         g_sim.group[i] = 0;
     }
@@ -201,11 +211,13 @@ static void test_durability(void) {
     raft_submit(r, &v1, sizeof(v1), NULL);
     raft_submit(r, &v2, sizeof(v2), NULL);
     raft_submit(r, &v3, sizeof(v3), NULL);
-    ASSERT(raft_last_log_index(r) == 3, "durability: 3 entries in live log");
-    ASSERT(g_dur.n == 3, "durability: 3 entries flushed via persist_log");
+    ASSERT(raft_last_log_index(r) == 4, "durability: no-op + 3 entries in live log");
+    ASSERT(g_dur.n == 4, "durability: no-op + 3 entries flushed via persist_log");
+    ASSERT(g_dur.len[0] == 0, "durability: index 1 is the leader's empty no-op");
     uint64_t saved_term = raft_current_term(r);
     uint64_t committed = raft_commit_index(r);
-    ASSERT(committed == 3, "durability: single node committed all 3");
+    ASSERT(committed == 4, "durability: single node committed no-op + all 3");
+    ASSERT(g_dur.applied == 3, "durability: no-op never handed to apply");
     raft_destroy(r); /* simulate process crash */
 
     /* Restart: reload the durable log into a fresh node. */
@@ -217,22 +229,24 @@ static void test_durability(void) {
     GV_Raft *r2 = raft_create(0, NULL, 0, &cfg, &cb);
     ASSERT(raft_restore(r2, g_dur.cur_term, g_dur.voted_for, committed, ents, g_dur.n) == 0,
            "durability: raft_restore succeeds");
-    ASSERT(raft_last_log_index(r2) == 3, "durability: log recovered after restart (not lost)");
+    ASSERT(raft_last_log_index(r2) == 4, "durability: log recovered after restart (not lost)");
     ASSERT(raft_current_term(r2) == saved_term, "durability: term recovered");
-    ASSERT(raft_log_term_at(r2, 3) == g_dur.term[2], "durability: entry 3 term matches");
+    ASSERT(raft_log_term_at(r2, 4) == g_dur.term[3], "durability: entry 4 term matches");
+    ASSERT(raft_commit_index(r2) == 4, "durability: commit index restored from persisted state");
     ASSERT(g_dur.applied == 3, "durability: committed prefix re-applied to state machine");
     raft_destroy(r2);
 
     /* Failure contract: if persist_log fails, the entry must not be acked. */
     dur_reset();
-    g_dur.fail_at = 2; /* second append fails durably */
+    g_dur.fail_at = 3;
     GV_Raft *r3 = raft_create(0, NULL, 0, &cfg, &cb);
     raft_tick(r3, cfg.election_timeout_max_ms + 10);
     ASSERT(raft_role(r3) == GV_RAFT_LEADER, "durability: node3 leader");
     ASSERT(raft_submit(r3, &v1, sizeof(v1), NULL) == 0, "durability: first submit ok");
     ASSERT(raft_submit(r3, &v2, sizeof(v2), NULL) == -1, "durability: submit rejected when persist fails");
-    ASSERT(raft_last_log_index(r3) == 1, "durability: failed entry rolled back (not in log)");
-    ASSERT(g_dur.n == 1, "durability: durable store has only the successful entry");
+    ASSERT(raft_last_log_index(r3) == 2, "durability: failed entry rolled back (not in log)");
+    ASSERT(g_dur.n == 2, "durability: durable store has only the no-op and the successful entry");
+    ASSERT(raft_submit(r3, NULL, 0, NULL) == -1, "durability: empty client entries are rejected");
     raft_destroy(r3);
     dur_reset();
 }
@@ -255,14 +269,14 @@ int main(void) {
     /* ---- 2. Log replication + commit ---- */
     for (uint64_t v = 1; v <= 5; v++) submit_to_leader(leader, v);
     sim_run(60, 10);
-    ASSERT(raft_commit_index(g_sim.nodes[leader]) == 5, "leader committed 5 entries");
+    ASSERT(raft_commit_index(g_sim.nodes[leader]) == 6, "leader committed no-op + 5 entries");
     int all_committed = 1, logs_match = 1;
     for (int i = 0; i < 3; i++) {
-        if (raft_commit_index(g_sim.nodes[i]) != 5) all_committed = 0;
+        if (raft_commit_index(g_sim.nodes[i]) != 6) all_committed = 0;
         if (g_sim.applied_n[i] != 5) logs_match = 0;
         else for (size_t k = 0; k < 5; k++) if (g_sim.applied[i][k] != k + 1) logs_match = 0;
     }
-    ASSERT(all_committed, "all nodes committed to index 5");
+    ASSERT(all_committed, "all nodes committed to index 6");
     ASSERT(logs_match, "all nodes applied 1..5 in order (agreement oracle)");
     sim_free();
 
@@ -273,7 +287,7 @@ int main(void) {
     leader = find_leader_in_group(0);
     for (uint64_t v = 1; v <= 3; v++) submit_to_leader(leader, v);
     sim_run(60, 10);
-    ASSERT(raft_commit_index(g_sim.nodes[leader]) == 3, "committed 3 before partition");
+    ASSERT(raft_commit_index(g_sim.nodes[leader]) == 4, "committed no-op + 3 before partition");
 
     /* Partition the leader + one follower into a minority group (2 vs 3). */
     int minority_a = leader;
@@ -328,8 +342,64 @@ int main(void) {
     ASSERT(raft_role(g_sim.nodes[0]) == GV_RAFT_LEADER, "single node becomes leader");
     submit_to_leader(0, 7);
     sim_run(2, 10);
-    ASSERT(raft_commit_index(g_sim.nodes[0]) == 1, "single node commits immediately");
+    ASSERT(raft_commit_index(g_sim.nodes[0]) == 2, "single node commits immediately");
     sim_free();
+
+    sim_init(3);
+    sim_run(60, 10);
+    leader = find_leader_in_group(0);
+    ASSERT(leader >= 0, "snapshot: leader elected");
+    int lagger = (leader + 1) % 3;
+    g_sim.group[lagger] = 1;
+    for (uint64_t v = 1; v <= 6; v++) submit_to_leader(leader, v);
+    sim_run(40, 10);
+    uint64_t snap_at = raft_applied_index(g_sim.nodes[leader]);
+    uint64_t blob = 0x5EED;
+    ASSERT(snap_at >= 7, "snapshot: majority committed while one node is partitioned");
+    ASSERT(raft_compact(g_sim.nodes[leader], snap_at, &blob, sizeof(blob)) == 0, "snapshot: leader compacts");
+    ASSERT(raft_snapshot_index(g_sim.nodes[leader]) == snap_at, "snapshot: snapshot index recorded");
+    ASSERT(raft_log_term_at(g_sim.nodes[leader], 1) == 0, "snapshot: compacted prefix is gone");
+    ASSERT(raft_compact(g_sim.nodes[leader], snap_at, &blob, sizeof(blob)) != 0,
+           "snapshot: compacting at the same index again is rejected");
+    for (int i = 0; i < 3; i++) {
+        if (i == leader || i == lagger) continue;
+        ASSERT(raft_applied_index(g_sim.nodes[i]) >= snap_at, "snapshot: majority follower applied");
+        ASSERT(raft_compact(g_sim.nodes[i], snap_at, &blob, sizeof(blob)) == 0, "snapshot: follower compacts");
+    }
+    g_sim.group[lagger] = 0;
+    sim_run(80, 10);
+    ASSERT(g_snap_installs[lagger] >= 1, "snapshot: lagging follower received InstallSnapshot");
+    ASSERT(raft_snapshot_index(g_sim.nodes[lagger]) == snap_at, "snapshot: follower adopted the snapshot");
+    submit_to_leader(find_leader_in_group(0), 99);
+    sim_run(40, 10);
+    int caught_up = 1;
+    uint64_t lci = raft_commit_index(g_sim.nodes[find_leader_in_group(0)]);
+    for (int i = 0; i < 3; i++) if (raft_commit_index(g_sim.nodes[i]) != lci) caught_up = 0;
+    ASSERT(caught_up && lci > snap_at, "snapshot: follower replicates entries after the snapshot");
+    sim_free();
+    sim_deliver_round();
+
+    sim_init(3);
+    sim_run(60, 10);
+    leader = find_leader_in_group(0);
+    int other = (leader + 1) % 3;
+    g_sim.group[(leader + 2) % 3] = 1;
+    submit_to_leader(leader, 42);
+    sim_run(3, 10);
+    g_sim.group[leader] = 2;
+    g_sim.group[(leader + 2) % 3] = 0;
+    sim_run(120, 10);
+    int nl = find_leader_in_group(0);
+    ASSERT(nl >= 0 && nl != leader, "no-op: a new leader is elected without the old one");
+    int found42 = 0;
+    for (size_t k = 0; k < g_sim.applied_n[nl]; k++) if (g_sim.applied[nl][k] == 42) found42 = 1;
+    int other_has = raft_last_log_index(g_sim.nodes[other]) >= 2;
+    ASSERT(other_has, "no-op: the entry reached the surviving follower before the cut");
+    ASSERT(nl == other && found42,
+           "no-op: an earlier-term entry held by the new leader commits without new client writes");
+    ASSERT(raft_campaign(NULL) == -1, "campaign: NULL rejected");
+    sim_free();
+    sim_deliver_round();
 
     /* drain any remaining queued messages' allocations */
     sim_deliver_round();

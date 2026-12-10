@@ -413,6 +413,25 @@ static int test_shard_strategies(void) {
     return 0;
 }
 
+static int test_shard_beyond_256(void) {
+    GV_ShardManager *mgr = shard_manager_create(NULL);
+    ASSERT(mgr != NULL, "create shard manager");
+    char addr[32];
+    for (uint32_t i = 0; i < 600; i++) {
+        snprintf(addr, sizeof(addr), "node-%u:7000", i);
+        ASSERT(shard_add(mgr, i, addr) == 0, "shard_add past the old 256 cap");
+    }
+    GV_ShardInfo *shards = NULL;
+    size_t count = 0;
+    ASSERT(shard_list(mgr, &shards, &count) == 0 && count == 600, "all 600 shards listed");
+    shard_free_list(shards, count);
+    GV_ShardInfo info;
+    ASSERT(shard_get_info(mgr, 599, &info) == 0, "last shard retrievable");
+    gv_free(info.node_address);
+    shard_manager_destroy(mgr);
+    return 0;
+}
+
 static int test_shard_list_empty(void) {
     GV_ShardManager *mgr = shard_manager_create(NULL);
     ASSERT(mgr != NULL, "create shard manager");
@@ -515,6 +534,7 @@ int main(void) {
         {"Testing shard_rebalance_null...", test_shard_rebalance_null},
         {"Testing shard_strategies...", test_shard_strategies},
         {"Testing shard_search_topk...", test_shard_search_topk},
+        {"Testing shard_beyond_256...", test_shard_beyond_256},
         {"Testing shard_list_empty...", test_shard_list_empty},
         {"Testing shard_free_list_null...", test_shard_free_list_null},
     };

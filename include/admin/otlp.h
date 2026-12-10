@@ -39,7 +39,7 @@ typedef struct {
  *
  * Produces a JSON string conforming to the OTLP protobuf-JSON mapping for
  * ExportTraceServiceRequest.  The caller is responsible for freeing the
- * returned string with free().
+ * returned string with gv_free().
  *
  * @param trace Completed trace (trace_end() must have been called).
  * @return Heap-allocated JSON string, or NULL on allocation failure.
@@ -53,7 +53,7 @@ char *otlp_build_trace_json(const GV_QueryTrace *trace);
  * ExportMetricsServiceRequest, containing counters and latency histograms.
  *
  * @param db Database to sample metrics from.
- * @return Heap-allocated JSON string, or NULL on allocation failure.
+ * @return Heap-allocated JSON string (caller frees with gv_free()), or NULL on allocation failure.
  */
 char *otlp_build_metrics_json(const struct GV_Database *db);
 

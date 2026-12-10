@@ -66,6 +66,7 @@ struct GV_TimeTravelManager {
     uint64_t         next_version;   /* next version to assign */
 
     size_t           current_vector_count;
+    size_t           storage_bytes;
 
     pthread_rwlock_t rwlock;
 };
@@ -113,19 +114,14 @@ static int ensure_log_capacity(GV_TimeTravelManager *mgr)
     return 0;
 }
 
-/**
- * @brief Compute approximate storage used by the change log in bytes.
- */
-static size_t compute_storage_bytes(const GV_TimeTravelManager *mgr)
+/** Approximate bytes one change record contributes to the log's storage. */
+static size_t record_bytes(const TT_ChangeRecord *rec)
 {
-    size_t total = mgr->log_count * sizeof(TT_ChangeRecord);
-    for (size_t i = 0; i < mgr->log_count; i++) {
-        const TT_ChangeRecord *rec = &mgr->log[i];
-        if (rec->old_data)
-            total += rec->dimension * sizeof(float);
-        if (rec->new_data)
-            total += rec->dimension * sizeof(float);
-    }
+    size_t total = sizeof(TT_ChangeRecord);
+    if (rec->old_data)
+        total += rec->dimension * sizeof(float);
+    if (rec->new_data)
+        total += rec->dimension * sizeof(float);
     return total;
 }
 
@@ -154,6 +150,8 @@ static uint64_t append_change(GV_TimeTravelManager *mgr, TT_ChangeType type,
 
     uint64_t ver = mgr->next_version++;
     uint64_t ts = now_microseconds();
+    if (mgr->log_count > 0 && ts < mgr->log[mgr->log_count - 1].timestamp)
+        ts = mgr->log[mgr->log_count - 1].timestamp;
 
     /* Update live vector count */
     if (type == TT_CHANGE_INSERT)
@@ -186,6 +184,7 @@ static uint64_t append_change(GV_TimeTravelManager *mgr, TT_ChangeType type,
         return 0;
     }
 
+    mgr->storage_bytes += record_bytes(rec);
     mgr->log_count++;
     return ver;
 }
@@ -208,9 +207,8 @@ static int gc_internal(GV_TimeTravelManager *mgr)
 
     /* Check storage limit */
     if (mgr->config.max_storage_mb > 0) {
-        size_t storage = compute_storage_bytes(mgr);
         size_t limit = mgr->config.max_storage_mb * 1024ULL * 1024ULL;
-        if (storage > limit)
+        if (mgr->storage_bytes > limit)
             need_gc = 1;
     }
 
@@ -241,6 +239,7 @@ static int gc_internal(GV_TimeTravelManager *mgr)
 
     /* Free the oldest records */
     for (size_t i = 0; i < remove_count; i++) {
+        mgr->storage_bytes -= record_bytes(&mgr->log[i]);
         free_change_record(&mgr->log[i]);
     }
 
@@ -255,22 +254,37 @@ static int gc_internal(GV_TimeTravelManager *mgr)
     return (int)remove_count;
 }
 
-/**
- * @brief Find the version ID corresponding to a timestamp.
- *
- * Returns the highest version_id whose timestamp <= the given timestamp,
- * or 0 if no such version exists.
- *
- * Must be called while a read lock (or write lock) is held.
- */
+/** Highest version_id whose timestamp is <= @p timestamp, or 0 (lock held). */
 static uint64_t version_at_timestamp(const GV_TimeTravelManager *mgr, uint64_t timestamp)
 {
-    uint64_t best = 0;
-    for (size_t i = 0; i < mgr->log_count; i++) {
-        if (mgr->log[i].timestamp <= timestamp)
-            best = mgr->log[i].version_id;
+    size_t lo = 0, hi = mgr->log_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (mgr->log[mid].timestamp <= timestamp)
+            lo = mid + 1;
+        else
+            hi = mid;
     }
-    return best;
+    return lo == 0 ? 0 : mgr->log[lo - 1].version_id;
+}
+
+/** Record with @p version_id, or NULL (lock held). */
+static const TT_ChangeRecord *find_record(const GV_TimeTravelManager *mgr, uint64_t version_id)
+{
+    if (mgr->log_count == 0 || version_id < mgr->log[0].version_id)
+        return NULL;
+    uint64_t off = version_id - mgr->log[0].version_id;
+    if (off < mgr->log_count && mgr->log[off].version_id == version_id)
+        return &mgr->log[off];
+    size_t lo = 0, hi = mgr->log_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (mgr->log[mid].version_id < version_id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < mgr->log_count && mgr->log[lo].version_id == version_id) ? &mgr->log[lo] : NULL;
 }
 
 void tt_config_init(GV_TimeTravelConfig *config)
@@ -503,17 +517,11 @@ size_t tt_count_at_version(const GV_TimeTravelManager *mgr, uint64_t version_id)
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
 
-    /* Find the change record matching the requested version */
-    for (size_t i = 0; i < mgr->log_count; i++) {
-        if (mgr->log[i].version_id == version_id) {
-            size_t count = mgr->log[i].vector_count;
-            pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-            return count;
-        }
-    }
+    const TT_ChangeRecord *rec = find_record(mgr, version_id);
+    size_t count = rec ? rec->vector_count : 0;
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-    return 0;
+    return count;
 }
 
 uint64_t tt_current_version(const GV_TimeTravelManager *mgr)
@@ -709,6 +717,8 @@ GV_TimeTravelManager *tt_load(const char *path)
 
         if (read_u64(f, &rec->version_id) != 0) goto fail;
         if (read_u64(f, &rec->timestamp)  != 0) goto fail;
+        if (mgr->log_count > 0 && rec->timestamp < mgr->log[mgr->log_count - 1].timestamp)
+            rec->timestamp = mgr->log[mgr->log_count - 1].timestamp;
 
         int type_int;
         if (read_int(f, &type_int)           != 0) goto fail;
@@ -739,6 +749,7 @@ GV_TimeTravelManager *tt_load(const char *path)
             if (read_floats(f, rec->new_data, rec->dimension) != 0) goto fail;
         }
 
+        mgr->storage_bytes += record_bytes(rec);
         mgr->log_count++;
     }
 

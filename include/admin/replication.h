@@ -391,11 +391,40 @@ int replication_replica_handshake(GV_ReplicationManager *mgr, const char *node_i
                                   uint64_t *catchup_from_out);
 int replication_replica_ack(GV_ReplicationManager *mgr, const char *node_id,
                             uint64_t entry_index);
+/** Apply WAL entry @p entry_index if it is the next expected one: 0 applied, 1 duplicate, -1 gap or failure. */
 int replication_follower_apply_entry(GV_ReplicationManager *mgr, uint64_t entry_index,
                                      const uint8_t *record, size_t len);
 void replication_get_positions(const GV_ReplicationManager *mgr,
                                uint64_t *wal_position, uint64_t *commit_position);
 void replication_note_leader_heartbeat(GV_ReplicationManager *mgr);
+/** Consistency metadata carried by every streamed WAL frame. */
+typedef struct {
+    uint64_t index;          /**< 0-based WAL entry index of this record. */
+    uint64_t term;           /**< Leader term in which the entry was written. */
+    uint64_t prev_index;     /**< 1-based index of the preceding entry (== index). */
+    uint64_t prev_term;      /**< Term of the preceding entry (0 = unknown). */
+    uint64_t leader_term;    /**< Sender's current term. */
+    uint64_t leader_commit;  /**< Leader commit position. */
+} GV_ReplFrameMeta;
+
+/**
+ * Follower: buffer a streamed WAL record and apply everything up to the leader's commit point.
+ * Returns 0 accepted, 1 duplicate, -1 rejected (resend from *next_out), -2 stale leader.
+ */
+int replication_follower_receive(GV_ReplicationManager *mgr, const GV_ReplFrameMeta *meta,
+                                 const uint8_t *record, size_t len, uint64_t *next_out);
+/** Follower: apply buffered entries below @p leader_commit; -2 if @p leader_term is stale. */
+int replication_follower_heartbeat(GV_ReplicationManager *mgr, uint64_t leader_term,
+                                   uint64_t leader_commit);
+/** Follower: highest leader term observed on the stream. */
+uint64_t replication_follower_term(GV_ReplicationManager *mgr);
+/** Leader: WAL head, commit position and current term in one consistent read. */
+void replication_leader_state(const GV_ReplicationManager *mgr, uint64_t *wal_position,
+                              uint64_t *commit_position, uint64_t *term);
+/** Leader: term in which WAL entry @p entry_index was written (0 if unknown). */
+uint64_t replication_entry_term(const GV_ReplicationManager *mgr, uint64_t entry_index);
+/** Leader: step down if a follower reports a newer term than ours. */
+void replication_leader_observe_term(GV_ReplicationManager *mgr, uint64_t term);
 GV_ReplicationRole replication_get_role_for_transport(const GV_ReplicationManager *mgr);
 
 /** Access TCP transport for hook installation (may be NULL before start). */

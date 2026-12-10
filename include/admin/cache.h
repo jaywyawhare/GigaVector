@@ -26,7 +26,7 @@ typedef struct {
     size_t max_entries;         /**< Maximum cached results (default: 1024). */
     size_t max_memory_bytes;    /**< Maximum memory usage (default: 64MB). */
     uint32_t ttl_seconds;       /**< Entry TTL in seconds (0 = no expiry, default: 60). */
-    uint64_t invalidate_after_mutations; /**< Invalidate after N mutations (0 = disabled). */
+    uint64_t invalidate_after_mutations; /**< Mutations before an entry goes stale (0 = any mutation). */
     GV_CachePolicy policy;     /**< Eviction policy (default: LRU). */
 } GV_CacheConfig;
 
@@ -85,9 +85,18 @@ int cache_lookup(GV_Cache *cache, const float *query_data, size_t dimension,
                     size_t k, int distance_type, GV_CachedResult *result);
 
 /**
- * @brief Store a search result in the cache.
+ * @brief Current cache generation, advanced on every mutation and flush.
  *
  * @param cache Cache instance.
+ * @return Generation counter (0 for NULL).
+ */
+uint64_t cache_generation(const GV_Cache *cache);
+
+/**
+ * @brief Store a search result unless the cache generation moved since @p generation.
+ *
+ * @param cache Cache instance.
+ * @param generation Generation captured before the search was computed.
  * @param query_data Query vector data.
  * @param dimension Vector dimension.
  * @param k Number of neighbors.
@@ -95,17 +104,17 @@ int cache_lookup(GV_Cache *cache, const float *query_data, size_t dimension,
  * @param indices Result indices array.
  * @param distances Result distances array.
  * @param count Number of results.
- * @return 0 on success, -1 on error.
+ * @return 0 if stored, 1 if skipped because the result is stale, -1 on error.
  */
-int cache_store(GV_Cache *cache, const float *query_data, size_t dimension,
+int cache_store(GV_Cache *cache, uint64_t generation,
+                   const float *query_data, size_t dimension,
                    size_t k, int distance_type,
                    const size_t *indices, const float *distances, size_t count);
 
 /**
  * @brief Notify the cache of a database mutation (insert/update/delete).
  *
- * Increments the internal mutation counter. If invalidate_after_mutations
- * is configured, the cache will be flushed when the threshold is reached.
+ * Advances the cache generation.
  *
  * @param cache Cache instance.
  */

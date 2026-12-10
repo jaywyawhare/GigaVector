@@ -6,8 +6,7 @@
 #include "admin/shard.h"
 #include "core/memory.h"
 #include "storage/database.h"
-#include "storage/soa_storage.h"
-#include "multimodal/metadata_index.h"
+#include "schema/metadata.h"
 #include "core/utils.h"
 
 #include <stdlib.h>
@@ -15,7 +14,6 @@
 #include <pthread.h>
 #include <time.h>
 
-#define MAX_SHARDS 256
 #define VIRTUAL_NODES_DEFAULT 150
 
 typedef struct {
@@ -36,8 +34,9 @@ typedef struct {
 
 struct GV_ShardManager {
     GV_ShardConfig config;
-    ShardEntry shards[MAX_SHARDS];
+    ShardEntry *shards;
     size_t shard_count;
+    size_t shard_cap;
 
     /* Consistent hashing ring */
     VirtualNode *ring;
@@ -146,6 +145,7 @@ void shard_manager_destroy(GV_ShardManager *mgr) {
         gv_free(mgr->shards[i].node_address);
     }
 
+    gv_free(mgr->shards);
     gv_free(mgr->ring);
     pthread_rwlock_destroy(&mgr->rwlock);
     gv_free(mgr);
@@ -163,9 +163,15 @@ int shard_add(GV_ShardManager *mgr, uint32_t shard_id, const char *node_address)
         }
     }
 
-    if (mgr->shard_count >= MAX_SHARDS) {
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;
+    if (mgr->shard_count == mgr->shard_cap) {
+        size_t nc = mgr->shard_cap ? mgr->shard_cap * 2 : 16;
+        ShardEntry *ns = (ShardEntry *)gv_realloc(mgr->shards, nc * sizeof(ShardEntry));
+        if (!ns) {
+            pthread_rwlock_unlock(&mgr->rwlock);
+            return -1;
+        }
+        mgr->shards = ns;
+        mgr->shard_cap = nc;
     }
 
     ShardEntry *entry = &mgr->shards[mgr->shard_count];
@@ -336,83 +342,59 @@ typedef struct {
     size_t count;
 } RebalanceMove;
 
+/** @brief Move one vector with its metadata from @p from_db to @p to_db. */
 static int migrate_vector_at_index(GV_Database *from_db, GV_Database *to_db, size_t idx,
                                    size_t *out_new_index) {
-    if (!from_db || !to_db || from_db->soa_storage == NULL) {
-        return -1;
-    }
-    if (from_db->dimension != to_db->dimension) {
+    if (!from_db || !to_db) return -1;
+    size_t dim = database_dimension(from_db);
+    if (dim == 0 || dim != database_dimension(to_db)) return -1;
+
+    float *vec = (float *)gv_alloc(dim * sizeof(float));
+    if (!vec) return -1;
+    GV_Metadata *meta = NULL;
+    if (db_get_vector_copy(from_db, idx, vec, dim, &meta) != 0) {
+        gv_free(vec);
+        metadata_free(meta);
         return -1;
     }
 
-    const float *vec = database_get_vector(from_db, idx);
-    if (!vec) {
-        return -1;
-    }
-
-    GV_Metadata *meta = soa_storage_get_metadata(from_db->soa_storage, idx);
     size_t meta_count = 0;
-    for (GV_Metadata *cur = meta; cur; cur = cur->next) {
-        if (cur->key && cur->value) {
-            meta_count++;
-        }
-    }
+    for (GV_Metadata *cur = meta; cur; cur = cur->next)
+        if (cur->key && cur->value) meta_count++;
 
     const char **keys = NULL;
     const char **values = NULL;
+    int rc = 0;
     if (meta_count > 0) {
         keys = (const char **)gv_calloc(meta_count, sizeof(const char *));
         values = (const char **)gv_calloc(meta_count, sizeof(const char *));
         if (!keys || !values) {
-            gv_free(keys);
-            gv_free(values);
-            return -1;
-        }
-        size_t i = 0;
-        for (GV_Metadata *cur = meta; cur; cur = cur->next) {
-            if (cur->key && cur->value) {
-                keys[i] = cur->key;
-                values[i] = cur->value;
-                i++;
+            rc = -1;
+        } else {
+            size_t i = 0;
+            for (GV_Metadata *cur = meta; cur; cur = cur->next) {
+                if (cur->key && cur->value) {
+                    keys[i] = cur->key;
+                    values[i] = cur->value;
+                    i++;
+                }
             }
         }
     }
 
     size_t dest_before = database_count(to_db);
-    int rc = db_add_vector_with_rich_metadata(
-        to_db, vec, from_db->dimension, keys, values, meta_count);
+    if (rc == 0)
+        rc = db_add_vector_with_rich_metadata(to_db, vec, dim, keys, values, meta_count) == 0 ? 0 : -1;
     gv_free(keys);
     gv_free(values);
-    if (rc != 0) {
-        return -1;
-    }
+    gv_free(vec);
+    metadata_free(meta);
+    if (rc != 0) return -1;
 
-    if (to_db->metadata_index != NULL) {
-        size_t new_idx = database_count(to_db) - 1;
-        if (database_count(to_db) <= dest_before) {
-            new_idx = dest_before;
-        }
-        if (from_db->metadata_index != NULL) {
-            if (metadata_index_copy_vector(from_db->metadata_index, idx,
-                                           to_db->metadata_index, new_idx) != 0) {
-                return -1;
-            }
-        }
-        for (GV_Metadata *cur = meta; cur; cur = cur->next) {
-            if (cur->key && cur->value) {
-                metadata_index_add(to_db->metadata_index, cur->key, cur->value, new_idx);
-            }
-        }
-        if (out_new_index != NULL) {
-            *out_new_index = new_idx;
-        }
-    } else if (out_new_index != NULL) {
-        *out_new_index = database_count(to_db) - 1;
-        if (database_count(to_db) <= dest_before) {
-            *out_new_index = dest_before;
-        }
+    if (out_new_index != NULL) {
+        size_t after = database_count(to_db);
+        *out_new_index = after > dest_before ? after - 1 : dest_before;
     }
-
     return db_delete_vector_by_index(from_db, idx);
 }
 
@@ -433,7 +415,7 @@ int shard_migrate_vector_at(GV_ShardManager *mgr, uint32_t from_shard, uint32_t 
 
     int rc = 0;
     if (!from || !to || !from->local_db || !to->local_db ||
-        from->local_db->dimension != to->local_db->dimension ||
+        database_dimension(from->local_db) != database_dimension(to->local_db) ||
         vector_index >= database_count(from->local_db) ||
         migrate_vector_at_index(from->local_db, to->local_db, vector_index, out_new_index) != 0) {
         rc = -1;
@@ -461,7 +443,7 @@ int shard_migrate_vectors(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to
     }
 
     if (!from || !to || !from->local_db || !to->local_db ||
-        from->local_db->dimension != to->local_db->dimension) {
+        database_dimension(from->local_db) != database_dimension(to->local_db)) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return -1;  /* missing DBs or dimension mismatch */
     }
@@ -526,11 +508,13 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
     size_t *overloaded = gv_calloc(mgr->shard_count, sizeof(size_t));
     size_t *underloaded = gv_calloc(mgr->shard_count, sizeof(size_t));
     int64_t *excess = gv_calloc(mgr->shard_count, sizeof(int64_t));
+    uint32_t *ids = gv_calloc(mgr->shard_count, sizeof(uint32_t));
 
-    if (!overloaded || !underloaded || !excess) {
+    if (!overloaded || !underloaded || !excess || !ids) {
         gv_free(overloaded);
         gv_free(underloaded);
         gv_free(excess);
+        gv_free(ids);
         mgr->rebalancing = 0;
         pthread_rwlock_unlock(&mgr->rwlock);
         return -1;
@@ -538,6 +522,7 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
 
     size_t over_count = 0, under_count = 0;
 
+    for (size_t i = 0; i < mgr->shard_count; i++) ids[i] = mgr->shards[i].shard_id;
     for (size_t i = 0; i < mgr->shard_count; i++) {
         if (mgr->shards[i].state != GV_SHARD_ACTIVE) continue;
 
@@ -577,8 +562,8 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
             size_t move_count = (size_t)(to_move < can_receive ? to_move : can_receive);
 
             int migrated = shard_migrate_vectors(mgr,
-                mgr->shards[over_idx].shard_id,
-                mgr->shards[under_idx].shard_id,
+                ids[over_idx],
+                ids[under_idx],
                 move_count);
 
             if (migrated > 0) {
@@ -606,6 +591,7 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
     gv_free(overloaded);
     gv_free(underloaded);
     gv_free(excess);
+    gv_free(ids);
 
     return 0;
 }
@@ -689,11 +675,29 @@ static int shard_result_cmp(const void *a, const void *b) {
     return 0;
 }
 
+/** @brief Restore the max-heap (by distance) property of @p h[0..n) below node @p i. */
+static void shard_topk_sift_down(GV_SearchResult *h, size_t n, size_t i) {
+    for (;;) {
+        size_t l = 2 * i + 1, r = l + 1, m = i;
+        if (l < n && h[l].distance > h[m].distance) m = l;
+        if (r < n && h[r].distance > h[m].distance) m = r;
+        if (m == i) return;
+        GV_SearchResult t = h[i]; h[i] = h[m]; h[m] = t;
+        i = m;
+    }
+}
+
 size_t shard_merge_topk(GV_SearchResult *all, size_t total, size_t k,
                         GV_SearchResult *out) {
     if (total == 0) return 0;
-    qsort(all, total, sizeof(GV_SearchResult), shard_result_cmp);
     size_t kept = total < k ? total : k;
+    for (size_t i = kept / 2; i-- > 0;) shard_topk_sift_down(all, kept, i);
+    for (size_t i = kept; i < total; i++) {
+        if (all[i].distance >= all[0].distance) continue;
+        GV_SearchResult t = all[0]; all[0] = all[i]; all[i] = t;
+        shard_topk_sift_down(all, kept, 0);
+    }
+    qsort(all, kept, sizeof(GV_SearchResult), shard_result_cmp);
     /* Shallow copy transfers each kept result's owned .vector to the caller; the
      * discarded tail is released so no candidate result leaks. */
     memcpy(out, all, kept * sizeof(GV_SearchResult));

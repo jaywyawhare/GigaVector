@@ -51,6 +51,37 @@ int main(void) {
     e = raft_log_entries(log);
     ASSERT(e && e[2].term == 9 && e[2].len == sizeof(d) &&
            memcmp(e[2].data, &d, sizeof(d)) == 0, "overwritten entry 3 recovered");
+
+    ASSERT(raft_log_set_commit(log, 3) == 0, "record commit index 3");
+    uint64_t snap = 0x5A5A;
+    ASSERT(raft_log_install_snapshot(log, 2, 7, &snap, sizeof(snap)) == 0, "install snapshot at 2");
+    ASSERT(raft_log_snapshot_index(log) == 2 && raft_log_count(log) == 1,
+           "snapshot drops the covered prefix and keeps the matching suffix");
+    raft_log_close(log);
+    log = raft_log_open(path);
+    ASSERT(log != NULL, "reopen after snapshot");
+    size_t sl = 0;
+    const void *sd = raft_log_snapshot_data(log, &sl);
+    ASSERT(raft_log_snapshot_index(log) == 2 && raft_log_snapshot_term(log) == 7 &&
+           sl == sizeof(snap) && memcmp(sd, &snap, sizeof(snap)) == 0, "snapshot recovered");
+    ASSERT(raft_log_commit(log) == 3, "commit index recovered");
+    ASSERT(raft_log_count(log) == 1 && raft_log_entries(log)[0].term == 9, "suffix entry 3 recovered");
+    ASSERT(raft_log_append(log, 4, 9, &a, sizeof(a)) == 0, "append entry 4 after snapshot");
+    ASSERT(raft_log_append(log, 6, 9, &a, sizeof(a)) != 0, "non-contiguous index rejected");
+    raft_log_close(log);
+
+    FILE *fp = fopen(path, "r+b");
+    ASSERT(fp != NULL, "open log file for corruption");
+    if (fp) {
+        fseek(fp, -6, SEEK_END);
+        int ch = fgetc(fp);
+        fseek(fp, -6, SEEK_END);
+        fputc(ch ^ 0xFF, fp);
+        fclose(fp);
+    }
+    log = raft_log_open(path);
+    ASSERT(log != NULL, "reopen after corruption");
+    ASSERT(raft_log_count(log) == 1, "corrupted entry 4 dropped, earlier records kept");
     raft_log_close(log);
     remove(path);
 

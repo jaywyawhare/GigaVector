@@ -80,6 +80,13 @@ static int test_two_node_discovery(void) {
            "second came from local node B");
     gv_search_results_free(res, (size_t)n);
 
+    int src[3] = {-1, -1, -1};
+    n = cluster_search_ex(B, q, 4, 3, res, GV_DISTANCE_EUCLIDEAN, src);
+    ASSERT(n == 3, "cluster_search_ex returns global top-3");
+    ASSERT(src[0] != src[1], "hits from A and B carry different node ids");
+    ASSERT(src[1] == 0, "local hit is tagged with the local node id");
+    gv_search_results_free(res, (size_t)n);
+
     cluster_stop(B);
     cluster_stop(A);
     cluster_destroy(B);
@@ -392,6 +399,79 @@ static int test_online_resharding(void) {
     return 0;
 }
 
+static int shard_state_for(GV_Cluster *c, const char *addr, GV_ShardState *out) {
+    GV_ShardInfo *shards = NULL;
+    size_t n = 0;
+    int found = 0;
+    if (shard_list(cluster_get_shard_manager(c), &shards, &n) != 0) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (shards[i].node_address && strcmp(shards[i].node_address, addr) == 0) {
+            *out = shards[i].state;
+            found = 1;
+        }
+    }
+    shard_free_list(shards, n);
+    return found;
+}
+
+static int node_state_for(GV_Cluster *c, const char *addr, GV_NodeState *out) {
+    GV_NodeInfo *nodes = NULL;
+    size_t n = 0;
+    int found = 0;
+    if (cluster_list_nodes(c, &nodes, &n) != 0) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (nodes[i].address && strcmp(nodes[i].address, addr) == 0) { *out = nodes[i].state; found = 1; }
+    cluster_free_node_list(nodes, n);
+    return found;
+}
+
+static int test_gossip_dead_and_revive(void) {
+    GV_ClusterConfig ca;
+    cluster_config_init(&ca);
+    ca.node_id = "A";
+    ca.listen_address = "127.0.0.1:0";
+    GV_Cluster *A = cluster_create(&ca);
+    ASSERT(A != NULL && cluster_start(A) == 0, "start A to reserve a port");
+    char addrA[64];
+    snprintf(addrA, sizeof(addrA), "127.0.0.1:%u", cluster_rpc_port(A));
+    cluster_destroy(A);
+
+    GV_ClusterConfig cb;
+    cluster_config_init(&cb);
+    cb.node_id = "B";
+    cb.listen_address = "127.0.0.1:0";
+    cb.seed_nodes = addrA;
+    cb.heartbeat_interval_ms = 50;
+    cb.failure_timeout_ms = 300;
+    GV_Cluster *B = cluster_create(&cb);
+    ASSERT(B != NULL && cluster_start(B) == 0, "start B");
+
+    GV_NodeState ns = GV_NODE_ACTIVE;
+    GV_ShardState ss = GV_SHARD_ACTIVE;
+    int dead = 0;
+    for (int i = 0; i < 100 && !dead; i++) {
+        usleep(50000);
+        dead = node_state_for(B, addrA, &ns) && ns == GV_NODE_DEAD;
+    }
+    ASSERT(dead, "unreachable peer marked DEAD");
+    ASSERT(shard_state_for(B, addrA, &ss) && ss == GV_SHARD_OFFLINE, "dead peer's shard is OFFLINE");
+
+    ca.listen_address = addrA;
+    A = cluster_create(&ca);
+    ASSERT(A != NULL && cluster_start(A) == 0 && cluster_rpc_port(A) != 0, "restart A");
+    int revived = 0;
+    for (int i = 0; i < 100 && !revived; i++) {
+        usleep(50000);
+        revived = node_state_for(B, addrA, &ns) && ns == GV_NODE_ACTIVE;
+    }
+    ASSERT(revived, "restarted peer revived to ACTIVE via gossip");
+    ASSERT(shard_state_for(B, addrA, &ss) && ss == GV_SHARD_ACTIVE, "revived peer's shard is back online");
+
+    cluster_destroy(B);
+    cluster_destroy(A);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -403,6 +483,7 @@ int main(void) {
         {"Testing raft_replicated_placement...", test_raft_replicated_placement},
         {"Testing raft_failover...", test_raft_failover},
         {"Testing online_resharding...", test_online_resharding},
+        {"Testing gossip_dead_and_revive...", test_gossip_dead_and_revive},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

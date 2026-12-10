@@ -22,6 +22,9 @@ typedef enum {
     REPL_MSG_ACK = 3,
     REPL_MSG_HEARTBEAT = 4,
     REPL_MSG_CATCHUP = 5,
+    REPL_MSG_CHALLENGE = 6,
+    REPL_MSG_AUTH = 7,
+    REPL_MSG_AUTH_OK = 8,
     REPL_MSG_RESPONSE = 128
 } GV_ReplMsgType;
 
@@ -34,6 +37,13 @@ int repl_transport_stop(GV_ReplTransport *transport);
 /** Push the WAL record at @p entry_index (0-based) to connected remote followers. */
 int repl_transport_broadcast_entry(GV_ReplTransport *transport, GV_Database *db,
                                    uint64_t entry_index);
+
+/** Push WAL records [@p first, @p first + @p count) to remote followers. */
+int repl_transport_broadcast_range(GV_ReplTransport *transport, GV_Database *db,
+                                   uint64_t first, uint64_t count);
+
+/** Wake every follower connection to send a heartbeat with the current commit point. */
+void repl_transport_notify(GV_ReplTransport *transport);
 
 /**
  * Optional fault-injection hooks for TCP transport (DST / repl_sim-style testing).

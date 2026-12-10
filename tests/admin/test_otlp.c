@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "admin/otlp.h"
+#include "core/memory.h"
 #include "admin/tracing.h"
 #include "storage/database.h"
 
@@ -40,7 +41,7 @@ static int test_build_trace_json_empty_spans(void) {
     ASSERT(strstr(json, "scopeSpans") != NULL,
            "JSON must contain 'scopeSpans'");
 
-    free(json);
+    gv_free(json);
     trace_destroy(trace);
     return 0;
 }
@@ -69,7 +70,7 @@ static int test_build_trace_json_with_spans(void) {
     /* Service name attribute */
     ASSERT(strstr(json, "gigavector")    != NULL, "must contain service name gigavector");
 
-    free(json);
+    gv_free(json);
     trace_destroy(trace);
     return 0;
 }
@@ -106,7 +107,7 @@ static int test_build_metrics_json_basic(void) {
     ASSERT(strstr(json, "gigavector.current_qps") != NULL,
            "must contain current_qps metric");
 
-    free(json);
+    gv_free(json);
     db_close(db);
     return 0;
 }

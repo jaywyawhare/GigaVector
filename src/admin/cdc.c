@@ -35,10 +35,14 @@ typedef struct {
     GV_CDCEventType type;
     size_t vector_index;
     uint64_t timestamp;
-    float *vector_data;             /* owned; NULL for deletes */
+    float *vector_data;
     size_t dimension;
-    char *metadata_json;            /* owned; NULL if none */
-    int valid;                      /* non-zero when slot contains an event */
+    char *metadata_json;
+    float *vec_buf;
+    size_t vec_cap;
+    char *meta_buf;
+    size_t meta_cap;
+    int valid;
 } CDCRingEntry;
 
 typedef struct {
@@ -67,8 +71,8 @@ struct GV_CDCStream {
 };
 
 static void  free_ring_entry(CDCRingEntry *entry);
-static int   deep_copy_event(CDCRingEntry *dst, const GV_CDCEvent *src,
-                             uint64_t seq, int include_vector_data);
+static int   store_event(CDCRingEntry *dst, const GV_CDCEvent *src,
+                         uint64_t seq, int include_vector_data);
 static void  persist_event(GV_CDCStream *stream, const CDCRingEntry *entry);
 
 static const GV_CDCConfig DEFAULT_CONFIG = {
@@ -163,11 +167,8 @@ int cdc_publish(GV_CDCStream *stream, const GV_CDCEvent *event) {
     uint64_t seq = stream->next_sequence++;
     size_t slot = stream->head;
 
-    /* Free the old entry if it is being overwritten */
-    free_ring_entry(&stream->ring[slot]);
-
-    if (deep_copy_event(&stream->ring[slot], event, seq,
-                        stream->include_vector_data) != 0) {
+    if (store_event(&stream->ring[slot], event, seq,
+                    stream->include_vector_data) != 0) {
         pthread_mutex_unlock(&stream->mutex);
         return -1;
     }
@@ -178,18 +179,21 @@ int cdc_publish(GV_CDCStream *stream, const GV_CDCEvent *event) {
         persist_event(stream, &stream->ring[slot]);
     }
 
-    /*
-     * Snapshot the subscriber list while still under the lock so that we
-     * have a consistent view.  We invoke callbacks *outside* the lock to
-     * prevent deadlocks in user code that may call back into the CDC API.
-     */
     CDCSubscriber subs_copy[MAX_SUBSCRIBERS];
-    memcpy(subs_copy, stream->subscribers, sizeof(subs_copy));
+    int matched = 0;
+    for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
+        subs_copy[i] = stream->subscribers[i];
+        if (subs_copy[i].in_use && (subs_copy[i].event_mask & (uint32_t)event->type)) {
+            matched = 1;
+        } else {
+            subs_copy[i].in_use = 0;
+        }
+    }
+    if (!matched) {
+        pthread_mutex_unlock(&stream->mutex);
+        return 0;
+    }
 
-    /* Deep-copy the ring entry's payload under the lock. The event we hand to
-     * callbacks (invoked *outside* the lock) must not alias ring[slot], because a
-     * concurrent publish that wraps to the same slot calls free_ring_entry() and
-     * would free vector_data/metadata_json mid-callback (use-after-free). */
     float *vd_copy = NULL;
     char  *mj_copy = NULL;
     if (stream->ring[slot].vector_data && stream->ring[slot].dimension > 0) {
@@ -214,11 +218,8 @@ int cdc_publish(GV_CDCStream *stream, const GV_CDCEvent *event) {
 
     pthread_mutex_unlock(&stream->mutex);
 
-    /* Invoke matching subscriber callbacks outside the lock */
     for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
         if (!subs_copy[i].in_use) continue;
-        if (!(subs_copy[i].event_mask & (uint32_t)event->type)) continue;
-
         subs_copy[i].callback(&cb_event, subs_copy[i].user_data);
     }
 
@@ -434,17 +435,19 @@ size_t cdc_pending_count(const GV_CDCStream *stream, const GV_CDCCursor *cursor)
 }
 
 static void free_ring_entry(CDCRingEntry *entry) {
-    if (!entry || !entry->valid) return;
+    if (!entry) return;
 
-    gv_free(entry->vector_data);
-    gv_free(entry->metadata_json);
+    gv_free(entry->vec_buf);
+    gv_free(entry->meta_buf);
     memset(entry, 0, sizeof(CDCRingEntry));
 }
 
-static int deep_copy_event(CDCRingEntry *dst, const GV_CDCEvent *src,
-                           uint64_t seq, int include_vector_data) {
+/** Copy @p src into ring slot @p dst, reusing the slot's buffers when they are large enough. */
+static int store_event(CDCRingEntry *dst, const GV_CDCEvent *src,
+                       uint64_t seq, int include_vector_data) {
     if (!dst || !src) return -1;
 
+    dst->valid           = 0;
     dst->sequence_number = seq;
     dst->type            = src->type;
     dst->vector_index    = src->vector_index;
@@ -452,28 +455,31 @@ static int deep_copy_event(CDCRingEntry *dst, const GV_CDCEvent *src,
     dst->dimension       = src->dimension;
     dst->vector_data     = NULL;
     dst->metadata_json   = NULL;
-    dst->valid           = 1;
 
     if (include_vector_data && src->vector_data && src->dimension > 0) {
-        size_t nbytes = src->dimension * sizeof(float);
-        dst->vector_data = gv_alloc(nbytes);
-        if (!dst->vector_data) {
-            dst->valid = 0;
-            return -1;
+        if (dst->vec_cap < src->dimension) {
+            gv_free(dst->vec_buf);
+            dst->vec_buf = gv_alloc(src->dimension * sizeof(float));
+            dst->vec_cap = dst->vec_buf ? src->dimension : 0;
+            if (!dst->vec_buf) return -1;
         }
-        memcpy(dst->vector_data, src->vector_data, nbytes);
+        memcpy(dst->vec_buf, src->vector_data, src->dimension * sizeof(float));
+        dst->vector_data = dst->vec_buf;
     }
 
     if (src->metadata_json) {
-        dst->metadata_json = gv_dup_cstr(src->metadata_json);
-        if (!dst->metadata_json) {
-            gv_free(dst->vector_data);
-            dst->vector_data = NULL;
-            dst->valid = 0;
-            return -1;
+        size_t len = strlen(src->metadata_json) + 1;
+        if (dst->meta_cap < len) {
+            gv_free(dst->meta_buf);
+            dst->meta_buf = gv_alloc(len);
+            dst->meta_cap = dst->meta_buf ? len : 0;
+            if (!dst->meta_buf) return -1;
         }
+        memcpy(dst->meta_buf, src->metadata_json, len);
+        dst->metadata_json = dst->meta_buf;
     }
 
+    dst->valid = 1;
     return 0;
 }
 
@@ -530,6 +536,5 @@ static void persist_event(GV_CDCStream *stream, const CDCRingEntry *entry) {
             written += meta_len;
     }
 
-    fflush(fp);
     stream->log_bytes_written += written;
 }

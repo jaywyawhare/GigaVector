@@ -77,7 +77,7 @@ void ttl_config_init(GV_TTLConfig *config);
  * @param mgr TTL manager.
  * @param vector_index Index of the vector.
  * @param ttl_seconds TTL in seconds from now (0 to remove TTL).
- * @return 0 on success, -1 on error.
+ * @return 0 on success, -1 on error or if the vector is already being expired.
  */
 int ttl_set(GV_TTLManager *mgr, size_t vector_index, uint64_t ttl_seconds);
 
@@ -87,7 +87,7 @@ int ttl_set(GV_TTLManager *mgr, size_t vector_index, uint64_t ttl_seconds);
  * @param mgr TTL manager.
  * @param vector_index Index of the vector.
  * @param expire_at_unix Unix timestamp when vector expires (0 to remove TTL).
- * @return 0 on success, -1 on error.
+ * @return 0 on success, -1 on error or if the vector is already being expired.
  */
 int ttl_set_absolute(GV_TTLManager *mgr, size_t vector_index, uint64_t expire_at_unix);
 
@@ -106,7 +106,7 @@ int ttl_get(const GV_TTLManager *mgr, size_t vector_index, uint64_t *expire_at);
  *
  * @param mgr TTL manager.
  * @param vector_index Index of the vector.
- * @return 0 on success, -1 on error.
+ * @return 0 on success, -1 if it has no TTL or is already being expired.
  */
 int ttl_remove(GV_TTLManager *mgr, size_t vector_index);
 
@@ -132,11 +132,11 @@ int ttl_get_remaining(const GV_TTLManager *mgr, size_t vector_index, uint64_t *r
 /**
  * @brief Cleanup expired vectors (synchronous).
  *
- * Scans for expired vectors and deletes them from the database.
+ * Claims every expired entry, then deletes the claimed vectors from the database.
  *
  * @param mgr TTL manager.
  * @param db Database to cleanup (must be non-NULL).
- * @return Number of vectors expired, or -1 on error.
+ * @return Number of vectors deleted, or -1 on error.
  */
 int ttl_cleanup_expired(GV_TTLManager *mgr, struct GV_Database *db);
 

@@ -37,7 +37,8 @@ typedef enum {
     GV_RAFT_MSG_REQUEST_VOTE       = 1,
     GV_RAFT_MSG_REQUEST_VOTE_RESP  = 2,
     GV_RAFT_MSG_APPEND_ENTRIES      = 3,
-    GV_RAFT_MSG_APPEND_ENTRIES_RESP = 4
+    GV_RAFT_MSG_APPEND_ENTRIES_RESP = 4,
+    GV_RAFT_MSG_INSTALL_SNAPSHOT    = 5
 } GV_RaftMsgType;
 
 /** One replicated log entry. */
@@ -48,9 +49,10 @@ typedef struct {
 } GV_RaftEntry;
 
 /**
- * A Raft RPC message. AppendEntries carries a (possibly empty) run of entries;
- * the pointer is borrowed for the duration of the send/step call - a transport
- * that queues the message must deep-copy the entries.
+ * A Raft RPC message. AppendEntries carries a (possibly empty) run of entries
+ * and InstallSnapshot carries exactly one (the snapshot blob); the pointer is
+ * borrowed for the duration of the send/step call - a transport that queues the
+ * message must deep-copy the entries of both message types.
  */
 typedef struct {
     GV_RaftMsgType type;
@@ -73,7 +75,7 @@ typedef struct {
 
     /* AppendEntriesResp */
     int      success;
-    uint64_t match_index;     /**< On success: follower's last replicated index. */
+    uint64_t match_index;     /**< Follower's last replicated index, or a match hint on rejection. */
 } GV_RaftMsg;
 
 /**
@@ -106,12 +108,20 @@ typedef struct {
     int  (*persist_log)(void *ctx, uint64_t index, uint64_t term,
                         const void *data, size_t len);
     int  (*truncate_log)(void *ctx, uint64_t keep_upto);
+    int  (*persist_vote)(void *ctx, uint64_t current_term, int voted_for); /**< Durable persist; non-zero blocks the vote (may be NULL). */
+    int  (*sync_log)(void *ctx); /**< Flush buffered persist_log writes once per batch; non-zero rolls it back (may be NULL). */
+    int  (*install_snapshot)(void *ctx, uint64_t index, uint64_t term,
+                             const void *data, size_t len); /**< Restore and persist a leader snapshot; non-zero rejects it (may be NULL). */
+    void (*persist_commit)(void *ctx, uint64_t commit_index); /**< Lazily record the commit index (may be NULL). */
 } GV_RaftCallbacks;
 
 typedef struct {
     uint32_t election_timeout_min_ms; /**< Lower bound of the randomised election timeout. */
     uint32_t election_timeout_max_ms; /**< Upper bound (exclusive). */
     uint32_t heartbeat_ms;            /**< Leader heartbeat interval. */
+    uint32_t max_append_entries;      /**< Max entries per AppendEntries (0 = default). */
+    uint32_t max_append_bytes;        /**< Max payload bytes per AppendEntries (0 = default). */
+    uint32_t max_inflight_msgs;       /**< Pipelined AppendEntries per follower (0 = default 8). */
 } GV_RaftConfig;
 
 typedef struct GV_Raft GV_Raft;
@@ -153,18 +163,45 @@ int raft_restore(GV_Raft *r, uint64_t current_term, int voted_for,
                  uint64_t commit_index, const GV_RaftEntry *entries,
                  size_t n_entries);
 
+/**
+ * @brief Restore a durable snapshot into a freshly-created node, before raft_restore().
+ * @return 0 on success, -1 on error.
+ */
+int raft_restore_snapshot(GV_Raft *r, uint64_t index, uint64_t term,
+                          const void *data, size_t len);
+
 /** @brief Advance the internal clock by @p ms; may trigger elections/heartbeats. */
 void raft_tick(GV_Raft *r, uint32_t ms);
+
+/**
+ * @brief Start an election immediately.
+ * @return 0 if now leader, 1 if votes are pending, -1 on error.
+ */
+int raft_campaign(GV_Raft *r);
 
 /** @brief Process an incoming message from node @p from. */
 void raft_step(GV_Raft *r, int from, const GV_RaftMsg *msg);
 
 /**
- * @brief Leader-only: append a client command to the log for replication.
+ * @brief Leader-only: append a non-empty client command to the log for replication.
  * @param index_out Output: the assigned 1-based log index (may be NULL).
  * @return 0 if accepted (this node is leader), -1 otherwise.
  */
 int raft_submit(GV_Raft *r, const void *data, size_t len, uint64_t *index_out);
+
+/**
+ * @brief Leader-only: append @p n commands with a single durable sync.
+ * @param first_index_out Output: index of the first appended command (may be NULL).
+ * @return 0 if every command was accepted, -1 otherwise.
+ */
+int raft_submit_batch(GV_Raft *r, const GV_RaftEntry *cmds, size_t n,
+                      uint64_t *first_index_out);
+
+/**
+ * @brief Drop log entries up to the applied @p index behind a durably persisted snapshot.
+ * @return 0 on success, -1 on error.
+ */
+int raft_compact(GV_Raft *r, uint64_t index, const void *data, size_t len);
 
 GV_RaftRole raft_role(const GV_Raft *r);
 uint64_t    raft_current_term(const GV_Raft *r);
@@ -172,8 +209,10 @@ int         raft_leader_id(const GV_Raft *r);        /**< Believed leader, or -1
 uint64_t    raft_commit_index(const GV_Raft *r);
 uint64_t    raft_last_log_index(const GV_Raft *r);
 int         raft_voted_for(const GV_Raft *r);
+uint64_t    raft_applied_index(const GV_Raft *r);    /**< Highest index handed to the state machine. */
+uint64_t    raft_snapshot_index(const GV_Raft *r);   /**< Index of the latest snapshot (0 = none). */
 
-/** @brief Read the term of the log entry at 1-based @p index (0 if out of range). */
+/** @brief Read the term of the log entry at 1-based @p index (0 if out of range or compacted). */
 uint64_t    raft_log_term_at(const GV_Raft *r, uint64_t index);
 
 /** @brief Destroy the node and free its log. Safe with NULL. */
