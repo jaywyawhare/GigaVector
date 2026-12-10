@@ -9,7 +9,7 @@
  * that show up as "a result appeared twice" or "we returned 11 for k=10",
  * and they are provable.
   *
- * CBMC-SOURCES: src/search/mmr.c src/search/distance.c src/core/scope.c src/core/arena.c src/core/memory.c
+ * CBMC-SOURCES: src/search/mmr.c src/search/distance.c src/core/scope.c src/core/arena.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 4
  * CBMC-SKIP: intractable for the same structural reason as harness_distance.c.
  *   Its earlier FAILED verdict was a missing source -- mmr_rerank calls

@@ -9,7 +9,7 @@
  * SpMV reads out of bounds -- and that is a single bug affecting PageRank,
  * HITS, FastRP, k-hop reachability and spreading activation at once.
   *
- * CBMC-SOURCES: src/features/graph_csr.c src/core/memory.c
+ * CBMC-SOURCES: src/features/graph_csr.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 5
 */
 #include <assert.h>

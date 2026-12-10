@@ -8,7 +8,7 @@
  * pins that behaviour down: indices stay valid, tombstones do not renumber, and
  * out-of-range access is rejected rather than read.
   *
- * CBMC-SOURCES: src/storage/soa_storage.c src/core/memory.c
+ * CBMC-SOURCES: src/storage/soa_storage.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 5
 */
 #include <assert.h>

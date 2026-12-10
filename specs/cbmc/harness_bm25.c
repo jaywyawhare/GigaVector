@@ -7,7 +7,7 @@
  * term never scores below one that does not. A NaN or negative score silently
  * corrupts every ranking comparison downstream, and that is checkable.
   *
- * CBMC-SOURCES: src/multimodal/bm25.c src/multimodal/tokenizer.c src/core/memory.c
+ * CBMC-SOURCES: src/multimodal/bm25.c src/multimodal/tokenizer.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 5
 */
 #include <assert.h>

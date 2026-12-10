@@ -9,7 +9,7 @@
  * Also pins the axis-cycling and index-range invariants that
  * exact_knn_search_kdtree relies on.
   *
- * CBMC-SOURCES: src/index/kdtree.c src/storage/soa_storage.c src/search/distance.c src/core/memory.c
+ * CBMC-SOURCES: src/index/kdtree.c src/storage/soa_storage.c src/search/distance.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 5
 */
 #include <assert.h>

@@ -9,7 +9,7 @@
  *   cbmc --bounds-check --pointer-check --conversion-check \
  *        --unwind 16 -I include specs/cbmc/harness_wal_record.c src/storage/wal.c ...
   *
- * CBMC-SOURCES: src/storage/wal.c src/core/memory.c
+ * CBMC-SOURCES: src/storage/wal.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 10
 */
 #include <stddef.h>

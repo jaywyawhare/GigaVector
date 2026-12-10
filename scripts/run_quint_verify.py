@@ -60,6 +60,7 @@ CHECKS = [
     ("specs/quint/vlog_gc.qnt",         "vlog_gc",         "safety", 5),
     ("specs/quint/wal_recovery.qnt",    "wal_recovery",    "safety", 6),
     ("specs/quint/cache.qnt",           "cache",           "safety", 5),
+    ("specs/quint/cache.qnt",           "cache_invalidating", "safetyInvalidating", 5),
     ("specs/quint/consistency.qnt",     "consistency",     "safety", 4),
     ("specs/quint/mvcc.qnt",            "mvcc",            "safety", 4),
     ("specs/quint/raft.qnt",            "raft3",           "safety", 6),
@@ -76,12 +77,9 @@ CHECKS = [
     # run is a cheap smoke check kept small.
     ("specs/quint/quiesce_resize.qnt",  "quiesce_resize",  "safety", 6),
     ("specs/quint/stream_lifecycle.qnt","stream_lifecycle","safety", 6),
+    ("specs/quint/ttl.qnt",             "ttl",             "safety", 6),
 ]
 
-# `ttl` remains absent: its `safety` is still FALSE by design
-# (ttl_cleanup_expired acts on a snapshot taken before it released the mutex).
-# `quota` was in the same position and is now re-enabled above, because
-# gv_quota_reserve_insert fixed it.
 
 
 def run_one(quint: str, spec: str, module: str, inv: str, steps: int, timeout: int):
@@ -105,8 +103,13 @@ def run_one(quint: str, spec: str, module: str, inv: str, steps: int, timeout: i
                             f"explicit stutter step if termination is intended")
     if "[violation]" in out or "Found an issue" in out:
         return "VIOLATED", f"counterexample at max-steps={steps}"
-    err = next((l for l in out.splitlines() if l.startswith("error:")), "")
-    return "ERROR", (err[:150] or "no verdict emitted")
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if any("UnsupportedClassVersionError" in ln for ln in lines):
+        return "ERROR", "Apalache needs a newer JDK than the one on PATH (use Java 21+)"
+    err = (next((ln for ln in lines if ln.startswith("error:")), "")
+           or next((ln for ln in lines if "Exception" in ln or "Error" in ln), "")
+           or (lines[-1] if lines else f"no output, exit code {p.returncode}"))
+    return "ERROR", err[:200]
 
 
 def main() -> int:

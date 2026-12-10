@@ -9,7 +9,7 @@
  * remove actually removes, and a missing key returns NULL rather than reading
  * off the end of the list.
   *
- * CBMC-SOURCES: src/schema/metadata.c src/core/memory.c
+ * CBMC-SOURCES: src/schema/metadata.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 6
 */
 #include <assert.h>

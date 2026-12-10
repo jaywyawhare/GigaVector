@@ -10,7 +10,7 @@
  *   cbmc --bounds-check --pointer-check --conversion-check --unwind 8 \
  *        -I include specs/cbmc/harness_id_bitmap.c src/core/id_bitmap.c ...
   *
- * CBMC-SOURCES: src/core/id_bitmap.c src/core/memory.c
+ * CBMC-SOURCES: src/core/id_bitmap.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 6
 */
 #include <assert.h>

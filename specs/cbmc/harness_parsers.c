@@ -11,7 +11,7 @@
  * seeds include deep_expr_512 / deep_pattern_parens. Keep --unwind above the
  * parser's own depth limit when running this for real.
   *
- * CBMC-SOURCES: src/features/json.c src/core/memory.c
+ * CBMC-SOURCES: src/features/json.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 8
 */
 #include <assert.h>
@@ -59,9 +59,9 @@ int main(void) {
      * terminator and never double-frees on the error path. */
     GV_JsonError err;
     memset(&err, 0, sizeof(err));
-    GV_JsonValue *v = json_parse(text, &err);
+    GV_JsonValue *v = gv_json_parse(text, &err);
     if (v) {
-        json_free(v);
+        gv_json_free(v);
     }
     return 0;
 }

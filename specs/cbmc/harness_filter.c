@@ -7,7 +7,7 @@
  * evaluation is TOTAL -- it returns a definite yes/no for every parsed filter
  * rather than reading past the metadata list.
   *
- * CBMC-SOURCES: src/search/filter.c src/search/filter_ops.c src/core/memory.c
+ * CBMC-SOURCES: src/search/filter.c src/search/filter_ops.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 8
 */
 #include <assert.h>

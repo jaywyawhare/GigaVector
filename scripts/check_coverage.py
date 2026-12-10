@@ -101,6 +101,13 @@ def main() -> int:
                     duplicates.append(f)
                 claimed[f] = (tier, ref)
 
+    for harness in sorted(CBMC_DIR.glob("harness_*.c")):
+        if "core/memory.c" in harness_sources(harness):
+            bad_refs.append(
+                f"{harness.name} lists src/core/memory.c in CBMC-SOURCES -- list "
+                f"specs/cbmc/cbmc_alloc_stub.c instead (the real allocator leaves "
+                f"gv_tcalloc unmodelled and makes the proof meaningless)")
+
     unclassified = sorted(actual - claimed.keys())
     stale = sorted(claimed.keys() - actual)
 

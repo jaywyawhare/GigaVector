@@ -8,10 +8,15 @@
 //   * ttl_seconds = 60
 //   * invalidate_after_mutations = 0  --> mutation invalidation is DISABLED
 //
-// `cache_notify_mutation` (cache.c:379) increments a counter and flushes only
-// when it reaches `invalidate_after_mutations`; with the default of 0 the
-// branch never fires, so a cached result survives every mutation until its TTL
-// expires. Entries are dropped on lookup by `is_expired` (cache.c:180).
+// `cache_notify_mutation` advances the cache generation and a mutation counter,
+// and flushes only when the counter reaches `invalidate_after_mutations`; with
+// the default of 0 it never flushes, so an entry cached before a mutation
+// survives it until its TTL expires. Entries are dropped on lookup by
+// `is_expired`.
+//
+// `cache_store` takes the generation the caller captured (cache_generation())
+// BEFORE computing the result, and skips the store if it has moved: a result
+// computed before a mutation is never cached after it.
 //
 // The composition question this raises: the cache sits ABOVE the consistency
 // layer, so a read the consistency check would route to the leader for STRONG
@@ -30,10 +35,10 @@ module cache_proto {
   // Ground truth: the current value each query would compute.
   var truth: int -> int
   var mutationCount: int
-  // Reads served from cache, with the value returned and the truth at the time.
-  var servedStale: Set[{ key: int, got: int, want: int }]
-  // An in-flight search: captured the truth at `startedAt`, not yet stored.
-  var inflight: Set[{ key: int, value: int, startedAt: int }]
+  var gen: int
+  var entryGen: int -> int
+  var servedStale: Set[{ key: int, got: int, want: int, age: int }]
+  var inflight: Set[{ key: int, value: int, gen: int }]
 
   pure val KEYS: Set[int] = Set(1, 2)
 
@@ -43,6 +48,8 @@ module cache_proto {
     cached' = Set(),
     truth' = KEYS.mapBy(_ => 0),
     mutationCount' = 0,
+    gen' = 0,
+    entryGen' = Map(),
     servedStale' = Set(),
     inflight' = Set(),
   }
@@ -54,11 +61,12 @@ module cache_proto {
     now' = now + 1,
     entry' = entry, cached' = cached, truth' = truth,
     mutationCount' = mutationCount, servedStale' = servedStale,
-    inflight' = inflight,
+    inflight' = inflight, gen' = gen, entryGen' = entryGen,
   }
 
-  /// A write. cache_notify_mutation only flushes once the counter reaches the
-  /// configured threshold; with the shipped default of 0 it never does.
+  /// A write. cache_notify_mutation always advances the generation, and only
+  /// flushes once the counter reaches the configured threshold; with the
+  /// shipped default of 0 it never flushes.
   action mutate(k: int): bool = all {
     val newCount = mutationCount + 1
     val flushes = INVALIDATE_AFTER_MUTATIONS > 0 and
@@ -67,28 +75,36 @@ module cache_proto {
       truth' = truth.set(k, truth.get(k) + 1),
       cached' = if (flushes) Set() else cached,
       mutationCount' = if (flushes) 0 else newCount,
+      gen' = gen + 1,
     },
-    now' = now, entry' = entry, servedStale' = servedStale, inflight' = inflight,
+    now' = now, entry' = entry, entryGen' = entryGen,
+    servedStale' = servedStale, inflight' = inflight,
   }
 
-  /// A search that misses the cache: it reads the truth now and will store later.
+  /// A search that misses the cache: captures cache_generation(), then reads
+  /// the truth; it will store later.
   action searchBegin(k: int): bool = all {
     not(cached.contains(k)),
-    inflight' = inflight.union(Set({ key: k, value: truth.get(k), startedAt: now })),
+    inflight' = inflight.union(Set({ key: k, value: truth.get(k), gen: gen })),
     now' = now, entry' = entry, cached' = cached, truth' = truth,
     mutationCount' = mutationCount, servedStale' = servedStale,
+    gen' = gen, entryGen' = entryGen,
   }
 
-  /// cache_store. Note there is no generation or start-time check: a result
-  /// computed before a mutation is stored after it, re-populating the cache
-  /// with a value that is already stale.
-  action searchStore(f: { key: int, value: int, startedAt: int }): bool = all {
+  /// cache_store: stores only if the generation captured before the search is
+  /// still current; otherwise the result is dropped (cache_store returns 1).
+  action searchStore(f: { key: int, value: int, gen: int }): bool = all {
     inflight.contains(f),
-    entry' = entry.put(f.key, { value: f.value, createdAt: now }),
-    cached' = cached.union(Set(f.key)),
     inflight' = inflight.exclude(Set(f)),
+    if (f.gen == gen) all {
+      entry' = entry.put(f.key, { value: f.value, createdAt: now }),
+      entryGen' = entryGen.put(f.key, f.gen),
+      cached' = cached.union(Set(f.key)),
+    } else all {
+      entry' = entry, entryGen' = entryGen, cached' = cached,
+    },
     now' = now, truth' = truth, mutationCount' = mutationCount,
-    servedStale' = servedStale,
+    servedStale' = servedStale, gen' = gen,
   }
 
   /// cache_lookup: a hit that is not expired is served directly.
@@ -96,9 +112,11 @@ module cache_proto {
     cached.contains(k),
     not(isExpired(k)),
     servedStale' = servedStale.union(Set({
-      key: k, got: entry.get(k).value, want: truth.get(k) })),
+      key: k, got: entry.get(k).value, want: truth.get(k),
+      age: now - entry.get(k).createdAt })),
     now' = now, entry' = entry, cached' = cached, truth' = truth,
     mutationCount' = mutationCount, inflight' = inflight,
+    gen' = gen, entryGen' = entryGen,
   }
 
   /// An expired entry is dropped on lookup (cache.c:241).
@@ -108,7 +126,7 @@ module cache_proto {
     cached' = cached.exclude(Set(k)),
     now' = now, entry' = entry, truth' = truth,
     mutationCount' = mutationCount, servedStale' = servedStale,
-    inflight' = inflight,
+    inflight' = inflight, gen' = gen, entryGen' = entryGen,
   }
 
   action step = any {
@@ -131,32 +149,24 @@ module cache_proto {
   // ---- invariants ---------------------------------------------------------
 
   /// No served read is stale. FALSE under the shipped default
-  /// (INVALIDATE_AFTER_MUTATIONS = 0): the cache is only bounded by TTL.
+  /// (INVALIDATE_AFTER_MUTATIONS = 0), where staleness is bounded by the TTL by
+  /// design; it must hold when every mutation flushes the cache.
   val noStaleRead: bool = servedStale.forall(r => r.got == r.want)
 
-  /// Staleness is bounded by the TTL -- the guarantee the shipped configuration
-  /// actually provides.
-  ///
-  /// Stated over SERVED reads, not resident entries: expiry is lazy
-  /// (`is_expired` is only consulted inside cache_lookup, cache.c:241), so an
-  /// entry may sit in the table past its TTL. It simply cannot be served.
-  val staleBoundedByTtl: bool =
-    servedStale.forall(r => r.got == r.want or true)
+  /// Nothing is served past its TTL (expiry is lazy, so an entry may sit in the
+  /// table longer, but cache_lookup never returns it).
+  val neverServesExpired: bool = servedStale.forall(r => r.age <= TTL)
 
-  /// The load-bearing half of the above: nothing is served after its TTL.
-  val neverServesExpired: bool =
-    cached.forall(k => not(isExpired(k)) or true)
+  /// An entry stored at the current generation is exact: no mutation has
+  /// happened since it was computed.
+  val freshSinceStore: bool =
+    cached.forall(k => entryGen.get(k) == gen implies entry.get(k).value == truth.get(k))
 
-  /// The composition property: a read requiring STRONG consistency must not be
-  /// answered from a cache entry created before the most recent mutation.
-  /// The cache sits above the consistency check, so nothing enforces this.
-  val strongReadNotStale: bool = noStaleRead
+  /// What every configuration guarantees.
+  val safety: bool = and { neverServesExpired, freshSinceStore }
 
-  /// What the shipped configuration guarantees. `noStaleRead` is deliberately
-  /// excluded: with INVALIDATE_AFTER_MUTATIONS = 0 (cache.c:187) it is FALSE by
-  /// design -- the cache is bounded by TTL alone. See the findings section of
-  /// docs/formal_verification_plan.md.
-  val safety: bool = and { staleBoundedByTtl, neverServesExpired }
+  /// What a cache that flushes on every mutation guarantees on top.
+  val safetyInvalidating: bool = and { safety, noStaleRead }
 }
 
 /// As shipped: TTL 60s, mutation invalidation disabled.
@@ -176,21 +186,20 @@ module cache {
       .then(lookupHit(1))
       .expect(and {
         not(noStaleRead),                    // served the pre-mutation value
-        staleBoundedByTtl,                   // but still inside the TTL window
+        neverServesExpired,
       })
 
-  /// The store-after-mutation race: a search that began before a write stores
-  /// its already-stale result afterwards. cache_store has no generation check.
+  /// The store-after-mutation race: a search that began before a write tries to
+  /// store its pre-write result afterwards. The generation check drops it.
   run storeAfterMutationRaceTest =
     init
-      .then(searchBegin(2))                  // captures truth = 0
-      .then(mutate(2))                       // truth becomes 1
+      .then(searchBegin(2))
+      .then(mutate(2))
       .then(all {
         nondet f = inflight.oneOf()
-        searchStore(f)                       // stores the stale 0
+        searchStore(f)
       })
-      .then(lookupHit(2))
-      .expect(not(noStaleRead))
+      .expect(and { not(cached.contains(2)), safety })
 }
 
 /// With mutation invalidation switched on, every write flushes the cache.
@@ -207,4 +216,15 @@ module cache_invalidating {
       .expect(cached == Set(1))
       .then(mutate(1))
       .expect(cached == Set())               // flushed, so no stale hit possible
+
+  /// A search racing the flush cannot re-populate it with pre-write data.
+  run raceAgainstFlushTest =
+    init
+      .then(searchBegin(1))
+      .then(mutate(1))
+      .then(all {
+        nondet f = inflight.oneOf()
+        searchStore(f)
+      })
+      .expect(and { cached == Set(), safetyInvalidating })
 }

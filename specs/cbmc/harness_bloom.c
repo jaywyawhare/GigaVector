@@ -8,7 +8,7 @@
  *   cbmc --bounds-check --pointer-check --unwind 8 -I include \
  *        specs/cbmc/harness_bloom.c src/core/bloom.c ...
   *
- * CBMC-SOURCES: src/core/bloom.c src/core/memory.c
+ * CBMC-SOURCES: src/core/bloom.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 8
  * CBMC-SKIP: intractable for a structural reason, not a scope one -- it still
  *   times out at 1 item of 1 byte. bloom_optimal_bits/bloom_optimal_hashes

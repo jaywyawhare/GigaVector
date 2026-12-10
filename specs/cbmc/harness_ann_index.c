@@ -17,7 +17,7 @@
  * handed to the caller -- which then indexes storage. These hold for every
  * index type, so one harness parameterised over the family is the right shape.
   *
- * CBMC-SOURCES: src/index/hnsw.c src/storage/soa_storage.c src/search/distance.c src/core/memory.c
+ * CBMC-SOURCES: src/index/hnsw.c src/storage/soa_storage.c src/search/distance.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 8
  * CBMC-DROP-FLAGS: --conversion-check
  *

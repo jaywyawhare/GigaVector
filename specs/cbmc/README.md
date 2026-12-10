@@ -8,17 +8,37 @@ undefined behaviour for any input up to bound N".
 
 ## Running
 
-CBMC is not required to build the tree. `make cbmc` skips cleanly when it is
-absent, and `make cbmc-smoke` compiles every harness with the host compiler and
-runs it concretely -- a cheap gate that keeps the harnesses from bit-rotting.
+CBMC is not required to build the tree. Every `cbmc` target skips cleanly when
+it is absent, and `make cbmc-smoke` compiles every harness with the host
+compiler and runs it concretely -- a cheap check that keeps the harnesses from
+bit-rotting.
 
 ```sh
-# full proof (install cbmc first: https://github.com/diffblue/cbmc)
-make cbmc
+# record: run every harness, write outcomes + CBMC version to results.json
+# (install the pinned CBMC 6.11.0 and z3 5.1.0 first, as CI does)
+make cbmc                 # CBMC_JOBS=4 runs harnesses in parallel
+make cbmc CBMC_ONLY=crypto   # re-record just the matching harnesses
+
+# gate: re-check only the harnesses results.json records as PROVED (~5 min;
+# also the manual "Formal (deep)" workflow)
+make cbmc-gate
 
 # compile + concrete run, no cbmc needed
 make cbmc-smoke
 ```
+
+Each harness runs under a time bound (`CBMC_TIMEOUT`, default 300 s) and an
+address-space bound (`CBMC_MEMORY_MB`, default 4096); hitting either records it
+as INTRACTABLE instead of taking the whole run down.
+
+The gate fails when a recorded proof no longer holds, when a harness has no
+recorded outcome, or when `results.json` was recorded with a different CBMC
+than the one running. After changing a harness, the code it covers, or the
+pinned CBMC, rerun `make cbmc` and commit `results.json`.
+
+List `specs/cbmc/cbmc_alloc_stub.c` in `CBMC-SOURCES`, never
+`src/core/memory.c`: the real allocator dispatches into `gv_tcalloc`, which
+CBMC either cannot see (unconstrained pointers) or has to model in full.
 
 ## Harnesses
 

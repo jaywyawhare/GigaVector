@@ -46,7 +46,7 @@ is the first lever to reach for.
 | `--smt2` (Z3 5.0.0, installed via `pip install z3-solver`) | CBMC crashes with an internal invariant violation and dumps core. This is a CBMC/Z3 integration defect, not something the harness can work around. |
 | `--cprover-smt2` (CBMC's built-in SMT2 backend) | Reaches `0 of 624 failed` on `bloom` but then reports `VERIFICATION ERROR` rather than `SUCCESSFUL`. The backend is incomplete, so the result cannot be counted as a proof. |
 | `--slice-formula`, `--full-slice` | No measurable effect on the float-heavy harnesses. |
-| Allocator stubbing (`cbmc_alloc_stub.c`) | Linking `src/core/memory.c` drags the whole memory-accounting subsystem (pools, tracking tables, locks) into every model, and CBMC was visibly spending its budget inside `gv_memory_untrack_locked`. Replacing it with thin `malloc`/`free` stubs removes all of that - but `bloom`, `soa` and `id_bitmap` still time out, so the bookkeeping was not the dominant cost. The stub is kept because it is principled and reduces model size for free. |
+| Allocator stubbing (`cbmc_alloc_stub.c`) | Linking `src/core/memory.c` drags the allocator into every model; since `gv_tcalloc` became the default it also leaves `gv_tc_*` without bodies, so every allocation is an unconstrained pointer (this crashed CBMC 6.11.0 on `ann_index` and turned the recorded `crypto`/`exact_search` proofs into timeouts). Every harness now links the stub, which keeps the real allocation contract (NULL on size 0 and on overflow, realloc-to-0 frees). `bloom`, `soa` and `id_bitmap` still time out with it, so the allocator was not their dominant cost. |
 
 ## The dominant cost: exact IEEE-754 arithmetic
 

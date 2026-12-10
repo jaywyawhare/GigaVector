@@ -11,7 +11,7 @@
  * indices, respect the k bound, and every returned distance really is among the
  * k smallest over the whole candidate set.
   *
- * CBMC-SOURCES: src/index/exact_search.c src/search/distance.c src/schema/vector.c src/schema/metadata.c src/core/memory.c
+ * CBMC-SOURCES: src/index/exact_search.c src/search/distance.c src/schema/vector.c src/schema/metadata.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 10
 */
 #include <assert.h>

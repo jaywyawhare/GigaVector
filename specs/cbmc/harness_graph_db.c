@@ -14,7 +14,7 @@
  *     uninitialised value. Every centrality and recommendation score is built on
  *     these, so a wrong sentinel propagates everywhere.
   *
- * CBMC-SOURCES: src/features/graph_db.c src/features/graph_path.c src/features/graph_algos_util.c src/core/memory.c
+ * CBMC-SOURCES: src/features/graph_db.c src/features/graph_path.c src/features/graph_algos_util.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 12
 */
 #include <assert.h>

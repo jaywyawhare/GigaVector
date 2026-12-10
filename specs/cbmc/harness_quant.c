@@ -8,7 +8,7 @@
  * within the trained range, the round-trip error is bounded by the step size,
  * and byte-size accounting matches what the encoder actually writes.
   *
- * CBMC-SOURCES: src/storage/scalar_quant.c src/core/memory.c
+ * CBMC-SOURCES: src/storage/scalar_quant.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 10
 */
 #include <assert.h>

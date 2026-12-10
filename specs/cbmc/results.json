@@ -1,4 +1,5 @@
 {
+  "_cbmc_version": "6.11.0 (cbmc-6.11.0)",
   "harness_ann_index.c": "INTRACTABLE",
   "harness_arena.c": "PROVED",
   "harness_bloom.c": "SKIP",

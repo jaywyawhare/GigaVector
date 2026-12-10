@@ -1,0 +1,49 @@
+name: Formal (deep)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  formal-deep:
+    name: formal deep (Apalache + inductive + CBMC)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Node (Quint CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Java (Apalache backend)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Quint
+        run: npm install -g @informalsystems/quint@0.33.1
+
+      - name: Quint model checking (Apalache)
+        timeout-minutes: 25
+        run: make quint-verify
+
+      - name: Quint inductive invariants (unbounded)
+        timeout-minutes: 15
+        run: make quint-induct
+
+      - name: CBMC proof gate
+        timeout-minutes: 30
+        run: |
+          curl -sSL -o /tmp/z3.zip \
+            https://github.com/Z3Prover/z3/releases/download/z3-5.1.0/z3-5.1.0-x64-glibc-2.39.zip \
+            && unzip -o /tmp/z3.zip -d /tmp/z3 \
+            && sudo cp /tmp/z3/z3-5.1.0-x64-glibc-2.39/bin/z3 /usr/local/bin/
+          curl -sSL -o /tmp/cbmc.deb \
+            https://github.com/diffblue/cbmc/releases/download/cbmc-6.11.0/ubuntu-24.04-cbmc-6.11.0-Linux.deb
+          sudo dpkg -i /tmp/cbmc.deb || sudo apt-get -f install -y
+          make cbmc-gate CBMC_TIMEOUT=300

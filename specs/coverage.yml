@@ -189,7 +189,6 @@ tiers:
     - ref: "harness_ann_index.c"
       why: "harness exists but does not discharge (INTRACTABLE) -- ANN structure (not recall): k respected, every returned id addresses a real vector, no duplicates, ordered, distances finite"
       files:
-        - core/memory.c
         - index/hnsw.c
         - search/distance.c
         - storage/soa_storage.c
@@ -243,6 +242,9 @@ tiers:
       files:
         - admin/raft_log.c
         - admin/shard_rpc.c
+        - core/datetime.c
+        - core/io_batch.c
+        - core/memory.c
         - core/prop_value.c
         - core/tcalloc.c
         - features/cypher_vector.c
@@ -257,6 +259,14 @@ tiers:
         - multimodal/payload_inverted.c
         - search/cross_encoder_rerank.c
         - search/sparse_dense_fusion.c
+        - api/admin_jobs.c
+        - api/api_policy.c
+        - core/numfmt.c
+        - multimodal/provider_http.c
+        - search/fusion.c
+        - storage/db_index_ops.c
+        - storage/db_memory.c
+        - storage/repl_log.c
     - ref: "tests + harness_ann_index.c"
       why: "shares its contract with the representative verified in harness_ann_index.c, but is NOT itself symbolically executed -- covered by unit/differential tests only"
       files:

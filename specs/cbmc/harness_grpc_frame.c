@@ -8,7 +8,7 @@
  * libFuzzer already drives it (tests/fuzz/fuzz_grpc_frame.c,
  * fuzz_grpc_decode.c) over a corpus; this bounds the claim over every input.
   *
- * CBMC-SOURCES: src/api/grpc.c src/core/scope.c src/core/arena.c src/core/memory.c
+ * CBMC-SOURCES: src/api/grpc.c src/core/scope.c src/core/arena.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 10
  * CBMC-FLAGS: --smt2 --fpa
  * CBMC-SOLVER: z3

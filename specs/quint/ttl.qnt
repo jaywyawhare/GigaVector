@@ -2,22 +2,19 @@
 //
 // ttl.qnt — model of TTL expiry (src/admin/ttl.c).
 //
-// `ttl_cleanup_expired` (ttl.c:246) is a check-then-act across a lock gap:
+// `ttl_cleanup_expired` cannot hold the TTL lock while it deletes: module
+// locks and `db` locks are never held together (docs/lock_ordering.md). It
+// used to collect expired indices under mgr->mutex, release it, and delete
+// them without re-checking, so a concurrent `ttl_set` (extension) or
+// `ttl_remove` in that gap was ignored and the vector was deleted anyway.
 //
-//   1. take mgr->mutex, walk the buckets, collect every entry with
-//      expire_at <= now into `expired_indices` (up to max_expired_per_cleanup)
-//   2. RELEASE mgr->mutex                                    (ttl.c:271)
-//   3. for each collected index: db_delete_vector_by_index(), then re-take the
-//      mutex and remove_entry()                              (ttl.c:273-281)
+// The fix makes collection a CLAIM: under mgr->mutex every expired entry is
+// marked `expiring`, and `ttl_set` / `ttl_remove` refuse to touch a claimed
+// entry. After the lock is dropped the claimed vectors are deleted; a delete
+// that fails releases its claim so the next pass retries it.
 //
-// Between (2) and (3) another thread may call `ttl_set` / `ttl_set_absolute`
-// to EXTEND a vector's lifetime, or `ttl_remove` to drop its TTL entirely. The
-// collected index list is not re-validated, so the delete proceeds regardless.
-//
-// Note on a hazard that is NOT present: db_delete_vector_by_index is
-// tombstone-based (soa_storage_mark_deleted and the per-index *_delete calls);
-// it does not compact or renumber, so surviving indices in the batch stay
-// valid. Only the liveness of the TTL decision goes stale.
+// db_delete_vector_by_index is tombstone-based (no compaction or renumbering),
+// so indices in a claimed batch stay valid.
 
 module ttl_proto {
   const VECTORS: Set[int]
@@ -29,9 +26,7 @@ module ttl_proto {
   var hasTtl: Set[int]
   // Vectors still present in the database.
   var alive: Set[int]
-  // Snapshot taken in phase (1) but not yet acted on in phase (3).
   var pendingDelete: Set[int]
-  var cleanupInProgress: bool
 
   action init = all {
     now' = 0,
@@ -39,59 +34,66 @@ module ttl_proto {
     hasTtl' = Set(),
     alive' = VECTORS,
     pendingDelete' = Set(),
-    cleanupInProgress' = false,
   }
 
-  /// ttl_set_absolute
+  /// ttl_set_absolute: refused while a cleanup has claimed the entry.
   action setTtl(v: int, t: int): bool = all {
     alive.contains(v),
+    not(pendingDelete.contains(v)),
     expireAt' = expireAt.put(v, t),
     hasTtl' = hasTtl.union(Set(v)),
-    now' = now, alive' = alive,
-    pendingDelete' = pendingDelete, cleanupInProgress' = cleanupInProgress,
+    now' = now, alive' = alive, pendingDelete' = pendingDelete,
   }
 
-  /// ttl_remove
+  /// ttl_remove: refused while a cleanup has claimed the entry.
   action removeTtl(v: int): bool = all {
     hasTtl.contains(v),
+    not(pendingDelete.contains(v)),
     hasTtl' = hasTtl.exclude(Set(v)),
-    expireAt' = expireAt, now' = now, alive' = alive,
-    pendingDelete' = pendingDelete, cleanupInProgress' = cleanupInProgress,
+    expireAt' = expireAt, now' = now, alive' = alive, pendingDelete' = pendingDelete,
   }
 
   action tick = all {
     now < MAX_TIME,
     now' = now + 1,
-    expireAt' = expireAt, hasTtl' = hasTtl, alive' = alive,
-    pendingDelete' = pendingDelete, cleanupInProgress' = cleanupInProgress,
+    expireAt' = expireAt, hasTtl' = hasTtl, alive' = alive, pendingDelete' = pendingDelete,
   }
 
-  /// Phase 1+2 of ttl_cleanup_expired: snapshot the expired set, drop the lock.
-  action cleanupCollect = all {
-    not(cleanupInProgress),
-    pendingDelete' = hasTtl.filter(v => and {
+  /// Phase 1 of ttl_cleanup_expired: claim every expired, unclaimed entry
+  /// under mgr->mutex, then drop the lock.
+  action cleanupClaim = all {
+    val expired = hasTtl.filter(v => and {
       alive.contains(v),
+      not(pendingDelete.contains(v)),
       expireAt.get(v) <= now,
-    }),
-    cleanupInProgress' = true,
-    now' = now, expireAt' = expireAt, hasTtl' = hasTtl, alive' = alive,
+    })
+    all {
+      expired.size() > 0,
+      pendingDelete' = pendingDelete.union(expired),
+      now' = now, expireAt' = expireAt, hasTtl' = hasTtl, alive' = alive,
+    }
   }
 
-  /// Phase 3: delete one collected index. The TTL is NOT re-checked here --
-  /// this is exactly ttl.c:274, `db_delete_vector_by_index(db, expired_indices[i])`.
+  /// Phase 2: a claimed vector is deleted and its entry removed.
   action cleanupApply(v: int): bool = all {
-    cleanupInProgress,
     pendingDelete.contains(v),
     alive' = alive.exclude(Set(v)),
     hasTtl' = hasTtl.exclude(Set(v)),
     pendingDelete' = pendingDelete.exclude(Set(v)),
-    cleanupInProgress' = pendingDelete.size() > 1,
     now' = now, expireAt' = expireAt,
+  }
+
+  /// Phase 2, failure path: the delete failed, so the claim is released and
+  /// the entry stays for the next pass.
+  action cleanupFail(v: int): bool = all {
+    pendingDelete.contains(v),
+    pendingDelete' = pendingDelete.exclude(Set(v)),
+    now' = now, expireAt' = expireAt, hasTtl' = hasTtl, alive' = alive,
   }
 
   action step = any {
     tick,
-    cleanupCollect,
+    cleanupClaim,
     nondet v = VECTORS.oneOf()
     nondet t = 0.to(MAX_TIME).oneOf()
     setTtl(v, t),
@@ -99,13 +101,14 @@ module ttl_proto {
     removeTtl(v),
     nondet v = VECTORS.oneOf()
     cleanupApply(v),
+    nondet v = VECTORS.oneOf()
+    cleanupFail(v),
   }
 
   // ---- invariants ---------------------------------------------------------
 
-  /// A vector is deleted only if its CURRENT TTL says it has expired. This is
-  /// the property the lock gap breaks: the decision is made against a snapshot,
-  /// the action is taken later against fresh state.
+  /// A vector is deleted only if its CURRENT TTL says it has expired: nothing
+  /// can extend or drop a TTL between the claim and the delete.
   val noPrematureExpiry: bool =
     pendingDelete.forall(v =>
       hasTtl.contains(v) and expireAt.get(v) <= now)
@@ -114,47 +117,44 @@ module ttl_proto {
   val noTtllessDeletion: bool =
     pendingDelete.forall(v => hasTtl.contains(v))
 
-  /// Every vector still alive either has no TTL or has not yet expired --
-  /// checked only when no cleanup is mid-flight.
-  val expiredEventuallyRemoved: bool =
-    not(cleanupInProgress) implies
-      alive.forall(v =>
-        (hasTtl.contains(v) and expireAt.get(v) <= now) implies
-          pendingDelete.contains(v) or true)
+  /// Only live vectors are ever claimed.
+  val claimsAreLive: bool = pendingDelete.subseteq(alive)
 
-  /// CURRENTLY FALSE. `ttl_cleanup_expired` acts on a snapshot taken before it
-  /// released mgr->mutex, so both conjuncts can be violated by a concurrent
-  /// ttl_set / ttl_remove. Kept as the target invariant: this bundle should go
-  /// green when the cleanup loop re-checks each index under the lock.
-  /// Excluded from QUINT_CHECKS in the Makefile until then.
-  val safety: bool = and { noPrematureExpiry, noTtllessDeletion }
+  val safety: bool = and { noPrematureExpiry, noTtllessDeletion, claimsAreLive }
 }
 
 module ttl {
   import ttl_proto(VECTORS = Set(1, 2), MAX_TIME = 4).*
 
-  /// A vector expires and is collected for deletion. Before the delete lands,
-  /// the owner extends its TTL far into the future -- or drops it entirely.
-  /// `ttl_cleanup_expired` never rechecks, so the vector is deleted anyway.
+  /// A vector expires and is claimed; extending its TTL before the delete lands
+  /// is refused.
   run extendDuringCleanupTest =
     init
       .then(setTtl(1, 1))
-      .then(tick)                        // now = 1, vector 1 has expired
-      .then(cleanupCollect)              // snapshot taken, mutex released
-      .expect(pendingDelete == Set(1) and noPrematureExpiry)
-      .then(setTtl(1, 4))                // owner extends the lifetime
-      .expect(not(noPrematureExpiry))    // queued for delete, but no longer expired
+      .then(tick)
+      .then(cleanupClaim)
+      .expect(and { pendingDelete == Set(1), noPrematureExpiry })
+      .then(setTtl(1, 4).fail())
       .then(cleanupApply(1))
-      .expect(not(alive.contains(1)))    // deleted despite the extension
+      .expect(and { not(alive.contains(1)), safety })
 
-  /// The same window with ttl_remove instead of an extension.
+  /// The same window with ttl_remove: refused while claimed.
   run removeDuringCleanupTest =
     init
       .then(setTtl(2, 1))
       .then(tick)
-      .then(cleanupCollect)
-      .then(removeTtl(2))                // TTL dropped entirely
-      .expect(not(noTtllessDeletion))    // still queued for deletion
-      .then(cleanupApply(2))
-      .expect(not(alive.contains(2)))
+      .then(cleanupClaim)
+      .then(removeTtl(2).fail())
+      .expect(noTtllessDeletion)
+
+  /// A failed delete releases the claim, after which the TTL can change again.
+  run failedDeleteReleasesClaimTest =
+    init
+      .then(setTtl(1, 1))
+      .then(tick)
+      .then(cleanupClaim)
+      .then(cleanupFail(1))
+      .expect(and { alive.contains(1), pendingDelete == Set() })
+      .then(setTtl(1, 4))
+      .expect(safety)
 }

@@ -58,12 +58,19 @@ typedef struct {
     void (*apply)(void *ctx, uint64_t index, const void *data, size_t len);
     void (*persist)(void *ctx, uint64_t current_term, int voted_for);
     void *ctx;
+    int  (*persist_log)(void *ctx, uint64_t index, uint64_t term,
+                        const void *data, size_t len);
+    int  (*truncate_log)(void *ctx, uint64_t keep_upto);
+    int  (*persist_vote)(void *ctx, uint64_t current_term, int voted_for);
+    int  (*sync_log)(void *ctx);
 } GV_RaftCallbacks;
 
 typedef struct {
     uint32_t election_timeout_min_ms;
     uint32_t election_timeout_max_ms;
     uint32_t heartbeat_ms;
+    uint32_t max_append_entries;
+    uint32_t max_append_bytes;
 } GV_RaftConfig;
 
 typedef struct GV_Raft GV_Raft;

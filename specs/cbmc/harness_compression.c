@@ -5,7 +5,7 @@
  * A round-trip that loses or corrupts bytes is silent data loss. `compress_bound`
  * must also be a genuine upper bound, or the caller's output buffer overflows.
   *
- * CBMC-SOURCES: src/storage/compression.c src/core/memory.c
+ * CBMC-SOURCES: src/storage/compression.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 10
 */
 #include <assert.h>
@@ -51,19 +51,19 @@ int main(void) {
     unsigned char in[IN_MAX];
     for (size_t i = 0; i < IN_MAX; i++) in[i] = nondet_uchar();
 
-    size_t bound = compress_bound(comp, len);
+    size_t bound = gv_compress_bound(comp, len);
     ASSUME(bound <= 4 * IN_MAX + 64);          /* keep the solver tractable */
     assert(bound >= len);                      /* a bound must actually bound */
 
     unsigned char *cbuf = (unsigned char *)malloc(bound ? bound : 1);
     if (!cbuf) { compression_destroy(comp); return 0; }
 
-    size_t clen = compress(comp, in, len, cbuf, bound);
+    size_t clen = gv_compress(comp, in, len, cbuf, bound);
     if (clen > 0) {
         assert(clen <= bound);                 /* never writes past the bound */
 
         unsigned char out[IN_MAX];
-        size_t dlen = decompress(comp, cbuf, clen, out, IN_MAX);
+        size_t dlen = gv_decompress(comp, cbuf, clen, out, IN_MAX);
         if (dlen > 0) {
             assert(dlen == len);               /* round-trip preserves length */
             for (size_t i = 0; i < len; i++)
@@ -75,7 +75,7 @@ int main(void) {
     unsigned char garbage[IN_MAX];
     for (size_t i = 0; i < IN_MAX; i++) garbage[i] = nondet_uchar();
     unsigned char sink[IN_MAX];
-    (void)decompress(comp, garbage, len, sink, IN_MAX);
+    (void)gv_decompress(comp, garbage, len, sink, IN_MAX);
 
     free(cbuf);
     compression_destroy(comp);

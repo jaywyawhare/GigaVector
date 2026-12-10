@@ -9,7 +9,7 @@
  * Two properties: encrypt->decrypt is the identity, and decrypting arbitrary
  * bytes is memory-safe (it must reject, not overrun).
   *
- * CBMC-SOURCES: src/security/crypto.c src/core/memory.c
+ * CBMC-SOURCES: src/security/crypto.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 64
 */
 #include <assert.h>

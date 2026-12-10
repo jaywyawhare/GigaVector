@@ -7,7 +7,7 @@
  * it a fully nondeterministic buffer so the bound covers EVERY input, not the
  * ones the fuzzer happened to reach. Same entry point, stronger quantifier.
   *
- * CBMC-SOURCES: src/storage/posting_list.c src/core/memory.c
+ * CBMC-SOURCES: src/storage/posting_list.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 10
 */
 #include <assert.h>

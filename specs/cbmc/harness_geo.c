@@ -8,7 +8,7 @@
  * search silently returns the wrong set. Bounds also matter: a distance larger
  * than half the earth's circumference means the formula wrapped.
   *
- * CBMC-SOURCES: src/features/geo.c src/core/memory.c
+ * CBMC-SOURCES: src/features/geo.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 4
  * CBMC-SKIP: CBMC ships no libm bodies (asin/sin/cos/sqrt) and offers no
  *   stub-override at this invocation level, so every haversine property

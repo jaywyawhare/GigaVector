@@ -7,7 +7,7 @@
  * and inside the declared dimension. Violate any of those and the merge walks
  * off the end of an array.
   *
- * CBMC-SOURCES: src/storage/sparse_vector.c src/core/memory.c
+ * CBMC-SOURCES: src/storage/sparse_vector.c specs/cbmc/cbmc_alloc_stub.c
  * CBMC-UNWIND: 6
 */
 #include <assert.h>
