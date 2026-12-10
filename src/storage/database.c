@@ -1263,7 +1263,12 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
         fclose(in);
         return db_open_without_snapshot(db, filepath, cfg);
     }
-    rewind(in);
+    if (fseek(in, 0, SEEK_SET) != 0) {
+        GV_LOG_ERROR("db_open: fseek('%s') failed (errno=%d)", filepath, errno);
+        fclose(in);
+        db_free_open_failure(db);
+        return NULL;
+    }
 
     uint32_t file_dim = 0;
     uint64_t file_count = 0;
