@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <ctype.h>
 #include <time.h>
 #include "core/datetime.h"
@@ -209,6 +210,20 @@ int gv_http_available(void) {
 
 #endif /* HAVE_CURL */
 
+/** Parse a decimal int at *@p p that ends at @p stop (any char when '\0'); advances past it. */
+static int http_take_int(const char **p, char stop, int *out) {
+    char *end = NULL;
+    long v = strtol(*p, &end, 10);
+    if (end == *p || v < INT_MIN || v > INT_MAX) return -1;
+    if (stop != '\0') {
+        if (*end != stop) return -1;
+        end++;
+    }
+    *out = (int)v;
+    *p = end;
+    return 0;
+}
+
 GV_HttpRetryPolicy gv_http_retry_policy_default(void) {
     GV_HttpRetryPolicy p;
     p.max_attempts = 4;
@@ -236,9 +251,17 @@ long gv_http_parse_retry_after(const char *value, int64_t now_unix) {
     }
     const char *comma = strchr(value, ',');
     if (!comma) return -1;
+    const char *p = comma + 1;
     int day, year, hh, mm, ss;
-    char mon[4];
-    if (sscanf(comma + 1, " %d %3s %d %d:%d:%d", &day, mon, &year, &hh, &mm, &ss) != 6)
+    if (http_take_int(&p, ' ', &day) != 0) return -1;
+    while (*p == ' ') p++;
+    char mon[4] = {0};
+    for (int i = 0; i < 3; i++) {
+        if (!*p) return -1;
+        mon[i] = *p++;
+    }
+    if (http_take_int(&p, ' ', &year) != 0 || http_take_int(&p, ':', &hh) != 0 ||
+        http_take_int(&p, ':', &mm) != 0 || http_take_int(&p, '\0', &ss) != 0)
         return -1;
     static const char *const months[] = {"Jan","Feb","Mar","Apr","May","Jun",
                                    "Jul","Aug","Sep","Oct","Nov","Dec"};

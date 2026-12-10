@@ -139,10 +139,12 @@ static long gv_cgroup_v2_cpus(void) {
         snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cpu.max", rel);
         FILE *m = fopen(path, "r");
         if (m) {
-            char q[32] = "";
-            long long period = 0;
-            if (fscanf(m, "%31s %lld", q, &period) == 2 && strcmp(q, "max") != 0) {
-                long n = gv_quota_cpus(strtoll(q, NULL, 10), period);
+            char line[64];
+            if (fgets(line, sizeof(line), m) && strncmp(line, "max", 3) != 0) {
+                char *end = NULL;
+                long long quota = strtoll(line, &end, 10);
+                long long period = end != line ? strtoll(end, NULL, 10) : 0;
+                long n = gv_quota_cpus(quota, period);
                 if (n > 0 && (best == 0 || n < best)) best = n;
             }
             fclose(m);
@@ -154,6 +156,21 @@ static long gv_cgroup_v2_cpus(void) {
     return best;
 }
 
+/** Read one integer from the file at @p path into @p out; 0 on success, -1 otherwise. */
+static int gv_read_ll_file(const char *path, long long *out) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char line[64];
+    int rc = -1;
+    if (fgets(line, sizeof(line), f)) {
+        char *end = NULL;
+        *out = strtoll(line, &end, 10);
+        if (end != line) rc = 0;
+    }
+    fclose(f);
+    return rc;
+}
+
 /** cgroup v1 CFS quota limit, 0 when none. */
 static long gv_cgroup_v1_cpus(void) {
     static const char *const dirs[] = {"/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"};
@@ -161,16 +178,10 @@ static long gv_cgroup_v1_cpus(void) {
         char path[128];
         long long quota = 0, period = 0;
         snprintf(path, sizeof(path), "%s/cpu.cfs_quota_us", dirs[i]);
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        int okq = fscanf(f, "%lld", &quota) == 1;
-        fclose(f);
+        if (gv_read_ll_file(path, &quota) != 0) continue;
         snprintf(path, sizeof(path), "%s/cpu.cfs_period_us", dirs[i]);
-        f = fopen(path, "r");
-        if (!f) continue;
-        int okp = fscanf(f, "%lld", &period) == 1;
-        fclose(f);
-        if (okq && okp) return gv_quota_cpus(quota, period);
+        if (gv_read_ll_file(path, &period) != 0) continue;
+        return gv_quota_cpus(quota, period);
     }
     return 0;
 }
