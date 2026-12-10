@@ -19,16 +19,15 @@
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size > FUZZ_MAX_INPUT) return 0;
 
-    /* json_parse expects a NUL-terminated string; copy and terminate. */
     char *str = (char *)gv_alloc(size + 1);
     if (!str) return 0;
     if (size) memcpy(str, data, size);
     str[size] = '\0';
 
     GV_JsonError err = GV_JSON_OK;
-    GV_JsonValue *value = json_parse(str, &err);
+    GV_JsonValue *value = gv_json_parse(str, &err);
     if (value) {
-        json_free(value);
+        gv_json_free(value);
     }
 
     gv_free(str);

@@ -4,7 +4,7 @@
  *
  * The decompressor runs on attacker-controlled compressed bytes whenever the
  * WAL / value-log / snapshot read path restores a compressed block. This feeds
- * RAW fuzz bytes straight into decompress() (no round-trip) so the real codec
+ * RAW fuzz bytes straight into gv_decompress() (no round-trip) so the real codec
  * dispatch -- marker byte, LZ4 / ZSTD / Snappy frame parsers via
  * decompress_core -- is exercised on arbitrary input. Every return code must be
  * handled without UB; no over-read past the bounded output buffer.
@@ -47,7 +47,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         if (!comp) continue;
 
         /* RAW fuzz bytes as the "compressed" input -- that is the point. */
-        (void)decompress(comp, data, size, out, FUZZ_OUT_CAP);
+        (void)gv_decompress(comp, data, size, out, FUZZ_OUT_CAP);
 
         compression_destroy(comp);
     }

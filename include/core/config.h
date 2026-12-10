@@ -1,6 +1,8 @@
 #ifndef GIGAVECTOR_GV_CONFIG_H
 #define GIGAVECTOR_GV_CONFIG_H
 
+#include <limits.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,6 +38,27 @@ unsigned int cpu_detect_features(void);
  * @return 1 if available, 0 otherwise.
  */
 int cpu_has_feature(GV_CPUFeature feature);
+
+/**
+ * @brief CPU feature bitmask for hot SIMD dispatch, cached per translation unit with relaxed atomics.
+ *
+ * @return Bitmask of available CPU features.
+ */
+static inline unsigned int gv_cpu_features(void) {
+    static unsigned int cached = UINT_MAX;
+    unsigned int f = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (f == UINT_MAX) {
+        f = cpu_detect_features();
+        __atomic_store_n(&cached, f, __ATOMIC_RELAXED);
+    }
+    return f;
+}
+
+/** @brief 1 when the CPU supports both AVX2 and FMA, else 0. */
+static inline int gv_cpu_has_avx2_fma(void) {
+    const unsigned int need = GV_CPU_FEATURE_AVX2 | GV_CPU_FEATURE_FMA;
+    return (gv_cpu_features() & need) == need;
+}
 
 #ifdef __cplusplus
 }

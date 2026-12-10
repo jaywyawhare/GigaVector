@@ -22,17 +22,9 @@
 extern "C" {
 #endif
 
-typedef struct GV_MemoryEntry {
-    void  *ptr;
-    size_t size;
-} GV_MemoryEntry;
-
 typedef struct GV_Memory {
-    GV_MemoryEntry *owned;
-    size_t owned_count;
-    size_t owned_cap;
-    size_t pool_bytes;
-    pthread_mutex_t lock; /**< Serializes owned[]/counts/pool_bytes mutations. */
+    size_t live_bytes;  /**< Usable bytes held through gv_db_alloc. */
+    size_t live_allocs; /**< Blocks held through gv_db_alloc. */
 } GV_Memory;
 
 void gv_memory_init(GV_Memory *mem);
@@ -75,6 +67,8 @@ void *gv_calloc(size_t nmemb, size_t size);
 void *gv_realloc(void *ptr, size_t size);
 void  gv_free(void *ptr);
 char *gv_strdup(const char *s);
+void  gv_libc_free(void *ptr);
+void *gv_libc_realloc(void *ptr, size_t size);
 
 /**
  * Return fully-idle allocator slabs to the OS; returns the bytes released.

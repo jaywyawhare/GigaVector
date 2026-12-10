@@ -5,8 +5,6 @@
 #include <stdio.h>
 
 #include "core/arena.h"
-#include "storage/database.h"
-#include "storage/wal.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -79,25 +77,25 @@ void      gv_tls_free_or_heap(void *ptr, int on_heap);
          gv_arena_reset(&(arena)), _gv_scope_##arena = NULL)
 #endif
 
-#define GV_WITH_DB(db, path, dim, idx)                                         \
-    for (GV_Database *db = db_open((path), (dim), (idx)),                      \
-              *_gv_db_done = (GV_Database *)1;                                 \
-         _gv_db_done;                                                          \
-         (db != NULL ? (void)db_close(db) : (void)0), db = NULL,             \
-         _gv_db_done = NULL)
-
-#define GV_WITH_WAL(wal, path, dim, idx)                                       \
-    for (GV_WAL *wal = wal_open((path), (dim), (uint32_t)(idx)),              \
-              *_gv_wal_done = (GV_WAL *)1;                                     \
-         _gv_wal_done;                                                         \
-         (wal != NULL ? (void)wal_close(wal) : (void)0), wal = NULL,         \
-         _gv_wal_done = NULL)
-
 #define GV_WITH_FILE(fp, path, mode)                                           \
     for (FILE *fp = fopen((path), (mode)), *_gv_file_done = (FILE *)1;         \
          _gv_file_done;                                                        \
          (fp != NULL ? (void)fclose(fp) : (void)0), fp = NULL,                \
          _gv_file_done = NULL)
+
+typedef struct GV_SearchOverride {
+    size_t ef_search;
+    size_t nprobe;
+} GV_SearchOverride;
+
+/** @brief Install @p next as this thread's override and return the previous one for gv_search_override_restore. */
+GV_SearchOverride gv_search_override_set(GV_SearchOverride next);
+/** @brief Reinstate an override returned by gv_search_override_set. */
+void gv_search_override_restore(GV_SearchOverride prev);
+/** @brief This thread's efSearch override, 0 when none. */
+size_t gv_search_override_ef(void);
+/** @brief This thread's nprobe override, 0 when none. */
+size_t gv_search_override_nprobe(void);
 
 #ifdef __cplusplus
 }

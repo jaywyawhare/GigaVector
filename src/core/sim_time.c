@@ -10,52 +10,49 @@
 #include <unistd.h>
 #endif
 
-static GV_TimeMode g_time_mode = GV_TIME_WALL;
+static int g_time_mode = GV_TIME_WALL;
 static uint64_t g_sim_sec = 1700000000ULL;
-static uint64_t g_sim_ms = 0;
+static uint64_t g_sim_ms = 1700000000000ULL;
 
 void gv_sim_time_set_mode(GV_TimeMode mode) {
-    g_time_mode = mode;
-    if (mode == GV_TIME_SIM && g_sim_ms == 0) {
-        g_sim_ms = g_sim_sec * 1000ULL;
-    }
+    __atomic_store_n(&g_time_mode, (int)mode, __ATOMIC_RELAXED);
 }
 
 GV_TimeMode gv_sim_time_get_mode(void) {
-    return g_time_mode;
+    return (GV_TimeMode)__atomic_load_n(&g_time_mode, __ATOMIC_RELAXED);
 }
 
 void gv_sim_time_reset(uint64_t start_sec) {
-    g_sim_sec = start_sec;
-    g_sim_ms = start_sec * 1000ULL;
+    __atomic_store_n(&g_sim_ms, start_sec * 1000ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sim_sec, start_sec, __ATOMIC_RELAXED);
 }
 
 void gv_sim_time_advance_sec(uint64_t delta_sec) {
-    g_sim_sec += delta_sec;
-    g_sim_ms += delta_sec * 1000ULL;
+    __atomic_add_fetch(&g_sim_ms, delta_sec * 1000ULL, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_sim_sec, delta_sec, __ATOMIC_RELAXED);
 }
 
 void gv_sim_time_advance_ms(uint64_t delta_ms) {
-    g_sim_ms += delta_ms;
-    g_sim_sec = g_sim_ms / 1000ULL;
+    uint64_t ms = __atomic_add_fetch(&g_sim_ms, delta_ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sim_sec, ms / 1000ULL, __ATOMIC_RELAXED);
 }
 
 uint64_t gv_time_now_sec(void) {
-    if (g_time_mode == GV_TIME_SIM) {
-        return g_sim_sec;
+    if (gv_sim_time_get_mode() == GV_TIME_SIM) {
+        return __atomic_load_n(&g_sim_sec, __ATOMIC_RELAXED);
     }
     return (uint64_t)time(NULL);
 }
 
 uint64_t gv_time_now_ms(void) {
-    if (g_time_mode == GV_TIME_SIM) {
-        return g_sim_ms;
+    if (gv_sim_time_get_mode() == GV_TIME_SIM) {
+        return __atomic_load_n(&g_sim_ms, __ATOMIC_RELAXED);
     }
     return (uint64_t)time(NULL) * 1000ULL;
 }
 
 void gv_time_sleep_ms(uint32_t ms) {
-    if (g_time_mode == GV_TIME_SIM) {
+    if (gv_sim_time_get_mode() == GV_TIME_SIM) {
         gv_sim_time_advance_ms(ms);
         return;
     }

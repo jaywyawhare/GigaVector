@@ -3,8 +3,19 @@
  * @brief Runtime CPU feature detection.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "core/config.h"
+#include "core/compat.h"
+
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #  define GV_ARCH_X86 1
@@ -98,4 +109,104 @@ unsigned int cpu_detect_features(void) {
 
 int cpu_has_feature(GV_CPUFeature feature) {
     return (cpu_detect_features() & (unsigned int)feature) != 0;
+}
+
+#ifdef __linux__
+/** CPUs implied by a cgroup quota of @p quota us per @p period us (rounded up), or 0 when unlimited/invalid. */
+static long gv_quota_cpus(long long quota, long long period) {
+    if (quota <= 0 || period <= 0) return 0;
+    long long n = (quota + period - 1) / period;
+    return n > 0 ? (long)n : 1;
+}
+
+/** Tightest cgroup v2 cpu.max limit along this process's cgroup path, 0 when none. */
+static long gv_cgroup_v2_cpus(void) {
+    FILE *f = fopen("/proc/self/cgroup", "r");
+    if (!f) return 0;
+    char line[4096];
+    char rel[4096] = "";
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "0::", 3) == 0) {
+            snprintf(rel, sizeof(rel), "%s", line + 3);
+            rel[strcspn(rel, "\n")] = '\0';
+            break;
+        }
+    }
+    fclose(f);
+    long best = 0;
+    char path[4200];
+    for (;;) {
+        snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cpu.max", rel);
+        FILE *m = fopen(path, "r");
+        if (m) {
+            char q[32] = "";
+            long long period = 0;
+            if (fscanf(m, "%31s %lld", q, &period) == 2 && strcmp(q, "max") != 0) {
+                long n = gv_quota_cpus(strtoll(q, NULL, 10), period);
+                if (n > 0 && (best == 0 || n < best)) best = n;
+            }
+            fclose(m);
+        }
+        char *slash = strrchr(rel, '/');
+        if (!slash || rel[0] == '\0') break;
+        *slash = '\0';
+    }
+    return best;
+}
+
+/** cgroup v1 CFS quota limit, 0 when none. */
+static long gv_cgroup_v1_cpus(void) {
+    static const char *const dirs[] = {"/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        char path[128];
+        long long quota = 0, period = 0;
+        snprintf(path, sizeof(path), "%s/cpu.cfs_quota_us", dirs[i]);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        int okq = fscanf(f, "%lld", &quota) == 1;
+        fclose(f);
+        snprintf(path, sizeof(path), "%s/cpu.cfs_period_us", dirs[i]);
+        f = fopen(path, "r");
+        if (!f) continue;
+        int okp = fscanf(f, "%lld", &period) == 1;
+        fclose(f);
+        if (okq && okp) return gv_quota_cpus(quota, period);
+    }
+    return 0;
+}
+#endif
+
+/** Uncached CPU-count probe behind gv_get_cpu_count. */
+static long gv_probe_cpu_count(void) {
+#ifdef _WIN32
+    return 1;
+#else
+    long ncpu = 0;
+#if defined(_SC_NPROCESSORS_ONLN)
+    ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    if (ncpu < 1) ncpu = 1;
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        long aff = (long)CPU_COUNT(&set);
+        if (aff > 0 && aff < ncpu) ncpu = aff;
+    }
+    long quota = gv_cgroup_v2_cpus();
+    if (quota == 0) quota = gv_cgroup_v1_cpus();
+    if (quota > 0 && quota < ncpu) ncpu = quota;
+#endif
+    return ncpu;
+#endif
+}
+
+long gv_get_cpu_count(void) {
+    static long s_cpu_count;
+    long n = __atomic_load_n(&s_cpu_count, __ATOMIC_RELAXED);
+    if (n > 0) return n;
+    n = gv_probe_cpu_count();
+    if (n < 1) n = 1;
+    __atomic_store_n(&s_cpu_count, n, __ATOMIC_RELAXED);
+    return n;
 }

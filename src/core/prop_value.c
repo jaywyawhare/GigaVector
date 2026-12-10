@@ -1,5 +1,6 @@
 #include "core/prop_value.h"
 #include "core/memory.h"
+#include "core/numfmt.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -150,7 +151,7 @@ char *gv_prop_to_string(GV_PropValue v)
         snprintf(buf, sizeof(buf), "%" PRId64, v.as.i);
         return gv_strdup(buf);
     case GV_PROP_FLOAT64:
-        snprintf(buf, sizeof(buf), "%g", v.as.f);
+        gv_snprintf_c(buf, sizeof(buf), "%g", v.as.f);
         return gv_strdup(buf);
     case GV_PROP_BOOL:
         return gv_strdup(v.as.b ? "true" : "false");
@@ -184,7 +185,7 @@ GV_PropValue gv_prop_parse(const char *raw, GV_PropType hint)
     }
     case GV_PROP_FLOAT64: {
         char *end = NULL;
-        double val = strtod(raw, &end);
+        double val = gv_strtod_c(raw, &end);
         if (end == raw) return gv_prop_string(raw);
         return gv_prop_float64(val);
     }

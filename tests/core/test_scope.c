@@ -4,7 +4,23 @@
 
 #include "core/arena.h"
 #include "core/scope.h"
+#include "storage/database.h"
+#include "storage/wal.h"
 #include "../test_tmp.h"
+
+#define GV_WITH_DB(db, path, dim, idx)                                         \
+    for (GV_Database *db = db_open((path), (dim), (idx)),                      \
+              *_gv_db_done = (GV_Database *)1;                                 \
+         _gv_db_done;                                                          \
+         (db != NULL ? (void)db_close(db) : (void)0), db = NULL,             \
+         _gv_db_done = NULL)
+
+#define GV_WITH_WAL(wal, path, dim, idx)                                       \
+    for (GV_WAL *wal = wal_open((path), (dim), (uint32_t)(idx)),              \
+              *_gv_wal_done = (GV_WAL *)1;                                     \
+         _gv_wal_done;                                                         \
+         (wal != NULL ? (void)wal_close(wal) : (void)0), wal = NULL,         \
+         _gv_wal_done = NULL)
 
 #define ASSERT(cond, msg) \
     do { \

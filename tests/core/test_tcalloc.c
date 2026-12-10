@@ -15,6 +15,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static int g_fails;
 #define CHECK(cond, msg)                                                        \
@@ -256,6 +261,95 @@ static void test_release_concurrent(void) {
     (void)total;
 }
 
+static void test_large_realloc(void) {
+    printf("== large realloc (mremap path) ==\n");
+    size_t n = 3u << 20;
+    unsigned char *p = (unsigned char *)gv_tc_malloc(n);
+    for (size_t i = 0; i < n; i += 512) p[i] = (unsigned char)(i >> 9);
+    void *blocker = gv_tc_malloc(2u << 20);
+    int ok = p != NULL;
+    size_t cur = n;
+    for (int r = 0; r < 4 && ok; r++) {
+        size_t next = cur * 2;
+        unsigned char *q = (unsigned char *)gv_tc_realloc(p, next);
+        if (!q || ((uintptr_t)q & 15u)) { ok = 0; break; }
+        for (size_t i = 0; i < n; i += 512)
+            if (q[i] != (unsigned char)(i >> 9)) { ok = 0; break; }
+        memset(q + cur, 0x11, next - cur);
+        p = q;
+        cur = next;
+    }
+    CHECK(ok, "large realloc grow chain keeps content + alignment");
+    CHECK(gv_tc_usable_size(p) >= cur, "usable size covers the grown span");
+    unsigned char *s = (unsigned char *)gv_tc_realloc(p, n);
+    ok = s != NULL;
+    for (size_t i = 0; ok && i < n; i += 512)
+        if (s[i] != (unsigned char)(i >> 9)) ok = 0;
+    CHECK(ok, "large realloc shrink keeps the prefix");
+    gv_tc_free(s);
+    gv_tc_free(blocker);
+}
+
+static void test_large_cache_calloc(void) {
+    printf("== large span cache vs calloc ==\n");
+    size_t n = 4u << 20;
+    unsigned char *p = (unsigned char *)gv_tc_malloc(n);
+    memset(p, 0xA5, n);
+    gv_tc_free(p);
+    unsigned char *q = (unsigned char *)gv_tc_calloc(1, n);
+    int zero = q != NULL;
+    for (size_t i = 0; zero && i < n; i += 4096)
+        if (q[i] != 0) zero = 0;
+    CHECK(zero, "calloc after a dirty large free is zeroed");
+    gv_tc_free(q);
+    unsigned char *r = (unsigned char *)gv_tc_malloc(n);
+    CHECK(r != NULL, "malloc of a cached size succeeds");
+    memset(r, 1, n);
+    gv_tc_free(r);
+}
+
+#ifndef _WIN32
+static int g_fork_stop;
+static void *fork_churn(void *arg) {
+    uint64_t s = 0xABCDEFull ^ (uint64_t)(uintptr_t)arg;
+    void *ring[64] = {0};
+    while (!__atomic_load_n(&g_fork_stop, __ATOMIC_SEQ_CST)) {
+        uint32_t i = (uint32_t)(xs(&s) % 64);
+        gv_tc_free(ring[i]);
+        ring[i] = gv_tc_malloc(16 + xs(&s) % 70000);
+    }
+    for (int i = 0; i < 64; i++) gv_tc_free(ring[i]);
+    return NULL;
+}
+
+static void test_fork_safety(void) {
+    printf("== fork while other threads allocate ==\n");
+    pthread_t th[3];
+    __atomic_store_n(&g_fork_stop, 0, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 3; i++) pthread_create(&th[i], NULL, fork_churn, (void *)(uintptr_t)i);
+    int ok = 1;
+    for (int round = 0; round < 20 && ok; round++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            uint64_t s = 77;
+            for (int i = 0; i < 20000; i++) {
+                void *p = gv_tc_malloc(16 + xs(&s) % 200000);
+                if (!p) _exit(2);
+                gv_tc_free(p);
+            }
+            gv_tc_release();
+            _exit(0);
+        }
+        if (pid < 0) { ok = 0; break; }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) ok = 0;
+    }
+    __atomic_store_n(&g_fork_stop, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
+    CHECK(ok, "children allocate/free/release after fork without deadlock");
+}
+#endif
+
 int main(void) {
     gv_tc_set_enabled(1);
     printf("gv_tcalloc tests (active=%d)\n", gv_tc_active());
@@ -267,6 +361,11 @@ int main(void) {
     test_foreign_pointer();
     test_release();
     test_release_concurrent();
+    test_large_realloc();
+    test_large_cache_calloc();
+#ifndef _WIN32
+    test_fork_safety();
+#endif
     test_stress();
     if (g_fails) {
         printf("FAILED: %d check(s)\n", g_fails);

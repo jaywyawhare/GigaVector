@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "core/tcalloc.h"
 
 #include <stdlib.h>
@@ -61,10 +64,15 @@ size_t gv_tc_release(void) { return 0; }
 /* Slab geometry. 1 MiB slabs keep large small-classes at >=15 objects per slab
  * and let free() find a slab header by masking the pointer to this boundary. */
 #define GV_TC_SLAB_SIZE   (1u << 20) /* 1 MiB, also the slab alignment */
+#define GV_TC_SLAB_SHIFT  20
 #define GV_TC_SLAB_MASK   ((uintptr_t)(GV_TC_SLAB_SIZE - 1))
 #define GV_TC_MAX_SMALL   (64u * 1024u) /* above this -> direct mmap */
 #define GV_TC_MAX_CLASSES 80            /* ladder is 65 classes; leaves headroom */
 #define GV_TC_ALIGN       16u           /* matches malloc's min alignment */
+
+#define GV_TC_LCACHE_SLOTS    8
+#define GV_TC_LCACHE_MAX_SPAN (32u << 20)
+#define GV_TC_LCACHE_MAX_SUM  (64u << 20)
 
 /* Slab header at every slab base (GV_TC_SLAB_SIZE-aligned). The size class lives
  * in the ownership registry, not here, so the only field anyone reads back is the
@@ -76,13 +84,13 @@ typedef struct GV_Slab {
 /* First object sits 16-byte aligned after the header. */
 #define GV_TC_HDR_BYTES   ((sizeof(GV_Slab) + (GV_TC_ALIGN - 1)) & ~(size_t)(GV_TC_ALIGN - 1))
 
-/* Per-size-class central store: a free list shared by all threads, refilled by
- * carving fresh slabs. Sharded one lock per class, so distinct classes never
- * contend and same-class traffic is batched (threads touch it once per batch). */
 typedef struct GV_Central {
     pthread_mutex_t lock;
     void           *free_list;
-    uint32_t        batch; /* objects moved per thread refill/flush */
+    char           *carve;
+    char           *carve_end;
+    char           *carve_slab;
+    uint32_t        batch;
 } GV_Central;
 
 /* Per-thread cache: a singly linked free list per class (next pointer lives in
@@ -92,6 +100,11 @@ typedef struct GV_TCache {
     void    *list[GV_TC_MAX_CLASSES];
     uint32_t count[GV_TC_MAX_CLASSES];
 } GV_TCache;
+
+typedef struct GV_LargeSpan {
+    void  *base;
+    size_t len;
+} GV_LargeSpan;
 
 static uint32_t       g_class_size[GV_TC_MAX_CLASSES]; /* object size per class */
 static uint32_t       g_class_count;                   /* number of active classes */
@@ -103,33 +116,23 @@ static pthread_key_t  g_tcache_key;
 static int            g_use_libc; /* GV_ALLOC=libc opt-out, decided once at init */
 static int            g_check;    /* GV_TC_CHECK=1: poison + verify freed objects */
 static size_t         g_page;
-/* Bumped by gv_tc_release when it unmaps a slab, so the per-thread free-memo
- * (t_last_base/tag) cannot misclassify a pointer landing in a freed-then-reused
- * slab address. The memo is valid only while t_last_epoch == g_epoch. */
 static uint32_t       g_epoch;
 
-/*
- * Ownership + class registry. The codebase mixes raw libc malloc with gv_alloc,
- * and a libc-malloc'd pointer can reach gv_free, so free() must tell our pointers
- * from libc's before touching any slab metadata (masking a foreign pointer could
- * read an unmapped page). Every slab base is GV_TC_SLAB_SIZE-aligned, so the
- * base's slab index (addr >> 20) keys a two-level radix table: a 128 KiB L1
- * pointer table, 8 KiB L2 leaves allocated on demand. Each leaf byte is a tag:
- * 0 = foreign, GV_TC_TAG_LARGE = a large mmap, else (size class + 1). Storing the
- * class here means the small free/realloc path never reads the distant slab
- * header (a near-guaranteed cache miss) - the tag byte shared by every object in
- * a slab stays hot. Lookup is two relaxed atomic loads; tagging happens once per
- * slab under g_reg_lock. Covers the 47-bit user address space Linux hands out.
- */
+static GV_LargeSpan    g_lcache[GV_TC_LCACHE_SLOTS];
+static uint32_t        g_lcache_n;
+static size_t          g_lcache_bytes;
+static pthread_mutex_t g_large_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#define GV_TC_ADDR_BITS 48
 #define GV_TC_L2_BITS   13
-#define GV_TC_L1_BITS   14
+#define GV_TC_L1_BITS   (GV_TC_ADDR_BITS - GV_TC_SLAB_SHIFT - GV_TC_L2_BITS)
 #define GV_TC_IDX_BITS  (GV_TC_L1_BITS + GV_TC_L2_BITS)
 #define GV_TC_TAG_LARGE 0xFFu
 static uint8_t         *g_reg[1u << GV_TC_L1_BITS];
 static pthread_mutex_t   g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static inline uintptr_t gv_tc_slab_idx(const void *p) {
-    return (uintptr_t)p >> 20; /* 1 MiB slabs */
+    return (uintptr_t)p >> GV_TC_SLAB_SHIFT;
 }
 
 /* Registry tag for @p p: 0 foreign, GV_TC_TAG_LARGE large, else class+1. Safe on
@@ -139,25 +142,26 @@ static inline uint8_t gv_tc_tag(const void *p) {
     if (idx >> GV_TC_IDX_BITS) return 0;
     uint8_t *leaf = __atomic_load_n(&g_reg[idx >> GV_TC_L2_BITS], __ATOMIC_ACQUIRE);
     if (!leaf) return 0;
-    return __atomic_load_n(&leaf[idx & ((1u << GV_TC_L2_BITS) - 1)], __ATOMIC_RELAXED);
+    return __atomic_load_n(&leaf[idx & ((1u << GV_TC_L2_BITS) - 1)], __ATOMIC_ACQUIRE);
 }
 
-/* Tag the slab base at @p p with @p tag (0 releases it). */
-static void gv_tc_mark(const void *p, uint8_t tag) {
+/** Tag the slab base at @p p with @p tag (0 releases it); -1 when it cannot be registered. */
+static int gv_tc_mark(const void *p, uint8_t tag) {
     uintptr_t idx = gv_tc_slab_idx(p);
-    if (idx >> GV_TC_IDX_BITS) return;
+    if (idx >> GV_TC_IDX_BITS) return -1;
     uint32_t l1 = (uint32_t)(idx >> GV_TC_L2_BITS);
     uint32_t l2 = (uint32_t)(idx & ((1u << GV_TC_L2_BITS) - 1));
     pthread_mutex_lock(&g_reg_lock);
     uint8_t *leaf = g_reg[l1];
     if (!leaf) {
-        if (!tag) { pthread_mutex_unlock(&g_reg_lock); return; }
+        if (!tag) { pthread_mutex_unlock(&g_reg_lock); return 0; }
         leaf = (uint8_t *)calloc(1u << GV_TC_L2_BITS, 1);
-        if (!leaf) { pthread_mutex_unlock(&g_reg_lock); return; }
+        if (!leaf) { pthread_mutex_unlock(&g_reg_lock); return -1; }
         __atomic_store_n(&g_reg[l1], leaf, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&leaf[l2], tag, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_reg_lock);
+    return 0;
 }
 
 /* Round @p v up to the next multiple of @p a (a is a power of two). */
@@ -202,6 +206,33 @@ static void gv_tc_build_classes(void) {
 
 static void gv_tc_tcache_destroy(void *arg);
 
+static _Thread_local GV_TCache t_cache;
+static _Thread_local int        t_armed;
+static _Thread_local uintptr_t  t_last_base;
+static _Thread_local uint8_t    t_last_tag;
+static _Thread_local uint32_t   t_last_epoch;
+
+static void gv_tc_atfork_prepare(void) {
+    pthread_mutex_lock(&g_init_lock);
+    for (uint32_t i = 0; i < g_class_count; ++i) pthread_mutex_lock(&g_central[i].lock);
+    pthread_mutex_lock(&g_large_lock);
+    pthread_mutex_lock(&g_reg_lock);
+}
+
+static void gv_tc_atfork_parent(void) {
+    pthread_mutex_unlock(&g_reg_lock);
+    pthread_mutex_unlock(&g_large_lock);
+    for (uint32_t i = g_class_count; i-- > 0;) pthread_mutex_unlock(&g_central[i].lock);
+    pthread_mutex_unlock(&g_init_lock);
+}
+
+static void gv_tc_atfork_child(void) {
+    gv_tc_atfork_parent();
+    t_last_base = 0;
+    t_last_tag = 0;
+    t_last_epoch = 0;
+}
+
 static void gv_tc_init(void) {
     /* Default build routes the gv_alloc choke point through the slab cache
      * (-DGV_TCALLOC_DEFAULT_ON, set by the Makefile). GV_ALLOC=libc opts out at
@@ -231,6 +262,7 @@ static void gv_tc_init(void) {
         g_central[i].batch = b;
     }
     pthread_key_create(&g_tcache_key, gv_tc_tcache_destroy);
+    pthread_atfork(gv_tc_atfork_prepare, gv_tc_atfork_parent, gv_tc_atfork_child);
 }
 
 /* One-time init behind an inlined acquire-load guard, so the hot path pays a
@@ -251,6 +283,7 @@ __attribute__((constructor)) static void gv_tc_ctor(void) { gv_tc_ensure(); }
 /* mmap @p len bytes aligned to GV_TC_SLAB_SIZE by over-mapping and trimming the
  * unaligned head/tail. Returns NULL on failure. */
 static void *gv_tc_map_aligned(size_t len) {
+    if (len > SIZE_MAX - GV_TC_SLAB_SIZE) return NULL;
     size_t over = len + GV_TC_SLAB_SIZE;
     char *raw = mmap(NULL, over, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -261,6 +294,23 @@ static void *gv_tc_map_aligned(size_t len) {
     size_t tail = over - head - len;
     if (tail) munmap((void *)(base + len), tail);
     return (void *)base;
+}
+
+/** Map a slab-aligned region of @p len bytes registered under @p tag; NULL on failure. */
+static void *gv_tc_map_tagged(size_t len, uint8_t tag) {
+    void *base = gv_tc_map_aligned(len);
+    if (!base) return NULL;
+    if (gv_tc_mark(base, tag) != 0) {
+        munmap(base, len);
+        return NULL;
+    }
+    return base;
+}
+
+/** Unregister then unmap a region. */
+static void gv_tc_unmap_tagged(void *base, size_t len) {
+    gv_tc_mark(base, 0);
+    munmap(base, len);
 }
 
 /* GV_TC_CHECK integrity poison: every free object past its next-pointer is held
@@ -282,40 +332,16 @@ static void gv_tc_verify(const void *p, uint32_t obj) {
     }
 }
 
-/* Carve a fresh slab for @p class_idx and push all its objects onto the central
- * free list. Caller holds g_central[class_idx].lock. Returns objects added. */
-static uint32_t gv_tc_grow_central(uint32_t class_idx) {
-    GV_Slab *slab = (GV_Slab *)gv_tc_map_aligned(GV_TC_SLAB_SIZE);
-    if (!slab) return 0;
-    uint32_t obj = g_class_size[class_idx];
-    gv_tc_mark(slab, (uint8_t)(class_idx + 1));
-
-    char *p = (char *)slab + GV_TC_HDR_BYTES;
-    char *end = (char *)slab + GV_TC_SLAB_SIZE;
-    uint32_t added = 0;
-    void *head = g_central[class_idx].free_list;
-    for (; p + obj <= end; p += obj) {
-        *(void **)p = head;
-        if (g_check) gv_tc_poison(p, obj);
-        head = p;
-        added++;
-    }
-    g_central[class_idx].free_list = head;
-    return added;
+/** Start carving a fresh slab for @p class_idx; caller holds the class lock. */
+static int gv_tc_new_carve_slab(uint32_t class_idx) {
+    char *slab = (char *)gv_tc_map_tagged(GV_TC_SLAB_SIZE, (uint8_t)(class_idx + 1));
+    if (!slab) return -1;
+    GV_Central *ce = &g_central[class_idx];
+    ce->carve_slab = slab;
+    ce->carve = slab + GV_TC_HDR_BYTES;
+    ce->carve_end = slab + GV_TC_SLAB_SIZE;
+    return 0;
 }
-
-/* The thread cache lives in __thread storage so the alloc hot path reaches it
- * with a single TLS access (no pthread_getspecific call, which dominated an
- * earlier design). g_tcache_key holds only a sentinel per thread to arm the
- * exit destructor; the destructor flushes this same storage. */
-static __thread GV_TCache t_cache;
-static __thread int        t_armed;
-/* One-entry memo of the last small slab freed into. Small slabs never change
- * class or get unmapped, so a base->tag hit on free skips the registry lookup
- * entirely - and consecutive frees cluster in a handful of slabs. */
-static __thread uintptr_t  t_last_base;
-static __thread uint8_t    t_last_tag;
-static __thread uint32_t   t_last_epoch;
 
 static inline GV_TCache *gv_tc_get_cache(void) {
     if (!t_armed) {
@@ -348,30 +374,101 @@ static void gv_tc_tcache_destroy(void *arg) {
     }
 }
 
-/* Pull up to batch objects for @p class_idx from central into @p c. */
+/** Refill @p c for @p class_idx and return one object, NULL when no memory could be mapped. */
 static void *gv_tc_refill(GV_TCache *c, uint32_t class_idx) {
     GV_Central *ce = &g_central[class_idx];
+    uint32_t obj = g_class_size[class_idx];
+    void *head = NULL;
+    uint32_t got = 0;
     pthread_mutex_lock(&ce->lock);
-    if (!ce->free_list && gv_tc_grow_central(class_idx) == 0) {
-        pthread_mutex_unlock(&ce->lock);
-        return NULL;
+    void *p = ce->free_list;
+    if (p) {
+        head = p;
+        got = 1;
+        while (got < ce->batch && *(void **)p) {
+            p = *(void **)p;
+            got++;
+        }
+        ce->free_list = *(void **)p;
+        *(void **)p = NULL;
     }
-    void *head = ce->free_list;
-    void *p = head;
-    uint32_t got = 1;
-    while (got < ce->batch && *(void **)p) {
-        p = *(void **)p;
+    while (got < ce->batch) {
+        if (!ce->carve_slab || ce->carve + obj > ce->carve_end) {
+            if (got || gv_tc_new_carve_slab(class_idx) != 0) break;
+        }
+        char *o = ce->carve;
+        ce->carve += obj;
+        *(void **)o = head;
+        if (g_check) gv_tc_poison(o, obj);
+        head = o;
         got++;
     }
-    ce->free_list = *(void **)p; /* detach [head..p] */
     pthread_mutex_unlock(&ce->lock);
+    if (!head) return NULL;
 
-    *(void **)p = NULL;
-    /* Keep head to return; cache the rest. */
     c->list[class_idx] = *(void **)head;
     c->count[class_idx] = got - 1;
-    if (g_check) gv_tc_verify(head, g_class_size[class_idx]);
+    if (g_check) gv_tc_verify(head, obj);
     return head;
+}
+
+/** Take a cached large span of @p len to 1.25x @p len bytes; NULL when none fits. */
+static void *gv_tc_lcache_take(size_t len) {
+    pthread_mutex_lock(&g_large_lock);
+    uint32_t best = UINT32_MAX;
+    for (uint32_t i = 0; i < g_lcache_n; ++i) {
+        size_t l = g_lcache[i].len;
+        if (l >= len && l - len <= len / 4 &&
+            (best == UINT32_MAX || l < g_lcache[best].len)) best = i;
+    }
+    void *base = NULL;
+    if (best != UINT32_MAX) {
+        base = g_lcache[best].base;
+        g_lcache_bytes -= g_lcache[best].len;
+        g_lcache[best] = g_lcache[--g_lcache_n];
+    }
+    pthread_mutex_unlock(&g_large_lock);
+    return base;
+}
+
+/** Retire a large span into the reuse cache, or unmap it when it does not fit. */
+static void gv_tc_lcache_put(void *base, size_t len) {
+    GV_LargeSpan victim = {NULL, 0};
+    if (len <= GV_TC_LCACHE_MAX_SPAN) {
+        pthread_mutex_lock(&g_large_lock);
+        if (g_lcache_n == GV_TC_LCACHE_SLOTS ||
+            g_lcache_bytes + len > GV_TC_LCACHE_MAX_SUM) {
+            if (g_lcache_n > 0) {
+                victim = g_lcache[0];
+                g_lcache_bytes -= victim.len;
+                g_lcache[0] = g_lcache[--g_lcache_n];
+            }
+        }
+        int cached = 0;
+        if (g_lcache_n < GV_TC_LCACHE_SLOTS && g_lcache_bytes + len <= GV_TC_LCACHE_MAX_SUM) {
+            g_lcache[g_lcache_n].base = base;
+            g_lcache[g_lcache_n].len = len;
+            g_lcache_n++;
+            g_lcache_bytes += len;
+            cached = 1;
+        }
+        pthread_mutex_unlock(&g_large_lock);
+        if (victim.base) gv_tc_unmap_tagged(victim.base, victim.len);
+        if (cached) return;
+    }
+    gv_tc_unmap_tagged(base, len);
+}
+
+/** Allocate a large slab-aligned span for a @p size byte payload (zeroed when @p zero), falling back to libc. */
+static void *gv_tc_large_alloc(size_t size, int zero) {
+    if (size > SIZE_MAX - GV_TC_HDR_BYTES - g_page) return NULL;
+    size_t len = gv_tc_align_up(GV_TC_HDR_BYTES + size, g_page);
+    GV_Slab *slab = zero ? NULL : (GV_Slab *)gv_tc_lcache_take(len);
+    if (slab) return (char *)slab + GV_TC_HDR_BYTES;
+    slab = (GV_Slab *)gv_tc_map_tagged(len, GV_TC_TAG_LARGE);
+    if (!slab) return zero ? calloc(1, size) : malloc(size);
+    slab->map_len = len;
+    return (char *)slab + GV_TC_HDR_BYTES;
 }
 
 void *gv_tc_malloc(size_t size) {
@@ -390,16 +487,11 @@ void *gv_tc_malloc(size_t size) {
             if (g_check) gv_tc_verify(p, g_class_size[ci]);
             return p;
         }
-        return gv_tc_refill(c, ci);
+        p = gv_tc_refill(c, ci);
+        return p ? p : malloc(size);
     }
 
-    /* Large: one slab-aligned mmap carrying a header before the payload. */
-    size_t len = gv_tc_align_up(GV_TC_HDR_BYTES + size, g_page);
-    GV_Slab *slab = (GV_Slab *)gv_tc_map_aligned(len);
-    if (!slab) return NULL;
-    slab->map_len = len;
-    gv_tc_mark(slab, GV_TC_TAG_LARGE);
-    return (char *)slab + GV_TC_HDR_BYTES;
+    return gv_tc_large_alloc(size, 0);
 }
 
 void *gv_tc_calloc(size_t nmemb, size_t size) {
@@ -408,9 +500,8 @@ void *gv_tc_calloc(size_t nmemb, size_t size) {
     size_t total = nmemb * size;
     gv_tc_ensure();
     if (g_use_libc) return calloc(nmemb, size);
+    if (total > GV_TC_MAX_SMALL) return gv_tc_large_alloc(total, 1);
     void *p = gv_tc_malloc(total);
-    /* Small objects come from recycled slabs and must be cleared; fresh mmap
-     * (large path) is already zero but memset keeps the contract uniform. */
     if (p) memset(p, 0, total);
     return p;
 }
@@ -439,21 +530,21 @@ void gv_tc_free(void *ptr) {
         return;
     }
     uintptr_t base = (uintptr_t)ptr & ~GV_TC_SLAB_MASK;
-    if (base == t_last_base && t_last_tag &&
-        t_last_epoch == __atomic_load_n(&g_epoch, __ATOMIC_RELAXED)) {
-        tag = t_last_tag; /* memo hit: small-slab class unchanged since this epoch */
+    uint32_t epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
+    if (base == t_last_base && t_last_tag && t_last_epoch == epoch) {
+        tag = t_last_tag;
     } else {
         tag = gv_tc_tag(ptr);
         if (tag != 0 && tag != GV_TC_TAG_LARGE) {
-            t_last_base = base; t_last_tag = tag;
-            t_last_epoch = __atomic_load_n(&g_epoch, __ATOMIC_RELAXED);
+            t_last_base = base;
+            t_last_tag = tag;
+            t_last_epoch = epoch;
         }
     }
     if (tag == 0) { free(ptr); return; }
     if (tag == GV_TC_TAG_LARGE) {
         GV_Slab *slab = (GV_Slab *)base;
-        gv_tc_mark(slab, 0);
-        munmap(slab, slab->map_len);
+        gv_tc_lcache_put(slab, slab->map_len);
         return;
     }
     /* Small: push back onto the thread cache; spill a batch to central if full. */
@@ -480,6 +571,41 @@ void gv_tc_free(void *ptr) {
     }
 }
 
+/** Resize a large span with mremap; returns the payload or NULL to fall back to copy. */
+static void *gv_tc_large_resize(GV_Slab *slab, size_t size) {
+    size_t old_len = slab->map_len;
+    if (size > SIZE_MAX - GV_TC_HDR_BYTES - g_page) return NULL;
+    size_t new_len = gv_tc_align_up(GV_TC_HDR_BYTES + size, g_page);
+    if (new_len <= old_len) {
+        if (old_len - new_len >= GV_TC_SLAB_SIZE) {
+            munmap((char *)slab + new_len, old_len - new_len);
+            slab->map_len = new_len;
+        }
+        return (char *)slab + GV_TC_HDR_BYTES;
+    }
+#if defined(__linux__) && defined(MREMAP_MAYMOVE)
+    void *r = mremap(slab, old_len, new_len, 0);
+    if (r != MAP_FAILED) {
+        slab->map_len = new_len;
+        return (char *)slab + GV_TC_HDR_BYTES;
+    }
+#ifdef MREMAP_FIXED
+    char *dst = (char *)gv_tc_map_tagged(new_len, GV_TC_TAG_LARGE);
+    if (dst) {
+        gv_tc_mark(slab, 0);
+        r = mremap(slab, old_len, new_len, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+        if (r != MAP_FAILED) {
+            ((GV_Slab *)dst)->map_len = new_len;
+            return dst + GV_TC_HDR_BYTES;
+        }
+        gv_tc_mark(slab, GV_TC_TAG_LARGE);
+        gv_tc_unmap_tagged(dst, new_len);
+    }
+#endif
+#endif
+    return NULL;
+}
+
 void *gv_tc_realloc(void *ptr, size_t size) {
     if (!ptr) return gv_tc_malloc(size);
     if (size == 0) { gv_tc_free(ptr); return NULL; }
@@ -491,17 +617,16 @@ void *gv_tc_realloc(void *ptr, size_t size) {
     size_t old;
     if (tag == GV_TC_TAG_LARGE) {
         GV_Slab *slab = (GV_Slab *)((uintptr_t)ptr & ~GV_TC_SLAB_MASK);
+        if (size > GV_TC_MAX_SMALL) {
+            void *np = gv_tc_large_resize(slab, size);
+            if (np) return np;
+        }
         old = slab->map_len - GV_TC_HDR_BYTES;
     } else {
         old = g_class_size[tag - 1];
-    }
-    /* Small -> same class, or large -> still fits the mapped payload: reuse. */
-    if (size <= old) {
-        if (tag != GV_TC_TAG_LARGE) {
+        if (size <= old) {
             uint32_t k = (uint32_t)((size + GV_TC_ALIGN - 1) / GV_TC_ALIGN);
             if (g_class_size[g_size_to_class[k]] == old) return ptr;
-        } else {
-            return ptr;
         }
     }
     void *np = gv_tc_malloc(size);
@@ -517,11 +642,18 @@ static int gv_tc_ptr_cmp(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+/** Bump the epoch that invalidates every thread's free-memo, once per release call. */
+static inline void gv_tc_bump_epoch(int *bumped) {
+    if (*bumped) return;
+    __atomic_fetch_add(&g_epoch, 1, __ATOMIC_ACQ_REL);
+    *bumped = 1;
+}
+
 size_t gv_tc_release(void) {
     gv_tc_ensure();
     if (g_use_libc) return 0;
     size_t released = 0;
-    int unmapped_any = 0;
+    int bumped = 0;
 
     for (uint32_t ci = 0; ci < g_class_count; ++ci) {
         uint32_t obj = g_class_size[ci];
@@ -529,45 +661,59 @@ size_t gv_tc_release(void) {
         if (per_slab == 0) continue;
 
         pthread_mutex_lock(&g_central[ci].lock);
+        GV_Central *ce = &g_central[ci];
 
         uint32_t len = 0;
-        for (void *p = g_central[ci].free_list; p; p = *(void **)p) len++;
-        if (len < per_slab) { pthread_mutex_unlock(&g_central[ci].lock); continue; }
+        for (void *p = ce->free_list; p; p = *(void **)p) len++;
+        if (len == 0) { pthread_mutex_unlock(&ce->lock); continue; }
 
-        /* Snapshot the free list and sort by address so a slab's objects form one
-         * contiguous run; a run of exactly per_slab means the slab is fully idle. */
         void **arr = (void **)malloc((size_t)len * sizeof(void *));
-        if (!arr) { pthread_mutex_unlock(&g_central[ci].lock); continue; }
+        if (!arr) { pthread_mutex_unlock(&ce->lock); continue; }
         uint32_t n = 0;
-        for (void *p = g_central[ci].free_list; p; p = *(void **)p) arr[n++] = p;
+        for (void *p = ce->free_list; p; p = *(void **)p) arr[n++] = p;
         qsort(arr, n, sizeof(void *), gv_tc_ptr_cmp);
 
-        /* Rebuild the free list from objects whose slab is NOT fully idle, and
-         * unmap each fully-idle slab. */
+        uintptr_t carve_base = (uintptr_t)ce->carve_slab;
+        uint32_t carved = carve_base
+            ? (uint32_t)((size_t)(ce->carve - (ce->carve_slab + GV_TC_HDR_BYTES)) / obj)
+            : 0;
+
         void *keep = NULL;
         for (uint32_t i = 0; i < n; ) {
             uintptr_t sbase = (uintptr_t)arr[i] & ~GV_TC_SLAB_MASK;
             uint32_t j = i;
             while (j < n && ((uintptr_t)arr[j] & ~GV_TC_SLAB_MASK) == sbase) j++;
             uint32_t run = j - i;
-            if (run == per_slab) {
-                gv_tc_mark((void *)sbase, 0);
-                munmap((void *)sbase, GV_TC_SLAB_SIZE);
+            uint32_t expect = sbase == carve_base ? carved : per_slab;
+            if (run == expect) {
+                gv_tc_bump_epoch(&bumped);
+                gv_tc_unmap_tagged((void *)sbase, GV_TC_SLAB_SIZE);
                 released += GV_TC_SLAB_SIZE;
-                unmapped_any = 1;
+                if (sbase == carve_base) {
+                    ce->carve_slab = ce->carve = ce->carve_end = NULL;
+                    carve_base = 0;
+                }
             } else {
                 for (uint32_t k = i; k < j; ++k) { *(void **)arr[k] = keep; keep = arr[k]; }
             }
             i = j;
         }
-        g_central[ci].free_list = keep;
-        pthread_mutex_unlock(&g_central[ci].lock);
+        ce->free_list = keep;
+        pthread_mutex_unlock(&ce->lock);
         free(arr);
     }
 
-    /* Invalidate every thread's free-memo: an unmapped address may be remapped to
-     * a different class before that thread next frees. */
-    if (unmapped_any) __atomic_fetch_add(&g_epoch, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_large_lock);
+    GV_LargeSpan spans[GV_TC_LCACHE_SLOTS];
+    uint32_t ns = g_lcache_n;
+    memcpy(spans, g_lcache, sizeof(GV_LargeSpan) * ns);
+    g_lcache_n = 0;
+    g_lcache_bytes = 0;
+    pthread_mutex_unlock(&g_large_lock);
+    for (uint32_t i = 0; i < ns; ++i) {
+        gv_tc_unmap_tagged(spans[i].base, spans[i].len);
+        released += spans[i].len;
+    }
     return released;
 }
 

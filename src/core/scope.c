@@ -279,3 +279,23 @@ GV_Bytes gv_bytes_copy_heap(const void *data, size_t len) {
     bytes.kind = GV_OWN_HEAP;
     return bytes;
 }
+
+static _Thread_local GV_SearchOverride gv_tls_search_override;
+
+GV_SearchOverride gv_search_override_set(GV_SearchOverride next) {
+    GV_SearchOverride prev = gv_tls_search_override;
+    gv_tls_search_override = next;
+    return prev;
+}
+
+void gv_search_override_restore(GV_SearchOverride prev) {
+    gv_tls_search_override = prev;
+}
+
+size_t gv_search_override_ef(void) {
+    return gv_tls_search_override.ef_search;
+}
+
+size_t gv_search_override_nprobe(void) {
+    return gv_tls_search_override.nprobe;
+}

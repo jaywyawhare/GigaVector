@@ -20,15 +20,21 @@ int gv_buf_reserve(GV_Buffer *buf, size_t need) {
         return 0;
     }
 
-    uint8_t *grown = (uint8_t *)gv_arena_alloc(buf->arena, need, 1);
+    GV_Arena *arena = buf->arena;
+    if (buf->data != NULL && buf->data + buf->cap == arena->base + arena->offset &&
+        need - buf->cap <= arena->capacity - arena->offset) {
+        arena->offset += need - buf->cap;
+        buf->cap = need;
+        return 0;
+    }
+
+    uint8_t *grown = (uint8_t *)gv_arena_alloc(arena, need, 1);
     if (grown == NULL) {
         return -1;
     }
-
     if (buf->data != NULL && buf->len > 0) {
         memcpy(grown, buf->data, buf->len);
     }
-
     buf->data = grown;
     buf->cap = need;
     return 0;
