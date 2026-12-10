@@ -93,6 +93,10 @@ int point_id_has(const GV_PointIDMap *map, const char *string_id);
  */
 const char *point_id_reverse_lookup(const GV_PointIDMap *map, size_t internal_index);
 
+/** @brief Copy the string ID of @p internal_index into @p out under the lock; 0 on success, -1 otherwise. */
+int point_id_reverse_lookup_copy(const GV_PointIDMap *map, size_t internal_index,
+                                 char *out, size_t out_size);
+
 /**
  * @brief Generate a random UUID v4 string (RFC 4122).
  *

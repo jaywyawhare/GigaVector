@@ -37,6 +37,10 @@ struct GV_MVCCManager {
     size_t ver_count;
     size_t ver_capacity;
 
+    size_t next_vector_index;
+    size_t *vec_pos;
+    size_t vec_pos_capacity;
+
     /* Transaction ID generator (monotonically increasing) */
     uint64_t next_txn_id;
 
@@ -98,13 +102,30 @@ static void txn_free(GV_Transaction *txn);  /* defined below; used by destroy ab
  * (the non-transactional gv_mvcc_is_visible path) has no frozen set, and the
  * caller falls back to the live list.
  */
+/** @brief Binary search for @p id in a sorted array of @p n transaction ids. */
+static int mvcc_sorted_contains(const uint64_t *ids, size_t n, uint64_t id)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (ids[mid] == id) return 1;
+        if (ids[mid] < id) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
+/** @brief qsort comparator for uint64_t transaction ids. */
+static int mvcc_cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
 static int mvcc_in_snapshot(const GV_Transaction *txn, uint64_t id)
 {
     if (!txn || !txn->snapshot_active) return 0;
-    for (size_t i = 0; i < txn->snapshot_active_count; i++) {
-        if (txn->snapshot_active[i] == id) return 1;
-    }
-    return 0;
+    return mvcc_sorted_contains(txn->snapshot_active, txn->snapshot_active_count, id);
 }
 
 static int mvcc_is_active(const GV_MVCCManager *mgr, uint64_t gv_txn_id)
@@ -181,6 +202,32 @@ static int mvcc_grow_versions(GV_MVCCManager *mgr)
     mgr->versions = tmp;
     mgr->ver_capacity = new_cap;
     return 0;
+}
+
+/** @brief Map a fresh vector id to version position @p pos, growing the id table. */
+static int mvcc_assign_vector_index(GV_MVCCManager *mgr, size_t pos, size_t *out_id)
+{
+    size_t id = mgr->next_vector_index;
+    if (id >= mgr->vec_pos_capacity) {
+        size_t new_cap = mgr->vec_pos_capacity == 0 ? MVCC_INIT_CAP : mgr->vec_pos_capacity * 2;
+        size_t *tmp = gv_realloc(mgr->vec_pos, new_cap * sizeof(size_t));
+        if (!tmp)
+            return -1;
+        mgr->vec_pos = tmp;
+        mgr->vec_pos_capacity = new_cap;
+    }
+    mgr->vec_pos[id] = pos;
+    mgr->next_vector_index = id + 1;
+    *out_id = id;
+    return 0;
+}
+
+/** @brief Version position holding @p vector_index, or SIZE_MAX if unknown or reclaimed. */
+static size_t mvcc_version_pos(const GV_MVCCManager *mgr, size_t vector_index)
+{
+    if (vector_index >= mgr->next_vector_index)
+        return SIZE_MAX;
+    return mgr->vec_pos[vector_index];
 }
 
 /**
@@ -297,6 +344,7 @@ void gv_mvcc_destroy(GV_MVCCManager *mgr)
         gv_free(mgr->versions[i].data);
     }
     gv_free(mgr->versions);
+    gv_free(mgr->vec_pos);
 
     GV_TxnEntry *e = mgr->active_txns;
     while (e) {
@@ -358,6 +406,7 @@ GV_Transaction *gv_txn_begin(GV_MVCCManager *mgr)
             for (const GV_TxnEntry *e = mgr->active_txns; e && k < n_active; e = e->next)
                 txn->snapshot_active[k++] = e->gv_txn_id;
             txn->snapshot_active_count = k;
+            qsort(txn->snapshot_active, k, sizeof(uint64_t), mvcc_cmp_u64);
         }
     }
 
@@ -476,8 +525,14 @@ int gv_txn_add_vector(GV_Transaction *txn, const float *data, size_t dimension)
     }
 
     size_t ver_idx = mgr->ver_count;
+    size_t vector_id;
+    if (mvcc_assign_vector_index(mgr, ver_idx, &vector_id) != 0) {
+        pthread_mutex_unlock(&mgr->mutex);
+        gv_free(copy);
+        return -1;
+    }
     GV_MVCCVersion *ver = &mgr->versions[ver_idx];
-    ver->vector_index = ver_idx;
+    ver->vector_index = vector_id;
     ver->create_txn = txn->gv_txn_id;
     ver->delete_txn = 0;
     ver->data = copy;
@@ -512,14 +567,13 @@ int gv_txn_delete_vector(GV_Transaction *txn, size_t vector_index)
 
     pthread_mutex_lock(&mgr->mutex);
 
-    int found = 0;
-    for (size_t i = 0; i < mgr->ver_count; i++) {
+    size_t i = mvcc_version_pos(mgr, vector_index);
+    if (i != SIZE_MAX) {
         GV_MVCCVersion *ver = &mgr->versions[i];
-        if (ver->vector_index != vector_index)
-            continue;
-
-        if (!mvcc_version_visible(mgr, ver, txn->gv_txn_id, txn->snapshot_txn_id, txn))
-            continue;
+        if (!mvcc_version_visible(mgr, ver, txn->gv_txn_id, txn->snapshot_txn_id, txn)) {
+            pthread_mutex_unlock(&mgr->mutex);
+            return -1;
+        }
 
         /* Check for write-write conflict: if another active txn already
          * stamped a pending delete on this version, we must not overwrite it. */
@@ -529,7 +583,6 @@ int gv_txn_delete_vector(GV_Transaction *txn, size_t vector_index)
         }
 
         ver->delete_txn = txn->gv_txn_id;
-        found = 1;
 
         /* Push the tracker under the held lock: after unlock, a concurrent
          * gv_mvcc_gc could realloc/compact versions[], leaving `ver` dangling
@@ -546,11 +599,7 @@ int gv_txn_delete_vector(GV_Transaction *txn, size_t vector_index)
     }
 
     pthread_mutex_unlock(&mgr->mutex);
-
-    if (!found)
-        return -1; /* no visible version to delete */
-
-    return 0;
+    return -1;
 }
 
 int gv_txn_get_vector(const GV_Transaction *txn, size_t vector_index, float *out)
@@ -562,21 +611,18 @@ int gv_txn_get_vector(const GV_Transaction *txn, size_t vector_index, float *out
 
     pthread_mutex_lock(&mgr->mutex);
 
-    for (size_t i = 0; i < mgr->ver_count; i++) {
+    size_t i = mvcc_version_pos(mgr, vector_index);
+    if (i != SIZE_MAX) {
         const GV_MVCCVersion *ver = &mgr->versions[i];
-        if (ver->vector_index != vector_index)
-            continue;
-
-        if (!mvcc_version_visible(mgr, ver, txn->gv_txn_id, txn->snapshot_txn_id, txn))
-            continue;
-
-        memcpy(out, ver->data, ver->dimension * sizeof(float));
-        pthread_mutex_unlock(&mgr->mutex);
-        return 0;
+        if (mvcc_version_visible(mgr, ver, txn->gv_txn_id, txn->snapshot_txn_id, txn)) {
+            memcpy(out, ver->data, ver->dimension * sizeof(float));
+            pthread_mutex_unlock(&mgr->mutex);
+            return 0;
+        }
     }
 
     pthread_mutex_unlock(&mgr->mutex);
-    return -1; /* not found */
+    return -1;
 }
 
 size_t gv_txn_count(const GV_Transaction *txn)
@@ -652,6 +698,29 @@ int gv_mvcc_gc(GV_MVCCManager *mgr)
         if (!remap) { pthread_mutex_unlock(&mgr->mutex); return -1; }
     }
 
+    size_t n_active = 0, n_frozen = 0;
+    for (const GV_TxnEntry *e = mgr->active_txns; e; e = e->next) {
+        n_active++;
+        if (e->txn) n_frozen += e->txn->snapshot_active_count;
+    }
+    uint64_t *ids = NULL;
+    if (n_active + n_frozen > 0) {
+        ids = (uint64_t *)gv_alloc((n_active + n_frozen) * sizeof(uint64_t));
+        if (!ids) { gv_free(remap); pthread_mutex_unlock(&mgr->mutex); return -1; }
+    }
+    uint64_t *active_ids = ids;
+    uint64_t *frozen_ids = ids ? ids + n_active : NULL;
+    size_t a = 0, f = 0;
+    for (const GV_TxnEntry *e = mgr->active_txns; e; e = e->next) {
+        active_ids[a++] = e->gv_txn_id;
+        if (!e->txn) continue;
+        memcpy(frozen_ids + f, e->txn->snapshot_active,
+               e->txn->snapshot_active_count * sizeof(uint64_t));
+        f += e->txn->snapshot_active_count;
+    }
+    if (n_active > 1) qsort(active_ids, n_active, sizeof(uint64_t), mvcc_cmp_u64);
+    if (n_frozen > 1) qsort(frozen_ids, n_frozen, sizeof(uint64_t), mvcc_cmp_u64);
+
     size_t dst = 0;
     for (size_t src = 0; src < mgr->ver_count; src++) {
         GV_MVCCVersion *ver = &mgr->versions[src];
@@ -667,28 +736,20 @@ int gv_mvcc_gc(GV_MVCCManager *mgr)
          * this check the two rules disagree and GC reclaims a version an open
          * transaction can still read, which is precisely the corruption
          * gcSafety exists to prevent. */
-        int frozen_in_reader = 0;
-        if (ver->delete_txn != 0) {
-            for (const GV_TxnEntry *e = mgr->active_txns; e; e = e->next) {
-                if (mvcc_in_snapshot(e->txn, ver->delete_txn)) {
-                    frozen_in_reader = 1;
-                    break;
-                }
-            }
-        }
-
         if (ver->delete_txn != 0 &&
-            !mvcc_is_active(mgr, ver->delete_txn) &&
-            !frozen_in_reader &&
-            ver->delete_txn < min_active) {
+            ver->delete_txn < min_active &&
+            !mvcc_sorted_contains(active_ids, n_active, ver->delete_txn) &&
+            !mvcc_sorted_contains(frozen_ids, n_frozen, ver->delete_txn)) {
             reclaimable = 1;
         }
 
         if (reclaimable) {
+            mgr->vec_pos[ver->vector_index] = SIZE_MAX;
             gv_free(ver->data);
             ver->data = NULL;
             if (remap) remap[src] = SIZE_MAX;
         } else {
+            mgr->vec_pos[ver->vector_index] = dst;
             if (remap) remap[src] = dst;
             if (dst != src)
                 mgr->versions[dst] = mgr->versions[src];
@@ -716,6 +777,7 @@ int gv_mvcc_gc(GV_MVCCManager *mgr)
         }
         gv_free(remap);
     }
+    gv_free(ids);
 
     mgr->ver_count = dst;
 

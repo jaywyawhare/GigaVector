@@ -143,23 +143,6 @@ static int nv_ensure_capacity(GV_NamedVectorStore *store, size_t required) {
     return 0;
 }
 
-/**
- * @brief Compute distance between two raw float vectors using the
- *        GV_DistanceType enum.  Wraps distance() by constructing
- *        temporary GV_Vector structs.
- */
-static float nv_compute_distance(const float *a, const float *b,
-                                     size_t dimension, int distance_type) {
-    GV_Vector va, vb;
-    va.dimension = dimension;
-    va.data      = (float *)a;  /* const-cast safe: distance only reads */
-    va.metadata  = NULL;
-    vb.dimension = dimension;
-    vb.data      = (float *)b;
-    vb.metadata  = NULL;
-    return distance(&va, &vb, (GV_DistanceType)distance_type);
-}
-
 GV_NamedVectorStore *named_vectors_create(void) {
     GV_NamedVectorStore *store = (GV_NamedVectorStore *)gv_calloc(1, sizeof(GV_NamedVectorStore));
     if (!store) return NULL;
@@ -458,22 +441,29 @@ int named_vectors_search(const GV_NamedVectorStore *store, const char *field_nam
     }
     size_t heap_size = 0;
 
-    for (size_t i = 0; i < store->point_count; i++) {
-        if (!store->point_alive[i]) continue;
-        if (i >= field->capacity || !field->occupied[i]) continue;
-
-        const float *vec = field->vectors + i * field->dimension;
-        float dist = nv_compute_distance(query, vec, field->dimension,
-                                             field->distance_type);
-
-        nv_heap_push(heap, &heap_size, k, (GV_NVHeapItem){dist, i});
+    enum { NV_BLK = 64 };
+    const float *rows[NV_BLK];
+    size_t ids[NV_BLK];
+    float dists[NV_BLK];
+    size_t limit = store->point_count < field->capacity ? store->point_count : field->capacity;
+    GV_DistanceType metric = (GV_DistanceType)field->distance_type;
+    for (size_t i = 0; i < limit;) {
+        size_t nb = 0;
+        for (; i < limit && nb < NV_BLK; i++) {
+            if (!store->point_alive[i] || !field->occupied[i]) continue;
+            rows[nb] = field->vectors + i * field->dimension;
+            ids[nb++] = i;
+        }
+        gv_distance_gather(query, rows, nb, field->dimension, metric, dists);
+        for (size_t j = 0; j < nb; j++)
+            nv_heap_push(heap, &heap_size, k, (GV_NVHeapItem){dists[j], ids[j]});
     }
 
     int n = (int)heap_size;
     for (int i = n - 1; i >= 0; i--) {
         results[i].point_index = heap[0].idx;
         results[i].distance    = heap[0].dist;
-        results[i].field_name  = field->name;
+        results[i].field_name  = field_name;
 
         heap[0] = heap[heap_size - 1];
         heap_size--;
@@ -487,27 +477,41 @@ int named_vectors_search(const GV_NamedVectorStore *store, const char *field_nam
     return n;
 }
 
+/** @brief Locate a live point's field vector; caller holds store->rwlock. */
+static const float *nv_lookup_locked(const GV_NamedVectorStore *store, size_t point_id,
+                                     const char *field_name, size_t *out_dim) {
+    if (point_id >= store->point_count || !store->point_alive[point_id]) return NULL;
+    const GV_NVField *f = nv_find_field(store, field_name);
+    if (!f || point_id >= f->capacity || !f->occupied[point_id]) return NULL;
+    *out_dim = f->dimension;
+    return f->vectors + point_id * f->dimension;
+}
+
 const float *named_vectors_get(const GV_NamedVectorStore *store, size_t point_id,
                                    const char *field_name) {
     if (!store || !field_name) return NULL;
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&store->rwlock);
-
-    if (point_id >= store->point_count || !store->point_alive[point_id]) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&store->rwlock);
-        return NULL;
-    }
-
-    const GV_NVField *f = nv_find_field(store, field_name);
-    if (!f || point_id >= f->capacity || !f->occupied[point_id]) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&store->rwlock);
-        return NULL;
-    }
-
-    const float *ptr = f->vectors + point_id * f->dimension;
-
+    size_t dim;
+    const float *ptr = nv_lookup_locked(store, point_id, field_name, &dim);
     pthread_rwlock_unlock((pthread_rwlock_t *)&store->rwlock);
     return ptr;
+}
+
+int named_vectors_get_copy(const GV_NamedVectorStore *store, size_t point_id,
+                           const char *field_name, float *out, size_t out_dim) {
+    if (!store || !field_name || !out) return -1;
+
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&store->rwlock);
+    size_t dim = 0;
+    const float *ptr = nv_lookup_locked(store, point_id, field_name, &dim);
+    int rc = -1;
+    if (ptr && dim <= out_dim) {
+        memcpy(out, ptr, dim * sizeof(float));
+        rc = (int)dim;
+    }
+    pthread_rwlock_unlock((pthread_rwlock_t *)&store->rwlock);
+    return rc;
 }
 
 size_t named_vectors_count(const GV_NamedVectorStore *store) {

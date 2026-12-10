@@ -154,52 +154,42 @@ static void emb_clear_deleted(GV_EmbeddedDB *db, size_t idx) {
     db->deleted[idx / 8] &= (uint8_t)~(1U << (idx % 8));
 }
 
-static float emb_distance_euclidean(const float *a, const float *b, size_t dim) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < dim; ++i) {
-        float d = a[i] - b[i];
-        sum += d * d;
-    }
-    return sqrtf(sum);
-}
-
-static float emb_distance_cosine(const float *a, const float *b, size_t dim) {
-    float dot = 0.0f, na = 0.0f, nb = 0.0f;
-    for (size_t i = 0; i < dim; ++i) {
-        dot += a[i] * b[i];
-        na  += a[i] * a[i];
-        nb  += b[i] * b[i];
-    }
-    na = sqrtf(na);
-    nb = sqrtf(nb);
-    if (na == 0.0f || nb == 0.0f) return 0.0f;
-    return 1.0f - (dot / (na * nb));
-}
-
-static float emb_distance_dot(const float *a, const float *b, size_t dim) {
-    float dot = 0.0f;
-    for (size_t i = 0; i < dim; ++i) {
-        dot += a[i] * b[i];
-    }
-    return -dot;
-}
-
-static float emb_distance_manhattan(const float *a, const float *b, size_t dim) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < dim; ++i) {
-        float d = a[i] - b[i];
-        sum += (d < 0.0f) ? -d : d;
-    }
-    return sum;
+/** @brief Clamp an embedded distance selector to a GV_DistanceType (unknown -> EUCLIDEAN). */
+static GV_DistanceType emb_metric(int dist_type) {
+    return (dist_type >= GV_DISTANCE_EUCLIDEAN && dist_type <= GV_DISTANCE_JACCARD)
+               ? (GV_DistanceType)dist_type : GV_DISTANCE_EUCLIDEAN;
 }
 
 static float emb_compute_distance(const float *a, const float *b, size_t dim, int dist_type) {
-    switch (dist_type) {
-        case GV_DISTANCE_EUCLIDEAN:  return emb_distance_euclidean(a, b, dim);
-        case GV_DISTANCE_COSINE:     return emb_distance_cosine(a, b, dim);
-        case GV_DISTANCE_DOT_PRODUCT:return emb_distance_dot(a, b, dim);
-        case GV_DISTANCE_MANHATTAN:  return emb_distance_manhattan(a, b, dim);
-        default:                     return emb_distance_euclidean(a, b, dim);
+    return gv_distance_raw(a, b, dim, emb_metric(dist_type));
+}
+
+/** @brief Pop a max-heap into out[] in ascending distance order; empties the heap. */
+static size_t emb_heap_drain(GV_EmbeddedHeapItem *heap, size_t size, GV_EmbeddedHeapItem *out) {
+    size_t n = size;
+    for (size_t i = n; i-- > 0;) {
+        out[i] = heap[0];
+        heap[0] = heap[--size];
+        if (size > 0) emb_heap_sift_down(heap, size, 0);
+    }
+    return n;
+}
+
+/** @brief Exact top-k over all live rows, scored in blocks with the batched kernels. */
+static void emb_brute_search(const GV_EmbeddedDB *db, const float *query, int dist_type,
+                             size_t k, GV_EmbeddedHeapItem *heap, size_t *heap_size,
+                             size_t skip) {
+    enum { BLK = 64 };
+    float d[BLK];
+    GV_DistanceType m = emb_metric(dist_type);
+    for (size_t base = 0; base < db->count; base += BLK) {
+        size_t n = db->count - base < BLK ? db->count - base : BLK;
+        gv_distance_rows(query, db->vectors + base * db->dimension, n, db->dimension, m, d);
+        for (size_t j = 0; j < n; ++j) {
+            size_t i = base + j;
+            if (i == skip || emb_is_deleted(db, i)) continue;
+            emb_heap_push(heap, heap_size, k, (GV_EmbeddedHeapItem){d[j], i});
+        }
     }
 }
 
@@ -353,13 +343,7 @@ static int emb_hnsw_insert(GV_EmbeddedDB *db, size_t vec_idx) {
         candidates = (GV_EmbeddedHeapItem *)gv_alloc(ef * sizeof(GV_EmbeddedHeapItem));
         if (!candidates) return -1;
 
-        for (size_t i = 0; i < db->count; ++i) {
-            if (i == vec_idx) continue;
-            if (emb_is_deleted(db, i)) continue;
-
-            float dist = emb_distance_euclidean(new_vec, db->vectors + i * db->dimension, db->dimension);
-            emb_heap_push(candidates, &cand_count, ef, (GV_EmbeddedHeapItem){dist, i});
-        }
+        emb_brute_search(db, new_vec, GV_DISTANCE_EUCLIDEAN, ef, candidates, &cand_count, vec_idx);
     }
 
     size_t connect_count = cand_count < h->M ? cand_count : h->M;
@@ -367,16 +351,7 @@ static int emb_hnsw_insert(GV_EmbeddedDB *db, size_t vec_idx) {
     if (cand_count > 0) {
         GV_EmbeddedHeapItem *sorted = (GV_EmbeddedHeapItem *)gv_alloc(cand_count * sizeof(GV_EmbeddedHeapItem));
         if (sorted) {
-            memcpy(sorted, candidates, cand_count * sizeof(GV_EmbeddedHeapItem));
-            for (size_t i = 0; i < cand_count; ++i) {
-                for (size_t j = i + 1; j < cand_count; ++j) {
-                    if (sorted[j].dist < sorted[i].dist) {
-                        GV_EmbeddedHeapItem tmp = sorted[i];
-                        sorted[i] = sorted[j];
-                        sorted[j] = tmp;
-                    }
-                }
-            }
+            emb_heap_drain(candidates, cand_count, sorted);
 
             for (size_t c = 0; c < connect_count; ++c) {
                 size_t neighbor_idx = sorted[c].idx;
@@ -855,27 +830,22 @@ int embedded_search(const GV_EmbeddedDB *db, const float *query, size_t k,
             return -1;
         }
     } else {
-        for (size_t i = 0; i < db->count; ++i) {
-            if (emb_is_deleted(db, i)) continue;
-            float dist = emb_compute_distance(query, db->vectors + i * db->dimension,
-                                               db->dimension, distance_type);
-            emb_heap_push(heap, &heap_size, k, (GV_EmbeddedHeapItem){dist, i});
-        }
+        emb_brute_search(db, query, distance_type, k, heap, &heap_size, (size_t)-1);
     }
 
-    int n = (int)heap_size;
-    for (int i = n - 1; i >= 0; --i) {
-        results[i].index    = heap[0].idx;
-        results[i].distance = heap[0].dist;
-        heap[0] = heap[heap_size - 1];
-        heap_size--;
-        if (heap_size > 0) {
-            emb_heap_sift_down(heap, heap_size, 0);
-        }
+    GV_EmbeddedHeapItem *sorted = (GV_EmbeddedHeapItem *)gv_alloc((heap_size ? heap_size : 1) * sizeof(GV_EmbeddedHeapItem));
+    if (!sorted) {
+        gv_free(heap);
+        return -1;
     }
-
+    size_t n = emb_heap_drain(heap, heap_size, sorted);
+    for (size_t i = 0; i < n; ++i) {
+        results[i].index    = sorted[i].idx;
+        results[i].distance = sorted[i].dist;
+    }
+    gv_free(sorted);
     gv_free(heap);
-    return n;
+    return (int)n;
 }
 
 int embedded_delete(GV_EmbeddedDB *db, size_t index) {

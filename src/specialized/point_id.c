@@ -11,6 +11,7 @@
 #include "core/utils.h"
 
 #include "specialized/point_id.h"
+#include "security/crypto.h"
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -385,6 +386,29 @@ const char *point_id_reverse_lookup(const GV_PointIDMap *map, size_t internal_in
     return result;
 }
 
+int point_id_reverse_lookup_copy(const GV_PointIDMap *map, size_t internal_index,
+                                 char *out, size_t out_size)
+{
+    if (!map || !out || out_size == 0) {
+        return -1;
+    }
+
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&map->rwlock);
+
+    int rc = -1;
+    if (internal_index < map->reverse.capacity && map->reverse.ids[internal_index]) {
+        const char *id = map->reverse.ids[internal_index];
+        size_t len = strlen(id);
+        if (len < out_size) {
+            memcpy(out, id, len + 1);
+            rc = 0;
+        }
+    }
+
+    pthread_rwlock_unlock((pthread_rwlock_t *)&map->rwlock);
+    return rc;
+}
+
 int point_id_generate_uuid(char *buf, size_t buf_size)
 {
     if (!buf || buf_size < GV_POINTID_UUID_BUF_MIN) {
@@ -392,15 +416,7 @@ int point_id_generate_uuid(char *buf, size_t buf_size)
     }
 
     uint8_t bytes[16];
-    int have_random = 0;
-
-    FILE *fp = fopen("/dev/urandom", "rb");
-    if (fp) {
-        if (fread(bytes, 1, 16, fp) == 16) {
-            have_random = 1;
-        }
-        fclose(fp);
-    }
+    int have_random = gv_secure_random_bytes(bytes, sizeof(bytes)) == 0;
 
     /* Fallback: time-based seeding with a simple LCG. */
     if (!have_random) {

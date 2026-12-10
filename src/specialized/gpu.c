@@ -7,8 +7,10 @@
  */
 
 #include "specialized/gpu.h"
+#include "search/distance.h"
 #include "core/memory.h"
 #include "storage/database.h"
+#include "storage/soa_storage.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -461,41 +463,10 @@ void gpu_index_destroy(GV_GPUIndex *index) {
     gv_free(index);
 }
 
-static float cpu_euclidean_distance(const float *a, const float *b, size_t dim) {
-    float sum = 0;
-    for (size_t i = 0; i < dim; i++) {
-        float diff = a[i] - b[i];
-        sum += diff * diff;
-    }
-    return sqrtf(sum);
-}
-
-static float cpu_cosine_distance(const float *a, const float *b, size_t dim,
-                                  float norm_a, float norm_b) {
-    float dot = 0;
-    for (size_t i = 0; i < dim; i++) {
-        dot += a[i] * b[i];
-    }
-    if (norm_a > 0 && norm_b > 0) {
-        return 1.0f - (dot / (norm_a * norm_b));
-    }
-    return 1.0f;
-}
-
-static float cpu_dot_product(const float *a, const float *b, size_t dim) {
-    float dot = 0;
-    for (size_t i = 0; i < dim; i++) {
-        dot += a[i] * b[i];
-    }
-    return -dot;  /* Negative for min-heap compatibility */
-}
-
-static float cpu_manhattan_distance(const float *a, const float *b, size_t dim) {
-    float sum = 0;
-    for (size_t i = 0; i < dim; i++) {
-        sum += fabsf(a[i] - b[i]);
-    }
-    return sum;
+/** @brief Map a GPU metric onto the shared distance contract (unknown -> EUCLIDEAN). */
+static GV_DistanceType gpu_metric(GV_GPUDistanceMetric m) {
+    return (m >= GV_GPU_EUCLIDEAN && m <= GV_GPU_MANHATTAN) ? (GV_DistanceType)m
+                                                            : GV_DISTANCE_EUCLIDEAN;
 }
 
 int gpu_compute_distances(GV_GPUContext *ctx, const float *queries,
@@ -512,48 +483,10 @@ int gpu_compute_distances(GV_GPUContext *ctx, const float *queries,
     }
 #endif
 
-    /* CPU fallback */
+    GV_DistanceType m = gpu_metric(metric);
     for (size_t q = 0; q < num_queries; q++) {
-        const float *query = queries + q * dimension;
-
-        /* Precompute query norm for cosine */
-        float query_norm = 0;
-        if (metric == GV_GPU_COSINE) {
-            for (size_t i = 0; i < dimension; i++) {
-                query_norm += query[i] * query[i];
-            }
-            query_norm = sqrtf(query_norm);
-        }
-
-        for (size_t v = 0; v < num_vectors; v++) {
-            const float *vec = database + v * dimension;
-            float dist;
-
-            switch (metric) {
-                case GV_GPU_EUCLIDEAN:
-                    dist = cpu_euclidean_distance(query, vec, dimension);
-                    break;
-                case GV_GPU_COSINE: {
-                    float vec_norm = 0;
-                    for (size_t i = 0; i < dimension; i++) {
-                        vec_norm += vec[i] * vec[i];
-                    }
-                    vec_norm = sqrtf(vec_norm);
-                    dist = cpu_cosine_distance(query, vec, dimension, query_norm, vec_norm);
-                    break;
-                }
-                case GV_GPU_DOT_PRODUCT:
-                    dist = cpu_dot_product(query, vec, dimension);
-                    break;
-                case GV_GPU_MANHATTAN:
-                    dist = cpu_manhattan_distance(query, vec, dimension);
-                    break;
-                default:
-                    dist = cpu_euclidean_distance(query, vec, dimension);
-            }
-
-            distances[q * num_vectors + v] = dist;
-        }
+        gv_distance_rows(queries + q * dimension, database, num_vectors, dimension, m,
+                         distances + q * num_vectors);
     }
 
     ctx->stats.total_distance_computations += num_queries * num_vectors;
@@ -571,6 +504,8 @@ int gpu_index_compute_distances(GV_GPUIndex *index, const float *queries,
                                      index->vectors, index->count,
                                      index->dimension, metric, distances);
 }
+
+#define GPU_CPU_BLOCK 256
 
 /* Simple insertion sort for maintaining top-k */
 static void insert_result(size_t *indices, float *distances, size_t k,
@@ -614,8 +549,9 @@ int gpu_knn_search(GV_GPUContext *ctx, const float *queries,
     }
 #endif
 
-    /* CPU fallback - brute force k-NN */
     size_t k = params->k;
+    GV_DistanceType m = gpu_metric(params->metric);
+    float block[GPU_CPU_BLOCK];
 
     for (size_t q = 0; q < num_queries; q++) {
         const float *query = queries + q * dimension;
@@ -627,49 +563,14 @@ int gpu_knn_search(GV_GPUContext *ctx, const float *queries,
             q_distances[i] = FLT_MAX;
         }
 
-        float query_norm = 0;
-        if (params->metric == GV_GPU_COSINE) {
-            for (size_t i = 0; i < dimension; i++) {
-                query_norm += query[i] * query[i];
-            }
-            query_norm = sqrtf(query_norm);
-        }
-
         size_t count = 0;
-
-        for (size_t v = 0; v < num_vectors; v++) {
-            const float *vec = database + v * dimension;
-            float dist;
-
-            switch (params->metric) {
-                case GV_GPU_EUCLIDEAN:
-                    dist = cpu_euclidean_distance(query, vec, dimension);
-                    break;
-                case GV_GPU_COSINE: {
-                    float vec_norm = 0;
-                    for (size_t i = 0; i < dimension; i++) {
-                        vec_norm += vec[i] * vec[i];
-                    }
-                    vec_norm = sqrtf(vec_norm);
-                    dist = cpu_cosine_distance(query, vec, dimension, query_norm, vec_norm);
-                    break;
-                }
-                case GV_GPU_DOT_PRODUCT:
-                    dist = cpu_dot_product(query, vec, dimension);
-                    break;
-                case GV_GPU_MANHATTAN:
-                    dist = cpu_manhattan_distance(query, vec, dimension);
-                    break;
-                default:
-                    dist = cpu_euclidean_distance(query, vec, dimension);
+        for (size_t base = 0; base < num_vectors; base += GPU_CPU_BLOCK) {
+            size_t n = num_vectors - base < GPU_CPU_BLOCK ? num_vectors - base : GPU_CPU_BLOCK;
+            gv_distance_rows(query, database + base * dimension, n, dimension, m, block);
+            for (size_t j = 0; j < n; j++) {
+                if (params->radius > 0 && block[j] > params->radius) continue;
+                insert_result(q_indices, q_distances, k, base + j, block[j], &count);
             }
-
-            /* Range filter */
-            if (params->radius > 0 && dist > params->radius) {
-                continue;
-            }
-
-            insert_result(q_indices, q_distances, k, v, dist, &count);
         }
     }
 
@@ -729,19 +630,27 @@ int gpu_batch_search(GV_GPUContext *ctx, GV_Database *db,
     if (!ctx || !db || !queries || !indices || !distances) return -1;
     if (num_queries == 0 || k == 0) return -1;
 
-    size_t count = database_count(db);
     size_t dimension = database_dimension(db);
 
-    if (count == 0) return -1;
-
-    float *vectors = gv_alloc(count * dimension * sizeof(float));
-    if (!vectors) return -1;
-
-    for (size_t i = 0; i < count; i++) {
-        const float *v = database_get_vector(db, i);
-        if (v) {
-            memcpy(vectors + i * dimension, v, dimension * sizeof(float));
+    pthread_rwlock_rdlock(&db->rwlock);
+    size_t total = db->count;
+    float *vectors = total ? gv_alloc(total * dimension * sizeof(float)) : NULL;
+    size_t *live_ids = total ? gv_alloc(total * sizeof(size_t)) : NULL;
+    size_t count = 0;
+    if (vectors && live_ids) {
+        for (size_t i = 0; i < total; i++) {
+            const float *v = database_get_vector(db, i);
+            if (!v || soa_storage_is_deleted(db->soa_storage, i) == 1) continue;
+            memcpy(vectors + count * dimension, v, dimension * sizeof(float));
+            live_ids[count++] = i;
         }
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+
+    if (!vectors || !live_ids || count == 0) {
+        gv_free(vectors);
+        gv_free(live_ids);
+        return -1;
     }
 
     GV_GPUSearchParams params = {
@@ -753,8 +662,14 @@ int gpu_batch_search(GV_GPUContext *ctx, GV_Database *db,
 
     int result = gpu_knn_search(ctx, queries, num_queries, vectors,
                                     count, dimension, &params, indices, distances);
+    if (result == 0) {
+        for (size_t i = 0; i < num_queries * k; i++) {
+            if (indices[i] < count) indices[i] = live_ids[indices[i]];
+        }
+    }
 
     gv_free(vectors);
+    gv_free(live_ids);
     return result;
 }
 
@@ -887,11 +802,13 @@ int gpu_train_ivfpq(GV_GPUContext *ctx, const float *vectors,
     size_t *assignments = gv_calloc(num_vectors, sizeof(size_t));
     size_t *counts = gv_calloc(num_centroids, sizeof(size_t));
     float *new_centroids = gv_calloc(num_centroids * dimension, sizeof(float));
+    float *cdist = gv_alloc(num_centroids * sizeof(float));
 
-    if (!assignments || !counts || !new_centroids) {
+    if (!assignments || !counts || !new_centroids || !cdist) {
         gv_free(assignments);
         gv_free(counts);
         gv_free(new_centroids);
+        gv_free(cdist);
         return -1;
     }
 
@@ -901,14 +818,11 @@ int gpu_train_ivfpq(GV_GPUContext *ctx, const float *vectors,
             float min_dist = FLT_MAX;
             size_t best = 0;
 
+            gv_distance_rows(vectors + v * dimension, centroids, num_centroids, dimension,
+                             GV_DISTANCE_EUCLIDEAN, cdist);
             for (size_t c = 0; c < num_centroids; c++) {
-                float dist = cpu_euclidean_distance(
-                    vectors + v * dimension,
-                    centroids + c * dimension,
-                    dimension
-                );
-                if (dist < min_dist) {
-                    min_dist = dist;
+                if (cdist[c] < min_dist) {
+                    min_dist = cdist[c];
                     best = c;
                 }
             }
@@ -939,6 +853,7 @@ int gpu_train_ivfpq(GV_GPUContext *ctx, const float *vectors,
     gv_free(assignments);
     gv_free(counts);
     gv_free(new_centroids);
+    gv_free(cdist);
 
     /*
      * Train PQ codebooks properly: one independent k-means per subquantizer.

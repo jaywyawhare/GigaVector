@@ -8,11 +8,6 @@
 
 #include "specialized/quantization.h"
 #include "core/utils.h"
-#include "core/config.h"   /* cpu_has_feature: POPCNT must be runtime-gated */
-
-#ifdef __POPCNT__
-#include <popcntintrin.h>
-#endif
 
 /* File format constants */
 #define GV_QUANT_MAGIC_0 'G'
@@ -44,25 +39,6 @@ struct GV_QuantCodebook {
     int    use_rabitq;
     uint64_t rabitq_seed;
 };
-
-/* Popcount helper */
-static size_t popcount64(uint64_t x) {
-#ifdef __POPCNT__
-    /* POPCNT instruction - only legal if the RUNNING CPU advertises it.
-     * POPCNT ships with SSE4.2 on x86, so gate on that (matches binary_quant). */
-    if (cpu_has_feature(GV_CPU_FEATURE_SSE4_2)) {
-        return (size_t)_mm_popcnt_u64(x);
-    }
-#endif
-    {
-        size_t count = 0;
-        while (x) {
-            count += (x & 1);
-            x >>= 1;
-        }
-        return count;
-    }
-}
 
 /* Simple xorshift64 PRNG (deterministic, no global state) */
 static uint64_t xorshift64(uint64_t *state) {
@@ -433,6 +409,32 @@ int quant_encode(const GV_QuantCodebook *cb, const float *vector,
     return 0;
 }
 
+/** @brief Dequantize dimension @p d of a scalar (non-binary) code. */
+static float quant_decode_scalar(const GV_QuantCodebook *cb, const uint8_t *codes, size_t d) {
+    uint8_t q;
+    switch (cb->type) {
+    case GV_QUANT_TERNARY:
+        q = (codes[d / 4] >> (6 - (d * 2) % 8)) & 0x03;
+        if (q == 2) return cb->std_vals[d];
+        if (q == 0) return -cb->std_vals[d];
+        return 0.0f;
+    case GV_QUANT_2BIT:
+        q = (codes[d / 4] >> (6 - (d * 2) % 8)) & 0x03;
+        break;
+    case GV_QUANT_4BIT:
+        q = (d % 2 == 0) ? (codes[d / 2] >> 4) & 0x0F : codes[d / 2] & 0x0F;
+        break;
+    case GV_QUANT_8BIT:
+        q = codes[d];
+        break;
+    default:
+        return 0.0f;
+    }
+    float lo, hi;
+    get_quant_range(cb, d, &lo, &hi);
+    return scalar_dequantize_value(q, lo, hi, quant_levels(cb->type));
+}
+
 int quant_decode(const GV_QuantCodebook *cb, const uint8_t *codes,
                     size_t dimension, float *output) {
     if (!cb || !codes || !output) return -1;
@@ -457,191 +459,214 @@ int quant_decode(const GV_QuantCodebook *cb, const uint8_t *codes,
         break;
     }
 
-    case GV_QUANT_TERNARY: {
+    case GV_QUANT_TERNARY:
+    case GV_QUANT_2BIT:
+    case GV_QUANT_4BIT:
+    case GV_QUANT_8BIT:
         for (size_t d = 0; d < dimension; d++) {
-            size_t bit_pos = d * 2;
-            size_t byte_idx = bit_pos / 8;
-            size_t shift = 6 - (bit_pos % 8);
-            uint8_t code = (codes[byte_idx] >> shift) & 0x03;
-            if (code == 2) {
-                output[d] = cb->std_vals[d];  /* +1 scaled by std */
-            } else if (code == 0) {
-                output[d] = -cb->std_vals[d]; /* -1 scaled by std */
-            } else {
-                output[d] = 0.0f;
-            }
+            output[d] = quant_decode_scalar(cb, codes, d);
         }
         break;
-    }
-
-    case GV_QUANT_2BIT: {
-        size_t levels = quant_levels(GV_QUANT_2BIT);
-        for (size_t d = 0; d < dimension; d++) {
-            size_t bit_pos = d * 2;
-            size_t byte_idx = bit_pos / 8;
-            size_t shift = 6 - (bit_pos % 8);
-            uint8_t q = (codes[byte_idx] >> shift) & 0x03;
-            float lo, hi;
-            get_quant_range(cb, d, &lo, &hi);
-            output[d] = scalar_dequantize_value(q, lo, hi, levels);
-        }
-        break;
-    }
-
-    case GV_QUANT_4BIT: {
-        size_t levels = quant_levels(GV_QUANT_4BIT);
-        for (size_t d = 0; d < dimension; d++) {
-            size_t byte_idx = d / 2;
-            uint8_t q;
-            if (d % 2 == 0) {
-                q = (codes[byte_idx] >> 4) & 0x0F;
-            } else {
-                q = codes[byte_idx] & 0x0F;
-            }
-            float lo, hi;
-            get_quant_range(cb, d, &lo, &hi);
-            output[d] = scalar_dequantize_value(q, lo, hi, levels);
-        }
-        break;
-    }
-
-    case GV_QUANT_8BIT: {
-        size_t levels = quant_levels(GV_QUANT_8BIT);
-        for (size_t d = 0; d < dimension; d++) {
-            float lo, hi;
-            get_quant_range(cb, d, &lo, &hi);
-            output[d] = scalar_dequantize_value(codes[d], lo, hi, levels);
-        }
-        break;
-    }
     }
 
     return 0;
 }
 
-/* Asymmetric distance(float query vs quantized codes) */
+/** @brief Hamming distance between two packed MSB-first bit codes of @p dimension bits. */
+static size_t quant_hamming(const uint8_t *a_codes, const uint8_t *b_codes,
+                            size_t code_bytes, size_t dimension) {
+    size_t hamming = 0;
+    size_t full_u64 = code_bytes / 8;
+    for (size_t i = 0; i < full_u64; i++) {
+        uint64_t a, b;
+        memcpy(&a, a_codes + i * 8, sizeof(a));
+        memcpy(&b, b_codes + i * 8, sizeof(b));
+        hamming += gv_popcount64(a ^ b);
+    }
+    for (size_t i = full_u64 * 8; i < code_bytes; i++) {
+        hamming += gv_popcount64((uint64_t)(a_codes[i] ^ b_codes[i]));
+    }
+
+    size_t tail_bits = dimension % 8;
+    if (tail_bits > 0 && code_bytes > 0) {
+        uint8_t mask = (uint8_t)(0xFF << (8 - tail_bits));
+        uint8_t last_xor = (a_codes[code_bytes - 1] ^ b_codes[code_bytes - 1]);
+        hamming = hamming - gv_popcount64((uint64_t)last_xor) + gv_popcount64((uint64_t)(last_xor & mask));
+    }
+    return hamming;
+}
+
+/** @brief Level index of dimension @p d inside a packed code of @p type. */
+static inline size_t quant_code_level(GV_QuantType type, const uint8_t *codes, size_t d) {
+    switch (type) {
+    case GV_QUANT_BINARY:  return (codes[d / 8] >> (7 - (d % 8))) & 1u;
+    case GV_QUANT_TERNARY:
+    case GV_QUANT_2BIT:    return (codes[d / 4] >> (6 - (d * 2) % 8)) & 0x03u;
+    case GV_QUANT_4BIT:    return (d % 2 == 0) ? (codes[d / 2] >> 4) & 0x0Fu : codes[d / 2] & 0x0Fu;
+    case GV_QUANT_8BIT:    return codes[d];
+    }
+    return 0;
+}
+
+/** @brief Reconstructed value of level @p l in dimension @p d (binary: +-1/sqrt(dim) in the rotated space). */
+static float quant_level_value(const GV_QuantCodebook *cb, size_t d, size_t l, size_t levels) {
+    if (cb->type == GV_QUANT_BINARY) {
+        float mag = 1.0f / sqrtf((float)cb->dimension);
+        return l ? mag : -mag;
+    }
+    if (cb->type == GV_QUANT_TERNARY) {
+        if (l == 2) return cb->std_vals[d];
+        if (l == 0) return -cb->std_vals[d];
+        return 0.0f;
+    }
+    float lo, hi;
+    get_quant_range(cb, d, &lo, &hi);
+    return scalar_dequantize_value((uint8_t)l, lo, hi, levels);
+}
+
+int quant_prepare_query_metric(const GV_QuantCodebook *cb, const float *query, size_t dimension,
+                               GV_DistanceType metric, GV_QuantQuery *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!cb || !query || dimension != cb->dimension) return -1;
+
+    out->cb = cb;
+    out->dimension = dimension;
+    out->levels = quant_levels(cb->type);
+    out->metric = metric;
+
+    if (cb->type == GV_QUANT_BINARY &&
+        (metric == GV_DISTANCE_EUCLIDEAN || metric == GV_DISTANCE_HAMMING)) {
+        out->qcodes = (uint8_t *)gv_calloc(quant_code_size(cb, dimension), sizeof(uint8_t));
+        if (!out->qcodes || quant_encode(cb, query, dimension, out->qcodes) != 0) {
+            quant_query_destroy(out);
+            return -1;
+        }
+        return 0;
+    }
+
+    const float *q = query;
+    float *rotated = NULL;
+    if (cb->type == GV_QUANT_BINARY && cb->use_rabitq && cb->rotation) {
+        rotated = (float *)gv_alloc(dimension * sizeof(float));
+        if (!rotated) return -1;
+        apply_rotation(cb->rotation, query, rotated, dimension);
+        q = rotated;
+    }
+
+    size_t levels = out->levels;
+    int need_aux = metric == GV_DISTANCE_COSINE || metric == GV_DISTANCE_JACCARD;
+    out->dist_table = (float *)gv_alloc(dimension * levels * sizeof(float));
+    out->aux_table = need_aux ? (float *)gv_alloc(dimension * levels * sizeof(float)) : NULL;
+    if (!out->dist_table || (need_aux && !out->aux_table)) {
+        gv_free(rotated);
+        quant_query_destroy(out);
+        return -1;
+    }
+
+    double qn = 0.0;
+    for (size_t d = 0; d < dimension; d++) {
+        float x = q[d];
+        qn += (double)x * x;
+        for (size_t l = 0; l < levels; l++) {
+            float r = quant_level_value(cb, d, l, levels);
+            float t;
+            switch (metric) {
+            case GV_DISTANCE_MANHATTAN:   t = fabsf(x - r); break;
+            case GV_DISTANCE_DOT_PRODUCT:
+            case GV_DISTANCE_COSINE:
+            case GV_DISTANCE_JACCARD:     t = x * r; break;
+            case GV_DISTANCE_HAMMING:     t = ((x > 0.0f) != (r > 0.0f)) ? 1.0f : 0.0f; break;
+            case GV_DISTANCE_EUCLIDEAN:
+            default:                      t = (x - r) * (x - r); break;
+            }
+            out->dist_table[d * levels + l] = t;
+            if (need_aux) out->aux_table[d * levels + l] = r * r;
+        }
+    }
+    out->query_norm_sq = (float)qn;
+    gv_free(rotated);
+    return 0;
+}
+
+int quant_prepare_query(const GV_QuantCodebook *cb, const float *query,
+                        size_t dimension, GV_QuantQuery *out) {
+    return quant_prepare_query_metric(cb, query, dimension, GV_DISTANCE_EUCLIDEAN, out);
+}
+
+void quant_query_destroy(GV_QuantQuery *query) {
+    if (!query) return;
+    gv_free(query->qcodes);
+    gv_free(query->dist_table);
+    gv_free(query->aux_table);
+    query->qcodes = NULL;
+    query->dist_table = NULL;
+    query->aux_table = NULL;
+}
+
+float quant_distance_prepared(const GV_QuantQuery *query, const uint8_t *codes) {
+    if (!query || !query->cb || !codes) return NAN;
+    const GV_QuantCodebook *cb = query->cb;
+    size_t dimension = query->dimension;
+
+    if (query->qcodes) {
+        return (float)quant_hamming(query->qcodes, codes,
+                                    quant_code_size(cb, dimension), dimension);
+    }
+    const float *table = query->dist_table;
+    if (!table) return NAN;
+    size_t levels = query->levels;
+    float sum = 0.0f, aux = 0.0f;
+    if (cb->type == GV_QUANT_8BIT) {
+        for (size_t d = 0; d < dimension; d++) sum += table[d * levels + codes[d]];
+        if (query->aux_table)
+            for (size_t d = 0; d < dimension; d++) aux += query->aux_table[d * levels + codes[d]];
+    } else {
+        for (size_t d = 0; d < dimension; d++) {
+            size_t l = quant_code_level(cb->type, codes, d);
+            if (l >= levels) l = levels - 1;
+            sum += table[d * levels + l];
+            if (query->aux_table) aux += query->aux_table[d * levels + l];
+        }
+    }
+
+    switch (query->metric) {
+    case GV_DISTANCE_DOT_PRODUCT:
+        return -sum;
+    case GV_DISTANCE_COSINE: {
+        float denom = sqrtf(query->query_norm_sq) * sqrtf(aux);
+        return denom > 0.0f ? 1.0f - sum / denom : 1.0f;
+    }
+    case GV_DISTANCE_JACCARD: {
+        float denom = query->query_norm_sq + aux - sum;
+        if (denom <= 0.0f) return 0.0f;
+        float t = sum / denom;
+        if (t > 1.0f) t = 1.0f; else if (t < 0.0f) t = 0.0f;
+        return 1.0f - t;
+    }
+    case GV_DISTANCE_MANHATTAN:
+    case GV_DISTANCE_HAMMING:
+        return sum;
+    case GV_DISTANCE_EUCLIDEAN:
+    default:
+        return sqrtf(sum);
+    }
+}
+
+float quant_distance_metric(const GV_QuantCodebook *cb, const float *query, size_t dimension,
+                            const uint8_t *codes, GV_DistanceType metric) {
+    if (!codes) return NAN;
+    GV_QuantQuery prepared;
+    if (quant_prepare_query_metric(cb, query, dimension, metric, &prepared) != 0) return NAN;
+    float dist = quant_distance_prepared(&prepared, codes);
+    quant_query_destroy(&prepared);
+    return dist;
+}
 
 float quant_distance(const GV_QuantCodebook *cb, const float *query,
                         size_t dimension, const uint8_t *codes) {
-    if (!cb || !query || !codes) return -1.0f;
-    if (dimension != cb->dimension) return -1.0f;
-
-    /* For binary/RaBitQ: encode the query, then compute Hamming. */
-    if (cb->type == GV_QUANT_BINARY) {
-        size_t code_bytes = quant_code_size(cb, dimension);
-        uint8_t *qcodes = (uint8_t *)gv_calloc(code_bytes, sizeof(uint8_t));
-        if (!qcodes) return -1.0f;
-
-        if (quant_encode(cb, query, dimension, qcodes) != 0) {
-            gv_free(qcodes);
-            return -1.0f;
-        }
-
-        size_t hamming = 0;
-        size_t full_u64 = code_bytes / 8;
-        for (size_t i = 0; i < full_u64; i++) {
-            /* codes/qcodes may be unaligned (stride is (dim+7)/8, rarely a
-             * multiple of 8); copy into aligned temporaries to avoid a
-             * misaligned load (UB / faults on strict-alignment archs). */
-            uint64_t a, b;
-            memcpy(&a, qcodes + i * 8, sizeof(a));
-            memcpy(&b, codes + i * 8, sizeof(b));
-            hamming += popcount64(a ^ b);
-        }
-        for (size_t i = full_u64 * 8; i < code_bytes; i++) {
-            hamming += popcount64((uint64_t)(qcodes[i] ^ codes[i]));
-        }
-
-        /* Mask out padding bits in the last byte. */
-        size_t tail_bits = dimension % 8;
-        if (tail_bits > 0 && code_bytes > 0) {
-            uint8_t mask = (uint8_t)(0xFF << (8 - tail_bits));
-            uint8_t last_xor = (qcodes[code_bytes - 1] ^ codes[code_bytes - 1]);
-            size_t masked_pop = popcount64((uint64_t)(last_xor & mask));
-            size_t full_pop   = popcount64((uint64_t)last_xor);
-            hamming = hamming - full_pop + masked_pop;
-        }
-
-        gv_free(qcodes);
-        return (float)hamming;
-    }
-
-    /* For scalar types: use a lookup-table approach.  For each dimension
-     * pre-compute the squared difference between the query component and
-     * every possible reconstructed level, then simply look up by code.  */
-    size_t levels = quant_levels(cb->type);
-    size_t bpv = bits_per_value(cb->type);
-
-    /* Build per-dimension distance table. */
-    float *dist_table = (float *)gv_alloc(dimension * levels * sizeof(float));
-    if (!dist_table) return -1.0f;
-
-    for (size_t d = 0; d < dimension; d++) {
-        float lo, hi;
-        get_quant_range(cb, d, &lo, &hi);
-        for (size_t l = 0; l < levels; l++) {
-            float recon;
-            if (cb->type == GV_QUANT_TERNARY) {
-                if (l == 2)      recon =  cb->std_vals[d];
-                else if (l == 0) recon = -cb->std_vals[d];
-                else             recon =  0.0f;
-            } else {
-                recon = scalar_dequantize_value((uint8_t)l, lo, hi, levels);
-            }
-            float diff = query[d] - recon;
-            dist_table[d * levels + l] = diff * diff;
-        }
-    }
-
-    /* Accumulate distance by extracting each code. */
-    float dist_sq = 0.0f;
-
-    switch (cb->type) {
-
-    case GV_QUANT_TERNARY: /* fall through */
-    case GV_QUANT_2BIT: {
-        for (size_t d = 0; d < dimension; d++) {
-            size_t bit_pos = d * 2;
-            size_t byte_idx = bit_pos / 8;
-            size_t shift = 6 - (bit_pos % 8);
-            uint8_t q = (codes[byte_idx] >> shift) & 0x03;
-            /* For TERNARY levels==3 a 2-bit field can decode to 3 (only 0/1/2 are
-             * ever written); a corrupt/external code would index one past the
-             * per-dimension block. Clamp to the valid range. */
-            if (q >= levels) q = (uint8_t)(levels - 1);
-            dist_sq += dist_table[d * levels + q];
-        }
-        break;
-    }
-
-    case GV_QUANT_4BIT: {
-        for (size_t d = 0; d < dimension; d++) {
-            size_t byte_idx = d / 2;
-            uint8_t q;
-            if (d % 2 == 0) {
-                q = (codes[byte_idx] >> 4) & 0x0F;
-            } else {
-                q = codes[byte_idx] & 0x0F;
-            }
-            dist_sq += dist_table[d * levels + q];
-        }
-        break;
-    }
-
-    case GV_QUANT_8BIT: {
-        for (size_t d = 0; d < dimension; d++) {
-            dist_sq += dist_table[d * levels + codes[d]];
-        }
-        break;
-    }
-
-    default:
-        break;
-    }
-
-    (void)bpv;
-    gv_free(dist_table);
-    return dist_sq;
+    float d = quant_distance_metric(cb, query, dimension, codes, GV_DISTANCE_EUCLIDEAN);
+    return isnan(d) ? -1.0f : d;
 }
 
 /* Symmetric distance(both quantized) */
@@ -652,61 +677,17 @@ float quant_distance_qq(const GV_QuantCodebook *cb,
     if (!cb || !codes_a || !codes_b) return -1.0f;
     if (dimension != cb->dimension) return -1.0f;
 
-    /* Binary / RaBitQ: Hamming distance. */
     if (cb->type == GV_QUANT_BINARY) {
-        size_t code_bytes = quant_code_size(cb, dimension);
-        size_t hamming = 0;
-        size_t full_u64 = code_bytes / 8;
-
-        for (size_t i = 0; i < full_u64; i++) {
-            /* codes_a/codes_b may be unaligned (stride is (dim+7)/8, rarely a
-             * multiple of 8); copy into aligned temporaries to avoid a
-             * misaligned load (UB / faults on strict-alignment archs). */
-            uint64_t a, b;
-            memcpy(&a, codes_a + i * 8, sizeof(a));
-            memcpy(&b, codes_b + i * 8, sizeof(b));
-            hamming += popcount64(a ^ b);
-        }
-        for (size_t i = full_u64 * 8; i < code_bytes; i++) {
-            hamming += popcount64((uint64_t)(codes_a[i] ^ codes_b[i]));
-        }
-
-        size_t tail_bits = dimension % 8;
-        if (tail_bits > 0 && code_bytes > 0) {
-            uint8_t mask = (uint8_t)(0xFF << (8 - tail_bits));
-            uint8_t last_xor = (codes_a[code_bytes - 1] ^ codes_b[code_bytes - 1]);
-            size_t masked_pop = popcount64((uint64_t)(last_xor & mask));
-            size_t full_pop   = popcount64((uint64_t)last_xor);
-            hamming = hamming - full_pop + masked_pop;
-        }
-        return (float)hamming;
-    }
-
-    /* Scalar types: decode both, compute squared Euclidean. */
-    float *buf_a = (float *)gv_alloc(dimension * sizeof(float));
-    float *buf_b = (float *)gv_alloc(dimension * sizeof(float));
-    if (!buf_a || !buf_b) {
-        gv_free(buf_a);
-        gv_free(buf_b);
-        return -1.0f;
-    }
-
-    if (quant_decode(cb, codes_a, dimension, buf_a) != 0 ||
-        quant_decode(cb, codes_b, dimension, buf_b) != 0) {
-        gv_free(buf_a);
-        gv_free(buf_b);
-        return -1.0f;
+        return (float)quant_hamming(codes_a, codes_b, quant_code_size(cb, dimension), dimension);
     }
 
     float dist_sq = 0.0f;
     for (size_t d = 0; d < dimension; d++) {
-        float diff = buf_a[d] - buf_b[d];
+        float diff = quant_decode_scalar(cb, codes_a, d) - quant_decode_scalar(cb, codes_b, d);
         dist_sq += diff * diff;
     }
 
-    gv_free(buf_a);
-    gv_free(buf_b);
-    return dist_sq;
+    return sqrtf(dist_sq);
 }
 
 int quant_codebook_save(const GV_QuantCodebook *cb, const char *path) {

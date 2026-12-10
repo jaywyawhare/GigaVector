@@ -7,16 +7,15 @@
 
 #include "specialized/dedup.h"
 
-/* Linked-list node for hash bucket chaining */
-typedef struct GV_DedupBucketNode {
-    size_t index;                    /**< Index into the flat vectors array. */
-    struct GV_DedupBucketNode *next; /**< Next node in the chain. */
-} GV_DedupBucketNode;
-
-/* One LSH hash table: array of bucket heads */
 typedef struct {
-    GV_DedupBucketNode **buckets;  /**< Array of bucket head pointers. */
-    size_t num_buckets;            /**< Number of buckets (1 << hash_bits). */
+    size_t *indices;
+    size_t count;
+    size_t capacity;
+} GV_DedupBucket;
+
+typedef struct {
+    GV_DedupBucket *buckets;
+    size_t num_buckets;
 } GV_DedupHashTable;
 
 /* Internal (full) definition of the opaque GV_DedupIndex */
@@ -36,6 +35,10 @@ struct GV_DedupIndex {
 
     /* Per-table hash structures */
     GV_DedupHashTable *tables;     /**< Array of num_hash_tables tables. */
+
+    uint32_t *bucket_scratch;
+    uint32_t *seen_epoch;
+    uint32_t epoch;
 };
 
 /* PRNG helpers (xorshift64) */
@@ -94,24 +97,60 @@ static uint32_t dedup_hash_vector(const float *data,
     return hash;
 }
 
-/* Bucket helpers */
-static int dedup_bucket_add(GV_DedupHashTable *table, uint32_t bucket_idx, size_t vec_index) {
-    GV_DedupBucketNode *node = (GV_DedupBucketNode *)gv_alloc(sizeof(GV_DedupBucketNode));
-    if (node == NULL) {
-        return -1;
+static float dedup_l2_distance_sq(const float *a, const float *b, size_t dimension);
+
+/** @brief Append @p vec_index to a bucket, growing its array geometrically. */
+static int dedup_bucket_add(GV_DedupBucket *bucket, size_t vec_index) {
+    if (bucket->count >= bucket->capacity) {
+        size_t new_cap = bucket->capacity == 0 ? 4 : bucket->capacity * 2;
+        size_t *grown = (size_t *)gv_realloc(bucket->indices, new_cap * sizeof(size_t));
+        if (grown == NULL) {
+            return -1;
+        }
+        bucket->indices = grown;
+        bucket->capacity = new_cap;
     }
-    node->index = vec_index;
-    node->next = table->buckets[bucket_idx];
-    table->buckets[bucket_idx] = node;
+    bucket->indices[bucket->count++] = vec_index;
     return 0;
 }
 
-static void dedup_bucket_free_chain(GV_DedupBucketNode *head) {
-    while (head != NULL) {
-        GV_DedupBucketNode *next = head->next;
-        gv_free(head);
-        head = next;
+/** @brief Compute the bucket of @p data in every table into dedup->bucket_scratch. */
+static void dedup_compute_buckets(GV_DedupIndex *dedup, const float *data) {
+    for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
+        uint32_t h = dedup_hash_vector(data, dedup->dimension, dedup->hyperplanes,
+                                       t, dedup->config.hash_bits);
+        dedup->bucket_scratch[t] = h % (uint32_t)dedup->tables[t].num_buckets;
     }
+}
+
+/** @brief Start a fresh candidate-dedup pass; returns the epoch marking "seen". */
+static uint32_t dedup_next_epoch(GV_DedupIndex *dedup) {
+    if (++dedup->epoch == 0) {
+        memset(dedup->seen_epoch, 0, dedup->capacity * sizeof(uint32_t));
+        dedup->epoch = 1;
+    }
+    return dedup->epoch;
+}
+
+/** @brief Newest-first scan of the precomputed buckets for a vector within epsilon of @p data. */
+static int dedup_find(GV_DedupIndex *dedup, const float *data) {
+    float eps_sq = dedup->config.epsilon * dedup->config.epsilon;
+    uint32_t epoch = dedup_next_epoch(dedup);
+    for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
+        const GV_DedupBucket *bucket = &dedup->tables[t].buckets[dedup->bucket_scratch[t]];
+        for (size_t n = bucket->count; n-- > 0;) {
+            size_t idx = bucket->indices[n];
+            if (idx >= dedup->count || dedup->seen_epoch[idx] == epoch) {
+                continue;
+            }
+            dedup->seen_epoch[idx] = epoch;
+            const float *existing = dedup->vectors + idx * dedup->dimension;
+            if (dedup_l2_distance_sq(data, existing, dedup->dimension) <= eps_sq) {
+                return (int)idx;
+            }
+        }
+    }
+    return -1;
 }
 
 /* L2 squared distance */
@@ -124,14 +163,13 @@ static float dedup_l2_distance_sq(const float *a, const float *b, size_t dimensi
     return sum;
 }
 
-/* Insert a vector index into all hash tables */
+/** @brief Insert @p vec_index into every table at the precomputed buckets, all or nothing. */
 static int dedup_insert_into_tables(GV_DedupIndex *dedup, size_t vec_index) {
-    const float *data = dedup->vectors + vec_index * dedup->dimension;
     for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
-        uint32_t h = dedup_hash_vector(data, dedup->dimension, dedup->hyperplanes,
-                                       t, dedup->config.hash_bits);
-        uint32_t bucket_idx = h % dedup->tables[t].num_buckets;
-        if (dedup_bucket_add(&dedup->tables[t], bucket_idx, vec_index) != 0) {
+        if (dedup_bucket_add(&dedup->tables[t].buckets[dedup->bucket_scratch[t]], vec_index) != 0) {
+            while (t-- > 0) {
+                dedup->tables[t].buckets[dedup->bucket_scratch[t]].count--;
+            }
             return -1;
         }
     }
@@ -176,16 +214,15 @@ GV_DedupIndex *dedup_create(size_t dimension, const GV_DedupConfig *config) {
     dedup->capacity = 256;
     dedup->count = 0;
     dedup->vectors = (float *)gv_alloc(dedup->capacity * dimension * sizeof(float));
-    if (dedup->vectors == NULL) {
-        gv_free(dedup);
-        return NULL;
-    }
-
+    dedup->seen_epoch = (uint32_t *)gv_calloc(dedup->capacity, sizeof(uint32_t));
+    dedup->bucket_scratch = (uint32_t *)gv_calloc(dedup->config.num_hash_tables, sizeof(uint32_t));
     size_t hp_count = dedup->config.num_hash_tables * dedup->config.hash_bits * dimension;
     dedup->hyperplanes = (float *)gv_alloc(hp_count * sizeof(float));
-    if (dedup->hyperplanes == NULL) {
-        gv_free(dedup->vectors);
-        gv_free(dedup);
+    dedup->tables = (GV_DedupHashTable *)gv_calloc(dedup->config.num_hash_tables,
+                                                 sizeof(GV_DedupHashTable));
+    if (!dedup->vectors || !dedup->seen_epoch || !dedup->bucket_scratch ||
+        !dedup->hyperplanes || !dedup->tables) {
+        dedup_destroy(dedup);
         return NULL;
     }
     dedup_generate_hyperplanes(dedup->hyperplanes,
@@ -194,29 +231,13 @@ GV_DedupIndex *dedup_create(size_t dimension, const GV_DedupConfig *config) {
                                dimension,
                                dedup->config.seed);
 
-    dedup->tables = (GV_DedupHashTable *)gv_calloc(dedup->config.num_hash_tables,
-                                                 sizeof(GV_DedupHashTable));
-    if (dedup->tables == NULL) {
-        gv_free(dedup->hyperplanes);
-        gv_free(dedup->vectors);
-        gv_free(dedup);
-        return NULL;
-    }
-
     for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
-        dedup->tables[t].num_buckets = num_buckets;
-        dedup->tables[t].buckets = (GV_DedupBucketNode **)gv_calloc(num_buckets,
-                                                                   sizeof(GV_DedupBucketNode *));
+        dedup->tables[t].buckets = (GV_DedupBucket *)gv_calloc(num_buckets, sizeof(GV_DedupBucket));
         if (dedup->tables[t].buckets == NULL) {
-            for (size_t i = 0; i < t; ++i) {
-                gv_free(dedup->tables[i].buckets);
-            }
-            gv_free(dedup->tables);
-            gv_free(dedup->hyperplanes);
-            gv_free(dedup->vectors);
-            gv_free(dedup);
+            dedup_destroy(dedup);
             return NULL;
         }
+        dedup->tables[t].num_buckets = num_buckets;
     }
 
     return dedup;
@@ -229,16 +250,16 @@ void dedup_destroy(GV_DedupIndex *dedup) {
 
     if (dedup->tables != NULL) {
         for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
-            if (dedup->tables[t].buckets != NULL) {
-                for (size_t b = 0; b < dedup->tables[t].num_buckets; ++b) {
-                    dedup_bucket_free_chain(dedup->tables[t].buckets[b]);
-                }
-                gv_free(dedup->tables[t].buckets);
+            for (size_t b = 0; b < dedup->tables[t].num_buckets; ++b) {
+                gv_free(dedup->tables[t].buckets[b].indices);
             }
+            gv_free(dedup->tables[t].buckets);
         }
         gv_free(dedup->tables);
     }
 
+    gv_free(dedup->bucket_scratch);
+    gv_free(dedup->seen_epoch);
     gv_free(dedup->hyperplanes);
     gv_free(dedup->vectors);
     gv_free(dedup);
@@ -255,37 +276,8 @@ int dedup_check(GV_DedupIndex *dedup, const float *data, size_t dimension) {
         return -1;
     }
 
-    float eps_sq = dedup->config.epsilon * dedup->config.epsilon;
-
-    /* Collect candidate set from all hash tables (de-duplicate with a seen array) */
-    int *seen = (int *)gv_calloc(dedup->count, sizeof(int));
-    if (seen == NULL) {
-        return -1;
-    }
-
-    for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
-        uint32_t h = dedup_hash_vector(data, dimension, dedup->hyperplanes,
-                                       t, dedup->config.hash_bits);
-        uint32_t bucket_idx = h % dedup->tables[t].num_buckets;
-
-        GV_DedupBucketNode *node = dedup->tables[t].buckets[bucket_idx];
-        while (node != NULL) {
-            size_t idx = node->index;
-            if (idx < dedup->count && !seen[idx]) {
-                seen[idx] = 1;
-                const float *existing = dedup->vectors + idx * dedup->dimension;
-                float dist_sq = dedup_l2_distance_sq(data, existing, dimension);
-                if (dist_sq <= eps_sq) {
-                    gv_free(seen);
-                    return (int)idx;
-                }
-            }
-            node = node->next;
-        }
-    }
-
-    gv_free(seen);
-    return -1;
+    dedup_compute_buckets(dedup, data);
+    return dedup_find(dedup, data);
 }
 
 int dedup_insert(GV_DedupIndex *dedup, const float *data, size_t dimension) {
@@ -296,11 +288,10 @@ int dedup_insert(GV_DedupIndex *dedup, const float *data, size_t dimension) {
         return -1;
     }
 
-    int dup = dedup_check(dedup, data, dimension);
-    if (dup >= 0) {
-        return 1; /* duplicate found */
+    dedup_compute_buckets(dedup, data);
+    if (dedup->count > 0 && dedup_find(dedup, data) >= 0) {
+        return 1;
     }
-    /* dup == -1 could mean "unique" or "error on empty index"; either way we insert. */
 
     if (dedup->count >= dedup->capacity) {
         size_t new_capacity = dedup->capacity * 2;
@@ -310,6 +301,14 @@ int dedup_insert(GV_DedupIndex *dedup, const float *data, size_t dimension) {
             return -1;
         }
         dedup->vectors = new_vectors;
+        uint32_t *new_seen = (uint32_t *)gv_realloc(dedup->seen_epoch,
+                                                    new_capacity * sizeof(uint32_t));
+        if (new_seen == NULL) {
+            return -1;
+        }
+        memset(new_seen + dedup->capacity, 0,
+               (new_capacity - dedup->capacity) * sizeof(uint32_t));
+        dedup->seen_epoch = new_seen;
         dedup->capacity = new_capacity;
     }
 
@@ -317,15 +316,13 @@ int dedup_insert(GV_DedupIndex *dedup, const float *data, size_t dimension) {
     memcpy(dedup->vectors + new_index * dedup->dimension,
            data,
            dedup->dimension * sizeof(float));
-    dedup->count++;
 
     if (dedup_insert_into_tables(dedup, new_index) != 0) {
-        /* Roll back the vector append on hash-table failure */
-        dedup->count--;
         return -1;
     }
+    dedup->count++;
 
-    return 0; /* successfully inserted */
+    return 0;
 }
 
 int dedup_scan(GV_DedupIndex *dedup, GV_DedupResult *results, size_t max_results) {
@@ -339,49 +336,31 @@ int dedup_scan(GV_DedupIndex *dedup, GV_DedupResult *results, size_t max_results
     float eps_sq = dedup->config.epsilon * dedup->config.epsilon;
     size_t result_count = 0;
 
-    /*
-     * For each vector i we use LSH to find candidates j > i that are
-     * within epsilon.  A global "pair seen" matrix would be expensive,
-     * so we use a simple per-i seen array for de-duplicating candidates
-     * across tables, and we only report pairs where j > i to avoid
-     * reporting (i,j) and (j,i) both.
-     */
-    for (size_t i = 0; i < dedup->count && result_count < max_results; ++i) {
+    for (size_t i = 0; i < dedup->count; ++i) {
         const float *vec_i = dedup->vectors + i * dedup->dimension;
-
-        int *seen = (int *)gv_calloc(dedup->count, sizeof(int));
-        if (seen == NULL) {
-            return (result_count > 0) ? (int)result_count : -1;
-        }
+        uint32_t epoch = dedup_next_epoch(dedup);
+        dedup_compute_buckets(dedup, vec_i);
 
         for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
-            uint32_t h = dedup_hash_vector(vec_i, dedup->dimension, dedup->hyperplanes,
-                                           t, dedup->config.hash_bits);
-            uint32_t bucket_idx = h % dedup->tables[t].num_buckets;
-
-            GV_DedupBucketNode *node = dedup->tables[t].buckets[bucket_idx];
-            while (node != NULL) {
-                size_t j = node->index;
-                if (j > i && j < dedup->count && !seen[j]) {
-                    seen[j] = 1;
-                    const float *vec_j = dedup->vectors + j * dedup->dimension;
-                    float dist_sq = dedup_l2_distance_sq(vec_i, vec_j, dedup->dimension);
-                    if (dist_sq <= eps_sq) {
-                        results[result_count].original_index = i;
-                        results[result_count].duplicate_index = j;
-                        results[result_count].distance = sqrtf(dist_sq);
-                        result_count++;
-                        if (result_count >= max_results) {
-                            gv_free(seen);
-                            return (int)result_count;
-                        }
+            const GV_DedupBucket *bucket = &dedup->tables[t].buckets[dedup->bucket_scratch[t]];
+            for (size_t n = bucket->count; n-- > 0;) {
+                size_t j = bucket->indices[n];
+                if (j <= i || j >= dedup->count || dedup->seen_epoch[j] == epoch) {
+                    continue;
+                }
+                dedup->seen_epoch[j] = epoch;
+                const float *vec_j = dedup->vectors + j * dedup->dimension;
+                float dist_sq = dedup_l2_distance_sq(vec_i, vec_j, dedup->dimension);
+                if (dist_sq <= eps_sq) {
+                    results[result_count].original_index = i;
+                    results[result_count].duplicate_index = j;
+                    results[result_count].distance = sqrtf(dist_sq);
+                    if (++result_count >= max_results) {
+                        return (int)result_count;
                     }
                 }
-                node = node->next;
             }
         }
-
-        gv_free(seen);
     }
 
     return (int)result_count;
@@ -401,11 +380,9 @@ void dedup_clear(GV_DedupIndex *dedup) {
 
     for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
         for (size_t b = 0; b < dedup->tables[t].num_buckets; ++b) {
-            dedup_bucket_free_chain(dedup->tables[t].buckets[b]);
-            dedup->tables[t].buckets[b] = NULL;
+            dedup->tables[t].buckets[b].count = 0;
         }
     }
 
-    /* Reset vector count (keep the allocated buffer and hyperplanes) */
     dedup->count = 0;
 }

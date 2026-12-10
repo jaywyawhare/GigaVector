@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "search/distance.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -97,10 +98,40 @@ int quant_decode(const GV_QuantCodebook *cb, const uint8_t *codes,
  * @param query     Raw query vector (dimension floats).
  * @param dimension Vector dimensionality (must match codebook).
  * @param codes     Encoded database vector.
- * @return Squared Euclidean distance, or -1.0f on error.
+ * @return Euclidean (true L2) distance, Hamming distance for binary codes, or -1.0f on error.
  */
 float quant_distance(const GV_QuantCodebook *cb, const float *query,
                         size_t dimension, const uint8_t *codes);
+
+/** @brief Query prepared once per search: encoded query or per-dimension lookup tables. */
+typedef struct {
+    const GV_QuantCodebook *cb;
+    size_t   dimension;
+    size_t   levels;
+    uint8_t *qcodes;
+    float   *dist_table;
+    float   *aux_table;      /**< Per-level squared reconstruction (COSINE / JACCARD). */
+    float    query_norm_sq;  /**< Squared query norm. */
+    GV_DistanceType metric;
+} GV_QuantQuery;
+
+/** @brief Prepare @p query for quant_distance_prepared under EUCLIDEAN; 0 on success, -1 on error. */
+int quant_prepare_query(const GV_QuantCodebook *cb, const float *query,
+                        size_t dimension, GV_QuantQuery *out);
+
+/** @brief Prepare @p query for asymmetric lower-is-better distances under @p metric; 0 on success, -1 on error. */
+int quant_prepare_query_metric(const GV_QuantCodebook *cb, const float *query, size_t dimension,
+                               GV_DistanceType metric, GV_QuantQuery *out);
+
+/** @brief Distance of a prepared query to one code under the prepared metric; NAN on error. */
+float quant_distance_prepared(const GV_QuantQuery *query, const uint8_t *codes);
+
+/** @brief One-shot asymmetric distance under @p metric; NAN on error. */
+float quant_distance_metric(const GV_QuantCodebook *cb, const float *query, size_t dimension,
+                            const uint8_t *codes, GV_DistanceType metric);
+
+/** @brief Release a prepared query's buffers. */
+void quant_query_destroy(GV_QuantQuery *query);
 
 /**
  * @brief Compute symmetric distance: both operands are quantized codes.
@@ -112,7 +143,7 @@ float quant_distance(const GV_QuantCodebook *cb, const float *query,
  * @param codes_a First encoded vector.
  * @param codes_b Second encoded vector.
  * @param dimension Vector dimensionality (must match codebook).
- * @return Squared Euclidean distance_compute(or Hamming for binary), or -1.0f on error.
+ * @return Euclidean (true L2) distance (or Hamming for binary), or -1.0f on error.
  */
 float quant_distance_qq(const GV_QuantCodebook *cb,
                            const uint8_t *codes_a, const uint8_t *codes_b,

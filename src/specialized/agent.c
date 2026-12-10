@@ -24,6 +24,7 @@
 #include "multimodal/llm.h"
 #include "features/json.h"
 #include "storage/database.h"
+#include "storage/db_index_ops.h"
 #include "search/distance.h"
 #include "search/filter.h"
 #include "multimodal/embedding.h"
@@ -50,9 +51,10 @@ struct GV_Agent {
     float temperature;
     int max_retries;
     pthread_mutex_t mutex;
+    pthread_mutex_t llm_mutex;
 };
 
-static const char *QUERY_AGENT_SYSTEM_PROMPT =
+static const char *const QUERY_AGENT_SYSTEM_PROMPT =
     "You are a vector database query assistant for GigaVector. "
     "Given a natural language query, you produce a JSON object with the following fields:\n"
     "{\n"
@@ -69,7 +71,7 @@ static const char *QUERY_AGENT_SYSTEM_PROMPT =
     "If no filter is needed, set filter to null.\n"
     "Always respond with valid JSON only, no markdown fences.";
 
-static const char *TRANSFORM_AGENT_SYSTEM_PROMPT =
+static const char *const TRANSFORM_AGENT_SYSTEM_PROMPT =
     "You are a vector database transformation assistant for GigaVector. "
     "Given a natural language instruction describing a data mutation, you produce a JSON object:\n"
     "{\n"
@@ -84,7 +86,7 @@ static const char *TRANSFORM_AGENT_SYSTEM_PROMPT =
     "  - String ops: field CONTAINS \"substr\", field PREFIX \"prefix\"\n\n"
     "Always respond with valid JSON only, no markdown fences.";
 
-static const char *PERSONALIZE_AGENT_SYSTEM_PROMPT =
+static const char *const PERSONALIZE_AGENT_SYSTEM_PROMPT =
     "You are a personalization assistant for GigaVector. "
     "Given a user query and a JSON user profile, you produce a JSON object with "
     "per-attribute boost and demote factors to re-rank search results:\n"
@@ -238,11 +240,12 @@ static GV_AgentResult *result_error(GV_AgentResult *r, const char *fmt, ...) {
  * Sends a system + user message pair and returns the response content string
  * (caller must gv_free).  Returns NULL on failure after all retries.
  */
-static char *llm_call_with_retry(GV_Agent *agent, const char *system_prompt,
-                                 const char *user_message) {
+static char *llm_call_with_retry(GV_Agent *agent, const char *user_message) {
     GV_LLMMessage messages[2];
     messages[0].role = gv_dup_cstr("system");
-    messages[0].content = gv_dup_cstr(system_prompt);
+    pthread_mutex_lock(&agent->mutex);
+    messages[0].content = gv_dup_cstr(agent->system_prompt);
+    pthread_mutex_unlock(&agent->mutex);
     messages[1].role = gv_dup_cstr("user");
     messages[1].content = gv_dup_cstr(user_message);
 
@@ -258,6 +261,7 @@ static char *llm_call_with_retry(GV_Agent *agent, const char *system_prompt,
     int attempts = agent->max_retries + 1;
     char *content = NULL;
 
+    pthread_mutex_lock(&agent->llm_mutex);
     for (int i = 0; i < attempts; i++) {
         GV_LLMResponse response;
         memset(&response, 0, sizeof(response));
@@ -270,6 +274,7 @@ static char *llm_call_with_retry(GV_Agent *agent, const char *system_prompt,
         }
         llm_response_free(&response);
     }
+    pthread_mutex_unlock(&agent->llm_mutex);
 
     gv_free(messages[0].role);
     gv_free(messages[0].content);
@@ -279,14 +284,22 @@ static char *llm_call_with_retry(GV_Agent *agent, const char *system_prompt,
     return content;
 }
 
+/** @brief embedding_generate serialized on llm_mutex (the service keeps unsynchronized error state). */
+static int agent_embed(GV_Agent *agent, const char *text, size_t *dim, float **out) {
+    pthread_mutex_lock(&agent->llm_mutex);
+    int rc = embedding_generate(agent->embed_svc, text, dim, out);
+    pthread_mutex_unlock(&agent->llm_mutex);
+    return rc;
+}
+
 /**
  * @brief Parse a JSON number value, returning a default on failure.
  */
 static double json_get_number_or(const GV_JsonValue *obj, const char *key, double fallback) {
-    GV_JsonValue *val = json_object_get(obj, key);
-    if (val == NULL || !json_is_number(val)) return fallback;
+    GV_JsonValue *val = gv_json_object_get(obj, key);
+    if (val == NULL || !gv_json_is_number(val)) return fallback;
     double out;
-    if (json_get_number(val, &out) != GV_JSON_OK) return fallback;
+    if (gv_json_get_number(val, &out) != GV_JSON_OK) return fallback;
     return out;
 }
 
@@ -294,9 +307,9 @@ static double json_get_number_or(const GV_JsonValue *obj, const char *key, doubl
  * @brief Parse a JSON string value, returning NULL on failure.
  */
 static const char *json_get_string_or_null(const GV_JsonValue *obj, const char *key) {
-    GV_JsonValue *val = json_object_get(obj, key);
-    if (val == NULL || !json_is_string(val)) return NULL;
-    return json_get_string(val);
+    GV_JsonValue *val = gv_json_object_get(obj, key);
+    if (val == NULL || !gv_json_is_string(val)) return NULL;
+    return gv_json_get_string(val);
 }
 
 GV_Agent *agent_create(const void *db, const GV_AgentConfig *config) {
@@ -357,6 +370,13 @@ GV_Agent *agent_create(const void *db, const GV_AgentConfig *config) {
         gv_free(agent);
         return NULL;
     }
+    if (pthread_mutex_init(&agent->llm_mutex, NULL) != 0) {
+        pthread_mutex_destroy(&agent->mutex);
+        gv_free(agent->system_prompt);
+        llm_destroy(agent->llm);
+        gv_free(agent);
+        return NULL;
+    }
 
     return agent;
 }
@@ -365,6 +385,7 @@ void agent_destroy(GV_Agent *agent) {
     if (agent == NULL) return;
 
     pthread_mutex_destroy(&agent->mutex);
+    pthread_mutex_destroy(&agent->llm_mutex);
     llm_destroy(agent->llm);
     gv_free(agent->system_prompt);
     gv_free(agent->schema_json);
@@ -398,24 +419,20 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
         return result_error(result, "agent type must be GV_AGENT_QUERY for query operations");
     }
 
-    pthread_mutex_lock(&agent->mutex);
-
     char user_msg[AGENT_MAX_USER_MSG_SIZE];
     snprintf(user_msg, sizeof(user_msg),
              "Query: \"%s\"\nReturn at most %zu results.", natural_language_query, k);
 
-    char *llm_response = llm_call_with_retry(agent, agent->system_prompt, user_msg);
+    char *llm_response = llm_call_with_retry(agent, user_msg);
     if (llm_response == NULL) {
-        pthread_mutex_unlock(&agent->mutex);
         return result_error(result, "LLM call failed after retries");
     }
 
     GV_JsonError json_err;
-    GV_JsonValue *root = json_parse(llm_response, &json_err);
+    GV_JsonValue *root = gv_json_parse(llm_response, &json_err);
     if (root == NULL) {
-        pthread_mutex_unlock(&agent->mutex);
         result_error(result, "failed to parse LLM JSON response: %s",
-                     json_error_string(json_err));
+                     gv_json_error_string(json_err));
         gv_free(llm_response);
         return result;
     }
@@ -440,29 +457,28 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
     size_t embed_dim = 0;
 
     if (search_text != NULL && agent->embed_svc != NULL) {
-        int embed_rc = embedding_generate(agent->embed_svc, search_text, &embed_dim, &query_vec);
+        int embed_rc = agent_embed(agent, search_text, &embed_dim, &query_vec);
         if (embed_rc != 0 || query_vec == NULL) {
-            json_free(root);
+            gv_json_free(root);
             gv_free(llm_response);
-            pthread_mutex_unlock(&agent->mutex);
             return result_error(result, "embedding generation failed for search text");
         }
     }
 
     /* If no embedding service, try to parse a vector array from the JSON response */
     if (query_vec == NULL) {
-        GV_JsonValue *vec_val = json_object_get(root, "search_vector");
-        if (vec_val != NULL && json_is_array(vec_val)) {
-            size_t vec_len = json_array_length(vec_val);
+        GV_JsonValue *vec_val = gv_json_object_get(root, "search_vector");
+        if (vec_val != NULL && gv_json_is_array(vec_val)) {
+            size_t vec_len = gv_json_array_length(vec_val);
             if (vec_len > 0 && vec_len == agent->db->dimension) {
                 query_vec = (float *)gv_alloc(vec_len * sizeof(float));
                 if (query_vec != NULL) {
                     embed_dim = vec_len;
                     for (size_t i = 0; i < vec_len; i++) {
-                        GV_JsonValue *elem = json_array_get(vec_val, i);
+                        GV_JsonValue *elem = gv_json_array_get(vec_val, i);
                         double v = 0.0;
-                        if (elem && json_is_number(elem)) {
-                            json_get_number(elem, &v);
+                        if (elem && gv_json_is_number(elem)) {
+                            gv_json_get_number(elem, &v);
                         }
                         query_vec[i] = (float)v;
                     }
@@ -471,30 +487,28 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
         }
     }
 
-    json_free(root);
+    gv_json_free(root);
     gv_free(llm_response);
 
     if (query_vec != NULL && embed_dim == agent->db->dimension) {
         GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(effective_k, sizeof(GV_SearchResult));
         if (sr == NULL) {
             gv_free(query_vec);
-            pthread_mutex_unlock(&agent->mutex);
             return result_error(result, "memory allocation failed for search results");
         }
 
         int found;
         if (result->generated_filter != NULL) {
-            found = db_search_with_filter_expr(agent->db, query_vec, effective_k,
+            found = db_search_ids_with_filter_expr(agent->db, query_vec, effective_k,
                                                    sr, dist_type, result->generated_filter);
         } else {
-            found = db_search(agent->db, query_vec, effective_k, sr, dist_type);
+            found = db_search_ids(agent->db, query_vec, effective_k, sr, dist_type);
         }
 
         gv_free(query_vec);
 
         if (found < 0) {
             gv_free(sr);
-            pthread_mutex_unlock(&agent->mutex);
             return result_error(result, "database search failed");
         }
 
@@ -508,21 +522,15 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
             gv_free(result->result_distances);
             result->result_distances = NULL;
             result->result_count = 0;
-            if (found > 0) gv_search_results_free(sr, (size_t)found);
             gv_free(sr);
-            pthread_mutex_unlock(&agent->mutex);
             return result_error(result, "memory allocation failed");
         }
 
         for (int i = 0; i < found; i++) {
-            /* db_search returns a fresh heap copy in .vector unrelated to SoA
-             * storage; the canonical index is .id (subtracting the copy's
-             * pointer from the storage base is undefined and gives garbage). */
             result->result_indices[i] = sr[i].id;
             result->result_distances[i] = sr[i].distance;
         }
 
-        if (found > 0) gv_search_results_free(sr, (size_t)found);
         gv_free(sr);
         result->success = 1;
     } else {
@@ -530,8 +538,33 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
         result_error(result, "could not obtain a valid query vector from LLM response");
     }
 
-    pthread_mutex_unlock(&agent->mutex);
     return result;
+}
+
+/** @brief Indices of live vectors matching @p filter, collected under the DB read lock (caller frees). */
+static size_t *agent_collect_matches(GV_Agent *agent, const GV_Filter *filter, size_t *out_count) {
+    GV_Database *db = agent->db;
+    *out_count = 0;
+    pthread_rwlock_rdlock(&db->rwlock);
+    size_t total = db->count;
+    size_t *matches = total ? (size_t *)gv_alloc(total * sizeof(size_t)) : NULL;
+    if (matches != NULL) {
+        for (size_t i = 0; i < total; i++) {
+            const float *vec_data = database_get_vector(db, i);
+            if (vec_data == NULL) continue;
+
+            GV_Vector tmp_vec;
+            tmp_vec.dimension = db->dimension;
+            tmp_vec.data = (float *)vec_data;
+            tmp_vec.metadata = db->soa_storage ? soa_storage_get_metadata(db->soa_storage, i) : NULL;
+
+            if (filter_eval(filter, &tmp_vec) == 1) {
+                matches[(*out_count)++] = i;
+            }
+        }
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    return matches;
 }
 
 GV_AgentResult *agent_transform(GV_Agent *agent, const char *natural_language_instruction) {
@@ -545,23 +578,19 @@ GV_AgentResult *agent_transform(GV_Agent *agent, const char *natural_language_in
         return result_error(result, "agent type must be GV_AGENT_TRANSFORM for transform operations");
     }
 
-    pthread_mutex_lock(&agent->mutex);
-
     char user_msg[AGENT_MAX_USER_MSG_SIZE];
     snprintf(user_msg, sizeof(user_msg), "Instruction: \"%s\"", natural_language_instruction);
 
-    char *llm_response = llm_call_with_retry(agent, agent->system_prompt, user_msg);
+    char *llm_response = llm_call_with_retry(agent, user_msg);
     if (llm_response == NULL) {
-        pthread_mutex_unlock(&agent->mutex);
         return result_error(result, "LLM call failed after retries");
     }
 
     GV_JsonError json_err;
-    GV_JsonValue *root = json_parse(llm_response, &json_err);
+    GV_JsonValue *root = gv_json_parse(llm_response, &json_err);
     if (root == NULL) {
-        pthread_mutex_unlock(&agent->mutex);
         result_error(result, "failed to parse LLM JSON response: %s",
-                     json_error_string(json_err));
+                     gv_json_error_string(json_err));
         gv_free(llm_response);
         return result;
     }
@@ -577,136 +606,86 @@ GV_AgentResult *agent_transform(GV_Agent *agent, const char *natural_language_in
     gv_free(llm_response);
 
     if (operation == NULL || filter_str == NULL) {
-        json_free(root);
-        pthread_mutex_unlock(&agent->mutex);
+        gv_json_free(root);
         return result_error(result, "LLM response missing 'operation' or 'filter' field");
     }
 
     /* Parse the filter expression to validate it */
     GV_Filter *filter = filter_parse(filter_str);
     if (filter == NULL) {
-        json_free(root);
-        pthread_mutex_unlock(&agent->mutex);
+        gv_json_free(root);
         return result_error(result, "failed to parse filter expression: %s", filter_str);
     }
 
     if (strcmp(operation, "delete") == 0) {
-        size_t total = database_count(agent->db);
-        size_t deleted = 0;
-
-        /* Collect matching indices first to avoid mutation during iteration */
-        size_t *match_indices = (size_t *)gv_alloc(total * sizeof(size_t));
         size_t match_count = 0;
-
-        if (match_indices != NULL) {
-            for (size_t i = 0; i < total; i++) {
-                const float *vec_data = database_get_vector(agent->db, i);
-                if (vec_data == NULL) continue;
-
-                GV_Vector tmp_vec;
-                tmp_vec.dimension = agent->db->dimension;
-                tmp_vec.data = (float *)vec_data;
-                tmp_vec.metadata = NULL;
-
-                if (agent->db->soa_storage != NULL) {
-                    tmp_vec.metadata = soa_storage_get_metadata(agent->db->soa_storage, i);
-                }
-
-                if (filter_eval(filter, &tmp_vec) == 1) {
-                    match_indices[match_count++] = i;
-                }
+        size_t *match_indices = agent_collect_matches(agent, filter, &match_count);
+        size_t deleted = 0;
+        for (size_t j = match_count; j > 0; j--) {
+            if (db_delete_vector_by_index(agent->db, match_indices[j - 1]) == 0) {
+                deleted++;
             }
-
-            /* Delete in reverse order to avoid index shifting issues */
-            for (size_t j = match_count; j > 0; j--) {
-                if (db_delete_vector_by_index(agent->db, match_indices[j - 1]) == 0) {
-                    deleted++;
-                }
-            }
-
-            gv_free(match_indices);
         }
+        gv_free(match_indices);
 
         result->result_count = deleted;
         result->success = 1;
 
     } else if (strcmp(operation, "update") == 0) {
-        GV_JsonValue *update_obj = json_object_get(root, "update_metadata");
-
-        size_t total = database_count(agent->db);
-        size_t updated = 0;
-
-        for (size_t i = 0; i < total; i++) {
-            const float *vec_data = database_get_vector(agent->db, i);
-            if (vec_data == NULL) continue;
-
-            GV_Vector tmp_vec;
-            tmp_vec.dimension = agent->db->dimension;
-            tmp_vec.data = (float *)vec_data;
-            tmp_vec.metadata = NULL;
-
-            if (agent->db->soa_storage != NULL) {
-                tmp_vec.metadata = soa_storage_get_metadata(agent->db->soa_storage, i);
-            }
-
-            if (filter_eval(filter, &tmp_vec) != 1) continue;
-
-            if (update_obj != NULL && json_is_object(update_obj)) {
-                size_t n_keys = json_object_length(update_obj);
-                if (n_keys > 0) {
-                    const char **keys = (const char **)gv_alloc(n_keys * sizeof(const char *));
-                    const char **vals = (const char **)gv_alloc(n_keys * sizeof(const char *));
-                    char **val_copies = (char **)gv_calloc(n_keys, sizeof(char *));
-
-                    if (keys && vals && val_copies) {
-                        size_t ki = 0;
-                        for (size_t e = 0; e < update_obj->data.object.count && ki < n_keys; e++) {
-                            keys[ki] = update_obj->data.object.entries[e].key;
-                            const char *sv = json_get_string(update_obj->data.object.entries[e].value);
-                            if (sv != NULL) {
-                                val_copies[ki] = gv_dup_cstr(sv);
-                                vals[ki] = val_copies[ki];
-                            } else {
-                                /* For non-string values, stringify */
-                                char *s = json_stringify(update_obj->data.object.entries[e].value, 0);
-                                val_copies[ki] = s;
-                                vals[ki] = s ? s : "";
-                            }
-                            ki++;
-                        }
-
-                        if (db_update_vector_metadata(agent->db, i, keys, vals, ki) == 0) {
-                            updated++;
-                        }
-
-                        for (size_t c = 0; c < ki; c++) {
-                            gv_free(val_copies[c]);
-                        }
-                    }
-
-                    gv_free(keys);
-                    gv_free(vals);
-                    gv_free(val_copies);
+        GV_JsonValue *update_obj = gv_json_object_get(root, "update_metadata");
+        int has_updates = update_obj != NULL && gv_json_is_object(update_obj);
+        size_t n_keys = has_updates ? gv_json_object_length(update_obj) : 0;
+        const char **keys = NULL;
+        const char **vals = NULL;
+        char **val_copies = NULL;
+        size_t ki = 0;
+        if (n_keys > 0) {
+            keys = (const char **)gv_alloc(n_keys * sizeof(const char *));
+            vals = (const char **)gv_alloc(n_keys * sizeof(const char *));
+            val_copies = (char **)gv_calloc(n_keys, sizeof(char *));
+            if (keys && vals && val_copies) {
+                for (size_t e = 0; e < update_obj->data.object.count && ki < n_keys; e++) {
+                    const GV_JsonValue *v = update_obj->data.object.entries[e].value;
+                    keys[ki] = update_obj->data.object.entries[e].key;
+                    const char *sv = gv_json_get_string(v);
+                    val_copies[ki] = sv != NULL ? gv_dup_cstr(sv) : gv_json_stringify(v, 0);
+                    vals[ki] = val_copies[ki] ? val_copies[ki] : "";
+                    ki++;
                 }
-            } else {
-                /* No metadata updates specified; just count the match */
+            }
+        }
+
+        size_t match_count = 0;
+        size_t *match_indices = agent_collect_matches(agent, filter, &match_count);
+        size_t updated = 0;
+        for (size_t j = 0; j < match_count; j++) {
+            if (!has_updates) {
+                updated++;
+            } else if (ki > 0 &&
+                       db_update_vector_metadata(agent->db, match_indices[j], keys, vals, ki) == 0) {
                 updated++;
             }
         }
+        gv_free(match_indices);
+
+        for (size_t c = 0; c < ki; c++) {
+            gv_free(val_copies[c]);
+        }
+        gv_free(keys);
+        gv_free(vals);
+        gv_free(val_copies);
 
         result->result_count = updated;
         result->success = 1;
 
     } else {
         filter_destroy(filter);
-        json_free(root);
-        pthread_mutex_unlock(&agent->mutex);
+        gv_json_free(root);
         return result_error(result, "unsupported operation: %s", operation);
     }
 
     filter_destroy(filter);
-    json_free(root);
-    pthread_mutex_unlock(&agent->mutex);
+    gv_json_free(root);
     return result;
 }
 
@@ -739,31 +718,26 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
         return result_error(result, "agent type must be GV_AGENT_PERSONALIZE for personalize operations");
     }
 
-    pthread_mutex_lock(&agent->mutex);
-
     size_t msg_size = strlen(query) + strlen(user_profile_json) + 256;
     char *user_msg = (char *)gv_alloc(msg_size);
     if (user_msg == NULL) {
-        pthread_mutex_unlock(&agent->mutex);
         return result_error(result, "memory allocation failed");
     }
     snprintf(user_msg, msg_size,
              "Query: \"%s\"\nUser profile:\n%s\nReturn at most %zu results.",
              query, user_profile_json, k);
 
-    char *llm_response = llm_call_with_retry(agent, agent->system_prompt, user_msg);
+    char *llm_response = llm_call_with_retry(agent, user_msg);
     gv_free(user_msg);
     if (llm_response == NULL) {
-        pthread_mutex_unlock(&agent->mutex);
         return result_error(result, "LLM call failed after retries");
     }
 
     GV_JsonError json_err;
-    GV_JsonValue *root = json_parse(llm_response, &json_err);
+    GV_JsonValue *root = gv_json_parse(llm_response, &json_err);
     if (root == NULL) {
-        pthread_mutex_unlock(&agent->mutex);
         result_error(result, "failed to parse LLM JSON response: %s",
-                     json_error_string(json_err));
+                     gv_json_error_string(json_err));
         gv_free(llm_response);
         return result;
     }
@@ -785,28 +759,27 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
     size_t embed_dim = 0;
 
     if (search_text != NULL && agent->embed_svc != NULL) {
-        int embed_rc = embedding_generate(agent->embed_svc, search_text, &embed_dim, &query_vec);
+        int embed_rc = agent_embed(agent, search_text, &embed_dim, &query_vec);
         if (embed_rc != 0 || query_vec == NULL) {
-            json_free(root);
-            pthread_mutex_unlock(&agent->mutex);
+            gv_json_free(root);
             return result_error(result, "embedding generation failed for search text");
         }
     }
 
     /* Fallback: try to parse a vector array */
     if (query_vec == NULL) {
-        GV_JsonValue *vec_val = json_object_get(root, "search_vector");
-        if (vec_val != NULL && json_is_array(vec_val)) {
-            size_t vec_len = json_array_length(vec_val);
+        GV_JsonValue *vec_val = gv_json_object_get(root, "search_vector");
+        if (vec_val != NULL && gv_json_is_array(vec_val)) {
+            size_t vec_len = gv_json_array_length(vec_val);
             if (vec_len > 0 && vec_len == agent->db->dimension) {
                 query_vec = (float *)gv_alloc(vec_len * sizeof(float));
                 if (query_vec != NULL) {
                     embed_dim = vec_len;
                     for (size_t i = 0; i < vec_len; i++) {
-                        GV_JsonValue *elem = json_array_get(vec_val, i);
+                        GV_JsonValue *elem = gv_json_array_get(vec_val, i);
                         double v = 0.0;
-                        if (elem && json_is_number(elem)) {
-                            json_get_number(elem, &v);
+                        if (elem && gv_json_is_number(elem)) {
+                            gv_json_get_number(elem, &v);
                         }
                         query_vec[i] = (float)v;
                     }
@@ -817,8 +790,7 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
 
     if (query_vec == NULL || embed_dim != agent->db->dimension) {
         gv_free(query_vec);
-        json_free(root);
-        pthread_mutex_unlock(&agent->mutex);
+        gv_json_free(root);
         return result_error(result, "could not obtain a valid query vector from LLM response");
     }
 
@@ -829,81 +801,72 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
     GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(oversample_k, sizeof(GV_SearchResult));
     if (sr == NULL) {
         gv_free(query_vec);
-        json_free(root);
-        pthread_mutex_unlock(&agent->mutex);
+        gv_json_free(root);
         return result_error(result, "memory allocation failed for search results");
     }
 
     int found;
     if (result->generated_filter != NULL) {
-        found = db_search_with_filter_expr(agent->db, query_vec, oversample_k,
+        found = db_search_ids_with_filter_expr(agent->db, query_vec, oversample_k,
                                                sr, dist_type, result->generated_filter);
     } else {
-        found = db_search(agent->db, query_vec, oversample_k, sr, dist_type);
+        found = db_search_ids(agent->db, query_vec, oversample_k, sr, dist_type);
     }
 
     gv_free(query_vec);
 
     if (found < 0) {
         gv_free(sr);
-        json_free(root);
-        pthread_mutex_unlock(&agent->mutex);
+        gv_json_free(root);
         return result_error(result, "database search failed");
     }
 
-    GV_JsonValue *adjustments = json_object_get(root, "adjustments");
+    GV_JsonValue *adjustments = gv_json_object_get(root, "adjustments");
 
-    PersonalizedEntry *entries = (PersonalizedEntry *)gv_alloc((size_t)found * sizeof(PersonalizedEntry));
-    if (entries == NULL) {
-        if (found > 0) gv_search_results_free(sr, (size_t)found);
+    size_t nfound = (size_t)found;
+    PersonalizedEntry *entries = (PersonalizedEntry *)gv_alloc((nfound ? nfound : 1) * sizeof(PersonalizedEntry));
+    size_t *ids = (size_t *)gv_alloc((nfound ? nfound : 1) * sizeof(size_t));
+    char **values = (char **)gv_alloc((nfound ? nfound : 1) * sizeof(char *));
+    if (entries == NULL || ids == NULL || values == NULL) {
+        gv_free(entries);
+        gv_free(ids);
+        gv_free(values);
         gv_free(sr);
-        json_free(root);
-        pthread_mutex_unlock(&agent->mutex);
+        gv_json_free(root);
         return result_error(result, "memory allocation failed");
     }
 
-    for (int i = 0; i < found; i++) {
+    for (size_t i = 0; i < nfound; i++) {
         entries[i].distance = sr[i].distance;
         entries[i].adjusted_distance = sr[i].distance;
-
-        /* .id is the canonical SoA index; the old pointer subtraction against
-         * storage base was undefined (db_search .vector is a detached copy). */
         entries[i].index = sr[i].id;
+        ids[i] = sr[i].id;
+    }
+    gv_free(sr);
 
-        if (adjustments != NULL && json_is_array(adjustments)) {
-            GV_Metadata *meta = sr[i].vector ? sr[i].vector->metadata : NULL;
-            size_t adj_count = json_array_length(adjustments);
+    size_t adj_count = (adjustments != NULL && gv_json_is_array(adjustments))
+                           ? gv_json_array_length(adjustments) : 0;
+    for (size_t a = 0; a < adj_count && nfound > 0; a++) {
+        GV_JsonValue *adj = gv_json_array_get(adjustments, a);
+        if (adj == NULL || !gv_json_is_object(adj)) continue;
 
-            for (size_t a = 0; a < adj_count; a++) {
-                GV_JsonValue *adj = json_array_get(adjustments, a);
-                if (adj == NULL || !json_is_object(adj)) continue;
+        const char *field = json_get_string_or_null(adj, "field");
+        const char *value = json_get_string_or_null(adj, "value");
+        double boost = json_get_number_or(adj, "boost", 1.0);
+        if (field == NULL || value == NULL || boost <= 0.0) continue;
 
-                const char *field = json_get_string_or_null(adj, "field");
-                const char *value = json_get_string_or_null(adj, "value");
-                double boost = json_get_number_or(adj, "boost", 1.0);
-
-                if (field == NULL || value == NULL) continue;
-
-                GV_Metadata *m = meta;
-                while (m != NULL) {
-                    if (m->key != NULL && m->value != NULL &&
-                        strcmp(m->key, field) == 0 && strcmp(m->value, value) == 0) {
-                        /* Adjust distance: lower distance = more relevant.
-                         * Multiply by inverse of boost so boost > 1 reduces distance. */
-                        if (boost > 0.0) {
-                            entries[i].adjusted_distance *= (float)(1.0 / boost);
-                        }
-                        break;
-                    }
-                    m = m->next;
-                }
+        (void)db_metadata_values_copy(agent->db, ids, nfound, field, values);
+        for (size_t i = 0; i < nfound; i++) {
+            if (values[i] != NULL && strcmp(values[i], value) == 0) {
+                entries[i].adjusted_distance *= (float)(1.0 / boost);
             }
+            gv_free(values[i]);
         }
     }
 
-    if (found > 0) gv_search_results_free(sr, (size_t)found);
-    gv_free(sr);
-    json_free(root);
+    gv_free(ids);
+    gv_free(values);
+    gv_json_free(root);
 
     qsort(entries, (size_t)found, sizeof(PersonalizedEntry), personalized_cmp);
 
@@ -917,7 +880,6 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
         gv_free(result->result_distances);
         result->result_distances = NULL;
         gv_free(entries);
-        pthread_mutex_unlock(&agent->mutex);
         return result_error(result, "memory allocation failed");
     }
 
@@ -930,7 +892,6 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
     result->success = 1;
 
     gv_free(entries);
-    pthread_mutex_unlock(&agent->mutex);
     return result;
 }
 
