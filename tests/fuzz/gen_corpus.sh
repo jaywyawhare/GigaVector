@@ -179,7 +179,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* compression: a real compressor-produced blob decompress() accepts. */
+    /* compression: a real compressor-produced blob gv_decompress() accepts. */
     {
         GV_CompressionConfig ccfg;
         compression_config_init(&ccfg);
@@ -189,7 +189,7 @@ int main(int argc, char **argv) {
             uint8_t in[512];
             for (size_t i = 0; i < sizeof(in); i++) in[i] = (uint8_t)(i & 0x3f);
             uint8_t outbuf[1024];
-            size_t clen = compress(comp, in, sizeof(in), outbuf, sizeof(outbuf));
+            size_t clen = gv_compress(comp, in, sizeof(in), outbuf, sizeof(outbuf));
             if (clen > 0) {
                 char cpath[512];
                 snprintf(cpath, sizeof(cpath),
@@ -278,7 +278,7 @@ open(os.path.join(out, "e_vec_get"), "wb").write(b"\x00/vectors/0")
 print("REST corpus written")
 PYEOF
 
-gcc -O2 -I"$ROOT/include" "$GEN_SRC" -L"$ROOT/build/lib" -lGigaVector -lm -pthread \
+gcc -O2 -I"$ROOT/include" "$GEN_SRC" -L"$ROOT/build/lib" -lGigaVectorInternal -lm -pthread \
     -Wl,-rpath,"$ROOT/build/lib" -o "$GEN_BIN"
 "$GEN_BIN" "$ROOT"
 echo "Corpus written to $ROOT/tests/fuzz/corpus/"

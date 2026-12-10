@@ -891,7 +891,7 @@ cbmc-smoke: lib
 	  b=$(BUILD_DIR)/cbmc-$$(basename $$h .c); \
 	  printf '  %-40s' $$h; \
 	  $(CC) -O0 -g -Wall -Wextra -Iinclude $$h -o $$b $(LIB_DIR)/lib$(LIB_NAME).a \
-	    -lm -pthread >/dev/null 2>&1 || { echo "BUILD FAIL"; exit 1; }; \
+	    -lm -pthread $(CURL_LIBS) $(OPENSSL_LIBS) $(URING_LIBS) >/dev/null 2>&1 || { echo "BUILD FAIL"; exit 1; }; \
 	  $$b >/dev/null 2>&1 || { echo "RUN FAIL"; exit 1; }; \
 	  echo ok; \
 	done

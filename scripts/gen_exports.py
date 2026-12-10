@@ -4,7 +4,8 @@
 Exported = global symbols DEFINED in the given objects whose name is either
   * gv_-prefixed (the namespaced API, and everything the Python cdef binds), or
   * declared by the public umbrella header include/gigavector.h, or
-  * referenced by the Python CFFI cdef (python/src/gigavector/_ffi.py),
+  * referenced by the Python CFFI cdef (python/src/gigavector/_ffi.py) or by
+    the ITF replay drivers' cdefs (specs/replay/*.py),
 minus the DENY set (internal names that collide with well-known libraries;
 they stay local until renamed).
 
@@ -27,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 UMBRELLA = "gigavector.h"
 FFI_REL = Path("python") / "src" / "gigavector" / "_ffi.py"
+REPLAY_GLOB = "specs/replay/*.py"
 
 DENY = {"compress", "uncompress"}
 DENY_PREFIX = ("json_",)
@@ -64,7 +66,7 @@ def cdef_names(ffi_path: Path) -> set[str]:
     if not ffi_path.exists():
         return set()
     text = ffi_path.read_text(errors="replace")
-    m = re.search(r'ffi\.cdef\(\s*"""(.*?)"""', text, re.S)
+    m = re.search(r'(?:ffi\.cdef\(|\bCDEF\s*=)\s*"""(.*?)"""', text, re.S)
     if not m:
         return set()
     body = re.sub(r"/\*.*?\*/|//[^\n]*", "", m.group(1), flags=re.S)
@@ -127,6 +129,8 @@ def main() -> int:
     if not ffi_path.exists():
         ffi_path = root.parent / "src" / "gigavector" / "_ffi.py"
     cdef = cdef_names(ffi_path)
+    for replay in sorted(root.glob(REPLAY_GLOB)):
+        cdef |= cdef_names(replay)
     public = header_names(args.cc, root / "include") | cdef
 
     if args.check:
@@ -134,7 +138,7 @@ def main() -> int:
         missing = sorted(n for n in cdef if n not in exported)
         leaked = sorted(n for n in exported if denied(n))
         for n in missing:
-            print(f"MISSING export required by _ffi.py: {n}")
+            print(f"MISSING export required by a cdef: {n}")
         for n in leaked:
             print(f"LEAKED internal symbol: {n}")
         print(f"{len(exported)} exported symbols, {len(missing)} missing, {len(leaked)} leaked")
