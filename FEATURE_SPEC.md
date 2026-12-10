@@ -225,8 +225,9 @@ scores available after ANN.
 `WHERE vector_distance(a.embedding, $query) < 0.5`.
 
 **New functions:**
-- `cypher_register_vector_functions(ctx, dimension)` - register in Cypher context
-  after which `vector_distance(prop_ref, $query_param)` and variants are supported
+- `vector_distance(prop_ref, $query_param[, metric])` and the
+  `vector_distance_l2` / `vector_distance_cosine` variants, built into every
+  Cypher engine (no registration step)
 - `cypher_vector_distance(stored, stored_dim, query, query_dim, type)` - compute
   L2, cosine, dot, or Hamming distance
 - `cypher_parse_vecdist_type(s)` - parse "l2"/"euclidean"/"cosine"/"dot"/"hamming"

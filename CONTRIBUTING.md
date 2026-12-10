@@ -104,6 +104,15 @@ The enforced hooks are defined in `.pre-commit-config.yaml`:
 
 - `ruff` (`--fix`) and `ruff-format` — Python lint + formatting for `python/`.
 - `clang-format` — C/C++ formatting.
+- `formal-coverage`: every `src/*.c` must be classified in `specs/coverage.yml`.
+- `src-rules` (`make src-lint`): no raw libc allocator calls (use `gv_alloc` /
+  `gv_free`, or `gv_libc_free` for memory libc allocated), no mutable `static`
+  touched without atomics or a named lock, no `localtime` / `strtok` and other
+  non-reentrant libc calls, and every `gv_*` function declared in
+  `python/src/gigavector/_ffi.py` must have a C definition (usually a forwarder
+  in `src/api/python_compat.c`).
+- `ci-pins` (`make ci-lint`): workflow runner images and CI tools are pinned to
+  exact versions.
 
 CI re-runs the equivalent checks, so running `pre-commit` locally keeps your
 pull request green.

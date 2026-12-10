@@ -11,6 +11,26 @@ commit-level history before it, see `git log`.
 
 ### Security
 
+- Architecture-review hardening (2026-12):
+  - gRPC fails closed: with no `auth_token`/`auth_manager` only HEALTH is served
+    unless `allow_unauthenticated` is set. It shares one `GV_ApiPolicy` (auth,
+    scopes, rate limits, quotas) with REST, supports TLS and IPv6, caps frames at
+    4 KB before authentication, and enforces a whole-message deadline.
+  - REST checks rate limit, auth, authorization and `Content-Length` before
+    buffering a body; IPv6 rate-limit keys are masked to /64 and
+    `X-Forwarded-For` is honoured only from configured trusted proxies.
+  - New `GV_SCOPE_ADMIN`: save, compact, train and job endpoints need it. JWT
+    `scope`/`role` claims are honoured; `authz` is now a thin layer over `rbac`.
+  - The Python dashboard binds 127.0.0.1, requires a bearer token, drops
+    wildcard CORS, confines save/restore paths to `data_dir` and caps bodies.
+  - Raft frames carry HMAC-SHA256 and verify the sender; replication uses a
+    nonce challenge-response with per-session MAC keys instead of sending the
+    secret in plaintext (`cluster_set_secret` / `GV_CLUSTER_SECRET`).
+  - The library no longer installs a process-wide `SIGPIPE` handler; sockets use
+    `MSG_NOSIGNAL` and TLS writes block `SIGPIPE` per call.
+  - The shared library exports only the public API (generated export list,
+    `make check-exports`); the `json_*` family is now `gv_json_*`.
+
 - SSO/OIDC now verifies TLS certificates by default. The configuration field was
   inverted to `disable_tls_verify` (default `0` = verify) so that a
   zero-initialized `GV_SSOConfig` is secure by default; verification can only be
@@ -24,28 +44,387 @@ commit-level history before it, see `git log`.
 - Documented that the no-OpenSSL software AES-256-CBC fallback is not
   constant-time and must not be used for attacker-reachable ciphertext; prefer
   AES-256-GCM (OpenSSL).
+- Replication shared-secret lookup (`GV_REPL_SECRET`) is now initialised with
+  `pthread_once`; the previous lazy cache could let a thread observe
+  "initialised" before the secret, skipping replica authentication.
 
 ### Added
 
+- `database_live_count()` and `database_is_deleted()` (Python
+  `Database.live_count` and `Database.is_deleted()`). `database_count()`
+  counts slots, including deleted ones.
+- Python `GraphDB.all_node_ids()` (`gv_graph_get_all_node_ids`) and the
+  dashboard endpoint `GET /api/graph/all`.
+- Dashboard endpoint tests in `python/tests/test_dashboard_endpoints.py`.
 - Security policy (`SECURITY.md`), Code of Conduct, `CODEOWNERS`, `.editorconfig`,
   and this changelog.
 - libFuzzer harnesses for previously unfuzzed decode surfaces: compression
   decode, backup/snapshot restore, the REST request path, and the value-log
   reopen path.
 - Brand/theme assets under `assets/` and a theme-switching README banner.
+- Quint specs `quiesce_resize` (in-flight-op counter vs resize quiescence) and
+  `stream_lifecycle` (stop dominates pause), both proved inductive; `snapshot`
+  is now proved inductive as well.
+- `make src-lint` (`scripts/check_src_rules.py`): rejects raw libc allocator
+  calls, mutable statics touched without atomics or a named guard, and
+  non-reentrant libc calls (`localtime`, `strtok`, ...) in `src/` and `include/`.
+- `make ci-lint` (`scripts/check_ci_pins.py`): rejects floating runner images and
+  unpinned npm/pip tools in the merge-gate workflow.
+- `make cbmc-gate`: re-checks every CBMC proof recorded in
+  `specs/cbmc/results.json` (with the CBMC version that produced it) and fails if
+  one is lost; `make formal-deep` runs the full deep tier.
+- Pre-commit hooks for the coverage manifest, source rules and CI pins.
+- `gv_libc_free` / `gv_libc_realloc` for memory that libc itself allocated
+  (e.g. `getline` buffers), and `gv_localtime` / `gv_gmtime_utc` in
+  `core/utils.h`.
+
+- REST `GET /livez` (process alive) and `GET /readyz` (503 when the database is
+  unhealthy or the WAL has latched a failure); both, and `/health`, bypass auth
+  and the rate limiter. `/health` now answers 503 when unhealthy.
+- REST search accepts a filter-grammar string (`"filter": "price < 10 AND ..."`)
+  as well as an object; object filters take numbers and booleans, not just
+  strings. Search and batch results include `index` and the string `id`.
+- `GV_FUSION_DBSF` distribution-based score fusion for hybrid search.
+- `db_upsert_by_id` (replace the vector keyed by a string id instead of adding a
+  duplicate), `db_get_id_by_index_copy`, `gv_hnsw_update_by_vector_index`,
+  `wal_is_failed`, and `gv_search_override_set` (per-thread efSearch/nprobe).
+- Python: numpy arrays and float buffers are passed zero-copy; `filter=` takes a
+  Mongo-style dict (`$eq/$ne/$gt/$gte/$lt/$lte/$in/$nin/$exists/$and/$or/$not`);
+  boolean metadata is stored as `true`/`false`.
+- REST search `"autocut": N` trims results at the N-th sharp relevance drop
+  (`gv_autocut` in `search/score_threshold.h`).
+- `/metrics` now exports health, `gigavector_wal_failed`, deleted vectors, WAL
+  record count, query/insert rates and search/insert latency histograms.
+- gRPC `idle_timeout_ms` (default 60 s), `auth_timeout_ms` (default 10 s) and
+  `read_only`; an idle or never-authenticating client no longer pins a worker
+  thread forever.
+- `db_open` takes a cross-process lock on `<path>.lock`, so a second process can
+  no longer open (and corrupt) a database that is already open.
 
 ### Changed
 
+- Architecture review round (2026-12), behaviour changes:
+  - Every index reports true (square-root) Euclidean distance; HNSW, IVFPQ, PQ,
+    TurboQuant and quantized rerank previously returned L2². Range radii are in
+    the same units. Dot-product distances may be negative and are no longer
+    dropped by IVF/LSH indexes.
+  - Search goes through one index-ops table: batch and range search now work for
+    every index type, `force_exact_search` is honoured everywhere, filtered
+    search on HNSW/DiskANN uses a metadata bitmap allow-list, and internal
+    callers use an id+distance path instead of copying vectors.
+  - REST search omits vectors unless `include_vectors` is set; `/health` is
+    minimal (`/health/details` needs auth); admin endpoints return 202 with a
+    job id; `/txn` endpoints drive real transactions.
+  - WAL format v4 records the slot of every insert; replay places rows by slot.
+    `db_save` to a path other than the database's own file is an export and no
+    longer truncates the WAL. All `db_open_with_*_config` variants now load
+    existing data.
+  - Compaction builds the new storage and index on the side and swaps them in
+    atomically; index types it cannot rebuild are skipped.
+  - Raft: a new leader appends a no-op entry, the commit index is persisted,
+    per-peer sender threads, group-committed proposals, log compaction with
+    InstallSnapshot. Replication frames carry term/prev-index matching and
+    followers apply only up to the leader commit. Without Raft there is no
+    automatic failover. The replication handshake is not compatible with older
+    nodes.
+  - Release builds use a portable x86-64-v2 baseline (`GV_SIMD=portable`) with
+    AVX2/AVX-512 kernels selected at runtime; the sdist no longer ships a
+    prebuilt library; the Makefile auto-detects curl/OpenSSL and enables
+    hardening flags and a soname.
+  - Number parsing and printing is locale-independent.
+  - `compress`/`decompress`/`compress_bound` are renamed `gv_compress`/
+    `gv_decompress`/`gv_compress_bound` (they clashed with zlib).
+  - Replication followers persist received entries in a `<wal>.repl` sidecar
+    before acking, so acks are durable; entries reach the main WAL only once
+    committed.
+  - Graph and knowledge-graph mutations are logged (and fsynced) before they are
+    applied; snapshots are written atomically. Cypher `CREATE INDEX` builds a
+    real property index and the matcher plans from the most selective node.
+  - The embedding/LLM HTTP client retries 408/425/429/5xx with jittered backoff
+    and `Retry-After`; `auto_embed` is a thin layer over the embedding service.
+  - One graph storage core: the knowledge graph (and the context graph built
+    on it) now stores entities and relations as `GV_GraphDB` nodes and edges,
+    so Cypher gets the graph analytics and CSR. Snapshots are GVGR v2 (typed
+    properties, extension sections); old KG snapshots and logs are migrated on
+    load. An entity's `"name"` is a node property: `SET n.name` renames and
+    `REMOVE n.name` is rejected. GraphDB typed property setters are now logged.
+  - Vector storage is segmented (power-of-two row segments, ~8 MB): rows never
+    move once added, growth no longer reallocates or copies the whole store,
+    and row pointers are stable for the storage's lifetime. On-disk format is
+    unchanged.
+  - HNSW inserts link into the graph under the database read lock with
+    per-node locks, so searches no longer stall behind inserts and inserts link
+    concurrently. Batch inserts take the write lock per 256 items. The
+    database lock prefers writers on glibc, so continuous search traffic can
+    no longer starve inserts.
+  - New `db_add_vectors_ex` batch insert with per-item status (Python
+    `Database.add_vectors_batch`); the REST batch endpoint uses it.
+  - Index searches return 0 results (not an error) for `k=0`; PQ supports exact
+    search; KD-tree operations are iterative.
+
+- DiskANN performance (100k x 128 benchmark, `benchmarks/bench_diskann.c`):
+  - Searches run in parallel. The index lock is a reader-writer lock, the
+    vector cache is split into 16 independently locked shards, and the
+    statistics are atomic. 8 threads now give 3-5x one thread's throughput
+    (before: no gain).
+  - Out of core, each node's adjacency is stored right after its vector, and
+    several node records are packed into each sector. One read per expanded
+    node returns its neighbours and its exact vector, so the exact re-rank
+    needs no extra I/O. Reads per query went from 240 to 139, and the data
+    file is 5x smaller (one 4 KB sector per vector before). Saved-index format
+    v4 records the layout. v1-v3 files load with their old layout.
+  - Expansions read up to 4 nodes in one batch (`core/io_batch.c`: io_uring
+    when liburing is installed, else `pread`). The data file is opened with
+    `POSIX_FADV_RANDOM`.
+  - PQ codes live in one contiguous table and are prefetched and scored in a
+    batch (AVX2 gather). The LUT build uses transposed codebooks.
+  - Builds run every Vamana step in parallel (search, prune, back-edges
+    grouped by target node, final trim). PQ training uses a sample of at most
+    256 points per centroid, a vectorised nearest-centroid kernel, and one
+    thread per group of sub-quantizers. Building 100k vectors went from 371 s
+    to 89 s, and the result does not depend on the thread count.
+  - Cold single-thread QPS went from ~150 to ~560, warm from ~250 to ~2600,
+    and 8-thread warm QPS reaches ~7700, at recall@10 1.00 (beam 64).
+
+- Dashboard UI:
+  - The server is now threaded, so a slow or idle client no longer blocks
+    every other request. Restore waits for in-flight requests before closing
+    the old database.
+  - The similarity graph explores neighbours by vector index, so it expands
+    past the seed's first ring.
+  - Search and range search show empty states. When nothing is in range, the
+    range view gives the distance to the nearest vector.
+  - Backup forms pre-fill the last backup path. Header errors appear as a toast.
+  - Deleting a vector clears the "Selected vector" panel.
+  - Console status reads `200 · 15.0 ms` instead of running the status and
+    the time together.
+  - Monitoring backfills its first minute from Overview's history instead of
+    starting blank, and shares the latency calculation with Overview.
+  - Chart axes use round 1/2/2.5/5 steps.
+  - Graph nodes show their IDs, the graph is centred, and the controls sit in
+    a grid.
+  - Vector rows are keyboard-operable.
+  - The layout is fixed at phone width (top bar, KPI cards, card headers,
+    filter inputs).
 - `src/admin/raft.c` now allocates through the project allocator
   (`gv_alloc`/`gv_free`) instead of raw libc, matching the rest of the tree.
 - Documentation corrected to the real C API (`db_*` / `graph_*`, `#include
   "gigavector.h"`), fixed include paths and file-layout references, accurate
   contributor workflow, and consistent server port.
+- Every allocation in `src/` goes through the `gv_*` allocator. Buffers returned
+  by `vlog_read`, `vlog_compact`, `value_store_get` / `db_value_store_get`,
+  `object_store_get` and `otlp_build_*_json` must now be released with
+  `gv_free()`, and a custom `GV_ObjectStoreOps.get` must allocate its result
+  with `gv_alloc`.
+- CI: Apalache model checking, the inductive proofs and the CBMC proof gate
+  (~20 minutes) moved to a manually triggered `Formal (deep)` workflow; they
+  were gated on a schedule the workflow never had, so they had never run.
+  Runner images, Quint (0.33.1, on Java 21 for Apalache) and Python tools are
+  pinned to exact versions.
+- CBMC harnesses link `specs/cbmc/cbmc_alloc_stub.c` instead of
+  `src/core/memory.c`; the coverage check enforces it. Each harness now runs
+  under a memory bound as well as a time bound, so one runaway harness
+  (`compression` reaches 6 GB in ~90 s) is recorded INTRACTABLE instead of
+  OOM-killing the run.
+- `cache_store` takes the generation captured with the new `cache_generation()`
+  before the search ran, and skips (returns 1) a result computed before a
+  mutation. The Python `Cache` gains `lookup()`, `store()` and `generation()`;
+  previously it could not look up or store at all, and its FFI declared
+  `gv_cache_lookup` / `gv_cache_store` without C forwarders.
+- `ttl_set` / `ttl_set_absolute` / `ttl_remove` return -1 for a vector that a
+  cleanup pass has already claimed for deletion, and `ttl_cleanup_expired`
+  returns the number actually deleted.
+- Fuzz runs write discovered inputs to the git-ignored `.fuzz-corpus/` (kept
+  across `make clean`, cached in CI) instead of the committed seed corpus.
+
+- `gv_arena` grows by chaining blocks instead of `realloc`, so a pointer it
+  returned stays valid until reset/fini. This removes a whole class of
+  use-after-free where a later allocation moved earlier ones (filter and rank
+  expression parsers, REST/gRPC scratch arenas, `gv_buf_reserve`);
+  `gv_arena_reserve` is now only a sizing hint.
+- `db_search_with_params` applies efSearch/nprobe through a thread-local
+  override instead of temporarily writing the shared index config under a
+  process-wide mutex (which raced with every other search and serialised all
+  tuned searches).
+- HNSW re-runs the neighbour-diversity heuristic over the existing list plus the
+  new link when a node's neighbour list is full, instead of evicting only the
+  single farthest neighbour (as hnswlib does); recall@10 on the recall suite
+  stays at 99.8%.
+- Quantized rerank (`quant_rerank`, phased `RERANK_QUANT`) prepares the query
+  once per search instead of once per candidate.
+- `GV_IdMap` lives in `core/id_map.h` (one definition; it was duplicated in
+  `core/heap.h` and `multimodal/`).
+
+### Removed
+
+- `cypher_register_vector_functions()`: it was a no-op (the vector distance
+  functions are always available in Cypher) and nothing called it.
 
 ### Fixed
 
+- Architecture review round (2026-12), correctness:
+  - Compacting an HNSW database corrupted memory (rebuild appended into the
+    storage being compacted) and rebuilt cosine/dot indexes as Euclidean.
+  - HNSW deletes came back after save/load; `gv_hnsw_update` kept stale links;
+    HNSW search no longer routes around deleted nodes; insert descent seeds each
+    layer from the previous one.
+  - WAL slot drift (transactions, rollbacks, failed WAL writes) could make
+    deletes/updates hit the wrong vector after recovery; one invalid delete or
+    update made the database unopenable.
+  - Concurrent saves could publish a corrupt snapshot; transactions became
+    visible before they were applied and logged; transactional deletes leaked
+    into filtered, range and batch search results.
+  - NaN/Inf vectors are rejected at every write and train entry point.
+  - Cypher and SQL read shared graph/vector storage without locks; the CSR
+    cache could return another graph's matrix; KG entity vectors were never
+    removed from the vector database.
+  - The default allocator crashed on Linux/aarch64 (addresses above 2^47), was
+    not fork-safe, and had a slab-reuse race in `gv_tc_release`.
+  - Python `save()` truncated the WAL a second time without the lock.
+  - Gossip marked peers dead permanently; an idle leader sent no heartbeats.
+  - `txn_registry_get` returned a pointer after unlocking.
+  - Cosine IVF probing used an unnormalized query; index loaders lacked
+    overflow and bounds checks.
+
+- DiskANN lost about 30% recall at 100k vectors, whatever the beam. When a
+  node was already at max degree, Vamana's back-edge was dropped instead of
+  re-pruning the node over its neighbours plus the new edge. The initial graph
+  starts every node at full degree, so nodes in the middle of the build lost
+  their in-edges. Back-edges now re-prune the target, with a slack of R/3
+  during builds so the O(R^2) prune runs only on overflow. The out-of-core
+  insert path re-prunes the slot with PQ distances. recall@10 at beam 64 went
+  from 0.697 to 1.000.
+
+- Backups resurrected deleted vectors. A restore replayed every slot and
+  dropped the tombstones. Backup format v3 adds a list of deleted slots
+  between the vectors and the metadata, and restore deletes those slots again.
+  v1 and v2 files still restore.
+- `backup_merge` appended incremental vectors after the base's trailing
+  metadata section, so a restore read those metadata bytes back as vector data.
+  The merge now splices incremental vectors in directly after the base vectors,
+  carries the base trailer over, and pads metadata for the new vectors.
+  `test_tombstones_survive_merge_restore` covers both bugs.
+- Dashboard: after a backup restore, SQL queries used the closed database and
+  crashed the server (use-after-free). The restore now swaps the database
+  through `swap_db()`, which retires the SQL engine along with the old handle
+  once in-flight requests drain.
+- Dashboard: deleted vectors no longer appear in the vector browser or the
+  counts, and `GET /vectors/<id>` of a deleted vector returns 404. Invalid
+  input (wrong dimension, malformed values) returns 400 instead of 500.
+  Reading the header of a missing backup, or restoring one, returns 404.
+- Filtered HNSW search (`db_search_filtered` with a key/value filter) returned
+  fewer than k hits whenever the filter was selective. It trimmed the `ef`
+  candidates to the top k *before* applying the filter. It now filters all
+  `ef` candidates and, if still short, widens `ef` until k match or the beam
+  covers the collection. A new `test_hnsw_filtered_fills_k` covers it.
+- Python bindings: the CFFI definitions of `GV_ClusterConfig` and
+  `GV_ServerConfig` were smaller than the C structs, so `ffi.new()` plus the C
+  `*_config_init` wrote past the allocation. Opening the dashboard's Cluster
+  view crashed the process. `GV_BackupResult`, `GV_GraphNode`, `GV_GraphEdge`,
+  `GV_GraphProp`, `GV_KGProp`, `GV_PayloadQuery`, `GV_RankedResult` (float
+  width) and `GV_MemoryLayer` also had the wrong layout. All 195 cdef structs
+  now match; `make check-ffi-layout` (`scripts/check_ffi_layout.py`) enforces it.
+- `queries_per_second` only updated when a new query arrived, so it kept
+  reporting the last burst after traffic stopped. `inserts_per_second` was a
+  lifetime average. Both now count the last 5 seconds (`GV_RateWindow`) and
+  drop to 0 when idle. This affects `/metrics`, OTLP and detailed stats.
+- Dashboard:
+  - Deep links and reload now keep the current view (hash routing).
+  - The Cluster view reports standalone mode instead of an unstarted cluster
+    that read "Degraded".
+  - The Graph view loads the whole graph: Refresh used to run BFS from node 0,
+    but node IDs start at 1, so it always failed.
+  - Search and range results include each hit's index (range search returned
+    distances only).
+  - Creating a duplicate namespace returns 409 with a clear message.
+  - Static files reload when they change on disk.
+- `wal_open` zero-initializes the WAL handle. It had used `gv_alloc`, so the
+  sticky failure latch could start out set and refuse every append. This only
+  showed up when the libc allocator was in use, for example under sanitizers.
+- The slicing-by-8 CRC-32 falls back to its bytewise loop under CBMC. The
+  symbolic 8-table lookups had made the `harness_posting` proof intractable.
+  It now proves again, in 12s.
+- Changed `test_ivfdisk`'s lazy-merge test to match the new behaviour: searches
+  no longer merge segments, and the test merges them through
+  `ivfdisk_maintenance_maybe_merge_head`.
 - CI `cppcheck` gate unbroken under newer cppcheck (POSIX `WIFEXITED`/
   `WEXITSTATUS` macros; intentional sentinel/arena `intToPointerCast`).
+- Data races on shared state: the HNSW and IVF-PQ CPU-feature caches, the
+  Cypher "current engine" (now thread-local, so concurrent queries on different
+  engines no longer see each other's parameters), the Gemini request URL and
+  memory-extraction prompt buffers, the trace-id counter, and the simulated
+  clock.
+- `db_import_json` freed a libc `getline` buffer with `gv_free`.
+- TTL cleanup could delete a vector whose TTL had just been extended or removed
+  (it acted on a snapshot taken before releasing the lock); entries are now
+  claimed under the lock. `ttl.qnt` checks the fixed protocol and is back in
+  the bounded model check.
+- The TTL background cleanup thread compared `pthread_cond_timedwait` against
+  Linux's literal `110` for `ETIMEDOUT`, so periodic cleanup never ran on
+  macOS; `max_expired_per_cleanup = 0` made cleanup fail instead of no-op.
+- 71 functions the Python FFI declared (`gv_consistency_*`, `gv_rbac_*`,
+  `gv_sso_*`, `gv_onnx_*`, `gv_tls_*`, `gv_schema_*`, ...) had no C forwarder,
+  so `lib.gv_*` failed with a missing symbol; they now forward to the C API,
+  the one declaration with no implementation (`gv_embedding_get_last_error`)
+  is gone, and `make src-lint` fails on any new unbacked declaration.
+- SAML `NotBefore` / `NotOnOrAfter` parsing on macOS and Windows set the
+  process-wide `TZ` variable around `mktime` (a race with every other thread,
+  and a use-after-free of the saved `getenv` pointer). It also normalised
+  out-of-range fields (`2024-13-45T99:99:99Z` became some valid date), accepted
+  a bare date and ignored `+hh:mm` offsets. The new `gv_parse_xs_datetime`
+  (`core/datetime.h`) is strict, applies offsets, and uses pure UTC arithmetic;
+  it has unit tests and a fuzz harness.
+- Cypher simple `CASE <subject> WHEN ...` deep-copies the subject per WHEN,
+  but the copy dropped a list comprehension's `WHERE`, nested CASE branches,
+  pattern comprehensions and the literal type, so such subjects evaluated
+  wrongly (e.g. an unfiltered list). The copy is now complete.
+- Network clients could hang forever on a dead or stalled peer: shard and
+  graph RPC (including Raft message sends) connected with a blocking
+  `connect()` and no read/write timeout, IPv4 only, and the gRPC clients
+  ignored their `timeout_ms`. All TCP clients now go through one
+  `gv_net_connect` (`core/net_io.h`) that tries every resolved address, bounds
+  the connect, and sets read/write timeouts; `make src-lint` rejects a raw
+  `connect()`.
+- A query result computed before a mutation could be cached after it,
+  re-populating a just-flushed cache with stale data.
+- `cache.qnt`'s safety property was vacuous (`... or true`); it now checks
+  that nothing is served past its TTL and that entries stamped current are
+  exact.
+- Non-reentrant `localtime` / `strtok` replaced in backup info, memory
+  extraction and JSON path lookup.
+- Phased ranking passed raw distances as `_score` to expression and callback
+  phases, which then sorted descending, so the farthest vectors won. Those
+  phases now receive similarities, as `rank_search` already did.
+- Filter strings never unescaped `\"`, `\'` or `\\`, so a value containing a
+  quote could not match; the parser also had no depth limit (now 64 levels,
+  4096 nodes). REST multi-key filters were silently truncated at 2 KB and
+  dropped non-string values; malformed filters now get a 400 instead of a 500.
+- REST vector and query parsing left uninitialised floats for non-numeric
+  elements and accepted NaN/Inf; such requests now get a 400. Batch queries
+  with the wrong length are rejected instead of half-filled.
+- REST insert reported `count - 1` as the new index, wrong under concurrent
+  inserts; it now returns the index the insert actually produced. The
+  rich-metadata insert path also skipped the resource-limit check.
+- HNSW: `efSearch` capped at the scratch size, a filtered search with `ef < k`,
+  1024-entry stack buffers in filtered search, and level sampling from a shared
+  libc RNG. IVF-PQ deleted the wrong vector; exact search returned deleted rows;
+  IVF-DISK produced duplicate ids and mutated state under the read lock.
+- WAL write/fsync failures are latched: later appends fail instead of
+  reporting durability that never happened. The string-id map is rebuilt from
+  metadata on reopen.
+- Raft liveness and vote durability (`persist_vote`, batched AppendEntries),
+  replication entry loss, Cypher's 256-row result cap, `pagerank_core`
+  use-after-free (the CSR cache now pins matrices handed to callers),
+  `sql_explain` overflow, block-max and embedding races, MVCC id reuse, and
+  sparse/dense fusion dropping candidates.
+
+- `GV_ServerConfig.bind_address` was ignored: the REST server always listened
+  on every interface. It is now honoured (numeric IPv4/IPv6).
+- The REST rate limit, documented as per client IP, was one global bucket, so a
+  single client could throttle everyone; it is now per client address.
+- Filter-expression search over-fetched once and returned fewer than k results
+  when the filter was selective; it now widens the candidate pool and retries,
+  up to the whole collection.
 
 ## [0.8.25]
 
