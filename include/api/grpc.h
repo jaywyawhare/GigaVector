@@ -21,7 +21,7 @@ typedef enum {
     GV_GRPC_ERROR_BIND = -7
 } GV_GrpcError;
 
-/* Message types for the binary protocol */
+/** Message types for the binary protocol. */
 typedef enum {
     GV_MSG_ADD_VECTOR = 1,
     GV_MSG_SEARCH = 2,
@@ -34,36 +34,56 @@ typedef enum {
     GV_MSG_HEALTH = 9,
     GV_MSG_SAVE = 10,
     GV_MSG_IVFDISK_TRAIN = 11,
-    GV_MSG_AUTH = 12,   /* Auth handshake. Payload = raw shared-secret token bytes. */
-    GV_MSG_COMPACT = 13,       /* Compact SoA storage; empty payload, response = [4B status]. */
-    GV_MSG_RANGE_SEARCH = 14,  /* Radius search; SEARCH payload with a trailing 4B float radius. */
+    GV_MSG_AUTH = 12,   /**< Auth handshake. Payload = raw shared-secret token bytes. */
+    GV_MSG_COMPACT = 13,       /**< Compact SoA storage; empty payload, response = [4B status]. */
+    GV_MSG_RANGE_SEARCH = 14,  /**< Radius search; SEARCH payload with a trailing 4B float radius. */
     GV_MSG_RESPONSE = 128
 } GV_GrpcMsgType;
 
+#define GV_MSG_FLAG_WIDE_IDS 0x40u
+
+struct GV_AuthManager;
+struct GV_RBACManager;
+struct GV_QuotaManager;
+
 typedef struct {
-    uint16_t port;                  /* Port to listen on (default: 50051) */
-    const char *bind_address;       /* Bind address (default: "0.0.0.0") */
-    size_t max_connections;         /* Max concurrent connections */
-    size_t max_message_bytes;       /* Max message size (default: 16MB) */
-    size_t thread_pool_size;        /* Worker threads (default: 4) */
-    int enable_compression;         /* Enable message compression */
-    const char *auth_token;         /* Optional shared-secret token (default: NULL).
+    uint16_t port;                  /**< Port to listen on (default: 50051) */
+    const char *bind_address;       /**< Numeric IPv4/IPv6 bind address (default: "0.0.0.0") */
+    size_t max_connections;         /**< Max concurrent connections */
+    size_t max_message_bytes;       /**< Max message size (default: 16MB) */
+    size_t thread_pool_size;        /**< Worker threads (default: 4) */
+    int enable_compression;         /**< Enable message compression */
+    const char *auth_token;         /**< Optional shared-secret token (default: NULL).
                                      * When set, clients must send a GV_MSG_AUTH
                                      * handshake with this token before any other
                                      * message type is accepted. */
-    const char *data_dir;           /* Base dir that SAVE output is confined to
+    const char *data_dir;           /**< Base dir that SAVE output is confined to
                                      * (default: GV_GRPC_DEFAULT_DATA_DIR). */
+    uint32_t idle_timeout_ms;       /**< Idle connection timeout (default: 60000) */
+    uint32_t auth_timeout_ms;       /**< AUTH handshake deadline (default: 10000) */
+    int read_only;                  /**< Reject mutating messages */
+    int allow_unauthenticated;      /**< Serve without credentials (default: 0) */
+    struct GV_AuthManager *auth_manager; /**< Optional API key / JWT auth */
+    struct GV_RBACManager *rbac;    /**< Optional RBAC checks */
+    struct GV_QuotaManager *quota;  /**< Optional per-principal quotas */
+    double max_requests_per_second; /**< Per-client rate limit (0 = unlimited) */
+    size_t rate_limit_burst;        /**< Rate-limit burst (default: 10) */
+    uint32_t request_timeout_ms;    /**< Per-message deadline (default: 30000) */
+    size_t max_preauth_message_bytes; /**< Frame cap before auth (default: 4096) */
+    size_t max_queued_requests;     /**< Worker queue bound (default: 4 * thread_pool_size) */
+    const char *tls_cert_file;      /**< PEM certificate chain */
+    const char *tls_key_file;       /**< PEM private key */
 } GV_GrpcConfig;
 
-/* Default confinement base directory for the gRPC SAVE handler. */
+/** Default confinement base directory for the gRPC SAVE handler. */
 #define GV_GRPC_DEFAULT_DATA_DIR "./data"
 
-/* Wire format: [4-byte length][1-byte type][payload] */
+/** Wire format: [4-byte length][1-byte type][payload] */
 typedef struct {
-    uint32_t length;                /* Total message length (excluding this field) */
-    uint8_t msg_type;               /* GV_GrpcMsgType */
-    uint32_t request_id;            /* For request-response matching */
-    uint8_t *payload;               /* Serialized payload */
+    uint32_t length;                /**< Total message length (excluding this field) */
+    uint8_t msg_type;               /**< GV_GrpcMsgType */
+    uint32_t request_id;            /**< For request-response matching */
+    uint8_t *payload;               /**< Serialized payload */
     size_t payload_len;
 } GV_GrpcMessage;
 
@@ -132,7 +152,11 @@ int grpc_encode_add_request(const float *data, size_t dimension,
 int grpc_encode_ivfdisk_train_request(const float *data, size_t count, size_t dimension,
                                       uint8_t *buf, size_t buf_size, size_t *out_len);
 
-/** Train IVFDisk centroids on a remote server. Returns 0 on success, -1 on error. */
+/**
+ * @brief Train IVFDisk centroids on a remote server.
+ * @param timeout_ms per-operation timeout (0 = none)
+ * @return 0 on success, -1 on error or timeout.
+ */
 int grpc_client_ivfdisk_train(const char *host, uint16_t port,
                               const float *data, size_t count, size_t dimension,
                               uint32_t timeout_ms);
@@ -157,7 +181,8 @@ typedef struct {
 /**
  * @brief Execute a vector search against a remote gRPC-style server.
  *
- * @return Number of hits on success, 0 when empty, -1 on error.
+ * @param timeout_ms per-operation timeout (0 = none)
+ * @return Number of hits on success, 0 when empty, -1 on error or timeout.
  */
 int grpc_client_search(const char *host, uint16_t port,
                          const float *query, size_t dimension, size_t k,
@@ -165,6 +190,16 @@ int grpc_client_search(const char *host, uint16_t port,
                          uint32_t timeout_ms);
 
 void grpc_search_response_free(GV_GrpcSearchResponse *resp);
+
+/**
+ * @brief Execute a remote search after an AUTH handshake.
+ * @param credential shared token, API key or JWT; NULL skips the handshake
+ * @return Number of hits on success, 0 when empty, -1 on error or timeout.
+ */
+int grpc_client_search_auth(const char *host, uint16_t port, const char *credential,
+                            const float *query, size_t dimension, size_t k,
+                            int distance_type, GV_GrpcSearchResponse *out,
+                            uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

@@ -50,6 +50,7 @@ typedef enum {
 typedef enum {
     GV_HTTP_200_OK = 200,
     GV_HTTP_201_CREATED = 201,
+    GV_HTTP_202_ACCEPTED = 202,
     GV_HTTP_204_NO_CONTENT = 204,
     GV_HTTP_400_BAD_REQUEST = 400,
     GV_HTTP_401_UNAUTHORIZED = 401,
@@ -102,6 +103,10 @@ typedef struct {
                                         *   (writes/admin) with 403 - for read replicas or
                                         *   a safe maintenance mode. Reads/search still serve.
                                         *   Default 0. */
+    struct GV_RBACManager *rbac;       /**< Optional RBAC engine (may be NULL). */
+    struct GV_QuotaManager *quota;     /**< Optional per-principal quotas (may be NULL). */
+    const char *trusted_proxies;       /**< Comma-separated proxy IPs trusted for X-Forwarded-For. */
+    size_t per_ip_connection_limit;    /**< Max connections per client IP (0 = unlimited). */
 } GV_ServerConfig;
 
 /**
@@ -132,6 +137,7 @@ typedef struct {
     size_t body_length;                /**< Length of request body. */
     const char *content_type;          /**< Content-Type header. */
     const char *authorization;         /**< Authorization header. */
+    const char *principal;             /**< Authenticated principal, NULL if none. */
 } GV_HttpRequest;
 
 /**
@@ -262,6 +268,7 @@ const char *server_error_string(int error);
  * - cors_origins: "*"
  * - enable_logging: 1
  * - api_key: NULL
+ * - per_ip_connection_limit: 32
  *
  * @param config Configuration structure to initialize.
  */
@@ -269,6 +276,9 @@ void server_config_init(GV_ServerConfig *config);
 
 /* REST API Endpoints (handled internally):
  * GET    /health              - Health check
+ * GET    /health/details      - Health with counts
+ * GET    /livez, /readyz      - Liveness/readiness probes
+ * GET    /jobs/{id}           - Admin job status
  * GET    /stats               - Database statistics
  * POST   /vectors             - Add vector(s)
  * GET    /vectors/{id}        - Get vector by index

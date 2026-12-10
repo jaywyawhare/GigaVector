@@ -229,6 +229,28 @@ int alias_swap(GV_AliasManager *mgr, const char *alias_a, const char *alias_b) {
     return 0;
 }
 
+int alias_resolve_copy(const GV_AliasManager *mgr, const char *alias_name,
+                       char *out, size_t out_size) {
+    if (!mgr || !alias_name || !out || out_size == 0) return -1;
+
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
+
+    size_t idx = find_slot(mgr, alias_name);
+    int rc = -1;
+    if (idx != (size_t)-1) {
+        const char *name = mgr->entries[idx].collection_name;
+        size_t len = strnlen(name, COLLECTION_MAX);
+        if (len < out_size) {
+            memcpy(out, name, len);
+            out[len] = '\0';
+            rc = 0;
+        }
+    }
+
+    pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
+    return rc;
+}
+
 const char *alias_resolve(const GV_AliasManager *mgr, const char *alias_name) {
     if (!mgr || !alias_name) return NULL;
 

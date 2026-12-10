@@ -3,6 +3,7 @@
  * @brief Typed metadata implementation.
  */
 
+#include "core/numfmt.h"
 #include "api/typed_metadata.h"
 #include "core/memory.h"
 #include "core/utils.h"
@@ -707,7 +708,7 @@ GV_TypedMetadata *typed_metadata_deserialize(const uint8_t *buf, size_t len) {
 
     uint32_t key_len;
     memcpy(&key_len, buf + pos, 4); pos += 4;
-    if (pos + key_len > len) return NULL;
+    if (key_len > len - pos) return NULL;
 
     GV_TypedMetadata *meta = gv_calloc(1, sizeof(GV_TypedMetadata));
     if (!meta) return NULL;
@@ -745,7 +746,7 @@ char *typed_to_string(const GV_TypedValue *value) {
             snprintf(buf, sizeof(buf), "%ld", (long)value->data.int_val);
             return gv_dup_cstr(buf);
         case GV_META_TYPE_FLOAT64:
-            snprintf(buf, sizeof(buf), "%g", value->data.float_val);
+            gv_snprintf_c(buf, sizeof(buf), "%g", value->data.float_val);
             return gv_dup_cstr(buf);
         case GV_META_TYPE_BOOL:
             return gv_dup_cstr(value->data.bool_val ? "true" : "false");

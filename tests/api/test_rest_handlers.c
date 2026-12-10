@@ -564,6 +564,71 @@ static int test_txn_endpoints(void) {
     return 0;
 }
 
+static GV_HttpResponse *post_json(GV_HandlerContext *ctx, const char *url, const char *body) {
+    GV_HttpRequest req;
+    memset(&req, 0, sizeof(req));
+    req.method = GV_HTTP_POST;
+    req.url = url;
+    req.body = body;
+    req.body_length = strlen(body);
+    req.content_type = "application/json";
+    return rest_route(ctx, &req);
+}
+
+static int test_health_minimal_and_search_shape(void) {
+    GV_Database *db = db_open(NULL, TEST_DIM, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "database creation");
+    GV_ServerConfig scfg;
+    GV_HandlerContext ctx = create_test_ctx(db, &scfg);
+
+    GV_HttpRequest h;
+    memset(&h, 0, sizeof(h));
+    h.method = GV_HTTP_GET;
+    h.url = "/health";
+    GV_HttpResponse *r = rest_route(&ctx, &h);
+    ASSERT(r && r->status == GV_HTTP_200_OK, "health 200");
+    ASSERT(strstr(r->body, "vector_count") == NULL, "public health does not leak counts");
+    rest_response_free(r);
+
+    r = post_json(&ctx, "/vectors",
+                  "{\"vectors\":[{\"data\":[1,0,0,0]},{\"data\":[1,2]},{\"data\":[0,1,0,0]}]}");
+    ASSERT(r && r->status == GV_HTTP_200_OK, "partial batch insert -> 200");
+    ASSERT(strstr(r->body, "\"inserted\":2") != NULL, "two items inserted");
+    ASSERT(strstr(r->body, "\"failed\":1") != NULL, "one item failed");
+    ASSERT(strstr(r->body, "\"item\":1") != NULL, "error names the failing item");
+    rest_response_free(r);
+
+    r = post_json(&ctx, "/vectors", "{\"data\":[1e999,0,0,0]}");
+    ASSERT(r && r->status == GV_HTTP_400_BAD_REQUEST, "non-finite vector rejected");
+    rest_response_free(r);
+    ASSERT(database_count(db) == 2, "only valid vectors stored");
+
+    r = post_json(&ctx, "/search", "{\"query\":[1,0,0,0],\"k\":1}");
+    ASSERT(r && r->status == GV_HTTP_200_OK, "search 200");
+    ASSERT(strstr(r->body, "\"data\"") == NULL, "vectors omitted by default");
+    rest_response_free(r);
+
+    r = post_json(&ctx, "/search", "{\"query\":[1,0,0,0],\"k\":1,\"include_vectors\":true}");
+    ASSERT(r && r->status == GV_HTTP_200_OK, "search with vectors 200");
+    ASSERT(strstr(r->body, "\"data\"") != NULL, "include_vectors returns data");
+    rest_response_free(r);
+
+    ASSERT(rest_request_is_mutation("/jobs/1", GV_HTTP_GET) == 0, "job status is not a mutation");
+    db_close(db);
+    return 0;
+}
+
+static int test_query_param_decoding(void) {
+    char v[64];
+    ASSERT(rest_parse_query_param("a=x%26y&b=1", "a", v, sizeof(v)) == 0 && strcmp(v, "x&y") == 0,
+           "percent-decoding happens after splitting");
+    ASSERT(rest_parse_query_param("a=x%26b%3D2", "b", v, sizeof(v)) == -1,
+           "encoded '&'/'=' cannot smuggle a parameter");
+    ASSERT(rest_parse_query_param_nth("s=1&s=22", "s", 1, v, sizeof(v)) == 0 && strcmp(v, "22") == 0,
+           "second occurrence");
+    return 0;
+}
+
 static int test_route_not_found(void) {
     gv_test_remove_db(TEST_DB);
     GV_Database *db = db_open(TEST_DB, TEST_DIM, GV_INDEX_TYPE_FLAT);
@@ -652,6 +717,8 @@ int main(void) {
         {"test_txn_endpoints",             test_txn_endpoints},
         {"test_route_not_found",           test_route_not_found},
         {"test_route_method_mismatch",     test_route_method_mismatch},
+        {"test_health_minimal_and_search_shape", test_health_minimal_and_search_shape},
+        {"test_query_param_decoding",      test_query_param_decoding},
     };
 
     int num_tests = (int)(sizeof(tests) / sizeof(tests[0]));

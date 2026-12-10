@@ -26,6 +26,8 @@ typedef struct {
     struct GV_KnowledgeGraph *kg;      /**< Optional knowledge graph (may be NULL). */
     struct GV_GraphDB *graph;          /**< Optional property graph (may be NULL). */
     struct GV_TxnRegistry *txn_registry; /**< Optional client-transaction registry (may be NULL). */
+    struct GV_ApiPolicy *policy;       /**< Optional shared auth/quota policy (may be NULL). */
+    struct GV_AdminJobs *jobs;         /**< Optional admin job runner (may be NULL). */
 } GV_HandlerContext;
 
 /**
@@ -88,6 +90,13 @@ int rest_parse_query_param(const char *query_string, const char *key,
                                char *value_out, size_t value_size);
 
 /**
+ * @brief Find and percent-decode the @p nth (0-based) value of @p key in a query string.
+ * @return 0 on success, -1 if absent, malformed or too long for @p value_out.
+ */
+int rest_parse_query_param_nth(const char *query_string, const char *key, size_t nth,
+                               char *value_out, size_t value_size);
+
+/**
  * @brief Parse JSON request body.
  *
  * @param request HTTP request.
@@ -99,17 +108,20 @@ GV_JsonValue *rest_parse_body(const GV_HttpRequest *request, GV_JsonError *error
 /**
  * @brief Handle GET /health endpoint.
  *
- * Returns server health status.
- *
- * Response:
- * {
- *   "status": "healthy"|"degraded"|"unhealthy",
- *   "vector_count": <count>,
- *   "uptime_seconds": <seconds>
- * }
+ * Response: {"status": "healthy"|"degraded"|"unhealthy"}, 503 when unhealthy.
  */
 GV_HttpResponse *rest_handle_health(const GV_HandlerContext *ctx,
                                         const GV_HttpRequest *request);
+
+/** @brief Handle GET /health/details: status plus vector counts, dimension and open txns. */
+GV_HttpResponse *rest_handle_health_details(const GV_HandlerContext *ctx,
+                                            const GV_HttpRequest *request);
+
+/** @brief Handle GET /livez liveness probe. */
+GV_HttpResponse *rest_handle_livez(const GV_HandlerContext *ctx, const GV_HttpRequest *request);
+
+/** @brief Handle GET /readyz: 200 when the database accepts writes, else 503. */
+GV_HttpResponse *rest_handle_readyz(const GV_HandlerContext *ctx, const GV_HttpRequest *request);
 
 /**
  * @brief Handle GET /stats endpoint.
@@ -143,6 +155,15 @@ GV_HttpResponse *rest_handle_txn_commit(const GV_HandlerContext *ctx,
 /** @brief POST /txn/rollback - body {"txn_id":"..."}; 200/404/503. */
 GV_HttpResponse *rest_handle_txn_rollback(const GV_HandlerContext *ctx,
                                               const GV_HttpRequest *request);
+/** @brief POST /txn/vectors - body {"txn_id","data"|"vectors"}; stages inserts. */
+GV_HttpResponse *rest_handle_txn_vectors(const GV_HandlerContext *ctx,
+                                         const GV_HttpRequest *request);
+/** @brief POST /txn/delete - body {"txn_id","index":N}; stages a delete of a committed vector. */
+GV_HttpResponse *rest_handle_txn_delete(const GV_HandlerContext *ctx,
+                                        const GV_HttpRequest *request);
+/** @brief POST /txn/search - body {"txn_id","query","k","distance"}; searches the txn snapshot. */
+GV_HttpResponse *rest_handle_txn_search(const GV_HandlerContext *ctx,
+                                        const GV_HttpRequest *request);
 
 /**
  * @brief Handle POST /vectors endpoint.
@@ -234,7 +255,9 @@ GV_HttpResponse *rest_handle_vectors_delete(const GV_HandlerContext *ctx,
  *   "distance": "euclidean"|"cosine"|"dot_product"|"manhattan",
  *   "filter": {
  *     "key": "value"
- *   }
+ *   },
+ *   "include_vectors": false,    (default false: "data" is omitted)
+ *   "include_metadata": true     (default true)
  * }
  *
  * Response:
@@ -243,8 +266,8 @@ GV_HttpResponse *rest_handle_vectors_delete(const GV_HandlerContext *ctx,
  *     {
  *       "index": <index>,
  *       "distance": <distance>,
- *       "data": [0.1, 0.2, ...],
- *       "metadata": {"key": "value", ...}
+ *       "data": [0.1, 0.2, ...],              (only with include_vectors)
+ *       "metadata": {"key": "value", ...}     (unless include_metadata is false)
  *     },
  *     ...
  *   ],
@@ -344,6 +367,20 @@ GV_HttpResponse *rest_route(const GV_HandlerContext *ctx,
  * @return 1 if the request mutates state, 0 otherwise.
  */
 int rest_request_is_mutation(const char *url, GV_HttpMethod method);
+
+/**
+ * @brief GV_API_PERM_* permission an endpoint requires.
+ * @return Permission bit, or 0 for unauthenticated endpoints.
+ */
+uint32_t rest_required_permission(const char *url, GV_HttpMethod method);
+
+/** @brief POST /ivfdisk/train - body {"vectors": [[...], ...]}; admin job. */
+GV_HttpResponse *rest_handle_ivfdisk_train(const GV_HandlerContext *ctx,
+                                           const GV_HttpRequest *request);
+
+/** @brief GET /jobs/{id} - status of an admin job. */
+GV_HttpResponse *rest_handle_job_status(const GV_HandlerContext *ctx,
+                                        const GV_HttpRequest *request, uint64_t job_id);
 
 #ifdef __cplusplus
 }

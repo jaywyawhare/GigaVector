@@ -320,6 +320,11 @@ int gv_db_add_vectors_with_metadata(GV_Database *db, const float *data,
   return db_add_vectors_with_metadata(db, data, keys, values, count, dimension);
 }
 
+int gv_db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
+                         size_t *out_indices, int *out_status) {
+  return db_add_vectors_ex(db, items, count, out_indices, out_status);
+}
+
 int gv_db_add_sparse_vector(GV_Database *db, const uint32_t *indices,
                             const float *values, size_t nnz, size_t dimension,
                             const char *metadata_key,
@@ -469,9 +474,16 @@ void gv_db_record_recall(GV_Database *db, double recall) {
 }
 
 size_t gv_database_count(const GV_Database *db) { return database_count(db); }
+size_t gv_database_live_count(const GV_Database *db) { return database_live_count(db); }
+int gv_database_is_deleted(const GV_Database *db, size_t index) { return database_is_deleted(db, index); }
 
 size_t gv_database_dimension(const GV_Database *db) {
   return database_dimension(db);
+}
+
+/** Index type of @p db, -1 for NULL. */
+int gv_database_index_type(const GV_Database *db) {
+  return db != NULL ? (int)__atomic_load_n(&db->index_type, __ATOMIC_RELAXED) : -1;
 }
 
 const float *gv_database_get_vector(const GV_Database *db, size_t index) {
@@ -496,11 +508,6 @@ int gv_vector_set_metadata(GV_Vector *vector, const char *key,
 }
 
 void gv_vector_destroy(GV_Vector *vector) { vector_destroy(vector); }
-
-/* (Removed gv_kdtree_insert: it could never work - the real kdtree_insert
-   operates on SoA storage + a vector index, not a standalone GV_Vector node,
-   so the binding was a permanent -1 stub. Use a Database with
-   IndexType.KDTREE for KD-tree indexing.) */
 
 int gv_wal_append_insert(GV_WAL *wal, const float *data, size_t dimension,
                          const char *metadata_key, const char *metadata_value) {
@@ -1023,6 +1030,8 @@ int gv_backup_compute_checksum(const char *backup_path, char *checksum_out) {
   return backup_compute_checksum(backup_path, checksum_out);
 }
 
+const char *gv_backup_compression_string(GV_BackupCompression compression){ return backup_compression_string(compression); }
+
 void gv_shard_config_init(GV_ShardConfig *config) { shard_config_init(config); }
 
 GV_ShardManager *gv_shard_manager_create(const GV_ShardConfig *config) {
@@ -1462,6 +1471,7 @@ int gv_bm25_save(const GV_BM25Index *index, const char *filepath) {
   return bm25_save(index, filepath);
 }
 GV_BM25Index *gv_bm25_load(const char *filepath) { return bm25_load(filepath); }
+int gv_bm25_search_terms(GV_BM25Index *index, const char **terms, size_t term_count, size_t k, GV_BM25Result *results){ return bm25_search_terms(index, terms, term_count, k, results); }
 
 GV_SnapshotManager *gv_snapshot_manager_create(size_t max_snapshots) {
   return snapshot_manager_create(max_snapshots);
@@ -1730,6 +1740,7 @@ int gv_kg_save(const GV_KnowledgeGraph *kg, const char *path) {
 }
 
 GV_KnowledgeGraph *gv_kg_load(const char *path) { return kg_load(path); }
+int gv_kg_spreading_activation(const GV_KnowledgeGraph *kg, const uint64_t *seed_entities, size_t seed_count, size_t max_depth, float causal_boost, GV_KGActivation *out, size_t max_out){ return kg_spreading_activation(kg, seed_entities, seed_count, max_depth, causal_boost, out, max_out); }
 
 GV_PostingCatalog *gv_posting_catalog_open(const char *base_dir, size_t sector_size) {
   return posting_catalog_open(base_dir, sector_size);
@@ -2014,6 +2025,7 @@ float gv_graph_clustering_coefficient(const GV_GraphDB *g, uint64_t node_id) {
 }
 
 size_t gv_graph_node_count(const GV_GraphDB *g) { return graph_node_count(g); }
+int gv_graph_get_all_node_ids(const GV_GraphDB *g, uint64_t *out_ids, size_t max_count) { return graph_get_all_node_ids(g, out_ids, max_count); }
 
 size_t gv_graph_edge_count(const GV_GraphDB *g) { return graph_edge_count(g); }
 
@@ -2285,6 +2297,11 @@ int gv_hybrid_search_with_stats(GV_HybridSearcher *searcher, const float *query_
 int gv_hybrid_search_vector_only(GV_HybridSearcher *searcher, const float *query_vector, size_t k, GV_HybridResult *results) { return hybrid_search_vector_only(searcher, query_vector, k, results); }
 int gv_hybrid_search_text_only(GV_HybridSearcher *searcher, const char *query_text, size_t k, GV_HybridResult *results) { return hybrid_search_text_only(searcher, query_text, k, results); }
 int gv_hybrid_set_weights(GV_HybridSearcher *searcher, double vector_weight, double text_weight) { return hybrid_set_weights(searcher, vector_weight, text_weight); }
+int gv_hybrid_get_config(const GV_HybridSearcher *searcher, GV_HybridConfig *config){ return hybrid_get_config(searcher, config); }
+double gv_hybrid_linear_fusion(double vector_score, double text_score, double vector_weight, double text_weight){ return hybrid_linear_fusion(vector_score, text_score, vector_weight, text_weight); }
+double gv_hybrid_normalize_score(double score, double min_score, double max_score){ return hybrid_normalize_score(score, min_score, max_score); }
+double gv_hybrid_rrf_fusion(size_t vector_rank, size_t text_rank, double k){ return hybrid_rrf_fusion(vector_rank, text_rank, k); }
+int gv_hybrid_set_config(GV_HybridSearcher *searcher, const GV_HybridConfig *config){ return hybrid_set_config(searcher, config); }
 void gv_auth_config_init(GV_AuthConfig *config) { auth_config_init(config); }
 GV_AuthManager * gv_auth_create(const GV_AuthConfig *config) { return auth_create(config); }
 void gv_auth_destroy(GV_AuthManager *auth) { auth_destroy(auth); }
@@ -2299,6 +2316,8 @@ GV_AuthResult gv_auth_authenticate(GV_AuthManager *auth, const char *credential,
 void gv_auth_free_identity(GV_Identity *identity) { auth_free_identity(identity); }
 int gv_auth_generate_jwt(GV_AuthManager *auth, const char *subject, uint64_t expires_in, char *token_out, size_t token_size) { return auth_generate_jwt(auth, subject, expires_in, token_out, token_size); }
 const char * gv_auth_result_string(GV_AuthResult result) { return auth_result_string(result); }
+int gv_auth_sha256(const void *data, size_t len, unsigned char *hash_out){ return auth_sha256(data, len, hash_out); }
+void gv_auth_to_hex(const unsigned char *hash, size_t hash_len, char *hex_out){ auth_to_hex(hash, hash_len, hex_out); }
 void * gv_multivec_create(size_t dimension, const GV_MultiVecConfig *config) { return multivec_create(dimension, config); }
 void gv_multivec_destroy(void *index) { multivec_destroy(index); }
 int gv_multivec_add_document(void *index, uint64_t doc_id, const float *chunks, size_t num_chunks, size_t dimension) { return multivec_add_document(index, doc_id, chunks, num_chunks, dimension); }
@@ -2312,6 +2331,7 @@ void gv_optimizer_update_stats(GV_QueryOptimizer *opt, const GV_CollectionStats 
 int gv_optimizer_plan(const GV_QueryOptimizer *opt, size_t k, int has_filter, double filter_selectivity, GV_QueryPlan *plan) { return optimizer_plan(opt, k, has_filter, filter_selectivity, plan); }
 size_t gv_optimizer_recommend_ef_search(const GV_QueryOptimizer *opt, size_t k) { return optimizer_recommend_ef_search(opt, k); }
 size_t gv_optimizer_recommend_nprobe(const GV_QueryOptimizer *opt, size_t k) { return optimizer_recommend_nprobe(opt, k); }
+void gv_optimizer_record_result(GV_QueryOptimizer *opt, const GV_QueryPlan *plan, uint64_t actual_latency_us, double actual_recall){ optimizer_record_result(opt, plan, actual_latency_us, actual_recall); }
 GV_PayloadIndex * gv_payload_index_create(void) { return payload_index_create(); }
 void gv_payload_index_destroy(GV_PayloadIndex *idx) { payload_index_destroy(idx); }
 int gv_payload_index_add_field(GV_PayloadIndex *idx, const char *name, GV_FieldType type) { return payload_index_add_field(idx, name, type); }
@@ -2322,9 +2342,16 @@ int gv_payload_index_insert_string(GV_PayloadIndex *idx, size_t vector_id, const
 int gv_payload_index_insert_bool(GV_PayloadIndex *idx, size_t vector_id, const char *field, int value) { return payload_index_insert_bool(idx, vector_id, field, value); }
 int gv_payload_index_remove(GV_PayloadIndex *idx, size_t vector_id) { return payload_index_remove(idx, vector_id); }
 size_t gv_payload_index_total_entries(const GV_PayloadIndex *idx) { return payload_index_total_entries(idx); }
+int gv_payload_index_query(const GV_PayloadIndex *idx, const GV_PayloadQuery *query, size_t *result_ids, size_t max_results){ return payload_index_query(idx, query, result_ids, max_results); }
+int gv_payload_index_query_multi(const GV_PayloadIndex *idx, const GV_PayloadQuery *queries, size_t query_count, size_t *result_ids, size_t max_results){ return payload_index_query_multi(idx, queries, query_count, result_ids, max_results); }
+int gv_payload_index_remove_field(GV_PayloadIndex *idx, const char *name){ return payload_index_remove_field(idx, name); }
 void gv_cache_config_init(GV_CacheConfig *config) { cache_config_init(config); }
 GV_Cache * gv_cache_create(const GV_CacheConfig *config) { return cache_create(config); }
 void gv_cache_destroy(GV_Cache *cache) { cache_destroy(cache); }
+int gv_cache_lookup(GV_Cache *cache, const float *query_data, size_t dimension, size_t k, int distance_type, GV_CachedResult *result){ return cache_lookup(cache, query_data, dimension, k, distance_type, result); }
+uint64_t gv_cache_generation(const GV_Cache *cache){ return cache_generation(cache); }
+int gv_cache_store(GV_Cache *cache, uint64_t generation, const float *query_data, size_t dimension, size_t k, int distance_type, const size_t *indices, const float *distances, size_t count){ return cache_store(cache, generation, query_data, dimension, k, distance_type, indices, distances, count); }
+void gv_cache_free_result(GV_CachedResult *result){ cache_free_result(result); }
 void gv_cache_notify_mutation(GV_Cache *cache) { cache_notify_mutation(cache); }
 void gv_cache_invalidate_all(GV_Cache *cache) { cache_invalidate_all(cache); }
 int gv_cache_get_stats(const GV_Cache *cache, GV_CacheStats *stats) { return cache_get_stats(cache, stats); }
@@ -2338,6 +2365,9 @@ size_t gv_schema_field_count(const GV_Schema *schema) { return schema_field_coun
 int gv_schema_validate(const GV_Schema *schema, const char *const *keys, const char *const *values, size_t count) { return schema_validate(schema, keys, values, count); }
 int gv_schema_is_compatible(const GV_Schema *old_schema, const GV_Schema *new_schema) { return schema_is_compatible(old_schema, new_schema); }
 char * gv_schema_to_json(const GV_Schema *schema) { return schema_to_json(schema); }
+GV_Schema *gv_schema_copy(const GV_Schema *schema){ return schema_copy(schema); }
+int gv_schema_diff(const GV_Schema *old_schema, const GV_Schema *new_schema, GV_SchemaDiff *diffs, size_t max_diffs){ return schema_diff(old_schema, new_schema, diffs, max_diffs); }
+const GV_SchemaField *gv_schema_get_field(const GV_Schema *schema, const char *name){ return schema_get_field(schema, name); }
 GV_Codebook * gv_codebook_create(size_t dimension, size_t m, uint8_t nbits) { return codebook_create(dimension, m, nbits); }
 void gv_codebook_destroy(GV_Codebook *cb) { codebook_destroy(cb); }
 int gv_codebook_train(GV_Codebook *cb, const float *data, size_t count, size_t train_iters) { return codebook_train(cb, data, count, train_iters); }
@@ -2346,6 +2376,7 @@ int gv_codebook_decode(const GV_Codebook *cb, const uint8_t *codes, float *outpu
 int gv_codebook_save(const GV_Codebook *cb, const char *filepath) { return codebook_save(cb, filepath); }
 GV_Codebook * gv_codebook_load(const char *filepath) { return codebook_load(filepath); }
 GV_Codebook * gv_codebook_copy(const GV_Codebook *cb) { return codebook_copy(cb); }
+float gv_codebook_distance_adc(const GV_Codebook *cb, const float *query, const uint8_t *codes){ return codebook_distance_adc(cb, query, codes); }
 GV_PointIDMap * gv_point_id_create(size_t initial_capacity) { return point_id_create(initial_capacity); }
 void gv_point_id_destroy(GV_PointIDMap *map) { point_id_destroy(map); }
 int gv_point_id_set(GV_PointIDMap *map, const char *string_id, size_t internal_index) { return point_id_set(map, string_id, internal_index); }
@@ -2357,20 +2388,33 @@ int gv_point_id_generate_uuid(char *buf, size_t buf_size) { return point_id_gene
 size_t gv_point_id_count(const GV_PointIDMap *map) { return point_id_count(map); }
 int gv_point_id_save(const GV_PointIDMap *map, const char *filepath) { return point_id_save(map, filepath); }
 GV_PointIDMap * gv_point_id_load(const char *filepath) { return point_id_load(filepath); }
+int gv_point_id_iterate(const GV_PointIDMap *map, int (*callback)(const char *id, size_t index, void *ctx), void *ctx){ return point_id_iterate(map, callback, ctx); }
 void gv_tls_config_init(GV_TLSConfig *config) { tls_config_init(config); }
 GV_TLSContext * gv_tls_create(const GV_TLSConfig *config) { return tls_create(config); }
 void gv_tls_destroy(GV_TLSContext *ctx) { tls_destroy(ctx); }
 int gv_tls_is_available(void) { return tls_is_available(); }
 int gv_tls_cert_days_remaining(const GV_TLSContext *ctx) { return tls_cert_days_remaining(ctx); }
+int gv_tls_accept(GV_TLSContext *ctx, int client_fd, void **tls_conn){ return tls_accept(ctx, client_fd, tls_conn); }
+void gv_tls_close_conn(void *tls_conn){ tls_close_conn(tls_conn); }
+int gv_tls_get_peer_cn(void *tls_conn, char *buf, size_t buf_size){ return tls_get_peer_cn(tls_conn, buf, buf_size); }
+int gv_tls_read(void *tls_conn, void *buf, size_t len){ return tls_read(tls_conn, buf, len); }
+const char *gv_tls_version_string(const GV_TLSContext *ctx){ return tls_version_string(ctx); }
+int gv_tls_write(void *tls_conn, const void *buf, size_t len){ return tls_write(tls_conn, buf, len); }
 int gv_db_search_with_threshold(const void *db, const float *query_data, size_t k, int distance_type, float score_threshold, GV_ThresholdResult *results) { return db_search_with_threshold(db, query_data, k, distance_type, score_threshold, results); }
 int gv_db_delete_by_filter(GV_Database *db, const char *filter_expr) { return db_delete_by_filter(db, filter_expr); }
 int gv_db_update_metadata_by_filter(GV_Database *db, const char *filter_expr, const char **metadata_keys, const char **metadata_values, size_t metadata_count) { return db_update_metadata_by_filter(db, filter_expr, metadata_keys, metadata_values, metadata_count); }
 int gv_db_count_by_filter(const GV_Database *db, const char *filter_expr) { return db_count_by_filter(db, filter_expr); }
+int gv_db_find_by_filter(const GV_Database *db, const char *filter_expr, size_t *out_indices, size_t max_count){ return db_find_by_filter(db, filter_expr, out_indices, max_count); }
+int gv_db_update_by_filter(GV_Database *db, const char *filter_expr, const float *new_data, size_t dimension){ return db_update_by_filter(db, filter_expr, new_data, dimension); }
 void gv_auto_embed_config_init(GV_AutoEmbedConfig *config) { auto_embed_config_init(config); }
 GV_AutoEmbedder * gv_auto_embed_create(const GV_AutoEmbedConfig *config) { return auto_embed_create(config); }
 void gv_auto_embed_destroy(GV_AutoEmbedder *embedder) { auto_embed_destroy(embedder); }
 float * gv_auto_embed_text(GV_AutoEmbedder *embedder, const char *text, size_t *out_dimension) { return auto_embed_text(embedder, text, out_dimension); }
 int gv_auto_embed_get_stats(const GV_AutoEmbedder *embedder, GV_AutoEmbedStats *stats) { return auto_embed_get_stats(embedder, stats); }
+int gv_auto_embed_add_text(GV_AutoEmbedder *embedder, GV_Database *db, const char *text, const char *metadata_key, const char *metadata_value){ return auto_embed_add_text(embedder, db, text, metadata_key, metadata_value); }
+int gv_auto_embed_add_texts(GV_AutoEmbedder *embedder, GV_Database *db, const char *const *texts, size_t count, const char *const *metadata_keys, const char *const *metadata_values){ return auto_embed_add_texts(embedder, db, texts, count, metadata_keys, metadata_values); }
+void gv_auto_embed_clear_cache(GV_AutoEmbedder *embedder){ auto_embed_clear_cache(embedder); }
+int gv_auto_embed_search_text(GV_AutoEmbedder *embedder, const GV_Database *db, const char *text, size_t k, int distance_type, size_t *out_indices, float *out_distances, size_t *out_count){ return auto_embed_search_text(embedder, db, text, k, distance_type, out_indices, out_distances, out_count); }
 void gv_group_search_config_init(GV_GroupSearchConfig *config) { group_search_config_init(config); }
 int gv_group_search(const GV_Database *db, const float *query, size_t dimension, const GV_GroupSearchConfig *config, GV_GroupedResult *result) { return group_search(db, query, dimension, config, result); }
 void gv_group_search_free_result(GV_GroupedResult *result) { group_search_free_result(result); }
@@ -2380,6 +2424,10 @@ void gv_late_interaction_destroy(GV_LateInteractionIndex *index) { late_interact
 int gv_late_interaction_add_doc(GV_LateInteractionIndex *index, const float *token_embeddings, size_t num_tokens) { return late_interaction_add_doc(index, token_embeddings, num_tokens); }
 int gv_late_interaction_search(const GV_LateInteractionIndex *index, const float *query_tokens, size_t num_query_tokens, size_t k, GV_LateInteractionResult *results) { return late_interaction_search(index, query_tokens, num_query_tokens, k, results); }
 size_t gv_late_interaction_count(const GV_LateInteractionIndex *index) { return late_interaction_count(index); }
+int gv_late_interaction_delete(GV_LateInteractionIndex *index, size_t doc_index){ return late_interaction_delete(index, doc_index); }
+int gv_late_interaction_get_stats(const GV_LateInteractionIndex *index, GV_LateInteractionStats *stats){ return late_interaction_get_stats(index, stats); }
+GV_LateInteractionIndex *gv_late_interaction_load(const char *filepath){ return late_interaction_load(filepath); }
+int gv_late_interaction_save(const GV_LateInteractionIndex *index, const char *filepath){ return late_interaction_save(index, filepath); }
 void gv_vacuum_config_init(GV_VacuumConfig *config) { vacuum_config_init(config); }
 GV_VacuumManager * gv_vacuum_create(GV_Database *db, const GV_VacuumConfig *config) { return vacuum_create(db, config); }
 void gv_vacuum_destroy(GV_VacuumManager *mgr) { vacuum_destroy(mgr); }
@@ -2388,17 +2436,23 @@ int gv_vacuum_start_auto(GV_VacuumManager *mgr) { return vacuum_start_auto(mgr);
 int gv_vacuum_stop_auto(GV_VacuumManager *mgr) { return vacuum_stop_auto(mgr); }
 double gv_vacuum_get_fragmentation(const GV_VacuumManager *mgr) { return vacuum_get_fragmentation(mgr); }
 int gv_vacuum_get_stats(const GV_VacuumManager *mgr, GV_VacuumStats *stats) { return vacuum_get_stats(mgr, stats); }
+GV_VacuumState gv_vacuum_get_state(const GV_VacuumManager *mgr){ return vacuum_get_state(mgr); }
 GV_ConsistencyManager * gv_consistency_create(GV_ConsistencyLevel default_level) { return consistency_create(default_level); }
 void gv_consistency_destroy(GV_ConsistencyManager *mgr) { consistency_destroy(mgr); }
 int gv_consistency_set_default(GV_ConsistencyManager *mgr, GV_ConsistencyLevel level) { return consistency_set_default(mgr, level); }
 GV_ConsistencyLevel gv_consistency_get_default(const GV_ConsistencyManager *mgr) { return consistency_get_default(mgr); }
 uint64_t gv_consistency_new_session(GV_ConsistencyManager *mgr) { return consistency_new_session(mgr); }
+GV_ConsistencyConfig gv_consistency_bounded(uint64_t max_staleness_ms){ return consistency_bounded(max_staleness_ms); }
+int gv_consistency_check(const GV_ConsistencyManager *mgr, const GV_ConsistencyConfig *config, uint64_t replica_lag_ms, uint64_t replica_position){ return consistency_check(mgr, config, replica_lag_ms, replica_position); }
+void gv_consistency_config_init(GV_ConsistencyConfig *config){ consistency_config_init(config); }
+GV_ConsistencyConfig gv_consistency_eventual(void){ return consistency_eventual(); }
+uint64_t gv_consistency_get_session_position(const GV_ConsistencyManager *mgr, uint64_t session_token){ return consistency_get_session_position(mgr, session_token); }
+GV_ConsistencyConfig gv_consistency_session(uint64_t token){ return consistency_session(token); }
+GV_ConsistencyConfig gv_consistency_strong(void){ return consistency_strong(); }
+int gv_consistency_update_session(GV_ConsistencyManager *mgr, uint64_t session_token, uint64_t write_position){ return consistency_update_session(mgr, session_token, write_position); }
 void gv_compression_config_init(GV_CompressionConfig *config) { compression_config_init(config); }
 GV_Compressor * gv_compression_create(const GV_CompressionConfig *config) { return compression_create(config); }
 void gv_compression_destroy(GV_Compressor *comp) { compression_destroy(comp); }
-size_t gv_compress(GV_Compressor *comp, const void *input, size_t input_len, void *output, size_t output_capacity) { return compress(comp, input, input_len, output, output_capacity); }
-size_t gv_decompress(GV_Compressor *comp, const void *input, size_t input_len, void *output, size_t output_capacity) { return decompress(comp, input, input_len, output, output_capacity); }
-size_t gv_compress_bound(const GV_Compressor *comp, size_t input_len) { return compress_bound(comp, input_len); }
 int gv_compression_get_stats(const GV_Compressor *comp, GV_CompressionStats *stats) { return compression_get_stats(comp, stats); }
 GV_RBACManager * gv_rbac_create(void) { return rbac_create(); }
 void gv_rbac_destroy(GV_RBACManager *mgr) { rbac_destroy(mgr); }
@@ -2411,10 +2465,16 @@ int gv_rbac_check(const GV_RBACManager *mgr, const char *user_id, const char *re
 int gv_rbac_init_defaults(GV_RBACManager *mgr) { return rbac_init_defaults(mgr); }
 int gv_rbac_save(const GV_RBACManager *mgr, const char *filepath) { return rbac_save(mgr, filepath); }
 GV_RBACManager * gv_rbac_load(const char *filepath) { return rbac_load(filepath); }
+void gv_rbac_free_string_list(char **list, size_t count){ rbac_free_string_list(list, count); }
+int gv_rbac_get_user_roles(const GV_RBACManager *mgr, const char *user_id, char ***out_roles, size_t *out_count){ return rbac_get_user_roles(mgr, user_id, out_roles, out_count); }
+int gv_rbac_list_roles(const GV_RBACManager *mgr, char ***out_names, size_t *out_count){ return rbac_list_roles(mgr, out_names, out_count); }
+int gv_rbac_remove_rule(GV_RBACManager *mgr, const char *role_name, const char *resource){ return rbac_remove_rule(mgr, role_name, resource); }
+int gv_rbac_set_inheritance(GV_RBACManager *mgr, const char *role_name, const char *parent_role){ return rbac_set_inheritance(mgr, role_name, parent_role); }
 GV_RankExpr * gv_rank_expr_parse(const char *expression) { return rank_expr_parse(expression); }
 GV_RankExpr * gv_rank_expr_create_weighted(size_t n, const char **signal_names, const double *weights) { return rank_expr_create_weighted(n, signal_names, weights); }
 double gv_rank_expr_eval(const GV_RankExpr *expr, float vector_score, const GV_RankSignal *signals, size_t signal_count) { return rank_expr_eval(expr, vector_score, signals, signal_count); }
 void gv_rank_expr_destroy(GV_RankExpr *expr) { rank_expr_destroy(expr); }
+int gv_rank_search(const void *db, const float *query, size_t dimension, size_t k, size_t oversample, int distance_type, const GV_RankExpr *expr, const GV_RankSignal *per_vector_signals, size_t signal_stride, GV_RankedResult *results){ return rank_search(db, query, dimension, k, oversample, distance_type, expr, per_vector_signals, signal_stride, results); }
 void gv_quant_config_init(GV_QuantConfig *config) { quant_config_init(config); }
 GV_QuantCodebook * gv_quant_train(const float *vectors, size_t count, size_t dimension, const GV_QuantConfig *config) { return quant_train(vectors, count, dimension, config); }
 int gv_quant_encode(const GV_QuantCodebook *cb, const float *vector, size_t dimension, uint8_t *codes) { return quant_encode(cb, vector, dimension, codes); }
@@ -2424,6 +2484,8 @@ int gv_quant_codebook_save(const GV_QuantCodebook *cb, const char *path) { retur
 GV_QuantCodebook * gv_quant_codebook_load(const char *path) { return quant_codebook_load(path); }
 void gv_quant_codebook_destroy(GV_QuantCodebook *cb) { quant_codebook_destroy(cb); }
 float gv_quant_memory_ratio(const GV_QuantCodebook *cb, size_t dimension) { return quant_memory_ratio(cb, dimension); }
+int gv_quant_decode(const GV_QuantCodebook *cb, const uint8_t *codes, size_t dimension, float *output){ return quant_decode(cb, codes, dimension, output); }
+float gv_quant_distance_qq(const GV_QuantCodebook *cb, const uint8_t *codes_a, const uint8_t *codes_b, size_t dimension){ return quant_distance_qq(cb, codes_a, codes_b, dimension); }
 void gv_ft_config_init(GV_FTConfig *config) { ft_config_init(config); }
 GV_FTIndex * gv_ft_create(const GV_FTConfig *config) { return ft_create(config); }
 void gv_ft_destroy(GV_FTIndex *idx) { ft_destroy(idx); }
@@ -2450,6 +2512,11 @@ GV_ONNXModel * gv_onnx_load(const GV_ONNXConfig *config) { return onnx_load(conf
 void gv_onnx_destroy(GV_ONNXModel *model) { onnx_destroy(model); }
 int gv_onnx_rerank(GV_ONNXModel *model, const char *query_text, const char **doc_texts, size_t doc_count, float *scores) { return onnx_rerank(model, query_text, doc_texts, doc_count, scores); }
 int gv_onnx_embed(GV_ONNXModel *model, const char **texts, size_t text_count, float *embeddings, size_t dimension) { return onnx_embed(model, texts, text_count, embeddings, dimension); }
+int gv_onnx_get_input_info(const GV_ONNXModel *model, size_t *input_count, char ***input_names){ return onnx_get_input_info(model, input_count, input_names); }
+int gv_onnx_get_output_info(const GV_ONNXModel *model, size_t *output_count, char ***output_names){ return onnx_get_output_info(model, output_count, output_names); }
+int gv_onnx_infer(GV_ONNXModel *model, const GV_ONNXTensor *inputs, size_t input_count, GV_ONNXTensor *outputs, size_t output_count){ return onnx_infer(model, inputs, input_count, outputs, output_count); }
+GV_ONNXTensor gv_onnx_tensor_create(const size_t *shape, size_t ndim){ return onnx_tensor_create(shape, ndim); }
+void gv_onnx_tensor_destroy(GV_ONNXTensor *tensor){ onnx_tensor_destroy(tensor); }
 GV_Agent * gv_agent_create(const void *db, const GV_AgentConfig *config) { return agent_create(db, config); }
 void gv_agent_destroy(GV_Agent *agent) { agent_destroy(agent); }
 GV_AgentResult * gv_agent_query(GV_Agent *agent, const char *natural_language_query, size_t k) { return agent_query(agent, natural_language_query, k); }
@@ -2464,12 +2531,16 @@ int gv_muvera_encode(const GV_MuveraEncoder *enc, const float *tokens, size_t nu
 size_t gv_muvera_output_dimension(const GV_MuveraEncoder *enc) { return muvera_output_dimension(enc); }
 int gv_muvera_save(const GV_MuveraEncoder *enc, const char *path) { return muvera_save(enc, path); }
 GV_MuveraEncoder * gv_muvera_load(const char *path) { return muvera_load(path); }
+int gv_muvera_encode_batch(const GV_MuveraEncoder *enc, const float **token_sets, const size_t *token_counts, size_t batch_size, float *outputs){ return muvera_encode_batch(enc, token_sets, token_counts, batch_size, outputs); }
 GV_SSOManager * gv_sso_create(const GV_SSOConfig *config) { return sso_create(config); }
 void gv_sso_destroy(GV_SSOManager *mgr) { sso_destroy(mgr); }
 int gv_sso_discover(GV_SSOManager *mgr) { return sso_discover(mgr); }
 int gv_sso_get_auth_url(const GV_SSOManager *mgr, const char *state, char *url, size_t url_size) { return sso_get_auth_url(mgr, state, url, url_size); }
 GV_SSOToken * gv_sso_validate_token(GV_SSOManager *mgr, const char *token_string) { return sso_validate_token(mgr, token_string); }
 void gv_sso_free_token(GV_SSOToken *token) { sso_free_token(token); }
+GV_SSOToken *gv_sso_exchange_code(GV_SSOManager *mgr, const char *auth_code){ return sso_exchange_code(mgr, auth_code); }
+int gv_sso_has_group(const GV_SSOToken *token, const char *group){ return sso_has_group(token, group); }
+GV_SSOToken *gv_sso_refresh_token(GV_SSOManager *mgr, const char *refresh_token){ return sso_refresh_token(mgr, refresh_token); }
 void gv_tiered_config_init(GV_TieredTenantConfig *config) { tiered_config_init(config); }
 GV_TieredManager * gv_tiered_create(const GV_TieredTenantConfig *config) { return tiered_create(config); }
 void gv_tiered_destroy(GV_TieredManager *mgr) { tiered_destroy(mgr); }
@@ -2481,12 +2552,17 @@ int gv_tiered_record_usage(GV_TieredManager *mgr, const char *tenant_id, size_t 
 size_t gv_tiered_tenant_count(const GV_TieredManager *mgr) { return tiered_tenant_count(mgr); }
 int gv_tiered_save(const GV_TieredManager *mgr, const char *path) { return tiered_save(mgr, path); }
 GV_TieredManager * gv_tiered_load(const char *path) { return tiered_load(path); }
+int gv_tiered_check_promote(GV_TieredManager *mgr){ return tiered_check_promote(mgr); }
+int gv_tiered_list_tenants(const GV_TieredManager *mgr, GV_TenantTier tier, GV_TenantInfo *out, size_t max_count){ return tiered_list_tenants(mgr, tier, out, max_count); }
 void gv_inference_config_init(GV_InferenceConfig *config) { inference_config_init(config); }
 GV_InferenceEngine * gv_inference_create(void *db, const GV_InferenceConfig *config) { return inference_create(db, config); }
 void gv_inference_destroy(GV_InferenceEngine *eng) { inference_destroy(eng); }
 int gv_inference_add(GV_InferenceEngine *eng, const char *text, const char *metadata_json) { return inference_add(eng, text, metadata_json); }
 int gv_inference_search(GV_InferenceEngine *eng, const char *query_text, size_t k, GV_InferenceResult *results) { return inference_search(eng, query_text, k, results); }
 void gv_inference_free_results(GV_InferenceResult *results, size_t count) { inference_free_results(results, count); }
+int gv_inference_add_batch(GV_InferenceEngine *eng, const char **texts, const char **metadata_jsons, size_t count){ return inference_add_batch(eng, texts, metadata_jsons, count); }
+int gv_inference_search_filtered(GV_InferenceEngine *eng, const char *query_text, size_t k, const char *filter_expr, GV_InferenceResult *results){ return inference_search_filtered(eng, query_text, k, filter_expr, results); }
+int gv_inference_upsert(GV_InferenceEngine *eng, size_t index, const char *text, const char *metadata_json){ return inference_upsert(eng, index, text, metadata_json); }
 void gv_embedded_config_init(GV_EmbeddedConfig *config) { embedded_config_init(config); }
 GV_EmbeddedDB * gv_embedded_open(const GV_EmbeddedConfig *config) { return embedded_open(config); }
 void gv_embedded_close(GV_EmbeddedDB *db) { embedded_close(db); }
@@ -2498,6 +2574,8 @@ size_t gv_embedded_memory_usage(const GV_EmbeddedDB *db) { return embedded_memor
 int gv_embedded_save(const GV_EmbeddedDB *db, const char *path) { return embedded_save(db, path); }
 GV_EmbeddedDB * gv_embedded_load(const char *path) { return embedded_load(path); }
 int gv_embedded_compact(GV_EmbeddedDB *db) { return embedded_compact(db); }
+int gv_embedded_add_with_id(GV_EmbeddedDB *db, size_t id, const float *vector){ return embedded_add_with_id(db, id, vector); }
+int gv_embedded_get(const GV_EmbeddedDB *db, size_t index, float *output){ return embedded_get(db, index, output); }
 void gv_media_config_init(GV_MediaConfig *config) { media_config_init(config); }
 GV_MediaStore * gv_media_create(const GV_MediaConfig *config) { return media_create(config); }
 void gv_media_destroy(GV_MediaStore *store) { media_destroy(store); }
@@ -2511,3 +2589,6 @@ size_t gv_media_count(const GV_MediaStore *store) { return media_count(store); }
 size_t gv_media_total_size(const GV_MediaStore *store) { return media_total_size(store); }
 int gv_media_save_index(const GV_MediaStore *store, const char *path) { return media_save_index(store, path); }
 GV_MediaStore * gv_media_load_index(const char *index_path, const char *storage_dir) { return media_load_index(index_path, storage_dir); }
+int gv_media_get_path(const GV_MediaStore *store, size_t vector_index, char *path, size_t path_size){ return media_get_path(store, vector_index, path, path_size); }
+size_t gv_threshold_filter(GV_ThresholdResult *results, size_t count, float threshold, int distance_type){ return threshold_filter(results, count, threshold, distance_type); }
+int gv_threshold_passes(float distance, float threshold, int distance_type){ return threshold_passes(distance, threshold, distance_type); }

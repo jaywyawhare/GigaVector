@@ -13,6 +13,8 @@
 #include "api/txn_registry.h"
 #include "security/crypto.h"
 #include "security/auth.h"
+#include "api/api_policy.h"
+#include "api/admin_jobs.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,64 +25,14 @@
 
 #ifdef HAVE_MICROHTTPD
 #include <microhttpd.h>
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#endif
 #endif
 
-/**
- * @brief Token-bucket rate limiter state.
- */
-typedef struct {
-    double tokens;
-    double max_tokens;
-    double refill_rate;      /* tokens per second */
-    uint64_t last_refill_us; /* microseconds (CLOCK_MONOTONIC) */
-    pthread_mutex_t mutex;
-} GV_RateLimiter;
-
-static uint64_t now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
-}
-
-static void rate_limiter_init(GV_RateLimiter *rl, double rate, size_t burst) {
-    rl->max_tokens = (double)burst;
-    rl->tokens = rl->max_tokens;
-    rl->refill_rate = rate;
-    rl->last_refill_us = now_us();
-    pthread_mutex_init(&rl->mutex, NULL);
-}
-
-static void rate_limiter_destroy(GV_RateLimiter *rl) {
-    pthread_mutex_destroy(&rl->mutex);
-}
-
-#ifdef HAVE_MICROHTTPD
-/**
- * @brief Try to consume one token. Returns 1 if allowed, 0 if rate-limited.
- */
-static int rate_limiter_allow(GV_RateLimiter *rl) {
-    pthread_mutex_lock(&rl->mutex);
-
-    uint64_t now = now_us();
-    double elapsed_sec = (double)(now - rl->last_refill_us) / 1000000.0;
-    rl->last_refill_us = now;
-
-    rl->tokens += elapsed_sec * rl->refill_rate;
-    if (rl->tokens > rl->max_tokens) {
-        rl->tokens = rl->max_tokens;
-    }
-
-    if (rl->tokens >= 1.0) {
-        rl->tokens -= 1.0;
-        pthread_mutex_unlock(&rl->mutex);
-        return 1;
-    }
-
-    pthread_mutex_unlock(&rl->mutex);
-    return 0;
-}
-
-#endif /* HAVE_MICROHTTPD */
+#define GV_PRINCIPAL_MAX 128
 
 /**
  * @brief Connection info for POST data accumulation.
@@ -90,6 +42,9 @@ typedef struct {
     size_t size;
     size_t capacity;
     char *query_string;   /* rebuilt from MHD GET args; freed with state */
+    int body_too_large;
+    int rejected;
+    char principal[GV_PRINCIPAL_MAX];
 } GV_ConnectionInfo;
 
 /**
@@ -117,8 +72,8 @@ struct GV_Server {
 
     GV_HandlerContext handler_ctx;
 
-    GV_RateLimiter rate_limiter;
-    int rate_limit_enabled;
+    GV_ApiPolicy *policy;
+    GV_AdminJobs *jobs;
 };
 
 static const GV_ServerConfig DEFAULT_CONFIG = {
@@ -135,7 +90,8 @@ static const GV_ServerConfig DEFAULT_CONFIG = {
     .max_requests_per_second = 0,  /* unlimited */
     .rate_limit_burst = 10,
     .data_dir = "./data",          /* /save output confined here */
-    .allow_unauthenticated = 0     /* fail closed by default */
+    .allow_unauthenticated = 0,
+    .per_ip_connection_limit = 32
 };
 
 /**
@@ -238,9 +194,7 @@ static GV_HttpMethod parse_method(const char *method) {
     return GV_HTTP_GET;
 }
 
-/**
- * @brief Callback to gv_free connection info.
- */
+/** @brief Free per-request accumulation state. */
 static void request_completed_callback(void *cls,
                                         struct MHD_Connection *connection,
                                         void **con_cls,
@@ -258,36 +212,57 @@ static void request_completed_callback(void *cls,
     *con_cls = NULL;
 }
 
-/**
- * @brief Add CORS headers to response.
- */
-static void add_cors_headers(struct MHD_Response *response, const GV_Server *server) {
-    if (server->config.enable_cors) {
-        MHD_add_response_header(response, "Access-Control-Allow-Origin",
-                                server->config.cors_origins ? server->config.cors_origins : "*");
-        MHD_add_response_header(response, "Access-Control-Allow-Methods",
-                                "GET, POST, PUT, DELETE, OPTIONS");
-        MHD_add_response_header(response, "Access-Control-Allow-Headers",
-                                "Content-Type, Authorization, X-API-Key");
-        MHD_add_response_header(response, "Access-Control-Max-Age", "86400");
+/** @brief Track open TCP connections for server_get_stats(). */
+static void connection_notify_callback(void *cls, struct MHD_Connection *connection,
+                                       void **socket_context,
+                                       enum MHD_ConnectionNotificationCode toe) {
+    (void)connection;
+    (void)socket_context;
+    GV_Server *server = (GV_Server *)cls;
+    pthread_mutex_lock(&server->stats_mutex);
+    if (toe == MHD_CONNECTION_NOTIFY_STARTED) {
+        server->active_connections++;
+    } else if (server->active_connections > 0) {
+        server->active_connections--;
     }
+    pthread_mutex_unlock(&server->stats_mutex);
 }
 
-/**
- * @brief Classify a request as a pure liveness/readiness probe.
- *
- * These endpoints expose no vector data or administrative surface and must
- * remain reachable without a credential so that health probes keep working
- * in the fail-closed default. Everything else (including data-returning GETs
- * such as GET /vectors/{id} and GET /stats) is NOT liveness and must be
- * authenticated when no api_key is configured, unless the operator has
- * explicitly opted into config.allow_unauthenticated.
- *
- * The allowlist is deliberately exact-match on the request path so that no
- * data/admin endpoint can be reached by prefixing or suffixing a liveness
- * path. Only the OPTIONS (CORS preflight) method is additionally exempt, as
- * it carries no body and returns no data.
- */
+/** @brief 1 when @p origin appears in the comma-separated @p list. */
+static int origin_listed(const char *list, const char *origin) {
+    size_t olen = strlen(origin);
+    for (const char *p = list; *p;) {
+        while (*p == ' ' || *p == ',') p++;
+        const char *e = p;
+        while (*e && *e != ',' && *e != ' ') e++;
+        if ((size_t)(e - p) == olen && strncmp(p, origin, olen) == 0) return 1;
+        p = e;
+    }
+    return 0;
+}
+
+/** @brief Add CORS headers, echoing the request Origin when it is allowlisted. */
+static void add_cors_headers(struct MHD_Response *response, const GV_Server *server,
+                             struct MHD_Connection *connection) {
+    if (!server->config.enable_cors) return;
+    const char *allowed = server->config.cors_origins;
+    if (!allowed || allowed[0] == '\0') return;
+    const char *origin = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Origin");
+    if (strcmp(allowed, "*") == 0) {
+        MHD_add_response_header(response, "Access-Control-Allow-Origin", "*");
+    } else if (origin && origin_listed(allowed, origin)) {
+        MHD_add_response_header(response, "Access-Control-Allow-Origin", origin);
+        MHD_add_response_header(response, "Vary", "Origin");
+    } else {
+        return;
+    }
+    MHD_add_response_header(response, "Access-Control-Allow-Methods",
+                            "GET, POST, PUT, DELETE, OPTIONS");
+    MHD_add_response_header(response, "Access-Control-Allow-Headers",
+                            "Content-Type, Authorization, X-API-Key");
+    MHD_add_response_header(response, "Access-Control-Max-Age", "86400");
+}
+
 /* Copy `src` into `dst` (NUL-terminated, bounded) escaping characters that
  * would break a JSON string: quote, backslash and control bytes. Used for the
  * structured access log so an odd request path cannot corrupt a log line. */
@@ -313,33 +288,6 @@ static void json_escape_field(const char *src, char *dst, size_t dst_size) {
     dst[o] = '\0';
 }
 
-static int is_liveness_request(const char *url, const char *method) {
-    if (!url || !method) {
-        return 0;  /* Unknown -> not liveness (fail closed). */
-    }
-    /* CORS preflight carries no data and needs no credential. */
-    if (strcmp(method, "OPTIONS") == 0) {
-        return 1;
-    }
-    /* Exact liveness allowlist. GET /health is the sole pure liveness probe;
-     * it returns only an aggregate status + count, no per-vector data. Match
-     * the router in rest_handlers.c (GET /health -> rest_handle_health). */
-    if (strcmp(method, "GET") == 0 && strcmp(url, "/health") == 0) {
-        return 1;
-    }
-    return 0;
-}
-
-/**
- * @brief Check API key authentication.
- *
- * Fail-closed policy: when no api_key is configured, every endpoint is denied
- * except explicit liveness probes (GET /health and CORS preflight), unless
- * config.allow_unauthenticated is set. This closes the leak where data GETs
- * (GET /vectors/{id}, GET /stats) were previously served without a credential.
- * When an api_key IS configured, all endpoints require a matching key
- * (constant-time compare), regardless of the opt-in flag.
- */
 /* Extract the presented credential: X-API-Key, else a Bearer Authorization
  * token. Returns NULL when neither is present. */
 static const char *extract_credential(struct MHD_Connection *connection) {
@@ -355,69 +303,88 @@ static const char *extract_credential(struct MHD_Connection *connection) {
     return auth;
 }
 
-/* Returns 1 = allow, 0 = unauthenticated (401), -1 = forbidden (403, e.g. a
- * read-only credential on a mutating endpoint). */
-static int check_auth(const GV_Server *server, struct MHD_Connection *connection,
-                      const char *url, const char *method) {
-    /* An auth manager, when configured, takes precedence: it validates multiple
-     * API keys (with per-key expiry/revocation) and JWT bearer tokens, and
-     * enforces per-key authorization scope. Liveness probes remain exempt. */
-    if (server->config.auth_manager) {
-        if (is_liveness_request(url, method)) {
-            return 1;
-        }
-        const char *cred = extract_credential(connection);
-        if (!cred) {
-            return 0;
-        }
-        GV_Identity identity;
-        memset(&identity, 0, sizeof(identity));
-        GV_AuthResult r = auth_authenticate(server->config.auth_manager, cred, &identity);
-        GV_AuthScope scope = identity.scope;
-        auth_free_identity(&identity);
-        if (r != GV_AUTH_SUCCESS) {
-            return 0;
-        }
-        /* Authorization: a read-only key may not reach mutating endpoints. */
-        if (scope == GV_SCOPE_READ_ONLY &&
-            rest_request_is_mutation(url, parse_method(method))) {
-            return -1;
-        }
-        return 1;
-    }
+/** @brief Queue a static JSON body with CORS headers and the given status. */
+static enum MHD_Result queue_static_json(const GV_Server *server, struct MHD_Connection *connection,
+                                         unsigned int code, const char *json) {
+    struct MHD_Response *response = MHD_create_response_from_buffer(
+        strlen(json), (void *)json, MHD_RESPMEM_PERSISTENT);
+    if (!response) return MHD_NO;
+    MHD_add_response_header(response, "Content-Type", "application/json");
+    add_cors_headers(response, server, connection);
+    enum MHD_Result ret = MHD_queue_response(connection, code, response);
+    MHD_destroy_response(response);
+    return ret;
+}
 
-    if (!server->config.api_key) {
-        /* No credential configured. Deny everything except explicit liveness
-         * probes unless the operator has opted into unauthenticated access. */
-        if (server->config.allow_unauthenticated) {
-            return 1;
-        }
-        if (is_liveness_request(url, method)) {
-            return 1;
-        }
-        return 0;  /* Fail closed. */
-    }
-
-    const char *auth = extract_credential(connection);
-    if (!auth) {
-        return 0;
-    }
-    size_t key_len = strlen(server->config.api_key);
-    size_t auth_len = strlen(auth);
-    if (auth_len != key_len ||
-        crypto_constant_time_compare((const unsigned char *)auth,
-                                     (const unsigned char *)server->config.api_key,
-                                     key_len) != 0) {
-        return 0;
-    }
-    return 1;
+/** @brief Count a request rejected before routing and queue its static error. */
+static enum MHD_Result reject_request(GV_Server *server, struct MHD_Connection *connection,
+                                      unsigned int code, const char *json) {
+    pthread_mutex_lock(&server->stats_mutex);
+    server->total_requests++;
+    server->error_count++;
+    pthread_mutex_unlock(&server->stats_mutex);
+    return queue_static_json(server, connection, code, json);
 }
 
 /**
- * @brief Main request handler callback.
+ * @brief Rate-limit, authenticate, authorize and size-check a request before its body is read.
+ * @return MHD_YES with *rejected = 0 when the request may proceed.
  */
-/* MHD's url argument excludes the query string; rebuild one "k=v&k2=v2"
- * buffer from the GET arguments so handlers can parse it generically. */
+static enum MHD_Result admit_request(GV_Server *server, struct MHD_Connection *connection,
+                                     const char *url, const char *method,
+                                     GV_ConnectionInfo *con_info, int *rejected) {
+    *rejected = 1;
+    GV_HttpMethod m = parse_method(method);
+    uint32_t required = rest_required_permission(url, m);
+    int probe = required == 0;
+
+    if (!probe) {
+        const union MHD_ConnectionInfo *ci =
+            MHD_get_connection_info(connection, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
+        const char *xff = MHD_lookup_connection_value(connection, MHD_HEADER_KIND,
+                                                      "X-Forwarded-For");
+        uint64_t key = api_policy_client_key(server->policy, ci ? ci->client_addr : NULL, xff);
+        if (api_policy_rate_limit(server->policy, key) != GV_API_ALLOW) {
+            return reject_request(server, connection, GV_HTTP_429_TOO_MANY_REQUESTS,
+                                  "{\"error\":\"rate limit exceeded\"}");
+        }
+
+        GV_ApiPrincipal principal;
+        if (api_policy_authenticate(server->policy, extract_credential(connection), &principal) !=
+            GV_API_ALLOW) {
+            return reject_request(server, connection, MHD_HTTP_UNAUTHORIZED,
+                                  "{\"error\":\"Unauthorized\",\"message\":\"Invalid or missing API key\"}");
+        }
+        GV_ApiDecision d = api_policy_authorize(server->policy, &principal, required);
+        if (d == GV_API_READ_ONLY) {
+            return reject_request(server, connection, GV_HTTP_403_FORBIDDEN,
+                                  "{\"error\":\"read_only\",\"message\":\"Server is in read-only mode\"}");
+        }
+        if (d != GV_API_ALLOW) {
+            return reject_request(server, connection, GV_HTTP_403_FORBIDDEN,
+                                  "{\"error\":\"Forbidden\",\"message\":\"Credential lacks the required scope\"}");
+        }
+        snprintf(con_info->principal, sizeof(con_info->principal), "%s", principal.subject);
+    }
+
+    const char *cl = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Content-Length");
+    if (cl) {
+        char *end = NULL;
+        unsigned long long n = strtoull(cl, &end, 10);
+        if (end == cl || *end != '\0' || n > (unsigned long long)server->config.max_request_body_bytes) {
+            return reject_request(server, connection, GV_HTTP_413_PAYLOAD_TOO_LARGE,
+                                  "{\"error\":\"Payload Too Large\",\"message\":\"Request body exceeds max_request_body_bytes\"}");
+        }
+        if (n > 0) {
+            con_info->data = gv_alloc((size_t)n + 1);
+            if (!con_info->data) return MHD_NO;
+            con_info->capacity = (size_t)n;
+        }
+    }
+    *rejected = 0;
+    return MHD_YES;
+}
+
 typedef struct {
     char *buf;
     size_t len;
@@ -425,28 +392,53 @@ typedef struct {
     int overflow;
 } QsBuilder;
 
+/** @brief Append @p s, percent-encoding all but RFC 3986 unreserved bytes unless @p raw. */
+static int qs_append(QsBuilder *b, const char *s, int raw) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *c = (const unsigned char *)s; *c; c++) {
+        if (b->len + 4 > b->cap) {
+            size_t nc = b->cap ? b->cap * 2 : 256;
+            if (nc > 65536) return -1;
+            char *nb = (char *)gv_realloc(b->buf, nc);
+            if (!nb) return -1;
+            b->buf = nb;
+            b->cap = nc;
+        }
+        if (raw || (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') ||
+            (*c >= '0' && *c <= '9') || *c == '-' || *c == '_' || *c == '.' || *c == '~') {
+            b->buf[b->len++] = (char)*c;
+        } else {
+            b->buf[b->len++] = '%';
+            b->buf[b->len++] = hex[*c >> 4];
+            b->buf[b->len++] = hex[*c & 15];
+        }
+    }
+    return 0;
+}
+
 static enum MHD_Result qs_collect(void *cls, enum MHD_ValueKind kind,
                                   const char *key, const char *value) {
     (void)kind;
     QsBuilder *b = (QsBuilder *)cls;
-    if (!key) return MHD_YES;
-    size_t klen = strlen(key);
-    size_t vlen = value ? strlen(value) : 0;
-    size_t need = b->len + klen + 1 + vlen + 2;
-    if (need > b->cap) {
-        size_t nc = b->cap ? b->cap : 256;
-        while (nc < need) nc *= 2;
-        char *nb = (char *)gv_realloc(b->buf, nc);
-        if (!nb) { b->overflow = 1; return MHD_YES; }
-        b->buf = nb;
-        b->cap = nc;
+    if (!key || b->overflow) return MHD_YES;
+    if ((b->len > 0 && qs_append(b, "&", 1) != 0) || qs_append(b, key, 0) != 0 ||
+        (value && (qs_append(b, "=", 1) != 0 || qs_append(b, value, 0) != 0))) {
+        b->overflow = 1;
     }
-    memcpy(b->buf + b->len, key, klen); b->len += klen;
-    b->buf[b->len++] = '=';
-    if (vlen) { memcpy(b->buf + b->len, value, vlen); b->len += vlen; }
-    b->buf[b->len++] = '&';
-    b->buf[b->len] = '\0';
     return MHD_YES;
+}
+
+/** @brief Wrap a handler body for MHD without copying; MHD frees it with gv_free. */
+static struct MHD_Response *response_from_handler_body(GV_HttpResponse *http_response) {
+#if defined(MHD_VERSION) && MHD_VERSION >= 0x00097302
+    struct MHD_Response *r = MHD_create_response_from_buffer_with_free_callback(
+        http_response->body_length, http_response->body, gv_free);
+    if (r) http_response->body = NULL;
+    return r;
+#else
+    return MHD_create_response_from_buffer(http_response->body_length, http_response->body,
+                                           MHD_RESPMEM_MUST_COPY);
+#endif
 }
 
 static enum MHD_Result answer_to_connection(void *cls,
@@ -462,23 +454,33 @@ static enum MHD_Result answer_to_connection(void *cls,
     GV_Server *server = (GV_Server *)cls;
     GV_ConnectionInfo *con_info;
 
-    /* First callback for this connection: allocate accumulation state. */
     if (*con_cls == NULL) {
         con_info = gv_calloc(1, sizeof(GV_ConnectionInfo));
         if (!con_info) {
             return MHD_NO;
         }
         *con_cls = con_info;
-        return MHD_YES;
+        if (strcmp(method, "OPTIONS") == 0) {
+            return MHD_YES;
+        }
+        int rejected = 0;
+        enum MHD_Result r = admit_request(server, connection, url, method, con_info, &rejected);
+        con_info->rejected = rejected;
+        return r;
     }
 
     con_info = *con_cls;
+    if (con_info->rejected) {
+        *upload_data_size = 0;
+        return MHD_YES;
+    }
 
-    /* Accumulate POST data */
     if (*upload_data_size != 0) {
-        size_t new_size = con_info->size + *upload_data_size;
-
-        if (new_size > server->config.max_request_body_bytes) {
+        size_t new_size;
+        if (con_info->body_too_large ||
+            __builtin_add_overflow(con_info->size, *upload_data_size, &new_size) ||
+            new_size > server->config.max_request_body_bytes) {
+            con_info->body_too_large = 1;
             *upload_data_size = 0;
             return MHD_YES;
         }
@@ -486,6 +488,9 @@ static enum MHD_Result answer_to_connection(void *cls,
         if (new_size > con_info->capacity) {
             size_t new_cap = con_info->capacity == 0 ? 4096 : con_info->capacity * 2;
             while (new_cap < new_size) new_cap *= 2;
+            if (new_cap > server->config.max_request_body_bytes) {
+                new_cap = server->config.max_request_body_bytes;
+            }
             char *new_data = gv_realloc(con_info->data, new_cap + 1);
             if (!new_data) {
                 return MHD_NO;
@@ -508,60 +513,29 @@ static enum MHD_Result answer_to_connection(void *cls,
 
     if (strcmp(method, "OPTIONS") == 0) {  /* CORS preflight */
         struct MHD_Response *response = MHD_create_response_from_buffer(0, "", MHD_RESPMEM_PERSISTENT);
-        add_cors_headers(response, server);
+        add_cors_headers(response, server, connection);
         enum MHD_Result ret = MHD_queue_response(connection, MHD_HTTP_NO_CONTENT, response);
         MHD_destroy_response(response);
         return ret;
     }
 
-#ifdef HAVE_MICROHTTPD
-    if (server->rate_limit_enabled && !rate_limiter_allow(&server->rate_limiter)) {
-        const char *rate_json = "{\"error\":\"rate limit exceeded\"}";
-        struct MHD_Response *response = MHD_create_response_from_buffer(
-            strlen(rate_json), (void *)rate_json, MHD_RESPMEM_PERSISTENT);
-        MHD_add_response_header(response, "Content-Type", "application/json");
-        add_cors_headers(response, server);
-        enum MHD_Result ret = MHD_queue_response(connection, GV_HTTP_429_TOO_MANY_REQUESTS, response);
-        MHD_destroy_response(response);
-
-        pthread_mutex_lock(&server->stats_mutex);
-        server->total_requests++;
-        server->error_count++;
-        pthread_mutex_unlock(&server->stats_mutex);
-
-        return ret;
+    if (con_info->body_too_large) {
+        return reject_request(server, connection, GV_HTTP_413_PAYLOAD_TOO_LARGE,
+            "{\"error\":\"Payload Too Large\",\"message\":\"Request body exceeds max_request_body_bytes\"}");
     }
-#endif /* HAVE_MICROHTTPD */
-
-    int auth_rc = check_auth(server, connection, url, method);
-    if (auth_rc <= 0) {
-        /* auth_rc == 0 -> unauthenticated (401); < 0 -> forbidden by scope (403). */
-        const char *error_json = (auth_rc < 0)
-            ? "{\"error\":\"Forbidden\",\"message\":\"Credential lacks write scope\"}"
-            : "{\"error\":\"Unauthorized\",\"message\":\"Invalid or missing API key\"}";
-        unsigned int code = (auth_rc < 0) ? GV_HTTP_403_FORBIDDEN : MHD_HTTP_UNAUTHORIZED;
-        struct MHD_Response *response = MHD_create_response_from_buffer(
-            strlen(error_json), (void *)error_json, MHD_RESPMEM_PERSISTENT);
-        MHD_add_response_header(response, "Content-Type", "application/json");
-        add_cors_headers(response, server);
-        enum MHD_Result ret = MHD_queue_response(connection, code, response);
-        MHD_destroy_response(response);
-
-        pthread_mutex_lock(&server->stats_mutex);
-        server->error_count++;
-        pthread_mutex_unlock(&server->stats_mutex);
-
-        return ret;
+    if (con_info->data) {
+        con_info->data[con_info->size] = '\0';
     }
 
     GV_HttpRequest request = {
         .method = parse_method(method),
         .url = url,
-        .query_string = strchr(url, '?'),
+        .query_string = NULL,
         .body = con_info->data,
         .body_length = con_info->size,
         .content_type = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Content-Type"),
-        .authorization = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Authorization")
+        .authorization = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Authorization"),
+        .principal = con_info->principal[0] ? con_info->principal : NULL
     };
 
     {
@@ -569,9 +543,9 @@ static enum MHD_Result answer_to_connection(void *cls,
         MHD_get_connection_values(connection, MHD_GET_ARGUMENT_KIND,
                                   qs_collect, &qb);
         if (qb.buf && !qb.overflow && qb.len > 0) {
-            qb.buf[qb.len - 1] = '\0';   /* drop trailing '&' */
+            qb.buf[qb.len] = '\0';
             con_info->query_string = qb.buf;
-            ((GV_HttpRequest *)&request)->query_string = qb.buf;
+            request.query_string = qb.buf;
         } else {
             gv_free(qb.buf);
         }
@@ -584,7 +558,7 @@ static enum MHD_Result answer_to_connection(void *cls,
 
     pthread_mutex_lock(&server->stats_mutex);
     server->total_requests++;
-    if (http_response && http_response->status >= 400) {
+    if (!http_response || http_response->status >= 400) {
         server->error_count++;
     }
     pthread_mutex_unlock(&server->stats_mutex);
@@ -607,29 +581,30 @@ static enum MHD_Result answer_to_connection(void *cls,
                 latency_ms, log_bytes);
     }
 
-    struct MHD_Response *mhd_response;
+    struct MHD_Response *mhd_response = NULL;
     unsigned int status_code = GV_HTTP_500_INTERNAL_ERROR;
 
     if (http_response && http_response->body) {
+        size_t sent = http_response->body_length;
+        mhd_response = response_from_handler_body(http_response);
+        if (mhd_response) {
+            status_code = http_response->status;
+            pthread_mutex_lock(&server->stats_mutex);
+            server->total_bytes_sent += sent;
+            pthread_mutex_unlock(&server->stats_mutex);
+        }
+    }
+    if (!mhd_response) {
+        static const char error[] = "{\"error\":\"Internal server error\"}";
+        status_code = GV_HTTP_500_INTERNAL_ERROR;
         mhd_response = MHD_create_response_from_buffer(
-            http_response->body_length,
-            http_response->body,
-            MHD_RESPMEM_MUST_COPY);
-        status_code = http_response->status;
-
-        pthread_mutex_lock(&server->stats_mutex);
-        server->total_bytes_sent += http_response->body_length;
-        pthread_mutex_unlock(&server->stats_mutex);
-    } else {
-        const char *error = "{\"error\":\"Internal server error\"}";
-        mhd_response = MHD_create_response_from_buffer(
-            strlen(error), (void *)error, MHD_RESPMEM_PERSISTENT);
+            sizeof(error) - 1, (void *)error, MHD_RESPMEM_PERSISTENT);
     }
 
     MHD_add_response_header(mhd_response, "Content-Type",
                             http_response && http_response->content_type ?
                             http_response->content_type : "application/json");
-    add_cors_headers(mhd_response, server);
+    add_cors_headers(mhd_response, server, connection);
 
     enum MHD_Result ret = MHD_queue_response(connection, status_code, mhd_response);
     MHD_destroy_response(mhd_response);
@@ -649,6 +624,20 @@ int server_set_graphs(GV_Server *server, struct GV_KnowledgeGraph *kg,
     return 0;
 }
 
+/** @brief Translate the REST config into the shared policy config. */
+static void server_policy_config(const GV_ServerConfig *cfg, GV_ApiPolicyConfig *out) {
+    memset(out, 0, sizeof(*out));
+    out->api_key = cfg->api_key;
+    out->auth_manager = cfg->auth_manager;
+    out->rbac = cfg->rbac;
+    out->quota = cfg->quota;
+    out->allow_unauthenticated = cfg->allow_unauthenticated;
+    out->read_only = cfg->read_only;
+    out->max_requests_per_second = cfg->max_requests_per_second;
+    out->rate_limit_burst = cfg->rate_limit_burst;
+    out->trusted_proxies = cfg->trusted_proxies;
+}
+
 GV_Server *server_create(GV_Database *db, const GV_ServerConfig *config) {
     if (!db) {
         return NULL;
@@ -663,8 +652,20 @@ GV_Server *server_create(GV_Database *db, const GV_ServerConfig *config) {
     server->config = config ? *config : DEFAULT_CONFIG;
     server->running = 0;
     server->daemon = NULL;
+    if (server->config.max_request_body_bytes == 0) {
+        server->config.max_request_body_bytes = DEFAULT_CONFIG.max_request_body_bytes;
+    }
 
     if (pthread_mutex_init(&server->stats_mutex, NULL) != 0) {
+        gv_free(server);
+        return NULL;
+    }
+
+    GV_ApiPolicyConfig pc;
+    server_policy_config(&server->config, &pc);
+    server->policy = api_policy_create(&pc);
+    if (!server->policy) {
+        pthread_mutex_destroy(&server->stats_mutex);
         gv_free(server);
         return NULL;
     }
@@ -673,12 +674,43 @@ GV_Server *server_create(GV_Database *db, const GV_ServerConfig *config) {
     server->handler_ctx.config = &server->config;
     server->handler_ctx.kg = NULL;
     server->handler_ctx.graph = NULL;
+    server->handler_ctx.policy = server->policy;
     /* Enable stateful client transactions (BEGIN/COMMIT/ROLLBACK over REST). A
      * NULL registry (allocation failure) simply disables the /txn endpoints. */
     server->handler_ctx.txn_registry = txn_registry_create();
 
     return server;
 }
+
+#ifdef HAVE_MICROHTTPD
+/**
+ * @brief Resolve config.bind_address (numeric IPv4/IPv6) into @p out.
+ * @return 1 for a specific address, 0 for all interfaces, -1 when invalid.
+ */
+static int server_resolve_bind(const GV_ServerConfig *cfg, struct sockaddr_storage *out) {
+    const char *addr = cfg->bind_address;
+    if (addr == NULL || addr[0] == '\0' || strcmp(addr, "0.0.0.0") == 0) {
+        return 0;
+    }
+    char port[8];
+    snprintf(port, sizeof(port), "%u", (unsigned)cfg->port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV | AI_PASSIVE;
+    if (getaddrinfo(addr, port, &hints, &res) != 0 || res == NULL) {
+        return -1;
+    }
+    int ok = res->ai_addrlen <= sizeof(*out);
+    if (ok) {
+        memset(out, 0, sizeof(*out));
+        memcpy(out, res->ai_addr, res->ai_addrlen);
+    }
+    freeaddrinfo(res);
+    return ok ? 1 : -1;
+}
+#endif
 
 int server_start(GV_Server *server) {
     if (!server) {
@@ -687,15 +719,6 @@ int server_start(GV_Server *server) {
 
     if (server->running) {
         return GV_SERVER_ERROR_ALREADY_RUNNING;
-    }
-
-    if (server->config.max_requests_per_second > 0) {
-        size_t burst = server->config.rate_limit_burst > 0 ? server->config.rate_limit_burst : 10;
-        rate_limiter_init(&server->rate_limiter,
-                             server->config.max_requests_per_second, burst);
-        server->rate_limit_enabled = 1;
-    } else {
-        server->rate_limit_enabled = 0;
     }
 
 #ifdef HAVE_MICROHTTPD
@@ -716,35 +739,60 @@ int server_start(GV_Server *server) {
         return GV_SERVER_ERROR_START_FAILED;
     }
     int use_tls = (server->config.tls_cert_pem != NULL && server->config.tls_key_pem != NULL);
+
+    struct sockaddr_storage bind_ss;
+    int bind_rc = server_resolve_bind(&server->config, &bind_ss);
+    if (bind_rc < 0) {
+        fprintf(stderr, "[GV_Server] Error: bind_address must be a numeric IPv4/IPv6 address\n");
+        return GV_SERVER_ERROR_INVALID_CONFIG;
+    }
+    if (bind_rc == 1 && bind_ss.ss_family == AF_INET6) {
+        flags |= MHD_USE_IPv6;
+    }
+    const struct sockaddr *bind_sa = bind_rc == 1 ? (const struct sockaddr *)&bind_ss : NULL;
+    server->jobs = admin_jobs_create(0);
+    if (!server->jobs) {
+        return GV_SERVER_ERROR_START_FAILED;
+    }
+    server->handler_ctx.jobs = server->jobs;
+
+    unsigned int timeout_s = (unsigned int)(server->config.request_timeout_ms / 1000);
+    if (timeout_s == 0) timeout_s = 1;
+    unsigned int per_ip = (unsigned int)server->config.per_ip_connection_limit;
+    struct MHD_OptionItem tls_opts[] = {
+        {MHD_OPTION_HTTPS_MEM_CERT, 0, (void *)server->config.tls_cert_pem},
+        {MHD_OPTION_HTTPS_MEM_KEY, 0, (void *)server->config.tls_key_pem},
+        {MHD_OPTION_END, 0, NULL}
+    };
     if (use_tls) {
         flags |= MHD_USE_TLS;
-        server->daemon = MHD_start_daemon(
-            flags,
-            server->config.port,
-            NULL, NULL,  /* Accept policy */
-            &answer_to_connection, server,
-            MHD_OPTION_NOTIFY_COMPLETED, request_completed_callback, NULL,
-            MHD_OPTION_CONNECTION_TIMEOUT, (unsigned int)(server->config.request_timeout_ms / 1000),
-            MHD_OPTION_CONNECTION_LIMIT, (unsigned int)server->config.max_connections,
-            MHD_OPTION_THREAD_POOL_SIZE, (unsigned int)server->config.thread_pool_size,
-            MHD_OPTION_HTTPS_MEM_CERT, server->config.tls_cert_pem,
-            MHD_OPTION_HTTPS_MEM_KEY, server->config.tls_key_pem,
-            MHD_OPTION_END);
-    } else {
-        server->daemon = MHD_start_daemon(
-            flags,
-            server->config.port,
-            NULL, NULL,  /* Accept policy */
-            &answer_to_connection, server,
-            MHD_OPTION_NOTIFY_COMPLETED, request_completed_callback, NULL,
-            MHD_OPTION_CONNECTION_TIMEOUT, (unsigned int)(server->config.request_timeout_ms / 1000),
-            MHD_OPTION_CONNECTION_LIMIT, (unsigned int)server->config.max_connections,
-            MHD_OPTION_THREAD_POOL_SIZE, (unsigned int)server->config.thread_pool_size,
-            MHD_OPTION_END);
     }
+    server->daemon = MHD_start_daemon(
+        flags,
+        server->config.port,
+        NULL, NULL,
+        &answer_to_connection, server,
+        MHD_OPTION_NOTIFY_COMPLETED, request_completed_callback, NULL,
+        MHD_OPTION_NOTIFY_CONNECTION, connection_notify_callback, server,
+        MHD_OPTION_CONNECTION_TIMEOUT, timeout_s,
+        MHD_OPTION_CONNECTION_LIMIT, (unsigned int)server->config.max_connections,
+        MHD_OPTION_PER_IP_CONNECTION_LIMIT, per_ip,
+        MHD_OPTION_CONNECTION_MEMORY_LIMIT, (size_t)(64 * 1024),
+        MHD_OPTION_THREAD_POOL_SIZE, (unsigned int)server->config.thread_pool_size,
+        MHD_OPTION_SOCK_ADDR, bind_sa,
+        MHD_OPTION_ARRAY, use_tls ? tls_opts : &tls_opts[2],
+        MHD_OPTION_END);
 
     if (!server->daemon) {
+        server->handler_ctx.jobs = NULL;
+        admin_jobs_destroy(server->jobs);
+        server->jobs = NULL;
         return GV_SERVER_ERROR_START_FAILED;
+    }
+
+    if (!api_policy_has_credentials(server->policy) && !server->config.allow_unauthenticated) {
+        fprintf(stderr, "[GV_Server] WARNING: no api_key/auth_manager configured - only "
+                        "/health, /livez and /readyz are reachable (fail closed).\n");
     }
 
     server->running = 1;
@@ -780,11 +828,9 @@ int server_stop(GV_Server *server) {
 #endif
 
     server->running = 0;
-
-    if (server->rate_limit_enabled) {
-        rate_limiter_destroy(&server->rate_limiter);
-        server->rate_limit_enabled = 0;
-    }
+    server->handler_ctx.jobs = NULL;
+    admin_jobs_destroy(server->jobs);
+    server->jobs = NULL;
 
     if (server->config.enable_logging) {
         fprintf(stderr, "[GV_Server] Stopped\n");
@@ -804,6 +850,7 @@ void server_destroy(GV_Server *server) {
 
     /* Rolls back any transactions the client left open. */
     txn_registry_destroy(server->handler_ctx.txn_registry);
+    api_policy_destroy(server->policy);
 
     pthread_mutex_destroy(&server->stats_mutex);
     gv_free(server);

@@ -9,6 +9,7 @@
 #define GIGAVECTOR_GV_TXN_REGISTRY_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "storage/database.h"
 #include "storage/transaction.h"
@@ -22,11 +23,26 @@ typedef struct GV_TxnRegistry GV_TxnRegistry;
 /** Token buffer size: 32 hex chars + NUL. */
 #define GV_TXN_TOKEN_SIZE 33
 
+#define GV_TXN_DEFAULT_TTL_MS 60000u
+
 /**
- * @brief Create an empty transaction registry.
+ * @brief Create an empty transaction registry with the default idle TTL.
  * @return Registry, or NULL on allocation failure.
  */
 GV_TxnRegistry *txn_registry_create(void);
+
+/**
+ * @brief Create a registry whose reaper rolls back transactions idle for @p ttl_ms.
+ * @param ttl_ms Idle TTL in milliseconds; 0 disables the reaper thread.
+ * @return Registry, or NULL on allocation failure.
+ */
+GV_TxnRegistry *txn_registry_create_ttl(uint64_t ttl_ms);
+
+/**
+ * @brief Roll back and drop every unreferenced transaction idle for at least @p max_idle_ms.
+ * @return Number of transactions reaped (at most 64 per call).
+ */
+size_t txn_registry_reap(GV_TxnRegistry *reg, uint64_t max_idle_ms);
 
 /**
  * @brief Destroy the registry, rolling back any still-open transactions.
@@ -46,10 +62,13 @@ int txn_registry_begin(GV_TxnRegistry *reg, GV_Database *db,
                        char *token_out, size_t token_size);
 
 /**
- * @brief Look up the live transaction for @p token (for staging inserts/reads).
- * @return The transaction, or NULL if the token is unknown.
+ * @brief Pin and lock the live transaction for @p token; release with txn_registry_put().
+ * @return The transaction, or NULL if the token is unknown or already finished.
  */
 GV_DBTxn *txn_registry_get(GV_TxnRegistry *reg, const char *token);
+
+/** @brief Release a handle obtained with txn_registry_get() and refresh its idle timer. */
+void txn_registry_put(GV_TxnRegistry *reg, const char *token);
 
 /**
  * @brief Commit and remove the transaction identified by @p token.

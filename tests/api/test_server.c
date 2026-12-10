@@ -102,8 +102,8 @@ static void test_server_error_string(void) {
 }
 
 static void test_rest_response_json(void) {
-    GV_JsonValue *data = json_object();
-    json_object_set(data, "test", json_string("value"));
+    GV_JsonValue *data = gv_json_object();
+    gv_json_object_set(data, "test", gv_json_string("value"));
 
     GV_HttpResponse *response = rest_response_json(data);
     TEST_ASSERT(response != NULL, "Response should be created");

@@ -6,6 +6,12 @@
 #include "index/ivfdisk.h"
 #include "storage/database.h"
 #include "../test_tmp.h"
+#include <math.h>
+#include <stdint.h>
+#ifndef _WIN32
+#include <unistd.h>
+#include <sys/socket.h>
+#endif
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -267,6 +273,7 @@ static int test_grpc_client_ivfdisk_train(void) {
     grpc_config_init(&config);
     config.port = 50178;
     config.bind_address = "127.0.0.1";
+    config.allow_unauthenticated = 1;
 
     GV_GrpcServer *server = grpc_create(db, &config);
     ASSERT(server != NULL, "grpc_create");
@@ -410,6 +417,7 @@ static int test_grpc_client_search(void) {
     grpc_config_init(&config);
     config.port = 50177;
     config.bind_address = "127.0.0.1";
+    config.allow_unauthenticated = 1;
 
     GV_GrpcServer *server = grpc_create(db, &config);
     ASSERT(server != NULL, "grpc_create should succeed");
@@ -440,6 +448,125 @@ static int test_grpc_client_search(void) {
 #endif
 }
 
+static int test_grpc_decode_rejects_nan(void) {
+    float query[2] = {1.0f, NAN};
+    uint8_t buf[64];
+    size_t out_len = 0;
+    ASSERT(grpc_encode_search_request(query, 2, 1, 0, buf, sizeof(buf), &out_len) == 0, "encode");
+    float *decoded = NULL;
+    size_t dim = 0, k = 0;
+    int dist = 0;
+    ASSERT(grpc_decode_search_request(buf, out_len, &decoded, &dim, &k, &dist) != 0,
+           "NaN query must be rejected at decode");
+    ASSERT(decoded == NULL, "no buffer on rejection");
+    return 0;
+}
+
+#ifndef _WIN32
+/** @brief Dispatch one frame through the fuzz entry and read the response payload. */
+static int grpc_roundtrip_fuzz(GV_GrpcServer *server, uint8_t type, const uint8_t *payload,
+                               size_t len, uint8_t *resp, size_t cap, size_t *resp_len) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    GV_GrpcMessage msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.length = (uint32_t)(5 + len);
+    msg.msg_type = type;
+    msg.request_id = 7;
+    msg.payload = (uint8_t *)payload;
+    msg.payload_len = len;
+    int rc = grpc_fuzz_dispatch_message(server, sv[0], &msg);
+    close(sv[0]);
+    uint8_t frame[4096];
+    ssize_t n = rc == 0 ? read(sv[1], frame, sizeof(frame)) : -1;
+    close(sv[1]);
+    if (n < 9 || (size_t)n - 9 > cap) return -1;
+    *resp_len = (size_t)n - 9;
+    memcpy(resp, frame + 9, *resp_len);
+    return 0;
+}
+
+static int test_grpc_wide_ids_and_nan_dispatch(void) {
+    GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "create test database");
+    float v[2] = {1.0f, 0.0f};
+    ASSERT(db_add_vector(db, v, 2) == 0, "add vector");
+
+    GV_GrpcConfig config;
+    grpc_config_init(&config);
+    GV_GrpcServer *server = grpc_create(db, &config);
+    ASSERT(server != NULL, "grpc_create");
+
+    uint8_t req[64], resp[256];
+    size_t len = 0, rlen = 0;
+    ASSERT(grpc_encode_search_request(v, 2, 1, 0, req, sizeof(req), &len) == 0, "encode");
+    ASSERT(grpc_roundtrip_fuzz(server, GV_MSG_SEARCH | GV_MSG_FLAG_WIDE_IDS, req, len,
+                               resp, sizeof(resp), &rlen) == 0, "wide search roundtrip");
+    ASSERT(rlen == 4 + 12, "wide hit is 8-byte id + 4-byte distance");
+    ASSERT(resp[3] == 1 && resp[4 + 7] == 0, "one hit with id 0");
+
+    ASSERT(grpc_roundtrip_fuzz(server, GV_MSG_SEARCH, req, len, resp, sizeof(resp), &rlen) == 0,
+           "narrow search roundtrip");
+    ASSERT(rlen == 4 + 8, "legacy hit is 4-byte id + 4-byte distance");
+
+    float bad[2] = {INFINITY, 0.0f};
+    ASSERT(grpc_encode_add_request(bad, 2, req, sizeof(req), &len) == 0, "encode add");
+    ASSERT(grpc_roundtrip_fuzz(server, GV_MSG_ADD_VECTOR, req, len, resp, sizeof(resp), &rlen) == 0,
+           "add roundtrip");
+    ASSERT(rlen >= 4 && (int32_t)(((uint32_t)resp[0] << 24) | ((uint32_t)resp[1] << 16) |
+                                  ((uint32_t)resp[2] << 8) | resp[3]) != 0,
+           "non-finite vector must be rejected");
+    ASSERT(database_count(db) == 1, "rejected vector not stored");
+
+    grpc_destroy(server);
+    db_close(db);
+    return 0;
+}
+
+static int test_grpc_fail_closed_and_token(void) {
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "create test database");
+    float v[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    ASSERT(db_add_vector(db, v, 4) == 0, "add vector");
+
+    GV_GrpcConfig config;
+    grpc_config_init(&config);
+    config.port = 50179;
+    config.bind_address = "127.0.0.1";
+    GV_GrpcServer *server = grpc_create(db, &config);
+    ASSERT(server != NULL, "grpc_create");
+    if (grpc_start(server) != 0) {
+        printf("(SKIPPED - port binding may be restricted in this environment)\n");
+        grpc_destroy(server);
+        db_close(db);
+        return 0;
+    }
+    GV_GrpcSearchResponse resp;
+    ASSERT(grpc_client_search("127.0.0.1", 50179, v, 4, 1, 0, &resp, 5000) < 0,
+           "no credentials configured: search must fail closed");
+    grpc_destroy(server);
+
+    config.port = 50180;
+    config.auth_token = "s3cret-token";
+    server = grpc_create(db, &config);
+    ASSERT(server != NULL, "grpc_create with token");
+    if (grpc_start(server) != 0) {
+        grpc_destroy(server);
+        db_close(db);
+        return 0;
+    }
+    ASSERT(grpc_client_search_auth("127.0.0.1", 50180, "wrong", v, 4, 1, 0, &resp, 5000) < 0,
+           "wrong token rejected");
+    ASSERT(grpc_client_search_auth("127.0.0.1", 50180, "s3cret-token", v, 4, 1, 0, &resp, 5000) == 1,
+           "correct token searches");
+    ASSERT(resp.indices[0] == 0, "hit id 0");
+    grpc_search_response_free(&resp);
+    grpc_destroy(server);
+    db_close(db);
+    return 0;
+}
+#endif
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -466,6 +593,11 @@ int main(void) {
         {"Testing grpc_msg_type_values...", test_grpc_msg_type_values},
         {"Testing grpc_client_search...", test_grpc_client_search},
         {"Testing grpc_client_ivfdisk_train...", test_grpc_client_ivfdisk_train},
+        {"Testing grpc_decode_rejects_nan...", test_grpc_decode_rejects_nan},
+#ifndef _WIN32
+        {"Testing grpc_wide_ids_and_nan_dispatch...", test_grpc_wide_ids_and_nan_dispatch},
+        {"Testing grpc_fail_closed_and_token...", test_grpc_fail_closed_and_token},
+#endif
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

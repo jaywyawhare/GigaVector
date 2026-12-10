@@ -20,6 +20,14 @@ int gv_db_search(const GV_Database *db, const float *query_data, size_t k,
 
 int gv_db_save(const GV_Database *db, const char *filepath);
 int gv_db_delete_vector_by_index(GV_Database *db, size_t vector_index);
+/** Batch insert with per-item status; forwards to db_add_vectors_ex(). */
+int gv_db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
+                         size_t *out_indices, int *out_status);
+
+/** Vector dimension of @p db (0 for NULL). */
+size_t gv_database_dimension(const GV_Database *db);
+/** Index type of @p db as a GV_IndexType value, -1 for NULL. */
+int gv_database_index_type(const GV_Database *db);
 
 #ifdef __cplusplus
 }

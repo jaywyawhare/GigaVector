@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include "core/numfmt.h"
 #include "core/memory.h"
 #include <stdlib.h>
 #include <string.h>
@@ -188,7 +189,7 @@ static int schema_validate_float(const char *value) {
     if (!value || *value == '\0') return 0;
     char *end = NULL;
     errno = 0;
-    (void)strtod(value, &end);
+    (void)gv_strtod_c(value, &end);
     if (errno != 0 || end == value || *end != '\0') return 0;
     return 1;
 }

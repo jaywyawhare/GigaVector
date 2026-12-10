@@ -30,6 +30,7 @@ int main(void) {
     ASSERT(t1 != NULL, "get returns the live txn");
     float v[D] = {1, 0, 0, 0};
     ASSERT(db_txn_add_vector(t1, v, D) == 0, "stage an insert into the txn");
+    txn_registry_put(reg, tok1);
 
     /* Unknown token lookups/ops. */
     ASSERT(txn_registry_get(reg, "deadbeef") == NULL, "unknown token -> NULL");
@@ -53,6 +54,7 @@ int main(void) {
     GV_DBTxn *t2 = txn_registry_get(reg, tok2);
     float v2[D] = {0, 1, 0, 0};
     ASSERT(db_txn_add_vector(t2, v2, D) == 0, "stage into txn 2");
+    txn_registry_put(reg, tok2);
     ASSERT(txn_registry_rollback(reg, tok2) == 0, "rollback txn 2");
     ASSERT(txn_registry_count(reg) == 0, "entry removed after rollback");
     {
@@ -72,6 +74,23 @@ int main(void) {
 
     /* Destroy rolls back the two still-open transactions (no leak/crash). */
     txn_registry_destroy(reg);
+
+    {
+        GV_TxnRegistry *r2 = txn_registry_create_ttl(0);
+        ASSERT(r2 != NULL, "create registry without reaper thread");
+        char idle[GV_TXN_TOKEN_SIZE], pinned[GV_TXN_TOKEN_SIZE];
+        ASSERT(txn_registry_begin(r2, db, idle, sizeof(idle)) == 0, "begin idle txn");
+        ASSERT(txn_registry_begin(r2, db, pinned, sizeof(pinned)) == 0, "begin pinned txn");
+        GV_DBTxn *pt = txn_registry_get(r2, pinned);
+        ASSERT(pt != NULL, "pin a txn");
+        ASSERT(txn_registry_reap(r2, 0) == 1, "reap only the unpinned txn");
+        ASSERT(txn_registry_get(r2, idle) == NULL, "reaped token is gone");
+        ASSERT(db_txn_add_vector(pt, v, D) == 0, "pinned txn still usable after reap");
+        txn_registry_put(r2, pinned);
+        ASSERT(txn_registry_rollback(r2, pinned) == 0, "rollback pinned txn after put");
+        ASSERT(txn_registry_count(r2) == 0, "registry empty");
+        txn_registry_destroy(r2);
+    }
 
     db_close(db);
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL TXN-REGISTRY TESTS PASSED\n", failures);

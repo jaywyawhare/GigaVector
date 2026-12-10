@@ -11,6 +11,7 @@
 
 #include "api/quota.h"
 #include "core/memory.h"
+#include "core/utils.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -108,6 +109,7 @@ static double token_bucket_current_rate(const TokenBucket *tb) {
 typedef struct {
     char tenant_id[TENANT_ID_MAX_LEN];
     int  active;                         /**< 1 if slot is in use. */
+    int  used;
 
     GV_QuotaConfig config;
     GV_QuotaUsage  usage;
@@ -134,7 +136,10 @@ struct GV_QuotaManager {
  * @note Caller must hold the mutex.
  */
 static int find_tenant(const GV_QuotaManager *mgr, const char *tenant_id) {
-    for (size_t i = 0; i < QUOTA_MAX_TENANTS; i++) {
+    size_t h = gv_fnv1a(tenant_id, strlen(tenant_id));
+    for (size_t probe = 0; probe < QUOTA_MAX_TENANTS; probe++) {
+        size_t i = (h + probe) & (QUOTA_MAX_TENANTS - 1);
+        if (!mgr->tenants[i].used) return -1;
         if (mgr->tenants[i].active &&
             strncmp(mgr->tenants[i].tenant_id, tenant_id, TENANT_ID_MAX_LEN) == 0) {
             return (int)i;
@@ -144,12 +149,14 @@ static int find_tenant(const GV_QuotaManager *mgr, const char *tenant_id) {
 }
 
 /**
- * @brief Find an unused slot.
+ * @brief First unused slot on @p tenant_id's probe sequence.
  * @return Index, or -1 if full.
  * @note Caller must hold the mutex.
  */
-static int find_free_slot(const GV_QuotaManager *mgr) {
-    for (size_t i = 0; i < QUOTA_MAX_TENANTS; i++) {
+static int find_free_slot(const GV_QuotaManager *mgr, const char *tenant_id) {
+    size_t h = gv_fnv1a(tenant_id, strlen(tenant_id));
+    for (size_t probe = 0; probe < QUOTA_MAX_TENANTS; probe++) {
+        size_t i = (h + probe) & (QUOTA_MAX_TENANTS - 1);
         if (!mgr->tenants[i].active) {
             return (int)i;
         }
@@ -197,7 +204,7 @@ int gv_quota_set(GV_QuotaManager *mgr, const char *tenant_id,
         return 0;
     }
 
-    idx = find_free_slot(mgr);
+    idx = find_free_slot(mgr, tenant_id);
     if (idx < 0) {
         pthread_mutex_unlock(&mgr->mutex);
         return -1;  /* Table full */
@@ -208,6 +215,7 @@ int gv_quota_set(GV_QuotaManager *mgr, const char *tenant_id,
     strncpy(entry->tenant_id, tenant_id, TENANT_ID_MAX_LEN - 1);
     entry->tenant_id[TENANT_ID_MAX_LEN - 1] = '\0';
     entry->active = 1;
+    entry->used = 1;
     entry->config = *config;
 
     token_bucket_init(&entry->qps_bucket, config->max_qps);
@@ -248,8 +256,8 @@ int gv_quota_remove(GV_QuotaManager *mgr, const char *tenant_id) {
         return -1;
     }
 
-    mgr->tenants[idx].active = 0;
     memset(&mgr->tenants[idx], 0, sizeof(QuotaTenantEntry));
+    mgr->tenants[idx].used = 1;
     mgr->tenant_count--;
 
     pthread_mutex_unlock(&mgr->mutex);

@@ -71,6 +71,10 @@ int alias_swap(GV_AliasManager *mgr, const char *alias_a, const char *alias_b);
 /* Resolve alias to collection name (returns NULL if not found) */
 const char *alias_resolve(const GV_AliasManager *mgr, const char *alias_name);
 
+/** @brief Copy an alias's target into @p out under the lock; 0 on success, -1 if missing or too small. */
+int alias_resolve_copy(const GV_AliasManager *mgr, const char *alias_name,
+                       char *out, size_t out_size);
+
 /**
  * @brief List items.
  *
