@@ -1306,9 +1306,9 @@ static int diskann_greedy_search(const GV_DiskANNIndex *index, const float *quer
     }
     DiskANN_Candidate *candidates = (DiskANN_Candidate *)scratch;
     size_t *fresh = (size_t *)(scratch + cand_bytes);
-    float *fdist = (float *)(scratch + cand_bytes + fresh_bytes);
-    float *lut = use_pq ? (float *)(scratch + cand_bytes + fresh_bytes + fdist_bytes) : NULL;
-    float *vec_buf = (float *)(scratch + cand_bytes + fresh_bytes + fdist_bytes + lut_bytes);
+    float *fdist = (float *)(void *)(scratch + cand_bytes + fresh_bytes);
+    float *lut = use_pq ? (float *)(void *)(scratch + cand_bytes + fresh_bytes + fdist_bytes) : NULL;
+    float *vec_buf = (float *)(void *)(scratch + cand_bytes + fresh_bytes + fdist_bytes + lut_bytes);
     uint32_t *slot_buf = slot_bytes
         ? (uint32_t *)(scratch + cand_bytes + fresh_bytes + fdist_bytes + lut_bytes + vec_bytes) : NULL;
     size_t cand_count = 0;
@@ -2316,7 +2316,7 @@ static int diskann_search_locked(const GV_DiskANNIndex *index, const float *quer
 
     size_t *visited = (size_t *)gv_alloc(max_visited * (sizeof(size_t) + sizeof(float)));
     if (!visited) return -1;
-    DiskANN_ExactOut ex = { (float *)(visited + max_visited), metric };
+    DiskANN_ExactOut ex = { (float *)(void *)(visited + max_visited), metric };
     DiskANN_ExactOut *exp = index->graph_colocated && index->graph_flushed ? &ex : NULL;
 
     size_t visited_count = 0;
@@ -2371,7 +2371,7 @@ static int diskann_range_search_locked(const GV_DiskANNIndex *index, const float
 
     size_t *visited = (size_t *)gv_alloc(max_visited * (sizeof(size_t) + sizeof(float)));
     if (!visited) return -1;
-    DiskANN_ExactOut ex = { (float *)(visited + max_visited), metric };
+    DiskANN_ExactOut ex = { (float *)(void *)(visited + max_visited), metric };
     DiskANN_ExactOut *exp = index->graph_colocated && index->graph_flushed ? &ex : NULL;
     size_t visited_count = 0;
     if (diskann_greedy_search(index, query, beam, visited, exp, &visited_count, max_visited, NULL) != 0) {

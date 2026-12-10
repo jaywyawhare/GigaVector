@@ -479,7 +479,7 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
     GV_IVFPQHeapItem *heap = (GV_IVFPQHeapItem *)block;
     GV_IVFPQEntry **beste = (GV_IVFPQEntry **)(heap + oversampled_k);
     size_t *probe_ids = (size_t *)(beste + oversampled_k);
-    float *lut = (float *)(probe_ids + nprobe);
+    float *lut = (float *)(void *)(probe_ids + nprobe);
     float *qres = lut + lut_n;
     float *qbuf = qres + idx_dim;
     float *bestd = qbuf + idx_dim;

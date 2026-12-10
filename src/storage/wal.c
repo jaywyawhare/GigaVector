@@ -733,7 +733,7 @@ static int rd_vec_body(WalRd *r, size_t expected_dim, WalVec *out) {
     uint8_t *block = (uint8_t *)gv_alloc(total ? total : 1);
     if (block == NULL) return -1;
     out->block = block;
-    out->data = (float *)block;
+    out->data = (float *)(void *)block;
     rd_floats(r->p + floats_at, out->data, dim);
     out->meta_count = mc;
     if (mc > 0) {
