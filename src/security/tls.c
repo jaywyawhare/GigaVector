@@ -19,9 +19,12 @@
 
 #ifdef GV_HAVE_OPENSSL
 #include <errno.h>
+#include <time.h>
+#ifndef _WIN32
 #include <pthread.h>
 #include <signal.h>
-#include <time.h>
+#include "core/net_io.h"
+#endif
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -163,6 +166,9 @@ int tls_accept(GV_TLSContext *ctx, int client_fd, void **tls_conn) {
         return -1;
     }
 
+#ifndef _WIN32
+    gv_net_nosigpipe(client_fd);
+#endif
     if (SSL_set_fd(ssl, client_fd) != 1) {
         tls_log_errors("SSL_set_fd");
         SSL_free(ssl);
@@ -194,8 +200,11 @@ int tls_read(void *tls_conn, void *buf, size_t len) {
     return n;
 }
 
-/** @brief SSL_write with SIGPIPE blocked for this thread, so a dropped peer yields EPIPE instead of killing the process. */
+/** @brief SSL_write that reports a dropped peer as an error instead of raising SIGPIPE. */
 static int tls_ssl_write_nosigpipe(SSL *ssl, const void *buf, int len) {
+#if defined(_WIN32) || defined(SO_NOSIGPIPE)
+    return SSL_write(ssl, buf, len);
+#else
     sigset_t block, old, pending;
     sigemptyset(&block);
     sigaddset(&block, SIGPIPE);
@@ -214,6 +223,7 @@ static int tls_ssl_write_nosigpipe(SSL *ssl, const void *buf, int len) {
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     errno = saved;
     return n;
+#endif
 }
 
 int tls_write(void *tls_conn, const void *buf, size_t len) {
@@ -238,6 +248,9 @@ int tls_accept_nb(GV_TLSContext *ctx, int client_fd, void **tls_conn) {
         tls_log_errors("SSL_new");
         return -1;
     }
+#ifndef _WIN32
+    gv_net_nosigpipe(client_fd);
+#endif
     if (SSL_set_fd(ssl, client_fd) != 1) {
         tls_log_errors("SSL_set_fd");
         SSL_free(ssl);
