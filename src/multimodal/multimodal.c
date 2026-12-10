@@ -19,7 +19,6 @@
 #include <stdatomic.h>
 #include "core/utils.h"
 #include "core/compat.h"
-#include "core/io_batch.h"
 #ifndef _WIN32
 #include <unistd.h>
 #endif

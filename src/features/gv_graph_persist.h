@@ -6,7 +6,6 @@
 #include <string.h>
 #include <fcntl.h>
 #include "core/compat.h"
-#include "core/io_batch.h"
 #include "core/memory.h"
 #include "gv_wal_codec.h"
 

@@ -8,7 +8,6 @@
 #endif
 
 #include "storage/backup.h"
-#include "core/io_batch.h"
 #include "core/memory.h"
 #include "storage/database.h"
 #include "storage/object_store.h"

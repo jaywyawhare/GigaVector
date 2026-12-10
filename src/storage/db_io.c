@@ -1,6 +1,5 @@
 #include <errno.h>
 #include <stdint.h>
-#include "core/io_batch.h"
 #include "core/compat.h"   /* gv_rename_replace (Windows-safe atomic publish) */
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE

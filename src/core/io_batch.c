@@ -6,7 +6,6 @@
 #include "core/io_batch.h"
 
 #include <errno.h>
-#include <string.h>
 
 #if defined(__SANITIZE_THREAD__)
 #undef GV_HAVE_LIBURING
@@ -20,7 +19,6 @@
 #include <windows.h>
 #include <io.h>
 #else
-#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -167,33 +165,4 @@ int gv_io_read_batch(GV_IoRead *reqs, size_t n) {
         if (r->res < 0) ok = 0;
     }
     return ok ? 0 : -1;
-}
-
-int gv_fsync_parent_dir(const char *path) {
-#ifndef _WIN32
-    const char *slash = strrchr(path, '/');
-    char dir[4096];
-    if (!slash) {
-        dir[0] = '.';
-        dir[1] = '\0';
-    } else {
-        size_t n = (size_t)(slash - path);
-        if (n == 0) n = 1;
-        if (n >= sizeof(dir)) return -1;
-        memcpy(dir, path, n);
-        dir[n] = '\0';
-    }
-#ifdef O_DIRECTORY
-    int fd = open(dir, O_RDONLY | O_DIRECTORY);
-#else
-    int fd = open(dir, O_RDONLY);
-#endif
-    if (fd < 0) return -1;
-    int rc = fsync(fd);
-    close(fd);
-    return rc;
-#else
-    (void)path;
-    return 0;
-#endif
 }

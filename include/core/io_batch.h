@@ -33,13 +33,6 @@ int gv_io_read_batch(GV_IoRead *reqs, size_t n);
 /** @brief 1 if batches on the calling thread go through io_uring, else 0. */
 int gv_io_batch_async(void);
 
-/**
- * @brief fsync the directory containing @p path so a rename into it is durable.
- * @param path File path inside the directory.
- * @return 0 on success or on Windows, -1 on failure.
- */
-int gv_fsync_parent_dir(const char *path);
-
 #ifdef __cplusplus
 }
 #endif

@@ -146,6 +146,42 @@ static inline int gv_rename_replace(const char *src, const char *dst) {
 #endif
 }
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+#endif
+
+/** fsync the directory holding @p path so a rename into it is durable; 0 on success or on Windows. */
+static inline int gv_fsync_parent_dir(const char *path) {
+#ifndef _WIN32
+    const char *slash = strrchr(path, '/');
+    char dir[4096];
+    if (!slash) {
+        dir[0] = '.';
+        dir[1] = '\0';
+    } else {
+        size_t n = (size_t)(slash - path);
+        if (n == 0) n = 1;
+        if (n >= sizeof(dir)) return -1;
+        memcpy(dir, path, n);
+        dir[n] = '\0';
+    }
+#ifdef O_DIRECTORY
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+#else
+    int fd = open(dir, O_RDONLY);
+#endif
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    close(fd);
+    return rc;
+#else
+    (void)path;
+    return 0;
+#endif
+}
+
 /* Portable reentrant PRNG (POSIX rand_r is unavailable on MinGW/MSVC). Returns
  * a value in [0, 0x7FFF]; use in place of rand_r across the codebase. */
 static inline int gv_rand_r(unsigned int *seed) {
