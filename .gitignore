@@ -62,6 +62,7 @@ tmp_test_*.bin
 tmp_test_*.bin.wal
 tmp_mmap_test.bin*
 tmp_*.bin
+tmp_*.bin.lock
 test_*.db
 test_*_save.db*
 test_*_save.db.wal
@@ -105,3 +106,7 @@ test_gigavector.py
 
 # Apalache TLA+ model-checker run output (generated)
 _apalache-out/
+
+/.fuzz-corpus/
+python/build-make-py/
+python/build-cmake-py/

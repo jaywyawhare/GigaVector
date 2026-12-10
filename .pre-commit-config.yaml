@@ -11,3 +11,24 @@ repos:
     hooks:
       - id: clang-format
         types_or: [c, c++]
+
+  - repo: local
+    hooks:
+      - id: formal-coverage
+        name: verification coverage manifest
+        entry: python3 scripts/check_coverage.py
+        language: system
+        pass_filenames: false
+        files: ^(src/.*\.c|specs/coverage\.yml|specs/cbmc/.*)$
+      - id: ci-pins
+        name: CI dependency pins
+        entry: python3 scripts/check_ci_pins.py
+        language: system
+        pass_filenames: false
+        files: ^\.github/workflows/.*\.ya?ml$
+      - id: src-rules
+        name: source rules (allocator, shared statics, reentrancy)
+        entry: python3 scripts/check_src_rules.py
+        language: system
+        pass_filenames: false
+        files: ^((src|include)/.*\.[ch]|python/src/gigavector/_ffi\.py)$

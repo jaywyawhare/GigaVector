@@ -1,21 +1,60 @@
 CC      := gcc
-BASE_CFLAGS := -O3 -g -Wall -Wextra -Wimplicit-fallthrough -Wformat-truncation -MMD -Iinclude -pthread -fPIC
-# SIMD: default to -march=native for local builds (build host == run host), which
-# activates the AVX2/FMA distance kernels in hnsw.c/distance.c/ivfpq.c (huge speedup
-# for HNSW/IVF build + search). Override for portable binaries, e.g.
-#   make SIMD_FLAGS="-mavx2 -mfma"   (AVX2-only; runtime-gated in-code)
-#   make SIMD_FLAGS=                 (disable SIMD entirely / non-x86)
-SIMD_FLAGS ?= -march=native
-HARDENING_FLAGS ?=
-CURL_FLAGS ?=
-OPENSSL_FLAGS ?=
+PYTHON  ?= python3
+NM      ?= nm
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+cc_flag = $(shell $(CC) $(1) -x c -c /dev/null -o /dev/null >/dev/null 2>&1 && echo $(1))
+
+BASE_CFLAGS := -O3 -g -Wall -Wextra -Wimplicit-fallthrough -Wformat-truncation -MMD -Iinclude -pthread -fPIC \
+               $(call cc_flag,-fno-semantic-interposition)
+
+GV_SIMD ?= native
+ifneq ($(filter x86_64 amd64 i386 i686,$(UNAME_M)),)
+  SIMD_PORTABLE_FLAGS := -msse4.2 -mpopcnt -mtune=generic
+  SIMD_AVX2_FLAGS     := -mavx2 -mfma
+else
+  SIMD_PORTABLE_FLAGS :=
+  SIMD_AVX2_FLAGS     :=
+endif
+ifeq ($(GV_SIMD),portable)
+  SIMD_FLAGS ?= $(SIMD_PORTABLE_FLAGS)
+else ifeq ($(GV_SIMD),avx2)
+  SIMD_FLAGS ?= $(SIMD_AVX2_FLAGS)
+else
+  SIMD_FLAGS ?= -march=native
+endif
+
+HARDENING_FLAGS ?= -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 $(call cc_flag,-fstack-protector-strong)
+ifeq ($(UNAME_S),Linux)
+  HARDENING_LDFLAGS ?= -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
+else
+  HARDENING_LDFLAGS ?=
+endif
+
+ifeq ($(origin CURL_FLAGS),undefined)
+  CURL_FLAGS := $(shell pkg-config --exists libcurl 2>/dev/null && echo -DHAVE_CURL $$(pkg-config --cflags libcurl 2>/dev/null))
+endif
+ifeq ($(origin CURL_LIBS),undefined)
+  CURL_LIBS := $(if $(CURL_FLAGS),$(or $(shell pkg-config --libs libcurl 2>/dev/null),-lcurl),)
+endif
+ifeq ($(origin OPENSSL_FLAGS),undefined)
+  OPENSSL_FLAGS := $(shell pkg-config --exists openssl 2>/dev/null && echo -DGV_HAVE_OPENSSL $$(pkg-config --cflags openssl 2>/dev/null))
+endif
+ifeq ($(origin OPENSSL_LIBS),undefined)
+  OPENSSL_LIBS := $(if $(OPENSSL_FLAGS),$(or $(shell pkg-config --libs openssl 2>/dev/null),-lssl -lcrypto),)
+endif
 ONNX_FLAGS ?=
 EXTRA_CFLAGS ?=
 # Memory allocator: the custom slab allocator (gv_tcalloc) is the default. Build
 # with ALLOC_FLAGS= to ship libc instead, or override at runtime with GV_ALLOC=libc.
 ALLOC_FLAGS ?= -DGV_TCALLOC_DEFAULT_ON
-CFLAGS  := $(BASE_CFLAGS) $(SIMD_FLAGS) $(HARDENING_FLAGS) $(CURL_FLAGS) $(OPENSSL_FLAGS) $(ONNX_FLAGS) $(ALLOC_FLAGS) $(EXTRA_CFLAGS)
-LDFLAGS := -lm -pthread $(if $(CURL_FLAGS),-lcurl,) $(if $(OPENSSL_FLAGS),-lssl -lcrypto,)
+ifeq ($(origin URING_CFLAGS),undefined)
+  URING_CFLAGS := $(shell pkg-config --exists liburing 2>/dev/null && echo -DGV_HAVE_LIBURING)
+endif
+URING_LIBS  := $(if $(URING_CFLAGS),-luring,)
+CFLAGS  := $(BASE_CFLAGS) $(SIMD_FLAGS) $(HARDENING_FLAGS) $(CURL_FLAGS) $(OPENSSL_FLAGS) $(ONNX_FLAGS) $(ALLOC_FLAGS) $(URING_CFLAGS) $(EXTRA_CFLAGS)
+LDFLAGS := $(HARDENING_LDFLAGS) -lm -pthread $(CURL_LIBS) $(OPENSSL_LIBS)
 
 BUILD_DIR   := build
 SRC_DIR     := src
@@ -28,20 +67,39 @@ BENCH_DIR   := $(BUILD_DIR)/bench
 
 LIB_NAME    := GigaVector
 LIB_VERSION := 0.8.25
+LIB_ABI     := 0
 STATIC_LIB  := $(LIB_DIR)/lib$(LIB_NAME).a
 
-UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
-  SHARED_LIB       := $(LIB_DIR)/lib$(LIB_NAME).dylib
-  SHARED_LIB_FLAGS := -dynamiclib
+  SHARED_LIB         := $(LIB_DIR)/lib$(LIB_NAME).dylib
+  SHARED_REAL        := $(SHARED_LIB)
+  SHARED_LIB_FLAGS   := -dynamiclib -Wl,-install_name,@rpath/lib$(LIB_NAME).dylib
+  INTERNAL_LIB       := $(LIB_DIR)/lib$(LIB_NAME)Internal.dylib
+  INTERNAL_LIB_FLAGS := -dynamiclib -Wl,-install_name,@rpath/lib$(LIB_NAME)Internal.dylib
+  EXPORT_FMT         := darwin
+  EXPORT_LDFLAG       = -Wl,-exported_symbols_list,$(EXPORT_MAP)
 else
-  SHARED_LIB       := $(LIB_DIR)/lib$(LIB_NAME).so
-  SHARED_LIB_FLAGS := -shared
+  SHARED_LIB         := $(LIB_DIR)/lib$(LIB_NAME).so
+  SHARED_SONAME      := lib$(LIB_NAME).so.$(LIB_ABI)
+  SHARED_REAL        := $(SHARED_LIB).$(LIB_VERSION)
+  SHARED_LIB_FLAGS   := -shared -Wl,-soname,$(SHARED_SONAME)
+  INTERNAL_LIB       := $(LIB_DIR)/lib$(LIB_NAME)Internal.so
+  INTERNAL_LIB_FLAGS := -shared
+  EXPORT_FMT         := gnu
+  EXPORT_LDFLAG       = -Wl,--version-script,$(EXPORT_MAP)
 endif
+EXPORT_MAP := $(BUILD_DIR)/gigavector.$(EXPORT_FMT).map
+ifneq ($(shell command -v $(PYTHON) 2>/dev/null),)
+  EXPORT_DEP  := $(EXPORT_MAP)
+  EXPORT_LINK  = $(EXPORT_LDFLAG)
+else
+  $(warning $(PYTHON) not found: lib$(LIB_NAME) will export every global symbol)
+endif
+INTERNAL_LINK = -L$(LIB_DIR) -l$(LIB_NAME)Internal -Wl,-rpath,$(abspath $(LIB_DIR))
 
 SRC_FILES   := $(shell find $(SRC_DIR) -name "*.c")
 MAIN_FILE   := main.c
-BENCH_FILES := benchmarks/benchmark_simd.c benchmarks/benchmark_compare.c benchmarks/benchmark_ivfpq.c benchmarks/benchmark_ivfpq_recall.c benchmarks/bench_ivfdisk.c benchmarks/bench_hnsw_build.c benchmarks/bench_scale.c
+BENCH_FILES := benchmarks/benchmark_simd.c benchmarks/benchmark_compare.c benchmarks/benchmark_ivfpq.c benchmarks/benchmark_ivfpq_recall.c benchmarks/bench_ivfdisk.c benchmarks/bench_diskann.c benchmarks/bench_hnsw_build.c benchmarks/bench_scale.c
 TEST_DIR    := tests
 
 PYTHON_DIR  := python
@@ -94,18 +152,18 @@ bench-ivfdisk-full: $(BENCH_DIR)/bench_ivfdisk
 
 $(BIN_DIR)/main: $(MAIN_OBJ) $(STATIC_LIB)
 	@mkdir -p $(BIN_DIR)
-	$(CC) $(CFLAGS) $(MAIN_OBJ) $(STATIC_LIB) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(MAIN_OBJ) $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built main executable: $@"
 
 .PHONY: gvserver
 gvserver: $(BIN_DIR)/gvserver
 $(BIN_DIR)/gvserver: tools/gvserver.c $(STATIC_LIB)
 	@mkdir -p $(BIN_DIR)
-	$(CC) $(CFLAGS) tools/gvserver.c $(STATIC_LIB) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) tools/gvserver.c $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built server daemon: $@"
 
 .PHONY: lib
-lib: $(STATIC_LIB) $(SHARED_LIB)
+lib: $(STATIC_LIB) $(SHARED_LIB) $(INTERNAL_LIB)
 
 # Strict-warnings build: compile the library with -Werror on top of the existing
 # -Wall -Wextra so any NEW warning fails the build. Opt-in only (NOT the default
@@ -125,12 +183,33 @@ $(STATIC_LIB): $(LIB_OBJS)
 	ar rcs $@ $^
 	@echo "Built static library: $@"
 
-$(SHARED_LIB): $(LIB_OBJS)
+$(EXPORT_MAP): $(LIB_OBJS) scripts/gen_exports.py $(INCLUDE_DIR)/gigavector.h
+	@mkdir -p $(@D)
+	$(PYTHON) scripts/gen_exports.py --cc "$(CC)" --nm "$(NM)" --format $(EXPORT_FMT) --out $@ $(LIB_OBJS)
+
+$(SHARED_LIB): $(LIB_OBJS) $(EXPORT_DEP)
 	@mkdir -p $(LIB_DIR)
-	$(CC) $(SHARED_LIB_FLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(SHARED_LIB_FLAGS) $(CFLAGS) $(LIB_OBJS) -o $(SHARED_REAL) $(EXPORT_LINK) $(LDFLAGS) $(URING_LIBS)
+ifneq ($(SHARED_REAL),$(SHARED_LIB))
+	ln -sf $(notdir $(SHARED_REAL)) $(LIB_DIR)/$(SHARED_SONAME)
+	ln -sf $(notdir $(SHARED_REAL)) $@
+endif
 	@echo "Built shared library: $@"
 
-$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
+$(INTERNAL_LIB): $(LIB_OBJS)
+	@mkdir -p $(LIB_DIR)
+	$(CC) $(INTERNAL_LIB_FLAGS) $(CFLAGS) $(LIB_OBJS) -o $@ $(LDFLAGS) $(URING_LIBS)
+	@echo "Built internal shared library (tests only): $@"
+
+.PHONY: check-exports
+check-exports: $(SHARED_LIB)
+	$(PYTHON) scripts/gen_exports.py --nm "$(NM)" --format $(EXPORT_FMT) --check $(SHARED_REAL)
+
+FLAGS_STAMP := $(BUILD_DIR)/.cflags
+$(shell mkdir -p $(BUILD_DIR) && printf '%s\n' '$(subst ','\'',$(CC) $(CFLAGS))' | cmp -s - $(FLAGS_STAMP) || printf '%s\n' '$(subst ','\'',$(CC) $(CFLAGS))' > $(FLAGS_STAMP))
+$(FLAGS_STAMP): ;
+
+$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(FLAGS_STAMP)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
 	@echo "Compiled $< -> $@"
@@ -142,32 +221,37 @@ $(OBJ_DIR)/$(MAIN_FILE:.c=.o): $(MAIN_FILE)
 
 $(BENCH_DIR)/benchmark_%: benchmarks/benchmark_%.c $(STATIC_LIB)
 	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< -L$(LIB_DIR) -l$(LIB_NAME) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
+	@echo "Built benchmark: $@"
+
+$(BENCH_DIR)/bench_diskann: benchmarks/bench_diskann.c $(STATIC_LIB)
+	@mkdir -p $(BENCH_DIR)
+	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built benchmark: $@"
 
 $(BENCH_DIR)/bench_ivfdisk: benchmarks/bench_ivfdisk.c $(STATIC_LIB)
 	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< -L$(LIB_DIR) -l$(LIB_NAME) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built benchmark: $@"
 
 $(BENCH_DIR)/bench_hnsw_build: benchmarks/bench_hnsw_build.c $(STATIC_LIB)
 	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< -L$(LIB_DIR) -l$(LIB_NAME) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built benchmark: $@"
 
 $(BENCH_DIR)/bench_alloc: benchmarks/bench_alloc.c $(STATIC_LIB)
 	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< -L$(LIB_DIR) -l$(LIB_NAME) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built benchmark: $@"
 
 $(BENCH_DIR)/bench_scale: benchmarks/bench_scale.c $(STATIC_LIB)
 	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< -L$(LIB_DIR) -l$(LIB_NAME) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built benchmark: $@"
 
 $(BENCH_DIR)/profile_e2e: benchmarks/profile_e2e.c $(STATIC_LIB)
 	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< -L$(LIB_DIR) -l$(LIB_NAME) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built profiler: $@"
 
 # Granular e2e profiler. Rebuilds the allocator TU with -DGV_PROFILE_ALLOC so
@@ -189,7 +273,7 @@ profile-e2e:
 .PHONY: profile-e2e-server
 profile-e2e-server:
 	@rm -f $(OBJ_DIR)/core/memory.o $(OBJ_DIR)/api/server.o $(OBJ_DIR)/api/rest_handlers.o $(STATIC_LIB) $(SHARED_LIB)
-	@$(MAKE) lib EXTRA_CFLAGS="-DGV_PROFILE_ALLOC -DHAVE_MICROHTTPD" SIMD_FLAGS="-mavx2 -mfma" LDFLAGS="-lm -pthread -lmicrohttpd"
+	@$(MAKE) lib EXTRA_CFLAGS="-DGV_PROFILE_ALLOC -DHAVE_MICROHTTPD" SIMD_FLAGS="-mavx2 -mfma" LDFLAGS="$(LDFLAGS) -lmicrohttpd"
 	@$(MAKE) $(BENCH_DIR)/profile_e2e EXTRA_CFLAGS="-DGV_PROFILE_ALLOC -DHAVE_MICROHTTPD" SIMD_FLAGS="-mavx2 -mfma"
 	@echo "=== e2e profiler (with REST server) ==="
 	@LD_LIBRARY_PATH=$(LIB_DIR) $(BENCH_DIR)/profile_e2e $(PROF_ARGS)
@@ -232,7 +316,7 @@ test-corrupt-resilience: lib $(BUILD_DIR)/storage/test_corrupt_resilience$(EXE_E
 bench-ivfpq-suite: $(BENCH_DIR)/benchmark_ivfpq $(BENCH_DIR)/benchmark_ivfpq_recall
 	@BIN_DIR=$(BENCH_DIR) bash $(TEST_DIR)/ivfpq_suite.sh
 
-TEST_SRCS := $(shell find $(TEST_DIR) -name "test_*.c")
+TEST_SRCS := $(shell find $(TEST_DIR) -name "test_*.c" 2>/dev/null)
 ifeq ($(OS),Windows_NT)
 EXE_EXT := .exe
 else ifneq (,$(findstring mingw,$(CC)))
@@ -277,6 +361,10 @@ UBSAN_FLAGS := -fsanitize=undefined -fno-omit-frame-pointer -g
 python-test: lib
 	@cd $(PYTHON_DIR) && PYTHONPATH=src python -m unittest discover -s tests
 
+.PHONY: check-ffi-layout
+check-ffi-layout:
+	@python3 scripts/check_ffi_layout.py
+
 .PHONY: python-test-comprehensive
 python-test-comprehensive: lib
 	@cd $(PYTHON_DIR) && PYTHONPATH=src python -m unittest discover -s tests -v
@@ -300,13 +388,13 @@ c-test-single: lib
 	fi
 	@mkdir -p $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/$$(dirname "$(TEST)")
-	@$(CC) $(CFLAGS) $(TEST_DIR)/$(TEST).c -L$(LIB_DIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,$(abspath $(LIB_DIR)) -o $(BUILD_DIR)/$(TEST)
+	@$(CC) $(CFLAGS) $(TEST_DIR)/$(TEST).c $(INTERNAL_LINK) $(LDFLAGS) -o $(BUILD_DIR)/$(TEST)
 	@echo "Built test: $(BUILD_DIR)/$(TEST)"
 	@$(BUILD_DIR)/$(TEST)
 
-$(BUILD_DIR)/%$(EXE_EXT): $(TEST_DIR)/%.c $(STATIC_LIB)
+$(BUILD_DIR)/%$(EXE_EXT): $(TEST_DIR)/%.c $(INTERNAL_LIB)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $< -L$(LIB_DIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,$(abspath $(LIB_DIR)) -o $@
+	$(CC) $(CFLAGS) $< $(INTERNAL_LINK) $(LDFLAGS) -o $@
 	@echo "Built test: $@"
 
 .PHONY: test-asan
@@ -503,7 +591,7 @@ test-coverage-html: test-coverage
 FUZZ_DIR := $(BUILD_DIR)/fuzz
 FUZZ_CC  := $(shell command -v clang 2>/dev/null)
 FUZZ_CFLAGS := -O1 -g -Wall -Wextra -Iinclude -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-FUZZ_LDFLAGS := -fsanitize=fuzzer,address,undefined -L$(LIB_DIR) -l$(LIB_NAME) -lm -pthread -Wl,-rpath,$(abspath $(LIB_DIR))
+FUZZ_LDFLAGS := -fsanitize=fuzzer,address,undefined $(INTERNAL_LINK) -lm -pthread
 
 .PHONY: fuzz fuzz-run fuzz-corpus
 fuzz: lib
@@ -528,6 +616,7 @@ endif
 	$(FUZZ_CC) $(FUZZ_CFLAGS) -D_GNU_SOURCE tests/fuzz/fuzz_backup_restore.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_backup_restore
 	$(FUZZ_CC) $(FUZZ_CFLAGS) tests/fuzz/fuzz_rest_decode.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_rest_decode
 	$(FUZZ_CC) $(FUZZ_CFLAGS) -D_GNU_SOURCE tests/fuzz/fuzz_vlog_open.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_vlog_open
+	$(FUZZ_CC) $(FUZZ_CFLAGS) tests/fuzz/fuzz_xs_datetime.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_xs_datetime
 	@echo "Built fuzzers in $(FUZZ_DIR)"
 
 # Crash / leak / oom / timeout reproducers land under build/ (via
@@ -535,13 +624,7 @@ endif
 FUZZ_CRASH_DIR := $(FUZZ_DIR)/crashes
 FUZZ_ARTIFACT_PREFIX := -artifact_prefix=$(FUZZ_CRASH_DIR)/
 
-# CORPUS_CACHE: optional writable directory placed FIRST in each fuzzer's
-# corpus list. libFuzzer writes every newly discovered unit there while still
-# reading the in-repo seed corpus that follows it, so CI can cache the dir and
-# coverage accumulates across runs instead of resetting to the seeds each time.
-# Unset (the default) keeps the historical behaviour: seeds only, new units
-# discarded with the workspace.
-CORPUS_CACHE ?=
+CORPUS_CACHE ?= .fuzz-corpus
 FUZZ_CORPUS_ARGS := $(if $(CORPUS_CACHE),$(CORPUS_CACHE),)
 
 fuzz-run: export LSAN_OPTIONS = suppressions=$(abspath tests/fuzz/lsan.supp)
@@ -589,6 +672,8 @@ fuzz-run: fuzz
 	@echo "Running fuzz_vlog_open..."
 	@mkdir -p tests/fuzz/corpus/vlog
 	@$(FUZZ_DIR)/fuzz_vlog_open $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/vlog $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
+	@echo "Running fuzz_xs_datetime..."
+	@$(FUZZ_DIR)/fuzz_xs_datetime $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/xs_datetime $(FUZZ_ARTIFACT_PREFIX) -max_total_time=10 -rss_limit_mb=512 -print_final_stats=1
 
 fuzz-corpus: lib
 	@bash tests/fuzz/gen_corpus.sh
@@ -604,8 +689,10 @@ fuzz-corpus: lib
 #   quint-test       run scenarios / regression witness -- seconds
 #   cbmc-smoke       compile+run harnesses concretely   -- seconds
 #   quint-replay     ITF traces vs. the real C          -- seconds
-#   quint-verify     Apalache symbolic model checking   -- minutes (nightly)
-#   cbmc             bounded proof over the C           -- minutes (nightly)
+#   quint-verify     Apalache symbolic model checking   -- ~10 min (manual)
+#   quint-induct     unbounded inductive proofs         -- ~4 min  (manual)
+#   cbmc-gate        re-check recorded CBMC proofs      -- ~5 min  (manual)
+#   cbmc             record every CBMC harness outcome  -- ~1 hour (manual)
 QUINT       ?= quint
 QUINT_SPECS := $(sort $(wildcard specs/quint/*.qnt))
 
@@ -644,30 +731,9 @@ QUINT_TEST_MODULES := \
   specs/quint/quiesce_resize.qnt:quiesce_resize \
   specs/quint/stream_lifecycle.qnt:stream_lifecycle
 
-# Model-checking runs: "file:module:invariant:max-steps".
-# ttl and quota are deliberately absent: their `safety` invariant is currently
-# FALSE by design (confirmed TOCTOU findings, see docs/formal_verification_plan.md).
-# Re-add them here once those are fixed, so the fix cannot silently regress.
-QUINT_CHECKS := \
-  specs/quint/raft.qnt:raft3:safety:6 \
-  specs/quint/mvcc.qnt:mvcc:safety:8 \
-  specs/quint/consistency.qnt:consistency:safety:8 \
-  specs/quint/wal_recovery.qnt:wal_recovery:safety:8 \
-  specs/quint/vlog_gc.qnt:vlog_gc:safety:8 \
-  specs/quint/lock_order.qnt:lock_order:safety:8 \
-  specs/quint/snapshot.qnt:snapshot \
-  specs/quint/cache.qnt:cache \
-  specs/quint/cache.qnt:cache_invalidating \
-  specs/quint/namespace.qnt:namespace \
-  specs/quint/versioning.qnt:versioning \
-  specs/quint/webhook.qnt:webhook \
-  specs/quint/auth.qnt:auth \
-  specs/quint/dedup.qnt:dedup \
-  specs/quint/scroll_cursor.qnt:scroll_cursor \
-  specs/quint/memory_layer.qnt:memory_layer \
-  specs/quint/bulk_import.qnt:bulk_import \
-  specs/quint/ab_test.qnt:ab_test:safety:8 \
-  specs/quint/repl_wal_crash.qnt:repl_wal_crash:safety:6
+.PHONY: ci-lint
+ci-lint:
+	@python3 scripts/check_ci_pins.py
 
 .PHONY: formal-lint
 formal-lint:
@@ -681,10 +747,14 @@ formal-lint:
 formal-coverage:
 	@python3 scripts/check_coverage.py
 
+.PHONY: src-lint
+src-lint:
+	@python3 scripts/check_src_rules.py
+
 .PHONY: quint-typecheck
 quint-typecheck:
 	@command -v $(QUINT) >/dev/null 2>&1 || { \
-	  echo "quint not found; install with: npm install -g @informalsystems/quint"; exit 1; }
+	  echo "quint not found; install with: npm install -g @informalsystems/quint@0.33.1 (Apalache needs Java 21+)"; exit 1; }
 	@for s in $(QUINT_SPECS); do \
 	  printf '  typecheck %-36s' $$s; \
 	  $(QUINT) typecheck $$s >/dev/null || { echo FAIL; $(QUINT) typecheck $$s; exit 1; }; \
@@ -761,7 +831,8 @@ quint-witness:
 # Each entry needs a hand-written `typeOk` (domain constraints via `.in(<set>)`,
 # because the checker enumerates candidate states from the predicate) plus
 # whatever strengthening makes the conjunction closed under `step`. That is real
-# work per spec, which is why this list is shorter than QUINT_CHECKS.
+# work per spec, which is why this list is shorter than the bounded list in
+# scripts/run_quint_verify.py.
 QUINT_INDUCTIVE := \
   specs/quint/auth.qnt:auth \
   specs/quint/lock_order.qnt:lock_order \
@@ -829,26 +900,31 @@ cbmc-smoke: lib
 # Real bounded proof over the C. Distinct from cbmc-smoke, which only compiles
 # and concretely runs each harness once -- a single execution is not
 # verification. scripts/run_cbmc.py reads each harness's CBMC-SOURCES /
-# CBMC-UNWIND directives and reports PROVED / FAILED / INTRACTABLE honestly;
-# INTRACTABLE harnesses are NOT proofs and the coverage manifest says so.
+# CBMC-UNWIND directives and reports PROVED / FAILED / INTRACTABLE / CRASH
+# honestly; only PROVED is a proof and the coverage manifest says so.
 CBMC ?= cbmc
 CBMC_TIMEOUT ?= 300
+CBMC_MEMORY_MB ?= 4096
+CBMC_JOBS ?= 1
 
 .PHONY: cbmc
 cbmc:
 	@command -v $(CBMC) >/dev/null 2>&1 || { \
 	  echo "cbmc not found; skipping bounded proofs."; \
 	  echo "install: https://github.com/diffblue/cbmc/releases"; exit 0; }
-	@python3 -u scripts/run_cbmc.py --cbmc $(CBMC) --timeout $(CBMC_TIMEOUT)
+	@python3 -u scripts/run_cbmc.py --cbmc $(CBMC) --timeout $(CBMC_TIMEOUT) --memory-mb $(CBMC_MEMORY_MB) --jobs $(CBMC_JOBS) $(if $(CBMC_ONLY),--only $(CBMC_ONLY))
+
+.PHONY: cbmc-gate
+cbmc-gate:
+	@command -v $(CBMC) >/dev/null 2>&1 || { \
+	  echo "cbmc not found; skipping the bounded-proof gate."; \
+	  echo "install: https://github.com/diffblue/cbmc/releases"; exit 0; }
+	@python3 -u scripts/run_cbmc.py --cbmc $(CBMC) --timeout $(CBMC_TIMEOUT) --memory-mb $(CBMC_MEMORY_MB) --gate
 
 .PHONY: formal
 formal: formal-lint formal-coverage quint-typecheck quint-test quint-witness quint-induct cbmc-smoke
 	@echo "Formal checks (fast tier) passed."
 
-# Deep tier: the Apalache model check and real CBMC bounded proofs on top of the
-# fast tier. This is what CI now runs on every push and PR (not just nightly).
-# Slow (JVM + Z3); run_quint_verify.py / run_cbmc.py bound each check and report
-# INTRACTABLE rather than hanging. cbmc is skipped cleanly when not installed.
 .PHONY: formal-deep
-formal-deep: formal quint-verify cbmc
+formal-deep: formal quint-verify cbmc-gate
 	@echo "Formal checks (deep tier) passed."

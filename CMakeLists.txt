@@ -15,7 +15,10 @@ option(BUILD_BENCHMARKS "Build benchmark executables" ON)
 option(BUILD_PYTHON_BINDINGS "Build Python bindings" OFF)
 option(ENABLE_SANITIZERS "Enable AddressSanitizer + UBSan (use ENABLE_TSAN for thread sanitizer)" OFF)
 option(ENABLE_COVERAGE "Enable code coverage" OFF)
-option(ENABLE_NATIVE_OPTIMIZATIONS "Enable CPU-specific optimizations (-march=native -mtune=native)" OFF)
+option(ENABLE_NATIVE_OPTIMIZATIONS "Shorthand for GV_SIMD=native (-march=native -mtune=native)" OFF)
+set(GV_SIMD "portable" CACHE STRING "SIMD baseline: portable | avx2 | native")
+set_property(CACHE GV_SIMD PROPERTY STRINGS portable avx2 native)
+option(ENABLE_HARDENING "Compile with _FORTIFY_SOURCE, stack protector and full RELRO" ON)
 option(ENABLE_TCALLOC "Make the custom slab allocator the default (GV_ALLOC=libc opts out)" ON)
 
 # Compiler flags
@@ -38,9 +41,37 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT WIN32 AND NOT APPLE)
     add_link_options(-Wl,-z,noexecstack)
 endif()
 
-# CPU tuning is opt-in to avoid shipping binaries with unsupported instruction sets.
 if(ENABLE_NATIVE_OPTIMIZATIONS)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=native -mtune=native")
+    set(GV_SIMD "native")
+endif()
+set(GV_SIMD_FLAGS "")
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    if(GV_SIMD STREQUAL "native")
+        set(GV_SIMD_FLAGS -march=native -mtune=native)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86")
+        if(GV_SIMD STREQUAL "avx2")
+            set(GV_SIMD_FLAGS -mavx2 -mfma)
+        else()
+            set(GV_SIMD_FLAGS -msse4.2 -mpopcnt -mtune=generic)
+        endif()
+    endif()
+endif()
+add_compile_options("$<$<COMPILE_LANGUAGE:C>:${GV_SIMD_FLAGS}>")
+message(STATUS "  SIMD baseline: ${GV_SIMD} (${GV_SIMD_FLAGS})")
+
+if(ENABLE_HARDENING AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    add_compile_options(
+        "$<$<AND:$<COMPILE_LANGUAGE:C>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>")
+    if(NOT WIN32)
+        include(CheckCCompilerFlag)
+        check_c_compiler_flag(-fstack-protector-strong GV_HAS_STACK_PROTECTOR_STRONG)
+        if(GV_HAS_STACK_PROTECTOR_STRONG)
+            add_compile_options("$<$<COMPILE_LANGUAGE:C>:-fstack-protector-strong>")
+        endif()
+    endif()
+    if(NOT WIN32 AND NOT APPLE)
+        add_link_options(-Wl,-z,relro -Wl,-z,now)
+    endif()
 endif()
 
 # Custom slab allocator is on by default, matching the Makefile build.
@@ -77,21 +108,37 @@ file(GLOB_RECURSE GV_SOURCE_FILES CONFIGURE_DEPENDS
 list(SORT GV_SOURCE_FILES)
 set(SOURCES ${GV_SOURCE_FILES})
 
-# Create library
-add_library(GigaVector ${SOURCES})
+add_library(gv_build_deps INTERFACE)
+target_include_directories(gv_build_deps INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 
-# Public include root (do not flatten subdirectories)
-target_include_directories(GigaVector
-    PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-)
+add_library(gigavector_obj OBJECT ${SOURCES})
+target_link_libraries(gigavector_obj PRIVATE gv_build_deps)
+
+add_library(GigaVector $<TARGET_OBJECTS:gigavector_obj>)
+target_link_libraries(GigaVector PRIVATE gv_build_deps)
+
+if(BUILD_SHARED_LIBS)
+    set(GV_INTERNAL_KIND SHARED)
+else()
+    set(GV_INTERNAL_KIND STATIC)
+endif()
+add_library(GigaVector_internal ${GV_INTERNAL_KIND} EXCLUDE_FROM_ALL $<TARGET_OBJECTS:gigavector_obj>)
+target_link_libraries(GigaVector_internal PRIVATE gv_build_deps)
+
+foreach(gv_lib GigaVector GigaVector_internal)
+    target_include_directories(${gv_lib}
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/gigavector>
+    )
+endforeach()
 
 # Check for libcurl (required for LLM support, webhook delivery, SSO, embeddings)
 find_package(CURL)
 if(CURL_FOUND)
-    target_compile_definitions(GigaVector PRIVATE HAVE_CURL)
-    target_link_libraries(GigaVector PRIVATE ${CURL_LIBRARIES})
+    target_compile_definitions(gv_build_deps INTERFACE HAVE_CURL)
+    target_link_libraries(gv_build_deps INTERFACE ${CURL_LIBRARIES})
     message(STATUS "  LLM / Webhook / SSO / Embeddings: Enabled (libcurl found)")
 else()
     message(STATUS "  LLM / Webhook / SSO / Embeddings: Disabled (libcurl not found)")
@@ -102,9 +149,9 @@ endif()
 find_library(MICROHTTPD_LIBRARY NAMES microhttpd)
 find_path(MICROHTTPD_INCLUDE_DIR NAMES microhttpd.h)
 if(MICROHTTPD_LIBRARY AND MICROHTTPD_INCLUDE_DIR)
-    target_compile_definitions(GigaVector PRIVATE HAVE_MICROHTTPD)
-    target_include_directories(GigaVector PRIVATE ${MICROHTTPD_INCLUDE_DIR})
-    target_link_libraries(GigaVector PRIVATE ${MICROHTTPD_LIBRARY})
+    target_compile_definitions(gv_build_deps INTERFACE HAVE_MICROHTTPD)
+    target_include_directories(gv_build_deps INTERFACE ${MICROHTTPD_INCLUDE_DIR})
+    target_link_libraries(gv_build_deps INTERFACE ${MICROHTTPD_LIBRARY})
     message(STATUS "  HTTP REST server: Enabled (libmicrohttpd found)")
 else()
     message(STATUS "  HTTP REST server: Disabled (libmicrohttpd not found)")
@@ -114,9 +161,9 @@ endif()
 # Check for OpenSSL (required for TLS support)
 find_package(OpenSSL)
 if(OPENSSL_FOUND)
-    target_compile_definitions(GigaVector PRIVATE GV_HAVE_OPENSSL)
-    target_include_directories(GigaVector PRIVATE ${OPENSSL_INCLUDE_DIR})
-    target_link_libraries(GigaVector PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(gv_build_deps INTERFACE GV_HAVE_OPENSSL)
+    target_include_directories(gv_build_deps INTERFACE ${OPENSSL_INCLUDE_DIR})
+    target_link_libraries(gv_build_deps INTERFACE OpenSSL::SSL OpenSSL::Crypto)
     message(STATUS "  TLS support: Enabled (OpenSSL found)")
 else()
     message(STATUS "  TLS support: Disabled (OpenSSL not found)")
@@ -128,9 +175,9 @@ find_library(ONNXRUNTIME_LIBRARY NAMES onnxruntime)
 find_path(ONNXRUNTIME_INCLUDE_DIR NAMES onnxruntime_c_api.h
     PATH_SUFFIXES onnxruntime)
 if(ONNXRUNTIME_LIBRARY AND ONNXRUNTIME_INCLUDE_DIR)
-    target_compile_definitions(GigaVector PRIVATE GV_HAVE_ONNX)
-    target_include_directories(GigaVector PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
-    target_link_libraries(GigaVector PRIVATE ${ONNXRUNTIME_LIBRARY})
+    target_compile_definitions(gv_build_deps INTERFACE GV_HAVE_ONNX)
+    target_include_directories(gv_build_deps INTERFACE ${ONNXRUNTIME_INCLUDE_DIR})
+    target_link_libraries(gv_build_deps INTERFACE ${ONNXRUNTIME_LIBRARY})
     message(STATUS "  ONNX model serving: Enabled (onnxruntime found)")
 else()
     message(STATUS "  ONNX model serving: Disabled (onnxruntime not found)")
@@ -150,44 +197,25 @@ if(NOT RDKAFKA_FOUND)
     endif()
 endif()
 if(RDKAFKA_FOUND)
-    target_compile_definitions(GigaVector PRIVATE HAVE_RDKAFKA)
-    target_include_directories(GigaVector PRIVATE ${RDKAFKA_INCLUDE_DIRS})
-    target_link_libraries(GigaVector PRIVATE ${RDKAFKA_LIBRARIES})
+    target_compile_definitions(gv_build_deps INTERFACE HAVE_RDKAFKA)
+    target_include_directories(gv_build_deps INTERFACE ${RDKAFKA_INCLUDE_DIRS})
+    target_link_libraries(gv_build_deps INTERFACE ${RDKAFKA_LIBRARIES})
     message(STATUS "  Kafka streaming: Enabled (librdkafka found)")
 else()
     message(STATUS "  Kafka streaming: Disabled (librdkafka not found)")
     message(WARNING "Install librdkafka-dev to enable real Kafka streaming ingestion")
 endif()
 
-# SIMD runtime dispatch - compile the SIMD sources with -mavx2 -mfma when the
-# compiler supports them, without forcing -march=native across the whole build.
-#
-# IMPORTANT: only AVX2 is enabled here, never AVX512. distance.c and hnsw.c
-# runtime-dispatch their *AVX2* kernels via cpu_has_feature(AVX2); there is no
-# AVX512 runtime gate. Passing -mavx512f lets GCC auto-vectorize the file's
-# non-dispatched functions (e.g. hnsw.c calculate_level) with AVX512, which
-# SIGILLs on the many CPUs (incl. most CI runners) that lack AVX512. -mavx2 is
-# safe here because AVX2 is baseline on every runner these binaries target, and
-# the fast kernels stay behind the runtime check regardless.
-include(CheckCCompilerFlag)
-if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang" AND NOT WIN32)
-    check_c_compiler_flag(-mavx2 COMPILER_SUPPORTS_AVX2)
-
-    set(GV_SIMD_SRCS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/search/distance.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/index/hnsw.c")
-
-    if(COMPILER_SUPPORTS_AVX2)
-        set_source_files_properties(${GV_SIMD_SRCS} PROPERTIES
-            COMPILE_FLAGS "-mavx2 -mfma")
-        message(STATUS "  SIMD (distance + hnsw): AVX2 enabled")
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-        # On aarch64 (e.g. Apple Silicon) NEON is baseline - no extra flag needed;
-        # the distance + hnsw kernels pick it up via their __ARM_NEON code paths.
-        message(STATUS "  SIMD (distance + hnsw): ARM NEON enabled")
-    else()
-        message(STATUS "  SIMD: Scalar fallback (no AVX2/NEON)")
-    endif()
+if(PkgConfig_FOUND AND NOT WIN32)
+    pkg_check_modules(LIBURING QUIET liburing)
+endif()
+if(LIBURING_FOUND)
+    target_compile_definitions(gv_build_deps INTERFACE GV_HAVE_LIBURING)
+    target_include_directories(gv_build_deps INTERFACE ${LIBURING_INCLUDE_DIRS})
+    target_link_libraries(gv_build_deps INTERFACE ${LIBURING_LIBRARIES})
+    message(STATUS "  io_uring batched reads: Enabled (liburing found)")
+else()
+    message(STATUS "  io_uring batched reads: Disabled (pread fallback)")
 endif()
 
 # Check for CUDA (optional, for GPU acceleration)
@@ -200,12 +228,14 @@ if(CMAKE_CUDA_COMPILER)
         set(CMAKE_CUDA_STANDARD 11)
         set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-        target_sources(GigaVector PRIVATE src/specialized/gpu_kernels.cu)
-        target_compile_definitions(GigaVector PRIVATE HAVE_CUDA)
-        set_target_properties(GigaVector PROPERTIES
+        target_sources(gigavector_obj PRIVATE src/specialized/gpu_kernels.cu)
+        target_compile_definitions(gv_build_deps INTERFACE HAVE_CUDA)
+        set_target_properties(gigavector_obj PROPERTIES
             CUDA_SEPARABLE_COMPILATION ON
             CUDA_ARCHITECTURES "75;80;86;89;90"
         )
+        set_target_properties(GigaVector GigaVector_internal PROPERTIES
+            CUDA_RESOLVE_DEVICE_SYMBOLS ON)
         message(STATUS "  GPU Acceleration: Enabled (CUDA found)")
     else()
         message(STATUS "  GPU Acceleration: Disabled (CUDA disabled)")
@@ -217,29 +247,60 @@ endif()
 # Link libraries - m and pthread are separate on POSIX; on Windows they are
 # in the CRT / provided by MinGW's built-in runtime.
 if(NOT WIN32)
-    target_link_libraries(GigaVector PRIVATE m pthread)
+    target_link_libraries(gv_build_deps INTERFACE m pthread)
 else()
-    target_link_libraries(GigaVector PRIVATE bcrypt)
+    target_link_libraries(gv_build_deps INTERFACE bcrypt)
 endif()
 
 # Set library properties
 set_target_properties(GigaVector PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}
-    PUBLIC_HEADER "include/gigavector.h"
 )
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(BUILD_SHARED_LIBS AND NOT WIN32 AND Python3_Interpreter_FOUND
+   AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    if(APPLE)
+        set(GV_EXPORT_FMT darwin)
+        set(GV_EXPORT_MAP ${CMAKE_CURRENT_BINARY_DIR}/gigavector.darwin.map)
+        set(GV_EXPORT_FLAG "LINKER:-exported_symbols_list,${GV_EXPORT_MAP}")
+    else()
+        set(GV_EXPORT_FMT gnu)
+        set(GV_EXPORT_MAP ${CMAKE_CURRENT_BINARY_DIR}/gigavector.gnu.map)
+        set(GV_EXPORT_FLAG "LINKER:--version-script=${GV_EXPORT_MAP}")
+    endif()
+    add_custom_command(
+        OUTPUT ${GV_EXPORT_MAP}
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_exports.py
+                --cc ${CMAKE_C_COMPILER} --nm ${CMAKE_NM} --format ${GV_EXPORT_FMT}
+                --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${GV_EXPORT_MAP}
+                $<TARGET_OBJECTS:gigavector_obj>
+        DEPENDS gigavector_obj $<TARGET_OBJECTS:gigavector_obj>
+                ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_exports.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/gigavector.h
+        COMMAND_EXPAND_LISTS
+        VERBATIM)
+    add_custom_target(gigavector_exports DEPENDS ${GV_EXPORT_MAP})
+    add_dependencies(GigaVector gigavector_exports)
+    target_link_options(GigaVector PRIVATE ${GV_EXPORT_FLAG})
+    set_property(TARGET GigaVector APPEND PROPERTY LINK_DEPENDS ${GV_EXPORT_MAP})
+    message(STATUS "  Export list: public API only (${GV_EXPORT_MAP})")
+else()
+    message(STATUS "  Export list: all symbols (no Python3 / not a shared ELF/Mach-O build)")
+endif()
 
 # Install library
 install(TARGETS GigaVector
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
-# Install headers
 install(DIRECTORY include/
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/gigavector
     FILES_MATCHING PATTERN "*.h"
+    PATTERN "*_internal.h" EXCLUDE
 )
 
 # Main executable
@@ -290,8 +351,9 @@ if(ENABLE_COVERAGE)
     target_link_options(gv_instrumentation_flags INTERFACE --coverage)
 endif()
 
-# Propagate instrumentation flags to GigaVector and all targets that link it.
+target_link_libraries(gv_build_deps INTERFACE gv_instrumentation_flags)
 target_link_libraries(GigaVector PUBLIC gv_instrumentation_flags)
+target_link_libraries(GigaVector_internal PUBLIC gv_instrumentation_flags)
 
 # Tests
 if(BUILD_TESTS)
@@ -330,9 +392,9 @@ if(BUILD_TESTS)
         endif()
         add_executable(test_${TEST_NAME} ${TEST_SRC})
         if(WIN32)
-            target_link_libraries(test_${TEST_NAME} PRIVATE GigaVector)
+            target_link_libraries(test_${TEST_NAME} PRIVATE GigaVector_internal)
         else()
-            target_link_libraries(test_${TEST_NAME} PRIVATE GigaVector m pthread)
+            target_link_libraries(test_${TEST_NAME} PRIVATE GigaVector_internal m pthread)
         endif()
         add_test(NAME ${TEST_NAME} COMMAND test_${TEST_NAME})
         # Disk-backed indexes do heavy file I/O that is much slower on the
@@ -380,9 +442,9 @@ if(BUILD_BENCHMARKS)
         get_filename_component(BENCH_NAME ${BENCH_SRC} NAME_WE)
         add_executable(${BENCH_NAME} ${BENCH_SRC})
         if(WIN32)
-            target_link_libraries(${BENCH_NAME} PRIVATE GigaVector)
+            target_link_libraries(${BENCH_NAME} PRIVATE GigaVector_internal)
         else()
-            target_link_libraries(${BENCH_NAME} PRIVATE GigaVector m)
+            target_link_libraries(${BENCH_NAME} PRIVATE GigaVector_internal m)
         endif()
     endforeach()
 endif()
@@ -406,5 +468,6 @@ message(STATUS "  Tests: ${BUILD_TESTS}")
 message(STATUS "  Benchmarks: ${BUILD_BENCHMARKS}")
 message(STATUS "  Sanitizers: ${ENABLE_SANITIZERS}")
 message(STATUS "  Coverage: ${ENABLE_COVERAGE}")
-message(STATUS "  Native optimizations: ${ENABLE_NATIVE_OPTIMIZATIONS}")
+message(STATUS "  SIMD baseline: ${GV_SIMD}")
+message(STATUS "  Hardening: ${ENABLE_HARDENING}")
 message(STATUS "")

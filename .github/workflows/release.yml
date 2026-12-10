@@ -12,10 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-          - os: macos-latest
+          - os: ubuntu-26.04
+          - os: macos-26
             cibw_archs_macos: arm64
-          - os: windows-latest
+          - os: windows-2025-vs2026
 
     steps:
       - name: Checkout code
@@ -30,7 +30,7 @@ jobs:
         run: python -m pip install --upgrade pip cibuildwheel==2.*
 
       - name: Set up ucrt64 (Windows only)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-2025-vs2026'
         shell: bash
         run: |
           C:/msys64/usr/bin/pacman -S --noconfirm --needed \
@@ -47,10 +47,12 @@ jobs:
           CIBW_ARCHS_LINUX:   "x86_64"
           CIBW_ARCHS_MACOS:   "${{ matrix.cibw_archs_macos }}"
           CIBW_ARCHS_WINDOWS: "AMD64"
-          CIBW_ENVIRONMENT_LINUX: "HARDENING_FLAGS='-fcf-protection=none -mno-shstk'"
+          CIBW_ENVIRONMENT_LINUX: "GV_SIMD=portable"
+          CIBW_ENVIRONMENT_MACOS: "GV_SIMD=portable"
           CIBW_ENVIRONMENT_WINDOWS: >-
             PATH="C:\\msys64\\ucrt64\\bin;$PATH"
             CMAKE_GENERATOR="MinGW Makefiles"
+            GV_SIMD=portable
           CIBW_MANYLINUX_X86_64_IMAGE: "manylinux_2_28"
           CIBW_BEFORE_BUILD_WINDOWS: "pip install delvewheel"
           CIBW_BEFORE_BUILD_MACOS: "pip install delocate"
@@ -66,11 +68,9 @@ jobs:
         run: cibuildwheel --output-dir python/dist python
 
       - name: Build sdist (linux only)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-26.04'
         run: |
           python -m pip install --upgrade build
-          make lib
-          cp build/lib/libGigaVector.so python/src/gigavector/
           python -m build -s python -o python/dist
 
       - name: Upload wheel artifacts
@@ -82,7 +82,7 @@ jobs:
 
   publish:
     name: publish to PyPI
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [build-wheels]
     permissions:
       contents: read
