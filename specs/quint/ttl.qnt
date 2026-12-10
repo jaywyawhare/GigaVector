@@ -36,10 +36,15 @@ module ttl_proto {
     pendingDelete' = Set(),
   }
 
+  /// ttl_set_absolute is allowed: the vector is live and not claimed by a cleanup.
+  def canSetTtl(v: int): bool = alive.contains(v) and not(pendingDelete.contains(v))
+
+  /// ttl_remove is allowed: the vector has a TTL and is not claimed by a cleanup.
+  def canRemoveTtl(v: int): bool = hasTtl.contains(v) and not(pendingDelete.contains(v))
+
   /// ttl_set_absolute: refused while a cleanup has claimed the entry.
   action setTtl(v: int, t: int): bool = all {
-    alive.contains(v),
-    not(pendingDelete.contains(v)),
+    canSetTtl(v),
     expireAt' = expireAt.put(v, t),
     hasTtl' = hasTtl.union(Set(v)),
     now' = now, alive' = alive, pendingDelete' = pendingDelete,
@@ -47,8 +52,7 @@ module ttl_proto {
 
   /// ttl_remove: refused while a cleanup has claimed the entry.
   action removeTtl(v: int): bool = all {
-    hasTtl.contains(v),
-    not(pendingDelete.contains(v)),
+    canRemoveTtl(v),
     hasTtl' = hasTtl.exclude(Set(v)),
     expireAt' = expireAt, now' = now, alive' = alive, pendingDelete' = pendingDelete,
   }
@@ -134,7 +138,7 @@ module ttl {
       .then(tick)
       .then(cleanupClaim)
       .expect(and { pendingDelete == Set(1), noPrematureExpiry })
-      .then(setTtl(1, 4).fail())
+      .expect(not(canSetTtl(1)))
       .then(cleanupApply(1))
       .expect(and { not(alive.contains(1)), safety })
 
@@ -144,7 +148,7 @@ module ttl {
       .then(setTtl(2, 1))
       .then(tick)
       .then(cleanupClaim)
-      .then(removeTtl(2).fail())
+      .expect(not(canRemoveTtl(2)))
       .expect(noTtllessDeletion)
 
   /// A failed delete releases the claim, after which the TTL can change again.
