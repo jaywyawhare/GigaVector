@@ -299,17 +299,17 @@ int ivf_train_centroids(const float *data, size_t count, size_t dim,
         }
         for (size_t c = 0; c < nlist; c++) {
             if (counts[c] != 0) continue;
-            size_t far = 0;
-            float far_d = 0.0f;
+            size_t worst = 0;
+            float worst_d = 0.0f;
             for (size_t i = 0; i < count; ++i) {
-                if (mind[i] > far_d && counts[assign[i]] > 1) { far_d = mind[i]; far = i; }
+                if (mind[i] > worst_d && counts[assign[i]] > 1) { worst_d = mind[i]; worst = i; }
             }
-            if (far_d <= 0.0f) break;
-            memcpy(out_centroids + c * dim, data + far * dim, dim * sizeof(float));
-            counts[assign[far]]--;
+            if (worst_d <= 0.0f) break;
+            memcpy(out_centroids + c * dim, data + worst * dim, dim * sizeof(float));
+            counts[assign[worst]]--;
             counts[c] = 1;
-            assign[far] = (int)c;
-            mind[far] = 0.0f;
+            assign[worst] = (int)c;
+            mind[worst] = 0.0f;
         }
     }
 

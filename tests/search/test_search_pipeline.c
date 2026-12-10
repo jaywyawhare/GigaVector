@@ -28,8 +28,8 @@ static int test_snapshot_search_overfetches_past_newer_rows(void) {
 
     GV_DBTxn *t1 = db_begin(db);
     ASSERT(t1 != NULL, "begin t1");
-    float far[2] = {50.0f, 50.0f};
-    ASSERT(db_txn_add_vector(t1, far, 2) == 0, "txn add far");
+    float distant[2] = {50.0f, 50.0f};
+    ASSERT(db_txn_add_vector(t1, distant, 2) == 0, "txn add far");
     ASSERT(db_commit(t1) == 0, "commit t1");
     uint64_t snap = db->commit_version;
 
