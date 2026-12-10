@@ -35,6 +35,13 @@ const CHART_FONT_MONO = '11px "IBM Plex Mono", monospace';
 
 // utils
 
+/** First five components of a vector at 4 decimals, e.g. "[0.1000, -0.2000, ...]". */
+function vectorPreview(data) {
+  if (!Array.isArray(data)) return JSON.stringify(data).slice(0, 60);
+  const head = data.slice(0, 5).map((v) => (typeof v === "number" ? v.toFixed(4) : v));
+  return `[${head.join(", ")}${data.length > 5 ? ", ..." : ""}]`;
+}
+
 function jsonHighlight(obj) {
   if (obj == null) return '<span class="json-null">null</span>';
   const s = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
@@ -54,12 +61,54 @@ function jsonHighlight(obj) {
 
 let activeCollection = "";
 
-async function apiCall(path, opts) {
+const TOKEN_KEY = "gv_dashboard_token";
+
+function readStoredToken() {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function storeToken(t) {
+  try {
+    if (t) localStorage.setItem(TOKEN_KEY, t);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {}
+}
+
+let authToken = (() => {
+  const m = /(?:^#|&)token=([^&]+)/.exec(window.location.hash || "");
+  if (!m) return readStoredToken();
+  const t = decodeURIComponent(m[1]);
+  storeToken(t);
+  history.replaceState(null, "", window.location.pathname + window.location.search);
+  return t;
+})();
+
+let tokenPrompt = null;
+
+async function apiCall(path, opts, retried) {
   try {
     if (!opts) opts = {};
     if (!opts.headers) opts.headers = {};
     if (activeCollection) opts.headers["X-Collection"] = activeCollection;
+    if (authToken) opts.headers["Authorization"] = "Bearer " + authToken;
     const r = await fetch(API + path, opts);
+    if (r.status === 401 && !retried) {
+      if (!tokenPrompt) {
+        tokenPrompt = Promise.resolve(
+          window.prompt("Dashboard token (printed by the server at startup):", ""),
+        ).finally(() => setTimeout(() => (tokenPrompt = null), 0));
+      }
+      const t = await tokenPrompt;
+      if (t) {
+        authToken = t.trim();
+        storeToken(authToken);
+        return apiCall(path, opts, true);
+      }
+    }
     const text = await r.text();
     let data;
     try {
@@ -217,14 +266,13 @@ function pushSample(arr, v) {
   if (arr.length > OV_MAX_SAMPLES) arr.shift();
 }
 
-// Mean latency of the searches that ran during the last poll interval, from
-// the change in the cumulative histogram. Null when no searches ran.
-function intervalLatency(D) {
+/** Mean latency (ms) of searches since @p st's previous sample, from the cumulative histogram; null if none ran. */
+function intervalLatency(D, st) {
   if (D.latNumber != null) return D.latNumber;
   const h = D.hist;
   if (!h) return null;
-  const prev = ov.lastHist;
-  ov.lastHist = { n: h.total_samples, sum: h.sum_latency_us };
+  const prev = st.lastHist;
+  st.lastHist = { n: h.total_samples, sum: h.sum_latency_us };
   if (!prev) return h.total_samples ? h.sum_latency_us / h.total_samples / 1000 : null;
   const dn = h.total_samples - prev.n;
   return dn > 0 ? (h.sum_latency_us - prev.sum) / dn / 1000 : null;
@@ -275,7 +323,7 @@ async function refreshOverview() {
     setText("kpi-vectors-sub", `${I.dimension ?? "?"} dimensions, ${I.index_type || "unknown"} index`);
   }
 
-  const lat = D ? intervalLatency(D) : null;
+  const lat = D ? intervalLatency(D, ov) : null;
   pushSample(ov.qps, D ? D.qps : null);
   pushSample(ov.ips, D ? D.ips : null);
   pushSample(ov.lat, lat);
@@ -541,7 +589,7 @@ async function loadPoints() {
   );
   if (!r.ok) return;
   currentPoints = r.data.vectors || [];
-  document.getElementById("points-count").textContent = `${(r.data.total ?? 0).toLocaleString()} total`;
+  document.getElementById("points-count").textContent = `${(r.data.live ?? r.data.total ?? 0).toLocaleString()} vectors`;
   selectedPointIdx = -1;
   renderPointsList();
 }
@@ -566,15 +614,10 @@ function renderPointsList() {
   }
   list.innerHTML = currentPoints
     .map((p, i) => {
-      const d = Array.isArray(p.data)
-        ? `[${p.data
-            .slice(0, 5)
-            .map((v) => (typeof v === "number" ? v.toFixed(4) : v))
-            .join(", ")}${p.data.length > 5 ? ", ..." : ""}]`
-        : JSON.stringify(p.data).slice(0, 60);
+      const d = vectorPreview(p.data);
       return `<div class="point-item${
         selectedPointIdx === i ? " selected" : ""
-      }" onclick="selectPoint(${i})">
+      }" role="button" tabindex="0" aria-pressed="${selectedPointIdx === i}" data-point="${i}">
         <div class="point-idx">${p.index}</div>
         <div class="point-data">${d}</div>
         <div class="point-badge">${Array.isArray(p.data) ? `${p.data.length} dims` : ""}</div>
@@ -583,9 +626,26 @@ function renderPointsList() {
     .join("");
 }
 
+{
+  const list = document.getElementById("points-list");
+  const pick = (e) => {
+    const row = e.target.closest("[data-point]");
+    if (row) selectPoint(Number(row.dataset.point));
+  };
+  list.addEventListener("click", pick);
+  list.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      pick(e);
+    }
+  });
+}
+
 function selectPoint(i) {
   selectedPointIdx = i;
+  const hadFocus = document.getElementById("points-list").contains(document.activeElement);
   renderPointsList();
+  if (hadFocus) document.querySelector(`#points-list [data-point="${i}"]`)?.focus();
   const p = currentPoints[i];
   document.getElementById("point-detail").innerHTML = `
     <div class="viz-point-id" style="margin-bottom:12px">#${p.index}</div>
@@ -602,6 +662,8 @@ async function deletePointFromBrowser(id) {
   );
   if (r.ok) {
     selectedPointIdx = -1;
+    document.getElementById("point-detail").innerHTML =
+      `<div class="empty-state">Vector #${id} was deleted. Select another vector to see its values.</div>`;
     loadPoints();
   }
 }
@@ -1355,70 +1417,46 @@ async function runGraph() {
   status.textContent = "Building graph";
   graphNodes = [];
   graphEdges = [];
-  const visited = new Set();
+  const seedRes = await apiCall(`/vectors/${seed}`);
+  if (!seedRes.ok || !seedRes.data.data) {
+    status.textContent = `Vector #${seed} does not exist.`;
+    return;
+  }
+  const byId = new Map();
+  const addNode = (id, data, d) => {
+    if (byId.has(id)) return false;
+    const n = { id, data, depth: d, vx: 0, vy: 0, ...seedPosition("graph-canvas") };
+    byId.set(id, n);
+    graphNodes.push(n);
+    return true;
+  };
+  const edgeKeys = new Set();
+  addNode(seed, seedRes.data.data, 0);
   let frontier = [seed];
   for (let d = 0; d < depth && frontier.length; d++) {
-    const next = [];
-    for (const nid of frontier) {
-      if (visited.has(nid)) continue;
-      visited.add(nid);
-      const vr = await apiCall(`/vectors/${nid}`);
-      if (!vr.ok || !vr.data.data) continue;
-      if (!graphNodes.find((n) => n.id === nid))
-        graphNodes.push({
-          id: nid,
-          x: 450 + (Math.random() - 0.5) * 200,
-          y: 230 + (Math.random() - 0.5) * 200,
-          vx: 0,
-          vy: 0,
-          data: vr.data.data,
-          depth: d,
-        });
-      const sr = await apiCall("/search", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query: vr.data.data,
-          k: k + 1,
-          distance: "euclidean",
+    const searches = await Promise.all(
+      frontier.map((nid) =>
+        apiCall("/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: byId.get(nid).data, k: k + 1, distance: "euclidean" }),
         }),
-      });
-      if (sr.ok && sr.data.results) {
-        let cnt = 0;
-        for (const hit of sr.data.results) {
-          if (cnt >= k || !hit.data) continue;
-          let tid = -1;
-          for (const ex of graphNodes) {
-            if (JSON.stringify(ex.data) === JSON.stringify(hit.data)) {
-              tid = ex.id;
-              break;
-            }
-          }
-          if (tid === -1) {
-            tid = 2000 + graphNodes.length;
-            graphNodes.push({
-              id: tid,
-              x: 450 + (Math.random() - 0.5) * 300,
-              y: 230 + (Math.random() - 0.5) * 300,
-              vx: 0,
-              vy: 0,
-              data: hit.data,
-              depth: d + 1,
-            });
-            next.push(tid);
-          }
-          if (
-            !graphEdges.find(
-              (e) =>
-                (e.from === nid && e.to === tid) ||
-                (e.from === tid && e.to === nid),
-            )
-          )
-            graphEdges.push({ from: nid, to: tid, dist: hit.distance });
-          cnt++;
+      ),
+    );
+    const next = [];
+    searches.forEach((sr, fi) => {
+      const nid = frontier[fi];
+      if (!sr.ok) return;
+      const hits = (sr.data.results || []).filter((h) => h.index != null && h.index !== nid).slice(0, k);
+      for (const hit of hits) {
+        if (addNode(hit.index, hit.data, d + 1)) next.push(hit.index);
+        const key = nid < hit.index ? `${nid}-${hit.index}` : `${hit.index}-${nid}`;
+        if (!edgeKeys.has(key)) {
+          edgeKeys.add(key);
+          graphEdges.push({ from: nid, to: hit.index, dist: hit.distance });
         }
       }
-    }
+    });
     frontier = next;
   }
   status.textContent = "";
@@ -1686,17 +1724,19 @@ function renderSearchResults(r, tbodyId, metaId, tableId, emptyId) {
     meta = document.getElementById(metaId);
   const tbl = document.getElementById(tableId),
     empty = document.getElementById(emptyId);
-  if (r.ok && r.data && r.data.results) {
+  if (r.ok && r.data && r.data.results && !r.data.results.length) {
+    meta.textContent = "0 results";
+    tbody.innerHTML = "";
+    tbl.style.display = "none";
+    empty.textContent = "No vectors matched.";
+    empty.style.display = "block";
+  } else if (r.ok && r.data && r.data.results) {
     meta.textContent = `${r.data.results.length} results${
       r.data.latency_ms ? ` in ${r.data.latency_ms} ms` : ""
     }`;
     tbody.innerHTML = "";
     r.data.results.forEach((h, i) => {
-      const dp = h.data
-        ? `${JSON.stringify(h.data).slice(0, 50)}${
-            JSON.stringify(h.data).length > 50 ? "..." : ""
-          }`
-        : "-";
+      const dp = h.data ? vectorPreview(h.data) : "-";
       const tr = document.createElement("tr");
       tr.innerHTML = `<td>${i + 1}</td><td>${h.index ?? "-"}</td><td class="mono">${
         h.distance != null ? h.distance.toFixed(6) : "-"
@@ -1767,6 +1807,20 @@ async function doRangeSearch() {
       "range-results",
       "range-empty",
     );
+    if (r.ok && r.data.results && !r.data.results.length) {
+      const near = await apiCall("/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: q, k: 1, distance: document.getElementById("range-dist").value }),
+      });
+      const hit = near.ok && near.data.results && near.data.results[0];
+      if (hit) {
+        setText(
+          "range-empty",
+          `Nothing within radius ${document.getElementById("range-radius").value}. The nearest vector is #${hit.index ?? "?"} at distance ${hit.distance.toFixed(4)}.`,
+        );
+      }
+    }
   } catch (e) {
     document.getElementById("range-meta").textContent = "";
     document.getElementById("range-empty").textContent =
@@ -1802,7 +1856,7 @@ async function consoleSend() {
   const statusCls =
     r.status >= 200 && r.status < 400 ? "status-ok" : "status-err";
   document.getElementById("con-meta").innerHTML =
-    `<span class="${statusCls}">${r.status}</span><span>${ms} ms</span>`;
+    `<span class="${statusCls}">${r.status || "No response"}</span> <span aria-hidden="true">·</span> <span>${ms} ms</span>`;
   document.getElementById("con-result").innerHTML = jsonHighlight(r.data);
 }
 
@@ -1823,7 +1877,7 @@ async function quickReq(method, url) {
 
 async function quickBackup() {
   const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const path = `/tmp/gigavector_backup_${ts}.gvb`;
+  const path = `gigavector_backup_${ts}.gvb`;
   const r = await apiCall("/api/backups", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1913,21 +1967,21 @@ function drawLineChart(canvas, data, opts = {}) {
   }
   // Magnitudes: anchor at zero and round the top so noise does not read as
   // a swing.
-  let mn = Math.min(0, ...vals),
-    mx = niceCeil(Math.max(...vals) * 1.1);
-  const tickDigits = mx - mn >= 10 ? 0 : mx - mn >= 1 ? 1 : 2;
+  const mn = Math.min(0, ...vals),
+    ax = niceAxis(Math.max(...vals) * 1.1 - mn),
+    mx = mn + ax.max;
   ctx.font = CHART_FONT;
   ctx.lineWidth = 1;
-  for (let i = 0; i <= 4; i++) {
-    const y = Math.round(pad.t + (ph * i) / 4) + 0.5;
-    ctx.strokeStyle = i === 4 ? T.axis : T.grid;
+  for (let i = 0; i <= ax.n; i++) {
+    const y = Math.round(pad.t + (ph * i) / ax.n) + 0.5;
+    ctx.strokeStyle = i === ax.n ? T.axis : T.grid;
     ctx.beginPath();
     ctx.moveTo(pad.l, y);
     ctx.lineTo(pad.l + pw, y);
     ctx.stroke();
     ctx.fillStyle = T.ink3;
     ctx.textAlign = "right";
-    ctx.fillText((mx - ((mx - mn) * i) / 4).toFixed(tickDigits), pad.l - 8, y + 4);
+    ctx.fillText((mx - ax.step * i).toFixed(ax.digits), pad.l - 8, y + 4);
   }
   // The window is always the full span; short histories sit at the right.
   const slots = opts.spanSec && opts.intervalSec ? Math.round(opts.spanSec / opts.intervalSec) : data.length;
@@ -2071,20 +2125,21 @@ function drawBars(canvas, labels, values, opts = {}) {
   const pad = { t: 8, r: 8, b: opts.xTitle ? 38 : 22, l: 44 },
     pw = w - pad.l - pad.r,
     ph = h - pad.t - pad.b;
-  const mx = niceCeil(Math.max(...values) * 1.1);
+  const ax = niceAxis(Math.max(...values) * 1.1),
+    mx = ax.max;
   ctx.font = CHART_FONT;
   ctx.lineWidth = 1;
-  for (let i = 0; i <= 4; i++) {
-    const y = Math.round(pad.t + (ph * i) / 4) + 0.5;
-    ctx.strokeStyle = i === 4 ? T.axis : T.grid;
+  for (let i = 0; i <= ax.n; i++) {
+    const y = Math.round(pad.t + (ph * i) / ax.n) + 0.5;
+    ctx.strokeStyle = i === ax.n ? T.axis : T.grid;
     ctx.beginPath();
     ctx.moveTo(pad.l, y);
     ctx.lineTo(pad.l + pw, y);
     ctx.stroke();
     ctx.fillStyle = T.ink3;
     ctx.textAlign = "right";
-    const tv = mx - (mx * i) / 4;
-    ctx.fillText(tv >= 1000 ? `${(tv / 1000).toFixed(1)}k` : tv.toFixed(mx >= 10 ? 0 : 1), pad.l - 8, y + 4);
+    const tv = mx - ax.step * i;
+    ctx.fillText(tv >= 1000 ? `${(tv / 1000).toFixed(1)}k` : tv.toFixed(ax.digits), pad.l - 8, y + 4);
   }
   const slot = pw / values.length,
     bw = Math.max(2, slot - 2);
@@ -2129,11 +2184,17 @@ function drawBars(canvas, labels, values, opts = {}) {
   };
 }
 
-function niceCeil(v) {
-  if (!(v > 0)) return 1;
-  const p = 10 ** Math.floor(Math.log10(v)),
-    n = v / p;
-  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+/** Axis from 0 to at least @p v in 3-5 round steps (1, 2, 2.5 or 5 x 10^k). */
+function niceAxis(v) {
+  if (!(v > 0)) v = 1;
+  const raw = v / 4,
+    p = 10 ** Math.floor(Math.log10(raw)),
+    n = raw / p,
+    m = n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10,
+    step = m * p,
+    count = Math.max(1, Math.ceil(v / step - 1e-9));
+  const digits = Math.max(0, -Math.floor(Math.log10(step) + 1e-9) + (m === 2.5 ? 1 : 0));
+  return { step, n: count, max: count * step, digits };
 }
 
 function drawGauge(canvas, value, max, opts = {}) {
@@ -2169,19 +2230,28 @@ function drawGauge(canvas, value, max, opts = {}) {
 // monitoring
 
 const monRing = { qps: [], ips: [], latency: [], mem: [], lastHist: null };
+
+/** Backfill the 60 one-second monitoring slots from the overview's 2.5 s history. */
+function seedMonitoring() {
+  if (monRing.qps.length) return;
+  const pick = (arr, i) => {
+    const k = arr.length - 1 - Math.floor((59 - i) / OV_INTERVAL_S);
+    return k >= 0 ? arr[k] : null;
+  };
+  for (let i = 0; i < 59; i++) {
+    monRing.qps.push(pick(ov.qps, i));
+    monRing.ips.push(pick(ov.ips, i));
+    monRing.latency.push(pick(ov.lat, i));
+    monRing.mem.push(null);
+  }
+}
 let monTimer = null;
 
 async function refreshMonitoring() {
   const r = await apiCall("/api/detailed-stats");
   if (!r.ok) return;
   const D = parseDetailed(r.data);
-  let lat = D.latNumber;
-  if (lat == null && D.hist) {
-    const prev = monRing.lastHist;
-    monRing.lastHist = { n: D.hist.total_samples, sum: D.hist.sum_latency_us };
-    const dn = prev ? D.hist.total_samples - prev.n : 0;
-    lat = dn > 0 ? (D.hist.sum_latency_us - prev.sum) / dn / 1000 : null;
-  }
+  const lat = intervalLatency(D, monRing);
   const push = (arr, v) => {
     arr.push(v == null || !Number.isFinite(v) ? null : v);
     if (arr.length > 60) arr.shift();
@@ -2292,6 +2362,10 @@ async function createBackup() {
   el.style.display = "block";
   el.innerHTML = jsonHighlight(r.data);
   const ok = r.ok && (!r.data || r.data.success !== false);
+  if (ok && r.data?.path) {
+    document.getElementById("bk-restore-path").value = r.data.path;
+    document.getElementById("bk-header-path").value = r.data.path;
+  }
   showToast(
     ok ? "Backup created" : "Backup failed. See the response for details.",
     ok ? "success" : "error",
@@ -2333,6 +2407,7 @@ async function readBackupHeader() {
   const el = document.getElementById("bk-header-result");
   el.style.display = "block";
   el.innerHTML = jsonHighlight(r.data);
+  if (!r.ok) showToast(r.data?.message || "Could not read the backup header", "error");
 }
 
 let importData = null,
@@ -2569,6 +2644,12 @@ let geNodes = [],
   geEdges = [],
   geAnim = null;
 
+/** Random start position near the middle of the canvas with id @p canvasId. */
+function seedPosition(canvasId) {
+  const w = document.getElementById(canvasId).parentElement.clientWidth || 900;
+  return { x: w / 2 + (Math.random() - 0.5) * 300, y: 230 + (Math.random() - 0.5) * 300 };
+}
+
 async function geAddNode() {
   const label = document.getElementById("ge-label").value.trim() || "Node";
   const r = await apiCall("/api/graph/node", {
@@ -2579,7 +2660,10 @@ async function geAddNode() {
   document.getElementById("ge-status").textContent = r.ok
     ? `Node #${r.data.id} added`
     : `Error: ${r.data.message || ""}`;
-  if (r.ok) showToast(`Added node #${r.data.id}`, "success");
+  if (r.ok) {
+    showToast(`Added node #${r.data.id}`, "success");
+    geRefresh();
+  }
 }
 
 async function geAddEdge() {
@@ -2594,10 +2678,11 @@ async function geAddEdge() {
   document.getElementById("ge-status").textContent = r.ok
     ? `Edge #${r.data.id} added`
     : `Error: ${r.data.message || ""}`;
+  if (r.ok) geRefresh();
 }
 
 async function geBFS() {
-  const start = parseInt(document.getElementById("ge-bfs-start").value) || 0;
+  const start = parseInt(document.getElementById("ge-bfs-start").value) || 1;
   const depth = parseInt(document.getElementById("ge-bfs-depth").value) || 3;
   const r = await apiCall(`/api/graph/bfs?start=${start}&max_depth=${depth}`);
   if (!r.ok) {
@@ -2607,8 +2692,7 @@ async function geBFS() {
   }
   geNodes = r.data.nodes.map((n, i) => ({
     ...n,
-    x: 450 + (Math.random() - 0.5) * 300,
-    y: 230 + (Math.random() - 0.5) * 300,
+    ...seedPosition("ge-canvas"),
     vx: 0,
     vy: 0,
   }));
@@ -2633,15 +2717,14 @@ async function geShortestPath() {
 }
 
 async function geRefresh() {
-  const r = await apiCall("/api/graph/bfs?start=0&max_depth=10");
+  const r = await apiCall("/api/graph/all");
   if (!r.ok) {
-    document.getElementById("ge-status").textContent = "No graph data. Add a node first, or check the server.";
+    setText("ge-status", `Error: ${r.data.message || "could not load the graph"}`);
     return;
   }
   geNodes = r.data.nodes.map((n) => ({
     ...n,
-    x: 450 + (Math.random() - 0.5) * 300,
-    y: 230 + (Math.random() - 0.5) * 300,
+    ...seedPosition("ge-canvas"),
     vx: 0,
     vy: 0,
   }));
@@ -2649,6 +2732,10 @@ async function geRefresh() {
   document.getElementById("ge-status").textContent = "";
   if (geAnim) cancelAnimationFrame(geAnim);
   simGraphExplorer();
+  if (r.data.truncated) {
+    document.getElementById("ge-info").innerHTML +=
+      ` (first ${geNodes.length} of ${r.data.total_nodes.toLocaleString()} nodes)`;
+  }
 }
 
 function simGraphExplorer() {
@@ -2669,6 +2756,12 @@ function simGraphExplorer() {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = T.surface;
     ctx.fillRect(0, 0, w, h);
+    if (!geNodes.length) {
+      ctx.fillStyle = T.ink3;
+      ctx.font = CHART_FONT;
+      ctx.textAlign = "center";
+      ctx.fillText("The graph is empty. Add a node above to start.", w / 2, h / 2);
+    }
     for (const e of geEdges) {
       const ai = idMap.get(e.source),
         bi = idMap.get(e.target);
@@ -2693,7 +2786,7 @@ function simGraphExplorer() {
       ctx.fillStyle = T.ink2;
       ctx.font = CHART_FONT;
       ctx.textAlign = "center";
-      ctx.fillText(n.label || `#${n.id}`, n.x, n.y - 10);
+      ctx.fillText(n.label ? `${n.label} #${n.id}` : `#${n.id}`, n.x, n.y - 10);
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
   }
@@ -2777,15 +2870,24 @@ async function loadCluster() {
     document.getElementById("cl-nodes").textContent = r.data.total_nodes;
     document.getElementById("cl-active").textContent = r.data.active_nodes;
     document.getElementById("cl-shards").textContent = r.data.total_shards;
-    document.getElementById("cl-vectors").textContent = r.data.total_vectors;
-    document.getElementById("cl-health").textContent = r.data.healthy
-      ? "Healthy"
-      : "Degraded";
-    document.getElementById("cl-health").style.color = r.data.healthy
-      ? "var(--green)"
-      : "var(--red)";
+    document.getElementById("cl-vectors").textContent = Number(r.data.total_vectors).toLocaleString();
+    const standalone = r.data.mode === "standalone";
+    const health = document.getElementById("cl-health");
+    health.textContent = standalone ? "Standalone" : r.data.healthy ? "Healthy" : "Degraded";
+    health.style.color = standalone ? "" : r.data.healthy ? "var(--good)" : "var(--critical)";
+    if (standalone) {
+      setText(
+        "cluster-shard-empty",
+        `Single-node deployment: all ${Number(r.data.total_vectors).toLocaleString()} vectors live on this instance, so there are no shards to list.`,
+      );
+    }
   }
   const sr = await apiCall("/api/cluster/shards");
+  if (!sr.ok) {
+    setText("cluster-shard-empty", `Could not load shards: ${sr.data?.message || "unknown error"}`);
+  } else if (sr.data.mode !== "standalone" && !(sr.data.shards || []).length) {
+    setText("cluster-shard-empty", "This cluster has no shards yet.");
+  }
   if (sr.ok && sr.data.shards && sr.data.shards.length > 0) {
     const tbody = document.getElementById("cluster-shard-tbody");
     tbody.innerHTML = "";
@@ -3014,6 +3116,7 @@ async function runProfiler() {
 
 const viewHooks = {
   monitoring: () => {
+    seedMonitoring();
     refreshMonitoring();
     if (!monTimer) monTimer = setInterval(refreshMonitoring, 1000);
   },
@@ -3021,6 +3124,7 @@ const viewHooks = {
     if (!vizData) runVisualization();
   },
   namespaces: loadNamespaces,
+  graph: geRefresh,
   cluster: loadCluster,
 };
 const viewLeaveHooks = {
@@ -3033,24 +3137,25 @@ const viewLeaveHooks = {
 };
 let currentView = "overview";
 
-document.querySelectorAll(".sidebar-nav a").forEach((a) => {
-  a.addEventListener("click", (e) => {
-    e.preventDefault();
-    const view = a.dataset.view;
-    if (viewLeaveHooks[currentView]) viewLeaveHooks[currentView]();
-    currentView = view;
-    document
-      .querySelectorAll(".sidebar-nav a")
-      .forEach((x) => x.classList.remove("active"));
-    a.classList.add("active");
-    document
-      .querySelectorAll(".view")
-      .forEach((v) => v.classList.remove("active"));
-    document.getElementById("view-" + view).classList.add("active");
-    document.getElementById("viewTitle").textContent =
-      a.querySelector("span").textContent;
-    if (view === "vectors") loadPoints();
-    hideVizTooltip();
-    if (viewHooks[view]) viewHooks[view]();
-  });
-});
+/** Show @p view, running its leave/enter hooks; unknown names fall back to overview. */
+function showView(view) {
+  const link = document.querySelector('.sidebar-nav a[data-view="' + view + '"]');
+  if (!link) return showView("overview");
+  if (viewLeaveHooks[currentView]) viewLeaveHooks[currentView]();
+  currentView = view;
+  document
+    .querySelectorAll(".sidebar-nav a")
+    .forEach((x) => x.classList.toggle("active", x === link));
+  document
+    .querySelectorAll(".view")
+    .forEach((v) => v.classList.toggle("active", v.id === "view-" + view));
+  const title = link.querySelector("span").textContent;
+  document.getElementById("viewTitle").textContent = title;
+  document.title = title + " - GigaVector";
+  if (view === "vectors") loadPoints();
+  hideVizTooltip();
+  if (viewHooks[view]) viewHooks[view]();
+}
+
+window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
+showView(location.hash.slice(1) || "overview");

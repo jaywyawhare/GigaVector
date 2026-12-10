@@ -268,6 +268,7 @@ textarea { font-family: var(--mono); font-size: 13px; line-height: 1.5; resize: 
 .form-group { margin-bottom: 14px }
 .form-group label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 500; color: var(--text-2) }
 .form-row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap }
+.ge-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px 24px; margin-bottom: 14px }
 
 /* ---- Tables ----------------------------------------------------------- */
 table { width: 100%; border-collapse: collapse }
@@ -376,12 +377,14 @@ td.mono { font-family: var(--mono); font-size: 12px; color: var(--text-2) }
 .card-head {
 	display: flex;
 	align-items: flex-start;
+	flex-wrap: wrap;
 	justify-content: space-between;
 	gap: 12px;
 	margin-bottom: 14px;
 }
 .card-title { font-size: 14px; font-weight: 600; line-height: 1.4 }
 .card-meta { font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums }
+.card-head > :first-child { flex: 1 1 160px; min-width: 0 }
 .card-tools { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end }
 section.card, .section {
 	background: var(--panel);
@@ -446,7 +449,7 @@ th.num, td.num { text-align: right; font-variant-numeric: tabular-nums }
 	border-radius: var(--radius);
 	padding: 14px 16px 12px;
 }
-.chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px }
+.chart-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px }
 .chart-title { font-size: 14px; font-weight: 600 }
 .flame-label { font-size: 11px; fill: #11181c; pointer-events: none; font-family: var(--mono) }
 .flame-frame rect { transition: opacity .1s }
@@ -705,6 +708,7 @@ th.num, td.num { text-align: right; font-variant-numeric: tabular-nums }
 }
 .point-item:hover { background: var(--raised) }
 .point-item.selected { background: var(--accent-weak); box-shadow: inset 2px 0 0 var(--accent) }
+.point-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
 .point-idx { min-width: 36px; padding-top: 1px; font-family: var(--mono); font-size: 12px; color: var(--text) }
 .point-data { flex: 1; font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--text-2); word-break: break-all }
 .point-badge { padding: 1px 6px; border-radius: var(--radius-sm); background: var(--raised); font-size: 12px; color: var(--text-2) }
@@ -739,7 +743,8 @@ th.num, td.num { text-align: right; font-variant-numeric: tabular-nums }
 /* ---- Monitoring ------------------------------------------------------- */
 
 /* ---- Filters / SQL / utilities ---------------------------------------- */
-.filter-row { display: flex; gap: 8px; align-items: center; margin-bottom: 4px }
+.filter-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 4px }
+.filter-row input { min-width: 0; flex: 0 1 auto }
 .filter-row input, .filter-row select { font-size: 13px; padding: 5px 8px }
 
 .sql-editor {
@@ -800,4 +805,11 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offs
 	.header { padding: 0 14px }
 	.split-h, .viz-split { flex-direction: column }
 	.split-panel-sm, .viz-split .viz-detail { flex: 0 0 auto; border-left: 0; border-top: 1px solid var(--line) }
+	.crumbs > :not(.crumb-current) { display: none }
+}
+@media (max-width: 520px) {
+	.kpi-spark { display: none }
+	.kpi { padding: 14px }
+	.kpi-value { font-size: 24px }
+	.filter-row input { flex: 1 1 120px; width: auto !important }
 }

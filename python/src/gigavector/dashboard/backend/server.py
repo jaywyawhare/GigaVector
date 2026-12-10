@@ -6,15 +6,21 @@ The server calls :class:`~gigavector.Database` methods directly.
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
 import mimetypes
 import os
 import re
+import secrets
+import socket
+import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import TYPE_CHECKING, Any
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Iterator
 from urllib.parse import parse_qs, urlparse
 
 if TYPE_CHECKING:
@@ -36,6 +42,7 @@ _GET_ROUTES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^/api/graph/node/(\d+)$"), "_handle_graph_node_get"),
     (re.compile(r"^/api/graph/edges/(\d+)$"), "_handle_graph_edges_get"),
     (re.compile(r"^/api/graph/bfs$"), "_handle_graph_bfs"),
+    (re.compile(r"^/api/graph/all$"), "_handle_graph_all"),
     (re.compile(r"^/api/graph/shortest-path$"), "_handle_graph_shortest_path"),
     (re.compile(r"^/api/graph/pagerank/(\d+)$"), "_handle_graph_pagerank"),
     (re.compile(r"^/api/backups/header$"), "_handle_backup_header"),
@@ -89,6 +96,36 @@ _DELETE_ROUTES: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+_PUBLIC_GET_PATHS = frozenset({"/health", "/openapi.json", "/docs"})
+_DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
+
+
+def _default_data_dir() -> str:
+    """Directory that save/backup/restore paths are confined to by default."""
+    return os.environ.get("GV_DASHBOARD_DATA_DIR") or os.path.join(
+        os.path.expanduser("~"), ".gigavector", "dashboard")
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _hit_json(hit: Any) -> dict[str, Any]:
+    """JSON form of a search hit; ``index`` is None when the index type does not report one."""
+    idx = getattr(hit, "id", -1)
+    r: dict[str, Any] = {"distance": hit.distance,
+                         "index": idx if isinstance(idx, int) and idx >= 0 else None}
+    if hit.vector:
+        r["data"] = hit.vector.data
+        r["metadata"] = hit.vector.metadata
+    return r
+
+
 class _Handler(BaseHTTPRequestHandler):
     """Request handler - dispatches to the Database held by the server."""
 
@@ -99,14 +136,78 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     _CORS = {
-        "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key, X-Collection",
         "Access-Control-Max-Age": "86400",
+        "Vary": "Origin",
     }
 
     def _cors_headers(self) -> dict[str, str]:
-        return self._CORS
+        """CORS headers only for an Origin on the configured allowlist (same-origin needs none)."""
+        origin = self.headers.get("Origin")
+        if not origin or origin not in self.server.allowed_origins:
+            return {}
+        return {"Access-Control-Allow-Origin": origin, **self._CORS}
+
+    def _authorized(self) -> bool:
+        """Whether the request carries the dashboard bearer token (always true when auth is off)."""
+        token = self.server.auth_token
+        if not token:
+            return True
+        auth = self.headers.get("Authorization", "")
+        supplied = auth[7:].strip() if auth[:7].lower() == "bearer " else self.headers.get("X-API-Key", "")
+        return bool(supplied) and hmac.compare_digest(supplied.encode(), token.encode())
+
+    def _require_auth(self) -> bool:
+        if self._authorized():
+            return True
+        self.server.record_error()
+        body = json.dumps({"error": "unauthorized",
+                           "message": "Missing or invalid dashboard token"}).encode()
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("WWW-Authenticate", 'Bearer realm="gigavector-dashboard"')
+        for k, v in self._cors_headers().items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return False
+
+    def _check_body_size(self) -> bool:
+        """Reject a malformed or oversized Content-Length before reading any body."""
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return True
+        try:
+            length = int(raw)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._send_error_json(400, "invalid_request", "Invalid Content-Length")
+            self.close_connection = True
+            return False
+        if length > self.server.max_body_bytes:
+            self._send_error_json(413, "payload_too_large",
+                                  f"Request body exceeds {self.server.max_body_bytes} bytes")
+            self.close_connection = True
+            return False
+        return True
+
+    def _confine_path(self, raw: Any) -> str:
+        """Resolve @p raw inside the data directory; PermissionError when it escapes."""
+        if not isinstance(raw, str) or not raw or "\x00" in raw:
+            raise PermissionError("path must be a non-empty string")
+        base = os.path.realpath(self.server.data_dir)
+        candidate = os.path.realpath(os.path.join(base, raw))
+        if candidate != base and not candidate.startswith(base + os.sep):
+            raise PermissionError(f"path must stay inside the dashboard data directory ({base})")
+        if candidate == base:
+            raise PermissionError("path must name a file")
+        return candidate
+
+    def _send_forbidden_path(self, exc: Exception) -> None:
+        self._send_error_json(403, "forbidden_path", str(exc))
 
     def _send_json(self, data: Any, status: int = 200) -> None:
         body = json.dumps(data).encode()
@@ -119,12 +220,21 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_exception(self, error: str, exc: Exception) -> None:
+        """Report @p exc: 400 for bad input (ValueError/TypeError/KeyError), 500 otherwise."""
+        status = 400 if isinstance(exc, (ValueError, TypeError, KeyError)) else 500
+        self._send_error_json(status, error, str(exc))
+
     def _send_error_json(self, status: int, error: str, message: str) -> None:
         self.server.record_error()
         self._send_json({"error": error, "message": message}, status=status)
 
     def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            length = 0
+        length = max(0, min(length, self.server.max_body_bytes))
         payload = self.rfile.read(length) if length else b""
         self.server.record_traffic(received_bytes=len(payload))
         return payload
@@ -160,11 +270,8 @@ class _Handler(BaseHTTPRequestHandler):
             m = pattern.match(path)
             if m:
                 handler = getattr(self, method_name)
-                groups = m.groups()
-                if groups:
-                    handler(*groups)
-                else:
-                    handler()
+                with self.server.in_flight():
+                    handler(*m.groups())
                 return True
         return False
 
@@ -177,43 +284,46 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         self.server.record_request()
-        if self._dispatch(_GET_ROUTES):
-            return
         path = self.path.split("?")[0]
         if path.startswith("/dashboard"):
             return self._handle_static(path)
+        if path not in _PUBLIC_GET_PATHS and not self._require_auth():
+            return
+        if self._dispatch(_GET_ROUTES):
+            return
         self._send_error_json(404, "not_found", "Endpoint not found")
 
     def do_POST(self) -> None:  # noqa: N802
         self.server.record_request()
+        if not self._require_auth() or not self._check_body_size():
+            return
         if self._dispatch(_POST_ROUTES):
             return
         self._send_error_json(404, "not_found", "Endpoint not found")
 
     def do_PUT(self) -> None:  # noqa: N802
-        self.server.record_request()
-        if self._dispatch(_POST_ROUTES):
-            return
-        self._send_error_json(404, "not_found", "Endpoint not found")
+        self.do_POST()
 
     def do_DELETE(self) -> None:  # noqa: N802
         self.server.record_request()
+        if not self._require_auth():
+            return
         if self._dispatch(_DELETE_ROUTES):
             return
         self._send_error_json(404, "not_found", "Endpoint not found")
 
     def _handle_health(self) -> None:
-        self._send_json({
-            "status": "healthy",
-            "vector_count": self._db.count,
-            "uptime_seconds": int(time.time() - self.server.start_time),
-        })
+        info: dict[str, Any] = {"status": "healthy"}
+        if self._authorized():
+            info["vector_count"] = self._db.live_count
+            info["uptime_seconds"] = int(time.time() - self.server.start_time)
+        self._send_json(info)
 
     def _handle_stats(self) -> None:
         stats = self._db.get_stats()
         total_requests, error_count, sent, recv = self.server.get_server_stats()
         self._send_json({
-            "total_vectors": self._db.count,
+            "total_vectors": self._db.live_count,
             "dimension": self._db.dimension,
             "total_inserts": stats.total_inserts,
             "total_queries": stats.total_queries,
@@ -236,7 +346,7 @@ class _Handler(BaseHTTPRequestHandler):
             "version": "0.8.6",
             "index_type": idx_name,
             "dimension": self._db.dimension,
-            "vector_count": self._db.count,
+            "vector_count": self._db.live_count,
         })
 
     def _handle_detailed_stats(self) -> None:
@@ -244,7 +354,7 @@ class _Handler(BaseHTTPRequestHandler):
             stats = self._db.get_detailed_stats()
             self._send_json(stats)
         except Exception as e:
-            self._send_error_json(500, "stats_failed", str(e))
+            self._send_exception("stats_failed", e)
 
     def _handle_profiler_run(self) -> None:
         """Run the nested e2e op profiler against a throwaway db and return the
@@ -284,7 +394,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             db = Database.open(tmp_path, dim, itype)
         except Exception as e:
-            self._send_error_json(500, "profiler_open_failed", str(e))
+            self._send_exception("profiler_open_failed", e)
             return
 
         rng = random.Random(42)
@@ -361,6 +471,8 @@ class _Handler(BaseHTTPRequestHandler):
         db = self._db
         vectors = []
         for i in range(offset, end):
+            if db.is_deleted(i):
+                continue
             try:
                 vec = db.get_vector(i)
             except Exception:
@@ -370,13 +482,14 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json({
             "vectors": vectors,
             "total": total,
+            "live": db.live_count,
             "offset": offset,
             "limit": limit,
         })
 
     def _handle_vector_get(self, vid: str) -> None:
         vid_int = int(vid)
-        vec = self._db.get_vector(vid_int)
+        vec = None if self._db.is_deleted(vid_int) else self._db.get_vector(vid_int)
         if vec is None:
             return self._send_error_json(404, "not_found", "Vector not found")
         self._send_json({"index": vid_int, "data": vec})
@@ -418,7 +531,7 @@ class _Handler(BaseHTTPRequestHandler):
                 resp["shard_routing"] = shard_info
             self._send_json(resp, status=201)
         except Exception as e:
-            self._send_error_json(500, "insert_failed", str(e))
+            self._send_exception("insert_failed", e)
 
     def _handle_search(self) -> None:
         body = self._parse_json_body()
@@ -454,13 +567,7 @@ class _Handler(BaseHTTPRequestHandler):
                     if idx_type == int(IndexType.IVFPQ):
                         rerank_top = int(k * float(oversampling_factor))
                         hits = db.search_ivfpq_opts(query, k, distance=distance, rerank_top=rerank_top)
-                        results = []
-                        for h in hits:
-                            r: dict[str, Any] = {"distance": h.distance}
-                            if h.vector:
-                                r["data"] = h.vector.data
-                                r["metadata"] = h.vector.metadata
-                            results.append(r)
+                        results = [_hit_json(h) for h in hits]
                         resp: dict[str, Any] = {"results": results, "count": len(results)}
                         if shard_info:
                             resp["shard_routing"] = shard_info
@@ -473,19 +580,13 @@ class _Handler(BaseHTTPRequestHandler):
             if filter_meta:
                 kwargs["filter_metadata"] = filter_meta
             hits = self._get_active_db().search(query, **kwargs)
-            results = []
-            for h in hits:
-                r2: dict[str, Any] = {"distance": h.distance}
-                if h.vector:
-                    r2["data"] = h.vector.data
-                    r2["metadata"] = h.vector.metadata
-                results.append(r2)
+            results = [_hit_json(h) for h in hits]
             resp2: dict[str, Any] = {"results": results, "count": len(results)}
             if shard_info:
                 resp2["shard_routing"] = shard_info
             self._send_json(resp2)
         except Exception as e:
-            self._send_error_json(500, "search_failed", str(e))
+            self._send_exception("search_failed", e)
 
     def _handle_search_range(self) -> None:
         body = self._parse_json_body()
@@ -507,27 +608,32 @@ class _Handler(BaseHTTPRequestHandler):
 
         try:
             hits = self._db.range_search(query, radius=radius, max_results=max_results, distance=distance)
-            results = [{"distance": h.distance} for h in hits]
+            results = [_hit_json(h) for h in hits]
             self._send_json({"results": results, "count": len(results)})
         except Exception as e:
-            self._send_error_json(500, "search_failed", str(e))
+            self._send_exception("search_failed", e)
 
     def _handle_compact(self) -> None:
         try:
             self._db.compact()
             self._send_json({"success": True, "message": "Compaction completed"})
         except Exception as e:
-            self._send_error_json(500, "compact_failed", str(e))
+            self._send_exception("compact_failed", e)
 
     def _handle_save(self) -> None:
         try:
             body = self._parse_json_body()
-            path = body.get("path") if body else None
+            raw = body.get("path") if body else None
+            path = self._confine_path(raw) if raw is not None else None
+        except PermissionError as e:
+            return self._send_forbidden_path(e)
+        try:
             self._db.save(path)
-            self._send_json({"success": True, "message": "Database saved"})
+            self._send_json({"success": True, "message": "Database saved",
+                             **({"path": path} if path else {})})
         except Exception as e:
             self._send_error_json(500, "save_failed",
-                "In-memory database requires a path. Send {\"path\":\"/tmp/db.gvdb\"} or use Backup instead."
+                "In-memory database requires a path. Send {\"path\":\"db.gvdb\"} (relative to the data directory) or use Backup instead."
                 if "failed" in str(e).lower() else str(e))
 
     def _handle_sql_execute(self) -> None:
@@ -603,9 +709,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle_backup_create(self) -> None:
         from gigavector._core import backup_create
         body = self._parse_json_body() or {}
-        path = body.get("path")
-        if not path:
-            path = os.path.join(tempfile.gettempdir(), f"gv_backup_{int(time.time())}.gvb")
+        try:
+            path = self._confine_path(body.get("path") or f"gv_backup_{int(time.time())}.gvb")
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        except PermissionError as e:
+            return self._send_forbidden_path(e)
         try:
             result = backup_create(self._db, path)
             if not result.success:
@@ -622,7 +730,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "elapsed_seconds": result.elapsed_seconds,
             })
         except Exception as e:
-            self._send_error_json(500, "backup_failed", str(e))
+            self._send_exception("backup_failed", e)
 
     def _handle_backup_header(self) -> None:
         from gigavector._core import backup_read_header
@@ -630,6 +738,12 @@ class _Handler(BaseHTTPRequestHandler):
         path = qs.get("path", [""])[0]
         if not path:
             return self._send_error_json(400, "invalid_request", "Missing 'path' query parameter")
+        try:
+            path = self._confine_path(path)
+        except PermissionError as e:
+            return self._send_forbidden_path(e)
+        if not os.path.isfile(path):
+            return self._send_error_json(404, "not_found", f"No backup file at {path}")
         try:
             hdr = backup_read_header(path)
             self._send_json({
@@ -651,17 +765,17 @@ class _Handler(BaseHTTPRequestHandler):
         if not body or "path" not in body:
             return self._send_error_json(400, "invalid_request", "Missing 'path'")
         try:
-            new_db = backup_restore_to_db(body["path"])
-            old_db = self.server.db
-            self.server.db = new_db
-            if old_db is not None:
-                try:
-                    old_db.close()
-                except Exception:
-                    pass
-            self._send_json({"success": True, "vector_count": new_db.count, "dimension": new_db.dimension})
+            path = self._confine_path(body["path"])
+        except PermissionError as e:
+            return self._send_forbidden_path(e)
+        if not os.path.isfile(path):
+            return self._send_error_json(404, "not_found", f"No backup file at {path}")
+        try:
+            new_db = backup_restore_to_db(path)
+            self.server.swap_db(new_db)
+            self._send_json({"success": True, "vector_count": new_db.live_count, "dimension": new_db.dimension})
         except Exception as e:
-            self._send_error_json(500, "restore_failed", str(e))
+            self._send_exception("restore_failed", e)
 
     def _handle_import(self) -> None:
         body = self._parse_json_body()
@@ -713,7 +827,7 @@ class _Handler(BaseHTTPRequestHandler):
                 default_model = "text-embedding-3-small"
                 default_dim = self._db.dimension
             api_key = body.get("api_key", "")
-            if not api_key:
+            if not api_key and self.server.auth_token:
                 if provider == AutoEmbedProvider.GOOGLE:
                     api_key = os.environ.get("GOOGLE_API_KEY", "") or os.environ.get("GEMINI_API_KEY", "")
                 elif provider == AutoEmbedProvider.OPENAI:
@@ -736,16 +850,10 @@ class _Handler(BaseHTTPRequestHandler):
             except KeyError:
                 distance = DistanceType.COSINE
             hits = self._db.search(embedding, k=k, distance=distance)
-            results = []
-            for h in hits:
-                r: dict[str, Any] = {"distance": h.distance}
-                if h.vector:
-                    r["data"] = h.vector.data
-                    r["metadata"] = h.vector.metadata
-                results.append(r)
+            results = [_hit_json(h) for h in hits]
             self._send_json({"results": results, "count": len(results), "embedding_dim": len(embedding)})
         except Exception as e:
-            self._send_error_json(500, "semantic_search_failed", str(e))
+            self._send_exception("semantic_search_failed", e)
 
     def _handle_namespaces_list(self) -> None:
         mgr = self.server.get_namespace_mgr()
@@ -753,7 +861,7 @@ class _Handler(BaseHTTPRequestHandler):
             names = mgr.list()
             self._send_json({"namespaces": names, "count": len(names)})
         except Exception as e:
-            self._send_error_json(500, "namespace_error", str(e))
+            self._send_exception("namespace_error", e)
 
     def _handle_namespace_create(self) -> None:
         body = self._parse_json_body()
@@ -761,6 +869,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_error_json(400, "invalid_request", "Missing 'name'")
         from gigavector._core import NamespaceConfig, NSIndexType
         mgr = self.server.get_namespace_mgr()
+        if mgr.exists(str(body["name"])):
+            return self._send_error_json(409, "namespace_exists", f"Namespace '{body['name']}' already exists")
         try:
             idx_str = body.get("index_type", "HNSW").upper()
             try:
@@ -803,7 +913,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "last_modified": info.last_modified,
             })
         except Exception as e:
-            self._send_error_json(500, "namespace_error", str(e))
+            self._send_exception("namespace_error", e)
 
     def _handle_tenants_list(self) -> None:
         mgr = self.server.get_tiered_mgr()
@@ -811,7 +921,7 @@ class _Handler(BaseHTTPRequestHandler):
             count = mgr.tenant_count
             self._send_json({"tenant_count": count})
         except Exception as e:
-            self._send_error_json(500, "tenant_error", str(e))
+            self._send_exception("tenant_error", e)
 
     def _handle_tenant_create(self) -> None:
         body = self._parse_json_body()
@@ -957,7 +1067,7 @@ class _Handler(BaseHTTPRequestHandler):
                 gdb.set_node_prop(nid, pk, str(pv))
             self._send_json({"id": nid, "label": body["label"]}, status=201)
         except Exception as e:
-            self._send_error_json(500, "graph_error", str(e))
+            self._send_exception("graph_error", e)
 
     def _handle_graph_node_get(self, nid: str) -> None:
         gdb = self.server.get_graph_db()
@@ -996,7 +1106,7 @@ class _Handler(BaseHTTPRequestHandler):
             )
             self._send_json({"id": eid}, status=201)
         except Exception as e:
-            self._send_error_json(500, "graph_error", str(e))
+            self._send_exception("graph_error", e)
 
     def _handle_graph_edge_remove(self, eid: str) -> None:
         gdb = self.server.get_graph_db()
@@ -1017,6 +1127,28 @@ class _Handler(BaseHTTPRequestHandler):
                 if info:
                     edges.append(info)
             self._send_json({"node_id": nid_int, "edges": edges})
+        except Exception as e:
+            self._send_error_json(400, "graph_error", str(e))
+
+    _GRAPH_VIEW_MAX_NODES = 300
+
+    def _handle_graph_all(self) -> None:
+        """Whole graph for the explorer, capped at _GRAPH_VIEW_MAX_NODES nodes."""
+        gdb = self.server.get_graph_db()
+        try:
+            total = gdb.node_count
+            ids = sorted(gdb.all_node_ids(max_count=total + 64))[: self._GRAPH_VIEW_MAX_NODES]
+            shown = set(ids)
+            nodes = [{"id": nid, "label": gdb.get_node_label(nid) or ""} for nid in ids]
+            edges = []
+            for nid in ids:
+                for eid in gdb.get_edges_out(nid, max_count=256):
+                    e = gdb.get_edge(eid)
+                    if e and e["target_id"] in shown:
+                        edges.append({"id": eid, "source": nid, "target": e["target_id"],
+                                      "label": e["label"] or ""})
+            self._send_json({"nodes": nodes, "edges": edges, "total_nodes": total,
+                             "total_edges": gdb.edge_count, "truncated": total > len(ids)})
         except Exception as e:
             self._send_error_json(400, "graph_error", str(e))
 
@@ -1083,7 +1215,7 @@ class _Handler(BaseHTTPRequestHandler):
                     })
             self._send_json({"collections": collections, "count": len(collections)})
         except Exception as e:
-            self._send_error_json(500, "collection_error", str(e))
+            self._send_exception("collection_error", e)
 
     def _handle_collection_get(self, name: str) -> None:
         mgr = self.server.get_collection_mgr()
@@ -1101,7 +1233,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "last_modified": info.last_modified,
             })
         except Exception as e:
-            self._send_error_json(500, "collection_error", str(e))
+            self._send_exception("collection_error", e)
 
     def _handle_collection_create(self) -> None:
         body = self._parse_json_body()
@@ -1150,6 +1282,19 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json({"points": points, "count": len(points)})
 
     def _handle_cluster_info(self) -> None:
+        if self.server._cluster is None:
+            db = self._get_active_db()
+            self._send_json({
+                "mode": "standalone",
+                "local_node": {"node_id": "local", "address": f"{self.server.server_address[0]}:{self.server.server_address[1]}",
+                               "role": "DATA", "state": "ACTIVE"},
+                "total_nodes": 1,
+                "active_nodes": 1,
+                "total_shards": 1,
+                "total_vectors": db.live_count,
+                "healthy": True,
+            })
+            return
         try:
             cluster = self.server.get_cluster()
             local = cluster.get_local_node()
@@ -1168,9 +1313,12 @@ class _Handler(BaseHTTPRequestHandler):
                 "healthy": cluster.is_healthy(),
             })
         except Exception as e:
-            self._send_error_json(500, "cluster_error", str(e))
+            self._send_exception("cluster_error", e)
 
     def _handle_cluster_shards(self) -> None:
+        if self.server._shard_mgr is None:
+            self._send_json({"mode": "standalone", "shards": [], "count": 0})
+            return
         try:
             shard_mgr = self.server.get_shard_mgr()
             shards = shard_mgr.list_shards()
@@ -1185,7 +1333,7 @@ class _Handler(BaseHTTPRequestHandler):
                 })
             self._send_json({"shards": result, "count": len(result)})
         except Exception as e:
-            self._send_error_json(500, "shard_error", str(e))
+            self._send_exception("shard_error", e)
 
     def _handle_snapshots_list(self) -> None:
         try:
@@ -1201,7 +1349,7 @@ class _Handler(BaseHTTPRequestHandler):
                 })
             self._send_json({"snapshots": result, "count": len(result)})
         except Exception as e:
-            self._send_error_json(500, "snapshot_error", str(e))
+            self._send_exception("snapshot_error", e)
 
     def _handle_snapshot_create(self) -> None:
         body = self._parse_json_body() or {}
@@ -1219,7 +1367,7 @@ class _Handler(BaseHTTPRequestHandler):
             sid = mgr.create_snapshot(vectors, dim, label=label)
             self._send_json({"success": True, "snapshot_id": sid, "vector_count": len(vectors)}, status=201)
         except Exception as e:
-            self._send_error_json(500, "snapshot_error", str(e))
+            self._send_exception("snapshot_error", e)
 
     def _handle_snapshot_restore(self, snapshot_id: str) -> None:
         try:
@@ -1236,7 +1384,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "snapshot_id": int(snapshot_id),
                              "vectors_restored": inserted})
         except Exception as e:
-            self._send_error_json(500, "snapshot_error", str(e))
+            self._send_exception("snapshot_error", e)
 
     def _handle_snapshot_delete(self, snapshot_id: str) -> None:
         try:
@@ -1267,7 +1415,7 @@ class _Handler(BaseHTTPRequestHandler):
                         })
             self._send_json({"fields": fields, "field_count": schema.field_count, "raw": parsed})
         except Exception as e:
-            self._send_error_json(500, "schema_error", str(e))
+            self._send_exception("schema_error", e)
 
     def _handle_openapi_json(self) -> None:
         spec = _build_openapi_spec()
@@ -1285,7 +1433,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    _static_cache: dict[str, tuple[str, bytes]] = {}
+    _static_cache: dict[str, tuple[int, str, bytes]] = {}
 
     def _handle_static(self, url_path: str) -> None:
         rel = url_path[len("/dashboard"):]
@@ -1306,9 +1454,13 @@ class _Handler(BaseHTTPRequestHandler):
         if not filepath.startswith(static_dir + os.sep) and filepath != static_dir:
             return self._send_error_json(403, "forbidden", "Path traversal not allowed")
 
+        try:
+            mtime = os.stat(filepath).st_mtime_ns
+        except OSError:
+            return self._send_error_json(404, "not_found", "File not found")
         cached = _Handler._static_cache.get(rel_norm)
-        if cached is not None:
-            mime, data = cached
+        if cached is not None and cached[0] == mtime:
+            _, mime, data = cached
         else:
             if not os.path.isfile(filepath):
                 return self._send_error_json(404, "not_found", "File not found")
@@ -1317,7 +1469,7 @@ class _Handler(BaseHTTPRequestHandler):
                 mime = "application/octet-stream"
             with open(filepath, "rb") as f:
                 data = f.read()
-            _Handler._static_cache[rel_norm] = (mime, data)
+            _Handler._static_cache[rel_norm] = (mtime, mime, data)
 
         self.send_response(200)
         self.send_header("Content-Type", mime)
@@ -1546,8 +1698,10 @@ SwaggerUIBundle({
 """
 
 
-class _DashboardHTTPServer(HTTPServer):
-    """HTTPServer subclass that carries a Database reference and lazy managers."""
+class _DashboardHTTPServer(ThreadingHTTPServer):
+    """Threaded HTTP server that carries a Database reference and lazy managers."""
+
+    daemon_threads = True
 
     db: "Database"
 
@@ -1571,7 +1725,52 @@ class _DashboardHTTPServer(HTTPServer):
         self._schema: Any = None
         self._lock = threading.Lock()
         self._stats_lock = threading.Lock()
+        self._in_flight = 0
+        self._in_flight_cv = threading.Condition()
+        self.auth_token = ""
+        self.allowed_origins: frozenset[str] = frozenset()
+        self.data_dir = _default_data_dir()
+        self.max_body_bytes = _DEFAULT_MAX_BODY_BYTES
+        if ":" in server_address[0]:
+            self.address_family = socket.AF_INET6
         super().__init__(server_address, _Handler)
+
+    @contextmanager
+    def in_flight(self) -> Iterator[None]:
+        """Count a dispatched request so retire_db() can wait for it to finish."""
+        with self._in_flight_cv:
+            self._in_flight += 1
+        try:
+            yield
+        finally:
+            with self._in_flight_cv:
+                self._in_flight -= 1
+                self._in_flight_cv.notify_all()
+
+    def swap_db(self, new_db: "Database") -> None:
+        """Make new_db the active database and retire the old one with everything bound to it."""
+        with self._lock:
+            old_db, old_sql = self.db, self._sql_engine
+            self.db, self._sql_engine = new_db, None
+        if old_db is not None:
+            self.retire_db(old_db, old_sql)
+
+    def retire_db(self, old_db: "Database", *dependents: Any, timeout: float = 30.0) -> None:
+        """Close old_db and its dependents once in-flight requests drain; leave them open on timeout."""
+        with self._in_flight_cv:
+            self._in_flight -= 1
+            try:
+                drained = self._in_flight_cv.wait_for(lambda: self._in_flight == 0, timeout)
+            finally:
+                self._in_flight += 1
+        if drained:
+            for handle in (*dependents, old_db):
+                if handle is None:
+                    continue
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     def record_request(self) -> None:
         with self._stats_lock:
@@ -1709,15 +1908,41 @@ class DashboardServer:
         db = Database.open(None, dimension=4, index=IndexType.FLAT)
         server = DashboardServer(db, port=6969)
         server.start()
-        # Dashboard at http://localhost:6969/dashboard
+        # Prints http://127.0.0.1:6969/dashboard#token=... to stderr
         server.wait()
         server.stop()
+
+    Security defaults: binds 127.0.0.1 (pass ``host`` or set ``GV_DASHBOARD_HOST`` to
+    expose it), every API route needs ``Authorization: Bearer <token>`` (``auth_token``,
+    else ``GV_DASHBOARD_TOKEN``, else a random token printed at start; ``""`` disables
+    auth and is only accepted on a loopback bind), no CORS unless ``allowed_origins`` /
+    ``GV_DASHBOARD_CORS_ORIGINS`` lists origins, save/backup/restore paths are confined to
+    ``data_dir`` (``GV_DASHBOARD_DATA_DIR``, default ``~/.gigavector/dashboard``) and
+    request bodies are capped at ``max_body_bytes``.
     """
 
-    def __init__(self, db: "Database", *, host: str = "0.0.0.0", port: int = 6969) -> None:
+    def __init__(self, db: "Database", *, host: str | None = None, port: int = 6969,
+                 auth_token: str | None = None, data_dir: str | None = None,
+                 allowed_origins: list[str] | tuple[str, ...] | None = None,
+                 max_body_bytes: int = _DEFAULT_MAX_BODY_BYTES) -> None:
         self._db = db
-        self._host = host
+        self._host = host or os.environ.get("GV_DASHBOARD_HOST") or "127.0.0.1"
         self._port = port
+        self._token_generated = False
+        if auth_token is None:
+            auth_token = os.environ.get("GV_DASHBOARD_TOKEN")
+        if auth_token is None:
+            auth_token = secrets.token_urlsafe(32)
+            self._token_generated = True
+        if not auth_token and not _is_loopback(self._host):
+            raise ValueError("refusing to disable dashboard auth on a non-loopback bind")
+        self._auth_token = auth_token
+        self._data_dir = os.path.abspath(data_dir or _default_data_dir())
+        if allowed_origins is None:
+            env = os.environ.get("GV_DASHBOARD_CORS_ORIGINS", "")
+            allowed_origins = [o.strip() for o in env.split(",") if o.strip()]
+        self._allowed_origins = frozenset(o for o in allowed_origins if o and o != "*")
+        self._max_body_bytes = max(1, int(max_body_bytes))
         self._httpd: _DashboardHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -1733,8 +1958,18 @@ class DashboardServer:
         self._thread = None
 
         self._httpd = _DashboardHTTPServer(self._db, (self._host, self._port))
+        self._httpd.auth_token = self._auth_token
+        self._httpd.allowed_origins = self._allowed_origins
+        self._httpd.data_dir = self._data_dir
+        self._httpd.max_body_bytes = self._max_body_bytes
+        try:
+            os.makedirs(self._data_dir, mode=0o700, exist_ok=True)
+        except OSError:
+            pass
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
+        if self._token_generated:
+            print(f"[gigavector] dashboard: {self.login_url}", file=sys.stderr, flush=True)
 
     def stop(self) -> None:
         """Stop the dashboard server."""
@@ -1769,3 +2004,23 @@ class DashboardServer:
     @property
     def url(self) -> str:
         return f"http://localhost:{self._port}/dashboard"
+
+    @property
+    def token(self) -> str:
+        """Bearer token API clients must send ("" when auth is disabled)."""
+        return self._auth_token
+
+    @property
+    def data_dir(self) -> str:
+        return self._data_dir
+
+    @property
+    def login_url(self) -> str:
+        """Dashboard URL carrying the token in the fragment (never sent to the server)."""
+        port = self._port
+        address = getattr(self._httpd, "server_address", None)
+        if isinstance(address, tuple) and len(address) >= 2:
+            port = address[1]
+        host = self._host if ":" not in self._host else f"[{self._host}]"
+        frag = f"#token={self._auth_token}" if self._auth_token else ""
+        return f"http://{host}:{port}/dashboard{frag}"

@@ -570,7 +570,7 @@
 							placeholder="{}"></textarea></div>
 					<div class="console-response">
 						<div class="console-meta" id="con-meta"></div>
-						<div class="json-view" id="con-result" style="min-height:100px"></div>
+						<div class="json-view" id="con-result" style="min-height:100px"><span style="color:var(--text-3)">Press Send to see the response.</span></div>
 					</div>
 				</div>
 			</div>
@@ -808,21 +808,23 @@
 						<h1 class="page-title">Graph</h1>
 						<p class="page-desc">Build and traverse the property graph.</p>
 					</div>
+					<div class="page-actions"><button class="btn btn-outline btn-sm" onclick="geRefresh()">Refresh</button></div>
 				</div>
 				<div class="section">
 					<div class="section-title">Edit and query</div>
-					<div class="form-row" style="margin-bottom:10px">
+					<div class="ge-controls">
+					<div class="form-row">
 						<div class="form-group" style="margin-bottom:0"><label>Node label</label><input type="text" id="ge-label"
 								placeholder="Person" style="width:120px"></div>
 						<button class="btn btn-sm" onclick="geAddNode()">Add node</button>
 					</div>
-					<div class="form-row" style="margin-bottom:10px">
+					<div class="form-row">
 						<div class="form-group" style="margin-bottom:0">
-							<label>Source</label><input type="number" id="ge-src" min="0"
+							<label>Source</label><input type="number" id="ge-src" min="1"
 								style="width:60px">
 						</div>
 						<div class="form-group" style="margin-bottom:0">
-							<label>Target</label><input type="number" id="ge-tgt" min="0"
+							<label>Target</label><input type="number" id="ge-tgt" min="1"
 								style="width:60px">
 						</div>
 						<div class="form-group" style="margin-bottom:0">
@@ -830,33 +832,32 @@
 								placeholder="knows" style="width:80px">
 						</div>
 						<button class="btn btn-sm" onclick="geAddEdge()">Add edge</button>
-						<button class="btn btn-sm btn-outline" style="margin-left:auto"
-							onclick="geRefresh()">Refresh</button>
 					</div>
-					<div class="form-row" style="margin-bottom:10px">
+					<div class="form-row">
 						<div class="form-group" style="margin-bottom:0"><label>BFS start node</label><input type="number" id="ge-bfs-start"
-								value="0" min="0" style="width:60px"></div>
+								value="1" min="1" style="width:60px"></div>
 						<div class="form-group" style="margin-bottom:0">
 							<label>Depth</label><input type="number" id="ge-bfs-depth"
 								value="3" min="1" max="10" style="width:50px">
 						</div>
-						<button class="btn btn-sm" onclick="geBFS()">Run BFS</button>
+						<button class="btn btn-sm btn-outline" onclick="geBFS()">Run BFS</button>
 					</div>
-					<div class="form-row" style="margin-bottom:14px">
+					<div class="form-row">
 						<div class="form-group" style="margin-bottom:0">
-							<label>From</label><input type="number" id="ge-sp-from" min="0"
+							<label>From</label><input type="number" id="ge-sp-from" min="1"
 								style="width:60px">
 						</div>
 						<div class="form-group" style="margin-bottom:0"><label>To</label><input
-								type="number" id="ge-sp-to" min="0" style="width:60px">
+								type="number" id="ge-sp-to" min="1" style="width:60px">
 						</div>
-						<button class="btn btn-sm" onclick="geShortestPath()">Find shortest path</button>
+						<button class="btn btn-sm btn-outline" onclick="geShortestPath()">Find shortest path</button>
+					</div>
 					</div>
 					<div id="ge-status" class="mono-sm mb-sm"></div>
 				</div>
 				<div class="viz-container">
 					<canvas class="viz-canvas" id="ge-canvas" width="900" height="460"></canvas>
-					<div class="viz-info" id="ge-info">Add nodes and edges, then press Refresh to draw the graph.</div>
+					<div class="viz-info" id="ge-info">Loading graph...</div>
 				</div>
 			</div>
 
@@ -907,7 +908,7 @@
 						</thead>
 						<tbody id="cluster-shard-tbody"></tbody>
 					</table>
-					<div id="cluster-shard-empty" class="empty-state">No shard information yet. Press Refresh to load it.</div>
+					<div id="cluster-shard-empty" class="empty-state">Loading shards</div>
 				</div>
 			</div>
 
@@ -927,10 +928,10 @@
 						<button class="tab" data-tab="bk-header">Inspect file</button>
 					</div>
 					<div id="bk-create" class="tab-content">
-						<div class="section-desc">Write a snapshot of the current database to a file on the server.</div>
+						<div class="section-desc">Write a snapshot of the current database to a file in the server data directory.</div>
 						<div class="form-group"><label>File path (optional)</label><input
 								type="text" id="bk-path"
-								placeholder="/tmp/gv_backup.gvb" style="width:100%">
+								placeholder="gv_backup.gvb (inside the server data directory)" style="width:100%">
 						</div>
 						<button class="btn" onclick="createBackup()">Create backup</button>
 						<div id="bk-create-result" class="json-view mt-sm" style="display:none">
@@ -939,7 +940,7 @@
 					<div id="bk-restore" class="tab-content" style="display:none">
 						<div class="section-desc">Replace the current database with the contents of a backup file. Anything written since that backup is lost.</div>
 						<div class="form-group"><label>Backup Path</label><input type="text"
-								id="bk-restore-path" placeholder="/tmp/gv_backup.gvb"
+								id="bk-restore-path" placeholder="gv_backup.gvb (inside the server data directory)"
 								style="width:100%"></div>
 						<button class="btn btn-danger"
 							onclick="restoreBackup()">Restore from backup</button>
@@ -949,7 +950,7 @@
 					<div id="bk-header" class="tab-content" style="display:none">
 						<div class="section-desc">Read a backup file's header without restoring it.</div>
 						<div class="form-group"><label>Backup Path</label><input type="text"
-								id="bk-header-path" placeholder="/tmp/gv_backup.gvb"
+								id="bk-header-path" placeholder="gv_backup.gvb (inside the server data directory)"
 								style="width:100%"></div>
 						<button class="btn btn-outline" onclick="readBackupHeader()">Read header</button>
 						<div id="bk-header-result" class="json-view mt-sm" style="display:none">
