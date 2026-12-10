@@ -19,20 +19,15 @@
 #include <stdio.h>
 #include <float.h>
 #include <pthread.h>
-#ifndef _WIN32
-#include <unistd.h>
-#else
-#include <io.h>
-#define fsync(fd) _commit(fd)
-#endif
 
 #include "features/graph_db_internal.h"
+#include "gv_wal_codec.h"
 
 #define DEFAULT_NODE_BUCKETS 4096
 #define DEFAULT_EDGE_BUCKETS 8192
 #define INITIAL_ADJ_CAP      4
 
-void journal_break_locked(GV_GraphDB *g)
+void gdb_journal_break_locked(GV_GraphDB *g)
 {
     g->edge_journal_len = 0;
     g->journal_base_version = g->mutation_count;
@@ -43,14 +38,14 @@ static void journal_edge_locked(GV_GraphDB *g, uint64_t u, uint64_t v,
 {
     if (!g || u == 0 || v == 0) return;
     if (g->edge_journal_len >= GV_EDGE_JOURNAL_MAX) {
-        journal_break_locked(g);   /* overflow: coverage restarts from now */
+        gdb_journal_break_locked(g);
         return;
     }
     if (g->edge_journal_len == g->edge_journal_cap) {
         size_t nc = g->edge_journal_cap ? g->edge_journal_cap * 2 : 64;
         GV_GraphEdgeDelta *t = (GV_GraphEdgeDelta *)gv_realloc(
             g->edge_journal, nc * sizeof(GV_GraphEdgeDelta));
-        if (!t) { journal_break_locked(g); return; }
+        if (!t) { gdb_journal_break_locked(g); return; }
         g->edge_journal = t;
         g->edge_journal_cap = nc;
     }
@@ -61,120 +56,127 @@ static void journal_edge_locked(GV_GraphDB *g, uint64_t u, uint64_t v,
     d->removed = (uint8_t)(removed ? 1 : 0);
 }
 
-typedef struct {
-    uint8_t  buf[GV_GWAL_BUF_CAP];
-    size_t   len;
-    int      overflow;
-} GWalBuf;
-
-static void gwal_init(GWalBuf *b)
+/** @brief Nonzero when mutations must be written ahead to the attached log. */
+static int gwal_active(const GV_GraphDB *g)
 {
-    b->len = 0;
-    b->overflow = 0;
+    return g->wal_file != NULL && !g->wal_replaying;
 }
 
-/* Returns 0 and flags the record unloggable if it would exceed the buffer. */
-static int gwal_reserve(GWalBuf *b, size_t n)
+int gdb_wal_active(const GV_GraphDB *g)
 {
-    if (b->len + n > GV_GWAL_BUF_CAP) {
-        b->overflow = 1;
-        return 0;
+    return g && gwal_active(g);
+}
+
+int gdb_wal_suppress(GV_GraphDB *g, int on)
+{
+    int prev = g->wal_replaying;
+    g->wal_replaying = on;
+    return prev;
+}
+
+void gdb_wal_enc_id(GV_WalBuf *b, uint8_t op, uint64_t id)
+{
+    gv_wal_init(b);
+    gv_wal_put_u8(b, op);
+    gv_wal_put_u64(b, id);
+}
+
+void gdb_wal_enc_add_node(GV_WalBuf *b, uint64_t id, const char *label)
+{
+    gdb_wal_enc_id(b, GV_GWAL_OP_ADD_NODE, id);
+    gv_wal_put_str(b, label);
+}
+
+void gdb_wal_enc_add_edge(GV_WalBuf *b, uint64_t id, uint64_t src,
+                          uint64_t dst, const char *label, float weight)
+{
+    gdb_wal_enc_id(b, GV_GWAL_OP_ADD_EDGE, id);
+    gv_wal_put_u64(b, src);
+    gv_wal_put_u64(b, dst);
+    gv_wal_put_str(b, label);
+    gv_wal_put_f32(b, weight);
+}
+
+void gdb_wal_enc_set_prop(GV_WalBuf *b, uint8_t op, uint64_t id,
+                          const char *key, const char *value)
+{
+    gdb_wal_enc_id(b, op, id);
+    gv_wal_put_str(b, key);
+    gv_wal_put_str(b, value);
+}
+
+void gdb_wal_enc_set_prop_typed(GV_WalBuf *b, uint8_t op, uint64_t id,
+                                const char *key, GV_PropValue v)
+{
+    char *repr = gv_prop_to_string(v);
+    gdb_wal_enc_id(b, op, id);
+    gv_wal_put_str(b, key);
+    gv_wal_put_u8(b, (uint8_t)v.type);
+    gv_wal_put_str(b, repr ? repr : "");
+    if (!repr) b->overflow = 1;
+    gv_free(repr);
+}
+
+void gdb_wal_enc_remove_prop(GV_WalBuf *b, uint8_t op, uint64_t id, const char *key)
+{
+    gdb_wal_enc_id(b, op, id);
+    gv_wal_put_str(b, key);
+}
+
+void gdb_wal_enc_retarget(GV_WalBuf *b, uint64_t id, uint64_t src, uint64_t dst)
+{
+    gdb_wal_enc_id(b, GV_GWAL_OP_RETARGET_EDGE, id);
+    gv_wal_put_u64(b, src);
+    gv_wal_put_u64(b, dst);
+}
+
+/** @brief Append+fsync an encoded record (write lock held) and release it; 0 when logged or no log is attached. */
+static int gwal_commit(GV_GraphDB *g, GV_WalBuf *b)
+{
+    int rc = gwal_active(g) ? gv_wal_append_frame(g->wal_file, b) : 0;
+    gv_wal_free(b);
+    return rc;
+}
+
+int gdb_wal_log_batch(GV_GraphDB *g, GV_WalBuf *recs, size_t n)
+{
+    int rc = 0;
+    if (gwal_active(g) && n > 0) {
+        size_t total = 0;
+        for (size_t i = 0; i < n && rc == 0; i++) {
+            if (recs[i].overflow || recs[i].len == 0 ||
+                recs[i].len - 1 > UINT32_MAX) rc = -1;
+            else total += 5 + recs[i].len - 1;
+        }
+        uint8_t *buf = rc == 0 ? (uint8_t *)gv_alloc(total) : NULL;
+        if (!buf) rc = -1;
+        if (rc == 0) {
+            size_t off = 0;
+            for (size_t i = 0; i < n; i++) {
+                uint32_t plen = (uint32_t)(recs[i].len - 1);
+                buf[off++] = recs[i].buf[0];
+                for (int k = 0; k < 4; k++) buf[off++] = (uint8_t)(plen >> (8 * k));
+                memcpy(buf + off, recs[i].buf + 1, plen);
+                off += plen;
+            }
+            rc = gv_wal_write_durable(g->wal_file, buf, total, NULL, 0);
+        }
+        gv_free(buf);
     }
-    return 1;
+    for (size_t i = 0; i < n; i++) gv_wal_free(&recs[i]);
+    return rc;
 }
 
-static void gwal_put_u8(GWalBuf *b, uint8_t v)
+/** @brief Write-ahead a single-id record (remove ops). */
+static int gwal_log_id(GV_GraphDB *g, uint8_t op, uint64_t id)
 {
-    if (!gwal_reserve(b, 1)) return;
-    b->buf[b->len++] = v;
+    if (!gwal_active(g)) return 0;
+    GV_WalBuf b;
+    gdb_wal_enc_id(&b, op, id);
+    return gwal_commit(g, &b);
 }
 
-static void gwal_put_u32(GWalBuf *b, uint32_t v)
-{
-    if (!gwal_reserve(b, 4)) return;
-    for (int i = 0; i < 4; i++) b->buf[b->len++] = (uint8_t)(v >> (8 * i));
-}
-
-static void gwal_put_u64(GWalBuf *b, uint64_t v)
-{
-    if (!gwal_reserve(b, 8)) return;
-    for (int i = 0; i < 8; i++) b->buf[b->len++] = (uint8_t)(v >> (8 * i));
-}
-
-static void gwal_put_f32(GWalBuf *b, float v)
-{
-    uint32_t bits;
-    memcpy(&bits, &v, sizeof(bits));
-    gwal_put_u32(b, bits);
-}
-
-static void gwal_put_str(GWalBuf *b, const char *s)
-{
-    size_t n = s ? strlen(s) : 0;
-    if (!gwal_reserve(b, 4)) return;
-    if (n > UINT32_MAX || !gwal_reserve(b, n)) return;
-    gwal_put_u32(b, (uint32_t)n);
-    if (n) {
-        memcpy(b->buf + b->len, s, n);
-        b->len += n;
-    }
-}
-
-static const uint8_t *gwal_get_u32(const uint8_t *p, const uint8_t *end, uint32_t *v)
-{
-    if (end - p < 4) return NULL;
-    *v = 0;
-    for (int i = 0; i < 4; i++) *v |= (uint32_t)p[i] << (8 * i);
-    return p + 4;
-}
-
-static const uint8_t *gwal_get_u64(const uint8_t *p, const uint8_t *end, uint64_t *v)
-{
-    if (end - p < 8) return NULL;
-    *v = 0;
-    for (int i = 0; i < 8; i++) *v |= (uint64_t)p[i] << (8 * i);
-    return p + 8;
-}
-
-static const uint8_t *gwal_get_f32(const uint8_t *p, const uint8_t *end, float *v)
-{
-    uint32_t bits;
-    p = gwal_get_u32(p, end, &bits);
-    if (p) memcpy(v, &bits, sizeof(*v));
-    return p;
-}
-
-static const uint8_t *gwal_get_str(const uint8_t *p, const uint8_t *end, char **out)
-{
-    uint32_t n;
-    if ((p = gwal_get_u32(p, end, &n)) == NULL || (size_t)(end - p) < n) return NULL;
-    *out = (char *)gv_alloc((size_t)n + 1);
-    if (!*out) return NULL;
-    if (n) memcpy(*out, p, n);
-    (*out)[n] = '\0';
-    return p + n;
-}
-
-/* Append+fsync one record, framed as [op][u32 payload_len][payload]. Called
- * with the write lock held (mutations) or during single-threaded replay.
- * Returns 0 on success. */
-static int gwal_append(GV_GraphDB *g, const GWalBuf *b)
-{
-    if (!g->wal_file || g->wal_replaying) return 0;
-    if (b->overflow) return -1;   /* record too large to frame */
-    uint8_t hdr[5];
-    hdr[0] = b->buf[0];
-    uint32_t plen = (uint32_t)(b->len - 1);
-    for (int i = 0; i < 4; i++) hdr[1 + i] = (uint8_t)(plen >> (8 * i));
-    if (fwrite(hdr, 1, sizeof(hdr), g->wal_file) != sizeof(hdr)) return -1;
-    if (b->len > 1 && fwrite(b->buf + 1, 1, b->len - 1, g->wal_file) != b->len - 1)
-        return -1;
-    if (fflush(g->wal_file) != 0) return -1;
-    if (fsync(fileno(g->wal_file)) != 0) return -1;
-    return 0;
-}
-
-void graph_wal_close(GV_GraphDB *g)
+void gdb_graph_wal_close(GV_GraphDB *g)
 {
     if (g->wal_file) {
         fclose(g->wal_file);
@@ -199,10 +201,10 @@ static void free_prop_list(GV_GraphProp *head)
 /**
  * @brief Find a property by key in a linked list.
  */
-static GV_GraphProp *find_prop(GV_GraphProp *head, const char *key)
+GV_GraphProp *gdb_prop_find(GV_GraphProp *head, const char *key)
 {
     while (head) {
-        if (strcmp(head->key, key) == 0) return head;
+        if (head->key && strcmp(head->key, key) == 0) return head;
         head = head->next;
     }
     return NULL;
@@ -225,7 +227,7 @@ static const char *prop_borrow_string(const GV_GraphProp *p)
 static int set_prop_typed(GV_GraphProp **head, size_t *count,
                           const char *key, GV_PropValue value)
 {
-    GV_GraphProp *existing = find_prop(*head, key);
+    GV_GraphProp *existing = gdb_prop_find(*head, key);
     if (existing) {
         gv_prop_free(&existing->value);
         existing->value = value;
@@ -246,7 +248,7 @@ static int set_prop_typed(GV_GraphProp **head, size_t *count,
     return 0;
 }
 
-int set_prop(GV_GraphProp **head, size_t *count,
+int gdb_set_prop(GV_GraphProp **head, size_t *count,
                     const char *key, const char *value)
 {
     GV_PropValue v = gv_prop_string(value);
@@ -254,7 +256,25 @@ int set_prop(GV_GraphProp **head, size_t *count,
     return set_prop_typed(head, count, key, v);
 }
 
-NodeEntry *find_node_entry(const GV_GraphDB *g, uint64_t node_id)
+/** @brief Unlink and free property @p key. @return 0 on success, -1 if absent. */
+static int remove_prop(GV_GraphProp **head, size_t *count, const char *key)
+{
+    GV_GraphProp *prev = NULL;
+    for (GV_GraphProp *p = *head; p; prev = p, p = p->next) {
+        if (p->key && strcmp(p->key, key) == 0) {
+            if (prev) prev->next = p->next;
+            else *head = p->next;
+            gv_free(p->key);
+            gv_prop_free(&p->value);
+            gv_free(p);
+            if (*count) (*count)--;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+NodeEntry *gdb_find_node_entry(const GV_GraphDB *g, uint64_t node_id)
 {
     size_t idx = hash_u64(node_id, g->node_bucket_count);
     NodeEntry *e = g->node_buckets[idx];
@@ -265,7 +285,7 @@ NodeEntry *find_node_entry(const GV_GraphDB *g, uint64_t node_id)
     return NULL;
 }
 
-EdgeEntry *find_edge_entry(const GV_GraphDB *g, uint64_t edge_id)
+EdgeEntry *gdb_find_edge_entry(const GV_GraphDB *g, uint64_t edge_id)
 {
     size_t idx = hash_u64(edge_id, g->edge_bucket_count);
     EdgeEntry *e = g->edge_buckets[idx];
@@ -287,7 +307,7 @@ static LabelEntry *find_label_entry(const GV_GraphDB *g, const char *label)
     return NULL;
 }
 
-int label_index_add(GV_GraphDB *g, const char *label, uint64_t node_id)
+int gdb_label_index_add(GV_GraphDB *g, const char *label, uint64_t node_id)
 {
     LabelEntry *e = find_label_entry(g, label);
     if (!e) {
@@ -324,6 +344,20 @@ static void label_index_remove(GV_GraphDB *g, const char *label, uint64_t node_i
             break;
         }
     }
+}
+
+const uint64_t *gdb_label_ids(const GV_GraphDB *g, const char *label, size_t *count)
+{
+    LabelEntry *e = label ? find_label_entry(g, label) : NULL;
+    *count = e ? e->count : 0;
+    return e && e->count ? e->ids : NULL;
+}
+
+void gdb_set_ext_hooks(GV_GraphDB *g, GV_GdbNodeFreeFn nf, GV_GdbEdgeFreeFn ef, void *ctx)
+{
+    g->on_node_free = nf;
+    g->on_edge_free = ef;
+    g->hook_ctx = ctx;
 }
 
 /* Double a chained table once load factor exceeds 1.0 so lookups stay O(1). */
@@ -373,9 +407,10 @@ static int grow_edge_table(GV_GraphDB *g)
 
 static void free_node_internals(GV_GraphNode *node);
 static void free_edge_internals(GV_GraphEdge *edge);
-int adj_add(GV_GraphEdgeRef **arr, size_t *count, size_t *cap,
+int gdb_adj_add(GV_GraphEdgeRef **arr, size_t *count, size_t *cap,
                    uint64_t edge_id, uint64_t neighbor_id);
 static void adj_remove(GV_GraphEdgeRef *arr, size_t *count, uint64_t edge_id);
+static int adj_reserve(GV_GraphEdgeRef **arr, size_t count, size_t *cap);
 static int remove_edge_internal(GV_GraphDB *g, uint64_t edge_id);
 static int graph_remove_node_internal(GV_GraphDB *g, uint64_t node_id);
 
@@ -404,7 +439,7 @@ typedef struct EdgeSlab {
 
 /* Freelist links through the entry's own storage (records are far larger
  * than a pointer). */
-NodeEntry *node_pool_alloc(GV_GraphDB *g)
+NodeEntry *gdb_node_pool_alloc(GV_GraphDB *g)
 {
     if (g->node_free) {
         NodeEntry *e = g->node_free;
@@ -426,16 +461,18 @@ NodeEntry *node_pool_alloc(GV_GraphDB *g)
     return e;
 }
 
-void node_pool_free(GV_GraphDB *g, NodeEntry *e)
+void gdb_node_pool_free(GV_GraphDB *g, NodeEntry *e)
 {
     if (!e) return;
+    if (e->ext && g->on_node_free) g->on_node_free(g->hook_ctx, &e->node, e->ext);
+    e->ext = NULL;
     free_node_internals(&e->node);
     e->in_use = 0;
     e->next_free = g->node_free;
     g->node_free = e;
 }
 
-EdgeEntry *edge_pool_alloc(GV_GraphDB *g)
+EdgeEntry *gdb_edge_pool_alloc(GV_GraphDB *g)
 {
     if (g->edge_free) {
         EdgeEntry *e = g->edge_free;
@@ -457,26 +494,27 @@ EdgeEntry *edge_pool_alloc(GV_GraphDB *g)
     return e;
 }
 
-void edge_pool_free(GV_GraphDB *g, EdgeEntry *e)
+void gdb_edge_pool_free(GV_GraphDB *g, EdgeEntry *e)
 {
     if (!e) return;
+    if (e->ext && g->on_edge_free) g->on_edge_free(g->hook_ctx, &e->edge, e->ext);
+    e->ext = NULL;
     free_edge_internals(&e->edge);
     e->in_use = 0;
     e->next_free = g->edge_free;
     g->edge_free = e;
 }
 
-/* Insert a node/edge with an explicit id (WAL replay). Caller holds the write
- * lock. Returns 0 on success. */
+/** @brief Insert a node with an explicit id (write lock held); 0 on success. */
 static int insert_node_with_id(GV_GraphDB *g, uint64_t id, const char *label)
 {
     if (!label) return -1;
-    NodeEntry *entry = node_pool_alloc(g);
+    NodeEntry *entry = gdb_node_pool_alloc(g);
     if (!entry) return -1;
     entry->node.node_id = id;
     entry->node.label = gv_dup_cstr(label);
     if (!entry->node.label) {
-        node_pool_free(g, entry);
+        gdb_node_pool_free(g, entry);
         return -1;
     }
     size_t idx = hash_u64(id, g->node_bucket_count);
@@ -484,7 +522,7 @@ static int insert_node_with_id(GV_GraphDB *g, uint64_t id, const char *label)
     g->node_buckets[idx] = entry;
     g->node_count++;
     if (id >= g->next_node_id) g->next_node_id = id + 1;
-    if (label_index_add(g, entry->node.label, id) != 0) {
+    if (gdb_label_index_add(g, entry->node.label, id) != 0) {
         label_index_remove(g, entry->node.label, id);
         g->node_count--;
         /* unlink from bucket */
@@ -495,7 +533,7 @@ static int insert_node_with_id(GV_GraphDB *g, uint64_t id, const char *label)
             if (prev) prev->next = cur->next;
             else g->node_buckets[idx] = cur->next;
         }
-        node_pool_free(g, entry);
+        gdb_node_pool_free(g, entry);
         return -1;
     }
     grow_node_table(g);
@@ -505,11 +543,11 @@ static int insert_node_with_id(GV_GraphDB *g, uint64_t id, const char *label)
 static int insert_edge_with_id(GV_GraphDB *g, uint64_t id, uint64_t source,
                                uint64_t target, const char *label, float weight)
 {
-    NodeEntry *src_node = find_node_entry(g, source);
-    NodeEntry *tgt_node = find_node_entry(g, target);
-    if (!src_node || !tgt_node || !label) return -1;
+    NodeEntry *src_node = gdb_find_node_entry(g, source);
+    NodeEntry *tgt_node = gdb_find_node_entry(g, target);
+    if (!label) return -1;
 
-    EdgeEntry *entry = edge_pool_alloc(g);
+    EdgeEntry *entry = gdb_edge_pool_alloc(g);
     if (!entry) return -1;
     entry->edge.edge_id = id;
     entry->edge.source_id = source;
@@ -517,7 +555,7 @@ static int insert_edge_with_id(GV_GraphDB *g, uint64_t id, uint64_t source,
     entry->edge.label = gv_dup_cstr(label);
     entry->edge.weight = weight;
     if (!entry->edge.label) {
-        edge_pool_free(g, entry);
+        gdb_edge_pool_free(g, entry);
         return -1;
     }
 
@@ -526,20 +564,23 @@ static int insert_edge_with_id(GV_GraphDB *g, uint64_t id, uint64_t source,
     g->edge_buckets[idx] = entry;
     g->edge_count++;
 
-    int out_ok = adj_add(&src_node->node.out_edges, &src_node->node.out_count,
+    int out_ok = !src_node ||
+                 gdb_adj_add(&src_node->node.out_edges, &src_node->node.out_count,
                          &src_node->node.out_cap, id, target) == 0;
     int in_ok = out_ok &&
-                adj_add(&tgt_node->node.in_edges, &tgt_node->node.in_count,
-                        &tgt_node->node.in_cap, id, source) == 0;
+                (!tgt_node ||
+                 gdb_adj_add(&tgt_node->node.in_edges, &tgt_node->node.in_count,
+                         &tgt_node->node.in_cap, id, source) == 0);
     if (!in_ok) {
         /* Undo the out-edge if it was added (the old code decremented the
          * target's in_count even though the failed in-edge add never
          * incremented it, corrupting a legitimate in-edge and leaving a
          * dangling out-edge ref to the about-to-be-freed entry). */
-        if (out_ok) adj_remove(src_node->node.out_edges, &src_node->node.out_count, id);
+        if (out_ok && src_node)
+            adj_remove(src_node->node.out_edges, &src_node->node.out_count, id);
         g->edge_buckets[idx] = entry->next;
         g->edge_count--;
-        edge_pool_free(g, entry);
+        gdb_edge_pool_free(g, entry);
         return -1;
     }
     if (id >= g->next_edge_id) g->next_edge_id = id + 1;
@@ -547,62 +588,96 @@ static int insert_edge_with_id(GV_GraphDB *g, uint64_t id, uint64_t source,
     return 0;
 }
 
-/* Replay one WAL record onto the graph. Called during graph_load with the
- * write lock held and wal_replaying set. Truncated/garbage tail records are
- * treated as end-of-log (a crash mid-append loses only that record). */
-void gwal_apply_record(GV_GraphDB *g, uint8_t op,
+/** @brief Decode "str key, u8 type, str repr" into an owned typed value; NULL on truncation. */
+static const uint8_t *gwal_get_typed(const uint8_t *p, const uint8_t *end,
+                                     char **key, GV_PropValue *v)
+{
+    uint8_t type = 0;
+    char *repr = NULL;
+    if ((p = gv_wal_get_str(p, end, key)) == NULL ||
+        (p = gv_wal_get_u8(p, end, &type)) == NULL ||
+        (p = gv_wal_get_str(p, end, &repr)) == NULL) {
+        gv_free(repr);
+        return NULL;
+    }
+    *v = type == GV_PROP_NULL ? gv_prop_null() : gv_prop_parse(repr, (GV_PropType)type);
+    gv_free(repr);
+    return p;
+}
+
+/** @brief Replay one WAL record onto the graph (write lock held); unknown ops are ignored. */
+void gdb_gwal_apply_record(GV_GraphDB *g, uint8_t op,
                               const uint8_t *p, const uint8_t *end)
 {
     char *s1 = NULL, *s2 = NULL;
     uint64_t id, a, b;
     float w;
+    GV_PropValue v;
 
     switch (op) {
     case GV_GWAL_OP_ADD_NODE:
-        if ((p = gwal_get_u64(p, end, &id)) != NULL &&
-            (p = gwal_get_str(p, end, &s1)) != NULL)
-            insert_node_with_id(g, id, s1);
+        if ((p = gv_wal_get_u64(p, end, &id)) != NULL &&
+            (p = gv_wal_get_str(p, end, &s1)) != NULL &&
+            !gdb_find_node_entry(g, id))
+            gdb_node_insert_locked(g, id, s1);
         break;
     case GV_GWAL_OP_REMOVE_NODE:
-        if ((p = gwal_get_u64(p, end, &id)) != NULL)
-            graph_remove_node_internal(g, id);   /* lock already held by replay */
+        if ((p = gv_wal_get_u64(p, end, &id)) != NULL)
+            gdb_node_remove_locked(g, id);
         break;
     case GV_GWAL_OP_ADD_EDGE:
-        if ((p = gwal_get_u64(p, end, &id)) != NULL &&
-            (p = gwal_get_u64(p, end, &a)) != NULL &&
-            (p = gwal_get_u64(p, end, &b)) != NULL &&
-            (p = gwal_get_str(p, end, &s1)) != NULL &&
-            (p = gwal_get_f32(p, end, &w)) != NULL)
-            insert_edge_with_id(g, id, a, b, s1, w);
+        if ((p = gv_wal_get_u64(p, end, &id)) != NULL &&
+            (p = gv_wal_get_u64(p, end, &a)) != NULL &&
+            (p = gv_wal_get_u64(p, end, &b)) != NULL &&
+            (p = gv_wal_get_str(p, end, &s1)) != NULL &&
+            (p = gv_wal_get_f32(p, end, &w)) != NULL &&
+            !gdb_find_edge_entry(g, id))
+            gdb_edge_insert_locked(g, id, a, b, s1, w);
         break;
     case GV_GWAL_OP_REMOVE_EDGE:
-        if ((p = gwal_get_u64(p, end, &id)) != NULL)
-            remove_edge_internal(g, id);
+        if ((p = gv_wal_get_u64(p, end, &id)) != NULL)
+            gdb_edge_remove_locked(g, id);
         break;
     case GV_GWAL_OP_SET_NODE_PROP:
-        if ((p = gwal_get_u64(p, end, &id)) != NULL &&
-            (p = gwal_get_str(p, end, &s1)) != NULL &&
-            (p = gwal_get_str(p, end, &s2)) != NULL) {
-            NodeEntry *ne = find_node_entry(g, id);
-            if (ne) set_prop(&ne->node.properties, &ne->node.prop_count, s1, s2);
+    case GV_GWAL_OP_SET_EDGE_PROP:
+        if ((p = gv_wal_get_u64(p, end, &id)) != NULL &&
+            (p = gv_wal_get_str(p, end, &s1)) != NULL &&
+            (p = gv_wal_get_str(p, end, &s2)) != NULL) {
+            v = gv_prop_string(s2);
+            if (op == GV_GWAL_OP_SET_NODE_PROP) gdb_node_prop_set_locked(g, id, s1, v);
+            else gdb_edge_prop_set_locked(g, id, s1, v);
         }
         break;
-    case GV_GWAL_OP_SET_EDGE_PROP:
-        if ((p = gwal_get_u64(p, end, &id)) != NULL &&
-            (p = gwal_get_str(p, end, &s1)) != NULL &&
-            (p = gwal_get_str(p, end, &s2)) != NULL) {
-            EdgeEntry *ee = find_edge_entry(g, id);
-            if (ee) set_prop(&ee->edge.properties, &ee->edge.prop_count, s1, s2);
+    case GV_GWAL_OP_SET_NODE_PROP_TYPED:
+    case GV_GWAL_OP_SET_EDGE_PROP_TYPED:
+        if ((p = gv_wal_get_u64(p, end, &id)) != NULL &&
+            (p = gwal_get_typed(p, end, &s1, &v)) != NULL) {
+            if (op == GV_GWAL_OP_SET_NODE_PROP_TYPED) gdb_node_prop_set_locked(g, id, s1, v);
+            else gdb_edge_prop_set_locked(g, id, s1, v);
         }
+        break;
+    case GV_GWAL_OP_REMOVE_NODE_PROP:
+    case GV_GWAL_OP_REMOVE_EDGE_PROP:
+        if ((p = gv_wal_get_u64(p, end, &id)) != NULL &&
+            (p = gv_wal_get_str(p, end, &s1)) != NULL) {
+            if (op == GV_GWAL_OP_REMOVE_NODE_PROP) gdb_node_prop_remove_locked(g, id, s1);
+            else gdb_edge_prop_remove_locked(g, id, s1);
+        }
+        break;
+    case GV_GWAL_OP_RETARGET_EDGE:
+        if ((p = gv_wal_get_u64(p, end, &id)) != NULL &&
+            (p = gv_wal_get_u64(p, end, &a)) != NULL &&
+            (p = gv_wal_get_u64(p, end, &b)) != NULL)
+            gdb_edge_retarget_locked(g, id, a, b);
         break;
     default:
-        break;  /* unknown op: ignore (forward compatibility) */
+        break;
     }
     gv_free(s1);
     gv_free(s2);
 }
 
-int adj_add(GV_GraphEdgeRef **arr, size_t *count, size_t *cap,
+int gdb_adj_add(GV_GraphEdgeRef **arr, size_t *count, size_t *cap,
                    uint64_t edge_id, uint64_t neighbor_id)
 {
     if (*count >= *cap) {
@@ -616,6 +691,18 @@ int adj_add(GV_GraphEdgeRef **arr, size_t *count, size_t *cap,
     (*arr)[*count].edge_id = edge_id;
     (*arr)[*count].neighbor_id = neighbor_id;
     (*count)++;
+    return 0;
+}
+
+/** @brief Ensure room for one more adjacency entry. @return 0 on success, -1 on OOM. */
+static int adj_reserve(GV_GraphEdgeRef **arr, size_t count, size_t *cap)
+{
+    if (count < *cap) return 0;
+    size_t new_cap = (*cap == 0) ? INITIAL_ADJ_CAP : (*cap * 2);
+    GV_GraphEdgeRef *tmp = (GV_GraphEdgeRef *)gv_realloc(*arr, new_cap * sizeof(GV_GraphEdgeRef));
+    if (!tmp) return -1;
+    *arr = tmp;
+    *cap = new_cap;
     return 0;
 }
 
@@ -664,12 +751,12 @@ static int remove_edge_internal(GV_GraphDB *g, uint64_t edge_id)
     }
     if (!e) return -1;
 
-    NodeEntry *src = find_node_entry(g, e->edge.source_id);
+    NodeEntry *src = gdb_find_node_entry(g, e->edge.source_id);
     if (src) {
         adj_remove(src->node.out_edges, &src->node.out_count, edge_id);
     }
 
-    NodeEntry *tgt = find_node_entry(g, e->edge.target_id);
+    NodeEntry *tgt = gdb_find_node_entry(g, e->edge.target_id);
     if (tgt) {
         adj_remove(tgt->node.in_edges, &tgt->node.in_count, edge_id);
     }
@@ -680,13 +767,107 @@ static int remove_edge_internal(GV_GraphDB *g, uint64_t edge_id)
         g->edge_buckets[idx] = e->next;
     }
 
-    edge_pool_free(g, e);
+    gdb_edge_pool_free(g, e);
     g->edge_count--;
     return 0;
 }
 
 
-int visited_init(VisitedSet *vs, size_t capacity)
+int gdb_node_insert_locked(GV_GraphDB *g, uint64_t id, const char *label)
+{
+    if (id == 0 || gdb_find_node_entry(g, id)) return -1;
+    if (insert_node_with_id(g, id, label) != 0) return -1;
+    g->mutation_count++;
+    gdb_journal_break_locked(g);
+    return 0;
+}
+
+int gdb_node_remove_locked(GV_GraphDB *g, uint64_t id)
+{
+    if (graph_remove_node_internal(g, id) != 0) return -1;
+    g->mutation_count++;
+    gdb_journal_break_locked(g);
+    return 0;
+}
+
+int gdb_edge_insert_locked(GV_GraphDB *g, uint64_t id, uint64_t src, uint64_t dst,
+                           const char *label, float weight)
+{
+    if (id == 0 || gdb_find_edge_entry(g, id)) return -1;
+    if (insert_edge_with_id(g, id, src, dst, label, weight) != 0) return -1;
+    g->mutation_count++;
+    journal_edge_locked(g, src, dst, 0);
+    return 0;
+}
+
+int gdb_edge_remove_locked(GV_GraphDB *g, uint64_t id)
+{
+    EdgeEntry *e = gdb_find_edge_entry(g, id);
+    if (!e) return -1;
+    uint64_t src = e->edge.source_id, dst = e->edge.target_id;
+    if (remove_edge_internal(g, id) != 0) return -1;
+    g->mutation_count++;
+    journal_edge_locked(g, src, dst, 1);
+    return 0;
+}
+
+int gdb_edge_retarget_locked(GV_GraphDB *g, uint64_t id, uint64_t src, uint64_t dst)
+{
+    EdgeEntry *e = gdb_find_edge_entry(g, id);
+    if (!e) return -1;
+    NodeEntry *ns = gdb_find_node_entry(g, src);
+    NodeEntry *nt = gdb_find_node_entry(g, dst);
+    if ((ns && adj_reserve(&ns->node.out_edges, ns->node.out_count, &ns->node.out_cap) != 0) ||
+        (nt && adj_reserve(&nt->node.in_edges, nt->node.in_count, &nt->node.in_cap) != 0))
+        return -1;
+    NodeEntry *os = gdb_find_node_entry(g, e->edge.source_id);
+    NodeEntry *ot = gdb_find_node_entry(g, e->edge.target_id);
+    if (os) adj_remove(os->node.out_edges, &os->node.out_count, id);
+    if (ot) adj_remove(ot->node.in_edges, &ot->node.in_count, id);
+    e->edge.source_id = src;
+    e->edge.target_id = dst;
+    if (ns) gdb_adj_add(&ns->node.out_edges, &ns->node.out_count, &ns->node.out_cap, id, dst);
+    if (nt) gdb_adj_add(&nt->node.in_edges, &nt->node.in_count, &nt->node.in_cap, id, src);
+    g->mutation_count++;
+    gdb_journal_break_locked(g);
+    return 0;
+}
+
+int gdb_node_prop_set_locked(GV_GraphDB *g, uint64_t id, const char *key, GV_PropValue v)
+{
+    NodeEntry *e = key ? gdb_find_node_entry(g, id) : NULL;
+    if (!e || (v.type == GV_PROP_STRING && !v.as.s)) { gv_prop_free(&v); return -1; }
+    int rc = set_prop_typed(&e->node.properties, &e->node.prop_count, key, v);
+    if (rc == 0) g->mutation_count++;
+    return rc;
+}
+
+int gdb_edge_prop_set_locked(GV_GraphDB *g, uint64_t id, const char *key, GV_PropValue v)
+{
+    EdgeEntry *e = key ? gdb_find_edge_entry(g, id) : NULL;
+    if (!e || (v.type == GV_PROP_STRING && !v.as.s)) { gv_prop_free(&v); return -1; }
+    int rc = set_prop_typed(&e->edge.properties, &e->edge.prop_count, key, v);
+    if (rc == 0) g->mutation_count++;
+    return rc;
+}
+
+int gdb_node_prop_remove_locked(GV_GraphDB *g, uint64_t id, const char *key)
+{
+    NodeEntry *e = key ? gdb_find_node_entry(g, id) : NULL;
+    if (!e || remove_prop(&e->node.properties, &e->node.prop_count, key) != 0) return -1;
+    g->mutation_count++;
+    return 0;
+}
+
+int gdb_edge_prop_remove_locked(GV_GraphDB *g, uint64_t id, const char *key)
+{
+    EdgeEntry *e = key ? gdb_find_edge_entry(g, id) : NULL;
+    if (!e || remove_prop(&e->edge.properties, &e->edge.prop_count, key) != 0) return -1;
+    g->mutation_count++;
+    return 0;
+}
+
+int gdb_visited_init(VisitedSet *vs, size_t capacity)
 {
     if (capacity < 16) capacity = 16;
     vs->slots = (uint64_t *)gv_alloc(capacity * sizeof(uint64_t));
@@ -701,7 +882,7 @@ int visited_init(VisitedSet *vs, size_t capacity)
     return 0;
 }
 
-void visited_free(VisitedSet *vs)
+void gdb_visited_free(VisitedSet *vs)
 {
     gv_free(vs->slots);
     gv_free(vs->occupied);
@@ -709,7 +890,7 @@ void visited_free(VisitedSet *vs)
     vs->occupied = NULL;
 }
 
-int visited_contains(const VisitedSet *vs, uint64_t id)
+int gdb_visited_contains(const VisitedSet *vs, uint64_t id)
 {
     size_t idx = (size_t)(id * 2654435761ULL) % vs->capacity;
     for (size_t i = 0; i < vs->capacity; i++) {
@@ -720,7 +901,7 @@ int visited_contains(const VisitedSet *vs, uint64_t id)
     return 0;
 }
 
-int visited_insert(VisitedSet *vs, uint64_t id)
+int gdb_visited_insert(VisitedSet *vs, uint64_t id)
 {
     /* Rehash if load factor > 0.7 */
     if (vs->count * 10 > vs->capacity * 7) {
@@ -768,7 +949,7 @@ int visited_insert(VisitedSet *vs, uint64_t id)
 }
 
 
-size_t idmap_lookup(const uint64_t *keys, const int *occ,
+size_t gdb_idmap_lookup(const uint64_t *keys, const int *occ,
                            const size_t *idx_arr, size_t cap, uint64_t key)
 {
     size_t h = (size_t)(key * 2654435761ULL) % cap;
@@ -780,7 +961,7 @@ size_t idmap_lookup(const uint64_t *keys, const int *occ,
     return (size_t)-1;
 }
 
-uint64_t *collect_all_node_ids(const GV_GraphDB *g, size_t *out_count)
+uint64_t *gdb_collect_all_node_ids(const GV_GraphDB *g, size_t *out_count)
 {
     if (g->node_count == 0) {
         *out_count = 0;
@@ -869,7 +1050,7 @@ const GV_GraphNode *graph_read_txn_get_node(GV_GraphReadTxn *txn,
                                             uint64_t node_id)
 {
     if (!txn || !txn->g) return NULL;
-    NodeEntry *e = find_node_entry(txn->g, node_id);
+    NodeEntry *e = gdb_find_node_entry(txn->g, node_id);
     return e ? &e->node : NULL;
 }
 
@@ -877,9 +1058,9 @@ const char *graph_read_txn_get_node_prop(GV_GraphReadTxn *txn,
                                          uint64_t node_id, const char *key)
 {
     if (!txn || !txn->g || !key) return NULL;
-    NodeEntry *e = find_node_entry(txn->g, node_id);
+    NodeEntry *e = gdb_find_node_entry(txn->g, node_id);
     if (!e) return NULL;
-    GV_GraphProp *p = find_prop(e->node.properties, key);
+    GV_GraphProp *p = gdb_prop_find(e->node.properties, key);
     return prop_borrow_string(p);
 }
 
@@ -887,7 +1068,7 @@ const GV_GraphEdge *graph_read_txn_get_edge(GV_GraphReadTxn *txn,
                                             uint64_t edge_id)
 {
     if (!txn || !txn->g) return NULL;
-    EdgeEntry *e = find_edge_entry(txn->g, edge_id);
+    EdgeEntry *e = gdb_find_edge_entry(txn->g, edge_id);
     return e ? &e->edge : NULL;
 }
 
@@ -926,9 +1107,9 @@ static int gtxn_has_staged_node(const GV_GraphWriteTxn *t, uint64_t id)
     return 0;
 }
 
-static int gtxn_stage(GV_GraphWriteTxn *t, const GWalBuf *b)
+static int gtxn_stage_frame(GV_GraphWriteTxn *t, const GV_WalBuf *b)
 {
-    if (!t || b->overflow) return -1;
+    if (!t || b->overflow || b->len == 0) return -1;
     size_t need = t->len + 5 + (b->len - 1);
     if (need > t->cap) {
         size_t nc = t->cap ? t->cap : 256;
@@ -946,6 +1127,14 @@ static int gtxn_stage(GV_GraphWriteTxn *t, const GWalBuf *b)
         t->len += b->len - 1;
     }
     return 0;
+}
+
+/** @brief Append one encoded record to the txn's batch and release @p b. */
+static int gtxn_stage(GV_GraphWriteTxn *t, GV_WalBuf *b)
+{
+    int rc = gtxn_stage_frame(t, b);
+    gv_wal_free(b);
+    return rc;
 }
 
 GV_GraphWriteTxn *graph_write_txn_begin(GV_GraphDB *g)
@@ -975,11 +1164,8 @@ uint64_t graph_write_txn_add_node(GV_GraphWriteTxn *t, const char *label)
     char *lbl = gv_dup_cstr(label);
     if (!lbl) return 0;
     uint64_t id = g->next_node_id++;
-    GWalBuf b;
-    gwal_init(&b);
-    gwal_put_u8(&b, GV_GWAL_OP_ADD_NODE);
-    gwal_put_u64(&b, id);
-    gwal_put_str(&b, lbl);
+    GV_WalBuf b;
+    gdb_wal_enc_add_node(&b, id, lbl);
     int rc = gtxn_stage(t, &b);
     if (rc == 0) {
         if (t->n_staged >= t->cap_staged) {
@@ -1001,12 +1187,10 @@ int graph_write_txn_remove_node(GV_GraphWriteTxn *t, uint64_t node_id)
     if (!t || !t->g || t->finished) return -1;
     /* Validate against committed state or nodes staged earlier in this txn;
      * staged removes of missing nodes are no-ops at apply time. */
-    if (!find_node_entry(t->g, node_id) && !gtxn_has_staged_node(t, node_id))
+    if (!gdb_find_node_entry(t->g, node_id) && !gtxn_has_staged_node(t, node_id))
         return -1;
-    GWalBuf b;
-    gwal_init(&b);
-    gwal_put_u8(&b, GV_GWAL_OP_REMOVE_NODE);
-    gwal_put_u64(&b, node_id);
+    GV_WalBuf b;
+    gdb_wal_enc_id(&b, GV_GWAL_OP_REMOVE_NODE, node_id);
     return gtxn_stage(t, &b);
 }
 
@@ -1017,20 +1201,14 @@ uint64_t graph_write_txn_add_edge(GV_GraphWriteTxn *t, uint64_t source,
     if (!t || !t->g || t->finished || !label) return 0;
     GV_GraphDB *g = t->g;
     /* Endpoints may be nodes staged earlier in this transaction. */
-    if ((!find_node_entry(g, source) && !gtxn_has_staged_node(t, source)) ||
-        (!find_node_entry(g, target) && !gtxn_has_staged_node(t, target)))
+    if ((!gdb_find_node_entry(g, source) && !gtxn_has_staged_node(t, source)) ||
+        (!gdb_find_node_entry(g, target) && !gtxn_has_staged_node(t, target)))
         return 0;
     char *lbl = gv_dup_cstr(label);
     if (!lbl) return 0;
     uint64_t id = g->next_edge_id++;
-    GWalBuf b;
-    gwal_init(&b);
-    gwal_put_u8(&b, GV_GWAL_OP_ADD_EDGE);
-    gwal_put_u64(&b, id);
-    gwal_put_u64(&b, source);
-    gwal_put_u64(&b, target);
-    gwal_put_str(&b, lbl);
-    gwal_put_f32(&b, weight);
+    GV_WalBuf b;
+    gdb_wal_enc_add_edge(&b, id, source, target, lbl, weight);
     int rc = gtxn_stage(t, &b);
     gv_free(lbl);
     return rc == 0 ? id : 0;
@@ -1041,10 +1219,8 @@ int graph_write_txn_remove_edge(GV_GraphWriteTxn *t, uint64_t edge_id)
     if (!t || !t->g || t->finished) return -1;
     /* No existence check: the edge may have been staged earlier in this
      * transaction; removing a missing edge applies as a no-op anyway. */
-    GWalBuf b;
-    gwal_init(&b);
-    gwal_put_u8(&b, GV_GWAL_OP_REMOVE_EDGE);
-    gwal_put_u64(&b, edge_id);
+    GV_WalBuf b;
+    gdb_wal_enc_id(&b, GV_GWAL_OP_REMOVE_EDGE, edge_id);
     return gtxn_stage(t, &b);
 }
 
@@ -1052,14 +1228,10 @@ int graph_write_txn_set_node_prop(GV_GraphWriteTxn *t, uint64_t node_id,
                                   const char *key, const char *value)
 {
     if (!t || !t->g || t->finished || !key || !value) return -1;
-    if (!find_node_entry(t->g, node_id) && !gtxn_has_staged_node(t, node_id))
+    if (!gdb_find_node_entry(t->g, node_id) && !gtxn_has_staged_node(t, node_id))
         return -1;
-    GWalBuf b;
-    gwal_init(&b);
-    gwal_put_u8(&b, GV_GWAL_OP_SET_NODE_PROP);
-    gwal_put_u64(&b, node_id);
-    gwal_put_str(&b, key);
-    gwal_put_str(&b, value);
+    GV_WalBuf b;
+    gdb_wal_enc_set_prop(&b, GV_GWAL_OP_SET_NODE_PROP, node_id, key, value);
     return gtxn_stage(t, &b);
 }
 
@@ -1067,13 +1239,9 @@ int graph_write_txn_set_edge_prop(GV_GraphWriteTxn *t, uint64_t edge_id,
                                   const char *key, const char *value)
 {
     if (!t || !t->g || t->finished || !key || !value) return -1;
-    if (!find_edge_entry(t->g, edge_id)) return -1;
-    GWalBuf b;
-    gwal_init(&b);
-    gwal_put_u8(&b, GV_GWAL_OP_SET_EDGE_PROP);
-    gwal_put_u64(&b, edge_id);
-    gwal_put_str(&b, key);
-    gwal_put_str(&b, value);
+    if (!gdb_find_edge_entry(t->g, edge_id)) return -1;
+    GV_WalBuf b;
+    gdb_wal_enc_set_prop(&b, GV_GWAL_OP_SET_EDGE_PROP, edge_id, key, value);
     return gtxn_stage(t, &b);
 }
 
@@ -1084,9 +1252,8 @@ int graph_write_txn_commit(GV_GraphWriteTxn *t)
 
     /* 1. Write-ahead: one batched append + a single fsync for the whole
      *    transaction (group commit). */
-    if (g->wal_file && t->len > 0) {
-        if (fwrite(t->buf, 1, t->len, g->wal_file) != t->len ||
-            fflush(g->wal_file) != 0 || fsync(fileno(g->wal_file)) != 0) {
+    if (gwal_active(g) && t->len > 0) {
+        if (gv_wal_write_durable(g->wal_file, t->buf, t->len, NULL, 0) != 0) {
             t->finished = 1;
             gtxn_finish(t);
             return -1;
@@ -1098,13 +1265,13 @@ int graph_write_txn_commit(GV_GraphWriteTxn *t)
     g->wal_replaying = 1;
     size_t off = 0;
     while (off < t->len) {
-        size_t used = gwal_parse_record(g, t->buf + off, t->len - off);
+        size_t used = gdb_gwal_parse_record(g, t->buf + off, t->len - off);
         if (used == 0) break;   /* cannot happen with well-formed staging */
         off += used;
     }
     g->wal_replaying = 0;
     g->mutation_count++;
-    journal_break_locked(g);   /* batched replay: journal can't track it */
+    gdb_journal_break_locked(g);
 
     t->finished = 1;
     gtxn_finish(t);
@@ -1160,14 +1327,14 @@ void graph_read_unlock(const GV_GraphDB *g)
 const GV_GraphNode *graph_get_node_unlocked(const GV_GraphDB *g, uint64_t node_id)
 {
     if (!g) return NULL;
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     return e ? &e->node : NULL;
 }
 
 const GV_GraphEdge *graph_get_edge_unlocked(const GV_GraphDB *g, uint64_t edge_id)
 {
     if (!g) return NULL;
-    EdgeEntry *e = find_edge_entry(g, edge_id);
+    EdgeEntry *e = gdb_find_edge_entry(g, edge_id);
     return e ? &e->edge : NULL;
 }
 
@@ -1177,6 +1344,14 @@ void graph_config_init(GV_GraphDBConfig *config)
     config->node_bucket_count = DEFAULT_NODE_BUCKETS;
     config->edge_bucket_count = DEFAULT_EDGE_BUCKETS;
     config->enforce_referential_integrity = 1;
+}
+
+static pthread_mutex_t g_graph_uid_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_graph_uid_next = 0;
+
+uint64_t gdb_graph_uid(const GV_GraphDB *g)
+{
+    return g ? g->uid : 0;
 }
 
 GV_GraphDB *graph_create(const GV_GraphDBConfig *config)
@@ -1198,6 +1373,9 @@ GV_GraphDB *graph_create(const GV_GraphDBConfig *config)
     g->enforce_referential_integrity = cfg.enforce_referential_integrity;
     g->next_node_id = 1;
     g->next_edge_id = 1;
+    pthread_mutex_lock(&g_graph_uid_mu);
+    g->uid = ++g_graph_uid_next;
+    pthread_mutex_unlock(&g_graph_uid_mu);
 
     g->node_buckets = (NodeEntry **)gv_calloc(g->node_bucket_count,
                                             sizeof(NodeEntry *));
@@ -1229,10 +1407,16 @@ void graph_destroy(GV_GraphDB *g)
 {
     if (!g) return;
 
+    gv_csr_cache_forget(g->uid);
+
     for (struct NodeSlab *ns = g->node_slabs; ns; ) {
         struct NodeSlab *next = ns->next;
         for (size_t i = 0; i < ns->used; i++)
-            if (ns->slots[i].in_use) free_node_internals(&ns->slots[i].node);
+            if (ns->slots[i].in_use) {
+                NodeEntry *ne = &ns->slots[i];
+                if (ne->ext && g->on_node_free) g->on_node_free(g->hook_ctx, &ne->node, ne->ext);
+                free_node_internals(&ne->node);
+            }
         gv_free(ns);
         ns = next;
     }
@@ -1241,7 +1425,11 @@ void graph_destroy(GV_GraphDB *g)
     for (struct EdgeSlab *es = g->edge_slabs; es; ) {
         struct EdgeSlab *next = es->next;
         for (size_t i = 0; i < es->used; i++)
-            if (es->slots[i].in_use) free_edge_internals(&es->slots[i].edge);
+            if (es->slots[i].in_use) {
+                EdgeEntry *ee = &es->slots[i];
+                if (ee->ext && g->on_edge_free) g->on_edge_free(g->hook_ctx, &ee->edge, ee->ext);
+                free_edge_internals(&ee->edge);
+            }
         gv_free(es);
         es = next;
     }
@@ -1262,62 +1450,36 @@ void graph_destroy(GV_GraphDB *g)
     }
     gv_free(g->label_buckets);
 
-    graph_wal_close(g);
+    gdb_graph_wal_close(g);
 
     pthread_rwlock_destroy(&g->rwlock);
     gv_free(g);
+}
+
+/** @brief Write-ahead then insert node @p id (write lock held). Returns @p id, or 0 on failure. */
+static uint64_t add_node_logged(GV_GraphDB *g, uint64_t id, const char *label)
+{
+    if (gwal_active(g)) {
+        GV_WalBuf b;
+        gdb_wal_enc_add_node(&b, id, label);
+        if (gwal_commit(g, &b) != 0) return 0;
+    }
+    if (gdb_node_insert_locked(g, id, label) != 0) {
+        if (id >= g->next_node_id) g->next_node_id = id + 1;
+        (void)gwal_log_id(g, GV_GWAL_OP_REMOVE_NODE, id);
+        return 0;
+    }
+    return id;
 }
 
 uint64_t graph_add_node(GV_GraphDB *g, const char *label)
 {
     if (!g || !label) return 0;
 
-    char *lbl = gv_dup_cstr(label);
-    if (!lbl) return 0;
-
     pthread_rwlock_wrlock(&g->rwlock);
-
-    /* Pool state is shared between writers: allocate under the write lock. */
-    NodeEntry *entry = node_pool_alloc(g);
-    if (!entry) {
-        pthread_rwlock_unlock(&g->rwlock);
-        gv_free(lbl);
-        return 0;
-    }
-
-    uint64_t id = g->next_node_id++;
-    entry->node.node_id = id;
-    entry->node.label = lbl;
-    entry->node.properties = NULL;
-    entry->node.prop_count = 0;
-    entry->node.out_edges = NULL;
-    entry->node.out_count = 0;
-    entry->node.out_cap = 0;
-    entry->node.in_edges = NULL;
-    entry->node.in_count = 0;
-    entry->node.in_cap = 0;
-
-    size_t idx = hash_u64(id, g->node_bucket_count);
-    entry->next = g->node_buckets[idx];
-    g->node_buckets[idx] = entry;
-    g->node_count++;
-
-    int rc = label_index_add(g, lbl, id);
-    grow_node_table(g);
-
-    if (rc == 0) {
-        GWalBuf b;
-        gwal_init(&b);
-        gwal_put_u8(&b, GV_GWAL_OP_ADD_NODE);
-        gwal_put_u64(&b, id);
-        gwal_put_str(&b, lbl);
-        gwal_append(g, &b);
-    g->mutation_count++;
-    journal_break_locked(g);   /* structural: dense indices shift */
-    }
-
+    uint64_t id = add_node_logged(g, g->next_node_id, label);
     pthread_rwlock_unlock(&g->rwlock);
-    return rc == 0 ? id : 0;
+    return id;
 }
 
 uint64_t graph_add_node_with_id(GV_GraphDB *g, uint64_t node_id, const char *label)
@@ -1325,31 +1487,15 @@ uint64_t graph_add_node_with_id(GV_GraphDB *g, uint64_t node_id, const char *lab
     if (!g || !label || node_id == 0) return 0;
 
     pthread_rwlock_wrlock(&g->rwlock);
-    if (find_node_entry(g, node_id)) {          /* id already taken */
-        pthread_rwlock_unlock(&g->rwlock);
-        return 0;
-    }
-    if (insert_node_with_id(g, node_id, label) != 0) {
-        pthread_rwlock_unlock(&g->rwlock);
-        return 0;
-    }
-
-    GWalBuf b;
-    gwal_init(&b);
-    gwal_put_u8(&b, GV_GWAL_OP_ADD_NODE);
-    gwal_put_u64(&b, node_id);
-    gwal_put_str(&b, label);
-    gwal_append(g, &b);
-    g->mutation_count++;
-    journal_break_locked(g);
-
+    uint64_t id = gdb_find_node_entry(g, node_id) ? 0
+                                              : add_node_logged(g, node_id, label);
     pthread_rwlock_unlock(&g->rwlock);
-    return node_id;
+    return id;
 }
 
 static int graph_remove_node_internal(GV_GraphDB *g, uint64_t node_id)
 {
-    NodeEntry *ne = find_node_entry(g, node_id);
+    NodeEntry *ne = gdb_find_node_entry(g, node_id);
     if (!ne) {
         return -1;
     }
@@ -1379,15 +1525,8 @@ static int graph_remove_node_internal(GV_GraphDB *g, uint64_t node_id)
         } else {
             g->node_buckets[idx] = cur->next;
         }
-        node_pool_free(g, cur);
+        gdb_node_pool_free(g, cur);
         g->node_count--;
-
-        GWalBuf b;
-        gwal_init(&b);
-        gwal_put_u8(&b, GV_GWAL_OP_REMOVE_NODE);
-        gwal_put_u64(&b, node_id);
-        gwal_append(g, &b);
-    g->mutation_count++;
     }
 
     return 0;
@@ -1398,11 +1537,10 @@ int graph_remove_node(GV_GraphDB *g, uint64_t node_id)
     if (!g) return -1;
 
     pthread_rwlock_wrlock(&g->rwlock);
-    int rc = graph_remove_node_internal(g, node_id);
-    if (rc == 0) {
-        g->mutation_count++;
-        journal_break_locked(g);   /* structural: dense indices shift */
-    }
+    int rc = -1;
+    if (gdb_find_node_entry(g, node_id) &&
+        gwal_log_id(g, GV_GWAL_OP_REMOVE_NODE, node_id) == 0)
+        rc = gdb_node_remove_locked(g, node_id);
     pthread_rwlock_unlock(&g->rwlock);
     return rc;
 }
@@ -1412,36 +1550,51 @@ const GV_GraphNode *graph_get_node(const GV_GraphDB *g, uint64_t node_id)
     if (!g) return NULL;
 
     graph_read_lock(g);
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     const GV_GraphNode *result = e ? &e->node : NULL;
     graph_read_unlock(g);
     return result;
+}
+
+/** @brief Log (when attached) then apply a property set/remove on a node or edge; takes ownership of @p v. */
+static int prop_mutate(GV_GraphDB *g, int is_edge, uint64_t id, const char *key,
+                       GV_PropValue *v)
+{
+    pthread_rwlock_wrlock(&g->rwlock);
+    int exists = is_edge ? gdb_find_edge_entry(g, id) != NULL
+                         : gdb_find_node_entry(g, id) != NULL;
+    int rc = exists ? 0 : -1;
+    if (rc == 0 && gwal_active(g)) {
+        GV_WalBuf b;
+        if (!v)
+            gdb_wal_enc_remove_prop(&b, is_edge ? GV_GWAL_OP_REMOVE_EDGE_PROP
+                                                : GV_GWAL_OP_REMOVE_NODE_PROP, id, key);
+        else if (v->type == GV_PROP_STRING)
+            gdb_wal_enc_set_prop(&b, is_edge ? GV_GWAL_OP_SET_EDGE_PROP
+                                             : GV_GWAL_OP_SET_NODE_PROP, id, key, v->as.s);
+        else
+            gdb_wal_enc_set_prop_typed(&b, is_edge ? GV_GWAL_OP_SET_EDGE_PROP_TYPED
+                                                   : GV_GWAL_OP_SET_NODE_PROP_TYPED, id, key, *v);
+        rc = gwal_commit(g, &b);
+    }
+    if (rc == 0) {
+        if (!v) rc = is_edge ? gdb_edge_prop_remove_locked(g, id, key)
+                             : gdb_node_prop_remove_locked(g, id, key);
+        else    rc = is_edge ? gdb_edge_prop_set_locked(g, id, key, *v)
+                             : gdb_node_prop_set_locked(g, id, key, *v);
+    } else if (v) {
+        gv_prop_free(v);
+    }
+    pthread_rwlock_unlock(&g->rwlock);
+    return rc;
 }
 
 int graph_set_node_prop(GV_GraphDB *g, uint64_t node_id,
                            const char *key, const char *value)
 {
     if (!g || !key || !value) return -1;
-
-    pthread_rwlock_wrlock(&g->rwlock);
-    NodeEntry *e = find_node_entry(g, node_id);
-    if (!e) {
-        pthread_rwlock_unlock(&g->rwlock);
-        return -1;
-    }
-    int rc = set_prop(&e->node.properties, &e->node.prop_count, key, value);
-    if (rc == 0) {
-        GWalBuf b;
-        gwal_init(&b);
-        gwal_put_u8(&b, GV_GWAL_OP_SET_NODE_PROP);
-        gwal_put_u64(&b, node_id);
-        gwal_put_str(&b, key);
-        gwal_put_str(&b, value);
-        gwal_append(g, &b);
-    g->mutation_count++;
-    }
-    pthread_rwlock_unlock(&g->rwlock);
-    return rc;
+    GV_PropValue v = gv_prop_string(value);
+    return prop_mutate(g, 0, node_id, key, &v);
 }
 
 const char *graph_get_node_prop(const GV_GraphDB *g, uint64_t node_id,
@@ -1450,10 +1603,10 @@ const char *graph_get_node_prop(const GV_GraphDB *g, uint64_t node_id,
     if (!g || !key) return NULL;
 
     graph_read_lock(g);
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     const char *result = NULL;
     if (e) {
-        GV_GraphProp *p = find_prop(e->node.properties, key);
+        GV_GraphProp *p = gdb_prop_find(e->node.properties, key);
         if (p) result = prop_borrow_string(p);
     }
     graph_read_unlock(g);
@@ -1487,87 +1640,27 @@ uint64_t graph_add_edge(GV_GraphDB *g, uint64_t source, uint64_t target,
 {
     if (!g || !label) return 0;
 
-    char *lbl = gv_dup_cstr(label);
-    if (!lbl) return 0;
-
     pthread_rwlock_wrlock(&g->rwlock);
-
-    /* Pool state is shared between writers: allocate under the write lock. */
-    EdgeEntry *entry = edge_pool_alloc(g);
-    if (!entry) {
+    if (g->enforce_referential_integrity &&
+        (!gdb_find_node_entry(g, source) || !gdb_find_node_entry(g, target))) {
         pthread_rwlock_unlock(&g->rwlock);
-        gv_free(lbl);
         return 0;
     }
 
-    /* Referential integrity check */
-    if (g->enforce_referential_integrity) {
-        NodeEntry *src = find_node_entry(g, source);
-        NodeEntry *tgt = find_node_entry(g, target);
-        if (!src || !tgt) {
+    uint64_t id = g->next_edge_id;
+    if (gwal_active(g)) {
+        GV_WalBuf b;
+        gdb_wal_enc_add_edge(&b, id, source, target, label, weight);
+        if (gwal_commit(g, &b) != 0) {
             pthread_rwlock_unlock(&g->rwlock);
-            gv_free(lbl);
-            edge_pool_free(g, entry);
             return 0;
         }
     }
-
-    uint64_t id = g->next_edge_id++;
-    entry->edge.edge_id = id;
-    entry->edge.source_id = source;
-    entry->edge.target_id = target;
-    entry->edge.label = lbl;
-    entry->edge.weight = weight;
-    entry->edge.properties = NULL;
-    entry->edge.prop_count = 0;
-
-    size_t idx = hash_u64(id, g->edge_bucket_count);
-    entry->next = g->edge_buckets[idx];
-    g->edge_buckets[idx] = entry;
-    g->edge_count++;
-
-    NodeEntry *src_node = find_node_entry(g, source);
-    NodeEntry *tgt_node = find_node_entry(g, target);
-    int adj_ok = 1;
-    if (src_node &&
-        adj_add(&src_node->node.out_edges, &src_node->node.out_count,
-                &src_node->node.out_cap, id, target) != 0) {
-        adj_ok = 0;
+    if (gdb_edge_insert_locked(g, id, source, target, label, weight) != 0) {
+        if (id >= g->next_edge_id) g->next_edge_id = id + 1;
+        (void)gwal_log_id(g, GV_GWAL_OP_REMOVE_EDGE, id);
+        id = 0;
     }
-    if (adj_ok && tgt_node &&
-        adj_add(&tgt_node->node.in_edges, &tgt_node->node.in_count,
-                &tgt_node->node.in_cap, id, source) != 0) {
-        adj_ok = 0;
-        /* Undo the out-edge just appended (adj_add appends at the tail). */
-        if (src_node && src_node->node.out_count > 0) src_node->node.out_count--;
-    }
-    if (!adj_ok) {
-        /* Adjacency insert failed (OOM). Roll back the edge-table entry so we
-         * never leave a phantom edge that exists in the edge table but is
-         * unreachable via traversal (and disagrees with edge_count). `entry` was
-         * prepended as the head of bucket `idx`. */
-        g->edge_buckets[idx] = entry->next;
-        g->edge_count--;
-        edge_pool_free(g, entry);
-        pthread_rwlock_unlock(&g->rwlock);
-        gv_free(lbl);
-        return 0;  /* 0 = invalid edge id (the consumed id is simply skipped) */
-    }
-
-    grow_edge_table(g);
-
-    GWalBuf b;
-    gwal_init(&b);
-    gwal_put_u8(&b, GV_GWAL_OP_ADD_EDGE);
-    gwal_put_u64(&b, id);
-    gwal_put_u64(&b, source);
-    gwal_put_u64(&b, target);
-    gwal_put_str(&b, label);
-    gwal_put_f32(&b, weight);
-    gwal_append(g, &b);
-    g->mutation_count++;
-    journal_edge_locked(g, source, target, 0);
-
     pthread_rwlock_unlock(&g->rwlock);
     return id;
 }
@@ -1577,20 +1670,10 @@ int graph_remove_edge(GV_GraphDB *g, uint64_t edge_id)
     if (!g) return -1;
 
     pthread_rwlock_wrlock(&g->rwlock);
-    /* Capture endpoints before removal for the CSR change journal. */
-    EdgeEntry *je = find_edge_entry(g, edge_id);
-    uint64_t jsrc = je ? je->edge.source_id : 0;
-    uint64_t jdst = je ? je->edge.target_id : 0;
-    int rc = remove_edge_internal(g, edge_id);
-    if (rc == 0) {
-        GWalBuf b;
-        gwal_init(&b);
-        gwal_put_u8(&b, GV_GWAL_OP_REMOVE_EDGE);
-        gwal_put_u64(&b, edge_id);
-        gwal_append(g, &b);
-    g->mutation_count++;
-    journal_edge_locked(g, jsrc, jdst, 1);
-    }
+    int rc = -1;
+    if (gdb_find_edge_entry(g, edge_id) &&
+        gwal_log_id(g, GV_GWAL_OP_REMOVE_EDGE, edge_id) == 0)
+        rc = gdb_edge_remove_locked(g, edge_id);
     pthread_rwlock_unlock(&g->rwlock);
     return rc;
 }
@@ -1600,7 +1683,7 @@ const GV_GraphEdge *graph_get_edge(const GV_GraphDB *g, uint64_t edge_id)
     if (!g) return NULL;
 
     graph_read_lock(g);
-    EdgeEntry *e = find_edge_entry(g, edge_id);
+    EdgeEntry *e = gdb_find_edge_entry(g, edge_id);
     const GV_GraphEdge *result = e ? &e->edge : NULL;
     graph_read_unlock(g);
     return result;
@@ -1610,26 +1693,8 @@ int graph_set_edge_prop(GV_GraphDB *g, uint64_t edge_id,
                            const char *key, const char *value)
 {
     if (!g || !key || !value) return -1;
-
-    pthread_rwlock_wrlock(&g->rwlock);
-    EdgeEntry *e = find_edge_entry(g, edge_id);
-    if (!e) {
-        pthread_rwlock_unlock(&g->rwlock);
-        return -1;
-    }
-    int rc = set_prop(&e->edge.properties, &e->edge.prop_count, key, value);
-    if (rc == 0) {
-        GWalBuf b;
-        gwal_init(&b);
-        gwal_put_u8(&b, GV_GWAL_OP_SET_EDGE_PROP);
-        gwal_put_u64(&b, edge_id);
-        gwal_put_str(&b, key);
-        gwal_put_str(&b, value);
-        gwal_append(g, &b);
-    g->mutation_count++;
-    }
-    pthread_rwlock_unlock(&g->rwlock);
-    return rc;
+    GV_PropValue v = gv_prop_string(value);
+    return prop_mutate(g, 1, edge_id, key, &v);
 }
 
 const char *graph_get_edge_prop(const GV_GraphDB *g, uint64_t edge_id,
@@ -1638,10 +1703,10 @@ const char *graph_get_edge_prop(const GV_GraphDB *g, uint64_t edge_id,
     if (!g || !key) return NULL;
 
     graph_read_lock(g);
-    EdgeEntry *e = find_edge_entry(g, edge_id);
+    EdgeEntry *e = gdb_find_edge_entry(g, edge_id);
     const char *result = NULL;
     if (e) {
-        GV_GraphProp *p = find_prop(e->edge.properties, key);
+        GV_GraphProp *p = gdb_prop_find(e->edge.properties, key);
         if (p) result = prop_borrow_string(p);
     }
     graph_read_unlock(g);
@@ -1699,13 +1764,13 @@ int graph_node_add_label(GV_GraphDB *g, uint64_t node_id, const char *label)
 {
     if (!g || !label) return -1;
     pthread_rwlock_wrlock(&g->rwlock);
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     if (!e) { pthread_rwlock_unlock(&g->rwlock); return -1; }
     int rc = labels_add(&e->node.labels, &e->node.label_count,
                         &e->node.label_cap, label);
     if (rc == 0) {
         sync_legacy_label(&e->node.label, e->node.labels, e->node.label_count);
-        label_index_add(g, label, node_id);
+        gdb_label_index_add(g, label, node_id);
         g->mutation_count++;
     }
     pthread_rwlock_unlock(&g->rwlock);
@@ -1716,7 +1781,7 @@ int graph_node_remove_label(GV_GraphDB *g, uint64_t node_id, const char *label)
 {
     if (!g || !label) return -1;
     pthread_rwlock_wrlock(&g->rwlock);
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     if (!e) { pthread_rwlock_unlock(&g->rwlock); return -1; }
     int rc = labels_remove(e->node.labels, &e->node.label_count, label);
     if (rc == 0) {
@@ -1741,7 +1806,7 @@ int graph_edge_add_label(GV_GraphDB *g, uint64_t edge_id, const char *label)
 {
     if (!g || !label) return -1;
     pthread_rwlock_wrlock(&g->rwlock);
-    EdgeEntry *e = find_edge_entry(g, edge_id);
+    EdgeEntry *e = gdb_find_edge_entry(g, edge_id);
     if (!e) { pthread_rwlock_unlock(&g->rwlock); return -1; }
     int rc = labels_add(&e->edge.labels, &e->edge.label_count,
                         &e->edge.label_cap, label);
@@ -1757,7 +1822,7 @@ int graph_edge_remove_label(GV_GraphDB *g, uint64_t edge_id, const char *label)
 {
     if (!g || !label) return -1;
     pthread_rwlock_wrlock(&g->rwlock);
-    EdgeEntry *e = find_edge_entry(g, edge_id);
+    EdgeEntry *e = gdb_find_edge_entry(g, edge_id);
     if (!e) { pthread_rwlock_unlock(&g->rwlock); return -1; }
     int rc = labels_remove(e->edge.labels, &e->edge.label_count, label);
     if (rc == 0) {
@@ -1774,26 +1839,14 @@ static int node_set_prop_typed(GV_GraphDB *g, uint64_t node_id,
                                const char *key, GV_PropValue v)
 {
     if (!g || !key) { gv_prop_free(&v); return -1; }
-    pthread_rwlock_wrlock(&g->rwlock);
-    NodeEntry *e = find_node_entry(g, node_id);
-    if (!e) { pthread_rwlock_unlock(&g->rwlock); gv_prop_free(&v); return -1; }
-    int rc = set_prop_typed(&e->node.properties, &e->node.prop_count, key, v);
-    if (rc == 0) g->mutation_count++;
-    pthread_rwlock_unlock(&g->rwlock);
-    return rc;
+    return prop_mutate(g, 0, node_id, key, &v);
 }
 
 static int edge_set_prop_typed(GV_GraphDB *g, uint64_t edge_id,
                                const char *key, GV_PropValue v)
 {
     if (!g || !key) { gv_prop_free(&v); return -1; }
-    pthread_rwlock_wrlock(&g->rwlock);
-    EdgeEntry *e = find_edge_entry(g, edge_id);
-    if (!e) { pthread_rwlock_unlock(&g->rwlock); gv_prop_free(&v); return -1; }
-    int rc = set_prop_typed(&e->edge.properties, &e->edge.prop_count, key, v);
-    if (rc == 0) g->mutation_count++;
-    pthread_rwlock_unlock(&g->rwlock);
-    return rc;
+    return prop_mutate(g, 1, edge_id, key, &v);
 }
 
 int graph_set_node_prop_int64(GV_GraphDB *g, uint64_t node_id,
@@ -1826,9 +1879,9 @@ static GV_PropValue node_get_prop(const GV_GraphDB *g, uint64_t node_id,
     GV_PropValue r = gv_prop_null();
     if (!g || !key) return r;
     graph_read_lock(g);
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     if (e) {
-        GV_GraphProp *p = find_prop(e->node.properties, key);
+        GV_GraphProp *p = gdb_prop_find(e->node.properties, key);
         if (p) r = p->value;
     }
     graph_read_unlock(g);
@@ -1841,9 +1894,9 @@ static GV_PropValue edge_get_prop(const GV_GraphDB *g, uint64_t edge_id,
     GV_PropValue r = gv_prop_null();
     if (!g || !key) return r;
     graph_read_lock(g);
-    EdgeEntry *e = find_edge_entry(g, edge_id);
+    EdgeEntry *e = gdb_find_edge_entry(g, edge_id);
     if (e) {
-        GV_GraphProp *p = find_prop(e->edge.properties, key);
+        GV_GraphProp *p = gdb_prop_find(e->edge.properties, key);
         if (p) r = p->value;
     }
     graph_read_unlock(g);
@@ -1901,7 +1954,7 @@ int graph_find_nodes_by_prop(const GV_GraphDB *g, const char *key,
     int count = 0;
     for (size_t b = 0; b < g->node_bucket_count; b++) {
         for (NodeEntry *e = g->node_buckets[b]; e; e = e->next) {
-            GV_GraphProp *p = find_prop(e->node.properties, key);
+            GV_GraphProp *p = gdb_prop_find(e->node.properties, key);
             if (!p || p->value.type != min_val.type) continue;
             if (gv_prop_compare(p->value, min_val) < 0) continue;
             if (gv_prop_compare(p->value, max_val) > 0) continue;
@@ -1920,7 +1973,7 @@ int graph_get_edges_out(const GV_GraphDB *g, uint64_t node_id,
 
     graph_read_lock(g);
 
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     if (!e) {
         graph_read_unlock(g);
         return -1;
@@ -1943,7 +1996,7 @@ int graph_get_edges_in(const GV_GraphDB *g, uint64_t node_id,
 
     graph_read_lock(g);
 
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     if (!e) {
         graph_read_unlock(g);
         return -1;
@@ -1966,7 +2019,7 @@ int graph_get_neighbors(const GV_GraphDB *g, uint64_t node_id,
 
     graph_read_lock(g);
 
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     if (!e) {
         graph_read_unlock(g);
         return -1;
@@ -1974,7 +2027,7 @@ int graph_get_neighbors(const GV_GraphDB *g, uint64_t node_id,
 
     size_t total_refs = e->node.out_count + e->node.in_count;
     VisitedSet seen;
-    if (visited_init(&seen, total_refs > 16 ? total_refs * 2 : 32) != 0) {
+    if (gdb_visited_init(&seen, total_refs > 16 ? total_refs * 2 : 32) != 0) {
         graph_read_unlock(g);
         return -1;
     }
@@ -1982,18 +2035,18 @@ int graph_get_neighbors(const GV_GraphDB *g, uint64_t node_id,
     int count = 0;
     for (size_t i = 0; i < e->node.out_count && (size_t)count < max_count; i++) {
         uint64_t nid = e->node.out_edges[i].neighbor_id;
-        if (visited_insert(&seen, nid) == 1) {
+        if (gdb_visited_insert(&seen, nid) == 1) {
             out_ids[count++] = nid;
         }
     }
     for (size_t i = 0; i < e->node.in_count && (size_t)count < max_count; i++) {
         uint64_t nid = e->node.in_edges[i].neighbor_id;
-        if (visited_insert(&seen, nid) == 1) {
+        if (gdb_visited_insert(&seen, nid) == 1) {
             out_ids[count++] = nid;
         }
     }
 
-    visited_free(&seen);
+    gdb_visited_free(&seen);
     graph_read_unlock(g);
     return count;
 }
@@ -2006,7 +2059,7 @@ int graph_get_out_neighbors_typed(const GV_GraphDB *g, uint64_t node_id,
 
     graph_read_lock(g);
 
-    NodeEntry *e = find_node_entry(g, node_id);
+    NodeEntry *e = gdb_find_node_entry(g, node_id);
     if (!e) {
         graph_read_unlock(g);
         return -1;
@@ -2015,7 +2068,7 @@ int graph_get_out_neighbors_typed(const GV_GraphDB *g, uint64_t node_id,
     int count = 0;
     for (size_t i = 0; i < e->node.out_count && (size_t)count < max_count; i++) {
         if (predicate) {
-            EdgeEntry *ee = find_edge_entry(g, e->node.out_edges[i].edge_id);
+            EdgeEntry *ee = gdb_find_edge_entry(g, e->node.out_edges[i].edge_id);
             const char *lbl = ee ? ee->edge.label : NULL;
             if (!lbl || strcmp(lbl, predicate) != 0) continue;
         }

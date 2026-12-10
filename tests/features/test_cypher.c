@@ -21,6 +21,69 @@ static int q(GV_CypherEngine *cy, const char *s, GV_CypherResult *r) {
     return cypher_execute(cy, s, r);
 }
 
+
+static void test_planner(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char qs[256];
+    for (int i = 0; i < 50; i++) {
+        snprintf(qs, sizeof(qs),
+                 "CREATE (a:Emp {name:'e%d', code:'c%d'})-[:REPORTS]->(m:Mgr {name:'m%d', code:'k%d'})"
+                 "-[:IN]->(d:Dept {name:'d%d'})", i, i, i, i % 5, i % 3);
+        ASSERT(q(cy, qs, &r) == 0, "planner setup CREATE");
+        cypher_free_result(&r);
+    }
+    ASSERT(q(cy, "CREATE INDEX FOR (e:Emp) ON (e.code)", &r) == 0, "planner CREATE INDEX code");
+    cypher_free_result(&r);
+
+    ASSERT(q(cy, "MATCH (a:Emp {code:'c17'}) RETURN a.name", &r) == 0 && r.row_count == 1
+           && strcmp(cell(&r,0,0),"e17")==0, "index-backed equality match");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (m:Mgr)<-[:REPORTS]-(a:Emp {code:'c23'}) RETURN m.name", &r) == 0 && r.row_count == 1
+           && strcmp(cell(&r,0,0),"m23")==0, "plan starts at indexed last node");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp)-[:REPORTS]->(m:Mgr {code:'k2'})-[:IN]->(d:Dept) RETURN a.name, d.name", &r) == 0
+           && r.row_count == 10, "plan starts at indexed middle node, expands both ways");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp {code:'nope'}) RETURN a.name", &r) == 0 && r.row_count == 0, "index miss -> 0 rows");
+    cypher_free_result(&r);
+
+    ASSERT(q(cy, "MATCH (a:Emp {name:'e5'}) SET a.code = 'moved'", &r) == 0, "SET indexed prop");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp {code:'c5'}) RETURN a.name", &r) == 0 && r.row_count == 0, "old value left the index");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp {code:'moved'}) RETURN a.name", &r) == 0 && r.row_count == 1
+           && strcmp(cell(&r,0,0),"e5")==0, "new value found via index");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp {name:'e6'}) REMOVE a.code", &r) == 0, "REMOVE indexed prop");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp {code:'c6'}) RETURN a.name", &r) == 0 && r.row_count == 0, "removed prop left the index");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp {name:'e7'}) DETACH DELETE a", &r) == 0, "DELETE indexed node");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp {code:'c7'}) RETURN a.name", &r) == 0 && r.row_count == 0, "deleted node left the index");
+    cypher_free_result(&r);
+
+    ASSERT(q(cy, "MATCH (a:Emp) RETURN a.name LIMIT 4", &r) == 0 && r.row_count == 4, "LIMIT pushdown row count");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp) WHERE a.name STARTS WITH 'e1' RETURN a.name LIMIT 3", &r) == 0 && r.row_count == 3
+           && strncmp(cell(&r,0,0),"e1",2)==0 && strncmp(cell(&r,2,0),"e1",2)==0, "LIMIT pushdown keeps WHERE");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp) RETURN a.name SKIP 45 LIMIT 10", &r) == 0 && r.row_count == 4,
+           "SKIP+LIMIT past the end (49 Emps after delete)");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp)-[:REPORTS]->(m) RETURN count(*) LIMIT 1", &r) == 0 && r.row_count == 1
+           && strcmp(cell(&r,0,0),"49")==0, "aggregate is not capped by LIMIT");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Emp)-[:REPORTS]->(m)-[:IN]->(d) RETURN DISTINCT d.name LIMIT 5", &r) == 0
+           && r.row_count == 3, "DISTINCT is not capped by LIMIT");
+    cypher_free_result(&r);
+
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
 int main(void) {
     GV_KnowledgeGraph *kg = kg_create(NULL);
     GV_CypherEngine *cy = cypher_create(kg);
@@ -499,6 +562,12 @@ int main(void) {
     ASSERT(q(cy, A "(CASE WHEN true THEN 10 ELSE 0 END) / 4 AS x", &r) == 0
            && strcmp(cell(&r,0,0),"2")==0, "typed CASE integer division");
     cypher_free_result(&r);
+    ASSERT(q(cy, A "CASE size([x IN [1,2,3] WHERE x > 1 | x]) WHEN 2 THEN 'filtered' ELSE 'unfiltered' END AS x", &r) == 0
+           && strcmp(cell(&r,0,0),"filtered")==0, "simple CASE keeps list-comprehension WHERE");
+    cypher_free_result(&r);
+    ASSERT(q(cy, A "CASE (CASE WHEN true THEN 'a' ELSE 'b' END) WHEN 'a' THEN 'nested' ELSE 'lost' END AS x", &r) == 0
+           && strcmp(cell(&r,0,0),"nested")==0, "simple CASE keeps nested CASE subject");
+    cypher_free_result(&r);
     #undef A
     /* Bare boolean in predicate position (truthiness). */
     GV_CypherResult rall;
@@ -565,11 +634,36 @@ int main(void) {
     ASSERT(q(cy, "SHOW INDEXES", &r) == 0 && r.row_count == 1 && row_with(&r,0,"Person(age)") >= 0, "1 index after drop");
     cypher_free_result(&r);
 
+    {
+        char name[32];
+        for (int i = 0; i < 300; i++) {
+            snprintf(name, sizeof(name), "bulk%03d", i);
+            kg_add_entity(kg, name, "Bulk", NULL, 0);
+        }
+        char longa[1200], longb[1200];
+        memset(longa, 'x', sizeof(longa) - 2); longa[sizeof(longa) - 2] = 'a'; longa[sizeof(longa) - 1] = 0;
+        memset(longb, 'x', sizeof(longb) - 2); longb[sizeof(longb) - 2] = 'b'; longb[sizeof(longb) - 1] = 0;
+        kg_add_entity(kg, longa, "Long", NULL, 0);
+        kg_add_entity(kg, longb, "Long", NULL, 0);
+    }
+    ASSERT(q(cy, "MATCH (n:Bulk) RETURN n.name", &r) == 0 && r.row_count == 300, "MATCH returns all 300 nodes");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (n:Bulk) RETURN n.name ORDER BY n.name DESC LIMIT 3", &r) == 0 && r.row_count == 3
+           && strcmp(cell(&r,0,0),"bulk299")==0 && strcmp(cell(&r,2,0),"bulk297")==0, "ORDER BY DESC LIMIT top-k");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (n:Long) RETURN n.name, count(*)", &r) == 0 && r.row_count == 2,
+           "GROUP BY keys longer than 1024 bytes stay distinct");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (n:Long) WITH n.name AS k, count(*) AS c RETURN k, c", &r) == 0 && r.row_count == 2,
+           "WITH grouping keys longer than 1024 bytes stay distinct");
+    cypher_free_result(&r);
+
     /* Syntax error still reported */
     ASSERT(q(cy, "MATCH (n:Person RETURN n.name", &r) == -1 && strlen(cypher_last_error(cy)) > 0, "syntax error");
 
     cypher_destroy(cy);
     kg_destroy(kg);
+    test_planner();
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL CYPHER TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

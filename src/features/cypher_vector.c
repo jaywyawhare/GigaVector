@@ -1,6 +1,7 @@
 #include "features/cypher_vector.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "core/numfmt.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,7 +83,7 @@ static size_t parse_float_vector(const char *s, float **out) {
         while (*p && !((*p >= '0' && *p <= '9') || *p == '-' || *p == '+' || *p == '.')) p++;
         if (!*p) break;
         char *end;
-        float val = strtof(p, &end);
+        float val = gv_strtof_c(p, &end);
         if (end == p) break;
         if (n == cap) {
             cap *= 2;
@@ -122,15 +123,6 @@ char *cypher_eval_vector_distance(const char *stored_str, const char *query_str,
     if (dist == (float)(long long)dist && dist < 1e15f && dist > -1e15f)
         snprintf(buf, sizeof(buf), "%lld", (long long)dist);
     else
-        snprintf(buf, sizeof(buf), "%g", dist);
+        gv_snprintf_c(buf, sizeof(buf), "%g", dist);
     return gv_dup_cstr(buf);
-}
-
-/* Registration: for now this is a no-op because vector_distance functions
- * are hardwired into cypher.c's OPD_FUNC evaluation. This function exists
- * so callers can "opt in" and check the return value. Future versions could
- * use a pluggable function registry. */
-int cypher_register_vector_functions(struct GV_CypherEngine *ctx, size_t dimension) {
-    (void)ctx; (void)dimension;
-    return 0;
 }

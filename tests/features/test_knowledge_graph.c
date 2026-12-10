@@ -504,6 +504,51 @@ static int test_save_load(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestEntry;
 
+static int test_table_growth(void) {
+    GV_KGConfig cfg;
+    kg_config_init(&cfg);
+    cfg.embedding_dimension = 0;
+    cfg.entity_bucket_count = 8;
+    cfg.relation_bucket_count = 8;
+    GV_KnowledgeGraph *kg = kg_create(&cfg);
+    ASSERT(kg != NULL, "create small-bucket kg");
+
+    enum { N = 600 };
+    uint64_t ids[N];
+    char name[32];
+    for (int i = 0; i < N; i++) {
+        snprintf(name, sizeof(name), "node%d", i);
+        ids[i] = kg_add_entity(kg, name, i % 2 ? "Odd" : "Even", NULL, 0);
+        ASSERT(ids[i] != 0, "add entity past initial bucket count");
+    }
+    for (int i = 0; i + 1 < N; i++)
+        ASSERT(kg_add_relation(kg, ids[i], "next", ids[i + 1], 1.0f) != 0, "chain relation");
+
+    for (int i = 0; i < N; i++) {
+        const GV_KGEntity *e = kg_get_entity(kg, ids[i]);
+        snprintf(name, sizeof(name), "node%d", i);
+        ASSERT(e != NULL && strcmp(e->name, name) == 0, "entity reachable after rehash");
+    }
+    uint64_t found[N];
+    ASSERT(kg_find_entities_by_name(kg, "node599", found, N) == 1 && found[0] == ids[N - 1],
+           "name index survives rehash");
+    ASSERT(kg_find_entities_by_type(kg, "Odd", found, N) == N / 2, "type index survives rehash");
+    ASSERT(kg_resolve_entity_id(kg, "node300", "Even", NULL, 0) == ids[300], "resolve uses name index");
+
+    uint64_t path[N];
+    ASSERT(kg_shortest_path(kg, ids[0], ids[N - 1], path, N) == N, "shortest path over long chain");
+    ASSERT(path[0] == ids[0] && path[N - 1] == ids[N - 1] && path[N / 2] == ids[N / 2], "path order");
+    ASSERT(kg_traverse(kg, ids[0], N, found, N) == N, "traverse visits every node once");
+
+    GV_KGSubgraph sub;
+    ASSERT(kg_extract_subgraph(kg, ids[0], 3, &sub) == 0, "subgraph");
+    ASSERT(sub.entity_count == 4 && sub.relation_count == 3, "radius-3 subgraph on a chain");
+    kg_free_subgraph(&sub);
+
+    kg_destroy(kg);
+    return 0;
+}
+
 int main(void) {
     TestEntry tests[] = {
         {"create/destroy",          test_create_destroy},
@@ -523,6 +568,7 @@ int main(void) {
         {"subgraph extraction",     test_subgraph},
         {"analytics",               test_analytics},
         {"save/load",               test_save_load},
+        {"table growth",            test_table_growth},
     };
 
     int total = (int)(sizeof(tests) / sizeof(tests[0]));

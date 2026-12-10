@@ -3,10 +3,123 @@
 #include <string.h>
 #include "features/knowledge_graph.h"
 #include "storage/database.h"
+#include "../test_tmp.h"
 
 static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
                           else { printf("ok: %s\n", (m)); } } while (0)
+
+
+static void test_vdb_similarity_lifecycle(void) {
+    GV_KGConfig cfg; kg_config_init(&cfg); cfg.embedding_dimension = 4;
+    GV_KnowledgeGraph *kg = kg_create(&cfg);
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_HNSW);
+    kg_attach_vector_db(kg, db);
+
+    uint64_t ids[6];
+    for (int i = 0; i < 6; i++) {
+        float e[4] = {1.0f, 0.05f * (float)i, 0, 0};
+        char nm[16]; snprintf(nm, sizeof(nm), "E%d", i);
+        ids[i] = kg_add_entity(kg, nm, "T", e, 4);
+    }
+    for (int i = 0; i < 40; i++) {
+        float c[4] = {1.0f, 0.0f, 0.001f * (float)i, 0};
+        char cid[32]; snprintf(cid, sizeof(cid), "doc:%04d", i);
+        db_add_vector_with_id(db, cid, c, 4);
+    }
+    float q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    GV_KGSearchResult res[8];
+
+    ASSERT(kg_remove_entity(kg, ids[0]) == 0, "remove nearest entity");
+    int n = kg_search_similar(kg, q, 4, 3, res);
+    int has_removed = 0;
+    for (int i = 0; i < n; i++) if (res[i].entity_id == ids[0]) has_removed = 1;
+    ASSERT(n == 3, "k live results despite 40 closer chunk vectors");
+    ASSERT(!has_removed, "removed entity not returned");
+    kg_free_search_results(res, n > 0 ? (size_t)n : 0);
+
+    ASSERT(kg_merge_entities(kg, ids[5], ids[1]) == 0, "merge E1 into E5");
+    n = kg_search_similar(kg, q, 4, 8, res);
+    int has_merged = 0;
+    for (int i = 0; i < n; i++) if (res[i].entity_id == ids[1]) has_merged = 1;
+    ASSERT(n == 4, "4 live entities after remove + merge");
+    ASSERT(!has_merged, "merged-away entity not returned");
+    kg_free_search_results(res, n > 0 ? (size_t)n : 0);
+
+    kg_destroy(kg);
+    db_close(db);
+}
+
+static void test_vdb_attach_resync(void) {
+    GV_KGConfig cfg; kg_config_init(&cfg); cfg.embedding_dimension = 4;
+    GV_KnowledgeGraph *kg = kg_create(&cfg);
+    float ea[4] = {0, 0, 1, 0}, eb[4] = {0, 1, 0, 0};
+    uint64_t a = kg_add_entity(kg, "A", "T", ea, 4);
+    kg_add_entity(kg, "B", "T", eb, 4);
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_HNSW);
+    kg_attach_vector_db(kg, db);
+    GV_KGSearchResult res[4];
+    int n = kg_search_similar(kg, ea, 4, 2, res);
+    ASSERT(n == 2 && res[0].entity_id == a, "pre-attach entities resynced into db");
+    kg_free_search_results(res, n > 0 ? (size_t)n : 0);
+    kg_destroy(kg);
+    db_close(db);
+}
+
+static void test_private_store_remove(void) {
+    GV_KGConfig cfg; kg_config_init(&cfg); cfg.embedding_dimension = 4;
+    GV_KnowledgeGraph *kg = kg_create(&cfg);
+    uint64_t ids[5];
+    for (int i = 0; i < 5; i++) {
+        float e[4] = {0, 0, 0, 0}; e[i % 4] = 1.0f; if (i == 4) e[0] = e[1] = 0.7f;
+        char nm[16]; snprintf(nm, sizeof(nm), "P%d", i);
+        ids[i] = kg_add_entity(kg, nm, "T", e, 4);
+    }
+    ASSERT(kg_remove_entity(kg, ids[0]) == 0 && kg_remove_entity(kg, ids[2]) == 0, "remove two");
+    float q[4] = {0, 1, 0, 0};
+    GV_KGSearchResult res[8];
+    int n = kg_search_similar(kg, q, 4, 8, res);
+    ASSERT(n == 3, "3 embeddings remain");
+    ASSERT(n > 0 && res[0].entity_id == ids[1] && res[0].similarity > 0.99f, "nearest keeps its own vector");
+    kg_free_search_results(res, n > 0 ? (size_t)n : 0);
+    kg_destroy(kg);
+}
+
+static void test_merge_and_chunk_remove_replay(void) {
+    char path[512];
+    if (gv_test_make_temp_path(path, sizeof(path), "gv_kgmerge", ".gvkg") != 0) {
+        ASSERT(0, "temp path");
+        return;
+    }
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    ASSERT(kg_save(kg, path) == 0 && kg_wal_attach(kg, path) == 0, "snapshot + wal");
+    uint64_t a = kg_add_entity(kg, "A", "T", NULL, 0);
+    uint64_t b = kg_add_entity(kg, "B", "T", NULL, 0);
+    uint64_t c = kg_add_entity(kg, "C", "T", NULL, 0);
+    kg_set_entity_prop(kg, b, "only_b", "1");
+    kg_add_relation(kg, b, "knows", c, 1.0f);
+    kg_add_relation_with_chunk(kg, a, "cites", c, 1.0f, "doc:9");
+    ASSERT(kg_merge_entities(kg, a, b) == 0, "merge B into A");
+    ASSERT(kg_remove_relations_by_chunk(kg, "doc:9") == 1, "remove chunk relation");
+    kg_destroy(kg);
+
+    GV_KnowledgeGraph *r = kg_load(path);
+    ASSERT(r != NULL, "reload");
+    if (r) {
+        uint64_t out[4];
+        ASSERT(kg_find_entities_by_name(r, "B", out, 4) == 0, "merged entity gone after replay");
+        ASSERT(kg_get_entity_prop(r, a, "only_b") != NULL, "merged props on survivor after replay");
+        GV_KGTriple tr[4];
+        int n = kg_query_triples(r, &a, NULL, NULL, tr, 4);
+        ASSERT(n == 1 && tr[0].object_id == c && strcmp(tr[0].predicate, "knows") == 0,
+               "re-pointed relation survives, chunk relation stays removed");
+        if (n > 0) kg_free_triples(tr, (size_t)n);
+        kg_destroy(r);
+    }
+    remove(path);
+    char wal[600]; snprintf(wal, sizeof(wal), "%s.wal", path);
+    remove(wal);
+}
 
 int main(void) {
     GV_KGConfig cfg;
@@ -64,6 +177,11 @@ int main(void) {
 
     kg_destroy(kg2);
     db_close(db);
+
+    test_vdb_similarity_lifecycle();
+    test_vdb_attach_resync();
+    test_private_store_remove();
+    test_merge_and_chunk_remove_replay();
 
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL KG-COMBINED TESTS PASSED\n", failures);
     return failures ? 1 : 0;

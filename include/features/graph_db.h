@@ -510,6 +510,19 @@ int graph_shortest_path(const GV_GraphDB *g, uint64_t from, uint64_t to,
                            GV_GraphPath *path);
 
 /**
+ * @brief Unweighted shortest path by hop count, treating edges as undirected.
+ *
+ * @param g Graph database; must be non-NULL.
+ * @param from Source node ID.
+ * @param to Destination node ID.
+ * @param path_ids Output array of node IDs along the path.
+ * @param max_len Capacity of @p path_ids (also the hop limit).
+ * @return Number of ids written, or -1 if unreachable / on error.
+ */
+int graph_shortest_path_hops(const GV_GraphDB *g, uint64_t from, uint64_t to,
+                             uint64_t *path_ids, size_t max_len);
+
+/**
  * @brief Find all simple paths between two nodes up to a maximum depth.
  *
  * @param g Graph database; must be non-NULL.
@@ -801,8 +814,8 @@ int graph_find_nodes_by_prop(const GV_GraphDB *g, const char *key,
 /**
  * @brief Save the graph to a binary file.
  *
- * Format uses magic bytes "GVGR" followed by version, counts, and serialized
- * nodes/edges with their properties.
+ * Format uses magic bytes "GVGR" followed by version (2), counts, serialized
+ * nodes/edges with their typed properties, and optional extension sections.
  *
  * If @p path is the snapshot this graph's WAL is attached to (see
  * graph_wal_attach), a successful save also truncates the WAL - it acts as a

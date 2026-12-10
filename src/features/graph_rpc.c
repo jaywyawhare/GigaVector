@@ -99,6 +99,8 @@ int cypher_dist_query(const GV_GraphPartition *parts, size_t nparts,
 #define GRAPH_RPC_REQ_MAGIC  0x47475251u  /* "GGRQ" */
 #define GRAPH_RPC_RESP_MAGIC 0x47475253u  /* "GGRS" */
 #define GRAPH_RPC_MAX_NEIGH  (1u << 24)
+#define GRAPH_RPC_CONNECT_TIMEOUT_MS 3000u
+#define GRAPH_RPC_IO_TIMEOUT_MS 10000u
 
 struct GV_GraphRpcServer {
     GV_GraphDB *partition;
@@ -218,21 +220,8 @@ int graph_rpc_neighbors(const char *host, uint16_t port, uint64_t node_id,
     size_t plen = predicate ? strlen(predicate) : 0;
     if (plen > GRAPH_RPC_MAX_PRED) return -1;
 
-    char portstr[16];
-    snprintf(portstr, sizeof(portstr), "%u", (unsigned)port);
-    struct addrinfo hints, *ai = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, portstr, &hints, &ai) != 0 || !ai) return -1;
-
-    int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0 || connect(fd, ai->ai_addr, ai->ai_addrlen) != 0) {
-        if (fd >= 0) close(fd);
-        freeaddrinfo(ai);
-        return -1;
-    }
-    freeaddrinfo(ai);
+    int fd = gv_net_connect(host, port, GRAPH_RPC_CONNECT_TIMEOUT_MS, GRAPH_RPC_IO_TIMEOUT_MS);
+    if (fd < 0) return -1;
 
     uint32_t magic = GRAPH_RPC_REQ_MAGIC;
     uint32_t mx = (uint32_t)(max > GRAPH_RPC_MAX_NEIGH ? GRAPH_RPC_MAX_NEIGH : max);

@@ -22,6 +22,7 @@ typedef struct GV_GeoEntry {
     double              lat;
     double              lng;
     struct GV_GeoEntry *next;
+    struct GV_GeoEntry *next_by_id;
 } GV_GeoEntry;
 
 typedef struct GV_GeoBucket {
@@ -30,6 +31,8 @@ typedef struct GV_GeoBucket {
 
 struct GV_GeoIndex {
     GV_GeoBucket     buckets[GV_GEO_HASH_BUCKETS];
+    GV_GeoEntry    **id_table;
+    size_t           id_cap;
     size_t           count;
     pthread_rwlock_t rwlock;
 };
@@ -84,7 +87,10 @@ GV_GeoIndex *geo_create(void)
         return NULL;
     }
 
-    if (pthread_rwlock_init(&index->rwlock, NULL) != 0) {
+    index->id_cap = 1024;
+    index->id_table = (GV_GeoEntry **)gv_calloc(index->id_cap, sizeof(GV_GeoEntry *));
+    if (index->id_table == NULL || pthread_rwlock_init(&index->rwlock, NULL) != 0) {
+        gv_free(index->id_table);
         gv_free(index);
         return NULL;
     }
@@ -107,8 +113,68 @@ void geo_destroy(GV_GeoIndex *index)
         }
     }
 
+    gv_free(index->id_table);
     pthread_rwlock_destroy(&index->rwlock);
     gv_free(index);
+}
+
+/** @brief Link a new entry into its spatial bucket and the point-index table, doubling the latter past load factor one. Caller holds the write lock. */
+static int geo_link_locked(GV_GeoIndex *index, size_t point_index, double lat, double lng)
+{
+    GV_GeoEntry *entry = (GV_GeoEntry *)gv_alloc(sizeof(GV_GeoEntry));
+    if (entry == NULL) {
+        return -1;
+    }
+    entry->point_index = point_index;
+    entry->lat = lat;
+    entry->lng = lng;
+
+    uint32_t bucket = geo_hash(lat, lng);
+    entry->next = index->buckets[bucket].head;
+    index->buckets[bucket].head = entry;
+    index->count++;
+
+    if (index->count > index->id_cap) {
+        size_t nc = index->id_cap * 2;
+        GV_GeoEntry **nt = (GV_GeoEntry **)gv_calloc(nc, sizeof(GV_GeoEntry *));
+        if (nt != NULL) {
+            for (size_t i = 0; i < index->id_cap; i++) {
+                GV_GeoEntry *e = index->id_table[i];
+                while (e != NULL) {
+                    GV_GeoEntry *next = e->next_by_id;
+                    size_t idx = hash_u64(e->point_index, nc);
+                    e->next_by_id = nt[idx];
+                    nt[idx] = e;
+                    e = next;
+                }
+            }
+            gv_free(index->id_table);
+            index->id_table = nt;
+            index->id_cap = nc;
+        }
+    }
+    size_t idx = hash_u64(point_index, index->id_cap);
+    entry->next_by_id = index->id_table[idx];
+    index->id_table[idx] = entry;
+    return 0;
+}
+
+/** @brief Unlink and free one entry for @p point_index; returns 0, or -1 when absent. Caller holds the write lock. */
+static int geo_unlink_locked(GV_GeoIndex *index, size_t point_index)
+{
+    GV_GeoEntry **ip = &index->id_table[hash_u64(point_index, index->id_cap)];
+    while (*ip != NULL && (*ip)->point_index != point_index) ip = &(*ip)->next_by_id;
+    GV_GeoEntry *victim = *ip;
+    if (victim == NULL) {
+        return -1;
+    }
+    *ip = victim->next_by_id;
+    GV_GeoEntry **pp = &index->buckets[geo_hash(victim->lat, victim->lng)].head;
+    while (*pp != NULL && *pp != victim) pp = &(*pp)->next;
+    if (*pp == victim) *pp = victim->next;
+    gv_free(victim);
+    index->count--;
+    return 0;
 }
 
 int geo_insert(GV_GeoIndex *index, size_t point_index, double lat, double lng)
@@ -120,23 +186,10 @@ int geo_insert(GV_GeoIndex *index, size_t point_index, double lat, double lng)
         return -1;
     }
 
-    GV_GeoEntry *entry = (GV_GeoEntry *)gv_alloc(sizeof(GV_GeoEntry));
-    if (entry == NULL) {
-        return -1;
-    }
-    entry->point_index = point_index;
-    entry->lat = lat;
-    entry->lng = lng;
-
-    uint32_t bucket = geo_hash(lat, lng);
-
     pthread_rwlock_wrlock(&index->rwlock);
-    entry->next = index->buckets[bucket].head;
-    index->buckets[bucket].head = entry;
-    index->count++;
+    int rc = geo_link_locked(index, point_index, lat, lng);
     pthread_rwlock_unlock(&index->rwlock);
-
-    return 0;
+    return rc;
 }
 
 int geo_update(GV_GeoIndex *index, size_t point_index, double lat, double lng)
@@ -148,41 +201,14 @@ int geo_update(GV_GeoIndex *index, size_t point_index, double lat, double lng)
         return -1;
     }
 
-    /* Remove the old entry first, then insert the new one. */
     pthread_rwlock_wrlock(&index->rwlock);
-
-    int found = 0;
-    for (size_t i = 0; i < GV_GEO_HASH_BUCKETS && !found; i++) {
-        GV_GeoEntry **pp = &index->buckets[i].head;
-        while (*pp != NULL) {
-            if ((*pp)->point_index == point_index) {
-                GV_GeoEntry *victim = *pp;
-                *pp = victim->next;
-                gv_free(victim);
-                index->count--;
-                found = 1;
-                break;
-            }
-            pp = &(*pp)->next;
-        }
-    }
-
-    /* Insert the new entry while still holding the write lock. */
-    GV_GeoEntry *entry = (GV_GeoEntry *)gv_alloc(sizeof(GV_GeoEntry));
-    if (entry == NULL) {
-        pthread_rwlock_unlock(&index->rwlock);
-        return -1;
-    }
-    entry->point_index = point_index;
-    entry->lat = lat;
-    entry->lng = lng;
-
-    uint32_t bucket = geo_hash(lat, lng);
-    entry->next = index->buckets[bucket].head;
-    index->buckets[bucket].head = entry;
-    index->count++;
+    int found = geo_unlink_locked(index, point_index) == 0;
+    int rc = geo_link_locked(index, point_index, lat, lng);
     pthread_rwlock_unlock(&index->rwlock);
 
+    if (rc != 0) {
+        return -1;
+    }
     return found ? 0 : 1; /* 1 = was a fresh insert, not an update */
 }
 
@@ -193,24 +219,9 @@ int geo_remove(GV_GeoIndex *index, size_t point_index)
     }
 
     pthread_rwlock_wrlock(&index->rwlock);
-
-    for (size_t i = 0; i < GV_GEO_HASH_BUCKETS; i++) {
-        GV_GeoEntry **pp = &index->buckets[i].head;
-        while (*pp != NULL) {
-            if ((*pp)->point_index == point_index) {
-                GV_GeoEntry *victim = *pp;
-                *pp = victim->next;
-                gv_free(victim);
-                index->count--;
-                pthread_rwlock_unlock(&index->rwlock);
-                return 0;
-            }
-            pp = &(*pp)->next;
-        }
-    }
-
+    int rc = geo_unlink_locked(index, point_index);
     pthread_rwlock_unlock(&index->rwlock);
-    return -1; /* not found */
+    return rc;
 }
 
 /**
@@ -251,69 +262,75 @@ static void radius_to_bbox(double lat, double lng, double radius_km,
     if (*max_lng >  180.0) *max_lng =  180.0;
 }
 
-/**
- * @brief Helper used by both radius_search and get_candidates.
- *
- * Iterates over the grid cells that overlap the search circle and
- * invokes the provided callback for each entry within the radius.
- * Returns the total number of qualifying entries written.
- */
-static int geo_scan_radius(const GV_GeoIndex *index,
-                            double lat, double lng, double radius_km,
-                            GV_GeoResult *results, size_t *out_indices,
-                            size_t max_count)
-{
-    if (index == NULL || max_count == 0) {
-        return 0;
-    }
-    if (results == NULL && out_indices == NULL) {
-        return 0;
-    }
-
+typedef struct {
+    int    is_bbox;
+    double lat, lng, radius_km;
     double min_lat, max_lat, min_lng, max_lng;
-    radius_to_bbox(lat, lng, radius_km, &min_lat, &max_lat, &min_lng, &max_lng);
+} GV_GeoQuery;
 
+/** @brief Distance from the query anchor to @p e when it matches the query, else -1. */
+static double geo_match(const GV_GeoQuery *q, const GV_GeoEntry *e)
+{
+    if (q->is_bbox) {
+        if (e->lat < q->min_lat || e->lat > q->max_lat ||
+            e->lng < q->min_lng || e->lng > q->max_lng) {
+            return -1.0;
+        }
+        return geo_distance_km(q->lat, q->lng, e->lat, e->lng);
+    }
+    double d = geo_distance_km(q->lat, q->lng, e->lat, e->lng);
+    return d <= q->radius_km ? d : -1.0;
+}
+
+/** @brief Emit every entry of bucket chain @p entry matching @p q; returns 1 once @p max_count results are written. */
+static int geo_scan_chain(const GV_GeoEntry *entry, const GV_GeoQuery *q,
+                          GV_GeoResult *results, size_t *out_indices,
+                          size_t max_count, size_t *found)
+{
+    for (; entry != NULL; entry = entry->next) {
+        double d = geo_match(q, entry);
+        if (d < 0.0) {
+            continue;
+        }
+        if (results != NULL) {
+            results[*found].point_index = entry->point_index;
+            results[*found].lat = entry->lat;
+            results[*found].lng = entry->lng;
+            results[*found].distance_km = d;
+        }
+        if (out_indices != NULL) {
+            out_indices[*found] = entry->point_index;
+        }
+        if (++*found >= max_count) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** @brief Collect entries matching @p q from the grid cells overlapping its bounds (caller holds the read lock). */
+static int geo_scan(const GV_GeoIndex *index, const GV_GeoQuery *q,
+                    GV_GeoResult *results, size_t *out_indices, size_t max_count)
+{
     int cell_min_lat, cell_max_lat, cell_min_lng, cell_max_lng;
-    geo_cell(min_lat, min_lng, &cell_min_lat, &cell_min_lng);
-    geo_cell(max_lat, max_lng, &cell_max_lat, &cell_max_lng);
+    geo_cell(q->min_lat, q->min_lng, &cell_min_lat, &cell_min_lng);
+    geo_cell(q->max_lat, q->max_lng, &cell_max_lat, &cell_max_lng);
 
     size_t found = 0;
-
-    /* If the circle overlaps more grid cells than there are hash buckets, it is
-     * both cheaper and bounded to scan every bucket once rather than enumerate
-     * the cells (which, for a large radius, is astronomically many). */
     int64_t lat_cells = (int64_t)cell_max_lat - cell_min_lat + 1;
     int64_t lng_cells = (int64_t)cell_max_lng - cell_min_lng + 1;
     if (lat_cells < 0) lat_cells = 0;
     if (lng_cells < 0) lng_cells = 0;
     if (lat_cells * lng_cells > (int64_t)GV_GEO_HASH_BUCKETS) {
         for (size_t b = 0; b < GV_GEO_HASH_BUCKETS; b++) {
-            const GV_GeoEntry *entry = index->buckets[b].head;
-            while (entry != NULL) {
-                double d = geo_distance_km(lat, lng, entry->lat, entry->lng);
-                if (d <= radius_km) {
-                    if (results != NULL) {
-                        results[found].point_index = entry->point_index;
-                        results[found].lat = entry->lat;
-                        results[found].lng = entry->lng;
-                        results[found].distance_km = d;
-                    }
-                    if (out_indices != NULL) out_indices[found] = entry->point_index;
-                    found++;
-                    if (found >= max_count) return (int)found;
-                }
-                entry = entry->next;
+            if (geo_scan_chain(index->buckets[b].head, q, results, out_indices, max_count, &found)) {
+                break;
             }
         }
         return (int)found;
     }
 
-    /* Dedup scanned buckets: distinct grid cells can hash to the same bucket, and
-     * scanning it more than once would emit its in-radius entries multiple times.
-     * If the bitmap can't be allocated, fall back to the (possibly-duplicating)
-     * scan rather than fail. */
     unsigned char *seen = (unsigned char *)gv_calloc(GV_GEO_HASH_BUCKETS / 8, 1);
-
     for (int ilat = cell_min_lat; ilat <= cell_max_lat; ilat++) {
         for (int ilng = cell_min_lng; ilng <= cell_max_lng; ilng++) {
             uint32_t h = (uint32_t)(((int64_t)ilat * 73856093LL) ^ ((int64_t)ilng * 19349663LL));
@@ -322,33 +339,29 @@ static int geo_scan_radius(const GV_GeoIndex *index,
                 if (seen[bucket >> 3] & (unsigned char)(1u << (bucket & 7))) continue;
                 seen[bucket >> 3] |= (unsigned char)(1u << (bucket & 7));
             }
-
-            const GV_GeoEntry *entry = index->buckets[bucket].head;
-            while (entry != NULL) {
-                double d = geo_distance_km(lat, lng, entry->lat, entry->lng);
-                if (d <= radius_km) {
-                    if (results != NULL) {
-                        results[found].point_index = entry->point_index;
-                        results[found].lat = entry->lat;
-                        results[found].lng = entry->lng;
-                        results[found].distance_km = d;
-                    }
-                    if (out_indices != NULL) {
-                        out_indices[found] = entry->point_index;
-                    }
-                    found++;
-                    if (found >= max_count) {
-                        gv_free(seen);
-                        return (int)found;
-                    }
-                }
-                entry = entry->next;
+            if (geo_scan_chain(index->buckets[bucket].head, q, results, out_indices, max_count, &found)) {
+                gv_free(seen);
+                return (int)found;
             }
         }
     }
 
     gv_free(seen);
     return (int)found;
+}
+
+/** @brief Radius query over the read-locked index into @p results and/or @p out_indices. */
+static int geo_scan_radius(const GV_GeoIndex *index,
+                            double lat, double lng, double radius_km,
+                            GV_GeoResult *results, size_t *out_indices,
+                            size_t max_count)
+{
+    if (index == NULL || max_count == 0 || (results == NULL && out_indices == NULL)) {
+        return 0;
+    }
+    GV_GeoQuery q = { 0, lat, lng, radius_km, 0, 0, 0, 0 };
+    radius_to_bbox(lat, lng, radius_km, &q.min_lat, &q.max_lat, &q.min_lng, &q.max_lng);
+    return geo_scan(index, &q, results, out_indices, max_count);
 }
 
 int geo_radius_search(const GV_GeoIndex *index, double lat, double lng,
@@ -372,63 +385,20 @@ int geo_bbox_search(const GV_GeoIndex *index, const GV_GeoBBox *bbox,
         return -1;
     }
 
-    double min_lat = bbox->min.lat;
-    double max_lat = bbox->max.lat;
-    double min_lng = bbox->min.lng;
-    double max_lng = bbox->max.lng;
-
-    if (min_lat > max_lat || min_lng > max_lng) {
+    GV_GeoQuery q = { 1, (bbox->min.lat + bbox->max.lat) / 2.0, (bbox->min.lng + bbox->max.lng) / 2.0, 0,
+                      bbox->min.lat, bbox->max.lat, bbox->min.lng, bbox->max.lng };
+    if (q.min_lat > q.max_lat || q.min_lng > q.max_lng) {
         return -1;
     }
-
-    int cell_min_lat, cell_max_lat, cell_min_lng, cell_max_lng;
-    geo_cell(min_lat, min_lng, &cell_min_lat, &cell_min_lng);
-    geo_cell(max_lat, max_lng, &cell_max_lat, &cell_max_lng);
-
-    /* Centre of the bounding box, used to compute distances. */
-    double clat = (min_lat + max_lat) / 2.0;
-    double clng = (min_lng + max_lng) / 2.0;
-
-    size_t found = 0;
+    if (q.min_lat < -90.0)  q.min_lat = -90.0;
+    if (q.max_lat >  90.0)  q.max_lat =  90.0;
+    if (q.min_lng < -180.0) q.min_lng = -180.0;
+    if (q.max_lng >  180.0) q.max_lng =  180.0;
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&index->rwlock);
-
-    /* Dedup scanned buckets (distinct cells can collide to the same bucket). */
-    unsigned char *seen = (unsigned char *)gv_calloc(GV_GEO_HASH_BUCKETS / 8, 1);
-
-    for (int ilat = cell_min_lat; ilat <= cell_max_lat; ilat++) {
-        for (int ilng = cell_min_lng; ilng <= cell_max_lng; ilng++) {
-            uint32_t h = (uint32_t)(((int64_t)ilat * 73856093LL) ^ ((int64_t)ilng * 19349663LL));
-            uint32_t bucket = h % GV_GEO_HASH_BUCKETS;
-            if (seen) {
-                if (seen[bucket >> 3] & (unsigned char)(1u << (bucket & 7))) continue;
-                seen[bucket >> 3] |= (unsigned char)(1u << (bucket & 7));
-            }
-
-            const GV_GeoEntry *entry = index->buckets[bucket].head;
-            while (entry != NULL) {
-                if (entry->lat >= min_lat && entry->lat <= max_lat &&
-                    entry->lng >= min_lng && entry->lng <= max_lng) {
-                    results[found].point_index = entry->point_index;
-                    results[found].lat = entry->lat;
-                    results[found].lng = entry->lng;
-                    results[found].distance_km =
-                        geo_distance_km(clat, clng, entry->lat, entry->lng);
-                    found++;
-                    if (found >= max_results) {
-                        gv_free(seen);
-                        pthread_rwlock_unlock((pthread_rwlock_t *)&index->rwlock);
-                        return (int)found;
-                    }
-                }
-                entry = entry->next;
-            }
-        }
-    }
-
-    gv_free(seen);
+    int n = geo_scan(index, &q, results, NULL, max_results);
     pthread_rwlock_unlock((pthread_rwlock_t *)&index->rwlock);
-    return (int)found;
+    return n;
 }
 
 int geo_get_candidates(const GV_GeoIndex *index, double lat, double lng,

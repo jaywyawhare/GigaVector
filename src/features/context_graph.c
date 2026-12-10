@@ -5,59 +5,55 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdatomic.h>
 
 #include "features/context_graph.h"
+#include "features/knowledge_graph_internal.h"
 #include "multimodal/llm.h"
 #include "core/utils.h"
+#include "core/id_bitmap.h"
+#include "search/distance.h"
 #include "multimodal/embedding.h"
 
 #define ENTITY_ID_PREFIX "ent_"
 #define RELATIONSHIP_ID_PREFIX "rel_"
-#define ENTITY_ID_BUFFER_SIZE 64
-#define RELATIONSHIP_ID_BUFFER_SIZE 64
-
-typedef struct EntityNode {
-    char *entity_id;
-    GV_GraphEntity entity;
-    struct EntityNode *next;
-} EntityNode;
-
-typedef struct RelationshipNode {
-    char *relationship_id;
-    GV_GraphRelationship relationship;
-    struct RelationshipNode *next;
-} RelationshipNode;
+#define CG_DEFAULT_PREDICATE "related_to"
+#define CG_PROP_USER "user_id"
+#define CG_PROP_AGENT "agent_id"
+#define CG_PROP_RUN "run_id"
+#define CG_PROP_MENTIONS "mentions"
+#define CG_PROP_UPDATED "updated"
 
 struct GV_ContextGraph {
     GV_ContextGraphConfig config;
-    EntityNode **entity_table;
-    RelationshipNode **relationship_table;
-    size_t entity_table_size;
-    size_t relationship_table_size;
-    uint64_t next_entity_id;
-    uint64_t next_relationship_id;
-    pthread_mutex_t mutex;
+    GV_KnowledgeGraph *kg;
+    atomic_size_t embedding_dim;
+    pthread_rwlock_t lock;
 };
 
-static char *generate_entity_id(uint64_t counter) {
-    char *id = (char *)gv_alloc(ENTITY_ID_BUFFER_SIZE);
-    if (id == NULL) {
-        return NULL;
-    }
-    snprintf(id, ENTITY_ID_BUFFER_SIZE, "%s%lu", ENTITY_ID_PREFIX, (unsigned long)counter);
-    return id;
+static const char *const cg_type_labels[] = {
+    "person", "organization", "location", "event", "object", "concept", "user"
+};
+#define CG_TYPE_COUNT (sizeof(cg_type_labels) / sizeof(cg_type_labels[0]))
+
+/** @brief KG label for an entity type. */
+static const char *cg_type_label(GV_EntityType type) {
+    return (size_t)type < CG_TYPE_COUNT ? cg_type_labels[type] : "unknown";
 }
 
-static char *generate_relationship_id(uint64_t counter) {
-    char *id = (char *)gv_alloc(RELATIONSHIP_ID_BUFFER_SIZE);
-    if (id == NULL) {
-        return NULL;
+/** @brief Entity type for a label; unknown labels map to PERSON. */
+static GV_EntityType cg_type_from_label(const char *label) {
+    for (size_t i = 0; i < CG_TYPE_COUNT; i++) {
+        if (strcmp(label, cg_type_labels[i]) == 0) return (GV_EntityType)i;
     }
-    snprintf(id, RELATIONSHIP_ID_BUFFER_SIZE, "%s%lu", RELATIONSHIP_ID_PREFIX, (unsigned long)counter);
-    return id;
+    return GV_ENTITY_TYPE_PERSON;
 }
 
-
+/** @brief Record the first embedding dimension seen. */
+static void cg_note_dim(GV_ContextGraph *graph, size_t dim) {
+    size_t expected = 0;
+    if (dim > 0) atomic_compare_exchange_strong(&graph->embedding_dim, &expected, dim);
+}
 
 GV_ContextGraphConfig context_graph_config_default(void) {
     GV_ContextGraphConfig config;
@@ -79,36 +75,60 @@ GV_ContextGraph *context_graph_create(const GV_ContextGraphConfig *config) {
     if (graph == NULL) {
         return NULL;
     }
-    
-    if (config != NULL) {
-        graph->config = *config;
-    } else {
-        graph->config = context_graph_config_default();
-    }
-    
-    graph->entity_table_size = 1024;
-    graph->relationship_table_size = 1024;
-    graph->entity_table = (EntityNode **)gv_calloc(graph->entity_table_size, sizeof(EntityNode *));
-    graph->relationship_table = (RelationshipNode **)gv_calloc(graph->relationship_table_size, sizeof(RelationshipNode *));
-    
-    if (graph->entity_table == NULL || graph->relationship_table == NULL) {
-        gv_free(graph->entity_table);
-        gv_free(graph->relationship_table);
+    graph->config = config != NULL ? *config : context_graph_config_default();
+    atomic_init(&graph->embedding_dim, graph->config.embedding_dimension);
+    GV_KGConfig kcfg;
+    kg_config_init(&kcfg);
+    if (graph->config.embedding_dimension > 0) kcfg.embedding_dimension = graph->config.embedding_dimension;
+    kcfg.similarity_threshold = (float)graph->config.similarity_threshold;
+    kcfg.max_entities = SIZE_MAX;
+    graph->kg = kg_create(&kcfg);
+    if (graph->kg == NULL) {
         gv_free(graph);
         return NULL;
     }
-    
-    graph->next_entity_id = 1;
-    graph->next_relationship_id = 1;
-    
-    if (pthread_mutex_init(&graph->mutex, NULL) != 0) {
-        gv_free(graph->entity_table);
-        gv_free(graph->relationship_table);
+    if (pthread_rwlock_init(&graph->lock, NULL) != 0) {
+        kg_destroy(graph->kg);
         gv_free(graph);
         return NULL;
     }
-    
     return graph;
+}
+
+void context_graph_destroy(GV_ContextGraph *graph) {
+    if (graph == NULL) {
+        return;
+    }
+    kg_destroy(graph->kg);
+    pthread_rwlock_destroy(&graph->lock);
+    gv_free(graph);
+}
+
+const struct GV_KnowledgeGraph *context_graph_kg(const GV_ContextGraph *graph) {
+    return graph != NULL ? graph->kg : NULL;
+}
+
+/** @brief Embedding for @p text from the embedding service, else the callback; NULL if neither yields one. */
+static float *cg_embed(GV_ContextGraph *graph, const char *text, size_t *dim) {
+    float *embedding = NULL;
+    GV_EmbeddingService *service = (GV_EmbeddingService *)graph->config.embedding_service;
+    if (service != NULL) {
+        *dim = 0;
+        if (embedding_generate(service, text, dim, &embedding) != 0) {
+            embedding = NULL;
+        }
+    } else if (graph->config.embedding_callback != NULL) {
+        *dim = atomic_load(&graph->embedding_dim);
+        embedding = graph->config.embedding_callback(text, dim, graph->config.embedding_user_data);
+    }
+    if (embedding != NULL && *dim == 0) {
+        gv_free(embedding);
+        embedding = NULL;
+    }
+    if (embedding != NULL) {
+        cg_note_dim(graph, *dim);
+    }
+    return embedding;
 }
 
 static int parse_entities_json(const char *json_response, GV_GraphEntity **entities, size_t *entity_count) {
@@ -183,23 +203,7 @@ static int parse_entities_json(const char *json_response, GV_GraphEntity **entit
                         memcpy(type_str, type_start, type_len);
                         type_str[type_len] = '\0';
                         
-                        if (strcmp(type_str, "person") == 0) {
-                            ents[idx].entity_type = GV_ENTITY_TYPE_PERSON;
-                        } else if (strcmp(type_str, "organization") == 0) {
-                            ents[idx].entity_type = GV_ENTITY_TYPE_ORGANIZATION;
-                        } else if (strcmp(type_str, "location") == 0) {
-                            ents[idx].entity_type = GV_ENTITY_TYPE_LOCATION;
-                        } else if (strcmp(type_str, "event") == 0) {
-                            ents[idx].entity_type = GV_ENTITY_TYPE_EVENT;
-                        } else if (strcmp(type_str, "object") == 0) {
-                            ents[idx].entity_type = GV_ENTITY_TYPE_OBJECT;
-                        } else if (strcmp(type_str, "concept") == 0) {
-                            ents[idx].entity_type = GV_ENTITY_TYPE_CONCEPT;
-                        } else if (strcmp(type_str, "user") == 0) {
-                            ents[idx].entity_type = GV_ENTITY_TYPE_USER;
-                        } else {
-                            ents[idx].entity_type = GV_ENTITY_TYPE_PERSON;  // Default
-                        }
+                        ents[idx].entity_type = cg_type_from_label(type_str);
                     }
                 }
             }
@@ -357,42 +361,6 @@ static int parse_relationships_json(const char *json_response, GV_GraphRelations
     return 0;
 }
 
-void context_graph_destroy(GV_ContextGraph *graph) {
-    if (graph == NULL) {
-        return;
-    }
-    
-    pthread_mutex_lock(&graph->mutex);
-    
-    for (size_t i = 0; i < graph->entity_table_size; i++) {
-        EntityNode *node = graph->entity_table[i];
-        while (node != NULL) {
-            EntityNode *next = node->next;
-            graph_entity_free(&node->entity);
-            gv_free(node->entity_id);
-            gv_free(node);
-            node = next;
-        }
-    }
-    gv_free(graph->entity_table);
-    
-    for (size_t i = 0; i < graph->relationship_table_size; i++) {
-        RelationshipNode *node = graph->relationship_table[i];
-        while (node != NULL) {
-            RelationshipNode *next = node->next;
-            graph_relationship_free(&node->relationship);
-            gv_free(node->relationship_id);
-            gv_free(node);
-            node = next;
-        }
-    }
-    gv_free(graph->relationship_table);
-    
-    pthread_mutex_unlock(&graph->mutex);
-    pthread_mutex_destroy(&graph->mutex);
-    gv_free(graph);
-}
-
 static int extract_entities_llm(GV_LLM *llm, const char *text, const char *user_id,
                                  GV_GraphEntity **entities, size_t *entity_count) {
     if (llm == NULL || text == NULL || entities == NULL || entity_count == NULL) {
@@ -537,33 +505,28 @@ int context_graph_extract(GV_ContextGraph *graph,
                     int batch_result = embedding_generate_batch(embedding_service, texts, *entity_count,
                                                                    &embedding_dims, &embeddings);
                     
-                    if (batch_result > 0 && embeddings != NULL) {
+                    if (embeddings != NULL) {
                         for (size_t i = 0; i < *entity_count; i++) {
-                            if (embeddings[i] != NULL && embedding_dims[i] > 0) {
+                            if (batch_result > 0 && embeddings[i] != NULL && embedding_dims != NULL &&
+                                embedding_dims[i] > 0 && (*entities)[i].embedding == NULL) {
                                 (*entities)[i].embedding = embeddings[i];
                                 (*entities)[i].embedding_dim = embedding_dims[i];
-                                if (graph->config.embedding_dimension == 0) {
-                                    graph->config.embedding_dimension = embedding_dims[i];
-                                }
+                                cg_note_dim(graph, embedding_dims[i]);
+                            } else {
+                                gv_free(embeddings[i]);
                             }
                         }
+                        gv_free(embeddings);
                     }
-                    
+
                     gv_free(texts);
                     if (embedding_dims) gv_free(embedding_dims);
                 }
-            } else if (graph->config.embedding_callback != NULL) {
+            } else {
                 for (size_t i = 0; i < *entity_count; i++) {
                     if ((*entities)[i].embedding == NULL && (*entities)[i].name != NULL) {
-                        size_t dim = graph->config.embedding_dimension;
-                        float *embedding = graph->config.embedding_callback((*entities)[i].name, &dim, graph->config.embedding_user_data);
-                        if (embedding != NULL && dim > 0) {
-                            (*entities)[i].embedding = embedding;
-                            (*entities)[i].embedding_dim = dim;
-                            if (graph->config.embedding_dimension == 0) {
-                                graph->config.embedding_dimension = dim;
-                            }
-                        }
+                        (*entities)[i].embedding = cg_embed(graph, (*entities)[i].name, &(*entities)[i].embedding_dim);
+                        if ((*entities)[i].embedding == NULL) (*entities)[i].embedding_dim = 0;
                     }
                 }
             }
@@ -586,109 +549,170 @@ int context_graph_extract(GV_ContextGraph *graph,
     return 0;
 }
 
+/** @brief Parse "<prefix><decimal id>"; 0 when @p s is not of that form. */
+static uint64_t cg_parse_id(const char *s, const char *prefix) {
+    size_t n = strlen(prefix);
+    if (s == NULL || strncmp(s, prefix, n) != 0 || s[n] == '\0') return 0;
+    uint64_t id = 0;
+    for (const char *p = s + n; *p; p++) {
+        if (*p < '0' || *p > '9' || id > (UINT64_MAX - 9) / 10) return 0;
+        id = id * 10 + (uint64_t)(*p - '0');
+    }
+    return id;
+}
+
+/** @brief Oldest entity named @p name whose user scope matches @p user_id (NULL on either side matches); 0 if none. */
+static uint64_t cg_find_named(const GV_KnowledgeGraph *kg, const char *name, const char *user_id) {
+    for (size_t cap = 16;; cap *= 2) {
+        uint64_t *ids = (uint64_t *)gv_alloc(cap * sizeof(uint64_t));
+        if (ids == NULL) return 0;
+        int n = kg_find_entities_by_name(kg, name, ids, cap);
+        uint64_t hit = 0;
+        for (int i = 0; i < n && hit == 0; i++) {
+            const char *owner = kg_get_entity_prop(kg, ids[i], CG_PROP_USER);
+            if (user_id == NULL || owner == NULL || strcmp(owner, user_id) == 0) hit = ids[i];
+        }
+        gv_free(ids);
+        if (hit != 0 || n < (int)cap) return hit;
+    }
+}
+
+/** @brief Resolve "ent_<id>", "ent_<name>" or a bare name to a live entity id. */
+static uint64_t cg_resolve(const GV_KnowledgeGraph *kg, const char *ref) {
+    if (ref == NULL) return 0;
+    uint64_t id = cg_parse_id(ref, ENTITY_ID_PREFIX);
+    if (id != 0 && kg_get_entity(kg, id) != NULL) return id;
+    size_t plen = strlen(ENTITY_ID_PREFIX);
+    if (strncmp(ref, ENTITY_ID_PREFIX, plen) == 0 && ref[plen] != '\0') {
+        id = cg_find_named(kg, ref + plen, NULL);
+        if (id != 0) return id;
+    }
+    return cg_find_named(kg, ref, NULL);
+}
+
+typedef struct {
+    GV_KGHop *hops;
+    size_t count;
+    size_t cap;
+    int failed;
+} CG_Hops;
+
+static int cg_hop_collect(const GV_KGHop *hop, void *ctx) {
+    CG_Hops *h = (CG_Hops *)ctx;
+    if (h->count == h->cap) {
+        size_t nc = h->cap ? h->cap * 2 : 16;
+        GV_KGHop *t = (GV_KGHop *)gv_realloc(h->hops, nc * sizeof(GV_KGHop));
+        if (t == NULL) {
+            h->failed = 1;
+            return 1;
+        }
+        h->hops = t;
+        h->cap = nc;
+    }
+    h->hops[h->count++] = *hop;
+    return 0;
+}
+
+/** @brief Collect the hops of @p id (dir > 0 outgoing, 0 both); predicates stay valid while the graph lock is held. */
+static int cg_hops(const GV_KnowledgeGraph *kg, uint64_t id, int dir, CG_Hops *out) {
+    out->count = 0;
+    out->failed = 0;
+    if (kg_for_each_hop(kg, id, dir, NULL, cg_hop_collect, out) < 0 || out->failed) return -1;
+    return 0;
+}
+
+typedef struct {
+    uint64_t object;
+    uint64_t relation_id;
+} CG_EdgeProbe;
+
+static int cg_edge_probe(const GV_KGHop *hop, void *ctx) {
+    CG_EdgeProbe *p = (CG_EdgeProbe *)ctx;
+    if (hop->neighbor_id != p->object) return 0;
+    p->relation_id = hop->relation_id;
+    return 1;
+}
+
+/** @brief Bump the mention count and update time of an entity or relation. */
+static void cg_touch(GV_KnowledgeGraph *kg, int is_rel, uint64_t id, int64_t now) {
+    if (is_rel) {
+        int64_t m = kg_get_relation_prop_int64(kg, id, CG_PROP_MENTIONS, 0);
+        kg_set_relation_prop_int64(kg, id, CG_PROP_MENTIONS, m + 1);
+        kg_set_relation_prop_int64(kg, id, CG_PROP_UPDATED, now);
+    } else {
+        int64_t m = kg_get_entity_prop_int64(kg, id, CG_PROP_MENTIONS, 0);
+        kg_set_entity_prop_int64(kg, id, CG_PROP_MENTIONS, m + 1);
+        kg_set_entity_prop_int64(kg, id, CG_PROP_UPDATED, now);
+    }
+}
+
+/** @brief With no configured dimension, let the first embedding into an empty KG set the indexed dimension. */
+static void cg_pin_dimension_wlocked(GV_ContextGraph *graph, size_t dim) {
+    GV_KnowledgeGraph *kg = graph->kg;
+    if (graph->config.embedding_dimension != 0 || kg->config.embedding_dimension == dim) return;
+    kg_lock_write(kg);
+    if (kg->g->node_count == 0 && kg->embedding_count == 0) kg->config.embedding_dimension = dim;
+    kg_unlock_write(kg);
+}
+
+/** @brief Insert @p ent or, when a same-named entity in scope exists, count the mention; caller holds the write lock. */
+static void cg_upsert_entity_wlocked(GV_ContextGraph *graph, const GV_GraphEntity *ent,
+                                     const float *generated, size_t generated_dim) {
+    int64_t now = (int64_t)time(NULL);
+    const float *embedding = ent->embedding != NULL && ent->embedding_dim > 0 ? ent->embedding : NULL;
+    size_t dim = embedding != NULL ? ent->embedding_dim : 0;
+    uint64_t id = cg_find_named(graph->kg, ent->name, ent->user_id);
+    if (id != 0) {
+        cg_touch(graph->kg, 0, id, now);
+        if (embedding != NULL) {
+            kg_lock_write(graph->kg);
+            KG_EntityExt *x = kg_entity_ext(graph->kg, id);
+            if (x != NULL) kg_embedding_set(graph->kg, x, embedding, dim);
+            kg_unlock_write(graph->kg);
+        }
+        return;
+    }
+    if (embedding == NULL && generated != NULL) {
+        embedding = generated;
+        dim = generated_dim;
+    }
+    if (embedding != NULL) cg_pin_dimension_wlocked(graph, dim);
+    GV_KnowledgeGraph *kg = graph->kg;
+    id = kg_add_entity(kg, ent->name, cg_type_label(ent->entity_type), embedding, dim);
+    if (id == 0) return;
+    if (ent->user_id != NULL) kg_set_entity_prop(kg, id, CG_PROP_USER, ent->user_id);
+    if (ent->agent_id != NULL) kg_set_entity_prop(kg, id, CG_PROP_AGENT, ent->agent_id);
+    if (ent->run_id != NULL) kg_set_entity_prop(kg, id, CG_PROP_RUN, ent->run_id);
+    kg_set_entity_prop_int64(kg, id, CG_PROP_MENTIONS, 1);
+    kg_set_entity_prop_int64(kg, id, CG_PROP_UPDATED, now);
+}
+
 int context_graph_add_entities(GV_ContextGraph *graph,
                                   const GV_GraphEntity *entities,
                                   size_t entity_count) {
     if (graph == NULL || entities == NULL) {
         return -1;
     }
-    
-    pthread_mutex_lock(&graph->mutex);
-    
     for (size_t i = 0; i < entity_count; i++) {
         const GV_GraphEntity *ent = &entities[i];
-        
-        size_t hash = hash_str(ent->name) % graph->entity_table_size;
-        EntityNode *node = graph->entity_table[hash];
-        EntityNode *found = NULL;
-        
-        while (node != NULL) {
-            if (strcmp(node->entity.name, ent->name) == 0 &&
-                (ent->user_id == NULL || node->entity.user_id == NULL ||
-                 strcmp(node->entity.user_id, ent->user_id) == 0)) {
-                found = node;
-                break;
-            }
-            node = node->next;
+        if (ent->name == NULL) {
+            continue;
         }
-        
-        if (found != NULL) {
-            found->entity.updated = time(NULL);
-            found->entity.mentions++;
-            if (ent->embedding != NULL && ent->embedding_dim > 0) {
-                gv_free(found->entity.embedding);
-                found->entity.embedding = (float *)gv_alloc(ent->embedding_dim * sizeof(float));
-                if (found->entity.embedding != NULL) {
-                    memcpy(found->entity.embedding, ent->embedding, ent->embedding_dim * sizeof(float));
-                    found->entity.embedding_dim = ent->embedding_dim;
-                }
+        float *generated = NULL;
+        size_t generated_dim = 0;
+        if (ent->embedding == NULL || ent->embedding_dim == 0) {
+            pthread_rwlock_rdlock(&graph->lock);
+            int known = cg_find_named(graph->kg, ent->name, ent->user_id) != 0;
+            pthread_rwlock_unlock(&graph->lock);
+            if (!known) {
+                generated = cg_embed(graph, ent->name, &generated_dim);
             }
-        } else {
-            EntityNode *new_node = (EntityNode *)gv_calloc(1, sizeof(EntityNode));
-            if (new_node == NULL) {
-                continue;
-            }
-            
-            new_node->entity_id = generate_entity_id(graph->next_entity_id++);
-            if (new_node->entity_id == NULL) {
-                gv_free(new_node);
-                continue;
-            }
-            
-            new_node->entity.entity_id = gv_dup_cstr(new_node->entity_id);
-            new_node->entity.name = gv_dup_cstr(ent->name);
-            new_node->entity.entity_type = ent->entity_type;
-            new_node->entity.created = time(NULL);
-            new_node->entity.updated = time(NULL);
-            new_node->entity.mentions = 1;
-            
-            if (ent->user_id != NULL) {
-                new_node->entity.user_id = gv_dup_cstr(ent->user_id);
-            }
-            if (ent->agent_id != NULL) {
-                new_node->entity.agent_id = gv_dup_cstr(ent->agent_id);
-            }
-            if (ent->run_id != NULL) {
-                new_node->entity.run_id = gv_dup_cstr(ent->run_id);
-            }
-            
-            if (ent->embedding != NULL && ent->embedding_dim > 0) {
-                new_node->entity.embedding = (float *)gv_alloc(ent->embedding_dim * sizeof(float));
-                if (new_node->entity.embedding != NULL) {
-                    memcpy(new_node->entity.embedding, ent->embedding, ent->embedding_dim * sizeof(float));
-                    new_node->entity.embedding_dim = ent->embedding_dim;
-                }
-            } else {
-                GV_EmbeddingService *embedding_service = (GV_EmbeddingService *)graph->config.embedding_service;
-                if (embedding_service != NULL) {
-                    size_t dim = 0;
-                    float *embedding = NULL;
-                    if (embedding_generate(embedding_service, new_node->entity.name, &dim, &embedding) == 0) {
-                        new_node->entity.embedding = embedding;
-                        new_node->entity.embedding_dim = dim;
-                        if (graph->config.embedding_dimension == 0) {
-                            graph->config.embedding_dimension = dim;
-                        }
-                    }
-                } else if (graph->config.embedding_callback != NULL) {
-                    size_t dim = graph->config.embedding_dimension;
-                    float *embedding = graph->config.embedding_callback(new_node->entity.name, &dim, graph->config.embedding_user_data);
-                    if (embedding != NULL && dim > 0) {
-                        new_node->entity.embedding = embedding;
-                        new_node->entity.embedding_dim = dim;
-                        if (graph->config.embedding_dimension == 0) {
-                            graph->config.embedding_dimension = dim;
-                        }
-                    }
-                }
-            }
-            
-            new_node->next = graph->entity_table[hash];
-            graph->entity_table[hash] = new_node;
         }
+        pthread_rwlock_wrlock(&graph->lock);
+        cg_upsert_entity_wlocked(graph, ent, generated, generated_dim);
+        pthread_rwlock_unlock(&graph->lock);
+        gv_free(generated);
     }
-    
-    pthread_mutex_unlock(&graph->mutex);
     return 0;
 }
 
@@ -698,61 +722,108 @@ int context_graph_add_relationships(GV_ContextGraph *graph,
     if (graph == NULL || relationships == NULL) {
         return -1;
     }
-    
-    pthread_mutex_lock(&graph->mutex);
-    
+    pthread_rwlock_wrlock(&graph->lock);
+    GV_KnowledgeGraph *kg = graph->kg;
+    int64_t now = (int64_t)time(NULL);
     for (size_t i = 0; i < relationship_count; i++) {
         const GV_GraphRelationship *rel = &relationships[i];
-        
-        size_t hash = hash_str(rel->source_entity_id) % graph->relationship_table_size;
-        RelationshipNode *node = graph->relationship_table[hash];
-        RelationshipNode *found = NULL;
-        
-        while (node != NULL) {
-            /* NULL-guard every field: relationships parsed from JSON can carry a
-             * NULL source/destination/type, and strcmp(NULL, ...) crashes. */
-            if (node->relationship.source_entity_id && rel->source_entity_id &&
-                node->relationship.destination_entity_id && rel->destination_entity_id &&
-                node->relationship.relationship_type && rel->relationship_type &&
-                strcmp(node->relationship.source_entity_id, rel->source_entity_id) == 0 &&
-                strcmp(node->relationship.destination_entity_id, rel->destination_entity_id) == 0 &&
-                strcmp(node->relationship.relationship_type, rel->relationship_type) == 0) {
-                found = node;
-                break;
-            }
-            node = node->next;
+        const char *type = rel->relationship_type != NULL ? rel->relationship_type : CG_DEFAULT_PREDICATE;
+        uint64_t src = cg_resolve(kg, rel->source_entity_id);
+        uint64_t dst = cg_resolve(kg, rel->destination_entity_id);
+        if (src == 0 || dst == 0) {
+            continue;
         }
-        
-        if (found != NULL) {
-            found->relationship.updated = time(NULL);
-            found->relationship.mentions++;
-        } else {
-            RelationshipNode *new_node = (RelationshipNode *)gv_calloc(1, sizeof(RelationshipNode));
-            if (new_node == NULL) {
-                continue;
-            }
-            
-            new_node->relationship_id = generate_relationship_id(graph->next_relationship_id++);
-            if (new_node->relationship_id == NULL) {
-                gv_free(new_node);
-                continue;
-            }
-            
-            new_node->relationship.relationship_id = gv_dup_cstr(new_node->relationship_id);
-            new_node->relationship.source_entity_id = gv_dup_cstr(rel->source_entity_id);
-            new_node->relationship.destination_entity_id = gv_dup_cstr(rel->destination_entity_id);
-            new_node->relationship.relationship_type = gv_dup_cstr(rel->relationship_type);
-            new_node->relationship.created = time(NULL);
-            new_node->relationship.updated = time(NULL);
-            new_node->relationship.mentions = 1;
-            
-            new_node->next = graph->relationship_table[hash];
-            graph->relationship_table[hash] = new_node;
+        CG_EdgeProbe probe = { dst, 0 };
+        kg_for_each_hop(kg, src, 1, type, cg_edge_probe, &probe);
+        if (probe.relation_id != 0) {
+            cg_touch(kg, 1, probe.relation_id, now);
+            continue;
+        }
+        uint64_t rid = kg_add_relation(kg, src, type, dst, 1.0f);
+        if (rid != 0) {
+            kg_set_relation_prop_int64(kg, rid, CG_PROP_MENTIONS, 1);
+            kg_set_relation_prop_int64(kg, rid, CG_PROP_UPDATED, now);
         }
     }
-    
-    pthread_mutex_unlock(&graph->mutex);
+    pthread_rwlock_unlock(&graph->lock);
     return 0;
+}
+
+typedef struct {
+    uint64_t id;
+    float similarity;
+} CG_Scored;
+
+static int cg_scored_desc(const void *a, const void *b) {
+    float x = ((const CG_Scored *)a)->similarity, y = ((const CG_Scored *)b)->similarity;
+    return (x < y) - (x > y);
+}
+
+/** @brief Entities ranked by cosine similarity to @p query, best first (caller holds the read lock). */
+static int cg_rank(const GV_KnowledgeGraph *kg, const float *query, size_t dim,
+                   CG_Scored **out, size_t *out_count) {
+    *out = NULL;
+    *out_count = 0;
+    if (dim == kg->config.embedding_dimension) {
+        size_t k = kg->embedding_count;
+        if (k == 0) return 0;
+        GV_KGSearchResult *res = (GV_KGSearchResult *)gv_calloc(k, sizeof(GV_KGSearchResult));
+        CG_Scored *scored = (CG_Scored *)gv_alloc(k * sizeof(CG_Scored));
+        int n = res != NULL && scored != NULL ? kg_search_similar(kg, query, dim, k, res) : -1;
+        for (int i = 0; i < n; i++) {
+            scored[i].id = res[i].entity_id;
+            scored[i].similarity = res[i].similarity;
+        }
+        if (n > 0) kg_free_search_results(res, (size_t)n);
+        gv_free(res);
+        if (n < 0) {
+            gv_free(scored);
+            return -1;
+        }
+        *out = scored;
+        *out_count = (size_t)n;
+        return 0;
+    }
+    size_t total = kg->g->node_count;
+    if (total == 0) return 0;
+    uint64_t *ids = (uint64_t *)gv_alloc(total * sizeof(uint64_t));
+    CG_Scored *scored = (CG_Scored *)gv_alloc(total * sizeof(CG_Scored));
+    if (ids == NULL || scored == NULL) {
+        gv_free(ids);
+        gv_free(scored);
+        return -1;
+    }
+    int n = kg_all_entity_ids(kg, ids, total);
+    size_t count = 0;
+    for (int i = 0; i < n; i++) {
+        const GV_KGEntity *e = kg_get_entity(kg, ids[i]);
+        if (e != NULL && e->embedding != NULL && e->dimension == dim) {
+            scored[count].id = ids[i];
+            scored[count].similarity = cosine_similarity(query, e->embedding, dim);
+            count++;
+        }
+    }
+    gv_free(ids);
+    if (count > 1) qsort(scored, count, sizeof(CG_Scored), cg_scored_desc);
+    *out = scored;
+    *out_count = count;
+    return 0;
+}
+
+/** @brief Whether string property @p key of entity @p id equals @p want (NULL @p want matches anything). */
+static int cg_prop_is(const GV_KnowledgeGraph *kg, uint64_t id, const char *key, const char *want) {
+    if (want == NULL) return 1;
+    const char *have = kg_get_entity_prop(kg, id, key);
+    return have != NULL && strcmp(have, want) == 0;
+}
+
+/** @brief Fill @p r with an owned copy of one (source, type, destination) triple. */
+static void cg_emit(GV_GraphQueryResult *r, const char *source, const char *type,
+                    const char *destination, float similarity) {
+    r->source_name = gv_dup_cstr(source);
+    r->relationship_type = gv_dup_cstr(type);
+    r->destination_name = gv_dup_cstr(destination);
+    r->similarity = similarity;
 }
 
 int context_graph_search(GV_ContextGraph *graph,
@@ -766,125 +837,44 @@ int context_graph_search(GV_ContextGraph *graph,
     if (graph == NULL || query_embedding == NULL || results == NULL) {
         return -1;
     }
-    
-    pthread_mutex_lock(&graph->mutex);
-    
-    size_t result_count = 0;
-    
-    for (size_t i = 0; i < graph->entity_table_size && result_count < max_results; i++) {
-        EntityNode *node = graph->entity_table[i];
-        while (node != NULL && result_count < max_results) {
-            if (user_id != NULL && (node->entity.user_id == NULL || strcmp(node->entity.user_id, user_id) != 0)) {
-                node = node->next;
-                continue;
+    if (max_results == 0 || embedding_dim == 0) {
+        return 0;
+    }
+    pthread_rwlock_rdlock(&graph->lock);
+    const GV_KnowledgeGraph *kg = graph->kg;
+    CG_Scored *ranked = NULL;
+    size_t ranked_count = 0;
+    if (cg_rank(kg, query_embedding, embedding_dim, &ranked, &ranked_count) != 0) {
+        pthread_rwlock_unlock(&graph->lock);
+        return -1;
+    }
+    size_t count = 0;
+    CG_Hops hops = { 0 };
+    for (size_t i = 0; i < ranked_count && count < max_results; i++) {
+        if ((double)ranked[i].similarity < graph->config.similarity_threshold) {
+            break;
+        }
+        uint64_t id = ranked[i].id;
+        if (!cg_prop_is(kg, id, CG_PROP_USER, user_id) || !cg_prop_is(kg, id, CG_PROP_AGENT, agent_id) ||
+            !cg_prop_is(kg, id, CG_PROP_RUN, run_id)) {
+            continue;
+        }
+        const GV_KGEntity *source = kg_get_entity(kg, id);
+        if (source == NULL || cg_hops(kg, id, 1, &hops) != 0) {
+            continue;
+        }
+        for (size_t j = 0; j < hops.count && count < max_results; j++) {
+            const GV_KGEntity *dest = kg_get_entity(kg, hops.hops[j].neighbor_id);
+            if (dest != NULL) {
+                cg_emit(&results[count++], source->name, hops.hops[j].predicate, dest->name,
+                        ranked[i].similarity);
             }
-            if (agent_id != NULL && (node->entity.agent_id == NULL || strcmp(node->entity.agent_id, agent_id) != 0)) {
-                node = node->next;
-                continue;
-            }
-            if (run_id != NULL && (node->entity.run_id == NULL || strcmp(node->entity.run_id, run_id) != 0)) {
-                node = node->next;
-                continue;
-            }
-            
-            if (node->entity.embedding != NULL && node->entity.embedding_dim == embedding_dim) {
-                float similarity = cosine_similarity(query_embedding, node->entity.embedding, embedding_dim);
-                
-                if (similarity >= graph->config.similarity_threshold) {
-                    size_t rel_hash = hash_str(node->entity_id) % graph->relationship_table_size;
-                    RelationshipNode *rel_node = graph->relationship_table[rel_hash];
-                    
-                    while (rel_node != NULL && result_count < max_results) {
-                        if (strcmp(rel_node->relationship.source_entity_id, node->entity_id) == 0) {
-                            EntityNode *dest_node = NULL;
-                            for (size_t j = 0; j < graph->entity_table_size; j++) {
-                                EntityNode *n = graph->entity_table[j];
-                                while (n != NULL) {
-                                    if (strcmp(n->entity_id, rel_node->relationship.destination_entity_id) == 0) {
-                                        dest_node = n;
-                                        break;
-                                    }
-                                    n = n->next;
-                                }
-                                if (dest_node != NULL) {
-                                    break;
-                                }
-                            }
-                            
-                            if (dest_node != NULL) {
-                                results[result_count].source_name = gv_dup_cstr(node->entity.name);
-                                results[result_count].relationship_type = gv_dup_cstr(rel_node->relationship.relationship_type);
-                                results[result_count].destination_name = gv_dup_cstr(dest_node->entity.name);
-                                results[result_count].similarity = similarity;
-                                result_count++;
-                            }
-                        }
-                        rel_node = rel_node->next;
-                    }
-                }
-            }
-            
-            node = node->next;
         }
     }
-    
-    pthread_mutex_unlock(&graph->mutex);
-    return (int)result_count;
-}
-
-static EntityNode *find_entity_by_id(GV_ContextGraph *graph, const char *entity_id) {
-    if (graph == NULL || entity_id == NULL) {
-        return NULL;
-    }
-    
-    size_t hash = hash_str(entity_id) % graph->entity_table_size;
-    EntityNode *node = graph->entity_table[hash];
-    while (node != NULL) {
-        if (strcmp(node->entity_id, entity_id) == 0) {
-            return node;
-        }
-        node = node->next;
-    }
-    return NULL;
-}
-
-static void get_entity_relationships(GV_ContextGraph *graph, const char *entity_id,
-                                     RelationshipNode **out_rels, size_t *out_count, size_t max_count) {
-    if (graph == NULL || entity_id == NULL || out_rels == NULL || out_count == NULL) {
-        return;
-    }
-    
-    *out_count = 0;
-    size_t hash = hash_str(entity_id) % graph->relationship_table_size;
-    RelationshipNode *node = graph->relationship_table[hash];
-    
-    while (node != NULL && *out_count < max_count) {
-        if (strcmp(node->relationship.source_entity_id, entity_id) == 0) {
-            out_rels[*out_count] = node;
-            (*out_count)++;
-        }
-        node = node->next;
-    }
-    
-    for (size_t i = 0; i < graph->relationship_table_size && *out_count < max_count; i++) {
-        RelationshipNode *n = graph->relationship_table[i];
-        while (n != NULL && *out_count < max_count) {
-            if (strcmp(n->relationship.destination_entity_id, entity_id) == 0) {
-                int found = 0;
-                for (size_t j = 0; j < *out_count; j++) {
-                    if (out_rels[j] == n) {
-                        found = 1;
-                        break;
-                    }
-                }
-                if (!found) {
-                    out_rels[*out_count] = n;
-                    (*out_count)++;
-                }
-            }
-            n = n->next;
-        }
-    }
+    gv_free(hops.hops);
+    gv_free(ranked);
+    pthread_rwlock_unlock(&graph->lock);
+    return (int)count;
 }
 
 int context_graph_get_related(GV_ContextGraph *graph,
@@ -895,111 +885,81 @@ int context_graph_get_related(GV_ContextGraph *graph,
     if (graph == NULL || entity_id == NULL || results == NULL) {
         return -1;
     }
-    
-    pthread_mutex_lock(&graph->mutex);
-    
-    size_t result_count = 0;
-    
-    EntityNode *start_entity = find_entity_by_id(graph, entity_id);
-    if (start_entity == NULL) {
-        pthread_mutex_unlock(&graph->mutex);
+    pthread_rwlock_rdlock(&graph->lock);
+    const GV_KnowledgeGraph *kg = graph->kg;
+    uint64_t start = cg_resolve(kg, entity_id);
+    if (start == 0 || max_depth == 0 || max_results == 0) {
+        pthread_rwlock_unlock(&graph->lock);
         return 0;
     }
-    
-    typedef struct {
-        const char *entity_id;
-        size_t depth;
-    } QueueItem;
-    
-    QueueItem *queue = (QueueItem *)gv_alloc(max_results * 2 * sizeof(QueueItem));
-    if (queue == NULL) {
-        pthread_mutex_unlock(&graph->mutex);
-        return -1;
+    GV_IdBitmap *visited = gv_id_bitmap_create();
+    GV_IdBitmap *emitted = gv_id_bitmap_create();
+    uint64_t *frontier = (uint64_t *)gv_alloc(sizeof(uint64_t));
+    uint64_t *next = NULL;
+    size_t frontier_count = 1, frontier_cap = 1, next_count = 0, next_cap = 0;
+    CG_Hops hops = { 0 };
+    int rc = 0;
+    size_t count = 0;
+    if (visited == NULL || emitted == NULL || frontier == NULL || gv_id_bitmap_add(visited, start) < 0) {
+        rc = -1;
+        goto done;
     }
-    
-    size_t queue_front = 0;
-    size_t queue_back = 0;
-    /* Track visited entities by id, not by hash bucket: two distinct ids that
-     * collide to the same bucket would otherwise make the second be skipped,
-     * silently omitting reachable relationships. Ids are graph-owned and stable
-     * for the duration of this locked BFS. */
-    /* Size visited like the queue: visited_count grows in lockstep with enqueues
-     * (bounded by max_results*2), so the old entity_table_size*100 sizing could be
-     * SMALLER than the fill bound and overflow for large max_results. */
-    const char **visited = (const char **)gv_calloc(max_results * 2, sizeof(const char *));
-    if (visited == NULL) {
-        gv_free(queue);
-        pthread_mutex_unlock(&graph->mutex);
-        return -1;
-    }
-    
-    queue[queue_back].entity_id = entity_id;
-    queue[queue_back].depth = 0;
-    queue_back++;
-    
-    size_t visited_count = 0;
-    visited[visited_count++] = entity_id;
-    
-    while (queue_front < queue_back && result_count < max_results) {
-        QueueItem current = queue[queue_front++];
-        
-        if (current.depth >= max_depth) {
-            continue;
-        }
-        
-        RelationshipNode *rels[100];
-        size_t rel_count = 0;
-        get_entity_relationships(graph, current.entity_id, rels, &rel_count, 100);
-        
-        for (size_t i = 0; i < rel_count && result_count < max_results; i++) {
-            RelationshipNode *rel = rels[i];
-            const char *next_entity_id = NULL;
-            EntityNode *next_entity = NULL;
-            
-            if (strcmp(rel->relationship.source_entity_id, current.entity_id) == 0) {
-                next_entity_id = rel->relationship.destination_entity_id;
-            } else {
-                next_entity_id = rel->relationship.source_entity_id;
+    frontier[0] = start;
+    for (size_t depth = 0; depth < max_depth && frontier_count > 0 && count < max_results; depth++) {
+        float similarity = 1.0f / ((float)depth + 1.0f);
+        next_count = 0;
+        for (size_t f = 0; f < frontier_count && count < max_results; f++) {
+            uint64_t id = frontier[f];
+            if (cg_hops(kg, id, 0, &hops) != 0) {
+                rc = -1;
+                goto done;
             }
-            
-            next_entity = find_entity_by_id(graph, next_entity_id);
-            if (next_entity == NULL) {
-                continue;
-            }
-            
-            int already_visited = 0;
-            for (size_t j = 0; j < visited_count; j++) {
-                if (visited[j] && next_entity_id && strcmp(visited[j], next_entity_id) == 0) {
-                    already_visited = 1;
-                    break;
+            for (size_t j = 0; j < hops.count && count < max_results; j++) {
+                const GV_KGHop *hop = &hops.hops[j];
+                if (!gv_id_bitmap_contains(emitted, hop->relation_id)) {
+                    gv_id_bitmap_add(emitted, hop->relation_id);
+                    const GV_KGEntity *a = kg_get_entity(kg, hop->outgoing ? id : hop->neighbor_id);
+                    const GV_KGEntity *b = kg_get_entity(kg, hop->outgoing ? hop->neighbor_id : id);
+                    if (a != NULL && b != NULL) {
+                        cg_emit(&results[count++], a->name, hop->predicate, b->name, similarity);
+                    }
+                }
+                if (depth + 1 < max_depth && !gv_id_bitmap_contains(visited, hop->neighbor_id)) {
+                    if (next_count == next_cap) {
+                        size_t nc = next_cap ? next_cap * 2 : 16;
+                        uint64_t *t = (uint64_t *)gv_realloc(next, nc * sizeof(uint64_t));
+                        if (t == NULL) {
+                            rc = -1;
+                            goto done;
+                        }
+                        next = t;
+                        next_cap = nc;
+                    }
+                    gv_id_bitmap_add(visited, hop->neighbor_id);
+                    next[next_count++] = hop->neighbor_id;
                 }
             }
-            
-            EntityNode *source_entity = find_entity_by_id(graph, rel->relationship.source_entity_id);
-            EntityNode *dest_entity = find_entity_by_id(graph, rel->relationship.destination_entity_id);
-            
-            if (source_entity != NULL && dest_entity != NULL) {
-                results[result_count].source_name = gv_dup_cstr(source_entity->entity.name);
-                results[result_count].relationship_type = gv_dup_cstr(rel->relationship.relationship_type);
-                results[result_count].destination_name = gv_dup_cstr(dest_entity->entity.name);
-                results[result_count].similarity = 1.0f / (current.depth + 1.0f);  // Decay with depth
-                result_count++;
-            }
-            
-            if (!already_visited && current.depth + 1 < max_depth && queue_back < max_results * 2) {
-                queue[queue_back].entity_id = next_entity_id;
-                queue[queue_back].depth = current.depth + 1;
-                queue_back++;
-                visited[visited_count++] = next_entity_id;
-            }
         }
+        uint64_t *swap = frontier;
+        size_t swap_cap = frontier_cap;
+        frontier = next;
+        frontier_cap = next_cap;
+        frontier_count = next_count;
+        next = swap;
+        next_cap = swap_cap;
     }
-    
-    gv_free(queue);
-    gv_free(visited);
-    
-    pthread_mutex_unlock(&graph->mutex);
-    return (int)result_count;
+done:
+    gv_free(hops.hops);
+    gv_free(frontier);
+    gv_free(next);
+    gv_id_bitmap_free(visited);
+    gv_id_bitmap_free(emitted);
+    pthread_rwlock_unlock(&graph->lock);
+    if (rc != 0) {
+        for (size_t i = 0; i < count; i++) graph_query_result_free(&results[i]);
+        return -1;
+    }
+    return (int)count;
 }
 
 int context_graph_delete_entities(GV_ContextGraph *graph,
@@ -1008,28 +968,14 @@ int context_graph_delete_entities(GV_ContextGraph *graph,
     if (graph == NULL || entity_ids == NULL) {
         return -1;
     }
-    
-    pthread_mutex_lock(&graph->mutex);
-    
+    pthread_rwlock_wrlock(&graph->lock);
     for (size_t i = 0; i < entity_count; i++) {
-        size_t hash = hash_str(entity_ids[i]) % graph->entity_table_size;
-        EntityNode **node_ptr = &graph->entity_table[hash];
-        EntityNode *node = *node_ptr;
-        
-        while (node != NULL) {
-            if (strcmp(node->entity_id, entity_ids[i]) == 0) {
-                *node_ptr = node->next;
-                graph_entity_free(&node->entity);
-                gv_free(node->entity_id);
-                gv_free(node);
-                break;
-            }
-            node_ptr = &node->next;
-            node = *node_ptr;
+        uint64_t id = cg_parse_id(entity_ids[i], ENTITY_ID_PREFIX);
+        if (id != 0) {
+            kg_remove_entity(graph->kg, id);
         }
     }
-    
-    pthread_mutex_unlock(&graph->mutex);
+    pthread_rwlock_unlock(&graph->lock);
     return 0;
 }
 
@@ -1039,30 +985,14 @@ int context_graph_delete_relationships(GV_ContextGraph *graph,
     if (graph == NULL || relationship_ids == NULL) {
         return -1;
     }
-    
-    pthread_mutex_lock(&graph->mutex);
-    
+    pthread_rwlock_wrlock(&graph->lock);
     for (size_t i = 0; i < relationship_count; i++) {
-        for (size_t j = 0; j < graph->relationship_table_size; j++) {
-            RelationshipNode **node_ptr = &graph->relationship_table[j];
-            RelationshipNode *node = *node_ptr;
-            
-            while (node != NULL) {
-                if (strcmp(node->relationship_id, relationship_ids[i]) == 0) {
-                    *node_ptr = node->next;
-                    graph_relationship_free(&node->relationship);
-                    gv_free(node->relationship_id);
-                    gv_free(node);
-                    goto next_relationship;
-                }
-                node_ptr = &node->next;
-                node = *node_ptr;
-            }
+        uint64_t id = cg_parse_id(relationship_ids[i], RELATIONSHIP_ID_PREFIX);
+        if (id != 0) {
+            kg_remove_relation(graph->kg, id);
         }
-        next_relationship:;
     }
-    
-    pthread_mutex_unlock(&graph->mutex);
+    pthread_rwlock_unlock(&graph->lock);
     return 0;
 }
 
@@ -1070,7 +1000,6 @@ void graph_entity_free(GV_GraphEntity *entity) {
     if (entity == NULL) {
         return;
     }
-    
     gv_free(entity->entity_id);
     gv_free(entity->name);
     gv_free(entity->embedding);
@@ -1084,7 +1013,6 @@ void graph_relationship_free(GV_GraphRelationship *relationship) {
     if (relationship == NULL) {
         return;
     }
-    
     gv_free(relationship->relationship_id);
     gv_free(relationship->source_entity_id);
     gv_free(relationship->destination_entity_id);
@@ -1096,10 +1024,8 @@ void graph_query_result_free(GV_GraphQueryResult *result) {
     if (result == NULL) {
         return;
     }
-    
     gv_free(result->source_name);
     gv_free(result->relationship_type);
     gv_free(result->destination_name);
     memset(result, 0, sizeof(GV_GraphQueryResult));
 }
-

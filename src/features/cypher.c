@@ -6,6 +6,10 @@
  * MERGE, SET, DELETE, RETURN) -> match patterns into binding rows via
  * backtracking DFS -> evaluate WHERE -> project (aggregate/distinct/order/limit)
  * or apply updates.
+ *
+ * A query runs under one knowledge-graph lock (read for read-only queries,
+ * write when it mutates), so every KG access goes through the *_locked API and
+ * interior pointers stay valid for the whole query.
  */
 #include "features/cypher.h"
 #include "features/cypher_vector.h"
@@ -21,6 +25,13 @@
 #include <math.h>
 #include <time.h>
 #include "features/cypher_internal.h"
+#include "features/knowledge_graph_internal.h"
+#include "features/query_rows.h"
+#include "core/id_bitmap.h"
+#include "core/numfmt.h"
+#include <stdint.h>
+
+#define CY_MAXPAT 16
 
 /* engine */
 
@@ -30,7 +41,34 @@ struct GV_CypherEngine {
     char **idx_label; char **idx_prop; size_t nidx; /* tracked CREATE INDEX declarations */
 };
 /* Current engine during a run() (for parameters + EXISTS pattern eval). */
-static GV_CypherEngine *g_eng = NULL;
+static _Thread_local GV_CypherEngine *g_eng = NULL;
+
+typedef struct { char **v; size_t n, cap; } CyNames;
+static _Thread_local CyNames *g_names = NULL;
+
+/** @brief Interned copy of @p var (NULL on OOM or outside a query). */
+static const char *cy_intern(const char *var) {
+    CyNames *nm = g_names;
+    if (!var || !nm) return NULL;
+    for (size_t i = 0; i < nm->n; i++)
+        if (strcmp(nm->v[i], var) == 0) return nm->v[i];
+    if (nm->n == nm->cap) {
+        size_t nc = nm->cap ? nm->cap * 2 : 16;
+        char **t = (char **)gv_realloc(nm->v, nc * sizeof(char *));
+        if (!t) return NULL;
+        nm->v = t; nm->cap = nc;
+    }
+    char *d = gv_dup_cstr(var);
+    if (!d) return NULL;
+    nm->v[nm->n++] = d;
+    return d;
+}
+
+static void cy_names_free(CyNames *nm) {
+    for (size_t i = 0; i < nm->n; i++) gv_free(nm->v[i]);
+    gv_free(nm->v);
+    nm->v = NULL; nm->n = nm->cap = 0;
+}
 const char *cy_param_lookup(const char *name) {
     if (!g_eng || !name) return NULL;
     for (size_t i = 0; i < g_eng->nparam; i++)
@@ -38,12 +76,12 @@ const char *cy_param_lookup(const char *name) {
     return NULL;
 }
 
-typedef struct { char *var; int is_rel; int is_val; uint64_t id; char *pred; } Bind; /* is_val: pred holds a scalar value (UNWIND/WITH) */
+typedef struct { const char *var; int is_rel; int is_val; uint64_t id; char *pred; } Bind;
 typedef struct { Bind *b; size_t n, cap; } Row;
 typedef struct { Row *r; size_t n, cap; } RowSet;
 
 static void row_free(Row *rw) {
-    for (size_t i = 0; i < rw->n; i++) { gv_free(rw->b[i].var); gv_free(rw->b[i].pred); }
+    for (size_t i = 0; i < rw->n; i++) gv_free(rw->b[i].pred);
     gv_free(rw->b); rw->b = NULL; rw->n = rw->cap = 0;
 }
 static Row row_copy(const Row *s) {
@@ -53,7 +91,7 @@ static Row row_copy(const Row *s) {
     if (!d.b) { d.cap = 0; d.n = 0; return d; } /* OOM: degrade to empty row; cap==0 keeps binds consistent */
     d.cap = cap;
     for (size_t i = 0; i < s->n; i++) {
-        d.b[i].var = gv_dup_cstr(s->b[i].var);
+        d.b[i].var = s->b[i].var;
         d.b[i].is_rel = s->b[i].is_rel;
         d.b[i].is_val = s->b[i].is_val;
         d.b[i].id = s->b[i].id;
@@ -76,40 +114,59 @@ static int row_proj_eq(const Row *a, const Row *b) {
     }
     return 1;
 }
+/** @brief Hash of a row's bindings, consistent with row_proj_eq. */
+static uint64_t row_proj_hash(const Row *r) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < r->n; i++) {
+        const Bind *x = &r->b[i];
+        h = gv_hash_str_fold(h, x->var);
+        h = (h ^ (uint64_t)(x->is_rel * 2 + x->is_val)) * 1099511628211ULL;
+        if (x->is_val || x->is_rel) h = gv_hash_str_fold(h, x->pred);
+        if (!x->is_val) h = (h ^ x->id) * 1099511628211ULL;
+    }
+    return h;
+}
+
+/** @brief row_proj_eq over two rows of a RowSet addressed by index. */
+static int row_proj_eq_at(void *ctx, size_t a, size_t b) {
+    const RowSet *rs = (const RowSet *)ctx;
+    return row_proj_eq(&rs->r[a], &rs->r[b]);
+}
+
 static Bind *row_find(const Row *rw, const char *var) {
     if (!var) return NULL;
     for (size_t i = 0; i < rw->n; i++) if (rw->b[i].var && strcmp(rw->b[i].var, var) == 0) return &rw->b[i];
     return NULL;
 }
 static void row_bind_node(Row *rw, const char *var, uint64_t id) {
-    if (!var) return;
+    if (!(var = cy_intern(var))) return;
     if (rw->n == rw->cap) {
         size_t nc = rw->cap ? rw->cap * 2 : 4;
         Bind *nb = (Bind *)gv_realloc(rw->b, nc * sizeof(Bind));
         if (!nb) return;  /* OOM: skip bind rather than deref NULL */
         rw->b = nb; rw->cap = nc;
     }
-    rw->b[rw->n].var = gv_dup_cstr(var); rw->b[rw->n].is_rel = 0; rw->b[rw->n].is_val = 0; rw->b[rw->n].id = id; rw->b[rw->n].pred = NULL; rw->n++;
+    rw->b[rw->n].var = var; rw->b[rw->n].is_rel = 0; rw->b[rw->n].is_val = 0; rw->b[rw->n].id = id; rw->b[rw->n].pred = NULL; rw->n++;
 }
 static void row_bind_rel(Row *rw, const char *var, const char *pred, uint64_t rel_id) {
-    if (!var) return;
+    if (!(var = cy_intern(var))) return;
     if (rw->n == rw->cap) {
         size_t nc = rw->cap ? rw->cap * 2 : 4;
         Bind *nb = (Bind *)gv_realloc(rw->b, nc * sizeof(Bind));
         if (!nb) return;  /* OOM: skip bind rather than deref NULL */
         rw->b = nb; rw->cap = nc;
     }
-    rw->b[rw->n].var = gv_dup_cstr(var); rw->b[rw->n].is_rel = 1; rw->b[rw->n].is_val = 0; rw->b[rw->n].id = rel_id; rw->b[rw->n].pred = gv_dup_cstr(pred); rw->n++;
+    rw->b[rw->n].var = var; rw->b[rw->n].is_rel = 1; rw->b[rw->n].is_val = 0; rw->b[rw->n].id = rel_id; rw->b[rw->n].pred = gv_dup_cstr(pred); rw->n++;
 }
 static void row_bind_val(Row *rw, const char *var, const char *val) {
-    if (!var) return;
+    if (!(var = cy_intern(var))) return;
     if (rw->n == rw->cap) {
         size_t nc = rw->cap ? rw->cap * 2 : 4;
         Bind *nb = (Bind *)gv_realloc(rw->b, nc * sizeof(Bind));
         if (!nb) return;  /* OOM: skip this bind rather than deref NULL */
         rw->b = nb; rw->cap = nc;
     }
-    rw->b[rw->n].var = gv_dup_cstr(var); rw->b[rw->n].is_rel = 0; rw->b[rw->n].is_val = 1; rw->b[rw->n].id = 0; rw->b[rw->n].pred = gv_dup_cstr(val); rw->n++;
+    rw->b[rw->n].var = var; rw->b[rw->n].is_rel = 0; rw->b[rw->n].is_val = 1; rw->b[rw->n].id = 0; rw->b[rw->n].pred = gv_dup_cstr(val); rw->n++;
 }
 static void rs_add(RowSet *rs, Row rw) {
     if (rs->n == rs->cap) {
@@ -122,16 +179,10 @@ static void rs_add(RowSet *rs, Row rw) {
 }
 static void rs_free(RowSet *rs) { for (size_t i = 0; i < rs->n; i++) row_free(&rs->r[i]); gv_free(rs->r); rs->r = NULL; rs->n = rs->cap = 0; }
 
-/* Value of a relationship property, or NULL. Walks the relation's property bag. */
 static const char *cy_rel_prop(GV_KnowledgeGraph *kg, uint64_t rel_id, const char *key) {
-    const GV_KGRelation *rr = kg_get_relation(kg, rel_id);
-    if (!rr) return NULL;
-    for (const GV_KGProp *p = rr->properties; p; p = p->next)
-        if (p->key && strcmp(p->key, key) == 0) return p->value.type == GV_PROP_STRING ? p->value.as.s : NULL;
-    return NULL;
+    return kg_get_relation_prop_locked(kg, rel_id, key);
 }
-/* For alternation, kg_for_each_hop can't OR types, so scan all edges (NULL) and
- * filter here; for 0/1 types the hop layer already filtered. */
+/** @brief Edge type for the hop scan; NULL under alternation so rel_type_match filters. */
 static const char *rel_scan_type(const Rel *r) { return r->ntypes > 1 ? NULL : r->type; }
 static int rel_type_match(const Rel *r, const char *pred) {
     if (r->ntypes <= 1) return 1;
@@ -139,7 +190,7 @@ static int rel_type_match(const Rel *r, const char *pred) {
     for (size_t i = 0; i < r->ntypes; i++) if (r->types[i] && strcmp(r->types[i], pred) == 0) return 1;
     return 0;
 }
-/* A matched edge satisfies the pattern's inline relationship-property constraints. */
+/** @brief 1 when edge @p rel_id satisfies the pattern's inline property constraints. */
 static int rel_ok(GV_KnowledgeGraph *kg, const Rel *r, uint64_t rel_id) {
     for (size_t i = 0; i < r->np; i++) {
         const char *pv = cy_rel_prop(kg, rel_id, r->pk[i]);
@@ -148,7 +199,7 @@ static int rel_ok(GV_KnowledgeGraph *kg, const Rel *r, uint64_t rel_id) {
     return 1;
 }
 static int node_ok(GV_KnowledgeGraph *kg, const Node *n, uint64_t id) {
-    const GV_KGEntity *e = kg_get_entity(kg, id);
+    const GV_KGEntity *e = kg_get_entity_locked(kg, id);
     if (!e) return 0;
     if (n->label && (!e->type || strcmp(e->type, n->label) != 0)) return 0;
     /* multi-label: entity type must equal every requested label (they must all
@@ -157,36 +208,72 @@ static int node_ok(GV_KnowledgeGraph *kg, const Node *n, uint64_t id) {
         if (n->labels[i] && (!e->type || strcmp(e->type, n->labels[i]) != 0)) return 0;
     for (size_t i = 0; i < n->np; i++) {
         if (strcmp(n->pk[i], "name") == 0) { if (!e->name || strcmp(e->name, n->pv[i]) != 0) return 0; }
-        else { const char *pv = kg_get_entity_prop(kg, id, n->pk[i]); if (!pv || strcmp(pv, n->pv[i]) != 0) return 0; }
+        else { const char *pv = kg_get_entity_prop_locked(kg, id, n->pk[i]); if (!pv || strcmp(pv, n->pv[i]) != 0) return 0; }
     }
     return 1;
 }
 
-/* Candidate ids for node i given current bindings. Returns count (<=cap). */
-static int node_candidates(GV_CypherEngine *eng, const Node *n, const Row *row,
-                           uint64_t *out, size_t cap) {
+typedef enum { CS_BOUND, CS_NAME, CS_PROP, CS_TYPE, CS_ALL } CySrc;
+
+/** @brief Pick the most selective candidate source for @p n; returns its (upper-bound) size. */
+static size_t cy_node_plan(GV_KnowledgeGraph *kg, const Node *n, const Row *row,
+                           CySrc *src, size_t *pi) {
     Bind *b = row_find(row, n->var);
-    if (b && !b->is_rel) { out[0] = b->id; return 1; }
-    const char *nm = NULL;
-    for (size_t i = 0; i < n->np; i++) if (strcmp(n->pk[i], "name") == 0) nm = n->pv[i];
-    if (nm) return kg_find_entities_by_name(eng->kg, nm, out, cap);
-    if (n->label) return kg_find_entities_by_type(eng->kg, n->label, out, cap);
-    return kg_all_entity_ids(eng->kg, out, cap);
+    *pi = 0;
+    if (b && !b->is_rel) { *src = CS_BOUND; return 1; }
+    size_t best = kg_entity_count_locked(kg);
+    *src = CS_ALL;
+    for (size_t i = 0; i < n->np; i++) {
+        size_t c;
+        CySrc s;
+        if (strcmp(n->pk[i], "name") == 0) {
+            c = kg_name_count_locked(kg, n->pv[i]);
+            s = CS_NAME;
+        } else {
+            long pc = kg_prop_index_count_locked(kg, n->pk[i], n->pv[i]);
+            if (pc < 0) continue;
+            c = (size_t)pc;
+            s = CS_PROP;
+        }
+        if (c < best || *src == CS_ALL) { best = c; *src = s; *pi = i; }
+    }
+    if (n->label) {
+        size_t c = kg_type_count_locked(kg, n->label);
+        if (c < best || *src == CS_ALL) { best = c; *src = CS_TYPE; }
+    }
+    return best;
 }
 
-static int cy_in_arr(const uint64_t *a, int n, uint64_t x) {
-    for (int i = 0; i < n; i++) if (a[i] == x) return 1;
-    return 0;
+/** @brief Candidate ids for pattern node @p n from its most selective source, in a gv_alloc'd buffer; returns the count. */
+static size_t node_candidates(GV_CypherEngine *eng, const Node *n, const Row *row,
+                              uint64_t **out) {
+    CySrc src;
+    size_t pi;
+    size_t cap = cy_node_plan(eng->kg, n, row, &src, &pi);
+    *out = NULL;
+    if (cap == 0) return 0;
+    uint64_t *buf = (uint64_t *)gv_alloc(cap * sizeof(uint64_t));
+    if (!buf) return 0;
+    size_t got = 0;
+    switch (src) {
+        case CS_BOUND: buf[0] = row_find(row, n->var)->id; got = 1; break;
+        case CS_NAME:  got = kg_find_entities_by_name_locked(eng->kg, n->pv[pi], buf, cap); break;
+        case CS_PROP:  got = kg_find_entities_by_prop_locked(eng->kg, n->pk[pi], n->pv[pi], buf, cap); break;
+        case CS_TYPE:  got = kg_find_entities_by_type_locked(eng->kg, n->label, buf, cap); break;
+        case CS_ALL:   got = kg_all_entity_ids_locked(eng->kg, buf, cap); break;
+    }
+    *out = buf;
+    return got;
 }
 
 /*
  * O(1)-per-hop edge expansion.
  *
  * Each pattern edge is expanded by walking the endpoint's pre-linked adjacency
- * arrays via kg_for_each_hop - a pure pointer dereference per neighbour, with no
- * hashing, id->node resolution, triple materialisation or string copies. A hop
- * yields the neighbour id and an interior pointer to the edge predicate (valid
- * for the read-only lifetime of the match), which is all the traversal needs.
+ * arrays - a pure pointer dereference per neighbour, with no hashing, id->node
+ * resolution, triple materialisation or string copies. A hop yields the
+ * neighbour id and an interior pointer to the edge predicate, valid while the
+ * query holds the KG lock.
  */
 typedef struct { uint64_t id; uint64_t rel_id; const char *pred; } CyHop;
 typedef struct {
@@ -217,124 +304,218 @@ static int cy_hop_collect(const GV_KGHop *h, void *ctx) {
 static int cy_expand(GV_KnowledgeGraph *kg, uint64_t id, const char *type,
                      int dir, CyHopVec *vec) {
     vec->buf = NULL; vec->n = 0; vec->cap = 0; vec->oom = 0;
-    /* dir: 1=outgoing, -1=incoming, 0=both - maps directly onto kg_for_each_hop. */
-    kg_for_each_hop(kg, id, dir, type, cy_hop_collect, vec);
+    kg_for_each_hop_locked(kg, id, dir, type, cy_hop_collect, vec);
     return vec->oom ? -1 : 0;
 }
 
-/* BFS: collect nodes reachable from `start` in [minh,maxh] hops via rel type/dir. */
-static void cy_varlen_endpoints(GV_KnowledgeGraph *kg, const Rel *r, uint64_t start,
-                                int dir, int minh, int maxh, uint64_t *out, int *nout, int cap) {
-    *nout = 0;
-    const char *scan_type = rel_scan_type(r);  /* NULL for alternation; filtered per hop below */
-    uint64_t cur[1024]; int ncur = 0; cur[ncur++] = start;
-    uint64_t visited[8192]; int nvis = 0; visited[nvis++] = start;
-    for (int depth = 1; depth <= maxh && ncur > 0; depth++) {
-        uint64_t next[1024]; int nnext = 0;
-        for (int i = 0; i < ncur; i++) {
+/** @brief Nodes first reached from @p start at a BFS depth in [minh,maxh] over edges matching @p r walked in direction @p dir, in a gv_alloc'd buffer; returns the count. */
+static size_t cy_varlen_endpoints(GV_KnowledgeGraph *kg, const Rel *r, int dir, uint64_t start,
+                                  uint64_t **out) {
+    *out = NULL;
+    const char *scan_type = rel_scan_type(r);
+    GV_IdBitmap *seen = gv_id_bitmap_create();
+    size_t cap = 16, n = 0, lo = 0, first = SIZE_MAX;
+    uint64_t *q = (uint64_t *)gv_alloc(cap * sizeof(uint64_t));
+    if (!seen || !q || gv_id_bitmap_add(seen, start) != 0) {
+        gv_id_bitmap_free(seen); gv_free(q); return 0;
+    }
+    q[n++] = start;
+    for (int depth = 1; depth <= r->maxh && lo < n; depth++) {
+        size_t hi = n;
+        if (depth == (r->minh < 1 ? 1 : r->minh)) first = hi;
+        for (size_t i = lo; i < hi; i++) {
             CyHopVec vec;
-            if (cy_expand(kg, cur[i], scan_type, dir, &vec) != 0) { gv_free(vec.buf); continue; }
+            if (cy_expand(kg, q[i], scan_type, dir, &vec) != 0) { gv_free(vec.buf); continue; }
             for (int ti = 0; ti < vec.n; ti++) {
-                /* Apply the SAME per-hop filters as the single-hop path: without
-                 * these a varlen edge like [:A|B {p:'x'}*1..2] traversed every
-                 * edge type and ignored inline relationship-property constraints. */
                 if (!rel_type_match(r, vec.buf[ti].pred)) continue;
                 if (!rel_ok(kg, r, vec.buf[ti].rel_id)) continue;
                 uint64_t other = vec.buf[ti].id;
-                if (!cy_in_arr(visited, nvis, other)) {
-                    if (nvis < 8192) visited[nvis++] = other;
-                    if (nnext < 1024) next[nnext++] = other;
+                if (gv_id_bitmap_contains(seen, other)) continue;
+                if (n == cap) {
+                    uint64_t *nq = (uint64_t *)gv_realloc(q, cap * 2 * sizeof(uint64_t));
+                    if (!nq) continue;
+                    q = nq;
+                    cap *= 2;
                 }
+                if (gv_id_bitmap_add(seen, other) != 0) continue;
+                q[n++] = other;
             }
             gv_free(vec.buf);
         }
-        if (depth >= minh)
-            for (int i = 0; i < nnext; i++)
-                if (*nout < cap && !cy_in_arr(out, *nout, next[i])) out[(*nout)++] = next[i];
-        ncur = nnext;
-        for (int i = 0; i < nnext; i++) cur[i] = next[i];
+        lo = hi;
     }
+    gv_id_bitmap_free(seen);
+    if (first >= n) { gv_free(q); return 0; }
+    memmove(q, q + first, (n - first) * sizeof(uint64_t));
+    *out = q;
+    return n - first;
 }
 
-/* DFS: bind node idx (forced id if forced!=0), traverse rels, emit complete rows. */
-static void dfs(GV_CypherEngine *eng, const Pattern *p, size_t idx, uint64_t forced,
-                Row *cur, RowSet *out) {
-    const Node *n = &p->node[idx];
-    uint64_t cbuf[256]; int cnt;
-    if (forced) { cbuf[0] = forced; cnt = 1; }
-    else cnt = node_candidates(eng, n, cur, cbuf, 256);
-    for (int ci = 0; ci < cnt; ci++) {
-        uint64_t id = cbuf[ci];
-        Bind *bound = row_find(cur, n->var);
-        if (bound && !bound->is_rel && bound->id != id) continue;
-        if (!node_ok(eng->kg, n, id)) continue;
-        Row row2 = row_copy(cur);
-        int added_node = 0;
-        if (n->var && !bound) { row_bind_node(&row2, n->var, id); added_node = 1; }
-        (void)added_node;
-        if (idx + 1 == p->nn) { rs_add(out, row2); continue; }
-        const Rel *r = &p->rel[idx];
+static int eval_expr(GV_KnowledgeGraph *kg, const Expr *e, const Row *row);
+static char *cy_path_encode(char **nodes, size_t nn, char **rels, size_t nr);
 
-        /* Variable-length path: expand endpoints reachable in [minh,maxh] hops. */
-        if (r->varlen) {
-            uint64_t ends[512]; int nends = 0;
-            cy_varlen_endpoints(eng->kg, r, id, r->dir, r->minh, r->maxh, ends, &nends, 512);
-            for (int ei = 0; ei < nends; ei++) {
-                Row row3 = row_copy(&row2);
-                dfs(eng, p, idx + 1, ends[ei], &row3, out);
-                row_free(&row3);
-            }
-            row_free(&row2);
-            continue;
-        }
-
-        /* Expand this edge via O(1)-per-hop adjacency (pointer deref, no copy). */
-        CyHopVec vec;
-        if (cy_expand(eng->kg, id, rel_scan_type(r), r->dir, &vec) != 0) {
-            gv_free(vec.buf); row_free(&row2); continue;
-        }
-        for (int ti = 0; ti < vec.n; ti++) {
-            uint64_t other = vec.buf[ti].id;
-            const char *pred = vec.buf[ti].pred;
-            uint64_t rel_id = vec.buf[ti].rel_id;
-            if (!rel_type_match(r, pred)) continue;              /* alternation :A|B filter */
-            if (!rel_ok(eng->kg, r, rel_id)) continue;           /* inline rel-property filter */
-            /* rel var conflict check */
-            Bind *rb = row_find(&row2, r->var);
-            if (rb && rb->is_rel && rb->pred && strcmp(rb->pred, pred) != 0) continue;
-            Row row3 = row_copy(&row2);
-            if (r->var && !rb) row_bind_rel(&row3, r->var, pred, rel_id);
-            dfs(eng, p, idx + 1, other, &row3, out);
-            row_free(&row3);
-        }
-        gv_free(vec.buf);
-        row_free(&row2);
+/** @brief Bind path variable @p pvar on @p row to the encoded path of pattern @p p's named elements. */
+static void cy_bind_path(Row *row, const Pattern *p, GV_KnowledgeGraph *kg, const char *pvar) {
+    char *nodes[CY_MAXNODE]; size_t nn = 0; char *rels[CY_MAXNODE]; size_t nr = 0;
+    for (size_t i = 0; i < p->nn; i++) {
+        if (p->node[i].var) { Bind *b = row_find(row, p->node[i].var);
+            if (b && !b->is_rel && !b->is_val) { const GV_KGEntity *e = kg_get_entity_locked(kg, b->id); nodes[nn++] = gv_dup_cstr(e && e->name ? e->name : ""); } }
+        if (i + 1 < p->nn && p->rel[i].var) { Bind *b = row_find(row, p->rel[i].var); if (b) rels[nr++] = gv_dup_cstr(b->pred ? b->pred : ""); }
     }
+    char *enc = cy_path_encode(nodes, nn, rels, nr);
+    row_bind_val(row, pvar, enc); gv_free(enc);
+    for (size_t i = 0; i < nn; i++) gv_free(nodes[i]);
+    for (size_t i = 0; i < nr; i++) gv_free(rels[i]);
 }
 
-/* Match a pattern, extending each input row; returns new RowSet. optional=keep unmatched. */
-static RowSet match_pattern(GV_CypherEngine *eng, const Pattern *p, RowSet *in, int optional) {
+typedef struct {
+    GV_CypherEngine *eng;
+    const Pattern   *p;
+    const Row       *in;
+    size_t           order[CY_MAXNODE];
+    uint64_t         nid[CY_MAXNODE];
+    uint64_t         rid[CY_MAXNODE];
+    const char      *rpred[CY_MAXNODE];
+    unsigned char    bound[CY_MAXNODE];
+    RowSet          *out;
+    const char      *pathvar;
+    const Expr      *where;
+    size_t           cap;
+    int              stop;
+} CyMatch;
+
+/** @brief Whether entity @p id may bind pattern position @p pos given earlier bindings. */
+static int cy_node_accept(const CyMatch *m, size_t pos, uint64_t id) {
+    const Node *n = &m->p->node[pos];
+    if (n->var) {
+        Bind *b = row_find(m->in, n->var);
+        if (b && !b->is_rel && b->id != id) return 0;
+        for (size_t j = 0; j < m->p->nn; j++)
+            if (j != pos && m->bound[j] && m->p->node[j].var &&
+                strcmp(m->p->node[j].var, n->var) == 0 && m->nid[j] != id) return 0;
+    }
+    return node_ok(m->eng->kg, n, id);
+}
+
+/** @brief Whether relation @p rel_id may bind pattern edge @p ri given earlier bindings. */
+static int cy_rel_accept(const CyMatch *m, size_t ri, uint64_t rel_id) {
+    const Rel *r = &m->p->rel[ri];
+    if (!r->var) return 1;
+    Bind *b = row_find(m->in, r->var);
+    if (b && b->is_rel && b->id != rel_id) return 0;
+    for (size_t j = 0; j + 1 < m->p->nn; j++)
+        if (j != ri && m->rid[j] && m->p->rel[j].var &&
+            strcmp(m->p->rel[j].var, r->var) == 0 && m->rid[j] != rel_id) return 0;
+    return 1;
+}
+
+/** @brief Materialise the current complete match as a row (pattern order), filter it and append it. */
+static void cy_match_emit(CyMatch *m) {
+    const Pattern *p = m->p;
+    Row row = row_copy(m->in);
+    for (size_t i = 0; i < p->nn; i++) {
+        if (p->node[i].var && !row_find(&row, p->node[i].var)) row_bind_node(&row, p->node[i].var, m->nid[i]);
+        if (i + 1 < p->nn && p->rel[i].var && m->rid[i] && !row_find(&row, p->rel[i].var))
+            row_bind_rel(&row, p->rel[i].var, m->rpred[i], m->rid[i]);
+    }
+    if (m->pathvar) cy_bind_path(&row, p, m->eng->kg, m->pathvar);
+    if (m->where && !eval_expr(m->eng->kg, m->where, &row)) { row_free(&row); return; }
+    rs_add(m->out, row);
+    if (m->cap && m->out->n >= m->cap) m->stop = 1;
+}
+
+/** @brief Bind the k-th position of the match order by expanding from its already-bound neighbour. */
+static void cy_match_step(CyMatch *m, size_t k) {
+    if (m->stop) return;
+    if (k == m->p->nn) { cy_match_emit(m); return; }
+    GV_KnowledgeGraph *kg = m->eng->kg;
+    size_t i = m->order[k];
+    int right = i > m->order[0];
+    size_t a = right ? i - 1 : i + 1;
+    size_t ri = right ? i - 1 : i;
+    const Rel *r = &m->p->rel[ri];
+    int dir = right ? r->dir : -r->dir;
+
+    if (r->varlen) {
+        uint64_t *ends = NULL;
+        size_t nends = cy_varlen_endpoints(kg, r, dir, m->nid[a], &ends);
+        for (size_t ei = 0; ei < nends && !m->stop; ei++) {
+            if (!cy_node_accept(m, i, ends[ei])) continue;
+            m->nid[i] = ends[ei]; m->bound[i] = 1;
+            cy_match_step(m, k + 1);
+            m->bound[i] = 0;
+        }
+        gv_free(ends);
+        return;
+    }
+
+    CyHopVec vec;
+    if (cy_expand(kg, m->nid[a], rel_scan_type(r), dir, &vec) != 0) { gv_free(vec.buf); return; }
+    for (int ti = 0; ti < vec.n && !m->stop; ti++) {
+        const CyHop *h = &vec.buf[ti];
+        if (!rel_type_match(r, h->pred) || !rel_ok(kg, r, h->rel_id)) continue;
+        if (!cy_rel_accept(m, ri, h->rel_id) || !cy_node_accept(m, i, h->id)) continue;
+        m->nid[i] = h->id; m->bound[i] = 1;
+        m->rid[ri] = h->rel_id; m->rpred[ri] = h->pred;
+        cy_match_step(m, k + 1);
+        m->bound[i] = 0; m->rid[ri] = 0; m->rpred[ri] = NULL;
+    }
+    gv_free(vec.buf);
+}
+
+/** @brief Match @p p extending each input row, filtered by @p where and stopping after @p cap rows (0 = no limit). */
+static RowSet cy_match_pattern(GV_CypherEngine *eng, const Pattern *p, RowSet *in, int optional,
+                               const char *pathvar, const Expr *where, size_t cap) {
     RowSet out; memset(&out, 0, sizeof(out));
     RowSet seed; memset(&seed, 0, sizeof(seed));
     int own_seed = 0;
     if (in->n == 0) { Row empty; memset(&empty, 0, sizeof(empty)); rs_add(&seed, empty); in = &seed; own_seed = 1; }
-    for (size_t i = 0; i < in->n; i++) {
+    CyMatch m; memset(&m, 0, sizeof(m));
+    m.eng = eng; m.p = p; m.out = &out; m.pathvar = pathvar; m.where = where; m.cap = cap;
+    for (size_t r = 0; r < in->n && !m.stop && p->nn > 0; r++) {
         size_t before = out.n;
-        dfs(eng, p, 0, 0, &in->r[i], &out);
-        if (optional && out.n == before) rs_add(&out, row_copy(&in->r[i]));
+        m.in = &in->r[r];
+        size_t s = 0, best = SIZE_MAX;
+        for (size_t i = 0; i < p->nn; i++) {
+            CySrc src; size_t pi;
+            size_t est = cy_node_plan(eng->kg, &p->node[i], m.in, &src, &pi);
+            if (est < best) { best = est; s = i; }
+        }
+        size_t k = 0;
+        m.order[k++] = s;
+        for (size_t i = s + 1; i < p->nn; i++) m.order[k++] = i;
+        for (size_t i = s; i-- > 0;) m.order[k++] = i;
+
+        uint64_t *cbuf = NULL;
+        size_t cnt = node_candidates(eng, &p->node[s], m.in, &cbuf);
+        for (size_t ci = 0; ci < cnt && !m.stop; ci++) {
+            if (!cy_node_accept(&m, s, cbuf[ci])) continue;
+            m.nid[s] = cbuf[ci]; m.bound[s] = 1;
+            cy_match_step(&m, 1);
+            m.bound[s] = 0;
+        }
+        gv_free(cbuf);
+        if (optional && out.n == before) {
+            Row keep = row_copy(m.in);
+            if (pathvar) cy_bind_path(&keep, p, eng->kg, pathvar);
+            rs_add(&out, keep);
+        }
     }
     if (own_seed) rs_free(&seed);
     return out;
 }
 
+static RowSet match_pattern(GV_CypherEngine *eng, const Pattern *p, RowSet *in, int optional) {
+    return cy_match_pattern(eng, p, in, optional, NULL, NULL, 0);
+}
+
 /* value eval */
 
-static int eval_expr(GV_KnowledgeGraph *kg, const Expr *e, const Row *row);
 static int is_num(const char *s, double *d);
 static char *fmt_num(double v) {
     char b[48];
     if (v == (double)(long long)v && v < 1e15 && v > -1e15) snprintf(b, sizeof(b), "%lld", (long long)v);
-    else snprintf(b, sizeof(b), "%g", v);
+    else gv_snprintf_c(b, sizeof(b), "%g", v);
     return gv_dup_cstr(b);
 }
 /* ---- Typed value layer (Cypher scalar type system) ----
@@ -770,7 +951,7 @@ static char *val_of(GV_KnowledgeGraph *kg, const Opd *o, const Row *row) {
                 res = gv_alloc(n + 1); memcpy(res, a0 + s, n); res[n] = 0;
             }
             else if (strcasecmp(fn, "id") == 0) { Bind *b = o->nargs ? row_find(row, o->args[0]->var) : NULL; res = fmt_num(b ? (double)b->id : 0); }
-            else if (strcasecmp(fn, "labels") == 0) { Bind *b = o->nargs ? row_find(row, o->args[0]->var) : NULL; const GV_KGEntity *e = b ? kg_get_entity(kg, b->id) : NULL; res = gv_dup_cstr(e && e->type ? e->type : ""); }
+            else if (strcasecmp(fn, "labels") == 0) { Bind *b = o->nargs ? row_find(row, o->args[0]->var) : NULL; const GV_KGEntity *e = b ? kg_get_entity_locked(kg, b->id) : NULL; res = gv_dup_cstr(e && e->type ? e->type : ""); }
             else if (strcasecmp(fn, "type") == 0) { Bind *b = o->nargs ? row_find(row, o->args[0]->var) : NULL; res = gv_dup_cstr(b && b->pred ? b->pred : ""); }
             /* vector_distance(prop, $query) / vector_distance(prop, $query, 'cosine') */
             else if (strcasecmp(fn, "vector_distance") == 0 ||
@@ -816,15 +997,15 @@ static char *val_of(GV_KnowledgeGraph *kg, const Opd *o, const Row *row) {
         return gv_dup_cstr(b->pred ? b->pred : "");
     }
     if (o->k == OPD_TYPE) return gv_dup_cstr(b->pred ? b->pred : "");
-    const GV_KGEntity *e = kg_get_entity(kg, b->id);
+    const GV_KGEntity *e = kg_get_entity_locked(kg, b->id);
     if (o->k == OPD_VAR) return gv_dup_cstr(e && e->name ? e->name : "");
     if (o->prop && strcmp(o->prop, "name") == 0) return gv_dup_cstr(e && e->name ? e->name : "");
-    const char *pv = o->prop ? kg_get_entity_prop(kg, b->id, o->prop) : NULL;
+    const char *pv = o->prop ? kg_get_entity_prop_locked(kg, b->id, o->prop) : NULL;
     return gv_dup_cstr(pv ? pv : "");
 }
 static int is_num(const char *s, double *d) {
     if (!s || !*s) return 0;
-    char *end; double v = strtod(s, &end);
+    char *end; double v = gv_strtod_c(s, &end);
     while (*end && isspace((unsigned char)*end)) end++;
     if (*end) return 0;
     *d = v; return 1;
@@ -842,7 +1023,7 @@ static CyVal eval_val(GV_KnowledgeGraph *kg, const Opd *o, const Row *row) {
         case OPD_LIT:
             switch (o->littype) {
                 case 1: return cv_int(strtoll(o->lit ? o->lit : "0", NULL, 10));
-                case 2: return cv_float(o->lit ? strtod(o->lit, NULL) : 0);
+                case 2: return cv_float(o->lit ? gv_strtod_c(o->lit, NULL) : 0);
                 case 3: return cv_bool(o->lit && o->lit[0] == '1');
                 case 4: return cv_null();
                 default: return cv_str(gv_dup_cstr(o->lit ? o->lit : ""));
@@ -1036,81 +1217,144 @@ static char *col_name(const Ret *r) {
     return gv_dup_cstr(buf);
 }
 
-/* Order rows (array of row-value arrays) by ORDER BY operands. */
-typedef struct { char **v; } PRow;
-
 static int has_agg(const Ret *items, size_t ni) {
     for (size_t i = 0; i < ni; i++) if (items[i].agg != AG_NONE) return 1;
     return 0;
 }
 
+/** @brief Join the values of @p keyopd evaluated on @p row into a 0x1f-separated group key. */
+static char *cy_group_key(GV_KnowledgeGraph *kg, const Opd *const *keyopd, size_t nk, const Row *row) {
+    size_t len = 0, cap = 64;
+    char *k = (char *)gv_alloc(cap);
+    if (!k) return NULL;
+    k[0] = 0;
+    for (size_t i = 0; i < nk; i++) {
+        char *v = val_of(kg, keyopd[i], row);
+        size_t vl = v ? strlen(v) : 0;
+        if (len + vl + 2 > cap) {
+            size_t nc = cap * 2 > len + vl + 2 ? cap * 2 : len + vl + 2;
+            char *nk2 = (char *)gv_realloc(k, nc);
+            if (!nk2) { gv_free(v); gv_free(k); return NULL; }
+            k = nk2;
+            cap = nc;
+        }
+        if (vl) memcpy(k + len, v, vl);
+        len += vl;
+        k[len++] = '\x1f';
+        k[len] = 0;
+        gv_free(v);
+    }
+    return k;
+}
+
+/** @brief Equality of two interned key strings. */
+static int cy_key_eq(void *ctx, size_t a, size_t b) {
+    char **keys = (char **)ctx;
+    return strcmp(keys[a], keys[b]) == 0;
+}
+
+/** @brief Group rows by key in first-appearance order; members of group g are mem[off[g]..off[g+1]). Returns the group count or SIZE_MAX on OOM. */
+static size_t cy_group_rows(GV_KnowledgeGraph *kg, const RowSet *rows, const Opd *const *keyopd,
+                            size_t nk, size_t **off_out, size_t **mem_out) {
+    size_t n = rows->n, ng = 0;
+    char **keys = (char **)gv_calloc(n ? n : 1, sizeof(char *));
+    size_t *gid = (size_t *)gv_alloc((n ? n : 1) * sizeof(size_t));
+    size_t *mem = (size_t *)gv_alloc((n ? n : 1) * sizeof(size_t));
+    size_t *off = NULL;
+    GV_InternSet set; memset(&set, 0, sizeof(set));
+    int ok = keys && gid && mem;
+    for (size_t i = 0; ok && i < n; i++) {
+        keys[i] = cy_group_key(kg, keyopd, nk, &rows->r[i]);
+        if (!keys[i]) { ok = 0; break; }
+        size_t r = gv_intern(&set, gv_hash_str_fold(14695981039346656037ULL, keys[i]), i, cy_key_eq, keys);
+        if (r == SIZE_MAX) { ok = 0; break; }
+        gid[i] = r == i ? ng++ : gid[r];
+    }
+    if (ok) ok = (off = (size_t *)gv_calloc(ng + 1, sizeof(size_t))) != NULL;
+    if (ok) {
+        for (size_t i = 0; i < n; i++) off[gid[i] + 1]++;
+        for (size_t g = 0; g < ng; g++) off[g + 1] += off[g];
+        for (size_t i = 0; i < n; i++) mem[off[gid[i]]++] = i;
+        for (size_t g = ng; g > 0; g--) off[g] = off[g - 1];
+        off[0] = 0;
+    }
+    for (size_t i = 0; keys && i < n; i++) gv_free(keys[i]);
+    gv_free(keys); gv_free(gid);
+    gv_intern_free(&set);
+    if (!ok) { gv_free(off); gv_free(mem); return SIZE_MAX; }
+    *off_out = off;
+    *mem_out = mem;
+    return ng;
+}
+
+typedef struct { char **cells; size_t ncols; } CyCellsCtx;
+
+/** @brief Equality of two projected rows cell by cell. */
+static int cy_cells_eq(void *ctx, size_t a, size_t b) {
+    const CyCellsCtx *c = (const CyCellsCtx *)ctx;
+    return gv_cells_eq(&c->cells[a * c->ncols], &c->cells[b * c->ncols], c->ncols);
+}
+
+typedef struct { char **keys; size_t nk; const Ord *ords; } CySortCtx;
+
+/** @brief Compare two projected rows by their precomputed ORDER BY keys. */
+static int cy_sort_cmp(void *ctx, size_t a, size_t b) {
+    const CySortCtx *s = (const CySortCtx *)ctx;
+    for (size_t oi = 0; oi < s->nk; oi++) {
+        const char *ka = s->keys[a * s->nk + oi], *kb = s->keys[b * s->nk + oi];
+        int c = (ka && kb) ? cmp_vals(ka, kb) : 0;
+        if (c) return s->ords[oi].desc ? -c : c;
+    }
+    return 0;
+}
+
+/** @brief Project, aggregate, order, de-duplicate and page @p rows into @p res. */
 static int build_projection(GV_CypherEngine *eng, RowSet *rows, Ret *items, size_t ni,
                             Ord *ords, size_t no, int distinct, long skip, long limit,
                             GV_CypherResult *res) {
     GV_KnowledgeGraph *kg = eng->kg;
-    /* Compute a value matrix: prows[r][c] for non-aggregate projection first. */
     int agg = has_agg(items, ni);
 
-    /* Build output rows as arrays of strings (ni columns). */
     Cells out; memset(&out, 0, sizeof(out));
     size_t out_rows = 0;
 
     if (!agg) {
         for (size_t r = 0; r < rows->n; r++) {
-            for (size_t c = 0; c < ni; c++) {
-                char *v = (items[c].opd.k == OPD_TYPE)
-                    ? val_of(kg, &items[c].opd, &rows->r[r])
-                    : val_of(kg, &items[c].opd, &rows->r[r]);
-                cells_add(&out, v);
-            }
+            for (size_t c = 0; c < ni; c++) cells_add(&out, val_of(kg, &items[c].opd, &rows->r[r]));
             out_rows++;
         }
     } else {
-        /* group by the non-aggregate items; aggregate the rest. */
-        /* Simple approach: build group key = concatenation of non-agg values. */
-        typedef struct { char *key; size_t *rowidx; size_t nr, cap; } Grp;
-        Grp *groups = NULL; size_t ng = 0, gcap = 0;
-        for (size_t r = 0; r < rows->n; r++) {
-            char keybuf[1024]; keybuf[0] = 0;
-            for (size_t c = 0; c < ni; c++) {
-                if (items[c].agg != AG_NONE) continue;
-                char *v = val_of(kg, &items[c].opd, &rows->r[r]);
-                strncat(keybuf, v, sizeof(keybuf) - strlen(keybuf) - 1);
-                strncat(keybuf, "\x1f", sizeof(keybuf) - strlen(keybuf) - 1);
-                gv_free(v);
-            }
-            size_t gi;
-            for (gi = 0; gi < ng; gi++) if (strcmp(groups[gi].key, keybuf) == 0) break;
-            if (gi == ng) {
-                if (ng == gcap) { gcap = gcap ? gcap * 2 : 8; groups = (Grp *)gv_realloc(groups, gcap * sizeof(Grp)); }
-                groups[ng].key = gv_dup_cstr(keybuf);
-                groups[ng].rowidx = NULL; groups[ng].nr = groups[ng].cap = 0;
-                ng++;
-            }
-            Grp *g = &groups[gi];
-            if (g->nr == g->cap) { g->cap = g->cap ? g->cap * 2 : 8; g->rowidx = (size_t *)gv_realloc(g->rowidx, g->cap * sizeof(size_t)); }
-            g->rowidx[g->nr++] = r;
-        }
+        const Opd *keyopd[CY_MAXRET]; size_t nk = 0;
+        for (size_t c = 0; c < ni; c++) if (items[c].agg == AG_NONE) keyopd[nk++] = &items[c].opd;
+        size_t *off = NULL, *mem = NULL;
+        size_t ng = cy_group_rows(kg, rows, keyopd, nk, &off, &mem);
+        if (ng == SIZE_MAX) return -1;
         for (size_t gi = 0; gi < ng; gi++) {
-            Grp *g = &groups[gi];
+            const size_t *gm = mem + off[gi];
+            size_t nr = off[gi + 1] - off[gi];
             for (size_t c = 0; c < ni; c++) {
                 if (items[c].agg == AG_NONE) {
-                    cells_add(&out, val_of(kg, &items[c].opd, &rows->r[g->rowidx[0]]));
-                } else if (items[c].agg == AG_COUNTSTAR) {
-                    char b[32]; snprintf(b, sizeof(b), "%zu", g->nr); cells_add(&out, gv_dup_cstr(b));
-                } else if (items[c].agg == AG_COUNT) {
-                    char b[32]; snprintf(b, sizeof(b), "%zu", g->nr); cells_add(&out, gv_dup_cstr(b));
+                    cells_add(&out, val_of(kg, &items[c].opd, &rows->r[gm[0]]));
+                } else if (items[c].agg == AG_COUNTSTAR || items[c].agg == AG_COUNT) {
+                    char b[32]; snprintf(b, sizeof(b), "%zu", nr); cells_add(&out, gv_dup_cstr(b));
                 } else if (items[c].agg == AG_COLLECT) {
-                    char **el = (char **)gv_alloc((g->nr ? g->nr : 1) * sizeof(char *));
-                    for (size_t k = 0; k < g->nr; k++) el[k] = val_of(kg, &items[c].opd, &rows->r[g->rowidx[k]]);
-                    cells_add(&out, cy_list_encode(el, g->nr)); /* rendered as [..] at finalize */
-                    for (size_t k = 0; k < g->nr; k++) gv_free(el[k]);
+                    char **el = (char **)gv_alloc((nr ? nr : 1) * sizeof(char *));
+                    for (size_t k = 0; k < nr; k++) el[k] = val_of(kg, &items[c].opd, &rows->r[gm[k]]);
+                    cells_add(&out, cy_list_encode(el, nr));
+                    for (size_t k = 0; k < nr; k++) gv_free(el[k]);
                     gv_free(el);
-                } else { /* sum/avg/min/max */
+                } else {
                     double acc = 0, mn = 0, mx = 0; size_t cntn = 0;
-                    for (size_t k = 0; k < g->nr; k++) {
-                        char *v = val_of(kg, &items[c].opd, &rows->r[g->rowidx[k]]);
-                        double d; if (is_num(v, &d)) { if (cntn == 0) { mn = mx = d; } else { if (d < mn) mn = d; if (d > mx) mx = d; } acc += d; cntn++; }
+                    double *vals = (double *)gv_alloc((nr ? nr : 1) * sizeof(double));
+                    for (size_t k = 0; k < nr; k++) {
+                        char *v = val_of(kg, &items[c].opd, &rows->r[gm[k]]);
+                        double d;
+                        if (is_num(v, &d)) {
+                            if (cntn == 0) { mn = mx = d; } else { if (d < mn) mn = d; if (d > mx) mx = d; }
+                            acc += d;
+                            if (vals) vals[cntn] = d;
+                            cntn++;
+                        }
                         gv_free(v);
                     }
                     double outv = 0;
@@ -1120,39 +1364,37 @@ static int build_projection(GV_CypherEngine *eng, RowSet *rows, Ret *items, size
                     else if (items[c].agg == AG_MAX) outv = mx;
                     else if (items[c].agg == AG_STDEV || items[c].agg == AG_STDEVP) {
                         double mean = cntn ? acc / cntn : 0, ss = 0;
-                        for (size_t k = 0; k < g->nr; k++) {
-                            char *v = val_of(kg, &items[c].opd, &rows->r[g->rowidx[k]]);
-                            double d; if (is_num(v, &d)) { double dv = d - mean; ss += dv * dv; }
-                            gv_free(v);
-                        }
+                        for (size_t k = 0; vals && k < cntn; k++) { double dv = vals[k] - mean; ss += dv * dv; }
                         if (items[c].agg == AG_STDEV) outv = cntn > 1 ? sqrt(ss / (cntn - 1)) : 0;
                         else outv = cntn > 0 ? sqrt(ss / cntn) : 0;
-                    } else { /* AG_PCTCONT / AG_PCTDISC */
-                        double *vals = (double *)gv_alloc((g->nr ? g->nr : 1) * sizeof(double));
-                        size_t nv = 0;
-                        for (size_t k = 0; k < g->nr; k++) {
-                            char *v = val_of(kg, &items[c].opd, &rows->r[g->rowidx[k]]);
-                            double d; if (is_num(v, &d)) vals[nv++] = d;
-                            gv_free(v);
-                        }
-                        outv = cy_percentile(vals, nv, items[c].aggarg, items[c].agg == AG_PCTCONT);
-                        gv_free(vals);
+                    } else if (vals) {
+                        outv = cy_percentile(vals, cntn, items[c].aggarg, items[c].agg == AG_PCTCONT);
                     }
-                    char b[48]; snprintf(b, sizeof(b), "%g", outv); cells_add(&out, gv_dup_cstr(b));
+                    gv_free(vals);
+                    char b[48]; gv_snprintf_c(b, sizeof(b), "%g", outv); cells_add(&out, gv_dup_cstr(b));
                 }
             }
             out_rows++;
         }
-        for (size_t gi = 0; gi < ng; gi++) { gv_free(groups[gi].key); gv_free(groups[gi].rowidx); }
-        gv_free(groups);
+        gv_free(off);
+        gv_free(mem);
     }
 
-    /* Column names (needed to map ORDER BY keys to projected columns). */
     char **colnames = (char **)gv_alloc(ni * sizeof(char *));
     for (size_t c = 0; c < ni; c++) colnames[c] = col_name(&items[c]);
 
-    /* ORDER BY: map each key to a projected column when possible; otherwise
-     * (non-aggregate) evaluate the operand against the corresponding match row. */
+    long start = skip > 0 ? skip : 0;
+    size_t *perm = (size_t *)gv_alloc((out_rows ? out_rows : 1) * sizeof(size_t));
+    if (!perm) {
+        for (size_t i = 0; i < out.n; i++) gv_free(out.cells[i]);
+        gv_free(out.cells);
+        for (size_t c = 0; c < ni; c++) gv_free(colnames[c]);
+        gv_free(colnames);
+        return -1;
+    }
+    for (size_t i = 0; i < out_rows; i++) perm[i] = i;
+    size_t sorted_rows = out_rows;
+
     if (no > 0 && out_rows > 1) {
         int ocol[CY_MAXORD];
         for (size_t oi = 0; oi < no; oi++) {
@@ -1166,63 +1408,77 @@ static int build_projection(GV_CypherEngine *eng, RowSet *rows, Ret *items, size
                 if (strcmp(colnames[c], key) == 0) { ocol[oi] = (int)c; break; }
             }
         }
-        for (size_t i = 1; i < out_rows; i++) {
-            for (size_t j = i; j > 0; j--) {
-                int c = 0;
-                for (size_t oi = 0; oi < no && c == 0; oi++) {
-                    if (ocol[oi] >= 0) {
-                        c = cmp_vals(out.cells[j * ni + ocol[oi]], out.cells[(j - 1) * ni + ocol[oi]]);
-                    } else if (!agg) {
-                        char *va = val_of(kg, &ords[oi].opd, &rows->r[j]);
-                        char *vb = val_of(kg, &ords[oi].opd, &rows->r[j - 1]);
-                        c = cmp_vals(va, vb); gv_free(va); gv_free(vb);
-                    }
-                    if (ords[oi].desc) c = -c;
-                }
-                if (c < 0) {
-                    for (size_t cc = 0; cc < ni; cc++) {
-                        char *tmp = out.cells[j * ni + cc];
-                        out.cells[j * ni + cc] = out.cells[(j - 1) * ni + cc];
-                        out.cells[(j - 1) * ni + cc] = tmp;
-                    }
-                    if (!agg) { Row tr = rows->r[j]; rows->r[j] = rows->r[j - 1]; rows->r[j - 1] = tr; }
-                } else break;
+        char **keys = (char **)gv_calloc(out_rows * no, sizeof(char *));
+        if (keys) {
+            for (size_t i = 0; i < out_rows; i++)
+                for (size_t oi = 0; oi < no; oi++)
+                    keys[i * no + oi] = ocol[oi] >= 0 ? out.cells[i * ni + (size_t)ocol[oi]]
+                                      : !agg ? val_of(kg, &ords[oi].opd, &rows->r[i]) : NULL;
+            CySortCtx sc = { keys, no, ords };
+            if (!distinct && limit >= 0 && (size_t)start + (size_t)limit < out_rows) {
+                sorted_rows = (size_t)start + (size_t)limit;
+                gv_idx_topk(perm, out_rows, sorted_rows, cy_sort_cmp, &sc);
+            } else {
+                gv_idx_sort(perm, out_rows, cy_sort_cmp, &sc);
             }
+            for (size_t i = 0; i < out_rows; i++)
+                for (size_t oi = 0; oi < no; oi++)
+                    if (ocol[oi] < 0) gv_free(keys[i * no + oi]);
+            gv_free(keys);
         }
     }
 
-    /* DISTINCT after ordering (removes later duplicate rows). */
+    char **ordered = (char **)gv_alloc((sorted_rows ? sorted_rows : 1) * ni * sizeof(char *));
+    unsigned char *used = (unsigned char *)gv_calloc(out_rows ? out_rows : 1, 1);
+    if (!ordered || !used) {
+        gv_free(ordered); gv_free(used); gv_free(perm);
+        for (size_t i = 0; i < out.n; i++) gv_free(out.cells[i]);
+        gv_free(out.cells);
+        for (size_t c = 0; c < ni; c++) gv_free(colnames[c]);
+        gv_free(colnames);
+        return -1;
+    }
+    for (size_t i = 0; i < sorted_rows; i++) {
+        used[perm[i]] = 1;
+        memcpy(&ordered[i * ni], &out.cells[perm[i] * ni], ni * sizeof(char *));
+    }
+    for (size_t i = 0; i < out_rows; i++)
+        if (!used[i]) for (size_t c = 0; c < ni; c++) gv_free(out.cells[i * ni + c]);
+    gv_free(used);
+    gv_free(perm);
+    gv_free(out.cells);
+    out.cells = ordered;
+    out_rows = sorted_rows;
+
     if (distinct && out_rows > 1) {
+        GV_InternSet set; memset(&set, 0, sizeof(set));
+        CyCellsCtx cc = { out.cells, ni };
+        size_t w = 0;
         for (size_t i = 0; i < out_rows; i++) {
-            for (size_t j = i + 1; j < out_rows; ) {
-                int same = 1;
-                for (size_t c = 0; c < ni; c++)
-                    if (strcmp(out.cells[i * ni + c], out.cells[j * ni + c]) != 0) { same = 0; break; }
-                if (same) {
-                    for (size_t c = 0; c < ni; c++) gv_free(out.cells[j * ni + c]);
-                    memmove(&out.cells[j * ni], &out.cells[(j + 1) * ni], (out_rows - j - 1) * ni * sizeof(char *));
-                    out_rows--;
-                    out.n -= ni;
-                } else j++;
+            if (w != i) memmove(&out.cells[w * ni], &out.cells[i * ni], ni * sizeof(char *));
+            size_t r = gv_intern(&set, gv_hash_cells(&out.cells[w * ni], ni), w, cy_cells_eq, &cc);
+            if (r != w && r != SIZE_MAX) {
+                for (size_t c = 0; c < ni; c++) gv_free(out.cells[w * ni + c]);
+                continue;
             }
+            w++;
         }
+        gv_intern_free(&set);
+        out_rows = w;
     }
 
-    /* SKIP / LIMIT */
-    long start = skip > 0 ? skip : 0;
     long end = (limit >= 0) ? (start + limit) : (long)out_rows;
     if (start > (long)out_rows) start = out_rows;
     if (end > (long)out_rows) end = out_rows;
     long kept = end - start; if (kept < 0) kept = 0;
 
     res->column_count = ni;
-    res->column_names = colnames; /* transfer ownership */
+    res->column_names = colnames;
     res->row_count = (size_t)kept;
     res->column_values = (char **)gv_alloc((kept ? (size_t)kept : 1) * ni * sizeof(char *));
     for (long r = 0; r < kept; r++)
         for (size_t c = 0; c < ni; c++)
             res->column_values[r * ni + c] = cy_finalize(out.cells[(start + r) * ni + c]);
-    /* free the cells outside [start,end) */
     for (long r = 0; r < (long)out_rows; r++)
         if (r < start || r >= end)
             for (size_t c = 0; c < ni; c++) gv_free(out.cells[r * ni + c]);
@@ -1233,50 +1489,50 @@ static int build_projection(GV_CypherEngine *eng, RowSet *rows, Ret *items, size
 /* RETURN parse */
 
 static Agg agg_of(const Tok *t) {
-    if (kw(t, "count")) return AG_COUNT;
-    if (kw(t, "collect")) return AG_COLLECT;
-    if (kw(t, "sum")) return AG_SUM;
-    if (kw(t, "avg")) return AG_AVG;
-    if (kw(t, "min")) return AG_MIN;
-    if (kw(t, "max")) return AG_MAX;
-    if (kw(t, "stdev")) return AG_STDEV;
-    if (kw(t, "stdevp")) return AG_STDEVP;
-    if (kw(t, "percentilecont")) return AG_PCTCONT;
-    if (kw(t, "percentiledisc")) return AG_PCTDISC;
+    if (cy_kw(t, "count")) return AG_COUNT;
+    if (cy_kw(t, "collect")) return AG_COLLECT;
+    if (cy_kw(t, "sum")) return AG_SUM;
+    if (cy_kw(t, "avg")) return AG_AVG;
+    if (cy_kw(t, "min")) return AG_MIN;
+    if (cy_kw(t, "max")) return AG_MAX;
+    if (cy_kw(t, "stdev")) return AG_STDEV;
+    if (cy_kw(t, "stdevp")) return AG_STDEVP;
+    if (cy_kw(t, "percentilecont")) return AG_PCTCONT;
+    if (cy_kw(t, "percentiledisc")) return AG_PCTDISC;
     return AG_NONE;
 }
 static int parse_return(Lex *lx, Ret *items, size_t *ni, int *distinct, int *star) {
     *ni = 0; *distinct = 0; *star = 0;
-    if (kw(pk(lx), "distinct")) { *distinct = 1; adv(lx); }
-    if (pk(lx)->t == T_STAR) { *star = 1; adv(lx); return 0; } /* RETURN * */
+    if (cy_kw(cy_pk(lx), "distinct")) { *distinct = 1; cy_adv(lx); }
+    if (cy_pk(lx)->t == T_STAR) { *star = 1; cy_adv(lx); return 0; }
     for (;;) {
         if (*ni >= CY_MAXRET) { snprintf(lx->err, CY_ERR, "too many RETURN items"); return -1; }
         Ret *it = &items[*ni]; memset(it, 0, sizeof(*it));
-        Agg a = agg_of(pk(lx));
+        Agg a = agg_of(cy_pk(lx));
         if (a != AG_NONE) {
-            adv(lx);
-            if (eat(lx, T_LP, "'('")) return -1;
-            if (a == AG_COUNT && pk(lx)->t == T_STAR) { it->agg = AG_COUNTSTAR; adv(lx); }
+            cy_adv(lx);
+            if (cy_eat(lx, T_LP, "'('")) return -1;
+            if (a == AG_COUNT && cy_pk(lx)->t == T_STAR) { it->agg = AG_COUNTSTAR; cy_adv(lx); }
             else {
-                if (kw(pk(lx), "distinct")) adv(lx); /* count(DISTINCT x) ~ count(x) here */
+                if (cy_kw(cy_pk(lx), "distinct")) cy_adv(lx);
                 it->agg = a;
-                if (parse_operand(lx, &it->opd)) return -1;
-                if (agg_has_pct(a)) { /* percentileCont/Disc(expr, fraction) */
-                    if (eat(lx, T_COMMA, "','")) return -1;
-                    if (pk(lx)->t != T_NUMBER) { snprintf(lx->err, CY_ERR, "percentile expects a numeric fraction"); return -1; }
-                    it->aggarg = strtod(adv(lx)->s, NULL);
+                if (cy_parse_operand(lx, &it->opd)) return -1;
+                if (cy_agg_has_pct(a)) {
+                    if (cy_eat(lx, T_COMMA, "','")) return -1;
+                    if (cy_pk(lx)->t != T_NUMBER) { snprintf(lx->err, CY_ERR, "percentile expects a numeric fraction"); return -1; }
+                    it->aggarg = gv_strtod_c(cy_adv(lx)->s, NULL);
                 }
             }
-            if (eat(lx, T_RP, "')'")) return -1;
+            if (cy_eat(lx, T_RP, "')'")) return -1;
         } else {
-            if (parse_operand(lx, &it->opd)) return -1;
+            if (cy_parse_operand(lx, &it->opd)) return -1;
         }
-        if (kw(pk(lx), "as")) { adv(lx);
-            if (pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected alias"); return -1; }
-            it->alias = gv_dup_cstr(adv(lx)->s);
+        if (cy_kw(cy_pk(lx), "as")) { cy_adv(lx);
+            if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected alias"); return -1; }
+            it->alias = gv_dup_cstr(cy_adv(lx)->s);
         }
         (*ni)++;
-        if (pk(lx)->t == T_COMMA) { adv(lx); continue; }
+        if (cy_pk(lx)->t == T_COMMA) { cy_adv(lx); continue; }
         break;
     }
     return 0;
@@ -1290,7 +1546,7 @@ static char *resolve_pv(GV_CypherEngine *eng, Row *sym, const char *pv) {
         Bind *b = row_find(sym, pv + 1);
         if (!b) return gv_dup_cstr("");
         if (b->is_rel || b->is_val) return gv_dup_cstr(b->pred ? b->pred : "");
-        const GV_KGEntity *e = kg_get_entity(eng->kg, b->id);
+        const GV_KGEntity *e = kg_get_entity_locked(eng->kg, b->id);
         return gv_dup_cstr(e && e->name ? e->name : "");
     }
     return gv_dup_cstr(pv ? pv : "");
@@ -1301,12 +1557,12 @@ static uint64_t ensure_node(GV_CypherEngine *eng, const Node *n, Row *sym, int *
     if (b && !b->is_rel && !b->is_val) return b->id;
     char *nm = NULL;
     for (size_t i = 0; i < n->np; i++) if (strcmp(n->pk[i], "name") == 0) nm = resolve_pv(eng, sym, n->pv[i]);
-    uint64_t id = kg_add_entity(eng->kg, nm ? nm : (n->var ? n->var : "node"), n->label ? n->label : "Node", NULL, 0);
+    uint64_t id = kg_add_entity_locked(eng->kg, nm ? nm : (n->var ? n->var : "node"), n->label ? n->label : "Node");
     gv_free(nm);
     if (id == 0) return 0;
     if (created) *created = 1;
     for (size_t i = 0; i < n->np; i++)
-        if (strcmp(n->pk[i], "name") != 0) { char *v = resolve_pv(eng, sym, n->pv[i]); kg_set_entity_prop(eng->kg, id, n->pk[i], v); gv_free(v); }
+        if (strcmp(n->pk[i], "name") != 0) { char *v = resolve_pv(eng, sym, n->pv[i]); kg_set_entity_prop_locked(eng->kg, id, n->pk[i], v); gv_free(v); }
     if (n->var) row_bind_node(sym, n->var, id);
     return id;
 }
@@ -1321,12 +1577,12 @@ static void create_pattern(GV_CypherEngine *eng, const Pattern *p, Row *sym, GV_
             uint64_t s = (r->dir == -1) ? id : prev;
             uint64_t o = (r->dir == -1) ? prev : id;
             const char *rtype = r->type ? r->type : "RELATED";
-            uint64_t rid = kg_add_relation(eng->kg, s, rtype, o, 1.0f);
+            uint64_t rid = kg_add_relation_locked(eng->kg, s, rtype, o, 1.0f);
             if (rid != 0) {
                 res->relationships_created++;
                 for (size_t k = 0; k < r->np; k++) {   /* inline relationship properties */
                     char *v = resolve_pv(eng, sym, r->pv[k]);
-                    kg_set_relation_prop(eng->kg, rid, r->pk[k], v);
+                    kg_set_relation_prop_locked(eng->kg, rid, r->pk[k], v);
                     gv_free(v);
                 }
                 if (r->var && !row_find(sym, r->var)) row_bind_rel(sym, r->var, rtype, rid);
@@ -1343,15 +1599,15 @@ static void create_pattern(GV_CypherEngine *eng, const Pattern *p, Row *sym, GV_
 static int parse_setlist(Lex *lx, SetItem *out, size_t *n, size_t cap) {
     for (;;) {
         if (*n >= cap) { snprintf(lx->err, CY_ERR, "too many SET items"); return -1; }
-        if (pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected variable in SET"); return -1; }
-        out[*n].var = gv_dup_cstr(adv(lx)->s); out[*n].prop = NULL; out[*n].valexpr = NULL;
-        if (eat(lx, T_DOT, "'.'")) { setitem_free(&out[*n]); return -1; }
-        out[*n].prop = (pk(lx)->t == T_IDENT) ? gv_dup_cstr(adv(lx)->s) : NULL;
-        if (eat(lx, T_EQ, "'='")) { setitem_free(&out[*n]); return -1; }
-        out[*n].valexpr = parse_add(lx);
-        if (!out[*n].valexpr) { snprintf(lx->err, CY_ERR, "expected value in SET"); setitem_free(&out[*n]); return -1; }
+        if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected variable in SET"); return -1; }
+        out[*n].var = gv_dup_cstr(cy_adv(lx)->s); out[*n].prop = NULL; out[*n].valexpr = NULL;
+        if (cy_eat(lx, T_DOT, "'.'")) { cy_setitem_free(&out[*n]); return -1; }
+        out[*n].prop = (cy_pk(lx)->t == T_IDENT) ? gv_dup_cstr(cy_adv(lx)->s) : NULL;
+        if (cy_eat(lx, T_EQ, "'='")) { cy_setitem_free(&out[*n]); return -1; }
+        out[*n].valexpr = cy_parse_add(lx);
+        if (!out[*n].valexpr) { snprintf(lx->err, CY_ERR, "expected value in SET"); cy_setitem_free(&out[*n]); return -1; }
         (*n)++;
-        if (pk(lx)->t == T_COMMA) { adv(lx); continue; }
+        if (cy_pk(lx)->t == T_COMMA) { cy_adv(lx); continue; }
         break;
     }
     return 0;
@@ -1361,49 +1617,33 @@ static void apply_sets(GV_CypherEngine *eng, Row *row, SetItem *s, size_t n) {
         Bind *b = row_find(row, s[i].var);
         if (!b || !s[i].prop || !s[i].valexpr) continue;
         char *v = val_of(eng->kg, s[i].valexpr, row);
-        if (b->is_rel)        kg_set_relation_prop(eng->kg, b->id, s[i].prop, v ? v : "");
-        else if (!b->is_val)  kg_set_entity_prop(eng->kg, b->id, s[i].prop, v ? v : "");
+        if (b->is_rel)        kg_set_relation_prop_locked(eng->kg, b->id, s[i].prop, v ? v : "");
+        else if (!b->is_val)  kg_set_entity_prop_locked(eng->kg, b->id, s[i].prop, v ? v : "");
         gv_free(v);
     }
 }
 static long parse_int(Lex *lx) {
-    if (pk(lx)->t == T_NUMBER) return strtol(adv(lx)->s, NULL, 10);
+    if (cy_pk(lx)->t == T_NUMBER) return strtol(cy_adv(lx)->s, NULL, 10);
     return -1;
-}
-
-/* Bind a path variable to the encoded path for each matched row (named elements). */
-static void bind_paths(RowSet *rs, const Pattern *p, GV_KnowledgeGraph *kg, const char *pvar) {
-    for (size_t r = 0; r < rs->n; r++) {
-        char *nodes[CY_MAXNODE]; size_t nn = 0; char *rels[CY_MAXNODE]; size_t nr = 0;
-        for (size_t i = 0; i < p->nn; i++) {
-            if (p->node[i].var) { Bind *b = row_find(&rs->r[r], p->node[i].var);
-                if (b && !b->is_rel && !b->is_val) { const GV_KGEntity *e = kg_get_entity(kg, b->id); nodes[nn++] = gv_dup_cstr(e && e->name ? e->name : ""); } }
-            if (i + 1 < p->nn && p->rel[i].var) { Bind *b = row_find(&rs->r[r], p->rel[i].var); if (b) rels[nr++] = gv_dup_cstr(b->pred ? b->pred : ""); }
-        }
-        char *enc = cy_path_encode(nodes, nn, rels, nr);
-        row_bind_val(&rs->r[r], pvar, enc); gv_free(enc);
-        for (size_t i = 0; i < nn; i++) gv_free(nodes[i]);
-        for (size_t i = 0; i < nr; i++) gv_free(rels[i]);
-    }
 }
 
 /* CALL db.labels() | db.relationshipTypes() [YIELD col] - built-in procedures. */
 static int run_call(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
     memset(res, 0, sizeof(*res));
-    adv(lx); /* CALL */
+    cy_adv(lx);
     char proc[128]; proc[0] = 0;
-    while (pk(lx)->t == T_IDENT) {
-        strncat(proc, adv(lx)->s, sizeof(proc) - strlen(proc) - 1);
-        if (pk(lx)->t == T_DOT) { adv(lx); strncat(proc, ".", sizeof(proc) - strlen(proc) - 1); } else break;
+    while (cy_pk(lx)->t == T_IDENT) {
+        strncat(proc, cy_adv(lx)->s, sizeof(proc) - strlen(proc) - 1);
+        if (cy_pk(lx)->t == T_DOT) { cy_adv(lx); strncat(proc, ".", sizeof(proc) - strlen(proc) - 1); } else break;
     }
-    if (pk(lx)->t == T_LP) { adv(lx); while (pk(lx)->t != T_RP && pk(lx)->t != T_EOF) adv(lx); if (eat(lx, T_RP, "')'")) return -1; }
+    if (cy_pk(lx)->t == T_LP) { cy_adv(lx); while (cy_pk(lx)->t != T_RP && cy_pk(lx)->t != T_EOF) cy_adv(lx); if (cy_eat(lx, T_RP, "')'")) return -1; }
     char *colname = NULL;
-    if (kw(pk(lx), "yield")) { adv(lx); if (pk(lx)->t == T_IDENT) colname = gv_dup_cstr(adv(lx)->s); }
+    if (cy_kw(cy_pk(lx), "yield")) { cy_adv(lx); if (cy_pk(lx)->t == T_IDENT) colname = gv_dup_cstr(cy_adv(lx)->s); }
 
     char *buf[4096]; int n = 0;
     const char *defcol = "value";
-    if (strcasecmp(proc, "db.labels") == 0) { n = kg_get_entity_types(eng->kg, buf, 4096); defcol = "label"; }
-    else if (strcasecmp(proc, "db.relationshiptypes") == 0) { n = kg_get_predicates(eng->kg, buf, 4096); defcol = "relationshipType"; }
+    if (strcasecmp(proc, "db.labels") == 0) { n = kg_get_entity_types_locked(eng->kg, buf, 4096); defcol = "label"; }
+    else if (strcasecmp(proc, "db.relationshiptypes") == 0) { n = kg_get_predicates_locked(eng->kg, buf, 4096); defcol = "relationshipType"; }
     else if (strcasecmp(proc, "db.indexes") == 0) {
         for (size_t k = 0; k < eng->nidx && n < 4096; k++) {
             size_t ln = strlen(eng->idx_label[k]) + strlen(eng->idx_prop[k]) + 4;
@@ -1424,6 +1664,28 @@ static int run_call(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
     return 0;
 }
 
+/** @brief Row cap SKIP+LIMIT for a MATCH feeding a plain RETURN, or 0 when no cap applies. */
+static size_t cy_limit_pushdown(const Lex *lx) {
+    size_t i = lx->pos;
+    if (i >= lx->n || !cy_kw(&lx->v[i], "return")) return 0;
+    long skip = 0, limit = -1;
+    int depth = 0;
+    for (i++; i < lx->n && lx->v[i].t != T_EOF; i++) {
+        const Tok *t = &lx->v[i];
+        if (t->t == T_LP || t->t == T_LB || t->t == T_LC) { depth++; continue; }
+        if (t->t == T_RP || t->t == T_RB || t->t == T_RC) { if (depth == 0) return 0; depth--; continue; }
+        if (t->t != T_IDENT) continue;
+        if (cy_kw(t, "distinct") || cy_kw(t, "order") || cy_kw(t, "union")) return 0;
+        if (agg_of(t) != AG_NONE && i + 1 < lx->n && lx->v[i + 1].t == T_LP) return 0;
+        if (depth == 0 && i + 1 < lx->n && lx->v[i + 1].t == T_NUMBER) {
+            if (cy_kw(t, "skip")) skip = strtol(lx->v[i + 1].s, NULL, 10);
+            else if (cy_kw(t, "limit")) limit = strtol(lx->v[i + 1].s, NULL, 10);
+        }
+    }
+    if (limit <= 0 || skip < 0) return 0;
+    return (size_t)skip + (size_t)limit;
+}
+
 /* GCC -O3 emits a false-positive maybe-uninitialized for `no` here (it is
  * initialised to 0 at its declaration); the strict build already whitelists it. */
 #if defined(__GNUC__) && !defined(__clang__)
@@ -1439,45 +1701,59 @@ static int run(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
     /* Reading clauses: (OPTIONAL)? MATCH pattern (WHERE expr)? , repeatable */
     for (;;) {
         int optional = 0;
-        if (kw(pk(lx), "optional")) { optional = 1; adv(lx); }
-        if (kw(pk(lx), "match")) {
-            adv(lx);
+        if (cy_kw(cy_pk(lx), "optional")) { optional = 1; cy_adv(lx); }
+        if (cy_kw(cy_pk(lx), "match")) {
+            cy_adv(lx);
+            Pattern pats[CY_MAXPAT]; char *pvars[CY_MAXPAT]; size_t npat = 0;
+            int perr = 0;
             for (;;) {
+                if (npat >= CY_MAXPAT) { snprintf(lx->err, CY_ERR, "too many patterns in MATCH"); perr = 1; break; }
                 /* optional path variable:  p = (pattern) */
-                char *pathvar = NULL;
-                if (pk(lx)->t == T_IDENT && lx->pos + 1 < lx->n && lx->v[lx->pos + 1].t == T_EQ) {
-                    pathvar = gv_dup_cstr(adv(lx)->s); adv(lx); /* '=' */
+                pvars[npat] = NULL;
+                if (cy_pk(lx)->t == T_IDENT && lx->pos + 1 < lx->n && lx->v[lx->pos + 1].t == T_EQ) {
+                    pvars[npat] = gv_dup_cstr(cy_adv(lx)->s); cy_adv(lx);
                 }
-                Pattern p;
-                if (parse_pattern(lx, &p)) { pattern_clear(&p); gv_free(pathvar); goto done; }
-                RowSet nr = match_pattern(eng, &p, &rows, optional);
-                if (pathvar) bind_paths(&nr, &p, eng->kg, pathvar);
-                pattern_clear(&p); gv_free(pathvar);
-                rs_free(&rows); rows = nr;
-                if (pk(lx)->t == T_COMMA) { adv(lx); continue; }
+                if (cy_parse_pattern(lx, &pats[npat])) { cy_pattern_clear(&pats[npat]); gv_free(pvars[npat]); perr = 1; break; }
+                npat++;
+                if (cy_pk(lx)->t == T_COMMA) { cy_adv(lx); continue; }
                 break;
             }
-            if (kw(pk(lx), "where")) {
-                adv(lx);
-                pending_where = parse_or(lx);
-                if (!pending_where) goto done;
-                /* filter rows */
-                RowSet f; memset(&f, 0, sizeof(f));
-                for (size_t i = 0; i < rows.n; i++)
-                    if (eval_expr(eng->kg, pending_where, &rows.r[i])) rs_add(&f, row_copy(&rows.r[i]));
-                rs_free(&rows); rows = f;
-                expr_free(pending_where); pending_where = NULL;
+            if (!perr && cy_kw(cy_pk(lx), "where")) {
+                cy_adv(lx);
+                pending_where = cy_parse_or(lx);
+                if (!pending_where) perr = 1;
             }
+            if (!perr) {
+                size_t cap = optional ? 0 : cy_limit_pushdown(lx);
+                for (size_t k = 0; k < npat; k++) {
+                    int last = k + 1 == npat;
+                    RowSet nr = cy_match_pattern(eng, &pats[k], &rows, optional, pvars[k],
+                                                 (last && !optional) ? pending_where : NULL,
+                                                 last ? cap : 0);
+                    rs_free(&rows); rows = nr;
+                }
+                if (pending_where && optional) {
+                    RowSet f; memset(&f, 0, sizeof(f));
+                    for (size_t i = 0; i < rows.n; i++) {
+                        if (eval_expr(eng->kg, pending_where, &rows.r[i])) rs_add(&f, rows.r[i]);
+                        else row_free(&rows.r[i]);
+                    }
+                    rows.n = 0; rs_free(&rows); rows = f;
+                }
+            }
+            for (size_t k = 0; k < npat; k++) { cy_pattern_clear(&pats[k]); gv_free(pvars[k]); }
+            cy_expr_free(pending_where); pending_where = NULL;
+            if (perr) goto done;
             continue;
         }
-        if (kw(pk(lx), "unwind")) {
-            adv(lx);
+        if (cy_kw(cy_pk(lx), "unwind")) {
+            cy_adv(lx);
             /* UNWIND <expr> AS var  (expr evaluates to a list per input row) */
-            Opd uexpr; if (parse_operand(lx, &uexpr)) goto done;
-            if (!kw(pk(lx), "as")) { snprintf(lx->err, CY_ERR, "expected AS in UNWIND"); opd_clear(&uexpr); goto done; }
-            adv(lx);
-            if (pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected UNWIND variable"); opd_clear(&uexpr); goto done; }
-            char *uvar = gv_dup_cstr(adv(lx)->s);
+            Opd uexpr; if (cy_parse_operand(lx, &uexpr)) goto done;
+            if (!cy_kw(cy_pk(lx), "as")) { snprintf(lx->err, CY_ERR, "expected AS in UNWIND"); cy_opd_clear(&uexpr); goto done; }
+            cy_adv(lx);
+            if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected UNWIND variable"); cy_opd_clear(&uexpr); goto done; }
+            char *uvar = gv_dup_cstr(cy_adv(lx)->s);
             RowSet nr; memset(&nr, 0, sizeof(nr));
             RowSet seed; memset(&seed, 0, sizeof(seed)); int own = 0;
             RowSet *src = &rows;
@@ -1495,38 +1771,39 @@ static int run(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
             }
             if (own) rs_free(&seed);
             rs_free(&rows); rows = nr;
-            opd_clear(&uexpr); gv_free(uvar);
+            cy_opd_clear(&uexpr); gv_free(uvar);
             continue;
         }
-        if (kw(pk(lx), "with")) {
-            adv(lx);
+        if (cy_kw(cy_pk(lx), "with")) {
+            cy_adv(lx);
             int wdistinct = 0;
-            if (kw(pk(lx), "distinct")) { wdistinct = 1; adv(lx); }
+            if (cy_kw(cy_pk(lx), "distinct")) { wdistinct = 1; cy_adv(lx); }
             /* WITH item [AS alias] , ... [WHERE expr] - supports aggregation. */
             Opd wopd[CY_MAXRET]; char *walias[CY_MAXRET]; Agg wagg[CY_MAXRET]; double wpct[CY_MAXRET]; size_t nw2 = 0;
             int werr = 0, anyagg = 0;
             for (;;) {
                 if (nw2 >= CY_MAXRET) { werr = 1; break; }
                 memset(&wopd[nw2], 0, sizeof(wopd[nw2]));
-                Agg a = agg_of(pk(lx));
+                Agg a = agg_of(cy_pk(lx));
                 if (a != AG_NONE) {
-                    adv(lx);
-                    if (eat(lx, T_LP, "'('")) { werr = 1; break; }
-                    if (a == AG_COUNT && pk(lx)->t == T_STAR) { wagg[nw2] = AG_COUNTSTAR; adv(lx); }
-                    else { if (kw(pk(lx), "distinct")) adv(lx); wagg[nw2] = a; if (parse_operand(lx, &wopd[nw2])) { werr = 1; break; }
-                           if (agg_has_pct(a)) { if (eat(lx, T_COMMA, "','")) { werr = 1; break; } if (pk(lx)->t != T_NUMBER) { werr = 1; break; } wpct[nw2] = strtod(adv(lx)->s, NULL); } }
-                    if (eat(lx, T_RP, "')'")) { werr = 1; break; }
+                    cy_adv(lx);
+                    if (cy_eat(lx, T_LP, "'('")) { werr = 1; break; }
+                    if (a == AG_COUNT && cy_pk(lx)->t == T_STAR) { wagg[nw2] = AG_COUNTSTAR; cy_adv(lx); }
+                    else { if (cy_kw(cy_pk(lx), "distinct")) cy_adv(lx); wagg[nw2] = a; if (cy_parse_operand(lx, &wopd[nw2])) { werr = 1; break; }
+                           if (cy_agg_has_pct(a)) { if (cy_eat(lx, T_COMMA, "','")) { werr = 1; break; } if (cy_pk(lx)->t != T_NUMBER) { werr = 1; break; } wpct[nw2] = gv_strtod_c(cy_adv(lx)->s, NULL); } }
+                    if (cy_eat(lx, T_RP, "')'")) { werr = 1; break; }
                     anyagg = 1;
-                } else { wagg[nw2] = AG_NONE; if (parse_operand(lx, &wopd[nw2])) { werr = 1; break; } }
+                } else { wagg[nw2] = AG_NONE; if (cy_parse_operand(lx, &wopd[nw2])) { werr = 1; break; } }
                 walias[nw2] = NULL;
-                if (kw(pk(lx), "as")) { adv(lx); if (pk(lx)->t == T_IDENT) walias[nw2] = gv_dup_cstr(adv(lx)->s); }
+                if (cy_kw(cy_pk(lx), "as")) { cy_adv(lx); if (cy_pk(lx)->t == T_IDENT) walias[nw2] = gv_dup_cstr(cy_adv(lx)->s); }
                 nw2++;
-                if (pk(lx)->t == T_COMMA) { adv(lx); continue; }
+                if (cy_pk(lx)->t == T_COMMA) { cy_adv(lx); continue; }
                 break;
             }
-            if (werr) { for (size_t i=0;i<=nw2 && i<CY_MAXRET;i++){ opd_clear(&wopd[i]); if(i<nw2) gv_free(walias[i]); } snprintf(lx->err, CY_ERR, "invalid WITH"); goto done; }
+            if (werr) { for (size_t i=0;i<=nw2 && i<CY_MAXRET;i++){ cy_opd_clear(&wopd[i]); if(i<nw2) gv_free(walias[i]); } snprintf(lx->err, CY_ERR, "invalid WITH"); goto done; }
             RowSet nr; memset(&nr, 0, sizeof(nr));
             if (!anyagg) {
+                GV_InternSet wset; memset(&wset, 0, sizeof(wset));
                 for (size_t i = 0; i < rows.n; i++) {
                     Row nwr; memset(&nwr, 0, sizeof(nwr));
                     for (size_t c = 0; c < nw2; c++) {
@@ -1541,29 +1818,28 @@ static int run(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
                         const char *nm = walias[c] ? walias[c] : wopd[c].var ? wopd[c].var : "expr";
                         row_bind_val(&nwr, nm, v); gv_free(v);
                     }
-                    if (wdistinct) {   /* WITH DISTINCT: skip a row equal to one already emitted */
-                        int dup = 0;
-                        for (size_t e = 0; e < nr.n && !dup; e++) if (row_proj_eq(&nr.r[e], &nwr)) dup = 1;
-                        if (dup) { row_free(&nwr); continue; }
-                    }
+                    size_t before = nr.n;
                     rs_add(&nr, nwr);
+                    if (wdistinct && nr.n > before) {
+                        size_t r = gv_intern(&wset, row_proj_hash(&nr.r[before]), before, row_proj_eq_at, &nr);
+                        if (r != before && r != SIZE_MAX) row_free(&nr.r[--nr.n]);
+                    }
                 }
+                gv_intern_free(&wset);
             } else {
-                /* group by non-agg item values */
-                size_t *grp = (size_t *)gv_alloc((rows.n ? rows.n : 1) * sizeof(size_t)); /* group id per row */
-                char **gkey = NULL; size_t ng = 0;
-                for (size_t i = 0; i < rows.n; i++) {
-                    char kb[1024]; kb[0] = 0;
-                    for (size_t c = 0; c < nw2; c++) { if (wagg[c] != AG_NONE) continue;
-                        char *v = val_of(eng->kg, &wopd[c], &rows.r[i]); strncat(kb, v, sizeof(kb)-strlen(kb)-1); strncat(kb, "\x1f", sizeof(kb)-strlen(kb)-1); gv_free(v); }
-                    size_t gi; for (gi = 0; gi < ng; gi++) if (strcmp(gkey[gi], kb) == 0) break;
-                    if (gi == ng) { gkey = (char **)gv_realloc(gkey, (ng+1)*sizeof(char*)); gkey[ng] = gv_dup_cstr(kb); ng++; }
-                    grp[i] = gi;
+                const Opd *keyopd[CY_MAXRET]; size_t nk = 0;
+                for (size_t c = 0; c < nw2; c++) if (wagg[c] == AG_NONE) keyopd[nk++] = &wopd[c];
+                size_t *off = NULL, *mem = NULL;
+                size_t ng = cy_group_rows(eng->kg, &rows, keyopd, nk, &off, &mem);
+                if (ng == SIZE_MAX) {
+                    for (size_t i = 0; i < nw2; i++) { cy_opd_clear(&wopd[i]); gv_free(walias[i]); }
+                    snprintf(lx->err, CY_ERR, "out of memory");
+                    goto done;
                 }
                 for (size_t gi = 0; gi < ng; gi++) {
-                    size_t first = 0; int found = 0;
-                    for (size_t i = 0; i < rows.n; i++) if (grp[i] == gi) { first = i; found = 1; break; }
-                    if (!found) continue;
+                    const size_t *gm = mem + off[gi];
+                    size_t gn = off[gi + 1] - off[gi];
+                    size_t first = gm[0];
                     Row nwr; memset(&nwr, 0, sizeof(nwr));
                     for (size_t c = 0; c < nw2; c++) {
                         const char *nm = walias[c] ? walias[c] : wopd[c].var ? wopd[c].var : "agg";
@@ -1572,67 +1848,80 @@ static int run(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
                                 if (b) { if (b->is_rel) row_bind_rel(&nwr,b->var,b->pred,b->id); else if (b->is_val) row_bind_val(&nwr,b->var,b->pred); else row_bind_node(&nwr,b->var,b->id); continue; } }
                             char *v = val_of(eng->kg, &wopd[c], &rows.r[first]); row_bind_val(&nwr, nm, v); gv_free(v);
                         } else if (wagg[c] == AG_COUNTSTAR || wagg[c] == AG_COUNT) {
-                            size_t cnt = 0; for (size_t i = 0; i < rows.n; i++) if (grp[i] == gi) cnt++;
-                            char b[32]; snprintf(b, sizeof(b), "%zu", cnt); row_bind_val(&nwr, nm, b);
+                            char b[32]; snprintf(b, sizeof(b), "%zu", gn); row_bind_val(&nwr, nm, b);
                         } else if (wagg[c] == AG_COLLECT) {
-                            char **el = NULL; size_t ne = 0;
-                            for (size_t i = 0; i < rows.n; i++) if (grp[i]==gi) { el = (char**)gv_realloc(el,(ne+1)*sizeof(char*)); el[ne++] = val_of(eng->kg,&wopd[c],&rows.r[i]); }
+                            char **el = (char **)gv_alloc(gn * sizeof(char *));
+                            size_t ne = 0;
+                            for (size_t k = 0; el && k < gn; k++) el[ne++] = val_of(eng->kg, &wopd[c], &rows.r[gm[k]]);
                             char *enc = cy_list_encode(el, ne); row_bind_val(&nwr, nm, enc); gv_free(enc);
-                            for (size_t i=0;i<ne;i++) gv_free(el[i]);
+                            for (size_t i = 0; i < ne; i++) gv_free(el[i]);
                             gv_free(el);
-                        } else { double acc=0,mn=0,mx=0; size_t cn=0;
-                            for (size_t i = 0; i < rows.n; i++) if (grp[i]==gi) { char *v=val_of(eng->kg,&wopd[c],&rows.r[i]); double d; if(is_num(v,&d)){ if(!cn){mn=mx=d;} else { if(d<mn)mn=d; if(d>mx)mx=d;} acc+=d; cn++; } gv_free(v); }
-                            double ov;
-                            if (wagg[c]==AG_STDEV || wagg[c]==AG_STDEVP) {
-                                double mean = cn?acc/cn:0, ss=0;
-                                for (size_t i = 0; i < rows.n; i++) if (grp[i]==gi) { char *v=val_of(eng->kg,&wopd[c],&rows.r[i]); double d; if(is_num(v,&d)){ double dv=d-mean; ss+=dv*dv; } gv_free(v); }
-                                ov = wagg[c]==AG_STDEV ? (cn>1?sqrt(ss/(cn-1)):0) : (cn>0?sqrt(ss/cn):0);
-                            } else if (agg_has_pct(wagg[c])) {
-                                double *pv = (double*)gv_alloc((cn?cn:1)*sizeof(double)); size_t pn=0;
-                                for (size_t i = 0; i < rows.n; i++) if (grp[i]==gi) { char *v=val_of(eng->kg,&wopd[c],&rows.r[i]); double d; if(is_num(v,&d)) pv[pn++]=d; gv_free(v); }
-                                ov = cy_percentile(pv, pn, wpct[c], wagg[c]==AG_PCTCONT); gv_free(pv);
-                            } else {
-                                ov = wagg[c]==AG_SUM?acc : wagg[c]==AG_AVG?(cn?acc/cn:0) : wagg[c]==AG_MIN?mn:mx;
+                        } else {
+                            double acc = 0, mn = 0, mx = 0; size_t cn = 0;
+                            double *pv = (double *)gv_alloc(gn * sizeof(double));
+                            for (size_t k = 0; k < gn; k++) {
+                                char *v = val_of(eng->kg, &wopd[c], &rows.r[gm[k]]);
+                                double d;
+                                if (is_num(v, &d)) {
+                                    if (!cn) { mn = mx = d; } else { if (d < mn) mn = d; if (d > mx) mx = d; }
+                                    acc += d;
+                                    if (pv) pv[cn] = d;
+                                    cn++;
+                                }
+                                gv_free(v);
                             }
+                            double ov = 0;
+                            if (wagg[c] == AG_STDEV || wagg[c] == AG_STDEVP) {
+                                double mean = cn ? acc / cn : 0, ss = 0;
+                                for (size_t k = 0; pv && k < cn; k++) { double dv = pv[k] - mean; ss += dv * dv; }
+                                ov = wagg[c] == AG_STDEV ? (cn > 1 ? sqrt(ss / (cn - 1)) : 0) : (cn > 0 ? sqrt(ss / cn) : 0);
+                            } else if (cy_agg_has_pct(wagg[c])) {
+                                if (pv) ov = cy_percentile(pv, cn, wpct[c], wagg[c] == AG_PCTCONT);
+                            } else {
+                                ov = wagg[c] == AG_SUM ? acc : wagg[c] == AG_AVG ? (cn ? acc / cn : 0) : wagg[c] == AG_MIN ? mn : mx;
+                            }
+                            gv_free(pv);
                             char *v = fmt_num(ov); row_bind_val(&nwr, nm, v); gv_free(v);
                         }
                     }
                     rs_add(&nr, nwr);
                 }
-                for (size_t i = 0; i < ng; i++) gv_free(gkey[i]);
-                gv_free(gkey); gv_free(grp);
+                gv_free(off);
+                gv_free(mem);
             }
             rs_free(&rows); rows = nr;
-            for (size_t i = 0; i < nw2; i++) { opd_clear(&wopd[i]); gv_free(walias[i]); }
-            if (kw(pk(lx), "where")) {
-                adv(lx);
-                Expr *we = parse_or(lx);
+            for (size_t i = 0; i < nw2; i++) { cy_opd_clear(&wopd[i]); gv_free(walias[i]); }
+            if (cy_kw(cy_pk(lx), "where")) {
+                cy_adv(lx);
+                Expr *we = cy_parse_or(lx);
                 if (!we) goto done;
                 RowSet f; memset(&f, 0, sizeof(f));
-                for (size_t i = 0; i < rows.n; i++)
-                    if (eval_expr(eng->kg, we, &rows.r[i])) rs_add(&f, row_copy(&rows.r[i]));
-                rs_free(&rows); rows = f;
-                expr_free(we);
+                for (size_t i = 0; i < rows.n; i++) {
+                    if (eval_expr(eng->kg, we, &rows.r[i])) rs_add(&f, rows.r[i]);
+                    else row_free(&rows.r[i]);
+                }
+                rows.n = 0; rs_free(&rows); rows = f;
+                cy_expr_free(we);
             }
             continue;
         }
-        if (kw(pk(lx), "foreach")) {
-            adv(lx);
+        if (cy_kw(cy_pk(lx), "foreach")) {
+            cy_adv(lx);
             /* FOREACH ( var IN listExpr | CREATE pattern | SET ... ) */
-            if (eat(lx, T_LP, "'('")) goto done;
-            if (pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected FOREACH variable"); goto done; }
-            char *fvar = gv_dup_cstr(adv(lx)->s);
-            if (!kw(pk(lx), "in")) { snprintf(lx->err, CY_ERR, "expected IN"); gv_free(fvar); goto done; }
-            adv(lx);
-            Opd flist; if (parse_operand(lx, &flist)) { gv_free(fvar); goto done; }
-            if (eat(lx, T_PIPE, "'|'")) { gv_free(fvar); opd_clear(&flist); goto done; }
+            if (cy_eat(lx, T_LP, "'('")) goto done;
+            if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected FOREACH variable"); goto done; }
+            char *fvar = gv_dup_cstr(cy_adv(lx)->s);
+            if (!cy_kw(cy_pk(lx), "in")) { snprintf(lx->err, CY_ERR, "expected IN"); gv_free(fvar); goto done; }
+            cy_adv(lx);
+            Opd flist; if (cy_parse_operand(lx, &flist)) { gv_free(fvar); goto done; }
+            if (cy_eat(lx, T_PIPE, "'|'")) { gv_free(fvar); cy_opd_clear(&flist); goto done; }
             /* inner clause: CREATE pattern  OR  SET items */
             int inner_create = 0; Pattern fp; memset(&fp, 0, sizeof(fp));
             SetItem fsets[CY_MAXSET]; size_t fns = 0;
-            if (kw(pk(lx), "create")) { adv(lx); inner_create = 1; if (parse_pattern(lx, &fp)) { pattern_clear(&fp); gv_free(fvar); opd_clear(&flist); goto done; } }
-            else if (kw(pk(lx), "set")) { adv(lx); if (parse_setlist(lx, fsets, &fns, CY_MAXSET)) { for (size_t i=0;i<fns;i++) setitem_free(&fsets[i]); gv_free(fvar); opd_clear(&flist); goto done; } }
-            else { snprintf(lx->err, CY_ERR, "FOREACH body must be CREATE or SET"); gv_free(fvar); opd_clear(&flist); goto done; }
-            if (eat(lx, T_RP, "')'")) { if (inner_create) pattern_clear(&fp); for (size_t i=0;i<fns;i++) setitem_free(&fsets[i]); gv_free(fvar); opd_clear(&flist); goto done; }
+            if (cy_kw(cy_pk(lx), "create")) { cy_adv(lx); inner_create = 1; if (cy_parse_pattern(lx, &fp)) { cy_pattern_clear(&fp); gv_free(fvar); cy_opd_clear(&flist); goto done; } }
+            else if (cy_kw(cy_pk(lx), "set")) { cy_adv(lx); if (parse_setlist(lx, fsets, &fns, CY_MAXSET)) { for (size_t i=0;i<fns;i++) cy_setitem_free(&fsets[i]); gv_free(fvar); cy_opd_clear(&flist); goto done; } }
+            else { snprintf(lx->err, CY_ERR, "FOREACH body must be CREATE or SET"); gv_free(fvar); cy_opd_clear(&flist); goto done; }
+            if (cy_eat(lx, T_RP, "')'")) { if (inner_create) cy_pattern_clear(&fp); for (size_t i=0;i<fns;i++) cy_setitem_free(&fsets[i]); gv_free(fvar); cy_opd_clear(&flist); goto done; }
             /* execute side effects per input row per list element (rows pass through unchanged) */
             RowSet seed; memset(&seed, 0, sizeof(seed)); int own = 0; RowSet *src = &rows;
             if (rows.n == 0) { Row e; memset(&e, 0, sizeof(e)); rs_add(&seed, e); src = &seed; own = 1; }
@@ -1648,63 +1937,63 @@ static int run(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
                 gv_free(el); gv_free(lv);
             }
             if (own) rs_free(&seed);
-            if (inner_create) pattern_clear(&fp);
-            for (size_t i = 0; i < fns; i++) setitem_free(&fsets[i]);
-            gv_free(fvar); opd_clear(&flist);
+            if (inner_create) cy_pattern_clear(&fp);
+            for (size_t i = 0; i < fns; i++) cy_setitem_free(&fsets[i]);
+            gv_free(fvar); cy_opd_clear(&flist);
             continue;
         }
         break;
     }
 
     /* Terminal clause */
-    if (kw(pk(lx), "remove")) {
-        adv(lx);
+    if (cy_kw(cy_pk(lx), "remove")) {
+        cy_adv(lx);
         /* REMOVE var.prop [, ...] - deletes the property outright. */
         for (;;) {
-            if (pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected variable in REMOVE"); goto done; }
-            char *rv = gv_dup_cstr(adv(lx)->s);
+            if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected variable in REMOVE"); goto done; }
+            char *rv = gv_dup_cstr(cy_adv(lx)->s);
             char *rp = NULL;
-            if (pk(lx)->t == T_DOT) { adv(lx); if (pk(lx)->t == T_IDENT) rp = gv_dup_cstr(adv(lx)->s); }
+            if (cy_pk(lx)->t == T_DOT) { cy_adv(lx); if (cy_pk(lx)->t == T_IDENT) rp = gv_dup_cstr(cy_adv(lx)->s); }
             for (size_t i = 0; i < rows.n; i++) {
                 Bind *b = row_find(&rows.r[i], rv);
                 if (b && rp && !b->is_val) {
-                    if (b->is_rel) kg_remove_relation_prop(eng->kg, b->id, rp);
-                    else           kg_remove_entity_prop(eng->kg, b->id, rp);
+                    if (b->is_rel) kg_remove_relation_prop_locked(eng->kg, b->id, rp);
+                    else           kg_remove_entity_prop_locked(eng->kg, b->id, rp);
                 }
             }
             gv_free(rv); gv_free(rp);
-            if (pk(lx)->t == T_COMMA) { adv(lx); continue; }
+            if (cy_pk(lx)->t == T_COMMA) { cy_adv(lx); continue; }
             break;
         }
         rc = 0; goto done;
     }
-    if (kw(pk(lx), "create")) {
-        adv(lx);
+    if (cy_kw(cy_pk(lx), "create")) {
+        cy_adv(lx);
         for (;;) {
             Pattern p;
-            if (parse_pattern(lx, &p)) { pattern_clear(&p); goto done; }
+            if (cy_parse_pattern(lx, &p)) { cy_pattern_clear(&p); goto done; }
             if (rows.n == 0) { Row sym; memset(&sym, 0, sizeof(sym)); create_pattern(eng, &p, &sym, res); row_free(&sym); }
             else for (size_t i = 0; i < rows.n; i++) { Row sym = row_copy(&rows.r[i]); create_pattern(eng, &p, &sym, res); row_free(&sym); }
-            pattern_clear(&p);
-            if (pk(lx)->t == T_COMMA) { adv(lx); continue; }
+            cy_pattern_clear(&p);
+            if (cy_pk(lx)->t == T_COMMA) { cy_adv(lx); continue; }
             break;
         }
         rc = 0; goto done;
     }
-    if (kw(pk(lx), "merge")) {
-        adv(lx);
+    if (cy_kw(cy_pk(lx), "merge")) {
+        cy_adv(lx);
         Pattern p;
-        if (parse_pattern(lx, &p)) { pattern_clear(&p); goto done; }
+        if (cy_parse_pattern(lx, &p)) { cy_pattern_clear(&p); goto done; }
         /* optional ON CREATE SET / ON MATCH SET */
         SetItem oc[8] = {0}; size_t noc = 0; SetItem om[8] = {0}; size_t nom = 0; int perr = 0;
-        while (kw(pk(lx), "on")) {
-            adv(lx);
-            int cr = kw(pk(lx), "create"), mt = kw(pk(lx), "match");
+        while (cy_kw(cy_pk(lx), "on")) {
+            cy_adv(lx);
+            int cr = cy_kw(cy_pk(lx), "create"), mt = cy_kw(cy_pk(lx), "match");
             if (!cr && !mt) { snprintf(lx->err, CY_ERR, "expected CREATE or MATCH after ON"); perr = 1; break; }
-            adv(lx);
-            if (!kw(pk(lx), "set")) { snprintf(lx->err, CY_ERR, "expected SET"); perr = 1; break; }
+            cy_adv(lx);
+            if (!cy_kw(cy_pk(lx), "set")) { snprintf(lx->err, CY_ERR, "expected SET"); perr = 1; break; }
             /* cppcheck-suppress legacyUninitvar */
-            adv(lx);
+            cy_adv(lx);
             if (parse_setlist(lx, cr ? oc : om, cr ? &noc : &nom, 8)) { perr = 1; break; }
         }
         if (!perr) {
@@ -1720,40 +2009,40 @@ static int run(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
             rs_free(&m);
             rc = 0;
         }
-        for (size_t i = 0; i < noc; i++) setitem_free(&oc[i]);
-        for (size_t i = 0; i < nom; i++) setitem_free(&om[i]);
-        pattern_clear(&p);
+        for (size_t i = 0; i < noc; i++) cy_setitem_free(&oc[i]);
+        for (size_t i = 0; i < nom; i++) cy_setitem_free(&om[i]);
+        cy_pattern_clear(&p);
         goto done;
     }
-    if (kw(pk(lx), "set")) {
-        adv(lx);
+    if (cy_kw(cy_pk(lx), "set")) {
+        cy_adv(lx);
         SetItem sets[CY_MAXSET]; size_t ns = 0;
-        if (parse_setlist(lx, sets, &ns, CY_MAXSET)) { for (size_t s = 0; s < ns; s++) setitem_free(&sets[s]); goto done; }
+        if (parse_setlist(lx, sets, &ns, CY_MAXSET)) { for (size_t s = 0; s < ns; s++) cy_setitem_free(&sets[s]); goto done; }
         for (size_t i = 0; i < rows.n; i++) apply_sets(eng, &rows.r[i], sets, ns);
-        for (size_t s = 0; s < ns; s++) setitem_free(&sets[s]);
+        for (size_t s = 0; s < ns; s++) cy_setitem_free(&sets[s]);
         rc = 0; goto done;
     }
-    if (kw(pk(lx), "detach")) { adv(lx); if (!kw(pk(lx), "delete")) { snprintf(lx->err, CY_ERR, "expected DELETE"); goto done; } }
-    if (kw(pk(lx), "delete")) {
-        adv(lx);
+    if (cy_kw(cy_pk(lx), "detach")) { cy_adv(lx); if (!cy_kw(cy_pk(lx), "delete")) { snprintf(lx->err, CY_ERR, "expected DELETE"); goto done; } }
+    if (cy_kw(cy_pk(lx), "delete")) {
+        cy_adv(lx);
         char *vars[CY_MAXDEL]; size_t nv = 0;
         for (;;) {
-            if (nv >= CY_MAXDEL || pk(lx)->t != T_IDENT) break;
-            vars[nv++] = gv_dup_cstr(adv(lx)->s);
-            if (pk(lx)->t == T_COMMA) { adv(lx); continue; }
+            if (nv >= CY_MAXDEL || cy_pk(lx)->t != T_IDENT) break;
+            vars[nv++] = gv_dup_cstr(cy_adv(lx)->s);
+            if (cy_pk(lx)->t == T_COMMA) { cy_adv(lx); continue; }
             break;
         }
         /* collect unique ids to delete (kg_remove_entity cascades relations = DETACH) */
         for (size_t i = 0; i < rows.n; i++)
             for (size_t v = 0; v < nv; v++) {
                 Bind *b = row_find(&rows.r[i], vars[v]);
-                if (b && !b->is_rel) kg_remove_entity(eng->kg, b->id);
+                if (b && !b->is_rel && !b->is_val) kg_remove_entity_locked(eng->kg, b->id);
             }
         for (size_t v = 0; v < nv; v++) gv_free(vars[v]);
         rc = 0; goto done;
     }
-    if (kw(pk(lx), "return")) {
-        adv(lx);
+    if (cy_kw(cy_pk(lx), "return")) {
+        cy_adv(lx);
         Ret items[CY_MAXRET]; size_t ni = 0; int distinct = 0; int star = 0;
         Ord ords[CY_MAXORD]; size_t no = 0; long skip = -1, limit = -1;
         if (parse_return(lx, items, &ni, &distinct, &star)) goto done_ret;
@@ -1765,35 +2054,35 @@ static int run(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
                 ni++;
             }
         }
-        if (kw(pk(lx), "order")) { adv(lx);
-            if (!kw(pk(lx), "by")) { snprintf(lx->err, CY_ERR, "expected BY"); goto done_ret; }
-            adv(lx);
+        if (cy_kw(cy_pk(lx), "order")) { cy_adv(lx);
+            if (!cy_kw(cy_pk(lx), "by")) { snprintf(lx->err, CY_ERR, "expected BY"); goto done_ret; }
+            cy_adv(lx);
             for (;;) {
                 if (no >= CY_MAXORD) break;
-                if (parse_operand(lx, &ords[no].opd)) goto done_ret;
+                if (cy_parse_operand(lx, &ords[no].opd)) goto done_ret;
                 ords[no].desc = 0;
-                if (kw(pk(lx), "desc")) { ords[no].desc = 1; adv(lx); }
-                else if (kw(pk(lx), "asc")) adv(lx);
+                if (cy_kw(cy_pk(lx), "desc")) { ords[no].desc = 1; cy_adv(lx); }
+                else if (cy_kw(cy_pk(lx), "asc")) cy_adv(lx);
                 no++;
-                if (pk(lx)->t == T_COMMA) { adv(lx); continue; }
+                if (cy_pk(lx)->t == T_COMMA) { cy_adv(lx); continue; }
                 break;
             }
         }
-        if (kw(pk(lx), "skip")) { adv(lx); skip = parse_int(lx); }
-        if (kw(pk(lx), "limit")) { adv(lx); limit = parse_int(lx); }
+        if (cy_kw(cy_pk(lx), "skip")) { cy_adv(lx); skip = parse_int(lx); }
+        if (cy_kw(cy_pk(lx), "limit")) { cy_adv(lx); limit = parse_int(lx); }
 
         rc = build_projection(eng, &rows, items, ni, ords, no, distinct, skip, limit, res);
     done_ret:
-        for (size_t i = 0; i < ni; i++) { opd_clear(&items[i].opd); gv_free(items[i].alias); }
-        for (size_t i = 0; i < no; i++) opd_clear(&ords[i].opd);
+        for (size_t i = 0; i < ni; i++) { cy_opd_clear(&items[i].opd); gv_free(items[i].alias); }
+        for (size_t i = 0; i < no; i++) cy_opd_clear(&ords[i].opd);
         goto done;
     }
 
-    if (pk(lx)->t == T_EOF) { rc = 0; goto done; } /* reading/update-only query (e.g. FOREACH, standalone MATCH) */
+    if (cy_pk(lx)->t == T_EOF) { rc = 0; goto done; }
     snprintf(lx->err, CY_ERR, "expected RETURN, CREATE, MERGE, SET or DELETE");
 
 done:
-    expr_free(pending_where);
+    cy_expr_free(pending_where);
     rs_free(&rows);
     if (rc != 0 && lx->err[0] && !eng->err[0]) snprintf(eng->err, CY_ERR, "%s", lx->err);
     return rc;
@@ -1840,7 +2129,7 @@ static int cypher_explain(GV_CypherEngine *eng, const char *query,
                           GV_CypherResult *result) {
     (void)eng;
     memset(result, 0, sizeof(*result));
-    static const char *clauses[] = {
+    static const char *const clauses[] = {
         "MATCH", "OPTIONAL", "UNWIND", "WITH", "WHERE",
         "CREATE", "MERGE", "SET", "REMOVE", "DELETE", "FOREACH",
         "RETURN", "CALL", NULL
@@ -1855,7 +2144,7 @@ static int cypher_explain(GV_CypherEngine *eng, const char *query,
     const char *p = query + 7;   /* skip "EXPLAIN" */
     while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
     int first_clause = 1;
-    for (const char **cl = clauses; *cl; cl++) {
+    for (const char *const *cl = clauses; *cl; cl++) {
         const char *hit = strcasestr(p, *cl);
         if (!hit) continue;
         if (!first_clause) PLAN_APPEND(" -> ");
@@ -1895,36 +2184,34 @@ static int cypher_explain(GV_CypherEngine *eng, const char *query,
     return 0;
 }
 
-/* Append src's rows onto dst (UNION). Column counts must match. When !all,
- * a src row is skipped if every cell equals an existing dst row's (set union);
- * O(n^2) which is fine at the scales this engine targets. dst keeps its own
- * column_names (from the first query segment). Returns 0, or -1 on a column
- * mismatch / allocation failure. */
+/** @brief Append @p src rows onto @p dst (UNION), skipping rows already present unless @p all; -1 on column mismatch or OOM. */
 static int result_union_merge(GV_CypherResult *dst, const GV_CypherResult *src, int all) {
     if (dst->column_count != src->column_count) return -1;
     size_t cc = dst->column_count;
+    char **nv = (char **)gv_realloc(dst->column_values,
+                                    ((dst->row_count + src->row_count) * cc + 1) * sizeof(char *));
+    if (!nv) return -1;
+    dst->column_values = nv;
+    GV_InternSet set; memset(&set, 0, sizeof(set));
+    CyCellsCtx ctx = { dst->column_values, cc };
+    for (size_t dr = 0; !all && dr < dst->row_count; dr++)
+        gv_intern(&set, gv_hash_cells(&dst->column_values[dr * cc], cc), dr, cy_cells_eq, &ctx);
     for (size_t sr = 0; sr < src->row_count; sr++) {
-        char **srow = &src->column_values[sr * cc];
-        if (!all) {
-            int dup = 0;
-            for (size_t dr = 0; dr < dst->row_count && !dup; dr++) {
-                int eq = 1;
-                for (size_t c = 0; c < cc; c++) {
-                    const char *a = dst->column_values[dr * cc + c];
-                    const char *b = srow[c];
-                    if (strcmp(a ? a : "", b ? b : "") != 0) { eq = 0; break; }
-                }
-                if (eq) dup = 1;
-            }
-            if (dup) continue;
+        char **row = &dst->column_values[dst->row_count * cc];
+        for (size_t c = 0; c < cc; c++) {
+            const char *v = src->column_values[sr * cc + c];
+            row[c] = gv_dup_cstr(v ? v : "");
         }
-        char **nv = (char **)gv_realloc(dst->column_values, (dst->row_count + 1) * cc * sizeof(char *));
-        if (!nv) return -1;
-        dst->column_values = nv;
-        for (size_t c = 0; c < cc; c++)
-            dst->column_values[dst->row_count * cc + c] = gv_dup_cstr(srow[c] ? srow[c] : "");
+        if (!all) {
+            size_t r = gv_intern(&set, gv_hash_cells(row, cc), dst->row_count, cy_cells_eq, &ctx);
+            if (r != dst->row_count && r != SIZE_MAX) {
+                for (size_t c = 0; c < cc; c++) gv_free(row[c]);
+                continue;
+            }
+        }
         dst->row_count++;
     }
+    gv_intern_free(&set);
     return 0;
 }
 
@@ -1939,16 +2226,16 @@ static int parse_index_target(Lex *lx, char **label, char **prop) {
     *label = NULL; *prop = NULL;
     char *dot_prop = NULL, *lp_prop = NULL; /* n.prop form vs legacy :Label(prop) form */
     Tk prev = T_EOF;
-    while (pk(lx)->t != T_EOF && pk(lx)->t != T_RC) {
-        Tok *t = pk(lx);
-        if (kw(t, "union")) break;
+    while (cy_pk(lx)->t != T_EOF && cy_pk(lx)->t != T_RC) {
+        Tok *t = cy_pk(lx);
+        if (cy_kw(t, "union")) break;
         if (t->t == T_IDENT) {
             if (prev == T_COLON && !*label) *label = gv_dup_cstr(t->s);
             else if (prev == T_DOT && !dot_prop) dot_prop = gv_dup_cstr(t->s);
             else if (prev == T_LP && !lp_prop && *label) lp_prop = gv_dup_cstr(t->s);
         }
         prev = t->t;
-        adv(lx);
+        cy_adv(lx);
     }
     /* A dotted property (descriptor form `ON (n.prop)`) wins over the bare
      * ident inside parens, which for that form is just the pattern variable. */
@@ -1975,15 +2262,15 @@ static int indexes_result(GV_CypherEngine *eng, GV_CypherResult *res) {
     return 0;
 }
 
-/* CREATE/DROP INDEX: advisory DDL. The KG already resolves :Label and name
- * predicates through hash indexes, so a property index does not change query
- * results - we track declarations so clients can round-trip index DDL and list
- * them via SHOW INDEXES / CALL db.indexes. */
+/** @brief CREATE INDEX: build a KG entity-property index used to seed {prop: value} matches. */
 static int run_create_index(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
-    adv(lx); /* CREATE */ adv(lx); /* INDEX */
+    cy_adv(lx); cy_adv(lx);
     char *label = NULL, *prop = NULL;
     if (parse_index_target(lx, &label, &prop) != 0) {
         snprintf(lx->err, CY_ERR, "CREATE INDEX: expected :Label(property)"); return -1;
+    }
+    if (strcmp(prop, "name") != 0 && kg_create_prop_index_locked(eng->kg, prop) != 0) {
+        gv_free(label); gv_free(prop); snprintf(lx->err, CY_ERR, "CREATE INDEX: failed to build index"); return -1;
     }
     for (size_t i = 0; i < eng->nidx; i++) /* idempotent: ignore duplicates */
         if (strcmp(eng->idx_label[i], label) == 0 && strcmp(eng->idx_prop[i], prop) == 0) {
@@ -1999,7 +2286,7 @@ static int run_create_index(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res)
 }
 
 static int run_drop_index(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
-    adv(lx); /* DROP */ adv(lx); /* INDEX */
+    cy_adv(lx); cy_adv(lx);
     char *label = NULL, *prop = NULL;
     if (parse_index_target(lx, &label, &prop) != 0) {
         snprintf(lx->err, CY_ERR, "DROP INDEX: expected :Label(property)"); return -1;
@@ -2011,38 +2298,52 @@ static int run_drop_index(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
             memmove(&eng->idx_prop[i], &eng->idx_prop[i + 1], (eng->nidx - i - 1) * sizeof(char *));
             eng->nidx--; break;
         }
+    int still_used = 0;
+    for (size_t i = 0; i < eng->nidx; i++) if (strcmp(eng->idx_prop[i], prop) == 0) still_used = 1;
+    if (!still_used) kg_drop_prop_index_locked(eng->kg, prop);
     gv_free(label); gv_free(prop);
     memset(res, 0, sizeof(*res));
     return 0;
 }
 
 static int run_segment(GV_CypherEngine *eng, Lex *lx, GV_CypherResult *res) {
-    Tok *first = pk(lx);
-    if (kw(first, "call") && lx->pos + 1 < lx->n && lx->v[lx->pos + 1].t == T_LC) {
+    Tok *first = cy_pk(lx);
+    if (cy_kw(first, "call") && lx->pos + 1 < lx->n && lx->v[lx->pos + 1].t == T_LC) {
         /* CALL { <subquery> }: run the braced read-query and surface its rows as
          * this statement's result (uncorrelated form only - the subquery does not
          * see outer variables, and a trailing outer RETURN is not supported). */
-        adv(lx); /* CALL */
-        adv(lx); /* '{' */
+        cy_adv(lx);
+        cy_adv(lx);
         int rc = run(eng, lx, res);
         if (rc != 0) return rc;
-        if (pk(lx)->t != T_RC) { snprintf(lx->err, CY_ERR, "expected '}' to close CALL subquery"); cypher_free_result(res); return -1; }
-        adv(lx); /* '}' */
+        if (cy_pk(lx)->t != T_RC) { snprintf(lx->err, CY_ERR, "expected '}' to close CALL subquery"); cypher_free_result(res); return -1; }
+        cy_adv(lx);
         return 0;
     }
-    if (kw(first, "call")) return run_call(eng, lx, res);
+    if (cy_kw(first, "call")) return run_call(eng, lx, res);
     /* Index DDL: CREATE INDEX .. / DROP INDEX .. (distinguished from node CREATE
      * by the INDEX keyword in the second position). */
-    if (kw(first, "create") && lx->pos + 1 < lx->n && kw(&lx->v[lx->pos + 1], "index"))
+    if (cy_kw(first, "create") && lx->pos + 1 < lx->n && cy_kw(&lx->v[lx->pos + 1], "index"))
         return run_create_index(eng, lx, res);
-    if (kw(first, "drop") && lx->pos + 1 < lx->n && kw(&lx->v[lx->pos + 1], "index"))
+    if (cy_kw(first, "drop") && lx->pos + 1 < lx->n && cy_kw(&lx->v[lx->pos + 1], "index"))
         return run_drop_index(eng, lx, res);
-    if (kw(first, "show") && lx->pos + 1 < lx->n && kw(&lx->v[lx->pos + 1], "indexes"))
+    if (cy_kw(first, "show") && lx->pos + 1 < lx->n && cy_kw(&lx->v[lx->pos + 1], "indexes"))
         return indexes_result(eng, res);
-    if (kw(first, "match") || kw(first, "optional") || kw(first, "create") || kw(first, "merge") || kw(first, "unwind") || kw(first, "foreach"))
+    if (cy_kw(first, "match") || cy_kw(first, "optional") || cy_kw(first, "create") || cy_kw(first, "merge") || cy_kw(first, "unwind") || cy_kw(first, "foreach"))
         return run(eng, lx, res);
     snprintf(lx->err, CY_ERR, "expected MATCH, OPTIONAL, CREATE, MERGE, UNWIND, CALL, CREATE/DROP INDEX or SHOW INDEXES");
     return -1;
+}
+
+/** @brief Whether the token stream contains a clause that mutates the graph. */
+static int cy_query_writes(const Lex *lx) {
+    static const char *const wkw[] = { "create", "merge", "set", "delete", "detach",
+                                       "remove", "foreach", "drop", NULL };
+    for (size_t i = 0; i < lx->n; i++) {
+        if (lx->v[i].t != T_IDENT || (i > 0 && lx->v[i - 1].t == T_DOT)) continue;
+        for (const char *const *k = wkw; *k; k++) if (cy_kw(&lx->v[i], *k)) return 1;
+    }
+    return 0;
 }
 
 int cypher_execute(GV_CypherEngine *eng, const char *query, GV_CypherResult *result) {
@@ -2056,14 +2357,18 @@ int cypher_execute(GV_CypherEngine *eng, const char *query, GV_CypherResult *res
     }
 
     Lex lx; memset(&lx, 0, sizeof(lx));
-    if (tokenize(&lx, query)) { snprintf(eng->err, CY_ERR, "%s", lx.err); lex_free(&lx); return -1; }
+    if (cy_tokenize(&lx, query)) { snprintf(eng->err, CY_ERR, "%s", lx.err); cy_lex_free(&lx); return -1; }
     GV_CypherEngine *prev = g_eng; g_eng = eng;  /* for parameters + EXISTS */
+    CyNames names; memset(&names, 0, sizeof(names));
+    CyNames *prev_names = g_names; g_names = &names;
+    int writes = cy_query_writes(&lx);
+    if (writes) kg_lock_write(eng->kg); else kg_lock_read(eng->kg);
     int rc = run_segment(eng, &lx, result);
     /* UNION [ALL]: fold each following segment into the first result. */
-    while (rc == 0 && kw(pk(&lx), "union")) {
-        adv(&lx);
+    while (rc == 0 && cy_kw(cy_pk(&lx), "union")) {
+        cy_adv(&lx);
         int all = 0;
-        if (kw(pk(&lx), "all")) { adv(&lx); all = 1; }
+        if (cy_kw(cy_pk(&lx), "all")) { cy_adv(&lx); all = 1; }
         GV_CypherResult r2; memset(&r2, 0, sizeof(r2));
         if (run_segment(eng, &lx, &r2) != 0) { cypher_free_result(&r2); rc = -1; break; }
         if (result_union_merge(result, &r2, all) != 0) {
@@ -2072,9 +2377,12 @@ int cypher_execute(GV_CypherEngine *eng, const char *query, GV_CypherResult *res
         }
         cypher_free_result(&r2);
     }
+    if (writes) kg_unlock_write(eng->kg); else kg_unlock_read(eng->kg);
+    g_names = prev_names;
+    cy_names_free(&names);
     g_eng = prev;
     if (rc != 0 && lx.err[0] && !eng->err[0]) snprintf(eng->err, CY_ERR, "%s", lx.err);
-    lex_free(&lx);
+    cy_lex_free(&lx);
     return rc;
 }
 void cypher_free_result(GV_CypherResult *result) {

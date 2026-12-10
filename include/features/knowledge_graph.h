@@ -12,7 +12,7 @@
  *  - BFS traversal, shortest-path, and subgraph extraction
  *  - Hybrid (vector + graph) search
  *  - Degree-centrality analytics
- *  - Binary persistence with magic header "GVKG"
+ *  - Persistence through the graph-DB snapshot/WAL (magic "GVGR")
  */
 
 #ifndef GIGAVECTOR_GV_KNOWLEDGE_GRAPH_H
@@ -23,22 +23,19 @@
 
 #include "core/id_bitmap.h"
 #include "core/prop_value.h"
+#include "features/graph_db.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct GV_KnowledgeGraph GV_KnowledgeGraph;
-struct GV_Database; /* fwd decl: KG can resolve entity similarity via db_search */
+struct GV_Database;
 
 /**
- * @brief Key-value property node (singly-linked list).
+ * @brief Key-value property node (singly-linked list); the graph-DB property type.
  */
-typedef struct GV_KGProp {
-    char *key;                      /**< Property key (heap-allocated). */
-    GV_PropValue value;             /**< Property value (typed). */
-    struct GV_KGProp *next;         /**< Next property in the list. */
-} GV_KGProp;
+typedef GV_GraphProp GV_KGProp;
 
 /**
  * @brief Key/value pair for bulk property assignment (input only, not owned).
@@ -49,7 +46,7 @@ typedef struct {
 } GV_KGPropKV;
 
 typedef struct {
-    uint64_t entity_id;             /**< Unique entity identifier. */
+    uint64_t entity_id;             /**< Unique entity identifier (graph node id). */
     char *name;                     /**< Human-readable name. */
     char *type;                     /**< Entity type (e.g. "Person", "Organization"). */
     float *embedding;               /**< Optional embedding vector (NULL if absent). */
@@ -183,7 +180,7 @@ const GV_KGEntity *kg_get_entity(const GV_KnowledgeGraph *kg,
                                      uint64_t entity_id);
 
 /**
- * @brief Set (or overwrite) a property on an entity.
+ * @brief Set (or overwrite) a property on an entity; setting "name" renames it.
  *
  * @param kg         Knowledge graph handle.
  * @param entity_id  Target entity.
@@ -206,7 +203,7 @@ const char *kg_get_entity_prop(const GV_KnowledgeGraph *kg,
                                    uint64_t entity_id, const char *key);
 
 /**
- * @brief Delete a property from an entity (WAL-logged).
+ * @brief Delete a property from an entity (WAL-logged); "name" cannot be removed.
  *
  * @return 0 if the property was removed, -1 if missing or on error.
  */
@@ -746,6 +743,18 @@ int kg_all_entity_ids(const GV_KnowledgeGraph *kg, uint64_t *out_ids, size_t max
 void kg_attach_vector_db(GV_KnowledgeGraph *kg, struct GV_Database *db);
 
 /**
+ * @brief Index entity property @p key (exact match) for query planning; not persisted.
+ * @return 0 on success, -1 on error.
+ */
+int kg_create_prop_index(GV_KnowledgeGraph *kg, const char *key);
+
+/**
+ * @brief Drop the entity property index on @p key.
+ * @return 0 if it existed and was removed, -1 otherwise.
+ */
+int kg_drop_prop_index(GV_KnowledgeGraph *kg, const char *key);
+
+/**
  * @brief Add a relation carrying a chunk_id facet (provenance for the shared join).
  *
  * Convenience over kg_add_relation + kg_set_relation_prop(rel, "chunk_id", ...).
@@ -831,7 +840,13 @@ int kg_query_reverse(const GV_KnowledgeGraph *kg, uint64_t object,
                      const char *predicate, GV_KGTriple *out, size_t max_count);
 
 /**
- * @brief Save the knowledge graph to a binary file (magic "GVKG").
+ * @brief Read-only handle of the graph-DB storage core (entity/relation ids are node/edge ids).
+ * @return graph owned by @p kg; never mutate it through graph_* writers.
+ */
+const GV_GraphDB *kg_graph(const GV_KnowledgeGraph *kg);
+
+/**
+ * @brief Save the knowledge graph as a "GVGR" v2 snapshot with a KG extension section.
  *
  * @param kg    Knowledge graph handle.
  * @param path  File path.
@@ -841,6 +856,9 @@ int kg_save(const GV_KnowledgeGraph *kg, const char *path);
 
 /**
  * @brief Load a knowledge graph from a binary file.
+ *
+ * Reads "GVGR" and legacy "GVKG" v1 files; a legacy file and its WAL are
+ * migrated to "GVGR" on load.
  *
  * @param path  File path.
  * @return Loaded knowledge graph handle, or NULL on failure.

@@ -7,6 +7,7 @@
 #include "core/utils.h"
 
 #include "features/context_graph.h"
+#include "features/knowledge_graph.h"
 #include "multimodal/llm.h"
 
 static void test_context_graph_create_destroy(void) {
@@ -74,13 +75,29 @@ static void test_context_graph_add_relationships(void) {
     
     assert(context_graph_add_relationships(graph, &rel, 1) == 0);
     
+    assert(context_graph_add_relationships(graph, &rel, 1) == 0);
+
     GV_GraphQueryResult results[10];
     int count = context_graph_get_related(graph, "ent_Alice", 1, results, 10);
-    assert(count >= 0);
-    
+    assert(count == 1);
+    assert(strcmp(results[0].source_name, "Alice") == 0);
+    assert(strcmp(results[0].relationship_type, "knows") == 0);
+    assert(strcmp(results[0].destination_name, "Bob") == 0);
+    assert(results[0].similarity == 1.0f);
     for (int i = 0; i < count; i++) {
         graph_query_result_free(&results[i]);
     }
+
+    count = context_graph_get_related(graph, "ent_2", 1, results, 10);
+    assert(count == 1);
+    assert(strcmp(results[0].source_name, "Alice") == 0);
+    graph_query_result_free(&results[0]);
+
+    const GV_KnowledgeGraph *kg = context_graph_kg(graph);
+    GV_KGStats stats;
+    assert(kg_get_stats(kg, &stats) == 0);
+    assert(stats.entity_count == 2 && stats.relation_count == 1);
+    assert(kg_get_relation_prop_int64(kg, 1, "mentions", 0) == 2);
     gv_free(entities[0].name);
     gv_free(entities[1].name);
     gv_free(rel.source_entity_id);
@@ -114,13 +131,108 @@ static void test_context_graph_search(void) {
     
     GV_GraphQueryResult results[10];
     int count = context_graph_search(graph, query, 128, NULL, NULL, NULL, results, 10);
-    assert(count >= 0);
-    
+    assert(count == 0);
+
+    GV_GraphEntity other;
+    memset(&other, 0, sizeof(other));
+    other.name = "Other";
+    other.entity_type = GV_ENTITY_TYPE_CONCEPT;
+    assert(context_graph_add_entities(graph, &other, 1) == 0);
+    GV_GraphRelationship rel;
+    memset(&rel, 0, sizeof(rel));
+    rel.source_entity_id = "TestEntity";
+    rel.destination_entity_id = "Other";
+    rel.relationship_type = "mentions";
+    assert(context_graph_add_relationships(graph, &rel, 1) == 0);
+
+    count = context_graph_search(graph, query, 128, NULL, NULL, NULL, results, 10);
+    assert(count == 1);
+    assert(strcmp(results[0].source_name, "TestEntity") == 0);
+    assert(strcmp(results[0].relationship_type, "mentions") == 0);
+    assert(strcmp(results[0].destination_name, "Other") == 0);
+    assert(results[0].similarity > 0.99f);
+    graph_query_result_free(&results[0]);
+
+    assert(context_graph_search(graph, query, 128, "someone", NULL, NULL, results, 10) == 0);
+
+    float small[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+    GV_GraphEntity odd;
+    memset(&odd, 0, sizeof(odd));
+    odd.name = "Odd";
+    odd.embedding = small;
+    odd.embedding_dim = 4;
+    assert(context_graph_add_entities(graph, &odd, 1) == 0);
+    rel.source_entity_id = "Odd";
+    assert(context_graph_add_relationships(graph, &rel, 1) == 0);
+    count = context_graph_search(graph, small, 4, NULL, NULL, NULL, results, 10);
+    assert(count == 1);
+    assert(strcmp(results[0].source_name, "Odd") == 0);
+    graph_query_result_free(&results[0]);
+
+    gv_free(entity.name);
+    gv_free(embedding);
+    context_graph_destroy(graph);
+}
+
+static void add_named(GV_ContextGraph *graph, const char *name, const char *user_id) {
+    GV_GraphEntity e;
+    memset(&e, 0, sizeof(e));
+    e.name = (char *)name;
+    e.user_id = (char *)user_id;
+    assert(context_graph_add_entities(graph, &e, 1) == 0);
+}
+
+static void link(GV_ContextGraph *graph, const char *src, const char *type, const char *dst) {
+    GV_GraphRelationship r;
+    memset(&r, 0, sizeof(r));
+    r.source_entity_id = (char *)src;
+    r.destination_entity_id = (char *)dst;
+    r.relationship_type = (char *)type;
+    assert(context_graph_add_relationships(graph, &r, 1) == 0);
+}
+
+static int related_count(GV_ContextGraph *graph, const char *id, size_t depth) {
+    GV_GraphQueryResult results[16];
+    int count = context_graph_get_related(graph, id, depth, results, 16);
     for (int i = 0; i < count; i++) {
         graph_query_result_free(&results[i]);
     }
-    gv_free(entity.name);
-    gv_free(embedding);
+    return count;
+}
+
+static void test_context_graph_dedup_traversal_delete(void) {
+    GV_ContextGraph *graph = context_graph_create(NULL);
+    assert(graph != NULL);
+    add_named(graph, "A", "u1");
+    add_named(graph, "A", "u1");
+    add_named(graph, "A", NULL);
+    add_named(graph, "A", "u2");
+    const GV_KnowledgeGraph *kg = context_graph_kg(graph);
+    GV_KGStats stats;
+    assert(kg_get_stats(kg, &stats) == 0 && stats.entity_count == 2);
+    assert(kg_get_entity_prop_int64(kg, 1, "mentions", 0) == 3);
+    assert(kg_get_entity_prop_int64(kg, 2, "mentions", 0) == 1);
+
+    add_named(graph, "B", NULL);
+    add_named(graph, "C", NULL);
+    link(graph, "ent_A", "knows", "ent_B");
+    link(graph, "ent_B", "knows", "ent_C");
+    link(graph, "ent_A", "knows", "ent_missing");
+
+    assert(related_count(graph, "ent_1", 0) == 0);
+    assert(related_count(graph, "ent_1", 1) == 1);
+    assert(related_count(graph, "ent_1", 2) == 2);
+    assert(related_count(graph, "B", 1) == 2);
+    assert(related_count(graph, "ent_missing", 3) == 0);
+
+    const char *rels[] = { "rel_2", "bogus" };
+    assert(context_graph_delete_relationships(graph, rels, 2) == 0);
+    assert(related_count(graph, "ent_1", 3) == 1);
+
+    const char *ents[] = { "ent_3" };
+    assert(context_graph_delete_entities(graph, ents, 1) == 0);
+    assert(related_count(graph, "ent_1", 3) == 0);
+    assert(kg_get_stats(kg, &stats) == 0 && stats.entity_count == 3 && stats.relation_count == 0);
     context_graph_destroy(graph);
 }
 
@@ -133,6 +245,7 @@ int main(void) {
     test_context_graph_add_entities();
     test_context_graph_add_relationships();
     test_context_graph_search();
+    test_context_graph_dedup_traversal_delete();
     test_json_parsing();
     return 0;
 }

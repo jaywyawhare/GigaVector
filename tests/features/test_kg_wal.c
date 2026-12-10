@@ -129,11 +129,101 @@ static int test_kg_wal_checkpoint_on_save(void) {
     return 0;
 }
 
+static int test_kg_wal_large_embedding(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_kgwal_big", ".gvkg") == 0,
+           "temp path");
+    GV_KGConfig cfg;
+    kg_config_init(&cfg);
+    cfg.embedding_dimension = 20000;
+    GV_KnowledgeGraph *kg = kg_create(&cfg);
+    ASSERT(kg && kg_save(kg, path) == 0 && kg_wal_attach(kg, path) == 0,
+           "save + attach");
+    float *emb = (float *)calloc(cfg.embedding_dimension, sizeof(float));
+    ASSERT(emb != NULL, "alloc");
+    for (size_t i = 0; i < cfg.embedding_dimension; i++) emb[i] = (float)(i % 7);
+    uint64_t e = kg_add_entity(kg, "Big", "Doc", emb, cfg.embedding_dimension);
+    ASSERT(e > 0, "add entity with 80 KB embedding");
+    ASSERT(kg_add_entity(kg, "After", "Doc", NULL, 0) > 0, "add later entity");
+    kg_destroy(kg);
+
+    GV_KnowledgeGraph *r = kg_load(path);
+    const GV_KGEntity *ent = r ? kg_get_entity(r, e) : NULL;
+    int ok = ent && ent->dimension == cfg.embedding_dimension &&
+             ent->embedding && ent->embedding[13] == emb[13];
+    uint64_t ids[8];
+    int ok2 = r && kg_find_entities_by_type(r, "Doc", ids, 8) == 2;
+    free(emb);
+    if (r) kg_destroy(r);
+    unlink(path);
+    char wal_path[540];
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+    unlink(wal_path);
+    ASSERT(ok, "large embedding replayed");
+    ASSERT(ok2, "records after the large one replayed");
+    return 0;
+}
+
+static int test_kg_wal_explicit_checkpoint(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_kgwal_ck2", ".gvkg") == 0,
+           "temp path");
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    ASSERT(kg && kg_wal_attach(kg, path) == 0, "attach");
+    ASSERT(kg_add_entity(kg, "A", "T", NULL, 0) > 0, "add A");
+    ASSERT(kg_save(kg, path) == 0, "save");
+    ASSERT(kg_wal_checkpoint(kg) == 0, "checkpoint");
+    ASSERT(kg_add_entity(kg, "B", "T", NULL, 0) > 0, "add B after checkpoint");
+    kg_destroy(kg);
+
+    GV_KnowledgeGraph *r = kg_load(path);
+    uint64_t ids[8];
+    int ok = r && kg_find_entities_by_type(r, "T", ids, 8) == 2;
+    if (r) kg_destroy(r);
+    unlink(path);
+    char wal_path[540];
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+    unlink(wal_path);
+    ASSERT(ok, "mutation after checkpoint still logged");
+    return 0;
+}
+
+static int test_kg_snapshot_atomic(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_kgsnap_atomic", ".gvkg") == 0,
+           "temp path");
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    ASSERT(kg && kg_add_entity(kg, "A", "T", NULL, 0) > 0, "add A");
+    ASSERT(kg_save(kg, path) == 0, "first save");
+    char tmp_path[540];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    ASSERT(access(tmp_path, F_OK) != 0, "no temp file left behind");
+    ASSERT(gv_test_mkdir(tmp_path) == 0, "block temp path");
+    ASSERT(kg_add_entity(kg, "B", "T", NULL, 0) > 0, "add B");
+    ASSERT(kg_save(kg, path) != 0, "save fails when temp cannot be created");
+    rmdir(tmp_path);
+    kg_destroy(kg);
+
+    GV_KnowledgeGraph *r = kg_load(path);
+    uint64_t ids[8];
+    int ok = r && kg_find_entities_by_type(r, "T", ids, 8) == 1;
+    if (r) kg_destroy(r);
+    unlink(path);
+    ASSERT(ok, "previous snapshot intact after failed save");
+    return 0;
+}
+
 int main(void) {
     if (test_kg_wal_replay_after_crash() != 0) return 1;
     printf("ok: KG WAL replay after crash\n");
     if (test_kg_wal_checkpoint_on_save() != 0) return 1;
     printf("ok: KG WAL checkpoint on save\n");
+    if (test_kg_wal_large_embedding() != 0) return 1;
+    printf("ok: KG WAL large embedding\n");
+    if (test_kg_wal_explicit_checkpoint() != 0) return 1;
+    printf("ok: KG WAL explicit checkpoint\n");
+    if (test_kg_snapshot_atomic() != 0) return 1;
+    printf("ok: KG atomic snapshot\n");
     printf("All KG-WAL tests PASSED\n");
     return 0;
 }

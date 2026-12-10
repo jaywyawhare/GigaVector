@@ -104,7 +104,7 @@ static GV_JsonValue *jpi_resolve_path(const GV_JsonValue *root, const char *path
             if (bracket != token) {
                 /* Extract the key portion */
                 *bracket = '\0';
-                current = json_object_get(current, token);
+                current = gv_json_object_get(current, token);
                 if (!current) return NULL;
             }
 
@@ -119,7 +119,7 @@ static GV_JsonValue *jpi_resolve_path(const GV_JsonValue *root, const char *path
                 long idx_val = strtol(p, &endptr, 10);
                 if (*endptr != '\0' || idx_val < 0) return NULL;
 
-                current = json_array_get(current, (size_t)idx_val);
+                current = gv_json_array_get(current, (size_t)idx_val);
                 if (!current) return NULL;
 
                 p = end_bracket + 1;
@@ -132,13 +132,12 @@ static GV_JsonValue *jpi_resolve_path(const GV_JsonValue *root, const char *path
         } else {
             /* Plain object key */
             if (current->type == GV_JSON_OBJECT) {
-                current = json_object_get(current, token);
+                current = gv_json_object_get(current, token);
             } else if (current->type == GV_JSON_ARRAY) {
-                /* Allow numeric token as array index (compat with json_get_path) */
                 char *endptr;
                 long idx_val = strtol(token, &endptr, 10);
                 if (*endptr != '\0' || idx_val < 0) return NULL;
-                current = json_array_get(current, (size_t)idx_val);
+                current = gv_json_array_get(current, (size_t)idx_val);
             } else {
                 return NULL;
             }
@@ -540,7 +539,7 @@ int json_index_insert(GV_JSONPathIndex *idx, size_t vector_index, const char *js
 
     /* Parse JSON outside the lock to minimise hold time */
     GV_JsonError err;
-    GV_JsonValue *root = json_parse(json_str, &err);
+    GV_JsonValue *root = gv_json_parse(json_str, &err);
     if (!root) return -1;
 
     pthread_rwlock_wrlock(&idx->rwlock);
@@ -552,27 +551,27 @@ int json_index_insert(GV_JSONPathIndex *idx, size_t vector_index, const char *js
 
         switch (pi->type) {
             case GV_JP_STRING: {
-                const char *s = json_get_string(val);
+                const char *s = gv_json_get_string(val);
                 if (s) jpi_insert_string(pi, vector_index, s);
                 break;
             }
             case GV_JP_INT: {
                 double num;
-                if (json_get_number(val, &num) == GV_JSON_OK) {
+                if (gv_json_get_number(val, &num) == GV_JSON_OK) {
                     jpi_insert_int(pi, vector_index, (int64_t)num);
                 }
                 break;
             }
             case GV_JP_FLOAT: {
                 double num;
-                if (json_get_number(val, &num) == GV_JSON_OK) {
+                if (gv_json_get_number(val, &num) == GV_JSON_OK) {
                     jpi_insert_float(pi, vector_index, num);
                 }
                 break;
             }
             case GV_JP_BOOL: {
                 bool b;
-                if (json_get_bool(val, &b) == GV_JSON_OK) {
+                if (gv_json_get_bool(val, &b) == GV_JSON_OK) {
                     jpi_insert_bool(pi, vector_index, b);
                 }
                 break;
@@ -581,7 +580,7 @@ int json_index_insert(GV_JSONPathIndex *idx, size_t vector_index, const char *js
     }
 
     pthread_rwlock_unlock(&idx->rwlock);
-    json_free(root);
+    gv_json_free(root);
     return 0;
 }
 

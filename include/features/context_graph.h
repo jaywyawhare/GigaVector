@@ -54,6 +54,7 @@ typedef struct {
 } GV_GraphQueryResult;
 
 typedef struct GV_ContextGraph GV_ContextGraph;
+struct GV_KnowledgeGraph;
 
 /**
  * @brief Embedding generation callback function type.
@@ -202,6 +203,14 @@ int context_graph_delete_entities(GV_ContextGraph *graph,
 int context_graph_delete_relationships(GV_ContextGraph *graph,
                                           const char **relationship_ids,
                                           size_t relationship_count);
+
+/**
+ * @brief Read-only handle of the backing knowledge graph; never mutate it.
+ *
+ * @param graph Context graph.
+ * @return Knowledge graph owned by @p graph, or NULL.
+ */
+const struct GV_KnowledgeGraph *context_graph_kg(const GV_ContextGraph *graph);
 
 /**
  * @brief Free graph entity structure.

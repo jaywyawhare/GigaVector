@@ -103,6 +103,51 @@ int main(void) {
     gv_ga_free(ctx);
     graph_destroy(g);
 
+    for (int round = 0; round < 2; round++) {
+        float w = round == 0 ? 2.0f : 7.0f;
+        GV_GraphDB *h = graph_create(NULL);
+        uint64_t p = graph_add_node(h, "N");
+        uint64_t q = graph_add_node(h, "N");
+        uint64_t r = graph_add_node(h, "N");
+        graph_add_edge(h, p, q, "E", w);
+        graph_add_edge(h, q, r, "E", w);
+        GV_GAContext *hc = gv_ga_build(h);
+        GV_CSR *hm = gv_csr_build_cached(h, hc, GV_CSR_OUT, 1);
+        double hrs[3] = {0};
+        if (hm) gv_csr_row_sums(hm, hrs);
+        ASSERT(hm && (int)(hrs[gv_ga_index(hc, p)] + 0.5) == (int)w,
+               "cached CSR reflects this graph, not a destroyed one at the same address");
+        gv_csr_release_cached(hm);
+        gv_ga_free(hc);
+        graph_destroy(h);
+    }
+
+    GV_GraphDB *g1 = graph_create(NULL);
+    GV_GraphDB *g2 = graph_create(NULL);
+    uint64_t x1 = graph_add_node(g1, "N"), y1 = graph_add_node(g1, "N");
+    graph_add_edge(g1, x1, y1, "E", 1.0f);
+    uint64_t x2 = graph_add_node(g2, "N"), y2 = graph_add_node(g2, "N");
+    uint64_t z2 = graph_add_node(g2, "N");
+    graph_add_edge(g2, x2, y2, "E", 1.0f);
+    (void)z2;
+    GV_GAContext *c1 = gv_ga_build(g1);
+    GV_CSR *m1 = gv_csr_build_cached(g1, c1, GV_CSR_OUT, 0);
+    gv_ga_free(c1);
+    GV_GAContext *c2 = gv_ga_build(g2);
+    GV_CSR *m2 = gv_csr_build_cached(g2, c2, GV_CSR_OUT, 0);
+    gv_ga_free(c2);
+    ASSERT(m1 && m2 && m1 != m2 && m1->n == 2 && m2->n == 3,
+           "two live graphs get distinct cached matrices");
+    gv_csr_release_cached(m1);
+    gv_csr_release_cached(m2);
+    c1 = gv_ga_build(g1);
+    GV_CSR *m1b = gv_csr_build_cached(g1, c1, GV_CSR_OUT, 0);
+    ASSERT(m1b && m1b->n == 2, "caching another graph did not corrupt the first");
+    gv_csr_release_cached(m1b);
+    gv_ga_free(c1);
+    graph_destroy(g1);
+    graph_destroy(g2);
+
     if (failures == 0) printf("All CSR-layer tests PASSED.\n");
     else printf("%d CSR test(s) FAILED.\n", failures);
     return failures ? 1 : 0;

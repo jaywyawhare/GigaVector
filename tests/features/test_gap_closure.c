@@ -342,6 +342,7 @@ static int test_incremental_csr(void) {
     ASSERT(ctx, "ctx build");
     GV_CSR *base = gv_csr_build_cached(g, ctx, GV_CSR_UNDIRECTED, 1);
     ASSERT(base, "initial cached build");
+    gv_csr_release_cached(base);
     gv_ga_free(ctx);   /* contexts pin the snapshot: release before mutating */
 
     /* edge-only churn: journal covers these -> in-place patch */
@@ -365,6 +366,7 @@ static int test_incremental_csr(void) {
         if (patched->val[k] != ref->val[k]) identical = 0;
     ASSERT(identical, "patched CSR is bit-identical to full rebuild");
     gv_csr_free(ref);
+    gv_csr_release_cached(patched);
 
     /* removals also patch */
     gv_ga_free(ctx);
@@ -388,6 +390,7 @@ static int test_incremental_csr(void) {
         if (patched->col_idx[k] != ref->col_idx[k]) identical = 0;
     ASSERT(identical, "post-remove CSR matches rebuild");
     gv_csr_free(ref);
+    gv_csr_release_cached(patched);
     gv_ga_free(ctx);   /* release before the structural mutation below */
 
     /* structural change: node count moves -> cache must not go stale */
@@ -397,6 +400,7 @@ static int test_incremental_csr(void) {
     ASSERT(ctx && gv_ga_count(ctx) == graph_node_count(g), "fresh ctx");
     patched = gv_csr_build_cached(g, ctx, GV_CSR_UNDIRECTED, 1);
     ASSERT(patched->n == graph_node_count(g), "structural change invalidates");
+    gv_csr_release_cached(patched);
 
     gv_ga_free(ctx);
     graph_destroy(g);

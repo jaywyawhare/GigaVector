@@ -73,7 +73,7 @@ struct GV_JsonValue {
  * @param error Output error code (can be NULL).
  * @return Parsed JSON value, or NULL on error.
  */
-GV_JsonValue *json_parse(const char *json_str, GV_JsonError *error);
+GV_JsonValue *gv_json_parse(const char *json_str, GV_JsonError *error);
 
 /**
  * @brief Get error description string.
@@ -81,7 +81,7 @@ GV_JsonValue *json_parse(const char *json_str, GV_JsonError *error);
  * @param error Error code.
  * @return Human-readable error description.
  */
-const char *json_error_string(GV_JsonError error);
+const char *gv_json_error_string(GV_JsonError error);
 
 /**
  * @brief Serialize a JSON value to a string.
@@ -90,14 +90,14 @@ const char *json_error_string(GV_JsonError error);
  * @param pretty If true, format with indentation.
  * @return Serialized JSON string (caller must free), or NULL on error.
  */
-char *json_stringify(const GV_JsonValue *value, bool pretty);
+char *gv_json_stringify(const GV_JsonValue *value, bool pretty);
 
-GV_JsonValue *json_null(void);
-GV_JsonValue *json_bool(bool value);
-GV_JsonValue *json_number(double value);
-GV_JsonValue *json_string(const char *value); /**< String value will be copied. */
-GV_JsonValue *json_array(void);
-GV_JsonValue *json_object(void);
+GV_JsonValue *gv_json_null(void);
+GV_JsonValue *gv_json_bool(bool value);
+GV_JsonValue *gv_json_number(double value);
+GV_JsonValue *gv_json_string(const char *value); /**< String value will be copied. */
+GV_JsonValue *gv_json_array(void);
+GV_JsonValue *gv_json_object(void);
 
 /**
  * @brief Append a value to a JSON array.
@@ -106,7 +106,7 @@ GV_JsonValue *json_object(void);
  * @param value Value to append (takes ownership).
  * @return GV_JSON_OK on success, error code on failure.
  */
-GV_JsonError json_array_push(GV_JsonValue *array, GV_JsonValue *value);
+GV_JsonError gv_json_array_push(GV_JsonValue *array, GV_JsonValue *value);
 
 /**
  * @brief Get array element at index.
@@ -115,7 +115,7 @@ GV_JsonError json_array_push(GV_JsonValue *array, GV_JsonValue *value);
  * @param index Array index.
  * @return Pointer to element, or NULL if out of bounds.
  */
-GV_JsonValue *json_array_get(const GV_JsonValue *array, size_t index);
+GV_JsonValue *gv_json_array_get(const GV_JsonValue *array, size_t index);
 
 /**
  * @brief Get array length.
@@ -123,7 +123,7 @@ GV_JsonValue *json_array_get(const GV_JsonValue *array, size_t index);
  * @param array JSON array value.
  * @return Number of elements in array.
  */
-size_t json_array_length(const GV_JsonValue *array);
+size_t gv_json_array_length(const GV_JsonValue *array);
 
 /**
  * @brief Set a key-value pair in a JSON object.
@@ -133,7 +133,7 @@ size_t json_array_length(const GV_JsonValue *array);
  * @param value Value to set (takes ownership).
  * @return GV_JSON_OK on success, error code on failure.
  */
-GV_JsonError json_object_set(GV_JsonValue *object, const char *key, GV_JsonValue *value);
+GV_JsonError gv_json_object_set(GV_JsonValue *object, const char *key, GV_JsonValue *value);
 
 /**
  * @brief Get value by key from a JSON object.
@@ -142,7 +142,7 @@ GV_JsonError json_object_set(GV_JsonValue *object, const char *key, GV_JsonValue
  * @param key Key to look up.
  * @return Pointer to value, or NULL if not found.
  */
-GV_JsonValue *json_object_get(const GV_JsonValue *object, const char *key);
+GV_JsonValue *gv_json_object_get(const GV_JsonValue *object, const char *key);
 
 /**
  * @brief Check if a key exists in a JSON object.
@@ -151,7 +151,7 @@ GV_JsonValue *json_object_get(const GV_JsonValue *object, const char *key);
  * @param key Key to check.
  * @return true if key exists, false otherwise.
  */
-bool json_object_has(const GV_JsonValue *object, const char *key);
+bool gv_json_object_has(const GV_JsonValue *object, const char *key);
 
 /**
  * @brief Get number of keys in a JSON object.
@@ -159,56 +159,56 @@ bool json_object_has(const GV_JsonValue *object, const char *key);
  * @param object JSON object value.
  * @return Number of key-value pairs.
  */
-size_t json_object_length(const GV_JsonValue *object);
+size_t gv_json_object_length(const GV_JsonValue *object);
 
 /**
  * @brief Get key name at index in a JSON object.
  * @return Key string or NULL if out of range / not an object.
  */
-const char *json_object_key_at(const GV_JsonValue *object, size_t index);
+const char *gv_json_object_key_at(const GV_JsonValue *object, size_t index);
 
 /**
  * @brief Get value at index in a JSON object.
  * @return Value pointer or NULL if out of range / not an object.
  */
-GV_JsonValue *json_object_value_at(const GV_JsonValue *object, size_t index);
+GV_JsonValue *gv_json_object_value_at(const GV_JsonValue *object, size_t index);
 
 /**
  * @brief Query a boolean condition.
  *
  * @return Result value.
  */
-bool json_is_null(const GV_JsonValue *value);
+bool gv_json_is_null(const GV_JsonValue *value);
 /**
  * @brief Query a boolean condition.
  *
  * @return Result value.
  */
-bool json_is_bool(const GV_JsonValue *value);
+bool gv_json_is_bool(const GV_JsonValue *value);
 /**
  * @brief Query a boolean condition.
  *
  * @return Result value.
  */
-bool json_is_number(const GV_JsonValue *value);
+bool gv_json_is_number(const GV_JsonValue *value);
 /**
  * @brief Query a boolean condition.
  *
  * @return Result value.
  */
-bool json_is_string(const GV_JsonValue *value);
+bool gv_json_is_string(const GV_JsonValue *value);
 /**
  * @brief Query a boolean condition.
  *
  * @return Result value.
  */
-bool json_is_array(const GV_JsonValue *value);
+bool gv_json_is_array(const GV_JsonValue *value);
 /**
  * @brief Query a boolean condition.
  *
  * @return Result value.
  */
-bool json_is_object(const GV_JsonValue *value);
+bool gv_json_is_object(const GV_JsonValue *value);
 
 /**
  * @brief Get boolean value.
@@ -217,7 +217,7 @@ bool json_is_object(const GV_JsonValue *value);
  * @param out Output boolean.
  * @return GV_JSON_OK on success, GV_JSON_ERROR_TYPE_MISMATCH if not a boolean.
  */
-GV_JsonError json_get_bool(const GV_JsonValue *value, bool *out);
+GV_JsonError gv_json_get_bool(const GV_JsonValue *value, bool *out);
 
 /**
  * @brief Get number value.
@@ -226,7 +226,7 @@ GV_JsonError json_get_bool(const GV_JsonValue *value, bool *out);
  * @param out Output number.
  * @return GV_JSON_OK on success, GV_JSON_ERROR_TYPE_MISMATCH if not a number.
  */
-GV_JsonError json_get_number(const GV_JsonValue *value, double *out);
+GV_JsonError gv_json_get_number(const GV_JsonValue *value, double *out);
 
 /**
  * @brief Get string value (pointer to internal string).
@@ -234,7 +234,7 @@ GV_JsonError json_get_number(const GV_JsonValue *value, double *out);
  * @param value JSON value.
  * @return String pointer, or NULL if not a string.
  */
-const char *json_get_string(const GV_JsonValue *value);
+const char *gv_json_get_string(const GV_JsonValue *value);
 
 /**
  * @brief Get value at a path (e.g., "choices.0.message.content").
@@ -245,7 +245,7 @@ const char *json_get_string(const GV_JsonValue *value);
  * @param path Dot-separated path.
  * @return Pointer to value at path, or NULL if not found.
  */
-GV_JsonValue *json_get_path(const GV_JsonValue *root, const char *path);
+GV_JsonValue *gv_json_get_path(const GV_JsonValue *root, const char *path);
 
 /**
  * @brief Get string at a path (convenience function).
@@ -254,14 +254,14 @@ GV_JsonValue *json_get_path(const GV_JsonValue *root, const char *path);
  * @param path Dot-separated path.
  * @return String value, or NULL if not found or not a string.
  */
-const char *json_get_string_path(const GV_JsonValue *root, const char *path);
+const char *gv_json_get_string_path(const GV_JsonValue *root, const char *path);
 
 /**
  * @brief Free a JSON value and all its children.
  *
  * @param value JSON value to free.
  */
-void json_free(GV_JsonValue *value);
+void gv_json_free(GV_JsonValue *value);
 
 /**
  * @brief Deep copy a JSON value.
@@ -269,7 +269,7 @@ void json_free(GV_JsonValue *value);
  * @param value JSON value to copy.
  * @return New copy, or NULL on error.
  */
-GV_JsonValue *json_copy(const GV_JsonValue *value);
+GV_JsonValue *gv_json_copy(const GV_JsonValue *value);
 
 #ifdef __cplusplus
 }

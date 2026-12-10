@@ -100,6 +100,27 @@ static int test_explain(void) {
     return 0;
 }
 
+static int test_explain_small_buffer(void) {
+    GV_Database *db = create_test_db();
+    ASSERT(db != NULL, "create_test_db should succeed");
+
+    GV_SQLEngine *eng = sql_create(db);
+    ASSERT(eng != NULL, "sql engine create should succeed");
+
+    char plan[48];
+    memset(plan, 'Z', sizeof(plan));
+    int rc = sql_explain(eng,
+        "SELECT * FROM vectors ANN(query=[1.0,0.0,0.0,0.0], k=3)",
+        plan, 40);
+    ASSERT(rc == 0, "explain into a small buffer should succeed");
+    ASSERT(strlen(plan) == 39, "truncated plan fills the buffer");
+    ASSERT(plan[40] == 'Z' && plan[47] == 'Z', "explain must not write past plan_size");
+
+    sql_destroy(eng);
+    db_close(db);
+    return 0;
+}
+
 static int test_last_error(void) {
     GV_Database *db = create_test_db();
     ASSERT(db != NULL, "create_test_db should succeed");
@@ -679,6 +700,156 @@ static int test_distinct(void) {
     return 0;
 }
 
+static GV_Database *create_skewed_db(void) {
+    GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
+    if (!db) return NULL;
+    for (int i = 0; i < 200; i++) {
+        int rare = i % 20 == 0;
+        float v[DIM] = { rare ? -1.0f : 1.0f, (float)i * 0.001f, 0.0f, 0.0f };
+        char score[16];
+        snprintf(score, sizeof(score), "%d", i % 7);
+        const char *keys[] = { "tag", "score" };
+        const char *vals[] = { rare ? "rare" : "common", score };
+        if (db_add_vector_with_rich_metadata(db, v, DIM, keys, vals, 2) != 0) {
+            db_close(db);
+            return NULL;
+        }
+    }
+    return db;
+}
+
+static int check_all_tag(const GV_SQLResult *r, const char *tag) {
+    for (size_t i = 0; i < r->row_count; i++)
+        if (!r->metadata_jsons[i] || !strstr(r->metadata_jsons[i], tag)) return 0;
+    return 1;
+}
+
+static int test_ann_where_returns_k(void) {
+    GV_Database *db = create_skewed_db();
+    ASSERT(db != NULL, "skewed db should build");
+    GV_SQLEngine *eng = sql_create(db);
+    ASSERT(eng != NULL, "sql engine create should succeed");
+
+    static const char *const queries[] = {
+        "SELECT * FROM vectors ANN(query=[1.0,0.0,0.0,0.0], k=5, metric=euclidean) WHERE tag = 'rare'",
+        "SELECT * FROM vectors ANN(query=[1.0,0.0,0.0,0.0], k=5, metric=euclidean) WHERE tag LIKE '%are'",
+        "SELECT * FROM vectors ANN(query=[1.0,0.0,0.0,0.0], k=5, metric=euclidean) WHERE tag = 'rare' AND tag LIKE '%are'",
+        "SELECT * FROM vectors ANN(query=[1.0,0.0,0.0,0.0], k=5, metric=dot) WHERE tag IN ('rare')",
+    };
+    for (size_t q = 0; q < sizeof(queries) / sizeof(queries[0]); q++) {
+        GV_SQLResult result;
+        memset(&result, 0, sizeof(result));
+        int rc = sql_execute(eng, queries[q], &result);
+        ASSERT(rc == 0, "ANN + WHERE should succeed");
+        ASSERT(result.row_count == 5, "ANN + selective WHERE must return k rows when k matches exist");
+        ASSERT(check_all_tag(&result, "\"rare\""), "every ANN + WHERE row must satisfy WHERE");
+        for (size_t i = 1; i < result.row_count; i++)
+            ASSERT(result.distances[i - 1] <= result.distances[i], "ANN rows must be distance-ordered");
+        sql_free_result(&result);
+    }
+
+    GV_SQLResult result;
+    memset(&result, 0, sizeof(result));
+    int rc = sql_execute(eng,
+        "SELECT * FROM vectors ANN(query=[1.0,0.0,0.0,0.0], k=3, metric=dot) WHERE tag = 'common'",
+        &result);
+    ASSERT(rc == 0, "dot-product ANN + WHERE should succeed");
+    ASSERT(result.row_count == 3, "negative dot distances are valid results");
+    ASSERT(result.distances[0] < 0.0f, "dot-product distance is the negated dot product");
+    sql_free_result(&result);
+
+    memset(&result, 0, sizeof(result));
+    rc = sql_execute(eng,
+        "SELECT * FROM vectors ANN(query=[1.0,0.0,0.0,0.0], k=50, metric=euclidean) WHERE tag = 'rare'",
+        &result);
+    ASSERT(rc == 0, "ANN + WHERE with k above match count should succeed");
+    ASSERT(result.row_count == 10, "ANN + WHERE returns every match when fewer than k exist");
+    sql_free_result(&result);
+
+    sql_destroy(eng);
+    db_close(db);
+    return 0;
+}
+
+static int test_where_index_pushdown(void) {
+    GV_Database *db = create_skewed_db();
+    ASSERT(db != NULL, "skewed db should build");
+    GV_SQLEngine *eng = sql_create(db);
+    ASSERT(eng != NULL, "sql engine create should succeed");
+
+    GV_SQLResult result;
+    memset(&result, 0, sizeof(result));
+    int rc = sql_execute(eng, "SELECT COUNT(*) FROM vectors WHERE tag = 'rare' AND score >= 3", &result);
+    ASSERT(rc == 0, "indexed AND numeric WHERE should succeed");
+    size_t expect = 0;
+    for (int i = 0; i < 200; i += 20) if (i % 7 >= 3) expect++;
+    ASSERT(result.indices[0] == expect, "indexed WHERE must match the full-scan semantics");
+    sql_free_result(&result);
+
+    memset(&result, 0, sizeof(result));
+    rc = sql_execute(eng, "SELECT * FROM vectors WHERE tag = 'rare' OR tag = 'none'", &result);
+    ASSERT(rc == 0, "indexed OR WHERE should succeed");
+    ASSERT(result.row_count == 10, "OR of postings returns the union");
+    for (size_t i = 1; i < result.row_count; i++)
+        ASSERT(result.indices[i - 1] < result.indices[i], "indexed scan keeps ascending row order");
+    sql_free_result(&result);
+
+    char plan[1024];
+    rc = sql_explain(eng, "SELECT * FROM vectors WHERE tag = 'rare'", plan, sizeof(plan));
+    ASSERT(rc == 0, "explain should succeed");
+    ASSERT(strstr(plan, "METADATA_INDEX") != NULL, "equality WHERE should be served by the metadata index");
+
+    sql_destroy(eng);
+    db_close(db);
+    return 0;
+}
+
+static int test_delete_counts(void) {
+    GV_Database *db = create_skewed_db();
+    ASSERT(db != NULL, "skewed db should build");
+    GV_SQLEngine *eng = sql_create(db);
+    ASSERT(eng != NULL, "sql engine create should succeed");
+
+    GV_SQLResult result;
+    int rc;
+    memset(&result, 0, sizeof(result));
+    rc = sql_execute(eng, "UPDATE vectors SET flag = 'x' WHERE tag = 'common' AND score = 1", &result);
+    ASSERT(rc == 0, "UPDATE should succeed");
+    size_t upd = 0;
+    for (int i = 0; i < 200; i++) if (i % 20 != 0 && i % 7 == 1) upd++;
+    ASSERT(result.indices[0] == upd, "UPDATE counts exactly the matching rows");
+    sql_free_result(&result);
+
+    memset(&result, 0, sizeof(result));
+    rc = sql_execute(eng, "SELECT COUNT(*) FROM vectors WHERE flag = 'x'", &result);
+    ASSERT(rc == 0 && result.indices[0] == upd, "updated metadata is visible through the index");
+    sql_free_result(&result);
+
+    memset(&result, 0, sizeof(result));
+    rc = sql_execute(eng, "DELETE FROM vectors WHERE tag = 'rare' AND score = 0", &result);
+    ASSERT(rc == 0, "DELETE should succeed");
+    size_t first = 0;
+    for (int i = 0; i < 200; i += 20) if (i % 7 == 0) first++;
+    ASSERT(result.indices[0] == first, "DELETE counts exactly the matching rows");
+    sql_free_result(&result);
+
+    memset(&result, 0, sizeof(result));
+    rc = sql_execute(eng, "DELETE FROM vectors WHERE tag = 'rare'", &result);
+    ASSERT(rc == 0, "second DELETE should succeed");
+    ASSERT(result.indices[0] == 10 - first, "already-deleted rows are not counted again");
+    sql_free_result(&result);
+
+    memset(&result, 0, sizeof(result));
+    rc = sql_execute(eng, "DELETE FROM vectors WHERE tag = 'rare'", &result);
+    ASSERT(rc == 0, "empty DELETE should succeed");
+    ASSERT(result.indices[0] == 0, "DELETE with no live matches reports zero");
+    sql_free_result(&result);
+
+    sql_destroy(eng);
+    db_close(db);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -688,6 +859,7 @@ int main(void) {
         {"Testing sql SELECT all...", test_select_all},
         {"Testing sql ANN query...", test_ann_query},
         {"Testing sql explain...", test_explain},
+        {"Testing sql explain small buffer...", test_explain_small_buffer},
         {"Testing sql last error...", test_last_error},
         {"Testing sql free_result empty...", test_free_result_empty},
         {"Testing sql SELECT WHERE...", test_select_where},
@@ -709,6 +881,9 @@ int main(void) {
         {"Testing sql multi-aggregate without GROUP BY...", test_multi_aggregate_no_group},
         {"Testing sql DISTINCT...", test_distinct},
         {"Testing sql INSERT...", test_insert},
+        {"Testing sql ANN + WHERE returns k...", test_ann_where_returns_k},
+        {"Testing sql WHERE metadata-index pushdown...", test_where_index_pushdown},
+        {"Testing sql DELETE/UPDATE counts...", test_delete_counts},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

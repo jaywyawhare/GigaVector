@@ -2,17 +2,23 @@
 #include "core/memory.h"
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "features/sql.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 #include "search/distance.h"
 #include "schema/metadata.h"
 #include "storage/soa_storage.h"
 #include "core/utils.h"
 #include "features/sql_internal.h"
+#include "features/query_rows.h"
+#include "core/id_bitmap.h"
+#include "core/numfmt.h"
+#include "multimodal/metadata_index.h"
 
 static int sql_eval_where(const GV_SQLWhere *w, const GV_Vector *vec)
 {
@@ -48,7 +54,7 @@ static int sql_eval_where(const GV_SQLWhere *w, const GV_Vector *vec)
             for (size_t i = 0; i < w->list_count; i++) {
                 if (w->list_is_numeric[i]) {
                     char *endptr = NULL;
-                    double v = strtod(meta_val, &endptr);
+                    double v = gv_strtod_c(meta_val, &endptr);
                     if (endptr != meta_val && v == w->list_nums[i]) return 1;
                 } else if (strcmp(meta_val, w->list_values[i]) == 0) {
                     return 1;
@@ -60,7 +66,7 @@ static int sql_eval_where(const GV_SQLWhere *w, const GV_Vector *vec)
         if (w->op == GV_SQL_CMP_BETWEEN) {
             if (w->is_numeric && w->is_numeric2) {
                 char *endptr = NULL;
-                double v = strtod(meta_val, &endptr);
+                double v = gv_strtod_c(meta_val, &endptr);
                 if (endptr == meta_val) return 0;
                 return (v >= w->num_value && v <= w->num_value2) ? 1 : 0;
             }
@@ -100,7 +106,7 @@ static int sql_eval_where(const GV_SQLWhere *w, const GV_Vector *vec)
 
         if (w->is_numeric) {
             char *endptr = NULL;
-            double v = strtod(meta_val, &endptr);
+            double v = gv_strtod_c(meta_val, &endptr);
             if (endptr == meta_val) return 0;
             switch (w->op) {
             case GV_SQL_CMP_EQ: return v == w->num_value;
@@ -126,6 +132,325 @@ static int sql_eval_where(const GV_SQLWhere *w, const GV_Vector *vec)
     }
     }
     return 0;
+}
+
+typedef struct {
+    char  *s;
+    size_t len;
+    size_t cap;
+    int    oom;
+} SqlStr;
+
+static void sql_str_put(SqlStr *b, const char *p, size_t n)
+{
+    if (b->oom) return;
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 64;
+        while (nc < b->len + n + 1) nc *= 2;
+        char *t = (char *)gv_realloc(b->s, nc);
+        if (!t) { b->oom = 1; return; }
+        b->s = t;
+        b->cap = nc;
+    }
+    memcpy(b->s + b->len, p, n);
+    b->len += n;
+    b->s[b->len] = '\0';
+}
+
+static void sql_str_cat(SqlStr *b, const char *p) { sql_str_put(b, p, strlen(p)); }
+
+/** @brief True when @p field lexes as a single non-keyword identifier in the filter_parse() grammar. */
+static int sql_filter_ident_ok(const char *field)
+{
+    static const char *const kws[] = { "AND", "OR", "NOT", "CONTAINS", "PREFIX", "IN",
+                                       "BETWEEN", "GEORADIUS", "GEOBBOX", "IS", "NULL" };
+    if (!field || !(isalpha((unsigned char)field[0]) || field[0] == '_')) return 0;
+    for (const char *p = field + 1; *p; p++)
+        if (!(isalnum((unsigned char)*p) || *p == '_' || *p == '.')) return 0;
+    for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++)
+        if (sql_kw_match(field, strlen(field), kws[i])) return 0;
+    return 1;
+}
+
+/** @brief Append @p v as a filter NUMBER token; 0 when it has no exact plain-decimal spelling. */
+static int sql_filter_put_num(SqlStr *b, double v)
+{
+    char nb[64];
+    int n = gv_snprintf_c(nb, sizeof(nb), "%.17g", v);
+    if (n <= 0 || (size_t)n >= sizeof(nb)) return 0;
+    for (int i = 0; i < n; i++)
+        if (!(isdigit((unsigned char)nb[i]) || nb[i] == '.' || (i == 0 && nb[i] == '-')))
+            return 0;
+    if (gv_strtod_c(nb, NULL) != v) return 0;
+    sql_str_put(b, nb, (size_t)n);
+    return 1;
+}
+
+static void sql_filter_put_quoted(SqlStr *b, const char *s, size_t n)
+{
+    sql_str_put(b, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '"' || s[i] == '\\') sql_str_put(b, "\\", 1);
+        sql_str_put(b, &s[i], 1);
+    }
+    sql_str_put(b, "\"", 1);
+}
+
+/** @brief Render one comparison with filter_parse() semantics identical to sql_eval_where(); 0 when not expressible. */
+static int sql_filter_cmp(const GV_SQLWhere *w, SqlStr *b)
+{
+    static const char *const ops[] = { "==", "!=", "<", "<=", ">", ">=" };
+    if (!sql_filter_ident_ok(w->field)) return 0;
+    switch (w->op) {
+    case GV_SQL_CMP_EQ: case GV_SQL_CMP_NE: case GV_SQL_CMP_LT:
+    case GV_SQL_CMP_LE: case GV_SQL_CMP_GT: case GV_SQL_CMP_GE:
+        sql_str_cat(b, w->field);
+        sql_str_cat(b, " ");
+        sql_str_cat(b, ops[w->op - GV_SQL_CMP_EQ]);
+        sql_str_cat(b, " ");
+        if (w->is_numeric) return sql_filter_put_num(b, w->num_value);
+        if (!w->value || (w->op != GV_SQL_CMP_EQ && w->op != GV_SQL_CMP_NE)) return 0;
+        sql_filter_put_quoted(b, w->value, strlen(w->value));
+        return 1;
+    case GV_SQL_CMP_IN:
+        if (w->list_count == 0) return 0;
+        sql_str_cat(b, "(");
+        for (size_t i = 0; i < w->list_count; i++) {
+            if (i) sql_str_cat(b, " OR ");
+            sql_str_cat(b, w->field);
+            sql_str_cat(b, " == ");
+            if (w->list_is_numeric[i]) {
+                if (!sql_filter_put_num(b, w->list_nums[i])) return 0;
+            } else {
+                if (!w->list_values[i]) return 0;
+                sql_filter_put_quoted(b, w->list_values[i], strlen(w->list_values[i]));
+            }
+        }
+        sql_str_cat(b, ")");
+        return 1;
+    case GV_SQL_CMP_BETWEEN:
+        if (!w->is_numeric || !w->is_numeric2) return 0;
+        sql_str_cat(b, "(");
+        sql_str_cat(b, w->field);
+        sql_str_cat(b, " >= ");
+        if (!sql_filter_put_num(b, w->num_value)) return 0;
+        sql_str_cat(b, " AND ");
+        sql_str_cat(b, w->field);
+        sql_str_cat(b, " <= ");
+        if (!sql_filter_put_num(b, w->num_value2)) return 0;
+        sql_str_cat(b, ")");
+        return 1;
+    case GV_SQL_CMP_LIKE: {
+        if (!w->value) return 0;
+        size_t vlen = strlen(w->value);
+        int pre = vlen > 0 && w->value[0] == '%';
+        int suf = vlen > 1 && w->value[vlen - 1] == '%';
+        sql_str_cat(b, w->field);
+        if (pre && suf) {
+            sql_str_cat(b, " CONTAINS ");
+            sql_filter_put_quoted(b, w->value + 1, vlen - 2);
+        } else if (suf) {
+            sql_str_cat(b, " PREFIX ");
+            sql_filter_put_quoted(b, w->value, vlen - 1);
+        } else if (!pre && vlen > 0) {
+            sql_str_cat(b, " == ");
+            sql_filter_put_quoted(b, w->value, vlen);
+        } else {
+            return 0;
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/**
+ * @brief Translate @p w into a filter_parse() expression matching a superset of its rows.
+ * @param exact set when the expression matches exactly the rows sql_eval_where() accepts
+ * @return heap string, or NULL when nothing is expressible or on OOM
+ */
+static char *sql_where_to_filter(const GV_SQLWhere *w, int *exact)
+{
+    *exact = 0;
+    if (!w) return NULL;
+    SqlStr b = { NULL, 0, 0, 0 };
+    if (w->type == GV_SQL_WHERE_CMP) {
+        if (!sql_filter_cmp(w, &b) || b.oom) { gv_free(b.s); return NULL; }
+        *exact = 1;
+        return b.s;
+    }
+    int le = 0, re = 0;
+    char *l = sql_where_to_filter(w->type == GV_SQL_WHERE_NOT ? w->child : w->left, &le);
+    char *r = w->type == GV_SQL_WHERE_NOT ? NULL : sql_where_to_filter(w->right, &re);
+    if (w->type == GV_SQL_WHERE_AND && (!l || !r)) {
+        char *one = l ? l : r;
+        gv_free(l == one ? r : l);
+        return one;
+    }
+    if (!l || (w->type == GV_SQL_WHERE_OR && !r) || (w->type == GV_SQL_WHERE_NOT && !le)) {
+        gv_free(l); gv_free(r);
+        return NULL;
+    }
+    if (w->type == GV_SQL_WHERE_NOT) {
+        sql_str_cat(&b, "NOT (");
+        sql_str_cat(&b, l);
+        sql_str_cat(&b, ")");
+        *exact = 1;
+    } else {
+        sql_str_cat(&b, "(");
+        sql_str_cat(&b, l);
+        sql_str_cat(&b, w->type == GV_SQL_WHERE_AND ? ") AND (" : ") OR (");
+        sql_str_cat(&b, r);
+        sql_str_cat(&b, ")");
+        *exact = le && re;
+    }
+    gv_free(l); gv_free(r);
+    if (b.oom) { gv_free(b.s); *exact = 0; return NULL; }
+    return b.s;
+}
+
+typedef struct {
+    size_t *ids;
+    size_t  n;
+    size_t  cap;
+} SqlIdSet;
+
+static int sql_idset_push(SqlIdSet *s, size_t id)
+{
+    if (s->n == s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 64;
+        size_t *t = (size_t *)gv_realloc(s->ids, nc * sizeof(size_t));
+        if (!t) return -1;
+        s->ids = t;
+        s->cap = nc;
+    }
+    s->ids[s->n++] = id;
+    return 0;
+}
+
+static int sql_idset_posting_cb(uint64_t id, void *ctx)
+{
+    return sql_idset_push((SqlIdSet *)ctx, (size_t)id) == 0 ? 0 : -1;
+}
+
+static int sql_size_cmp(const void *a, const void *b)
+{
+    size_t x = *(const size_t *)a, y = *(const size_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void sql_idset_normalize(SqlIdSet *s)
+{
+    if (s->n < 2) return;
+    qsort(s->ids, s->n, sizeof(size_t), sql_size_cmp);
+    size_t w = 1;
+    for (size_t i = 1; i < s->n; i++)
+        if (s->ids[i] != s->ids[w - 1]) s->ids[w++] = s->ids[i];
+    s->n = w;
+}
+
+/** @brief Add the metadata-index posting for key=value to @p s; -1 on OOM. */
+static int sql_idset_add_posting(const GV_Database *db, const char *key, const char *value,
+                                 SqlIdSet *s)
+{
+    const GV_IdBitmap *p = metadata_index_query_bitmap(db->metadata_index, key, value);
+    if (!p) return 0;
+    return gv_id_bitmap_iterate(p, sql_idset_posting_cb, s) == 0 ? 0 : -1;
+}
+
+/**
+ * @brief Candidate rows for @p w from the metadata index (caller holds db->rwlock).
+ * @return 1 with @p out a sorted superset of the matches, 0 if a full scan is needed, -1 on OOM
+ */
+static int sql_index_candidates(const GV_Database *db, const GV_SQLWhere *w, SqlIdSet *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!w || !db->metadata_index) return 0;
+    if (w->type == GV_SQL_WHERE_CMP) {
+        if (!w->field) return 0;
+        if (w->op == GV_SQL_CMP_EQ && !w->is_numeric && w->value) {
+            if (sql_idset_add_posting(db, w->field, w->value, out) != 0) goto oom;
+        } else if (w->op == GV_SQL_CMP_IN && w->list_count > 0) {
+            for (size_t i = 0; i < w->list_count; i++)
+                if (w->list_is_numeric[i] || !w->list_values[i]) return 0;
+            for (size_t i = 0; i < w->list_count; i++)
+                if (sql_idset_add_posting(db, w->field, w->list_values[i], out) != 0) goto oom;
+        } else {
+            return 0;
+        }
+        sql_idset_normalize(out);
+        return 1;
+    }
+    if (w->type != GV_SQL_WHERE_AND && w->type != GV_SQL_WHERE_OR) return 0;
+    SqlIdSet l, r;
+    int lr = sql_index_candidates(db, w->left, &l);
+    if (lr < 0) return -1;
+    if (w->type == GV_SQL_WHERE_OR && lr == 0) return 0;
+    int rr = sql_index_candidates(db, w->right, &r);
+    if (rr < 0) { gv_free(l.ids); return -1; }
+    if (w->type == GV_SQL_WHERE_OR) {
+        if (rr == 0) { gv_free(l.ids); return 0; }
+        for (size_t i = 0; i < r.n; i++)
+            if (sql_idset_push(&l, r.ids[i]) != 0) { gv_free(l.ids); gv_free(r.ids); return -1; }
+        gv_free(r.ids);
+        sql_idset_normalize(&l);
+        *out = l;
+        return 1;
+    }
+    if (lr == 0 || rr == 0) {
+        if (lr) *out = l;
+        if (rr) *out = r;
+        return lr || rr;
+    }
+    size_t a = 0, c = 0, wn = 0;
+    while (a < l.n && c < r.n) {
+        if (l.ids[a] < r.ids[c]) a++;
+        else if (l.ids[a] > r.ids[c]) c++;
+        else { l.ids[wn++] = l.ids[a]; a++; c++; }
+    }
+    l.n = wn;
+    gv_free(r.ids);
+    *out = l;
+    return 1;
+oom:
+    gv_free(out->ids);
+    memset(out, 0, sizeof(*out));
+    return -1;
+}
+
+/** @brief 1 when row @p i is live and matches @p w, 0 when not, -1 on OOM (caller holds db->rwlock). */
+static int sql_row_matches_locked(GV_Database *db, const GV_SQLWhere *w, size_t i)
+{
+    GV_SoAStorage *soa = db->soa_storage;
+    if (!soa || i >= soa->count || soa_storage_is_deleted(soa, i)) return 0;
+    GV_Vector view;
+    if (soa_storage_get_vector_view(soa, i, &view) != 0) return 0;
+    return sql_eval_where(w, &view);
+}
+
+/**
+ * @brief Collect up to @p stop_after live rows matching @p w in index order (caller holds db->rwlock).
+ * @return 0, or -1 on OOM
+ */
+static int sql_collect_matches(GV_Database *db, const GV_SQLWhere *w, size_t stop_after,
+                               SqlIdSet *out)
+{
+    GV_SoAStorage *soa = db->soa_storage;
+    SqlIdSet cand;
+    int indexed = sql_index_candidates(db, w, &cand);
+    memset(out, 0, sizeof(*out));
+    if (indexed < 0) return -1;
+    size_t n = indexed ? cand.n : soa->count;
+    int rc = 0;
+    for (size_t j = 0; j < n && out->n < stop_after; j++) {
+        size_t i = indexed ? cand.ids[j] : j;
+        int m = sql_row_matches_locked(db, w, i);
+        if (m < 0 || (m == 1 && sql_idset_push(out, i) != 0)) { rc = -1; break; }
+    }
+    gv_free(cand.ids);
+    if (rc != 0) { gv_free(out->ids); memset(out, 0, sizeof(*out)); }
+    return rc;
 }
 
 /* Metadata-to-JSON serialiser (lightweight, no dependency on json.h) */
@@ -275,91 +600,108 @@ static float sql_row_vector_distance(GV_Database *db, const GV_SQLStmt *stmt,
     return distance(&view, &query, ann->metric);
 }
 
+/** @brief Heap copy of field @p field of row @p index ("index", "metadata" JSON or a metadata key), or NULL when absent. */
+static char *sql_field_dup(GV_Database *db, size_t index, const char *field)
+{
+    GV_SoAStorage *soa = db->soa_storage;
+    if (!soa || !field) return NULL;
+    if (sql_kw_match(field, strlen(field), "index")) {
+        char b[32];
+        snprintf(b, sizeof(b), "%zu", index);
+        return gv_dup_cstr(b);
+    }
+    GV_Vector view;
+    if (soa_storage_get_vector_view(soa, index, &view) != 0) return NULL;
+    if (sql_kw_match(field, strlen(field), "metadata")) return sql_metadata_to_json(view.metadata);
+    const char *val = vector_get_metadata(&view, field);
+    return val ? gv_dup_cstr(val) : NULL;
+}
+
+/** @brief Copy field @p field of row @p index into @p out; -1 when absent. */
 static int sql_get_metadata_value(GV_Database *db, size_t index,
                                   const char *field, char *out, size_t out_size)
 {
     if (!out || out_size == 0) return -1;
     out[0] = '\0';
-
-    GV_SoAStorage *soa = db->soa_storage;
-    if (!soa || !field) return -1;
-
-    if (sql_kw_match(field, strlen(field), "index")) {
-        snprintf(out, out_size, "%zu", index);
-        return 0;
-    }
-
-    GV_Vector view;
-    if (soa_storage_get_vector_view(soa, index, &view) != 0) return -1;
-
-    if (sql_kw_match(field, strlen(field), "metadata")) {
-        char *json = sql_metadata_to_json(view.metadata);
-        if (!json) return -1;
-        snprintf(out, out_size, "%s", json);
-        gv_free(json);
-        return 0;
-    }
-
-    const char *val = vector_get_metadata(&view, field);
-    if (!val) return -1;
-    snprintf(out, out_size, "%s", val);
+    char *v = sql_field_dup(db, index, field);
+    if (!v) return -1;
+    snprintf(out, out_size, "%s", v);
+    gv_free(v);
     return 0;
 }
 
-static int sql_compare_rows(GV_Database *db, const GV_SQLStmt *stmt,
-                            const GV_SQLRow *a, const GV_SQLRow *b)
+typedef struct {
+    int     desc;
+    double *num;
+    char  **str;
+    unsigned char *isnum;
+} SqlSortKeys;
+
+/** @brief Compare two rows by their precomputed ORDER BY keys (numeric when both parse, else lexical). */
+static int sql_key_cmp(void *ctx, size_t a, size_t b)
 {
-    if (!stmt->order_field) return 0;
-
-    if (sql_order_distance_ann(stmt) ||
-        sql_kw_match(stmt->order_field, strlen(stmt->order_field), "distance")) {
-        float da = sql_row_vector_distance(db, stmt, a);
-        float dbv = sql_row_vector_distance(db, stmt, b);
-        if (da < dbv) return stmt->order_desc ? 1 : -1;
-        if (da > dbv) return stmt->order_desc ? -1 : 1;
-        return 0;
+    const SqlSortKeys *k = (const SqlSortKeys *)ctx;
+    int c;
+    if (k->str && !(k->isnum[a] && k->isnum[b])) {
+        c = strcmp(k->str[a] ? k->str[a] : "", k->str[b] ? k->str[b] : "");
+        c = (c > 0) - (c < 0);
+    } else {
+        c = (k->num[a] > k->num[b]) - (k->num[a] < k->num[b]);
     }
-
-    if (sql_kw_match(stmt->order_field, strlen(stmt->order_field), "index")) {
-        if (a->index < b->index) return stmt->order_desc ? 1 : -1;
-        if (a->index > b->index) return stmt->order_desc ? -1 : 1;
-        return 0;
-    }
-
-    char va[512], vb[512];
-    if (sql_get_metadata_value(db, a->index, stmt->order_field, va, sizeof(va)) != 0)
-        va[0] = '\0';
-    if (sql_get_metadata_value(db, b->index, stmt->order_field, vb, sizeof(vb)) != 0)
-        vb[0] = '\0';
-
-    char *ea = NULL, *eb = NULL;
-    double na = strtod(va, &ea);
-    double nb = strtod(vb, &eb);
-    if (ea > va && eb > vb) {
-        if (na < nb) return stmt->order_desc ? 1 : -1;
-        if (na > nb) return stmt->order_desc ? -1 : 1;
-        return 0;
-    }
-
-    int cmp = strcmp(va, vb);
-    if (cmp < 0) return stmt->order_desc ? 1 : -1;
-    if (cmp > 0) return stmt->order_desc ? -1 : 1;
-    return 0;
+    return k->desc ? -c : c;
 }
 
-static void sql_sort_rows(GV_Database *db, const GV_SQLStmt *stmt,
-                          GV_SQLRow *rows, size_t count)
+/** @brief Stable ORDER BY permutation of @p n rows; only perm[0..k) is meaningful when k < n. Returns -1 on OOM. */
+static int sql_sort_perm(GV_Database *db, const GV_SQLStmt *stmt, const GV_SQLRow *rows,
+                         size_t n, size_t k, size_t *perm)
 {
-    if (!stmt->order_field || count < 2) return;
-    for (size_t i = 0; i + 1 < count; i++) {
-        for (size_t j = i + 1; j < count; j++) {
-            if (sql_compare_rows(db, stmt, &rows[i], &rows[j]) > 0) {
-                GV_SQLRow tmp = rows[i];
-                rows[i] = rows[j];
-                rows[j] = tmp;
-            }
+    for (size_t i = 0; i < n; i++) perm[i] = i;
+    if (!stmt->order_field || n < 2) return 0;
+    const char *f = stmt->order_field;
+    int by_dist = sql_order_distance_ann(stmt) || sql_kw_match(f, strlen(f), "distance");
+    int by_index = !by_dist && sql_kw_match(f, strlen(f), "index");
+    SqlSortKeys sk = { stmt->order_desc, NULL, NULL, NULL };
+    sk.num = (double *)gv_calloc(n, sizeof(double));
+    if (!by_dist && !by_index) {
+        sk.str = (char **)gv_calloc(n, sizeof(char *));
+        sk.isnum = (unsigned char *)gv_calloc(n, 1);
+    }
+    int rc = -1;
+    if (sk.num && (by_dist || by_index || (sk.str && sk.isnum))) {
+        for (size_t i = 0; i < n; i++) {
+            if (by_dist) { sk.num[i] = sql_row_vector_distance(db, stmt, &rows[i]); continue; }
+            if (by_index) { sk.num[i] = (double)rows[i].index; continue; }
+            sk.str[i] = sql_field_dup(db, rows[i].index, f);
+            const char *v = sk.str[i] ? sk.str[i] : "";
+            char *e = NULL;
+            sk.num[i] = gv_strtod_c(v, &e);
+            sk.isnum[i] = e > v;
         }
+        rc = gv_idx_topk(perm, n, k, sql_key_cmp, &sk);
     }
+    for (size_t i = 0; sk.str && i < n; i++) gv_free(sk.str[i]);
+    gv_free(sk.num); gv_free(sk.str); gv_free(sk.isnum);
+    return rc;
+}
+
+/** @brief Stable ORDER BY over @p rows; with a LIMIT only the first offset+limit rows are kept, via a k-heap. */
+static void sql_sort_rows(GV_Database *db, const GV_SQLStmt *stmt,
+                          GV_SQLRow *rows, size_t *count)
+{
+    size_t n = *count;
+    if (!stmt->order_field || n < 2) return;
+    size_t k = n;
+    size_t off = stmt->has_offset ? stmt->offset : 0;
+    if (stmt->has_limit && off < n && stmt->limit < n - off) k = off + stmt->limit;
+    size_t *perm = (size_t *)gv_alloc(n * sizeof(size_t));
+    GV_SQLRow *tmp = (GV_SQLRow *)gv_alloc((k ? k : 1) * sizeof(GV_SQLRow));
+    if (perm && tmp && sql_sort_perm(db, stmt, rows, n, k, perm) == 0) {
+        for (size_t i = 0; i < k; i++) tmp[i] = rows[perm[i]];
+        memcpy(rows, tmp, k * sizeof(GV_SQLRow));
+        *count = k;
+    }
+    gv_free(perm);
+    gv_free(tmp);
 }
 
 static void sql_apply_row_limit(GV_SQLRow *rows, size_t *count,
@@ -382,16 +724,12 @@ static char *sql_dup_cell_value(GV_Database *db, const GV_SQLStmt *stmt,
                                 const GV_SQLRow *row, const char *col,
                                 int has_distances)
 {
-    char buf[4096];
-    if (sql_kw_match(col, strlen(col), "index")) {
-        snprintf(buf, sizeof(buf), "%zu", row->index);
-        return gv_dup_cstr(buf);
-    }
+    char buf[64];
     if (sql_kw_match(col, strlen(col), "distance")) {
         float dist = row->has_distance ? row->distance
                                        : sql_row_vector_distance(db, stmt, row);
         (void)has_distances;
-        snprintf(buf, sizeof(buf), "%g", (double)dist);
+        gv_snprintf_c(buf, sizeof(buf), "%g", (double)dist);
         return gv_dup_cstr(buf);
     }
     if (sql_kw_match(col, strlen(col), "metadata")) {
@@ -400,9 +738,8 @@ static char *sql_dup_cell_value(GV_Database *db, const GV_SQLStmt *stmt,
         GV_Metadata *meta = soa_storage_get_metadata(soa, row->index);
         return sql_metadata_to_json(meta);
     }
-    if (sql_get_metadata_value(db, row->index, col, buf, sizeof(buf)) != 0)
-        return gv_dup_cstr("");
-    return gv_dup_cstr(buf);
+    char *v = sql_field_dup(db, row->index, col);
+    return v ? v : gv_dup_cstr("");
 }
 
 static size_t sql_default_column_count(const GV_SQLStmt *stmt, int has_distances)
@@ -425,33 +762,37 @@ static char *sql_default_column_name(const GV_SQLStmt *stmt, size_t idx,
     return gv_dup_cstr("metadata");
 }
 
-/* SELECT DISTINCT: drop rows whose projected column tuple duplicates an earlier
- * kept row. Stable stream-compaction over the parallel result arrays. */
+/** @brief Equality of two result rows' projected cells. */
+static int sql_result_rows_eq(void *ctx, size_t a, size_t b)
+{
+    const GV_SQLResult *r = (const GV_SQLResult *)ctx;
+    size_t cc = r->column_count;
+    return gv_cells_eq(&r->column_values[a * cc], &r->column_values[b * cc], cc);
+}
+
+/** @brief SELECT DISTINCT: drop rows whose projected tuple duplicates an earlier kept row (stable). */
 static void sql_apply_distinct(GV_SQLResult *r)
 {
     if (r->row_count < 2 || r->column_count == 0) return;
     size_t cc = r->column_count, w = 0;
+    GV_InternSet set;
+    memset(&set, 0, sizeof(set));
     for (size_t i = 0; i < r->row_count; i++) {
-        int dup = 0;
-        for (size_t j = 0; j < w && !dup; j++) {
-            int same = 1;
-            for (size_t c = 0; c < cc; c++)
-                if (strcmp(r->column_values[i*cc+c], r->column_values[j*cc+c]) != 0) { same = 0; break; }
-            dup = same;
+        if (w != i) {
+            for (size_t c = 0; c < cc; c++) r->column_values[w*cc+c] = r->column_values[i*cc+c];
+            if (r->metadata_jsons) r->metadata_jsons[w] = r->metadata_jsons[i];
+            if (r->indices) r->indices[w] = r->indices[i];
+            if (r->distances) r->distances[w] = r->distances[i];
         }
-        if (dup) {
-            for (size_t c = 0; c < cc; c++) gv_free(r->column_values[i*cc+c]);
-            if (r->metadata_jsons) gv_free(r->metadata_jsons[i]);
-        } else {
-            if (w != i) {
-                for (size_t c = 0; c < cc; c++) r->column_values[w*cc+c] = r->column_values[i*cc+c];
-                if (r->metadata_jsons) r->metadata_jsons[w] = r->metadata_jsons[i];
-                if (r->indices) r->indices[w] = r->indices[i];
-                if (r->distances) r->distances[w] = r->distances[i];
-            }
-            w++;
+        size_t d = gv_intern(&set, gv_hash_cells(&r->column_values[w*cc], cc), w, sql_result_rows_eq, r);
+        if (d != w && d != SIZE_MAX) {
+            for (size_t c = 0; c < cc; c++) gv_free(r->column_values[w*cc+c]);
+            if (r->metadata_jsons) gv_free(r->metadata_jsons[w]);
+            continue;
         }
+        w++;
     }
+    gv_intern_free(&set);
     r->row_count = w;
 }
 
@@ -524,6 +865,15 @@ static int sql_build_select_result(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
 
 /* Executor: SELECT with ANN */
 
+static int sql_dist_row_cmp(const void *a, const void *b)
+{
+    const GV_SQLRow *x = (const GV_SQLRow *)a, *y = (const GV_SQLRow *)b;
+    if (x->distance < y->distance) return -1;
+    if (x->distance > y->distance) return 1;
+    return (x->index > y->index) - (x->index < y->index);
+}
+
+/** @brief ANN SELECT: top-k by distance among rows matching WHERE, widening the search until k rows survive. */
 static int sql_exec_ann(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
@@ -534,76 +884,101 @@ static int sql_exec_ann(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult 
                       ann->query_dim, db->dimension);
         return -1;
     }
-
-    size_t k = ann->k;
-    GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(k, sizeof(GV_SearchResult));
-    if (!sr) { sql_set_error(eng, "Out of memory"); return -1; }
-
-    int found;
-    if (stmt->where) {
-        size_t oversample = k * 4;
-        if (oversample > db->count && db->count > 0) oversample = db->count;
-        if (oversample < k) oversample = k;
-        GV_SearchResult *all_sr =
-            (GV_SearchResult *)gv_calloc(oversample, sizeof(GV_SearchResult));
-        if (!all_sr) { gv_free(sr); sql_set_error(eng, "Out of memory"); return -1; }
-
-        found = db_search(db, ann->query_vector, oversample, all_sr, ann->metric);
-        if (found < 0) {
-            gv_free(all_sr);
-            gv_free(sr);
-            sql_set_error(eng, "ANN search failed");
-            return -1;
-        }
-
-        int matched = 0;
-        for (int i = 0; i < found && (size_t)matched < k; i++) {
-            if (!all_sr[i].vector) continue;
-            if (sql_eval_where(stmt->where, all_sr[i].vector) == 1) {
-                sr[matched] = all_sr[i];
-                all_sr[i].vector = NULL; /* ownership transferred to sr */
-                matched++;
-            }
-        }
-        gv_search_results_free(all_sr, (size_t)found); /* free the unmatched result vectors */
-        gv_free(all_sr);
-        found = matched;
-    } else {
-        found = db_search(db, ann->query_vector, k, sr, ann->metric);
-        if (found < 0) {
-            gv_free(sr);
-            sql_set_error(eng, "ANN search failed");
-            return -1;
-        }
-    }
-
-    if (found < 0) found = 0;
-
-    GV_SQLRow *rows = (GV_SQLRow *)gv_calloc((size_t)found, sizeof(GV_SQLRow));
-    if (!rows && found > 0) {
-        gv_search_results_free(sr, (size_t)found);
-        gv_free(sr);
-        sql_set_error(eng, "Out of memory");
+    if (stmt->where && !db->soa_storage) {
+        sql_set_error(eng, "ANN with WHERE requires dense vector storage");
         return -1;
     }
+    size_t k = ann->k;
+    if (k == 0) return sql_build_select_result(eng, stmt, NULL, 0, 1, result);
 
-    size_t row_count = (size_t)found;
-    for (size_t i = 0; i < row_count; i++) {
-        /* db_search stores the SoA storage index in .id (the vector payload is a
-         * fresh heap copy, so pointer arithmetic against SoA would be invalid). */
-        rows[i].index = sr[i].id;
-        rows[i].distance = sr[i].distance;
-        rows[i].has_distance = 1;
+    int exact = 0;
+    char *fexpr = stmt->where ? sql_where_to_filter(stmt->where, &exact) : NULL;
+    size_t want = k;
+    for (;;) {
+        pthread_rwlock_rdlock(&db->rwlock);
+        uint64_t gen0 = db->generation;
+        pthread_rwlock_unlock(&db->rwlock);
+
+        GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(want, sizeof(GV_SearchResult));
+        GV_SQLRow *rows = (GV_SQLRow *)gv_calloc(want, sizeof(GV_SQLRow));
+        if (!sr || !rows) {
+            gv_free(sr); gv_free(rows); gv_free(fexpr);
+            sql_set_error(eng, "Out of memory");
+            return -1;
+        }
+        int found;
+        if (fexpr) {
+            found = db_search_with_filter_expr(db, ann->query_vector, want, sr, ann->metric, fexpr);
+            if (found > 0) gv_search_results_free(sr, (size_t)found);
+            if (found < 0) {
+                gv_free(fexpr);
+                fexpr = NULL;
+                exact = 0;
+                gv_free(sr); gv_free(rows);
+                continue;
+            }
+        } else {
+            found = db_search_scored(db, ann->query_vector, want, sr, ann->metric);
+        }
+        if (found < 0) {
+            gv_free(sr); gv_free(rows); gv_free(fexpr);
+            sql_set_error(eng, "ANN search failed");
+            return -1;
+        }
+
+        pthread_rwlock_rdlock(&db->rwlock);
+        GV_SoAStorage *soa = db->soa_storage;
+        int moved = db->generation != gen0;
+        size_t row_count = 0;
+        int oom = 0;
+        for (int i = 0; i < found && row_count < want; i++) {
+            size_t idx = sr[i].id;
+            if (soa) {
+                int m = sql_row_matches_locked(db, stmt->where, idx);
+                if (m < 0) { oom = 1; break; }
+                if (m == 0) continue;
+            }
+            rows[row_count].index = idx;
+            rows[row_count].distance = sr[i].distance;
+            rows[row_count].has_distance = 1;
+            if (moved && soa) {
+                GV_Vector view, q;
+                if (soa_storage_get_vector_view(soa, idx, &view) == 0) {
+                    q.data = (float *)ann->query_vector;
+                    q.dimension = ann->query_dim;
+                    q.metadata = NULL;
+                    rows[row_count].distance = distance(&view, &q, ann->metric);
+                }
+            }
+            row_count++;
+        }
+        gv_free(sr);
+        size_t total = db->count;
+        if (soa && soa->count > total) total = soa->count;
+        int exhausted = (size_t)found < want || want >= total;
+        if (!oom && row_count < k && !exhausted && !(fexpr && exact && !moved)) {
+            pthread_rwlock_unlock(&db->rwlock);
+            gv_free(rows);
+            want = want > total / 2 ? total : want * 2;
+            continue;
+        }
+        if (oom) {
+            pthread_rwlock_unlock(&db->rwlock);
+            gv_free(rows); gv_free(fexpr);
+            sql_set_error(eng, "Out of memory");
+            return -1;
+        }
+        if (moved) qsort(rows, row_count, sizeof(GV_SQLRow), sql_dist_row_cmp);
+        if (row_count > k) row_count = k;
+
+        sql_sort_rows(db, stmt, rows, &row_count);
+        sql_apply_row_limit(rows, &row_count, stmt);
+        int rc = sql_build_select_result(eng, stmt, rows, row_count, 1, result);
+        pthread_rwlock_unlock(&db->rwlock);
+        gv_free(rows);
+        gv_free(fexpr);
+        return rc;
     }
-    gv_search_results_free(sr, row_count); /* free owned result vectors */
-    gv_free(sr);
-
-    sql_sort_rows(db, stmt, rows, row_count);
-    sql_apply_row_limit(rows, &row_count, stmt);
-
-    int rc = sql_build_select_result(eng, stmt, rows, row_count, 1, result);
-    gv_free(rows);
-    return rc;
 }
 
 /* Executor: SELECT with WHERE (metadata scan, no ANN) */
@@ -612,35 +987,25 @@ static int sql_exec_where_scan(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
                                GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
-    GV_SoAStorage *soa = db->soa_storage;
-    if (!soa) { sql_set_error(eng, "Database has no storage"); return -1; }
+    if (!db->soa_storage) { sql_set_error(eng, "Database has no storage"); return -1; }
 
-    size_t total = soa->count;
-    size_t cap = 256;
-    GV_SQLRow *rows = (GV_SQLRow *)gv_alloc(cap * sizeof(GV_SQLRow));
-    if (!rows) { sql_set_error(eng, "Out of memory"); return -1; }
-    size_t row_count = 0;
-
-    for (size_t i = 0; i < total; i++) {
-        if (soa_storage_is_deleted(soa, i)) continue;
-
-        GV_Vector view;
-        if (soa_storage_get_vector_view(soa, i, &view) != 0) continue;
-        if (sql_eval_where(stmt->where, &view) != 1) continue;
-
-        if (row_count >= cap) {
-            cap *= 2;
-            GV_SQLRow *tmp = (GV_SQLRow *)gv_realloc(rows, cap * sizeof(GV_SQLRow));
-            if (!tmp) { gv_free(rows); sql_set_error(eng, "Out of memory"); return -1; }
-            rows = tmp;
-        }
-        rows[row_count].index = i;
-        rows[row_count].distance = 0.0f;
-        rows[row_count].has_distance = 0;
-        row_count++;
+    size_t stop_after = SIZE_MAX;
+    if (!stmt->order_field && !stmt->distinct && stmt->has_limit) {
+        size_t off = stmt->has_offset ? stmt->offset : 0;
+        stop_after = off > SIZE_MAX - stmt->limit ? SIZE_MAX : off + stmt->limit;
     }
+    SqlIdSet m;
+    if (sql_collect_matches(db, stmt->where, stop_after, &m) != 0) {
+        sql_set_error(eng, "Out of memory");
+        return -1;
+    }
+    GV_SQLRow *rows = (GV_SQLRow *)gv_calloc(m.n ? m.n : 1, sizeof(GV_SQLRow));
+    if (!rows) { gv_free(m.ids); sql_set_error(eng, "Out of memory"); return -1; }
+    size_t row_count = m.n;
+    for (size_t i = 0; i < row_count; i++) rows[i].index = m.ids[i];
+    gv_free(m.ids);
 
-    sql_sort_rows(db, stmt, rows, row_count);
+    sql_sort_rows(db, stmt, rows, &row_count);
     sql_apply_row_limit(rows, &row_count, stmt);
 
     int rc = sql_build_select_result(eng, stmt, rows, row_count, 0, result);
@@ -660,7 +1025,11 @@ static int sql_exec_aggregate(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLR
     GV_SoAStorage *soa = db->soa_storage;
     if (!soa) { sql_set_error(eng, "Database has no storage"); return -1; }
 
-    size_t total = soa->count;
+    SqlIdSet ms;
+    if (sql_collect_matches(db, stmt->where, SIZE_MAX, &ms) != 0) {
+        sql_set_error(eng, "Out of memory");
+        return -1;
+    }
     size_t matched = 0;     /* rows passing WHERE */
     size_t numeric_n = 0;   /* rows with a numeric agg_column value */
     double acc = 0.0;       /* SUM / AVG accumulator */
@@ -668,21 +1037,15 @@ static int sql_exec_aggregate(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLR
     int have_best = 0;
     int numeric_agg = (stmt->agg_kind != GV_SQL_AGG_COUNT && stmt->agg_kind != GV_SQL_AGG_NONE);
 
-    for (size_t i = 0; i < total; i++) {
-        if (soa_storage_is_deleted(soa, i)) continue;
-
-        if (stmt->where) {
-            GV_Vector view;
-            if (soa_storage_get_vector_view(soa, i, &view) != 0) continue;
-            if (sql_eval_where(stmt->where, &view) != 1) continue;
-        }
+    for (size_t j = 0; j < ms.n; j++) {
+        size_t i = ms.ids[j];
         matched++;
 
         if (numeric_agg && stmt->agg_column) {
             char vbuf[4096];
             if (sql_get_metadata_value(db, i, stmt->agg_column, vbuf, sizeof(vbuf)) != 0) continue;
             char *endp = NULL;
-            double v = strtod(vbuf, &endp);
+            double v = gv_strtod_c(vbuf, &endp);
             if (endp == vbuf) continue; /* non-numeric value: skipped like SQL NULLs */
             numeric_n++;
             acc += v;
@@ -693,6 +1056,8 @@ static int sql_exec_aggregate(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLR
             }
         }
     }
+
+    gv_free(ms.ids);
 
     const char *col_name = "count";
     double dval = 0.0;
@@ -725,7 +1090,7 @@ static int sql_exec_aggregate(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLR
         snprintf(valbuf, sizeof(valbuf), "%zu", matched);
         result->column_values[0] = gv_dup_cstr(valbuf);
     } else {
-        snprintf(valbuf, sizeof(valbuf), "%g", dval);
+        gv_snprintf_c(valbuf, sizeof(valbuf), "%g", dval);
         result->column_values[0] = gv_dup_cstr(valbuf);
     }
     result->indices[0] = matched; /* COUNT value; row count for other aggregates */
@@ -832,15 +1197,15 @@ static int sql_exec_multi_aggregate(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
         return -1;
     }
 
-    size_t total = soa->count;
+    SqlIdSet ms;
+    if (sql_collect_matches(db, stmt->where, SIZE_MAX, &ms) != 0) {
+        gv_free(acc); gv_free(best); gv_free(numn); gv_free(have);
+        sql_set_error(eng, "Out of memory");
+        return -1;
+    }
     size_t matched = 0;
-    for (size_t i = 0; i < total; i++) {
-        if (soa_storage_is_deleted(soa, i)) continue;
-        if (stmt->where) {
-            GV_Vector view;
-            if (soa_storage_get_vector_view(soa, i, &view) != 0) continue;
-            if (sql_eval_where(stmt->where, &view) != 1) continue;
-        }
+    for (size_t j = 0; j < ms.n; j++) {
+        size_t i = ms.ids[j];
         matched++;
 
         for (size_t p = 0; p < pc; p++) {
@@ -850,11 +1215,12 @@ static int sql_exec_multi_aggregate(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
             if (sql_get_metadata_value(db, i, stmt->proj[p].column, vbuf, sizeof(vbuf)) != 0)
                 continue;
             char *endp = NULL;
-            double v = strtod(vbuf, &endp);
+            double v = gv_strtod_c(vbuf, &endp);
             if (endp == vbuf) continue; /* non-numeric: treated as SQL NULL */
             sql_agg_fold(a, v, &acc[p], &best[p], &numn[p], &have[p]);
         }
     }
+    gv_free(ms.ids);
 
     memset(result, 0, sizeof(*result));
     result->row_count = 1;
@@ -885,7 +1251,7 @@ static int sql_exec_multi_aggregate(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
             snprintf(valbuf, sizeof(valbuf), "%zu", matched);
             result->column_values[p] = gv_dup_cstr(valbuf);
         } else {
-            snprintf(valbuf, sizeof(valbuf), "%g", dv);
+            gv_snprintf_c(valbuf, sizeof(valbuf), "%g", dv);
             result->column_values[p] = gv_dup_cstr(valbuf);
         }
         if (!result->column_names[p] || !result->column_values[p]) oom = 1;
@@ -910,6 +1276,39 @@ static void sql_group_free(SqlGroup *groups, size_t gn)
     gv_free(groups);
 }
 
+/** @brief GROUP BY key of row @p index: the grouped field values joined by 0x1f, absent fields as empty. */
+static char *sql_group_key(GV_Database *db, const GV_SQLStmt *stmt, size_t index)
+{
+    size_t len = 0, cap = 64;
+    char *key = (char *)gv_alloc(cap);
+    if (!key) return NULL;
+    key[0] = '\0';
+    for (size_t gcx = 0; gcx < stmt->group_by_count; gcx++) {
+        char *v = sql_field_dup(db, index, stmt->group_by[gcx]);
+        size_t vl = v ? strlen(v) : 0;
+        if (len + vl + 2 > cap) {
+            size_t nc = cap * 2 > len + vl + 2 ? cap * 2 : len + vl + 2;
+            char *nk = (char *)gv_realloc(key, nc);
+            if (!nk) { gv_free(v); gv_free(key); return NULL; }
+            key = nk;
+            cap = nc;
+        }
+        if (vl) memcpy(key + len, v, vl);
+        len += vl;
+        key[len++] = '\x1f';
+        key[len] = '\0';
+        gv_free(v);
+    }
+    return key;
+}
+
+/** @brief Equality of two groups' keys. */
+static int sql_group_key_eq(void *ctx, size_t a, size_t b)
+{
+    const SqlGroup *groups = (const SqlGroup *)ctx;
+    return strcmp(groups[a].key, groups[b].key) == 0;
+}
+
 static int sql_exec_group_by(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
@@ -920,43 +1319,41 @@ static int sql_exec_group_by(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLRe
     size_t gcap = 16, gn = 0;
     SqlGroup *groups = (SqlGroup *)gv_calloc(gcap, sizeof(SqlGroup));
     if (!groups) { sql_set_error(eng, "Out of memory"); return -1; }
+    GV_InternSet gset;
+    memset(&gset, 0, sizeof(gset));
 
-    size_t total = soa->count;
-    for (size_t i = 0; i < total; i++) {
-        if (soa_storage_is_deleted(soa, i)) continue;
-        GV_Vector view;
-        if (soa_storage_get_vector_view(soa, i, &view) != 0) continue;
-        if (stmt->where && sql_eval_where(stmt->where, &view) != 1) continue;
+    SqlIdSet ms;
+    if (sql_collect_matches(db, stmt->where, SIZE_MAX, &ms) != 0) {
+        gv_free(groups);
+        sql_set_error(eng, "Out of memory");
+        return -1;
+    }
+    for (size_t j = 0; j < ms.n; j++) {
+        size_t i = ms.ids[j];
 
-        /* Build the group key from the GROUP BY columns. */
-        char key[4096]; size_t kl = 0; key[0] = '\0';
-        for (size_t gcx = 0; gcx < stmt->group_by_count; gcx++) {
-            char vb[512];
-            if (sql_get_metadata_value(db, i, stmt->group_by[gcx], vb, sizeof(vb)) != 0) vb[0] = '\0';
-            int wn = snprintf(key + kl, sizeof(key) - kl, "%s\x1f", vb);
-            if (wn > 0) kl += (size_t)wn;
-            if (kl >= sizeof(key)) { kl = sizeof(key) - 1; break; }
+        if (gn >= gcap) {
+            SqlGroup *tmp = (SqlGroup *)gv_realloc(groups, gcap * 2 * sizeof(SqlGroup));
+            if (!tmp) { gv_free(ms.ids); gv_intern_free(&gset); sql_group_free(groups, gn); sql_set_error(eng, "Out of memory"); return -1; }
+            groups = tmp;
+            gcap *= 2;
         }
-
-        SqlGroup *g = NULL;
-        for (size_t j = 0; j < gn; j++) if (strcmp(groups[j].key, key) == 0) { g = &groups[j]; break; }
-        if (!g) {
-            if (gn >= gcap) {
-                gcap *= 2;
-                SqlGroup *tmp = (SqlGroup *)gv_realloc(groups, gcap * sizeof(SqlGroup));
-                if (!tmp) { sql_group_free(groups, gn); sql_set_error(eng, "Out of memory"); return -1; }
-                groups = tmp;
-            }
-            g = &groups[gn];
-            memset(g, 0, sizeof(*g));
-            g->key = gv_dup_cstr(key);
+        SqlGroup *g = &groups[gn];
+        memset(g, 0, sizeof(*g));
+        g->key = sql_group_key(db, stmt, i);
+        size_t gi = g->key ? gv_intern(&gset, gv_hash_str_fold(14695981039346656037ULL, g->key), gn, sql_group_key_eq, groups)
+                           : SIZE_MAX;
+        if (gi == SIZE_MAX) { gv_free(g->key); gv_free(ms.ids); gv_intern_free(&gset); sql_group_free(groups, gn); sql_set_error(eng, "Out of memory"); return -1; }
+        if (gi != gn) {
+            gv_free(g->key);
+            g = &groups[gi];
+        } else {
             g->acc  = (double *)gv_calloc(pc ? pc : 1, sizeof(double));
             g->best = (double *)gv_calloc(pc ? pc : 1, sizeof(double));
             g->numn = (size_t *)gv_calloc(pc ? pc : 1, sizeof(size_t));
             g->have = (int *)gv_calloc(pc ? pc : 1, sizeof(int));
-            if (!g->key || !g->acc || !g->best || !g->numn || !g->have) {
+            if (!g->acc || !g->best || !g->numn || !g->have) {
                 gv_free(g->key); gv_free(g->acc); gv_free(g->best); gv_free(g->numn); gv_free(g->have);
-                sql_group_free(groups, gn); sql_set_error(eng, "Out of memory"); return -1;
+                gv_free(ms.ids); gv_intern_free(&gset); sql_group_free(groups, gn); sql_set_error(eng, "Out of memory"); return -1;
             }
             g->rep = i;
             gn++;
@@ -968,7 +1365,7 @@ static int sql_exec_group_by(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLRe
             if (stmt->proj[p].agg == GV_SQL_AGG_NONE || stmt->proj[p].agg == GV_SQL_AGG_COUNT) continue;
             char vb[512];
             if (sql_get_metadata_value(db, i, stmt->proj[p].column, vb, sizeof(vb)) != 0) continue;
-            char *ep = NULL; double v = strtod(vb, &ep);
+            char *ep = NULL; double v = gv_strtod_c(vb, &ep);
             if (ep == vb) continue;
             sql_agg_fold(stmt->proj[p].agg, v, &g->acc[p], &g->best[p], &g->numn[p], &g->have[p]);
         }
@@ -976,27 +1373,33 @@ static int sql_exec_group_by(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLRe
         if (stmt->has_having && stmt->having_agg != GV_SQL_AGG_COUNT && stmt->having_column) {
             char vb[512];
             if (sql_get_metadata_value(db, i, stmt->having_column, vb, sizeof(vb)) == 0) {
-                char *ep = NULL; double v = strtod(vb, &ep);
+                char *ep = NULL; double v = gv_strtod_c(vb, &ep);
                 if (ep != vb) sql_agg_fold(stmt->having_agg, v, &g->h_acc, &g->h_best, &g->h_numn, &g->h_have);
             }
         }
     }
 
-    /* Apply HAVING, then ORDER BY (by a group column via the representative row),
-     * then OFFSET/LIMIT - all over the group list. */
+    gv_free(ms.ids);
+    gv_intern_free(&gset);
     size_t *ord = (size_t *)gv_calloc(gn ? gn : 1, sizeof(size_t));
-    if (!ord) { sql_group_free(groups, gn); sql_set_error(eng, "Out of memory"); return -1; }
+    size_t *perm = (size_t *)gv_calloc(gn ? gn : 1, sizeof(size_t));
+    GV_SQLRow *reps = (GV_SQLRow *)gv_calloc(gn ? gn : 1, sizeof(GV_SQLRow));
+    if (!ord || !perm || !reps) {
+        gv_free(ord); gv_free(perm); gv_free(reps);
+        sql_group_free(groups, gn); sql_set_error(eng, "Out of memory"); return -1;
+    }
     size_t on = 0;
     for (size_t j = 0; j < gn; j++) if (sql_having_pass(stmt, &groups[j])) ord[on++] = j;
 
-    if (stmt->order_field) {
-        for (size_t a = 0; a + 1 < on; a++)
-            for (size_t b = a + 1; b < on; b++) {
-                GV_SQLRow ra = { groups[ord[a]].rep, 0.0f, 0 };
-                GV_SQLRow rb = { groups[ord[b]].rep, 0.0f, 0 };
-                if (sql_compare_rows(db, stmt, &ra, &rb) > 0) { size_t t = ord[a]; ord[a] = ord[b]; ord[b] = t; }
-            }
+    if (stmt->order_field && on > 1) {
+        for (size_t j = 0; j < on; j++) reps[j].index = groups[ord[j]].rep;
+        if (sql_sort_perm(db, stmt, reps, on, on, perm) == 0) {
+            for (size_t j = 0; j < on; j++) perm[j] = ord[perm[j]];
+            memcpy(ord, perm, on * sizeof(size_t));
+        }
     }
+    gv_free(perm);
+    gv_free(reps);
     /* OFFSET/LIMIT on groups */
     size_t start = 0;
     if (stmt->has_offset && stmt->offset > 0) start = stmt->offset > on ? on : stmt->offset;
@@ -1027,9 +1430,8 @@ static int sql_exec_group_by(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLRe
         for (size_t p = 0; p < pc; p++) {
             char *cell;
             if (stmt->proj[p].agg == GV_SQL_AGG_NONE) {
-                char vb[4096];
-                if (sql_get_metadata_value(db, g->rep, stmt->proj[p].column, vb, sizeof(vb)) != 0) vb[0] = '\0';
-                cell = gv_dup_cstr(vb);
+                cell = sql_field_dup(db, g->rep, stmt->proj[p].column);
+                if (!cell) cell = gv_dup_cstr("");
             } else {
                 int hv = 1;
                 double dv = sql_agg_finalize(stmt->proj[p].agg, g->count, g->acc[p], g->best[p],
@@ -1037,7 +1439,7 @@ static int sql_exec_group_by(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLRe
                 char vb[64];
                 if (!hv) snprintf(vb, sizeof(vb), "NULL");
                 else if (stmt->proj[p].agg == GV_SQL_AGG_COUNT) snprintf(vb, sizeof(vb), "%zu", g->count);
-                else snprintf(vb, sizeof(vb), "%g", dv);
+                else gv_snprintf_c(vb, sizeof(vb), "%g", dv);
                 cell = gv_dup_cstr(vb);
             }
             result->column_values[r * pc + p] = cell;
@@ -1050,117 +1452,119 @@ static int sql_exec_group_by(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLRe
     return 0;
 }
 
-/* Executor: DELETE */
+typedef int (*SqlMutateFn)(GV_Database *db, size_t index, const GV_SQLStmt *stmt);
 
-static int sql_exec_delete(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+static int sql_mutate_delete(GV_Database *db, size_t index, const GV_SQLStmt *stmt)
 {
-    GV_Database *db = eng->db;
-    GV_SoAStorage *soa = db->soa_storage;
-    if (!soa) { sql_set_error(eng, "Database has no storage"); return -1; }
-
-    size_t total = soa->count;
-    size_t deleted = 0;
-
-    /* Collect matching indices first (iterate, then delete) */
-    size_t cap = 256;
-    size_t *del_idx = (size_t *)gv_alloc(cap * sizeof(size_t));
-    if (!del_idx) { sql_set_error(eng, "Out of memory"); return -1; }
-
-    for (size_t i = 0; i < total; i++) {
-        if (soa_storage_is_deleted(soa, i)) continue;
-
-        GV_Vector view;
-        if (soa_storage_get_vector_view(soa, i, &view) != 0) continue;
-
-        if (sql_eval_where(stmt->where, &view) == 1) {
-            if (deleted >= cap) {
-                cap *= 2;
-                size_t *tmp = (size_t *)gv_realloc(del_idx, cap * sizeof(size_t));
-                if (!tmp) { gv_free(del_idx); sql_set_error(eng, "Out of memory"); return -1; }
-                del_idx = tmp;
-            }
-            del_idx[deleted++] = i;
-        }
-    }
-
-    /* Perform deletions */
-    for (size_t i = 0; i < deleted; i++) {
-        db_delete_vector_by_index(db, del_idx[i]);
-    }
-    gv_free(del_idx);
-
-    /* Build result: single row with delete count */
-    memset(result, 0, sizeof(*result));
-    result->row_count = 1;
-    result->column_count = 1;
-    result->column_names = (char **)gv_calloc(1, sizeof(char *));
-    if (result->column_names) {
-        result->column_names[0] = gv_dup_cstr("deleted_count");
-    }
-    result->indices = (size_t *)gv_calloc(1, sizeof(size_t));
-    if (!result->indices || !result->column_names) {
-        sql_free_result(result);
-        sql_set_error(eng, "Out of memory");
-        return -1;
-    }
-    result->indices[0] = deleted;
-    return 0;
+    (void)stmt;
+    return db_delete_vector_by_index_locked(db, index);
 }
 
-/* Executor: UPDATE */
-
-static int sql_exec_update(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+static int sql_mutate_update(GV_Database *db, size_t index, const GV_SQLStmt *stmt)
 {
-    GV_Database *db = eng->db;
-    GV_SoAStorage *soa = db->soa_storage;
-    if (!soa) { sql_set_error(eng, "Database has no storage"); return -1; }
-
-    size_t total = soa->count;
-    size_t updated = 0;
-
-    for (size_t i = 0; i < total; i++) {
-        if (soa_storage_is_deleted(soa, i)) continue;
-
-        GV_Vector view;
-        if (soa_storage_get_vector_view(soa, i, &view) != 0) continue;
-
-        if (sql_eval_where(stmt->where, &view) != 1) continue;
-
-        /* Apply SET clauses as metadata updates */
-        const char **keys = (const char **)gv_alloc(stmt->set_count * sizeof(char *));
-        const char **vals = (const char **)gv_alloc(stmt->set_count * sizeof(char *));
-        if (!keys || !vals) {
-            gv_free(keys);
-            gv_free(vals);
-            sql_set_error(eng, "Out of memory");
-            return -1;
-        }
+    size_t n = stmt->set_count ? stmt->set_count : 1;
+    const char **keys = (const char **)gv_alloc(n * sizeof(char *));
+    const char **vals = (const char **)gv_alloc(n * sizeof(char *));
+    int rc = -1;
+    if (keys && vals) {
         for (size_t j = 0; j < stmt->set_count; j++) {
             keys[j] = stmt->set_clauses[j].field;
             vals[j] = stmt->set_clauses[j].value;
         }
-        db_update_vector_metadata(db, i, keys, vals, stmt->set_count);
-        gv_free(keys);
-        gv_free(vals);
-        updated++;
+        rc = db_update_vector_metadata_locked(db, index, keys, vals, stmt->set_count);
     }
+    gv_free(keys);
+    gv_free(vals);
+    return rc;
+}
 
-    /* Build result: single row with update count */
+/**
+ * @brief Apply @p fn under one write lock to every row matching the statement's WHERE.
+ * @param done number of rows mutated
+ * @return 0, or -1 if a matched row fails
+ */
+static int sql_mutate_matches(GV_SQLEngine *eng, const GV_SQLStmt *stmt, SqlMutateFn fn,
+                              size_t *done)
+{
+    GV_Database *db = eng->db;
+    int is_delete = stmt->type == GV_SQL_STMT_DELETE;
+    *done = 0;
+
+    db_wal_batch_begin();
+    pthread_rwlock_wrlock(&db->rwlock);
+    if (!db->soa_storage) {
+        pthread_rwlock_unlock(&db->rwlock);
+        (void)db_wal_batch_end();
+        sql_set_error(eng, "Database has no storage");
+        return -1;
+    }
+    SqlIdSet m;
+    if (sql_collect_matches(db, stmt->where, SIZE_MAX, &m) != 0) {
+        pthread_rwlock_unlock(&db->rwlock);
+        (void)db_wal_batch_end();
+        sql_set_error(eng, "Out of memory");
+        return -1;
+    }
+    int failed = 0;
+    size_t fail_row = 0;
+    for (size_t j = 0; j < m.n; j++) {
+        if (fn(db, m.ids[j], stmt) != 0) {
+            failed = 1;
+            fail_row = m.ids[j];
+            break;
+        }
+        m.ids[(*done)++] = m.ids[j];
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    int sync_rc = db_wal_batch_end();
+
+    if (is_delete) {
+        for (size_t j = 0; j < *done; j++)
+            db_emit_change(db, GV_CDC_DELETE, GV_EVENT_DELETE, m.ids[j], NULL, 0);
+    }
+    gv_free(m.ids);
+    if (failed) {
+        sql_set_error(eng, "%s failed at row %zu after %zu row(s) were applied",
+                      is_delete ? "DELETE" : "UPDATE", fail_row, *done);
+        return -1;
+    }
+    if (sync_rc != 0) {
+        sql_set_error(eng, "WAL fsync failed after %zu row(s) were applied", *done);
+        return -1;
+    }
+    return 0;
+}
+
+/** @brief Single-row, single-column count result named @p name. */
+static int sql_count_result(GV_SQLEngine *eng, const char *name, size_t n, GV_SQLResult *result)
+{
     memset(result, 0, sizeof(*result));
     result->row_count = 1;
     result->column_count = 1;
     result->column_names = (char **)gv_calloc(1, sizeof(char *));
-    if (result->column_names) {
-        result->column_names[0] = gv_dup_cstr("updated_count");
-    }
+    if (result->column_names) result->column_names[0] = gv_dup_cstr(name);
     result->indices = (size_t *)gv_calloc(1, sizeof(size_t));
-    if (!result->indices || !result->column_names) {
+    if (!result->indices || !result->column_names || !result->column_names[0]) {
         sql_free_result(result);
         sql_set_error(eng, "Out of memory");
         return -1;
     }
-    result->indices[0] = updated;
+    result->indices[0] = n;
     return 0;
+}
+
+static int sql_exec_delete(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+{
+    size_t deleted = 0;
+    if (sql_mutate_matches(eng, stmt, sql_mutate_delete, &deleted) != 0) return -1;
+    return sql_count_result(eng, "deleted_count", deleted, result);
+}
+
+static int sql_exec_update(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+{
+    size_t updated = 0;
+    if (sql_mutate_matches(eng, stmt, sql_mutate_update, &updated) != 0) return -1;
+    return sql_count_result(eng, "updated_count", updated, result);
 }
 
 /* Executor: INSERT */
@@ -1302,16 +1706,20 @@ int sql_execute(GV_SQLEngine *eng, const char *query, GV_SQLResult *result)
         if (stmt->group_by_count == 0 && sel_has_agg && sel_has_plain && stmt->proj_count > 1) {
             sql_set_error(eng, "aggregate and non-aggregate columns cannot be mixed without GROUP BY");
             rc = -1;
-        } else if (stmt->group_by_count == 0 && sel_has_agg && stmt->proj_count > 1) {
-            rc = sql_exec_multi_aggregate(eng, stmt, result);
-        } else if (stmt->group_by_count > 0) {
-            rc = sql_exec_group_by(eng, stmt, result);
-        } else if (stmt->agg_kind != GV_SQL_AGG_NONE) {
-            rc = sql_exec_aggregate(eng, stmt, result);
-        } else if (stmt->has_ann) {
+        } else if (stmt->has_ann && stmt->group_by_count == 0 && stmt->agg_kind == GV_SQL_AGG_NONE &&
+                   !(sel_has_agg && stmt->proj_count > 1)) {
             rc = sql_exec_ann(eng, stmt, result);
         } else {
-            rc = sql_exec_where_scan(eng, stmt, result);
+            pthread_rwlock_rdlock(&eng->db->rwlock);
+            if (stmt->group_by_count == 0 && sel_has_agg && stmt->proj_count > 1)
+                rc = sql_exec_multi_aggregate(eng, stmt, result);
+            else if (stmt->group_by_count > 0)
+                rc = sql_exec_group_by(eng, stmt, result);
+            else if (stmt->agg_kind != GV_SQL_AGG_NONE)
+                rc = sql_exec_aggregate(eng, stmt, result);
+            else
+                rc = sql_exec_where_scan(eng, stmt, result);
+            pthread_rwlock_unlock(&eng->db->rwlock);
         }
         break;
     }
@@ -1367,6 +1775,22 @@ const char *sql_last_error(const GV_SQLEngine *eng)
     return eng->last_error;
 }
 
+/** @brief Append formatted text to @p plan at *off, clamping *off inside the buffer on truncation. */
+#if defined(__GNUC__)
+__attribute__((format(printf, 4, 5)))
+#endif
+static void sql_plan_append(char *plan, size_t plan_size, size_t *off, const char *fmt, ...)
+{
+    if (*off + 1 >= plan_size) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(plan + *off, plan_size - *off, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    *off += (size_t)n;
+    if (*off >= plan_size) *off = plan_size - 1;
+}
+
 int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_size)
 {
     if (!eng || !query || !plan || plan_size == 0) return -1;
@@ -1406,11 +1830,24 @@ int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_si
     }
 
     GV_Database *db = eng->db;
+    pthread_rwlock_rdlock(&db->rwlock);
     size_t total_vectors = db->count;
+    GV_IndexType index_type = db->index_type;
+    int ann_filter_exact = 0;
+    char *ann_filter = (stmt->type == GV_SQL_STMT_SELECT && stmt->has_ann && stmt->where)
+                           ? sql_where_to_filter(stmt->where, &ann_filter_exact) : NULL;
+    SqlIdSet probe;
+    int where_indexed = stmt->where && db->soa_storage
+                            ? sql_index_candidates(db, stmt->where, &probe) : 0;
+    size_t indexed_rows = where_indexed == 1 ? probe.n : 0;
+    if (where_indexed == 1) gv_free(probe.ids);
+    pthread_rwlock_unlock(&db->rwlock);
+    const char *scan_strategy = where_indexed == 1 ? "METADATA_INDEX" : "FULL_SCAN";
+    size_t scan_rows = where_indexed == 1 ? indexed_rows : total_vectors;
 
     /* Determine index type name */
     const char *index_name;
-    switch (db->index_type) {
+    switch (index_type) {
     case GV_INDEX_TYPE_KDTREE:  index_name = "KDTREE";  break;
     case GV_INDEX_TYPE_HNSW:    index_name = "HNSW";    break;
     case GV_INDEX_TYPE_IVFPQ:   index_name = "IVFPQ";   break;
@@ -1435,17 +1872,17 @@ int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_si
                 stmt->agg_kind == GV_SQL_AGG_MIN ? "MIN" :
                 stmt->agg_kind == GV_SQL_AGG_MAX ? "MAX" :
                 stmt->agg_kind == GV_SQL_AGG_AVG ? "AVG" : "COUNT";
-            off += (size_t)snprintf(plan + off, plan_size - off,
+            sql_plan_append(plan, plan_size, &off,
                 "EXPLAIN: SELECT %s(%s)\n"
-                "  Strategy: FULL_SCAN\n"
+                "  Strategy: %s\n"
                 "  Index: %s\n"
                 "  Estimated rows: %zu\n"
                 "  Filter: %s\n",
                 aggname, stmt->agg_column ? stmt->agg_column : "*",
-                index_name, total_vectors,
+                scan_strategy, index_name, scan_rows,
                 stmt->where ? "WHERE predicate (post-filter)" : "NONE");
         } else if (stmt->has_ann) {
-            off += (size_t)snprintf(plan + off, plan_size - off,
+            sql_plan_append(plan, plan_size, &off,
                 "EXPLAIN: SELECT with ANN\n"
                 "  Strategy: INDEX_ANN_SEARCH\n"
                 "  Index: %s\n"
@@ -1460,54 +1897,57 @@ int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_si
                 stmt->ann.k,
                 stmt->ann.query_dim,
                 total_vectors,
-                stmt->where ? "WHERE predicate (post-filter on ANN results)" : "NONE");
-            if (stmt->where) {
-                off += (size_t)snprintf(plan + off, plan_size - off,
-                    "  Oversample factor: 4x\n");
+                !stmt->where ? "NONE" :
+                ann_filter ? (ann_filter_exact ? "WHERE pushed into filtered ANN search"
+                                               : "WHERE partially pushed into filtered ANN search (re-checked)")
+                           : "WHERE re-checked on widening ANN results");
+            if (ann_filter) {
+                sql_plan_append(plan, plan_size, &off,
+                    "  Filter expression: %s\n", ann_filter);
             }
         } else {
-            off += (size_t)snprintf(plan + off, plan_size - off,
+            sql_plan_append(plan, plan_size, &off,
                 "EXPLAIN: SELECT with WHERE\n"
-                "  Strategy: FULL_SCAN\n"
+                "  Strategy: %s\n"
                 "  Index: %s (not used for metadata-only query)\n"
                 "  Estimated rows: %zu\n"
                 "  Filter: WHERE predicate\n",
-                index_name, total_vectors);
+                scan_strategy, index_name, scan_rows);
         }
         if (stmt->has_limit) {
-            off += (size_t)snprintf(plan + off, plan_size - off,
+            sql_plan_append(plan, plan_size, &off,
                 "  Limit: %zu\n", stmt->limit);
         }
         if (stmt->order_field) {
-            (void)snprintf(plan + off, plan_size - off,
+            sql_plan_append(plan, plan_size, &off,
                 "  Order by: %s %s\n", stmt->order_field,
                 stmt->order_desc ? "DESC" : "ASC");
         }
         break;
 
     case GV_SQL_STMT_DELETE:
-        (void)snprintf(plan + off, plan_size - off,
+        sql_plan_append(plan, plan_size, &off,
             "EXPLAIN: DELETE\n"
-            "  Strategy: FULL_SCAN + DELETE\n"
+            "  Strategy: %s + DELETE\n"
             "  Index: %s\n"
             "  Estimated rows scanned: %zu\n"
             "  Filter: WHERE predicate\n",
-            index_name, total_vectors);
+            scan_strategy, index_name, scan_rows);
         break;
 
     case GV_SQL_STMT_UPDATE:
-        (void)snprintf(plan + off, plan_size - off,
+        sql_plan_append(plan, plan_size, &off,
             "EXPLAIN: UPDATE\n"
-            "  Strategy: FULL_SCAN + METADATA_UPDATE\n"
+            "  Strategy: %s + METADATA_UPDATE\n"
             "  Index: %s\n"
             "  Estimated rows scanned: %zu\n"
             "  Filter: WHERE predicate\n"
             "  SET clauses: %zu\n",
-            index_name, total_vectors, stmt->set_count);
+            scan_strategy, index_name, scan_rows, stmt->set_count);
         break;
 
     case GV_SQL_STMT_INSERT:
-        (void)snprintf(plan + off, plan_size - off,
+        sql_plan_append(plan, plan_size, &off,
             "EXPLAIN: INSERT\n"
             "  Strategy: SINGLE_ROW_INSERT\n"
             "  Index: %s\n"
@@ -1517,6 +1957,7 @@ int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_si
         break;
     }
 
+    gv_free(ann_filter);
     sql_stmt_free(stmt);
     sql_tokenbuf_free(&tbuf);
     pthread_mutex_unlock(&eng->mutex);

@@ -10,6 +10,7 @@
 #include "features/sql_internal.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "core/numfmt.h"
 
 static void sql_lexer_init(GV_SQLLexer *lx, const char *input)
 {
@@ -146,7 +147,7 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
         size_t len = lx->pos - start;
         tok.text = sql_strndup(lx->input + start, len);
         if (!tok.text) { tok.type = GV_SQL_TOK_ERROR; return tok; }
-        tok.num_value = strtod(tok.text, NULL);
+        tok.num_value = gv_strtod_c(tok.text, NULL);
         tok.type = GV_SQL_TOK_NUMBER;
         return tok;
     }

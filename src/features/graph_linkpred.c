@@ -103,8 +103,8 @@ static size_t nbhd_union_size(const GV_Nbhd *a, const GV_Nbhd *b, size_t inter) 
 }
 
 /** Undirected degree deg(c) = |N(c)|. */
-static size_t undirected_degree(const GV_GAContext *ctx, uint64_t id) {
-    const GV_GraphNode *node = gv_ga_node(ctx, id);
+static size_t undirected_degree(const GV_GraphDB *g, uint64_t id) {
+    const GV_GraphNode *node = graph_get_node_unlocked(g, id);
     if (!node) return 0;
     GV_Nbhd n;
     if (nbhd_build(node, id, &n) != 0) return 0; /* alloc failure -> treat as 0 */
@@ -118,13 +118,13 @@ static size_t undirected_degree(const GV_GAContext *ctx, uint64_t id) {
  * Returns 0 on success (na/nb populated), -1 if a or b is absent (caller returns
  * -1.0), -2 on allocation failure (caller returns 0.0 - read-only best effort).
  */
-static int prep_pair(const GV_GAContext *ctx, uint64_t a, uint64_t b,
+static int prep_pair(const GV_GraphDB *g, uint64_t a, uint64_t b,
                      GV_Nbhd *na, GV_Nbhd *nb) {
     na->ids = NULL; na->count = 0;
     nb->ids = NULL; nb->count = 0;
 
-    const GV_GraphNode *pa = gv_ga_node(ctx, a);
-    const GV_GraphNode *pb = gv_ga_node(ctx, b);
+    const GV_GraphNode *pa = graph_get_node_unlocked(g, a);
+    const GV_GraphNode *pb = graph_get_node_unlocked(g, b);
     if (!pa || !pb) return -1;
 
     if (nbhd_build(pa, a, na) != 0) return -2;
@@ -132,9 +132,9 @@ static int prep_pair(const GV_GAContext *ctx, uint64_t a, uint64_t b,
     return 0;
 }
 
-static double common_neighbors_impl(const GV_GAContext *ctx, uint64_t a, uint64_t b) {
+static double common_neighbors_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
     GV_Nbhd na, nb;
-    int rc = prep_pair(ctx, a, b, &na, &nb);
+    int rc = prep_pair(g, a, b, &na, &nb);
     if (rc == -1) return -1.0;
     if (rc == -2) return 0.0;
     double v = (double)nbhd_intersection_size(&na, &nb);
@@ -142,18 +142,23 @@ static double common_neighbors_impl(const GV_GAContext *ctx, uint64_t a, uint64_
     return v;
 }
 
-double graph_common_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b) {
+/** @brief Evaluate a pair measure under one graph read lock with direct node lookups. */
+static double locked_pair(const GV_GraphDB *g, uint64_t a, uint64_t b,
+                          double (*impl)(const GV_GraphDB *, uint64_t, uint64_t)) {
     if (!g) return -1.0;
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1.0;
-    double v = common_neighbors_impl(ctx, a, b);
-    gv_ga_free(ctx);
+    graph_read_lock(g);
+    double v = impl(g, a, b);
+    graph_read_unlock(g);
     return v;
 }
 
-static double total_neighbors_impl(const GV_GAContext *ctx, uint64_t a, uint64_t b) {
+double graph_common_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b) {
+    return locked_pair(g, a, b, common_neighbors_impl);
+}
+
+static double total_neighbors_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
     GV_Nbhd na, nb;
-    int rc = prep_pair(ctx, a, b, &na, &nb);
+    int rc = prep_pair(g, a, b, &na, &nb);
     if (rc == -1) return -1.0;
     if (rc == -2) return 0.0;
     size_t inter = nbhd_intersection_size(&na, &nb);
@@ -163,17 +168,12 @@ static double total_neighbors_impl(const GV_GAContext *ctx, uint64_t a, uint64_t
 }
 
 double graph_total_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    if (!g) return -1.0;
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1.0;
-    double v = total_neighbors_impl(ctx, a, b);
-    gv_ga_free(ctx);
-    return v;
+    return locked_pair(g, a, b, total_neighbors_impl);
 }
 
-static double preferential_attachment_impl(const GV_GAContext *ctx, uint64_t a, uint64_t b) {
+static double preferential_attachment_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
     GV_Nbhd na, nb;
-    int rc = prep_pair(ctx, a, b, &na, &nb);
+    int rc = prep_pair(g, a, b, &na, &nb);
     if (rc == -1) return -1.0;
     if (rc == -2) return 0.0;
     double v = (double)na.count * (double)nb.count;
@@ -182,17 +182,12 @@ static double preferential_attachment_impl(const GV_GAContext *ctx, uint64_t a, 
 }
 
 double graph_preferential_attachment(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    if (!g) return -1.0;
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1.0;
-    double v = preferential_attachment_impl(ctx, a, b);
-    gv_ga_free(ctx);
-    return v;
+    return locked_pair(g, a, b, preferential_attachment_impl);
 }
 
-static double jaccard_similarity_impl(const GV_GAContext *ctx, uint64_t a, uint64_t b) {
+static double jaccard_similarity_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
     GV_Nbhd na, nb;
-    int rc = prep_pair(ctx, a, b, &na, &nb);
+    int rc = prep_pair(g, a, b, &na, &nb);
     if (rc == -1) return -1.0;
     if (rc == -2) return 0.0;
     size_t inter = nbhd_intersection_size(&na, &nb);
@@ -203,17 +198,12 @@ static double jaccard_similarity_impl(const GV_GAContext *ctx, uint64_t a, uint6
 }
 
 double graph_jaccard_similarity(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    if (!g) return -1.0;
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1.0;
-    double v = jaccard_similarity_impl(ctx, a, b);
-    gv_ga_free(ctx);
-    return v;
+    return locked_pair(g, a, b, jaccard_similarity_impl);
 }
 
-static double cosine_neighborhood_impl(const GV_GAContext *ctx, uint64_t a, uint64_t b) {
+static double cosine_neighborhood_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
     GV_Nbhd na, nb;
-    int rc = prep_pair(ctx, a, b, &na, &nb);
+    int rc = prep_pair(g, a, b, &na, &nb);
     if (rc == -1) return -1.0;
     if (rc == -2) return 0.0;
     double v = 0.0;
@@ -226,12 +216,7 @@ static double cosine_neighborhood_impl(const GV_GAContext *ctx, uint64_t a, uint
 }
 
 double graph_cosine_neighborhood(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    if (!g) return -1.0;
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1.0;
-    double v = cosine_neighborhood_impl(ctx, a, b);
-    gv_ga_free(ctx);
-    return v;
+    return locked_pair(g, a, b, cosine_neighborhood_impl);
 }
 
 /**
@@ -239,7 +224,7 @@ double graph_cosine_neighborhood(const GV_GraphDB *g, uint64_t a, uint64_t b) {
  * common neighbor c. `weight_for_deg` returns the contribution given deg(c);
  * a return of 0.0 (used for skipped nodes) simply adds nothing.
  */
-static double intersection_degree_sum(const GV_GAContext *ctx,
+static double intersection_degree_sum(const GV_GraphDB *g,
                                       const GV_Nbhd *a, const GV_Nbhd *b,
                                       double (*weight_for_deg)(size_t deg)) {
     size_t i = 0, j = 0;
@@ -250,7 +235,7 @@ static double intersection_degree_sum(const GV_GAContext *ctx,
         } else if (a->ids[i] > b->ids[j]) {
             j++;
         } else {
-            size_t deg = undirected_degree(ctx, a->ids[i]);
+            size_t deg = undirected_degree(g, a->ids[i]);
             acc += weight_for_deg(deg);
             i++; j++;
         }
@@ -270,55 +255,45 @@ static double resource_alloc_term(size_t deg) {
     return 1.0 / (double)deg;
 }
 
-static double adamic_adar_impl(const GV_GAContext *ctx, uint64_t a, uint64_t b) {
+static double adamic_adar_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
     GV_Nbhd na, nb;
-    int rc = prep_pair(ctx, a, b, &na, &nb);
+    int rc = prep_pair(g, a, b, &na, &nb);
     if (rc == -1) return -1.0;
     if (rc == -2) return 0.0;
-    double v = intersection_degree_sum(ctx, &na, &nb, adamic_adar_term);
+    double v = intersection_degree_sum(g, &na, &nb, adamic_adar_term);
     nbhd_free(&na); nbhd_free(&nb);
     return v;
 }
 
 double graph_adamic_adar(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    if (!g) return -1.0;
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1.0;
-    double v = adamic_adar_impl(ctx, a, b);
-    gv_ga_free(ctx);
-    return v;
+    return locked_pair(g, a, b, adamic_adar_impl);
 }
 
-static double resource_allocation_impl(const GV_GAContext *ctx, uint64_t a, uint64_t b) {
+static double resource_allocation_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
     GV_Nbhd na, nb;
-    int rc = prep_pair(ctx, a, b, &na, &nb);
+    int rc = prep_pair(g, a, b, &na, &nb);
     if (rc == -1) return -1.0;
     if (rc == -2) return 0.0;
-    double v = intersection_degree_sum(ctx, &na, &nb, resource_alloc_term);
+    double v = intersection_degree_sum(g, &na, &nb, resource_alloc_term);
     nbhd_free(&na); nbhd_free(&nb);
     return v;
 }
 
 double graph_resource_allocation(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    if (!g) return -1.0;
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1.0;
-    double v = resource_allocation_impl(ctx, a, b);
-    gv_ga_free(ctx);
-    return v;
+    return locked_pair(g, a, b, resource_allocation_impl);
 }
 
 /** Dispatch a measure by enum over a pinned context (no nested snapshots). */
-static double measure_pair(const GV_GAContext *ctx, uint64_t a, uint64_t b,
+static double measure_pair(const GV_GraphDB *g, uint64_t a, uint64_t b,
                            GV_GraphSimMeasure measure) {
     switch (measure) {
-        case GV_GSIM_JACCARD:                return jaccard_similarity_impl(ctx, a, b);
-        case GV_GSIM_COSINE:                 return cosine_neighborhood_impl(ctx, a, b);
-        case GV_GSIM_COMMON_NEIGHBORS:       return common_neighbors_impl(ctx, a, b);
-        case GV_GSIM_ADAMIC_ADAR:            return adamic_adar_impl(ctx, a, b);
-        case GV_GSIM_RESOURCE_ALLOCATION:    return resource_allocation_impl(ctx, a, b);
-        case GV_GSIM_PREFERENTIAL_ATTACHMENT:return preferential_attachment_impl(ctx, a, b);
-        default:                             return jaccard_similarity_impl(ctx, a, b);
+        case GV_GSIM_JACCARD:                return jaccard_similarity_impl(g, a, b);
+        case GV_GSIM_COSINE:                 return cosine_neighborhood_impl(g, a, b);
+        case GV_GSIM_COMMON_NEIGHBORS:       return common_neighbors_impl(g, a, b);
+        case GV_GSIM_ADAMIC_ADAR:            return adamic_adar_impl(g, a, b);
+        case GV_GSIM_RESOURCE_ALLOCATION:    return resource_allocation_impl(g, a, b);
+        case GV_GSIM_PREFERENTIAL_ATTACHMENT:return preferential_attachment_impl(g, a, b);
+        default:                             return jaccard_similarity_impl(g, a, b);
     }
 }
 
@@ -344,7 +319,7 @@ static int cmp_scored_desc(const void *pa, const void *pb) {
  * `*out_ids`/`*out_count`. Returns 0 on success (possibly empty), -1 on alloc
  * failure.
  */
-static int build_candidates(const GV_GAContext *ctx, uint64_t node,
+static int build_candidates(const GV_GraphDB *g, uint64_t node,
                             const GV_Nbhd *nself,
                             uint64_t **out_ids, size_t *out_count) {
     *out_ids = NULL;
@@ -353,7 +328,7 @@ static int build_candidates(const GV_GAContext *ctx, uint64_t node,
     /* Upper bound on raw candidate count = sum of neighbor degrees (out+in). */
     size_t cap = 0;
     for (size_t i = 0; i < nself->count; i++) {
-        const GV_GraphNode *nb = gv_ga_node(ctx, nself->ids[i]);
+        const GV_GraphNode *nb = graph_get_node_unlocked(g, nself->ids[i]);
         if (nb) cap += nb->out_count + nb->in_count;
     }
     if (cap == 0) return 0;
@@ -363,7 +338,7 @@ static int build_candidates(const GV_GAContext *ctx, uint64_t node,
 
     size_t n = 0;
     for (size_t i = 0; i < nself->count; i++) {
-        const GV_GraphNode *nb = gv_ga_node(ctx, nself->ids[i]);
+        const GV_GraphNode *nb = graph_get_node_unlocked(g, nself->ids[i]);
         if (!nb) continue;
         for (size_t k = 0; k < nb->out_count; k++) {
             uint64_t cid = nb->out_edges[k].neighbor_id;
@@ -399,35 +374,33 @@ int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure me
     out->count = 0;
     if (!g) return -1;
 
-    /* One pinned snapshot for candidate generation AND scoring. */
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
+    graph_read_lock(g);
 
-    const GV_GraphNode *self = gv_ga_node(ctx, node);
-    if (!self) { gv_ga_free(ctx); return 0; }
+    const GV_GraphNode *self = graph_get_node_unlocked(g, node);
+    if (!self) { graph_read_unlock(g); return 0; }
 
     /* Self neighborhood drives 2-hop candidate generation. */
     GV_Nbhd nself;
-    if (nbhd_build(self, node, &nself) != 0) { gv_ga_free(ctx); return -1; }
+    if (nbhd_build(self, node, &nself) != 0) { graph_read_unlock(g); return -1; }
     if (nself.count == 0) {
         nbhd_free(&nself);
-        gv_ga_free(ctx);
+        graph_read_unlock(g);
         return 0; /* no neighbors -> no candidates */
     }
 
     uint64_t *cands = NULL;
     size_t ncands = 0;
-    int rc = build_candidates(ctx, node, &nself, &cands, &ncands);
+    int rc = build_candidates(g, node, &nself, &cands, &ncands);
     nbhd_free(&nself);
-    if (rc != 0) { gv_ga_free(ctx); return -1; }
-    if (ncands == 0) { gv_ga_free(ctx); return 0; }
+    if (rc != 0) { graph_read_unlock(g); return -1; }
+    if (ncands == 0) { graph_read_unlock(g); return 0; }
 
     GV_ScoredNode *scored = gv_alloc(ncands * sizeof(*scored));
-    if (!scored) { gv_free(cands); gv_ga_free(ctx); return -1; }
+    if (!scored) { gv_free(cands); graph_read_unlock(g); return -1; }
 
     size_t found = 0;
     for (size_t i = 0; i < ncands; i++) {
-        double s = measure_pair(ctx, node, cands[i], measure);
+        double s = measure_pair(g, node, cands[i], measure);
         /* Candidates all share a neighbor with `node`; -1.0 (absent) shouldn't
          * occur here, but guard anyway. */
         if (s < 0.0) continue;
@@ -439,7 +412,7 @@ int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure me
 
     if (found == 0) {
         gv_free(scored);
-        gv_ga_free(ctx);
+        graph_read_unlock(g);
         return 0;
     }
 
@@ -448,7 +421,7 @@ int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure me
     size_t take = (k < found) ? k : found;
     if (take == 0) {
         gv_free(scored);
-        gv_ga_free(ctx);
+        graph_read_unlock(g);
         return 0;
     }
 
@@ -458,7 +431,7 @@ int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure me
         gv_free(ids);
         gv_free(scr);
         gv_free(scored);
-        gv_ga_free(ctx);
+        graph_read_unlock(g);
         return -1;
     }
 
@@ -467,7 +440,7 @@ int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure me
         scr[i] = scored[i].score;
     }
     gv_free(scored);
-    gv_ga_free(ctx);
+    graph_read_unlock(g);
 
     out->node_ids = ids;
     out->scores = scr;

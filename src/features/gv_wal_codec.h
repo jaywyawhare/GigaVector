@@ -16,12 +16,13 @@
 #include <stdio.h>
 #ifndef _WIN32
 #include <unistd.h>
+#include <sys/types.h>
 #else
 #include <io.h>
 #endif
 #include "core/memory.h"
 
-typedef struct {
+typedef struct GV_WalBuf {
     uint8_t *buf;
     size_t   len;
     size_t   cap;
@@ -164,24 +165,55 @@ static inline const uint8_t *gv_wal_get_bytes(const uint8_t *p, const uint8_t *e
     return p + *n;
 }
 
-/* Append one framed record ([op][len][payload] where b->buf starts with the op
- * byte) and fsync it. Returns 0 on success. */
+/** @brief Truncate @p f back to @p off after a failed append so no torn record is left behind. */
+static inline void gv_wal_rollback(FILE *f, long off)
+{
+    clearerr(f);
+    (void)fseek(f, 0, SEEK_END);
+#ifndef _WIN32
+    if (ftruncate(fileno(f), (off_t)off) != 0) {
+        (void)fseek(f, 0, SEEK_END);
+        return;
+    }
+#else
+    (void)_chsize(_fileno(f), off);
+#endif
+    clearerr(f);
+    (void)fseek(f, 0, SEEK_END);
+}
+
+/** @brief Append @p a then @p b to @p f and fsync; on failure roll the file back. Returns 0 on success. */
+static inline int gv_wal_write_durable(FILE *f, const void *a, size_t alen,
+                                       const void *b, size_t blen)
+{
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) return -1;
+    long off = ftell(f);
+    if (off < 0) return -1;
+    int bad = (alen && fwrite(a, 1, alen, f) != alen) ||
+              (blen && fwrite(b, 1, blen, f) != blen) ||
+              fflush(f) != 0;
+#ifndef _WIN32
+    if (!bad) bad = fsync(fileno(f)) != 0;
+#else
+    if (!bad) bad = _commit(_fileno(f)) != 0;
+#endif
+    if (bad) {
+        gv_wal_rollback(f, off);
+        return -1;
+    }
+    return 0;
+}
+
+/** @brief Frame b->buf ([op][payload]) as [op][u32 len][payload], append and fsync. Returns 0 on success. */
 static inline int gv_wal_append_frame(FILE *f, const GV_WalBuf *b)
 {
-    if (!f || b->overflow || b->len == 0) return -1;
+    if (!f || b->overflow || b->len == 0 || b->len - 1 > UINT32_MAX) return -1;
     uint8_t hdr[5];
     hdr[0] = b->buf[0];
     uint32_t plen = (uint32_t)(b->len - 1);
     for (int i = 0; i < 4; i++) hdr[1 + i] = (uint8_t)(plen >> (8 * i));
-    if (fwrite(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) return -1;
-    if (b->len > 1 && fwrite(b->buf + 1, 1, b->len - 1, f) != b->len - 1)
-        return -1;
-#ifndef _WIN32
-    if (fflush(f) != 0 || fsync(fileno(f)) != 0) return -1;
-#else
-    if (fflush(f) != 0 || _commit(_fileno(f)) != 0) return -1;
-#endif
-    return 0;
+    return gv_wal_write_durable(f, hdr, sizeof(hdr), b->buf + 1, b->len - 1);
 }
 
 #endif /* GIGAVECTOR_FEATURES_GV_WAL_CODEC_H */

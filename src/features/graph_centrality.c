@@ -737,7 +737,11 @@ static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
     GV_CSR *In = gv_csr_build_cached(g, ctx, GV_CSR_IN, 0);
     /* OUT adjacency (boolean): row_ptr gives per-node out-degree (edge count). */
     GV_CSR *Out = gv_csr_build_cached(g, ctx, GV_CSR_OUT, 0);
-    if (!In || !Out) return -1;
+    if (!In || !Out) {
+        gv_csr_release_cached(In);
+        gv_csr_release_cached(Out);
+        return -1;
+    }
 
     double *rank    = (double *)gv_alloc(N * sizeof(double));
     double *next    = (double *)gv_alloc(N * sizeof(double));
@@ -746,7 +750,8 @@ static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
     double *divisor = (double *)gv_alloc(N * sizeof(double)); /* per-node contrib divisor */
     if (!rank || !next || !contrib || !tmpvec || !divisor) {
         gv_free(rank); gv_free(next); gv_free(contrib); gv_free(tmpvec); gv_free(divisor);
-        gv_csr_free(In); gv_csr_free(Out);
+        gv_csr_release_cached(In);
+        gv_csr_release_cached(Out);
         return -1;
     }
 
@@ -800,7 +805,8 @@ static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
     for (size_t i = 0; i < N; i++) out->scores[i] = rank[i];
 
     gv_free(rank); gv_free(next); gv_free(contrib); gv_free(tmpvec); gv_free(divisor);
-    /* In/Out are cache-owned: not freed here. */
+    gv_csr_release_cached(In);
+    gv_csr_release_cached(Out);
     return 0;
 }
 

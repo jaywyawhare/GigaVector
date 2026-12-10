@@ -6,7 +6,7 @@
  *   - graph_astar                       (A* with an admissible heuristic)
  *   - graph_detect_cycle                (iterative white/gray/black DFS)
  *   - graph_minimum_spanning_forest     (Kruskal + union-find)
- *   - graph_max_flow                    (Edmonds-Karp)
+ *   - graph_max_flow                    (Edmonds-Karp over sparse residual arcs)
  *
  * All algorithms are read-only w.r.t. the graph, use the shared dense node
  * index context (gv_ga_*), and allocate their results with gv_alloc/gv_calloc
@@ -14,6 +14,7 @@
  */
 #include "features/graph_minheap.h"
 #include "features/graph_algos.h"
+#include "features/graph_csr.h"
 #include "core/memory.h"
 
 #include <math.h>
@@ -476,7 +477,7 @@ int graph_minimum_spanning_forest(const GV_GraphDB *g, GV_GraphEdgeSet *out) {
     return 0;
 }
 
-/* Maximum flow (Edmonds-Karp) over a dense residual matrix. */
+/** @brief Maximum flow (Edmonds-Karp) over a sparse residual arc list built from the weighted OUT CSR. */
 double graph_max_flow(const GV_GraphDB *g, uint64_t source, uint64_t sink) {
     if (!g) return -1.0;
     if (source == sink) return -1.0;
@@ -490,74 +491,77 @@ double graph_max_flow(const GV_GraphDB *g, uint64_t source, uint64_t sink) {
     size_t t = gv_ga_index(ctx, sink);
     if (s == (size_t)-1 || t == (size_t)-1) { gv_ga_free(ctx); return -1.0; }
 
-    /* Dense residual capacity matrix cap[u*N + v]. Directed; parallel edges
-     * between the same (u,v) sum their capacities. Back-edges start at 0 and
-     * accumulate reverse residual capacity as flow is pushed. */
-    double *cap = (double *)gv_calloc(N * N, sizeof(double));
-    if (!cap) { gv_ga_free(ctx); return -1.0; }
+    GV_CSR *out = gv_csr_build(g, ctx, GV_CSR_OUT, 1);
+    if (!out) { gv_ga_free(ctx); return -1.0; }
 
-    for (size_t u = 0; u < N; u++) {
-        const GV_GraphNode *nu = gv_ga_node(ctx, gv_ga_id(ctx, u));
-        if (!nu) continue;
-        for (size_t e = 0; e < nu->out_count; e++) {
-            size_t v = gv_ga_index(ctx, nu->out_edges[e].neighbor_id);
-            if (v == (size_t)-1 || v == u) continue;
-            const GV_GraphEdge *edge = gv_ga_edge(ctx, nu->out_edges[e].edge_id);
-            double c = edge ? (double)edge->weight : 1.0;
-            if (c < 0.0) c = 0.0;
-            cap[u * N + v] += c;         /* sum parallel-edge capacities */
-        }
-    }
-
+    size_t A = 2 * out->nnz;
+    size_t *head   = (size_t *)gv_alloc((A ? A : 1) * sizeof(size_t));
+    double *cap    = (double *)gv_alloc((A ? A : 1) * sizeof(double));
+    size_t *adj    = (size_t *)gv_alloc((A ? A : 1) * sizeof(size_t));
+    size_t *adj_ptr = (size_t *)gv_calloc(N + 1, sizeof(size_t));
     size_t *parent = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t *queue  = (size_t *)gv_alloc(N * sizeof(size_t));
-    uint8_t *seen  = (uint8_t *)gv_alloc(N * sizeof(uint8_t));
-    if (!parent || !queue || !seen) {
-        gv_free(parent); gv_free(queue); gv_free(seen); gv_free(cap);
+    if (!head || !cap || !adj || !adj_ptr || !parent || !queue) {
+        gv_free(head); gv_free(cap); gv_free(adj); gv_free(adj_ptr);
+        gv_free(parent); gv_free(queue);
+        gv_csr_free(out);
         gv_ga_free(ctx);
         return -1.0;
     }
 
+    for (size_t u = 0; u < N; u++) {
+        for (size_t k = out->row_ptr[u]; k < out->row_ptr[u + 1]; k++) {
+            size_t v = out->col_idx[k];
+            double c = out->val[k] > 0.0f ? (double)out->val[k] : 0.0;
+            head[2 * k] = v;     cap[2 * k] = v == u ? 0.0 : c;
+            head[2 * k + 1] = u; cap[2 * k + 1] = 0.0;
+            adj_ptr[u + 1]++;
+            adj_ptr[v + 1]++;
+        }
+    }
+    for (size_t u = 0; u < N; u++) adj_ptr[u + 1] += adj_ptr[u];
+    for (size_t u = 0; u < N; u++) {
+        for (size_t k = out->row_ptr[u]; k < out->row_ptr[u + 1]; k++) {
+            adj[adj_ptr[u]++] = 2 * k;
+            adj[adj_ptr[out->col_idx[k]]++] = 2 * k + 1;
+        }
+    }
+    for (size_t u = N; u > 0; u--) adj_ptr[u] = adj_ptr[u - 1];
+    adj_ptr[0] = 0;
+
     double max_flow = 0.0;
     for (;;) {
-        /* BFS for a shortest augmenting path in the residual graph. */
-        for (size_t i = 0; i < N; i++) { parent[i] = (size_t)-1; seen[i] = 0; }
-        size_t head = 0, tail = 0;
-        queue[tail++] = s;
-        seen[s] = 1;
-        int reached = 0;
-        while (head < tail) {
-            size_t u = queue[head++];
-            if (u == t) { reached = 1; break; }
-            for (size_t v = 0; v < N; v++) {
-                if (!seen[v] && cap[u * N + v] > 0.0) {
-                    seen[v] = 1;
-                    parent[v] = u;
-                    queue[tail++] = v;
-                }
+        for (size_t i = 0; i < N; i++) parent[i] = (size_t)-1;
+        size_t qh = 0, qt = 0;
+        queue[qt++] = s;
+        parent[s] = A;
+        while (qh < qt && parent[t] == (size_t)-1) {
+            size_t u = queue[qh++];
+            for (size_t i = adj_ptr[u]; i < adj_ptr[u + 1]; i++) {
+                size_t a = adj[i], v = head[a];
+                if (parent[v] != (size_t)-1 || !(cap[a] > 0.0)) continue;
+                parent[v] = a;
+                queue[qt++] = v;
             }
         }
-        if (!reached) break;
+        if (parent[t] == (size_t)-1) break;
 
-        /* Bottleneck along the found path. */
         double bottleneck = DBL_MAX;
-        for (size_t v = t; v != s; v = parent[v]) {
-            size_t u = parent[v];
-            double residual = cap[u * N + v];
-            if (residual < bottleneck) bottleneck = residual;
+        for (size_t v = t; v != s; v = head[parent[v] ^ 1]) {
+            if (cap[parent[v]] < bottleneck) bottleneck = cap[parent[v]];
         }
         if (!(bottleneck > 0.0) || bottleneck == DBL_MAX) break;
 
-        /* Augment: subtract on forward, add on reverse residual edges. */
-        for (size_t v = t; v != s; v = parent[v]) {
-            size_t u = parent[v];
-            cap[u * N + v] -= bottleneck;
-            cap[v * N + u] += bottleneck;
+        for (size_t v = t; v != s; v = head[parent[v] ^ 1]) {
+            cap[parent[v]] -= bottleneck;
+            cap[parent[v] ^ 1] += bottleneck;
         }
         max_flow += bottleneck;
     }
 
-    gv_free(parent); gv_free(queue); gv_free(seen); gv_free(cap);
+    gv_free(head); gv_free(cap); gv_free(adj); gv_free(adj_ptr);
+    gv_free(parent); gv_free(queue);
+    gv_csr_free(out);
     gv_ga_free(ctx);
     return max_flow;
 }

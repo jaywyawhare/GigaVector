@@ -14,12 +14,15 @@
 #include <math.h>
 #include <float.h>
 #include "core/utils.h"
+#include "core/numfmt.h"
 
 #include "features/json.h"
+#include "features/query_rows.h"
 
 #define MAX_NESTING_DEPTH 128
 #define INITIAL_ARRAY_CAPACITY 8
 #define INITIAL_OBJECT_CAPACITY 8
+#define JSON_LINEAR_KEY_SCAN 16
 #define STRING_BUFFER_INITIAL 256
 
 typedef struct {
@@ -32,7 +35,7 @@ typedef struct {
 static GV_JsonValue *parse_value(ParserState *state);
 static void skip_whitespace(ParserState *state);
 
-const char *json_error_string(GV_JsonError error) {
+const char *gv_json_error_string(GV_JsonError error) {
     switch (error) {
         case GV_JSON_OK:
             return "Success";
@@ -63,7 +66,7 @@ const char *json_error_string(GV_JsonError error) {
     }
 }
 
-GV_JsonValue *json_null(void) {
+GV_JsonValue *gv_json_null(void) {
     GV_JsonValue *val = (GV_JsonValue *)gv_calloc(1, sizeof(GV_JsonValue));
     if (val) {
         val->type = GV_JSON_NULL;
@@ -71,7 +74,7 @@ GV_JsonValue *json_null(void) {
     return val;
 }
 
-GV_JsonValue *json_bool(bool value) {
+GV_JsonValue *gv_json_bool(bool value) {
     GV_JsonValue *val = (GV_JsonValue *)gv_calloc(1, sizeof(GV_JsonValue));
     if (val) {
         val->type = GV_JSON_BOOL;
@@ -80,7 +83,7 @@ GV_JsonValue *json_bool(bool value) {
     return val;
 }
 
-GV_JsonValue *json_number(double value) {
+GV_JsonValue *gv_json_number(double value) {
     GV_JsonValue *val = (GV_JsonValue *)gv_calloc(1, sizeof(GV_JsonValue));
     if (val) {
         val->type = GV_JSON_NUMBER;
@@ -89,7 +92,7 @@ GV_JsonValue *json_number(double value) {
     return val;
 }
 
-GV_JsonValue *json_string(const char *value) {
+GV_JsonValue *gv_json_string(const char *value) {
     if (value == NULL) {
         return NULL;
     }
@@ -105,7 +108,7 @@ GV_JsonValue *json_string(const char *value) {
     return val;
 }
 
-GV_JsonValue *json_array(void) {
+GV_JsonValue *gv_json_array(void) {
     GV_JsonValue *val = (GV_JsonValue *)gv_calloc(1, sizeof(GV_JsonValue));
     if (val) {
         val->type = GV_JSON_ARRAY;
@@ -116,7 +119,7 @@ GV_JsonValue *json_array(void) {
     return val;
 }
 
-GV_JsonValue *json_object(void) {
+GV_JsonValue *gv_json_object(void) {
     GV_JsonValue *val = (GV_JsonValue *)gv_calloc(1, sizeof(GV_JsonValue));
     if (val) {
         val->type = GV_JSON_OBJECT;
@@ -127,7 +130,7 @@ GV_JsonValue *json_object(void) {
     return val;
 }
 
-void json_free(GV_JsonValue *value) {
+void gv_json_free(GV_JsonValue *value) {
     if (value == NULL) {
         return;
     }
@@ -138,14 +141,14 @@ void json_free(GV_JsonValue *value) {
             break;
         case GV_JSON_ARRAY:
             for (size_t i = 0; i < value->data.array.count; i++) {
-                json_free(value->data.array.items[i]);
+                gv_json_free(value->data.array.items[i]);
             }
             gv_free(value->data.array.items);
             break;
         case GV_JSON_OBJECT:
             for (size_t i = 0; i < value->data.object.count; i++) {
                 gv_free(value->data.object.entries[i].key);
-                json_free(value->data.object.entries[i].value);
+                gv_json_free(value->data.object.entries[i].value);
             }
             gv_free(value->data.object.entries);
             break;
@@ -156,7 +159,7 @@ void json_free(GV_JsonValue *value) {
     gv_free(value);
 }
 
-GV_JsonValue *json_copy(const GV_JsonValue *value) {
+GV_JsonValue *gv_json_copy(const GV_JsonValue *value) {
     if (value == NULL) {
         return NULL;
     }
@@ -165,39 +168,39 @@ GV_JsonValue *json_copy(const GV_JsonValue *value) {
 
     switch (value->type) {
         case GV_JSON_NULL:
-            copy = json_null();
+            copy = gv_json_null();
             break;
         case GV_JSON_BOOL:
-            copy = json_bool(value->data.boolean);
+            copy = gv_json_bool(value->data.boolean);
             break;
         case GV_JSON_NUMBER:
-            copy = json_number(value->data.number);
+            copy = gv_json_number(value->data.number);
             break;
         case GV_JSON_STRING:
-            copy = json_string(value->data.string);
+            copy = gv_json_string(value->data.string);
             break;
         case GV_JSON_ARRAY:
-            copy = json_array();
+            copy = gv_json_array();
             if (copy) {
                 for (size_t i = 0; i < value->data.array.count; i++) {
-                    GV_JsonValue *item_copy = json_copy(value->data.array.items[i]);
-                    if (item_copy == NULL || json_array_push(copy, item_copy) != GV_JSON_OK) {
-                        json_free(item_copy);
-                        json_free(copy);
+                    GV_JsonValue *item_copy = gv_json_copy(value->data.array.items[i]);
+                    if (item_copy == NULL || gv_json_array_push(copy, item_copy) != GV_JSON_OK) {
+                        gv_json_free(item_copy);
+                        gv_json_free(copy);
                         return NULL;
                     }
                 }
             }
             break;
         case GV_JSON_OBJECT:
-            copy = json_object();
+            copy = gv_json_object();
             if (copy) {
                 for (size_t i = 0; i < value->data.object.count; i++) {
-                    GV_JsonValue *val_copy = json_copy(value->data.object.entries[i].value);
+                    GV_JsonValue *val_copy = gv_json_copy(value->data.object.entries[i].value);
                     if (val_copy == NULL ||
-                        json_object_set(copy, value->data.object.entries[i].key, val_copy) != GV_JSON_OK) {
-                        json_free(val_copy);
-                        json_free(copy);
+                        gv_json_object_set(copy, value->data.object.entries[i].key, val_copy) != GV_JSON_OK) {
+                        gv_json_free(val_copy);
+                        gv_json_free(copy);
                         return NULL;
                     }
                 }
@@ -208,31 +211,31 @@ GV_JsonValue *json_copy(const GV_JsonValue *value) {
     return copy;
 }
 
-bool json_is_null(const GV_JsonValue *value) {
+bool gv_json_is_null(const GV_JsonValue *value) {
     return value != NULL && value->type == GV_JSON_NULL;
 }
 
-bool json_is_bool(const GV_JsonValue *value) {
+bool gv_json_is_bool(const GV_JsonValue *value) {
     return value != NULL && value->type == GV_JSON_BOOL;
 }
 
-bool json_is_number(const GV_JsonValue *value) {
+bool gv_json_is_number(const GV_JsonValue *value) {
     return value != NULL && value->type == GV_JSON_NUMBER;
 }
 
-bool json_is_string(const GV_JsonValue *value) {
+bool gv_json_is_string(const GV_JsonValue *value) {
     return value != NULL && value->type == GV_JSON_STRING;
 }
 
-bool json_is_array(const GV_JsonValue *value) {
+bool gv_json_is_array(const GV_JsonValue *value) {
     return value != NULL && value->type == GV_JSON_ARRAY;
 }
 
-bool json_is_object(const GV_JsonValue *value) {
+bool gv_json_is_object(const GV_JsonValue *value) {
     return value != NULL && value->type == GV_JSON_OBJECT;
 }
 
-GV_JsonError json_get_bool(const GV_JsonValue *value, bool *out) {
+GV_JsonError gv_json_get_bool(const GV_JsonValue *value, bool *out) {
     if (value == NULL || out == NULL) {
         return GV_JSON_ERROR_NULL_INPUT;
     }
@@ -243,7 +246,7 @@ GV_JsonError json_get_bool(const GV_JsonValue *value, bool *out) {
     return GV_JSON_OK;
 }
 
-GV_JsonError json_get_number(const GV_JsonValue *value, double *out) {
+GV_JsonError gv_json_get_number(const GV_JsonValue *value, double *out) {
     if (value == NULL || out == NULL) {
         return GV_JSON_ERROR_NULL_INPUT;
     }
@@ -254,14 +257,14 @@ GV_JsonError json_get_number(const GV_JsonValue *value, double *out) {
     return GV_JSON_OK;
 }
 
-const char *json_get_string(const GV_JsonValue *value) {
+const char *gv_json_get_string(const GV_JsonValue *value) {
     if (value == NULL || value->type != GV_JSON_STRING) {
         return NULL;
     }
     return value->data.string;
 }
 
-GV_JsonError json_array_push(GV_JsonValue *array, GV_JsonValue *value) {
+GV_JsonError gv_json_array_push(GV_JsonValue *array, GV_JsonValue *value) {
     if (array == NULL || value == NULL) {
         return GV_JSON_ERROR_NULL_INPUT;
     }
@@ -288,7 +291,7 @@ GV_JsonError json_array_push(GV_JsonValue *array, GV_JsonValue *value) {
     return GV_JSON_OK;
 }
 
-GV_JsonValue *json_array_get(const GV_JsonValue *array, size_t index) {
+GV_JsonValue *gv_json_array_get(const GV_JsonValue *array, size_t index) {
     if (array == NULL || array->type != GV_JSON_ARRAY) {
         return NULL;
     }
@@ -298,14 +301,34 @@ GV_JsonValue *json_array_get(const GV_JsonValue *array, size_t index) {
     return array->data.array.items[index];
 }
 
-size_t json_array_length(const GV_JsonValue *array) {
+size_t gv_json_array_length(const GV_JsonValue *array) {
     if (array == NULL || array->type != GV_JSON_ARRAY) {
         return 0;
     }
     return array->data.array.count;
 }
 
-GV_JsonError json_object_set(GV_JsonValue *object, const char *key, GV_JsonValue *value) {
+/** @brief Ensure room for one more object entry. */
+static GV_JsonError json_object_reserve(GV_JsonValue *object) {
+    if (object->data.object.count < object->data.object.capacity) {
+        return GV_JSON_OK;
+    }
+    size_t new_capacity = object->data.object.capacity == 0
+        ? INITIAL_OBJECT_CAPACITY
+        : object->data.object.capacity * 2;
+    GV_JsonEntry *new_entries = (GV_JsonEntry *)gv_realloc(
+        object->data.object.entries,
+        new_capacity * sizeof(GV_JsonEntry)
+    );
+    if (new_entries == NULL) {
+        return GV_JSON_ERROR_MEMORY;
+    }
+    object->data.object.entries = new_entries;
+    object->data.object.capacity = new_capacity;
+    return GV_JSON_OK;
+}
+
+GV_JsonError gv_json_object_set(GV_JsonValue *object, const char *key, GV_JsonValue *value) {
     if (object == NULL || key == NULL || value == NULL) {
         return GV_JSON_ERROR_NULL_INPUT;
     }
@@ -315,25 +338,14 @@ GV_JsonError json_object_set(GV_JsonValue *object, const char *key, GV_JsonValue
 
     for (size_t i = 0; i < object->data.object.count; i++) {
         if (strcmp(object->data.object.entries[i].key, key) == 0) {
-            json_free(object->data.object.entries[i].value);
+            gv_json_free(object->data.object.entries[i].value);
             object->data.object.entries[i].value = value;
             return GV_JSON_OK;
         }
     }
 
-    if (object->data.object.count >= object->data.object.capacity) {
-        size_t new_capacity = object->data.object.capacity == 0
-            ? INITIAL_OBJECT_CAPACITY
-            : object->data.object.capacity * 2;
-        GV_JsonEntry *new_entries = (GV_JsonEntry *)gv_realloc(
-            object->data.object.entries,
-            new_capacity * sizeof(GV_JsonEntry)
-        );
-        if (new_entries == NULL) {
-            return GV_JSON_ERROR_MEMORY;
-        }
-        object->data.object.entries = new_entries;
-        object->data.object.capacity = new_capacity;
+    if (json_object_reserve(object) != GV_JSON_OK) {
+        return GV_JSON_ERROR_MEMORY;
     }
 
     char *key_copy = gv_dup_cstr(key);
@@ -348,7 +360,7 @@ GV_JsonError json_object_set(GV_JsonValue *object, const char *key, GV_JsonValue
     return GV_JSON_OK;
 }
 
-GV_JsonValue *json_object_get(const GV_JsonValue *object, const char *key) {
+GV_JsonValue *gv_json_object_get(const GV_JsonValue *object, const char *key) {
     if (object == NULL || object->type != GV_JSON_OBJECT || key == NULL) {
         return NULL;
     }
@@ -362,18 +374,18 @@ GV_JsonValue *json_object_get(const GV_JsonValue *object, const char *key) {
     return NULL;
 }
 
-bool json_object_has(const GV_JsonValue *object, const char *key) {
-    return json_object_get(object, key) != NULL;
+bool gv_json_object_has(const GV_JsonValue *object, const char *key) {
+    return gv_json_object_get(object, key) != NULL;
 }
 
-size_t json_object_length(const GV_JsonValue *object) {
+size_t gv_json_object_length(const GV_JsonValue *object) {
     if (object == NULL || object->type != GV_JSON_OBJECT) {
         return 0;
     }
     return object->data.object.count;
 }
 
-const char *json_object_key_at(const GV_JsonValue *object, size_t index) {
+const char *gv_json_object_key_at(const GV_JsonValue *object, size_t index) {
     if (object == NULL || object->type != GV_JSON_OBJECT ||
         index >= object->data.object.count) {
         return NULL;
@@ -381,7 +393,7 @@ const char *json_object_key_at(const GV_JsonValue *object, size_t index) {
     return object->data.object.entries[index].key;
 }
 
-GV_JsonValue *json_object_value_at(const GV_JsonValue *object, size_t index) {
+GV_JsonValue *gv_json_object_value_at(const GV_JsonValue *object, size_t index) {
     if (object == NULL || object->type != GV_JSON_OBJECT ||
         index >= object->data.object.count) {
         return NULL;
@@ -389,7 +401,7 @@ GV_JsonValue *json_object_value_at(const GV_JsonValue *object, size_t index) {
     return object->data.object.entries[index].value;
 }
 
-GV_JsonValue *json_get_path(const GV_JsonValue *root, const char *path) {
+GV_JsonValue *gv_json_get_path(const GV_JsonValue *root, const char *path) {
     if (root == NULL || path == NULL) {
         return NULL;
     }
@@ -400,31 +412,37 @@ GV_JsonValue *json_get_path(const GV_JsonValue *root, const char *path) {
         return NULL;
     }
 
-    char *token = strtok(path_copy, ".");
+    char *token = path_copy;
     while (token != NULL && current != NULL) {
+        char *dot = strchr(token, '.');
+        if (dot != NULL) *dot = '\0';
+        if (*token == '\0') {
+            token = dot ? dot + 1 : NULL;
+            continue;
+        }
         if (current->type == GV_JSON_OBJECT) {
-            current = json_object_get(current, token);
+            current = gv_json_object_get(current, token);
         } else if (current->type == GV_JSON_ARRAY) {
             char *endptr;
             long index = strtol(token, &endptr, 10);
             if (*endptr != '\0' || index < 0) {
                 current = NULL;
             } else {
-                current = json_array_get(current, (size_t)index);
+                current = gv_json_array_get(current, (size_t)index);
             }
         } else {
             current = NULL;
         }
-        token = strtok(NULL, ".");
+        token = dot ? dot + 1 : NULL;
     }
 
     gv_free(path_copy);
     return (GV_JsonValue *)current;
 }
 
-const char *json_get_string_path(const GV_JsonValue *root, const char *path) {
-    GV_JsonValue *value = json_get_path(root, path);
-    return json_get_string(value);
+const char *gv_json_get_string_path(const GV_JsonValue *root, const char *path) {
+    GV_JsonValue *value = gv_json_get_path(root, path);
+    return gv_json_get_string(value);
 }
 
 static void skip_whitespace(ParserState *state) {
@@ -631,7 +649,7 @@ static GV_JsonValue *parse_number(ParserState *state) {
     }
 
     char *endptr;
-    double num = strtod(start, &endptr);
+    double num = gv_strtod_c(start, &endptr);
     if (endptr != state->pos) {
         state->error = GV_JSON_ERROR_INVALID_NUMBER;
         return NULL;
@@ -662,7 +680,7 @@ static GV_JsonValue *parse_array(ParserState *state) {
         return NULL;
     }
 
-    GV_JsonValue *array = json_array();
+    GV_JsonValue *array = gv_json_array();
     if (array == NULL) {
         state->error = GV_JSON_ERROR_MEMORY;
         state->depth--;
@@ -682,14 +700,14 @@ static GV_JsonValue *parse_array(ParserState *state) {
 
         GV_JsonValue *element = parse_value(state);
         if (element == NULL) {
-            json_free(array);
+            gv_json_free(array);
             state->depth--;
             return NULL;
         }
 
-        if (json_array_push(array, element) != GV_JSON_OK) {
-            json_free(element);
-            json_free(array);
+        if (gv_json_array_push(array, element) != GV_JSON_OK) {
+            gv_json_free(element);
+            gv_json_free(array);
             state->error = GV_JSON_ERROR_MEMORY;
             state->depth--;
             return NULL;
@@ -704,10 +722,106 @@ static GV_JsonValue *parse_array(ParserState *state) {
         }
 
         if (*state->pos != ',') {
-            json_free(array);
+            gv_json_free(array);
             state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
             state->depth--;
             return NULL;
+        }
+        state->pos++;
+    }
+}
+
+/** @brief Equality of two object entries' keys. */
+static int json_entry_key_eq(void *ctx, size_t a, size_t b) {
+    const GV_JsonEntry *e = (const GV_JsonEntry *)ctx;
+    return strcmp(e[a].key, e[b].key) == 0;
+}
+
+/** @brief Add a parsed member (last duplicate wins), taking ownership of @p key and @p value on success; hashes keys once the object outgrows a short linear scan. */
+static GV_JsonError json_parse_member_set(GV_JsonValue *object, GV_InternSet *keys,
+                                          char *key, GV_JsonValue *value) {
+    if (json_object_reserve(object) != GV_JSON_OK) {
+        return GV_JSON_ERROR_MEMORY;
+    }
+    GV_JsonEntry *e = object->data.object.entries;
+    size_t n = object->data.object.count, dup = n;
+    e[n].key = key;
+    e[n].value = value;
+    if (n < JSON_LINEAR_KEY_SCAN) {
+        for (size_t i = 0; i < n; i++) {
+            if (strcmp(e[i].key, key) == 0) { dup = i; break; }
+        }
+    } else {
+        for (size_t i = keys->n; i < n; i++) {
+            if (gv_intern(keys, gv_hash_str_fold(14695981039346656037ULL, e[i].key), i, json_entry_key_eq, e) == SIZE_MAX) {
+                return GV_JSON_ERROR_MEMORY;
+            }
+        }
+        dup = gv_intern(keys, gv_hash_str_fold(14695981039346656037ULL, key), n, json_entry_key_eq, e);
+        if (dup == SIZE_MAX) {
+            return GV_JSON_ERROR_MEMORY;
+        }
+    }
+    if (dup != n) {
+        gv_json_free(e[dup].value);
+        e[dup].value = value;
+        gv_free(key);
+        return GV_JSON_OK;
+    }
+    object->data.object.count++;
+    return GV_JSON_OK;
+}
+
+/** @brief Parse "key": value members up to and including the closing brace; returns 0, or -1 with state->error set. */
+static int parse_object_members(ParserState *state, GV_JsonValue *object, GV_InternSet *keys) {
+    while (1) {
+        skip_whitespace(state);
+
+        if (*state->pos != '"') {
+            state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
+            return -1;
+        }
+
+        char *key = parse_string_content(state);
+        if (key == NULL) {
+            return -1;
+        }
+
+        skip_whitespace(state);
+
+        if (*state->pos != ':') {
+            gv_free(key);
+            state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
+            return -1;
+        }
+        state->pos++;
+
+        skip_whitespace(state);
+
+        GV_JsonValue *value = parse_value(state);
+        if (value == NULL) {
+            gv_free(key);
+            return -1;
+        }
+
+        GV_JsonError err = json_parse_member_set(object, keys, key, value);
+        if (err != GV_JSON_OK) {
+            gv_free(key);
+            gv_json_free(value);
+            state->error = err;
+            return -1;
+        }
+
+        skip_whitespace(state);
+
+        if (*state->pos == '}') {
+            state->pos++;
+            return 0;
+        }
+
+        if (*state->pos != ',') {
+            state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
+            return -1;
         }
         state->pos++;
     }
@@ -727,7 +841,7 @@ static GV_JsonValue *parse_object(ParserState *state) {
         return NULL;
     }
 
-    GV_JsonValue *object = json_object();
+    GV_JsonValue *object = gv_json_object();
     if (object == NULL) {
         state->error = GV_JSON_ERROR_MEMORY;
         state->depth--;
@@ -742,70 +856,16 @@ static GV_JsonValue *parse_object(ParserState *state) {
         return object;
     }
 
-    while (1) {
-        skip_whitespace(state);
-
-        if (*state->pos != '"') {
-            json_free(object);
-            state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
-            state->depth--;
-            return NULL;
-        }
-
-        char *key = parse_string_content(state);
-        if (key == NULL) {
-            json_free(object);
-            state->depth--;
-            return NULL;
-        }
-
-        skip_whitespace(state);
-
-        if (*state->pos != ':') {
-            gv_free(key);
-            json_free(object);
-            state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
-            state->depth--;
-            return NULL;
-        }
-        state->pos++;
-
-        skip_whitespace(state);
-
-        GV_JsonValue *value = parse_value(state);
-        if (value == NULL) {
-            gv_free(key);
-            json_free(object);
-            state->depth--;
-            return NULL;
-        }
-
-        GV_JsonError err = json_object_set(object, key, value);
-        gv_free(key);
-        if (err != GV_JSON_OK) {
-            json_free(value);
-            json_free(object);
-            state->error = err;
-            state->depth--;
-            return NULL;
-        }
-
-        skip_whitespace(state);
-
-        if (*state->pos == '}') {
-            state->pos++;
-            state->depth--;
-            return object;
-        }
-
-        if (*state->pos != ',') {
-            json_free(object);
-            state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
-            state->depth--;
-            return NULL;
-        }
-        state->pos++;
+    GV_InternSet keys;
+    memset(&keys, 0, sizeof(keys));
+    int rc = parse_object_members(state, object, &keys);
+    gv_intern_free(&keys);
+    state->depth--;
+    if (rc != 0) {
+        gv_json_free(object);
+        return NULL;
     }
+    return object;
 }
 
 static GV_JsonValue *parse_value(ParserState *state) {
@@ -829,7 +889,7 @@ static GV_JsonValue *parse_value(ParserState *state) {
         case 't':
             if (strncmp(state->pos, "true", 4) == 0) {
                 state->pos += 4;
-                return json_bool(true);
+                return gv_json_bool(true);
             }
             state->error = GV_JSON_ERROR_INVALID_VALUE;
             return NULL;
@@ -837,7 +897,7 @@ static GV_JsonValue *parse_value(ParserState *state) {
         case 'f':
             if (strncmp(state->pos, "false", 5) == 0) {
                 state->pos += 5;
-                return json_bool(false);
+                return gv_json_bool(false);
             }
             state->error = GV_JSON_ERROR_INVALID_VALUE;
             return NULL;
@@ -845,7 +905,7 @@ static GV_JsonValue *parse_value(ParserState *state) {
         case 'n':
             if (strncmp(state->pos, "null", 4) == 0) {
                 state->pos += 4;
-                return json_null();
+                return gv_json_null();
             }
             state->error = GV_JSON_ERROR_INVALID_VALUE;
             return NULL;
@@ -861,7 +921,7 @@ static GV_JsonValue *parse_value(ParserState *state) {
     }
 }
 
-GV_JsonValue *json_parse(const char *json_str, GV_JsonError *error) {
+GV_JsonValue *gv_json_parse(const char *json_str, GV_JsonError *error) {
     if (json_str == NULL) {
         if (error) *error = GV_JSON_ERROR_NULL_INPUT;
         return NULL;
@@ -880,7 +940,7 @@ GV_JsonValue *json_parse(const char *json_str, GV_JsonError *error) {
         skip_whitespace(&state);
         if (*state.pos != '\0') {
             // Extra content after valid JSON
-            json_free(result);
+            gv_json_free(result);
             result = NULL;
             state.error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
         }
@@ -1107,9 +1167,9 @@ static int stringify_value(StringifyState *state, const GV_JsonValue *value) {
 
             // Check if it's an integer
             if (num == floor(num) && fabs(num) < 9007199254740992.0) {
-                snprintf(num_buf, sizeof(num_buf), "%.0f", num);
+                gv_snprintf_c(num_buf, sizeof(num_buf), "%.0f", num);
             } else {
-                snprintf(num_buf, sizeof(num_buf), "%.17g", num);
+                gv_snprintf_c(num_buf, sizeof(num_buf), "%.17g", num);
             }
             return stringify_append(state, num_buf);
         }
@@ -1128,7 +1188,7 @@ static int stringify_value(StringifyState *state, const GV_JsonValue *value) {
     }
 }
 
-char *json_stringify(const GV_JsonValue *value, bool pretty) {
+char *gv_json_stringify(const GV_JsonValue *value, bool pretty) {
     StringifyState state = {
         .buffer = (char *)gv_alloc(256),
         .length = 0,

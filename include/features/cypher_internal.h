@@ -9,7 +9,6 @@
 #define GV_FEATURES_CYPHER_INTERNAL_H
 
 #include <stddef.h>
-#include <time.h>
 
 #define CY_MAXPROP  16
 #define CY_MAXNODE  8
@@ -81,26 +80,24 @@ typedef struct { char *var; char *prop; Opd *valexpr; } SetItem;
 
 
 /* --- Cross-file prototypes (split from cypher.c) --- */
-/* Portable UTC helper (cypher_frontend.c) */
-void gv_gmtime_utc(const time_t *t, struct tm *out);
 /* Lexer (cypher_frontend.c) */
-int push(Lex *lx, Tk t, const char *s, size_t n);
-void lex_free(Lex *lx);
-int tokenize(Lex *lx, const char *q);
-Tok *pk(Lex *lx);
-Tok *adv(Lex *lx);
-int kw(const Tok *t, const char *k);
-int eat(Lex *lx, Tk t, const char *w);
+int cy_push(Lex *lx, Tk t, const char *s, size_t n);
+void cy_lex_free(Lex *lx);
+int cy_tokenize(Lex *lx, const char *q);
+Tok *cy_pk(Lex *lx);
+Tok *cy_adv(Lex *lx);
+int cy_kw(const Tok *t, const char *k);
+int cy_eat(Lex *lx, Tk t, const char *w);
 /* Parser (cypher_frontend.c) */
-void opd_clear(Opd *o);
-void setitem_free(SetItem *s);
-void expr_free(Expr *e);
-int parse_pattern(Lex *lx, Pattern *p);
-void pattern_clear(Pattern *p);
-Opd *parse_add(Lex *lx);
-int parse_operand(Lex *lx, Opd *o);
-Expr *parse_or(Lex *lx);
-int agg_has_pct(Agg a);
+void cy_opd_clear(Opd *o);
+void cy_setitem_free(SetItem *s);
+void cy_expr_free(Expr *e);
+int cy_parse_pattern(Lex *lx, Pattern *p);
+void cy_pattern_clear(Pattern *p);
+Opd *cy_parse_add(Lex *lx);
+int cy_parse_operand(Lex *lx, Opd *o);
+Expr *cy_parse_or(Lex *lx);
+int cy_agg_has_pct(Agg a);
 /* Engine parameter lookup (cypher.c) */
 const char *cy_param_lookup(const char *name);
 

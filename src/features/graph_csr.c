@@ -6,6 +6,7 @@
  */
 #include "features/graph_csr.h"
 #include "features/graph_algos.h"
+#include "features/graph_db_internal.h"
 #include "core/memory.h"
 #include "core/compat.h"
 
@@ -410,52 +411,99 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
 
 /* ── Memoized builds ───────────────────────────────────────────────────────
  * Analytics repeatedly rebuild the same CSR while the graph is unchanged;
- * key the cache by the graph's mutation version and drop it on change.
- * Single global entry per orientation/weighted combo - enough for pipelines
- * that run several algorithms back-to-back over one snapshot. */
+ * key the cache by the graph's process-unique id (gdb_graph_uid, never reused)
+ * plus its mutation version, and drop stale entries on change. graph_destroy
+ * forgets a graph's entries; other graphs' entries are only evicted when no
+ * slot is free. */
 #define GV_CSR_CACHE_SLOTS 6
 
 typedef struct {
-    const GV_GraphDB *g;
+    uint64_t   gid;
     uint64_t   version;
     GV_CSRDir  dir;
     int        weighted;
     GV_CSR    *m;
+    int        pins;
+    int        dead;
 } CsrCacheSlot;
 
 static CsrCacheSlot g_csr_cache[GV_CSR_CACHE_SLOTS];
 static pthread_mutex_t g_csr_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/** Drop slot @p s now, or once its last pin is released; caller holds g_csr_cache_mu. */
+static void csr_slot_retire(CsrCacheSlot *s) {
+    if (s->pins > 0) {
+        s->dead = 1;
+        s->gid = 0;
+        return;
+    }
+    gv_csr_free(s->m);
+    memset(s, 0, sizeof(CsrCacheSlot));
+}
+
 void gv_csr_cache_clear(void) {
     pthread_mutex_lock(&g_csr_cache_mu);
     for (int i = 0; i < GV_CSR_CACHE_SLOTS; i++) {
-        gv_csr_free(g_csr_cache[i].m);
-        memset(&g_csr_cache[i], 0, sizeof(CsrCacheSlot));
+        if (g_csr_cache[i].m) csr_slot_retire(&g_csr_cache[i]);
     }
     pthread_mutex_unlock(&g_csr_cache_mu);
 }
 
-/* Install a caller-owned, current-version matrix into the cache (evicting as
- * needed) and return it to the caller under the do-not-free contract. */
-static GV_CSR *csr_cache_install(const GV_GraphDB *g, uint64_t ver,
+void gv_csr_cache_forget(uint64_t uid) {
+    if (uid == 0) return;
+    pthread_mutex_lock(&g_csr_cache_mu);
+    for (int i = 0; i < GV_CSR_CACHE_SLOTS; i++) {
+        CsrCacheSlot *s = &g_csr_cache[i];
+        if (s->m && !s->dead && s->gid == uid) csr_slot_retire(s);
+    }
+    pthread_mutex_unlock(&g_csr_cache_mu);
+}
+
+void gv_csr_release_cached(GV_CSR *m) {
+    if (!m) return;
+    pthread_mutex_lock(&g_csr_cache_mu);
+    for (int i = 0; i < GV_CSR_CACHE_SLOTS; i++) {
+        CsrCacheSlot *s = &g_csr_cache[i];
+        if (s->m != m) continue;
+        if (s->pins > 0) s->pins--;
+        if (s->dead && s->pins == 0) {
+            gv_csr_free(s->m);
+            memset(s, 0, sizeof(CsrCacheSlot));
+        }
+        pthread_mutex_unlock(&g_csr_cache_mu);
+        return;
+    }
+    pthread_mutex_unlock(&g_csr_cache_mu);
+    gv_csr_free(m);
+}
+
+/** Cache a freshly built current-version matrix, pinned for the caller. */
+static GV_CSR *csr_cache_install(uint64_t gid, uint64_t ver,
                                  GV_CSRDir dir, int weighted, GV_CSR *m) {
     pthread_mutex_lock(&g_csr_cache_mu);
     CsrCacheSlot *slot = NULL;
     for (int i = 0; i < GV_CSR_CACHE_SLOTS; i++) {
         CsrCacheSlot *s = &g_csr_cache[i];
-        if (s->m && (s->g != g || s->version != ver)) {
-            gv_csr_free(s->m);
-            memset(s, 0, sizeof(CsrCacheSlot));
-        }
+        if (s->m && !s->dead && s->gid == gid && s->version != ver)
+            csr_slot_retire(s);
         if (!s->m && !slot) slot = s;
     }
-    if (!slot) slot = &g_csr_cache[0];   /* all current: evict one */
-    gv_csr_free(slot->m);
-    slot->g = g;
-    slot->version = ver;
-    slot->dir = dir;
-    slot->weighted = weighted ? 1 : 0;
-    slot->m = m;
+    for (int i = 0; !slot && i < GV_CSR_CACHE_SLOTS; i++) {
+        CsrCacheSlot *s = &g_csr_cache[i];
+        if (!s->dead && s->pins == 0) {
+            csr_slot_retire(s);
+            slot = s;
+        }
+    }
+    if (slot) {
+        slot->gid = gid;
+        slot->version = ver;
+        slot->dir = dir;
+        slot->weighted = weighted ? 1 : 0;
+        slot->m = m;
+        slot->pins = 1;
+        slot->dead = 0;
+    }
     pthread_mutex_unlock(&g_csr_cache_mu);
     return m;
 }
@@ -464,7 +512,9 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
                             GV_CSRDir dir, int weighted) {
 
     if (!g || !ctx) return NULL;
+    uint64_t gid = gdb_graph_uid(g);
     uint64_t ver = graph_version(g);
+    size_t n_ctx = gv_ga_count(ctx);
 
     GV_CSR *base = NULL;      /* freshest stale matrix of this combo */
     uint64_t base_ver = 0;
@@ -472,35 +522,35 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
     pthread_mutex_lock(&g_csr_cache_mu);
     for (int i = 0; i < GV_CSR_CACHE_SLOTS; i++) {
         CsrCacheSlot *s = &g_csr_cache[i];
-        int match_combo = s->m && s->g == g && s->dir == dir &&
-                          s->weighted == (weighted ? 1 : 0);
-        if (s->m && s->g == g && s->version == ver) {
+        if (s->dead) continue;
+        if (!s->m || s->gid != gid) continue;
+        int match_combo = s->dir == dir && s->weighted == (weighted ? 1 : 0);
+        if (s->version == ver) {
             /* current-version entry: serve any matching combo, and NEVER
              * expire other combos of this snapshot - callers may still hold
              * those pointers (e.g. PageRank keeps IN while building OUT). */
-            if (match_combo) {
+            if (match_combo && s->m->n == n_ctx) {
+                s->pins++;
+                GV_CSR *hit = s->m;
                 pthread_mutex_unlock(&g_csr_cache_mu);
-                return s->m;
+                return hit;
             }
             continue;
         }
-        if (!s->m) continue;
-        if (match_combo && s->version > base_ver) {
-            /* take ownership out of the cache so no one else frees it */
+        if (match_combo && s->pins == 0 && s->version > base_ver) {
             gv_csr_free(base);
             base = s->m;
             base_ver = s->version;
             memset(s, 0, sizeof(CsrCacheSlot));
         } else {
-            gv_csr_free(s->m);
-            memset(s, 0, sizeof(CsrCacheSlot));
+            csr_slot_retire(s);
         }
     }
     pthread_mutex_unlock(&g_csr_cache_mu);
 
     /* Incremental fast path: small edge-only delta -> patch touched rows.
      * Falls back to a full rebuild whenever coverage or endpoints are off. */
-    if (base && base->n == gv_ga_count(ctx)) {
+    if (base && base->n == n_ctx) {
         size_t nd = 0;
         if (graph_edge_deltas_since(g, base_ver, NULL, 0, &nd) == 0 &&
             nd > 0 && nd <= GV_CSR_PATCH_MAX_DELTAS) {
@@ -529,7 +579,7 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
                     gv_free(touched);
                     gv_free(dl);
                     /* patched matrix is current: install and serve it */
-                    return csr_cache_install(g, ver, dir, weighted, base);
+                    return csr_cache_install(gid, ver, dir, weighted, base);
                 }
                 gv_free(touched);
             }
@@ -545,5 +595,5 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
     if (!m) return NULL;
 
     if (graph_version(g) != ver) return m;  /* raced: caller-owned fallback */
-    return csr_cache_install(g, ver, dir, weighted, m);
+    return csr_cache_install(gid, ver, dir, weighted, m);
 }
