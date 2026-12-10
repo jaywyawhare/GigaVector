@@ -249,7 +249,7 @@ endif()
 if(NOT WIN32)
     target_link_libraries(gv_build_deps INTERFACE m pthread)
 else()
-    target_link_libraries(gv_build_deps INTERFACE bcrypt)
+    target_link_libraries(gv_build_deps INTERFACE bcrypt ws2_32)
 endif()
 
 # Set library properties
