@@ -8,6 +8,7 @@
 
 #include "security/crypto.h"
 #include "core/memory.h"
+#include "core/utils.h"
 #include "security/auth.h"  /* For SHA-256 */
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +52,7 @@ struct GV_CryptoContext {
 struct GV_CryptoStream {
     GV_CryptoContext *ctx;
     GV_CryptoKey key;
+    unsigned char roundkeys[240];
     int encrypting;
     unsigned char buffer[16];   /* partial input block accumulator */
     size_t buffer_len;
@@ -116,17 +118,9 @@ static const unsigned char Rcon[11] = {
     0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36
 };
 
-/* GF(2^8) multiplication */
-static unsigned char gmul(unsigned char a, unsigned char b) {
-    unsigned char p = 0;
-    for (int i = 0; i < 8; i++) {
-        if (b & 1) p ^= a;
-        int hi_bit_set = a & 0x80;
-        a <<= 1;
-        if (hi_bit_set) a ^= 0x1b;
-        b >>= 1;
-    }
-    return p;
+/** @brief Multiply by x (0x02) in GF(2^8) with the AES polynomial. */
+static unsigned char xtime(unsigned char a) {
+    return (unsigned char)((a << 1) ^ ((a >> 7) * 0x1b));
 }
 
 /* Key expansion for AES-256 */
@@ -213,28 +207,27 @@ static void inv_shift_rows(unsigned char state[16]) {
 /* AES mix columns */
 static void mix_columns(unsigned char state[16]) {
     for (int i = 0; i < 4; i++) {
-        unsigned char a = state[i * 4 + 0];
-        unsigned char b = state[i * 4 + 1];
-        unsigned char c = state[i * 4 + 2];
-        unsigned char d = state[i * 4 + 3];
-        state[i * 4 + 0] = gmul(a, 2) ^ gmul(b, 3) ^ c ^ d;
-        state[i * 4 + 1] = a ^ gmul(b, 2) ^ gmul(c, 3) ^ d;
-        state[i * 4 + 2] = a ^ b ^ gmul(c, 2) ^ gmul(d, 3);
-        state[i * 4 + 3] = gmul(a, 3) ^ b ^ c ^ gmul(d, 2);
+        unsigned char *col = state + i * 4;
+        unsigned char a = col[0], b = col[1], c = col[2], d = col[3];
+        unsigned char all = a ^ b ^ c ^ d;
+        col[0] = a ^ all ^ xtime(a ^ b);
+        col[1] = b ^ all ^ xtime(b ^ c);
+        col[2] = c ^ all ^ xtime(c ^ d);
+        col[3] = d ^ all ^ xtime(d ^ a);
     }
 }
 
 static void inv_mix_columns(unsigned char state[16]) {
     for (int i = 0; i < 4; i++) {
-        unsigned char a = state[i * 4 + 0];
-        unsigned char b = state[i * 4 + 1];
-        unsigned char c = state[i * 4 + 2];
-        unsigned char d = state[i * 4 + 3];
-        state[i * 4 + 0] = gmul(a, 0x0e) ^ gmul(b, 0x0b) ^ gmul(c, 0x0d) ^ gmul(d, 0x09);
-        state[i * 4 + 1] = gmul(a, 0x09) ^ gmul(b, 0x0e) ^ gmul(c, 0x0b) ^ gmul(d, 0x0d);
-        state[i * 4 + 2] = gmul(a, 0x0d) ^ gmul(b, 0x09) ^ gmul(c, 0x0e) ^ gmul(d, 0x0b);
-        state[i * 4 + 3] = gmul(a, 0x0b) ^ gmul(b, 0x0d) ^ gmul(c, 0x09) ^ gmul(d, 0x0e);
+        unsigned char *col = state + i * 4;
+        unsigned char u = xtime(xtime(col[0] ^ col[2]));
+        unsigned char v = xtime(xtime(col[1] ^ col[3]));
+        col[0] ^= u;
+        col[1] ^= v;
+        col[2] ^= u;
+        col[3] ^= v;
     }
+    mix_columns(state);
 }
 
 /* AES-256 encrypt one block */
@@ -345,40 +338,33 @@ int crypto_derive_key(GV_CryptoContext *ctx, const char *password,
 
     memset(key, 0, sizeof(*key));
 
-    /* PBKDF2-HMAC-SHA256 */
-    unsigned char U[32], T[32];
     uint32_t iterations = ctx->config.kdf_iterations;
     if (iterations == 0) iterations = 100000;
 
-    /* Derive 32 bytes for key + generate random IV */
-    unsigned char dk[32];
+    static const unsigned char counter[4] = {0, 0, 0, 1};
+    unsigned char U[32], T[32];
+    GV_HmacSha256Key hk;
+    GV_Sha256Ctx work;
+    auth_hmac_sha256_key(&hk, (const unsigned char *)password, password_len);
 
-    memset(T, 0, 32);
-
-    /* Counter (big-endian) */
-    unsigned char counter[4] = {0, 0, 0, 1};
-
-    /* First iteration: HMAC(password, salt || counter) */
-    unsigned char *msg = gv_alloc(salt_len + 4);
-    if (!msg) return -1;
-    memcpy(msg, salt, salt_len);
-    memcpy(msg + salt_len, counter, 4);
-
-    crypto_hmac_sha256((unsigned char *)password, password_len, msg, salt_len + 4, U);
+    auth_hmac_sha256_begin(&hk, &work);
+    auth_sha256_update(&work, salt, salt_len);
+    auth_sha256_update(&work, counter, 4);
+    auth_hmac_sha256_end(&hk, &work, U);
     memcpy(T, U, 32);
 
-    /* Remaining iterations */
     for (uint32_t i = 1; i < iterations; i++) {
-        crypto_hmac_sha256((unsigned char *)password, password_len, U, 32, U);
+        auth_hmac_sha256(&hk, U, 32, U);
         for (int j = 0; j < 32; j++) {
             T[j] ^= U[j];
         }
     }
 
-    gv_free(msg);
-    memcpy(dk, T, 32);
-
-    memcpy(key->key, dk, 32);
+    memcpy(key->key, T, 32);
+    gv_secure_zero(&hk, sizeof(hk));
+    gv_secure_zero(&work, sizeof(work));
+    gv_secure_zero(U, sizeof(U));
+    gv_secure_zero(T, sizeof(T));
     if (gv_secure_random_bytes(key->iv, 16) != 0) return -1;
 
     return 0;
@@ -412,10 +398,7 @@ void crypto_wipe_key(GV_CryptoKey *key) {
      * may be optimized away by the compiler.  Writing through a volatile
      * pointer forces the store to actually happen.
      */
-    volatile unsigned char *p = (volatile unsigned char *)key;
-    for (size_t i = 0; i < sizeof(*key); i++) {
-        p[i] = 0;
-    }
+    gv_secure_zero(key, sizeof(*key));
 }
 
 #ifdef GV_HAVE_OPENSSL
@@ -813,6 +796,7 @@ GV_CryptoStream *crypto_stream_create(GV_CryptoContext *ctx,
 
     stream->ctx = ctx;
     stream->key = *key;
+    aes256_key_expansion(key->key, stream->roundkeys);
     stream->encrypting = encrypting;
     stream->buffer_len = 0;
     stream->iv_done = 0;
@@ -833,9 +817,7 @@ int crypto_stream_update(GV_CryptoStream *stream,
     if (!stream || (!input && input_len) || !output || !output_len) return -1;
 
     *output_len = 0;
-
-    unsigned char roundkeys[240];
-    aes256_key_expansion(stream->key.key, roundkeys);
+    const unsigned char *roundkeys = stream->roundkeys;
 
     /* Encrypt: emit the random IV once, before any ciphertext. */
     if (stream->encrypting && !stream->iv_done) {
@@ -891,9 +873,7 @@ int crypto_stream_final(GV_CryptoStream *stream,
     if (!stream || !output || !output_len) return -1;
 
     *output_len = 0;
-
-    unsigned char roundkeys[240];
-    aes256_key_expansion(stream->key.key, roundkeys);
+    const unsigned char *roundkeys = stream->roundkeys;
 
     if (stream->encrypting) {
         /* Emit the IV first if no update() ever did (empty plaintext). */
@@ -932,8 +912,7 @@ int crypto_stream_final(GV_CryptoStream *stream,
 
 void crypto_stream_destroy(GV_CryptoStream *stream) {
     if (!stream) return;
-    crypto_wipe_key(&stream->key);
-    memset(stream, 0, sizeof(*stream));
+    gv_secure_zero(stream, sizeof(*stream));
     gv_free(stream);
 }
 
@@ -942,39 +921,10 @@ int crypto_hmac_sha256(const unsigned char *key, size_t key_len,
                            unsigned char *hmac) {
     if (!key || !data || !hmac) return -1;
 
-    unsigned char k_ipad[64], k_opad[64];
-
-    unsigned char key_block[64];
-    memset(key_block, 0, 64);
-
-    if (key_len > 64) {
-        auth_sha256(key, key_len, key_block);
-    } else {
-        memcpy(key_block, key, key_len);
-    }
-
-    for (int i = 0; i < 64; i++) {
-        k_ipad[i] = key_block[i] ^ 0x36;
-        k_opad[i] = key_block[i] ^ 0x5c;
-    }
-
-    /* Inner hash: H(K XOR ipad || data) */
-    unsigned char *inner_data = gv_alloc(64 + data_len);
-    if (!inner_data) return -1;
-    memcpy(inner_data, k_ipad, 64);
-    memcpy(inner_data + 64, data, data_len);
-
-    unsigned char inner_hash[32];
-    auth_sha256(inner_data, 64 + data_len, inner_hash);
-    gv_free(inner_data);
-
-    /* Outer hash: H(K XOR opad || inner_hash) */
-    unsigned char outer_data[96];
-    memcpy(outer_data, k_opad, 64);
-    memcpy(outer_data + 64, inner_hash, 32);
-
-    auth_sha256(outer_data, 96, hmac);
-
+    GV_HmacSha256Key hk;
+    auth_hmac_sha256_key(&hk, key, key_len);
+    auth_hmac_sha256(&hk, data, data_len, hmac);
+    gv_secure_zero(&hk, sizeof(hk));
     return 0;
 }
 

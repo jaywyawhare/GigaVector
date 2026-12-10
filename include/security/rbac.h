@@ -116,6 +116,24 @@ int rbac_init_defaults(GV_RBACManager *mgr);  /* Creates admin, writer, reader r
 int rbac_save(const GV_RBACManager *mgr, const char *filepath);
 GV_RBACManager *rbac_load(const char *filepath);
 
+/** @brief rbac_check that also copies the granting role's name into @p matched_role. */
+int rbac_check_matched(const GV_RBACManager *mgr, const char *user_id,
+                       const char *resource, GV_Permission required,
+                       char *matched_role, size_t matched_size);
+
+/** @brief 1 when @p role_name is defined, 0 otherwise. */
+int rbac_has_role(const GV_RBACManager *mgr, const char *role_name);
+
+/** @brief Remove every rule of @p role_name (the role itself stays). */
+int rbac_clear_rules(GV_RBACManager *mgr, const char *role_name);
+
+/** @brief Copy the rules of @p role_name; free with rbac_free_rules. */
+int rbac_get_role_rules(const GV_RBACManager *mgr, const char *role_name,
+                        GV_RBACRule **out_rules, size_t *out_count);
+
+/** @brief Free a rule array returned by rbac_get_role_rules. */
+void rbac_free_rules(GV_RBACRule *rules, size_t count);
+
 #ifdef __cplusplus
 }
 #endif

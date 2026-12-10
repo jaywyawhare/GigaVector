@@ -246,6 +246,17 @@ int authz_init_builtin_roles(GV_AuthzManager *authz);
  */
 const char *authz_permission_string(GV_Permission permission);
 
+struct GV_RBACManager;
+
+/**
+ * @brief The RBAC engine backing this manager.
+ * @return Borrowed pointer, valid until authz_destroy().
+ */
+struct GV_RBACManager *authz_get_rbac(GV_AuthzManager *authz);
+
+/** @brief Permission ceiling a credential scope grants. */
+GV_Permission authz_scope_permissions(GV_AuthScope scope);
+
 #ifdef __cplusplus
 }
 #endif

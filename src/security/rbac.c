@@ -18,6 +18,7 @@
 #define MAX_USERS 256
 #define MAX_ROLES_PER_USER 16
 #define MAX_INHERITANCE_DEPTH 16
+#define USER_INDEX_SLOTS 512
 
 /**
  * @brief Internal rule entry for a single resource-permission pair.
@@ -55,6 +56,8 @@ struct GV_RBACManager {
 
     UserEntry users[MAX_USERS];
     size_t user_count;
+    uint32_t user_hash[MAX_USERS];
+    uint16_t user_index[USER_INDEX_SLOTS];
 
     pthread_rwlock_t rwlock;
 };
@@ -75,12 +78,29 @@ static int find_role_index(const GV_RBACManager *mgr, const char *name) {
  * @brief Find a user by id (caller must hold at least a read lock).
  */
 static UserEntry *find_user(const GV_RBACManager *mgr, const char *user_id) {
-    for (size_t i = 0; i < mgr->user_count; i++) {
-        if (strcmp(mgr->users[i].user_id, user_id) == 0) {
+    uint32_t h = gv_fnv1a(user_id, strlen(user_id));
+    for (size_t probe = 0; probe < USER_INDEX_SLOTS; probe++) {
+        uint16_t slot = mgr->user_index[(h + probe) & (USER_INDEX_SLOTS - 1)];
+        if (slot == 0) break;
+        size_t i = (size_t)slot - 1;
+        if (mgr->user_hash[i] == h && strcmp(mgr->users[i].user_id, user_id) == 0) {
             return (UserEntry *)&mgr->users[i];
         }
     }
     return NULL;
+}
+
+/** @brief Register users[@p ui] in the hash index (caller holds the write lock). */
+static void index_user(GV_RBACManager *mgr, size_t ui) {
+    uint32_t h = gv_fnv1a(mgr->users[ui].user_id, strlen(mgr->users[ui].user_id));
+    mgr->user_hash[ui] = h;
+    for (size_t probe = 0; probe < USER_INDEX_SLOTS; probe++) {
+        uint16_t *slot = &mgr->user_index[(h + probe) & (USER_INDEX_SLOTS - 1)];
+        if (*slot == 0) {
+            *slot = (uint16_t)(ui + 1);
+            return;
+        }
+    }
 }
 
 /**
@@ -495,6 +515,7 @@ int rbac_assign_role(GV_RBACManager *mgr, const char *user_id,
             return -1;
         }
         user->role_count = 0;
+        index_user(mgr, mgr->user_count);
         mgr->user_count++;
     }
 
@@ -993,6 +1014,7 @@ GV_RBACManager *rbac_load(const char *filepath) {
                     }
                     mgr->users[ui].role_count = prole_count;
 
+                    index_user(mgr, ui);
                     mgr->user_count++;
                 } else {
                     gv_free(uid);
@@ -1050,4 +1072,91 @@ fail:
     gv_free(data);
     rbac_destroy(mgr);
     return NULL;
+}
+
+int rbac_check_matched(const GV_RBACManager *mgr, const char *user_id,
+                       const char *resource, GV_Permission required,
+                       char *matched_role, size_t matched_size) {
+    if (matched_role && matched_size > 0) matched_role[0] = '\0';
+    if (!mgr || !user_id || !resource) return 0;
+
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
+    const UserEntry *user = find_user(mgr, user_id);
+    int granted = 0;
+    for (size_t i = 0; user && i < user->role_count && !granted; i++) {
+        int role_idx = find_role_index(mgr, user->role_names[i]);
+        if (role_idx >= 0 && role_grants(mgr, role_idx, resource, (uint32_t)required, 0)) {
+            granted = 1;
+            if (matched_role && matched_size > 0) {
+                snprintf(matched_role, matched_size, "%s", mgr->roles[role_idx].name);
+            }
+        }
+    }
+    pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
+    return granted;
+}
+
+int rbac_has_role(const GV_RBACManager *mgr, const char *role_name) {
+    if (!mgr || !role_name) return 0;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
+    int found = find_role_index(mgr, role_name) >= 0;
+    pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
+    return found;
+}
+
+int rbac_clear_rules(GV_RBACManager *mgr, const char *role_name) {
+    if (!mgr || !role_name) return -1;
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    int idx = find_role_index(mgr, role_name);
+    if (idx >= 0) {
+        RoleEntry *role = &mgr->roles[idx];
+        for (size_t i = 0; i < role->rule_count; i++) {
+            gv_free(role->rules[i].resource);
+            role->rules[i].resource = NULL;
+        }
+        role->rule_count = 0;
+    }
+    pthread_rwlock_unlock(&mgr->rwlock);
+    return idx >= 0 ? 0 : -1;
+}
+
+int rbac_get_role_rules(const GV_RBACManager *mgr, const char *role_name,
+                        GV_RBACRule **out_rules, size_t *out_count) {
+    if (!mgr || !role_name || !out_rules || !out_count) return -1;
+    *out_rules = NULL;
+    *out_count = 0;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
+    int idx = find_role_index(mgr, role_name);
+    if (idx < 0) {
+        pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
+        return -1;
+    }
+    const RoleEntry *role = &mgr->roles[idx];
+    int rc = 0;
+    if (role->rule_count > 0) {
+        GV_RBACRule *rules = gv_calloc(role->rule_count, sizeof(GV_RBACRule));
+        if (!rules) {
+            rc = -1;
+        } else {
+            for (size_t i = 0; i < role->rule_count; i++) {
+                rules[i].resource = gv_dup_cstr(role->rules[i].resource);
+                rules[i].permissions = role->rules[i].permissions;
+                if (!rules[i].resource) rc = -1;
+            }
+            if (rc == 0) {
+                *out_rules = rules;
+                *out_count = role->rule_count;
+            } else {
+                rbac_free_rules(rules, role->rule_count);
+            }
+        }
+    }
+    pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
+    return rc;
+}
+
+void rbac_free_rules(GV_RBACRule *rules, size_t count) {
+    if (!rules) return;
+    for (size_t i = 0; i < count; i++) gv_free(rules[i].resource);
+    gv_free(rules);
 }

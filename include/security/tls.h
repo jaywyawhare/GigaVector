@@ -84,6 +84,24 @@ int tls_get_peer_cn(void *tls_conn, char *buf, size_t buf_size);
  */
 int tls_cert_days_remaining(const GV_TLSContext *ctx);
 
+#define GV_TLS_WANT_READ  (-2)   /**< Retry once the socket is readable. */
+#define GV_TLS_WANT_WRITE (-3)   /**< Retry once the socket is writable. */
+
+/** @brief Attach a server-side TLS session to @p client_fd without handshaking; 0 on success. */
+int tls_accept_nb(GV_TLSContext *ctx, int client_fd, void **tls_conn);
+
+/** @brief Advance the handshake: 1 done, GV_TLS_WANT_READ/WRITE to retry, -1 on failure. */
+int tls_handshake_nb(void *tls_conn);
+
+/** @brief Read: bytes (>0), 0 on clean close, GV_TLS_WANT_READ/WRITE, or -1 on error. */
+int tls_read_nb(void *tls_conn, void *buf, size_t len);
+
+/** @brief Write: bytes (>0), GV_TLS_WANT_READ/WRITE (retry with the same buffer), or -1. */
+int tls_write_nb(void *tls_conn, const void *buf, size_t len);
+
+/** @brief Decrypted bytes buffered inside the session (readable without touching the socket). */
+size_t tls_pending(void *tls_conn);
+
 #ifdef __cplusplus
 }
 #endif

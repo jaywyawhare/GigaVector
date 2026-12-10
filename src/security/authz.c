@@ -1,277 +1,128 @@
 /**
  * @file authz.c
- * @brief Authorization (RBAC) implementation.
+ * @brief Authorization API implemented as an adapter over the RBAC engine.
  */
 
 #include "security/authz.h"
+#include "security/rbac.h"
 #include "core/memory.h"
 #include "core/utils.h"
 
-#include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
 
-#define MAX_ROLES 64
-#define MAX_USERS 256
-#define MAX_NAMESPACES_PER_ROLE 32
-#define MAX_ROLES_PER_USER 8
-
-/**
- * @brief Role entry.
- */
-typedef struct {
-    char *name;
-    uint32_t permissions;
-    char *namespaces[MAX_NAMESPACES_PER_ROLE];
-    size_t namespace_count;
-} RoleEntry;
-
-/**
- * @brief User entry.
- */
-typedef struct {
-    char *subject;
-    char *roles[MAX_ROLES_PER_USER];
-    size_t role_count;
-} UserEntry;
-
-/**
- * @brief Authorization manager structure.
- */
 struct GV_AuthzManager {
-    RoleEntry roles[MAX_ROLES];
-    size_t role_count;
-
-    UserEntry users[MAX_USERS];
-    size_t user_count;
-
-    pthread_rwlock_t rwlock;
+    GV_RBACManager *rbac;
 };
 
 GV_AuthzManager *authz_create(void) {
     GV_AuthzManager *authz = gv_calloc(1, sizeof(GV_AuthzManager));
     if (!authz) return NULL;
-
-    if (pthread_rwlock_init(&authz->rwlock, NULL) != 0) {
+    authz->rbac = rbac_create();
+    if (!authz->rbac) {
         gv_free(authz);
         return NULL;
     }
-
     return authz;
 }
 
 void authz_destroy(GV_AuthzManager *authz) {
     if (!authz) return;
-
-    for (size_t i = 0; i < authz->role_count; i++) {
-        gv_free(authz->roles[i].name);
-        for (size_t j = 0; j < authz->roles[i].namespace_count; j++) {
-            gv_free(authz->roles[i].namespaces[j]);
-        }
-    }
-
-    for (size_t i = 0; i < authz->user_count; i++) {
-        gv_free(authz->users[i].subject);
-        for (size_t j = 0; j < authz->users[i].role_count; j++) {
-            gv_free(authz->users[i].roles[j]);
-        }
-    }
-
-    pthread_rwlock_destroy(&authz->rwlock);
+    rbac_destroy(authz->rbac);
     gv_free(authz);
 }
 
-static RoleEntry *find_role(GV_AuthzManager *authz, const char *name) {
-    for (size_t i = 0; i < authz->role_count; i++) {
-        if (strcmp(authz->roles[i].name, name) == 0) {
-            return &authz->roles[i];
-        }
-    }
-    return NULL;
-}
-
-static UserEntry *find_user(GV_AuthzManager *authz, const char *subject) {
-    for (size_t i = 0; i < authz->user_count; i++) {
-        if (strcmp(authz->users[i].subject, subject) == 0) {
-            return &authz->users[i];
-        }
-    }
-    return NULL;
-}
-
-static int namespace_allowed(RoleEntry *role, const char *namespace_name) {
-    /* If no namespace restrictions, all are allowed */
-    if (role->namespace_count == 0) return 1;
-
-    /* NULL namespace = global, check if global is in allowed list */
-    if (namespace_name == NULL) {
-        for (size_t i = 0; i < role->namespace_count; i++) {
-            if (strcmp(role->namespaces[i], "*") == 0) return 1;
-        }
-        return 0;
-    }
-
-    for (size_t i = 0; i < role->namespace_count; i++) {
-        if (strcmp(role->namespaces[i], namespace_name) == 0 ||
-            strcmp(role->namespaces[i], "*") == 0) {
-            return 1;
-        }
-    }
-    return 0;
+GV_RBACManager *authz_get_rbac(GV_AuthzManager *authz) {
+    return authz ? authz->rbac : NULL;
 }
 
 int authz_define_role(GV_AuthzManager *authz, const char *name,
                           uint32_t permissions, const char **namespaces,
                           size_t namespace_count) {
-    if (!authz || !name) return -1;
+    if (!authz || !name || (namespace_count > 0 && !namespaces)) return -1;
 
-    pthread_rwlock_wrlock(&authz->rwlock);
-
-    RoleEntry *existing = find_role(authz, name);
-    if (existing) {
-        existing->permissions = permissions;
-
-        for (size_t i = 0; i < existing->namespace_count; i++) {
-            gv_free(existing->namespaces[i]);
-        }
-        existing->namespace_count = 0;
-
-        for (size_t i = 0; i < namespace_count && i < MAX_NAMESPACES_PER_ROLE; i++) {
-            existing->namespaces[i] = gv_dup_cstr(namespaces[i]);
-            existing->namespace_count++;
-        }
-
-        pthread_rwlock_unlock(&authz->rwlock);
-        return 0;
-    }
-
-    if (authz->role_count >= MAX_ROLES) {
-        pthread_rwlock_unlock(&authz->rwlock);
+    if (rbac_has_role(authz->rbac, name)) {
+        if (rbac_clear_rules(authz->rbac, name) != 0) return -1;
+    } else if (rbac_create_role(authz->rbac, name) != 0) {
         return -1;
     }
 
-    RoleEntry *role = &authz->roles[authz->role_count];
-    role->name = gv_dup_cstr(name);
-    if (role->name == NULL) {
-        /* Don't commit a role with a NULL name: find_role/authz_check would
-         * strcmp(NULL,...) and crash. Fail the definition instead. */
-        pthread_rwlock_unlock(&authz->rwlock);
-        return -1;
+    if (namespace_count == 0) {
+        return rbac_add_rule(authz->rbac, name, "*", permissions);
     }
-    role->permissions = permissions;
-    role->namespace_count = 0;
-
-    for (size_t i = 0; i < namespace_count && i < MAX_NAMESPACES_PER_ROLE; i++) {
-        role->namespaces[i] = gv_dup_cstr(namespaces[i]);
-        if (role->namespaces[i] == NULL) break; /* stop; don't count a NULL namespace */
-        role->namespace_count++;
+    for (size_t i = 0; i < namespace_count; i++) {
+        if (!namespaces[i] || rbac_add_rule(authz->rbac, name, namespaces[i], permissions) != 0) {
+            return -1;
+        }
     }
-
-    authz->role_count++;
-
-    pthread_rwlock_unlock(&authz->rwlock);
     return 0;
 }
 
 int authz_remove_role(GV_AuthzManager *authz, const char *name) {
     if (!authz || !name) return -1;
+    return rbac_delete_role(authz->rbac, name);
+}
 
-    pthread_rwlock_wrlock(&authz->rwlock);
+/** @brief Fill @p role from the RBAC rules of @p name; 0 on success. */
+static int authz_role_from_rbac(GV_AuthzManager *authz, const char *name, GV_Role *role) {
+    GV_RBACRule *rules = NULL;
+    size_t count = 0;
+    memset(role, 0, sizeof(*role));
+    if (rbac_get_role_rules(authz->rbac, name, &rules, &count) != 0) return -1;
 
-    for (size_t i = 0; i < authz->role_count; i++) {
-        if (strcmp(authz->roles[i].name, name) == 0) {
-            gv_free(authz->roles[i].name);
-            for (size_t j = 0; j < authz->roles[i].namespace_count; j++) {
-                gv_free(authz->roles[i].namespaces[j]);
-            }
-
-            for (size_t k = i; k < authz->role_count - 1; k++) {
-                authz->roles[k] = authz->roles[k + 1];
-            }
-            authz->role_count--;
-
-            pthread_rwlock_unlock(&authz->rwlock);
-            return 0;
-        }
+    role->name = gv_dup_cstr(name);
+    if (!role->name) {
+        rbac_free_rules(rules, count);
+        return -1;
     }
-
-    pthread_rwlock_unlock(&authz->rwlock);
-    return -1;
+    int unrestricted = 0;
+    for (size_t i = 0; i < count; i++) {
+        role->permissions |= rules[i].permissions;
+        if (strcmp(rules[i].resource, "*") == 0) unrestricted = 1;
+    }
+    if (!unrestricted && count > 0) {
+        role->allowed_namespaces = gv_calloc(count, sizeof(char *));
+        if (!role->allowed_namespaces) {
+            rbac_free_rules(rules, count);
+            authz_free_role(role);
+            return -1;
+        }
+        for (size_t i = 0; i < count; i++) {
+            role->allowed_namespaces[i] = rules[i].resource;
+            rules[i].resource = NULL;
+        }
+        role->namespace_count = count;
+    }
+    rbac_free_rules(rules, count);
+    return 0;
 }
 
 int authz_get_role(GV_AuthzManager *authz, const char *name, GV_Role *role) {
     if (!authz || !name || !role) return -1;
-
-    pthread_rwlock_rdlock(&authz->rwlock);
-
-    RoleEntry *entry = find_role(authz, name);
-    if (!entry) {
-        pthread_rwlock_unlock(&authz->rwlock);
-        return -1;
-    }
-
-    role->name = gv_dup_cstr(entry->name);
-    role->permissions = entry->permissions;
-
-    if (entry->namespace_count > 0) {
-        role->allowed_namespaces = gv_alloc(entry->namespace_count * sizeof(char *));
-        if (!role->allowed_namespaces) {
-            role->namespace_count = 0;
-            pthread_rwlock_unlock(&authz->rwlock);
-            return -1;
-        }
-        for (size_t i = 0; i < entry->namespace_count; i++) {
-            role->allowed_namespaces[i] = gv_dup_cstr(entry->namespaces[i]);
-        }
-        role->namespace_count = entry->namespace_count;
-    } else {
-        role->allowed_namespaces = NULL;
-        role->namespace_count = 0;
-    }
-
-    pthread_rwlock_unlock(&authz->rwlock);
-    return 0;
+    return authz_role_from_rbac(authz, name, role);
 }
 
 int authz_list_roles(GV_AuthzManager *authz, GV_Role **roles, size_t *count) {
     if (!authz || !roles || !count) return -1;
+    *roles = NULL;
+    *count = 0;
 
-    pthread_rwlock_rdlock(&authz->rwlock);
+    char **names = NULL;
+    size_t n = 0;
+    if (rbac_list_roles(authz->rbac, &names, &n) != 0) return -1;
+    if (n == 0) return 0;
 
-    *count = authz->role_count;
-    if (*count == 0) {
-        *roles = NULL;
-        pthread_rwlock_unlock(&authz->rwlock);
-        return 0;
-    }
-
-    *roles = gv_alloc(*count * sizeof(GV_Role));
-    if (!*roles) {
-        pthread_rwlock_unlock(&authz->rwlock);
+    GV_Role *out = gv_calloc(n, sizeof(GV_Role));
+    if (!out) {
+        rbac_free_string_list(names, n);
         return -1;
     }
-
-    for (size_t i = 0; i < *count; i++) {
-        (*roles)[i].name = gv_dup_cstr(authz->roles[i].name);
-        (*roles)[i].permissions = authz->roles[i].permissions;
-
-        if (authz->roles[i].namespace_count > 0) {
-            (*roles)[i].allowed_namespaces = gv_alloc(authz->roles[i].namespace_count * sizeof(char *));
-            if ((*roles)[i].allowed_namespaces) {
-                for (size_t j = 0; j < authz->roles[i].namespace_count; j++) {
-                    (*roles)[i].allowed_namespaces[j] = gv_dup_cstr(authz->roles[i].namespaces[j]);
-                }
-                (*roles)[i].namespace_count = authz->roles[i].namespace_count;
-            } else {
-                (*roles)[i].namespace_count = 0;  /* OOM: skip rather than deref NULL */
-            }
-        } else {
-            (*roles)[i].allowed_namespaces = NULL;
-            (*roles)[i].namespace_count = 0;
-        }
+    size_t filled = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (authz_role_from_rbac(authz, names[i], &out[filled]) == 0) filled++;
     }
-
-    pthread_rwlock_unlock(&authz->rwlock);
+    rbac_free_string_list(names, n);
+    *roles = out;
+    *count = filled;
     return 0;
 }
 
@@ -296,112 +147,23 @@ void authz_free_roles(GV_Role *roles, size_t count) {
 int authz_assign_role(GV_AuthzManager *authz, const char *subject,
                           const char *role_name) {
     if (!authz || !subject || !role_name) return -1;
-
-    pthread_rwlock_wrlock(&authz->rwlock);
-
-    if (!find_role(authz, role_name)) {
-        pthread_rwlock_unlock(&authz->rwlock);
-        return -1;
-    }
-
-    UserEntry *user = find_user(authz, subject);
-    if (!user) {
-        if (authz->user_count >= MAX_USERS) {
-            pthread_rwlock_unlock(&authz->rwlock);
-            return -1;
-        }
-        user = &authz->users[authz->user_count++];
-        user->subject = gv_dup_cstr(subject);
-        user->role_count = 0;
-    }
-
-    for (size_t i = 0; i < user->role_count; i++) {
-        if (strcmp(user->roles[i], role_name) == 0) {
-            pthread_rwlock_unlock(&authz->rwlock);
-            return 0;
-        }
-    }
-
-    if (user->role_count >= MAX_ROLES_PER_USER) {
-        pthread_rwlock_unlock(&authz->rwlock);
-        return -1;
-    }
-
-    user->roles[user->role_count++] = gv_dup_cstr(role_name);
-
-    pthread_rwlock_unlock(&authz->rwlock);
-    return 0;
+    return rbac_assign_role(authz->rbac, subject, role_name);
 }
 
 int authz_revoke_role(GV_AuthzManager *authz, const char *subject,
                           const char *role_name) {
     if (!authz || !subject || !role_name) return -1;
-
-    pthread_rwlock_wrlock(&authz->rwlock);
-
-    UserEntry *user = find_user(authz, subject);
-    if (!user) {
-        pthread_rwlock_unlock(&authz->rwlock);
-        return -1;
-    }
-
-    for (size_t i = 0; i < user->role_count; i++) {
-        if (strcmp(user->roles[i], role_name) == 0) {
-            gv_free(user->roles[i]);
-            for (size_t k = i; k < user->role_count - 1; k++) {
-                user->roles[k] = user->roles[k + 1];
-            }
-            user->role_count--;
-            pthread_rwlock_unlock(&authz->rwlock);
-            return 0;
-        }
-    }
-
-    pthread_rwlock_unlock(&authz->rwlock);
-    return -1;
+    return rbac_revoke_role(authz->rbac, subject, role_name);
 }
 
 int authz_get_user_roles(GV_AuthzManager *authz, const char *subject,
                              char ***roles, size_t *count) {
     if (!authz || !subject || !roles || !count) return -1;
-
-    pthread_rwlock_rdlock(&authz->rwlock);
-
-    UserEntry *user = find_user(authz, subject);
-    if (!user) {
-        *roles = NULL;
-        *count = 0;
-        pthread_rwlock_unlock(&authz->rwlock);
-        return 0;
-    }
-
-    *count = user->role_count;
-    if (*count == 0) {
-        *roles = NULL;
-        pthread_rwlock_unlock(&authz->rwlock);
-        return 0;
-    }
-
-    *roles = gv_alloc(*count * sizeof(char *));
-    if (!*roles) {
-        *count = 0;
-        pthread_rwlock_unlock(&authz->rwlock);
-        return -1;
-    }
-    for (size_t i = 0; i < *count; i++) {
-        (*roles)[i] = gv_dup_cstr(user->roles[i]);
-    }
-
-    pthread_rwlock_unlock(&authz->rwlock);
-    return 0;
+    return rbac_get_user_roles(authz->rbac, subject, roles, count);
 }
 
 void authz_free_user_roles(char **roles, size_t count) {
-    if (!roles) return;
-    for (size_t i = 0; i < count; i++) {
-        gv_free(roles[i]);
-    }
-    gv_free(roles);
+    rbac_free_string_list(roles, count);
 }
 
 int authz_check(GV_AuthzManager *authz, const GV_Identity *identity,
@@ -418,99 +180,51 @@ int authz_check(GV_AuthzManager *authz, const GV_Identity *identity,
         return 0;
     }
 
-    pthread_rwlock_rdlock(&authz->rwlock);
-
-    UserEntry *user = find_user(authz, identity->subject);
-    if (!user) {
-        pthread_rwlock_unlock(&authz->rwlock);
-        result->denied_reason = "User not found";
-        return 0;
-    }
-
-    for (size_t i = 0; i < user->role_count; i++) {
-        RoleEntry *role = find_role(authz, user->roles[i]);
-        if (!role) continue;
-
-        if ((role->permissions & permission) == 0) continue;
-
-        if (resource_type == GV_RESOURCE_NAMESPACE ||
-            resource_type == GV_RESOURCE_VECTOR) {
-            if (!namespace_allowed(role, resource_name)) continue;
-        }
-
+    const char *resource = (resource_type == GV_RESOURCE_GLOBAL || !resource_name)
+                               ? "*" : resource_name;
+    if (rbac_check_matched(authz->rbac, identity->subject, resource, permission,
+                           result->matched_role, sizeof(result->matched_role))) {
         result->allowed = 1;
         result->denied_reason = NULL;
-        /* Copy the role name so the result stays valid after the lock is dropped
-         * and even if the role is later removed/redefined. */
-        if (role->name) {
-            strncpy(result->matched_role, role->name, sizeof(result->matched_role) - 1);
-            result->matched_role[sizeof(result->matched_role) - 1] = '\0';
-        } else {
-            result->matched_role[0] = '\0';
-        }
-        pthread_rwlock_unlock(&authz->rwlock);
+    }
+    return 0;
+}
+
+/** @brief Shared body of the authz_can_* convenience checks. */
+static int authz_allowed(GV_AuthzManager *authz, const GV_Identity *identity,
+                         GV_Permission permission, GV_ResourceType type,
+                         const char *namespace_name) {
+    GV_AuthzResult result;
+    if (authz_check(authz, identity, permission, type, namespace_name, &result) != 0) {
         return 0;
     }
-
-    pthread_rwlock_unlock(&authz->rwlock);
-    return 0;
+    return result.allowed;
 }
 
 int authz_can_read(GV_AuthzManager *authz, const GV_Identity *identity,
                        const char *namespace_name) {
-    GV_AuthzResult result;
-    if (authz_check(authz, identity, GV_PERM_READ, GV_RESOURCE_NAMESPACE,
-                        namespace_name, &result) != 0) {
-        return 0;
-    }
-    return result.allowed;
+    return authz_allowed(authz, identity, GV_PERM_READ, GV_RESOURCE_NAMESPACE, namespace_name);
 }
 
 int authz_can_write(GV_AuthzManager *authz, const GV_Identity *identity,
                         const char *namespace_name) {
-    GV_AuthzResult result;
-    if (authz_check(authz, identity, GV_PERM_WRITE, GV_RESOURCE_NAMESPACE,
-                        namespace_name, &result) != 0) {
-        return 0;
-    }
-    return result.allowed;
+    return authz_allowed(authz, identity, GV_PERM_WRITE, GV_RESOURCE_NAMESPACE, namespace_name);
 }
 
 int authz_can_delete(GV_AuthzManager *authz, const GV_Identity *identity,
                          const char *namespace_name) {
-    GV_AuthzResult result;
-    if (authz_check(authz, identity, GV_PERM_DELETE, GV_RESOURCE_NAMESPACE,
-                        namespace_name, &result) != 0) {
-        return 0;
-    }
-    return result.allowed;
+    return authz_allowed(authz, identity, GV_PERM_DELETE, GV_RESOURCE_NAMESPACE, namespace_name);
 }
 
 int authz_is_admin(GV_AuthzManager *authz, const GV_Identity *identity) {
-    GV_AuthzResult result;
-    if (authz_check(authz, identity, GV_PERM_ADMIN, GV_RESOURCE_GLOBAL,
-                        NULL, &result) != 0) {
-        return 0;
-    }
-    return result.allowed;
+    return authz_allowed(authz, identity, GV_PERM_ADMIN, GV_RESOURCE_GLOBAL, NULL);
 }
 
 int authz_init_builtin_roles(GV_AuthzManager *authz) {
     if (!authz) return -1;
-
-    if (authz_define_role(authz, "admin", GV_PERM_ALL, NULL, 0) != 0) {
-        return -1;
-    }
-
-    if (authz_define_role(authz, "writer", GV_PERM_READ | GV_PERM_WRITE, NULL, 0) != 0) {
-        return -1;
-    }
-
-    if (authz_define_role(authz, "reader", GV_PERM_READ, NULL, 0) != 0) {
-        return -1;
-    }
-
-    return 0;
+    if (authz_define_role(authz, "admin", GV_PERM_ALL, NULL, 0) != 0) return -1;
+    if (authz_define_role(authz, "writer", GV_PERM_READ | GV_PERM_WRITE, NULL, 0) != 0) return -1;
+    return authz_define_role(authz, "reader", GV_PERM_READ, NULL, 0);
 }
 
 const char *authz_permission_string(GV_Permission permission) {
@@ -522,5 +236,14 @@ const char *authz_permission_string(GV_Permission permission) {
         case GV_PERM_ADMIN: return "admin";
         case GV_PERM_ALL: return "all";
         default: return "unknown";
+    }
+}
+
+GV_Permission authz_scope_permissions(GV_AuthScope scope) {
+    switch (scope) {
+        case GV_SCOPE_ADMIN:     return GV_PERM_ALL;
+        case GV_SCOPE_READ_ONLY: return GV_PERM_READ;
+        case GV_SCOPE_READ_WRITE:
+        default:                 return (GV_Permission)(GV_PERM_READ | GV_PERM_WRITE | GV_PERM_DELETE);
     }
 }

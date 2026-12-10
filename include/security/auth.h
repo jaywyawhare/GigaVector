@@ -23,8 +23,9 @@ typedef enum {
 
 /** Authorization scope granted to a credential. */
 typedef enum {
-    GV_SCOPE_READ_WRITE = 0,        /**< Full access (default). */
-    GV_SCOPE_READ_ONLY  = 1         /**< Reads/search only; mutations forbidden. */
+    GV_SCOPE_READ_WRITE = 0,        /**< Reads and data writes/deletes (default); no admin ops. */
+    GV_SCOPE_READ_ONLY  = 1,        /**< Reads/search only; mutations forbidden. */
+    GV_SCOPE_ADMIN      = 2         /**< Everything, including admin ops. */
 } GV_AuthScope;
 
 typedef enum {
@@ -237,6 +238,54 @@ int auth_sha256(const void *data, size_t len, unsigned char *hash_out);
  * @param hex_out Output buffer (2 * hash_len + 1).
  */
 void auth_to_hex(const unsigned char *hash, size_t hash_len, char *hex_out);
+
+/** @brief Incremental SHA-256 state. */
+typedef struct {
+    uint8_t data[64];
+    uint32_t datalen;
+    uint64_t bitlen;
+    uint32_t state[8];
+} GV_Sha256Ctx;
+
+/** @brief HMAC-SHA256 key schedule: hash states after absorbing K^ipad and K^opad. */
+typedef struct {
+    GV_Sha256Ctx inner;
+    GV_Sha256Ctx outer;
+} GV_HmacSha256Key;
+
+/** @brief Reset @p ctx to the SHA-256 initial state. */
+void auth_sha256_init(GV_Sha256Ctx *ctx);
+
+/** @brief Absorb @p len bytes of @p data into @p ctx. */
+void auth_sha256_update(GV_Sha256Ctx *ctx, const void *data, size_t len);
+
+/** @brief Finish @p ctx and write the 32-byte digest to @p hash_out. */
+void auth_sha256_final(GV_Sha256Ctx *ctx, unsigned char *hash_out);
+
+/** @brief Precompute the HMAC-SHA256 inner/outer states for @p key (RFC 2104). */
+void auth_hmac_sha256_key(GV_HmacSha256Key *hk, const unsigned char *key, size_t key_len);
+
+/** @brief Start an HMAC: copy the prepared inner state into @p work. */
+void auth_hmac_sha256_begin(const GV_HmacSha256Key *hk, GV_Sha256Ctx *work);
+
+/** @brief Finish an HMAC begun with auth_hmac_sha256_begin, writing 32 bytes to @p mac_out. */
+void auth_hmac_sha256_end(const GV_HmacSha256Key *hk, GV_Sha256Ctx *work, unsigned char *mac_out);
+
+/** @brief One-shot HMAC-SHA256 of @p data under a prepared key. */
+void auth_hmac_sha256(const GV_HmacSha256Key *hk, const void *data, size_t len,
+                      unsigned char *mac_out);
+
+/** @brief Generate a JWT carrying a space-separated "scope" claim for @p scope. */
+int auth_generate_jwt_scoped(GV_AuthManager *auth, const char *subject,
+                             uint64_t expires_in, GV_AuthScope scope,
+                             char *token_out, size_t token_size);
+
+/** @brief Map a JWT "scope"/"role" claim to a GV_AuthScope; unknown values map to read-only. */
+GV_AuthScope auth_scope_from_claim(const char *scope_claim, const char *role_claim);
+
+/** @brief auth_authenticate's decision without allocating an identity; *scope_out gets the credential scope. */
+GV_AuthResult auth_authenticate_scope(GV_AuthManager *auth, const char *credential,
+                                      GV_AuthScope *scope_out);
 
 #ifdef __cplusplus
 }

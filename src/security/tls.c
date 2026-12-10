@@ -18,6 +18,10 @@
 #include <stdio.h>
 
 #ifdef GV_HAVE_OPENSSL
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <time.h>
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -190,10 +194,32 @@ int tls_read(void *tls_conn, void *buf, size_t len) {
     return n;
 }
 
+/** @brief SSL_write with SIGPIPE blocked for this thread, so a dropped peer yields EPIPE instead of killing the process. */
+static int tls_ssl_write_nosigpipe(SSL *ssl, const void *buf, int len) {
+    sigset_t block, old, pending;
+    sigemptyset(&block);
+    sigaddset(&block, SIGPIPE);
+    sigpending(&pending);
+    int was_pending = sigismember(&pending, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &block, &old) != 0) return SSL_write(ssl, buf, len);
+    int n = SSL_write(ssl, buf, len);
+    int saved = errno;
+    if (n <= 0 && !was_pending) {
+        sigpending(&pending);
+        if (sigismember(&pending, SIGPIPE)) {
+            struct timespec zero = {0, 0};
+            while (sigtimedwait(&block, NULL, &zero) == -1 && errno == EINTR) {}
+        }
+    }
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = saved;
+    return n;
+}
+
 int tls_write(void *tls_conn, const void *buf, size_t len) {
     if (!tls_conn || !buf || len == 0) return -1;
     if (len > INT_MAX) len = INT_MAX;  /* (int)len must not truncate/go negative */
-    int n = SSL_write((SSL *)tls_conn, buf, (int)len);
+    int n = tls_ssl_write_nosigpipe((SSL *)tls_conn, buf, (int)len);
     if (n <= 0) return -1;
     return n;
 }
@@ -203,6 +229,66 @@ void tls_close_conn(void *tls_conn) {
     SSL *ssl = (SSL *)tls_conn;
     SSL_shutdown(ssl);
     SSL_free(ssl);
+}
+
+int tls_accept_nb(GV_TLSContext *ctx, int client_fd, void **tls_conn) {
+    if (!ctx || !tls_conn || client_fd < 0) return -1;
+    SSL *ssl = SSL_new(ctx->ssl_ctx);
+    if (!ssl) {
+        tls_log_errors("SSL_new");
+        return -1;
+    }
+    if (SSL_set_fd(ssl, client_fd) != 1) {
+        tls_log_errors("SSL_set_fd");
+        SSL_free(ssl);
+        return -1;
+    }
+    SSL_set_accept_state(ssl);
+    *tls_conn = ssl;
+    return 0;
+}
+
+/** @brief Map an SSL_get_error() outcome to the GV_TLS_* non-blocking codes. */
+static int tls_nb_status(SSL *ssl, int ret) {
+    switch (SSL_get_error(ssl, ret)) {
+        case SSL_ERROR_WANT_READ:   return GV_TLS_WANT_READ;
+        case SSL_ERROR_WANT_WRITE:  return GV_TLS_WANT_WRITE;
+        case SSL_ERROR_ZERO_RETURN: return 0;
+        default:
+            ERR_clear_error();
+            return -1;
+    }
+}
+
+int tls_handshake_nb(void *tls_conn) {
+    if (!tls_conn) return -1;
+    SSL *ssl = (SSL *)tls_conn;
+    int ret = SSL_do_handshake(ssl);
+    if (ret == 1) return 1;
+    int st = tls_nb_status(ssl, ret);
+    return st == 0 ? -1 : st;
+}
+
+int tls_read_nb(void *tls_conn, void *buf, size_t len) {
+    if (!tls_conn || !buf || len == 0) return -1;
+    if (len > INT_MAX) len = INT_MAX;
+    int n = SSL_read((SSL *)tls_conn, buf, (int)len);
+    return n > 0 ? n : tls_nb_status((SSL *)tls_conn, n);
+}
+
+int tls_write_nb(void *tls_conn, const void *buf, size_t len) {
+    if (!tls_conn || !buf || len == 0) return -1;
+    if (len > INT_MAX) len = INT_MAX;
+    int n = tls_ssl_write_nosigpipe((SSL *)tls_conn, buf, (int)len);
+    if (n > 0) return n;
+    int st = tls_nb_status((SSL *)tls_conn, n);
+    return st == 0 ? -1 : st;
+}
+
+size_t tls_pending(void *tls_conn) {
+    if (!tls_conn) return 0;
+    int n = SSL_pending((SSL *)tls_conn);
+    return n > 0 ? (size_t)n : 0;
 }
 
 int tls_get_peer_cn(void *tls_conn, char *buf, size_t buf_size) {
@@ -324,6 +410,37 @@ int tls_write(void *tls_conn, const void *buf, size_t len) {
 
 void tls_close_conn(void *tls_conn) {
     (void)tls_conn;
+}
+
+int tls_accept_nb(GV_TLSContext *ctx, int client_fd, void **tls_conn) {
+    (void)ctx;
+    (void)client_fd;
+    (void)tls_conn;
+    return -1;
+}
+
+int tls_handshake_nb(void *tls_conn) {
+    (void)tls_conn;
+    return -1;
+}
+
+int tls_read_nb(void *tls_conn, void *buf, size_t len) {
+    (void)tls_conn;
+    (void)buf;
+    (void)len;
+    return -1;
+}
+
+int tls_write_nb(void *tls_conn, const void *buf, size_t len) {
+    (void)tls_conn;
+    (void)buf;
+    (void)len;
+    return -1;
+}
+
+size_t tls_pending(void *tls_conn) {
+    (void)tls_conn;
+    return 0;
 }
 
 int tls_get_peer_cn(void *tls_conn, char *buf, size_t buf_size) {

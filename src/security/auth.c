@@ -32,6 +32,8 @@
 typedef struct {
     char key_id[KEY_ID_LEN * 2 + 1];
     char key_hash[HASH_LEN * 2 + 1];
+    unsigned char key_hash_raw[HASH_LEN];
+    int key_hash_raw_valid;
     char *description;
     uint64_t created_at;
     uint64_t expires_at;
@@ -48,17 +50,6 @@ struct GV_AuthManager {
     size_t key_count;
     pthread_rwlock_t rwlock;
 };
-
-/* Minimal SHA-256 - in production, use OpenSSL or similar */
-
-#define SHA256_BLOCK_SIZE 32
-
-typedef struct {
-    uint8_t data[64];
-    uint32_t datalen;
-    uint64_t bitlen;
-    uint32_t state[8];
-} SHA256_CTX;
 
 #define ROTRIGHT(a,b) (((a) >> (b)) | ((a) << (32-(b))))
 #define CH(x,y,z) (((x) & (y)) ^ (~(x) & (z)))
@@ -79,7 +70,7 @@ static const uint32_t k[64] = {
     0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
 };
 
-static void sha256_init(SHA256_CTX *ctx) {
+void auth_sha256_init(GV_Sha256Ctx *ctx) {
     ctx->datalen = 0;
     ctx->bitlen = 0;
     ctx->state[0] = 0x6a09e667;
@@ -92,7 +83,8 @@ static void sha256_init(SHA256_CTX *ctx) {
     ctx->state[7] = 0x5be0cd19;
 }
 
-static void sha256_transform(SHA256_CTX *ctx, const uint8_t data[]) {
+/** @brief Compress one 64-byte block into @p ctx->state. */
+static void sha256_transform(GV_Sha256Ctx *ctx, const uint8_t data[]) {
     uint32_t a, b, c, d, e, f, g, h, i, j, t1, t2, m[64];
 
     for (i = 0, j = 0; i < 16; ++i, j += 4)
@@ -115,20 +107,34 @@ static void sha256_transform(SHA256_CTX *ctx, const uint8_t data[]) {
     ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
 }
 
-static void sha256_update(SHA256_CTX *ctx, const uint8_t data[], size_t len) {
-    uint32_t i;
-    for (i = 0; i < len; ++i) {
-        ctx->data[ctx->datalen] = data[i];
-        ctx->datalen++;
-        if (ctx->datalen == 64) {
-            sha256_transform(ctx, ctx->data);
-            ctx->bitlen += 512;
-            ctx->datalen = 0;
-        }
+void auth_sha256_update(GV_Sha256Ctx *ctx, const void *data, size_t len) {
+    if (len == 0) return;
+    const uint8_t *p = (const uint8_t *)data;
+    if (ctx->datalen > 0) {
+        size_t take = 64 - ctx->datalen;
+        if (take > len) take = len;
+        memcpy(ctx->data + ctx->datalen, p, take);
+        ctx->datalen += (uint32_t)take;
+        p += take;
+        len -= take;
+        if (ctx->datalen < 64) return;
+        sha256_transform(ctx, ctx->data);
+        ctx->bitlen += 512;
+        ctx->datalen = 0;
+    }
+    while (len >= 64) {
+        sha256_transform(ctx, p);
+        ctx->bitlen += 512;
+        p += 64;
+        len -= 64;
+    }
+    if (len > 0) {
+        memcpy(ctx->data, p, len);
+        ctx->datalen = (uint32_t)len;
     }
 }
 
-static void sha256_final(SHA256_CTX *ctx, uint8_t hash[]) {
+void auth_sha256_final(GV_Sha256Ctx *ctx, unsigned char *hash) {
     uint32_t i = ctx->datalen;
 
     if (ctx->datalen < 56) {
@@ -167,12 +173,51 @@ static void sha256_final(SHA256_CTX *ctx, uint8_t hash[]) {
 int auth_sha256(const void *data, size_t len, unsigned char *hash_out) {
     if (!data || !hash_out) return -1;
 
-    SHA256_CTX ctx;
-    sha256_init(&ctx);
-    sha256_update(&ctx, (const uint8_t *)data, len);
-    sha256_final(&ctx, hash_out);
+    GV_Sha256Ctx ctx;
+    auth_sha256_init(&ctx);
+    auth_sha256_update(&ctx, data, len);
+    auth_sha256_final(&ctx, hash_out);
 
     return 0;
+}
+
+void auth_hmac_sha256_key(GV_HmacSha256Key *hk, const unsigned char *key, size_t key_len) {
+    unsigned char block[64];
+    unsigned char pad[64];
+    memset(block, 0, sizeof(block));
+    if (key_len > 64) {
+        auth_sha256(key, key_len, block);
+    } else if (key_len > 0) {
+        memcpy(block, key, key_len);
+    }
+    for (int i = 0; i < 64; i++) pad[i] = block[i] ^ 0x36;
+    auth_sha256_init(&hk->inner);
+    auth_sha256_update(&hk->inner, pad, 64);
+    for (int i = 0; i < 64; i++) pad[i] = block[i] ^ 0x5c;
+    auth_sha256_init(&hk->outer);
+    auth_sha256_update(&hk->outer, pad, 64);
+    gv_secure_zero(block, sizeof(block));
+    gv_secure_zero(pad, sizeof(pad));
+}
+
+void auth_hmac_sha256_begin(const GV_HmacSha256Key *hk, GV_Sha256Ctx *work) {
+    *work = hk->inner;
+}
+
+void auth_hmac_sha256_end(const GV_HmacSha256Key *hk, GV_Sha256Ctx *work, unsigned char *mac_out) {
+    unsigned char inner_hash[32];
+    auth_sha256_final(work, inner_hash);
+    GV_Sha256Ctx outer = hk->outer;
+    auth_sha256_update(&outer, inner_hash, 32);
+    auth_sha256_final(&outer, mac_out);
+}
+
+void auth_hmac_sha256(const GV_HmacSha256Key *hk, const void *data, size_t len,
+                      unsigned char *mac_out) {
+    GV_Sha256Ctx work;
+    auth_hmac_sha256_begin(hk, &work);
+    auth_sha256_update(&work, data, len);
+    auth_hmac_sha256_end(hk, &work, mac_out);
 }
 
 void auth_to_hex(const unsigned char *hash, size_t hash_len, char *hex_out) {
@@ -182,6 +227,34 @@ void auth_to_hex(const unsigned char *hash, size_t hash_len, char *hex_out) {
         hex_out[i * 2 + 1] = hex_chars[hash[i] & 0x0f];
     }
     hex_out[hash_len * 2] = '\0';
+}
+
+static const uint8_t hex_lut[256] = {
+    ['0'] = 1, ['1'] = 2, ['2'] = 3, ['3'] = 4, ['4'] = 5,
+    ['5'] = 6, ['6'] = 7, ['7'] = 8, ['8'] = 9, ['9'] = 10,
+    ['a'] = 11, ['b'] = 12, ['c'] = 13, ['d'] = 14, ['e'] = 15, ['f'] = 16,
+    ['A'] = 11, ['B'] = 12, ['C'] = 13, ['D'] = 14, ['E'] = 15, ['F'] = 16,
+};
+
+/** @brief Decode 2*@p len hex chars into @p out; returns 0 on success, -1 on a non-hex char. */
+static int hex_decode(const char *hex, size_t len, unsigned char *out) {
+    unsigned int bad = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t hi = hex_lut[(unsigned char)hex[i * 2]];
+        uint8_t lo = hex_lut[(unsigned char)hex[i * 2 + 1]];
+        bad |= (hi == 0) | (lo == 0);
+        out[i] = (unsigned char)(((hi - 1) << 4) | ((lo - 1) & 0x0f));
+    }
+    return bad ? -1 : 0;
+}
+
+/** @brief Cache the raw digest of @p entry->key_hash when it is canonical lowercase hex. */
+static void entry_cache_raw_hash(APIKeyEntry *entry) {
+    char canon[HASH_LEN * 2 + 1];
+    entry->key_hash_raw_valid =
+        strlen(entry->key_hash) == HASH_LEN * 2 &&
+        hex_decode(entry->key_hash, HASH_LEN, entry->key_hash_raw) == 0 &&
+        (auth_to_hex(entry->key_hash_raw, HASH_LEN, canon), strcmp(canon, entry->key_hash) == 0);
 }
 
 
@@ -262,6 +335,8 @@ int auth_generate_api_key_scoped(GV_AuthManager *auth, const char *description,
     APIKeyEntry *entry = &auth->keys[auth->key_count];
     strncpy(entry->key_id, key_id_out, sizeof(entry->key_id) - 1);
     auth_to_hex(hash, HASH_LEN, entry->key_hash);
+    memcpy(entry->key_hash_raw, hash, HASH_LEN);
+    entry->key_hash_raw_valid = 1;
     entry->description = description ? gv_dup_cstr(description) : NULL;
     entry->created_at = (uint64_t)time(NULL);
     entry->expires_at = expires_at;
@@ -289,6 +364,7 @@ int auth_add_api_key(GV_AuthManager *auth, const char *key_id,
     APIKeyEntry *entry = &auth->keys[auth->key_count];
     strncpy(entry->key_id, key_id, sizeof(entry->key_id) - 1);
     strncpy(entry->key_hash, key_hash, sizeof(entry->key_hash) - 1);
+    entry_cache_raw_hash(entry);
     entry->description = description ? gv_dup_cstr(description) : NULL;
     entry->created_at = (uint64_t)time(NULL);
     entry->expires_at = expires_at;
@@ -360,64 +436,63 @@ void auth_free_api_keys(GV_APIKey *keys, size_t count) {
     gv_free(keys);
 }
 
-GV_AuthResult auth_verify_api_key(GV_AuthManager *auth, const char *api_key,
-                                      GV_Identity *identity) {
+/** @brief Shared API-key verification; fills @p identity and/or @p scope_out on success. */
+static GV_AuthResult api_key_verify(GV_AuthManager *auth, const char *api_key,
+                                    GV_Identity *identity, GV_AuthScope *scope_out) {
     if (!auth || !api_key) return GV_AUTH_MISSING;
 
     size_t key_len = strlen(api_key);
     if (key_len != KEY_LEN * 2) return GV_AUTH_INVALID_FORMAT;
 
     unsigned char key_bytes[KEY_LEN];
-    for (size_t i = 0; i < KEY_LEN; i++) {
-        unsigned int byte;
-        /* NOLINTNEXTLINE(cert-err34-c): return value is validated (!= 1). */
-        if (sscanf(api_key + i * 2, "%2x", &byte) != 1) {
-            return GV_AUTH_INVALID_FORMAT;
-        }
-        key_bytes[i] = (unsigned char)byte;
+    if (hex_decode(api_key, KEY_LEN, key_bytes) != 0) {
+        return GV_AUTH_INVALID_FORMAT;
     }
 
     unsigned char hash[HASH_LEN];
     auth_sha256(key_bytes, KEY_LEN, hash);
-    char hash_hex[HASH_LEN * 2 + 1];
-    auth_to_hex(hash, HASH_LEN, hash_hex);
+    gv_secure_zero(key_bytes, sizeof(key_bytes));
 
     pthread_rwlock_rdlock(&auth->rwlock);
 
     uint64_t now = (uint64_t)time(NULL);
 
     for (size_t i = 0; i < auth->key_count; i++) {
-        /* Constant-time compare of the stored vs presented key hash (both are
-         * HASH_LEN*2 hex chars) so response timing can't leak how many leading
-         * digits of a stored hash a guess matched. */
-        if (crypto_constant_time_compare((const unsigned char *)auth->keys[i].key_hash,
-                                         (const unsigned char *)hash_hex,
-                                         HASH_LEN * 2) == 0) {
-            if (!auth->keys[i].enabled) {
-                pthread_rwlock_unlock(&auth->rwlock);
-                return GV_AUTH_INVALID_KEY;
-            }
-            if (auth->keys[i].expires_at > 0 && auth->keys[i].expires_at < now) {
-                pthread_rwlock_unlock(&auth->rwlock);
-                return GV_AUTH_EXPIRED;
-            }
-
-            if (identity) {
-                memset(identity, 0, sizeof(*identity));
-                identity->key_id = gv_dup_cstr(auth->keys[i].key_id);
-                identity->subject = gv_dup_cstr(auth->keys[i].key_id);
-                identity->auth_time = now;
-                identity->expires_at = auth->keys[i].expires_at;
-                identity->scope = auth->keys[i].scope;
-            }
-
-            pthread_rwlock_unlock(&auth->rwlock);
-            return GV_AUTH_SUCCESS;
+        const APIKeyEntry *entry = &auth->keys[i];
+        if (!entry->key_hash_raw_valid ||
+            crypto_constant_time_compare(entry->key_hash_raw, hash, HASH_LEN) != 0) {
+            continue;
         }
+        if (!entry->enabled) {
+            pthread_rwlock_unlock(&auth->rwlock);
+            return GV_AUTH_INVALID_KEY;
+        }
+        if (entry->expires_at > 0 && entry->expires_at < now) {
+            pthread_rwlock_unlock(&auth->rwlock);
+            return GV_AUTH_EXPIRED;
+        }
+
+        if (identity) {
+            memset(identity, 0, sizeof(*identity));
+            identity->key_id = gv_dup_cstr(entry->key_id);
+            identity->subject = gv_dup_cstr(entry->key_id);
+            identity->auth_time = now;
+            identity->expires_at = entry->expires_at;
+            identity->scope = entry->scope;
+        }
+        if (scope_out) *scope_out = entry->scope;
+
+        pthread_rwlock_unlock(&auth->rwlock);
+        return GV_AUTH_SUCCESS;
     }
 
     pthread_rwlock_unlock(&auth->rwlock);
     return GV_AUTH_INVALID_KEY;
+}
+
+GV_AuthResult auth_verify_api_key(GV_AuthManager *auth, const char *api_key,
+                                      GV_Identity *identity) {
+    return api_key_verify(auth, api_key, identity, NULL);
 }
 
 /* Minimal JSON string extraction for JWT claims */
@@ -467,8 +542,51 @@ static int jwt_header_alg_is_hs256(const char *token, const char *dot1) {
     return 0;
 }
 
+/** @brief Case-sensitive whole-word search for @p word in a space-separated list. */
+static int claim_has_word(const char *list, const char *word) {
+    size_t wl = strlen(word);
+    for (const char *p = list; *p; ) {
+        while (*p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        if ((size_t)(e - p) == wl && strncmp(p, word, wl) == 0) return 1;
+        p = e;
+    }
+    return 0;
+}
+
+GV_AuthScope auth_scope_from_claim(const char *scope_claim, const char *role_claim) {
+    if (scope_claim) {
+        if (claim_has_word(scope_claim, "admin")) return GV_SCOPE_ADMIN;
+        if (claim_has_word(scope_claim, "write")) return GV_SCOPE_READ_WRITE;
+        return GV_SCOPE_READ_ONLY;
+    }
+    if (role_claim) {
+        if (strcmp(role_claim, "admin") == 0) return GV_SCOPE_ADMIN;
+        if (strcmp(role_claim, "writer") == 0) return GV_SCOPE_READ_WRITE;
+        return GV_SCOPE_READ_ONLY;
+    }
+    return GV_SCOPE_READ_WRITE;
+}
+
+/** @brief Scope carried by a verified JWT payload ("scope" wins over "role"). */
+static GV_AuthScope jwt_payload_scope(const char *payload_json) {
+    char scope[256], role[64];
+    int has_scope = gv_json_extract_string(payload_json, "scope", scope, sizeof(scope)) == 0;
+    int has_role = gv_json_extract_string(payload_json, "role", role, sizeof(role)) == 0;
+    return auth_scope_from_claim(has_scope ? scope : NULL, has_role ? role : NULL);
+}
+
+static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
+                                GV_Identity *identity, GV_AuthScope *scope_out);
+
 GV_AuthResult auth_verify_jwt(GV_AuthManager *auth, const char *token,
                                   GV_Identity *identity) {
+    return jwt_verify(auth, token, identity, NULL);
+}
+
+static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
+                                GV_Identity *identity, GV_AuthScope *scope_out) {
     if (!auth || !token) return GV_AUTH_MISSING;
 
     /* JWT has three dot-separated segments: header.payload.signature */
@@ -500,42 +618,14 @@ GV_AuthResult auth_verify_jwt(GV_AuthManager *auth, const char *token,
 
     size_t signed_len = (size_t)(dot2 - token);
 
-    unsigned char key_ipad[64], key_opad[64];
-    memset(key_ipad, 0x36, 64);
-    memset(key_opad, 0x5c, 64);
-
     size_t secret_len = auth->config.jwt.secret_len;
     if (secret_len == 0) secret_len = strlen(auth->config.jwt.secret);
 
-    /* RFC 2104: keys longer than block size must be hashed first */
-    unsigned char hashed_key[32];
-    const unsigned char *key_bytes = (const unsigned char *)auth->config.jwt.secret;
-    size_t key_xor_len = secret_len;
-    if (secret_len > 64) {
-        SHA256_CTX kctx;
-        sha256_init(&kctx);
-        sha256_update(&kctx, key_bytes, secret_len);
-        sha256_final(&kctx, hashed_key);
-        key_bytes = hashed_key;
-        key_xor_len = 32;
-    }
-    for (size_t i = 0; i < key_xor_len; i++) {
-        key_ipad[i] ^= key_bytes[i];
-        key_opad[i] ^= key_bytes[i];
-    }
-
-    unsigned char inner_hash[32];
-    SHA256_CTX ctx;
-    sha256_init(&ctx);
-    sha256_update(&ctx, key_ipad, 64);
-    sha256_update(&ctx, (const uint8_t *)token, signed_len);
-    sha256_final(&ctx, inner_hash);
-
+    GV_HmacSha256Key hk;
+    auth_hmac_sha256_key(&hk, (const unsigned char *)auth->config.jwt.secret, secret_len);
     unsigned char expected_sig[32];
-    sha256_init(&ctx);
-    sha256_update(&ctx, key_opad, 64);
-    sha256_update(&ctx, inner_hash, 32);
-    sha256_final(&ctx, expected_sig);
+    auth_hmac_sha256(&hk, token, signed_len, expected_sig);
+    gv_secure_zero(&hk, sizeof(hk));
 
     const char *sig_start = dot2 + 1;
     size_t sig_b64_len = strlen(sig_start);
@@ -607,8 +697,12 @@ GV_AuthResult auth_verify_jwt(GV_AuthManager *auth, const char *token,
         }
     }
 
+    GV_AuthScope scope = jwt_payload_scope(payload_json);
+    if (scope_out) *scope_out = scope;
+
     if (identity) {
         memset(identity, 0, sizeof(*identity));
+        identity->scope = scope;
 
         char sub[256] = {0};
         if (gv_json_extract_string(payload_json, "sub", sub, sizeof(sub)) == 0) {
@@ -652,6 +746,23 @@ GV_AuthResult auth_authenticate(GV_AuthManager *auth, const char *credential,
     }
 }
 
+GV_AuthResult auth_authenticate_scope(GV_AuthManager *auth, const char *credential,
+                                      GV_AuthScope *scope_out) {
+    GV_AuthScope scope = GV_SCOPE_READ_WRITE;
+    GV_AuthResult r;
+    if (!auth || !credential || credential[0] == '\0') {
+        r = GV_AUTH_MISSING;
+    } else if (auth->config.type == GV_AUTH_NONE) {
+        r = GV_AUTH_SUCCESS;
+    } else if (strchr(credential, '.') != NULL) {
+        r = jwt_verify(auth, credential, NULL, &scope);
+    } else {
+        r = api_key_verify(auth, credential, NULL, &scope);
+    }
+    if (scope_out) *scope_out = scope;
+    return r;
+}
+
 void auth_free_identity(GV_Identity *identity) {
     if (!identity) return;
     gv_free(identity->subject);
@@ -679,8 +790,24 @@ static size_t base64url_encode(const void *data, size_t len, char *out) {
     return out_len;
 }
 
+static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expires_in,
+                        const char *scope_claim, char *token_out, size_t token_size);
+
 int auth_generate_jwt(GV_AuthManager *auth, const char *subject,
                           uint64_t expires_in, char *token_out, size_t token_size) {
+    return jwt_generate(auth, subject, expires_in, NULL, token_out, token_size);
+}
+
+int auth_generate_jwt_scoped(GV_AuthManager *auth, const char *subject,
+                             uint64_t expires_in, GV_AuthScope scope,
+                             char *token_out, size_t token_size) {
+    const char *claim = scope == GV_SCOPE_ADMIN ? "read write admin"
+                      : scope == GV_SCOPE_READ_ONLY ? "read" : "read write";
+    return jwt_generate(auth, subject, expires_in, claim, token_out, token_size);
+}
+
+static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expires_in,
+                        const char *scope_claim, char *token_out, size_t token_size) {
     if (!auth || !subject || !token_out || token_size < 256) return -1;
     if (!auth->config.jwt.secret) return -1;
     {   /* Refuse to sign with an empty secret (forgeable - see auth_verify_jwt). */
@@ -714,9 +841,13 @@ int auth_generate_jwt(GV_AuthManager *auth, const char *subject,
     }
 
     char payload[512];
-    int payload_written = snprintf(payload, sizeof(payload),
-             "{\"sub\":\"%s\",\"iat\":%llu,\"exp\":%llu}",
-             safe_subject, (unsigned long long)now, (unsigned long long)exp);
+    int payload_written = scope_claim
+        ? snprintf(payload, sizeof(payload),
+                   "{\"sub\":\"%s\",\"iat\":%llu,\"exp\":%llu,\"scope\":\"%s\"}",
+                   safe_subject, (unsigned long long)now, (unsigned long long)exp, scope_claim)
+        : snprintf(payload, sizeof(payload),
+                   "{\"sub\":\"%s\",\"iat\":%llu,\"exp\":%llu}",
+                   safe_subject, (unsigned long long)now, (unsigned long long)exp);
     if (payload_written < 0 || (size_t)payload_written >= sizeof(payload)) {
         return -1;  /* payload truncated */
     }
@@ -732,40 +863,14 @@ int auth_generate_jwt(GV_AuthManager *auth, const char *subject,
         return -1;  /* signing input truncated */
     }
 
-    unsigned char key_ipad[64], key_opad[64];
-    memset(key_ipad, 0x36, 64);
-    memset(key_opad, 0x5c, 64);
-
-    /* RFC 2104: keys longer than block size must be hashed first */
-    unsigned char hashed_sign_key[32];
-    const unsigned char *sign_key_bytes = (const unsigned char *)auth->config.jwt.secret;
     size_t sign_key_len = auth->config.jwt.secret_len;
     if (sign_key_len == 0) sign_key_len = strlen(auth->config.jwt.secret);
-    if (sign_key_len > 64) {
-        SHA256_CTX kctx;
-        sha256_init(&kctx);
-        sha256_update(&kctx, sign_key_bytes, sign_key_len);
-        sha256_final(&kctx, hashed_sign_key);
-        sign_key_bytes = hashed_sign_key;
-        sign_key_len = 32;
-    }
-    for (size_t i = 0; i < sign_key_len; i++) {
-        key_ipad[i] ^= sign_key_bytes[i];
-        key_opad[i] ^= sign_key_bytes[i];
-    }
 
-    unsigned char inner_hash[32];
-    SHA256_CTX ctx;
-    sha256_init(&ctx);
-    sha256_update(&ctx, key_ipad, 64);
-    sha256_update(&ctx, (uint8_t *)sig_input, strlen(sig_input));
-    sha256_final(&ctx, inner_hash);
-
+    GV_HmacSha256Key hk;
+    auth_hmac_sha256_key(&hk, (const unsigned char *)auth->config.jwt.secret, sign_key_len);
     unsigned char signature[32];
-    sha256_init(&ctx);
-    sha256_update(&ctx, key_opad, 64);
-    sha256_update(&ctx, inner_hash, 32);
-    sha256_final(&ctx, signature);
+    auth_hmac_sha256(&hk, sig_input, strlen(sig_input), signature);
+    gv_secure_zero(&hk, sizeof(hk));
 
     char sig_b64[64];
     base64url_encode(signature, 32, sig_b64);
