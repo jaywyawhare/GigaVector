@@ -19,14 +19,13 @@ struct GV_Tokenizer {
     GV_TokenizerConfig config;
 };
 
-static const char *STOPWORDS[] = {
+static const char *const STOPWORDS[] = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
     "has", "he", "in", "is", "it", "its", "of", "on", "or", "that",
-    "the", "to", "was", "were", "will", "with", "you", "your",
-    NULL
+    "the", "to", "was", "were", "will", "with", "you", "your"
 };
 
-#define STOPWORDS_COUNT (sizeof(STOPWORDS) / sizeof(STOPWORDS[0]) - 1)
+#define STOPWORDS_COUNT (sizeof(STOPWORDS) / sizeof(STOPWORDS[0]))
 
 static const GV_TokenizerConfig DEFAULT_CONFIG = {
     .type = GV_TOKENIZER_SIMPLE,
@@ -71,94 +70,94 @@ static int token_list_grow(GV_TokenList *list) {
     return 0;
 }
 
-static int add_token(GV_TokenList *list, const char *start, size_t len,
-                     size_t position, size_t offset_start, size_t offset_end,
-                     const GV_TokenizerConfig *config) {
-    if (len < config->min_token_length || len > config->max_token_length) {
-        return 0;
-    }
+/** @brief Default stopword predicate for tokenizer_analyze. */
+static int default_stopword(void *ctx, const char *word) {
+    (void)ctx;
+    return is_stopword(word);
+}
 
-    if (list->count >= list->capacity) {
-        if (token_list_grow(list) != 0) return -1;
-    }
+int tokenizer_analyze(const GV_TokenizerConfig *config, const char *text,
+                      size_t text_len, GV_StopwordFn stopword, void *stop_ctx,
+                      GV_TokenSink sink, void *sink_ctx) {
+    if (!text || !sink) return -1;
+    const GV_TokenizerConfig *cfg = config ? config : &DEFAULT_CONFIG;
+    if (text_len == 0) text_len = strlen(text);
+    if (cfg->remove_stopwords && !stopword) stopword = default_stopword;
 
+    int (*is_token_char)(char) = cfg->type == GV_TOKENIZER_WHITESPACE
+                                     ? is_token_char_whitespace
+                                     : is_token_char_simple;
+
+    char stack_buf[256];
+    char *heap_buf = NULL;
+    size_t heap_cap = 0;
+    size_t position = 0;
+    size_t i = 0;
+    int rc = 0;
+
+    while (i < text_len) {
+        while (i < text_len && !is_token_char(text[i])) i++;
+        if (i >= text_len) break;
+        size_t start = i;
+        while (i < text_len && is_token_char(text[i])) i++;
+        size_t len = i - start;
+
+        if (len >= cfg->min_token_length && len <= cfg->max_token_length) {
+            char *word = stack_buf;
+            if (len >= sizeof(stack_buf)) {
+                if (len >= heap_cap) {
+                    char *nb = gv_realloc(heap_buf, len + 1);
+                    if (!nb) { rc = -1; break; }
+                    heap_buf = nb;
+                    heap_cap = len + 1;
+                }
+                word = heap_buf;
+            }
+            if (cfg->lowercase) {
+                for (size_t j = 0; j < len; j++)
+                    word[j] = (char)tolower((unsigned char)text[start + j]);
+            } else {
+                memcpy(word, text + start, len);
+            }
+            word[len] = '\0';
+
+            if (!(stopword && stopword(stop_ctx, word)) &&
+                sink(sink_ctx, word, len, position, start, i) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+        position++;
+    }
+    gv_free(heap_buf);
+    return rc;
+}
+
+/** @brief tokenizer_analyze sink that appends to a GV_TokenList. */
+static int list_sink(void *ctx, const char *word, size_t len, size_t position,
+                     size_t offset_start, size_t offset_end) {
+    GV_TokenList *list = (GV_TokenList *)ctx;
+    if (list->count >= list->capacity && token_list_grow(list) != 0) return -1;
     char *text = gv_alloc(len + 1);
     if (!text) return -1;
-
-    if (config->lowercase) {
-        for (size_t i = 0; i < len; i++) {
-            text[i] = (char)tolower((unsigned char)start[i]);
-        }
-    } else {
-        memcpy(text, start, len);
-    }
-    text[len] = '\0';
-
-    if (config->remove_stopwords && is_stopword(text)) {
-        gv_free(text);
-        return 0;
-    }
-
+    memcpy(text, word, len + 1);
     GV_Token *token = &list->tokens[list->count++];
     token->text = text;
     token->position = position;
     token->offset_start = offset_start;
     token->offset_end = offset_end;
-
     return 0;
 }
 
 int tokenizer_tokenize(GV_Tokenizer *tokenizer, const char *text,
                           size_t text_len, GV_TokenList *result) {
     if (!tokenizer || !text || !result) return -1;
-
     memset(result, 0, sizeof(*result));
-
-    if (text_len == 0) {
-        text_len = strlen(text);
+    if (tokenizer_analyze(&tokenizer->config, text, text_len, NULL, NULL,
+                          list_sink, result) != 0) {
+        token_list_free(result);
+        return -1;
     }
-
-    if (text_len == 0) return 0;
-
-    int (*is_token_char)(char);
-    switch (tokenizer->config.type) {
-        case GV_TOKENIZER_WHITESPACE:
-            is_token_char = is_token_char_whitespace;
-            break;
-        case GV_TOKENIZER_SIMPLE:
-        case GV_TOKENIZER_STANDARD:
-        default:
-            is_token_char = is_token_char_simple;
-            break;
-    }
-
-    size_t position = 0;
-    size_t i = 0;
-
-    while (i < text_len) {
-        while (i < text_len && !is_token_char(text[i])) {
-            i++;
-        }
-
-        if (i >= text_len) break;
-
-        size_t start = i;
-
-        while (i < text_len && is_token_char(text[i])) {
-            i++;
-        }
-
-        size_t len = i - start;
-        if (len > 0) {
-            if (add_token(result, text + start, len, position,
-                          start, i, &tokenizer->config) != 0) {
-                token_list_free(result);
-                return -1;
-            }
-            position++;
-        }
-    }
-
     return 0;
 }
 
@@ -191,29 +190,34 @@ int token_list_unique(const GV_TokenList *list, char ***unique_tokens, size_t *u
         return 0;
     }
 
+    size_t cap = 16;
+    while (cap < list->count * 2) cap <<= 1;
     char **tokens = gv_alloc(list->count * sizeof(char *));
-    if (!tokens) return -1;
+    char **seen = gv_calloc(cap, sizeof(char *));
+    if (!tokens || !seen) {
+        gv_free(tokens);
+        gv_free(seen);
+        return -1;
+    }
 
     size_t count = 0;
 
     for (size_t i = 0; i < list->count; i++) {
-        int found = 0;
-        for (size_t j = 0; j < count; j++) {
-            if (strcmp(tokens[j], list->tokens[i].text) == 0) {
-                found = 1;
-                break;
-            }
-        }
+        const char *text = list->tokens[i].text;
+        size_t h = hash_str(text) & (cap - 1);
+        while (seen[h] && strcmp(seen[h], text) != 0) h = (h + 1) & (cap - 1);
+        if (seen[h]) continue;
 
-        if (!found) {
-            tokens[count] = gv_dup_cstr(list->tokens[i].text);
-            if (!tokens[count]) {
-                unique_tokens_free(tokens, count);
-                return -1;
-            }
-            count++;
+        tokens[count] = gv_dup_cstr(text);
+        if (!tokens[count]) {
+            gv_free(seen);
+            unique_tokens_free(tokens, count);
+            return -1;
         }
+        seen[h] = tokens[count];
+        count++;
     }
+    gv_free(seen);
 
     if (count < list->count) {
         char **shrunk = gv_realloc(tokens, count * sizeof(char *));
@@ -233,13 +237,12 @@ void unique_tokens_free(char **tokens, size_t count) {
     gv_free(tokens);
 }
 
+/** @brief bsearch comparator matching a word case-insensitively against a stopword entry. */
+static int stopword_cmp(const void *key, const void *entry) {
+    return strcasecmp((const char *)key, *(const char *const *)entry);
+}
+
 int is_stopword(const char *word) {
     if (!word) return 0;
-
-    for (size_t i = 0; i < STOPWORDS_COUNT; i++) {
-        if (strcasecmp(word, STOPWORDS[i]) == 0) {
-            return 1;
-        }
-    }
-    return 0;
+    return bsearch(word, STOPWORDS, STOPWORDS_COUNT, sizeof(STOPWORDS[0]), stopword_cmp) != NULL;
 }

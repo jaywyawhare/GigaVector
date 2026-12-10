@@ -22,15 +22,10 @@
 #include <float.h>
 #include <pthread.h>
 
-/* SIMD headers (compile-time detection) */
-
-#ifdef __AVX2__
+#include "core/config.h"
+#include "core/simd_target.h"
+#if GV_HAVE_TARGET_AVX2
 #include <immintrin.h>
-#endif
-
-#ifdef __SSE4_2__
-#include <nmmintrin.h>
-#include <emmintrin.h>
 #endif
 
 #define GV_LI_MAGIC       "GV_LINT"
@@ -69,11 +64,9 @@ struct GV_LateInteractionIndex {
     pthread_rwlock_t rwlock;
 };
 
-#ifndef __AVX2__
-/**
- * @brief Scalar dot product fallback (used only on non-AVX2 builds; li_dot()
- *        calls the AVX2 path when available, leaving this otherwise unused).
- */
+typedef float (*li_dot_fn)(const float *a, const float *b, size_t dim);
+
+/** Scalar dot product. */
 static float li_dot_scalar(const float *a, const float *b, size_t dim) {
     float sum = 0.0f;
     for (size_t i = 0; i < dim; i++) {
@@ -81,13 +74,10 @@ static float li_dot_scalar(const float *a, const float *b, size_t dim) {
     }
     return sum;
 }
-#endif
 
-#ifdef __AVX2__
-/**
- * @brief AVX2-accelerated dot product.
- */
-static float li_dot_avx2(const float *a, const float *b, size_t dim) {
+#if GV_HAVE_TARGET_AVX2
+/** AVX2/FMA dot product. */
+GV_TARGET_AVX2 static float li_dot_avx2(const float *a, const float *b, size_t dim) {
     __m256 acc = _mm256_setzero_ps();
     size_t i = 0;
 
@@ -97,7 +87,6 @@ static float li_dot_avx2(const float *a, const float *b, size_t dim) {
         acc = _mm256_fmadd_ps(va, vb, acc);
     }
 
-    /* Horizontal sum of 256-bit accumulator. */
     __m128 lo = _mm256_extractf128_ps(acc, 0);
     __m128 hi = _mm256_extractf128_ps(acc, 1);
     __m128 s  = _mm_add_ps(lo, hi);
@@ -105,23 +94,19 @@ static float li_dot_avx2(const float *a, const float *b, size_t dim) {
     s = _mm_hadd_ps(s, s);
     float sum = _mm_cvtss_f32(s);
 
-    /* Scalar tail. */
     for (; i < dim; i++) {
         sum += a[i] * b[i];
     }
     return sum;
 }
-#endif /* __AVX2__ */
-
-/**
- * @brief Best-available dot product for the current build.
- */
-static float li_dot(const float *a, const float *b, size_t dim) {
-#ifdef __AVX2__
-    return li_dot_avx2(a, b, dim);
-#else
-    return li_dot_scalar(a, b, dim);
 #endif
+
+/** Best dot-product kernel for this CPU; resolve once per scoring pass, outside the token loops. */
+static li_dot_fn li_dot_resolve(void) {
+#if GV_HAVE_TARGET_AVX2
+    if (gv_cpu_has_avx2_fma()) return li_dot_avx2;
+#endif
+    return li_dot_scalar;
 }
 
 /* Max-heap helpers for top-k selection (max-heap on dist, keeps lowest k)
@@ -168,6 +153,7 @@ static float li_maxsim(const float *query_tokens, size_t num_query,
                            const float *doc_tokens, size_t num_doc,
                            size_t dim) {
     float total = 0.0f;
+    li_dot_fn li_dot = li_dot_resolve();
 
     for (size_t q = 0; q < num_query; q++) {
         const float *qvec = query_tokens + q * dim;
@@ -403,6 +389,7 @@ int late_interaction_search(const GV_LateInteractionIndex *index,
             return -1;
         }
         size_t heap_size = 0;
+        li_dot_fn li_dot = li_dot_resolve();
 
         for (size_t i = 0; i < index->doc_count; i++) {
             if (index->docs[i].deleted) continue;

@@ -30,12 +30,20 @@ typedef struct {
     char *model;                             /**< Model name/identifier */
     char *base_url;                          /**< Base URL (for Custom provider) */
     size_t embedding_dimension;              /**< Expected embedding dimension (0 = auto-detect) */
-    size_t batch_size;                       /**< Batch size for batch operations (default: 100) */
+    size_t batch_size;                       /**< Max texts per provider request (default: 100) */
     int enable_cache;                        /**< Enable embedding cache (1) or disable (0) */
     size_t cache_size;                       /**< Maximum cache entries (0 = unlimited) */
     int timeout_seconds;                     /**< Request timeout in seconds */
     char *huggingface_model_path;           /**< Path to local HuggingFace model (for HuggingFace provider, optional - uses TEI API by default) */
 } GV_EmbeddingConfig;
+
+typedef struct {
+    uint64_t api_calls;        /**< provider HTTP requests issued */
+    uint64_t api_errors;       /**< failed or unparseable requests */
+    uint64_t cache_hits;       /**< cache lookups that hit */
+    uint64_t cache_misses;     /**< cache lookups that missed */
+    double   total_latency_ms; /**< wall time spent in provider requests */
+} GV_EmbeddingStats;
 
 typedef struct GV_EmbeddingService GV_EmbeddingService;
 typedef struct GV_EmbeddingCache GV_EmbeddingCache;
@@ -86,6 +94,32 @@ int embedding_generate_batch(GV_EmbeddingService *service,
                                 float ***embeddings);
 
 /**
+ * @brief Snapshot the service's request and cache counters.
+ *
+ * @param service Embedding service instance.
+ * @param stats Output counters.
+ * @return 0 on success, -1 on NULL arguments.
+ */
+int embedding_service_get_stats(GV_EmbeddingService *service, GV_EmbeddingStats *stats);
+
+/**
+ * @brief Drop every cached embedding held by the service.
+ *
+ * @param service Embedding service instance.
+ */
+void embedding_service_clear_cache(GV_EmbeddingService *service);
+
+/**
+ * @brief Copy the last provider error into @p buf.
+ *
+ * @param service Embedding service instance.
+ * @param buf Output buffer (may be NULL to query the length).
+ * @param buf_size Size of @p buf in bytes.
+ * @return Length of the full message (0 when no error was recorded).
+ */
+size_t embedding_service_get_last_error(GV_EmbeddingService *service, char *buf, size_t buf_size);
+
+/**
  * @brief Get default embedding configuration.
  * 
  * @return Default configuration structure.
@@ -120,13 +154,27 @@ void embedding_cache_destroy(GV_EmbeddingCache *cache);
  * @param cache Cache instance.
  * @param text Text to look up.
  * @param embedding_dim Output: dimension of embedding.
- * @param embedding Output: embedding vector (do not gv_free, owned by cache).
+ * @param embedding Output: vector owned by the cache, valid until the next put/clear.
  * @return 1 if found, 0 if not found, negative on error.
  */
 int embedding_cache_get(GV_EmbeddingCache *cache,
                           const char *text,
                           size_t *embedding_dim,
                           const float **embedding);
+
+/**
+ * @brief Get a private copy of a cached embedding.
+ *
+ * @param cache Cache instance.
+ * @param text Text to look up.
+ * @param embedding_dim Output: dimension of embedding.
+ * @param embedding Output: gv_alloc'd copy of the vector (caller gv_frees).
+ * @return 1 if found, 0 if not found, negative on error.
+ */
+int embedding_cache_get_copy(GV_EmbeddingCache *cache,
+                               const char *text,
+                               size_t *embedding_dim,
+                               float **embedding);
 
 /**
  * @brief Store embedding in cache.

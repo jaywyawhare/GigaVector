@@ -206,6 +206,39 @@ static int test_add_text_no_api(void) {
     return 0;
 }
 
+static int test_batch_failure_not_split_per_text(void) {
+    gv_test_remove_db(TEST_DB);
+    GV_Database *db = db_open(TEST_DB, 64, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "database creation");
+
+    GV_AutoEmbedConfig config;
+    auto_embed_config_init(&config);
+    config.provider = GV_EMBED_PROVIDER_CUSTOM;
+    config.api_key = "fake-key-no-real-api";
+    config.model_name = "test-model";
+    config.base_url = "http://localhost:99999/nonexistent";
+    config.dimension = 64;
+    config.batch_size = 8;
+
+    GV_AutoEmbedder *embedder = auto_embed_create(&config);
+    ASSERT(embedder != NULL, "embedder creation");
+
+    const char *texts[] = {"alpha", "beta", "gamma"};
+    int added = auto_embed_add_texts(embedder, db, texts, 3, NULL, NULL);
+    ASSERT(added == 0, "nothing added without a reachable provider");
+
+    GV_AutoEmbedStats stats;
+    ASSERT(auto_embed_get_stats(embedder, &stats) == 0, "get_stats");
+    ASSERT(stats.api_calls <= 1, "one request for the whole batch, no per-text fallback");
+    ASSERT(stats.api_errors >= 1, "failed batch counted as an error");
+    ASSERT(stats.total_embeddings == 0, "no embeddings produced");
+
+    auto_embed_destroy(embedder);
+    db_close(db);
+    gv_test_remove_db(TEST_DB);
+    return 0;
+}
+
 static int test_config_cache_disabled(void) {
     GV_AutoEmbedConfig config;
     auto_embed_config_init(&config);
@@ -316,6 +349,7 @@ int main(void) {
         {"test_clear_cache_fresh",       test_clear_cache_fresh},
         {"test_embed_text_no_api",       test_embed_text_no_api},
         {"test_add_text_no_api",         test_add_text_no_api},
+        {"test_batch_failure_not_split_per_text", test_batch_failure_not_split_per_text},
         {"test_config_cache_disabled",   test_config_cache_disabled},
         {"test_stats_structure",         test_stats_structure},
         {"test_create_destroy_cycle",    test_create_destroy_cycle},

@@ -6,6 +6,8 @@
 #include "core/memory.h"
 #include "core/utils.h"
 #include "multimodal/payload_inverted.h"
+#include "core/id_map.h"
+#include "core/numfmt.h"
 
 /* ---- Hash map: string key -> GV_IdBitmap* ---- */
 
@@ -131,6 +133,7 @@ struct GV_PayloadInvertedIndex {
     InvVectorRecord *records;
     size_t           record_count;
     size_t           record_capacity;
+    GV_IdMap         record_slots;
 };
 
 /* ---- Tokenizer (whitespace split) ---- */
@@ -203,6 +206,7 @@ void payload_inverted_destroy(GV_PayloadInvertedIndex *idx) {
         gv_free(idx->records[i].values);
     }
     gv_free(idx->records);
+    gv_id_map_free(&idx->record_slots);
     gv_free(idx);
 }
 
@@ -231,9 +235,8 @@ int payload_inverted_add_field(GV_PayloadInvertedIndex *idx, const char *field, 
 
 /* Find or grow the reverse record for a vector_id */
 static InvVectorRecord *get_or_create_record(GV_PayloadInvertedIndex *idx, uint64_t vector_id) {
-    for (size_t i = 0; i < idx->record_count; ++i) {
-        if (idx->records[i].vector_id == vector_id) return &idx->records[i];
-    }
+    size_t slot = gv_id_map_get(&idx->record_slots, vector_id);
+    if (slot != GV_ID_MAP_NONE) return &idx->records[slot];
     if (idx->record_count == idx->record_capacity) {
         size_t nc = idx->record_capacity * 2;
         InvVectorRecord *nr = (InvVectorRecord *)gv_realloc(idx->records, nc * sizeof(InvVectorRecord));
@@ -242,6 +245,7 @@ static InvVectorRecord *get_or_create_record(GV_PayloadInvertedIndex *idx, uint6
         idx->records = nr;
         idx->record_capacity = nc;
     }
+    if (gv_id_map_put(&idx->record_slots, vector_id, idx->record_count) != 0) return NULL;
     InvVectorRecord *rec = &idx->records[idx->record_count];
     memset(rec, 0, sizeof(*rec));
     rec->vector_id = vector_id;
@@ -321,9 +325,8 @@ int payload_inverted_index(GV_PayloadInvertedIndex *idx, const char *field,
 int payload_inverted_remove(GV_PayloadInvertedIndex *idx, uint64_t vector_id) {
     if (!idx) return -1;
 
-    /* Find the reverse record to know which field/value pairs to remove */
-    for (size_t ri = 0; ri < idx->record_count; ++ri) {
-        if (idx->records[ri].vector_id != vector_id) continue;
+    size_t ri = gv_id_map_get(&idx->record_slots, vector_id);
+    if (ri != GV_ID_MAP_NONE) {
         InvVectorRecord *rec = &idx->records[ri];
 
         for (size_t vi = 0; vi < rec->count; ++vi) {
@@ -359,10 +362,11 @@ int payload_inverted_remove(GV_PayloadInvertedIndex *idx, uint64_t vector_id) {
         gv_free(rec->field_names);
         gv_free(rec->values);
 
-        /* Move last record into this slot */
+        gv_id_map_remove(&idx->record_slots, vector_id);
         idx->records[ri] = idx->records[idx->record_count - 1];
         memset(&idx->records[idx->record_count - 1], 0, sizeof(InvVectorRecord));
         idx->record_count--;
+        if (ri < idx->record_count) gv_id_map_put(&idx->record_slots, idx->records[ri].vector_id, ri);
         return 0;
     }
     return -1;
@@ -416,7 +420,7 @@ GV_IdBitmap *payload_inverted_find_range(const GV_PayloadInvertedIndex *idx,
     for (size_t i = 0; i < hm->capacity; ++i) {
         if (!hm->buckets[i].occupied || !hm->buckets[i].key) continue;
         char *endptr = NULL;
-        double val = strtod(hm->buckets[i].key, &endptr);
+        double val = gv_strtod_c(hm->buckets[i].key, &endptr);
         if (endptr != hm->buckets[i].key && *endptr == '\0') {
             if (val >= min_val && val <= max_val) {
                 gv_id_bitmap_or_into(result, hm->buckets[i].bitmap);

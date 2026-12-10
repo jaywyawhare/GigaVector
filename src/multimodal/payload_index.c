@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <pthread.h>
 #include "core/utils.h"
 
 #include "multimodal/payload_index.h"
@@ -38,6 +39,7 @@ typedef struct {
 
 typedef struct {
     GV_FieldSchema schema;
+    size_t sorted;
     union {
         struct { GV_IntEntry    *entries; size_t count; size_t capacity; } int_data;
         struct { GV_FloatEntry  *entries; size_t count; size_t capacity; } float_data;
@@ -50,6 +52,7 @@ struct GV_PayloadIndex {
     GV_FieldIndex *fields;
     size_t field_count;
     size_t field_capacity;
+    pthread_mutex_t sort_lock;
 };
 
 static GV_FieldIndex *find_field(const GV_PayloadIndex *idx, const char *name) {
@@ -175,6 +178,11 @@ GV_PayloadIndex *payload_index_create(void) {
         gv_free(idx);
         return NULL;
     }
+    if (pthread_mutex_init(&idx->sort_lock, NULL) != 0) {
+        gv_free(idx->fields);
+        gv_free(idx);
+        return NULL;
+    }
     return idx;
 }
 
@@ -203,6 +211,7 @@ void payload_index_destroy(GV_PayloadIndex *idx) {
         }
     }
     gv_free(idx->fields);
+    pthread_mutex_destroy(&idx->sort_lock);
     gv_free(idx);
 }
 
@@ -320,12 +329,7 @@ int payload_index_insert_int(GV_PayloadIndex *idx, size_t vector_id,
         fi->data.int_data.entries = tmp;
         fi->data.int_data.capacity = new_cap;
     }
-    size_t pos = int_lower_bound(fi->data.int_data.entries, fi->data.int_data.count, value);
-    if (pos < fi->data.int_data.count) {
-        memmove(&fi->data.int_data.entries[pos + 1],
-                &fi->data.int_data.entries[pos],
-                (fi->data.int_data.count - pos) * sizeof(GV_IntEntry));
-    }
+    size_t pos = fi->data.int_data.count;
     fi->data.int_data.entries[pos].vector_id = vector_id;
     fi->data.int_data.entries[pos].value = value;
     fi->data.int_data.count++;
@@ -349,12 +353,7 @@ int payload_index_insert_float(GV_PayloadIndex *idx, size_t vector_id,
         fi->data.float_data.entries = tmp;
         fi->data.float_data.capacity = new_cap;
     }
-    size_t pos = float_lower_bound(fi->data.float_data.entries, fi->data.float_data.count, value);
-    if (pos < fi->data.float_data.count) {
-        memmove(&fi->data.float_data.entries[pos + 1],
-                &fi->data.float_data.entries[pos],
-                (fi->data.float_data.count - pos) * sizeof(GV_FloatEntry));
-    }
+    size_t pos = fi->data.float_data.count;
     fi->data.float_data.entries[pos].vector_id = vector_id;
     fi->data.float_data.entries[pos].value = value;
     fi->data.float_data.count++;
@@ -381,12 +380,7 @@ int payload_index_insert_string(GV_PayloadIndex *idx, size_t vector_id,
     char *dup = gv_dup_cstr(value);
     if (dup == NULL) return -1;
 
-    size_t pos = string_lower_bound(fi->data.string_data.entries, fi->data.string_data.count, value);
-    if (pos < fi->data.string_data.count) {
-        memmove(&fi->data.string_data.entries[pos + 1],
-                &fi->data.string_data.entries[pos],
-                (fi->data.string_data.count - pos) * sizeof(GV_StringEntry));
-    }
+    size_t pos = fi->data.string_data.count;
     fi->data.string_data.entries[pos].vector_id = vector_id;
     fi->data.string_data.entries[pos].value = dup;
     fi->data.string_data.count++;
@@ -410,37 +404,40 @@ int payload_index_insert_bool(GV_PayloadIndex *idx, size_t vector_id,
         fi->data.bool_data.entries = tmp;
         fi->data.bool_data.capacity = new_cap;
     }
-    /* Two-bucket approach: false entries first (value==0), then true entries.
-       Insert at the boundary to keep the two groups contiguous. */
-    size_t insert_pos;
+    size_t insert_pos = fi->data.bool_data.count;
     int normalized = value ? 1 : 0;
-    if (normalized == 0) {
-        /* Find position of first true entry and insert before it */
-        insert_pos = 0;
-        for (size_t i = 0; i < fi->data.bool_data.count; i++) {
-            if (fi->data.bool_data.entries[i].value != 0) {
-                insert_pos = i;
-                goto bool_do_insert;
-            }
-        }
-        insert_pos = fi->data.bool_data.count;
-    } else {
-        /* Append at the end (true bucket) */
-        insert_pos = fi->data.bool_data.count;
-    }
-bool_do_insert:
-    if (insert_pos < fi->data.bool_data.count) {
-        memmove(&fi->data.bool_data.entries[insert_pos + 1],
-                &fi->data.bool_data.entries[insert_pos],
-                (fi->data.bool_data.count - insert_pos) * sizeof(GV_BoolEntry));
-    }
     fi->data.bool_data.entries[insert_pos].vector_id = vector_id;
     fi->data.bool_data.entries[insert_pos].value = normalized;
     fi->data.bool_data.count++;
     return 0;
 }
 
-/* Delete all entries for a given vector_id across all fields. */
+/** @brief Compact out entries whose leading vector_id is @p vector_id, keeping order and the sorted-prefix length. */
+static size_t remove_entries(void *entries, size_t count, size_t esz, size_t vector_id,
+                             size_t *sorted, void (*drop)(void *)) {
+    char *base = (char *)entries;
+    size_t write = 0, kept_sorted = 0;
+    for (size_t i = 0; i < count; i++) {
+        char *e = base + i * esz;
+        size_t id;
+        memcpy(&id, e, sizeof(id));
+        if (id == vector_id) {
+            if (drop) drop(e);
+            continue;
+        }
+        if (write != i) memcpy(base + write * esz, e, esz);
+        if (i < *sorted) kept_sorted++;
+        write++;
+    }
+    *sorted = kept_sorted;
+    return write;
+}
+
+/** @brief Free the owned string of a GV_StringEntry being removed. */
+static void drop_string_entry(void *entry) {
+    gv_free(((GV_StringEntry *)entry)->value);
+}
+
 int payload_index_remove(GV_PayloadIndex *idx, size_t vector_id) {
     if (idx == NULL) {
         return -1;
@@ -448,63 +445,114 @@ int payload_index_remove(GV_PayloadIndex *idx, size_t vector_id) {
     for (size_t f = 0; f < idx->field_count; f++) {
         GV_FieldIndex *fi = &idx->fields[f];
         switch (fi->schema.type) {
-            case GV_FIELD_INT: {
-                size_t write = 0;
-                for (size_t i = 0; i < fi->data.int_data.count; i++) {
-                    if (fi->data.int_data.entries[i].vector_id != vector_id) {
-                        if (write != i) {
-                            fi->data.int_data.entries[write] = fi->data.int_data.entries[i];
-                        }
-                        write++;
-                    }
-                }
-                fi->data.int_data.count = write;
+            case GV_FIELD_INT:
+                fi->data.int_data.count = remove_entries(fi->data.int_data.entries, fi->data.int_data.count,
+                                                         sizeof(GV_IntEntry), vector_id, &fi->sorted, NULL);
                 break;
-            }
-            case GV_FIELD_FLOAT: {
-                size_t write = 0;
-                for (size_t i = 0; i < fi->data.float_data.count; i++) {
-                    if (fi->data.float_data.entries[i].vector_id != vector_id) {
-                        if (write != i) {
-                            fi->data.float_data.entries[write] = fi->data.float_data.entries[i];
-                        }
-                        write++;
-                    }
-                }
-                fi->data.float_data.count = write;
+            case GV_FIELD_FLOAT:
+                fi->data.float_data.count = remove_entries(fi->data.float_data.entries, fi->data.float_data.count,
+                                                           sizeof(GV_FloatEntry), vector_id, &fi->sorted, NULL);
                 break;
-            }
-            case GV_FIELD_STRING: {
-                size_t write = 0;
-                for (size_t i = 0; i < fi->data.string_data.count; i++) {
-                    if (fi->data.string_data.entries[i].vector_id != vector_id) {
-                        if (write != i) {
-                            fi->data.string_data.entries[write] = fi->data.string_data.entries[i];
-                        }
-                        write++;
-                    } else {
-                        gv_free(fi->data.string_data.entries[i].value);
-                    }
-                }
-                fi->data.string_data.count = write;
+            case GV_FIELD_STRING:
+                fi->data.string_data.count = remove_entries(fi->data.string_data.entries, fi->data.string_data.count,
+                                                            sizeof(GV_StringEntry), vector_id, &fi->sorted,
+                                                            drop_string_entry);
                 break;
-            }
-            case GV_FIELD_BOOL: {
-                size_t write = 0;
-                for (size_t i = 0; i < fi->data.bool_data.count; i++) {
-                    if (fi->data.bool_data.entries[i].vector_id != vector_id) {
-                        if (write != i) {
-                            fi->data.bool_data.entries[write] = fi->data.bool_data.entries[i];
-                        }
-                        write++;
-                    }
-                }
-                fi->data.bool_data.count = write;
+            case GV_FIELD_BOOL:
+                fi->data.bool_data.count = remove_entries(fi->data.bool_data.entries, fi->data.bool_data.count,
+                                                          sizeof(GV_BoolEntry), vector_id, &fi->sorted, NULL);
                 break;
-            }
         }
     }
     return 0;
+}
+
+/** @brief Order int entries by (value, vector_id). */
+static int cmp_int_entry(const void *a, const void *b) {
+    const GV_IntEntry *x = a, *y = b;
+    if (x->value != y->value) return x->value < y->value ? -1 : 1;
+    return (x->vector_id > y->vector_id) - (x->vector_id < y->vector_id);
+}
+
+/** @brief Order float entries by (value, vector_id). */
+static int cmp_float_entry(const void *a, const void *b) {
+    const GV_FloatEntry *x = a, *y = b;
+    if (x->value != y->value) return x->value < y->value ? -1 : 1;
+    return (x->vector_id > y->vector_id) - (x->vector_id < y->vector_id);
+}
+
+/** @brief Order string entries by (value, vector_id). */
+static int cmp_string_entry(const void *a, const void *b) {
+    const GV_StringEntry *x = a, *y = b;
+    int c = strcmp(x->value, y->value);
+    if (c != 0) return c;
+    return (x->vector_id > y->vector_id) - (x->vector_id < y->vector_id);
+}
+
+/** @brief Order bool entries by (value, vector_id). */
+static int cmp_bool_entry(const void *a, const void *b) {
+    const GV_BoolEntry *x = a, *y = b;
+    if (x->value != y->value) return x->value < y->value ? -1 : 1;
+    return (x->vector_id > y->vector_id) - (x->vector_id < y->vector_id);
+}
+
+/** @brief Sort the appended tail of @p entries and merge it into the sorted prefix of @p sorted entries. */
+static void merge_tail(void *entries, size_t count, size_t sorted, size_t esz,
+                       int (*cmp)(const void *, const void *)) {
+    char *base = (char *)entries;
+    qsort(base + sorted * esz, count - sorted, esz, cmp);
+    if (sorted == 0 || cmp(base + (sorted - 1) * esz, base + sorted * esz) <= 0) return;
+
+    char *tmp = (char *)gv_alloc(count * esz);
+    if (tmp == NULL) {
+        qsort(base, count, esz, cmp);
+        return;
+    }
+    size_t i = 0, j = sorted, k = 0;
+    while (i < sorted && j < count) {
+        if (cmp(base + i * esz, base + j * esz) <= 0) memcpy(tmp + esz * k++, base + esz * i++, esz);
+        else memcpy(tmp + esz * k++, base + esz * j++, esz);
+    }
+    memcpy(tmp + k * esz, base + i * esz, (sorted - i) * esz);
+    k += sorted - i;
+    memcpy(tmp + k * esz, base + j * esz, (count - j) * esz);
+    memcpy(base, tmp, count * esz);
+    gv_free(tmp);
+}
+
+/** @brief Make @p fi's entries fully sorted before a query; safe for concurrent readers. */
+static void settle_field(const GV_PayloadIndex *idx, const GV_FieldIndex *cfi) {
+    GV_FieldIndex *fi = (GV_FieldIndex *)cfi;
+    void *entries = NULL;
+    size_t count = 0, esz = 0;
+    int (*cmp)(const void *, const void *) = NULL;
+    switch (fi->schema.type) {
+        case GV_FIELD_INT:
+            entries = fi->data.int_data.entries; count = fi->data.int_data.count;
+            esz = sizeof(GV_IntEntry); cmp = cmp_int_entry;
+            break;
+        case GV_FIELD_FLOAT:
+            entries = fi->data.float_data.entries; count = fi->data.float_data.count;
+            esz = sizeof(GV_FloatEntry); cmp = cmp_float_entry;
+            break;
+        case GV_FIELD_STRING:
+            entries = fi->data.string_data.entries; count = fi->data.string_data.count;
+            esz = sizeof(GV_StringEntry); cmp = cmp_string_entry;
+            break;
+        case GV_FIELD_BOOL:
+            entries = fi->data.bool_data.entries; count = fi->data.bool_data.count;
+            esz = sizeof(GV_BoolEntry); cmp = cmp_bool_entry;
+            break;
+    }
+    if (__atomic_load_n(&fi->sorted, __ATOMIC_ACQUIRE) == count) return;
+
+    pthread_mutex_t *lock = (pthread_mutex_t *)&idx->sort_lock;
+    pthread_mutex_lock(lock);
+    if (fi->sorted != count) {
+        merge_tail(entries, count, fi->sorted, esz, cmp);
+        __atomic_store_n(&fi->sorted, count, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(lock);
 }
 
 static int query_int(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
@@ -760,6 +808,7 @@ int payload_index_query(const GV_PayloadIndex *idx, const GV_PayloadQuery *query
     if (fi->schema.type != query->field_type) {
         return -1;
     }
+    settle_field(idx, fi);
 
     switch (fi->schema.type) {
         case GV_FIELD_INT:
@@ -774,61 +823,59 @@ int payload_index_query(const GV_PayloadIndex *idx, const GV_PayloadQuery *query
     return -1;
 }
 
-/* Multi-condition query: AND of all conditions. */
+/** @brief Run @p q uncapped into a new sorted id array; returns the match count or -1. */
+static int query_all_sorted(const GV_PayloadIndex *idx, const GV_PayloadQuery *q, size_t **out) {
+    *out = NULL;
+    if (q->field_name == NULL) return -1;
+    const GV_FieldIndex *fi = find_field(idx, q->field_name);
+    if (fi == NULL) return -1;
+    size_t cap = 1;
+    switch (fi->schema.type) {
+        case GV_FIELD_INT:    cap += fi->data.int_data.count; break;
+        case GV_FIELD_FLOAT:  cap += fi->data.float_data.count; break;
+        case GV_FIELD_STRING: cap += fi->data.string_data.count; break;
+        case GV_FIELD_BOOL:   cap += fi->data.bool_data.count; break;
+    }
+    size_t *ids = (size_t *)gv_alloc(cap * sizeof(size_t));
+    if (ids == NULL) return -1;
+    int n = payload_index_query(idx, q, ids, cap);
+    if (n < 0) {
+        gv_free(ids);
+        return -1;
+    }
+    qsort(ids, (size_t)n, sizeof(size_t), compare_size_t);
+    *out = ids;
+    return n;
+}
+
 int payload_index_query_multi(const GV_PayloadIndex *idx, const GV_PayloadQuery *queries,
                                   size_t query_count, size_t *result_ids, size_t max_results) {
     if (idx == NULL || queries == NULL || result_ids == NULL || max_results == 0 || query_count == 0) {
         return -1;
     }
 
-    size_t buf_size = max_results;
-    size_t *buf_a = (size_t *)gv_alloc(buf_size * sizeof(size_t));
-    size_t *buf_b = (size_t *)gv_alloc(buf_size * sizeof(size_t));
-    if (buf_a == NULL || buf_b == NULL) {
-        gv_free(buf_a);
-        gv_free(buf_b);
-        return -1;
-    }
+    size_t *acc = NULL;
+    int first = query_all_sorted(idx, &queries[0], &acc);
+    if (first < 0) return -1;
+    size_t current_count = (size_t)first;
 
-    int first_count = payload_index_query(idx, &queries[0], buf_a, buf_size);
-    if (first_count < 0) {
-        gv_free(buf_a);
-        gv_free(buf_b);
-        return -1;
-    }
-
-    size_t current_count = (size_t)first_count;
-    qsort(buf_a, current_count, sizeof(size_t), compare_size_t);
-
-    for (size_t q = 1; q < query_count; q++) {
-        int next_count = payload_index_query(idx, &queries[q], buf_b, buf_size);
+    for (size_t q = 1; q < query_count && current_count > 0; q++) {
+        size_t *next = NULL;
+        int next_count = query_all_sorted(idx, &queries[q], &next);
         if (next_count < 0) {
-            gv_free(buf_a);
-            gv_free(buf_b);
+            gv_free(acc);
             return -1;
         }
-        size_t nc = (size_t)next_count;
-        qsort(buf_b, nc, sizeof(size_t), compare_size_t);
-
-        size_t intersected = intersect_sorted(buf_a, current_count, buf_b, nc,
-                                                  result_ids, max_results);
-
-        /* Copy intersection back to buf_a for next round */
-        memcpy(buf_a, result_ids, intersected * sizeof(size_t));
-        current_count = intersected;
-
-        if (current_count == 0) {
-            break; /* No point continuing; intersection is empty */
-        }
+        current_count = intersect_sorted(acc, current_count, next, (size_t)next_count,
+                                         acc, current_count);
+        gv_free(next);
     }
 
     if (current_count > max_results) {
         current_count = max_results;
     }
-    memcpy(result_ids, buf_a, current_count * sizeof(size_t));
-
-    gv_free(buf_a);
-    gv_free(buf_b);
+    memcpy(result_ids, acc, current_count * sizeof(size_t));
+    gv_free(acc);
     return (int)current_count;
 }
 

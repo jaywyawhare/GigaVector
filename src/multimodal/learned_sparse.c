@@ -26,7 +26,6 @@
 
 #define GV_LS_INITIAL_DOC_CAPACITY      64
 #define GV_LS_INITIAL_POSTING_CAPACITY  16
-#define GV_LS_SCORE_MAP_BUCKETS         4096
 
 /**
  * @brief A single entry in a posting list: (doc_id, weight).
@@ -53,6 +52,7 @@ typedef struct {
     float  *block_maxw;
     size_t  block_maxw_count;
     size_t  block_maxw_capacity;
+    float   max_weight;
 } GV_LSPostingList;
 
 /**
@@ -103,6 +103,7 @@ static int ls_posting_append(GV_LSPostingList *pl, size_t doc_id, float weight,
     pl->postings[pl->count].doc_id = doc_id;
     pl->postings[pl->count].weight = weight;
     pl->count++;
+    if (weight > pl->max_weight) pl->max_weight = weight;
 
     if (block_size > 0) {
         size_t block_idx = (pl->count - 1) / block_size;
@@ -148,6 +149,7 @@ static void ls_posting_list_free(GV_LSPostingList *pl) {
     pl->capacity = 0;
     pl->block_maxw_count = 0;
     pl->block_maxw_capacity = 0;
+    pl->max_weight = 0.0f;
 }
 
 typedef struct {
@@ -156,65 +158,6 @@ typedef struct {
 } GV_LSHeapItem;
 
 GV_MIN_HEAP_DEFINE(ls_heap, GV_LSHeapItem)
-
-typedef struct GV_LSScoreEntry {
-    size_t doc_id;
-    float  score;
-    int    used;
-    struct GV_LSScoreEntry *next;
-} GV_LSScoreEntry;
-
-typedef struct {
-    GV_LSScoreEntry **buckets;
-    size_t            num_buckets;
-} GV_LSScoreMap;
-
-static GV_LSScoreMap *ls_score_map_create(size_t num_buckets) {
-    GV_LSScoreMap *map = (GV_LSScoreMap *)gv_calloc(1, sizeof(GV_LSScoreMap));
-    if (!map) return NULL;
-
-    map->num_buckets = num_buckets;
-    map->buckets = (GV_LSScoreEntry **)gv_calloc(num_buckets, sizeof(GV_LSScoreEntry *));
-    if (!map->buckets) {
-        gv_free(map);
-        return NULL;
-    }
-    return map;
-}
-
-static void ls_score_map_destroy(GV_LSScoreMap *map) {
-    if (!map) return;
-    for (size_t i = 0; i < map->num_buckets; i++) {
-        GV_LSScoreEntry *e = map->buckets[i];
-        while (e) {
-            GV_LSScoreEntry *next = e->next;
-            gv_free(e);
-            e = next;
-        }
-    }
-    gv_free(map->buckets);
-    gv_free(map);
-}
-
-static float *ls_score_map_get_or_insert(GV_LSScoreMap *map, size_t doc_id) {
-    size_t bucket = doc_id % map->num_buckets;
-    GV_LSScoreEntry *e = map->buckets[bucket];
-    while (e) {
-        if (e->doc_id == doc_id) {
-            return &e->score;
-        }
-        e = e->next;
-    }
-
-    e = (GV_LSScoreEntry *)gv_calloc(1, sizeof(GV_LSScoreEntry));
-    if (!e) return NULL;
-    e->doc_id = doc_id;
-    e->score  = 0.0f;
-    e->used   = 1;
-    e->next   = map->buckets[bucket];
-    map->buckets[bucket] = e;
-    return &e->score;
-}
 
 typedef struct {
     uint32_t token_id;
@@ -278,16 +221,6 @@ static void ls_cursor_sort(GV_LSWandCursor *c, size_t n) {
     }
 }
 
-static float ls_posting_list_max_weight(const GV_LSPostingList *pl) {
-    float mx = 0.0f;
-    for (size_t i = 0; i < pl->count; i++) {
-        if (pl->postings[i].weight > mx) {
-            mx = pl->postings[i].weight;
-        }
-    }
-    return mx;
-}
-
 static int ls_search_wand(const GV_LearnedSparseIndex *idx,
                               const GV_LSSparseEntry *query, size_t query_count,
                               float min_score, size_t k,
@@ -304,7 +237,7 @@ static int ls_search_wand(const GV_LearnedSparseIndex *idx,
         const GV_LSPostingList *pl = &idx->posting_lists[tid];
         if (pl->count == 0) continue;
 
-        float global_max = ls_posting_list_max_weight(pl);
+        float global_max = pl->max_weight;
         if (global_max <= 0.0f) continue;
 
         cursors[num_cursors].token_id       = tid;
@@ -403,13 +336,28 @@ static int ls_search_wand(const GV_LearnedSparseIndex *idx,
     return n;
 }
 
+/** @brief Exhaustive term-at-a-time dot product into a dense per-doc score array, then top-k. */
 static int ls_search_accumulate(const GV_LearnedSparseIndex *idx,
                                     const GV_LSSparseEntry *query,
                                     size_t query_count,
                                     float min_score, size_t k,
                                     GV_LearnedSparseResult *results) {
-    GV_LSScoreMap *map = ls_score_map_create(GV_LS_SCORE_MAP_BUCKETS);
-    if (!map) return -1;
+    size_t total_postings = 0;
+    for (size_t q = 0; q < query_count; q++) {
+        if (query[q].token_id < idx->config.vocab_size)
+            total_postings += idx->posting_lists[query[q].token_id].count;
+    }
+    size_t touched_cap = total_postings < idx->doc_count ? total_postings : idx->doc_count;
+
+    float *scores = (float *)gv_calloc(idx->doc_count ? idx->doc_count : 1, sizeof(float));
+    unsigned char *seen = (unsigned char *)gv_calloc(idx->doc_count ? idx->doc_count : 1, 1);
+    size_t *touched = (size_t *)gv_alloc((touched_cap ? touched_cap : 1) * sizeof(size_t));
+    GV_LSHeapItem *heap = (GV_LSHeapItem *)gv_alloc(k * sizeof(GV_LSHeapItem));
+    if (!scores || !seen || !touched || !heap) {
+        gv_free(scores); gv_free(seen); gv_free(touched); gv_free(heap);
+        return -1;
+    }
+    size_t touched_count = 0;
 
     for (size_t q = 0; q < query_count; q++) {
         uint32_t tid = query[q].token_id;
@@ -420,32 +368,20 @@ static int ls_search_accumulate(const GV_LearnedSparseIndex *idx,
 
         for (size_t p = 0; p < pl->count; p++) {
             size_t doc_id = pl->postings[p].doc_id;
-
-            if (idx->docs[doc_id].deleted) continue;
-
-            float *score_ptr = ls_score_map_get_or_insert(map, doc_id);
-            if (!score_ptr) {
-                ls_score_map_destroy(map);
-                return -1;
+            if (doc_id >= idx->doc_count || idx->docs[doc_id].deleted) continue;
+            if (!seen[doc_id]) {
+                seen[doc_id] = 1;
+                touched[touched_count++] = doc_id;
             }
-            *score_ptr += qw * pl->postings[p].weight;
+            scores[doc_id] += qw * pl->postings[p].weight;
         }
     }
 
-    GV_LSHeapItem *heap = (GV_LSHeapItem *)gv_alloc(k * sizeof(GV_LSHeapItem));
-    if (!heap) {
-        ls_score_map_destroy(map);
-        return -1;
-    }
     size_t heap_size = 0;
-
-    for (size_t b = 0; b < map->num_buckets; b++) {
-        GV_LSScoreEntry *e = map->buckets[b];
-        while (e) {
-            if (e->used && e->score >= min_score) {
-                ls_heap_push(heap, &heap_size, k, (GV_LSHeapItem){e->score, e->doc_id});
-            }
-            e = e->next;
+    for (size_t i = 0; i < touched_count; i++) {
+        size_t doc_id = touched[i];
+        if (scores[doc_id] >= min_score) {
+            ls_heap_push(heap, &heap_size, k, (GV_LSHeapItem){scores[doc_id], doc_id});
         }
     }
 
@@ -462,10 +398,11 @@ static int ls_search_accumulate(const GV_LearnedSparseIndex *idx,
     }
 
     gv_free(heap);
-    ls_score_map_destroy(map);
+    gv_free(touched);
+    gv_free(seen);
+    gv_free(scores);
     return n;
 }
-
 
 static const GV_LearnedSparseConfig DEFAULT_CONFIG = {
     .vocab_size      = 30522,

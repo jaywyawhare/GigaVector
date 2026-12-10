@@ -117,6 +117,15 @@ int metadata_index_update(GV_MetadataIndex *index, size_t vector_index,
 int metadata_index_copy_vector(const GV_MetadataIndex *from_index, size_t from_vector_index,
                                GV_MetadataIndex *to_index, size_t to_vector_index);
 
+/**
+ * @brief Visit every indexed value of @p key with its borrowed posting bitmap.
+ * @param fn Callback; returns non-zero to stop early.
+ * @return 0 on success, -1 on invalid arguments.
+ */
+int metadata_index_foreach_key(const GV_MetadataIndex *index, const char *key,
+                               int (*fn)(const char *value, const GV_IdBitmap *ids, void *ctx),
+                               void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

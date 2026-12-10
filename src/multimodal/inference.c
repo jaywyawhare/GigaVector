@@ -120,24 +120,6 @@ static char *inf_extract_meta_json(const GV_Metadata *meta) {
 }
 
 /**
- * Given a database and a GV_SearchResult (which holds a vector pointer),
- * resolve the 0-based insertion index by comparing the data pointer
- * against the SoA storage.
- */
-static size_t inf_resolve_index(const GV_Database *db,
-                                const GV_SearchResult *sr) {
-    if (!db || !db->soa_storage || !sr || !sr->vector) return (size_t)-1;
-
-    const float *target = sr->vector->data;
-    size_t count = database_count(db);
-    for (size_t i = 0; i < count; i++) {
-        const float *candidate = database_get_vector(db, i);
-        if (candidate == target) return i;
-    }
-    return (size_t)-1;
-}
-
-/**
  * Populate a GV_InferenceResult from a search result by resolving the
  * index and extracting metadata.  Returns 0 on success, -1 on error.
  */
@@ -147,7 +129,7 @@ static int inf_populate_result(const GV_Database *db,
     if (!db || !sr || !out) return -1;
 
     out->distance = sr->distance;
-    out->index    = inf_resolve_index(db, sr);
+    out->index    = sr->id < database_count(db) ? sr->id : (size_t)-1;
 
     out->text          = NULL;
     out->metadata_json = NULL;
@@ -331,6 +313,7 @@ int inference_search(GV_InferenceEngine *eng, const char *query_text,
         inf_populate_result(eng->db, &sr[i], &results[i]);
     }
 
+    gv_search_results_free(sr, (size_t)count);
     gv_free(sr);
     pthread_mutex_unlock(&eng->mutex);
     return count;
@@ -375,6 +358,7 @@ int inference_search_filtered(GV_InferenceEngine *eng,
         inf_populate_result(eng->db, &sr[i], &results[i]);
     }
 
+    gv_search_results_free(sr, (size_t)count);
     gv_free(sr);
     pthread_mutex_unlock(&eng->mutex);
     return count;

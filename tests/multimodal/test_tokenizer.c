@@ -197,6 +197,40 @@ static int test_empty_input(void) {
     return 0;
 }
 
+typedef struct { char words[8][32]; size_t pos[8]; size_t n; } AnalyzeOut;
+
+static int collect_sink(void *ctx, const char *tok, size_t len, size_t position,
+                        size_t so, size_t eo) {
+    (void)so; (void)eo;
+    AnalyzeOut *o = (AnalyzeOut *)ctx;
+    if (o->n >= 8 || len >= 32) return -1;
+    memcpy(o->words[o->n], tok, len + 1);
+    o->pos[o->n++] = position;
+    return 0;
+}
+
+static int stop_foo(void *ctx, const char *w) {
+    (void)ctx;
+    return strcmp(w, "foo") == 0;
+}
+
+static int test_analyze_custom_stopwords(void) {
+    GV_TokenizerConfig cfg;
+    tokenizer_config_init(&cfg);
+    cfg.remove_stopwords = 1;
+    AnalyzeOut o;
+    memset(&o, 0, sizeof(o));
+    if (tokenizer_analyze(&cfg, "Foo BAR the baz", 0, stop_foo, NULL, collect_sink, &o) != 0) return -1;
+    if (o.n != 3) return -1;
+    if (strcmp(o.words[0], "bar") != 0 || o.pos[0] != 1) return -1;
+    if (strcmp(o.words[1], "the") != 0 || strcmp(o.words[2], "baz") != 0 || o.pos[2] != 3) return -1;
+
+    memset(&o, 0, sizeof(o));
+    if (tokenizer_analyze(&cfg, "Foo BAR the baz", 0, NULL, NULL, collect_sink, &o) != 0) return -1;
+    if (o.n != 3 || strcmp(o.words[0], "foo") != 0 || strcmp(o.words[2], "baz") != 0 || o.pos[2] != 3) return -1;
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
     struct { const char *name; int (*fn)(void); } tests[] = {
@@ -210,6 +244,7 @@ int main(void) {
         {"unique_tokens", test_unique_tokens},
         {"is_stopword", test_is_stopword},
         {"empty_input", test_empty_input},
+        {"analyze_custom_stopwords", test_analyze_custom_stopwords},
     };
     size_t n = sizeof(tests) / sizeof(tests[0]);
     for (size_t i = 0; i < n; i++) {

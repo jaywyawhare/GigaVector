@@ -12,13 +12,14 @@
 #include <pthread.h>
 
 #include "multimodal/embedding.h"
+#include "multimodal/provider_http.h"
 #include "core/http_client.h"
 #include "core/utils.h"
+#include "features/json.h"
 
 #define MAX_RESPONSE_SIZE (10 * 1024 * 1024)  // 10MB for batch responses
 #define DEFAULT_BATCH_SIZE 100
 #define DEFAULT_TIMEOUT 30
-#define MAX_CACHE_KEY_LEN 1024
 
 typedef struct CacheEntry {
     char *key;                    /* Text key */
@@ -46,7 +47,10 @@ struct GV_EmbeddingCache {
 struct GV_EmbeddingService {
     GV_EmbeddingConfig config;
     GV_EmbeddingCache *cache;
-    char *last_error;             /* Last error message */
+    GV_HttpRetryPolicy retry;
+    pthread_mutex_t mutex;
+    char *last_error;
+    GV_EmbeddingStats stats;
 };
 
 GV_EmbeddingCache *embedding_cache_create(size_t max_size) {
@@ -125,6 +129,22 @@ static void evict_lru(GV_EmbeddingCache *cache) {
     cache->current_size--;
 }
 
+/** @brief Find @p text under the held cache mutex, bumping LRU order and hit/miss counters. */
+static CacheEntry *cache_lookup_locked(GV_EmbeddingCache *cache, const char *text) {
+    size_t hash = hash_str(text) % cache->bucket_count;
+    for (CacheEntry *entry = cache->buckets[hash]; entry != NULL; entry = entry->next) {
+        if (strcmp(entry->key, text) == 0) {
+            remove_from_lru(cache, entry);
+            add_to_lru_head(cache, entry);
+            entry->access_count++;
+            cache->hits++;
+            return entry;
+        }
+    }
+    cache->misses++;
+    return NULL;
+}
+
 int embedding_cache_get(GV_EmbeddingCache *cache,
                           const char *text,
                           size_t *embedding_dim,
@@ -132,31 +152,41 @@ int embedding_cache_get(GV_EmbeddingCache *cache,
     if (cache == NULL || text == NULL || embedding_dim == NULL || embedding == NULL) {
         return -1;
     }
-    
+
     pthread_mutex_lock(&cache->mutex);
-    
-    size_t hash = hash_str(text) % cache->bucket_count;
-    CacheEntry *entry = cache->buckets[hash];
-    
-    while (entry != NULL) {
-        if (strcmp(entry->key, text) == 0) {
-            remove_from_lru(cache, entry);
-            add_to_lru_head(cache, entry);
-            entry->access_count++;
-            cache->hits++;
-            
-            *embedding_dim = entry->embedding_dim;
-            *embedding = entry->embedding;
-            
-            pthread_mutex_unlock(&cache->mutex);
-            return 1;
-        }
-        entry = entry->next;
+    CacheEntry *entry = cache_lookup_locked(cache, text);
+    if (entry) {
+        *embedding_dim = entry->embedding_dim;
+        *embedding = entry->embedding;
     }
-    
-    cache->misses++;
     pthread_mutex_unlock(&cache->mutex);
-    return 0;
+    return entry ? 1 : 0;
+}
+
+int embedding_cache_get_copy(GV_EmbeddingCache *cache,
+                               const char *text,
+                               size_t *embedding_dim,
+                               float **embedding) {
+    if (cache == NULL || text == NULL || embedding_dim == NULL || embedding == NULL) {
+        return -1;
+    }
+
+    int rc = 0;
+    pthread_mutex_lock(&cache->mutex);
+    CacheEntry *entry = cache_lookup_locked(cache, text);
+    if (entry) {
+        float *copy = (float *)gv_alloc(entry->embedding_dim * sizeof(float));
+        if (copy) {
+            memcpy(copy, entry->embedding, entry->embedding_dim * sizeof(float));
+            *embedding_dim = entry->embedding_dim;
+            *embedding = copy;
+            rc = 1;
+        } else {
+            rc = -1;
+        }
+    }
+    pthread_mutex_unlock(&cache->mutex);
+    return rc;
 }
 
 int embedding_cache_put(GV_EmbeddingCache *cache,
@@ -321,752 +351,264 @@ void embedding_config_free(GV_EmbeddingConfig *config) {
     }
 }
 
-/* Network-backed embedding generators compile only with an HTTP transport;
- * the dispatchers below gate on HAVE_CURL so a no-libcurl build degrades to
- * the same failure path these functions would return. */
-#ifdef HAVE_CURL
+/** Record @p msg as the service's last error. */
+static void embedding_set_error(GV_EmbeddingService *service, const char *msg) {
+    char *copy = msg ? gv_dup_cstr(msg) : NULL;
+    pthread_mutex_lock(&service->mutex);
+    gv_free(service->last_error);
+    service->last_error = copy;
+    pthread_mutex_unlock(&service->mutex);
+}
 
-static int generate_huggingface_embedding(GV_EmbeddingService *service,
-                                         const char *text,
-                                         size_t *embedding_dim,
-                                         float **embedding);
-static int generate_huggingface_embedding_batch(GV_EmbeddingService *service,
-                                               const char **texts,
-                                               size_t text_count,
-                                               size_t **embedding_dims,
-                                               float ***embeddings);
-static int generate_google_embedding(GV_EmbeddingService *service,
-                                    const char *text,
-                                    size_t *embedding_dim,
-                                    float **embedding);
-static int generate_google_embedding_batch(GV_EmbeddingService *service,
-                                          const char **texts,
-                                          size_t text_count,
-                                          size_t **embedding_dims,
-                                          float ***embeddings);
+static double embedding_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
 
-/**
- * POST request_json to url with a JSON content-type and optional auth header,
- * returning the response body (gv_alloc'd, caller gv_free) in *out_body.
- * Returns 0 on transport success, -1 otherwise.
- */
-static int embedding_http_post(GV_EmbeddingService *service, const char *url,
-                               const char *request_json, const char *auth_header,
-                               char **out_body) {
+static const char *embedding_model(const GV_EmbeddingService *service) {
+    if (service->config.model) return service->config.model;
+    return service->config.provider == GV_EMBEDDING_PROVIDER_GOOGLE
+               ? "text-embedding-004" : "text-embedding-3-small";
+}
+
+/** Resolve the endpoint URL for a (batch) embedding request into @p url. */
+static void embedding_url(const GV_EmbeddingService *service, char *url, size_t cap) {
+    const char *base = service->config.base_url;
+    switch (service->config.provider) {
+        case GV_EMBEDDING_PROVIDER_GOOGLE: {
+            const char *model = embedding_model(service);
+            if (base)
+                snprintf(url, cap, "%s", base);
+            else
+                snprintf(url, cap,
+                         "https://generativelanguage.googleapis.com/v1beta/%s%s:batchEmbedContents",
+                         strncmp(model, "models/", 7) == 0 ? "" : "models/", model);
+            break;
+        }
+        case GV_EMBEDDING_PROVIDER_HUGGINGFACE:
+            if (!base) base = "http://localhost:3000/v1/embeddings";
+            snprintf(url, cap, strstr(base, "/embeddings") ? "%s" : "%s/embeddings", base);
+            break;
+        default:
+            snprintf(url, cap, "%s", base ? base : "https://api.openai.com/v1/embeddings");
+            break;
+    }
+}
+
+/** gv_json_object_set that takes ownership of @p v (freed on failure); 1 on success. */
+static int emb_jset(GV_JsonValue *o, const char *k, GV_JsonValue *v) {
+    if (!v) return 0;
+    if (gv_json_object_set(o, k, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
+    return 1;
+}
+
+/** gv_json_array_push that takes ownership of @p v (freed on failure); 1 on success. */
+static int emb_jpush(GV_JsonValue *a, GV_JsonValue *v) {
+    if (!v) return 0;
+    if (gv_json_array_push(a, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
+    return 1;
+}
+
+/** Build the provider request body for @p texts; gv_alloc'd JSON or NULL. */
+static char *embedding_build_request(const GV_EmbeddingService *service,
+                                     const char *const *texts, size_t n) {
+    GV_JsonValue *root = gv_json_object();
+    if (!root) return NULL;
+    int ok;
+    size_t dim = service->config.embedding_dimension;
+    if (service->config.provider == GV_EMBEDDING_PROVIDER_GOOGLE) {
+        const char *model = embedding_model(service);
+        size_t mlen = strlen(model) + 8;
+        char *qualified = (char *)gv_alloc(mlen);
+        GV_JsonValue *reqs = gv_json_array();
+        ok = qualified != NULL && emb_jset(root, "requests", reqs);
+        if (!qualified) gv_json_free(reqs);
+        if (ok) snprintf(qualified, mlen, "%s%s",
+                         strncmp(model, "models/", 7) == 0 ? "" : "models/", model);
+        for (size_t i = 0; ok && i < n; i++) {
+            GV_JsonValue *r = gv_json_object();
+            if (!emb_jpush(reqs, r)) { ok = 0; break; }
+            GV_JsonValue *content = gv_json_object();
+            if (!emb_jset(r, "content", content)) { ok = 0; break; }
+            GV_JsonValue *parts = gv_json_array();
+            if (!emb_jset(content, "parts", parts)) { ok = 0; break; }
+            GV_JsonValue *part = gv_json_object();
+            if (!emb_jpush(parts, part)) { ok = 0; break; }
+            ok = emb_jset(part, "text", gv_json_string(texts[i])) &&
+                 emb_jset(r, "model", gv_json_string(qualified)) &&
+                 (dim == 0 || emb_jset(r, "outputDimensionality", gv_json_number((double)dim)));
+        }
+        gv_free(qualified);
+    } else {
+        GV_JsonValue *input = gv_json_array();
+        ok = emb_jset(root, "input", input);
+        for (size_t i = 0; ok && i < n; i++)
+            ok = emb_jpush(input, gv_json_string(texts[i]));
+        int hf = service->config.provider == GV_EMBEDDING_PROVIDER_HUGGINGFACE;
+        if (ok && (!hf || service->config.model))
+            ok = emb_jset(root, "model", gv_json_string(embedding_model(service)));
+        if (ok && dim > 0 && !hf)
+            ok = emb_jset(root, "dimensions", gv_json_number((double)dim));
+    }
+    char *out = ok ? gv_json_stringify(root, false) : NULL;
+    gv_json_free(root);
+    return out;
+}
+
+/** Copy a JSON array of numbers into a gv_alloc'd float vector; 0 on success. */
+static int embedding_json_vector(const GV_JsonValue *arr, float **out, size_t *dim) {
+    size_t n = gv_json_is_array(arr) ? gv_json_array_length(arr) : 0;
+    if (n == 0) return -1;
+    float *v = (float *)gv_alloc(n * sizeof(float));
+    if (!v) return -1;
+    for (size_t i = 0; i < n; i++) {
+        double d;
+        if (gv_json_get_number(gv_json_array_get(arr, i), &d) != GV_JSON_OK) {
+            gv_free(v);
+            return -1;
+        }
+        v[i] = (float)d;
+    }
+    *out = v;
+    *dim = n;
+    return 0;
+}
+
+/** Parse a provider response into embs/dims[0..n); returns the parsed count or -1. */
+static int embedding_parse_response(const GV_EmbeddingService *service, const char *body,
+                                    size_t n, size_t *dims, float **embs) {
+    GV_JsonError jerr;
+    GV_JsonValue *root = gv_json_parse(body, &jerr);
+    if (!root) return -1;
+    int google = service->config.provider == GV_EMBEDDING_PROVIDER_GOOGLE;
+    const GV_JsonValue *items = gv_json_object_get(root, google ? "embeddings" : "data");
+    if (!gv_json_is_array(items)) {
+        gv_json_free(root);
+        return -1;
+    }
+    int count = 0;
+    size_t len = gv_json_array_length(items);
+    for (size_t i = 0; i < len; i++) {
+        const GV_JsonValue *item = gv_json_array_get(items, i);
+        size_t slot = i;
+        if (!google) {
+            double idx;
+            if (gv_json_get_number(gv_json_object_get(item, "index"), &idx) == GV_JSON_OK) {
+                if (idx < 0 || idx >= (double)n) continue;
+                slot = (size_t)idx;
+            }
+        }
+        if (slot >= n || embs[slot]) continue;
+        const GV_JsonValue *vec = gv_json_object_get(item, google ? "values" : "embedding");
+        if (embedding_json_vector(vec, &embs[slot], &dims[slot]) == 0) count++;
+    }
+    gv_json_free(root);
+    return count;
+}
+
+/** One provider request for @p texts (retried by the HTTP layer); returns parsed count or -1. */
+static int embedding_provider_batch(GV_EmbeddingService *service, const char *const *texts,
+                                    size_t n, size_t *dims, float **embs) {
+    if (service->config.provider == GV_EMBEDDING_PROVIDER_NONE) return -1;
+    char *body = embedding_build_request(service, texts, n);
+    if (!body) {
+        embedding_set_error(service, "failed to build embedding request");
+        return -1;
+    }
+    char url[2048];
+    embedding_url(service, url, sizeof(url));
+
+    char auth[1024];
     const char *hdrs[2];
     size_t num_hdrs = 0;
     hdrs[num_hdrs++] = "Content-Type: application/json";
-    if (auth_header) hdrs[num_hdrs++] = auth_header;
-
-    GV_HttpRequest req = {
-        .method = GV_HTTP_POST,
-        .url = url,
-        .headers = hdrs,
-        .num_headers = num_hdrs,
-        .body = request_json,
-        .body_len = strlen(request_json),
-        .timeout_ms = (long)(service->config.timeout_seconds > 0 ?
-                             service->config.timeout_seconds : DEFAULT_TIMEOUT) * 1000L,
-        .verify_tls = 1,
-        .max_response_bytes = MAX_RESPONSE_SIZE,
-    };
-    GV_HttpResponse resp;
-    if (gv_http_perform(&req, &resp) != GV_HTTP_OK) return -1;
-    *out_body = resp.body;
-    return 0;
-}
-
-static int parse_openai_embedding_response(const char *json, float **embedding, size_t *dim) {
-
-    const char *embedding_start = strstr(json, "\"embedding\":");
-    if (embedding_start == NULL) {
-        return -1;
+    if (service->config.api_key && service->config.api_key[0]) {
+        snprintf(auth, sizeof(auth),
+                 service->config.provider == GV_EMBEDDING_PROVIDER_GOOGLE
+                     ? "x-goog-api-key: %s" : "Authorization: Bearer %s",
+                 service->config.api_key);
+        hdrs[num_hdrs++] = auth;
     }
-    embedding_start += 12;
-    while (*embedding_start == ' ' || *embedding_start == '\t' ||
-           *embedding_start == '\n' || *embedding_start == '\r') embedding_start++;
-    if (*embedding_start != '[') {
-        return -1;
-    }
-    embedding_start++;
-    
-    size_t count = 0;
-    const char *p = embedding_start;
-    while (*p && *p != ']') {
-        if (*p == ',') count++;
-        p++;
-    }
-    /* Reject an empty array "[]": the count++ below assumes a trailing element
-     * after the last comma, which for empty content would fabricate a 1-element
-     * vector with an unwritten (uninitialized) float and report success. */
-    int has_content = 0;
-    for (const char *q = embedding_start; *q && *q != ']'; q++) {
-        if (*q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') { has_content = 1; break; }
-    }
-    if (!has_content) {
-        return -1;
-    }
-    count++;
 
-    if (count == 0) {
-        return -1;
-    }
-    
-    *dim = count;
-    *embedding = (float *)gv_alloc(count * sizeof(float));
-    if (*embedding == NULL) {
-        return -1;
-    }
-    
-    p = embedding_start;
-    size_t idx = 0;
-    char *endptr;
-    while (*p && *p != ']' && idx < count) {
-        if (*p == ',' || *p == ' ') {
-            p++;
-            continue;
-        }
-        (*embedding)[idx++] = strtof(p, &endptr);
-        p = endptr;
-        while (*p && (*p == ',' || *p == ' ')) p++;
-    }
-    
-    return 0;
-}
+    double t0 = embedding_now_ms();
+    GV_ProviderReply reply;
+    int rc = gv_provider_post_json(url, hdrs, num_hdrs, body,
+                                   service->config.timeout_seconds > 0
+                                       ? service->config.timeout_seconds : DEFAULT_TIMEOUT,
+                                   MAX_RESPONSE_SIZE, &service->retry, &reply);
+    double elapsed = embedding_now_ms() - t0;
+    gv_free(body);
 
-
-static int generate_openai_embedding(GV_EmbeddingService *service,
-                                     const char *text,
-                                     size_t *embedding_dim,
-                                     float **embedding) {
-    char escaped_text[3072];
-    gv_json_escape(escaped_text, sizeof(escaped_text), text);
-
-    char request_json[4096];
-    const char *model = service->config.model ? service->config.model : "text-embedding-3-small";
-    int dim = service->config.embedding_dimension > 0 ? (int)service->config.embedding_dimension : 0;
-
-    if (dim > 0) {
-        snprintf(request_json, sizeof(request_json),
-                "{\"input\":\"%s\",\"model\":\"%s\",\"dimensions\":%d}",
-                escaped_text, model, dim);
+    int parsed = -1;
+    if (rc == 0) {
+        parsed = embedding_parse_response(service, reply.body, n, dims, embs);
+        if (parsed < 0) embedding_set_error(service, "malformed embedding response");
     } else {
-        snprintf(request_json, sizeof(request_json),
-                "{\"input\":\"%s\",\"model\":\"%s\"}",
-                escaped_text, model);
+        embedding_set_error(service, reply.error);
     }
+    gv_provider_reply_free(&reply);
 
-    const char *url = service->config.base_url ? service->config.base_url : "https://api.openai.com/v1/embeddings";
-
-    char auth_buf[1024];
-    snprintf(auth_buf, sizeof(auth_buf), "Authorization: Bearer %s", service->config.api_key);
-
-    char *body = NULL;
-    if (embedding_http_post(service, url, request_json, auth_buf, &body) != 0) {
-        return -1;
-    }
-
-    int result = parse_openai_embedding_response(body, embedding, embedding_dim);
-    gv_free(body);
-
-    return result;
+    pthread_mutex_lock(&service->mutex);
+    service->stats.api_calls++;
+    service->stats.total_latency_ms += elapsed;
+    if (parsed < 0) service->stats.api_errors++;
+    pthread_mutex_unlock(&service->mutex);
+    return parsed;
 }
 
-static int parse_google_embedding_response(const char *json, float **embedding, size_t *dim) {
-    
-    const char *values_start = strstr(json, "\"values\"");
-    if (values_start == NULL) {
-        return -1;
-    }
-    
-    values_start = strchr(values_start, '[');
-    if (values_start == NULL) {
-        return -1;
-    }
-    values_start++;
-    size_t count = 0;
-    const char *p = values_start;
-    while (*p && *p != ']') {
-        if (*p == ',') count++;
-        p++;
-    }
-    count++;
-
-    if (count == 0) {
-        return -1;
-    }
-
-    *dim = count;
-    *embedding = (float *)gv_alloc(count * sizeof(float));
-    if (*embedding == NULL) {
-        return -1;
-    }
-
-    p = values_start;
-    size_t idx = 0;
-    char *endptr;
-    while (*p && *p != ']' && idx < count) {
-        if (*p == ',' || *p == ' ') {
-            p++;
-            continue;
-        }
-        (*embedding)[idx++] = strtof(p, &endptr);
-        p = endptr;
-        while (*p && (*p == ',' || *p == ' ')) p++;
-    }
-    
-    return 0;
+/** Look @p text up in the cache, counting the hit or miss. Returns 1 on hit. */
+static int embedding_cache_lookup(GV_EmbeddingService *service, const char *text,
+                                  size_t *dim, float **emb) {
+    if (!service->cache) return 0;
+    int hit = embedding_cache_get_copy(service->cache, text, dim, emb) == 1;
+    pthread_mutex_lock(&service->mutex);
+    if (hit) service->stats.cache_hits++;
+    else service->stats.cache_misses++;
+    pthread_mutex_unlock(&service->mutex);
+    return hit;
 }
-
-static int generate_google_embedding(GV_EmbeddingService *service,
-                                    const char *text,
-                                    size_t *embedding_dim,
-                                    float **embedding) {
-    const char *model = service->config.model ? service->config.model : "text-embedding-004";
-    int dim = service->config.embedding_dimension > 0 ? (int)service->config.embedding_dimension : 768;
-    char request_json[16384];
-    size_t json_pos = 0;
-
-    /* Google API expects model in format "models/{model}" */
-    if (strncmp(model, "models/", 7) != 0) {
-        json_pos += snprintf(request_json + json_pos, sizeof(request_json) - json_pos,
-                            "{\"model\":\"models/%s\",\"content\":{\"parts\":[{\"text\":\"", model);
-    } else {
-        json_pos += snprintf(request_json + json_pos, sizeof(request_json) - json_pos,
-                            "{\"model\":\"%s\",\"content\":{\"parts\":[{\"text\":\"", model);
-    }
-    
-    const char *p = text;
-    while (*p && json_pos < sizeof(request_json) - 10) {
-        if (*p == '"') {
-            json_pos += snprintf(request_json + json_pos, sizeof(request_json) - json_pos, "\\\"");
-        } else if (*p == '\\') {
-            json_pos += snprintf(request_json + json_pos, sizeof(request_json) - json_pos, "\\\\");
-        } else if (*p == '\n') {
-            json_pos += snprintf(request_json + json_pos, sizeof(request_json) - json_pos, " ");
-        } else if (*p == '\r') {
-            /* Skip carriage return */
-        } else if (*p == '\t') {
-            json_pos += snprintf(request_json + json_pos, sizeof(request_json) - json_pos, " ");
-        } else {
-            request_json[json_pos++] = *p;
-        }
-        p++;
-    }
-    
-    json_pos += snprintf(request_json + json_pos, sizeof(request_json) - json_pos,
-                        "\"}]},\"outputDimensionality\":%d}", dim);
-    
-    char url[2048];
-    if (service->config.base_url) {
-        snprintf(url, sizeof(url), "%s", service->config.base_url);
-    } else {
-        if (strncmp(model, "models/", 7) == 0) {
-            snprintf(url, sizeof(url), 
-                    "https://generativelanguage.googleapis.com/v1beta/%s:embedContent",
-                    model);
-        } else {
-            snprintf(url, sizeof(url), 
-                    "https://generativelanguage.googleapis.com/v1beta/models/%s:embedContent",
-                    model);
-        }
-    }
-    
-    char auth_buf[1024];
-    snprintf(auth_buf, sizeof(auth_buf), "x-goog-api-key: %s", service->config.api_key);
-
-    char *body = NULL;
-    if (embedding_http_post(service, url, request_json, auth_buf, &body) != 0) {
-        return -1;
-    }
-
-    int result = parse_google_embedding_response(body, embedding, embedding_dim);
-    gv_free(body);
-
-    return result;
-}
-
-static int generate_google_embedding_batch(GV_EmbeddingService *service,
-                                          const char **texts,
-                                          size_t text_count,
-                                          size_t **embedding_dims,
-                                          float ***embeddings) {
-    /* Google batch API uses batchEmbedContents endpoint */
-    const char *model = service->config.model ? service->config.model : "text-embedding-004";
-    int dim = service->config.embedding_dimension > 0 ? (int)service->config.embedding_dimension : 768;
-    
-    /* Build request JSON with array of requests */
-    size_t json_size = 4096 + text_count * 512;
-    char *request_json = (char *)gv_alloc(json_size);
-    if (request_json == NULL) {
-        return -1;
-    }
-    
-    memcpy(request_json, "{\"requests\":[", 14);
-    size_t pos = 13;
-    
-    /* Google API expects model in format "models/{model}" */
-    const char *model_prefix = (strncmp(model, "models/", 7) != 0) ? "models/" : "";
-    
-    for (size_t i = 0; i < text_count; i++) {
-        if (i > 0) {
-            request_json[pos++] = ',';
-        }
-        
-        pos += snprintf(request_json + pos, json_size - pos,
-                       "{\"model\":\"%s%s\",\"content\":{\"parts\":[{\"text\":\"", model_prefix, model);
-        const char *p = texts[i];
-        while (*p && pos < json_size - 50) {
-            if (*p == '"') {
-                pos += snprintf(request_json + pos, json_size - pos, "\\\"");
-            } else if (*p == '\\') {
-                pos += snprintf(request_json + pos, json_size - pos, "\\\\");
-            } else if (*p == '\n') {
-                pos += snprintf(request_json + pos, json_size - pos, " ");
-            } else if (*p == '\r') {
-                /* Skip carriage return */
-            } else if (*p == '\t') {
-                pos += snprintf(request_json + pos, json_size - pos, " ");
-            } else {
-                request_json[pos++] = *p;
-            }
-            p++;
-        }
-        
-        pos += snprintf(request_json + pos, json_size - pos,
-                       "\"}]},\"outputDimensionality\":%d}", dim);
-        
-        if (pos >= json_size - 10) {
-            gv_free(request_json);
-            return -1;
-        }
-    }
-    
-    snprintf(request_json + pos, json_size - pos, "]}");
-    
-    char url[2048];
-    if (service->config.base_url) {
-        snprintf(url, sizeof(url), "%s", service->config.base_url);
-    } else {
-        if (strncmp(model, "models/", 7) == 0) {
-            snprintf(url, sizeof(url), 
-                    "https://generativelanguage.googleapis.com/v1beta/%s:batchEmbedContents",
-                    model);
-        } else {
-            snprintf(url, sizeof(url), 
-                    "https://generativelanguage.googleapis.com/v1beta/models/%s:batchEmbedContents",
-                    model);
-        }
-    }
-    
-    char auth_buf[1024];
-    snprintf(auth_buf, sizeof(auth_buf), "x-goog-api-key: %s", service->config.api_key);
-
-    char *body = NULL;
-    int post_rc = embedding_http_post(service, url, request_json, auth_buf, &body);
-    gv_free(request_json);
-    if (post_rc != 0) {
-        return -1;
-    }
-
-    /* Parse batch response - Google format: {"embeddings": [{"values": [...]}, {"values": [...]}, ...]} */
-    const char *embeddings_start = strstr(body, "\"embeddings\"");
-    if (embeddings_start == NULL) {
-        gv_free(body);
-        return -1;
-    }
-
-    embeddings_start = strchr(embeddings_start, '[');
-    if (embeddings_start == NULL) {
-        gv_free(body);
-        return -1;
-    }
-    embeddings_start++;
-
-    size_t success_count = 0;
-    const char *p = embeddings_start;
-
-    for (size_t i = 0; i < text_count; i++) {
-        const char *values_start = strstr(p, "\"values\"");
-        if (values_start == NULL) {
-            break;
-        }
-
-        values_start = strchr(values_start, '[');
-        if (values_start == NULL) {
-            break;
-        }
-        values_start++;
-
-        const char *values_end = strchr(values_start, ']');
-        if (values_end == NULL) {
-            break;
-        }
-
-        size_t count = 0;
-        const char *q = values_start;
-        while (q < values_end) {
-            if (*q == ',') count++;
-            q++;
-        }
-        count++;
-
-        if (count > 0) {
-            (*embedding_dims)[i] = count;
-            (*embeddings)[i] = (float *)gv_alloc(count * sizeof(float));
-            if ((*embeddings)[i] != NULL) {
-                q = values_start;
-                size_t idx = 0;
-                char *endptr;
-                while (q < values_end && idx < count) {
-                    if (*q == ',' || *q == ' ' || *q == '\n' || *q == '\r' || *q == '\t') {
-                        q++;
-                        continue;
-                    }
-                    (*embeddings)[i][idx++] = strtof(q, &endptr);
-                    if (endptr == q) {
-                        break;
-                    }
-                    q = endptr;
-                    while (q < values_end && (*q == ',' || *q == ' ' || *q == '\n' || *q == '\r' || *q == '\t')) {
-                        q++;
-                    }
-                }
-                
-                if (idx == count) {
-                    success_count++;
-                } else {
-                    gv_free((*embeddings)[i]);
-                    (*embeddings)[i] = NULL;
-                    (*embedding_dims)[i] = 0;
-                }
-            }
-        }
-        
-        p = values_end + 1;
-        while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
-            p++;
-        }
-        if (*p == '}') {
-            p++;
-            while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) {
-                p++;
-            }
-        } else {
-            p = strchr(p, '}');
-            if (p) {
-                p++;
-                while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) {
-                    p++;
-                }
-            } else {
-                break;  /* No more objects */
-            }
-        }
-        
-        /* Check if we've reached the end of the embeddings array */
-        if (*p == '\0' || *p == ']') {
-            break;
-        }
-    }
-
-    gv_free(body);
-    return (int)success_count;
-}
-
-static int generate_huggingface_embedding(GV_EmbeddingService *service,
-                                         const char *text,
-                                         size_t *embedding_dim,
-                                         float **embedding) {
-    char request_json[4096];
-    snprintf(request_json, sizeof(request_json),
-            "{\"input\":\"%s\"}", text);
-    
-    const char *url = service->config.base_url ?
-                     service->config.base_url :
-                     "http://localhost:3000/v1/embeddings";
-    char full_url[2048];
-    if (strstr(url, "/embeddings") == NULL) {
-        snprintf(full_url, sizeof(full_url), "%s/embeddings", url);
-        url = full_url;
-    }
-    
-    char auth_buf[1024];
-    const char *auth_header = NULL;
-    if (service->config.api_key) {
-        snprintf(auth_buf, sizeof(auth_buf), "Authorization: Bearer %s", service->config.api_key);
-        auth_header = auth_buf;
-    }
-
-    char *body = NULL;
-    if (embedding_http_post(service, url, request_json, auth_header, &body) != 0) {
-        return -1;
-    }
-
-    int result = parse_openai_embedding_response(body, embedding, embedding_dim);
-    gv_free(body);
-
-    return result;
-}
-
-/* Generate batch embeddings using HuggingFace TEI API */
-static int generate_huggingface_embedding_batch(GV_EmbeddingService *service,
-                                               const char **texts,
-                                               size_t text_count,
-                                               size_t **embedding_dims,
-                                               float ***embeddings) {
-    size_t json_size = 4096 + text_count * 256;
-    char *request_json = (char *)gv_alloc(json_size);
-    if (request_json == NULL) {
-        return -1;
-    }
-
-    memcpy(request_json, "{\"input\":[", 11);
-    size_t pos = 10;
-
-    for (size_t i = 0; i < text_count; i++) {
-        if (i > 0) {
-            request_json[pos++] = ',';
-        }
-        request_json[pos++] = '"';
-        const char *p = texts[i];
-        while (*p && pos < json_size - 10) {
-            if (*p == '"' || *p == '\\') {
-                request_json[pos++] = '\\';
-            }
-            request_json[pos++] = *p++;
-        }
-        request_json[pos++] = '"';
-    }
-
-    snprintf(request_json + pos, json_size - pos, "]}");
-
-    const char *url = service->config.base_url ?
-                     service->config.base_url :
-                     "http://localhost:3000/v1/embeddings";
-    char full_url[2048];
-    if (strstr(url, "/embeddings") == NULL) {
-        snprintf(full_url, sizeof(full_url), "%s/embeddings", url);
-        url = full_url;
-    }
-
-    char auth_buf[1024];
-    const char *auth_header = NULL;
-    if (service->config.api_key) {
-        snprintf(auth_buf, sizeof(auth_buf), "Authorization: Bearer %s", service->config.api_key);
-        auth_header = auth_buf;
-    }
-
-    char *body = NULL;
-    int post_rc = embedding_http_post(service, url, request_json, auth_header, &body);
-    gv_free(request_json);
-    if (post_rc != 0) {
-        return -1;
-    }
-
-    const char *data_start = strstr(body, "\"data\":[");
-    if (data_start == NULL) {
-        gv_free(body);
-        return -1;
-    }
-
-    data_start += 8;
-
-    size_t success_count = 0;
-    const char *p = data_start;
-
-    for (size_t i = 0; i < text_count && *p && *p != ']'; i++) {
-        const char *emb_start = strstr(p, "\"embedding\":[");
-        if (emb_start == NULL) {
-            break;
-        }
-        
-        emb_start += 13;
-
-        size_t count = 0;
-        const char *q = emb_start;
-        while (*q && *q != ']') {
-            if (*q == ',') count++;
-            q++;
-        }
-        count++;
-
-        if (count > 0) {
-            (*embedding_dims)[i] = count;
-            (*embeddings)[i] = (float *)gv_alloc(count * sizeof(float));
-            if ((*embeddings)[i] != NULL) {
-                q = emb_start;
-                size_t idx = 0;
-                char *endptr;
-                while (*q && *q != ']' && idx < count) {
-                    if (*q == ',' || *q == ' ') {
-                        q++;
-                        continue;
-                    }
-                    (*embeddings)[i][idx++] = strtof(q, &endptr);
-                    q = endptr;
-                    while (*q && (*q == ',' || *q == ' ')) q++;
-                }
-                success_count++;
-            }
-        }
-
-        p = strchr(emb_start, '}');
-        if (p) p++;
-    }
-
-    gv_free(body);
-    return (int)success_count;
-}
-
-static int generate_openai_embedding_batch(GV_EmbeddingService *service,
-                                           const char **texts,
-                                           size_t text_count,
-                                           size_t **embedding_dims,
-                                           float ***embeddings) {
-    size_t json_size = 4096 + text_count * 256;
-    char *request_json = (char *)gv_alloc(json_size);
-    if (request_json == NULL) {
-        return -1;
-    }
-
-    const char *model = service->config.model ? service->config.model : "text-embedding-3-small";
-    int dim = service->config.embedding_dimension > 0 ? (int)service->config.embedding_dimension : 0;
-
-    memcpy(request_json, "{\"input\":[", 11);
-    size_t pos = 10;
-
-    for (size_t i = 0; i < text_count; i++) {
-        if (i > 0) {
-            request_json[pos++] = ',';
-        }
-        request_json[pos++] = '"';
-        const char *p = texts[i];
-        while (*p && pos < json_size - 10) {
-            if (*p == '"' || *p == '\\') {
-                request_json[pos++] = '\\';
-            }
-            request_json[pos++] = *p++;
-        }
-        request_json[pos++] = '"';
-    }
-    
-    if (dim > 0) {
-        snprintf(request_json + pos, json_size - pos, "],\"model\":\"%s\",\"dimensions\":%d}", model, dim);
-    } else {
-        snprintf(request_json + pos, json_size - pos, "],\"model\":\"%s\"}", model);
-    }
-    
-    const char *url = service->config.base_url ? service->config.base_url : "https://api.openai.com/v1/embeddings";
-
-    char auth_buf[1024];
-    snprintf(auth_buf, sizeof(auth_buf), "Authorization: Bearer %s", service->config.api_key);
-
-    char *body = NULL;
-    int post_rc = embedding_http_post(service, url, request_json, auth_buf, &body);
-    gv_free(request_json);
-    if (post_rc != 0) {
-        return -1;
-    }
-
-    const char *data_start = strstr(body, "\"data\":[");
-    if (data_start == NULL) {
-        gv_free(body);
-        return -1;
-    }
-
-    data_start += 8;
-
-    size_t success_count = 0;
-    const char *p = data_start;
-
-    for (size_t i = 0; i < text_count && *p && *p != ']'; i++) {
-        const char *emb_start = strstr(p, "\"embedding\":[");
-        if (emb_start == NULL) {
-            break;
-        }
-
-        emb_start += 13;
-
-        size_t count = 0;
-        const char *q = emb_start;
-        while (*q && *q != ']') {
-            if (*q == ',') count++;
-            q++;
-        }
-        count++;
-
-        if (count > 0) {
-            (*embedding_dims)[i] = count;
-            (*embeddings)[i] = (float *)gv_alloc(count * sizeof(float));
-            if ((*embeddings)[i] != NULL) {
-                q = emb_start;
-                size_t idx = 0;
-                char *endptr;
-                while (*q && *q != ']' && idx < count) {
-                    if (*q == ',' || *q == ' ') {
-                        q++;
-                        continue;
-                    }
-                    (*embeddings)[i][idx++] = strtof(q, &endptr);
-                    q = endptr;
-                    while (*q && (*q == ',' || *q == ' ')) q++;
-                }
-                success_count++;
-            }
-        }
-
-        p = strchr(emb_start, '}');
-        if (p) p++;
-    }
-
-    gv_free(body);
-    return (int)success_count;
-}
-
-#endif /* HAVE_CURL */
 
 GV_EmbeddingService *embedding_service_create(const GV_EmbeddingConfig *config) {
     if (config == NULL || config->provider == GV_EMBEDDING_PROVIDER_NONE) {
         return NULL;
     }
-    
+    if (!gv_http_available()) {
+        return NULL;
+    }
+
     GV_EmbeddingService *service = (GV_EmbeddingService *)gv_calloc(1, sizeof(GV_EmbeddingService));
     if (service == NULL) {
         return NULL;
     }
-    
-    service->config = *config;
-    service->last_error = NULL;
-    
-    if (config->api_key) {
-        service->config.api_key = gv_dup_cstr(config->api_key);
-    }
-    if (config->model) {
-        service->config.model = gv_dup_cstr(config->model);
-    }
-    if (config->base_url) {
-        service->config.base_url = gv_dup_cstr(config->base_url);
-    }
-    if (config->huggingface_model_path) {
-        service->config.huggingface_model_path = gv_dup_cstr(config->huggingface_model_path);
-    }
-    
-    if (config->enable_cache) {
-        service->cache = embedding_cache_create(config->cache_size);
-    }
-    
-    /* Providers that reach the network require an HTTP transport. */
-    if ((config->provider == GV_EMBEDDING_PROVIDER_OPENAI ||
-         config->provider == GV_EMBEDDING_PROVIDER_CUSTOM ||
-         config->provider == GV_EMBEDDING_PROVIDER_GOOGLE) &&
-        !gv_http_available()) {
-        embedding_cache_destroy(service->cache);
-        embedding_config_free(&service->config);
+    if (pthread_mutex_init(&service->mutex, NULL) != 0) {
         gv_free(service);
         return NULL;
     }
 
+    service->config = *config;
+    service->config.api_key = NULL;
+    service->config.model = NULL;
+    service->config.base_url = NULL;
+    service->config.huggingface_model_path = NULL;
+    if (service->config.batch_size == 0) service->config.batch_size = DEFAULT_BATCH_SIZE;
+    service->retry = gv_http_retry_policy_default();
+
+    int ok = 1;
+    if (config->api_key) ok &= (service->config.api_key = gv_dup_cstr(config->api_key)) != NULL;
+    if (config->model) ok &= (service->config.model = gv_dup_cstr(config->model)) != NULL;
+    if (config->base_url) ok &= (service->config.base_url = gv_dup_cstr(config->base_url)) != NULL;
+    if (config->huggingface_model_path)
+        ok &= (service->config.huggingface_model_path =
+                   gv_dup_cstr(config->huggingface_model_path)) != NULL;
+    if (ok && config->enable_cache) {
+        service->cache = embedding_cache_create(config->cache_size);
+        ok = service->cache != NULL;
+    }
+    if (!ok) {
+        embedding_service_destroy(service);
+        return NULL;
+    }
     return service;
 }
 
@@ -1074,13 +616,10 @@ void embedding_service_destroy(GV_EmbeddingService *service) {
     if (service == NULL) {
         return;
     }
-    
     embedding_cache_destroy(service->cache);
-
     embedding_config_free(&service->config);
-    if (service->last_error) {
-        gv_free(service->last_error);
-    }
+    gv_free(service->last_error);
+    pthread_mutex_destroy(&service->mutex);
     gv_free(service);
 }
 
@@ -1091,39 +630,21 @@ int embedding_generate(GV_EmbeddingService *service,
     if (service == NULL || text == NULL || embedding_dim == NULL || embedding == NULL) {
         return -1;
     }
-    
-    if (service->cache) {
-        const float *cached_embedding = NULL;
-        size_t cached_dim = 0;
-        if (embedding_cache_get(service->cache, text, &cached_dim, &cached_embedding) == 1) {
-            *embedding_dim = cached_dim;
-            *embedding = (float *)gv_alloc(cached_dim * sizeof(float));
-            if (*embedding == NULL) {
-                return -1;
-            }
-            memcpy(*embedding, cached_embedding, cached_dim * sizeof(float));
-            return 0;
-        }
-    }
+    *embedding = NULL;
+    *embedding_dim = 0;
+    if (embedding_cache_lookup(service, text, embedding_dim, embedding)) return 0;
 
-    int result = -1;
-    
-#ifdef HAVE_CURL
-    if (service->config.provider == GV_EMBEDDING_PROVIDER_OPENAI ||
-        service->config.provider == GV_EMBEDDING_PROVIDER_CUSTOM) {
-        result = generate_openai_embedding(service, text, embedding_dim, embedding);
-    } else if (service->config.provider == GV_EMBEDDING_PROVIDER_GOOGLE) {
-        result = generate_google_embedding(service, text, embedding_dim, embedding);
-    } else if (service->config.provider == GV_EMBEDDING_PROVIDER_HUGGINGFACE) {
-        result = generate_huggingface_embedding(service, text, embedding_dim, embedding);
+    const char *texts[1] = {text};
+    if (embedding_provider_batch(service, texts, 1, embedding_dim, embedding) != 1) {
+        gv_free(*embedding);
+        *embedding = NULL;
+        *embedding_dim = 0;
+        return -1;
     }
-#endif
-    
-    if (result == 0 && service->cache && *embedding != NULL) {
+    if (service->cache) {
         embedding_cache_put(service->cache, text, *embedding_dim, *embedding);
     }
-
-    return result;
+    return 0;
 }
 
 int embedding_generate_batch(GV_EmbeddingService *service,
@@ -1135,85 +656,83 @@ int embedding_generate_batch(GV_EmbeddingService *service,
         embedding_dims == NULL || embeddings == NULL) {
         return -1;
     }
-    
-    *embedding_dims = (size_t *)gv_alloc(text_count * sizeof(size_t));
-    *embeddings = (float **)gv_alloc(text_count * sizeof(float *));
-    if (*embedding_dims == NULL || *embeddings == NULL) {
-        if (*embedding_dims) gv_free(*embedding_dims);
-        if (*embeddings) gv_free(*embeddings);
+
+    size_t *dims = (size_t *)gv_calloc(text_count, sizeof(size_t));
+    float **embs = (float **)gv_calloc(text_count, sizeof(float *));
+    size_t *miss_idx = (size_t *)gv_alloc(text_count * sizeof(size_t));
+    const char **miss_texts = (const char **)gv_alloc(text_count * sizeof(char *));
+    size_t *miss_dims = (size_t *)gv_calloc(text_count, sizeof(size_t));
+    float **miss_embs = (float **)gv_calloc(text_count, sizeof(float *));
+    if (!dims || !embs || !miss_idx || !miss_texts || !miss_dims || !miss_embs) {
+        gv_free(dims); gv_free(embs); gv_free(miss_idx);
+        gv_free(miss_texts); gv_free(miss_dims); gv_free(miss_embs);
         return -1;
-    }
-    
-    size_t success_count = 0;
-    
-#ifdef HAVE_CURL
-    if (service->config.provider == GV_EMBEDDING_PROVIDER_OPENAI ||
-        service->config.provider == GV_EMBEDDING_PROVIDER_CUSTOM) {
-        int batch_result = generate_openai_embedding_batch(service, texts, text_count,
-                                                          embedding_dims, embeddings);
-        /* The batch call returns the count parsed (>=0) on success, -1 on error
-         * - never 0-means-success. The old `== 0` check therefore treated every
-         * successful batch as failure (re-running per item, leaking the batch's
-         * already-allocated vectors) and treated a 0-count as full success with
-         * uninitialized outputs. Mirror the Google branch's >= 0 convention. */
-        if (batch_result >= 0) {
-            success_count = (size_t)batch_result;
-        } else {
-            for (size_t i = 0; i < text_count; i++) {
-                if (embedding_generate(service, texts[i], &(*embedding_dims)[i],
-                                         &(*embeddings)[i]) == 0) {
-                    success_count++;
-                } else {
-                    (*embedding_dims)[i] = 0;
-                    (*embeddings)[i] = NULL;
-                }
-            }
-        }
-    } else if (service->config.provider == GV_EMBEDDING_PROVIDER_GOOGLE) {
-        int batch_result = generate_google_embedding_batch(service, texts, text_count,
-                                                          embedding_dims, embeddings);
-        if (batch_result >= 0) {
-            success_count = batch_result;
-        } else {
-            for (size_t i = 0; i < text_count; i++) {
-                if (embedding_generate(service, texts[i], &(*embedding_dims)[i],
-                                         &(*embeddings)[i]) == 0) {
-                    success_count++;
-                } else {
-                    (*embedding_dims)[i] = 0;
-                    (*embeddings)[i] = NULL;
-                }
-            }
-        }
-    }
-#endif
-    
-    if (service->config.provider == GV_EMBEDDING_PROVIDER_HUGGINGFACE) {
-#ifdef HAVE_CURL
-        int batch_result = generate_huggingface_embedding_batch(service, texts, text_count,
-                                                                embedding_dims, embeddings);
-        if (batch_result >= 0) {
-            success_count = batch_result;
-        } else {
-            for (size_t i = 0; i < text_count; i++) {
-                if (embedding_generate(service, texts[i], &(*embedding_dims)[i],
-                                         &(*embeddings)[i]) == 0) {
-                    success_count++;
-                } else {
-                    (*embedding_dims)[i] = 0;
-                    (*embeddings)[i] = NULL;
-                }
-            }
-        }
-#else
-        for (size_t i = 0; i < text_count; i++) {
-            (*embedding_dims)[i] = 0;
-            (*embeddings)[i] = NULL;
-        }
-        return -1;
-#endif
     }
 
+    size_t success_count = 0;
+    size_t miss_count = 0;
+    for (size_t i = 0; i < text_count; i++) {
+        if (texts[i] == NULL) continue;
+        if (embedding_cache_lookup(service, texts[i], &dims[i], &embs[i])) {
+            success_count++;
+        } else {
+            miss_idx[miss_count] = i;
+            miss_texts[miss_count++] = texts[i];
+        }
+    }
+
+    size_t chunk_max = service->config.batch_size ? service->config.batch_size : DEFAULT_BATCH_SIZE;
+    for (size_t off = 0; off < miss_count; off += chunk_max) {
+        size_t chunk = miss_count - off < chunk_max ? miss_count - off : chunk_max;
+        if (embedding_provider_batch(service, miss_texts + off, chunk,
+                                     miss_dims + off, miss_embs + off) < 0)
+            continue;
+        for (size_t m = off; m < off + chunk; m++) {
+            if (!miss_embs[m]) continue;
+            size_t i = miss_idx[m];
+            dims[i] = miss_dims[m];
+            embs[i] = miss_embs[m];
+            success_count++;
+            if (service->cache) embedding_cache_put(service->cache, texts[i], dims[i], embs[i]);
+        }
+    }
+
+    gv_free(miss_idx);
+    gv_free(miss_texts);
+    gv_free(miss_dims);
+    gv_free(miss_embs);
+    *embedding_dims = dims;
+    *embeddings = embs;
     return (int)success_count;
 }
 
+int embedding_service_get_stats(GV_EmbeddingService *service, GV_EmbeddingStats *stats) {
+    if (service == NULL || stats == NULL) {
+        return -1;
+    }
+    pthread_mutex_lock(&service->mutex);
+    *stats = service->stats;
+    pthread_mutex_unlock(&service->mutex);
+    return 0;
+}
+
+void embedding_service_clear_cache(GV_EmbeddingService *service) {
+    if (service != NULL && service->cache != NULL) {
+        embedding_cache_clear(service->cache);
+    }
+}
+
+size_t embedding_service_get_last_error(GV_EmbeddingService *service, char *buf, size_t buf_size) {
+    if (service == NULL) {
+        return 0;
+    }
+    pthread_mutex_lock(&service->mutex);
+    size_t len = service->last_error ? strlen(service->last_error) : 0;
+    if (buf && buf_size > 0) {
+        size_t n = len < buf_size - 1 ? len : buf_size - 1;
+        if (n) memcpy(buf, service->last_error, n);
+        buf[n] = '\0';
+    }
+    pthread_mutex_unlock(&service->mutex);
+    return len;
+}

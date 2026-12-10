@@ -136,6 +136,24 @@ void unique_tokens_free(char **tokens, size_t count);
  */
 int is_stopword(const char *word);
 
+/** @brief Receives one analyzed token (NUL-terminated @p token of @p len bytes); nonzero aborts. */
+typedef int (*GV_TokenSink)(void *ctx, const char *token, size_t len, size_t position,
+                            size_t offset_start, size_t offset_end);
+
+/** @brief Returns nonzero when the (already case-folded) @p word is a stopword. */
+typedef int (*GV_StopwordFn)(void *ctx, const char *word);
+
+/**
+ * @brief Tokenize, filter and case-fold @p text, passing each kept token to @p sink.
+ * @param config Analyzer configuration (NULL for defaults).
+ * @param text_len Length of @p text, or 0 to use strlen.
+ * @param stopword Stopword predicate (NULL for the built-in English list).
+ * @return 0 on success, -1 on error or when @p sink aborts.
+ */
+int tokenizer_analyze(const GV_TokenizerConfig *config, const char *text,
+                      size_t text_len, GV_StopwordFn stopword, void *stop_ctx,
+                      GV_TokenSink sink, void *sink_ctx);
+
 #ifdef __cplusplus
 }
 #endif

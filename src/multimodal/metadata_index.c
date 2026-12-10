@@ -16,12 +16,13 @@
 #include "core/id_bitmap.h"
 #include "core/utils.h"
 
-#define GV_METADATA_INDEX_HASH_SIZE 1024
+#define GV_METADATA_INDEX_HASH_SIZE 64
 
 typedef struct GV_MetadataKVEntry {
     char *key;
     char *value;
     GV_IdBitmap *ids;                 /* roaring posting: set of vector indices */
+    uint32_t hash;
     struct GV_MetadataKVEntry *next;  /* hash-chain */
 } GV_MetadataKVEntry;
 
@@ -79,6 +80,29 @@ void metadata_index_destroy(GV_MetadataIndex *index) {
     gv_free(index);
 }
 
+/** @brief Double the bucket array and rehash every entry by its stored hash; returns 0, or -1 on OOM. */
+static int metadata_index_grow(GV_MetadataIndex *index) {
+    size_t ncount = index->bucket_count * 2;
+    GV_MetadataBucket *nb = (GV_MetadataBucket *)gv_calloc(ncount, sizeof(GV_MetadataBucket));
+    if (nb == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < index->bucket_count; ++i) {
+        GV_MetadataKVEntry *entry = index->buckets[i].head;
+        while (entry != NULL) {
+            GV_MetadataKVEntry *next = entry->next;
+            size_t b = entry->hash & (ncount - 1);
+            entry->next = nb[b].head;
+            nb[b].head = entry;
+            entry = next;
+        }
+    }
+    gv_free(index->buckets);
+    index->buckets = nb;
+    index->bucket_count = ncount;
+    return 0;
+}
+
 static GV_MetadataKVEntry *metadata_index_find_or_create(GV_MetadataIndex *index,
                                                          const char *key, const char *value,
                                                          int create) {
@@ -86,17 +110,20 @@ static GV_MetadataKVEntry *metadata_index_find_or_create(GV_MetadataIndex *index
         return NULL;
     }
     uint32_t hash = metadata_index_hash_pair(key, value);
-    size_t bucket_idx = hash % index->bucket_count;
+    size_t bucket_idx = hash & (index->bucket_count - 1);
 
     GV_MetadataKVEntry *entry = index->buckets[bucket_idx].head;
     while (entry != NULL) {
-        if (strcmp(entry->key, key) == 0 && strcmp(entry->value, value) == 0) {
+        if (entry->hash == hash && strcmp(entry->key, key) == 0 && strcmp(entry->value, value) == 0) {
             return entry;
         }
         entry = entry->next;
     }
     if (!create) {
         return NULL;
+    }
+    if ((index->total_entries + 1) * 4 > index->bucket_count * 3 && metadata_index_grow(index) == 0) {
+        bucket_idx = hash & (index->bucket_count - 1);
     }
 
     entry = (GV_MetadataKVEntry *)gv_calloc(1, sizeof(GV_MetadataKVEntry));
@@ -114,6 +141,7 @@ static GV_MetadataKVEntry *metadata_index_find_or_create(GV_MetadataIndex *index
         return NULL;
     }
 
+    entry->hash = hash;
     entry->next = index->buckets[bucket_idx].head;
     index->buckets[bucket_idx].head = entry;
     index->total_entries++;
@@ -233,6 +261,22 @@ int metadata_index_update(GV_MetadataIndex *index, size_t vector_index,
     if (new_metadata != NULL) {
         for (GV_Metadata *cur = (GV_Metadata *)new_metadata; cur != NULL; cur = cur->next) {
             metadata_index_add(index, cur->key, cur->value, vector_index);
+        }
+    }
+    return 0;
+}
+
+int metadata_index_foreach_key(const GV_MetadataIndex *index, const char *key,
+                               int (*fn)(const char *value, const GV_IdBitmap *ids, void *ctx),
+                               void *ctx) {
+    if (index == NULL || key == NULL || fn == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < index->bucket_count; ++i) {
+        for (GV_MetadataKVEntry *entry = index->buckets[i].head; entry != NULL; entry = entry->next) {
+            if (strcmp(entry->key, key) == 0 && fn(entry->value, entry->ids, ctx) != 0) {
+                return 0;
+            }
         }
     }
     return 0;

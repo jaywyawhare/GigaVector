@@ -224,6 +224,17 @@ int media_save_index(const GV_MediaStore *store, const char *path);
 GV_MediaStore *media_load_index(const char *index_path,
                                     const char *storage_dir);
 
+#define GV_MEDIA_INDEX_DROPPED ((size_t)-1)
+
+/**
+ * @brief Re-key media entries after vector storage renumbers its slots.
+ * @param old_to_new New index per old index; GV_MEDIA_INDEX_DROPPED deletes the entry.
+ * @param mapping_len Length of @p old_to_new; entries beyond it keep their index.
+ * @return 0 on success, -1 on error or when two entries would collide.
+ */
+int media_remap_indices(GV_MediaStore *store, const size_t *old_to_new,
+                        size_t mapping_len);
+
 #ifdef __cplusplus
 }
 #endif

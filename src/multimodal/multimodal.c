@@ -16,7 +16,13 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include "core/utils.h"
+#include "core/compat.h"
+#include "core/io_batch.h"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 /* Windows: mkdir(path) only; wrap to match POSIX mkdir(path, mode). */
 #ifdef _WIN32
@@ -40,6 +46,12 @@ typedef struct GV_MediaNode {
     struct GV_MediaNode *next;      /**< Next node in the chain. */
 } GV_MediaNode;
 
+typedef struct GV_BlobRef {
+    char hash[65];
+    size_t refs;
+    struct GV_BlobRef *next;
+} GV_BlobRef;
+
 /**
  * @brief Full definition of the opaque GV_MediaStore.
  */
@@ -51,6 +63,9 @@ struct GV_MediaStore {
     GV_MediaNode **buckets;         /**< Array of bucket head pointers. */
     size_t num_buckets;             /**< Number of buckets. */
     size_t count;                   /**< Number of entries. */
+
+    GV_BlobRef **ref_buckets;
+    size_t num_ref_buckets;
 
     pthread_rwlock_t lock;          /**< Read-write lock for thread safety. */
 };
@@ -103,21 +118,49 @@ static void free_node(GV_MediaNode *node) {
     gv_free(node);
 }
 
-/**
- * @brief Count how many entries reference a given hash (caller must hold lock).
- */
-static size_t hash_ref_count(const GV_MediaStore *store, const char *hash) {
-    size_t refs = 0;
-    for (size_t i = 0; i < store->num_buckets; i++) {
-        GV_MediaNode *node = store->buckets[i];
-        while (node) {
-            if (strcmp(node->entry.hash, hash) == 0) {
-                refs++;
-            }
-            node = node->next;
-        }
+/** @brief Bucket of a hex hash string in a table of @p n buckets. */
+static size_t ref_bucket(const char *hash, size_t n) {
+    return gv_fnv1a(hash, strlen(hash)) % n;
+}
+
+/** @brief Find the refcount slot for @p hash (caller holds the lock). */
+static GV_BlobRef *ref_find(const GV_MediaStore *store, const char *hash) {
+    GV_BlobRef *r = store->ref_buckets[ref_bucket(hash, store->num_ref_buckets)];
+    while (r && strcmp(r->hash, hash) != 0) r = r->next;
+    return r;
+}
+
+/** @brief Increment the reference count of @p hash (caller holds the write lock). */
+static int ref_inc(GV_MediaStore *store, const char *hash) {
+    GV_BlobRef *r = ref_find(store, hash);
+    if (r) {
+        r->refs++;
+        return 0;
     }
-    return refs;
+    r = gv_calloc(1, sizeof(*r));
+    if (!r) return -1;
+    memcpy(r->hash, hash, 65);
+    r->refs = 1;
+    size_t b = ref_bucket(hash, store->num_ref_buckets);
+    r->next = store->ref_buckets[b];
+    store->ref_buckets[b] = r;
+    return 0;
+}
+
+/** @brief Decrement the reference count of @p hash; returns the remaining count. */
+static size_t ref_dec(GV_MediaStore *store, const char *hash) {
+    size_t b = ref_bucket(hash, store->num_ref_buckets);
+    GV_BlobRef *prev = NULL, *r = store->ref_buckets[b];
+    while (r && strcmp(r->hash, hash) != 0) {
+        prev = r;
+        r = r->next;
+    }
+    if (!r) return 0;
+    if (--r->refs > 0) return r->refs;
+    if (prev) prev->next = r->next;
+    else store->ref_buckets[b] = r->next;
+    gv_free(r);
+    return 0;
 }
 
 /**
@@ -170,17 +213,41 @@ static int insert_node(GV_MediaStore *store, GV_MediaNode *node) {
     return 0;
 }
 
+static atomic_uint g_media_tmp_seq;
+
 /**
- * @brief Write raw data to a file on disk.
+ * @brief Write and fsync @p data to a unique temp file next to @p final_path, named in @p tmp_out.
  */
-static int write_blob_file(const char *path, const void *data, size_t size) {
-    FILE *fp = fopen(path, "wb");
+static int write_temp_file(const char *final_path, const void *data, size_t size,
+                           char *tmp_out, size_t tmp_size) {
+    unsigned seq = atomic_fetch_add(&g_media_tmp_seq, 1u);
+    int n = snprintf(tmp_out, tmp_size, "%s.%d.%u.tmp", final_path,
+                     (int)getpid(), seq);
+    if (n < 0 || (size_t)n >= tmp_size) return -1;
+    FILE *fp = fopen(tmp_out, "wb");
     if (!fp) return -1;
+    int bad = size && fwrite(data, 1, size, fp) != size;
+    if (!bad) bad = fflush(fp) != 0;
+#ifndef _WIN32
+    if (!bad) bad = fsync(fileno(fp)) != 0;
+#else
+    if (!bad) bad = _commit(_fileno(fp)) != 0;
+#endif
+    if (fclose(fp) != 0) bad = 1;
+    if (bad) {
+        remove(tmp_out);
+        return -1;
+    }
+    return 0;
+}
 
-    size_t written = fwrite(data, 1, size, fp);
-    fclose(fp);
-
-    return (written == size) ? 0 : -1;
+/** @brief Atomically publish a fsynced temp file at @p final_path. */
+static int publish_temp_file(const char *tmp_path, const char *final_path) {
+    if (gv_rename_replace(tmp_path, final_path) != 0) {
+        remove(tmp_path);
+        return -1;
+    }
+    return gv_fsync_parent_dir(final_path);
 }
 
 /**
@@ -245,7 +312,17 @@ GV_MediaStore *media_create(const GV_MediaConfig *config) {
 
     store->count = 0;
 
+    store->num_ref_buckets = HASH_TABLE_INITIAL_CAPACITY;
+    store->ref_buckets = gv_calloc(store->num_ref_buckets, sizeof(GV_BlobRef *));
+    if (!store->ref_buckets) {
+        gv_free(store->buckets);
+        gv_free(store->storage_dir);
+        gv_free(store);
+        return NULL;
+    }
+
     if (pthread_rwlock_init(&store->lock, NULL) != 0) {
+        gv_free(store->ref_buckets);
         gv_free(store->buckets);
         gv_free(store->storage_dir);
         gv_free(store);
@@ -269,6 +346,16 @@ void media_destroy(GV_MediaStore *store) {
         }
     }
 
+    for (size_t i = 0; i < store->num_ref_buckets; i++) {
+        GV_BlobRef *r = store->ref_buckets[i];
+        while (r) {
+            GV_BlobRef *next = r->next;
+            gv_free(r);
+            r = next;
+        }
+    }
+
+    gv_free(store->ref_buckets);
     gv_free(store->buckets);
     gv_free(store->storage_dir);
 
@@ -289,36 +376,12 @@ int media_store_blob(GV_MediaStore *store, size_t vector_index,
     char hash_hex[65];
     if (compute_sha256_hex(data, data_size, hash_hex) != 0) return -1;
 
-    pthread_rwlock_wrlock(&store->lock);
-
-    if (find_node(store, vector_index)) {
-        pthread_rwlock_unlock(&store->lock);
-        return -1;
-    }
-
-    /* Build blob path and write to disk (skip if dedup and file exists) */
     char blob_path[1024];
-    if (build_blob_path(store, hash_hex, blob_path, sizeof(blob_path)) != 0) {
-        pthread_rwlock_unlock(&store->lock);
+    if (build_blob_path(store, hash_hex, blob_path, sizeof(blob_path)) != 0)
         return -1;
-    }
-
-    struct stat st;
-    int file_exists = (stat(blob_path, &st) == 0);
-
-    if (!file_exists || !store->config.deduplicate) {
-        if (write_blob_file(blob_path, data, data_size) != 0) {
-            pthread_rwlock_unlock(&store->lock);
-            return -1;
-        }
-    }
 
     GV_MediaNode *node = gv_calloc(1, sizeof(GV_MediaNode));
-    if (!node) {
-        pthread_rwlock_unlock(&store->lock);
-        return -1;
-    }
-
+    if (!node) return -1;
     node->entry.vector_index = vector_index;
     node->entry.type = type;
     node->entry.filename = filename ? gv_dup_cstr(filename) : NULL;
@@ -326,11 +389,60 @@ int media_store_blob(GV_MediaStore *store, size_t vector_index,
     memcpy(node->entry.hash, hash_hex, 65);
     node->entry.created_at = (uint64_t)time(NULL);
     node->entry.mime_type = mime_type ? gv_dup_cstr(mime_type) : NULL;
+    if ((filename && !node->entry.filename) || (mime_type && !node->entry.mime_type)) {
+        free_node(node);
+        return -1;
+    }
 
-    insert_node(store, node);
+    char tmp_path[1100];
+    int have_tmp = 0;
+    struct stat st;
+    if (!store->config.deduplicate || stat(blob_path, &st) != 0) {
+        if (write_temp_file(blob_path, data, data_size, tmp_path, sizeof(tmp_path)) != 0) {
+            free_node(node);
+            return -1;
+        }
+        have_tmp = 1;
+    }
 
-    pthread_rwlock_unlock(&store->lock);
-    return 0;
+    for (;;) {
+        pthread_rwlock_wrlock(&store->lock);
+        if (find_node(store, vector_index)) {
+            pthread_rwlock_unlock(&store->lock);
+            if (have_tmp) remove(tmp_path);
+            free_node(node);
+            return -1;
+        }
+        int blob_live = ref_find(store, hash_hex) != NULL ||
+                        stat(blob_path, &st) == 0;
+        if (have_tmp && (!blob_live || !store->config.deduplicate)) {
+            if (publish_temp_file(tmp_path, blob_path) != 0) {
+                pthread_rwlock_unlock(&store->lock);
+                free_node(node);
+                return -1;
+            }
+            have_tmp = 0;
+        } else if (!blob_live) {
+            pthread_rwlock_unlock(&store->lock);
+            if (write_temp_file(blob_path, data, data_size, tmp_path, sizeof(tmp_path)) != 0) {
+                free_node(node);
+                return -1;
+            }
+            have_tmp = 1;
+            continue;
+        }
+        if (ref_inc(store, hash_hex) != 0) {
+            if (!ref_find(store, hash_hex)) remove(blob_path);
+            pthread_rwlock_unlock(&store->lock);
+            if (have_tmp) remove(tmp_path);
+            free_node(node);
+            return -1;
+        }
+        insert_node(store, node);
+        pthread_rwlock_unlock(&store->lock);
+        if (have_tmp) remove(tmp_path);
+        return 0;
+    }
 }
 
 int media_store_file(GV_MediaStore *store, size_t vector_index,
@@ -444,14 +556,12 @@ int media_delete(GV_MediaStore *store, size_t vector_index) {
             }
             store->count--;
 
-            /* Check if we should delete the file (no other refs to same hash) */
             char hash_copy[65];
             memcpy(hash_copy, node->entry.hash, 65);
 
             free_node(node);
 
-            /* Remove blob file if no other entries reference this hash */
-            if (hash_ref_count(store, hash_copy) == 0) {
+            if (ref_dec(store, hash_copy) == 0) {
                 char blob_path[1024];
                 if (build_blob_path(store, hash_copy, blob_path, sizeof(blob_path)) == 0) {
                     remove(blob_path);
@@ -512,9 +622,15 @@ size_t media_total_size(const GV_MediaStore *store) {
 int media_save_index(const GV_MediaStore *store, const char *path) {
     if (!store || !path) return -1;
 
+    char tmp_path[4200];
+    unsigned seq = atomic_fetch_add(&g_media_tmp_seq, 1u);
+    int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.%d.%u.tmp", path,
+                      (int)getpid(), seq);
+    if (pn < 0 || (size_t)pn >= sizeof(tmp_path)) return -1;
+
     pthread_rwlock_rdlock((pthread_rwlock_t *)&store->lock);
 
-    FILE *fp = fopen(path, "wb");
+    FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
         pthread_rwlock_unlock((pthread_rwlock_t *)&store->lock);
         return -1;
@@ -562,9 +678,20 @@ int media_save_index(const GV_MediaStore *store, const char *path) {
         }
     }
 
-    fclose(fp);
     pthread_rwlock_unlock((pthread_rwlock_t *)&store->lock);
-    return 0;
+
+    int bad = ferror(fp) || fflush(fp) != 0;
+#ifndef _WIN32
+    if (!bad) bad = fsync(fileno(fp)) != 0;
+#else
+    if (!bad) bad = _commit(_fileno(fp)) != 0;
+#endif
+    if (fclose(fp) != 0) bad = 1;
+    if (bad) {
+        remove(tmp_path);
+        return -1;
+    }
+    return publish_temp_file(tmp_path, path);
 }
 
 GV_MediaStore *media_load_index(const char *index_path,
@@ -649,6 +776,9 @@ GV_MediaStore *media_load_index(const char *index_path,
             goto load_error;
         }
 
+        if (find_node(store, node->entry.vector_index) ||
+            ref_inc(store, node->entry.hash) != 0)
+            goto load_error;
         insert_node(store, node);
         continue;
 
@@ -661,4 +791,75 @@ GV_MediaStore *media_load_index(const char *index_path,
 
     fclose(fp);
     return store;
+}
+
+static int cmp_size(const void *a, const void *b) {
+    size_t x = *(const size_t *)a, y = *(const size_t *)b;
+    return (x > y) - (x < y);
+}
+
+/** @brief New key for @p vi under a remap table. */
+static size_t remap_key(size_t vi, const size_t *old_to_new, size_t mapping_len) {
+    return vi < mapping_len ? old_to_new[vi] : vi;
+}
+
+int media_remap_indices(GV_MediaStore *store, const size_t *old_to_new,
+                        size_t mapping_len) {
+    if (!store || (!old_to_new && mapping_len > 0)) return -1;
+
+    pthread_rwlock_wrlock(&store->lock);
+
+    GV_MediaNode **fresh = gv_calloc(store->num_buckets, sizeof(GV_MediaNode *));
+    size_t *keys = store->count ? gv_alloc(store->count * sizeof(size_t)) : NULL;
+    if (!fresh || (store->count && !keys)) {
+        gv_free(fresh);
+        gv_free(keys);
+        pthread_rwlock_unlock(&store->lock);
+        return -1;
+    }
+
+    size_t nk = 0;
+    for (size_t i = 0; i < store->num_buckets; i++)
+        for (GV_MediaNode *n = store->buckets[i]; n; n = n->next) {
+            size_t nv = remap_key(n->entry.vector_index, old_to_new, mapping_len);
+            if (nv != GV_MEDIA_INDEX_DROPPED) keys[nk++] = nv;
+        }
+    if (nk > 1) qsort(keys, nk, sizeof(size_t), cmp_size);
+    for (size_t i = 1; i < nk; i++) {
+        if (keys[i] == keys[i - 1]) {
+            gv_free(keys);
+            gv_free(fresh);
+            pthread_rwlock_unlock(&store->lock);
+            return -1;
+        }
+    }
+    gv_free(keys);
+
+    for (size_t i = 0; i < store->num_buckets; i++) {
+        GV_MediaNode *n = store->buckets[i];
+        while (n) {
+            GV_MediaNode *next = n->next;
+            size_t nv = remap_key(n->entry.vector_index, old_to_new, mapping_len);
+            if (nv == GV_MEDIA_INDEX_DROPPED) {
+                if (ref_dec(store, n->entry.hash) == 0) {
+                    char blob_path[1024];
+                    if (build_blob_path(store, n->entry.hash, blob_path,
+                                        sizeof(blob_path)) == 0)
+                        remove(blob_path);
+                }
+                free_node(n);
+            } else {
+                n->entry.vector_index = nv;
+                size_t b = bucket_index(nv, store->num_buckets);
+                n->next = fresh[b];
+                fresh[b] = n;
+            }
+            n = next;
+        }
+    }
+    gv_free(store->buckets);
+    store->buckets = fresh;
+    store->count = nk;
+    pthread_rwlock_unlock(&store->lock);
+    return 0;
 }

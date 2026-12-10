@@ -5,6 +5,8 @@
  */
 
 #include "multimodal/fulltext.h"
+#include "multimodal/tokenizer.h"
+#include "core/id_map.h"
 #include "core/memory.h"
 #include "core/heap.h"
 #include "core/utils.h"
@@ -16,25 +18,23 @@
 #include <ctype.h>
 #include <pthread.h>
 
-#define FT_TERM_HASH_BUCKETS  4096
-#define FT_DOC_HASH_BUCKETS   1024
 #define FT_INITIAL_POSTING_CAP 16
 #define FT_INITIAL_POS_CAP     8
 #define FT_MAX_WORD_LEN       256
 #define FT_BM25_K1            1.2f
 #define FT_BM25_B             0.75f
 
-static const char *STOPWORDS_EN[] = {
+static const char *const STOPWORDS_EN[] = {
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "for",
     "from", "had", "has", "have", "he", "her", "his", "i", "if", "in",
     "into", "is", "it", "its", "no", "not", "of", "on", "or", "our",
     "own", "she", "so", "than", "that", "the", "their", "them", "then",
     "there", "these", "they", "this", "to", "up", "us", "was", "we",
     "were", "what", "when", "which", "who", "will", "with", "would",
-    "you", "your", NULL
+    "you", "your"
 };
 
-static const char *STOPWORDS_DE[] = {
+static const char *const STOPWORDS_DE[] = {
     "aber", "als", "am", "an", "auch", "auf", "aus", "bei", "bin",
     "bis", "bist", "da", "damit", "dann", "das", "dass", "dein",
     "dem", "den", "der", "des", "die", "dies", "doch", "du", "durch",
@@ -43,130 +43,123 @@ static const char *STOPWORDS_DE[] = {
     "ja", "kann", "kein", "mein", "mit", "nach", "nicht", "noch",
     "nun", "nur", "ob", "oder", "ohne", "sein", "sich", "sie", "sind",
     "so", "und", "uns", "von", "was", "wer", "wie", "wir", "zu",
-    "zum", "zur", NULL
+    "zum", "zur"
 };
 
-static const char *STOPWORDS_FR[] = {
+static const char *const STOPWORDS_FR[] = {
     "a", "au", "aux", "avec", "c", "ce", "ces", "dans", "de", "des",
     "du", "elle", "en", "est", "et", "eu", "il", "je", "la", "le",
     "les", "leur", "lui", "ma", "mais", "me", "mon", "ne", "ni",
     "nos", "notre", "nous", "on", "ou", "par", "pas", "pour", "qu",
     "que", "qui", "sa", "se", "ses", "si", "son", "sur", "ta", "te",
-    "tes", "ton", "tu", "un", "une", "vos", "votre", "vous", "y", NULL
+    "tes", "ton", "tu", "un", "une", "vos", "votre", "vous", "y"
 };
 
-static const char *STOPWORDS_ES[] = {
+static const char *const STOPWORDS_ES[] = {
     "a", "al", "algo", "con", "de", "del", "el", "ella", "en", "es",
     "esa", "ese", "esta", "este", "hay", "la", "las", "lo", "los",
     "me", "mi", "muy", "no", "nos", "o", "para", "pero", "por", "que",
     "se", "si", "sin", "su", "sus", "te", "tu", "tus", "un", "una",
-    "usted", "y", "yo", NULL
+    "usted", "y", "yo"
 };
 
-static const char *STOPWORDS_IT[] = {
+static const char *const STOPWORDS_IT[] = {
     "a", "ai", "al", "alle", "allo", "anche", "che", "chi", "ci",
     "con", "cui", "da", "dal", "dei", "del", "della", "delle", "di",
     "e", "gli", "ha", "ho", "i", "il", "in", "io", "la", "le", "lei",
     "li", "lo", "lui", "ma", "me", "mi", "mia", "mio", "ne", "no",
     "noi", "non", "o", "per", "poi", "se", "si", "su", "suo", "tra",
-    "tu", "tuo", "un", "una", "uno", "vi", "voi", NULL
+    "tu", "tuo", "un", "una", "uno", "vi", "voi"
 };
 
-static const char *STOPWORDS_PT[] = {
+static const char *const STOPWORDS_PT[] = {
     "a", "ao", "aos", "as", "com", "da", "das", "de", "do", "dos",
     "e", "ela", "ele", "em", "era", "essa", "esse", "esta", "este",
-    "eu", "foi", "ja", "lhe", "me", "meu", "na", "nas", "nao", "no",
+    "eu", "foi", "ja", "lhe", "me", "meu", "na", "nao", "nas", "no",
     "nos", "o", "os", "ou", "para", "pela", "pelo", "por", "que", "se",
     "sem", "ser", "seu", "sua", "te", "teu", "tu", "um", "uma", "vai",
-    "vou", NULL
+    "vou"
 };
 
-/**
- * @brief Position list for a term within a single document.
- */
 typedef struct {
-    size_t *positions;              /* Ordered array of token positions. */
+    size_t *positions;
     size_t count;
     size_t capacity;
 } FT_PositionList;
 
-/**
- * @brief Single posting entry (term occurrence in one document).
- */
 typedef struct {
     size_t doc_id;
     size_t term_freq;
-    FT_PositionList pos;            /* Positions (populated when phrase match enabled). */
+    size_t doc_length;
+    FT_PositionList pos;
 } FT_Posting;
 
-/**
- * @brief Block-level upper-bound metadata for BlockMax WAND.
- */
 typedef struct {
-    float *block_maxes;             /* Max BM25 contribution per block. */
-    size_t block_count;
-} FT_BlockMax;
+    size_t max_tf;
+    size_t min_dl;
+} FT_BlockStat;
 
-/**
- * @brief Posting list for a single term across all documents.
- */
 typedef struct FT_PostingList {
     char *term;
     FT_Posting *postings;
     size_t count;
     size_t capacity;
-    FT_BlockMax bmax;               /* BlockMax metadata (lazily built). */
-    struct FT_PostingList *next;    /* Hash chain. */
+    FT_BlockStat *blocks;
+    size_t block_count;
+    size_t block_capacity;
 } FT_PostingList;
 
-/**
- * @brief Document metadata entry.
- */
-typedef struct FT_DocInfo {
+typedef struct {
     size_t doc_id;
-    size_t doc_length;              /* Total tokens in document. */
-    struct FT_DocInfo *next;        /* Hash chain. */
+    size_t doc_length;
+    FT_PostingList **terms;
+    size_t term_count;
+    size_t term_capacity;
 } FT_DocInfo;
 
-/**
- * @brief Full-text index structure.
- */
 struct GV_FTIndex {
     GV_FTConfig config;
 
-    FT_PostingList *term_buckets[FT_TERM_HASH_BUCKETS];
+    GV_TermMap terms;
     size_t total_terms;
 
-    FT_DocInfo *doc_buckets[FT_DOC_HASH_BUCKETS];
+    FT_DocInfo *docs;
+    size_t doc_capacity;
+    GV_IdMap doc_slots;
     size_t total_documents;
-    size_t total_doc_length;        /* Sum of all document lengths. */
+    size_t total_doc_length;
 
     pthread_rwlock_t rwlock;
 };
 
-static size_t ft_hash_size(size_t val) {
-    return val;
-}
+typedef struct {
+    const char *const *words;
+    size_t count;
+} FT_StopList;
 
-static const char **ft_stopwords_for_lang(GV_FTLanguage lang) {
+#define FT_STOPLIST(list) ((FT_StopList){ list, sizeof(list) / sizeof(list[0]) })
+
+/** @brief Sorted stopword table for @p lang (English for AUTO and unknown languages). */
+static FT_StopList ft_stopwords_for_lang(GV_FTLanguage lang) {
     switch (lang) {
-        case GV_LANG_ENGLISH: return STOPWORDS_EN;
-        case GV_LANG_GERMAN:  return STOPWORDS_DE;
-        case GV_LANG_FRENCH:  return STOPWORDS_FR;
-        case GV_LANG_SPANISH: return STOPWORDS_ES;
-        case GV_LANG_ITALIAN: return STOPWORDS_IT;
-        case GV_LANG_PORTUGUESE: return STOPWORDS_PT;
-        case GV_LANG_AUTO:    return STOPWORDS_EN;
-        default:              return STOPWORDS_EN;
+        case GV_LANG_GERMAN:     return FT_STOPLIST(STOPWORDS_DE);
+        case GV_LANG_FRENCH:     return FT_STOPLIST(STOPWORDS_FR);
+        case GV_LANG_SPANISH:    return FT_STOPLIST(STOPWORDS_ES);
+        case GV_LANG_ITALIAN:    return FT_STOPLIST(STOPWORDS_IT);
+        case GV_LANG_PORTUGUESE: return FT_STOPLIST(STOPWORDS_PT);
+        default:                 return FT_STOPLIST(STOPWORDS_EN);
     }
 }
 
+/** @brief bsearch comparator matching a word against a stopword entry. */
+static int ft_stopword_cmp(const void *key, const void *entry) {
+    return strcmp((const char *)key, *(const char *const *)entry);
+}
+
+/** @brief Whether lowercase @p word is a stopword of @p lang. */
 static int ft_is_stopword(const char *word, GV_FTLanguage lang) {
-    const char **list = ft_stopwords_for_lang(lang);
-    for (size_t i = 0; list[i]; i++) {
-        if (strcmp(word, list[i]) == 0) return 1;
-    }
-    return 0;
+    FT_StopList list = ft_stopwords_for_lang(lang);
+    return bsearch(word, list.words, list.count, sizeof(list.words[0]), ft_stopword_cmp) != NULL;
 }
 
 /**
@@ -577,59 +570,53 @@ static int ft_token_list_push(FT_TokenList *tl, const char *text, size_t pos) {
     return 0;
 }
 
-/**
- * Tokenize text: split on non-alphanumeric, lowercase, remove stopwords, stem.
- */
+typedef struct {
+    GV_FTLanguage lang;
+    int do_stem;
+    FT_TokenList *out;
+} FT_AnalyzeCtx;
+
+/** @brief Stopword predicate adapter for tokenizer_analyze. */
+static int ft_stop_cb(void *ctx, const char *word) {
+    return ft_is_stopword(word, *(const GV_FTLanguage *)ctx);
+}
+
+/** @brief tokenizer_analyze sink: stem (optionally) and append. */
+static int ft_sink_cb(void *ctx, const char *word, size_t len, size_t position,
+                      size_t offset_start, size_t offset_end) {
+    (void)offset_start;
+    (void)offset_end;
+    FT_AnalyzeCtx *ac = (FT_AnalyzeCtx *)ctx;
+    char trimmed[FT_MAX_WORD_LEN];
+    if (len >= FT_MAX_WORD_LEN) len = FT_MAX_WORD_LEN - 1;
+    memcpy(trimmed, word, len);
+    trimmed[len] = '\0';
+    char stemmed[FT_MAX_WORD_LEN];
+    const char *term = trimmed;
+    if (ac->do_stem && ft_stem(trimmed, ac->lang, stemmed, sizeof(stemmed)) == 0)
+        term = stemmed;
+    return ft_token_list_push(ac->out, term, position);
+}
+
+/** @brief Analyze text through the shared tokenizer pipeline with language stopwords and stemming. */
 static int ft_tokenize(const char *text, GV_FTLanguage lang,
                         int do_stem, FT_TokenList *out) {
     if (!text || !out) return -1;
     ft_token_list_init(out);
+    if (!*text) return 0;
 
-    size_t tlen = strlen(text);
-    size_t i = 0;
-    size_t position = 0;
-    char word[FT_MAX_WORD_LEN];
+    GV_TokenizerConfig cfg;
+    tokenizer_config_init(&cfg);
+    cfg.type = GV_TOKENIZER_SIMPLE;
+    cfg.lowercase = 1;
+    cfg.remove_stopwords = 1;
+    cfg.min_token_length = 1;
+    cfg.max_token_length = (size_t)-1;
 
-    while (i < tlen) {
-        while (i < tlen && !isalnum((unsigned char)text[i])) i++;
-        if (i >= tlen) break;
-
-        size_t start = i;
-        while (i < tlen && isalnum((unsigned char)text[i])) i++;
-        size_t wlen = i - start;
-        if (wlen == 0) continue;
-        if (wlen >= FT_MAX_WORD_LEN) wlen = FT_MAX_WORD_LEN - 1;
-
-        for (size_t j = 0; j < wlen; j++) {
-            word[j] = (char)tolower((unsigned char)text[start + j]);
-        }
-        word[wlen] = '\0';
-
-        if (ft_is_stopword(word, lang)) {
-            position++;
-            continue;
-        }
-
-        if (do_stem) {
-            char stemmed[FT_MAX_WORD_LEN];
-            if (ft_stem(word, lang, stemmed, sizeof(stemmed)) == 0) {
-                if (ft_token_list_push(out, stemmed, position) != 0) {
-                    ft_token_list_free(out);
-                    return -1;
-                }
-            } else {
-                if (ft_token_list_push(out, word, position) != 0) {
-                    ft_token_list_free(out);
-                    return -1;
-                }
-            }
-        } else {
-            if (ft_token_list_push(out, word, position) != 0) {
-                ft_token_list_free(out);
-                return -1;
-            }
-        }
-        position++;
+    FT_AnalyzeCtx ac = { lang, do_stem, out };
+    if (tokenizer_analyze(&cfg, text, 0, ft_stop_cb, &lang, ft_sink_cb, &ac) != 0) {
+        ft_token_list_free(out);
+        return -1;
     }
     return 0;
 }
@@ -647,84 +634,145 @@ void ft_config_init(GV_FTConfig *config) {
     *config = DEFAULT_FT_CONFIG;
 }
 
+/** @brief Look up the posting list of @p term, or NULL. */
 static FT_PostingList *ft_find_posting_list(const GV_FTIndex *idx, const char *term) {
-    size_t bucket = hash_str(term) % FT_TERM_HASH_BUCKETS;
-    FT_PostingList *pl = idx->term_buckets[bucket];
-    while (pl) {
-        if (strcmp(pl->term, term) == 0) return pl;
-        pl = pl->next;
-    }
-    return NULL;
+    return gv_term_map_get(&idx->terms, term, hash_str(term));
 }
 
+/** @brief Look up the posting list of @p term, creating an empty one when absent. */
 static FT_PostingList *ft_get_or_create_posting_list(GV_FTIndex *idx, const char *term) {
-    size_t bucket = hash_str(term) % FT_TERM_HASH_BUCKETS;
-    FT_PostingList *pl = idx->term_buckets[bucket];
-    while (pl) {
-        if (strcmp(pl->term, term) == 0) return pl;
-        pl = pl->next;
-    }
+    uint32_t h = hash_str(term);
+    FT_PostingList *pl = gv_term_map_get(&idx->terms, term, h);
+    if (pl) return pl;
 
     pl = gv_calloc(1, sizeof(FT_PostingList));
     if (!pl) return NULL;
     pl->term = gv_dup_cstr(term);
-    if (!pl->term) { gv_free(pl); return NULL; }
-
     pl->postings = gv_alloc(FT_INITIAL_POSTING_CAP * sizeof(FT_Posting));
-    if (!pl->postings) { gv_free(pl->term); gv_free(pl); return NULL; }
+    if (!pl->term || !pl->postings || gv_term_map_insert(&idx->terms, pl->term, h, pl) != 0) {
+        gv_free(pl->term);
+        gv_free(pl->postings);
+        gv_free(pl);
+        return NULL;
+    }
     pl->capacity = FT_INITIAL_POSTING_CAP;
-
-    pl->next = idx->term_buckets[bucket];
-    idx->term_buckets[bucket] = pl;
     idx->total_terms++;
     return pl;
 }
 
+/** @brief Look up the info of @p doc_id, or NULL. */
 static FT_DocInfo *ft_find_doc_info(const GV_FTIndex *idx, size_t doc_id) {
-    size_t bucket = ft_hash_size(doc_id) % FT_DOC_HASH_BUCKETS;
-    FT_DocInfo *di = idx->doc_buckets[bucket];
-    while (di) {
-        if (di->doc_id == doc_id) return di;
-        di = di->next;
-    }
-    return NULL;
+    size_t slot = gv_id_map_get(&idx->doc_slots, doc_id);
+    return slot == GV_ID_MAP_NONE ? NULL : &idx->docs[slot];
 }
 
-static FT_DocInfo *ft_get_or_create_doc_info(GV_FTIndex *idx, size_t doc_id) {
-    size_t bucket = ft_hash_size(doc_id) % FT_DOC_HASH_BUCKETS;
-    FT_DocInfo *di = idx->doc_buckets[bucket];
-    while (di) {
-        if (di->doc_id == doc_id) return di;
-        di = di->next;
+/** @brief Append an empty info record for the absent @p doc_id. */
+static FT_DocInfo *ft_create_doc_info(GV_FTIndex *idx, size_t doc_id) {
+    if (idx->total_documents == idx->doc_capacity) {
+        size_t ncap = idx->doc_capacity ? idx->doc_capacity * 2 : 64;
+        FT_DocInfo *nd = gv_realloc(idx->docs, ncap * sizeof(FT_DocInfo));
+        if (!nd) return NULL;
+        idx->docs = nd;
+        idx->doc_capacity = ncap;
     }
-
-    di = gv_calloc(1, sizeof(FT_DocInfo));
-    if (!di) return NULL;
+    if (gv_id_map_put(&idx->doc_slots, doc_id, idx->total_documents) != 0) return NULL;
+    FT_DocInfo *di = &idx->docs[idx->total_documents++];
+    memset(di, 0, sizeof(*di));
     di->doc_id = doc_id;
-    di->next = idx->doc_buckets[bucket];
-    idx->doc_buckets[bucket] = di;
-    idx->total_documents++;
     return di;
 }
 
-static int ft_add_posting(FT_PostingList *pl, size_t doc_id, size_t position,
-                           int store_positions) {
-    for (size_t i = 0; i < pl->count; i++) {
-        if (pl->postings[i].doc_id == doc_id) {
-            pl->postings[i].term_freq++;
-            if (store_positions) {
-                FT_PositionList *pos = &pl->postings[i].pos;
-                if (pos->count >= pos->capacity) {
-                    size_t new_cap = pos->capacity == 0 ? FT_INITIAL_POS_CAP : pos->capacity * 2;
-                    size_t *buf = gv_realloc(pos->positions, new_cap * sizeof(size_t));
-                    if (!buf) return -1;
-                    pos->positions = buf;
-                    pos->capacity = new_cap;
-                }
-                pos->positions[pos->count++] = position;
-            }
-            return 0;
+/** @brief Record that document @p di has a posting in @p pl; returns 0, or -1 on OOM. */
+static int ft_link_doc_term(FT_DocInfo *di, FT_PostingList *pl) {
+    if (di->term_count == di->term_capacity) {
+        size_t ncap = di->term_capacity ? di->term_capacity * 2 : 8;
+        FT_PostingList **nt = gv_realloc(di->terms, ncap * sizeof(*nt));
+        if (!nt) return -1;
+        di->terms = nt;
+        di->term_capacity = ncap;
+    }
+    di->terms[di->term_count++] = pl;
+    return 0;
+}
+
+/** @brief Index of the first posting of @p pl whose doc_id is >= @p doc_id. */
+static size_t ft_posting_lower_bound(const FT_PostingList *pl, size_t doc_id) {
+    size_t lo = 0, hi = pl->count;
+    if (hi > 0 && pl->postings[hi - 1].doc_id < doc_id) return hi;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (pl->postings[mid].doc_id < doc_id) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/** @brief The posting of @p doc_id in @p pl, or NULL. */
+static FT_Posting *ft_find_posting(const FT_PostingList *pl, size_t doc_id) {
+    size_t pos = ft_posting_lower_bound(pl, doc_id);
+    return pos < pl->count && pl->postings[pos].doc_id == doc_id ? &pl->postings[pos] : NULL;
+}
+
+/** @brief Fold the posting at @p pos into its block's (max tf, min doc length) upper-bound stats. */
+static void ft_block_note(FT_PostingList *pl, size_t pos, size_t block_size) {
+    size_t b = pos / block_size;
+    if (b >= pl->block_capacity) {
+        size_t ncap = pl->block_capacity ? pl->block_capacity * 2 : 8;
+        while (ncap <= b) ncap *= 2;
+        FT_BlockStat *nb = gv_realloc(pl->blocks, ncap * sizeof(FT_BlockStat));
+        if (!nb) {
+            pl->block_count = 0;
+            return;
         }
+        pl->blocks = nb;
+        pl->block_capacity = ncap;
+    }
+    const FT_Posting *p = &pl->postings[pos];
+    if (b >= pl->block_count) {
+        if (b > pl->block_count) {
+            pl->block_count = 0;
+            return;
+        }
+        pl->blocks[b].max_tf = p->term_freq;
+        pl->blocks[b].min_dl = p->doc_length;
+        pl->block_count = b + 1;
+        return;
+    }
+    if (p->term_freq > pl->blocks[b].max_tf) pl->blocks[b].max_tf = p->term_freq;
+    if (p->doc_length < pl->blocks[b].min_dl) pl->blocks[b].min_dl = p->doc_length;
+}
+
+/** @brief Recompute block stats of @p pl from the block holding @p from_pos onward, after postings shifted. */
+static void ft_block_rebuild(FT_PostingList *pl, size_t from_pos, size_t block_size) {
+    size_t first = from_pos / block_size;
+    if (first > pl->block_count) first = 0;
+    pl->block_count = first;
+    for (size_t i = first * block_size; i < pl->count; i++) {
+        ft_block_note(pl, i, block_size);
+        if (pl->block_count == 0) return;
+    }
+}
+
+/** @brief Add one occurrence at @p position of @p pl's term to document @p di, keeping postings sorted. */
+static int ft_add_posting(FT_DocInfo *di, FT_PostingList *pl, size_t position,
+                           int store_positions, size_t block_size) {
+    size_t pos = ft_posting_lower_bound(pl, di->doc_id);
+    if (pos < pl->count && pl->postings[pos].doc_id == di->doc_id) {
+        FT_Posting *p = &pl->postings[pos];
+        p->term_freq++;
+        ft_block_note(pl, pos, block_size);
+        if (store_positions) {
+            FT_PositionList *pl_pos = &p->pos;
+            if (pl_pos->count >= pl_pos->capacity) {
+                size_t new_cap = pl_pos->capacity == 0 ? FT_INITIAL_POS_CAP : pl_pos->capacity * 2;
+                size_t *buf = gv_realloc(pl_pos->positions, new_cap * sizeof(size_t));
+                if (!buf) return -1;
+                pl_pos->positions = buf;
+                pl_pos->capacity = new_cap;
+            }
+            pl_pos->positions[pl_pos->count++] = position;
+        }
+        return 0;
     }
 
     if (pl->count >= pl->capacity) {
@@ -735,80 +783,45 @@ static int ft_add_posting(FT_PostingList *pl, size_t doc_id, size_t position,
         pl->capacity = new_cap;
     }
 
-    FT_Posting *p = &pl->postings[pl->count];
-    memset(p, 0, sizeof(*p));
-    p->doc_id = doc_id;
-    p->term_freq = 1;
-
+    FT_Posting np;
+    memset(&np, 0, sizeof(np));
+    np.doc_id = di->doc_id;
+    np.term_freq = 1;
+    np.doc_length = di->doc_length;
     if (store_positions) {
-        p->pos.positions = gv_alloc(FT_INITIAL_POS_CAP * sizeof(size_t));
-        if (!p->pos.positions) return -1;
-        p->pos.capacity = FT_INITIAL_POS_CAP;
-        p->pos.positions[0] = position;
-        p->pos.count = 1;
+        np.pos.positions = gv_alloc(FT_INITIAL_POS_CAP * sizeof(size_t));
+        if (!np.pos.positions) return -1;
+        np.pos.capacity = FT_INITIAL_POS_CAP;
+        np.pos.positions[0] = position;
+        np.pos.count = 1;
+    }
+    if (ft_link_doc_term(di, pl) != 0) {
+        gv_free(np.pos.positions);
+        return -1;
     }
 
+    memmove(&pl->postings[pos + 1], &pl->postings[pos], (pl->count - pos) * sizeof(FT_Posting));
+    pl->postings[pos] = np;
     pl->count++;
+    if (pos + 1 == pl->count) ft_block_note(pl, pos, block_size);
+    else ft_block_rebuild(pl, pos, block_size);
     return 0;
 }
 
-static void ft_remove_doc_from_posting_list(FT_PostingList *pl, size_t doc_id) {
-    for (size_t i = 0; i < pl->count; i++) {
-        if (pl->postings[i].doc_id == doc_id) {
-            gv_free(pl->postings[i].pos.positions);
-            for (size_t j = i; j < pl->count - 1; j++) {
-                pl->postings[j] = pl->postings[j + 1];
-            }
-            pl->count--;
-            return;
-        }
-    }
+/** @brief BM25 contribution of one posting given the term's float IDF @p idf. */
+static float ft_bm25(float idf, size_t term_freq, size_t doc_length, double avgdl) {
+    double tf = (double)term_freq;
+    double dl = (double)doc_length;
+    double tf_comp = (tf * (FT_BM25_K1 + 1.0)) /
+                     (tf + FT_BM25_K1 * (1.0 - FT_BM25_B + FT_BM25_B * (dl / avgdl)));
+    return (float)((double)idf * tf_comp);
 }
 
-static void ft_invalidate_block_maxes(FT_PostingList *pl) {
-    gv_free(pl->bmax.block_maxes);
-    pl->bmax.block_maxes = NULL;
-    pl->bmax.block_count = 0;
-}
-
-/**
- * Precompute per-block maximum BM25 contribution for a posting list.
- */
-static void ft_build_block_maxes(FT_PostingList *pl, size_t block_size,
-                                  size_t total_docs, size_t total_doc_length,
-                                  const GV_FTIndex *idx) {
-    if (!pl || pl->count == 0 || block_size == 0) return;
-
-    gv_free(pl->bmax.block_maxes);
-    size_t nblocks = (pl->count + block_size - 1) / block_size;
-    pl->bmax.block_maxes = gv_alloc(nblocks * sizeof(float));
-    if (!pl->bmax.block_maxes) { pl->bmax.block_count = 0; return; }
-    pl->bmax.block_count = nblocks;
-
-    double avgdl = total_docs > 0 ? (double)total_doc_length / (double)total_docs : 1.0;
-    if (!(avgdl > 0.0)) avgdl = 1.0; /* a loaded total_doc_length of 0 (or NaN) would make dl/avgdl Inf/NaN and poison top-k */
-    double idf_val = log(((double)total_docs - (double)pl->count + 0.5) /
-                          ((double)pl->count + 0.5) + 1.0);
-
-    for (size_t b = 0; b < nblocks; b++) {
-        float bmax = 0.0f;
-        size_t start = b * block_size;
-        size_t end = start + block_size;
-        if (end > pl->count) end = pl->count;
-
-        for (size_t i = start; i < end; i++) {
-            size_t tf = pl->postings[i].term_freq;
-            size_t doc_id = pl->postings[i].doc_id;
-            FT_DocInfo *di = ft_find_doc_info(idx, doc_id);
-            double dl = di ? (double)di->doc_length : avgdl;
-            double tf_d = (double)tf;
-            double tf_comp = (tf_d * (FT_BM25_K1 + 1.0)) /
-                             (tf_d + FT_BM25_K1 * (1.0 - FT_BM25_B + FT_BM25_B * (dl / avgdl)));
-            float score = (float)(idf_val * tf_comp);
-            if (score > bmax) bmax = score;
-        }
-        pl->bmax.block_maxes[b] = bmax;
-    }
+/** @brief Average document length, guarded so dl/avgdl never becomes Inf or NaN. */
+static double ft_avgdl(const GV_FTIndex *idx) {
+    double avgdl = idx->total_documents > 0 ?
+        (double)idx->total_doc_length / (double)idx->total_documents : 1.0;
+    return avgdl > 0.0 ? avgdl : 1.0;
 }
 
 static float ft_compute_idf(size_t total_docs, size_t doc_freq) {
@@ -817,24 +830,12 @@ static float ft_compute_idf(size_t total_docs, size_t doc_freq) {
     return (float)log((N - df + 0.5) / (df + 0.5) + 1.0);
 }
 
-static float ft_compute_bm25_term(size_t term_freq, size_t doc_length,
-                                    size_t total_docs, size_t total_doc_length,
-                                    size_t doc_freq) {
-    double avgdl = total_docs > 0 ? (double)total_doc_length / (double)total_docs : 1.0;
-    if (!(avgdl > 0.0)) avgdl = 1.0; /* a loaded total_doc_length of 0 (or NaN) would make dl/avgdl Inf/NaN and poison top-k */
-    double tf = (double)term_freq;
-    double dl = (double)doc_length;
-    double idf = (double)ft_compute_idf(total_docs, doc_freq);
-    double tf_comp = (tf * (FT_BM25_K1 + 1.0)) /
-                     (tf + FT_BM25_K1 * (1.0 - FT_BM25_B + FT_BM25_B * (dl / avgdl)));
-    return (float)(idf * tf_comp);
-}
-
 GV_FTIndex *ft_create(const GV_FTConfig *config) {
     GV_FTIndex *idx = gv_calloc(1, sizeof(GV_FTIndex));
     if (!idx) return NULL;
 
     idx->config = config ? *config : DEFAULT_FT_CONFIG;
+    if (idx->config.block_size == 0) idx->config.block_size = DEFAULT_FT_CONFIG.block_size;
 
     if (pthread_rwlock_init(&idx->rwlock, NULL) != 0) {
         gv_free(idx);
@@ -847,36 +848,58 @@ GV_FTIndex *ft_create(const GV_FTConfig *config) {
 void ft_destroy(GV_FTIndex *idx) {
     if (!idx) return;
 
-    for (size_t i = 0; i < FT_TERM_HASH_BUCKETS; i++) {
-        FT_PostingList *pl = idx->term_buckets[i];
-        while (pl) {
-            FT_PostingList *next = pl->next;
-            for (size_t j = 0; j < pl->count; j++) {
-                gv_free(pl->postings[j].pos.positions);
-            }
-            gv_free(pl->postings);
-            gv_free(pl->bmax.block_maxes);
-            gv_free(pl->term);
-            gv_free(pl);
-            pl = next;
+    for (size_t i = 0; i < idx->terms.cap; i++) {
+        if (!idx->terms.slots[i].key) continue;
+        FT_PostingList *pl = idx->terms.slots[i].val;
+        for (size_t j = 0; j < pl->count; j++) {
+            gv_free(pl->postings[j].pos.positions);
         }
+        gv_free(pl->postings);
+        gv_free(pl->blocks);
+        gv_free(pl->term);
+        gv_free(pl);
     }
+    gv_term_map_free(&idx->terms);
 
-    for (size_t i = 0; i < FT_DOC_HASH_BUCKETS; i++) {
-        FT_DocInfo *di = idx->doc_buckets[i];
-        while (di) {
-            FT_DocInfo *next = di->next;
-            gv_free(di);
-            di = next;
-        }
-    }
+    for (size_t i = 0; i < idx->total_documents; i++) gv_free(idx->docs[i].terms);
+    gv_free(idx->docs);
+    gv_id_map_free(&idx->doc_slots);
 
     pthread_rwlock_destroy(&idx->rwlock);
     gv_free(idx);
 }
 
+/** @brief Drop @p doc_id and its postings under the write lock; returns -1 when it is not indexed. */
+static int ft_drop_document(GV_FTIndex *idx, size_t doc_id) {
+    size_t slot = gv_id_map_get(&idx->doc_slots, doc_id);
+    if (slot == GV_ID_MAP_NONE) return -1;
+    FT_DocInfo *di = &idx->docs[slot];
+
+    for (size_t t = 0; t < di->term_count; t++) {
+        FT_PostingList *pl = di->terms[t];
+        size_t pos = ft_posting_lower_bound(pl, doc_id);
+        if (pos < pl->count && pl->postings[pos].doc_id == doc_id) {
+            gv_free(pl->postings[pos].pos.positions);
+            memmove(&pl->postings[pos], &pl->postings[pos + 1],
+                    (pl->count - pos - 1) * sizeof(FT_Posting));
+            pl->count--;
+            ft_block_rebuild(pl, pos, idx->config.block_size);
+        }
+    }
+    gv_free(di->terms);
+    idx->total_doc_length -= di->doc_length;
+
+    gv_id_map_remove(&idx->doc_slots, doc_id);
+    size_t last = --idx->total_documents;
+    if (slot != last) {
+        idx->docs[slot] = idx->docs[last];
+        gv_id_map_put(&idx->doc_slots, idx->docs[slot].doc_id, slot);
+    }
+    return 0;
+}
+
 int ft_add_document(GV_FTIndex *idx, size_t doc_id, const char *text) {
-    if (!idx || !text) return -1;
+    if (!idx || !text || doc_id == SIZE_MAX) return -1;
 
     FT_TokenList tokens;
     if (ft_tokenize(text, idx->config.language, idx->config.enable_stemming, &tokens) != 0) {
@@ -885,24 +908,20 @@ int ft_add_document(GV_FTIndex *idx, size_t doc_id, const char *text) {
 
     pthread_rwlock_wrlock(&idx->rwlock);
 
-    FT_DocInfo *di = ft_get_or_create_doc_info(idx, doc_id);
+    ft_drop_document(idx, doc_id);
+    FT_DocInfo *di = ft_create_doc_info(idx, doc_id);
     if (!di) {
         pthread_rwlock_unlock(&idx->rwlock);
         ft_token_list_free(&tokens);
         return -1;
     }
-
-    idx->total_doc_length -= di->doc_length;
     di->doc_length = tokens.count;
     idx->total_doc_length += di->doc_length;
 
     int store_pos = idx->config.enable_phrase_match;
     for (size_t i = 0; i < tokens.count; i++) {
         FT_PostingList *pl = ft_get_or_create_posting_list(idx, tokens.tokens[i].text);
-        if (pl) {
-            ft_add_posting(pl, doc_id, tokens.tokens[i].position, store_pos);
-            ft_invalidate_block_maxes(pl);
-        }
+        if (pl) ft_add_posting(di, pl, tokens.tokens[i].position, store_pos, idx->config.block_size);
     }
 
     pthread_rwlock_unlock(&idx->rwlock);
@@ -914,39 +933,9 @@ int ft_remove_document(GV_FTIndex *idx, size_t doc_id) {
     if (!idx) return -1;
 
     pthread_rwlock_wrlock(&idx->rwlock);
-
-    size_t bucket = ft_hash_size(doc_id) % FT_DOC_HASH_BUCKETS;
-    FT_DocInfo **pp = &idx->doc_buckets[bucket];
-    FT_DocInfo *di = NULL;
-    while (*pp) {
-        if ((*pp)->doc_id == doc_id) {
-            di = *pp;
-            *pp = (*pp)->next;
-            break;
-        }
-        pp = &(*pp)->next;
-    }
-
-    if (!di) {
-        pthread_rwlock_unlock(&idx->rwlock);
-        return -1;
-    }
-
-    idx->total_doc_length -= di->doc_length;
-    idx->total_documents--;
-    gv_free(di);
-
-    for (size_t i = 0; i < FT_TERM_HASH_BUCKETS; i++) {
-        FT_PostingList *pl = idx->term_buckets[i];
-        while (pl) {
-            ft_remove_doc_from_posting_list(pl, doc_id);
-            ft_invalidate_block_maxes(pl);
-            pl = pl->next;
-        }
-    }
-
+    int rc = ft_drop_document(idx, doc_id);
     pthread_rwlock_unlock(&idx->rwlock);
-    return 0;
+    return rc;
 }
 
 /**
@@ -986,18 +975,13 @@ static float ft_heap_threshold(const FT_MinHeap *h) {
     return h->entries[0].dist;
 }
 
-/**
- * @brief Cursor over a posting list for WAND evaluation.
- */
 typedef struct {
     FT_PostingList *pl;
-    size_t cursor;                  /* Current position in postings array. */
-    float idf;                      /* Precomputed IDF for this term. */
+    size_t cursor;
+    float idf;
 } FT_TermCursor;
 
-/**
- * Advance cursor to the first posting with doc_id >= target.
- */
+/** @brief Advance @p tc to the first posting with doc_id >= @p target. */
 static void ft_cursor_advance_to(FT_TermCursor *tc, size_t target) {
     while (tc->cursor < tc->pl->count && tc->pl->postings[tc->cursor].doc_id < target) {
         tc->cursor++;
@@ -1012,24 +996,20 @@ static size_t ft_cursor_doc_id(const FT_TermCursor *tc) {
     return tc->pl->postings[tc->cursor].doc_id;
 }
 
-/**
- * Get the BlockMax upper bound for the block containing the current cursor.
- */
-static float ft_cursor_block_max(const FT_TermCursor *tc, size_t block_size) {
-    if (!tc->pl->bmax.block_maxes || tc->pl->bmax.block_count == 0) {
-        /* Fallback: use IDF * (k1+1) as a safe upper bound */
+/** @brief BM25 upper bound of the block under @p tc, from its write-path (max tf, min doc length) stats. */
+static float ft_cursor_block_max(const FT_TermCursor *tc, size_t block_size, double avgdl) {
+    const FT_PostingList *pl = tc->pl;
+    if (pl->block_count == 0) {
         return tc->idf * (float)(FT_BM25_K1 + 1.0);
     }
     size_t block_idx = tc->cursor / block_size;
-    if (block_idx >= tc->pl->bmax.block_count) {
-        block_idx = tc->pl->bmax.block_count - 1;
+    if (block_idx >= pl->block_count) {
+        block_idx = pl->block_count - 1;
     }
-    return tc->pl->bmax.block_maxes[block_idx];
+    return ft_bm25(tc->idf, pl->blocks[block_idx].max_tf, pl->blocks[block_idx].min_dl, avgdl);
 }
 
-/**
- * Skip cursor past the current block if the block max cannot beat threshold.
- */
+/** @brief Move @p tc to the start of the next block. */
 static void ft_cursor_skip_block(FT_TermCursor *tc, size_t block_size) {
     size_t block_idx = tc->cursor / block_size;
     size_t next_block_start = (block_idx + 1) * block_size;
@@ -1040,9 +1020,7 @@ static void ft_cursor_skip_block(FT_TermCursor *tc, size_t block_size) {
     }
 }
 
-/**
- * Compare cursors by current doc_id (for qsort).
- */
+/** @brief qsort comparator ordering cursors by current doc_id, exhausted last. */
 static int ft_cursor_cmp(const void *a, const void *b) {
     const FT_TermCursor *ca = (const FT_TermCursor *)a;
     const FT_TermCursor *cb = (const FT_TermCursor *)b;
@@ -1056,20 +1034,12 @@ static int ft_cursor_cmp(const void *a, const void *b) {
     return 0;
 }
 
-/**
- * Perform BlockMax WAND search across all query term cursors.
- */
+/** @brief BlockMax WAND over the query term cursors; read-only on the index. */
 static int ft_search_blockmax_wand(const GV_FTIndex *idx, FT_TermCursor *cursors,
                                     size_t ncursors, size_t limit,
                                     FT_MinHeap *heap) {
     size_t block_size = idx->config.block_size;
-
-    for (size_t i = 0; i < ncursors; i++) {
-        if (cursors[i].pl->bmax.block_maxes == NULL) {
-            ft_build_block_maxes(cursors[i].pl, block_size,
-                                  idx->total_documents, idx->total_doc_length, idx);
-        }
-    }
+    double avgdl = ft_avgdl(idx);
 
     while (1) {
         qsort(cursors, ncursors, sizeof(FT_TermCursor), ft_cursor_cmp);
@@ -1084,7 +1054,7 @@ static int ft_search_blockmax_wand(const GV_FTIndex *idx, FT_TermCursor *cursors
         float upper_bound = 0.0f;
         for (size_t i = first_active; i < ncursors; i++) {
             if (!ft_cursor_exhausted(&cursors[i])) {
-                upper_bound += ft_cursor_block_max(&cursors[i], block_size);
+                upper_bound += ft_cursor_block_max(&cursors[i], block_size, avgdl);
             }
         }
 
@@ -1107,7 +1077,7 @@ static int ft_search_blockmax_wand(const GV_FTIndex *idx, FT_TermCursor *cursors
         size_t pivot_idx = first_active;
         for (size_t i = first_active; i < ncursors; i++) {
             if (ft_cursor_exhausted(&cursors[i])) break;
-            prefix_ub += ft_cursor_block_max(&cursors[i], block_size);
+            prefix_ub += ft_cursor_block_max(&cursors[i], block_size, avgdl);
             pivot_idx = i;
             if (prefix_ub > threshold) break;
         }
@@ -1131,17 +1101,12 @@ static int ft_search_blockmax_wand(const GV_FTIndex *idx, FT_TermCursor *cursors
 
         float doc_score = 0.0f;
         int any_match = 0;
-        FT_DocInfo *di = ft_find_doc_info(idx, pivot_doc);
 
         for (size_t i = first_active; i < ncursors; i++) {
             if (ft_cursor_exhausted(&cursors[i])) continue;
             if (ft_cursor_doc_id(&cursors[i]) == pivot_doc) {
-                FT_Posting *p = &cursors[i].pl->postings[cursors[i].cursor];
-                size_t dl = di ? di->doc_length : 1;
-                doc_score += ft_compute_bm25_term(p->term_freq, dl,
-                                                    idx->total_documents,
-                                                    idx->total_doc_length,
-                                                    cursors[i].pl->count);
+                const FT_Posting *p = &cursors[i].pl->postings[cursors[i].cursor];
+                doc_score += ft_bm25(cursors[i].idf, p->term_freq, p->doc_length, avgdl);
                 any_match = 1;
             }
         }
@@ -1161,80 +1126,81 @@ static int ft_search_blockmax_wand(const GV_FTIndex *idx, FT_TermCursor *cursors
     return 0;
 }
 
+/** @brief Collect the distinct texts of @p tokens in first-occurrence order into a new array. */
+static const char **ft_unique_terms(const FT_TokenList *tokens, size_t *out_count) {
+    size_t cap = 16;
+    while (cap < tokens->count * 2) cap <<= 1;
+    const char **terms = gv_alloc((tokens->count ? tokens->count : 1) * sizeof(*terms));
+    const char **seen = gv_calloc(cap, sizeof(*seen));
+    if (!terms || !seen) {
+        gv_free(terms);
+        gv_free(seen);
+        return NULL;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < tokens->count; i++) {
+        const char *text = tokens->tokens[i].text;
+        size_t h = hash_str(text) & (cap - 1);
+        while (seen[h] && strcmp(seen[h], text) != 0) h = (h + 1) & (cap - 1);
+        if (seen[h]) continue;
+        seen[h] = text;
+        terms[n++] = text;
+    }
+    gv_free(seen);
+    *out_count = n;
+    return terms;
+}
+
 typedef struct {
     size_t doc_id;
     float score;
 } FT_DocScore;
 
-static int ft_search_naive(const GV_FTIndex *idx, const FT_TokenList *query_tokens,
-                            size_t limit, FT_MinHeap *heap) {
-    (void)limit; /* top-k is enforced by the caller-sized min-heap, not here */
-    /* De-duplicate query terms into a growable array so no term is dropped
-     * (the old fixed 256-slot array silently truncated long queries). */
-    size_t uterm_cap = query_tokens->count ? query_tokens->count : 1;
-    const char **unique_terms = gv_calloc(uterm_cap, sizeof(*unique_terms));
-    if (!unique_terms) return -1;
-    size_t unique_count = 0;
-    for (size_t i = 0; i < query_tokens->count; i++) {
-        int found = 0;
-        for (size_t j = 0; j < unique_count; j++) {
-            if (strcmp(unique_terms[j], query_tokens->tokens[i].text) == 0) {
-                found = 1; break;
-            }
-        }
-        if (!found) unique_terms[unique_count++] = query_tokens->tokens[i].text;
+/** @brief Exhaustive term-at-a-time BM25 into an open-addressing doc_id -> score table, then top-k via @p heap. */
+static int ft_search_naive(const GV_FTIndex *idx, const char **terms, size_t nterms,
+                            FT_MinHeap *heap) {
+    size_t total_postings = 0;
+    for (size_t t = 0; t < nterms; t++) {
+        FT_PostingList *pl = ft_find_posting_list(idx, terms[t]);
+        if (pl) total_postings += pl->count;
     }
+    if (total_postings == 0) return 0;
 
-    size_t score_cap = 256;
-    FT_DocScore *scores = gv_calloc(score_cap, sizeof(FT_DocScore));
-    if (!scores) { gv_free(unique_terms); return -1; }
-    size_t score_count = 0;
+    size_t cap = 16;
+    while (cap < total_postings * 2) cap <<= 1;
+    const size_t mask = cap - 1;
+    FT_DocScore *tab = gv_alloc(cap * sizeof(FT_DocScore));
+    if (!tab) return -1;
+    for (size_t i = 0; i < cap; i++) tab[i].doc_id = SIZE_MAX;
 
-    for (size_t t = 0; t < unique_count; t++) {
-        FT_PostingList *pl = ft_find_posting_list(idx, unique_terms[t]);
+    double avgdl = ft_avgdl(idx);
+    for (size_t t = 0; t < nterms; t++) {
+        FT_PostingList *pl = ft_find_posting_list(idx, terms[t]);
         if (!pl) continue;
+        float idf = ft_compute_idf(idx->total_documents, pl->count);
 
         for (size_t p = 0; p < pl->count; p++) {
             size_t doc_id = pl->postings[p].doc_id;
-            size_t tf = pl->postings[p].term_freq;
-            FT_DocInfo *di = ft_find_doc_info(idx, doc_id);
-            if (!di) continue;
+            float s = ft_bm25(idf, pl->postings[p].term_freq, pl->postings[p].doc_length, avgdl);
 
-            float s = ft_compute_bm25_term(tf, di->doc_length,
-                                             idx->total_documents,
-                                             idx->total_doc_length,
-                                             pl->count);
-
-            int found = 0;
-            for (size_t k = 0; k < score_count; k++) {
-                if (scores[k].doc_id == doc_id) {
-                    scores[k].score += s;
-                    found = 1;
-                    break;
-                }
-            }
-            if (!found) {
-                if (score_count >= score_cap) {
-                    score_cap *= 2;
-                    FT_DocScore *tmp = gv_realloc(scores, score_cap * sizeof(FT_DocScore));
-                    if (!tmp) { gv_free(scores); gv_free(unique_terms); return -1; }
-                    scores = tmp;
-                }
-                scores[score_count].doc_id = doc_id;
-                scores[score_count].score = s;
-                score_count++;
+            size_t h = doc_id & mask;
+            while (tab[h].doc_id != SIZE_MAX && tab[h].doc_id != doc_id) h = (h + 1) & mask;
+            if (tab[h].doc_id == SIZE_MAX) {
+                tab[h].doc_id = doc_id;
+                tab[h].score = s;
+            } else {
+                tab[h].score += s;
             }
         }
     }
 
-    for (size_t i = 0; i < score_count; i++) {
-        if (scores[i].score > 0.0f) {
-            ft_minheap_push(heap, scores[i].doc_id, scores[i].score);
+    for (size_t i = 0; i < cap; i++) {
+        if (tab[i].doc_id != SIZE_MAX && tab[i].score > 0.0f) {
+            ft_minheap_push(heap, tab[i].doc_id, tab[i].score);
         }
     }
 
-    gv_free(scores);
-    gv_free(unique_terms);
+    gv_free(tab);
     return 0;
 }
 
@@ -1251,35 +1217,21 @@ int ft_search(const GV_FTIndex *idx, const char *query, size_t limit,
         return 0;
     }
 
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&idx->rwlock);
-
-    if (idx->total_documents == 0) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
-        ft_token_list_free(&tokens);
-        return 0;
-    }
-
+    size_t unique_count = 0;
+    const char **unique_terms = ft_unique_terms(&tokens, &unique_count);
     FT_MinHeap heap;
     ft_heap_init(&heap, limit);
-    if (!heap.entries) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
+    if (!unique_terms || !heap.entries) {
+        gv_free(unique_terms);
+        ft_heap_free(&heap);
         ft_token_list_free(&tokens);
         return -1;
     }
 
-    if (idx->config.use_blockmax_wand) {
-        const char *unique_terms[256];
-        size_t unique_count = 0;
-        for (size_t i = 0; i < tokens.count && unique_count < 256; i++) {
-            int found = 0;
-            for (size_t j = 0; j < unique_count; j++) {
-                if (strcmp(unique_terms[j], tokens.tokens[i].text) == 0) {
-                    found = 1; break;
-                }
-            }
-            if (!found) unique_terms[unique_count++] = tokens.tokens[i].text;
-        }
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&idx->rwlock);
 
+    int rc = 0;
+    if (idx->total_documents > 0 && idx->config.use_blockmax_wand) {
         FT_TermCursor *cursors = gv_calloc(unique_count, sizeof(FT_TermCursor));
         size_t ncursors = 0;
         if (cursors) {
@@ -1298,75 +1250,34 @@ int ft_search(const GV_FTIndex *idx, const char *query, size_t limit,
             }
             gv_free(cursors);
         }
-    } else {
-        if (ft_search_naive(idx, &tokens, limit, &heap) != 0) {
-            /* Report the failure instead of silently returning zero matches. */
-            ft_heap_free(&heap);
-            pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
-            ft_token_list_free(&tokens);
-            return -1;
-        }
+    } else if (idx->total_documents > 0) {
+        rc = ft_search_naive(idx, unique_terms, unique_count, &heap);
     }
 
-    int count = (int)heap.count;
+    pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
 
-    FT_HeapEntry *sorted = gv_alloc(heap.count * sizeof(FT_HeapEntry));
-    if (sorted) {
-        memcpy(sorted, heap.entries, heap.count * sizeof(FT_HeapEntry));
-        for (size_t i = 0; i < (size_t)count; i++) {
-            for (size_t j = i + 1; j < (size_t)count; j++) {
-                if (sorted[j].dist > sorted[i].dist) {
-                    FT_HeapEntry tmp = sorted[i];
-                    sorted[i] = sorted[j];
-                    sorted[j] = tmp;
-                }
-            }
-        }
-        for (int i = 0; i < count; i++) {
-            results[i].doc_id = sorted[i].doc_id;
-            results[i].score = sorted[i].dist;
-            results[i].match_positions = NULL;
-            results[i].match_count = 0;
-        }
-        gv_free(sorted);
-    } else {
-        for (int i = 0; i < count; i++) {
-            results[i].doc_id = heap.entries[i].doc_id;
-            results[i].score = heap.entries[i].dist;
-            results[i].match_positions = NULL;
-            results[i].match_count = 0;
-        }
+    int count = rc == 0 ? (int)heap.count : -1;
+    for (size_t i = rc == 0 ? heap.count : 0; i-- > 0;) {
+        results[i].doc_id = heap.entries[0].doc_id;
+        results[i].score = heap.entries[0].dist;
+        results[i].match_positions = NULL;
+        results[i].match_count = 0;
+        heap.entries[0] = heap.entries[--heap.count];
+        ft_heap_sift_down(heap.entries, heap.count, 0);
     }
 
     ft_heap_free(&heap);
-    pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
+    gv_free(unique_terms);
     ft_token_list_free(&tokens);
     return count;
 }
 
-/**
- * Check if a document contains all phrase terms at consecutive positions.
- * Returns 1 if phrase match found, 0 otherwise.
- * If match_positions_out is non-NULL, stores the starting positions.
- */
-static int ft_check_phrase(const GV_FTIndex *idx, size_t doc_id,
-                            const char **terms, size_t nterms,
+/** @brief Whether @p postings hold the phrase at consecutive positions, returning every match start. */
+static int ft_check_phrase(FT_Posting *const *postings, size_t nterms,
                             size_t **match_positions_out, size_t *match_count_out) {
     if (nterms == 0) return 0;
 
-    FT_Posting *postings[256];
-    if (nterms > 256) return 0;
-
     for (size_t i = 0; i < nterms; i++) {
-        FT_PostingList *pl = ft_find_posting_list(idx, terms[i]);
-        if (!pl) return 0;
-        postings[i] = NULL;
-        for (size_t j = 0; j < pl->count; j++) {
-            if (pl->postings[j].doc_id == doc_id) {
-                postings[i] = &pl->postings[j];
-                break;
-            }
-        }
         if (!postings[i] || postings[i]->pos.count == 0) return 0;
     }
 
@@ -1418,6 +1329,14 @@ static int ft_check_phrase(const GV_FTIndex *idx, size_t doc_id,
     return 0;
 }
 
+/** @brief qsort comparator ordering phrase hits by descending score, then ascending doc_id. */
+static int ft_result_cmp(const void *a, const void *b) {
+    const GV_FTResult *ra = (const GV_FTResult *)a;
+    const GV_FTResult *rb = (const GV_FTResult *)b;
+    if (ra->score != rb->score) return ra->score < rb->score ? 1 : -1;
+    return (ra->doc_id > rb->doc_id) - (ra->doc_id < rb->doc_id);
+}
+
 int ft_search_phrase(const GV_FTIndex *idx, const char *phrase, size_t limit,
                         GV_FTResult *results) {
     if (!idx || !phrase || !results || limit == 0) return -1;
@@ -1440,91 +1359,56 @@ int ft_search_phrase(const GV_FTIndex *idx, const char *phrase, size_t limit,
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&idx->rwlock);
 
-    if (idx->total_documents == 0) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
-        ft_token_list_free(&tokens);
-        return 0;
-    }
-
+    FT_PostingList *lists[256];
     FT_PostingList *rarest = NULL;
-    size_t rarest_count = (size_t)-1;
     for (size_t i = 0; i < nterms; i++) {
-        FT_PostingList *pl = ft_find_posting_list(idx, terms[i]);
-        if (!pl || pl->count == 0) {
+        lists[i] = ft_find_posting_list(idx, terms[i]);
+        if (!lists[i] || lists[i]->count == 0) {
             pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
             ft_token_list_free(&tokens);
             return 0;
         }
-        if (pl->count < rarest_count) {
-            rarest = pl;
-            rarest_count = pl->count;
-        }
+        if (!rarest || lists[i]->count < rarest->count) rarest = lists[i];
     }
 
-    size_t result_count = 0;
-    FT_DocScore *candidates = gv_alloc(rarest_count * sizeof(FT_DocScore));
-    if (!candidates) {
+    GV_FTResult *hits = gv_alloc(rarest->count * sizeof(GV_FTResult));
+    if (!hits) {
         pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
         ft_token_list_free(&tokens);
         return -1;
     }
 
-    size_t cand_count = 0;
+    double avgdl = ft_avgdl(idx);
+    size_t hit_count = 0;
+    FT_Posting *postings[256];
     for (size_t i = 0; i < rarest->count; i++) {
         size_t doc_id = rarest->postings[i].doc_id;
+        for (size_t t = 0; t < nterms; t++) postings[t] = ft_find_posting(lists[t], doc_id);
+
         size_t *match_pos = NULL;
         size_t match_cnt = 0;
+        if (!ft_check_phrase(postings, nterms, &match_pos, &match_cnt)) continue;
 
-        if (ft_check_phrase(idx, doc_id, terms, nterms, &match_pos, &match_cnt)) {
-            float score = 0.0f;
-            FT_DocInfo *di = ft_find_doc_info(idx, doc_id);
-            for (size_t t = 0; t < nterms; t++) {
-                FT_PostingList *pl = ft_find_posting_list(idx, terms[t]);
-                if (!pl || !di) continue;
-                for (size_t j = 0; j < pl->count; j++) {
-                    if (pl->postings[j].doc_id == doc_id) {
-                        score += ft_compute_bm25_term(pl->postings[j].term_freq,
-                                                       di->doc_length,
-                                                       idx->total_documents,
-                                                       idx->total_doc_length,
-                                                       pl->count);
-                        break;
-                    }
-                }
-            }
-
-            if (cand_count < rarest_count) {
-                candidates[cand_count].doc_id = doc_id;
-                candidates[cand_count].score = score;
-                cand_count++;
-            }
-
-            if (result_count < limit) {
-                results[result_count].doc_id = doc_id;
-                results[result_count].score = score;
-                results[result_count].match_positions = match_pos;
-                results[result_count].match_count = match_cnt;
-                result_count++;
-            } else {
-                gv_free(match_pos);
-            }
+        float score = 0.0f;
+        for (size_t t = 0; t < nterms; t++) {
+            score += ft_bm25(ft_compute_idf(idx->total_documents, lists[t]->count),
+                             postings[t]->term_freq, postings[t]->doc_length, avgdl);
         }
+        hits[hit_count].doc_id = doc_id;
+        hits[hit_count].score = score;
+        hits[hit_count].match_positions = match_pos;
+        hits[hit_count].match_count = match_cnt;
+        hit_count++;
     }
 
-    if (result_count > 1) {
-        for (size_t i = 1; i < result_count; i++) {
-            GV_FTResult key = results[i];
-            size_t j = i;
-            while (j > 0 && results[j - 1].score < key.score) {
-                results[j] = results[j - 1];
-                j--;
-            }
-            results[j] = key;
-        }
-    }
-
-    gv_free(candidates);
     pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
+
+    qsort(hits, hit_count, sizeof(GV_FTResult), ft_result_cmp);
+    size_t result_count = hit_count < limit ? hit_count : limit;
+    memcpy(results, hits, result_count * sizeof(GV_FTResult));
+    ft_free_results(hits + result_count, hit_count - result_count);
+
+    gv_free(hits);
     ft_token_list_free(&tokens);
     return (int)result_count;
 }
@@ -1574,44 +1458,29 @@ int ft_save(const GV_FTIndex *idx, const char *path) {
     write_u64(fp, tt);
     write_u64(fp, tl);
 
-    for (size_t i = 0; i < FT_DOC_HASH_BUCKETS; i++) {
-        FT_DocInfo *di = idx->doc_buckets[i];
-        while (di) {
-            uint64_t did = (uint64_t)di->doc_id;
-            uint64_t dl = (uint64_t)di->doc_length;
-            write_u64(fp, did);
-            write_u64(fp, dl);
-            di = di->next;
-        }
+    for (size_t i = 0; i < idx->total_documents; i++) {
+        write_u64(fp, (uint64_t)idx->docs[i].doc_id);
+        write_u64(fp, (uint64_t)idx->docs[i].doc_length);
     }
     uint64_t sentinel = UINT64_MAX;
     write_u64(fp, sentinel);
 
-    for (size_t i = 0; i < FT_TERM_HASH_BUCKETS; i++) {
-        FT_PostingList *pl = idx->term_buckets[i];
-        while (pl) {
-            uint32_t term_len = (uint32_t)strlen(pl->term);
-            write_u32(fp, term_len);
-            (void)fwrite(pl->term, 1, term_len, fp);
+    for (size_t i = 0; i < idx->terms.cap; i++) {
+        if (!idx->terms.slots[i].key) continue;
+        const FT_PostingList *pl = idx->terms.slots[i].val;
+        uint32_t term_len = (uint32_t)strlen(pl->term);
+        write_u32(fp, term_len);
+        (void)fwrite(pl->term, 1, term_len, fp);
+        write_u64(fp, (uint64_t)pl->count);
 
-            uint64_t pcount = (uint64_t)pl->count;
-            write_u64(fp, pcount);
-
-            for (size_t j = 0; j < pl->count; j++) {
-                FT_Posting *p = &pl->postings[j];
-                uint64_t did = (uint64_t)p->doc_id;
-                uint64_t tf = (uint64_t)p->term_freq;
-                write_u64(fp, did);
-                write_u64(fp, tf);
-
-                uint64_t pcnt = (uint64_t)p->pos.count;
-                write_u64(fp, pcnt);
-                for (size_t k = 0; k < p->pos.count; k++) {
-                    uint64_t pos = (uint64_t)p->pos.positions[k];
-                    write_u64(fp, pos);
-                }
+        for (size_t j = 0; j < pl->count; j++) {
+            const FT_Posting *p = &pl->postings[j];
+            write_u64(fp, (uint64_t)p->doc_id);
+            write_u64(fp, (uint64_t)p->term_freq);
+            write_u64(fp, (uint64_t)p->pos.count);
+            for (size_t k = 0; k < p->pos.count; k++) {
+                write_u64(fp, (uint64_t)p->pos.positions[k]);
             }
-            pl = pl->next;
         }
     }
     uint32_t zero = 0;
@@ -1671,7 +1540,8 @@ GV_FTIndex *ft_load(const char *path) {
         uint64_t dl;
         if (read_u64(fp, &dl) != 0) break;
 
-        FT_DocInfo *di = ft_get_or_create_doc_info(idx, (size_t)did);
+        FT_DocInfo *di = ft_find_doc_info(idx, (size_t)did);
+        if (!di) di = ft_create_doc_info(idx, (size_t)did);
         if (di) {
             di->doc_length = (size_t)dl;
         }
@@ -1695,41 +1565,58 @@ GV_FTIndex *ft_load(const char *path) {
         gv_free(term);
         if (!pl) break;
 
-        if (pcount > SIZE_MAX / sizeof(FT_Posting)) break; /* overflow guard (count from file) */
-        if ((size_t)pcount > pl->capacity) {
-            FT_Posting *buf = gv_realloc(pl->postings, (size_t)pcount * sizeof(FT_Posting));
+        if (pcount > SIZE_MAX / sizeof(FT_Posting) - pl->count) break;
+        size_t need = pl->count + (size_t)pcount;
+        if (need > pl->capacity) {
+            FT_Posting *buf = gv_realloc(pl->postings, need * sizeof(FT_Posting));
             if (!buf) break;
             pl->postings = buf;
-            pl->capacity = (size_t)pcount;
+            pl->capacity = need;
         }
 
-        for (uint64_t j = 0; j < pcount; j++) {
+        int truncated = 0;
+        for (uint64_t j = 0; j < pcount && !truncated; j++) {
             uint64_t did, tf, pcnt;
-            if (read_u64(fp, &did) != 0) goto done;
-            if (read_u64(fp, &tf) != 0) goto done;
-            if (read_u64(fp, &pcnt) != 0) goto done;
+            if (read_u64(fp, &did) != 0 || read_u64(fp, &tf) != 0 ||
+                read_u64(fp, &pcnt) != 0 || pcnt > SIZE_MAX / sizeof(size_t)) {
+                truncated = 1;
+                break;
+            }
 
-            FT_Posting *p = &pl->postings[pl->count];
-            memset(p, 0, sizeof(*p));
-            p->doc_id = (size_t)did;
-            p->term_freq = (size_t)tf;
-
-            if (pcnt > SIZE_MAX / sizeof(size_t)) goto done; /* overflow guard (count from file) */
+            FT_Posting p;
+            memset(&p, 0, sizeof(p));
+            p.doc_id = (size_t)did;
+            p.term_freq = (size_t)tf;
             if (pcnt > 0) {
-                p->pos.positions = gv_alloc((size_t)pcnt * sizeof(size_t));
-                if (!p->pos.positions) goto done;
-                p->pos.capacity = (size_t)pcnt;
+                p.pos.positions = gv_alloc((size_t)pcnt * sizeof(size_t));
+                if (!p.pos.positions) { truncated = 1; break; }
+                p.pos.capacity = (size_t)pcnt;
                 for (uint64_t k = 0; k < pcnt; k++) {
                     uint64_t pos;
-                    if (read_u64(fp, &pos) != 0) goto done;
-                    p->pos.positions[p->pos.count++] = (size_t)pos;
+                    if (read_u64(fp, &pos) != 0) { truncated = 1; break; }
+                    p.pos.positions[p.pos.count++] = (size_t)pos;
                 }
             }
+            if (truncated) {
+                gv_free(p.pos.positions);
+                break;
+            }
+
+            FT_DocInfo *di = ft_find_doc_info(idx, p.doc_id);
+            if (!di || ft_find_posting(pl, p.doc_id) || ft_link_doc_term(di, pl) != 0) {
+                gv_free(p.pos.positions);
+                continue;
+            }
+            p.doc_length = di->doc_length;
+            size_t at = ft_posting_lower_bound(pl, p.doc_id);
+            memmove(&pl->postings[at + 1], &pl->postings[at], (pl->count - at) * sizeof(FT_Posting));
+            pl->postings[at] = p;
             pl->count++;
         }
+        ft_block_rebuild(pl, 0, idx->config.block_size);
+        if (truncated) break;
     }
 
-done:
     fclose(fp);
     return idx;
 }

@@ -6,6 +6,8 @@
 #include <stdarg.h>
 #include "core/utils.h"
 #include "core/http_client.h"
+#include "core/numfmt.h"
+#include "multimodal/provider_http.h"
 
 #include "multimodal/llm.h"
 #include "features/json.h"
@@ -19,14 +21,6 @@ struct GV_LLM {
     GV_LLMConfig config;
     char *last_error;   // Last error message
 };
-
-static void secure_memclear(void *ptr, size_t len) {
-    if (ptr == NULL) return;
-    volatile unsigned char *p = (volatile unsigned char *)ptr;
-    while (len--) {
-        *p++ = 0;
-    }
-}
 
 static void set_error(struct GV_LLM *llm, const char *format, ...) {
     if (llm == NULL) return;
@@ -163,7 +157,7 @@ static char *build_openai_request(const GV_LLMConfig *config, const GV_LLMMessag
     }
     
     char temp_str[32];
-    snprintf(temp_str, sizeof(temp_str), "%.2f", config->temperature > 0 ? config->temperature : 0.7);
+    gv_snprintf_c(temp_str, sizeof(temp_str), "%.2f", config->temperature > 0 ? config->temperature : 0.7);
     written = snprintf(json + pos, total_size - pos, "],\"temperature\":%s", temp_str);
     if (written < 0 || (size_t)written >= total_size - pos) {
         gv_free(json);
@@ -275,7 +269,7 @@ static char *build_gemini_request(const GV_LLMConfig *config, const GV_LLMMessag
     pos += written;
 
     char temp_str[32];
-    snprintf(temp_str, sizeof(temp_str), "%.2f", config->temperature > 0 ? config->temperature : 0.7);
+    gv_snprintf_c(temp_str, sizeof(temp_str), "%.2f", config->temperature > 0 ? config->temperature : 0.7);
     written = snprintf(json + pos, total_size - pos, ",\"generationConfig\":{\"temperature\":%s", temp_str);
     if (written < 0 || (size_t)written >= total_size - pos) {
         gv_free(json);
@@ -409,29 +403,29 @@ static char *build_anthropic_request(const GV_LLMConfig *config, const GV_LLMMes
 
 static int parse_openai_response(const char *response_json, GV_LLMResponse *out) {
     GV_JsonError err;
-    GV_JsonValue *root = json_parse(response_json, &err);
+    GV_JsonValue *root = gv_json_parse(response_json, &err);
     if (root == NULL) {
         return -1;
     }
 
     // OpenAI format: {"choices": [{"message": {"content": "..."}}]}
     // Navigate to choices[0].message.content
-    const char *content = json_get_string_path(root, "choices.0.message.content");
+    const char *content = gv_json_get_string_path(root, "choices.0.message.content");
     if (content == NULL) {
-        json_free(root);
+        gv_json_free(root);
         return -1;
     }
 
     out->content = gv_dup_cstr(content);
     if (out->content == NULL) {
-        json_free(root);
+        gv_json_free(root);
         return -1;
     }
 
     out->finish_reason = 0;
-    GV_JsonValue *finish = json_get_path(root, "choices.0.finish_reason");
-    if (finish && json_is_string(finish)) {
-        const char *reason = json_get_string(finish);
+    GV_JsonValue *finish = gv_json_get_path(root, "choices.0.finish_reason");
+    if (finish && gv_json_is_string(finish)) {
+        const char *reason = gv_json_get_string(finish);
         if (reason && strcmp(reason, "stop") == 0) {
             out->finish_reason = 1;
         }
@@ -442,29 +436,29 @@ static int parse_openai_response(const char *response_json, GV_LLMResponse *out)
     out->cache_read_tokens = 0;
     out->cache_write_tokens = 0;
     out->token_count = 0;
-    GV_JsonValue *usage = json_object_get(root, "usage");
-    if (usage && json_is_object(usage)) {
+    GV_JsonValue *usage = gv_json_object_get(root, "usage");
+    if (usage && gv_json_is_object(usage)) {
         double prompt_tokens = 0.0;
         double completion_tokens = 0.0;
         double cached_tokens = 0.0;
         double total_tokens = 0.0;
-        GV_JsonValue *prompt = json_object_get(usage, "prompt_tokens");
-        GV_JsonValue *completion = json_object_get(usage, "completion_tokens");
-        GV_JsonValue *total = json_object_get(usage, "total_tokens");
-        GV_JsonValue *details = json_object_get(usage, "prompt_tokens_details");
-        if (prompt && json_is_number(prompt)) {
-            json_get_number(prompt, &prompt_tokens);
+        GV_JsonValue *prompt = gv_json_object_get(usage, "prompt_tokens");
+        GV_JsonValue *completion = gv_json_object_get(usage, "completion_tokens");
+        GV_JsonValue *total = gv_json_object_get(usage, "total_tokens");
+        GV_JsonValue *details = gv_json_object_get(usage, "prompt_tokens_details");
+        if (prompt && gv_json_is_number(prompt)) {
+            gv_json_get_number(prompt, &prompt_tokens);
         }
-        if (completion && json_is_number(completion)) {
-            json_get_number(completion, &completion_tokens);
+        if (completion && gv_json_is_number(completion)) {
+            gv_json_get_number(completion, &completion_tokens);
         }
-        if (total && json_is_number(total)) {
-            json_get_number(total, &total_tokens);
+        if (total && gv_json_is_number(total)) {
+            gv_json_get_number(total, &total_tokens);
         }
-        if (details && json_is_object(details)) {
-            GV_JsonValue *cached = json_object_get(details, "cached_tokens");
-            if (cached && json_is_number(cached)) {
-                json_get_number(cached, &cached_tokens);
+        if (details && gv_json_is_object(details)) {
+            GV_JsonValue *cached = gv_json_object_get(details, "cached_tokens");
+            if (cached && gv_json_is_number(cached)) {
+                gv_json_get_number(cached, &cached_tokens);
             }
         }
         if (cached_tokens > prompt_tokens) cached_tokens = prompt_tokens;
@@ -478,35 +472,35 @@ static int parse_openai_response(const char *response_json, GV_LLMResponse *out)
         }
     }
 
-    json_free(root);
+    gv_json_free(root);
     return 0;
 }
 
 static int parse_gemini_response(const char *response_json, GV_LLMResponse *out) {
     GV_JsonError err;
-    GV_JsonValue *root = json_parse(response_json, &err);
+    GV_JsonValue *root = gv_json_parse(response_json, &err);
     if (root == NULL) {
         return -1;
     }
 
     // Gemini format: {"candidates": [{"content": {"parts": [{"text": "..."}]}}]}
     // Navigate to candidates[0].content.parts[0].text
-    const char *content = json_get_string_path(root, "candidates.0.content.parts.0.text");
+    const char *content = gv_json_get_string_path(root, "candidates.0.content.parts.0.text");
     if (content == NULL) {
-        json_free(root);
+        gv_json_free(root);
         return -1;
     }
 
     out->content = gv_dup_cstr(content);
     if (out->content == NULL) {
-        json_free(root);
+        gv_json_free(root);
         return -1;
     }
 
     out->finish_reason = 0;
-    GV_JsonValue *finish = json_get_path(root, "candidates.0.finishReason");
-    if (finish && json_is_string(finish)) {
-        const char *reason = json_get_string(finish);
+    GV_JsonValue *finish = gv_json_get_path(root, "candidates.0.finishReason");
+    if (finish && gv_json_is_string(finish)) {
+        const char *reason = gv_json_get_string(finish);
         if (reason && strcmp(reason, "STOP") == 0) {
             out->finish_reason = 1;
         }
@@ -517,27 +511,27 @@ static int parse_gemini_response(const char *response_json, GV_LLMResponse *out)
     out->cache_read_tokens = 0;
     out->cache_write_tokens = 0;
     out->token_count = 0;
-    GV_JsonValue *usage = json_object_get(root, "usageMetadata");
-    if (usage && json_is_object(usage)) {
+    GV_JsonValue *usage = gv_json_object_get(root, "usageMetadata");
+    if (usage && gv_json_is_object(usage)) {
         double prompt_tokens = 0.0;
         double completion_tokens = 0.0;
         double cached_tokens = 0.0;
         double total_tokens = 0.0;
-        GV_JsonValue *prompt = json_object_get(usage, "promptTokenCount");
-        GV_JsonValue *completion = json_object_get(usage, "candidatesTokenCount");
-        GV_JsonValue *total = json_object_get(usage, "totalTokenCount");
-        GV_JsonValue *cached = json_object_get(usage, "cachedContentTokenCount");
-        if (prompt && json_is_number(prompt)) {
-            json_get_number(prompt, &prompt_tokens);
+        GV_JsonValue *prompt = gv_json_object_get(usage, "promptTokenCount");
+        GV_JsonValue *completion = gv_json_object_get(usage, "candidatesTokenCount");
+        GV_JsonValue *total = gv_json_object_get(usage, "totalTokenCount");
+        GV_JsonValue *cached = gv_json_object_get(usage, "cachedContentTokenCount");
+        if (prompt && gv_json_is_number(prompt)) {
+            gv_json_get_number(prompt, &prompt_tokens);
         }
-        if (completion && json_is_number(completion)) {
-            json_get_number(completion, &completion_tokens);
+        if (completion && gv_json_is_number(completion)) {
+            gv_json_get_number(completion, &completion_tokens);
         }
-        if (total && json_is_number(total)) {
-            json_get_number(total, &total_tokens);
+        if (total && gv_json_is_number(total)) {
+            gv_json_get_number(total, &total_tokens);
         }
-        if (cached && json_is_number(cached)) {
-            json_get_number(cached, &cached_tokens);
+        if (cached && gv_json_is_number(cached)) {
+            gv_json_get_number(cached, &cached_tokens);
         }
         if (cached_tokens > prompt_tokens) cached_tokens = prompt_tokens;
         out->cache_read_tokens = (int)cached_tokens;
@@ -550,36 +544,36 @@ static int parse_gemini_response(const char *response_json, GV_LLMResponse *out)
         }
     }
 
-    json_free(root);
+    gv_json_free(root);
     return 0;
 }
 
 static int parse_anthropic_response(const char *response_json, GV_LLMResponse *out) {
     GV_JsonError err;
-    GV_JsonValue *root = json_parse(response_json, &err);
+    GV_JsonValue *root = gv_json_parse(response_json, &err);
     if (root == NULL) {
         return -1;
     }
 
     // Anthropic format: {"content": [{"type": "text", "text": "..."}]}
     // Navigate to content[0].text
-    GV_JsonValue *content_array = json_object_get(root, "content");
-    if (content_array == NULL || !json_is_array(content_array)) {
-        json_free(root);
+    GV_JsonValue *content_array = gv_json_object_get(root, "content");
+    if (content_array == NULL || !gv_json_is_array(content_array)) {
+        gv_json_free(root);
         return -1;
     }
 
     // Find first text block in the content array
     const char *text_content = NULL;
-    size_t array_len = json_array_length(content_array);
+    size_t array_len = gv_json_array_length(content_array);
     for (size_t i = 0; i < array_len; i++) {
-        GV_JsonValue *block = json_array_get(content_array, i);
-        if (block && json_is_object(block)) {
-            GV_JsonValue *type_val = json_object_get(block, "type");
-            if (type_val && json_is_string(type_val)) {
-                const char *type = json_get_string(type_val);
+        GV_JsonValue *block = gv_json_array_get(content_array, i);
+        if (block && gv_json_is_object(block)) {
+            GV_JsonValue *type_val = gv_json_object_get(block, "type");
+            if (type_val && gv_json_is_string(type_val)) {
+                const char *type = gv_json_get_string(type_val);
                 if (type && strcmp(type, "text") == 0) {
-                    text_content = json_get_string(json_object_get(block, "text"));
+                    text_content = gv_json_get_string(gv_json_object_get(block, "text"));
                     break;
                 }
             }
@@ -587,20 +581,20 @@ static int parse_anthropic_response(const char *response_json, GV_LLMResponse *o
     }
 
     if (text_content == NULL) {
-        json_free(root);
+        gv_json_free(root);
         return -1;
     }
 
     out->content = gv_dup_cstr(text_content);
     if (out->content == NULL) {
-        json_free(root);
+        gv_json_free(root);
         return -1;
     }
 
     out->finish_reason = 0;
-    GV_JsonValue *stop_reason = json_object_get(root, "stop_reason");
-    if (stop_reason && json_is_string(stop_reason)) {
-        const char *reason = json_get_string(stop_reason);
+    GV_JsonValue *stop_reason = gv_json_object_get(root, "stop_reason");
+    if (stop_reason && gv_json_is_string(stop_reason)) {
+        const char *reason = gv_json_get_string(stop_reason);
         if (reason && strcmp(reason, "end_turn") == 0) {
             out->finish_reason = 1;
         }
@@ -613,41 +607,41 @@ static int parse_anthropic_response(const char *response_json, GV_LLMResponse *o
     out->cache_write_5m_tokens = 0;
     out->cache_write_1h_tokens = 0;
     out->token_count = 0;
-    GV_JsonValue *usage = json_object_get(root, "usage");
-    if (usage && json_is_object(usage)) {
+    GV_JsonValue *usage = gv_json_object_get(root, "usage");
+    if (usage && gv_json_is_object(usage)) {
         double input_tokens = 0.0;
         double output_tokens = 0.0;
         double cache_read = 0.0;
         double cache_write = 0.0;
         double cache_write_5m = 0.0;
         double cache_write_1h = 0.0;
-        GV_JsonValue *input = json_object_get(usage, "input_tokens");
-        GV_JsonValue *output = json_object_get(usage, "output_tokens");
-        GV_JsonValue *cache_read_val = json_object_get(usage, "cache_read_input_tokens");
-        GV_JsonValue *cache_write_val = json_object_get(usage, "cache_creation_input_tokens");
-        GV_JsonValue *cache_creation = json_object_get(usage, "cache_creation");
-        if (input && json_is_number(input)) {
-            json_get_number(input, &input_tokens);
+        GV_JsonValue *input = gv_json_object_get(usage, "input_tokens");
+        GV_JsonValue *output = gv_json_object_get(usage, "output_tokens");
+        GV_JsonValue *cache_read_val = gv_json_object_get(usage, "cache_read_input_tokens");
+        GV_JsonValue *cache_write_val = gv_json_object_get(usage, "cache_creation_input_tokens");
+        GV_JsonValue *cache_creation = gv_json_object_get(usage, "cache_creation");
+        if (input && gv_json_is_number(input)) {
+            gv_json_get_number(input, &input_tokens);
         }
-        if (output && json_is_number(output)) {
-            json_get_number(output, &output_tokens);
+        if (output && gv_json_is_number(output)) {
+            gv_json_get_number(output, &output_tokens);
         }
-        if (cache_read_val && json_is_number(cache_read_val)) {
-            json_get_number(cache_read_val, &cache_read);
+        if (cache_read_val && gv_json_is_number(cache_read_val)) {
+            gv_json_get_number(cache_read_val, &cache_read);
         }
-        if (cache_write_val && json_is_number(cache_write_val)) {
-            json_get_number(cache_write_val, &cache_write);
+        if (cache_write_val && gv_json_is_number(cache_write_val)) {
+            gv_json_get_number(cache_write_val, &cache_write);
         }
-        if (cache_creation && json_is_object(cache_creation)) {
+        if (cache_creation && gv_json_is_object(cache_creation)) {
             GV_JsonValue *ephemeral_5m =
-                json_object_get(cache_creation, "ephemeral_5m_input_tokens");
+                gv_json_object_get(cache_creation, "ephemeral_5m_input_tokens");
             GV_JsonValue *ephemeral_1h =
-                json_object_get(cache_creation, "ephemeral_1h_input_tokens");
-            if (ephemeral_5m && json_is_number(ephemeral_5m)) {
-                json_get_number(ephemeral_5m, &cache_write_5m);
+                gv_json_object_get(cache_creation, "ephemeral_1h_input_tokens");
+            if (ephemeral_5m && gv_json_is_number(ephemeral_5m)) {
+                gv_json_get_number(ephemeral_5m, &cache_write_5m);
             }
-            if (ephemeral_1h && json_is_number(ephemeral_1h)) {
-                json_get_number(ephemeral_1h, &cache_write_1h);
+            if (ephemeral_1h && gv_json_is_number(ephemeral_1h)) {
+                gv_json_get_number(ephemeral_1h, &cache_write_1h);
             }
         }
         out->input_tokens = (int)input_tokens;
@@ -666,7 +660,7 @@ static int parse_anthropic_response(const char *response_json, GV_LLMResponse *o
                                   : cache_write));
     }
 
-    json_free(root);
+    gv_json_free(root);
     return 0;
 }
 
@@ -757,7 +751,7 @@ void llm_destroy(GV_LLM *llm) {
 
     // Securely clear API key from memory
     if (llm->config.api_key) {
-        secure_memclear(llm->config.api_key, strlen(llm->config.api_key));
+        gv_secure_zero(llm->config.api_key, strlen(llm->config.api_key));
         gv_free(llm->config.api_key);
     }
     
@@ -792,6 +786,7 @@ int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t mes
     char *request_json = NULL;
     const char *url = NULL;
     const char *auth_header = NULL;
+    char url_buf[512];
 
     switch (llm->config.provider) {
         case GV_LLM_PROVIDER_OPENAI:
@@ -808,7 +803,6 @@ int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t mes
             
         case GV_LLM_PROVIDER_GOOGLE: {
             // Google Gemini API
-            static char url_buf[512];  // Static to persist beyond case block
             const char *model = llm->config.model ? llm->config.model : "gemini-2.5-flash";
             if (llm->config.base_url) {
                 url = llm->config.base_url;
@@ -858,64 +852,55 @@ int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t mes
     }
     headers[num_headers++] = auth_buf;
 
-    GV_HttpRequest req = {
-        .method = GV_HTTP_POST,
-        .url = url,
-        .headers = headers,
-        .num_headers = num_headers,
-        .body = request_json,
-        .body_len = strlen(request_json),
-        .timeout_ms = (long)(llm->config.timeout_seconds > 0 ?
-                             llm->config.timeout_seconds : DEFAULT_TIMEOUT) * 1000L,
-        .verify_tls = 1,
-        .max_response_bytes = MAX_RESPONSE_SIZE,
-    };
-    GV_HttpResponse resp;
-    GV_HttpResult http_rc = gv_http_perform(&req, &resp);
-
+    GV_HttpRetryPolicy retry = gv_http_retry_policy_default();
+    GV_ProviderReply reply;
+    int post_rc = gv_provider_post_json(url, headers, num_headers, request_json,
+                                        llm->config.timeout_seconds > 0
+                                            ? llm->config.timeout_seconds : DEFAULT_TIMEOUT,
+                                        MAX_RESPONSE_SIZE, &retry, &reply);
     gv_free(request_json);
 
-    if (http_rc != GV_HTTP_OK) {
-        switch (http_rc) {
+    if (post_rc != 0) {
+        int code;
+        switch (reply.transport) {
+            case GV_HTTP_OK:
+                code = (reply.status == 401 || reply.status == 403)
+                           ? GV_LLM_ERROR_INVALID_API_KEY : GV_LLM_ERROR_INVALID_RESPONSE;
+                set_error(llm, "API error: %s", reply.error ? reply.error : "unknown");
+                break;
             case GV_HTTP_ERR_TIMEOUT:
+                code = GV_LLM_ERROR_TIMEOUT;
                 set_error(llm, "Request timeout");
-                return GV_LLM_ERROR_TIMEOUT;
+                break;
             case GV_HTTP_ERR_NO_CURL:
+                code = GV_LLM_ERROR_CURL_INIT;
                 set_error(llm, "CURL support not compiled in");
-                return GV_LLM_ERROR_CURL_INIT;
+                break;
+            case GV_HTTP_ERR_INIT:
+                code = GV_LLM_ERROR_CURL_INIT;
+                set_error(llm, "HTTP client initialization failed");
+                break;
+            case GV_HTTP_ERR_REQUEST:
+                code = GV_LLM_ERROR_INVALID_URL;
+                set_error(llm, "Request rejected: %s", reply.error ? reply.error : "bad URL or TLS");
+                break;
+            case GV_HTTP_ERR_MEMORY:
+                code = GV_LLM_ERROR_RESPONSE_TOO_LARGE;
+                set_error(llm, "Response exceeds maximum size (%d bytes)", MAX_RESPONSE_SIZE);
+                break;
             default:
+                code = GV_LLM_ERROR_NETWORK;
                 set_error(llm, "Network error");
-                return GV_LLM_ERROR_NETWORK;
+                break;
         }
+        gv_provider_reply_free(&reply);
+        return code;
     }
 
-    if (resp.body_len >= MAX_RESPONSE_SIZE) {
-        gv_free(resp.body);
-        set_error(llm, "Response exceeds maximum size (%d bytes)", MAX_RESPONSE_SIZE);
-        return GV_LLM_ERROR_RESPONSE_TOO_LARGE;
-    }
-
-    if (strstr(resp.body, "\"error\"") != NULL) {
-        const char *error_msg = strstr(resp.body, "\"message\":\"");
-        if (error_msg) {
-            error_msg += 11;  // Skip past "\"message\":\""
-            const char *error_end = strstr(error_msg, "\"");
-            if (error_end) {
-                size_t msg_len = error_end - error_msg;
-                char *error_buf = (char *)gv_alloc(msg_len + 1);
-                if (error_buf) {
-                    memcpy(error_buf, error_msg, msg_len);
-                    error_buf[msg_len] = '\0';
-                    set_error(llm, "API error: %s", error_buf);
-                    gv_free(error_buf);
-                }
-            }
-        } else {
-            set_error(llm, "API returned an error response");
-        }
-        gv_free(resp.body);
-        return GV_LLM_ERROR_INVALID_RESPONSE;
-    }
+    GV_HttpResponse resp = { .status = reply.status, .body = reply.body,
+                             .body_len = reply.body_len, .retry_after_ms = -1 };
+    reply.body = NULL;
+    gv_provider_reply_free(&reply);
 
     int parse_result = GV_LLM_ERROR_PARSE_FAILED;
     switch (llm->config.provider) {
