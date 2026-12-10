@@ -31,6 +31,21 @@ static inline void gv_net_nosigpipe(int fd) {
 #endif
 }
 
+/**
+ * @brief accept() that waits at most @p timeout_ms, so a server loop can re-check its stop flag.
+ * @return client fd, or -1 with errno EAGAIN on timeout (shutdown() does not wake accept() on BSD).
+ */
+static inline int gv_net_accept_wait(int listen_fd, int timeout_ms, struct sockaddr *addr, socklen_t *addr_len) {
+    struct pollfd pfd = {.fd = listen_fd, .events = POLLIN, .revents = 0};
+    int rc = poll(&pfd, 1, timeout_ms);
+    if (rc == 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+    if (rc < 0) return -1;
+    return accept(listen_fd, addr, addr_len);
+}
+
 /** @brief Write @p len bytes without raising SIGPIPE, retrying short/interrupted writes. @return 0 or -1. */
 static inline int gv_net_write_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;

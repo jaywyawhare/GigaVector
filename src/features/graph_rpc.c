@@ -151,9 +151,9 @@ static void graph_rpc_handle(GV_GraphDB *g, int fd) {
 static void *graph_rpc_accept_loop(void *arg) {
     GV_GraphRpcServer *s = (GV_GraphRpcServer *)arg;
     while (s->running) {
-        int cfd = accept(s->listen_fd, NULL, NULL);
+        int cfd = gv_net_accept_wait(s->listen_fd, 100, NULL, NULL);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) continue;
             break;
         }
         if (s->running) graph_rpc_handle(s->partition, cfd);

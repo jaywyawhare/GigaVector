@@ -714,10 +714,10 @@ static void *repl_accept_thread_func(void *arg) {
     while (!atomic_load(&transport->stop_requested)) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
-        int client_fd = accept(transport->listen_fd, (struct sockaddr *)&client_addr, &client_len);
+        int client_fd = gv_net_accept_wait(transport->listen_fd, 100, (struct sockaddr *)&client_addr,
+                                           &client_len);
         if (client_fd < 0) {
-            if (atomic_load(&transport->stop_requested)) break;
-            usleep(100000);
+            if (errno != EAGAIN && errno != EINTR) usleep(100000);
             continue;
         }
         ReplClientArg *client = (ReplClientArg *)gv_alloc(sizeof(*client));

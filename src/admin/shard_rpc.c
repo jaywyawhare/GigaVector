@@ -389,9 +389,9 @@ static void *shard_rpc_worker(void *arg) {
 static void *shard_rpc_accept_loop(void *arg) {
     GV_ShardRpcServer *s = (GV_ShardRpcServer *)arg;
     while (atomic_load(&s->running)) {
-        int cfd = accept(s->listen_fd, NULL, NULL);
+        int cfd = gv_net_accept_wait(s->listen_fd, 100, NULL, NULL);
         if (cfd < 0) {
-            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) continue;
             break;
         }
         pthread_mutex_lock(&s->lock);
