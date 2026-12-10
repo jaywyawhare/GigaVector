@@ -58,6 +58,21 @@ int ivfsq8_save(const void *index, FILE *out, uint32_t version);
 
 int ivfsq8_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version);
 
+/** @brief Number of coarse lists (0 if index is NULL). */
+size_t ivfsq8_nlist(const void *index);
+
+/** @brief Copy all live vectors into a gv_alloc'd count x dim buffer; NULL if none or untrained. */
+float *ivfsq8_snapshot_live(const void *index, size_t *out_count);
+
+/** @brief Replace the coarse centroids and reassign every live entry. Returns 0 or -1. */
+int ivfsq8_apply_centroids(void *index, const float *centroids, size_t nlist);
+
+/** @brief Mean squared L2 of live vectors to their list centroid (-1 if NULL/untrained). */
+float ivfsq8_compute_inertia(const void *index);
+
+/** @brief Id the next insert will receive. */
+size_t ivfsq8_next_id(const void *index);
+
 #ifdef __cplusplus
 }
 #endif

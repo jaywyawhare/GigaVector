@@ -57,25 +57,43 @@ static void ivfturboquant_default_config(size_t dimension, GV_IVFTurboQuantConfi
     cfg->turbo.rotation = GV_TURBOQUANT_ROTATION_AUTO;
 }
 
-static float ivfturboquant_entry_distance(const GV_IVFTurboQuantIndex *idx,
-                                          const GV_Vector *query,
-                                          const GV_IVFTurboQuantEntry *entry,
-                                          GV_DistanceType distance_type,
-                                          const GV_TurboQuantQuery *prepared,
-                                          int exact) {
+/** Distance from @p q to @p entry into *out; returns 0, or -1 on error. */
+static int ivfturboquant_entry_distance(const GV_IVFTurboQuantIndex *idx,
+                                        const float *q,
+                                        const GV_IVFTurboQuantEntry *entry,
+                                        GV_DistanceType distance_type,
+                                        const GV_TurboQuantQuery *prepared,
+                                        int exact, float *out) {
     if (entry == NULL) {
-        return -1.0f;
+        return -1;
     }
-    if (exact && entry->vector != NULL && entry->vector->data != NULL) {
-        return distance(query, entry->vector, distance_type);
+    int approx_ok = distance_type == GV_DISTANCE_EUCLIDEAN || distance_type == GV_DISTANCE_COSINE ||
+                    distance_type == GV_DISTANCE_DOT_PRODUCT;
+    float d;
+    if (!exact && approx_ok && entry->code != NULL && idx->quantizer != NULL && prepared != NULL) {
+        d = turboquant_distance_prepared(idx->quantizer, entry->code, prepared, distance_type);
+        if (distance_type == GV_DISTANCE_EUCLIDEAN) d = sqrtf(d > 0.0f ? d : 0.0f);
+    } else if (entry->vector != NULL && entry->vector->data != NULL) {
+        d = ivf_vec_distance(q, entry->vector->data, idx->dimension, distance_type);
+    } else {
+        return -1;
     }
-    if (entry->code != NULL && idx->quantizer != NULL && prepared != NULL) {
-        return turboquant_distance_prepared(idx->quantizer, entry->code, prepared, distance_type);
+    if (isnan(d)) {
+        return -1;
     }
-    if (entry->vector != NULL) {
-        return distance(query, entry->vector, distance_type);
-    }
-    return -1.0f;
+    *out = d;
+    return 0;
+}
+
+/** Inverted list for @p vec, normalising first when the index is cosine. */
+static size_t ivfturboquant_assign(const GV_IVFTurboQuantIndex *idx, const float *centroids, const float *vec) {
+    return ivf_assign_list(vec, centroids, idx->config.nlist, idx->dimension, idx->config.use_cosine);
+}
+
+/** Probe the nearest lists for @p q; returns a gv_alloc'd id array (count in *np) or NULL. */
+static size_t *ivfturboquant_probe(const GV_IVFTurboQuantIndex *idx, const float *q, GV_DistanceType dt, size_t *np) {
+    return ivf_probe_lists(q, idx->centroids, idx->config.nlist, idx->dimension, idx->config.nprobe,
+                           idx->config.use_cosine || dt == GV_DISTANCE_COSINE, np);
 }
 
 static void ivfturboquant_copy_result(GV_SearchResult *out, const GV_IVFTurboQuantEntry *entry,
@@ -101,11 +119,21 @@ void *ivfturboquant_create(size_t dimension, const GV_IVFTurboQuantConfig *confi
         ivfturboquant_default_config(dimension, &idx->config);
     }
 
+    if (idx->config.nlist == 0) {
+        gv_free(idx);
+        return NULL;
+    }
+    if (idx->config.nprobe == 0) idx->config.nprobe = 1;
     if (idx->config.nprobe > idx->config.nlist) {
         idx->config.nprobe = idx->config.nlist;
     }
 
-    idx->centroids = (float *)gv_alloc(idx->config.nlist * dimension * sizeof(float));
+    size_t cbytes;
+    if (ivf_mul3_size(idx->config.nlist, dimension, sizeof(float), &cbytes) != 0) {
+        gv_free(idx);
+        return NULL;
+    }
+    idx->centroids = (float *)gv_alloc(cbytes);
     idx->lists = (GV_IVFTurboQuantEntry **)gv_calloc(idx->config.nlist, sizeof(GV_IVFTurboQuantEntry *));
     idx->list_sizes = (size_t *)gv_calloc(idx->config.nlist, sizeof(size_t));
 
@@ -170,8 +198,7 @@ int ivfturboquant_insert(void *index, GV_Vector *vector) {
         return -1;
     }
 
-    size_t best_list = ivf_nearest_centroid(vector->data, idx->centroids,
-                                            idx->config.nlist, idx->dimension);
+    size_t best_list = ivfturboquant_assign(idx, idx->centroids, vector->data);
 
     GV_IVFTurboQuantEntry *entry = (GV_IVFTurboQuantEntry *)gv_alloc(sizeof(GV_IVFTurboQuantEntry));
     if (!entry) {
@@ -198,7 +225,7 @@ int ivfturboquant_insert(void *index, GV_Vector *vector) {
 int ivfturboquant_search(void *index, const GV_Vector *query, size_t k,
                          GV_SearchResult *results, GV_DistanceType distance_type,
                          const char *filter_key, const char *filter_value) {
-    if (!index || !query || !results || k == 0) {
+    if (!index || !query || !query->data || !results) {
         return -1;
     }
 
@@ -206,15 +233,13 @@ int ivfturboquant_search(void *index, const GV_Vector *query, size_t k,
     if (!idx->trained || query->dimension != idx->dimension || idx->quantizer == NULL) {
         return -1;
     }
+    if (k == 0 || idx->total_count == 0) {
+        return 0;
+    }
 
     GV_TurboQuantQuery prepared;
     if (turboquant_prepare_query(idx->quantizer, query->data, &prepared) != 0) {
         return -1;
-    }
-
-    size_t nprobe = idx->config.nprobe;
-    if (nprobe > idx->config.nlist) {
-        nprobe = idx->config.nlist;
     }
 
     size_t heap_cap = k;
@@ -222,79 +247,44 @@ int ivfturboquant_search(void *index, const GV_Vector *query, size_t k,
         heap_cap = idx->config.default_rerank;
     }
 
-    GV_IVFTurboQuantHeapItem *centroid_heap = (GV_IVFTurboQuantHeapItem *)gv_alloc(
-        nprobe * sizeof(GV_IVFTurboQuantHeapItem));
-    if (!centroid_heap) {
-        turboquant_query_destroy(&prepared);
-        return -1;
-    }
-
-    size_t heap_size = 0;
-    for (size_t i = 0; i < idx->config.nlist; i++) {
-        const float *centroid = idx->centroids + i * idx->dimension;
-        float dist = 0.0f;
-        for (size_t d = 0; d < idx->dimension; d++) {
-            float diff = query->data[d] - centroid[d];
-            dist += diff * diff;
-        }
-        ivfturboquant_heap_push(centroid_heap, &heap_size, nprobe,
-                                (GV_IVFTurboQuantHeapItem){dist, i, NULL});
-    }
-
-    size_t *probe_lists = (size_t *)gv_alloc(nprobe * sizeof(size_t));
-    if (!probe_lists) {
-        gv_free(centroid_heap);
-        turboquant_query_destroy(&prepared);
-        return -1;
-    }
-
-    for (size_t i = nprobe; i > 0; i--) {
-        probe_lists[i - 1] = centroid_heap[0].id;
-        centroid_heap[0] = centroid_heap[heap_size - 1];
-        heap_size--;
-        if (heap_size > 0) {
-            ivfturboquant_heap_sift_down(centroid_heap, heap_size, 0);
-        }
-    }
-    gv_free(centroid_heap);
-
+    size_t nprobe = 0;
+    size_t *probe_lists = ivfturboquant_probe(idx, query->data, distance_type, &nprobe);
     GV_IVFTurboQuantHeapItem *heap = (GV_IVFTurboQuantHeapItem *)gv_alloc(
         heap_cap * sizeof(GV_IVFTurboQuantHeapItem));
-    if (!heap) {
+    if (!heap || !probe_lists) {
+        gv_free(heap);
         gv_free(probe_lists);
         turboquant_query_destroy(&prepared);
         return -1;
     }
 
-    heap_size = 0;
+    size_t heap_size = 0;
     for (size_t i = 0; i < nprobe; i++) {
         GV_IVFTurboQuantEntry *entry = idx->lists[probe_lists[i]];
         while (entry) {
+            float dist;
             if (!entry->deleted &&
-                metadata_match(entry->vector->metadata, filter_key, filter_value)) {
-                float dist = ivfturboquant_entry_distance(idx, query, entry, distance_type,
-                                                          &prepared, 0);
-                if (dist >= 0.0f) {
-                    ivfturboquant_heap_push(heap, &heap_size, heap_cap,
-                                            (GV_IVFTurboQuantHeapItem){dist, entry->id, entry});
-                }
+                metadata_match(entry->vector->metadata, filter_key, filter_value) &&
+                ivfturboquant_entry_distance(idx, query->data, entry, distance_type,
+                                             &prepared, 0, &dist) == 0) {
+                ivfturboquant_heap_push(heap, &heap_size, heap_cap,
+                                        (GV_IVFTurboQuantHeapItem){dist, entry->id, entry});
             }
             entry = entry->next;
         }
     }
     gv_free(probe_lists);
+    turboquant_query_destroy(&prepared);
 
     size_t found = heap_size;
-    if (found == 0) {   /* no candidates: empty result, not an error */
+    if (found == 0) {
         gv_free(heap);
-        turboquant_query_destroy(&prepared);
         return 0;
     }
     GV_IVFTurboQuantHeapItem *candidates = (GV_IVFTurboQuantHeapItem *)gv_alloc(
         found * sizeof(GV_IVFTurboQuantHeapItem));
     if (!candidates) {
         gv_free(heap);
-        turboquant_query_destroy(&prepared);
         return -1;
     }
 
@@ -311,24 +301,19 @@ int ivfturboquant_search(void *index, const GV_Vector *query, size_t k,
     /* Rerank the top `rr` with exact distances and rank only within that window,
      * never mixing exact and approximate distances. Rerank at least k. */
     size_t sel_window = found;
-    if (idx->config.default_rerank > 0 && found > 0) {
+    if (idx->config.default_rerank > 0) {
         size_t rr = idx->config.default_rerank;
         if (rr < k) rr = k;
         if (rr > found) rr = found;
         for (size_t i = 0; i < rr; ++i) {
-            if (candidates[i].entry == NULL) {
-                continue;
-            }
-            float exact = ivfturboquant_entry_distance(idx, query, candidates[i].entry,
-                                                       distance_type, &prepared, 1);
-            if (exact >= 0.0f) {
+            float exact;
+            if (ivfturboquant_entry_distance(idx, query->data, candidates[i].entry,
+                                             distance_type, NULL, 1, &exact) == 0) {
                 candidates[i].dist = exact;
             }
         }
         sel_window = rr;
     }
-
-    turboquant_query_destroy(&prepared);
 
     size_t result_count = (sel_window < k) ? sel_window : k;
     for (size_t i = 0; i < result_count; ++i) {
@@ -354,7 +339,10 @@ int ivfturboquant_range_search(void *index, const GV_Vector *query, float radius
                                GV_SearchResult *results, size_t max_results,
                                GV_DistanceType distance_type,
                                const char *filter_key, const char *filter_value) {
-    if (!index || !query || !results || max_results == 0 || radius < 0.0f) {
+    if (!index || !query || !query->data || !results || isnan(radius)) {
+        return -1;
+    }
+    if (radius < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT) {
         return -1;
     }
 
@@ -362,57 +350,27 @@ int ivfturboquant_range_search(void *index, const GV_Vector *query, float radius
     if (!idx->trained || query->dimension != idx->dimension) {
         return -1;
     }
-
-    size_t nprobe = idx->config.nprobe;
-    if (nprobe > idx->config.nlist) {
-        nprobe = idx->config.nlist;
+    if (max_results == 0 || idx->total_count == 0) {
+        return 0;
     }
 
-    GV_IVFTurboQuantHeapItem *centroid_heap = (GV_IVFTurboQuantHeapItem *)gv_alloc(
-        nprobe * sizeof(GV_IVFTurboQuantHeapItem));
-    if (!centroid_heap) {
-        return -1;
-    }
-
-    size_t heap_size = 0;
-    for (size_t i = 0; i < idx->config.nlist; i++) {
-        const float *centroid = idx->centroids + i * idx->dimension;
-        float dist = 0.0f;
-        for (size_t d = 0; d < idx->dimension; d++) {
-            float diff = query->data[d] - centroid[d];
-            dist += diff * diff;
-        }
-        ivfturboquant_heap_push(centroid_heap, &heap_size, nprobe,
-                                (GV_IVFTurboQuantHeapItem){dist, i, NULL});
-    }
-
-    size_t *probe_lists = (size_t *)gv_alloc(nprobe * sizeof(size_t));
+    size_t nprobe = 0;
+    size_t *probe_lists = ivfturboquant_probe(idx, query->data, distance_type, &nprobe);
     if (!probe_lists) {
-        gv_free(centroid_heap);
         return -1;
     }
-
-    for (size_t i = nprobe; i > 0; i--) {
-        probe_lists[i - 1] = centroid_heap[0].id;
-        centroid_heap[0] = centroid_heap[heap_size - 1];
-        heap_size--;
-        if (heap_size > 0) {
-            ivfturboquant_heap_sift_down(centroid_heap, heap_size, 0);
-        }
-    }
-    gv_free(centroid_heap);
 
     size_t found = 0;
     for (size_t i = 0; i < nprobe && found < max_results; i++) {
         GV_IVFTurboQuantEntry *entry = idx->lists[probe_lists[i]];
         while (entry && found < max_results) {
+            float dist;
             if (!entry->deleted &&
-                metadata_match(entry->vector->metadata, filter_key, filter_value)) {
-                float dist = ivfturboquant_entry_distance(idx, query, entry, distance_type, NULL, 1);
-                if (dist >= 0.0f && dist <= radius) {
-                    ivfturboquant_copy_result(&results[found], entry, dist);
-                    found++;
-                }
+                metadata_match(entry->vector->metadata, filter_key, filter_value) &&
+                ivfturboquant_entry_distance(idx, query->data, entry, distance_type, NULL, 1, &dist) == 0 &&
+                dist <= radius) {
+                ivfturboquant_copy_result(&results[found], entry, dist);
+                found++;
             }
             entry = entry->next;
         }
@@ -524,20 +482,33 @@ int ivfturboquant_update(void *index, size_t entry_index, const float *new_data,
     }
 
     for (size_t i = 0; i < idx->config.nlist; i++) {
-        GV_IVFTurboQuantEntry *entry = idx->lists[i];
-        while (entry) {
+        GV_IVFTurboQuantEntry **link = &idx->lists[i];
+        while (*link) {
+            GV_IVFTurboQuantEntry *entry = *link;
             if (entry->id == entry_index) {
                 if (entry->deleted || entry->vector == NULL || entry->vector->data == NULL) {
+                    return -1;
+                }
+                GV_TurboQuantCode *code = turboquant_encode(idx->quantizer, new_data);
+                if (code == NULL) {
                     return -1;
                 }
                 memcpy(entry->vector->data, new_data, dimension * sizeof(float));
                 if (entry->code) {
                     turboquant_code_destroy(entry->code);
                 }
-                entry->code = turboquant_encode(idx->quantizer, new_data);
-                return entry->code != NULL ? 0 : -1;
+                entry->code = code;
+                size_t target = idx->trained ? ivfturboquant_assign(idx, idx->centroids, new_data) : i;
+                if (target != i) {
+                    *link = entry->next;
+                    idx->list_sizes[i]--;
+                    entry->next = idx->lists[target];
+                    idx->lists[target] = entry;
+                    idx->list_sizes[target]++;
+                }
+                return 0;
             }
-            entry = entry->next;
+            link = &entry->next;
         }
     }
     return -1;
@@ -626,6 +597,15 @@ int ivfturboquant_load(void **index_ptr, FILE *in, size_t dimension, uint32_t ve
     if (dimension != 0 && dimension != (size_t)file_dim) {
         return -1;
     }
+    if (file_dim == 0 || nlist == 0 || trained > 1 || use_cosine > 1 || turbo_use_qjl > 1 ||
+        turbo_bits < 2 || turbo_bits > 16 || turbo_rotation > (uint32_t)GV_TURBOQUANT_ROTATION_QR) {
+        return -1;
+    }
+    size_t centroid_bytes;
+    if (ivf_mul3_size(nlist, file_dim, sizeof(float), &centroid_bytes) != 0) {
+        return -1;
+    }
+    if (!ivf_load_sizes_plausible(in, 0, centroid_bytes, (int)trained)) return -1;
 
     GV_IVFTurboQuantConfig config = {
         .nlist = nlist,
@@ -752,4 +732,97 @@ int ivfturboquant_load(void **index_ptr, FILE *in, size_t dimension, uint32_t ve
 
     *index_ptr = index;
     return 0;
+}
+
+/** Free one entry with its vector and code. */
+static void ivfturboquant_entry_free(GV_IVFTurboQuantEntry *entry) {
+    if (entry->vector) vector_destroy(entry->vector);
+    if (entry->code) turboquant_code_destroy(entry->code);
+    gv_free(entry);
+}
+
+size_t ivfturboquant_nlist(const void *index) {
+    return index ? ((const GV_IVFTurboQuantIndex *)index)->config.nlist : 0;
+}
+
+float *ivfturboquant_snapshot_live(const void *index, size_t *out_count) {
+    if (!index || !out_count) return NULL;
+    const GV_IVFTurboQuantIndex *idx = (const GV_IVFTurboQuantIndex *)index;
+    if (!idx->trained) return NULL;
+    size_t live = ivfturboquant_count(index);
+    size_t bytes;
+    if (live == 0 || ivf_mul3_size(live, idx->dimension, sizeof(float), &bytes) != 0) return NULL;
+    float *buf = (float *)gv_alloc(bytes);
+    if (!buf) return NULL;
+    size_t pos = 0;
+    for (size_t c = 0; c < idx->config.nlist; c++) {
+        for (const GV_IVFTurboQuantEntry *e = idx->lists[c]; e; e = e->next) {
+            if (e->deleted) continue;
+            float *dst = buf + pos * idx->dimension;
+            memcpy(dst, e->vector->data, idx->dimension * sizeof(float));
+            if (idx->config.use_cosine) ivf_normalize(dst, idx->dimension);
+            pos++;
+        }
+    }
+    *out_count = live;
+    return buf;
+}
+
+int ivfturboquant_apply_centroids(void *index, const float *centroids, size_t nlist) {
+    if (!index || !centroids) return -1;
+    GV_IVFTurboQuantIndex *idx = (GV_IVFTurboQuantIndex *)index;
+    if (!idx->trained || nlist != idx->config.nlist) return -1;
+    GV_IVFTurboQuantEntry **nl = (GV_IVFTurboQuantEntry **)gv_calloc(nlist, sizeof(GV_IVFTurboQuantEntry *));
+    size_t *ns = (size_t *)gv_calloc(nlist, sizeof(size_t));
+    if (!nl || !ns) { gv_free(nl); gv_free(ns); return -1; }
+    size_t live = 0;
+    for (size_t c = 0; c < nlist; c++) {
+        GV_IVFTurboQuantEntry *e = idx->lists[c];
+        while (e) {
+            GV_IVFTurboQuantEntry *next = e->next;
+            if (e->deleted) {
+                ivfturboquant_entry_free(e);
+            } else {
+                size_t t = ivfturboquant_assign(idx, centroids, e->vector->data);
+                e->next = nl[t];
+                nl[t] = e;
+                ns[t]++;
+                live++;
+            }
+            e = next;
+        }
+    }
+    gv_free(idx->lists);
+    gv_free(idx->list_sizes);
+    idx->lists = nl;
+    idx->list_sizes = ns;
+    memcpy(idx->centroids, centroids, nlist * idx->dimension * sizeof(float));
+    idx->total_count = live;
+    return 0;
+}
+
+float ivfturboquant_compute_inertia(const void *index) {
+    if (!index) return -1.0f;
+    const GV_IVFTurboQuantIndex *idx = (const GV_IVFTurboQuantIndex *)index;
+    if (!idx->trained) return -1.0f;
+    float *scratch = (float *)gv_alloc(idx->dimension * sizeof(float));
+    if (!scratch) return -1.0f;
+    double sum = 0.0;
+    size_t count = 0;
+    for (size_t c = 0; c < idx->config.nlist; c++) {
+        const float *centroid = idx->centroids + c * idx->dimension;
+        for (const GV_IVFTurboQuantEntry *e = idx->lists[c]; e; e = e->next) {
+            if (e->deleted) continue;
+            const float *v = ivf_coarse_query(e->vector->data, idx->dimension, idx->config.use_cosine, scratch);
+            float d = ivf_vec_distance(v, centroid, idx->dimension, GV_DISTANCE_EUCLIDEAN);
+            sum += (double)d * d;
+            count++;
+        }
+    }
+    gv_free(scratch);
+    return count ? (float)(sum / (double)count) : 0.0f;
+}
+
+size_t ivfturboquant_next_id(const void *index) {
+    return index ? ((const GV_IVFTurboQuantIndex *)index)->next_id : 0;
 }

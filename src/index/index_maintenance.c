@@ -6,13 +6,14 @@
 #include "index/index_maintenance.h"
 #include "core/memory.h"
 
-#include <float.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "core/scope.h"
 #include "core/utils.h"
 #include "storage/posting_list.h"
+#include "search/distance.h"
+#include "index/ivf_base.h"
 
 typedef struct {
     GV_MaintenanceJobType type;
@@ -28,68 +29,16 @@ typedef struct {
     size_t iters;
 } SplitKMeans;
 
+/** @brief Train k split centroids with the shared IVF k-means and assign each row to its nearest. */
 static int split_kmeans_run(SplitKMeans *km, const float *data, size_t count)
 {
     if (!km || !data || count < km->k || km->k == 0) return -1;
-
-    for (size_t c = 0; c < km->k; ++c) {
-        size_t pick = (count * c) / km->k;
-        if (pick >= count) pick = count - 1;
-        memcpy(km->centroids + c * km->dim, data + pick * km->dim,
-               km->dim * sizeof(float));
+    if (ivf_train_centroids(data, count, km->dim, km->k, km->iters, km->centroids) != 0) return -1;
+    for (size_t i = 0; i < count; ++i) {
+        size_t c = 0;
+        if (ivf_select_probes(data + i * km->dim, km->centroids, km->k, km->dim, 1, &c) != 1) return -1;
+        km->assign[i] = (int)c;
     }
-
-    float *new_centroids = (float *)gv_calloc(km->k * km->dim, sizeof(float));
-    size_t *counts = (size_t *)gv_calloc(km->k, sizeof(size_t));
-    if (!new_centroids || !counts) {
-        gv_free(new_centroids);
-        gv_free(counts);
-        return -1;
-    }
-
-    for (size_t iter = 0; iter < km->iters; ++iter) {
-        for (size_t i = 0; i < count; ++i) {
-            const float *vec = data + i * km->dim;
-            float best = FLT_MAX;
-            int best_c = 0;
-            for (size_t c = 0; c < km->k; ++c) {
-                float dist = 0.f;
-                const float *cent = km->centroids + c * km->dim;
-                for (size_t d = 0; d < km->dim; ++d) {
-                    float diff = vec[d] - cent[d];
-                    dist += diff * diff;
-                }
-                if (dist < best) {
-                    best = dist;
-                    best_c = (int)c;
-                }
-            }
-            km->assign[i] = best_c;
-        }
-
-        memset(new_centroids, 0, km->k * km->dim * sizeof(float));
-        memset(counts, 0, km->k * sizeof(size_t));
-        for (size_t i = 0; i < count; ++i) {
-            int c = km->assign[i];
-            if (c < 0) continue;
-            const float *vec = data + i * km->dim;
-            for (size_t d = 0; d < km->dim; ++d) {
-                new_centroids[(size_t)c * km->dim + d] += vec[d];
-            }
-            counts[(size_t)c]++;
-        }
-        for (size_t c = 0; c < km->k; ++c) {
-            if (counts[c] > 0) {
-                for (size_t d = 0; d < km->dim; ++d) {
-                    new_centroids[c * km->dim + d] /= (float)counts[c];
-                }
-            }
-        }
-        memcpy(km->centroids, new_centroids, km->k * km->dim * sizeof(float));
-    }
-
-    gv_free(new_centroids);
-    gv_free(counts);
     return 0;
 }
 

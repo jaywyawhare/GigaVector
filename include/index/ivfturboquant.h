@@ -58,6 +58,21 @@ int ivfturboquant_save(const void *index, FILE *out, uint32_t version);
 
 int ivfturboquant_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version);
 
+/** @brief Number of coarse lists (0 if index is NULL). */
+size_t ivfturboquant_nlist(const void *index);
+
+/** @brief Copy all live vectors into a gv_alloc'd count x dim buffer; NULL if none or untrained. */
+float *ivfturboquant_snapshot_live(const void *index, size_t *out_count);
+
+/** @brief Replace the coarse centroids and reassign every live entry. Returns 0 or -1. */
+int ivfturboquant_apply_centroids(void *index, const float *centroids, size_t nlist);
+
+/** @brief Mean squared L2 of live vectors to their list centroid (-1 if NULL/untrained). */
+float ivfturboquant_compute_inertia(const void *index);
+
+/** @brief Id the next insert will receive. */
+size_t ivfturboquant_next_id(const void *index);
+
 #ifdef __cplusplus
 }
 #endif

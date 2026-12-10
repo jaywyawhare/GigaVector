@@ -742,8 +742,11 @@ static int test_ivfdisk_lazy_merge_on_search(void)
     memset(results, 0, sizeof(results));
     ASSERT(ivfdisk_search(idx, query, 2, results, GV_DISTANCE_EUCLIDEAN) > 0, "search");
 
+    ASSERT(posting_catalog_segment_count_for_head(cat, 0) == segs_before,
+           "search leaves the segment layout untouched");
+    ASSERT(ivfdisk_maintenance_maybe_merge_head(idx, 0, NULL) >= 0, "maintenance merge");
     size_t segs_after = posting_catalog_segment_count_for_head(cat, 0);
-    ASSERT(segs_after < segs_before, "lazy merge reduced segments on search");
+    ASSERT(segs_after < segs_before, "maintenance merge reduced segments");
 
     ivfdisk_destroy(idx);
     return 0;

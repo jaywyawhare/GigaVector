@@ -807,7 +807,7 @@ int hnsw_inline_search(const GV_HNSWInlineIndex *idx, const float *query,
     size_t out_count = (rerank_count < k) ? rerank_count : k;
     for (size_t i = 0; i < out_count; ++i) {
         labels[i] = idx->nodes[cands[i].node_idx].label;
-        distances[i] = cands[i].distance;
+        distances[i] = sqrtf(cands[i].distance > 0.0f ? cands[i].distance : 0.0f);
     }
 
     gv_free(cands);
@@ -1077,6 +1077,11 @@ GV_HNSWInlineIndex *hnsw_inline_load(const char *path) {
     if (read_u64(f, &max_level_cur) != 0) goto fail;
 
     if (qbits != 4 && qbits != 8) goto fail;
+    if (dimension == 0 || dimension > SIZE_MAX / sizeof(float) || M == 0 || M > 4096 ||
+        ef_construction > ((uint64_t)1 << 24) || max_level_cur > HNSW_OPT_MAX_LEVEL ||
+        count > max_elements || count > SIZE_MAX / sizeof(InlineNode) ||
+        (count > 0 && dimension * sizeof(float) > SIZE_MAX / count))
+        goto fail;
 
     GV_HNSWInlineConfig cfg = {
         .quant_bits = (int)qbits,
@@ -1123,6 +1128,7 @@ GV_HNSWInlineIndex *hnsw_inline_load(const char *path) {
         if (read_u64(f, &level64) != 0) { hnsw_inline_destroy(idx); goto fail; }
         if (read_u64(f, &label64) != 0) { hnsw_inline_destroy(idx); goto fail; }
 
+        if (level64 > HNSW_OPT_MAX_LEVEL) { hnsw_inline_destroy(idx); goto fail; }
         size_t level = (size_t)level64;
         if (node_init(&idx->nodes[i], level, (size_t)label64, i,
                       idx->M, idx->M0, idx->qparams.bytes_per_vec) != 0) {
@@ -1150,7 +1156,7 @@ GV_HNSWInlineIndex *hnsw_inline_load(const char *path) {
             size_t actual = (cnt < cap) ? cnt : cap;
             for (size_t j = 0; j < cnt; ++j) {
                 uint64_t nbr_idx = 0;
-                if (read_u64(f, &nbr_idx) != 0) { hnsw_inline_destroy(idx); goto fail; }
+                if (read_u64(f, &nbr_idx) != 0 || nbr_idx >= count) { hnsw_inline_destroy(idx); goto fail; }
                 if (j < actual) {
                     nbrs[j] = (size_t)nbr_idx;
                 }

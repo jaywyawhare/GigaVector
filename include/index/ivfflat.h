@@ -155,6 +155,18 @@ float ivfflat_compute_inertia(const void *index);
  */
 int ivfflat_retrain(void *index, size_t iters);
 
+/** @brief Copy all live vectors into a gv_alloc'd count x dim buffer; NULL if none or untrained. */
+float *ivfflat_snapshot_live(const void *index, size_t *out_count);
+
+/** @brief Number of coarse lists (0 if index is NULL). */
+size_t ivfflat_nlist(const void *index);
+
+/** @brief Replace the coarse centroids and reassign every live vector. Returns 0 or -1. */
+int ivfflat_apply_centroids(void *index, const float *centroids, size_t nlist);
+
+/** @brief Id the next insert will receive. */
+size_t ivfflat_next_id(const void *index);
+
 #ifdef __cplusplus
 }
 #endif

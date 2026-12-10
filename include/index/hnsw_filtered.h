@@ -10,18 +10,16 @@
 extern "C" {
 #endif
 
+#define GV_HNSW_FILTER_INDEX_METRIC ((GV_DistanceType)-1)
+
 typedef struct {
     size_t k;
-    GV_DistanceType distance_type;
+    GV_DistanceType distance_type; /**< GV_HNSW_FILTER_INDEX_METRIC ranks by the index metric */
     size_t ef_search;
     size_t max_candidates;
 } GV_HNSWFilteredConfig;
 
-/*
- * Pre-filtered HNSW search: the graph walk ONLY visits nodes whose IDs
- * are in the allowed_set bitmap. This is dramatically better than
- * post-filtering because it doesn't waste search budget on non-matching nodes.
- */
+/** @brief k-NN restricted to rows in @p allowed_set (NULL = all); returns the count or -1. */
 int gv_hnsw_search_filtered(void *index, const float *query, size_t dimension,
                             size_t k, const GV_IdBitmap *allowed_set,
                             GV_SearchResult *results,

@@ -137,6 +137,12 @@ int flat_save(const void *index, FILE *out, uint32_t version);
  */
 int flat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version);
 
+/** @brief SoA storage holding this index's rows. */
+GV_SoAStorage *flat_get_storage(const void *index);
+
+/** @brief Copy the index configuration into @p out; 0 on success. */
+int flat_get_config(const void *index, GV_FlatConfig *out);
+
 #ifdef __cplusplus
 }
 #endif

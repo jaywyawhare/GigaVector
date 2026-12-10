@@ -38,7 +38,7 @@ static int sweep_one(const char *name, GV_IndexType type) {
         srand(7);
         for (size_t k = 0; k < n; ++k) {
             for (size_t d = 0; d < dim; ++d) v[d] = (float)rand() / (float)RAND_MAX - 0.5f;
-            (void)db_add_vector(db, v, dim);
+            if (db_add_vector(db, v, dim) != 0) { db_close(db); return -1; }
         }
 
         GV_SearchResult res[10];

@@ -6,6 +6,7 @@
 #include "schema/vector.h"
 #include "schema/metadata.h"
 #include "storage/soa_storage.h"
+#include "search/distance.h"
 
 #include <math.h>
 #include <string.h>
@@ -252,11 +253,13 @@ int rabitq_insert(void *index, GV_Vector *vector) {
 int rabitq_search(void *index, const GV_Vector *query, size_t k,
                   GV_SearchResult *results, GV_DistanceType distance_type,
                   const char *filter_key, const char *filter_value) {
-    if (!index || !query || !results || k == 0) return -1;
+    if (!index || !query || !results) return -1;
     GV_RaBitQIndex *idx = (GV_RaBitQIndex *)index;
-    if (query->dimension != idx->dim) return -1;
+    if (query->dimension != idx->dim || (unsigned)distance_type > GV_DISTANCE_JACCARD) return -1;
+    if (k == 0) return 0;
 
     size_t n = idx->storage->count;
+    if (n > idx->count) n = idx->count;
     if (n == 0) return 0;
 
     /* Prepare binarised query. */
@@ -276,8 +279,8 @@ int rabitq_search(void *index, const GV_Vector *query, size_t k,
     gv_free(qnorm);
 
     /* First pass: binary scan -> top (rerank_factor * k) candidates. */
-    size_t rerank_k = idx->config.rerank_factor * k;
-    if (rerank_k < k) rerank_k = k;
+    size_t rerank_k = 0;
+    if (__builtin_mul_overflow(idx->config.rerank_factor, k, &rerank_k) || rerank_k < k) rerank_k = n;
     if (rerank_k > n) rerank_k = n;
 
     /* We want highest popcount_xnor -> store negated score in max-heap so we
@@ -317,9 +320,6 @@ int rabitq_search(void *index, const GV_Vector *query, size_t k,
     if (!rerank_heap) { gv_free(heap); return -1; }
     size_t rerank_sz = 0;
 
-    /* Import from distance.h */
-    extern float distance(const GV_Vector *a, const GV_Vector *b,
-                          GV_DistanceType dt);
     GV_Vector tmp_vec;
     tmp_vec.dimension = idx->dim;
     tmp_vec.metadata  = NULL;
@@ -361,12 +361,12 @@ int rabitq_range_search(void *index, const GV_Vector *query, float radius,
                         GV_SearchResult *results, size_t max_results,
                         GV_DistanceType distance_type,
                         const char *filter_key, const char *filter_value) {
-    if (!index || !query || !results || max_results == 0 || radius < 0.0f) return -1;
+    if (!index || !query || !results || isnan(radius) ||
+        (radius < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT)) return -1;
     GV_RaBitQIndex *idx = (GV_RaBitQIndex *)index;
-    if (query->dimension != idx->dim) return -1;
+    if (query->dimension != idx->dim || (unsigned)distance_type > GV_DISTANCE_JACCARD) return -1;
+    if (max_results == 0) return 0;
 
-    extern float distance(const GV_Vector *a, const GV_Vector *b,
-                          GV_DistanceType dt);
     GV_Vector query_view;
     query_view.dimension = idx->dim;
     query_view.data      = (float *)query->data;
@@ -484,10 +484,7 @@ int rabitq_save(const void *index, FILE *out, uint32_t version) {
         if (write_bytes(out, idx->deleted_arr, idx->cap) != 0) return -1;
     }
 
-    /* Save soa_storage (owns-storage case only - shared storage saved by DB). */
-    if (idx->owns_storage && idx->storage) {
-        if (soa_storage_save(idx->storage, out, version) != 0) return -1;
-    }
+    if (!idx->storage || soa_storage_save(idx->storage, out, version) != 0) return -1;
     return 0;
 }
 
@@ -507,7 +504,8 @@ int rabitq_load(void **index_ptr, FILE *in, size_t dimension,
     if (read_u64(in, &cap)  != 0) return -1;
     if (read_u64(in, &cw)   != 0) return -1;
 
-    if (dimension != 0 && (size_t)dim != dimension) return -1;
+    if (dim == 0 || dim > SIZE_MAX / sizeof(float) || (dimension != 0 && (size_t)dim != dimension)) return -1;
+    if (cnt > cap || rf > 1024) return -1;
 
     GV_RaBitQConfig cfg = { .seed = seed, .rerank_factor = (size_t)rf };
     GV_RaBitQIndex *idx = (GV_RaBitQIndex *)rabitq_create((size_t)dim, &cfg, NULL);
@@ -555,4 +553,47 @@ int rabitq_load(void **index_ptr, FILE *in, size_t dimension,
 
     *index_ptr = idx;
     return 0;
+}
+
+GV_SoAStorage *rabitq_get_storage(const void *index) {
+    return index ? ((const GV_RaBitQIndex *)index)->storage : NULL;
+}
+
+int rabitq_get_config(const void *index, GV_RaBitQConfig *out) {
+    if (index == NULL || out == NULL) return -1;
+    *out = ((const GV_RaBitQIndex *)index)->config;
+    return 0;
+}
+
+int rabitq_index_storage_rows(void *index) {
+    if (index == NULL) return -1;
+    GV_RaBitQIndex *idx = (GV_RaBitQIndex *)index;
+    size_t n = idx->storage->count;
+    if (n == 0) return 0;
+    if (n > idx->cap) {
+        if (n > SIZE_MAX / (idx->code_words * sizeof(uint64_t))) return -1;
+        uint64_t *nc = (uint64_t *)gv_realloc(idx->codes, n * idx->code_words * sizeof(uint64_t));
+        if (!nc) return -1;
+        idx->codes = nc;
+        uint8_t *nd = (uint8_t *)gv_realloc(idx->deleted_arr, n);
+        if (!nd) return -1;
+        idx->deleted_arr = nd;
+        idx->cap = n;
+    }
+    float *tmp = (float *)gv_alloc(idx->padded_dim * sizeof(float));
+    float *norm_buf = (float *)gv_alloc(idx->dim * sizeof(float));
+    int rc = (tmp && norm_buf) ? 0 : -1;
+    for (size_t i = 0; rc == 0 && i < n; i++) {
+        const float *v = soa_storage_get_data(idx->storage, i);
+        if (v == NULL) { rc = -1; break; }
+        memcpy(norm_buf, v, idx->dim * sizeof(float));
+        l2_normalize(norm_buf, idx->dim);
+        rht(norm_buf, tmp, idx->dim, idx->padded_dim, idx->signs);
+        binarize(tmp, idx->codes + i * idx->code_words, idx->padded_dim);
+        idx->deleted_arr[i] = soa_storage_is_deleted(idx->storage, i) == 1 ? 1 : 0;
+    }
+    gv_free(norm_buf);
+    gv_free(tmp);
+    if (rc == 0) idx->count = n;
+    return rc;
 }

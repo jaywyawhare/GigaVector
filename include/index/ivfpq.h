@@ -133,7 +133,7 @@ int gv_ivfpq_is_trained(const void *index);
  * @brief Delete a vector from the IVF-PQ index by its entry index.
  *
  * @param index IVF-PQ index instance; must be non-NULL.
- * @param entry_index Index of the entry to delete (0-based insertion order across all lists).
+ * @param entry_index Vector id assigned at insert (0-based insertion order).
  * @return 0 on success, -1 on invalid arguments or entry not found.
  */
 int gv_ivfpq_delete(void *index, size_t entry_index);
@@ -142,7 +142,7 @@ int gv_ivfpq_delete(void *index, size_t entry_index);
  * @brief Update a vector in the IVF-PQ index by its entry index.
  *
  * @param index IVF-PQ index instance; must be non-NULL.
- * @param entry_index Index of the entry to update (0-based insertion order across all lists).
+ * @param entry_index Vector id assigned at insert (0-based insertion order).
  * @param new_data New vector data array.
  * @param dimension Vector dimension; must match index dimension.
  * @return 0 on success, -1 on invalid arguments or entry not found.

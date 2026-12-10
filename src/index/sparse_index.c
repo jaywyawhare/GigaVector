@@ -1,6 +1,7 @@
 #include <float.h>
 #include "core/memory.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,7 @@
 #include "index/sparse_index.h"
 #include "schema/metadata.h"
 #include "core/utils.h"
+#include "core/heap.h"
 
 typedef struct GV_SparsePosting {
     size_t vector_id;
@@ -30,6 +32,61 @@ struct GV_SparseIndex {
     size_t live_count;           /* Number of non-deleted vectors (effective N) */
     double total_doc_len;        /* Sum of doc_len over live vectors */
 };
+
+typedef struct {
+    float dist;
+    size_t id;
+} GV_SparseHit;
+
+GV_HEAP_DEFINE(sparse_heap, GV_SparseHit)
+
+static _Thread_local float    *sp_ts_scores = NULL;
+static _Thread_local uint32_t *sp_ts_mark = NULL;
+static _Thread_local size_t   *sp_ts_touched = NULL;
+static _Thread_local size_t    sp_ts_cap = 0;
+static _Thread_local uint32_t  sp_ts_epoch = 0;
+
+/** Release this thread's search scratch when the thread exits. */
+static void sp_ts_cleanup(void *unused) {
+    (void)unused;
+    gv_free(sp_ts_scores);  sp_ts_scores = NULL;
+    gv_free(sp_ts_mark);    sp_ts_mark = NULL;
+    gv_free(sp_ts_touched); sp_ts_touched = NULL;
+    sp_ts_cap = 0;
+}
+GV_TLS_KEY_DEFINE(sp_ts_key, sp_ts_once, sp_ts_key_make, sp_ts_cleanup)
+static _Thread_local int sp_ts_registered = 0;
+
+/** Grow this thread's score/mark/touched scratch to n ids and start a fresh epoch. */
+static int sparse_scratch_prepare(size_t n) {
+    if (!sp_ts_registered) {
+        GV_TLS_KEY_ENSURE(sp_ts_once, sp_ts_key_make);
+        pthread_setspecific(sp_ts_key, (void *)1);
+        sp_ts_registered = 1;
+    }
+    if (n > sp_ts_cap) {
+        float *ns = (float *)gv_realloc(sp_ts_scores, n * sizeof(float));
+        if (ns) sp_ts_scores = ns;
+        uint32_t *nm = (uint32_t *)gv_realloc(sp_ts_mark, n * sizeof(uint32_t));
+        if (nm) sp_ts_mark = nm;
+        size_t *nt = (size_t *)gv_realloc(sp_ts_touched, n * sizeof(size_t));
+        if (nt) sp_ts_touched = nt;
+        if (!ns || !nm || !nt) return -1;
+        memset(sp_ts_mark + sp_ts_cap, 0, (n - sp_ts_cap) * sizeof(uint32_t));
+        sp_ts_cap = n;
+    }
+    if (++sp_ts_epoch == 0) {
+        memset(sp_ts_mark, 0, sp_ts_cap * sizeof(uint32_t));
+        sp_ts_epoch = 1;
+    }
+    return 0;
+}
+
+/** Compare hits by ascending distance. */
+static int sparse_hit_cmp(const void *a, const void *b) {
+    float da = ((const GV_SparseHit *)a)->dist, db = ((const GV_SparseHit *)b)->dist;
+    return (da > db) - (da < db);
+}
 
 static int sparse_read_metadata(FILE *in, GV_SparseVector *sv) {
     if (sv == NULL) {
@@ -261,7 +318,7 @@ int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
 
 int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *query,
                            size_t k, GV_SearchResult *results, GV_DistanceType distance_type) {
-    if (!index || !query || !results || k == 0) {
+    if (!index || !query || !results) {
         return -1;
     }
     if (query->dimension != index->dimension) {
@@ -273,7 +330,7 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
     if (distance_type != GV_DISTANCE_DOT_PRODUCT && distance_type != GV_DISTANCE_COSINE) {
         return -1;
     }
-    if (index->count == 0) {
+    if (index->count == 0 || k == 0) {
         return 0;
     }
 
@@ -281,13 +338,14 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
         k = index->count;
     }
 
-    float *scores = (float *)gv_calloc(index->count, sizeof(float));
-    int *touched = (int *)gv_calloc(index->count, sizeof(int));
-    if (!scores || !touched) {
-        gv_free(scores);
-        gv_free(touched);
+    if (sparse_scratch_prepare(index->count) != 0) {
         return -1;
     }
+    float *scores = sp_ts_scores;
+    uint32_t *mark = sp_ts_mark;
+    size_t *touched = sp_ts_touched;
+    uint32_t epoch = sp_ts_epoch;
+    size_t ntouched = 0;
 
     for (size_t i = 0; i < query->nnz; ++i) {
         uint32_t dim = query->entries[i].index;
@@ -295,99 +353,84 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
         if (dim >= index->dimension) continue;
         GV_SparsePosting *p = index->postings[dim];
 
+        double idf = 0.0, avgdl = 1.0;
+        const double k1 = 1.5;
+        const double b = 0.75;
         if (index->use_bm25) {
-            /* BM25-style scoring: treat value as term frequency */
             double df = index->df[dim];
-            /* Use the effective (live) document count as N so soft-deleted
-             * documents don't skew the IDF term. */
             double N = (double)index->live_count;
             if (df <= 0.0 || N <= 0.0) {
                 continue;
             }
-            /* BM25+ style idf (always positive) */
-            double idf = log((N - df + 0.5) / (df + 0.5) + 1.0);
-            const double k1 = 1.5;
-            const double b = 0.75;
-            double avgdl = index->avg_doc_len > 0.0 ? index->avg_doc_len : 1.0;
+            idf = log((N - df + 0.5) / (df + 0.5) + 1.0);
+            avgdl = index->avg_doc_len > 0.0 ? index->avg_doc_len : 1.0;
+        }
 
-            while (p) {
-                size_t vid = p->vector_id;
-                if (index->deleted[vid] != 0) {
-                    p = p->next;
-                    continue;
-                }
+        for (; p; p = p->next) {
+            size_t vid = p->vector_id;
+            if (index->deleted[vid] != 0) continue;
+            float contrib;
+            if (index->use_bm25) {
                 double tf = (double)p->value;
                 double dl = index->doc_len[vid] > 0.0 ? index->doc_len[vid] : avgdl;
                 double denom = tf + k1 * (1.0 - b + b * dl / avgdl);
-                if (denom > 0.0) {
-                    double w = idf * (tf * (k1 + 1.0) / denom);
-                    scores[vid] += (float)(qv * w);
-                    touched[vid] = 1;
-                }
-                p = p->next;
+                if (denom <= 0.0) continue;
+                contrib = (float)(qv * (idf * (tf * (k1 + 1.0) / denom)));
+            } else {
+                contrib = qv * p->value;
             }
-        } else {
-            /* plain dot-product scoring */
-            while (p) {
-                size_t vid = p->vector_id;
-                if (index->deleted[vid] == 0) {
-                    scores[vid] += qv * p->value;
-                    touched[vid] = 1;
-                }
-                p = p->next;
+            if (mark[vid] != epoch) {
+                mark[vid] = epoch;
+                scores[vid] = 0.0f;
+                touched[ntouched++] = vid;
             }
+            scores[vid] += contrib;
         }
     }
 
-    for (size_t i = 0; i < k; ++i) {
+    GV_SparseHit *heap = (GV_SparseHit *)gv_alloc(k * sizeof(GV_SparseHit));
+    if (!heap) {
+        return -1;
+    }
+    int as_cosine = !index->use_bm25 && distance_type == GV_DISTANCE_COSINE;
+    double qnorm = 0.0;
+    if (as_cosine) {
+        for (size_t i = 0; i < query->nnz; ++i) {
+            qnorm += (double)query->entries[i].value * (double)query->entries[i].value;
+        }
+        qnorm = sqrt(qnorm);
+    }
+    size_t filled = 0;
+    for (size_t t = 0; t < ntouched; ++t) {
+        size_t vid = touched[t];
+        float dist = -scores[vid];
+        if (as_cosine) {
+            const GV_SparseVector *sv = index->vectors[vid];
+            double vnorm = 0.0;
+            for (size_t i = 0; sv && i < sv->nnz; ++i) {
+                vnorm += (double)sv->entries[i].value * (double)sv->entries[i].value;
+            }
+            double denom = qnorm * sqrt(vnorm);
+            dist = denom > 0.0 ? (float)(1.0 - (double)scores[vid] / denom) : 1.0f;
+        }
+        sparse_heap_push(heap, &filled, k, (GV_SparseHit){ .dist = dist, .id = vid });
+    }
+    qsort(heap, filled, sizeof(GV_SparseHit), sparse_hit_cmp);
+
+    for (size_t i = 0; i < filled; ++i) {
+        results[i].sparse_vector = index->vectors[heap[i].id];
+        results[i].vector = NULL;
+        results[i].is_sparse = 1;
+        results[i].distance = heap[i].dist;
+        results[i].id = heap[i].id;
+    }
+    for (size_t i = filled; i < k; ++i) {
         results[i].vector = NULL;
         results[i].sparse_vector = NULL;
         results[i].is_sparse = 1;
-        results[i].distance = -FLT_MAX;
+        results[i].distance = FLT_MAX;
     }
-
-    size_t filled = 0;
-    for (size_t vid = 0; vid < index->count; ++vid) {
-        if (!touched[vid] || index->deleted[vid] != 0) continue;
-        float score = scores[vid];
-        float dist = -score; /* dot/cosine (validated above): higher score -> smaller distance */
-
-        if (filled < k) {
-            results[filled].sparse_vector = index->vectors[vid];
-            results[filled].vector = NULL;
-            results[filled].is_sparse = 1;
-            results[filled].distance = dist;
-            results[filled].id = vid;
-            filled++;
-            for (size_t j = filled; j > 0 && j > 1; --j) {
-                if (results[j - 1].distance < results[j - 2].distance) {
-                    GV_SearchResult tmp = results[j - 1];
-                    results[j - 1] = results[j - 2];
-                    results[j - 2] = tmp;
-                } else {
-                    break;
-                }
-            }
-        } else if (dist < results[k - 1].distance) {
-            results[k - 1].sparse_vector = index->vectors[vid];
-            results[k - 1].vector = NULL;
-            results[k - 1].is_sparse = 1;
-            results[k - 1].distance = dist;
-            results[k - 1].id = vid;
-            for (size_t j = k; j > 0 && j > 1; --j) {
-                if (results[j - 1].distance < results[j - 2].distance) {
-                    GV_SearchResult tmp = results[j - 1];
-                    results[j - 1] = results[j - 2];
-                    results[j - 2] = tmp;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    gv_free(scores);
-    gv_free(touched);
+    gv_free(heap);
     return (int)filled;
 }
 
@@ -448,6 +491,10 @@ int sparse_index_load(GV_SparseIndex **index_out, FILE *in,
             return -1;
         }
 
+        if (nnz > dimension) {
+            sparse_index_destroy(idx);
+            return -1;
+        }
         uint32_t *indices = NULL;
         float *values = NULL;
         if (nnz > 0) {
@@ -505,8 +552,12 @@ int sparse_index_load(GV_SparseIndex **index_out, FILE *in,
             return -1;
         }
         /* sparse_index_add appended at slot (idx->count - 1). */
+        if (was_deleted > 1) {
+            sparse_index_destroy(idx);
+            return -1;
+        }
         if (was_deleted) {
-            idx->deleted[idx->count - 1] = 1;
+            sparse_index_delete(idx, idx->count - 1);
         }
     }
 

@@ -49,6 +49,17 @@ int pq_range_search(void *index, const GV_Vector *query, float radius,
                        GV_SearchResult *results, size_t max_results,
                        GV_DistanceType distance_type,
                        const char *filter_key, const char *filter_value);
+
+/** @brief Exact k-NN over the stored original vectors (no ADC approximation). */
+int pq_search_exact(void *index, const GV_Vector *query, size_t k,
+                    GV_SearchResult *results, GV_DistanceType distance_type,
+                    const char *filter_key, const char *filter_value);
+
+/** @brief Exact range search over stored originals (no ADC pruning). */
+int pq_range_search_exact(void *index, const GV_Vector *query, float radius,
+                          GV_SearchResult *results, size_t max_results,
+                          GV_DistanceType distance_type,
+                          const char *filter_key, const char *filter_value);
 /**
  * @brief Query a boolean condition.
  *
@@ -116,6 +127,9 @@ int pq_save(const void *index, FILE *out, uint32_t version);
  * @return 0 on success, -1 on error.
  */
 int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version);
+
+/** @brief Id the next insert will receive. */
+size_t pq_next_id(const void *index);
 
 #ifdef __cplusplus
 }

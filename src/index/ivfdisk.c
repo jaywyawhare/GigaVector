@@ -4,6 +4,7 @@
  */
 
 #include "index/ivfdisk.h"
+#include "core/scope.h"
 #include "core/memory.h"
 #include "core/compat.h"   /* gv_rename_replace (atomic publish on Windows) */
 
@@ -22,6 +23,7 @@
 #include "core/utils.h"
 #include "index/hnsw.h"
 #include "index/index_maintenance.h"
+#include "index/ivf_base.h"
 #include "schema/vector.h"
 #include "search/distance.h"
 #include "storage/disk_layout.h"
@@ -94,93 +96,6 @@ static float ivfdisk_dist_raw(const float *query, const float *vec, size_t dim,
     return distance(&qv, &vv, metric);
 }
 
-static int ivfdisk_kmeans(const float *data, size_t count, size_t dim,
-                          size_t k, size_t iters, float *out_centroids)
-{
-    if (count < k || !data || !out_centroids) return -1;
-    memcpy(out_centroids, data, k * dim * sizeof(float));
-
-    int *assign = (int *)gv_alloc(count * sizeof(int));
-    float *new_centroids = (float *)gv_calloc(k * dim, sizeof(float));
-    size_t *counts = (size_t *)gv_calloc(k, sizeof(size_t));
-    if (!assign || !new_centroids || !counts) {
-        gv_free(assign);
-        gv_free(new_centroids);
-        gv_free(counts);
-        return -1;
-    }
-
-    for (size_t iter = 0; iter < iters; ++iter) {
-        for (size_t i = 0; i < count; ++i) {
-            const float *vec = data + i * dim;
-            float best = FLT_MAX;
-            int best_c = 0;
-            for (size_t c = 0; c < k; ++c) {
-                float dist = 0.f;
-                const float *cent = out_centroids + c * dim;
-                for (size_t d = 0; d < dim; ++d) {
-                    float diff = vec[d] - cent[d];
-                    dist += diff * diff;
-                }
-                if (dist < best) {
-                    best = dist;
-                    best_c = (int)c;
-                }
-            }
-            assign[i] = best_c;
-        }
-
-        memset(new_centroids, 0, k * dim * sizeof(float));
-        memset(counts, 0, k * sizeof(size_t));
-        for (size_t i = 0; i < count; ++i) {
-            int c = assign[i];
-            if (c < 0) continue;
-            const float *vec = data + i * dim;
-            for (size_t d = 0; d < dim; ++d) {
-                new_centroids[(size_t)c * dim + d] += vec[d];
-            }
-            counts[(size_t)c]++;
-        }
-        for (size_t c = 0; c < k; ++c) {
-            if (counts[c] > 0) {
-                for (size_t d = 0; d < dim; ++d) {
-                    new_centroids[c * dim + d] /= (float)counts[c];
-                }
-            }
-        }
-        memcpy(out_centroids, new_centroids, k * dim * sizeof(float));
-    }
-
-    gv_free(assign);
-    gv_free(new_centroids);
-    gv_free(counts);
-    return 0;
-}
-
-static int ivfdisk_head_dist_cmp(const void *a, const void *b)
-{
-    const IVFDiskHeadDist *ha = (const IVFDiskHeadDist *)a;
-    const IVFDiskHeadDist *hb = (const IVFDiskHeadDist *)b;
-    if (ha->dist < hb->dist) return -1;
-    if (ha->dist > hb->dist) return 1;
-    return 0;
-}
-
-static void ivfdisk_rank_centroids(const GV_IVFDiskIndex *idx, const float *vec,
-                                   IVFDiskHeadDist *ranked)
-{
-    for (size_t c = 0; c < idx->config.nlist; ++c) {
-        ranked[c].head_id = c;
-        ranked[c].dist = 0.f;
-        const float *cent = idx->centroids + c * idx->dimension;
-        for (size_t d = 0; d < idx->dimension; ++d) {
-            float diff = vec[d] - cent[d];
-            ranked[c].dist += diff * diff;
-        }
-    }
-    qsort(ranked, idx->config.nlist, sizeof(IVFDiskHeadDist), ivfdisk_head_dist_cmp);
-}
-
 static int ivfdisk_head_over_cap(const GV_IVFDiskIndex *idx, uint64_t head_id)
 {
     if (!idx || !idx->catalog || idx->config.max_list_bytes == 0) return 0;
@@ -192,45 +107,40 @@ static size_t ivfdisk_pick_insert_heads(GV_IVFDiskIndex *idx, const float *vec,
 {
     if (!idx || !vec || !heads || max_heads == 0) return 0;
 
-    IVFDiskHeadDist *ranked =
-        (IVFDiskHeadDist *)gv_alloc(idx->config.nlist * sizeof(IVFDiskHeadDist));
+    size_t nlist = idx->config.nlist;
+    size_t *ranked = (size_t *)gv_alloc(nlist * sizeof(size_t));
     if (!ranked) return 0;
-
-    ivfdisk_rank_centroids(idx, vec, ranked);
+    if (ivf_select_probes(vec, idx->centroids, nlist, idx->dimension, nlist, ranked) != nlist) {
+        gv_free(ranked);
+        return 0;
+    }
 
     size_t count = 0;
-    for (size_t i = 0; i < idx->config.nlist && count < max_heads; ++i) {
-        uint64_t hid = ranked[i].head_id;
-        if (ivfdisk_head_over_cap(idx, hid)) continue;
-        heads[count++] = hid;
-        if (count >= 1) break;
+    for (size_t i = 0; i < nlist; ++i) {
+        if (ivfdisk_head_over_cap(idx, ranked[i])) continue;
+        heads[count++] = ranked[i];
+        break;
     }
     if (count == 0) {
-        heads[0] = ranked[0].head_id;
+        heads[0] = ranked[0];
         count = 1;
     }
 
-    if (count < max_heads && idx->config.nlist >= 2 && idx->config.border_ratio > 0.f) {
-        float d1 = 0.f;
-        for (size_t j = 0; j < idx->config.nlist; ++j) {
-            if (ranked[j].head_id == heads[0]) {
-                d1 = ranked[j].dist;
-                break;
-            }
-        }
-        for (size_t i = 1; i < idx->config.nlist; ++i) {
-            if (ranked[i].head_id == heads[0]) continue;
-            if (ivfdisk_head_over_cap(idx, ranked[i].head_id)) continue;
-            if (d1 <= 0.f || ranked[i].dist <= d1 * idx->config.border_ratio) {
-                heads[count++] = ranked[i].head_id;
+    if (count < max_heads && nlist >= 2 && idx->config.border_ratio > 0.f) {
+        float d1 = ivfdisk_centroid_dist_sq(idx, vec, heads[0]);
+        for (size_t i = 1; i < nlist; ++i) {
+            if (ranked[i] == heads[0]) continue;
+            if (ivfdisk_head_over_cap(idx, ranked[i])) continue;
+            if (d1 <= 0.f || ivfdisk_centroid_dist_sq(idx, vec, ranked[i]) <= d1 * idx->config.border_ratio) {
+                heads[count++] = ranked[i];
                 break;
             }
         }
     }
 
     if (count < max_heads && ivfdisk_head_over_cap(idx, heads[0])) {
-        for (size_t i = 0; i < idx->config.nlist && count < max_heads; ++i) {
-            uint64_t alt = ranked[i].head_id;
+        for (size_t i = 0; i < nlist && count < max_heads; ++i) {
+            uint64_t alt = ranked[i];
             if (alt == heads[0]) continue;
             if (!ivfdisk_head_over_cap(idx, alt)) {
                 heads[count++] = alt;
@@ -245,12 +155,8 @@ static size_t ivfdisk_pick_insert_heads(GV_IVFDiskIndex *idx, const float *vec,
 
 static size_t ivfdisk_nearest_centroid(const GV_IVFDiskIndex *idx, const float *vec)
 {
-    IVFDiskHeadDist *ranked =
-        (IVFDiskHeadDist *)gv_alloc(idx->config.nlist * sizeof(IVFDiskHeadDist));
-    if (!ranked) return 0;
-    ivfdisk_rank_centroids(idx, vec, ranked);
-    size_t best = ranked[0].head_id;
-    gv_free(ranked);
+    size_t best = 0;
+    if (ivf_select_probes(vec, idx->centroids, idx->config.nlist, idx->dimension, 1, &best) != 1) return 0;
     return best;
 }
 
@@ -315,7 +221,8 @@ static int ivfdisk_build_head_hnsw(GV_IVFDiskIndex *idx)
 static int ivfdisk_select_probe_heads(const GV_IVFDiskIndex *idx, const float *query,
                                       IVFDiskHeadDist *heads, size_t *out_probe)
 {
-    size_t probe = idx->config.nprobe;
+    size_t probe = gv_search_override_nprobe() ? gv_search_override_nprobe() : idx->config.nprobe;
+    if (probe == 0) probe = 1;
     if (probe > idx->config.nlist) probe = idx->config.nlist;
 
     if (idx->head_hnsw) {
@@ -349,17 +256,15 @@ static int ivfdisk_select_probe_heads(const GV_IVFDiskIndex *idx, const float *q
         return 0;
     }
 
-    for (size_t c = 0; c < idx->config.nlist; ++c) {
-        heads[c].head_id = c;
-        heads[c].dist = 0.f;
-        const float *cent = idx->centroids + c * idx->dimension;
-        for (size_t d = 0; d < idx->dimension; ++d) {
-            float diff = query[d] - cent[d];
-            heads[c].dist += diff * diff;
-        }
+    size_t *ids = (size_t *)gv_alloc(probe * sizeof(size_t));
+    if (!ids) return -1;
+    size_t np = ivf_select_probes(query, idx->centroids, idx->config.nlist, idx->dimension, probe, ids);
+    for (size_t i = 0; i < np; ++i) {
+        heads[i].head_id = ids[i];
+        heads[i].dist = 0.f;
     }
-    qsort(heads, idx->config.nlist, sizeof(IVFDiskHeadDist), ivfdisk_head_dist_cmp);
-    *out_probe = probe;
+    gv_free(ids);
+    *out_probe = np;
     return 0;
 }
 
@@ -385,6 +290,7 @@ static int ivfdisk_rebuild_visit(void *ctx, const GV_PostingEntry *entry)
 }
 
 typedef struct {
+    const GV_IVFDiskIndex *index;
     IVFDiskHeapItem *heap;
     size_t *heap_size;
     size_t heap_cap;
@@ -398,8 +304,17 @@ static int ivfdisk_collect_visit(void *ctx, const GV_PostingEntry *entry)
     IVFDiskSearchCtx *sc = (IVFDiskSearchCtx *)ctx;
     if (!entry || !entry->data || (entry->flags & GV_POSTING_FLAG_DELETED)) return 0;
 
+    size_t vid = (size_t)entry->vector_id;
+    if (sc->index && vid < sc->index->vector_loc_cap) {
+        const IVFDiskVectorLoc *loc = &sc->index->vector_locs[vid];
+        if (loc->deleted || entry->version < loc->version) return 0;
+    }
     float dist = ivfdisk_dist_raw(sc->query, entry->data, sc->dimension, sc->metric);
-    if (dist < 0.f) return 0;
+    if (isnan(dist)) return 0;
+    if (*sc->heap_size == sc->heap_cap && dist >= sc->heap[0].dist) return 0;
+    for (size_t i = 0; i < *sc->heap_size; ++i) {
+        if (sc->heap[i].id == (size_t)entry->vector_id) return 0;
+    }
 
     ivfdisk_heap_push(sc->heap, sc->heap_size, sc->heap_cap,
                       (IVFDiskHeapItem){ .dist = dist, .id = (size_t)entry->vector_id });
@@ -480,7 +395,10 @@ GV_IVFDiskIndex *ivfdisk_create(size_t dimension, const GV_IVFDiskConfig *config
     idx->config = cfg;
     idx->head_last_checkpoint_sec = gv_time_now_sec();
     idx->data_dir = gv_dup_cstr(cfg.data_dir);
-    idx->centroids = (float *)gv_alloc(cfg.nlist * dimension * sizeof(float));
+    size_t centroid_bytes = 0;
+    if (ivf_mul3_size(cfg.nlist, dimension, sizeof(float), &centroid_bytes) == 0) {
+        idx->centroids = (float *)gv_alloc(centroid_bytes);
+    }
     if (!idx->data_dir || !idx->centroids) {
         gv_free(idx->data_dir);
         gv_free(idx->centroids);
@@ -539,8 +457,8 @@ static int ivfdisk_check_head_ratio(const GV_IVFDiskIndex *index)
 int ivfdisk_train(GV_IVFDiskIndex *index, const float *data, size_t count)
 {
     if (!index || !data || count < index->config.nlist) return -1;
-    if (ivfdisk_kmeans(data, count, index->dimension, index->config.nlist,
-                       index->config.train_iters, index->centroids) != 0) {
+    if (ivf_train_centroids(data, count, index->dimension, index->config.nlist,
+                            index->config.train_iters, index->centroids) != 0) {
         return -1;
     }
     if (ivfdisk_check_head_ratio(index) != 0) return -1;
@@ -719,15 +637,23 @@ uint64_t ivfdisk_nearest_head(const GV_IVFDiskIndex *index, const float *data)
 int ivfdisk_search(GV_IVFDiskIndex *index, const float *query, size_t k,
                    GV_SearchResult *results, GV_DistanceType distance_type)
 {
-    if (!index || !query || !results || k == 0 || !index->trained) return -1;
-
-    ivfdisk_head_checkpoint_if_needed(index);
+    if (!index || !query || !results || !index->trained) return -1;
+    if (k == 0) return 0;
 
     IVFDiskHeadDist *heads = (IVFDiskHeadDist *)gv_alloc(index->config.nlist * sizeof(IVFDiskHeadDist));
-    if (!heads) return -1;
+    float *qnorm = (float *)gv_alloc(index->dimension * sizeof(float));
+    if (!heads || !qnorm) {
+        gv_free(heads);
+        gv_free(qnorm);
+        return -1;
+    }
 
+    const float *probe_q = ivf_coarse_query(query, index->dimension,
+                                            distance_type == GV_DISTANCE_COSINE, qnorm);
     size_t probe = 0;
-    if (ivfdisk_select_probe_heads(index, query, heads, &probe) != 0) {
+    int prc = ivfdisk_select_probe_heads(index, probe_q, heads, &probe);
+    gv_free(qnorm);
+    if (prc != 0) {
         gv_free(heads);
         return -1;
     }
@@ -740,6 +666,7 @@ int ivfdisk_search(GV_IVFDiskIndex *index, const float *query, size_t k,
 
     size_t heap_size = 0;
     IVFDiskSearchCtx ctx = {
+        .index = index,
         .heap = heap,
         .heap_size = &heap_size,
         .heap_cap = k,
@@ -749,7 +676,6 @@ int ivfdisk_search(GV_IVFDiskIndex *index, const float *query, size_t k,
     };
 
     for (size_t i = 0; i < probe; ++i) {
-        (void)ivfdisk_maintenance_maybe_merge_head(index, heads[i].head_id, NULL);
         GV_PostingHeadView view;
         memset(&view, 0, sizeof(view));
         if (posting_catalog_materialize_head(index->catalog, heads[i].head_id, &view) != 0) {
@@ -890,7 +816,11 @@ int ivfdisk_load(GV_IVFDiskIndex **index_ptr, FILE *in, size_t dimension,
     if (read_u64(in, &total_count) != 0) return -1;
 
     if (dimension != 0 && dimension != (size_t)file_dim) return -1;
-    if (nlist == 0) return -1;
+    if (nlist == 0 || file_dim == 0 || trained > 1 || use_hnsw > 1 || use_sq8 > 1) return -1;
+    size_t centroid_bytes;
+    if (ivf_mul3_size(nlist, file_dim, sizeof(float), &centroid_bytes) != 0) return -1;
+    if (!ivf_load_sizes_plausible(in, 0, centroid_bytes, (int)trained)) return -1;
+    if (isnan(head_ratio) || isnan(border_ratio)) return -1;
 
     GV_IVFDiskConfig cfg;
     ivfdisk_config_init(&cfg);
@@ -1081,13 +1011,9 @@ int ivfdisk_set_centroid(GV_IVFDiskIndex *index, uint64_t head_id, const float *
 float ivfdisk_centroid_dist_sq(const GV_IVFDiskIndex *index, const float *vec, uint64_t head_id)
 {
     if (!index || !vec || head_id >= index->config.nlist) return FLT_MAX;
-    const float *cent = index->centroids + head_id * index->dimension;
-    float dist = 0.f;
-    for (size_t d = 0; d < index->dimension; ++d) {
-        float diff = vec[d] - cent[d];
-        dist += diff * diff;
-    }
-    return dist;
+    float d = ivf_vec_distance(vec, index->centroids + head_id * index->dimension, index->dimension,
+                               GV_DISTANCE_EUCLIDEAN);
+    return d * d;
 }
 
 int ivfdisk_rebuild_head_graph(GV_IVFDiskIndex *index)

@@ -201,11 +201,50 @@ static int test_ivfsq8_save_load(void) {
     return 0;
 }
 
+
+/** DOT_PRODUCT distances (negated dots) are negative here and must still be returned. */
+static int test_ivfsq8_negative_and_sqrt(void) {
+    GV_IVFSQ8Config config = { .nlist = 4, .nprobe = 4, .train_iters = 10, .use_cosine = 0, .per_dimension = 0, .default_rerank = 0 };
+    void *index = ivfsq8_create(8, &config);
+    ASSERT(index != NULL);
+    float data[64 * 8];
+    for (size_t i = 0; i < 64 * 8; i++) data[i] = (float)((i * 29) % 19) / 5.0f;
+    ASSERT(ivfsq8_train(index, data, 64) == 0);
+    for (size_t i = 0; i < 64; i++) {
+        GV_Vector *v = vector_create_from_data(8, data + i * 8);
+        ASSERT(v != NULL);
+        ASSERT(ivfsq8_insert(index, v) == 0);
+    }
+    float q[8] = {2, 2, 2, 2, 2, 2, 2, 2};
+    GV_Vector *query = vector_create_from_data(8, q);
+    GV_SearchResult results[4];
+    memset(results, 0, sizeof(results));
+    int n = ivfsq8_search(index, query, 4, results, GV_DISTANCE_DOT_PRODUCT, NULL, NULL);
+    ASSERT(n == 4);
+    for (int i = 0; i < n; i++) ASSERT(results[i].distance < 0.0f);
+    gv_search_results_free(results, (size_t)n);
+
+    memset(results, 0, sizeof(results));
+    n = ivfsq8_search(index, query, 4, results, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+    ASSERT(n == 4);
+    for (int i = 0; i < n; i++) {
+        float sq = 0.0f;
+        for (int d = 0; d < 8; d++) { float df = q[d] - results[i].vector->data[d]; sq += df * df; }
+        ASSERT(fabsf(results[i].distance - sqrtf(sq)) <= 0.5f * sqrtf(sq) + 0.05f);
+    }
+    gv_search_results_free(results, (size_t)n);
+    ASSERT(ivfsq8_search(index, query, 0, results, GV_DISTANCE_EUCLIDEAN, NULL, NULL) == 0);
+    vector_destroy(query);
+    ivfsq8_destroy(index);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_ivfsq8_create_destroy();
     rc |= test_ivfsq8_train_insert_search();
     rc |= test_ivfsq8_db_integration();
     rc |= test_ivfsq8_save_load();
+    rc |= test_ivfsq8_negative_and_sqrt();
     return rc;
 }

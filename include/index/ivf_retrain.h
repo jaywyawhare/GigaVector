@@ -14,7 +14,7 @@ extern "C" {
  * Returns the mean squared distance of live vectors to their assigned centroids
  * divided by the stored initial_inertia.  A value > 1.0 + retrain_drift_threshold
  * indicates significant drift.  Returns -1.0f if the database has no IVF index or
- * is not yet trained.
+ * is not yet trained.  Takes db->rwlock for reading, so the caller must not hold it.
  *
  * @param db Database instance; must be non-NULL.
  * @return Drift ratio, or -1.0f on error.

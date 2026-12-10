@@ -25,9 +25,7 @@ typedef struct {
     size_t cache_size_mb;     /* Memory cache size in MB (default: 256) */
     size_t sector_size;       /* Disk sector alignment (default: 4096) */
     int graph_on_disk;        /* Out-of-core graph (default 0): flush adjacency to
-                               * "{data_path}.graph" after build/load and free it
-                               * from RAM. Insert/delete/search all work after the
-                               * flush; inserts patch adjacency slots on disk.
+                               * data_path after build/load and free it from RAM.
                                * The flush happens in build/load, so an index only
                                * ever grown by insert (never built/loaded) keeps
                                * its adjacency in RAM until the first flush. */
@@ -43,11 +41,7 @@ typedef struct {
 } GV_DiskANNConfig;
 
 /*
- * Concurrency: each GV_DiskANNIndex serializes its public API (build, insert,
- * search, delete, get_stats, save, count, attach_page_cache) with an internal
- * mutex, so concurrent calls are safe. Search is not read-only internally (it
- * mutates the LRU page cache and latency counters), so all calls take the same
- * exclusive lock rather than a shared read lock. diskann_create/diskann_load are
+ * Concurrency: the public API is thread-safe. diskann_create/diskann_load are
  * constructors and diskann_destroy must not race with other calls on the index.
  *
  * Deletion is lazy (tombstone): diskann_delete flags the node and records its

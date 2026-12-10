@@ -51,6 +51,15 @@ int    rabitq_load(void **index_ptr, FILE *in, size_t dimension,
 size_t rabitq_count(const void *index);
 void   rabitq_destroy(void *index);
 
+/** @brief SoA storage holding this index's rows. */
+GV_SoAStorage *rabitq_get_storage(const void *index);
+
+/** @brief Copy the effective index configuration into @p out; 0 on success. */
+int rabitq_get_config(const void *index, GV_RaBitQConfig *out);
+
+/** @brief Encode every row already in the index's storage into this empty index. */
+int rabitq_index_storage_rows(void *index);
+
 #ifdef __cplusplus
 }
 #endif

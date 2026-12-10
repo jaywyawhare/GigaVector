@@ -30,7 +30,9 @@ void opq_rotate(const GV_OPQ *o, const float *in, float *out) {
 }
 
 GV_OPQ *opq_from_matrix(size_t dim, const float *matrix) {
-    if (dim == 0 || !matrix) return NULL;
+    size_t cells = 0, bytes = 0;
+    if (dim == 0 || !matrix || __builtin_mul_overflow(dim, dim, &cells) ||
+        __builtin_mul_overflow(cells, sizeof(double), &bytes)) return NULL;
     GV_OPQ *o = (GV_OPQ *)gv_calloc(1, sizeof(*o));
     if (!o) return NULL;
     o->dim = dim;
@@ -80,7 +82,9 @@ static void jacobi_eigen(double *A, double *V, size_t n) {
 }
 
 GV_OPQ *opq_train(size_t dim, size_t m, const float *data, size_t count) {
-    if (dim == 0 || count == 0 || !data) return NULL;
+    size_t cells = 0, bytes = 0;
+    if (dim == 0 || count == 0 || !data || __builtin_mul_overflow(dim, dim, &cells) ||
+        __builtin_mul_overflow(cells, sizeof(double), &bytes)) return NULL;
     if (m == 0) m = 1;
 
     double *cov = (double *)gv_calloc(dim * dim, sizeof(double));

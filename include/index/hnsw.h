@@ -14,8 +14,11 @@
 extern "C" {
 #endif
 
+#define GV_HNSW_MAX_M 128
+#define GV_HNSW_MAX_LEVEL 64
+
 typedef struct {
-    size_t M;              /**< Number of connections per node (default: 16) */
+    size_t M;              /**< Number of connections per node (default: 16, max GV_HNSW_MAX_M) */
     size_t efConstruction; /**< Candidate list size during construction (default: 200) */
     size_t efSearch;       /**< Candidate list size during search (default: 50) */
     size_t maxLevel;       /**< Maximum level in hierarchy (auto-calculated if 0) */
@@ -66,8 +69,14 @@ void gv_hnsw_set_ef_construction(void *index, size_t ef);
 /** @brief Set efSearch at runtime (candidate list size during query). */
 void gv_hnsw_set_ef_search(void *index, size_t ef);
 
+/** @brief Current efSearch (0 if index is NULL). */
+size_t gv_hnsw_get_ef_search(const void *index);
+
 /** @brief Current efConstruction (0 if index is NULL). */
 size_t gv_hnsw_get_ef_construction(const void *index);
+
+/** @brief Copy the effective index configuration into @p out. Returns 0 or -1. */
+int gv_hnsw_get_config(const void *index, GV_HNSWConfig *out);
 
 /**
  * @brief Build the HNSW graph over already-added vectors using @p num_threads
@@ -91,6 +100,25 @@ int gv_hnsw_build_parallel(void *index, size_t num_threads);
  * @return 0 on success, -1 on error.
  */
 int gv_hnsw_insert_raw(void *index, const float *data, size_t dimension);
+
+/**
+ * @brief Store @p vector and allocate its node unlinked; requires exclusive access.
+ * @param out_vector_index receives the storage row (may be NULL)
+ * @return 0 on success, -1 on error.
+ */
+int gv_hnsw_insert_deferred(void *index, GV_Vector *vector, size_t *out_vector_index);
+
+/**
+ * @brief Link the pending node of storage row @p vector_index; shared access suffices.
+ * @return 0 on success or when already linked, -1 if linking failed.
+ */
+int gv_hnsw_link_vector(void *index, size_t vector_index);
+
+/** @brief Link every pending node; shared access suffices. Returns 0 or -1. */
+int gv_hnsw_link_pending(void *index);
+
+/** @brief Number of nodes not yet fully linked (0 for a quiescent index). */
+size_t gv_hnsw_unlinked_count(const void *index);
 
 /**
  * @brief Search for k nearest neighbors in HNSW.
@@ -169,6 +197,17 @@ int gv_hnsw_delete_by_vector_index(void *index, size_t vector_index);
  * @return 0 on success, -1 on invalid arguments or node not found.
  */
 int gv_hnsw_update(void *index, size_t node_index, const float *new_data, size_t dimension);
+
+/**
+ * @brief Update the vector stored at database row @p vector_index.
+ *
+ * @param index HNSW index.
+ * @param vector_index Database row index of the vector.
+ * @param new_data New vector data.
+ * @param dimension Vector dimension.
+ * @return 0 on success, -1 if the row has no live node or on error.
+ */
+int gv_hnsw_update_by_vector_index(void *index, size_t vector_index, const float *new_data, size_t dimension);
 
 /**
  * @brief Save HNSW index to file.

@@ -4,6 +4,9 @@
 #include <math.h>
 
 #include "gigavector.h"
+#include "index/hnsw.h"
+#include "index/hnsw_filtered.h"
+#include "core/id_bitmap.h"
 #include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
@@ -114,6 +117,37 @@ static int test_hnsw_filtered_search(void) {
     int n = db_search_filtered(db, q, 2, res, GV_DISTANCE_EUCLIDEAN, "color", "red");
     ASSERT(n > 0, "filtered search returned results");
 
+    gv_search_results_free(res, (size_t)n);
+    db_close(db);
+    return 0;
+}
+
+/** A filter matching a quarter of the vectors must still fill k. */
+static int test_hnsw_filtered_fills_k(void) {
+    const size_t dim = 8, count = 400, k = 10;
+    GV_Database *db = db_open(NULL, dim, GV_INDEX_TYPE_HNSW);
+    if (db == NULL) {
+        return 0;
+    }
+    static const char *cats[4] = {"docs", "code", "images", "audio"};
+    unsigned seed = 7;
+    float v[8];
+    for (size_t i = 0; i < count; i++) {
+        for (size_t d = 0; d < dim; d++) {
+            seed = seed * 1103515245u + 12345u;
+            v[d] = (float)((seed >> 16) & 0x7fff) / 32768.0f;
+        }
+        ASSERT(db_add_vector_with_metadata(db, v, dim, "category", cats[i % 4]) == 0, "add vector");
+    }
+    float q[8] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+    GV_SearchResult res[10];
+    int n = db_search_filtered(db, q, k, res, GV_DISTANCE_EUCLIDEAN, "category", "docs");
+    ASSERT(n == (int)k, "selective filter still returns k results");
+    for (int i = 0; i < n; i++) {
+        const char *c = vector_get_metadata(res[i].vector, "category");
+        ASSERT(c != NULL && strcmp(c, "docs") == 0, "every hit matches the filter");
+        ASSERT(i == 0 || res[i - 1].distance <= res[i].distance, "hits sorted by distance");
+    }
     gv_search_results_free(res, (size_t)n);
     db_close(db);
     return 0;
@@ -246,16 +280,243 @@ static int test_hnsw_non_euclidean_batch_metrics(void) {
     return 0;
 }
 
+static void free_hits(GV_SearchResult *res, int n) {
+    for (int i = 0; i < n; ++i) {
+        if (res[i].vector) vector_destroy((GV_Vector *)res[i].vector);
+    }
+}
+
+static void fill_random(float *v, size_t dim, unsigned int *seed) {
+    for (size_t d = 0; d < dim; ++d) {
+        *seed = *seed * 1103515245u + 12345u;
+        v[d] = (float)((*seed >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+    }
+}
+
+/** Deleted rows, including the entry point, stay deleted after save/load. */
+static int test_hnsw_deletes_survive_reload(void) {
+    const size_t dim = 8, n = 60;
+    char path[256];
+    if (gv_test_make_temp_path(path, sizeof(path), "gv_hnsw_tomb", ".bin") != 0) return 0;
+    GV_HNSWConfig cfg = {0};
+    cfg.M = 8;
+    void *idx = gv_hnsw_create(dim, &cfg, NULL);
+    ASSERT(idx != NULL, "tomb: create");
+    float vecs[60][8];
+    unsigned int seed = 7;
+    for (size_t i = 0; i < n; ++i) {
+        fill_random(vecs[i], dim, &seed);
+        ASSERT(gv_hnsw_insert_raw(idx, vecs[i], dim) == 0, "tomb: insert");
+    }
+    for (size_t i = 0; i <= 3; ++i) ASSERT(gv_hnsw_delete_by_vector_index(idx, i) == 0, "tomb: delete rows 0..3");
+
+    FILE *f = fopen(path, "wb");
+    ASSERT(f != NULL, "tomb: open for write");
+    ASSERT(gv_hnsw_save(idx, f, 7) == 0, "tomb: save");
+    fclose(f);
+    gv_hnsw_destroy(idx);
+
+    void *loaded = NULL;
+    f = fopen(path, "rb");
+    ASSERT(f != NULL, "tomb: open for read");
+    ASSERT(gv_hnsw_load(&loaded, f, dim, 7, NULL) == 0, "tomb: load");
+    fclose(f);
+    remove(path);
+
+    GV_Vector q = {.dimension = dim, .data = vecs[3], .metadata = NULL};
+    GV_SearchResult res[10];
+    int got = gv_hnsw_search(loaded, &q, 10, res, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+    ASSERT(got > 0, "tomb: search after reload returns live rows");
+    for (int i = 0; i < got; ++i) ASSERT(res[i].id > 3, "tomb: deleted rows stay deleted after reload");
+    free_hits(res, got);
+    ASSERT(gv_hnsw_delete_by_vector_index(loaded, 3) != 0, "tomb: row 3 already deleted after reload");
+    gv_hnsw_destroy(loaded);
+    return 0;
+}
+
+/** Legacy (pre-magic) sections still load. */
+static int test_hnsw_legacy_format_loads(void) {
+    const size_t dim = 4;
+    char path[256];
+    if (gv_test_make_temp_path(path, sizeof(path), "gv_hnsw_legacy", ".bin") != 0) return 0;
+    void *idx = gv_hnsw_create(dim, NULL, NULL);
+    ASSERT(idx != NULL, "legacy: create");
+    float v[4] = {1, 2, 3, 4}, w[4] = {4, 3, 2, 1};
+    ASSERT(gv_hnsw_insert_raw(idx, v, dim) == 0 && gv_hnsw_insert_raw(idx, w, dim) == 0, "legacy: insert");
+    FILE *f = fopen(path, "wb");
+    ASSERT(f != NULL, "legacy: open");
+    ASSERT(gv_hnsw_save(idx, f, 6) == 0, "legacy: save v6");
+    fclose(f);
+    gv_hnsw_destroy(idx);
+    void *loaded = NULL;
+    f = fopen(path, "rb");
+    ASSERT(f != NULL, "legacy: reopen");
+    ASSERT(gv_hnsw_load(&loaded, f, dim, 6, NULL) == 0, "legacy: load v6");
+    fclose(f);
+    remove(path);
+    ASSERT(gv_hnsw_count(loaded) == 2, "legacy: count");
+    gv_hnsw_destroy(loaded);
+    return 0;
+}
+
+/** Loader must reject out-of-range M and node counts instead of allocating/overflowing. */
+static int test_hnsw_loader_rejects_bad_header(void) {
+    char path[256];
+    if (gv_test_make_temp_path(path, sizeof(path), "gv_hnsw_bad", ".bin") != 0) return 0;
+    const uint32_t hdr_m[2][6] = {{0x57534E48u, 2u, 100000u, 200u, 50u, 16u},
+                                  {0x57534E48u, 2u, 16u, 200u, 50u, 16u}};
+    const uint64_t counts[2] = {1, (uint64_t)1 << 40};
+    for (int t = 0; t < 2; ++t) {
+        FILE *f = fopen(path, "wb");
+        ASSERT(f != NULL, "bad: open");
+        fwrite(hdr_m[t], sizeof(uint32_t), 6, f);
+        uint64_t ep = 0;
+        fwrite(&counts[t], sizeof(uint64_t), 1, f);
+        fwrite(&ep, sizeof(uint64_t), 1, f);
+        uint32_t tail[5] = {0, 0, 1, 0, 0};
+        fwrite(tail, sizeof(uint32_t), 5, f);
+        fclose(f);
+        void *loaded = NULL;
+        f = fopen(path, "rb");
+        ASSERT(f != NULL, "bad: reopen");
+        ASSERT(gv_hnsw_load(&loaded, f, 4, 7, NULL) != 0, "bad: loader rejects corrupt header");
+        ASSERT(loaded == NULL, "bad: no index on failure");
+        fclose(f);
+    }
+    remove(path);
+    return 0;
+}
+
+/** Public EUCLIDEAN distances are true L2 (not squared), and range compares in those units. */
+static int test_hnsw_euclidean_sqrt(void) {
+    void *idx = gv_hnsw_create(2, NULL, NULL);
+    ASSERT(idx != NULL, "sqrt: create");
+    float a[2] = {0, 0}, b[2] = {3, 4};
+    ASSERT(gv_hnsw_insert_raw(idx, a, 2) == 0 && gv_hnsw_insert_raw(idx, b, 2) == 0, "sqrt: insert");
+    GV_Vector q = {.dimension = 2, .data = a, .metadata = NULL};
+    GV_SearchResult res[2];
+    int got = gv_hnsw_search(idx, &q, 2, res, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+    ASSERT(got == 2, "sqrt: two hits");
+    ASSERT(fabsf(res[1].distance - 5.0f) < 1e-4f, "sqrt: distance is 5, not 25");
+    free_hits(res, got);
+    got = gv_hnsw_range_search(idx, &q, 4.9f, res, 2, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+    ASSERT(got == 1, "sqrt: radius 4.9 excludes the point at 5");
+    free_hits(res, got);
+    got = gv_hnsw_range_search(idx, &q, 5.0f, res, 2, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+    ASSERT(got == 2, "sqrt: radius 5 includes it");
+    free_hits(res, got);
+    gv_hnsw_destroy(idx);
+    return 0;
+}
+
+/** DOT_PRODUCT distances are negative and must still be returned (and a negative radius accepted). */
+static int test_hnsw_dot_product_negative(void) {
+    GV_HNSWConfig cfg = {0};
+    cfg.distance_type = GV_DISTANCE_DOT_PRODUCT;
+    void *idx = gv_hnsw_create(2, &cfg, NULL);
+    ASSERT(idx != NULL, "dot: create");
+    float a[2] = {1, 1}, b[2] = {2, 2};
+    ASSERT(gv_hnsw_insert_raw(idx, a, 2) == 0 && gv_hnsw_insert_raw(idx, b, 2) == 0, "dot: insert");
+    GV_Vector q = {.dimension = 2, .data = a, .metadata = NULL};
+    GV_SearchResult res[2];
+    int got = gv_hnsw_search(idx, &q, 2, res, GV_DISTANCE_DOT_PRODUCT, NULL, NULL);
+    ASSERT(got == 2, "dot: both hits returned");
+    ASSERT(res[0].distance < 0.0f && res[0].id == 1, "dot: best hit has the most negative distance");
+    free_hits(res, got);
+    got = gv_hnsw_range_search(idx, &q, -3.0f, res, 2, GV_DISTANCE_DOT_PRODUCT, NULL, NULL);
+    ASSERT(got == 1 && res[0].id == 1, "dot: negative radius keeps only -4");
+    free_hits(res, got);
+    gv_hnsw_destroy(idx);
+    return 0;
+}
+
+/** An updated node is reachable from its new neighbourhood. */
+static int test_hnsw_update_relinks(void) {
+    const size_t dim = 8, n = 300;
+    GV_HNSWConfig cfg = {0};
+    cfg.M = 8;
+    cfg.efSearch = 64;
+    void *idx = gv_hnsw_create(dim, &cfg, NULL);
+    ASSERT(idx != NULL, "update: create");
+    float v[8];
+    unsigned int seed = 11;
+    for (size_t i = 0; i < n; ++i) {
+        fill_random(v, dim, &seed);
+        if (i >= 250) for (size_t d = 0; d < dim; ++d) v[d] += 20.0f;
+        ASSERT(gv_hnsw_insert_raw(idx, v, dim) == 0, "update: insert");
+    }
+    float moved[8];
+    for (size_t d = 0; d < dim; ++d) moved[d] = 20.0f + 0.01f * (float)d;
+    ASSERT(gv_hnsw_update_by_vector_index(idx, 5, moved, dim) == 0, "update: move row 5 into the far cluster");
+    GV_Vector q = {.dimension = dim, .data = moved, .metadata = NULL};
+    GV_SearchResult res[1];
+    int got = gv_hnsw_search(idx, &q, 1, res, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+    ASSERT(got == 1 && res[0].id == 5 && res[0].distance < 1e-4f, "update: moved row is found at its new location");
+    free_hits(res, got);
+    gv_hnsw_destroy(idx);
+    return 0;
+}
+
+/** M above the old silent clamp of 32 is honoured. */
+static int test_hnsw_large_m_and_filtered_metric(void) {
+    GV_HNSWConfig cfg = {0};
+    cfg.M = 64;
+    cfg.distance_type = GV_DISTANCE_COSINE;
+    void *idx = gv_hnsw_create(2, &cfg, NULL);
+    ASSERT(idx != NULL, "bigM: create");
+    GV_HNSWConfig got_cfg;
+    ASSERT(gv_hnsw_get_config(idx, &got_cfg) == 0 && got_cfg.M == 64, "bigM: M=64 kept");
+    float a[2] = {1, 0}, b[2] = {10, 0};
+    ASSERT(gv_hnsw_insert_raw(idx, a, 2) == 0 && gv_hnsw_insert_raw(idx, b, 2) == 0, "bigM: insert");
+    GV_HNSWFilteredConfig fc = {.k = 2, .distance_type = GV_DISTANCE_EUCLIDEAN, .ef_search = 16};
+    GV_SearchResult res[2];
+    int got = gv_hnsw_search_filtered(idx, a, 2, 2, NULL, res, &fc);
+    ASSERT(got == 2 && fabsf(res[1].distance - 9.0f) < 1e-4f, "bigM: explicit EUCLIDEAN honoured on a cosine index");
+    free_hits(res, got);
+    fc.distance_type = GV_HNSW_FILTER_INDEX_METRIC;
+    got = gv_hnsw_search_filtered(idx, a, 2, 2, NULL, res, &fc);
+    ASSERT(got == 2 && res[1].distance < 1e-4f, "bigM: index metric (cosine) used by sentinel");
+    free_hits(res, got);
+    gv_hnsw_destroy(idx);
+    return 0;
+}
+
+/** Binary-quant search must return exact-metric distances, not Hamming counts. */
+static int test_hnsw_binary_quant_exact_distances(void) {
+    GV_HNSWConfig cfg = {0};
+    cfg.use_binary_quant = 1;
+    void *idx = gv_hnsw_create(4, &cfg, NULL);
+    ASSERT(idx != NULL, "bq: create");
+    float a[4] = {1, 1, 1, 1}, b[4] = {1, 1, 1, 3};
+    ASSERT(gv_hnsw_insert_raw(idx, a, 4) == 0 && gv_hnsw_insert_raw(idx, b, 4) == 0, "bq: insert");
+    GV_Vector q = {.dimension = 4, .data = a, .metadata = NULL};
+    GV_SearchResult res[2];
+    int got = gv_hnsw_search(idx, &q, 2, res, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+    ASSERT(got == 2 && fabsf(res[1].distance - 2.0f) < 1e-4f, "bq: second hit has exact L2 distance 2");
+    free_hits(res, got);
+    gv_hnsw_destroy(idx);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_hnsw_basic_insert_search();
     rc |= test_hnsw_config();
     rc |= test_hnsw_large_dataset();
     rc |= test_hnsw_filtered_search();
+    rc |= test_hnsw_filtered_fills_k();
     rc |= test_hnsw_range_search();
     rc |= test_hnsw_persistence();
     rc |= test_hnsw_all_distances();
     rc |= test_hnsw_non_euclidean_batch_metrics();
+    rc |= test_hnsw_deletes_survive_reload();
+    rc |= test_hnsw_legacy_format_loads();
+    rc |= test_hnsw_loader_rejects_bad_header();
+    rc |= test_hnsw_euclidean_sqrt();
+    rc |= test_hnsw_dot_product_negative();
+    rc |= test_hnsw_update_relinks();
+    rc |= test_hnsw_large_m_and_filtered_metric();
+    rc |= test_hnsw_binary_quant_exact_distances();
     return rc;
 }
 

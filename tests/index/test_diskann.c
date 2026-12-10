@@ -390,8 +390,8 @@ static int test_diskann_save_load(void) {
 /* ---------- out-of-core (graph_on_disk) tests ---------- */
 
 /* Recall parity + on-disk adjacency: an out-of-core index must flush its
- * adjacency to "{data_path}.graph" (freeing it from RAM) yet still read it back
- * during search well enough to match the in-RAM recall bar. */
+ * adjacency to disk (freeing it from RAM) yet still read it back during search
+ * well enough to match the in-RAM recall bar. */
 static int test_diskann_ooc_recall(void) {
     char data_path[512];
     gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_ooc_data", ".bin");
@@ -408,13 +408,14 @@ static int test_diskann_ooc_recall(void) {
     generate_random_batch(data, LARGE_COUNT, LARGE_DIM);
     ASSERT(diskann_build(idx, data, LARGE_COUNT, LARGE_DIM) == 0, "ooc build failed");
 
-    /* The graph file must exist and hold one fixed slot per node. */
     char graph_path[600];
     snprintf(graph_path, sizeof(graph_path), "%s.graph", data_path);
     struct stat st;
-    ASSERT(stat(graph_path, &st) == 0, "graph file created after build");
-    size_t expected = (size_t)LARGE_COUNT * (size_t)(1 + 64) * sizeof(uint32_t);
-    ASSERT((size_t)st.st_size == expected, "graph file sized one slot per node");
+    ASSERT(stat(graph_path, &st) != 0, "co-located graph creates no side file");
+    ASSERT(stat(data_path, &st) == 0, "data file present after build");
+    size_t node_bytes = LARGE_DIM * sizeof(float) + (size_t)(1 + 64) * sizeof(uint32_t);
+    ASSERT((size_t)st.st_size >= (size_t)LARGE_COUNT * node_bytes, "data file holds every node record");
+    ASSERT((size_t)st.st_size < (size_t)LARGE_COUNT * config.sector_size, "node records are packed");
 
     size_t k = 10;
     size_t num_queries = 20;
@@ -556,7 +557,7 @@ static int test_diskann_ooc_load_from_ram_save(void) {
     char graph_path[600];
     snprintf(graph_path, sizeof(graph_path), "%s.graph", data_path);
     struct stat st;
-    ASSERT(stat(graph_path, &st) == 0, "ooc graph file created on load");
+    ASSERT(stat(graph_path, &st) != 0, "ooc load co-locates the graph (no side file)");
 
     GV_DiskANNResult r1[5];
     memset(r1, 0, sizeof(r1));
@@ -633,13 +634,11 @@ static int test_diskann_ooc_insert(void) {
     ASSERT(diskann_insert(idx, extra, LARGE_DIM) == 0, "ooc insert after flush failed");
     ASSERT(diskann_count(idx) == LARGE_COUNT + 1, "ooc count grows after insert");
 
-    /* The graph file must have grown to hold the new node's slot. */
-    char graph_path[600];
-    snprintf(graph_path, sizeof(graph_path), "%s.graph", data_path);
     struct stat st;
-    ASSERT(stat(graph_path, &st) == 0, "graph file present after ooc insert");
-    size_t expected = (size_t)(LARGE_COUNT + 1) * (size_t)(1 + 64) * sizeof(uint32_t);
-    ASSERT((size_t)st.st_size == expected, "graph grew by one slot after insert");
+    ASSERT(stat(data_path, &st) == 0, "data file present after ooc insert");
+    size_t node_bytes = LARGE_DIM * sizeof(float) + (size_t)(1 + 64) * sizeof(uint32_t);
+    ASSERT((size_t)st.st_size >= (size_t)(LARGE_COUNT + 1) * node_bytes,
+           "data file holds the inserted node's record");
 
     /* Query with the inserted vector itself: it should come back top-1. */
     GV_DiskANNResult results[5];
@@ -676,8 +675,86 @@ static int test_diskann_ooc_insert(void) {
     diskann_destroy(re);
 
     remove(save_path);
-    remove(graph_path);
     remove(data_path);
+    return 0;
+}
+
+/** A legacy v3 index whose vectors fill their sectors serves the graph from a side file. */
+static int test_diskann_legacy_layout_separate_graph(void) {
+    enum { SEP_DIM = 1024, SEP_COUNT = 200, SEP_R = 16 };
+    const size_t sector = SEP_DIM * sizeof(float);
+    char data_path[512], legacy_path[512], save_path[512];
+    gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_leg_data", ".bin");
+    gv_test_make_temp_path(legacy_path, sizeof(legacy_path), "gv_diskann_leg_v3data", ".bin");
+    gv_test_make_temp_path(save_path, sizeof(save_path), "gv_diskann_leg_idx", ".gvd");
+
+    GV_DiskANNConfig config;
+    diskann_config_init(&config);
+    config.data_path = data_path;
+    config.sector_size = sector;
+    config.max_degree = SEP_R;
+    config.build_beam_width = 32;
+
+    float *data = (float *)malloc((size_t)SEP_COUNT * SEP_DIM * sizeof(float));
+    ASSERT(data != NULL, "alloc");
+    generate_random_batch(data, SEP_COUNT, SEP_DIM);
+    GV_DiskANNIndex *idx = diskann_create(SEP_DIM, &config);
+    ASSERT(idx != NULL, "legacy create failed");
+    ASSERT(diskann_build(idx, data, SEP_COUNT, SEP_DIM) == 0, "legacy build failed");
+    ASSERT(diskann_save(idx, save_path) == 0, "legacy save failed");
+    diskann_destroy(idx);
+
+    FILE *f = fopen(save_path, "rb");
+    ASSERT(f != NULL, "open saved index");
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char *buf = (unsigned char *)malloc((size_t)len);
+    ASSERT(buf && fread(buf, 1, (size_t)len, f) == (size_t)len, "read saved index");
+    fclose(f);
+    const size_t layout_off = 4 + 4 + 8 * 3 + 4 + 8 * 4 + 4 + 4;
+    uint32_t v3 = 3;
+    memcpy(buf + 4, &v3, sizeof(v3));
+    f = fopen(save_path, "wb");
+    ASSERT(f != NULL, "rewrite saved index");
+    fwrite(buf, 1, layout_off, f);
+    fwrite(buf + layout_off + 4, 1, (size_t)len - layout_off - 4, f);
+    fclose(f);
+    free(buf);
+
+    f = fopen(legacy_path, "wb");
+    ASSERT(f != NULL, "create legacy data file");
+    for (size_t i = 0; i < SEP_COUNT; i++) fwrite(&data[i * SEP_DIM], sizeof(float), SEP_DIM, f);
+    fclose(f);
+
+    GV_DiskANNConfig lcfg;
+    diskann_config_init(&lcfg);
+    lcfg.data_path = legacy_path;
+    lcfg.graph_on_disk = 1;
+    GV_DiskANNIndex *loaded = diskann_load(save_path, &lcfg);
+    ASSERT(loaded != NULL, "v3 index loads");
+
+    char graph_path[600];
+    snprintf(graph_path, sizeof(graph_path), "%s.graph", legacy_path);
+    struct stat st;
+    ASSERT(stat(graph_path, &st) == 0, "legacy full slot falls back to a side graph file");
+    ASSERT((size_t)st.st_size == (size_t)SEP_COUNT * (1 + SEP_R) * sizeof(uint32_t),
+           "side graph file sized one slot per node");
+
+    size_t hits = 0;
+    for (size_t q = 0; q < 20; q++) {
+        size_t qi = (q * 7) % SEP_COUNT;
+        GV_DiskANNResult r[1];
+        if (diskann_search(loaded, &data[qi * SEP_DIM], SEP_DIM, 1, r) == 1 && r[0].index == qi) hits++;
+    }
+    ASSERT(hits >= 18, "legacy layout self-queries come back top-1");
+
+    diskann_destroy(loaded);
+    free(data);
+    remove(graph_path);
+    remove(legacy_path);
+    remove(data_path);
+    remove(save_path);
     return 0;
 }
 
@@ -891,6 +968,79 @@ static int test_diskann_concurrent(void) {
 
 /* Parallel build: multi-threaded construction must reach the same recall bar as
  * the serial build (run under TSAN to prove the search phase is race-free). */
+#define OOC_SEARCHERS 8
+#define OOC_QUERIES 40
+
+typedef struct {
+    GV_DiskANNIndex *idx;
+    const float *queries;
+    const GV_DiskANNResult *expect;
+    int mismatches;
+} OocSearchArg;
+
+static void *ooc_search_worker(void *p) {
+    OocSearchArg *a = (OocSearchArg *)p;
+    GV_DiskANNStats st;
+    for (int rep = 0; rep < 3; rep++) {
+        for (size_t q = 0; q < OOC_QUERIES; q++) {
+            GV_DiskANNResult r[5];
+            memset(r, 0, sizeof(r));
+            int n = diskann_search(a->idx, &a->queries[q * LARGE_DIM], LARGE_DIM, 5, r);
+            if (n != 5) { a->mismatches++; continue; }
+            for (int i = 0; i < 5; i++)
+                if (r[i].index != a->expect[q * 5 + i].index) a->mismatches++;
+        }
+        (void)diskann_get_stats(a->idx, &st);
+    }
+    return NULL;
+}
+
+/** Parallel out-of-core searches each match the serial answer. */
+static int test_diskann_ooc_concurrent_search(void) {
+    char data_path[512];
+    gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_ooc_conc", ".bin");
+
+    GV_DiskANNConfig config;
+    diskann_config_init(&config);
+    config.data_path = data_path;
+    config.graph_on_disk = 1;
+    config.cache_size_mb = 1;
+
+    GV_DiskANNIndex *idx = diskann_create(LARGE_DIM, &config);
+    ASSERT(idx != NULL, "ooc conc create failed");
+    float data[LARGE_COUNT * LARGE_DIM];
+    generate_random_batch(data, LARGE_COUNT, LARGE_DIM);
+    ASSERT(diskann_build(idx, data, LARGE_COUNT, LARGE_DIM) == 0, "ooc conc build failed");
+
+    float queries[OOC_QUERIES * LARGE_DIM];
+    generate_random_batch(queries, OOC_QUERIES, LARGE_DIM);
+    GV_DiskANNResult expect[OOC_QUERIES * 5];
+    for (size_t q = 0; q < OOC_QUERIES; q++)
+        ASSERT(diskann_search(idx, &queries[q * LARGE_DIM], LARGE_DIM, 5, &expect[q * 5]) == 5,
+               "serial ooc search");
+
+    pthread_t th[OOC_SEARCHERS];
+    OocSearchArg args[OOC_SEARCHERS];
+    for (int i = 0; i < OOC_SEARCHERS; i++) {
+        args[i] = (OocSearchArg){ idx, queries, expect, 0 };
+        ASSERT(pthread_create(&th[i], NULL, ooc_search_worker, &args[i]) == 0, "spawn ooc searcher");
+    }
+    int mismatches = 0;
+    for (int i = 0; i < OOC_SEARCHERS; i++) {
+        pthread_join(th[i], NULL);
+        mismatches += args[i].mismatches;
+    }
+    ASSERT(mismatches == 0, "parallel ooc searches match the serial results");
+
+    GV_DiskANNStats st;
+    ASSERT(diskann_get_stats(idx, &st) == 0, "stats after parallel searches");
+    ASSERT(st.disk_reads > 0, "out-of-core searches read the disk");
+
+    diskann_destroy(idx);
+    remove(data_path);
+    return 0;
+}
+
 static int test_diskann_parallel_build(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -1158,6 +1308,7 @@ int main(void) {
         {"Testing diskann out-of-core load from RAM save...", test_diskann_ooc_load_from_ram_save},
         {"Testing diskann out-of-core rebuild...",    test_diskann_ooc_rebuild},
         {"Testing diskann out-of-core insert...",     test_diskann_ooc_insert},
+        {"Testing diskann legacy layout separate graph file...", test_diskann_legacy_layout_separate_graph},
         {"Testing diskann insert into all-deleted...", test_diskann_insert_into_all_deleted},
         {"Testing diskann force_in_memory load...",    test_diskann_force_in_memory_load},
         {"Testing diskann slot reclamation...",        test_diskann_slot_reclaim},
@@ -1166,6 +1317,7 @@ int main(void) {
         {"Testing diskann filtered search...",          test_diskann_filtered_search},
         {"Testing diskann consolidate...",              test_diskann_consolidate},
         {"Testing diskann parallel build...",           test_diskann_parallel_build},
+        {"Testing diskann out-of-core concurrent search...", test_diskann_ooc_concurrent_search},
         {"Testing diskann range search...",             test_diskann_range_search},
         {"Testing diskann update...",                   test_diskann_update},
     };

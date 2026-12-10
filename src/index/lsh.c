@@ -1,6 +1,7 @@
 #include <float.h>
 #include "core/memory.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,7 @@
 #include "schema/metadata.h"
 #include "storage/soa_storage.h"
 #include "core/utils.h"
+#include "core/heap.h"
 
 typedef struct GV_LSHBucket {
     size_t *indices;
@@ -32,10 +34,25 @@ typedef struct GV_LSHIndex {
 } GV_LSHIndex;
 
 typedef struct {
-    const GV_Vector *vector;
-    float distance;
+    float dist;
     size_t vec_idx;
 } GV_LSHCandidate;
+
+GV_HEAP_DEFINE(lsh_heap, GV_LSHCandidate)
+
+static _Thread_local uint32_t *lsh_ts_visited = NULL;
+static _Thread_local size_t    lsh_ts_visited_cap = 0;
+static _Thread_local uint32_t  lsh_ts_epoch = 0;
+
+/** Release this thread's visited table when the thread exits. */
+static void lsh_ts_cleanup(void *unused) {
+    (void)unused;
+    gv_free(lsh_ts_visited);
+    lsh_ts_visited = NULL;
+    lsh_ts_visited_cap = 0;
+}
+GV_TLS_KEY_DEFINE(lsh_ts_key, lsh_ts_once, lsh_ts_key_make, lsh_ts_cleanup)
+static _Thread_local int lsh_ts_registered = 0;
 
 
 static uint64_t xorshift64(uint64_t *state) {
@@ -254,98 +271,93 @@ int lsh_insert(void *index, GV_Vector *vector) {
 static int compare_candidates(const void *a, const void *b) {
     const GV_LSHCandidate *ca = (const GV_LSHCandidate *)a;
     const GV_LSHCandidate *cb = (const GV_LSHCandidate *)b;
-    if (ca->distance < cb->distance) return -1;
-    if (ca->distance > cb->distance) return 1;
+    if (ca->dist < cb->dist) return -1;
+    if (ca->dist > cb->dist) return 1;
     return 0;
 }
 
-static void heap_sift_down(GV_LSHCandidate *heap, size_t size, size_t idx) {
-    size_t largest = idx;
-    size_t left = 2 * idx + 1;
-    size_t right = 2 * idx + 2;
-
-    if (left < size && heap[left].distance > heap[largest].distance) {
-        largest = left;
+/** Collect the live, deduplicated ids in the query's bucket of every table; caller frees *out. */
+static int lsh_collect_candidates(GV_LSHIndex *lsh, const float *q, size_t storage_count,
+                                  size_t **out, size_t *out_count) {
+    *out = NULL;
+    *out_count = 0;
+    size_t nt = lsh->config.num_tables;
+    GV_LSHBucket **buckets = (GV_LSHBucket **)gv_alloc((nt ? nt : 1) * sizeof(GV_LSHBucket *));
+    if (buckets == NULL) return -1;
+    size_t total = 0;
+    for (size_t t = 0; t < nt; ++t) {
+        uint32_t hash = hash_vector(q, lsh->dimension, lsh->hyperplanes, lsh->offsets,
+                                    lsh->effective_bucket_width, t, lsh->config.num_hash_bits);
+        buckets[t] = &lsh->tables[t][hash % lsh->num_buckets];
+        total += buckets[t]->count;
     }
-    if (right < size && heap[right].distance > heap[largest].distance) {
-        largest = right;
+    if (total == 0) {
+        gv_free(buckets);
+        return 0;
     }
 
-    if (largest != idx) {
-        GV_LSHCandidate tmp = heap[idx];
-        heap[idx] = heap[largest];
-        heap[largest] = tmp;
-        heap_sift_down(heap, size, largest);
+    if (!lsh_ts_registered) {
+        GV_TLS_KEY_ENSURE(lsh_ts_once, lsh_ts_key_make);
+        pthread_setspecific(lsh_ts_key, (void *)1);
+        lsh_ts_registered = 1;
     }
-}
-
-static void heap_push(GV_LSHCandidate *heap, size_t *heap_size, size_t k,
-                     const GV_Vector *vector, float distance, size_t vec_idx) {
-    if (*heap_size < k) {
-        heap[*heap_size].vector = vector;
-        heap[*heap_size].distance = distance;
-        heap[*heap_size].vec_idx = vec_idx;
-        (*heap_size)++;
-
-        for (int i = (int)*heap_size / 2 - 1; i >= 0; --i) {
-            heap_sift_down(heap, *heap_size, (size_t)i);
+    if (storage_count > lsh_ts_visited_cap) {
+        uint32_t *nv = (uint32_t *)gv_realloc(lsh_ts_visited, storage_count * sizeof(uint32_t));
+        if (nv == NULL) {
+            gv_free(buckets);
+            return -1;
         }
-    } else if (distance < heap[0].distance) {
-        heap[0].vector = vector;
-        heap[0].distance = distance;
-        heap[0].vec_idx = vec_idx;
-        heap_sift_down(heap, *heap_size, 0);
+        memset(nv + lsh_ts_visited_cap, 0, (storage_count - lsh_ts_visited_cap) * sizeof(uint32_t));
+        lsh_ts_visited = nv;
+        lsh_ts_visited_cap = storage_count;
     }
+    if (++lsh_ts_epoch == 0) {
+        memset(lsh_ts_visited, 0, lsh_ts_visited_cap * sizeof(uint32_t));
+        lsh_ts_epoch = 1;
+    }
+
+    size_t *cands = (size_t *)gv_alloc(total * sizeof(size_t));
+    if (cands == NULL) {
+        gv_free(buckets);
+        return -1;
+    }
+    size_t n = 0;
+    for (size_t t = 0; t < nt; ++t) {
+        for (size_t i = 0; i < buckets[t]->count; ++i) {
+            size_t vec_idx = buckets[t]->indices[i];
+            if (vec_idx >= storage_count || lsh_ts_visited[vec_idx] == lsh_ts_epoch) continue;
+            lsh_ts_visited[vec_idx] = lsh_ts_epoch;
+            if (soa_storage_is_deleted(lsh->storage, vec_idx) == 0) cands[n++] = vec_idx;
+        }
+    }
+    gv_free(buckets);
+    *out = cands;
+    *out_count = n;
+    return 0;
 }
 
 int lsh_search(void *index, const GV_Vector *query, size_t k,
                   GV_SearchResult *results, GV_DistanceType distance_type,
                   const char *filter_key, const char *filter_value) {
-    if (index == NULL || query == NULL || results == NULL || k == 0) {
+    if (index == NULL || query == NULL || results == NULL) {
         return -1;
     }
 
     GV_LSHIndex *lsh = (GV_LSHIndex *)index;
-    if (query->dimension != lsh->dimension) {
+    if (query->dimension != lsh->dimension || (unsigned)distance_type > GV_DISTANCE_JACCARD) {
         return -1;
     }
 
     size_t storage_count = soa_storage_count(lsh->storage);
-    if (storage_count == 0) {
+    if (storage_count == 0 || k == 0) {
         return 0;
     }
 
-    int *seen = (int *)gv_calloc(storage_count, sizeof(int));
-    if (seen == NULL) {
-        return -1;
-    }
-
-    size_t *candidates = (size_t *)gv_alloc(storage_count * sizeof(size_t));
-    if (candidates == NULL) {
-        gv_free(seen);
-        return -1;
-    }
+    size_t *candidates = NULL;
     size_t candidate_count = 0;
-
-    for (size_t t = 0; t < lsh->config.num_tables; ++t) {
-        uint32_t hash = hash_vector(query->data, lsh->dimension, lsh->hyperplanes,
-                                     lsh->offsets, lsh->effective_bucket_width,
-                                     t, lsh->config.num_hash_bits);
-        uint32_t bucket_idx = hash % lsh->num_buckets;
-
-        GV_LSHBucket *bucket = &lsh->tables[t][bucket_idx];
-        for (size_t i = 0; i < bucket->count; ++i) {
-            size_t vec_idx = bucket->indices[i];
-            if (vec_idx < storage_count && !seen[vec_idx]) {
-                if (soa_storage_is_deleted(lsh->storage, vec_idx) == 0) {
-                    seen[vec_idx] = 1;
-                    candidates[candidate_count++] = vec_idx;
-                }
-            }
-        }
+    if (lsh_collect_candidates(lsh, query->data, storage_count, &candidates, &candidate_count) != 0) {
+        return -1;
     }
-
-    gv_free(seen);
 
     if (candidate_count == 0) {
         gv_free(candidates);
@@ -380,102 +392,69 @@ int lsh_search(void *index, const GV_Vector *query, size_t k,
         };
 
         float dist = distance(&temp_vec, query, distance_type);
-        if (dist < 0.0f) continue;
 
-        heap_push(heap, &heap_size, k, &temp_vec, dist, vec_idx);
+        lsh_heap_push(heap, &heap_size, k, (GV_LSHCandidate){ .dist = dist, .vec_idx = vec_idx });
     }
 
     gv_free(candidates);
 
-    GV_LSHCandidate *sorted = (GV_LSHCandidate *)gv_alloc(heap_size * sizeof(GV_LSHCandidate));
-    if (sorted == NULL) {
-        gv_free(heap);
-        return -1;
-    }
-    memcpy(sorted, heap, heap_size * sizeof(GV_LSHCandidate));
-    gv_free(heap);
+    qsort(heap, heap_size, sizeof(GV_LSHCandidate), compare_candidates);
 
-    qsort(sorted, heap_size, sizeof(GV_LSHCandidate), compare_candidates);
-
+    size_t out = 0;
     for (size_t i = 0; i < heap_size; ++i) {
-        size_t sidx = sorted[i].vec_idx;
+        size_t sidx = heap[i].vec_idx;
         const float *sdata = soa_storage_get_data(lsh->storage, sidx);
         if (sdata == NULL) continue;
 
         GV_Vector *result_vec = vector_create_from_data(lsh->dimension, sdata);
         if (result_vec == NULL) {
-            for (size_t j = 0; j < i; ++j) {
+            for (size_t j = 0; j < out; ++j) {
                 if (results[j].vector != NULL) {
                     vector_destroy((GV_Vector *)results[j].vector);
                 }
             }
-            gv_free(sorted);
+            gv_free(heap);
             return -1;
         }
 
         GV_Metadata *orig_metadata = soa_storage_get_metadata(lsh->storage, sidx);
         result_vec->metadata = metadata_copy(orig_metadata);
 
-        results[i].vector = result_vec;
-        results[i].sparse_vector = NULL;
-        results[i].is_sparse = 0;
-        results[i].distance = sorted[i].distance;
-        results[i].id = sidx;
+        results[out].vector = result_vec;
+        results[out].sparse_vector = NULL;
+        results[out].is_sparse = 0;
+        results[out].distance = heap[i].dist;
+        results[out].id = sidx;
+        out++;
     }
 
-    gv_free(sorted);
-    return (int)heap_size;
+    gv_free(heap);
+    return (int)out;
 }
 
 int lsh_range_search(void *index, const GV_Vector *query, float radius,
                         GV_SearchResult *results, size_t max_results,
                         GV_DistanceType distance_type,
                         const char *filter_key, const char *filter_value) {
-    if (index == NULL || query == NULL || results == NULL || max_results == 0) {
+    if (index == NULL || query == NULL || results == NULL) {
         return -1;
     }
 
     GV_LSHIndex *lsh = (GV_LSHIndex *)index;
-    if (query->dimension != lsh->dimension) {
+    if (query->dimension != lsh->dimension || (unsigned)distance_type > GV_DISTANCE_JACCARD) {
         return -1;
     }
 
     size_t storage_count = soa_storage_count(lsh->storage);
-    if (storage_count == 0) {
+    if (storage_count == 0 || max_results == 0) {
         return 0;
     }
 
-    int *seen = (int *)gv_calloc(storage_count, sizeof(int));
-    if (seen == NULL) {
-        return -1;
-    }
-
-    size_t *candidates = (size_t *)gv_alloc(storage_count * sizeof(size_t));
-    if (candidates == NULL) {
-        gv_free(seen);
-        return -1;
-    }
+    size_t *candidates = NULL;
     size_t candidate_count = 0;
-
-    for (size_t t = 0; t < lsh->config.num_tables; ++t) {
-        uint32_t hash = hash_vector(query->data, lsh->dimension, lsh->hyperplanes,
-                                     lsh->offsets, lsh->effective_bucket_width,
-                                     t, lsh->config.num_hash_bits);
-        uint32_t bucket_idx = hash % lsh->num_buckets;
-
-        GV_LSHBucket *bucket = &lsh->tables[t][bucket_idx];
-        for (size_t i = 0; i < bucket->count; ++i) {
-            size_t vec_idx = bucket->indices[i];
-            if (vec_idx < storage_count && !seen[vec_idx]) {
-                if (soa_storage_is_deleted(lsh->storage, vec_idx) == 0) {
-                    seen[vec_idx] = 1;
-                    candidates[candidate_count++] = vec_idx;
-                }
-            }
-        }
+    if (lsh_collect_candidates(lsh, query->data, storage_count, &candidates, &candidate_count) != 0) {
+        return -1;
     }
-
-    gv_free(seen);
 
     if (candidate_count == 0) {
         gv_free(candidates);
@@ -504,7 +483,7 @@ int lsh_range_search(void *index, const GV_Vector *query, float radius,
         };
 
         float dist = distance(&temp_vec, query, distance_type);
-        if (dist < 0.0f || dist > radius) continue;
+        if (!(dist <= radius)) continue;
 
         GV_Vector *result_vec = vector_create_from_data(lsh->dimension, data);
         if (result_vec == NULL) {
@@ -806,6 +785,15 @@ int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
     if (read_floats(in, &config.bucket_width, 1) != 0) {
         return -1;
     }
+    size_t planes_chk = 0, plane_floats = 0;
+    if (config.num_tables == 0 || config.num_tables > 1024 ||
+        config.num_hash_bits == 0 || config.num_hash_bits > 64 ||
+        !(config.bucket_width > 0.0f) || !isfinite(config.bucket_width) ||
+        __builtin_mul_overflow(config.num_tables, config.num_hash_bits, &planes_chk) ||
+        __builtin_mul_overflow(planes_chk, dimension, &plane_floats) ||
+        plane_floats > SIZE_MAX / sizeof(float)) {
+        return -1;
+    }
 
     GV_LSHIndex *lsh = (GV_LSHIndex *)lsh_create(dimension, &config, NULL);
     if (lsh == NULL) {
@@ -813,7 +801,8 @@ int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
     }
 
     /* Read saved effective_bucket_width and override the computed one */
-    if (read_floats(in, &lsh->effective_bucket_width, 1) != 0) {
+    if (read_floats(in, &lsh->effective_bucket_width, 1) != 0 ||
+        !(lsh->effective_bucket_width > 0.0f) || !isfinite(lsh->effective_bucket_width)) {
         lsh_destroy(lsh);
         return -1;
     }
@@ -892,7 +881,10 @@ int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
                                                lsh->offsets, lsh->effective_bucket_width,
                                                t, lsh->config.num_hash_bits);
                     uint32_t bucket_idx = hash % lsh->num_buckets;
-                    bucket_add(&lsh->tables[t][bucket_idx], vec_idx);
+                    if (bucket_add(&lsh->tables[t][bucket_idx], vec_idx) != 0) {
+                        lsh_destroy(lsh);
+                        return -1;
+                    }
                 }
             }
         }
@@ -900,5 +892,31 @@ int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
 
     *index_ptr = lsh;
     (void)version;
+    return 0;
+}
+
+GV_SoAStorage *lsh_get_storage(const void *index) {
+    return index ? ((const GV_LSHIndex *)index)->storage : NULL;
+}
+
+int lsh_get_config(const void *index, GV_LSHConfig *out) {
+    if (index == NULL || out == NULL) return -1;
+    *out = ((const GV_LSHIndex *)index)->config;
+    return 0;
+}
+
+int lsh_index_storage_rows(void *index) {
+    if (index == NULL) return -1;
+    GV_LSHIndex *lsh = (GV_LSHIndex *)index;
+    size_t n = soa_storage_count(lsh->storage);
+    for (size_t i = 0; i < n; ++i) {
+        const float *data = soa_storage_get_data(lsh->storage, i);
+        if (data == NULL) return -1;
+        for (size_t t = 0; t < lsh->config.num_tables; ++t) {
+            uint32_t hash = hash_vector(data, lsh->dimension, lsh->hyperplanes, lsh->offsets,
+                                        lsh->effective_bucket_width, t, lsh->config.num_hash_bits);
+            if (bucket_add(&lsh->tables[t][hash % lsh->num_buckets], i) != 0) return -1;
+        }
+    }
     return 0;
 }

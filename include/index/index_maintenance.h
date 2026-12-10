@@ -42,7 +42,7 @@ int ivfdisk_maintenance_run(GV_IVFDiskIndex *index,
                             GV_IVFDiskMaintenanceStats *stats);
 
 /**
- * Lazy merge on read path: compact a head when live_ratio or segment count warrants it.
+ * Compact a head when live_ratio or segment count warrants it; caller holds the write lock.
  * @return 1 if merge ran, 0 if not needed, -1 on error.
  */
 int ivfdisk_maintenance_maybe_merge_head(GV_IVFDiskIndex *index, uint64_t head_id,

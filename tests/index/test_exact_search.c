@@ -29,7 +29,7 @@ static int test_exact_knn_zero_k(void) {
     GV_Vector query = { .dimension = DIM, .data = (float[]){1,0,0,0}, .metadata = NULL };
     GV_SearchResult results[3] = {0};
     int rc = exact_knn_search_vectors(NULL, 0, &query, 0, results, GV_DISTANCE_EUCLIDEAN);
-    ASSERT(rc == -1, "zero k fails");
+    ASSERT(rc == 0, "zero k returns no results");
     return 0;
 }
 

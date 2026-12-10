@@ -10,53 +10,82 @@
 #include "index/ivfturboquant.h"
 #include "storage/database.h"
 
+#include "index/ivf_base.h"
+#include "core/memory.h"
+
+typedef struct {
+    float (*inertia)(const void *index);
+    float *(*snapshot)(const void *index, size_t *count);
+    size_t (*nlist)(const void *index);
+    int (*apply)(void *index, const float *centroids, size_t nlist);
+} IvfRetrainOps;
+
+static const IvfRetrainOps *ivf_retrain_ops(GV_IndexType type) {
+    static const IvfRetrainOps flat = {ivfflat_compute_inertia, ivfflat_snapshot_live,
+                                       ivfflat_nlist, ivfflat_apply_centroids};
+    static const IvfRetrainOps sq8 = {ivfsq8_compute_inertia, ivfsq8_snapshot_live,
+                                      ivfsq8_nlist, ivfsq8_apply_centroids};
+    static const IvfRetrainOps tq = {ivfturboquant_compute_inertia, ivfturboquant_snapshot_live,
+                                     ivfturboquant_nlist, ivfturboquant_apply_centroids};
+    switch (type) {
+        case GV_INDEX_TYPE_IVFFLAT: return &flat;
+        case GV_INDEX_TYPE_IVFSQ8: return &sq8;
+        case GV_INDEX_TYPE_IVFTURBOQUANT: return &tq;
+        default: return NULL;
+    }
+}
+
 /**
  * Compute current inertia for the IVF index stored in db->hnsw_index.
  * Returns -1.0f if the index type is not a supported IVF variant.
  */
 static float db_compute_ivf_inertia(GV_Database *db) {
     if (!db) return -1.0f;
-    switch (db->index_type) {
-        case GV_INDEX_TYPE_IVFFLAT:
-            return ivfflat_compute_inertia(db->hnsw_index);
-        /* Other IVF types have no drift data, so no automatic retrain is
-         * triggered via the drift path (they can still be triggered manually). */
-        default:
-            return -1.0f;
-    }
+    const IvfRetrainOps *ops = ivf_retrain_ops(db->index_type);
+    return ops ? ops->inertia(db->hnsw_index) : -1.0f;
 }
 
-/**
- * Run a synchronous retrain on the IVF index using the configured iters.
- * Caller must NOT hold db->rwlock when calling this.
- */
+/** Retrain the IVF coarse centroids; the caller must not hold db->rwlock. */
 static int db_do_ivf_retrain(GV_Database *db) {
     if (!db) return -1;
 
-    /* For IVFFLAT the retrain is fully in-place under the write lock. */
-    pthread_rwlock_wrlock(&db->rwlock);
+    pthread_rwlock_rdlock(&db->rwlock);
+    const IvfRetrainOps *ops = ivf_retrain_ops(db->index_type);
+    void *index = db->hnsw_index;
+    GV_IndexType type = db->index_type;
+    size_t live = 0, nlist = 0;
+    float *snap = NULL;
+    if (ops && index) {
+        nlist = ops->nlist(index);
+        snap = ops->snapshot(index, &live);
+    }
+    size_t dim = db->dimension;
+    pthread_rwlock_unlock(&db->rwlock);
+    if (!snap) return -1;
 
     int rc = -1;
-    switch (db->index_type) {
-        case GV_INDEX_TYPE_IVFFLAT: {
-            rc = ivfflat_retrain(db->hnsw_index, 10);
+    float *centroids = NULL;
+    size_t cbytes;
+    if (live >= nlist && nlist > 0 && ivf_mul3_size(nlist, dim, sizeof(float), &cbytes) == 0) {
+        centroids = (float *)gv_alloc(cbytes);
+    }
+    if (centroids && ivf_train_centroids(snap, live, dim, nlist, 10, centroids) == 0) {
+        pthread_rwlock_wrlock(&db->rwlock);
+        if (db->hnsw_index == index && db->index_type == type && ops->nlist(index) == nlist) {
+            rc = ops->apply(index, centroids, nlist);
             if (rc == 0) {
-                /* Record new inertia as the post-retrain baseline */
-                float new_inertia = ivfflat_compute_inertia(db->hnsw_index);
+                float new_inertia = ops->inertia(index);
                 pthread_mutex_lock(&db->retrain_mutex);
                 db->initial_inertia = (new_inertia > 0.0f) ? new_inertia : db->initial_inertia;
                 db->inserts_since_retrain = 0;
                 db->last_retrain_drift = 1.0f;
                 pthread_mutex_unlock(&db->retrain_mutex);
             }
-            break;
         }
-        default:
-            rc = -1;
-            break;
+        pthread_rwlock_unlock(&db->rwlock);
     }
-
-    pthread_rwlock_unlock(&db->rwlock);
+    gv_free(centroids);
+    gv_free(snap);
     return rc;
 }
 
@@ -74,25 +103,20 @@ static void *retrain_thread_fn(void *arg) {
 float ivf_retrain_check_drift(GV_Database *db) {
     if (!db) return -1.0f;
 
+    pthread_rwlock_rdlock(&db->rwlock);
     float current_inertia = db_compute_ivf_inertia(db);
+    pthread_rwlock_unlock(&db->rwlock);
     if (current_inertia < 0.0f) return -1.0f;
 
     pthread_mutex_lock(&db->retrain_mutex);
-    float initial = db->initial_inertia;
-    pthread_mutex_unlock(&db->retrain_mutex);
-
-    if (initial <= 0.0f) {
-        /* Record initial inertia on first call */
-        pthread_mutex_lock(&db->retrain_mutex);
+    db->inserts_since_retrain = 0;
+    float drift = 1.0f;
+    if (db->initial_inertia <= 0.0f) {
         db->initial_inertia = current_inertia;
-        pthread_mutex_unlock(&db->retrain_mutex);
-        return 1.0f; /* drift ratio = 1.0 (no drift yet) */
+    } else {
+        drift = current_inertia / db->initial_inertia;
+        db->last_retrain_drift = drift;
     }
-
-    float drift = current_inertia / initial;
-
-    pthread_mutex_lock(&db->retrain_mutex);
-    db->last_retrain_drift = drift;
     pthread_mutex_unlock(&db->retrain_mutex);
 
     return drift;

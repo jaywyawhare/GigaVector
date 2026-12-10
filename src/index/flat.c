@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include "core/memory.h"
 #include <stdlib.h>
@@ -76,10 +77,11 @@ static int flat_search_impl(void *index, const GV_Vector *query, size_t k,
                    GV_SearchResult *results, GV_DistanceType distance_type,
                    const char *filter_key, const char *filter_value,
                    int copy_vectors) {
-    if (!index || !query || !results || k == 0) return -1;
+    if (!index || !query || !results) return -1;
     GV_FlatIndex *idx = (GV_FlatIndex *)index;
 
-    if (query->dimension != idx->dimension) return -1;
+    if (query->dimension != idx->dimension || (unsigned)distance_type > GV_DISTANCE_JACCARD) return -1;
+    if (k == 0) return 0;
 
     size_t count = idx->storage->count;
     if (count == 0) return 0;
@@ -100,23 +102,28 @@ static int flat_search_impl(void *index, const GV_Vector *query, size_t k,
         const float *qd = query->data;
         size_t bi = 0, bidx[4];
         const float *bp[4];
-        for (size_t i = 0; i < count; i++) {
-            if (soa_storage_is_deleted(idx->storage, i) == 1) continue;
-            if (filter_key && filter_value) {
-                GV_Metadata *meta = soa_storage_get_metadata(idx->storage, i);
-                if (!metadata_match(meta, filter_key, filter_value)) continue;
-            }
-            bidx[bi] = i;
-            bp[bi] = soa_storage_get_data(idx->storage, i);
-            if (++bi == 4) {
-                float d0, d1, d2, d3;
-                gv_distance_batch4(qd, bp[0], bp[1], bp[2], bp[3],
-                                   idx->dimension, distance_type, &d0, &d1, &d2, &d3);
-                flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d0, bidx[0]});
-                flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d1, bidx[1]});
-                flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d2, bidx[2]});
-                flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d3, bidx[3]});
-                bi = 0;
+        size_t run = 0;
+        for (size_t i = 0; i < count; i += run) {
+            size_t off;
+            const GV_SoASegment *g = soa_storage_seg(idx->storage, i, &off);
+            if (soa_storage_run(idx->storage, i, &run) == NULL) break;
+            for (size_t r = 0; r < run; r++, off++) {
+                if (g->deleted[off]) continue;
+                if (filter_key && filter_value && !metadata_match(g->metadata[off], filter_key, filter_value)) {
+                    continue;
+                }
+                bidx[bi] = i + r;
+                bp[bi] = g->data + off * idx->dimension;
+                if (++bi == 4) {
+                    float d0, d1, d2, d3;
+                    gv_distance_batch4(qd, bp[0], bp[1], bp[2], bp[3],
+                                       idx->dimension, distance_type, &d0, &d1, &d2, &d3);
+                    flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d0, bidx[0]});
+                    flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d1, bidx[1]});
+                    flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d2, bidx[2]});
+                    flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d3, bidx[3]});
+                    bi = 0;
+                }
             }
         }
         for (size_t r = 0; r < bi; r++) {
@@ -188,10 +195,12 @@ int flat_range_search(void *index, const GV_Vector *query, float radius,
                          GV_SearchResult *results, size_t max_results,
                          GV_DistanceType distance_type,
                          const char *filter_key, const char *filter_value) {
-    if (!index || !query || !results || max_results == 0 || radius < 0.0f) return -1;
+    if (!index || !query || !results || isnan(radius) ||
+        (radius < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT)) return -1;
     GV_FlatIndex *idx = (GV_FlatIndex *)index;
 
-    if (query->dimension != idx->dimension) return -1;
+    if (query->dimension != idx->dimension || (unsigned)distance_type > GV_DISTANCE_JACCARD) return -1;
+    if (max_results == 0) return 0;
 
     size_t count = idx->storage->count;
     size_t found = 0;
@@ -284,6 +293,7 @@ int flat_save(const void *index, FILE *out, uint32_t version) {
     if (write_u32(out, (uint32_t)idx->dimension) != 0) return -1;
     if (write_u32(out, (uint32_t)idx->config.use_simd) != 0) return -1;
 
+    if (idx->storage->count > UINT32_MAX) return -1;
     uint32_t count = (uint32_t)idx->storage->count;
     if (write_u32(out, count) != 0) return -1;
 
@@ -321,7 +331,7 @@ int flat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
     if (read_u32(in, &use_simd) != 0) return -1;
     if (read_u32(in, &count) != 0) return -1;
 
-    if (dimension != 0 && dimension != (size_t)file_dim) return -1;
+    if (file_dim == 0 || (dimension != 0 && dimension != (size_t)file_dim)) return -1;
 
     GV_FlatConfig config = { .use_simd = (int)use_simd };
     void *index = flat_create((size_t)file_dim, &config, NULL);
@@ -373,5 +383,15 @@ int flat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
     }
 
     *index_ptr = index;
+    return 0;
+}
+
+GV_SoAStorage *flat_get_storage(const void *index) {
+    return index ? ((const GV_FlatIndex *)index)->storage : NULL;
+}
+
+int flat_get_config(const void *index, GV_FlatConfig *out) {
+    if (index == NULL || out == NULL) return -1;
+    *out = ((const GV_FlatIndex *)index)->config;
     return 0;
 }

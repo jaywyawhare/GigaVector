@@ -42,6 +42,12 @@ typedef struct {
 typedef struct { float dist; size_t idx; } GV_PQHeapItem;
 GV_HEAP_DEFINE(pq_heap, GV_PQHeapItem)
 
+/** Order heap items by ascending distance. */
+static int pq_item_cmp(const void *a, const void *b) {
+    float da = ((const GV_PQHeapItem *)a)->dist, db = ((const GV_PQHeapItem *)b)->dist;
+    return (da > db) - (da < db);
+}
+
 /* Squared Euclidean distance between sub-vectors */
 static float pq_subvec_distance_sq(const float *a, const float *b, size_t dsub) {
     float sum = 0.0f;
@@ -288,223 +294,185 @@ int pq_insert(void *index, GV_Vector *vector) {
     return 0;
 }
 
-int pq_search(void *index, const GV_Vector *query, size_t k,
-                 GV_SearchResult *results, GV_DistanceType distance_type,
-                 const char *filter_key, const char *filter_value) {
-    if (!index || !query || !results || k == 0) return -1;
-    GV_PQIndex *idx = (GV_PQIndex *)index;
-
-    if (!idx->trained) return -1;
-    if (query->dimension != idx->dimension) return -1;
-
-    float *distance_table = (float *)gv_alloc(idx->m * idx->ksub * sizeof(float));
-    if (!distance_table) return -1;
-
-    /* Rotate the query into OPQ space so its sub-vectors align with the codebooks. */
+/** @brief Fill the m x ksub ADC table of squared sub-vector distances for @p query. */
+static int pq_build_adc_table(const GV_PQIndex *idx, const GV_Vector *query, float *table) {
     const float *qdata = query->data;
     float *qrot = NULL;
     if (idx->opq) {
         qrot = (float *)gv_alloc(idx->dimension * sizeof(float));
-        if (!qrot) { gv_free(distance_table); return -1; }
+        if (!qrot) return -1;
         opq_rotate(idx->opq, query->data, qrot);
         qdata = qrot;
     }
-
     for (size_t m_i = 0; m_i < idx->m; m_i++) {
         const float *query_subvec = &qdata[m_i * idx->dsub];
         const float *subcodebook = &idx->codebooks[m_i * idx->ksub * idx->dsub];
-
         for (size_t k_i = 0; k_i < idx->ksub; k_i++) {
-            float dist_sq = pq_subvec_distance_sq(query_subvec, &subcodebook[k_i * idx->dsub], idx->dsub);
-            distance_table[m_i * idx->ksub + k_i] = dist_sq;
+            table[m_i * idx->ksub + k_i] =
+                pq_subvec_distance_sq(query_subvec, &subcodebook[k_i * idx->dsub], idx->dsub);
         }
     }
     gv_free(qrot);
+    return 0;
+}
 
-    size_t oversample_k = k * GV_PQ_RERANK_FACTOR;
-    if (oversample_k > idx->entry_count) oversample_k = idx->entry_count;
-    if (oversample_k < k) oversample_k = k;
+static float pq_adc_distance(const GV_PQIndex *idx, const float *table, size_t entry) {
+    float d = 0.0f;
+    const uint8_t *codes = idx->entries[entry].codes;
+    for (size_t m_i = 0; m_i < idx->m; m_i++) d += table[m_i * idx->ksub + codes[m_i]];
+    return d;
+}
 
-    GV_PQHeapItem *heap = (GV_PQHeapItem *)gv_alloc(oversample_k * sizeof(GV_PQHeapItem));
-    if (!heap) {
-        gv_free(distance_table);
-        return -1;
+static int pq_entry_live(const GV_PQIndex *idx, size_t i, const char *filter_key,
+                         const char *filter_value) {
+    if (idx->entries[i].deleted) return 0;
+    if (filter_key && filter_value && !metadata_match(idx->entries[i].metadata, filter_key, filter_value)) {
+        return 0;
     }
-    size_t heap_size = 0;
+    return 1;
+}
 
-    for (size_t i = 0; i < idx->entry_count; i++) {
-        if (idx->entries[i].deleted) continue;
+static float pq_exact_distance(const GV_PQIndex *idx, size_t entry, const GV_Vector *query,
+                               GV_DistanceType distance_type) {
+    GV_Vector raw = { .data = idx->entries[entry].raw_data, .dimension = idx->dimension, .metadata = NULL };
+    return distance(&raw, query, distance_type);
+}
 
-        if (filter_key && filter_value) {
-            if (!metadata_match(idx->entries[i].metadata, filter_key, filter_value)) {
-                continue;
-            }
+static void pq_emit_result(const GV_PQIndex *idx, size_t entry, float dist, GV_SearchResult *out) {
+    GV_Vector *v = vector_create_from_data(idx->dimension, idx->entries[entry].raw_data);
+    if (v) vector_apply_metadata(v, idx->entries[entry].metadata);
+    out->vector = v;
+    out->distance = dist;
+    out->is_sparse = 0;
+    out->sparse_vector = NULL;
+    out->id = entry;
+}
+
+/** @brief k-NN over the PQ index, by ADC with exact rerank or by exact scan when @p exact is set. */
+static int pq_knn_impl(void *index, const GV_Vector *query, size_t k, GV_SearchResult *results,
+                       GV_DistanceType distance_type, const char *filter_key,
+                       const char *filter_value, int exact) {
+    if (!index || !query || !results) return -1;
+    GV_PQIndex *idx = (GV_PQIndex *)index;
+
+    if (query->dimension != idx->dimension || (unsigned)distance_type > GV_DISTANCE_JACCARD) return -1;
+    if (k == 0) return 0;
+    if (!idx->trained || idx->entry_count == 0) return 0;
+
+    GV_PQHeapItem *candidates = (GV_PQHeapItem *)gv_alloc(k * sizeof(GV_PQHeapItem));
+    if (!candidates) return -1;
+    size_t cand_count = 0;
+
+    if (exact) {
+        for (size_t i = 0; i < idx->entry_count; i++) {
+            if (!pq_entry_live(idx, i, filter_key, filter_value)) continue;
+            float d = pq_exact_distance(idx, i, query, distance_type);
+            if (isnan(d)) continue;
+            pq_heap_push(candidates, &cand_count, k, (GV_PQHeapItem){d, i});
         }
-
-        float dist_squared = 0.0f;
-        for (size_t m_i = 0; m_i < idx->m; m_i++) {
-            uint8_t code = idx->entries[i].codes[m_i];
-            dist_squared += distance_table[m_i * idx->ksub + code];
+    } else {
+        float *distance_table = (float *)gv_alloc(idx->m * idx->ksub * sizeof(float));
+        if (!distance_table || pq_build_adc_table(idx, query, distance_table) != 0) {
+            gv_free(distance_table);
+            gv_free(candidates);
+            return -1;
         }
-        float dist = sqrtf(dist_squared);
+        size_t oversample_k = k * GV_PQ_RERANK_FACTOR;
+        if (oversample_k > idx->entry_count) oversample_k = idx->entry_count;
+        if (oversample_k < k) oversample_k = k;
 
-        pq_heap_push(heap, &heap_size, oversample_k, (GV_PQHeapItem){dist, i});
+        GV_PQHeapItem *heap = (GV_PQHeapItem *)gv_alloc(oversample_k * sizeof(GV_PQHeapItem));
+        if (!heap) {
+            gv_free(distance_table);
+            gv_free(candidates);
+            return -1;
+        }
+        size_t heap_size = 0;
+        for (size_t i = 0; i < idx->entry_count; i++) {
+            if (!pq_entry_live(idx, i, filter_key, filter_value)) continue;
+            pq_heap_push(heap, &heap_size, oversample_k,
+                         (GV_PQHeapItem){pq_adc_distance(idx, distance_table, i), i});
+        }
+        gv_free(distance_table);
+        for (size_t i = 0; i < heap_size; i++) {
+            float d = pq_exact_distance(idx, heap[i].idx, query, distance_type);
+            pq_heap_push(candidates, &cand_count, k, (GV_PQHeapItem){d, heap[i].idx});
+        }
+        gv_free(heap);
+    }
+    qsort(candidates, cand_count, sizeof(GV_PQHeapItem), pq_item_cmp);
+
+    int n = (int)(cand_count < k ? cand_count : k);
+    for (int i = 0; i < n; i++) pq_emit_result(idx, candidates[i].idx, candidates[i].dist, &results[i]);
+    gv_free(candidates);
+    return n;
+}
+
+int pq_search(void *index, const GV_Vector *query, size_t k,
+                 GV_SearchResult *results, GV_DistanceType distance_type,
+                 const char *filter_key, const char *filter_value) {
+    return pq_knn_impl(index, query, k, results, distance_type, filter_key, filter_value, 0);
+}
+
+int pq_search_exact(void *index, const GV_Vector *query, size_t k,
+                    GV_SearchResult *results, GV_DistanceType distance_type,
+                    const char *filter_key, const char *filter_value) {
+    return pq_knn_impl(index, query, k, results, distance_type, filter_key, filter_value, 1);
+}
+
+/** @brief Range search over the PQ index, ADC-pruned unless @p exact is set. */
+static int pq_range_impl(void *index, const GV_Vector *query, float radius,
+                         GV_SearchResult *results, size_t max_results,
+                         GV_DistanceType distance_type, const char *filter_key,
+                         const char *filter_value, int exact) {
+    if (!index || !query || !results || isnan(radius) ||
+        (radius < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT)) return -1;
+    GV_PQIndex *idx = (GV_PQIndex *)index;
+
+    if (query->dimension != idx->dimension || (unsigned)distance_type > GV_DISTANCE_JACCARD) return -1;
+    if (max_results == 0) return 0;
+    if (!idx->trained || idx->entry_count == 0) return 0;
+
+    float *distance_table = NULL;
+    int adc_prune = !exact && distance_type == GV_DISTANCE_EUCLIDEAN;
+    if (adc_prune) {
+        distance_table = (float *)gv_alloc(idx->m * idx->ksub * sizeof(float));
+        if (!distance_table || pq_build_adc_table(idx, query, distance_table) != 0) {
+            gv_free(distance_table);
+            return -1;
+        }
+    }
+    float slack = radius * 1.5f;
+
+    size_t found = 0;
+    for (size_t i = 0; i < idx->entry_count && found < max_results; i++) {
+        if (!pq_entry_live(idx, i, filter_key, filter_value)) continue;
+        if (adc_prune && pq_adc_distance(idx, distance_table, i) > slack * slack) continue;
+        float exact_dist = pq_exact_distance(idx, i, query, distance_type);
+        if (!(exact_dist <= radius)) continue;
+        pq_emit_result(idx, i, exact_dist, &results[found]);
+        if (!results[found].vector) continue;
+        found++;
     }
 
     gv_free(distance_table);
-
-    size_t cand_count = heap_size;
-    GV_PQHeapItem *candidates = (GV_PQHeapItem *)gv_alloc(cand_count * sizeof(GV_PQHeapItem));
-    if (!candidates) {
-        gv_free(heap);
-        return -1;
-    }
-
-    for (size_t i = cand_count; i > 0; --i) {
-        candidates[i - 1] = heap[0];
-        heap[0] = heap[heap_size - 1];
-        heap_size--;
-        if (heap_size > 0) {
-            pq_heap_sift_down(heap, heap_size, 0);
-        }
-    }
-    gv_free(heap);
-
-    for (size_t i = 0; i < cand_count; i++) {
-        size_t entry_idx = candidates[i].idx;
-        GV_PQEntry *entry = &idx->entries[entry_idx];
-
-        GV_Vector temp_vec = {
-            .data = entry->raw_data,
-            .dimension = idx->dimension,
-            .metadata = NULL
-        };
-        float exact_dist = distance(&temp_vec, query, distance_type);
-        if (exact_dist >= 0.0f) {
-            candidates[i].dist = exact_dist;
-        }
-    }
-
-    for (size_t i = 0; i + 1 < cand_count; i++) {
-        size_t minj = i;
-        for (size_t j = i + 1; j < cand_count; j++) {
-            if (candidates[j].dist < candidates[minj].dist) minj = j;
-        }
-        if (minj != i) {
-            GV_PQHeapItem tmp = candidates[i];
-            candidates[i] = candidates[minj];
-            candidates[minj] = tmp;
-        }
-    }
-
-    int n = (int)(cand_count < k ? cand_count : k);
-    for (int i = 0; i < n; i++) {
-        size_t entry_idx = candidates[i].idx;
-        GV_PQEntry *entry = &idx->entries[entry_idx];
-
-        GV_Vector *result_vec = vector_create_from_data(idx->dimension, entry->raw_data);
-        if (result_vec) {
-            vector_apply_metadata(result_vec, entry->metadata);
-            results[i].vector = result_vec;
-            results[i].distance = candidates[i].dist;
-            results[i].is_sparse = 0;
-            results[i].sparse_vector = NULL;
-            results[i].id = entry_idx;
-        } else {
-            results[i].vector = NULL;
-            results[i].distance = candidates[i].dist;
-            results[i].is_sparse = 0;
-            results[i].sparse_vector = NULL;
-            results[i].id = entry_idx;
-        }
-    }
-
-    gv_free(candidates);
-    return n;
+    return (int)found;
 }
 
 int pq_range_search(void *index, const GV_Vector *query, float radius,
                        GV_SearchResult *results, size_t max_results,
                        GV_DistanceType distance_type,
                        const char *filter_key, const char *filter_value) {
-    if (!index || !query || !results || max_results == 0 || radius < 0.0f) return -1;
-    GV_PQIndex *idx = (GV_PQIndex *)index;
+    return pq_range_impl(index, query, radius, results, max_results, distance_type,
+                         filter_key, filter_value, 0);
+}
 
-    if (!idx->trained) return -1;
-    if (query->dimension != idx->dimension) return -1;
-
-    float *distance_table = (float *)gv_alloc(idx->m * idx->ksub * sizeof(float));
-    if (!distance_table) return -1;
-
-    const float *qdata = query->data;
-    float *qrot = NULL;
-    if (idx->opq) {
-        qrot = (float *)gv_alloc(idx->dimension * sizeof(float));
-        if (!qrot) { gv_free(distance_table); return -1; }
-        opq_rotate(idx->opq, query->data, qrot);
-        qdata = qrot;
-    }
-
-    for (size_t m_i = 0; m_i < idx->m; m_i++) {
-        const float *query_subvec = &qdata[m_i * idx->dsub];
-        const float *subcodebook = &idx->codebooks[m_i * idx->ksub * idx->dsub];
-
-        for (size_t k_i = 0; k_i < idx->ksub; k_i++) {
-            float dist = pq_subvec_distance_sq(query_subvec, &subcodebook[k_i * idx->dsub], idx->dsub);
-            distance_table[m_i * idx->ksub + k_i] = dist;
-        }
-    }
-    gv_free(qrot);
-
-    size_t found = 0;
-
-    for (size_t i = 0; i < idx->entry_count && found < max_results; i++) {
-        if (idx->entries[i].deleted) continue;
-
-        if (filter_key && filter_value) {
-            if (!metadata_match(idx->entries[i].metadata, filter_key, filter_value)) {
-                continue;
-            }
-        }
-
-        float dist_squared = 0.0f;
-        for (size_t m_i = 0; m_i < idx->m; m_i++) {
-            uint8_t code = idx->entries[i].codes[m_i];
-            dist_squared += distance_table[m_i * idx->ksub + code];
-        }
-        float approx_dist = sqrtf(dist_squared);
-
-        /* Early rejection if approximate distance exceeds radius */
-        if (approx_dist > radius * 1.5f) continue; /* Allow some slack for approximation error */
-
-        GV_PQEntry *entry = &idx->entries[i];
-        GV_Vector *result_vec = vector_create_from_data(idx->dimension, entry->raw_data);
-        if (result_vec) {
-            GV_Metadata *cur = entry->metadata;
-            while (cur) {
-                if (cur->key && cur->value) {
-                    vector_set_metadata(result_vec, cur->key, cur->value);
-                }
-                cur = cur->next;
-            }
-
-            float exact_dist = distance(query, result_vec, distance_type);
-
-            if (exact_dist <= radius) {
-                results[found].vector = result_vec;
-                results[found].distance = exact_dist;
-                results[found].is_sparse = 0;
-                results[found].sparse_vector = NULL;
-                results[found].id = i;
-                found++;
-            } else {
-                vector_destroy(result_vec);
-            }
-        }
-    }
-
-    gv_free(distance_table);
-    return (int)found;
+int pq_range_search_exact(void *index, const GV_Vector *query, float radius,
+                          GV_SearchResult *results, size_t max_results,
+                          GV_DistanceType distance_type,
+                          const char *filter_key, const char *filter_value) {
+    return pq_range_impl(index, query, radius, results, max_results, distance_type,
+                         filter_key, filter_value, 1);
 }
 
 int pq_is_trained(const void *index) {
@@ -570,6 +538,7 @@ int pq_save(const void *index, FILE *out, uint32_t version) {
     size_t codebook_size = idx->m * idx->ksub * idx->dsub;
     if (fwrite(idx->codebooks, sizeof(float), codebook_size, out) != codebook_size) return -1;
 
+    if (idx->entry_count > UINT32_MAX || idx->dimension > UINT32_MAX) return -1;
     if (write_u32(out, (uint32_t)idx->entry_count) != 0) return -1;
 
     for (size_t i = 0; i < idx->entry_count; i++) {
@@ -613,7 +582,8 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
     if (read_u32(in, &train_iters) != 0) return -1;
     if (read_u32(in, &trained) != 0) return -1;
 
-    if (dimension != 0 && dimension != (size_t)file_dim) return -1;
+    if (file_dim == 0 || (dimension != 0 && dimension != (size_t)file_dim)) return -1;
+    if (trained > 1) return -1;
 
     GV_PQConfig config = {
         .m = (size_t)m,
@@ -630,8 +600,13 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
     uint32_t has_opq = 0;
     if (read_u32(in, &has_opq) != 0) { pq_destroy(index); return -1; }
     if (has_opq) {
-        size_t rsz = (size_t)file_dim * (size_t)file_dim;
-        float *R = (float *)gv_alloc(rsz * sizeof(float));
+        size_t rsz = 0, rbytes = 0;
+        if (has_opq != 1 || __builtin_mul_overflow((size_t)file_dim, (size_t)file_dim, &rsz) ||
+            __builtin_mul_overflow(rsz, sizeof(float), &rbytes)) {
+            pq_destroy(index);
+            return -1;
+        }
+        float *R = (float *)gv_alloc(rbytes);
         if (!R || fread(R, sizeof(float), rsz, in) != rsz) { gv_free(R); pq_destroy(index); return -1; }
         idx->opq = opq_from_matrix((size_t)file_dim, R);
         gv_free(R);
@@ -654,7 +629,12 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
     }
 
     if (entry_count > idx->entry_capacity) {
-        GV_PQEntry *new_entries = (GV_PQEntry *)gv_realloc(idx->entries, entry_count * sizeof(GV_PQEntry));
+        size_t ebytes = 0;
+        if (__builtin_mul_overflow((size_t)entry_count, sizeof(GV_PQEntry), &ebytes)) {
+            pq_destroy(index);
+            return -1;
+        }
+        GV_PQEntry *new_entries = (GV_PQEntry *)gv_realloc(idx->entries, ebytes);
         if (!new_entries) {
             pq_destroy(index);
             return -1;
@@ -675,6 +655,7 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
         if (read_u32(in, &deleted) != 0) { pq_destroy(index); return -1; }
         if (read_u32(in, &id) != 0) { pq_destroy(index); return -1; }
 
+        if (deleted > 1) { pq_destroy(index); return -1; }
         entry->deleted = (int)deleted;
         entry->id = (size_t)id;
 
@@ -766,4 +747,8 @@ void pq_destroy(void *index) {
     gv_free(idx->entries);
 
     gv_free(idx);
+}
+
+size_t pq_next_id(const void *index) {
+    return index ? ((const GV_PQIndex *)index)->entry_count : 0;
 }

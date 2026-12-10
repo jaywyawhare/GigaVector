@@ -6,7 +6,9 @@
 #include <float.h>
 #include <stdint.h>
 
-#if defined(__AVX2__)
+#include "core/config.h"
+#include "core/simd_target.h"
+#if GV_HAVE_TARGET_AVX2
 #include <immintrin.h>
 #endif
 #include "index/codebook.h"
@@ -18,14 +20,22 @@
 #define GV_CODEBOOK_MAGIC_3 'B'
 #define GV_CODEBOOK_VERSION  1
 
-static float subvec_dist_sq(const float *a, const float *b, size_t len) {
-    /* k-means assignment calls this count*ksub times per iteration per
-     * subquantizer - the dominant cost of PQ/IVFPQ training. Vectorized where
-     * the compiler has AVX2 (Makefile -mavx2/-march=native builds); the scalar
-     * tail/fallback keeps generic and non-x86 builds correct. */
+typedef float (*subvec_dist_fn)(const float *a, const float *b, size_t len);
+
+/** Scalar squared L2 between two sub-vectors. */
+static float subvec_dist_sq_scalar(const float *a, const float *b, size_t len) {
     float sum = 0.0f;
+    for (size_t i = 0; i < len; i++) {
+        float d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+}
+
+#if GV_HAVE_TARGET_AVX2
+/** AVX2/FMA squared L2 between two sub-vectors. */
+GV_TARGET_AVX2 static float subvec_dist_sq_avx2(const float *a, const float *b, size_t len) {
     size_t i = 0;
-#if defined(__AVX2__)
     __m256 acc = _mm256_setzero_ps();
     for (; i + 8 <= len; i += 8) {
         __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
@@ -35,13 +45,22 @@ static float subvec_dist_sq(const float *a, const float *b, size_t len) {
     __m128 s = _mm_add_ps(lo, hi);
     s = _mm_hadd_ps(s, s);
     s = _mm_hadd_ps(s, s);
-    sum = _mm_cvtss_f32(s);
-#endif
+    float sum = _mm_cvtss_f32(s);
     for (; i < len; i++) {
         float d = a[i] - b[i];
         sum += d * d;
     }
     return sum;
+}
+#endif
+
+/** Pick the sub-vector distance kernel for this CPU and sub-vector length. */
+static subvec_dist_fn subvec_dist_resolve(size_t len) {
+#if GV_HAVE_TARGET_AVX2
+    if (len >= 8 && gv_cpu_has_avx2_fma()) return subvec_dist_sq_avx2;
+#endif
+    (void)len;
+    return subvec_dist_sq_scalar;
 }
 
 /* Simple xorshift32 PRNG (deterministic, no global state) */
@@ -103,6 +122,7 @@ static void kmeans_subspace(float *codebook, const float *subvecs,
         return;
     }
 
+    subvec_dist_fn subvec_dist_sq = subvec_dist_resolve(dsub);
     for (size_t it = 0; it < iters; it++) {
 
         for (size_t i = 0; i < count; i++) {
@@ -214,6 +234,7 @@ int codebook_encode(const GV_Codebook *cb, const float *vector,
     if (!cb || !vector || !codes) return -1;
     if (!cb->trained) return -1;
 
+    subvec_dist_fn subvec_dist_sq = subvec_dist_resolve(cb->dsub);
     for (size_t mi = 0; mi < cb->m; mi++) {
         const float *subvec = &vector[mi * cb->dsub];
         const float *sub_codebook = &cb->centroids[mi * cb->ksub * cb->dsub];
@@ -264,6 +285,7 @@ float codebook_distance_adc(const GV_Codebook *cb, const float *query,
     float *table = (float *)gv_alloc(cb->m * cb->ksub * sizeof(float));
     if (!table) return -1.0f;
 
+    subvec_dist_fn subvec_dist_sq = subvec_dist_resolve(cb->dsub);
     for (size_t mi = 0; mi < cb->m; mi++) {
         const float *q_sub = &query[mi * cb->dsub];
         const float *sub_codebook = &cb->centroids[mi * cb->ksub * cb->dsub];
@@ -329,6 +351,7 @@ GV_Codebook *codebook_load_fp(FILE *in) {
     if (read_u32(in, &m)         != 0) return NULL;
     if (read_u8(in, &nbits)      != 0) return NULL;
     if (read_u32(in, &trained)   != 0) return NULL;
+    if (trained > 1) return NULL;
 
     GV_Codebook *cb = codebook_create((size_t)dimension, (size_t)m, nbits);
     if (!cb) return NULL;

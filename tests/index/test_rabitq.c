@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 #include "gigavector.h"
 #include "index/rabitq.h"
 
@@ -177,8 +178,45 @@ static int test_rabitq_db_integration(void) {
     return 0;
 }
 
+static int test_rabitq_load_rejects_bad_counts(void) {
+    FILE *f = tmpfile();
+    ASSERT(f != NULL);
+    uint32_t magic = 0x52425451u;
+    uint64_t hdr[6] = { 16, 42, 4, 10, 2, 1 };
+    ASSERT(fwrite(&magic, sizeof(magic), 1, f) == 1);
+    ASSERT(fwrite(hdr, sizeof(hdr), 1, f) == 1);
+    rewind(f);
+    void *idx = NULL;
+    ASSERT(rabitq_load(&idx, f, 16, 7) == -1);
+    ASSERT(idx == NULL);
+    fclose(f);
+    return 0;
+}
+
+static int test_rabitq_dot_range_negative_radius(void) {
+    const size_t dim = 16;
+    GV_RaBitQConfig cfg = { .seed = 42, .rerank_factor = 0 };
+    void *index = rabitq_create(dim, &cfg, NULL);
+    ASSERT(index != NULL);
+    float data[16];
+    for (size_t j = 0; j < dim; j++) data[j] = 1.0f;
+    GV_Vector *vec = vector_create_from_data(dim, data);
+    ASSERT(vec != NULL && rabitq_insert(index, vec) == 0);
+    GV_Vector *q = vector_create_from_data(dim, data);
+    GV_SearchResult res[1];
+    memset(res, 0, sizeof(res));
+    int n = rabitq_range_search(index, q, -8.0f, res, 1, GV_DISTANCE_DOT_PRODUCT, NULL, NULL);
+    ASSERT(n == 1 && fabsf(res[0].distance + 16.0f) < 1e-4f);
+    gv_search_results_free(res, (size_t)n);
+    vector_destroy(q);
+    rabitq_destroy(index);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
+    rc |= test_rabitq_load_rejects_bad_counts();
+    rc |= test_rabitq_dot_range_negative_radius();
     rc |= test_rabitq_create_destroy();
     rc |= test_rabitq_insert_search_roundtrip();
     rc |= test_rabitq_recall();

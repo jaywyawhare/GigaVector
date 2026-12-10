@@ -303,9 +303,35 @@ static int test_lsh_metadata_filter(void) {
     return 0;
 }
 
+static int test_lsh_dot_product_negative(void) {
+    const size_t dim = 8;
+    GV_LSHConfig config = { .num_tables = 4, .num_hash_bits = 4, .seed = 7 };
+    void *index = lsh_create(dim, &config, NULL);
+    ASSERT(index != NULL);
+    float v[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    GV_Vector *vec = vector_create_from_data(dim, v);
+    ASSERT(vec != NULL && lsh_insert(index, vec) == 0);
+    GV_Vector *q = vector_create_from_data(dim, v);
+    ASSERT(q != NULL);
+    GV_SearchResult res[1];
+    memset(res, 0, sizeof(res));
+    int n = lsh_search(index, q, 1, res, GV_DISTANCE_DOT_PRODUCT, NULL, NULL);
+    ASSERT(n == 1);
+    ASSERT(fabsf(res[0].distance + 204.0f) < 1e-3f);
+    gv_search_results_free(res, (size_t)n);
+    memset(res, 0, sizeof(res));
+    n = lsh_range_search(index, q, -100.0f, res, 1, GV_DISTANCE_DOT_PRODUCT, NULL, NULL);
+    ASSERT(n == 1);
+    gv_search_results_free(res, (size_t)n);
+    vector_destroy(q);
+    lsh_destroy(index);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
 
+    rc |= test_lsh_dot_product_negative();
     rc |= test_lsh_create_destroy();
     rc |= test_lsh_insert_search();
     rc |= test_lsh_range_search();

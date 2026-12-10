@@ -8,6 +8,7 @@
 #include "search/distance.h"
 #include "storage/soa_storage.h"
 #include "schema/vector.h"
+#include "schema/metadata.h"
 
 int exact_knn_search_vectors(GV_Vector *const *vectors, size_t count,
                                 const GV_Vector *query, size_t k,
@@ -15,13 +16,13 @@ int exact_knn_search_vectors(GV_Vector *const *vectors, size_t count,
     if (vectors == NULL && count > 0) {
         return -1;
     }
-    if (query == NULL || results == NULL || k == 0) {
+    if (query == NULL || results == NULL) {
         return -1;
     }
     if (query->dimension == 0 || query->data == NULL) {
         return -1;
     }
-    if (count == 0) {
+    if (count == 0 || k == 0) {
         return 0;
     }
 
@@ -145,75 +146,56 @@ int exact_knn_search_vectors(GV_Vector *const *vectors, size_t count,
     return (int)filled;
 }
 
+/** Point vec_ptrs[row] at a view of every live row reachable from node. */
 static void exact_collect_kdtree(const GV_KDNode *node, const GV_SoAStorage *storage,
-                                    GV_Vector *out_views, size_t max_count, size_t *count) {
-    if (node == NULL || storage == NULL || out_views == NULL || count == NULL) {
+                                 GV_Vector *views, GV_Vector **vec_ptrs, size_t n) {
+    if (node == NULL) {
         return;
     }
-    if (*count >= max_count) {
-        return;
+    size_t vi = node->vector_index;
+    if (vi < n && !soa_storage_is_deleted(storage, vi) &&
+        soa_storage_get_vector_view(storage, vi, &views[vi]) == 0) {
+        vec_ptrs[vi] = &views[vi];
     }
-    if (node->vector_index < storage->count) {
-        if (soa_storage_get_vector_view(storage, node->vector_index, &out_views[*count]) == 0) {
-            (*count)++;
-            if (*count >= max_count) {
-                return;
-            }
-        }
-    }
-    exact_collect_kdtree(node->left, storage, out_views, max_count, count);
-    exact_collect_kdtree(node->right, storage, out_views, max_count, count);
+    exact_collect_kdtree(node->left, storage, views, vec_ptrs, n);
+    exact_collect_kdtree(node->right, storage, views, vec_ptrs, n);
 }
 
 int exact_knn_search_kdtree(const GV_KDNode *root, const GV_SoAStorage *storage, size_t total_count,
                                const GV_Vector *query, size_t k,
                                GV_SearchResult *results, GV_DistanceType distance_type) {
-    if (query == NULL || results == NULL || k == 0 || storage == NULL) {
+    if (query == NULL || results == NULL || storage == NULL) {
         return -1;
     }
     if (query->dimension == 0 || query->data == NULL || query->dimension != storage->dimension) {
         return -1;
     }
-    if (total_count == 0) {
+    size_t n = total_count < storage->count ? total_count : storage->count;
+    if (n == 0 || k == 0) {
         return 0;
     }
 
-    GV_Vector *vec_views = NULL;
-    GV_Vector **vec_ptrs = NULL;
-    vec_ptrs = (GV_Vector **)gv_alloc(total_count * sizeof(GV_Vector *));
-    if (!vec_ptrs) {
-        return -1;
-    }
-    /* One contiguous array of borrowed VIEW structs (data/metadata point into
-     * SoA storage and are owned by it - never freed here). This avoids the
-     * per-vector vector_create() path, which both leaked the shell's freshly
-     * allocated data buffer (overwritten by the borrowed pointer) and, on the
-     * OOM-cleanup path, vector_destroy()'d borrowed storage data. */
-    vec_views = (GV_Vector *)gv_calloc(total_count, sizeof(GV_Vector));
-    if (!vec_views) {
+    GV_Vector **vec_ptrs = (GV_Vector **)gv_calloc(n, sizeof(GV_Vector *));
+    GV_Vector *vec_views = (GV_Vector *)gv_calloc(n, sizeof(GV_Vector));
+    if (!vec_ptrs || !vec_views) {
         gv_free(vec_ptrs);
+        gv_free(vec_views);
         return -1;
     }
-    size_t collected = 0;
     if (root == NULL) {
-        // For in-memory databases, view all vectors from SOA storage
-        for (size_t i = 0; i < total_count; i++) {
-            vec_views[i].dimension = storage->dimension;
-            vec_views[i].data = (float *)soa_storage_get_data(storage, i);
-            vec_views[i].metadata = soa_storage_get_metadata(storage, i);
+        for (size_t i = 0; i < n; i++) {
+            if (soa_storage_is_deleted(storage, i) ||
+                soa_storage_get_vector_view(storage, i, &vec_views[i]) != 0) {
+                continue;
+            }
             vec_ptrs[i] = &vec_views[i];
         }
-        collected = total_count;
     } else {
-        exact_collect_kdtree(root, storage, vec_views, total_count, &collected);
-        for (size_t i = 0; i < collected; i++) {
-            vec_ptrs[i] = &vec_views[i];
-        }
+        exact_collect_kdtree(root, storage, vec_views, vec_ptrs, n);
     }
 
-    int r = exact_knn_search_vectors(vec_ptrs, collected, query, k, results, distance_type);
+    int r = exact_knn_search_vectors(vec_ptrs, n, query, k, results, distance_type);
     gv_free(vec_views);
     gv_free(vec_ptrs);
     return r;
 }
-

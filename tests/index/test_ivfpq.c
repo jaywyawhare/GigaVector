@@ -213,12 +213,99 @@ static int test_ivfpq_untrained_error(void) {
     return 0;
 }
 
+
+/** Build a trained IVFPQ (dim 8, m 2, 4 lists) holding 300 deterministic vectors. */
+static void *build_direct_ivfpq(void) {
+    GV_IVFPQConfig cfg = {.nlist = 4, .m = 2, .nbits = 4, .nprobe = 4, .train_iters = 8, .default_rerank = 32};
+    void *idx = gv_ivfpq_create(8, &cfg);
+    if (!idx) return NULL;
+    static float data[300 * 8];
+    for (size_t i = 0; i < 300 * 8; i++) data[i] = (float)((i * 53) % 97) / 31.0f - 1.5f;
+    if (gv_ivfpq_train(idx, data, 300) != 0) { gv_ivfpq_destroy(idx); return NULL; }
+    for (size_t i = 0; i < 300; i++) {
+        GV_Vector *v = vector_create_from_data(8, data + i * 8);
+        if (!v || gv_ivfpq_insert(idx, v) != 0) { vector_destroy(v); gv_ivfpq_destroy(idx); return NULL; }
+    }
+    return idx;
+}
+
+/** Public EUCLIDEAN distances are true sqrt-L2 (not the squared ADC value). */
+static int test_ivfpq_sqrt_distances(void) {
+    void *idx = build_direct_ivfpq();
+    ASSERT(idx != NULL, "build ivfpq");
+    float q[8] = {0.3f, -0.2f, 0.9f, 0.1f, -0.7f, 0.4f, 0.0f, 0.6f};
+    GV_Vector *query = vector_create_from_data(8, q);
+    GV_SearchResult res[5];
+    memset(res, 0, sizeof(res));
+    int n = gv_ivfpq_search(idx, query, 5, res, GV_DISTANCE_EUCLIDEAN, 0, 0);
+    ASSERT(n == 5, "ivfpq search 5");
+    for (int i = 0; i < n; i++) {
+        float sq = 0.0f;
+        for (int d = 0; d < 8; d++) { float df = q[d] - res[i].vector->data[d]; sq += df * df; }
+        ASSERT(fabsf(res[i].distance - sqrtf(sq)) < 1e-4f, "distance is sqrt L2");
+        if (i > 0) ASSERT(res[i - 1].distance <= res[i].distance, "ascending");
+    }
+    gv_search_results_free(res, (size_t)n);
+
+    float big[8] = {5, 5, 5, 5, 5, 5, 5, 5};
+    GV_Vector *bq = vector_create_from_data(8, big);
+    memset(res, 0, sizeof(res));
+    n = gv_ivfpq_search(idx, bq, 3, res, GV_DISTANCE_DOT_PRODUCT, 0, 0);
+    ASSERT(n == 3 && res[0].distance < 0.0f, "dot product negative distance kept");
+    gv_search_results_free(res, (size_t)n);
+    ASSERT(gv_ivfpq_search(idx, bq, 0, res, GV_DISTANCE_EUCLIDEAN, 0, 0) == 0, "k=0 -> 0");
+    vector_destroy(bq);
+    vector_destroy(query);
+    gv_ivfpq_destroy(idx);
+    return 0;
+}
+
+/** Deletes and vector ids survive save/load. */
+static int test_ivfpq_delete_persists(void) {
+    void *idx = build_direct_ivfpq();
+    ASSERT(idx != NULL, "build ivfpq");
+    ASSERT(gv_ivfpq_delete(idx, 7) == 0, "delete 7");
+    FILE *f = tmpfile();
+    ASSERT(f != NULL, "tmpfile");
+    ASSERT(gv_ivfpq_save(idx, f, 7) == 0, "save");
+    rewind(f);
+    void *loaded = NULL;
+    ASSERT(gv_ivfpq_load(&loaded, f, 8, 7) == 0 && loaded != NULL, "load");
+    fclose(f);
+
+    static float data[300 * 8];
+    for (size_t i = 0; i < 300 * 8; i++) data[i] = (float)((i * 53) % 97) / 31.0f - 1.5f;
+    GV_Vector *query = vector_create_from_data(8, data + 7 * 8);
+    GV_SearchResult res[10];
+    memset(res, 0, sizeof(res));
+    int n = gv_ivfpq_search(loaded, query, 10, res, GV_DISTANCE_EUCLIDEAN, 0, 0);
+    ASSERT(n > 0, "search after load");
+    for (int i = 0; i < n; i++) {
+        ASSERT(res[i].id != 7, "deleted row stays deleted after reload");
+        ASSERT(res[i].id < 300, "id in range");
+    }
+    gv_search_results_free(res, (size_t)n);
+    GV_Vector *q8 = vector_create_from_data(8, data + 8 * 8);
+    memset(res, 0, sizeof(res));
+    n = gv_ivfpq_search(loaded, q8, 1, res, GV_DISTANCE_EUCLIDEAN, 0, 300);
+    ASSERT(n == 1 && res[0].distance < 1e-4f, "exact match found");
+    ASSERT(memcmp(res[0].vector->data, data + 8 * 8, 8 * sizeof(float)) == 0, "id maps to inserted vector");
+    gv_search_results_free(res, (size_t)n);
+    vector_destroy(q8);
+    vector_destroy(query);
+    gv_ivfpq_destroy(loaded);
+    gv_ivfpq_destroy(idx);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_ivfpq_basic();
     rc |= test_ivfpq_config();
     rc |= test_ivfpq_large_dataset();
     rc |= test_ivfpq_range_search();
+    rc |= test_ivfpq_sqrt_distances();
+    rc |= test_ivfpq_delete_persists();
     rc |= test_ivfpq_persistence();
     rc |= test_ivfpq_untrained_error();
     return rc;

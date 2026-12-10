@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 
 #include "index/ivf_base.h"
 
@@ -122,6 +123,46 @@ static int test_nlist_equals_count(void) {
     return 0;
 }
 
+
+/** Every centroid owns points even on heavily skewed data. */
+static int test_no_empty_clusters(void) {
+    const size_t dim = 2, count = 10, nlist = 3;
+    float data[10 * 2] = {
+        1, 1,  1, 1,  1, 1,  1, 1,  1, 1,  1, 1,  1, 1,  1, 1,
+        50, -50,  -50, 50
+    };
+    float centroids[3 * 2];
+    ASSERT(ivf_train_centroids(data, count, dim, nlist, 10, centroids) == 0, "train skewed ok");
+    int assign[10];
+    ivf_assign_to_list(data, count, dim, centroids, nlist, assign);
+    int used[3] = {0, 0, 0};
+    for (size_t i = 0; i < count; i++) used[assign[i]] = 1;
+    ASSERT(used[0] && used[1] && used[2], "all clusters non-empty");
+    ASSERT(assign[8] != assign[9] && assign[8] != assign[0], "outliers own their clusters");
+    return 0;
+}
+
+/** Probe selection returns the nearest centroids in ascending distance order. */
+static int test_select_probes(void) {
+    const size_t dim = 2, nlist = 6;
+    float centroids[6 * 2] = {10, 0,  1, 0,  5, 0,  -3, 0,  0.5f, 0,  7, 0};
+    float q[2] = {0, 0};
+    size_t out[3];
+    ASSERT(ivf_select_probes(q, centroids, nlist, dim, 3, out) == 3, "three probes");
+    ASSERT(out[0] == 4 && out[1] == 1 && out[2] == 3, "probe order");
+    size_t all[6];
+    ASSERT(ivf_select_probes(q, centroids, nlist, dim, 99, all) == 6, "nprobe clamped to nlist");
+    return 0;
+}
+
+static int test_mul_overflow(void) {
+    size_t out = 0;
+    ASSERT(ivf_mul_size((size_t)1 << 20, 4, &out) == 0 && out == ((size_t)1 << 22), "mul ok");
+    ASSERT(ivf_mul_size(SIZE_MAX / 2 + 1, 2, &out) == -1, "mul overflow");
+    ASSERT(ivf_mul3_size(SIZE_MAX / 4, 2, 4, &out) == -1, "mul3 overflow");
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_invalid_args();
@@ -129,6 +170,9 @@ int main(void) {
     rc |= test_duplicate_points();
     rc |= test_normal_assignment();
     rc |= test_nlist_equals_count();
+    rc |= test_no_empty_clusters();
+    rc |= test_select_probes();
+    rc |= test_mul_overflow();
     if (rc == 0) printf("All ivf_base tests PASSED.\n");
     return rc != 0;
 }

@@ -91,6 +91,15 @@ int lsh_save(const void *index, FILE *out, uint32_t version);
  */
 int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version);
 
+/** @brief SoA storage holding this index's rows. */
+GV_SoAStorage *lsh_get_storage(const void *index);
+
+/** @brief Copy the effective index configuration into @p out; 0 on success. */
+int lsh_get_config(const void *index, GV_LSHConfig *out);
+
+/** @brief Hash every row already in the index's storage into this empty index. */
+int lsh_index_storage_rows(void *index);
+
 #ifdef __cplusplus
 }
 #endif

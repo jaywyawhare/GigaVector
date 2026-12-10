@@ -56,6 +56,10 @@ static int test_flat_insert_search(void) {
     GV_SearchResult results[3];
     int n = flat_search(index, qv, 3, results, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
     ASSERT(n > 0, "flat search returned results");
+    ASSERT(flat_search(index, qv, 0, results, GV_DISTANCE_EUCLIDEAN, NULL, NULL) == 0,
+           "k=0 returns no results");
+    ASSERT(flat_search(index, NULL, 3, results, GV_DISTANCE_EUCLIDEAN, NULL, NULL) == -1,
+           "NULL query rejected");
 
     for (int i = 1; i < n; i++) {
         ASSERT(results[i].distance >= results[i - 1].distance,
@@ -298,8 +302,38 @@ static int test_flat_metadata_filter(void) {
     return 0;
 }
 
+static int test_flat_dot_product_negative(void) {
+    void *index = flat_create(4, NULL, NULL);
+    ASSERT(index != NULL, "flat index creation");
+    float rows[3][4] = {{2, 0, 0, 0}, {1, 0, 0, 0}, {-1, 0, 0, 0}};
+    for (int i = 0; i < 3; i++) {
+        GV_Vector *v = vector_create_from_data(4, rows[i]);
+        ASSERT(v && flat_insert(index, v) == 0, "insert");
+    }
+    float q[4] = {1, 0, 0, 0};
+    GV_Vector *qv = vector_create_from_data(4, q);
+    GV_SearchResult res[3];
+    memset(res, 0, sizeof(res));
+    int n = flat_search(index, qv, 3, res, GV_DISTANCE_DOT_PRODUCT, NULL, NULL);
+    ASSERT(n == 3, "dot product keeps negative-distance hits");
+    ASSERT(res[0].id == 0 && fabsf(res[0].distance + 2.0f) < 1e-5f, "best hit is -2");
+    ASSERT(res[1].distance < 0.0f, "second hit negative");
+    gv_search_results_free(res, (size_t)n);
+
+    memset(res, 0, sizeof(res));
+    n = flat_range_search(index, qv, -0.5f, res, 3, GV_DISTANCE_DOT_PRODUCT, NULL, NULL);
+    ASSERT(n == 2, "negative radius accepted for dot product");
+    gv_search_results_free(res, (size_t)n);
+    ASSERT(flat_range_search(index, qv, -0.5f, res, 3, GV_DISTANCE_EUCLIDEAN, NULL, NULL) == -1,
+           "negative radius rejected for euclidean");
+    vector_destroy(qv);
+    flat_destroy(index);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
+    rc |= test_flat_dot_product_negative();
     rc |= test_flat_create_destroy();
     rc |= test_flat_insert_search();
     rc |= test_flat_exact_results();
