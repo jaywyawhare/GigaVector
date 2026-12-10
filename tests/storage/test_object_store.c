@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "storage/object_store.h"
+#include "core/memory.h"
 #include "storage/backup.h"
 #include "storage/database.h"
 #include "schema/metadata.h"
@@ -30,7 +31,7 @@ static int test_object_store_fs(void) {
     void *got = NULL; size_t glen = 0;
     ASSERT(object_store_get(os, "a/b/c.bin", &got, &glen) == 0, "get key");
     ASSERT(got && glen == plen && memcmp(got, payload, plen) == 0, "payload round-trips");
-    free(got);
+    gv_free(got);
 
     ASSERT(object_store_delete(os, "a/b/c.bin") == 0, "delete key");
     ASSERT(object_store_exists(os, "a/b/c.bin") == 0, "absent after delete");

@@ -92,7 +92,7 @@ typedef struct {
 } PostingParseCtx;
 
 static int posting_catalog_reconcile_head_live_counts(GV_PostingCatalog *cat,
-                                                      uint64_t head_id, int persist);
+                                                      uint64_t head_id);
 
 static const float *posting_bytes_as_floats(const uint8_t *bytes)
 {
@@ -1025,6 +1025,9 @@ int posting_catalog_append_segment_ex(GV_PostingCatalog *cat, uint64_t head_id,
     }
 
     qsort(cat->segments, cat->segment_count, sizeof(PostingSegmentRef), posting_segment_ref_cmp);
+    if (cat->auto_live_count && cat->reconcile_depth == 0) {
+        (void)posting_catalog_reconcile_head_live_counts(cat, head_id);
+    }
     return posting_catalog_save(cat);
 }
 
@@ -1069,20 +1072,10 @@ static int posting_catalog_visit_head_impl(const GV_PostingCatalog *cat, uint64_
     return 0;
 }
 
-static void posting_catalog_maybe_reconcile_head(GV_PostingCatalog *cat, uint64_t head_id)
-{
-    if (!cat || !cat->auto_live_count || cat->reconcile_depth > 0) return;
-    cat->reconcile_depth++;
-    posting_catalog_reconcile_head_live_counts(cat, head_id, 1);
-    cat->reconcile_depth--;
-}
-
 int posting_catalog_visit_head(GV_PostingCatalog *cat, uint64_t head_id,
                                GV_PostingVisitFn fn, void *ctx)
 {
-    int rc = posting_catalog_visit_head_impl(cat, head_id, fn, ctx);
-    if (rc == 0) posting_catalog_maybe_reconcile_head(cat, head_id);
-    return rc;
+    return posting_catalog_visit_head_impl(cat, head_id, fn, ctx);
 }
 
 typedef struct {
@@ -1186,10 +1179,7 @@ int posting_catalog_materialize_head(GV_PostingCatalog *cat, uint64_t head_id,
         posting_collect_free(&collected);
         return -1;
     }
-    if (collected.count == 0) {
-        posting_catalog_maybe_reconcile_head(cat, head_id);
-        return 0;
-    }
+    if (collected.count == 0) return 0;
 
     qsort(collected.items, collected.count, sizeof(CollectedEntry), posting_collected_cmp);
 
@@ -1197,7 +1187,6 @@ int posting_catalog_materialize_head(GV_PostingCatalog *cat, uint64_t head_id,
     size_t live = posting_materialize_live_count(&collected);
     if (live == 0) {
         posting_collect_free(&collected);
-        posting_catalog_maybe_reconcile_head(cat, head_id);
         return 0;
     }
 
@@ -1229,7 +1218,6 @@ int posting_catalog_materialize_head(GV_PostingCatalog *cat, uint64_t head_id,
     }
     out->count = out_i;
     posting_collect_free(&collected);
-    posting_catalog_maybe_reconcile_head(cat, head_id);
     return 0;
 }
 
@@ -1303,7 +1291,7 @@ static int tagged_entry_cmp(const void *a, const void *b)
 }
 
 static int posting_catalog_reconcile_head_live_counts(GV_PostingCatalog *cat,
-                                                      uint64_t head_id, int persist)
+                                                      uint64_t head_id)
 {
     if (!cat) return -1;
 
@@ -1383,18 +1371,12 @@ static int posting_catalog_reconcile_head_live_counts(GV_PostingCatalog *cat,
     }
     posting_collect_free(&collected);
 
-    int changed = 0;
     for (size_t si = seg_start; si < seg_end; ++si) {
-        if (cat->segments[si].live_count != seg_counts[si]) {
-            cat->segments[si].live_count = seg_counts[si];
-            changed = 1;
-        }
+        cat->segments[si].live_count = seg_counts[si];
     }
 
     gv_free(seg_counts);
     gv_free(tagged.items);
-
-    if (changed && persist) return posting_catalog_save(cat);
     return 0;
 }
 
@@ -1407,7 +1389,7 @@ int posting_catalog_reconcile_live_counts(GV_PostingCatalog *cat)
     for (size_t i = 0; i < cat->segment_count; ++i) {
         if (cat->segments[i].head_id == prev_head) continue;
         prev_head = cat->segments[i].head_id;
-        if (posting_catalog_reconcile_head_live_counts(cat, prev_head, 0) != 0) rc = -1;
+        if (posting_catalog_reconcile_head_live_counts(cat, prev_head) != 0) rc = -1;
     }
     if (rc != 0) return rc;
     return posting_catalog_save(cat);
@@ -1624,12 +1606,14 @@ int posting_catalog_compact_head(GV_PostingCatalog *cat, uint64_t head_id,
         GV_PostingSegmentParams params = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
         if (use_sq8) params.payload_type = GV_POSTING_PAYLOAD_SQ8;
 
+        cat->reconcile_depth++;
         if (params.payload_type == GV_POSTING_PAYLOAD_FLOAT) {
             rc = posting_catalog_append_segment(cat, head_id, writes, view.count, dimension);
         } else {
             rc = posting_catalog_append_segment_ex(cat, head_id, writes, view.count,
                                                    dimension, &params);
         }
+        cat->reconcile_depth--;
 
         gv_free(writes);
     }
@@ -1759,12 +1743,14 @@ int posting_catalog_rewrite_head(GV_PostingCatalog *cat, uint64_t head_id,
     if (entry_count > 0) {
         GV_PostingSegmentParams params = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
         if (use_sq8) params.payload_type = GV_POSTING_PAYLOAD_SQ8;
+        cat->reconcile_depth++;
         if (params.payload_type == GV_POSTING_PAYLOAD_FLOAT) {
             rc = posting_catalog_append_segment(cat, head_id, entries, entry_count, dimension);
         } else {
             rc = posting_catalog_append_segment_ex(cat, head_id, entries, entry_count,
                                                    dimension, &params);
         }
+        cat->reconcile_depth--;
     }
     if (rc != 0) return rc;
 

@@ -131,13 +131,11 @@ static int fs_get(void *ctx, const char *key, void **data_out, size_t *len_out) 
         if (fseek(f, 0, SEEK_END) == 0) {
             long sz = ftell(f);
             if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
-                /* Returned buffer is plain malloc'd so the caller frees with free()
-                 * (see header), independent of the internal gv_alloc arena. */
-                void *buf = malloc((size_t)sz ? (size_t)sz : 1);
+                void *buf = gv_alloc((size_t)sz ? (size_t)sz : 1);
                 if (buf && ((size_t)sz == 0 || fread(buf, 1, (size_t)sz, f) == (size_t)sz)) {
                     *data_out = buf; *len_out = (size_t)sz; rc = 0;
                 } else {
-                    free(buf);
+                    gv_free(buf);
                 }
             }
         }

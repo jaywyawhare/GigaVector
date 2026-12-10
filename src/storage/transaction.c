@@ -1,7 +1,7 @@
 #include "storage/transaction.h"
 #include "storage/soa_storage.h"
 #include "storage/wal.h"
-#include "storage/db_internal.h"   /* db_estimate_vector_memory */
+#include "storage/db_internal.h"
 #include "schema/vector.h"
 #include "core/memory.h"
 #include "core/log.h"
@@ -47,6 +47,7 @@ uint64_t db_txn_read_version(const GV_DBTxn *t) { return t ? t->read_version : 0
 
 int db_txn_add_vector(GV_DBTxn *t, const float *data, size_t dimension) {
     if (!t || !data || t->state != GV_TXN_ACTIVE || dimension != t->dimension) return -1;
+    if (!db_vector_is_finite(data, dimension)) return -1;
     if (t->ins_n == t->ins_cap) {
         size_t nc = t->ins_cap ? t->ins_cap * 2 : 8;
         float **na = (float **)gv_realloc(t->ins_data, nc * sizeof(float *));
@@ -155,156 +156,111 @@ int db_txn_search(GV_DBTxn *t, const float *query, size_t k,
     return (int)out;
 }
 
+/** @brief Abort @p t with @p rc after releasing the commit locks the caller holds. */
+static int txn_abort_locked(GV_DBTxn *t, int rc, int holds_wrlock) {
+    GV_Database *db = t->db;
+    if (holds_wrlock) pthread_rwlock_unlock(&db->rwlock);
+    pthread_mutex_unlock(&db->txn_mutex);
+    t->state = GV_TXN_ABORTED;
+    txn_free(t);
+    return rc;
+}
+
 int db_commit(GV_DBTxn *t) {
     if (!t) return -1;
-    if (t->state != GV_TXN_ACTIVE) { int s = t->state; (void)s; return -1; }
+    if (t->state != GV_TXN_ACTIVE) return -1;
     GV_Database *db = t->db;
 
     pthread_mutex_lock(&db->txn_mutex);
+    pthread_rwlock_wrlock(&db->rwlock);
+    GV_SoAStorage *rows = db_row_store(db);
 
-    /* Write-write conflict check: any staged delete whose target was deleted by a
-     * transaction that committed after our snapshot is a conflict. */
     for (size_t i = 0; i < t->del_n; i++) {
-        uint64_t dv = soa_storage_delete_version(db->soa_storage, t->del_idx[i]);
-        if (dv != 0 && dv > t->read_version) {
-            pthread_mutex_unlock(&db->txn_mutex);
-            t->state = GV_TXN_ABORTED;
-            txn_free(t);
-            return GV_TXN_CONFLICT;
-        }
+        uint64_t dv = soa_storage_delete_version(rows, t->del_idx[i]);
+        if (dv != 0 && dv > t->read_version) return txn_abort_locked(t, GV_TXN_CONFLICT, 1);
     }
-
-    /* Read-only transaction: nothing to apply. */
     if (t->ins_n == 0 && t->del_n == 0) {
+        pthread_rwlock_unlock(&db->rwlock);
         pthread_mutex_unlock(&db->txn_mutex);
         t->state = GV_TXN_COMMITTED;
         txn_free(t);
         return GV_TXN_OK;
     }
+    if (t->del_n > 0 && rows == NULL) return txn_abort_locked(t, -1, 1);
+    if (t->ins_n > 0 && db_check_capacity_locked(db, t->ins_n) != 0) {
+        return txn_abort_locked(t, -1, 1);
+    }
 
-    /* Atomic admission control: reject the whole commit up front if applying
-     * every staged insert would breach a resource limit (max_vectors /
-     * max_memory). This makes the common, deterministic failure all-or-nothing
-     * instead of leaving a partially-applied transaction. (A rare mid-loop OOM
-     * is still reported as a hard failure below.) */
-    if (t->ins_n > 0) {
-        size_t per_vec = db_estimate_vector_memory(t->dimension);
-        if (db_check_resource_limits(db, t->ins_n, per_vec * t->ins_n) != 0) {
-            pthread_mutex_unlock(&db->txn_mutex);
-            t->state = GV_TXN_ABORTED;
-            txn_free(t);
-            return -1;
+    uint64_t *slots = t->ins_n ? (uint64_t *)gv_alloc(t->ins_n * sizeof(uint64_t)) : NULL;
+    uint64_t *dels = t->del_n ? (uint64_t *)gv_alloc(t->del_n * sizeof(uint64_t)) : NULL;
+    if ((t->ins_n && !slots) || (t->del_n && !dels)) {
+        gv_free(slots);
+        gv_free(dels);
+        return txn_abort_locked(t, -1, 1);
+    }
+
+    uint64_t cv = __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST) + 1;
+    uint64_t mark = db->wal != NULL ? wal_mark(db->wal) : 0;
+    GV_WAL *owed = NULL;
+    size_t applied = 0, del_n = 0;
+    int ok = 1;
+    for (; applied < t->ins_n; applied++) {
+        size_t slot = 0;
+        if (db_insert_locked(db, t->ins_data[applied], t->dimension, NULL, NULL, 0, 1, &owed,
+                             &slot) != 0) {
+            ok = 0;
+            break;
+        }
+        slots[applied] = (uint64_t)slot;
+        db->count += 1;
+        if (rows != NULL) {
+            soa_storage_set_create_version(rows, slot, cv);
+            soa_storage_set_delete_version(rows, slot, 0);
         }
     }
-
-    /* Allocate the delete-index buffer BEFORE applying anything: if this fails
-     * we must abort before any in-memory change, otherwise deletes would be
-     * applied but omitted from the atomic TXN record and lost on replay. */
-    uint64_t *txn_dels = NULL;
-    if (t->del_n > 0) {
-        txn_dels = (uint64_t *)gv_alloc(t->del_n * sizeof(uint64_t));
-        if (!txn_dels) {
-            pthread_mutex_unlock(&db->txn_mutex);
-            t->state = GV_TXN_ABORTED;
-            txn_free(t);
-            return -1;
+    for (size_t i = 0; ok && i < t->del_n; i++) {
+        size_t idx = t->del_idx[i];
+        if (db_validate_slot_locked(db, idx) != 0 || soa_storage_delete_version(rows, idx) != 0) {
+            continue;
         }
+        soa_storage_set_delete_version(rows, idx, cv);
+        dels[del_n++] = (uint64_t)idx;
     }
-
-    uint64_t cv = __atomic_add_fetch(&db->commit_version, 1, __ATOMIC_SEQ_CST);
-
-    /* Apply staged inserts to the index ONLY: db_set_wal_suppress stops
-     * db_add_vector from writing its own per-insert WAL record, so the entire
-     * transaction is logged as a single atomic TXN record below (crash-atomic).
-     * db_add_vector still stamps each slot's MVCC create_version with `cv`. */
-    db_set_commit_stamp(cv);
-    db_set_wal_suppress(1);
-    int apply_ok = 1;
-    for (size_t i = 0; i < t->ins_n; i++) {
-        if (db_add_vector(db, t->ins_data[i], t->dimension) != 0) { apply_ok = 0; break; }
-    }
-    db_set_wal_suppress(0);
-    db_set_commit_stamp(0);
-    if (!apply_ok) {
-        /* Roll back this txn's already-applied inserts so a failed commit is
-         * not a partial commit. Isolate exactly our slots by their MVCC
-         * create_version == cv (cv is unique to this commit, so concurrent
-         * plain writers - stamped with their own version - are untouched);
-         * tombstone them (delete_version = cv), the same invisibility
-         * mechanism staged deletes use. Done under the write lock, reading the
-         * count via soa_storage_count (never db->count unlocked - that raced). */
-        pthread_rwlock_wrlock(&db->rwlock);
-        size_t sc = soa_storage_count(db->soa_storage);
-        for (size_t s = 0; s < sc; s++) {
-            if (soa_storage_create_version(db->soa_storage, s) == cv &&
-                soa_storage_delete_version(db->soa_storage, s) == 0) {
-                soa_storage_set_delete_version(db->soa_storage, s, cv);
-            }
-        }
-        pthread_rwlock_unlock(&db->rwlock);
-        gv_free(txn_dels);
-        pthread_mutex_unlock(&db->txn_mutex);
-        t->state = GV_TXN_ABORTED;
-        txn_free(t);
-        return -1;
-    }
-
-    /* Apply staged deletes as MVCC tombstones (older snapshots still see them),
-     * collecting the indices we actually tombstoned so they go into the atomic
-     * TXN record. No per-delete WAL record is written here. */
-    size_t txn_del_n = 0;
-    pthread_rwlock_wrlock(&db->rwlock);
-    for (size_t i = 0; i < t->del_n; i++) {
-        uint64_t dv = soa_storage_delete_version(db->soa_storage, t->del_idx[i]);
-        if (dv == 0) {
-            soa_storage_set_delete_version(db->soa_storage, t->del_idx[i], cv);
-            if (txn_dels) txn_dels[txn_del_n++] = (uint64_t)t->del_idx[i];
-        }
-    }
-    pthread_rwlock_unlock(&db->rwlock);
-
-    /* One atomic WAL record for the whole transaction. A crash before this fsync
-     * loses the entire transaction (none replayed); a crash after replays it in
-     * full - crash-atomic. In-memory databases (no WAL) skip logging. */
-    if (db->wal != NULL) {
+    if (ok && db->wal != NULL) {
         pthread_mutex_lock(&db->wal_mutex);
-        int wal_rc = wal_append_txn(db->wal, (const float *const *)t->ins_data, t->dimension,
-                                    t->ins_n, txn_dels, txn_del_n);
-        pthread_mutex_unlock(&db->wal_mutex);
-        if (wal_rc != 0) {
-            /* Durability failure: a committed transaction MUST be durable, so
-             * roll the in-memory changes back and report failure rather than
-             * leaving a non-durable "committed" txn visible. Undo this txn's
-             * inserts (create_version==cv) and restore its staged-delete
-             * tombstones (delete_version cv -> 0). cv is unique to this commit,
-             * so concurrent writers are untouched. */
-            GV_LOG_ERROR("db_commit: wal_append_txn failed - rolling back (not durable)");
-            pthread_rwlock_wrlock(&db->rwlock);
-            size_t sc = soa_storage_count(db->soa_storage);
-            for (size_t s = 0; s < sc; s++) {
-                if (soa_storage_create_version(db->soa_storage, s) == cv &&
-                    soa_storage_delete_version(db->soa_storage, s) == 0) {
-                    soa_storage_set_delete_version(db->soa_storage, s, cv);
-                }
-            }
-            for (size_t i = 0; i < txn_del_n; i++) {
-                if (soa_storage_delete_version(db->soa_storage, txn_dels[i]) == cv) {
-                    soa_storage_set_delete_version(db->soa_storage, txn_dels[i], 0);
-                }
-            }
-            pthread_rwlock_unlock(&db->rwlock);
-            gv_free(txn_dels);
-            pthread_mutex_unlock(&db->txn_mutex);
-            t->state = GV_TXN_ABORTED;
-            txn_free(t);
-            return -1;
+        if (wal_append_txn_at(db->wal, (const float *const *)t->ins_data, slots, t->dimension,
+                              t->ins_n, dels, del_n) != 0) {
+            GV_LOG_ERROR("db_commit: WAL append failed - transaction rolled back (not durable)");
+            ok = 0;
         }
+        pthread_mutex_unlock(&db->wal_mutex);
     }
-    gv_free(txn_dels);
+    if (!ok) {
+        for (size_t i = 0; i < applied; i++) (void)db_delete_slot_locked(db, (size_t)slots[i]);
+        for (size_t i = 0; i < del_n; i++) soa_storage_set_delete_version(rows, (size_t)dels[i], 0);
+        if (db->wal != NULL) {
+            pthread_mutex_lock(&db->wal_mutex);
+            (void)wal_rollback(db->wal, mark);
+            pthread_mutex_unlock(&db->wal_mutex);
+        }
+        gv_free(slots);
+        gv_free(dels);
+        return txn_abort_locked(t, -1, 1);
+    }
 
+    __atomic_store_n(&db->commit_version, cv, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&db->total_inserts, t->ins_n, __ATOMIC_RELAXED);
+    db->generation += 1;
+    if (t->ins_n) db_update_memory_usage(db);
+    pthread_rwlock_unlock(&db->rwlock);
     pthread_mutex_unlock(&db->txn_mutex);
+    (void)db_wal_settle(owed);
+    gv_free(slots);
+    gv_free(dels);
+
     t->state = GV_TXN_COMMITTED;
     txn_free(t);
+    if (del_n > 0) (void)db_txn_gc_auto(db);
     return GV_TXN_OK;
 }
 
@@ -328,7 +284,7 @@ uint64_t db_txn_min_active_version(GV_Database *db) {
 }
 
 size_t db_txn_gc_auto(GV_Database *db) {
-    if (!db || !db->soa_storage) return 0;
+    if (!db || !db_row_store(db)) return 0;
     /* Compute the safe point atomically: the smallest read_version any live
      * snapshot holds (so tombstones deleted at <= that version are invisible to
      * all of them), or commit_version+1 when no transaction is active. */
@@ -345,14 +301,30 @@ size_t db_txn_gc_auto(GV_Database *db) {
 }
 
 size_t db_txn_gc(GV_Database *db, uint64_t safe_below) {
-    if (!db || !db->soa_storage) return 0;
-    size_t reclaimed = 0;
-    size_t n = db->soa_storage->count;
+    if (!db) return 0;
+    size_t *cand = NULL, n_cand = 0, cap = 0;
+    pthread_rwlock_rdlock(&db->rwlock);
+    GV_SoAStorage *rows = db_row_store(db);
+    size_t n = rows ? rows->count : 0;
     for (size_t i = 0; i < n; i++) {
-        uint64_t dv = soa_storage_delete_version(db->soa_storage, i);
-        if (dv != 0 && dv < safe_below && soa_storage_is_deleted(db->soa_storage, i) == 0) {
-            if (db_delete_vector_by_index(db, i) == 0) reclaimed++;
+        uint64_t dv = soa_storage_delete_version(rows, i);
+        if (dv == 0 || dv >= safe_below || soa_storage_is_deleted(rows, i) != 0) continue;
+        if (n_cand == cap) {
+            size_t nc = cap ? cap * 2 : 64;
+            size_t *grown = (size_t *)gv_realloc(cand, nc * sizeof(size_t));
+            if (!grown) break;
+            cand = grown;
+            cap = nc;
         }
+        cand[n_cand++] = i;
     }
-    return reclaimed;
+    pthread_rwlock_unlock(&db->rwlock);
+
+    size_t reclaimed = 0;
+    db_wal_batch_begin();
+    for (size_t k = 0; k < n_cand; k++) {
+        if (db_delete_vector_by_index(db, cand[k]) == 0) reclaimed++;
+    }
+    gv_free(cand);
+    return db_wal_batch_end() == 0 ? reclaimed : 0;
 }

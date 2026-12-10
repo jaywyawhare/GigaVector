@@ -2,6 +2,7 @@
 #define GIGAVECTOR_GV_WAL_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #ifdef __cplusplus
@@ -96,12 +97,25 @@ int wal_append_ivfdisk_append(GV_WAL *wal, uint64_t head_id, uint64_t vector_id,
  * @brief Append a plain insert record WITHOUT the fsync durability barrier.
  *
  * Writes and fflush'es the record (so bytes reach the OS in order under the
- * caller's lock) but does not fsync. The caller MUST invoke wal_fsync_deferred()
- * afterwards - ideally after dropping the DB write lock, so the fsync does not
- * stall concurrent readers. Same return contract as wal_append_insert.
+ * caller's lock) but does not fsync. Returns 1 when the caller must invoke
+ * wal_fsync_deferred() before reporting success, 0 when the record falls inside
+ * the wal_set_sync_interval() window, and -1 on error.
  */
 int wal_append_insert_deferred(GV_WAL *wal, const float *data, size_t dimension,
                                    const char *metadata_key, const char *metadata_value);
+
+/** @brief Deferred-fsync variant of wal_append_insert_rich (see wal_append_insert_deferred). */
+int wal_append_insert_rich_deferred(GV_WAL *wal, const float *data, size_t dimension,
+                                    const char *const *metadata_keys,
+                                    const char *const *metadata_values, size_t metadata_count);
+
+/** @brief Deferred-fsync variant of wal_append_delete (see wal_append_insert_deferred). */
+int wal_append_delete_deferred(GV_WAL *wal, size_t vector_index);
+
+/** @brief Deferred-fsync variant of wal_append_update (see wal_append_insert_deferred). */
+int wal_append_update_deferred(GV_WAL *wal, size_t vector_index, const float *data,
+                               size_t dimension, const char *const *metadata_keys,
+                               const char *const *metadata_values, size_t metadata_count);
 
 /**
  * @brief Complete a deferred append by fsync'ing the WAL to disk.
@@ -110,6 +124,13 @@ int wal_append_insert_deferred(GV_WAL *wal, const float *data, size_t dimension,
  * concurrent checkpoint cannot swap the file out mid-fsync. Returns 0 on success.
  */
 int wal_fsync_deferred(GV_WAL *wal);
+
+/**
+ * @brief Whether a flush/fsync has failed on @p wal; a failed WAL rejects further appends.
+ * @param wal WAL handle (NULL reports 0).
+ * @return 1 if failed, 0 otherwise.
+ */
+int wal_is_failed(const GV_WAL *wal);
 
 /**
  * @brief Append a whole transaction as ONE atomic record.
@@ -204,6 +225,9 @@ void wal_close(GV_WAL *wal);
  */
 void wal_set_sync_interval(GV_WAL *wal, size_t interval);
 
+/** @brief Current fsync interval in records (1 = every record durable; 0 for NULL). */
+size_t wal_get_sync_interval(const GV_WAL *wal);
+
 /**
  * @brief Truncate the WAL file (used after successful checkpoint/save).
  *
@@ -231,7 +255,7 @@ uint64_t wal_count_entries(const char *path);
 /**
  * @brief Current on-disk size of the WAL in bytes (0 if closed/NULL).
  *
- * Used to drive size-based checkpointing.
+ * Used to drive size-based checkpointing and memory accounting.
  */
 uint64_t wal_size(const GV_WAL *wal);
 
@@ -270,9 +294,71 @@ int wal_apply_record_buffer(const uint8_t *record, size_t len, int has_crc,
                                                      const float *data, size_t dimension),
                             void *ctx);
 
+#define GV_WAL_SLOT_NONE UINT64_MAX
+
+/**
+ * @brief Callbacks driven by wal_replay_ops() / wal_apply_record_ops(); NULL callbacks skip.
+ */
+typedef struct {
+    int (*on_insert)(void *ctx, uint64_t slot, const float *data, size_t dimension,
+                     const char *const *metadata_keys, const char *const *metadata_values,
+                     size_t metadata_count);
+    int (*on_delete)(void *ctx, size_t vector_index);
+    int (*on_update)(void *ctx, size_t vector_index, const float *data, size_t dimension,
+                     const char *const *metadata_keys, const char *const *metadata_values,
+                     size_t metadata_count);
+    int (*on_ivfdisk_append)(void *ctx, uint64_t head_id, uint64_t vector_id,
+                             const float *data, size_t dimension);
+} GV_WALReplayOps;
+
+/** @brief Deferred-fsync INSERT record that carries the slot the insert was assigned. */
+int wal_append_insert_at_deferred(GV_WAL *wal, uint64_t slot, const float *data, size_t dimension,
+                                  const char *const *metadata_keys,
+                                  const char *const *metadata_values, size_t metadata_count);
+
+/** @brief Durable (fsync'd) variant of wal_append_insert_at_deferred(). */
+int wal_append_insert_at(GV_WAL *wal, uint64_t slot, const float *data, size_t dimension,
+                         const char *const *metadata_keys, const char *const *metadata_values,
+                         size_t metadata_count);
+
+/**
+ * @brief Append a whole transaction as one atomic record, with the slot of every insert.
+ * @param slots Slot per insert, or NULL for a slot-less TXN record.
+ * @return 0 on success (durable), -1 on error.
+ */
+int wal_append_txn_at(GV_WAL *wal, const float *const *inserts, const uint64_t *slots,
+                      size_t dimension, size_t n_inserts,
+                      const uint64_t *delete_indices, size_t n_deletes);
+
+/** @brief Deferred-fsync variant of wal_append_ivfdisk_append (see wal_append_insert_deferred). */
+int wal_append_ivfdisk_append_deferred(GV_WAL *wal, uint64_t head_id, uint64_t vector_id,
+                                       const float *data, size_t dimension);
+
+/** @brief Current end-of-log offset, to pass to wal_rollback(). */
+uint64_t wal_mark(const GV_WAL *wal);
+
+/**
+ * @brief Drop every record appended after @p mark; caller serializes appends.
+ * @return 0 on success, -1 on error.
+ */
+int wal_rollback(GV_WAL *wal, uint64_t mark);
+
+/**
+ * @brief Replay a WAL file through @p ops, truncating a torn trailing record.
+ * @return 0 on success, -1 on I/O, validation or callback failure.
+ */
+int wal_replay_ops(const char *path, size_t expected_dimension, const GV_WALReplayOps *ops,
+                   void *ctx, uint32_t expected_index_type);
+
+/**
+ * @brief Validate one serialized WAL record in full, then apply it through @p ops.
+ * @return 0 on success, -1 if the record is malformed, -2 if a callback failed.
+ */
+int wal_apply_record_ops(const uint8_t *record, size_t len, int has_crc,
+                         size_t expected_dimension, const GV_WALReplayOps *ops, void *ctx);
+
 #ifdef __cplusplus
 }
 #endif
 
 #endif
-

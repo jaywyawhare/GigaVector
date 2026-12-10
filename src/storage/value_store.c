@@ -10,6 +10,7 @@
 #include <pthread.h>
 
 #include "storage/value_store.h"
+#include "core/memory.h"
 #include "storage/vlog.h"
 #include "core/utils.h"
 
@@ -43,18 +44,18 @@ static int vs_write_record(GV_ValueStore *vs, uint64_t key, uint8_t type,
      * following memcpy would then overrun). vlog_append enforces its own upper
      * bound; this only guards the size arithmetic here. */
     if (len > SIZE_MAX - VS_PREFIX) return -1;
-    unsigned char *rec = (unsigned char *)malloc(VS_PREFIX + len);
+    unsigned char *rec = (unsigned char *)gv_alloc(VS_PREFIX + len);
     if (!rec) return -1;
     gv_put_u64(rec, key);
     rec[8] = type;
     if (len) memcpy(rec + VS_PREFIX, value, len);
     int rc = vlog_append(vs->vlog, rec, VS_PREFIX + len, off_out);
-    free(rec);
+    gv_free(rec);
     return rc;
 }
 
 static int vs_resize(GV_ValueStore *vs, size_t new_cap) {
-    VSSlot *ns = (VSSlot *)calloc(new_cap, sizeof(VSSlot));
+    VSSlot *ns = (VSSlot *)gv_calloc(new_cap, sizeof(VSSlot));
     if (!ns) return -1;
     for (size_t i = 0; i < vs->cap; i++) {
         if (vs->slots[i].state != 1) continue;
@@ -62,7 +63,7 @@ static int vs_resize(GV_ValueStore *vs, size_t new_cap) {
         while (ns[h].state == 1) h = (h + 1) & (new_cap - 1);
         ns[h] = vs->slots[i];
     }
-    free(vs->slots);
+    gv_free(vs->slots);
     vs->slots = ns;
     vs->cap = new_cap;
     vs->tombstones = 0;
@@ -126,13 +127,13 @@ static int vs_rebuild_cb(uint64_t offset, const void *value, size_t len, void *c
 
 GV_ValueStore *value_store_open(const char *path) {
     if (!path) return NULL;
-    GV_ValueStore *vs = (GV_ValueStore *)calloc(1, sizeof(GV_ValueStore));
+    GV_ValueStore *vs = (GV_ValueStore *)gv_calloc(1, sizeof(GV_ValueStore));
     if (!vs) return NULL;
     vs->cap = 16;
-    vs->slots = (VSSlot *)calloc(vs->cap, sizeof(VSSlot));
-    if (!vs->slots) { free(vs); return NULL; }
+    vs->slots = (VSSlot *)gv_calloc(vs->cap, sizeof(VSSlot));
+    if (!vs->slots) { gv_free(vs); return NULL; }
     vs->vlog = vlog_open(path);
-    if (!vs->vlog) { free(vs->slots); free(vs); return NULL; }
+    if (!vs->vlog) { gv_free(vs->slots); gv_free(vs); return NULL; }
     pthread_mutex_init(&vs->mutex, NULL);
     /* Reconstruct the index from the durable log (empty for a new file). */
     if (vlog_scan(vs->vlog, vs_rebuild_cb, vs) < 0) { value_store_close(vs); return NULL; }
@@ -170,18 +171,18 @@ int value_store_get(GV_ValueStore *vs, uint64_t key, void **value_out, size_t *l
 
     void *raw = NULL; size_t rawlen = 0;
     if (vlog_read(vs->vlog, off, &raw, &rawlen) != 0 || rawlen < VS_PREFIX) {
-        pthread_mutex_unlock(&vs->mutex); free(raw); return -1;
+        pthread_mutex_unlock(&vs->mutex); gv_free(raw); return -1;
     }
     size_t vlen = rawlen - VS_PREFIX;
     void *out = NULL;
     if (vlen) {
-        out = malloc(vlen);
-        if (!out) { pthread_mutex_unlock(&vs->mutex); free(raw); return -1; }
+        out = gv_alloc(vlen);
+        if (!out) { pthread_mutex_unlock(&vs->mutex); gv_free(raw); return -1; }
         memcpy(out, (unsigned char *)raw + VS_PREFIX, vlen);
     }
     pthread_mutex_unlock(&vs->mutex);
-    free(raw);
-    if (value_out) *value_out = out; else free(out);
+    gv_free(raw);
+    if (value_out) *value_out = out; else gv_free(out);
     *len_out = vlen;
     return 0;
 }
@@ -235,7 +236,7 @@ int value_store_gc(GV_ValueStore *vs) {
     /* Snapshot live offsets from the map. */
     LiveOffs lo; lo.n = 0; lo.offs = NULL;
     if (vs->count > 0) {
-        lo.offs = (uint64_t *)malloc(vs->count * sizeof(uint64_t));
+        lo.offs = (uint64_t *)gv_alloc(vs->count * sizeof(uint64_t));
         if (!lo.offs) { pthread_mutex_unlock(&vs->mutex); return -1; }
         for (size_t i = 0; i < vs->cap; i++)
             if (vs->slots[i].state == 1) lo.offs[lo.n++] = vs->slots[i].offset;
@@ -244,7 +245,7 @@ int value_store_gc(GV_ValueStore *vs) {
 
     uint64_t *old_off = NULL, *new_off = NULL; size_t nrem = 0;
     int rc = vlog_gc(vs->vlog, gc_is_live, &lo, &old_off, &new_off, &nrem);
-    free(lo.offs);
+    gv_free(lo.offs);
     if (rc != 0) { pthread_mutex_unlock(&vs->mutex); return -1; }
 
     /* Remap every live slot's offset old->new. Build a sorted old->new lookup. */
@@ -255,7 +256,7 @@ int value_store_gc(GV_ValueStore *vs) {
             if (old_off[j] == cur) { vs->slots[i].offset = new_off[j]; break; }
         }
     }
-    free(old_off); free(new_off);
+    gv_free(old_off); gv_free(new_off);
     pthread_mutex_unlock(&vs->mutex);
     return 0;
 }
@@ -264,6 +265,6 @@ void value_store_close(GV_ValueStore *vs) {
     if (!vs) return;
     if (vs->vlog) vlog_close(vs->vlog);
     pthread_mutex_destroy(&vs->mutex);
-    free(vs->slots);
-    free(vs);
+    gv_free(vs->slots);
+    gv_free(vs);
 }

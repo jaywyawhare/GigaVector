@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "storage/database.h"
+#include "storage/db_internal.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -122,6 +123,37 @@ static int test_basic_stats_reflected(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
+static int test_rate_window(void) {
+    GV_RateWindow w;
+    memset(&w, 0, sizeof(w));
+    const uint64_t t0 = 1000000000ull * 1000000ull;
+    ASSERT(db_rate_window_rate(&w, t0) == 0.0, "empty window has zero rate");
+
+    w.first_us = t0;
+    w.second[(t0 / 1000000u) % GV_RATE_WINDOW_S] = t0 / 1000000u;
+    w.count[(t0 / 1000000u) % GV_RATE_WINDOW_S] = 50;
+    double fresh = db_rate_window_rate(&w, t0 + 500000);
+    ASSERT(fresh > 49.0 && fresh < 51.0, "burst younger than 1s is divided by 1s");
+
+    double later = db_rate_window_rate(&w, t0 + 3000000);
+    ASSERT(later > 16.0 && later < 17.0, "burst spread over 3s of uptime");
+
+    ASSERT(db_rate_window_rate(&w, t0 + (uint64_t)GV_RATE_WINDOW_S * 1000000u) == 0.0,
+           "burst older than the window no longer counts");
+    ASSERT(db_rate_window_rate(&w, t0 - 1) == 0.0, "clock stepping backwards reports zero");
+
+    GV_Database *db = make_db();
+    ASSERT(db != NULL, "make_db should succeed");
+    for (int i = 0; i < 20; i++) db_record_latency(db, 100, 0);
+    GV_DetailedStats stats;
+    ASSERT(db_get_detailed_stats(db, &stats) == 0, "detailed stats");
+    ASSERT(stats.queries_per_second >= 19.0, "recent searches show up as qps");
+    ASSERT(stats.inserts_per_second == 0.0, "no inserts means zero ips");
+    db_free_detailed_stats(&stats);
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing latency histogram buckets...",   test_record_latency_buckets},
@@ -129,6 +161,7 @@ int main(void) {
         {"Testing detailed stats no latency...",   test_detailed_stats_no_latency},
         {"Testing db health check...",             test_health_check},
         {"Testing basic stats reflected...",       test_basic_stats_reflected},
+        {"Testing recent-rate window...",          test_rate_window},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

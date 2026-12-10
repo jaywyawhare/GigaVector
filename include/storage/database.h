@@ -91,6 +91,14 @@ typedef struct {
     double max_recall;             /**< Maximum recall observed. */
 } GV_RecallMetrics;
 
+#define GV_RATE_WINDOW_S 5
+
+typedef struct {
+    uint64_t first_us;                   /**< Time of the first recorded event (0 = none). */
+    uint64_t second[GV_RATE_WINDOW_S];   /**< Epoch second each slot currently counts. */
+    uint64_t count[GV_RATE_WINDOW_S];    /**< Events recorded in that second. */
+} GV_RateWindow;
+
 /**
  * @brief Represents an in-memory vector database.
  */
@@ -130,13 +138,8 @@ typedef struct GV_Database {
     pthread_mutex_t resource_mutex;     /**< Mutex for resource tracking. */
     GV_LatencyHistogram insert_latency_hist; /**< Insert operation latency histogram. */
     GV_LatencyHistogram search_latency_hist; /**< Search operation latency histogram. */
-    uint64_t last_qps_update_time_us;  /**< Last QPS calculation time (microseconds). */
-    uint64_t last_ips_update_time_us;  /**< Last IPS calculation time (microseconds). */
-    uint64_t first_insert_time_us;     /**< Time of first insert (microseconds) - preserved for precise IPS calculation. */
-    uint64_t query_count_since_update;  /**< Query count since last QPS update. */
-    uint64_t insert_count_since_update; /**< Insert count since last IPS update. */
-    double current_qps;                /**< Current queries per second. */
-    double current_ips;                 /**< Current inserts per second. */
+    GV_RateWindow query_rate;          /**< Recent searches, for queries_per_second. */
+    GV_RateWindow insert_rate;         /**< Recent inserts, for inserts_per_second. */
     GV_RecallMetrics recall_metrics;   /**< Recall metrics for approximate search. */
     pthread_mutex_t observability_mutex; /**< Mutex for observability data. */
     GV_Memory memory_pool;             /**< Tracked long-lived allocations (gv_db_alloc). */
@@ -174,6 +177,10 @@ typedef struct GV_Database {
     uint64_t *txn_active_versions;     /**< read_version of each live transaction (for GC safe-point). Guarded by txn_mutex. */
     size_t txn_active_count;           /**< Number of live transactions. */
     size_t txn_active_cap;             /**< Capacity of txn_active_versions. */
+    int file_lock_held;                /**< 1 when file_lock_fd holds the "<filepath>.lock" lock. */
+    int file_lock_fd;                  /**< Descriptor carrying the file lock. */
+    char *file_lock_path;              /**< Path of the lock file. */
+    pthread_mutex_t save_mutex;        /**< Serializes snapshot writers and guards checkpoint_gen. */
 } GV_Database;
 
 typedef struct {
@@ -191,7 +198,7 @@ typedef struct {
     
     double queries_per_second;     /**< Current queries per second. */
     double inserts_per_second;     /**< Current inserts per second. */
-    uint64_t last_qps_update_time; /**< Last QPS calculation time (microseconds since epoch). */
+    uint64_t last_qps_update_time; /**< When the rates were computed (microseconds since epoch). */
     
     GV_MemoryBreakdown memory;      /**< Memory usage breakdown. */
 
@@ -338,9 +345,8 @@ GV_Database *db_open_from_memory_ivfdisk(const void *data, size_t size,
  * @brief Open a database by memory-mapping an existing snapshot file.
  *
  * This is a convenience wrapper around mmap_open_readonly() and
- * db_open_from_memory(). The mapping is owned by the database and
- * released when db_close() is called. The resulting database is
- * read-only: WAL is disabled and modifications are not persisted.
+ * db_open_from_memory(). The mapping is released before this returns and the
+ * resulting database has no WAL.
  *
  * @param filepath Path to a GVDB snapshot file produced by db_save().
  * @param dimension Expected dimensionality; if non-zero, must match snapshot.
@@ -559,6 +565,9 @@ int db_add_sparse_vector(GV_Database *db, const uint32_t *indices, const float *
  */
 int db_delete_vector_by_index(GV_Database *db, size_t vector_index);
 
+/** @brief db_delete_vector_by_index for a caller holding the write lock; emits no change event. */
+int db_delete_vector_by_index_locked(GV_Database *db, size_t vector_index);
+
 /**
  * @brief Update a vector in the database by its index (insertion order).
  *
@@ -655,6 +664,13 @@ int db_add_vector_with_id_meta(GV_Database *db, const char *string_id,
                                size_t n);
 
 /**
+ * @brief Insert or replace the vector keyed by @p string_id, replacing its metadata.
+ * @return 0 on success, -1 on error.
+ */
+int db_upsert_by_id(GV_Database *db, const char *string_id, const float *data, size_t dimension,
+                    const char *const *keys, const char *const *vals, size_t n);
+
+/**
  * @brief Resolve a string id to its internal vector index.
  * @return 0 and sets *out_index on success, -1 if not found.
  */
@@ -665,6 +681,12 @@ int db_get_index_by_id(const GV_Database *db, const char *string_id, size_t *out
  * @return The id string (internal pointer, do NOT free), or NULL if not mapped.
  */
 const char *db_get_id_by_index(const GV_Database *db, size_t index);
+
+/**
+ * @brief Copy the string id of @p index into @p out under the id-map lock.
+ * @return 0 on success, -1 if unmapped or too long.
+ */
+int db_get_id_by_index_copy(const GV_Database *db, size_t index, char *out, size_t out_size);
 
 /**
  * @brief Read a metadata value for a stored vector by index and key.
@@ -703,8 +725,15 @@ int db_update_vector_metadata(GV_Database *db, size_t vector_index,
                                         const char *const *metadata_keys, const char *const *metadata_values,
                                         size_t metadata_count);
 
+/** @brief db_update_vector_metadata for a caller holding the write lock. */
+int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
+                                     const char *const *metadata_keys,
+                                     const char *const *metadata_values, size_t metadata_count);
+
 /**
  * @brief Save the database (tree and vectors) to a binary file.
+ *
+ * Saving to the database's own file also resets the WAL.
  *
  * @param db Database to persist; must be non-NULL.
  * @param filepath Output file path; if NULL, uses db->filepath.
@@ -743,7 +772,7 @@ int db_wal_checkpoint_if_needed(GV_Database *db, size_t threshold_bytes);
  * @param k Number of nearest neighbors to find.
  * @param results Output array of at least @p k elements.
  * @param distance_type Distance metric to use.
- * @return Number of neighbors found (0 to k), or -1 on error.
+ * @return Number of neighbors found (0 to k), or -1 on error (including k == 0).
  */
 GV_NODISCARD int db_search(const GV_Database *db, const float *query_data, size_t k,
                  GV_SearchResult *results, GV_DistanceType distance_type);
@@ -887,6 +916,34 @@ int db_add_vectors_with_metadata(GV_Database *db, const float *data,
                                     const char *const *keys, const char *const *values,
                                     size_t count, size_t dimension);
 
+typedef struct {
+    const float *data;          /**< @p dimension floats. */
+    size_t dimension;           /**< Must equal the database dimension. */
+    const char *const *keys;    /**< @p n_meta metadata keys (NULL pairs skipped); may be NULL when n_meta == 0. */
+    const char *const *values;  /**< @p n_meta metadata values parallel to @p keys. */
+    size_t n_meta;              /**< Number of metadata pairs. */
+} GV_BatchItem;
+
+typedef enum {
+    GV_BATCH_OK          = 0,   /**< Inserted; the slot is in out_indices. */
+    GV_BATCH_EINVAL      = -1,  /**< NULL data, dimension mismatch or NULL metadata arrays. */
+    GV_BATCH_ENONFINITE  = -2,  /**< Vector holds NaN or Inf. */
+    GV_BATCH_ELIMIT      = -3,  /**< Resource limit (max vectors / memory) reached. */
+    GV_BATCH_EINSERT     = -4   /**< Index insert or WAL append failed. */
+} GV_BatchStatus;
+
+/**
+ * @brief Insert a batch of vectors with per-item metadata and per-item status.
+ * @param db          Target database.
+ * @param items       @p count items.
+ * @param count       Number of items.
+ * @param out_indices Optional; slot of each inserted item.
+ * @param out_status  Optional; a GV_BatchStatus per item.
+ * @return Number of items inserted, or -1 on bad arguments, operation limit or WAL fsync failure.
+ */
+int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
+                      size_t *out_indices, int *out_status);
+
 /**
  * @brief Batch search for multiple queries.
  *
@@ -990,7 +1047,7 @@ void db_disable_wal(GV_Database *db);
 int db_wal_dump(const GV_Database *db, FILE *out);
 
 /**
- * @brief Apply one serialized WAL record to the database (and append to local WAL).
+ * @brief Apply one committed serialized WAL record to the database (and append to local WAL).
  */
 int db_apply_wal_record(GV_Database *db, const uint8_t *record, size_t len);
 
@@ -1069,9 +1126,12 @@ void db_set_wal_suppress(int on);
  * correct renumber+rebuild implementation.
  *
  * @param db Database instance; must be non-NULL and have SoA storage.
- * @return 0 on success (including nothing-to-compact), -1 on error.
+ * @return 0 on success (including nothing-to-compact), -1 on error or refusal.
  */
 int db_compact_soa_storage_locked(GV_Database *db);
+
+/** @brief 1 when db_compact_soa_storage_locked can reclaim tombstones for this index type. */
+int db_compact_supported(const GV_Database *db);
 
 /**
  * @brief Set compaction interval in seconds.
@@ -1176,6 +1236,13 @@ int db_health_check(const GV_Database *db);
 void db_record_latency(GV_Database *db, uint64_t latency_us, int is_insert);
 
 /**
+ * @brief Copy one latency histogram without locking; the caller frees its arrays with gv_free().
+ * @param is_insert 1 for the insert histogram, 0 for the search histogram.
+ * @return 0 on success, -1 on error.
+ */
+int db_latency_snapshot(const GV_Database *db, int is_insert, GV_LatencyHistogram *out);
+
+/**
  * @brief Record recall for a search operation.
  *
  * @param db Database instance; must be non-NULL.
@@ -1184,12 +1251,18 @@ void db_record_latency(GV_Database *db, uint64_t latency_us, int is_insert);
 void db_record_recall(GV_Database *db, double recall);
 
 /**
- * @brief Get the number of vectors in the database.
+ * @brief Number of storage slots, including deleted vectors.
  *
  * @param db Database instance; must be non-NULL.
- * @return Number of vectors stored.
+ * @return Number of slots.
  */
 size_t database_count(const GV_Database *db);
+
+/** @brief Number of vectors that are not deleted. */
+size_t database_live_count(const GV_Database *db);
+
+/** @brief 1 if slot @p index is deleted, 0 if live, -1 if out of range. */
+int database_is_deleted(const GV_Database *db, size_t index);
 
 /**
  * @brief Get the dimension of vectors in the database.
@@ -1207,6 +1280,15 @@ size_t database_dimension(const GV_Database *db);
  * @return Pointer to vector data, or NULL on invalid index.
  */
 const float *database_get_vector(const GV_Database *db, size_t index);
+
+/**
+ * @brief Copy vector @p index and optionally its metadata under the read lock.
+ * @param out Buffer of @p out_dim floats; @p out_dim must equal the database dimension.
+ * @param metadata_out Optional; receives a deep copy freed with metadata_free().
+ * @return 0 on success, -1 on bad arguments, -2 if deleted, -3 if the metadata copy failed.
+ */
+int db_get_vector_copy(const GV_Database *db, size_t index, float *out, size_t out_dim,
+                       GV_Metadata **metadata_out);
 
 /**
  * @brief Upsert a vector: update if index exists, insert if index == count.

@@ -17,6 +17,7 @@
 #include <sys/time.h>
 
 #include "storage/tiered_storage.h"
+#include "core/memory.h"
 #include "storage/database.h"
 #include "storage/soa_storage.h"
 
@@ -40,13 +41,13 @@ static int ts_grow(GV_TieredStorageManager *mgr, size_t required) {
     size_t new_cap = mgr->capacity ? mgr->capacity * 2 : 64;
     while (new_cap < required) new_cap *= 2;
 
-    uint64_t *new_ins = (uint64_t *)realloc(mgr->insert_times_us, new_cap * sizeof(uint64_t));
+    uint64_t *new_ins = (uint64_t *)gv_realloc(mgr->insert_times_us, new_cap * sizeof(uint64_t));
     if (!new_ins) return -1;
     mgr->insert_times_us = new_ins;
-    uint32_t *new_acc = (uint32_t *)realloc(mgr->access_counts, new_cap * sizeof(uint32_t));
+    uint32_t *new_acc = (uint32_t *)gv_realloc(mgr->access_counts, new_cap * sizeof(uint32_t));
     if (!new_acc) return -1;
     mgr->access_counts = new_acc;
-    uint64_t *new_last = (uint64_t *)realloc(mgr->last_access_us, new_cap * sizeof(uint64_t));
+    uint64_t *new_last = (uint64_t *)gv_realloc(mgr->last_access_us, new_cap * sizeof(uint64_t));
     if (!new_last) return -1;
     mgr->last_access_us = new_last;
 
@@ -61,18 +62,18 @@ static int ts_grow(GV_TieredStorageManager *mgr, size_t required) {
 
 GV_TieredStorageManager *tiered_storage_create(size_t initial_capacity) {
     GV_TieredStorageManager *mgr =
-        (GV_TieredStorageManager *)calloc(1, sizeof(GV_TieredStorageManager));
+        (GV_TieredStorageManager *)gv_calloc(1, sizeof(GV_TieredStorageManager));
     if (!mgr) return NULL;
 
     if (initial_capacity == 0) initial_capacity = 64;
-    mgr->insert_times_us = (uint64_t *)calloc(initial_capacity, sizeof(uint64_t));
-    mgr->access_counts   = (uint32_t *)calloc(initial_capacity, sizeof(uint32_t));
-    mgr->last_access_us  = (uint64_t *)calloc(initial_capacity, sizeof(uint64_t));
+    mgr->insert_times_us = (uint64_t *)gv_calloc(initial_capacity, sizeof(uint64_t));
+    mgr->access_counts   = (uint32_t *)gv_calloc(initial_capacity, sizeof(uint32_t));
+    mgr->last_access_us  = (uint64_t *)gv_calloc(initial_capacity, sizeof(uint64_t));
     if (!mgr->insert_times_us || !mgr->access_counts || !mgr->last_access_us) {
-        free(mgr->insert_times_us);
-        free(mgr->access_counts);
-        free(mgr->last_access_us);
-        free(mgr);
+        gv_free(mgr->insert_times_us);
+        gv_free(mgr->access_counts);
+        gv_free(mgr->last_access_us);
+        gv_free(mgr);
         return NULL;
     }
     mgr->capacity = initial_capacity;
@@ -83,10 +84,10 @@ GV_TieredStorageManager *tiered_storage_create(size_t initial_capacity) {
 void tiered_storage_destroy(GV_TieredStorageManager *mgr) {
     if (!mgr) return;
     pthread_mutex_destroy(&mgr->mutex);
-    free(mgr->insert_times_us);
-    free(mgr->access_counts);
-    free(mgr->last_access_us);
-    free(mgr);
+    gv_free(mgr->insert_times_us);
+    gv_free(mgr->access_counts);
+    gv_free(mgr->last_access_us);
+    gv_free(mgr);
 }
 
 int tiered_storage_record_insert(GV_TieredStorageManager *mgr,

@@ -49,17 +49,17 @@ static int test_compress_decompress_lz4(void) {
     char input[256];
     fill_test_data(input, sizeof(input));
 
-    size_t bound = compress_bound(comp, sizeof(input));
+    size_t bound = gv_compress_bound(comp, sizeof(input));
     ASSERT(bound > 0, "compress_bound should be > 0");
 
     char *compressed = (char *)gv_alloc(bound);
     ASSERT(compressed != NULL, "gv_alloc failed");
 
-    size_t comp_size = compress(comp, input, sizeof(input), compressed, bound);
+    size_t comp_size = gv_compress(comp, input, sizeof(input), compressed, bound);
     ASSERT(comp_size > 0, "compression failed");
 
     char decompressed[256];
-    size_t decomp_size = decompress(comp, compressed, comp_size,
+    size_t decomp_size = gv_decompress(comp, compressed, comp_size,
                                         decompressed, sizeof(decompressed));
     ASSERT(decomp_size == sizeof(input), "decompressed size mismatch");
     ASSERT(memcmp(input, decompressed, sizeof(input)) == 0,
@@ -82,17 +82,17 @@ static int test_compress_decompress_zstd(void) {
     char input[512];
     fill_test_data(input, sizeof(input));
 
-    size_t bound = compress_bound(comp, sizeof(input));
+    size_t bound = gv_compress_bound(comp, sizeof(input));
     ASSERT(bound > 0, "compress_bound should be > 0");
 
     char *compressed = (char *)gv_alloc(bound);
     ASSERT(compressed != NULL, "gv_alloc failed");
 
-    size_t comp_size = compress(comp, input, sizeof(input), compressed, bound);
+    size_t comp_size = gv_compress(comp, input, sizeof(input), compressed, bound);
     ASSERT(comp_size > 0, "compression failed");
 
     char decompressed[512];
-    size_t decomp_size = decompress(comp, compressed, comp_size,
+    size_t decomp_size = gv_decompress(comp, compressed, comp_size,
                                         decompressed, sizeof(decompressed));
     ASSERT(decomp_size == sizeof(input), "decompressed size mismatch");
     ASSERT(memcmp(input, decompressed, sizeof(input)) == 0,
@@ -112,7 +112,7 @@ static int test_compress_bound(void) {
     ASSERT(comp != NULL, "create failed");
 
     /* Bound must be at least the input size (worst case no compression) */
-    size_t bound = compress_bound(comp, 1024);
+    size_t bound = gv_compress_bound(comp, 1024);
     ASSERT(bound >= 1024, "compress bound should be >= input size");
 
     compression_destroy(comp);
@@ -130,11 +130,11 @@ static int test_compression_stats(void) {
     char input[256];
     fill_test_data(input, sizeof(input));
 
-    size_t bound = compress_bound(comp, sizeof(input));
+    size_t bound = gv_compress_bound(comp, sizeof(input));
     char *compressed = (char *)gv_alloc(bound);
     ASSERT(compressed != NULL, "gv_alloc failed");
 
-    size_t comp_size = compress(comp, input, sizeof(input), compressed, bound);
+    size_t comp_size = gv_compress(comp, input, sizeof(input), compressed, bound);
     ASSERT(comp_size > 0, "compression failed");
 
     GV_CompressionStats stats;
@@ -159,15 +159,15 @@ static int test_compress_snappy(void) {
     char input[256];
     fill_test_data(input, sizeof(input));
 
-    size_t bound = compress_bound(comp, sizeof(input));
+    size_t bound = gv_compress_bound(comp, sizeof(input));
     char *compressed = (char *)gv_alloc(bound);
     ASSERT(compressed != NULL, "gv_alloc failed");
 
-    size_t comp_size = compress(comp, input, sizeof(input), compressed, bound);
+    size_t comp_size = gv_compress(comp, input, sizeof(input), compressed, bound);
     ASSERT(comp_size > 0, "snappy compression failed");
 
     char decompressed[256];
-    size_t decomp_size = decompress(comp, compressed, comp_size,
+    size_t decomp_size = gv_decompress(comp, compressed, comp_size,
                                         decompressed, sizeof(decompressed));
     ASSERT(decomp_size == sizeof(input), "snappy decompressed size mismatch");
     ASSERT(memcmp(input, decompressed, sizeof(input)) == 0,

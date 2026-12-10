@@ -1,7 +1,8 @@
 #include <errno.h>
 #include <stdint.h>
+#include "core/io_batch.h"
 #include "core/compat.h"   /* gv_rename_replace (Windows-safe atomic publish) */
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 
@@ -30,6 +31,7 @@ typedef SSIZE_T ssize_t;
 #include "storage/database.h"
 #include "storage/db_internal.h"
 #include "storage/wal.h"
+#include "storage/transaction.h"
 #include "storage/soa_storage.h"
 #include "storage/value_store.h"
 #include "search/distance.h"
@@ -67,7 +69,7 @@ static int write_uint32(FILE *out, uint32_t value) {
  * corrupt sidecar => generation 0 (recovery then behaves exactly as before). */
 #define WAL_CKPT_GEN_MAGIC 0x434B5047u /* "CKPG" */
 
-static int wal_write_ckpt_gen(const char *wal_path, uint64_t gen) {
+int wal_write_ckpt_gen(const char *wal_path, uint64_t gen) {
     char path[1100], tmp[1130];
     if (snprintf(path, sizeof(path), "%s.ckptgen", wal_path) >= (int)sizeof(path)) return -1;
     if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) return -1;
@@ -98,11 +100,53 @@ uint64_t wal_read_ckpt_gen(const char *wal_path) {
     return ok ? gen : 0;
 }
 
+/** @brief 1 when @p a and @p b name the same file (canonical paths when resolvable). */
+static int db_same_file(const char *a, const char *b) {
+    if (strcmp(a, b) == 0) return 1;
+#ifdef _WIN32
+    char ra[_MAX_PATH], rb[_MAX_PATH];
+    return _fullpath(ra, a, sizeof(ra)) && _fullpath(rb, b, sizeof(rb)) && _stricmp(ra, rb) == 0;
+#else
+    char *ra = realpath(a, NULL);
+    char *rb = realpath(b, NULL);
+    int same = ra != NULL && rb != NULL && strcmp(ra, rb) == 0;
+    gv_libc_free(ra);
+    gv_libc_free(rb);
+    return same;
+#endif
+}
+
+/** @brief Create a unique temp file next to @p out_path; returns it opened "wb" and its name in @p tmp. */
+static FILE *db_open_temp(const char *out_path, char *tmp, size_t tmp_size) {
+    if (snprintf(tmp, tmp_size, "%s.tmpXXXXXX", out_path) >= (int)tmp_size) return NULL;
+#ifdef _WIN32
+    if (_mktemp_s(tmp, strlen(tmp) + 1) != 0) return NULL;
+    return fopen(tmp, "wbx");
+#else
+    int fd = mkstemp(tmp);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "wb");
+    if (f == NULL) {
+        close(fd);
+        unlink(tmp);
+    }
+    return f;
+#endif
+}
+
+static int db_save_locked_impl(const GV_Database *db, const char *filepath);
+
 int db_save_locked(const GV_Database *db, const char *filepath) {
     if (db == NULL) {
         return -1;
     }
+    pthread_mutex_lock((pthread_mutex_t *)&db->save_mutex);
+    int status = db_save_locked_impl(db, filepath);
+    pthread_mutex_unlock((pthread_mutex_t *)&db->save_mutex);
+    return status;
+}
 
+static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
     const char *out_path = filepath != NULL ? filepath : db->filepath;
     if (out_path == NULL) {
         return -1;
@@ -112,14 +156,12 @@ int db_save_locked(const GV_Database *db, const char *filepath) {
         return -1;
     }
 
-    char temp_path[1024];
-    if (snprintf(temp_path, sizeof(temp_path), "%s.tmp", out_path) >= (int)sizeof(temp_path)) {
-        return -1;
-    }
+    int checkpoint = db->filepath != NULL && db_same_file(out_path, db->filepath);
 
-    FILE *out = fopen(temp_path, "wb");
+    char temp_path[1100];
+    FILE *out = db_open_temp(out_path, temp_path, sizeof(temp_path));
     if (out == NULL) {
-        GV_LOG_ERROR("db_save: fopen('%s', \"wb\") failed (errno=%d)", temp_path, errno);
+        GV_LOG_ERROR("db_save: cannot create a temp file next to '%s' (errno=%d)", out_path, errno);
         return -1;
     }
 
@@ -127,7 +169,7 @@ int db_save_locked(const GV_Database *db, const char *filepath) {
      * the checkpoint generation (see wal_write_ckpt_gen). The snapshot being
      * published represents generation checkpoint_gen+1. */
     const uint32_t version = 7;
-    uint64_t new_gen = db->checkpoint_gen + 1;
+    uint64_t new_gen = checkpoint ? __atomic_load_n(&db->checkpoint_gen, __ATOMIC_ACQUIRE) + 1 : 0;
     int status = db_write_header(out, (uint32_t)db->dimension, db->count, version, new_gen);
     if (status == 0) {
         uint32_t index_type_u32 = (uint32_t)db->index_type;
@@ -257,60 +299,13 @@ int db_save_locked(const GV_Database *db, const char *filepath) {
         return -1;
     }
 
-    /* fsync the containing directory so the rename (a directory metadata
-     * change) is durable. Without this, a crash could lose the rename even
-     * though the file data reached disk. POSIX only; on _WIN32 directory
-     * fsync semantics differ and rename durability is handled differently, so
-     * we omit it there. If the directory fsync fails we must NOT truncate the
-     * WAL, since the snapshot may not be durably published. */
-#ifndef _WIN32
-    {
-        char dir_path[1024];
-        size_t out_len = strlen(out_path);
-        const char *slash = NULL;
-        for (size_t i = out_len; i > 0; --i) {
-            if (out_path[i - 1] == '/') {
-                slash = &out_path[i - 1];
-                break;
-            }
-        }
-        if (slash == NULL) {
-            dir_path[0] = '.';
-            dir_path[1] = '\0';
-        } else if (slash == out_path) {
-            dir_path[0] = '/';
-            dir_path[1] = '\0';
-        } else {
-            size_t dlen = (size_t)(slash - out_path);
-            if (dlen >= sizeof(dir_path)) {
-                dlen = sizeof(dir_path) - 1;
-            }
-            memcpy(dir_path, out_path, dlen);
-            dir_path[dlen] = '\0';
-        }
-        int dfd = open(dir_path, O_RDONLY | O_DIRECTORY);
-        if (dfd < 0) {
-            GV_LOG_ERROR("db_save: open('%s', O_DIRECTORY) failed (errno=%d) - cannot fsync dir for rename durability",
-                         dir_path, errno);
-            status = -1;
-        } else {
-            if (fsync(dfd) != 0) {
-                GV_LOG_ERROR("db_save: fsync of directory '%s' failed (errno=%d) - rename may not be durable; WAL retained",
-                             dir_path, errno);
-                status = -1;
-            }
-            close(dfd);
-        }
-    }
-    if (status != 0) {
-        /* Snapshot rename may not be durable: keep the WAL as the recovery
-         * source rather than truncating it. The renamed file is left in place
-         * (it is at least as good as the previous snapshot on the next open). */
+    if (gv_fsync_parent_dir(out_path) != 0) {
+        GV_LOG_ERROR("db_save: fsync of the directory of '%s' failed (errno=%d); WAL retained",
+                     out_path, errno);
         return -1;
     }
-#endif
 
-    if (db->wal != NULL) {
+    if (checkpoint && db->wal != NULL) {
         pthread_mutex_lock((pthread_mutex_t *)&db->wal_mutex);
         int truncate_status = wal_truncate(db->wal);
         if (truncate_status == 0) {
@@ -323,12 +318,14 @@ int db_save_locked(const GV_Database *db, const char *filepath) {
             if (db->wal_path != NULL) {
                 (void)wal_write_ckpt_gen(db->wal_path, new_gen);
             }
-            ((GV_Database *)db)->checkpoint_gen = new_gen;
+            __atomic_store_n(&((GV_Database *)db)->checkpoint_gen, new_gen, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock((pthread_mutex_t *)&db->wal_mutex);
-    } else if (db->wal_path != NULL) {
-        /* Fallback: if WAL handle is NULL but path exists, use reset */
-        wal_reset(db->wal_path);
+    } else if (checkpoint) {
+        if (db->wal_path != NULL && wal_reset(db->wal_path) == 0) {
+            (void)wal_write_ckpt_gen(db->wal_path, new_gen);
+        }
+        __atomic_store_n(&((GV_Database *)db)->checkpoint_gen, new_gen, __ATOMIC_RELEASE);
     }
 
     /* Persist the chunk_id -> index map to a "{filepath}.ids" sidecar.
@@ -336,10 +333,9 @@ int db_save_locked(const GV_Database *db, const char *filepath) {
      * means the sidecar wasn't durably written at all (not torn) - and a missing/
      * stale sidecar corrupts chunk_id -> index lookups on reload, so we must
      * surface it. The main snapshot is already durable above, so ordering is safe. */
-    if (status == 0 && filepath != NULL && db->id_map != NULL &&
-        point_id_count(db->id_map) > 0) {
+    if (status == 0 && db->id_map != NULL && point_id_count(db->id_map) > 0) {
         char ids_path[1024];
-        int w = snprintf(ids_path, sizeof(ids_path), "%s.ids", filepath);
+        int w = snprintf(ids_path, sizeof(ids_path), "%s.ids", out_path);
         if (w <= 0 || (size_t)w >= sizeof(ids_path)) {
             status = -1;
         } else if (point_id_save(db->id_map, ids_path) != 0) {
@@ -357,33 +353,8 @@ int db_save(const GV_Database *db, const char *filepath) {
         return -1;
     }
 
-    /* Materialise committed MVCC tombstones as real hard deletes before serialising,
-     * so they persist across every index's save format. Checkpoint semantics: a
-     * reloaded database has no older snapshots to serve, so the tombstone becomes
-     * a permanent delete. (No-op unless transactions have run.) */
-    if (__atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST) != 0 && db->soa_storage != NULL) {
-        GV_Database *mdb = (GV_Database *)db;
-        /* Snapshot the tombstoned indices UNDER the read lock so the scan doesn't
-         * race a concurrent db_add_vector resizing delete_version[]/deleted[].
-         * The hard-deletes run afterwards because db_delete_vector_by_index takes
-         * the write lock itself (and it soft-deletes, so indices stay stable). */
-        size_t *to_delete = NULL, ndel = 0, cap = 0;
-        pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
-        size_t n = db->soa_storage->count;
-        for (size_t i = 0; i < n; i++) {
-            if (db->soa_storage->delete_version[i] != 0 && db->soa_storage->deleted[i] == 0) {
-                if (ndel == cap) {
-                    size_t ncap = cap ? cap * 2 : 64;
-                    size_t *tmp = (size_t *)gv_realloc(to_delete, ncap * sizeof(size_t));
-                    if (!tmp) break;  /* best-effort: materialize what we captured */
-                    to_delete = tmp; cap = ncap;
-                }
-                to_delete[ndel++] = i;
-            }
-        }
-        pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
-        for (size_t k = 0; k < ndel; k++) db_delete_vector_by_index(mdb, to_delete[k]);
-        gv_free(to_delete);
+    if (__atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST) != 0) {
+        (void)db_txn_gc((GV_Database *)db, UINT64_MAX);
     }
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
@@ -436,34 +407,34 @@ int db_export_json(const GV_Database *db, const char *filepath) {
             const float *data = soa_storage_get_data(db->soa_storage, i);
             if (!data) continue;
 
-            GV_JsonValue *obj = json_object();
+            GV_JsonValue *obj = gv_json_object();
             if (!obj) continue;
 
-            json_object_set(obj, "index", json_number((double)i));
+            gv_json_object_set(obj, "index", gv_json_number((double)i));
 
-            GV_JsonValue *vec_arr = json_array();
+            GV_JsonValue *vec_arr = gv_json_array();
             if (vec_arr) {
                 for (size_t d = 0; d < db->dimension; d++) {
-                    json_array_push(vec_arr, json_number((double)data[d]));
+                    gv_json_array_push(vec_arr, gv_json_number((double)data[d]));
                 }
-                json_object_set(obj, "vector", vec_arr);
+                gv_json_object_set(obj, "vector", vec_arr);
             }
 
             GV_Metadata *meta = soa_storage_get_metadata(db->soa_storage, i);
             if (meta) {
-                GV_JsonValue *meta_obj = json_object();
+                GV_JsonValue *meta_obj = gv_json_object();
                 if (meta_obj) {
                     GV_Metadata *m = meta;
                     while (m) {
-                        json_object_set(meta_obj, m->key, json_string(m->value));
+                        gv_json_object_set(meta_obj, m->key, gv_json_string(m->value));
                         m = m->next;
                     }
-                    json_object_set(obj, "metadata", meta_obj);
+                    gv_json_object_set(obj, "metadata", meta_obj);
                 }
             }
 
-            char *line = json_stringify(obj, false);
-            json_free(obj);
+            char *line = gv_json_stringify(obj, false);
+            gv_json_free(obj);
             if (line) {
                 fprintf(fp, "%s\n", line);
                 gv_free(line);
@@ -492,25 +463,26 @@ int db_import_json(GV_Database *db, const char *filepath) {
     size_t line_cap = 0;
     ssize_t line_len;
 
+    db_wal_batch_begin();
     while ((line_len = getline(&line, &line_cap, fp)) != -1) {
         if (line_len <= 1) continue;
 
         GV_JsonError err;
-        GV_JsonValue *obj = json_parse(line, &err);
+        GV_JsonValue *obj = gv_json_parse(line, &err);
         if (!obj || obj->type != GV_JSON_OBJECT) {
-            json_free(obj);
+            gv_json_free(obj);
             continue;
         }
 
-        GV_JsonValue *vec_arr = json_object_get(obj, "vector");
+        GV_JsonValue *vec_arr = gv_json_object_get(obj, "vector");
         if (!vec_arr || vec_arr->type != GV_JSON_ARRAY) {
-            json_free(obj);
+            gv_json_free(obj);
             continue;
         }
 
-        size_t dim = json_array_length(vec_arr);
+        size_t dim = gv_json_array_length(vec_arr);
         if (dim != db->dimension) {
-            json_free(obj);
+            gv_json_free(obj);
             continue;
         }
 
@@ -518,15 +490,15 @@ int db_import_json(GV_Database *db, const char *filepath) {
         float *data = (float *)gv_tls_alloc_or_heap(
             dim * sizeof(float), sizeof(float), &data_on_heap);
         if (!data) {
-            json_free(obj);
+            gv_json_free(obj);
             continue;
         }
 
         int valid = 1;
         for (size_t d = 0; d < dim; d++) {
-            GV_JsonValue *elem = json_array_get(vec_arr, d);
+            GV_JsonValue *elem = gv_json_array_get(vec_arr, d);
             double val;
-            if (!elem || json_get_number(elem, &val) != GV_JSON_OK) {
+            if (!elem || gv_json_get_number(elem, &val) != GV_JSON_OK) {
                 valid = 0;
                 break;
             }
@@ -535,15 +507,15 @@ int db_import_json(GV_Database *db, const char *filepath) {
 
         if (!valid) {
             gv_tls_free_or_heap(data, data_on_heap);
-            json_free(obj);
+            gv_json_free(obj);
             continue;
         }
 
-        GV_JsonValue *meta_obj = json_object_get(obj, "metadata");
+        GV_JsonValue *meta_obj = gv_json_object_get(obj, "metadata");
         int insert_ok = -1;
 
-        if (meta_obj && meta_obj->type == GV_JSON_OBJECT && json_object_length(meta_obj) > 0) {
-            size_t meta_count = json_object_length(meta_obj);
+        if (meta_obj && meta_obj->type == GV_JSON_OBJECT && gv_json_object_length(meta_obj) > 0) {
+            size_t meta_count = gv_json_object_length(meta_obj);
             int keys_on_heap = 0;
             int vals_on_heap = 0;
             const char **keys = (const char **)gv_tls_alloc_or_heap(
@@ -554,7 +526,7 @@ int db_import_json(GV_Database *db, const char *filepath) {
             if (keys && vals) {
                 for (size_t m = 0; m < meta_count; m++) {
                     keys[m] = meta_obj->data.object.entries[m].key;
-                    const char *sv = json_get_string(meta_obj->data.object.entries[m].value);
+                    const char *sv = gv_json_get_string(meta_obj->data.object.entries[m].value);
                     vals[m] = sv ? sv : "";
                 }
                 insert_ok = db_add_vector_with_rich_metadata(db, data, dim,
@@ -567,21 +539,35 @@ int db_import_json(GV_Database *db, const char *filepath) {
         }
 
         gv_tls_free_or_heap(data, data_on_heap);
-        json_free(obj);
+        gv_json_free(obj);
 
         if (insert_ok == 0) {
             imported++;
         }
     }
 
-    gv_free(line);
+    gv_libc_free(line);
     fclose(fp);
-    return imported;
+    return db_wal_batch_end() == 0 ? imported : -1;
 }
 
 size_t database_count(const GV_Database *db) {
     if (!db) return 0;
     return db->count;
+}
+
+size_t database_live_count(const GV_Database *db) {
+    if (!db) return 0;
+    GV_SoAStorage *rows = db_row_store(db);
+    size_t deleted = rows ? rows->deleted_count : 0;
+    return deleted < db->count ? db->count - deleted : 0;
+}
+
+int database_is_deleted(const GV_Database *db, size_t index) {
+    GV_SoAStorage *rows = db_row_store(db);
+    if (!rows || index >= rows->count) return -1;
+    int d = soa_storage_is_deleted(rows, index);
+    return d < 0 ? -1 : (d != 0);
 }
 
 size_t database_dimension(const GV_Database *db) {
@@ -590,7 +576,35 @@ size_t database_dimension(const GV_Database *db) {
 }
 
 const float *database_get_vector(const GV_Database *db, size_t index) {
-    if (!db || !db->soa_storage) return NULL;
-    if (index >= db->count) return NULL;
-    return soa_storage_get_data(db->soa_storage, index);
+    GV_SoAStorage *rows = db_row_store(db);
+    if (!rows || index >= rows->count) return NULL;
+    return soa_storage_get_data(rows, index);
+}
+
+int db_get_vector_copy(const GV_Database *db, size_t index, float *out, size_t out_dim,
+                       GV_Metadata **metadata_out) {
+    if (metadata_out) *metadata_out = NULL;
+    if (!db || !out || out_dim != db->dimension) return -1;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
+    int rc = 0;
+    GV_SoAStorage *rows = db_row_store(db);
+    if (!rows || index >= rows->count) {
+        rc = -1;
+    } else if (soa_storage_is_deleted(rows, index) > 0) {
+        rc = -2;
+    } else {
+        const float *src = soa_storage_get_data(rows, index);
+        if (!src) {
+            rc = -1;
+        } else {
+            memcpy(out, src, out_dim * sizeof(float));
+            if (metadata_out) {
+                GV_Metadata *m = soa_storage_get_metadata(rows, index);
+                *metadata_out = metadata_copy(m);
+                if (m && !*metadata_out) rc = -3;
+            }
+        }
+    }
+    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
+    return rc;
 }

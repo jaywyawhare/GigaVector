@@ -33,7 +33,8 @@ typedef struct {
  * @param has_header Non-zero to skip the first line.
  * @param id_column  0-based column holding a string id, or -1 for none.
  * @param out        Optional report (may be NULL).
- * @return 0 on success (file opened and processed), -1 on open/argument error.
+ * @return 0 on success (file opened and processed), -1 on open/argument error or
+ *         when the batch WAL fsync fails.
  */
 int db_import_csv(GV_Database *db, const char *path, char delimiter,
                   int has_header, int id_column, GV_ImportReport *out);
@@ -44,7 +45,7 @@ int db_import_csv(GV_Database *db, const char *path, char delimiter,
  * Each object must have a "vector" array (length = db dimension); optional
  * "id" (string) and a flat "metadata" object of string values are honoured.
  *
- * @return 0 on success, -1 on open/argument error.
+ * @return 0 on success, -1 on open/argument error or when the batch WAL fsync fails.
  */
 int db_import_jsonl(GV_Database *db, const char *path, GV_ImportReport *out);
 

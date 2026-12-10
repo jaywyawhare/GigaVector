@@ -1,6 +1,6 @@
 #include <errno.h>
 #include <stdint.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 
@@ -62,6 +62,7 @@ static FILE *fmemopen(void *buf, size_t size, const char *mode) {
 #include "storage/soa_storage.h"
 #include "multimodal/metadata_index.h"
 #include "index/flat.h"
+#include "index/ivf_base.h"
 #include "index/ivfflat.h"
 #include "index/ivfdisk.h"
 #include "index/diskann.h"
@@ -280,16 +281,8 @@ static void db_init_common_fields(GV_Database *db) {
     db->checkpoint_gen = 0;
     pthread_mutex_init(&db->resource_mutex, NULL);
     pthread_mutex_init(&db->txn_mutex, NULL);
-    memset(&db->insert_latency_hist, 0, sizeof(GV_LatencyHistogram));
-    memset(&db->search_latency_hist, 0, sizeof(GV_LatencyHistogram));
-    db->last_qps_update_time_us = 0;
-    db->last_ips_update_time_us = 0;
-    db->first_insert_time_us = 0;
-    db->query_count_since_update = 0;
-    db->insert_count_since_update = 0;
-    db->current_qps = 0.0;
-    db->current_ips = 0.0;
-    memset(&db->recall_metrics, 0, sizeof(GV_RecallMetrics));
+    pthread_mutex_init(&db->save_mutex, NULL);
+    db_stats_init(db);
     pthread_mutex_init(&db->observability_mutex, NULL);
     gv_memory_init(&db->memory_pool);
 
@@ -365,45 +358,74 @@ int db_hnsw_build_parallel(GV_Database *db, size_t num_threads) {
     return gv_hnsw_build_parallel(db->hnsw_index, num_threads);
 }
 
+/** @brief Drop staged metadata-free SoA rows back to @p keep. */
+static void db_soa_truncate(GV_SoAStorage *soa, size_t keep) {
+    if (soa == NULL) return;
+    for (size_t i = keep; i < soa->count; ++i) {
+        size_t off;
+        GV_SoASegment *g = soa_storage_seg(soa, i, &off);
+        if (g->deleted[off] && soa->deleted_count > 0) soa->deleted_count--;
+        g->deleted[off] = 0;
+    }
+    soa->count = keep;
+}
+
 int db_add_vectors_parallel(GV_Database *db, const float *data, size_t count,
                             size_t dimension, size_t num_threads) {
     if (db == NULL || data == NULL || count == 0) return -1;
     if (db->index_type != GV_INDEX_TYPE_HNSW || db->hnsw_index == NULL) return -1;
-    if (dimension != db->dimension || db->count != 0) return -1; /* fresh HNSW index only */
+    if (dimension != db->dimension || count > SIZE_MAX / dimension) return -1;
+    if (!db_vector_is_finite(data, count * dimension)) return -1;
 
     pthread_rwlock_wrlock(&db->rwlock);
-    /* Stage all vector data into SoA (data copy only - no graph links yet). */
+    if (db->count != 0 || db->soa_storage == NULL || db->soa_storage->count != 0 ||
+        db_check_capacity_locked(db, count) != 0) {
+        pthread_rwlock_unlock(&db->rwlock);
+        return -1;
+    }
     for (size_t i = 0; i < count; ++i) {
         if (soa_storage_add(db->soa_storage, data + i * dimension, NULL) == (size_t)-1) {
+            db_soa_truncate(db->soa_storage, 0);
             pthread_rwlock_unlock(&db->rwlock);
             return -1;
         }
     }
-    /* Durability: append WAL records under group-commit (fast) if a WAL exists. */
+    if (db->cosine_normalized) {
+        for (size_t i = 0; i < count; ++i) {
+            ivf_normalize((float *)soa_storage_get_data(db->soa_storage, i), dimension);
+        }
+    }
+
+    int rc = 0;
+    uint64_t mark = 0;
     if (db->wal != NULL) {
         pthread_mutex_lock(&db->wal_mutex);
-        wal_set_sync_interval(db->wal, count + 1);
-        for (size_t i = 0; i < count; ++i) {
-            if (wal_append_insert(db->wal, data + i * dimension, dimension, NULL, NULL) == 0)
-                db->total_wal_records += 1;
+        mark = wal_mark(db->wal);
+        for (size_t i = 0; i < count && rc == 0; ++i) {
+            if (wal_append_insert_at_deferred(db->wal, (uint64_t)i, data + i * dimension, dimension,
+                                              NULL, NULL, 0) < 0) {
+                rc = -1;
+            }
         }
-        wal_set_sync_interval(db->wal, 1); /* forces a durable flush + restores per-record */
+        if (rc == 0 && wal_fsync_deferred(db->wal) != 0) rc = -1;
+        if (rc != 0) (void)wal_rollback(db->wal, mark);
         pthread_mutex_unlock(&db->wal_mutex);
     }
-    /* Build the HNSW graph in parallel over the staged vectors. */
-    int rc = gv_hnsw_build_parallel(db->hnsw_index, num_threads);
+
+    if (rc == 0) rc = gv_hnsw_build_parallel(db->hnsw_index, num_threads);
     if (rc == 0) {
         db->count = count;
-        db->total_inserts += count;
+        __atomic_add_fetch(&db->total_inserts, count, __ATOMIC_RELAXED);
+        db->total_wal_records += db->wal != NULL ? count : 0;
+        db->generation += 1;
         db_update_memory_usage(db);
     } else {
-        /* Build failed: discard the staged SoA rows so soa_storage->count stays
-         * consistent with db->count (0). Otherwise the next db_add_vector would
-         * use db->count==0 as its SoA slot and overwrite/misindex these rows -
-         * persistent corruption. The WAL records remain durable and are recovered
-         * by incremental replay on the next reopen (metadata was NULL, so no
-         * per-row heap is orphaned by the reset). */
-        if (db->soa_storage != NULL) db->soa_storage->count = 0;
+        if (db->wal != NULL && mark != 0) {
+            pthread_mutex_lock(&db->wal_mutex);
+            (void)wal_rollback(db->wal, mark);
+            pthread_mutex_unlock(&db->wal_mutex);
+        }
+        db_soa_truncate(db->soa_storage, 0);
     }
     pthread_rwlock_unlock(&db->rwlock);
     return rc;
@@ -459,18 +481,13 @@ int db_add_vector_with_id_meta(GV_Database *db, const char *string_id,
         k[i + 1] = keys[i];
         v[i + 1] = vals[i];
     }
-    int rc = db_add_vector_with_rich_metadata(db, data, dimension, k, v, total);
+    size_t idx = 0;
+    int rc = db_add_vector_with_rich_metadata_at(db, data, dimension, k, v, total, &idx);
     gv_free((void *)k);
     gv_free((void *)v);
     if (rc != 0) {
         return rc;
     }
-    /* Vector was appended at logical index count-1 (same convention as CDC
-     * events). The document-ingest path is sequential per document, so this is
-     * race-free there; concurrent multi-writer id mapping is a Phase-3 concern. */
-    pthread_rwlock_rdlock(&db->rwlock);
-    size_t idx = db->count - 1;
-    pthread_rwlock_unlock(&db->rwlock);
     if (db->id_map != NULL) {
         point_id_set(db->id_map, string_id, idx);
     }
@@ -480,6 +497,19 @@ int db_add_vector_with_id_meta(GV_Database *db, const char *string_id,
 int db_add_vector_with_id(GV_Database *db, const char *string_id,
                           const float *data, size_t dimension) {
     return db_add_vector_with_id_meta(db, string_id, data, dimension, NULL, NULL, 0);
+}
+
+int db_upsert_by_id(GV_Database *db, const char *string_id, const float *data, size_t dimension,
+                    const char *const *keys, const char *const *vals, size_t n) {
+    if (db == NULL || string_id == NULL || data == NULL || dimension != db->dimension) {
+        return -1;
+    }
+    size_t old = 0;
+    if (db->id_map != NULL && point_id_get(db->id_map, string_id, &old) == 0 &&
+        db_delete_by_id(db, string_id) != 0) {
+        return -1;
+    }
+    return db_add_vector_with_id_meta(db, string_id, data, dimension, keys, vals, n);
 }
 
 int db_get_index_by_id(const GV_Database *db, const char *string_id, size_t *out_index) {
@@ -494,6 +524,13 @@ const char *db_get_id_by_index(const GV_Database *db, size_t index) {
         return NULL;
     }
     return point_id_reverse_lookup(db->id_map, index);
+}
+
+int db_get_id_by_index_copy(const GV_Database *db, size_t index, char *out, size_t out_size) {
+    if (db == NULL || db->id_map == NULL) {
+        return -1;
+    }
+    return point_id_reverse_lookup_copy(db->id_map, index, out, out_size);
 }
 
 const char *db_get_metadata_value(const GV_Database *db, size_t index,
@@ -736,18 +773,7 @@ void db_normalize_vector(GV_Vector *vector) {
     if (vector == NULL || vector->data == NULL || vector->dimension == 0) {
         return;
     }
-    float norm_sq = 0.0f;
-    for (size_t i = 0; i < vector->dimension; ++i) {
-        float v = vector->data[i];
-        norm_sq += v * v;
-    }
-    if (norm_sq <= 0.0f) {
-        return;
-    }
-    float inv = 1.0f / sqrtf(norm_sq);
-    for (size_t i = 0; i < vector->dimension; ++i) {
-        vector->data[i] *= inv;
-    }
+    ivf_normalize(vector->data, vector->dimension);
 }
 
 static void db_rebuild_metadata_index_from_soa(GV_Database *db) {
@@ -765,7 +791,7 @@ static void db_rebuild_metadata_index_from_soa(GV_Database *db) {
         if (soa_storage_is_deleted(db->soa_storage, i) == 1) {
             continue;
         }
-        GV_Metadata *meta = db->soa_storage->metadata[i];
+        GV_Metadata *meta = soa_storage_get_metadata(db->soa_storage, i);
         for (GV_Metadata *current = meta; current != NULL; current = current->next) {
             if (current->key != NULL && current->value != NULL) {
                 metadata_index_add(fresh, current->key, current->value, i);
@@ -804,6 +830,8 @@ void db_refresh_count(GV_Database *db) {
     } else if (db->index_type == GV_INDEX_TYPE_IVFDISK) {
         db->count = db->soa_storage ? soa_storage_count(db->soa_storage)
                                     : (db->hnsw_index ? ivfdisk_count((GV_IVFDiskIndex *)db->hnsw_index) : 0);
+    } else if (db->index_type == GV_INDEX_TYPE_DISKANN) {
+        db->count = soa_storage_count(db->soa_storage);
     }
 }
 
@@ -901,6 +929,8 @@ static void db_free_open_failure(GV_Database *db) {
     pthread_mutex_destroy(&db->resource_mutex);
     gv_free(db->txn_active_versions);
     pthread_mutex_destroy(&db->txn_mutex);
+    pthread_mutex_destroy(&db->save_mutex);
+    db_stats_fini(db);
     pthread_mutex_destroy(&db->observability_mutex);
     pthread_mutex_destroy(&db->retrain_mutex);
     pthread_mutex_destroy(&db->ab_mutex);
@@ -909,7 +939,190 @@ static void db_free_open_failure(GV_Database *db) {
     gv_free(db);
 }
 
+/** Re-add chunk_id -> row entries the id map lacks. */
+static void db_recover_id_map(GV_Database *db) {
+    if (db->soa_storage == NULL) return;
+    if (db->id_map == NULL && (db->id_map = point_id_create(1024)) == NULL) return;
+    for (size_t i = 0; i < db->soa_storage->count; i++) {
+        if (soa_storage_is_deleted(db->soa_storage, i)) continue;
+        for (const GV_Metadata *m = soa_storage_get_metadata(db->soa_storage, i); m; m = m->next) {
+            if (!m->key || !m->value || strcmp(m->key, "chunk_id") != 0) continue;
+            size_t existing;
+            if (point_id_get(db->id_map, m->value, &existing) != 0) {
+                (void)point_id_set(db->id_map, m->value, i);
+            }
+            break;
+        }
+    }
+}
+
+/**
+ * @brief Take a cross-process write lock on "<filepath>.lock".
+ * @param out_path Receives the lock file path on success.
+ * @return Lock fd, -1 if locking is unavailable, -2 if another process holds it.
+ */
+static int db_file_lock_acquire(const char *filepath, char **out_path) {
+    *out_path = NULL;
+#ifdef _WIN32
+    (void)filepath;
+    return -1;
+#else
+    size_t n = strlen(filepath);
+    char *path = (char *)gv_alloc(n + sizeof(".lock"));
+    if (path == NULL) {
+        return -1;
+    }
+    memcpy(path, filepath, n);
+    memcpy(path + n, ".lock", sizeof(".lock"));
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        gv_free(path);
+        return -1;
+    }
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &fl) != 0) {
+        int busy = (errno == EACCES || errno == EAGAIN);
+        close(fd);
+        gv_free(path);
+        return busy ? -2 : -1;
+    }
+    *out_path = path;
+    return fd;
+#endif
+}
+
+typedef struct {
+    const GV_HNSWConfig          *hnsw;
+    const GV_IVFPQConfig         *ivfpq;
+    const GV_IVFFlatConfig       *ivfflat;
+    const GV_IVFDiskConfig       *ivfdisk;
+    const GV_IVFSQ8Config        *ivfsq8;
+    const GV_IVFTurboQuantConfig *ivfturboquant;
+    const GV_PQConfig            *pq;
+    const GV_LSHConfig           *lsh;
+} DbIndexConfig;
+
+/** @brief Create the empty index for db->index_type. */
+static int db_create_fresh_index(GV_Database *db, const char *filepath, const DbIndexConfig *cfg) {
+    static const DbIndexConfig none = { 0 };
+    if (cfg == NULL) cfg = &none;
+    size_t dim = db->dimension;
+    switch (db->index_type) {
+        case GV_INDEX_TYPE_KDTREE:
+            return 0;
+        case GV_INDEX_TYPE_HNSW:
+            db->hnsw_index = gv_hnsw_create(dim, cfg->hnsw, db->soa_storage);
+            break;
+        case GV_INDEX_TYPE_IVFPQ: {
+            GV_IVFPQConfig d = {.nlist = 64, .m = 8, .nbits = 8, .nprobe = 4, .train_iters = 15};
+            db->hnsw_index = gv_ivfpq_create(dim, cfg->ivfpq ? cfg->ivfpq : &d);
+            break;
+        }
+        case GV_INDEX_TYPE_SPARSE:
+            db->sparse_index = sparse_index_create(dim);
+            return db->sparse_index != NULL ? 0 : -1;
+        case GV_INDEX_TYPE_FLAT:
+            db->hnsw_index = flat_create(dim, NULL, db->soa_storage);
+            break;
+        case GV_INDEX_TYPE_IVFFLAT: {
+            GV_IVFFlatConfig d = {.nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0};
+            db->hnsw_index = ivfflat_create(dim, cfg->ivfflat ? cfg->ivfflat : &d);
+            break;
+        }
+        case GV_INDEX_TYPE_IVFSQ8: {
+            GV_IVFSQ8Config d = {
+                .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
+                .per_dimension = 0, .default_rerank = 200
+            };
+            db->hnsw_index = ivfsq8_create(dim, cfg->ivfsq8 ? cfg->ivfsq8 : &d);
+            break;
+        }
+        case GV_INDEX_TYPE_IVFTURBOQUANT: {
+            GV_IVFTurboQuantConfig d = {
+                .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
+                .default_rerank = 200,
+                .turbo = {.bits = 8, .projections = dim / 4 ? dim / 4 : 2, .seed = 42,
+                          .use_qjl = 1, .rotation = GV_TURBOQUANT_ROTATION_AUTO}
+            };
+            db->hnsw_index = ivfturboquant_create(dim, cfg->ivfturboquant ? cfg->ivfturboquant : &d);
+            break;
+        }
+        case GV_INDEX_TYPE_PQ: {
+            GV_PQConfig d = {.m = 8, .nbits = 8, .train_iters = 15};
+            db->hnsw_index = pq_create(dim, cfg->pq ? cfg->pq : &d);
+            break;
+        }
+        case GV_INDEX_TYPE_LSH: {
+            GV_LSHConfig d = {.num_tables = 8, .num_hash_bits = 16, .seed = 42};
+            db->hnsw_index = lsh_create(dim, cfg->lsh ? cfg->lsh : &d, db->soa_storage);
+            break;
+        }
+        case GV_INDEX_TYPE_RABITQ: {
+            GV_RaBitQConfig d = {.seed = 42, .rerank_factor = 4};
+            db->hnsw_index = rabitq_create(dim, &d, db->soa_storage);
+            break;
+        }
+        case GV_INDEX_TYPE_IVFDISK:
+            return db_ivfdisk_create_index(db, dim, filepath, cfg->ivfdisk);
+        case GV_INDEX_TYPE_DISKANN:
+            return db_diskann_create_index(db, dim, filepath);
+        default:
+            return -1;
+    }
+    return db->hnsw_index != NULL ? 0 : -1;
+}
+
+static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_IndexType index_type,
+                                 const DbIndexConfig *cfg);
+
+/** @brief Take the cross-process file lock, then open (load + replay) with @p cfg for a fresh index. */
+static GV_Database *db_open_locked(const char *filepath, size_t dimension, GV_IndexType index_type,
+                                   const DbIndexConfig *cfg) {
+    int lock_fd = -1;
+    char *lock_path = NULL;
+    if (filepath != NULL) {
+        lock_fd = db_file_lock_acquire(filepath, &lock_path);
+        if (lock_fd == -2) {
+            GV_LOG_ERROR("db_open: '%s' is already open in another process", filepath);
+            return NULL;
+        }
+    }
+    GV_Database *db = db_open_impl(filepath, dimension, index_type, cfg);
+    if (lock_fd >= 0) {
+        if (db == NULL) {
+#ifndef _WIN32
+            close(lock_fd);
+#endif
+            gv_free(lock_path);
+        } else {
+            db->file_lock_fd = lock_fd;
+            db->file_lock_path = lock_path;
+            db->file_lock_held = 1;
+        }
+    }
+    return db;
+}
+
 GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_type) {
+    return db_open_locked(filepath, dimension, index_type, NULL);
+}
+
+/** Initialise a db rwlock that does not starve writers under continuous search load. */
+static void db_rwlock_init_writer_pref(pthread_rwlock_t *lock) {
+    pthread_rwlockattr_t attr;
+    pthread_rwlockattr_init(&attr);
+#ifdef __GLIBC__
+    pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+#endif
+    pthread_rwlock_init(lock, &attr);
+    pthread_rwlockattr_destroy(&attr);
+}
+
+static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_IndexType index_type,
+                                 const DbIndexConfig *cfg) {
     if (dimension == 0 && filepath == NULL) {
         return NULL;
     }
@@ -945,7 +1158,7 @@ GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_
     db->wal_path = NULL;
     db->wal = NULL;
     db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
+    db_rwlock_init_writer_pref(&db->rwlock);
     pthread_mutex_init(&db->wal_mutex, NULL);
     db->count = 0;
     db->exact_search_threshold = 1000;
@@ -976,87 +1189,10 @@ GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_
         db_attach_soa_storage(db);
     }
 
-    if (index_type == GV_INDEX_TYPE_HNSW && filepath == NULL) {
-        db->hnsw_index = gv_hnsw_create(dimension, NULL, db->soa_storage);
-        if (db->hnsw_index == NULL) {
-            /* assign-then-check: db->hnsw_index is NULL here, so
-             * db_free_open_failure's db_destroy_indexes is a no-op (no
-             * double-free). The helper frees soa_storage. */
-            db_free_open_failure(db);
-            return NULL;
-        }
-    } else if (index_type == GV_INDEX_TYPE_IVFPQ && filepath == NULL) {
-        db->hnsw_index = NULL;
-        db->root = NULL;
-        GV_IVFPQConfig cfg = {.nlist = 64, .m = 8, .nbits = 8, .nprobe = 4, .train_iters = 15};
-        db->hnsw_index = gv_ivfpq_create(dimension, &cfg);
-        if (db->hnsw_index == NULL) {
-            db_free_open_failure(db);
-            return NULL;
-        }
-    } else if (index_type == GV_INDEX_TYPE_SPARSE && filepath == NULL) {
-        db->sparse_index = sparse_index_create(dimension);
-        if (db->sparse_index == NULL) {
-            db_free_open_failure(db);
-            return NULL;
-        }
-    } else if (index_type == GV_INDEX_TYPE_FLAT && filepath == NULL) {
-        db->hnsw_index = flat_create(dimension, NULL, db->soa_storage);
-        if (db->hnsw_index == NULL) {
-            db_free_open_failure(db);
-            return NULL;
-        }
-    } else if (index_type == GV_INDEX_TYPE_IVFFLAT && filepath == NULL) {
-        GV_IVFFlatConfig cfg = {.nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0};
-        db->hnsw_index = ivfflat_create(dimension, &cfg);
-        if (db->hnsw_index == NULL) {
-            db_free_open_failure(db);
-            return NULL;
-        }
-    } else if (index_type == GV_INDEX_TYPE_IVFSQ8 && filepath == NULL) {
-        GV_IVFSQ8Config cfg = {
-            .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
-            .per_dimension = 0, .default_rerank = 200
-        };
-        db->hnsw_index = ivfsq8_create(dimension, &cfg);
-        if (db->hnsw_index == NULL) {
-            db_free_open_failure(db);
-            return NULL;
-        }
-    } else if (index_type == GV_INDEX_TYPE_IVFTURBOQUANT && filepath == NULL) {
-        GV_IVFTurboQuantConfig cfg = {
-            .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
-            .default_rerank = 200,
-            .turbo = {.bits = 8, .projections = dimension / 4, .seed = 42,
-                      .use_qjl = 1, .rotation = GV_TURBOQUANT_ROTATION_AUTO}
-        };
-        if (cfg.turbo.projections == 0) cfg.turbo.projections = 2;
-        db->hnsw_index = ivfturboquant_create(dimension, &cfg);
-        if (db->hnsw_index == NULL) {
-            db_free_open_failure(db);
-            return NULL;
-        }
-    } else if (index_type == GV_INDEX_TYPE_PQ && filepath == NULL) {
-        GV_PQConfig cfg = {.m = 8, .nbits = 8, .train_iters = 15};
-        db->hnsw_index = pq_create(dimension, &cfg);
-        if (db->hnsw_index == NULL) {
-            db_free_open_failure(db);
-            return NULL;
-        }
-    } else if (index_type == GV_INDEX_TYPE_LSH && filepath == NULL) {
-        GV_LSHConfig cfg = {.num_tables = 8, .num_hash_bits = 16, .seed = 42};
-        db->hnsw_index = lsh_create(dimension, &cfg, db->soa_storage);
-        if (db->hnsw_index == NULL) {
-            db_free_open_failure(db);
-            return NULL;
-        }
-    } else if (index_type == GV_INDEX_TYPE_RABITQ && filepath == NULL) {
-        GV_RaBitQConfig cfg = {.seed = 42, .rerank_factor = 4};
-        db->hnsw_index = rabitq_create(dimension, &cfg, db->soa_storage);
-        if (db->hnsw_index == NULL) {
-            db_free_open_failure(db);
-            return NULL;
-        }
+    if (filepath == NULL && index_type != GV_INDEX_TYPE_IVFDISK &&
+        db_create_fresh_index(db, NULL, cfg) != 0) {
+        db_free_open_failure(db);
+        return NULL;
     }
 
     if (filepath != NULL) {
@@ -1090,89 +1226,9 @@ GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_
     FILE *in = fopen(filepath, "rb");
     if (in == NULL) {
         if (errno == ENOENT) {
-            if (index_type == GV_INDEX_TYPE_HNSW) {
-                db->hnsw_index = gv_hnsw_create(dimension, NULL, db->soa_storage);
-                if (db->hnsw_index == NULL) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_FLAT) {
-                db->hnsw_index = flat_create(dimension, NULL, db->soa_storage);
-                if (db->hnsw_index == NULL) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_IVFFLAT) {
-                GV_IVFFlatConfig cfg = {.nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0};
-                db->hnsw_index = ivfflat_create(dimension, &cfg);
-                if (db->hnsw_index == NULL) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_IVFSQ8) {
-                GV_IVFSQ8Config cfg = {
-                    .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
-                    .per_dimension = 0, .default_rerank = 200
-                };
-                db->hnsw_index = ivfsq8_create(dimension, &cfg);
-                if (db->hnsw_index == NULL) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_IVFTURBOQUANT) {
-                GV_IVFTurboQuantConfig cfg = {
-                    .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
-                    .default_rerank = 200,
-                    .turbo = {.bits = 8, .projections = dimension / 4, .seed = 42,
-                              .use_qjl = 1, .rotation = GV_TURBOQUANT_ROTATION_AUTO}
-                };
-                if (cfg.turbo.projections == 0) cfg.turbo.projections = 2;
-                db->hnsw_index = ivfturboquant_create(dimension, &cfg);
-                if (db->hnsw_index == NULL) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_PQ) {
-                GV_PQConfig cfg = {.m = 8, .nbits = 8, .train_iters = 15};
-                db->hnsw_index = pq_create(dimension, &cfg);
-                if (db->hnsw_index == NULL) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_LSH) {
-                GV_LSHConfig cfg = {.num_tables = 8, .num_hash_bits = 16, .seed = 42};
-                db->hnsw_index = lsh_create(dimension, &cfg, db->soa_storage);
-                if (db->hnsw_index == NULL) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_RABITQ) {
-                GV_RaBitQConfig cfg = {.seed = 42, .rerank_factor = 4};
-                db->hnsw_index = rabitq_create(dimension, &cfg, db->soa_storage);
-                if (db->hnsw_index == NULL) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_IVFPQ) {
-                GV_IVFPQConfig cfg = {.nlist = 64, .m = 8, .nbits = 8, .nprobe = 4, .train_iters = 15};
-                db->hnsw_index = gv_ivfpq_create(dimension, &cfg);
-                if (db->hnsw_index == NULL) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_IVFDISK) {
-                if (db_ivfdisk_create_index(db, dimension, filepath, NULL) != 0) {
-                    /* On failure db->hnsw_index is NULL (ivfdisk_create returned
-                     * NULL or an early return before assignment), so the
-                     * helper's index destroy is a safe no-op. */
-                    db_free_open_failure(db);
-                    return NULL;
-                }
-            } else if (index_type == GV_INDEX_TYPE_DISKANN) {
-                if (db_diskann_create_index(db, dimension, filepath) != 0) {
-                    db_free_open_failure(db);
-                    return NULL;
-                }
+            if (db_create_fresh_index(db, filepath, cfg) != 0) {
+                db_free_open_failure(db);
+                return NULL;
             }
             if (db->wal_path != NULL) {
                 db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
@@ -1189,6 +1245,7 @@ GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_
                     db_free_open_failure(db);
                     return NULL;
                 }
+                db_recover_id_map(db);
             }
             return db;
         }
@@ -1441,7 +1498,13 @@ GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_
             return NULL;
         }
         char data_dir[1024];
-        if (db->filepath == NULL ||
+        if (cfg != NULL && cfg->ivfdisk != NULL && cfg->ivfdisk->data_dir && *cfg->ivfdisk->data_dir) {
+            if (snprintf(data_dir, sizeof(data_dir), "%s", cfg->ivfdisk->data_dir) >= (int)sizeof(data_dir)) {
+                fclose(in);
+                db_free_open_failure(db);
+                return NULL;
+            }
+        } else if (db->filepath == NULL ||
             snprintf(data_dir, sizeof(data_dir), "%s.ivfdisk", db->filepath) >= (int)sizeof(data_dir)) {
             fclose(in);
             db_free_open_failure(db);
@@ -1519,8 +1582,16 @@ GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_
              * Skip replay so they are not silently duplicated. (wal_gen and
              * checkpoint_gen are both 0 for pre-v7 snapshots / un-checkpointed
              * WALs, so this never triggers there - behaviour is unchanged.) */
-            GV_LOG_WARN("db_open: stale WAL (gen %llu < snapshot gen %llu) not replayed",
+            GV_LOG_WARN("db_open: stale WAL (gen %llu < snapshot gen %llu) discarded",
                         (unsigned long long)wal_gen, (unsigned long long)db->checkpoint_gen);
+            if (wal_truncate(db->wal) != 0 ||
+                wal_write_ckpt_gen(db->wal_path, db->checkpoint_gen) != 0) {
+                GV_LOG_ERROR("db_open: could not reset stale WAL '%s'", db->wal_path);
+                wal_close(db->wal);
+                db->wal = NULL;
+                db_free_open_failure(db);
+                return NULL;
+            }
         } else if (db_replay_wal(db) != 0) {
             wal_close(db->wal);
             db->wal = NULL;
@@ -1543,6 +1614,7 @@ GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_
             }
         }
     }
+    db_recover_id_map(db);
     return db;
 
 load_fail:
@@ -1584,13 +1656,6 @@ void db_close(GV_Database *db) {
 
     if (db->wal) {
         wal_close(db->wal);
-    }
-
-    /* If opened via db_open_mmap, wal_path holds an opaque GV_MMap* handle. */
-    if (db->filepath == NULL && db->wal_path != NULL && db->wal == NULL) {
-        GV_MMap *mm = (GV_MMap *)db->wal_path;
-        mmap_close(mm);
-        db->wal_path = NULL;
     }
 
     pthread_rwlock_destroy(&db->rwlock);
@@ -1637,19 +1702,9 @@ void db_close(GV_Database *db) {
     pthread_mutex_destroy(&db->resource_mutex);
     gv_free(db->txn_active_versions);
     pthread_mutex_destroy(&db->txn_mutex);
+    pthread_mutex_destroy(&db->save_mutex);
     pthread_mutex_destroy(&db->retrain_mutex);
-    if (db->insert_latency_hist.buckets != NULL) {
-        gv_db_free(db, db->insert_latency_hist.buckets);
-        gv_db_free(db, db->insert_latency_hist.bucket_boundaries);
-        db->insert_latency_hist.buckets = NULL;
-        db->insert_latency_hist.bucket_boundaries = NULL;
-    }
-    if (db->search_latency_hist.buckets != NULL) {
-        gv_db_free(db, db->search_latency_hist.buckets);
-        gv_db_free(db, db->search_latency_hist.bucket_boundaries);
-        db->search_latency_hist.buckets = NULL;
-        db->search_latency_hist.bucket_boundaries = NULL;
-    }
+    db_stats_fini(db);
     pthread_mutex_destroy(&db->observability_mutex);
     if (db->tiered_storage != NULL) {
         tiered_storage_destroy(db->tiered_storage);
@@ -1663,6 +1718,12 @@ void db_close(GV_Database *db) {
      * rwlock/index teardown it depends on); nothing left to detach here. */
     pthread_mutex_destroy(&db->ab_mutex);
     gv_memory_fini(&db->memory_pool);
+#ifndef _WIN32
+    if (db->file_lock_held) {
+        close(db->file_lock_fd);
+    }
+#endif
+    gv_free(db->file_lock_path);
     gv_free(db->filepath);
     gv_free(db->wal_path);
     gv_free(db);
@@ -1719,7 +1780,9 @@ static void db_open_from_memory_cleanup(GV_Database *db) {
     pthread_mutex_destroy(&db->resource_mutex);
     gv_free(db->txn_active_versions);
     pthread_mutex_destroy(&db->txn_mutex);
+    pthread_mutex_destroy(&db->save_mutex);
     pthread_mutex_destroy(&db->retrain_mutex);
+    db_stats_fini(db);
     pthread_mutex_destroy(&db->observability_mutex);
     pthread_mutex_destroy(&db->ab_mutex);
     gv_memory_fini(&db->memory_pool);
@@ -1764,7 +1827,7 @@ static GV_Database *db_open_from_memory_impl(const void *data, size_t size,
     db->wal_path = NULL;
     db->wal = NULL;
     db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
+    db_rwlock_init_writer_pref(&db->rwlock);
     pthread_mutex_init(&db->wal_mutex, NULL);
     db->count = 0;
     db->exact_search_threshold = 1000;
@@ -2088,744 +2151,67 @@ GV_Database *db_open_mmap(const char *filepath, size_t dimension, GV_IndexType i
     } else {
         db = db_open_from_memory(data, size, dimension, index_type);
     }
-    if (db == NULL) {
-        mmap_close(mm);
-        return NULL;
-    }
-
-    /* Attach mapping to db->filepath so user can still see origin; store pointer via wal_path. */
-    /* We reuse wal_path as an opaque holder for the mapping pointer in this special mode. */
-    db->wal = NULL;
-    db->wal_replaying = 0;
-    db->wal_path = (char *)mm; /* opaque handle; freed in close via mmap_close */
+    mmap_close(mm);
     return db;
 }
 
-GV_Database *db_open_with_hnsw_config(const char *filepath, size_t dimension, 
-                                         GV_IndexType index_type, const GV_HNSWConfig *hnsw_config) {
-    if (index_type != GV_INDEX_TYPE_HNSW) {
-        return db_open(filepath, dimension, index_type);
-    }
-
-    if (dimension == 0) {
-        return NULL;
-    }
-
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
-    GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
-    if (db == NULL) {
-        return NULL;
-    }
-
-    db->dimension = dimension;
-    db->index_type = index_type;
-    db->root = NULL;
-    db->hnsw_index = NULL;
-    db->sparse_index = NULL;
-    db->soa_storage = NULL;
-    db->filepath = NULL;
-    db->wal_path = NULL;
-    if (filepath != NULL) {
-        db->filepath = gv_dup_cstr(filepath);
-        if (db->filepath == NULL) {
-            gv_free(db);
-            return NULL;
-        }
-        db->wal_path = db_build_wal_path(filepath);
-        if (db->wal_path == NULL) {
-            gv_free(db->filepath);
-            gv_free(db);
-            return NULL;
-        }
-    }
-    db->wal = NULL;
-    db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
-    pthread_mutex_init(&db->wal_mutex, NULL);
-    db->count = 0;
-    db->exact_search_threshold = 1000;
-    db->force_exact_search = 0;
-    db->total_inserts = 0;
-    db->total_queries = 0;
-    db->total_range_queries = 0;
-    db->total_wal_records = 0;
-    db->cosine_normalized = 0;
-    db->metadata_index = metadata_index_create();
-    if (db->metadata_index == NULL) {
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db->filepath);
-        gv_free(db->wal_path);
-        gv_free(db);
-        return NULL;
-    }
-    db_init_common_fields(db);
-
-    if (index_type == GV_INDEX_TYPE_KDTREE || index_type == GV_INDEX_TYPE_HNSW) {
-        db->soa_storage = soa_storage_create(dimension, 0);
-        if (db->soa_storage == NULL) {
-            metadata_index_destroy(db->metadata_index);
-            pthread_rwlock_destroy(&db->rwlock);
-            pthread_mutex_destroy(&db->wal_mutex);
-            gv_free(db);
-            return NULL;
-        }
-        db_attach_soa_storage(db);
-    }
-
-    db->hnsw_index = gv_hnsw_create(dimension, hnsw_config, db->soa_storage);
-    if (db->hnsw_index == NULL) {
-        if (db->soa_storage != NULL) {
-            soa_storage_destroy(db->soa_storage);
-        }
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-
-    if (db->wal_path != NULL) {
-        db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
-    }
-
-    return db;
+GV_Database *db_open_with_hnsw_config(const char *filepath, size_t dimension,
+                                GV_IndexType index_type, const GV_HNSWConfig *hnsw_config) {
+    DbIndexConfig cfg = { 0 };
+    cfg.hnsw = hnsw_config;
+    return db_open_locked(filepath, dimension, index_type, &cfg);
 }
 
-GV_Database *db_open_with_ivfpq_config(const char *filepath, size_t dimension, 
-                                          GV_IndexType index_type, const GV_IVFPQConfig *ivfpq_config) {
-    if (index_type != GV_INDEX_TYPE_IVFPQ) {
-        return db_open(filepath, dimension, index_type);
-    }
-
-    if (dimension == 0) {
-        return NULL;
-    }
-
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
-    GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
-    if (db == NULL) {
-        return NULL;
-    }
-
-    db->dimension = dimension;
-    db->index_type = index_type;
-    db->root = NULL;
-    db->hnsw_index = NULL;
-    db->sparse_index = NULL;
-    db->filepath = NULL;
-    db->wal_path = NULL;
-
-    if (filepath != NULL) {
-        db->filepath = gv_dup_cstr(filepath);
-        if (db->filepath == NULL) {
-            gv_free(db);
-            return NULL;
-        }
-        db->wal_path = db_build_wal_path(filepath);
-        if (db->wal_path == NULL) {
-            gv_free(db->filepath);
-            gv_free(db);
-            return NULL;
-        }
-    }
-    db->wal = NULL;
-    db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
-    pthread_mutex_init(&db->wal_mutex, NULL);
-    db->count = 0;
-    db->exact_search_threshold = 1000;
-    db->force_exact_search = 0;
-    db->total_inserts = 0;
-    db->total_queries = 0;
-    db->total_range_queries = 0;
-    db->total_wal_records = 0;
-    db->cosine_normalized = 0;
-    db->soa_storage = NULL;
-    db->metadata_index = metadata_index_create();
-    if (db->metadata_index == NULL) {
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-    db_init_common_fields(db);
-
-    if (ivfpq_config != NULL) {
-        db->hnsw_index = gv_ivfpq_create(dimension, ivfpq_config);
-    } else {
-        GV_IVFPQConfig default_cfg = {.nlist = 64, .m = 8, .nbits = 8, .nprobe = 4, .train_iters = 15};
-        db->hnsw_index = gv_ivfpq_create(dimension, &default_cfg);
-    }
-    
-    if (db->hnsw_index == NULL) {
-        metadata_index_destroy(db->metadata_index);
-        pthread_mutex_destroy(&db->resource_mutex);
-    gv_free(db->txn_active_versions);
-    pthread_mutex_destroy(&db->txn_mutex);
-        pthread_mutex_destroy(&db->observability_mutex);
-    pthread_mutex_destroy(&db->ab_mutex);
-        pthread_cond_destroy(&db->compaction_cond);
-        pthread_mutex_destroy(&db->compaction_mutex);
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-
-    if (db->wal_path != NULL) {
-        db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
-    }
-
-    return db;
+GV_Database *db_open_with_ivfpq_config(const char *filepath, size_t dimension,
+                                GV_IndexType index_type, const GV_IVFPQConfig *ivfpq_config) {
+    DbIndexConfig cfg = { 0 };
+    cfg.ivfpq = ivfpq_config;
+    return db_open_locked(filepath, dimension, index_type, &cfg);
 }
 
 GV_Database *db_open_with_ivfflat_config(const char *filepath, size_t dimension,
-                                             GV_IndexType index_type, const GV_IVFFlatConfig *config) {
-    if (index_type != GV_INDEX_TYPE_IVFFLAT) {
-        return db_open(filepath, dimension, index_type);
-    }
-    if (dimension == 0) {
-        return NULL;
-    }
-
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
-    GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
-    if (db == NULL) {
-        return NULL;
-    }
-
-    db->dimension = dimension;
-    db->index_type = index_type;
-    db->root = NULL;
-    db->hnsw_index = NULL;
-    db->sparse_index = NULL;
-    db->soa_storage = NULL;
-    db->filepath = NULL;
-    db->wal_path = NULL;
-    if (filepath != NULL) {
-        db->filepath = gv_dup_cstr(filepath);
-        if (db->filepath == NULL) {
-            gv_free(db);
-            return NULL;
-        }
-        db->wal_path = db_build_wal_path(filepath);
-        if (db->wal_path == NULL) {
-            gv_free(db->filepath);
-            gv_free(db);
-            return NULL;
-        }
-    }
-    db->wal = NULL;
-    db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
-    pthread_mutex_init(&db->wal_mutex, NULL);
-    db->count = 0;
-    db->exact_search_threshold = 1000;
-    db->force_exact_search = 0;
-    db->total_inserts = 0;
-    db->total_queries = 0;
-    db->total_range_queries = 0;
-    db->total_wal_records = 0;
-    db->cosine_normalized = 0;
-    db->metadata_index = metadata_index_create();
-    if (db->metadata_index == NULL) {
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-    db_init_common_fields(db);
-
-    if (config != NULL) {
-        db->hnsw_index = ivfflat_create(dimension, config);
-    } else {
-        GV_IVFFlatConfig default_cfg = {.nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0};
-        db->hnsw_index = ivfflat_create(dimension, &default_cfg);
-    }
-
-    if (db->hnsw_index == NULL) {
-        metadata_index_destroy(db->metadata_index);
-        pthread_mutex_destroy(&db->resource_mutex);
-    gv_free(db->txn_active_versions);
-    pthread_mutex_destroy(&db->txn_mutex);
-        pthread_mutex_destroy(&db->observability_mutex);
-    pthread_mutex_destroy(&db->ab_mutex);
-        pthread_cond_destroy(&db->compaction_cond);
-        pthread_mutex_destroy(&db->compaction_mutex);
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-
-    return db;
+                                GV_IndexType index_type, const GV_IVFFlatConfig *config) {
+    DbIndexConfig cfg = { 0 };
+    cfg.ivfflat = config;
+    return db_open_locked(filepath, dimension, index_type, &cfg);
 }
 
 GV_Database *db_open_with_ivfdisk_config(const char *filepath, size_t dimension,
-                                             GV_IndexType index_type, const GV_IVFDiskConfig *config) {
-    if (index_type != GV_INDEX_TYPE_IVFDISK) {
-        return db_open(filepath, dimension, index_type);
-    }
-    if (dimension == 0 || filepath == NULL || !*filepath) {
-        return NULL;
-    }
-
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
-    GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
-    if (db == NULL) {
-        return NULL;
-    }
-
-    db->dimension = dimension;
-    db->index_type = index_type;
-    db->root = NULL;
-    db->hnsw_index = NULL;
-    db->sparse_index = NULL;
-    db->soa_storage = soa_storage_create(dimension, 0);
-    db->filepath = gv_dup_cstr(filepath);
-    db->wal_path = NULL;
-    db->wal = NULL;
-    db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
-    pthread_mutex_init(&db->wal_mutex, NULL);
-    db->count = 0;
-    db->exact_search_threshold = 1000;
-    db->force_exact_search = 0;
-    db->total_inserts = 0;
-    db->total_queries = 0;
-    db->total_range_queries = 0;
-    db->total_wal_records = 0;
-    db->cosine_normalized = 0;
-    db->metadata_index = metadata_index_create();
-    if (db->metadata_index == NULL || db->soa_storage == NULL || db->filepath == NULL) {
-        if (db->soa_storage) soa_storage_destroy(db->soa_storage);
-        if (db->metadata_index) metadata_index_destroy(db->metadata_index);
-        gv_free(db->filepath);
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-    db_init_common_fields(db);
-    db_attach_soa_storage(db);
-
-    db->wal_path = db_build_wal_path(filepath);
-    if (db->wal_path == NULL ||
-        db_ivfdisk_create_index(db, dimension, filepath, config) != 0) {
-        metadata_index_destroy(db->metadata_index);
-        soa_storage_destroy(db->soa_storage);
-        gv_free(db->filepath);
-        gv_free(db->wal_path);
-        pthread_mutex_destroy(&db->resource_mutex);
-    gv_free(db->txn_active_versions);
-    pthread_mutex_destroy(&db->txn_mutex);
-        pthread_mutex_destroy(&db->observability_mutex);
-    pthread_mutex_destroy(&db->ab_mutex);
-        pthread_cond_destroy(&db->compaction_cond);
-        pthread_mutex_destroy(&db->compaction_mutex);
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-
-    db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
-    return db;
+                                GV_IndexType index_type, const GV_IVFDiskConfig *config) {
+    DbIndexConfig cfg = { 0 };
+    cfg.ivfdisk = config;
+    return db_open_locked(filepath, dimension, index_type, &cfg);
 }
 
 GV_Database *db_open_with_ivfsq8_config(const char *filepath, size_t dimension,
-                                        GV_IndexType index_type, const GV_IVFSQ8Config *config) {
-    if (index_type != GV_INDEX_TYPE_IVFSQ8) {
-        return db_open(filepath, dimension, index_type);
-    }
-    if (dimension == 0) {
-        return NULL;
-    }
-
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
-    GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
-    if (db == NULL) {
-        return NULL;
-    }
-
-    db->dimension = dimension;
-    db->index_type = index_type;
-    db->root = NULL;
-    db->hnsw_index = NULL;
-    db->sparse_index = NULL;
-    db->soa_storage = NULL;
-    db->filepath = NULL;
-    db->wal_path = NULL;
-    if (filepath != NULL) {
-        db->filepath = gv_dup_cstr(filepath);
-        if (db->filepath == NULL) {
-            gv_free(db);
-            return NULL;
-        }
-        db->wal_path = db_build_wal_path(filepath);
-        if (db->wal_path == NULL) {
-            gv_free(db->filepath);
-            gv_free(db);
-            return NULL;
-        }
-    }
-    db->wal = NULL;
-    db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
-    pthread_mutex_init(&db->wal_mutex, NULL);
-    db->count = 0;
-    db->exact_search_threshold = 1000;
-    db->force_exact_search = 0;
-    db->total_inserts = 0;
-    db->total_queries = 0;
-    db->total_range_queries = 0;
-    db->total_wal_records = 0;
-    db->cosine_normalized = 0;
-    db->metadata_index = metadata_index_create();
-    if (db->metadata_index == NULL) {
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-    db_init_common_fields(db);
-
-    if (config != NULL) {
-        db->hnsw_index = ivfsq8_create(dimension, config);
-    } else {
-        GV_IVFSQ8Config default_cfg = {
-            .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
-            .per_dimension = 0, .default_rerank = 200
-        };
-        db->hnsw_index = ivfsq8_create(dimension, &default_cfg);
-    }
-
-    if (db->hnsw_index == NULL) {
-        metadata_index_destroy(db->metadata_index);
-        pthread_mutex_destroy(&db->resource_mutex);
-    gv_free(db->txn_active_versions);
-    pthread_mutex_destroy(&db->txn_mutex);
-        pthread_mutex_destroy(&db->observability_mutex);
-    pthread_mutex_destroy(&db->ab_mutex);
-        pthread_cond_destroy(&db->compaction_cond);
-        pthread_mutex_destroy(&db->compaction_mutex);
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-
-    return db;
+                                GV_IndexType index_type, const GV_IVFSQ8Config *config) {
+    DbIndexConfig cfg = { 0 };
+    cfg.ivfsq8 = config;
+    return db_open_locked(filepath, dimension, index_type, &cfg);
 }
 
 
 GV_Database *db_open_with_ivfturboquant_config(const char *filepath, size_t dimension,
-                                               GV_IndexType index_type,
-                                               const GV_IVFTurboQuantConfig *config) {
-    if (index_type != GV_INDEX_TYPE_IVFTURBOQUANT) {
-        return db_open(filepath, dimension, index_type);
-    }
-    if (dimension == 0 || dimension % 2 != 0) {
-        return NULL;
-    }
-
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
-    GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
-    if (db == NULL) {
-        return NULL;
-    }
-
-    db->dimension = dimension;
-    db->index_type = index_type;
-    db->root = NULL;
-    db->hnsw_index = NULL;
-    db->sparse_index = NULL;
-    db->soa_storage = NULL;
-    db->filepath = NULL;
-    db->wal_path = NULL;
-    if (filepath != NULL) {
-        db->filepath = gv_dup_cstr(filepath);
-        if (db->filepath == NULL) {
-            gv_free(db);
-            return NULL;
-        }
-        db->wal_path = db_build_wal_path(filepath);
-        if (db->wal_path == NULL) {
-            gv_free(db->filepath);
-            gv_free(db);
-            return NULL;
-        }
-    }
-    db->wal = NULL;
-    db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
-    pthread_mutex_init(&db->wal_mutex, NULL);
-    db->count = 0;
-    db->exact_search_threshold = 1000;
-    db->force_exact_search = 0;
-    db->total_inserts = 0;
-    db->total_queries = 0;
-    db->total_range_queries = 0;
-    db->total_wal_records = 0;
-    db->cosine_normalized = 0;
-    db->metadata_index = metadata_index_create();
-    if (db->metadata_index == NULL) {
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-    db_init_common_fields(db);
-
-    if (config != NULL) {
-        db->hnsw_index = ivfturboquant_create(dimension, config);
-    } else {
-        GV_IVFTurboQuantConfig default_cfg;
-        default_cfg.nlist = 64;
-        default_cfg.nprobe = 4;
-        default_cfg.train_iters = 15;
-        default_cfg.use_cosine = 0;
-        default_cfg.default_rerank = 200;
-        default_cfg.turbo.bits = 8;
-        default_cfg.turbo.projections = dimension / 4;
-        if (default_cfg.turbo.projections == 0) default_cfg.turbo.projections = 2;
-        default_cfg.turbo.seed = 42;
-        default_cfg.turbo.use_qjl = 1;
-        default_cfg.turbo.rotation = GV_TURBOQUANT_ROTATION_AUTO;
-        db->hnsw_index = ivfturboquant_create(dimension, &default_cfg);
-    }
-
-    if (db->hnsw_index == NULL) {
-        metadata_index_destroy(db->metadata_index);
-        pthread_mutex_destroy(&db->resource_mutex);
-    gv_free(db->txn_active_versions);
-    pthread_mutex_destroy(&db->txn_mutex);
-        pthread_mutex_destroy(&db->observability_mutex);
-    pthread_mutex_destroy(&db->ab_mutex);
-        pthread_mutex_destroy(&db->compaction_mutex);
-        pthread_cond_destroy(&db->compaction_cond);
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db->filepath);
-        gv_free(db->wal_path);
-        gv_free(db);
-        return NULL;
-    }
-
-    return db;
+                                GV_IndexType index_type, const GV_IVFTurboQuantConfig *config) {
+    DbIndexConfig cfg = { 0 };
+    cfg.ivfturboquant = config;
+    return db_open_locked(filepath, dimension, index_type, &cfg);
 }
 
 
 GV_Database *db_open_with_pq_config(const char *filepath, size_t dimension,
-                                        GV_IndexType index_type, const GV_PQConfig *config) {
-    if (index_type != GV_INDEX_TYPE_PQ) {
-        return db_open(filepath, dimension, index_type);
-    }
-    if (dimension == 0) {
-        return NULL;
-    }
-
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
-    GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
-    if (db == NULL) {
-        return NULL;
-    }
-
-    db->dimension = dimension;
-    db->index_type = index_type;
-    db->root = NULL;
-    db->hnsw_index = NULL;
-    db->sparse_index = NULL;
-    db->soa_storage = NULL;
-    db->filepath = NULL;
-    db->wal_path = NULL;
-    if (filepath != NULL) {
-        db->filepath = gv_dup_cstr(filepath);
-        if (db->filepath == NULL) {
-            gv_free(db);
-            return NULL;
-        }
-        db->wal_path = db_build_wal_path(filepath);
-        if (db->wal_path == NULL) {
-            gv_free(db->filepath);
-            gv_free(db);
-            return NULL;
-        }
-    }
-    db->wal = NULL;
-    db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
-    pthread_mutex_init(&db->wal_mutex, NULL);
-    db->count = 0;
-    db->exact_search_threshold = 1000;
-    db->force_exact_search = 0;
-    db->total_inserts = 0;
-    db->total_queries = 0;
-    db->total_range_queries = 0;
-    db->total_wal_records = 0;
-    db->cosine_normalized = 0;
-    db->metadata_index = metadata_index_create();
-    if (db->metadata_index == NULL) {
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-    db_init_common_fields(db);
-
-    if (config != NULL) {
-        db->hnsw_index = pq_create(dimension, config);
-    } else {
-        GV_PQConfig default_cfg = {.m = 8, .nbits = 8, .train_iters = 15};
-        db->hnsw_index = pq_create(dimension, &default_cfg);
-    }
-
-    if (db->hnsw_index == NULL) {
-        metadata_index_destroy(db->metadata_index);
-        pthread_mutex_destroy(&db->resource_mutex);
-    gv_free(db->txn_active_versions);
-    pthread_mutex_destroy(&db->txn_mutex);
-        pthread_mutex_destroy(&db->observability_mutex);
-    pthread_mutex_destroy(&db->ab_mutex);
-        pthread_cond_destroy(&db->compaction_cond);
-        pthread_mutex_destroy(&db->compaction_mutex);
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-
-    return db;
+                                GV_IndexType index_type, const GV_PQConfig *config) {
+    DbIndexConfig cfg = { 0 };
+    cfg.pq = config;
+    return db_open_locked(filepath, dimension, index_type, &cfg);
 }
 
 GV_Database *db_open_with_lsh_config(const char *filepath, size_t dimension,
-                                         GV_IndexType index_type, const GV_LSHConfig *config) {
-    if (index_type != GV_INDEX_TYPE_LSH && index_type != GV_INDEX_TYPE_RABITQ) {
-        return db_open(filepath, dimension, index_type);
-    }
-    if (dimension == 0) {
-        return NULL;
-    }
-
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
-    GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
-    if (db == NULL) {
-        return NULL;
-    }
-
-    db->dimension = dimension;
-    db->index_type = index_type;
-    db->root = NULL;
-    db->hnsw_index = NULL;
-    db->sparse_index = NULL;
-    db->soa_storage = NULL;
-    db->filepath = NULL;
-    db->wal_path = NULL;
-    if (filepath != NULL) {
-        db->filepath = gv_dup_cstr(filepath);
-        if (db->filepath == NULL) {
-            gv_free(db);
-            return NULL;
-        }
-        db->wal_path = db_build_wal_path(filepath);
-        if (db->wal_path == NULL) {
-            gv_free(db->filepath);
-            gv_free(db);
-            return NULL;
-        }
-    }
-    db->wal = NULL;
-    db->wal_replaying = 0;
-    pthread_rwlock_init(&db->rwlock, NULL);
-    pthread_mutex_init(&db->wal_mutex, NULL);
-    db->count = 0;
-    db->exact_search_threshold = 1000;
-    db->force_exact_search = 0;
-    db->total_inserts = 0;
-    db->total_queries = 0;
-    db->total_range_queries = 0;
-    db->total_wal_records = 0;
-    db->cosine_normalized = 0;
-    db->metadata_index = metadata_index_create();
-    if (db->metadata_index == NULL) {
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-    db_init_common_fields(db);
-
-    db->soa_storage = soa_storage_create(dimension, 0);
-    if (db->soa_storage == NULL) {
-        metadata_index_destroy(db->metadata_index);
-        pthread_mutex_destroy(&db->resource_mutex);
-    gv_free(db->txn_active_versions);
-    pthread_mutex_destroy(&db->txn_mutex);
-        pthread_mutex_destroy(&db->observability_mutex);
-    pthread_mutex_destroy(&db->ab_mutex);
-        pthread_cond_destroy(&db->compaction_cond);
-        pthread_mutex_destroy(&db->compaction_mutex);
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-    db_attach_soa_storage(db);
-
-    if (index_type == GV_INDEX_TYPE_RABITQ) {
-        GV_RaBitQConfig rq_cfg = {.seed = 42, .rerank_factor = 4};
-        db->hnsw_index = rabitq_create(dimension, &rq_cfg, db->soa_storage);
-    } else if (config != NULL) {
-        db->hnsw_index = lsh_create(dimension, config, db->soa_storage);
-    } else {
-        GV_LSHConfig default_cfg = {.num_tables = 8, .num_hash_bits = 16, .seed = 42};
-        db->hnsw_index = lsh_create(dimension, &default_cfg, db->soa_storage);
-    }
-
-    if (db->hnsw_index == NULL) {
-        soa_storage_destroy(db->soa_storage);
-        metadata_index_destroy(db->metadata_index);
-        pthread_mutex_destroy(&db->resource_mutex);
-    gv_free(db->txn_active_versions);
-    pthread_mutex_destroy(&db->txn_mutex);
-        pthread_mutex_destroy(&db->observability_mutex);
-    pthread_mutex_destroy(&db->ab_mutex);
-        pthread_cond_destroy(&db->compaction_cond);
-        pthread_mutex_destroy(&db->compaction_mutex);
-        pthread_rwlock_destroy(&db->rwlock);
-        pthread_mutex_destroy(&db->wal_mutex);
-        gv_free(db);
-        return NULL;
-    }
-
-    return db;
+                                GV_IndexType index_type, const GV_LSHConfig *config) {
+    DbIndexConfig cfg = { 0 };
+    cfg.lsh = config;
+    return db_open_locked(filepath, dimension, index_type, &cfg);
 }
-
-typedef struct {
-    size_t dimension;
-    size_t M;
-    size_t efConstruction;
-    size_t efSearch;
-    /* ... rest not needed */
-} GV_HNSWIndexPartial;
-
-/*
- * Serializes the save/set/search/restore sequence that temporarily overrides
- * shared index params (HNSW efSearch, IVF nprobe) for one query. We can't wrap
- * it in wrlock(&db->rwlock) because db_search() rdlocks the same non-recursive
- * rwlock internally -> deadlock; there's no per-DB mutex available (header out
- * of scope). This file-scoped mutex makes mutate+search+restore mutually
- * exclusive, at the cost of serializing all param-override searches process-wide.
- */
-static pthread_mutex_t g_search_params_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 int db_search_with_params(const GV_Database *db, const float *query_data, size_t k,
                               GV_SearchResult *results, GV_DistanceType distance_type,
@@ -2838,53 +2224,19 @@ int db_search_with_params(const GV_Database *db, const float *query_data, size_t
         return -1;
     }
 
-    if (db->index_type == GV_INDEX_TYPE_HNSW && params->ef_search > 0 && db->hnsw_index != NULL) {
-        GV_HNSWIndexPartial *idx = (GV_HNSWIndexPartial *)db->hnsw_index;
-        pthread_mutex_lock(&g_search_params_mutex);
-        size_t saved_ef = idx->efSearch;
-        idx->efSearch = params->ef_search;
+    if (db->index_type != GV_INDEX_TYPE_IVFPQ &&
+        (params->ef_search > 0 || params->nprobe > 0)) {
+        GV_SearchOverride prev = gv_search_override_set(
+            (GV_SearchOverride){.ef_search = params->ef_search, .nprobe = params->nprobe});
         int r = db_search(db, query_data, k, results, distance_type);
-        idx->efSearch = saved_ef;
-        pthread_mutex_unlock(&g_search_params_mutex);
-        return r;
-    }
-
-    if ((db->index_type == GV_INDEX_TYPE_IVFFLAT ||
-         db->index_type == GV_INDEX_TYPE_IVFSQ8 ||
-         db->index_type == GV_INDEX_TYPE_IVFTURBOQUANT) &&
-        params->nprobe > 0 && db->hnsw_index != NULL) {
-        size_t (*get_np)(const void *) =
-            db->index_type == GV_INDEX_TYPE_IVFFLAT ? ivfflat_get_nprobe :
-            db->index_type == GV_INDEX_TYPE_IVFSQ8  ? ivfsq8_get_nprobe  :
-                                                      ivfturboquant_get_nprobe;
-        void (*set_np)(void *, size_t) =
-            db->index_type == GV_INDEX_TYPE_IVFFLAT ? ivfflat_set_nprobe :
-            db->index_type == GV_INDEX_TYPE_IVFSQ8  ? ivfsq8_set_nprobe  :
-                                                      ivfturboquant_set_nprobe;
-        pthread_mutex_lock(&g_search_params_mutex);
-        size_t saved_nprobe = get_np(db->hnsw_index);
-        set_np(db->hnsw_index, params->nprobe);
-        int r = db_search(db, query_data, k, results, distance_type);
-        set_np(db->hnsw_index, saved_nprobe);
-        pthread_mutex_unlock(&g_search_params_mutex);
-        return r;
-    }
-
-    if (db->index_type == GV_INDEX_TYPE_IVFDISK && params->nprobe > 0 && db->hnsw_index != NULL) {
-        GV_IVFDiskIndex *idx = (GV_IVFDiskIndex *)db->hnsw_index;
-        pthread_mutex_lock(&g_search_params_mutex);
-        size_t saved_nprobe = ivfdisk_get_nprobe(idx);
-        ivfdisk_set_nprobe(idx, params->nprobe);
-        int r = db_search(db, query_data, k, results, distance_type);
-        ivfdisk_set_nprobe(idx, saved_nprobe);
-        pthread_mutex_unlock(&g_search_params_mutex);
+        gv_search_override_restore(prev);
         return r;
     }
 
     if (db->index_type == GV_INDEX_TYPE_IVFPQ && db->hnsw_index != NULL) {
         memset(results, 0, k * sizeof(GV_SearchResult));
         pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
-        ((GV_Database *)db)->total_queries += 1;
+        __atomic_add_fetch(&((GV_Database *)db)->total_queries, 1, __ATOMIC_RELAXED);
 
         GV_Vector query_vec;
         query_vec.dimension = db->dimension;

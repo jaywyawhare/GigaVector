@@ -14,12 +14,24 @@
 size_t db_estimate_vector_memory(size_t dimension);
 void   db_update_memory_usage(GV_Database *db);
 uint64_t db_get_time_us(void);
+/** db_record_latency with a caller-supplied wall-clock @p now_us. */
+void db_record_latency_at(GV_Database *db, uint64_t latency_us, int is_insert, uint64_t now_us);
+/** Events per second over the last GV_RATE_WINDOW_S seconds; caller holds observability_mutex. */
+double db_rate_window_rate(const GV_RateWindow *w, uint64_t now_us);
+/** Reset rate windows/recall and allocate the latency histograms (db open). */
+void db_stats_init(GV_Database *db);
+/** Free the latency histograms (db close / open failure). */
+void db_stats_fini(GV_Database *db);
 
 /* db_resource.c */
 int  db_check_resource_limits(GV_Database *db, size_t additional_vectors,
                                size_t additional_memory);
 void db_increment_concurrent_ops(GV_Database *db);
 void db_decrement_concurrent_ops(GV_Database *db);
+/** Admit one operation against max_concurrent_operations; returns 0 when admitted. */
+int  db_try_begin_op(GV_Database *db);
+/** Check max_vectors/max_memory for @p additional_vectors; caller holds the write lock. */
+int  db_check_capacity_locked(GV_Database *db, size_t additional_vectors);
 
 /* db_core (database.c) <-> db_io.c / db_maintenance.c */
 void db_refresh_count(GV_Database *db);
@@ -33,6 +45,8 @@ int db_write_header(FILE *out, uint32_t dimension, uint64_t count,
 /* Read the WAL checkpoint-generation sidecar next to @p wal_path; 0 if
  * missing/corrupt. Recovery skips WAL replay when this is < the snapshot's. */
 uint64_t wal_read_ckpt_gen(const char *wal_path);
+/** Durably write the WAL checkpoint-generation sidecar for @p wal_path. */
+int wal_write_ckpt_gen(const char *wal_path, uint64_t gen);
 void db_fill_ivfdisk_search_vectors(GV_Database *db, GV_SearchResult *results,
                                     int n);
 int db_diskann_search(GV_Database *db, const float *query, size_t k,
@@ -43,6 +57,32 @@ int db_diskann_range_search(GV_Database *db, const float *query, float radius,
                             GV_DistanceType distance_type);
 
 void db_normalize_vector(GV_Vector *vector);
+void db_wal_batch_begin(void);
+int db_wal_batch_end(void);
+int db_add_vector_with_rich_metadata_at(GV_Database *db, const float *data, size_t dimension,
+                                        const char *const *metadata_keys,
+                                        const char *const *metadata_values,
+                                        size_t metadata_count, size_t *out_index);
+/** SoA storage that holds the active index's rows. */
+GV_SoAStorage *db_row_store(const GV_Database *db);
+/** Next slot (vector id) the active index assigns; caller holds a lock. */
+size_t db_slot_count(const GV_Database *db);
+/** 1 when all @p n floats are finite. */
+int db_vector_is_finite(const float *data, size_t n);
+/** Apply one insert to the index without logging it; write lock held. */
+int db_insert_locked(GV_Database *db, const float *data, size_t dimension,
+                     const char *const *keys, const char *const *values, size_t count,
+                     int log_routes, GV_WAL **owed, size_t *out_slot);
+/** Delete @p vector_index from the index and metadata index without logging; write lock held. */
+int db_delete_slot_locked(GV_Database *db, size_t vector_index);
+/** 0 when @p vector_index names a live row (bounds + tombstone); write lock held. */
+int db_validate_slot_locked(const GV_Database *db, size_t vector_index);
+/** fsync a deferred WAL write now, or defer it to the enclosing WAL batch. */
+int db_wal_settle(GV_WAL *wal);
+/** Toggle thread-local deferred HNSW linking in db_insert_locked; returns the previous value. */
+int db_set_hnsw_defer_link(int on);
+/** Link deferred HNSW rows under the read lock; caller holds no db lock. */
+int db_hnsw_link_slots(GV_Database *db, const size_t *slots, size_t n);
 void db_emit_change(GV_Database *db, GV_CDCEventType cdc_type,
                      GV_EventType event_type, size_t index,
                      const float *data, size_t dimension);

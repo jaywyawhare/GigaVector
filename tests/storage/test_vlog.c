@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "storage/vlog.h"
+#include "core/memory.h"
 #include "../test_tmp.h"
 
 static int failures = 0;
@@ -45,14 +46,14 @@ int main(void) {
         ASSERT(vlog_read(vl, offs[i], &buf, &len) == 0, "read value back");
         ASSERT(len == lens[i], "length matches");
         ASSERT(len == 0 || memcmp(buf, vals[i], len) == 0, "content matches");
-        free(buf);
+        gv_free(buf);
     }
     /* A large value to exercise multi-KB records. */
     size_t big = 100000; char *bigbuf = (char *)malloc(big);
     for (size_t i = 0; i < big; i++) bigbuf[i] = (char)(i * 31 + 7);
     uint64_t big_off;
     ASSERT(vlog_append(vl, bigbuf, big, &big_off) == 0, "append 100KB value");
-    { void *b = NULL; size_t l = 0; ASSERT(vlog_read(vl, big_off, &b, &l) == 0 && l == big && memcmp(b, bigbuf, big) == 0, "read 100KB back"); free(b); }
+    { void *b = NULL; size_t l = 0; ASSERT(vlog_read(vl, big_off, &b, &l) == 0 && l == big && memcmp(b, bigbuf, big) == 0, "read 100KB back"); gv_free(b); }
     ASSERT(vlog_sync(vl) == 0, "vlog_sync");
     vlog_close(vl);
 
@@ -64,7 +65,7 @@ int main(void) {
         void *buf = NULL; size_t len = 0;
         ASSERT(vlog_read(vl, offs[i], &buf, &len) == 0 && len == lens[i]
                && (len == 0 || memcmp(buf, vals[i], len) == 0), "value survives reopen");
-        free(buf);
+        gv_free(buf);
     }
 
     /* ---- GC compaction: keep only offs[0] and offs[2]; drop the rest ---- */
@@ -87,9 +88,9 @@ int main(void) {
         else if (old_off[i] == offs[2]) { expect = vals[2]; elen = lens[2]; }
         else { expect = bigbuf; elen = big; }
         ASSERT(len == elen && (elen == 0 || memcmp(buf, expect, elen) == 0), "remapped content matches");
-        free(buf);
+        gv_free(buf);
     }
-    free(old_off); free(new_off);
+    gv_free(old_off); gv_free(new_off);
     vlog_close(vl);
 
     /* ---- reopen after GC still valid ---- */
@@ -111,7 +112,7 @@ int main(void) {
         void *buf = NULL; size_t len = 0;
         int rc = vlog_read(vl, 16, &buf, &len);
         ASSERT(rc == -1, "CRC mismatch detected on corrupted value");
-        free(buf);
+        gv_free(buf);
         vlog_close(vl);
     }
 

@@ -375,7 +375,7 @@ void compression_destroy(GV_Compressor *comp)
     gv_free(comp);
 }
 
-size_t compress(GV_Compressor *comp, const void *input, size_t input_len,
+size_t gv_compress(GV_Compressor *comp, const void *input, size_t input_len,
                    void *output, size_t output_capacity)
 {
     if (!comp || !input || !output) return 0;
@@ -426,7 +426,7 @@ size_t compress(GV_Compressor *comp, const void *input, size_t input_len,
     return total;
 }
 
-size_t decompress(GV_Compressor *comp, const void *input, size_t input_len,
+size_t gv_decompress(GV_Compressor *comp, const void *input, size_t input_len,
                      void *output, size_t output_capacity)
 {
     if (!comp || !input || !output) return 0;
@@ -465,7 +465,7 @@ size_t decompress(GV_Compressor *comp, const void *input, size_t input_len,
     return 0;
 }
 
-size_t compress_bound(const GV_Compressor *comp, size_t input_len)
+size_t gv_compress_bound(const GV_Compressor *comp, size_t input_len)
 {
     (void)comp;
     /* Worst case: 1-byte marker + input + overhead for varint lengths.

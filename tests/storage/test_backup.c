@@ -6,6 +6,9 @@
 #include "storage/backup.h"
 #include "storage/database.h"
 #include "security/crypto.h"
+#include "storage/db_internal.h"
+#include "storage/soa_storage.h"
+#include "core/utils.h"
 #include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
@@ -222,9 +225,57 @@ static int test_encrypted_backup_salt(void) {
     return 0;
 }
 
+static int test_tombstones_survive_merge_restore(void) {
+    char base[512], incr[512], merged[512];
+    ASSERT(gv_test_make_temp_path(base, sizeof(base), "gv_tomb_base", ".bak") == 0, "base path");
+    ASSERT(gv_test_make_temp_path(incr, sizeof(incr), "gv_tomb_incr", ".bak") == 0, "incr path");
+    ASSERT(gv_test_make_temp_path(merged, sizeof(merged), "gv_tomb_merged", ".bak") == 0, "merged path");
+    remove(base); remove(incr); remove(merged);
+
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open db");
+    for (int i = 0; i < 4; i++) {
+        float v[4] = {(float)i, 0, 0, 1};
+        ASSERT(db_add_vector_with_metadata(db, v, 4, "tag", i == 0 ? "first" : "other") == 0, "add");
+    }
+    ASSERT(db_delete_vector_by_index(db, 1) == 0, "delete slot 1");
+    GV_BackupResult *r = backup_create(db, base, NULL, NULL, NULL);
+    ASSERT(r && r->success, "full backup");
+    backup_result_free(r);
+    for (int i = 4; i < 6; i++) {
+        float v[4] = {(float)i, 0, 0, 1};
+        ASSERT(db_add_vector(db, v, 4) == 0, "add after base");
+    }
+    r = backup_create_incremental(db, incr, base, NULL);
+    ASSERT(r && r->success, "incremental backup");
+    backup_result_free(r);
+    const char *incs[1] = {incr};
+    r = backup_merge(base, incs, 1, merged);
+    ASSERT(r && r->success, "merge");
+    backup_result_free(r);
+    db_close(db);
+
+    GV_Database *out = NULL;
+    r = backup_restore_to_db(merged, NULL, &out);
+    ASSERT(r && r->success && out, "restore merged");
+    ASSERT(r->metadata_complete, "metadata fully applied");
+    backup_result_free(r);
+    ASSERT(database_count(out) == 6, "all slots restored");
+    ASSERT(database_live_count(out) == 5, "deleted slot not resurrected");
+    ASSERT(database_is_deleted(out, 1) == 1, "slot 1 still deleted");
+    const float *v5 = database_get_vector(out, 5);
+    ASSERT(v5 && v5[0] == 5.0f && v5[3] == 1.0f, "incremental vector intact after merge");
+    const char *tag = metadata_get_direct(soa_storage_get_metadata(out->soa_storage, 0), "tag");
+    ASSERT(tag && strcmp(tag, "first") == 0, "base metadata kept");
+    db_close(out);
+    remove(base); remove(incr); remove(merged);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing encrypted backup salt...",        test_encrypted_backup_salt},
+        {"Testing tombstones survive merge...",     test_tombstones_survive_merge_restore},
         {"Testing backup options init...",          test_backup_options_init},
         {"Testing restore options init...",         test_restore_options_init},
         {"Testing compression string...",           test_compression_string},

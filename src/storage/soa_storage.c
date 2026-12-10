@@ -12,15 +12,14 @@
 
 #define GV_SOA_SAVE_MAGIC 0x534F4153u /* "SOAS" */
 
-/* GV_SOA_VEC_ALIGN and soa_align_data() live in soa_storage.h so compaction in
- * db_maintenance.c keeps the same alignment contract. Distance kernels use
- * unaligned loads, so alignment is a best-effort speedup, never a correctness
- * requirement (a partial-OOM grow may leave data briefly unaligned until the next
- * successful grow). */
+typedef struct SoADir {
+    struct SoADir *prev;
+    size_t slots;
+    GV_SoASegment seg[];
+} SoADir;
 
-static void *soa_realloc(GV_SoAStorage *storage, void *ptr, size_t size) {
-    GV_Database *db = storage != NULL ? storage->owner_db : NULL;
-    return gv_pool_realloc(db, ptr, size);
+static void *soa_alloc(GV_SoAStorage *storage, size_t size) {
+    return gv_pool_alloc(storage != NULL ? storage->owner_db : NULL, size);
 }
 
 static void soa_free(GV_SoAStorage *storage, void *ptr) {
@@ -29,6 +28,364 @@ static void soa_free(GV_SoAStorage *storage, void *ptr) {
     }
     GV_Database *db = storage != NULL ? storage->owner_db : NULL;
     gv_pool_free(db, ptr);
+}
+
+/** @brief Bytes needed for a segment of @p rows rows, or 0 on overflow. */
+static size_t soa_segment_bytes(size_t rows, size_t dim) {
+    const size_t per_row_meta = sizeof(GV_Metadata *) + 3 * sizeof(uint64_t) + sizeof(uint8_t);
+    if (dim > SIZE_MAX / sizeof(float) / rows) return 0;
+    size_t vec = rows * dim * sizeof(float);
+    if (rows > (SIZE_MAX - vec - GV_SOA_VEC_ALIGN) / per_row_meta) return 0;
+    return GV_SOA_VEC_ALIGN + vec + rows * per_row_meta;
+}
+
+/** @brief Carve the per-row arrays of a segment out of @p base. */
+static void soa_segment_layout(GV_SoASegment *g, void *base, size_t rows, size_t dim) {
+    g->base = base;
+    g->data = soa_align_data(base);
+    char *p = (char *)(g->data + rows * dim);
+    g->metadata = (GV_Metadata **)p;
+    p += rows * sizeof(GV_Metadata *);
+    g->insert_timestamps = (uint64_t *)p;
+    p += rows * sizeof(uint64_t);
+    g->create_version = (uint64_t *)p;
+    p += rows * sizeof(uint64_t);
+    g->delete_version = (uint64_t *)p;
+    p += rows * sizeof(uint64_t);
+    g->deleted = (uint8_t *)p;
+}
+
+/** @brief Zero every per-row field of a segment (vector floats are left as-is). */
+static void soa_segment_clear_rows(GV_SoASegment *g, size_t rows) {
+    memset(g->metadata, 0, rows * sizeof(GV_Metadata *));
+    memset(g->insert_timestamps, 0, rows * sizeof(uint64_t));
+    memset(g->create_version, 0, rows * sizeof(uint64_t));
+    memset(g->delete_version, 0, rows * sizeof(uint64_t));
+    memset(g->deleted, 0, rows);
+}
+
+/** @brief Ensure the directory has room for @p need segments; retires the old block. */
+static int soa_dir_reserve(GV_SoAStorage *storage, size_t need) {
+    SoADir *cur = (SoADir *)storage->dir;
+    if (cur != NULL && cur->slots >= need) return 0;
+    size_t slots = cur != NULL ? cur->slots * 2 : 8;
+    while (slots < need) {
+        if (slots > SIZE_MAX / 2) return -1;
+        slots *= 2;
+    }
+    if (slots > (SIZE_MAX - sizeof(SoADir)) / sizeof(GV_SoASegment)) return -1;
+    SoADir *d = (SoADir *)gv_alloc(sizeof(SoADir) + slots * sizeof(GV_SoASegment));
+    if (d == NULL) return -1;
+    d->prev = cur;
+    d->slots = slots;
+    if (storage->seg_count > 0) {
+        memcpy(d->seg, storage->segs, storage->seg_count * sizeof(GV_SoASegment));
+    }
+    storage->dir = d;
+    storage->segs = d->seg;
+    return 0;
+}
+
+/** @brief Allocate segments until capacity >= @p min_capacity. Existing rows never move. */
+static int soa_storage_grow(GV_SoAStorage *storage, size_t min_capacity)
+{
+    while (storage->capacity < min_capacity) {
+        size_t j = storage->seg_count;
+        size_t rows = soa_storage_segment_rows(storage, j);
+        if (storage->capacity > SIZE_MAX - rows) return -1;
+        size_t bytes = soa_segment_bytes(rows, storage->dimension);
+        if (bytes == 0 || soa_dir_reserve(storage, j + 1) != 0) return -1;
+        void *base = soa_alloc(storage, bytes);
+        if (base == NULL) return -1;
+        GV_SoASegment *g = &storage->segs[j];
+        soa_segment_layout(g, base, rows, storage->dimension);
+        soa_segment_clear_rows(g, rows);
+        storage->seg_count = j + 1;
+        storage->capacity += rows;
+    }
+    return 0;
+}
+
+int soa_storage_reserve(GV_SoAStorage *storage, size_t min_capacity) {
+    if (storage == NULL) return -1;
+    return soa_storage_grow(storage, min_capacity);
+}
+
+static unsigned soa_pow2_ceil_shift(size_t x) {
+    return x <= 1 ? 0u : soa__log2(x - 1) + 1u;
+}
+
+GV_SoAStorage *soa_storage_create(size_t dimension, size_t initial_capacity) {
+    if (dimension == 0) {
+        return NULL;
+    }
+
+    GV_SoAStorage *storage = (GV_SoAStorage *)gv_alloc(sizeof(GV_SoAStorage));
+    if (storage == NULL) {
+        return NULL;
+    }
+    memset(storage, 0, sizeof(*storage));
+    storage->dimension = dimension;
+
+    size_t row_bytes = dimension * sizeof(float);
+    size_t target = row_bytes <= GV_SOA_SEG_TARGET_BYTES ? GV_SOA_SEG_TARGET_BYTES / row_bytes : 1;
+    unsigned shift = soa__log2(target);
+    if (shift < soa__log2(GV_SOA_SEG_MIN_ROWS)) shift = soa__log2(GV_SOA_SEG_MIN_ROWS);
+    if (shift > soa__log2(GV_SOA_SEG_MAX_ROWS)) shift = soa__log2(GV_SOA_SEG_MAX_ROWS);
+    size_t want = initial_capacity > 0 ? initial_capacity : 1024;
+    unsigned first = soa_pow2_ceil_shift(want);
+    if (first < soa__log2(GV_SOA_SEG_FIRST_MIN_ROWS)) first = soa__log2(GV_SOA_SEG_FIRST_MIN_ROWS);
+    if (first > shift) first = shift;
+    storage->seg_shift = shift;
+    storage->first_shift = first;
+    storage->ladder = (size_t)(shift - first) + 1;
+
+    if (soa_storage_grow(storage, want) != 0) {
+        soa_storage_destroy(storage);
+        return NULL;
+    }
+    return storage;
+}
+
+void soa_storage_bind_database(GV_SoAStorage *storage, GV_Database *db) {
+    if (storage == NULL || db == NULL || storage->owner_db == db) {
+        return;
+    }
+    size_t n = storage->seg_count;
+    void **fresh = n > 0 ? (void **)gv_calloc(n, sizeof(void *)) : NULL;
+    if (n > 0 && fresh == NULL) return;
+    for (size_t j = 0; j < n; ++j) {
+        size_t rows = soa_storage_segment_rows(storage, j);
+        fresh[j] = gv_db_alloc(db, soa_segment_bytes(rows, storage->dimension));
+        if (fresh[j] == NULL) {
+            for (size_t k = 0; k < j; ++k) gv_db_free(db, fresh[k]);
+            gv_free(fresh);
+            return;
+        }
+    }
+    size_t start = 0;
+    for (size_t j = 0; j < n; ++j) {
+        size_t rows = soa_storage_segment_rows(storage, j);
+        size_t used = storage->count > start ? storage->count - start : 0;
+        if (used > rows) used = rows;
+        GV_SoASegment old = storage->segs[j];
+        GV_SoASegment *g = &storage->segs[j];
+        soa_segment_layout(g, fresh[j], rows, storage->dimension);
+        soa_segment_clear_rows(g, rows);
+        if (used > 0) {
+            memcpy(g->data, old.data, used * storage->dimension * sizeof(float));
+            memcpy(g->metadata, old.metadata, used * sizeof(GV_Metadata *));
+            memcpy(g->insert_timestamps, old.insert_timestamps, used * sizeof(uint64_t));
+            memcpy(g->create_version, old.create_version, used * sizeof(uint64_t));
+            memcpy(g->delete_version, old.delete_version, used * sizeof(uint64_t));
+            memcpy(g->deleted, old.deleted, used);
+        }
+        soa_free(storage, old.base);
+        start += rows;
+    }
+    gv_free(fresh);
+    storage->owner_db = db;
+}
+
+void soa_storage_destroy(GV_SoAStorage *storage) {
+    if (storage == NULL) {
+        return;
+    }
+
+    size_t start = 0;
+    for (size_t j = 0; j < storage->seg_count; ++j) {
+        GV_SoASegment *g = &storage->segs[j];
+        size_t rows = soa_storage_segment_rows(storage, j);
+        size_t used = storage->count > start ? storage->count - start : 0;
+        if (used > rows) used = rows;
+        for (size_t r = 0; r < used; ++r) {
+            if (g->metadata[r] != NULL) {
+                GV_Vector temp_vector = { .dimension = storage->dimension, .data = NULL,
+                                          .metadata = g->metadata[r] };
+                vector_clear_metadata(&temp_vector);
+            }
+        }
+        soa_free(storage, g->base);
+        start += rows;
+    }
+    for (SoADir *d = (SoADir *)storage->dir; d != NULL;) {
+        SoADir *prev = d->prev;
+        gv_free(d);
+        d = prev;
+    }
+    gv_free(storage);
+}
+
+size_t soa_storage_add(GV_SoAStorage *storage, const float *data, GV_Metadata *metadata) {
+    if (storage == NULL || data == NULL) {
+        return (size_t)-1;
+    }
+
+    if (storage->count >= storage->capacity) {
+        if (storage->count == SIZE_MAX || soa_storage_grow(storage, storage->count + 1) != 0) {
+            return (size_t)-1;
+        }
+    }
+
+    size_t index = storage->count;
+    size_t off;
+    GV_SoASegment *g = soa_storage_seg(storage, index, &off);
+    memcpy(g->data + off * storage->dimension, data, storage->dimension * sizeof(float));
+    g->metadata[off] = metadata;
+    g->deleted[off] = 0;
+    g->insert_timestamps[off] = gv_time_now_ms();
+    g->create_version[off] = 0;
+    g->delete_version[off] = 0;
+    storage->count++;
+
+    return index;
+}
+
+const float *soa_storage_get_data(const GV_SoAStorage *storage, size_t index) {
+    if (storage == NULL || index >= storage->count) {
+        return NULL;
+    }
+    return soa_storage_row(storage, index);
+}
+
+GV_Metadata *soa_storage_get_metadata(const GV_SoAStorage *storage, size_t index) {
+    if (storage == NULL || index >= storage->count) {
+        return NULL;
+    }
+    size_t off;
+    return soa_storage_seg(storage, index, &off)->metadata[off];
+}
+
+int soa_storage_get_vector_view(const GV_SoAStorage *storage, size_t index, GV_Vector *out_vector) {
+    if (storage == NULL || out_vector == NULL || index >= storage->count) {
+        return -1;
+    }
+
+    size_t off;
+    const GV_SoASegment *g = soa_storage_seg(storage, index, &off);
+    out_vector->dimension = storage->dimension;
+    out_vector->data = g->data + off * storage->dimension;
+    out_vector->metadata = g->metadata[off];
+    return 0;
+}
+
+size_t soa_storage_count(const GV_SoAStorage *storage) {
+    if (storage == NULL) {
+        return 0;
+    }
+    return storage->count;
+}
+
+size_t soa_storage_dimension(const GV_SoAStorage *storage) {
+    if (storage == NULL) {
+        return 0;
+    }
+    return storage->dimension;
+}
+
+int soa_storage_mark_deleted(GV_SoAStorage *storage, size_t index) {
+    if (storage == NULL || index >= storage->count) {
+        return -1;
+    }
+    size_t off;
+    GV_SoASegment *g = soa_storage_seg(storage, index, &off);
+    if (g->deleted[off] == 0) {
+        storage->deleted_count++;
+    }
+    g->deleted[off] = 1;
+    return 0;
+}
+
+int soa_storage_is_deleted(const GV_SoAStorage *storage, size_t index) {
+    if (storage == NULL || index >= storage->count) {
+        return -1;
+    }
+    size_t off;
+    return soa_storage_seg(storage, index, &off)->deleted[off];
+}
+
+uint64_t soa_storage_create_version(const GV_SoAStorage *storage, size_t index) {
+    if (storage == NULL || index >= storage->count) return 0;
+    size_t off;
+    return soa_storage_seg(storage, index, &off)->create_version[off];
+}
+
+uint64_t soa_storage_delete_version(const GV_SoAStorage *storage, size_t index) {
+    if (storage == NULL || index >= storage->count) return 0;
+    size_t off;
+    return soa_storage_seg(storage, index, &off)->delete_version[off];
+}
+
+void soa_storage_set_create_version(GV_SoAStorage *storage, size_t index, uint64_t version) {
+    if (storage == NULL || index >= storage->count) return;
+    size_t off;
+    soa_storage_seg(storage, index, &off)->create_version[off] = version;
+}
+
+void soa_storage_set_delete_version(GV_SoAStorage *storage, size_t index, uint64_t version) {
+    if (storage == NULL || index >= storage->count) return;
+    size_t off;
+    soa_storage_seg(storage, index, &off)->delete_version[off] = version;
+}
+
+int soa_storage_update_data(GV_SoAStorage *storage, size_t index, const float *data) {
+    if (storage == NULL || data == NULL || index >= storage->count) {
+        return -1;
+    }
+    size_t off;
+    GV_SoASegment *g = soa_storage_seg(storage, index, &off);
+    if (g->deleted[off] != 0) {
+        return -1;
+    }
+    memcpy(g->data + off * storage->dimension, data, storage->dimension * sizeof(float));
+    return 0;
+}
+
+int soa_storage_update_metadata(GV_SoAStorage *storage, size_t index, GV_Metadata *metadata) {
+    if (storage == NULL || index >= storage->count) {
+        return -1;
+    }
+    size_t off;
+    GV_SoASegment *g = soa_storage_seg(storage, index, &off);
+    if (g->deleted[off] != 0) {
+        return -1;
+    }
+    if (g->metadata[off] != NULL) {
+        GV_Vector temp_vec = { .dimension = storage->dimension, .data = NULL, .metadata = g->metadata[off] };
+        vector_clear_metadata(&temp_vec);
+    }
+    g->metadata[off] = metadata;
+    return 0;
+}
+
+int soa_storage_set_timestamp(GV_SoAStorage *storage, size_t index, uint64_t timestamp_ms)
+{
+    if (storage == NULL || index >= storage->count) return -1;
+    size_t off;
+    soa_storage_seg(storage, index, &off)->insert_timestamps[off] = timestamp_ms;
+    return 0;
+}
+
+int soa_storage_save(const GV_SoAStorage *storage, FILE *out, uint32_t version)
+{
+    if (!storage || !out) return -1;
+    (void)version;
+    if (write_u32(out, GV_SOA_SAVE_MAGIC) != 0) return -1;
+    if (write_u32(out, (uint32_t)storage->dimension) != 0) return -1;
+    if (write_u64(out, (uint64_t)storage->count) != 0) return -1;
+
+    size_t dim = storage->dimension;
+    for (size_t i = 0, n = 0; i < storage->count; i += n) {
+        size_t off;
+        const GV_SoASegment *g = soa_storage_seg(storage, i, &off);
+        soa_storage_run(storage, i, &n);
+        for (size_t r = off; r < off + n; ++r) {
+            if (write_u32(out, (uint32_t)g->deleted[r]) != 0) return -1;
+            if (fwrite(g->data + r * dim, sizeof(float), dim, out) != dim) return -1;
+            if (write_metadata(out, g->metadata[r]) != 0) return -1;
+        }
+    }
+    return 0;
 }
 
 static int soa_read_metadata(FILE *in, GV_Metadata **out)
@@ -59,367 +416,6 @@ static int soa_read_metadata(FILE *in, GV_Metadata **out)
     return 0;
 }
 
-static int soa_storage_grow(GV_SoAStorage *storage, size_t min_capacity)
-{
-    if (storage->capacity >= min_capacity) return 0;
-    size_t new_capacity = storage->capacity ? storage->capacity : 1024;
-    while (new_capacity < min_capacity) {
-        if (new_capacity > SIZE_MAX / 2) return -1;
-        new_capacity *= 2;
-    }
-    if (storage->dimension == 0 ||
-        new_capacity > SIZE_MAX / storage->dimension / sizeof(float)) {
-        return -1;
-    }
-    size_t new_data_size = new_capacity * storage->dimension * sizeof(float);
-    /* Capture the old alignment offset and live byte count before reallocating:
-     * realloc copies the whole old block, so live data lands at new_base+old_off
-     * and may need a short memmove to the new block's aligned offset. */
-    size_t old_off = storage->data_alloc
-                         ? (size_t)((uintptr_t)storage->data - (uintptr_t)storage->data_alloc)
-                         : 0;
-    size_t used_bytes = storage->count * storage->dimension * sizeof(float);
-    void *tmp_base = soa_realloc(storage, storage->data_alloc, new_data_size + GV_SOA_VEC_ALIGN);
-    GV_Metadata **tmp_meta =
-        (GV_Metadata **)soa_realloc(storage, storage->metadata, new_capacity * sizeof(GV_Metadata *));
-    int *tmp_del = (int *)soa_realloc(storage, storage->deleted, new_capacity * sizeof(int));
-    uint64_t *tmp_ts = (uint64_t *)realloc(storage->insert_timestamps,
-                                            new_capacity * sizeof(uint64_t));
-    uint64_t *tmp_cv = (uint64_t *)realloc(storage->create_version, new_capacity * sizeof(uint64_t));
-    uint64_t *tmp_dv = (uint64_t *)realloc(storage->delete_version, new_capacity * sizeof(uint64_t));
-    if (!tmp_base || !tmp_meta || !tmp_del || !tmp_ts || !tmp_cv || !tmp_dv) {
-        /* Partial-failure recovery: realloc leaves the original block intact on
-         * failure. Adopt the new pointer for arrays that succeeded (so the larger
-         * block isn't leaked) but do NOT advance storage->capacity - it must stay
-         * at the old value for self-consistency. Succeeded arrays being larger than
-         * capacity claims is harmless (the tail is never indexed); a later grow
-         * retry re-reallocs every array from the unchanged capacity, so no desync.
-         * The data block keeps its old alignment offset (content is valid there);
-         * re-alignment happens on the next successful grow. */
-        if (tmp_base) {
-            storage->data_alloc = tmp_base;
-            storage->data = (float *)((uintptr_t)tmp_base + old_off);
-        }
-        if (tmp_meta) storage->metadata = tmp_meta;
-        if (tmp_del) storage->deleted = tmp_del;
-        if (tmp_ts) storage->insert_timestamps = tmp_ts;
-        if (tmp_cv) storage->create_version = tmp_cv;
-        if (tmp_dv) storage->delete_version = tmp_dv;
-        return -1;
-    }
-    if (new_capacity > storage->capacity) {
-        memset(tmp_meta + storage->capacity, 0,
-               (new_capacity - storage->capacity) * sizeof(GV_Metadata *));
-        memset(tmp_del + storage->capacity, 0,
-               (new_capacity - storage->capacity) * sizeof(int));
-        memset(tmp_ts + storage->capacity, 0,
-               (new_capacity - storage->capacity) * sizeof(uint64_t));
-        memset(tmp_cv + storage->capacity, 0, (new_capacity - storage->capacity) * sizeof(uint64_t));
-        memset(tmp_dv + storage->capacity, 0, (new_capacity - storage->capacity) * sizeof(uint64_t));
-    }
-    /* Re-align the live data within the (possibly moved) block. */
-    float *new_data = soa_align_data(tmp_base);
-    size_t new_off = (size_t)((uintptr_t)new_data - (uintptr_t)tmp_base);
-    if (new_off != old_off && used_bytes > 0) {
-        memmove(new_data, (char *)tmp_base + old_off, used_bytes);
-    }
-    storage->data_alloc = tmp_base;
-    storage->data = new_data;
-    storage->metadata = tmp_meta;
-    storage->deleted = tmp_del;
-    storage->insert_timestamps = tmp_ts;
-    storage->create_version = tmp_cv;
-    storage->delete_version = tmp_dv;
-    storage->capacity = new_capacity;
-    return 0;
-}
-
-int soa_storage_reserve(GV_SoAStorage *storage, size_t min_capacity) {
-    if (storage == NULL) return -1;
-    return soa_storage_grow(storage, min_capacity);
-}
-
-GV_SoAStorage *soa_storage_create(size_t dimension, size_t initial_capacity) {
-    if (dimension == 0) {
-        return NULL;
-    }
-
-    GV_SoAStorage *storage = (GV_SoAStorage *)gv_alloc(sizeof(GV_SoAStorage));
-    if (storage == NULL) {
-        return NULL;
-    }
-    memset(storage, 0, sizeof(*storage));
-
-    storage->dimension = dimension;
-    storage->count = 0;
-    storage->capacity = (initial_capacity > 0) ? initial_capacity : 1024;
-
-    if (storage->capacity > SIZE_MAX / dimension / sizeof(float)) {
-        gv_free(storage);
-        return NULL;
-    }
-    size_t data_size = storage->capacity * dimension * sizeof(float);
-    storage->data_alloc = gv_alloc(data_size + GV_SOA_VEC_ALIGN);
-    if (storage->data_alloc == NULL) {
-        gv_free(storage);
-        return NULL;
-    }
-    storage->data = soa_align_data(storage->data_alloc);
-
-    storage->metadata = (GV_Metadata **)gv_calloc(storage->capacity, sizeof(GV_Metadata *));
-    if (storage->metadata == NULL) {
-        gv_free(storage->data_alloc);
-        gv_free(storage);
-        return NULL;
-    }
-
-    storage->deleted = (int *)gv_calloc(storage->capacity, sizeof(int));
-    if (storage->deleted == NULL) {
-        gv_free(storage->metadata);
-        gv_free(storage->data_alloc);
-        gv_free(storage);
-        return NULL;
-    }
-
-    storage->insert_timestamps = (uint64_t *)calloc(storage->capacity, sizeof(uint64_t));
-    storage->create_version = (uint64_t *)calloc(storage->capacity, sizeof(uint64_t));
-    storage->delete_version = (uint64_t *)calloc(storage->capacity, sizeof(uint64_t));
-    if (storage->insert_timestamps == NULL || storage->create_version == NULL ||
-        storage->delete_version == NULL) {
-        free(storage->insert_timestamps);
-        free(storage->create_version);
-        free(storage->delete_version);
-        gv_free(storage->deleted);
-        gv_free(storage->metadata);
-        gv_free(storage->data_alloc);
-        gv_free(storage);
-        return NULL;
-    }
-
-    return storage;
-}
-
-void soa_storage_bind_database(GV_SoAStorage *storage, GV_Database *db) {
-    if (storage == NULL || db == NULL) {
-        return;
-    }
-    size_t data_bytes = storage->capacity * storage->dimension * sizeof(float);
-    void *data_base = gv_db_alloc(db, data_bytes + GV_SOA_VEC_ALIGN);
-    GV_Metadata **meta = (GV_Metadata **)gv_db_calloc(
-        db, storage->capacity, sizeof(GV_Metadata *));
-    int *del = (int *)gv_db_calloc(db, storage->capacity, sizeof(int));
-    if (data_base == NULL || meta == NULL || del == NULL) {
-        if (data_base != NULL) gv_db_free(db, data_base);
-        if (meta != NULL) gv_db_free(db, meta);
-        if (del != NULL) gv_db_free(db, del);
-        return;
-    }
-    float *data = soa_align_data(data_base);
-    if (storage->data != NULL) {
-        memcpy(data, storage->data, storage->count * storage->dimension * sizeof(float));
-        gv_free(storage->data_alloc);
-    }
-    if (storage->metadata != NULL) {
-        memcpy(meta, storage->metadata, storage->capacity * sizeof(GV_Metadata *));
-        gv_free(storage->metadata);
-    }
-    if (storage->deleted != NULL) {
-        memcpy(del, storage->deleted, storage->capacity * sizeof(int));
-        gv_free(storage->deleted);
-    }
-    storage->data_alloc = data_base;
-    storage->data = data;
-    storage->metadata = meta;
-    storage->deleted = del;
-    storage->owner_db = db;
-}
-
-void soa_storage_destroy(GV_SoAStorage *storage) {
-    if (storage == NULL) {
-        return;
-    }
-
-    if (storage->metadata != NULL) {
-        for (size_t i = 0; i < storage->count; i++) {
-            if (storage->metadata[i] != NULL) {
-                GV_Vector temp_vector;
-                temp_vector.dimension = storage->dimension;
-                temp_vector.data = NULL;
-                temp_vector.metadata = storage->metadata[i];
-                vector_clear_metadata(&temp_vector);
-            }
-        }
-        if (storage->owner_db == NULL) {
-            soa_free(storage, storage->metadata);
-        }
-    }
-
-    if (storage->owner_db == NULL) {
-        soa_free(storage, storage->deleted);
-        soa_free(storage, storage->data_alloc);
-    } else {
-        /* Arrays are owned by GV_Memory; db_close tears them down via gv_memory_fini
-         * (it frees the tracked base, i.e. data_alloc). */
-        storage->data = NULL;
-        storage->data_alloc = NULL;
-        storage->metadata = NULL;
-        storage->deleted = NULL;
-        storage->owner_db = NULL;
-    }
-    /* insert_timestamps + version arrays are plain-heap (never arena-owned); free unconditionally. */
-    free(storage->insert_timestamps);
-    free(storage->create_version);
-    free(storage->delete_version);
-    gv_free(storage);
-}
-
-size_t soa_storage_add(GV_SoAStorage *storage, const float *data, GV_Metadata *metadata) {
-    if (storage == NULL || data == NULL) {
-        return (size_t)-1;
-    }
-
-    if (storage->count >= storage->capacity) {
-        if (soa_storage_grow(storage, storage->capacity * 2) != 0) {
-            return (size_t)-1;
-        }
-    }
-
-    size_t index = storage->count;
-    float *dest = storage->data + (index * storage->dimension);
-    memcpy(dest, data, storage->dimension * sizeof(float));
-    storage->metadata[index] = metadata;
-    storage->deleted[index] = 0;
-    storage->insert_timestamps[index] = gv_time_now_ms();
-    storage->count++;
-
-    return index;
-}
-
-const float *soa_storage_get_data(const GV_SoAStorage *storage, size_t index) {
-    if (storage == NULL || index >= storage->count) {
-        return NULL;
-    }
-    return storage->data + (index * storage->dimension);
-}
-
-GV_Metadata *soa_storage_get_metadata(const GV_SoAStorage *storage, size_t index) {
-    if (storage == NULL || index >= storage->count) {
-        return NULL;
-    }
-    return storage->metadata[index];
-}
-
-int soa_storage_get_vector_view(const GV_SoAStorage *storage, size_t index, GV_Vector *out_vector) {
-    if (storage == NULL || out_vector == NULL || index >= storage->count) {
-        return -1;
-    }
-
-    out_vector->dimension = storage->dimension;
-    out_vector->data = (float *)(storage->data + (index * storage->dimension));
-    out_vector->metadata = storage->metadata[index];
-    return 0;
-}
-
-size_t soa_storage_count(const GV_SoAStorage *storage) {
-    if (storage == NULL) {
-        return 0;
-    }
-    return storage->count;
-}
-
-size_t soa_storage_dimension(const GV_SoAStorage *storage) {
-    if (storage == NULL) {
-        return 0;
-    }
-    return storage->dimension;
-}
-
-int soa_storage_mark_deleted(GV_SoAStorage *storage, size_t index) {
-    if (storage == NULL || index >= storage->count) {
-        return -1;
-    }
-    storage->deleted[index] = 1;
-    return 0;
-}
-
-int soa_storage_is_deleted(const GV_SoAStorage *storage, size_t index) {
-    if (storage == NULL || index >= storage->count) {
-        return -1;
-    }
-    return storage->deleted[index];
-}
-
-uint64_t soa_storage_create_version(const GV_SoAStorage *storage, size_t index) {
-    if (storage == NULL || index >= storage->count) return 0;
-    return storage->create_version[index];
-}
-
-uint64_t soa_storage_delete_version(const GV_SoAStorage *storage, size_t index) {
-    if (storage == NULL || index >= storage->count) return 0;
-    return storage->delete_version[index];
-}
-
-void soa_storage_set_create_version(GV_SoAStorage *storage, size_t index, uint64_t version) {
-    if (storage != NULL && index < storage->count) storage->create_version[index] = version;
-}
-
-void soa_storage_set_delete_version(GV_SoAStorage *storage, size_t index, uint64_t version) {
-    if (storage != NULL && index < storage->count) storage->delete_version[index] = version;
-}
-
-int soa_storage_update_data(GV_SoAStorage *storage, size_t index, const float *data) {
-    if (storage == NULL || data == NULL || index >= storage->count) {
-        return -1;
-    }
-    if (storage->deleted[index] != 0) {
-        return -1;
-    }
-    float *dest = storage->data + (index * storage->dimension);
-    memcpy(dest, data, storage->dimension * sizeof(float));
-    return 0;
-}
-
-int soa_storage_update_metadata(GV_SoAStorage *storage, size_t index, GV_Metadata *metadata) {
-    if (storage == NULL || index >= storage->count) {
-        return -1;
-    }
-    if (storage->deleted[index] != 0) {
-        return -1;
-    }
-    if (storage->metadata[index] != NULL) {
-        GV_Vector temp_vec = { .dimension = storage->dimension, .data = NULL, .metadata = storage->metadata[index] };
-        vector_clear_metadata(&temp_vec);
-    }
-    storage->metadata[index] = metadata;
-    return 0;
-}
-
-int soa_storage_set_timestamp(GV_SoAStorage *storage, size_t index, uint64_t timestamp_ms)
-{
-    if (storage == NULL || index >= storage->count) return -1;
-    storage->insert_timestamps[index] = timestamp_ms;
-    return 0;
-}
-
-int soa_storage_save(const GV_SoAStorage *storage, FILE *out, uint32_t version)
-{
-    if (!storage || !out) return -1;
-    (void)version;
-    if (write_u32(out, GV_SOA_SAVE_MAGIC) != 0) return -1;
-    if (write_u32(out, (uint32_t)storage->dimension) != 0) return -1;
-    if (write_u64(out, (uint64_t)storage->count) != 0) return -1;
-
-    for (size_t i = 0; i < storage->count; ++i) {
-        if (write_u32(out, (uint32_t)storage->deleted[i]) != 0) return -1;
-        if (fwrite(storage->data + i * storage->dimension, sizeof(float),
-                   storage->dimension, out) != storage->dimension) {
-            return -1;
-        }
-        if (write_metadata(out, storage->metadata[i]) != 0) return -1;
-    }
-    return 0;
-}
-
 int soa_storage_load(GV_SoAStorage *storage, FILE *in, uint32_t version)
 {
     if (!storage || !in) return -1;
@@ -431,38 +427,101 @@ int soa_storage_load(GV_SoAStorage *storage, FILE *in, uint32_t version)
     if (read_u32(in, &dim) != 0) return -1;
     if (read_u64(in, &count) != 0) return -1;
     if (dim == 0 || count > 100000000u) return -1;
-    if (storage->dimension != 0 && storage->dimension != (size_t)dim) return -1;
-    storage->dimension = (size_t)dim;
+    if (storage->dimension != (size_t)dim) return -1;
 
     if (soa_storage_grow(storage, (size_t)count) != 0) return -1;
 
-    for (size_t i = 0; i < storage->count; ++i) {
-        if (storage->metadata[i]) {
-            GV_Vector tmp = { .dimension = storage->dimension, .data = NULL,
-                              .metadata = storage->metadata[i] };
-            vector_clear_metadata(&tmp);
-            storage->metadata[i] = NULL;
+    size_t d = storage->dimension;
+    for (size_t i = 0, n = 0; i < storage->count; i += n) {
+        size_t off;
+        GV_SoASegment *g = soa_storage_seg(storage, i, &off);
+        soa_storage_run(storage, i, &n);
+        for (size_t r = off; r < off + n; ++r) {
+            if (g->metadata[r]) {
+                GV_Vector tmp = { .dimension = d, .data = NULL, .metadata = g->metadata[r] };
+                vector_clear_metadata(&tmp);
+                g->metadata[r] = NULL;
+            }
         }
     }
 
     /* Advance count as each record is fully read, NOT up front: a truncated
      * file would otherwise leave slots [i, count) with uninitialized data but
-     * deleted[i]==0 (grow does not zero the float array), i.e. live garbage
+     * deleted==0 (segments do not zero the float block), i.e. live garbage
      * vectors. On a mid-record failure, count reflects only what loaded. */
     storage->count = 0;
+    storage->deleted_count = 0;
     for (size_t i = 0; i < (size_t)count; ++i) {
+        size_t off;
+        GV_SoASegment *g = soa_storage_seg(storage, i, &off);
         uint32_t deleted = 0;
         if (read_u32(in, &deleted) != 0) return -1;
-        storage->deleted[i] = (int)deleted;
-        if (fread(storage->data + i * storage->dimension, sizeof(float),
-                  storage->dimension, in) != storage->dimension) {
+        g->deleted[off] = deleted != 0 ? 1u : 0u;
+        if (deleted != 0) storage->deleted_count++;
+        if (fread(g->data + off * d, sizeof(float), d, in) != d) {
+            g->deleted[off] = 0;
+            if (deleted != 0) storage->deleted_count--;
             return -1;
         }
-        if (soa_read_metadata(in, &storage->metadata[i]) != 0) return -1;
+        if (soa_read_metadata(in, &g->metadata[off]) != 0) {
+            g->deleted[off] = 0;
+            if (deleted != 0) storage->deleted_count--;
+            return -1;
+        }
         /* Timestamps are not persisted; initialize to 0 (oldest). */
-        storage->insert_timestamps[i] = 0;
+        g->insert_timestamps[off] = 0;
+        g->create_version[off] = 0;
+        g->delete_version[off] = 0;
         storage->count = i + 1;
     }
     return 0;
 }
 
+GV_SoAStorage *soa_storage_compact_copy(const GV_SoAStorage *src, struct GV_Database *db,
+                                        size_t *index_map) {
+    if (src == NULL || index_map == NULL) return NULL;
+    size_t live = src->count - src->deleted_count;
+    GV_SoAStorage *dst = soa_storage_create(src->dimension, live > 0 ? live : 1);
+    if (dst == NULL) return NULL;
+    if (db != NULL) {
+        soa_storage_bind_database(dst, db);
+        if (dst->owner_db == NULL) {
+            soa_storage_destroy(dst);
+            return NULL;
+        }
+    }
+    for (size_t i = 0, n = 0; i < src->count; i += n) {
+        size_t off;
+        const GV_SoASegment *g = soa_storage_seg(src, i, &off);
+        soa_storage_run(src, i, &n);
+        for (size_t k = 0; k < n; ++k) {
+            size_t r = off + k;
+            if (g->deleted[r] != 0) {
+                index_map[i + k] = (size_t)-1;
+                continue;
+            }
+            GV_Vector copy = { .dimension = src->dimension, .data = NULL, .metadata = NULL };
+            for (const GV_Metadata *m = g->metadata[r]; m != NULL; m = m->next) {
+                if (m->key != NULL && m->value != NULL &&
+                    vector_set_metadata(&copy, m->key, m->value) != 0) {
+                    vector_clear_metadata(&copy);
+                    soa_storage_destroy(dst);
+                    return NULL;
+                }
+            }
+            size_t j = soa_storage_add(dst, g->data + r * src->dimension, copy.metadata);
+            if (j == (size_t)-1) {
+                vector_clear_metadata(&copy);
+                soa_storage_destroy(dst);
+                return NULL;
+            }
+            size_t doff;
+            GV_SoASegment *dg = soa_storage_seg(dst, j, &doff);
+            dg->insert_timestamps[doff] = g->insert_timestamps[r];
+            dg->create_version[doff] = g->create_version[r];
+            dg->delete_version[doff] = g->delete_version[r];
+            index_map[i + k] = j;
+        }
+    }
+    return dst;
+}

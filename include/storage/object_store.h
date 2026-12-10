@@ -24,10 +24,9 @@ typedef struct GV_ObjectStore GV_ObjectStore;
 
 typedef struct {
     int  (*put)(void *ctx, const char *key, const void *data, size_t len);
-    /* On success sets *data_out (malloc'd, caller frees) and *len_out. */
-    int  (*get)(void *ctx, const char *key, void **data_out, size_t *len_out);
+    int  (*get)(void *ctx, const char *key, void **data_out, size_t *len_out); /**< Caller frees *data_out with gv_free(). */
     int  (*del)(void *ctx, const char *key);
-    int  (*exists)(void *ctx, const char *key); /* 1 = present, 0 = absent, -1 = error */
+    int  (*exists)(void *ctx, const char *key); /**< 1 present, 0 absent, -1 error. */
     void (*destroy)(void *ctx);
     void *ctx;
 } GV_ObjectStoreOps;
@@ -42,7 +41,7 @@ GV_ObjectStore *object_store_open_fs(const char *root_dir);
 void object_store_destroy(GV_ObjectStore *os);
 
 int object_store_put(GV_ObjectStore *os, const char *key, const void *data, size_t len);
-/** On success sets *data_out (caller frees with free()) and *len_out. */
+/** On success sets *data_out (caller frees with gv_free()) and *len_out. */
 int object_store_get(GV_ObjectStore *os, const char *key, void **data_out, size_t *len_out);
 int object_store_delete(GV_ObjectStore *os, const char *key);
 int object_store_exists(GV_ObjectStore *os, const char *key);

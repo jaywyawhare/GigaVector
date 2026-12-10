@@ -33,7 +33,7 @@ int value_store_put(GV_ValueStore *vs, uint64_t key, const void *value, size_t l
 
 /**
  * @brief Fetch the value for @p key.
- * @param value_out Output: newly allocated buffer (caller free()s); NULL if len 0.
+ * @param value_out Output: newly allocated buffer (caller frees with gv_free()); NULL if len 0.
  * @param len_out Output: value length. Must be non-NULL.
  * @return 0 on success, -1 if the key is absent or on error.
  */

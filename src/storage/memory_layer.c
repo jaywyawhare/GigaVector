@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <math.h>
 #include "core/utils.h"
+#include "core/numfmt.h"
 
 #include "storage/memory_layer.h"
 #include "storage/memory_extraction.h"
@@ -19,23 +20,33 @@
 #include "multimodal/llm.h"
 #include "features/context_graph.h"
 #include "search/filter_ops.h"
+#include "multimodal/metadata_index.h"
 
 #define MEMORY_ID_PREFIX "mem_"
 #define MEMORY_ID_BUFFER_SIZE 64
 
+/** @brief Resolve a memory id to its live row through the metadata inverted index. */
 static int memory_find_vector_index(GV_Database *db, const char *memory_id,
                                     size_t *out_index) {
     if (db == NULL || memory_id == NULL || out_index == NULL) {
         return -1;
     }
     size_t scratch[4];
-    char filter_expr[256];
-    snprintf(filter_expr, sizeof(filter_expr), "memory_id == \"%s\"", memory_id);
-    int n = db_find_by_filter(db, filter_expr, scratch, 4);
+    int n = -1;
+    pthread_rwlock_rdlock(&db->rwlock);
+    if (db->metadata_index != NULL) {
+        n = metadata_index_query(db->metadata_index, "memory_id", memory_id, scratch, 4);
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    if (db->metadata_index == NULL) {
+        char filter_expr[256];
+        snprintf(filter_expr, sizeof(filter_expr), "memory_id == \"%s\"", memory_id);
+        n = db_find_by_filter(db, filter_expr, scratch, 4);
+    }
     if (n <= 0 || db->soa_storage == NULL) {
         return -1;
     }
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n && i < 4; i++) {
         if (scratch[i] < db->soa_storage->count &&
             soa_storage_is_deleted(db->soa_storage, scratch[i]) == 0) {
             *out_index = scratch[i];
@@ -333,7 +344,7 @@ static int serialize_links(const GV_MemoryLink *links, size_t count, char **out)
             result[pos++] = ',';
         }
 
-        int written = snprintf(result + pos, buffer_size - pos,
+        int written = gv_snprintf_c(result + pos, buffer_size - pos,
             "{\"target\":\"%s\",\"type\":%d,\"strength\":%.4f,\"created\":%ld",
             links[i].target_memory_id ? links[i].target_memory_id : "",
             (int)links[i].link_type,
@@ -444,7 +455,7 @@ static int deserialize_links(const char *serialized, GV_MemoryLink **out, size_t
                 } else if (strncmp(key_start, "type", key_len) == 0 && key_len == 4) {
                     type = (int)strtol(p, (char **)&p, 10);
                 } else if (strncmp(key_start, "strength", key_len) == 0 && key_len == 8) {
-                    strength = strtof(p, (char **)&p);
+                    strength = gv_strtof_c(p, (char **)&p);
                 } else if (strncmp(key_start, "created", key_len) == 0 && key_len == 7) {
                     created = strtol(p, (char **)&p, 10);
                 } else if (strncmp(key_start, "reason", key_len) == 0 && key_len == 6) {
@@ -540,7 +551,7 @@ static GV_Metadata *create_memory_metadata(const GV_MemoryMetadata *meta) {
     tail = m;
     
     char importance_str[32];
-    snprintf(importance_str, sizeof(importance_str), "%.6f", meta->importance_score);
+    gv_snprintf_c(importance_str, sizeof(importance_str), "%.6f", meta->importance_score);
     m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
     if (m == NULL) goto error;
     m->key = gv_dup_cstr("importance_score");
@@ -681,7 +692,7 @@ static int parse_memory_metadata(const GV_Metadata *meta_list, GV_MemoryMetadata
         } else if (strcmp(current->key, "timestamp") == 0) {
             out->timestamp = (time_t)strtol(current->value, NULL, 10);
         } else if (strcmp(current->key, "importance_score") == 0) {
-            out->importance_score = strtod(current->value, NULL);
+            out->importance_score = gv_strtod_c(current->value, NULL);
         } else if (strcmp(current->key, "extraction_metadata") == 0) {
             out->extraction_metadata = gv_dup_cstr(current->value);
         } else if (strcmp(current->key, "consolidated") == 0) {

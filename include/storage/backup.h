@@ -27,11 +27,14 @@ typedef struct GV_Database GV_Database;
  *       // vector-index order, each written via write_metadata() (core/utils.h):
  *       //   uint32_t count; { length-prefixed key; length-prefixed value; } * count
  *
+ * v3: as v2, plus a deleted-slot section between the raw vectors and metadata:
+ *       uint64_t deleted_count; uint64_t slot_index[deleted_count];
+ *
  * The raw-vector layout is byte-for-byte identical to v1, so existing consumers
- * that only read vectors keep working. Readers accept BOTH versions: a v1 file
- * simply has no trailing metadata section.
+ * that only read vectors keep working. Readers accept every version from
+ * GV_BACKUP_VERSION_MIN up: older files simply lack the newer trailing sections.
  */
-#define GV_BACKUP_VERSION 2
+#define GV_BACKUP_VERSION 3
 #define GV_BACKUP_VERSION_MIN 1
 
 typedef enum {

@@ -8,6 +8,8 @@
 #include "core/utils.h"
 #include "core/types.h"
 #include "search/distance.h"
+#include "search/fusion.h"
+#include "storage/db_index_ops.h"
 #include "schema/vector.h"
 
 #include <string.h>
@@ -27,7 +29,7 @@ typedef struct {
     size_t fact_cap;
 } Cand;
 
-static double rrf(int rank) { return rank >= 0 ? 1.0 / (RRF_K + (double)rank) : 0.0; }
+static double rrf(int rank) { return rank >= 0 ? gv_fuse_rrf_term((double)rank, RRF_K, 1.0) : 0.0; }
 
 static Cand *cand_find_or_add(Cand *arr, size_t *n, size_t cap, const char *id) {
     for (size_t i = 0; i < *n; i++) {
@@ -90,17 +92,15 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
     if (query_embedding) {
         GV_SearchResult *sr = (GV_SearchResult *)gv_alloc(fan * sizeof(GV_SearchResult));
         if (sr) {
-            int n = db_search(db, query_embedding, fan, sr, GV_DISTANCE_COSINE);
+            int n = db_search_ids(db, query_embedding, fan, sr, GV_DISTANCE_COSINE);
             for (int i = 0; i < n; i++) {
-                const char *id = db_get_id_by_index(db, sr[i].id);
-                if (!id || strncmp(id, "kgent:", 6) == 0) continue; /* skip entity vecs */
+                char id[sizeof(cands[0].chunk_id)];
+                if (db_get_id_by_index_copy(db, sr[i].id, id, sizeof(id)) != 0 ||
+                    strncmp(id, "kgent:", 6) == 0) continue;
                 Cand *c = cand_find_or_add(cands, &ncand, cap, id);
                 if (!c) continue;
                 if (c->vrank < 0) { c->vrank = i; c->vscore = 1.0f - sr[i].distance; }
             }
-            /* db_search hands back owned result vectors - free them. */
-            for (int i = 0; i < n; i++)
-                if (sr[i].vector) vector_destroy((GV_Vector *)sr[i].vector);
             gv_free(sr);
         }
     }

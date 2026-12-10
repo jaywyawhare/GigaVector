@@ -1,6 +1,6 @@
 #include <errno.h>
 #include <stdint.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 
@@ -77,81 +77,212 @@ char *db_build_wal_path(const char *filepath) {
     return gv_dup_cstr(buf);
 }
 
+typedef struct {
+    uint64_t head_id;
+    uint64_t vector_id;
+    float   *data;
+} DbPendingAppend;
+
+typedef struct {
+    GV_Database     *db;
+    int              idempotent;
+    DbPendingAppend *pending;
+    size_t           pending_n;
+    size_t           pending_cap;
+} DbReplayCtx;
+
+static void db_replay_drop_pending(DbReplayCtx *rc) {
+    for (size_t i = 0; i < rc->pending_n; i++) gv_free(rc->pending[i].data);
+    gv_free(rc->pending);
+    rc->pending = NULL;
+    rc->pending_n = rc->pending_cap = 0;
+}
+
+/** @brief 1 when inserts into the active index can be applied (trained where training is required). */
+static int db_replay_index_ready(const GV_Database *db) {
+    switch (db->index_type) {
+        case GV_INDEX_TYPE_IVFPQ:         return gv_ivfpq_is_trained(db->hnsw_index) != 0;
+        case GV_INDEX_TYPE_IVFFLAT:       return ivfflat_is_trained(db->hnsw_index) != 0;
+        case GV_INDEX_TYPE_IVFSQ8:        return ivfsq8_is_trained(db->hnsw_index) != 0;
+        case GV_INDEX_TYPE_IVFTURBOQUANT: return ivfturboquant_is_trained(db->hnsw_index) != 0;
+        case GV_INDEX_TYPE_PQ:            return pq_is_trained(db->hnsw_index) != 0;
+        case GV_INDEX_TYPE_IVFDISK:
+            return ivfdisk_is_trained((GV_IVFDiskIndex *)db->hnsw_index) != 0;
+        default:                          return 1;
+    }
+}
+
+/** @brief Apply buffered IVFDISK head appends recorded for row @p vid during recovery. */
+static int db_replay_flush_pending(DbReplayCtx *rc, size_t vid) {
+    GV_Database *db = rc->db;
+    size_t keep = 0;
+    int status = 0;
+    for (size_t i = 0; i < rc->pending_n; i++) {
+        DbPendingAppend *p = &rc->pending[i];
+        if (p->vector_id == (uint64_t)vid && status == 0) {
+            if (ivfdisk_insert_to_head((GV_IVFDiskIndex *)db->hnsw_index, p->head_id, p->data,
+                                       db->dimension, vid) != 0) {
+                status = -1;
+            }
+            gv_free(p->data);
+        } else if (p->vector_id > (uint64_t)vid) {
+            rc->pending[keep++] = *p;
+        } else {
+            gv_free(p->data);
+        }
+    }
+    rc->pending_n = keep;
+    return status;
+}
+
+/** @brief Fill the slot gap [current, slot) with tombstones so the next insert lands on @p slot. */
+static int db_replay_pad_locked(GV_Database *db, size_t slot) {
+    size_t cur = db_slot_count(db);
+    if (cur >= slot) return 0;
+    float *zero = (float *)gv_calloc(db->dimension, sizeof(float));
+    if (zero == NULL) return -1;
+    zero[0] = 1.0f;
+    int status = 0;
+    while (status == 0 && cur < slot) {
+        size_t placed = 0;
+        status = db_insert_locked(db, zero, db->dimension, NULL, NULL, 0, 0, NULL, &placed);
+        if (status == 0) {
+            db->count += 1;
+            status = db_delete_slot_locked(db, placed);
+        }
+        cur = db_slot_count(db);
+    }
+    gv_free(zero);
+    return status;
+}
+
+static int db_wal_apply_insert(void *ctx, uint64_t slot, const float *data, size_t dimension,
+                               const char *const *keys, const char *const *values, size_t count) {
+    DbReplayCtx *rc = (DbReplayCtx *)ctx;
+    GV_Database *db = rc->db;
+    if (data == NULL || dimension != db->dimension || !db_replay_index_ready(db)) return -1;
+    if (!db_vector_is_finite(data, dimension)) return -1;
+
+    pthread_rwlock_wrlock(&db->rwlock);
+    int saved_replaying = db->wal_replaying;
+    db->wal_replaying = !rc->idempotent;
+    GV_WAL *owed = NULL;
+    int status = 0;
+    size_t cur = db_slot_count(db);
+    if (slot != GV_WAL_SLOT_NONE && slot < (uint64_t)cur) {
+        if (rc->idempotent) {
+            db->wal_replaying = saved_replaying;
+            pthread_rwlock_unlock(&db->rwlock);
+            return 0;
+        }
+        GV_LOG_ERROR("WAL replay: insert for slot %llu but database already holds %zu slots",
+                     (unsigned long long)slot, cur);
+        status = -1;
+    }
+    if (status == 0 && slot != GV_WAL_SLOT_NONE) status = db_replay_pad_locked(db, (size_t)slot);
+
+    size_t placed = 0;
+    if (status == 0) {
+        status = db_insert_locked(db, data, dimension, keys, values, count, rc->idempotent,
+                                  &owed, &placed);
+        if (status == 0 && slot != GV_WAL_SLOT_NONE && placed != (size_t)slot) {
+            GV_LOG_ERROR("WAL replay: insert for slot %llu landed at %zu",
+                         (unsigned long long)slot, placed);
+            (void)db_delete_slot_locked(db, placed);
+            status = -1;
+        }
+    }
+    if (status == 0 && !rc->idempotent && db->index_type == GV_INDEX_TYPE_IVFDISK) {
+        status = db_replay_flush_pending(rc, placed);
+        if (status != 0) (void)db_delete_slot_locked(db, placed);
+    }
+    if (status == 0 && rc->idempotent && db->wal != NULL) {
+        pthread_mutex_lock(&db->wal_mutex);
+        int r = wal_append_insert_at_deferred(db->wal, (uint64_t)placed, data, dimension,
+                                              keys, values, count);
+        pthread_mutex_unlock(&db->wal_mutex);
+        if (r < 0) {
+            (void)db_delete_slot_locked(db, placed);
+            status = -1;
+        } else {
+            db->total_wal_records += 1;
+            if (r > 0) owed = db->wal;
+        }
+    }
+    if (status == 0) {
+        db->count += 1;
+        db->generation += 1;
+    }
+    db->wal_replaying = saved_replaying;
+    pthread_rwlock_unlock(&db->rwlock);
+    if (status == 0 && db_wal_settle(owed) != 0) status = -1;
+    return status;
+}
+
 static int db_wal_apply_delete(void *ctx, size_t vector_index) {
-    GV_Database *db = (GV_Database *)ctx;
-    if (db == NULL) return -1;
-    return db_delete_vector_by_index(db, vector_index);
+    DbReplayCtx *rc = (DbReplayCtx *)ctx;
+    if (db_delete_vector_by_index(rc->db, vector_index) != 0) {
+        GV_LOG_WARN("WAL replay: delete of slot %zu skipped (absent or already deleted)",
+                    vector_index);
+    }
+    return 0;
 }
 
 static int db_wal_apply_update(void *ctx, size_t vector_index, const float *data,
-                                size_t dimension,
-                                const char *const *metadata_keys, const char *const *metadata_values,
-                                size_t metadata_count) {
-    GV_Database *db = (GV_Database *)ctx;
-    if (db == NULL || data == NULL || dimension != db->dimension) return -1;
-    (void)metadata_keys; (void)metadata_values; (void)metadata_count;
-    return db_update_vector(db, vector_index, data, dimension);
-}
-
-static int db_wal_apply_rich(void *ctx, const float *data, size_t dimension,
-                                const char *const *metadata_keys, const char *const *metadata_values,
-                                size_t metadata_count) {
-    GV_Database *db = (GV_Database *)ctx;
-    if (db == NULL || data == NULL) {
-        return -1;
+                               size_t dimension, const char *const *keys,
+                               const char *const *values, size_t count) {
+    DbReplayCtx *rc = (DbReplayCtx *)ctx;
+    GV_Database *db = rc->db;
+    if (data == NULL || dimension != db->dimension) return -1;
+    if (db_update_vector(db, vector_index, data, dimension) != 0) {
+        GV_LOG_WARN("WAL replay: update of slot %zu skipped (absent or deleted)", vector_index);
+        return 0;
     }
-    if (dimension != db->dimension) {
-        return -1;
-    }
-    /* IVF-PQ requires training before inserts can be replayed */
-    if (db->index_type == GV_INDEX_TYPE_IVFPQ) {
-        if (gv_ivfpq_is_trained(db->hnsw_index) == 0) {
-            return -1;
-        }
-    }
-    if (db->index_type == GV_INDEX_TYPE_IVFFLAT) {
-        if (ivfflat_is_trained(db->hnsw_index) == 0) {
-            return -1;
-        }
-    }
-    if (db->index_type == GV_INDEX_TYPE_IVFSQ8) {
-        if (ivfsq8_is_trained(db->hnsw_index) == 0) {
-            return -1;
-        }
-    }
-    if (db->index_type == GV_INDEX_TYPE_IVFTURBOQUANT) {
-        if (ivfturboquant_is_trained(db->hnsw_index) == 0) {
-            return -1;
-        }
-    }
-    if (db->index_type == GV_INDEX_TYPE_IVFDISK) {
-        if (ivfdisk_is_trained((GV_IVFDiskIndex *)db->hnsw_index) == 0) {
-            return -1;
-        }
-    }
-    if (db->index_type == GV_INDEX_TYPE_PQ) {
-        if (pq_is_trained(db->hnsw_index) == 0) {
-            return -1;
-        }
-    }
-    if (db_add_vector_with_rich_metadata(db, data, db->dimension, metadata_keys, metadata_values, metadata_count) != 0) {
-        return -1;
+    if (count > 0 && db_update_vector_metadata(db, vector_index, keys, values, count) != 0) {
+        GV_LOG_WARN("WAL replay: metadata update of slot %zu skipped", vector_index);
     }
     return 0;
 }
 
 static int db_wal_apply_ivfdisk_append(void *ctx, uint64_t head_id, uint64_t vector_id,
-                                       const float *data, size_t dimension)
-{
-    GV_Database *db = (GV_Database *)ctx;
-    if (!db || db->index_type != GV_INDEX_TYPE_IVFDISK || !db->hnsw_index || !data) {
+                                       const float *data, size_t dimension) {
+    DbReplayCtx *rc = (DbReplayCtx *)ctx;
+    GV_Database *db = rc->db;
+    if (rc->idempotent) return 0;
+    if (db->index_type != GV_INDEX_TYPE_IVFDISK || db->hnsw_index == NULL || data == NULL ||
+        dimension != db->dimension || !db_replay_index_ready(db)) {
         return -1;
     }
-    if (dimension != db->dimension) return -1;
-    if (ivfdisk_is_trained((GV_IVFDiskIndex *)db->hnsw_index) == 0) return -1;
-    return ivfdisk_insert_to_head((GV_IVFDiskIndex *)db->hnsw_index, head_id, data,
-                                  dimension, (size_t)vector_id);
+    pthread_rwlock_wrlock(&db->rwlock);
+    size_t cur = db_slot_count(db);
+    int status = 0;
+    if (vector_id < (uint64_t)cur) {
+        if (!soa_storage_is_deleted(db->soa_storage, (size_t)vector_id)) {
+            status = ivfdisk_insert_to_head((GV_IVFDiskIndex *)db->hnsw_index, head_id, data,
+                                            dimension, (size_t)vector_id);
+        }
+        pthread_rwlock_unlock(&db->rwlock);
+        return status;
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+
+    if (rc->pending_n == rc->pending_cap) {
+        size_t cap = rc->pending_cap ? rc->pending_cap * 2 : 8;
+        DbPendingAppend *grown = (DbPendingAppend *)gv_realloc(rc->pending, cap * sizeof(*grown));
+        if (grown == NULL) return -1;
+        rc->pending = grown;
+        rc->pending_cap = cap;
+    }
+    float *copy = (float *)gv_alloc(dimension * sizeof(float));
+    if (copy == NULL) return -1;
+    memcpy(copy, data, dimension * sizeof(float));
+    rc->pending[rc->pending_n++] = (DbPendingAppend){ head_id, vector_id, copy };
+    return 0;
 }
+
+static const GV_WALReplayOps db_replay_ops = {
+    db_wal_apply_insert, db_wal_apply_delete, db_wal_apply_update, db_wal_apply_ivfdisk_append
+};
 
 GV_IndexType index_suggest(size_t dimension, size_t expected_count) {
     return index_suggest_with_budget(dimension, expected_count, 0, 0);
@@ -170,27 +301,33 @@ int db_replay_wal(GV_Database *db) {
     if (access(db->wal_path, F_OK) != 0) {
         return 0;
     }
-    if (db->wal == NULL) {
-        db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
-        if (db->wal == NULL) {
-            GV_LOG_ERROR("db_replay_wal: wal_open failed for '%s' (errno=%d)",
-                         db->wal_path, errno);
-            return -1;
-        }
+    if (db->wal != NULL) {
+        wal_close(db->wal);
+        db->wal = NULL;
     }
 
+    DbReplayCtx rc = { db, 0, NULL, 0, 0 };
     db->wal_replaying = 1;
-    int rc = wal_replay_rich(db->wal_path, db->dimension, db_wal_apply_rich,
-                             db_wal_apply_delete, db_wal_apply_update,
-                             db_wal_apply_ivfdisk_append,
-                             db, (uint32_t)db->index_type);
+    int status = wal_replay_ops(db->wal_path, db->dimension, &db_replay_ops, &rc,
+                                (uint32_t)db->index_type);
     db->wal_replaying = 0;
-    if (rc != 0) {
-        GV_LOG_ERROR("db_replay_wal: WAL replay of '%s' failed (rc=%d) - recovery incomplete",
-                     db->wal_path, rc);
+    if (rc.pending_n > 0) {
+        GV_LOG_WARN("db_replay_wal: %zu IVFDISK head append(s) without a matching insert dropped",
+                    rc.pending_n);
+    }
+    db_replay_drop_pending(&rc);
+    if (status != 0) {
+        GV_LOG_ERROR("db_replay_wal: WAL replay of '%s' failed - recovery incomplete",
+                     db->wal_path);
         return -1;
     }
     db_refresh_count(db);
+
+    db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
+    if (db->wal == NULL) {
+        GV_LOG_ERROR("db_replay_wal: wal_open failed for '%s' (errno=%d)", db->wal_path, errno);
+        return -1;
+    }
     return 0;
 }
 
@@ -252,273 +389,233 @@ const char *db_wal_path(const GV_Database *db) {
 int db_apply_wal_record(GV_Database *db, const uint8_t *record, size_t len) {
     if (!db || !record || len == 0) return -1;
 
-    int has_crc = 1;
-    (void)has_crc;
-
-    db->wal_replaying = 1;
-    int rc = wal_apply_record_buffer(record, len, has_crc, db->dimension,
-                                     db_wal_apply_rich, db_wal_apply_delete,
-                                     db_wal_apply_update, db_wal_apply_ivfdisk_append,
-                                     db);
-    db->wal_replaying = 0;
-    if (rc != 0) return rc;
-
-    if (db->wal != NULL) {
-        pthread_mutex_lock(&db->wal_mutex);
-        rc = wal_append_raw(db->wal, record, len);
-        if (rc == 0) db->total_wal_records += 1;
-        pthread_mutex_unlock(&db->wal_mutex);
-    }
-    return rc;
+    DbReplayCtx rc = { db, 1, NULL, 0, 0 };
+    db_wal_batch_begin();
+    int status = wal_apply_record_ops(record, len, 1, db->dimension, &db_replay_ops, &rc);
+    if (db_wal_batch_end() != 0 && status == 0) status = -1;
+    db_replay_drop_pending(&rc);
+    return status;
 }
-
-/* Thread-local MVCC create_version stamp applied by db_add_vector to the slot it
- * inserts. A committing transaction sets this (for its own thread only) so its
- * staged inserts are tagged atomically under the insert's write lock; concurrent
- * non-transactional inserts on other threads see 0 and are left unstamped. */
 
 struct db_compact_id_remap_ctx {
     GV_PointIDMap *dst;
     const size_t  *index_map;
     size_t         old_count;
+    int            failed;
 };
 
 static int db_compact_remap_id_cb(const char *id, size_t old_index, void *vctx) {
     struct db_compact_id_remap_ctx *ctx = (struct db_compact_id_remap_ctx *)vctx;
     if (old_index < ctx->old_count) {
         size_t new_index = ctx->index_map[old_index];
-        if (new_index != (size_t)-1) {
-            point_id_set(ctx->dst, id, new_index);
+        if (new_index != (size_t)-1 && point_id_set(ctx->dst, id, new_index) != 0) {
+            ctx->failed = 1;
+            return 1;
         }
     }
-    return 0; /* continue iteration */
+    return 0;
+}
+
+/** @brief Worker count for the post-compaction HNSW rebuild. */
+static size_t db_compact_threads(void) {
+#if defined(_SC_NPROCESSORS_ONLN)
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (size_t)n : 1;
+#else
+    return 4;
+#endif
+}
+
+/** @brief Build a fresh index of the database's type over the compacted @p soa (old index untouched). */
+static int db_compact_build_index(GV_Database *db, GV_SoAStorage *soa, void **out_index,
+                                  GV_KDNode **out_root) {
+    *out_index = NULL;
+    *out_root = NULL;
+    switch (db->index_type) {
+        case GV_INDEX_TYPE_KDTREE:
+            for (size_t i = 0; i < soa->count; ++i) {
+                if (kdtree_insert(out_root, soa, i, 0) != 0) {
+                    kdtree_destroy_recursive(*out_root);
+                    *out_root = NULL;
+                    return -1;
+                }
+            }
+            return 0;
+        case GV_INDEX_TYPE_HNSW: {
+            GV_HNSWConfig cfg;
+            if (db->hnsw_index == NULL || gv_hnsw_get_config(db->hnsw_index, &cfg) != 0) return -1;
+            void *idx = gv_hnsw_create(db->dimension, &cfg, soa);
+            if (idx == NULL) return -1;
+            if (gv_hnsw_build_parallel(idx, db_compact_threads()) != 0) {
+                gv_hnsw_destroy(idx);
+                return -1;
+            }
+            *out_index = idx;
+            return 0;
+        }
+        case GV_INDEX_TYPE_FLAT: {
+            GV_FlatConfig cfg;
+            if (flat_get_config(db->hnsw_index, &cfg) != 0) return -1;
+            *out_index = flat_create(db->dimension, &cfg, soa);
+            return *out_index != NULL ? 0 : -1;
+        }
+        case GV_INDEX_TYPE_LSH: {
+            GV_LSHConfig cfg;
+            if (lsh_get_config(db->hnsw_index, &cfg) != 0) return -1;
+            void *idx = lsh_create(db->dimension, &cfg, soa);
+            if (idx == NULL) return -1;
+            if (lsh_index_storage_rows(idx) != 0) {
+                lsh_destroy(idx);
+                return -1;
+            }
+            *out_index = idx;
+            return 0;
+        }
+        case GV_INDEX_TYPE_RABITQ: {
+            GV_RaBitQConfig cfg;
+            if (rabitq_get_config(db->hnsw_index, &cfg) != 0) return -1;
+            void *idx = rabitq_create(db->dimension, &cfg, soa);
+            if (idx == NULL) return -1;
+            if (rabitq_index_storage_rows(idx) != 0) {
+                rabitq_destroy(idx);
+                return -1;
+            }
+            *out_index = idx;
+            return 0;
+        }
+        default:
+            return -1;
+    }
+}
+
+/** @brief Destroy an index of the database's type (pointer-based types only). */
+static void db_compact_destroy_typed(GV_IndexType type, void *index) {
+    if (index == NULL) return;
+    switch (type) {
+        case GV_INDEX_TYPE_HNSW:   gv_hnsw_destroy(index); break;
+        case GV_INDEX_TYPE_FLAT:   flat_destroy(index); break;
+        case GV_INDEX_TYPE_LSH:    lsh_destroy(index); break;
+        case GV_INDEX_TYPE_RABITQ: rabitq_destroy(index); break;
+        default: break;
+    }
+}
+
+int db_compact_supported(const GV_Database *db) {
+    if (db == NULL || db_row_store(db) == NULL) return 0;
+    switch (db->index_type) {
+        case GV_INDEX_TYPE_KDTREE:
+        case GV_INDEX_TYPE_HNSW:
+            return db->soa_storage != NULL;
+        case GV_INDEX_TYPE_FLAT:
+        case GV_INDEX_TYPE_LSH:
+        case GV_INDEX_TYPE_RABITQ:
+            return db->hnsw_index != NULL;
+        default:
+            return 0;
+    }
+}
+
+/** @brief Destroy the database's current (pre-compaction) index. */
+static void db_compact_destroy_index(GV_Database *db) {
+    if (db->index_type == GV_INDEX_TYPE_KDTREE) {
+        kdtree_destroy_recursive(db->root);
+        db->root = NULL;
+        return;
+    }
+    db_compact_destroy_typed(db->index_type, db->hnsw_index);
+    db->hnsw_index = NULL;
 }
 
 int db_compact_soa_storage_locked(GV_Database *db) {
-    if (db == NULL || db->soa_storage == NULL) {
+    if (db == NULL || db_row_store(db) == NULL) {
+        return -1;
+    }
+    GV_SoAStorage *old = db_row_store(db);
+    if (old->deleted_count == 0) {
+        return 0;
+    }
+    if (!db_compact_supported(db)) {
         return -1;
     }
 
-    GV_SoAStorage *storage = db->soa_storage;
-    size_t dimension = storage->dimension;
-    
-    size_t deleted_count = 0;
-    for (size_t i = 0; i < storage->count; ++i) {
-        if (storage->deleted[i] != 0) {
-            deleted_count++;
-        }
-    }
+    size_t old_count = old->count;
+    size_t *index_map = (size_t *)gv_alloc((old_count ? old_count : 1) * sizeof(size_t));
+    if (index_map == NULL) return -1;
 
-    if (deleted_count == 0) {
-        return 0; /* Nothing to compact */
-    }
+    GV_SoAStorage *fresh = soa_storage_compact_copy(old, db, index_map);
+    void *new_index = NULL;
+    GV_KDNode *new_root = NULL;
+    GV_MetadataIndex *new_meta = NULL;
+    GV_PointIDMap *new_ids = NULL;
+    int ok = fresh != NULL && db_compact_build_index(db, fresh, &new_index, &new_root) == 0;
 
-    size_t new_count = storage->count - deleted_count;
-    if (dimension == 0 || new_count > SIZE_MAX / dimension / sizeof(float)) return -1;
-
-    GV_Metadata **new_metadata = NULL;
-    int *new_deleted = NULL;
-    /* Over-allocate so the compacted vector buffer keeps the 64-byte alignment
-     * the SoA storage promises; new_data_base is the raw block that is tracked,
-     * freed, and stored back into storage->data_alloc. */
-    void *new_data_base = gv_db_alloc(db, new_count * dimension * sizeof(float) + GV_SOA_VEC_ALIGN);
-    float *new_data = new_data_base ? soa_align_data(new_data_base) : NULL;
-    new_metadata = (GV_Metadata **)gv_db_calloc(db, new_count, sizeof(GV_Metadata *));
-    new_deleted = (int *)gv_db_calloc(db, new_count, sizeof(int));
-
-    if (new_data == NULL || new_metadata == NULL || new_deleted == NULL) {
-        if (new_data_base != NULL) gv_db_free(db, new_data_base);
-        if (new_metadata != NULL) gv_db_free(db, new_metadata);
-        if (new_deleted != NULL) gv_db_free(db, new_deleted);
-        return -1;
-    }
-
-    int map_on_heap = 0;
-    size_t *index_map = (size_t *)gv_tls_alloc_or_heap(
-        storage->count * sizeof(size_t), sizeof(size_t), &map_on_heap);
-    if (index_map == NULL) {
-        gv_db_free(db, new_data_base);
-        gv_db_free(db, new_metadata);
-        gv_db_free(db, new_deleted);
-        return -1;
-    }
-
-    size_t new_idx = 0;
-    for (size_t old_idx = 0; old_idx < storage->count; ++old_idx) {
-        if (storage->deleted[old_idx] == 0) {
-            memcpy(new_data + (new_idx * dimension),
-                   storage->data + (old_idx * dimension),
-                   dimension * sizeof(float));
-            new_metadata[new_idx] = storage->metadata[old_idx];
-            storage->metadata[old_idx] = NULL; /* Transfer ownership */
-            new_deleted[new_idx] = 0;
-            index_map[old_idx] = new_idx;
-            new_idx++;
-        } else {
-            if (storage->metadata[old_idx] != NULL) {
-                GV_Vector temp_vec = {
-                    .dimension = dimension,
-                    .data = NULL,
-                    .metadata = storage->metadata[old_idx]
-                };
-                vector_clear_metadata(&temp_vec);
-            }
-            index_map[old_idx] = (size_t)-1; /* Mark as deleted */
-        }
-    }
-
-    gv_db_free(db, storage->data_alloc);
-    gv_db_free(db, storage->metadata);
-    gv_db_free(db, storage->deleted);
-
-    storage->data_alloc = new_data_base;
-    storage->data = new_data;
-    storage->metadata = new_metadata;
-    storage->deleted = new_deleted;
-    storage->count = new_count;
-    storage->capacity = new_count; /* Shrink to fit */
-
-    if (db->index_type == GV_INDEX_TYPE_KDTREE) {
-        GV_KDNode *old_root = db->root;
-        db->root = NULL;
-        for (size_t i = 0; i < new_count; ++i) {
-            kdtree_insert(&(db->root), storage, i, 0);
-        }
-        kdtree_destroy_recursive(old_root);
-    } else if (db->index_type == GV_INDEX_TYPE_HNSW) {
-        if (db->hnsw_index != NULL) {
-            /* Forward declaration for accessing HNSW index internals */
-            typedef struct {
-                size_t dimension;
-                size_t M;
-                size_t efConstruction;
-                size_t efSearch;
-                size_t maxLevel;
-                int use_binary_quant;
-                size_t quant_rerank;
-                int use_acorn;
-                size_t acorn_hops;
-                void *entryPoint;
-                size_t count;
-                void **nodes;
-                size_t nodes_capacity;
-                GV_SoAStorage *soa_storage;
-                int soa_storage_owned;
-            } GV_HNSWIndex_Internal;
-            
-            GV_HNSWIndex_Internal *old_index = (GV_HNSWIndex_Internal *)db->hnsw_index;
-            GV_HNSWConfig config = {
-                .M = old_index->M,
-                .efConstruction = old_index->efConstruction,
-                .efSearch = old_index->efSearch,
-                .maxLevel = old_index->maxLevel,
-                .use_binary_quant = old_index->use_binary_quant,
-                .quant_rerank = old_index->quant_rerank,
-                .use_acorn = old_index->use_acorn,
-                .acorn_hops = old_index->acorn_hops
-            };
-            
-            gv_hnsw_destroy(db->hnsw_index);
-            db->hnsw_index = NULL;
-            
-            db->hnsw_index = gv_hnsw_create(dimension, &config, storage);
-            if (db->hnsw_index == NULL) {
-                /* Failed to create new index. Free the compaction map before
-                 * bailing so we do not leak it; the storage is already
-                 * compacted but the index is now NULL (degraded). */
-                gv_tls_free_or_heap(index_map, map_on_heap);
-                return -1;
-            }
-
-            for (size_t i = 0; i < new_count; ++i) {
-                GV_Vector temp_vec = {
-                    .dimension = dimension,
-                    .data = storage->data + (i * dimension),
-                    .metadata = storage->metadata[i]
-                };
-
-                if (gv_hnsw_insert(db->hnsw_index, &temp_vec) != 0) {
-                    /* On failure, clean up. Free the compaction map to avoid a
-                     * leak (it is heap-allocated when it overflowed the TLS
-                     * arena). */
-                    gv_hnsw_destroy(db->hnsw_index);
-                    db->hnsw_index = NULL;
-                    gv_tls_free_or_heap(index_map, map_on_heap);
-                    return -1;
-                }
-
-                temp_vec.metadata = NULL;
-            }
-        }
-    }
-
-    if (db->metadata_index != NULL) {
-        GV_MetadataIndex *old_index = db->metadata_index;
-        db->metadata_index = metadata_index_create();
-        if (db->metadata_index != NULL) {
-            for (size_t i = 0; i < new_count; ++i) {
-                GV_Metadata *meta = storage->metadata[i];
-                if (meta != NULL) {
-                    GV_Metadata *current = meta;
-                    while (current != NULL) {
-                        metadata_index_add(db->metadata_index, current->key, current->value, i);
-                        current = current->next;
-                    }
+    if (ok && db->metadata_index != NULL) {
+        new_meta = metadata_index_create();
+        ok = new_meta != NULL;
+        for (size_t i = 0; ok && i < fresh->count; ++i) {
+            for (GV_Metadata *m = soa_storage_get_metadata(fresh, i); m != NULL; m = m->next) {
+                if (metadata_index_add(new_meta, m->key, m->value, i) != 0) {
+                    ok = 0;
+                    break;
                 }
             }
-            metadata_index_destroy(old_index);
         }
     }
-
-    /* Remap the external chunk_id -> internal-index map (id_map) to the new
-     * indices, dropping entries whose vector was compacted away.  Without this,
-     * every chunk_id would resolve to the wrong vector after compaction. */
-    if (db->id_map != NULL && point_id_count(db->id_map) > 0) {
-        GV_PointIDMap *remapped = point_id_create(point_id_count(db->id_map));
-        if (remapped != NULL) {
-            struct db_compact_id_remap_ctx ctx = {
-                remapped, index_map, new_count + deleted_count
-            };
-            point_id_iterate(db->id_map, db_compact_remap_id_cb, &ctx);
-            point_id_destroy(db->id_map);
-            db->id_map = remapped;
-        }
-        /* On OOM keep the old (now-stale) map rather than dropping all ids. */
+    if (ok && db->id_map != NULL && point_id_count(db->id_map) > 0) {
+        new_ids = point_id_create(point_id_count(db->id_map));
+        struct db_compact_id_remap_ctx ctx = { new_ids, index_map, old_count, 0 };
+        if (new_ids != NULL) point_id_iterate(db->id_map, db_compact_remap_id_cb, &ctx);
+        ok = new_ids != NULL && !ctx.failed;
     }
 
-    gv_tls_free_or_heap(index_map, map_on_heap);
+    if (!ok) {
+        if (new_ids != NULL) point_id_destroy(new_ids);
+        if (new_meta != NULL) metadata_index_destroy(new_meta);
+        if (new_root != NULL) kdtree_destroy_recursive(new_root);
+        db_compact_destroy_typed(db->index_type, new_index);
+        if (fresh != NULL) soa_storage_destroy(fresh);
+        gv_free(index_map);
+        return -1;
+    }
+
+    GV_SoAStorage *old_db_soa = db->soa_storage;
+    db_compact_destroy_index(db);
+    db->root = new_root;
+    if (db->index_type != GV_INDEX_TYPE_KDTREE) db->hnsw_index = new_index;
+    db->soa_storage = fresh;
+    if (old_db_soa != NULL) soa_storage_destroy(old_db_soa);
+    if (new_meta != NULL) {
+        metadata_index_destroy(db->metadata_index);
+        db->metadata_index = new_meta;
+    }
+    if (new_ids != NULL) {
+        point_id_destroy(db->id_map);
+        db->id_map = new_ids;
+    }
+    gv_free(index_map);
+    db->generation += 1;
+    db_refresh_count(db);
+
+    if (db->filepath != NULL && db_save_locked(db, db->filepath) != 0) {
+        GV_LOG_ERROR("db_compact: checkpoint after compaction failed - restart may misapply the WAL");
+        return -1;
+    }
+    if (db->filepath == NULL && db->wal != NULL) {
+        pthread_mutex_lock(&db->wal_mutex);
+        (void)wal_truncate(db->wal);
+        pthread_mutex_unlock(&db->wal_mutex);
+    }
     return 0;
 }
 
 static int db_compact_wal(GV_Database *db) {
     if (db == NULL || db->wal == NULL || db->filepath == NULL) {
-        return 0; /* No WAL to compact */
-    }
-
-    FILE *wal_file = fopen(db->wal_path, "rb");
-    if (wal_file == NULL) {
-        return 0; /* WAL doesn't exist or can't be opened */
-    }
-
-    if (fseek(wal_file, 0, SEEK_END) != 0) {
-        fclose(wal_file);
         return 0;
     }
-
-    long wal_size = ftell(wal_file);
-    fclose(wal_file);
-
-    if (wal_size < 0 || (size_t)wal_size < db->wal_compaction_threshold) {
-        return 0; /* WAL is below threshold */
+    if (wal_size(db->wal) < (uint64_t)db->wal_compaction_threshold) {
+        return 0;
     }
-
-    /* db_compact (our only caller) already holds the write lock, so use the
-     * locked variant to avoid re-acquiring the non-recursive rwlock.
-     * db_save_locked performs its own temp-file + atomic rename and truncates
-     * the WAL on success. */
-    db_save_locked(db, db->filepath);
-
-    return 0;
+    return db_save_locked(db, db->filepath);
 }
 
 int db_value_store_enable(GV_Database *db, const char *path) {
@@ -557,19 +654,13 @@ int db_compact(GV_Database *db) {
 
     pthread_rwlock_wrlock(&db->rwlock);
 
-    if (db->soa_storage != NULL) {
-        size_t deleted_count = 0;
-        for (size_t i = 0; i < db->soa_storage->count; ++i) {
-            if (db->soa_storage->deleted[i] != 0) {
-                deleted_count++;
-            }
-        }
-        
-        double deleted_ratio = (db->soa_storage->count > 0) ?
-            (double)deleted_count / (double)db->soa_storage->count : 0.0;
+    GV_SoAStorage *rows = db_row_store(db);
+    if (rows != NULL && db_compact_supported(db)) {
+        double deleted_ratio = (rows->count > 0) ?
+            (double)rows->deleted_count / (double)rows->count : 0.0;
 
         if (deleted_ratio >= db->deleted_ratio_threshold) {
-            db_compact_soa_storage_locked(db);
+            (void)db_compact_soa_storage_locked(db);
         }
     }
 

@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "storage/value_store.h"
+#include "core/memory.h"
 #include "../test_tmp.h"
 
 static int failures = 0;
@@ -20,7 +21,7 @@ static int get_eq(GV_ValueStore *vs, uint64_t key, const char *expect) {
     void *buf = NULL; size_t len = 0;
     if (value_store_get(vs, key, &buf, &len) != 0) return 0;
     int ok = (len == strlen(expect)) && (len == 0 || memcmp(buf, expect, len) == 0);
-    free(buf);
+    gv_free(buf);
     return ok;
 }
 
@@ -46,7 +47,7 @@ int main(void) {
     /* delete */
     ASSERT(value_store_delete(vs, 3) == 0, "delete key 3");
     ASSERT(value_store_count(vs) == 2, "count == 2 after delete");
-    { void *b=NULL; size_t l=0; ASSERT(value_store_get(vs, 3, &b, &l) == -1, "get deleted key fails"); free(b); }
+    { void *b=NULL; size_t l=0; ASSERT(value_store_get(vs, 3, &b, &l) == -1, "get deleted key fails"); gv_free(b); }
     ASSERT(value_store_delete(vs, 999) == -1, "delete absent key fails");
 
     /* many keys to force map growth */
@@ -66,7 +67,7 @@ int main(void) {
     ASSERT(get_eq(vs, 1, "one"), "key 1 survives reopen");
     ASSERT(get_eq(vs, 2, "TWO-updated"), "updated key 2 survives reopen (last write wins)");
     ASSERT(get_eq(vs, 150, "val-150"), "bulk key survives reopen");
-    { void *b=NULL; size_t l=0; ASSERT(value_store_get(vs, 3, &b, &l) == -1, "deleted key stays deleted after reopen"); free(b); }
+    { void *b=NULL; size_t l=0; ASSERT(value_store_get(vs, 3, &b, &l) == -1, "deleted key stays deleted after reopen"); gv_free(b); }
 
     /* ---- GC reclaims dead records (updates + deletes) ---- */
     uint64_t size_before = value_store_disk_size(vs);
@@ -78,7 +79,7 @@ int main(void) {
     ASSERT(get_eq(vs, 1, "one"), "key 1 correct after GC");
     ASSERT(get_eq(vs, 2, "TWO-updated"), "key 2 correct after GC");
     ASSERT(get_eq(vs, 150, "val-150"), "bulk key correct after GC");
-    { void *b=NULL; size_t l=0; ASSERT(value_store_get(vs, 3, &b, &l) == -1, "deleted key still gone after GC"); free(b); }
+    { void *b=NULL; size_t l=0; ASSERT(value_store_get(vs, 3, &b, &l) == -1, "deleted key still gone after GC"); gv_free(b); }
     value_store_close(vs);
 
     /* ---- reopen after GC ---- */

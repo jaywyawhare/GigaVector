@@ -6,6 +6,7 @@
 
 #include "storage/vacuum.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 #include "core/memory.h"
 
 #include <stdlib.h>
@@ -42,25 +43,10 @@ static uint64_t vacuum_get_epoch_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-/**
- * @brief Count deleted vectors in the SoA storage.
- *
- * Caller must hold at least a read lock on db->rwlock.
- */
+/** @brief Number of deleted SoA slots (caller holds at least the read lock). */
 static size_t vacuum_count_deleted(const GV_Database *db) {
-    if (db == NULL || db->soa_storage == NULL) {
-        return 0;
-    }
-
-    GV_SoAStorage *storage = db->soa_storage;
-    size_t deleted = 0;
-
-    for (size_t i = 0; i < storage->count; ++i) {
-        if (storage->deleted[i] != 0) {
-            deleted++;
-        }
-    }
-    return deleted;
+    GV_SoAStorage *rows = db_row_store(db);
+    return rows != NULL ? rows->deleted_count : 0;
 }
 
 /**
@@ -72,12 +58,11 @@ static size_t vacuum_count_deleted(const GV_Database *db) {
  * Caller must hold at least a read lock on db->rwlock.
  */
 static double vacuum_compute_fragmentation(const GV_Database *db) {
-    if (db == NULL || db->soa_storage == NULL || db->soa_storage->count == 0) {
+    GV_SoAStorage *rows = db_row_store(db);
+    if (rows == NULL || rows->count == 0) {
         return 0.0;
     }
-
-    size_t deleted = vacuum_count_deleted(db);
-    return (double)deleted / (double)db->soa_storage->count;
+    return (double)rows->deleted_count / (double)rows->count;
 }
 
 /**
@@ -98,12 +83,27 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
     pthread_rwlock_rdlock(&db->rwlock);
     double frag_before = vacuum_compute_fragmentation(db);
     size_t deleted_count = vacuum_count_deleted(db);
+    int supported = db_compact_supported(db);
     pthread_rwlock_unlock(&db->rwlock);
 
     /* Check thresholds */
     if (deleted_count < mgr->config.min_deleted_count &&
         frag_before < mgr->config.min_fragmentation_ratio) {
         /* Nothing to do -- still counts as success */
+        return 0;
+    }
+
+    if (!supported) {
+        uint64_t now = vacuum_get_epoch_ms();
+        pthread_mutex_lock(&mgr->mutex);
+        mgr->stats.state = GV_VACUUM_COMPLETED;
+        mgr->stats.started_at = now;
+        mgr->stats.completed_at = now;
+        mgr->stats.duration_ms = 0;
+        mgr->stats.fragmentation_before = frag_before;
+        mgr->stats.fragmentation_after = frag_before;
+        mgr->stats.total_runs++;
+        pthread_mutex_unlock(&mgr->mutex);
         return 0;
     }
 
@@ -119,8 +119,8 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
     /* acquire write lock and compact */
     pthread_rwlock_wrlock(&db->rwlock);
 
-    GV_SoAStorage *storage = db->soa_storage;
-    if (storage == NULL || storage->count == 0) {
+    GV_SoAStorage *storage = db_row_store(db);
+    if (storage == NULL || storage->count == 0 || !db_compact_supported(db)) {
         pthread_rwlock_unlock(&db->rwlock);
         pthread_mutex_lock(&mgr->mutex);
         mgr->stats.state = GV_VACUUM_COMPLETED;
@@ -131,14 +131,8 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
         return 0;
     }
 
-    /* Re-count under write lock (authoritative) */
     size_t dim = storage->dimension;
-    deleted_count = 0;
-    for (size_t i = 0; i < storage->count; ++i) {
-        if (storage->deleted[i] != 0) {
-            deleted_count++;
-        }
-    }
+    deleted_count = storage->deleted_count;
 
     if (deleted_count == 0) {
         pthread_rwlock_unlock(&db->rwlock);
@@ -172,9 +166,6 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
         pthread_mutex_unlock(&mgr->mutex);
         return -1;
     }
-
-    /* Keep the database's public vector count in sync with the compacted SoA. */
-    db->count = new_count;
 
     double frag_after = vacuum_compute_fragmentation(db);
 
@@ -224,10 +215,11 @@ static void *vacuum_thread_func(void *arg) {
             pthread_rwlock_rdlock(&mgr->db->rwlock);
             double frag = vacuum_compute_fragmentation(mgr->db);
             size_t deleted = vacuum_count_deleted(mgr->db);
+            int supported = db_compact_supported(mgr->db);
             pthread_rwlock_unlock(&mgr->db->rwlock);
 
-            if (deleted >= mgr->config.min_deleted_count ||
-                frag >= mgr->config.min_fragmentation_ratio) {
+            if (supported && (deleted >= mgr->config.min_deleted_count ||
+                              frag >= mgr->config.min_fragmentation_ratio)) {
                 vacuum_run_internal(mgr);
             }
 

@@ -8,6 +8,7 @@
 #endif
 
 #include "storage/backup.h"
+#include "core/io_batch.h"
 #include "core/memory.h"
 #include "storage/database.h"
 #include "storage/object_store.h"
@@ -21,6 +22,7 @@
 #include "core/compat.h"
 #include <sys/stat.h>
 #include <stdint.h>
+#include <limits.h>
 #ifndef _WIN32
 #include <unistd.h>   /* fsync, close, unlink */
 #include <fcntl.h>    /* open, O_RDONLY, O_DIRECTORY */
@@ -102,39 +104,6 @@ static double get_time_seconds(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec / 1e9;
-}
-
-/* fsync the directory containing `path` so a rename() into it is durable across
- * a crash (mirrors db_save_locked in database.c).  POSIX only; a no-op on
- * _WIN32 where rename durability is handled by the platform.  Returns 0 on
- * success (or on non-POSIX), -1 on failure. */
-static int backup_fsync_parent_dir(const char *path) {
-#ifndef _WIN32
-    char dir_path[1024];
-    size_t len = strlen(path);
-    const char *slash = NULL;
-    for (size_t i = len; i > 0; --i) {
-        if (path[i - 1] == '/') { slash = &path[i - 1]; break; }
-    }
-    if (slash == NULL) {
-        dir_path[0] = '.'; dir_path[1] = '\0';
-    } else if (slash == path) {
-        dir_path[0] = '/'; dir_path[1] = '\0';
-    } else {
-        size_t dlen = (size_t)(slash - path);
-        if (dlen >= sizeof(dir_path)) dlen = sizeof(dir_path) - 1;
-        memcpy(dir_path, path, dlen);
-        dir_path[dlen] = '\0';
-    }
-    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY);
-    if (dfd < 0) return -1;
-    int rc = fsync(dfd);
-    close(dfd);
-    return rc == 0 ? 0 : -1;
-#else
-    (void)path;
-    return 0;
-#endif
 }
 
 /* Derive the backup encryption key from a passphrase and an explicit salt.
@@ -300,6 +269,19 @@ static int backup_decrypt_wrap(const char *enc_path, const char *out_path, const
     return rc;
 }
 
+/** Writes the v3 deleted-slot section: a u64 count followed by each deleted slot index. */
+static int backup_write_tombstones(FILE *fp, const GV_Database *db, size_t count) {
+    uint64_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (database_is_deleted(db, i) == 1) n++;
+    }
+    if (write_u64(fp, n) != 0) return -1;
+    for (size_t i = 0; i < count && n > 0; i++) {
+        if (database_is_deleted(db, i) == 1 && write_u64(fp, (uint64_t)i) != 0) return -1;
+    }
+    return 0;
+}
+
 GV_BackupResult *backup_create(GV_Database *db, const char *backup_path,
                                    const GV_BackupOptions *options,
                                    GV_BackupProgressCallback progress,
@@ -418,6 +400,12 @@ GV_BackupResult *backup_create(GV_Database *db, const char *backup_path,
      * stays byte-for-byte identical to v1. Always write the meta_present marker
      * (0 = empty section); when on, emit exactly `count` records in vector-index
      * order via write_metadata() (same wire format as the main snapshot). */
+    if (backup_write_tombstones(fp, db, count) != 0) {
+        fclose(fp);
+        remove(tmp_path);
+        return create_result(0, "Failed to write deleted-vector list (disk full?)");
+    }
+
     uint32_t meta_present = (opts->include_metadata && db->soa_storage) ? 1u : 0u;
     if (write_u32(fp, meta_present) != 0) {
         fclose(fp);
@@ -486,7 +474,7 @@ GV_BackupResult *backup_create(GV_Database *db, const char *backup_path,
             remove(enc_tmp);
             return create_result(0, "Failed to publish encrypted backup");
         }
-        if (backup_fsync_parent_dir(backup_path) != 0) {
+        if (gv_fsync_parent_dir(backup_path) != 0) {
             return create_result(0, "Failed to fsync backup directory");
         }
         GV_BackupResult *result = create_result(1, NULL);
@@ -523,7 +511,7 @@ GV_BackupResult *backup_create(GV_Database *db, const char *backup_path,
         remove(tmp_path);
         return create_result(0, "Failed to publish backup file");
     }
-    if (backup_fsync_parent_dir(backup_path) != 0) {
+    if (gv_fsync_parent_dir(backup_path) != 0) {
         return create_result(0, "Failed to fsync backup directory");
     }
 
@@ -569,6 +557,28 @@ void backup_result_free(GV_BackupResult *result) {
     if (!result) return;
     gv_free(result->error_message);
     gv_free(result);
+}
+
+/** Reads the v3 deleted-slot section into a gv_alloc'd array; v1/v2 files have none. */
+static int backup_read_tombstones(FILE *fp, uint32_t version, uint64_t vector_count,
+                                  uint64_t **out, uint64_t *out_n) {
+    *out = NULL;
+    *out_n = 0;
+    if (version < 3) return 0;
+    uint64_t n = 0;
+    if (read_u64(fp, &n) != 0 || n > vector_count) return -1;
+    if (n == 0) return 0;
+    uint64_t *idx = gv_alloc((size_t)n * sizeof(*idx));
+    if (!idx) return -1;
+    for (uint64_t i = 0; i < n; i++) {
+        if (read_u64(fp, &idx[i]) != 0 || idx[i] >= vector_count) {
+            gv_free(idx);
+            return -1;
+        }
+    }
+    *out = idx;
+    *out_n = n;
+    return 0;
 }
 
 /* Read the v2 metadata section (positioned immediately after the raw vectors)
@@ -641,6 +651,18 @@ static int backup_apply_metadata_section(FILE *fp, GV_Database *db,
     }
 
     return 0;
+}
+
+/** Applies the trailing deleted-slot and metadata sections to a freshly restored database. */
+static int backup_apply_tail(FILE *fp, GV_Database *db, uint32_t version, uint64_t vector_count) {
+    uint64_t *dead = NULL, n_dead = 0;
+    if (backup_read_tombstones(fp, version, vector_count, &dead, &n_dead) != 0) return -1;
+    int rc = backup_apply_metadata_section(fp, db, version, vector_count);
+    for (uint64_t i = 0; i < n_dead; i++) {
+        if (db_delete_vector_by_index(db, (size_t)dead[i]) != 0) rc = -1;
+    }
+    gv_free(dead);
+    return rc;
 }
 
 GV_BackupResult *backup_restore(const char *backup_path, const char *db_path,
@@ -757,7 +779,7 @@ GV_BackupResult *backup_restore(const char *backup_path, const char *db_path,
      * means the metadata section is skipped entirely, so it is incomplete too. */
     int meta_rc = (vectors_read == header.vector_count) ? 0 : -1;
     if (vectors_read == header.vector_count) {
-        meta_rc = backup_apply_metadata_section(fp, db, header.version, header.vector_count);
+        meta_rc = backup_apply_tail(fp, db, header.version, header.vector_count);
     }
 
     fclose(fp);
@@ -867,7 +889,7 @@ GV_BackupResult *backup_restore_to_db(const char *backup_path,
      * before closing the file - fp is positioned right after the raw vectors. */
     int meta_rc = (vectors_read == header.vector_count) ? 0 : -1;
     if (vectors_read == header.vector_count) {
-        meta_rc = backup_apply_metadata_section(fp, *db, header.version, header.vector_count);
+        meta_rc = backup_apply_tail(fp, *db, header.version, header.vector_count);
     }
 
     fclose(fp);
@@ -1071,13 +1093,11 @@ int backup_get_info(const char *backup_path, char *info_buf, size_t buf_size) {
     }
 
     time_t created = (time_t)header.created_at;
-    struct tm *tm_info = localtime(&created);
+    struct tm tm_info;
     char time_buf[64];
-    if (tm_info) {
-        strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", tm_info);
+    if (gv_localtime(&created, &tm_info) == 0) {
+        strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &tm_info);
     } else {
-        /* localtime() can return NULL (e.g. out-of-range created_at); passing
-         * that to strftime is undefined behavior. */
         snprintf(time_buf, sizeof(time_buf), "unknown");
     }
 
@@ -1217,6 +1237,45 @@ GV_BackupResult *backup_create_incremental(GV_Database *db, const char *backup_p
     return result;
 }
 
+/** Copies exactly `n` bytes from `in` to `out` through `buffer` (BUFFER_SIZE bytes). */
+static int backup_copy_bytes(FILE *in, FILE *out, size_t n, char *buffer) {
+    while (n > 0) {
+        size_t want = n < BUFFER_SIZE ? n : BUFFER_SIZE;
+        size_t got = fread(buffer, 1, want, in);
+        if (got == 0 || fwrite(buffer, 1, got, out) != got) return -1;
+        n -= got;
+    }
+    return 0;
+}
+
+/** Appends the base backup's trailing sections, padding its metadata with `added` empty records. */
+static int backup_merge_tail(FILE *base_fp, FILE *out_fp, uint32_t version, uint64_t added,
+                             char *buffer) {
+    if (version < 2) return 0;
+    long tail_start = ftell(base_fp);
+    if (tail_start < 0) return -1;
+    if (version >= 3) {
+        uint64_t n_dead = 0;
+        if (read_u64(base_fp, &n_dead) != 0 || n_dead > (uint64_t)LONG_MAX / 8u ||
+            fseek(base_fp, (long)(n_dead * 8u), SEEK_CUR) != 0) {
+            return -1;
+        }
+    }
+    uint32_t meta_present = 0;
+    if (read_u32(base_fp, &meta_present) != 0 || fseek(base_fp, tail_start, SEEK_SET) != 0) {
+        return -1;
+    }
+    size_t got;
+    while ((got = fread(buffer, 1, BUFFER_SIZE, base_fp)) > 0) {
+        if (fwrite(buffer, 1, got, out_fp) != got) return -1;
+    }
+    if (ferror(base_fp)) return -1;
+    for (uint64_t i = 0; meta_present == 1 && i < added; i++) {
+        if (write_u32(out_fp, 0) != 0) return -1;
+    }
+    return 0;
+}
+
 GV_BackupResult *backup_merge(const char *base_backup_path,
                                   const char **incremental_paths, size_t incremental_count,
                                   const char *output_path) {
@@ -1249,18 +1308,24 @@ GV_BackupResult *backup_merge(const char *base_backup_path,
         return create_result(0, "Memory allocation failed");
     }
 
-    size_t bytes;
-    while ((bytes = fread(buffer, 1, BUFFER_SIZE, base_fp)) > 0) {
-        if (fwrite(buffer, 1, bytes, out_fp) != bytes) {
-            /* Silent truncation (e.g. ENOSPC) would corrupt the merged backup. */
-            fclose(base_fp);
-            fclose(out_fp);
-            gv_free(buffer);
-            remove(output_path);
-            return create_result(0, "Failed to write merged backup (disk full?)");
-        }
+    size_t base_per_vector = (size_t)base_header.dimension * sizeof(float);
+    if (base_header.dimension != 0 &&
+        base_header.vector_count > (SIZE_MAX - BACKUP_HEADER_SIZE) / base_per_vector) {
+        fclose(base_fp);
+        fclose(out_fp);
+        gv_free(buffer);
+        remove(output_path);
+        return create_result(0, "Base backup header declares an implausible size");
     }
-    fclose(base_fp);
+    size_t base_body = BACKUP_HEADER_SIZE + (size_t)base_header.vector_count * base_per_vector;
+    size_t bytes;
+    if (backup_copy_bytes(base_fp, out_fp, base_body, buffer) != 0) {
+        fclose(base_fp);
+        fclose(out_fp);
+        gv_free(buffer);
+        remove(output_path);
+        return create_result(0, "Failed to copy base backup (truncated or disk full?)");
+    }
 
     uint64_t total_vectors = base_header.vector_count;
 
@@ -1323,6 +1388,15 @@ GV_BackupResult *backup_merge(const char *base_backup_path,
         fclose(inc_fp);
     }
 
+    if (backup_merge_tail(base_fp, out_fp, base_header.version,
+                          total_vectors - base_header.vector_count, buffer) != 0) {
+        fclose(base_fp);
+        fclose(out_fp);
+        gv_free(buffer);
+        remove(output_path);
+        return create_result(0, "Failed to copy base backup trailer");
+    }
+    fclose(base_fp);
     gv_free(buffer);
 
     (void)fseek(out_fp, BACKUP_MAGIC_LEN + sizeof(uint32_t) * 2 + sizeof(uint64_t), SEEK_SET);
@@ -1484,7 +1558,7 @@ GV_BackupResult *backup_restore_from_object_store(struct GV_ObjectStore *os, con
         return create_result(0, "Object not found in store");
 
     char tmp[4096];
-    if (backup_tmp_path(tmp, sizeof(tmp), key) != 0) { free(buf); return create_result(0, "Failed to build temp path"); }
+    if (backup_tmp_path(tmp, sizeof(tmp), key) != 0) { gv_free(buf); return create_result(0, "Failed to build temp path"); }
 
     int wrote = 0;
     FILE *f = fopen(tmp, "wb");
@@ -1492,7 +1566,7 @@ GV_BackupResult *backup_restore_from_object_store(struct GV_ObjectStore *os, con
         wrote = (len == 0) || (fwrite(buf, 1, len, f) == len);
         if (fclose(f) != 0) wrote = 0;
     }
-    free(buf); /* object_store_get returns a malloc'd buffer */
+    gv_free(buf);
     if (!wrote) { remove(tmp); return create_result(0, "Failed to stage object for restore"); }
 
     GV_BackupResult *result = backup_restore(tmp, db_path, options, NULL, NULL);

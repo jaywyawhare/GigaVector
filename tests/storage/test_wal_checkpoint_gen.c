@@ -54,7 +54,7 @@ static int test_normal_roundtrip(void) {
     ASSERT(db != NULL, "open");
     ASSERT(db_set_wal(db, wal_path) == 0, "set wal");
     float v[DIM];
-    for (int i = 0; i < 10; i++) { mkvec(v, i); (void)db_add_vector(db, v, DIM); }
+    for (int i = 0; i < 10; i++) { mkvec(v, i); ASSERT(db_add_vector(db, v, DIM) == 0, "add"); }
     ASSERT(db_save(db, NULL) == 0, "checkpoint");
     db_close(db);
 
@@ -84,7 +84,7 @@ static int test_crash_before_truncate(void) {
     ASSERT(db != NULL, "open");
     ASSERT(db_set_wal(db, wal_path) == 0, "set wal");
     float v[DIM];
-    for (int i = 0; i < 10; i++) { mkvec(v, i); (void)db_add_vector(db, v, DIM); }
+    for (int i = 0; i < 10; i++) { mkvec(v, i); ASSERT(db_add_vector(db, v, DIM) == 0, "add"); }
 
     /* The WAL now holds the 10 inserts. Snapshot the file so we can restore it
      * to its pre-checkpoint (still-full) state after db_save truncates it. */

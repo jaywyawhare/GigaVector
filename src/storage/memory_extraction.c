@@ -183,14 +183,20 @@ void memory_candidates_free(GV_MemoryCandidate *candidates, size_t count) {
     }
 }
 
-static const char *get_default_user_extraction_prompt(void) {
+/** Write today's local date as YYYY-MM-DD into @p buf ("unknown" if unavailable). */
+static void extraction_date(char *buf, size_t cap) {
     time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
+    struct tm tm_info;
+    if (gv_localtime(&now, &tm_info) != 0 || strftime(buf, cap, "%Y-%m-%d", &tm_info) == 0) {
+        snprintf(buf, cap, "unknown");
+    }
+}
+
+/** Write the default user-memory extraction prompt into @p out. */
+static void default_user_extraction_prompt(char *out, size_t cap) {
     char date_str[32];
-    strftime(date_str, sizeof(date_str), "%Y-%m-%d", tm_info);
-    
-    static char prompt[4096];
-    snprintf(prompt, sizeof(prompt),
+    extraction_date(date_str, sizeof(date_str));
+    snprintf(out, cap,
         "You are a Personal Information Organizer, specialized in accurately storing facts, user memories, and preferences. "
         "Your primary role is to extract relevant pieces of information from conversations and organize them into distinct, manageable facts. "
         "This allows for easy retrieval and personalization in future interactions.\n\n"
@@ -219,17 +225,13 @@ static const char *get_default_user_extraction_prompt(void) {
         "If you do not find anything relevant, return an empty list.\n"
         "Extract facts ONLY from user messages, not assistant messages.\n\n"
         "Conversation:\n", date_str);
-    return prompt;
 }
 
-static const char *get_default_agent_extraction_prompt(void) {
-    time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
+/** Write the default agent-memory extraction prompt into @p out. */
+static void default_agent_extraction_prompt(char *out, size_t cap) {
     char date_str[32];
-    strftime(date_str, sizeof(date_str), "%Y-%m-%d", tm_info);
-    
-    static char prompt[4096];
-    snprintf(prompt, sizeof(prompt),
+    extraction_date(date_str, sizeof(date_str));
+    snprintf(out, cap,
         "You are an Assistant Information Organizer, specialized in accurately storing facts, preferences, and characteristics about the AI assistant from conversations. "
         "Your primary role is to extract relevant pieces of information about the assistant from conversations and organize them into distinct, manageable facts.\n\n"
         "# [IMPORTANT]: GENERATE FACTS SOLELY BASED ON THE ASSISTANT'S MESSAGES. DO NOT INCLUDE INFORMATION FROM USER OR SYSTEM MESSAGES.\n"
@@ -252,7 +254,6 @@ static const char *get_default_agent_extraction_prompt(void) {
         "If you do not find anything relevant, return an empty list.\n"
         "Extract facts ONLY from assistant messages, not user messages.\n\n"
         "Conversation:\n", date_str);
-    return prompt;
 }
 
 static int parse_facts_json(const char *json_response, GV_MemoryCandidate *candidates,
@@ -260,25 +261,25 @@ static int parse_facts_json(const char *json_response, GV_MemoryCandidate *candi
     *actual_count = 0;
 
     GV_JsonError err;
-    GV_JsonValue *root = json_parse(json_response, &err);
+    GV_JsonValue *root = gv_json_parse(json_response, &err);
     if (root == NULL) {
         return 0;  // Return 0 (no facts) on parse failure, not error
     }
 
-    GV_JsonValue *facts_array = json_object_get(root, "facts");
-    if (facts_array == NULL || !json_is_array(facts_array)) {
-        json_free(root);
+    GV_JsonValue *facts_array = gv_json_object_get(root, "facts");
+    if (facts_array == NULL || !gv_json_is_array(facts_array)) {
+        gv_json_free(root);
         return 0;
     }
 
-    size_t array_len = json_array_length(facts_array);
+    size_t array_len = gv_json_array_length(facts_array);
     for (size_t i = 0; i < array_len && *actual_count < max_candidates; i++) {
-        GV_JsonValue *fact_val = json_array_get(facts_array, i);
-        if (fact_val == NULL || !json_is_string(fact_val)) {
+        GV_JsonValue *fact_val = gv_json_array_get(facts_array, i);
+        if (fact_val == NULL || !gv_json_is_string(fact_val)) {
             continue;
         }
 
-        const char *fact_str = json_get_string(fact_val);
+        const char *fact_str = gv_json_get_string(fact_val);
         if (fact_str == NULL || strlen(fact_str) == 0 || strlen(fact_str) >= 2048) {
             continue;
         }
@@ -298,7 +299,7 @@ static int parse_facts_json(const char *json_response, GV_MemoryCandidate *candi
         (*actual_count)++;
     }
 
-    json_free(root);
+    gv_json_free(root);
     return 0;
 }
 
@@ -322,9 +323,16 @@ int memory_extract_candidates_from_conversation_llm(GV_LLM *llm,
     
     *actual_count = 0;
 
-    const char *base_prompt = custom_prompt ? custom_prompt :
-        (is_agent_memory ? get_default_agent_extraction_prompt() :
-                           get_default_user_extraction_prompt());
+    char default_prompt[4096];
+    const char *base_prompt = custom_prompt;
+    if (base_prompt == NULL) {
+        if (is_agent_memory) {
+            default_agent_extraction_prompt(default_prompt, sizeof(default_prompt));
+        } else {
+            default_user_extraction_prompt(default_prompt, sizeof(default_prompt));
+        }
+        base_prompt = default_prompt;
+    }
     
     size_t prompt_len = strlen(base_prompt) + strlen(conversation) + 100;
     char *full_prompt = (char *)gv_alloc(prompt_len);

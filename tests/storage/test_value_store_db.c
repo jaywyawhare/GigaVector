@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "storage/database.h"
+#include "core/memory.h"
 #include "../test_tmp.h"
 
 static int failures = 0;
@@ -31,7 +32,7 @@ int main(void) {
 
     void *buf = NULL; size_t len = 0;
     ASSERT(db_value_store_get(db, 1, &buf, &len) == 0 && len == 5 && memcmp(buf, "hello", 5) == 0, "get key 1");
-    free(buf);
+    gv_free(buf);
 
     /* update + delete + gc */
     ASSERT(db_value_store_put(db, 1, "HELLO-2", 7) == 0, "update key 1");
@@ -40,8 +41,8 @@ int main(void) {
 
     buf = NULL; len = 0;
     ASSERT(db_value_store_get(db, 1, &buf, &len) == 0 && len == 7 && memcmp(buf, "HELLO-2", 7) == 0, "key 1 correct post-gc");
-    free(buf);
-    { void *b=NULL; size_t l=0; ASSERT(db_value_store_get(db, 2, &b, &l) == -1, "key 2 gone post-gc"); free(b); }
+    gv_free(buf);
+    { void *b=NULL; size_t l=0; ASSERT(db_value_store_get(db, 2, &b, &l) == -1, "key 2 gone post-gc"); gv_free(b); }
 
     db_close(db);   /* must free the value store without leaks */
     remove(PATH);

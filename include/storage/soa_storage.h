@@ -12,11 +12,6 @@ struct GV_Database;
 extern "C" {
 #endif
 
-/* Vector data buffers are over-allocated by GV_SOA_VEC_ALIGN and handed out
- * aligned to it, so each vector (dimension a multiple of 16) sits on a 64-byte
- * boundary and AVX loads of vector data avoid cache-line splits. Callers that
- * reallocate storage->data must keep storage->data_alloc (the raw base) in step
- * and re-derive storage->data via soa_align_data(). */
 #define GV_SOA_VEC_ALIGN 64u
 
 static inline float *soa_align_data(void *base) {
@@ -24,25 +19,123 @@ static inline float *soa_align_data(void *base) {
                      ~(uintptr_t)(GV_SOA_VEC_ALIGN - 1));
 }
 
+#define GV_SOA_SEG_TARGET_BYTES (8u * 1024u * 1024u)
+#define GV_SOA_SEG_MIN_ROWS 1024u
+#define GV_SOA_SEG_MAX_ROWS 65536u
+#define GV_SOA_SEG_FIRST_MIN_ROWS 16u
+
 /**
- * @brief Structure-of-Arrays storage for dense vectors.
- * 
- * Stores all vector data in a contiguous packed buffer for better cache locality.
- * Metadata is stored separately per vector since it's variable size.
+ * @brief One fixed block of rows: vectors plus every per-row field.
+ */
+typedef struct {
+    float *data;                   /**< rows x dimension floats, GV_SOA_VEC_ALIGN-aligned. */
+    GV_Metadata **metadata;        /**< Per-row metadata list (may be NULL). */
+    uint64_t *insert_timestamps;   /**< Per-row insertion timestamp (ms since epoch). */
+    uint64_t *create_version;      /**< MVCC: commit version that created the row (0 = always visible). */
+    uint64_t *delete_version;      /**< MVCC: commit version that deleted the row (0 = live). */
+    uint8_t *deleted;              /**< Per-row tombstone: 1 deleted, 0 live. */
+    void *base;                    /**< Raw allocation backing all arrays above. */
+} GV_SoASegment;
+
+/**
+ * @brief Segmented Structure-of-Arrays storage for dense vectors with stable row pointers.
  */
 typedef struct {
     size_t dimension;              /**< Dimensionality of all vectors. */
     size_t count;                  /**< Current number of vectors stored. */
-    size_t capacity;               /**< Allocated capacity (number of vectors). */
-    float *data;                   /**< Contiguous array: [vec0_dim0, vec0_dim1, ..., vec1_dim0, ...]. 64-byte aligned view into data_alloc. */
-    void  *data_alloc;             /**< Raw base of the data allocation (what is freed/reallocated); data is aligned up from it. */
-    GV_Metadata **metadata;        /**< Array of metadata pointers, one per vector (may be NULL). */
-    int *deleted;                  /**< Array of deletion flags: 1 if deleted, 0 if active. */
-    uint64_t *insert_timestamps;   /**< Parallel array of insertion timestamps (ms since epoch). */
-    uint64_t *create_version;      /**< MVCC: commit version that created each vector (0 = pre-txn, visible always). */
-    uint64_t *delete_version;      /**< MVCC: commit version that deleted each vector (0 = live). */
-    struct GV_Database *owner_db;  /**< When set, allocations use gv_db_alloc/realloc. */
+    size_t capacity;               /**< Rows backed by allocated segments. */
+    size_t deleted_count;          /**< Number of slots in [0, count) whose deleted flag is set. */
+    unsigned seg_shift;            /**< log2 of rows per full segment (S). */
+    unsigned first_shift;          /**< log2 of rows in segment 0 (B <= S). */
+    size_t ladder;                 /**< Segments covering rows [0, S): seg_shift - first_shift + 1. */
+    GV_SoASegment *segs;           /**< Segment directory (seg_count used entries). */
+    size_t seg_count;              /**< Allocated segments. */
+    void *dir;                     /**< Current directory block; older blocks chained from it. */
+    struct GV_Database *owner_db;  /**< When set, segment allocations use gv_db_alloc. */
 } GV_SoAStorage;
+
+static inline unsigned soa__log2(size_t x) {
+    return (unsigned)(63 - __builtin_clzll((unsigned long long)x));
+}
+
+/** @brief Segment index of row @p i; stores the row's offset within it in @p off. */
+static inline size_t soa_storage_locate(const GV_SoAStorage *s, size_t i, size_t *off) {
+    if ((i >> s->seg_shift) != 0) {
+        *off = i & (((size_t)1 << s->seg_shift) - 1);
+        return s->ladder + (i >> s->seg_shift) - 1;
+    }
+    if ((i >> s->first_shift) == 0) {
+        *off = i;
+        return 0;
+    }
+    unsigned l = soa__log2(i);
+    *off = i - ((size_t)1 << l);
+    return (size_t)(l - s->first_shift + 1);
+}
+
+/** @brief Number of rows held by segment @p j. */
+static inline size_t soa_storage_segment_rows(const GV_SoAStorage *s, size_t j) {
+    if (j >= s->ladder) return (size_t)1 << s->seg_shift;
+    return (size_t)1 << (j == 0 ? s->first_shift : s->first_shift + (unsigned)j - 1);
+}
+
+/** @brief Segment holding row @p i (< capacity); @p off receives the in-segment offset. */
+static inline GV_SoASegment *soa_storage_seg(const GV_SoAStorage *s, size_t i, size_t *off) {
+    return &s->segs[soa_storage_locate(s, i, off)];
+}
+
+/** @brief Vector of row @p i (< capacity); stable for the storage's lifetime. */
+static inline const float *soa_storage_row(const GV_SoAStorage *s, size_t i) {
+    size_t off;
+    const GV_SoASegment *g = soa_storage_seg(s, i, &off);
+    return g->data + off * s->dimension;
+}
+
+/** @brief Mutable vector of row @p i (< capacity). */
+static inline float *soa_storage_row_mut(GV_SoAStorage *s, size_t i) {
+    size_t off;
+    GV_SoASegment *g = soa_storage_seg(s, i, &off);
+    return g->data + off * s->dimension;
+}
+
+/** @brief Segment cache for row-at-a-time walks; zero-initialize before first use. */
+typedef struct {
+    const GV_SoASegment *seg;
+    size_t lo;                     /**< First row of the cached segment. */
+    size_t hi;                     /**< One past its last row. */
+} GV_SoACursor;
+
+/** @brief Segment holding row @p i (< capacity) through cursor @p c; @p off receives the offset. */
+static inline const GV_SoASegment *soa_storage_cursor(const GV_SoAStorage *s, GV_SoACursor *c,
+                                                      size_t i, size_t *off) {
+    if (c->seg == NULL || i - c->lo >= c->hi - c->lo) {
+        size_t o;
+        size_t j = soa_storage_locate(s, i, &o);
+        c->seg = &s->segs[j];
+        c->lo = i - o;
+        c->hi = c->lo + soa_storage_segment_rows(s, j);
+    }
+    *off = i - c->lo;
+    return c->seg;
+}
+
+/**
+ * @brief Contiguous run of rows starting at row @p i.
+ * @param n Receives the run length, 0 when @p i >= count.
+ * @return Row @p i, or NULL when @p i >= count.
+ */
+static inline const float *soa_storage_run(const GV_SoAStorage *s, size_t i, size_t *n) {
+    if (i >= s->count) {
+        *n = 0;
+        return NULL;
+    }
+    size_t off;
+    size_t j = soa_storage_locate(s, i, &off);
+    size_t left = soa_storage_segment_rows(s, j) - off;
+    size_t rem = s->count - i;
+    *n = left < rem ? left : rem;
+    return s->segs[j].data + off * s->dimension;
+}
 
 /**
  * @brief Create a new SoA storage with the given dimension and initial capacity.
@@ -78,8 +171,7 @@ size_t soa_storage_add(GV_SoAStorage *storage, const float *data, GV_Metadata *m
 /**
  * @brief Get a pointer to the data for a vector at the given index.
  *
- * The returned pointer is valid until the storage is destroyed or resized.
- * For a vector at index i, the data starts at storage->data[i * storage->dimension].
+ * The returned pointer is stable until the storage is destroyed.
  *
  * @param storage Storage to query; must be non-NULL.
  * @param index Vector index; must be < storage->count.
@@ -178,15 +270,22 @@ int soa_storage_update_metadata(GV_SoAStorage *storage, size_t index, GV_Metadat
 /**
  * @brief Ensure storage can hold at least @p min_capacity vectors.
  *
- * Grows every parallel array (data, metadata, deleted, insert_timestamps)
- * consistently and respects arena/db ownership. No-op if already large enough.
- * Prefer this over hand-rolled reallocation of the individual arrays.
+ * No-op if already large enough.
  *
  * @param storage Storage to grow; must be non-NULL.
  * @param min_capacity Minimum capacity (number of vectors) to guarantee.
  * @return 0 on success, -1 on invalid arguments or allocation failure.
  */
 int soa_storage_reserve(GV_SoAStorage *storage, size_t min_capacity);
+
+/**
+ * @brief Build a new storage holding deep copies of the live rows of @p src, in order.
+ * @param db Memory pool owner for the copy; may be NULL.
+ * @param index_map src->count entries; receives each row's new index, or (size_t)-1 if deleted.
+ * @return New storage, or NULL on allocation failure.
+ */
+GV_SoAStorage *soa_storage_compact_copy(const GV_SoAStorage *src, struct GV_Database *db,
+                                        size_t *index_map);
 
 int soa_storage_save(const GV_SoAStorage *storage, FILE *out, uint32_t version);
 int soa_storage_load(GV_SoAStorage *storage, FILE *in, uint32_t version);

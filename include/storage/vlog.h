@@ -52,7 +52,7 @@ int vlog_append(GV_VLog *vl, const void *value, size_t len, uint64_t *offset_out
  * @brief Read the value stored at @p offset, validating its CRC.
  * @param vl Log handle.
  * @param offset Record offset previously returned by vlog_append.
- * @param value_out Output: newly allocated buffer (caller frees with free()); may be NULL for a zero-length value.
+ * @param value_out Output: newly allocated buffer (caller frees with gv_free()); may be NULL for a zero-length value.
  * @param len_out Output: value length. Must be non-NULL.
  * @return 0 on success, -1 on error or CRC mismatch.
  */
@@ -93,8 +93,8 @@ size_t vlog_record_count(const GV_VLog *vl);
  * @param vl Log handle (updated in place to point at the compacted file).
  * @param live Liveness predicate; must be non-NULL.
  * @param ctx Opaque context passed to @p live.
- * @param old_offsets_out Output: array of old offsets of surviving records (caller frees); may be NULL.
- * @param new_offsets_out Output: array of their new offsets (caller frees); may be NULL.
+ * @param old_offsets_out Output: array of old offsets of surviving records (caller frees with gv_free()); may be NULL.
+ * @param new_offsets_out Output: array of their new offsets (caller frees with gv_free()); may be NULL.
  * @param n_remapped_out  Output: number of surviving records. Must be non-NULL.
  * @return 0 on success, -1 on error.
  */

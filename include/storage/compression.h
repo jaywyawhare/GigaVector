@@ -43,11 +43,11 @@ GV_Compressor *compression_create(const GV_CompressionConfig *config);
 void compression_destroy(GV_Compressor *comp);
 
 /* Compress data. Returns compressed size, or 0 on error. Caller allocates output buffer. */
-size_t compress(GV_Compressor *comp, const void *input, size_t input_len,
+size_t gv_compress(GV_Compressor *comp, const void *input, size_t input_len,
                     void *output, size_t output_capacity);
 
 /* Decompress data. Returns decompressed size, or 0 on error. */
-size_t decompress(GV_Compressor *comp, const void *input, size_t input_len,
+size_t gv_decompress(GV_Compressor *comp, const void *input, size_t input_len,
                       void *output, size_t output_capacity);
 
 /**
@@ -56,7 +56,7 @@ size_t decompress(GV_Compressor *comp, const void *input, size_t input_len,
 
  * @return Count value.
  */
-size_t compress_bound(const GV_Compressor *comp, size_t input_len);
+size_t gv_compress_bound(const GV_Compressor *comp, size_t input_len);
 
 /**
  * @brief Retrieve statistics.
