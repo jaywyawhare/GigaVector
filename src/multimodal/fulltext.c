@@ -1370,6 +1370,11 @@ int ft_search_phrase(const GV_FTIndex *idx, const char *phrase, size_t limit,
         }
         if (!rarest || lists[i]->count < rarest->count) rarest = lists[i];
     }
+    if (!rarest) {
+        pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
+        ft_token_list_free(&tokens);
+        return 0;
+    }
 
     GV_FTResult *hits = gv_alloc(rarest->count * sizeof(GV_FTResult));
     if (!hits) {

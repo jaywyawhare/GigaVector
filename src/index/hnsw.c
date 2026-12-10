@@ -889,6 +889,7 @@ static void hnsw_reselect(GV_HNSWIndex *ix, size_t from, size_t level,
     }
     hnsw_node_dists(ix, from, ids, n, ds);
     for (size_t i = 0; i < n; ++i) { c[i].id = ids[i]; c[i].d = ds[i]; }
+    /* cppcheck-suppress uninitvar */
     qsort(c, n, sizeof(GV_HNSWPair), pair_cmp);
     size_t sn = hnsw_select(ix, c, n, max_n, from, sel);
     for (size_t i = 0; i < max_n; ++i) gv_hnsw_nb_store(&start[i], i < sn ? (int32_t)sel[i] : -1);

@@ -516,6 +516,11 @@ static const uint32_t gv_crc32_table[8][256] = {
     }
 };
 
+/** Fold one byte @p b into a running CRC-32. */
+static inline uint32_t gv_crc32_byte(uint32_t crc, uint8_t b) {
+    return (crc >> 8) ^ gv_crc32_table[0][(crc ^ b) & 0xFFu];
+}
+
 /** Feed @p len bytes into a running CRC-32 using slicing-by-8 tables. */
 static inline uint32_t gv_crc32_update(uint32_t crc, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
@@ -530,7 +535,7 @@ static inline uint32_t gv_crc32_update(uint32_t crc, const void *data, size_t le
         len -= 8;
     }
 #endif
-    while (len--) crc = (crc >> 8) ^ gv_crc32_table[0][(crc ^ *p++) & 0xFFu];
+    while (len--) crc = gv_crc32_byte(crc, *p++);
     return crc;
 }
 

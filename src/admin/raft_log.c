@@ -76,7 +76,7 @@ static int sync_file(FILE *f) {
 /** @brief Write one CRC-protected record: tag, fixed header @p hdr, optional payload. */
 static int write_record(FILE *f, uint8_t tag, const uint8_t *hdr, size_t hlen,
                         const void *data, size_t dlen) {
-    uint32_t crc = gv_crc32_update(gv_crc32_init(), &tag, 1);
+    uint32_t crc = gv_crc32_byte(gv_crc32_init(), tag);
     crc = gv_crc32_update(crc, hdr, hlen);
     if (dlen) crc = gv_crc32_update(crc, data, dlen);
     uint8_t c[4];
@@ -208,9 +208,8 @@ static void *rd_payload(FILE *fp, uint64_t len, uint32_t *crc) {
 static void replay(GV_RaftLog *log, FILE *fp) {
     int tag;
     while ((tag = fgetc(fp)) != EOF) {
-        uint8_t t8 = (uint8_t)tag;
         int v2 = tag >= REC_META;
-        uint32_t crc = gv_crc32_update(gv_crc32_init(), &t8, 1);
+        uint32_t crc = gv_crc32_byte(gv_crc32_init(), (uint8_t)tag);
         uint32_t *pc = v2 ? &crc : NULL;
         uint8_t h[24];
         if (tag == REC_META || tag == REC_META_V1) {

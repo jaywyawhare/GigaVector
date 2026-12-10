@@ -437,7 +437,7 @@ static int diskann_pq_train(DiskANN_PQ *pq, const float *data, size_t count,
 
     if (num_threads == 0) num_threads = 1;
     if (num_threads > pq->m) num_threads = pq->m;
-    DiskANN_PQTrainWork works[64];
+    DiskANN_PQTrainWork works[64] = {{0}};
     pthread_t tids[64];
     if (num_threads > 64) num_threads = 64;
     size_t spawned = 0;

@@ -152,9 +152,15 @@ static inline int gv_gp_wal_replay(FILE *f, GV_GpApplyFn apply, void *ctx,
 /** @brief Open "<wal_path>" for appending, cutting any torn tail beyond @p valid_end. */
 static inline FILE *gv_gp_wal_open_append(const char *wal_path, long valid_end)
 {
+    long size = -1;
+    FILE *r = fopen(wal_path, "rb");
+    if (r) {
+        if (fseek(r, 0, SEEK_END) == 0) size = ftell(r);
+        fclose(r);
+    }
     FILE *f = fopen(wal_path, "ab");
     if (!f) return NULL;
-    if (valid_end >= 0 && fseek(f, 0, SEEK_END) == 0 && ftell(f) > valid_end) {
+    if (valid_end >= 0 && size > valid_end) {
 #ifndef _WIN32
         int bad = ftruncate(fileno(f), (off_t)valid_end) != 0 ||
                   fsync(fileno(f)) != 0;
@@ -166,8 +172,6 @@ static inline FILE *gv_gp_wal_open_append(const char *wal_path, long valid_end)
             fclose(f);
             return NULL;
         }
-        clearerr(f);
-        fseek(f, 0, SEEK_END);
     }
     return f;
 }

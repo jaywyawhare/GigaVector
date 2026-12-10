@@ -529,7 +529,7 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
         repl_release_fd(transport, tslot, fd);
         return;
     }
-    uint8_t proof[REPL_MAC_LEN];
+    uint8_t proof[REPL_MAC_LEN] = {0};
     if (secret) {
         uint8_t want[REPL_MAC_LEN];
         int ok = payload_len == REPL_MAC_LEN &&
@@ -838,7 +838,7 @@ static void *repl_follower_thread_func(void *arg) {
         }
         if (ok) {
             memcpy(snonce, payload, REPL_NONCE_LEN);
-            uint8_t proof[REPL_MAC_LEN];
+            uint8_t proof[REPL_MAC_LEN] = {0};
             if (secret)
                 ok = repl_auth_mac(secret, "gv-repl-client", snonce, cnonce, nid, proof) == 0;
             ok = ok && repl_send_message(fd, REPL_MSG_AUTH, 2, secret ? proof : NULL,
