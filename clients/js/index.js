@@ -69,7 +69,7 @@ export class GigaVector {
    * @param {number[]} query
    * @param {number} k
    * @param {string} [distance] one of Distance.*
-   * @returns {Promise<Array<{id:number,distance:number,data:number[]}>>}
+   * @returns {Promise<Array<{index:number,distance:number,metadata:Record<string,string>}>>}
    */
   async search(query, k, distance = Distance.Euclidean) {
     const res = await this._request("POST", "/search", { query, k, distance });

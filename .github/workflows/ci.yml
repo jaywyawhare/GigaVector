@@ -675,14 +675,25 @@ jobs:
           go vet ./...
           go test -v ./...
 
-  # ── Rust client (REST; std-only, no server needed for unit tests) ─────
-  rust-client:
-    name: Rust client (REST)
+  # ── REST clients (JS + Rust) against a live gvserver ─────────────────
+  rest-clients:
+    name: REST clients (JS + Rust, live server)
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@v4.2.2
+
+      - name: Install dependencies
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libcurl4-openssl-dev libssl-dev libmicrohttpd-dev
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -694,8 +705,33 @@ jobs:
         with:
           workspaces: clients/rust
 
-      - name: Build, lint and test Rust client
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: rest-clients
+          max-size: 500M
+
+      - name: Build and start gvserver
+        run: |
+          make gvserver CC="ccache gcc"
+          mkdir -p "$RUNNER_TEMP/gv"
+          GV_DB_PATH="$RUNNER_TEMP/gv/db" GV_DIMENSION=4 GV_INDEX=flat GV_PORT=18080 \
+            GV_BIND=127.0.0.1 GV_API_KEY=ci-key ./build/gvserver > "$RUNNER_TEMP/gv/log" 2>&1 &
+          for _ in $(seq 50); do curl -sf http://127.0.0.1:18080/health && exit 0; sleep 0.2; done
+          cat "$RUNNER_TEMP/gv/log"; exit 1
+
+      - name: JS client
+        working-directory: clients/js
+        env:
+          GV_URL: http://127.0.0.1:18080
+          GV_API_KEY: ci-key
+        run: node --test
+
+      - name: Rust client
         working-directory: clients/rust
+        env:
+          GV_URL: http://127.0.0.1:18080
+          GV_API_KEY: ci-key
         run: |
           cargo build --verbose
           cargo clippy --all-targets -- -D warnings

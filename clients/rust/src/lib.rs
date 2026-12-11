@@ -80,6 +80,7 @@ impl Distance {
 /// One search hit.
 #[derive(Debug, Clone)]
 pub struct SearchResult {
+    pub index: u64,
     pub distance: f32,
     pub data: Option<Vec<f32>>,
     pub metadata: BTreeMap<String, String>,
@@ -189,7 +190,7 @@ impl Client {
     pub fn stats(&self) -> Result<Stats, Error> {
         let v = self.request("GET", "/stats", None)?;
         Ok(Stats {
-            vector_count: v.get("vector_count").and_then(|n| n.as_f64()).unwrap_or(0.0) as u64,
+            vector_count: v.get("total_vectors").and_then(|n| n.as_f64()).unwrap_or(0.0) as u64,
             dimension: v.get("dimension").and_then(|n| n.as_f64()).unwrap_or(0.0) as u64,
         })
     }
@@ -207,7 +208,12 @@ impl Client {
             obj.insert("metadata".to_string(), Json::Obj(m));
         }
         let resp = self.request("POST", "/vectors", Some(Json::Obj(obj)))?;
-        Ok(resp.get("index").and_then(|n| n.as_f64()).unwrap_or(0.0) as u64)
+        resp.get("indices")
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.first())
+            .and_then(|n| n.as_f64())
+            .map(|n| n as u64)
+            .ok_or_else(|| Error::Protocol("insert response has no index".into()))
     }
 
     /// `POST /search` - k-NN search.
@@ -293,6 +299,7 @@ fn parse_results(resp: &Json) -> Result<Vec<SearchResult>, Error> {
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
+        let index = item.get("index").and_then(|d| d.as_f64()).unwrap_or(0.0) as u64;
         let distance = item.get("distance").and_then(|d| d.as_f64()).unwrap_or(0.0) as f32;
         let data = item.get("data").and_then(|d| d.as_array()).map(|a| {
             a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect::<Vec<f32>>()
@@ -305,7 +312,7 @@ fn parse_results(resp: &Json) -> Result<Vec<SearchResult>, Error> {
                 }
             }
         }
-        out.push(SearchResult { distance, data, metadata });
+        out.push(SearchResult { index, distance, data, metadata });
     }
     Ok(out)
 }

@@ -49,11 +49,11 @@ test("search decodes results", async () => {
     const body = await readBody(req);
     assert.equal(body.k, 2);
     assert.equal(body.distance, Distance.Cosine);
-    res.end('{"results":[{"id":1,"distance":0.1,"data":[1,0]}],"count":1}');
+    res.end('{"results":[{"index":1,"distance":0.1,"metadata":{}}],"count":1}');
   });
   const res = await new GigaVector(urlOf(srv)).search([1, 0], 2, Distance.Cosine);
   assert.equal(res.length, 1);
-  assert.equal(res[0].id, 1);
+  assert.equal(res[0].index, 1);
   assert.equal(res[0].distance, 0.1);
   srv.close();
 });

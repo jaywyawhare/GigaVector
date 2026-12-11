@@ -21,13 +21,15 @@ export interface Health {
 export interface AddResponse {
   success: boolean;
   inserted: number;
+  failed: number;
   indices: number[];
+  errors: unknown[];
 }
 
 export interface SearchResult {
-  id: number;
+  index: number;
   distance: number;
-  data: number[];
+  metadata: Record<string, string>;
 }
 
 export interface GigaVectorOptions {
