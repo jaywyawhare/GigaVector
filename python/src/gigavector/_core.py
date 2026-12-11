@@ -60,6 +60,7 @@ class IndexType(IntEnum):
     IVFTURBOQUANT = 9
     DISKANN = 10
     IVFDISK = 11
+    RABITQ = 12
 
 
 class DistanceType(IntEnum):
@@ -68,6 +69,7 @@ class DistanceType(IntEnum):
     DOT_PRODUCT = 2
     MANHATTAN = 3
     HAMMING = 4
+    JACCARD = 5
 
 
 def suggest_index(
