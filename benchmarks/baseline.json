@@ -1,0 +1,45 @@
+{
+  "workload": {
+    "n": 20000,
+    "dim": 64,
+    "queries": 200,
+    "k": 10
+  },
+  "indexes": {
+    "flat": {
+      "recall": 1.0,
+      "qps": 2828,
+      "build_s": 0.009
+    },
+    "hnsw": {
+      "recall": 0.997,
+      "qps": 16754,
+      "build_s": 7.709
+    },
+    "ivfflat": {
+      "recall": 1.0,
+      "qps": 29680,
+      "build_s": 0.095
+    },
+    "ivfpq": {
+      "recall": 0.988,
+      "qps": 8163,
+      "build_s": 1.454
+    },
+    "ivfsq8": {
+      "recall": 1.0,
+      "qps": 2511,
+      "build_s": 0.095
+    },
+    "rabitq": {
+      "recall": 0.1595,
+      "qps": 5177,
+      "build_s": 0.018
+    },
+    "diskann": {
+      "recall": 0.853,
+      "qps": 3863,
+      "build_s": 36.885
+    }
+  }
+}

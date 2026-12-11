@@ -50,6 +50,13 @@ commit-level history before it, see `git log`.
 
 ### Added
 
+- `make ci-local` runs every push-CI step that works on Linux, one at a time;
+  `make cppcheck` and `make clang-tidy` hold the flags CI uses.
+- `make bench-gate` (`benchmarks/bench_regress.c` + `scripts/check_bench.py`)
+  checks recall@10 and QPS for flat, HNSW, IVF-Flat, IVF-PQ, IVF-SQ8, RaBitQ
+  and DiskANN against `benchmarks/baseline.json`; a weekly Bench workflow runs it.
+- CI runs the JS and Rust clients against a live `gvserver`.
+
 - `database_live_count()` and `database_is_deleted()` (Python
   `Database.live_count` and `Database.is_deleted()`). `database_count()`
   counts slots, including deleted ones.
@@ -261,6 +268,17 @@ commit-level history before it, see `git log`.
   functions are always available in Cypher) and nothing called it.
 
 ### Fixed
+
+- Rust client: `stats().vector_count` read a field `/stats` never sends, and
+  `add_vector` returned 0 instead of the assigned index. Search hits now carry
+  `index`. JS client types now match the server's `{index, distance, metadata}`.
+- The Makefile detects libmicrohttpd like CMake, so `make gvserver` serves HTTP.
+- Tests no longer leave database files in the working directory.
+- DiskANN search seeds its beam from 96 strided entry nodes besides the medoid.
+  On clustered data a single medoid left 27 of 200 benchmark queries in the
+  wrong cluster; recall@10 at the default beam rises from 0.74 to 0.85.
+- `make python-test` loads the library it just built instead of a stale copy
+  next to the Python package.
 
 - Architecture review round (2026-12), correctness:
   - Compacting an HNSW database corrupted memory (rebuild appended into the

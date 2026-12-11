@@ -105,7 +105,7 @@ INTERNAL_LINK = -L$(LIB_DIR) -l$(LIB_NAME)Internal -Wl,-rpath,$(abspath $(LIB_DI
 
 SRC_FILES   := $(shell find $(SRC_DIR) -name "*.c")
 MAIN_FILE   := main.c
-BENCH_FILES := benchmarks/benchmark_simd.c benchmarks/benchmark_compare.c benchmarks/benchmark_ivfpq.c benchmarks/benchmark_ivfpq_recall.c benchmarks/bench_ivfdisk.c benchmarks/bench_diskann.c benchmarks/bench_hnsw_build.c benchmarks/bench_scale.c
+BENCH_FILES := benchmarks/benchmark_simd.c benchmarks/benchmark_compare.c benchmarks/benchmark_ivfpq.c benchmarks/benchmark_ivfpq_recall.c benchmarks/bench_ivfdisk.c benchmarks/bench_diskann.c benchmarks/bench_hnsw_build.c benchmarks/bench_scale.c benchmarks/bench_regress.c
 TEST_DIR    := tests
 
 PYTHON_DIR  := python
@@ -150,6 +150,13 @@ bench-scale: $(BENCH_DIR)/bench_scale
 bench-ivfdisk: $(BENCH_DIR)/bench_ivfdisk
 	@echo "=== IVFDisk smoke benchmark (10k x 128) ==="
 	@LD_LIBRARY_PATH=$(LIB_DIR) $(BENCH_DIR)/bench_ivfdisk 10000 128 64 32 30 1
+
+BENCH_RESULT ?= $(BENCH_DIR)/regress.json
+
+.PHONY: bench-gate
+bench-gate: $(BENCH_DIR)/bench_regress
+	@$(BENCH_DIR)/bench_regress $(BENCH_RESULT)
+	@$(PYTHON) scripts/check_bench.py $(BENCH_RESULT) $(BENCH_GATE_ARGS)
 
 .PHONY: bench-ivfdisk-full
 bench-ivfdisk-full: $(BENCH_DIR)/bench_ivfdisk
@@ -230,27 +237,7 @@ $(BENCH_DIR)/benchmark_%: benchmarks/benchmark_%.c $(STATIC_LIB)
 	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built benchmark: $@"
 
-$(BENCH_DIR)/bench_diskann: benchmarks/bench_diskann.c $(STATIC_LIB)
-	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
-	@echo "Built benchmark: $@"
-
-$(BENCH_DIR)/bench_ivfdisk: benchmarks/bench_ivfdisk.c $(STATIC_LIB)
-	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
-	@echo "Built benchmark: $@"
-
-$(BENCH_DIR)/bench_hnsw_build: benchmarks/bench_hnsw_build.c $(STATIC_LIB)
-	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
-	@echo "Built benchmark: $@"
-
-$(BENCH_DIR)/bench_alloc: benchmarks/bench_alloc.c $(STATIC_LIB)
-	@mkdir -p $(BENCH_DIR)
-	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
-	@echo "Built benchmark: $@"
-
-$(BENCH_DIR)/bench_scale: benchmarks/bench_scale.c $(STATIC_LIB)
+$(BENCH_DIR)/bench_%: benchmarks/bench_%.c $(STATIC_LIB)
 	@mkdir -p $(BENCH_DIR)
 	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built benchmark: $@"
