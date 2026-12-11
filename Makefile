@@ -364,7 +364,7 @@ UBSAN_FLAGS := -fsanitize=undefined -fno-omit-frame-pointer -g
 
 .PHONY: python-test
 python-test: lib
-	@cd $(PYTHON_DIR) && PYTHONPATH=src python -m unittest discover -s tests
+	@cd $(PYTHON_DIR) && GIGAVECTOR_LIB=$(abspath $(SHARED_LIB)) PYTHONPATH=src python -m unittest discover -s tests
 
 .PHONY: check-ffi-layout
 check-ffi-layout:
@@ -372,7 +372,7 @@ check-ffi-layout:
 
 .PHONY: python-test-comprehensive
 python-test-comprehensive: lib
-	@cd $(PYTHON_DIR) && PYTHONPATH=src python -m unittest discover -s tests -v
+	@cd $(PYTHON_DIR) && GIGAVECTOR_LIB=$(abspath $(SHARED_LIB)) PYTHONPATH=src python -m unittest discover -s tests -v
 
 .PHONY: c-test
 c-test: lib $(TEST_BINS)
