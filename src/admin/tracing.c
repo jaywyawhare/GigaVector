@@ -228,20 +228,13 @@ char *trace_to_json(const GV_QueryTrace *trace) {
     for (size_t i = 0; i < trace->span_count; i++) {
         const GV_TraceSpan *span = &trace->spans[i];
 
-        /* Escape the span name and metadata up front. */
         char escaped_name[512];
         gv_json_escape(escaped_name, sizeof(escaped_name), span->name ? span->name : "");
-        char escaped_meta[1024];
+        char escaped_meta[1024] = "";
         if (span->metadata) {
             gv_json_escape(escaped_meta, sizeof(escaped_meta), span->metadata);
         }
 
-        /* Ensure headroom for this whole span object BEFORE writing. The old code
-         * grew AFTER writing and only reserved 512 bytes, but a span object can be
-         * ~1600 bytes (name<=511 + metadata<=1023 + fixed); on truncation the
-         * snprintf return (would-have-written length) pushed `offset` past
-         * `estimate`, and the next `estimate - offset` underflowed to a huge size,
-         * writing out of bounds. Growing first makes truncation impossible. */
         size_t need = 2 + strlen(escaped_name) + 96 +
                       (span->metadata ? strlen(escaped_meta) + 4 : 6);
         while (offset + need > estimate) {
