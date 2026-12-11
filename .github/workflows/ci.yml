@@ -510,21 +510,7 @@ jobs:
         timeout-minutes: 20
         run: |
           set -o pipefail
-          cppcheck \
-            --enable=warning,performance,portability \
-            -D__GNUC__ \
-            '-DWIFEXITED(status)=(((status)&0x7f)==0)' \
-            '-DWEXITSTATUS(status)=(((status)>>8)&0xff)' \
-            --error-exitcode=1 \
-            --inline-suppr \
-            --suppress=missingIncludeSystem \
-            --suppress=unusedFunction \
-            --suppress=nullPointerRedundantCheck:src/features/cypher.c \
-            --suppress=uninitvar:src/features/cypher.c \
-            --suppress=intToPointerCast \
-            --suppress=uninitvar:src/search/cross_encoder_rerank.c \
-            -I include \
-            src/ 2>&1 | tee cppcheck-report.txt
+          make cppcheck CPPCHECK_JOBS="$(nproc)" 2>&1 | tee cppcheck-report.txt
 
       - name: Upload cppcheck report
         if: always()
@@ -618,13 +604,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          # Check set lives in the repo's .clang-tidy (curated, documented there).
-          # Source files must come BEFORE `--` (everything after it is compiler
-          # flags); run in parallel to stay within the timeout.
-          find src -name '*.c' -print0 | sort -z | \
-            xargs -0 -n 8 -P "$(nproc)" sh -c \
-              'clang-tidy --quiet --warnings-as-errors="*" "$@" -- -Iinclude -std=c11 -D_GNU_SOURCE' _ \
-            2>&1 | tee clang-tidy-report.txt
+          make clang-tidy CLANG_TIDY_JOBS="$(nproc)" 2>&1 | tee clang-tidy-report.txt
           echo "clang-tidy findings: $(grep -c 'warning:' clang-tidy-report.txt || true)"
 
       - name: Upload clang-tidy report
@@ -711,28 +691,5 @@ jobs:
           key: rest-clients
           max-size: 500M
 
-      - name: Build and start gvserver
-        run: |
-          make gvserver CC="ccache gcc"
-          mkdir -p "$RUNNER_TEMP/gv"
-          GV_DB_PATH="$RUNNER_TEMP/gv/db" GV_DIMENSION=4 GV_INDEX=flat GV_PORT=18080 \
-            GV_BIND=127.0.0.1 GV_API_KEY=ci-key ./build/gvserver > "$RUNNER_TEMP/gv/log" 2>&1 &
-          for _ in $(seq 50); do curl -sf http://127.0.0.1:18080/health && exit 0; sleep 0.2; done
-          cat "$RUNNER_TEMP/gv/log"; exit 1
-
-      - name: JS client
-        working-directory: clients/js
-        env:
-          GV_URL: http://127.0.0.1:18080
-          GV_API_KEY: ci-key
-        run: node --test
-
-      - name: Rust client
-        working-directory: clients/rust
-        env:
-          GV_URL: http://127.0.0.1:18080
-          GV_API_KEY: ci-key
-        run: |
-          cargo build --verbose
-          cargo clippy --all-targets -- -D warnings
-          cargo test --verbose
+      - name: Live client tests
+        run: make clients-test CC="ccache gcc"

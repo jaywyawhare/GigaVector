@@ -740,6 +740,50 @@ QUINT_TEST_MODULES := \
 ci-lint:
 	@python3 scripts/check_ci_pins.py
 
+CPPCHECK ?= cppcheck
+CPPCHECK_FLAGS := --enable=warning,performance,portability -D__GNUC__ \
+	'-DWIFEXITED(status)=(((status)&0x7f)==0)' \
+	'-DWEXITSTATUS(status)=(((status)>>8)&0xff)' \
+	--error-exitcode=1 --inline-suppr \
+	--suppress=missingIncludeSystem --suppress=unusedFunction \
+	--suppress=nullPointerRedundantCheck:src/features/cypher.c \
+	--suppress=uninitvar:src/features/cypher.c \
+	--suppress=intToPointerCast \
+	--suppress=uninitvar:src/search/cross_encoder_rerank.c
+CPPCHECK_JOBS ?= 2
+
+.PHONY: cppcheck
+cppcheck:
+	@$(CPPCHECK) $(CPPCHECK_FLAGS) -j $(CPPCHECK_JOBS) -I $(INCLUDE_DIR) $(SRC_DIR)/
+
+CLANG_TIDY ?= clang-tidy
+CLANG_TIDY_JOBS ?= 2
+
+.PHONY: clang-tidy
+clang-tidy:
+	@find $(SRC_DIR) -name '*.c' -print0 | sort -z | \
+	  xargs -0 -n 8 -P $(CLANG_TIDY_JOBS) sh -c \
+	    '$(CLANG_TIDY) --quiet --warnings-as-errors="*" "$$@" -- -I$(INCLUDE_DIR) -std=c11 -D_GNU_SOURCE' _
+
+.PHONY: clients-test
+clients-test: gvserver
+	@bash scripts/run_client_tests.sh $(BIN_DIR)/gvserver
+
+# Everything push CI runs that can run on this machine, one step at a time.
+# macOS and Windows jobs stay CI-only. Missing optional tools fail the step.
+CI_LOCAL_STEPS := lib check-exports c-test python-test dst-test test-corrupt-resilience \
+	src-lint formal-lint formal-coverage ci-lint \
+	quint-typecheck quint-test quint-witness cbmc-smoke quint-replay \
+	fuzz-corpus cppcheck clang-tidy clients-test strict
+
+.PHONY: ci-local
+ci-local:
+	@for s in $(CI_LOCAL_STEPS); do \
+	  echo "== ci-local: $$s"; \
+	  $(MAKE) --no-print-directory $$s || { echo "== ci-local: $$s FAILED"; exit 1; }; \
+	done
+	@echo "== ci-local: all steps passed"
+
 .PHONY: formal-lint
 formal-lint:
 	@python3 scripts/check_lock_order.py

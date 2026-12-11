@@ -96,8 +96,9 @@ pre-commit install
 # Run the hooks against everything without committing
 pre-commit run --all-files
 
-# Run static analysis manually
-cppcheck --enable=all src/
+# Run static analysis with the flags CI uses
+make cppcheck
+make clang-tidy
 ```
 
 The enforced hooks are defined in `.pre-commit-config.yaml`:
@@ -110,12 +111,24 @@ The enforced hooks are defined in `.pre-commit-config.yaml`:
   touched without atomics or a named lock, no `localtime` / `strtok` and other
   non-reentrant libc calls, and every `gv_*` function declared in
   `python/src/gigavector/_ffi.py` must have a C definition (usually a forwarder
-  in `src/api/python_compat.c`).
+  in `src/api/python_compat.c`), and tests create database files under the temp
+  dir (`tests/test_tmp.h`), never the working directory.
 - `ci-pins` (`make ci-lint`): workflow runner images and CI tools are pinned to
   exact versions.
 
 CI re-runs the equivalent checks, so running `pre-commit` locally keeps your
 pull request green.
+
+Before pushing a large change, run `make ci-local`. It runs every push-CI step
+this machine can run (tests, exports, lints, Quint, CBMC smoke, ITF replay, fuzz
+corpus, cppcheck, clang-tidy, live client tests, `-Werror` build) one at a time
+and stops at the first failure. Only the macOS and Windows jobs stay CI-only.
+
+`make bench-gate` runs a fixed recall/QPS workload over every index type and
+compares it with `benchmarks/baseline.json`. Recall drops beyond 0.02 fail; pass
+`BENCH_GATE_ARGS="--qps-tol 0.3"` to also gate QPS on the machine that recorded
+the baseline, and `BENCH_GATE_ARGS=--update` to record a new one. The Bench
+workflow runs it weekly and on demand.
 
 ---
 
