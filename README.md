@@ -87,7 +87,7 @@ The [feature specification](FEATURE_SPEC.md) describes each of these in detail.
 | HNSW | General use, high recall |
 | IVF-PQ · IVF-Flat · IVF-SQ8 · IVF-TurboQuant | Large datasets, trading memory against recall |
 | DiskANN · IVFDisk | Data larger than RAM |
-| PQ · LSH | Compressed or hash-based approximate search |
+| PQ · LSH · RaBitQ | Compressed or hash-based approximate search, RaBitQ with exact rerank |
 | Flat · KD-Tree | Exact search on small or low-dimensional data |
 | Sparse | Sparse vectors such as BM25 |
 
@@ -105,7 +105,7 @@ flowchart TB
     clients["<b>Clients</b><br/>Python and Go in process · JavaScript and Rust over HTTP"]
     servers["<b>Servers</b><br/>REST · gRPC · dashboard"]
     query["<b>Query layer</b><br/>vector search · SQL · Cypher · hybrid text and vector"]
-    indexes["<b>Indexes</b><br/>HNSW · IVF family · DiskANN · IVFDisk · PQ · LSH · Flat · KD-Tree · Sparse"]
+    indexes["<b>Indexes</b><br/>HNSW · IVF family · DiskANN · IVFDisk · PQ · LSH · RaBitQ · Flat · KD-Tree · Sparse"]
     storage["<b>Storage</b><br/>write-ahead log · snapshots · tiering · value log"]
     compute["<b>Compute</b><br/>SIMD kernels · optional CUDA"]
 
@@ -162,7 +162,7 @@ For a web dashboard with the PyPI package, call `serve_with_dashboard(db)` and o
 |-------|--------|
 | Start here | [Usage](docs/usage.md) · [Python bindings](docs/python_bindings.md) · [C API guide](docs/c_api_guide.md) · [API reference](docs/api_reference.md) |
 | Operate | [Deployment](docs/deployment.md) · [Security](docs/security.md) · [Performance](docs/performance.md) · [Troubleshooting](docs/troubleshooting.md) |
-| Internals | [Architecture](docs/architecture.md) · [Lock ordering](docs/lock_ordering.md) · [Build and test](docs/build_and_test.md) |
+| Internals | [Architecture](docs/architecture.md) · [Lock ordering](docs/lock_ordering.md) · [Build and test](docs/build_and_test.md) · [Benchmarks](docs/performance.md#benchmark-results) |
 | Contribute | [Contributing](CONTRIBUTING.md) |
 
 The LLM and embedding tests need API keys; the [build and test guide](docs/build_and_test.md#environment-variables) lists them.

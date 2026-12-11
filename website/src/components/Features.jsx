@@ -11,8 +11,8 @@ const features = [
     tags: ['k-NN', 'BM25', 'ColBERT', 'SQL'],
   },
   {
-    name: '8 Index Types',
-    text: 'HNSW, IVF-PQ, IVF-Flat, DiskANN, Flat, KD-Tree, LSH, Sparse. Auto-index suggestion for your workload.',
+    name: '13 Index Types',
+    text: 'HNSW, the IVF family, DiskANN, IVFDisk, PQ, RaBitQ, LSH, Flat, KD-Tree and Sparse. Auto-index suggestion for your workload.',
     tags: ['HNSW', 'DiskANN', 'IVF-PQ'],
   },
   {

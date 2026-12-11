@@ -35,7 +35,7 @@ export default function Performance() {
         <div className="num-label">QPS</div>
       </div>
       <div className="num-item" style={{ opacity: isReduced ? 1 : 0 }}>
-        <div className="num-val">8</div>
+        <div className="num-val">13</div>
         <div className="num-label">Index Types</div>
       </div>
       <div className="num-item" style={{ opacity: isReduced ? 1 : 0 }}>
