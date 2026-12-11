@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "schema/tiered_tenant.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -138,8 +139,10 @@ static int test_list_tenants(void) {
 }
 
 static int test_save_load(void) {
-    const char *path = "tmp_tiered_test.bin";
-    remove(path);
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "tmp_tiered_test", ".bin");
+    const char *path = path_buf;
+    gv_test_remove_db(path);
 
     GV_TieredManager *mgr = tiered_create(NULL);
     ASSERT(mgr != NULL, "create");
@@ -157,7 +160,7 @@ static int test_save_load(void) {
     ASSERT(info.tier == GV_TIER_DEDICATED, "tier should be DEDICATED after load");
 
     tiered_destroy(loaded);
-    remove(path);
+    gv_test_remove_db(path);
     return 0;
 }
 

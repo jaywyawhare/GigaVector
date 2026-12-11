@@ -70,7 +70,7 @@ static const char *get_env_api_key(const char *env_var) {
 }
 
 void test_memory_extraction_llm(void) {
-    GV_Database *db = db_open("test_memory_llm.db", 384, GV_INDEX_TYPE_HNSW);
+    GV_Database *db = db_open(NULL, 384, GV_INDEX_TYPE_HNSW);
     if (db == NULL) {
         return;
     }
@@ -186,7 +186,7 @@ void test_memory_extraction_real_api(void) {
         return;
     }
     
-    GV_Database *db = db_open("test_memory_llm_real.db", 384, GV_INDEX_TYPE_HNSW);
+    GV_Database *db = db_open(NULL, 384, GV_INDEX_TYPE_HNSW);
     if (db == NULL) {
         return;
     }

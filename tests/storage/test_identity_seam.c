@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include "storage/database.h"
+#include "../test_tmp.h"
 
 static int failures = 0;
 #define ASSERT(cond, msg) do { \
@@ -45,10 +46,12 @@ int main(void) {
     db_close(db);
 
     /* file-backed: sidecar round-trip */
-    const char *path = "test_identity_seam.db";
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "test_identity_seam", ".db");
+    const char *path = path_buf;
     char idspath[256];
     snprintf(idspath, sizeof(idspath), "%s.ids", path);
-    unlink(path); unlink(idspath);
+    gv_test_remove_db(path);
 
     GV_Database *fdb = db_open(path, D, GV_INDEX_TYPE_HNSW);
     ASSERT(fdb != NULL, "file db_open");
@@ -65,9 +68,7 @@ int main(void) {
     ASSERT(db_get_index_by_id(rdb, "docX:0001", &ri) == 0 && ri == 1,
            "id map survived save/load (docX:0001 -> 1)");
     db_close(rdb);
-    unlink(path); unlink(idspath);
-    char walpath[256];
-    snprintf(walpath, sizeof(walpath), "%s.wal", path); unlink(walpath);
+    gv_test_remove_db(path);
 
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL IDENTITY-SEAM TESTS PASSED\n", failures);
     return failures ? 1 : 0;

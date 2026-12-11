@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "admin/timetravel.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -159,8 +160,10 @@ static int test_gc(void) {
 }
 
 static int test_save_load(void) {
-    const char *path = "tmp_timetravel_test.bin";
-    remove(path);
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "tmp_timetravel_test", ".bin");
+    const char *path = path_buf;
+    gv_test_remove_db(path);
 
     GV_TimeTravelManager *mgr = tt_create(NULL);
     ASSERT(mgr != NULL, "create");
@@ -183,7 +186,7 @@ static int test_save_load(void) {
     ASSERT(count == 2, "loaded should have 2 versions");
 
     tt_destroy(loaded);
-    remove(path);
+    gv_test_remove_db(path);
     return 0;
 }
 

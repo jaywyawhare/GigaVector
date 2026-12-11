@@ -4,6 +4,7 @@
 #include <math.h>
 #include <unistd.h>
 #include "gigavector.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond) do { if (!(cond)) { fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); return -1; } } while (0)
 
@@ -220,10 +221,12 @@ static int test_lsh_db_integration(void) {
 }
 
 static int test_lsh_save_load(void) {
-    const char *filepath = "test_lsh_save.db";
+    char filepath_buf[512];
+    gv_test_make_temp_path(filepath_buf, sizeof(filepath_buf), "test_lsh_save", ".db");
+    const char *filepath = filepath_buf;
     const size_t dim = 8;
 
-    unlink(filepath);
+    gv_test_remove_db(filepath);
 
     GV_Database *db = db_open(NULL, dim, GV_INDEX_TYPE_LSH);
     if (db == NULL) {
@@ -253,7 +256,7 @@ static int test_lsh_save_load(void) {
     gv_search_results_free(results, (size_t)count);
     db_close(db2);
 
-    unlink(filepath);
+    gv_test_remove_db(filepath);
 
     return 0;
 }

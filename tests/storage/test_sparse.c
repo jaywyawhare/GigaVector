@@ -4,6 +4,7 @@
 #include <math.h>
 
 #include "gigavector.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
     do {                          \
@@ -145,8 +146,10 @@ static int test_sparse_empty_query(void) {
 }
 
 static int test_sparse_persistence(void) {
-    const char *path = "tmp_sparse_db.bin";
-    remove(path);
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "tmp_sparse_db", ".bin");
+    const char *path = path_buf;
+    gv_test_remove_db(path);
     
     GV_Database *db = db_open(path, 100, GV_INDEX_TYPE_SPARSE);
     if (db == NULL) {
@@ -157,19 +160,19 @@ static int test_sparse_persistence(void) {
     float values[3] = {1.0f, 2.0f, 3.0f};
     if (db_add_sparse_vector(db, indices, values, 3, 100, NULL, NULL) != 0) {
         db_close(db);
-        remove(path);
+        gv_test_remove_db(path);
         return 0;
     }
     if (db_save(db, NULL) != 0) {
         db_close(db);
-        remove(path);
+        gv_test_remove_db(path);
         return 0;
     }
     db_close(db);
     
     GV_Database *db2 = db_open(path, 100, GV_INDEX_TYPE_SPARSE);
     if (db2 == NULL) {
-        remove(path);
+        gv_test_remove_db(path);
         return 0;
     }
     
@@ -180,7 +183,7 @@ static int test_sparse_persistence(void) {
     ASSERT(n >= 0, "search after reload");
     
     db_close(db2);
-    remove(path);
+    gv_test_remove_db(path);
     return 0;
 }
 

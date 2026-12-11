@@ -4,6 +4,7 @@
 #include <math.h>
 
 #include "gigavector.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
     do {                          \
@@ -149,8 +150,10 @@ static int test_ivfpq_range_search(void) {
 }
 
 static int test_ivfpq_persistence(void) {
-    const char *path = "tmp_ivfpq_db.bin";
-    remove(path);
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "tmp_ivfpq_db", ".bin");
+    const char *path = path_buf;
+    gv_test_remove_db(path);
     
     GV_Database *db = db_open(path, 8, GV_INDEX_TYPE_IVFPQ);
     if (db == NULL) {
@@ -166,26 +169,26 @@ static int test_ivfpq_persistence(void) {
     
     if (db_ivfpq_train(db, train_data, 256, 8) != 0) {
         db_close(db);
-        remove(path);
+        gv_test_remove_db(path);
         return 0;
     }
     
     float v[8] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
     if (db_add_vector(db, v, 8) != 0) {
         db_close(db);
-        remove(path);
+        gv_test_remove_db(path);
         return 0;
     }
     if (db_save(db, NULL) != 0) {
         db_close(db);
-        remove(path);
+        gv_test_remove_db(path);
         return 0;
     }
     db_close(db);
     
     GV_Database *db2 = db_open(path, 8, GV_INDEX_TYPE_IVFPQ);
     if (db2 == NULL) {
-        remove(path);
+        gv_test_remove_db(path);
         return 0;
     }
     
@@ -195,7 +198,7 @@ static int test_ivfpq_persistence(void) {
     ASSERT(n >= 0, "search after reload");
     gv_search_results_free(res, n > 0 ? (size_t)n : 0);
     db_close(db2);
-    remove(path);
+    gv_test_remove_db(path);
     return 0;
 }
 

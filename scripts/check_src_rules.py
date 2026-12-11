@@ -7,7 +7,8 @@
   * no non-reentrant libc calls (localtime, strtok, ...);
   * no raw libc allocator calls outside the allocator itself;
   * every gv_* function the Python FFI declares has a C definition;
-  * TCP clients connect through gv_net_connect (core/net_io.h).
+  * TCP clients connect through gv_net_connect (core/net_io.h);
+  * tests put database files under the temp dir (tests/test_tmp.h), never cwd.
 
     python3 scripts/check_src_rules.py            # whole tree
     python3 scripts/check_src_rules.py FILE...    # specific files
@@ -183,6 +184,21 @@ def check_ffi_bindings(cdef: Path, sources: list[Path]) -> list[str]:
             for name in sorted(declared - defined)]
 
 
+TEST_CWD_PATH = re.compile(
+    r'(?:const\s+char\s*\*\s*\w+\s*=\s*|\bdb_open\(\s*)"[^"/]+\.(?:db|bin|wal)"')
+
+
+def check_test_paths(sources: list[Path]) -> list[str]:
+    """Tests must not create database files relative to the working directory."""
+    errs = []
+    for path in sources:
+        rel = path.relative_to(ROOT).as_posix()
+        for no, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if TEST_CWD_PATH.search(line):
+                errs.append(f"{rel}:{no}: database path in cwd; use gv_test_make_temp_path")
+    return errs
+
+
 def main(argv: list[str]) -> int:
     """Check the given files, or every .c/.h under src/ and include/ plus the FFI."""
     if argv[1:]:
@@ -193,6 +209,7 @@ def main(argv: list[str]) -> int:
     errs = [e for p in paths for e in check_file(p)]
     if not argv[1:]:
         errs += check_ffi_bindings(FFI_CDEF, sorted((ROOT / "src").rglob("*.c")))
+        errs += check_test_paths(sorted((ROOT / "tests").rglob("*.c")))
     for e in errs:
         print(e)
     if errs:

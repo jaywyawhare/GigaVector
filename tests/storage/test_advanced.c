@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "gigavector.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
     do {                          \
@@ -14,8 +15,10 @@
     } while (0)
 
 static int test_open_from_memory(void) {
-    const char *path = "tmp_memory_test.bin";
-    remove(path);
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "tmp_memory_test", ".bin");
+    const char *path = path_buf;
+    gv_test_remove_db(path);
     
     GV_Database *db1 = db_open(path, 3, GV_INDEX_TYPE_KDTREE);
     ASSERT(db1 != NULL, "create db");
@@ -47,13 +50,15 @@ static int test_open_from_memory(void) {
     gv_free(data);
     db_close(db1);
     db_close(db2);
-    remove(path);
+    gv_test_remove_db(path);
     return 0;
 }
 
 static int test_open_mmap(void) {
-    const char *path = "tmp_mmap_test.bin";
-    remove(path);
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "tmp_mmap_test", ".bin");
+    const char *path = path_buf;
+    gv_test_remove_db(path);
     
     GV_Database *db1 = db_open(path, 3, GV_INDEX_TYPE_KDTREE);
     ASSERT(db1 != NULL, "create db");
@@ -73,7 +78,7 @@ static int test_open_mmap(void) {
         db_close(db2);
     }
     
-    remove(path);
+    gv_test_remove_db(path);
     return 0;
 }
 

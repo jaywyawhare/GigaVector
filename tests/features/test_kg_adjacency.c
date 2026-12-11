@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "features/knowledge_graph.h"
+#include "../test_tmp.h"
 
 static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
@@ -126,7 +127,9 @@ int main(void) {
     ASSERT(s.n == 0, "merged-away Y has no hops");
 
     /* --- persistence: adjacency rebuilt on load ----------------------- */
-    const char *path = "test_kg_adj.db";
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "test_kg_adj", ".db");
+    const char *path = path_buf;
     ASSERT(kg_save(kg, path) == 0, "kg_save");
     kg_destroy(kg);
     kg = kg_load(path);
@@ -136,7 +139,7 @@ int main(void) {
         ASSERT(s.n == 2 && has_id(&s, Z) && has_id(&s, W),
                "loaded: X incoming from Z and W (adjacency rebuilt)");
     }
-    remove(path);
+    gv_test_remove_db(path);
 
     kg_destroy(kg);
 

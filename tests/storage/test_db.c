@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "gigavector.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
     do {                          \
@@ -38,10 +39,12 @@ static int test_add_and_search(void) {
 }
 
 static int test_save_load_and_wal(void) {
-    const char *path = "tmp_db.bin";
-    const char *wal_path = "tmp_db.bin.wal";
-    remove(path);
-    remove(wal_path);
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "tmp_db", ".bin");
+    const char *path = path_buf;
+    char wal_path[528];
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+    gv_test_remove_db(path);
 
     GV_Database *db = db_open(path, 2, GV_INDEX_TYPE_KDTREE);
     ASSERT(db != NULL, "open with path");
@@ -62,8 +65,7 @@ static int test_save_load_and_wal(void) {
     gv_search_results_free(res, (size_t)n);
     db_close(db2);
 
-    remove(path);
-    remove(wal_path);
+    gv_test_remove_db(path);
     return 0;
 }
 
@@ -342,10 +344,12 @@ static int test_error_handling(void) {
 }
 
 static int test_wal_operations(void) {
-    const char *path = "tmp_wal_test.bin";
-    const char *wal_path = "tmp_wal_test.bin.wal";
-    remove(path);
-    remove(wal_path);
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "tmp_wal_test", ".bin");
+    const char *path = path_buf;
+    char wal_path[528];
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+    gv_test_remove_db(path);
     
     GV_Database *db = db_open(path, 2, GV_INDEX_TYPE_KDTREE);
     ASSERT(db != NULL, "db open");
@@ -359,8 +363,7 @@ static int test_wal_operations(void) {
     
     db_close(db);
     
-    remove(path);
-    remove(wal_path);
+    gv_test_remove_db(path);
     return 0;
 }
 

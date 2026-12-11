@@ -73,12 +73,7 @@ static inline int gv_test_mkstemp(char *buf, size_t size, const char *stem) {
 #endif
 }
 
-/*
- * Recursively remove a directory tree (or a single file). Portable: uses a
- * manual directory walk (readdir + unlink/rmdir) on POSIX and FindFirstFile on
- * Windows. Best-effort - ignores errors so it is safe to call in test teardown
- * even if the path is already gone. Returns 0 on success, -1 on failure.
- */
+/** @brief Remove a file or directory tree, ignoring paths that are already gone. */
 #ifdef _WIN32
 #include <windows.h>
 static inline int gv_test_rmrf(const char *path) {
@@ -138,15 +133,17 @@ static inline int gv_test_rmrf(const char *path) {
 }
 #endif
 
+/** @brief Remove a database file and every sidecar the library writes next to it. */
 static inline void gv_test_remove_db(const char *path) {
-    if (path == NULL || !*path) {
-        return;
-    }
-    remove(path);
-    char wal_path[512];
-    int n = snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
-    if (n > 0 && (size_t)n < sizeof(wal_path)) {
-        remove(wal_path);
+    static const char *const sidecars[] = {
+        "", ".wal", ".wal.ckptgen", ".wal.repl", ".lock", ".ids", ".tmp",
+        ".graph", ".gc", ".diskann", ".ivfdisk", ".manifest.json",
+    };
+    if (path == NULL || !*path) return;
+    for (size_t i = 0; i < sizeof(sidecars) / sizeof(sidecars[0]); ++i) {
+        char p[512];
+        int n = snprintf(p, sizeof(p), "%s%s", path, sidecars[i]);
+        if (n > 0 && (size_t)n < sizeof(p)) remove(p);
     }
 }
 

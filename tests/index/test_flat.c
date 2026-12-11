@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "gigavector.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
     do {                          \
@@ -242,8 +243,10 @@ static int test_flat_update(void) {
 }
 
 static int test_flat_save_load(void) {
-    const char *path = "test_flat_save.db";
-    remove(path);
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "test_flat_save", ".db");
+    const char *path = path_buf;
+    gv_test_remove_db(path);
 
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db open with flat index");
@@ -270,7 +273,7 @@ static int test_flat_save_load(void) {
 
     gv_search_results_free(results, (size_t)n);
     db_close(db2);
-    unlink(path);
+    gv_test_remove_db(path);
     return 0;
 }
 
