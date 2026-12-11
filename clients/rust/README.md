@@ -19,11 +19,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Default pool: up to 8 idle keep-alive connections.
     let client = Client::new("http://localhost:6969")?;
 
-    client.add_vector(&[0.1, 0.2, 0.3, 0.4], &[("tag", "red")])?;
+    let id = client.add_vector(&[0.1, 0.2, 0.3, 0.4], &[("tag", "red")])?;
+    println!("inserted at index {id}");
 
     let hits = client.search(&[0.1, 0.2, 0.3, 0.4], 5, Distance::Euclidean)?;
     for h in hits {
-        println!("distance={} metadata={:?}", h.distance, h.metadata);
+        println!("index={} distance={} metadata={:?}", h.index, h.distance, h.metadata);
     }
 
     let stats = client.stats()?;
@@ -51,7 +52,7 @@ let client = Client::builder("http://localhost:6969")
 | --- | --- |
 | `health()` | `GET /health` |
 | `stats()` | `GET /stats` |
-| `add_vector(data, metadata)` | `POST /vectors` |
+| `add_vector(data, metadata)` returns the new index | `POST /vectors` |
 | `search(query, k, distance)` | `POST /search` |
 | `range_search(query, radius, max, distance)` | `POST /search/range` |
 | `save(path)` | `POST /save` |
@@ -74,4 +75,8 @@ fresh connection. `client.pooled_connections()` reports the current idle count.
 ```sh
 cargo test     # unit tests (JSON, HTTP framing, pool) - no server needed
 cargo clippy   # lint-clean
+GV_URL=http://localhost:18080 GV_API_KEY=key cargo test   # also run tests/live.rs
 ```
+
+`make clients-test` at the repository root starts a throwaway server and runs the
+live tests for this client and the JavaScript one.

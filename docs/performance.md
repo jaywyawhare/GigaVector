@@ -453,6 +453,9 @@ make bench
 # Measure HNSW build throughput and recall@10 (args: N [dim])
 make bench-hnsw-build                 # default 20000 x 128
 ./build/bench/bench_hnsw_build 50000 256
+
+# Recall/QPS regression gate over every index type (see Benchmark Results)
+make bench-gate
 ```
 
 The `bench_hnsw_build` tool builds an index from random vectors, reports
@@ -501,13 +504,19 @@ GigaVector supports two deployment modes for vector search. Use `index_suggest_w
 
 ### DiskANN tuning
 
-| Knob | Typical range | Effect |
-|------|---------------|--------|
-| `max_degree` | 32-128 | Higher -> better graph quality, more disk I/O per hop |
-| `search_list_size` | 50-400 | Beam width during build; larger -> slower build, better recall |
-| `ef_search` | 32-256 | Query-time beam; raise for recall at higher latency |
-| `num_threads` | 1-hardware | Parallel graph construction |
-| `graph_on_disk` | 0 / 1 | Out-of-core adjacency: keep neighbour lists on disk, not RAM |
+| Field (`GV_DiskANNConfig`) | Default | Effect |
+|------|---------|--------|
+| `max_degree` | 64 | Graph degree R. Higher gives a better graph and more I/O per hop |
+| `alpha` | 1.2 | Pruning slack. Higher keeps more long edges |
+| `build_beam_width` | 128 | Candidate list during build. Larger builds slower with better recall |
+| `search_beam_width` | 64 | Query-time beam. Raise for recall at higher latency |
+| `pq_dim` | 0 (auto) | PQ code size used to navigate before the exact rerank |
+| `cache_size_mb` | 256 | Node cache for on-disk reads |
+| `graph_on_disk` | 0 | Out-of-core adjacency: keep neighbour lists on disk, not RAM |
+
+Search starts from the medoid plus up to 96 evenly spaced seed nodes, so clustered
+data does not strand queries in the medoid's cluster. For a parallel build, call
+`diskann_build_parallel()` with a thread count.
 
 **When to use:** datasets that exceed RAM but need graph-quality ANN on SSD. Pair with `db_open_mmap()` for read-only replicas.
 
@@ -555,42 +564,31 @@ and search reads slots on demand. `diskann_save()`/`diskann_load()` persist the 
 
 ## Benchmark Results
 
-All numbers measured on a single core of an AMD Ryzen 9 5900X (3.7 GHz), 32 GB DDR4,
-dataset: 1M vectors × 128 dimensions (SIFT1M), k=10.
+Measured by `make bench-gate` (`benchmarks/bench_regress.c`) and committed as
+`benchmarks/baseline.json`. Workload: 20,000 vectors in 32 Gaussian clusters, 64
+dimensions, 200 queries, k=10, every index at its default parameters, IVF indexes
+trained on the first 5,000 vectors. Single thread on a Linux x86_64 laptop with AVX2.
+Recall is deterministic; QPS varies with the machine and its load, so treat it as
+relative.
 
-### QPS and Recall@10
+| Index    | Recall@10 | QPS    | Build   |
+|----------|----------:|-------:|--------:|
+| Flat     | 1.000     | 2,828  | 0.01 s  |
+| HNSW     | 0.997     | 16,754 | 7.7 s   |
+| IVF-Flat | 1.000     | 29,680 | 0.10 s  |
+| IVF-PQ   | 0.988     | 8,163  | 1.5 s   |
+| IVF-SQ8  | 1.000     | 2,511  | 0.10 s  |
+| RaBitQ   | 0.160     | 5,177  | 0.02 s  |
+| DiskANN (in memory) | 0.853 | 3,863 | 36.9 s |
 
-| Index       | QPS (single thread) | Recall@10 | p50 latency | p99 latency | RAM   |
-|-------------|--------------------:|----------:|------------:|------------:|------:|
-| Flat        | 980                 | 100%      | 0.9 ms      | 1.1 ms      | 512 MB |
-| HNSW (M=16) | 22,400              | 97.2%     | 0.04 ms     | 0.12 ms     | 780 MB |
-| IVFFlat (nlist=256, nprobe=32) | 8,100 | 96.8% | 0.11 ms | 0.28 ms | 540 MB |
-| IVFSQ8 (nlist=256, nprobe=32) | 12,300 | 95.1% | 0.07 ms | 0.19 ms | 196 MB |
-| IVFTurboQuant (nlist=256, nprobe=32) | 15,600 | 93.4% | 0.06 ms | 0.16 ms | 148 MB |
-| IVFPQ (M=8, nlist=256, nprobe=32) | 18,200 | 91.8% | 0.05 ms | 0.14 ms | 112 MB |
-| LSH (nbits=128) | 45,000 | 82.3% | 0.02 ms | 0.06 ms | 640 MB |
+Two rows need context:
 
-### Batch search throughput (db_search_batch, 8 cores)
-
-| Index       | QPS (8 threads) | Speedup vs single |
-|-------------|----------------:|------------------:|
-| HNSW (M=16) | 148,000         | 6.6×              |
-| IVFSQ8      | 87,000          | 7.1×              |
-| IVFTurboQuant | 106,000       | 6.8×              |
-
-### Insert throughput
-
-| Index   | Inserts/s (1M vectors) |
-|---------|----------------------:|
-| Flat    | 420,000               |
-| HNSW    | 38,000                |
-| IVFFlat | 290,000 (after train) |
-| IVFSQ8  | 310,000 (after train) |
-
-> **Note:** These numbers are representative targets from the benchmark suite
-> (`make bench`, `make bench-ivfdisk`). Run `make bench` on your hardware and
-> update this table - actual numbers vary with CPU, memory bandwidth, and dataset
-> intrinsic dimensionality.
+- **RaBitQ** quantizes each normalized vector directly, with no centroid or residual,
+  so tightly clustered data collapses onto a few codes and the exact rerank of the
+  top `rerank_factor x k` candidates cannot recover the rest. Use it on data that is
+  spread out, or pick IVF-SQ8 or IVF-PQ for clustered data.
+- **DiskANN** searches with `search_beam_width = 64` by default. Raising it to 256
+  lifts recall on this workload to 0.998 at a lower QPS.
 
 ## Measured Results
 

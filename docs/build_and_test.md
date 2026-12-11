@@ -4,6 +4,7 @@
 
 1. **Build Tools:**
    - Linux: `gcc`, `make`, `cmake`, `libcurl-dev`
+   - Optional: `libmicrohttpd-dev` for the REST server, `libssl-dev` for TLS and encrypted backups
    - macOS: Xcode CLT + `brew install cmake curl`
    - Windows (source builds only): [MSYS2](https://www.msys2.org/) with `mingw-w64-x86_64-gcc`, `mingw-w64-x86_64-cmake`, `mingw-w64-x86_64-make` and `C:\msys64\mingw64\bin` on `PATH`. PyPI wheel users need nothing extra.
 
@@ -193,9 +194,11 @@ Options (pass as `-D<OPTION>=ON|OFF`):
 | `ENABLE_NATIVE_OPTIMIZATIONS` | OFF | `-march=native -mtune=native` |
 | `ENABLE_TCALLOC` | ON | Make the built-in slab allocator the default (`GV_ALLOC=libc` opts out at runtime) |
 
-The HTTP REST server is compiled in only when CMake finds libmicrohttpd
-(`libmicrohttpd-dev` on Debian/Ubuntu); the configure step prints whether it is enabled.
-The plain `make lib` build does not enable it.
+The HTTP REST server is compiled in only when libmicrohttpd is installed
+(`libmicrohttpd-dev` on Debian/Ubuntu). CMake prints whether it is enabled; `make`
+detects it through `pkg-config`, the same way it detects OpenSSL for TLS and AES-GCM
+backups. Without it, `make gvserver` builds a server that exits with
+"libmicrohttpd not available".
 
 ## Using a Local Build from Python
 
@@ -238,6 +241,52 @@ make python-test
 # Run with verbose output
 make python-test-comprehensive
 ```
+
+Both targets build the library first and point `GIGAVECTOR_LIB` at it, so a stale
+`libGigaVector.so` next to the package cannot shadow the fresh build.
+
+## Client Tests
+
+```bash
+make clients-test
+```
+
+Builds `gvserver`, starts it on a temporary database (port `GV_TEST_PORT`, default
+18080), and runs the JavaScript (`node --test`) and Rust (`cargo test`, `cargo clippy
+-D warnings`) clients against it. Needs Node 18+, a Rust toolchain and libmicrohttpd.
+Without `GV_URL` set, the clients' own test suites skip the live tests.
+
+## Running CI Locally
+
+```bash
+make ci-local
+```
+
+Runs every push-CI step this machine can run, one at a time, and stops at the first
+failure: library build, export check, C and Python tests, DST, corruption tests,
+source lints, Quint, CBMC smoke, ITF replay, fuzz corpus, `make cppcheck`,
+`make clang-tidy`, `make clients-test` and the `-Werror` build. Only the macOS and
+Windows jobs stay CI-only. Each step is also a target of its own; `cppcheck` and
+`clang-tidy` take `CPPCHECK_JOBS` / `CLANG_TIDY_JOBS` (default 2).
+
+## Benchmark Gate
+
+```bash
+make bench-gate
+```
+
+Runs `benchmarks/bench_regress.c` (20k clustered 64-dim vectors, 200 queries, k=10)
+over Flat, HNSW, IVF-Flat, IVF-PQ, IVF-SQ8, RaBitQ and DiskANN, writes
+`build/bench/regress.json`, and compares recall with `benchmarks/baseline.json`.
+A recall drop larger than 0.02 fails. QPS depends on the machine, so it is gated only
+when asked:
+
+```bash
+make bench-gate BENCH_GATE_ARGS="--qps-tol 0.3"   # also fail on a >30% QPS drop
+make bench-gate BENCH_GATE_ARGS=--update          # record a new baseline
+```
+
+The Bench workflow runs it every Monday and on demand.
 
 ## Advanced Testing
 
