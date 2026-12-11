@@ -77,6 +77,7 @@ static ssize_t pwrite(int fd, const void *buf, size_t count, long long offset) {
 #define DISKANN_DEFAULT_SEARCH_BW 64
 #define DISKANN_DEFAULT_CACHE_MB  256
 #define DISKANN_DEFAULT_SECTOR    GV_DISK_SECTOR_SIZE_DEFAULT
+#define DISKANN_ENTRY_SEEDS       96  /**< Evenly strided extra entry points; one medoid strands queries on clustered data. */
 #define DISKANN_PQ_NBITS          8
 #define DISKANN_PQ_KSUB           256  /* 2^8 */
 #define DISKANN_INITIAL_CAPACITY  1024
@@ -1263,7 +1264,7 @@ static size_t diskann_compute_medoid(const float *data, size_t count, size_t dim
 }
 
 /**
- * Beam search starting from medoid. Returns indices of visited nodes sorted by
+ * Beam search from the medoid plus strided seed nodes. Returns indices of visited nodes sorted by
  * distance to query. The visited array is caller-allocated and sized to max_visited.
  * Returns the number of results written to visited[].
  */
@@ -1332,6 +1333,23 @@ static int diskann_greedy_search(const GV_DiskANNIndex *index, const float *quer
     candidates[0].expanded = 0;
     cand_count = 1;
     seen[start / 64] |= (1ULL << (start % 64));
+
+    size_t seeds = index->count < DISKANN_ENTRY_SEEDS ? index->count : DISKANN_ENTRY_SEEDS;
+    for (size_t j = 0; j < seeds; j++) {
+        size_t id = j * index->count / seeds;
+        uint64_t bit = 1ULL << (id % 64);
+        if ((seen[id / 64] & bit) || (index->deleted_count && index->nodes[id].deleted)) continue;
+        seen[id / 64] |= bit;
+        float d;
+        if (lut) {
+            d = diskann_pq_lut_distance(&index->pq, lut, codes + id * code_m);
+        } else if (diskann_disk_read_vector((GV_DiskANNIndex *)index, id, vec_buf) == 0) {
+            d = diskann_distance(index, query, vec_buf);
+        } else {
+            continue;
+        }
+        diskann_cand_insert(candidates, &cand_count, keep, id, d);
+    }
 
     size_t result_count = 0;
 
