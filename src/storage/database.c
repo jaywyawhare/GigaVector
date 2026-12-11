@@ -759,10 +759,6 @@ GV_IndexType index_suggest_with_budget(size_t dimension, size_t expected_count,
         size_t estimated = expected_count * bpv;
         size_t threshold = (size_t)((double)max_memory_bytes * GV_INDEX_SUGGEST_RAM_THRESHOLD_RATIO);
         if (estimated > threshold) {
-            /* Both large-scale cases map to IVFDISK: it is fully wired through
-             * db_open/save/load/add/search. DISKANN is a standalone API not
-             * openable via db_open, so suggesting it here would hand callers an
-             * index type db_open cannot build (silently-dead database). */
             return GV_INDEX_TYPE_IVFDISK;
         }
     }

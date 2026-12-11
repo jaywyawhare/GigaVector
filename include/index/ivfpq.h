@@ -22,7 +22,7 @@ typedef struct {
     int use_cosine;     /**< Treat vectors as cosine (normalize query; LUT uses dot). */
     int use_scalar_quant; /**< Enable scalar quantization for memory reduction (default: 0) */
     GV_ScalarQuantConfig scalar_quant_config; /**< Scalar quantization config if enabled */
-    float oversampling_factor; /**< Oversampling factor for candidate selection (e.g., 2.0 = 2x k candidates, default: 1.0) */
+    float oversampling_factor; /**< Oversampling factor for candidate selection (e.g., 2.0 = 2x k candidates, default: 3.0) */
     int use_opq;        /**< Learn an OPQ rotation on residuals for higher recall. Ignored when use_cosine or use_scalar_quant is set. */
 } GV_IVFPQConfig;
 

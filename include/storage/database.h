@@ -281,7 +281,7 @@ size_t index_suggest_bytes_per_vector(size_t dimension, size_t metadata_bytes_pe
  *
  * When @p max_memory_bytes is non-zero and estimated dataset size exceeds
  * @ref GV_INDEX_SUGGEST_RAM_THRESHOLD_RATIO of the budget, returns
- * @c GV_INDEX_TYPE_IVFDISK or @c GV_INDEX_TYPE_DISKANN instead of in-memory types.
+ * @c GV_INDEX_TYPE_IVFDISK instead of an in-memory type.
  *
  * @param max_memory_bytes RAM budget in bytes; 0 disables RAM-aware selection.
  * @param bytes_per_vector Bytes per vector estimate; 0 derives from @p dimension.
