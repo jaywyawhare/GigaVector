@@ -45,6 +45,12 @@ ifeq ($(origin OPENSSL_LIBS),undefined)
   OPENSSL_LIBS := $(if $(OPENSSL_FLAGS),$(or $(shell pkg-config --libs openssl 2>/dev/null),-lssl -lcrypto),)
 endif
 ONNX_FLAGS ?=
+ifeq ($(origin MHD_FLAGS),undefined)
+  MHD_FLAGS := $(shell pkg-config --exists libmicrohttpd 2>/dev/null && echo -DHAVE_MICROHTTPD $$(pkg-config --cflags libmicrohttpd 2>/dev/null))
+endif
+ifeq ($(origin MHD_LIBS),undefined)
+  MHD_LIBS := $(if $(MHD_FLAGS),$(or $(shell pkg-config --libs libmicrohttpd 2>/dev/null),-lmicrohttpd),)
+endif
 EXTRA_CFLAGS ?=
 # Memory allocator: the custom slab allocator (gv_tcalloc) is the default. Build
 # with ALLOC_FLAGS= to ship libc instead, or override at runtime with GV_ALLOC=libc.
@@ -53,8 +59,8 @@ ifeq ($(origin URING_CFLAGS),undefined)
   URING_CFLAGS := $(shell pkg-config --exists liburing 2>/dev/null && echo -DGV_HAVE_LIBURING)
 endif
 URING_LIBS  := $(if $(URING_CFLAGS),-luring,)
-CFLAGS  := $(BASE_CFLAGS) $(SIMD_FLAGS) $(HARDENING_FLAGS) $(CURL_FLAGS) $(OPENSSL_FLAGS) $(ONNX_FLAGS) $(ALLOC_FLAGS) $(URING_CFLAGS) $(EXTRA_CFLAGS)
-LDFLAGS := $(HARDENING_LDFLAGS) -lm -pthread $(CURL_LIBS) $(OPENSSL_LIBS)
+CFLAGS  := $(BASE_CFLAGS) $(SIMD_FLAGS) $(HARDENING_FLAGS) $(CURL_FLAGS) $(OPENSSL_FLAGS) $(MHD_FLAGS) $(ONNX_FLAGS) $(ALLOC_FLAGS) $(URING_CFLAGS) $(EXTRA_CFLAGS)
+LDFLAGS := $(HARDENING_LDFLAGS) -lm -pthread $(CURL_LIBS) $(OPENSSL_LIBS) $(MHD_LIBS)
 
 BUILD_DIR   := build
 SRC_DIR     := src
@@ -267,14 +273,13 @@ profile-e2e:
 
 # Symbol-level hot path via callgrind (no instrumentation needed). Smaller
 # default workload since callgrind is ~50x slower.
-# As profile-e2e but builds the lib with the embedded REST server enabled
-# (-DHAVE_MICROHTTPD + -lmicrohttpd) so the "12.server" phase runs end-to-end
-# HTTP requests. Needs libmicrohttpd-dev installed.
+# As profile-e2e but forces the embedded REST server on so the "12.server"
+# phase runs end-to-end HTTP requests. Needs libmicrohttpd-dev installed.
 .PHONY: profile-e2e-server
 profile-e2e-server:
 	@rm -f $(OBJ_DIR)/core/memory.o $(OBJ_DIR)/api/server.o $(OBJ_DIR)/api/rest_handlers.o $(STATIC_LIB) $(SHARED_LIB)
-	@$(MAKE) lib EXTRA_CFLAGS="-DGV_PROFILE_ALLOC -DHAVE_MICROHTTPD" SIMD_FLAGS="-mavx2 -mfma" LDFLAGS="$(LDFLAGS) -lmicrohttpd"
-	@$(MAKE) $(BENCH_DIR)/profile_e2e EXTRA_CFLAGS="-DGV_PROFILE_ALLOC -DHAVE_MICROHTTPD" SIMD_FLAGS="-mavx2 -mfma"
+	@$(MAKE) lib EXTRA_CFLAGS="-DGV_PROFILE_ALLOC" MHD_FLAGS=-DHAVE_MICROHTTPD MHD_LIBS=-lmicrohttpd SIMD_FLAGS="-mavx2 -mfma"
+	@$(MAKE) $(BENCH_DIR)/profile_e2e EXTRA_CFLAGS="-DGV_PROFILE_ALLOC" MHD_FLAGS=-DHAVE_MICROHTTPD MHD_LIBS=-lmicrohttpd SIMD_FLAGS="-mavx2 -mfma"
 	@echo "=== e2e profiler (with REST server) ==="
 	@LD_LIBRARY_PATH=$(LIB_DIR) $(BENCH_DIR)/profile_e2e $(PROF_ARGS)
 
@@ -891,7 +896,7 @@ cbmc-smoke: lib
 	  b=$(BUILD_DIR)/cbmc-$$(basename $$h .c); \
 	  printf '  %-40s' $$h; \
 	  $(CC) -O0 -g -Wall -Wextra -Iinclude $$h -o $$b $(LIB_DIR)/lib$(LIB_NAME).a \
-	    -lm -pthread $(CURL_LIBS) $(OPENSSL_LIBS) $(URING_LIBS) >/dev/null 2>&1 || { echo "BUILD FAIL"; exit 1; }; \
+	    -lm -pthread $(CURL_LIBS) $(OPENSSL_LIBS) $(MHD_LIBS) $(URING_LIBS) >/dev/null 2>&1 || { echo "BUILD FAIL"; exit 1; }; \
 	  $$b >/dev/null 2>&1 || { echo "RUN FAIL"; exit 1; }; \
 	  echo ok; \
 	done
