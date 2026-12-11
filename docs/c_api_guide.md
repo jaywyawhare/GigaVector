@@ -8,19 +8,22 @@
 #include "gigavector.h"
 ```
 
-This includes all necessary headers:
-- `gv_types.h` - Type definitions
-- `gv_database.h` - Database API
-- `gv_vector.h` - Vector operations
-- `gv_metadata.h` - Metadata management
-- `gv_distance.h` - Distance metrics
-- Index-specific headers (HNSW, IVFPQ, KD-Tree)
+`include/gigavector.h` is the umbrella header. It pulls in the public headers,
+grouped by directory under `include/`:
+- `core/types.h` - Vector, metadata and search result types
+- `storage/database.h` - Database API (`db_*`)
+- `schema/vector.h`, `schema/metadata.h` - Vector and metadata helpers
+- `search/distance.h` - Distance metrics
+- `index/*.h` - Index-specific headers (HNSW, IVFPQ, KD-tree, DiskANN, ...)
+
+A few headers are not in the umbrella and must be included directly, for
+example `storage/transaction.h`.
 
 ### Linking
 
 **Using Make:**
 ```bash
-gcc -o myapp myapp.c -Lbuild/lib -lGigaVector -lm -pthread
+gcc -o myapp myapp.c -Iinclude -Lbuild/lib -lGigaVector -lm -pthread
 ```
 
 **Using CMake:**
@@ -40,17 +43,28 @@ The database is represented by an opaque `GV_Database *` handle. Vectors are pla
 
 ```c
 typedef enum {
-    GV_INDEX_TYPE_KDTREE = 0,
-    GV_INDEX_TYPE_HNSW = 1,
-    GV_INDEX_TYPE_IVFPQ = 2,
-    GV_INDEX_TYPE_SPARSE = 3
+    GV_INDEX_TYPE_KDTREE  = 0,
+    GV_INDEX_TYPE_HNSW    = 1,
+    GV_INDEX_TYPE_IVFPQ   = 2,
+    GV_INDEX_TYPE_SPARSE  = 3,
+    GV_INDEX_TYPE_FLAT    = 4,
+    GV_INDEX_TYPE_IVFFLAT = 5,
+    GV_INDEX_TYPE_PQ      = 6,
+    GV_INDEX_TYPE_LSH     = 7,
+    GV_INDEX_TYPE_IVFSQ8  = 8,
+    GV_INDEX_TYPE_IVFTURBOQUANT = 9,
+    GV_INDEX_TYPE_DISKANN = 10,
+    GV_INDEX_TYPE_IVFDISK = 11,
+    GV_INDEX_TYPE_RABITQ  = 12
 } GV_IndexType;
 
 typedef enum {
     GV_DISTANCE_EUCLIDEAN = 0,
     GV_DISTANCE_COSINE = 1,
     GV_DISTANCE_DOT_PRODUCT = 2,
-    GV_DISTANCE_MANHATTAN = 3
+    GV_DISTANCE_MANHATTAN = 3,
+    GV_DISTANCE_HAMMING = 4,
+    GV_DISTANCE_JACCARD = 5
 } GV_DistanceType;
 ```
 
@@ -142,6 +156,7 @@ int found = db_search(
 for (int i = 0; i < found; i++) {
     printf("Distance: %f\n", results[i].distance);
 }
+gv_search_results_free(results, found > 0 ? (size_t)found : 0);
 
 // Filtered search
 found = db_search_filtered(
@@ -209,7 +224,7 @@ if (rc != 0) {
 
 // Now can add vectors
 float vector[128];
-db_add_vector(db, vector, 128);
+rc = db_add_vector(db, vector, 128);
 ```
 
 ## Advanced Usage
@@ -229,7 +244,7 @@ GV_HNSWConfig hnsw_config = {
     .acorn_hops = 2             // ACORN depth
 };
 
-// IVFPQ configuration
+// Scalar quantization config (used by IVFPQ below)
 GV_ScalarQuantConfig sq_config = {
     .bits = 8,
     .per_dimension = 0
@@ -322,11 +337,18 @@ The WiscKey value store (`db_value_store_*`), access-aware storage tiers
 
 - Most functions return `0` on success, `-1` on error, `NULL` for pointer returns on error
 - Input vectors and metadata strings are copied on add; safe to free after the call
-- Search result vectors are owned by the database; do not free them
+- Search results hold copies of the matched vectors; release them with
+  `gv_search_results_free(results, count)` (the results array itself stays yours)
 - Use batch operations (`db_add_vectors`, `db_search_batch`) for throughput
 - Pre-allocate `GV_SearchResult` buffers and reuse across searches
 - Graph and knowledge graph APIs are documented in [api_reference.md](api_reference.md)
-- Thread safety details are documented in [api_reference.md](api_reference.md)
+- Thread safety: each `GV_Database` is guarded by one `pthread_rwlock_t`
+  (`rwlock` in `storage/database.h`). Searches take the read lock and run
+  concurrently; inserts, updates, deletes and compaction take the write lock and
+  run one at a time. On glibc the lock is writer-preferring, so a steady search
+  load cannot starve writers, but a thread must never take the read lock
+  recursively (a waiting writer would deadlock it). A single handle can be shared
+  across threads without extra locking.
 
 For more information, see:
 - [Usage Guide](usage.md) for general usage patterns

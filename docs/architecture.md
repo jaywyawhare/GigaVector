@@ -1,18 +1,17 @@
 # Architecture
 
-> **Note:** parts of this document describe an older single-directory module layout (e.g.
-> `src/gv_hnsw.c`); the code is now organized under `src/index/`, `src/storage/`, `src/features/`,
-> `src/admin/`, etc. It also predates several subsystems - MVCC snapshot-isolation transactions
-> (`src/storage/transaction.c`), access-aware storage tiers (`src/storage/tiered_storage.c`), the
-> WiscKey value-log (`src/storage/vlog.c` + `src/storage/value_store.c`), and the Raft consensus
-> core (`src/admin/raft.c`). See `docs/api_reference.md` for those. The concepts below remain
-> accurate; only the file paths and subsystem list are dated.
+> **Note (checked 2026-12-12):** file paths below follow the current layout (`include/<area>/`,
+> `src/<area>/`, e.g. `src/index/hnsw.c`). This document does not cover several subsystems:
+> MVCC snapshot-isolation transactions (`src/storage/transaction.c`), access-aware storage tiers
+> (`src/storage/tiered_storage.c`), the WiscKey value-log (`src/storage/vlog.c` +
+> `src/storage/value_store.c`), and the Raft consensus core (`src/admin/raft.c`). See
+> `docs/api_reference.md` for those.
 
 ## Overview
 
 GigaVector is a vector database library written in C, designed for:
 
-- **Approximate Nearest Neighbor (ANN) Search**: Multiple algorithms (HNSW, IVF-PQ, K-D Tree)
+- **Approximate Nearest Neighbor (ANN) Search**: Multiple index types (FLAT, K-D Tree, HNSW, IVF-PQ, IVF-Flat, PQ, LSH, IVF-SQ8, IVF-TurboQuant, RaBitQ, Sparse, DiskANN, IVFDisk)
 - **Semantic Memory**: Store, retrieve, and consolidate memories with importance scoring
 - **LLM Integration**: Extract memories from conversations using large language models
 - **Knowledge Graphs**: Build entity-relationship graphs for context-aware retrieval
@@ -53,6 +52,7 @@ typedef struct {
     size_t quant_rerank;     // Candidates to rerank with exact distance
     int use_acorn;           // ACORN-style exploration for filtered search
     size_t acorn_hops;       // Exploration depth (1-2 hops)
+    GV_DistanceType distance_type; // Metric used during construction (default: EUCLIDEAN)
 } GV_HNSWConfig;
 ```
 
@@ -86,36 +86,45 @@ IVF-PQ combines coarse quantization with product quantization for memory-efficie
 
 #### Configuration
 
+Zero-valued fields take the defaults set in `gv_ivfpq_create()`:
+
 ```c
 typedef struct {
-    size_t nlist;              // Coarse centroids (default: sqrt(n))
-    size_t m;                  // Subquantizers (must divide dimension)
-    size_t nbits;              // Bits per code (typically 8)
-    size_t nprobe;             // Lists to search (default: 1)
-    size_t train_iters;        // K-means iterations
-    size_t default_rerank;     // Rerank pool size
+    size_t nlist;              // Coarse centroids (default: 64)
+    size_t m;                  // Subquantizers, must divide dimension (default: 8 for dim >= 64)
+    uint8_t nbits;             // Bits per code, 1-8 (default: 8)
+    size_t nprobe;             // Lists to search (default: 4, capped at nlist)
+    size_t train_iters;        // K-means iterations (default: 25)
+    size_t default_rerank;     // Rerank pool size (default: 200)
     int use_cosine;            // Cosine normalization
     int use_scalar_quant;      // Additional scalar quantization
-    float oversampling_factor; // Candidate oversampling
+    GV_ScalarQuantConfig scalar_quant_config; // Used when use_scalar_quant is set
+    float oversampling_factor; // Candidate oversampling (default: 3.0)
+    int use_opq;               // OPQ rotation on residuals (ignored with cosine or scalar quant)
 } GV_IVFPQConfig;
 ```
 
 #### Workflow
 
+The IVF-PQ entry points in `include/index/ivfpq.h` keep a `gv_` prefix and operate on an opaque `void *` handle.
+
 ```c
 // 1. Create index
-GV_IVFPQ *index = gv_ivfpq_create(dimension, &config);
+void *index = gv_ivfpq_create(dimension, &config);
 
-// 2. Train on representative data
-gv_ivfpq_train(index, training_vectors, num_training, GV_DISTANCE_EUCLIDEAN);
+// 2. Train on representative data (num_training row-major vectors)
+gv_ivfpq_train(index, training_data, num_training);
 
-// 3. Insert vectors
-for (int i = 0; i < num_vectors; i++) {
-    gv_ivfpq_insert(index, vectors[i], &metadata[i]);
+// 3. Insert vectors (the index takes ownership on success)
+for (size_t i = 0; i < num_vectors; i++) {
+    GV_Vector *v = vector_create_from_data(dimension, &data[i * dimension]);
+    if (gv_ivfpq_insert(index, v) != 0) vector_destroy(v);
 }
 
-// 4. Search
-gv_ivfpq_search(index, query, k, results, GV_DISTANCE_EUCLIDEAN);
+// 4. Search (0 = use configured nprobe / default rerank)
+GV_SearchResult results[10];
+int found = gv_ivfpq_search(index, query, 10, results, GV_DISTANCE_EUCLIDEAN,
+                            0 /* nprobe_override */, 0 /* rerank_top */);
 ```
 
 #### Memory Calculation
@@ -156,6 +165,74 @@ Each level of the tree splits space along alternating dimensions. For example, t
 
 - **Curse of dimensionality**: Performance degrades significantly above 20-30 dimensions
 - Not suitable for high-dimensional embeddings (768, 1536 dimensions)
+
+---
+
+### FLAT (Brute Force)
+
+**File**: `include/index/flat.h`, `src/index/flat.c`
+
+Exact search: every query scans all live vectors in SoA storage and keeps the top k. `GV_FlatConfig.use_simd` (default: 1) selects the SIMD distance kernels. Recall is 100%; cost is O(n * d) per query. `index_suggest()` picks it for very small collections (<= 500 vectors).
+
+---
+
+### IVF-Flat
+
+**File**: `include/index/ivfflat.h`, `src/index/ivfflat.c`
+
+K-means partitions vectors into `nlist` inverted lists holding the raw float vectors. A query probes the `nprobe` nearest lists and computes exact distances inside them. Requires `ivfflat_train()` before inserts.
+
+Defaults (NULL config): `nlist` 64, `nprobe` 4 (capped at `nlist`), `train_iters` 15, `use_cosine` 0.
+
+---
+
+### PQ (Product Quantization, no IVF)
+
+**File**: `include/index/pq.h`, `src/index/pq.c`
+
+Splits each vector into `m` sub-vectors and encodes each against a trained codebook of 2^`nbits` centroids. Search builds an ADC lookup table for the query, scans every code to pick the best `20 * k` candidates, then reranks them with exact distance on the stored raw vectors. `pq_search_exact()` skips ADC and scans raw vectors. `use_opq` learns an OPQ rotation before quantization. Requires `pq_train()`.
+
+Defaults (NULL config): `m` 8, `nbits` 8, `train_iters` 15, `use_opq` 0.
+
+---
+
+### LSH (Locality-Sensitive Hashing)
+
+**File**: `include/index/lsh.h`, `src/index/lsh.c`
+
+E2LSH with random Gaussian projections: each table hashes a vector by concatenating `num_hash_bits` values of `floor((a.v + b) / w)`, where `w = bucket_width * sqrt(dim)`. A query collects the union of its buckets across `num_tables` tables and ranks those candidates by exact distance, so vectors that share no bucket with the query are never returned.
+
+Defaults: `num_tables` 8, `num_hash_bits` 4, `bucket_width` 4.0, `seed` 42.
+
+---
+
+### IVF-SQ8
+
+**File**: `include/index/ivfsq8.h`, `src/index/ivfsq8.c`
+
+IVF partitioning (as IVF-Flat) where the probed lists are scanned with 8-bit scalar-quantized codes. `per_dimension` selects per-dimension or global min/max. Each entry also keeps its raw float vector, which is used to rerank the best `default_rerank` candidates with exact distance. Requires `ivfsq8_train()`.
+
+Defaults (NULL config): `nlist` 64, `nprobe` 4, `train_iters` 15, `per_dimension` 0, `default_rerank` 200.
+
+---
+
+### IVF-TurboQuant
+
+**File**: `include/index/ivfturboquant.h`, `src/index/ivfturboquant.c`, `include/storage/turboquant.h`
+
+IVF partitioning with vectors encoded by TurboQuant (`GV_TurboQuantConfig`): a random rotation, PolarQuant scalar codes, and optionally a QJL sketch of the residual (`use_qjl`). Probed lists are scanned with the TurboQuant codes; the raw float vector kept with each entry is used to rerank the best `default_rerank` candidates. Requires `ivfturboquant_train()`.
+
+Defaults (NULL config): `nlist` 64, `nprobe` 4, `train_iters` 15, `default_rerank` 200, `turbo.bits` 8, `turbo.projections` dim/4, `turbo.use_qjl` 1, `turbo.rotation` `GV_TURBOQUANT_ROTATION_AUTO`, `turbo.seed` 42.
+
+---
+
+### RaBitQ
+
+**File**: `include/index/rabitq.h`, `src/index/rabitq.c`
+
+1-bit quantization without training. Each vector is L2-normalized, passed through a randomized Hadamard transform (seeded random signs, padded to a power of two >= 64), and binarized to its sign bits. There is no centroid or residual step. Search binarizes the query the same way, scans all codes by popcount similarity to keep the top `rerank_factor * k` candidates, then reranks them with exact distance on the raw vectors kept in SoA storage.
+
+Defaults: `seed` 42, `rerank_factor` 4 (0 means 4).
 
 ---
 
@@ -219,21 +296,28 @@ GV_SparseVector doc = {
 | **Cosine** | `1 - (a·b)/(‖a‖‖b‖)` | [0, 2] | Text embeddings, normalized vectors |
 | **Dot Product** | `-a·b` | (-∞, ∞) | When magnitude matters |
 | **Manhattan** | `Σ|aᵢ - bᵢ|` | [0, ∞) | Sparse data, grid-based |
+| **Hamming** | count of `(aᵢ > 0) ≠ (bᵢ > 0)` | [0, d] | Binary / sign-quantized vectors |
+| **Jaccard** | `1 - a·b / (‖a‖² + ‖b‖² - a·b)` | [0, 1] | Sets, binary fingerprints (exact Jaccard for {0,1} vectors) |
 
 ### SIMD Optimization
 
-GigaVector auto-detects CPU features and uses optimized implementations:
+GigaVector detects CPU features at runtime (`include/core/config.h`) and dispatches to the widest available kernel:
 
 ```c
-// Detected at runtime
-if (gv_cpu_has_feature(GV_CPU_AVX2)) {
-    // Use AVX2 implementation (8 floats at once)
-} else if (gv_cpu_has_feature(GV_CPU_SSE)) {
-    // Use SSE implementation (4 floats at once)
+if (cpu_has_feature(GV_CPU_FEATURE_AVX512F)) {
+    // AVX-512 kernel (16 floats at once)
+} else if (cpu_has_feature(GV_CPU_FEATURE_AVX2) && cpu_has_feature(GV_CPU_FEATURE_FMA)) {
+    // AVX2 + FMA kernel (8 floats at once)
+} else if (cpu_has_feature(GV_CPU_FEATURE_SSE4_2)) {
+    // SSE kernel (4 floats at once)
+} else if (cpu_has_feature(GV_CPU_FEATURE_NEON)) {
+    // NEON kernel (ARM)
 } else {
-    // Fallback to scalar
+    // Scalar fallback
 }
 ```
+
+Hot paths read the cached bitmask from `gv_cpu_features()` instead of calling `cpu_has_feature()` per distance. Not every metric has every kernel (Hamming, for example, has only AVX2 and scalar).
 
 ---
 
@@ -270,9 +354,13 @@ typedef struct {
     uint32_t access_count;          // Retrieval frequency
     double importance_score;        // Computed importance (0.0-1.0)
     char *extraction_metadata;      // JSON with extraction details
+    char **related_memory_ids;      // Related memory IDs (legacy)
+    size_t related_count;           // Number of related IDs (legacy)
     GV_MemoryLink *links;           // Typed relationships
     size_t link_count;              // Number of links
     int consolidated;               // Consolidation flag
+    time_t valid_from;              // Fact valid from (0 = unset)
+    time_t valid_to;                // Fact valid until (0 = unset)
 } GV_MemoryMetadata;
 ```
 
@@ -288,6 +376,8 @@ typedef struct {
     time_t max_timestamp;       // Filter: maximum time
     int memory_type;            // Filter by type (-1 = all)
     const char *source;         // Filter by source (NULL = all)
+    const size_t *candidate_vector_indices; // Optional vector-index allow-list (NULL = all)
+    size_t candidate_count;     // Length of candidate_vector_indices (0 = all)
 } GV_MemorySearchOptions;
 ```
 
@@ -314,7 +404,9 @@ typedef enum {
     GV_LINK_CAUSAL = 4,         // Caused by target
     GV_LINK_EXAMPLE = 5,        // Example of target
     GV_LINK_PREREQUISITE = 6,   // Target depends on this
-    GV_LINK_TEMPORAL = 7        // Before/after relationship
+    GV_LINK_TEMPORAL = 7,       // Before/after relationship
+    GV_LINK_CAUSES = 8,         // Causes target (inverse of CAUSAL)
+    GV_LINK_DEPENDENT = 9       // Depends on target (inverse of PREREQUISITE)
 } GV_MemoryLinkType;
 ```
 
@@ -332,8 +424,8 @@ typedef struct {
 
 #### Bidirectional Links
 
-When creating a link A->B, a reciprocal link B->A is automatically created with:
-- Reciprocal link type (SUPPORTS <-> SUPPORTS, etc.)
+When creating a link A->B with `memory_link_create()`, a reciprocal link B->A is automatically created with:
+- Reciprocal link type from `memory_link_reciprocal()`: CAUSAL <-> CAUSES, PREREQUISITE <-> DEPENDENT, all other types map to themselves
 - Reduced strength (0.9x of original)
 
 ---
@@ -348,9 +440,10 @@ Extract factual memories from conversations and text.
 
 1. **LLM-Based Extraction** (recommended):
    ```c
-   // Uses LLM to understand context and extract key facts
-   gv_memory_extract_candidates_from_conversation_llm(
-       layer, conversation, conversation_id,
+   // Uses the LLM to extract key facts; falls back to heuristics when llm is NULL
+   memory_extract_candidates_from_conversation_llm(
+       llm, conversation, conversation_id,
+       0 /* is_agent_memory */, NULL /* custom_prompt */,
        candidates, max_candidates, &actual_count
    );
    ```
@@ -358,10 +451,16 @@ Extract factual memories from conversations and text.
 2. **Heuristic-Based Extraction** (fallback):
    ```c
    // Uses importance scoring and sentence analysis
-   gv_memory_extract_candidates_from_text(
-       text, candidates, max_candidates, &actual_count
+   memory_extract_candidates_from_conversation(
+       conversation, conversation_id, threshold,
+       candidates, max_candidates, &actual_count
+   );
+   memory_extract_candidates_from_text(
+       text, source, threshold, candidates, max_candidates, &actual_count
    );
    ```
+
+Release candidates with `memory_candidates_free(candidates, actual_count)`.
 
 #### Memory Candidate
 
@@ -398,13 +497,19 @@ typedef enum {
 ```c
 // 1. Find similar memories above threshold
 GV_MemoryPair pairs[100];
-int pair_count = gv_memory_find_similar(layer, 0.85, pairs, 100);
-
-// 2. Consolidate each pair
-for (int i = 0; i < pair_count; i++) {
-    gv_memory_consolidate_pair(layer, &pairs[i], GV_CONSOLIDATION_MERGE);
+size_t pair_count = 0;
+if (memory_find_similar(layer, 0.85, pairs, 100, &pair_count) == 0) {
+    // 2. Consolidate each pair; returns the resulting memory ID (caller frees)
+    for (size_t i = 0; i < pair_count; i++) {
+        char *id = memory_consolidate_pair(layer, pairs[i].memory_id_1,
+                                           pairs[i].memory_id_2, GV_CONSOLIDATION_MERGE);
+        gv_free(id);
+    }
+    memory_pairs_free(pairs, pair_count);
 }
 ```
+
+`memory_consolidate(layer, threshold, strategy)` runs both steps over the whole layer.
 
 ---
 
@@ -423,11 +528,12 @@ Multi-factor importance scoring based on cognitive science and ML ranking resear
 
 ### Scoring Components
 
-The final score is a weighted sum of four signals:
+The final score is a weighted sum of five signals:
 
-- **Content (30%)**: informativeness, specificity, salience
+- **Content (30%)**: informativeness, specificity, entity density
 - **Temporal (25%)**: Ebbinghaus forgetting curve decay
 - **Access (20%)**: SM-2 style retrieval pattern analysis
+- **Salience (15%)**: emphasis and personal-relevance markers
 - **Structural (10%)**: graph link density and relationship count
 
 ### Component Weights
@@ -534,7 +640,7 @@ typedef struct {
 
 ```c
 // Quick content-only scoring
-double score = gv_importance_score_content(text, strlen(text));
+double score = importance_score_content(text, strlen(text));
 
 // Full importance calculation
 GV_ImportanceContext ctx = {
@@ -546,9 +652,9 @@ GV_ImportanceContext ctx = {
     .relationship_count = num_links
 };
 
-GV_ImportanceConfig config = gv_importance_config_default();
+GV_ImportanceConfig config = importance_config_default();
 GV_ImportanceResult result;
-gv_importance_calculate(&config, &ctx, &result);
+importance_calculate(&config, &ctx, &result);
 
 printf("Final score: %.2f (confidence: %.2f)\n",
        result.final_score, result.confidence);
@@ -565,9 +671,9 @@ printf("Final score: %.2f (confidence: %.2f)\n",
 ```c
 typedef enum {
     GV_LLM_PROVIDER_OPENAI = 0,     // GPT models
-    GV_LLM_PROVIDER_GOOGLE = 1,     // Gemini
-    GV_LLM_PROVIDER_ANTHROPIC = 2,  // Claude
-    GV_LLM_PROVIDER_CUSTOM = 3      // OpenAI-compatible API
+    GV_LLM_PROVIDER_ANTHROPIC = 1,  // Claude
+    GV_LLM_PROVIDER_GOOGLE = 2,     // Gemini
+    GV_LLM_PROVIDER_CUSTOM = 3      // OpenAI-compatible API (also used for Azure OpenAI)
 } GV_LLMProvider;
 ```
 
@@ -598,7 +704,7 @@ GV_LLMConfig config = {
     .max_tokens = 1000,
     .timeout_seconds = 30
 };
-GV_LLM *llm = gv_llm_create(&config);
+GV_LLM *llm = llm_create(&config);
 
 // Generate response
 GV_LLMMessage messages[] = {
@@ -606,14 +712,14 @@ GV_LLMMessage messages[] = {
     {"user", conversation_text}
 };
 GV_LLMResponse response;
-int result = gv_llm_generate_response(llm, messages, 2, NULL, &response);
+int result = llm_generate_response(llm, messages, 2, NULL, &response);
 
 if (result == 0) {
     printf("Response: %s\n", response.content);
-    gv_llm_response_free(&response);
+    llm_response_free(&response);
 }
 
-gv_llm_destroy(llm);
+llm_destroy(llm);
 ```
 
 ---
@@ -628,9 +734,9 @@ gv_llm_destroy(llm);
 typedef enum {
     GV_EMBEDDING_PROVIDER_OPENAI = 0,
     GV_EMBEDDING_PROVIDER_HUGGINGFACE = 1,
-    GV_EMBEDDING_PROVIDER_GOOGLE = 2,
-    GV_EMBEDDING_PROVIDER_CUSTOM = 3,
-    GV_EMBEDDING_PROVIDER_NONE = 4
+    GV_EMBEDDING_PROVIDER_CUSTOM = 2,
+    GV_EMBEDDING_PROVIDER_GOOGLE = 4,
+    GV_EMBEDDING_PROVIDER_NONE = 3
 } GV_EmbeddingProvider;
 ```
 
@@ -642,10 +748,10 @@ typedef struct {
     char *api_key;
     char *model;                    // e.g., "text-embedding-3-small"
     char *base_url;                 // For custom providers
-    size_t embedding_dimension;     // Expected output dimension
-    size_t batch_size;              // Batch size (default: 100)
+    size_t embedding_dimension;     // Expected output dimension (0 = auto-detect)
+    size_t batch_size;              // Max texts per provider request (default: 100)
     int enable_cache;               // Enable caching
-    size_t cache_size;              // Max cached entries
+    size_t cache_size;              // Max cached entries (0 = unlimited)
     int timeout_seconds;
     char *huggingface_model_path;   // Local model path
 } GV_EmbeddingConfig;
@@ -655,22 +761,33 @@ typedef struct {
 
 ```c
 // Create cache
-GV_EmbeddingCache *cache = gv_embedding_cache_create(10000);
+GV_EmbeddingCache *cache = embedding_cache_create(10000);
 
-// Check cache
-float *cached = gv_embedding_cache_get(cache, "some text");
-if (cached) {
+// Check cache: returns 1 on hit, 0 on miss, negative on error
+size_t dim = 0;
+const float *cached = NULL;  // owned by the cache, valid until the next put/clear
+if (embedding_cache_get(cache, "some text", &dim, &cached) == 1) {
     // Use cached embedding
 } else {
-    // Generate and cache
-    float *embedding = generate_embedding("some text");
-    gv_embedding_cache_put(cache, "some text", embedding, dimension);
+    // Generate and cache (the cache stores its own copy)
+    float *embedding = NULL;
+    if (embedding_generate(service /* GV_EmbeddingService* */, "some text", &dim, &embedding) == 0) {
+        embedding_cache_put(cache, "some text", dim, embedding);
+        gv_free(embedding);
+    }
 }
 
 // Get stats
-GV_EmbeddingCacheStats stats = gv_embedding_cache_stats(cache);
-printf("Hit rate: %.2f%%\n", 100.0 * stats.hits / (stats.hits + stats.misses));
+size_t entries = 0;
+uint64_t hits = 0, misses = 0;
+embedding_cache_stats(cache, &entries, &hits, &misses);
+if (hits + misses > 0)
+    printf("Hit rate: %.2f%%\n", 100.0 * hits / (hits + misses));
+
+embedding_cache_destroy(cache);
 ```
+
+`embedding_cache_get_copy()` returns a caller-owned copy instead. When `enable_cache` is set, `GV_EmbeddingService` manages its own cache; `embedding_service_get_stats()` reports its hits and misses in `GV_EmbeddingStats`.
 
 ---
 
@@ -739,22 +856,32 @@ GV_ContextGraphConfig config = {
     .max_traversal_depth = 3,
     .max_results = 100
 };
-GV_ContextGraph *graph = gv_context_graph_create(db, &config);
+GV_ContextGraph *graph = context_graph_create(&config);
 
-// Extract entities from text
-GV_GraphEntity entities[10];
-GV_GraphRelationship rels[20];
-size_t entity_count, rel_count;
-gv_context_graph_extract(
-    graph, "John works at Google in San Francisco",
-    entities, 10, &entity_count,
-    rels, 20, &rel_count
-);
+// Extract entities from text (arrays are allocated by the call)
+GV_GraphEntity *entities = NULL;
+GV_GraphRelationship *rels = NULL;
+size_t entity_count = 0, rel_count = 0;
+if (context_graph_extract(graph, "John works at Google in San Francisco",
+                          "user_1", NULL /* agent_id */, NULL /* run_id */,
+                          &entities, &entity_count, &rels, &rel_count) == 0) {
+    context_graph_add_entities(graph, entities, entity_count);
+    context_graph_add_relationships(graph, rels, rel_count);
+    for (size_t i = 0; i < entity_count; i++) graph_entity_free(&entities[i]);
+    for (size_t i = 0; i < rel_count; i++) graph_relationship_free(&rels[i]);
+    gv_free(entities);
+    gv_free(rels);
+}
 
-// Query related entities
-GV_GraphEntity related[10];
-int count = gv_context_graph_get_related(graph, "entity_john", related, 10);
+// Query related entities (up to depth 2); returns count or -1
+GV_GraphQueryResult related[10];
+int count = context_graph_get_related(graph, "entity_john", 2, related, 10);
+for (int i = 0; i < count; i++) graph_query_result_free(&related[i]);
+
+context_graph_destroy(graph);
 ```
+
+Start from `context_graph_config_default()` to pick up defaults for fields not set here.
 
 ---
 
@@ -796,9 +923,9 @@ Node (hash table)          Edge (hash table)
 
 ### Knowledge Graph Architecture
 
-The knowledge graph (`gv_knowledge_graph.h`) adds semantic capabilities on top of graph structure:
+The knowledge graph (`knowledge_graph.h`) adds semantic capabilities on top of graph structure:
 
-Internally the KG stores entities and relations in hash tables, with three SPO indexes (subject, object, predicate) for fast triple-pattern matching. An embedding store (flat float array with cosine similarity) enables semantic search over entities.
+The KG is a layer over the property graph: every entity is a `GV_GraphDB` node and every relation an edge, so both share one store, one rwlock and one WAL. On top of that it keeps hash indexes by entity name, predicate and chunk id (`knowledge_graph_internal.h`), a property index, and entity embeddings for cosine search. Embeddings can also be mirrored into a vector database under the `kgent:` key prefix.
 
 **Key capabilities:**
 - **SPO Triple Store**: subject/predicate/object indexes for fast pattern matching with wildcard support
@@ -815,7 +942,7 @@ Both layers use binary persistence:
 | Format | Magic | Contents |
 |--------|-------|----------|
 | Graph DB | `GVGR` | Version, counts, ID counters, serialized nodes (label + properties), serialized edges (endpoints + label + weight + properties) |
-| Knowledge Graph | `GVKG` | Version, config, counts, ID counters, entities (name + type + embedding + properties), relations (SPO + weight + properties) |
+| Knowledge Graph | `GVGR` + KG extension | A graph snapshot carrying a tagged KG extension block (embeddings, KG config). Legacy `GVKG` v1 snapshots and their WAL load through a one-time migration |
 
 Thread safety is provided via `pthread_rwlock_t`: concurrent reads, exclusive writes.
 
@@ -856,35 +983,50 @@ Benefits:
 Durability through transaction logging:
 
 ```c
-// Operations logged
-gv_wal_append_insert(wal, vector, dimension);
-gv_wal_append_insert_rich(wal, vector, dimension, keys, values, count);
-gv_wal_append_delete(wal, index);
-gv_wal_append_update(wal, index, new_vector, dimension, keys, values, count);
+GV_WAL *wal = wal_open(path, dimension, index_type);
 
-// Recovery
-gv_wal_replay(wal, db);
+// Operations logged
+wal_append_insert(wal, data, dimension, key, value);   // single metadata pair (NULLs allowed)
+wal_append_insert_rich(wal, data, dimension, keys, values, count);
+wal_append_delete(wal, vector_index);
+wal_append_update(wal, vector_index, new_data, dimension, keys, values, count);
+
+// Recovery: on_insert(ctx, data, dimension, key, value) is called per insert record
+wal_replay(path, dimension, on_insert, ctx, index_type);
+// wal_replay_rich() also delivers delete, update and IVFDisk append records
 
 // Maintenance
-gv_wal_truncate(wal);  // After checkpoint
+wal_truncate(wal);  // After checkpoint
+wal_close(wal);
 ```
 
 ### Quantization
 
 #### Binary Quantization (32x compression)
 
+**File**: `include/specialized/binary_quant.h`
+
 ```c
 // 1 bit per dimension
-uint8_t *binary = gv_binary_quantize(vector, dimension);
-uint32_t hamming = gv_binary_hamming_distance(binary1, binary2, dimension);
+GV_BinaryVector *a = binary_quantize(vector_a, dimension);
+GV_BinaryVector *b = binary_quantize(vector_b, dimension);
+size_t hamming = binary_hamming_distance(a, b);
+binary_vector_destroy(a);
+binary_vector_destroy(b);
 ```
 
-#### Scalar Quantization (4-8x compression)
+#### Scalar Quantization (2-8x compression)
+
+**File**: `include/storage/scalar_quant.h`
 
 ```c
-// Quantize to 8-bit
-uint8_t *quantized = gv_scalar_quantize(vector, dimension, min, max, 8);
-float *restored = gv_scalar_dequantize(quantized, dimension, min, max, 8);
+// Quantize to 8 bits per dimension (4, 8 or 16 supported) with global min/max
+GV_ScalarQuantConfig cfg = { .bits = 8, .per_dimension = 0 };
+GV_ScalarQuantVector *sqv = scalar_quantize(vector, dimension, &cfg);
+
+float restored[dimension];
+scalar_dequantize(sqv, restored);
+scalar_quant_vector_destroy(sqv);
 ```
 
 ---
@@ -896,7 +1038,8 @@ float *restored = gv_scalar_dequantize(quantized, dimension, min, max, 8);
 ```c
 GV_IndexType type = index_suggest(dimension, expected_count);
 
-// Logic:
+// Logic (first match wins):
+// - Tiny (<=500): FLAT
 // - Small (<=20k) + low dim (<=64): KD-Tree
 // - Very large (>=500k) + high dim (>=128): IVF-PQ
 // - Otherwise: HNSW
@@ -912,54 +1055,60 @@ GV_IndexType type = index_suggest(dimension, expected_count);
 // 1. Initialize components
 GV_Database *db = db_open("memories.db", 1536, GV_INDEX_TYPE_HNSW);
 
-GV_EmbeddingConfig embed_config = {
-    .provider = GV_EMBEDDING_PROVIDER_OPENAI,
-    .api_key = getenv("OPENAI_API_KEY"),
-    .model = "text-embedding-3-small",
-    .embedding_dimension = 1536
-};
-GV_EmbeddingService *embeddings = gv_embedding_service_create(&embed_config);
+GV_EmbeddingConfig embed_config = embedding_config_default();
+embed_config.provider = GV_EMBEDDING_PROVIDER_OPENAI;
+embed_config.api_key = getenv("OPENAI_API_KEY");
+embed_config.model = "text-embedding-3-small";
+embed_config.embedding_dimension = 1536;
+GV_EmbeddingService *embeddings = embedding_service_create(&embed_config);
 
 GV_LLMConfig llm_config = {
     .provider = GV_LLM_PROVIDER_OPENAI,
     .api_key = getenv("OPENAI_API_KEY"),
     .model = "gpt-4"
 };
-GV_LLM *llm = gv_llm_create(&llm_config);
+GV_LLM *llm = llm_create(&llm_config);
 
-GV_MemoryLayerConfig mem_config = gv_memory_layer_config_default();
+GV_MemoryLayerConfig mem_config = memory_layer_config_default();
 mem_config.use_llm_extraction = 1;
-mem_config.llm_config = llm;
+mem_config.llm_config = &llm_config;   // the layer creates its own GV_LLM from this config
 mem_config.enable_temporal_weighting = 1;
 
-GV_MemoryLayer *memory = gv_memory_layer_create(db, &mem_config);
+GV_MemoryLayer *memory = memory_layer_create(db, &mem_config);
 
 // 2. Store memories from conversation
 const char *conversation = "User: My name is John and I work at Google.\n"
                            "Assistant: Nice to meet you, John!";
 
 GV_MemoryCandidate candidates[10];
-size_t count;
-gv_memory_extract_candidates_from_conversation_llm(
-    memory, conversation, "conv_123",
+size_t count = 0;
+memory_extract_candidates_from_conversation_llm(
+    llm, conversation, "conv_123",
+    0 /* is_agent_memory */, NULL /* custom_prompt */,
     candidates, 10, &count
 );
 
 for (size_t i = 0; i < count; i++) {
-    float *embedding = gv_embedding_generate(embeddings, candidates[i].content);
-    gv_memory_add(memory, candidates[i].content, embedding, NULL);
-    free(embedding);
+    float *embedding = NULL;
+    size_t dim = 0;
+    if (embedding_generate(embeddings, candidates[i].content, &dim, &embedding) != 0) continue;
+    char *memory_id = memory_add(memory, candidates[i].content, embedding, NULL, NULL);
+    gv_free(memory_id);
+    gv_free(embedding);
 }
+memory_candidates_free(candidates, count);
 
 // 3. Retrieve memories
-float *query_embedding = gv_embedding_generate(embeddings, "Where does John work?");
+float *query_embedding = NULL;
+size_t query_dim = 0;
+embedding_generate(embeddings, "Where does John work?", &query_dim, &query_embedding);
 
-GV_MemorySearchOptions options = gv_memory_search_options_default();
-options.temporal_weight = 0.3;  // Favor recent memories
-options.importance_weight = 0.4;
+GV_MemorySearchOptions options = memory_search_options_default();
+options.temporal_weight = 0.3f;  // Favor recent memories
+options.importance_weight = 0.4f;
 
 GV_MemoryResult results[5];
-int result_count = gv_memory_search_advanced(
+int result_count = memory_search_advanced(
     memory, query_embedding, 5, results,
     GV_DISTANCE_COSINE, &options
 );
@@ -967,20 +1116,25 @@ int result_count = gv_memory_search_advanced(
 for (int i = 0; i < result_count; i++) {
     printf("Memory: %s (score: %.2f)\n",
            results[i].content, results[i].relevance_score);
-    gv_memory_result_free(&results[i]);
+    memory_result_free(&results[i]);
 }
+gv_free(query_embedding);
 
 // 4. Consolidate similar memories
 GV_MemoryPair pairs[10];
-int pair_count = gv_memory_find_similar(memory, 0.9, pairs, 10);
-for (int i = 0; i < pair_count; i++) {
-    gv_memory_consolidate_pair(memory, &pairs[i], GV_CONSOLIDATION_MERGE);
+size_t pair_count = 0;
+if (memory_find_similar(memory, 0.9, pairs, 10, &pair_count) == 0) {
+    for (size_t i = 0; i < pair_count; i++) {
+        gv_free(memory_consolidate_pair(memory, pairs[i].memory_id_1,
+                                        pairs[i].memory_id_2, GV_CONSOLIDATION_MERGE));
+    }
+    memory_pairs_free(pairs, pair_count);
 }
 
 // 5. Cleanup
-gv_memory_layer_destroy(memory);
-gv_llm_destroy(llm);
-gv_embedding_service_destroy(embeddings);
+memory_layer_destroy(memory);
+llm_destroy(llm);
+embedding_service_destroy(embeddings);
 db_close(db);
 ```
 
@@ -990,11 +1144,17 @@ db_close(db);
 
 ### Endpoints
 
-- `GET /health` - Health check
-- `GET /stats` - Database statistics
+Routes are dispatched in `src/api/rest_handlers.c`. Main endpoints:
+
+- `GET /health`, `/health/details`, `/livez`, `/readyz` - Health and probes
+- `GET /stats`, `/metrics` - Database statistics, Prometheus metrics
 - `POST /vectors` - Add vector
-- `POST /search` - Vector search
-- `GET/POST /namespaces` - Namespace management
+- `GET/PUT/DELETE /vectors/{index}` - Read, update, delete one vector
+- `POST /search`, `/search/range`, `/search/batch` - k-NN, range and batch search
+- `POST /txn/begin`, `/txn/commit`, `/txn/rollback`, `/txn/vectors`, `/txn/delete`, `/txn/search` - Transactions
+- `POST /compact`, `/save`, `/ivfdisk/train` - Maintenance
+- `GET /graph/stats`, `/kg/expand` and `POST /graph/wal/*`, `/kg/wal/*` - Graph and knowledge-graph endpoints
+- `GET /jobs/{id}` - Background job status
 
 ---
 
@@ -1017,9 +1177,9 @@ GigaVector distinguishes **fast in-memory** indexes from **large on-disk** index
 | Visibility | Insert -> index + WAL fsync -> searchable | Same invariant; posting append is append-only |
 | Selection API | `index_suggest()` | `index_suggest_with_budget(dim, count, ram_bytes, 0)` |
 
-**IVFDisk** (Phase 2) combines an in-memory IVF/HNSW head with Phase 1 posting lists per partition. **DiskANN** stores the Vamana graph and vectors on disk with an LRU page cache (`src/index/diskann.c`).
+**IVFDisk** (Phase 2) combines an in-memory IVF/HNSW head with Phase 1 posting lists per partition. **DiskANN** stores the Vamana graph and vectors on disk with a sharded LRU page cache (`src/index/diskann.c`). Search seeds its candidate list from the medoid plus up to 96 evenly strided entry nodes (`DISKANN_ENTRY_SEEDS`), since a single medoid can strand queries on clustered data.
 
-RAM-aware selection returns `GV_INDEX_TYPE_IVFDISK` or `GV_INDEX_TYPE_DISKANN` when estimated dataset size exceeds 70% of the caller's memory budget. See [performance.md](performance.md#dual-mode-index-selection-in-memory-vs-on-disk).
+RAM-aware selection returns `GV_INDEX_TYPE_IVFDISK` when estimated dataset size exceeds 70% of the caller's memory budget (`GV_INDEX_SUGGEST_RAM_THRESHOLD_RATIO`). It never returns `GV_INDEX_TYPE_DISKANN`: DiskANN is a standalone API that `db_open()` cannot build. See [performance.md](performance.md#dual-mode-index-selection-in-memory-vs-on-disk).
 
 ---
 

@@ -78,12 +78,22 @@ GigaVector supports multiple index types. Choose based on your requirements:
 | **HNSW** | General purpose, large datasets | 1K - 1B+ | Any | Very Fast | Medium |
 | **IVFPQ** | Very large datasets, memory constrained | 100K+ | 64+ | Fast | Very Low |
 | **Sparse** | Sparse vectors, text embeddings | Any | High (sparse) | Fast | Low |
+| **Flat** | Exact brute-force search, ground truth | Small | Any | Linear in N | Full vectors |
+| **IVFFlat** | Inverted lists over full-precision vectors (needs training) | Medium to large | Any | Fast | Full vectors + centroids |
+| **PQ** | Product quantization without coarse lists, ADC search (needs training) | Medium | Divisible by `m` | Linear scan of codes | Very Low |
+| **LSH** | Approximate search with E2LSH hash tables | Medium to large | Any | Fast | Medium (hash tables) |
+| **IVFSQ8** | IVF with 8-bit scalar-quantized lists, optional exact rerank (needs training) | Large | Any | Fast | Low |
+| **IVFTurboQuant** | IVF with TurboQuant-compressed lists, optional exact rerank (needs training) | Large | Any | Fast | Very Low |
+| **DiskANN** | On-disk Vamana graph with in-memory PQ navigation | Larger than RAM | Any | Fast | Low (graph and vectors on disk) |
+| **IVFDisk** | IVF head in RAM, posting lists on disk per centroid (needs training) | Larger than RAM | Any | Fast | Low (lists on disk) |
+| **RaBitQ** | 1-bit randomized binary codes scanned with popcount, exact cosine rerank | Medium to large | Any | Fast | Low (codes) + float vectors for rerank |
 
 **Quick Decision Guide:**
 - **Small dataset (< 100K vectors) and need exact results?** -> KD-Tree
 - **Large dataset and need fast approximate search?** -> HNSW
 - **Very large dataset and memory is critical?** -> IVFPQ
 - **Sparse vectors (most dimensions are zero)?** -> Sparse Index
+- **Dataset larger than RAM?** -> DiskANN or IVFDisk
 
 See the [Performance Tuning Guide](performance.md) for detailed recommendations.
 
@@ -233,7 +243,7 @@ print(f"QPS: {detailed['queries_per_second']}")
 print(f"Memory: {detailed['memory']['total_bytes'] / 1024 / 1024:.2f} MB")
 print(f"Recall: {detailed['recall']['avg_recall']:.2%}")
 
-# Health check - returns 0 (healthy), -1 (degraded), or positive (unhealthy)
+# Health check - returns 0 (healthy), -1 (degraded), or -2 (unhealthy)
 health = db.health_check()
 ```
 
@@ -285,10 +295,13 @@ int main() {
         for (int i = 0; i < found; i++) {
             printf("  Distance: %f\n", results[i].distance);
         }
+        gv_search_results_free(results, (size_t)found);
     }
 
     // Save and close
-    db_save(db, "example.db");
+    if (db_save(db, "example.db") != 0) {
+        fprintf(stderr, "Failed to save database\n");
+    }
     db_close(db);
     return 0;
 }
@@ -316,9 +329,10 @@ if (rc != 0) {
 ### Memory Management
 
 ```c
-// Vectors are managed by the database
-// You don't need to free vectors returned from search results
-// The database owns all vector data
+// Input vectors and metadata are copied on add; free your buffers any time.
+// Search results hold copies of the matched vectors: release them with
+// gv_search_results_free(results, found). The results array stays yours.
+gv_search_results_free(results, (size_t)found);
 
 // Always close the database when done
 db_close(db);
@@ -372,16 +386,17 @@ Start GigaVector as an HTTP server for language-agnostic access.
 GV_Database *db = db_open("vectors.db", 128, GV_INDEX_TYPE_HNSW);
 
 GV_ServerConfig config;
-gv_server_config_init(&config);
+server_config_init(&config);
 config.port = 6969;
 config.enable_cors = 1;
+config.api_key = getenv("GV_API_KEY");  // without a key only /health, /livez, /readyz answer
 
-GV_Server *server = gv_server_create(db, &config);
-gv_server_start(server);
+GV_Server *server = server_create(db, &config);
+server_start(server);
 
 // Server runs until stopped
-gv_server_stop(server);
-gv_server_destroy(server);
+server_stop(server);
+server_destroy(server);
 db_close(db);
 ```
 
@@ -402,6 +417,11 @@ finally:
 
 ### API Examples
 
+The C server needs the API key on every route except `/health`, `/livez` and
+`/readyz`, sent as `X-API-Key: <key>` or `Authorization: Bearer <key>`. The
+Python dashboard server takes `Authorization: Bearer <token>` (its `auth_token`,
+else `GV_DASHBOARD_TOKEN`, else a random token printed at start).
+
 **Health check:**
 ```bash
 curl http://localhost:6969/health
@@ -410,26 +430,34 @@ curl http://localhost:6969/health
 **Add vector:**
 ```bash
 curl -X POST http://localhost:6969/vectors \
+  -H "Authorization: Bearer $GV_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"vector": [0.1, 0.2, ...], "metadata": {"id": "1"}}'
+  -d '{"data": [0.1, 0.2, ...], "metadata": {"id": "1"}}'
 ```
 
 **Search:**
 ```bash
 curl -X POST http://localhost:6969/search \
+  -H "Authorization: Bearer $GV_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"vector": [0.1, 0.2, ...], "k": 10}'
+  -d '{"query": [0.1, 0.2, ...], "k": 10, "distance": "cosine"}'
 ```
 
 **Get stats:**
 ```bash
-curl http://localhost:6969/stats
+curl -H "Authorization: Bearer $GV_API_KEY" http://localhost:6969/stats
 ```
 
 **Dashboard info:**
 ```bash
-curl http://localhost:6969/api/dashboard/info
+curl -H "Authorization: Bearer $GV_DASHBOARD_TOKEN" http://localhost:6969/api/dashboard/info
 ```
+
+On the C server, `POST /vectors` also takes a batch as `{"vectors": [{"data": [...], "metadata": {...}}, ...]}`.
+`POST /search` defaults to `k` 10 and `euclidean`; `distance` is one of
+`euclidean`, `cosine`, `dot_product`, `manhattan`, `hamming`, `jaccard`. The C
+server takes an optional `filter` as a filter-expression string or an object of
+field/value pairs; the dashboard server takes `{"key": ..., "value": ...}`.
 
 ### Web Dashboard
 
@@ -461,25 +489,28 @@ GigaVector includes command-line tools for database management.
 ### gvbackup - Create backups
 
 ```bash
-# Basic backup
-gvbackup mydb.db backup.gvb
+# Basic backup (verified after writing unless --no-verify)
+gvbackup --source mydb.db --dest backup.gvb
 
-# Compressed backup
-gvbackup --compress mydb.db backup.gvb.gz
-
-# Include WAL
-gvbackup --include-wal mydb.db backup.gvb
+# Compressed and encrypted backup
+gvbackup -s mydb.db -d backup.gvb --compress --encrypt mypassword
 ```
+
+Options: `-s/--source` and `-d/--dest` (required), `-c/--compress`,
+`-e/--encrypt <password>`, `-n/--no-verify`, `-v/--verbose`.
 
 ### gvrestore - Restore from backup
 
 ```bash
-# Restore to new database
-gvrestore backup.gvb restored.db
+# Restore to new database (checksum verified unless --no-verify)
+gvrestore --source backup.gvb --dest restored.db
 
-# Restore with verification
-gvrestore --verify backup.gvb restored.db
+# Encrypted backup, overwrite an existing destination
+gvrestore -s backup.gvb -d restored.db --key mypassword --force
 ```
+
+Options: `-s/--source` and `-d/--dest` (required), `-k/--key <password>`,
+`-f/--force`, `-n/--no-verify`, `-v/--verbose`.
 
 ### gvinspect - Inspect database
 
@@ -488,13 +519,15 @@ gvrestore --verify backup.gvb restored.db
 gvinspect mydb.db
 
 # Output:
-# Database: mydb.db
-# Version: 0.8.1
-# Vectors: 1,234,567
-# Dimension: 128
-# Index: HNSW (M=16, ef=200)
-# Size: 156.2 MB
+# GigaVector Database
+#   Vectors: 1234567
+#   Dimension: 128
+#   Index Type: HNSW
 ```
+
+Options: `-s/--stats` (memory usage and data size), `-v/--verify` (runs
+`db_health_check`, or checks a `.gvb` backup), `-j/--json`. Files ending in
+`.gvb` (or starting with the `GVBAK` magic) are inspected as backups.
 
 ---
 

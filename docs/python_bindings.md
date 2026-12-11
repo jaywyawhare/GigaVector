@@ -118,15 +118,16 @@ db.train_ivfpq(training_data)
 
 ## Transactions (MVCC)
 
-`Database.begin()` returns a `DBTransaction` - a snapshot-isolation transaction. Reads see a
+`Database.begin()` returns a `DBTransaction`, a snapshot-isolation transaction. Reads see a
 consistent snapshot as of `begin()`; writes are staged and applied atomically at `commit()`.
 Concurrent write-write conflicts raise `TransactionConflict`. It is usable as a context manager
 (commits on clean exit, rolls back on exception).
 
 ```python
-from gigavector import Database, TransactionConflict
+from gigavector import Database
+from gigavector._core import TransactionConflict  # not re-exported from gigavector
 
-with Database(dim=128) as db:
+with Database.open(None, dimension=128) as db:
     txn = db.begin()
     txn.add_vector([0.1] * 128)
     txn.delete(0)
@@ -140,7 +141,9 @@ with Database(dim=128) as db:
     with db.begin() as t:
         t.add_vector([0.2] * 128)          # commits automatically on clean exit
 
-    db.txn_gc(safe_below=snapshot_version)   # reclaim tombstones no snapshot >= this can see
+    # Reclaim tombstones whose delete version is below safe_below. Pick a commit
+    # version that no live transaction snapshot is older than.
+    db.txn_gc(safe_below=safe_version)
 ```
 
 `DBTransaction` methods: `add_vector(vector)`, `delete(vector_index)`,
@@ -153,7 +156,7 @@ The Python bindings expose the following module groups. See [usage.md](usage.md)
 - **Async & Concurrency:** `AsyncDatabase`, `DatabasePool` -- asyncio-native API and connection pooling.
 - **Benchmarking:** `Benchmark`, `BenchmarkResult` -- latency and throughput measurement.
 - **Core:** `Database`, `Vector`, `SearchHit`, `IndexType`, `DistanceType` -- database operations and search.
-- **Transactions:** `DBTransaction`, `TransactionConflict` -- MVCC snapshot-isolation transactions from `Database.begin()`.
+- **Transactions:** `DBTransaction`, `TransactionConflict` (import from `gigavector._core`; not re-exported) -- MVCC snapshot-isolation transactions from `Database.begin()`.
 - **Configuration:** `HNSWConfig`, `IVFPQConfig`, `ScalarQuantConfig` -- index tuning parameters.
 - **LLM Integration:** `LLM`, `LLMConfig`, `EmbeddingService` -- embedding generation and LLM helpers.
 - **Memory:** `MemoryLayer`, `ContextGraph` -- conversational memory and context tracking.

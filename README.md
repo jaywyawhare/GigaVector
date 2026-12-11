@@ -123,7 +123,7 @@ flowchart TB
 
 ## REST API
 
-Needs a source build with libmicrohttpd. The server rejects everything but `/health`
+Needs a source build with libmicrohttpd. The server rejects everything but `/health`, `/livez` and `/readyz`
 until you set an API key.
 
 ```python

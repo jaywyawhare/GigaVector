@@ -10,14 +10,15 @@ if (db_get_detailed_stats(db, &stats) == 0) {
            stats.health_status == -1 ? "Degraded" : "Unhealthy");
     printf("Memory: %.2f GB\n", stats.memory.total_bytes / 1e9);
     printf("Deleted Ratio: %.2f%%\n", stats.deleted_ratio * 100);
+    db_free_detailed_stats(&stats);
 }
 ```
 
 | Symptom | Likely Cause | Quick Fix |
 |---------|--------------|-----------|
 | High memory usage | Large dataset, high M/ef | Reduce HNSW parameters |
-| Slow queries | Low ef_search, no SIMD | Increase ef_search, check SIMD |
-| Low recall | Index not tuned | Increase ef_construction, M |
+| Slow queries | High efSearch, no SIMD | Lower efSearch, check SIMD |
+| Low recall | Index not tuned | Increase efSearch, efConstruction, M |
 | WAL growing large | Infrequent snapshots | Take more snapshots |
 | Crashes on insert | Memory limit exceeded | Increase limits or reduce dataset |
 
@@ -41,7 +42,7 @@ brew install curl                           # macOS
 
 **SIMD compilation errors** -- Rebuild with native arch detection:
 ```bash
-make clean && make CFLAGS="-march=native" lib
+make clean && make SIMD_FLAGS=-march=native lib
 ```
 
 ### Library Not Found at Runtime
@@ -84,9 +85,9 @@ These share the same knobs. Turning them up improves recall at the cost of speed
 
 ```c
 GV_HNSWConfig config = {
-    .M = 64,                // default 32; higher = better recall, more memory
-    .ef_construction = 400, // default 200; higher = better graph quality
-    .ef_search = 200        // default 50; higher = better recall, slower search
+    .M = 64,               // default 16; higher = better recall, more memory
+    .efConstruction = 400, // default 200; higher = better graph quality
+    .efSearch = 200        // default 50; higher = better recall, slower search
 };
 ```
 
@@ -94,17 +95,18 @@ Other levers:
 - **Enable SIMD:** `make clean && make lib` (uses `-march=native` by default)
 - **Cosine normalization:** `db_set_cosine_normalized(db, 1);` avoids redundant normalization per query
 - **Use IVFPQ for large datasets:** `index_suggest(dimension, expected_count)` picks an appropriate index
-- **Retrain IVFPQ with more clusters** if recall is still low (e.g. `n_clusters = 512`)
+- **Retrain IVFPQ with more clusters** if recall is still low (e.g. `nlist = 512` in `GV_IVFPQConfig`)
 
 ### High Memory Usage
 
-1. **Reduce M / ef_construction** (see above)
+1. **Reduce M / efConstruction** (see above)
 2. **Enable scalar quantization** (4 bytes -> 1 byte per component, ~75% reduction)
 3. **Set a hard limit:**
    ```c
    GV_ResourceLimits limits = {
        .max_memory_bytes = 8ULL * 1024 * 1024 * 1024  // 8 GB
    };
+   db_set_resource_limits(db, &limits);
    ```
 4. **Use memory-mapped files:**
    ```c
@@ -146,4 +148,4 @@ rm db.gvdb.wal
 | SSL certificate error | `sudo apt-get install ca-certificates` |
 | Connection failure behind proxy | `curl_easy_setopt(curl, CURLOPT_PROXY, "http://proxy:port")` |
 
-**Memory leak note:** Always call `gv_llm_response_free(&response)` after using an LLM response, and `db_close(db)` when done with a database.
+**Memory leak note:** Always call `llm_response_free(&response)` after using an LLM response, and `db_close(db)` when done with a database.

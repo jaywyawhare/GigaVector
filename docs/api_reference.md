@@ -15,7 +15,7 @@ Creates or opens a vector database.
 **Parameters:**
 - `filepath`: Path to database file (NULL for in-memory only)
 - `dimension`: Vector dimensionality (must be consistent)
-- `index_type`: Index algorithm (`GV_INDEX_TYPE_KDTREE`, `GV_INDEX_TYPE_HNSW`, `GV_INDEX_TYPE_IVFPQ`, `GV_INDEX_TYPE_SPARSE`, `GV_INDEX_TYPE_FLAT`, `GV_INDEX_TYPE_IVFFLAT`, `GV_INDEX_TYPE_PQ`, `GV_INDEX_TYPE_LSH`)
+- `index_type`: Index algorithm (`GV_INDEX_TYPE_KDTREE`, `GV_INDEX_TYPE_HNSW`, `GV_INDEX_TYPE_IVFPQ`, `GV_INDEX_TYPE_SPARSE`, `GV_INDEX_TYPE_FLAT`, `GV_INDEX_TYPE_IVFFLAT`, `GV_INDEX_TYPE_PQ`, `GV_INDEX_TYPE_LSH`, `GV_INDEX_TYPE_IVFSQ8`, `GV_INDEX_TYPE_IVFTURBOQUANT`, `GV_INDEX_TYPE_DISKANN`, `GV_INDEX_TYPE_IVFDISK`, `GV_INDEX_TYPE_RABITQ`)
 
 **Returns:** Database handle or NULL on error
 
@@ -67,18 +67,21 @@ Opens database with custom IVFPQ parameters.
 **IVFPQ Configuration:**
 ```c
 typedef struct {
-    size_t nlist;              // Coarse centroids / inverted lists (default: 256)
-    size_t m;                  // Subquantizers, must divide dimension (default: 8)
+    size_t nlist;              // Coarse centroids / inverted lists (default: 64)
+    size_t m;                  // Subquantizers, must divide dimension (default: 8 if dim >= 64, 4 if >= 32, else 2)
     uint8_t nbits;             // Bits per subquantizer code (default: 8)
-    size_t nprobe;             // Lists to probe during search (default: 1)
-    size_t train_iters;        // K-means iterations for codebooks
-    size_t default_rerank;     // Rerank pool size (0 = disable)
+    size_t nprobe;             // Lists to probe during search (default: 4)
+    size_t train_iters;        // K-means iterations for codebooks (default: 25)
+    size_t default_rerank;     // Rerank pool size (default: 200)
     int use_cosine;            // Normalize query for cosine (default: 0)
     int use_scalar_quant;      // Enable scalar quantization (default: 0)
     GV_ScalarQuantConfig scalar_quant_config; // Scalar quant config if enabled
-    float oversampling_factor; // Candidate oversampling (default: 1.0)
+    float oversampling_factor; // Candidate oversampling (default: 3.0)
+    int use_opq;               // Learn an OPQ rotation on residuals (ignored with use_cosine or use_scalar_quant)
 } GV_IVFPQConfig;
 ```
+
+Zero fields take the default.
 
 #### `db_close`
 
@@ -94,11 +97,11 @@ Closes database and releases all resources. Safe to call with NULL.
 void gv_free(void *ptr);
 ```
 
-Frees memory allocated by GigaVector (e.g. strings returned by `gv_schema_to_json`, `gv_json_export`, etc.). Safe to call with NULL.
+Frees memory allocated by GigaVector (e.g. strings returned by `schema_to_json`). Safe to call with NULL.
 
 **Example:**
 ```c
-char *json = gv_schema_to_json(schema);
+char *json = schema_to_json(schema);
 // ... use json ...
 gv_free(json);
 ```
@@ -180,9 +183,9 @@ Performs k-nearest neighbor search.
 - `query_data`: Query vector
 - `k`: Number of results to return
 - `results`: Output array (must be pre-allocated for k elements)
-- `distance_type`: `GV_DISTANCE_EUCLIDEAN` or `GV_DISTANCE_COSINE`
+- `distance_type`: `GV_DISTANCE_EUCLIDEAN`, `GV_DISTANCE_COSINE`, `GV_DISTANCE_DOT_PRODUCT`, `GV_DISTANCE_MANHATTAN`, `GV_DISTANCE_HAMMING` or `GV_DISTANCE_JACCARD`
 
-**Returns:** Number of results found (0 to k)
+**Returns:** Number of results found (0 to k), or -1 on error (including `k == 0`)
 
 **Example:**
 ```c
@@ -258,80 +261,94 @@ int count = db_search_with_filter_expr(db, query, 10, results, GV_DISTANCE_COSIN
 
 ### Memory Extraction
 
-#### `gv_memory_extract_candidates_from_conversation`
+#### `memory_extract_candidates_from_conversation`
 
 ```c
-int gv_memory_extract_candidates_from_conversation(const char *conversation,
-                                                   const char *conversation_id,
-                                                   int is_agent_memory,
-                                                   GV_MemoryCandidate *candidates,
-                                                   size_t max_candidates,
-                                                   size_t *actual_count);
+int memory_extract_candidates_from_conversation(const char *conversation,
+                                                const char *conversation_id,
+                                                double threshold,
+                                                GV_MemoryCandidate *candidates,
+                                                size_t max_candidates,
+                                                size_t *actual_count);
 ```
 
-Extracts memory candidates from conversation text using heuristic patterns.
+Extracts memory candidates from conversation text using heuristic patterns. `threshold` is the minimum importance score (0.0-1.0).
 
-#### `gv_memory_extract_candidates_from_conversation_llm`
+#### `memory_extract_candidates_from_conversation_llm`
 
 ```c
-int gv_memory_extract_candidates_from_conversation_llm(GV_LLM *llm,
-                                                      const char *conversation,
-                                                      const char *conversation_id,
-                                                      int is_agent_memory,
-                                                      const char *custom_prompt,
-                                                      GV_MemoryCandidate *candidates,
-                                                      size_t max_candidates,
-                                                      size_t *actual_count);
+int memory_extract_candidates_from_conversation_llm(GV_LLM *llm,
+                                                    const char *conversation,
+                                                    const char *conversation_id,
+                                                    int is_agent_memory,
+                                                    const char *custom_prompt,
+                                                    GV_MemoryCandidate *candidates,
+                                                    size_t max_candidates,
+                                                    size_t *actual_count);
 ```
 
 Extracts memories using LLM (more accurate, requires API key).
 
 ### Memory Storage
 
-#### `gv_memory_add`
+#### `memory_add`
 
 ```c
-char *gv_memory_add(GV_MemoryLayer *layer, const char *content,
-                    const float *embedding, GV_MemoryMetadata *metadata);
+char *memory_add(GV_MemoryLayer *layer, const char *content,
+                 const float *embedding, GV_MemoryMetadata *metadata,
+                 size_t *out_vector_index);
 ```
 
-Adds a memory to the layer. Returns memory ID string (caller must free) or NULL on failure.
+Adds a memory to the layer. Returns memory ID string (caller must free) or NULL on failure. `out_vector_index` receives the vector index in the database (may be NULL).
 
 ### Memory Retrieval
 
-#### `gv_memory_search`
+#### `memory_search`
 
 ```c
-int gv_memory_search(GV_MemoryLayer *layer, const float *query_embedding,
-                     size_t k, GV_MemoryResult *results,
-                     GV_DistanceType distance_type,
-                     const GV_MemorySearchOptions *options);
+int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
+                  size_t k, GV_MemoryResult *results,
+                  GV_DistanceType distance_type);
 ```
 
-Searches memories with semantic similarity and temporal weighting.
+Searches memories by semantic similarity.
+
+#### `memory_search_advanced`
+
+```c
+int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
+                           size_t k, GV_MemoryResult *results,
+                           GV_DistanceType distance_type,
+                           const GV_MemorySearchOptions *options);
+```
+
+Searches with temporal and importance weighting. Start from `memory_search_options_default()`.
 
 **Search Options:**
 ```c
 typedef struct {
-    float temporal_weight;      // 0.0=semantic only, 1.0=recency only
+    float temporal_weight;       // 0.0=semantic only, 1.0=recency only
     float importance_weight;     // Weight for importance (default: 0.4)
     int include_linked;          // Include linked memories
-    float link_boost;            // Score boost for linked memories
+    float link_boost;            // Score boost for linked memories (default: 0.1)
     time_t min_timestamp;        // Minimum creation time
     time_t max_timestamp;        // Maximum creation time
+    int memory_type;             // Filter by memory type (-1 = all)
+    const char *source;          // Filter by source (NULL = all)
+    const size_t *candidate_vector_indices; // Optional vector index allow-list (NULL = all)
+    size_t candidate_count;      // Length of candidate_vector_indices (0 = all)
 } GV_MemorySearchOptions;
 ```
 
 ### Memory Consolidation
 
-#### `gv_memory_consolidate`
+#### `memory_consolidate`
 
 ```c
-int gv_memory_consolidate(GV_Database *db, double similarity_threshold,
-                         GV_ConsolidationStrategy strategy);
+int memory_consolidate(GV_MemoryLayer *layer, double threshold, int strategy);
 ```
 
-Consolidates similar or redundant memories.
+Consolidates similar or redundant memories. `threshold <= 0` uses the layer config threshold; a negative `strategy` uses the config strategy. Returns the number of memories consolidated, or -1 on error.
 
 **Strategies:**
 - `GV_CONSOLIDATION_MERGE`: Merge similar memories
@@ -360,11 +377,13 @@ typedef struct {
 
 ### Creating LLM Instance
 
-#### `gv_llm_create`
+#### `llm_create`
 
 ```c
-GV_LLM *gv_llm_create(const GV_LLMConfig *config);
+GV_LLM *llm_create(const GV_LLMConfig *config);
 ```
+
+Release with `llm_destroy(llm)`.
 
 **Example:**
 ```c
@@ -376,17 +395,17 @@ GV_LLMConfig config = {
     .max_tokens = 1000,
     .timeout_seconds = 30
 };
-GV_LLM *llm = gv_llm_create(&config);
+GV_LLM *llm = llm_create(&config);
 ```
 
 ### Generating Responses
 
-#### `gv_llm_generate_response`
+#### `llm_generate_response`
 
 ```c
-int gv_llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages,
-                             size_t message_count, const char *response_format,
-                             GV_LLMResponse *response);
+int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages,
+                          size_t message_count, const char *response_format,
+                          GV_LLMResponse *response);
 ```
 
 **Example:**
@@ -395,18 +414,18 @@ GV_LLMMessage messages[] = {
     {.role = "user", .content = "Extract key facts from: User loves Python"}
 };
 GV_LLMResponse response;
-int result = gv_llm_generate_response(llm, messages, 1, "json_object", &response);
+int result = llm_generate_response(llm, messages, 1, "json_object", &response);
 if (result == GV_LLM_SUCCESS) {
     printf("Response: %s\n", response.content);
-    gv_llm_response_free(&response);
+    llm_response_free(&response);
 }
 ```
 
 ### Error Handling
 
 ```c
-const char *error_msg = gv_llm_get_last_error(llm);
-const char *error_desc = gv_llm_error_string(error_code);
+const char *error_msg = llm_get_last_error(llm);
+const char *error_desc = llm_error_string(error_code);
 ```
 
 ---
@@ -417,60 +436,77 @@ const char *error_desc = gv_llm_error_string(error_code);
 
 ```c
 typedef struct {
-    GV_EmbeddingProvider provider;  // OPENAI, GOOGLE, HUGGINGFACE, CUSTOM
-    char *api_key;                  // API key
+    GV_EmbeddingProvider provider;  // OPENAI, HUGGINGFACE, CUSTOM, GOOGLE, NONE
+    char *api_key;                  // API key (OpenAI/Custom/Google)
     char *model;                    // Model name
-    char *base_url;                 // Base URL (NULL for default)
-    size_t dimension;               // Output dimension
+    char *base_url;                 // Base URL (Custom provider)
+    size_t embedding_dimension;     // Expected dimension (0 = auto-detect)
+    size_t batch_size;              // Max texts per provider request (default: 100)
+    int enable_cache;               // Enable embedding cache
+    size_t cache_size;              // Max cache entries (0 = unlimited)
+    int timeout_seconds;            // Request timeout
+    char *huggingface_model_path;   // Local HuggingFace model path (optional)
 } GV_EmbeddingConfig;
 ```
 
+Start from `embedding_config_default()`.
+
 ### Creating Embedding Service
 
-#### `gv_embedding_create`
+#### `embedding_service_create`
 
 ```c
-GV_EmbeddingService *gv_embedding_create(const GV_EmbeddingConfig *config);
+GV_EmbeddingService *embedding_service_create(const GV_EmbeddingConfig *config);
 ```
+
+Release with `embedding_service_destroy(service)`.
 
 ### Generating Embeddings
 
-#### `gv_embedding_embed`
+#### `embedding_generate`
 
 ```c
-int gv_embedding_embed(GV_EmbeddingService *service, const char *text, float *output);
+int embedding_generate(GV_EmbeddingService *service, const char *text,
+                       size_t *embedding_dim, float **embedding);
 ```
 
-#### `gv_embedding_embed_batch`
+Writes the dimension to `*embedding_dim` and an allocated vector to `*embedding` (free with `gv_free`). Returns 0 on success, negative on error.
+
+#### `embedding_generate_batch`
 
 ```c
-int gv_embedding_embed_batch(GV_EmbeddingService *service, const char **texts,
-                             size_t text_count, float **outputs);
+int embedding_generate_batch(GV_EmbeddingService *service, const char **texts,
+                             size_t text_count, size_t **embedding_dims,
+                             float ***embeddings);
 ```
+
+Returns the number of successful embeddings, negative on error. Free each vector with `gv_free`.
 
 ---
 
 ## Context Graph
 
-### Building Context Graph
+### Creating a Context Graph
 
-#### `gv_context_graph_build`
+#### `context_graph_create`
 
 ```c
-GV_ContextGraph *gv_context_graph_build(GV_Database *db, const char **entity_names,
-                                       size_t entity_count);
+GV_ContextGraph *context_graph_create(const GV_ContextGraphConfig *config);
 ```
 
-Builds entity-relationship graph from database metadata.
+Start from `context_graph_config_default()`. Populate it with `context_graph_extract` (LLM-based) or manually with `context_graph_add_entities` and `context_graph_add_relationships`. Release with `context_graph_destroy(graph)`.
 
 ### Querying Context
 
-#### `gv_context_graph_get_related`
+#### `context_graph_get_related`
 
 ```c
-int gv_context_graph_get_related(const GV_ContextGraph *graph, const char *entity_name,
-                                char **related_entities, size_t max_related);
+int context_graph_get_related(GV_ContextGraph *graph, const char *entity_id,
+                              size_t max_depth, GV_GraphQueryResult *results,
+                              size_t max_results);
 ```
+
+Fills the pre-allocated `results` array with relationships reachable from `entity_id` within `max_depth` hops. Returns the number of results, or -1 on error.
 
 ---
 
@@ -636,10 +672,10 @@ Binary format with magic "GVGR".
 
 ### Configuration
 
-#### `gv_kg_config_init`
+#### `kg_config_init`
 
 ```c
-void gv_kg_config_init(GV_KGConfig *config);
+void kg_config_init(GV_KGConfig *config);
 ```
 
 Initialize with defaults: entity_bucket_count=4096, relation_bucket_count=8192, embedding_dimension=128, similarity_threshold=0.7, link_prediction_threshold=0.8, max_entities=1000000.
@@ -647,44 +683,44 @@ Initialize with defaults: entity_bucket_count=4096, relation_bucket_count=8192, 
 ### Creating and Destroying
 
 ```c
-GV_KnowledgeGraph *gv_kg_create(const GV_KGConfig *config);
-void gv_kg_destroy(GV_KnowledgeGraph *kg);
+GV_KnowledgeGraph *kg_create(const GV_KGConfig *config);
+void kg_destroy(GV_KnowledgeGraph *kg);
 ```
 
 ### Entity Operations
 
-#### `gv_kg_add_entity`
+#### `kg_add_entity`
 
 ```c
-uint64_t gv_kg_add_entity(GV_KnowledgeGraph *kg, const char *name, const char *type,
+uint64_t kg_add_entity(GV_KnowledgeGraph *kg, const char *name, const char *type,
                            const float *embedding, size_t dimension);
 ```
 
 Add an entity with optional embedding. Returns entity_id (>0) on success.
 
-#### `gv_kg_remove_entity`
+#### `kg_remove_entity`
 
 ```c
-int gv_kg_remove_entity(GV_KnowledgeGraph *kg, uint64_t entity_id);
+int kg_remove_entity(GV_KnowledgeGraph *kg, uint64_t entity_id);
 ```
 
 Cascade-deletes all relations involving this entity.
 
-#### `gv_kg_find_entities_by_type` / `gv_kg_find_entities_by_name`
+#### `kg_find_entities_by_type` / `kg_find_entities_by_name`
 
 ```c
-int gv_kg_find_entities_by_type(const GV_KnowledgeGraph *kg, const char *type,
+int kg_find_entities_by_type(const GV_KnowledgeGraph *kg, const char *type,
                                  uint64_t *out_ids, size_t max_count);
-int gv_kg_find_entities_by_name(const GV_KnowledgeGraph *kg, const char *name,
+int kg_find_entities_by_name(const GV_KnowledgeGraph *kg, const char *name,
                                  uint64_t *out_ids, size_t max_count);
 ```
 
 ### Relation (Triple) Operations
 
-#### `gv_kg_add_relation`
+#### `kg_add_relation`
 
 ```c
-uint64_t gv_kg_add_relation(GV_KnowledgeGraph *kg, uint64_t subject,
+uint64_t kg_add_relation(GV_KnowledgeGraph *kg, uint64_t subject,
                              const char *predicate, uint64_t object, float weight);
 ```
 
@@ -692,31 +728,31 @@ Creates a (subject, predicate, object) triple. Both entities must exist.
 
 ### SPO Triple Queries
 
-#### `gv_kg_query_triples`
+#### `kg_query_triples`
 
 ```c
-int gv_kg_query_triples(const GV_KnowledgeGraph *kg, const uint64_t *subject,
+int kg_query_triples(const GV_KnowledgeGraph *kg, const uint64_t *subject,
                          const char *predicate, const uint64_t *object,
                          GV_KGTriple *out, size_t max_count);
 ```
 
-Pass NULL for any parameter to treat it as a wildcard. Free results with `gv_kg_free_triples()`.
+Pass NULL for any parameter to treat it as a wildcard. Free results with `kg_free_triples()`.
 
 ### Semantic Search
 
-#### `gv_kg_search_similar`
+#### `kg_search_similar`
 
 ```c
-int gv_kg_search_similar(const GV_KnowledgeGraph *kg, const float *query_embedding,
+int kg_search_similar(const GV_KnowledgeGraph *kg, const float *query_embedding,
                           size_t dimension, size_t k, GV_KGSearchResult *results);
 ```
 
-Cosine similarity search over entity embeddings. Free results with `gv_kg_free_search_results()`.
+Cosine similarity search over entity embeddings. Free results with `kg_free_search_results()`.
 
-#### `gv_kg_hybrid_search`
+#### `kg_hybrid_search`
 
 ```c
-int gv_kg_hybrid_search(const GV_KnowledgeGraph *kg, const float *query_embedding,
+int kg_hybrid_search(const GV_KnowledgeGraph *kg, const float *query_embedding,
                          size_t dimension, const char *entity_type,
                          const char *predicate_filter, size_t k, GV_KGSearchResult *results);
 ```
@@ -725,27 +761,27 @@ Embedding similarity filtered by entity type and/or predicate.
 
 ### Entity Resolution
 
-#### `gv_kg_resolve_entity`
+#### `kg_resolve_entity_id`
 
 ```c
-int gv_kg_resolve_entity(GV_KnowledgeGraph *kg, const char *name, const char *type,
-                          const float *embedding, size_t dimension);
+uint64_t kg_resolve_entity_id(GV_KnowledgeGraph *kg, const char *name, const char *type,
+                              const float *embedding, size_t dimension);
 ```
 
-Find existing match or create new entity. Returns entity_id.
+Find existing match or create new entity. Returns the entity_id, or 0 on error. The older `kg_resolve_entity` has the same arguments but returns `int` (ids above `INT_MAX` are clamped); prefer `kg_resolve_entity_id`.
 
-#### `gv_kg_merge_entities`
+#### `kg_merge_entities`
 
 ```c
-int gv_kg_merge_entities(GV_KnowledgeGraph *kg, uint64_t keep_id, uint64_t merge_id);
+int kg_merge_entities(GV_KnowledgeGraph *kg, uint64_t keep_id, uint64_t merge_id);
 ```
 
 ### Link Prediction
 
-#### `gv_kg_predict_links`
+#### `kg_predict_links`
 
 ```c
-int gv_kg_predict_links(const GV_KnowledgeGraph *kg, uint64_t entity_id,
+int kg_predict_links(const GV_KnowledgeGraph *kg, uint64_t entity_id,
                          size_t k, GV_KGLinkPrediction *results);
 ```
 
@@ -754,30 +790,30 @@ Predict missing links using embedding similarity and structural patterns.
 ### Traversal and Subgraph
 
 ```c
-int gv_kg_get_neighbors(const GV_KnowledgeGraph *kg, uint64_t entity_id,
+int kg_get_neighbors(const GV_KnowledgeGraph *kg, uint64_t entity_id,
                          uint64_t *out_ids, size_t max_count);
-int gv_kg_traverse(const GV_KnowledgeGraph *kg, uint64_t start,
+int kg_traverse(const GV_KnowledgeGraph *kg, uint64_t start,
                     size_t max_depth, uint64_t *out_ids, size_t max_count);
-int gv_kg_shortest_path(const GV_KnowledgeGraph *kg, uint64_t from,
+int kg_shortest_path(const GV_KnowledgeGraph *kg, uint64_t from,
                          uint64_t to, uint64_t *path_ids, size_t max_len);
-int gv_kg_extract_subgraph(const GV_KnowledgeGraph *kg, uint64_t center,
+int kg_extract_subgraph(const GV_KnowledgeGraph *kg, uint64_t center,
                             size_t radius, GV_KGSubgraph *subgraph);
 ```
 
 ### Analytics
 
 ```c
-int gv_kg_get_stats(const GV_KnowledgeGraph *kg, GV_KGStats *stats);
-float gv_kg_entity_centrality(const GV_KnowledgeGraph *kg, uint64_t entity_id);
-int gv_kg_get_entity_types(const GV_KnowledgeGraph *kg, char **out_types, size_t max_count);
-int gv_kg_get_predicates(const GV_KnowledgeGraph *kg, char **out_predicates, size_t max_count);
+int kg_get_stats(const GV_KnowledgeGraph *kg, GV_KGStats *stats);
+float kg_entity_centrality(const GV_KnowledgeGraph *kg, uint64_t entity_id);
+int kg_get_entity_types(const GV_KnowledgeGraph *kg, char **out_types, size_t max_count);
+int kg_get_predicates(const GV_KnowledgeGraph *kg, char **out_predicates, size_t max_count);
 ```
 
 ### Persistence
 
 ```c
-int gv_kg_save(const GV_KnowledgeGraph *kg, const char *path);
-GV_KnowledgeGraph *gv_kg_load(const char *path);
+int kg_save(const GV_KnowledgeGraph *kg, const char *path);
+GV_KnowledgeGraph *kg_load(const char *path);
 ```
 
 Binary format with magic "GVKG".
@@ -797,9 +833,19 @@ GV_IndexType index_suggest(size_t dimension, size_t expected_count);
 Suggests optimal index type based on dimension and expected size.
 
 **Heuristics:**
+- Tiny datasets (≤500 vectors): FLAT
 - Small datasets (≤20k) and low dimensions (≤64): KDTREE
 - Very large datasets (≥500k) and high dimensions (≥128): IVFPQ
 - Otherwise: HNSW
+
+#### `index_suggest_with_budget`
+
+```c
+GV_IndexType index_suggest_with_budget(size_t dimension, size_t expected_count,
+                                       size_t max_memory_bytes, size_t bytes_per_vector);
+```
+
+When `max_memory_bytes` is non-zero and the estimated dataset size exceeds `GV_INDEX_SUGGEST_RAM_THRESHOLD_RATIO` (0.7) of the budget, returns `GV_INDEX_TYPE_IVFDISK`. Otherwise falls back to the `index_suggest` heuristics. `bytes_per_vector` of 0 derives the estimate from `dimension`.
 
 ### Cosine Normalization
 
@@ -826,12 +872,10 @@ void db_get_stats(const GV_Database *db, GV_DBStats *out);
 **Statistics Structure:**
 ```c
 typedef struct {
-    size_t vector_count;
-    size_t dimension;
-    size_t memory_bytes;
-    uint64_t total_inserts;
-    uint64_t total_queries;
-    double avg_query_latency_ms;
+    uint64_t total_inserts;        // Successful insertions (dense + sparse)
+    uint64_t total_queries;        // k-NN, filtered and batch queries
+    uint64_t total_range_queries;  // Range-search calls
+    uint64_t total_wal_records;    // WAL records appended
 } GV_DBStats;
 ```
 
@@ -854,6 +898,7 @@ typedef struct {
     GV_LatencyHistogram search_latency;    // Search operation latency histogram
     double queries_per_second;             // Current QPS
     double inserts_per_second;             // Current IPS
+    uint64_t last_qps_update_time;         // When the rates were computed (us since epoch)
     GV_MemoryBreakdown memory;             // Memory breakdown (SoA, index, metadata, WAL)
     GV_RecallMetrics recall;               // Recall metrics for approximate search
     int health_status;                     // 0=healthy, -1=degraded, -2=unhealthy
@@ -889,7 +934,7 @@ All functions return:
 
 Many functions set error messages accessible via:
 ```c
-const char *error = gv_llm_get_last_error(llm);
+const char *error = llm_get_last_error(llm);
 ```
 
 ---
@@ -900,34 +945,49 @@ const char *error = gv_llm_get_last_error(llm);
 
 ```c
 typedef struct {
-    int port;                    // Default: 6969
-    int thread_pool_size;        // Default: 4
-    int max_connections;         // Default: 100
-    int request_timeout_ms;      // Default: 30000
-    size_t max_request_body_bytes; // Default: 10MB
-    int enable_cors;             // Default: 0
-    int enable_logging;          // Default: 1
-    const char *api_key;         // Optional API key auth
-    double max_requests_per_second; // Rate limit (0 = unlimited)
-    size_t rate_limit_burst;     // Burst size (default: 10)
+    uint16_t port;                   // Default: 6969
+    const char *bind_address;        // Default: "0.0.0.0"
+    size_t thread_pool_size;         // Default: 4
+    size_t max_connections;          // Default: 100
+    size_t request_timeout_ms;       // Default: 30000
+    size_t max_request_body_bytes;   // Default: 10MB
+    int enable_cors;                 // Default: 0
+    const char *cors_origins;        // Default: "*"
+    int enable_logging;              // Default: 1
+    const char *api_key;             // Optional shared-secret API key
+    double max_requests_per_second;  // Rate limit per client IP (0 = unlimited)
+    size_t rate_limit_burst;         // Burst size (default: 10)
+    const char *data_dir;            // /save output is confined here (default: "./data")
+    int allow_unauthenticated;       // INSECURE: allow mutating endpoints without a key (default: 0)
+    struct GV_AuthManager *auth_manager; // Optional; overrides api_key (multiple keys, JWT)
+    const char *tls_cert_pem;        // PEM cert chain; set with tls_key_pem to serve HTTPS
+    const char *tls_key_pem;         // PEM private key
+    int read_only;                   // Reject all mutating endpoints with 403 (default: 0)
+    struct GV_RBACManager *rbac;     // Optional RBAC engine
+    struct GV_QuotaManager *quota;   // Optional per-principal quotas
+    const char *trusted_proxies;     // Comma-separated proxies trusted for X-Forwarded-For
+    size_t per_ip_connection_limit;  // Max connections per client IP (default: 32, 0 = unlimited)
 } GV_ServerConfig;
 ```
+
+Mutating and admin endpoints fail closed: they are rejected unless `api_key` or `auth_manager` is set, or `allow_unauthenticated` is non-zero.
 
 ### Starting the Server
 
 ```c
 GV_ServerConfig config;
-gv_server_config_init(&config);
+server_config_init(&config);
 config.port = 9090;
 config.enable_cors = 1;
+config.api_key = getenv("GV_API_KEY");
 
-GV_Server *server = gv_server_create(db, &config);
-gv_server_start(server);
+GV_Server *server = server_create(db, &config);
+server_start(server);
 
 // ... server runs ...
 
-gv_server_stop(server);
-gv_server_destroy(server);
+server_stop(server);
+server_destroy(server);
 ```
 
 ### REST Endpoints
@@ -935,7 +995,11 @@ gv_server_destroy(server);
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/health` | GET | Health check |
+| `/health/details` | GET | Detailed health |
+| `/livez`, `/readyz` | GET | Liveness and readiness probes |
 | `/stats` | GET | Database statistics |
+| `/metrics` | GET | Metrics |
+| `/jobs/:id` | GET | Background job status |
 | `/vectors` | POST | Add vector |
 | `/vectors/:id` | GET | Get vector by ID |
 | `/vectors/:id` | PUT | Update vector |
@@ -943,9 +1007,15 @@ gv_server_destroy(server);
 | `/search` | POST | Vector search |
 | `/search/range` | POST | Range search |
 | `/search/batch` | POST | Batch search |
+| `/txn/begin`, `/txn/commit`, `/txn/rollback` | POST | Transaction lifecycle |
+| `/txn/vectors`, `/txn/delete`, `/txn/search` | POST | Operations inside a transaction |
+| `/graph/stats` | GET | Graph statistics (needs `server_set_graphs`) |
+| `/graph/wal/attach`, `/graph/wal/checkpoint` | POST | Graph WAL management |
+| `/kg/expand` | GET | Knowledge-graph context expansion |
+| `/kg/wal/attach`, `/kg/wal/checkpoint` | POST | Knowledge-graph WAL management |
+| `/ivfdisk/train` | POST | Train an IVFDISK index |
 | `/compact` | POST | Trigger compaction |
-| `/save` | POST | Save database to disk |
-| `/namespaces` | GET/POST | Manage namespaces |
+| `/save` | POST | Save database to disk (path confined to `data_dir`) |
 
 ### Web Dashboard
 
@@ -965,34 +1035,45 @@ Combines text-based BM25 ranking with vector similarity.
 ### Tokenizer
 
 ```c
-GV_Tokenizer *tokenizer = gv_tokenizer_create(GV_TOKENIZER_WHITESPACE);
-GV_TokenList *tokens = gv_tokenizer_tokenize(tokenizer, "hello world");
-gv_token_list_free(tokens);
-gv_tokenizer_destroy(tokenizer);
+GV_TokenizerConfig tcfg;
+tokenizer_config_init(&tcfg);
+tcfg.type = GV_TOKENIZER_WHITESPACE;
+GV_Tokenizer *tokenizer = tokenizer_create(&tcfg);
+
+const char *text = "hello world";
+GV_TokenList tokens = {0};
+if (tokenizer_tokenize(tokenizer, text, strlen(text), &tokens) == 0) {
+    // tokens.tokens[i].text for i < tokens.count
+}
+token_list_free(&tokens);
+tokenizer_destroy(tokenizer);
 ```
 
 ### BM25 Search
 
 ```c
-GV_BM25Config config = {
-    .k1 = 1.2,
-    .b = 0.75
-};
-GV_BM25Index *index = gv_bm25_create(&config);
-gv_bm25_add_document(index, doc_id, "document text content");
-gv_bm25_search(index, "query terms", results, max_results);
+GV_BM25Config config;
+bm25_config_init(&config);   // k1 = 1.2, b = 0.75
+GV_BM25Index *index = bm25_create(&config);
+bm25_add_document(index, doc_id, "document text content");
+
+GV_BM25Result results[10];
+int n = bm25_search(index, "query terms", 10, results);
 ```
 
 ### Hybrid Search
 
 ```c
-GV_HybridSearchConfig config = {
-    .vector_weight = 0.7,
-    .bm25_weight = 0.3,
-    .fusion_method = GV_FUSION_RRF  // Reciprocal Rank Fusion
-};
-int count = gv_hybrid_search(db, bm25_index, query_vector, "query text",
-                             k, &config, results);
+GV_HybridConfig config;
+hybrid_config_init(&config);
+config.fusion_type = GV_FUSION_RRF;   // or GV_FUSION_LINEAR, GV_FUSION_WEIGHTED_RRF, GV_FUSION_DBSF
+config.vector_weight = 0.7;
+config.text_weight = 0.3;
+
+GV_HybridSearcher *searcher = hybrid_create(db, bm25_index, &config);
+GV_HybridResult results[10];
+int count = hybrid_search(searcher, query_vector, "query text", 10, results);
+hybrid_destroy(searcher);
 ```
 
 ---
@@ -1002,22 +1083,31 @@ int count = gv_hybrid_search(db, bm25_index, query_vector, "query text",
 Isolate data into separate logical collections.
 
 ```c
+// Manager owns all namespaces (base_path NULL = in-memory only)
+GV_NamespaceManager *mgr = namespace_manager_create("./namespaces");
+
 // Create namespace
-gv_namespace_create(db, "project_a");
+GV_NamespaceConfig cfg;
+namespace_config_init(&cfg);
+cfg.name = "project_a";
+cfg.dimension = 128;
+GV_Namespace *ns = namespace_create(mgr, &cfg);
 
 // Add vector to namespace
-gv_namespace_add_vector(db, "project_a", vector, dim, metadata);
+namespace_add_vector(ns, vector, 128);
 
 // Search within namespace
-gv_namespace_search(db, "project_a", query, k, distance_type, results);
+namespace_search(ns, query, k, results, GV_DISTANCE_COSINE);
 
-// List namespaces
+// List namespaces (caller frees each string and the array)
 char **names;
 size_t count;
-gv_namespace_list(db, &names, &count);
+namespace_list(mgr, &names, &count);
 
 // Delete namespace
-gv_namespace_delete(db, "project_a");
+namespace_delete(mgr, "project_a");
+
+namespace_manager_destroy(mgr);
 ```
 
 ---
@@ -1027,17 +1117,29 @@ gv_namespace_delete(db, "project_a");
 Automatic expiration of vectors.
 
 ```c
-// Set TTL on vector (seconds)
-gv_ttl_set(db, vector_id, 3600);  // Expires in 1 hour
+GV_TTLConfig cfg;
+ttl_config_init(&cfg);
+GV_TTLManager *mgr = ttl_create(&cfg);
 
-// Get remaining TTL
-int64_t remaining = gv_ttl_get(db, vector_id);
+// Set TTL on vector (seconds)
+ttl_set(mgr, vector_index, 3600);  // Expires in 1 hour
+
+// Expiration time (unix seconds, 0 if no TTL) and remaining seconds
+uint64_t expire_at, remaining;
+ttl_get(mgr, vector_index, &expire_at);
+ttl_get_remaining(mgr, vector_index, &remaining);
 
 // Remove TTL
-gv_ttl_remove(db, vector_id);
+ttl_remove(mgr, vector_index);
 
-// Run expiration (call periodically or use background thread)
-size_t expired = gv_ttl_expire(db);
+// Delete expired vectors now (returns count deleted, or -1)
+int expired = ttl_cleanup_expired(mgr, db);
+
+// Or run cleanup on a background thread
+ttl_start_background_cleanup(mgr, db);
+ttl_stop_background_cleanup(mgr);
+
+ttl_destroy(mgr);
 ```
 
 ---
@@ -1047,11 +1149,11 @@ size_t expired = gv_ttl_expire(db);
 ### CLI Tools
 
 ```bash
-# Backup database
-gvbackup mydb.db backup.gvb
+# Backup database (add --compress, --encrypt <key> as needed)
+gvbackup --source mydb.db --dest backup.gvb
 
-# Restore database
-gvrestore backup.gvb restored.db
+# Restore database (add --key <password>, --force as needed)
+gvrestore --source backup.gvb --dest restored.db
 
 # Inspect database
 gvinspect mydb.db
@@ -1061,15 +1163,22 @@ gvinspect mydb.db
 
 ```c
 // Create backup
-GV_BackupConfig config = {
-    .compress = 1,
-    .include_wal = 1
-};
-gv_backup_create(db, "backup.gvb", &config);
+GV_BackupOptions opts;
+backup_options_init(&opts);
+opts.compression = GV_BACKUP_COMPRESS_ZLIB;
+opts.include_wal = 1;
+GV_BackupResult *res = backup_create(db, "backup.gvb", &opts, NULL, NULL);
+if (!res || !res->success) { /* res->error_message */ }
+backup_result_free(res);
 
-// Restore backup
-GV_Database *restored = gv_backup_restore("backup.gvb", "restored.db");
+// Restore backup to a file
+GV_RestoreOptions ropts;
+restore_options_init(&ropts);
+res = backup_restore("backup.gvb", "restored.db", &ropts, NULL, NULL);
+backup_result_free(res);
 ```
+
+The `progress` callback (`GV_BackupProgressCallback`) and its `user_data` may be NULL. `backup_restore_to_db` restores straight into an in-memory `GV_Database **`.
 
 ---
 
@@ -1077,12 +1186,21 @@ GV_Database *restored = gv_backup_restore("backup.gvb", "restored.db");
 
 ### API Key Auth
 
+For a single shared secret, set `GV_ServerConfig.api_key`. For multiple keys (with expiry and revocation) or JWT, create an auth manager and pass it in the server config:
+
 ```c
-GV_AuthConfig auth_config = {
-    .type = GV_AUTH_API_KEY,
-    .api_key = "your-secret-key"
-};
-gv_server_set_auth(server, &auth_config);
+GV_AuthConfig auth_config;
+auth_config_init(&auth_config);
+auth_config.type = GV_AUTH_API_KEY;
+GV_AuthManager *auth = auth_create(&auth_config);
+
+char key[65], key_id[33];
+auth_generate_api_key(auth, "ci client", 0, key, key_id);
+
+GV_ServerConfig config;
+server_config_init(&config);
+config.auth_manager = auth;   // takes precedence over config.api_key
+GV_Server *server = server_create(db, &config);
 ```
 
 ### Authorization (Fine-Grained)
@@ -1111,61 +1229,61 @@ typedef enum {
 #### Lifecycle
 
 ```c
-GV_AuthzManager *gv_authz_create(void);
-void gv_authz_destroy(GV_AuthzManager *authz);
-int gv_authz_init_builtin_roles(GV_AuthzManager *authz);  // creates "admin", "reader", "writer"
+GV_AuthzManager *authz_create(void);
+void authz_destroy(GV_AuthzManager *authz);
+int authz_init_builtin_roles(GV_AuthzManager *authz);  // creates "admin", "reader", "writer"
 ```
 
 #### Role Management
 
 ```c
-int gv_authz_define_role(GV_AuthzManager *authz, const char *name,
+int authz_define_role(GV_AuthzManager *authz, const char *name,
                           uint32_t permissions, const char **namespaces,
                           size_t namespace_count);
-int gv_authz_remove_role(GV_AuthzManager *authz, const char *name);
-int gv_authz_get_role(GV_AuthzManager *authz, const char *name, GV_Role *role);
-int gv_authz_list_roles(GV_AuthzManager *authz, GV_Role **roles, size_t *count);
+int authz_remove_role(GV_AuthzManager *authz, const char *name);
+int authz_get_role(GV_AuthzManager *authz, const char *name, GV_Role *role);
+int authz_list_roles(GV_AuthzManager *authz, GV_Role **roles, size_t *count);
 ```
 
 #### User-Role Assignment
 
 ```c
-int gv_authz_assign_role(GV_AuthzManager *authz, const char *subject, const char *role_name);
-int gv_authz_revoke_role(GV_AuthzManager *authz, const char *subject, const char *role_name);
+int authz_assign_role(GV_AuthzManager *authz, const char *subject, const char *role_name);
+int authz_revoke_role(GV_AuthzManager *authz, const char *subject, const char *role_name);
 ```
 
 #### Authorization Checks
 
 ```c
-int gv_authz_check(GV_AuthzManager *authz, const GV_Identity *identity,
+int authz_check(GV_AuthzManager *authz, const GV_Identity *identity,
                     GV_Permission permission, GV_ResourceType resource_type,
                     const char *resource_name, GV_AuthzResult *result);
 
 // Convenience helpers (return 1 if allowed, 0 if denied)
-int gv_authz_can_read(GV_AuthzManager *authz, const GV_Identity *identity, const char *ns);
-int gv_authz_can_write(GV_AuthzManager *authz, const GV_Identity *identity, const char *ns);
-int gv_authz_can_delete(GV_AuthzManager *authz, const GV_Identity *identity, const char *ns);
-int gv_authz_is_admin(GV_AuthzManager *authz, const GV_Identity *identity);
+int authz_can_read(GV_AuthzManager *authz, const GV_Identity *identity, const char *ns);
+int authz_can_write(GV_AuthzManager *authz, const GV_Identity *identity, const char *ns);
+int authz_can_delete(GV_AuthzManager *authz, const GV_Identity *identity, const char *ns);
+int authz_is_admin(GV_AuthzManager *authz, const GV_Identity *identity);
 ```
 
 **Example:**
 ```c
-GV_AuthzManager *authz = gv_authz_create();
-gv_authz_init_builtin_roles(authz);
+GV_AuthzManager *authz = authz_create();
+authz_init_builtin_roles(authz);
 
 // Define a custom role scoped to one namespace
 const char *ns[] = {"production"};
-gv_authz_define_role(authz, "prod_reader", GV_PERM_READ, ns, 1);
+authz_define_role(authz, "prod_reader", GV_PERM_READ, ns, 1);
 
 // Assign role to a user
-gv_authz_assign_role(authz, "user_123", "prod_reader");
+authz_assign_role(authz, "user_123", "prod_reader");
 
 // Check access
 GV_AuthzResult result;
-gv_authz_check(authz, identity, GV_PERM_READ, GV_RESOURCE_NAMESPACE, "production", &result);
+authz_check(authz, identity, GV_PERM_READ, GV_RESOURCE_NAMESPACE, "production", &result);
 if (result.allowed) { /* proceed */ }
 
-gv_authz_destroy(authz);
+authz_destroy(authz);
 ```
 
 ---
@@ -1209,22 +1327,27 @@ gpu_destroy(ctx);
 
 ---
 
-## Streaming
+## Streaming Ingestion
 
-For large result sets or continuous queries.
+There is no streaming search API. `admin/streaming.h` provides a stream consumer that ingests vectors from a message source into a database.
 
 ```c
-// Create stream
-GV_Stream *stream = gv_stream_search(db, query, GV_DISTANCE_COSINE);
+GV_StreamConfig cfg;
+stream_config_init(&cfg);
+cfg.source = GV_STREAM_KAFKA;
+cfg.kafka.brokers = "localhost:9092";
+cfg.kafka.topic = "vectors";
 
-// Read results incrementally
-GV_SearchResult result;
-while (gv_stream_next(stream, &result) == 0) {
-    process_result(&result);
-}
+GV_StreamConsumer *consumer = stream_create(db, &cfg);
+stream_set_extractor(consumer, my_extractor, NULL);  // GV_VectorExtractor: message -> vector + metadata
+stream_start(consumer);
 
-gv_stream_close(stream);
+// ... later
+stream_stop(consumer);
+stream_destroy(consumer);
 ```
+
+Kafka uses librdkafka when built with `HAVE_RDKAFKA`; without it every source falls back to an embedded synthetic-message path.
 
 ---
 
@@ -1368,36 +1491,52 @@ skip redundant construction. `gv_csr_cache_clear()` forces a drop.
 ### Sharding
 
 ```c
-GV_ShardConfig config = {
-    .num_shards = 4,
-    .strategy = GV_SHARD_HASH  // or GV_SHARD_RANGE
-};
-GV_ShardedDB *sdb = gv_shard_create(config);
+GV_ShardConfig config;
+shard_config_init(&config);
+config.shard_count = 4;
+config.strategy = GV_SHARD_HASH;  // or GV_SHARD_RANGE, GV_SHARD_CONSISTENT
+GV_ShardManager *mgr = shard_manager_create(&config);
 
-// Add shard
-gv_shard_add(sdb, "shard_0", "host1:8080");
+// Register shards and attach local databases
+shard_add(mgr, 0, "host1:8080");
+shard_attach_local(mgr, 0, db0);
 
-// Operations route automatically
-gv_shard_add_vector(sdb, vector, dim, metadata);
-gv_shard_search(sdb, query, k, results);
+// Route a vector id to its shard
+int shard_id = shard_for_vector(mgr, vector_id);
+
+// Fan-out k-NN over every online shard with a local database, merged top-k
+int n = shard_search(mgr, query, k, results, GV_DISTANCE_COSINE);
+
+shard_manager_destroy(mgr);
 ```
 
 ### Replication
 
 ```c
-GV_ReplicationConfig config = {
-    .mode = GV_REPL_ASYNC,
-    .replicas = 2
-};
-gv_replication_enable(db, &config);
-gv_replication_add_replica(db, "replica1:8080");
+GV_ReplicationConfig config;
+replication_config_init(&config);
+config.node_id = "node1";
+config.listen_address = "0.0.0.0:7000";
+GV_ReplicationManager *repl = replication_create(db, &config);
+
+replication_add_follower(repl, "node2", "replica1:7000");
+replication_start(repl);
+
+// ... later
+replication_stop(repl);
+replication_destroy(repl);
 ```
+
+Read routing across replicas is set with `replication_set_read_policy` (`GV_READ_LEADER_ONLY`, `GV_READ_ROUND_ROBIN`, `GV_READ_LEAST_LAG`, `GV_READ_RANDOM`). Raft consensus is opt-in via `replication_enable_raft` (see `admin/replication.h`).
 
 ---
 
 ## Thread Safety
 
-See [C API Guide](c_api_guide.md) for thread safety guidelines.
+- **Database**: each `GV_Database` has one `pthread_rwlock_t`. Searches and stats take it for reading and run concurrently; inserts, updates, deletes, compaction and vacuum take it for writing. On glibc the lock is writer-preferring, so a steady search load cannot starve writers. The lock is not recursive: do not re-enter the same database from code that already holds it, since a nested read lock deadlocks once a writer is queued.
+- **CDC / webhook sinks**: attach them (`db_set_cdc_stream`, `db_set_webhook_manager`) before concurrent mutations start.
+- **DiskANN**: the public API is thread-safe; `diskann_create`/`diskann_load` are constructors and `diskann_destroy` must not race with other calls on the index (`index/diskann.h`).
+- **Graph database**: node and edge pointers returned by `graph_get_node` and friends are valid only until another thread mutates the graph. Wrap multi-call reads in `graph_read_lock()`/`graph_read_unlock()` or use a `graph_read_txn_begin()` snapshot, and do not mutate while holding the read lock (`features/graph_db.h`).
 
 ---
 
@@ -1489,7 +1628,7 @@ Opens a database by memory-mapping an existing snapshot file. The database is **
 ```c
 GV_Database *db = db_open_mmap("snapshot.db", 128, GV_INDEX_TYPE_HNSW);
 // Search works normally
-int count = db_search(db, query, 10, GV_DISTANCE_COSINE, results);
+int count = db_search(db, query, 10, results, GV_DISTANCE_COSINE);
 // Writes are not persisted
 db_close(db);
 ```
@@ -1644,7 +1783,7 @@ reclaimed.
 **Example:**
 ```c
 GV_DBTxn *txn = db_begin(db);
-db_txn_add_vector(txn, vec, dim, "label", "cat");
+db_txn_add_vector(txn, vec, dim);
 if (db_commit(txn) == GV_TXN_CONFLICT) { /* retry */ }
 ```
 
@@ -1694,7 +1833,9 @@ int gv_db_tiering_stats(const GV_Database *db, size_t *hot, size_t *warm, size_t
 A standalone, transport-agnostic Raft implementation (leader election + log replication) in
 `admin/raft.h`. Driven by `raft_tick` (clock) and `raft_step` (incoming message); emits outbound
 messages via a caller-supplied `send` callback, so it can run over TCP or an in-memory simulation.
-It is a self-contained core and is not yet wired into `admin/replication.c`.
+`admin/replication.c` drives it as an opt-in consensus mode: `replication_enable_raft` creates the
+core, `replication_raft_tick` advances it and delivers messages, and `replication_raft_submit`
+(leader only) appends a command.
 
 ```c
 GV_Raft *raft_create(int id, const int *peers, size_t n_peers,
