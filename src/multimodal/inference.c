@@ -8,21 +8,22 @@
  *
  * Original text is stored in vector metadata under the reserved key
  * "_text".  User-supplied JSON metadata is stored under "_meta".
- * Thread-safe via pthread_mutex_t.
+ * Thread-safe: the embedder and the database synchronise themselves, so no
+ * engine lock is held across the embedding HTTP call.
  */
 
 #include <stdlib.h>
 #include "core/memory.h"
 #include <string.h>
 #include <stdio.h>
-#include <pthread.h>
+#include <limits.h>
 #include "core/utils.h"
 
 #include "multimodal/inference.h"
 #include "multimodal/auto_embed.h"
 #include "storage/database.h"
 #include "search/distance.h"
-#include "storage/soa_storage.h"
+#include "schema/metadata.h"
 
 #define INF_DEFAULT_DIMENSION     1536
 #define INF_GOOGLE_DIMENSION      768
@@ -39,7 +40,6 @@ struct GV_InferenceEngine {
     GV_AutoEmbedder   *embedder;      /**< Auto-embedding handle (owned). */
     int                distance_type;  /**< Configured distance metric. */
     size_t             dimension;      /**< Embedding dimension. */
-    pthread_mutex_t    mutex;          /**< Serializes all public operations. */
 };
 
 /**
@@ -119,30 +119,81 @@ static char *inf_extract_meta_json(const GV_Metadata *meta) {
     return NULL;
 }
 
-/**
- * Populate a GV_InferenceResult from a search result by resolving the
- * index and extracting metadata.  Returns 0 on success, -1 on error.
- */
-static int inf_populate_result(const GV_Database *db,
-                               const GV_SearchResult *sr,
-                               GV_InferenceResult *out) {
-    if (!db || !sr || !out) return -1;
-
-    out->distance = sr->distance;
-    out->index    = sr->id < database_count(db) ? sr->id : (size_t)-1;
-
+/** @brief Fill @p out from a search hit, copying its text and JSON metadata under the database read lock. */
+static int inf_populate_result(const GV_Database *db, const GV_SearchResult *sr, float *scratch,
+                               size_t dim, GV_InferenceResult *out) {
+    out->distance      = sr->distance;
+    out->index         = (size_t)-1;
     out->text          = NULL;
     out->metadata_json = NULL;
 
-    if (out->index != (size_t)-1 && db->soa_storage) {
-        GV_Metadata *meta = soa_storage_get_metadata(db->soa_storage,
-                                                         out->index);
-        if (meta) {
-            out->text          = inf_extract_text(meta);
-            out->metadata_json = inf_extract_meta_json(meta);
-        }
+    GV_Metadata *meta = NULL;
+    if (db_get_vector_copy(db, sr->id, scratch, dim, &meta) != 0) {
+        return 0;
     }
+    out->index         = sr->id;
+    out->text          = inf_extract_text(meta);
+    out->metadata_json = inf_extract_meta_json(meta);
+    metadata_free(meta);
     return 0;
+}
+
+/** @brief Run a (optionally filtered) search for @p query_text and fill @p results. */
+static int inf_search(GV_InferenceEngine *eng, const char *query_text, size_t k,
+                      const char *filter_expr, GV_InferenceResult *results) {
+    size_t dim = 0;
+    float *vec = auto_embed_text(eng->embedder, query_text, &dim);
+    if (!vec) return -1;
+
+    size_t db_dim = database_dimension(eng->db);
+    GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(k, sizeof(GV_SearchResult));
+    float *scratch = (float *)gv_alloc((db_dim ? db_dim : 1) * sizeof(float));
+    if (!sr || !scratch) {
+        gv_free(vec);
+        gv_free(sr);
+        gv_free(scratch);
+        return -1;
+    }
+
+    int found = filter_expr
+                    ? db_search_with_filter_expr(eng->db, vec, k, sr,
+                                                 (GV_DistanceType)eng->distance_type, filter_expr)
+                    : db_search(eng->db, vec, k, sr, (GV_DistanceType)eng->distance_type);
+    gv_free(vec);
+    if (found < 0) {
+        gv_free(sr);
+        gv_free(scratch);
+        return -1;
+    }
+
+    int count = found > (int)k ? (int)k : found;
+    for (int i = 0; i < count; i++) {
+        memset(&results[i], 0, sizeof(results[i]));
+        inf_populate_result(eng->db, &sr[i], scratch, db_dim, &results[i]);
+    }
+    gv_search_results_free(sr, (size_t)count);
+    gv_free(sr);
+    gv_free(scratch);
+    return count;
+}
+
+/** @brief Insert one embedded text and return its slot via db_add_vectors_ex, or -1. */
+static long inf_insert(GV_InferenceEngine *eng, const float *vec, size_t dim, const char *text,
+                       const char *metadata_json) {
+    const char *keys[2];
+    const char *values[2];
+    GV_BatchItem item;
+    item.data      = vec;
+    item.dimension = dim;
+    item.n_meta    = inf_build_metadata(text, metadata_json, keys, values);
+    item.keys      = keys;
+    item.values    = values;
+    size_t slot = 0;
+    int status = GV_BATCH_EINVAL;
+    if (db_add_vectors_ex(eng->db, &item, 1, &slot, &status) != 1 || status != GV_BATCH_OK) {
+        return -1;
+    }
+    return (long)slot;
 }
 
 void inference_config_init(GV_InferenceConfig *config) {
@@ -169,11 +220,6 @@ GV_InferenceEngine *inference_create(void *db,
     eng->dimension     = config->dimension > 0 ? config->dimension
                                                 : inf_default_dimension(provider);
 
-    if (pthread_mutex_init(&eng->mutex, NULL) != 0) {
-        gv_free(eng);
-        return NULL;
-    }
-
     GV_AutoEmbedConfig ae_cfg;
     auto_embed_config_init(&ae_cfg);
 
@@ -188,7 +234,6 @@ GV_InferenceEngine *inference_create(void *db,
 
     eng->embedder = auto_embed_create(&ae_cfg);
     if (!eng->embedder) {
-        pthread_mutex_destroy(&eng->mutex);
         gv_free(eng);
         return NULL;
     }
@@ -200,7 +245,6 @@ void inference_destroy(GV_InferenceEngine *eng) {
     if (!eng) return;
 
     auto_embed_destroy(eng->embedder);
-    pthread_mutex_destroy(&eng->mutex);
     gv_free(eng);
 }
 
@@ -208,115 +252,63 @@ int inference_add(GV_InferenceEngine *eng, const char *text,
                      const char *metadata_json) {
     if (!eng || !text) return -1;
 
-    pthread_mutex_lock(&eng->mutex);
-
     size_t dim = 0;
     float *vec = auto_embed_text(eng->embedder, text, &dim);
-    if (!vec) {
-        pthread_mutex_unlock(&eng->mutex);
-        return -1;
-    }
+    if (!vec) return -1;
 
-    const char *keys[2];
-    const char *values[2];
-    size_t meta_count = inf_build_metadata(text, metadata_json, keys, values);
-
-    /* Record the index before insertion (it will be the current count). */
-    size_t new_index = database_count(eng->db);
-
-    int rc = db_add_vector_with_rich_metadata(
-        eng->db, vec, dim,
-        (const char *const *)keys, (const char *const *)values, meta_count);
-
+    long slot = inf_insert(eng, vec, dim, text, metadata_json);
     gv_free(vec);
-    pthread_mutex_unlock(&eng->mutex);
-
-    return rc == 0 ? (int)new_index : -1;
+    return slot < 0 || slot > INT_MAX ? -1 : (int)slot;
 }
 
 int inference_add_batch(GV_InferenceEngine *eng, const char **texts,
                            const char **metadata_jsons, size_t count) {
     if (!eng || !texts || count == 0) return -1;
 
-    pthread_mutex_lock(&eng->mutex);
-
-    /*
-     * Embed each text individually via the auto-embedder (which already
-     * handles caching internally).  Then insert each vector with its
-     * rich metadata.  A future optimization could use
-     * auto_embed_add_texts for a true batch HTTP call, but that API
-     * only supports a single metadata key-value pair per vector, whereas
-     * we need two ("_text" and "_meta").
-     */
+    size_t *dims = (size_t *)gv_calloc(count, sizeof(size_t));
+    float **vecs = (float **)gv_calloc(count, sizeof(float *));
+    GV_BatchItem *items = (GV_BatchItem *)gv_calloc(count, sizeof(GV_BatchItem));
+    const char **kv = (const char **)gv_calloc(count * 4, sizeof(char *));
+    int *status = (int *)gv_calloc(count, sizeof(int));
     int failures = 0;
-
-    for (size_t i = 0; i < count; i++) {
-        if (!texts[i]) { failures++; continue; }
-
-        size_t dim = 0;
-        float *vec = auto_embed_text(eng->embedder, texts[i], &dim);
-        if (!vec) { failures++; continue; }
-
-        const char *keys[2];
-        const char *values[2];
-        const char *meta_json = (metadata_jsons && metadata_jsons[i])
-                                    ? metadata_jsons[i] : NULL;
-        size_t meta_count = inf_build_metadata(texts[i], meta_json,
-                                               keys, values);
-
-        int rc = db_add_vector_with_rich_metadata(
-            eng->db, vec, dim,
-            (const char *const *)keys, (const char *const *)values,
-            meta_count);
-
-        gv_free(vec);
-        if (rc != 0) failures++;
+    if (!dims || !vecs || !items || !kv || !status ||
+        auto_embed_text_batch(eng->embedder, (const char *const *)texts, count, dims, vecs) < 0) {
+        failures = 1;
+    } else {
+        size_t n = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (!texts[i] || !vecs[i]) {
+                failures++;
+                continue;
+            }
+            const char **keys = kv + 4 * n;
+            const char **values = keys + 2;
+            const char *meta_json = metadata_jsons ? metadata_jsons[i] : NULL;
+            items[n].data      = vecs[i];
+            items[n].dimension = dims[i];
+            items[n].n_meta    = inf_build_metadata(texts[i], meta_json, keys, values);
+            items[n].keys      = keys;
+            items[n].values    = values;
+            n++;
+        }
+        if (n > 0) {
+            int added = db_add_vectors_ex(eng->db, items, n, NULL, status);
+            if (added < 0 || (size_t)added != n) failures++;
+        }
     }
-
-    pthread_mutex_unlock(&eng->mutex);
+    for (size_t i = 0; vecs && i < count; i++) gv_free(vecs[i]);
+    gv_free(vecs);
+    gv_free(dims);
+    gv_free(items);
+    gv_free(kv);
+    gv_free(status);
     return failures == 0 ? 0 : -1;
 }
 
 int inference_search(GV_InferenceEngine *eng, const char *query_text,
                         size_t k, GV_InferenceResult *results) {
     if (!eng || !query_text || k == 0 || !results) return -1;
-
-    pthread_mutex_lock(&eng->mutex);
-
-    size_t dim = 0;
-    float *vec = auto_embed_text(eng->embedder, query_text, &dim);
-    if (!vec) {
-        pthread_mutex_unlock(&eng->mutex);
-        return -1;
-    }
-
-    GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(k, sizeof(GV_SearchResult));
-    if (!sr) {
-        gv_free(vec);
-        pthread_mutex_unlock(&eng->mutex);
-        return -1;
-    }
-
-    int found = db_search(eng->db, vec, k, sr,
-                             (GV_DistanceType)eng->distance_type);
-    gv_free(vec);
-
-    if (found < 0) {
-        gv_free(sr);
-        pthread_mutex_unlock(&eng->mutex);
-        return -1;
-    }
-
-    int count = found > (int)k ? (int)k : found;
-    for (int i = 0; i < count; i++) {
-        memset(&results[i], 0, sizeof(results[i]));
-        inf_populate_result(eng->db, &sr[i], &results[i]);
-    }
-
-    gv_search_results_free(sr, (size_t)count);
-    gv_free(sr);
-    pthread_mutex_unlock(&eng->mutex);
-    return count;
+    return inf_search(eng, query_text, k, NULL, results);
 }
 
 int inference_search_filtered(GV_InferenceEngine *eng,
@@ -324,58 +316,16 @@ int inference_search_filtered(GV_InferenceEngine *eng,
                                  const char *filter_expr,
                                  GV_InferenceResult *results) {
     if (!eng || !query_text || k == 0 || !filter_expr || !results) return -1;
-
-    pthread_mutex_lock(&eng->mutex);
-
-    size_t dim = 0;
-    float *vec = auto_embed_text(eng->embedder, query_text, &dim);
-    if (!vec) {
-        pthread_mutex_unlock(&eng->mutex);
-        return -1;
-    }
-
-    GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(k, sizeof(GV_SearchResult));
-    if (!sr) {
-        gv_free(vec);
-        pthread_mutex_unlock(&eng->mutex);
-        return -1;
-    }
-
-    int found = db_search_with_filter_expr(
-        eng->db, vec, k, sr,
-        (GV_DistanceType)eng->distance_type, filter_expr);
-    gv_free(vec);
-
-    if (found < 0) {
-        gv_free(sr);
-        pthread_mutex_unlock(&eng->mutex);
-        return -1;
-    }
-
-    int count = found > (int)k ? (int)k : found;
-    for (int i = 0; i < count; i++) {
-        memset(&results[i], 0, sizeof(results[i]));
-        inf_populate_result(eng->db, &sr[i], &results[i]);
-    }
-
-    gv_search_results_free(sr, (size_t)count);
-    gv_free(sr);
-    pthread_mutex_unlock(&eng->mutex);
-    return count;
+    return inf_search(eng, query_text, k, filter_expr, results);
 }
 
 int inference_upsert(GV_InferenceEngine *eng, size_t index,
                         const char *text, const char *metadata_json) {
     if (!eng || !text) return -1;
 
-    pthread_mutex_lock(&eng->mutex);
-
     size_t dim = 0;
     float *vec = auto_embed_text(eng->embedder, text, &dim);
-    if (!vec) {
-        pthread_mutex_unlock(&eng->mutex);
-        return -1;
-    }
+    if (!vec) return -1;
 
     const char *keys[2];
     const char *values[2];
@@ -386,7 +336,6 @@ int inference_upsert(GV_InferenceEngine *eng, size_t index,
         (const char *const *)keys, (const char *const *)values, meta_count);
 
     gv_free(vec);
-    pthread_mutex_unlock(&eng->mutex);
     return rc;
 }
 

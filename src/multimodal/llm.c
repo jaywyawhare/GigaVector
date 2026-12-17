@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <time.h>
 #include <stdarg.h>
+#include <ctype.h>
+#include <pthread.h>
 #include "core/utils.h"
 #include "core/http_client.h"
 #include "core/numfmt.h"
@@ -16,24 +18,25 @@
 #define DEFAULT_TIMEOUT 30
 #define MAX_ERROR_MESSAGE 512
 
-// Define struct before helper functions that use it
 struct GV_LLM {
     GV_LLMConfig config;
-    char *last_error;   // Last error message
+    pthread_mutex_t error_mutex;
+    char last_error[MAX_ERROR_MESSAGE];
 };
 
+static _Thread_local char llm_tls_error[MAX_ERROR_MESSAGE];
+
+/** @brief Record the last error under the instance's error mutex. */
 static void set_error(struct GV_LLM *llm, const char *format, ...) {
     if (llm == NULL) return;
-    if (llm->last_error) {
-        gv_free(llm->last_error);
-    }
-    llm->last_error = (char *)gv_alloc(MAX_ERROR_MESSAGE);
-    if (llm->last_error == NULL) return;
-    
+    char buf[MAX_ERROR_MESSAGE];
     va_list args;
     va_start(args, format);
-    vsnprintf(llm->last_error, MAX_ERROR_MESSAGE, format, args);
+    vsnprintf(buf, sizeof(buf), format, args);
     va_end(args);
+    pthread_mutex_lock(&llm->error_mutex);
+    memcpy(llm->last_error, buf, sizeof(buf));
+    pthread_mutex_unlock(&llm->error_mutex);
 }
 
 static int validate_api_key(const char *api_key, GV_LLMProvider provider) {
@@ -64,341 +67,212 @@ static int validate_url(const char *url) {
     return (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0);
 }
 
-static size_t json_escape_size(const char *str) {
-    size_t size = 0;
-    for (const char *p = str; *p; p++) {
-        switch (*p) {
-            case '"': case '\\': case '\n': case '\r': case '\t': case '\b': case '\f':
-                size += 2;  // Escaped: \x
-                break;
-            default:
-                if ((unsigned char)*p < 0x20) {
-                    size += 6;  // Unicode escape: \uXXXX
-                } else {
-                    size += 1;
-                }
-                break;
-        }
-    }
-    return size;
+/** @brief gv_json_object_set that takes ownership of @p v (freed on failure); 1 on success. */
+static int llm_jset(GV_JsonValue *o, const char *k, GV_JsonValue *v) {
+    if (!v) return 0;
+    if (gv_json_object_set(o, k, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
+    return 1;
 }
 
-
-static char *build_openai_request(const GV_LLMConfig *config, const GV_LLMMessage *messages, 
-                                   size_t message_count, const char *response_format) {
-    size_t total_size = 256;  // Base JSON structure
-    const char *model = config->model ? config->model : "gpt-4o-mini";
-    total_size += strlen(model);
-    
-    for (size_t i = 0; i < message_count; i++) {
-        total_size += 32;  // Role and structure
-        const char *role = messages[i].role ? messages[i].role : "user";
-        total_size += strlen(role);
-        const char *content = messages[i].content ? messages[i].content : "";
-        total_size += json_escape_size(content);  // Escaped content size
-    }
-    
-    total_size += 128;  // Temperature, max_tokens, etc.
-    if (response_format && strcmp(response_format, "json_object") == 0) {
-        total_size += 50;
-    }
-    
-    char *json = (char *)gv_alloc(total_size);
-    if (json == NULL) return NULL;
-    
-    size_t pos = 0;
-    int written = snprintf(json + pos, total_size - pos, "{\"model\":\"%s\",\"messages\":[", model);
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
-        return NULL;
-    }
-    pos += written;
-    
-    for (size_t i = 0; i < message_count; i++) {
-        if (i > 0) {
-            if (pos >= total_size - 1) {
-                gv_free(json);
-                return NULL;
-            }
-            json[pos++] = ',';
-            json[pos] = '\0';
-        }
-        const char *role = messages[i].role ? messages[i].role : "user";
-        written = snprintf(json + pos, total_size - pos, "{\"role\":\"%s\",\"content\":\"", role);
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-        
-        const char *content = messages[i].content ? messages[i].content : "";
-        size_t content_escaped_size = json_escape_size(content);
-        char *escaped = (char *)gv_alloc(content_escaped_size + 1);
-        if (escaped == NULL) {
-            gv_free(json);
-            return NULL;
-        }
-        gv_json_escape(escaped, content_escaped_size + 1, content);
-        written = snprintf(json + pos, total_size - pos, "%s", escaped);
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(escaped);
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-        gv_free(escaped);
-        
-        written = snprintf(json + pos, total_size - pos, "\"}");
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-    }
-    
-    char temp_str[32];
-    gv_snprintf_c(temp_str, sizeof(temp_str), "%.2f", config->temperature > 0 ? config->temperature : 0.7);
-    written = snprintf(json + pos, total_size - pos, "],\"temperature\":%s", temp_str);
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
-        return NULL;
-    }
-    pos += written;
-    
-    if (response_format && strcmp(response_format, "json_object") == 0) {
-        written = snprintf(json + pos, total_size - pos, ",\"response_format\":{\"type\":\"json_object\"}");
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-    }
-    
-    if (config->max_tokens > 0) {
-        written = snprintf(json + pos, total_size - pos, ",\"max_tokens\":%d", config->max_tokens);
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-    }
-    
-    written = snprintf(json + pos, total_size - pos, "}");
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
-        return NULL;
-    }
-    return json;
+/** @brief gv_json_array_push that takes ownership of @p v (freed on failure); 1 on success. */
+static int llm_jpush(GV_JsonValue *a, GV_JsonValue *v) {
+    if (!v) return 0;
+    if (gv_json_array_push(a, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
+    return 1;
 }
 
+/** @brief Sampling temperature to send: the configured one, or 0.7 when unset. */
+static double llm_temperature(const GV_LLMConfig *config) {
+    return config->temperature > 0 ? config->temperature : 0.7;
+}
+
+/** @brief True when @p response_format requests JSON output. */
+static int llm_json_mode(const char *response_format) {
+    return response_format != NULL && strcmp(response_format, "json_object") == 0;
+}
+
+/** @brief Role of a message, defaulting to "user". */
+static const char *llm_role(const GV_LLMMessage *m) {
+    return m->role ? m->role : "user";
+}
+
+/** @brief Content of a message, defaulting to "". */
+static const char *llm_content(const GV_LLMMessage *m) {
+    return m->content ? m->content : "";
+}
+
+/** @brief Stringify @p root (freeing it) when @p ok, else free it and return NULL. */
+static char *llm_finish(GV_JsonValue *root, int ok) {
+    char *out = ok ? gv_json_stringify(root, false) : NULL;
+    gv_json_free(root);
+    return out;
+}
+
+/** @brief Build an OpenAI-compatible chat completion body. */
+static char *build_openai_request(const GV_LLMConfig *config, const GV_LLMMessage *messages,
+                                  size_t message_count, const char *response_format) {
+    GV_JsonValue *root = gv_json_object();
+    if (!root) return NULL;
+    int ok = llm_jset(root, "model", gv_json_string(config->model ? config->model : "gpt-4o-mini"));
+    GV_JsonValue *msgs = ok ? gv_json_array() : NULL;
+    ok = ok && llm_jset(root, "messages", msgs);
+    for (size_t i = 0; ok && i < message_count; i++) {
+        GV_JsonValue *m = gv_json_object();
+        ok = llm_jpush(msgs, m) && llm_jset(m, "role", gv_json_string(llm_role(&messages[i]))) &&
+             llm_jset(m, "content", gv_json_string(llm_content(&messages[i])));
+    }
+    ok = ok && llm_jset(root, "temperature", gv_json_number(llm_temperature(config)));
+    if (ok && llm_json_mode(response_format)) {
+        GV_JsonValue *rf = gv_json_object();
+        ok = llm_jset(root, "response_format", rf) &&
+             llm_jset(rf, "type", gv_json_string("json_object"));
+    }
+    if (ok && config->max_tokens > 0) {
+        ok = llm_jset(root, "max_tokens", gv_json_number((double)config->max_tokens));
+    }
+    return llm_finish(root, ok);
+}
+
+/** @brief Append @p text to a growing system prompt joined by blank lines; returns 0 or -1 on OOM. */
+static int llm_append_system(char **sys, size_t *len, const char *text) {
+    size_t add = strlen(text);
+    size_t sep = *len ? 2 : 0;
+    char *grown = (char *)gv_realloc(*sys, *len + sep + add + 1);
+    if (!grown) return -1;
+    if (sep) memcpy(grown + *len, "\n\n", 2);
+    memcpy(grown + *len + sep, text, add + 1);
+    *sys = grown;
+    *len += sep + add;
+    return 0;
+}
+
+/** @brief Concatenate every "system" message (plus the JSON-mode instruction) into one prompt; *out NULL when none. */
+static int llm_collect_system(const GV_LLMMessage *messages, size_t message_count,
+                              const char *json_hint, char **out) {
+    char *sys = NULL;
+    size_t len = 0;
+    for (size_t i = 0; i < message_count; i++) {
+        if (strcmp(llm_role(&messages[i]), "system") == 0 &&
+            llm_append_system(&sys, &len, llm_content(&messages[i])) != 0) {
+            gv_free(sys);
+            return -1;
+        }
+    }
+    if (json_hint && llm_append_system(&sys, &len, json_hint) != 0) {
+        gv_free(sys);
+        return -1;
+    }
+    *out = sys;
+    return 0;
+}
+
+/** @brief Build a Gemini generateContent body; system messages go to systemInstruction. */
 static char *build_gemini_request(const GV_LLMConfig *config, const GV_LLMMessage *messages,
                                   size_t message_count, const char *response_format) {
-    // Gemini API format: {"contents": [{"parts": [{"text": "..."}]}]}
-    size_t total_size = 256;  // Base JSON structure
-
-    for (size_t i = 0; i < message_count; i++) {
-        total_size += 64;  // Structure overhead
-        const char *content = messages[i].content ? messages[i].content : "";
-        total_size += json_escape_size(content);
-    }
-    
-    total_size += 128;  // Generation config
-    
-    char *json = (char *)gv_alloc(total_size);
-    if (json == NULL) return NULL;
-    
-    size_t pos = 0;
-    int written = snprintf(json + pos, total_size - pos, "{\"contents\":[");
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
+    char *sys = NULL;
+    if (llm_collect_system(messages, message_count, NULL, &sys) != 0) return NULL;
+    GV_JsonValue *root = gv_json_object();
+    if (!root) {
+        gv_free(sys);
         return NULL;
     }
-    pos += written;
-    
-    for (size_t i = 0; i < message_count; i++) {
-        if (i > 0) {
-            if (pos >= total_size - 1) {
-                gv_free(json);
-                return NULL;
-            }
-            json[pos++] = ',';
-            json[pos] = '\0';
+    int ok = 1;
+    if (sys) {
+        GV_JsonValue *si = gv_json_object();
+        GV_JsonValue *parts = gv_json_array();
+        GV_JsonValue *part = gv_json_object();
+        if (!llm_jset(root, "systemInstruction", si)) {
+            gv_json_free(parts);
+            gv_json_free(part);
+            ok = 0;
+        } else if (!llm_jset(si, "parts", parts)) {
+            gv_json_free(part);
+            ok = 0;
+        } else {
+            ok = llm_jpush(parts, part) && llm_jset(part, "text", gv_json_string(sys));
         }
-        
-        const char *role = messages[i].role ? messages[i].role : "user";
-        // Gemini uses "user" or "model" roles
-        const char *gemini_role = (strcmp(role, "assistant") == 0) ? "model" : "user";
-        
-        written = snprintf(json + pos, total_size - pos, "{\"role\":\"%s\",\"parts\":[{\"text\":\"", gemini_role);
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-        
-        const char *content = messages[i].content ? messages[i].content : "";
-        size_t content_escaped_size = json_escape_size(content);
-        char *escaped = (char *)gv_alloc(content_escaped_size + 1);
-        if (escaped == NULL) {
-            gv_free(json);
-            return NULL;
-        }
-        gv_json_escape(escaped, content_escaped_size + 1, content);
-        written = snprintf(json + pos, total_size - pos, "%s", escaped);
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(escaped);
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-        gv_free(escaped);
-        
-        written = snprintf(json + pos, total_size - pos, "\"}]}");
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
+        gv_free(sys);
     }
-    
-    written = snprintf(json + pos, total_size - pos, "]");
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
-        return NULL;
-    }
-    pos += written;
-
-    char temp_str[32];
-    gv_snprintf_c(temp_str, sizeof(temp_str), "%.2f", config->temperature > 0 ? config->temperature : 0.7);
-    written = snprintf(json + pos, total_size - pos, ",\"generationConfig\":{\"temperature\":%s", temp_str);
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
-        return NULL;
-    }
-    pos += written;
-    
-    if (config->max_tokens > 0) {
-        written = snprintf(json + pos, total_size - pos, ",\"maxOutputTokens\":%d", config->max_tokens);
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
+    GV_JsonValue *contents = ok ? gv_json_array() : NULL;
+    ok = ok && llm_jset(root, "contents", contents);
+    for (size_t i = 0; ok && i < message_count; i++) {
+        const char *role = llm_role(&messages[i]);
+        if (strcmp(role, "system") == 0) continue;
+        GV_JsonValue *c = gv_json_object();
+        if (!llm_jpush(contents, c) ||
+            !llm_jset(c, "role", gv_json_string(strcmp(role, "assistant") == 0 ? "model" : "user"))) {
+            ok = 0;
+            break;
         }
-        pos += written;
-    }
-
-    if (response_format && strcmp(response_format, "json_object") == 0) {
-        written = snprintf(json + pos, total_size - pos,
-                           ",\"responseMimeType\":\"application/json\"");
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
+        GV_JsonValue *parts = gv_json_array();
+        if (!llm_jset(c, "parts", parts)) {
+            ok = 0;
+            break;
         }
-        pos += written;
+        GV_JsonValue *part = gv_json_object();
+        ok = llm_jpush(parts, part) && llm_jset(part, "text", gv_json_string(llm_content(&messages[i])));
     }
-
-    written = snprintf(json + pos, total_size - pos, "}}");
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
-        return NULL;
+    GV_JsonValue *gen = ok ? gv_json_object() : NULL;
+    ok = ok && llm_jset(root, "generationConfig", gen) &&
+         llm_jset(gen, "temperature", gv_json_number(llm_temperature(config)));
+    if (ok && config->max_tokens > 0) {
+        ok = llm_jset(gen, "maxOutputTokens", gv_json_number((double)config->max_tokens));
     }
-    return json;
+    if (ok && llm_json_mode(response_format)) {
+        ok = llm_jset(gen, "responseMimeType", gv_json_string("application/json"));
+    }
+    return llm_finish(root, ok);
 }
 
+/** @brief Build an Anthropic Messages body; system messages go to the top-level "system" field. */
 static char *build_anthropic_request(const GV_LLMConfig *config, const GV_LLMMessage *messages,
                                      size_t message_count, const char *response_format) {
-    size_t total_size = 256;  // Base JSON structure
-    const char *model = config->model ? config->model : "claude-3-haiku-20240307";
-    total_size += strlen(model);
-    
-    for (size_t i = 0; i < message_count; i++) {
-        total_size += 32;  // Role and structure
-        const char *role = messages[i].role ? messages[i].role : "user";
-        total_size += strlen(role);
-        const char *content = messages[i].content ? messages[i].content : "";
-        total_size += json_escape_size(content);  // Escaped content size
-    }
-    
-    total_size += 64;  // max_tokens
-    total_size += 128; // response_format system prompt
-
-    char *json = (char *)gv_alloc(total_size);
-    if (json == NULL) return NULL;
-
-    size_t pos = 0;
-    int written = snprintf(json + pos, total_size - pos, "{\"model\":\"%s\",\"max_tokens\":%d",
-                    model, config->max_tokens > 0 ? config->max_tokens : 4096);
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
+    char *sys = NULL;
+    if (llm_collect_system(messages, message_count,
+                           llm_json_mode(response_format)
+                               ? "Respond only with valid JSON. No markdown, no explanation."
+                               : NULL,
+                           &sys) != 0) {
         return NULL;
     }
-    pos += written;
-
-    /* Anthropic uses a top-level "system" field for JSON mode instruction */
-    if (response_format && strcmp(response_format, "json_object") == 0) {
-        written = snprintf(json + pos, total_size - pos,
-                           ",\"system\":\"Respond only with valid JSON. No markdown, no explanation.\"");
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-    }
-
-    written = snprintf(json + pos, total_size - pos, ",\"messages\":[");
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
+    GV_JsonValue *root = gv_json_object();
+    if (!root) {
+        gv_free(sys);
         return NULL;
     }
-    pos += written;
-    
-    for (size_t i = 0; i < message_count; i++) {
-        if (i > 0) {
-            if (pos >= total_size - 1) {
-                gv_free(json);
-                return NULL;
-            }
-            json[pos++] = ',';
-            json[pos] = '\0';
-        }
-        const char *role = messages[i].role ? messages[i].role : "user";
-        written = snprintf(json + pos, total_size - pos, "{\"role\":\"%s\",\"content\":\"", role);
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-        
-        const char *content = messages[i].content ? messages[i].content : "";
-        size_t content_escaped_size = json_escape_size(content);
-        char *escaped = (char *)gv_alloc(content_escaped_size + 1);
-        if (escaped == NULL) {
-            gv_free(json);
-            return NULL;
-        }
-        gv_json_escape(escaped, content_escaped_size + 1, content);
-        written = snprintf(json + pos, total_size - pos, "%s", escaped);
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(escaped);
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
-        gv_free(escaped);
-        
-        written = snprintf(json + pos, total_size - pos, "\"}");
-        if (written < 0 || (size_t)written >= total_size - pos) {
-            gv_free(json);
-            return NULL;
-        }
-        pos += written;
+    int ok = llm_jset(root, "model",
+                      gv_json_string(config->model ? config->model : "claude-3-haiku-20240307")) &&
+             llm_jset(root, "max_tokens",
+                      gv_json_number((double)(config->max_tokens > 0 ? config->max_tokens : 4096)));
+    if (ok && config->temperature > 0) {
+        ok = llm_jset(root, "temperature",
+                      gv_json_number(config->temperature > 1.0 ? 1.0 : config->temperature));
     }
-    
-    written = snprintf(json + pos, total_size - pos, "]}");
-    if (written < 0 || (size_t)written >= total_size - pos) {
-        gv_free(json);
-        return NULL;
+    if (ok && sys) ok = llm_jset(root, "system", gv_json_string(sys));
+    gv_free(sys);
+    GV_JsonValue *msgs = ok ? gv_json_array() : NULL;
+    ok = ok && llm_jset(root, "messages", msgs);
+    for (size_t i = 0; ok && i < message_count; i++) {
+        const char *role = llm_role(&messages[i]);
+        if (strcmp(role, "system") == 0) continue;
+        GV_JsonValue *m = gv_json_object();
+        ok = llm_jpush(msgs, m) &&
+             llm_jset(m, "role", gv_json_string(strcmp(role, "assistant") == 0 ? "assistant" : "user")) &&
+             llm_jset(m, "content", gv_json_string(llm_content(&messages[i])));
     }
-    return json;
+    return llm_finish(root, ok);
+}
+
+/** @brief True when @p model is safe to splice into a URL path segment. */
+static int llm_model_name_ok(const char *model) {
+    if (model == NULL || *model == '\0') return 0;
+    for (const char *p = model; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '@')) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int parse_openai_response(const char *response_json, GV_LLMResponse *out) {
@@ -693,54 +567,26 @@ GV_LLM *llm_create(const GV_LLMConfig *config) {
 
     memset(llm, 0, sizeof(GV_LLM));
     llm->config = *config;
-    llm->last_error = NULL;
-
-    if (config->api_key) {
-        llm->config.api_key = gv_dup_cstr(config->api_key);
-        if (llm->config.api_key == NULL) {
-            gv_free(llm);
-            return NULL;
-        }
-    }
-    if (config->model) {
-        llm->config.model = gv_dup_cstr(config->model);
-        if (llm->config.model == NULL) {
-            gv_free(llm->config.api_key);
-            gv_free(llm);
-            return NULL;
-        }
-    }
-    if (config->base_url) {
-        llm->config.base_url = gv_dup_cstr(config->base_url);
-        if (llm->config.base_url == NULL) {
-            gv_free(llm->config.api_key);
-            gv_free(llm->config.model);
-            gv_free(llm);
-            return NULL;
-        }
-    }
-    if (config->custom_prompt) {
-        llm->config.custom_prompt = gv_dup_cstr(config->custom_prompt);
-        if (llm->config.custom_prompt == NULL) {
-            gv_free(llm->config.api_key);
-            gv_free(llm->config.model);
-            gv_free(llm->config.base_url);
-            gv_free(llm);
-            return NULL;
-        }
-    }
-
-    /* No HTTP transport means the service can never issue a request. */
-    if (!gv_http_available()) {
-        gv_free(llm->config.api_key);
-        gv_free(llm->config.model);
-        gv_free(llm->config.base_url);
-        gv_free(llm->config.custom_prompt);
-        gv_free(llm->last_error);
+    llm->config.api_key = NULL;
+    llm->config.model = NULL;
+    llm->config.base_url = NULL;
+    llm->config.custom_prompt = NULL;
+    if (pthread_mutex_init(&llm->error_mutex, NULL) != 0) {
         gv_free(llm);
         return NULL;
     }
 
+    int ok = (llm->config.api_key = gv_dup_cstr(config->api_key)) != NULL;
+    if (config->model) ok &= (llm->config.model = gv_dup_cstr(config->model)) != NULL;
+    if (config->base_url) ok &= (llm->config.base_url = gv_dup_cstr(config->base_url)) != NULL;
+    if (config->custom_prompt)
+        ok &= (llm->config.custom_prompt = gv_dup_cstr(config->custom_prompt)) != NULL;
+
+    /* No HTTP transport means the service can never issue a request. */
+    if (!ok || !gv_http_available()) {
+        llm_destroy(llm);
+        return NULL;
+    }
     return llm;
 }
 
@@ -748,18 +594,31 @@ void llm_destroy(GV_LLM *llm) {
     if (llm == NULL) {
         return;
     }
-
-    // Securely clear API key from memory
     if (llm->config.api_key) {
         gv_secure_zero(llm->config.api_key, strlen(llm->config.api_key));
         gv_free(llm->config.api_key);
     }
-    
     gv_free(llm->config.model);
     gv_free(llm->config.base_url);
     gv_free(llm->config.custom_prompt);
-    gv_free(llm->last_error);
+    pthread_mutex_destroy(&llm->error_mutex);
     gv_free(llm);
+}
+
+char *llm_build_request_json(const GV_LLMConfig *config, const GV_LLMMessage *messages,
+                             size_t message_count, const char *response_format) {
+    if (config == NULL || messages == NULL || message_count == 0) return NULL;
+    switch (config->provider) {
+        case GV_LLM_PROVIDER_ANTHROPIC:
+            return build_anthropic_request(config, messages, message_count, response_format);
+        case GV_LLM_PROVIDER_GOOGLE:
+            return build_gemini_request(config, messages, message_count, response_format);
+        case GV_LLM_PROVIDER_OPENAI:
+        case GV_LLM_PROVIDER_CUSTOM:
+            return build_openai_request(config, messages, message_count, response_format);
+        default:
+            return NULL;
+    }
 }
 
 int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t message_count,
@@ -802,8 +661,11 @@ int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t mes
             break;
             
         case GV_LLM_PROVIDER_GOOGLE: {
-            // Google Gemini API
             const char *model = llm->config.model ? llm->config.model : "gemini-2.5-flash";
+            if (!llm->config.base_url && !llm_model_name_ok(model)) {
+                set_error(llm, "Invalid Gemini model name");
+                return GV_LLM_ERROR_INVALID_CONFIG;
+            }
             if (llm->config.base_url) {
                 url = llm->config.base_url;
             } else {
@@ -939,7 +801,10 @@ const char *llm_get_last_error(GV_LLM *llm) {
     if (llm == NULL) {
         return NULL;
     }
-    return llm->last_error;
+    pthread_mutex_lock(&llm->error_mutex);
+    memcpy(llm_tls_error, llm->last_error, sizeof(llm_tls_error));
+    pthread_mutex_unlock(&llm->error_mutex);
+    return llm_tls_error[0] ? llm_tls_error : NULL;
 }
 
 const char *llm_error_string(int error_code) {

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "storage/database.h"
+#include "core/http_client.h"
 #include "multimodal/inference.h"
 #include "../test_tmp.h"
 
@@ -370,6 +371,10 @@ static int test_google_live_add_search(void) {
 }
 
 int main(void) {
+    if (!gv_http_available()) {
+        printf("SKIP: no HTTP client, embedders cannot be created\n");
+        return 0;
+    }
     if (init_test_db_paths() != 0) {
         fprintf(stderr, "FAIL: temp db paths\n");
         return 1;

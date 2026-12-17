@@ -10,6 +10,7 @@
 #include "core/memory.h"
 #include "core/heap.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -845,19 +846,41 @@ GV_FTIndex *ft_create(const GV_FTConfig *config) {
     return idx;
 }
 
+/** @brief Free @p pl and everything it owns. */
+static void ft_posting_list_free(FT_PostingList *pl) {
+    for (size_t j = 0; j < pl->count; j++) gv_free(pl->postings[j].pos.positions);
+    gv_free(pl->postings);
+    gv_free(pl->blocks);
+    gv_free(pl->term);
+    gv_free(pl);
+}
+
+/** @brief Remove @p pl's term from the term map (backward-shift deletion) and free the list. */
+static void ft_posting_list_drop(GV_FTIndex *idx, FT_PostingList *pl) {
+    GV_TermMap *m = &idx->terms;
+    size_t mask = m->cap - 1;
+    size_t i = hash_str(pl->term) & mask;
+    while (m->slots[i].key && m->slots[i].val != pl) i = (i + 1) & mask;
+    if (!m->slots[i].key) return;
+    for (size_t j = (i + 1) & mask; m->slots[j].key; j = (j + 1) & mask) {
+        size_t home = m->slots[j].hash & mask;
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            m->slots[i] = m->slots[j];
+            i = j;
+        }
+    }
+    m->slots[i].key = NULL;
+    m->slots[i].val = NULL;
+    m->count--;
+    idx->total_terms--;
+    ft_posting_list_free(pl);
+}
+
 void ft_destroy(GV_FTIndex *idx) {
     if (!idx) return;
 
     for (size_t i = 0; i < idx->terms.cap; i++) {
-        if (!idx->terms.slots[i].key) continue;
-        FT_PostingList *pl = idx->terms.slots[i].val;
-        for (size_t j = 0; j < pl->count; j++) {
-            gv_free(pl->postings[j].pos.positions);
-        }
-        gv_free(pl->postings);
-        gv_free(pl->blocks);
-        gv_free(pl->term);
-        gv_free(pl);
+        if (idx->terms.slots[i].key) ft_posting_list_free(idx->terms.slots[i].val);
     }
     gv_term_map_free(&idx->terms);
 
@@ -885,6 +908,7 @@ static int ft_drop_document(GV_FTIndex *idx, size_t doc_id) {
             pl->count--;
             ft_block_rebuild(pl, pos, idx->config.block_size);
         }
+        if (pl->count == 0) ft_posting_list_drop(idx, pl);
     }
     gv_free(di->terms);
     idx->total_doc_length -= di->doc_length;
@@ -919,14 +943,21 @@ int ft_add_document(GV_FTIndex *idx, size_t doc_id, const char *text) {
     idx->total_doc_length += di->doc_length;
 
     int store_pos = idx->config.enable_phrase_match;
-    for (size_t i = 0; i < tokens.count; i++) {
+    int rc = 0;
+    for (size_t i = 0; i < tokens.count && rc == 0; i++) {
         FT_PostingList *pl = ft_get_or_create_posting_list(idx, tokens.tokens[i].text);
-        if (pl) ft_add_posting(di, pl, tokens.tokens[i].position, store_pos, idx->config.block_size);
+        if (!pl) {
+            rc = -1;
+        } else if (ft_add_posting(di, pl, tokens.tokens[i].position, store_pos, idx->config.block_size) != 0) {
+            if (pl->count == 0) ft_posting_list_drop(idx, pl);
+            rc = -1;
+        }
     }
+    if (rc != 0) ft_drop_document(idx, doc_id);
 
     pthread_rwlock_unlock(&idx->rwlock);
     ft_token_list_free(&tokens);
-    return 0;
+    return rc;
 }
 
 int ft_remove_document(GV_FTIndex *idx, size_t doc_id) {
@@ -979,13 +1010,31 @@ typedef struct {
     FT_PostingList *pl;
     size_t cursor;
     float idf;
+    float max_score;
 } FT_TermCursor;
+
+/** @brief Index of the first posting of @p pl at or after @p from whose doc_id is >= @p doc_id (galloping). */
+static size_t ft_posting_seek(const FT_PostingList *pl, size_t from, size_t doc_id) {
+    size_t n = pl->count;
+    if (from >= n || pl->postings[from].doc_id >= doc_id) return from;
+    size_t lo = from, step = 1, hi = from + 1;
+    while (hi < n && pl->postings[hi].doc_id < doc_id) {
+        lo = hi;
+        step *= 2;
+        hi = n - hi > step ? hi + step : n;
+    }
+    lo++;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (pl->postings[mid].doc_id < doc_id) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
 
 /** @brief Advance @p tc to the first posting with doc_id >= @p target. */
 static void ft_cursor_advance_to(FT_TermCursor *tc, size_t target) {
-    while (tc->cursor < tc->pl->count && tc->pl->postings[tc->cursor].doc_id < target) {
-        tc->cursor++;
-    }
+    tc->cursor = ft_posting_seek(tc->pl, tc->cursor, target);
 }
 
 static int ft_cursor_exhausted(const FT_TermCursor *tc) {
@@ -993,133 +1042,124 @@ static int ft_cursor_exhausted(const FT_TermCursor *tc) {
 }
 
 static size_t ft_cursor_doc_id(const FT_TermCursor *tc) {
-    return tc->pl->postings[tc->cursor].doc_id;
+    return tc->cursor < tc->pl->count ? tc->pl->postings[tc->cursor].doc_id : SIZE_MAX;
 }
 
-/** @brief BM25 upper bound of the block under @p tc, from its write-path (max tf, min doc length) stats. */
-static float ft_cursor_block_max(const FT_TermCursor *tc, size_t block_size, double avgdl) {
+/** @brief Whole-list BM25 upper bound of @p pl: the max of its block bounds, or the tf-saturation bound without stats. */
+static float ft_list_max_score(const FT_PostingList *pl, float idf, double avgdl) {
+    if (pl->block_count == 0) return idf * (float)(FT_BM25_K1 + 1.0);
+    float m = 0.0f;
+    for (size_t b = 0; b < pl->block_count; b++) {
+        float s = ft_bm25(idf, pl->blocks[b].max_tf, pl->blocks[b].min_dl, avgdl);
+        if (s > m) m = s;
+    }
+    return m;
+}
+
+/**
+ * @brief Shallow-move @p tc onto the block that would hold @p doc_id without moving the cursor.
+ * @return BM25 upper bound of that block; *@p block_last gets the last doc_id it covers (SIZE_MAX when unbounded).
+ */
+static float ft_cursor_block_bound(const FT_TermCursor *tc, size_t doc_id, size_t block_size,
+                                   double avgdl, size_t *block_last) {
     const FT_PostingList *pl = tc->pl;
-    if (pl->block_count == 0) {
-        return tc->idf * (float)(FT_BM25_K1 + 1.0);
+    size_t pos = ft_posting_seek(pl, tc->cursor, doc_id);
+    if (pos >= pl->count) {
+        *block_last = SIZE_MAX;
+        return 0.0f;
     }
-    size_t block_idx = tc->cursor / block_size;
-    if (block_idx >= pl->block_count) {
-        block_idx = pl->block_count - 1;
+    size_t b = pos / block_size;
+    if (pl->block_count == 0 || b >= pl->block_count) {
+        *block_last = pl->postings[pl->count - 1].doc_id;
+        return tc->max_score;
     }
-    return ft_bm25(tc->idf, pl->blocks[block_idx].max_tf, pl->blocks[block_idx].min_dl, avgdl);
+    size_t end = (b + 1) * block_size;
+    if (end > pl->count) end = pl->count;
+    *block_last = pl->postings[end - 1].doc_id;
+    return ft_bm25(tc->idf, pl->blocks[b].max_tf, pl->blocks[b].min_dl, avgdl);
 }
 
-/** @brief Move @p tc to the start of the next block. */
-static void ft_cursor_skip_block(FT_TermCursor *tc, size_t block_size) {
-    size_t block_idx = tc->cursor / block_size;
-    size_t next_block_start = (block_idx + 1) * block_size;
-    if (next_block_start < tc->pl->count) {
-        tc->cursor = next_block_start;
-    } else {
-        tc->cursor = tc->pl->count;
-    }
-}
-
-/** @brief qsort comparator ordering cursors by current doc_id, exhausted last. */
+/** @brief Order cursors by current doc_id, exhausted last. */
 static int ft_cursor_cmp(const void *a, const void *b) {
-    const FT_TermCursor *ca = (const FT_TermCursor *)a;
-    const FT_TermCursor *cb = (const FT_TermCursor *)b;
-    if (ft_cursor_exhausted(ca) && ft_cursor_exhausted(cb)) return 0;
-    if (ft_cursor_exhausted(ca)) return 1;
-    if (ft_cursor_exhausted(cb)) return -1;
-    size_t da = ft_cursor_doc_id(ca);
-    size_t db = ft_cursor_doc_id(cb);
-    if (da < db) return -1;
-    if (da > db) return 1;
-    return 0;
+    size_t da = ft_cursor_doc_id((const FT_TermCursor *)a);
+    size_t db = ft_cursor_doc_id((const FT_TermCursor *)b);
+    return (da > db) - (da < db);
 }
 
-/** @brief BlockMax WAND over the query term cursors; read-only on the index. */
+/** @brief Insertion-sort @p n cursors by current doc_id (few terms, few cursors move per step). */
+static void ft_cursor_sort(FT_TermCursor *c, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        FT_TermCursor key = c[i];
+        size_t j = i;
+        while (j > 0 && ft_cursor_cmp(&c[j - 1], &key) > 0) {
+            c[j] = c[j - 1];
+            j--;
+        }
+        c[j] = key;
+    }
+}
+
+/**
+ * @brief BlockMax WAND over the query term cursors; read-only on the index.
+ *
+ * Pivot selection uses each term's whole-list upper bound; block bounds are only consulted for the blocks that
+ * cover the pivot doc, and a failed block check skips to the first doc past the nearest block boundary.
+ */
 static int ft_search_blockmax_wand(const GV_FTIndex *idx, FT_TermCursor *cursors,
                                     size_t ncursors, size_t limit,
                                     FT_MinHeap *heap) {
     size_t block_size = idx->config.block_size;
     double avgdl = ft_avgdl(idx);
+    for (size_t i = 0; i < ncursors; i++) {
+        cursors[i].max_score = ft_list_max_score(cursors[i].pl, cursors[i].idf, avgdl);
+    }
 
-    while (1) {
-        qsort(cursors, ncursors, sizeof(FT_TermCursor), ft_cursor_cmp);
+    for (;;) {
+        ft_cursor_sort(cursors, ncursors);
+        while (ncursors > 0 && ft_cursor_exhausted(&cursors[ncursors - 1])) ncursors--;
+        if (ncursors == 0) break;
 
-        size_t first_active = 0;
-        while (first_active < ncursors && ft_cursor_exhausted(&cursors[first_active])) {
-            first_active++;
-        }
-        if (first_active >= ncursors) break;
-
-        float threshold = ft_heap_threshold(heap);
-        float upper_bound = 0.0f;
-        for (size_t i = first_active; i < ncursors; i++) {
-            if (!ft_cursor_exhausted(&cursors[i])) {
-                upper_bound += ft_cursor_block_max(&cursors[i], block_size, avgdl);
-            }
-        }
-
-        if (upper_bound <= threshold && heap->count >= limit) {
-            int any_advanced = 0;
-            for (size_t i = first_active; i < ncursors; i++) {
-                if (!ft_cursor_exhausted(&cursors[i])) {
-                    size_t old_cursor = cursors[i].cursor;
-                    ft_cursor_skip_block(&cursors[i], block_size);
-                    if (cursors[i].cursor != old_cursor) any_advanced = 1;
-                }
-            }
-            if (!any_advanced) break;
-            continue;
-        }
-
-        size_t pivot_doc = ft_cursor_doc_id(&cursors[first_active]);
+        int full = heap->count >= limit;
+        float threshold = full ? ft_heap_threshold(heap) : -1.0f;
 
         float prefix_ub = 0.0f;
-        size_t pivot_idx = first_active;
-        for (size_t i = first_active; i < ncursors; i++) {
-            if (ft_cursor_exhausted(&cursors[i])) break;
-            prefix_ub += ft_cursor_block_max(&cursors[i], block_size, avgdl);
-            pivot_idx = i;
+        size_t pivot = 0;
+        for (; pivot < ncursors; pivot++) {
+            prefix_ub += cursors[pivot].max_score;
             if (prefix_ub > threshold) break;
         }
+        if (pivot >= ncursors) break;
 
-        if (prefix_ub <= threshold && heap->count >= limit) {
-            if (!ft_cursor_exhausted(&cursors[first_active])) {
-                cursors[first_active].cursor++;
+        size_t pivot_doc = ft_cursor_doc_id(&cursors[pivot]);
+        size_t last = pivot;
+        while (last + 1 < ncursors && ft_cursor_doc_id(&cursors[last + 1]) == pivot_doc) last++;
+
+        if (full) {
+            float block_ub = 0.0f;
+            size_t next = last + 1 < ncursors ? ft_cursor_doc_id(&cursors[last + 1]) : SIZE_MAX;
+            for (size_t i = 0; i <= last; i++) {
+                size_t block_last;
+                block_ub += ft_cursor_block_bound(&cursors[i], pivot_doc, block_size, avgdl, &block_last);
+                if (block_last != SIZE_MAX && block_last + 1 < next) next = block_last + 1;
             }
-            continue;
-        }
-
-        if (!ft_cursor_exhausted(&cursors[pivot_idx])) {
-            pivot_doc = ft_cursor_doc_id(&cursors[pivot_idx]);
-        }
-
-        for (size_t i = first_active; i < ncursors; i++) {
-            if (!ft_cursor_exhausted(&cursors[i])) {
-                ft_cursor_advance_to(&cursors[i], pivot_doc);
+            if (block_ub <= threshold) {
+                if (next == SIZE_MAX) break;
+                if (next <= pivot_doc) next = pivot_doc + 1;
+                for (size_t i = 0; i <= last; i++) ft_cursor_advance_to(&cursors[i], next);
+                continue;
             }
         }
 
-        float doc_score = 0.0f;
-        int any_match = 0;
-
-        for (size_t i = first_active; i < ncursors; i++) {
-            if (ft_cursor_exhausted(&cursors[i])) continue;
-            if (ft_cursor_doc_id(&cursors[i]) == pivot_doc) {
+        if (ft_cursor_doc_id(&cursors[0]) == pivot_doc) {
+            float doc_score = 0.0f;
+            for (size_t i = 0; i <= last; i++) {
                 const FT_Posting *p = &cursors[i].pl->postings[cursors[i].cursor];
                 doc_score += ft_bm25(cursors[i].idf, p->term_freq, p->doc_length, avgdl);
-                any_match = 1;
             }
-        }
-
-        if (any_match) {
-            ft_minheap_push(heap, pivot_doc, doc_score);
-        }
-
-        for (size_t i = first_active; i < ncursors; i++) {
-            if (!ft_cursor_exhausted(&cursors[i]) &&
-                ft_cursor_doc_id(&cursors[i]) == pivot_doc) {
-                cursors[i].cursor++;
-            }
+            if (doc_score > 0.0f) ft_minheap_push(heap, pivot_doc, doc_score);
+            for (size_t i = 0; i <= last; i++) cursors[i].cursor++;
+        } else {
+            for (size_t i = 0; i < pivot; i++) ft_cursor_advance_to(&cursors[i], pivot_doc);
         }
     }
 
@@ -1249,6 +1289,8 @@ int ft_search(const GV_FTIndex *idx, const char *query, size_t limit,
                 ft_search_blockmax_wand(idx, cursors, ncursors, limit, &heap);
             }
             gv_free(cursors);
+        } else {
+            rc = -1;
         }
     } else if (idx->total_documents > 0) {
         rc = ft_search_naive(idx, unique_terms, unique_count, &heap);
@@ -1435,65 +1477,145 @@ size_t ft_doc_count(const GV_FTIndex *idx) {
     return count;
 }
 
-int ft_save(const GV_FTIndex *idx, const char *path) {
-    if (!idx || !path) return -1;
+/** @brief Serialize @p idx (caller holds the read lock); returns 0, or -1 on a write error. */
+static int ft_write(const GV_FTIndex *idx, FILE *fp) {
+    if (fwrite("GV_FT01", 1, 7, fp) != 7) return -1;
 
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return -1;
-
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&idx->rwlock);
-
-    const char magic[] = "GV_FT01";
-    (void)fwrite(magic, 1, 7, fp);
-
-    uint32_t lang = (uint32_t)idx->config.language;
     uint32_t flags = 0;
     if (idx->config.enable_stemming)    flags |= 0x01;
     if (idx->config.enable_phrase_match) flags |= 0x02;
     if (idx->config.use_blockmax_wand)  flags |= 0x04;
-    write_u32(fp, lang);
-    write_u32(fp, flags);
-    uint64_t bs = (uint64_t)idx->config.block_size;
-    write_u64(fp, bs);
-
-    uint64_t td = (uint64_t)idx->total_documents;
-    uint64_t tt = (uint64_t)idx->total_terms;
-    uint64_t tl = (uint64_t)idx->total_doc_length;
-    write_u64(fp, td);
-    write_u64(fp, tt);
-    write_u64(fp, tl);
+    if (write_u32(fp, (uint32_t)idx->config.language) != 0 || write_u32(fp, flags) != 0 ||
+        write_u64(fp, (uint64_t)idx->config.block_size) != 0 ||
+        write_u64(fp, (uint64_t)idx->total_documents) != 0 ||
+        write_u64(fp, (uint64_t)idx->total_terms) != 0 ||
+        write_u64(fp, (uint64_t)idx->total_doc_length) != 0) {
+        return -1;
+    }
 
     for (size_t i = 0; i < idx->total_documents; i++) {
-        write_u64(fp, (uint64_t)idx->docs[i].doc_id);
-        write_u64(fp, (uint64_t)idx->docs[i].doc_length);
+        if (write_u64(fp, (uint64_t)idx->docs[i].doc_id) != 0 ||
+            write_u64(fp, (uint64_t)idx->docs[i].doc_length) != 0) {
+            return -1;
+        }
     }
-    uint64_t sentinel = UINT64_MAX;
-    write_u64(fp, sentinel);
+    if (write_u64(fp, UINT64_MAX) != 0) return -1;
 
     for (size_t i = 0; i < idx->terms.cap; i++) {
         if (!idx->terms.slots[i].key) continue;
         const FT_PostingList *pl = idx->terms.slots[i].val;
+        if (pl->count == 0) continue;
         uint32_t term_len = (uint32_t)strlen(pl->term);
-        write_u32(fp, term_len);
-        (void)fwrite(pl->term, 1, term_len, fp);
-        write_u64(fp, (uint64_t)pl->count);
-
+        if (write_u32(fp, term_len) != 0 ||
+            fwrite(pl->term, 1, term_len, fp) != term_len ||
+            write_u64(fp, (uint64_t)pl->count) != 0) {
+            return -1;
+        }
         for (size_t j = 0; j < pl->count; j++) {
             const FT_Posting *p = &pl->postings[j];
-            write_u64(fp, (uint64_t)p->doc_id);
-            write_u64(fp, (uint64_t)p->term_freq);
-            write_u64(fp, (uint64_t)p->pos.count);
+            if (write_u64(fp, (uint64_t)p->doc_id) != 0 ||
+                write_u64(fp, (uint64_t)p->term_freq) != 0 ||
+                write_u64(fp, (uint64_t)p->pos.count) != 0) {
+                return -1;
+            }
             for (size_t k = 0; k < p->pos.count; k++) {
-                write_u64(fp, (uint64_t)p->pos.positions[k]);
+                if (write_u64(fp, (uint64_t)p->pos.positions[k]) != 0) return -1;
             }
         }
     }
-    uint32_t zero = 0;
-    write_u32(fp, zero);
+    return write_u32(fp, 0);
+}
 
+int ft_save(const GV_FTIndex *idx, const char *path) {
+    if (!idx || !path) return -1;
+
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, path);
+    if (!fp) return -1;
+
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&idx->rwlock);
+    int ok = ft_write(idx, fp) == 0;
     pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
-    fclose(fp);
-    return 0;
+
+    return gv_atomic_commit(&af, ok);
+}
+
+/** @brief Read the body of a saved index into the empty @p idx; returns 0, or -1 on a short or corrupt file. */
+static int ft_read(GV_FTIndex *idx, FILE *fp) {
+    uint64_t td, tt, tl;
+    if (read_u64(fp, &td) != 0 || read_u64(fp, &tt) != 0 || read_u64(fp, &tl) != 0) return -1;
+
+    for (;;) {
+        uint64_t did, dl;
+        if (read_u64(fp, &did) != 0) return -1;
+        if (did == UINT64_MAX) break;
+        if (read_u64(fp, &dl) != 0 || did >= SIZE_MAX || ft_find_doc_info(idx, (size_t)did)) return -1;
+        FT_DocInfo *di = ft_create_doc_info(idx, (size_t)did);
+        if (!di) return -1;
+        di->doc_length = (size_t)dl;
+        idx->total_doc_length += (size_t)dl;
+    }
+
+    for (;;) {
+        uint32_t term_len;
+        if (read_u32(fp, &term_len) != 0) return -1;
+        if (term_len == 0) return 0;
+        if (term_len >= FT_MAX_WORD_LEN) return -1;
+
+        char term[FT_MAX_WORD_LEN];
+        uint64_t pcount;
+        if (fread(term, 1, term_len, fp) != term_len || read_u64(fp, &pcount) != 0) return -1;
+        term[term_len] = '\0';
+        if (pcount > idx->total_documents) return -1;
+
+        FT_PostingList *pl = ft_get_or_create_posting_list(idx, term);
+        if (!pl || pl->count != 0) return -1;
+        if (pcount > pl->capacity) {
+            FT_Posting *buf = gv_realloc(pl->postings, (size_t)pcount * sizeof(FT_Posting));
+            if (!buf) return -1;
+            pl->postings = buf;
+            pl->capacity = (size_t)pcount;
+        }
+
+        for (uint64_t j = 0; j < pcount; j++) {
+            uint64_t did, tf, pcnt;
+            if (read_u64(fp, &did) != 0 || read_u64(fp, &tf) != 0 || read_u64(fp, &pcnt) != 0 ||
+                pcnt > tf) {
+                return -1;
+            }
+            FT_DocInfo *di = did < SIZE_MAX ? ft_find_doc_info(idx, (size_t)did) : NULL;
+            if (!di || pcnt > di->doc_length || ft_find_posting(pl, (size_t)did)) return -1;
+
+            FT_Posting p;
+            memset(&p, 0, sizeof(p));
+            p.doc_id = (size_t)did;
+            p.term_freq = (size_t)tf;
+            p.doc_length = di->doc_length;
+            if (pcnt > 0) {
+                p.pos.positions = gv_alloc((size_t)pcnt * sizeof(size_t));
+                if (!p.pos.positions) return -1;
+                p.pos.capacity = (size_t)pcnt;
+                for (uint64_t k = 0; k < pcnt; k++) {
+                    uint64_t pos;
+                    if (read_u64(fp, &pos) != 0) {
+                        gv_free(p.pos.positions);
+                        return -1;
+                    }
+                    p.pos.positions[p.pos.count++] = (size_t)pos;
+                }
+            }
+            if (ft_link_doc_term(di, pl) != 0) {
+                gv_free(p.pos.positions);
+                return -1;
+            }
+            size_t at = ft_posting_lower_bound(pl, p.doc_id);
+            memmove(&pl->postings[at + 1], &pl->postings[at], (pl->count - at) * sizeof(FT_Posting));
+            pl->postings[at] = p;
+            pl->count++;
+        }
+        if (pl->count == 0) ft_posting_list_drop(idx, pl);
+        else ft_block_rebuild(pl, 0, idx->config.block_size);
+    }
 }
 
 GV_FTIndex *ft_load(const char *path) {
@@ -1503,16 +1625,11 @@ GV_FTIndex *ft_load(const char *path) {
     if (!fp) return NULL;
 
     char magic[7];
-    if (fread(magic, 1, 7, fp) != 7 || memcmp(magic, "GV_FT01", 7) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-
     uint32_t lang, flags;
     uint64_t bs;
-    if (read_u32(fp, &lang) != 0 ||
-        read_u32(fp, &flags) != 0 ||
-        read_u64(fp, &bs) != 0) {
+    if (fread(magic, 1, 7, fp) != 7 || memcmp(magic, "GV_FT01", 7) != 0 ||
+        read_u32(fp, &lang) != 0 || read_u32(fp, &flags) != 0 || read_u64(fp, &bs) != 0 ||
+        lang > GV_LANG_AUTO || bs == 0 || bs > (1u << 20)) {
         fclose(fp);
         return NULL;
     }
@@ -1526,102 +1643,10 @@ GV_FTIndex *ft_load(const char *path) {
     config.block_size = (size_t)bs;
 
     GV_FTIndex *idx = ft_create(&config);
-    if (!idx) { fclose(fp); return NULL; }
-
-    uint64_t td, tt, tl;
-    if (read_u64(fp, &td) != 0 ||
-        read_u64(fp, &tt) != 0 ||
-        read_u64(fp, &tl) != 0) {
+    if (idx && ft_read(idx, fp) != 0) {
         ft_destroy(idx);
-        fclose(fp);
-        return NULL;
+        idx = NULL;
     }
-
-    while (1) {
-        uint64_t did;
-        if (read_u64(fp, &did) != 0) break;
-        if (did == UINT64_MAX) break;
-
-        uint64_t dl;
-        if (read_u64(fp, &dl) != 0) break;
-
-        FT_DocInfo *di = ft_find_doc_info(idx, (size_t)did);
-        if (!di) di = ft_create_doc_info(idx, (size_t)did);
-        if (di) {
-            di->doc_length = (size_t)dl;
-        }
-    }
-    idx->total_doc_length = (size_t)tl;
-
-    while (1) {
-        uint32_t term_len;
-        if (read_u32(fp, &term_len) != 0) break;
-        if (term_len == 0) break;
-
-        char *term = gv_alloc((size_t)term_len + 1);
-        if (!term) break;
-        if (fread(term, 1, term_len, fp) != term_len) { gv_free(term); break; }
-        term[term_len] = '\0';
-
-        uint64_t pcount;
-        if (read_u64(fp, &pcount) != 0) { gv_free(term); break; }
-
-        FT_PostingList *pl = ft_get_or_create_posting_list(idx, term);
-        gv_free(term);
-        if (!pl) break;
-
-        if (pcount > SIZE_MAX / sizeof(FT_Posting) - pl->count) break;
-        size_t need = pl->count + (size_t)pcount;
-        if (need > pl->capacity) {
-            FT_Posting *buf = gv_realloc(pl->postings, need * sizeof(FT_Posting));
-            if (!buf) break;
-            pl->postings = buf;
-            pl->capacity = need;
-        }
-
-        int truncated = 0;
-        for (uint64_t j = 0; j < pcount && !truncated; j++) {
-            uint64_t did, tf, pcnt;
-            if (read_u64(fp, &did) != 0 || read_u64(fp, &tf) != 0 ||
-                read_u64(fp, &pcnt) != 0 || pcnt > SIZE_MAX / sizeof(size_t)) {
-                truncated = 1;
-                break;
-            }
-
-            FT_Posting p;
-            memset(&p, 0, sizeof(p));
-            p.doc_id = (size_t)did;
-            p.term_freq = (size_t)tf;
-            if (pcnt > 0) {
-                p.pos.positions = gv_alloc((size_t)pcnt * sizeof(size_t));
-                if (!p.pos.positions) { truncated = 1; break; }
-                p.pos.capacity = (size_t)pcnt;
-                for (uint64_t k = 0; k < pcnt; k++) {
-                    uint64_t pos;
-                    if (read_u64(fp, &pos) != 0) { truncated = 1; break; }
-                    p.pos.positions[p.pos.count++] = (size_t)pos;
-                }
-            }
-            if (truncated) {
-                gv_free(p.pos.positions);
-                break;
-            }
-
-            FT_DocInfo *di = ft_find_doc_info(idx, p.doc_id);
-            if (!di || ft_find_posting(pl, p.doc_id) || ft_link_doc_term(di, pl) != 0) {
-                gv_free(p.pos.positions);
-                continue;
-            }
-            p.doc_length = di->doc_length;
-            size_t at = ft_posting_lower_bound(pl, p.doc_id);
-            memmove(&pl->postings[at + 1], &pl->postings[at], (pl->count - at) * sizeof(FT_Posting));
-            pl->postings[at] = p;
-            pl->count++;
-        }
-        ft_block_rebuild(pl, 0, idx->config.block_size);
-        if (truncated) break;
-    }
-
     fclose(fp);
     return idx;
 }

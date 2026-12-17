@@ -170,6 +170,43 @@ int onnx_get_input_info(const GV_ONNXModel *model, size_t *input_count,
 int onnx_get_output_info(const GV_ONNXModel *model, size_t *output_count,
                              char ***output_names);
 
+/**
+ * @brief BERT WordPiece tokenizer loaded from a vocab.txt file.
+ *
+ * onnx_load() looks for vocab.txt in the model's directory. The tokenizer
+ * is available whether or not ONNX Runtime is compiled in.
+ */
+typedef struct GV_ONNXWordPiece GV_ONNXWordPiece;
+
+/** @brief Special tokens of a WordPiece vocabulary. */
+typedef enum {
+    GV_ONNX_TOKEN_PAD = 0,
+    GV_ONNX_TOKEN_UNK,
+    GV_ONNX_TOKEN_CLS,
+    GV_ONNX_TOKEN_SEP
+} GV_ONNXSpecialToken;
+
+/** @brief Load a WordPiece vocabulary (one token per line, id = zero-based line number); NULL on error. */
+GV_ONNXWordPiece *onnx_wordpiece_load(const char *vocab_path);
+
+/** @brief Free a WordPiece vocabulary; safe with NULL. */
+void onnx_wordpiece_destroy(GV_ONNXWordPiece *wp);
+
+/** @brief Id of an exact vocabulary token, or -1 when absent. */
+int64_t onnx_wordpiece_token_id(const GV_ONNXWordPiece *wp, const char *token);
+
+/** @brief Id of a special token ([PAD]=0, [UNK]=100, [CLS]=101, [SEP]=102 when missing from the vocab). */
+int64_t onnx_wordpiece_special_id(const GV_ONNXWordPiece *wp, GV_ONNXSpecialToken which);
+
+/** @brief Lowercase, split on whitespace/punctuation and WordPiece-encode @p text without special tokens; returns token count (<= max_ids). */
+size_t onnx_wordpiece_encode(const GV_ONNXWordPiece *wp, const char *text,
+                             int64_t *out_ids, size_t max_ids);
+
+/** @brief Encode "[CLS] a [SEP]" or "[CLS] a [SEP] b [SEP]" truncated longest-first to max_len; fills type_ids (0/1) when non-NULL; returns length, 0 on error. */
+size_t onnx_wordpiece_encode_pair(const GV_ONNXWordPiece *wp, const char *text_a,
+                                  const char *text_b, int64_t *ids,
+                                  int64_t *type_ids, size_t max_len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -22,11 +22,8 @@
 #include <float.h>
 #include <pthread.h>
 
-#include "core/config.h"
-#include "core/simd_target.h"
-#if GV_HAVE_TARGET_AVX2
-#include <immintrin.h>
-#endif
+#include "core/atomic_file.h"
+#include "search/distance.h"
 
 #define GV_LI_MAGIC       "GV_LINT"
 #define GV_LI_MAGIC_LEN   7
@@ -64,51 +61,6 @@ struct GV_LateInteractionIndex {
     pthread_rwlock_t rwlock;
 };
 
-typedef float (*li_dot_fn)(const float *a, const float *b, size_t dim);
-
-/** Scalar dot product. */
-static float li_dot_scalar(const float *a, const float *b, size_t dim) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < dim; i++) {
-        sum += a[i] * b[i];
-    }
-    return sum;
-}
-
-#if GV_HAVE_TARGET_AVX2
-/** AVX2/FMA dot product. */
-GV_TARGET_AVX2 static float li_dot_avx2(const float *a, const float *b, size_t dim) {
-    __m256 acc = _mm256_setzero_ps();
-    size_t i = 0;
-
-    for (; i + 8 <= dim; i += 8) {
-        __m256 va = _mm256_loadu_ps(&a[i]);
-        __m256 vb = _mm256_loadu_ps(&b[i]);
-        acc = _mm256_fmadd_ps(va, vb, acc);
-    }
-
-    __m128 lo = _mm256_extractf128_ps(acc, 0);
-    __m128 hi = _mm256_extractf128_ps(acc, 1);
-    __m128 s  = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    float sum = _mm_cvtss_f32(s);
-
-    for (; i < dim; i++) {
-        sum += a[i] * b[i];
-    }
-    return sum;
-}
-#endif
-
-/** Best dot-product kernel for this CPU; resolve once per scoring pass, outside the token loops. */
-static li_dot_fn li_dot_resolve(void) {
-#if GV_HAVE_TARGET_AVX2
-    if (gv_cpu_has_avx2_fma()) return li_dot_avx2;
-#endif
-    return li_dot_scalar;
-}
-
 /* Max-heap helpers for top-k selection (max-heap on dist, keeps lowest k)
  *
  * For MaxSim scoring, higher is better.  The macro-generated heap keeps the
@@ -144,26 +96,23 @@ static float *li_compute_avg(const float *tokens, size_t num_tokens, size_t dim)
     return avg;
 }
 
-/* Internal: compute MaxSim score between query tokens and a document
- *
- * MaxSim(Q, D) = sum_{q in Q} max_{d in D} dot(q, d)
- */
-
+/** @brief MaxSim(Q, D) = sum over query tokens of the best dot product with any document token. */
 static float li_maxsim(const float *query_tokens, size_t num_query,
-                           const float *doc_tokens, size_t num_doc,
-                           size_t dim) {
+                       const float *doc_tokens, size_t num_doc,
+                       size_t dim) {
+    enum { BLK = 64 };
+    float neg[BLK];
     float total = 0.0f;
-    li_dot_fn li_dot = li_dot_resolve();
 
     for (size_t q = 0; q < num_query; q++) {
         const float *qvec = query_tokens + q * dim;
         float best = -FLT_MAX;
 
-        for (size_t d = 0; d < num_doc; d++) {
-            const float *dvec = doc_tokens + d * dim;
-            float sim = li_dot(qvec, dvec, dim);
-            if (sim > best) {
-                best = sim;
+        for (size_t base = 0; base < num_doc; base += BLK) {
+            size_t n = num_doc - base < BLK ? num_doc - base : BLK;
+            gv_distance_rows(qvec, doc_tokens + base * dim, n, dim, GV_DISTANCE_DOT_PRODUCT, neg);
+            for (size_t j = 0; j < n; j++) {
+                if (-neg[j] > best) best = -neg[j];
             }
         }
 
@@ -389,12 +338,12 @@ int late_interaction_search(const GV_LateInteractionIndex *index,
             return -1;
         }
         size_t heap_size = 0;
-        li_dot_fn li_dot = li_dot_resolve();
 
         for (size_t i = 0; i < index->doc_count; i++) {
             if (index->docs[i].deleted) continue;
 
-            float s = li_dot(avg_query, index->docs[i].avg_embedding, dim);
+            float s = -gv_distance_raw(avg_query, index->docs[i].avg_embedding, dim,
+                                       GV_DISTANCE_DOT_PRODUCT);
             li_heap_push(stage1_heap, &heap_size, pool_size, (GV_LIHeapItem){s, i});
         }
 
@@ -495,11 +444,13 @@ int late_interaction_save(const GV_LateInteractionIndex *index,
                               const char *filepath) {
     if (!index || !filepath) return -1;
 
-    FILE *fp = fopen(filepath, "wb");
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, filepath);
     if (!fp) return -1;
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&index->rwlock);
 
+    if (index->active_docs > UINT32_MAX) goto fail;
     if (fwrite(GV_LI_MAGIC, 1, GV_LI_MAGIC_LEN, fp) != GV_LI_MAGIC_LEN) goto fail;
     if (write_u32(fp, GV_LI_VERSION) != 0) goto fail;
 
@@ -527,12 +478,11 @@ int late_interaction_save(const GV_LateInteractionIndex *index,
     }
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&index->rwlock);
-    fclose(fp);
-    return 0;
+    return gv_atomic_commit(&af, 1);
 
 fail:
     pthread_rwlock_unlock((pthread_rwlock_t *)&index->rwlock);
-    fclose(fp);
+    gv_atomic_abort(&af);
     return -1;
 }
 

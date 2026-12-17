@@ -63,7 +63,7 @@ static int test_standard_tokenizer_stopwords(void) {
     GV_TokenizerConfig cfg;
     tokenizer_config_init(&cfg);
     cfg.type = GV_TOKENIZER_STANDARD;
-    cfg.remove_stopwords = 1;
+    cfg.remove_stopwords = 0;
 
     GV_Tokenizer *tok = tokenizer_create(&cfg);
     ASSERT(tok != NULL, "create standard tokenizer");

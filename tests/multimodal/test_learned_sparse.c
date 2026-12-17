@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "multimodal/learned_sparse.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -177,12 +178,71 @@ static int test_search_empty(void) {
     return 0;
 }
 
+static int test_wand_matches_accumulate_and_persists(void) {
+    GV_LearnedSparseConfig cw;
+    ls_config_init(&cw);
+    cw.vocab_size = 64;
+    cw.wand_block_size = 4;
+    GV_LearnedSparseConfig ca = cw;
+    ca.use_wand = 0;
+    GV_LearnedSparseIndex *wand = ls_create(&cw);
+    GV_LearnedSparseIndex *acc = ls_create(&ca);
+    ASSERT(wand && acc, "create both");
+
+    unsigned state = 7u;
+    for (int d = 0; d < 500; d++) {
+        GV_LSSparseEntry e[8];
+        size_t n = 1 + (state = state * 1103515245u + 12345u) % 8;
+        for (size_t i = 0; i < n; i++) {
+            state = state * 1103515245u + 12345u;
+            e[i].token_id = (uint32_t)((state >> 16) % 64);
+            e[i].weight = 0.05f + (float)((state >> 8) % 100) / 50.0f;
+        }
+        ASSERT(ls_insert(wand, e, n) == d && ls_insert(acc, e, n) == d, "insert ids agree");
+    }
+    for (size_t d = 0; d < 500; d += 9) {
+        ls_delete(wand, d);
+        ls_delete(acc, d);
+    }
+
+    GV_LearnedSparseResult rw[10], ra[10];
+    for (int q = 0; q < 100; q++) {
+        GV_LSSparseEntry qe[3];
+        for (size_t i = 0; i < 3; i++) {
+            state = state * 1103515245u + 12345u;
+            qe[i].token_id = (uint32_t)((state >> 16) % 64);
+            qe[i].weight = 0.1f + (float)((state >> 8) % 10) / 10.0f;
+        }
+        int nw = ls_search(wand, qe, 3, 10, rw);
+        int na = ls_search(acc, qe, 3, 10, ra);
+        ASSERT(nw == na, "same result count");
+        for (int i = 0; i < nw; i++) {
+            float d = rw[i].score - ra[i].score;
+            ASSERT(d < 1e-4f && d > -1e-4f, "same scores rank by rank");
+        }
+    }
+
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_test_ls", ".lsp") == 0, "temp path");
+    ASSERT(ls_save(wand, path) == 0, "save");
+    GV_LearnedSparseIndex *loaded = ls_load(path);
+    remove(path);
+    ASSERT(loaded != NULL, "load");
+    ASSERT(ls_count(loaded) == ls_count(wand), "count survives reload");
+
+    ls_destroy(loaded);
+    ls_destroy(wand);
+    ls_destroy(acc);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 int main(void) {
     TestCase tests[] = {
         {"Testing learned sparse config init...", test_config_init},
+        {"Testing learned sparse WAND vs accumulate + persist...", test_wand_matches_accumulate_and_persists},
         {"Testing learned sparse create/destroy...", test_create_destroy},
         {"Testing learned sparse insert/count...", test_insert_count},
         {"Testing learned sparse search...", test_search},

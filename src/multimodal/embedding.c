@@ -205,12 +205,13 @@ int embedding_cache_put(GV_EmbeddingCache *cache,
     while (entry != NULL) {
         if (strcmp(entry->key, text) == 0) {
             if (entry->embedding_dim != embedding_dim) {
-                gv_free(entry->embedding);
-                entry->embedding = (float *)gv_alloc(embedding_dim * sizeof(float));
-                if (entry->embedding == NULL) {
+                float *fresh = (float *)gv_alloc(embedding_dim * sizeof(float));
+                if (fresh == NULL) {
                     pthread_mutex_unlock(&cache->mutex);
                     return -1;
                 }
+                gv_free(entry->embedding);
+                entry->embedding = fresh;
                 entry->embedding_dim = embedding_dim;
             }
             memcpy(entry->embedding, embedding, embedding_dim * sizeof(float));

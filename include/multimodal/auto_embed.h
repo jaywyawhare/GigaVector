@@ -68,6 +68,13 @@ int auto_embed_add_texts(GV_AutoEmbedder *embedder, GV_Database *db,
 float *auto_embed_text(GV_AutoEmbedder *embedder, const char *text, size_t *out_dimension);
 
 /**
+ * @brief Embed @p count texts in provider batches; out_vecs[i] is a gv_alloc'd vector (caller frees) or NULL on failure.
+ * @return Number of texts embedded, or -1 on bad arguments or a missing service.
+ */
+int auto_embed_text_batch(GV_AutoEmbedder *embedder, const char *const *texts, size_t count,
+                          size_t *out_dims, float **out_vecs);
+
+/**
  * @brief Retrieve statistics.
  *
  * @param stats Output statistics structure.

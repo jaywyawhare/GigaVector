@@ -100,11 +100,15 @@ void llm_destroy(GV_LLM *llm);
 int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t message_count,
                              const char *response_format, GV_LLMResponse *response);
 
+/** @brief Build the provider request body that llm_generate_response would send; gv_free the result, NULL on error. */
+char *llm_build_request_json(const GV_LLMConfig *config, const GV_LLMMessage *messages,
+                             size_t message_count, const char *response_format);
+
 /**
  * @brief Get the last error message.
  *
  * @param llm LLM handle; must be non-NULL.
- * @return Error message string, or NULL if no error.
+ * @return Thread-local copy of the message, valid until this thread's next call, or NULL if no error.
  */
 const char *llm_get_last_error(GV_LLM *llm);
 

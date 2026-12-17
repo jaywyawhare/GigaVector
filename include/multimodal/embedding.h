@@ -154,7 +154,8 @@ void embedding_cache_destroy(GV_EmbeddingCache *cache);
  * @param cache Cache instance.
  * @param text Text to look up.
  * @param embedding_dim Output: dimension of embedding.
- * @param embedding Output: vector owned by the cache, valid until the next put/clear.
+ * @param embedding Output: vector owned by the cache, valid only until any other thread's put/clear/evict;
+ *                  concurrent callers must use embedding_cache_get_copy.
  * @return 1 if found, 0 if not found, negative on error.
  */
 int embedding_cache_get(GV_EmbeddingCache *cache,

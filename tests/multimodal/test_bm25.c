@@ -1,7 +1,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include "multimodal/bm25.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -141,6 +143,71 @@ static int test_score_document(void) {
     return 0;
 }
 
+static int test_save_load_roundtrip(void) {
+    GV_BM25Index *idx = bm25_create(NULL);
+    ASSERT(idx != NULL, "create");
+    ASSERT(bm25_add_document(idx, 3, "red apple pie") == 0, "add 3");
+    ASSERT(bm25_add_document(idx, 9, "green apple tart apple") == 0, "add 9");
+    ASSERT(bm25_add_document(idx, 5, "blue sky") == 0, "add 5");
+    ASSERT(bm25_remove_document(idx, 5) == 0, "remove 5");
+    ASSERT(bm25_get_doc_freq(idx, "sky") == 0, "removed-only term has no postings");
+
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_test_bm25_v2", ".bm25") == 0, "temp path");
+    ASSERT(bm25_save(idx, path) == 0, "save");
+    GV_BM25Index *loaded = bm25_load(path);
+    remove(path);
+    ASSERT(loaded != NULL, "load v2");
+
+    GV_BM25Result a[4], b[4];
+    int na = bm25_search(idx, "apple", 4, a);
+    int nb = bm25_search(loaded, "apple", 4, b);
+    ASSERT(na == 2 && nb == 2, "both find two apple docs");
+    for (int i = 0; i < na; i++) {
+        ASSERT(a[i].doc_id == b[i].doc_id, "same ranking after load");
+        ASSERT(a[i].score - b[i].score < 1e-9 && b[i].score - a[i].score < 1e-9, "same scores after load");
+    }
+    ASSERT(bm25_has_document(loaded, 5) == 0, "removed doc stays removed");
+
+    bm25_destroy(loaded);
+    bm25_destroy(idx);
+    return 0;
+}
+
+static int test_load_native_v1(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_test_bm25_v1", ".bm25") == 0, "temp path");
+    FILE *fp = fopen(path, "wb");
+    ASSERT(fp != NULL, "open v1 file");
+    uint32_t version = 1;
+    double k1 = 1.2, b = 0.75;
+    size_t hdr[3] = { 2, 1, 5 };
+    size_t docs[5] = { 7, 2, 8, 3, SIZE_MAX };
+    size_t term_len = 4, pcount = 2, postings[4] = { 8, 1, 7, 1 }, end = 0;
+    fwrite("GV_BM25", 1, 7, fp);
+    fwrite(&version, sizeof(version), 1, fp);
+    fwrite(&k1, sizeof(k1), 1, fp);
+    fwrite(&b, sizeof(b), 1, fp);
+    fwrite(hdr, sizeof(size_t), 3, fp);
+    fwrite(docs, sizeof(size_t), 5, fp);
+    fwrite(&term_len, sizeof(term_len), 1, fp);
+    fwrite("kiwi", 1, 4, fp);
+    fwrite(&pcount, sizeof(pcount), 1, fp);
+    fwrite(postings, sizeof(size_t), 4, fp);
+    fwrite(&end, sizeof(end), 1, fp);
+    fclose(fp);
+
+    GV_BM25Index *idx = bm25_load(path);
+    remove(path);
+    ASSERT(idx != NULL, "v1 native file still loads");
+    ASSERT(bm25_has_document(idx, 7) && bm25_has_document(idx, 8), "v1 docs present");
+    ASSERT(bm25_get_doc_freq(idx, "kiwi") == 2, "v1 postings present");
+    GV_BM25Result r[2];
+    ASSERT(bm25_search(idx, "kiwi", 2, r) == 2 && r[0].doc_id == 7, "shorter doc ranks first");
+    bm25_destroy(idx);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -154,6 +221,8 @@ int main(void) {
         {"Testing BM25 stats...",                      test_stats},
         {"Testing BM25 doc freq and has_document...",  test_doc_freq_and_has_document},
         {"Testing BM25 score_document...",             test_score_document},
+        {"Testing BM25 save/load v2...",               test_save_load_roundtrip},
+        {"Testing BM25 load native v1...",             test_load_native_v1},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

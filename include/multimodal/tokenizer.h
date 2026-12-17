@@ -20,7 +20,7 @@ extern "C" {
 typedef enum {
     GV_TOKENIZER_WHITESPACE = 0,    /**< Split on whitespace. */
     GV_TOKENIZER_SIMPLE = 1,        /**< Split on non-alphanumeric, lowercase. */
-    GV_TOKENIZER_STANDARD = 2       /**< Standard tokenizer with stopwords. */
+    GV_TOKENIZER_STANDARD = 2       /**< Alphanumeric tokenizer that always removes stopwords. */
 } GV_TokenizerType;
 
 /**

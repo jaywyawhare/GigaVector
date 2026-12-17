@@ -22,6 +22,8 @@
 #include "multimodal/muvera.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
+#include "search/distance.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -116,23 +118,14 @@ struct GV_MuveraEncoder {
     float *proj_matrix;
 };
 
-static float muvera_dot(const float *a, const float *b, size_t dim) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < dim; i++) {
-        sum += a[i] * b[i];
-    }
-    return sum;
-}
-
+/** @brief Project one token to reduced_dim: reduced[r] = dot(proj_matrix row r, token). */
 static void muvera_project_token(const GV_MuveraEncoder *enc,
-                                    const float *token,
-                                    float *reduced) {
-    size_t td = enc->config.token_dimension;
+                                 const float *token,
+                                 float *reduced) {
     size_t rd = enc->reduced_dim;
-
-    for (size_t r = 0; r < rd; r++) {
-        reduced[r] = muvera_dot(enc->proj_matrix + r * td, token, td);
-    }
+    gv_distance_rows(token, enc->proj_matrix, rd, enc->config.token_dimension,
+                     GV_DISTANCE_DOT_PRODUCT, reduced);
+    for (size_t r = 0; r < rd; r++) reduced[r] = -reduced[r];
 }
 
 static int muvera_encode_single(const GV_MuveraEncoder *enc,
@@ -161,17 +154,19 @@ static int muvera_encode_single(const GV_MuveraEncoder *enc,
      *   output[(i * NUM_BUCKETS + b) * reduced_dim ... + reduced_dim - 1]
      */
     size_t *bucket_counts = (size_t *)gv_calloc(np * GV_MUVERA_NUM_BUCKETS, sizeof(size_t));
-    if (!bucket_counts) {
+    float *neg_dots = (float *)gv_alloc(np * sizeof(float));
+    if (!bucket_counts || !neg_dots) {
+        gv_free(bucket_counts);
+        gv_free(neg_dots);
         gv_free(reduced_tokens);
         return -1;
     }
 
-    for (size_t i = 0; i < np; i++) {
-        const float *sign_vec = enc->sign_vectors + i * td;
-
-        for (size_t t = 0; t < num_tokens; t++) {
-            float dp = muvera_dot(sign_vec, tokens + t * td, td);
-            size_t bucket = (dp > 0.0f) ? 1 : 0;
+    for (size_t t = 0; t < num_tokens; t++) {
+        gv_distance_rows(tokens + t * td, enc->sign_vectors, np, td,
+                         GV_DISTANCE_DOT_PRODUCT, neg_dots);
+        for (size_t i = 0; i < np; i++) {
+            size_t bucket = (neg_dots[i] < 0.0f) ? 1 : 0;
 
             size_t out_offset = (i * GV_MUVERA_NUM_BUCKETS + bucket) * rd;
             const float *rtok = reduced_tokens + t * rd;
@@ -195,14 +190,12 @@ static int muvera_encode_single(const GV_MuveraEncoder *enc,
         }
     }
 
+    gv_free(neg_dots);
     gv_free(bucket_counts);
     gv_free(reduced_tokens);
 
     if (enc->config.normalize) {
-        float norm_sq = 0.0f;
-        for (size_t d = 0; d < od; d++) {
-            norm_sq += output[d] * output[d];
-        }
+        float norm_sq = -gv_distance_raw(output, output, od, GV_DISTANCE_DOT_PRODUCT);
         if (norm_sq > 0.0f) {
             float inv_norm = 1.0f / sqrtf(norm_sq);
             for (size_t d = 0; d < od; d++) {
@@ -329,7 +322,8 @@ int muvera_encode_batch(const GV_MuveraEncoder *enc,
 int muvera_save(const GV_MuveraEncoder *enc, const char *path) {
     if (!enc || !path) return -1;
 
-    FILE *fp = fopen(path, "wb");
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, path);
     if (!fp) return -1;
 
     if (fwrite(GV_MUVERA_MAGIC, 1, GV_MUVERA_MAGIC_LEN, fp) != GV_MUVERA_MAGIC_LEN) goto fail;
@@ -353,11 +347,10 @@ int muvera_save(const GV_MuveraEncoder *enc, const char *path) {
         if (fwrite(enc->proj_matrix, sizeof(float), count, fp) != count) goto fail;
     }
 
-    fclose(fp);
-    return 0;
+    return gv_atomic_commit(&af, 1);
 
 fail:
-    fclose(fp);
+    gv_atomic_abort(&af);
     return -1;
 }
 

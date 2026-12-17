@@ -175,6 +175,81 @@ static int test_get_input_info_null(void) {
     return 0;
 }
 
+static int write_vocab(char *path, size_t size, const char *contents) {
+    if (gv_test_make_temp_path(path, size, "gv_test_onnx_vocab", ".txt") != 0) return -1;
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    fputs(contents, f);
+    fclose(f);
+    return 0;
+}
+
+static int test_wordpiece_encode(void) {
+    char path[512];
+    ASSERT(write_vocab(path, sizeof(path),
+           "[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\nworld\nun\n##aff\n##able\n,\n!\nplay\n##ing\n") == 0,
+           "write vocab");
+    GV_ONNXWordPiece *wp = onnx_wordpiece_load(path);
+    remove(path);
+    ASSERT(wp != NULL, "vocab load");
+    ASSERT(onnx_wordpiece_special_id(wp, GV_ONNX_TOKEN_CLS) == 2, "cls id from vocab");
+    ASSERT(onnx_wordpiece_special_id(wp, GV_ONNX_TOKEN_SEP) == 3, "sep id from vocab");
+    ASSERT(onnx_wordpiece_special_id(wp, GV_ONNX_TOKEN_UNK) == 1, "unk id from vocab");
+    ASSERT(onnx_wordpiece_token_id(wp, "##able") == 8, "token id lookup");
+    ASSERT(onnx_wordpiece_token_id(wp, "missing") == -1, "absent token");
+
+    int64_t ids[32];
+    size_t n = onnx_wordpiece_encode(wp, "Hello, UNaffable  world!", ids, 32);
+    int64_t expect[] = {4, 9, 6, 7, 8, 5, 10};
+    ASSERT(n == 7, "basic + wordpiece token count");
+    for (size_t i = 0; i < n; i++) ASSERT(ids[i] == expect[i], "wordpiece ids");
+
+    n = onnx_wordpiece_encode(wp, "playing xyz unafx", ids, 32);
+    ASSERT(n == 4 && ids[0] == 11 && ids[1] == 12 && ids[2] == 1 && ids[3] == 1,
+           "continuation pieces and whole-word [UNK]");
+
+    n = onnx_wordpiece_encode(wp, "hello world hello", ids, 2);
+    ASSERT(n == 2, "encode respects max_ids");
+
+    int64_t types[16];
+    n = onnx_wordpiece_encode_pair(wp, "hello", "world", ids, types, 16);
+    int64_t pair_ids[] = {2, 4, 3, 5, 3};
+    int64_t pair_types[] = {0, 0, 0, 1, 1};
+    ASSERT(n == 5, "pair length");
+    for (size_t i = 0; i < n; i++) {
+        ASSERT(ids[i] == pair_ids[i], "pair ids");
+        ASSERT(types[i] == pair_types[i], "pair token types");
+    }
+
+    n = onnx_wordpiece_encode_pair(wp, "hello world hello world", "world", ids, types, 6);
+    int64_t trunc_ids[] = {2, 4, 5, 3, 5, 3};
+    ASSERT(n == 6, "longest-first truncation length");
+    for (size_t i = 0; i < n; i++) ASSERT(ids[i] == trunc_ids[i], "truncated pair ids");
+
+    n = onnx_wordpiece_encode_pair(wp, "hello", NULL, ids, NULL, 16);
+    ASSERT(n == 3 && ids[0] == 2 && ids[1] == 4 && ids[2] == 3, "single sequence");
+
+    onnx_wordpiece_destroy(wp);
+    return 0;
+}
+
+static int test_wordpiece_fallback_specials(void) {
+    char path[512];
+    ASSERT(write_vocab(path, sizeof(path), "a\r\n\nb\n") == 0, "write vocab");
+    GV_ONNXWordPiece *wp = onnx_wordpiece_load(path);
+    remove(path);
+    ASSERT(wp != NULL, "vocab load");
+    ASSERT(onnx_wordpiece_token_id(wp, "a") == 0, "CRLF stripped");
+    ASSERT(onnx_wordpiece_token_id(wp, "b") == 2, "blank line keeps its id");
+    ASSERT(onnx_wordpiece_special_id(wp, GV_ONNX_TOKEN_PAD) == 0, "pad fallback");
+    ASSERT(onnx_wordpiece_special_id(wp, GV_ONNX_TOKEN_UNK) == 100, "unk fallback");
+    ASSERT(onnx_wordpiece_special_id(wp, GV_ONNX_TOKEN_CLS) == 101, "cls fallback");
+    ASSERT(onnx_wordpiece_special_id(wp, GV_ONNX_TOKEN_SEP) == 102, "sep fallback");
+    onnx_wordpiece_destroy(wp);
+    ASSERT(onnx_wordpiece_load("/nonexistent/gv_vocab.txt") == NULL, "missing vocab");
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -194,6 +269,8 @@ int main(void) {
         {"Testing rerank_null_model...",     test_rerank_null_model},
         {"Testing embed_null_model...",      test_embed_null_model},
         {"Testing get_input_info_null...",   test_get_input_info_null},
+        {"Testing wordpiece_encode...",      test_wordpiece_encode},
+        {"Testing wordpiece_fallbacks...",   test_wordpiece_fallback_specials},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

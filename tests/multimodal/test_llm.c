@@ -4,6 +4,8 @@
 #include <assert.h>
 
 #include "multimodal/llm.h"
+#include "features/json.h"
+#include "core/memory.h"
 
 #define MAX_ENV_VALUE_LEN 1024
 static char env_buffer[MAX_ENV_VALUE_LEN];
@@ -343,7 +345,57 @@ void test_llm_api_call_gemini(void) {
     llm_destroy(llm);
 }
 
+static void test_request_bodies(void) {
+    GV_LLMMessage msgs[3] = {
+        { (char *)"system", (char *)"be \"terse\"" },
+        { (char *)"user", (char *)"hi\nthere" },
+        { (char *)"assistant", (char *)"ok" },
+    };
+    GV_LLMConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.model = (char *)"m\"x";
+
+    cfg.provider = GV_LLM_PROVIDER_ANTHROPIC;
+    char *body = llm_build_request_json(&cfg, msgs, 3, "json_object");
+    assert(body != NULL);
+    GV_JsonError err;
+    GV_JsonValue *root = gv_json_parse(body, &err);
+    assert(root != NULL);
+    assert(strcmp(gv_json_get_string_path(root, "model"), "m\"x") == 0);
+    const char *sys = gv_json_get_string_path(root, "system");
+    assert(sys != NULL && strstr(sys, "be \"terse\"") != NULL && strstr(sys, "valid JSON") != NULL);
+    assert(gv_json_array_length(gv_json_object_get(root, "messages")) == 2);
+    assert(strcmp(gv_json_get_string_path(root, "messages.0.role"), "user") == 0);
+    assert(strcmp(gv_json_get_string_path(root, "messages.0.content"), "hi\nthere") == 0);
+    gv_json_free(root);
+    gv_free(body);
+
+    cfg.provider = GV_LLM_PROVIDER_GOOGLE;
+    body = llm_build_request_json(&cfg, msgs, 3, NULL);
+    assert(body != NULL);
+    root = gv_json_parse(body, &err);
+    assert(root != NULL);
+    assert(strcmp(gv_json_get_string_path(root, "systemInstruction.parts.0.text"), "be \"terse\"") == 0);
+    assert(gv_json_array_length(gv_json_object_get(root, "contents")) == 2);
+    assert(strcmp(gv_json_get_string_path(root, "contents.1.role"), "model") == 0);
+    gv_json_free(root);
+    gv_free(body);
+
+    cfg.provider = GV_LLM_PROVIDER_OPENAI;
+    body = llm_build_request_json(&cfg, msgs, 3, "json_object");
+    assert(body != NULL);
+    root = gv_json_parse(body, &err);
+    assert(root != NULL);
+    assert(gv_json_array_length(gv_json_object_get(root, "messages")) == 3);
+    assert(strcmp(gv_json_get_string_path(root, "messages.0.role"), "system") == 0);
+    assert(strcmp(gv_json_get_string_path(root, "response_format.type"), "json_object") == 0);
+    gv_json_free(root);
+    gv_free(body);
+    printf("PASS: request bodies\n");
+}
+
 int main(void) {
+    test_request_bodies();
     test_llm_create_valid();
     test_llm_create_invalid_api_key();
     test_llm_create_invalid_url();

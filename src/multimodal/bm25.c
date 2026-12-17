@@ -7,6 +7,7 @@
 #include "core/id_map.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -90,15 +91,39 @@ GV_BM25Index *bm25_create(const GV_BM25Config *config) {
     return index;
 }
 
+/** @brief Free @p pl and everything it owns. */
+static void posting_list_free(GV_PostingList *pl) {
+    gv_free(pl->term);
+    gv_free(pl->postings);
+    gv_free(pl);
+}
+
+/** @brief Remove @p pl's term from the term map (backward-shift deletion) and free the list. */
+static void posting_list_drop(GV_BM25Index *index, GV_PostingList *pl) {
+    GV_TermMap *m = &index->terms;
+    size_t mask = m->cap - 1;
+    size_t i = hash_str(pl->term) & mask;
+    while (m->slots[i].key && m->slots[i].val != pl) i = (i + 1) & mask;
+    if (!m->slots[i].key) return;
+    for (size_t j = (i + 1) & mask; m->slots[j].key; j = (j + 1) & mask) {
+        size_t home = m->slots[j].hash & mask;
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            m->slots[i] = m->slots[j];
+            i = j;
+        }
+    }
+    m->slots[i].key = NULL;
+    m->slots[i].val = NULL;
+    m->count--;
+    index->total_terms--;
+    posting_list_free(pl);
+}
+
 void bm25_destroy(GV_BM25Index *index) {
     if (!index) return;
 
     for (size_t i = 0; i < index->terms.cap; i++) {
-        if (!index->terms.slots[i].key) continue;
-        GV_PostingList *pl = index->terms.slots[i].val;
-        gv_free(pl->term);
-        gv_free(pl->postings);
-        gv_free(pl);
+        if (index->terms.slots[i].key) posting_list_free(index->terms.slots[i].val);
     }
     gv_term_map_free(&index->terms);
 
@@ -230,6 +255,7 @@ static int drop_document(GV_BM25Index *index, size_t doc_id) {
                     (pl->count - pos - 1) * sizeof(GV_Posting));
             pl->count--;
         }
+        if (pl->count == 0) posting_list_drop(index, pl);
     }
     gv_free(di->terms);
     index->total_doc_length -= di->doc_length;
@@ -253,6 +279,20 @@ static GV_DocInfo *begin_document(GV_BM25Index *index, size_t doc_id, size_t doc
     return di;
 }
 
+/** @brief Index @p doc_id as the @p count terms (re-indexing replaces it); on OOM the document ends up absent. */
+static int index_terms(GV_BM25Index *index, size_t doc_id, const char *const *terms, size_t count) {
+    GV_DocInfo *di = begin_document(index, doc_id, count);
+    if (!di) return -1;
+    for (size_t i = 0; i < count; i++) {
+        GV_PostingList *pl = get_or_create_posting_list(index, terms[i]);
+        if (pl && add_posting(di, pl, 1) == 0) continue;
+        if (pl && pl->count == 0) posting_list_drop(index, pl);
+        drop_document(index, doc_id);
+        return -1;
+    }
+    return 0;
+}
+
 int bm25_add_document(GV_BM25Index *index, size_t doc_id, const char *text) {
     if (!index || !text) return -1;
     if (doc_id == SIZE_MAX) return -1;
@@ -261,46 +301,34 @@ int bm25_add_document(GV_BM25Index *index, size_t doc_id, const char *text) {
     if (tokenizer_tokenize(index->tokenizer, text, 0, &tokens) != 0) {
         return -1;
     }
-
-    pthread_rwlock_wrlock(&index->rwlock);
-
-    GV_DocInfo *di = begin_document(index, doc_id, tokens.count);
-    if (!di) {
-        pthread_rwlock_unlock(&index->rwlock);
+    const char **terms = gv_alloc((tokens.count ? tokens.count : 1) * sizeof(*terms));
+    if (!terms) {
         token_list_free(&tokens);
         return -1;
     }
+    for (size_t i = 0; i < tokens.count; i++) terms[i] = tokens.tokens[i].text;
 
-    for (size_t i = 0; i < tokens.count; i++) {
-        GV_PostingList *pl = get_or_create_posting_list(index, tokens.tokens[i].text);
-        if (pl) add_posting(di, pl, 1);
-    }
-
+    pthread_rwlock_wrlock(&index->rwlock);
+    int rc = index_terms(index, doc_id, terms, tokens.count);
     pthread_rwlock_unlock(&index->rwlock);
+
+    gv_free(terms);
     token_list_free(&tokens);
-    return 0;
+    return rc;
 }
 
 int bm25_add_document_terms(GV_BM25Index *index, size_t doc_id,
                                 const char **terms, size_t term_count) {
     if (!index || !terms || term_count == 0) return -1;
     if (doc_id == SIZE_MAX) return -1;
+    for (size_t i = 0; i < term_count; i++) {
+        if (!terms[i]) return -1;
+    }
 
     pthread_rwlock_wrlock(&index->rwlock);
-
-    GV_DocInfo *di = begin_document(index, doc_id, term_count);
-    if (!di) {
-        pthread_rwlock_unlock(&index->rwlock);
-        return -1;
-    }
-
-    for (size_t i = 0; i < term_count; i++) {
-        GV_PostingList *pl = get_or_create_posting_list(index, terms[i]);
-        if (pl) add_posting(di, pl, 1);
-    }
-
+    int rc = index_terms(index, doc_id, terms, term_count);
     pthread_rwlock_unlock(&index->rwlock);
-    return 0;
+    return rc;
 }
 
 int bm25_remove_document(GV_BM25Index *index, size_t doc_id) {
@@ -542,59 +570,137 @@ int bm25_has_document(const GV_BM25Index *index, size_t doc_id) {
     return exists;
 }
 
-int bm25_save(const GV_BM25Index *index, const char *filepath) {
-    if (!index || !filepath) return -1;
+#define BM25_VERSION_NATIVE 1
+#define BM25_VERSION 2
 
-    FILE *fp = fopen(filepath, "wb");
-    if (!fp) return -1;
-
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&index->rwlock);
-
-#define BM25_FWRITE(ptr, sz, n) \
-    do { if (fwrite((ptr), (sz), (n), fp) != (n)) { \
-        pthread_rwlock_unlock((pthread_rwlock_t *)&index->rwlock); \
-        fclose(fp); remove(filepath); return -1; } } while (0)
-
-    const char magic[] = "GV_BM25";
-    BM25_FWRITE(magic, 1, 7);
-
-    uint32_t version = 1;
-    BM25_FWRITE(&version, sizeof(version), 1);
-
-    BM25_FWRITE(&index->config.k1, sizeof(index->config.k1), 1);
-    BM25_FWRITE(&index->config.b, sizeof(index->config.b), 1);
-
-    BM25_FWRITE(&index->total_documents, sizeof(index->total_documents), 1);
-    BM25_FWRITE(&index->total_terms, sizeof(index->total_terms), 1);
-    BM25_FWRITE(&index->total_doc_length, sizeof(index->total_doc_length), 1);
-
-    for (size_t i = 0; i < index->total_documents; i++) {
-        BM25_FWRITE(&index->docs[i].doc_id, sizeof(index->docs[i].doc_id), 1);
-        BM25_FWRITE(&index->docs[i].doc_length, sizeof(index->docs[i].doc_length), 1);
+/** @brief Serialize @p index as format v2 (fixed-width little-endian); caller holds the read lock. */
+static int bm25_write(const GV_BM25Index *index, FILE *fp) {
+    if (fwrite("GV_BM25", 1, 7, fp) != 7 || write_u32(fp, BM25_VERSION) != 0 ||
+        write_f64(fp, index->config.k1) != 0 || write_f64(fp, index->config.b) != 0 ||
+        write_u64(fp, (uint64_t)index->total_documents) != 0 ||
+        write_u64(fp, (uint64_t)index->total_terms) != 0 ||
+        write_u64(fp, (uint64_t)index->total_doc_length) != 0) {
+        return -1;
     }
-
-    size_t sentinel = (size_t)-1;
-    BM25_FWRITE(&sentinel, sizeof(sentinel), 1);
-
+    for (size_t i = 0; i < index->total_documents; i++) {
+        if (write_u64(fp, (uint64_t)index->docs[i].doc_id) != 0 ||
+            write_u64(fp, (uint64_t)index->docs[i].doc_length) != 0) {
+            return -1;
+        }
+    }
     for (size_t i = 0; i < index->terms.cap; i++) {
         if (!index->terms.slots[i].key) continue;
         const GV_PostingList *pl = index->terms.slots[i].val;
-        size_t term_len = strlen(pl->term);
-        BM25_FWRITE(&term_len, sizeof(term_len), 1);
-        BM25_FWRITE(pl->term, 1, term_len);
-        BM25_FWRITE(&pl->count, sizeof(pl->count), 1);
-        if (pl->count > 0) BM25_FWRITE(pl->postings, sizeof(GV_Posting), pl->count);
+        if (pl->count == 0) continue;
+        uint64_t term_len = strlen(pl->term);
+        if (write_u64(fp, term_len) != 0 || fwrite(pl->term, 1, (size_t)term_len, fp) != term_len ||
+            write_u64(fp, (uint64_t)pl->count) != 0) {
+            return -1;
+        }
+        for (size_t p = 0; p < pl->count; p++) {
+            if (write_u64(fp, (uint64_t)pl->postings[p].doc_id) != 0 ||
+                write_u64(fp, (uint64_t)pl->postings[p].term_freq) != 0) {
+                return -1;
+            }
+        }
+    }
+    return write_u64(fp, 0);
+}
+
+int bm25_save(const GV_BM25Index *index, const char *filepath) {
+    if (!index || !filepath) return -1;
+
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, filepath);
+    if (!fp) return -1;
+
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&index->rwlock);
+    int ok = bm25_write(index, fp) == 0;
+    pthread_rwlock_unlock((pthread_rwlock_t *)&index->rwlock);
+
+    return gv_atomic_commit(&af, ok);
+}
+
+/** @brief Read one size field: native size_t in v1 files, little-endian u64 in v2. */
+static int bm25_read_size(FILE *fp, uint32_t version, uint64_t *out) {
+    if (version == BM25_VERSION_NATIVE) {
+        size_t v;
+        if (fread(&v, sizeof(v), 1, fp) != 1) return -1;
+        *out = v == SIZE_MAX ? UINT64_MAX : (uint64_t)v;
+        return 0;
+    }
+    return read_u64(fp, out);
+}
+
+/** @brief Read a double: native in v1 files, little-endian in v2. */
+static int bm25_read_double(FILE *fp, uint32_t version, double *out) {
+    if (version == BM25_VERSION_NATIVE) return fread(out, sizeof(*out), 1, fp) == 1 ? 0 : -1;
+    return read_f64(fp, out);
+}
+
+/** @brief Read the document and posting sections into the empty @p index; returns 0, or -1 when short or corrupt. */
+static int bm25_read_body(GV_BM25Index *index, FILE *fp, uint32_t version) {
+    uint64_t total_docs, total_terms, total_len;
+    if (bm25_read_size(fp, version, &total_docs) != 0 || bm25_read_size(fp, version, &total_terms) != 0 ||
+        bm25_read_size(fp, version, &total_len) != 0) {
+        return -1;
     }
 
-    size_t zero = 0;
-    BM25_FWRITE(&zero, sizeof(zero), 1);
+    for (uint64_t d = 0;; d++) {
+        if (version == BM25_VERSION && d == total_docs) break;
+        uint64_t doc_id, doc_length;
+        if (bm25_read_size(fp, version, &doc_id) != 0) return -1;
+        if (version == BM25_VERSION_NATIVE && doc_id == UINT64_MAX) break;
+        if (bm25_read_size(fp, version, &doc_length) != 0) return -1;
+        if (doc_id >= SIZE_MAX || doc_length > SIZE_MAX - index->total_doc_length ||
+            find_doc_info(index, (size_t)doc_id)) {
+            return -1;
+        }
+        GV_DocInfo *di = create_doc_info(index, (size_t)doc_id);
+        if (!di) return -1;
+        di->doc_length = (size_t)doc_length;
+        index->total_doc_length += (size_t)doc_length;
+    }
 
-#undef BM25_FWRITE
+    for (;;) {
+        uint64_t term_len, posting_count;
+        if (bm25_read_size(fp, version, &term_len) != 0) return -1;
+        if (term_len == 0) return 0;
+        if (term_len > (1u << 20)) return -1;
 
-    pthread_rwlock_unlock((pthread_rwlock_t *)&index->rwlock);
-    fclose(fp);
-
-    return 0;
+        char *term = gv_alloc((size_t)term_len + 1);
+        if (!term) return -1;
+        if (fread(term, 1, (size_t)term_len, fp) != term_len ||
+            bm25_read_size(fp, version, &posting_count) != 0 ||
+            posting_count > index->total_documents) {
+            gv_free(term);
+            return -1;
+        }
+        term[term_len] = '\0';
+        GV_PostingList *pl = get_or_create_posting_list(index, term);
+        gv_free(term);
+        if (!pl || pl->count != 0) return -1;
+        if (posting_count > pl->capacity) {
+            GV_Posting *np = gv_realloc(pl->postings, (size_t)posting_count * sizeof(GV_Posting));
+            if (!np) return -1;
+            pl->postings = np;
+            pl->capacity = (size_t)posting_count;
+        }
+        for (uint64_t p = 0; p < posting_count; p++) {
+            uint64_t doc_id, tf;
+            if (bm25_read_size(fp, version, &doc_id) != 0 || bm25_read_size(fp, version, &tf) != 0) return -1;
+            if (doc_id >= SIZE_MAX || !find_doc_info(index, (size_t)doc_id)) return -1;
+            pl->postings[pl->count].doc_id = (size_t)doc_id;
+            pl->postings[pl->count].term_freq = (size_t)tf;
+            pl->count++;
+        }
+        qsort(pl->postings, pl->count, sizeof(GV_Posting), compare_postings);
+        for (size_t p = 0; p < pl->count; p++) {
+            if (p > 0 && pl->postings[p].doc_id == pl->postings[p - 1].doc_id) return -1;
+            if (link_doc_term(find_doc_info(index, pl->postings[p].doc_id), pl) != 0) return -1;
+        }
+        if (pl->count == 0) posting_list_drop(index, pl);
+    }
 }
 
 GV_BM25Index *bm25_load(const char *filepath) {
@@ -604,133 +710,23 @@ GV_BM25Index *bm25_load(const char *filepath) {
     if (!fp) return NULL;
 
     char magic[7];
-    if (fread(magic, 1, 7, fp) != 7 || memcmp(magic, "GV_BM25", 7) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-
     uint32_t version;
-    if (fread(&version, sizeof(version), 1, fp) != 1 || version != 1) {
-        fclose(fp);
-        return NULL;
-    }
-
     GV_BM25Config config;
     bm25_config_init(&config);
-    if (fread(&config.k1, sizeof(config.k1), 1, fp) != 1 ||
-        fread(&config.b, sizeof(config.b), 1, fp) != 1) {
+    if (fread(magic, 1, 7, fp) != 7 || memcmp(magic, "GV_BM25", 7) != 0 ||
+        read_u32(fp, &version) != 0 ||
+        (version != BM25_VERSION_NATIVE && version != BM25_VERSION) ||
+        bm25_read_double(fp, version, &config.k1) != 0 ||
+        bm25_read_double(fp, version, &config.b) != 0) {
         fclose(fp);
         return NULL;
     }
 
     GV_BM25Index *index = bm25_create(&config);
-    if (!index) {
-        fclose(fp);
-        return NULL;
-    }
-
-    if (fread(&index->total_documents, sizeof(index->total_documents), 1, fp) != 1 ||
-        fread(&index->total_terms, sizeof(index->total_terms), 1, fp) != 1 ||
-        fread(&index->total_doc_length, sizeof(index->total_doc_length), 1, fp) != 1) {
+    if (index && bm25_read_body(index, fp, version) != 0) {
         bm25_destroy(index);
-        fclose(fp);
-        return NULL;
+        index = NULL;
     }
-
-    index->total_documents = 0;
-    index->total_terms = 0;
-
-    while (1) {
-        size_t doc_id;
-        if (fread(&doc_id, sizeof(doc_id), 1, fp) != 1) break;
-        if (doc_id == (size_t)-1) break;
-
-        size_t doc_length;
-        if (fread(&doc_length, sizeof(doc_length), 1, fp) != 1) {
-            bm25_destroy(index);
-            fclose(fp);
-            return NULL;
-        }
-
-        GV_DocInfo *di = find_doc_info(index, doc_id);
-        if (!di) di = create_doc_info(index, doc_id);
-        if (di) {
-            di->doc_length = doc_length;
-        }
-    }
-
-    while (1) {
-        size_t term_len;
-        if (fread(&term_len, sizeof(term_len), 1, fp) != 1) break;
-        if (term_len == 0) break;
-        if (term_len > (1u << 20)) {
-            bm25_destroy(index);
-            fclose(fp);
-            return NULL;
-        }
-
-        char *term = gv_alloc(term_len + 1);
-        if (!term) break;
-        if (fread(term, 1, term_len, fp) != term_len) {
-            gv_free(term);
-            bm25_destroy(index);
-            fclose(fp);
-            return NULL;
-        }
-        term[term_len] = '\0';
-
-        size_t posting_count;
-        if (fread(&posting_count, sizeof(posting_count), 1, fp) != 1) {
-            gv_free(term);
-            bm25_destroy(index);
-            fclose(fp);
-            return NULL;
-        }
-
-        if (posting_count > SIZE_MAX / sizeof(GV_Posting)) {
-            gv_free(term);
-            bm25_destroy(index);
-            fclose(fp);
-            return NULL;
-        }
-
-        GV_PostingList *pl = get_or_create_posting_list(index, term);
-        if (pl && posting_count > 0) {
-            if (posting_count > pl->capacity) {
-                GV_Posting *new_postings = gv_realloc(pl->postings, posting_count * sizeof(GV_Posting));
-                if (new_postings) {
-                    pl->postings = new_postings;
-                    pl->capacity = posting_count;
-                }
-            }
-            if (!pl || !pl->postings || pl->capacity < posting_count) {
-                gv_free(term);
-                bm25_destroy(index);
-                fclose(fp);
-                return NULL;
-            }
-            if (fread(pl->postings, sizeof(GV_Posting), posting_count, fp) != posting_count) {
-                gv_free(term);
-                bm25_destroy(index);
-                fclose(fp);
-                return NULL;
-            }
-            pl->count = posting_count;
-            qsort(pl->postings, pl->count, sizeof(GV_Posting), compare_postings);
-            for (size_t p = 0; p < pl->count; p++) {
-                GV_DocInfo *di = find_doc_info(index, pl->postings[p].doc_id);
-                if (di && link_doc_term(di, pl) != 0) {
-                    gv_free(term);
-                    bm25_destroy(index);
-                    fclose(fp);
-                    return NULL;
-                }
-            }
-        }
-
-        gv_free(term);
-    }
-
     fclose(fp);
     return index;
 }

@@ -82,7 +82,8 @@ int tokenizer_analyze(const GV_TokenizerConfig *config, const char *text,
     if (!text || !sink) return -1;
     const GV_TokenizerConfig *cfg = config ? config : &DEFAULT_CONFIG;
     if (text_len == 0) text_len = strlen(text);
-    if (cfg->remove_stopwords && !stopword) stopword = default_stopword;
+    if ((cfg->remove_stopwords || cfg->type == GV_TOKENIZER_STANDARD) && !stopword)
+        stopword = default_stopword;
 
     int (*is_token_char)(char) = cfg->type == GV_TOKENIZER_WHITESPACE
                                      ? is_token_char_whitespace

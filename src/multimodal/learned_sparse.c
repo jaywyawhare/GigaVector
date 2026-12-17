@@ -13,6 +13,7 @@
 #include "core/memory.h"
 #include "core/heap.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +91,14 @@ struct GV_LearnedSparseIndex {
  */
 static int ls_posting_append(GV_LSPostingList *pl, size_t doc_id, float weight,
                                 size_t block_size) {
+    if (pl->count > 0 && pl->postings[pl->count - 1].doc_id == doc_id) {
+        float w = pl->postings[pl->count - 1].weight += weight;
+        if (w > pl->max_weight) pl->max_weight = w;
+        if (block_size > 0 && pl->block_maxw && w > pl->block_maxw[(pl->count - 1) / block_size]) {
+            pl->block_maxw[(pl->count - 1) / block_size] = w;
+        }
+        return 0;
+    }
     if (pl->count >= pl->capacity) {
         size_t new_cap = pl->capacity == 0 ? GV_LS_INITIAL_POSTING_CAPACITY
                                            : pl->capacity * 2;
@@ -100,31 +109,27 @@ static int ls_posting_append(GV_LSPostingList *pl, size_t doc_id, float weight,
         pl->capacity = new_cap;
     }
 
+    size_t block_idx = block_size > 0 ? pl->count / block_size : 0;
+    if (block_size > 0 && block_idx >= pl->block_maxw_capacity) {
+        size_t new_cap = pl->block_maxw_capacity == 0 ? 8 : pl->block_maxw_capacity * 2;
+        while (new_cap <= block_idx) new_cap *= 2;
+
+        float *new_bm = (float *)gv_realloc(pl->block_maxw, new_cap * sizeof(float));
+        if (!new_bm) return -1;
+
+        for (size_t i = pl->block_maxw_capacity; i < new_cap; i++) {
+            new_bm[i] = 0.0f;
+        }
+        pl->block_maxw = new_bm;
+        pl->block_maxw_capacity = new_cap;
+    }
+
     pl->postings[pl->count].doc_id = doc_id;
     pl->postings[pl->count].weight = weight;
     pl->count++;
     if (weight > pl->max_weight) pl->max_weight = weight;
 
     if (block_size > 0) {
-        size_t block_idx = (pl->count - 1) / block_size;
-
-        if (block_idx >= pl->block_maxw_capacity) {
-            size_t new_cap = pl->block_maxw_capacity == 0
-                                 ? 8
-                                 : pl->block_maxw_capacity * 2;
-            while (new_cap <= block_idx) new_cap *= 2;
-
-            float *new_bm = (float *)gv_realloc(
-                pl->block_maxw, new_cap * sizeof(float));
-            if (!new_bm) return -1;
-
-            for (size_t i = pl->block_maxw_capacity; i < new_cap; i++) {
-                new_bm[i] = 0.0f;
-            }
-            pl->block_maxw = new_bm;
-            pl->block_maxw_capacity = new_cap;
-        }
-
         if (block_idx >= pl->block_maxw_count) {
             pl->block_maxw_count = block_idx + 1;
         }
@@ -336,7 +341,12 @@ static int ls_search_wand(const GV_LearnedSparseIndex *idx,
     return n;
 }
 
-/** @brief Exhaustive term-at-a-time dot product into a dense per-doc score array, then top-k. */
+typedef struct {
+    size_t doc_id;
+    float  score;
+} GV_LSAccum;
+
+/** @brief Exhaustive term-at-a-time dot product into an open-addressing table sized by the touched postings, then top-k. */
 static int ls_search_accumulate(const GV_LearnedSparseIndex *idx,
                                     const GV_LSSparseEntry *query,
                                     size_t query_count,
@@ -347,17 +357,19 @@ static int ls_search_accumulate(const GV_LearnedSparseIndex *idx,
         if (query[q].token_id < idx->config.vocab_size)
             total_postings += idx->posting_lists[query[q].token_id].count;
     }
-    size_t touched_cap = total_postings < idx->doc_count ? total_postings : idx->doc_count;
+    if (total_postings == 0) return 0;
 
-    float *scores = (float *)gv_calloc(idx->doc_count ? idx->doc_count : 1, sizeof(float));
-    unsigned char *seen = (unsigned char *)gv_calloc(idx->doc_count ? idx->doc_count : 1, 1);
-    size_t *touched = (size_t *)gv_alloc((touched_cap ? touched_cap : 1) * sizeof(size_t));
+    size_t cap = 16;
+    while (cap < total_postings * 2) cap <<= 1;
+    const size_t mask = cap - 1;
+    GV_LSAccum *tab = (GV_LSAccum *)gv_alloc(cap * sizeof(GV_LSAccum));
     GV_LSHeapItem *heap = (GV_LSHeapItem *)gv_alloc(k * sizeof(GV_LSHeapItem));
-    if (!scores || !seen || !touched || !heap) {
-        gv_free(scores); gv_free(seen); gv_free(touched); gv_free(heap);
+    if (!tab || !heap) {
+        gv_free(tab);
+        gv_free(heap);
         return -1;
     }
-    size_t touched_count = 0;
+    for (size_t i = 0; i < cap; i++) tab[i].doc_id = SIZE_MAX;
 
     for (size_t q = 0; q < query_count; q++) {
         uint32_t tid = query[q].token_id;
@@ -369,19 +381,20 @@ static int ls_search_accumulate(const GV_LearnedSparseIndex *idx,
         for (size_t p = 0; p < pl->count; p++) {
             size_t doc_id = pl->postings[p].doc_id;
             if (doc_id >= idx->doc_count || idx->docs[doc_id].deleted) continue;
-            if (!seen[doc_id]) {
-                seen[doc_id] = 1;
-                touched[touched_count++] = doc_id;
+            size_t h = (size_t)gv_mix64(doc_id) & mask;
+            while (tab[h].doc_id != SIZE_MAX && tab[h].doc_id != doc_id) h = (h + 1) & mask;
+            if (tab[h].doc_id == SIZE_MAX) {
+                tab[h].doc_id = doc_id;
+                tab[h].score = 0.0f;
             }
-            scores[doc_id] += qw * pl->postings[p].weight;
+            tab[h].score += qw * pl->postings[p].weight;
         }
     }
 
     size_t heap_size = 0;
-    for (size_t i = 0; i < touched_count; i++) {
-        size_t doc_id = touched[i];
-        if (scores[doc_id] >= min_score) {
-            ls_heap_push(heap, &heap_size, k, (GV_LSHeapItem){scores[doc_id], doc_id});
+    for (size_t i = 0; i < cap; i++) {
+        if (tab[i].doc_id != SIZE_MAX && tab[i].score >= min_score) {
+            ls_heap_push(heap, &heap_size, k, (GV_LSHeapItem){tab[i].score, tab[i].doc_id});
         }
     }
 
@@ -398,9 +411,7 @@ static int ls_search_accumulate(const GV_LearnedSparseIndex *idx,
     }
 
     gv_free(heap);
-    gv_free(touched);
-    gv_free(seen);
-    gv_free(scores);
+    gv_free(tab);
     return n;
 }
 
@@ -503,16 +514,22 @@ int ls_insert(GV_LearnedSparseIndex *idx, const GV_LSSparseEntry *entries,
         if (tid >= idx->config.vocab_size) continue;
         if (entries[i].weight <= 0.0f) continue;
 
+        size_t before = idx->posting_lists[tid].count;
         if (ls_posting_append(&idx->posting_lists[tid], doc_id,
                                   entries[i].weight, block_size) != 0) {
-            /* Partial insert: posting lists may be inconsistent,
-             * but the doc_count hasn't been bumped yet, so the
-             * partially-inserted postings point to a doc_id that
-             * will never be returned in searches. */
+            for (size_t j = 0; j < i; j++) {
+                uint32_t rt = entries[j].token_id;
+                if (rt >= idx->config.vocab_size) continue;
+                GV_LSPostingList *rl = &idx->posting_lists[rt];
+                while (rl->count > 0 && rl->postings[rl->count - 1].doc_id == doc_id) {
+                    rl->count--;
+                    idx->total_postings--;
+                }
+            }
             pthread_rwlock_unlock(&idx->rwlock);
             return -1;
         }
-        idx->total_postings++;
+        idx->total_postings += idx->posting_lists[tid].count - before;
     }
 
     idx->docs[doc_id].entry_count = count;
@@ -625,56 +642,56 @@ size_t ls_count(const GV_LearnedSparseIndex *idx) {
     return count;
 }
 
-int ls_save(const GV_LearnedSparseIndex *idx, const char *path) {
-    if (!idx || !path) return -1;
+/** @brief Serialize @p idx (caller holds the read lock); returns 0, or -1 on a write error. */
+static int ls_write(const GV_LearnedSparseIndex *idx, FILE *fp) {
+    if (fwrite(GV_LS_MAGIC, 1, GV_LS_MAGIC_LEN, fp) != GV_LS_MAGIC_LEN) return -1;
+    if (write_u32(fp, GV_LS_VERSION) != 0) return -1;
 
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return -1;
+    if (write_u64(fp, (uint64_t)idx->config.vocab_size) != 0) return -1;
+    if (write_u64(fp, (uint64_t)idx->config.max_nonzeros) != 0) return -1;
+    if (write_u32(fp, (uint32_t)idx->config.use_wand) != 0) return -1;
+    if (write_u64(fp, (uint64_t)idx->config.wand_block_size) != 0) return -1;
 
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&idx->rwlock);
-
-    if (fwrite(GV_LS_MAGIC, 1, GV_LS_MAGIC_LEN, fp) != GV_LS_MAGIC_LEN) goto fail;
-    if (write_u32(fp, GV_LS_VERSION) != 0) goto fail;
-
-    if (write_u64(fp, (uint64_t)idx->config.vocab_size) != 0) goto fail;
-    if (write_u64(fp, (uint64_t)idx->config.max_nonzeros) != 0) goto fail;
-    if (write_u32(fp, (uint32_t)idx->config.use_wand) != 0) goto fail;
-    if (write_u64(fp, (uint64_t)idx->config.wand_block_size) != 0) goto fail;
-
-    if (write_u64(fp, (uint64_t)idx->doc_count) != 0) goto fail;
+    if (write_u64(fp, (uint64_t)idx->doc_count) != 0) return -1;
 
     for (size_t i = 0; i < idx->doc_count; i++) {
-        if (write_u64(fp, (uint64_t)idx->docs[i].entry_count) != 0) goto fail;
-        if (write_u32(fp, (uint32_t)idx->docs[i].deleted) != 0) goto fail;
+        if (write_u64(fp, (uint64_t)idx->docs[i].entry_count) != 0) return -1;
+        if (write_u32(fp, (uint32_t)idx->docs[i].deleted) != 0) return -1;
     }
 
     uint64_t non_empty_count = 0;
     for (size_t i = 0; i < idx->config.vocab_size; i++) {
         if (idx->posting_lists[i].count > 0) non_empty_count++;
     }
-    if (write_u64(fp, non_empty_count) != 0) goto fail;
+    if (write_u64(fp, non_empty_count) != 0) return -1;
 
     for (size_t i = 0; i < idx->config.vocab_size; i++) {
         const GV_LSPostingList *pl = &idx->posting_lists[i];
         if (pl->count == 0) continue;
 
-        if (write_u32(fp, (uint32_t)i) != 0) goto fail;
-        if (write_u64(fp, (uint64_t)pl->count) != 0) goto fail;
+        if (write_u32(fp, (uint32_t)i) != 0) return -1;
+        if (write_u64(fp, (uint64_t)pl->count) != 0) return -1;
 
         for (size_t j = 0; j < pl->count; j++) {
-            if (write_u64(fp, (uint64_t)pl->postings[j].doc_id) != 0) goto fail;
-            if (write_f32(fp, pl->postings[j].weight) != 0) goto fail;
+            if (write_u64(fp, (uint64_t)pl->postings[j].doc_id) != 0) return -1;
+            if (write_f32(fp, pl->postings[j].weight) != 0) return -1;
         }
     }
-
-    pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
-    fclose(fp);
     return 0;
+}
 
-fail:
+int ls_save(const GV_LearnedSparseIndex *idx, const char *path) {
+    if (!idx || !path) return -1;
+
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, path);
+    if (!fp) return -1;
+
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&idx->rwlock);
+    int ok = ls_write(idx, fp) == 0;
     pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
-    fclose(fp);
-    return -1;
+
+    return gv_atomic_commit(&af, ok);
 }
 
 GV_LearnedSparseIndex *ls_load(const char *path) {
@@ -785,21 +802,22 @@ GV_LearnedSparseIndex *ls_load(const char *path) {
                 fclose(fp);
                 return NULL;
             }
-            /* A posting doc_id beyond doc_count would index idx->docs[] out of
-             * bounds in every search path (ls_search_accumulate/_wand). Reject. */
-            if ((size_t)did >= idx->doc_count) {
+            const GV_LSPostingList *cur = &idx->posting_lists[tid];
+            if ((size_t)did >= idx->doc_count ||
+                (cur->count > 0 && cur->postings[cur->count - 1].doc_id > (size_t)did)) {
                 ls_destroy(idx);
                 fclose(fp);
                 return NULL;
             }
 
+            size_t before = cur->count;
             if (ls_posting_append(&idx->posting_lists[tid], (size_t)did, w,
                                       block_size) != 0) {
                 ls_destroy(idx);
                 fclose(fp);
                 return NULL;
             }
-            idx->total_postings++;
+            idx->total_postings += cur->count - before;
         }
     }
 

@@ -100,6 +100,11 @@ GV_AutoEmbedder *auto_embed_create(const GV_AutoEmbedConfig *config) {
                                                   : AE_DEFAULT_MAX_CACHE;
     ec.timeout_seconds = AE_DEFAULT_TIMEOUT_SEC;
     em->service = embedding_service_create(&ec);
+    if (!em->service) {
+        pthread_mutex_destroy(&em->mutex);
+        gv_free(em);
+        return NULL;
+    }
     return em;
 }
 
@@ -190,60 +195,90 @@ int auto_embed_search_text(GV_AutoEmbedder *embedder, const GV_Database *db,
     return 0;
 }
 
-int auto_embed_add_texts(GV_AutoEmbedder *embedder, GV_Database *db,
-                            const char *const *texts, size_t count,
-                            const char *const *metadata_keys,
-                            const char *const *metadata_values) {
-    if (!embedder || !db || !texts || count == 0) return -1;
+int auto_embed_text_batch(GV_AutoEmbedder *embedder, const char *const *texts, size_t count,
+                          size_t *out_dims, float **out_vecs) {
+    if (!embedder || !texts || count == 0 || !out_dims || !out_vecs) return -1;
+    memset(out_vecs, 0, count * sizeof(*out_vecs));
+    memset(out_dims, 0, count * sizeof(*out_dims));
     if (!embedder->service) {
         ae_count(embedder, 0, 1);
-        return 0;
+        return -1;
     }
 
-    int total_added = 0;
+    int total = 0;
     for (size_t offset = 0; offset < count; offset += embedder->batch_size) {
         size_t chunk = count - offset;
         if (chunk > embedder->batch_size) chunk = embedder->batch_size;
 
         const char **inputs = (const char **)gv_calloc(chunk, sizeof(char *));
         char **owned = (char **)gv_calloc(chunk, sizeof(char *));
-        if (!inputs || !owned) {
-            gv_free(inputs);
-            gv_free(owned);
-            return total_added > 0 ? total_added : -1;
-        }
-        for (size_t i = 0; i < chunk; i++) {
-            const char *t = texts[offset + i];
-            inputs[i] = t ? ae_clip(embedder, t, &owned[i]) : NULL;
-        }
-
         size_t *dims = NULL;
         float **vecs = NULL;
-        int got = embedding_generate_batch(embedder->service, inputs, chunk, &dims, &vecs);
-        for (size_t i = 0; i < chunk; i++) gv_free(owned[i]);
+        int got = -1;
+        if (inputs && owned) {
+            int clip_ok = 1;
+            for (size_t i = 0; i < chunk; i++) {
+                const char *t = texts[offset + i];
+                inputs[i] = t ? ae_clip(embedder, t, &owned[i]) : NULL;
+                if (t && !inputs[i]) clip_ok = 0;
+            }
+            if (clip_ok) got = embedding_generate_batch(embedder->service, inputs, chunk, &dims, &vecs);
+            for (size_t i = 0; i < chunk; i++) gv_free(owned[i]);
+        }
         gv_free(owned);
         gv_free(inputs);
-        if (got < 0) return total_added > 0 ? total_added : -1;
-        ae_count(embedder, (uint64_t)got, 0);
-
-        for (size_t i = 0; i < chunk; i++) {
-            if (!vecs[i]) continue;
-            int rc;
-            if (metadata_keys && metadata_values &&
-                metadata_keys[offset + i] && metadata_values[offset + i]) {
-                rc = db_add_vector_with_metadata(db, vecs[i], dims[i],
-                                                    metadata_keys[offset + i],
-                                                    metadata_values[offset + i]);
-            } else {
-                rc = db_add_vector(db, vecs[i], dims[i]);
-            }
-            if (rc == 0) total_added++;
-            gv_free(vecs[i]);
+        if (got < 0 || !vecs || !dims) {
+            gv_free(vecs);
+            gv_free(dims);
+            ae_count(embedder, 0, 1);
+            continue;
         }
+        for (size_t i = 0; i < chunk; i++) {
+            out_vecs[offset + i] = vecs[i];
+            out_dims[offset + i] = vecs[i] ? dims[i] : 0;
+            if (vecs[i]) total++;
+        }
+        ae_count(embedder, (uint64_t)got, 0);
         gv_free(vecs);
         gv_free(dims);
     }
+    return total;
+}
 
+int auto_embed_add_texts(GV_AutoEmbedder *embedder, GV_Database *db,
+                            const char *const *texts, size_t count,
+                            const char *const *metadata_keys,
+                            const char *const *metadata_values) {
+    if (!embedder || !db || !texts || count == 0) return -1;
+
+    size_t *dims = (size_t *)gv_calloc(count, sizeof(size_t));
+    float **vecs = (float **)gv_calloc(count, sizeof(float *));
+    if (!dims || !vecs) {
+        gv_free(dims);
+        gv_free(vecs);
+        return -1;
+    }
+    if (auto_embed_text_batch(embedder, texts, count, dims, vecs) < 0) {
+        gv_free(dims);
+        gv_free(vecs);
+        return -1;
+    }
+
+    int total_added = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!vecs[i]) continue;
+        int rc;
+        if (metadata_keys && metadata_values && metadata_keys[i] && metadata_values[i]) {
+            rc = db_add_vector_with_metadata(db, vecs[i], dims[i], metadata_keys[i],
+                                             metadata_values[i]);
+        } else {
+            rc = db_add_vector(db, vecs[i], dims[i]);
+        }
+        if (rc == 0) total_added++;
+        gv_free(vecs[i]);
+    }
+    gv_free(vecs);
+    gv_free(dims);
     return total_added;
 }
 
