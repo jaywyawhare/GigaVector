@@ -23,6 +23,7 @@ typedef SSIZE_T ssize_t;
 /* getline() shim provided by core/compat.h (included above) on Windows/MinGW. */
 #endif
 
+#include "core/crc32.h"
 #include "core/types.h"
 #include "core/memory.h"
 #include "core/log.h"
@@ -225,7 +226,7 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
             char buf[65536];
             size_t nread = 0;
             while ((nread = fread(buf, 1, sizeof(buf), rf)) > 0) {
-                crc = gv_crc32_update(crc, buf, nread);
+                crc = gv_crc32_update_bulk(crc, buf, nread);
             }
             if (ferror(rf)) {
                 status = -1;

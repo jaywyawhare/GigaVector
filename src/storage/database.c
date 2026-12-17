@@ -71,6 +71,7 @@ static FILE *fmemopen(void *buf, size_t size, const char *mode) {
 #include "index/pq.h"
 #include "index/lsh.h"
 #include "index/rabitq.h"
+#include "core/crc32.h"
 #include "core/utils.h"
 #include "core/sim_time.h"
 #include "search/filter.h"
@@ -1410,14 +1411,20 @@ static int db_read_snapshot_prelude(FILE *in, const char *what, size_t dimension
             return -1;
         }
         uint32_t crc = gv_crc32_init();
-        char crcbuf[65536];
+        const size_t bufsz = (size_t)1 << 20;
+        char *crcbuf = gv_alloc(bufsz);
+        if (!crcbuf) return -1;
         long remaining = end_pos - (long)sizeof(uint32_t);
         while (remaining > 0) {
-            size_t chunk = (remaining > (long)sizeof(crcbuf)) ? sizeof(crcbuf) : (size_t)remaining;
-            if (fread(crcbuf, 1, chunk, in) != chunk) return -1;
-            crc = gv_crc32_update(crc, crcbuf, chunk);
+            size_t chunk = (remaining > (long)bufsz) ? bufsz : (size_t)remaining;
+            if (fread(crcbuf, 1, chunk, in) != chunk) {
+                gv_free(crcbuf);
+                return -1;
+            }
+            crc = gv_crc32_update_bulk(crc, crcbuf, chunk);
             remaining -= (long)chunk;
         }
+        gv_free(crcbuf);
         crc = gv_crc32_finish(crc);
         if (crc != stored_crc) {
             GV_LOG_ERROR("db_open: CRC mismatch in '%s' - computed 0x%08x, stored 0x%08x (corrupt snapshot)",

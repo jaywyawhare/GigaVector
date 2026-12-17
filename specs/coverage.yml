@@ -243,6 +243,7 @@ tiers:
         - admin/raft_log.c
         - admin/shard_rpc.c
         - core/atomic_file.c
+        - core/crc32.c
         - core/datetime.c
         - core/io_batch.c
         - core/memory.c
