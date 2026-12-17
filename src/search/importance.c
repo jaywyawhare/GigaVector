@@ -878,12 +878,12 @@ static int compare_rerank_desc(const void *a, const void *b) {
     return (x->idx > y->idx) - (x->idx < y->idx);
 }
 
-int importance_rerank(const GV_ImportanceConfig *config,
-                          const GV_ImportanceContext *contexts,
-                          GV_ImportanceResult *results,
-                          size_t *indices,
-                          size_t count,
-                          double similarity_weight) {
+static int importance_rerank_impl(const GV_ImportanceConfig *config,
+                                  const GV_ImportanceContext *contexts,
+                                  GV_ImportanceResult *results,
+                                  size_t *indices,
+                                  size_t count,
+                                  double similarity_weight) {
     if (contexts == NULL || results == NULL || indices == NULL || count == 0) {
         return -1;
     }
@@ -909,4 +909,16 @@ int importance_rerank(const GV_ImportanceConfig *config,
 
     gv_tls_free_or_heap(entries, scores_on_heap);
     return 0;
+}
+
+int importance_rerank(const GV_ImportanceConfig *config,
+                          const GV_ImportanceContext *contexts,
+                          GV_ImportanceResult *results,
+                          size_t *indices,
+                          size_t count,
+                          double similarity_weight) {
+    size_t mark = gv_tls_arena_mark();
+    int rc = importance_rerank_impl(config, contexts, results, indices, count, similarity_weight);
+    gv_tls_arena_rewind(mark);
+    return rc;
 }

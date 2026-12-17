@@ -444,13 +444,17 @@ int ivfflat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version)
 
     float *data = (float *)gv_alloc(idx->dimension * sizeof(float));
     if (!data) { ivfflat_destroy(index); return -1; }
+    size_t id_limit = ivf_load_id_limit(in, 8 + idx->dimension * sizeof(float));
+    if (next_id > id_limit) goto fail;
     for (size_t i = 0; i < nlist; i++) {
         uint32_t list_count = 0;
         if (read_u32(in, &list_count) != 0) goto fail;
         for (uint32_t j = 0; j < list_count; j++) {
             uint32_t entry_id = 0, deleted = 0;
             size_t dl, dp;
-            if (read_u32(in, &entry_id) != 0 || read_u32(in, &deleted) != 0 || deleted > 1) goto fail;
+            if (read_u32(in, &entry_id) != 0 || read_u32(in, &deleted) != 0 || deleted > 1 ||
+                entry_id >= id_limit)
+                goto fail;
             if (ivf_loc_get(&idx->loc, entry_id, &dl, &dp) == 0) goto fail;
             if (fread(data, sizeof(float), idx->dimension, in) != idx->dimension) goto fail;
             GV_Vector tmp = {.dimension = idx->dimension, .data = data, .metadata = NULL};

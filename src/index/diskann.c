@@ -2870,6 +2870,7 @@ GV_DiskANNIndex *diskann_load(const char *filepath, const GV_DiskANNConfig *conf
          * or force an out-of-core-saved index back into RAM (force_in_memory wins). */
         if (config->graph_on_disk) load_config.graph_on_disk = 1;
         if (config->force_in_memory) load_config.graph_on_disk = 0;
+        if (config->disable_slot_reuse) load_config.disable_slot_reuse = 1;
     }
 
     uint32_t pq_trained = 0;
@@ -2929,7 +2930,7 @@ GV_DiskANNIndex *diskann_load(const char *filepath, const GV_DiskANNConfig *conf
     }
 
     for (size_t i = 0; i < (size_t)count; i++) {
-        if (read_u32(f, &temp_nodes[i].deleted) != 0) goto fail_temp;
+        if (read_u32(f, &temp_nodes[i].deleted) != 0 || temp_nodes[i].deleted > 1) goto fail_temp;
         if (read_u64(f, &temp_nodes[i].neighbor_count) != 0) goto fail_temp;
 
         if (temp_nodes[i].neighbor_count > 0) {

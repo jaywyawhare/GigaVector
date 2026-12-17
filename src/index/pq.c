@@ -557,7 +557,8 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
 
     idx->trained = (int)trained;
 
-    if (read_u32(in, &entry_count) != 0) {
+    if (read_u32(in, &entry_count) != 0 ||
+        !ivf_load_sizes_plausible(in, 0, (size_t)entry_count * (8 + idx->m), 1)) {
         pq_destroy(index);
         return -1;
     }

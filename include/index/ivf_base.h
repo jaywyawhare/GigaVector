@@ -111,6 +111,9 @@ typedef struct {
     size_t cap;
 } GV_IVFLocMap;
 
+/** @brief Largest entry id a loader accepts: 4x the entries the rest of @p in can hold. */
+size_t ivf_load_id_limit(FILE *in, size_t min_entry);
+
 /** @brief Grow @p m so ids up to @p id can be stored; returns 0 or -1 on OOM. */
 int ivf_loc_reserve(GV_IVFLocMap *m, size_t id);
 

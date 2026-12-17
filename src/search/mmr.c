@@ -62,11 +62,11 @@ static void normalize_scores(float *scores, size_t count) {
     }
 }
 
-int mmr_rerank(const float *query, size_t dimension,
-                  const float *candidates, const size_t *candidate_indices,
-                  const float *candidate_distances, size_t candidate_count,
-                  size_t k, const GV_MMRConfig *config,
-                  GV_MMRResult *results) {
+static int mmr_rerank_impl(const float *query, size_t dimension,
+                           const float *candidates, const size_t *candidate_indices,
+                           const float *candidate_distances, size_t candidate_count,
+                           size_t k, const GV_MMRConfig *config,
+                           GV_MMRResult *results) {
     /* Argument validation */
     if (!query || !candidates || !candidate_indices || !candidate_distances || !results) {
         return -1;
@@ -165,9 +165,21 @@ int mmr_rerank(const float *query, size_t dimension,
     return (int)selected_count;
 }
 
-int mmr_search(const void *db_ptr, const float *query, size_t dimension,
-                  size_t k, size_t oversample, const GV_MMRConfig *config,
+int mmr_rerank(const float *query, size_t dimension,
+                  const float *candidates, const size_t *candidate_indices,
+                  const float *candidate_distances, size_t candidate_count,
+                  size_t k, const GV_MMRConfig *config,
                   GV_MMRResult *results) {
+    size_t mark = gv_tls_arena_mark();
+    int rc = mmr_rerank_impl(query, dimension, candidates, candidate_indices,
+                             candidate_distances, candidate_count, k, config, results);
+    gv_tls_arena_rewind(mark);
+    return rc;
+}
+
+static int mmr_search_impl(const void *db_ptr, const float *query, size_t dimension,
+                           size_t k, size_t oversample, const GV_MMRConfig *config,
+                           GV_MMRResult *results) {
     /* Argument validation */
     const GV_Database *db = (const GV_Database *)db_ptr;
     if (!db || !query || !results) return -1;
@@ -244,7 +256,7 @@ int mmr_search(const void *db_ptr, const float *query, size_t dimension,
     }
 
     /* Apply MMR reranking */
-    int result_count = mmr_rerank(query, dimension,
+    int result_count = mmr_rerank_impl(query, dimension,
                                      cand_vectors, cand_indices,
                                      cand_distances, valid,
                                      k, &cfg, results);
@@ -255,4 +267,13 @@ int mmr_search(const void *db_ptr, const float *query, size_t dimension,
     gv_tls_free_or_heap(cand_ok, ok_on_heap);
 
     return result_count;
+}
+
+int mmr_search(const void *db_ptr, const float *query, size_t dimension,
+                  size_t k, size_t oversample, const GV_MMRConfig *config,
+                  GV_MMRResult *results) {
+    size_t mark = gv_tls_arena_mark();
+    int rc = mmr_search_impl(db_ptr, query, dimension, k, oversample, config, results);
+    gv_tls_arena_rewind(mark);
+    return rc;
 }

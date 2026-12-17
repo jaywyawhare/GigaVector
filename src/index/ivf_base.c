@@ -55,6 +55,16 @@ int ivf_load_sizes_plausible(FILE *in, size_t nlist, size_t centroid_bytes, int 
     return 1;
 }
 
+size_t ivf_load_id_limit(FILE *in, size_t min_entry) {
+    size_t limit = (size_t)1 << 26;
+    long here = in ? ftell(in) : -1;
+    if (here < 0 || min_entry == 0 || fseek(in, 0, SEEK_END) != 0) return limit;
+    long end = ftell(in);
+    if (fseek(in, here, SEEK_SET) != 0 || end < here) return 0;
+    uint64_t entries = (uint64_t)(end - here) / min_entry;
+    return entries > (UINT64_C(1) << 32) ? (size_t)UINT32_MAX : (size_t)(entries * 4 + 1024);
+}
+
 int ivf_metric_valid(uint32_t metric) {
     return metric <= (uint32_t)GV_DISTANCE_JACCARD;
 }
@@ -566,6 +576,12 @@ typedef struct {
 GV_HEAP_DEFINE(ivf_set_heap, IvfSetItem)
 
 /** @brief Pop @p heap into @p out in ascending distance order. */
+/** @brief qsort order: ascending distance. */
+static int ivf_set_item_cmp(const void *a, const void *b) {
+    float x = ((const IvfSetItem *)a)->dist, y = ((const IvfSetItem *)b)->dist;
+    return (x > y) - (x < y);
+}
+
 static void ivf_set_heap_drain(IvfSetItem *heap, size_t n, IvfSetItem *out) {
     for (size_t i = n; i > 0; --i) {
         out[i - 1] = heap[0];
@@ -614,13 +630,9 @@ int ivf_set_search(const GV_IVFEntrySet *s, const float *q, size_t k, size_t npr
         }
         window = rr;
     }
+    if (rerank > 0) qsort(cand, window, sizeof(IvfSetItem), ivf_set_item_cmp);
     size_t out = window < k ? window : k;
     for (size_t i = 0; i < out; ++i) {
-        size_t minj = i;
-        for (size_t j = i + 1; j < window; ++j) {
-            if (cand[j].dist < cand[minj].dist) minj = j;
-        }
-        IvfSetItem t = cand[i]; cand[i] = cand[minj]; cand[minj] = t;
         ivf_fill_result(&results[i], cand[i].entry->vector, cand[i].entry->id, cand[i].dist);
     }
     gv_free(cand);
@@ -683,6 +695,7 @@ int ivf_set_load_lists(GV_IVFEntrySet *s, FILE *in, GV_IVFPayloadRead rp, void *
     size_t min_entry;
     if (ivf_mul_size(s->dim, sizeof(float), &min_entry) != 0) return -1;
     min_entry += 8;
+    size_t id_limit = ivf_load_id_limit(in, min_entry);
     for (size_t i = 0; i < s->nlist; ++i) {
         uint32_t list_count = 0;
         if (read_u32(in, &list_count) != 0) return -1;
@@ -690,7 +703,9 @@ int ivf_set_load_lists(GV_IVFEntrySet *s, FILE *in, GV_IVFPayloadRead rp, void *
         if (ivf_mul_size(list_count, min_entry, &need) != 0 || !ivf_load_sizes_plausible(in, 0, need, 1)) return -1;
         for (uint32_t j = 0; j < list_count; ++j) {
             uint32_t id = 0, deleted = 0;
-            if (read_u32(in, &id) != 0 || read_u32(in, &deleted) != 0 || deleted > 1) return -1;
+            if (read_u32(in, &id) != 0 || read_u32(in, &deleted) != 0 || deleted > 1 ||
+                id >= id_limit)
+                return -1;
             size_t li, slot;
             if (ivf_loc_get(&s->loc, id, &li, &slot) == 0) return -1;
             GV_Vector *vec = vector_create(s->dim);
