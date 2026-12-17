@@ -60,45 +60,6 @@ static int write_uint32(FILE *out, uint32_t value) {
 }
 
 
-/* WAL checkpoint-generation sidecar: a tiny crash-atomic file next to the WAL
- * recording the generation the WAL was last truncated for. Recovery compares it
- * to the snapshot's generation; if the WAL's generation is older than the
- * snapshot's (a crash between snapshot publish and WAL truncate), its records
- * are already in the snapshot and must NOT be replayed on top of it. Missing or
- * corrupt sidecar => generation 0 (recovery then behaves exactly as before). */
-#define WAL_CKPT_GEN_MAGIC 0x434B5047u /* "CKPG" */
-
-int wal_write_ckpt_gen(const char *wal_path, uint64_t gen) {
-    char path[1100], tmp[1130];
-    if (snprintf(path, sizeof(path), "%s.ckptgen", wal_path) >= (int)sizeof(path)) return -1;
-    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) return -1;
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return -1;
-    int ok = (write_u32(f, WAL_CKPT_GEN_MAGIC) == 0 && write_u64(f, gen) == 0);
-    if (ok) {
-        fflush(f);
-#ifndef _WIN32
-        if (fsync(fileno(f)) != 0) ok = 0;
-#endif
-    }
-    if (fclose(f) != 0) ok = 0;
-    if (!ok) { remove(tmp); return -1; }
-    return gv_rename_replace(tmp, path);
-}
-
-uint64_t wal_read_ckpt_gen(const char *wal_path) {
-    char path[1100];
-    if (!wal_path) return 0;
-    if (snprintf(path, sizeof(path), "%s.ckptgen", wal_path) >= (int)sizeof(path)) return 0;
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    uint32_t magic = 0;
-    uint64_t gen = 0;
-    int ok = (read_u32(f, &magic) == 0 && magic == WAL_CKPT_GEN_MAGIC && read_u64(f, &gen) == 0);
-    fclose(f);
-    return ok ? gen : 0;
-}
-
 /** @brief 1 when @p a and @p b name the same file (canonical paths when resolvable). */
 static int db_same_file(const char *a, const char *b) {
     if (strcmp(a, b) == 0) return 1;
@@ -135,6 +96,28 @@ static FILE *db_open_temp(const char *out_path, char *tmp, size_t tmp_size) {
 
 static int db_save_locked_impl(const GV_Database *db, const char *filepath);
 
+/**
+ * @brief Write the v8 pending-delete list: live rows a committed transaction deleted but GC has not tombstoned.
+ *
+ * Index payloads persist only real tombstones, so without this list such rows would come back after reopen.
+ */
+static int db_write_pending_deletes(const GV_Database *db, FILE *out) {
+    GV_SoAStorage *rows = db_row_store(db);
+    uint64_t n = 0;
+    size_t total = rows != NULL ? rows->count : 0;
+    for (size_t i = 0; i < total; i++) {
+        if (soa_storage_is_deleted(rows, i) == 0 && soa_storage_delete_version(rows, i) != 0) n++;
+    }
+    if (write_u64(out, n) != 0) return -1;
+    for (size_t i = 0; i < total && n > 0; i++) {
+        if (soa_storage_is_deleted(rows, i) == 0 && soa_storage_delete_version(rows, i) != 0 &&
+            write_u64(out, (uint64_t)i) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int db_save_locked(const GV_Database *db, const char *filepath) {
     if (db == NULL) {
         return -1;
@@ -164,10 +147,11 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
         return -1;
     }
 
-    /* v5 adds the per-vector deleted flag to the sparse-index payload; v7 adds
-     * the checkpoint generation (see wal_write_ckpt_gen). The snapshot being
+    /* v8 appends the pending-delete list after the index payload.
+     * v5 adds the per-vector deleted flag to the sparse-index payload; v7 adds
+     * the checkpoint generation (stamped into the WAL header on truncate). The snapshot being
      * published represents generation checkpoint_gen+1. */
-    const uint32_t version = 7;
+    const uint32_t version = 8;
     uint64_t new_gen = checkpoint ? __atomic_load_n(&db->checkpoint_gen, __ATOMIC_ACQUIRE) + 1 : 0;
     int status = db_write_header(out, (uint32_t)db->dimension, db->count, version, new_gen);
     if (status == 0) {
@@ -219,6 +203,9 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
         }
     }
 
+    if (status == 0) {
+        status = db_write_pending_deletes(db, out);
+    }
     if (status != 0) {
         GV_LOG_ERROR("db_save: serialization of index (type %d) to '%s' failed",
                      (int)db->index_type, temp_path);
@@ -306,23 +293,25 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
 
     if (checkpoint && db->wal != NULL) {
         pthread_mutex_lock((pthread_mutex_t *)&db->wal_mutex);
-        int truncate_status = wal_truncate(db->wal);
-        if (truncate_status == 0) {
+        if (wal_truncate_gen(db->wal, new_gen) == 0) {
             ((GV_Database *)db)->total_wal_records = 0;
-            /* Record that the WAL is now truncated for this checkpoint
-             * generation. Written AFTER the snapshot is durable and the WAL is
-             * truncated: a crash before this leaves the sidecar's generation
-             * below the snapshot's, so recovery skips the (already-snapshotted)
-             * WAL instead of double-applying it. */
-            if (db->wal_path != NULL) {
-                (void)wal_write_ckpt_gen(db->wal_path, new_gen);
-            }
             __atomic_store_n(&((GV_Database *)db)->checkpoint_gen, new_gen, __ATOMIC_RELEASE);
+        } else {
+            GV_LOG_ERROR("db_save: WAL truncate for checkpoint gen %llu failed; WAL now rejects writes",
+                         (unsigned long long)new_gen);
+            status = -1;
         }
         pthread_mutex_unlock((pthread_mutex_t *)&db->wal_mutex);
     } else if (checkpoint) {
-        if (db->wal_path != NULL && wal_reset(db->wal_path) == 0) {
-            (void)wal_write_ckpt_gen(db->wal_path, new_gen);
+        if (db->wal_path != NULL && wal_reset(db->wal_path) != 0) {
+            GV_LOG_ERROR("db_save: could not reset WAL '%s' after checkpoint", db->wal_path);
+            status = -1;
+        }
+        if (db->wal_path != NULL) {
+            char sidecar[1100];
+            if (snprintf(sidecar, sizeof(sidecar), "%s.ckptgen", db->wal_path) < (int)sizeof(sidecar)) {
+                (void)remove(sidecar);
+            }
         }
         __atomic_store_n(&((GV_Database *)db)->checkpoint_gen, new_gen, __ATOMIC_RELEASE);
     }
@@ -350,10 +339,6 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
 int db_save(const GV_Database *db, const char *filepath) {
     if (db == NULL) {
         return -1;
-    }
-
-    if (__atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST) != 0) {
-        (void)db_txn_gc((GV_Database *)db, UINT64_MAX);
     }
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
@@ -397,13 +382,14 @@ int db_export_json(const GV_Database *db, const char *filepath) {
 
     int exported = 0;
 
-    if (db->soa_storage != NULL) {
-        size_t total = db->soa_storage->count;
+    GV_SoAStorage *rows = db_row_store(db);
+    if (rows != NULL) {
+        size_t total = rows->count;
         for (size_t i = 0; i < total; i++) {
-            if (soa_storage_is_deleted(db->soa_storage, i) == 1) {
+            if (soa_storage_is_deleted(rows, i) == 1) {
                 continue;
             }
-            const float *data = soa_storage_get_data(db->soa_storage, i);
+            const float *data = soa_storage_get_data(rows, i);
             if (!data) continue;
 
             GV_JsonValue *obj = gv_json_object();
@@ -419,7 +405,7 @@ int db_export_json(const GV_Database *db, const char *filepath) {
                 gv_json_object_set(obj, "vector", vec_arr);
             }
 
-            GV_Metadata *meta = soa_storage_get_metadata(db->soa_storage, i);
+            GV_Metadata *meta = soa_storage_get_metadata(rows, i);
             if (meta) {
                 GV_JsonValue *meta_obj = gv_json_object();
                 if (meta_obj) {

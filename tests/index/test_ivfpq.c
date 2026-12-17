@@ -301,6 +301,112 @@ static int test_ivfpq_delete_persists(void) {
     return 0;
 }
 
+static float ivfpq_test_l2(const float *a, const float *b) {
+    float sq = 0.0f;
+    for (int d = 0; d < 8; d++) { float df = a[d] - b[d]; sq += df * df; }
+    return sqrtf(sq);
+}
+
+/** Build a trained IVFPQ whose rerank uses 8-bit scalar quantization. */
+static void *build_sq_ivfpq(float *data) {
+    GV_IVFPQConfig cfg = {.nlist = 4, .m = 2, .nbits = 4, .nprobe = 4, .train_iters = 8,
+                          .default_rerank = 64, .use_scalar_quant = 1,
+                          .scalar_quant_config = {.bits = 8, .per_dimension = 1}};
+    void *idx = gv_ivfpq_create(8, &cfg);
+    if (!idx) return NULL;
+    for (size_t i = 0; i < 300 * 8; i++) data[i] = (float)((i * 53) % 97) / 31.0f - 1.5f;
+    if (gv_ivfpq_train(idx, data, 300) != 0) { gv_ivfpq_destroy(idx); return NULL; }
+    for (size_t i = 0; i < 300; i++) {
+        GV_Vector *v = vector_create_from_data(8, data + i * 8);
+        if (!v || gv_ivfpq_insert(idx, v) != 0) { vector_destroy(v); gv_ivfpq_destroy(idx); return NULL; }
+    }
+    return idx;
+}
+
+/** SQ rerank distances track the true distance of each returned vector. */
+static int ivfpq_check_sq_rerank(void *idx, const float *data) {
+    const size_t probes[4] = {0, 50, 123, 299};
+    for (size_t p = 0; p < 4; p++) {
+        const float *qd = data + probes[p] * 8;
+        GV_Vector *q = vector_create_from_data(8, qd);
+        ASSERT(q != NULL, "query");
+        GV_SearchResult res[5];
+        memset(res, 0, sizeof(res));
+        int n = gv_ivfpq_search(idx, q, 5, res, GV_DISTANCE_EUCLIDEAN, 4, 64);
+        ASSERT(n == 5, "sq rerank search returns k");
+        ASSERT(ivfpq_test_l2(qd, res[0].vector->data) < 1e-4f, "exact copy ranked first");
+        for (int i = 0; i < n; i++) {
+            float truth = ivfpq_test_l2(qd, res[i].vector->data);
+            ASSERT(fabsf(res[i].distance - truth) < 0.05f, "sq estimate close to true distance");
+        }
+        gv_search_results_free(res, (size_t)n);
+        vector_destroy(q);
+    }
+    return 0;
+}
+
+static int test_ivfpq_sq_rerank_after_train(void) {
+    static float data[300 * 8];
+    void *idx = build_sq_ivfpq(data);
+    ASSERT(idx != NULL, "build sq ivfpq");
+    ASSERT(ivfpq_check_sq_rerank(idx, data) == 0, "sq rerank before reload");
+
+    FILE *f = tmpfile();
+    ASSERT(f != NULL, "tmpfile");
+    ASSERT(gv_ivfpq_save(idx, f, 7) == 0, "save");
+    rewind(f);
+    void *loaded = NULL;
+    ASSERT(gv_ivfpq_load(&loaded, f, 8, 7) == 0 && loaded != NULL, "load");
+    fclose(f);
+    ASSERT(ivfpq_check_sq_rerank(loaded, data) == 0, "sq rerank after reload");
+    gv_ivfpq_destroy(loaded);
+    gv_ivfpq_destroy(idx);
+    return 0;
+}
+
+/** Find id 5 by exact match on @p v; returns 1 when it is there. */
+static int ivfpq_has_exact(void *idx, const float *v) {
+    GV_Vector *q = vector_create_from_data(8, v);
+    if (!q) return 0;
+    GV_SearchResult res[1];
+    memset(res, 0, sizeof(res));
+    int n = gv_ivfpq_search(idx, q, 1, res, GV_DISTANCE_EUCLIDEAN, 4, 300);
+    int hit = n == 1 && res[0].id == 5 && ivfpq_test_l2(v, res[0].vector->data) < 1e-4f;
+    if (n > 0) gv_search_results_free(res, (size_t)n);
+    vector_destroy(q);
+    return hit;
+}
+
+/** An update that fails on any allocation leaves the entry intact under its old value. */
+static int test_ivfpq_update_alloc_failure(void) {
+    static float data[300 * 8];
+    void *idx = build_sq_ivfpq(data);
+    ASSERT(idx != NULL, "build sq ivfpq");
+    float cur[8];
+    for (int d = 0; d < 8; d++) cur[d] = -1.4f + 0.35f * (float)d + 0.0137f;
+    ASSERT(gv_ivfpq_update(idx, 5, cur, 8) == 0, "give id 5 a unique value");
+    ASSERT(ivfpq_has_exact(idx, cur), "unique value found");
+    int succeeded = 0;
+    for (long n = 0; n < 64 && !succeeded; n++) {
+        float next[8];
+        for (int d = 0; d < 8; d++) next[d] = -1.4f + 0.35f * (float)d + 0.002f * (float)(n + 1);
+        gv_alloc_set_fail_after(n);
+        int rc = gv_ivfpq_update(idx, 5, next, 8);
+        gv_alloc_reset_fail();
+        if (rc == 0) {
+            memcpy(cur, next, sizeof(cur));
+            succeeded = 1;
+        } else {
+            ASSERT(!ivfpq_has_exact(idx, next), "failed update left no new copy");
+        }
+        ASSERT(ivfpq_has_exact(idx, cur), "entry keeps its current value");
+        ASSERT(gv_ivfpq_count(idx) == 300, "count unchanged");
+    }
+    ASSERT(succeeded, "update eventually succeeds");
+    gv_ivfpq_destroy(idx);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_ivfpq_basic();
@@ -311,6 +417,8 @@ int main(void) {
     rc |= test_ivfpq_delete_persists();
     rc |= test_ivfpq_persistence();
     rc |= test_ivfpq_untrained_error();
+    rc |= test_ivfpq_sq_rerank_after_train();
+    rc |= test_ivfpq_update_alloc_failure();
     return rc;
 }
 

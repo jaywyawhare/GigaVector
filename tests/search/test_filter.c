@@ -259,8 +259,43 @@ static int test_filter_is_null_operator(void) {
     return 0;
 }
 
+static int test_filter_number_lexing(void) {
+    GV_Filter *f = filter_parse("score > 1e3");
+    ASSERT(f != NULL, "exponent literal parses");
+    float d[2] = {1.0f, 2.0f};
+    GV_Vector *v = vector_create_from_data(2, d);
+    ASSERT(v != NULL, "vector");
+    ASSERT(vector_set_metadata(v, "score", "1500") == 0, "set score");
+    ASSERT(filter_eval(f, v) == 1, "1500 > 1e3");
+    ASSERT(vector_set_metadata(v, "score", "999") == 0, "set score low");
+    ASSERT(filter_eval(f, v) == 0, "999 is not > 1e3");
+    filter_destroy(f);
+
+    f = filter_parse("score >= -2.5E-1");
+    ASSERT(f != NULL, "signed exponent literal parses");
+    ASSERT(vector_set_metadata(v, "score", "-0.25") == 0, "set boundary");
+    ASSERT(filter_eval(f, v) == 1, "-0.25 >= -2.5E-1");
+    filter_destroy(f);
+    vector_destroy(v);
+
+    const char *bad[] = {
+        "score > 1.2.3", "score > -", "score > 1e", "score > 1e+", "score > 12abc",
+        "score > .", "score BETWEEN 1 AND 2x", "loc GEORADIUS 1.0.0, 2, 3", "score > 1e999",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        GV_Filter *b = filter_parse(bad[i]);
+        if (b != NULL) {
+            fprintf(stderr, "FAIL: malformed number accepted: %s\n", bad[i]);
+            filter_destroy(b);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
+    rc |= test_filter_number_lexing();
     rc |= test_filter_parse_simple();
     rc |= test_filter_parse_and();
     rc |= test_filter_parse_or();

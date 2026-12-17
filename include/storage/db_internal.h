@@ -42,11 +42,6 @@ int   db_replay_wal(GV_Database *db);
 
 int db_write_header(FILE *out, uint32_t dimension, uint64_t count,
                     uint32_t version, uint64_t checkpoint_gen);
-/* Read the WAL checkpoint-generation sidecar next to @p wal_path; 0 if
- * missing/corrupt. Recovery skips WAL replay when this is < the snapshot's. */
-uint64_t wal_read_ckpt_gen(const char *wal_path);
-/** Durably write the WAL checkpoint-generation sidecar for @p wal_path. */
-int wal_write_ckpt_gen(const char *wal_path, uint64_t gen);
 void db_fill_ivfdisk_search_vectors(GV_Database *db, GV_SearchResult *results,
                                     int n);
 int db_diskann_search(GV_Database *db, const float *query, size_t k,
@@ -86,5 +81,12 @@ int db_hnsw_link_slots(GV_Database *db, const size_t *slots, size_t n);
 void db_emit_change(GV_Database *db, GV_CDCEventType cdc_type,
                      GV_EventType event_type, size_t index,
                      const float *data, size_t dimension);
+/** Reserve the CDC sequence for a change applied under the write lock (0 when no CDC stream). */
+uint64_t db_cdc_reserve_locked(GV_Database *db);
+/** Abandon a CDC sequence from db_cdc_reserve_locked whose change was not committed. */
+void db_cdc_cancel(GV_Database *db, uint64_t seq);
+/** db_emit_change publishing under the sequence reserved inside the write lock (0 = assign now). */
+void db_emit_change_seq(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
+                        GV_EventType event_type, size_t index, const float *data, size_t dimension);
 
 #endif

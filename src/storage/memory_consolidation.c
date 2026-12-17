@@ -100,8 +100,8 @@ int memory_find_similar(GV_MemoryLayer *layer, double threshold,
     
     *actual_count = 0;
     
-    size_t db_count = layer->db->count;
-    if (db_count < 2 || layer->db->soa_storage == NULL) {
+    size_t row_count = layer->db->count;
+    if (row_count < 2 || layer->db->soa_storage == NULL) {
         return 0;
     }
     
@@ -112,7 +112,7 @@ int memory_find_similar(GV_MemoryLayer *layer, double threshold,
     
     size_t pair_idx = 0;
     
-    for (size_t i = 0; i < db_count && pair_idx < max_pairs; i++) {
+    for (size_t i = 0; i < row_count && pair_idx < max_pairs; i++) {
         if (soa_storage_is_deleted(layer->db->soa_storage, i) != 0) {
             continue;
         }

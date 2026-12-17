@@ -6,12 +6,14 @@
 #include "core/memory.h"
 #include "core/log.h"
 
+#include <math.h>
 #include <string.h>
 #include <pthread.h>
 
 struct GV_DBTxn {
     GV_Database *db;
     uint64_t read_version;
+    uint64_t compaction_epoch;  /* slot numbering the staged deletes refer to */
     GV_TxnState state;
     size_t dimension;
     float **ins_data;  size_t ins_n, ins_cap;   /* staged inserts (owned copies) */
@@ -30,6 +32,7 @@ GV_DBTxn *db_begin(GV_Database *db) {
      * still visible to us. */
     pthread_mutex_lock(&db->txn_mutex);
     t->read_version = __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST);
+    t->compaction_epoch = db_compaction_epoch(db);
     if (db->txn_active_count == db->txn_active_cap) {
         size_t nc = db->txn_active_cap ? db->txn_active_cap * 2 : 8;
         uint64_t *na = (uint64_t *)gv_realloc(db->txn_active_versions, nc * sizeof(uint64_t));
@@ -147,7 +150,7 @@ int db_txn_search(GV_DBTxn *t, const float *query, size_t k,
     for (size_t j = 0; j < t->ins_n; j++) {
         GV_Vector v; v.dimension = dim; v.data = t->ins_data[j]; v.metadata = NULL;
         float d = distance(&v, &q, metric);
-        if (d < 0.0f) continue;
+        if (isnan(d)) continue;
         GV_Vector *copy = vector_create_from_data(dim, t->ins_data[j]);
         PUSH(d, (size_t)-1 - j, copy);
     }
@@ -175,6 +178,9 @@ int db_commit(GV_DBTxn *t) {
     pthread_rwlock_wrlock(&db->rwlock);
     GV_SoAStorage *rows = db_row_store(db);
 
+    if (t->del_n > 0 && db_compaction_epoch(db) != t->compaction_epoch) {
+        return txn_abort_locked(t, GV_TXN_CONFLICT, 1);
+    }
     for (size_t i = 0; i < t->del_n; i++) {
         uint64_t dv = soa_storage_delete_version(rows, t->del_idx[i]);
         if (dv != 0 && dv > t->read_version) return txn_abort_locked(t, GV_TXN_CONFLICT, 1);
@@ -302,29 +308,41 @@ size_t db_txn_gc_auto(GV_Database *db) {
 
 size_t db_txn_gc(GV_Database *db, uint64_t safe_below) {
     if (!db) return 0;
-    size_t *cand = NULL, n_cand = 0, cap = 0;
-    pthread_rwlock_rdlock(&db->rwlock);
+    size_t reclaimed = 0, cap = 0;
+    size_t *ids = NULL;
+    uint64_t *seqs = NULL;
+    db_wal_batch_begin();
+    pthread_rwlock_wrlock(&db->rwlock);
     GV_SoAStorage *rows = db_row_store(db);
     size_t n = rows ? rows->count : 0;
     for (size_t i = 0; i < n; i++) {
         uint64_t dv = soa_storage_delete_version(rows, i);
         if (dv == 0 || dv >= safe_below || soa_storage_is_deleted(rows, i) != 0) continue;
-        if (n_cand == cap) {
+        if (reclaimed == cap) {
             size_t nc = cap ? cap * 2 : 64;
-            size_t *grown = (size_t *)gv_realloc(cand, nc * sizeof(size_t));
-            if (!grown) break;
-            cand = grown;
+            size_t *gi = (size_t *)gv_realloc(ids, nc * sizeof(size_t));
+            if (gi == NULL) break;
+            ids = gi;
+            uint64_t *gs = (uint64_t *)gv_realloc(seqs, nc * sizeof(uint64_t));
+            if (gs == NULL) break;
+            seqs = gs;
             cap = nc;
         }
-        cand[n_cand++] = i;
+        if (db_delete_vector_by_index_locked(db, i) != 0) continue;
+        ids[reclaimed] = i;
+        seqs[reclaimed] = db_cdc_reserve_locked(db);
+        reclaimed++;
     }
     pthread_rwlock_unlock(&db->rwlock);
-
-    size_t reclaimed = 0;
-    db_wal_batch_begin();
-    for (size_t k = 0; k < n_cand; k++) {
-        if (db_delete_vector_by_index(db, cand[k]) == 0) reclaimed++;
+    int durable = db_wal_batch_end() == 0;
+    for (size_t k = 0; k < reclaimed; k++) {
+        if (durable) {
+            db_emit_change_seq(db, seqs[k], GV_CDC_DELETE, GV_EVENT_DELETE, ids[k], NULL, 0);
+        } else {
+            db_cdc_cancel(db, seqs[k]);
+        }
     }
-    gv_free(cand);
-    return db_wal_batch_end() == 0 ? reclaimed : 0;
+    gv_free(ids);
+    gv_free(seqs);
+    return durable ? reclaimed : 0;
 }

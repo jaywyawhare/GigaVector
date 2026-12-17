@@ -20,21 +20,29 @@ typedef struct GV_Database GV_Database;
 
 /* Backup format versions.
  *
- * v1: header + raw vector payload only (per-vector metadata was dropped).
- * v2: as v1, but after the raw vectors a metadata section is appended:
- *       uint32_t meta_present;   // 1 if a per-vector metadata block follows, else 0
- *       // when meta_present == 1, exactly `vector_count` metadata records, in
- *       // vector-index order, each written via write_metadata() (core/utils.h):
- *       //   uint32_t count; { length-prefixed key; length-prefixed value; } * count
+ * v1: header + raw vector payload only.
+ * v2: v1 + metadata section after the vectors:
+ *       uint32_t meta_present; then `vector_count` records (u32 count; {len key; len value} * count).
+ * v3: v2 + deleted-slot section between vectors and metadata:
+ *       uint64_t deleted_count; uint64_t slot_index[deleted_count].
+ * v4: full backups are laid out exactly as v3. Incremental backups (flag 0x04) now carry the
+ *     full header (sizes + checksum) followed by:
+ *       uint64_t base_vector_count; uint64_t base_created_at; uint64_t total_slots;
+ *       char base_checksum[64];
+ *       appended vectors (slots base_vector_count .. total_slots-1);
+ *       uint64_t update_count; { uint64_t slot; float vector[dim]; } * update_count;
+ *       uint64_t deleted_count; uint64_t slot_index[deleted_count];  (final deleted set)
+ *       uint32_t meta_present; when 1: uint64_t n; { uint64_t slot; metadata record } * n.
+ *     An incremental is a differential against its base: it records the database's complete
+ *     state relative to that base (appends, changed vectors, deletes, changed metadata).
+ * Readers accept v1..v4; pre-v4 incrementals (no checksum, appended vectors only) are still
+ * accepted by backup_merge.
  *
- * v3: as v2, plus a deleted-slot section between the raw vectors and metadata:
- *       uint64_t deleted_count; uint64_t slot_index[deleted_count];
- *
- * The raw-vector layout is byte-for-byte identical to v1, so existing consumers
- * that only read vectors keep working. Readers accept every version from
- * GV_BACKUP_VERSION_MIN up: older files simply lack the newer trailing sections.
+ * Compression and encryption are outer wrappers around the plaintext backup (compress, then
+ * encrypt). GV_BACKUP_COMPRESS_LZ4 uses the in-tree LZ77 compressor (storage/compression.h);
+ * GV_BACKUP_COMPRESS_ZLIB needs a build with GV_HAVE_ZLIB and is rejected otherwise.
  */
-#define GV_BACKUP_VERSION 3
+#define GV_BACKUP_VERSION 4
 #define GV_BACKUP_VERSION_MIN 1
 
 typedef enum {
@@ -209,9 +217,11 @@ GV_BackupResult *backup_verify(const char *backup_path, const char *decryption_k
 int backup_get_info(const char *backup_path, char *info_buf, size_t buf_size);
 
 /**
- * @brief Create an incremental backup.
+ * @brief Create an incremental (differential) backup against a full base backup.
  *
- * Only backs up changes since the last full backup.
+ * Records every change since @p base_backup_path was taken: appended rows, changed vectors,
+ * the final deleted set and changed metadata. The base is decrypted with
+ * options->encryption_key when it is encrypted; the output uses the same key.
  *
  * @param db Database to backup.
  * @param backup_path Output backup file path.
@@ -224,7 +234,11 @@ GV_BackupResult *backup_create_incremental(GV_Database *db, const char *backup_p
                                                const GV_BackupOptions *options);
 
 /**
- * @brief Merge incremental backups into a full backup.
+ * @brief Merge a full backup and its incrementals into a new full backup (unencrypted inputs).
+ *
+ * Every incremental must have been taken against @p base_backup_path; the newest one
+ * (largest created_at, later array position on ties) defines the merged state. The output
+ * is written atomically and never in place.
  *
  * @param base_backup_path Base full backup.
  * @param incremental_paths Array of incremental backup paths.
@@ -235,6 +249,11 @@ GV_BackupResult *backup_create_incremental(GV_Database *db, const char *backup_p
 GV_BackupResult *backup_merge(const char *base_backup_path,
                                   const char **incremental_paths, size_t incremental_count,
                                   const char *output_path);
+
+/** @brief backup_merge for encrypted inputs; @p key decrypts every input and encrypts the output (NULL = plaintext). */
+GV_BackupResult *backup_merge_with_key(const char *base_backup_path,
+                                       const char **incremental_paths, size_t incremental_count,
+                                       const char *output_path, const char *key);
 
 /**
  * @brief Compute checksum of a backup file.

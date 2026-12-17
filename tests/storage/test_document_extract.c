@@ -1,10 +1,13 @@
-/* Plain-text extraction from Markdown / HTML / PDF (uncompressed) documents. */
+/* Plain-text extraction from Markdown / HTML / PDF (uncompressed and FlateDecode) documents. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "storage/document_extract.h"
 #include "core/memory.h"
+#ifdef GV_HAVE_ZLIB
+#include <zlib.h>
+#endif
 
 static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
@@ -101,12 +104,66 @@ static void test_auto_sniff(void) {
     ASSERT(gv_document_extract_text(GV_DOC_FORMAT_TEXT, NULL, 0) == NULL, "NULL data -> NULL");
 }
 
+/** @brief Build a one-stream PDF whose dictionary declares /Filter /FlateDecode around @p body. */
+static char *make_flate_pdf(const unsigned char *body, size_t body_len, const char *extra_dict,
+                            size_t *out_len) {
+    char head[256];
+    int hn = snprintf(head, sizeof(head), "%%PDF-1.5\n4 0 obj\n<< /Length %zu /Filter /FlateDecode%s >>\nstream\n",
+                      body_len, extra_dict);
+    const char *tail = "\nendstream\nendobj\n%EOF\n";
+    size_t tn = strlen(tail);
+    char *pdf = (char *)malloc((size_t)hn + body_len + tn);
+    if (!pdf) return NULL;
+    memcpy(pdf, head, (size_t)hn);
+    memcpy(pdf + hn, body, body_len);
+    memcpy(pdf + hn + body_len, tail, tn);
+    *out_len = (size_t)hn + body_len + tn;
+    return pdf;
+}
+
+static void test_pdf_flate(void) {
+    const char *content = "BT /F1 12 Tf 72 720 Td (Compressed Hello) Tj [(Second) -250 (Line)] TJ ET";
+#ifdef GV_HAVE_ZLIB
+    unsigned char z[512];
+    uLongf zlen = sizeof(z);
+    ASSERT(compress(z, &zlen, (const Bytef *)content, (uLong)strlen(content)) == Z_OK, "zlib compress");
+    size_t n = 0;
+    char *pdf = make_flate_pdf(z, (size_t)zlen, "", &n);
+    char *out = gv_document_extract_text(GV_DOC_FORMAT_PDF, pdf, n);
+    ASSERT(contains(out, "Compressed Hello"), "FlateDecode Tj text extracted");
+    ASSERT(contains(out, "Second") && contains(out, "Line"), "FlateDecode TJ text extracted");
+    gv_free(out);
+    free(pdf);
+
+    unsigned char junk[32];
+    memset(junk, 0xAB, sizeof(junk));
+    pdf = make_flate_pdf(junk, sizeof(junk), "", &n);
+    ASSERT(gv_document_extract_text(GV_DOC_FORMAT_PDF, pdf, n) == NULL, "corrupt FlateDecode stream is an error");
+    free(pdf);
+#else
+    size_t n = 0;
+    char *pdf = make_flate_pdf((const unsigned char *)content, strlen(content), "", &n);
+    ASSERT(gv_document_extract_text(GV_DOC_FORMAT_PDF, pdf, n) == NULL,
+           "FlateDecode content without zlib is an explicit error");
+    free(pdf);
+#endif
+    unsigned char img[16];
+    memset(img, 0x11, sizeof(img));
+    size_t m = 0;
+    char *ipdf = make_flate_pdf(img, sizeof(img), " /Subtype /Image", &m);
+    char *iout = gv_document_extract_text(GV_DOC_FORMAT_PDF, ipdf, m);
+    ASSERT(iout != NULL && iout[0] == '\0', "compressed image stream skipped without error");
+    gv_free(iout);
+    free(ipdf);
+}
+
 int main(void) {
     test_format_from_extension();
     test_plain_passthrough();
     test_html();
     test_markdown();
     test_pdf_uncompressed();
+    test_pdf_flate();
     test_auto_sniff();
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL DOCUMENT-EXTRACT TESTS PASSED\n", failures);
     return failures ? 1 : 0;

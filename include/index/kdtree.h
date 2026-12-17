@@ -25,48 +25,32 @@ extern "C" {
 int kdtree_insert(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index, size_t depth);
 
 /**
- * @brief Recursively serialize a K-D tree (including metadata) to an open FILE stream.
+ * @brief Serialize a K-D tree by persisting its SoA storage (ids, tombstones, vectors, metadata).
  *
- * The format uses a pre-order traversal with presence flags for null nodes.
- * A byte flag is written for each node (1 = present, 0 = null). For present
- * nodes, the axis (uint32_t) and all vector components (float) are written
- * before recursing into children. For format version >= 2, metadata is also
- * written: uint32_t metadata_count, followed by key/value length-prefixed
- * pairs (uint32_t key_len, key bytes, uint32_t value_len, value bytes).
+ * Writes a format marker byte (2), a magic and soa_storage_save(); the tree itself is rebuilt
+ * on load, so row ids survive a save/load round trip.
  *
- * @param node Root of the subtree to serialize; may be NULL.
+ * @param node Root of the tree (unused beyond argument checking; the storage is authoritative).
  * @param storage SoA storage containing vectors; must be non-NULL.
  * @param out Open FILE stream in binary mode.
- * @param version Format version; metadata is included when version >= 2.
+ * @param version Database file format version.
  * @return 0 on success, -1 on invalid arguments or write failure.
- */
-/**
- * @brief Perform the operation.
- *
- * @param out Output buffer.
- * @return 0 on success, -1 on error.
  */
 int kdtree_save_recursive(const GV_KDNode *node, const GV_SoAStorage *storage, FILE *out, uint32_t version);
 
 /**
- * @brief Recursively load a K-D tree from an open FILE stream.
+ * @brief Load a K-D tree written by kdtree_save_recursive().
  *
- * Expects the same pre-order format emitted by kdtree_save_recursive().
- * Vectors are added to the SoA storage and nodes reference them by index.
+ * The current format loads the storage and builds a balanced tree over its live rows. The
+ * legacy pre-order node format (first byte 0 or 1) is still accepted; it did not persist row
+ * ids, so its rows are appended to @p storage in tree order.
  *
  * @param root Pointer to receive the root pointer; must be non-NULL.
- * @param storage SoA storage to add vectors to; must be non-NULL.
- * @param in Open FILE stream positioned at the start of a node record.
+ * @param storage Empty SoA storage to load the rows into; must be non-NULL.
+ * @param in Open FILE stream positioned at the start of the tree payload.
  * @param dimension Expected vector dimensionality.
- * @param version Format version read from file; metadata is loaded when version >= 2.
+ * @param version Database file format version; legacy metadata is read when version >= 2.
  * @return 0 on success, -1 on invalid arguments or read/allocation failure.
- */
-/**
- * @brief Perform the operation.
- *
- * @param in Input file stream.
- * @param dimension Vector dimensionality.
- * @return 0 on success, -1 on error.
  */
 int kdtree_load_recursive(GV_KDNode **root, GV_SoAStorage *storage, FILE *in, size_t dimension, uint32_t version);
 
@@ -158,21 +142,14 @@ int kdtree_delete(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index)
 /**
  * @brief Update a vector in the K-D tree by its index in SoA storage.
  *
- * This function updates the vector data and rebuilds the tree structure
- * if necessary. The tree is updated by deleting the old node and inserting
- * a new one with the updated data.
+ * Unlinks the row's node (without tombstoning the row), overwrites the vector and relinks the
+ * node at its new position. On failure the tree and the row are left unchanged.
  *
  * @param root Pointer to the root node pointer; will be updated if needed.
  * @param storage SoA storage containing vectors; must be non-NULL.
  * @param vector_index Index of the vector to update in SoA storage.
  * @param new_data New vector data to store.
- * @return 0 on success, -1 on invalid arguments or vector not found.
- */
-/**
- * @brief Update an item.
- *
- * @param vector_index Index value.
- * @return 0 on success, -1 on error.
+ * @return 0 on success, -1 on invalid arguments, a deleted row or allocation failure.
  */
 int kdtree_update(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index, const float *new_data);
 

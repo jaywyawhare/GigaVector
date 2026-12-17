@@ -21,6 +21,9 @@ typedef struct GV_SparseIndex GV_SparseIndex;
  */
 GV_SparseIndex *sparse_index_create(size_t dimension);
 
+/** @brief Enable (default) or disable BM25 weighting of GV_DISTANCE_DOT_PRODUCT scores. */
+void sparse_index_set_bm25(GV_SparseIndex *index, int enabled);
+
 /**
  * @brief Destroy a sparse index and all stored vectors.
  *
@@ -40,10 +43,12 @@ void sparse_index_destroy(GV_SparseIndex *index);
 int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector);
 
 /**
- * @brief Search top-k by dot product (or cosine if normalized) for a sparse query.
+ * @brief Search top-k for a sparse query.
  *
- * Currently supports GV_DISTANCE_DOT_PRODUCT or GV_DISTANCE_COSINE. For
- * cosine, the query should be pre-normalized; the index does not store norms.
+ * GV_DISTANCE_DOT_PRODUCT returns the negated BM25 score when BM25 is enabled (the default,
+ * see sparse_index_set_bm25) and the negated raw dot product otherwise. GV_DISTANCE_COSINE
+ * always returns 1 - cosine similarity of the raw values. Each result's sparse_vector is an
+ * owned deep copy (entries and metadata) the caller frees with sparse_vector_destroy.
  *
  * @param index Sparse index; must be non-NULL.
  * @param query Sparse query vector; must be non-NULL.

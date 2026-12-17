@@ -3,6 +3,7 @@
 #include "core/memory.h"
 #include "core/types.h"
 
+#include <math.h>
 #include <stdint.h>
 
 struct GV_CompactStore {
@@ -111,7 +112,7 @@ int compact_store_search(const GV_CompactStore *s, const float *query, size_t k,
     for (size_t i = 0; i < s->count; i++) {
         compact_store_get(s, i, buf);
         float d = distance(&cand, &q, metric);
-        if (d < 0.0f) continue;
+        if (isnan(d)) continue;
         topk_push(dists, ids, &n, k, d, i);
     }
     gv_free(buf);

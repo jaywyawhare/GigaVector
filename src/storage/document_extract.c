@@ -1,7 +1,7 @@
 /**
  * @file document_extract.c
- * @brief Self-contained plain-text extraction for Markdown, HTML and PDF
- *        (uncompressed content streams), plus a plain-text passthrough.
+ * @brief Plain-text extraction for Markdown, HTML and PDF (uncompressed and,
+ *        with zlib, FlateDecode content streams), plus a plain-text passthrough.
  */
 #include "storage/document_extract.h"
 #include "core/memory.h"
@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <errno.h>
 
 typedef struct {
     char  *buf;
@@ -314,51 +315,174 @@ static size_t pdf_emit_literal(TextBuf *t, const char *s, size_t len, size_t i) 
     return i;
 }
 
+#define PDF_MAX_INFLATED (64u * 1024u * 1024u)
+
+/** @brief Emit text from the Tj/TJ operators in s[i..send) when the segment contains any. */
+static void pdf_extract_ops(TextBuf *t, const char *s, size_t i, size_t send) {
+    int has_text_op = 0;
+    for (size_t p = i; p + 1 < send; p++) {
+        if (s[p] == 'T' && (s[p+1] == 'j' || s[p+1] == 'J')) { has_text_op = 1; break; }
+    }
+    if (!has_text_op) return;
+    size_t p = i;
+    while (p < send) {
+        if (s[p] == '(') {
+            p = pdf_emit_literal(t, s, send, p + 1);
+            continue;
+        }
+        if (s[p] == ']' || (s[p] == 'T' && p + 1 < send && (s[p+1] == 'j' || s[p+1] == 'J'))) {
+            tb_sep(t);
+        }
+        p++;
+    }
+    tb_putc(t, '\n');
+}
+
+/** @brief Position of the first case-insensitive @p lit in s[a..b), or b when absent. */
+static size_t pdf_find(const char *s, size_t a, size_t b, const char *lit) {
+    for (size_t p = a; p < b; p++) {
+        if (ci_match(s, b, p, lit)) return p;
+    }
+    return b;
+}
+
+/** @brief 1 when the PDF name at s[p] (just past '/') equals @p name exactly (case-insensitive). */
+static int pdf_name_is(const char *s, size_t end, size_t p, const char *name) {
+    size_t n = strlen(name);
+    if (!ci_match(s, end, p, name)) return 0;
+    return p + n >= end || !isalnum((unsigned char)s[p + n]);
+}
+
+enum { PDF_FILTER_NONE = 0, PDF_FILTER_FLATE = 1, PDF_FILTER_OTHER = 2 };
+
+/** @brief Classify the /Filter entry of the stream dictionary s[a..b). */
+static int pdf_filter_kind(const char *s, size_t a, size_t b) {
+    size_t f = pdf_find(s, a, b, "/filter");
+    if (f >= b) return PDF_FILTER_NONE;
+    size_t p = f + 7;
+    while (p < b && isspace((unsigned char)s[p])) p++;
+    int array = p < b && s[p] == '[';
+    if (array) p++;
+    int names = 0, flate = 0;
+    while (p < b) {
+        while (p < b && isspace((unsigned char)s[p])) p++;
+        if (p >= b || s[p] != '/') break;
+        p++;
+        names++;
+        if (pdf_name_is(s, b, p, "flatedecode") || pdf_name_is(s, b, p, "fl")) flate++;
+        while (p < b && isalnum((unsigned char)s[p])) p++;
+        if (!array) break;
+    }
+    if (names == 1 && flate == 1) return PDF_FILTER_FLATE;
+    return names == 0 ? PDF_FILTER_NONE : PDF_FILTER_OTHER;
+}
+
+/** @brief 1 when the stream dictionary s[a..b) marks a binary non-text stream (image, font, xref, object stream). */
+static int pdf_dict_non_text(const char *s, size_t a, size_t b) {
+    static const char *const keys[] = {"/image", "/length1", "/length2", "/length3",
+                                       "/xref", "/objstm", "/metadata", "/type1c",
+                                       "/cidfonttype0c", "/opentype", "/alternate"};
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        if (pdf_find(s, a, b, keys[k]) < b) return 1;
+    }
+    return 0;
+}
+
+#ifdef GV_HAVE_ZLIB
+#include <zlib.h>
+
+/** @brief Inflate a zlib (FlateDecode) body into a new buffer; 0 on success, -1 on error or size cap. */
+static int pdf_inflate(const char *in, size_t in_len, char **out, size_t *out_len) {
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (inflateInit(&zs) != Z_OK) return -1;
+    size_t cap = in_len > PDF_MAX_INFLATED / 4 ? PDF_MAX_INFLATED : in_len * 4 + 1024, len = 0;
+    if (cap > PDF_MAX_INFLATED) cap = PDF_MAX_INFLATED;
+    char *buf = (char *)gv_alloc(cap);
+    if (!buf) { inflateEnd(&zs); return -1; }
+    const unsigned char *src = (const unsigned char *)in;
+    size_t remaining = in_len;
+    int rc = Z_OK;
+    while (rc != Z_STREAM_END) {
+        if (len == cap) {
+            if (cap >= PDF_MAX_INFLATED) { rc = Z_MEM_ERROR; break; }
+            size_t ncap = cap * 2 > PDF_MAX_INFLATED ? PDF_MAX_INFLATED : cap * 2;
+            char *nb = (char *)gv_realloc(buf, ncap);
+            if (!nb) { rc = Z_MEM_ERROR; break; }
+            buf = nb;
+            cap = ncap;
+        }
+        if (zs.avail_in == 0 && remaining > 0) {
+            uInt chunk = remaining > 0x40000000u ? 0x40000000u : (uInt)remaining;
+            zs.next_in = (Bytef *)src;
+            zs.avail_in = chunk;
+            src += chunk;
+            remaining -= chunk;
+        }
+        size_t room = cap - len;
+        uInt out_room = room > 0x40000000u ? 0x40000000u : (uInt)room;
+        zs.next_out = (Bytef *)(buf + len);
+        zs.avail_out = out_room;
+        rc = inflate(&zs, Z_NO_FLUSH);
+        len += (size_t)(out_room - zs.avail_out);
+        if (rc == Z_STREAM_END) break;
+        if (rc == Z_BUF_ERROR && zs.avail_in == 0 && remaining == 0) break;
+        if (rc != Z_OK && rc != Z_BUF_ERROR) break;
+    }
+    inflateEnd(&zs);
+    int ok = rc == Z_STREAM_END || (rc == Z_BUF_ERROR && len > 0);
+    if (!ok) { gv_free(buf); return -1; }
+    *out = buf;
+    *out_len = len;
+    return 0;
+}
+#endif
+
 static char *extract_pdf(const char *s, size_t len) {
     TextBuf t; tb_init(&t);
+    int failed = 0;
     size_t i = 0;
-    while (i < len) {
-        if (!ci_match(s, len, i, "stream")) { i++; continue; }
-        /* The stream dictionary precedes the keyword. If it declares a /Filter
-         * (FlateDecode etc.) the body is compressed binary - never emit it as
-         * text (a "Tj"/"TJ" byte pair can occur by chance in compressed data). */
-        size_t look = (i > 512) ? i - 512 : 0;
-        int filtered = 0;
-        for (size_t p = look; p + 7 <= i; p++) {
-            if (ci_match(s, i, p, "/filter")) { filtered = 1; break; }
+    while (i < len && !failed) {
+        if (!ci_match(s, len, i, "stream") || (i >= 3 && ci_match(s, len, i - 3, "endstream"))) { i++; continue; }
+        size_t dict_start = (i > 4096) ? i - 4096 : 0;
+        for (size_t p = i; p > dict_start + 2; p--) {
+            if (ci_match(s, i, p - 3, "obj")) { dict_start = p; break; }
         }
+        int kind = pdf_filter_kind(s, dict_start, i);
+        int non_text = pdf_dict_non_text(s, dict_start, i);
         i += 6;
         if (i < len && s[i] == '\r') i++;
         if (i < len && s[i] == '\n') i++;
         size_t send = i;
         while (send < len && !ci_match(s, len, send, "endstream")) send++;
+        size_t next = (send < len) ? send + 9 : len;
 
-        if (filtered) { i = (send < len) ? send + 9 : len; continue; }
-
-        /* Only parse streams that look like text content. Heuristic: must
-           contain a "Tj" or "TJ" text-showing operator. */
-        size_t seg_len = send - i;
-        int has_text_op = 0;
-        for (size_t p = i; p + 1 < send; p++) {
-            if (s[p] == 'T' && (s[p+1] == 'j' || s[p+1] == 'J')) { has_text_op = 1; break; }
-        }
-        if (has_text_op) {
-            size_t p = i;
-            while (p < send) {
-                if (s[p] == '(') {
-                    p = pdf_emit_literal(&t, s, send, p + 1);
-                    continue;
-                }
-                /* End of a text-showing array/operator -> separator. */
-                if (s[p] == ']' || (s[p] == 'T' && p + 1 < send && (s[p+1] == 'j' || s[p+1] == 'J'))) {
-                    tb_sep(&t);
-                }
-                p++;
+        if (kind == PDF_FILTER_NONE) {
+            pdf_extract_ops(&t, s, i, send);
+        } else if (!non_text) {
+#ifdef GV_HAVE_ZLIB
+            char *plain = NULL;
+            size_t plain_len = 0;
+            if (kind == PDF_FILTER_FLATE && pdf_inflate(s + i, send - i, &plain, &plain_len) == 0) {
+                pdf_extract_ops(&t, plain, 0, plain_len);
+                gv_free(plain);
+            } else {
+                failed = 1;
             }
-            tb_putc(&t, '\n');
+#else
+            failed = 1;
+#endif
         }
-        (void)seg_len;
-        i = (send < len) ? send + 9 : len; /* skip past "endstream" */
+        i = next;
+    }
+    if (failed) {
+        gv_free(t.buf);
+#ifdef ENOTSUP
+        errno = ENOTSUP;
+#else
+        errno = EINVAL;
+#endif
+        return NULL;
     }
     return tb_finish(&t);
 }

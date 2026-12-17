@@ -202,49 +202,31 @@ int repl_log_truncate(GV_ReplLog *log, uint64_t from) {
     return rl_write_frame(log, REPL_FRAME_TRUNCATE, from, 0, NULL, 0);
 }
 
-/** @brief Replace the log with a single COMMIT marker via write-tmp + fsync + rename. */
-static int rl_rewrite_committed(GV_ReplLog *log, uint64_t applied) {
+/** @brief Replace the log with a single COMMIT marker via tmp + fsync + rename + reopen; caller holds log->lock. */
+static int rl_rewrite_committed_locked(GV_ReplLog *log, uint64_t applied) {
     size_t n = strlen(log->path) + sizeof(".tmp");
     char *tmp = (char *)gv_alloc(n);
     if (tmp == NULL) return -1;
     snprintf(tmp, n, "%s.tmp", log->path);
     uint8_t hdr[REPL_LOG_HDR];
     rl_frame(hdr, REPL_FRAME_COMMIT, applied, 0, NULL, 0);
-    int rc = -1;
+    int published = 0;
     FILE *t = fopen(tmp, "wb");
     if (t != NULL) {
         int ok = fwrite(hdr, 1, sizeof(hdr), t) == sizeof(hdr) && rl_sync(t) == 0;
         ok = (fclose(t) == 0) && ok;
-        if (ok && gv_rename_replace(tmp, log->path) == 0) rc = 0;
+        if (ok && gv_rename_replace(tmp, log->path) == 0) published = 1;
     }
-    if (rc != 0) {
+    if (!published) {
         (void)remove(tmp);
         gv_free(tmp);
         return -1;
     }
     gv_free(tmp);
-    pthread_mutex_lock(&log->lock);
     if (log->f != NULL) fclose(log->f);
     log->f = fopen(log->path, "a+b");
-    rc = log->f != NULL ? 0 : -1;
-    pthread_mutex_unlock(&log->lock);
-#ifndef _WIN32
-    if (rc == 0) {
-        char *dir = gv_dup_cstr(log->path);
-        if (dir != NULL) {
-            char *slash = strrchr(dir, '/');
-            if (slash == dir) slash[1] = '\0';
-            else if (slash != NULL) *slash = '\0';
-            int fd = open(slash != NULL ? dir : ".", O_RDONLY);
-            if (fd >= 0) {
-                (void)fsync(fd);
-                close(fd);
-            }
-            gv_free(dir);
-        }
-    }
-#endif
-    return rc;
+    if (log->f == NULL) return -1;
+    return gv_fsync_parent_dir(log->path) == 0 ? 0 : -1;
 }
 
 int repl_log_commit(GV_ReplLog *log, uint64_t applied, int nothing_pending) {
@@ -252,8 +234,10 @@ int repl_log_commit(GV_ReplLog *log, uint64_t applied, int nothing_pending) {
     if (nothing_pending) {
         pthread_mutex_lock(&log->lock);
         long size = (log->f != NULL && fseek(log->f, 0, SEEK_END) == 0) ? ftell(log->f) : -1;
+        int rc = -1;
+        if (size >= REPL_LOG_COMPACT_BYTES) rc = rl_rewrite_committed_locked(log, applied);
         pthread_mutex_unlock(&log->lock);
-        if (size >= REPL_LOG_COMPACT_BYTES && rl_rewrite_committed(log, applied) == 0) return 0;
+        if (rc == 0) return 0;
     }
     return rl_write_frame(log, REPL_FRAME_COMMIT, applied, 0, NULL, 0);
 }

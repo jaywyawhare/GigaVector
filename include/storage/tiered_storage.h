@@ -135,6 +135,10 @@ int tiered_storage_get_tier(const struct GV_Database *db, size_t vec_id,
  * @param warm_count Output: number of warm vectors (may be NULL).
  * @param cold_count Output: number of cold vectors (may be NULL).
  */
+/** @brief Move per-slot tier state after a compaction: old slot i goes to index_map[i] ((size_t)-1 = dropped). */
+int tiered_storage_remap(GV_TieredStorageManager *mgr, const size_t *index_map,
+                         size_t old_count, size_t new_count);
+
 void tiered_storage_promote(const struct GV_Database *db,
                              size_t *hot_count,
                              size_t *warm_count,

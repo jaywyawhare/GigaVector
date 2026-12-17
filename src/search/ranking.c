@@ -740,36 +740,29 @@ int rank_search(const void *db, const float *query, size_t dimension,
     size_t fetch_k = oversample > 0 ? oversample : k * GV_RANK_DEFAULT_OVERSAMPLE_FACTOR;
     if (fetch_k < k) fetch_k = k;
 
-    /* Allocate search results buffer. */
-    /* Heap-allocate: db_search() resets the TLS scratch arena on entry, which
-     * would clobber a TLS-allocated results buffer. */
     GV_SearchResult *search_results =
         (GV_SearchResult *)gv_calloc(fetch_k, sizeof(GV_SearchResult));
-    int search_on_heap = 1;
     if (!search_results) return -1;
 
     /* Step 1: Oversample with db_search. */
     int found = db_search_scored(database, query, fetch_k, search_results,
                                  (GV_DistanceType)distance_type);
-    if (found < 0) {
-        gv_tls_free_or_heap(search_results, search_on_heap);
-        return -1;
-    }
-    if (found == 0) {
-        gv_tls_free_or_heap(search_results, search_on_heap);
-        return 0;
+    if (found <= 0) {
+        gv_free(search_results);
+        return found < 0 ? -1 : 0;
     }
 
     /* Step 2: Score each candidate. */
+    size_t arena_mark = gv_tls_arena_mark();
     int candidates_on_heap = 0;
     RankCandidate *candidates = (RankCandidate *)gv_tls_alloc_or_heap(
         (size_t)found * sizeof(RankCandidate), sizeof(RankCandidate), &candidates_on_heap);
     if (!candidates) {
-        gv_tls_free_or_heap(search_results, search_on_heap);
+        gv_free(search_results);
         return -1;
     }
 
-    size_t db_count = db_count_locked(database);
+    size_t row_count = db_count(database);
     for (int i = 0; i < found; i++) {
         float similarity = gv_distance_to_similarity(search_results[i].distance,
                                                      (GV_DistanceType)distance_type);
@@ -780,7 +773,7 @@ int rank_search(const void *db, const float *query, size_t dimension,
 
         const GV_RankSignal *signals = NULL;
         size_t sig_count = 0;
-        if (per_vector_signals && signal_stride > 0 && id < db_count) {
+        if (per_vector_signals && signal_stride > 0 && id < row_count) {
             signals = per_vector_signals + id * signal_stride;
             sig_count = signal_stride;
         }
@@ -789,7 +782,7 @@ int rank_search(const void *db, const float *query, size_t dimension,
                                                        signals, sig_count);
     }
 
-    gv_tls_free_or_heap(search_results, search_on_heap);
+    gv_free(search_results);
 
     size_t result_count = gv_topk_select(candidates, (size_t)found, sizeof(RankCandidate), k,
                                          compare_ranked_desc);
@@ -800,6 +793,7 @@ int rank_search(const void *db, const float *query, size_t dimension,
     }
 
     gv_tls_free_or_heap(candidates, candidates_on_heap);
+    gv_tls_arena_rewind(arena_mark);
 
     return (int)result_count;
 }

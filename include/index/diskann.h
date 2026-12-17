@@ -20,7 +20,7 @@ typedef struct {
     float alpha;              /* Pruning parameter alpha (default: 1.2) */
     size_t build_beam_width;  /* Beam width during build (default: 128) */
     size_t search_beam_width; /* Beam width during search (default: 64) */
-    size_t pq_dim;            /* PQ compressed dimension for in-memory nav (default: 0 = auto) */
+    size_t pq_dim;            /* PQ sub-quantizers for in-memory nav (default: 0 = auto, dim/2 capped at 128) */
     const char *data_path;    /* Path for on-disk vector storage */
     size_t cache_size_mb;     /* Memory cache size in MB (default: 256) */
     size_t sector_size;       /* Disk sector alignment (default: 4096) */
@@ -222,11 +222,16 @@ int diskann_get_stats(const GV_DiskANNIndex *index, GV_DiskANNStats *stats);
 /**
  * @brief Save state to a file.
  *
+ * The vector (and graph) data files are fsynced first; the index file is then replaced
+ * atomically, so a crash leaves either the old or the new index.
+ *
  * @param index Index instance.
  * @param filepath Filesystem path.
  * @return 0 on success, -1 on error.
  */
 int diskann_save(const GV_DiskANNIndex *index, const char *filepath);
+
+/** @brief Load an index saved by diskann_save; rejects out-of-range neighbour ids, medoid or PQ shape. */
 GV_DiskANNIndex *diskann_load(const char *filepath, const GV_DiskANNConfig *config);
 
 /** Attach a shared LRU byte cache (not owned by the index). */
@@ -241,9 +246,10 @@ void diskann_attach_page_cache(GV_DiskANNIndex *index, struct GV_DiskPageCache *
 size_t diskann_count(const GV_DiskANNIndex *index);
 
 /**
- * @brief Remove tombstoned ids from all adjacency lists (cheap compaction).
+ * @brief Repair the graph around tombstoned nodes (FreshDiskANN consolidation).
  *
- * Keeps recall high under churn without a full rebuild; does not renumber ids
+ * Every live node with a deleted out-neighbour d is robust-pruned over its live neighbours
+ * plus d's live neighbours, so routes through deleted nodes survive. Does not renumber ids
  * or reclaim vector slots (those stay available via the insert free list).
  *
  * @param index Index instance.

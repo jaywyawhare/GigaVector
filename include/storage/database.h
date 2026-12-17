@@ -173,6 +173,7 @@ typedef struct GV_Database {
     /* MVCC transactions */
     uint64_t commit_version;           /**< Monotonic version stamped by each committed write txn (0 = no txns yet). */
     uint64_t checkpoint_gen;           /**< Monotonic checkpoint generation (snapshot<->WAL handoff); 0 = never checkpointed. */
+    uint64_t compaction_epoch;         /**< Bumped by every slot-renumbering compaction (see db_compaction_epoch). */
     pthread_mutex_t txn_mutex;         /**< Serializes transaction commits (single-writer commit point). */
     uint64_t *txn_active_versions;     /**< read_version of each live transaction (for GC safe-point). Guarded by txn_mutex. */
     size_t txn_active_count;           /**< Number of live transactions. */
@@ -579,6 +580,15 @@ int db_delete_vector_by_index_locked(GV_Database *db, size_t vector_index);
  */
 int db_update_vector(GV_Database *db, size_t vector_index, const float *new_data, size_t dimension);
 
+/** @brief db_update_vector for a caller holding the write lock (WAL + index + timestamp); emits no change event. */
+int db_update_vector_locked(GV_Database *db, size_t vector_index, const float *data, size_t dimension);
+
+/** @brief Counter bumped by every compaction that renumbers row slots; a changed value invalidates saved slot ids. */
+uint64_t db_compaction_epoch(const GV_Database *db);
+
+/** @brief 1 when the database WAL is in the failed (write-rejecting) state; takes the read lock. */
+int db_wal_failed(GV_Database *db);
+
 /**
  * @brief Toggle bulk-load mode: WAL group-commit (fsync every ~8192 records) instead
  *        of fsync-per-insert. Dramatically speeds up building a persistent index.
@@ -846,6 +856,10 @@ void gv_search_results_free(GV_SearchResult *results, size_t count);
 int db_range_search(const GV_Database *db, const float *query_data, float radius,
                        GV_SearchResult *results, size_t max_results, GV_DistanceType distance_type);
 
+/** @brief db_range_search filling only id and distance (no vector/metadata copies, nothing to free). */
+int db_range_search_ids(const GV_Database *db, const float *query_data, float radius,
+                        GV_SearchResult *results, size_t max_results, GV_DistanceType distance_type);
+
 /**
  * @brief Range search with metadata filtering.
  *
@@ -958,6 +972,13 @@ int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
  */
 int db_search_batch(const GV_Database *db, const float *queries, size_t qcount, size_t k,
                        GV_SearchResult *results, GV_DistanceType distance_type);
+
+/**
+ * @brief db_search_batch filling only id and distance; counts[i] receives the hit count of query i.
+ * @return Total hits across all queries, or -1 on error. Results need no freeing.
+ */
+int db_search_batch_ids(const GV_Database *db, const float *queries, size_t qcount, size_t k,
+                        GV_SearchResult *results, GV_DistanceType distance_type, int *counts);
 
 /**
  * @brief Search with an advanced metadata filter expression.

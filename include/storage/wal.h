@@ -247,6 +247,18 @@ int wal_reset(const char *path);
  */
 int wal_truncate(GV_WAL *wal);
 
+/** @brief Open a WAL like wal_open; a newly created (or header-only legacy) log records checkpoint generation @p gen. */
+GV_WAL *wal_open_gen(const char *path, size_t dimension, uint32_t index_type, uint64_t gen);
+
+/** @brief Atomically replace the WAL with an empty log stamped with checkpoint generation @p gen; marks the WAL failed on error. */
+int wal_truncate_gen(GV_WAL *wal, uint64_t gen);
+
+/** @brief Checkpoint generation the open WAL was last truncated for (header for v5+, legacy .ckptgen sidecar before). */
+uint64_t wal_generation(const GV_WAL *wal);
+
+/** @brief Read the legacy "<wal_path>.ckptgen" sidecar of a pre-v5 WAL; 0 if missing or corrupt. */
+uint64_t wal_read_ckpt_gen(const char *wal_path);
+
 /**
  * @brief Count WAL records in a file (excluding header).
  */

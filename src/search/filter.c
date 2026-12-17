@@ -11,7 +11,7 @@
 #include "core/numfmt.h"
 #include "multimodal/metadata_index.h"
 
-#define GV_FILTER_ARENA_BYTES (64u * 1024u)
+#define GV_FILTER_ARENA_BYTES (2u * 1024u)
 #define GV_FILTER_MAX_DEPTH 64
 #define GV_FILTER_MAX_NODES 4096
 #define GV_FILTER_MAX_KEYS 16
@@ -105,6 +105,37 @@ typedef struct {
     GV_FilterTokenType type;
     char *text;
 } GV_FilterToken;
+
+/** @brief Length of the number literal -?digits[.digits][e[+-]digits] at @p s, 0 if malformed or run into an identifier. */
+static size_t filter_lex_number_len(const char *s) {
+    size_t i = 0, digits = 0;
+    if (s[i] == '-') i++;
+    while (isdigit((unsigned char)s[i])) { i++; digits++; }
+    if (s[i] == '.') {
+        i++;
+        while (isdigit((unsigned char)s[i])) { i++; digits++; }
+    }
+    if (digits == 0) return 0;
+    if (s[i] == 'e' || s[i] == 'E') {
+        size_t j = i + 1;
+        if (s[j] == '+' || s[j] == '-') j++;
+        if (!isdigit((unsigned char)s[j])) return 0;
+        while (isdigit((unsigned char)s[j])) j++;
+        i = j;
+    }
+    if (isalnum((unsigned char)s[i]) || s[i] == '_' || s[i] == '.') return 0;
+    return i;
+}
+
+/** @brief Parse a TOK_NUMBER token fully into a finite double; -1 for any other token or a partial/overflowing parse. */
+static int filter_tok_number(const GV_FilterToken *t, double *out) {
+    if (t->type != TOK_NUMBER || t->text == NULL) return -1;
+    char *end = NULL;
+    double v = gv_strtod_c(t->text, &end);
+    if (end == t->text || *end != '\0' || !isfinite(v)) return -1;
+    *out = v;
+    return 0;
+}
 
 typedef struct {
     GV_FilterLexer lexer;
@@ -241,13 +272,14 @@ static GV_FilterToken filter_lexer_next(GV_Arena *arena, GV_FilterLexer *lx) {
         return tok;
     }
 
-    if (c == '-' || isdigit((unsigned char)c)) {
+    if (c == '-' || c == '.' || isdigit((unsigned char)c)) {
         size_t start = lx->pos;
-        lx->pos++;
-        while (isdigit((unsigned char)lx->input[lx->pos]) || lx->input[lx->pos] == '.') {
-            lx->pos++;
+        size_t len = filter_lex_number_len(lx->input + start);
+        if (len == 0) {
+            tok.type = TOK_ERROR;
+            return tok;
         }
-        size_t len = lx->pos - start;
+        lx->pos += len;
         char *text = filter_alloc_text(arena, lx->input + start, len);
         if (!text) {
             tok.type = TOK_ERROR;
@@ -402,13 +434,12 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
     /* field BETWEEN lo AND hi - inclusive numeric range. */
     if (p->current.type == TOK_BETWEEN) {
         filter_parser_advance(p);
-        if (p->current.type != TOK_NUMBER) return NULL;
-        double lo = gv_strtod_c(p->current.text, NULL);
+        double lo, hi;
+        if (filter_tok_number(&p->current, &lo) != 0) return NULL;
         filter_parser_advance(p);
         if (p->current.type != TOK_AND) return NULL;
         filter_parser_advance(p);
-        if (p->current.type != TOK_NUMBER) return NULL;
-        double hi = gv_strtod_c(p->current.text, NULL);
+        if (filter_tok_number(&p->current, &hi) != 0) return NULL;
         filter_parser_advance(p);
         GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) return NULL;
@@ -426,8 +457,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         filter_parser_advance(p);
         double nums[3];
         for (int i = 0; i < 3; i++) {
-            if (p->current.type != TOK_NUMBER) return NULL;
-            nums[i] = gv_strtod_c(p->current.text, NULL);
+            if (filter_tok_number(&p->current, &nums[i]) != 0) return NULL;
             filter_parser_advance(p);
             if (i < 2) {
                 if (p->current.type != TOK_COMMA) return NULL;
@@ -453,8 +483,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         filter_parser_advance(p);
         double nums[4];
         for (int i = 0; i < 4; i++) {
-            if (p->current.type != TOK_NUMBER) return NULL;
-            nums[i] = gv_strtod_c(p->current.text, NULL);
+            if (filter_tok_number(&p->current, &nums[i]) != 0) return NULL;
             filter_parser_advance(p);
             if (i < 3) {
                 if (p->current.type != TOK_COMMA) return NULL;
@@ -534,6 +563,8 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         p->current.type != TOK_IDENT) {
         return NULL;
     }
+    double num = 0.0;
+    if (p->current.type == TOK_NUMBER && filter_tok_number(&p->current, &num) != 0) return NULL;
     char *val = p->current.text;
     p->current.text = NULL;
     GV_FilterTokenType vtype = p->current.type;
@@ -547,8 +578,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
     node->value = val;
     node->op = op;
     if (vtype == TOK_NUMBER) {
-        char *endptr = NULL;
-        node->numeric_value = gv_strtod_c(node->value, &endptr);
+        node->numeric_value = num;
         node->is_numeric = 1;
     } else {
         node->is_numeric = 0;
@@ -685,14 +715,6 @@ typedef struct {
     unsigned char resolved[GV_FILTER_MAX_KEYS];
 } GV_FilterEvalCtx;
 
-/** @brief First value stored under @p key in a metadata list, or NULL. */
-static const char *filter_meta_lookup(const GV_Metadata *m, const char *key) {
-    for (; m; m = m->next) {
-        if (m->key && m->key[0] == key[0] && strcmp(m->key, key) == 0) return m->value;
-    }
-    return NULL;
-}
-
 static void filter_value_parse(GV_FilterValue *fv) {
     if (fv->parsed) return;
     fv->parsed = 1;
@@ -786,13 +808,13 @@ static GV_FilterValue *filter_ctx_value(GV_FilterEvalCtx *ctx, const GV_FilterNo
     int slot = node->key_slot;
     if (slot < 0) {
         memset(scratch, 0, sizeof(*scratch));
-        scratch->val = filter_meta_lookup(ctx->meta, node->key);
+        scratch->val = metadata_find(ctx->meta, node->key);
         return scratch;
     }
     if (!ctx->resolved[slot]) {
         ctx->resolved[slot] = 1;
         memset(&ctx->slots[slot], 0, sizeof(ctx->slots[slot]));
-        ctx->slots[slot].val = filter_meta_lookup(ctx->meta, node->key);
+        ctx->slots[slot].val = metadata_find(ctx->meta, node->key);
     }
     return &ctx->slots[slot];
 }
@@ -853,11 +875,16 @@ typedef struct {
 } GV_FilterBitmapScan;
 
 /** @brief Union the posting of every indexed value of the node's key that satisfies the comparison. */
-static int filter_bitmap_visit(const char *value, const GV_IdBitmap *ids, void *ctx) {
+static int filter_bitmap_visit(const GV_MetadataIndexValue *value, const GV_IdBitmap *ids,
+                               void *ctx) {
     GV_FilterBitmapScan *scan = (GV_FilterBitmapScan *)ctx;
     GV_FilterValue fv;
     memset(&fv, 0, sizeof(fv));
-    fv.val = value;
+    fv.val = value->value;
+    fv.num = value->num;
+    fv.parsed = 1;
+    fv.has_num = (unsigned char)(value->has_num != 0);
+    fv.full_num = (unsigned char)(value->full_num != 0);
     if (filter_compare(scan->node, &fv) && gv_id_bitmap_or_into(scan->out, ids) != 0) {
         scan->failed = 1;
         return 1;
@@ -878,7 +905,7 @@ static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_Metad
         }
         GV_FilterBitmapScan scan = { node, gv_id_bitmap_create(), 0 };
         if (!scan.out) return NULL;
-        if (metadata_index_foreach_key(mi, node->key, filter_bitmap_visit, &scan) != 0 || scan.failed) {
+        if (metadata_index_foreach_key_parsed(mi, node->key, filter_bitmap_visit, &scan) != 0 || scan.failed) {
             gv_id_bitmap_free(scan.out);
             return NULL;
         }

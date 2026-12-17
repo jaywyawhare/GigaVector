@@ -32,7 +32,8 @@ static const GV_SparseDenseFusionConfig DEFAULT_CONFIG = {
     .dense_weight  = 0.5f,
     .rrf_k         = 60,
     .inputs_are_distances = 0,
-    .dense_metric  = GV_DISTANCE_EUCLIDEAN
+    .dense_metric  = GV_DISTANCE_EUCLIDEAN,
+    .sparse_epoch  = GV_SPARSE_EPOCH_UNCHECKED
 };
 
 void sparse_dense_fusion_config_init(GV_SparseDenseFusionConfig *config) {
@@ -135,6 +136,10 @@ int sparse_dense_search(void *sparse_index, void *dense_index,
     size_t sn = 0, dnn = 0;
     if (!sp || !dn || !lsr || !q) goto out;
 
+    const GV_Database *db = (const GV_Database *)dense_index;
+    int check_epoch = db && sparse_index && cfg.sparse_epoch != GV_SPARSE_EPOCH_UNCHECKED;
+    if (check_epoch && db_compaction_epoch(db) != cfg.sparse_epoch) goto out;
+
     if (sparse_index && sparse_term_count > 0) {
         if (!sparse_terms || !sparse_weights ||
             sdf_parse_terms(sparse_terms, sparse_weights, sparse_term_count, q) != 0) goto out;
@@ -146,13 +151,13 @@ int sparse_dense_search(void *sparse_index, void *dense_index,
         }
         sn = (size_t)n;
     }
-    if (dense_index && dense_query) {
-        const GV_Database *db = (const GV_Database *)dense_index;
+    if (db && dense_query) {
         if (dimension != database_dimension(db)) goto out;
         int n = db_search_ids(db, dense_query, fetch, dn, cfg.dense_metric);
         if (n < 0) goto out;
         dnn = (size_t)n;
     }
+    if (check_epoch && db_compaction_epoch(db) != cfg.sparse_epoch) goto out;
 
     rc = sparse_dense_fuse(sp, sn, dn, dnn, fused, k, &cfg);
     for (int i = 0; i < rc; i++) fused[i].distance = -fused[i].distance;

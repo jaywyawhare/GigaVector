@@ -7,6 +7,9 @@
 #include "core/types.h"
 #include "search/distance.h"
 
+/** Lists probed when a config or setter passes nprobe = 0. */
+#define GV_IVF_DEFAULT_NPROBE 4
+
 /** @brief Write the nearest (L2) centroid of each of the @p count rows of @p data to @p assign. */
 void ivf_assign_to_list(const float *data, size_t count, size_t dim,
                         const float *centroids, size_t nlist, int *assign);
@@ -23,20 +26,29 @@ int ivf_train_centroids(const float *data, size_t count, size_t dim,
                         size_t nlist, size_t iters, float *out_centroids);
 
 /**
+ * @brief Train @p m product-quantizer sub-codebooks of @p ksub centroids each over @p data.
+ *
+ * Sub-codebook j covers dimensions [j*dim/m, (j+1)*dim/m) and is written to
+ * out + j*ksub*(dim/m). With fewer rows than @p ksub the spare centroids are zero.
+ * @return 0 on success, -1 on OOM or invalid arguments.
+ */
+int ivf_train_codebooks(const float *data, size_t count, size_t dim, size_t m,
+                        size_t ksub, size_t iters, float *out);
+
+/** @brief Nearest of @p ksub @p dsub-dimensional codewords to @p sub (squared L2). */
+size_t ivf_nearest_codeword(const float *sub, const float *codebook, size_t ksub, size_t dsub);
+
+/**
  * @brief Copy @p data into a gv_alloc'd buffer, L2-normalising rows when @p use_cosine is set.
  * @return The caller-owned buffer, or NULL on OOM/overflow.
  */
 float *ivf_prepare_training_buffer(const float *data, size_t count, size_t dim,
                                    int use_cosine);
 
-/* Serialize one inverted-list entry to `out`: id, deleted flag, `dim` floats of
-   vector data, then write_metadata(). For variants that store raw floats;
-   quantizing variants write their payload then call write_metadata() directly. */
+/** @brief Serialize one raw-float entry: id, deleted flag, @p dim floats, then its metadata. */
 int ivf_write_entry(FILE *out, size_t id, int deleted, const GV_Vector *vec, size_t dim);
 
-/* Populate a GV_SearchResult from an inverted-list entry's stored vector: deep-
-   copies `vec` (data + metadata) into out->vector, and sets distance/id/flags.
-   Shared by the IVF variants' result assembly. */
+/** @brief Fill @p out with a deep copy of @p vec (data + metadata) and the given id/distance. */
 void ivf_fill_result(GV_SearchResult *out, const GV_Vector *vec, size_t id, float dist);
 
 /** @brief Store a*b in *out; returns 0, or -1 on size_t overflow. */
@@ -54,12 +66,21 @@ void ivf_normalize(float *v, size_t dim);
 /** @brief Return @p q, or its normalised copy in @p scratch when @p normalize is set. */
 const float *ivf_coarse_query(const float *q, size_t dim, int normalize, float *scratch);
 
-/** @brief Distance between two float arrays under metric @p type. */
-float ivf_vec_distance(const float *a, const float *b, size_t dim, GV_DistanceType type);
+/** @brief Resolve a configured nprobe: 0 means GV_IVF_DEFAULT_NPROBE, result clamped to [1, nlist]. */
+size_t ivf_resolve_nprobe(size_t nprobe, size_t nlist);
 
-/** @brief Write the ids of the @p nprobe centroids nearest @p query to @p out, nearest first; returns the count. */
+/** @brief Write the ids of the @p nprobe centroids nearest @p query (L2) to @p out, nearest first; returns the count. */
 size_t ivf_select_probes(const float *query, const float *centroids, size_t nlist,
                          size_t dim, size_t nprobe, size_t *out);
+
+/**
+ * @brief ivf_select_probes ranking centroids by angle when @p metric is COSINE, by L2 otherwise.
+ *
+ * Angle ranking is scale free, so a cosine query finds the right lists even when
+ * the centroids were trained on non-normalised data.
+ */
+size_t ivf_select_probes_metric(const float *query, const float *centroids, size_t nlist,
+                                size_t dim, size_t nprobe, GV_DistanceType metric, size_t *out);
 
 /** @brief Return 1 when @p metric is a known GV_DistanceType value. */
 int ivf_metric_valid(uint32_t metric);
@@ -68,8 +89,129 @@ int ivf_metric_valid(uint32_t metric);
 size_t ivf_assign_list(const float *vec, const float *centroids, size_t nlist, size_t dim,
                        int use_cosine);
 
-/** @brief Ids of the lists to probe for @p q as a gv_alloc'd array (count in *np), or NULL. */
+/**
+ * @brief Ids of the lists to probe for @p q as a gv_alloc'd array (count in *np), or NULL.
+ *
+ * COSINE queries rank centroids by angle; otherwise the query is normalised when
+ * @p use_cosine is set and centroids are ranked by L2. @p nprobe follows
+ * ivf_resolve_nprobe after the thread-local search override.
+ */
 size_t *ivf_probe_lists(const float *q, const float *centroids, size_t nlist, size_t dim,
-                        size_t nprobe, int normalize, size_t *np);
+                        size_t nprobe, int use_cosine, GV_DistanceType metric, size_t *np);
+
+/** Position of an entry inside an inverted list. */
+typedef struct {
+    size_t list;
+    size_t slot;
+} GV_IVFLoc;
+
+/** Dense id -> (list, slot) map giving IVF variants O(1) delete and update. */
+typedef struct {
+    GV_IVFLoc *loc;
+    size_t cap;
+} GV_IVFLocMap;
+
+/** @brief Grow @p m so ids up to @p id can be stored; returns 0 or -1 on OOM. */
+int ivf_loc_reserve(GV_IVFLocMap *m, size_t id);
+
+/** @brief Record that @p id lives at (@p list, @p slot); returns 0 or -1 on OOM. */
+int ivf_loc_set(GV_IVFLocMap *m, size_t id, size_t list, size_t slot);
+
+/** @brief Look up @p id; returns 0 and fills list/slot, or -1 when absent. */
+int ivf_loc_get(const GV_IVFLocMap *m, size_t id, size_t *list, size_t *slot);
+
+/** @brief Forget @p id. */
+void ivf_loc_clear(GV_IVFLocMap *m, size_t id);
+
+/** @brief Release the map. */
+void ivf_loc_free(GV_IVFLocMap *m);
+
+/** Inverted-list entry shared by the quantizing IVF variants (SQ8, TurboQuant). */
+typedef struct {
+    GV_Vector *vector;  /**< Owned full-precision vector (rerank + output). */
+    void *payload;      /**< Owned variant-specific code, freed by the set's payload_free. */
+    size_t id;
+    int deleted;
+} GV_IVFEntry;
+
+typedef struct {
+    GV_IVFEntry *items;
+    size_t size;
+    size_t cap;
+} GV_IVFEntryList;
+
+typedef void (*GV_IVFPayloadFree)(void *payload);
+
+/** Approximate (code-based) distance from the prepared query in @p ctx to @p e; NAN to skip. */
+typedef float (*GV_IVFApproxFn)(void *ctx, const GV_IVFEntry *e);
+
+/** Write an entry's payload between its floats and its metadata. */
+typedef int (*GV_IVFPayloadWrite)(void *ctx, FILE *out, const GV_IVFEntry *e);
+
+/** Produce an entry's payload on load (read it from @p in or rebuild it from @p data). */
+typedef int (*GV_IVFPayloadRead)(void *ctx, FILE *in, const float *data, void **payload);
+
+/** Centroids plus inverted lists of GV_IVFEntry with an id location map. */
+typedef struct {
+    size_t dim;
+    size_t nlist;
+    int use_cosine;
+    float *centroids;
+    GV_IVFEntryList *lists;
+    GV_IVFLocMap loc;
+    size_t live;
+    size_t next_id;
+    GV_IVFPayloadFree payload_free;
+} GV_IVFEntrySet;
+
+/** @brief Allocate centroids and @p nlist empty lists; returns 0 or -1. */
+int ivf_set_init(GV_IVFEntrySet *s, size_t dim, size_t nlist, int use_cosine,
+                 GV_IVFPayloadFree payload_free);
+
+/** @brief Free every entry, list and the centroids. */
+void ivf_set_free(GV_IVFEntrySet *s);
+
+/** @brief Append an entry to @p list taking ownership of @p vec and @p payload on success. */
+int ivf_set_add(GV_IVFEntrySet *s, size_t list, GV_Vector *vec, void *payload, size_t id, int deleted);
+
+/** @brief Entry with @p id (live or deleted) and its list in *list, or NULL. */
+GV_IVFEntry *ivf_set_find(GV_IVFEntrySet *s, size_t id, size_t *list);
+
+/** @brief Tombstone live entry @p id; returns 0, or -1 when absent or already deleted. */
+int ivf_set_delete(GV_IVFEntrySet *s, size_t id);
+
+/** @brief Move entry @p id to list @p target; on failure nothing changes. */
+int ivf_set_move(GV_IVFEntrySet *s, size_t id, size_t target);
+
+/** @brief List for @p vec under @p centroids (normalised first for cosine sets). */
+size_t ivf_set_assign(const GV_IVFEntrySet *s, const float *centroids, const float *vec);
+
+/** @brief Live vectors (normalised for cosine sets) as a gv_alloc'd count x dim buffer, or NULL. */
+float *ivf_set_snapshot_live(const GV_IVFEntrySet *s, size_t *out_count);
+
+/** @brief Replace the centroids and reassign every live entry, dropping tombstones; 0 or -1. */
+int ivf_set_apply_centroids(GV_IVFEntrySet *s, const float *centroids);
+
+/** @brief Mean squared L2 distance of live entries to their centroid. */
+float ivf_set_inertia(const GV_IVFEntrySet *s);
+
+/**
+ * @brief k-NN over the probed lists: rank by @p approx, rerank the best @p rerank exactly.
+ * @return result count, or -1 on error.
+ */
+int ivf_set_search(const GV_IVFEntrySet *s, const float *q, size_t k, size_t nprobe, size_t rerank,
+                   GV_DistanceType dt, const char *fk, const char *fv,
+                   GV_IVFApproxFn approx, void *ctx, GV_SearchResult *results);
+
+/** @brief Exact range search over the probed lists, nearest first; returns the count or -1. */
+int ivf_set_range_search(const GV_IVFEntrySet *s, const float *q, float radius, size_t max_results,
+                         size_t nprobe, GV_DistanceType dt, const char *fk, const char *fv,
+                         GV_SearchResult *results);
+
+/** @brief Write the list count and every entry; @p wp (may be NULL) writes each payload. */
+int ivf_set_save_lists(const GV_IVFEntrySet *s, FILE *out, GV_IVFPayloadWrite wp, void *ctx);
+
+/** @brief Read lists written by ivf_set_save_lists; @p rp produces each payload. */
+int ivf_set_load_lists(GV_IVFEntrySet *s, FILE *in, GV_IVFPayloadRead rp, void *ctx);
 
 #endif

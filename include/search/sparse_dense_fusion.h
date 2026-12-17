@@ -31,7 +31,11 @@ typedef struct {
     int   rrf_k;                     /**< RRF constant k (default 60). */
     int   inputs_are_distances;      /**< Non-zero when inputs are lower-is-better distances. */
     GV_DistanceType dense_metric;    /**< Metric of the dense distances (default EUCLIDEAN). */
+    uint64_t sparse_epoch;           /**< db_compaction_epoch() when the sparse index was built; GV_SPARSE_EPOCH_UNCHECKED (default) skips the check. */
 } GV_SparseDenseFusionConfig;
+
+/** Sentinel for GV_SparseDenseFusionConfig.sparse_epoch: do not verify slot numbering. */
+#define GV_SPARSE_EPOCH_UNCHECKED UINT64_MAX
 
 /**
  * @brief Initialise a fusion config with sensible defaults.
@@ -72,7 +76,9 @@ int sparse_dense_fuse(const GV_SearchResult *sparse_results, size_t sparse_count
  * @param dimension       Dense query dimension (must match the database).
  * @param k               Number of final results desired.
  * @param fused           Output (>= k elements); distance is the negated fused score.
- * @param config          Fusion configuration (NULL for defaults).
+ * @param config          Fusion configuration (NULL for defaults). When config->sparse_epoch is
+ *                        set, the call fails with -1 if the database compacted since then
+ *                        (learned-sparse doc indices are slot indices).
  * @return Number of results written, or -1 on error.
  */
 int sparse_dense_search(void *sparse_index, void *dense_index,

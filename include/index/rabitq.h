@@ -14,16 +14,20 @@ extern "C" {
 #endif
 
 /**
- * RaBitQ index: 1-bit randomised binary quantisation with exact-rerank.
+ * IVF-RaBitQ index: k-means coarse lists plus 1-bit RaBitQ residual codes, with exact rerank.
  *
- * Vectors are L2-normalised, randomly sign-flipped, Walsh-Hadamard
- * transformed (O(d log d)), then binarised.  Search uses XNOR+popcount
- * for an O(n·d/64) first-pass, then reranks the top candidates with
- * exact cosine on the stored float vectors.
+ * Each row stores sign(R((o - c) / ||o - c||)) for its list centroid c and a random
+ * orthogonal R (sign flips + Walsh-Hadamard rounds), plus ||o - c||, ||o|| and the code's
+ * projection x0.  Search probes the lists nearest the query, ranks their rows with the
+ * unbiased RaBitQ distance estimator and reranks the best candidates with exact distances.
+ * Centroids are trained lazily once the index holds enough rows; before that a single
+ * zero centroid is used.
  */
 typedef struct {
-    uint64_t seed;          /**< RNG seed for random sign vector (default: 42). */
-    size_t   rerank_factor; /**< Rerank top (rerank_factor * k) candidates; 0 = use 4. */
+    uint64_t seed;          /**< RNG seed for the random rotation (default: 42). */
+    size_t   rerank_factor; /**< Rerank top (rerank_factor * k) candidates; 0 = use 10. */
+    size_t   nlist;         /**< Coarse lists; 0 = sqrt(n), retrained as the index grows. */
+    size_t   nprobe;        /**< Lists probed per query; 0 = max(8, nlist / 8). */
 } GV_RaBitQConfig;
 
 void  *rabitq_create(size_t dimension, const GV_RaBitQConfig *config,
@@ -45,8 +49,9 @@ int    rabitq_update(void *index, size_t vector_index,
                      const float *new_data, size_t dimension);
 
 int    rabitq_save(const void *index, FILE *out, uint32_t version);
+/** @brief Load an index saved by rabitq_save (current or legacy format) into @p storage, or into a self-owned storage when NULL. */
 int    rabitq_load(void **index_ptr, FILE *in, size_t dimension,
-                   uint32_t version);
+                   uint32_t version, GV_SoAStorage *storage);
 
 size_t rabitq_count(const void *index);
 void   rabitq_destroy(void *index);

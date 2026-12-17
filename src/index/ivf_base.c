@@ -4,11 +4,14 @@
 #include <stdint.h>
 
 #include "index/ivf_base.h"
+#include "core/heap.h"
 #include "core/memory.h"
 #include "core/scope.h"
 #include "core/utils.h"
 #include "schema/vector.h"
 #include "schema/metadata.h"
+
+#define IVF_DIST_BLOCK 256u
 
 void ivf_fill_result(GV_SearchResult *out, const GV_Vector *vec, size_t id, float dist) {
     GV_Vector *copy = vector_create_from_data(vec->dimension, vec->data);
@@ -72,12 +75,6 @@ const float *ivf_coarse_query(const float *q, size_t dim, int normalize, float *
     return scratch;
 }
 
-float ivf_vec_distance(const float *a, const float *b, size_t dim, GV_DistanceType type) {
-    GV_Vector va = {.dimension = dim, .data = (float *)a, .metadata = NULL};
-    GV_Vector vb = {.dimension = dim, .data = (float *)b, .metadata = NULL};
-    return distance(&va, &vb, type);
-}
-
 float *ivf_prepare_training_buffer(const float *data, size_t count, size_t dim,
                                    int use_cosine) {
     size_t bytes;
@@ -91,123 +88,111 @@ float *ivf_prepare_training_buffer(const float *data, size_t count, size_t dim,
     return buf;
 }
 
-/** Nearest centroid of `vec` (L2, batch4 SIMD); writes the L2 distance to *out_dist when non-NULL. */
-static size_t ivf_argmin_centroid(const float *vec, const float *centroids, size_t nlist,
-                                  size_t dim, float *out_dist) {
+/** @brief Nearest of @p n contiguous rows to @p vec by squared L2; writes that distance to *out_d. */
+static size_t ivf_argmin_rows(const float *vec, const float *rows, size_t n, size_t dim, float *out_d) {
+    float d[IVF_DIST_BLOCK];
     float best = INFINITY;
     size_t best_i = 0;
-    size_t c = 0;
-    for (; c + 4 <= nlist; c += 4) {
-        float d[4];
-        gv_distance_batch4(vec, centroids + c * dim, centroids + (c + 1) * dim,
-                           centroids + (c + 2) * dim, centroids + (c + 3) * dim,
-                           dim, GV_DISTANCE_EUCLIDEAN, &d[0], &d[1], &d[2], &d[3]);
-        for (size_t j = 0; j < 4; ++j) {
-            if (d[j] < best) { best = d[j]; best_i = c + j; }
+    for (size_t base = 0; base < n; base += IVF_DIST_BLOCK) {
+        size_t m = n - base < IVF_DIST_BLOCK ? n - base : IVF_DIST_BLOCK;
+        gv_l2sq_rows(vec, rows + base * dim, m, dim, d);
+        for (size_t j = 0; j < m; ++j) {
+            if (d[j] < best) { best = d[j]; best_i = base + j; }
         }
     }
-    for (; c < nlist; ++c) {
-        float d = ivf_vec_distance(vec, centroids + c * dim, dim, GV_DISTANCE_EUCLIDEAN);
-        if (d < best) { best = d; best_i = c; }
-    }
-    if (out_dist) *out_dist = best;
+    if (out_d) *out_d = best;
     return best_i;
 }
 
 size_t ivf_nearest_centroid(const float *vec, const float *centroids,
                             size_t nlist, size_t dim) {
     if (nlist == 0) return 0;
-    return ivf_argmin_centroid(vec, centroids, nlist, dim, NULL);
+    return ivf_argmin_rows(vec, centroids, nlist, dim, NULL);
+}
+
+size_t ivf_nearest_codeword(const float *sub, const float *codebook, size_t ksub, size_t dsub) {
+    if (ksub == 0) return 0;
+    return ivf_argmin_rows(sub, codebook, ksub, dsub, NULL);
 }
 
 void ivf_assign_to_list(const float *data, size_t count, size_t dim,
                         const float *centroids, size_t nlist, int *assign) {
     for (size_t i = 0; i < count; i++) {
-        assign[i] = nlist ? (int)ivf_argmin_centroid(data + i * dim, centroids, nlist, dim, NULL) : -1;
+        assign[i] = nlist ? (int)ivf_argmin_rows(data + i * dim, centroids, nlist, dim, NULL) : -1;
     }
+}
+
+size_t ivf_resolve_nprobe(size_t nprobe, size_t nlist) {
+    if (nprobe == 0) nprobe = GV_IVF_DEFAULT_NPROBE;
+    if (nprobe > nlist) nprobe = nlist;
+    return nprobe;
 }
 
 typedef struct { float dist; size_t id; } IvfProbe;
 
-/** Restore the max-heap property (by dist) below position i. */
-static void ivf_probe_sift_down(IvfProbe *h, size_t n, size_t i) {
-    for (;;) {
-        size_t l = 2 * i + 1, r = l + 1, m = i;
-        if (l < n && h[l].dist > h[m].dist) m = l;
-        if (r < n && h[r].dist > h[m].dist) m = r;
-        if (m == i) return;
-        IvfProbe t = h[i]; h[i] = h[m]; h[m] = t;
-        i = m;
-    }
-}
+GV_HEAP_DEFINE(ivf_probe_heap, IvfProbe)
 
-/** Offer (dist,id) to a bounded max-heap holding the `cap` smallest entries. */
-static void ivf_probe_push(IvfProbe *h, size_t *n, size_t cap, float dist, size_t id) {
-    if (*n < cap) {
-        size_t i = (*n)++;
-        h[i].dist = dist; h[i].id = id;
-        while (i > 0) {
-            size_t p = (i - 1) / 2;
-            if (h[p].dist >= h[i].dist) break;
-            IvfProbe t = h[i]; h[i] = h[p]; h[p] = t;
-            i = p;
-        }
-    } else if (dist < h[0].dist) {
-        h[0].dist = dist; h[0].id = id;
-        ivf_probe_sift_down(h, *n, 0);
-    }
-}
-
-size_t ivf_select_probes(const float *query, const float *centroids, size_t nlist,
-                         size_t dim, size_t nprobe, size_t *out) {
+size_t ivf_select_probes_metric(const float *query, const float *centroids, size_t nlist,
+                                size_t dim, size_t nprobe, GV_DistanceType metric, size_t *out) {
     if (!query || !centroids || !out || nlist == 0 || nprobe == 0) return 0;
     if (nprobe > nlist) nprobe = nlist;
     IvfProbe stack_heap[64];
     IvfProbe *heap = nprobe <= 64 ? stack_heap : (IvfProbe *)gv_alloc(nprobe * sizeof(IvfProbe));
     if (!heap) return 0;
+    float d[IVF_DIST_BLOCK];
     size_t n = 0;
-    size_t c = 0;
-    for (; c + 4 <= nlist; c += 4) {
-        float d[4];
-        gv_distance_batch4(query, centroids + c * dim, centroids + (c + 1) * dim,
-                           centroids + (c + 2) * dim, centroids + (c + 3) * dim,
-                           dim, GV_DISTANCE_EUCLIDEAN, &d[0], &d[1], &d[2], &d[3]);
-        for (size_t j = 0; j < 4; ++j) ivf_probe_push(heap, &n, nprobe, d[j], c + j);
-    }
-    for (; c < nlist; ++c) {
-        ivf_probe_push(heap, &n, nprobe,
-                       ivf_vec_distance(query, centroids + c * dim, dim, GV_DISTANCE_EUCLIDEAN), c);
+    for (size_t base = 0; base < nlist; base += IVF_DIST_BLOCK) {
+        size_t m = nlist - base < IVF_DIST_BLOCK ? nlist - base : IVF_DIST_BLOCK;
+        if (metric == GV_DISTANCE_COSINE) {
+            gv_distance_rows(query, centroids + base * dim, m, dim, GV_DISTANCE_COSINE, d);
+        } else {
+            gv_l2sq_rows(query, centroids + base * dim, m, dim, d);
+        }
+        for (size_t j = 0; j < m; ++j) {
+            ivf_probe_heap_push(heap, &n, nprobe, (IvfProbe){isnan(d[j]) ? INFINITY : d[j], base + j});
+        }
     }
     size_t written = n;
     while (n > 0) {
         out[n - 1] = heap[0].id;
         heap[0] = heap[n - 1];
         n--;
-        if (n > 0) ivf_probe_sift_down(heap, n, 0);
+        if (n > 0) ivf_probe_heap_sift_down(heap, n, 0);
     }
     if (heap != stack_heap) gv_free(heap);
     return written;
 }
 
+size_t ivf_select_probes(const float *query, const float *centroids, size_t nlist,
+                         size_t dim, size_t nprobe, size_t *out) {
+    return ivf_select_probes_metric(query, centroids, nlist, dim, nprobe, GV_DISTANCE_EUCLIDEAN, out);
+}
+
 size_t ivf_assign_list(const float *vec, const float *centroids, size_t nlist, size_t dim,
                        int use_cosine) {
+    if (!use_cosine) return ivf_nearest_centroid(vec, centroids, nlist, dim);
     float stack_buf[256];
     float *scratch = dim <= 256 ? stack_buf : (float *)gv_alloc(dim * sizeof(float));
-    const float *cq = ivf_coarse_query(vec, dim, use_cosine, scratch);
+    if (!scratch) return ivf_nearest_centroid(vec, centroids, nlist, dim);
+    const float *cq = ivf_coarse_query(vec, dim, 1, scratch);
     size_t best = ivf_nearest_centroid(cq, centroids, nlist, dim);
     if (scratch != stack_buf) gv_free(scratch);
     return best;
 }
 
 size_t *ivf_probe_lists(const float *q, const float *centroids, size_t nlist, size_t dim,
-                        size_t nprobe, int normalize, size_t *np) {
+                        size_t nprobe, int use_cosine, GV_DistanceType metric, size_t *np) {
     if (gv_search_override_nprobe()) nprobe = gv_search_override_nprobe();
-    if (nprobe == 0) nprobe = 1;
-    if (nprobe > nlist) nprobe = nlist;
-    size_t *probes = (size_t *)gv_alloc(nprobe * sizeof(size_t));
+    nprobe = ivf_resolve_nprobe(nprobe, nlist);
+    size_t *probes = (size_t *)gv_alloc((nprobe ? nprobe : 1) * sizeof(size_t));
+    if (!probes) return NULL;
+    if (metric == GV_DISTANCE_COSINE || !use_cosine) {
+        *np = ivf_select_probes_metric(q, centroids, nlist, dim, nprobe, metric, probes);
+        return probes;
+    }
     float *scratch = (float *)gv_alloc(dim * sizeof(float));
-    if (!probes || !scratch) { gv_free(probes); gv_free(scratch); return NULL; }
-    const float *cq = ivf_coarse_query(q, dim, normalize, scratch);
+    if (!scratch) { gv_free(probes); return NULL; }
+    const float *cq = ivf_coarse_query(q, dim, 1, scratch);
     *np = ivf_select_probes(cq, centroids, nlist, dim, nprobe, probes);
     gv_free(scratch);
     return probes;
@@ -216,20 +201,13 @@ size_t *ivf_probe_lists(const float *q, const float *centroids, size_t nlist, si
 /** Squared L2 from `c` to every row of `data`, folded into mind[] as a running minimum. */
 static void ivf_update_min_dist(const float *data, size_t count, size_t dim,
                                 const float *c, float *mind) {
-    size_t i = 0;
-    for (; i + 4 <= count; i += 4) {
-        float d[4];
-        gv_distance_batch4(c, data + i * dim, data + (i + 1) * dim, data + (i + 2) * dim,
-                           data + (i + 3) * dim, dim, GV_DISTANCE_EUCLIDEAN,
-                           &d[0], &d[1], &d[2], &d[3]);
-        for (size_t j = 0; j < 4; ++j) {
-            float sq = d[j] * d[j];
-            if (sq < mind[i + j]) mind[i + j] = sq;
+    float d[IVF_DIST_BLOCK];
+    for (size_t base = 0; base < count; base += IVF_DIST_BLOCK) {
+        size_t m = count - base < IVF_DIST_BLOCK ? count - base : IVF_DIST_BLOCK;
+        gv_l2sq_rows(c, data + base * dim, m, dim, d);
+        for (size_t j = 0; j < m; ++j) {
+            if (d[j] < mind[base + j]) mind[base + j] = d[j];
         }
-    }
-    for (; i < count; ++i) {
-        float d = ivf_vec_distance(c, data + i * dim, dim, GV_DISTANCE_EUCLIDEAN);
-        if (d * d < mind[i]) mind[i] = d * d;
     }
 }
 
@@ -285,7 +263,7 @@ int ivf_train_centroids(const float *data, size_t count, size_t dim,
         for (size_t i = 0; i < count; i++) {
             const float *vec = data + i * dim;
             float d;
-            size_t c = ivf_argmin_centroid(vec, out_centroids, nlist, dim, &d);
+            size_t c = ivf_argmin_rows(vec, out_centroids, nlist, dim, &d);
             assign[i] = (int)c;
             mind[i] = d;
             double *s = sums + c * dim;
@@ -317,5 +295,416 @@ int ivf_train_centroids(const float *data, size_t count, size_t dim,
     gv_free(mind);
     gv_free(sums);
     gv_free(counts);
+    return 0;
+}
+
+int ivf_train_codebooks(const float *data, size_t count, size_t dim, size_t m,
+                        size_t ksub, size_t iters, float *out) {
+    if (!data || !out || count == 0 || m == 0 || ksub == 0 || dim % m != 0) return -1;
+    size_t dsub = dim / m;
+    size_t bytes;
+    if (ivf_mul3_size(count, dsub, sizeof(float), &bytes) != 0) return -1;
+    float *sub = (float *)gv_alloc(bytes);
+    if (!sub) return -1;
+    size_t k = ksub < count ? ksub : count;
+    int rc = 0;
+    for (size_t j = 0; j < m && rc == 0; ++j) {
+        for (size_t i = 0; i < count; ++i) {
+            memcpy(sub + i * dsub, data + i * dim + j * dsub, dsub * sizeof(float));
+        }
+        float *cb = out + j * ksub * dsub;
+        rc = ivf_train_centroids(sub, count, dsub, k, iters, cb);
+        for (size_t c = k; c < ksub; ++c) memcpy(cb + c * dsub, cb + (c % k) * dsub, dsub * sizeof(float));
+    }
+    gv_free(sub);
+    return rc;
+}
+
+int ivf_loc_reserve(GV_IVFLocMap *m, size_t id) {
+    if (id < m->cap) return 0;
+    size_t nc = m->cap ? m->cap : 1024;
+    while (nc <= id) {
+        if (nc > SIZE_MAX / 2 / sizeof(GV_IVFLoc)) return -1;
+        nc *= 2;
+    }
+    GV_IVFLoc *nl = (GV_IVFLoc *)gv_realloc(m->loc, nc * sizeof(GV_IVFLoc));
+    if (!nl) return -1;
+    memset(nl + m->cap, 0xFF, (nc - m->cap) * sizeof(GV_IVFLoc));
+    m->loc = nl;
+    m->cap = nc;
+    return 0;
+}
+
+int ivf_loc_set(GV_IVFLocMap *m, size_t id, size_t list, size_t slot) {
+    if (ivf_loc_reserve(m, id) != 0) return -1;
+    m->loc[id].list = list;
+    m->loc[id].slot = slot;
+    return 0;
+}
+
+int ivf_loc_get(const GV_IVFLocMap *m, size_t id, size_t *list, size_t *slot) {
+    if (id >= m->cap || m->loc[id].list == SIZE_MAX) return -1;
+    *list = m->loc[id].list;
+    *slot = m->loc[id].slot;
+    return 0;
+}
+
+void ivf_loc_clear(GV_IVFLocMap *m, size_t id) {
+    if (id < m->cap) m->loc[id].list = m->loc[id].slot = SIZE_MAX;
+}
+
+void ivf_loc_free(GV_IVFLocMap *m) {
+    gv_free(m->loc);
+    m->loc = NULL;
+    m->cap = 0;
+}
+
+int ivf_set_init(GV_IVFEntrySet *s, size_t dim, size_t nlist, int use_cosine,
+                 GV_IVFPayloadFree payload_free) {
+    memset(s, 0, sizeof(*s));
+    size_t cbytes;
+    if (dim == 0 || nlist == 0 || ivf_mul3_size(nlist, dim, sizeof(float), &cbytes) != 0) return -1;
+    s->dim = dim;
+    s->nlist = nlist;
+    s->use_cosine = use_cosine ? 1 : 0;
+    s->payload_free = payload_free;
+    s->centroids = (float *)gv_alloc(cbytes);
+    s->lists = (GV_IVFEntryList *)gv_calloc(nlist, sizeof(GV_IVFEntryList));
+    if (!s->centroids || !s->lists) {
+        gv_free(s->centroids);
+        gv_free(s->lists);
+        memset(s, 0, sizeof(*s));
+        return -1;
+    }
+    return 0;
+}
+
+/** @brief Free one entry's vector and payload. */
+static void ivf_entry_release(const GV_IVFEntrySet *s, GV_IVFEntry *e) {
+    vector_destroy(e->vector);
+    if (e->payload && s->payload_free) s->payload_free(e->payload);
+    e->vector = NULL;
+    e->payload = NULL;
+}
+
+/** @brief Free @p n lists and their entries. */
+static void ivf_lists_free(const GV_IVFEntrySet *s, GV_IVFEntryList *lists, size_t n) {
+    if (!lists) return;
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < lists[i].size; ++j) ivf_entry_release(s, &lists[i].items[j]);
+        gv_free(lists[i].items);
+    }
+    gv_free(lists);
+}
+
+void ivf_set_free(GV_IVFEntrySet *s) {
+    if (!s) return;
+    ivf_lists_free(s, s->lists, s->nlist);
+    gv_free(s->centroids);
+    ivf_loc_free(&s->loc);
+    memset(s, 0, sizeof(*s));
+}
+
+/** @brief Ensure @p l can hold one more entry. */
+static int ivf_list_reserve(GV_IVFEntryList *l) {
+    if (l->size < l->cap) return 0;
+    size_t nc = l->cap ? l->cap * 2 : 8;
+    if (nc < l->cap || nc > SIZE_MAX / sizeof(GV_IVFEntry)) return -1;
+    GV_IVFEntry *ni = (GV_IVFEntry *)gv_realloc(l->items, nc * sizeof(GV_IVFEntry));
+    if (!ni) return -1;
+    l->items = ni;
+    l->cap = nc;
+    return 0;
+}
+
+int ivf_set_add(GV_IVFEntrySet *s, size_t list, GV_Vector *vec, void *payload, size_t id, int deleted) {
+    if (!s || !vec || list >= s->nlist) return -1;
+    GV_IVFEntryList *l = &s->lists[list];
+    if (ivf_list_reserve(l) != 0 || ivf_loc_set(&s->loc, id, list, l->size) != 0) return -1;
+    l->items[l->size++] = (GV_IVFEntry){.vector = vec, .payload = payload, .id = id, .deleted = deleted ? 1 : 0};
+    if (!deleted) s->live++;
+    if (id >= s->next_id) s->next_id = id + 1;
+    return 0;
+}
+
+GV_IVFEntry *ivf_set_find(GV_IVFEntrySet *s, size_t id, size_t *list) {
+    size_t li, slot;
+    if (!s || ivf_loc_get(&s->loc, id, &li, &slot) != 0) return NULL;
+    if (li >= s->nlist || slot >= s->lists[li].size || s->lists[li].items[slot].id != id) return NULL;
+    if (list) *list = li;
+    return &s->lists[li].items[slot];
+}
+
+int ivf_set_delete(GV_IVFEntrySet *s, size_t id) {
+    GV_IVFEntry *e = ivf_set_find(s, id, NULL);
+    if (!e || e->deleted) return -1;
+    e->deleted = 1;
+    s->live--;
+    return 0;
+}
+
+int ivf_set_move(GV_IVFEntrySet *s, size_t id, size_t target) {
+    size_t li, slot;
+    if (!s || target >= s->nlist || ivf_loc_get(&s->loc, id, &li, &slot) != 0) return -1;
+    if (li == target) return 0;
+    GV_IVFEntryList *dst = &s->lists[target];
+    if (ivf_list_reserve(dst) != 0) return -1;
+    GV_IVFEntryList *src = &s->lists[li];
+    dst->items[dst->size] = src->items[slot];
+    s->loc.loc[id].list = target;
+    s->loc.loc[id].slot = dst->size;
+    dst->size++;
+    size_t last = src->size - 1;
+    if (slot != last) {
+        src->items[slot] = src->items[last];
+        s->loc.loc[src->items[slot].id].slot = slot;
+    }
+    src->size--;
+    return 0;
+}
+
+size_t ivf_set_assign(const GV_IVFEntrySet *s, const float *centroids, const float *vec) {
+    return ivf_assign_list(vec, centroids, s->nlist, s->dim, s->use_cosine);
+}
+
+float *ivf_set_snapshot_live(const GV_IVFEntrySet *s, size_t *out_count) {
+    if (!s || !out_count) return NULL;
+    size_t bytes;
+    if (s->live == 0 || ivf_mul3_size(s->live, s->dim, sizeof(float), &bytes) != 0) return NULL;
+    float *buf = (float *)gv_alloc(bytes);
+    if (!buf) return NULL;
+    size_t pos = 0;
+    for (size_t c = 0; c < s->nlist; ++c) {
+        const GV_IVFEntryList *l = &s->lists[c];
+        for (size_t j = 0; j < l->size && pos < s->live; ++j) {
+            if (l->items[j].deleted) continue;
+            float *dst = buf + pos * s->dim;
+            memcpy(dst, l->items[j].vector->data, s->dim * sizeof(float));
+            if (s->use_cosine) ivf_normalize(dst, s->dim);
+            pos++;
+        }
+    }
+    *out_count = pos;
+    return buf;
+}
+
+int ivf_set_apply_centroids(GV_IVFEntrySet *s, const float *centroids) {
+    if (!s || !centroids) return -1;
+    GV_IVFEntryList *nl = (GV_IVFEntryList *)gv_calloc(s->nlist, sizeof(GV_IVFEntryList));
+    if (!nl) return -1;
+    size_t *target = s->live ? (size_t *)gv_alloc(s->live * sizeof(size_t)) : NULL;
+    if (s->live && !target) { gv_free(nl); return -1; }
+    size_t pos = 0;
+    for (size_t c = 0; c < s->nlist; ++c) {
+        const GV_IVFEntryList *l = &s->lists[c];
+        for (size_t j = 0; j < l->size; ++j) {
+            if (l->items[j].deleted) continue;
+            size_t t = ivf_set_assign(s, centroids, l->items[j].vector->data);
+            target[pos++] = t;
+            nl[t].cap++;
+        }
+    }
+    for (size_t t = 0; t < s->nlist; ++t) {
+        if (nl[t].cap == 0) continue;
+        nl[t].items = (GV_IVFEntry *)gv_alloc(nl[t].cap * sizeof(GV_IVFEntry));
+        if (!nl[t].items) {
+            for (size_t u = 0; u < t; ++u) gv_free(nl[u].items);
+            gv_free(nl);
+            gv_free(target);
+            return -1;
+        }
+    }
+    pos = 0;
+    for (size_t c = 0; c < s->nlist; ++c) {
+        GV_IVFEntryList *l = &s->lists[c];
+        for (size_t j = 0; j < l->size; ++j) {
+            GV_IVFEntry *e = &l->items[j];
+            if (e->deleted) {
+                ivf_loc_clear(&s->loc, e->id);
+                ivf_entry_release(s, e);
+                continue;
+            }
+            size_t t = target[pos++];
+            s->loc.loc[e->id].list = t;
+            s->loc.loc[e->id].slot = nl[t].size;
+            nl[t].items[nl[t].size++] = *e;
+        }
+        gv_free(l->items);
+    }
+    gv_free(target);
+    gv_free(s->lists);
+    s->lists = nl;
+    memcpy(s->centroids, centroids, s->nlist * s->dim * sizeof(float));
+    return 0;
+}
+
+float ivf_set_inertia(const GV_IVFEntrySet *s) {
+    if (!s) return -1.0f;
+    float *scratch = (float *)gv_alloc(s->dim * sizeof(float));
+    if (!scratch) return -1.0f;
+    double sum = 0.0;
+    size_t count = 0;
+    for (size_t c = 0; c < s->nlist; ++c) {
+        const float *centroid = s->centroids + c * s->dim;
+        const GV_IVFEntryList *l = &s->lists[c];
+        for (size_t j = 0; j < l->size; ++j) {
+            if (l->items[j].deleted) continue;
+            const float *v = ivf_coarse_query(l->items[j].vector->data, s->dim, s->use_cosine, scratch);
+            sum += (double)gv_l2sq_raw(v, centroid, s->dim);
+            count++;
+        }
+    }
+    gv_free(scratch);
+    return count ? (float)(sum / (double)count) : 0.0f;
+}
+
+typedef struct {
+    float dist;
+    const GV_IVFEntry *entry;
+} IvfSetItem;
+
+GV_HEAP_DEFINE(ivf_set_heap, IvfSetItem)
+
+/** @brief Pop @p heap into @p out in ascending distance order. */
+static void ivf_set_heap_drain(IvfSetItem *heap, size_t n, IvfSetItem *out) {
+    for (size_t i = n; i > 0; --i) {
+        out[i - 1] = heap[0];
+        heap[0] = heap[i - 1];
+        if (i - 1 > 0) ivf_set_heap_sift_down(heap, i - 1, 0);
+    }
+}
+
+int ivf_set_search(const GV_IVFEntrySet *s, const float *q, size_t k, size_t nprobe, size_t rerank,
+                   GV_DistanceType dt, const char *fk, const char *fv,
+                   GV_IVFApproxFn approx, void *ctx, GV_SearchResult *results) {
+    if (!s || !q || !results || !approx) return -1;
+    if (k == 0 || s->live == 0) return 0;
+    size_t cap = rerank > k ? rerank : k;
+    size_t np = 0;
+    size_t *probes = ivf_probe_lists(q, s->centroids, s->nlist, s->dim, nprobe, s->use_cosine, dt, &np);
+    IvfSetItem *heap = (IvfSetItem *)gv_alloc(cap * sizeof(IvfSetItem));
+    IvfSetItem *cand = (IvfSetItem *)gv_alloc(cap * sizeof(IvfSetItem));
+    if (!probes || !heap || !cand) {
+        gv_free(probes); gv_free(heap); gv_free(cand);
+        return -1;
+    }
+    size_t hn = 0;
+    for (size_t p = 0; p < np; ++p) {
+        const GV_IVFEntryList *l = &s->lists[probes[p]];
+        for (size_t j = 0; j < l->size; ++j) {
+            const GV_IVFEntry *e = &l->items[j];
+            if (e->deleted || !metadata_match(e->vector->metadata, fk, fv)) continue;
+            float d = approx(ctx, e);
+            if (isnan(d)) continue;
+            ivf_set_heap_push(heap, &hn, cap, (IvfSetItem){d, e});
+        }
+    }
+    gv_free(probes);
+    size_t found = hn;
+    ivf_set_heap_drain(heap, hn, cand);
+    gv_free(heap);
+
+    size_t window = found;
+    if (rerank > 0) {
+        size_t rr = rerank < k ? k : rerank;
+        if (rr > found) rr = found;
+        for (size_t i = 0; i < rr; ++i) {
+            float d = gv_distance_raw(q, cand[i].entry->vector->data, s->dim, dt);
+            if (!isnan(d)) cand[i].dist = d;
+        }
+        window = rr;
+    }
+    size_t out = window < k ? window : k;
+    for (size_t i = 0; i < out; ++i) {
+        size_t minj = i;
+        for (size_t j = i + 1; j < window; ++j) {
+            if (cand[j].dist < cand[minj].dist) minj = j;
+        }
+        IvfSetItem t = cand[i]; cand[i] = cand[minj]; cand[minj] = t;
+        ivf_fill_result(&results[i], cand[i].entry->vector, cand[i].entry->id, cand[i].dist);
+    }
+    gv_free(cand);
+    return (int)out;
+}
+
+int ivf_set_range_search(const GV_IVFEntrySet *s, const float *q, float radius, size_t max_results,
+                         size_t nprobe, GV_DistanceType dt, const char *fk, const char *fv,
+                         GV_SearchResult *results) {
+    if (!s || !q || !results) return -1;
+    if (max_results == 0 || s->live == 0) return 0;
+    size_t np = 0;
+    size_t *probes = ivf_probe_lists(q, s->centroids, s->nlist, s->dim, nprobe, s->use_cosine, dt, &np);
+    IvfSetItem *heap = (IvfSetItem *)gv_alloc(max_results * sizeof(IvfSetItem));
+    if (!probes || !heap) {
+        gv_free(probes); gv_free(heap);
+        return -1;
+    }
+    size_t hn = 0;
+    for (size_t p = 0; p < np; ++p) {
+        const GV_IVFEntryList *l = &s->lists[probes[p]];
+        for (size_t j = 0; j < l->size; ++j) {
+            const GV_IVFEntry *e = &l->items[j];
+            if (e->deleted || !metadata_match(e->vector->metadata, fk, fv)) continue;
+            float d = gv_distance_raw(q, e->vector->data, s->dim, dt);
+            if (isnan(d) || d > radius) continue;
+            ivf_set_heap_push(heap, &hn, max_results, (IvfSetItem){d, e});
+        }
+    }
+    gv_free(probes);
+    size_t n = hn;
+    for (size_t i = n; i > 0; --i) {
+        ivf_fill_result(&results[i - 1], heap[0].entry->vector, heap[0].entry->id, heap[0].dist);
+        heap[0] = heap[i - 1];
+        if (i - 1 > 0) ivf_set_heap_sift_down(heap, i - 1, 0);
+    }
+    gv_free(heap);
+    return (int)n;
+}
+
+int ivf_set_save_lists(const GV_IVFEntrySet *s, FILE *out, GV_IVFPayloadWrite wp, void *ctx) {
+    if (write_u32(out, (uint32_t)s->nlist) != 0) return -1;
+    for (size_t i = 0; i < s->nlist; ++i) {
+        const GV_IVFEntryList *l = &s->lists[i];
+        if (write_u32(out, (uint32_t)l->size) != 0) return -1;
+        for (size_t j = 0; j < l->size; ++j) {
+            const GV_IVFEntry *e = &l->items[j];
+            if (write_u32(out, (uint32_t)e->id) != 0 || write_u32(out, (uint32_t)e->deleted) != 0) return -1;
+            if (fwrite(e->vector->data, sizeof(float), s->dim, out) != s->dim) return -1;
+            if (wp && wp(ctx, out, e) != 0) return -1;
+            if (write_metadata(out, e->vector->metadata) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+int ivf_set_load_lists(GV_IVFEntrySet *s, FILE *in, GV_IVFPayloadRead rp, void *ctx) {
+    uint32_t num_lists = 0;
+    if (read_u32(in, &num_lists) != 0 || num_lists != s->nlist) return -1;
+    size_t min_entry;
+    if (ivf_mul_size(s->dim, sizeof(float), &min_entry) != 0) return -1;
+    min_entry += 8;
+    for (size_t i = 0; i < s->nlist; ++i) {
+        uint32_t list_count = 0;
+        if (read_u32(in, &list_count) != 0) return -1;
+        size_t need;
+        if (ivf_mul_size(list_count, min_entry, &need) != 0 || !ivf_load_sizes_plausible(in, 0, need, 1)) return -1;
+        for (uint32_t j = 0; j < list_count; ++j) {
+            uint32_t id = 0, deleted = 0;
+            if (read_u32(in, &id) != 0 || read_u32(in, &deleted) != 0 || deleted > 1) return -1;
+            size_t li, slot;
+            if (ivf_loc_get(&s->loc, id, &li, &slot) == 0) return -1;
+            GV_Vector *vec = vector_create(s->dim);
+            if (!vec) return -1;
+            if (fread(vec->data, sizeof(float), s->dim, in) != s->dim) { vector_destroy(vec); return -1; }
+            void *payload = NULL;
+            if (rp && rp(ctx, in, vec->data, &payload) != 0) { vector_destroy(vec); return -1; }
+            if (read_metadata_into_vector(in, vec) != 0 ||
+                ivf_set_add(s, i, vec, payload, id, (int)deleted) != 0) {
+                if (payload && s->payload_free) s->payload_free(payload);
+                vector_destroy(vec);
+                return -1;
+            }
+        }
+    }
     return 0;
 }

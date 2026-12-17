@@ -47,19 +47,25 @@ int vector_set_metadata(GV_Vector *vector, const char *key, const char *value) {
     return 0;
 }
 
-const char *vector_get_metadata(const GV_Vector *vector, const char *key) {
-    if (vector == NULL || key == NULL) {
+/** @brief Value for @p key in the metadata list @p meta, or NULL when absent. */
+const char *metadata_find(const GV_Metadata *meta, const char *key) {
+    if (key == NULL) {
         return NULL;
     }
-
-    GV_Metadata *current = vector->metadata;
-    while (current != NULL) {
-        if (strcmp(current->key, key) == 0) {
-            return current->value;
+    for (const GV_Metadata *m = meta; m != NULL; m = m->next) {
+        if (m->key != NULL && m->key[0] == key[0] && strcmp(m->key, key) == 0) {
+            return m->value;
         }
-        current = current->next;
     }
     return NULL;
+}
+
+/** @brief Value for @p key on @p vector, or NULL when absent. */
+const char *vector_get_metadata(const GV_Vector *vector, const char *key) {
+    if (vector == NULL) {
+        return NULL;
+    }
+    return metadata_find(vector->metadata, key);
 }
 
 int vector_remove_metadata(GV_Vector *vector, const char *key) {
@@ -113,35 +119,6 @@ void metadata_free(GV_Metadata *meta) {
         gv_free(current);
         current = next;
     }
-}
-
-GV_Metadata *metadata_from_keys_values(const char **keys, const char **values, size_t count) {
-    GV_Metadata *head = NULL;
-    GV_Metadata **tail = &head;
-    for (size_t i = 0; i < count; i++) {
-        GV_Metadata *item = gv_alloc(sizeof(GV_Metadata));
-        if (!item) {
-            metadata_free(head);
-            return NULL;
-        }
-        item->key = gv_dup_cstr(keys[i]);
-        if (!item->key) {
-            gv_free(item);
-            metadata_free(head);
-            return NULL;
-        }
-        item->value = gv_dup_cstr(values[i]);
-        if (!item->value) {
-            gv_free(item->key);
-            gv_free(item);
-            metadata_free(head);
-            return NULL;
-        }
-        item->next = NULL;
-        *tail = item;
-        tail = &item->next;
-    }
-    return head;
 }
 
 int read_metadata_into_vector(FILE *in, GV_Vector *vector) {

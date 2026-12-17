@@ -49,7 +49,7 @@ int main(void) {
     char path_buf[512];
     gv_test_make_temp_path(path_buf, sizeof(path_buf), "test_identity_seam", ".db");
     const char *path = path_buf;
-    char idspath[256];
+    char idspath[528];
     snprintf(idspath, sizeof(idspath), "%s.ids", path);
     gv_test_remove_db(path);
 

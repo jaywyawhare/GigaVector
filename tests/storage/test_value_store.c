@@ -79,6 +79,14 @@ int main(void) {
     ASSERT(get_eq(vs, 1, "one"), "key 1 correct after GC");
     ASSERT(get_eq(vs, 2, "TWO-updated"), "key 2 correct after GC");
     ASSERT(get_eq(vs, 150, "val-150"), "bulk key correct after GC");
+    {
+        int all_ok = 1;
+        for (uint64_t k = 100; k < 200; k++) {
+            char v[32]; snprintf(v, sizeof v, "val-%llu", (unsigned long long)k);
+            if (!get_eq(vs, k, v)) all_ok = 0;
+        }
+        ASSERT(all_ok, "every bulk key remapped correctly after GC");
+    }
     { void *b=NULL; size_t l=0; ASSERT(value_store_get(vs, 3, &b, &l) == -1, "deleted key still gone after GC"); gv_free(b); }
     value_store_close(vs);
 

@@ -71,6 +71,7 @@ typedef struct {
     const float *queries;
     GV_SearchResult *results;
     uint64_t *latency_us;
+    int *counts;
     size_t qcount;
     size_t chunk;
     size_t k;
@@ -87,18 +88,22 @@ static void db_batch_search_task(void *ctx, size_t task) {
     size_t end = begin + job->chunk < job->qcount ? begin + job->chunk : job->qcount;
     GV_SearchOverride prev = gv_search_override_set(job->override);
     for (size_t i = begin; i < end; i++) {
-        gv_tls_arena_reset();
+        size_t mark = gv_tls_arena_mark();
         uint64_t t0 = db_get_time_us();
         int r = db_search_exec_locked(job->db, job->queries + i * dim, job->k,
                                       job->results + i * job->k, &job->spec);
         job->latency_us[i] = db_get_time_us() - t0;
+        gv_tls_arena_rewind(mark);
+        if (job->counts != NULL) job->counts[i] = r > 0 ? r : 0;
         if (r < 0) __atomic_store_n(&job->error, 1, __ATOMIC_RELAXED);
     }
     gv_search_override_restore(prev);
 }
 
-int db_search_batch(const GV_Database *db, const float *queries, size_t qcount, size_t k,
-                       GV_SearchResult *results, GV_DistanceType distance_type) {
+/** @brief Shared body of db_search_batch and db_search_batch_ids; returns the total hit count. */
+static int db_search_batch_run(const GV_Database *db, const float *queries, size_t qcount, size_t k,
+                               GV_SearchResult *results, GV_DistanceType distance_type,
+                               int materialize, int *counts) {
     if (db == NULL || queries == NULL || results == NULL || qcount == 0 || k == 0) {
         return -1;
     }
@@ -112,6 +117,7 @@ int db_search_batch(const GV_Database *db, const float *queries, size_t qcount, 
     job.db = db;
     job.queries = queries;
     job.results = results;
+    job.counts = counts;
     job.qcount = qcount;
     job.k = k;
     job.override = (GV_SearchOverride){ .ef_search = gv_search_override_ef(),
@@ -125,6 +131,7 @@ int db_search_batch(const GV_Database *db, const float *queries, size_t qcount, 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
     __atomic_add_fetch(&((GV_Database *)db)->total_queries, qcount, __ATOMIC_RELAXED);
     db_search_spec_init(&job.spec, db, distance_type);
+    job.spec.materialize = materialize;
     gv_search_pool_run(ntasks, db_batch_search_task, &job);
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
 
@@ -135,12 +142,30 @@ int db_search_batch(const GV_Database *db, const float *queries, size_t qcount, 
         gv_search_results_free(results, qcount * k);
         return -1;
     }
-    if (db->tiering_enabled && db->tiered_storage) {
-        for (size_t i = 0; i < qcount * k; i++) {
-            if (results[i].vector) gv_db_record_vector_access((GV_Database *)db, results[i].id);
+    size_t total = 0;
+    for (size_t q = 0; q < qcount; q++) {
+        size_t hits = 0;
+        if (counts != NULL) {
+            hits = (size_t)counts[q];
+        } else {
+            while (hits < k && results[q * k + hits].vector != NULL) hits++;
         }
+        db_note_accesses(db, results + q * k, (int)hits);
+        total += hits;
     }
-    return (int)(qcount * k);
+    if (counts == NULL) return (int)(qcount * k);
+    return (int)(total > (size_t)INT32_MAX ? INT32_MAX : total);
+}
+
+int db_search_batch(const GV_Database *db, const float *queries, size_t qcount, size_t k,
+                       GV_SearchResult *results, GV_DistanceType distance_type) {
+    return db_search_batch_run(db, queries, qcount, k, results, distance_type, 1, NULL);
+}
+
+int db_search_batch_ids(const GV_Database *db, const float *queries, size_t qcount, size_t k,
+                        GV_SearchResult *results, GV_DistanceType distance_type, int *counts) {
+    if (counts == NULL) return -1;
+    return db_search_batch_run(db, queries, qcount, k, results, distance_type, 0, counts);
 }
 
 void gv_search_results_free(GV_SearchResult *results, size_t count) {
@@ -149,6 +174,10 @@ void gv_search_results_free(GV_SearchResult *results, size_t count) {
         if (results[i].vector) {
             vector_destroy((GV_Vector *)results[i].vector);
             results[i].vector = NULL;
+        }
+        if (results[i].is_sparse && results[i].sparse_vector) {
+            sparse_vector_destroy((GV_SparseVector *)results[i].sparse_vector);
+            results[i].sparse_vector = NULL;
         }
     }
 }
@@ -248,10 +277,11 @@ static int db_radius_ok(float radius, GV_DistanceType metric) {
     return radius >= 0.0f || metric == GV_DISTANCE_DOT_PRODUCT;
 }
 
+
 /** @brief Shared body of both range searches. */
 static int db_range_run(const GV_Database *db, const float *query_data, float radius,
                         GV_SearchResult *results, size_t max_results, GV_DistanceType distance_type,
-                        const char *filter_key, const char *filter_value) {
+                        const char *filter_key, const char *filter_value, int materialize) {
     if (db == NULL || query_data == NULL || results == NULL || max_results == 0 ||
         !db_radius_ok(radius, distance_type)) {
         return -1;
@@ -262,12 +292,14 @@ static int db_range_run(const GV_Database *db, const float *query_data, float ra
         spec.filter_key = filter_key;
         spec.filter_value = filter_value;
     }
-    gv_tls_arena_reset();
+    spec.materialize = materialize;
+    size_t mark = gv_tls_arena_mark();
     uint64_t start_us = db_get_time_us();
     pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
     __atomic_add_fetch(&((GV_Database *)db)->total_range_queries, 1, __ATOMIC_RELAXED);
     int r = db_range_exec_locked(db, query_data, radius, results, max_results, &spec);
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
+    gv_tls_arena_rewind(mark);
     db_record_latency((GV_Database *)db, db_get_time_us() - start_us, 0);
     db_note_accesses(db, results, r);
     return r;
@@ -275,7 +307,12 @@ static int db_range_run(const GV_Database *db, const float *query_data, float ra
 
 int db_range_search(const GV_Database *db, const float *query_data, float radius,
                        GV_SearchResult *results, size_t max_results, GV_DistanceType distance_type) {
-    return db_range_run(db, query_data, radius, results, max_results, distance_type, NULL, NULL);
+    return db_range_run(db, query_data, radius, results, max_results, distance_type, NULL, NULL, 1);
+}
+
+int db_range_search_ids(const GV_Database *db, const float *query_data, float radius,
+                        GV_SearchResult *results, size_t max_results, GV_DistanceType distance_type) {
+    return db_range_run(db, query_data, radius, results, max_results, distance_type, NULL, NULL, 0);
 }
 
 int db_range_search_filtered(const GV_Database *db, const float *query_data, float radius,
@@ -283,5 +320,5 @@ int db_range_search_filtered(const GV_Database *db, const float *query_data, flo
                                  GV_DistanceType distance_type,
                                  const char *filter_key, const char *filter_value) {
     return db_range_run(db, query_data, radius, results, max_results, distance_type,
-                        filter_key, filter_value);
+                        filter_key, filter_value, 1);
 }

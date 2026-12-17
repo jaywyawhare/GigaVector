@@ -38,6 +38,7 @@ static int test_sparse_basic_insert_search(void) {
     float q_values[2] = {1.0f, 2.0f};
     GV_SearchResult res[2] = {0};
     int n = db_search_sparse(db, q_indices, q_values, 2, 2, res, GV_DISTANCE_DOT_PRODUCT);
+    if (n > 0) gv_search_results_free(res, (size_t)n);
     if (n < 0) {
         db_close(db);
         return 0;
@@ -59,8 +60,9 @@ static int test_sparse_cosine_distance(void) {
     
     uint32_t q_indices[3] = {0, 10, 50};
     float q_values[3] = {1.0f, 2.0f, 3.0f};
-    GV_SearchResult res[1];
+    GV_SearchResult res[1] = {0};
     int n = db_search_sparse(db, q_indices, q_values, 3, 1, res, GV_DISTANCE_COSINE);
+    if (n > 0) gv_search_results_free(res, (size_t)n);
     ASSERT(n == 1, "cosine search returned result");
     
     db_close(db);
@@ -82,8 +84,9 @@ static int test_sparse_metadata(void) {
     
     uint32_t q_indices[3] = {0, 10, 50};
     float q_values[3] = {1.0f, 2.0f, 3.0f};
-    GV_SearchResult res[1];
+    GV_SearchResult res[1] = {0};
     int n = db_search_sparse(db, q_indices, q_values, 3, 1, res, GV_DISTANCE_DOT_PRODUCT);
+    if (n > 0) gv_search_results_free(res, (size_t)n);
     ASSERT(n >= 0, "search returned result");
     
     db_close(db);
@@ -111,8 +114,9 @@ static int test_sparse_large_dataset(void) {
     
     uint32_t q_indices[3] = {0, 10, 20};
     float q_values[3] = {1.0f, 1.0f, 1.0f};
-    GV_SearchResult res[5];
+    GV_SearchResult res[5] = {0};
     int n = db_search_sparse(db, q_indices, q_values, 3, 5, res, GV_DISTANCE_DOT_PRODUCT);
+    if (n > 0) gv_search_results_free(res, (size_t)n);
     ASSERT(n >= 0, "search in large dataset");
     
     db_close(db);
@@ -136,6 +140,7 @@ static int test_sparse_empty_query(void) {
     float q_values[0];
     GV_SearchResult res[1] = {0};
     int n = db_search_sparse(db, q_indices, q_values, 0, 1, res, GV_DISTANCE_DOT_PRODUCT);
+    if (n > 0) gv_search_results_free(res, (size_t)n);
     if (n < 0) {
         db_close(db);
         return 0;
@@ -178,8 +183,9 @@ static int test_sparse_persistence(void) {
     
     uint32_t q_indices[3] = {0, 10, 50};
     float q_values[3] = {1.0f, 2.0f, 3.0f};
-    GV_SearchResult res[1];
+    GV_SearchResult res[1] = {0};
     int n = db_search_sparse(db2, q_indices, q_values, 3, 1, res, GV_DISTANCE_DOT_PRODUCT);
+    if (n > 0) gv_search_results_free(res, (size_t)n);
     ASSERT(n >= 0, "search after reload");
     
     db_close(db2);

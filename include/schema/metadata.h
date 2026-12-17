@@ -30,6 +30,15 @@ int vector_set_metadata(GV_Vector *vector, const char *key, const char *value);
 const char *vector_get_metadata(const GV_Vector *vector, const char *key);
 
 /**
+ * @brief Look up @p key in a metadata list.
+ *
+ * @param meta List head; NULL is an empty list.
+ * @param key Key to find; NULL returns NULL.
+ * @return The stored value string (owned by the list), or NULL if absent.
+ */
+const char *metadata_find(const GV_Metadata *meta, const char *key);
+
+/**
  * @brief Remove a metadata entry by key.
  *
  * @param vector Target vector; must be non-NULL.
@@ -44,16 +53,6 @@ int vector_remove_metadata(GV_Vector *vector, const char *key);
  * @param vector Target vector; must be non-NULL.
  */
 void vector_clear_metadata(GV_Vector *vector);
-
-/**
- * @brief Create metadata from key-value pairs.
- *
- * @param keys Array of key strings.
- * @param values Array of value strings.
- * @param count Number of key-value pairs.
- * @return New metadata linked list, or NULL on failure.
- */
-GV_Metadata *metadata_from_keys_values(const char **keys, const char **values, size_t count);
 
 /**
  * @brief Free a metadata linked list.

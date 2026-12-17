@@ -6,6 +6,7 @@
 #include "index/kdtree.h"
 #include "storage/soa_storage.h"
 #include "schema/vector.h"
+#include "schema/metadata.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -164,6 +165,97 @@ static int test_kdtree_degenerate_chain_no_recursion(void) {
     return 0;
 }
 
+/** Update relinks the node without tombstoning the row: the row stays live at its new position. */
+static int test_kdtree_update_keeps_vector(void) {
+    GV_SoAStorage *storage = soa_storage_create(2, 0);
+    ASSERT(storage != NULL, "storage");
+    GV_KDNode *root = NULL;
+    for (size_t i = 0; i < 20; i++) {
+        float p[2] = { (float)i, (float)(i % 5) };
+        ASSERT(soa_storage_add(storage, p, NULL) == i, "add");
+        ASSERT(kdtree_insert(&root, storage, i, 0) == 0, "insert");
+    }
+    float moved[2] = { 100.0f, 100.0f };
+    ASSERT(kdtree_update(&root, storage, 7, moved) == 0, "update");
+    ASSERT(soa_storage_is_deleted(storage, 7) == 0, "updated row is not tombstoned");
+    ASSERT(soa_storage_get_data(storage, 7)[0] == 100.0f, "row holds the new data");
+
+    GV_Vector qv = { .dimension = 2, .data = moved, .metadata = NULL };
+    GV_SearchResult res[1];
+    int got = kdtree_knn_search(root, storage, &qv, 1, res, GV_DISTANCE_EUCLIDEAN);
+    ASSERT(got == 1 && res[0].id == 7 && res[0].distance < 1e-5f, "row found at its new position");
+    vector_destroy((GV_Vector *)res[0].vector);
+
+    float old_pos[2] = { 7.0f, 2.0f };
+    qv.data = old_pos;
+    got = kdtree_knn_search(root, storage, &qv, 1, res, GV_DISTANCE_EUCLIDEAN);
+    ASSERT(got == 1 && res[0].id != 7, "old position no longer matches row 7");
+    vector_destroy((GV_Vector *)res[0].vector);
+
+    ASSERT(kdtree_update(&root, storage, 7, old_pos) == 0, "second update");
+    got = kdtree_knn_search(root, storage, &qv, 1, res, GV_DISTANCE_EUCLIDEAN);
+    ASSERT(got == 1 && res[0].id == 7, "row moved back");
+    vector_destroy((GV_Vector *)res[0].vector);
+
+    ASSERT(kdtree_delete(&root, storage, 3) == 0, "delete");
+    ASSERT(kdtree_update(&root, storage, 3, moved) == -1, "update of a deleted row fails");
+
+    kdtree_destroy_recursive(root);
+    soa_storage_destroy(storage);
+    return 0;
+}
+
+/** Save/load keeps row ids, tombstones and metadata, and the rebuilt tree finds every live row. */
+static int test_kdtree_save_load_keeps_ids(void) {
+    const size_t n = 300;
+    GV_SoAStorage *storage = soa_storage_create(3, 0);
+    ASSERT(storage != NULL, "storage");
+    GV_KDNode *root = NULL;
+    unsigned int s = 9u;
+    for (size_t i = 0; i < n; i++) {
+        float p[3];
+        for (int j = 0; j < 3; j++) { s = s * 1664525u + 1013904223u; p[j] = (float)(s >> 8) / 65536.0f; }
+        GV_Vector holder = { .dimension = 3, .data = NULL, .metadata = NULL };
+        char val[16];
+        snprintf(val, sizeof(val), "v%zu", i);
+        ASSERT(vector_set_metadata(&holder, "tag", val) == 0, "metadata");
+        ASSERT(soa_storage_add(storage, p, holder.metadata) == i, "add");
+        ASSERT(kdtree_insert(&root, storage, i, 0) == 0, "insert");
+    }
+    for (size_t i = 0; i < n; i += 4) ASSERT(kdtree_delete(&root, storage, i) == 0, "delete");
+
+    FILE *f = tmpfile();
+    ASSERT(f != NULL, "tmpfile");
+    ASSERT(kdtree_save_recursive(root, storage, f, 7) == 0, "save");
+    rewind(f);
+    GV_SoAStorage *ls = soa_storage_create(3, 0);
+    GV_KDNode *loaded = NULL;
+    ASSERT(ls != NULL && kdtree_load_recursive(&loaded, ls, f, 3, 7) == 0, "load");
+    fclose(f);
+    ASSERT(ls->count == n, "every row (live and deleted) keeps its slot");
+
+    for (size_t i = 0; i < n; i++) {
+        ASSERT(soa_storage_is_deleted(ls, i) == (i % 4 == 0), "tombstone kept");
+        ASSERT(memcmp(soa_storage_get_data(ls, i), soa_storage_get_data(storage, i), 3 * sizeof(float)) == 0,
+               "row data kept at the same id");
+        if (i % 4 == 0) continue;
+        GV_Vector qv = { .dimension = 3, .data = (float *)soa_storage_get_data(ls, i), .metadata = NULL };
+        GV_SearchResult res[1];
+        int got = kdtree_knn_search(loaded, ls, &qv, 1, res, GV_DISTANCE_EUCLIDEAN);
+        ASSERT(got == 1 && res[0].id == i, "rebuilt tree returns the original id");
+        char want[16];
+        snprintf(want, sizeof(want), "v%zu", i);
+        ASSERT(res[0].vector && strcmp(vector_get_metadata(res[0].vector, "tag"), want) == 0, "metadata kept");
+        vector_destroy((GV_Vector *)res[0].vector);
+    }
+
+    kdtree_destroy_recursive(loaded);
+    kdtree_destroy_recursive(root);
+    soa_storage_destroy(ls);
+    soa_storage_destroy(storage);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -177,6 +269,8 @@ int main(void) {
         {"kdtree_range_below_deleted_root", test_kdtree_range_below_deleted_root},
         {"kdtree_load_rejects_bad_axis", test_kdtree_load_rejects_bad_axis},
         {"kdtree_degenerate_chain_no_recursion", test_kdtree_degenerate_chain_no_recursion},
+        {"kdtree_update_keeps_vector", test_kdtree_update_keeps_vector},
+        {"kdtree_save_load_keeps_ids", test_kdtree_save_load_keeps_ids},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

@@ -116,6 +116,46 @@ int main(void) {
         vlog_close(vl);
     }
 
+    /* ---- torn tail: a zero-extended record and trailing garbage are cut on reopen ---- */
+    {
+        remove(PATH);
+        vl = vlog_open(PATH);
+        uint64_t o1 = 0, o2 = 0;
+        ASSERT(vlog_append(vl, "first", 5, &o1) == 0 && vlog_append(vl, "second", 6, &o2) == 0,
+               "torn: two records appended");
+        uint64_t good_size = vlog_size(vl);
+        vlog_close(vl);
+
+        FILE *f = fopen(PATH, "ab");
+        unsigned char torn[8 + 10];
+        memset(torn, 0, sizeof(torn));
+        torn[0] = 10;
+        torn[4] = 0x5A;
+        fwrite(torn, 1, sizeof(torn), f);
+        fwrite("\x01\x02\x03", 1, 3, f);
+        fclose(f);
+
+        vl = vlog_open(PATH);
+        ASSERT(vl != NULL, "torn: reopen succeeds despite bad tail");
+        ASSERT(vl && vlog_record_count(vl) == 2, "torn: only the two good records counted");
+        ASSERT(vl && vlog_size(vl) == good_size, "torn: write position at last good record");
+        f = fopen(PATH, "rb");
+        fseek(f, 0, SEEK_END);
+        ASSERT((uint64_t)ftell(f) == good_size, "torn: file truncated at last good record");
+        fclose(f);
+        uint64_t o3 = 0;
+        ASSERT(vl && vlog_append(vl, "third", 5, &o3) == 0 && o3 == good_size, "torn: append reuses torn space");
+        vlog_close(vl);
+
+        vl = vlog_open(PATH);
+        ASSERT(vl && vlog_record_count(vl) == 3, "torn: reopen after append sees three records");
+        void *buf = NULL; size_t len = 0;
+        ASSERT(vl && vlog_read(vl, o3, &buf, &len) == 0 && len == 5 && memcmp(buf, "third", 5) == 0,
+               "torn: appended record readable");
+        gv_free(buf);
+        vlog_close(vl);
+    }
+
     free(bigbuf);
     remove(PATH);
     printf(failures ? "\nSOME VLOG TESTS FAILED (%d)\n" : "\nALL VLOG TESTS PASSED\n", failures);

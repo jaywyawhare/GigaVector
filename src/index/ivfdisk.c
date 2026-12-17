@@ -6,7 +6,8 @@
 #include "index/ivfdisk.h"
 #include "core/scope.h"
 #include "core/memory.h"
-#include "core/compat.h"   /* gv_rename_replace (atomic publish on Windows) */
+#include "core/compat.h"
+#include "core/atomic_file.h"
 
 #include <float.h>
 #include <math.h>
@@ -16,6 +17,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
 #endif
 
 #include "core/heap.h"
@@ -54,6 +56,7 @@ typedef struct {
 #define GV_HEAD_WAL_ADD       1u
 #define GV_HEAD_WAL_UPDATE    2u
 #define GV_HEAD_WAL_SPLIT     3u
+#define GV_HEAD_WAL_HDR_BYTES 17u
 
 #define GV_IVFDISK_HEAD_WAL_CKPT_BYTES_DEFAULT (10u * 1024u * 1024u)
 #define GV_IVFDISK_HEAD_CKPT_INTERVAL_SEC_DEFAULT 300u
@@ -83,17 +86,34 @@ struct GV_IVFDiskIndex {
 static int ivfdisk_head_wal_file_size(GV_IVFDiskIndex *index, size_t *out_bytes);
 int ivfdisk_head_checkpoint_if_needed(GV_IVFDiskIndex *index);
 
-static float ivfdisk_dist_raw(const float *query, const float *vec, size_t dim,
-                              GV_DistanceType metric)
+/** @brief Flush @p f and force its contents to stable storage. */
+static int ivfdisk_fsync_stream(FILE *f)
 {
-    GV_Vector qv, vv;
-    qv.data = (float *)query;
-    qv.dimension = dim;
-    qv.metadata = NULL;
-    vv.data = (float *)vec;
-    vv.dimension = dim;
-    vv.metadata = NULL;
-    return distance(&qv, &vv, metric);
+    if (fflush(f) != 0) return -1;
+#ifdef _WIN32
+    return _commit(_fileno(f)) == 0 ? 0 : -1;
+#else
+    return fsync(fileno(f)) == 0 ? 0 : -1;
+#endif
+}
+
+/** @brief Truncate the open stream @p f to @p len bytes and make the new size durable. */
+static int ivfdisk_truncate_stream(FILE *f, long len)
+{
+    if (fflush(f) != 0) return -1;
+#ifdef _WIN32
+    if (_chsize(_fileno(f), len) != 0) return -1;
+#else
+    if (ftruncate(fileno(f), (off_t)len) != 0) return -1;
+#endif
+    return ivfdisk_fsync_stream(f);
+}
+
+/** @brief Build "<data_dir>/<name>" into @p out; -1 when it does not fit. */
+static int ivfdisk_path(const GV_IVFDiskIndex *index, const char *name, char *out, size_t cap)
+{
+    int n = snprintf(out, cap, "%s/%s", index->data_dir, name);
+    return (n < 0 || (size_t)n >= cap) ? -1 : 0;
 }
 
 static int ivfdisk_head_over_cap(const GV_IVFDiskIndex *idx, uint64_t head_id)
@@ -168,64 +188,90 @@ static int ivfdisk_ensure_loc(GV_IVFDiskIndex *idx, size_t vector_id)
     IVFDiskVectorLoc *tmp =
         (IVFDiskVectorLoc *)gv_realloc(idx->vector_locs, new_cap * sizeof(IVFDiskVectorLoc));
     if (!tmp) return -1;
-    memset(tmp + idx->vector_loc_cap, 0,
-           (new_cap - idx->vector_loc_cap) * sizeof(IVFDiskVectorLoc));
+    for (size_t i = idx->vector_loc_cap; i < new_cap; ++i) {
+        tmp[i].head_id = 0;
+        tmp[i].secondary_head_id = GV_IVFDISK_NO_SECONDARY_HEAD;
+        tmp[i].version = 0;
+        tmp[i].deleted = 0;
+    }
     idx->vector_locs = tmp;
     idx->vector_loc_cap = new_cap;
     return 0;
 }
 
-static void ivfdisk_record_loc(GV_IVFDiskIndex *idx, size_t vector_id,
-                               uint64_t head_id, uint64_t secondary_head_id,
-                               uint32_t version, int deleted)
+static int ivfdisk_record_loc(GV_IVFDiskIndex *idx, size_t vector_id,
+                              uint64_t head_id, uint64_t secondary_head_id,
+                              uint32_t version, int deleted)
 {
-    if (ivfdisk_ensure_loc(idx, vector_id) != 0) return;
+    if (ivfdisk_ensure_loc(idx, vector_id) != 0) return -1;
     idx->vector_locs[vector_id].head_id = head_id;
     idx->vector_locs[vector_id].secondary_head_id = secondary_head_id;
     idx->vector_locs[vector_id].version = version;
     idx->vector_locs[vector_id].deleted = (uint8_t)(deleted ? 1 : 0);
+    return 0;
 }
 
+/** @brief Location of a live vector, or NULL when @p vector_id is unknown or deleted. */
+static IVFDiskVectorLoc *ivfdisk_live_loc(const GV_IVFDiskIndex *idx, size_t vector_id)
+{
+    if (vector_id >= idx->vector_loc_cap) return NULL;
+    IVFDiskVectorLoc *loc = &idx->vector_locs[vector_id];
+    if (loc->version == 0 || loc->deleted) return NULL;
+    return loc;
+}
+
+/** @brief Drop the centroid graph so probing falls back to an exact centroid scan until it is rebuilt. */
+static void ivfdisk_drop_head_hnsw(GV_IVFDiskIndex *idx)
+{
+    if (idx->head_hnsw) {
+        gv_hnsw_destroy(idx->head_hnsw);
+        idx->head_hnsw = NULL;
+    }
+}
+
+/** @brief Build the centroid HNSW into a fresh graph and swap it in only once it is complete. */
 static int ivfdisk_build_head_hnsw(GV_IVFDiskIndex *idx)
 {
     if (!idx || !idx->trained) return -1;
     if (!idx->config.use_hnsw_head) return 0;
 
-    if (idx->head_hnsw) {
-        gv_hnsw_destroy(idx->head_hnsw);
-        idx->head_hnsw = NULL;
-    }
-
     GV_HNSWConfig hcfg;
     memset(&hcfg, 0, sizeof(hcfg));
     hcfg.M = 16;
     hcfg.efConstruction = 200;
-    hcfg.efSearch = idx->config.nprobe * 8;
+    hcfg.efSearch = ivf_resolve_nprobe(idx->config.nprobe, idx->config.nlist) * 8;
     if (hcfg.efSearch < 64) hcfg.efSearch = 64;
     hcfg.distance_type = GV_DISTANCE_EUCLIDEAN;
 
-    idx->head_hnsw = gv_hnsw_create(idx->dimension, &hcfg, NULL);
-    if (!idx->head_hnsw) return -1;
+    void *graph = gv_hnsw_create(idx->dimension, &hcfg, NULL);
+    if (!graph) return -1;
 
     for (size_t c = 0; c < idx->config.nlist; ++c) {
-        if (gv_hnsw_insert_raw(idx->head_hnsw, idx->centroids + c * idx->dimension,
+        if (gv_hnsw_insert_raw(graph, idx->centroids + c * idx->dimension,
                                idx->dimension) != 0) {
-            gv_hnsw_destroy(idx->head_hnsw);
-            idx->head_hnsw = NULL;
+            gv_hnsw_destroy(graph);
             return -1;
         }
     }
+    ivfdisk_drop_head_hnsw(idx);
+    idx->head_hnsw = graph;
     return 0;
 }
 
-static int ivfdisk_select_probe_heads(const GV_IVFDiskIndex *idx, const float *query,
-                                      IVFDiskHeadDist *heads, size_t *out_probe)
+/** @brief Probe count for one search: thread-local override first, then the configured nprobe. */
+static size_t ivfdisk_probe_count(const GV_IVFDiskIndex *idx)
 {
-    size_t probe = gv_search_override_nprobe() ? gv_search_override_nprobe() : idx->config.nprobe;
-    if (probe == 0) probe = 1;
-    if (probe > idx->config.nlist) probe = idx->config.nlist;
+    size_t o = gv_search_override_nprobe();
+    return ivf_resolve_nprobe(o ? o : idx->config.nprobe, idx->config.nlist);
+}
 
-    if (idx->head_hnsw) {
+static int ivfdisk_select_probe_heads(const GV_IVFDiskIndex *idx, const float *query,
+                                      GV_DistanceType metric, IVFDiskHeadDist *heads,
+                                      size_t *out_probe)
+{
+    size_t probe = ivfdisk_probe_count(idx);
+
+    if (idx->head_hnsw && metric != GV_DISTANCE_COSINE) {
         GV_Vector qv;
         qv.data = (float *)query;
         qv.dimension = idx->dimension;
@@ -237,28 +283,23 @@ static int ivfdisk_select_probe_heads(const GV_IVFDiskIndex *idx, const float *q
 
         int found = gv_hnsw_search(idx->head_hnsw, &qv, probe, hres,
                                    GV_DISTANCE_EUCLIDEAN, NULL, NULL);
-        if (found <= 0) {
-            for (size_t i = 0; i < probe; ++i) {
+        if (found > 0) {
+            for (int i = 0; i < found; ++i) {
+                heads[i].head_id = hres[i].id;
+                heads[i].dist = hres[i].distance;
                 vector_destroy((GV_Vector *)hres[i].vector);
             }
             gv_free(hres);
-            return -1;
-        }
-        for (int i = 0; i < found; ++i) {
-            heads[i].head_id = hres[i].id;
-            heads[i].dist = hres[i].distance;
-        }
-        *out_probe = (size_t)found;
-        for (int i = 0; i < found; ++i) {
-            vector_destroy((GV_Vector *)hres[i].vector);
+            *out_probe = (size_t)found;
+            return 0;
         }
         gv_free(hres);
-        return 0;
     }
 
-    size_t *ids = (size_t *)gv_alloc(probe * sizeof(size_t));
+    size_t np = 0;
+    size_t *ids = ivf_probe_lists(query, idx->centroids, idx->config.nlist, idx->dimension,
+                                  idx->config.nprobe, 0, metric, &np);
     if (!ids) return -1;
-    size_t np = ivf_select_probes(query, idx->centroids, idx->config.nlist, idx->dimension, probe, ids);
     for (size_t i = 0; i < np; ++i) {
         heads[i].head_id = ids[i];
         heads[i].dist = 0.f;
@@ -273,6 +314,12 @@ typedef struct {
     uint64_t head_id;
 } IVFDiskRebuildCtx;
 
+/**
+ * @brief Fold one on-disk entry into the location map.
+ *
+ * The highest version wins; a live copy of that same version in a second head is
+ * a border replica and becomes the secondary location.
+ */
 static int ivfdisk_rebuild_visit(void *ctx, const GV_PostingEntry *entry)
 {
     IVFDiskRebuildCtx *rc = (IVFDiskRebuildCtx *)ctx;
@@ -281,10 +328,19 @@ static int ivfdisk_rebuild_visit(void *ctx, const GV_PostingEntry *entry)
     if (ivfdisk_ensure_loc(rc->index, vid) != 0) return -1;
 
     IVFDiskVectorLoc *loc = &rc->index->vector_locs[vid];
-    if (entry->version >= loc->version) {
+    int deleted = (entry->flags & GV_POSTING_FLAG_DELETED) ? 1 : 0;
+    if (entry->version > loc->version) {
         loc->version = entry->version;
         loc->head_id = rc->head_id;
-        loc->deleted = (entry->flags & GV_POSTING_FLAG_DELETED) ? 1 : 0;
+        loc->secondary_head_id = GV_IVFDISK_NO_SECONDARY_HEAD;
+        loc->deleted = (uint8_t)deleted;
+    } else if (entry->version == loc->version) {
+        if (deleted) {
+            loc->deleted = 1;
+        } else if (!loc->deleted && rc->head_id != loc->head_id &&
+                   loc->secondary_head_id == GV_IVFDISK_NO_SECONDARY_HEAD) {
+            loc->secondary_head_id = rc->head_id;
+        }
     }
     return 0;
 }
@@ -303,27 +359,51 @@ static int ivfdisk_collect_visit(void *ctx, const GV_PostingEntry *entry)
 {
     IVFDiskSearchCtx *sc = (IVFDiskSearchCtx *)ctx;
     if (!entry || !entry->data || (entry->flags & GV_POSTING_FLAG_DELETED)) return 0;
+    if (entry->dimension != sc->dimension) return 0;
 
     size_t vid = (size_t)entry->vector_id;
     if (sc->index && vid < sc->index->vector_loc_cap) {
         const IVFDiskVectorLoc *loc = &sc->index->vector_locs[vid];
-        if (loc->deleted || entry->version < loc->version) return 0;
+        if (loc->deleted || entry->version != loc->version) return 0;
     }
-    float dist = ivfdisk_dist_raw(sc->query, entry->data, sc->dimension, sc->metric);
+    float dist = gv_distance_raw(sc->query, entry->data, sc->dimension, sc->metric);
     if (isnan(dist)) return 0;
     if (*sc->heap_size == sc->heap_cap && dist >= sc->heap[0].dist) return 0;
     for (size_t i = 0; i < *sc->heap_size; ++i) {
-        if (sc->heap[i].id == (size_t)entry->vector_id) return 0;
+        if (sc->heap[i].id == vid) return 0;
     }
 
     ivfdisk_heap_push(sc->heap, sc->heap_size, sc->heap_cap,
-                      (IVFDiskHeapItem){ .dist = dist, .id = (size_t)entry->vector_id });
+                      (IVFDiskHeapItem){ .dist = dist, .id = vid });
     return 0;
 }
 
+/** @brief Segment parameters for new entries: SQ8 for live payloads when configured, float otherwise. */
+static GV_PostingSegmentParams ivfdisk_segment_params(const GV_IVFDiskIndex *index, uint8_t flags)
+{
+    GV_PostingSegmentParams params = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
+    if (index->config.use_sq8 && !(flags & GV_POSTING_FLAG_DELETED)) {
+        params.payload_type = GV_POSTING_PAYLOAD_SQ8;
+    }
+    return params;
+}
+
+/** @brief Append @p n entries to @p head_id as one segment. */
+static int ivfdisk_append_entries(GV_IVFDiskIndex *index, uint64_t head_id,
+                                  const GV_PostingWriteEntry *entries, size_t n, uint8_t flags)
+{
+    GV_PostingSegmentParams params = ivfdisk_segment_params(index, flags);
+    if (params.payload_type == GV_POSTING_PAYLOAD_FLOAT) {
+        return posting_catalog_append_segment(index->catalog, head_id, entries, n,
+                                              index->dimension) == 0 ? 0 : -1;
+    }
+    return posting_catalog_append_segment_ex(index->catalog, head_id, entries, n,
+                                             index->dimension, &params) == 0 ? 0 : -1;
+}
+
 static int ivfdisk_append_entry(GV_IVFDiskIndex *index, uint64_t head_id,
-                                const float *data, size_t dimension, size_t vector_id,
-                                uint32_t version, uint8_t flags, int bump_total)
+                                const float *data, size_t vector_id,
+                                uint32_t version, uint8_t flags)
 {
     GV_PostingWriteEntry entry = {
         .vector_id = (uint64_t)vector_id,
@@ -332,25 +412,66 @@ static int ivfdisk_append_entry(GV_IVFDiskIndex *index, uint64_t head_id,
         .data = data,
         .codes = NULL
     };
+    return ivfdisk_append_entries(index, head_id, &entry, 1, flags);
+}
 
-    GV_PostingSegmentParams params = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
-    if (index->config.use_sq8 && !(flags & GV_POSTING_FLAG_DELETED)) {
-        params.payload_type = GV_POSTING_PAYLOAD_SQ8;
-    }
+/** @brief Append a delete marker for @p vector_id to @p head_id (zero payload). */
+static int ivfdisk_tombstone_head(GV_IVFDiskIndex *index, uint64_t head_id, size_t vector_id,
+                                  uint32_t version)
+{
+    float *zbuf = (float *)gv_calloc(index->dimension, sizeof(float));
+    if (!zbuf) return -1;
+    int rc = ivfdisk_append_entry(index, head_id, zbuf, vector_id, version,
+                                  GV_POSTING_FLAG_DELETED);
+    gv_free(zbuf);
+    return rc;
+}
 
-    int rc;
-    if (params.payload_type == GV_POSTING_PAYLOAD_FLOAT) {
-        rc = posting_catalog_append_segment(index->catalog, head_id, &entry, 1, dimension);
-    } else {
-        rc = posting_catalog_append_segment_ex(index->catalog, head_id, &entry, 1,
-                                               dimension, &params);
+/** @brief Tombstone every head holding the copy described by @p old at @p version. */
+static int ivfdisk_tombstone_copies(GV_IVFDiskIndex *index, size_t vector_id,
+                                    const IVFDiskVectorLoc *old, uint32_t version)
+{
+    int rc = ivfdisk_tombstone_head(index, old->head_id, vector_id, version);
+    if (old->secondary_head_id != GV_IVFDISK_NO_SECONDARY_HEAD &&
+        old->secondary_head_id != old->head_id &&
+        ivfdisk_tombstone_head(index, old->secondary_head_id, vector_id, version) != 0) {
+        rc = -1;
     }
-    if (rc != 0) return -1;
+    return rc;
+}
 
-    if (!(flags & GV_POSTING_FLAG_DELETED) && bump_total) {
-        index->total_count++;
+/**
+ * @brief Write @p data for @p vector_id to @p heads, superseding any live copy.
+ *
+ * New copies are appended first at a version above the tombstones that then retire
+ * the previous copy, so a reader or a crash at any point sees either the old copy or
+ * the new one and the map rebuild picks the new copy regardless of visit order.
+ */
+static int ivfdisk_write_copies(GV_IVFDiskIndex *index, size_t vector_id, const float *data,
+                                const uint64_t *heads, size_t nh)
+{
+    IVFDiskVectorLoc old = { 0, GV_IVFDISK_NO_SECONDARY_HEAD, 0, 0 };
+    int had_live = 0;
+    uint32_t base = 0;
+    if (vector_id < index->vector_loc_cap) {
+        old = index->vector_locs[vector_id];
+        base = old.version;
+        had_live = old.version > 0 && !old.deleted;
     }
-    return 0;
+    if (base > UINT32_MAX - 2) return -1;
+    uint32_t live_ver = had_live ? base + 2 : base + 1;
+
+    if (ivfdisk_ensure_loc(index, vector_id) != 0) return -1;
+    if (ivfdisk_append_entry(index, heads[0], data, vector_id, live_ver, 0) != 0) return -1;
+    uint64_t secondary = GV_IVFDISK_NO_SECONDARY_HEAD;
+    if (nh > 1 && heads[1] != heads[0] &&
+        ivfdisk_append_entry(index, heads[1], data, vector_id, live_ver, 0) == 0) {
+        secondary = heads[1];
+    }
+    (void)ivfdisk_record_loc(index, vector_id, heads[0], secondary, live_ver, 0);
+
+    if (had_live && ivfdisk_tombstone_copies(index, vector_id, &old, base + 1) != 0) return -1;
+    return (nh > 1 && heads[1] != heads[0] && secondary == GV_IVFDISK_NO_SECONDARY_HEAD) ? -1 : 0;
 }
 
 void ivfdisk_config_init(GV_IVFDiskConfig *config)
@@ -358,7 +479,7 @@ void ivfdisk_config_init(GV_IVFDiskConfig *config)
     if (!config) return;
     memset(config, 0, sizeof(*config));
     config->nlist = 64;
-    config->nprobe = 4;
+    config->nprobe = GV_IVF_DEFAULT_NPROBE;
     config->train_iters = 15;
     config->cache_size_mb = 64;
     config->sector_size = GV_DISK_SECTOR_SIZE_DEFAULT;
@@ -379,8 +500,8 @@ GV_IVFDiskIndex *ivfdisk_create(size_t dimension, const GV_IVFDiskConfig *config
     ivfdisk_config_init(&cfg);
     if (config) cfg = *config;
     if (!cfg.data_dir || !*cfg.data_dir) return NULL;
-    if (cfg.nprobe > cfg.nlist) cfg.nprobe = cfg.nlist;
     if (cfg.nlist == 0) return NULL;
+    cfg.nprobe = ivf_resolve_nprobe(cfg.nprobe, cfg.nlist);
     if (cfg.head_wal_checkpoint_bytes == 0) {
         cfg.head_wal_checkpoint_bytes = GV_IVFDISK_HEAD_WAL_CKPT_BYTES_DEFAULT;
     }
@@ -405,6 +526,7 @@ GV_IVFDiskIndex *ivfdisk_create(size_t dimension, const GV_IVFDiskConfig *config
         gv_free(idx);
         return NULL;
     }
+    idx->config.data_dir = idx->data_dir;
 
     idx->page_cache = gv_disk_page_cache_create(cfg.cache_size_mb * 1024u * 1024u);
     if (!idx->page_cache) {
@@ -431,9 +553,7 @@ GV_IVFDiskIndex *ivfdisk_create(size_t dimension, const GV_IVFDiskConfig *config
 void ivfdisk_destroy(GV_IVFDiskIndex *index)
 {
     if (!index) return;
-    if (index->head_hnsw) {
-        gv_hnsw_destroy(index->head_hnsw);
-    }
+    ivfdisk_drop_head_hnsw(index);
     posting_catalog_close(index->catalog);
     if (index->owns_cache) {
         gv_disk_page_cache_destroy(index->page_cache);
@@ -454,16 +574,41 @@ static int ivfdisk_check_head_ratio(const GV_IVFDiskIndex *index)
     return 0;
 }
 
+/**
+ * @brief Train the coarse centroids of an empty index.
+ *
+ * Postings already on disk are routed to the current heads, so retraining a
+ * non-empty index would strand them; it is rejected. The new centroids are
+ * checkpointed so a reopen never replays a stale head log over them.
+ */
 int ivfdisk_train(GV_IVFDiskIndex *index, const float *data, size_t count)
 {
     if (!index || !data || count < index->config.nlist) return -1;
+    if (index->total_count > 0 || posting_catalog_segment_count(index->catalog) > 0) return -1;
+    if (ivfdisk_check_head_ratio(index) != 0) return -1;
+
+    size_t bytes = index->config.nlist * index->dimension * sizeof(float);
+    float *fresh = (float *)gv_alloc(bytes);
+    if (!fresh) return -1;
     if (ivf_train_centroids(data, count, index->dimension, index->config.nlist,
-                            index->config.train_iters, index->centroids) != 0) {
+                            index->config.train_iters, fresh) != 0) {
+        gv_free(fresh);
         return -1;
     }
-    if (ivfdisk_check_head_ratio(index) != 0) return -1;
+    float *old = index->centroids;
+    int was_trained = index->trained;
+    index->centroids = fresh;
     index->trained = 1;
-    return ivfdisk_build_head_hnsw(index);
+    if (ivfdisk_build_head_hnsw(index) != 0 || ivfdisk_head_checkpoint(index) != 0) {
+        index->centroids = old;
+        index->trained = was_trained;
+        gv_free(fresh);
+        if (was_trained) (void)ivfdisk_build_head_hnsw(index);
+        else ivfdisk_drop_head_hnsw(index);
+        return -1;
+    }
+    gv_free(old);
+    return 0;
 }
 
 int ivfdisk_is_trained(const GV_IVFDiskIndex *index)
@@ -481,20 +626,7 @@ int ivfdisk_insert_routed(GV_IVFDiskIndex *index, const float *data, size_t dime
     size_t nh = ivfdisk_pick_insert_heads(index, data, heads, 2);
     if (nh == 0) return -1;
 
-    uint32_t version = 1;
-    if (vector_id < index->vector_loc_cap && index->vector_locs[vector_id].version > 0) {
-        version = index->vector_locs[vector_id].version + 1;
-    }
-
-    for (size_t i = 0; i < nh; ++i) {
-        if (ivfdisk_append_entry(index, heads[i], data, dimension, vector_id,
-                                 version, 0, 0) != 0) {
-            return -1;
-        }
-    }
-
-    uint64_t secondary = (nh > 1) ? heads[1] : GV_IVFDISK_NO_SECONDARY_HEAD;
-    ivfdisk_record_loc(index, vector_id, heads[0], secondary, version, 0);
+    if (ivfdisk_write_copies(index, vector_id, data, heads, nh) != 0) return -1;
     index->total_count++;
 
     if (out_heads && out_head_cap > 0) {
@@ -512,65 +644,176 @@ int ivfdisk_insert(GV_IVFDiskIndex *index, const float *data, size_t dimension, 
     return ivfdisk_insert_routed(index, data, dimension, vector_id, NULL, NULL, 0);
 }
 
+typedef struct {
+    uint64_t head;
+    size_t item;
+} IVFDiskBatchRef;
+
+static int ivfdisk_batch_ref_cmp(const void *a, const void *b)
+{
+    const IVFDiskBatchRef *x = (const IVFDiskBatchRef *)a;
+    const IVFDiskBatchRef *y = (const IVFDiskBatchRef *)b;
+    if (x->head != y->head) return x->head < y->head ? -1 : 1;
+    if (x->item != y->item) return x->item < y->item ? -1 : 1;
+    return 0;
+}
+
+static int ivfdisk_size_cmp(const void *a, const void *b)
+{
+    size_t x = *(const size_t *)a, y = *(const size_t *)b;
+    return (x > y) - (x < y);
+}
+
+/**
+ * @brief Insert @p count new vectors writing one posting segment per touched head.
+ *
+ * Ids that are already live or repeat within the batch take the single-vector path
+ * so their previous copies are retired in order.
+ */
+int ivfdisk_insert_batch(GV_IVFDiskIndex *index, const float *data, size_t count,
+                         size_t dimension, const size_t *vector_ids)
+{
+    return ivfdisk_insert_batch_routed(index, data, count, dimension, vector_ids, NULL, NULL);
+}
+
+int ivfdisk_insert_batch_routed(GV_IVFDiskIndex *index, const float *data, size_t count,
+                                size_t dimension, const size_t *vector_ids, uint64_t *out_heads,
+                                uint8_t *out_nheads)
+{
+    if (!index || (!data && count > 0) || !vector_ids || dimension != index->dimension ||
+        !index->trained) {
+        return -1;
+    }
+    if (count == 0) return 0;
+
+    size_t *sorted = (size_t *)gv_alloc(count * sizeof(size_t));
+    uint8_t *slow = (uint8_t *)gv_calloc(count, 1);
+    uint64_t *heads = (uint64_t *)gv_alloc(count * 2 * sizeof(uint64_t));
+    uint8_t *nheads = (uint8_t *)gv_calloc(count, 1);
+    uint8_t *written = (uint8_t *)gv_calloc(count, 1);
+    IVFDiskBatchRef *refs = (IVFDiskBatchRef *)gv_alloc(count * 2 * sizeof(IVFDiskBatchRef));
+    GV_PostingWriteEntry *run = (GV_PostingWriteEntry *)gv_alloc(count * sizeof(GV_PostingWriteEntry));
+    int rc = -1;
+    if (!sorted || !slow || !heads || !nheads || !written || !refs || !run) goto out;
+
+    memcpy(sorted, vector_ids, count * sizeof(size_t));
+    qsort(sorted, count, sizeof(size_t), ivfdisk_size_cmp);
+    for (size_t i = 0; i < count; ++i) {
+        size_t id = vector_ids[i];
+        size_t lo = 0, hi = count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (sorted[mid] < id) lo = mid + 1; else hi = mid;
+        }
+        int dup = lo + 1 < count && sorted[lo + 1] == id;
+        if (dup || ivfdisk_live_loc(index, id) ||
+            (id < index->vector_loc_cap && index->vector_locs[id].version == UINT32_MAX)) {
+            slow[i] = 1;
+        }
+    }
+
+    size_t nref = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (slow[i]) continue;
+        size_t nh = ivfdisk_pick_insert_heads(index, data + i * dimension, heads + i * 2, 2);
+        if (nh == 0) goto out;
+        if (nh > 1 && heads[i * 2 + 1] == heads[i * 2]) nh = 1;
+        nheads[i] = (uint8_t)nh;
+        for (size_t h = 0; h < nh; ++h) refs[nref++] = (IVFDiskBatchRef){ heads[i * 2 + h], i };
+        if (ivfdisk_ensure_loc(index, vector_ids[i]) != 0) goto out;
+    }
+    qsort(refs, nref, sizeof(IVFDiskBatchRef), ivfdisk_batch_ref_cmp);
+
+    rc = 0;
+    for (size_t r = 0; r < nref && rc == 0;) {
+        size_t e = r;
+        size_t n = 0;
+        while (e < nref && refs[e].head == refs[r].head) {
+            size_t i = refs[e].item;
+            size_t id = vector_ids[i];
+            run[n++] = (GV_PostingWriteEntry){
+                .vector_id = (uint64_t)id,
+                .version = index->vector_locs[id].version + 1,
+                .flags = 0,
+                .data = data + i * dimension,
+                .codes = NULL
+            };
+            e++;
+        }
+        if (ivfdisk_append_entries(index, refs[r].head, run, n, 0) != 0) {
+            rc = -1;
+            break;
+        }
+        for (size_t j = r; j < e; ++j) {
+            size_t i = refs[j].item;
+            written[i] |= (uint8_t)(refs[j].head == heads[i * 2] ? 1 : 2);
+        }
+        r = e;
+    }
+
+    if (out_nheads) memset(out_nheads, 0, count);
+    for (size_t i = 0; i < count; ++i) {
+        if (slow[i] || !(written[i] & 1)) continue;
+        size_t id = vector_ids[i];
+        int two = nheads[i] > 1 && (written[i] & 2);
+        uint64_t secondary = two ? heads[i * 2 + 1] : GV_IVFDISK_NO_SECONDARY_HEAD;
+        (void)ivfdisk_record_loc(index, id, heads[i * 2], secondary,
+                                 index->vector_locs[id].version + 1, 0);
+        index->total_count++;
+        if (out_heads && out_nheads) {
+            out_heads[i * 2] = heads[i * 2];
+            if (two) out_heads[i * 2 + 1] = heads[i * 2 + 1];
+            out_nheads[i] = (uint8_t)(two ? 2 : 1);
+        }
+    }
+    if (rc != 0) goto out;
+
+    for (size_t i = 0; i < count; ++i) {
+        if (!slow[i]) continue;
+        size_t nh = 0;
+        if (ivfdisk_insert_routed(index, data + i * dimension, dimension, vector_ids[i],
+                                  out_heads ? out_heads + i * 2 : NULL, &nh, out_heads ? 2 : 0) != 0) {
+            rc = -1;
+            break;
+        }
+        if (out_nheads) out_nheads[i] = (uint8_t)nh;
+    }
+
+out:
+    gv_free(sorted);
+    gv_free(slow);
+    gv_free(heads);
+    gv_free(nheads);
+    gv_free(written);
+    gv_free(refs);
+    gv_free(run);
+    return rc;
+}
+
 int ivfdisk_insert_to_head(GV_IVFDiskIndex *index, uint64_t head_id, const float *data,
                            size_t dimension, size_t vector_id)
 {
     if (!index || !data || dimension != index->dimension || !index->trained) return -1;
     if (head_id >= index->config.nlist) return -1;
-
-    uint32_t version = 1;
-    if (vector_id < index->vector_loc_cap && index->vector_locs[vector_id].version > 0) {
-        version = index->vector_locs[vector_id].version + 1;
-    }
-
-    if (ivfdisk_append_entry(index, head_id, data, dimension, vector_id, version, 0, 0) != 0) {
-        return -1;
-    }
-    ivfdisk_record_loc(index, vector_id, head_id, GV_IVFDISK_NO_SECONDARY_HEAD, version, 0);
-    return 0;
-}
-
-static int ivfdisk_tombstone_head(GV_IVFDiskIndex *index, uint64_t head_id, size_t vector_id,
-                                  uint32_t version, const float *payload)
-{
-    /* append_entry copies index->dimension floats from payload. For a delete
-     * marker with no real data the caller passes NULL; synthesise a properly
-     * sized zero vector rather than let a short/1-element buffer be over-read. */
-    float *zbuf = NULL;
-    const float *p = payload;
-    if (!p) {
-        zbuf = (float *)gv_calloc(index->dimension, sizeof(float));
-        if (!zbuf) return -1;
-        p = zbuf;
-    }
-    int rc = ivfdisk_append_entry(index, head_id, p, index->dimension, vector_id,
-                                  version, GV_POSTING_FLAG_DELETED, 0);
-    gv_free(zbuf);
-    return rc;
+    return ivfdisk_write_copies(index, vector_id, data, &head_id, 1);
 }
 
 int ivfdisk_delete(GV_IVFDiskIndex *index, size_t vector_id, const float *data)
 {
+    (void)data;
     if (!index || !index->trained) return -1;
-    if (vector_id >= index->vector_loc_cap ||
-        index->vector_locs[vector_id].version == 0 ||
-        index->vector_locs[vector_id].deleted) {
-        return -1;
-    }
+    IVFDiskVectorLoc *loc = ivfdisk_live_loc(index, vector_id);
+    if (!loc || loc->version == UINT32_MAX) return -1;
 
-    IVFDiskVectorLoc *loc = &index->vector_locs[vector_id];
     uint32_t new_ver = loc->version + 1;
-    const float *payload = data;  /* NULL -> tombstone_head writes a zero vector */
-
-    if (ivfdisk_tombstone_head(index, loc->head_id, vector_id, new_ver, payload) != 0) {
-        return -1;
-    }
-    if (loc->secondary_head_id != GV_IVFDISK_NO_SECONDARY_HEAD &&
-        ivfdisk_tombstone_head(index, loc->secondary_head_id, vector_id, new_ver, payload) != 0) {
-        return -1;
-    }
+    if (ivfdisk_tombstone_head(index, loc->head_id, vector_id, new_ver) != 0) return -1;
     loc->version = new_ver;
     loc->deleted = 1;
+    if (loc->secondary_head_id != GV_IVFDISK_NO_SECONDARY_HEAD &&
+        loc->secondary_head_id != loc->head_id &&
+        ivfdisk_tombstone_head(index, loc->secondary_head_id, vector_id, new_ver) != 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -578,43 +821,19 @@ int ivfdisk_update(GV_IVFDiskIndex *index, size_t vector_id, const float *new_da
                    size_t dimension)
 {
     if (!index || !new_data || dimension != index->dimension || !index->trained) return -1;
-    if (vector_id >= index->vector_loc_cap ||
-        index->vector_locs[vector_id].version == 0 ||
-        index->vector_locs[vector_id].deleted) {
-        return -1;
-    }
-
-    IVFDiskVectorLoc *loc = &index->vector_locs[vector_id];
-    uint32_t new_ver = loc->version + 1;
-
-    if (loc->secondary_head_id != GV_IVFDISK_NO_SECONDARY_HEAD) {
-        /* NULL payload -> tombstone_head writes a correctly sized zero vector. */
-        if (ivfdisk_tombstone_head(index, loc->secondary_head_id, vector_id, new_ver, NULL) != 0) {
-            return -1;
-        }
-    }
+    if (!ivfdisk_live_loc(index, vector_id)) return -1;
 
     uint64_t heads[2];
     size_t nh = ivfdisk_pick_insert_heads(index, new_data, heads, 2);
     if (nh == 0) return -1;
-
-    for (size_t i = 0; i < nh; ++i) {
-        if (ivfdisk_append_entry(index, heads[i], new_data, dimension, vector_id,
-                                 new_ver, 0, 0) != 0) {
-            return -1;
-        }
-    }
-
-    loc->head_id = heads[0];
-    loc->secondary_head_id = (nh > 1) ? heads[1] : GV_IVFDISK_NO_SECONDARY_HEAD;
-    loc->version = new_ver;
-    return 0;
+    return ivfdisk_write_copies(index, vector_id, new_data, heads, nh);
 }
 
 int ivfdisk_rebuild_vector_map(GV_IVFDiskIndex *index)
 {
     if (!index || !index->catalog) return -1;
-    gv_free(index->vector_locs);
+    IVFDiskVectorLoc *saved = index->vector_locs;
+    size_t saved_cap = index->vector_loc_cap;
     index->vector_locs = NULL;
     index->vector_loc_cap = 0;
 
@@ -622,9 +841,13 @@ int ivfdisk_rebuild_vector_map(GV_IVFDiskIndex *index)
     for (size_t h = 0; h < index->config.nlist; ++h) {
         ctx.head_id = h;
         if (posting_catalog_visit_head(index->catalog, h, ivfdisk_rebuild_visit, &ctx) != 0) {
+            gv_free(index->vector_locs);
+            index->vector_locs = saved;
+            index->vector_loc_cap = saved_cap;
             return -1;
         }
     }
+    gv_free(saved);
     return 0;
 }
 
@@ -641,26 +864,12 @@ int ivfdisk_search(GV_IVFDiskIndex *index, const float *query, size_t k,
     if (k == 0) return 0;
 
     IVFDiskHeadDist *heads = (IVFDiskHeadDist *)gv_alloc(index->config.nlist * sizeof(IVFDiskHeadDist));
-    float *qnorm = (float *)gv_alloc(index->dimension * sizeof(float));
-    if (!heads || !qnorm) {
-        gv_free(heads);
-        gv_free(qnorm);
-        return -1;
-    }
-
-    const float *probe_q = ivf_coarse_query(query, index->dimension,
-                                            distance_type == GV_DISTANCE_COSINE, qnorm);
-    size_t probe = 0;
-    int prc = ivfdisk_select_probe_heads(index, probe_q, heads, &probe);
-    gv_free(qnorm);
-    if (prc != 0) {
-        gv_free(heads);
-        return -1;
-    }
-
     IVFDiskHeapItem *heap = (IVFDiskHeapItem *)gv_alloc(k * sizeof(IVFDiskHeapItem));
-    if (!heap) {
+    size_t probe = 0;
+    if (!heads || !heap ||
+        ivfdisk_select_probe_heads(index, query, distance_type, heads, &probe) != 0) {
         gv_free(heads);
+        gv_free(heap);
         return -1;
     }
 
@@ -676,22 +885,12 @@ int ivfdisk_search(GV_IVFDiskIndex *index, const float *query, size_t k,
     };
 
     for (size_t i = 0; i < probe; ++i) {
-        GV_PostingHeadView view;
-        memset(&view, 0, sizeof(view));
-        if (posting_catalog_materialize_head(index->catalog, heads[i].head_id, &view) != 0) {
+        if (posting_catalog_visit_head(index->catalog, heads[i].head_id,
+                                       ivfdisk_collect_visit, &ctx) != 0) {
             gv_free(heap);
             gv_free(heads);
             return -1;
         }
-        for (size_t j = 0; j < view.count; ++j) {
-            if (ivfdisk_collect_visit(&ctx, &view.entries[j]) != 0) {
-                posting_head_view_free(&view);
-                gv_free(heap);
-                gv_free(heads);
-                return -1;
-            }
-        }
-        posting_head_view_free(&view);
     }
     gv_free(heads);
 
@@ -716,9 +915,7 @@ int ivfdisk_search(GV_IVFDiskIndex *index, const float *query, size_t k,
 void ivfdisk_set_nprobe(GV_IVFDiskIndex *index, size_t nprobe)
 {
     if (!index) return;
-    if (nprobe == 0) nprobe = 1;
-    if (nprobe > index->config.nlist) nprobe = index->config.nlist;
-    index->config.nprobe = nprobe;
+    index->config.nprobe = ivf_resolve_nprobe(nprobe, index->config.nlist);
 }
 
 size_t ivfdisk_get_nprobe(const GV_IVFDiskIndex *index)
@@ -850,11 +1047,11 @@ int ivfdisk_load(GV_IVFDiskIndex **index_ptr, FILE *in, size_t dimension,
         }
     }
 
-    if (trained && ivfdisk_rebuild_vector_map(idx) != 0) {
+    if (trained && ivfdisk_head_wal_replay(idx) != 0) {
         ivfdisk_destroy(idx);
         return -1;
     }
-    if (trained && ivfdisk_head_wal_replay(idx) != 0) {
+    if (trained && ivfdisk_rebuild_vector_map(idx) != 0) {
         ivfdisk_destroy(idx);
         return -1;
     }
@@ -885,38 +1082,22 @@ const GV_IVFDiskConfig *ivfdisk_get_config(const GV_IVFDiskIndex *index)
 static int ivfdisk_grow_centroids(GV_IVFDiskIndex *index, size_t new_nlist)
 {
     if (!index || new_nlist <= index->config.nlist) return 0;
-    /* Guard new_nlist * dimension * sizeof(float) against overflow: new_nlist is
-     * derived from a file-supplied head id on the WAL-replay path, so a crafted
-     * value could otherwise wrap to a small realloc that later writes overrun. */
-    if (index->dimension != 0 &&
-        (new_nlist > SIZE_MAX / index->dimension ||
-         new_nlist * index->dimension > SIZE_MAX / sizeof(float))) {
-        return -1;
-    }
-    float *tmp = (float *)gv_realloc(index->centroids, new_nlist * index->dimension * sizeof(float));
+    size_t bytes = 0;
+    if (ivf_mul3_size(new_nlist, index->dimension, sizeof(float), &bytes) != 0) return -1;
+    float *tmp = (float *)gv_realloc(index->centroids, bytes);
     if (!tmp) return -1;
     memset(tmp + index->config.nlist * index->dimension, 0,
            (new_nlist - index->config.nlist) * index->dimension * sizeof(float));
     index->centroids = tmp;
     index->config.nlist = new_nlist;
-    if (index->config.nprobe > index->config.nlist) {
-        index->config.nprobe = index->config.nlist;
-    }
     return 0;
-}
-
-static uint32_t ivfdisk_crc32(const void *data, size_t len)
-{
-    return gv_crc32_finish(gv_crc32_update(gv_crc32_init(), data, len));
 }
 
 static int ivfdisk_head_wal_file_size(GV_IVFDiskIndex *index, size_t *out_bytes)
 {
     if (!index || !index->data_dir || !out_bytes) return -1;
     char path[1024];
-    if (snprintf(path, sizeof(path), "%s/head_wal.bin", index->data_dir) >= (int)sizeof(path)) {
-        return -1;
-    }
+    if (ivfdisk_path(index, "head_wal.bin", path, sizeof(path)) != 0) return -1;
 
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -934,41 +1115,71 @@ static int ivfdisk_head_wal_file_size(GV_IVFDiskIndex *index, size_t *out_bytes)
     return 0;
 }
 
+/**
+ * @brief Durably append one head-log record: [magic][ver][dim][type u8][len][payload][crc].
+ *
+ * A failed write is rolled back to the previous end so no torn record is left
+ * ahead of later appends; a newly created log also has its directory entry synced.
+ */
 static int ivfdisk_head_wal_append(GV_IVFDiskIndex *index, uint8_t type,
                                    const void *payload, size_t payload_len)
 {
-    if (!index || !index->data_dir) return -1;
+    if (!index || !index->data_dir || payload_len > UINT32_MAX) return -1;
     char path[1024];
-    if (snprintf(path, sizeof(path), "%s/head_wal.bin", index->data_dir) >= (int)sizeof(path)) {
-        return -1;
-    }
+    if (ivfdisk_path(index, "head_wal.bin", path, sizeof(path)) != 0) return -1;
 
     FILE *f = fopen(path, "ab");
     if (!f) return -1;
-
-    uint32_t magic = GV_HEAD_WAL_MAGIC;
-    uint32_t ver = 1;
-    uint32_t dim = (uint32_t)index->dimension;
-    uint32_t plen = (uint32_t)payload_len;
-    uint32_t crc = ivfdisk_crc32(payload, payload_len);
+    /* The append position is implementation-defined until the first write; seek so ftell is the tail. */
+    /* cppcheck-suppress seekOnAppendedFile */
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -1;
+    }
+    long start = ftell(f);
+    if (start < 0) {
+        fclose(f);
+        return -1;
+    }
 
     int rc = 0;
-    if (write_u32(f, magic) != 0 ||
-        write_u32(f, ver) != 0 ||
-        write_u32(f, dim) != 0 ||
+    if (write_u32(f, GV_HEAD_WAL_MAGIC) != 0 ||
+        write_u32(f, 1u) != 0 ||
+        write_u32(f, (uint32_t)index->dimension) != 0 ||
         write_u8(f, type) != 0 ||
-        write_u32(f, plen) != 0 ||
+        write_u32(f, (uint32_t)payload_len) != 0 ||
         (payload_len > 0 && write_bytes(f, payload, payload_len) != 0) ||
-        write_u32(f, crc) != 0) {
+        write_u32(f, gv_crc32(payload, payload_len)) != 0 ||
+        ivfdisk_fsync_stream(f) != 0) {
         rc = -1;
+        (void)ivfdisk_truncate_stream(f, start);
     }
-    if (fflush(f) != 0 || fclose(f) != 0) rc = -1;
-    if (rc == 0) {
-        (void)ivfdisk_head_checkpoint_if_needed(index);
-    }
+    if (fclose(f) != 0) rc = -1;
+    if (rc == 0 && start == 0 && gv_fsync_parent_dir(path) != 0) rc = -1;
+    if (rc == 0) (void)ivfdisk_head_checkpoint_if_needed(index);
     return rc;
 }
 
+/** @brief Log a centroid record of @p type for @p head_id. */
+static int ivfdisk_log_centroid(GV_IVFDiskIndex *index, uint8_t type, uint64_t head_id,
+                                const float *centroid)
+{
+    size_t payload_len = 8 + index->dimension * sizeof(float);
+    uint8_t *payload = (uint8_t *)gv_alloc(payload_len);
+    if (!payload) return -1;
+    memcpy(payload, &head_id, 8);
+    memcpy(payload + 8, centroid, index->dimension * sizeof(float));
+    int rc = ivfdisk_head_wal_append(index, type, payload, payload_len);
+    gv_free(payload);
+    return rc;
+}
+
+/**
+ * @brief Add a head; the centroid graph is dropped and rebuilt by maintenance.
+ *
+ * Probing scans the centroids exactly while the graph is absent, so callers
+ * adding several heads pay for one graph build instead of one per head.
+ */
 int ivfdisk_add_centroid(GV_IVFDiskIndex *index, const float *centroid, uint64_t *out_head_id)
 {
     if (!index || !centroid || !index->trained) return -1;
@@ -976,97 +1187,66 @@ int ivfdisk_add_centroid(GV_IVFDiskIndex *index, const float *centroid, uint64_t
     if (ivfdisk_grow_centroids(index, new_id + 1) != 0) return -1;
     memcpy(index->centroids + new_id * index->dimension, centroid,
            index->dimension * sizeof(float));
-
-    size_t payload_len = 8 + index->dimension * sizeof(float);
-    uint8_t *payload = (uint8_t *)gv_alloc(payload_len);
-    if (!payload) return -1;
-    uint64_t hid = (uint64_t)new_id;
-    memcpy(payload, &hid, 8);
-    memcpy(payload + 8, centroid, index->dimension * sizeof(float));
-    int rc = ivfdisk_head_wal_append(index, GV_HEAD_WAL_ADD, payload, payload_len);
-    gv_free(payload);
-    if (rc != 0) return -1;
-
-    if (out_head_id) *out_head_id = hid;
-    return ivfdisk_rebuild_head_graph(index);
+    if (ivfdisk_log_centroid(index, GV_HEAD_WAL_ADD, (uint64_t)new_id, centroid) != 0) {
+        index->config.nlist = new_id;
+        return -1;
+    }
+    ivfdisk_drop_head_hnsw(index);
+    if (out_head_id) *out_head_id = (uint64_t)new_id;
+    return 0;
 }
 
+/** @brief Move a head's centroid; logged before it takes effect. */
 int ivfdisk_set_centroid(GV_IVFDiskIndex *index, uint64_t head_id, const float *centroid)
 {
     if (!index || !centroid || head_id >= index->config.nlist) return -1;
+    if (ivfdisk_log_centroid(index, GV_HEAD_WAL_UPDATE, head_id, centroid) != 0) return -1;
     memcpy(index->centroids + head_id * index->dimension, centroid,
            index->dimension * sizeof(float));
-
-    size_t payload_len = 8 + index->dimension * sizeof(float);
-    uint8_t *payload = (uint8_t *)gv_alloc(payload_len);
-    if (!payload) return -1;
-    memcpy(payload, &head_id, 8);
-    memcpy(payload + 8, centroid, index->dimension * sizeof(float));
-    int rc = ivfdisk_head_wal_append(index, GV_HEAD_WAL_UPDATE, payload, payload_len);
-    gv_free(payload);
-    if (rc != 0) return -1;
-    return ivfdisk_rebuild_head_graph(index);
+    ivfdisk_drop_head_hnsw(index);
+    return 0;
 }
 
 float ivfdisk_centroid_dist_sq(const GV_IVFDiskIndex *index, const float *vec, uint64_t head_id)
 {
     if (!index || !vec || head_id >= index->config.nlist) return FLT_MAX;
-    float d = ivf_vec_distance(vec, index->centroids + head_id * index->dimension, index->dimension,
-                               GV_DISTANCE_EUCLIDEAN);
-    return d * d;
+    return gv_l2sq_raw(vec, index->centroids + head_id * index->dimension, index->dimension);
 }
 
+/** @brief Rebuild the centroid graph; on failure probing keeps using the exact centroid scan. */
 int ivfdisk_rebuild_head_graph(GV_IVFDiskIndex *index)
 {
-    return ivfdisk_build_head_hnsw(index);
+    if (!index) return -1;
+    if (ivfdisk_build_head_hnsw(index) == 0) return 0;
+    ivfdisk_drop_head_hnsw(index);
+    return -1;
 }
 
+/** @brief Atomically write all centroids to the checkpoint, then retire the head log. */
 int ivfdisk_head_checkpoint(GV_IVFDiskIndex *index)
 {
     if (!index || !index->trained || !index->data_dir) return -1;
 
-    char ckpt_path[1024], wal_path[1024], tmp_path[1040];
-    if (snprintf(ckpt_path, sizeof(ckpt_path), "%s/head_checkpoint.bin", index->data_dir) >= (int)sizeof(ckpt_path) ||
-        snprintf(wal_path, sizeof(wal_path), "%s/head_wal.bin", index->data_dir) >= (int)sizeof(wal_path) ||
-        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", ckpt_path) >= (int)sizeof(tmp_path)) {
+    char ckpt_path[1024], wal_path[1024];
+    if (ivfdisk_path(index, "head_checkpoint.bin", ckpt_path, sizeof(ckpt_path)) != 0 ||
+        ivfdisk_path(index, "head_wal.bin", wal_path, sizeof(wal_path)) != 0) {
         return -1;
     }
 
-    FILE *f = fopen(tmp_path, "wb");
+    GV_AtomicFile af;
+    FILE *f = gv_atomic_open(&af, ckpt_path);
     if (!f) return -1;
 
-    uint32_t magic = GV_HEAD_CKPT_MAGIC;
-    uint32_t ver = 1;
-    uint32_t dim = (uint32_t)index->dimension;
-    uint64_t nlist = (uint64_t)index->config.nlist;
     size_t nfloats = index->config.nlist * index->dimension;
+    int ok = write_u32(f, GV_HEAD_CKPT_MAGIC) == 0 &&
+             write_u32(f, 1u) == 0 &&
+             write_u32(f, (uint32_t)index->dimension) == 0 &&
+             write_u64(f, (uint64_t)index->config.nlist) == 0 &&
+             write_floats(f, index->centroids, nfloats) == 0 &&
+             write_u32(f, gv_crc32(index->centroids, nfloats * sizeof(float))) == 0;
+    if (gv_atomic_commit(&af, ok) != 0) return -1;
 
-    int rc = 0;
-    if (write_u32(f, magic) != 0 ||
-        write_u32(f, ver) != 0 ||
-        write_u32(f, dim) != 0 ||
-        write_u64(f, nlist) != 0 ||
-        write_floats(f, index->centroids, nfloats) != 0) {
-        rc = -1;
-    }
-    if (rc == 0) {
-        uint32_t crc = ivfdisk_crc32((const uint8_t *)index->centroids, nfloats * sizeof(float));
-        if (write_u32(f, crc) != 0) rc = -1;
-    }
-    if (fflush(f) != 0 || fclose(f) != 0) rc = -1;
-    if (rc != 0) {
-        remove(tmp_path);
-        return -1;
-    }
-#ifndef _WIN32
-    if (gv_rename_replace(tmp_path, ckpt_path) != 0) { remove(tmp_path); return -1; }
-#else
-    if (MoveFileExA(tmp_path, ckpt_path, MOVEFILE_REPLACE_EXISTING) == 0) {
-        remove(tmp_path);
-        return -1;
-    }
-#endif
-    remove(wal_path);
+    if (remove(wal_path) == 0 && gv_fsync_parent_dir(wal_path) != 0) return -1;
     index->head_last_checkpoint_sec = gv_time_now_sec();
     return 0;
 }
@@ -1091,140 +1271,148 @@ int ivfdisk_head_checkpoint_if_needed(GV_IVFDiskIndex *index)
     return 0;
 }
 
+/** @brief Load the centroid checkpoint if present; it is written atomically, so any defect is corruption. */
+static int ivfdisk_load_head_checkpoint(GV_IVFDiskIndex *index, const char *ckpt_path)
+{
+    FILE *ck = fopen(ckpt_path, "rb");
+    if (!ck) return 0;
+
+    uint32_t magic = 0, ver = 0, dim = 0, stored_crc = 0;
+    uint64_t nlist = 0;
+    int rc = -1;
+    if (read_u32(ck, &magic) != 0 || magic != GV_HEAD_CKPT_MAGIC ||
+        read_u32(ck, &ver) != 0 ||
+        read_u32(ck, &dim) != 0 || dim != index->dimension ||
+        read_u64(ck, &nlist) != 0 || nlist == 0 || nlist > SIZE_MAX) {
+        goto done;
+    }
+    size_t bytes = 0;
+    if (ivf_mul3_size((size_t)nlist, index->dimension, sizeof(float), &bytes) != 0 ||
+        !ivf_load_sizes_plausible(ck, 0, bytes, 1)) {
+        goto done;
+    }
+    float *buf = (float *)gv_alloc(bytes);
+    if (!buf) goto done;
+    if (read_floats(ck, buf, (size_t)nlist * index->dimension) != 0 ||
+        read_u32(ck, &stored_crc) != 0 || stored_crc != gv_crc32(buf, bytes) ||
+        ivfdisk_grow_centroids(index, (size_t)nlist) != 0) {
+        gv_free(buf);
+        goto done;
+    }
+    memcpy(index->centroids, buf, bytes);
+    gv_free(buf);
+    rc = 0;
+done:
+    fclose(ck);
+    return rc;
+}
+
+/** @brief Apply one CRC-valid head-log record; -1 when its contents are inconsistent. */
+static int ivfdisk_apply_head_record(GV_IVFDiskIndex *index, uint32_t type,
+                                     const uint8_t *payload, size_t plen)
+{
+    size_t vbytes = index->dimension * sizeof(float);
+    if (type == GV_HEAD_WAL_ADD || type == GV_HEAD_WAL_UPDATE) {
+        if (plen < 8 + vbytes) return -1;
+        uint64_t hid = 0;
+        memcpy(&hid, payload, 8);
+        if (hid >= SIZE_MAX / 2) return -1;
+        if (hid >= index->config.nlist) {
+            if (type != GV_HEAD_WAL_ADD) return -1;
+            if (ivfdisk_grow_centroids(index, (size_t)hid + 1) != 0) return -1;
+        }
+        memcpy(index->centroids + hid * index->dimension, payload + 8, vbytes);
+        return 0;
+    }
+    if (type == GV_HEAD_WAL_SPLIT) {
+        if (plen < 16) return -1;
+        uint64_t src = 0, neu = 0;
+        memcpy(&src, payload, 8);
+        memcpy(&neu, payload + 8, 8);
+        uint64_t maxc = src > neu ? src : neu;
+        if (maxc >= SIZE_MAX / 2) return -1;
+        if (maxc >= index->config.nlist &&
+            ivfdisk_grow_centroids(index, (size_t)maxc + 1) != 0) {
+            return -1;
+        }
+        if (plen >= 16 + vbytes) {
+            memcpy(index->centroids + neu * index->dimension, payload + 16, vbytes);
+        }
+        if (plen >= 16 + 2 * vbytes) {
+            memcpy(index->centroids + src * index->dimension, payload + 16 + vbytes, vbytes);
+        }
+        return 0;
+    }
+    return -1;
+}
+
+static uint32_t ivfdisk_get_u32(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+/**
+ * @brief Restore centroids from the checkpoint and replay the head log over them.
+ *
+ * Records are fsynced one at a time, so the first incomplete or CRC-failing record
+ * marks a torn tail: replay stops there and the log is truncated to the last good
+ * record. A CRC-valid record that does not fit this index is corruption.
+ */
 int ivfdisk_head_wal_replay(GV_IVFDiskIndex *index)
 {
     if (!index || !index->data_dir) return 0;
 
     char ckpt_path[1024], wal_path[1024];
-    if (snprintf(ckpt_path, sizeof(ckpt_path), "%s/head_checkpoint.bin", index->data_dir) >= (int)sizeof(ckpt_path) ||
-        snprintf(wal_path, sizeof(wal_path), "%s/head_wal.bin", index->data_dir) >= (int)sizeof(wal_path)) {
+    if (ivfdisk_path(index, "head_checkpoint.bin", ckpt_path, sizeof(ckpt_path)) != 0 ||
+        ivfdisk_path(index, "head_wal.bin", wal_path, sizeof(wal_path)) != 0) {
+        return -1;
+    }
+    if (ivfdisk_load_head_checkpoint(index, ckpt_path) != 0) return -1;
+
+    FILE *wal = fopen(wal_path, "r+b");
+    if (!wal) return 0;
+    if (fseek(wal, 0, SEEK_END) != 0) { fclose(wal); return -1; }
+    long fsz = ftell(wal);
+    if (fsz < 0 || fseek(wal, 0, SEEK_SET) != 0) { fclose(wal); return -1; }
+
+    size_t size = (size_t)fsz;
+    uint8_t *buf = size > 0 ? (uint8_t *)gv_alloc(size) : NULL;
+    if (size > 0 && (!buf || fread(buf, 1, size, wal) != size)) {
+        gv_free(buf);
+        fclose(wal);
         return -1;
     }
 
-    FILE *ck = fopen(ckpt_path, "rb");
-    if (ck) {
-        uint32_t magic = 0, ver = 0, dim = 0;
-        uint64_t nlist = 0;
-        if (read_u32(ck, &magic) != 0 || magic != GV_HEAD_CKPT_MAGIC ||
-            read_u32(ck, &ver) != 0 ||
-            read_u32(ck, &dim) != 0 || dim != index->dimension ||
-            read_u64(ck, &nlist) != 0 || nlist == 0) {
-            fclose(ck);
-            return -1;
+    size_t max_payload = 16 + 2 * index->dimension * sizeof(float);
+    size_t off = 0;
+    int rc = 0;
+    while (off < size) {
+        if (size - off < GV_HEAD_WAL_HDR_BYTES + 4) break;
+        const uint8_t *h = buf + off;
+        uint32_t magic = ivfdisk_get_u32(h);
+        uint32_t dim = ivfdisk_get_u32(h + 8);
+        uint32_t type = h[12];
+        uint32_t plen = ivfdisk_get_u32(h + 13);
+        if (magic != GV_HEAD_WAL_MAGIC || plen > max_payload ||
+            size - off - GV_HEAD_WAL_HDR_BYTES - 4 < plen) {
+            break;
         }
-        if (ivfdisk_grow_centroids(index, (size_t)nlist) != 0) {
-            fclose(ck);
-            return -1;
+        const uint8_t *payload = h + GV_HEAD_WAL_HDR_BYTES;
+        if (ivfdisk_get_u32(payload + plen) != gv_crc32(payload, plen)) break;
+        if (dim != index->dimension ||
+            ivfdisk_apply_head_record(index, type, payload, plen) != 0) {
+            rc = -1;
+            break;
         }
-        size_t nfloats = (size_t)nlist * index->dimension;
-        if (read_floats(ck, index->centroids, nfloats) != 0) {
-            fclose(ck);
-            return -1;
-        }
-        uint32_t stored_crc = 0;
-        if (read_u32(ck, &stored_crc) != 0 ||
-            stored_crc != ivfdisk_crc32((const uint8_t *)index->centroids, nfloats * sizeof(float))) {
-            fclose(ck);
-            return -1;
-        }
-        fclose(ck);
+        off += GV_HEAD_WAL_HDR_BYTES + plen + 4;
     }
+    gv_free(buf);
 
-    FILE *wal = fopen(wal_path, "rb");
-    if (!wal) return 0;
-
-    for (;;) {
-        uint32_t magic = 0, ver = 0, dim = 0, plen = 0, crc = 0;
-        if (read_u32(wal, &magic) != 0) break;
-        if (magic != GV_HEAD_WAL_MAGIC) {
-            fclose(wal);
-            return -1;
-        }
-        /* type is a single byte; keep fgetc so its EOF return still terminates
-         * a truncated trailing record cleanly (read_u8 can't express that). */
-        int type = fgetc(wal);
-        if (type == EOF) break;
-        if (read_u32(wal, &ver) != 0 ||
-            read_u32(wal, &dim) != 0 || dim != index->dimension ||
-            read_u32(wal, &plen) != 0) {
-            fclose(wal);
-            return -1;
-        }
-        uint8_t *payload = plen > 0 ? (uint8_t *)gv_alloc(plen) : NULL;
-        if (plen > 0 && !payload) { fclose(wal); return -1; }
-        if (plen > 0 && read_bytes(wal, payload, plen) != 0) {
-            gv_free(payload);
-            fclose(wal);
-            return -1;
-        }
-        if (read_u32(wal, &crc) != 0 ||
-            (plen > 0 && crc != ivfdisk_crc32(payload, plen))) {
-            gv_free(payload);
-            fclose(wal);
-            return -1;
-        }
-
-        if (type == GV_HEAD_WAL_ADD || type == GV_HEAD_WAL_UPDATE) {
-            if (plen < 8 + index->dimension * sizeof(float)) {
-                gv_free(payload);
-                fclose(wal);
-                return -1;
-            }
-            uint64_t hid = 0;
-            memcpy(&hid, payload, 8);
-            if (type == GV_HEAD_WAL_ADD) {
-                /* Reject hid == UINT64_MAX: (size_t)hid + 1 would wrap to 0, making
-                 * grow a no-op and the memcpy below a wild write. */
-                if (hid == UINT64_MAX) { gv_free(payload); fclose(wal); return -1; }
-                if (hid >= index->config.nlist) {
-                    if (ivfdisk_grow_centroids(index, (size_t)hid + 1) != 0) {
-                        gv_free(payload);
-                        fclose(wal);
-                        return -1;
-                    }
-                }
-            } else if (hid >= index->config.nlist) {
-                gv_free(payload);
-                fclose(wal);
-                return -1;
-            }
-            memcpy(index->centroids + hid * index->dimension, payload + 8,
-                   index->dimension * sizeof(float));
-        } else if (type == GV_HEAD_WAL_SPLIT) {
-            if (plen < 16) {
-                gv_free(payload);
-                fclose(wal);
-                return -1;
-            }
-            uint64_t src = 0, neu = 0;
-            memcpy(&src, payload, 8);
-            memcpy(&neu, payload + 8, 8);
-            /* BOTH src and neu subscript centroids[] below - the old code grew for
-             * neu only and left src unchecked, so `centroids + src*dimension` was a
-             * controlled wild write. Grow to cover the larger; reject the +1 wrap. */
-            uint64_t maxc = src > neu ? src : neu;
-            if (maxc == UINT64_MAX) { gv_free(payload); fclose(wal); return -1; }
-            if (maxc >= index->config.nlist) {
-                if (ivfdisk_grow_centroids(index, (size_t)maxc + 1) != 0) {
-                    gv_free(payload);
-                    fclose(wal);
-                    return -1;
-                }
-            }
-            if (plen >= 16 + index->dimension * sizeof(float)) {
-                memcpy(index->centroids + neu * index->dimension, payload + 16,
-                       index->dimension * sizeof(float));
-            }
-            if (plen >= 16 + 2 * index->dimension * sizeof(float)) {
-                memcpy(index->centroids + src * index->dimension,
-                       payload + 16 + index->dimension * sizeof(float),
-                       index->dimension * sizeof(float));
-            }
-        }
-        gv_free(payload);
-    }
-    fclose(wal);
-    return 0;
+    if (rc == 0 && off < size && ivfdisk_truncate_stream(wal, (long)off) != 0) rc = -1;
+    if (fclose(wal) != 0) rc = -1;
+    return rc;
 }
 
 size_t ivfdisk_dimension(const GV_IVFDiskIndex *index)
@@ -1237,16 +1425,33 @@ const char *ivfdisk_data_dir_path(const GV_IVFDiskIndex *index)
     return index ? index->data_dir : NULL;
 }
 
-int ivfdisk_maint_tombstone(GV_IVFDiskIndex *index, uint64_t head_id, size_t vector_id,
-                            uint32_t version, const float *data)
+int ivfdisk_maint_is_current(const GV_IVFDiskIndex *index, size_t vector_id, uint32_t version)
 {
-    return ivfdisk_tombstone_head(index, head_id, vector_id, version, data);
+    if (!index) return 0;
+    const IVFDiskVectorLoc *loc = ivfdisk_live_loc(index, vector_id);
+    return loc && loc->version == version;
 }
 
-int ivfdisk_maint_append(GV_IVFDiskIndex *index, uint64_t head_id, const float *data,
-                         size_t vector_id, uint32_t version)
+void ivfdisk_maint_move_loc(GV_IVFDiskIndex *index, size_t vector_id, uint64_t from_head,
+                            uint64_t to_head)
 {
-    return ivfdisk_append_entry(index, head_id, data, index->dimension, vector_id, version, 0, 0);
+    if (!index) return;
+    IVFDiskVectorLoc *loc = ivfdisk_live_loc(index, vector_id);
+    if (!loc) return;
+    if (loc->head_id == from_head) loc->head_id = to_head;
+    else if (loc->secondary_head_id == from_head) loc->secondary_head_id = to_head;
+    if (loc->secondary_head_id == loc->head_id) {
+        loc->secondary_head_id = GV_IVFDISK_NO_SECONDARY_HEAD;
+    }
+}
+
+int ivfdisk_maint_move(GV_IVFDiskIndex *index, size_t vector_id, uint32_t version,
+                       uint64_t to_head, const float *data)
+{
+    if (!index || !data || to_head >= index->config.nlist) return -1;
+    if (!ivfdisk_maint_is_current(index, vector_id, version)) return 0;
+    if (ivfdisk_write_copies(index, vector_id, data, &to_head, 1) != 0) return -1;
+    return 1;
 }
 
 void ivfdisk_maint_inc_split(GV_IVFDiskIndex *index) { if (index) index->maint_splits++; }
@@ -1255,21 +1460,4 @@ void ivfdisk_maint_inc_defrag(GV_IVFDiskIndex *index) { if (index) index->maint_
 void ivfdisk_maint_add_reassign(GV_IVFDiskIndex *index, size_t count)
 {
     if (index) index->maint_reassigns += count;
-}
-
-int ivfdisk_maint_wal_split(GV_IVFDiskIndex *index, uint64_t src, uint64_t neu,
-                            const float *src_centroid, const float *new_centroid)
-{
-    if (!index || !src_centroid || !new_centroid) return -1;
-    size_t dim = index->dimension;
-    size_t payload_len = 16 + 2 * dim * sizeof(float);
-    uint8_t *payload = (uint8_t *)gv_alloc(payload_len);
-    if (!payload) return -1;
-    memcpy(payload, &src, 8);
-    memcpy(payload + 8, &neu, 8);
-    memcpy(payload + 16, new_centroid, dim * sizeof(float));
-    memcpy(payload + 16 + dim * sizeof(float), src_centroid, dim * sizeof(float));
-    int rc = ivfdisk_head_wal_append(index, GV_HEAD_WAL_SPLIT, payload, payload_len);
-    gv_free(payload);
-    return rc;
 }

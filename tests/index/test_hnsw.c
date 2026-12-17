@@ -7,6 +7,7 @@
 #include "index/hnsw.h"
 #include "index/hnsw_filtered.h"
 #include "core/id_bitmap.h"
+#include "storage/soa_storage.h"
 #include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
@@ -498,6 +499,54 @@ static int test_hnsw_binary_quant_exact_distances(void) {
     return 0;
 }
 
+/** Save/load keeps storage row ids even when a row has no graph node (gap left by a failed insert). */
+static int test_hnsw_save_load_keeps_ids(void) {
+    const size_t dim = 4;
+    char path[256];
+    if (gv_test_make_temp_path(path, sizeof(path), "gv_hnsw_ids", ".bin") != 0) return 0;
+    GV_SoAStorage *st = soa_storage_create(dim, 16);
+    ASSERT(st != NULL, "ids: storage");
+    void *idx = gv_hnsw_create(dim, NULL, st);
+    ASSERT(idx != NULL, "ids: create");
+    float rows[5][4] = {{1, 0, 0, 0}, {9, 9, 9, 9}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+    ASSERT(gv_hnsw_insert_raw(idx, rows[0], dim) == 0, "ids: insert row 0");
+    size_t gap = soa_storage_add(st, rows[1], NULL);
+    ASSERT(gap == 1 && soa_storage_mark_deleted(st, gap) == 0, "ids: nodeless tombstoned row 1");
+    for (size_t i = 2; i < 5; ++i) ASSERT(gv_hnsw_insert_raw(idx, rows[i], dim) == 0, "ids: insert");
+
+    FILE *f = fopen(path, "wb");
+    ASSERT(f != NULL, "ids: open");
+    ASSERT(gv_hnsw_save(idx, f, 7) == 0, "ids: save");
+    fclose(f);
+    gv_hnsw_destroy(idx);
+    soa_storage_destroy(st);
+
+    GV_SoAStorage *st2 = soa_storage_create(dim, 16);
+    ASSERT(st2 != NULL, "ids: storage 2");
+    void *loaded = NULL;
+    f = fopen(path, "rb");
+    ASSERT(f != NULL, "ids: reopen");
+    ASSERT(gv_hnsw_load(&loaded, f, dim, 7, st2) == 0, "ids: load");
+    fclose(f);
+    remove(path);
+    ASSERT(soa_storage_count(st2) == 5, "ids: row count restored");
+    ASSERT(soa_storage_is_deleted(st2, 1) == 1, "ids: gap row stays deleted");
+
+    for (size_t i = 2; i < 5; ++i) {
+        GV_Vector q = {.dimension = dim, .data = rows[i], .metadata = NULL};
+        GV_SearchResult res[1];
+        int got = gv_hnsw_search(loaded, &q, 1, res, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+        ASSERT(got == 1 && res[0].id == i && res[0].distance < 1e-5f, "ids: row keeps its id");
+        free_hits(res, got);
+        got = gv_hnsw_search_ids(loaded, rows[i], dim, 1, 0, GV_DISTANCE_EUCLIDEAN, NULL, res);
+        ASSERT(got == 1 && res[0].id == i && res[0].vector == NULL, "ids: ids-only search");
+    }
+    ASSERT(gv_hnsw_delete_by_vector_index(loaded, 3) == 0, "ids: delete by original id");
+    gv_hnsw_destroy(loaded);
+    soa_storage_destroy(st2);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_hnsw_basic_insert_search();
@@ -517,6 +566,7 @@ int main(void) {
     rc |= test_hnsw_update_relinks();
     rc |= test_hnsw_large_m_and_filtered_metric();
     rc |= test_hnsw_binary_quant_exact_distances();
+    rc |= test_hnsw_save_load_keeps_ids();
     return rc;
 }
 

@@ -115,18 +115,32 @@ static uint32_t hash_vector(const float *data, size_t dimension, float **hyperpl
     return hash;
 }
 
+/** @brief Make room for one more id in @p bucket. */
+static int bucket_reserve(GV_LSHBucket *bucket) {
+    if (bucket->count < bucket->capacity) return 0;
+    if (bucket->capacity > SIZE_MAX / 2 / sizeof(size_t)) return -1;
+    size_t new_capacity = bucket->capacity == 0 ? 8 : bucket->capacity * 2;
+    size_t *new_indices = (size_t *)gv_realloc(bucket->indices, new_capacity * sizeof(size_t));
+    if (new_indices == NULL) return -1;
+    bucket->indices = new_indices;
+    bucket->capacity = new_capacity;
+    return 0;
+}
+
 static int bucket_add(GV_LSHBucket *bucket, size_t index) {
-    if (bucket->count >= bucket->capacity) {
-        if (bucket->capacity > SIZE_MAX / 2 || (bucket->capacity > 0 && bucket->capacity * 2 > SIZE_MAX / sizeof(size_t))) return -1;
-        size_t new_capacity = bucket->capacity == 0 ? 8 : bucket->capacity * 2;
-        size_t *new_indices = (size_t *)gv_realloc(bucket->indices, new_capacity * sizeof(size_t));
-        if (new_indices == NULL) {
-            return -1;
-        }
-        bucket->indices = new_indices;
-        bucket->capacity = new_capacity;
-    }
+    if (bucket_reserve(bucket) != 0) return -1;
     bucket->indices[bucket->count++] = index;
+    return 0;
+}
+
+/** @brief Write @p data's bucket in every table to @p out and reserve a slot in each; -1 on OOM. */
+static int lsh_prepare_buckets(GV_LSHIndex *lsh, const float *data, GV_LSHBucket **out) {
+    for (size_t t = 0; t < lsh->config.num_tables; ++t) {
+        uint32_t hash = hash_vector(data, lsh->dimension, lsh->hyperplanes, lsh->offsets,
+                                    lsh->effective_bucket_width, t, lsh->config.num_hash_bits);
+        out[t] = &lsh->tables[t][hash % lsh->num_buckets];
+        if (bucket_reserve(out[t]) != 0) return -1;
+    }
     return 0;
 }
 
@@ -227,7 +241,7 @@ void *lsh_create(size_t dimension, const GV_LSHConfig *config, GV_SoAStorage *so
 }
 
 int lsh_insert(void *index, GV_Vector *vector) {
-    if (index == NULL || vector == NULL) {
+    if (index == NULL || vector == NULL || vector->data == NULL) {
         return -1;
     }
 
@@ -236,35 +250,24 @@ int lsh_insert(void *index, GV_Vector *vector) {
         return -1;
     }
 
-    GV_Metadata *metadata = vector->metadata;
-    vector->metadata = NULL;
-    size_t vector_index = soa_storage_add(lsh->storage, vector->data, metadata);
+    GV_LSHBucket **buckets = (GV_LSHBucket **)gv_alloc(lsh->config.num_tables * sizeof(GV_LSHBucket *));
+    if (buckets == NULL || lsh_prepare_buckets(lsh, vector->data, buckets) != 0) {
+        gv_free(buckets);
+        return -1;
+    }
+
+    size_t vector_index = soa_storage_add(lsh->storage, vector->data, vector->metadata);
     if (vector_index == (size_t)-1) {
-        vector->metadata = metadata;
+        gv_free(buckets);
         return -1;
     }
-
-    const float *data = soa_storage_get_data(lsh->storage, vector_index);
-    if (data == NULL) {
-        return -1;
-    }
-
+    vector->metadata = NULL;
     for (size_t t = 0; t < lsh->config.num_tables; ++t) {
-        uint32_t hash = hash_vector(data, lsh->dimension, lsh->hyperplanes,
-                                     lsh->offsets, lsh->effective_bucket_width,
-                                     t, lsh->config.num_hash_bits);
-        uint32_t bucket_idx = hash % lsh->num_buckets;
-
-        if (bucket_add(&lsh->tables[t][bucket_idx], vector_index) != 0) {
-            /* Do NOT destroy here: the caller frees the vector on a non-zero
-             * return (see the storage-add-failure path above), so destroying it
-             * would double-free. vector->metadata is already NULL (ownership
-             * moved to storage), so the caller's vector_destroy is safe. */
-            return -1;
-        }
+        buckets[t]->indices[buckets[t]->count++] = vector_index;
     }
+    gv_free(buckets);
 
-    vector_destroy(vector);  /* destroy only on full success */
+    vector_destroy(vector);
     return 0;
 }
 
@@ -378,12 +381,7 @@ int lsh_search(void *index, const GV_Vector *query, size_t k,
 
         if (data == NULL) continue;
 
-        if (filter_key != NULL && filter_value != NULL) {
-            const char *meta_val = metadata_get_direct(metadata, filter_key);
-            if (meta_val == NULL || strcmp(meta_val, filter_value) != 0) {
-                continue;
-            }
-        }
+        if (!metadata_match(metadata, filter_key, filter_value)) continue;
 
         GV_Vector temp_vec = {
             .data = (float *)data,
@@ -469,12 +467,7 @@ int lsh_range_search(void *index, const GV_Vector *query, float radius,
 
         if (data == NULL) continue;
 
-        if (filter_key != NULL && filter_value != NULL) {
-            const char *meta_val = metadata_get_direct(metadata, filter_key);
-            if (meta_val == NULL || strcmp(meta_val, filter_value) != 0) {
-                continue;
-            }
-        }
+        if (!metadata_match(metadata, filter_key, filter_value)) continue;
 
         GV_Vector temp_vec = {
             .data = (float *)data,
@@ -602,13 +595,17 @@ int lsh_update(void *index, size_t vector_index, const float *new_data, size_t d
         return -1;
     }
 
+    GV_LSHBucket **buckets = (GV_LSHBucket **)gv_alloc(lsh->config.num_tables * sizeof(GV_LSHBucket *));
+    if (buckets == NULL || lsh_prepare_buckets(lsh, new_data, buckets) != 0) {
+        gv_free(buckets);
+        return -1;
+    }
+
     for (size_t t = 0; t < lsh->config.num_tables; ++t) {
         uint32_t old_hash = hash_vector(old_data, lsh->dimension, lsh->hyperplanes,
                                         lsh->offsets, lsh->effective_bucket_width,
                                         t, lsh->config.num_hash_bits);
-        uint32_t old_bucket_idx = old_hash % lsh->num_buckets;
-
-        GV_LSHBucket *old_bucket = &lsh->tables[t][old_bucket_idx];
+        GV_LSHBucket *old_bucket = &lsh->tables[t][old_hash % lsh->num_buckets];
         size_t write_pos = 0;
         for (size_t i = 0; i < old_bucket->count; ++i) {
             if (old_bucket->indices[i] != vector_index) {
@@ -619,83 +616,13 @@ int lsh_update(void *index, size_t vector_index, const float *new_data, size_t d
     }
 
     if (soa_storage_update_data(lsh->storage, vector_index, new_data) != 0) {
+        gv_free(buckets);
         return -1;
     }
-
     for (size_t t = 0; t < lsh->config.num_tables; ++t) {
-        uint32_t new_hash = hash_vector(new_data, lsh->dimension, lsh->hyperplanes,
-                                        lsh->offsets, lsh->effective_bucket_width,
-                                        t, lsh->config.num_hash_bits);
-        uint32_t new_bucket_idx = new_hash % lsh->num_buckets;
-
-        if (bucket_add(&lsh->tables[t][new_bucket_idx], vector_index) != 0) {
-            return -1;
-        }
+        buckets[t]->indices[buckets[t]->count++] = vector_index;
     }
-
-    return 0;
-}
-
-static int lsh_read_metadata_into(FILE *in, GV_Metadata **metadata_out) {
-    if (metadata_out == NULL) {
-        return -1;
-    }
-
-    uint32_t count = 0;
-    if (read_u32(in, &count) != 0) {
-        return -1;
-    }
-
-    GV_Metadata *head = NULL;
-    GV_Metadata *tail = NULL;
-
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t key_len = 0;
-        uint32_t val_len = 0;
-        char *key = NULL;
-        char *value = NULL;
-
-        if (read_u32(in, &key_len) != 0) {
-            metadata_free(head);
-            return -1;
-        }
-        if (read_str(in, &key, key_len) != 0) {
-            gv_free(key);
-            metadata_free(head);
-            return -1;
-        }
-
-        if (read_u32(in, &val_len) != 0) {
-            gv_free(key);
-            metadata_free(head);
-            return -1;
-        }
-        if (read_str(in, &value, val_len) != 0) {
-            gv_free(key);
-            metadata_free(head);
-            return -1;
-        }
-
-        GV_Metadata *new_meta = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-        if (new_meta == NULL) {
-            gv_free(key);
-            gv_free(value);
-            metadata_free(head);
-            return -1;
-        }
-        new_meta->key = key;
-        new_meta->value = value;
-        new_meta->next = NULL;
-
-        if (head == NULL) {
-            head = tail = new_meta;
-        } else {
-            tail->next = new_meta;
-            tail = new_meta;
-        }
-    }
-
-    *metadata_out = head;
+    gv_free(buckets);
     return 0;
 }
 
@@ -767,8 +694,12 @@ int lsh_save(const void *index, FILE *out, uint32_t version) {
     return 0;
 }
 
-int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
+int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version, GV_SoAStorage *storage) {
     if (index_ptr == NULL || in == NULL || dimension == 0) {
+        return -1;
+    }
+    *index_ptr = NULL;
+    if (storage != NULL && (storage->dimension != dimension || storage->count != 0)) {
         return -1;
     }
 
@@ -795,7 +726,7 @@ int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
         return -1;
     }
 
-    GV_LSHIndex *lsh = (GV_LSHIndex *)lsh_create(dimension, &config, NULL);
+    GV_LSHIndex *lsh = (GV_LSHIndex *)lsh_create(dimension, &config, storage);
     if (lsh == NULL) {
         return -1;
     }
@@ -835,60 +766,38 @@ int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
         return -1;
     }
 
+    float *data = (float *)gv_alloc(dimension * sizeof(float));
+    if (data == NULL) {
+        lsh_destroy(lsh);
+        return -1;
+    }
     for (size_t i = 0; i < vector_count; ++i) {
-        float *data = (float *)gv_alloc(dimension * sizeof(float));
-        if (data == NULL) {
-            lsh_destroy(lsh);
-            return -1;
-        }
-
-        if (read_floats(in, data, dimension) != 0) {
-            gv_free(data);
-            lsh_destroy(lsh);
-            return -1;
-        }
-
-        GV_Metadata *metadata = NULL;
-        if (lsh_read_metadata_into(in, &metadata) != 0) {
-            gv_free(data);
-            lsh_destroy(lsh);
-            return -1;
-        }
-
+        GV_Vector holder = { .dimension = dimension, .data = NULL, .metadata = NULL };
         uint32_t deleted_flag = 0;
-        if (read_u32(in, &deleted_flag) != 0) {
+        size_t vec_idx = (size_t)-1;
+        if (read_floats(in, data, dimension) != 0 || read_metadata_into_vector(in, &holder) != 0 ||
+            read_u32(in, &deleted_flag) != 0 || deleted_flag > 1 ||
+            (vec_idx = soa_storage_add(lsh->storage, data, holder.metadata)) == (size_t)-1) {
+            metadata_free(holder.metadata);
             gv_free(data);
-            metadata_free(metadata);
             lsh_destroy(lsh);
             return -1;
         }
-
-        size_t vec_idx = soa_storage_add(lsh->storage, data, metadata);
-        gv_free(data);
-
-        if (vec_idx == (size_t)-1) {
-            lsh_destroy(lsh);
-            return -1;
-        }
-
         if (deleted_flag != 0) {
             soa_storage_mark_deleted(lsh->storage, vec_idx);
-        } else {
-            const float *stored_data = soa_storage_get_data(lsh->storage, vec_idx);
-            if (stored_data != NULL) {
-                for (size_t t = 0; t < lsh->config.num_tables; ++t) {
-                    uint32_t hash = hash_vector(stored_data, dimension, lsh->hyperplanes,
-                                               lsh->offsets, lsh->effective_bucket_width,
-                                               t, lsh->config.num_hash_bits);
-                    uint32_t bucket_idx = hash % lsh->num_buckets;
-                    if (bucket_add(&lsh->tables[t][bucket_idx], vec_idx) != 0) {
-                        lsh_destroy(lsh);
-                        return -1;
-                    }
-                }
+            continue;
+        }
+        for (size_t t = 0; t < lsh->config.num_tables; ++t) {
+            uint32_t hash = hash_vector(data, dimension, lsh->hyperplanes, lsh->offsets,
+                                        lsh->effective_bucket_width, t, lsh->config.num_hash_bits);
+            if (bucket_add(&lsh->tables[t][hash % lsh->num_buckets], vec_idx) != 0) {
+                gv_free(data);
+                lsh_destroy(lsh);
+                return -1;
             }
         }
     }
+    gv_free(data);
 
     *index_ptr = lsh;
     (void)version;
@@ -912,6 +821,7 @@ int lsh_index_storage_rows(void *index) {
     for (size_t i = 0; i < n; ++i) {
         const float *data = soa_storage_get_data(lsh->storage, i);
         if (data == NULL) return -1;
+        if (soa_storage_is_deleted(lsh->storage, i) == 1) continue;
         for (size_t t = 0; t < lsh->config.num_tables; ++t) {
             uint32_t hash = hash_vector(data, lsh->dimension, lsh->hyperplanes, lsh->offsets,
                                         lsh->effective_bucket_width, t, lsh->config.num_hash_bits);

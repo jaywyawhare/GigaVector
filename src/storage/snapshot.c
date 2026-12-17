@@ -282,8 +282,10 @@ int snapshot_delete(GV_SnapshotManager *mgr, uint64_t snapshot_id)
     }
 
     gv_free(entry->data);
-    entry->data   = NULL;
-    entry->active = 0;
+    size_t idx = (size_t)(entry - mgr->entries);
+    memmove(&mgr->entries[idx], &mgr->entries[idx + 1],
+            (mgr->count - idx - 1) * sizeof(GV_SnapshotEntry));
+    mgr->count--;
     pthread_mutex_unlock(&mgr->lock);
     return 0;
 }
@@ -445,6 +447,7 @@ int snapshot_load(GV_SnapshotManager **mgr_ptr, FILE *in)
                 return -1;
             }
             if (read_floats(in, e->data, total_floats) != 0) {
+                gv_free(e->data);
                 snapshot_manager_destroy(mgr);
                 return -1;
             }

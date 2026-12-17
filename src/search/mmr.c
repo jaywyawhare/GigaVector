@@ -34,19 +34,6 @@ void mmr_config_init(GV_MMRConfig *config) {
 }
 
 /**
- * @brief Compute distance between two raw float vectors using distance().
- *
- * Wraps the raw float pointers in temporary stack-allocated GV_Vector structs
- * so they can be passed to the existing distance() API.
- */
-static float compute_distance(const float *a, const float *b,
-                              size_t dimension, GV_DistanceType type) {
-    GV_Vector va = { .dimension = dimension, .data = (float *)a, .metadata = NULL };
-    GV_Vector vb = { .dimension = dimension, .data = (float *)b, .metadata = NULL };
-    return distance(&va, &vb, type);
-}
-
-/**
  * @brief Normalise an array of similarity scores to [0, 1] using min-max scaling.
  *
  * If all values are identical, they are set to 1.0.
@@ -129,7 +116,7 @@ int mmr_rerank(const float *query, size_t dimension,
     if (cosine) {
         for (size_t i = 0; i < candidate_count; i++) {
             const float *v = candidates + i * dimension;
-            norms[i] = sqrtf(-compute_distance(v, v, dimension, GV_DISTANCE_DOT_PRODUCT));
+            norms[i] = sqrtf(-gv_distance_raw(v, v, dimension, GV_DISTANCE_DOT_PRODUCT));
         }
     }
 
@@ -163,9 +150,9 @@ int mmr_rerank(const float *query, size_t dimension,
             if (cosine) {
                 float denom = norms[i] * norms[best_idx];
                 dist = denom == 0.0f ? 1.0f
-                     : 1.0f + compute_distance(vec_i, vec_s, dimension, GV_DISTANCE_DOT_PRODUCT) / denom;
+                     : 1.0f + gv_distance_raw(vec_i, vec_s, dimension, GV_DISTANCE_DOT_PRODUCT) / denom;
             } else {
-                dist = compute_distance(vec_i, vec_s, dimension, dist_type);
+                dist = gv_distance_raw(vec_i, vec_s, dimension, dist_type);
             }
             float sim = gv_distance_to_similarity(dist, dist_type);
             if (sim > max_sim[i]) max_sim[i] = sim;

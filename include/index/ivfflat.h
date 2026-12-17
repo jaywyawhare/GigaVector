@@ -15,7 +15,7 @@ extern "C" {
 
 typedef struct {
     size_t nlist;       /**< Number of coarse centroids (inverted lists). */
-    size_t nprobe;      /**< Number of lists to probe at search time. */
+    size_t nprobe;      /**< Number of lists to probe at search time (0 = default 4). */
     size_t train_iters; /**< K-means iterations for coarse centroids. */
     int use_cosine;     /**< Normalize query for cosine distance. */
 } GV_IVFFlatConfig;
@@ -92,7 +92,7 @@ void ivfflat_destroy(void *index);
  */
 size_t ivfflat_count(const void *index);
 
-/** @brief Set the number of lists probed at search time (no clamping). */
+/** @brief Set the number of lists probed at search time (0 = default 4, clamped to nlist). */
 void ivfflat_set_nprobe(void *index, size_t nprobe);
 
 /** @brief Get the number of lists probed at search time; 0 if index is NULL. */
@@ -142,18 +142,6 @@ int ivfflat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version)
  * @return Mean inertia value, or -1.0f if index is NULL or untrained.
  */
 float ivfflat_compute_inertia(const void *index);
-
-/**
- * @brief Retrain coarse centroids in-place using currently stored vectors.
- *
- * Runs @p iters iterations of Lloyd's k-means on all live vectors, then
- * reassigns every vector to its nearest new centroid.
- *
- * @param index IVF-Flat index.
- * @param iters Number of k-means iterations.
- * @return 0 on success, -1 on error (untrained, too few vectors, OOM).
- */
-int ivfflat_retrain(void *index, size_t iters);
 
 /** @brief Copy all live vectors into a gv_alloc'd count x dim buffer; NULL if none or untrained. */
 float *ivfflat_snapshot_live(const void *index, size_t *out_count);

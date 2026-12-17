@@ -248,13 +248,15 @@ int value_store_gc(GV_ValueStore *vs) {
     gv_free(lo.offs);
     if (rc != 0) { pthread_mutex_unlock(&vs->mutex); return -1; }
 
-    /* Remap every live slot's offset old->new. Build a sorted old->new lookup. */
     for (size_t i = 0; i < vs->cap; i++) {
         if (vs->slots[i].state != 1) continue;
         uint64_t cur = vs->slots[i].offset;
-        for (size_t j = 0; j < nrem; j++) {
-            if (old_off[j] == cur) { vs->slots[i].offset = new_off[j]; break; }
+        size_t lo_i = 0, hi = nrem;
+        while (lo_i < hi) {
+            size_t mid = lo_i + (hi - lo_i) / 2;
+            if (old_off[mid] < cur) lo_i = mid + 1; else hi = mid;
         }
+        if (lo_i < nrem && old_off[lo_i] == cur) vs->slots[i].offset = new_off[lo_i];
     }
     gv_free(old_off); gv_free(new_off);
     pthread_mutex_unlock(&vs->mutex);

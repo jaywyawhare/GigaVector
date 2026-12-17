@@ -49,8 +49,8 @@ typedef struct {
 } GV_HybridResult;
 
 typedef struct {
-    size_t vector_candidates;       /**< Candidates from vector search. */
-    size_t text_candidates;         /**< Candidates from text search. */
+    size_t vector_candidates;       /**< Candidates the vector search returned. */
+    size_t text_candidates;         /**< Candidates the text search returned. */
     size_t unique_candidates;       /**< Unique candidates after merge. */
     double vector_search_time_ms;   /**< Vector search time. */
     double text_search_time_ms;     /**< Text search time. */
@@ -108,7 +108,9 @@ void hybrid_destroy(GV_HybridSearcher *searcher);
  * @param query_text Query text (can be NULL for vector-only).
  * @param k Number of results to return.
  * @param results Output results array (must be pre-allocated with k elements).
- * @return Number of results found, or -1 on error.
+ * @return Number of results found, or -1 on error. A text query also fails with -1
+ *         once the database has compacted since the searcher was bound to its BM25
+ *         index (BM25 doc ids are slot indices); rebuild BM25 and call hybrid_set_bm25.
  */
 int hybrid_search(GV_HybridSearcher *searcher, const float *query_vector,
                      const char *query_text, size_t k, GV_HybridResult *results);
@@ -127,6 +129,16 @@ int hybrid_search(GV_HybridSearcher *searcher, const float *query_vector,
 int hybrid_search_with_stats(GV_HybridSearcher *searcher, const float *query_vector,
                                  const char *query_text, size_t k,
                                  GV_HybridResult *results, GV_HybridStats *stats);
+
+/**
+ * @brief Bind @p searcher to a BM25 index built against the database's current slot numbering.
+ *
+ * Records db_compaction_epoch() so text queries work again after a compaction
+ * invalidated the previous index. Does not take ownership of @p bm25.
+ *
+ * @return 0 on success, -1 on NULL arguments.
+ */
+int hybrid_set_bm25(GV_HybridSearcher *searcher, GV_BM25Index *bm25);
 
 /**
  * @brief Perform vector-only search through hybrid searcher.

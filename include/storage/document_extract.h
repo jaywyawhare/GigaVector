@@ -3,11 +3,10 @@
  * @brief Plain-text extraction from common document formats, so the ingest
  *        pipeline is no longer limited to pre-extracted text.
  *
- * Supported formats are self-contained (no external parser/decompression
- * dependencies): plain text, Markdown, HTML, and PDF text operators from
- * *uncompressed* content streams. Formats that require a decompression
- * library (DOCX/ZIP, FlateDecode-only PDFs) are intentionally not handled
- * here; see gv_document_extract_text() for the exact contract.
+ * Supported formats: plain text, Markdown, HTML, and PDF text operators from
+ * uncompressed content streams and, when built with zlib (GV_HAVE_ZLIB),
+ * FlateDecode content streams. DOCX/ZIP is not handled; see
+ * gv_document_extract_text() for the exact contract.
  */
 #ifndef GIGAVECTOR_GV_DOCUMENT_EXTRACT_H
 #define GIGAVECTOR_GV_DOCUMENT_EXTRACT_H
@@ -23,7 +22,7 @@ typedef enum {
     GV_DOC_FORMAT_TEXT,     /**< Plain UTF-8 text (passthrough). */
     GV_DOC_FORMAT_MARKDOWN, /**< Markdown; markup is stripped to prose. */
     GV_DOC_FORMAT_HTML,     /**< HTML; tags/scripts/styles removed, entities decoded. */
-    GV_DOC_FORMAT_PDF       /**< PDF; text from uncompressed content streams. */
+    GV_DOC_FORMAT_PDF       /**< PDF; text from uncompressed or FlateDecode content streams. */
 } GV_DocFormat;
 
 /**
@@ -40,9 +39,10 @@ GV_DocFormat gv_doc_format_from_extension(const char *path);
  * @param data Document bytes (need not be NUL-terminated).
  * @param len  Length of @p data in bytes.
  * @return A newly allocated NUL-terminated string (free with gv_free), or
- *         NULL on allocation failure or when @p data is NULL. For a PDF with
- *         only compressed (FlateDecode) streams the result may be empty - the
- *         extractor reads uncompressed text operators only, never guessing.
+ *         NULL on allocation failure, when @p data is NULL, or (errno set to
+ *         ENOTSUP) for a PDF whose content streams use a filter this build
+ *         cannot decode (FlateDecode without zlib, or any other filter) or
+ *         fail to inflate. Image, font, xref and object streams are skipped.
  */
 char *gv_document_extract_text(GV_DocFormat fmt, const void *data, size_t len);
 

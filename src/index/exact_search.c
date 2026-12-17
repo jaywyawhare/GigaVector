@@ -1,5 +1,6 @@
 #include <float.h>
 #include "core/memory.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "core/utils.h"
@@ -44,7 +45,7 @@ int exact_knn_search_vectors(GV_Vector *const *vectors, size_t count,
             continue;
         }
         float dist = distance(v, query, distance_type);
-        if (dist < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT) {
+        if (isnan(dist)) {
             continue;
         }
 

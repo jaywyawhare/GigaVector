@@ -30,9 +30,14 @@ int gv_hnsw_range_search_filtered(void *index, const float *query, size_t dimens
                                   GV_SearchResult *results, size_t max_results,
                                   const GV_HNSWFilteredConfig *config);
 
-GV_IdBitmap *gv_build_filter_bitmap(void *payload_index,
-                                    const char *filter_key, int filter_op,
-                                    const char *filter_value);
+/**
+ * @brief k-NN returning ids and distances only (result vectors stay NULL).
+ * @param allowed rows to consider (NULL = all); @p ef 0 = index efSearch.
+ * @return number of results written, or -1 on error.
+ */
+int gv_hnsw_search_ids(void *index, const float *query, size_t dimension, size_t k,
+                       size_t ef, GV_DistanceType distance_type, const GV_IdBitmap *allowed,
+                       GV_SearchResult *results);
 
 #ifdef __cplusplus
 }

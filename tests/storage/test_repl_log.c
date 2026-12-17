@@ -89,6 +89,38 @@ int main(void) {
         repl_log_close(log);
     }
 
+    log = repl_log_open(db);
+    CHECK(log != NULL, "open repl log for compaction");
+    if (log != NULL) {
+        uint64_t applied = 0;
+        CHECK(repl_log_load(log, &applied, NULL, NULL) == 0, "load before compaction");
+        size_t big = 256u * 1024u;
+        uint8_t *payload = (uint8_t *)calloc(1, big);
+        CHECK(payload != NULL, "alloc compaction payload");
+        uint64_t idx = applied;
+        for (int i = 0; payload != NULL && i < 20; i++, idx++) {
+            CHECK(repl_log_append(log, idx, 3, payload, big) == 0, "append large entry");
+        }
+        free(payload);
+        uint64_t last = idx - 1;
+        CHECK(repl_log_commit(log, last + 1, 1) == 0, "commit compacts the log");
+        FILE *rf = fopen(repl_path, "rb");
+        long sz = -1;
+        if (rf != NULL) { fseek(rf, 0, SEEK_END); sz = ftell(rf); fclose(rf); }
+        CHECK(sz >= 0 && sz < 4096, "log rewritten to a single commit marker");
+        uint8_t r1 = (uint8_t)(last + 1);
+        CHECK(repl_log_append(log, last + 1, 3, &r1, 1) == 0, "append after compaction reaches the new file");
+        repl_log_close(log);
+
+        log = repl_log_open(db);
+        Seen seen;
+        memset(&seen, 0, sizeof(seen));
+        CHECK(log != NULL && repl_log_load(log, &applied, collect, &seen) == 0, "load after compaction");
+        CHECK(applied == last + 1, "commit marker survives compaction");
+        CHECK(seen.n == 1 && seen.index[0] == last + 1, "post-compaction append survives reopen");
+        repl_log_close(log);
+    }
+
     db_close(db);
     cleanup(db_path);
     if (failures == 0) printf("test_repl_log: all passed\n");

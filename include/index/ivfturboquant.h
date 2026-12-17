@@ -16,7 +16,7 @@ extern "C" {
 
 typedef struct {
     size_t nlist;          /**< Number of coarse centroids (inverted lists). */
-    size_t nprobe;         /**< Number of lists to probe at search time. */
+    size_t nprobe;         /**< Number of lists to probe at search time (0 = default 4). */
     size_t train_iters;    /**< K-means iterations for coarse centroids. */
     int use_cosine;        /**< Normalize query for cosine distance. */
     size_t default_rerank; /**< Rerank top-N candidates with exact float distance (0 = disabled). */
@@ -44,7 +44,7 @@ void ivfturboquant_destroy(void *index);
 
 size_t ivfturboquant_count(const void *index);
 
-/** @brief Set the number of lists probed at search time (no clamping). */
+/** @brief Set the number of lists probed at search time (0 = default 4, clamped to nlist). */
 void ivfturboquant_set_nprobe(void *index, size_t nprobe);
 
 /** @brief Get the number of lists probed at search time; 0 if index is NULL. */

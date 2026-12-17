@@ -149,6 +149,50 @@ static int test_set_config(void) {
     return 0;
 }
 
+static int test_stats_report_real_counts(void) {
+    GV_Database *db = make_db();
+    GV_BM25Index *bm = make_bm25();
+    GV_HybridSearcher *hs = hybrid_create(db, bm, NULL);
+    ASSERT(hs != NULL, "create should succeed");
+    float query[] = {1.0f, 0.0f, 0.0f, 0.0f};
+    GV_HybridResult results[3];
+    GV_HybridStats st;
+    memset(&st, 0, sizeof(st));
+    int n = hybrid_search_with_stats(hs, query, "alpha", 3, results, &st);
+    ASSERT(n > 0, "hybrid search succeeds");
+    ASSERT(st.vector_candidates == 3, "vector candidates = rows returned, not prefetch_k");
+    ASSERT(st.text_candidates == 2, "text candidates = docs matching alpha");
+    hybrid_destroy(hs);
+    bm25_destroy(bm);
+    db_close(db);
+    return 0;
+}
+
+static int test_text_fails_closed_after_compaction(void) {
+    GV_Database *db = make_db();
+    GV_BM25Index *bm = make_bm25();
+    GV_HybridSearcher *hs = hybrid_create(db, bm, NULL);
+    ASSERT(hs != NULL, "create should succeed");
+    uint64_t before = db_compaction_epoch(db);
+    ASSERT(db_delete_vector_by_index(db, 0) == 0, "delete row 0");
+    (void)db_compact(db);
+    float query[] = {0.0f, 1.0f, 0.0f, 0.0f};
+    GV_HybridResult results[3];
+    if (db_compaction_epoch(db) != before) {
+        ASSERT(hybrid_search(hs, query, "alpha", 3, results) == -1, "stale BM25 ids rejected");
+        ASSERT(hybrid_search(hs, query, NULL, 3, results) >= 0, "vector-only still served");
+        ASSERT(hybrid_set_bm25(hs, bm) == 0, "rebind BM25");
+        ASSERT(hybrid_search(hs, query, "alpha", 3, results) >= 0, "text served after rebind");
+    } else {
+        ASSERT(hybrid_search(hs, query, "alpha", 3, results) >= 0, "no renumbering, text served");
+    }
+    ASSERT(hybrid_set_bm25(NULL, bm) == -1 && hybrid_set_bm25(hs, NULL) == -1, "NULL args rejected");
+    hybrid_destroy(hs);
+    bm25_destroy(bm);
+    db_close(db);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -162,6 +206,8 @@ int main(void) {
         {"Testing hybrid set weights...",          test_set_weights},
         {"Testing hybrid search basic...",         test_hybrid_search_basic},
         {"Testing hybrid set config...",           test_set_config},
+        {"Testing hybrid stats counts...",         test_stats_report_real_counts},
+        {"Testing hybrid compaction fail-closed...", test_text_fails_closed_after_compaction},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

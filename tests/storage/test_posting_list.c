@@ -642,11 +642,44 @@ static int test_posting_live_ids_bitmap(void)
     return 0;
 }
 
+static int test_posting_catalog_log(void)
+{
+    char dir[512];
+    if (gv_test_make_temp_path(dir, sizeof(dir), "gv_posting_catlog", "") != 0) return 0;
+    GV_PostingCatalog *cat = posting_catalog_open(dir, 4096);
+    ASSERT(cat != NULL, "open catalog");
+    float vec[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    for (uint64_t i = 0; i < 50; i++) {
+        GV_PostingWriteEntry e = { .vector_id = i, .version = 1, .flags = 0, .data = vec };
+        ASSERT(posting_catalog_append_segment(cat, i % 7, &e, 1, 4) == 0, "append");
+    }
+    posting_catalog_close(cat);
+
+    char log_path[700];
+    snprintf(log_path, sizeof(log_path), "%s/%s.log", dir, GV_POSTING_CATALOG_FILENAME);
+    FILE *lf = fopen(log_path, "ab");
+    ASSERT(lf != NULL, "catalog log exists after appends");
+    fwrite("torn-tail", 1, 9, lf);
+    fclose(lf);
+
+    cat = posting_catalog_open(dir, 4096);
+    ASSERT(cat != NULL, "reopen with a torn log tail");
+    ASSERT(posting_catalog_segment_count(cat) == 50, "all appended segments recovered from snapshot + log");
+    GV_PostingWriteEntry e = { .vector_id = 99, .version = 1, .flags = 0, .data = vec };
+    ASSERT(posting_catalog_append_segment(cat, 3, &e, 1, 4) == 0, "append after recovery");
+    posting_catalog_close(cat);
+    cat = posting_catalog_open(dir, 4096);
+    ASSERT(cat != NULL && posting_catalog_segment_count(cat) == 51, "append after torn tail persisted");
+    posting_catalog_close(cat);
+    return 0;
+}
+
 int main(void)
 {
     struct { const char *name; int (*fn)(void); } tests[] = {
         { "segment encode/parse", test_posting_segment_encode_parse },
         { "catalog append/load", test_posting_catalog_append_and_load },
+        { "catalog append log", test_posting_catalog_log },
         { "version skip", test_posting_version_skip },
         { "deleted tombstone", test_posting_deleted_tombstone },
         { "corrupt segment", test_posting_corrupt_segment },

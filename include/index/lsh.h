@@ -87,9 +87,10 @@ int lsh_save(const void *index, FILE *out, uint32_t version);
  *
  * @param in Input file stream.
  * @param dimension Vector dimensionality.
+ * @param storage Empty storage to load the rows into (the database's), or NULL for a self-owned one.
  * @return 0 on success, -1 on error.
  */
-int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version);
+int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version, GV_SoAStorage *storage);
 
 /** @brief SoA storage holding this index's rows. */
 GV_SoAStorage *lsh_get_storage(const void *index);

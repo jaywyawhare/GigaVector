@@ -129,23 +129,36 @@ static long long vlog_file_size(FILE *fp) {
 #endif
 }
 
-/* Count valid records by walking the file; also detects a truncated tail. */
+/** @brief Count leading records whose length and CRC check out; *valid_end_out = end of the last good one. */
 static size_t vlog_scan_count(FILE *fp, uint64_t file_size, uint64_t *valid_end_out) {
     size_t count = 0;
     uint64_t pos = VLOG_HEADER_SIZE;
     unsigned char rh[VLOG_RECHDR_SIZE];
+    unsigned char *buf = NULL;
+    size_t buf_cap = 0;
     while (pos + VLOG_RECHDR_SIZE <= file_size) {
         if (vlog_pread_full(fp, rh, VLOG_RECHDR_SIZE, pos) != 0) break;
         uint32_t len = gv_get_u32(rh);
+        uint32_t crc = gv_get_u32(rh + 4);
         if (len > VLOG_MAX_VALUE) break;
         uint64_t next = pos + VLOG_RECHDR_SIZE + len;
-        if (next > file_size) break;   /* truncated tail record */
+        if (next > file_size) break;
+        if (len == 0) {
+            if (crc != 0) break;
+        } else {
+            if (len > buf_cap) {
+                unsigned char *nb = (unsigned char *)gv_realloc(buf, len);
+                if (!nb) break;
+                buf = nb;
+                buf_cap = len;
+            }
+            if (vlog_pread_full(fp, buf, len, pos + VLOG_RECHDR_SIZE) != 0) break;
+            if (vlog_crc(buf, len) != crc) break;
+        }
         count++;
         pos = next;
     }
-    /* `pos` is the end of the last fully-valid record - the position new appends
-     * must start from so a torn trailing record is overwritten rather than left
-     * mid-log (which a later scan would misparse against following data). */
+    gv_free(buf);
     if (valid_end_out) *valid_end_out = pos;
     return count;
 }
@@ -164,12 +177,9 @@ GV_VLog *vlog_open(const char *path) {
         if (sz < (long long)VLOG_HEADER_SIZE) sz = VLOG_HEADER_SIZE;
         uint64_t valid_end = VLOG_HEADER_SIZE;
         vl->record_count = vlog_scan_count(fp, (uint64_t)sz, &valid_end);
-        /* Start appends at the last valid record boundary, not the raw file end:
-         * a torn trailing record must be overwritten. Drop it durably too so a
-         * later scan can't misparse the garbage against records appended after. */
-        if (valid_end < (uint64_t)sz) {
-            int trc = ftruncate(fileno(fp), (off_t)valid_end);
-            (void)trc;
+        if (valid_end < (uint64_t)sz &&
+            (ftruncate(fileno(fp), (off_t)valid_end) != 0 || vlog_fsync(fp) != 0)) {
+            fclose(fp); gv_free(vl->path); gv_free(vl); return NULL;
         }
         vl->write_pos = valid_end;
     } else {
@@ -363,6 +373,7 @@ int vlog_gc(GV_VLog *vl, GV_VLogLiveFn live, void *ctx,
         return -1;
     }
     gv_free(tmp_path);
+    (void)gv_fsync_parent_dir(vl->path);
 
     vl->fp = fopen(vl->path, "r+b");
     if (!vl->fp) { gv_free(old_arr); gv_free(new_arr); pthread_rwlock_unlock(&vl->lock); return -1; }

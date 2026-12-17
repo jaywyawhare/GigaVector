@@ -94,6 +94,55 @@ static int test_snapshot_delete(void) {
     return 0;
 }
 
+static int test_snapshot_delete_reclaims(void) {
+    GV_SnapshotManager *mgr = snapshot_manager_create(2);
+    ASSERT(mgr != NULL, "create manager");
+    float v[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    uint64_t keep = snapshot_create(mgr, 1, v, 4, "keep");
+    ASSERT(keep > 0, "create kept snapshot");
+    for (int i = 0; i < 50; i++) {
+        uint64_t sid = snapshot_create(mgr, 1, v, 4, "churn");
+        ASSERT(sid > 0, "churn create succeeds after deletes free their slot");
+        ASSERT(snapshot_delete(mgr, sid) == 0, "churn delete");
+    }
+    GV_SnapshotInfo infos[4];
+    ASSERT(snapshot_list(mgr, infos, 4) == 1, "only the kept snapshot is listed");
+    ASSERT(infos[0].snapshot_id == keep, "kept snapshot id intact");
+    GV_Snapshot *snap = snapshot_open(mgr, keep);
+    ASSERT(snap != NULL, "kept snapshot still opens");
+    const float *row = snapshot_get_vector(snap, 0);
+    ASSERT(row != NULL && row[2] == 3.0f, "kept snapshot data intact after compaction");
+    snapshot_close(snap);
+    snapshot_manager_destroy(mgr);
+    return 0;
+}
+
+static int test_snapshot_load_truncated(void) {
+    GV_SnapshotManager *mgr = snapshot_manager_create(4);
+    ASSERT(mgr != NULL, "create manager");
+    float v[64];
+    for (int i = 0; i < 64; i++) v[i] = (float)i;
+    ASSERT(snapshot_create(mgr, 16, v, 4, "trunc") > 0, "create snapshot");
+    FILE *tmp = tmpfile();
+    ASSERT(tmp != NULL, "tmpfile");
+    ASSERT(snapshot_save(mgr, tmp) == 0, "save");
+    long full = ftell(tmp);
+    rewind(tmp);
+    char *bytes = (char *)malloc((size_t)full);
+    ASSERT(bytes != NULL && fread(bytes, 1, (size_t)full, tmp) == (size_t)full, "read back");
+    fclose(tmp);
+    FILE *cut = tmpfile();
+    ASSERT(cut != NULL, "tmpfile cut");
+    fwrite(bytes, 1, (size_t)full - 8, cut);
+    rewind(cut);
+    GV_SnapshotManager *loaded = NULL;
+    ASSERT(snapshot_load(&loaded, cut) == -1, "truncated float payload rejected without leaking");
+    fclose(cut);
+    free(bytes);
+    snapshot_manager_destroy(mgr);
+    return 0;
+}
+
 static int test_snapshot_save_load(void) {
     GV_SnapshotManager *mgr = snapshot_manager_create(10);
     ASSERT(mgr != NULL, "create manager");
@@ -155,6 +204,8 @@ int main(void) {
         {"Testing snapshot get vector...", test_snapshot_get_vector},
         {"Testing snapshot list...", test_snapshot_list},
         {"Testing snapshot delete...", test_snapshot_delete},
+        {"Testing snapshot delete reclaims slots...", test_snapshot_delete_reclaims},
+        {"Testing truncated snapshot load...", test_snapshot_load_truncated},
         {"Testing snapshot save/load...", test_snapshot_save_load},
         {"Testing empty snapshot...", test_snapshot_empty},
     };

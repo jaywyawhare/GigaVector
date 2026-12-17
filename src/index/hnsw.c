@@ -6,20 +6,11 @@
 #include <float.h>
 #include <stdint.h>
 #include <limits.h>
-#include "core/simd_target.h"
-#if GV_HAVE_TARGET_AVX2
-#include <immintrin.h>
-#endif
-#if defined(__aarch64__) && defined(__ARM_NEON)
-#include <arm_neon.h>
-#define GV_HNSW_HAVE_NEON 1
-#endif
 
 #include "index/hnsw.h"
 #include "hnsw_internal.h"
 #include "core/scope.h"
 #include "search/distance.h"
-#include "core/config.h"   /* cpu_has_feature for runtime SIMD dispatch */
 #include <pthread.h>
 #include <sched.h>
 #include "schema/metadata.h"
@@ -29,7 +20,8 @@
 #include "core/utils.h"
 
 #define GV_HNSW_MAGIC 0x57534E48u
-#define GV_HNSW_FORMAT 2u
+#define GV_HNSW_FORMAT 3u
+#define GV_HNSW_FORMAT_MIN 2u
 #define GV_HNSW_MAX_EF ((size_t)1 << 24)
 
 static _Thread_local GV_HNSWScratch ts_scratch;
@@ -91,501 +83,8 @@ static inline size_t count_neighbors(const GV_HNSWIndex *index, size_t node_idx,
     return cnt;
 }
 
-static inline float hnsw_l2_scalar(const float *a, const float *b, size_t dim) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < dim; ++i) {
-        float d = a[i] - b[i];
-        sum += d * d;
-    }
-    return sum;
-}
-
-#if GV_HAVE_TARGET_AVX2
-GV_TARGET_AVX2 static inline float hnsw_l2_avx2(const float *a, const float *b, size_t dim) {
-    __m256 acc = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= dim; i += 8) {
-        __m256 va = _mm256_loadu_ps(a + i);
-        __m256 vb = _mm256_loadu_ps(b + i);
-        __m256 diff = _mm256_sub_ps(va, vb);
-        acc = _mm256_fmadd_ps(diff, diff, acc);
-    }
-    float tmp[8];
-    _mm256_storeu_ps(tmp, acc);
-    float sum = tmp[0]+tmp[1]+tmp[2]+tmp[3]+tmp[4]+tmp[5]+tmp[6]+tmp[7];
-    for (; i < dim; ++i) { float d = a[i] - b[i]; sum += d * d; }
-    return sum;
-}
-
-GV_TARGET_AVX2 static inline float hnsw_dot_avx2(const float *a, const float *b, size_t dim) {
-    __m256 acc = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= dim; i += 8) {
-        __m256 va = _mm256_loadu_ps(a + i);
-        __m256 vb = _mm256_loadu_ps(b + i);
-        acc = _mm256_fmadd_ps(va, vb, acc);
-    }
-    float tmp[8];
-    _mm256_storeu_ps(tmp, acc);
-    float sum = tmp[0]+tmp[1]+tmp[2]+tmp[3]+tmp[4]+tmp[5]+tmp[6]+tmp[7];
-    for (; i < dim; ++i) sum += a[i] * b[i];
-    return sum;
-}
-#endif
-
-#ifdef GV_HNSW_HAVE_NEON
-static inline float hnsw_l2_neon(const float *a, const float *b, size_t dim) {
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    size_t i = 0;
-    for (; i + 4 <= dim; i += 4) {
-        float32x4_t diff = vsubq_f32(vld1q_f32(a + i), vld1q_f32(b + i));
-        acc = vfmaq_f32(acc, diff, diff);
-    }
-    float sum = vaddvq_f32(acc);
-    for (; i < dim; ++i) { float d = a[i] - b[i]; sum += d * d; }
-    return sum;
-}
-
-static inline float hnsw_dot_neon(const float *a, const float *b, size_t dim) {
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    size_t i = 0;
-    for (; i + 4 <= dim; i += 4) {
-        acc = vfmaq_f32(acc, vld1q_f32(a + i), vld1q_f32(b + i));
-    }
-    float sum = vaddvq_f32(acc);
-    for (; i < dim; ++i) sum += a[i] * b[i];
-    return sum;
-}
-#endif
-
-#if GV_HAVE_TARGET_AVX2
-/** Fused a.b, |a|^2, |b|^2 for COSINE with AVX2/FMA (dim >= 8). */
-GV_TARGET_AVX2 static void hnsw_cos_sums_avx2(const float *a, const float *b, size_t dim,
-                                              float *out_dot, float *out_na, float *out_nb) {
-    float dot = 0.0f, na = 0.0f, nb = 0.0f;
-    __m256 vdot = _mm256_setzero_ps(), vna = _mm256_setzero_ps(), vnb = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= dim; i += 8) {
-        __m256 va = _mm256_loadu_ps(a + i);
-        __m256 vb = _mm256_loadu_ps(b + i);
-        vdot = _mm256_fmadd_ps(va, vb, vdot);
-        vna = _mm256_fmadd_ps(va, va, vna);
-        vnb = _mm256_fmadd_ps(vb, vb, vnb);
-    }
-    float td[8], tna[8], tnb[8];
-    _mm256_storeu_ps(td, vdot); _mm256_storeu_ps(tna, vna); _mm256_storeu_ps(tnb, vnb);
-    for (int j = 0; j < 8; ++j) { dot += td[j]; na += tna[j]; nb += tnb[j]; }
-    for (; i < dim; ++i) { dot += a[i]*b[i]; na += a[i]*a[i]; nb += b[i]*b[i]; }
-    *out_dot = dot; *out_na = na; *out_nb = nb;
-}
-
-/** Squared L2 from x to four candidates with AVX2/FMA (dim >= 8). */
-GV_TARGET_AVX2 static void hnsw_l2_batch4_avx2(const float *x,
-                                               const float *y0, const float *y1,
-                                               const float *y2, const float *y3,
-                                               size_t dim,
-                                               float *d0, float *d1, float *d2, float *d3) {
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    __m256 acc2 = _mm256_setzero_ps();
-    __m256 acc3 = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= dim; i += 8) {
-        __m256 vx = _mm256_loadu_ps(x + i);
-        __m256 v0 = _mm256_sub_ps(vx, _mm256_loadu_ps(y0 + i));
-        __m256 v1 = _mm256_sub_ps(vx, _mm256_loadu_ps(y1 + i));
-        __m256 v2 = _mm256_sub_ps(vx, _mm256_loadu_ps(y2 + i));
-        __m256 v3 = _mm256_sub_ps(vx, _mm256_loadu_ps(y3 + i));
-        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
-        acc2 = _mm256_fmadd_ps(v2, v2, acc2);
-        acc3 = _mm256_fmadd_ps(v3, v3, acc3);
-    }
-    float t0[8], t1[8], t2[8], t3[8];
-    _mm256_storeu_ps(t0, acc0); _mm256_storeu_ps(t1, acc1);
-    _mm256_storeu_ps(t2, acc2); _mm256_storeu_ps(t3, acc3);
-    *d0 = t0[0]+t0[1]+t0[2]+t0[3]+t0[4]+t0[5]+t0[6]+t0[7];
-    *d1 = t1[0]+t1[1]+t1[2]+t1[3]+t1[4]+t1[5]+t1[6]+t1[7];
-    *d2 = t2[0]+t2[1]+t2[2]+t2[3]+t2[4]+t2[5]+t2[6]+t2[7];
-    *d3 = t3[0]+t3[1]+t3[2]+t3[3]+t3[4]+t3[5]+t3[6]+t3[7];
-    for (; i < dim; ++i) {
-        float q0 = x[i]-y0[i], q1 = x[i]-y1[i], q2 = x[i]-y2[i], q3 = x[i]-y3[i];
-        *d0 += q0*q0; *d1 += q1*q1; *d2 += q2*q2; *d3 += q3*q3;
-    }
-}
-
-/** Dot products of x with four candidates with AVX2/FMA (dim >= 8). */
-GV_TARGET_AVX2 static void hnsw_dot_batch4_avx2(const float *x,
-                                                const float *y0, const float *y1,
-                                                const float *y2, const float *y3,
-                                                size_t dim,
-                                                float *o0, float *o1, float *o2, float *o3) {
-    float p0 = 0, p1 = 0, p2 = 0, p3 = 0;
-    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= dim; i += 8) {
-        __m256 vx = _mm256_loadu_ps(x + i);
-        a0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(y0 + i), a0);
-        a1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(y1 + i), a1);
-        a2 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(y2 + i), a2);
-        a3 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(y3 + i), a3);
-    }
-    float t0[8], t1[8], t2[8], t3[8];
-    _mm256_storeu_ps(t0, a0); _mm256_storeu_ps(t1, a1);
-    _mm256_storeu_ps(t2, a2); _mm256_storeu_ps(t3, a3);
-    for (int j = 0; j < 8; ++j) { p0 += t0[j]; p1 += t1[j]; p2 += t2[j]; p3 += t3[j]; }
-    for (; i < dim; ++i) { p0 += x[i]*y0[i]; p1 += x[i]*y1[i]; p2 += x[i]*y2[i]; p3 += x[i]*y3[i]; }
-    *o0 = p0; *o1 = p1; *o2 = p2; *o3 = p3;
-}
-
-/** Dot products and norms of x and four candidates for COSINE with AVX2/FMA (dim >= 8). */
-GV_TARGET_AVX2 static void hnsw_cos_batch4_avx2(const float *x,
-                                                const float *y0, const float *y1,
-                                                const float *y2, const float *y3,
-                                                size_t dim, float out_dt[4], float *out_nx,
-                                                float out_n[4]) {
-    float dt0 = 0, dt1 = 0, dt2 = 0, dt3 = 0;
-    float nx = 0, n0 = 0, n1 = 0, n2 = 0, n3 = 0;
-    __m256 vdt0 = _mm256_setzero_ps(), vdt1 = _mm256_setzero_ps();
-    __m256 vdt2 = _mm256_setzero_ps(), vdt3 = _mm256_setzero_ps();
-    __m256 vnx = _mm256_setzero_ps(), vn0 = _mm256_setzero_ps();
-    __m256 vn1 = _mm256_setzero_ps(), vn2 = _mm256_setzero_ps(), vn3 = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= dim; i += 8) {
-        __m256 vx = _mm256_loadu_ps(x + i);
-        __m256 w0 = _mm256_loadu_ps(y0 + i), w1 = _mm256_loadu_ps(y1 + i);
-        __m256 w2 = _mm256_loadu_ps(y2 + i), w3 = _mm256_loadu_ps(y3 + i);
-        vdt0 = _mm256_fmadd_ps(vx, w0, vdt0); vdt1 = _mm256_fmadd_ps(vx, w1, vdt1);
-        vdt2 = _mm256_fmadd_ps(vx, w2, vdt2); vdt3 = _mm256_fmadd_ps(vx, w3, vdt3);
-        vnx = _mm256_fmadd_ps(vx, vx, vnx);
-        vn0 = _mm256_fmadd_ps(w0, w0, vn0); vn1 = _mm256_fmadd_ps(w1, w1, vn1);
-        vn2 = _mm256_fmadd_ps(w2, w2, vn2); vn3 = _mm256_fmadd_ps(w3, w3, vn3);
-    }
-    float a[8];
-    _mm256_storeu_ps(a, vdt0); for (int j=0;j<8;++j) dt0 += a[j];
-    _mm256_storeu_ps(a, vdt1); for (int j=0;j<8;++j) dt1 += a[j];
-    _mm256_storeu_ps(a, vdt2); for (int j=0;j<8;++j) dt2 += a[j];
-    _mm256_storeu_ps(a, vdt3); for (int j=0;j<8;++j) dt3 += a[j];
-    _mm256_storeu_ps(a, vnx); for (int j=0;j<8;++j) nx += a[j];
-    _mm256_storeu_ps(a, vn0); for (int j=0;j<8;++j) n0 += a[j];
-    _mm256_storeu_ps(a, vn1); for (int j=0;j<8;++j) n1 += a[j];
-    _mm256_storeu_ps(a, vn2); for (int j=0;j<8;++j) n2 += a[j];
-    _mm256_storeu_ps(a, vn3); for (int j=0;j<8;++j) n3 += a[j];
-    for (; i < dim; ++i) {
-        float vx = x[i];
-        dt0 += vx*y0[i]; dt1 += vx*y1[i]; dt2 += vx*y2[i]; dt3 += vx*y3[i];
-        nx += vx*vx; n0 += y0[i]*y0[i]; n1 += y1[i]*y1[i]; n2 += y2[i]*y2[i]; n3 += y3[i]*y3[i];
-    }
-    out_dt[0] = dt0; out_dt[1] = dt1; out_dt[2] = dt2; out_dt[3] = dt3;
-    *out_nx = nx;
-    out_n[0] = n0; out_n[1] = n1; out_n[2] = n2; out_n[3] = n3;
-}
-
-/** L1 distances from x to four candidates with AVX2 (dim >= 8). */
-GV_TARGET_AVX2 static void hnsw_l1_batch4_avx2(const float *x,
-                                               const float *y0, const float *y1,
-                                               const float *y2, const float *y3,
-                                               size_t dim,
-                                               float *o0, float *o1, float *o2, float *o3) {
-    float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
-    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= dim; i += 8) {
-        __m256 vx = _mm256_loadu_ps(x + i);
-        a0 = _mm256_add_ps(a0, _mm256_and_ps(absmask, _mm256_sub_ps(vx, _mm256_loadu_ps(y0 + i))));
-        a1 = _mm256_add_ps(a1, _mm256_and_ps(absmask, _mm256_sub_ps(vx, _mm256_loadu_ps(y1 + i))));
-        a2 = _mm256_add_ps(a2, _mm256_and_ps(absmask, _mm256_sub_ps(vx, _mm256_loadu_ps(y2 + i))));
-        a3 = _mm256_add_ps(a3, _mm256_and_ps(absmask, _mm256_sub_ps(vx, _mm256_loadu_ps(y3 + i))));
-    }
-    float t0[8], t1[8], t2[8], t3[8];
-    _mm256_storeu_ps(t0, a0); _mm256_storeu_ps(t1, a1);
-    _mm256_storeu_ps(t2, a2); _mm256_storeu_ps(t3, a3);
-    for (int j = 0; j < 8; ++j) { s0 += t0[j]; s1 += t1[j]; s2 += t2[j]; s3 += t3[j]; }
-    for (; i < dim; ++i) {
-        float vx = x[i];
-        s0 += fabsf(vx-y0[i]); s1 += fabsf(vx-y1[i]); s2 += fabsf(vx-y2[i]); s3 += fabsf(vx-y3[i]);
-    }
-    *o0 = s0; *o1 = s1; *o2 = s2; *o3 = s3;
-}
-#endif
-
-/** @brief 1 when the NEON kernels are compiled in. */
-static int hnsw_neon_ok(void) {
-#ifdef GV_HNSW_HAVE_NEON
-    return 1;
-#else
-    return 0;
-#endif
-}
-
-/** Return 1 when the AVX2+FMA kernels may run on this CPU. */
-static int hnsw_avx2_ok(void) {
-#if GV_HAVE_TARGET_AVX2
-    return gv_cpu_has_avx2_fma();
-#else
-    return 0;
-#endif
-}
-
-static float hnsw_raw_distance(const float *a, const float *b, size_t dim,
-                                   GV_DistanceType dtype) {
-    int use_avx = hnsw_avx2_ok() && dim >= 8;
-    int use_neon = hnsw_neon_ok() && dim >= 4;
-    (void)use_avx;
-    (void)use_neon;
-    switch (dtype) {
-    case GV_DISTANCE_EUCLIDEAN:
-    default:
-#if GV_HAVE_TARGET_AVX2
-        if (use_avx) return hnsw_l2_avx2(a, b, dim);
-#endif
-#ifdef GV_HNSW_HAVE_NEON
-        if (use_neon) return hnsw_l2_neon(a, b, dim);
-#endif
-        return hnsw_l2_scalar(a, b, dim);
-    case GV_DISTANCE_COSINE: {
-        float dot = 0.0f, na = 0.0f, nb = 0.0f;
-#if GV_HAVE_TARGET_AVX2
-        if (use_avx) {
-            hnsw_cos_sums_avx2(a, b, dim, &dot, &na, &nb);
-        } else
-#endif
-#ifdef GV_HNSW_HAVE_NEON
-        if (use_neon) {
-            float32x4_t vdot = vdupq_n_f32(0.0f), vna = vdupq_n_f32(0.0f), vnb = vdupq_n_f32(0.0f);
-            size_t i = 0;
-            for (; i + 4 <= dim; i += 4) {
-                float32x4_t va = vld1q_f32(a + i);
-                float32x4_t vb = vld1q_f32(b + i);
-                vdot = vfmaq_f32(vdot, va, vb);
-                vna = vfmaq_f32(vna, va, va);
-                vnb = vfmaq_f32(vnb, vb, vb);
-            }
-            dot += vaddvq_f32(vdot); na += vaddvq_f32(vna); nb += vaddvq_f32(vnb);
-            for (; i < dim; ++i) { dot += a[i]*b[i]; na += a[i]*a[i]; nb += b[i]*b[i]; }
-        } else
-#endif
-        { for (size_t i = 0; i < dim; ++i) { dot += a[i]*b[i]; na += a[i]*a[i]; nb += b[i]*b[i]; } }
-        float denom = sqrtf(na) * sqrtf(nb);
-        return (denom > 0.0f) ? (1.0f - dot / denom) : 1.0f;
-    }
-    case GV_DISTANCE_DOT_PRODUCT:
-#if GV_HAVE_TARGET_AVX2
-        if (use_avx) return -hnsw_dot_avx2(a, b, dim);
-#endif
-#ifdef GV_HNSW_HAVE_NEON
-        if (use_neon) return -hnsw_dot_neon(a, b, dim);
-#endif
-        { float d = 0; for (size_t i = 0; i < dim; ++i) d += a[i]*b[i]; return -d; }
-    case GV_DISTANCE_MANHATTAN: {
-        float sum = 0.0f;
-        for (size_t i = 0; i < dim; ++i) { float d = a[i] - b[i]; sum += (d < 0) ? -d : d; }
-        return sum;
-    }
-    case GV_DISTANCE_HAMMING:
-    case GV_DISTANCE_JACCARD: {
-        GV_Vector va = {.dimension = dim, .data = (float *)a, .metadata = NULL};
-        GV_Vector vb = {.dimension = dim, .data = (float *)b, .metadata = NULL};
-        return distance(&va, &vb, dtype);
-    }
-    }
-}
-
-static inline void hnsw_l2_batch4(const float *x,
-                                       const float *y0, const float *y1,
-                                       const float *y2, const float *y3,
-                                       size_t dim,
-                                       float *d0, float *d1, float *d2, float *d3) {
-#if GV_HAVE_TARGET_AVX2
-    if (hnsw_avx2_ok() && dim >= 8) {
-        hnsw_l2_batch4_avx2(x, y0, y1, y2, y3, dim, d0, d1, d2, d3);
-        return;
-    }
-#endif
-#ifdef GV_HNSW_HAVE_NEON
-    if (hnsw_neon_ok() && dim >= 4) {
-        float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
-        float32x4_t acc2 = vdupq_n_f32(0.0f), acc3 = vdupq_n_f32(0.0f);
-        size_t i = 0;
-        for (; i + 4 <= dim; i += 4) {
-            float32x4_t vx = vld1q_f32(x + i);
-            float32x4_t v0 = vsubq_f32(vx, vld1q_f32(y0 + i));
-            float32x4_t v1 = vsubq_f32(vx, vld1q_f32(y1 + i));
-            float32x4_t v2 = vsubq_f32(vx, vld1q_f32(y2 + i));
-            float32x4_t v3 = vsubq_f32(vx, vld1q_f32(y3 + i));
-            acc0 = vfmaq_f32(acc0, v0, v0); acc1 = vfmaq_f32(acc1, v1, v1);
-            acc2 = vfmaq_f32(acc2, v2, v2); acc3 = vfmaq_f32(acc3, v3, v3);
-        }
-        *d0 = vaddvq_f32(acc0); *d1 = vaddvq_f32(acc1);
-        *d2 = vaddvq_f32(acc2); *d3 = vaddvq_f32(acc3);
-        for (; i < dim; ++i) {
-            float q0 = x[i]-y0[i], q1 = x[i]-y1[i], q2 = x[i]-y2[i], q3 = x[i]-y3[i];
-            *d0 += q0*q0; *d1 += q1*q1; *d2 += q2*q2; *d3 += q3*q3;
-        }
-        return;
-    }
-#endif
-    *d0 = *d1 = *d2 = *d3 = 0.0f;
-    for (size_t i = 0; i < dim; ++i) {
-        float q0 = x[i]-y0[i], q1 = x[i]-y1[i], q2 = x[i]-y2[i], q3 = x[i]-y3[i];
-        *d0 += q0*q0; *d1 += q1*q1; *d2 += q2*q2; *d3 += q3*q3;
-    }
-}
-
-/* Compute new_vec's distance to four candidate vectors at once, for any
- * metric, returning values identical to four hnsw_raw_distance() calls. Only
- * EUCLIDEAN was batched before; COSINE/DOT_PRODUCT (the common embedding
- * metrics) now get the same 4-wide AVX2 treatment, and MANHATTAN falls back to
- * scalar per-lane. Callers MUST flush at exactly 4 for every metric - the old
- * code only reset its 4-slot accumulator for EUCLIDEAN, so a 5th candidate
- * overflowed the stack buffer on any other metric. */
-static inline void hnsw_dist_batch4(const float *x,
-                                    const float *y0, const float *y1,
-                                    const float *y2, const float *y3,
-                                    size_t dim, GV_DistanceType dtype,
-                                    float *d0, float *d1, float *d2, float *d3) {
-    switch (dtype) {
-    case GV_DISTANCE_HAMMING:
-    case GV_DISTANCE_JACCARD:
-        *d0 = hnsw_raw_distance(x, y0, dim, dtype);
-        *d1 = hnsw_raw_distance(x, y1, dim, dtype);
-        *d2 = hnsw_raw_distance(x, y2, dim, dtype);
-        *d3 = hnsw_raw_distance(x, y3, dim, dtype);
-        return;
-    case GV_DISTANCE_EUCLIDEAN:
-    default:
-        hnsw_l2_batch4(x, y0, y1, y2, y3, dim, d0, d1, d2, d3);
-        return;
-    case GV_DISTANCE_DOT_PRODUCT: {
-        float p0 = 0, p1 = 0, p2 = 0, p3 = 0;
-#if GV_HAVE_TARGET_AVX2
-        if (hnsw_avx2_ok() && dim >= 8) {
-            hnsw_dot_batch4_avx2(x, y0, y1, y2, y3, dim, &p0, &p1, &p2, &p3);
-        } else
-#endif
-#ifdef GV_HNSW_HAVE_NEON
-        if (hnsw_neon_ok() && dim >= 4) {
-            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
-            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
-            size_t i = 0;
-            for (; i + 4 <= dim; i += 4) {
-                float32x4_t vx = vld1q_f32(x + i);
-                a0 = vfmaq_f32(a0, vx, vld1q_f32(y0 + i));
-                a1 = vfmaq_f32(a1, vx, vld1q_f32(y1 + i));
-                a2 = vfmaq_f32(a2, vx, vld1q_f32(y2 + i));
-                a3 = vfmaq_f32(a3, vx, vld1q_f32(y3 + i));
-            }
-            p0 += vaddvq_f32(a0); p1 += vaddvq_f32(a1); p2 += vaddvq_f32(a2); p3 += vaddvq_f32(a3);
-            for (; i < dim; ++i) { p0 += x[i]*y0[i]; p1 += x[i]*y1[i]; p2 += x[i]*y2[i]; p3 += x[i]*y3[i]; }
-        } else
-#endif
-        { for (size_t i = 0; i < dim; ++i) { p0 += x[i]*y0[i]; p1 += x[i]*y1[i]; p2 += x[i]*y2[i]; p3 += x[i]*y3[i]; } }
-        *d0 = -p0; *d1 = -p1; *d2 = -p2; *d3 = -p3;
-        return;
-    }
-    case GV_DISTANCE_COSINE: {
-        float dt0 = 0, dt1 = 0, dt2 = 0, dt3 = 0;
-        float nx = 0, n0 = 0, n1 = 0, n2 = 0, n3 = 0;
-#if GV_HAVE_TARGET_AVX2
-        if (hnsw_avx2_ok() && dim >= 8) {
-            float dt[4], nn[4];
-            hnsw_cos_batch4_avx2(x, y0, y1, y2, y3, dim, dt, &nx, nn);
-            dt0 = dt[0]; dt1 = dt[1]; dt2 = dt[2]; dt3 = dt[3];
-            n0 = nn[0]; n1 = nn[1]; n2 = nn[2]; n3 = nn[3];
-        } else
-#endif
-#ifdef GV_HNSW_HAVE_NEON
-        if (hnsw_neon_ok() && dim >= 4) {
-            float32x4_t vdt0 = vdupq_n_f32(0.0f), vdt1 = vdupq_n_f32(0.0f);
-            float32x4_t vdt2 = vdupq_n_f32(0.0f), vdt3 = vdupq_n_f32(0.0f);
-            float32x4_t vnx = vdupq_n_f32(0.0f), vn0 = vdupq_n_f32(0.0f);
-            float32x4_t vn1 = vdupq_n_f32(0.0f), vn2 = vdupq_n_f32(0.0f), vn3 = vdupq_n_f32(0.0f);
-            size_t i = 0;
-            for (; i + 4 <= dim; i += 4) {
-                float32x4_t vx = vld1q_f32(x + i);
-                float32x4_t w0 = vld1q_f32(y0 + i), w1 = vld1q_f32(y1 + i);
-                float32x4_t w2 = vld1q_f32(y2 + i), w3 = vld1q_f32(y3 + i);
-                vdt0 = vfmaq_f32(vdt0, vx, w0); vdt1 = vfmaq_f32(vdt1, vx, w1);
-                vdt2 = vfmaq_f32(vdt2, vx, w2); vdt3 = vfmaq_f32(vdt3, vx, w3);
-                vnx = vfmaq_f32(vnx, vx, vx);
-                vn0 = vfmaq_f32(vn0, w0, w0); vn1 = vfmaq_f32(vn1, w1, w1);
-                vn2 = vfmaq_f32(vn2, w2, w2); vn3 = vfmaq_f32(vn3, w3, w3);
-            }
-            dt0 += vaddvq_f32(vdt0); dt1 += vaddvq_f32(vdt1);
-            dt2 += vaddvq_f32(vdt2); dt3 += vaddvq_f32(vdt3);
-            nx += vaddvq_f32(vnx);
-            n0 += vaddvq_f32(vn0); n1 += vaddvq_f32(vn1);
-            n2 += vaddvq_f32(vn2); n3 += vaddvq_f32(vn3);
-            for (; i < dim; ++i) {
-                float vx = x[i];
-                dt0 += vx*y0[i]; dt1 += vx*y1[i]; dt2 += vx*y2[i]; dt3 += vx*y3[i];
-                nx += vx*vx; n0 += y0[i]*y0[i]; n1 += y1[i]*y1[i]; n2 += y2[i]*y2[i]; n3 += y3[i]*y3[i];
-            }
-        } else
-#endif
-        {
-            for (size_t i = 0; i < dim; ++i) {
-                float vx = x[i];
-                dt0 += vx*y0[i]; dt1 += vx*y1[i]; dt2 += vx*y2[i]; dt3 += vx*y3[i];
-                nx += vx*vx; n0 += y0[i]*y0[i]; n1 += y1[i]*y1[i]; n2 += y2[i]*y2[i]; n3 += y3[i]*y3[i];
-            }
-        }
-        float snx = sqrtf(nx);
-        float e0 = snx * sqrtf(n0), e1 = snx * sqrtf(n1);
-        float e2 = snx * sqrtf(n2), e3 = snx * sqrtf(n3);
-        *d0 = (e0 > 0.0f) ? (1.0f - dt0/e0) : 1.0f;
-        *d1 = (e1 > 0.0f) ? (1.0f - dt1/e1) : 1.0f;
-        *d2 = (e2 > 0.0f) ? (1.0f - dt2/e2) : 1.0f;
-        *d3 = (e3 > 0.0f) ? (1.0f - dt3/e3) : 1.0f;
-        return;
-    }
-    case GV_DISTANCE_MANHATTAN: {
-        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-#if GV_HAVE_TARGET_AVX2
-        if (hnsw_avx2_ok() && dim >= 8) {
-            hnsw_l1_batch4_avx2(x, y0, y1, y2, y3, dim, &s0, &s1, &s2, &s3);
-        } else
-#endif
-#ifdef GV_HNSW_HAVE_NEON
-        if (hnsw_neon_ok() && dim >= 4) {
-            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
-            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
-            size_t i = 0;
-            for (; i + 4 <= dim; i += 4) {
-                float32x4_t vx = vld1q_f32(x + i);
-                a0 = vaddq_f32(a0, vabsq_f32(vsubq_f32(vx, vld1q_f32(y0 + i))));
-                a1 = vaddq_f32(a1, vabsq_f32(vsubq_f32(vx, vld1q_f32(y1 + i))));
-                a2 = vaddq_f32(a2, vabsq_f32(vsubq_f32(vx, vld1q_f32(y2 + i))));
-                a3 = vaddq_f32(a3, vabsq_f32(vsubq_f32(vx, vld1q_f32(y3 + i))));
-            }
-            s0 += vaddvq_f32(a0); s1 += vaddvq_f32(a1); s2 += vaddvq_f32(a2); s3 += vaddvq_f32(a3);
-            for (; i < dim; ++i) {
-                float vx = x[i];
-                s0 += fabsf(vx-y0[i]); s1 += fabsf(vx-y1[i]); s2 += fabsf(vx-y2[i]); s3 += fabsf(vx-y3[i]);
-            }
-        } else
-#endif
-        {
-            for (size_t i = 0; i < dim; ++i) {
-                float vx = x[i];
-                s0 += fabsf(vx-y0[i]); s1 += fabsf(vx-y1[i]); s2 += fabsf(vx-y2[i]); s3 += fabsf(vx-y3[i]);
-            }
-        }
-        *d0 = s0; *d1 = s1; *d2 = s2; *d3 = s3;
-        return;
-    }
-    }
-}
-
 static inline void prefetch_L2(const void *addr) {
-#if GV_HAVE_TARGET_AVX2
-    _mm_prefetch((const char *)addr, _MM_HINT_T1);
-#else
-    (void)addr;
-#endif
+    __builtin_prefetch(addr, 0, 2);
 }
 
 #define HVEC(ix, node) ((ix)->nodes[(node)].vec)
@@ -613,6 +112,8 @@ static int hnsw_scratch_reserve(GV_HNSWScratch *s, size_t nodes, size_t ef) {
         if (!nr) return -1;
         s->res = nr;
         s->res_cap = ef + 1;
+    }
+    if (ef + 1 > s->aux_cap) {
         GV_HNSWPair *na = (GV_HNSWPair *)gv_realloc(s->aux, (ef + 1) * sizeof(GV_HNSWPair));
         if (!na) return -1;
         s->aux = na;
@@ -719,6 +220,7 @@ typedef struct {
     const char *fkey;
     const char *fval;
     size_t exclude;
+    int acorn;
 } HQuery;
 
 static inline float hq_dist(const HQuery *hq, size_t node) {
@@ -727,7 +229,7 @@ static inline float hq_dist(const HQuery *hq, size_t node) {
         const GV_BinaryVector *bv = ix->nodes[node].binary_vector;
         return bv ? (float)binary_hamming_distance_fast(hq->qbin, bv) : (float)ix->dimension;
     }
-    return hnsw_raw_distance(hq->q, HVEC(ix, node), ix->dimension, hq->dt);
+    return gv_distance_raw(hq->q, HVEC(ix, node), ix->dimension, hq->dt);
 }
 
 /** Distances from the query to @p m nodes, four at a time on the float path. */
@@ -736,7 +238,7 @@ static void hq_dist_many(const HQuery *hq, const size_t *ids, size_t m, float *o
     size_t j = 0;
     if (!hq->qbin) {
         for (; j + 4 <= m; j += 4) {
-            hnsw_dist_batch4(hq->q, HVEC(ix, ids[j]), HVEC(ix, ids[j + 1]),
+            gv_distance_batch4(hq->q, HVEC(ix, ids[j]), HVEC(ix, ids[j + 1]),
                              HVEC(ix, ids[j + 2]), HVEC(ix, ids[j + 3]), ix->dimension, hq->dt,
                              &out[j], &out[j + 1], &out[j + 2], &out[j + 3]);
         }
@@ -761,7 +263,7 @@ static size_t hnsw_greedy(const GV_HNSWIndex *ix, const float *q, GV_DistanceTyp
                           size_t cur, size_t stop_level) {
     size_t top = ix->nodes[cur].level;
     for (size_t lc = top; lc > stop_level; --lc) {
-        float cd = hnsw_raw_distance(q, HVEC(ix, cur), ix->dimension, dt);
+        float cd = gv_distance_raw(q, HVEC(ix, cur), ix->dimension, dt);
         int improved = 1;
         while (improved) {
             improved = 0;
@@ -772,12 +274,48 @@ static size_t hnsw_greedy(const GV_HNSWIndex *ix, const float *q, GV_DistanceTyp
                 int32_t nb = gv_hnsw_nb_load(&nbs[i]);
                 if (nb < 0) break;
                 if ((size_t)nb >= ix->count || ix->nodes[nb].level < lc) continue;
-                float d = hnsw_raw_distance(q, HVEC(ix, (size_t)nb), ix->dimension, dt);
+                float d = gv_distance_raw(q, HVEC(ix, (size_t)nb), ix->dimension, dt);
                 if (d < cd) { cd = d; cur = (size_t)nb; improved = 1; }
             }
         }
     }
     return cur;
+}
+
+/**
+ * @brief ACORN two-hop step: reach past neighbours the filter rejects to their own neighbours.
+ *
+ * A restrictive filter disconnects the eligible subgraph; expanding through the
+ * rejected nodes keeps the walk moving toward eligible ones.
+ */
+static int hnsw_acorn_expand(const HQuery *hq, GV_HNSWScratch *s, size_t lc, const size_t *hop1,
+                             size_t m1, size_t ef, size_t *cn, size_t *rn) {
+    const GV_HNSWIndex *ix = hq->index;
+    size_t ids[2 * GV_HNSW_MAX_M];
+    float ds[2 * GV_HNSW_MAX_M];
+    size_t mx = max_nb_at_level(ix, lc);
+    for (size_t h = 0; h < m1; ++h) {
+        if (hq_eligible(hq, hop1[h])) continue;
+        const int32_t *nbs = nb_begin(ix, hop1[h], lc);
+        size_t m = 0;
+        for (size_t i = 0; i < mx; ++i) {
+            int32_t nb = gv_hnsw_nb_load(&nbs[i]);
+            if (nb < 0) break;
+            if ((size_t)nb >= ix->count || ix->nodes[nb].level < lc) continue;
+            if (s->visited[nb] == s->epoch) continue;
+            s->visited[nb] = s->epoch;
+            ids[m++] = (size_t)nb;
+        }
+        if (m == 0) continue;
+        hq_dist_many(hq, ids, m, ds);
+        for (size_t j = 0; j < m; ++j) {
+            if (*rn < ef || ds[j] < s->res[0].d) {
+                if (cand_push(s, cn, ids[j], ds[j]) != 0) return -1;
+                if (hq_eligible(hq, ids[j])) res_push(s->res, rn, ef, ids[j], ds[j]);
+            }
+        }
+    }
+    return 0;
 }
 
 /** Best-first search of layer @p lc from @p seeds, keeping eligible nodes in s->res. */
@@ -818,6 +356,7 @@ static int hnsw_search_layer(const HQuery *hq, GV_HNSWScratch *s, size_t lc,
                 if (hq_eligible(hq, ids[j])) res_push(s->res, &rn, ef, ids[j], ds[j]);
             }
         }
+        if (hq->acorn && hnsw_acorn_expand(hq, s, lc, ids, m, ef, &cn, &rn) != 0) return -1;
     }
     *out_n = rn;
     return 0;
@@ -835,7 +374,7 @@ static size_t hnsw_select(const GV_HNSWIndex *ix, const GV_HNSWPair *cands, size
         int keep = 1;
         for (size_t si = 0; si < sn; ++si) {
             if (sel[si] == cn ||
-                hnsw_raw_distance(cd, HVEC(ix, sel[si]), ix->dimension, ix->distance_type) < cands[ci].d) {
+                gv_distance_raw(cd, HVEC(ix, sel[si]), ix->dimension, ix->distance_type) < cands[ci].d) {
                 keep = 0;
                 break;
             }
@@ -960,7 +499,7 @@ static int hnsw_connect(GV_HNSWIndex *ix, size_t node, size_t ep) {
 
     GV_HNSWPair *seeds = s->aux;
     seeds[0].id = cur;
-    seeds[0].d = hnsw_raw_distance(nv, HVEC(ix, cur), ix->dimension, ix->distance_type);
+    seeds[0].d = gv_distance_raw(nv, HVEC(ix, cur), ix->dimension, ix->distance_type);
     size_t nseeds = 1;
     for (size_t lc = top + 1; lc-- > 0; ) {
         size_t rn = 0;
@@ -985,6 +524,13 @@ static int hnsw_connect(GV_HNSWIndex *ix, size_t node, size_t ep) {
     return 0;
 }
 
+/** @brief Level cap the geometric level draw for @p M stays under for up to INT32_MAX nodes. */
+static size_t hnsw_auto_max_level(size_t M) {
+    double per = log((double)(M < 2 ? 2 : M));
+    size_t lv = (size_t)ceil(log((double)INT32_MAX) / per) + 1;
+    return lv > GV_HNSW_MAX_LEVEL ? GV_HNSW_MAX_LEVEL : lv;
+}
+
 void *gv_hnsw_create(size_t dimension, const GV_HNSWConfig *config, GV_SoAStorage *soa_storage) {
     if (dimension == 0 || dimension > SIZE_MAX / sizeof(float)) return NULL;
 
@@ -998,7 +544,7 @@ void *gv_hnsw_create(size_t dimension, const GV_HNSWConfig *config, GV_SoAStorag
     if (index->efConstruction > GV_HNSW_MAX_EF) index->efConstruction = GV_HNSW_MAX_EF;
     index->efSearch = (config && config->efSearch > 0) ? config->efSearch : 50;
     if (index->efSearch > GV_HNSW_MAX_EF) index->efSearch = GV_HNSW_MAX_EF;
-    index->maxLevel = (config && config->maxLevel > 0) ? config->maxLevel : 16;
+    index->maxLevel = (config && config->maxLevel > 0) ? config->maxLevel : hnsw_auto_max_level(index->M);
     if (index->maxLevel > GV_HNSW_MAX_LEVEL) index->maxLevel = GV_HNSW_MAX_LEVEL;
     index->use_binary_quant = (config && config->use_binary_quant) ? 1 : 0;
     index->quant_rerank = (config && config->quant_rerank > 0) ? config->quant_rerank : 0;
@@ -1006,7 +552,7 @@ void *gv_hnsw_create(size_t dimension, const GV_HNSWConfig *config, GV_SoAStorag
     index->acorn_hops = (config && config->acorn_hops > 0 && config->acorn_hops <= 2) ? config->acorn_hops : 1;
     index->distance_type = config ? config->distance_type : GV_DISTANCE_EUCLIDEAN;
     if ((unsigned)index->distance_type > (unsigned)GV_DISTANCE_JACCARD) index->distance_type = GV_DISTANCE_EUCLIDEAN;
-    index->rand_seed = (uint32_t)(uintptr_t)index ^ 0xdeadbeefu;
+    index->rand_seed = 0x9e3779b9u; /* fixed: identical inserts build identical graphs */
     index->entry_point = SIZE_MAX;
     index->count = 0;
     index->nodes_capacity = 1024;
@@ -1178,6 +724,7 @@ static int hnsw_init_node(GV_HNSWIndex *index, size_t node_idx, size_t vi, size_
         if (!index->nodes[node_idx].binary_vector) return -1;
     }
     if (hnsw_map_vec(index, vi, node_idx) != 0 || alloc_node_neighbors(index, node_idx, level) != 0) {
+        if (vi < index->node_of_vec_cap) index->node_of_vec[vi] = SIZE_MAX;
         if (index->nodes[node_idx].binary_vector) binary_vector_destroy(index->nodes[node_idx].binary_vector);
         index->nodes[node_idx].binary_vector = NULL;
         return -1;
@@ -1378,7 +925,7 @@ static int hnsw_brute_visit(uint64_t id, void *ctx) {
     size_t node = ix->node_of_vec[id];
     if (node >= ix->count || ix->nodes[node].vector_index != id) return 0;
     if (!hq_eligible(b->hq, node)) return 0;
-    float d = hnsw_raw_distance(b->hq->q, HVEC(ix, node), ix->dimension, b->hq->dt);
+    float d = gv_distance_raw(b->hq->q, HVEC(ix, node), ix->dimension, b->hq->dt);
     res_push(b->s->res, b->rn, b->cap, node, d);
     return 0;
 }
@@ -1393,7 +940,7 @@ static void hnsw_free_results(GV_SearchResult *results, size_t n) {
 int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size_t ef,
                          GV_DistanceType distance_type, const GV_IdBitmap *allowed,
                          const char *filter_key, const char *filter_value,
-                         int copy_metadata, GV_SearchResult *results) {
+                         int out_mode, GV_SearchResult *results) {
     if (!index || !query || !results) return -1;
     if ((unsigned)distance_type > (unsigned)GV_DISTANCE_JACCARD) return -1;
     if (k == 0) return 0;
@@ -1414,7 +961,8 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
     if (hnsw_scratch_reserve(s, index->count, ef) != 0) return -1;
 
     HQuery hq = {.index = index, .q = query, .dt = distance_type, .allowed = allowed,
-                 .fkey = filter_key, .fval = filter_value, .exclude = SIZE_MAX};
+                 .fkey = filter_key, .fval = filter_value, .exclude = SIZE_MAX,
+                 .acorn = (filter_key || allowed) && index->use_acorn};
     GV_BinaryVector *qbin = NULL;
     int exact = 1;
     size_t rn = 0;
@@ -1444,7 +992,7 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
         size_t rr = index->quant_rerank > k ? index->quant_rerank : k;
         if (rr > rn) rr = rn;
         for (size_t i = 0; i < rr; ++i) {
-            sorted[i].d = hnsw_raw_distance(query, HVEC(index, sorted[i].id), index->dimension, distance_type);
+            sorted[i].d = gv_distance_raw(query, HVEC(index, sorted[i].id), index->dimension, distance_type);
         }
         qsort(sorted, rr, sizeof(GV_HNSWPair), pair_cmp);
         rn = rr;
@@ -1456,6 +1004,9 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
     for (size_t i = 0; i < out; ++i) {
         size_t cn = sorted[i].id;
         size_t vi = index->nodes[cn].vector_index;
+        results[i].distance = sorted[i].d;
+        results[i].id = vi;
+        if (out_mode == GV_HNSW_OUT_IDS) continue;
         GV_Vector *rv = (GV_Vector *)gv_alloc(sizeof(GV_Vector));
         float *data = (float *)gv_alloc(dim * sizeof(float));
         if (!rv || !data) {
@@ -1467,12 +1018,9 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
         memcpy(data, HVEC(index, cn), dim * sizeof(float));
         rv->data = data;
         rv->dimension = dim;
-        rv->metadata = copy_metadata ? metadata_copy(soa_storage_get_metadata(index->soa_storage, vi)) : NULL;
-        float d = sorted[i].d;
-        if (distance_type == GV_DISTANCE_EUCLIDEAN) d = sqrtf(d > 0.0f ? d : 0.0f);
+        rv->metadata = out_mode == GV_HNSW_OUT_VECTOR_META
+                           ? metadata_copy(soa_storage_get_metadata(index->soa_storage, vi)) : NULL;
         results[i].vector = rv;
-        results[i].distance = d;
-        results[i].id = vi;
     }
     return (int)out;
 }
@@ -1484,8 +1032,10 @@ int gv_hnsw_search(void *index_ptr, const GV_Vector *query, size_t k,
     GV_HNSWIndex *index = (GV_HNSWIndex *)index_ptr;
     if (query->dimension != index->dimension) return -1;
     return gv_hnsw_knn_internal(index, query->data, k, 0, distance_type, NULL,
-                                filter_key, filter_key ? filter_value : NULL, 1, results);
+                                filter_key, filter_key ? filter_value : NULL,
+                                GV_HNSW_OUT_VECTOR_META, results);
 }
+
 
 /* Parallel bulk build - race-free "parallel search + serial link": every node
  * is pre-allocated with an empty neighbour list (so an un-linked node has no
@@ -1519,7 +1069,7 @@ static int pb_collect(GV_HNSWIndex *index, size_t i, size_t level, size_t ep, GV
     for (size_t lc = 0; lc <= level; ++lc) c->cnt[lc] = 0;
     GV_HNSWPair *seeds = s->aux;
     seeds[0].id = cur;
-    seeds[0].d = hnsw_raw_distance(nv, HVEC(index, cur), index->dimension, index->distance_type);
+    seeds[0].d = gv_distance_raw(nv, HVEC(index, cur), index->dimension, index->distance_type);
     size_t nseeds = 1;
     for (size_t lc = top + 1; lc-- > 0; ) {
         size_t rn = 0;
@@ -1605,8 +1155,6 @@ int gv_hnsw_build_parallel(void *index_ptr, size_t num_threads) {
         if (soa_storage_is_deleted(index->soa_storage, i) == 1) index->nodes[i].deleted = 1;
     }
     index->entry_point = 0;
-
-    (void)hnsw_avx2_ok();
 
     size_t batch_mult = 16;
     { const char *e = getenv("GV_PB_BATCH_MULT"); if (e) { long m = strtol(e, NULL, 10); if (m > 0) batch_mult = (size_t)m; } }
@@ -1784,8 +1332,17 @@ int gv_hnsw_update(void *index_ptr, size_t node_index, const float *new_data, si
         }
     }
     if (ep == SIZE_MAX) return 0;
-    if (hnsw_connect(index, node_index, ep) != 0) return -1;
     uint8_t st = index->nodes[node_index].link_state;
+    if (hnsw_connect(index, node_index, ep) != 0) {
+        if (gv_hnsw_ep_load(index) == node_index) gv_hnsw_ep_store(index, ep);
+        if (st == GV_HNSW_LINKED) {
+            __atomic_add_fetch(&index->n_unlinked, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&index->n_link_failed, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&index->nodes[node_index].link_state, (uint8_t)GV_HNSW_LINK_FAILED,
+                             __ATOMIC_RELEASE);
+        }
+        return -1;
+    }
     if (st != GV_HNSW_LINKED) {
         if (st == GV_HNSW_LINK_FAILED) __atomic_sub_fetch(&index->n_link_failed, 1, __ATOMIC_RELAXED);
         __atomic_sub_fetch(&index->n_unlinked, 1, __ATOMIC_RELAXED);
@@ -1823,10 +1380,12 @@ int gv_hnsw_save(const void *index_ptr, FILE *out, uint32_t version) {
     }
     if (modern && write_u32(out, (uint32_t)(index->quant_rerank > UINT32_MAX ? UINT32_MAX : index->quant_rerank)) != 0)
         return -1;
+    if (modern && write_u64(out, (uint64_t)soa_storage_count(index->soa_storage)) != 0) return -1;
 
     for (size_t i = 0; i < index->count; ++i) {
         if (write_u32(out, (uint32_t)index->nodes[i].level) != 0) return -1;
         if (modern && write_u8(out, (uint8_t)(index->nodes[i].deleted ? 1 : 0)) != 0) return -1;
+        if (modern && write_u64(out, (uint64_t)index->nodes[i].vector_index) != 0) return -1;
         const float *vd = soa_storage_get_data(index->soa_storage, index->nodes[i].vector_index);
         if (!vd) return -1;
         if (write_floats(out, vd, index->dimension) != 0) return -1;
@@ -1851,18 +1410,28 @@ int gv_hnsw_save(const void *index_ptr, FILE *out, uint32_t version) {
     return 0;
 }
 
+/** @brief Fill storage with deleted zero rows up to @p target rows; -1 if it already holds more. */
+static int hnsw_pad_rows(GV_SoAStorage *st, size_t target, const float *zero) {
+    if (soa_storage_count(st) > target) return -1;
+    while (soa_storage_count(st) < target) {
+        size_t vi = soa_storage_add(st, zero, NULL);
+        if (vi == (size_t)-1 || soa_storage_mark_deleted(st, vi) != 0) return -1;
+    }
+    return 0;
+}
+
 int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
                  GV_SoAStorage *soa_storage) {
     if (!index_ptr || !in || dimension == 0) return -1;
     *index_ptr = NULL;
 
     uint32_t first = 0, M = 0, efConstruction = 0, efSearch = 0, maxLevel = 0;
-    uint64_t count = 0, entry_point_idx = 0;
+    uint64_t count = 0, entry_point_idx = 0, rows = 0;
+    uint32_t fmt = 0;
     int modern = 0;
     if (read_u32(in, &first) != 0) return -1;
     if (first == GV_HNSW_MAGIC) {
-        uint32_t fmt = 0;
-        if (read_u32(in, &fmt) != 0 || fmt != GV_HNSW_FORMAT) return -1;
+        if (read_u32(in, &fmt) != 0 || fmt < GV_HNSW_FORMAT_MIN || fmt > GV_HNSW_FORMAT) return -1;
         modern = 1;
         if (read_u32(in, &M) != 0) return -1;
     } else {
@@ -1882,6 +1451,8 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
         if (read_u32(in, &dtype) != 0) return -1;
     }
     if (modern && read_u32(in, &qrr) != 0) return -1;
+    int keep_ids = modern && fmt >= 3;
+    if (keep_ids && (read_u64(in, &rows) != 0 || rows < count || rows > (uint64_t)INT32_MAX)) return -1;
 
     if (M == 0 || M > GV_HNSW_MAX_M || maxLevel == 0 || maxLevel > GV_HNSW_MAX_LEVEL) return -1;
     if (efConstruction > GV_HNSW_MAX_EF || efSearch > GV_HNSW_MAX_EF) return -1;
@@ -1901,13 +1472,18 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
     if (count == 0) { *index_ptr = idx; return 0; }
     if (hnsw_grow_nodes(hnsw, (size_t)count) != 0) { gv_hnsw_destroy(idx); return -1; }
 
+    size_t base = soa_storage_count(hnsw->soa_storage);
     float *vd = (float *)gv_alloc(dimension * sizeof(float));
-    if (!vd) { gv_hnsw_destroy(idx); return -1; }
+    float *zero = keep_ids ? (float *)gv_calloc(dimension, sizeof(float)) : NULL;
+    if (!vd || (keep_ids && !zero)) { gv_free(vd); gv_free(zero); gv_hnsw_destroy(idx); return -1; }
     for (size_t i = 0; i < (size_t)count; ++i) {
         uint32_t lev = 0;
         uint8_t del = 0;
+        uint64_t want = 0;
         if (read_u32(in, &lev) != 0 || lev > (uint32_t)hnsw->maxLevel) goto fail;
         if (modern && (read_u8(in, &del) != 0 || del > 1)) goto fail;
+        if (keep_ids && (read_u64(in, &want) != 0 || want >= rows)) goto fail;
+        if (keep_ids && hnsw_pad_rows(hnsw->soa_storage, base + (size_t)want, zero) != 0) goto fail;
         if (read_floats(in, vd, dimension) != 0) goto fail;
 
         GV_Metadata *meta = NULL;
@@ -1918,7 +1494,8 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
         }
 
         size_t vi = soa_storage_add(hnsw->soa_storage, vd, meta);
-        if (vi == (size_t)-1) goto fail;
+        if (vi == (size_t)-1) { metadata_free(meta); goto fail; }
+        if (keep_ids && vi != base + (size_t)want) goto fail;
         if (hnsw_init_node(hnsw, i, vi, lev) != 0) goto fail;
         hnsw->count = i + 1;
         if (del) {
@@ -1926,8 +1503,11 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
             soa_storage_mark_deleted(hnsw->soa_storage, vi);
         }
     }
+    if (keep_ids && hnsw_pad_rows(hnsw->soa_storage, base + (size_t)rows, zero) != 0) goto fail;
     gv_free(vd);
+    gv_free(zero);
     vd = NULL;
+    zero = NULL;
 
     for (size_t i = 0; i < (size_t)count; ++i) {
         for (size_t l = 0; l <= hnsw->nodes[i].level; ++l) {
@@ -1963,6 +1543,7 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
 
 fail:
     gv_free(vd);
+    gv_free(zero);
     gv_hnsw_destroy(idx);
     return -1;
 }
@@ -1977,7 +1558,8 @@ int gv_hnsw_range_search(void *index_ptr, const GV_Vector *query, float radius,
     if (max_results == 0 || index->count == 0 || gv_hnsw_ep_load(index) == SIZE_MAX) return 0;
 
     int n = gv_hnsw_knn_internal(index, query->data, max_results, 0, distance_type, NULL,
-                                 filter_key, filter_key ? filter_value : NULL, 1, results);
+                                 filter_key, filter_key ? filter_value : NULL,
+                                 GV_HNSW_OUT_VECTOR_META, results);
     if (n <= 0) return n;
     size_t out = 0;
     while (out < (size_t)n && results[out].distance <= radius) out++;

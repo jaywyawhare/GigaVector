@@ -89,10 +89,10 @@ int flat_range_search(void *index, const GV_Vector *query, float radius,
 void flat_destroy(void *index);
 
 /**
- * @brief Get the number of vectors in the Flat index.
+ * @brief Get the number of rows in the Flat index, tombstoned ones included.
  *
  * @param index Flat index instance; must be non-NULL.
- * @return Number of vectors, or 0 if index is NULL.
+ * @return Number of rows, or 0 if index is NULL.
  */
 size_t flat_count(const void *index);
 
@@ -133,9 +133,10 @@ int flat_save(const void *index, FILE *out, uint32_t version);
  * @param in File stream opened for reading.
  * @param dimension Vector dimensionality.
  * @param version File format version.
+ * @param storage Empty storage to load the rows into (the database's), or NULL for a self-owned one.
  * @return 0 on success, -1 on error.
  */
-int flat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version);
+int flat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version, GV_SoAStorage *storage);
 
 /** @brief SoA storage holding this index's rows. */
 GV_SoAStorage *flat_get_storage(const void *index);

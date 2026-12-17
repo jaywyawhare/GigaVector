@@ -4,13 +4,15 @@
 #include "search/filter_ops.h"
 #include "storage/database.h"
 #include "search/distance.h"
+#include "admin/cdc.h"
+#include "../test_tmp.h"
 
 #define DIM 4
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
-static GV_Database *make_db(void) {
-    GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
+static GV_Database *make_db_at(const char *path) {
+    GV_Database *db = db_open(path, DIM, GV_INDEX_TYPE_FLAT);
     if (!db) return NULL;
 
     float v0[] = {1.0f, 0.0f, 0.0f, 0.0f};
@@ -27,6 +29,8 @@ static GV_Database *make_db(void) {
 
     return db;
 }
+
+static GV_Database *make_db(void) { return make_db_at(NULL); }
 
 static int test_count_by_filter(void) {
     GV_Database *db = make_db();
@@ -145,6 +149,78 @@ static int test_find_max_count(void) {
     return 0;
 }
 
+static int test_mutations_emit_cdc_after_commit(void) {
+    GV_Database *db = make_db();
+    ASSERT(db != NULL, "make_db should succeed");
+    GV_CDCConfig cfg;
+    cdc_config_init(&cfg);
+    GV_CDCStream *stream = cdc_create(&cfg);
+    ASSERT(stream != NULL, "cdc stream");
+    db_set_cdc_stream(db, stream);
+    GV_CDCCursor cur = cdc_get_cursor(stream);
+
+    ASSERT(db_delete_by_filter(db, "color == \"red\"") == 2, "delete 2 red rows");
+    GV_CDCEvent ev[8];
+    int n = cdc_poll(stream, &cur, ev, 8);
+    int ok = n == 2;
+    size_t seen = 0;
+    for (int i = 0; ok && i < n; i++) {
+        if (ev[i].type != GV_CDC_DELETE || (ev[i].vector_index != 0 && ev[i].vector_index != 2)) ok = 0;
+        seen |= (size_t)1 << ev[i].vector_index;
+    }
+    if (n > 0) cdc_free_events(ev, (size_t)n);
+    ASSERT(ok && seen == ((1u << 0) | (1u << 2)), "one DELETE event per deleted red row");
+
+    float nd[DIM] = {0.1f, 0.2f, 0.3f, 0.4f};
+    ASSERT(db_update_by_filter(db, "color == \"blue\"", nd, DIM) == 2, "update 2 blue rows");
+    n = cdc_poll(stream, &cur, ev, 8);
+    ok = n == 2;
+    for (int i = 0; ok && i < n; i++) {
+        if (ev[i].type != GV_CDC_UPDATE || (ev[i].vector_index != 1 && ev[i].vector_index != 4)) ok = 0;
+    }
+    if (n > 0) cdc_free_events(ev, (size_t)n);
+    ASSERT(ok, "one UPDATE event per updated blue row");
+
+    ASSERT(db_update_by_filter(db, "color == \"blue\"", nd, DIM + 1) == -1, "dimension mismatch rejected");
+
+    db_set_cdc_stream(db, NULL);
+    cdc_destroy(stream);
+    db_close(db);
+    return 0;
+}
+
+static int test_filter_mutations_persist(void) {
+    char path[512], wal[600];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_filter_ops", ".db") == 0, "temp path");
+    snprintf(wal, sizeof(wal), "%s.wal", path);
+    remove(path);
+    remove(wal);
+
+    GV_Database *db = make_db_at(path);
+    ASSERT(db != NULL, "open persistent db");
+    float nd[DIM] = {0.25f, 0.25f, 0.25f, 0.25f};
+    ASSERT(db_delete_by_filter(db, "color == \"green\"") == 1, "delete green");
+    ASSERT(db_update_by_filter(db, "color == \"blue\"", nd, DIM) == 2, "update blue");
+    const char *k[] = {"tag"};
+    const char *v[] = {"x"};
+    ASSERT(db_update_metadata_by_filter(db, "color == \"red\"", k, v, 1) == 2, "tag red");
+    db_close(db);
+
+    db = db_open(path, DIM, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "reopen persistent db");
+    int green = db_count_by_filter(db, "color == \"green\"");
+    int tagged = db_count_by_filter(db, "tag == \"x\"");
+    const float *v1 = database_get_vector(db, 1);
+    int data_ok = v1 != NULL && v1[0] > 0.2f && v1[0] < 0.3f;
+    db_close(db);
+    remove(path);
+    remove(wal);
+    ASSERT(green == 0, "delete survives reopen");
+    ASSERT(tagged == 2, "metadata update survives reopen");
+    ASSERT(data_ok, "vector update survives reopen");
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -157,6 +233,8 @@ int main(void) {
         {"Testing filter update vector by filter...",    test_update_by_filter},
         {"Testing filter no match...",                   test_filter_no_match},
         {"Testing filter find max count...",             test_find_max_count},
+        {"Testing filter mutations emit CDC...",         test_mutations_emit_cdc_after_commit},
+        {"Testing filter mutations persist...",          test_filter_mutations_persist},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

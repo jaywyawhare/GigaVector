@@ -62,6 +62,38 @@ static size_t maint_split_k(size_t byte_total, size_t live_count, size_t max_lis
     return k;
 }
 
+/** @brief Scratch buffers of one split; released together by maint_split_free. */
+typedef struct {
+    size_t *keep;
+    float *rows;
+    size_t *counts;
+    uint64_t *cluster_head;
+    GV_PostingWriteEntry *writes;
+    size_t *offsets;
+    SplitKMeans km;
+} SplitScratch;
+
+static void maint_split_free(SplitScratch *s)
+{
+    gv_free(s->keep);
+    gv_free(s->rows);
+    gv_free(s->counts);
+    gv_free(s->cluster_head);
+    gv_free(s->writes);
+    gv_free(s->offsets);
+    gv_free(s->km.centroids);
+    gv_free(s->km.assign);
+}
+
+/**
+ * @brief Split an oversized head into k clusters, keeping the largest in place.
+ *
+ * Failure-atomic order: new heads are added and filled first, the source head is
+ * rewritten with only its remaining cluster last, and its centroid moves after
+ * that. A failure or crash at any step leaves every live vector reachable, at
+ * worst as an extra copy of the same version that the location map treats as a
+ * replica. Copies superseded elsewhere are dropped rather than carried over.
+ */
 static int maint_split_head(GV_IVFDiskIndex *index, uint64_t head_id)
 {
     const GV_IVFDiskConfig *cfg = ivfdisk_get_config(index);
@@ -75,175 +107,111 @@ static int maint_split_head(GV_IVFDiskIndex *index, uint64_t head_id)
     GV_PostingHeadView view;
     memset(&view, 0, sizeof(view));
     if (posting_catalog_materialize_head(cat, head_id, &view) != 0) return -1;
-    if (view.count < 2) {
-        posting_head_view_free(&view);
-        return 0;
+
+    SplitScratch s;
+    memset(&s, 0, sizeof(s));
+    int rc = -1;
+    s.keep = (size_t *)gv_alloc((view.count ? view.count : 1) * sizeof(size_t));
+    if (!s.keep) goto done;
+    size_t n = 0;
+    for (size_t i = 0; i < view.count; ++i) {
+        if (ivfdisk_maint_is_current(index, (size_t)view.entries[i].vector_id,
+                                     view.entries[i].version)) {
+            s.keep[n++] = i;
+        }
+    }
+    if (n < 2) {
+        rc = 0;
+        goto done;
     }
 
-    size_t k = maint_split_k(st.byte_total, view.count, cfg->max_list_bytes);
-
-    SplitKMeans km = {
+    size_t k = maint_split_k(st.byte_total, n, cfg->max_list_bytes);
+    s.rows = (float *)gv_alloc(n * dim * sizeof(float));
+    s.counts = (size_t *)gv_calloc(k, sizeof(size_t));
+    s.cluster_head = (uint64_t *)gv_calloc(k, sizeof(uint64_t));
+    s.writes = (GV_PostingWriteEntry *)gv_alloc(n * sizeof(GV_PostingWriteEntry));
+    s.offsets = (size_t *)gv_calloc(k + 1, sizeof(size_t));
+    s.km = (SplitKMeans){
         .centroids = (float *)gv_alloc(k * dim * sizeof(float)),
-        .assign = (int *)gv_alloc(view.count * sizeof(int)),
+        .assign = (int *)gv_alloc(n * sizeof(int)),
         .k = k,
         .dim = dim,
         .iters = cfg->train_iters ? cfg->train_iters : 8
     };
-    if (!km.centroids || !km.assign) {
-        gv_free(km.centroids);
-        gv_free(km.assign);
-        posting_head_view_free(&view);
-        return -1;
+    if (!s.rows || !s.counts || !s.cluster_head || !s.writes || !s.offsets ||
+        !s.km.centroids || !s.km.assign) {
+        goto done;
     }
-    if (split_kmeans_run(&km, view.data_pool, view.count) != 0) {
-        gv_free(km.centroids);
-        gv_free(km.assign);
-        posting_head_view_free(&view);
-        return -1;
+    for (size_t j = 0; j < n; ++j) {
+        memcpy(s.rows + j * dim, view.entries[s.keep[j]].data, dim * sizeof(float));
     }
+    if (split_kmeans_run(&s.km, s.rows, n) != 0) goto done;
 
-    size_t *counts = (size_t *)gv_calloc(k, sizeof(size_t));
-    if (!counts) {
-        gv_free(km.centroids);
-        gv_free(km.assign);
-        posting_head_view_free(&view);
-        return -1;
-    }
-    for (size_t i = 0; i < view.count; ++i) {
-        int c = km.assign[i];
-        if (c >= 0 && (size_t)c < k) counts[(size_t)c]++;
-    }
-
-    size_t nonempty = 0;
+    for (size_t j = 0; j < n; ++j) s.counts[(size_t)s.km.assign[j]]++;
+    size_t nonempty = 0, primary = 0;
     for (size_t c = 0; c < k; ++c) {
-        if (counts[c] > 0) nonempty++;
+        if (s.counts[c] > 0) nonempty++;
+        if (s.counts[c] > s.counts[primary]) primary = c;
     }
     if (nonempty < 2) {
-        gv_free(counts);
-        gv_free(km.centroids);
-        gv_free(km.assign);
-        posting_head_view_free(&view);
-        return 0;
+        rc = 0;
+        goto done;
     }
 
-    size_t primary = 0;
-    for (size_t c = 1; c < k; ++c) {
-        if (counts[c] > counts[primary]) primary = c;
-    }
-
-    size_t nlist_before = ivfdisk_nlist(index);
-    uint64_t *cluster_head = (uint64_t *)gv_calloc(k, sizeof(uint64_t));
-    GV_PostingWriteEntry **by_cluster =
-        (GV_PostingWriteEntry **)gv_calloc(k, sizeof(GV_PostingWriteEntry *));
-    if (!cluster_head || !by_cluster) {
-        gv_free(cluster_head);
-        gv_free(by_cluster);
-        gv_free(counts);
-        gv_free(km.centroids);
-        gv_free(km.assign);
-        posting_head_view_free(&view);
-        return -1;
-    }
-    for (size_t c = 0; c < k; ++c) {
-        if (counts[c] == 0) continue;
-        by_cluster[c] = (GV_PostingWriteEntry *)gv_calloc(counts[c], sizeof(GV_PostingWriteEntry));
-        if (!by_cluster[c]) {
-            for (size_t j = 0; j < k; ++j) gv_free(by_cluster[j]);
-            gv_free(by_cluster);
-            gv_free(cluster_head);
-            gv_free(counts);
-            gv_free(km.centroids);
-            gv_free(km.assign);
-            posting_head_view_free(&view);
-            return -1;
-        }
-    }
-
-    size_t *fill = (size_t *)gv_calloc(k, sizeof(size_t));
-    if (!fill) {
-        for (size_t j = 0; j < k; ++j) gv_free(by_cluster[j]);
-        gv_free(by_cluster);
-        gv_free(cluster_head);
-        gv_free(counts);
-        gv_free(km.centroids);
-        gv_free(km.assign);
-        posting_head_view_free(&view);
-        return -1;
-    }
-
-    cluster_head[primary] = head_id;
-    if (ivfdisk_set_centroid(index, head_id, km.centroids + primary * dim) != 0) {
-        goto split_fail;
-    }
-
-    for (size_t c = 0; c < k; ++c) {
-        if (c == primary || counts[c] == 0) continue;
-        uint64_t new_head = 0;
-        if (ivfdisk_add_centroid(index, km.centroids + c * dim, &new_head) != 0) {
-            goto split_fail;
-        }
-        cluster_head[c] = new_head;
-    }
-
-    for (size_t i = 0; i < view.count; ++i) {
-        int c = km.assign[i];
-        if (c < 0 || (size_t)c >= k || counts[(size_t)c] == 0) continue;
-        size_t slot = fill[(size_t)c]++;
-        by_cluster[(size_t)c][slot] = (GV_PostingWriteEntry){
-            .vector_id = view.entries[i].vector_id,
-            .version = view.entries[i].version,
-            .flags = view.entries[i].flags,
-            .data = view.entries[i].data
+    for (size_t c = 0; c < k; ++c) s.offsets[c + 1] = s.offsets[c] + s.counts[c];
+    memset(s.counts, 0, k * sizeof(size_t));
+    for (size_t j = 0; j < n; ++j) {
+        size_t c = (size_t)s.km.assign[j];
+        const GV_PostingEntry *e = &view.entries[s.keep[j]];
+        s.writes[s.offsets[c] + s.counts[c]++] = (GV_PostingWriteEntry){
+            .vector_id = e->vector_id,
+            .version = e->version,
+            .flags = 0,
+            .data = e->data,
+            .codes = NULL
         };
     }
 
-    {
-        int rc = 0;
-        GV_PostingSegmentParams params = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
-        if (cfg->use_sq8) params.payload_type = GV_POSTING_PAYLOAD_SQ8;
+    GV_PostingSegmentParams params = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
+    if (cfg->use_sq8) params.payload_type = GV_POSTING_PAYLOAD_SQ8;
 
-        for (size_t c = 0; c < k; ++c) {
-            if (counts[c] == 0) continue;
-            if (c == primary) {
-                rc = posting_catalog_rewrite_head(cat, head_id, by_cluster[c], counts[c],
-                                                  dim, cfg->use_sq8);
-            } else if (params.payload_type == GV_POSTING_PAYLOAD_FLOAT) {
-                rc = posting_catalog_append_segment(cat, cluster_head[c], by_cluster[c],
-                                                    counts[c], dim);
-            } else {
-                rc = posting_catalog_append_segment_ex(cat, cluster_head[c], by_cluster[c],
-                                                       counts[c], dim, &params);
-            }
-            if (rc != 0) break;
+    s.cluster_head[primary] = head_id;
+    for (size_t c = 0; c < k; ++c) {
+        if (c == primary || s.counts[c] == 0) continue;
+        if (ivfdisk_add_centroid(index, s.km.centroids + c * dim, &s.cluster_head[c]) != 0) {
+            goto done;
         }
-        if (rc != 0) goto split_fail;
+        int arc = params.payload_type == GV_POSTING_PAYLOAD_FLOAT
+            ? posting_catalog_append_segment(cat, s.cluster_head[c], s.writes + s.offsets[c],
+                                             s.counts[c], dim)
+            : posting_catalog_append_segment_ex(cat, s.cluster_head[c], s.writes + s.offsets[c],
+                                                s.counts[c], dim, &params);
+        if (arc != 0) goto done;
     }
 
+    if (posting_catalog_rewrite_head(cat, head_id, s.writes + s.offsets[primary],
+                                     s.counts[primary], dim, cfg->use_sq8) != 0) {
+        goto done;
+    }
+    for (size_t c = 0; c < k; ++c) {
+        if (c == primary) continue;
+        for (size_t j = s.offsets[c]; j < s.offsets[c] + s.counts[c]; ++j) {
+            ivfdisk_maint_move_loc(index, (size_t)s.writes[j].vector_id, head_id,
+                                   s.cluster_head[c]);
+        }
+    }
+    if (ivfdisk_set_centroid(index, head_id, s.km.centroids + primary * dim) != 0) goto done;
+
     ivfdisk_maint_inc_split(index);
-    (void)nlist_before;
+    rc = 0;
 
-    for (size_t j = 0; j < k; ++j) gv_free(by_cluster[j]);
-    gv_free(by_cluster);
-    gv_free(cluster_head);
-    gv_free(fill);
-    gv_free(counts);
-    gv_free(km.centroids);
-    gv_free(km.assign);
+done:
+    maint_split_free(&s);
     posting_head_view_free(&view);
-    return 0;
-
-split_fail:
-    for (size_t j = 0; j < k; ++j) gv_free(by_cluster[j]);
-    gv_free(by_cluster);
-    gv_free(cluster_head);
-    gv_free(fill);
-    gv_free(counts);
-    gv_free(km.centroids);
-    gv_free(km.assign);
-    posting_head_view_free(&view);
-    return -1;
+    return rc;
 }
 
+/** @brief Move every current copy in @p head_id whose nearest head is elsewhere; returns the number moved. */
 static size_t maint_reassign_head(GV_IVFDiskIndex *index, uint64_t head_id)
 {
     struct GV_PostingCatalog *cat = ivfdisk_catalog(index);
@@ -255,30 +223,17 @@ static size_t maint_reassign_head(GV_IVFDiskIndex *index, uint64_t head_id)
 
     size_t moved = 0;
     for (size_t i = 0; i < view.count; ++i) {
-        const float *vec = view.entries[i].data;
-        if (!vec) continue;
-
-        float d_here = ivfdisk_centroid_dist_sq(index, vec, head_id);
-        uint64_t best = head_id;
-        float best_d = d_here;
-        for (size_t h = 0; h < ivfdisk_nlist(index); ++h) {
-            float d = ivfdisk_centroid_dist_sq(index, vec, h);
-            if (d < best_d) {
-                best_d = d;
-                best = h;
-            }
-        }
+        const GV_PostingEntry *e = &view.entries[i];
+        if (!e->data) continue;
+        uint64_t best = ivfdisk_nearest_head(index, e->data);
         if (best == head_id) continue;
-
-        size_t vid = (size_t)view.entries[i].vector_id;
-        uint32_t new_ver = view.entries[i].version + 1;
-
-        if (ivfdisk_maint_tombstone(index, head_id, vid, new_ver, vec) != 0 ||
-            ivfdisk_maint_append(index, best, vec, vid, new_ver) != 0) {
-            posting_head_view_free(&view);
-            return moved;
+        if (ivfdisk_centroid_dist_sq(index, e->data, best) >=
+            ivfdisk_centroid_dist_sq(index, e->data, head_id)) {
+            continue;
         }
-        moved++;
+        int r = ivfdisk_maint_move(index, (size_t)e->vector_id, e->version, best, e->data);
+        if (r < 0) break;
+        if (r > 0) moved++;
     }
 
     posting_head_view_free(&view);
@@ -299,41 +254,6 @@ static int maint_merge_head(GV_IVFDiskIndex *index, uint64_t head_id, int defrag
     if (defrag) ivfdisk_maint_inc_defrag(index);
     else ivfdisk_maint_inc_merge(index);
     return 0;
-}
-
-static int maint_head_needs_merge(const GV_PostingHeadStats *st,
-                                  const GV_IVFDiskMaintenanceConfig *local)
-{
-    if (!st || st->live_count == 0) return 0;
-    if (st->segment_count > 1 && st->live_ratio < local->live_ratio_threshold) {
-        return 1;
-    }
-    if (st->segment_count > local->segment_count_max) {
-        return 1;
-    }
-    return 0;
-}
-
-int ivfdisk_maintenance_maybe_merge_head(GV_IVFDiskIndex *index, uint64_t head_id,
-                                         const GV_IVFDiskMaintenanceConfig *config)
-{
-    if (!index || !ivfdisk_is_trained(index)) return 0;
-
-    GV_IVFDiskMaintenanceConfig local;
-    ivfdisk_maintenance_config_init(&local);
-    if (config) local = *config;
-
-    struct GV_PostingCatalog *cat = ivfdisk_catalog(index);
-    if (!cat) return -1;
-
-    GV_PostingHeadStats st;
-    if (posting_catalog_head_stats(cat, head_id, &st) != 0) return -1;
-    if (!maint_head_needs_merge(&st, &local)) return 0;
-
-    if (maint_merge_head(index, head_id, st.segment_count > local.segment_count_max) != 0) {
-        return -1;
-    }
-    return 1;
 }
 
 void ivfdisk_maintenance_config_init(GV_IVFDiskMaintenanceConfig *config)
@@ -371,7 +291,14 @@ int ivfdisk_maintenance_run(GV_IVFDiskIndex *index,
         for (size_t h = 0; h < nheads; ++h) {
             GV_PostingHeadStats st;
             if (posting_catalog_head_stats(cat, h, &st) != 0) continue;
-            if (st.live_count == 0) continue;
+            if (st.live_count == 0) {
+                if (st.segment_count > 1) {
+                    jobs[job_n++] = (MaintJob){
+                        .type = GV_MAINT_JOB_MERGE, .head_id = h, .priority = 2
+                    };
+                }
+                continue;
+            }
 
             if (cfg->max_list_bytes > 0 && st.byte_total >= cfg->max_list_bytes) {
                 jobs[job_n++] = (MaintJob){
@@ -435,9 +362,8 @@ int ivfdisk_maintenance_run(GV_IVFDiskIndex *index,
             }
         }
 
-        if (local_stats.jobs_run > 0) {
-            ivfdisk_rebuild_head_graph(index);
-            ivfdisk_rebuild_vector_map(index);
+        if (local_stats.jobs_run > 0 || ivfdisk_nlist(index) != nheads) {
+            (void)ivfdisk_rebuild_head_graph(index);
         }
         ivfdisk_head_checkpoint_if_needed(index);
 

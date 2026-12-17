@@ -663,6 +663,48 @@ int test_config_custom_weights(void) {
     return 0;
 }
 
+int test_access_history_serialize_extreme_values(void) {
+    GV_AccessHistory history;
+    if (access_history_init(&history, 128) != 0) TEST_FAIL("init");
+    for (size_t i = 0; i < 128; i++) {
+        history.events[i].timestamp = (time_t)-1234567890123LL;
+        history.events[i].relevance_at_access = (i % 2) ? 1e300 : -1e300;
+        history.events[i].access_type = -2147483647;
+    }
+    history.event_count = 128;
+    history.total_accesses = 4294967295u;
+    history.avg_relevance = 1e300;
+
+    char *json = access_history_serialize(&history);
+    if (json == NULL) { access_history_free(&history); TEST_FAIL("serialize extreme history"); }
+    size_t len = strlen(json);
+    int shape_ok = len > 2 && json[len - 1] == '}' && json[len - 2] == ']';
+
+    GV_AccessHistory restored;
+    int rc = access_history_deserialize(json, &restored);
+    int ok = shape_ok && rc == 0 && restored.event_count == 128 &&
+             restored.avg_relevance == 1.0;
+    for (size_t i = 0; ok && i < restored.event_count; i++) {
+        double r = restored.events[i].relevance_at_access;
+        if (r < 0.0 || r > 1.0) ok = 0;
+    }
+    gv_free(json);
+    access_history_free(&history);
+    if (rc == 0) access_history_free(&restored);
+    if (!ok) TEST_FAIL("extreme history round-trips with clamped relevance");
+
+    GV_AccessHistory h2;
+    access_history_init(&h2, 4);
+    if (importance_record_access(&h2, 0, NAN, 0) != -1) { access_history_free(&h2); TEST_FAIL("NaN relevance rejected"); }
+    if (importance_record_access(&h2, 0, 5.0, 0) != 0 || h2.events[0].relevance_at_access != 1.0) {
+        access_history_free(&h2);
+        TEST_FAIL("relevance clamped to 1");
+    }
+    access_history_free(&h2);
+    TEST_PASS();
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
 
@@ -694,6 +736,7 @@ int main(void) {
     failures += test_access_score_with_history();
     failures += test_access_score_frequent_better();
     failures += test_access_history_serialization();
+    failures += test_access_history_serialize_extreme_values();
 
     failures += test_importance_calculate_basic();
     failures += test_importance_calculate_with_access();

@@ -8,6 +8,7 @@
 
 #include "index/pq.h"
 #include "index/opq.h"
+#include "index/ivf_base.h"
 #include "search/distance.h"
 #include "schema/vector.h"
 #include "schema/metadata.h"
@@ -48,102 +49,24 @@ static int pq_item_cmp(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-/* Squared Euclidean distance between sub-vectors */
-static float pq_subvec_distance_sq(const float *a, const float *b, size_t dsub) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < dsub; i++) {
-        float diff = a[i] - b[i];
-        sum += diff * diff;
-    }
-    return sum;
-}
-
 #define GV_PQ_RERANK_FACTOR 20
 
-static void pq_train_subquantizer(float *codebook, const float *subvecs,
-                                     size_t count, size_t dsub, size_t ksub,
-                                     size_t train_iters) {
-    if (count == 0 || ksub == 0) return;
-
-    for (size_t k = 0; k < ksub && k < count; k++) {
-        size_t idx = (k * count) / ksub; /* Spread evenly */
-        memcpy(&codebook[k * dsub], &subvecs[idx * dsub], dsub * sizeof(float));
-    }
-
-    for (size_t k = count; k < ksub; k++) {
-        memset(&codebook[k * dsub], 0, dsub * sizeof(float));
-    }
-
-    uint32_t *assignments = (uint32_t *)gv_alloc(count * sizeof(uint32_t));
-    if (!assignments) return;
-
-    for (size_t iter = 0; iter < train_iters; iter++) {
-        for (size_t i = 0; i < count; i++) {
-            float min_dist = FLT_MAX;
-            uint32_t best_k = 0;
-            for (size_t k = 0; k < ksub; k++) {
-                float dist = pq_subvec_distance_sq(&subvecs[i * dsub], &codebook[k * dsub], dsub);
-                if (dist < min_dist) {
-                    min_dist = dist;
-                    best_k = k;
-                }
-            }
-            assignments[i] = best_k;
-        }
-
-        float *new_centroids = (float *)gv_calloc(ksub * dsub, sizeof(float));
-        uint32_t *counts = (uint32_t *)gv_calloc(ksub, sizeof(uint32_t));
-        if (!new_centroids || !counts) {
-            gv_free(new_centroids);
-            gv_free(counts);
-            break;
-        }
-
-        for (size_t i = 0; i < count; i++) {
-            uint32_t k = assignments[i];
-            counts[k]++;
-            for (size_t d = 0; d < dsub; d++) {
-                new_centroids[k * dsub + d] += subvecs[i * dsub + d];
-            }
-        }
-
-        for (size_t k = 0; k < ksub; k++) {
-            if (counts[k] > 0) {
-                for (size_t d = 0; d < dsub; d++) {
-                    codebook[k * dsub + d] = new_centroids[k * dsub + d] / counts[k];
-                }
-            }
-        }
-
-        gv_free(new_centroids);
-        gv_free(counts);
-    }
-
-    gv_free(assignments);
-}
-
-static void pq_encode(const GV_PQIndex *idx, const float *data, uint8_t *codes) {
-    if (idx->opq) {                       /* rotate into OPQ space before quantizing */
-        opq_rotate(idx->opq, data, idx->rot_scratch);
+/** @brief Encode @p data with @p codebooks, rotating through @p opq first when set. */
+static void pq_encode_with(const GV_PQIndex *idx, const GV_OPQ *opq, const float *codebooks,
+                           const float *data, uint8_t *codes) {
+    if (opq) {
+        opq_rotate(opq, data, idx->rot_scratch);
         data = idx->rot_scratch;
     }
     for (size_t m_i = 0; m_i < idx->m; m_i++) {
-        const float *subvec = &data[m_i * idx->dsub];
-        const float *subcodebook = &idx->codebooks[m_i * idx->ksub * idx->dsub];
-
-        float min_dist = FLT_MAX;
-        uint8_t best_code = 0;
-
-        for (size_t k = 0; k < idx->ksub; k++) {
-            float dist = pq_subvec_distance_sq(subvec, &subcodebook[k * idx->dsub], idx->dsub);
-            if (dist < min_dist) {
-                min_dist = dist;
-                best_code = (uint8_t)k;
-            }
-        }
-
-        codes[m_i] = best_code;
+        codes[m_i] = (uint8_t)ivf_nearest_codeword(&data[m_i * idx->dsub],
+                                                   &codebooks[m_i * idx->ksub * idx->dsub],
+                                                   idx->ksub, idx->dsub);
     }
+}
+
+static void pq_encode(const GV_PQIndex *idx, const float *data, uint8_t *codes) {
+    pq_encode_with(idx, idx->opq, idx->codebooks, data, codes);
 }
 
 void *pq_create(size_t dimension, const GV_PQConfig *config) {
@@ -203,51 +126,66 @@ void *pq_create(size_t dimension, const GV_PQConfig *config) {
     return idx;
 }
 
+/**
+ * @brief Train the rotation and codebooks, then re-encode any stored entries.
+ *
+ * Everything is built into temporaries first and swapped in only when complete,
+ * so a failed retrain leaves the index exactly as it was.
+ */
 int pq_train(void *index, const float *data, size_t count) {
     if (!index || !data || count == 0) return -1;
     GV_PQIndex *idx = (GV_PQIndex *)index;
 
-    /* OPQ: learn a rotation, then train codebooks on the rotated training set so
-     * the sub-quantizers see balanced, axis-aligned variance. Encode/search apply
-     * the same rotation, so ADC distances remain valid. */
+    size_t cb_floats = idx->m * idx->ksub * idx->dsub;
+    float *codebooks = (float *)gv_alloc(cb_floats * sizeof(float));
+    uint8_t *codes = idx->entry_count
+        ? (uint8_t *)gv_alloc(idx->entry_count * idx->m) : NULL;
+    if (!codebooks || (idx->entry_count && !codes)) {
+        gv_free(codebooks);
+        gv_free(codes);
+        return -1;
+    }
+
     const float *train_data = data;
     float *rotated = NULL;
+    GV_OPQ *opq = NULL;
     if (idx->use_opq) {
-        opq_free(idx->opq);
-        idx->opq = opq_train(idx->dimension, idx->m, data, count);
-        if (idx->opq) {
+        opq = opq_train(idx->dimension, idx->m, data, count);
+        if (opq) {
             rotated = (float *)gv_alloc(count * idx->dimension * sizeof(float));
-            if (rotated) {
-                for (size_t i = 0; i < count; i++)
-                    opq_rotate(idx->opq, data + i * idx->dimension, rotated + i * idx->dimension);
-                train_data = rotated;
-            } else {
-                /* Rotation-scratch OOM: drop OPQ entirely so the codebooks
-                 * (trained on un-rotated `data`) stay consistent with encode/
-                 * search, which rotate only when idx->opq != NULL. Otherwise
-                 * codes would be built un-rotated but queried rotated -> garbage. */
-                opq_free(idx->opq);
-                idx->opq = NULL;
+            if (!rotated) {
+                opq_free(opq);
+                gv_free(codebooks);
+                gv_free(codes);
+                return -1;
             }
+            for (size_t i = 0; i < count; i++)
+                opq_rotate(opq, data + i * idx->dimension, rotated + i * idx->dimension);
+            train_data = rotated;
         }
     }
 
-    float *subvecs = (float *)gv_alloc(count * idx->dsub * sizeof(float));
-    if (!subvecs) { gv_free(rotated); return -1; }
-
-    for (size_t m_i = 0; m_i < idx->m; m_i++) {
-        for (size_t i = 0; i < count; i++) {
-            memcpy(&subvecs[i * idx->dsub],
-                   &train_data[i * idx->dimension + m_i * idx->dsub],
-                   idx->dsub * sizeof(float));
-        }
-
-        float *subcodebook = &idx->codebooks[m_i * idx->ksub * idx->dsub];
-        pq_train_subquantizer(subcodebook, subvecs, count, idx->dsub, idx->ksub, idx->train_iters);
-    }
-
-    gv_free(subvecs);
+    int rc = ivf_train_codebooks(train_data, count, idx->dimension, idx->m, idx->ksub,
+                                 idx->train_iters, codebooks);
     gv_free(rotated);
+    if (rc != 0) {
+        opq_free(opq);
+        gv_free(codebooks);
+        gv_free(codes);
+        return -1;
+    }
+
+    for (size_t i = 0; i < idx->entry_count; i++) {
+        pq_encode_with(idx, opq, codebooks, idx->entries[i].raw_data, codes + i * idx->m);
+    }
+    for (size_t i = 0; i < idx->entry_count; i++) {
+        memcpy(idx->entries[i].codes, codes + i * idx->m, idx->m);
+    }
+    gv_free(codes);
+    gv_free(idx->codebooks);
+    idx->codebooks = codebooks;
+    opq_free(idx->opq);
+    idx->opq = opq;
     idx->trained = 1;
     return 0;
 }
@@ -305,12 +243,8 @@ static int pq_build_adc_table(const GV_PQIndex *idx, const GV_Vector *query, flo
         qdata = qrot;
     }
     for (size_t m_i = 0; m_i < idx->m; m_i++) {
-        const float *query_subvec = &qdata[m_i * idx->dsub];
-        const float *subcodebook = &idx->codebooks[m_i * idx->ksub * idx->dsub];
-        for (size_t k_i = 0; k_i < idx->ksub; k_i++) {
-            table[m_i * idx->ksub + k_i] =
-                pq_subvec_distance_sq(query_subvec, &subcodebook[k_i * idx->dsub], idx->dsub);
-        }
+        gv_l2sq_rows(&qdata[m_i * idx->dsub], &idx->codebooks[m_i * idx->ksub * idx->dsub],
+                     idx->ksub, idx->dsub, table + m_i * idx->ksub);
     }
     gv_free(qrot);
     return 0;
@@ -334,8 +268,8 @@ static int pq_entry_live(const GV_PQIndex *idx, size_t i, const char *filter_key
 
 static float pq_exact_distance(const GV_PQIndex *idx, size_t entry, const GV_Vector *query,
                                GV_DistanceType distance_type) {
-    GV_Vector raw = { .data = idx->entries[entry].raw_data, .dimension = idx->dimension, .metadata = NULL };
-    return distance(&raw, query, distance_type);
+    if (query->dimension != idx->dimension) return NAN;
+    return gv_distance_raw(idx->entries[entry].raw_data, query->data, idx->dimension, distance_type);
 }
 
 static void pq_emit_result(const GV_PQIndex *idx, size_t entry, float dist, GV_SearchResult *out) {
@@ -711,6 +645,7 @@ double pq_avg_quantization_error(const void *index) {
     if (!idx || !idx->trained || idx->entry_count == 0) return -1.0;
 
     float *rot = idx->opq ? (float *)gv_alloc(idx->dimension * sizeof(float)) : NULL;
+    if (idx->opq && !rot) return -1.0;
     double total = 0.0;
     size_t n = 0;
     for (size_t e = 0; e < idx->entry_count; e++) {
@@ -722,7 +657,7 @@ double pq_avg_quantization_error(const void *index) {
             const float *subvec = &v[m_i * idx->dsub];
             const float *centroid = &idx->codebooks[m_i * idx->ksub * idx->dsub +
                                                      idx->entries[e].codes[m_i] * idx->dsub];
-            err += pq_subvec_distance_sq(subvec, centroid, idx->dsub);
+            err += gv_l2sq_raw(subvec, centroid, idx->dsub);
         }
         total += err;
         n++;

@@ -18,7 +18,7 @@ extern "C" {
 
 typedef struct {
     size_t nlist;
-    size_t nprobe;
+    size_t nprobe;           /**< Heads probed per query (0 = default 4). */
     size_t train_iters;
     size_t cache_size_mb;
     size_t sector_size;
@@ -64,6 +64,21 @@ int ivfdisk_insert_routed(GV_IVFDiskIndex *index, const float *data, size_t dime
                           size_t vector_id, uint64_t *out_heads, size_t *out_head_count,
                           size_t out_head_cap);
 
+/**
+ * @brief Insert @p count vectors (row-major) with ids @p vector_ids, one posting segment per head.
+ * @return 0 on success, -1 on error (vectors written before the failure stay indexed).
+ */
+int ivfdisk_insert_batch(GV_IVFDiskIndex *index, const float *data, size_t count,
+                         size_t dimension, const size_t *vector_ids);
+
+/**
+ * @brief ivfdisk_insert_batch that also reports each vector's heads (out_heads[i*2..], out_nheads[i]).
+ * @param out_heads count*2 slots or NULL; @param out_nheads count slots or NULL (0 = not indexed).
+ */
+int ivfdisk_insert_batch_routed(GV_IVFDiskIndex *index, const float *data, size_t count,
+                                size_t dimension, const size_t *vector_ids, uint64_t *out_heads,
+                                uint8_t *out_nheads);
+
 uint64_t ivfdisk_nearest_head(const GV_IVFDiskIndex *index, const float *data);
 
 int ivfdisk_delete(GV_IVFDiskIndex *index, size_t vector_id, const float *data);
@@ -101,18 +116,23 @@ int ivfdisk_head_checkpoint(GV_IVFDiskIndex *index);
 int ivfdisk_head_checkpoint_if_needed(GV_IVFDiskIndex *index);
 int ivfdisk_head_wal_replay(GV_IVFDiskIndex *index);
 
-int ivfdisk_maint_tombstone(GV_IVFDiskIndex *index, uint64_t head_id, size_t vector_id,
-                            uint32_t version, const float *data);
-int ivfdisk_maint_append(GV_IVFDiskIndex *index, uint64_t head_id, const float *data,
-                         size_t vector_id, uint32_t version);
+/** @brief 1 when @p vector_id is live and its current copy has @p version. */
+int ivfdisk_maint_is_current(const GV_IVFDiskIndex *index, size_t vector_id, uint32_t version);
+/** @brief Record that the live copy of @p vector_id held by @p from_head now lives in @p to_head. */
+void ivfdisk_maint_move_loc(GV_IVFDiskIndex *index, size_t vector_id, uint64_t from_head,
+                            uint64_t to_head);
+/**
+ * @brief Re-home @p vector_id to @p to_head if its current copy still has @p version.
+ * @return 1 moved, 0 skipped (stale copy), -1 on error.
+ */
+int ivfdisk_maint_move(GV_IVFDiskIndex *index, size_t vector_id, uint32_t version,
+                       uint64_t to_head, const float *data);
 void ivfdisk_maint_inc_split(GV_IVFDiskIndex *index);
 void ivfdisk_maint_inc_merge(GV_IVFDiskIndex *index);
 void ivfdisk_maint_inc_defrag(GV_IVFDiskIndex *index);
 void ivfdisk_maint_add_reassign(GV_IVFDiskIndex *index, size_t count);
 size_t ivfdisk_dimension(const GV_IVFDiskIndex *index);
 const char *ivfdisk_data_dir_path(const GV_IVFDiskIndex *index);
-int ivfdisk_maint_wal_split(GV_IVFDiskIndex *index, uint64_t src, uint64_t neu,
-                            const float *src_centroid, const float *new_centroid);
 
 #ifdef __cplusplus
 }

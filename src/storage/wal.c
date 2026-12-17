@@ -17,6 +17,7 @@
 #endif
 
 #include "storage/wal.h"
+#include "core/atomic_file.h"
 #include "core/log.h"
 #include "core/scope.h"
 #include "core/utils.h"
@@ -25,7 +26,7 @@
 #include <pthread.h>
 
 #define GV_WAL_MAGIC "GVW1"
-#define GV_WAL_VERSION 4u
+#define GV_WAL_VERSION 5u
 #define GV_WAL_TYPE_INSERT 1u
 #define GV_WAL_TYPE_DELETE 2u
 #define GV_WAL_TYPE_UPDATE 3u
@@ -45,6 +46,7 @@ struct GV_WAL {
     size_t dimension;
     uint32_t index_type;
     uint32_t version;
+    uint64_t gen;           /* checkpoint generation this log was last truncated for */
     size_t sync_interval;   /* fsync every N appended records (1 = every record) */
     size_t since_sync;      /* records appended since the last fsync */
     /* Coordinates a deferred fsync (held SHARED) against wal_truncate's
@@ -89,7 +91,7 @@ static int wal_sync(FILE *f) {
 }
 
 static uint32_t wal_header_size(uint32_t version) {
-    return version >= 3 ? 16u : 12u;
+    return version >= 5 ? 24u : (version >= 3 ? 16u : 12u);
 }
 
 /** @brief Drop the record-offset index (it is rebuilt lazily on the next indexed read). */
@@ -266,18 +268,21 @@ void wal_set_sync_interval(GV_WAL *wal, size_t interval) {
 }
 
 /** @brief Write a fresh header for @p version into @p f. */
-static int wal_write_header(FILE *f, uint32_t version, size_t dimension, uint32_t index_type) {
+static int wal_write_header(FILE *f, uint32_t version, size_t dimension, uint32_t index_type,
+                            uint64_t gen) {
     if (fwrite(GV_WAL_MAGIC, 1, 4, f) != 4) return -1;
     if (write_u32(f, version) != 0 || write_u32(f, (uint32_t)dimension) != 0) return -1;
     if (version >= 3 && write_u32(f, index_type) != 0) return -1;
+    if (version >= 5 && write_u64(f, gen) != 0) return -1;
     return 0;
 }
 
 /** @brief Validate the header of an open WAL file; leaves @p f positioned after it. */
 static int wal_read_header(FILE *f, size_t expected_dimension, uint32_t expected_index_type,
-                           uint32_t *version_out, uint32_t *index_out) {
+                           uint32_t *version_out, uint32_t *index_out, uint64_t *gen_out) {
     char magic[4] = {0};
     uint32_t version = 0, file_dim = 0, file_index = 0;
+    uint64_t gen = 0;
     if (fread(magic, 1, 4, f) != 4 || memcmp(magic, GV_WAL_MAGIC, 4) != 0 ||
         read_u32(f, &version) != 0 || read_u32(f, &file_dim) != 0) {
         return -1;
@@ -295,17 +300,24 @@ static int wal_read_header(FILE *f, size_t expected_dimension, uint32_t expected
         GV_LOG_ERROR("WAL: index type mismatch (got %u expected %u)", file_index, expected_index_type);
         return -1;
     }
+    if (version >= 5 && read_u64(f, &gen) != 0) return -1;
     if (version_out) *version_out = version;
+    if (gen_out) *gen_out = gen;
     if (index_out) *index_out = file_index;
     return 0;
 }
 
 GV_WAL *wal_open(const char *path, size_t dimension, uint32_t index_type) {
+    return wal_open_gen(path, dimension, index_type, 0);
+}
+
+GV_WAL *wal_open_gen(const char *path, size_t dimension, uint32_t index_type, uint64_t gen) {
     if (path == NULL || dimension == 0) {
         return NULL;
     }
 
     uint32_t file_version = GV_WAL_VERSION;
+    uint64_t file_gen = gen;
     FILE *f = fopen(path, "ab+");
     if (f == NULL) {
         return NULL;
@@ -316,25 +328,28 @@ GV_WAL *wal_open(const char *path, size_t dimension, uint32_t index_type) {
 
     if (size < 4) {
         if (size > 0 && ftruncate(fileno(f), 0) != 0) { fclose(f); return NULL; }
-        if (wal_write_header(f, GV_WAL_VERSION, dimension, index_type) != 0) {
+        if (wal_write_header(f, GV_WAL_VERSION, dimension, index_type, gen) != 0) {
             fclose(f);
             return NULL;
         }
         if (wal_sync(f) != 0) { fclose(f); return NULL; }
     } else {
-        if (wal_read_header(f, dimension, index_type, &file_version, NULL) != 0) {
+        if (wal_read_header(f, dimension, index_type, &file_version, NULL, &file_gen) != 0) {
             fclose(f);
             errno = EINVAL;
             return NULL;
         }
         if (file_version < GV_WAL_VERSION && size == (long long)wal_header_size(file_version)) {
+            file_gen = gen;
             if (ftruncate(fileno(f), 0) != 0 ||
-                wal_write_header(f, GV_WAL_VERSION, dimension, index_type) != 0 ||
+                wal_write_header(f, GV_WAL_VERSION, dimension, index_type, gen) != 0 ||
                 wal_sync(f) != 0) {
                 fclose(f);
                 return NULL;
             }
             file_version = GV_WAL_VERSION;
+        } else if (file_version < 5) {
+            file_gen = wal_read_ckpt_gen(path);
         }
     }
 
@@ -353,6 +368,7 @@ GV_WAL *wal_open(const char *path, size_t dimension, uint32_t index_type) {
     wal->path = gv_dup_cstr(path);
     wal->index_type = index_type;
     wal->version = file_version;
+    wal->gen = file_gen;
     wal->sync_interval = 1;
     wal->since_sync = 0;
     if (wal->path == NULL) {
@@ -880,7 +896,7 @@ int wal_replay_ops(const char *path, size_t expected_dimension, const GV_WALRepl
     if (f == NULL) return (errno == ENOENT) ? 0 : -1;
 
     uint32_t version = 0;
-    if (wal_read_header(f, expected_dimension, expected_index_type, &version, NULL) != 0) {
+    if (wal_read_header(f, expected_dimension, expected_index_type, &version, NULL, NULL) != 0) {
         fclose(f);
         return -1;
     }
@@ -911,9 +927,10 @@ int wal_replay_ops(const char *path, size_t expected_dimension, const GV_WALRepl
             result = -1;
             break;
         }
+        size_t arena_mark = gv_tls_arena_mark();
         int prc = wal_apply_record_ops(buf, (size_t)len, has_crc, expected_dimension, ops, ctx);
+        gv_tls_arena_rewind(arena_mark);
         gv_free(buf);
-        gv_tls_arena_reset();
         if (prc == -1) {
             if (pos + len == end) {
                 wal_drop_tail(f, pos);
@@ -1084,7 +1101,7 @@ int wal_dump(const char *path, size_t expected_dimension, uint32_t expected_inde
     FILE *f = fopen(path, "rb");
     if (f == NULL) return (errno == ENOENT) ? 0 : -1;
     uint32_t version = 0, file_index = 0;
-    int hdr = wal_read_header(f, expected_dimension, expected_index_type, &version, &file_index);
+    int hdr = wal_read_header(f, expected_dimension, expected_index_type, &version, &file_index, NULL);
     fclose(f);
     if (hdr != 0) return -1;
     fprintf(out, "WAL %s: version=%u dimension=%zu index_type=%u\n", path, version,
@@ -1122,6 +1139,21 @@ void wal_close(GV_WAL *wal) {
     gv_free(wal);
 }
 
+#define WAL_CKPT_GEN_MAGIC 0x434B5047u
+
+uint64_t wal_read_ckpt_gen(const char *wal_path) {
+    char path[4200];
+    if (!wal_path) return 0;
+    if (snprintf(path, sizeof(path), "%s.ckptgen", wal_path) >= (int)sizeof(path)) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint32_t magic = 0;
+    uint64_t gen = 0;
+    int ok = (read_u32(f, &magic) == 0 && magic == WAL_CKPT_GEN_MAGIC && read_u64(f, &gen) == 0);
+    fclose(f);
+    return ok ? gen : 0;
+}
+
 int wal_reset(const char *path) {
     if (path == NULL) {
         return -1;
@@ -1134,33 +1166,28 @@ int wal_reset(const char *path) {
     return 0;
 }
 
-/** @brief Reopen the WAL as an empty header-only log; caller holds sync_lock exclusively. */
-static int wal_truncate_locked(GV_WAL *wal) {
-    if (wal->file != NULL) {
-        wal_sync(wal->file);
-        fclose(wal->file);
-        wal->file = NULL;
-    }
-
-    FILE *f = fopen(wal->path, "wb");
+/** @brief Atomically replace the WAL with an empty header-only log for @p gen; caller holds sync_lock exclusively. */
+static int wal_truncate_locked(GV_WAL *wal, uint64_t gen) {
+    GV_AtomicFile af;
+    FILE *f = gv_atomic_open(&af, wal->path);
     if (f == NULL) {
         return -1;
     }
-    if (wal_write_header(f, GV_WAL_VERSION, wal->dimension, wal->index_type) != 0) {
-        fclose(f);
-        return -1;
-    }
-    int sync_rc = wal_sync(f);
-    int close_rc = fclose(f);
-    if (sync_rc != 0 || close_rc != 0) {
+    int ok = wal_write_header(f, GV_WAL_VERSION, wal->dimension, wal->index_type, gen) == 0;
+    if (gv_atomic_commit(&af, ok) != 0) {
         return -1;
     }
 
+    if (wal->file != NULL) {
+        fclose(wal->file);
+    }
     wal->file = fopen(wal->path, "ab+");
     if (wal->file == NULL) {
+        wal_mark_failed(wal);
         return -1;
     }
     wal->version = GV_WAL_VERSION;
+    wal->gen = gen;
     wal->since_sync = 0;
     (void)wal_fseek(wal->file, 0, SEEK_END);
     long long end = wal_ftell(wal->file);
@@ -1168,17 +1195,34 @@ static int wal_truncate_locked(GV_WAL *wal) {
     wal->bytes = end > 0 ? (uint64_t)end : 0;
     wal->offset_count = 0;
     pthread_mutex_unlock(&wal->index_lock);
+
+    char sidecar[4200];
+    if (snprintf(sidecar, sizeof(sidecar), "%s.ckptgen", wal->path) < (int)sizeof(sidecar)) {
+        (void)remove(sidecar);
+    }
     return 0;
 }
 
-int wal_truncate(GV_WAL *wal) {
+int wal_truncate_gen(GV_WAL *wal, uint64_t gen) {
     if (wal == NULL || wal->path == NULL) {
         return -1;
     }
     pthread_rwlock_wrlock(&wal->sync_lock);
-    int rc = wal_truncate_locked(wal);
+    int rc = wal_truncate_locked(wal, gen);
+    if (rc != 0) wal_mark_failed(wal);
     pthread_rwlock_unlock(&wal->sync_lock);
     return rc;
+}
+
+int wal_truncate(GV_WAL *wal) {
+    if (wal == NULL) {
+        return -1;
+    }
+    return wal_truncate_gen(wal, wal->gen);
+}
+
+uint64_t wal_generation(const GV_WAL *wal) {
+    return wal != NULL ? wal->gen : 0;
 }
 
 uint64_t wal_size(const GV_WAL *wal) {
@@ -1193,7 +1237,7 @@ static FILE *wal_open_records(const char *path, int *has_crc, uint64_t *start, u
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     uint32_t version = 0;
-    if (wal_read_header(f, 0, 0, &version, NULL) != 0 || wal_fseek(f, 0, SEEK_END) != 0) {
+    if (wal_read_header(f, 0, 0, &version, NULL, NULL) != 0 || wal_fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
         return NULL;
     }

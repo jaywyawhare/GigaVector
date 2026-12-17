@@ -88,56 +88,30 @@ static int sparse_hit_cmp(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
+/** @brief Read a write_metadata() block onto @p sv's metadata list. */
 static int sparse_read_metadata(FILE *in, GV_SparseVector *sv) {
-    if (sv == NULL) {
-        return -1;
+    GV_Vector holder = { 0, NULL, sv->metadata };
+    int rc = read_metadata_into_vector(in, &holder);
+    sv->metadata = holder.metadata;
+    return rc;
+}
+
+/** @brief Deep copy of @p sv (entries and metadata), or NULL on OOM. */
+static GV_SparseVector *sparse_vector_copy(const GV_SparseVector *sv) {
+    GV_SparseVector *c = (GV_SparseVector *)gv_calloc(1, sizeof(GV_SparseVector));
+    if (!c) return NULL;
+    c->dimension = sv->dimension;
+    c->nnz = sv->nnz;
+    if (sv->nnz > 0) {
+        c->entries = (GV_SparseEntry *)gv_alloc(sv->nnz * sizeof(GV_SparseEntry));
+        if (!c->entries) { gv_free(c); return NULL; }
+        memcpy(c->entries, sv->entries, sv->nnz * sizeof(GV_SparseEntry));
     }
-
-    uint32_t count = 0;
-    if (read_u32(in, &count) != 0) {
-        return -1;
+    if (sv->metadata) {
+        c->metadata = metadata_copy(sv->metadata);
+        if (!c->metadata) { sparse_vector_destroy(c); return NULL; }
     }
-
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t key_len = 0;
-        uint32_t val_len = 0;
-        char *key = NULL;
-        char *value = NULL;
-
-        if (read_u32(in, &key_len) != 0) {
-            return -1;
-        }
-        if (read_str(in, &key, key_len) != 0) {
-            gv_free(key);
-            return -1;
-        }
-
-        if (read_u32(in, &val_len) != 0) {
-            gv_free(key);
-            return -1;
-        }
-        if (read_str(in, &value, val_len) != 0) {
-            gv_free(key);
-            return -1;
-        }
-
-        /* Attach onto the real sparse metadata field (offset 24). A raw
-         * (GV_Vector *)sv type-pun would target the ::entries slot (offset 16)
-         * and corrupt the entries pointer; use a scratch GV_Vector seeded with
-         * the current sparse metadata list instead. */
-        GV_Vector meta_holder = { 0, NULL, sv->metadata };
-        if (vector_set_metadata(&meta_holder, key, value) != 0) {
-            gv_free(key);
-            gv_free(value);
-            return -1;
-        }
-        sv->metadata = meta_holder.metadata;
-
-        gv_free(key);
-        gv_free(value);
-    }
-
-    return 0;
+    return c;
 }
 
 GV_SparseIndex *sparse_index_create(size_t dimension) {
@@ -181,8 +155,12 @@ GV_SparseIndex *sparse_index_create(size_t dimension) {
         return NULL;
     }
     idx->avg_doc_len = 0.0;
-    idx->use_bm25 = 1; /* enable BM25 weighting by default */
+    idx->use_bm25 = 1;
     return idx;
+}
+
+void sparse_index_set_bm25(GV_SparseIndex *index, int enabled) {
+    if (index) index->use_bm25 = enabled ? 1 : 0;
 }
 
 static void sparse_postings_free(GV_SparsePosting **postings, size_t dimension) {
@@ -347,6 +325,8 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
     uint32_t epoch = sp_ts_epoch;
     size_t ntouched = 0;
 
+    int as_cosine = distance_type == GV_DISTANCE_COSINE;
+    int bm25 = index->use_bm25 && !as_cosine;
     for (size_t i = 0; i < query->nnz; ++i) {
         uint32_t dim = query->entries[i].index;
         float qv = query->entries[i].value;
@@ -356,7 +336,7 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
         double idf = 0.0, avgdl = 1.0;
         const double k1 = 1.5;
         const double b = 0.75;
-        if (index->use_bm25) {
+        if (bm25) {
             double df = index->df[dim];
             double N = (double)index->live_count;
             if (df <= 0.0 || N <= 0.0) {
@@ -370,7 +350,7 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
             size_t vid = p->vector_id;
             if (index->deleted[vid] != 0) continue;
             float contrib;
-            if (index->use_bm25) {
+            if (bm25) {
                 double tf = (double)p->value;
                 double dl = index->doc_len[vid] > 0.0 ? index->doc_len[vid] : avgdl;
                 double denom = tf + k1 * (1.0 - b + b * dl / avgdl);
@@ -392,7 +372,6 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
     if (!heap) {
         return -1;
     }
-    int as_cosine = !index->use_bm25 && distance_type == GV_DISTANCE_COSINE;
     double qnorm = 0.0;
     if (as_cosine) {
         for (size_t i = 0; i < query->nnz; ++i) {
@@ -418,7 +397,14 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
     qsort(heap, filled, sizeof(GV_SparseHit), sparse_hit_cmp);
 
     for (size_t i = 0; i < filled; ++i) {
-        results[i].sparse_vector = index->vectors[heap[i].id];
+        GV_SparseVector *copy = sparse_vector_copy(index->vectors[heap[i].id]);
+        if (!copy) {
+            for (size_t j = 0; j < i; ++j) sparse_vector_destroy((GV_SparseVector *)results[j].sparse_vector);
+            for (size_t j = 0; j < k; ++j) results[j].sparse_vector = NULL;
+            gv_free(heap);
+            return -1;
+        }
+        results[i].sparse_vector = copy;
         results[i].vector = NULL;
         results[i].is_sparse = 1;
         results[i].distance = heap[i].dist;

@@ -50,7 +50,6 @@
 #include "index/pq.h"
 #include "index/lsh.h"
 #include "index/rabitq.h"
-#include "index/exact_search.h"
 #include "admin/cdc.h"
 #include "admin/webhook.h"
 #include "specialized/point_id.h"
@@ -67,6 +66,7 @@ static _Thread_local int g_wal_batch_depth = 0;
 static _Thread_local GV_WAL *g_wal_batch_owed = NULL;
 
 static _Thread_local int g_hnsw_defer_link = 0;
+static _Thread_local int g_ivfdisk_defer = 0;
 
 int db_set_hnsw_defer_link(int on) {
     int prev = g_hnsw_defer_link;
@@ -244,7 +244,7 @@ int db_insert_locked(GV_Database *db, const float *data, size_t dimension,
             if (vi == (size_t)-1) break;
             meta = NULL;
             status = 0;
-            if (!db->wal_replaying) {
+            if (!db->wal_replaying && !g_ivfdisk_defer) {
                 const float *stored = soa_storage_get_data(soa, vi);
                 uint64_t heads[2];
                 size_t nh = 0;
@@ -352,7 +352,14 @@ int db_delete_slot_locked(GV_Database *db, size_t vector_index) {
         status = soa_storage_mark_deleted(rows, vector_index);
     }
     if (status == 0) {
-        if (db->metadata_index != NULL) metadata_index_remove_vector(db->metadata_index, vector_index);
+        if (db->metadata_index != NULL) {
+            if (rows != NULL && vector_index < rows->count) {
+                metadata_index_update(db->metadata_index, vector_index,
+                                      soa_storage_get_metadata(rows, vector_index), NULL);
+            } else {
+                metadata_index_remove_vector(db->metadata_index, vector_index);
+            }
+        }
         db->generation += 1;
     }
     return status;
@@ -378,11 +385,26 @@ static int db_log_locked(GV_Database *db, int rc_from_append, GV_WAL **owed) {
     return 0;
 }
 
+/** @brief 1 for the IVF index types that have centroid-retrain support (ivf_retrain.c). */
+static int db_retrain_supported(GV_IndexType type) {
+    return type == GV_INDEX_TYPE_IVFFLAT || type == GV_INDEX_TYPE_IVFSQ8 ||
+           type == GV_INDEX_TYPE_IVFTURBOQUANT;
+}
+
+/** @brief Drop the WAL records appended after @p mark (the operation they log was not applied). */
+static void db_wal_undo_locked(GV_Database *db, uint64_t mark) {
+    if (db->wal == NULL) return;
+    pthread_mutex_lock(&db->wal_mutex);
+    if (wal_rollback(db->wal, mark) != 0) {
+        GV_LOG_ERROR("db: WAL rollback after a failed apply failed - WAL now rejects writes");
+    }
+    pthread_mutex_unlock(&db->wal_mutex);
+}
+
 /** @brief Trigger a background IVF retrain when drift warrants it. */
 static void db_maybe_retrain(GV_Database *db) {
     if (!db->retrain_enabled ||
-        (db->index_type != GV_INDEX_TYPE_IVFFLAT && db->index_type != GV_INDEX_TYPE_IVFPQ &&
-         db->index_type != GV_INDEX_TYPE_IVFSQ8 && db->index_type != GV_INDEX_TYPE_IVFTURBOQUANT)) {
+        !db_retrain_supported(db->index_type)) {
         return;
     }
     pthread_mutex_lock(&db->retrain_mutex);
@@ -416,8 +438,9 @@ static int db_batch_validate(const GV_Database *db, const GV_BatchItem *it) {
  * @return A GV_BatchStatus.
  */
 static int db_insert_item_locked(GV_Database *db, const GV_BatchItem *it, uint64_t start_us,
-                                 GV_WAL **owed, size_t *out_slot, int *applied) {
+                                 GV_WAL **owed, size_t *out_slot, uint64_t *out_seq, int *applied) {
     *applied = 0;
+    *out_seq = 0;
     if (db_check_capacity_locked(db, 1) != 0) return GV_BATCH_ELIMIT;
     size_t slot = 0;
     if (db_insert_locked(db, it->data, it->dimension, it->keys, it->values, it->n_meta, 1, owed,
@@ -451,7 +474,61 @@ static int db_insert_item_locked(GV_Database *db, const GV_BatchItem *it, uint64
     if (db->tiering_enabled && db->tiered_storage) {
         tiered_storage_record_insert(db->tiered_storage, slot, start_us);
     }
+    *out_seq = db_cdc_reserve_locked(db);
     return GV_BATCH_OK;
+}
+
+/**
+ * @brief Index the IVFDisk rows staged by a deferred batch with one posting segment per head.
+ *
+ * With a WAL, each row's head routes are logged after the batch is written. On failure every
+ * staged row is tombstoned and reported as GV_BATCH_EINSERT.
+ */
+static void db_ivfdisk_flush_locked(GV_Database *db, const size_t *idx, size_t m, int *status,
+                                    const size_t *slots, size_t *ok, GV_WAL **owed) {
+    if (m == 0) return;
+    size_t dim = db->dimension;
+    GV_IVFDiskIndex *disk = (GV_IVFDiskIndex *)db->hnsw_index;
+    float *buf = (float *)gv_alloc(m * dim * sizeof(float));
+    size_t *ids = (size_t *)gv_alloc(m * sizeof(size_t));
+    uint64_t *heads = (uint64_t *)gv_alloc(m * 2 * sizeof(uint64_t));
+    uint8_t *nheads = (uint8_t *)gv_calloc(m, 1);
+    int rc = -1;
+    if (buf != NULL && ids != NULL && heads != NULL && nheads != NULL) {
+        for (size_t j = 0; j < m; j++) {
+            ids[j] = slots[idx[j]];
+            memcpy(buf + j * dim, soa_storage_get_data(db->soa_storage, ids[j]), dim * sizeof(float));
+        }
+        rc = ivfdisk_insert_batch_routed(disk, buf, m, dim, ids, heads, nheads);
+    }
+    if (rc == 0 && db->wal != NULL) {
+        pthread_mutex_lock(&db->wal_mutex);
+        for (size_t j = 0; j < m && rc == 0; j++) {
+            for (size_t h = 0; h < nheads[j] && rc == 0; h++) {
+                int r = wal_append_ivfdisk_append_deferred(db->wal, heads[j * 2 + h],
+                                                           (uint64_t)ids[j], buf + j * dim, dim);
+                if (r < 0) rc = -1;
+                else if (r > 0 && owed != NULL) *owed = db->wal;
+            }
+        }
+        pthread_mutex_unlock(&db->wal_mutex);
+        if (rc != 0) {
+            for (size_t j = 0; j < m; j++) (void)ivfdisk_delete(disk, ids[j], buf + j * dim);
+        }
+    }
+    gv_free(heads);
+    gv_free(nheads);
+    if (rc != 0) {
+        GV_LOG_ERROR("db_insert: IVFDisk batch insert of %zu row(s) failed - rows rolled back", m);
+        for (size_t j = 0; j < m; j++) {
+            (void)db_delete_slot_locked(db, slots[idx[j]]);
+            status[idx[j]] = GV_BATCH_EINSERT;
+            __atomic_sub_fetch(&db->total_inserts, 1, __ATOMIC_RELAXED);
+            (*ok)--;
+        }
+    }
+    gv_free(buf);
+    gv_free(ids);
 }
 
 /**
@@ -459,22 +536,41 @@ static int db_insert_item_locked(GV_Database *db, const GV_BatchItem *it, uint64
  * @return Number of items inserted.
  */
 static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t n,
-                              uint64_t start_us, int *status, size_t *slots, GV_WAL **owed) {
+                              uint64_t start_us, int *status, size_t *slots, uint64_t *seqs,
+                              GV_WAL **owed) {
     size_t link[GV_BATCH_LOCK_CHUNK];
-    size_t nlink = 0, ok = 0;
+    size_t staged[GV_BATCH_LOCK_CHUNK];
+    size_t nlink = 0, nstaged = 0, ok = 0;
     pthread_rwlock_wrlock(&db->rwlock);
     int defer = db->index_type == GV_INDEX_TYPE_HNSW;
+    int disk_batch = db->index_type == GV_INDEX_TYPE_IVFDISK &&
+                     !db->wal_replaying && db->hnsw_index != NULL && db->soa_storage != NULL &&
+                     n > 1;
     int prev_defer = db_set_hnsw_defer_link(defer);
+    int prev_disk = g_ivfdisk_defer;
+    g_ivfdisk_defer = disk_batch;
     for (size_t i = 0; i < n; i++) {
         if (status[i] != GV_BATCH_OK) continue;
         int applied = 0;
-        status[i] = db_insert_item_locked(db, &items[i], start_us, owed, &slots[i], &applied);
-        if (status[i] == GV_BATCH_OK) ok++;
+        status[i] = db_insert_item_locked(db, &items[i], start_us, owed, &slots[i], &seqs[i],
+                                          &applied);
+        if (status[i] == GV_BATCH_OK) {
+            ok++;
+            if (disk_batch) staged[nstaged++] = i;
+        }
         if (defer && applied) link[nlink++] = slots[i];
     }
+    g_ivfdisk_defer = prev_disk;
+    if (disk_batch) db_ivfdisk_flush_locked(db, staged, nstaged, status, slots, &ok, owed);
     (void)db_set_hnsw_defer_link(prev_defer);
     pthread_rwlock_unlock(&db->rwlock);
 
+    for (size_t j = 0; j < nstaged; j++) {
+        if (status[staged[j]] != GV_BATCH_OK) {
+            db_cdc_cancel(db, seqs[staged[j]]);
+            seqs[staged[j]] = 0;
+        }
+    }
     if (nlink > 0 && db_hnsw_link_slots(db, link, nlink) != 0) {
         GV_LOG_ERROR("db_insert: HNSW link of %zu slot(s) failed - left pending for retry", nlink);
     }
@@ -492,16 +588,18 @@ static int db_insert_common(GV_Database *db, const float *data, size_t dimension
 
     uint64_t start_us = db_get_time_us();
     size_t slot = 0;
+    uint64_t seq = 0;
     GV_WAL *owed = NULL;
-    int rc = db_insert_items(db, &it, 1, start_us, &status, &slot, &owed) == 1 ? 0 : -1;
+    int rc = db_insert_items(db, &it, 1, start_us, &status, &slot, &seq, &owed) == 1 ? 0 : -1;
 
     if (rc == 0 && db_wal_settle(owed) != 0) {
         GV_LOG_ERROR("db_add_vector: deferred WAL fsync failed - insert not durable");
+        db_cdc_cancel(db, seq);
         rc = -1;
     }
     if (rc == 0) {
         if (out_index != NULL) *out_index = slot;
-        db_emit_change(db, GV_CDC_INSERT, GV_EVENT_INSERT, slot, data, dimension);
+        db_emit_change_seq(db, seq, GV_CDC_INSERT, GV_EVENT_INSERT, slot, data, dimension);
         db_maybe_retrain(db);
         uint64_t end_us = db_get_time_us();
         db_record_latency_at(db, end_us > start_us ? end_us - start_us : 0, 1, end_us);
@@ -574,49 +672,79 @@ int db_add_sparse_vector(GV_Database *db, const uint32_t *indices, const float *
     __atomic_add_fetch(&db->total_inserts, 1, __ATOMIC_RELAXED);
     db->generation += 1;
     size_t emit_index = db->count - 1;
+    uint64_t seq = db_cdc_reserve_locked(db);
     pthread_rwlock_unlock(&db->rwlock);
 
-    db_emit_change(db, GV_CDC_INSERT, GV_EVENT_INSERT, emit_index, NULL, 0);
+    db_emit_change_seq(db, seq, GV_CDC_INSERT, GV_EVENT_INSERT, emit_index, NULL, 0);
     return 0;
 }
 
-/** @brief Shared argument/finite validation for the db_*_train entry points. */
-static int db_train_args_ok(const GV_Database *db, GV_IndexType type, const float *data,
-                            size_t count, size_t dimension) {
-    if (db == NULL || data == NULL || count == 0 || dimension != db->dimension) return 0;
-    if (db->index_type != type || db->hnsw_index == NULL) return 0;
-    if (count > SIZE_MAX / dimension) return 0;
-    return db_vector_is_finite(data, count * dimension);
+/** @brief Train the empty index of @p db on @p data; caller holds the write lock. */
+static int db_train_dispatch_locked(GV_Database *db, const float *data, size_t count) {
+    switch (db->index_type) {
+        case GV_INDEX_TYPE_IVFPQ:         return gv_ivfpq_train(db->hnsw_index, data, count);
+        case GV_INDEX_TYPE_IVFFLAT:       return ivfflat_train(db->hnsw_index, data, count);
+        case GV_INDEX_TYPE_IVFDISK:       return ivfdisk_train((GV_IVFDiskIndex *)db->hnsw_index, data, count);
+        case GV_INDEX_TYPE_IVFSQ8:        return ivfsq8_train(db->hnsw_index, data, count);
+        case GV_INDEX_TYPE_IVFTURBOQUANT: return ivfturboquant_train(db->hnsw_index, data, count);
+        case GV_INDEX_TYPE_PQ:            return pq_train(db->hnsw_index, data, count);
+        default:                          return -1;
+    }
+}
+
+/**
+ * @brief Shared body of the db_*_train entry points.
+ *
+ * Trains under the write lock when the index holds no rows; a populated index is
+ * retrained from its own live rows (IVFFLAT/IVFSQ8/IVFTURBOQUANT) or rejected.
+ */
+static int db_train(GV_Database *db, GV_IndexType type, const float *data, size_t count,
+                    size_t dimension) {
+    if (db == NULL || data == NULL || count == 0 || dimension == 0 || dimension != db->dimension ||
+        count > SIZE_MAX / dimension || !db_vector_is_finite(data, count * dimension)) {
+        return -1;
+    }
+    pthread_rwlock_wrlock(&db->rwlock);
+    if (db->index_type != type || db->hnsw_index == NULL) {
+        pthread_rwlock_unlock(&db->rwlock);
+        return -1;
+    }
+    if (db_slot_count(db) == 0 && db->count == 0) {
+        int rc = db_train_dispatch_locked(db, data, count);
+        if (rc == 0) db->generation += 1;
+        pthread_rwlock_unlock(&db->rwlock);
+        return rc;
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    if (!db_retrain_supported(type)) {
+        GV_LOG_ERROR("db_train: index type %d already holds rows and has no retrain support", (int)type);
+        return -1;
+    }
+    return gv_db_trigger_retrain(db);
 }
 
 int db_ivfpq_train(GV_Database *db, const float *data, size_t count, size_t dimension) {
-    if (!db_train_args_ok(db, GV_INDEX_TYPE_IVFPQ, data, count, dimension)) return -1;
-    return gv_ivfpq_train(db->hnsw_index, data, count);
+    return db_train(db, GV_INDEX_TYPE_IVFPQ, data, count, dimension);
 }
 
 int db_ivfflat_train(GV_Database *db, const float *data, size_t count, size_t dimension) {
-    if (!db_train_args_ok(db, GV_INDEX_TYPE_IVFFLAT, data, count, dimension)) return -1;
-    return ivfflat_train(db->hnsw_index, data, count);
+    return db_train(db, GV_INDEX_TYPE_IVFFLAT, data, count, dimension);
 }
 
 int db_ivfdisk_train(GV_Database *db, const float *data, size_t count, size_t dimension) {
-    if (!db_train_args_ok(db, GV_INDEX_TYPE_IVFDISK, data, count, dimension)) return -1;
-    return ivfdisk_train((GV_IVFDiskIndex *)db->hnsw_index, data, count);
+    return db_train(db, GV_INDEX_TYPE_IVFDISK, data, count, dimension);
 }
 
 int db_ivfsq8_train(GV_Database *db, const float *data, size_t count, size_t dimension) {
-    if (!db_train_args_ok(db, GV_INDEX_TYPE_IVFSQ8, data, count, dimension)) return -1;
-    return ivfsq8_train(db->hnsw_index, data, count);
+    return db_train(db, GV_INDEX_TYPE_IVFSQ8, data, count, dimension);
 }
 
 int db_ivfturboquant_train(GV_Database *db, const float *data, size_t count, size_t dimension) {
-    if (!db_train_args_ok(db, GV_INDEX_TYPE_IVFTURBOQUANT, data, count, dimension)) return -1;
-    return ivfturboquant_train(db->hnsw_index, data, count);
+    return db_train(db, GV_INDEX_TYPE_IVFTURBOQUANT, data, count, dimension);
 }
 
 int db_pq_train(GV_Database *db, const float *data, size_t count, size_t dimension) {
-    if (!db_train_args_ok(db, GV_INDEX_TYPE_PQ, data, count, dimension)) return -1;
-    return pq_train(db->hnsw_index, data, count);
+    return db_train(db, GV_INDEX_TYPE_PQ, data, count, dimension);
 }
 
 int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
@@ -630,6 +758,7 @@ int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
 
     int status[GV_BATCH_LOCK_CHUNK];
     size_t slots[GV_BATCH_LOCK_CHUNK];
+    uint64_t seqs[GV_BATCH_LOCK_CHUNK];
     size_t inserted = 0;
     db_wal_batch_begin();
     for (size_t base = 0; base < count; base += GV_BATCH_LOCK_CHUNK) {
@@ -645,7 +774,7 @@ int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
         size_t ok = 0;
         if (valid > 0) {
             GV_WAL *owed = NULL;
-            ok = db_insert_items(db, chunk, n, start_us, status, slots, &owed);
+            ok = db_insert_items(db, chunk, n, start_us, status, slots, seqs, &owed);
             (void)db_wal_settle(owed);
         }
 
@@ -655,8 +784,8 @@ int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
             if (out_status != NULL) out_status[base + i] = status[i];
             if (status[i] != GV_BATCH_OK) continue;
             if (out_indices != NULL) out_indices[base + i] = slots[i];
-            db_emit_change(db, GV_CDC_INSERT, GV_EVENT_INSERT, slots[i], chunk[i].data,
-                           chunk[i].dimension);
+            db_emit_change_seq(db, seqs[i], GV_CDC_INSERT, GV_EVENT_INSERT, slots[i],
+                               chunk[i].data, chunk[i].dimension);
             db_maybe_retrain(db);
             db_record_latency_at(db, per_item, 1, end_us);
         }
@@ -705,12 +834,18 @@ int db_add_vectors(GV_Database *db, const float *data, size_t count, size_t dime
     if (db->index_type == GV_INDEX_TYPE_HNSW && db->hnsw_index != NULL &&
         db->wal == NULL && !db->cosine_normalized) {
         size_t *slots = (size_t *)gv_alloc(count * sizeof(size_t));
-        if (slots == NULL) return -1;
+        uint64_t *seqs = (uint64_t *)gv_calloc(count, sizeof(uint64_t));
+        if (slots == NULL || seqs == NULL) {
+            gv_free(slots);
+            gv_free(seqs);
+            return -1;
+        }
         pthread_rwlock_wrlock(&db->rwlock);
         if (db->index_type != GV_INDEX_TYPE_HNSW || db->hnsw_index == NULL ||
             db_check_capacity_locked(db, count) != 0) {
             pthread_rwlock_unlock(&db->rwlock);
             gv_free(slots);
+            gv_free(seqs);
             return -1;
         }
         gv_hnsw_reserve(db->hnsw_index, count);
@@ -723,6 +858,7 @@ int db_add_vectors(GV_Database *db, const float *data, size_t count, size_t dime
             }
             db->count += 1;
             __atomic_add_fetch(&db->total_inserts, 1, __ATOMIC_RELAXED);
+            seqs[i] = db_cdc_reserve_locked(db);
             inserted += 1;
         }
         db->generation += 1;
@@ -734,10 +870,11 @@ int db_add_vectors(GV_Database *db, const float *data, size_t count, size_t dime
                          inserted);
         }
         for (size_t i = 0; i < inserted; ++i) {
-            db_emit_change(db, GV_CDC_INSERT, GV_EVENT_INSERT, slots[i],
-                           data + i * dimension, dimension);
+            db_emit_change_seq(db, seqs[i], GV_CDC_INSERT, GV_EVENT_INSERT, slots[i],
+                               data + i * dimension, dimension);
         }
         gv_free(slots);
+        gv_free(seqs);
         return (inserted == count) ? 0 : -1;
     }
 
@@ -760,8 +897,11 @@ int db_delete_vector_by_index_locked(GV_Database *db, size_t vector_index) {
     }
 
     GV_WAL *owed = NULL;
+    uint64_t mark = 0;
+    int logged = 0;
     if (db->wal != NULL && db->wal_replaying == 0) {
         pthread_mutex_lock(&db->wal_mutex);
+        mark = wal_mark(db->wal);
         int rc = db_log_locked(db, wal_append_delete_deferred(db->wal, vector_index), &owed);
         pthread_mutex_unlock(&db->wal_mutex);
         if (rc != 0) {
@@ -769,14 +909,19 @@ int db_delete_vector_by_index_locked(GV_Database *db, size_t vector_index) {
                          vector_index);
             return -1;
         }
+        logged = 1;
     }
 
     int status = db_delete_slot_locked(db, vector_index);
-    if (status == 0 && db_wal_settle(owed) != 0) {
+    if (status != 0) {
+        if (logged) db_wal_undo_locked(db, mark);
+        return status;
+    }
+    if (db_wal_settle(owed) != 0) {
         GV_LOG_ERROR("db_delete_vector_by_index: deferred WAL fsync failed - delete not durable");
         return -1;
     }
-    return status;
+    return 0;
 }
 
 int db_delete_vector_by_index(GV_Database *db, size_t vector_index) {
@@ -787,12 +932,14 @@ int db_delete_vector_by_index(GV_Database *db, size_t vector_index) {
     db_wal_batch_begin();
     pthread_rwlock_wrlock(&db->rwlock);
     int status = db_delete_vector_by_index_locked(db, vector_index);
+    uint64_t seq = status == 0 ? db_cdc_reserve_locked(db) : 0;
     pthread_rwlock_unlock(&db->rwlock);
     if (db_wal_batch_end() != 0) {
+        db_cdc_cancel(db, seq);
         return -1;
     }
     if (status == 0) {
-        db_emit_change(db, GV_CDC_DELETE, GV_EVENT_DELETE, vector_index, NULL, 0);
+        db_emit_change_seq(db, seq, GV_CDC_DELETE, GV_EVENT_DELETE, vector_index, NULL, 0);
     }
     return status;
 }
@@ -802,9 +949,6 @@ static int db_index_update(GV_Database *db, size_t vector_index, const float *ne
                            size_t dimension) {
     switch (db->index_type) {
         case GV_INDEX_TYPE_KDTREE:
-            if (db->filepath == NULL) {
-                return soa_storage_update_data(db->soa_storage, vector_index, new_data);
-            }
             return kdtree_update(&db->root, db->soa_storage, vector_index, new_data);
         case GV_INDEX_TYPE_HNSW:
             return gv_hnsw_update_by_vector_index(db->hnsw_index, vector_index, new_data, dimension);
@@ -840,48 +984,69 @@ static int db_index_update(GV_Database *db, size_t vector_index, const float *ne
     }
 }
 
-int db_update_vector(GV_Database *db, size_t vector_index, const float *new_data, size_t dimension) {
+int db_update_vector_locked(GV_Database *db, size_t vector_index, const float *new_data,
+                            size_t dimension) {
     if (db == NULL || new_data == NULL || dimension != db->dimension ||
-        db->index_type == GV_INDEX_TYPE_SPARSE || !db_vector_is_finite(new_data, dimension)) {
-        return -1;
-    }
-
-    pthread_rwlock_wrlock(&db->rwlock);
-    if (db_validate_slot_locked(db, vector_index) != 0) {
-        pthread_rwlock_unlock(&db->rwlock);
+        db->index_type == GV_INDEX_TYPE_SPARSE || !db_vector_is_finite(new_data, dimension) ||
+        db_validate_slot_locked(db, vector_index) != 0) {
         return -1;
     }
 
     GV_WAL *owed = NULL;
+    uint64_t mark = 0;
+    int logged = 0;
     if (db->wal != NULL && db->wal_replaying == 0) {
         pthread_mutex_lock(&db->wal_mutex);
+        mark = wal_mark(db->wal);
         int rc = db_log_locked(db, wal_append_update_deferred(db->wal, vector_index, new_data,
                                                               dimension, NULL, NULL, 0), &owed);
         pthread_mutex_unlock(&db->wal_mutex);
         if (rc != 0) {
             GV_LOG_ERROR("db_update_vector: WAL append (index=%zu) failed - update not applied",
                          vector_index);
-            pthread_rwlock_unlock(&db->rwlock);
             return -1;
         }
+        logged = 1;
     }
 
-    int status = db_index_update(db, vector_index, new_data, dimension);
-    if (status == 0) {
-        GV_SoAStorage *rows = db_row_store(db);
-        if (rows != NULL && vector_index < rows->count) {
-            soa_storage_set_timestamp(rows, vector_index, gv_time_now_ms());
-        }
-        db->generation += 1;
+    int on_heap = 0;
+    float *nd = db_prepare_raw(db, new_data, dimension, &on_heap);
+    int status = nd != NULL ? db_index_update(db, vector_index, nd, dimension) : -1;
+    if (nd != NULL) gv_tls_free_or_heap(nd, on_heap);
+    if (status != 0) {
+        if (logged) db_wal_undo_locked(db, mark);
+        return -1;
     }
-    pthread_rwlock_unlock(&db->rwlock);
-
-    if (status == 0 && db_wal_settle(owed) != 0) {
+    GV_SoAStorage *rows = db_row_store(db);
+    if (rows != NULL && vector_index < rows->count) {
+        soa_storage_set_timestamp(rows, vector_index, gv_time_now_ms());
+    }
+    db->generation += 1;
+    if (db_wal_settle(owed) != 0) {
         GV_LOG_ERROR("db_update_vector: deferred WAL fsync failed - update not durable");
         return -1;
     }
+    return 0;
+}
+
+int db_update_vector(GV_Database *db, size_t vector_index, const float *new_data, size_t dimension) {
+    if (db == NULL || new_data == NULL || dimension != db->dimension ||
+        db->index_type == GV_INDEX_TYPE_SPARSE || !db_vector_is_finite(new_data, dimension)) {
+        return -1;
+    }
+
+    db_wal_batch_begin();
+    pthread_rwlock_wrlock(&db->rwlock);
+    int status = db_update_vector_locked(db, vector_index, new_data, dimension);
+    uint64_t seq = status == 0 ? db_cdc_reserve_locked(db) : 0;
+    pthread_rwlock_unlock(&db->rwlock);
+    if (db_wal_batch_end() != 0) {
+        db_cdc_cancel(db, seq);
+        return -1;
+    }
     if (status == 0) {
-        db_emit_change(db, GV_CDC_UPDATE, GV_EVENT_UPDATE, vector_index, new_data, dimension);
+        db_emit_change_seq(db, seq, GV_CDC_UPDATE, GV_EVENT_UPDATE, vector_index, new_data,
+                           dimension);
     }
     return status;
 }
@@ -946,9 +1111,12 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
     }
 
     GV_WAL *owed = NULL;
+    uint64_t mark = 0;
+    int logged = 0;
     if (db->wal != NULL && db->wal_replaying == 0) {
         const float *vector_data = soa_storage_get_data(rows, vector_index);
         pthread_mutex_lock(&db->wal_mutex);
+        mark = wal_mark(db->wal);
         int rc = db_log_locked(db, wal_append_update_deferred(db->wal, vector_index, vector_data,
                                                               db->dimension, metadata_keys,
                                                               metadata_values, metadata_count),
@@ -958,12 +1126,17 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
             db_free_metadata(db->dimension, merged);
             return -1;
         }
+        logged = 1;
     }
 
-    if (db->metadata_index != NULL) metadata_index_remove_vector(db->metadata_index, vector_index);
+    if (db->metadata_index != NULL) {
+        metadata_index_update(db->metadata_index, vector_index,
+                              soa_storage_get_metadata(rows, vector_index), NULL);
+    }
     status = soa_storage_update_metadata(rows, vector_index, merged);
     if (status != 0) {
         db_free_metadata(db->dimension, merged);
+        if (logged) db_wal_undo_locked(db, mark);
     }
     if (db->metadata_index != NULL) {
         for (GV_Metadata *m = soa_storage_get_metadata(rows, vector_index); m; m = m->next) {

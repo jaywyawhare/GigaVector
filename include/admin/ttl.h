@@ -13,7 +13,10 @@ extern "C" {
  * @brief Time-to-Live (TTL) support for automatic data expiration.
  *
  * This module provides TTL management for vectors, allowing automatic
- * expiration and cleanup of stale data.
+ * expiration and cleanup of stale data. Entries are addressed by slot index; each one also
+ * records a fingerprint of the row (vector and metadata) so that deleted rows drop their TTL,
+ * compaction remaps entries to the new slot numbers, and expiry never deletes a slot whose
+ * contents no longer match the row the TTL was set on.
  */
 
 struct GV_Database;
@@ -22,9 +25,9 @@ struct GV_Database;
  * @brief TTL configuration.
  */
 typedef struct {
-    uint64_t default_ttl_seconds;      /**< Default TTL for new vectors (0 = no expiration). */
+    uint64_t default_ttl_seconds;      /**< TTL given to rows inserted after the first sync with a database, counted from when a sync first sees them (0 = none). */
     uint64_t cleanup_interval_seconds; /**< Background cleanup interval (default: 60). */
-    int lazy_expiration;               /**< Check expiration on access vs background (default: 1). */
+    int lazy_expiration;               /**< 1: expire only on explicit ttl_cleanup_expired calls; 0: ttl_bind_database starts background cleanup (default: 1). */
     size_t max_expired_per_cleanup;    /**< Max vectors to expire per cleanup cycle (default: 1000). */
 } GV_TTLConfig;
 
@@ -70,6 +73,32 @@ void ttl_destroy(GV_TTLManager *mgr);
  * @param config Configuration structure to initialize.
  */
 void ttl_config_init(GV_TTLConfig *config);
+
+/**
+ * @brief Bind the manager to @p db (NULL unbinds).
+ *
+ * While bound, ttl_set and ttl_set_absolute reject slots that are not live rows of @p db and
+ * fingerprint the row immediately. With lazy_expiration == 0 this also starts background cleanup.
+ *
+ * @return 0 on success, -1 on error.
+ */
+int ttl_bind_database(GV_TTLManager *mgr, struct GV_Database *db);
+
+/**
+ * @brief Atomically write every TTL entry to @p path (versioned, checksummed format).
+ * @return 0 when durable, -1 on error.
+ */
+int ttl_save(const GV_TTLManager *mgr, const char *path);
+
+/**
+ * @brief Replace all entries with those saved in @p path by ttl_save.
+ *
+ * Loaded entries are re-resolved against the database by fingerprint on the next sync, so slot
+ * renumbering between save and load is tolerated.
+ *
+ * @return 0 on success, -1 on a missing, corrupt or unsupported file or while a cleanup is deleting.
+ */
+int ttl_load(GV_TTLManager *mgr, const char *path);
 
 /**
  * @brief Set TTL for a vector.
@@ -132,7 +161,9 @@ int ttl_get_remaining(const GV_TTLManager *mgr, size_t vector_index, uint64_t *r
 /**
  * @brief Cleanup expired vectors (synchronous).
  *
- * Claims every expired entry, then deletes the claimed vectors from the database.
+ * Syncs entries with @p db (drops TTLs of deleted rows, remaps after compaction, applies the
+ * default TTL to new rows), claims expired entries and deletes each claimed row only if it still
+ * holds the contents the TTL was set on.
  *
  * @param mgr TTL manager.
  * @param db Database to cleanup (must be non-NULL).

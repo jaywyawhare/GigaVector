@@ -218,8 +218,7 @@ size_t pipeline_phase_count(const GV_Pipeline *pipe) {
 static int execute_ann_phase(const GV_Database *db,
                              const GV_PhaseConfig *config,
                              const float *query, size_t dimension,
-                             Candidate **out_candidates,
-                             int *out_on_heap) {
+                             Candidate **out_candidates) {
     (void)dimension;
     size_t fetch_k = config->output_k;
     if (fetch_k == 0) fetch_k = 100;
@@ -235,9 +234,7 @@ static int execute_ann_phase(const GV_Database *db,
         return (found == 0) ? 0 : -1;
     }
 
-    int candidates_on_heap = 0;
-    Candidate *candidates = (Candidate *)gv_tls_alloc_or_heap(
-        (size_t)found * sizeof(Candidate), sizeof(Candidate), &candidates_on_heap);
+    Candidate *candidates = (Candidate *)gv_alloc((size_t)found * sizeof(Candidate));
     if (!candidates) {
         gv_free(search_res);
         return -1;
@@ -250,9 +247,6 @@ static int execute_ann_phase(const GV_Database *db,
     gv_free(search_res);
 
     *out_candidates = candidates;
-    if (out_on_heap) {
-        *out_on_heap = candidates_on_heap;
-    }
     return found;
 }
 
@@ -272,6 +266,11 @@ static int execute_rerank_expr_phase(const GV_PhaseConfig *config,
     return 0;
 }
 
+static int mmr_phase_run(const GV_Database *db, const GV_PhaseConfig *config,
+                         const float *query, size_t dimension, int phase_id,
+                         const Candidate *candidates, size_t count, size_t keep,
+                         Candidate **out_candidates, size_t *out_count);
+
 /**
  * @brief Execute MMR diversity reranking phase.
  *
@@ -283,10 +282,21 @@ static int execute_rerank_mmr_phase(const GV_Database *db,
                                     int phase_id,
                                     Candidate *candidates, size_t count,
                                     Candidate **out_candidates,
-                                    size_t *out_count,
-                                    int *out_on_heap) {
+                                    size_t *out_count) {
     size_t keep = config->output_k;
     if (keep == 0 || keep > count) keep = count;
+    size_t arena_mark = gv_tls_arena_mark();
+    int rc = mmr_phase_run(db, config, query, dimension, phase_id, candidates, count, keep,
+                           out_candidates, out_count);
+    gv_tls_arena_rewind(arena_mark);
+    return rc;
+}
+
+/** @brief Body of execute_rerank_mmr_phase; its TLS scratch is released by the caller's rewind. */
+static int mmr_phase_run(const GV_Database *db, const GV_PhaseConfig *config,
+                         const float *query, size_t dimension, int phase_id,
+                         const Candidate *candidates, size_t count, size_t keep,
+                         Candidate **out_candidates, size_t *out_count) {
 
     int cand_on_heap = 0;
     float  *cand_vectors = (float *)gv_tls_alloc_or_heap(
@@ -365,9 +375,7 @@ static int execute_rerank_mmr_phase(const GV_Database *db,
         return -1;
     }
 
-    int new_on_heap = 0;
-    Candidate *new_candidates = (Candidate *)gv_tls_alloc_or_heap(
-        (size_t)mmr_count * sizeof(Candidate), sizeof(Candidate), &new_on_heap);
+    Candidate *new_candidates = (Candidate *)gv_alloc((size_t)(mmr_count > 0 ? mmr_count : 1) * sizeof(Candidate));
     if (!new_candidates) {
         gv_tls_free_or_heap(mmr_results, mmr_on_heap);
         return -1;
@@ -383,9 +391,6 @@ static int execute_rerank_mmr_phase(const GV_Database *db,
 
     *out_candidates = new_candidates;
     *out_count = (size_t)mmr_count;
-    if (out_on_heap) {
-        *out_on_heap = new_on_heap;
-    }
     return 0;
 }
 
@@ -527,7 +532,6 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
 
     Candidate *candidates = NULL;
     size_t     cand_count = 0;
-    int        candidates_on_heap = 0;
     int        rc = 0;
     int        score_is_distance = 0;
     GV_DistanceType score_metric = GV_DISTANCE_EUCLIDEAN;
@@ -543,15 +547,12 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
         switch (cfg->type) {
         case GV_PHASE_ANN: {
             Candidate *ann_cands = NULL;
-            int ann_on_heap = 0;
-            int ann_count = execute_ann_phase(pipe->db, cfg, query, dimension,
-                                              &ann_cands, &ann_on_heap);
+            int ann_count = execute_ann_phase(pipe->db, cfg, query, dimension, &ann_cands);
             if (ann_count < 0) {
                 rc = -1;
             } else {
-                gv_tls_free_or_heap(candidates, candidates_on_heap);
+                gv_free(candidates);
                 candidates = ann_cands;
-                candidates_on_heap = ann_on_heap;
                 cand_count = (size_t)ann_count;
                 stats[p].input_count = 0;
                 score_is_distance = 1;
@@ -580,16 +581,13 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
             if (!candidates || cand_count == 0) break;
             Candidate *new_cands = NULL;
             size_t new_count = 0;
-            int new_on_heap = 0;
             if (execute_rerank_mmr_phase(pipe->db, cfg, query, dimension,
                                          (int)p, candidates, cand_count,
-                                         &new_cands, &new_count,
-                                         &new_on_heap) < 0) {
+                                         &new_cands, &new_count) < 0) {
                 rc = -1;
             } else {
-                gv_tls_free_or_heap(candidates, candidates_on_heap);
+                gv_free(candidates);
                 candidates = new_cands;
-                candidates_on_heap = new_on_heap;
                 cand_count = new_count;
                 score_is_distance = 0;
             }
@@ -664,7 +662,7 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
         result_count = (int)copy_count;
     }
 
-    gv_tls_free_or_heap(candidates, candidates_on_heap);
+    gv_free(candidates);
 
     pthread_mutex_lock(&pipe->mutex);
     memcpy(pipe->stats, stats, sizeof(stats));

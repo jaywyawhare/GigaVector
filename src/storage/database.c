@@ -50,7 +50,6 @@ static FILE *fmemopen(void *buf, size_t size, const char *mode) {
 #include "storage/database.h"
 #include "storage/db_internal.h"
 #include "search/distance.h"
-#include "index/exact_search.h"
 #include "index/hnsw.h"
 #include "index/ivfpq.h"
 #include "index/kdtree.h"
@@ -317,9 +316,26 @@ static void db_init_common_fields(GV_Database *db) {
  * notify subscriber callbacks synchronously, which may re-enter the database.
  * vector_data is NULL for deletes; it is deep-copied by cdc_publish.
  */
+uint64_t db_cdc_reserve_locked(GV_Database *db) {
+    if (db == NULL || db->wal_replaying || db->cdc_stream == NULL) return 0;
+    return cdc_reserve(db->cdc_stream);
+}
+
+void db_cdc_cancel(GV_Database *db, uint64_t seq) {
+    if (db != NULL && seq != 0 && db->cdc_stream != NULL) {
+        (void)cdc_publish_reserved(db->cdc_stream, seq, NULL);
+    }
+}
+
 void db_emit_change(GV_Database *db, GV_CDCEventType cdc_type,
                            GV_EventType wh_type, size_t vector_index,
                            const float *vector_data, size_t dimension) {
+    db_emit_change_seq(db, 0, cdc_type, wh_type, vector_index, vector_data, dimension);
+}
+
+void db_emit_change_seq(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
+                        GV_EventType wh_type, size_t vector_index,
+                        const float *vector_data, size_t dimension) {
     if (db->wal_replaying) return;
     if (db->cdc_stream == NULL && db->webhook_mgr == NULL) return;
 
@@ -334,7 +350,11 @@ void db_emit_change(GV_Database *db, GV_CDCEventType cdc_type,
         ev.vector_data = vector_data;
         ev.dimension = (vector_data != NULL) ? dimension : 0;
         ev.metadata_json = NULL;
-        cdc_publish(db->cdc_stream, &ev);
+        if (seq != 0) {
+            cdc_publish_reserved(db->cdc_stream, seq, &ev);
+        } else {
+            cdc_publish(db->cdc_stream, &ev);
+        }
     }
     if (db->webhook_mgr != NULL) {
         GV_Event ev;
@@ -773,7 +793,8 @@ void db_normalize_vector(GV_Vector *vector) {
 }
 
 static void db_rebuild_metadata_index_from_soa(GV_Database *db) {
-    if (db == NULL || db->soa_storage == NULL) {
+    GV_SoAStorage *rows = db_row_store(db);
+    if (db == NULL || rows == NULL) {
         return;
     }
 
@@ -782,12 +803,12 @@ static void db_rebuild_metadata_index_from_soa(GV_Database *db) {
         return;
     }
 
-    size_t total = db->soa_storage->count;
+    size_t total = rows->count;
     for (size_t i = 0; i < total; ++i) {
-        if (soa_storage_is_deleted(db->soa_storage, i) == 1) {
+        if (soa_storage_is_deleted(rows, i) == 1) {
             continue;
         }
-        GV_Metadata *meta = soa_storage_get_metadata(db->soa_storage, i);
+        GV_Metadata *meta = soa_storage_get_metadata(rows, i);
         for (GV_Metadata *current = meta; current != NULL; current = current->next) {
             if (current->key != NULL && current->value != NULL) {
                 metadata_index_add(fresh, current->key, current->value, i);
@@ -930,6 +951,7 @@ static void db_free_open_failure(GV_Database *db) {
     pthread_mutex_destroy(&db->observability_mutex);
     pthread_mutex_destroy(&db->retrain_mutex);
     pthread_mutex_destroy(&db->ab_mutex);
+    gv_memory_fini(&db->memory_pool);
     gv_free(db->filepath);
     gv_free(db->wal_path);
     gv_free(db);
@@ -937,11 +959,12 @@ static void db_free_open_failure(GV_Database *db) {
 
 /** Re-add chunk_id -> row entries the id map lacks. */
 static void db_recover_id_map(GV_Database *db) {
-    if (db->soa_storage == NULL) return;
+    GV_SoAStorage *rows = db_row_store(db);
+    if (rows == NULL) return;
     if (db->id_map == NULL && (db->id_map = point_id_create(1024)) == NULL) return;
-    for (size_t i = 0; i < db->soa_storage->count; i++) {
-        if (soa_storage_is_deleted(db->soa_storage, i)) continue;
-        for (const GV_Metadata *m = soa_storage_get_metadata(db->soa_storage, i); m; m = m->next) {
+    for (size_t i = 0; i < rows->count; i++) {
+        if (soa_storage_is_deleted(rows, i)) continue;
+        for (const GV_Metadata *m = soa_storage_get_metadata(rows, i); m; m = m->next) {
             if (!m->key || !m->value || strcmp(m->key, "chunk_id") != 0) continue;
             size_t existing;
             if (point_id_get(db->id_map, m->value, &existing) != 0) {
@@ -952,17 +975,79 @@ static void db_recover_id_map(GV_Database *db) {
     }
 }
 
+typedef struct DbOpenPath {
+    char *path;
+    struct DbOpenPath *next;
+} DbOpenPath;
+
+static pthread_mutex_t g_db_open_paths_lock = PTHREAD_MUTEX_INITIALIZER;
+static DbOpenPath *g_db_open_paths = NULL;
+
+/** @brief Claim @p canonical in the in-process registry of open database files; -1 when already claimed. */
+static int db_open_path_claim(const char *canonical) {
+    pthread_mutex_lock(&g_db_open_paths_lock);
+    for (DbOpenPath *e = g_db_open_paths; e != NULL; e = e->next) {
+        if (strcmp(e->path, canonical) == 0) {
+            pthread_mutex_unlock(&g_db_open_paths_lock);
+            return -1;
+        }
+    }
+    DbOpenPath *e = (DbOpenPath *)gv_alloc(sizeof(DbOpenPath));
+    char *copy = gv_dup_cstr(canonical);
+    if (e == NULL || copy == NULL) {
+        gv_free(e);
+        gv_free(copy);
+        pthread_mutex_unlock(&g_db_open_paths_lock);
+        return -2;
+    }
+    e->path = copy;
+    e->next = g_db_open_paths;
+    g_db_open_paths = e;
+    pthread_mutex_unlock(&g_db_open_paths_lock);
+    return 0;
+}
+
+/** @brief Release a registry entry taken by db_open_path_claim. */
+static void db_open_path_release(const char *canonical) {
+    if (canonical == NULL) return;
+    pthread_mutex_lock(&g_db_open_paths_lock);
+    for (DbOpenPath **pp = &g_db_open_paths; *pp != NULL; pp = &(*pp)->next) {
+        if (strcmp((*pp)->path, canonical) == 0) {
+            DbOpenPath *e = *pp;
+            *pp = e->next;
+            gv_free(e->path);
+            gv_free(e);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_db_open_paths_lock);
+}
+
+/** @brief Canonical (absolute, symlink-free) form of @p path, which must exist; gv_free the result. */
+static char *db_canonical_path(const char *path) {
+#ifdef _WIN32
+    char buf[_MAX_PATH];
+    if (_fullpath(buf, path, sizeof(buf)) == NULL) return NULL;
+    for (char *c = buf; *c; ++c) {
+        if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+    }
+    return gv_dup_cstr(buf);
+#else
+    char *r = realpath(path, NULL);
+    if (r == NULL) return NULL;
+    char *copy = gv_dup_cstr(r);
+    gv_libc_free(r);
+    return copy;
+#endif
+}
+
 /**
- * @brief Take a cross-process write lock on "<filepath>.lock".
- * @param out_path Receives the lock file path on success.
- * @return Lock fd, -1 if locking is unavailable, -2 if another process holds it.
+ * @brief Lock "<filepath>.lock" against other processes (OFD lock where available) and other handles in this process.
+ * @param out_path Receives the canonical lock-file path (the registry key) on success.
+ * @return Lock fd (0 on Windows), -1 if locking is unavailable, -2 if the database is already open.
  */
 static int db_file_lock_acquire(const char *filepath, char **out_path) {
     *out_path = NULL;
-#ifdef _WIN32
-    (void)filepath;
-    return -1;
-#else
     size_t n = strlen(filepath);
     char *path = (char *)gv_alloc(n + sizeof(".lock"));
     if (path == NULL) {
@@ -970,24 +1055,72 @@ static int db_file_lock_acquire(const char *filepath, char **out_path) {
     }
     memcpy(path, filepath, n);
     memcpy(path + n, ".lock", sizeof(".lock"));
+#ifdef _WIN32
+    FILE *lf = fopen(path, "ab");
+    if (lf == NULL) {
+        gv_free(path);
+        return -1;
+    }
+    fclose(lf);
+    char *canonical = db_canonical_path(path);
+    gv_free(path);
+    if (canonical == NULL) return -1;
+    int claim = db_open_path_claim(canonical);
+    if (claim != 0) {
+        gv_free(canonical);
+        return claim == -1 ? -2 : -1;
+    }
+    *out_path = canonical;
+    return 0;
+#else
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) {
         gv_free(path);
         return -1;
     }
+    char *canonical = db_canonical_path(path);
+    gv_free(path);
+    if (canonical == NULL) {
+        close(fd);
+        return -1;
+    }
+    int claim = db_open_path_claim(canonical);
+    if (claim != 0) {
+        close(fd);
+        gv_free(canonical);
+        return claim == -1 ? -2 : -1;
+    }
     struct flock fl;
     memset(&fl, 0, sizeof(fl));
     fl.l_type = F_WRLCK;
     fl.l_whence = SEEK_SET;
-    if (fcntl(fd, F_SETLK, &fl) != 0) {
+#ifdef F_OFD_SETLK
+    int rc = fcntl(fd, F_OFD_SETLK, &fl);
+    if (rc != 0 && errno == EINVAL) rc = fcntl(fd, F_SETLK, &fl);
+#else
+    int rc = fcntl(fd, F_SETLK, &fl);
+#endif
+    if (rc != 0) {
         int busy = (errno == EACCES || errno == EAGAIN);
         close(fd);
-        gv_free(path);
+        db_open_path_release(canonical);
+        gv_free(canonical);
         return busy ? -2 : -1;
     }
-    *out_path = path;
+    *out_path = canonical;
     return fd;
 #endif
+}
+
+/** @brief Drop the file lock and registry entry taken by db_file_lock_acquire. */
+static void db_file_lock_release(int fd, char *canonical) {
+#ifndef _WIN32
+    if (fd >= 0) close(fd);
+#else
+    (void)fd;
+#endif
+    db_open_path_release(canonical);
+    gv_free(canonical);
 }
 
 typedef struct {
@@ -1057,7 +1190,7 @@ static int db_create_fresh_index(GV_Database *db, const char *filepath, const Db
             break;
         }
         case GV_INDEX_TYPE_RABITQ: {
-            GV_RaBitQConfig d = {.seed = 42, .rerank_factor = 4};
+            GV_RaBitQConfig d = {.seed = 42, .rerank_factor = 0};
             db->hnsw_index = rabitq_create(dim, &d, db->soa_storage);
             break;
         }
@@ -1078,7 +1211,7 @@ static GV_Database *db_open_without_snapshot(GV_Database *db, const char *filepa
         return NULL;
     }
     if (db->wal_path != NULL) {
-        db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
+        db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
         if (db->wal == NULL) {
             GV_LOG_ERROR("db_open: wal_open failed for '%s' (errno=%d)",
                          db->wal_path, errno);
@@ -1108,17 +1241,14 @@ static GV_Database *db_open_locked(const char *filepath, size_t dimension, GV_In
     if (filepath != NULL) {
         lock_fd = db_file_lock_acquire(filepath, &lock_path);
         if (lock_fd == -2) {
-            GV_LOG_ERROR("db_open: '%s' is already open in another process", filepath);
+            GV_LOG_ERROR("db_open: '%s' is already open (another handle or process holds it)", filepath);
             return NULL;
         }
     }
     GV_Database *db = db_open_impl(filepath, dimension, index_type, cfg);
     if (lock_fd >= 0) {
         if (db == NULL) {
-#ifndef _WIN32
-            close(lock_fd);
-#endif
-            gv_free(lock_path);
+            db_file_lock_release(lock_fd, lock_path);
         } else {
             db->file_lock_fd = lock_fd;
             db->file_lock_path = lock_path;
@@ -1141,6 +1271,179 @@ static void db_rwlock_init_writer_pref(pthread_rwlock_t *lock) {
 #endif
     pthread_rwlock_init(lock, &attr);
     pthread_rwlockattr_destroy(&attr);
+}
+
+/** @brief Highest snapshot format version this build reads (v8 adds the pending-delete list). */
+#define GV_DB_SNAPSHOT_MAX_VERSION 8u
+
+/** @brief Read and validate a snapshot header, index type and whole-file CRC; leaves @p in at the index payload. */
+static int db_read_snapshot_prelude(FILE *in, const char *what, size_t dimension, GV_IndexType index_type,
+                                    uint32_t *dim_out, uint64_t *count_out, uint32_t *version_out,
+                                    uint64_t *gen_out) {
+    if (db_read_header(in, dim_out, count_out, version_out, gen_out) != 0) {
+        GV_LOG_ERROR("db_open: failed to read/validate header of '%s' (truncated or corrupt)", what);
+        return -1;
+    }
+    if (dimension != 0 && dimension != (size_t)*dim_out) {
+        GV_LOG_ERROR("db_open: dimension mismatch for '%s' - requested %zu but file has %u",
+                     what, dimension, *dim_out);
+        return -1;
+    }
+    uint32_t version = *version_out;
+    if (version < 1 || version > GV_DB_SNAPSHOT_MAX_VERSION) {
+        GV_LOG_ERROR("db_open: unsupported snapshot version %u in '%s' (supported: 1-%u)",
+                     version, what, GV_DB_SNAPSHOT_MAX_VERSION);
+        return -1;
+    }
+    uint32_t file_index_type = GV_INDEX_TYPE_KDTREE;
+    if (version >= 2 && read_uint32(in, &file_index_type) != 0) return -1;
+
+    if (version >= 3) {
+        long resume_pos = ftell(in);
+        long end_pos = -1;
+        uint32_t stored_crc = 0;
+        if (resume_pos < 0 || fseek(in, 0, SEEK_END) != 0 || (end_pos = ftell(in)) < 4 ||
+            fseek(in, end_pos - (long)sizeof(uint32_t), SEEK_SET) != 0 ||
+            read_uint32(in, &stored_crc) != 0 || fseek(in, 0, SEEK_SET) != 0) {
+            return -1;
+        }
+        uint32_t crc = gv_crc32_init();
+        char crcbuf[65536];
+        long remaining = end_pos - (long)sizeof(uint32_t);
+        while (remaining > 0) {
+            size_t chunk = (remaining > (long)sizeof(crcbuf)) ? sizeof(crcbuf) : (size_t)remaining;
+            if (fread(crcbuf, 1, chunk, in) != chunk) return -1;
+            crc = gv_crc32_update(crc, crcbuf, chunk);
+            remaining -= (long)chunk;
+        }
+        crc = gv_crc32_finish(crc);
+        if (crc != stored_crc) {
+            GV_LOG_ERROR("db_open: CRC mismatch in '%s' - computed 0x%08x, stored 0x%08x (corrupt snapshot)",
+                         what, crc, stored_crc);
+            return -1;
+        }
+        if (fseek(in, resume_pos, SEEK_SET) != 0) return -1;
+    }
+
+    if (file_index_type != (uint32_t)index_type) {
+        GV_LOG_ERROR("db_open: index-type mismatch for '%s' - file has %u, requested %d",
+                     what, file_index_type, (int)index_type);
+        return -1;
+    }
+    return 0;
+}
+
+/** @brief Load the index payload of a validated snapshot into @p db (one dispatch for file and memory opens). */
+static int db_load_index_payload(GV_Database *db, FILE *in, uint32_t version, uint64_t file_count,
+                                 const char *ivfdisk_data_dir) {
+    void *loaded = NULL;
+    int rc = -1;
+    switch (db->index_type) {
+        case GV_INDEX_TYPE_KDTREE:
+            return db->soa_storage != NULL
+                       ? kdtree_load_recursive(&db->root, db->soa_storage, in, db->dimension, version)
+                       : -1;
+        case GV_INDEX_TYPE_HNSW:
+            rc = gv_hnsw_load(&loaded, in, db->dimension, version, db->soa_storage);
+            if (rc != 0 && loaded) gv_hnsw_destroy(loaded);
+            break;
+        case GV_INDEX_TYPE_IVFPQ:
+            rc = gv_ivfpq_load(&loaded, in, db->dimension, version);
+            if (rc != 0 && loaded) gv_ivfpq_destroy(loaded);
+            break;
+        case GV_INDEX_TYPE_SPARSE: {
+            GV_SparseIndex *sp = NULL;
+            if (sparse_index_load(&sp, in, db->dimension, (size_t)file_count, version) != 0) return -1;
+            db->sparse_index = sp;
+            return 0;
+        }
+        case GV_INDEX_TYPE_FLAT:
+            rc = flat_load(&loaded, in, db->dimension, version, db->soa_storage);
+            if (rc != 0 && loaded) flat_destroy(loaded);
+            break;
+        case GV_INDEX_TYPE_IVFFLAT:
+            rc = ivfflat_load(&loaded, in, db->dimension, version);
+            if (rc != 0 && loaded) ivfflat_destroy(loaded);
+            break;
+        case GV_INDEX_TYPE_IVFSQ8:
+            rc = ivfsq8_load(&loaded, in, db->dimension, version);
+            if (rc != 0 && loaded) ivfsq8_destroy(loaded);
+            break;
+        case GV_INDEX_TYPE_IVFTURBOQUANT:
+            rc = ivfturboquant_load(&loaded, in, db->dimension, version);
+            if (rc != 0 && loaded) ivfturboquant_destroy(loaded);
+            break;
+        case GV_INDEX_TYPE_PQ:
+            rc = pq_load(&loaded, in, db->dimension, version);
+            if (rc != 0 && loaded) pq_destroy(loaded);
+            break;
+        case GV_INDEX_TYPE_LSH:
+            rc = lsh_load(&loaded, in, db->dimension, version, db->soa_storage);
+            if (rc != 0 && loaded) lsh_destroy(loaded);
+            break;
+        case GV_INDEX_TYPE_RABITQ:
+            rc = rabitq_load(&loaded, in, db->dimension, version, db->soa_storage);
+            if (rc != 0 && loaded) rabitq_destroy(loaded);
+            break;
+        case GV_INDEX_TYPE_IVFDISK: {
+            if (db->soa_storage == NULL || ivfdisk_data_dir == NULL || ivfdisk_data_dir[0] == '\0') {
+                return -1;
+            }
+            GV_IVFDiskIndex *idx = NULL;
+            if (ivfdisk_load(&idx, in, db->dimension, ivfdisk_data_dir, version) != 0 ||
+                soa_storage_load(db->soa_storage, in, version) != 0) {
+                if (idx) ivfdisk_destroy(idx);
+                return -1;
+            }
+            db->hnsw_index = idx;
+            return 0;
+        }
+        case GV_INDEX_TYPE_DISKANN:
+            if (db->soa_storage == NULL || soa_storage_load(db->soa_storage, in, version) != 0 ||
+                db_diskann_create_index(db, db->dimension, db->filepath) != 0 ||
+                db_diskann_rebuild_from_soa(db) != 0) {
+                return -1;
+            }
+            return 0;
+        default:
+            return -1;
+    }
+    if (rc != 0) return -1;
+    db->hnsw_index = loaded;
+    return 0;
+}
+
+/** @brief Read the v8 pending-delete list and tombstone those rows (rows deleted by a committed txn not yet GC'd). */
+static int db_load_pending_deletes(GV_Database *db, FILE *in, uint32_t version) {
+    if (version < 8) return 0;
+    uint64_t n = 0;
+    if (read_u64(in, &n) != 0) return -1;
+    GV_SoAStorage *rows = db_row_store(db);
+    if (n > 0 && (rows == NULL || n > rows->count)) return -1;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t slot = 0;
+        if (read_u64(in, &slot) != 0 || slot >= rows->count) return -1;
+        if (soa_storage_is_deleted(rows, (size_t)slot) == 0 &&
+            db_delete_slot_locked(db, (size_t)slot) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/** @brief Shared tail of every snapshot load: pending deletes, row count, metadata index. */
+static int db_finish_snapshot_load(GV_Database *db, FILE *in, uint32_t version, uint64_t file_count) {
+    if (db_load_pending_deletes(db, in, version) != 0) {
+        GV_LOG_ERROR("db_open: corrupt pending-delete list in snapshot");
+        return -1;
+    }
+    if (db->index_type == GV_INDEX_TYPE_KDTREE || db->index_type == GV_INDEX_TYPE_SPARSE) {
+        db->count = (size_t)file_count;
+    } else {
+        db_refresh_count(db);
+    }
+    if (db_row_store(db) != NULL) db_rebuild_metadata_index_from_soa(db);
+    return 0;
 }
 
 static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_IndexType index_type,
@@ -1240,7 +1543,7 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
             return NULL;
         }
         if (db->wal_path != NULL) {
-            db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
+            db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
         }
         return db;
     }
@@ -1269,322 +1572,42 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
     uint32_t file_dim = 0;
     uint64_t file_count = 0;
     uint32_t file_version = 0;
-    if (db_read_header(in, &file_dim, &file_count, &file_version, &db->checkpoint_gen) != 0) {
-        /* db->hnsw_index is NULL here (all in-memory create branches are
-         * guarded by filepath==NULL and did not run on this load path), so
-         * db_free_open_failure's db_destroy_indexes is a no-op; the helper also
-         * frees soa_storage which the old manual cleanup leaked. */
-        GV_LOG_ERROR("db_open: failed to read/validate header of '%s' (truncated or corrupt)",
-                     filepath);
+    char ivfdisk_dir[1024];
+    const char *ivfdisk_data_dir = NULL;
+    if (db->index_type == GV_INDEX_TYPE_IVFDISK) {
+        const char *cfg_dir = (cfg != NULL && cfg->ivfdisk != NULL) ? cfg->ivfdisk->data_dir : NULL;
+        int w = (cfg_dir != NULL && *cfg_dir) ? snprintf(ivfdisk_dir, sizeof(ivfdisk_dir), "%s", cfg_dir)
+                                              : snprintf(ivfdisk_dir, sizeof(ivfdisk_dir), "%s.ivfdisk", filepath);
+        if (w > 0 && (size_t)w < sizeof(ivfdisk_dir)) ivfdisk_data_dir = ivfdisk_dir;
+    }
+    if (db_read_snapshot_prelude(in, filepath, dimension, db->index_type, &file_dim, &file_count,
+                                 &file_version, &db->checkpoint_gen) != 0) {
         fclose(in);
         db_free_open_failure(db);
         return NULL;
     }
-
-    if (dimension != 0 && dimension != (size_t)file_dim) {
-        GV_LOG_ERROR("db_open: dimension mismatch for '%s' - requested %zu but file has %u",
-                     filepath, dimension, file_dim);
-        fclose(in);
-        db_free_open_failure(db);
-        return NULL;
-    }
-
     db->dimension = (size_t)file_dim;
-
-    if (file_version < 1 || file_version > 7) {
-        /* db->hnsw_index is NULL on the load path (create branches guarded by
-         * filepath==NULL); db_free_open_failure is a safe no-op for indexes and
-         * frees soa_storage that the old manual cleanup leaked. */
-        GV_LOG_ERROR("db_open: unsupported snapshot version %u in '%s' (supported: 1-7)",
-                     file_version, filepath);
+    if (db_load_index_payload(db, in, file_version, file_count, ivfdisk_data_dir) != 0 ||
+        db_finish_snapshot_load(db, in, file_version, file_count) != 0) {
+        GV_LOG_ERROR("db_open: loading the index payload of '%s' failed", filepath);
         fclose(in);
         db_free_open_failure(db);
         return NULL;
     }
-
-    uint32_t file_index_type = GV_INDEX_TYPE_KDTREE;
-    if (file_version >= 2) {
-        if (read_uint32(in, &file_index_type) != 0) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-    }
-
-    /* Verify the trailing whole-file CRC BEFORE parsing the (untrusted) index
-     * payload, so a corrupt file is rejected without allocating/parsing based
-     * on attacker-controlled bytes. Versions < 3 predate the CRC and are
-     * skipped for backward compatibility. */
-    if (file_version >= 3) {
-        long resume_pos = ftell(in);
-        if (resume_pos < 0) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        if (fseek(in, 0, SEEK_END) != 0) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        long end_pos = ftell(in);
-        if (end_pos < 4 || fseek(in, end_pos - (long)sizeof(uint32_t), SEEK_SET) != 0) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        uint32_t stored_crc = 0;
-        if (read_uint32(in, &stored_crc) != 0 || fseek(in, 0, SEEK_SET) != 0) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        uint32_t crc = gv_crc32_init();
-        char crcbuf[65536];
-        long remaining = end_pos - (long)sizeof(uint32_t);
-        while (remaining > 0) {
-            size_t chunk = (remaining > (long)sizeof(crcbuf)) ? sizeof(crcbuf) : (size_t)remaining;
-            if (fread(crcbuf, 1, chunk, in) != chunk) {
-                fclose(in);
-                db_free_open_failure(db);
-                return NULL;
-            }
-            crc = gv_crc32_update(crc, crcbuf, chunk);
-            remaining -= (long)chunk;
-        }
-        crc = gv_crc32_finish(crc);
-        if (crc != stored_crc) {
-            GV_LOG_ERROR("db_open: CRC mismatch in '%s' - computed 0x%08x, stored 0x%08x (corrupt snapshot)",
-                         filepath, crc, stored_crc);
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        /* CRC valid: rewind to where index parsing should resume. */
-        if (fseek(in, resume_pos, SEEK_SET) != 0) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-    }
-
-    if (file_index_type != db->index_type) {
-        /* db->hnsw_index is NULL on the load path; helper is a safe no-op for
-         * indexes and frees soa_storage. */
-        GV_LOG_ERROR("db_open: index-type mismatch for '%s' - file has %u, requested %d",
-                     filepath, file_index_type, (int)db->index_type);
-        fclose(in);
-        db_free_open_failure(db);
-        return NULL;
-    }
-
-    if (db->index_type == GV_INDEX_TYPE_KDTREE) {
-        if (db->soa_storage == NULL) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        if (kdtree_load_recursive(&(db->root), db->soa_storage, in, db->dimension, file_version) != 0) {
-            /* Partially-built tree lives in db->root; db_destroy_indexes frees
-             * it (KDTREE branch) so drop the manual kdtree_destroy_recursive. */
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db_rebuild_metadata_index_from_soa(db);
-    } else if (db->index_type == GV_INDEX_TYPE_HNSW) {
-        void *loaded_index = NULL;
-        if (gv_hnsw_load(&loaded_index, in, db->dimension, file_version,
-                         db->soa_storage) != 0) {
-            /* Keep the LOCAL loaded_index destroy (the helper doesn't know about
-             * it). db->hnsw_index is NULL here, so the helper's index destroy is
-             * a no-op. */
-            fclose(in);
-            if (loaded_index) gv_hnsw_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        if (db->hnsw_index != NULL) {
-            gv_hnsw_destroy(db->hnsw_index);
-        }
-        db->hnsw_index = loaded_index;
-        db->count = gv_hnsw_count(db->hnsw_index);
-        db_rebuild_metadata_index_from_soa(db);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFPQ) {
-        void *loaded_index = NULL;
-        if (gv_ivfpq_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) gv_ivfpq_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = gv_ivfpq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_SPARSE) {
-        GV_SparseIndex *loaded_index = NULL;
-        if (sparse_index_load(&loaded_index, in, db->dimension, (size_t)file_count, file_version) != 0) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->sparse_index = loaded_index;
-        db->count = (size_t)file_count;
-    } else if (db->index_type == GV_INDEX_TYPE_FLAT) {
-        void *loaded_index = NULL;
-        if (flat_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) flat_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = flat_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFFLAT) {
-        void *loaded_index = NULL;
-        if (ivfflat_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) ivfflat_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = ivfflat_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFSQ8) {
-        void *loaded_index = NULL;
-        if (ivfsq8_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) ivfsq8_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = ivfsq8_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFTURBOQUANT) {
-        void *loaded_index = NULL;
-        if (ivfturboquant_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) ivfturboquant_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = ivfturboquant_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_PQ) {
-        void *loaded_index = NULL;
-        if (pq_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) pq_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = pq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_LSH) {
-        void *loaded_index = NULL;
-        if (lsh_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) lsh_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = lsh_count(db->hnsw_index);
-
-    } else if (db->index_type == GV_INDEX_TYPE_RABITQ) {
-        void *loaded_index = NULL;
-        if (rabitq_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) rabitq_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = rabitq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFDISK) {
-        if (db->soa_storage == NULL) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        char data_dir[1024];
-        if (cfg != NULL && cfg->ivfdisk != NULL && cfg->ivfdisk->data_dir && *cfg->ivfdisk->data_dir) {
-            if (snprintf(data_dir, sizeof(data_dir), "%s", cfg->ivfdisk->data_dir) >= (int)sizeof(data_dir)) {
-                fclose(in);
-                db_free_open_failure(db);
-                return NULL;
-            }
-        } else if (db->filepath == NULL ||
-            snprintf(data_dir, sizeof(data_dir), "%s.ivfdisk", db->filepath) >= (int)sizeof(data_dir)) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        GV_IVFDiskIndex *loaded_index = NULL;
-        if (ivfdisk_load(&loaded_index, in, db->dimension, data_dir, file_version) != 0 ||
-            soa_storage_load(db->soa_storage, in, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) ivfdisk_destroy(loaded_index);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = soa_storage_count(db->soa_storage);
-    } else if (db->index_type == GV_INDEX_TYPE_DISKANN) {
-        if (db->soa_storage == NULL ||
-            soa_storage_load(db->soa_storage, in, file_version) != 0 ||
-            db_diskann_create_index(db, db->dimension, db->filepath) != 0 ||
-            db_diskann_rebuild_from_soa(db) != 0) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->count = soa_storage_count(db->soa_storage);
-    } else {
-        fclose(in);
-        db_free_open_failure(db);
-        return NULL;
-    }
-
-    /* Whole-file CRC was already verified before index parsing (see above). */
-
     if (fclose(in) != 0) {
-        in = NULL;  /* stream already closed; avoid double fclose in load_fail */
+        in = NULL;
         goto load_fail;
     }
     in = NULL;
 
-    if (db->index_type == GV_INDEX_TYPE_KDTREE) {
-        db->count = file_count;
-    } else if (db->index_type == GV_INDEX_TYPE_HNSW) {
-        db->count = gv_hnsw_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFPQ) {
-        db->count = gv_ivfpq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_FLAT) {
-        db->count = flat_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFFLAT) {
-        db->count = ivfflat_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFSQ8) {
-        db->count = ivfsq8_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFTURBOQUANT) {
-        db->count = ivfturboquant_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_PQ) {
-        db->count = pq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_LSH) {
-        db->count = lsh_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_RABITQ) {
-        db->count = rabitq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFDISK) {
-        db->count = db->soa_storage ? soa_storage_count(db->soa_storage) : ivfdisk_count((GV_IVFDiskIndex *)db->hnsw_index);
-    }
-
     if (db->wal_path != NULL) {
-        db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
+        db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
         if (db->wal == NULL) {
             db_free_open_failure(db);
             return NULL;
         }
 
-        uint64_t wal_gen = wal_read_ckpt_gen(db->wal_path);
+        uint64_t wal_gen = wal_generation(db->wal);
         if (wal_gen < db->checkpoint_gen) {
             /* The WAL predates this snapshot (crash between snapshot publish and
              * WAL truncate): its records are already folded into the snapshot.
@@ -1593,8 +1616,7 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
              * WALs, so this never triggers there - behaviour is unchanged.) */
             GV_LOG_WARN("db_open: stale WAL (gen %llu < snapshot gen %llu) discarded",
                         (unsigned long long)wal_gen, (unsigned long long)db->checkpoint_gen);
-            if (wal_truncate(db->wal) != 0 ||
-                wal_write_ckpt_gen(db->wal_path, db->checkpoint_gen) != 0) {
+            if (wal_truncate_gen(db->wal, db->checkpoint_gen) != 0) {
                 GV_LOG_ERROR("db_open: could not reset stale WAL '%s'", db->wal_path);
                 wal_close(db->wal);
                 db->wal = NULL;
@@ -1727,12 +1749,11 @@ void db_close(GV_Database *db) {
      * rwlock/index teardown it depends on); nothing left to detach here. */
     pthread_mutex_destroy(&db->ab_mutex);
     gv_memory_fini(&db->memory_pool);
-#ifndef _WIN32
     if (db->file_lock_held) {
-        close(db->file_lock_fd);
+        db_file_lock_release(db->file_lock_fd, db->file_lock_path);
+    } else {
+        gv_free(db->file_lock_path);
     }
-#endif
-    gv_free(db->file_lock_path);
     gv_free(db->filepath);
     gv_free(db->wal_path);
     gv_free(db);
@@ -1744,65 +1765,9 @@ void db_close(GV_Database *db) {
  * everything that may have been allocated so far - soa_storage (bound via
  * gv_db_alloc), metadata_index, id_map, any loaded index - without touching the
  * success path. */
-static void db_open_from_memory_cleanup(GV_Database *db) {
-    if (db == NULL) {
-        return;
-    }
-    if (db->index_type == GV_INDEX_TYPE_KDTREE) {
-        kdtree_destroy_recursive(db->root);
-    } else if (db->index_type == GV_INDEX_TYPE_HNSW) {
-        gv_hnsw_destroy(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFPQ) {
-        gv_ivfpq_destroy(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_SPARSE) {
-        sparse_index_destroy(db->sparse_index);
-    } else if (db->index_type == GV_INDEX_TYPE_FLAT) {
-        flat_destroy(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFFLAT) {
-        ivfflat_destroy(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFSQ8) {
-        ivfsq8_destroy(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFTURBOQUANT) {
-        ivfturboquant_destroy(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_PQ) {
-        pq_destroy(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_LSH) {
-        lsh_destroy(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_RABITQ) {
-        rabitq_destroy(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFDISK) {
-        ivfdisk_destroy((GV_IVFDiskIndex *)db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_DISKANN) {
-        diskann_destroy((GV_DiskANNIndex *)db->hnsw_index);
-    }
-    if (db->soa_storage != NULL) {
-        soa_storage_destroy(db->soa_storage);
-    }
-    if (db->metadata_index != NULL) {
-        metadata_index_destroy(db->metadata_index);
-    }
-    if (db->id_map != NULL) {
-        point_id_destroy(db->id_map);
-    }
-    pthread_mutex_destroy(&db->compaction_mutex);
-    pthread_cond_destroy(&db->compaction_cond);
-    pthread_mutex_destroy(&db->resource_mutex);
-    gv_free(db->txn_active_versions);
-    pthread_mutex_destroy(&db->txn_mutex);
-    pthread_mutex_destroy(&db->save_mutex);
-    pthread_mutex_destroy(&db->retrain_mutex);
-    db_stats_fini(db);
-    pthread_mutex_destroy(&db->observability_mutex);
-    pthread_mutex_destroy(&db->ab_mutex);
-    gv_memory_fini(&db->memory_pool);
-    pthread_rwlock_destroy(&db->rwlock);
-    pthread_mutex_destroy(&db->wal_mutex);
-    gv_free(db);
-}
-
 static GV_Database *db_open_from_memory_impl(const void *data, size_t size,
                                                 size_t dimension, GV_IndexType index_type,
-                                                const char *ivfdisk_data_dir) {
+                                                const char *ivfdisk_data_dir, const char *ids_path) {
     if (data == NULL || size == 0) {
         return NULL;
     }
@@ -1861,7 +1826,7 @@ static GV_Database *db_open_from_memory_impl(const void *data, size_t size,
         index_type == GV_INDEX_TYPE_DISKANN) {
         db->soa_storage = soa_storage_create(dimension, 0);
         if (db->soa_storage == NULL) {
-            db_open_from_memory_cleanup(db);
+            db_free_open_failure(db);
             return NULL;
         }
         db_attach_soa_storage(db);
@@ -1869,248 +1834,36 @@ static GV_Database *db_open_from_memory_impl(const void *data, size_t size,
 
     FILE *in = fmemopen((void *)data, size, "rb");
     if (in == NULL) {
-        db_open_from_memory_cleanup(db);
+        db_free_open_failure(db);
         return NULL;
     }
 
     uint32_t file_dim = 0;
     uint64_t file_count = 0;
     uint32_t file_version = 0;
-    if (db_read_header(in, &file_dim, &file_count, &file_version, &db->checkpoint_gen) != 0) {
+    if (db_read_snapshot_prelude(in, "(memory snapshot)", dimension, db->index_type, &file_dim,
+                                 &file_count, &file_version, &db->checkpoint_gen) != 0) {
         fclose(in);
-        db_open_from_memory_cleanup(db);
-        return NULL;
-    }
-
-    if (dimension != 0 && dimension != (size_t)file_dim) {
-        fclose(in);
-        db_open_from_memory_cleanup(db);
+        db_free_open_failure(db);
         return NULL;
     }
     db->dimension = (size_t)file_dim;
-
-    if (file_version < 1 || file_version > 7) {
+    if (db_load_index_payload(db, in, file_version, file_count, ivfdisk_data_dir) != 0 ||
+        db_finish_snapshot_load(db, in, file_version, file_count) != 0) {
         fclose(in);
-        db_open_from_memory_cleanup(db);
+        db_free_open_failure(db);
         return NULL;
     }
-
-    uint32_t file_index_type = GV_INDEX_TYPE_KDTREE;
-    if (file_version >= 2) {
-        if (read_uint32(in, &file_index_type) != 0) {
-            fclose(in);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-    }
-
-    /* Verify the trailing whole-file CRC BEFORE parsing the (untrusted) index
-     * payload. Versions < 3 predate the CRC and are skipped. */
-    if (file_version >= 3) {
-        long resume_pos = ftell(in);
-        long end_pos = -1;
-        uint32_t stored_crc = 0;
-        int crc_ok = (resume_pos >= 0) &&
-                     (fseek(in, 0, SEEK_END) == 0) &&
-                     ((end_pos = ftell(in)) >= 4) &&
-                     (fseek(in, end_pos - (long)sizeof(uint32_t), SEEK_SET) == 0) &&
-                     (read_uint32(in, &stored_crc) == 0) &&
-                     (fseek(in, 0, SEEK_SET) == 0);
-        if (crc_ok) {
-            uint32_t crc = gv_crc32_init();
-            char crcbuf[65536];
-            long remaining = end_pos - (long)sizeof(uint32_t);
-            while (remaining > 0) {
-                size_t chunk = (remaining > (long)sizeof(crcbuf)) ? sizeof(crcbuf) : (size_t)remaining;
-                if (fread(crcbuf, 1, chunk, in) != chunk) {
-                    crc_ok = 0;
-                    break;
-                }
-                crc = gv_crc32_update(crc, crcbuf, chunk);
-                remaining -= (long)chunk;
-            }
-            if (crc_ok) {
-                crc = gv_crc32_finish(crc);
-                if (crc != stored_crc || fseek(in, resume_pos, SEEK_SET) != 0) {
-                    crc_ok = 0;
-                }
-            }
-        }
-        if (!crc_ok) {
-            fclose(in);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-    }
-
-    if (file_index_type != (uint32_t)db->index_type) {
-        fclose(in);
-        db_open_from_memory_cleanup(db);
-        return NULL;
-    }
-
-    if (db->index_type == GV_INDEX_TYPE_KDTREE) {
-        if (db->soa_storage == NULL) {
-            fclose(in);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        if (kdtree_load_recursive(&(db->root), db->soa_storage, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db_rebuild_metadata_index_from_soa(db);
-    } else if (db->index_type == GV_INDEX_TYPE_HNSW) {
-        void *loaded_index = NULL;
-        if (gv_hnsw_load(&loaded_index, in, db->dimension, file_version,
-                         db->soa_storage) != 0) {
-            fclose(in);
-            if (loaded_index) gv_hnsw_destroy(loaded_index);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = gv_hnsw_count(db->hnsw_index);
-        db_rebuild_metadata_index_from_soa(db);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFPQ) {
-        void *loaded_index = NULL;
-        if (gv_ivfpq_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) gv_ivfpq_destroy(loaded_index);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = gv_ivfpq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_SPARSE) {
-        GV_SparseIndex *loaded_index = NULL;
-        if (sparse_index_load(&loaded_index, in, db->dimension, (size_t)file_count, file_version) != 0) {
-            fclose(in);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->sparse_index = loaded_index;
-        db->count = (size_t)file_count;
-    } else if (db->index_type == GV_INDEX_TYPE_FLAT) {
-        void *loaded_index = NULL;
-        if (flat_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) flat_destroy(loaded_index);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = flat_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFFLAT) {
-        void *loaded_index = NULL;
-        if (ivfflat_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) ivfflat_destroy(loaded_index);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = ivfflat_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFSQ8) {
-        void *loaded_index = NULL;
-        if (ivfsq8_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) ivfsq8_destroy(loaded_index);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = ivfsq8_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFTURBOQUANT) {
-        void *loaded_index = NULL;
-        if (ivfturboquant_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) ivfturboquant_destroy(loaded_index);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = ivfturboquant_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_PQ) {
-        void *loaded_index = NULL;
-        if (pq_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) pq_destroy(loaded_index);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = pq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_LSH) {
-        void *loaded_index = NULL;
-        if (lsh_load(&loaded_index, in, db->dimension, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) lsh_destroy(loaded_index);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = lsh_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFDISK) {
-        if (db->soa_storage == NULL) {
-            fclose(in);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        GV_IVFDiskIndex *loaded_index = NULL;
-        if (ivfdisk_load(&loaded_index, in, db->dimension, ivfdisk_data_dir, file_version) != 0 ||
-            soa_storage_load(db->soa_storage, in, file_version) != 0) {
-            fclose(in);
-            if (loaded_index) ivfdisk_destroy(loaded_index);
-            db_open_from_memory_cleanup(db);
-            return NULL;
-        }
-        db->hnsw_index = loaded_index;
-        db->count = soa_storage_count(db->soa_storage);
-    } else if (db->index_type == GV_INDEX_TYPE_DISKANN) {
-        if (db->soa_storage == NULL ||
-            soa_storage_load(db->soa_storage, in, file_version) != 0 ||
-            db_diskann_create_index(db, db->dimension, db->filepath) != 0 ||
-            db_diskann_rebuild_from_soa(db) != 0) {
-            fclose(in);
-            db_free_open_failure(db);
-            return NULL;
-        }
-        db->count = soa_storage_count(db->soa_storage);
-    } else {
-        fclose(in);
-        db_open_from_memory_cleanup(db);
-        return NULL;
-    }
-
-    /* Whole-file CRC was already verified before index parsing (see above). */
-
     fclose(in);
 
-    if (db->index_type == GV_INDEX_TYPE_KDTREE) {
-        db->count = file_count;
-    } else if (db->index_type == GV_INDEX_TYPE_HNSW) {
-        db->count = gv_hnsw_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFPQ) {
-        db->count = gv_ivfpq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_FLAT) {
-        db->count = flat_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFFLAT) {
-        db->count = ivfflat_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFSQ8) {
-        db->count = ivfsq8_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFTURBOQUANT) {
-        db->count = ivfturboquant_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_PQ) {
-        db->count = pq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_LSH) {
-        db->count = lsh_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_RABITQ) {
-        db->count = rabitq_count(db->hnsw_index);
-    } else if (db->index_type == GV_INDEX_TYPE_IVFDISK) {
-        db->count = soa_storage_count(db->soa_storage);
+    if (ids_path != NULL) {
+        GV_PointIDMap *loaded = point_id_load(ids_path);
+        if (loaded != NULL) {
+            point_id_destroy(db->id_map);
+            db->id_map = loaded;
+        }
     }
+    db_recover_id_map(db);
 
     /* WAL is intentionally disabled for memory-backed snapshots. */
     return db;
@@ -2121,14 +1874,14 @@ GV_Database *db_open_from_memory(const void *data, size_t size,
     if (index_type == GV_INDEX_TYPE_IVFDISK) {
         return NULL;
     }
-    return db_open_from_memory_impl(data, size, dimension, index_type, NULL);
+    return db_open_from_memory_impl(data, size, dimension, index_type, NULL, NULL);
 }
 
 GV_Database *db_open_from_memory_ivfdisk(const void *data, size_t size,
                                             size_t dimension,
                                             const char *ivfdisk_data_dir) {
     return db_open_from_memory_impl(data, size, dimension,
-                                    GV_INDEX_TYPE_IVFDISK, ivfdisk_data_dir);
+                                    GV_INDEX_TYPE_IVFDISK, ivfdisk_data_dir, NULL);
 }
 
 GV_Database *db_open_mmap(const char *filepath, size_t dimension, GV_IndexType index_type) {
@@ -2154,12 +1907,10 @@ GV_Database *db_open_mmap(const char *filepath, size_t dimension, GV_IndexType i
         return NULL;
     }
 
-    GV_Database *db = NULL;
-    if (index_type == GV_INDEX_TYPE_IVFDISK) {
-        db = db_open_from_memory_ivfdisk(data, size, dimension, ivfdisk_data_dir);
-    } else {
-        db = db_open_from_memory(data, size, dimension, index_type);
-    }
+    char ids_path[1100];
+    int w = snprintf(ids_path, sizeof(ids_path), "%s.ids", filepath);
+    GV_Database *db = db_open_from_memory_impl(data, size, dimension, index_type, ivfdisk_data_dir,
+                                               (w > 0 && (size_t)w < sizeof(ids_path)) ? ids_path : NULL);
     mmap_close(mm);
     return db;
 }

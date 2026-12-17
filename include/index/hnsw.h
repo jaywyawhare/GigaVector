@@ -21,11 +21,11 @@ typedef struct {
     size_t M;              /**< Number of connections per node (default: 16, max GV_HNSW_MAX_M) */
     size_t efConstruction; /**< Candidate list size during construction (default: 200) */
     size_t efSearch;       /**< Candidate list size during search (default: 50) */
-    size_t maxLevel;       /**< Maximum level in hierarchy (auto-calculated if 0) */
+    size_t maxLevel;       /**< Maximum level in hierarchy (0 = derived from M to cover INT32_MAX nodes) */
     int use_binary_quant;  /**< Enable binary quantization for fast candidate selection (default: 0) */
     size_t quant_rerank;   /**< Number of candidates to rerank with exact distance (0 = disable, default: 0) */
-    int use_acorn;         /**< Enable ACORN-style extra exploration for filtered search (default: 0) */
-    size_t acorn_hops;     /**< ACORN exploration depth in hops (1-2; default: 1) */
+    int use_acorn;         /**< Filtered search also expands through filtered-out neighbours (default: 0) */
+    size_t acorn_hops;     /**< ACORN ef multiplier is acorn_hops + 1 (1-2; default: 1) */
     GV_DistanceType distance_type; /**< Distance metric for construction (default: EUCLIDEAN) */
 } GV_HNSWConfig;
 

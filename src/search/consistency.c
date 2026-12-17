@@ -97,10 +97,11 @@ GV_ConsistencyLevel consistency_get_default(const GV_ConsistencyManager *mgr)
     if (!mgr) {
         return GV_CONSISTENCY_STRONG;
     }
-    /* default_level is read atomically (single word); safe without lock for
-     * readers that tolerate a slightly stale value.  We cast away const to
-     * lock, but the logical constness is preserved. */
-    return mgr->default_level;
+    pthread_mutex_t *mu = (pthread_mutex_t *)&mgr->mutex;
+    pthread_mutex_lock(mu);
+    GV_ConsistencyLevel level = mgr->default_level;
+    pthread_mutex_unlock(mu);
+    return level;
 }
 
 /**

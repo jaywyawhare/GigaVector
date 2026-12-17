@@ -8,7 +8,7 @@ int db_evaluate_recall(const GV_Database *db, const float *queries, size_t nq,
                        GV_RecallReport *out) {
     if (!db || !queries || !out || nq == 0 || k == 0 || dim == 0) return -1;
     if (!db->soa_storage || dim != db->dimension) return -1;
-    size_t n = db_count_locked(db);
+    size_t n = db_count(db);
     if (n == 0) return -1;
     if (k > n) k = n;
 

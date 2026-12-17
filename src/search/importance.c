@@ -17,6 +17,7 @@
  * - MemoryBank (Zhong et al., 2024) "Enhancing LLMs with Long-Term Memory"
  */
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include "core/memory.h"
@@ -508,9 +509,10 @@ int importance_record_access(GV_AccessHistory *history,
                                  time_t timestamp,
                                  double relevance,
                                  int access_type) {
-    if (history == NULL) {
+    if (history == NULL || !isfinite(relevance)) {
         return -1;
     }
+    relevance = clamp(relevance, 0.0, 1.0);
 
     /* Expand capacity if needed */
     if (history->event_count >= history->event_capacity) {
@@ -577,40 +579,72 @@ void access_history_free(GV_AccessHistory *history) {
     memset(history, 0, sizeof(GV_AccessHistory));
 }
 
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} AhText;
+
+/** @brief Append printf-formatted text to @p t, growing it as needed; -1 on allocation or format failure. */
+static int ah_appendf(AhText *t, const char *fmt, ...) {
+    for (;;) {
+        va_list ap;
+        va_start(ap, fmt);
+        int n = gv_vsnprintf_c(t->data + t->len, t->cap - t->len, fmt, ap);
+        va_end(ap);
+        if (n < 0) return -1;
+        if ((size_t)n < t->cap - t->len) {
+            t->len += (size_t)n;
+            return 0;
+        }
+        size_t want = t->len + (size_t)n + 1;
+        size_t ncap = t->cap * 2 > want ? t->cap * 2 : want;
+        char *grown = (char *)gv_realloc(t->data, ncap);
+        if (grown == NULL) return -1;
+        t->data = grown;
+        t->cap = ncap;
+    }
+}
+
+/** @brief Clamp a relevance value into [0, 1], mapping non-finite input to 0. */
+static double ah_sanitize_relevance(double r) {
+    if (!isfinite(r)) return 0.0;
+    return clamp(r, 0.0, 1.0);
+}
+
 char *access_history_serialize(const GV_AccessHistory *history) {
     if (history == NULL) {
         return gv_dup_cstr("{}");
     }
 
-    size_t buffer_size = 256 + history->event_count * 100;
-    char *buffer = gv_alloc(buffer_size);
-    if (buffer == NULL) {
+    AhText t = { NULL, 0, 256 + history->event_count * 64 };
+    t.data = (char *)gv_alloc(t.cap);
+    if (t.data == NULL) {
         return NULL;
     }
 
-    int pos = gv_snprintf_c(buffer, buffer_size,
+    int rc = ah_appendf(&t,
         "{\"total_accesses\":%u,"
-        "\"last_access\":%ld,"
-        "\"avg_relevance\":%.4f,"
+        "\"last_access\":%lld,"
+        "\"avg_relevance\":%.17g,"
         "\"events\":[",
         history->total_accesses,
-        (long)history->last_access,
-        history->avg_relevance);
+        (long long)history->last_access,
+        ah_sanitize_relevance(history->avg_relevance));
 
-    for (size_t i = 0; i < history->event_count && pos < (int)buffer_size - 100; i++) {
-        if (i > 0) {
-            buffer[pos++] = ',';
-        }
-        pos += gv_snprintf_c(buffer + pos, buffer_size - pos,
-            "{\"ts\":%ld,\"rel\":%.4f,\"type\":%d}",
-            (long)history->events[i].timestamp,
-            history->events[i].relevance_at_access,
-            history->events[i].access_type);
+    for (size_t i = 0; i < history->event_count && rc == 0; i++) {
+        rc = ah_appendf(&t, "%s{\"ts\":%lld,\"rel\":%.17g,\"type\":%d}",
+                        i > 0 ? "," : "",
+                        (long long)history->events[i].timestamp,
+                        ah_sanitize_relevance(history->events[i].relevance_at_access),
+                        history->events[i].access_type);
     }
-
-    snprintf(buffer + pos, buffer_size - pos, "]}");
-
-    return buffer;
+    if (rc == 0) rc = ah_appendf(&t, "]}");
+    if (rc != 0) {
+        gv_free(t.data);
+        return NULL;
+    }
+    return t.data;
 }
 
 int access_history_deserialize(const char *json, GV_AccessHistory *history) {
@@ -629,12 +663,12 @@ int access_history_deserialize(const char *json, GV_AccessHistory *history) {
 
     p = strstr(json, "\"last_access\":");
     if (p) {
-        history->last_access = (time_t)strtol(p + 14, NULL, 10);
+        history->last_access = (time_t)strtoll(p + 14, NULL, 10);
     }
 
     p = strstr(json, "\"avg_relevance\":");
     if (p) {
-        history->avg_relevance = gv_strtod_c(p + 16, NULL);
+        history->avg_relevance = ah_sanitize_relevance(gv_strtod_c(p + 16, NULL));
     }
 
     p = strstr(json, "\"events\":[");
@@ -647,8 +681,8 @@ int access_history_deserialize(const char *json, GV_AccessHistory *history) {
                 const char *rel = strstr(p, "\"rel\":");
                 const char *type = strstr(p, "\"type\":");
 
-                if (ts) event.timestamp = (time_t)strtol(ts + 5, NULL, 10);
-                if (rel) event.relevance_at_access = gv_strtod_c(rel + 6, NULL);
+                if (ts) event.timestamp = (time_t)strtoll(ts + 5, NULL, 10);
+                if (rel) event.relevance_at_access = ah_sanitize_relevance(gv_strtod_c(rel + 6, NULL));
                 if (type) event.access_type = (int)strtol(type + 7, NULL, 10);
 
                 if (history->event_count >= history->event_capacity) {

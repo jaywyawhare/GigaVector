@@ -12,8 +12,7 @@ extern "C" {
 
 typedef enum {
     GV_MAINT_JOB_SPLIT = 0,
-    GV_MAINT_JOB_REASSIGN,
-    GV_MAINT_JOB_MERGE,
+    GV_MAINT_JOB_MERGE = 2,
     GV_MAINT_JOB_DEFRAG
 } GV_MaintenanceJobType;
 
@@ -40,13 +39,6 @@ void ivfdisk_maintenance_config_init(GV_IVFDiskMaintenanceConfig *config);
 int ivfdisk_maintenance_run(GV_IVFDiskIndex *index,
                             const GV_IVFDiskMaintenanceConfig *config,
                             GV_IVFDiskMaintenanceStats *stats);
-
-/**
- * Compact a head when live_ratio or segment count warrants it; caller holds the write lock.
- * @return 1 if merge ran, 0 if not needed, -1 on error.
- */
-int ivfdisk_maintenance_maybe_merge_head(GV_IVFDiskIndex *index, uint64_t head_id,
-                                         const GV_IVFDiskMaintenanceConfig *config);
 
 #ifdef __cplusplus
 }

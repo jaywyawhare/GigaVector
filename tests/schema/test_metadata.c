@@ -139,8 +139,28 @@ static int test_metadata_in_database(void) {
     return 0;
 }
 
+static int test_metadata_find(void) {
+    float v_data[3] = {1.0f, 2.0f, 3.0f};
+    GV_Vector *v = vector_create_from_data(3, v_data);
+    ASSERT(v != NULL, "vector creation");
+    ASSERT(vector_set_metadata(v, "alpha", "1") == 0, "set alpha");
+    ASSERT(vector_set_metadata(v, "beta", "2") == 0, "set beta");
+    ASSERT(vector_set_metadata(v, "alphabet", "3") == 0, "set alphabet");
+    const char *a = metadata_find(v->metadata, "alpha");
+    ASSERT(a != NULL && strcmp(a, "1") == 0, "find alpha");
+    const char *ab = metadata_find(v->metadata, "alphabet");
+    ASSERT(ab != NULL && strcmp(ab, "3") == 0, "find alphabet, not a prefix match");
+    ASSERT(metadata_find(v->metadata, "alp") == NULL, "missing key");
+    ASSERT(metadata_find(NULL, "alpha") == NULL, "empty list");
+    ASSERT(metadata_find(v->metadata, NULL) == NULL, "NULL key");
+    ASSERT(metadata_find(v->metadata, "") == NULL, "empty key absent");
+    vector_destroy(v);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
+    rc |= test_metadata_find();
     rc |= test_metadata_set_get();
     rc |= test_metadata_multiple_keys();
     rc |= test_metadata_update();

@@ -108,14 +108,22 @@ static inline size_t gv_hnsw_max_nb(const GV_HNSWIndex *index, size_t level) {
     return (level == 0) ? 2 * index->M : index->M;
 }
 
+/** What gv_hnsw_knn_internal writes per result besides id and distance. */
+enum {
+    GV_HNSW_OUT_IDS = 0,
+    GV_HNSW_OUT_VECTOR = 1,
+    GV_HNSW_OUT_VECTOR_META = 2
+};
+
 /**
  * @brief k-NN over the graph returning only live, allowed, metadata-matching nodes.
  * @param ef candidate list size (0 = index efSearch)
+ * @param out_mode GV_HNSW_OUT_IDS leaves result vectors NULL; the others attach a copy.
  * @return number of results written, or -1 on error.
  */
 int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size_t ef,
                          GV_DistanceType distance_type, const GV_IdBitmap *allowed,
                          const char *filter_key, const char *filter_value,
-                         int copy_metadata, GV_SearchResult *results);
+                         int out_mode, GV_SearchResult *results);
 
 #endif

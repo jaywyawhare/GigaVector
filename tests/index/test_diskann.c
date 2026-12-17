@@ -1085,9 +1085,7 @@ static int test_diskann_parallel_build(void) {
     return 0;
 }
 
-/* Consolidation: after deleting nodes, no live node's adjacency may still point
- * at a tombstone, and search must keep working. Verified via graph_edges, which
- * only sums live nodes' neighbour counts. */
+/** @brief Consolidate repairs edges around tombstones and keeps every live node reachable. */
 static int test_diskann_consolidate(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -1106,8 +1104,17 @@ static int test_diskann_consolidate(void) {
     ASSERT(diskann_consolidate(idx) == 0, "consolidate failed");
     ASSERT(diskann_get_stats(idx, &after) == 0, "stats after");
 
-    /* Scrubbing dead edges can only remove edges, never add them. */
-    ASSERT(after.graph_edges <= before.graph_edges, "consolidate only drops edges");
+    ASSERT(after.graph_edges > 0 && before.graph_edges > 0, "graph keeps its live edges");
+    ASSERT(after.deleted_vectors == before.deleted_vectors, "consolidate keeps tombstones");
+
+    size_t self_hits = 0, live = 0;
+    for (size_t i = 0; i < BUILD_COUNT; i++) {
+        if (i % 3 == 0) continue;
+        live++;
+        GV_DiskANNResult one[1];
+        if (diskann_search(idx, &data[i * DIM], DIM, 1, one) == 1 && one[0].index == i) self_hits++;
+    }
+    ASSERT(self_hits * 10 >= live * 9, "live nodes stay reachable after consolidate");
 
     /* Search still returns only live nodes. */
     float query[DIM];
@@ -1285,6 +1292,122 @@ static int test_diskann_update(void) {
     return 0;
 }
 
+/** @brief Gaussian sample from the shared PRNG. */
+static float rand_gauss(void) {
+    float u1 = rand_float(), u2 = rand_float();
+    if (u1 < 1e-7f) u1 = 1e-7f;
+    return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
+}
+
+#define CL_DIM 32
+#define CL_COUNT 3000
+#define CL_CLUSTERS 20
+
+/** @brief Clustered data at the default config and search beam reaches recall@10 >= 0.9. */
+static int test_diskann_clustered_recall(void) {
+    char path[512];
+    gv_test_make_temp_path(path, sizeof(path), "gv_diskann_clustered", ".bin");
+    GV_DiskANNConfig config;
+    diskann_config_init(&config);
+    config.data_path = path;
+    GV_DiskANNIndex *idx = diskann_create(CL_DIM, &config);
+    ASSERT(idx != NULL, "create failed");
+
+    float *data = (float *)malloc((size_t)CL_COUNT * CL_DIM * sizeof(float));
+    float *dist = (float *)malloc(CL_COUNT * sizeof(float));
+    ASSERT(data && dist, "alloc");
+    float centres[CL_CLUSTERS][CL_DIM];
+    rng_state = 1234;
+    for (int c = 0; c < CL_CLUSTERS; c++)
+        for (int j = 0; j < CL_DIM; j++) centres[c][j] = rand_float() * 20.0f - 10.0f;
+    for (int i = 0; i < CL_COUNT; i++)
+        for (int j = 0; j < CL_DIM; j++) data[i * CL_DIM + j] = centres[i % CL_CLUSTERS][j] + rand_gauss();
+    ASSERT(diskann_build(idx, data, CL_COUNT, CL_DIM) == 0, "build failed");
+
+    const size_t k = 10;
+    const int nq = 50;
+    size_t hits = 0;
+    for (int q = 0; q < nq; q++) {
+        float query[CL_DIM];
+        size_t base = ((size_t)q * 61u) % CL_COUNT;
+        for (int j = 0; j < CL_DIM; j++) query[j] = data[base * CL_DIM + j] + 0.5f * rand_gauss();
+        for (size_t i = 0; i < CL_COUNT; i++) dist[i] = brute_force_l2(query, &data[i * CL_DIM], CL_DIM);
+        size_t truth[10];
+        for (size_t r = 0; r < k; r++) {
+            size_t best = 0;
+            for (size_t i = 1; i < CL_COUNT; i++) if (dist[i] < dist[best]) best = i;
+            truth[r] = best;
+            dist[best] = INFINITY;
+        }
+        GV_DiskANNResult res[10];
+        int found = diskann_search(idx, query, CL_DIM, k, res);
+        for (int r = 0; r < found; r++)
+            for (size_t t = 0; t < k; t++)
+                if (res[r].index == truth[t]) { hits++; break; }
+    }
+    double recall = (double)hits / ((double)nq * (double)k);
+    fprintf(stderr, "  clustered recall@10 = %.3f\n", recall);
+    ASSERT(recall >= 0.9, "clustered recall@10 >= 0.9 at the default beam");
+
+    free(dist);
+    free(data);
+    diskann_destroy(idx);
+    remove(path);
+    return 0;
+}
+
+/** @brief A saved index whose first neighbour id points past the node count is rejected. */
+static int test_diskann_load_rejects_bad_neighbor(void) {
+    char path[512], data_path[512];
+    gv_test_make_temp_path(path, sizeof(path), "gv_diskann_badnbr", ".idx");
+    gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_badnbr", ".bin");
+    GV_DiskANNConfig config;
+    diskann_config_init(&config);
+    config.data_path = data_path;
+    GV_DiskANNIndex *idx = diskann_create(DIM, &config);
+    ASSERT(idx != NULL, "create failed");
+    float data[BUILD_COUNT * DIM];
+    generate_batch(data, BUILD_COUNT, DIM);
+    ASSERT(diskann_build(idx, data, BUILD_COUNT, DIM) == 0, "build failed");
+    ASSERT(diskann_save(idx, path) == 0, "save failed");
+    diskann_destroy(idx);
+
+    GV_DiskANNIndex *ok = diskann_load(path, &config);
+    ASSERT(ok != NULL, "intact file loads");
+    diskann_destroy(ok);
+
+    FILE *f = fopen(path, "r+b");
+    ASSERT(f != NULL, "reopen");
+    uint32_t u32[2];
+    uint64_t hdr[3];
+    float alpha;
+    uint64_t hdr2[4];
+    uint32_t flags[4];
+    ASSERT(fread(u32, sizeof(uint32_t), 2, f) == 2, "magic/version");
+    ASSERT(fread(hdr, sizeof(uint64_t), 3, f) == 3, "dim/count/degree");
+    ASSERT(fread(&alpha, sizeof(float), 1, f) == 1, "alpha");
+    ASSERT(fread(hdr2, sizeof(uint64_t), 4, f) == 4, "beams/sector/medoid");
+    ASSERT(fread(flags, sizeof(uint32_t), 4, f) == 4, "flags");
+    if (flags[3]) {
+        uint64_t pq[3];
+        ASSERT(fread(pq, sizeof(uint64_t), 3, f) == 3, "pq shape");
+        ASSERT(fseek(f, (long)(pq[0] * pq[1] * pq[2] * sizeof(float)), SEEK_CUR) == 0, "skip codebooks");
+    }
+    uint32_t deleted;
+    uint64_t nbr_count;
+    ASSERT(fread(&deleted, sizeof(deleted), 1, f) == 1, "node 0 deleted flag");
+    ASSERT(fread(&nbr_count, sizeof(nbr_count), 1, f) == 1 && nbr_count > 0, "node 0 has neighbours");
+    uint64_t bad = hdr[1] + 5;
+    ASSERT(fseek(f, 0, SEEK_CUR) == 0, "switch to write");
+    ASSERT(fwrite(&bad, sizeof(bad), 1, f) == 1, "corrupt neighbour id");
+    fclose(f);
+
+    ASSERT(diskann_load(path, &config) == NULL, "out-of-range neighbour id rejected");
+    remove(path);
+    remove(data_path);
+    return 0;
+}
+
 /* ---------- runner ---------- */
 
 typedef int (*test_fn)(void);
@@ -1320,6 +1443,8 @@ int main(void) {
         {"Testing diskann out-of-core concurrent search...", test_diskann_ooc_concurrent_search},
         {"Testing diskann range search...",             test_diskann_range_search},
         {"Testing diskann update...",                   test_diskann_update},
+        {"Testing diskann clustered recall...",         test_diskann_clustered_recall},
+        {"Testing diskann load rejects bad neighbour...", test_diskann_load_rejects_bad_neighbor},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

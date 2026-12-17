@@ -16,7 +16,7 @@ typedef struct {
     size_t nlist;      /**< Number of coarse centroids (inverted lists). */
     size_t m;          /**< Number of subquantizers (must divide dimension). */
     uint8_t nbits;     /**< Bits per subquantizer code (typically 8). */
-    size_t nprobe;     /**< Lists to probe during search (<= nlist). */
+    size_t nprobe;     /**< Lists to probe during search (0 = default 4, clamped to nlist). */
     size_t train_iters;/**< K-means iterations for coarse/PQ codebooks. */
     size_t default_rerank; /**< Default rerank pool size (0 to disable). */
     int use_cosine;     /**< Treat vectors as cosine (normalize query; LUT uses dot). */

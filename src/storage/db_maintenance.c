@@ -27,6 +27,7 @@ typedef SSIZE_T ssize_t;
 #include "core/utils.h"
 #include "storage/database.h"
 #include "storage/db_internal.h"
+#include "storage/tiered_storage.h"
 #include "storage/wal.h"
 #include "storage/soa_storage.h"
 #include "storage/value_store.h"
@@ -323,7 +324,7 @@ int db_replay_wal(GV_Database *db) {
     }
     db_refresh_count(db);
 
-    db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
+    db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
     if (db->wal == NULL) {
         GV_LOG_ERROR("db_replay_wal: wal_open failed for '%s' (errno=%d)", db->wal_path, errno);
         return -1;
@@ -337,41 +338,49 @@ int db_set_wal(GV_Database *db, const char *wal_path) {
         return -1;
     }
 
+    char *new_path = NULL;
+    if (wal_path != NULL) {
+        new_path = gv_dup_cstr(wal_path);
+        if (new_path == NULL) return -1;
+    }
+
+    pthread_rwlock_wrlock(&db->rwlock);
+    pthread_mutex_lock(&db->wal_mutex);
     if (db->wal) {
         wal_close(db->wal);
         db->wal = NULL;
     }
     gv_free(db->wal_path);
-    db->wal_path = NULL;
-
-    if (wal_path == NULL) {
-        return 0;
+    db->wal_path = new_path;
+    int rc = 0;
+    if (new_path != NULL) {
+        db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
+        if (db->wal == NULL) {
+            GV_LOG_ERROR("db_set_wal: wal_open failed for '%s' (errno=%d)", wal_path, errno);
+            gv_free(db->wal_path);
+            db->wal_path = NULL;
+            rc = -1;
+        }
     }
-
-    db->wal_path = gv_dup_cstr(wal_path);
-    if (db->wal_path == NULL) {
-        return -1;
-    }
-    db->wal = wal_open(db->wal_path, db->dimension, (uint32_t)db->index_type);
-    if (db->wal == NULL) {
-        GV_LOG_ERROR("db_set_wal: wal_open failed for '%s' (errno=%d)", wal_path, errno);
-        gv_free(db->wal_path);
-        db->wal_path = NULL;
-        return -1;
-    }
-    return 0;
+    pthread_mutex_unlock(&db->wal_mutex);
+    pthread_rwlock_unlock(&db->rwlock);
+    return rc;
 }
 
 void db_disable_wal(GV_Database *db) {
     if (db == NULL) {
         return;
     }
+    pthread_rwlock_wrlock(&db->rwlock);
+    pthread_mutex_lock(&db->wal_mutex);
     if (db->wal) {
         wal_close(db->wal);
         db->wal = NULL;
     }
     gv_free(db->wal_path);
     db->wal_path = NULL;
+    pthread_mutex_unlock(&db->wal_mutex);
+    pthread_rwlock_unlock(&db->rwlock);
 }
 
 int db_wal_dump(const GV_Database *db, FILE *out) {
@@ -592,8 +601,16 @@ int db_compact_soa_storage_locked(GV_Database *db) {
         point_id_destroy(db->id_map);
         db->id_map = new_ids;
     }
+    if (db->tiered_storage != NULL &&
+        tiered_storage_remap(db->tiered_storage, index_map, old_count, fresh->count) != 0) {
+        GV_LOG_WARN("db_compact: tier state remap failed - tier history reset");
+        tiered_storage_destroy(db->tiered_storage);
+        db->tiered_storage = tiered_storage_create(fresh->count);
+        if (db->tiered_storage == NULL) db->tiering_enabled = 0;
+    }
     gv_free(index_map);
     db->generation += 1;
+    __atomic_add_fetch(&db->compaction_epoch, 1, __ATOMIC_SEQ_CST);
     db_refresh_count(db);
 
     if (db->filepath != NULL && db_save_locked(db, db->filepath) != 0) {
@@ -602,10 +619,26 @@ int db_compact_soa_storage_locked(GV_Database *db) {
     }
     if (db->filepath == NULL && db->wal != NULL) {
         pthread_mutex_lock(&db->wal_mutex);
-        (void)wal_truncate(db->wal);
+        int trc = wal_truncate(db->wal);
         pthread_mutex_unlock(&db->wal_mutex);
+        if (trc != 0) {
+            GV_LOG_ERROR("db_compact: WAL truncate after compaction failed - WAL now rejects writes");
+            return -1;
+        }
     }
     return 0;
+}
+
+uint64_t db_compaction_epoch(const GV_Database *db) {
+    return db != NULL ? __atomic_load_n(&db->compaction_epoch, __ATOMIC_SEQ_CST) : 0;
+}
+
+int db_wal_failed(GV_Database *db) {
+    if (db == NULL) return 0;
+    pthread_rwlock_rdlock(&db->rwlock);
+    int failed = db->wal != NULL && wal_is_failed(db->wal);
+    pthread_rwlock_unlock(&db->rwlock);
+    return failed;
 }
 
 static int db_compact_wal(GV_Database *db) {
@@ -650,7 +683,7 @@ int db_compact(GV_Database *db) {
         return -1;
     }
 
-    gv_tls_arena_reset();
+    size_t arena_mark = gv_tls_arena_mark();
 
     pthread_rwlock_wrlock(&db->rwlock);
 
@@ -679,6 +712,7 @@ int db_compact(GV_Database *db) {
     }
 
     pthread_rwlock_unlock(&db->rwlock);
+    gv_tls_arena_rewind(arena_mark);
     return 0;
 }
 

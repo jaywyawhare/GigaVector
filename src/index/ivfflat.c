@@ -29,7 +29,9 @@ typedef struct {
     GV_IVFFlatList *lists;
     int trained;
     size_t total_count;
+    size_t live;
     size_t next_id;
+    GV_IVFLocMap loc;
 } GV_IVFFlatIndex;
 
 typedef struct {
@@ -87,16 +89,32 @@ static int ivfflat_list_append(GV_IVFFlatList *l, size_t dim, const float *data,
     return 0;
 }
 
-/** Remove row @p pos from @p l by moving the last row into its slot; metadata is not freed. */
-static void ivfflat_list_remove(GV_IVFFlatList *l, size_t dim, size_t pos) {
+/** Remove row @p pos of list @p li by moving the last row into its slot; metadata is not freed. */
+static void ivfflat_list_remove(GV_IVFFlatIndex *idx, size_t li, size_t pos) {
+    GV_IVFFlatList *l = &idx->lists[li];
+    size_t dim = idx->dimension;
     size_t last = l->size - 1;
     if (pos != last) {
         memcpy(l->data + pos * dim, l->data + last * dim, dim * sizeof(float));
         l->ids[pos] = l->ids[last];
         l->meta[pos] = l->meta[last];
         l->deleted[pos] = l->deleted[last];
+        idx->loc.loc[l->ids[pos]].slot = pos;
     }
     l->size--;
+}
+
+/** Append a row to list @p li and record its location; on failure nothing changes. */
+static int ivfflat_add(GV_IVFFlatIndex *idx, size_t li, const float *data, size_t id,
+                       GV_Metadata *meta, int deleted) {
+    GV_IVFFlatList *l = &idx->lists[li];
+    if (ivf_loc_reserve(&idx->loc, id) != 0) return -1;
+    if (ivfflat_list_append(l, idx->dimension, data, id, meta, deleted) != 0) return -1;
+    ivf_loc_set(&idx->loc, id, li, l->size - 1);
+    if (!deleted) idx->live++;
+    idx->total_count++;
+    if (id >= idx->next_id) idx->next_id = id + 1;
+    return 0;
 }
 
 /** List whose centroid is nearest @p vec, normalising first when the index is cosine. */
@@ -108,13 +126,12 @@ static size_t ivfflat_assign(const GV_IVFFlatIndex *idx, const float *centroids,
 
 /** Locate entry @p id; returns 0 and sets the list and position, or -1 when absent. */
 static int ivfflat_find(const GV_IVFFlatIndex *idx, size_t id, size_t *list, size_t *pos) {
-    for (size_t i = 0; i < idx->config.nlist; i++) {
-        const GV_IVFFlatList *l = &idx->lists[i];
-        for (size_t p = 0; p < l->size; ++p) {
-            if (l->ids[p] == id) { *list = i; *pos = p; return 0; }
-        }
-    }
-    return -1;
+    size_t li, p;
+    if (ivf_loc_get(&idx->loc, id, &li, &p) != 0) return -1;
+    if (li >= idx->config.nlist || p >= idx->lists[li].size || idx->lists[li].ids[p] != id) return -1;
+    *list = li;
+    *pos = p;
+    return 0;
 }
 
 void *ivfflat_create(size_t dimension, const GV_IVFFlatConfig *config) {
@@ -128,13 +145,12 @@ void *ivfflat_create(size_t dimension, const GV_IVFFlatConfig *config) {
         idx->config = *config;
     } else {
         idx->config.nlist = 64;
-        idx->config.nprobe = 4;
+        idx->config.nprobe = GV_IVF_DEFAULT_NPROBE;
         idx->config.train_iters = 15;
         idx->config.use_cosine = 0;
     }
     if (idx->config.nlist == 0) { gv_free(idx); return NULL; }
-    if (idx->config.nprobe == 0) idx->config.nprobe = 1;
-    if (idx->config.nprobe > idx->config.nlist) idx->config.nprobe = idx->config.nlist;
+    idx->config.nprobe = ivf_resolve_nprobe(idx->config.nprobe, idx->config.nlist);
 
     size_t cbytes;
     if (ivf_mul3_size(idx->config.nlist, dimension, sizeof(float), &cbytes) != 0) {
@@ -159,14 +175,21 @@ int ivfflat_train(void *index, const float *data, size_t count) {
 
     float *train_buf = ivf_prepare_training_buffer(data, count, idx->dimension,
                                                    idx->config.use_cosine);
-    if (!train_buf) return -1;
-    int rc = ivf_train_centroids(train_buf, count, idx->dimension, idx->config.nlist,
-                                 idx->config.train_iters, idx->centroids);
+    float *centroids = (float *)gv_alloc(idx->config.nlist * idx->dimension * sizeof(float));
+    int rc = (train_buf && centroids) ? ivf_train_centroids(train_buf, count, idx->dimension, idx->config.nlist,
+                                                            idx->config.train_iters, centroids) : -1;
     gv_free(train_buf);
-    if (rc != 0) return -1;
-
-    idx->trained = 1;
-    return 0;
+    if (rc == 0 && idx->total_count > 0) {
+        int was = idx->trained;
+        idx->trained = 1;
+        rc = ivfflat_apply_centroids(index, centroids, idx->config.nlist);
+        if (rc != 0) idx->trained = was;
+    } else if (rc == 0) {
+        memcpy(idx->centroids, centroids, idx->config.nlist * idx->dimension * sizeof(float));
+        idx->trained = 1;
+    }
+    gv_free(centroids);
+    return rc;
 }
 
 int ivfflat_insert(void *index, GV_Vector *vector) {
@@ -179,10 +202,7 @@ int ivfflat_insert(void *index, GV_Vector *vector) {
     size_t best = ivfflat_assign(idx, idx->centroids, vector->data, scratch);
     gv_free(scratch);
 
-    if (ivfflat_list_append(&idx->lists[best], idx->dimension, vector->data,
-                            idx->next_id, vector->metadata, 0) != 0) return -1;
-    idx->next_id++;
-    idx->total_count++;
+    if (ivfflat_add(idx, best, vector->data, idx->next_id, vector->metadata, 0) != 0) return -1;
     vector->metadata = NULL;
     vector_destroy(vector);
     return 0;
@@ -210,7 +230,7 @@ static void ivfflat_scan_list(const GV_IVFFlatIndex *idx, size_t li, const float
                                l->data + pend[2] * dim, l->data + pend[3] * dim,
                                dim, dt, &d[0], &d[1], &d[2], &d[3]);
         } else {
-            for (size_t j = 0; j < np; ++j) d[j] = ivf_vec_distance(q, l->data + pend[j] * dim, dim, dt);
+            for (size_t j = 0; j < np; ++j) d[j] = gv_distance_raw(q, l->data + pend[j] * dim, dim, dt);
         }
         for (size_t j = 0; j < np; ++j) {
             if (isnan(d[j]) || (range && d[j] > radius)) continue;
@@ -228,8 +248,7 @@ static int ivfflat_query(GV_IVFFlatIndex *idx, const GV_Vector *query, size_t ca
 
     size_t np = 0;
     size_t *probes = ivf_probe_lists(query->data, idx->centroids, idx->config.nlist, idx->dimension,
-                                     idx->config.nprobe, idx->config.use_cosine || dt == GV_DISTANCE_COSINE,
-                                     &np);
+                                     idx->config.nprobe, idx->config.use_cosine, dt, &np);
     GV_IVFFlatHeapItem *heap = (GV_IVFFlatHeapItem *)gv_alloc(cap * sizeof(GV_IVFFlatHeapItem));
     if (!probes || !heap) {
         gv_free(probes); gv_free(heap);
@@ -263,7 +282,7 @@ int ivfflat_search(void *index, const GV_Vector *query, size_t k,
     if (!index || !query || !query->data || !results) return -1;
     GV_IVFFlatIndex *idx = (GV_IVFFlatIndex *)index;
     if (!idx->trained || query->dimension != idx->dimension) return -1;
-    if (k == 0 || idx->total_count == 0) return 0;
+    if (k == 0 || idx->live == 0) return 0;
     return ivfflat_query(idx, query, k, 0, 0.0f, results, distance_type, filter_key, filter_value);
 }
 
@@ -275,7 +294,7 @@ int ivfflat_range_search(void *index, const GV_Vector *query, float radius,
     if (radius < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT) return -1;
     GV_IVFFlatIndex *idx = (GV_IVFFlatIndex *)index;
     if (!idx->trained || query->dimension != idx->dimension) return -1;
-    if (max_results == 0 || idx->total_count == 0) return 0;
+    if (max_results == 0 || idx->live == 0) return 0;
     return ivfflat_query(idx, query, max_results, 1, radius, results, distance_type,
                          filter_key, filter_value);
 }
@@ -292,23 +311,19 @@ void ivfflat_destroy(void *index) {
         for (size_t i = 0; i < idx->config.nlist; i++) ivfflat_list_free(&idx->lists[i]);
         gv_free(idx->lists);
     }
+    ivf_loc_free(&idx->loc);
     gv_free(idx->centroids);
     gv_free(idx);
 }
 
 size_t ivfflat_count(const void *index) {
-    if (!index) return 0;
-    const GV_IVFFlatIndex *idx = (const GV_IVFFlatIndex *)index;
-    size_t count = 0;
-    for (size_t i = 0; i < idx->config.nlist; i++) {
-        const GV_IVFFlatList *l = &idx->lists[i];
-        for (size_t p = 0; p < l->size; ++p) count += !l->deleted[p];
-    }
-    return count;
+    return index ? ((const GV_IVFFlatIndex *)index)->live : 0;
 }
 
 void ivfflat_set_nprobe(void *index, size_t nprobe) {
-    if (index) ((GV_IVFFlatIndex *)index)->config.nprobe = nprobe;
+    if (!index) return;
+    GV_IVFFlatIndex *idx = (GV_IVFFlatIndex *)index;
+    idx->config.nprobe = ivf_resolve_nprobe(nprobe, idx->config.nlist);
 }
 
 size_t ivfflat_get_nprobe(const void *index) {
@@ -322,6 +337,7 @@ int ivfflat_delete(void *index, size_t entry_index) {
     if (ivfflat_find(idx, entry_index, &li, &pos) != 0) return -1;
     if (idx->lists[li].deleted[pos]) return -1;
     idx->lists[li].deleted[pos] = 1;
+    idx->live--;
     return 0;
 }
 
@@ -345,9 +361,10 @@ int ivfflat_update(void *index, size_t entry_index, const float *new_data, size_
         memcpy(l->data + pos * dimension, new_data, dimension * sizeof(float));
         return 0;
     }
-    if (ivfflat_list_append(&idx->lists[target], dimension, new_data,
-                            entry_index, l->meta[pos], 0) != 0) return -1;
-    ivfflat_list_remove(l, dimension, pos);
+    GV_IVFFlatList *dst = &idx->lists[target];
+    if (ivfflat_list_append(dst, dimension, new_data, entry_index, l->meta[pos], 0) != 0) return -1;
+    ivf_loc_set(&idx->loc, entry_index, target, dst->size - 1);
+    ivfflat_list_remove(idx, li, pos);
     return 0;
 }
 
@@ -413,7 +430,6 @@ int ivfflat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version)
     if (!index) return -1;
     GV_IVFFlatIndex *idx = (GV_IVFFlatIndex *)index;
     idx->trained = (int)trained;
-    idx->next_id = (size_t)next_id;
 
     if (trained && fread(idx->centroids, sizeof(float), centroid_floats, in) != centroid_floats) {
         ivfflat_destroy(index);
@@ -433,19 +449,19 @@ int ivfflat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version)
         if (read_u32(in, &list_count) != 0) goto fail;
         for (uint32_t j = 0; j < list_count; j++) {
             uint32_t entry_id = 0, deleted = 0;
-            if (read_u32(in, &entry_id) != 0 || read_u32(in, &deleted) != 0) goto fail;
+            size_t dl, dp;
+            if (read_u32(in, &entry_id) != 0 || read_u32(in, &deleted) != 0 || deleted > 1) goto fail;
+            if (ivf_loc_get(&idx->loc, entry_id, &dl, &dp) == 0) goto fail;
             if (fread(data, sizeof(float), idx->dimension, in) != idx->dimension) goto fail;
             GV_Vector tmp = {.dimension = idx->dimension, .data = data, .metadata = NULL};
             if (read_metadata_into_vector(in, &tmp) != 0) { metadata_free(tmp.metadata); goto fail; }
-            if (ivfflat_list_append(&idx->lists[i], idx->dimension, data, entry_id,
-                                    tmp.metadata, deleted != 0) != 0) {
+            if (ivfflat_add(idx, i, data, entry_id, tmp.metadata, deleted != 0) != 0) {
                 metadata_free(tmp.metadata);
                 goto fail;
             }
-            if ((size_t)entry_id >= idx->next_id) idx->next_id = (size_t)entry_id + 1;
-            idx->total_count++;
         }
     }
+    if ((size_t)next_id > idx->next_id) idx->next_id = (size_t)next_id;
     gv_free(data);
     *index_ptr = index;
     return 0;
@@ -472,8 +488,7 @@ float ivfflat_compute_inertia(const void *index) {
             if (l->deleted[p]) continue;
             const float *v = ivf_coarse_query(l->data + p * idx->dimension, idx->dimension,
                                               idx->config.use_cosine, scratch);
-            float d = ivf_vec_distance(v, centroid, idx->dimension, GV_DISTANCE_EUCLIDEAN);
-            sum += (double)d * d;
+            sum += (double)gv_l2sq_raw(v, centroid, idx->dimension);
             count++;
         }
     }
@@ -543,33 +558,20 @@ int ivfflat_apply_centroids(void *index, const float *centroids, size_t nlist) {
     for (size_t c = 0; c < nlist; c++) {
         GV_IVFFlatList *l = &idx->lists[c];
         for (size_t p = 0; p < l->size; ++p) {
-            if (!l->deleted[p]) l->meta[p] = NULL;
+            if (l->deleted[p]) ivf_loc_clear(&idx->loc, l->ids[p]);
+            else l->meta[p] = NULL;
         }
         ivfflat_list_free(l);
     }
     gv_free(idx->lists);
     idx->lists = nl;
+    for (size_t c = 0; c < nlist; c++) {
+        for (size_t p = 0; p < nl[c].size; ++p) ivf_loc_set(&idx->loc, nl[c].ids[p], c, p);
+    }
     memcpy(idx->centroids, centroids, nlist * dim * sizeof(float));
     idx->total_count = live;
+    idx->live = live;
     return 0;
-}
-
-int ivfflat_retrain(void *index, size_t iters) {
-    if (!index) return -1;
-    GV_IVFFlatIndex *idx = (GV_IVFFlatIndex *)index;
-    if (!idx->trained) return -1;
-    size_t live = 0;
-    float *buf = ivfflat_snapshot_live(index, &live);
-    if (!buf) return -1;
-    if (live < idx->config.nlist) { gv_free(buf); return -1; }
-    float *nc = (float *)gv_alloc(idx->config.nlist * idx->dimension * sizeof(float));
-    int rc = -1;
-    if (nc && ivf_train_centroids(buf, live, idx->dimension, idx->config.nlist, iters, nc) == 0) {
-        rc = ivfflat_apply_centroids(index, nc, idx->config.nlist);
-    }
-    gv_free(nc);
-    gv_free(buf);
-    return rc;
 }
 
 size_t ivfflat_next_id(const void *index) {

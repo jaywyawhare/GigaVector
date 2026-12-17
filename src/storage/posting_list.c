@@ -31,7 +31,10 @@
 
 #define GV_POSTING_SEG_MAGIC       "GVPS"
 #define GV_POSTING_CAT_MAGIC       "GVPC"
-#define GV_POSTING_CAT_VERSION     2u   /* v2 persists commit_counter after seg_count */
+#define GV_POSTING_CAT_VERSION     3u   /* v2 persists commit_counter after seg_count; v3 adds log_gen */
+#define GV_POSTING_CAT_LOG_SUFFIX  ".log"
+#define GV_POSTING_CAT_LOG_MAGIC   0x4C434756u  /* "VGCL" */
+#define GV_POSTING_CAT_LOG_MIN_COMPACT (1u << 20)
 #define GV_POSTING_SEG_FMT_V1      1u
 #define GV_POSTING_SEG_FMT_V2      2u
 #define GV_POSTING_SEG_FMT_V3      3u   /* 24-byte entry hdr: id + flags + u32 version + u64 commit_ts */
@@ -67,6 +70,9 @@ struct GV_PostingCatalog {
     int auto_live_count;
     int reconcile_depth;
     uint64_t commit_counter;   /**< Monotonic MVCC commit timestamp source. */
+    uint64_t log_gen;          /**< Generation stamped on catalog log records; the snapshot covers lower ones. */
+    uint64_t log_bytes;        /**< Current size of the catalog append log. */
+    uint64_t snapshot_bytes;   /**< Size of the last full catalog snapshot. */
 };
 
 typedef struct {
@@ -654,6 +660,7 @@ static int posting_catalog_write_file(const GV_PostingCatalog *cat, const char *
     uint64_t seg_count = (uint64_t)cat->segment_count;
     if (posting_buf_append(&buf, &len, &cap, &seg_count, 8) != 0) goto fail;
     if (posting_buf_append(&buf, &len, &cap, &cat->commit_counter, 8) != 0) goto fail;
+    if (posting_buf_append(&buf, &len, &cap, &cat->log_gen, 8) != 0) goto fail;
 
     for (size_t i = 0; i < cat->segment_count; ++i) {
         const PostingSegmentRef *ref = &cat->segments[i];
@@ -672,10 +679,10 @@ static int posting_catalog_write_file(const GV_PostingCatalog *cat, const char *
 
     FILE *f = fopen(path, "wb");
     if (!f) goto fail;
-    int ok = (fwrite(buf, 1, len, f) == len &&
-              posting_file_sync(f) == 0 &&
-              fclose(f) == 0);
+    int ok = fwrite(buf, 1, len, f) == len && posting_file_sync(f) == 0;
+    if (fclose(f) != 0) ok = 0;
     gv_free(buf);
+    if (ok) ((GV_PostingCatalog *)cat)->snapshot_bytes = len;
     return ok ? 0 : -1;
 
 fail:
@@ -704,6 +711,191 @@ int posting_catalog_save(GV_PostingCatalog *cat)
         return -1;
     }
 #endif
+    if (gv_fsync_parent_dir(final_path) != 0) return -1;
+    /* The snapshot now covers every log record of generation <= log_gen; a leftover
+     * log (crash before the remove) is skipped on load by that generation. */
+    cat->log_gen++;
+    cat->log_bytes = 0;
+    char log_path[1100];
+    if (snprintf(log_path, sizeof(log_path), "%s%s", final_path, GV_POSTING_CAT_LOG_SUFFIX) <
+        (int)sizeof(log_path)) {
+        (void)remove(log_path);
+    }
+    return 0;
+}
+
+/** @brief Index of the segment ref (head, seq), or -1. */
+static long posting_catalog_find_ref(const GV_PostingCatalog *cat, uint64_t head_id, uint64_t seq)
+{
+    for (size_t i = 0; i < cat->segment_count; ++i) {
+        if (cat->segments[i].head_id == head_id && cat->segments[i].sequence == seq) return (long)i;
+    }
+    return -1;
+}
+
+/** @brief Path of the catalog append log. */
+static int posting_catalog_log_path(const GV_PostingCatalog *cat, char *buf, size_t buflen)
+{
+    char base[1024];
+    if (posting_join_path(base, sizeof(base), cat->base_dir, GV_POSTING_CATALOG_FILENAME) != 0) return -1;
+    return snprintf(buf, buflen, "%s%s", base, GV_POSTING_CAT_LOG_SUFFIX) < (int)buflen ? 0 : -1;
+}
+
+/**
+ * @brief Durably append one catalog log record: new refs [from, from+n_new) plus the live counts of @p head_id.
+ *
+ * Record: magic u32, body_len u32, body, crc32(body) u32. Body: gen u64, commit_counter u64,
+ * n_add u32, n_add x (head u64, seq u64, bytes u64, live u32, plen u16, path), n_live u32,
+ * n_live x (head u64, seq u64, live u32). Replay is idempotent.
+ */
+static int posting_catalog_log_append(GV_PostingCatalog *cat, const PostingSegmentRef *added,
+                                      size_t n_add, uint64_t head_id)
+{
+    size_t cap = 256, len = 0;
+    uint8_t *buf = (uint8_t *)gv_alloc(cap);
+    if (!buf) return -1;
+    uint32_t zero = 0;
+    uint32_t magic = GV_POSTING_CAT_LOG_MAGIC;
+    int ok = posting_buf_append(&buf, &len, &cap, &magic, 4) == 0 &&
+             posting_buf_append(&buf, &len, &cap, &zero, 4) == 0 &&
+             posting_buf_append(&buf, &len, &cap, &cat->log_gen, 8) == 0 &&
+             posting_buf_append(&buf, &len, &cap, &cat->commit_counter, 8) == 0;
+    uint32_t na = (uint32_t)n_add;
+    ok = ok && posting_buf_append(&buf, &len, &cap, &na, 4) == 0;
+    for (size_t i = 0; ok && i < n_add; ++i) {
+        const PostingSegmentRef *r = &added[i];
+        size_t pl = r->rel_path ? strlen(r->rel_path) : 0;
+        uint16_t plen = (uint16_t)pl;
+        ok = pl <= 65535u &&
+             posting_buf_append(&buf, &len, &cap, &r->head_id, 8) == 0 &&
+             posting_buf_append(&buf, &len, &cap, &r->sequence, 8) == 0 &&
+             posting_buf_append(&buf, &len, &cap, &r->byte_len, 8) == 0 &&
+             posting_buf_append(&buf, &len, &cap, &r->live_count, 4) == 0 &&
+             posting_buf_append(&buf, &len, &cap, &plen, 2) == 0 &&
+             (plen == 0 || posting_buf_append(&buf, &len, &cap, r->rel_path, plen) == 0);
+    }
+    uint32_t nl = 0;
+    for (size_t i = 0; i < cat->segment_count; ++i) nl += cat->segments[i].head_id == head_id;
+    ok = ok && posting_buf_append(&buf, &len, &cap, &nl, 4) == 0;
+    for (size_t i = 0; ok && i < cat->segment_count; ++i) {
+        const PostingSegmentRef *r = &cat->segments[i];
+        if (r->head_id != head_id) continue;
+        ok = posting_buf_append(&buf, &len, &cap, &r->head_id, 8) == 0 &&
+             posting_buf_append(&buf, &len, &cap, &r->sequence, 8) == 0 &&
+             posting_buf_append(&buf, &len, &cap, &r->live_count, 4) == 0;
+    }
+    if (ok) {
+        uint32_t body_len = (uint32_t)(len - 8);
+        memcpy(buf + 4, &body_len, 4);
+        uint32_t crc = posting_crc32(buf + 8, body_len);
+        ok = posting_buf_append(&buf, &len, &cap, &crc, 4) == 0;
+    }
+    char path[1100];
+    FILE *f = NULL;
+    if (ok && posting_catalog_log_path(cat, path, sizeof(path)) == 0) {
+        int fresh = cat->log_bytes == 0;
+        f = fopen(path, fresh ? "wb" : "ab");
+        if (f) {
+            ok = fwrite(buf, 1, len, f) == len && posting_file_sync(f) == 0;
+            if (fclose(f) != 0) ok = 0;
+            if (ok && fresh && gv_fsync_parent_dir(path) != 0) ok = 0;
+        } else {
+            ok = 0;
+        }
+    } else {
+        ok = 0;
+    }
+    gv_free(buf);
+    if (!ok) return -1;
+    cat->log_bytes += len;
+    return 0;
+}
+
+/** @brief Apply one decoded log record body to the in-memory catalog (idempotent). */
+static int posting_catalog_log_apply(GV_PostingCatalog *cat, const uint8_t *p, const uint8_t *end)
+{
+    uint64_t gen = 0, cc = 0;
+    uint32_t na = 0, nl = 0;
+    if ((size_t)(end - p) < 20) return -1;
+    memcpy(&gen, p, 8); p += 8;
+    memcpy(&cc, p, 8); p += 8;
+    memcpy(&na, p, 4); p += 4;
+    if (gen < cat->log_gen) return 0;
+    for (uint32_t i = 0; i < na; ++i) {
+        if ((size_t)(end - p) < 30) return -1;
+        PostingSegmentRef ref;
+        memset(&ref, 0, sizeof(ref));
+        memcpy(&ref.head_id, p, 8); p += 8;
+        memcpy(&ref.sequence, p, 8); p += 8;
+        memcpy(&ref.byte_len, p, 8); p += 8;
+        memcpy(&ref.live_count, p, 4); p += 4;
+        uint16_t plen = 0;
+        memcpy(&plen, p, 2); p += 2;
+        if ((size_t)(end - p) < plen) return -1;
+        char *path = (char *)gv_alloc((size_t)plen + 1);
+        if (!path) return -1;
+        memcpy(path, p, plen);
+        path[plen] = '\0';
+        p += plen;
+        ref.rel_path = path;
+        int rc = posting_catalog_find_ref(cat, ref.head_id, ref.sequence) >= 0
+                     ? 0 : posting_catalog_add_ref(cat, &ref);
+        gv_free(path);
+        if (rc != 0) return -1;
+    }
+    if ((size_t)(end - p) < 4) return -1;
+    memcpy(&nl, p, 4); p += 4;
+    for (uint32_t i = 0; i < nl; ++i) {
+        if ((size_t)(end - p) < 20) return -1;
+        uint64_t h = 0, sq = 0;
+        uint32_t live = 0;
+        memcpy(&h, p, 8); p += 8;
+        memcpy(&sq, p, 8); p += 8;
+        memcpy(&live, p, 4); p += 4;
+        long at = posting_catalog_find_ref(cat, h, sq);
+        if (at >= 0) cat->segments[at].live_count = live;
+    }
+    if (cc > cat->commit_counter) cat->commit_counter = cc;
+    return 0;
+}
+
+/** @brief Replay the catalog append log over the loaded snapshot; a torn or corrupt tail is cut off. */
+static int posting_catalog_log_replay(GV_PostingCatalog *cat)
+{
+    char path[1100];
+    if (posting_catalog_log_path(cat, path, sizeof(path)) != 0) return -1;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    FILE *probe = fopen(path, "rb");
+    if (!probe) return errno == ENOENT ? 0 : -1;
+    fclose(probe);
+    if (posting_read_file_bytes(path, &data, &len) != 0) return -1;
+    size_t off = 0;
+    while (off + 12 <= len) {
+        uint32_t magic = 0, body_len = 0, crc = 0;
+        memcpy(&magic, data + off, 4);
+        memcpy(&body_len, data + off + 4, 4);
+        if (magic != GV_POSTING_CAT_LOG_MAGIC || body_len > len - off - 12) break;
+        memcpy(&crc, data + off + 8 + body_len, 4);
+        if (posting_crc32(data + off + 8, body_len) != crc) break;
+        if (posting_catalog_log_apply(cat, data + off + 8, data + off + 8 + body_len) != 0) {
+            gv_free(data);
+            return -1;
+        }
+        off += 12 + (size_t)body_len;
+    }
+    gv_free(data);
+    if (off < len) {
+#ifndef _WIN32
+        if (truncate(path, (off_t)off) != 0) return -1;
+#else
+        FILE *tf = fopen(path, "r+b");
+        if (!tf || _chsize_s(_fileno(tf), (long long)off) != 0) { if (tf) fclose(tf); return -1; }
+        fclose(tf);
+#endif
+    }
+    cat->log_bytes = off;
+    qsort(cat->segments, cat->segment_count, sizeof(PostingSegmentRef), posting_segment_ref_cmp);
     return 0;
 }
 
@@ -717,7 +909,11 @@ int posting_catalog_load(GV_PostingCatalog *cat)
     }
 
     FILE *f = fopen(path, "rb");
-    if (!f) return (errno == ENOENT) ? 0 : -1;
+    if (!f) {
+        if (errno != ENOENT) return -1;
+        cat->log_gen = 0;
+        return posting_catalog_log_replay(cat);
+    }
 
     char magic[4];
     if (fread(magic, 1, 4, f) != 4 || memcmp(magic, GV_POSTING_CAT_MAGIC, 4) != 0) {
@@ -727,7 +923,7 @@ int posting_catalog_load(GV_PostingCatalog *cat)
     uint32_t version = 0;
     uint64_t segment_count = 0;
     if (read_u32(f, &version) != 0 ||
-        (version != 1u && version != GV_POSTING_CAT_VERSION) ||
+        version < 1u || version > GV_POSTING_CAT_VERSION ||
         read_u64(f, &segment_count) != 0) {
         fclose(f);
         return -1;
@@ -755,9 +951,15 @@ int posting_catalog_load(GV_PostingCatalog *cat)
     const uint8_t *p = body + GV_POSTING_CAT_HDR_SIZE;
     const uint8_t *end = body + body_len;
     cat->commit_counter = 0;
+    uint64_t covered_gen = 0;
     if (version >= 2u) {
         if ((size_t)(end - p) < 8) { gv_free(body); return -1; }
         memcpy(&cat->commit_counter, p, 8);
+        p += 8;
+    }
+    if (version >= 3u) {
+        if ((size_t)(end - p) < 8) { gv_free(body); return -1; }
+        memcpy(&covered_gen, p, 8);
         p += 8;
     }
     for (uint64_t i = 0; i < segment_count; ++i) {
@@ -784,7 +986,9 @@ int posting_catalog_load(GV_PostingCatalog *cat)
     }
     gv_free(body);
     qsort(cat->segments, cat->segment_count, sizeof(PostingSegmentRef), posting_segment_ref_cmp);
-    return 0;
+    cat->snapshot_bytes = (uint64_t)file_size;
+    cat->log_gen = version >= 3u ? covered_gen + 1 : 0;
+    return posting_catalog_log_replay(cat);
 }
 
 GV_PostingCatalog *posting_catalog_open(const char *base_dir, size_t sector_size)
@@ -1024,11 +1228,28 @@ int posting_catalog_append_segment_ex(GV_PostingCatalog *cat, uint64_t head_id,
         }
     }
 
+    size_t n_new = cat->segment_count - batch_start;
+    PostingSegmentRef *added = n_new ? (PostingSegmentRef *)gv_alloc(n_new * sizeof(PostingSegmentRef)) : NULL;
+    if (n_new && !added) {
+        posting_catalog_rollback_batch(cat, batch_start);
+        return -1;
+    }
+    if (n_new) memcpy(added, cat->segments + batch_start, n_new * sizeof(PostingSegmentRef));
+
     qsort(cat->segments, cat->segment_count, sizeof(PostingSegmentRef), posting_segment_ref_cmp);
     if (cat->auto_live_count && cat->reconcile_depth == 0) {
         (void)posting_catalog_reconcile_head_live_counts(cat, head_id);
     }
-    return posting_catalog_save(cat);
+    uint64_t compact_at = cat->snapshot_bytes > GV_POSTING_CAT_LOG_MIN_COMPACT
+                              ? cat->snapshot_bytes : GV_POSTING_CAT_LOG_MIN_COMPACT;
+    int rc;
+    if (cat->log_gen == 0 || cat->log_bytes >= compact_at) {
+        rc = posting_catalog_save(cat);
+    } else {
+        rc = posting_catalog_log_append(cat, added, n_new, head_id);
+    }
+    gv_free(added);
+    return rc;
 }
 
 void posting_catalog_set_auto_live_count(GV_PostingCatalog *cat, int enabled)

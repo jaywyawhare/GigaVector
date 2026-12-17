@@ -12,6 +12,7 @@
 
 #include "schema/tiered_tenant.h"
 #include "core/memory.h"
+#include "core/atomic_file.h"
 #include "core/utils.h"
 
 #include <stdlib.h>
@@ -573,38 +574,25 @@ static int read_tenant_record(FILE *fp, TenantEntry *e) {
     return 0;
 }
 
+/** @brief Persist every active tenant to @p path atomically (temp file, fsync, rename). */
 int tiered_save(const GV_TieredManager *mgr, const char *path) {
     if (!mgr || !path) return -1;
 
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, path);
+    if (!fp) return -1;
+
     pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
-
-    FILE *fp = fopen(path, "wb");
-    if (!fp) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-        return -1;
-    }
-
-    if (write_tiered_header(fp, TIERED_VERSION,
-                            (uint32_t)mgr->tenant_count) != 0) goto fail;
-
-    if (write_tiered_config(fp, &mgr->config) != 0) goto fail;
-
-    for (size_t i = 0; i < HASH_BUCKETS; i++) {
-        for (TenantEntry *e = mgr->buckets[i]; e; e = e->next) {
-            if (!e->active) continue;
-
-            if (write_tenant_record(fp, e) != 0) goto fail;
+    int ok = write_tiered_header(fp, TIERED_VERSION, (uint32_t)mgr->tenant_count) == 0 &&
+             write_tiered_config(fp, &mgr->config) == 0;
+    for (size_t i = 0; ok && i < HASH_BUCKETS; i++) {
+        for (TenantEntry *e = mgr->buckets[i]; ok && e; e = e->next) {
+            if (e->active && write_tenant_record(fp, e) != 0) ok = 0;
         }
     }
-
-    fclose(fp);
     pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-    return 0;
 
-fail:
-    fclose(fp);
-    pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-    return -1;
+    return gv_atomic_commit(&af, ok);
 }
 
 GV_TieredManager *tiered_load(const char *path) {

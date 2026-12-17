@@ -19,7 +19,7 @@
 #include "core/utils.h"
 
 #define GV_IVFPQ_FILE_MAGIC   0x3251505649564700ULL
-#define GV_IVFPQ_FILE_FORMAT  2u
+#define GV_IVFPQ_FILE_FORMAT  3u
 
 struct GV_IVFPQEntry;
 typedef struct {
@@ -45,11 +45,6 @@ typedef struct {
 } GV_IVFPQList;
 
 typedef struct {
-    size_t list;
-    size_t slot;
-} GV_IVFPQLoc;
-
-typedef struct {
     size_t dimension;
     size_t nlist;
     size_t m;
@@ -73,8 +68,7 @@ typedef struct {
     pthread_rwlock_t rwlock;
     pthread_mutex_t *list_mutex;
     size_t count;
-    GV_IVFPQLoc *loc;
-    size_t loc_cap;
+    GV_IVFLocMap loc;
 } GV_IVFPQIndex;
 
 /** Rotate @p residual in place by the OPQ matrix; returns -1 on OOM, 0 otherwise. */
@@ -144,7 +138,7 @@ void *gv_ivfpq_create(size_t dimension, const GV_IVFPQConfig *config) {
     idx->nlist = (config && config->nlist) ? config->nlist : 64;
     idx->m = (config && config->m) ? config->m : def_m;
     idx->nbits = (config && config->nbits) ? config->nbits : 8;
-    idx->nprobe = (config && config->nprobe) ? config->nprobe : 4;
+    idx->nprobe = config ? config->nprobe : 0;
     idx->train_iters = (config && config->train_iters) ? config->train_iters : 25;
     idx->default_rerank = (config && config->default_rerank) ? config->default_rerank : 200;
     idx->use_cosine = (config ? config->use_cosine : 0);
@@ -166,9 +160,7 @@ void *gv_ivfpq_create(size_t dimension, const GV_IVFPQConfig *config) {
         return NULL;
     }
     idx->codebook_size = 1u << idx->nbits;
-    if (idx->nprobe == 0 || idx->nprobe > idx->nlist) {
-        idx->nprobe = idx->nlist;
-    }
+    idx->nprobe = ivf_resolve_nprobe(idx->nprobe, idx->nlist);
     size_t coarse_bytes, pq_bytes;
     if (ivf_mul3_size(idx->nlist, idx->dimension, sizeof(float), &coarse_bytes) != 0 ||
         ivf_mul3_size(idx->m * idx->codebook_size, idx->subdim, sizeof(float), &pq_bytes) != 0) {
@@ -194,85 +186,144 @@ void *gv_ivfpq_create(size_t dimension, const GV_IVFPQConfig *config) {
     return idx;
 }
 
+/** Trained parameters swapped in as a unit so a failed (re)train leaves the index untouched. */
+typedef struct {
+    float *coarse;
+    float *pq;
+    GV_OPQ *opq;
+    GV_ScalarQuantVector *sq;
+} GV_IVFPQParams;
+
+/** @brief Exchange the index's trained parameters with @p p. */
+static void ivfpq_swap_params(GV_IVFPQIndex *idx, GV_IVFPQParams *p) {
+    float *c = idx->coarse; idx->coarse = p->coarse; p->coarse = c;
+    float *q = idx->pq; idx->pq = p->pq; p->pq = q;
+    GV_OPQ *o = idx->opq; idx->opq = p->opq; p->opq = o;
+    GV_ScalarQuantVector *t = idx->scalar_quant_template;
+    idx->scalar_quant_template = p->sq;
+    p->sq = t;
+}
+
+/** @brief Free parameters held in @p p. */
+static void ivfpq_params_free(GV_IVFPQParams *p) {
+    gv_free(p->coarse);
+    gv_free(p->pq);
+    opq_free(p->opq);
+    if (p->sq) scalar_quant_vector_destroy(p->sq);
+    memset(p, 0, sizeof(*p));
+}
+
+/** @brief Train coarse centroids, OPQ, PQ codebooks and the SQ template into @p p. */
+static int ivfpq_train_params(const GV_IVFPQIndex *idx, const float *data, size_t count, GV_IVFPQParams *p) {
+    const size_t dim = idx->dimension;
+    memset(p, 0, sizeof(*p));
+    float *train_buf = ivf_prepare_training_buffer(data, count, dim, idx->use_cosine);
+    p->coarse = (float *)gv_alloc(idx->nlist * dim * sizeof(float));
+    p->pq = (float *)gv_alloc(idx->m * idx->codebook_size * idx->subdim * sizeof(float));
+    int rc = (train_buf && p->coarse && p->pq) ? 0 : -1;
+    if (rc == 0) rc = ivf_train_centroids(train_buf, count, dim, idx->nlist, idx->train_iters, p->coarse);
+    if (rc == 0 && idx->use_scalar_quant) {
+        GV_ScalarQuantConfig sq_cfg = idx->scalar_quant_config;
+        p->sq = scalar_quantize_train(train_buf, count, dim, &sq_cfg);
+        if (!p->sq) rc = -1;
+    }
+    if (rc == 0) {
+        for (size_t i = 0; i < count; ++i) {
+            float *v = train_buf + i * dim;
+            const float *centroid = p->coarse + ivf_nearest_centroid(v, p->coarse, idx->nlist, dim) * dim;
+            for (size_t j = 0; j < dim; ++j) v[j] -= centroid[j];
+        }
+    }
+    if (rc == 0 && idx->use_opq) {
+        p->opq = opq_train(dim, idx->m, train_buf, count);
+        float *scratch = p->opq ? (float *)gv_alloc(dim * sizeof(float)) : NULL;
+        if (p->opq && !scratch) rc = -1;
+        for (size_t i = 0; rc == 0 && p->opq && i < count; ++i) {
+            opq_rotate(p->opq, train_buf + i * dim, scratch);
+            memcpy(train_buf + i * dim, scratch, dim * sizeof(float));
+        }
+        gv_free(scratch);
+    }
+    if (rc == 0) rc = ivf_train_codebooks(train_buf, count, dim, idx->m, idx->codebook_size, idx->train_iters, p->pq);
+    gv_free(train_buf);
+    if (rc != 0) ivfpq_params_free(p);
+    return rc;
+}
+
+static int ivfpq_encode_in_list(const GV_IVFPQIndex *idx, const float *vec, size_t list_id, uint8_t *codes);
+static int ivfpq_list_reserve(GV_IVFPQIndex *idx, GV_IVFPQList *list, size_t need);
+static int ivfpq_list_push(GV_IVFPQIndex *idx, size_t list_id, const GV_IVFPQEntry *ent);
+
+/** @brief Re-route and re-encode every stored entry under the current parameters; all-or-nothing. */
+static int ivfpq_reencode_all(GV_IVFPQIndex *idx) {
+    size_t n = 0;
+    for (size_t l = 0; l < idx->nlist; ++l) n += idx->lists[l].count;
+    if (n == 0) return 0;
+    GV_IVFPQEntry *all = (GV_IVFPQEntry *)gv_alloc(n * sizeof(GV_IVFPQEntry));
+    size_t *target = (size_t *)gv_alloc(n * sizeof(size_t));
+    uint8_t *codes = (uint8_t *)gv_alloc(n * idx->m);
+    GV_ScalarQuantVector **sq = (GV_ScalarQuantVector **)gv_calloc(n, sizeof(GV_ScalarQuantVector *));
+    GV_IVFPQList *nl = (GV_IVFPQList *)gv_calloc(idx->nlist, sizeof(GV_IVFPQList));
+    size_t *need = (size_t *)gv_calloc(idx->nlist, sizeof(size_t));
+    int rc = (all && target && codes && sq && nl && need) ? 0 : -1;
+    size_t k = 0;
+    for (size_t l = 0; rc == 0 && l < idx->nlist; ++l) {
+        for (size_t e = 0; e < idx->lists[l].count; ++e) all[k++] = idx->lists[l].entries[e];
+    }
+    for (size_t i = 0; rc == 0 && i < n; ++i) {
+        const float *v = all[i].vector->data;
+        target[i] = ivf_nearest_centroid(v, idx->coarse, idx->nlist, idx->dimension);
+        need[target[i]]++;
+        if (ivfpq_encode_in_list(idx, v, target[i], codes + i * idx->m) != 0) rc = -1;
+        if (rc == 0 && idx->scalar_quant_template) {
+            sq[i] = ivfpq_sq_make(idx, v);
+            if (!sq[i]) rc = -1;
+        }
+    }
+    for (size_t l = 0; rc == 0 && l < idx->nlist; ++l) {
+        if (need[l] && ivfpq_list_reserve(idx, &nl[l], need[l]) != 0) rc = -1;
+    }
+    if (rc != 0) {
+        for (size_t l = 0; nl && l < idx->nlist; ++l) { gv_free(nl[l].entries); gv_free(nl[l].codes_soa); }
+        for (size_t i = 0; sq && i < n; ++i) if (sq[i]) scalar_quant_vector_destroy(sq[i]);
+    } else {
+        for (size_t l = 0; l < idx->nlist; ++l) {
+            gv_free(idx->lists[l].entries);
+            gv_free(idx->lists[l].codes_soa);
+        }
+        gv_free(idx->lists);
+        idx->lists = nl;
+        nl = NULL;
+        for (size_t i = 0; i < n; ++i) {
+            memcpy(all[i].codes, codes + i * idx->m, idx->m);
+            if (all[i].scalar_quant) scalar_quant_vector_destroy(all[i].scalar_quant);
+            all[i].scalar_quant = sq[i];
+            (void)ivfpq_list_push(idx, target[i], &all[i]);
+        }
+    }
+    gv_free(nl);
+    gv_free(need);
+    gv_free(sq);
+    gv_free(codes);
+    gv_free(target);
+    gv_free(all);
+    return rc;
+}
+
 int gv_ivfpq_train(void *index_ptr, const float *data, size_t count) {
     GV_IVFPQIndex *idx = (GV_IVFPQIndex *)index_ptr;
-    if (idx == NULL || data == NULL) {
-        return -1;
-    }
+    if (idx == NULL || data == NULL) return -1;
+    if (count < idx->nlist || count < idx->m) return -1;
+    GV_IVFPQParams p;
+    if (ivfpq_train_params(idx, data, count, &p) != 0) return -1;
     pthread_rwlock_wrlock(&idx->rwlock);
-    if (count < idx->nlist || count < idx->codebook_size || count < idx->m) {
-        pthread_rwlock_unlock(&idx->rwlock);
-        return -1;
-    }
-    float *train_buf = ivf_prepare_training_buffer(data, count, idx->dimension, idx->use_cosine);
-    if (!train_buf) {
-        pthread_rwlock_unlock(&idx->rwlock);
-        return -1;
-    }
-    if (ivf_train_centroids(train_buf, count, idx->dimension, idx->nlist, idx->train_iters, idx->coarse) != 0) {
-        gv_free(train_buf);
-        pthread_rwlock_unlock(&idx->rwlock);
-        return -1;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        float *v = train_buf + i * idx->dimension;
-        size_t best_c = ivf_nearest_centroid(v, idx->coarse, idx->nlist, idx->dimension);
-        const float *centroid = idx->coarse + best_c * idx->dimension;
-        for (size_t j = 0; j < idx->dimension; ++j) v[j] -= centroid[j];
-    }
-
-    /* OPQ: learn a rotation on the residuals and rotate them in place before
-     * training the PQ codebooks; encode/search apply the same rotation. */
-    if (idx->use_opq) {
-        opq_free(idx->opq);
-        idx->opq = opq_train(idx->dimension, idx->m, train_buf, count);
-        if (idx->opq) {
-            float *scratch = (float *)gv_alloc(idx->dimension * sizeof(float));
-            if (!scratch) { gv_free(train_buf); pthread_rwlock_unlock(&idx->rwlock); return -1; }
-            for (size_t i = 0; i < count; ++i) {
-                opq_rotate(idx->opq, train_buf + i * idx->dimension, scratch);
-                memcpy(train_buf + i * idx->dimension, scratch, idx->dimension * sizeof(float));
-            }
-            gv_free(scratch);
-        }
-    }
-
-    float *subbuf = (float *)gv_alloc(count * idx->subdim * sizeof(float));
-    if (!subbuf) {
-        gv_free(train_buf);
-        pthread_rwlock_unlock(&idx->rwlock);
-        return -1;
-    }
-    for (size_t m = 0; m < idx->m; ++m) {
-        for (size_t i = 0; i < count; ++i) {
-            memcpy(subbuf + i * idx->subdim, train_buf + i * idx->dimension + m * idx->subdim, idx->subdim * sizeof(float));
-        }
-        if (ivf_train_centroids(subbuf, count, idx->subdim, idx->codebook_size, idx->train_iters,
-                                idx->pq + m * idx->codebook_size * idx->subdim) != 0) {
-            gv_free(subbuf);
-            gv_free(train_buf);
-            pthread_rwlock_unlock(&idx->rwlock);
-            return -1;
-        }
-    }
-    gv_free(subbuf);
-
-    if (idx->use_scalar_quant) {
-        if (idx->scalar_quant_template != NULL) {
-            scalar_quant_vector_destroy(idx->scalar_quant_template);
-        }
-        idx->scalar_quant_template = scalar_quantize_train(train_buf, count, idx->dimension, &idx->scalar_quant_config);
-        if (idx->scalar_quant_template == NULL) {
-            gv_free(train_buf);
-            pthread_rwlock_unlock(&idx->rwlock);
-            return -1;
-        }
-    }
-
-    gv_free(train_buf);
-    idx->trained = 1;
+    ivfpq_swap_params(idx, &p);
+    int rc = ivfpq_reencode_all(idx);
+    if (rc != 0) ivfpq_swap_params(idx, &p);
+    else idx->trained = 1;
     pthread_rwlock_unlock(&idx->rwlock);
-    return 0;
+    ivfpq_params_free(&p);
+    return rc;
 }
 
 /** PQ-encode the residual of @p vec against list @p list_id's centroid into @p codes. */
@@ -284,36 +335,17 @@ static int ivfpq_encode_in_list(const GV_IVFPQIndex *idx, const float *vec, size
     if (ivfpq_opq_rotate(idx, res) != 0) { gv_free(res); return -1; }
     for (size_t m = 0; m < idx->m; ++m) {
         const float *codebook = idx->pq + m * idx->codebook_size * idx->subdim;
-        codes[m] = (uint8_t)ivf_nearest_centroid(res + m * idx->subdim, codebook,
+        codes[m] = (uint8_t)ivf_nearest_codeword(res + m * idx->subdim, codebook,
                                                  idx->codebook_size, idx->subdim);
     }
     gv_free(res);
     return 0;
 }
 
-/** Record where vector id vi lives so delete/update can reach it in O(1). */
-static int ivfpq_loc_set(GV_IVFPQIndex *idx, size_t vi, size_t list_id, size_t slot) {
-    if (vi >= idx->loc_cap) {
-        size_t nc = idx->loc_cap ? idx->loc_cap : 1024;
-        while (nc <= vi) {
-            if (nc > SIZE_MAX / 2 / sizeof(GV_IVFPQLoc)) return -1;
-            nc *= 2;
-        }
-        GV_IVFPQLoc *nl = (GV_IVFPQLoc *)gv_realloc(idx->loc, nc * sizeof(GV_IVFPQLoc));
-        if (!nl) return -1;
-        memset(nl + idx->loc_cap, 0xFF, (nc - idx->loc_cap) * sizeof(GV_IVFPQLoc));
-        idx->loc = nl;
-        idx->loc_cap = nc;
-    }
-    idx->loc[vi].list = list_id;
-    idx->loc[vi].slot = slot;
-    return 0;
-}
-
 /** Resolve vector id vi to its live entry; returns NULL if absent or deleted. */
 static GV_IVFPQEntry *ivfpq_find(GV_IVFPQIndex *idx, size_t vi, size_t *list_id, size_t *slot) {
-    if (vi >= idx->loc_cap) return NULL;
-    size_t l = idx->loc[vi].list, e = idx->loc[vi].slot;
+    size_t l, e;
+    if (ivf_loc_get(&idx->loc, vi, &l, &e) != 0) return NULL;
     if (l >= idx->nlist || e >= idx->lists[l].count) return NULL;
     GV_IVFPQEntry *ent = &idx->lists[l].entries[e];
     if (ent->vector_index != vi || ent->deleted) return NULL;
@@ -353,7 +385,7 @@ static int ivfpq_list_reserve(GV_IVFPQIndex *idx, GV_IVFPQList *list, size_t nee
 static int ivfpq_list_push(GV_IVFPQIndex *idx, size_t list_id, const GV_IVFPQEntry *ent) {
     GV_IVFPQList *list = &idx->lists[list_id];
     if (ivfpq_list_reserve(idx, list, list->count + 1) != 0) return -1;
-    if (ivfpq_loc_set(idx, ent->vector_index, list_id, list->count) != 0) return -1;
+    if (ivf_loc_set(&idx->loc, ent->vector_index, list_id, list->count) != 0) return -1;
     list->entries[list->count] = *ent;
     for (size_t m = 0; m < idx->m; ++m) {
         list->codes_soa[m * list->capacity + list->count] = ent->codes[m];
@@ -371,7 +403,7 @@ static void ivfpq_list_remove(GV_IVFPQIndex *idx, size_t list_id, size_t slot) {
         for (size_t m = 0; m < idx->m; ++m) {
             list->codes_soa[m * list->capacity + slot] = list->codes_soa[m * list->capacity + last];
         }
-        ivfpq_loc_set(idx, list->entries[slot].vector_index, list_id, slot);
+        ivf_loc_set(&idx->loc, list->entries[slot].vector_index, list_id, slot);
     }
     list->count--;
 }
@@ -421,9 +453,14 @@ int gv_ivfpq_is_trained(const void *index_ptr) {
 static size_t ivfpq_nprobe(const GV_IVFPQIndex *idx, size_t nprobe_override) {
     size_t nprobe = nprobe_override ? nprobe_override
                   : gv_search_override_nprobe() ? gv_search_override_nprobe() : idx->nprobe;
-    if (nprobe == 0) nprobe = 1;
-    if (nprobe > idx->nlist) nprobe = idx->nlist;
-    return nprobe;
+    return ivf_resolve_nprobe(nprobe, idx->nlist);
+}
+
+/** Lists to probe for @p q (already normalised when the index or metric is cosine). */
+static size_t ivfpq_probe(const GV_IVFPQIndex *idx, const float *q, GV_DistanceType metric,
+                          size_t nprobe, size_t *out) {
+    GV_DistanceType rank = metric == GV_DISTANCE_COSINE ? GV_DISTANCE_COSINE : GV_DISTANCE_EUCLIDEAN;
+    return ivf_select_probes_metric(q, idx->coarse, idx->nlist, idx->dimension, nprobe, rank, out);
 }
 
 /** Exact distance of @p ent to @p q under @p metric (SQ8 estimate when enabled and meaningful). */
@@ -434,7 +471,7 @@ static float ivfpq_exact_distance(const GV_IVFPQIndex *idx, const GV_IVFPQEntry 
         float d = scalar_quant_distance(q, ent->scalar_quant, (int)metric);
         if (d >= 0.0f) return d;
     }
-    return ivf_vec_distance(q, ent->vector->data, idx->dimension, metric);
+    return gv_distance_raw(q, ent->vector->data, idx->dimension, metric);
 }
 
 int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
@@ -485,7 +522,7 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
     float *bestd = qbuf + idx_dim;
 
     const float *qdata = ivf_coarse_query(query->data, idx_dim, cosine || idx->use_cosine, qbuf);
-    size_t np = ivf_select_probes(qdata, idx->coarse, idx->nlist, idx_dim, nprobe, probe_ids);
+    size_t np = ivfpq_probe(idx, qdata, distance_type, nprobe, probe_ids);
 
     size_t hsize = 0;
     for (size_t pi = 0; pi < np; ++pi) {
@@ -504,17 +541,8 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
             const float *cb = idx->pq + m * idx_cbsz * idx_subdim;
             float *lut_row = lut + m * idx_cbsz;
             const float *subq = (cosine ? qdata : qres) + m * idx_subdim;
-            for (size_t c = 0; c < idx_cbsz; ++c) {
-                const float *code = cb + c * idx_subdim;
-                float acc = 0.0f;
-                if (cosine) {
-                    for (size_t s = 0; s < idx_subdim; ++s) acc += subq[s] * code[s];
-                    lut_row[c] = -acc;
-                } else {
-                    for (size_t s = 0; s < idx_subdim; ++s) { float df = subq[s] - code[s]; acc += df * df; }
-                    lut_row[c] = acc;
-                }
-            }
+            if (cosine) gv_distance_rows(subq, cb, idx_cbsz, idx_subdim, GV_DISTANCE_DOT_PRODUCT, lut_row);
+            else gv_l2sq_rows(subq, cb, idx_cbsz, idx_subdim, lut_row);
         }
 
         GV_IVFPQList *list = &idx->lists[lid];
@@ -612,9 +640,58 @@ void gv_ivfpq_destroy(void *index_ptr) {
     gv_free(idx->list_mutex);
     gv_free(idx->coarse);
     gv_free(idx->pq);
-    gv_free(idx->loc);
+    ivf_loc_free(&idx->loc);
     opq_free(idx->opq);
     gv_free(idx);
+}
+
+/** @brief Write the SQ rerank flag, config and (when trained) template ranges, folding them into *crc. */
+static int ivfpq_write_sq(const GV_IVFPQIndex *idx, FILE *out, uint32_t *crc) {
+    uint8_t hdr[3] = {(uint8_t)(idx->use_scalar_quant ? 1 : 0), idx->scalar_quant_config.bits,
+                      (uint8_t)(idx->scalar_quant_config.per_dimension ? 1 : 0)};
+    const GV_ScalarQuantVector *t = idx->scalar_quant_template;
+    uint8_t has_tmpl = (idx->use_scalar_quant && t) ? 1 : 0;
+    if (write_bytes(out, hdr, sizeof(hdr)) != 0 || write_u8(out, has_tmpl) != 0) return -1;
+    *crc = gv_crc32_update(*crc, hdr, sizeof(hdr));
+    *crc = gv_crc32_update(*crc, &has_tmpl, 1);
+    if (!has_tmpl) return 0;
+    size_t nvals = t->per_dimension ? idx->dimension : 1;
+    if (write_floats(out, t->min_vals, nvals) != 0 || write_floats(out, t->max_vals, nvals) != 0) return -1;
+    *crc = gv_crc32_update(*crc, t->min_vals, nvals * sizeof(float));
+    *crc = gv_crc32_update(*crc, t->max_vals, nvals * sizeof(float));
+    return 0;
+}
+
+/** @brief Read the block written by ivfpq_write_sq into @p idx. */
+static int ivfpq_read_sq(GV_IVFPQIndex *idx, FILE *in, uint32_t *crc) {
+    uint8_t hdr[3] = {0, 0, 0}, has_tmpl = 0;
+    if (read_bytes(in, hdr, sizeof(hdr)) != 0 || read_u8(in, &has_tmpl) != 0) return -1;
+    *crc = gv_crc32_update(*crc, hdr, sizeof(hdr));
+    *crc = gv_crc32_update(*crc, &has_tmpl, 1);
+    if (hdr[0] > 1 || hdr[2] > 1 || has_tmpl > hdr[0]) return -1;
+    if (hdr[0] && hdr[1] != 4 && hdr[1] != 8 && hdr[1] != 16) return -1;
+    idx->use_scalar_quant = hdr[0];
+    idx->scalar_quant_config.bits = hdr[1];
+    idx->scalar_quant_config.per_dimension = hdr[2];
+    if (!has_tmpl) return 0;
+    size_t nvals = hdr[2] ? idx->dimension : 1;
+    GV_ScalarQuantVector *t = (GV_ScalarQuantVector *)gv_calloc(1, sizeof(GV_ScalarQuantVector));
+    if (!t) return -1;
+    t->dimension = idx->dimension;
+    t->bits = hdr[1];
+    t->per_dimension = hdr[2];
+    t->bytes_per_vector = scalar_quant_bytes_needed(idx->dimension, hdr[1]);
+    t->min_vals = (float *)gv_alloc(nvals * sizeof(float));
+    t->max_vals = (float *)gv_alloc(nvals * sizeof(float));
+    if (!t->min_vals || !t->max_vals || read_floats(in, t->min_vals, nvals) != 0 ||
+        read_floats(in, t->max_vals, nvals) != 0) {
+        scalar_quant_vector_destroy(t);
+        return -1;
+    }
+    *crc = gv_crc32_update(*crc, t->min_vals, nvals * sizeof(float));
+    *crc = gv_crc32_update(*crc, t->max_vals, nvals * sizeof(float));
+    idx->scalar_quant_template = t;
+    return 0;
 }
 
 int gv_ivfpq_save(const void *index_ptr, FILE *out, uint32_t version) {
@@ -664,6 +741,7 @@ int gv_ivfpq_save(const void *index_ptr, FILE *out, uint32_t version) {
         if (write_floats(out, idx->pq, pq_sz) != 0) return -1;
         crc = gv_crc32_update(crc, idx->pq, pq_sz * sizeof(float));
     }
+    if (ivfpq_write_sq(idx, out, &crc) != 0) return -1;
     if (write_size(out, idx->count) != 0) return -1;
     crc = gv_crc32_update(crc, &idx->count, sizeof(size_t));
     for (size_t i = 0; i < idx->nlist; ++i) {
@@ -736,10 +814,10 @@ int gv_ivfpq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version
     uint64_t first = 0;
     if (read_u64(in, &first) != 0) return -1;
     int extended = (first == GV_IVFPQ_FILE_MAGIC);
+    uint32_t format = 0;
     if (extended) {
-        uint32_t format = 0;
         crc = gv_crc32_update(crc, &first, sizeof(first));
-        if (read_u32(in, &format) != 0 || format != GV_IVFPQ_FILE_FORMAT) return -1;
+        if (read_u32(in, &format) != 0 || format < 2 || format > GV_IVFPQ_FILE_FORMAT) return -1;
         crc = gv_crc32_update(crc, &format, sizeof(format));
         if (read_size(in, &dim) != 0) return -1;
     } else {
@@ -818,9 +896,16 @@ int gv_ivfpq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version
         if (read_floats(in, idx->pq, pq_sz) != 0) goto fail;
         crc = gv_crc32_update(crc, idx->pq, pq_sz * sizeof(float));
     }
+    if (format >= 3 && ivfpq_read_sq(idx, in, &crc) != 0) goto fail;
     size_t total = 0;
     if (read_size(in, &total) != 0) goto fail;
     crc = gv_crc32_update(crc, &total, sizeof(size_t));
+    {
+        size_t entry_min, need;
+        if (ivf_mul_size(dim, sizeof(float), &entry_min) != 0) goto fail;
+        entry_min += idx->m + sizeof(uint32_t) + (extended ? 9 : 0);
+        if (ivf_mul_size(total, entry_min, &need) != 0 || !ivf_load_sizes_plausible(in, 0, need, 1)) goto fail;
+    }
     size_t loaded_total = 0;
     for (size_t i = 0; i < idx->nlist; ++i) {
         size_t lcount = 0;
@@ -842,6 +927,13 @@ int gv_ivfpq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version
             }
             crc = gv_crc32_update(crc, ent.codes, idx->m * sizeof(uint8_t));
             crc = gv_crc32_update(crc, ent.vector->data, dim * sizeof(float));
+            int bad_code = 0;
+            for (size_t c = 0; c < idx->m; ++c) bad_code |= ent.codes[c] >= idx->codebook_size;
+            if (bad_code) {
+                gv_free(ent.codes);
+                vector_destroy(ent.vector);
+                goto fail;
+            }
             if (ivfpq_read_metadata(in, ent.vector, &crc) != 0) {
                 gv_free(ent.codes);
                 vector_destroy(ent.vector);
@@ -852,9 +944,9 @@ int gv_ivfpq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version
             if (extended) {
                 uint64_t vi = 0;
                 uint8_t del = 0;
+                size_t dup_l, dup_s;
                 if (read_u64(in, &vi) != 0 || read_u8(in, &del) != 0 || del > 1 ||
-                    vi >= (uint64_t)total ||
-                    ((size_t)vi < idx->loc_cap && idx->loc[vi].list != SIZE_MAX)) {
+                    vi >= (uint64_t)total || ivf_loc_get(&idx->loc, (size_t)vi, &dup_l, &dup_s) == 0) {
                     gv_free(ent.codes);
                     vector_destroy(ent.vector);
                     goto fail;
@@ -864,9 +956,16 @@ int gv_ivfpq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version
                 ent.vector_index = (size_t)vi;
                 ent.deleted = del;
             }
+            if (idx->scalar_quant_template) {
+                ent.scalar_quant = ivfpq_sq_make(idx, ent.vector->data);
+                if (!ent.scalar_quant) {
+                    gv_free(ent.codes);
+                    vector_destroy(ent.vector);
+                    goto fail;
+                }
+            }
             if (ivfpq_list_push(idx, i, &ent) != 0) {
-                gv_free(ent.codes);
-                vector_destroy(ent.vector);
+                ivfpq_entry_free(&ent);
                 goto fail;
             }
         }
@@ -914,7 +1013,7 @@ int gv_ivfpq_range_search(void *index_ptr, const GV_Vector *query, float radius,
         return -1;
     }
     const float *q = ivf_coarse_query(query->data, idx->dimension, cosine, qbuf);
-    size_t np = ivf_select_probes(q, idx->coarse, idx->nlist, idx->dimension, nprobe, probe_ids);
+    size_t np = ivfpq_probe(idx, q, distance_type, nprobe, probe_ids);
 
     size_t hsize = 0;
     for (size_t pi = 0; pi < np; ++pi) {
@@ -968,13 +1067,9 @@ int gv_ivfpq_delete(void *index_ptr, size_t entry_index) {
 }
 
 int gv_ivfpq_update(void *index_ptr, size_t entry_index, const float *new_data, size_t dimension) {
-    if (index_ptr == NULL || new_data == NULL) {
-        return -1;
-    }
+    if (index_ptr == NULL || new_data == NULL) return -1;
     GV_IVFPQIndex *idx = (GV_IVFPQIndex *)index_ptr;
-    if (dimension != idx->dimension || idx->trained == 0) {
-        return -1;
-    }
+    if (dimension != idx->dimension) return -1;
 
     float *vec = (float *)gv_alloc(dimension * sizeof(float));
     uint8_t *codes = (uint8_t *)gv_alloc(idx->m);
@@ -988,42 +1083,28 @@ int gv_ivfpq_update(void *index_ptr, size_t entry_index, const float *new_data, 
 
     pthread_rwlock_wrlock(&idx->rwlock);
     size_t list_id = 0, e = 0;
-    GV_IVFPQEntry *ent = ivfpq_find(idx, entry_index, &list_id, &e);
-    size_t target = ivf_nearest_centroid(vec, idx->coarse, idx->nlist, idx->dimension);
-    if (ent == NULL || ivfpq_encode_in_list(idx, vec, target, codes) != 0) {
-        pthread_rwlock_unlock(&idx->rwlock);
-        gv_free(vec);
-        gv_free(codes);
-        return -1;
+    GV_IVFPQEntry *ent = idx->trained ? ivfpq_find(idx, entry_index, &list_id, &e) : NULL;
+    size_t target = ent ? ivf_nearest_centroid(vec, idx->coarse, idx->nlist, idx->dimension) : 0;
+    int rc = (ent && ivfpq_encode_in_list(idx, vec, target, codes) == 0) ? 0 : -1;
+    if (rc == 0 && target != list_id &&
+        ivfpq_list_reserve(idx, &idx->lists[target], idx->lists[target].count + 1) != 0) {
+        rc = -1;
     }
-    memcpy(ent->vector->data, vec, dimension * sizeof(float));
-    gv_free(vec);
-    if (idx->use_scalar_quant && ent->scalar_quant != NULL) {
-        ivfpq_sq_fill(idx, ent->scalar_quant, ent->vector->data);
-    }
-
-    if (target == list_id) {
-        GV_IVFPQList *list = &idx->lists[list_id];
+    if (rc == 0) {
+        memcpy(ent->vector->data, vec, dimension * sizeof(float));
         memcpy(ent->codes, codes, idx->m);
-        for (size_t m = 0; m < idx->m; ++m) list->codes_soa[m * list->capacity + e] = codes[m];
-        gv_free(codes);
-    } else {
-        GV_IVFPQEntry moved = *ent;
-        gv_free(moved.codes);
-        moved.codes = codes;
-        if (ivfpq_list_reserve(idx, &idx->lists[target], idx->lists[target].count + 1) != 0) {
-            pthread_rwlock_unlock(&idx->rwlock);
-            gv_free(codes);
-            return -1;
-        }
-        ent->codes = NULL;
-        ivfpq_list_remove(idx, list_id, e);
-        if (ivfpq_list_push(idx, target, &moved) != 0) {
-            ivfpq_entry_free(&moved);
-            pthread_rwlock_unlock(&idx->rwlock);
-            return -1;
+        if (ent->scalar_quant != NULL) ivfpq_sq_fill(idx, ent->scalar_quant, vec);
+        if (target == list_id) {
+            GV_IVFPQList *list = &idx->lists[list_id];
+            for (size_t m = 0; m < idx->m; ++m) list->codes_soa[m * list->capacity + e] = codes[m];
+        } else {
+            GV_IVFPQEntry moved = *ent;
+            ivfpq_list_remove(idx, list_id, e);
+            (void)ivfpq_list_push(idx, target, &moved);
         }
     }
     pthread_rwlock_unlock(&idx->rwlock);
-    return 0;
+    gv_free(vec);
+    gv_free(codes);
+    return rc;
 }

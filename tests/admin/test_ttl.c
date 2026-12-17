@@ -3,6 +3,8 @@
 #include <string.h>
 #include "admin/ttl.h"
 #include "storage/database.h"
+#include "../test_tmp.h"
+#include <unistd.h>
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -228,6 +230,210 @@ static int test_heap_order_tracks_updates(void) {
     return 0;
 }
 
+/** @brief Open an in-memory KD-tree db holding @p n distinct 4-d vectors (row i = {i,i,i,i}). */
+static GV_Database *open_db_with(size_t n) {
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_KDTREE);
+    if (!db) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        float v[4] = {(float)i, (float)i, (float)i, (float)i + 0.5f};
+        if (db_add_vector(db, v, 4) != 0) { db_close(db); return NULL; }
+    }
+    return db;
+}
+
+static int test_user_delete_drops_ttl(void) {
+    GV_Database *db = open_db_with(3);
+    ASSERT(db != NULL, "open db");
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create mgr");
+
+    ASSERT(ttl_set_absolute(mgr, 1, 1) == 0, "expired ttl on slot 1");
+    ASSERT(db_delete_vector_by_index(db, 1) == 0, "user deletes slot 1");
+    ASSERT(ttl_cleanup_expired(mgr, db) == 0, "nothing to delete: the row is already gone");
+    uint64_t at = 1;
+    ASSERT(ttl_get(mgr, 1, &at) == 0 && at == 0, "TTL of the deleted row is dropped");
+    ASSERT(database_live_count(db) == 2, "other rows untouched");
+
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
+static int test_compaction_remaps_ttl(void) {
+    GV_Database *db = open_db_with(4);
+    ASSERT(db != NULL, "open db");
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create mgr");
+    ASSERT(ttl_bind_database(mgr, db) == 0, "bind");
+
+    ASSERT(ttl_set_absolute(mgr, 3, 9999999999ULL) == 0, "future ttl on slot 3");
+    ASSERT(db_delete_vector_by_index(db, 0) == 0, "delete slot 0");
+    db->deleted_ratio_threshold = 0.01;
+    ASSERT(db_compact(db) == 0, "compact");
+    ASSERT(database_count(db) == 3, "compaction renumbered the rows");
+
+    ASSERT(ttl_cleanup_expired(mgr, db) == 0, "nothing expired");
+    uint64_t at = 0;
+    ASSERT(ttl_get(mgr, 2, &at) == 0 && at == 9999999999ULL, "TTL followed its row to slot 2");
+    ASSERT(ttl_get(mgr, 3, &at) == 0 && at == 0, "old slot 3 no longer carries a TTL");
+
+    ASSERT(ttl_set_absolute(mgr, 2, 1) == 0, "expire the remapped row");
+    ASSERT(ttl_cleanup_expired(mgr, db) == 1, "remapped row deleted");
+    float out[4];
+    ASSERT(db_get_vector_copy(db, 0, out, 4, NULL) == 0 && out[0] == 1.0f, "row 1 survives");
+    ASSERT(db_get_vector_copy(db, 1, out, 4, NULL) == 0 && out[0] == 2.0f, "row 2 survives");
+    ASSERT(db_get_vector_copy(db, 2, out, 4, NULL) == -2, "row 3 (the expired one) is deleted");
+
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
+static int test_stale_entry_never_deletes_other_row(void) {
+    GV_Database *db = open_db_with(4);
+    ASSERT(db != NULL, "open db");
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create mgr");
+    ASSERT(ttl_bind_database(mgr, db) == 0, "bind");
+
+    ASSERT(ttl_set_absolute(mgr, 1, 1) == 0, "expired ttl on slot 1");
+    ASSERT(db_delete_vector_by_index(db, 1) == 0, "delete slot 1");
+    db->deleted_ratio_threshold = 0.01;
+    ASSERT(db_compact(db) == 0, "compact: row 2 moves into slot 1");
+
+    ASSERT(ttl_cleanup_expired(mgr, db) == 0, "the expired row is gone, nothing else deleted");
+    ASSERT(database_live_count(db) == 3, "all surviving rows kept");
+
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
+static int test_bound_set_rejects_dead_slot(void) {
+    GV_Database *db = open_db_with(2);
+    ASSERT(db != NULL, "open db");
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create mgr");
+    ASSERT(ttl_bind_database(mgr, db) == 0, "bind");
+    ASSERT(ttl_set(mgr, 5, 60) == -1, "slot out of range rejected");
+    ASSERT(db_delete_vector_by_index(db, 0) == 0, "delete slot 0");
+    ASSERT(ttl_set(mgr, 0, 60) == -1, "deleted slot rejected");
+    ASSERT(ttl_set(mgr, 1, 60) == 0, "live slot accepted");
+    ASSERT(ttl_bind_database(mgr, NULL) == 0, "unbind");
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
+static int test_default_ttl_applies_to_new_rows(void) {
+    GV_Database *db = open_db_with(2);
+    ASSERT(db != NULL, "open db");
+    GV_TTLConfig cfg;
+    ttl_config_init(&cfg);
+    cfg.default_ttl_seconds = 600;
+    GV_TTLManager *mgr = ttl_create(&cfg);
+    ASSERT(mgr != NULL, "create mgr");
+    ASSERT(ttl_bind_database(mgr, db) == 0, "bind");
+
+    const float v[4] = {9.0f, 9.0f, 9.0f, 9.0f};
+    ASSERT(db_add_vector(db, v, 4) == 0, "insert after bind");
+    ASSERT(ttl_cleanup_expired(mgr, db) == 0, "sync, nothing expired");
+
+    uint64_t rem = 0;
+    ASSERT(ttl_get_remaining(mgr, 2, &rem) == 0 && rem > 500, "new row got the default TTL");
+    ASSERT(ttl_get_remaining(mgr, 0, &rem) == 0 && rem == 0, "pre-existing row has no TTL");
+
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
+static int test_eager_mode_starts_background(void) {
+    GV_Database *db = open_db_with(1);
+    ASSERT(db != NULL, "open db");
+    GV_TTLConfig cfg;
+    ttl_config_init(&cfg);
+    cfg.lazy_expiration = 0;
+    GV_TTLManager *mgr = ttl_create(&cfg);
+    ASSERT(mgr != NULL, "create mgr");
+    ASSERT(ttl_is_background_cleanup_running(mgr) == 0, "not running before bind");
+    ASSERT(ttl_bind_database(mgr, db) == 0, "bind");
+    ASSERT(ttl_is_background_cleanup_running(mgr) == 1, "eager mode runs background cleanup");
+    ASSERT(ttl_bind_database(mgr, NULL) == 0, "unbind");
+    ASSERT(ttl_is_background_cleanup_running(mgr) == 0, "unbind stops it");
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
+static int test_save_load_roundtrip(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_test_ttl", ".ttl") == 0, "temp path");
+
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create");
+    for (size_t i = 0; i < 50; i++)
+        ASSERT(ttl_set_absolute(mgr, i * 3, 100000 + i) == 0, "set");
+    ASSERT(ttl_save(mgr, path) == 0, "save");
+
+    GV_TTLManager *copy = ttl_create(NULL);
+    ASSERT(copy != NULL, "create copy");
+    ASSERT(ttl_set_absolute(copy, 1, 5) == 0, "pre-existing entry is replaced by load");
+    ASSERT(ttl_load(copy, path) == 0, "load");
+    GV_TTLStats st;
+    ASSERT(ttl_get_stats(copy, &st) == 0 && st.total_vectors_with_ttl == 50, "entry count");
+    ASSERT(st.next_expiration_time == 100000, "heap rebuilt");
+    uint64_t at = 0;
+    ASSERT(ttl_get(copy, 1, &at) == 0 && at == 0, "old entry gone");
+    ASSERT(ttl_get(copy, 49 * 3, &at) == 0 && at == 100049, "value preserved");
+
+    FILE *f = fopen(path, "r+b");
+    ASSERT(f != NULL, "reopen");
+    fseek(f, 60, SEEK_SET);
+    int c = fgetc(f);
+    fseek(f, 60, SEEK_SET);
+    fputc(c ^ 0x5A, f);
+    fclose(f);
+    ASSERT(ttl_load(copy, path) == -1, "corrupted file rejected");
+    ASSERT(ttl_get_stats(copy, &st) == 0 && st.total_vectors_with_ttl == 50, "failed load keeps state");
+    ASSERT(ttl_load(copy, "/nonexistent/dir/x.ttl") == -1, "missing file rejected");
+
+    ttl_destroy(copy);
+    ttl_destroy(mgr);
+    unlink(path);
+    return 0;
+}
+
+static int test_loaded_entries_remap_by_fingerprint(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_test_ttl_fp", ".ttl") == 0, "temp path");
+    GV_Database *db = open_db_with(4);
+    ASSERT(db != NULL, "open db");
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create");
+    ASSERT(ttl_bind_database(mgr, db) == 0, "bind");
+    ASSERT(ttl_set_absolute(mgr, 3, 9999999999ULL) == 0, "ttl on slot 3");
+    ASSERT(ttl_save(mgr, path) == 0, "save");
+    ttl_destroy(mgr);
+
+    ASSERT(db_delete_vector_by_index(db, 0) == 0, "delete slot 0");
+    db->deleted_ratio_threshold = 0.01;
+    ASSERT(db_compact(db) == 0, "compact while the manager is gone");
+
+    mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "recreate");
+    ASSERT(ttl_load(mgr, path) == 0, "load");
+    ASSERT(ttl_cleanup_expired(mgr, db) == 0, "sync");
+    uint64_t at = 0;
+    ASSERT(ttl_get(mgr, 2, &at) == 0 && at == 9999999999ULL, "loaded TTL found its row at slot 2");
+    ASSERT(ttl_get(mgr, 3, &at) == 0 && at == 0, "stale slot dropped");
+
+    ttl_destroy(mgr);
+    db_close(db);
+    unlink(path);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing config_init...",       test_config_init},
@@ -242,6 +448,14 @@ int main(void) {
         {"Testing failed_delete_releases_claim...", test_failed_delete_releases_claim},
         {"Testing cleanup_with_zero_batch...",    test_cleanup_with_zero_batch},
         {"Testing heap_order_tracks_updates...",  test_heap_order_tracks_updates},
+        {"Testing user_delete_drops_ttl...",      test_user_delete_drops_ttl},
+        {"Testing compaction_remaps_ttl...",      test_compaction_remaps_ttl},
+        {"Testing stale_entry_never_deletes_other_row...", test_stale_entry_never_deletes_other_row},
+        {"Testing bound_set_rejects_dead_slot...", test_bound_set_rejects_dead_slot},
+        {"Testing default_ttl_applies_to_new_rows...", test_default_ttl_applies_to_new_rows},
+        {"Testing eager_mode_starts_background...", test_eager_mode_starts_background},
+        {"Testing save_load_roundtrip...",        test_save_load_roundtrip},
+        {"Testing loaded_entries_remap_by_fingerprint...", test_loaded_entries_remap_by_fingerprint},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

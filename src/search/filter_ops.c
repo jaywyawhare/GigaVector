@@ -5,6 +5,7 @@
 #include "core/memory.h"
 #include "search/filter_ops.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 #include "search/filter.h"
 #include "core/types.h"
 #include "storage/soa_storage.h"
@@ -63,16 +64,12 @@ static int filter_ops_visit(uint64_t id, void *ctx) {
     return 0;
 }
 
-/** Scan live vectors matching @p filter under the read lock, through the metadata index when it bounds the filter. */
-static int filter_ops_scan(const GV_Database *db, const GV_Filter *filter,
-                           size_t *out_indices, size_t max_count, size_t **grow)
+/** @brief Collect live rows matching @p filter, through the metadata index when it bounds the filter; caller holds a db lock. */
+static int filter_ops_scan_locked(const GV_Database *db, const GV_Filter *filter,
+                                  size_t *out_indices, size_t max_count, size_t **grow)
 {
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
     const GV_SoAStorage *storage = db->soa_storage;
-    if (!storage) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
-        return -1;
-    }
+    if (!storage) return -1;
     FilterOpsScan sc = { storage, filter, out_indices, max_count, grow, 0, 0, 0,
                          __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST), {0} };
     int exact = 0;
@@ -84,58 +81,108 @@ static int filter_ops_scan(const GV_Database *db, const GV_Filter *filter,
     } else {
         for (size_t i = 0; i < storage->count && !sc.failed; i++) filter_ops_visit((uint64_t)i, &sc);
     }
-    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
     return sc.failed ? -1 : sc.matched;
 }
 
-/** Parse @p filter_expr and run one scan; returns the match count or -1. */
+/** @brief Parse @p filter_expr and run one scan under the read lock; returns the match count or -1. */
 static int filter_ops_run(const GV_Database *db, const char *filter_expr,
                           size_t *out_indices, size_t max_count, size_t **grow)
 {
     GV_Filter *filter = filter_parse(filter_expr);
     if (!filter) return -1;
-    int n = filter_ops_scan(db, filter, out_indices, max_count, grow);
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
+    int n = filter_ops_scan_locked(db, filter, out_indices, max_count, grow);
+    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
     filter_destroy(filter);
     return n;
+}
+
+typedef enum { FILTER_OPS_DELETE, FILTER_OPS_UPDATE, FILTER_OPS_UPDATE_META } FilterOpsKind;
+
+typedef struct {
+    FilterOpsKind kind;
+    const float *data;
+    size_t dimension;
+    const char *const *keys;
+    const char *const *values;
+    size_t meta_count;
+} FilterOpsMutation;
+
+/** @brief Apply @p m to one row; caller holds the write lock. */
+static int filter_ops_apply_locked(GV_Database *db, const FilterOpsMutation *m, size_t index)
+{
+    switch (m->kind) {
+    case FILTER_OPS_DELETE:
+        return db_delete_vector_by_index_locked(db, index);
+    case FILTER_OPS_UPDATE:
+        return db_update_vector_locked(db, index, m->data, m->dimension);
+    case FILTER_OPS_UPDATE_META:
+        return db_update_vector_metadata_locked(db, index, m->keys, m->values, m->meta_count);
+    }
+    return -1;
+}
+
+/** @brief Match and mutate rows under one write lock and WAL batch (no slot renumbering in between), emit changes after unlock; rows changed or -1. */
+static int filter_ops_mutate(GV_Database *db, const char *filter_expr, const FilterOpsMutation *m)
+{
+    GV_Filter *filter = filter_parse(filter_expr);
+    if (!filter) return -1;
+
+    size_t *indices = NULL;
+    uint64_t *seqs = NULL;
+    int changed = 0;
+    int emits = m->kind == FILTER_OPS_DELETE || m->kind == FILTER_OPS_UPDATE;
+    db_wal_batch_begin();
+    pthread_rwlock_wrlock(&db->rwlock);
+    int count = filter_ops_scan_locked(db, filter, NULL, 0, &indices);
+    if (count > 0 && emits) {
+        seqs = (uint64_t *)gv_calloc((size_t)count, sizeof(uint64_t));
+        if (!seqs) count = -1;
+    }
+    if (count > 0) {
+        for (int i = 0; i < count; i++) {
+            if (filter_ops_apply_locked(db, m, indices[i]) == 0) {
+                if (seqs) seqs[changed] = db_cdc_reserve_locked(db);
+                indices[changed++] = indices[i];
+            }
+        }
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    int durable = db_wal_batch_end();
+    filter_destroy(filter);
+
+    if (count < 0 || durable != 0) {
+        for (int i = 0; seqs && i < changed; i++) db_cdc_cancel(db, seqs[i]);
+        gv_free(seqs);
+        gv_free(indices);
+        return -1;
+    }
+    for (int i = 0; seqs && i < changed; i++) {
+        if (m->kind == FILTER_OPS_DELETE) {
+            db_emit_change_seq(db, seqs[i], GV_CDC_DELETE, GV_EVENT_DELETE, indices[i], NULL, 0);
+        } else {
+            db_emit_change_seq(db, seqs[i], GV_CDC_UPDATE, GV_EVENT_UPDATE, indices[i], m->data,
+                               m->dimension);
+        }
+    }
+    gv_free(seqs);
+    gv_free(indices);
+    return changed;
 }
 
 int db_delete_by_filter(GV_Database *db, const char *filter_expr)
 {
     if (!db || !filter_expr) return -1;
-
-    size_t *indices = NULL;
-    int count = filter_ops_run(db, filter_expr, NULL, 0, &indices);
-    if (count <= 0) {
-        gv_free(indices);
-        return count;
-    }
-
-    int deleted = 0;
-    for (int i = count - 1; i >= 0; i--) {
-        if (db_delete_vector_by_index(db, indices[i]) == 0) deleted++;
-    }
-    gv_free(indices);
-    return deleted;
+    FilterOpsMutation m = { FILTER_OPS_DELETE, NULL, 0, NULL, NULL, 0 };
+    return filter_ops_mutate(db, filter_expr, &m);
 }
 
 int db_update_by_filter(GV_Database *db, const char *filter_expr,
                             const float *new_data, size_t dimension)
 {
-    if (!db || !filter_expr || !new_data || dimension == 0) return -1;
-
-    size_t *indices = NULL;
-    int count = filter_ops_run(db, filter_expr, NULL, 0, &indices);
-    if (count <= 0) {
-        gv_free(indices);
-        return count;
-    }
-
-    int updated = 0;
-    for (int i = 0; i < count; i++) {
-        if (db_update_vector(db, indices[i], new_data, dimension) == 0) updated++;
-    }
-    gv_free(indices);
-    return updated;
+    if (!db || !filter_expr || !new_data || dimension == 0 || dimension != db->dimension) return -1;
+    FilterOpsMutation m = { FILTER_OPS_UPDATE, new_data, dimension, NULL, NULL, 0 };
+    return filter_ops_mutate(db, filter_expr, &m);
 }
 
 int db_update_metadata_by_filter(GV_Database *db, const char *filter_expr,
@@ -145,23 +192,9 @@ int db_update_metadata_by_filter(GV_Database *db, const char *filter_expr,
 {
     if (!db || !filter_expr) return -1;
     if (metadata_count > 0 && (!metadata_keys || !metadata_values)) return -1;
-
-    size_t *indices = NULL;
-    int count = filter_ops_run(db, filter_expr, NULL, 0, &indices);
-    if (count <= 0) {
-        gv_free(indices);
-        return count;
-    }
-
-    int updated = 0;
-    for (int i = 0; i < count; i++) {
-        if (db_update_vector_metadata(db, indices[i], metadata_keys, metadata_values,
-                                      metadata_count) == 0) {
-            updated++;
-        }
-    }
-    gv_free(indices);
-    return updated;
+    FilterOpsMutation m = { FILTER_OPS_UPDATE_META, NULL, 0, metadata_keys, metadata_values,
+                            metadata_count };
+    return filter_ops_mutate(db, filter_expr, &m);
 }
 
 int db_count_by_filter(const GV_Database *db, const char *filter_expr)

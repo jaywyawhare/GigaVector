@@ -89,7 +89,7 @@ int db_search_spec(const GV_Database *db, const float *query, size_t k,
 GV_DistanceType db_default_metric(const GV_Database *db);
 
 /** @brief Current vector count, under the read lock. */
-size_t db_count_locked(const GV_Database *db);
+size_t db_count(const GV_Database *db);
 
 /** @brief Copy the vectors of @p ids into @p out (n x dim); ok[i] = 1 when row i was copied. */
 int db_copy_vectors(const GV_Database *db, const size_t *ids, size_t n, float *out,

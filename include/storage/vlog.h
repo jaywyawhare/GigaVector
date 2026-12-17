@@ -93,7 +93,7 @@ size_t vlog_record_count(const GV_VLog *vl);
  * @param vl Log handle (updated in place to point at the compacted file).
  * @param live Liveness predicate; must be non-NULL.
  * @param ctx Opaque context passed to @p live.
- * @param old_offsets_out Output: array of old offsets of surviving records (caller frees with gv_free()); may be NULL.
+ * @param old_offsets_out Output: ascending array of old offsets of surviving records (caller frees with gv_free()); may be NULL.
  * @param new_offsets_out Output: array of their new offsets (caller frees with gv_free()); may be NULL.
  * @param n_remapped_out  Output: number of surviving records. Must be non-NULL.
  * @return 0 on success, -1 on error.

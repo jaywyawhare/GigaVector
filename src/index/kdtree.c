@@ -13,6 +13,9 @@
 #include "schema/vector.h"
 #include "storage/soa_storage.h"
 
+#define KDTREE_FORMAT_SOA 2u
+#define KDTREE_SOA_MAGIC  0x4B445432u
+
 static GV_KDNode *kdtree_create_node(size_t vector_index, size_t axis) {
     GV_KDNode *node = (GV_KDNode *)gv_alloc(sizeof(GV_KDNode));
     if (node == NULL) {
@@ -53,16 +56,14 @@ static int kd_push(GV_KDStack *st, const GV_KDNode *node, float bound, int check
     return 0;
 }
 
-int kdtree_insert(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index, size_t depth) {
-    if (root == NULL || storage == NULL || vector_index >= storage->count) {
-        return -1;
-    }
-    const float *point_data = soa_storage_get_data(storage, vector_index);
+/** @brief Link the detached @p node (row already in @p storage) into the tree, setting its axis. */
+static int kdtree_link_node(GV_KDNode **root, const GV_SoAStorage *storage, GV_KDNode *node) {
+    const float *point_data = soa_storage_get_data(storage, node->vector_index);
     if (point_data == NULL) {
         return -1;
     }
-
     GV_KDNode **slot = root;
+    size_t depth = 0;
     while (*slot != NULL) {
         GV_KDNode *current = *slot;
         const float *current_data = soa_storage_get_data(storage, current->vector_index);
@@ -73,55 +74,128 @@ int kdtree_insert(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index,
         slot = (point_data[axis] < current_data[axis]) ? &current->left : &current->right;
         depth++;
     }
-
-    GV_KDNode *node = kdtree_create_node(vector_index, depth % storage->dimension);
-    if (node == NULL) {
-        return -1;
-    }
+    node->axis = depth % storage->dimension;
+    node->left = NULL;
+    node->right = NULL;
     *slot = node;
     return 0;
 }
 
-/** @brief Write one present node's body (axis, vector, optional metadata). */
-static int kdtree_save_node(const GV_KDNode *node, const GV_SoAStorage *storage, FILE *out, uint32_t version) {
-    if (write_u8(out, 1) != 0 || node->vector_index >= storage->count) {
+int kdtree_insert(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index, size_t depth) {
+    (void)depth;
+    if (root == NULL || storage == NULL || vector_index >= storage->count) {
         return -1;
     }
-    const float *data = soa_storage_get_data(storage, node->vector_index);
-    if (data == NULL || storage->dimension > UINT32_MAX || node->axis > UINT32_MAX) {
+    GV_KDNode *node = kdtree_create_node(vector_index, 0);
+    if (node == NULL) {
         return -1;
     }
-    if (write_u32(out, (uint32_t)node->axis) != 0 || write_floats(out, data, storage->dimension) != 0) {
-        return -1;
-    }
-    if (version >= 2 && write_metadata(out, soa_storage_get_metadata(storage, node->vector_index)) != 0) {
+    if (kdtree_link_node(root, storage, node) != 0) {
+        gv_free(node);
         return -1;
     }
     return 0;
 }
 
-int kdtree_save_recursive(const GV_KDNode *node, const GV_SoAStorage *storage, FILE *out, uint32_t version) {
-    if (out == NULL || storage == NULL) {
+typedef struct {
+    float v;
+    size_t id;
+} GV_KDKey;
+
+/** @brief Ascending order with NaN last, matching the insert rule (NaN never goes left). */
+static int kd_key_cmp(const void *a, const void *b) {
+    float x = ((const GV_KDKey *)a)->v, y = ((const GV_KDKey *)b)->v;
+    if (x < y) return -1;
+    if (y < x) return 1;
+    return (int)isnan(x) - (int)isnan(y);
+}
+
+typedef struct {
+    size_t lo, hi, depth;
+    GV_KDNode **slot;
+} GV_KDBuildFrame;
+
+/** @brief Build a balanced tree over @p ids (permuted in place); left subtrees hold strictly smaller keys. */
+static int kdtree_build_balanced(GV_KDNode **root, const GV_SoAStorage *storage, size_t *ids, size_t n) {
+    *root = NULL;
+    if (n == 0) return 0;
+    GV_KDKey *keys = (GV_KDKey *)gv_alloc(n * sizeof(GV_KDKey));
+    GV_KDBuildFrame *st = (GV_KDBuildFrame *)gv_alloc(n * sizeof(GV_KDBuildFrame));
+    if (keys == NULL || st == NULL) {
+        gv_free(keys);
+        gv_free(st);
         return -1;
     }
-    GV_KDStack st = { NULL, 0, 0 };
-    int rc = kd_push(&st, node, 0.0f, 0);
-    while (rc == 0 && st.n > 0) {
-        const GV_KDNode *cur = st.items[--st.n].node;
-        if (cur == NULL) {
-            rc = write_u8(out, 0) != 0 ? -1 : 0;
-            continue;
+    size_t top = 0;
+    st[top++] = (GV_KDBuildFrame){ 0, n, 0, root };
+    int rc = 0;
+    while (top > 0 && rc == 0) {
+        GV_KDBuildFrame f = st[--top];
+        size_t m = f.hi - f.lo;
+        size_t axis = f.depth % storage->dimension;
+        for (size_t i = 0; i < m; i++) {
+            keys[i].id = ids[f.lo + i];
+            keys[i].v = soa_storage_row(storage, keys[i].id)[axis];
         }
-        if (kdtree_save_node(cur, storage, out, version) != 0 ||
-            kd_push(&st, cur->right, 0.0f, 0) != 0 || kd_push(&st, cur->left, 0.0f, 0) != 0) {
+        qsort(keys, m, sizeof(GV_KDKey), kd_key_cmp);
+        size_t mid = m / 2;
+        if (isnan(keys[mid].v)) mid = 0;
+        while (mid > 0 && keys[mid - 1].v == keys[mid].v) mid--;
+        for (size_t i = 0; i < m; i++) ids[f.lo + i] = keys[i].id;
+
+        GV_KDNode *node = kdtree_create_node(keys[mid].id, axis);
+        if (node == NULL) {
             rc = -1;
+            break;
         }
+        *f.slot = node;
+        size_t p = f.lo + mid;
+        if (p + 1 < f.hi) st[top++] = (GV_KDBuildFrame){ p + 1, f.hi, f.depth + 1, &node->right };
+        if (p > f.lo) st[top++] = (GV_KDBuildFrame){ f.lo, p, f.depth + 1, &node->left };
     }
-    gv_free(st.items);
+    gv_free(st);
+    gv_free(keys);
+    if (rc != 0) {
+        kdtree_destroy_recursive(*root);
+        *root = NULL;
+    }
     return rc;
 }
 
-/** Read one serialized node body (axis, vector, metadata) and append it to @p storage. */
+int kdtree_save_recursive(const GV_KDNode *node, const GV_SoAStorage *storage, FILE *out, uint32_t version) {
+    (void)node;
+    if (out == NULL || storage == NULL) {
+        return -1;
+    }
+    if (write_u8(out, (uint8_t)KDTREE_FORMAT_SOA) != 0 || write_u32(out, KDTREE_SOA_MAGIC) != 0) {
+        return -1;
+    }
+    return soa_storage_save(storage, out, version);
+}
+
+/** @brief Load the SoA payload and build a balanced tree over its live rows. */
+static int kdtree_load_soa(GV_KDNode **root, GV_SoAStorage *storage, FILE *in, uint32_t version) {
+    uint32_t magic = 0;
+    if (read_u32(in, &magic) != 0 || magic != KDTREE_SOA_MAGIC) {
+        return -1;
+    }
+    if (soa_storage_load(storage, in, version) != 0) {
+        return -1;
+    }
+    size_t n = storage->count, live = 0;
+    size_t *ids = (size_t *)gv_alloc((n ? n : 1) * sizeof(size_t));
+    if (ids == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (soa_storage_is_deleted(storage, i) != 1) ids[live++] = i;
+    }
+    int rc = kdtree_build_balanced(root, storage, ids, live);
+    gv_free(ids);
+    return rc;
+}
+
+/** @brief Read one legacy node body (axis, vector, metadata) and append it to @p storage. */
 static GV_KDNode *kdtree_load_node(GV_SoAStorage *storage, FILE *in, size_t dimension, uint32_t version) {
     uint32_t axis_u32 = 0;
     if (read_u32(in, &axis_u32) != 0 || axis_u32 >= dimension) {
@@ -132,42 +206,30 @@ static GV_KDNode *kdtree_load_node(GV_SoAStorage *storage, FILE *in, size_t dime
     if (temp_data == NULL) {
         return NULL;
     }
-    if (read_floats(in, temp_data, dimension) != 0) {
+    GV_Vector holder = { .dimension = dimension, .data = NULL, .metadata = NULL };
+    if (read_floats(in, temp_data, dimension) != 0 ||
+        (version >= 2 && read_metadata_into_vector(in, &holder) != 0)) {
+        metadata_free(holder.metadata);
         gv_free(temp_data);
         return NULL;
     }
 
-    GV_Metadata *metadata = NULL;
-    if (version >= 2) {
-        GV_Vector temp_vec;
-        temp_vec.dimension = dimension;
-        temp_vec.data = NULL;
-        temp_vec.metadata = NULL;
-        if (read_metadata_into_vector(in, &temp_vec) != 0) {
-            gv_free(temp_data);
-            return NULL;
-        }
-        metadata = temp_vec.metadata;
-    }
-
-    size_t vector_index = soa_storage_add(storage, temp_data, metadata);
+    size_t vector_index = soa_storage_add(storage, temp_data, holder.metadata);
     gv_free(temp_data);
     if (vector_index == (size_t)-1) {
-        metadata_free(metadata);
+        metadata_free(holder.metadata);
         return NULL;
     }
-    return kdtree_create_node(vector_index, (size_t)axis_u32);
+    GV_KDNode *node = kdtree_create_node(vector_index, (size_t)axis_u32);
+    if (node == NULL) {
+        soa_storage_mark_deleted(storage, vector_index);
+    }
+    return node;
 }
 
-int kdtree_load_recursive(GV_KDNode **root, GV_SoAStorage *storage, FILE *in, size_t dimension, uint32_t version) {
-    if (root == NULL || in == NULL || dimension == 0 || storage == NULL) {
-        return -1;
-    }
-    if (storage->dimension != dimension || dimension > SIZE_MAX / sizeof(float)) {
-        return -1;
-    }
-
-    *root = NULL;
+/** @brief Legacy pre-order node format; @p first is the already-read presence flag of the root. */
+static int kdtree_load_legacy(GV_KDNode **root, GV_SoAStorage *storage, FILE *in, size_t dimension,
+                              uint32_t version, uint8_t first) {
     size_t cap = 64, top = 0;
     GV_KDNode ***stack = (GV_KDNode ***)gv_alloc(cap * sizeof(*stack));
     if (stack == NULL) {
@@ -175,12 +237,14 @@ int kdtree_load_recursive(GV_KDNode **root, GV_SoAStorage *storage, FILE *in, si
     }
     stack[top++] = root;
 
+    int have_flag = 1;
     while (top > 0) {
         GV_KDNode **slot = stack[--top];
-        uint8_t present = 0;
-        if (read_u8(in, &present) != 0 || present > 1) {
+        uint8_t present = first;
+        if (!have_flag && (read_u8(in, &present) != 0 || present > 1)) {
             goto fail;
         }
+        have_flag = 0;
         if (present == 0) {
             *slot = NULL;
             continue;
@@ -206,9 +270,35 @@ int kdtree_load_recursive(GV_KDNode **root, GV_SoAStorage *storage, FILE *in, si
 
 fail:
     gv_free(stack);
-    kdtree_destroy_recursive(*root);
-    *root = NULL;
     return -1;
+}
+
+int kdtree_load_recursive(GV_KDNode **root, GV_SoAStorage *storage, FILE *in, size_t dimension, uint32_t version) {
+    if (root == NULL || in == NULL || dimension == 0 || storage == NULL) {
+        return -1;
+    }
+    if (storage->dimension != dimension || dimension > SIZE_MAX / sizeof(float)) {
+        return -1;
+    }
+
+    *root = NULL;
+    uint8_t first = 0;
+    if (read_u8(in, &first) != 0) {
+        return -1;
+    }
+    int rc;
+    if (first == KDTREE_FORMAT_SOA) {
+        rc = kdtree_load_soa(root, storage, in, version);
+    } else if (first <= 1) {
+        rc = kdtree_load_legacy(root, storage, in, dimension, version, first);
+    } else {
+        rc = -1;
+    }
+    if (rc != 0) {
+        kdtree_destroy_recursive(*root);
+        *root = NULL;
+    }
+    return rc;
 }
 
 void kdtree_destroy_recursive(GV_KDNode *node) {
@@ -231,152 +321,64 @@ typedef struct {
     size_t count;
     size_t capacity;
     float worst_distance;
+    float radius;
     GV_DistanceType distance_type;
     const char *filter_key;
     const char *filter_value;
 } GV_KNNContext;
 
-typedef struct {
-    GV_SoAStorage *storage;
-    GV_Vector *temp_views;
-    size_t temp_views_capacity;
-} GV_KNNStorageContext;
-
-static GV_Vector *knn_get_vector_view(GV_KNNStorageContext *storage_ctx, size_t index) {
-    if (storage_ctx == NULL || storage_ctx->storage == NULL) {
-        return NULL;
-    }
-    if (index >= storage_ctx->temp_views_capacity) {
-        size_t new_capacity = (storage_ctx->temp_views_capacity == 0) ? 16 : storage_ctx->temp_views_capacity * 2;
-        while (new_capacity <= index) {
-            new_capacity *= 2;
-        }
-        GV_Vector *new_views = (GV_Vector *)gv_realloc(storage_ctx->temp_views, new_capacity * sizeof(GV_Vector));
-        if (new_views == NULL) {
+/** @brief Caller-owned copy (data + metadata) of row @p index, or NULL on failure. */
+static GV_Vector *kd_materialize_owned_copy(const GV_SoAStorage *storage, size_t index) {
+    const float *data = soa_storage_get_data(storage, index);
+    if (data == NULL) return NULL;
+    GV_Vector *copy = vector_create_from_data(storage->dimension, data);
+    if (copy == NULL) return NULL;
+    GV_Metadata *meta = soa_storage_get_metadata(storage, index);
+    if (meta != NULL) {
+        copy->metadata = metadata_copy(meta);
+        if (copy->metadata == NULL) {
+            vector_destroy(copy);
             return NULL;
         }
-        storage_ctx->temp_views = new_views;
-        storage_ctx->temp_views_capacity = new_capacity;
-    }
-    if (soa_storage_get_vector_view(storage_ctx->storage, index, &storage_ctx->temp_views[index]) != 0) {
-        return NULL;
-    }
-    return &storage_ctx->temp_views[index];
-}
-
-/* Build a caller-owned deep copy (data + metadata) of the vector at @p index by
- * fetching a FRESH view from storage. Unlike reading a stored `results[].vector`
- * pointer, this never depends on the transient temp_views array (which may have
- * been reallocated mid-search or freed before the caller reads the results).
- * Returns NULL on failure. */
-static GV_Vector *kd_materialize_owned_copy(const GV_SoAStorage *storage, size_t index) {
-    GV_Vector view;
-    if (soa_storage_get_vector_view((GV_SoAStorage *)storage, index, &view) != 0) {
-        return NULL;
-    }
-    GV_Vector *copy = vector_create_from_data(view.dimension, view.data);
-    if (copy == NULL) return NULL;
-    if (view.metadata != NULL) {
-        GV_Metadata *src = view.metadata;
-        GV_Metadata *dst_head = NULL, *dst_tail = NULL;
-        while (src != NULL) {
-            GV_Metadata *new_meta = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-            if (new_meta == NULL) {
-                while (dst_head != NULL) {
-                    GV_Metadata *next = dst_head->next;
-                    gv_free(dst_head->key);
-                    gv_free(dst_head->value);
-                    gv_free(dst_head);
-                    dst_head = next;
-                }
-                vector_destroy(copy);
-                return NULL;
-            }
-            new_meta->key = src->key ? gv_dup_cstr(src->key) : NULL;
-            new_meta->value = src->value ? gv_dup_cstr(src->value) : NULL;
-            new_meta->next = NULL;
-            if (dst_head == NULL) dst_head = dst_tail = new_meta;
-            else { dst_tail->next = new_meta; dst_tail = new_meta; }
-            src = src->next;
-        }
-        copy->metadata = dst_head;
     }
     return copy;
 }
 
-static void knn_insert_result(GV_KNNContext *ctx, GV_KNNStorageContext *storage_ctx, size_t vector_index, float distance) {
-    if (ctx == NULL || storage_ctx == NULL) {
-        return;
-    }
-
-    GV_Vector *vector = knn_get_vector_view(storage_ctx, vector_index);
-    if (vector == NULL) {
-        return;
-    }
-
+static void knn_insert_result(GV_KNNContext *ctx, size_t vector_index, float distance) {
+    size_t i;
     if (ctx->count < ctx->capacity) {
-        ctx->results[ctx->count].vector = vector;
-        ctx->results[ctx->count].distance = distance;
-        ctx->results[ctx->count].id = vector_index;
-        ctx->count++;
-
-        for (size_t i = ctx->count - 1; i > 0; --i) {
-            if (ctx->results[i].distance < ctx->results[i - 1].distance) {
-                GV_SearchResult temp = ctx->results[i];
-                ctx->results[i] = ctx->results[i - 1];
-                ctx->results[i - 1] = temp;
-            } else {
-                break;
-            }
-        }
-
-        if (ctx->count == ctx->capacity) {
-            ctx->worst_distance = ctx->results[ctx->count - 1].distance;
-        }
+        i = ctx->count++;
     } else if (distance < ctx->worst_distance) {
-        ctx->results[ctx->count - 1].vector = vector;
-        ctx->results[ctx->count - 1].distance = distance;
-        ctx->results[ctx->count - 1].id = vector_index;
-
-        for (size_t i = ctx->count - 1; i > 0; --i) {
-            if (ctx->results[i].distance < ctx->results[i - 1].distance) {
-                GV_SearchResult temp = ctx->results[i];
-                ctx->results[i] = ctx->results[i - 1];
-                ctx->results[i - 1] = temp;
-            } else {
-                break;
-            }
-        }
-
+        i = ctx->count - 1;
+    } else {
+        return;
+    }
+    ctx->results[i].vector = NULL;
+    ctx->results[i].distance = distance;
+    ctx->results[i].id = vector_index;
+    for (; i > 0 && ctx->results[i].distance < ctx->results[i - 1].distance; --i) {
+        GV_SearchResult temp = ctx->results[i];
+        ctx->results[i] = ctx->results[i - 1];
+        ctx->results[i - 1] = temp;
+    }
+    if (ctx->count == ctx->capacity) {
         ctx->worst_distance = ctx->results[ctx->count - 1].distance;
     }
 }
 
-static int knn_check_metadata_filter(const GV_SoAStorage *storage, size_t vector_index, const char *key, const char *value) {
-    if (key == NULL || value == NULL) {
-        return 1;
+/** @brief Distance from the query to row @p vi when it is live and passes the filter; NAN otherwise. */
+static float kd_row_distance(const GV_SoAStorage *storage, size_t vi, const GV_Vector *query,
+                             const GV_KNNContext *ctx, const float *node_data) {
+    if (soa_storage_is_deleted(storage, vi) == 1 ||
+        !metadata_match(soa_storage_get_metadata(storage, vi), ctx->filter_key, ctx->filter_value)) {
+        return NAN;
     }
-    if (storage == NULL) {
-        return 0;
-    }
-    GV_Metadata *metadata = soa_storage_get_metadata(storage, vector_index);
-    if (metadata == NULL) {
-        return 0;
-    }
-    GV_Vector temp_vec;
-    temp_vec.dimension = storage->dimension;
-    temp_vec.data = NULL;
-    temp_vec.metadata = metadata;
-    const char *meta_value = vector_get_metadata(&temp_vec, key);
-    if (meta_value == NULL) {
-        return 0;
-    }
-    return (strcmp(meta_value, value) == 0) ? 1 : 0;
+    return gv_distance_raw(node_data, query->data, storage->dimension, ctx->distance_type);
 }
 
 /** @brief Iterative k-NN walk over the tree. */
 static int knn_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, const GV_Vector *query,
-                           GV_KNNContext *ctx, GV_KNNStorageContext *storage_ctx) {
+                           GV_KNNContext *ctx) {
     GV_KDStack st = { NULL, 0, 0 };
     int rc = kd_push(&st, root, 0.0f, 0);
     while (rc == 0 && st.n > 0) {
@@ -388,15 +390,6 @@ static int knn_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, 
         }
 
         const float *node_data = soa_storage_get_data(storage, node->vector_index);
-        if (node_data != NULL && soa_storage_is_deleted(storage, node->vector_index) != 1 &&
-            knn_check_metadata_filter(storage, node->vector_index, ctx->filter_key, ctx->filter_value)) {
-            GV_Vector node_vec;
-            node_vec.dimension = storage->dimension;
-            node_vec.data = (float *)node_data;
-            node_vec.metadata = soa_storage_get_metadata(storage, node->vector_index);
-            knn_insert_result(ctx, storage_ctx, node->vector_index, distance(&node_vec, query, ctx->distance_type));
-        }
-
         if (node_data == NULL) {
             if ((node->right && kd_push(&st, node->right, 0.0f, 0) != 0) ||
                 (node->left && kd_push(&st, node->left, 0.0f, 0) != 0)) {
@@ -404,6 +397,9 @@ static int knn_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, 
             }
             continue;
         }
+        float d = kd_row_distance(storage, node->vector_index, query, ctx, node_data);
+        if (!isnan(d)) knn_insert_result(ctx, node->vector_index, d);
+
         float query_value = query->data[node->axis];
         float node_value = node_data[node->axis];
         float diff = query_value - node_value;
@@ -418,138 +414,49 @@ static int knn_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, 
     return rc;
 }
 
+/** @brief Replace the result ids in ctx with owned copies; returns the count or -1. */
+static int kd_finish(GV_KNNContext *ctx, const GV_SoAStorage *storage, size_t cap, int rc) {
+    if (rc != 0) {
+        memset(ctx->results, 0, cap * sizeof(GV_SearchResult));
+        return -1;
+    }
+    for (size_t i = 0; i < ctx->count; ++i) {
+        ctx->results[i].vector = kd_materialize_owned_copy(storage, ctx->results[i].id);
+    }
+    return (int)ctx->count;
+}
+
+/** @brief Validate a search's common arguments; 1 when the search should run. */
+static int kd_args_ok(const GV_SoAStorage *storage, const GV_Vector *query, const void *results,
+                      GV_DistanceType distance_type) {
+    return storage != NULL && query != NULL && results != NULL && query->dimension != 0 &&
+           query->data != NULL && query->dimension == storage->dimension &&
+           (unsigned)distance_type <= GV_DISTANCE_JACCARD;
+}
+
 int kdtree_knn_search(const GV_KDNode *root, const GV_SoAStorage *storage, const GV_Vector *query, size_t k,
                           GV_SearchResult *results, GV_DistanceType distance_type) {
-    if (storage == NULL || query == NULL || results == NULL) {
-        return -1;
-    }
-
-    if (query->dimension == 0 || query->data == NULL || query->dimension != storage->dimension ||
-        (unsigned)distance_type > GV_DISTANCE_JACCARD) {
-        return -1;
-    }
-    if (root == NULL || k == 0) {
-        return 0;
-    }
-
-    GV_KNNContext ctx;
-    ctx.results = results;
-    ctx.count = 0;
-    ctx.capacity = k;
-    ctx.worst_distance = FLT_MAX;
-    ctx.distance_type = distance_type;
-    ctx.filter_key = NULL;
-    ctx.filter_value = NULL;
-
-    GV_KNNStorageContext storage_ctx;
-    storage_ctx.storage = (GV_SoAStorage *)storage;
-    storage_ctx.temp_views = NULL;
-    storage_ctx.temp_views_capacity = 0;
-
-    memset(results, 0, k * sizeof(GV_SearchResult));
-
-    if (knn_search_iter(root, storage, query, &ctx, &storage_ctx) != 0) {
-        gv_free(storage_ctx.temp_views);
-        memset(results, 0, k * sizeof(GV_SearchResult));
-        return -1;
-    }
-
-    /* Materialize owned deep copies from FRESH views (by id) so results stay
-     * valid after temp_views is freed and are immune to the mid-search realloc
-     * that relocated the transient view pointers. */
-    for (size_t i = 0; i < ctx.count; ++i) {
-        ctx.results[i].vector = ctx.results[i].is_sparse
-            ? NULL
-            : kd_materialize_owned_copy(storage, ctx.results[i].id);
-    }
-
-    gv_free(storage_ctx.temp_views);
-    return (int)ctx.count;
+    return kdtree_knn_search_filtered(root, storage, query, k, results, distance_type, NULL, NULL);
 }
 
 int kdtree_knn_search_filtered(const GV_KDNode *root, const GV_SoAStorage *storage, const GV_Vector *query, size_t k,
                                    GV_SearchResult *results, GV_DistanceType distance_type,
                                    const char *filter_key, const char *filter_value) {
-    if (storage == NULL || query == NULL || results == NULL) {
-        return -1;
-    }
-
-    if (query->dimension == 0 || query->data == NULL || query->dimension != storage->dimension ||
-        (unsigned)distance_type > GV_DISTANCE_JACCARD) {
+    if (!kd_args_ok(storage, query, results, distance_type)) {
         return -1;
     }
     if (root == NULL || k == 0) {
         return 0;
     }
 
-    GV_KNNContext ctx;
-    ctx.results = results;
-    ctx.count = 0;
-    ctx.capacity = k;
-    ctx.worst_distance = FLT_MAX;
-    ctx.distance_type = distance_type;
-    ctx.filter_key = filter_key;
-    ctx.filter_value = filter_value;
-
-    GV_KNNStorageContext storage_ctx;
-    storage_ctx.storage = (GV_SoAStorage *)storage;
-    storage_ctx.temp_views = NULL;
-    storage_ctx.temp_views_capacity = 0;
-
+    GV_KNNContext ctx = { results, 0, k, FLT_MAX, 0.0f, distance_type, filter_key, filter_value };
     memset(results, 0, k * sizeof(GV_SearchResult));
-
-    if (knn_search_iter(root, storage, query, &ctx, &storage_ctx) != 0) {
-        gv_free(storage_ctx.temp_views);
-        memset(results, 0, k * sizeof(GV_SearchResult));
-        return -1;
-    }
-
-    /* Materialize owned deep copies from FRESH views (by id) so results stay
-     * valid after temp_views is freed and are immune to the mid-search realloc
-     * that relocated the transient view pointers. */
-    for (size_t i = 0; i < ctx.count; ++i) {
-        ctx.results[i].vector = ctx.results[i].is_sparse
-            ? NULL
-            : kd_materialize_owned_copy(storage, ctx.results[i].id);
-    }
-
-    gv_free(storage_ctx.temp_views);
-    return (int)ctx.count;
-}
-
-typedef struct {
-    GV_SearchResult *results;
-    size_t count;
-    size_t capacity;
-    float radius;
-    GV_DistanceType distance_type;
-    const char *filter_key;
-    const char *filter_value;
-} GV_RangeContext;
-
-static void range_insert_result(GV_RangeContext *ctx, GV_KNNStorageContext *storage_ctx, size_t vector_index, float distance) {
-    if (ctx == NULL || storage_ctx == NULL || distance > ctx->radius) {
-        return;
-    }
-
-    if (ctx->count >= ctx->capacity) {
-        return;
-    }
-
-    GV_Vector *vector = knn_get_vector_view(storage_ctx, vector_index);
-    if (vector == NULL) {
-        return;
-    }
-
-    ctx->results[ctx->count].vector = vector;
-    ctx->results[ctx->count].distance = distance;
-    ctx->results[ctx->count].id = vector_index;
-    ctx->count++;
+    return kd_finish(&ctx, storage, k, knn_search_iter(root, storage, query, &ctx));
 }
 
 /** @brief Iterative range walk, near side before far side. */
 static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, const GV_Vector *query,
-                             GV_RangeContext *ctx, GV_KNNStorageContext *storage_ctx) {
+                             GV_KNNContext *ctx) {
     GV_KDStack st = { NULL, 0, 0 };
     int rc = kd_push(&st, root, 0.0f, 0);
     while (rc == 0 && st.n > 0) {
@@ -563,16 +470,12 @@ static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage
             continue;
         }
 
-        if (soa_storage_is_deleted(storage, node->vector_index) != 1 &&
-            knn_check_metadata_filter(storage, node->vector_index, ctx->filter_key, ctx->filter_value)) {
-            GV_Vector node_vec;
-            node_vec.dimension = storage->dimension;
-            node_vec.data = (float *)node_data;
-            node_vec.metadata = soa_storage_get_metadata(storage, node->vector_index);
-            float dist = distance(&node_vec, query, ctx->distance_type);
-            if (dist <= ctx->radius) {
-                range_insert_result(ctx, storage_ctx, node->vector_index, dist);
-            }
+        float dist = kd_row_distance(storage, node->vector_index, query, ctx, node_data);
+        if (dist <= ctx->radius && ctx->count < ctx->capacity) {
+            ctx->results[ctx->count].vector = NULL;
+            ctx->results[ctx->count].distance = dist;
+            ctx->results[ctx->count].id = node->vector_index;
+            ctx->count++;
         }
 
         float query_value = query->data[node->axis];
@@ -592,102 +495,25 @@ static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage
 
 int kdtree_range_search(const GV_KDNode *root, const GV_SoAStorage *storage, const GV_Vector *query, float radius,
                             GV_SearchResult *results, size_t max_results, GV_DistanceType distance_type) {
-    if (storage == NULL || query == NULL || results == NULL ||
-        isnan(radius) || (radius < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT)) {
-        return -1;
-    }
-
-    if (query->dimension == 0 || query->data == NULL || query->dimension != storage->dimension ||
-        (unsigned)distance_type > GV_DISTANCE_JACCARD) {
-        return -1;
-    }
-    if (root == NULL || max_results == 0) {
-        return 0;
-    }
-
-    GV_RangeContext ctx;
-    ctx.results = results;
-    ctx.count = 0;
-    ctx.capacity = max_results;
-    ctx.radius = radius;
-    ctx.distance_type = distance_type;
-    ctx.filter_key = NULL;
-    ctx.filter_value = NULL;
-
-    GV_KNNStorageContext storage_ctx;
-    storage_ctx.storage = (GV_SoAStorage *)storage;
-    storage_ctx.temp_views = NULL;
-    storage_ctx.temp_views_capacity = 0;
-
-    memset(results, 0, max_results * sizeof(GV_SearchResult));
-
-    if (range_search_iter(root, storage, query, &ctx, &storage_ctx) != 0) {
-        gv_free(storage_ctx.temp_views);
-        memset(results, 0, max_results * sizeof(GV_SearchResult));
-        return -1;
-    }
-
-    /* Replace the transient view pointers with owned deep copies (fetched fresh
-     * by id) so the caller does not read freed temp_views memory. */
-    for (size_t i = 0; i < ctx.count; ++i) {
-        ctx.results[i].vector = ctx.results[i].is_sparse
-            ? NULL
-            : kd_materialize_owned_copy(storage, ctx.results[i].id);
-    }
-
-    gv_free(storage_ctx.temp_views);
-    return (int)ctx.count;
+    return kdtree_range_search_filtered(root, storage, query, radius, results, max_results, distance_type,
+                                        NULL, NULL);
 }
 
 int kdtree_range_search_filtered(const GV_KDNode *root, const GV_SoAStorage *storage, const GV_Vector *query, float radius,
                                      GV_SearchResult *results, size_t max_results,
                                      GV_DistanceType distance_type,
                                      const char *filter_key, const char *filter_value) {
-    if (storage == NULL || query == NULL || results == NULL ||
+    if (!kd_args_ok(storage, query, results, distance_type) ||
         isnan(radius) || (radius < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT)) {
-        return -1;
-    }
-
-    if (query->dimension == 0 || query->data == NULL || query->dimension != storage->dimension ||
-        (unsigned)distance_type > GV_DISTANCE_JACCARD) {
         return -1;
     }
     if (root == NULL || max_results == 0) {
         return 0;
     }
 
-    GV_RangeContext ctx;
-    ctx.results = results;
-    ctx.count = 0;
-    ctx.capacity = max_results;
-    ctx.radius = radius;
-    ctx.distance_type = distance_type;
-    ctx.filter_key = filter_key;
-    ctx.filter_value = filter_value;
-
-    GV_KNNStorageContext storage_ctx;
-    storage_ctx.storage = (GV_SoAStorage *)storage;
-    storage_ctx.temp_views = NULL;
-    storage_ctx.temp_views_capacity = 0;
-
+    GV_KNNContext ctx = { results, 0, max_results, FLT_MAX, radius, distance_type, filter_key, filter_value };
     memset(results, 0, max_results * sizeof(GV_SearchResult));
-
-    if (range_search_iter(root, storage, query, &ctx, &storage_ctx) != 0) {
-        gv_free(storage_ctx.temp_views);
-        memset(results, 0, max_results * sizeof(GV_SearchResult));
-        return -1;
-    }
-
-    /* Replace the transient view pointers with owned deep copies (fetched fresh
-     * by id) so the caller does not read freed temp_views memory. */
-    for (size_t i = 0; i < ctx.count; ++i) {
-        ctx.results[i].vector = ctx.results[i].is_sparse
-            ? NULL
-            : kd_materialize_owned_copy(storage, ctx.results[i].id);
-    }
-
-    gv_free(storage_ctx.temp_views);
-    return (int)ctx.count;
+    return kd_finish(&ctx, storage, max_results, range_search_iter(root, storage, query, &ctx));
 }
 
 /** @brief Node with the minimum @p target_axis coordinate under @p node; NULL on OOM. */
@@ -723,9 +549,13 @@ static GV_KDNode *kdtree_find_min(GV_KDNode *node, size_t target_axis, const GV_
     return oom ? NULL : best;
 }
 
-/** @brief Remove @p vector_index from the subtree at @p slot. */
-static void kdtree_delete_iter(GV_KDNode **slot, size_t vector_index, size_t depth,
-                               const GV_SoAStorage *storage) {
+/**
+ * @brief Unlink @p vector_index from the subtree at @p slot (the row itself is untouched).
+ * @return 1 if a node was removed, 0 if the row is not in the tree, -1 on allocation failure.
+ */
+static int kdtree_unlink(GV_KDNode **slot, size_t vector_index, const GV_SoAStorage *storage) {
+    size_t depth = 0;
+    int moved = 0;
     while (*slot != NULL) {
         GV_KDNode *node = *slot;
         size_t axis = depth % storage->dimension;
@@ -734,7 +564,7 @@ static void kdtree_delete_iter(GV_KDNode **slot, size_t vector_index, size_t dep
             const float *node_data = soa_storage_get_data(storage, node->vector_index);
             const float *target_data = soa_storage_get_data(storage, vector_index);
             if (node_data == NULL || target_data == NULL) {
-                return;
+                return moved ? -1 : 0;
             }
             slot = (target_data[axis] < node_data[axis]) ? &node->left : &node->right;
             depth++;
@@ -744,11 +574,11 @@ static void kdtree_delete_iter(GV_KDNode **slot, size_t vector_index, size_t dep
         if (node->right == NULL && node->left == NULL) {
             gv_free(node);
             *slot = NULL;
-            return;
+            return 1;
         }
         GV_KDNode *min_node = kdtree_find_min(node->right ? node->right : node->left, axis, storage);
         if (min_node == NULL) {
-            return;
+            return -1;
         }
         if (node->right == NULL) {
             node->right = node->left;
@@ -758,52 +588,42 @@ static void kdtree_delete_iter(GV_KDNode **slot, size_t vector_index, size_t dep
         vector_index = min_node->vector_index;
         slot = &node->right;
         depth++;
+        moved = 1;
     }
+    return moved ? -1 : 0;
 }
 
 int kdtree_delete(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index) {
     if (root == NULL || storage == NULL || vector_index >= storage->count) {
         return -1;
     }
-
-    if (*root == NULL) {
+    if (*root == NULL || soa_storage_is_deleted(storage, vector_index) == 1) {
         return -1;
     }
-
-    if (soa_storage_is_deleted(storage, vector_index) == 1) {
-        return -1;
-    }
-
-    kdtree_delete_iter(root, vector_index, 0, storage);
-    if (soa_storage_mark_deleted(storage, vector_index) != 0) {
-        return -1;
-    }
-
-    return 0;
+    (void)kdtree_unlink(root, vector_index, storage);
+    return soa_storage_mark_deleted(storage, vector_index) != 0 ? -1 : 0;
 }
 
 int kdtree_update(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index, const float *new_data) {
     if (root == NULL || storage == NULL || new_data == NULL || vector_index >= storage->count) {
         return -1;
     }
-
     if (soa_storage_is_deleted(storage, vector_index) == 1) {
         return -1;
     }
 
-    int delete_status = kdtree_delete(root, storage, vector_index);
-    if (delete_status != 0) {
+    GV_KDNode *node = kdtree_create_node(vector_index, 0);
+    if (node == NULL) {
         return -1;
     }
-
-    if (soa_storage_update_data(storage, vector_index, new_data) != 0) {
+    if (kdtree_unlink(root, vector_index, storage) < 0) {
+        gv_free(node);
         return -1;
     }
-
-    int insert_status = kdtree_insert(root, storage, vector_index, 0);
-    if (insert_status != 0) {
+    int rc = soa_storage_update_data(storage, vector_index, new_data);
+    if (kdtree_link_node(root, storage, node) != 0) {
+        gv_free(node);
         return -1;
     }
-
-    return 0;
+    return rc == 0 ? 0 : -1;
 }

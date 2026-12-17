@@ -13,6 +13,8 @@
 #include <stdint.h>
 
 #include "index/ivf_base.h"
+#include "index/ivfflat.h"
+#include "schema/vector.h"
 
 #define ASSERT(cond, msg) do { \
     if (!(cond)) { fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, msg); return -1; } \
@@ -163,6 +165,50 @@ static int test_mul_overflow(void) {
     return 0;
 }
 
+/* Cosine probes rank centroids by angle, so a far centroid in the query's direction wins. */
+static int test_cosine_probe_by_angle(void) {
+    float centroids[2 * 2] = {0.f, 100.f, 0.5f, 0.f};
+    float q[2] = {0.f, 1.f};
+    size_t out = 9;
+    ASSERT(ivf_select_probes_metric(q, centroids, 2, 2, 1, GV_DISTANCE_COSINE, &out) == 1 && out == 0,
+           "cosine probe picks the same-direction centroid");
+    ASSERT(ivf_select_probes_metric(q, centroids, 2, 2, 1, GV_DISTANCE_EUCLIDEAN, &out) == 1 && out == 1,
+           "euclidean probe picks the nearest centroid");
+    return 0;
+}
+
+/* IVF-Flat built without use_cosine still probes the right list for a cosine query on raw data. */
+static int test_ivfflat_cosine_non_normalized(void) {
+    GV_IVFFlatConfig cfg = {.nlist = 2, .nprobe = 1, .train_iters = 10, .use_cosine = 0};
+    void *idx = ivfflat_create(2, &cfg);
+    ASSERT(idx != NULL, "create ivfflat");
+    float data[40 * 2];
+    for (size_t i = 0; i < 20; ++i) {
+        data[i * 2] = 0.01f * (float)i;
+        data[i * 2 + 1] = 50.f + (float)i;
+        data[(20 + i) * 2] = 0.5f + 0.01f * (float)i;
+        data[(20 + i) * 2 + 1] = 0.01f * (float)i;
+    }
+    ASSERT(ivfflat_train(idx, data, 40) == 0, "train ivfflat");
+    for (size_t i = 0; i < 40; ++i) {
+        GV_Vector *v = vector_create_from_data(2, data + i * 2);
+        ASSERT(v != NULL && ivfflat_insert(idx, v) == 0, "insert");
+    }
+    float qd[2] = {0.f, 1.f};
+    GV_Vector *q = vector_create_from_data(2, qd);
+    ASSERT(q != NULL, "query");
+    GV_SearchResult res[1];
+    memset(res, 0, sizeof(res));
+    int n = ivfflat_search(idx, q, 1, res, GV_DISTANCE_COSINE, NULL, NULL);
+    ASSERT(n == 1, "cosine search finds a result");
+    ASSERT(res[0].id < 20, "result comes from the same-direction list");
+    ASSERT(res[0].distance < 1e-3f, "cosine distance near zero");
+    if (res[0].vector) vector_destroy((GV_Vector *)res[0].vector);
+    vector_destroy(q);
+    ivfflat_destroy(idx);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_invalid_args();
@@ -173,6 +219,8 @@ int main(void) {
     rc |= test_no_empty_clusters();
     rc |= test_select_probes();
     rc |= test_mul_overflow();
+    rc |= test_cosine_probe_by_angle();
+    rc |= test_ivfflat_cosine_non_normalized();
     if (rc == 0) printf("All ivf_base tests PASSED.\n");
     return rc != 0;
 }

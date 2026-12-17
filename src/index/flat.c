@@ -156,14 +156,9 @@ static int flat_search_impl(void *index, const GV_Vector *query, size_t k,
         results[i].vector = NULL;
 
         if (copy_vectors) {
-            /* Copy vector + metadata so the result outlives storage. */
-            GV_Vector view;
-            soa_storage_get_vector_view(idx->storage, vi, &view);
-            GV_Vector *copy = vector_create_from_data(view.dimension, view.data);
-            if (copy) {
-                vector_apply_metadata(copy, soa_storage_get_metadata(idx->storage, vi));
-                results[i].vector = copy;
-            }
+            GV_Vector *copy = vector_create_from_data(idx->dimension, soa_storage_get_data(idx->storage, vi));
+            if (copy) copy->metadata = metadata_copy(soa_storage_get_metadata(idx->storage, vi));
+            results[i].vector = copy;
         }
 
         heap[0] = heap[heap_size - 1];
@@ -223,21 +218,8 @@ int flat_range_search(void *index, const GV_Vector *query, float radius,
                          : distance_scalar(query, &tmp_vec, distance_type);
 
         if (dist <= radius) {
-            GV_Vector view;
-            soa_storage_get_vector_view(idx->storage, i, &view);
-            GV_Vector *copy = vector_create_from_data(view.dimension, view.data);
-            if (copy) {
-                GV_Metadata *meta = soa_storage_get_metadata(idx->storage, i);
-                if (meta) {
-                    GV_Metadata *cur = meta;
-                    while (cur) {
-                        if (cur->key && cur->value) {
-                            vector_set_metadata(copy, cur->key, cur->value);
-                        }
-                        cur = cur->next;
-                    }
-                }
-            }
+            GV_Vector *copy = vector_create_from_data(idx->dimension, tmp_vec.data);
+            if (copy) copy->metadata = metadata_copy(soa_storage_get_metadata(idx->storage, i));
             results[found].vector = copy;
             results[found].distance = dist;
             results[found].is_sparse = 0;
@@ -261,14 +243,7 @@ void flat_destroy(void *index) {
 
 size_t flat_count(const void *index) {
     if (!index) return 0;
-    const GV_FlatIndex *idx = (const GV_FlatIndex *)index;
-    size_t total = 0;
-    for (size_t i = 0; i < idx->storage->count; i++) {
-        if (soa_storage_is_deleted(idx->storage, i) != 1) {
-            total++;
-        }
-    }
-    return total;
+    return soa_storage_count(((const GV_FlatIndex *)index)->storage);
 }
 
 int flat_delete(void *index, size_t vector_index) {
@@ -304,26 +279,15 @@ int flat_save(const void *index, FILE *out, uint32_t version) {
         const float *data = soa_storage_get_data(idx->storage, i);
         if (fwrite(data, sizeof(float), idx->dimension, out) != idx->dimension) return -1;
 
-        GV_Metadata *meta = soa_storage_get_metadata(idx->storage, i);
-        uint32_t meta_count = 0;
-        GV_Metadata *cur = meta;
-        while (cur) { meta_count++; cur = cur->next; }
-        if (write_u32(out, meta_count) != 0) return -1;
-        cur = meta;
-        while (cur) {
-            uint32_t klen = cur->key ? (uint32_t)strlen(cur->key) : 0;
-            uint32_t vlen = cur->value ? (uint32_t)strlen(cur->value) : 0;
-            if (write_str(out, cur->key ? cur->key : "", klen) != 0) return -1;
-            if (write_str(out, cur->value ? cur->value : "", vlen) != 0) return -1;
-            cur = cur->next;
-        }
+        if (write_metadata(out, soa_storage_get_metadata(idx->storage, i)) != 0) return -1;
     }
 
     return 0;
 }
 
-int flat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
+int flat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version, GV_SoAStorage *storage) {
     if (!index_ptr || !in) return -1;
+    *index_ptr = NULL;
     (void)version;
 
     uint32_t file_dim = 0, use_simd = 0, count = 0;
@@ -332,57 +296,36 @@ int flat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
     if (read_u32(in, &count) != 0) return -1;
 
     if (file_dim == 0 || (dimension != 0 && dimension != (size_t)file_dim)) return -1;
+    if (storage && (storage->dimension != (size_t)file_dim || storage->count != 0)) return -1;
 
     GV_FlatConfig config = { .use_simd = (int)use_simd };
-    void *index = flat_create((size_t)file_dim, &config, NULL);
-    if (!index) return -1;
-
-    GV_FlatIndex *idx = (GV_FlatIndex *)index;
+    GV_FlatIndex *idx = (GV_FlatIndex *)flat_create((size_t)file_dim, &config, storage);
+    if (!idx) return -1;
+    float *data = (float *)gv_alloc(file_dim * sizeof(float));
+    if (!data) { flat_destroy(idx); return -1; }
 
     for (uint32_t i = 0; i < count; i++) {
         uint32_t deleted = 0;
-        if (read_u32(in, &deleted) != 0) { flat_destroy(index); return -1; }
-
-        float *data = (float *)gv_alloc(file_dim * sizeof(float));
-        if (!data) { flat_destroy(index); return -1; }
-        if (fread(data, sizeof(float), file_dim, in) != file_dim) {
+        GV_Vector holder = { .dimension = file_dim, .data = NULL, .metadata = NULL };
+        if (read_u32(in, &deleted) != 0 || deleted > 1 ||
+            fread(data, sizeof(float), file_dim, in) != file_dim ||
+            read_metadata_into_vector(in, &holder) != 0) {
+            metadata_free(holder.metadata);
             gv_free(data);
-            flat_destroy(index);
+            flat_destroy(idx);
             return -1;
         }
-
-        uint32_t meta_count = 0;
-        if (read_u32(in, &meta_count) != 0) { gv_free(data); flat_destroy(index); return -1; }
-
-        GV_Metadata *metadata = NULL;
-        for (uint32_t m = 0; m < meta_count; m++) {
-            uint32_t klen = 0, vlen = 0;
-            char *key = NULL, *value = NULL;
-            /* Free the metadata chain accumulated so far on every error path;
-             * previously a mid-loop read failure leaked all prior nodes. */
-            if (read_u32(in, &klen) != 0) { metadata_free(metadata); gv_free(data); flat_destroy(index); return -1; }
-            if (read_str(in, &key, klen) != 0) { metadata_free(metadata); gv_free(data); flat_destroy(index); return -1; }
-            if (read_u32(in, &vlen) != 0) { gv_free(key); metadata_free(metadata); gv_free(data); flat_destroy(index); return -1; }
-            if (read_str(in, &value, vlen) != 0) { gv_free(key); metadata_free(metadata); gv_free(data); flat_destroy(index); return -1; }
-
-            GV_Metadata *node = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-            if (!node) { gv_free(key); gv_free(value); metadata_free(metadata); gv_free(data); flat_destroy(index); return -1; }
-            node->key = key;
-            node->value = value;
-            node->next = metadata;
-            metadata = node;
+        size_t vi = soa_storage_add(idx->storage, data, holder.metadata);
+        if (vi == (size_t)-1) {
+            metadata_free(holder.metadata);
+            gv_free(data);
+            flat_destroy(idx);
+            return -1;
         }
-
-        size_t vi = soa_storage_add(idx->storage, data, metadata);
-        gv_free(data);
-        if (vi == (size_t)-1) { flat_destroy(index); return -1; }
-
-        if (deleted) {
-            soa_storage_mark_deleted(idx->storage, vi);
-        }
+        if (deleted) soa_storage_mark_deleted(idx->storage, vi);
     }
-
-    *index_ptr = index;
+    gv_free(data);
+    *index_ptr = idx;
     return 0;
 }
 

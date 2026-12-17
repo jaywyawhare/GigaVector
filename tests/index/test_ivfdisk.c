@@ -744,7 +744,11 @@ static int test_ivfdisk_lazy_merge_on_search(void)
 
     ASSERT(posting_catalog_segment_count_for_head(cat, 0) == segs_before,
            "search leaves the segment layout untouched");
-    ASSERT(ivfdisk_maintenance_maybe_merge_head(idx, 0, NULL) >= 0, "maintenance merge");
+    GV_IVFDiskMaintenanceConfig mcfg;
+    ivfdisk_maintenance_config_init(&mcfg);
+    mcfg.live_ratio_threshold = 1.0f;
+    mcfg.segment_count_max = 1;
+    ASSERT(ivfdisk_maintenance_run(idx, &mcfg, NULL) == 0, "maintenance merge");
     size_t segs_after = posting_catalog_segment_count_for_head(cat, 0);
     ASSERT(segs_after < segs_before, "maintenance merge reduced segments");
 
@@ -839,6 +843,174 @@ static int test_ivfdisk_head_checkpoint_timer(void)
     return 0;
 }
 
+static int ivfdisk_save_snapshot(GV_IVFDiskIndex *idx, char *path, size_t cap)
+{
+    int fd = gv_test_mkstemp(path, cap, "gv_ivfdisk_snap2");
+    if (fd < 0) return -1;
+    FILE *out = fdopen(fd, "wb");
+    if (!out) return -1;
+    int rc = ivfdisk_save(idx, out, 4);
+    if (fclose(out) != 0) rc = -1;
+    return rc;
+}
+
+static GV_IVFDiskIndex *ivfdisk_reload(const char *snap, size_t dim, const char *dir)
+{
+    FILE *in = fopen(snap, "rb");
+    if (!in) return NULL;
+    GV_IVFDiskIndex *loaded = NULL;
+    if (ivfdisk_load(&loaded, in, dim, dir, 4) != 0) loaded = NULL;
+    fclose(in);
+    return loaded;
+}
+
+static int test_ivfdisk_split_reopen_reachable(void)
+{
+    char dir[512];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_ivfdisk_sreopen") == 0, "mkdtemp");
+
+    GV_IVFDiskConfig cfg;
+    ivfdisk_config_init(&cfg);
+    cfg.nlist = 2;
+    cfg.nprobe = 2;
+    cfg.max_list_bytes = 512;
+    cfg.border_ratio = 0.f;
+    cfg.data_dir = dir;
+
+    const size_t dim = 2;
+    const size_t n = 40;
+    GV_IVFDiskIndex *idx = ivfdisk_create(dim, &cfg);
+    ASSERT(idx != NULL, "create");
+
+    float data[40 * 2];
+    for (size_t i = 0; i < n; ++i) {
+        data[i * 2] = (i % 2) ? 10.f : 0.f;
+        data[i * 2 + 1] = (float)i * 0.25f;
+    }
+    ASSERT(ivfdisk_train(idx, data, n) == 0, "train");
+    for (size_t i = 0; i < n; ++i) {
+        ASSERT(ivfdisk_insert_to_head(idx, 0, data + i * dim, dim, i) == 0, "insert to head 0");
+    }
+
+    char snap[512];
+    ASSERT(ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "save before split");
+
+    GV_IVFDiskMaintenanceStats mstats;
+    ASSERT(ivfdisk_maintenance_run(idx, NULL, &mstats) == 0, "maintenance");
+    ASSERT(mstats.splits > 0, "split executed");
+    size_t nlist_after = ivfdisk_nlist(idx);
+    ivfdisk_destroy(idx);
+
+    GV_IVFDiskIndex *loaded = ivfdisk_reload(snap, dim, dir);
+    unlink(snap);
+    ASSERT(loaded != NULL, "reload after split");
+    ASSERT(ivfdisk_nlist(loaded) == nlist_after, "split heads restored from head log");
+    ivfdisk_set_nprobe(loaded, ivfdisk_nlist(loaded));
+
+    for (size_t i = 0; i < n; ++i) {
+        GV_SearchResult r[1];
+        memset(r, 0, sizeof(r));
+        ASSERT(ivfdisk_search(loaded, data + i * dim, 1, r, GV_DISTANCE_EUCLIDEAN) == 1,
+               "vector reachable after reopen");
+        ASSERT(r[0].id == i && r[0].distance < 1e-4f, "reopened search finds the vector");
+    }
+
+    ASSERT(ivfdisk_delete(loaded, 3, NULL) == 0, "delete after reopen");
+    GV_SearchResult r[2];
+    memset(r, 0, sizeof(r));
+    int found = ivfdisk_search(loaded, data + 3 * dim, 2, r, GV_DISTANCE_EUCLIDEAN);
+    ASSERT(found >= 1, "search after delete");
+    for (int i = 0; i < found; ++i) ASSERT(r[i].id != 3, "deleted vector not returned");
+
+    ivfdisk_destroy(loaded);
+    return 0;
+}
+
+static int test_ivfdisk_head_wal_torn_tail(void)
+{
+    char dir[512];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_ivfdisk_torn") == 0, "mkdtemp");
+
+    GV_IVFDiskConfig cfg;
+    ivfdisk_config_init(&cfg);
+    cfg.nlist = 4;
+    cfg.data_dir = dir;
+
+    const size_t dim = 4;
+    GV_IVFDiskIndex *idx = ivfdisk_create(dim, &cfg);
+    ASSERT(idx != NULL, "create");
+    float train[16 * 4];
+    for (size_t i = 0; i < 16; ++i) {
+        for (size_t d = 0; d < dim; ++d) train[i * dim + d] = (float)i * 0.1f + (float)d;
+    }
+    ASSERT(ivfdisk_train(idx, train, 16) == 0, "train");
+
+    char snap[512];
+    ASSERT(ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "save");
+    float extra[4] = {9.f, 9.1f, 9.2f, 9.3f};
+    uint64_t new_head = 0;
+    ASSERT(ivfdisk_add_centroid(idx, extra, &new_head) == 0, "add centroid");
+    ivfdisk_destroy(idx);
+
+    char wal[1024];
+    snprintf(wal, sizeof(wal), "%s/head_wal.bin", dir);
+    FILE *f = fopen(wal, "ab");
+    ASSERT(f != NULL, "open head wal");
+    const unsigned char torn[7] = {0x57, 0x48, 0x56, 0x47, 0x01, 0x00, 0x00};
+    ASSERT(fwrite(torn, 1, sizeof(torn), f) == sizeof(torn), "append torn record");
+    ASSERT(fclose(f) == 0, "close head wal");
+
+    GV_IVFDiskIndex *loaded = ivfdisk_reload(snap, dim, dir);
+    ASSERT(loaded != NULL, "reload ignores torn tail");
+    ASSERT(ivfdisk_nlist(loaded) == 5, "complete record replayed");
+    ASSERT(ivfdisk_add_centroid(loaded, train, &new_head) == 0 && new_head == 5, "append after truncation");
+    ivfdisk_destroy(loaded);
+
+    loaded = ivfdisk_reload(snap, dim, dir);
+    unlink(snap);
+    ASSERT(loaded != NULL, "second reload");
+    ASSERT(ivfdisk_nlist(loaded) == 6, "record appended after torn tail is replayed");
+    ivfdisk_destroy(loaded);
+    return 0;
+}
+
+static int test_ivfdisk_update_reopen_latest_wins(void)
+{
+    char dir[512];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_ivfdisk_upd") == 0, "mkdtemp");
+
+    GV_IVFDiskConfig cfg;
+    ivfdisk_config_init(&cfg);
+    cfg.nlist = 2;
+    cfg.nprobe = 2;
+    cfg.border_ratio = 0.f;
+    cfg.data_dir = dir;
+
+    const size_t dim = 2;
+    GV_IVFDiskIndex *idx = ivfdisk_create(dim, &cfg);
+    ASSERT(idx != NULL, "create");
+    float train[8 * 2] = {0, 0, 0, 1, 1, 0, 1, 1, 50, 50, 50, 51, 51, 50, 51, 51};
+    ASSERT(ivfdisk_train(idx, train, 8) == 0, "train");
+    ASSERT(ivfdisk_insert(idx, train, dim, 7) == 0, "insert");
+    float moved[2] = {50.5f, 50.5f};
+    ASSERT(ivfdisk_update(idx, 7, moved, dim) == 0, "update to the other head");
+
+    char snap[512];
+    ASSERT(ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "save");
+    ivfdisk_destroy(idx);
+
+    GV_IVFDiskIndex *loaded = ivfdisk_reload(snap, dim, dir);
+    unlink(snap);
+    ASSERT(loaded != NULL, "reload");
+    GV_SearchResult r[2];
+    memset(r, 0, sizeof(r));
+    int found = ivfdisk_search(loaded, moved, 2, r, GV_DISTANCE_EUCLIDEAN);
+    ASSERT(found == 1, "exactly one live copy after reopen");
+    ASSERT(r[0].id == 7 && r[0].distance < 1e-4f, "updated copy wins");
+    ivfdisk_destroy(loaded);
+    return 0;
+}
+
 int main(void)
 {
     struct { const char *name; int (*fn)(void); } tests[] = {
@@ -858,6 +1030,9 @@ int main(void)
         { "lazy merge on search", test_ivfdisk_lazy_merge_on_search },
         { "head checkpoint replay", test_ivfdisk_head_checkpoint_replay },
         { "head checkpoint timer", test_ivfdisk_head_checkpoint_timer },
+        { "split reopen reachable", test_ivfdisk_split_reopen_reachable },
+        { "head wal torn tail", test_ivfdisk_head_wal_torn_tail },
+        { "update reopen latest wins", test_ivfdisk_update_reopen_latest_wins },
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
