@@ -209,7 +209,7 @@ Notes:
 - **Recommendation:** Use 8 bits unless memory is critical
 
 #### `nprobe` (Lists to probe during search)
-- **Default:** 4
+- **Default:** 4 (`nprobe = 0` means 4 for every IVF variant; values above `nlist` are clamped)
 - **Range:** 1 to nlist
 - **Higher values:**
   - Better recall
@@ -264,13 +264,19 @@ The build system automatically enables SIMD optimizations:
 
 **Makefile:**
 ```bash
-make lib  # Automatically uses -march=native -msse4.2 -mavx2 -mavx512f -mfma
+make lib                   # GV_SIMD=portable: SSE4.2 + POPCNT baseline, AVX2/AVX-512 picked at runtime
+make lib GV_SIMD=avx2      # AVX2 + FMA baseline
+make lib GV_SIMD=native    # -march=native; the binary runs only on CPUs like the build machine
 ```
 
 **CMake:**
 ```bash
-cmake -B build  # Automatically detects and enables available SIMD features
+cmake -B build                     # GV_SIMD=portable
+cmake -B build -DGV_SIMD=native    # or -DENABLE_NATIVE_OPTIMIZATIONS=ON
 ```
+
+The portable build already uses the AVX2 and AVX-512 distance kernels when the CPU has them, so
+`native` mainly helps code outside those kernels.
 
 ### Runtime Detection
 
@@ -510,13 +516,15 @@ GigaVector supports two deployment modes for vector search. Use `index_suggest_w
 | `alpha` | 1.2 | Pruning slack. Higher keeps more long edges |
 | `build_beam_width` | 128 | Candidate list during build. Larger builds slower with better recall |
 | `search_beam_width` | 64 | Query-time beam. Raise for recall at higher latency |
-| `pq_dim` | 0 (auto) | PQ code size used to navigate before the exact rerank |
+| `pq_dim` | 0 (auto: `dim / 2`, capped at 128) | PQ sub-quantizers used to navigate before the exact rerank |
 | `cache_size_mb` | 256 | Node cache for on-disk reads |
 | `graph_on_disk` | 0 | Out-of-core adjacency: keep neighbour lists on disk, not RAM |
 
 Search starts from the medoid plus up to 96 evenly spaced seed nodes, so clustered
-data does not strand queries in the medoid's cluster. For a parallel build, call
-`diskann_build_parallel()` with a thread count.
+data does not strand queries in the medoid's cluster. The build uses exact distances on the
+in-RAM data: a seeded random initial graph, then two Vamana passes (alpha 1, then the
+configured alpha). For a parallel build, call `diskann_build_parallel()` with a thread count.
+After many deletes, `diskann_consolidate()` repairs the graph around tombstones.
 
 **When to use:** datasets that exceed RAM but need graph-quality ANN on SSD. Pair with `db_open_mmap()` for read-only replicas.
 
@@ -573,22 +581,19 @@ relative.
 
 | Index    | Recall@10 | QPS    | Build   |
 |----------|----------:|-------:|--------:|
-| Flat     | 1.000     | 2,828  | 0.01 s  |
-| HNSW     | 0.997     | 16,754 | 7.7 s   |
-| IVF-Flat | 1.000     | 29,680 | 0.10 s  |
-| IVF-PQ   | 0.988     | 8,163  | 1.5 s   |
-| IVF-SQ8  | 1.000     | 2,511  | 0.10 s  |
-| RaBitQ   | 0.160     | 5,177  | 0.02 s  |
-| DiskANN (in memory) | 0.853 | 3,863 | 36.9 s |
+| Flat     | 1.000     | 3,116  | 0.01 s  |
+| HNSW     | 0.997     | 17,713 | 6.7 s   |
+| IVF-Flat | 1.000     | 32,482 | 0.08 s  |
+| IVF-PQ   | 0.988     | 9,407  | 1.4 s   |
+| IVF-SQ8  | 1.000     | 5,545  | 0.08 s  |
+| RaBitQ   | 0.968     | 6,539  | 0.56 s  |
+| DiskANN (in memory) | 0.9995 | 4,570 | 34.9 s |
 
-Two rows need context:
+RaBitQ is IVF-RaBitQ (residual codes per coarse list, exact rerank with
+`rerank_factor` 10). DiskANN is built with exact distances in two alpha passes
+and searched with the default `search_beam_width` of 64.
 
-- **RaBitQ** quantizes each normalized vector directly, with no centroid or residual,
-  so tightly clustered data collapses onto a few codes and the exact rerank of the
-  top `rerank_factor x k` candidates cannot recover the rest. Use it on data that is
-  spread out, or pick IVF-SQ8 or IVF-PQ for clustered data.
-- **DiskANN** searches with `search_beam_width = 64` by default. Raising it to 256
-  lifts recall on this workload to 0.998 at a lower QPS.
+Re-record with `make bench-gate BENCH_GATE_ARGS=--update`.
 
 ## Measured Results
 
