@@ -105,6 +105,10 @@ commit-level history before it, see `git log`.
 - SQL: `ORDER BY` accepts only `vector_distance`; ANN queries reject aggregates and
   `GROUP BY`; a query vector of the wrong dimension is an error; ANN candidate
   count is clamped to the row count.
+- JSON-path index entries are ordered by (value, slot) with a per-path reverse map, so
+  `json_index_remove` costs a hash lookup and a binary search per path instead of a scan.
+- Exact k-NN keeps a heap of candidate ids and copies only the final k vectors; the
+  KD-tree row walk is iterative.
 - `cluster_*` accessors read Raft state under the lock; DiskANN load keeps
   `disable_slot_reuse`; the slab allocator rounds large spans to a slab.
 
