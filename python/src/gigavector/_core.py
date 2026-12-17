@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import functools
 import re
+import threading
+import warnings
+import weakref
 from dataclasses import dataclass
 from enum import IntEnum
 from types import TracebackType
@@ -141,6 +145,7 @@ class IVFPQConfig:
     use_scalar_quant: bool = False
     scalar_quant_config: Optional[ScalarQuantConfig] = None
     oversampling_factor: float = 3.0
+    use_opq: bool = False
 
     def __post_init__(self) -> None:
         if self.scalar_quant_config is None:
@@ -400,6 +405,9 @@ class Database:
         self.dimension = int(dimension)
         self._closed = False
         self._owned = owned
+        self._use_cv = threading.Condition()
+        self._in_flight = 0
+        self._tls = threading.local()
         self._retry_policy = retry_policy if retry_policy is not None else VECTOR_RETRY
 
     @classmethod
@@ -464,7 +472,8 @@ class Database:
                 "use_cosine": 1 if ivfpq_config.use_cosine else 0,
                 "use_scalar_quant": 1 if ivfpq_config.use_scalar_quant else 0,
                 "scalar_quant_config": sq_config[0],
-                "oversampling_factor": ivfpq_config.oversampling_factor
+                "oversampling_factor": ivfpq_config.oversampling_factor,
+                "use_opq": 1 if ivfpq_config.use_opq else 0,
             })
             db = lib.gv_db_open_with_ivfpq_config(c_path, dimension, int(index), config)
         elif ivfflat_config is not None and index == IndexType.IVFFLAT:
@@ -593,12 +602,20 @@ class Database:
         return cls(db, int(lib.gv_database_dimension(db)) or dimension)
 
     def close(self) -> None:
-        """Close the database and release resources."""
-        if self._closed:
+        """Close the database, waiting for calls in flight on other threads to finish."""
+        cv = getattr(self, "_use_cv", None)
+        if cv is None:
             return
-        if self._owned:
-            lib.gv_db_close(self._db)
-        self._closed = True
+        own = getattr(self._tls, "depth", 0)
+        with cv:
+            if self._closed:
+                return
+            self._closed = True
+            while self._in_flight > own:
+                cv.wait()
+            handle, self._db = self._db, ffi.NULL
+        if self._owned and handle is not None and handle != ffi.NULL:
+            lib.gv_db_close(handle)
 
     def get_stats(self) -> DBStats:
         """
@@ -1304,11 +1321,15 @@ class Database:
         if n < 0:
             raise RuntimeError("gv_db_search_sparse failed")
         out: list[SearchHit] = []
-        for i in range(n):
-            res = results[i]
-            if res.sparse_vector != ffi.NULL:
-                out.append(SearchHit(distance=float(res.distance),
-                                     vector=_copy_sparse_vector(res.sparse_vector, self.dimension), id=int(res.id)))
+        try:
+            for i in range(n):
+                res = results[i]
+                if res.sparse_vector != ffi.NULL:
+                    out.append(SearchHit(distance=float(res.distance),
+                                         vector=_copy_sparse_vector(res.sparse_vector, self.dimension), id=int(res.id)))
+        finally:
+            if n > 0:
+                lib.gv_search_results_free(results, n)
         return out
 
     def range_search(self, query: Sequence[float], radius: float, max_results: int = 1000,
@@ -1574,8 +1595,45 @@ class Database:
         try:
             self.close()
         except Exception:
-            # Avoid raising during interpreter shutdown
             pass
+
+
+_DB_UNGUARDED = frozenset({"close", "borrow", "open", "open_auto", "open_mmap"})
+
+
+def _db_guarded(fn: Callable) -> Callable:
+    """Wrap a Database method so it fails once closed and close() waits for it to return."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        cv = self._use_cv
+        with cv:
+            if self._closed:
+                raise RuntimeError("database is closed")
+            self._in_flight += 1
+        tls = self._tls
+        tls.depth = getattr(tls, "depth", 0) + 1
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            tls.depth -= 1
+            with cv:
+                self._in_flight -= 1
+                if self._in_flight == 0 or self._closed:
+                    cv.notify_all()
+    return wrapper
+
+
+def _guard_database_methods(cls: type) -> None:
+    for name, attr in list(vars(cls).items()):
+        if name in _DB_UNGUARDED or (name.startswith("__") and name.endswith("__")):
+            continue
+        if isinstance(attr, property) and attr.fget is not None:
+            setattr(cls, name, property(_db_guarded(attr.fget), attr.fset, attr.fdel, attr.__doc__))
+        elif callable(attr) and not isinstance(attr, (classmethod, staticmethod, type)):
+            setattr(cls, name, _db_guarded(attr))
+
+
+_guard_database_methods(Database)
 
 
 class LLMError(IntEnum):
@@ -2010,20 +2068,16 @@ class EmbeddingCache:
             raise ValueError("Cache is closed")
         
         embedding_dim_ptr = ffi.new("size_t *")
-        embedding_ptr = ffi.new("const float **")
-        
-        result = lib.gv_embedding_cache_get(
+        embedding_ptr = ffi.new("float **")
+        result = lib.gv_embedding_cache_get_copy(
             self._cache, text.encode(), embedding_dim_ptr, embedding_ptr
         )
-        
-        if result != 1:
+        if result != 1 or embedding_ptr[0] == ffi.NULL:
             return None
-        
-        if embedding_ptr[0] == ffi.NULL:
-            return None
-        
-        embedding = [embedding_ptr[0][i] for i in range(embedding_dim_ptr[0])]
-        return embedding
+        try:
+            return list(ffi.unpack(embedding_ptr[0], embedding_dim_ptr[0]))
+        finally:
+            lib.gv_free(embedding_ptr[0])
     
     def put(self, text: str, embedding: Sequence[float]) -> bool:
         """Store embedding in cache.
@@ -3403,6 +3457,17 @@ class ServerConfig:
     allow_unauthenticated: bool = False
     data_dir: str = "./data"
     enable_dashboard: bool = False
+    max_requests_per_second: float = 0.0
+    rate_limit_burst: int = 10
+    auth_manager: "AuthManager | None" = None
+    tls_cert_pem: str | None = None
+    tls_key_pem: str | None = None
+    read_only: bool = False
+    rbac: "RBACManager | None" = None
+    quota: "QuotaManager | None" = None
+    trusted_proxies: str | None = None
+    per_ip_connection_limit: int = 32
+    rbac_namespace: str | None = None
 
 
 class Server:
@@ -3440,6 +3505,26 @@ class Server:
             c_config.allow_unauthenticated = 1 if config.allow_unauthenticated else 0
             self._data_dir = ffi.new("char[]", config.data_dir.encode())
             c_config.data_dir = self._data_dir
+            c_config.max_requests_per_second = float(config.max_requests_per_second)
+            c_config.rate_limit_burst = int(config.rate_limit_burst)
+            c_config.read_only = 1 if config.read_only else 0
+            c_config.per_ip_connection_limit = int(config.per_ip_connection_limit)
+            if (config.tls_cert_pem is None) != (config.tls_key_pem is None):
+                raise ValueError("tls_cert_pem and tls_key_pem must be set together")
+            self._keepalive: list = []
+            c_config.tls_cert_pem = _cstr(config.tls_cert_pem, self._keepalive)
+            c_config.tls_key_pem = _cstr(config.tls_key_pem, self._keepalive)
+            c_config.trusted_proxies = _cstr(config.trusted_proxies, self._keepalive)
+            c_config.rbac_namespace = _cstr(config.rbac_namespace, self._keepalive)
+            self._auth_manager = config.auth_manager
+            self._rbac = config.rbac
+            self._quota = config.quota
+            c_config.auth_manager = config.auth_manager._auth if config.auth_manager is not None else ffi.NULL
+            c_config.rbac = config.rbac._mgr if config.rbac is not None else ffi.NULL
+            c_config.quota = config.quota._mgr if config.quota is not None else ffi.NULL
+            if config.enable_dashboard:
+                warnings.warn("ServerConfig.enable_dashboard is ignored by the C server; "
+                              "run gigavector.dashboard.DashboardServer instead", stacklevel=2)
         self._server = lib.gv_server_create(db._db, c_config)
         if self._server == ffi.NULL:
             raise RuntimeError("Failed to create server")
@@ -3464,6 +3549,8 @@ class Server:
             kg._kg if kg is not None else ffi.NULL,
             graph._g if graph is not None else ffi.NULL,
         )
+        self._kg = kg
+        self._graph = graph
 
     def start(self) -> None:
         rc = lib.gv_server_start(self._server)
@@ -3812,6 +3899,7 @@ class ShardManager:
     def attach_local(self, shard_id: int, db: Database) -> None:
         if lib.gv_shard_attach_local(self._mgr, shard_id, db._db) != 0:
             raise RuntimeError("Failed to attach local database")
+        self.__dict__.setdefault("_attached_dbs", {})[shard_id] = db
 
     def migrate_vectors(self, from_shard: int, to_shard: int, count: int = 1) -> int:
         """Migrate vectors between attached local shard databases."""
@@ -3888,6 +3976,8 @@ class ReplicationConfig:
     election_timeout_ms: int = 5000
     heartbeat_interval_ms: int = 1000
     max_lag_entries: int = 10000
+    secret: str | None = None
+    allow_unauthenticated: bool = False
 
 
 class ReplicationManager:
@@ -3914,6 +4004,9 @@ class ReplicationManager:
         c_config.election_timeout_ms = config.election_timeout_ms
         c_config.heartbeat_interval_ms = config.heartbeat_interval_ms
         c_config.max_lag_entries = config.max_lag_entries
+        self._secret = ffi.new("char[]", config.secret.encode()) if config.secret else None
+        c_config.secret = self._secret if self._secret is not None else ffi.NULL
+        c_config.allow_unauthenticated = 1 if config.allow_unauthenticated else 0
         self._mgr = lib.gv_replication_create(db._db, c_config)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create replication manager")
@@ -4053,12 +4146,14 @@ class ReplicationManager:
     def register_follower_db(self, node_id: str, db: Database) -> None:
         if lib.gv_replication_register_follower_db(self._mgr, node_id.encode(), db._db) != 0:
             raise RuntimeError(f"Failed to register follower db for {node_id}")
+        self.__dict__.setdefault("_follower_refs", {})[(node_id, "db")] = db
 
     def register_follower_memory(self, node_id: str, memory: MemoryLayer) -> None:
         if lib.gv_replication_register_follower_memory(
             self._mgr, node_id.encode(), memory._layer,
         ) != 0:
             raise RuntimeError(f"Failed to register follower memory for {node_id}")
+        self.__dict__.setdefault("_follower_refs", {})[(node_id, "memory")] = memory
 
     def route_read_memory(self, leader_memory: MemoryLayer) -> MemoryLayer:
         """Return follower memory when read routing selects a replica, else leader."""
@@ -4119,6 +4214,8 @@ class ClusterConfig:
     role: NodeRole = NodeRole.DATA
     heartbeat_interval_ms: int = 1000
     failure_timeout_ms: int = 5000
+    secret: str | None = None
+    allow_unauthenticated: bool = False
 
 
 class Cluster:
@@ -4140,10 +4237,14 @@ class Cluster:
         c_config.role = int(config.role)
         c_config.heartbeat_interval_ms = config.heartbeat_interval_ms
         c_config.failure_timeout_ms = config.failure_timeout_ms
+        c_config.allow_unauthenticated = 1 if config.allow_unauthenticated else 0
         self._cluster = lib.gv_cluster_create(c_config)
         if self._cluster == ffi.NULL:
             raise RuntimeError("Failed to create cluster")
         self._closed = False
+        if config.secret and lib.gv_cluster_set_secret(self._cluster, config.secret.encode()) != 0:
+            self.close()
+            raise RuntimeError("Failed to set cluster secret")
 
     def __enter__(self) -> "Cluster":
         return self
@@ -4245,6 +4346,14 @@ class NSIndexType(IntEnum):
     IVFPQ = 2
     SPARSE = 3
     FLAT = 4
+    IVFFLAT = 5
+    PQ = 6
+    LSH = 7
+    IVFSQ8 = 8
+    IVFTURBOQUANT = 9
+    DISKANN = 10
+    IVFDISK = 11
+    RABITQ = 12
 
 
 @dataclass(frozen=True)
@@ -4273,9 +4382,35 @@ class Namespace:
     _ns: CData
     _dimension: int
 
-    def __init__(self, handle: CData, dimension: int) -> None:
+    def __init__(self, handle: CData, dimension: int, manager: "NamespaceManager | None" = None) -> None:
         self._ns = handle
         self._dimension = dimension
+        self._manager = manager
+
+    def close(self) -> None:
+        """Release the reference taken by NamespaceManager.get()/create()."""
+        handle, self._ns = self._ns, ffi.NULL
+        if handle != ffi.NULL:
+            lib.gv_namespace_release(handle)
+            if self._manager is not None:
+                self._manager._handles.discard(self)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "Namespace":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def _handle(self) -> CData:
+        if self._ns == ffi.NULL:
+            raise RuntimeError("namespace handle is closed")
+        return self._ns
 
     def add_vector(self, data: Sequence[float], metadata: dict[str, str] | None = None) -> None:
         if len(data) != self._dimension:
@@ -4289,10 +4424,10 @@ class Namespace:
             for i, (k, v) in enumerate(metadata.items()):
                 keys_arr[i] = _cstr(k, _ka)
                 vals_arr[i] = _cstr(v, _ka)
-            if lib.gv_namespace_add_vector_with_metadata(self._ns, vec_buf, self._dimension, keys_arr, vals_arr, n) != 0:
+            if lib.gv_namespace_add_vector_with_metadata(self._handle(), vec_buf, self._dimension, keys_arr, vals_arr, n) != 0:
                 raise RuntimeError("Failed to add vector with metadata")
         else:
-            if lib.gv_namespace_add_vector(self._ns, vec_buf, self._dimension) != 0:
+            if lib.gv_namespace_add_vector(self._handle(), vec_buf, self._dimension) != 0:
                 raise RuntimeError("Failed to add vector")
 
     def search(self, query: Sequence[float], k: int, distance: DistanceType = DistanceType.COSINE) -> list[SearchHit]:
@@ -4300,7 +4435,7 @@ class Namespace:
             raise ValueError(f"Expected dimension {self._dimension}, got {len(query)}")
         query_buf = ffi.new("float[]", list(query))
         results = ffi.new("GV_SearchResult[]", k)
-        n = lib.gv_namespace_search(self._ns, query_buf, k, results, int(distance))
+        n = lib.gv_namespace_search(self._handle(), query_buf, k, results, int(distance))
         if n < 0:
             raise RuntimeError("Namespace search failed")
         out = [SearchHit(distance=float(results[i].distance), vector=_copy_vector(results[i].vector), id=int(results[i].id)) for i in range(n)]
@@ -4308,20 +4443,20 @@ class Namespace:
         return out
 
     def delete_vector(self, index: int) -> None:
-        if lib.gv_namespace_delete_vector(self._ns, index) != 0:
+        if lib.gv_namespace_delete_vector(self._handle(), index) != 0:
             raise RuntimeError("Failed to delete vector")
 
     @property
     def count(self) -> int:
-        return int(lib.gv_namespace_count(self._ns))
+        return int(lib.gv_namespace_count(self._handle()))
 
     def save(self) -> None:
-        if lib.gv_namespace_save(self._ns) != 0:
+        if lib.gv_namespace_save(self._handle()) != 0:
             raise RuntimeError("Failed to save namespace")
 
     def get_info(self) -> NamespaceInfo:
         info = ffi.new("GV_NamespaceInfo *")
-        if lib.gv_namespace_get_info(self._ns, info) != 0:
+        if lib.gv_namespace_get_info(self._handle(), info) != 0:
             raise RuntimeError("Failed to get namespace info")
         result = NamespaceInfo(
             name=ffi.string(info.name).decode("utf-8") if info.name else "",
@@ -4348,6 +4483,7 @@ class NamespaceManager:
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create namespace manager")
         self._closed = False
+        self._handles: weakref.WeakSet[Namespace] = weakref.WeakSet()
 
     def __enter__(self) -> "NamespaceManager":
         return self
@@ -4357,6 +4493,8 @@ class NamespaceManager:
 
     def close(self) -> None:
         if not self._closed and self._mgr != ffi.NULL:
+            for ns in list(self._handles):
+                ns.close()
             lib.gv_namespace_manager_destroy(self._mgr)
             self._mgr = ffi.NULL
             self._closed = True
@@ -4370,21 +4508,28 @@ class NamespaceManager:
         c_config.index_type = int(config.index_type)
         c_config.max_vectors = config.max_vectors
         c_config.max_memory_bytes = config.max_memory_bytes
-        ns = lib.gv_namespace_create(self._mgr, c_config)
-        if ns == ffi.NULL:
+        if lib.gv_namespace_create(self._mgr, c_config) == ffi.NULL:
             raise RuntimeError("Failed to create namespace")
-        return Namespace(ns, config.dimension)
+        ns = self.get(config.name)
+        if ns is None:
+            raise RuntimeError("Namespace vanished right after creation")
+        return ns
 
     def get(self, name: str) -> Namespace | None:
-        ns = lib.gv_namespace_get(self._mgr, name.encode())
+        """Acquire a reference to namespace *name*; it stays valid across a concurrent delete until closed."""
+        if self._closed:
+            raise RuntimeError("namespace manager is closed")
+        ns = lib.gv_namespace_acquire(self._mgr, name.encode())
         if ns == ffi.NULL:
             return None
-        dim = 0  # Will be set from namespace info below
+        dim = 0
         info = ffi.new("GV_NamespaceInfo *")
         if lib.gv_namespace_get_info(ns, info) == 0:
             dim = info.dimension
             lib.gv_namespace_free_info(info)
-        return Namespace(ns, dim)
+        handle = Namespace(ns, dim, self)
+        self._handles.add(handle)
+        return handle
 
     def delete(self, name: str) -> None:
         if lib.gv_namespace_delete(self._mgr, name.encode()) != 0:
@@ -4463,6 +4608,20 @@ class TTLManager:
             self._mgr = ffi.NULL
             self._closed = True
 
+    def bind_database(self, db: Database) -> None:
+        """Track *db*'s rows (default TTL for new rows; background cleanup when lazy_expiration is off)."""
+        if lib.gv_ttl_bind_database(self._mgr, db._db) != 0:
+            raise RuntimeError("Failed to bind TTL manager to database")
+        self._bound_db = db
+
+    def save(self, path: str) -> None:
+        if lib.gv_ttl_save(self._mgr, path.encode()) != 0:
+            raise RuntimeError(f"Failed to save TTL state to {path}")
+
+    def load(self, path: str) -> None:
+        if lib.gv_ttl_load(self._mgr, path.encode()) != 0:
+            raise RuntimeError(f"Failed to load TTL state from {path}")
+
     def set(self, vector_index: int, ttl_seconds: int) -> None:
         if lib.gv_ttl_set(self._mgr, vector_index, ttl_seconds) != 0:
             raise RuntimeError("Failed to set TTL")
@@ -4499,6 +4658,7 @@ class TTLManager:
     def start_background_cleanup(self, db: Database) -> None:
         if lib.gv_ttl_start_background_cleanup(self._mgr, db._db) != 0:
             raise RuntimeError("Failed to start background cleanup")
+        self._cleanup_db = db
 
     def stop_background_cleanup(self) -> None:
         lib.gv_ttl_stop_background_cleanup(self._mgr)
@@ -4680,6 +4840,8 @@ class HybridSearcher:
             c_config.rrf_k = config.rrf_k
             c_config.distance_type = int(config.distance_type)
             c_config.prefetch_k = config.prefetch_k
+        self._db = db
+        self._bm25 = bm25
         self._searcher = lib.gv_hybrid_create(db._db, bm25._index, c_config)
         if self._searcher == ffi.NULL:
             raise RuntimeError("Failed to create hybrid searcher")
@@ -4780,6 +4942,12 @@ class AuthType(IntEnum):
     JWT = 2
 
 
+class AuthScope(IntEnum):
+    READ_WRITE = 0
+    READ_ONLY = 1
+    ADMIN = 2
+
+
 class AuthResult(IntEnum):
     SUCCESS = 0
     INVALID_KEY = 1
@@ -4868,10 +5036,16 @@ class AuthManager:
             self._auth = ffi.NULL
             self._closed = True
 
-    def generate_api_key(self, description: str, expires_at: int = 0) -> tuple[str, str]:
-        key_out = ffi.new("char[64]")
-        key_id_out = ffi.new("char[32]")
-        if lib.gv_auth_generate_api_key(self._auth, description.encode(), expires_at, key_out, key_id_out) != 0:
+    def generate_api_key(self, description: str, expires_at: int = 0,
+                         scope: "AuthScope | None" = None) -> tuple[str, str]:
+        key_out = ffi.new("char[65]")
+        key_id_out = ffi.new("char[33]")
+        if scope is None:
+            rc = lib.gv_auth_generate_api_key(self._auth, description.encode(), expires_at, key_out, key_id_out)
+        else:
+            rc = lib.gv_auth_generate_api_key_scoped(self._auth, description.encode(), expires_at,
+                                                     int(scope), key_out, key_id_out)
+        if rc != 0:
             raise RuntimeError("Failed to generate API key")
         return (ffi.string(key_out).decode("utf-8"), ffi.string(key_id_out).decode("utf-8"))
 
@@ -5921,10 +6095,11 @@ class PointIDMap:
         return lib.gv_point_id_count(self._map)
 
     def reverse_lookup(self, index: int) -> Optional[str]:
-        result = lib.gv_point_id_reverse_lookup(self._map, index)
-        if result == ffi.NULL:
-            return None
-        return ffi.string(result).decode()
+        for size in (256, 1 << 16, 1 << 24):
+            buf = ffi.new("char[]", size)
+            if lib.gv_point_id_reverse_lookup_copy(self._map, index, buf, size) == 0:
+                return ffi.string(buf).decode()
+        return None
 
     @staticmethod
     def generate_uuid() -> str:
@@ -6083,6 +6258,7 @@ class GrpcConfig:
     request_timeout_ms: int = 0
     tls_cert_file: Optional[str] = None
     tls_key_file: Optional[str] = None
+    rbac_namespace: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -6176,7 +6352,9 @@ class RemoteShardClient:
 
 
 class GrpcServer:
-    def __init__(self, db_ptr: CData, config: Optional[GrpcConfig] = None):
+    def __init__(self, db: "Database | CData", config: Optional[GrpcConfig] = None):
+        self._db = db
+        db_ptr = db._db if isinstance(db, Database) else db
         c_cfg = ffi.new("GV_GrpcConfig *")
         lib.gv_grpc_config_init(c_cfg)
         self._bind_address = None
@@ -6194,7 +6372,7 @@ class GrpcServer:
                 c_cfg.max_requests_per_second = config.max_requests_per_second
             if config.request_timeout_ms:
                 c_cfg.request_timeout_ms = config.request_timeout_ms
-            for field in ("auth_token", "tls_cert_file", "tls_key_file"):
+            for field in ("auth_token", "tls_cert_file", "tls_key_file", "rbac_namespace"):
                 value = getattr(config, field)
                 if value is not None:
                     buf = ffi.new("char[]", value.encode())
@@ -7307,92 +7485,6 @@ def ft_stem(word: str, language: FTLanguage = FTLanguage.ENGLISH) -> str:
 
 
 @dataclass(frozen=True)
-class HNSWInlineConfig:
-    quant_bits: int = 8
-    enable_prefetch: bool = True
-    prefetch_distance: int = 2
-
-
-@dataclass(frozen=True)
-class HNSWRebuildConfig:
-    connectivity_ratio: float = 1.0
-    batch_size: int = 1000
-    background: bool = False
-
-
-@dataclass(frozen=True)
-class HNSWRebuildStats:
-    nodes_processed: int
-    edges_added: int
-    edges_removed: int
-    elapsed_ms: float
-    completed: bool
-
-
-class HNSWInlineIndex:
-    def __init__(self, dimension: int, max_elements: int, M: int = 16, ef_construction: int = 200,
-                 config: Optional[HNSWInlineConfig] = None):
-        c_cfg = ffi.new("GV_HNSWInlineConfig *")
-        c_cfg.quant_bits = config.quant_bits if config else 8
-        c_cfg.enable_prefetch = 1 if (config and config.enable_prefetch) else 1
-        c_cfg.prefetch_distance = config.prefetch_distance if config else 2
-        self._idx = lib.gv_hnsw_inline_create(dimension, max_elements, M, ef_construction, c_cfg)
-        if self._idx == ffi.NULL:
-            raise RuntimeError("Failed to create HNSW inline index")
-
-    def close(self) -> None:
-        if self._idx != ffi.NULL:
-            lib.gv_hnsw_inline_destroy(self._idx)
-            self._idx = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
-
-    def insert(self, vector: Sequence[float], label: int) -> None:
-        c_vec = ffi.new("float[]", list(vector))
-        if lib.gv_hnsw_inline_insert(self._idx, c_vec, label) != 0:
-            raise RuntimeError("HNSW inline insert failed")
-
-    def search(self, query: Sequence[float], k: int, ef_search: int = 100) -> list[tuple[int, float]]:
-        c_q = ffi.new("float[]", list(query))
-        labels = ffi.new("size_t[]", k)
-        dists = ffi.new("float[]", k)
-        rc = lib.gv_hnsw_inline_search(self._idx, c_q, k, ef_search, labels, dists)
-        if rc < 0:
-            raise RuntimeError("HNSW inline search failed")
-        return [(labels[i], dists[i]) for i in range(rc)]
-
-    def rebuild(self, config: Optional[HNSWRebuildConfig] = None) -> None:
-        c_cfg = ffi.new("GV_HNSWRebuildConfig *")
-        c_cfg.connectivity_ratio = config.connectivity_ratio if config else 1.0
-        c_cfg.batch_size = config.batch_size if config else 1000
-        c_cfg.background = 1 if (config and config.background) else 0
-        lib.gv_hnsw_inline_rebuild(self._idx, c_cfg)
-
-    def rebuild_status(self) -> HNSWRebuildStats:
-        stats = ffi.new("GV_HNSWRebuildStats *")
-        lib.gv_hnsw_inline_rebuild_status(self._idx, stats)
-        return HNSWRebuildStats(stats.nodes_processed, stats.edges_added, stats.edges_removed, stats.elapsed_ms, bool(stats.completed))
-
-    @property
-    def count(self) -> int:
-        return lib.gv_hnsw_inline_count(self._idx)
-
-    def save(self, path: str) -> None:
-        if lib.gv_hnsw_inline_save(self._idx, path.encode()) != 0:
-            raise RuntimeError("Failed to save HNSW inline index")
-
-    @classmethod
-    def load(cls, path: str) -> "HNSWInlineIndex":
-        idx = lib.gv_hnsw_inline_load(path.encode())
-        if idx == ffi.NULL:
-            raise RuntimeError("Failed to load HNSW inline index")
-        obj = cls.__new__(cls)
-        obj._idx = idx
-        return obj
-
-
-@dataclass(frozen=True)
 class ONNXConfig:
     model_path: str = ""
     num_threads: int = 1
@@ -7481,6 +7573,7 @@ class Agent:
         c_cfg.temperature = config.temperature
         c_cfg.max_retries = config.max_retries
         c_cfg.system_prompt_override = _cstr(config.system_prompt_override, _ka) if config.system_prompt_override else ffi.NULL
+        self._db = db
         self._agent = lib.gv_agent_create(db._db, c_cfg)
         if self._agent == ffi.NULL:
             raise RuntimeError("Failed to create agent")
@@ -7599,6 +7692,8 @@ class SSOConfig:
     redirect_uri: str = ""
     saml_metadata_url: str = ""
     saml_entity_id: str = ""
+    oidc_rsa_public_key_pem: str = ""
+    saml_idp_cert_pem: str = ""
     verify_ssl: bool = True
     token_ttl: int = 3600
     allowed_groups: str = ""
@@ -7618,6 +7713,8 @@ class SSOToken:
 
 class SSOManager:
     def __init__(self, config: SSOConfig):
+        if config.provider == SSOProvider.OIDC and (not config.issuer_url or not config.client_id):
+            raise ValueError("OIDC SSO requires issuer_url and client_id")
         _ka: list = []
         c_cfg = ffi.new("GV_SSOConfig *")
         c_cfg.provider = config.provider.value
@@ -7627,11 +7724,16 @@ class SSOManager:
         c_cfg.redirect_uri = _cstr(config.redirect_uri, _ka) if config.redirect_uri else ffi.NULL
         c_cfg.saml_metadata_url = _cstr(config.saml_metadata_url, _ka) if config.saml_metadata_url else ffi.NULL
         c_cfg.saml_entity_id = _cstr(config.saml_entity_id, _ka) if config.saml_entity_id else ffi.NULL
-        c_cfg.verify_ssl = 1 if config.verify_ssl else 0
+        c_cfg.oidc_rsa_public_key_pem = (
+            _cstr(config.oidc_rsa_public_key_pem, _ka) if config.oidc_rsa_public_key_pem else ffi.NULL
+        )
+        c_cfg.saml_idp_cert_pem = _cstr(config.saml_idp_cert_pem, _ka) if config.saml_idp_cert_pem else ffi.NULL
+        c_cfg.disable_tls_verify = 0 if config.verify_ssl else 1
         c_cfg.token_ttl = config.token_ttl
         c_cfg.allowed_groups = _cstr(config.allowed_groups, _ka) if config.allowed_groups else ffi.NULL
         c_cfg.admin_groups = _cstr(config.admin_groups, _ka) if config.admin_groups else ffi.NULL
         self._mgr = lib.gv_sso_create(c_cfg)
+        self._ka = _ka
         if self._mgr == ffi.NULL:
             raise RuntimeError(
                 "Failed to create SSO manager. "
@@ -7639,8 +7741,9 @@ class SSOManager:
             )
 
     def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_sso_destroy(self._mgr)
+        mgr = getattr(self, "_mgr", ffi.NULL)
+        if mgr != ffi.NULL:
+            lib.gv_sso_destroy(mgr)
             self._mgr = ffi.NULL
 
     def __del__(self) -> None:
@@ -7650,14 +7753,31 @@ class SSOManager:
         if lib.gv_sso_discover(self._mgr) != 0:
             raise RuntimeError("SSO discovery failed")
 
-    def get_auth_url(self, state: str = "") -> str:
+    def get_auth_url(self, state: str = "", nonce: str | None = None) -> str:
+        """Authorization URL; pass *nonce* to bind the id_token to this login (then validate with it)."""
         buf = ffi.new("char[4096]")
-        if lib.gv_sso_get_auth_url(self._mgr, state.encode(), buf, 4096) != 0:
+        if nonce is None:
+            rc = lib.gv_sso_get_auth_url(self._mgr, state.encode(), buf, 4096)
+        else:
+            rc = lib.gv_sso_get_auth_url_nonce(self._mgr, state.encode(), nonce.encode(), buf, 4096)
+        if rc != 0:
             raise RuntimeError("Failed to get auth URL")
         return ffi.string(buf).decode()
 
-    def validate_token(self, token_string: str) -> SSOToken:
-        tok = lib.gv_sso_validate_token(self._mgr, token_string.encode())
+    def exchange_code(self, auth_code: str, nonce: str | None = None) -> SSOToken:
+        if nonce is None:
+            tok = lib.gv_sso_exchange_code(self._mgr, auth_code.encode())
+        else:
+            tok = lib.gv_sso_exchange_code_nonce(self._mgr, auth_code.encode(), nonce.encode())
+        if tok == ffi.NULL:
+            raise RuntimeError("Authorization code exchange failed")
+        return self._parse_token(tok)
+
+    def validate_token(self, token_string: str, nonce: str | None = None) -> SSOToken:
+        if nonce is None:
+            tok = lib.gv_sso_validate_token(self._mgr, token_string.encode())
+        else:
+            tok = lib.gv_sso_validate_token_nonce(self._mgr, token_string.encode(), nonce.encode())
         if tok == ffi.NULL:
             raise RuntimeError("Token validation failed")
         return self._parse_token(tok)
@@ -7818,6 +7938,7 @@ class InferenceEngine:
                 c_cfg.dimension = config.dimension
             c_cfg.distance_type = config.distance_type.value
             c_cfg.cache_size = config.cache_size
+        self._db = db
         self._eng = lib.gv_inference_create(db._db, c_cfg)
         if self._eng == ffi.NULL:
             raise RuntimeError("Failed to create inference engine")
@@ -8127,6 +8248,7 @@ class Condition:
 
 class CondManager:
     def __init__(self, db: "Database"):
+        self._db = db
         self._mgr = lib.gv_cond_create(db._db)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create conditional manager")
@@ -8398,6 +8520,7 @@ class SQLResult:
 
 class SQLEngine:
     def __init__(self, db: "Database"):
+        self._db = db
         self._eng = lib.gv_sql_create(db._db)
         if self._eng == ffi.NULL:
             raise RuntimeError("Failed to create SQL engine")
@@ -8477,6 +8600,7 @@ class PipelineStats:
 
 class Pipeline:
     def __init__(self, db: "Database"):
+        self._db = db
         self._pipe = lib.gv_pipeline_create(db._db)
         if self._pipe == ffi.NULL:
             raise RuntimeError("Failed to create pipeline")
@@ -8958,26 +9082,32 @@ class KnowledgeGraph:
             raise RuntimeError(f"Failed to remove entity {entity_id}")
 
     def get_entity(self, entity_id: int):
-        e = lib.gv_kg_get_entity(self._kg, entity_id)
-        if e == ffi.NULL:
+        e = ffi.new("GV_KGEntity *")
+        if lib.gv_kg_get_entity_copy(self._kg, entity_id, e) != 0:
             return None
-        return {
-            "entity_id": e.entity_id,
-            "name": ffi.string(e.name).decode() if e.name != ffi.NULL else "",
-            "type": ffi.string(e.type).decode() if e.type != ffi.NULL else "",
-            "dimension": e.dimension,
-            "confidence": e.confidence,
-        }
+        try:
+            return {
+                "entity_id": e.entity_id,
+                "name": ffi.string(e.name).decode() if e.name != ffi.NULL else "",
+                "type": ffi.string(e.type).decode() if e.type != ffi.NULL else "",
+                "dimension": e.dimension,
+                "confidence": e.confidence,
+            }
+        finally:
+            lib.gv_kg_entity_free_copy(e)
 
     def set_entity_prop(self, entity_id: int, key: str, value: str) -> None:
         if lib.gv_kg_set_entity_prop(self._kg, entity_id, key.encode(), value.encode()) != 0:
             raise RuntimeError(f"Failed to set entity property {key}")
 
     def get_entity_prop(self, entity_id: int, key: str) -> Optional[str]:
-        val = lib.gv_kg_get_entity_prop(self._kg, entity_id, key.encode())
+        val = lib.gv_kg_get_entity_prop_copy(self._kg, entity_id, key.encode())
         if val == ffi.NULL:
             return None
-        return ffi.string(val).decode()
+        try:
+            return ffi.string(val).decode()
+        finally:
+            lib.gv_free(val)
 
     def find_entities_by_type(self, type_: str, max_count: int = 1024) -> List[int]:
         out = ffi.new("uint64_t[]", max_count)
@@ -9085,16 +9215,19 @@ class KnowledgeGraph:
             raise RuntimeError(f"Failed to remove relation property {key}")
 
     def get_relation(self, relation_id: int):
-        r = lib.gv_kg_get_relation(self._kg, relation_id)
-        if r == ffi.NULL:
+        r = ffi.new("GV_KGRelation *")
+        if lib.gv_kg_get_relation_copy(self._kg, relation_id, r) != 0:
             return None
-        return {
-            "relation_id": r.relation_id,
-            "subject_id": r.subject_id,
-            "object_id": r.object_id,
-            "predicate": ffi.string(r.predicate).decode() if r.predicate != ffi.NULL else "",
-            "weight": r.weight,
-        }
+        try:
+            return {
+                "relation_id": r.relation_id,
+                "subject_id": r.subject_id,
+                "object_id": r.object_id,
+                "predicate": ffi.string(r.predicate).decode() if r.predicate != ffi.NULL else "",
+                "weight": r.weight,
+            }
+        finally:
+            lib.gv_kg_relation_free_copy(r)
 
     def set_relation_prop(self, relation_id: int, key: str, value: str) -> None:
         if lib.gv_kg_set_relation_prop(self._kg, relation_id, key.encode(), value.encode()) != 0:
@@ -9678,19 +9811,17 @@ class CollectionManager:
             self._ns_mgr.close()
 
     def create(self, config: CollectionConfig) -> None:
-        idx_map = {
-            "HNSW": NSIndexType.HNSW,
-            "FLAT": NSIndexType.FLAT,
-            "KDTREE": NSIndexType.KDTREE,
-        }
-        idx_type = idx_map.get(config.index_type.upper(), NSIndexType.HNSW)
+        try:
+            idx_type = NSIndexType[config.index_type.upper()]
+        except KeyError:
+            raise ValueError(f"unknown index type {config.index_type!r}") from None
         ns_config = NamespaceConfig(
             name=config.name,
             dimension=config.dimension,
             index_type=idx_type,
             max_vectors=config.max_vectors,
         )
-        self._ns_mgr.create(ns_config)
+        self._ns_mgr.create(ns_config).close()
 
     def get(self, name: str) -> Namespace | None:
         return self._ns_mgr.get(name)
@@ -9708,7 +9839,8 @@ class CollectionManager:
         ns = self._ns_mgr.get(name)
         if ns is None:
             return None
-        info = ns.get_info()
+        with ns:
+            info = ns.get_info()
         return CollectionInfo(
             name=info.name,
             dimension=info.dimension,

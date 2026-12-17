@@ -588,9 +588,9 @@ void gv_embedding_cache_destroy(GV_EmbeddingCache *cache) {
   embedding_cache_destroy(cache);
 }
 
-int gv_embedding_cache_get(GV_EmbeddingCache *cache, const char *text,
-                           size_t *embedding_dim, const float **embedding) {
-  return embedding_cache_get(cache, text, embedding_dim, embedding);
+int gv_embedding_cache_get_copy(GV_EmbeddingCache *cache, const char *text,
+                                size_t *embedding_dim, float **embedding) {
+  return embedding_cache_get_copy(cache, text, embedding_dim, embedding);
 }
 
 int gv_embedding_cache_put(GV_EmbeddingCache *cache, const char *text,
@@ -1277,6 +1277,7 @@ GV_Cluster *gv_cluster_create(const GV_ClusterConfig *config) {
 }
 
 void gv_cluster_destroy(GV_Cluster *cluster) { cluster_destroy(cluster); }
+int gv_cluster_set_secret(GV_Cluster *cluster, const char *secret) { return cluster_set_secret(cluster, secret); }
 
 int gv_cluster_start(GV_Cluster *cluster) { return cluster_start(cluster); }
 
@@ -1332,6 +1333,12 @@ GV_Namespace *gv_namespace_create(GV_NamespaceManager *mgr,
                                   const GV_NamespaceConfig *config) {
   return namespace_create(mgr, config);
 }
+
+GV_Namespace *gv_namespace_acquire(GV_NamespaceManager *mgr, const char *name) {
+  return namespace_acquire(mgr, name);
+}
+
+void gv_namespace_release(GV_Namespace *ns) { namespace_release(ns); }
 
 GV_Namespace *gv_namespace_get(GV_NamespaceManager *mgr, const char *name) {
   return namespace_get(mgr, name);
@@ -1535,19 +1542,21 @@ int gv_kg_remove_entity(GV_KnowledgeGraph *kg, uint64_t entity_id) {
   return kg_remove_entity(kg, entity_id);
 }
 
-const GV_KGEntity *gv_kg_get_entity(const GV_KnowledgeGraph *kg,
-                                    uint64_t entity_id) {
-  return kg_get_entity(kg, entity_id);
+int gv_kg_get_entity_copy(GV_KnowledgeGraph *kg, uint64_t entity_id,
+                          GV_KGEntity *out) {
+  return kg_get_entity_copy(kg, entity_id, out);
 }
+
+void gv_kg_entity_free_copy(GV_KGEntity *e) { kg_entity_free_copy(e); }
 
 int gv_kg_set_entity_prop(GV_KnowledgeGraph *kg, uint64_t entity_id,
                           const char *key, const char *value) {
   return kg_set_entity_prop(kg, entity_id, key, value);
 }
 
-const char *gv_kg_get_entity_prop(const GV_KnowledgeGraph *kg,
-                                   uint64_t entity_id, const char *key) {
-  return kg_get_entity_prop(kg, entity_id, key);
+char *gv_kg_get_entity_prop_copy(GV_KnowledgeGraph *kg, uint64_t entity_id,
+                                 const char *key) {
+  return kg_get_entity_prop_copy(kg, entity_id, key);
 }
 
 int gv_kg_find_entities_by_type(const GV_KnowledgeGraph *kg, const char *type,
@@ -1570,10 +1579,12 @@ int gv_kg_remove_relation(GV_KnowledgeGraph *kg, uint64_t relation_id) {
   return kg_remove_relation(kg, relation_id);
 }
 
-const GV_KGRelation *gv_kg_get_relation(const GV_KnowledgeGraph *kg,
-                                        uint64_t relation_id) {
-  return kg_get_relation(kg, relation_id);
+int gv_kg_get_relation_copy(GV_KnowledgeGraph *kg, uint64_t relation_id,
+                            GV_KGRelation *out) {
+  return kg_get_relation_copy(kg, relation_id, out);
 }
+
+void gv_kg_relation_free_copy(GV_KGRelation *r) { kg_relation_free_copy(r); }
 
 int gv_kg_set_relation_prop(GV_KnowledgeGraph *kg, uint64_t relation_id,
                             const char *key, const char *value) {
@@ -2115,7 +2126,7 @@ int gv_named_vectors_insert(GV_NamedVectorStore *store, size_t point_id, const G
 int gv_named_vectors_update(GV_NamedVectorStore *store, size_t point_id, const GV_NamedVector *vectors, size_t vector_count) { return named_vectors_update(store, point_id, vectors, vector_count); }
 int gv_named_vectors_delete(GV_NamedVectorStore *store, size_t point_id) { return named_vectors_delete(store, point_id); }
 int gv_named_vectors_search(const GV_NamedVectorStore *store, const char *field_name, const float *query, size_t k, GV_NamedSearchResult *results) { return named_vectors_search(store, field_name, query, k, results); }
-const float *gv_named_vectors_get(const GV_NamedVectorStore *store, size_t point_id, const char *field_name) { return named_vectors_get(store, point_id, field_name); }
+int gv_named_vectors_get_copy(const GV_NamedVectorStore *store, size_t point_id, const char *field_name, float *out, size_t out_dim) { return named_vectors_get_copy(store, point_id, field_name, out, out_dim); }
 size_t gv_named_vectors_count(const GV_NamedVectorStore *store) { return named_vectors_count(store); }
 int gv_named_vectors_save(const GV_NamedVectorStore *store, const char *filepath) { return named_vectors_save(store, filepath); }
 GV_NamedVectorStore *gv_named_vectors_load(const char *filepath) { return named_vectors_load(filepath); }
@@ -2136,6 +2147,9 @@ int gv_ttl_is_background_cleanup_running(const GV_TTLManager *mgr){ return ttl_i
 int gv_ttl_get_stats(const GV_TTLManager *mgr, GV_TTLStats *stats){ return ttl_get_stats(mgr, stats); }
 int gv_ttl_set_bulk(GV_TTLManager *mgr, const size_t *indices, size_t count, uint64_t ttl_seconds){ return ttl_set_bulk(mgr, indices, count, ttl_seconds); }
 int gv_ttl_get_expiring_before(const GV_TTLManager *mgr, uint64_t before_unix, size_t *indices, size_t max_indices){ return ttl_get_expiring_before(mgr, before_unix, indices, max_indices); }
+int gv_ttl_bind_database(GV_TTLManager *mgr, GV_Database *db) { return ttl_bind_database(mgr, db); }
+int gv_ttl_save(const GV_TTLManager *mgr, const char *path) { return ttl_save(mgr, path); }
+int gv_ttl_load(GV_TTLManager *mgr, const char *path) { return ttl_load(mgr, path); }
 
 void gv_tt_config_init(GV_TimeTravelConfig *config){ tt_config_init(config); }
 GV_TimeTravelManager *gv_tt_create(const GV_TimeTravelConfig *config){ return tt_create(config); }
@@ -2258,7 +2272,6 @@ GV_AliasManager *gv_alias_load(const char *filepath) { return alias_load(filepat
 #include "admin/sso.h"
 #include "api/schema.h"
 #include "index/codebook.h"
-#include "index/hnsw_opt.h"
 #include "multimodal/auto_embed.h"
 #include "multimodal/fulltext.h"
 #include "multimodal/inference.h"
@@ -2306,6 +2319,7 @@ void gv_auth_config_init(GV_AuthConfig *config) { auth_config_init(config); }
 GV_AuthManager * gv_auth_create(const GV_AuthConfig *config) { return auth_create(config); }
 void gv_auth_destroy(GV_AuthManager *auth) { auth_destroy(auth); }
 int gv_auth_generate_api_key(GV_AuthManager *auth, const char *description, uint64_t expires_at, char *key_out, char *key_id_out) { return auth_generate_api_key(auth, description, expires_at, key_out, key_id_out); }
+int gv_auth_generate_api_key_scoped(GV_AuthManager *auth, const char *description, uint64_t expires_at, GV_AuthScope scope, char *key_out, char *key_id_out) { return auth_generate_api_key_scoped(auth, description, expires_at, scope, key_out, key_id_out); }
 int gv_auth_add_api_key(GV_AuthManager *auth, const char *key_id, const char *key_hash, const char *description, uint64_t expires_at) { return auth_add_api_key(auth, key_id, key_hash, description, expires_at); }
 int gv_auth_revoke_api_key(GV_AuthManager *auth, const char *key_id) { return auth_revoke_api_key(auth, key_id); }
 int gv_auth_list_api_keys(GV_AuthManager *auth, GV_APIKey **keys, size_t *count) { return auth_list_api_keys(auth, keys, count); }
@@ -2383,7 +2397,7 @@ int gv_point_id_set(GV_PointIDMap *map, const char *string_id, size_t internal_i
 int gv_point_id_get(const GV_PointIDMap *map, const char *string_id, size_t *out_index) { return point_id_get(map, string_id, out_index); }
 int gv_point_id_remove(GV_PointIDMap *map, const char *string_id) { return point_id_remove(map, string_id); }
 int gv_point_id_has(const GV_PointIDMap *map, const char *string_id) { return point_id_has(map, string_id); }
-const char * gv_point_id_reverse_lookup(const GV_PointIDMap *map, size_t internal_index) { return point_id_reverse_lookup(map, internal_index); }
+int gv_point_id_reverse_lookup_copy(const GV_PointIDMap *map, size_t internal_index, char *out, size_t out_size) { return point_id_reverse_lookup_copy(map, internal_index, out, out_size); }
 int gv_point_id_generate_uuid(char *buf, size_t buf_size) { return point_id_generate_uuid(buf, buf_size); }
 size_t gv_point_id_count(const GV_PointIDMap *map) { return point_id_count(map); }
 int gv_point_id_save(const GV_PointIDMap *map, const char *filepath) { return point_id_save(map, filepath); }
@@ -2498,15 +2512,6 @@ void gv_ft_free_results(GV_FTResult *results, size_t count) { ft_free_results(re
 size_t gv_ft_doc_count(const GV_FTIndex *idx) { return ft_doc_count(idx); }
 int gv_ft_save(const GV_FTIndex *idx, const char *path) { return ft_save(idx, path); }
 GV_FTIndex * gv_ft_load(const char *path) { return ft_load(path); }
-GV_HNSWInlineIndex * gv_hnsw_inline_create(size_t dimension, size_t max_elements, size_t M, size_t ef_construction, const GV_HNSWInlineConfig *config) { return hnsw_inline_create(dimension, max_elements, M, ef_construction, config); }
-void gv_hnsw_inline_destroy(GV_HNSWInlineIndex *idx) { hnsw_inline_destroy(idx); }
-int gv_hnsw_inline_insert(GV_HNSWInlineIndex *idx, const float *vector, size_t label) { return hnsw_inline_insert(idx, vector, label); }
-int gv_hnsw_inline_search(const GV_HNSWInlineIndex *idx, const float *query, size_t k, size_t ef_search, size_t *labels, float *distances) { return hnsw_inline_search(idx, query, k, ef_search, labels, distances); }
-int gv_hnsw_inline_rebuild(GV_HNSWInlineIndex *idx, const GV_HNSWRebuildConfig *config) { return hnsw_inline_rebuild(idx, config); }
-int gv_hnsw_inline_rebuild_status(const GV_HNSWInlineIndex *idx, GV_HNSWRebuildStats *stats) { return hnsw_inline_rebuild_status(idx, stats); }
-size_t gv_hnsw_inline_count(const GV_HNSWInlineIndex *idx) { return hnsw_inline_count(idx); }
-int gv_hnsw_inline_save(const GV_HNSWInlineIndex *idx, const char *path) { return hnsw_inline_save(idx, path); }
-GV_HNSWInlineIndex * gv_hnsw_inline_load(const char *path) { return hnsw_inline_load(path); }
 int gv_onnx_available(void) { return onnx_available(); }
 GV_ONNXModel * gv_onnx_load(const GV_ONNXConfig *config) { return onnx_load(config); }
 void gv_onnx_destroy(GV_ONNXModel *model) { onnx_destroy(model); }
@@ -2536,6 +2541,9 @@ GV_SSOManager * gv_sso_create(const GV_SSOConfig *config) { return sso_create(co
 void gv_sso_destroy(GV_SSOManager *mgr) { sso_destroy(mgr); }
 int gv_sso_discover(GV_SSOManager *mgr) { return sso_discover(mgr); }
 int gv_sso_get_auth_url(const GV_SSOManager *mgr, const char *state, char *url, size_t url_size) { return sso_get_auth_url(mgr, state, url, url_size); }
+int gv_sso_get_auth_url_nonce(const GV_SSOManager *mgr, const char *state, const char *nonce, char *url, size_t url_size) { return sso_get_auth_url_nonce(mgr, state, nonce, url, url_size); }
+GV_SSOToken *gv_sso_exchange_code_nonce(GV_SSOManager *mgr, const char *auth_code, const char *expected_nonce) { return sso_exchange_code_nonce(mgr, auth_code, expected_nonce); }
+GV_SSOToken *gv_sso_validate_token_nonce(GV_SSOManager *mgr, const char *token_string, const char *expected_nonce) { return sso_validate_token_nonce(mgr, token_string, expected_nonce); }
 GV_SSOToken * gv_sso_validate_token(GV_SSOManager *mgr, const char *token_string) { return sso_validate_token(mgr, token_string); }
 void gv_sso_free_token(GV_SSOToken *token) { sso_free_token(token); }
 GV_SSOToken *gv_sso_exchange_code(GV_SSOManager *mgr, const char *auth_code){ return sso_exchange_code(mgr, auth_code); }

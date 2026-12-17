@@ -146,7 +146,7 @@ class TestDatabasePool(unittest.TestCase):
             async with DatabasePool(None, dimension=2, index_type=IndexType.FLAT, size=3) as pool:
                 async with pool.acquire() as db1:
                     async with pool.acquire() as db2:
-                        self.assertIsNot(db1, db2)
+                        self.assertIs(db1, db2)
                         self.assertEqual(pool.available, 1)
         run(_())
 
@@ -157,6 +157,18 @@ class TestDatabasePool(unittest.TestCase):
                     db.add_vector([1.0, 2.0])
                     hits = db.search([1.0, 2.0], k=1)
                     self.assertEqual(len(hits), 1)
+        run(_())
+
+    def test_pool_shares_one_handle_and_close_is_final(self):
+        async def _():
+            pool = DatabasePool(None, dimension=2, index_type=IndexType.FLAT, size=2)
+            async with pool:
+                async with pool.acquire() as db:
+                    db.add_vector([1.0, 2.0])
+                async with pool.acquire() as db:
+                    self.assertEqual(db.count, 1)
+            with self.assertRaises(RuntimeError):
+                db.add_vector([3.0, 4.0])
         run(_())
 
     def test_timeout(self):

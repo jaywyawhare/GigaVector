@@ -67,8 +67,11 @@ Errors surface as the `gigavector::Error` enum (`Http`, `Io`, `Parse`,
 Each request checks an idle connection out of the pool (or opens a new one),
 sends the request with `Connection: keep-alive`, reads the response, and - when
 the server keeps the connection open - returns it to the pool for reuse. A
-request that fails on a stale pooled socket is transparently retried once on a
-fresh connection. `client.pooled_connections()` reports the current idle count.
+connection whose response body was cut short or had no framing is never pooled.
+When a stale pooled socket fails, the request is retried once on a fresh
+connection only if it could not have reached the server (the write failed) or
+the method is idempotent (GET/HEAD), so inserts are never sent twice.
+`client.pooled_connections()` reports the current idle count.
 
 ## Testing
 

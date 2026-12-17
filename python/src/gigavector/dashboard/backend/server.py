@@ -1727,6 +1727,7 @@ class _DashboardHTTPServer(ThreadingHTTPServer):
         self._stats_lock = threading.Lock()
         self._in_flight = 0
         self._in_flight_cv = threading.Condition()
+        self._closing = False
         self.auth_token = ""
         self.allowed_origins: frozenset[str] = frozenset()
         self.data_dir = _default_data_dir()
@@ -1739,6 +1740,8 @@ class _DashboardHTTPServer(ThreadingHTTPServer):
     def in_flight(self) -> Iterator[None]:
         """Count a dispatched request so retire_db() can wait for it to finish."""
         with self._in_flight_cv:
+            if self._closing:
+                raise RuntimeError("dashboard server is shutting down")
             self._in_flight += 1
         try:
             yield
@@ -1746,6 +1749,12 @@ class _DashboardHTTPServer(ThreadingHTTPServer):
             with self._in_flight_cv:
                 self._in_flight -= 1
                 self._in_flight_cv.notify_all()
+
+    def wait_idle(self, timeout: float) -> bool:
+        """Refuse new dispatches and wait until none is running; False on timeout."""
+        with self._in_flight_cv:
+            self._closing = True
+            return self._in_flight_cv.wait_for(lambda: self._in_flight == 0, timeout)
 
     def swap_db(self, new_db: "Database") -> None:
         """Make new_db the active database and retire the old one with everything bound to it."""
@@ -1863,7 +1872,11 @@ class _DashboardHTTPServer(ThreadingHTTPServer):
             with self._lock:
                 if self._cluster is None:
                     from gigavector._core import Cluster, ClusterConfig
-                    cfg = ClusterConfig()
+                    listen = os.environ.get("GV_DASHBOARD_CLUSTER_LISTEN") or "127.0.0.1:7000"
+                    secret = os.environ.get("GV_CLUSTER_SECRET") or None
+                    host = listen.rsplit(":", 1)[0].strip("[]")
+                    cfg = ClusterConfig(listen_address=listen, secret=secret,
+                                        allow_unauthenticated=secret is None and _is_loopback(host))
                     self._cluster = Cluster(cfg)
         return self._cluster
 
@@ -1973,14 +1986,16 @@ class DashboardServer:
 
     def stop(self) -> None:
         """Stop the dashboard server."""
-        if self._httpd is not None:
-            self._httpd.close_managers()
-            self._httpd.shutdown()
-            self._httpd.server_close()
-            self._httpd = None
+        httpd, self._httpd = self._httpd, None
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
+        if httpd is not None:
+            if httpd.wait_idle(timeout=30.0):
+                httpd.close_managers()
 
     def wait(self) -> None:
         """Block until the dashboard server thread stops."""

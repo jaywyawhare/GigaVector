@@ -71,6 +71,7 @@ typedef struct {
     int use_scalar_quant;
     GV_ScalarQuantConfig scalar_quant_config;
     float oversampling_factor;
+    int use_opq;
 } GV_IVFPQConfig;
 
 typedef struct {
@@ -155,7 +156,7 @@ typedef struct {
 } GV_Vector;
 
 typedef struct GV_KDNode {
-    GV_Vector *point;
+    size_t vector_index;
     size_t axis;
     struct GV_KDNode *left;
     struct GV_KDNode *right;
@@ -488,7 +489,7 @@ GV_EmbeddingConfig gv_embedding_config_default(void);
 void gv_embedding_config_free(GV_EmbeddingConfig *config);
 GV_EmbeddingCache *gv_embedding_cache_create(size_t max_size);
 void gv_embedding_cache_destroy(GV_EmbeddingCache *cache);
-int gv_embedding_cache_get(GV_EmbeddingCache *cache, const char *text, size_t *embedding_dim, const float **embedding);
+int gv_embedding_cache_get_copy(GV_EmbeddingCache *cache, const char *text, size_t *embedding_dim, float **embedding);
 int gv_embedding_cache_put(GV_EmbeddingCache *cache, const char *text, size_t embedding_dim, const float *embedding);
 void gv_embedding_cache_clear(GV_EmbeddingCache *cache);
 void gv_embedding_cache_stats(GV_EmbeddingCache *cache, size_t *size, uint64_t *hits, uint64_t *misses);
@@ -814,6 +815,7 @@ typedef struct {
     void *quota;
     const char *trusted_proxies;
     size_t per_ip_connection_limit;
+    const char *rbac_namespace;
 } GV_ServerConfig;
 
 typedef struct {
@@ -946,6 +948,8 @@ typedef struct {
     uint32_t election_timeout_ms;
     uint32_t heartbeat_interval_ms;
     size_t max_lag_entries;
+    const char *secret;
+    int allow_unauthenticated;
 } GV_ReplicationConfig;
 
 typedef struct {
@@ -1012,6 +1016,7 @@ typedef struct {
     uint32_t heartbeat_interval_ms;
     uint32_t failure_timeout_ms;
     const char *raft_data_dir;
+    int allow_unauthenticated;
 } GV_ClusterConfig;
 
 typedef struct {
@@ -1027,6 +1032,7 @@ typedef struct GV_Cluster GV_Cluster;
 void gv_cluster_config_init(GV_ClusterConfig *config);
 GV_Cluster *gv_cluster_create(const GV_ClusterConfig *config);
 void gv_cluster_destroy(GV_Cluster *cluster);
+int gv_cluster_set_secret(GV_Cluster *cluster, const char *secret);
 int gv_cluster_start(GV_Cluster *cluster);
 int gv_cluster_stop(GV_Cluster *cluster);
 int gv_cluster_get_local_node(GV_Cluster *cluster, GV_NodeInfo *info);
@@ -1040,7 +1046,7 @@ int gv_cluster_is_healthy(GV_Cluster *cluster);
 int gv_cluster_wait_ready(GV_Cluster *cluster, uint32_t timeout_ms);
 
 // Namespace / Multi-tenancy
-typedef enum { GV_NS_INDEX_KDTREE = 0, GV_NS_INDEX_HNSW = 1, GV_NS_INDEX_IVFPQ = 2, GV_NS_INDEX_SPARSE = 3 } GV_NSIndexType;
+typedef enum { GV_NS_INDEX_KDTREE = 0, GV_NS_INDEX_HNSW = 1, GV_NS_INDEX_IVFPQ = 2, GV_NS_INDEX_SPARSE = 3, GV_NS_INDEX_FLAT = 4, GV_NS_INDEX_IVFFLAT = 5, GV_NS_INDEX_PQ = 6, GV_NS_INDEX_LSH = 7, GV_NS_INDEX_IVFSQ8 = 8, GV_NS_INDEX_IVFTURBOQUANT = 9, GV_NS_INDEX_DISKANN = 10, GV_NS_INDEX_IVFDISK = 11, GV_NS_INDEX_RABITQ = 12 } GV_NSIndexType;
 
 typedef struct {
     const char *name;
@@ -1068,6 +1074,8 @@ GV_NamespaceManager *gv_namespace_manager_create(const char *base_path);
 void gv_namespace_manager_destroy(GV_NamespaceManager *mgr);
 GV_Namespace *gv_namespace_create(GV_NamespaceManager *mgr, const GV_NamespaceConfig *config);
 GV_Namespace *gv_namespace_get(GV_NamespaceManager *mgr, const char *name);
+GV_Namespace *gv_namespace_acquire(GV_NamespaceManager *mgr, const char *name);
+void gv_namespace_release(GV_Namespace *ns);
 int gv_namespace_delete(GV_NamespaceManager *mgr, const char *name);
 int gv_namespace_list(GV_NamespaceManager *mgr, char ***names, size_t *count);
 int gv_namespace_get_info(const GV_Namespace *ns, GV_NamespaceInfo *info);
@@ -1117,6 +1125,9 @@ int gv_ttl_is_background_cleanup_running(const GV_TTLManager *mgr);
 int gv_ttl_get_stats(const GV_TTLManager *mgr, GV_TTLStats *stats);
 int gv_ttl_set_bulk(GV_TTLManager *mgr, const size_t *indices, size_t count, uint64_t ttl_seconds);
 int gv_ttl_get_expiring_before(const GV_TTLManager *mgr, uint64_t before_unix, size_t *indices, size_t max_indices);
+int gv_ttl_bind_database(GV_TTLManager *mgr, GV_Database *db);
+int gv_ttl_save(const GV_TTLManager *mgr, const char *path);
+int gv_ttl_load(GV_TTLManager *mgr, const char *path);
 
 // BM25 Full-text Search
 typedef struct {
@@ -1214,7 +1225,7 @@ double gv_hybrid_normalize_score(double score, double min_score, double max_scor
 // Authentication
 typedef enum { GV_AUTH_NONE = 0, GV_AUTH_API_KEY = 1, GV_AUTH_JWT = 2 } GV_AuthType;
 typedef enum { GV_AUTH_SUCCESS = 0, GV_AUTH_INVALID_KEY = 1, GV_AUTH_EXPIRED = 2, GV_AUTH_INVALID_SIGNATURE = 3, GV_AUTH_INVALID_FORMAT = 4, GV_AUTH_MISSING = 5 } GV_AuthResult;
-typedef enum { GV_SCOPE_READ_WRITE = 0, GV_SCOPE_READ_ONLY = 1 } GV_AuthScope;
+typedef enum { GV_SCOPE_READ_WRITE = 0, GV_SCOPE_READ_ONLY = 1, GV_SCOPE_ADMIN = 2 } GV_AuthScope;
 
 typedef struct {
     char *key_id;
@@ -1254,6 +1265,7 @@ void gv_auth_config_init(GV_AuthConfig *config);
 GV_AuthManager *gv_auth_create(const GV_AuthConfig *config);
 void gv_auth_destroy(GV_AuthManager *auth);
 int gv_auth_generate_api_key(GV_AuthManager *auth, const char *description, uint64_t expires_at, char *key_out, char *key_id_out);
+int gv_auth_generate_api_key_scoped(GV_AuthManager *auth, const char *description, uint64_t expires_at, GV_AuthScope scope, char *key_out, char *key_id_out);
 int gv_auth_add_api_key(GV_AuthManager *auth, const char *key_id, const char *key_hash, const char *description, uint64_t expires_at);
 int gv_auth_revoke_api_key(GV_AuthManager *auth, const char *key_id);
 int gv_auth_list_api_keys(GV_AuthManager *auth, GV_APIKey **keys, size_t *count);
@@ -1506,6 +1518,7 @@ typedef struct {
     uint64_t start_us;
     uint64_t duration_us;
     const char *metadata;
+    int open;
 } GV_TraceSpan;
 
 typedef struct {
@@ -1640,7 +1653,7 @@ int gv_point_id_get(const GV_PointIDMap *map, const char *string_id, size_t *out
 int gv_point_id_remove(GV_PointIDMap *map, const char *string_id);
 int gv_point_id_has(const GV_PointIDMap *map, const char *string_id);
 
-const char *gv_point_id_reverse_lookup(const GV_PointIDMap *map, size_t internal_index);
+int gv_point_id_reverse_lookup_copy(const GV_PointIDMap *map, size_t internal_index, char *out, size_t out_size);
 
 int gv_point_id_generate_uuid(char *buf, size_t buf_size);
 
@@ -1739,7 +1752,7 @@ int gv_named_vectors_delete(GV_NamedVectorStore *store, size_t point_id);
 int gv_named_vectors_search(const GV_NamedVectorStore *store, const char *field_name,
                              const float *query, size_t k, GV_NamedSearchResult *results);
 
-const float *gv_named_vectors_get(const GV_NamedVectorStore *store, size_t point_id, const char *field_name);
+int gv_named_vectors_get_copy(const GV_NamedVectorStore *store, size_t point_id, const char *field_name, float *out, size_t out_dim);
 
 size_t gv_named_vectors_count(const GV_NamedVectorStore *store);
 
@@ -1814,6 +1827,7 @@ typedef struct {
     size_t max_queued_requests;
     const char *tls_cert_file;
     const char *tls_key_file;
+    const char *rbac_namespace;
 } GV_GrpcConfig;
 
 typedef struct {
@@ -2537,40 +2551,6 @@ size_t gv_ft_doc_count(const GV_FTIndex *idx);
 int gv_ft_save(const GV_FTIndex *idx, const char *path);
 GV_FTIndex *gv_ft_load(const char *path);
 
-/* Optimized HNSW */
-
-typedef struct {
-    int quant_bits;
-    int enable_prefetch;
-    size_t prefetch_distance;
-} GV_HNSWInlineConfig;
-
-typedef struct {
-    float connectivity_ratio;
-    size_t batch_size;
-    int background;
-} GV_HNSWRebuildConfig;
-
-typedef struct {
-    size_t nodes_processed;
-    size_t edges_added;
-    size_t edges_removed;
-    double elapsed_ms;
-    int completed;
-} GV_HNSWRebuildStats;
-
-typedef struct GV_HNSWInlineIndex GV_HNSWInlineIndex;
-
-GV_HNSWInlineIndex *gv_hnsw_inline_create(size_t dimension, size_t max_elements, size_t M, size_t ef_construction, const GV_HNSWInlineConfig *config);
-void gv_hnsw_inline_destroy(GV_HNSWInlineIndex *idx);
-int gv_hnsw_inline_insert(GV_HNSWInlineIndex *idx, const float *vector, size_t label);
-int gv_hnsw_inline_search(const GV_HNSWInlineIndex *idx, const float *query, size_t k, size_t ef_search, size_t *labels, float *distances);
-int gv_hnsw_inline_rebuild(GV_HNSWInlineIndex *idx, const GV_HNSWRebuildConfig *config);
-int gv_hnsw_inline_rebuild_status(const GV_HNSWInlineIndex *idx, GV_HNSWRebuildStats *stats);
-size_t gv_hnsw_inline_count(const GV_HNSWInlineIndex *idx);
-int gv_hnsw_inline_save(const GV_HNSWInlineIndex *idx, const char *path);
-GV_HNSWInlineIndex *gv_hnsw_inline_load(const char *path);
-
 /* ONNX Model Serving */
 
 typedef struct {
@@ -2670,8 +2650,8 @@ typedef struct {
     const char *saml_metadata_url;
     const char *saml_entity_id;
     const char *saml_idp_cert_pem;
-    int verify_ssl;
-    uint64_t token_ttl;
+    int disable_tls_verify;
+    size_t token_ttl;
     const char *allowed_groups;
     const char *admin_groups;
 } GV_SSOConfig;
@@ -2693,6 +2673,9 @@ GV_SSOManager *gv_sso_create(const GV_SSOConfig *config);
 void gv_sso_destroy(GV_SSOManager *mgr);
 int gv_sso_discover(GV_SSOManager *mgr);
 int gv_sso_get_auth_url(const GV_SSOManager *mgr, const char *state, char *url, size_t url_size);
+int gv_sso_get_auth_url_nonce(const GV_SSOManager *mgr, const char *state, const char *nonce, char *url, size_t url_size);
+GV_SSOToken *gv_sso_exchange_code_nonce(GV_SSOManager *mgr, const char *auth_code, const char *expected_nonce);
+GV_SSOToken *gv_sso_validate_token_nonce(GV_SSOManager *mgr, const char *token_string, const char *expected_nonce);
 GV_SSOToken *gv_sso_exchange_code(GV_SSOManager *mgr, const char *auth_code);
 GV_SSOToken *gv_sso_validate_token(GV_SSOManager *mgr, const char *token_string);
 GV_SSOToken *gv_sso_refresh_token(GV_SSOManager *mgr, const char *refresh_token);
@@ -3032,7 +3015,7 @@ void gv_pipeline_free_stats(GV_PipelineStats *stats);
 /* Learned Sparse Index */
 
 typedef struct {
-    uint32_t vocab_size;
+    size_t vocab_size;
     size_t max_nonzeros;
     int use_wand;
     size_t wand_block_size;
@@ -3280,15 +3263,17 @@ const char *gv_cypher_last_error(const GV_CypherEngine *eng);
 
 uint64_t gv_kg_add_entity(GV_KnowledgeGraph *kg, const char *name, const char *type, const float *embedding, size_t dimension);
 int gv_kg_remove_entity(GV_KnowledgeGraph *kg, uint64_t entity_id);
-const GV_KGEntity *gv_kg_get_entity(const GV_KnowledgeGraph *kg, uint64_t entity_id);
+int gv_kg_get_entity_copy(GV_KnowledgeGraph *kg, uint64_t entity_id, GV_KGEntity *out);
+void gv_kg_entity_free_copy(GV_KGEntity *e);
 int gv_kg_set_entity_prop(GV_KnowledgeGraph *kg, uint64_t entity_id, const char *key, const char *value);
-const char *gv_kg_get_entity_prop(const GV_KnowledgeGraph *kg, uint64_t entity_id, const char *key);
+char *gv_kg_get_entity_prop_copy(GV_KnowledgeGraph *kg, uint64_t entity_id, const char *key);
 int gv_kg_find_entities_by_type(const GV_KnowledgeGraph *kg, const char *type, uint64_t *out_ids, size_t max_count);
 int gv_kg_find_entities_by_name(const GV_KnowledgeGraph *kg, const char *name, uint64_t *out_ids, size_t max_count);
 
 uint64_t gv_kg_add_relation(GV_KnowledgeGraph *kg, uint64_t subject, const char *predicate, uint64_t object, float weight);
 int gv_kg_remove_relation(GV_KnowledgeGraph *kg, uint64_t relation_id);
-const GV_KGRelation *gv_kg_get_relation(const GV_KnowledgeGraph *kg, uint64_t relation_id);
+int gv_kg_get_relation_copy(GV_KnowledgeGraph *kg, uint64_t relation_id, GV_KGRelation *out);
+void gv_kg_relation_free_copy(GV_KGRelation *r);
 int gv_kg_set_relation_prop(GV_KnowledgeGraph *kg, uint64_t relation_id, const char *key, const char *value);
 
 int gv_kg_query_triples(const GV_KnowledgeGraph *kg, const uint64_t *subject, const char *predicate, const uint64_t *object, GV_KGTriple *out, size_t max_count);

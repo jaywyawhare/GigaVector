@@ -34,9 +34,9 @@ class AsyncDatabase:
         return cls(db, executor)
 
     async def aclose(self) -> None:
-        await self._run(self._db.close)
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self._executor.shutdown, True)
+        await loop.run_in_executor(None, self._db.close)
 
     async def __aenter__(self) -> AsyncDatabase:
         return self

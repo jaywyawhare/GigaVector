@@ -127,33 +127,30 @@ impl Client {
         let payload = body.map(|b| b.to_string()).unwrap_or_default();
         let bytes = payload.into_bytes();
 
-        // Try once on a pooled connection; if that fails (stale socket), retry
-        // once on a fresh connection.
-        let mut last_err: Option<Error> = None;
-        for attempt in 0..2 {
-            let mut stream = match self.pool.checkout() {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = Some(e);
+        // Retry a stale reused socket once, only when that cannot duplicate a write.
+        let idempotent = method == "GET" || method == "HEAD";
+        let req =
+            http::build_request(method, &self.host, self.port, path, self.api_key.as_deref(), &bytes);
+        let (mut stream, mut reused) = self.pool.checkout_reused()?;
+        loop {
+            if let Err(e) = stream.write_all(&req).and_then(|_| stream.flush()) {
+                if reused {
+                    stream = self.pool.connect()?;
+                    reused = false;
                     continue;
                 }
-            };
-
-            let req =
-                http::build_request(method, &self.host, self.port, path, self.api_key.as_deref(), &bytes);
-
-            if let Err(e) = stream.write_all(&req).and_then(|_| stream.flush()) {
-                last_err = Some(Error::Io(e.to_string()));
-                // Do not return this (possibly dead) connection to the pool.
-                let _ = attempt;
-                continue;
+                return Err(Error::Io(e.to_string()));
             }
 
             let resp = match http::read_response(&mut stream) {
                 Ok(r) => r,
                 Err(e) => {
-                    last_err = Some(e);
-                    continue;
+                    if reused && idempotent {
+                        stream = self.pool.connect()?;
+                        reused = false;
+                        continue;
+                    }
+                    return Err(e);
                 }
             };
 
@@ -178,7 +175,6 @@ impl Client {
             }
             return Ok(parsed);
         }
-        Err(last_err.unwrap_or_else(|| Error::Protocol("request failed".into())))
     }
 
     /// `GET /health` - returns the raw JSON (status + vector_count).

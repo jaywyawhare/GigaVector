@@ -171,6 +171,9 @@ func (db *DB) RangeSearch(query []float32, radius float32, maxResults int, metri
 	for i := 0; i < int(found); i++ {
 		results[i] = SearchResult{ID: uint64(out[i].id), Distance: float32(out[i].distance)}
 	}
+	if found > 0 {
+		C.gv_search_results_free(&out[0], C.size_t(found))
+	}
 	return results, nil
 }
 
@@ -199,9 +202,9 @@ func (db *DB) Search(query []float32, k int, metric Distance) ([]SearchResult, e
 		return nil, nil
 	}
 	out := make([]C.GV_SearchResult, k)
-	found := C.db_search(db.ptr, db.cvec(query), C.size_t(k), &out[0], C.GV_DistanceType(metric))
+	found := C.db_search_scored(db.ptr, db.cvec(query), C.size_t(k), &out[0], C.GV_DistanceType(metric))
 	if found < 0 {
-		return nil, errors.New("gigavector: db_search failed")
+		return nil, errors.New("gigavector: db_search_scored failed")
 	}
 	results := make([]SearchResult, int(found))
 	for i := 0; i < int(found); i++ {

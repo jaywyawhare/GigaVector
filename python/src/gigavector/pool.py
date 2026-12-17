@@ -8,6 +8,7 @@ from ._core import Database, IndexType
 
 
 class DatabasePool:
+    """Caps concurrent users of one shared, thread-safe Database (a path opens once per process)."""
     def __init__(
         self,
         path: str | None,
@@ -22,6 +23,7 @@ class DatabasePool:
         self._size = size
         self._open_kwargs = open_kwargs
         self._queue: asyncio.Queue[Database] = asyncio.Queue(maxsize=size)
+        self._db: Database | None = None
         self._initialized = False
         self._lock = asyncio.Lock()
 
@@ -29,15 +31,15 @@ class DatabasePool:
         async with self._lock:
             if self._initialized:
                 return
+            self._db = await asyncio.to_thread(
+                Database.open,
+                self._path,
+                self._dimension,
+                self._index_type,
+                **self._open_kwargs,
+            )
             for _ in range(self._size):
-                db = await asyncio.to_thread(
-                    Database.open,
-                    self._path,
-                    self._dimension,
-                    self._index_type,
-                    **self._open_kwargs,
-                )
-                await self._queue.put(db)
+                await self._queue.put(self._db)
             self._initialized = True
 
     async def __aenter__(self) -> DatabasePool:
@@ -61,13 +63,16 @@ class DatabasePool:
             await self._queue.put(db)
 
     async def close(self) -> None:
-        while not self._queue.empty():
-            try:
-                db = self._queue.get_nowait()
-                db.close()
-            except asyncio.QueueEmpty:
-                break
-        self._initialized = False
+        async with self._lock:
+            while not self._queue.empty():
+                try:
+                    self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            db, self._db = self._db, None
+            self._initialized = False
+        if db is not None:
+            await asyncio.to_thread(db.close)
 
     @property
     def size(self) -> int:

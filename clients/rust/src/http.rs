@@ -96,6 +96,9 @@ pub fn read_response(stream: &mut impl Read) -> Result<HttpResponse, Error> {
 
     if chunked {
         read_chunked(stream, &mut body_bytes)?;
+        if find_subslice(&body_bytes, b"0\r\n\r\n").is_none() {
+            return Err(Error::Protocol("connection closed inside a chunked body".into()));
+        }
         let decoded = decode_chunked(&body_bytes)?;
         return Ok(HttpResponse {
             status,
@@ -108,11 +111,25 @@ pub fn read_response(stream: &mut impl Read) -> Result<HttpResponse, Error> {
         while body_bytes.len() < want {
             let n = stream.read(&mut tmp).map_err(|e| Error::Io(e.to_string()))?;
             if n == 0 {
+                return Err(Error::Protocol("connection closed before the full body".into()));
+            }
+            body_bytes.extend_from_slice(&tmp[..n]);
+        }
+        if body_bytes.len() > want {
+            keep_alive = false;
+        }
+        body_bytes.truncate(want);
+    } else if status == 204 || status == 304 || (100..200).contains(&status) {
+        body_bytes.clear();
+    } else {
+        loop {
+            let n = stream.read(&mut tmp).map_err(|e| Error::Io(e.to_string()))?;
+            if n == 0 {
                 break;
             }
             body_bytes.extend_from_slice(&tmp[..n]);
         }
-        body_bytes.truncate(want);
+        keep_alive = false;
     }
 
     Ok(HttpResponse {
@@ -199,11 +216,16 @@ impl ConnectionPool {
         }
     }
 
-    /// Take an idle connection or open a fresh one.
-    pub fn checkout(&self) -> Result<TcpStream, Error> {
+    /// Take an idle connection or open a fresh one, reporting whether it came from the idle pool.
+    pub fn checkout_reused(&self) -> Result<(TcpStream, bool), Error> {
         if let Some(stream) = self.idle.lock().unwrap().pop_front() {
-            return Ok(stream);
+            return Ok((stream, true));
         }
+        self.connect().map(|stream| (stream, false))
+    }
+
+    /// Open a fresh connection, bypassing the idle pool.
+    pub fn connect(&self) -> Result<TcpStream, Error> {
         let stream = TcpStream::connect((self.host.as_str(), self.port))
             .map_err(|e| Error::Io(e.to_string()))?;
         stream.set_read_timeout(self.timeout).ok();
@@ -272,6 +294,29 @@ mod tests {
     }
 
     #[test]
+    fn short_body_is_an_error() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}";
+        let mut cur = std::io::Cursor::new(&raw[..]);
+        assert!(read_response(&mut cur).is_err());
+    }
+
+    #[test]
+    fn unterminated_chunked_body_is_an_error() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n";
+        let mut cur = std::io::Cursor::new(&raw[..]);
+        assert!(read_response(&mut cur).is_err());
+    }
+
+    #[test]
+    fn unframed_body_is_not_reused() {
+        let raw = b"HTTP/1.1 200 OK\r\n\r\n{}";
+        let mut cur = std::io::Cursor::new(&raw[..]);
+        let resp = read_response(&mut cur).unwrap();
+        assert_eq!(resp.body, "{}");
+        assert!(!resp.keep_alive);
+    }
+
+    #[test]
     fn detects_connection_close() {
         let raw = b"HTTP/1.1 500 Err\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
         let mut cur = std::io::Cursor::new(&raw[..]);
@@ -287,15 +332,18 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let pool = ConnectionPool::new(addr.ip().to_string(), addr.port(), 1, None);
 
-        let c1 = pool.checkout().unwrap();
+        let (c1, reused) = pool.checkout_reused().unwrap();
+        assert!(!reused);
         assert_eq!(pool.idle_count(), 0);
         pool.checkin(c1);
         assert_eq!(pool.idle_count(), 1);
 
         // Second checkin exceeds max_idle(1) and is dropped.
-        let c2 = pool.checkout().unwrap(); // reuses the pooled one
+        let (c2, reused) = pool.checkout_reused().unwrap();
+        assert!(reused);
         assert_eq!(pool.idle_count(), 0);
-        let c3 = pool.checkout().unwrap(); // fresh
+        let (c3, reused) = pool.checkout_reused().unwrap();
+        assert!(!reused);
         pool.checkin(c2);
         pool.checkin(c3);
         assert_eq!(pool.idle_count(), 1);
