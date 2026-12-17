@@ -225,8 +225,9 @@ int graph_label_propagation(const GV_GraphDB *g, size_t max_iters,
  * toward smaller community ids).
  *
  * Level graphs are weighted CSR plus a self-loop weight array (aggregated
- * internal edges). Self-loops contribute 2w to the weighted degree (two
- * stubs), matching the standard modularity convention where 2m = sum(k). */
+ * internal edges). selfw holds the internal adjacency weight in stub units
+ * (each internal edge counted from both ends), so k = selfw + sum(wt) and
+ * 2m = sum(k). */
 
 typedef struct {
     size_t *off;     /* N+1 offsets */
@@ -266,7 +267,7 @@ static void lgraph_init_singletons(const GV_LGraph *lg, int64_t *labels,
                                    double *k, double *sigma, double *two_m) {
     double tm = 0.0;
     for (size_t i = 0; i < lg->N; i++) {
-        double ki = 2.0 * lg->selfw[i]; /* self-loop counts as two stubs */
+        double ki = lg->selfw[i];
         for (size_t e = lg->off[i]; e < lg->off[i + 1]; e++) ki += lg->wt[e];
         k[i] = ki;
         sigma[i] = ki;
@@ -305,9 +306,7 @@ static int local_move_round(const GV_LGraph *lg, int64_t *labels,
             }
         }
 
-        /* Own-community edge weight includes the self-loop: it stays with u
-         * whichever community holds it, so it belongs in the baseline. */
-        double w_cur = lg->selfw[u];
+        double w_cur = 0.0;
         if (cstamp[(size_t)cur] == pass) w_cur += cw[cpos[(size_t)cur]];
         double best_gain = w_cur - sigma[cur] * k[u] / two_m;
         int64_t best_c = cur;
@@ -345,7 +344,7 @@ static void refine_partitions(const GV_LGraph *lg, const int64_t *comm,
     const size_t N = lg->N;
     double two_m = 0.0;
     for (size_t i = 0; i < N; i++) {
-        double ki = 2.0 * lg->selfw[i];
+        double ki = lg->selfw[i];
         for (size_t e = lg->off[i]; e < lg->off[i + 1]; e++) ki += lg->wt[e];
         k[i] = ki;
         sigma[i] = ki; /* singleton sub-communities */
@@ -432,7 +431,7 @@ static void refine_partitions(const GV_LGraph *lg, const int64_t *comm,
             }
 
             /* Best strict-improvement target; baseline = staying in s. */
-            double base = same_w + lg->selfw[u] - sigma[s] * k[u] / two_m;
+            double base = same_w - sigma[s] * k[u] / two_m;
             int64_t best_t = s;
             double best_gain = base;
             for (size_t c = 0; c < nc; c++) {
@@ -489,6 +488,7 @@ static int lgraph_aggregate(const GV_LGraph *lg, const int64_t *part,
     for (size_t u = 0; u < lg->N; u++) {
         size_t pu = (size_t)part[u];
         size_t pass = pu + 1;
+        out->selfw[pu] += lg->selfw[u];
         for (size_t e = lg->off[u]; e < lg->off[u + 1]; e++) {
             size_t pv = (size_t)part[lg->adj[e]];
             if (pv == pu) { out->selfw[pu] += lg->wt[e]; continue; }

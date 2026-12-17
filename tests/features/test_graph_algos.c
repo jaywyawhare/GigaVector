@@ -45,6 +45,30 @@ static GV_GraphDB *build_graph(uint64_t ids[8]) {
     return g;
 }
 
+/** @brief Check that a community algorithm splits a ring of 8 five-cliques into exactly its cliques. */
+static void check_ring_of_cliques(int (*algo)(const GV_GraphDB *, size_t, GV_GraphNodeLabels *),
+                                  const char *name) {
+    enum { CLIQUES = 8, SIZE = 5 };
+    GV_GraphDB *g = graph_create(NULL);
+    uint64_t id[CLIQUES][SIZE];
+    for (int c = 0; c < CLIQUES; c++)
+        for (int i = 0; i < SIZE; i++) id[c][i] = graph_add_node(g, "N");
+    for (int c = 0; c < CLIQUES; c++) {
+        for (int i = 0; i < SIZE; i++)
+            for (int j = i + 1; j < SIZE; j++) graph_add_edge(g, id[c][i], id[c][j], "E", 1.0f);
+        graph_add_edge(g, id[c][0], id[(c + 1) % CLIQUES][1], "E", 1.0f);
+    }
+    GV_GraphNodeLabels lb;
+    int ok = algo(g, 10, &lb) == 0 && lb.count == CLIQUES * SIZE && lb.num_labels == CLIQUES;
+    for (int c = 0; ok && c < CLIQUES; c++)
+        for (int i = 1; i < SIZE; i++)
+            if (label_of(&lb, id[c][i]) != label_of(&lb, id[c][0])) ok = 0;
+    printf("%s: ", name);
+    ASSERT(ok, "ring of cliques splits into exactly its cliques");
+    graph_node_labels_free(&lb);
+    graph_destroy(g);
+}
+
 int main(void) {
     uint64_t id[8] = {0};
     GV_GraphDB *g = build_graph(id);
@@ -224,6 +248,9 @@ int main(void) {
     gv_free(walks);
 
     graph_destroy(g);
+
+    check_ring_of_cliques(graph_louvain, "louvain");
+    check_ring_of_cliques(graph_leiden, "leiden");
 
     if (failures == 0) printf("All graph-algorithm tests PASSED.\n");
     else printf("%d graph-algorithm test(s) FAILED.\n", failures);
