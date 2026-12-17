@@ -54,6 +54,7 @@ typedef struct {
     struct GV_Database *owner_db;  /**< When set, segment allocations use gv_db_alloc. */
     void *map_base;                /**< Private file mapping some segments' vectors live in, or NULL. */
     size_t map_len;                /**< Length of map_base, unmapped on destroy. */
+    void *pinner;                  /**< Background thread copying map_base into private memory, or NULL. */
 } GV_SoAStorage;
 
 static inline unsigned soa__log2(size_t x) {

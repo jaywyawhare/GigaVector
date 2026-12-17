@@ -2,8 +2,10 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <pthread.h>
 #endif
 #include "storage/soa_storage.h"
 #include "schema/metadata.h"
@@ -14,6 +16,53 @@
 #include "core/sim_time.h"
 
 #define GV_SOA_SAVE_MAGIC 0x534F4153u /* "SOAS" */
+#define GV_SOA_PIN_CHUNK ((size_t)64 << 20)
+
+#if !defined(_WIN32) && defined(MADV_POPULATE_WRITE)
+typedef struct {
+    pthread_t thread;
+    char *base;
+    size_t len;
+    _Atomic int stop;
+} SoAPinner;
+
+/** @brief Break copy-on-write over the mapping chunk by chunk so reclaim cannot drop the vectors. */
+static void *soa_pin_run(void *arg) {
+    SoAPinner *p = (SoAPinner *)arg;
+    for (size_t at = 0; at < p->len && !atomic_load_explicit(&p->stop, memory_order_relaxed); at += GV_SOA_PIN_CHUNK) {
+        size_t n = p->len - at < GV_SOA_PIN_CHUNK ? p->len - at : GV_SOA_PIN_CHUNK;
+        if (madvise(p->base + at, n, MADV_POPULATE_WRITE) != 0) break;
+    }
+    return NULL;
+}
+
+/** @brief Start pinning the adopted mapping of @p st in the background; best effort. */
+static void soa_pin_start(GV_SoAStorage *st) {
+    SoAPinner *p = (SoAPinner *)gv_alloc(sizeof(*p));
+    if (p == NULL) return;
+    p->base = (char *)st->map_base;
+    p->len = st->map_len;
+    atomic_init(&p->stop, 0);
+    if (pthread_create(&p->thread, NULL, soa_pin_run, p) != 0) {
+        gv_free(p);
+        return;
+    }
+    st->pinner = p;
+}
+
+/** @brief Stop and join the pinning thread of @p st. */
+static void soa_pin_stop(GV_SoAStorage *st) {
+    SoAPinner *p = (SoAPinner *)st->pinner;
+    if (p == NULL) return;
+    atomic_store_explicit(&p->stop, 1, memory_order_relaxed);
+    pthread_join(p->thread, NULL);
+    gv_free(p);
+    st->pinner = NULL;
+}
+#else
+static void soa_pin_start(GV_SoAStorage *st) { (void)st; }
+static void soa_pin_stop(GV_SoAStorage *st) { (void)st; }
+#endif
 
 typedef struct SoADir {
     struct SoADir *prev;
@@ -235,6 +284,7 @@ void soa_storage_destroy(GV_SoAStorage *storage) {
         gv_free(d);
         d = prev;
     }
+    soa_pin_stop(storage);
 #ifndef _WIN32
     if (storage->map_len > 0) munmap(storage->map_base, storage->map_len);
 #endif
@@ -287,6 +337,7 @@ int soa_storage_adopt_rows(GV_SoAStorage *storage, float *src, size_t rows, void
         start += n;
         storage->count = start;
     }
+    if (map_len > 0) soa_pin_start(storage);
     return 0;
 }
 
