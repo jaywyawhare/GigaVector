@@ -143,6 +143,17 @@ It returns `0` on full success and `-1` if any vector fails; a failed batch may
 leave earlier vectors committed, so insert one at a time if you need the exact
 committed count.
 
+On HNSW, batch inserts return before the new rows are linked into the graph.
+A background thread links them, and searches scan the rows that are still
+unlinked exactly, so a row is searchable as soon as its insert returns. At 1M
+rows an 8,192-row batch returns in about 0.2 s instead of 3.7 s. While the
+linker catches up, search latency goes up (about 7 ms p50 against 0.4 ms at 1M).
+
+```c
+db_wait_indexed(db);           /* link every pending row now, using all CPUs */
+db_set_async_indexing(db, 0);  /* link inside each insert call instead */
+```
+
 ### Searching
 
 ```c
