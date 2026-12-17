@@ -103,6 +103,10 @@ int db_wal_settle(GV_WAL *wal);
 int db_set_hnsw_defer_link(int on);
 /** Link deferred HNSW rows under the read lock; caller holds no db lock. */
 int db_hnsw_link_slots(GV_Database *db, const size_t *slots, size_t n);
+/** Hand freshly reserved HNSW rows to the background linker, or link @p slots now when async indexing is off. */
+void db_hnsw_link_later(GV_Database *db, const size_t *slots, size_t n);
+/** Stop and join the background linker; caller holds no db lock. */
+void db_linker_stop(GV_Database *db);
 void db_emit_change(GV_Database *db, GV_CDCEventType cdc_type,
                      GV_EventType event_type, size_t index,
                      const float *data, size_t dimension);

@@ -272,6 +272,9 @@ static void db_init_common_fields(GV_Database *db) {
     db->compaction_running = 0;
     pthread_mutex_init(&db->compaction_mutex, NULL);
     pthread_cond_init(&db->compaction_cond, NULL);
+    pthread_mutex_init(&db->link_mutex, NULL);
+    pthread_cond_init(&db->link_cond, NULL);
+    db->async_indexing = 1;
     db->compaction_interval_sec = 300;  /* Default: 5 minutes */
     db->wal_compaction_threshold = 10 * 1024 * 1024;  /* Default: 10MB */
     db->deleted_ratio_threshold = 0.1;  /* Default: 10% */
@@ -1032,6 +1035,7 @@ static void db_free_open_failure(GV_Database *db) {
     if (db == NULL) {
         return;
     }
+    db_linker_stop(db);
     db_destroy_indexes(db);
     if (db->metadata_index) {
         metadata_index_destroy(db->metadata_index);
@@ -1049,6 +1053,8 @@ static void db_free_open_failure(GV_Database *db) {
     pthread_mutex_destroy(&db->wal_mutex);
     pthread_mutex_destroy(&db->compaction_mutex);
     pthread_cond_destroy(&db->compaction_cond);
+    pthread_mutex_destroy(&db->link_mutex);
+    pthread_cond_destroy(&db->link_cond);
     pthread_mutex_destroy(&db->resource_mutex);
     gv_free(db->txn_active_versions);
     pthread_mutex_destroy(&db->txn_mutex);
@@ -1807,6 +1813,7 @@ void db_close(GV_Database *db) {
     /* Stop background threads FIRST: both the compaction and IVF-retrain workers
      * take db->rwlock and dereference the index/SoA storage, so they must be
      * joined before any of that state (or the locks) is torn down below. */
+    db_linker_stop(db);
     if (db->compaction_running) {
         db_stop_background_compaction(db);
     }
@@ -1863,6 +1870,8 @@ void db_close(GV_Database *db) {
     /* Background threads were already joined at the top of db_close. */
     pthread_mutex_destroy(&db->compaction_mutex);
     pthread_cond_destroy(&db->compaction_cond);
+    pthread_mutex_destroy(&db->link_mutex);
+    pthread_cond_destroy(&db->link_cond);
     pthread_mutex_destroy(&db->resource_mutex);
     gv_free(db->txn_active_versions);
     pthread_mutex_destroy(&db->txn_mutex);

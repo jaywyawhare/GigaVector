@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "gigavector.h"
+#include "index/hnsw.h"
 #include "../test_tmp.h"
 
 static int failures = 0;
@@ -149,11 +150,54 @@ static void test_wrappers(void) {
     db_close(db);
 }
 
+/** @brief Fill @p v with seeded pseudo-random values in [-1, 1). */
+static void rndvec(float *v, size_t dim, unsigned *seed) {
+    for (size_t i = 0; i < dim; i++) {
+        *seed = *seed * 1103515245u + 12345u;
+        v[i] = (float)((*seed >> 8) & 0xffff) / 32768.0f - 1.0f;
+    }
+}
+
+static void test_async_indexing(void) {
+    enum { N = 4000, D = 32 };
+    float *data = (float *)malloc(sizeof(float) * N * D);
+    GV_BatchItem *items = (GV_BatchItem *)malloc(sizeof(GV_BatchItem) * N);
+    if (data == NULL || items == NULL) { CHECK(0, "alloc"); free(data); free(items); return; }
+    unsigned seed = 9;
+    for (int i = 0; i < N; i++) {
+        rndvec(data + i * D, D, &seed);
+        items[i] = (GV_BatchItem){ data + i * D, D, NULL, NULL, 0 };
+    }
+    for (int async = 1; async >= 0; async--) {
+        GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_HNSW);
+        CHECK(db != NULL, "async: open");
+        if (db == NULL) break;
+        db_set_async_indexing(db, async);
+        gv_hnsw_set_ef_search(db->hnsw_index, 400);
+        CHECK(db_add_vectors_ex(db, items, N, NULL, NULL) == N, "async: batch inserted");
+        if (!async) CHECK(gv_hnsw_unlinked_count(db->hnsw_index) == 0, "sync: linked on return");
+        int misses = 0;
+        for (int i = 0; i < N; i += 37) {
+            GV_SearchResult r[1];
+            int got = db_search(db, data + i * D, 1, r, GV_DISTANCE_EUCLIDEAN);
+            if (got != 1 || r[0].id != (size_t)i || r[0].distance > 1e-5f) misses++;
+            if (got > 0) gv_search_results_free(r, (size_t)got);
+        }
+        CHECK(misses <= 2, "async: inserted rows are found right after the batch returns");
+        CHECK(db_wait_indexed(db) == 0 && gv_hnsw_unlinked_count(db->hnsw_index) == 0, "async: drains");
+        CHECK(db_add_vectors_ex(db, items, 512, NULL, NULL) == 512, "async: second batch");
+        db_close(db);
+    }
+    free(data);
+    free(items);
+}
+
 int main(void) {
     test_mixed_batch_and_replay();
     test_limit_per_item();
     test_multi_chunk_hnsw();
     test_wrappers();
+    test_async_indexing();
     if (failures == 0) printf("test_batch_insert: all passed\n");
     return failures ? 1 : 0;
 }

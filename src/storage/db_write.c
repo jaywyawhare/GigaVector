@@ -85,6 +85,114 @@ int db_hnsw_link_slots(GV_Database *db, const size_t *slots, size_t n) {
     return rc;
 }
 
+#define GV_LINK_CHUNK 128u
+
+/** @brief Linker thread count: all CPUs but two, leaving room for foreground queries. */
+static size_t db_linker_threads(void) {
+    long c = sysconf(_SC_NPROCESSORS_ONLN);
+    return c > 3 ? (size_t)c - 2 : 1;
+}
+
+/** @brief Background linker: links pending HNSW rows in short read-locked chunks until none remain. */
+static void *db_link_thread(void *arg) {
+    GV_Database *db = (GV_Database *)arg;
+    pthread_mutex_lock(&db->link_mutex);
+    while (!db->link_stop) {
+        if (!db->link_kicked) {
+            pthread_cond_wait(&db->link_cond, &db->link_mutex);
+            continue;
+        }
+        db->link_kicked = 0;
+        pthread_mutex_unlock(&db->link_mutex);
+        size_t before = SIZE_MAX;
+        while (!__atomic_load_n(&db->link_stop, __ATOMIC_ACQUIRE)) {
+            pthread_rwlock_rdlock(&db->rwlock);
+            size_t left = 0;
+            if (db->index_type == GV_INDEX_TYPE_HNSW && db->hnsw_index != NULL) {
+                (void)gv_hnsw_link_some(db->hnsw_index, GV_LINK_CHUNK, db_linker_threads());
+                left = gv_hnsw_unlinked_count(db->hnsw_index);
+            }
+            pthread_rwlock_unlock(&db->rwlock);
+            if (left == 0 || left >= before) break;
+            before = left;
+        }
+        pthread_mutex_lock(&db->link_mutex);
+    }
+    pthread_mutex_unlock(&db->link_mutex);
+    return NULL;
+}
+
+static _Thread_local int g_link_hold = 0;
+static _Thread_local GV_Database *g_link_owed = NULL;
+
+/** @brief Wake (starting on first use) the background linker; 0 when it took the work. */
+static int db_link_kick(GV_Database *db) {
+    pthread_mutex_lock(&db->link_mutex);
+    if (!db->link_started && !db->link_stop) {
+        if (pthread_create(&db->link_thread, NULL, db_link_thread, db) == 0) {
+            db->link_started = 1;
+        }
+    }
+    int started = db->link_started;
+    db->link_kicked = 1;
+    pthread_cond_signal(&db->link_cond);
+    pthread_mutex_unlock(&db->link_mutex);
+    return started ? 0 : -1;
+}
+
+void db_hnsw_link_later(GV_Database *db, const size_t *slots, size_t n) {
+    if (db == NULL || n == 0) return;
+    if (__atomic_load_n(&db->async_indexing, __ATOMIC_RELAXED)) {
+        if (g_link_hold > 0 && (g_link_owed == NULL || g_link_owed == db)) {
+            g_link_owed = db;
+            return;
+        }
+        if (db_link_kick(db) == 0) return;
+    }
+    if (db_hnsw_link_slots(db, slots, n) != 0)
+        GV_LOG_ERROR("db_insert: HNSW link of %zu slot(s) failed - left pending for retry", n);
+}
+
+/** @brief Defer linker wake-ups until the matching db_link_release, so a batch never waits on its own linking. */
+static void db_link_hold(void) { g_link_hold++; }
+
+/** @brief End a db_link_hold; the outermost release wakes the linker for the rows it held back. */
+static void db_link_release(void) {
+    if (--g_link_hold > 0 || g_link_owed == NULL) return;
+    GV_Database *db = g_link_owed;
+    g_link_owed = NULL;
+    if (db_link_kick(db) != 0) (void)db_wait_indexed(db);
+}
+
+void db_linker_stop(GV_Database *db) {
+    if (db == NULL || !db->link_started) return;
+    pthread_mutex_lock(&db->link_mutex);
+    __atomic_store_n(&db->link_stop, 1, __ATOMIC_RELEASE);
+    pthread_cond_signal(&db->link_cond);
+    pthread_mutex_unlock(&db->link_mutex);
+    pthread_join(db->link_thread, NULL);
+    db->link_started = 0;
+}
+
+void db_set_async_indexing(GV_Database *db, int enabled) {
+    if (db == NULL) return;
+    __atomic_store_n(&db->async_indexing, enabled ? 1 : 0, __ATOMIC_RELAXED);
+    if (!enabled) (void)db_wait_indexed(db);
+}
+
+int db_wait_indexed(GV_Database *db) {
+    if (db == NULL) return -1;
+    int rc = 0;
+    pthread_rwlock_rdlock(&db->rwlock);
+    if (db->index_type == GV_INDEX_TYPE_HNSW && db->hnsw_index != NULL &&
+        gv_hnsw_unlinked_count(db->hnsw_index) > 0) {
+        rc = gv_hnsw_link_vectors(db->hnsw_index, NULL, 0, 0);
+        if (gv_hnsw_link_pending(db->hnsw_index) != 0) rc = -1;
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    return rc;
+}
+
 /** @brief Open a thread-local WAL batch that coalesces deferred fsyncs. */
 void db_wal_batch_begin(void) { g_wal_batch_depth++; }
 
@@ -578,9 +686,7 @@ static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t
             seqs[staged[j]] = 0;
         }
     }
-    if (nlink > 0 && db_hnsw_link_slots(db, link, nlink) != 0) {
-        GV_LOG_ERROR("db_insert: HNSW link of %zu slot(s) failed - left pending for retry", nlink);
-    }
+    db_hnsw_link_later(db, link, nlink);
     return ok;
 }
 
@@ -807,6 +913,7 @@ int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
     uint64_t seqs[GV_BATCH_LOCK_CHUNK];
     size_t inserted = 0;
     db_wal_batch_begin();
+    db_link_hold();
     for (size_t base = 0; base < count; base += GV_BATCH_LOCK_CHUNK) {
         size_t n = count - base < GV_BATCH_LOCK_CHUNK ? count - base : GV_BATCH_LOCK_CHUNK;
         const GV_BatchItem *chunk = items + base;
@@ -837,6 +944,7 @@ int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
         }
         inserted += ok;
     }
+    db_link_release();
     int durable = db_wal_batch_end();
     db_decrement_concurrent_ops(db);
     if (durable != 0) {
@@ -917,10 +1025,7 @@ int db_add_vectors(GV_Database *db, const float *data, size_t count, size_t dime
         db_update_memory_usage(db);
         pthread_rwlock_unlock(&db->rwlock);
 
-        if (inserted > 0 && db_hnsw_link_slots(db, slots, inserted) != 0) {
-            GV_LOG_ERROR("db_add_vectors: HNSW link of %zu slot(s) failed - left pending for retry",
-                         inserted);
-        }
+        db_hnsw_link_later(db, slots, inserted);
         for (size_t i = 0; i < inserted; ++i) {
             db_emit_change_seq(db, seqs[i], GV_CDC_INSERT, GV_EVENT_INSERT, slots[i],
                                data + i * dimension, dimension);

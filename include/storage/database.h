@@ -124,6 +124,13 @@ typedef struct GV_Database {
     uint64_t total_wal_records;    /**< Total WAL records appended. */
     int cosine_normalized;         /**< If non-zero, stored dense vectors are L2-normalized. */
     GV_MetadataIndex *metadata_index; /**< Inverted index for fast metadata filtering. */
+    int async_indexing;            /**< Non-zero: inserts return before HNSW linking; a background linker catches up. */
+    int link_started;              /**< 1 once the background linker thread exists. */
+    int link_stop;                 /**< Set to ask the linker to exit. */
+    int link_kicked;               /**< Set when new rows await linking. */
+    pthread_t link_thread;         /**< Background HNSW linker thread. */
+    pthread_mutex_t link_mutex;    /**< Guards the linker fields above. */
+    pthread_cond_t link_cond;      /**< Wakes the linker. */
     pthread_t compaction_thread;   /**< Background compaction thread handle. */
     int compaction_running;        /**< 1 if compaction thread is running, 0 otherwise. */
     pthread_mutex_t compaction_mutex; /**< Mutex for compaction thread control. */
@@ -1023,6 +1030,24 @@ void db_set_exact_search_threshold(GV_Database *db, size_t threshold);
  * @param enabled Non-zero to force exact search, zero to use automatic logic.
  */
 void db_set_force_exact_search(GV_Database *db, int enabled);
+
+/**
+ * @brief Choose whether HNSW inserts return before their graph links are built.
+ *
+ * On (the default), inserts append the row and return; a background thread links
+ * the graph while searches scan not-yet-linked rows exactly, so results never miss
+ * a committed row. Off, every insert links before returning.
+ *
+ * @param db Database handle.
+ * @param enabled Non-zero for background linking.
+ */
+void db_set_async_indexing(GV_Database *db, int enabled);
+
+/**
+ * @brief Link every row still awaiting its HNSW links, using all CPUs.
+ * @return 0 on success, -1 on error or when some row failed to link.
+ */
+int db_wait_indexed(GV_Database *db);
 
 /**
  * @brief Search sparse index with a sparse query.
