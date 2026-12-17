@@ -1,4 +1,5 @@
 #include "features/cypher_vector.h"
+#include "search/distance.h"
 #include "core/memory.h"
 #include "core/utils.h"
 #include "core/numfmt.h"
@@ -8,50 +9,28 @@
 #include <strings.h>
 #include <stdio.h>
 
-float cypher_vector_distance(const float *stored, size_t stored_dim,
-                             const float *query, size_t query_dim,
-                             GV_CypherVecDistType type) {
-    if (!stored || !query || stored_dim == 0 || query_dim == 0) return -1.0f;
-    size_t dim = stored_dim < query_dim ? stored_dim : query_dim;
+/** @brief Distance between two equal-dimension vectors through the shared SIMD kernels; -1 on bad input or dimension mismatch. */
+int cypher_vector_distance(const float *stored, size_t stored_dim,
+                           const float *query, size_t query_dim,
+                           GV_CypherVecDistType type, float *out) {
+    if (!out) return -1;
+    if (!stored || !query || stored_dim == 0 || stored_dim != query_dim) return -1;
+    GV_DistanceType dt;
     switch (type) {
-        case GV_VECDIST_L2: {
-            float sum = 0.0f;
-            for (size_t i = 0; i < dim; i++) {
-                float d = stored[i] - query[i];
-                sum += d * d;
-            }
-            return sqrtf(sum);
-        }
-        case GV_VECDIST_COSINE: {
-            float dot = 0.0f, na = 0.0f, nb = 0.0f;
-            for (size_t i = 0; i < dim; i++) {
-                dot += stored[i] * query[i];
-                na  += stored[i] * stored[i];
-                nb  += query[i] * query[i];
-            }
-            float denom = sqrtf(na) * sqrtf(nb);
-            if (denom < 1e-12f) return 1.0f;
-            float sim = dot / denom;
-            if (sim > 1.0f) sim = 1.0f;
-            if (sim < -1.0f) sim = -1.0f;
-            return 1.0f - sim;
-        }
-        case GV_VECDIST_DOT: {
-            float dot = 0.0f;
-            for (size_t i = 0; i < dim; i++) dot += stored[i] * query[i];
-            return -dot;
-        }
-        case GV_VECDIST_HAMMING: {
-            int dist = 0;
-            for (size_t i = 0; i < dim; i++) {
-                uint8_t ab = stored[i] > 0.0f ? 1 : 0;
-                uint8_t qb = query[i]  > 0.0f ? 1 : 0;
-                dist += (ab != qb) ? 1 : 0;
-            }
-            return (float)dist;
-        }
+        case GV_VECDIST_L2:      dt = GV_DISTANCE_EUCLIDEAN; break;
+        case GV_VECDIST_COSINE:  dt = GV_DISTANCE_COSINE; break;
+        case GV_VECDIST_DOT:     dt = GV_DISTANCE_DOT_PRODUCT; break;
+        case GV_VECDIST_HAMMING: dt = GV_DISTANCE_HAMMING; break;
+        default: return -1;
     }
-    return -1.0f;
+    float d = gv_distance_raw(stored, query, stored_dim, dt);
+    if (isnan(d)) return -1;
+    if (dt == GV_DISTANCE_COSINE) {
+        if (d < 0.0f) d = 0.0f;
+        else if (d > 2.0f) d = 2.0f;
+    }
+    *out = d;
+    return 0;
 }
 
 GV_CypherVecDistType cypher_parse_vecdist_type(const char *s) {
@@ -115,12 +94,13 @@ char *cypher_eval_vector_distance(const char *stored_str, const char *query_str,
         return gv_dup_cstr("");
     }
     GV_CypherVecDistType type = cypher_parse_vecdist_type(metric);
-    float dist = cypher_vector_distance(stored_vec, sd, query_vec, qd, type);
+    float dist = 0.0f;
+    int rc = cypher_vector_distance(stored_vec, sd, query_vec, qd, type, &dist);
     gv_free(stored_vec); gv_free(query_vec);
-    if (dist < 0.0f) return gv_dup_cstr("");
+    if (rc != 0) return gv_dup_cstr("");
     /* Use %g for compact representation (matches cypher.c fmt_num style) */
     char buf[48];
-    if (dist == (float)(long long)dist && dist < 1e15f && dist > -1e15f)
+    if (dist < 1e15f && dist > -1e15f && dist == (float)(long long)dist)
         snprintf(buf, sizeof(buf), "%lld", (long long)dist);
     else
         gv_snprintf_c(buf, sizeof(buf), "%g", dist);

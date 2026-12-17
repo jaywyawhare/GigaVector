@@ -131,6 +131,36 @@ static int test_get_candidates(void) {
     return 0;
 }
 
+static int test_antimeridian_and_nearest(void) {
+    GV_GeoIndex *idx = geo_create();
+    ASSERT(idx != NULL, "geo_create");
+    ASSERT(geo_insert(idx, 0, 0.0, 179.9) == 0, "east of antimeridian");
+    ASSERT(geo_insert(idx, 1, 0.0, -179.9) == 0, "west of antimeridian");
+    ASSERT(geo_insert(idx, 2, 0.0, 179.0) == 0, "farther east");
+    ASSERT(geo_insert(idx, 3, 0.0, 0.0) == 0, "far away");
+
+    GV_GeoResult r[8];
+    int n = geo_radius_search(idx, 0.0, -179.95, 50.0, r, 8);
+    ASSERT(n == 2, "radius search wraps the antimeridian");
+    ASSERT(r[0].distance_km <= r[1].distance_km, "results sorted nearest first");
+
+    n = geo_radius_search(idx, 0.0, 179.95, 200.0, r, 2);
+    ASSERT(n == 2, "capped at max_results");
+    ASSERT((r[0].point_index == 0 || r[0].point_index == 1) &&
+           (r[1].point_index == 0 || r[1].point_index == 1), "cap keeps the two nearest, not bucket order");
+
+    size_t ids[1];
+    n = geo_get_candidates(idx, 0.0, 179.1, 500.0, ids, 1);
+    ASSERT(n == 1 && ids[0] == 2, "candidates nearest first");
+
+    GV_GeoBBox wrap = { .min = { .lat = -1.0, .lng = 179.5 }, .max = { .lat = 1.0, .lng = -179.5 } };
+    n = geo_bbox_search(idx, &wrap, r, 8);
+    ASSERT(n == 2, "bbox with min_lng > max_lng wraps the antimeridian");
+
+    geo_destroy(idx);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -144,6 +174,7 @@ int main(void) {
         {"Testing geo bbox search...", test_bbox_search},
         {"Testing geo haversine distance...", test_haversine_distance},
         {"Testing geo get candidates...", test_get_candidates},
+        {"Testing geo antimeridian + nearest first...", test_antimeridian_and_nearest},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

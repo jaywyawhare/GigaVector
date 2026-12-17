@@ -143,6 +143,32 @@ static int test_recommend_k_larger(void) {
     return 0;
 }
 
+static int test_recommend_excludes_and_rejects_deleted(void) {
+    GV_Database *db = create_test_db();
+    ASSERT(db != NULL, "create_test_db should succeed");
+    GV_RecommendConfig config;
+    recommend_config_init(&config);
+
+    size_t pos[] = {0};
+    GV_RecommendResult results[5];
+    int n = recommend_by_id(db, pos, 1, NULL, 0, 2, &config, results);
+    ASSERT(n == 2, "two results");
+    ASSERT(results[0].index == 1, "nearest non-seed first");
+    for (int i = 0; i < n; i++) ASSERT(results[i].index != 0, "seed excluded");
+
+    ASSERT(db_delete_vector_by_index(db, 1) == 0, "delete row 1");
+    size_t dead[] = {1};
+    ASSERT(recommend_by_id(db, dead, 1, NULL, 0, 2, &config, results) == -1, "deleted seed rejected");
+    size_t oob[] = {99};
+    ASSERT(recommend_by_id(db, oob, 1, NULL, 0, 2, &config, results) == -1, "out-of-range seed rejected");
+
+    n = recommend_by_id(db, pos, 1, NULL, 0, 5, &config, results);
+    for (int i = 0; i < n; i++) ASSERT(results[i].index != 1, "deleted row not recommended");
+
+    db_close(db);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -155,6 +181,7 @@ int main(void) {
         {"Testing recommend by vector (neg)...", test_recommend_by_vector_neg},
         {"Testing recommend discover...", test_discover},
         {"Testing recommend k larger than DB...", test_recommend_k_larger},
+        {"Testing recommend exclusion + deleted seeds...", test_recommend_excludes_and_rejects_deleted},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

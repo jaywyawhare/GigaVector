@@ -24,7 +24,7 @@ typedef enum {
  * @param stored_str  Comma-separated stored vector string
  * @param query_str   Comma-separated query vector string
  * @param metric      Metric name ("l2", "cosine", "dot", "hamming") or NULL for L2
- * @return Heap-allocated string of the distance, or empty string on error
+ * @return Heap-allocated string of the distance, or empty string on error or dimension mismatch
  */
 char *cypher_eval_vector_distance(const char *stored_str, const char *query_str,
                                   const char *metric);
@@ -38,11 +38,12 @@ char *cypher_eval_vector_distance(const char *stored_str, const char *query_str,
  * @param query     Query vector
  * @param query_dim Dimension of query vector
  * @param type      Distance metric
- * @return Distance value, or -1.0f on error
+ * @param out       Receives the distance (dot is negated, so it may be negative)
+ * @return 0 on success, -1 on NULL input or dimension mismatch
  */
-float cypher_vector_distance(const float *stored, size_t stored_dim,
-                             const float *query, size_t query_dim,
-                             GV_CypherVecDistType type);
+int cypher_vector_distance(const float *stored, size_t stored_dim,
+                           const float *query, size_t query_dim,
+                           GV_CypherVecDistType type, float *out);
 
 /*
  * Parse a distance type string: "l2", "euclidean", "cosine", "dot", "hamming"

@@ -7,7 +7,10 @@
  * graph_rpc_neighbors(). graph_dist_khop_net() drives a k-hop traversal over a
  * mix of local and remote partitions, routing each node's expansion to its owner.
  *
- * Wire format is a fixed binary frame; a homogeneous cluster is assumed.
+ * Wire format is a fixed binary frame; a homogeneous cluster is assumed. A server
+ * started with graph_rpc_serve_config() requires a shared token unless it is
+ * explicitly configured as unauthenticated; graph_rpc_serve() is an
+ * unauthenticated loopback-only shortcut.
  */
 
 #ifndef GIGAVECTOR_GV_GRAPH_RPC_H
@@ -25,7 +28,32 @@ extern "C" {
 
 typedef struct GV_GraphRpcServer GV_GraphRpcServer;
 
-/** @brief Start a neighbour-serving listener for a local partition (port 0 = ephemeral). */
+/** @brief Listener configuration for graph_rpc_serve_config(). */
+typedef struct {
+    const char *bind_addr;          /**< IPv4 address; NULL or "" binds 127.0.0.1. */
+    uint16_t    port;               /**< 0 = ephemeral. */
+    const char *auth_token;         /**< Shared secret clients must send. */
+    int         allow_unauthenticated; /**< Must be set to serve without a token. */
+    uint32_t    io_timeout_ms;      /**< Per-connection read/write stall limit (0 = 10000). */
+    uint32_t    max_connections;    /**< Concurrent client handlers (0 = 16). */
+} GV_GraphRpcConfig;
+
+/** @brief Fill @p cfg with defaults (loopback, ephemeral port, token required). */
+void graph_rpc_config_init(GV_GraphRpcConfig *cfg);
+
+/**
+ * @brief Start a neighbour-serving listener for a local partition.
+ * @return Server handle, or NULL on error or when no token is set and
+ *         allow_unauthenticated is 0.
+ */
+GV_GraphRpcServer *graph_rpc_serve_config(GV_GraphDB *partition,
+                                          const GV_GraphRpcConfig *cfg);
+
+/**
+ * @brief Start an unauthenticated listener on a loopback address (port 0 = ephemeral).
+ * @return Server handle, or NULL if @p bind_addr is not loopback (use
+ *         graph_rpc_serve_config() with a token for other interfaces).
+ */
 GV_GraphRpcServer *graph_rpc_serve(GV_GraphDB *partition,
                                    const char *bind_addr, uint16_t port);
 
@@ -43,11 +71,25 @@ int graph_rpc_neighbors(const char *host, uint16_t port, uint64_t node_id,
                         const char *predicate, uint64_t *out, size_t max);
 
 /**
+ * @brief Fetch the neighbours of @p n nodes from a remote partition in one request.
+ *
+ * On success @p *ids_out is gv_alloc'd (caller frees) and node i's neighbours are
+ * (*ids_out)[start[i] .. start[i] + count[i]), with count[i] <= @p max_per_node.
+ * @param auth_token Token the server requires, or NULL for an unauthenticated server.
+ * @return 0 on success, -1 on transport, protocol or authentication failure.
+ */
+int graph_rpc_neighbors_batch(const char *host, uint16_t port, const char *auth_token,
+                              const uint64_t *nodes, size_t n, const char *predicate,
+                              size_t max_per_node, uint64_t **ids_out,
+                              size_t *start, size_t *count);
+
+/**
  * @brief A partition that is either local (in-process) or remote (host:port).
  */
 typedef struct {
     GV_GraphDB *local;        /**< Non-NULL for a local partition. */
     const char *remote_addr;  /**< "host:port" for a remote partition. */
+    const char *auth_token;   /**< Token for an authenticated remote, or NULL. */
 } GV_GraphPartition;
 
 /**

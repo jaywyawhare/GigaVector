@@ -19,6 +19,7 @@
  *   - Read-only w.r.t. the graph; no leaks on any path.
  */
 #include "features/graph_algos.h"
+#include "features/graph_csr.h"
 #include "core/memory.h"
 #include "core/compat.h"
 
@@ -50,120 +51,27 @@ static void uadj_free(GV_UAdj *a) {
     a->off = NULL; a->adj = NULL; a->wt = NULL; a->N = 0; a->M = 0;
 }
 
-/* Weight of an edge ref (missing edge -> 1.0). */
-static double edge_weight(const GV_GAContext *ctx, uint64_t edge_id) {
-    const GV_GraphEdge *e = gv_ga_edge(ctx, edge_id);
-    return e ? (double)e->weight : 1.0;
-}
-
-/**
- * Build the deduplicated, weighted undirected CSR adjacency.
- * Returns 0 on success (a is filled, caller frees with uadj_free), -1 on error
- * (a is left zeroed / freed).
- *
- * Duplicate parallel edges between the same pair are collapsed and their
- * weights summed, so the CSR neighbor list of each node is unique.
- */
+/** @brief Widen the shared simple undirected CSR (graph_csr.c) into a GV_UAdj. @return 0 or -1. */
 static int uadj_build(const GV_GraphDB *g, GV_GAContext *ctx, GV_UAdj *a) {
-    (void)g;
     memset(a, 0, sizeof(*a));
     size_t N = gv_ga_count(ctx);
     a->N = N;
     if (N == 0) return 0;
 
-    a->off = (size_t *)gv_calloc(N + 1, sizeof(size_t));
-    if (!a->off) { uadj_free(a); return -1; }
-
-    /* Per-node scratch: dense neighbor index + accumulated weight, deduped via
-     * a "seen at pass" stamp array (avoids clearing an N-sized map per node). */
-    size_t *tmp_idx = (size_t *)gv_alloc(N * sizeof(size_t));
-    double *tmp_w   = (double *)gv_alloc(N * sizeof(double));
-    size_t *slot    = (size_t *)gv_alloc(N * sizeof(size_t)); /* neighbor -> tmp position */
-    size_t *stamp   = (size_t *)gv_calloc(N, sizeof(size_t)); /* last pass touching a neighbor */
-    if (!tmp_idx || !tmp_w || !slot || !stamp) {
-        gv_free(tmp_idx); gv_free(tmp_w); gv_free(slot); gv_free(stamp);
-        uadj_free(a);
-        return -1;
-    }
-
-    /* Pass 1: count deduplicated undirected neighbors per node -> off[u+1]. */
-    for (size_t u = 0; u < N; u++) {
-        uint64_t uid = gv_ga_id(ctx, u);
-        const GV_GraphNode *node = gv_ga_node(ctx, uid);
-        size_t cnt = 0;
-        size_t pass = u + 1; /* nonzero, unique per node */
-        if (node) {
-            for (size_t e = 0; e < node->out_count; e++) {
-                size_t v = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
-                if (v == (size_t)-1 || v == u) continue;
-                if (stamp[v] != pass) { stamp[v] = pass; cnt++; }
-            }
-            for (size_t e = 0; e < node->in_count; e++) {
-                size_t v = gv_ga_index(ctx, node->in_edges[e].neighbor_id);
-                if (v == (size_t)-1 || v == u) continue;
-                if (stamp[v] != pass) { stamp[v] = pass; cnt++; }
-            }
-        }
-        a->off[u + 1] = cnt;
-    }
-    for (size_t u = 0; u < N; u++) a->off[u + 1] += a->off[u];
-    a->M = a->off[N];
-
+    GV_CSR *m = gv_csr_build_ex(g, ctx, GV_CSR_UNDIRECTED,
+                                GV_CSR_WEIGHTED | GV_CSR_NO_SELF_LOOPS);
+    if (!m) return -1;
+    a->M = m->nnz;
+    a->off = (size_t *)gv_alloc((N + 1) * sizeof(size_t));
     a->adj = (size_t *)gv_alloc((a->M ? a->M : 1) * sizeof(size_t));
     a->wt  = (double *)gv_alloc((a->M ? a->M : 1) * sizeof(double));
-    if (!a->adj || !a->wt) {
-        gv_free(tmp_idx); gv_free(tmp_w); gv_free(slot); gv_free(stamp);
-        uadj_free(a);
-        return -1;
+    if (!a->off || !a->adj || !a->wt) { gv_csr_free(m); uadj_free(a); return -1; }
+    memcpy(a->off, m->row_ptr, (N + 1) * sizeof(size_t));
+    for (size_t k = 0; k < a->M; k++) {
+        a->adj[k] = m->col_idx[k];
+        a->wt[k] = m->val ? (double)m->val[k] : 1.0;
     }
-
-    /* Reset stamps for pass 2 (reuse as "seen this node"). */
-    memset(stamp, 0, N * sizeof(size_t));
-
-    /* Pass 2: fill neighbor indices + summed weights. */
-    for (size_t u = 0; u < N; u++) {
-        uint64_t uid = gv_ga_id(ctx, u);
-        const GV_GraphNode *node = gv_ga_node(ctx, uid);
-        size_t local = 0;
-        size_t pass = u + 1;
-        if (node) {
-            for (size_t e = 0; e < node->out_count; e++) {
-                size_t v = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
-                if (v == (size_t)-1 || v == u) continue;
-                double w = edge_weight(ctx, node->out_edges[e].edge_id);
-                if (stamp[v] == pass) {
-                    tmp_w[slot[v]] += w;
-                } else {
-                    stamp[v] = pass;
-                    slot[v] = local;
-                    tmp_idx[local] = v;
-                    tmp_w[local] = w;
-                    local++;
-                }
-            }
-            for (size_t e = 0; e < node->in_count; e++) {
-                size_t v = gv_ga_index(ctx, node->in_edges[e].neighbor_id);
-                if (v == (size_t)-1 || v == u) continue;
-                double w = edge_weight(ctx, node->in_edges[e].edge_id);
-                if (stamp[v] == pass) {
-                    tmp_w[slot[v]] += w;
-                } else {
-                    stamp[v] = pass;
-                    slot[v] = local;
-                    tmp_idx[local] = v;
-                    tmp_w[local] = w;
-                    local++;
-                }
-            }
-        }
-        size_t base = a->off[u];
-        for (size_t k = 0; k < local; k++) {
-            a->adj[base + k] = tmp_idx[k];
-            a->wt[base + k]  = tmp_w[k];
-        }
-    }
-
-    gv_free(tmp_idx); gv_free(tmp_w); gv_free(slot); gv_free(stamp);
+    gv_csr_free(m);
     return 0;
 }
 

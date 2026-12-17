@@ -2,7 +2,10 @@
  * @file gv_wal_codec.h
  * @brief Internal write-ahead-log record codec shared by the graph layers.
  *
- * Record framing: [u8 op][u32 payload_len][payload], all little-endian.
+ * Record framing (little-endian): legacy frames are [u8 op][u32 payload_len][payload];
+ * current frames set bit 0x80 on the op byte and carry a CRC-32 of header and payload:
+ * [u8 op|0x80][u32 payload_len][u32 crc][payload]. Op GV_WAL_OP_TXN wraps a group of
+ * legacy-framed records that replay atomically.
  * Strings are u32 length + raw bytes. The encoder grows its buffer on demand,
  * so records carrying large payloads (e.g. entity embeddings) are fine.
  *
@@ -21,6 +24,11 @@
 #include <io.h>
 #endif
 #include "core/memory.h"
+#include "core/utils.h"
+
+#define GV_WAL_FRAME_CRC 0x80u
+#define GV_WAL_OP_TXN    0x7Fu
+#define GV_WAL_CRC_HDR   9u
 
 typedef struct GV_WalBuf {
     uint8_t *buf;
@@ -205,15 +213,90 @@ static inline int gv_wal_write_durable(FILE *f, const void *a, size_t alen,
     return 0;
 }
 
-/** @brief Frame b->buf ([op][payload]) as [op][u32 len][payload], append and fsync. Returns 0 on success. */
+/** @brief Write the 9-byte header [op|0x80][u32 len][u32 crc] of a checksummed frame over @p payload. */
+static inline void gv_wal_crc_header(uint8_t *hdr, uint8_t op, const uint8_t *payload,
+                                     uint32_t plen)
+{
+    hdr[0] = (uint8_t)(op | GV_WAL_FRAME_CRC);
+    for (int i = 0; i < 4; i++) hdr[1 + i] = (uint8_t)(plen >> (8 * i));
+    uint32_t crc = gv_crc32_update(gv_crc32_init(), hdr, 5);
+    if (plen) crc = gv_crc32_update(crc, payload, plen);
+    crc = gv_crc32_finish(crc);
+    for (int i = 0; i < 4; i++) hdr[5 + i] = (uint8_t)(crc >> (8 * i));
+}
+
+/** @brief Nonzero when the stored CRC of a checksummed frame matches its header and payload. */
+static inline int gv_wal_crc_ok(const uint8_t *hdr, const uint8_t *payload, uint32_t plen)
+{
+    uint8_t chk[GV_WAL_CRC_HDR];
+    gv_wal_crc_header(chk, (uint8_t)(hdr[0] & ~GV_WAL_FRAME_CRC), payload, plen);
+    return memcmp(chk + 5, hdr + 5, 4) == 0;
+}
+
+/** @brief Size of record @p b as a plain inner frame, or 0 when it cannot be framed. */
+static inline size_t gv_wal_plain_size(const GV_WalBuf *b)
+{
+    if (b->overflow || b->len == 0 || b->len - 1 > UINT32_MAX - 64) return 0;
+    return 5 + (b->len - 1);
+}
+
+/** @brief Write @p b as a plain [op][u32 len][payload] frame into @p dst; returns bytes written. */
+static inline size_t gv_wal_put_plain(uint8_t *dst, const GV_WalBuf *b)
+{
+    uint32_t plen = (uint32_t)(b->len - 1);
+    dst[0] = b->buf[0];
+    for (int i = 0; i < 4; i++) dst[1 + i] = (uint8_t)(plen >> (8 * i));
+    if (plen) memcpy(dst + 5, b->buf + 1, plen);
+    return 5 + (size_t)plen;
+}
+
+/**
+ * @brief Append @p len bytes of concatenated plain frames as one checksummed TXN frame and fsync.
+ *
+ * Replay applies the inner records only when the whole frame is present and its CRC matches,
+ * so a crash mid-append never exposes part of the group.
+ */
+static inline int gv_wal_append_txn(FILE *f, const uint8_t *inner, size_t len)
+{
+    if (!f || len > UINT32_MAX - 64) return -1;
+    uint8_t hdr[GV_WAL_CRC_HDR];
+    gv_wal_crc_header(hdr, GV_WAL_OP_TXN, inner, (uint32_t)len);
+    return gv_wal_write_durable(f, hdr, sizeof(hdr), inner, len);
+}
+
+/** @brief Append @p n records with one fsync: a single CRC frame, or one TXN frame when n > 1. */
+static inline int gv_wal_append_batch(FILE *f, const GV_WalBuf *recs, size_t n)
+{
+    if (!f || n == 0) return -1;
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t s = gv_wal_plain_size(&recs[i]);
+        if (s == 0 || total > UINT32_MAX - 64 - s) return -1;
+        total += s;
+    }
+    uint8_t *buf = (uint8_t *)gv_alloc(GV_WAL_CRC_HDR + total);
+    if (!buf) return -1;
+    size_t out;
+    if (n == 1) {
+        uint32_t plen = (uint32_t)(recs[0].len - 1);
+        if (plen) memcpy(buf + GV_WAL_CRC_HDR, recs[0].buf + 1, plen);
+        gv_wal_crc_header(buf, recs[0].buf[0], buf + GV_WAL_CRC_HDR, plen);
+        out = GV_WAL_CRC_HDR + plen;
+    } else {
+        size_t off = GV_WAL_CRC_HDR;
+        for (size_t i = 0; i < n; i++) off += gv_wal_put_plain(buf + off, &recs[i]);
+        gv_wal_crc_header(buf, GV_WAL_OP_TXN, buf + GV_WAL_CRC_HDR, (uint32_t)total);
+        out = off;
+    }
+    int rc = gv_wal_write_durable(f, buf, out, NULL, 0);
+    gv_free(buf);
+    return rc;
+}
+
+/** @brief Append one record @p b (as [op][payload]) as a checksummed frame and fsync. Returns 0 on success. */
 static inline int gv_wal_append_frame(FILE *f, const GV_WalBuf *b)
 {
-    if (!f || b->overflow || b->len == 0 || b->len - 1 > UINT32_MAX) return -1;
-    uint8_t hdr[5];
-    hdr[0] = b->buf[0];
-    uint32_t plen = (uint32_t)(b->len - 1);
-    for (int i = 0; i < 4; i++) hdr[1 + i] = (uint8_t)(plen >> (8 * i));
-    return gv_wal_write_durable(f, hdr, sizeof(hdr), b->buf + 1, b->len - 1);
+    return gv_wal_append_batch(f, b, 1);
 }
 
 #endif /* GIGAVECTOR_FEATURES_GV_WAL_CODEC_H */

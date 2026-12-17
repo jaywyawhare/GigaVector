@@ -393,6 +393,226 @@ static int test_save_load(void) {
     return 0;
 }
 
+
+static int test_multi_label_index(void) {
+    GV_GraphDB *g = graph_create(NULL);
+    ASSERT(g != NULL, "create");
+    uint64_t n = graph_add_node(g, "A");
+    ASSERT(n != 0, "add node");
+    ASSERT(graph_node_add_label(g, n, "B") == 0, "add label B");
+    ASSERT(graph_node_add_label(g, n, "B") != 0, "duplicate label rejected");
+    const GV_GraphNode *node = graph_get_node(g, n);
+    ASSERT(node && graph_node_has_label(node, "A") && graph_node_has_label(node, "B"),
+           "node keeps both labels");
+    ASSERT(strcmp(node->label, "A") == 0, "primary label unchanged by add");
+    uint64_t ids[4];
+    ASSERT(graph_find_nodes_by_label(g, "A", ids, 4) == 1, "indexed under A");
+    ASSERT(graph_find_nodes_by_label(g, "B", ids, 4) == 1, "indexed under B");
+
+    ASSERT(graph_node_remove_label(g, n, "A") == 0, "remove primary label");
+    ASSERT(graph_find_nodes_by_label(g, "A", ids, 4) == 0, "unindexed from A");
+    node = graph_get_node(g, n);
+    ASSERT(strcmp(node->label, "B") == 0 && !graph_node_has_label(node, "A"),
+           "next label became primary");
+    ASSERT(graph_node_remove_label(g, n, "B") != 0, "last label cannot be removed");
+
+    ASSERT(graph_node_add_label(g, n, "C") == 0, "add label C");
+    ASSERT(graph_remove_node(g, n) == 0, "remove node");
+    ASSERT(graph_find_nodes_by_label(g, "B", ids, 4) == 0, "removal unindexes B");
+    ASSERT(graph_find_nodes_by_label(g, "C", ids, 4) == 0, "removal unindexes C");
+    graph_destroy(g);
+    return 0;
+}
+
+static int test_multi_label_persisted(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graph_labels", ".gvgr") == 0,
+           "temp path");
+    char wal_path[540];
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+
+    GV_GraphDB *g = graph_create(NULL);
+    uint64_t a = graph_add_node(g, "Person");
+    uint64_t b = graph_add_node(g, "Person");
+    uint64_t e = graph_add_edge(g, a, b, "KNOWS", 1.0f);
+    ASSERT(graph_node_add_label(g, a, "Admin") == 0, "add label before save");
+    ASSERT(graph_edge_add_label(g, e, "TRUSTS") == 0, "edge label before save");
+    ASSERT(graph_save(g, path) == 0, "save");
+    ASSERT(graph_wal_attach(g, path) == 0, "attach wal");
+    ASSERT(graph_node_add_label(g, b, "Admin") == 0, "add label after save (WAL)");
+    ASSERT(graph_node_remove_label(g, a, "Person") == 0, "remove label after save (WAL)");
+    graph_destroy(g);
+
+    GV_GraphDB *r = graph_load(path);
+    ASSERT(r != NULL, "load");
+    uint64_t ids[4];
+    ASSERT(graph_find_nodes_by_label(r, "Admin", ids, 4) == 2, "Admin on both after replay");
+    ASSERT(graph_find_nodes_by_label(r, "Person", ids, 4) == 1 && ids[0] == b,
+           "Person only on b after replay");
+    const GV_GraphNode *na = graph_get_node(r, a);
+    ASSERT(na && strcmp(na->label, "Admin") == 0, "primary label of a follows removal");
+    const GV_GraphEdge *ge = graph_get_edge(r, e);
+    ASSERT(ge && ge->label_count == 2 && strcmp(ge->label, "KNOWS") == 0,
+           "edge labels persisted");
+    graph_destroy(r);
+    unlink(path);
+    unlink(wal_path);
+    return 0;
+}
+
+static int test_snapshot_v2_loads(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graph_v2", ".gvgr") == 0,
+           "temp path");
+    FILE *f = fopen(path, "wb");
+    ASSERT(f != NULL, "open");
+    const unsigned char v2[] = {
+        'G','V','G','R', 2,0,0,0,
+        1,0,0,0,0,0,0,0,  0,0,0,0,0,0,0,0,  2,0,0,0,0,0,0,0,  1,0,0,0,0,0,0,0,
+        1,0,0,0,0,0,0,0,  1,0,0,0,'X',  0,0,0,0,
+        0,0,0,0
+    };
+    fwrite(v2, 1, sizeof(v2), f);
+    fclose(f);
+    GV_GraphDB *g = graph_load(path);
+    ASSERT(g != NULL, "v2 snapshot loads");
+    uint64_t ids[2];
+    ASSERT(graph_find_nodes_by_label(g, "X", ids, 2) == 1 && ids[0] == 1, "v2 node indexed");
+    const GV_GraphNode *n = graph_get_node(g, 1);
+    ASSERT(n && n->label_count == 1 && graph_node_has_label(n, "X"), "v2 label seeded");
+    graph_destroy(g);
+    unlink(path);
+    return 0;
+}
+
+static int test_traversal_bounds(void) {
+    GV_GraphDB *g = graph_create(NULL);
+    const size_t N = 100000;
+    uint64_t prev = graph_add_node(g, "C"), first = prev, last = prev;
+    for (size_t i = 1; i < N; i++) {
+        uint64_t n = graph_add_node(g, "C");
+        graph_add_edge(g, prev, n, "NEXT", 1.0f);
+        prev = last = n;
+    }
+    uint64_t *out = (uint64_t *)malloc(N * sizeof(uint64_t));
+    ASSERT(out != NULL, "alloc");
+    int d = graph_dfs(g, first, (size_t)-1, out, N);
+    int b = graph_bfs(g, first, (size_t)-1, out, N);
+    ASSERT(d == (int)N, "iterative DFS walks a 100k chain without recursion");
+    ASSERT(b == (int)N && out[N - 1] == last, "BFS reaches the chain end");
+    ASSERT(graph_bfs(g, first, 2, out, N) == 3, "BFS honours max_depth");
+    ASSERT(graph_dfs(g, first, 2, out, 2) == 2, "DFS clamps to max_count");
+    free(out);
+    graph_destroy(g);
+
+    g = graph_create(NULL);
+    prev = first = last = graph_add_node(g, "C");
+    for (size_t i = 1; i < 1000; i++) {
+        uint64_t n = graph_add_node(g, "C");
+        graph_add_edge(g, prev, n, "NEXT", 1.0f);
+        prev = last = n;
+    }
+    GV_GraphPath paths[2];
+    int np = graph_all_paths(g, first, last, (size_t)-1, paths, 2);
+    ASSERT(np == 1 && paths[0].length == 999, "all_paths with SIZE_MAX depth");
+    graph_free_path(&paths[0]);
+    graph_destroy(g);
+    return 0;
+}
+
+static int test_find_by_prop_clamp_and_index(void) {
+    GV_GraphDB *g = graph_create(NULL);
+    for (int i = 0; i < 10; i++) {
+        uint64_t n = graph_add_node(g, "N");
+        graph_set_node_prop_int64(g, n, "age", i);
+    }
+    uint64_t ids[3];
+    GV_PropValue lo = gv_prop_int64(0), hi = gv_prop_int64(100);
+    ASSERT(graph_find_nodes_by_prop(g, "age", lo, hi, ids, 3) == 3, "scan result clamped");
+    ASSERT(graph_index_node_prop(g, "age") == 0, "build index");
+    ASSERT(graph_find_nodes_by_prop(g, "age", lo, hi, ids, 3) == 3, "index result clamped");
+    uint64_t all[16];
+    GV_PropValue lo5 = gv_prop_int64(5);
+    ASSERT(graph_find_nodes_by_prop(g, "age", lo5, hi, all, 16) == 5, "index range");
+    ASSERT(graph_set_node_prop_int64(g, all[0], "age", 1) == 0, "update indexed prop");
+    ASSERT(graph_find_nodes_by_prop(g, "age", lo5, hi, all, 16) == 4, "index follows update");
+    ASSERT(graph_remove_node(g, all[0]) == 0, "remove indexed node");
+    ASSERT(graph_find_nodes_by_prop(g, "age", lo5, hi, all, 16) == 3, "index follows removal");
+    graph_destroy(g);
+    return 0;
+}
+
+static int test_clustering_reciprocal(void) {
+    GV_GraphDB *g = graph_create(NULL);
+    uint64_t a = graph_add_node(g, "A"), b = graph_add_node(g, "B"), c = graph_add_node(g, "C");
+    graph_add_edge(g, a, b, "R", 1.0f);
+    graph_add_edge(g, a, c, "R", 1.0f);
+    graph_add_edge(g, b, c, "R", 1.0f);
+    graph_add_edge(g, c, b, "R", 1.0f);
+    graph_add_edge(g, b, c, "R2", 1.0f);
+    float cc = graph_clustering_coefficient(g, a);
+    ASSERT(cc > 0.99f && cc <= 1.0f, "reciprocal/parallel edges count once");
+    graph_destroy(g);
+    return 0;
+}
+
+static int test_pagerank_cache(void) {
+    GV_GraphDB *g = graph_create(NULL);
+    uint64_t a = graph_add_node(g, "A"), b = graph_add_node(g, "B");
+    graph_add_edge(g, a, b, "R", 1.0f);
+    float pb1 = graph_pagerank(g, b, 30, 0.85f);
+    float pb2 = graph_pagerank(g, b, 30, 0.85f);
+    ASSERT(pb1 > 0.0f && pb1 == pb2, "cached score is stable");
+    uint64_t c = graph_add_node(g, "C");
+    graph_add_edge(g, c, a, "R", 1.0f);
+    ASSERT(graph_pagerank(g, c, 30, 0.85f) > 0.0f, "new node scored after mutation");
+    ASSERT(graph_pagerank(g, b, 30, 0.85f) != pb1, "cache invalidated by mutation");
+    graph_destroy(g);
+    return 0;
+}
+
+static int test_schema_enforced(void) {
+    GV_GraphDB *g = graph_create(NULL);
+    GV_GraphSchema *s = graph_schema_create();
+    ASSERT(g && s, "create");
+    uint64_t a = graph_add_node(g, "Person");
+    uint64_t b = graph_add_node(g, "Person");
+    ASSERT(graph_set_node_prop(g, a, "email", "a@x") == 0, "pre-schema prop");
+    graph_schema_add_unique(s, "Person", "email", 1);
+    graph_schema_add_required(s, "Person", "email", 1);
+    graph_schema_add_type(s, "Person", "age", 1, GV_PROP_INT64);
+    graph_schema_add_range_int(s, "Person", "age", 1, 0, 150);
+    ASSERT(graph_set_schema(g, s) == 0, "attach schema");
+
+    ASSERT(graph_set_node_prop(g, b, "email", "a@x") != 0, "unique violation rejected");
+    ASSERT(graph_set_node_prop(g, b, "email", "b@x") == 0, "distinct value accepted");
+    ASSERT(graph_set_node_prop(g, b, "age", "old") != 0, "type violation rejected");
+    ASSERT(graph_set_node_prop_int64(g, b, "age", 200) != 0, "range violation rejected");
+    ASSERT(graph_set_node_prop_int64(g, b, "age", 40) == 0, "valid int accepted");
+    ASSERT(graph_set_node_prop(g, a, "email", "c@x") == 0, "own unique value may change");
+    ASSERT(graph_set_node_prop(g, b, "email", "a@x") == 0, "released unique value reusable");
+    ASSERT(graph_validate_node(g, a, NULL, 0) == 0, "a conforms");
+
+    uint64_t c = graph_add_node(g, "Robot");
+    ASSERT(graph_node_add_label(g, c, "Person") != 0, "label add checks REQUIRED");
+    ASSERT(graph_set_node_prop(g, c, "email", "c@x") == 0, "robot prop (no constraint)");
+    ASSERT(graph_node_add_label(g, c, "Person") != 0, "label add checks UNIQUE");
+    ASSERT(graph_set_node_prop(g, c, "email", "d@x") == 0, "robot prop changed");
+    ASSERT(graph_node_add_label(g, c, "Person") == 0, "conforming label add");
+
+    GV_GraphWriteTxn *t = graph_write_txn_begin(g);
+    uint64_t d = graph_write_txn_add_node(t, "Person");
+    ASSERT(graph_write_txn_set_node_prop(t, d, "email", "d@x") != 0, "txn unique check");
+    ASSERT(graph_write_txn_set_node_prop(t, d, "email", "e@x") == 0, "txn valid prop");
+    ASSERT(graph_write_txn_commit(t) == 0, "txn commit");
+
+    ASSERT(graph_set_schema(g, NULL) == 0, "detach");
+    ASSERT(graph_set_node_prop(g, b, "age", "old") == 0, "no checks once detached");
+    graph_destroy(g);
+    graph_schema_destroy(s);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestEntry;
 
@@ -414,6 +634,14 @@ int main(void) {
         {"connected components",    test_connected_components},
         {"clustering coefficient",  test_clustering_coefficient},
         {"save/load",               test_save_load},
+        {"multi-label index",       test_multi_label_index},
+        {"multi-label persisted",   test_multi_label_persisted},
+        {"v2 snapshot loads",       test_snapshot_v2_loads},
+        {"traversal bounds",        test_traversal_bounds},
+        {"find by prop clamp/index", test_find_by_prop_clamp_and_index},
+        {"clustering reciprocal",   test_clustering_reciprocal},
+        {"pagerank cache",          test_pagerank_cache},
+        {"schema enforced",         test_schema_enforced},
     };
 
     int total = (int)(sizeof(tests) / sizeof(tests[0]));

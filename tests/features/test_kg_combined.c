@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "features/knowledge_graph.h"
+#include "core/memory.h"
 #include "storage/database.h"
 #include "../test_tmp.h"
 
@@ -9,6 +10,50 @@ static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
                           else { printf("ok: %s\n", (m)); } } while (0)
 
+
+static void test_vdb_hybrid_and_links(void) {
+    GV_KGConfig cfg; kg_config_init(&cfg); cfg.embedding_dimension = 4;
+    cfg.link_prediction_threshold = 0.5f;
+    GV_KnowledgeGraph *kg = kg_create(&cfg);
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_HNSW);
+    uint64_t ids[8];
+    for (int i = 0; i < 8; i++) {
+        float e[4] = {1.0f, 0.02f * (float)i, 0, 0};
+        char nm[16]; snprintf(nm, sizeof(nm), "H%d", i);
+        ids[i] = kg_add_entity(kg, nm, i == 7 ? "Rare" : "Common", e, 4);
+    }
+    kg_add_relation(kg, ids[0], "knows", ids[1], 1.0f);
+    ASSERT(kg_remove_entity(kg, ids[2]) == 0, "remove before attach");
+    kg_attach_vector_db(kg, db);
+
+    float q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    GV_KGSearchResult res[8];
+    int n = kg_hybrid_search(kg, q, 4, "Rare", NULL, 2, res);
+    ASSERT(n == 1 && res[0].entity_id == ids[7], "vdb hybrid: type post-filter reaches the farthest entity");
+    kg_free_search_results(res, n > 0 ? (size_t)n : 0);
+
+    n = kg_hybrid_search(kg, q, 4, NULL, "knows", 4, res);
+    ASSERT(n == 2, "vdb hybrid: predicate filter keeps both endpoints");
+    kg_free_search_results(res, n > 0 ? (size_t)n : 0);
+
+    n = kg_search_similar(kg, q, 4, 8, res);
+    int has_removed = 0;
+    for (int i = 0; i < n; i++) if (res[i].entity_id == ids[2]) has_removed = 1;
+    ASSERT(n == 7 && !has_removed, "entity removed before attach is not mirrored");
+    kg_free_search_results(res, n > 0 ? (size_t)n : 0);
+
+    GV_KGLinkPrediction lp[3];
+    n = kg_predict_links(kg, ids[0], 3, lp);
+    int linked = 0;
+    for (int i = 0; i < n; i++) {
+        if (lp[i].entity_b == ids[1] || lp[i].entity_b == ids[0]) linked = 1;
+        gv_free(lp[i].predicted_predicate);
+    }
+    ASSERT(n == 3 && !linked, "vdb link prediction skips self and connected entities");
+
+    kg_destroy(kg);
+    db_close(db);
+}
 
 static void test_vdb_similarity_lifecycle(void) {
     GV_KGConfig cfg; kg_config_init(&cfg); cfg.embedding_dimension = 4;
@@ -180,6 +225,7 @@ int main(void) {
 
     test_vdb_similarity_lifecycle();
     test_vdb_attach_resync();
+    test_vdb_hybrid_and_links();
     test_private_store_remove();
     test_merge_and_chunk_remove_replay();
 

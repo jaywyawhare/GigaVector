@@ -473,14 +473,38 @@ static int write_prop_value(FILE *out, GV_PropValue v)
     return 0;
 }
 
+/** @brief Bytes left in @p f after the current position, or -1 when unknown. */
+static long remaining_bytes(FILE *f)
+{
+    long cur = ftell(f);
+    if (cur < 0 || fseek(f, 0, SEEK_END) != 0) return -1;
+    long end = ftell(f);
+    if (end < 0 || fseek(f, cur, SEEK_SET) != 0) return -1;
+    return end - cur;
+}
+
+/** @brief Read @p len payload bytes, bounded by what is left in the file; NULL on failure. */
+static uint8_t *read_payload(FILE *in, uint32_t len, int nul)
+{
+    long left = remaining_bytes(in);
+    if (left < 0 || (uint64_t)len > (uint64_t)left) return NULL;
+    uint8_t *buf = (uint8_t *)gv_alloc((size_t)len + (nul ? 1 : 0));
+    if (!buf) return NULL;
+    if (len > 0 && fread(buf, 1, len, in) != len) {
+        gv_free(buf);
+        return NULL;
+    }
+    if (nul) buf[len] = '\0';
+    return buf;
+}
+
 static int read_prop_value(FILE *in, GV_PropValue *v)
 {
     int t;
+    memset(v, 0, sizeof(*v));
     if (fread(&t, sizeof(t), 1, in) != 1) return -1;
-    v->type = (GV_PropType)t;
-    switch (v->type) {
+    switch (t) {
     case GV_PROP_NULL:
-        v->as.i = 0;
         break;
     case GV_PROP_INT64:
         if (fread(&v->as.i, sizeof(v->as.i), 1, in) != 1) return -1;
@@ -494,43 +518,24 @@ static int read_prop_value(FILE *in, GV_PropValue *v)
     case GV_PROP_STRING: {
         uint32_t len;
         if (fread(&len, sizeof(len), 1, in) != 1) return -1;
-        if (len > 0) {
-            v->as.s = (char *)gv_alloc(len + 1);
-            if (!v->as.s) return -1;
-            if (fread(v->as.s, 1, len, in) != len) {
-                gv_free(v->as.s);
-                v->as.s = NULL;
-                return -1;
-            }
-            v->as.s[len] = '\0';
-        } else {
-            v->as.s = NULL;
-        }
+        v->as.s = (char *)read_payload(in, len, 1);
+        if (!v->as.s) return -1;
         break;
     }
     case GV_PROP_BLOB: {
         uint32_t len;
         if (fread(&len, sizeof(len), 1, in) != 1) return -1;
-        v->as.blob.len = len;
         if (len > 0) {
-            v->as.blob.data = (uint8_t *)gv_alloc(len);
+            v->as.blob.data = read_payload(in, len, 0);
             if (!v->as.blob.data) return -1;
-            if (fread(v->as.blob.data, 1, len, in) != len) {
-                gv_free(v->as.blob.data);
-                v->as.blob.data = NULL;
-                v->as.blob.len = 0;
-                return -1;
-            }
-        } else {
-            v->as.blob.data = NULL;
         }
+        v->as.blob.len = len;
         break;
     }
     default:
-        v->type = GV_PROP_NULL;
-        v->as.i = 0;
-        break;
+        return -1;
     }
+    v->type = (GV_PropType)t;
     return 0;
 }
 
@@ -568,63 +573,72 @@ int graph_prop_index_save(const GV_GraphPropIndex *idx, FILE *out)
     return 0;
 }
 
+/** @brief Read a u64 count followed by that many ids, bounded by the remaining file size. */
+static int read_ids(FILE *in, uint64_t **ids, size_t *count, size_t *cap)
+{
+    uint64_t n;
+    if (fread(&n, sizeof(n), 1, in) != 1) return -1;
+    if (n == 0) return 0;
+    long left = remaining_bytes(in);
+    if (left < 0 || n > (uint64_t)left / sizeof(uint64_t)) return -1;
+    *ids = (uint64_t *)gv_alloc((size_t)n * sizeof(uint64_t));
+    if (!*ids) return -1;
+    *count = (size_t)n;
+    *cap = (size_t)n;
+    return fread(*ids, sizeof(uint64_t), (size_t)n, in) == (size_t)n ? 0 : -1;
+}
+
 int graph_prop_index_load(GV_GraphPropIndex **out, FILE *in)
 {
     if (!out || !in) return -1;
 
     GV_GraphPropIndex *idx = graph_prop_index_create();
     if (!idx) return -1;
+    PropEntry tmp;
+    memset(&tmp, 0, sizeof(tmp));
 
     uint64_t cap, cnt;
     if (fread(&cap, sizeof(cap), 1, in) != 1) goto fail;
     if (fread(&cnt, sizeof(cnt), 1, in) != 1) goto fail;
+    long left = remaining_bytes(in);
+    if (left < 0 || cap > (uint64_t)left / sizeof(int) || cnt > cap ||
+        (cnt > 0 && cap == 0))
+        goto fail;
 
-    /* Reallocate to the saved capacity */
     if (cap > 0) {
-        idx->capacity = cap;
-        idx->entries = (PropEntry *)gv_calloc(cap, sizeof(PropEntry));
+        idx->entries = (PropEntry *)gv_calloc((size_t)cap, sizeof(PropEntry));
         if (!idx->entries) goto fail;
+        idx->capacity = (size_t)cap;
     }
 
-    for (size_t i = 0; i < cap; i++) {
+    for (uint64_t i = 0; i < cap; i++) {
         int occ;
         if (fread(&occ, sizeof(occ), 1, in) != 1) goto fail;
         if (!occ) continue;
+        if (idx->count >= cnt) goto fail;
 
-        PropEntry *e = &idx->entries[i];
-        e->occupied = 1;
-
-        if (fread(&e->hash, sizeof(e->hash), 1, in) != 1) goto fail;
-
-        if (read_prop_value(in, &e->value) != 0) goto fail;
-
-        uint64_t nc, ec;
-        if (fread(&nc, sizeof(nc), 1, in) != 1) goto fail;
-        if (nc > 0) {
-            e->node_ids = (uint64_t *)gv_alloc(nc * sizeof(uint64_t));
-            if (!e->node_ids) goto fail;
-            e->node_count = nc;
-            e->node_cap = nc;
-            if (fread(e->node_ids, sizeof(uint64_t), nc, in) != nc) goto fail;
-        }
-        if (fread(&ec, sizeof(ec), 1, in) != 1) goto fail;
-        if (ec > 0) {
-            e->edge_ids = (uint64_t *)gv_alloc(ec * sizeof(uint64_t));
-            if (!e->edge_ids) goto fail;
-            e->edge_count = ec;
-            e->edge_cap = ec;
-            if (fread(e->edge_ids, sizeof(uint64_t), ec, in) != ec) goto fail;
-        }
-
-        uint32_t klen;
+        uint32_t stored_hash, klen;
+        if (fread(&stored_hash, sizeof(stored_hash), 1, in) != 1) goto fail;
+        if (read_prop_value(in, &tmp.value) != 0) goto fail;
+        if (read_ids(in, &tmp.node_ids, &tmp.node_count, &tmp.node_cap) != 0) goto fail;
+        if (read_ids(in, &tmp.edge_ids, &tmp.edge_count, &tmp.edge_cap) != 0) goto fail;
         if (fread(&klen, sizeof(klen), 1, in) != 1) goto fail;
-        if (klen > 0) {
-            e->key = (char *)gv_alloc(klen + 1);
-            if (!e->key) goto fail;
-            if (fread(e->key, 1, klen, in) != klen) goto fail;
-            e->key[klen] = '\0';
-        }
+        tmp.key = (char *)read_payload(in, klen, 1);
+        if (!tmp.key) goto fail;
 
+        /* Re-place by the recomputed hash so probing stays valid whatever the file says. */
+        tmp.hash = compute_hash(tmp.key, tmp.value);
+        tmp.occupied = 1;
+        size_t pos = tmp.hash % idx->capacity;
+        while (idx->entries[pos].occupied) {
+            PropEntry *e = &idx->entries[pos];
+            if (e->hash == tmp.hash && strcmp(e->key, tmp.key) == 0 &&
+                gv_prop_compare(e->value, tmp.value) == 0)
+                goto fail;
+            pos = (pos + 1) % idx->capacity;
+        }
+        idx->entries[pos] = tmp;
+        memset(&tmp, 0, sizeof(tmp));
         idx->count++;
     }
 
@@ -632,6 +646,7 @@ int graph_prop_index_load(GV_GraphPropIndex **out, FILE *in)
     return 0;
 
 fail:
+    prop_entry_free(&tmp);
     graph_prop_index_destroy(idx);
     return -1;
 }

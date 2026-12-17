@@ -37,100 +37,6 @@ static inline uint64_t mix64(uint64_t z) {
     return m ? m : 0x9E3779B97F4A7C15ULL;
 }
 
-/* ── Undirected adjacency (dense indices) ───────────────────────────────────
- * Build, once, per-node dedup neighbor lists expressed as dense [0,N) indices.
- * Backed by one flat buffer + per-node offsets (CSR-style) so there is a single
- * allocation to free. Neighbors outside the context (should not happen) and
- * self-loops are dropped. Returns 0 on success, -1 on alloc failure. */
-typedef struct {
-    size_t *off;   /* N+1 offsets into `adj` */
-    size_t *adj;   /* concatenated neighbor indices */
-    size_t  total; /* number of entries in `adj` */
-} UndirAdj;
-
-static void undir_free(UndirAdj *ua) {
-    if (!ua) return;
-    gv_free(ua->off);
-    gv_free(ua->adj);
-    ua->off = NULL;
-    ua->adj = NULL;
-    ua->total = 0;
-}
-
-static int undir_build(const GV_GraphDB *g, const GV_GAContext *ctx, UndirAdj *ua) {
-    (void)g;
-    size_t N = gv_ga_count(ctx);
-    ua->off = NULL;
-    ua->adj = NULL;
-    ua->total = 0;
-
-    ua->off = (size_t *)gv_calloc(N + 1, sizeof(size_t));
-    if (!ua->off) return -1;
-    if (N == 0) return 0;
-
-    /* Scratch mark buffer for dedup within a single node's neighbor union.
-     * mark[k] holds the 1-based "generation" of the node last seen so we can
-     * clear it in O(1) by bumping the generation instead of re-zeroing. */
-    size_t *mark = (size_t *)gv_calloc(N, sizeof(size_t));
-    if (!mark) { undir_free(ua); return -1; }
-
-    /* Pass 1: count deduped neighbors per node. */
-    size_t total = 0;
-    for (size_t i = 0; i < N; i++) {
-        uint64_t id = gv_ga_id(ctx, i);
-        const GV_GraphNode *node = gv_ga_node(ctx, id);
-        size_t cnt = 0;
-        if (node) {
-            for (size_t e = 0; e < node->out_count; e++) {
-                size_t ni = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                if (mark[ni] != i + 1) { mark[ni] = i + 1; cnt++; }
-            }
-            for (size_t e = 0; e < node->in_count; e++) {
-                size_t ni = gv_ga_index(ctx, node->in_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                if (mark[ni] != i + 1) { mark[ni] = i + 1; cnt++; }
-            }
-        }
-        ua->off[i + 1] = cnt;
-        total += cnt;
-    }
-    /* Prefix-sum offsets. */
-    for (size_t i = 0; i < N; i++) ua->off[i + 1] += ua->off[i];
-    ua->total = total;
-
-    if (total > 0) {
-        ua->adj = (size_t *)gv_alloc(total * sizeof(size_t));
-        if (!ua->adj) { gv_free(mark); undir_free(ua); return -1; }
-    }
-
-    /* Reset marks: generations used above were i+1 in [1,N]; use N+1+i now so
-     * they never collide with the values written in pass 1. */
-    for (size_t i = 0; i < N; i++) mark[i] = 0;
-
-    /* Pass 2: fill neighbor indices (same dedup, same order). */
-    for (size_t i = 0; i < N; i++) {
-        uint64_t id = gv_ga_id(ctx, i);
-        const GV_GraphNode *node = gv_ga_node(ctx, id);
-        size_t w = ua->off[i];
-        if (node) {
-            for (size_t e = 0; e < node->out_count; e++) {
-                size_t ni = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                if (mark[ni] != i + 1) { mark[ni] = i + 1; ua->adj[w++] = ni; }
-            }
-            for (size_t e = 0; e < node->in_count; e++) {
-                size_t ni = gv_ga_index(ctx, node->in_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                if (mark[ni] != i + 1) { mark[ni] = i + 1; ua->adj[w++] = ni; }
-            }
-        }
-    }
-
-    gv_free(mark);
-    return 0;
-}
-
 /* L2-normalize a row of `dim` floats in place (no-op on zero/degenerate norm). */
 static void l2_normalize_row(float *row, size_t dim) {
     double ss = 0.0;
@@ -266,16 +172,6 @@ int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters,
     return 0;
 }
 
-/* Is dense index `x` a neighbor of node `t`? Linear scan of t's neighbor list.
- * Adequate: node2vec transition scan already visits every neighbor of v, and
- * degrees in property graphs are typically small. */
-static int is_neighbor(const UndirAdj *ua, size_t t, size_t x) {
-    size_t begin = ua->off[t], end = ua->off[t + 1];
-    for (size_t k = begin; k < end; k++)
-        if (ua->adj[k] == x) return 1;
-    return 0;
-}
-
 int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
                          double p, double q, uint64_t seed,
                          uint64_t **out_walks, size_t *out_num_walks, size_t *out_walk_len) {
@@ -300,29 +196,33 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
         return 0;
     }
 
-    UndirAdj ua;
-    if (undir_build(g, ctx, &ua) != 0) { gv_ga_free(ctx); return -1; }
+    GV_CSR *ua = gv_csr_build_ex(g, ctx, GV_CSR_UNDIRECTED, GV_CSR_NO_SELF_LOOPS);
+    if (!ua) { gv_ga_free(ctx); return -1; }
 
     /* Overflow-guarded row count and buffer size. */
-    if (num_walks > SIZE_MAX / N) { undir_free(&ua); gv_ga_free(ctx); return -1; }
+    if (num_walks > SIZE_MAX / N) { gv_csr_free(ua); gv_ga_free(ctx); return -1; }
     size_t rows = N * num_walks;
-    if (walk_len > SIZE_MAX / rows) { undir_free(&ua); gv_ga_free(ctx); return -1; }
+    if (walk_len > SIZE_MAX / rows) { gv_csr_free(ua); gv_ga_free(ctx); return -1; }
     size_t cells = rows * walk_len;
 
     uint64_t *walks = (uint64_t *)gv_calloc(cells, sizeof(uint64_t));
-    if (!walks) { undir_free(&ua); gv_ga_free(ctx); return -1; }
+    if (!walks) { gv_csr_free(ua); gv_ga_free(ctx); return -1; }
 
     /* Scratch weights buffer for weighted neighbor sampling (sized to max deg). */
     size_t max_deg = 0;
     for (size_t i = 0; i < N; i++) {
-        size_t deg = ua.off[i + 1] - ua.off[i];
+        size_t deg = ua->row_ptr[i + 1] - ua->row_ptr[i];
         if (deg > max_deg) max_deg = deg;
     }
     double *w = NULL;
     if (max_deg > 0) {
         w = (double *)gv_alloc(max_deg * sizeof(double));
-        if (!w) { gv_free(walks); undir_free(&ua); gv_ga_free(ctx); return -1; }
+        if (!w) { gv_free(walks); gv_csr_free(ua); gv_ga_free(ctx); return -1; }
     }
+    /* mark[x] == gen iff x is a neighbour of the walk's previous node. */
+    uint64_t *mark = (uint64_t *)gv_calloc(N, sizeof(uint64_t));
+    if (!mark) { gv_free(w); gv_free(walks); gv_csr_free(ua); gv_ga_free(ctx); return -1; }
+    uint64_t gen = 0;
 
     const double inv_p = 1.0 / p;
     const double inv_q = 1.0 / q;
@@ -337,7 +237,7 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
             size_t prev = (size_t)-1; /* no predecessor for the first step */
 
             for (size_t step = 1; step < walk_len; step++) {
-                size_t begin = ua.off[cur], end = ua.off[cur + 1];
+                size_t begin = ua->row_ptr[cur], end = ua->row_ptr[cur + 1];
                 size_t deg = end - begin;
                 if (deg == 0) break; /* dead end: leave remaining slots as 0 */
 
@@ -351,19 +251,22 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
                 if (prev == (size_t)-1) {
                     /* First step: uniform over neighbors. */
                     size_t r = (size_t)(xs64(&st) % (uint64_t)deg);
-                    chosen = ua.adj[begin + r];
+                    chosen = ua->col_idx[begin + r];
                 } else {
                     /* Biased: weight each candidate x by
                      *   1/p  if x == prev            (return),
                      *   1    if x is a neighbor of prev (BFS dist 1),
                      *   1/q  otherwise                (BFS dist 2). */
+                    gen++;
+                    for (size_t k = ua->row_ptr[prev]; k < ua->row_ptr[prev + 1]; k++)
+                        mark[ua->col_idx[k]] = gen;
                     double sum = 0.0;
                     for (size_t k = 0; k < deg; k++) {
-                        size_t x = ua.adj[begin + k];
+                        size_t x = ua->col_idx[begin + k];
                         double wt;
-                        if (x == prev)                    wt = inv_p;
-                        else if (is_neighbor(&ua, prev, x)) wt = 1.0;
-                        else                              wt = inv_q;
+                        if (x == prev)            wt = inv_p;
+                        else if (mark[x] == gen)  wt = 1.0;
+                        else                      wt = inv_q;
                         sum += wt;
                         w[k] = sum; /* store running CDF */
                     }
@@ -371,7 +274,7 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
                     double target = xs64_unit(&st) * sum;
                     size_t k = 0;
                     while (k + 1 < deg && target >= w[k]) k++;
-                    chosen = ua.adj[begin + k];
+                    chosen = ua->col_idx[begin + k];
                 }
 
                 row[step] = gv_ga_id(ctx, chosen);
@@ -382,7 +285,8 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
     }
 
     gv_free(w);
-    undir_free(&ua);
+    gv_free(mark);
+    gv_csr_free(ua);
     gv_ga_free(ctx);
 
     *out_walks = walks;

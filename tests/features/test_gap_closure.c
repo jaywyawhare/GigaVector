@@ -149,21 +149,20 @@ static int test_approx_betweenness(void) {
         ASSERT(fabs(exact.scores[i] - full.scores[i]) < 1e-9,
                "K=N equals exact");
 
-    /* Sampled variant runs and stays within scaled-exact bounds: no node's
-     * estimate may exceed the exact maximum times the N/K scale factor. */
-    GV_GraphNodeScores sampled2;
+    /* Pivots are a subset of sources and every dependency is non-negative, so
+     * each sampled estimate is at most the exact score in the same mode times N/K. */
+    GV_GraphNodeScores undirected, sampled2;
+    ASSERT(graph_betweenness_centrality(g, 0, 0, &undirected) == 0, "exact undirected run");
     ASSERT(graph_betweenness_centrality_approx(g, 0, 0, 5, &sampled2) == 0,
            "sampled run");
-    double emaxv = 0.0;
+    double scale = (double)N / 5.0;
     for (size_t i = 0; i < N; i++) {
-        if (exact.scores[i] > emaxv) emaxv = exact.scores[i];
         ASSERT(sampled2.scores[i] >= 0.0 && sampled2.scores[i] < 1e12,
                "sampled scores finite and non-negative");
+        ASSERT(sampled2.scores[i] <= undirected.scores[i] * scale + 1e-6,
+               "estimate within scaled bound");
     }
-    double scale = (double)N / 5.0;
-    double bound = emaxv * scale + 1e-6;
-    for (size_t i = 0; i < N; i++)
-        ASSERT(sampled2.scores[i] <= bound, "estimate within scaled bound");
+    graph_node_scores_free(&undirected);
     graph_node_scores_free(&exact);
     graph_node_scores_free(&full);
     graph_node_scores_free(&sampled2);

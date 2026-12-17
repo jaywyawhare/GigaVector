@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "features/knowledge_graph.h"
 #include "../test_tmp.h"
@@ -189,27 +190,36 @@ static int test_kg_wal_explicit_checkpoint(void) {
 }
 
 static int test_kg_snapshot_atomic(void) {
-    char path[512];
-    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_kgsnap_atomic", ".gvkg") == 0,
-           "temp path");
+    char dir[512], path[600];
+    ASSERT(gv_test_make_temp_path(dir, sizeof(dir), "gv_kgsnap_atomic", "") == 0, "temp dir path");
+    ASSERT(gv_test_mkdir(dir) == 0, "mkdir");
+    snprintf(path, sizeof(path), "%s/kg.gvkg", dir);
     GV_KnowledgeGraph *kg = kg_create(NULL);
     ASSERT(kg && kg_add_entity(kg, "A", "T", NULL, 0) > 0, "add A");
     ASSERT(kg_save(kg, path) == 0, "first save");
-    char tmp_path[540];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-    ASSERT(access(tmp_path, F_OK) != 0, "no temp file left behind");
-    ASSERT(gv_test_mkdir(tmp_path) == 0, "block temp path");
     ASSERT(kg_add_entity(kg, "B", "T", NULL, 0) > 0, "add B");
-    ASSERT(kg_save(kg, path) != 0, "save fails when temp cannot be created");
-    rmdir(tmp_path);
+
+    int blocked = 0;
+#ifndef _WIN32
+    if (geteuid() != 0 && chmod(dir, 0500) == 0) {
+        blocked = 1;
+        ASSERT(kg_save(kg, path) != 0, "save fails when the temp file cannot be created");
+        chmod(dir, 0700);
+    }
+#endif
     kg_destroy(kg);
 
     GV_KnowledgeGraph *r = kg_load(path);
     uint64_t ids[8];
-    int ok = r && kg_find_entities_by_type(r, "T", ids, 8) == 1;
+    size_t n = r ? (size_t)kg_find_entities_by_type(r, "T", ids, 8) : 0;
     if (r) kg_destroy(r);
+    char wal_path[640];
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+    unlink(wal_path);
     unlink(path);
-    ASSERT(ok, "previous snapshot intact after failed save");
+    rmdir(dir);
+    (void)blocked;
+    ASSERT(n == 1, "previous snapshot intact after failed save");
     return 0;
 }
 

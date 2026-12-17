@@ -20,6 +20,39 @@
 #include "core/numfmt.h"
 #include "multimodal/metadata_index.h"
 
+/** @brief Advance past one UTF-8 encoded character starting at @p p. */
+static const char *sql_utf8_next(const char *p)
+{
+    p++;
+    while ((*p & 0xC0) == 0x80) p++;
+    return p;
+}
+
+/** @brief SQL LIKE match of @p s against @p pat: '%' any run, '_' one character, no allocation. */
+static int sql_like_match(const char *s, const char *pat)
+{
+    const char *star_p = NULL, *star_s = NULL;
+    while (*s) {
+        if (*pat == '%') {
+            while (*pat == '%') pat++;
+            if (!*pat) return 1;
+            star_p = pat;
+            star_s = s;
+        } else if (*pat == '_' || (*pat && *pat == *s)) {
+            s = *pat == '_' ? sql_utf8_next(s) : s + 1;
+            pat++;
+        } else if (star_p) {
+            pat = star_p;
+            star_s = sql_utf8_next(star_s);
+            s = star_s;
+        } else {
+            return 0;
+        }
+    }
+    while (*pat == '%') pat++;
+    return *pat == 0;
+}
+
 static int sql_eval_where(const GV_SQLWhere *w, const GV_Vector *vec)
 {
     if (!w) return 1; /* no WHERE => match all */
@@ -74,35 +107,8 @@ static int sql_eval_where(const GV_SQLWhere *w, const GV_Vector *vec)
                     strcmp(meta_val, w->value2) <= 0) ? 1 : 0;
         }
 
-        if (w->op == GV_SQL_CMP_LIKE) {
-            /* Simple LIKE: treat '%' as wildcard prefix/suffix */
-            if (!w->value) return 0;
-            size_t vlen = strlen(w->value);
-            if (vlen == 0) return strlen(meta_val) == 0 ? 1 : 0;
-            int prefix_wild = (w->value[0] == '%');
-            int suffix_wild = (vlen > 1 && w->value[vlen - 1] == '%');
-            const char *pattern = w->value + (prefix_wild ? 1 : 0);
-            size_t plen = strlen(pattern);
-            if (suffix_wild && plen > 0) plen--;
-            if (prefix_wild && suffix_wild) {
-                /* contains */
-                char *tmp = sql_strndup(pattern, plen);
-                if (!tmp) return -1;
-                int found = (strstr(meta_val, tmp) != NULL);
-                gv_free(tmp);
-                return found;
-            } else if (prefix_wild) {
-                /* ends with */
-                size_t mlen = strlen(meta_val);
-                if (plen > mlen) return 0;
-                return memcmp(meta_val + mlen - plen, pattern, plen) == 0;
-            } else if (suffix_wild) {
-                /* starts with */
-                return strncmp(meta_val, pattern, plen) == 0;
-            } else {
-                return strcmp(meta_val, w->value) == 0;
-            }
-        }
+        if (w->op == GV_SQL_CMP_LIKE)
+            return w->value ? sql_like_match(meta_val, w->value) : 0;
 
         if (w->is_numeric) {
             char *endptr = NULL;
@@ -245,6 +251,8 @@ static int sql_filter_cmp(const GV_SQLWhere *w, SqlStr *b)
         size_t vlen = strlen(w->value);
         int pre = vlen > 0 && w->value[0] == '%';
         int suf = vlen > 1 && w->value[vlen - 1] == '%';
+        for (size_t i = (size_t)pre; i + (size_t)suf < vlen; i++)
+            if (w->value[i] == '%' || w->value[i] == '_') return 0;
         sql_str_cat(b, w->field);
         if (pre && suf) {
             sql_str_cat(b, " CONTAINS ");
@@ -553,12 +561,38 @@ struct GV_SQLEngine {
     char last_error[GV_SQL_ERROR_SIZE];
 };
 
-static void sql_set_error(GV_SQLEngine *eng, const char *fmt, ...)
+typedef struct {
+    GV_Database *db;
+    char last_error[GV_SQL_ERROR_SIZE];
+} SqlCtx;
+
+typedef struct {
+    const GV_SQLEngine *eng;
+    char msg[GV_SQL_ERROR_SIZE];
+} SqlTlsError;
+
+static _Thread_local SqlTlsError sql_tls_err;
+
+/** @brief Record a formatted error in the per-call context. */
+#if defined(__GNUC__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static void sql_set_error(SqlCtx *eng, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(eng->last_error, GV_SQL_ERROR_SIZE, fmt, ap);
     va_end(ap);
+}
+
+/** @brief Publish a finished call's error to the engine (under its mutex) and to the calling thread. */
+static void sql_publish_error(GV_SQLEngine *eng, const SqlCtx *ctx)
+{
+    sql_tls_err.eng = eng;
+    memcpy(sql_tls_err.msg, ctx->last_error, GV_SQL_ERROR_SIZE);
+    pthread_mutex_lock(&eng->mutex);
+    memcpy(eng->last_error, ctx->last_error, GV_SQL_ERROR_SIZE);
+    pthread_mutex_unlock(&eng->mutex);
 }
 
 typedef struct {
@@ -692,7 +726,7 @@ static void sql_sort_rows(GV_Database *db, const GV_SQLStmt *stmt,
     if (!stmt->order_field || n < 2) return;
     size_t k = n;
     size_t off = stmt->has_offset ? stmt->offset : 0;
-    if (stmt->has_limit && off < n && stmt->limit < n - off) k = off + stmt->limit;
+    if (!stmt->distinct && stmt->has_limit && off < n && stmt->limit < n - off) k = off + stmt->limit;
     size_t *perm = (size_t *)gv_alloc(n * sizeof(size_t));
     GV_SQLRow *tmp = (GV_SQLRow *)gv_alloc((k ? k : 1) * sizeof(GV_SQLRow));
     if (perm && tmp && sql_sort_perm(db, stmt, rows, n, k, perm) == 0) {
@@ -704,9 +738,11 @@ static void sql_sort_rows(GV_Database *db, const GV_SQLStmt *stmt,
     gv_free(tmp);
 }
 
+/** @brief Apply OFFSET/LIMIT to candidate rows; deferred to the built result when DISTINCT is set. */
 static void sql_apply_row_limit(GV_SQLRow *rows, size_t *count,
                                 const GV_SQLStmt *stmt)
 {
+    if (stmt->distinct) return;
     /* OFFSET: drop the first `offset` rows (GV_SQLRow is POD, so shifting is safe). */
     if (stmt->has_offset && stmt->offset > 0) {
         if (stmt->offset >= *count) { *count = 0; return; }
@@ -796,7 +832,29 @@ static void sql_apply_distinct(GV_SQLResult *r)
     r->row_count = w;
 }
 
-static int sql_build_select_result(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
+/** @brief Drop result rows outside [offset, offset+limit), freeing their cells and shifting the rest down. */
+static void sql_result_apply_limit(GV_SQLResult *r, const GV_SQLStmt *stmt)
+{
+    size_t n = r->row_count, cc = r->column_count;
+    size_t start = stmt->has_offset ? (stmt->offset > n ? n : stmt->offset) : 0;
+    size_t keep = n - start;
+    if (stmt->has_limit && keep > stmt->limit) keep = stmt->limit;
+    if (start == 0 && keep == n) return;
+    for (size_t i = 0; i < n; i++) {
+        if (i >= start && i < start + keep) continue;
+        for (size_t c = 0; c < cc; c++) gv_free(r->column_values[i * cc + c]);
+        if (r->metadata_jsons) gv_free(r->metadata_jsons[i]);
+    }
+    if (start > 0 && keep > 0) {
+        memmove(r->column_values, r->column_values + start * cc, keep * cc * sizeof(char *));
+        if (r->metadata_jsons) memmove(r->metadata_jsons, r->metadata_jsons + start, keep * sizeof(char *));
+        if (r->indices) memmove(r->indices, r->indices + start, keep * sizeof(size_t));
+        if (r->distances) memmove(r->distances, r->distances + start, keep * sizeof(float));
+    }
+    r->row_count = keep;
+}
+
+static int sql_build_select_result(SqlCtx *eng, const GV_SQLStmt *stmt,
                                    GV_SQLRow *rows, size_t row_count,
                                    int has_distances, GV_SQLResult *result)
 {
@@ -859,7 +917,10 @@ static int sql_build_select_result(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
             }
         }
     }
-    if (stmt->distinct) sql_apply_distinct(result);
+    if (stmt->distinct) {
+        sql_apply_distinct(result);
+        sql_result_apply_limit(result, stmt);
+    }
     return 0;
 }
 
@@ -874,7 +935,7 @@ static int sql_dist_row_cmp(const void *a, const void *b)
 }
 
 /** @brief ANN SELECT: top-k by distance among rows matching WHERE, widening the search until k rows survive. */
-static int sql_exec_ann(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+static int sql_exec_ann(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
     const GV_SQLAnn *ann = &stmt->ann;
@@ -983,7 +1044,7 @@ static int sql_exec_ann(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult 
 
 /* Executor: SELECT with WHERE (metadata scan, no ANN) */
 
-static int sql_exec_where_scan(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
+static int sql_exec_where_scan(SqlCtx *eng, const GV_SQLStmt *stmt,
                                GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
@@ -1019,7 +1080,7 @@ static int sql_exec_where_scan(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
  * Produces a single-row, single-column result.  COUNT keeps its historical
  * contract (result->indices[0] holds the count); every aggregate also exposes
  * a formatted value in result->column_values[0]. */
-static int sql_exec_aggregate(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+static int sql_exec_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
     GV_SoAStorage *soa = db->soa_storage;
@@ -1179,7 +1240,7 @@ static int sql_having_pass(const GV_SQLStmt *stmt, const SqlGroup *g)
  * single row holding one column per projected aggregate, computed over all
  * rows passing WHERE. Mixed aggregate/plain projections are rejected by the
  * dispatcher before reaching here, so every projection has agg != NONE. */
-static int sql_exec_multi_aggregate(GV_SQLEngine *eng, const GV_SQLStmt *stmt,
+static int sql_exec_multi_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt,
                                     GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
@@ -1309,7 +1370,7 @@ static int sql_group_key_eq(void *ctx, size_t a, size_t b)
     return strcmp(groups[a].key, groups[b].key) == 0;
 }
 
-static int sql_exec_group_by(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+static int sql_exec_group_by(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
     GV_SoAStorage *soa = db->soa_storage;
@@ -1483,7 +1544,7 @@ static int sql_mutate_update(GV_Database *db, size_t index, const GV_SQLStmt *st
  * @param done number of rows mutated
  * @return 0, or -1 if a matched row fails
  */
-static int sql_mutate_matches(GV_SQLEngine *eng, const GV_SQLStmt *stmt, SqlMutateFn fn,
+static int sql_mutate_matches(SqlCtx *eng, const GV_SQLStmt *stmt, SqlMutateFn fn,
                               size_t *done)
 {
     GV_Database *db = eng->db;
@@ -1505,6 +1566,17 @@ static int sql_mutate_matches(GV_SQLEngine *eng, const GV_SQLStmt *stmt, SqlMuta
         sql_set_error(eng, "Out of memory");
         return -1;
     }
+    uint64_t *seqs = NULL;
+    if (is_delete && m.n > 0) {
+        seqs = (uint64_t *)gv_calloc(m.n, sizeof(uint64_t));
+        if (!seqs) {
+            pthread_rwlock_unlock(&db->rwlock);
+            (void)db_wal_batch_end();
+            gv_free(m.ids);
+            sql_set_error(eng, "Out of memory");
+            return -1;
+        }
+    }
     int failed = 0;
     size_t fail_row = 0;
     for (size_t j = 0; j < m.n; j++) {
@@ -1513,14 +1585,20 @@ static int sql_mutate_matches(GV_SQLEngine *eng, const GV_SQLStmt *stmt, SqlMuta
             fail_row = m.ids[j];
             break;
         }
+        if (seqs) seqs[*done] = db_cdc_reserve_locked(db);
         m.ids[(*done)++] = m.ids[j];
     }
     pthread_rwlock_unlock(&db->rwlock);
     int sync_rc = db_wal_batch_end();
 
-    if (is_delete) {
-        for (size_t j = 0; j < *done; j++)
-            db_emit_change(db, GV_CDC_DELETE, GV_EVENT_DELETE, m.ids[j], NULL, 0);
+    if (seqs) {
+        for (size_t j = 0; j < *done; j++) {
+            if (sync_rc != 0)
+                db_cdc_cancel(db, seqs[j]);
+            else
+                db_emit_change_seq(db, seqs[j], GV_CDC_DELETE, GV_EVENT_DELETE, m.ids[j], NULL, 0);
+        }
+        gv_free(seqs);
     }
     gv_free(m.ids);
     if (failed) {
@@ -1536,7 +1614,7 @@ static int sql_mutate_matches(GV_SQLEngine *eng, const GV_SQLStmt *stmt, SqlMuta
 }
 
 /** @brief Single-row, single-column count result named @p name. */
-static int sql_count_result(GV_SQLEngine *eng, const char *name, size_t n, GV_SQLResult *result)
+static int sql_count_result(SqlCtx *eng, const char *name, size_t n, GV_SQLResult *result)
 {
     memset(result, 0, sizeof(*result));
     result->row_count = 1;
@@ -1553,14 +1631,14 @@ static int sql_count_result(GV_SQLEngine *eng, const char *name, size_t n, GV_SQ
     return 0;
 }
 
-static int sql_exec_delete(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+static int sql_exec_delete(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     size_t deleted = 0;
     if (sql_mutate_matches(eng, stmt, sql_mutate_delete, &deleted) != 0) return -1;
     return sql_count_result(eng, "deleted_count", deleted, result);
 }
 
-static int sql_exec_update(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+static int sql_exec_update(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     size_t updated = 0;
     if (sql_mutate_matches(eng, stmt, sql_mutate_update, &updated) != 0) return -1;
@@ -1569,7 +1647,7 @@ static int sql_exec_update(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResu
 
 /* Executor: INSERT */
 
-static int sql_exec_insert(GV_SQLEngine *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
+static int sql_exec_insert(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
     if (!stmt->insert_vector || stmt->insert_dim == 0) {
@@ -1644,16 +1722,19 @@ GV_SQLEngine *sql_create(void *db)
 void sql_destroy(GV_SQLEngine *eng)
 {
     if (!eng) return;
+    if (sql_tls_err.eng == eng) sql_tls_err.eng = NULL;
     pthread_mutex_destroy(&eng->mutex);
     gv_free(eng);
 }
 
-int sql_execute(GV_SQLEngine *eng, const char *query, GV_SQLResult *result)
+int sql_execute(GV_SQLEngine *engine, const char *query, GV_SQLResult *result)
 {
-    if (!eng || !query || !result) return -1;
+    if (!engine || !query || !result) return -1;
 
-    pthread_mutex_lock(&eng->mutex);
-    eng->last_error[0] = '\0';
+    SqlCtx ctx;
+    ctx.db = engine->db;
+    ctx.last_error[0] = '\0';
+    SqlCtx *eng = &ctx;
 
     /* Tokenize */
     GV_SQLTokenBuf tbuf;
@@ -1661,7 +1742,7 @@ int sql_execute(GV_SQLEngine *eng, const char *query, GV_SQLResult *result)
     if (sql_tokenize(&tbuf, query) != 0) {
         sql_set_error(eng, "%s", tbuf.error);
         sql_tokenbuf_free(&tbuf);
-        pthread_mutex_unlock(&eng->mutex);
+        sql_publish_error(engine, eng);
         return -1;
     }
 
@@ -1673,7 +1754,7 @@ int sql_execute(GV_SQLEngine *eng, const char *query, GV_SQLResult *result)
         else
             sql_set_error(eng, "Parse error: invalid SQL syntax");
         sql_tokenbuf_free(&tbuf);
-        pthread_mutex_unlock(&eng->mutex);
+        sql_publish_error(engine, eng);
         return -1;
     }
 
@@ -1682,7 +1763,7 @@ int sql_execute(GV_SQLEngine *eng, const char *query, GV_SQLResult *result)
         sql_set_error(eng, "Parse error: unexpected tokens after statement");
         sql_stmt_free(stmt);
         sql_tokenbuf_free(&tbuf);
-        pthread_mutex_unlock(&eng->mutex);
+        sql_publish_error(engine, eng);
         return -1;
     }
 
@@ -1736,7 +1817,7 @@ int sql_execute(GV_SQLEngine *eng, const char *query, GV_SQLResult *result)
 
     sql_stmt_free(stmt);
     sql_tokenbuf_free(&tbuf);
-    pthread_mutex_unlock(&eng->mutex);
+    sql_publish_error(engine, eng);
     return rc;
 }
 
@@ -1772,7 +1853,13 @@ void sql_free_result(GV_SQLResult *result)
 const char *sql_last_error(const GV_SQLEngine *eng)
 {
     if (!eng) return "";
-    return eng->last_error;
+    if (sql_tls_err.eng == eng) return sql_tls_err.msg;
+    GV_SQLEngine *m = (GV_SQLEngine *)eng;
+    pthread_mutex_lock(&m->mutex);
+    memcpy(sql_tls_err.msg, m->last_error, GV_SQL_ERROR_SIZE);
+    pthread_mutex_unlock(&m->mutex);
+    sql_tls_err.eng = eng;
+    return sql_tls_err.msg;
 }
 
 /** @brief Append formatted text to @p plan at *off, clamping *off inside the buffer on truncation. */
@@ -1791,12 +1878,14 @@ static void sql_plan_append(char *plan, size_t plan_size, size_t *off, const cha
     if (*off >= plan_size) *off = plan_size - 1;
 }
 
-int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_size)
+int sql_explain(GV_SQLEngine *engine, const char *query, char *plan, size_t plan_size)
 {
-    if (!eng || !query || !plan || plan_size == 0) return -1;
+    if (!engine || !query || !plan || plan_size == 0) return -1;
 
-    pthread_mutex_lock(&eng->mutex);
-    eng->last_error[0] = '\0';
+    SqlCtx ctx;
+    ctx.db = engine->db;
+    ctx.last_error[0] = '\0';
+    SqlCtx *eng = &ctx;
     plan[0] = '\0';
 
     /* Tokenize */
@@ -1805,7 +1894,7 @@ int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_si
     if (sql_tokenize(&tbuf, query) != 0) {
         sql_set_error(eng, "%s", tbuf.error);
         sql_tokenbuf_free(&tbuf);
-        pthread_mutex_unlock(&eng->mutex);
+        sql_publish_error(engine, eng);
         return -1;
     }
 
@@ -1817,7 +1906,7 @@ int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_si
         else
             sql_set_error(eng, "Parse error: invalid SQL syntax");
         sql_tokenbuf_free(&tbuf);
-        pthread_mutex_unlock(&eng->mutex);
+        sql_publish_error(engine, eng);
         return -1;
     }
 
@@ -1825,7 +1914,7 @@ int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_si
         sql_set_error(eng, "Parse error: unexpected tokens after statement");
         sql_stmt_free(stmt);
         sql_tokenbuf_free(&tbuf);
-        pthread_mutex_unlock(&eng->mutex);
+        sql_publish_error(engine, eng);
         return -1;
     }
 
@@ -1960,6 +2049,6 @@ int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_si
     gv_free(ann_filter);
     sql_stmt_free(stmt);
     sql_tokenbuf_free(&tbuf);
-    pthread_mutex_unlock(&eng->mutex);
+    sql_publish_error(engine, eng);
     return 0;
 }

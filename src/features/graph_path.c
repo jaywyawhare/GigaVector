@@ -23,24 +23,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-/* Indexed min-heap (struct + init/free/swap/sift/pop) lives in graph_minheap.h.
- * Dijkstra decrease-key: insert node, or lower its key if the new one is smaller
- * (never raise an existing key). */
-static void mh_push(MinHeap *h, size_t node, double key) {
-    if (h->pos[node] != (size_t)-1) {
-        if (key < h->key[node]) {
-            h->key[node] = key;
-            mh_sift_up(h, h->pos[node]);
-        }
-        return;
-    }
-    h->key[node] = key;
-    h->idx[h->size] = node;
-    h->pos[node] = h->size;
-    h->size++;
-    mh_sift_up(h, h->size - 1);
-}
-
 int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
                                       int weighted, int directed,
                                       GV_GraphNodeScores *out) {
@@ -73,9 +55,20 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
     }
     scores[src] = 0.0;
 
+    GV_CSR *adj = gv_csr_build_ex(g, ctx, directed ? GV_CSR_OUT : GV_CSR_UNDIRECTED,
+                                  (weighted ? GV_CSR_WEIGHTED : 0u) | GV_CSR_KEEP_PARALLEL);
+    if (!adj) {
+        gv_free(node_ids); gv_free(scores);
+        gv_ga_free(ctx);
+        return -1;
+    }
+    const size_t *rp = adj->row_ptr;
+    const uint32_t *ci = adj->col_idx;
+
     if (weighted) {
         MinHeap heap;
         if (mh_init(&heap, N) != 0) {
+            gv_csr_free(adj);
             gv_free(node_ids); gv_free(scores);
             gv_ga_free(ctx);
             return -1;
@@ -84,36 +77,18 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
         size_t u;
         while ((u = mh_pop(&heap)) != (size_t)-1) {
             double du = scores[u];
-            const GV_GraphNode *nu = gv_ga_node(ctx, gv_ga_id(ctx, u));
-            if (!nu) continue;
-            /* forward direction: out_edges */
-            for (size_t e = 0; e < nu->out_count; e++) {
-                const GV_GraphEdge *edge = gv_ga_edge(ctx, nu->out_edges[e].edge_id);
-                double w = edge ? (double)edge->weight : 1.0;
-                if (w < 0.0) w = 0.0;
-                size_t v = gv_ga_index(ctx, nu->out_edges[e].neighbor_id);
-                if (v == (size_t)-1) continue;
+            for (size_t k = rp[u]; k < rp[u + 1]; k++) {
+                double w = adj->val[k] > 0.0f ? (double)adj->val[k] : 0.0;
+                size_t v = ci[k];
                 double nd = du + w;
                 if (nd < scores[v]) { scores[v] = nd; mh_push(&heap, v, nd); }
-            }
-            if (!directed) {
-                /* undirected: also relax in_edges */
-                for (size_t e = 0; e < nu->in_count; e++) {
-                    const GV_GraphEdge *edge = gv_ga_edge(ctx, nu->in_edges[e].edge_id);
-                    double w = edge ? (double)edge->weight : 1.0;
-                    if (w < 0.0) w = 0.0;
-                    size_t v = gv_ga_index(ctx, nu->in_edges[e].neighbor_id);
-                    if (v == (size_t)-1) continue;
-                    double nd = du + w;
-                    if (nd < scores[v]) { scores[v] = nd; mh_push(&heap, v, nd); }
-                }
             }
         }
         mh_free(&heap);
     } else {
-        /* BFS: hop-count distances */
         size_t *queue = (size_t *)gv_alloc(N * sizeof(size_t));
         if (!queue) {
+            gv_csr_free(adj);
             gv_free(node_ids); gv_free(scores);
             gv_ga_free(ctx);
             return -1;
@@ -123,23 +98,14 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
         while (head < tail) {
             size_t u = queue[head++];
             double du = scores[u];
-            const GV_GraphNode *nu = gv_ga_node(ctx, gv_ga_id(ctx, u));
-            if (!nu) continue;
-            for (size_t e = 0; e < nu->out_count; e++) {
-                size_t v = gv_ga_index(ctx, nu->out_edges[e].neighbor_id);
-                if (v == (size_t)-1) continue;
+            for (size_t k = rp[u]; k < rp[u + 1]; k++) {
+                size_t v = ci[k];
                 if (scores[v] == INFINITY) { scores[v] = du + 1.0; queue[tail++] = v; }
-            }
-            if (!directed) {
-                for (size_t e = 0; e < nu->in_count; e++) {
-                    size_t v = gv_ga_index(ctx, nu->in_edges[e].neighbor_id);
-                    if (v == (size_t)-1) continue;
-                    if (scores[v] == INFINITY) { scores[v] = du + 1.0; queue[tail++] = v; }
-                }
             }
         }
         gv_free(queue);
     }
+    gv_csr_free(adj);
 
     out->node_ids = node_ids;
     out->scores = scores;

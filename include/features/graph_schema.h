@@ -63,6 +63,21 @@ int graph_schema_validate_edge(const GV_GraphSchema *schema,
                                size_t prop_count,
                                char *error_buf, size_t error_buf_len);
 
+/** @brief Check TYPE and RANGE constraints of @p label on one property; 0 when it conforms. */
+int graph_schema_validate_prop(const GV_GraphSchema *schema, const char *label,
+                               int is_node, const char *prop_key, GV_PropValue value,
+                               char *error_buf, size_t error_buf_len);
+
+/** @brief 1 when a constraint of @p type exists for (label, prop_key, is_node), else 0. */
+int graph_schema_has_constraint(const GV_GraphSchema *schema, const char *label,
+                                const char *prop_key, int is_node,
+                                GV_SchemaConstraintType type);
+
+/** @brief Look up the entity registered for a unique value; 0 and *owner set when found, -1 otherwise. */
+int graph_schema_unique_owner(const GV_GraphSchema *schema, const char *label,
+                              const char *prop_key, int is_node, GV_PropValue value,
+                              uint64_t *owner);
+
 int graph_schema_register_unique(GV_GraphSchema *schema, const char *label,
                                  const char *prop_key, int is_node,
                                  GV_PropValue value, uint64_t entity_id);

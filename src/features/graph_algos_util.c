@@ -31,10 +31,8 @@ GV_GAContext *gv_ga_build(const GV_GraphDB *g) {
     GV_GAContext *ctx = (GV_GAContext *)gv_calloc(1, sizeof(GV_GAContext));
     if (!ctx) return NULL;
 
-    /* Pin the snapshot: acquire the read lock BEFORE enumerating so the id
-     * map and every subsequent traversal observe the same version. */
-    size_t N = graph_node_count(g);   /* own locked read, pre-pin */
     graph_read_lock(g);
+    size_t N = graph_node_count(g);
     ctx->g = (GV_GraphDB *)g; /* pinned read-only view; cast documents lock-only use */
     ctx->pinned = 1;
 

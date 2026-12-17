@@ -537,6 +537,15 @@ void kg_vdb_queue_delete(GV_KnowledgeGraph *kg, uint64_t entity_id) {
     kg->vdb_pending_del[kg->vdb_pending_n++] = entity_id;
 }
 
+/** @brief Delete the vdb row of every entity in @p ids. */
+static void kg_vdb_delete_ids(GV_Database *db, const uint64_t *ids, size_t n) {
+    for (size_t i = 0; db && i < n; i++) {
+        char kid[48];
+        snprintf(kid, sizeof(kid), KG_VDB_PREFIX "%llu", (unsigned long long)ids[i]);
+        db_delete_by_id(db, kid);
+    }
+}
+
 void kg_vdb_flush(GV_KnowledgeGraph *kg) {
     KG_WRLOCK(kg);
     GV_Database *db = kg->vdb;
@@ -545,11 +554,7 @@ void kg_vdb_flush(GV_KnowledgeGraph *kg) {
     kg->vdb_pending_del = NULL;
     kg->vdb_pending_n = kg->vdb_pending_cap = 0;
     KG_WRUNLOCK(kg);
-    for (size_t i = 0; db && i < n; i++) {
-        char kid[48];
-        snprintf(kid, sizeof(kid), KG_VDB_PREFIX "%llu", (unsigned long long)ids[i]);
-        db_delete_by_id(db, kid);
-    }
+    kg_vdb_delete_ids(db, ids, n);
     gv_free(ids);
 }
 
@@ -833,6 +838,27 @@ uint64_t kg_add_entity(GV_KnowledgeGraph *kg, const char *name, const char *type
     KG_WRUNLOCK(kg);
     if (mirror) kg_vdb_mirror(kg, db, eid, embedding, dimension);
     return eid;
+}
+
+int kg_set_entity_embedding(GV_KnowledgeGraph *kg, uint64_t entity_id, const float *embedding,
+                            size_t dimension) {
+    if (!kg || !embedding || dimension == 0) return -1;
+    KG_WRLOCK(kg);
+    KG_EntityExt *x = kg_entity_ext(kg, entity_id);
+    int rc = -1;
+    if (x && kg->config.embedding_dimension == dimension) {
+        rc = 0;
+        if (gdb_wal_active(kg->g)) {
+            GV_WalBuf b;
+            kg_wal_enc_embedding(&b, entity_id, embedding, dimension);
+            rc = kg_log1(kg, &b);
+        }
+        if (rc == 0) rc = kg_embedding_set(kg, x, embedding, dimension);
+    }
+    GV_Database *db = kg->vdb;
+    KG_WRUNLOCK(kg);
+    if (rc == 0 && db != NULL) kg_vdb_mirror(kg, db, entity_id, embedding, dimension);
+    return rc;
 }
 
 int kg_remove_entity_locked(GV_KnowledgeGraph *kg, uint64_t entity_id) {
@@ -1151,6 +1177,117 @@ const char *kg_get_entity_prop(const GV_KnowledgeGraph *kg, uint64_t entity_id,
     return v;
 }
 
+/** @brief Free a property list built by kg_props_copy. */
+static void kg_props_free(GV_GraphProp *p) {
+    while (p) {
+        GV_GraphProp *next = p->next;
+        gv_free(p->key);
+        gv_prop_free(&p->value);
+        gv_free(p);
+        p = next;
+    }
+}
+
+/** @brief Deep copy of property list @p src in order; 0 on success. */
+static int kg_props_copy(const GV_GraphProp *src, GV_GraphProp **out) {
+    GV_GraphProp *head = NULL, **tail = &head;
+    for (; src; src = src->next) {
+        GV_GraphProp *p = (GV_GraphProp *)gv_calloc(1, sizeof(GV_GraphProp));
+        if (!p) goto fail;
+        *tail = p;
+        tail = &p->next;
+        p->key = gv_dup_cstr(src->key);
+        p->value = gv_prop_clone(src->value);
+        if ((src->key && !p->key) ||
+            (src->value.type == GV_PROP_STRING && src->value.as.s && !p->value.as.s) ||
+            (src->value.type == GV_PROP_BLOB && src->value.as.blob.len && !p->value.as.blob.data))
+            goto fail;
+    }
+    *out = head;
+    return 0;
+fail:
+    kg_props_free(head);
+    *out = NULL;
+    return -1;
+}
+
+int kg_get_entity_copy(GV_KnowledgeGraph *kg, uint64_t id, GV_KGEntity *out) {
+    if (!kg || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    KG_RDLOCK(kg);
+    const GV_KGEntity *e = kg_get_entity_locked(kg, id);
+    int rc = e ? 0 : -1;
+    if (e) {
+        out->entity_id = e->entity_id;
+        out->created_at = e->created_at;
+        out->confidence = e->confidence;
+        out->prop_count = e->prop_count;
+        out->name = e->name ? gv_dup_cstr(e->name) : NULL;
+        out->type = e->type ? gv_dup_cstr(e->type) : NULL;
+        if (e->embedding && e->dimension) {
+            out->embedding = (float *)gv_alloc(e->dimension * sizeof(float));
+            if (out->embedding) {
+                memcpy(out->embedding, e->embedding, e->dimension * sizeof(float));
+                out->dimension = e->dimension;
+            }
+        }
+        if ((e->name && !out->name) || (e->type && !out->type) ||
+            (e->embedding && e->dimension && !out->embedding) ||
+            kg_props_copy(e->properties, &out->properties) != 0)
+            rc = -1;
+    }
+    KG_RDUNLOCK(kg);
+    if (rc != 0) kg_entity_free_copy(out);
+    return rc;
+}
+
+void kg_entity_free_copy(GV_KGEntity *e) {
+    if (!e) return;
+    gv_free(e->name);
+    gv_free(e->type);
+    gv_free(e->embedding);
+    kg_props_free(e->properties);
+    memset(e, 0, sizeof(*e));
+}
+
+int kg_get_relation_copy(GV_KnowledgeGraph *kg, uint64_t id, GV_KGRelation *out) {
+    if (!kg || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    KG_RDLOCK(kg);
+    const GV_KGRelation *r = kg_get_relation_locked(kg, id);
+    int rc = r ? 0 : -1;
+    if (r) {
+        out->relation_id = r->relation_id;
+        out->subject_id = r->subject_id;
+        out->object_id = r->object_id;
+        out->weight = r->weight;
+        out->created_at = r->created_at;
+        out->predicate = r->predicate ? gv_dup_cstr(r->predicate) : NULL;
+        if ((r->predicate && !out->predicate) ||
+            kg_props_copy(r->properties, &out->properties) != 0)
+            rc = -1;
+    }
+    KG_RDUNLOCK(kg);
+    if (rc != 0) kg_relation_free_copy(out);
+    return rc;
+}
+
+void kg_relation_free_copy(GV_KGRelation *r) {
+    if (!r) return;
+    gv_free(r->predicate);
+    kg_props_free(r->properties);
+    memset(r, 0, sizeof(*r));
+}
+
+char *kg_get_entity_prop_copy(GV_KnowledgeGraph *kg, uint64_t id, const char *key) {
+    if (!kg || !key) return NULL;
+    KG_RDLOCK(kg);
+    const char *v = kg_get_entity_prop_locked(kg, id, key);
+    char *copy = v ? gv_dup_cstr(v) : NULL;
+    KG_RDUNLOCK(kg);
+    return copy;
+}
+
 size_t kg_entity_count_locked(const GV_KnowledgeGraph *kg) {
     return kg ? kg->g->node_count : 0;
 }
@@ -1299,26 +1436,80 @@ void kg_free_triples(GV_KGTriple *triples, size_t count) {
     }
 }
 
+static int kg_u64_cmp(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/** @brief Snapshot ids and vectors of embedded entities (all, or those absent from sorted @p skip); caller holds the write lock. */
+static size_t kg_emb_snapshot(const GV_KnowledgeGraph *kg, const uint64_t *skip, size_t n_skip,
+                              uint64_t **ids_out, float **vecs_out) {
+    size_t n = kg->embedding_count, dim = kg->config.embedding_dimension, m = 0;
+    *ids_out = NULL;
+    *vecs_out = NULL;
+    if (n == 0 || dim == 0) return 0;
+    uint64_t *ids = (uint64_t *)gv_alloc(n * sizeof(uint64_t));
+    float *vecs = (float *)gv_alloc(n * dim * sizeof(float));
+    if (!ids || !vecs) {
+        gv_free(ids);
+        gv_free(vecs);
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        uint64_t id = kg->emb_nodes[i]->view.entity_id;
+        if (skip && bsearch(&id, skip, n_skip, sizeof(uint64_t), kg_u64_cmp)) continue;
+        ids[m] = id;
+        memcpy(vecs + m * dim, kg->emb_nodes[i]->view.embedding, dim * sizeof(float));
+        m++;
+    }
+    *ids_out = ids;
+    *vecs_out = vecs;
+    return m;
+}
+
 void kg_attach_vector_db(GV_KnowledgeGraph *kg, struct GV_Database *db) {
     if (!kg) return;
+    size_t dim = kg->config.embedding_dimension;
     KG_WRLOCK(kg);
-    kg->vdb = db;
-    kg->vdb_pending_n = 0;
-    size_t n = db ? kg->embedding_count : 0, dim = kg->config.embedding_dimension;
-    uint64_t *ids = n ? (uint64_t *)gv_alloc(n * sizeof(uint64_t)) : NULL;
-    float *vecs = n ? (float *)gv_alloc(n * dim * sizeof(float)) : NULL;
-    if (ids && vecs) {
-        for (size_t i = 0; i < n; i++) {
-            ids[i] = kg->emb_nodes[i]->view.entity_id;
-            memcpy(vecs + i * dim, kg->emb_nodes[i]->view.embedding, dim * sizeof(float));
-        }
-    } else {
-        n = 0;
-    }
+    GV_Database *old = kg->vdb;
+    uint64_t *old_del = kg->vdb_pending_del;
+    size_t old_n = kg->vdb_pending_n;
+    kg->vdb_pending_del = NULL;
+    kg->vdb_pending_n = kg->vdb_pending_cap = 0;
+    kg->vdb = NULL;
+    uint64_t *ids = NULL;
+    float *vecs = NULL;
+    size_t n = db ? kg_emb_snapshot(kg, NULL, 0, &ids, &vecs) : 0;
     KG_WRUNLOCK(kg);
-    for (size_t i = 0; i < n; i++) kg_vdb_mirror(kg, db, ids[i], vecs + i * dim, dim);
-    gv_free(ids);
+    kg_vdb_delete_ids(old, old_del, old_n);
+    gv_free(old_del);
+    if (!db) {
+        gv_free(ids);
+        gv_free(vecs);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char kid[48];
+        snprintf(kid, sizeof(kid), KG_VDB_PREFIX "%llu", (unsigned long long)ids[i]);
+        db_upsert_by_id(db, kid, vecs + i * dim, dim, NULL, NULL, 0);
+    }
     gv_free(vecs);
+    if (n > 1) qsort(ids, n, sizeof(uint64_t), kg_u64_cmp);
+
+    KG_WRLOCK(kg);
+    uint64_t *add_ids = NULL;
+    float *add_vecs = NULL;
+    size_t add_n = kg_emb_snapshot(kg, ids, n, &add_ids, &add_vecs);
+    size_t gone_n = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!gdb_find_node_entry(kg->g, ids[i])) ids[gone_n++] = ids[i];
+    kg->vdb = db;
+    KG_WRUNLOCK(kg);
+    kg_vdb_delete_ids(db, ids, gone_n);
+    for (size_t i = 0; i < add_n; i++) kg_vdb_mirror(kg, db, add_ids[i], add_vecs + i * dim, dim);
+    gv_free(ids);
+    gv_free(add_ids);
+    gv_free(add_vecs);
 }
 
 uint64_t kg_add_relation_with_chunk(GV_KnowledgeGraph *kg, uint64_t subject,

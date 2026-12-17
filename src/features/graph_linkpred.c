@@ -283,17 +283,29 @@ double graph_resource_allocation(const GV_GraphDB *g, uint64_t a, uint64_t b) {
     return locked_pair(g, a, b, resource_allocation_impl);
 }
 
-/** Dispatch a measure by enum over a pinned context (no nested snapshots). */
-static double measure_pair(const GV_GraphDB *g, uint64_t a, uint64_t b,
+/** @brief Evaluate @p measure from two prebuilt neighbourhoods. */
+static double measure_nbhd(const GV_GraphDB *g, const GV_Nbhd *na, const GV_Nbhd *nb,
                            GV_GraphSimMeasure measure) {
     switch (measure) {
-        case GV_GSIM_JACCARD:                return jaccard_similarity_impl(g, a, b);
-        case GV_GSIM_COSINE:                 return cosine_neighborhood_impl(g, a, b);
-        case GV_GSIM_COMMON_NEIGHBORS:       return common_neighbors_impl(g, a, b);
-        case GV_GSIM_ADAMIC_ADAR:            return adamic_adar_impl(g, a, b);
-        case GV_GSIM_RESOURCE_ALLOCATION:    return resource_allocation_impl(g, a, b);
-        case GV_GSIM_PREFERENTIAL_ATTACHMENT:return preferential_attachment_impl(g, a, b);
-        default:                             return jaccard_similarity_impl(g, a, b);
+        case GV_GSIM_COSINE: {
+            if (na->count == 0 || nb->count == 0) return 0.0;
+            size_t inter = nbhd_intersection_size(na, nb);
+            return (double)inter / sqrt((double)na->count * (double)nb->count);
+        }
+        case GV_GSIM_COMMON_NEIGHBORS:
+            return (double)nbhd_intersection_size(na, nb);
+        case GV_GSIM_ADAMIC_ADAR:
+            return intersection_degree_sum(g, na, nb, adamic_adar_term);
+        case GV_GSIM_RESOURCE_ALLOCATION:
+            return intersection_degree_sum(g, na, nb, resource_alloc_term);
+        case GV_GSIM_PREFERENTIAL_ATTACHMENT:
+            return (double)na->count * (double)nb->count;
+        case GV_GSIM_JACCARD:
+        default: {
+            size_t inter = nbhd_intersection_size(na, nb);
+            size_t uni = nbhd_union_size(na, nb, inter);
+            return (uni == 0) ? 0.0 : (double)inter / (double)uni;
+        }
     }
 }
 
@@ -311,6 +323,38 @@ static int cmp_scored_desc(const void *pa, const void *pb) {
     if (a->node_id < b->node_id) return -1;
     if (a->node_id > b->node_id) return 1;
     return 0;
+}
+
+/** @brief 1 if @p a ranks below @p b (lower score, or equal score and larger id). */
+static int scored_worse(const GV_ScoredNode *a, const GV_ScoredNode *b) {
+    return cmp_scored_desc(a, b) > 0;
+}
+
+/** @brief Offer @p x to a size-@p k heap whose root is the worst kept entry. */
+static void topk_offer(GV_ScoredNode *h, size_t *n, size_t k, GV_ScoredNode x) {
+    size_t i;
+    if (*n < k) {
+        i = (*n)++;
+        while (i > 0) {
+            size_t p = (i - 1) / 2;
+            if (!scored_worse(&x, &h[p])) break;
+            h[i] = h[p];
+            i = p;
+        }
+        h[i] = x;
+        return;
+    }
+    if (!scored_worse(&h[0], &x)) return;
+    i = 0;
+    for (;;) {
+        size_t c = 2 * i + 1;
+        if (c >= *n) break;
+        if (c + 1 < *n && scored_worse(&h[c + 1], &h[c])) c++;
+        if (!scored_worse(&h[c], &x)) break;
+        h[i] = h[c];
+        i = c;
+    }
+    h[i] = x;
 }
 
 /**
@@ -391,24 +435,30 @@ int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure me
     uint64_t *cands = NULL;
     size_t ncands = 0;
     int rc = build_candidates(g, node, &nself, &cands, &ncands);
-    nbhd_free(&nself);
-    if (rc != 0) { graph_read_unlock(g); return -1; }
-    if (ncands == 0) { graph_read_unlock(g); return 0; }
+    if (rc != 0) { nbhd_free(&nself); graph_read_unlock(g); return -1; }
+    if (ncands == 0) { nbhd_free(&nself); graph_read_unlock(g); return 0; }
 
-    GV_ScoredNode *scored = gv_alloc(ncands * sizeof(*scored));
-    if (!scored) { gv_free(cands); graph_read_unlock(g); return -1; }
+    size_t take_cap = k < ncands ? k : ncands;
+    if (take_cap == 0) { gv_free(cands); nbhd_free(&nself); graph_read_unlock(g); return 0; }
+    GV_ScoredNode *scored = gv_alloc(take_cap * sizeof(*scored));
+    if (!scored) { gv_free(cands); nbhd_free(&nself); graph_read_unlock(g); return -1; }
 
     size_t found = 0;
     for (size_t i = 0; i < ncands; i++) {
-        double s = measure_pair(g, node, cands[i], measure);
-        /* Candidates all share a neighbor with `node`; -1.0 (absent) shouldn't
-         * occur here, but guard anyway. */
-        if (s < 0.0) continue;
-        scored[found].node_id = cands[i];
-        scored[found].score = s;
-        found++;
+        const GV_GraphNode *cn = graph_get_node_unlocked(g, cands[i]);
+        if (!cn) continue;
+        GV_Nbhd nc;
+        if (nbhd_build(cn, cands[i], &nc) != 0) {
+            gv_free(scored); gv_free(cands); nbhd_free(&nself);
+            graph_read_unlock(g);
+            return -1;
+        }
+        GV_ScoredNode x = { cands[i], measure_nbhd(g, &nself, &nc, measure) };
+        nbhd_free(&nc);
+        topk_offer(scored, &found, take_cap, x);
     }
     gv_free(cands);
+    nbhd_free(&nself);
 
     if (found == 0) {
         gv_free(scored);
@@ -417,13 +467,7 @@ int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure me
     }
 
     qsort(scored, found, sizeof(*scored), cmp_scored_desc);
-
-    size_t take = (k < found) ? k : found;
-    if (take == 0) {
-        gv_free(scored);
-        graph_read_unlock(g);
-        return 0;
-    }
+    size_t take = found;
 
     uint64_t *ids = gv_alloc(take * sizeof(*ids));
     double   *scr = gv_alloc(take * sizeof(*scr));

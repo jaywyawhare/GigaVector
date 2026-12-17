@@ -34,8 +34,8 @@ int cy_push(Lex *lx, Tk t, const char *s, size_t n) {
         if (!nv) return -1;
         lx->v = nv; lx->cap = nc;
     }
-    char *dup = (s && n) ? sdup(s, n) : NULL;
-    if (s && n && !dup) return -1;  /* OOM building token text - abort tokenize */
+    char *dup = s ? sdup(s, n) : NULL;
+    if (s && !dup) return -1;
     lx->v[lx->n].t = t;
     lx->v[lx->n].s = dup;
     lx->n++;

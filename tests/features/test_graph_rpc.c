@@ -3,6 +3,7 @@
 #include <string.h>
 #include "features/graph_db.h"
 #include "features/graph_rpc.h"
+#include "core/memory.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -40,8 +41,8 @@ static int test_networked_khop(void) {
     ASSERT(graph_add_edge(p0, 2, 3, "next", 1.0f) != 0, "edge 2->3");
 
     GV_GraphPartition parts[2] = {
-        { p0, NULL },     /* partition 0: local */
-        { NULL, addr },   /* partition 1: remote over TCP */
+        { p0, NULL, NULL },     /* partition 0: local */
+        { NULL, addr, NULL },   /* partition 1: remote over TCP */
     };
 
     uint64_t out[16];
@@ -102,7 +103,7 @@ static int test_dist_cypher(void) {
     graph_add_node_with_id(p0, 4, "N");
     ASSERT(graph_add_edge(p0, 2, 3, "KNOWS", 1.0f) != 0, "2-KNOWS->3");
 
-    GV_GraphPartition parts[2] = { { p0, NULL }, { NULL, addr } };
+    GV_GraphPartition parts[2] = { { p0, NULL, NULL }, { NULL, addr, NULL } };
     uint64_t out[16];
 
     /* MATCH (a)-[:KNOWS*1..3]->(b) WHERE id(a)=1 RETURN b  => {2,3,4}, not 5. */
@@ -166,7 +167,7 @@ static int test_dist_cypher_chain(void) {
     ASSERT(graph_add_edge(p0, 4, 5, "WORKS_AT", 1.0f) != 0, "4-WORKS_AT->5");
     ASSERT(graph_add_edge(p0, 2, 6, "KNOWS", 1.0f) != 0, "2-KNOWS->6 (distractor)");
 
-    GV_GraphPartition parts[2] = { { p0, NULL }, { NULL, addr } };
+    GV_GraphPartition parts[2] = { { p0, NULL, NULL }, { NULL, addr, NULL } };
     uint64_t out[16];
 
     /* Text query. */
@@ -192,6 +193,60 @@ static int test_dist_cypher_chain(void) {
     return 0;
 }
 
+/* A token-protected server rejects missing or wrong tokens; the unauthenticated
+ * shortcut refuses non-loopback binds. */
+static int test_rpc_auth(void) {
+    GV_GraphDBConfig cfg;
+    graph_config_init(&cfg);
+    cfg.enforce_referential_integrity = 0;
+    GV_GraphDB *p1 = graph_create(&cfg);
+    ASSERT(p1 != NULL, "create remote");
+    graph_add_node_with_id(p1, 1, "N");
+    ASSERT(graph_add_edge(p1, 1, 2, "next", 1.0f) != 0, "edge 1->2");
+
+    ASSERT(graph_rpc_serve(p1, "0.0.0.0", 0) == NULL, "unauthenticated wildcard bind refused");
+
+    GV_GraphRpcConfig rc;
+    graph_rpc_config_init(&rc);
+    ASSERT(graph_rpc_serve_config(p1, &rc) == NULL, "no token and not opted out -> refused");
+
+    rc.auth_token = "s3cret";
+    rc.io_timeout_ms = 2000;
+    GV_GraphRpcServer *srv = graph_rpc_serve_config(p1, &rc);
+    ASSERT(srv != NULL, "serve with token");
+    uint16_t port = graph_rpc_server_port(srv);
+
+    uint64_t nb[8];
+    ASSERT(graph_rpc_neighbors("127.0.0.1", port, 1, NULL, nb, 8) == -1, "missing token rejected");
+
+    uint64_t node = 1, *ids = NULL;
+    size_t st = 0, cnt = 0;
+    ASSERT(graph_rpc_neighbors_batch("127.0.0.1", port, "wrong", &node, 1, NULL, 8,
+                                     &ids, &st, &cnt) == -1, "wrong token rejected");
+    ASSERT(graph_rpc_neighbors_batch("127.0.0.1", port, "s3cret", &node, 1, NULL, 8,
+                                     &ids, &st, &cnt) == 0, "right token accepted");
+    ASSERT(cnt == 1 && ids[st] == 2, "authenticated neighbours(1) = {2}");
+    gv_free(ids);
+
+    char addr[64];
+    snprintf(addr, sizeof(addr), "127.0.0.1:%u", port);
+    GV_GraphDB *p0 = graph_create(&cfg);
+    ASSERT(p0 != NULL, "create local");
+    graph_add_node_with_id(p0, 2, "N");
+    uint64_t out[16];
+    GV_GraphPartition noauth[2] = { { p0, NULL, NULL }, { NULL, addr, NULL } };
+    int n0 = graph_dist_khop_net(noauth, 2, NULL, NULL, 1, 2, NULL, out, 16, 64);
+    ASSERT(n0 == 1, "unauthenticated traversal sees no remote edges");
+    GV_GraphPartition withauth[2] = { { p0, NULL, NULL }, { NULL, addr, "s3cret" } };
+    int n1 = graph_dist_khop_net(withauth, 2, NULL, NULL, 1, 2, NULL, out, 16, 64);
+    ASSERT(n1 == 2 && contains(out, n1, 2), "authenticated traversal crosses partitions");
+
+    graph_rpc_server_stop(srv);
+    graph_destroy(p0);
+    graph_destroy(p1);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -200,6 +255,7 @@ int main(void) {
         {"Testing networked_khop...", test_networked_khop},
         {"Testing dist_cypher...", test_dist_cypher},
         {"Testing dist_cypher_chain...", test_dist_cypher_chain},
+        {"Testing rpc_auth...", test_rpc_auth},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

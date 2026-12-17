@@ -161,6 +161,13 @@ uint64_t kg_add_entity(GV_KnowledgeGraph *kg, const char *name,
                            size_t dimension);
 
 /**
+ * @brief Replace an entity's embedding: WAL-logged, reindexed and mirrored to an attached vector DB.
+ * @return 0 on success, -1 when the entity is missing or the dimension differs from the KG's.
+ */
+int kg_set_entity_embedding(GV_KnowledgeGraph *kg, uint64_t entity_id, const float *embedding,
+                            size_t dimension);
+
+/**
  * @brief Remove an entity and cascade-delete its relations.
  *
  * @param kg         Knowledge graph handle.
@@ -175,9 +182,20 @@ int kg_remove_entity(GV_KnowledgeGraph *kg, uint64_t entity_id);
  * @param kg         Knowledge graph handle.
  * @param entity_id  Entity identifier.
  * @return Pointer to internal entity (do NOT free), or NULL if not found.
+ *         The pointer is only stable while no other thread mutates the graph;
+ *         concurrent callers must use kg_get_entity_copy.
  */
 const GV_KGEntity *kg_get_entity(const GV_KnowledgeGraph *kg,
                                      uint64_t entity_id);
+
+/** @brief Deep copy of entity @p id into @p out (owned name, type, embedding, properties); 0 on success, -1 if missing or OOM. Release with kg_entity_free_copy. */
+int kg_get_entity_copy(GV_KnowledgeGraph *kg, uint64_t id, GV_KGEntity *out);
+
+/** @brief Release the heap members of an entity filled by kg_get_entity_copy and zero it. */
+void kg_entity_free_copy(GV_KGEntity *e);
+
+/** @brief Owned copy of string property @p key of entity @p id (gv_free the result), or NULL if missing or not a string. */
+char *kg_get_entity_prop_copy(GV_KnowledgeGraph *kg, uint64_t id, const char *key);
 
 /**
  * @brief Set (or overwrite) a property on an entity; setting "name" renames it.
@@ -381,9 +399,16 @@ int kg_remove_relation(GV_KnowledgeGraph *kg, uint64_t relation_id);
  * @param kg          Knowledge graph handle.
  * @param relation_id Relation identifier.
  * @return Pointer to internal relation (do NOT free), or NULL if not found.
+ *         Concurrent callers must use kg_get_relation_copy.
  */
 const GV_KGRelation *kg_get_relation(const GV_KnowledgeGraph *kg,
                                          uint64_t relation_id);
+
+/** @brief Deep copy of relation @p id into @p out (owned predicate and properties); 0 on success, -1 if missing or OOM. Release with kg_relation_free_copy. */
+int kg_get_relation_copy(GV_KnowledgeGraph *kg, uint64_t id, GV_KGRelation *out);
+
+/** @brief Release the heap members of a relation filled by kg_get_relation_copy and zero it. */
+void kg_relation_free_copy(GV_KGRelation *r);
 
 /**
  * @brief Set (or overwrite) a property on a relation.
@@ -846,7 +871,7 @@ int kg_query_reverse(const GV_KnowledgeGraph *kg, uint64_t object,
 const GV_GraphDB *kg_graph(const GV_KnowledgeGraph *kg);
 
 /**
- * @brief Save the knowledge graph as a "GVGR" v2 snapshot with a KG extension section.
+ * @brief Save the knowledge graph as a "GVGR" v3 snapshot with a KG extension section.
  *
  * @param kg    Knowledge graph handle.
  * @param path  File path.

@@ -101,17 +101,22 @@ typedef struct {
     float    *val;        /* pass-2 target (weighted) or NULL */
     size_t    base;       /* row start offset in pass-2 */
     int       weighted;
+    int       keep_parallel;
+    int       drop_self;
+    uint32_t  row;
 } CsrRowState;
 
 static void csr_count_cb(void *user, uint32_t j, float w) {
     CsrRowState *s = (CsrRowState *)user;
     (void)w;
-    if (s->stamp[j] != s->gen) { s->stamp[j] = s->gen; s->count++; }
+    if (s->drop_self && j == s->row) return;
+    if (s->keep_parallel || s->stamp[j] != s->gen) { s->stamp[j] = s->gen; s->count++; }
 }
 
 static void csr_fill_cb(void *user, uint32_t j, float w) {
     CsrRowState *s = (CsrRowState *)user;
-    if (s->stamp[j] != s->gen) {
+    if (s->drop_self && j == s->row) return;
+    if (s->keep_parallel || s->stamp[j] != s->gen) {
         s->stamp[j] = s->gen;
         size_t slot = s->base + s->count;
         s->pos[j] = slot;
@@ -125,8 +130,14 @@ static void csr_fill_cb(void *user, uint32_t j, float w) {
 
 GV_CSR *gv_csr_build(const GV_GraphDB *g, const GV_GAContext *ctx,
                      GV_CSRDir dir, int weighted) {
+    return gv_csr_build_ex(g, ctx, dir, weighted ? GV_CSR_WEIGHTED : 0);
+}
+
+GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
+                        GV_CSRDir dir, unsigned flags) {
     if (!g || !ctx) return NULL;
     size_t N = gv_ga_count(ctx);
+    int weighted = (flags & GV_CSR_WEIGHTED) != 0;
 
     /* Snapshot consistency: a pinned context already holds the graph read
      * lock for its whole lifetime; an external context needs us to take it
@@ -154,11 +165,14 @@ GV_CSR *gv_csr_build(const GV_GraphDB *g, const GV_GAContext *ctx,
     CsrRowState st;
     memset(&st, 0, sizeof(st));
     st.stamp = stamp; st.pos = pos; st.weighted = weighted;
+    st.keep_parallel = (flags & GV_CSR_KEEP_PARALLEL) != 0;
+    st.drop_self = (flags & GV_CSR_NO_SELF_LOOPS) != 0;
 
     /* Pass 1: count deduped nnz per row -> row_ptr. */
     for (size_t i = 0; i < N; i++) {
         st.gen = (uint64_t)i + 1;
         st.count = 0;
+        st.row = (uint32_t)i;
         csr_visit(g, ctx, gv_ga_id(ctx, i), dir, weighted, csr_count_cb, &st);
         m->row_ptr[i + 1] = m->row_ptr[i] + st.count;
     }
@@ -189,6 +203,7 @@ GV_CSR *gv_csr_build(const GV_GraphDB *g, const GV_GAContext *ctx,
         for (size_t i = 0; i < N; i++) {
             st.gen = (uint64_t)N + i + 2;  /* disjoint from pass-1 gens */
             st.count = 0;
+            st.row = (uint32_t)i;
             st.base = m->row_ptr[i];
             csr_visit(g, ctx, gv_ga_id(ctx, i), dir, weighted, csr_fill_cb, &st);
         }
@@ -369,7 +384,7 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
         if (!out->col_idx || (weighted && !out->val)) {
             gv_csr_free(out);
             gv_free(sc.stamp); gv_free(sc.pos);
-            graph_read_unlock(g);
+            if (external) graph_read_unlock(g);
             return -1;
         }
         /* fill pass: touched rows from live graph, rest copied verbatim */

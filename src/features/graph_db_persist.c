@@ -8,6 +8,7 @@
 #include "features/graph_db_internal.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 #include "gv_graph_persist.h"
 
 #include <stdlib.h>
@@ -128,7 +129,34 @@ static int read_props(FILE *f, uint32_t version, uint32_t count,
     return 0;
 }
 
-/** @brief Serialize @p g (GVGR v2) into @p f. Caller holds a lock. Returns 0 on success. */
+/** @brief Write the labels after the primary one as u32 count + str*. */
+static int write_extra_labels(FILE *f, char *const *labels, size_t count)
+{
+    uint32_t n = count > 1 ? (uint32_t)(count - 1) : 0;
+    if (write_u32(f, n) != 0) return -1;
+    for (uint32_t i = 0; i < n; i++)
+        if (write_string(f, labels[i + 1]) != 0) return -1;
+    return 0;
+}
+
+/** @brief Read u32 count + str* extra labels into a label array seeded with the primary label. */
+static int read_extra_labels(FILE *f, char ***labels, size_t *count, size_t *cap,
+                             GV_GraphDB *g, uint64_t node_id, int is_node)
+{
+    uint32_t n;
+    if (read_u32(f, &n) != 0) return -1;
+    for (uint32_t i = 0; i < n; i++) {
+        char *l = read_string(f);
+        if (!l) return -1;
+        int rc = gdb_labels_add(labels, count, cap, l);
+        if (rc == 0 && is_node && gdb_label_index_add(g, l, node_id) != 0) rc = -1;
+        gv_free(l);
+        if (rc < 0) return -1;
+    }
+    return 0;
+}
+
+/** @brief Serialize @p g (GVGR v3) into @p f. Caller holds a lock. Returns 0 on success. */
 static int graph_write_snapshot(const GV_GraphDB *g, FILE *f, const GV_GdbExtWriter *ext)
 {
     if (fwrite(GV_GRAPH_MAGIC, 1, GV_GRAPH_MAGIC_LEN, f) != GV_GRAPH_MAGIC_LEN)
@@ -145,6 +173,7 @@ static int graph_write_snapshot(const GV_GraphDB *g, FILE *f, const GV_GdbExtWri
             if (write_u64(f, e->node.node_id) != 0) return -1;
             if (write_string(f, e->node.label) != 0) return -1;
             if (write_props_typed(f, e->node.properties, e->node.prop_count) != 0) return -1;
+            if (write_extra_labels(f, e->node.labels, e->node.label_count) != 0) return -1;
         }
     }
 
@@ -156,6 +185,7 @@ static int graph_write_snapshot(const GV_GraphDB *g, FILE *f, const GV_GdbExtWri
             if (write_string(f, e->edge.label) != 0) return -1;
             if (write_f32(f, e->edge.weight) != 0) return -1;
             if (write_props_typed(f, e->edge.properties, e->edge.prop_count) != 0) return -1;
+            if (write_extra_labels(f, e->edge.labels, e->edge.label_count) != 0) return -1;
         }
     }
 
@@ -175,35 +205,50 @@ static int graph_write_snapshot(const GV_GraphDB *g, FILE *f, const GV_GdbExtWri
     return 0;
 }
 
+/** @brief Atomically write a snapshot of @p g to @p path; caller holds a lock. Returns 0 when durable. */
+static int snapshot_to(const GV_GraphDB *g, const char *path, const GV_GdbExtWriter *ext)
+{
+    GV_AtomicFile af;
+    FILE *f = gv_atomic_open(&af, path);
+    if (!f) return -1;
+    return gv_atomic_commit(&af, graph_write_snapshot(g, f, ext) == 0);
+}
+
+/** @brief Current size of an attached WAL stream, or -1. */
+static long wal_size(FILE *f)
+{
+    if (!f || fseek(f, 0, SEEK_END) != 0) return -1;
+    return ftell(f);
+}
+
 int gdb_save_ex(const GV_GraphDB *g, const char *path, const GV_GdbExtWriter *ext)
 {
     if (!g || !path) return -1;
     GV_GraphDB *mg = (GV_GraphDB *)g;
 
+    /* Serialize under the read lock only; the fsync and rename run unlocked. */
+    GV_AtomicFile af;
     graph_read_lock(g);
+    FILE *f = gv_atomic_open(&af, path);
+    int ok = f != NULL && graph_write_snapshot(g, f, ext) == 0;
     int is_wal_base = gv_gp_is_wal_of(g->wal_path, path);
+    FILE *wal = g->wal_file;
+    long covered = is_wal_base ? wal_size(wal) : -1;
     graph_read_unlock(g);
-    if (is_wal_base) {
-        pthread_rwlock_wrlock(&mg->rwlock);
-        is_wal_base = gv_gp_is_wal_of(g->wal_path, path);
-    } else {
-        graph_read_lock(g);
-    }
+    if (!f) return -1;
+    if (gv_atomic_commit(&af, ok) != 0) return -1;
+    if (!is_wal_base || !wal) return 0;
 
-    GV_GpSnapshot snap;
-    int rc = -1;
-    if (gv_gp_snapshot_begin(&snap, path) == 0) {
-        if (graph_write_snapshot(g, snap.f, ext) != 0) {
-            gv_gp_snapshot_abort(&snap);
-        } else if (gv_gp_snapshot_commit(&snap) == 0) {
-            rc = 0;
-            if (is_wal_base && g->wal_file && gv_gp_wal_truncate(g->wal_file) != 0)
-                rc = -1;
-        }
+    /* Checkpoint: drop the WAL only if nothing was appended since the snapshot was
+     * taken; otherwise re-snapshot under the write lock so no logged record is lost. */
+    pthread_rwlock_wrlock(&mg->rwlock);
+    int rc = 0;
+    if (mg->wal_file && gv_gp_is_wal_of(mg->wal_path, path)) {
+        if (mg->wal_file != wal || covered < 0 || wal_size(mg->wal_file) != covered)
+            rc = snapshot_to(g, path, ext);
+        if (rc == 0 && gv_gp_wal_truncate(mg->wal_file) != 0) rc = -1;
     }
-
-    if (is_wal_base) pthread_rwlock_unlock(&mg->rwlock);
-    else graph_read_unlock(g);
+    pthread_rwlock_unlock(&mg->rwlock);
     return rc;
 }
 
@@ -216,7 +261,8 @@ GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
 {
     uint32_t version;
     if (read_u32(f, &version) != 0 ||
-        (version != GV_GRAPH_VERSION && version != GV_GRAPH_VERSION_V1))
+        (version != GV_GRAPH_VERSION && version != GV_GRAPH_VERSION_V2 &&
+         version != GV_GRAPH_VERSION_V1))
         return NULL;
 
     uint64_t node_count, edge_count, next_node_id, next_edge_id;
@@ -255,9 +301,14 @@ GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
         }
         entry->node.node_id = nid;
         entry->node.label = label;
-        if (read_props(f, version, prop_count, &entry->node.properties,
+        if (gdb_labels_add(&entry->node.labels, &entry->node.label_count,
+                           &entry->node.label_cap, label) < 0 ||
+            gdb_label_index_add(g, label, nid) != 0 ||
+            read_props(f, version, prop_count, &entry->node.properties,
                        &entry->node.prop_count) != 0 ||
-            gdb_label_index_add(g, label, nid) != 0) {
+            (version >= 3 &&
+             read_extra_labels(f, &entry->node.labels, &entry->node.label_count,
+                               &entry->node.label_cap, g, nid, 1) != 0)) {
             gdb_node_pool_free(g, entry);
             goto load_fail;
         }
@@ -293,8 +344,13 @@ GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
         entry->edge.target_id = tgt_id;
         entry->edge.label = label;
         entry->edge.weight = weight;
-        if (read_props(f, version, prop_count, &entry->edge.properties,
-                       &entry->edge.prop_count) != 0) {
+        if (gdb_labels_add(&entry->edge.labels, &entry->edge.label_count,
+                           &entry->edge.label_cap, label) < 0 ||
+            read_props(f, version, prop_count, &entry->edge.properties,
+                       &entry->edge.prop_count) != 0 ||
+            (version >= 3 &&
+             read_extra_labels(f, &entry->edge.labels, &entry->edge.label_count,
+                               &entry->edge.label_cap, g, eid, 0) != 0)) {
             gdb_edge_pool_free(g, entry);
             goto load_fail;
         }

@@ -95,6 +95,28 @@ int graph_dist_khop_multi(GV_GraphNeighborFn fetch, void *fetch_ctx,
                           size_t k, size_t min_hops,
                           uint64_t *out_ids, size_t max_out);
 
+/**
+ * @brief Fetch the neighbours of every node in @p nodes in one call.
+ *
+ * The callback allocates @p *ids_out with gv_alloc (the caller frees it) and
+ * sets, for each node i, @p start[i] and @p count[i] (count <= @p max_per_node)
+ * describing its slice of @p *ids_out. Unreachable nodes report count 0.
+ * @return 0 on success, -1 on error.
+ */
+typedef int (*GV_GraphNeighborBatchFn)(const uint64_t *nodes, size_t n,
+                                       size_t max_per_node, uint64_t **ids_out,
+                                       size_t *start, size_t *count, void *ctx);
+
+/**
+ * @brief Multi-source k-hop BFS whose neighbour source answers a whole frontier
+ *        per call, so a remote partition costs one round trip per hop.
+ * @return Number of node ids written, or -1 on error.
+ */
+int graph_dist_khop_multi_batch(GV_GraphNeighborBatchFn fetch, void *fetch_ctx,
+                                size_t max_nodes, const uint64_t *starts, size_t n_starts,
+                                size_t k, size_t min_hops,
+                                uint64_t *out_ids, size_t max_out);
+
 #ifdef __cplusplus
 }
 #endif

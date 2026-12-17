@@ -442,6 +442,62 @@ static int test_limit_output(void)
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestEntry;
 
+static int test_load_hardening(void)
+{
+    char path[256];
+    gv_test_make_temp_path(path, sizeof(path), "test_prop_idx_hard", ".bin");
+
+    GV_PropValue empty = gv_prop_string("");
+    GV_GraphPropIndex *idx = graph_prop_index_create();
+    ASSERT(graph_prop_index_add_node(idx, "", empty, 5) == 0, "empty key and value");
+    FILE *f = fopen(path, "wb");
+    ASSERT(f && graph_prop_index_save(idx, f) == 0, "save");
+    fclose(f);
+    graph_prop_index_destroy(idx);
+
+    f = fopen(path, "rb");
+    GV_GraphPropIndex *loaded = NULL;
+    ASSERT(f && graph_prop_index_load(&loaded, f) == 0, "load empty key");
+    fclose(f);
+    uint64_t ids[2];
+    ASSERT(graph_prop_index_find_exact(loaded, "", empty, ids, 2) == 1 && ids[0] == 5,
+           "empty key found after load");
+    graph_prop_index_destroy(loaded);
+    gv_prop_free(&empty);
+
+    /* cap=1 cnt=1, occupied slot, STRING value with length 0xFFFFFFFF. */
+    unsigned char bad[64];
+    size_t n = 0;
+    uint64_t cap = 1, cnt = 1;
+    int occ = 1, type = GV_PROP_STRING;
+    uint32_t hash = 0, len = 0xFFFFFFFFu;
+    memcpy(bad + n, &cap, 8); n += 8;
+    memcpy(bad + n, &cnt, 8); n += 8;
+    memcpy(bad + n, &occ, sizeof(int)); n += sizeof(int);
+    memcpy(bad + n, &hash, 4); n += 4;
+    memcpy(bad + n, &type, sizeof(int)); n += sizeof(int);
+    memcpy(bad + n, &len, 4); n += 4;
+    f = fopen(path, "wb");
+    fwrite(bad, 1, n, f);
+    fclose(f);
+    f = fopen(path, "rb");
+    loaded = NULL;
+    ASSERT(graph_prop_index_load(&loaded, f) != 0, "oversized string length rejected");
+    fclose(f);
+
+    /* Huge slot count against a tiny file. */
+    cap = (uint64_t)1 << 40;
+    memcpy(bad, &cap, 8);
+    f = fopen(path, "wb");
+    fwrite(bad, 1, 16, f);
+    fclose(f);
+    f = fopen(path, "rb");
+    ASSERT(graph_prop_index_load(&loaded, f) != 0, "oversized capacity rejected");
+    fclose(f);
+    remove(path);
+    return 0;
+}
+
 int main(void)
 {
     TestEntry tests[] = {
@@ -458,6 +514,7 @@ int main(void)
         {"edge index",         test_edge_index},
         {"persistence",        test_persistence},
         {"stress",             test_stress},
+        {"load hardening",     test_load_hardening},
     };
 
     int total = (int)(sizeof(tests) / sizeof(tests[0]));

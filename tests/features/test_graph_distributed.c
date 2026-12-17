@@ -90,6 +90,25 @@ static int test_typed_traversal(void) {
     return 0;
 }
 
+/* Every node fans out to 200 fresh ids, far more distinct ids than max_nodes;
+ * the visited set must grow instead of probing a full table forever. */
+static int fanout_fetch(uint64_t node_id, uint64_t *out, size_t max, void *ctx) {
+    (void)ctx;
+    size_t n = max < 200 ? max : 200;
+    for (size_t j = 0; j < n; j++) out[j] = node_id * 1000 + j + 1;
+    return (int)n;
+}
+
+static int test_visited_set_grows(void) {
+    uint64_t out[4096];
+    int n = graph_dist_khop_fetch(fanout_fetch, NULL, 16, 1, 3, 0, out, 4096);
+    ASSERT(n > 64, "traversal with more distinct ids than max_nodes terminates");
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++)
+            ASSERT(out[i] != out[j], "emitted ids are distinct");
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -97,6 +116,7 @@ int main(void) {
     TestCase tests[] = {
         {"Testing cross_partition_khop...", test_cross_partition_khop},
         {"Testing typed_traversal...", test_typed_traversal},
+        {"Testing visited_set_grows...", test_visited_set_grows},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

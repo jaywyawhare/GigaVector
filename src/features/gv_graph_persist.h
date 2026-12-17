@@ -32,66 +32,6 @@ static inline int gv_gp_is_wal_of(const char *wal_path, const char *snapshot_pat
            strcmp(wal_path + pl, ".wal") == 0;
 }
 
-typedef struct {
-    FILE *f;
-    char *tmp_path;
-    const char *path;
-} GV_GpSnapshot;
-
-/** @brief Open the temp file for a snapshot of @p path. Returns 0 on success. */
-static inline int gv_gp_snapshot_begin(GV_GpSnapshot *s, const char *path)
-{
-    s->f = NULL;
-    s->path = path;
-    size_t need = strlen(path) + 5;
-    s->tmp_path = (char *)gv_alloc(need);
-    if (!s->tmp_path) return -1;
-    snprintf(s->tmp_path, need, "%s.tmp", path);
-    s->f = fopen(s->tmp_path, "wb");
-    if (!s->f) {
-        gv_free(s->tmp_path);
-        s->tmp_path = NULL;
-        return -1;
-    }
-    return 0;
-}
-
-/** @brief Discard a snapshot in progress and remove its temp file. */
-static inline void gv_gp_snapshot_abort(GV_GpSnapshot *s)
-{
-    if (s->f) fclose(s->f);
-    if (s->tmp_path) {
-        remove(s->tmp_path);
-        gv_free(s->tmp_path);
-    }
-    s->f = NULL;
-    s->tmp_path = NULL;
-}
-
-/** @brief Flush, fsync and atomically publish the snapshot. Returns 0 on success. */
-static inline int gv_gp_snapshot_commit(GV_GpSnapshot *s)
-{
-    int bad = fflush(s->f) != 0;
-#ifndef _WIN32
-    if (!bad) bad = fsync(fileno(s->f)) != 0;
-#else
-    if (!bad) bad = _commit(_fileno(s->f)) != 0;
-#endif
-    if (bad) {
-        gv_gp_snapshot_abort(s);
-        return -1;
-    }
-    int crc = fclose(s->f);
-    s->f = NULL;
-    if (crc != 0 || gv_rename_replace(s->tmp_path, s->path) != 0) {
-        gv_gp_snapshot_abort(s);
-        return -1;
-    }
-    gv_free(s->tmp_path);
-    s->tmp_path = NULL;
-    return gv_fsync_parent_dir(s->path);
-}
-
 /** @brief Truncate an attached WAL to zero length in place and fsync it. Returns 0 on success. */
 static inline int gv_gp_wal_truncate(FILE *f)
 {
@@ -111,9 +51,27 @@ static inline int gv_gp_wal_truncate(FILE *f)
 typedef void (*GV_GpApplyFn)(void *ctx, uint8_t op, const uint8_t *p,
                              const uint8_t *end);
 
+/** @brief Apply the plain frames packed in a TXN payload; stops at the first malformed frame. */
+static inline void gv_gp_apply_txn(const uint8_t *p, size_t len, GV_GpApplyFn apply, void *ctx)
+{
+    size_t off = 0;
+    while (len - off >= 5) {
+        uint32_t plen = 0;
+        for (int i = 0; i < 4; i++) plen |= (uint32_t)p[off + 1 + i] << (8 * i);
+        if ((size_t)plen > len - off - 5) return;
+        apply(ctx, p[off], p + off + 5, p + off + 5 + plen);
+        off += 5 + (size_t)plen;
+    }
+}
+
 /**
- * @brief Replay every complete [op][u32 len][payload] record of @p f through @p apply.
- * @param valid_end byte length of the prefix before the first torn record
+ * @brief Replay every complete record of @p f through @p apply.
+ *
+ * Legacy frames [op][u32 len][payload] are applied as read. Checksummed frames
+ * [op|0x80][u32 len][u32 crc][payload] are applied only when the CRC matches; a
+ * mismatch is treated like a torn tail and ends the replay. TXN frames apply
+ * their packed records all together or not at all.
+ * @param valid_end byte length of the prefix before the first torn or corrupt record
  * @return 0, or -1 on read/allocation failure
  */
 static inline int gv_gp_wal_replay(FILE *f, GV_GpApplyFn apply, void *ctx,
@@ -129,11 +87,14 @@ static inline int gv_gp_wal_replay(FILE *f, GV_GpApplyFn apply, void *ctx,
     long off = 0;
     int rc = 0;
     for (;;) {
-        uint8_t hdr[5];
+        uint8_t hdr[GV_WAL_CRC_HDR];
         if (total - off < 5 || fread(hdr, 1, 5, f) != 5) break;
+        int crc_frame = (hdr[0] & GV_WAL_FRAME_CRC) != 0;
+        long hlen = crc_frame ? (long)GV_WAL_CRC_HDR : 5;
+        if (crc_frame && (total - off < hlen || fread(hdr + 5, 1, 4, f) != 4)) break;
         uint32_t plen = 0;
         for (int i = 0; i < 4; i++) plen |= (uint32_t)hdr[1 + i] << (8 * i);
-        if ((uint64_t)plen > (uint64_t)(total - off - 5)) break;
+        if ((uint64_t)plen > (uint64_t)(total - off - hlen)) break;
         if (plen > cap) {
             uint8_t *nb = (uint8_t *)gv_realloc(buf, plen);
             if (!nb) { rc = -1; break; }
@@ -141,8 +102,15 @@ static inline int gv_gp_wal_replay(FILE *f, GV_GpApplyFn apply, void *ctx,
             cap = plen;
         }
         if (plen && fread(buf, 1, plen, f) != plen) break;
-        apply(ctx, hdr[0], buf, buf + plen);
-        off += 5 + (long)plen;
+        if (crc_frame) {
+            if (!gv_wal_crc_ok(hdr, buf, plen)) break;
+            uint8_t op = (uint8_t)(hdr[0] & ~GV_WAL_FRAME_CRC);
+            if (op == GV_WAL_OP_TXN) gv_gp_apply_txn(buf, plen, apply, ctx);
+            else apply(ctx, op, buf, buf + plen);
+        } else {
+            apply(ctx, hdr[0], buf, buf + plen);
+        }
+        off += hlen + (long)plen;
     }
     gv_free(buf);
     *valid_end = off;

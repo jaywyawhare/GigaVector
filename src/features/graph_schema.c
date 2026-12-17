@@ -235,6 +235,57 @@ static const GV_PropValue *find_prop(const char **keys, const GV_PropValue *vals
     return NULL;
 }
 
+/** @brief Check one constraint against a property set; 0 when satisfied. */
+static int validate_constraints_one(const GV_SchemaConstraint *c, const char *label,
+                                    int is_node, const char **prop_keys,
+                                    const GV_PropValue *prop_values, size_t prop_count,
+                                    char *error_buf, size_t error_buf_len) {
+    const GV_PropValue *val = find_prop(prop_keys, prop_values, prop_count, c->property_key);
+    const char *kind = is_node ? "node" : "edge";
+    switch (c->type) {
+    case GV_SCHEMA_CONSTRAINT_REQUIRED:
+        if (!val) {
+            if (error_buf && error_buf_len > 0)
+                snprintf(error_buf, error_buf_len, "property '%s' is required on %s label '%s'",
+                         c->property_key, kind, label);
+            return -1;
+        }
+        break;
+    case GV_SCHEMA_CONSTRAINT_TYPE:
+        if (val && val->type != c->expected_type) {
+            if (error_buf && error_buf_len > 0)
+                snprintf(error_buf, error_buf_len, "property '%s' on %s label '%s' has wrong type",
+                         c->property_key, kind, label);
+            return -1;
+        }
+        break;
+    case GV_SCHEMA_CONSTRAINT_RANGE_INT:
+        if (val && val->type == GV_PROP_INT64 &&
+            (val->as.i < c->int_min || val->as.i > c->int_max)) {
+            if (error_buf && error_buf_len > 0)
+                snprintf(error_buf, error_buf_len,
+                         "property '%s' on %s label '%s': value %lld out of range [%lld, %lld]",
+                         c->property_key, kind, label, (long long)val->as.i,
+                         (long long)c->int_min, (long long)c->int_max);
+            return -1;
+        }
+        break;
+    case GV_SCHEMA_CONSTRAINT_RANGE_FLOAT:
+        if (val && val->type == GV_PROP_FLOAT64 &&
+            !(val->as.f >= c->float_min && val->as.f <= c->float_max)) {
+            if (error_buf && error_buf_len > 0)
+                snprintf(error_buf, error_buf_len,
+                         "property '%s' on %s label '%s': value %g out of range [%g, %g]",
+                         c->property_key, kind, label, val->as.f, c->float_min, c->float_max);
+            return -1;
+        }
+        break;
+    case GV_SCHEMA_CONSTRAINT_UNIQUE:
+        break;
+    }
+    return 0;
+}
+
 static int validate_constraints(const GV_GraphSchema *schema, const char *label,
                                 int is_node, const char **prop_keys,
                                 const GV_PropValue *prop_values, size_t prop_count,
@@ -243,59 +294,9 @@ static int validate_constraints(const GV_GraphSchema *schema, const char *label,
     for (size_t i = 0; i < schema->constraint_count; i++) {
         const GV_SchemaConstraint *c = &schema->constraints[i];
         if (c->is_node != is_node || strcmp(c->label, label) != 0) continue;
-
-        const GV_PropValue *val = find_prop(prop_keys, prop_values, prop_count,
-                                            c->property_key);
-        switch (c->type) {
-        case GV_SCHEMA_CONSTRAINT_REQUIRED:
-            if (!val) {
-                if (error_buf && error_buf_len > 0) {
-                    snprintf(error_buf, error_buf_len,
-                             "property '%s' is required on %s label '%s'",
-                             c->property_key, is_node ? "node" : "edge", label);
-                }
-                ok = 0;
-            }
-            break;
-        case GV_SCHEMA_CONSTRAINT_TYPE:
-            if (val && val->type != c->expected_type) {
-                if (error_buf && error_buf_len > 0) {
-                    snprintf(error_buf, error_buf_len,
-                             "property '%s' on %s label '%s' has wrong type",
-                             c->property_key, is_node ? "node" : "edge", label);
-                }
-                ok = 0;
-            }
-            break;
-        case GV_SCHEMA_CONSTRAINT_RANGE_INT:
-            if (val && val->type == GV_PROP_INT64) {
-                if (val->as.i < c->int_min || val->as.i > c->int_max) {
-                    if (error_buf && error_buf_len > 0) {
-                        snprintf(error_buf, error_buf_len,
-                                 "property '%s' on %s label '%s': value %ld out of range [%ld, %ld]",
-                                 c->property_key, is_node ? "node" : "edge", label,
-                                 (long)val->as.i, (long)c->int_min, (long)c->int_max);
-                    }
-                    ok = 0;
-                }
-            }
-            break;
-        case GV_SCHEMA_CONSTRAINT_RANGE_FLOAT:
-            if (val && val->type == GV_PROP_FLOAT64) {
-                if (val->as.f < c->float_min || val->as.f > c->float_max) {
-                    if (error_buf && error_buf_len > 0) {
-                        snprintf(error_buf, error_buf_len,
-                                 "property '%s' on %s label '%s': value %g out of range [%g, %g]",
-                                 c->property_key, is_node ? "node" : "edge", label,
-                                 val->as.f, c->float_min, c->float_max);
-                    }
-                    ok = 0;
-                }
-            }
-            break;
-        case GV_SCHEMA_CONSTRAINT_UNIQUE:
-            break;
-        }
+        if (validate_constraints_one(c, label, is_node, prop_keys, prop_values, prop_count,
+                                     error_buf, error_buf_len) != 0)
+            ok = 0;
     }
     return ok ? 0 : -1;
 }
@@ -320,6 +321,38 @@ int graph_schema_validate_edge(const GV_GraphSchema *schema,
     if (!schema || !label) return -1;
     return validate_constraints(schema, label, 0, prop_keys, prop_values,
                                 prop_count, error_buf, error_buf_len);
+}
+
+int graph_schema_validate_prop(const GV_GraphSchema *schema, const char *label,
+                               int is_node, const char *prop_key, GV_PropValue value,
+                               char *error_buf, size_t error_buf_len) {
+    if (!schema || !label || !prop_key) return -1;
+    for (size_t i = 0; i < schema->constraint_count; i++) {
+        const GV_SchemaConstraint *c = &schema->constraints[i];
+        if (c->is_node != is_node || strcmp(c->label, label) != 0 ||
+            strcmp(c->property_key, prop_key) != 0)
+            continue;
+        if (c->type == GV_SCHEMA_CONSTRAINT_REQUIRED || c->type == GV_SCHEMA_CONSTRAINT_UNIQUE)
+            continue;
+        const char *key = prop_key;
+        if (validate_constraints_one(c, label, is_node, &key, &value, 1,
+                                     error_buf, error_buf_len) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+int graph_schema_has_constraint(const GV_GraphSchema *schema, const char *label,
+                                const char *prop_key, int is_node,
+                                GV_SchemaConstraintType type) {
+    if (!schema || !label || !prop_key) return 0;
+    for (size_t i = 0; i < schema->constraint_count; i++) {
+        const GV_SchemaConstraint *c = &schema->constraints[i];
+        if (c->type == type && c->is_node == is_node && strcmp(c->label, label) == 0 &&
+            strcmp(c->property_key, prop_key) == 0)
+            return 1;
+    }
+    return 0;
 }
 
 static int unique_resize(GV_GraphSchema *schema) {
@@ -430,6 +463,27 @@ int graph_schema_unregister_unique(GV_GraphSchema *schema, const char *label,
     gv_prop_free(&e->value);
     memset(e, 0, sizeof(*e));
     schema->unique_count--;
+    size_t mask = schema->unique_cap - 1;
+    size_t hole = idx;
+    for (size_t j = (idx + 1) & mask; schema->unique_set[j].occupied; j = (j + 1) & mask) {
+        size_t home = schema->unique_set[j].hash & mask;
+        if (((j - home) & mask) >= ((j - hole) & mask)) {
+            schema->unique_set[hole] = schema->unique_set[j];
+            memset(&schema->unique_set[j], 0, sizeof(UniqueEntry));
+            hole = j;
+        }
+    }
+    return 0;
+}
+
+int graph_schema_unique_owner(const GV_GraphSchema *schema, const char *label,
+                              const char *prop_key, int is_node, GV_PropValue value,
+                              uint64_t *owner) {
+    if (!schema || !label || !prop_key) return -1;
+    uint64_t h = compute_unique_hash(label, prop_key, is_node, value);
+    size_t idx;
+    if (unique_find_for_value(schema, h, label, prop_key, is_node, value, &idx) != 0) return -1;
+    if (owner) *owner = schema->unique_set[idx].entity_id;
     return 0;
 }
 
@@ -468,10 +522,21 @@ static int write_string(FILE *f, const char *s) {
     return 0;
 }
 
+/** @brief Bytes left in @p f after the current position, or -1 when unknown. */
+static long remaining_bytes(FILE *f) {
+    long cur = ftell(f);
+    if (cur < 0 || fseek(f, 0, SEEK_END) != 0) return -1;
+    long end = ftell(f);
+    if (end < 0 || fseek(f, cur, SEEK_SET) != 0) return -1;
+    return end - cur;
+}
+
 static char *read_string(FILE *f) {
     size_t len;
     if (fread(&len, sizeof(len), 1, f) != 1) return NULL;
     if (len == 0) return gv_strdup("");
+    long left = remaining_bytes(f);
+    if (left < 0 || len > (size_t)left) return NULL;
     char *buf = gv_alloc(len + 1);
     if (!buf) return NULL;
     if (fread(buf, 1, len, f) != len) { gv_free(buf); return NULL; }
@@ -519,6 +584,8 @@ int graph_schema_load(GV_GraphSchema **schema, FILE *in) {
 
     size_t count;
     if (fread(&count, sizeof(count), 1, in) != 1) { graph_schema_destroy(s); return -1; }
+    long left = remaining_bytes(in);
+    if (left < 0 || count > (size_t)left / 4) { graph_schema_destroy(s); return -1; }
 
     for (size_t i = 0; i < count; i++) {
         uint32_t type_u;
@@ -539,6 +606,9 @@ int graph_schema_load(GV_GraphSchema **schema, FILE *in) {
         if (fread(&int_max, sizeof(int_max), 1, in) != 1) { gv_free(label); gv_free(pkey); graph_schema_destroy(s); return -1; }
         if (fread(&float_min, sizeof(float_min), 1, in) != 1) { gv_free(label); gv_free(pkey); graph_schema_destroy(s); return -1; }
         if (fread(&float_max, sizeof(float_max), 1, in) != 1) { gv_free(label); gv_free(pkey); graph_schema_destroy(s); return -1; }
+        if (type_u > (uint32_t)GV_SCHEMA_CONSTRAINT_RANGE_FLOAT || etype > (uint32_t)GV_PROP_BLOB) {
+            gv_free(label); gv_free(pkey); graph_schema_destroy(s); return -1;
+        }
 
         if (s->constraint_count == s->constraint_cap) {
             size_t new_cap = s->constraint_cap * 2;

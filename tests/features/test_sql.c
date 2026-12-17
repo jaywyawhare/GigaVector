@@ -700,6 +700,71 @@ static int test_distinct(void) {
     return 0;
 }
 
+static int test_distinct_before_limit(void) {
+    GV_Database *db = create_grouped_db();
+    GV_SQLEngine *eng = sql_create(db);
+    ASSERT(db && eng, "setup");
+    GV_SQLResult r;
+
+    memset(&r, 0, sizeof(r));
+    ASSERT(sql_execute(eng, "SELECT DISTINCT category FROM vectors ORDER BY score LIMIT 2", &r) == 0,
+           "DISTINCT ORDER BY LIMIT should succeed");
+    ASSERT(r.row_count == 2, "LIMIT applies after DISTINCT: two distinct rows");
+    ASSERT(strcmp(r.column_values[0], "science") == 0, "lowest score first");
+    ASSERT(strcmp(r.column_values[1], "tech") == 0, "second distinct value kept");
+    sql_free_result(&r);
+
+    memset(&r, 0, sizeof(r));
+    ASSERT(sql_execute(eng, "SELECT DISTINCT category FROM vectors ORDER BY score LIMIT 5 OFFSET 1", &r) == 0,
+           "DISTINCT OFFSET should succeed");
+    ASSERT(r.row_count == 1, "OFFSET applies after DISTINCT");
+    ASSERT(strcmp(r.column_values[0], "tech") == 0, "offset skips first distinct row");
+    sql_free_result(&r);
+
+    sql_destroy(eng); db_close(db);
+    return 0;
+}
+
+static int sql_count_rows(GV_SQLEngine *eng, const char *q) {
+    GV_SQLResult r;
+    memset(&r, 0, sizeof(r));
+    if (sql_execute(eng, q, &r) != 0) return -1;
+    int n = (int)r.row_count;
+    sql_free_result(&r);
+    return n;
+}
+
+static int test_like_wildcards(void) {
+    GV_Database *db = create_grouped_db();
+    GV_SQLEngine *eng = sql_create(db);
+    ASSERT(db && eng, "setup");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category LIKE 'sc_ence'") == 3, "underscore matches one char");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category LIKE '%ci%n%'") == 3, "inner percent");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category LIKE 's%e'") == 3, "prefix and suffix around percent");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category LIKE 't__h'") == 2, "two underscores");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category LIKE 't_h'") == 0, "underscore is exactly one char");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category LIKE '%'") == 5, "lone percent matches all");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category LIKE 'tech%'") == 2, "trailing percent");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category LIKE 'x%'") == 0, "no match");
+    sql_destroy(eng); db_close(db);
+    return 0;
+}
+
+static int test_string_escapes(void) {
+    GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "db open");
+    float v[DIM] = {1.0f, 0.0f, 0.0f, 0.0f};
+    db_add_vector_with_metadata(db, v, DIM, "category", "it's");
+    GV_SQLEngine *eng = sql_create(db);
+    ASSERT(eng != NULL, "engine");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category = 'it''s'") == 1, "doubled quote");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category = 'it\\'s'") == 1, "backslash-escaped quote");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category = \"it's\"") == 1, "double-quoted literal");
+    ASSERT(sql_count_rows(eng, "SELECT * FROM vectors WHERE category = 'its'") == 0, "plain literal mismatch");
+    sql_destroy(eng); db_close(db);
+    return 0;
+}
+
 static GV_Database *create_skewed_db(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     if (!db) return NULL;
@@ -880,6 +945,9 @@ int main(void) {
         {"Testing sql GROUP BY / HAVING...", test_group_by},
         {"Testing sql multi-aggregate without GROUP BY...", test_multi_aggregate_no_group},
         {"Testing sql DISTINCT...", test_distinct},
+        {"Testing sql DISTINCT before ORDER/LIMIT...", test_distinct_before_limit},
+        {"Testing sql LIKE wildcards...", test_like_wildcards},
+        {"Testing sql string escapes...", test_string_escapes},
         {"Testing sql INSERT...", test_insert},
         {"Testing sql ANN + WHERE returns k...", test_ann_where_returns_k},
         {"Testing sql WHERE metadata-index pushdown...", test_where_index_pushdown},

@@ -328,6 +328,24 @@ static int test_mixed_entity_types(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
+static int test_unique_unregister_keeps_probe_chain(void) {
+    GV_GraphSchema *s = graph_schema_create();
+    ASSERT(s != NULL, "create");
+    for (int64_t i = 0; i < 200; i++)
+        ASSERT(graph_schema_register_unique(s, "P", "k", 1, gv_prop_int64(i), (uint64_t)i) == 0,
+               "register");
+    for (int64_t i = 0; i < 200; i += 2)
+        ASSERT(graph_schema_unregister_unique(s, "P", "k", 1, gv_prop_int64(i)) == 0, "unregister");
+    for (int64_t i = 1; i < 200; i += 2) {
+        uint64_t owner = 0;
+        ASSERT(graph_schema_unique_owner(s, "P", "k", 1, gv_prop_int64(i), &owner) == 0 &&
+               owner == (uint64_t)i, "survivor still reachable after deletions");
+    }
+    ASSERT(graph_schema_check_unique(s, "P", "k", 1, gv_prop_int64(4)) == 1, "removed value free");
+    graph_schema_destroy(s);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing create/destroy...", test_create_destroy},
@@ -344,6 +362,7 @@ int main(void) {
         {"Testing combined constraints...", test_multiple_constraints_combined},
         {"Testing uniqueness growth...", test_uniqueness_growth},
         {"Testing mixed entity types...", test_mixed_entity_types},
+        {"Testing unique unregister probe chain...", test_unique_unregister_keeps_probe_chain},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

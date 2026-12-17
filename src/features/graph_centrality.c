@@ -48,127 +48,87 @@ static int scores_alloc(const GV_GAContext *ctx, size_t N, GV_GraphNodeScores *o
     return 0;
 }
 
-/* Clamp a (possibly negative) edge weight to a non-negative double. */
+/** @brief Clamp a (possibly negative) edge weight to a non-negative double. */
 static double clamp_w(float w) {
     double d = (double)w;
     return d < 0.0 ? 0.0 : d;
 }
 
-/* Indexed min-heap (struct + init/free/swap/sift/pop) lives in graph_minheap.h.
- * Insert-or-update: set key[node]=k unconditionally and (re)position it. */
-static void mh_push(MinHeap *h, size_t node, double k) {
-    h->key[node] = k;
-    if (h->pos[node] == (size_t)-1) {
-        h->idx[h->size] = node;
-        h->pos[node] = h->size;
-        h->size++;
-        mh_sift_up(h, h->pos[node]);
-    } else {
-        mh_sift_up(h, h->pos[node]);
-        mh_sift_down(h, h->pos[node]);
-    }
+/**
+ * @brief Adjacency for the path-based centralities, built once per call: out-edges
+ *        (directed) or out+in edges (undirected), parallel edges kept as separate
+ *        transitions, raw weights when @p weighted.
+ */
+static GV_CSR *centrality_adj(const GV_GraphDB *g, const GV_GAContext *ctx,
+                              int weighted, int directed) {
+    return gv_csr_build_ex(g, ctx, directed ? GV_CSR_OUT : GV_CSR_UNDIRECTED,
+                           (weighted ? GV_CSR_WEIGHTED : 0u) | GV_CSR_KEEP_PARALLEL);
 }
 
-/* ── Adjacency iteration ─────────────────────────────────────────────────────
- * Visitor abstraction over a node's neighbours. When `directed` is set we walk
- * out_edges only; otherwise we walk out_edges + in_edges (the undirected union,
- * counting parallel edges as separate transitions - fine for these algorithms).
- * The callback receives the neighbour's dense index and the clamped weight. */
-
-typedef void (*neighbor_fn)(size_t nb_idx, double w, void *user);
-
-static void for_each_neighbor(const GV_GraphDB *g, const GV_GAContext *ctx,
-                              uint64_t node_id, int directed,
-                              neighbor_fn cb, void *user) {
-    (void)g;
-    const GV_GraphNode *n = gv_ga_node(ctx, node_id);
-    if (!n) return;
-    for (size_t k = 0; k < n->out_count; k++) {
-        size_t nb = gv_ga_index(ctx, n->out_edges[k].neighbor_id);
-        if (nb == (size_t)-1) continue;
-        const GV_GraphEdge *e = gv_ga_edge(ctx, n->out_edges[k].edge_id);
-        double w = e ? clamp_w(e->weight) : 1.0;
-        cb(nb, w, user);
-    }
-    if (!directed) {
-        for (size_t k = 0; k < n->in_count; k++) {
-            size_t nb = gv_ga_index(ctx, n->in_edges[k].neighbor_id);
-            if (nb == (size_t)-1) continue;
-            const GV_GraphEdge *e = gv_ga_edge(ctx, n->in_edges[k].edge_id);
-            double w = e ? clamp_w(e->weight) : 1.0;
-            cb(nb, w, user);
-        }
-    }
-}
-
-/* ── Single-source shortest path (BFS for unweighted, Dijkstra for weighted) ──
- * Fills dist[N] with distances from `src` (INFINITY if unreachable). Returns
- * 0 on success, -1 on allocation failure. Uses the heap only when weighted. */
-
-typedef struct {
-    const GV_GraphDB *g;
-    const GV_GAContext *ctx;
-    /* Dijkstra relaxation context */
-    double *dist;
-    MinHeap *heap;
-    size_t   u;
-} SSSPCtx;
-
-static void sssp_relax_cb(size_t nb, double w, void *user) {
-    SSSPCtx *s = (SSSPCtx *)user;
-    double nd = s->dist[s->u] + w;
-    if (nd < s->dist[nb]) {
-        s->dist[nb] = nd;
-        mh_push(s->heap, nb, nd);
-    }
-}
-
-static int sssp(const GV_GraphDB *g, const GV_GAContext *ctx, size_t N,
-                size_t src, int weighted, int directed, double *dist) {
+/** @brief Distances from @p src over @p A into dist[N] (INFINITY if unreachable), using caller scratch. */
+static void sssp(const GV_CSR *A, size_t N, size_t src, int weighted,
+                 double *dist, size_t *queue, MinHeap *heap) {
+    const size_t *rp = A->row_ptr;
+    const uint32_t *ci = A->col_idx;
     for (size_t i = 0; i < N; i++) dist[i] = INFINITY;
     dist[src] = 0.0;
 
     if (!weighted) {
-        /* BFS: a simple ring queue over dense indices. */
-        size_t *q = (size_t *)gv_alloc(N * sizeof(size_t));
-        if (!q) return -1;
         size_t head = 0, tail = 0;
-        q[tail++] = src;
+        queue[tail++] = src;
         while (head < tail) {
-            size_t u = q[head++];
-            const GV_GraphNode *n = gv_ga_node(ctx, gv_ga_id(ctx, u));
-            if (!n) continue;
+            size_t u = queue[head++];
             double nd = dist[u] + 1.0;
-            for (size_t k = 0; k < n->out_count; k++) {
-                size_t nb = gv_ga_index(ctx, n->out_edges[k].neighbor_id);
-                if (nb == (size_t)-1 || dist[nb] != INFINITY) continue;
+            for (size_t k = rp[u]; k < rp[u + 1]; k++) {
+                size_t nb = ci[k];
+                if (dist[nb] != INFINITY) continue;
                 dist[nb] = nd;
-                q[tail++] = nb;
-            }
-            if (!directed) {
-                for (size_t k = 0; k < n->in_count; k++) {
-                    size_t nb = gv_ga_index(ctx, n->in_edges[k].neighbor_id);
-                    if (nb == (size_t)-1 || dist[nb] != INFINITY) continue;
-                    dist[nb] = nd;
-                    q[tail++] = nb;
-                }
+                queue[tail++] = nb;
             }
         }
-        gv_free(q);
-        return 0;
+        return;
     }
 
-    /* Weighted: Dijkstra with the binary min-heap. */
-    MinHeap heap;
-    if (mh_init(&heap, N) != 0) return -1;
-    SSSPCtx s = { g, ctx, dist, &heap, 0 };
-    mh_push(&heap, src, 0.0);
-    while (heap.size > 0) {
-        size_t u = mh_pop(&heap);
-        s.u = u;
-        for_each_neighbor(g, ctx, gv_ga_id(ctx, u), directed, sssp_relax_cb, &s);
+    mh_push(heap, src, 0.0);
+    while (heap->size > 0) {
+        size_t u = mh_pop(heap);
+        double du = dist[u];
+        for (size_t k = rp[u]; k < rp[u + 1]; k++) {
+            size_t nb = ci[k];
+            double nd = du + clamp_w(A->val[k]);
+            if (nd < dist[nb]) {
+                dist[nb] = nd;
+                mh_push(heap, nb, nd);
+            }
+        }
     }
-    mh_free(&heap);
+}
+
+typedef struct {
+    GV_CSR *A;
+    double *dist;
+    size_t *queue;
+    MinHeap heap;
+} SSSPScratch;
+
+/** @brief Release SSSP scratch. */
+static void sssp_scratch_free(SSSPScratch *s) {
+    gv_csr_free(s->A);
+    gv_free(s->dist);
+    gv_free(s->queue);
+    mh_free(&s->heap);
+    memset(s, 0, sizeof(*s));
+}
+
+/** @brief Build the adjacency and per-source buffers once for an all-sources SSSP loop. */
+static int sssp_scratch_init(SSSPScratch *s, const GV_GraphDB *g, const GV_GAContext *ctx,
+                             size_t N, int weighted, int directed) {
+    memset(s, 0, sizeof(*s));
+    s->A = centrality_adj(g, ctx, weighted, directed);
+    s->dist = (double *)gv_alloc(N * sizeof(double));
+    s->queue = (size_t *)gv_alloc(N * sizeof(size_t));
+    int heap_ok = weighted ? mh_init(&s->heap, N) == 0 : 1;
+    if (!s->A || !s->dist || !s->queue || !heap_ok) { sssp_scratch_free(s); return -1; }
     return 0;
 }
 
@@ -185,29 +145,27 @@ int graph_closeness_centrality(const GV_GraphDB *g, int weighted, int directed,
 
     if (scores_alloc(ctx, N, out) != 0) { gv_ga_free(ctx); memset(out, 0, sizeof(*out)); return -1; }
 
-    double *dist = (double *)gv_alloc(N * sizeof(double));
-    if (!dist) { graph_node_scores_free(out); memset(out, 0, sizeof(*out)); gv_ga_free(ctx); return -1; }
+    SSSPScratch sc;
+    if (sssp_scratch_init(&sc, g, ctx, N, weighted, directed) != 0) {
+        graph_node_scores_free(out); memset(out, 0, sizeof(*out)); gv_ga_free(ctx); return -1;
+    }
 
     for (size_t i = 0; i < N; i++) {
-        if (sssp(g, ctx, N, i, weighted, directed, dist) != 0) {
-            gv_free(dist); graph_node_scores_free(out); memset(out, 0, sizeof(*out));
-            gv_ga_free(ctx); return -1;
-        }
+        sssp(sc.A, N, i, weighted, sc.dist, sc.queue, &sc.heap);
         double sum = 0.0;
-        size_t reachable = 0;   /* includes self */
+        size_t reachable = 0;
         for (size_t j = 0; j < N; j++) {
-            if (dist[j] != INFINITY) { sum += dist[j]; reachable++; }
+            if (sc.dist[j] != INFINITY) { sum += sc.dist[j]; reachable++; }
         }
         double score = 0.0;
         if (reachable > 1 && sum > 0.0) {
             score = (double)(reachable - 1) / sum;
-            /* Wasserman-Faust: scale by the fraction of the graph reachable. */
             if (N > 1) score *= (double)(reachable - 1) / (double)(N - 1);
         }
         out->scores[i] = score;
     }
 
-    gv_free(dist);
+    sssp_scratch_free(&sc);
     gv_ga_free(ctx);
     return 0;
 }
@@ -225,23 +183,22 @@ int graph_harmonic_centrality(const GV_GraphDB *g, int weighted, int directed,
 
     if (scores_alloc(ctx, N, out) != 0) { gv_ga_free(ctx); memset(out, 0, sizeof(*out)); return -1; }
 
-    double *dist = (double *)gv_alloc(N * sizeof(double));
-    if (!dist) { graph_node_scores_free(out); memset(out, 0, sizeof(*out)); gv_ga_free(ctx); return -1; }
+    SSSPScratch sc;
+    if (sssp_scratch_init(&sc, g, ctx, N, weighted, directed) != 0) {
+        graph_node_scores_free(out); memset(out, 0, sizeof(*out)); gv_ga_free(ctx); return -1;
+    }
 
     for (size_t i = 0; i < N; i++) {
-        if (sssp(g, ctx, N, i, weighted, directed, dist) != 0) {
-            gv_free(dist); graph_node_scores_free(out); memset(out, 0, sizeof(*out));
-            gv_ga_free(ctx); return -1;
-        }
+        sssp(sc.A, N, i, weighted, sc.dist, sc.queue, &sc.heap);
         double h = 0.0;
         for (size_t j = 0; j < N; j++) {
             if (j == i) continue;
-            if (dist[j] != INFINITY && dist[j] > 0.0) h += 1.0 / dist[j];
+            if (sc.dist[j] != INFINITY && sc.dist[j] > 0.0) h += 1.0 / sc.dist[j];
         }
         out->scores[i] = h;
     }
 
-    gv_free(dist);
+    sssp_scratch_free(&sc);
     gv_ga_free(ctx);
     return 0;
 }
@@ -256,6 +213,8 @@ typedef struct {
     size_t **preds;  /* predecessor lists on shortest paths */
     size_t  *pred_n; /* predecessor count per node */
     size_t  *pred_cap;
+    size_t  *queue;  /* BFS queue (unweighted) */
+    uint8_t *done;   /* settled flags (weighted) */
 } BrandesCtx;
 
 static int bc_push_pred(BrandesCtx *b, size_t v, size_t u) {
@@ -272,12 +231,11 @@ static int bc_push_pred(BrandesCtx *b, size_t v, size_t u) {
 
 /* One Brandes source iteration over caller-owned buffers. Thread-safe as long
  * as each worker owns its own BrandesCtx/heap/partial array and only writes
- * its partial[] - the graph itself is read-only during the computation. */
+ * its partial[] - the adjacency is read-only during the computation. */
 typedef struct {
-    const GV_GraphDB *g;
-    const GV_GAContext *ctx;
+    const GV_CSR *adj;
     size_t N;
-    int weighted, directed;
+    int weighted;
     size_t next_pivot;           /* shared work counter (pivot index) */
     size_t pivot_stride;         /* dense-source step between pivots */
     size_t n_pivots;             /* number of pivots (0 = every source) */
@@ -288,7 +246,9 @@ typedef struct {
 } BrandesJob;
 
 static void brandes_run_source(BrandesJob *job, size_t s, size_t t) {
-    const GV_GAContext *ctx = job->ctx;
+    const size_t *rp = job->adj->row_ptr;
+    const uint32_t *ci = job->adj->col_idx;
+    const float *val = job->adj->val;
     size_t N = job->N;
     BrandesCtx *b = &job->worker_ctx[t];
     MinHeap *heap = &job->heaps[t];
@@ -306,72 +266,51 @@ static void brandes_run_source(BrandesJob *job, size_t s, size_t t) {
     b->order_n = 0;
 
     if (!job->weighted) {
-        size_t *q = (size_t *)gv_alloc(N * sizeof(size_t));
-        if (!q) { job->ok = 0; return; }
+        size_t *q = b->queue;
         size_t head = 0, tail = 0;
         q[tail++] = s;
-        while (head < tail) {
+        while (head < tail && ok) {
             size_t u = q[head++];
             b->order[b->order_n++] = u;
-            const GV_GraphNode *n = gv_ga_node(ctx, gv_ga_id(ctx, u));
-            if (!n) continue;
-            for (int pass = 0; pass < (job->directed ? 1 : 2); pass++) {
-                size_t cnt = pass == 0 ? n->out_count : n->in_count;
-                const GV_GraphEdgeRef *refs = pass == 0 ? n->out_edges : n->in_edges;
-                for (size_t k = 0; k < cnt; k++) {
-                    size_t w = gv_ga_index(ctx, refs[k].neighbor_id);
-                    if (w == (size_t)-1) continue;
-                    if (b->dist[w] == INFINITY) {
-                        b->dist[w] = b->dist[u] + 1.0;
-                        q[tail++] = w;
-                    }
-                    if (b->dist[w] == b->dist[u] + 1.0) {
-                        b->sigma[w] += b->sigma[u];
-                        if (bc_push_pred(b, w, u) != 0) { ok = 0; }
-                    }
+            for (size_t k = rp[u]; k < rp[u + 1]; k++) {
+                size_t w = ci[k];
+                if (b->dist[w] == INFINITY) {
+                    b->dist[w] = b->dist[u] + 1.0;
+                    q[tail++] = w;
+                }
+                if (b->dist[w] == b->dist[u] + 1.0) {
+                    b->sigma[w] += b->sigma[u];
+                    if (bc_push_pred(b, w, u) != 0) { ok = 0; break; }
                 }
             }
-            if (!ok) break;
         }
-        gv_free(q);
         if (!ok) { job->ok = 0; return; }
     } else {
-        uint8_t *done = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
-        if (!done) { job->ok = 0; return; }
+        uint8_t *done = b->done;
+        memset(done, 0, N);
         mh_push(heap, s, 0.0);
-        while (heap->size > 0) {
+        while (heap->size > 0 && ok) {
             size_t u = mh_pop(heap);
             if (done[u]) continue;
             done[u] = 1;
             b->order[b->order_n++] = u;
-            const GV_GraphNode *n = gv_ga_node(ctx, gv_ga_id(ctx, u));
-            if (!n) continue;
-            for (int pass = 0; pass < (job->directed ? 1 : 2); pass++) {
-                size_t cnt = pass == 0 ? n->out_count : n->in_count;
-                const GV_GraphEdgeRef *refs = pass == 0 ? n->out_edges : n->in_edges;
-                for (size_t k = 0; k < cnt; k++) {
-                    size_t w = gv_ga_index(ctx, refs[k].neighbor_id);
-                    if (w == (size_t)-1 || done[w]) continue;
-                    const GV_GraphEdge *e = gv_ga_edge(ctx, refs[k].edge_id);
-                    double weight = e ? clamp_w(e->weight) : 1.0;
-                    double nd = b->dist[u] + weight;
-                    if (nd < b->dist[w]) {
-                        b->dist[w] = nd;
-                        b->sigma[w] = b->sigma[u];
-                        b->pred_n[w] = 0;
-                        if (bc_push_pred(b, w, u) != 0) { ok = 0; break; }
-                        mh_push(heap, w, nd);
-                    } else if (nd == b->dist[w]) {
-                        b->sigma[w] += b->sigma[u];
-                        if (bc_push_pred(b, w, u) != 0) { ok = 0; break; }
-                    }
+            for (size_t k = rp[u]; k < rp[u + 1]; k++) {
+                size_t w = ci[k];
+                if (done[w]) continue;
+                double nd = b->dist[u] + clamp_w(val[k]);
+                if (nd < b->dist[w]) {
+                    b->dist[w] = nd;
+                    b->sigma[w] = b->sigma[u];
+                    b->pred_n[w] = 0;
+                    if (bc_push_pred(b, w, u) != 0) { ok = 0; break; }
+                    mh_push(heap, w, nd);
+                } else if (nd == b->dist[w]) {
+                    b->sigma[w] += b->sigma[u];
+                    if (bc_push_pred(b, w, u) != 0) { ok = 0; break; }
                 }
-                if (!ok) break;
             }
-            if (!ok) break;
         }
         while (heap->size > 0) mh_pop(heap);
-        gv_free(done);
         if (!ok) { job->ok = 0; return; }
     }
 
@@ -390,7 +329,6 @@ static void brandes_run_source(BrandesJob *job, size_t s, size_t t) {
 typedef struct {
     BrandesJob *job;
     size_t      slot;
-    size_t      stride;   /* 1 = exact; k>1 = landmark sampling */
 } BrandesSlotArg;
 
 static void *brandes_slot_worker(void *arg) {
@@ -418,14 +356,87 @@ static int bc_alloc_worker(BrandesCtx *b, size_t N) {
     b->preds    = (size_t **)gv_calloc(N, sizeof(size_t *));
     b->pred_n   = (size_t *)gv_calloc(N, sizeof(size_t));
     b->pred_cap = (size_t *)gv_calloc(N, sizeof(size_t));
-    return (b->dist && b->sigma && b->delta && b->order &&
-            b->preds && b->pred_n && b->pred_cap) ? 0 : -1;
+    b->queue    = (size_t *)gv_alloc(N * sizeof(size_t));
+    b->done     = (uint8_t *)gv_alloc(N);
+    return (b->dist && b->sigma && b->delta && b->order && b->preds &&
+            b->pred_n && b->pred_cap && b->queue && b->done) ? 0 : -1;
 }
 
 static void bc_free_worker(BrandesCtx *b, size_t N) {
     if (b->preds) for (size_t i = 0; i < N; i++) gv_free(b->preds[i]);
     gv_free(b->dist); gv_free(b->sigma); gv_free(b->delta); gv_free(b->order);
     gv_free(b->preds); gv_free(b->pred_n); gv_free(b->pred_cap);
+    gv_free(b->queue); gv_free(b->done);
+}
+
+/**
+ * @brief Run Brandes from every source (num_pivots == 0) or from num_pivots
+ *        uniformly spaced landmark sources, scaling each contribution by @p scale.
+ */
+static int brandes_run(const GV_GraphDB *g, const GV_GAContext *ctx, size_t N,
+                       int weighted, int directed, size_t num_pivots, double scale,
+                       GV_GraphNodeScores *out) {
+    GV_CSR *adj = centrality_adj(g, ctx, weighted, directed);
+    if (!adj) return -1;
+
+    size_t work = num_pivots ? num_pivots : N;
+    size_t nthreads = (size_t)gv_get_cpu_count();
+    if (nthreads == 0) nthreads = 1;
+    if (nthreads > work) nthreads = work;
+
+    BrandesJob job;
+    memset(&job, 0, sizeof(job));
+    job.adj = adj;
+    job.N = N;
+    job.weighted = weighted;
+    job.n_pivots = num_pivots;
+    job.pivot_stride = num_pivots ? N / num_pivots : 1;
+    job.ok = 1;
+
+    int ok = 1;
+    job.worker_ctx = (BrandesCtx *)gv_calloc(nthreads, sizeof(BrandesCtx));
+    job.partials = (double **)gv_calloc(nthreads, sizeof(double *));
+    job.heaps = (MinHeap *)gv_calloc(nthreads, sizeof(MinHeap));
+    pthread_t *threads = (pthread_t *)gv_calloc(nthreads, sizeof(pthread_t));
+    BrandesSlotArg *args = (BrandesSlotArg *)gv_calloc(nthreads, sizeof(BrandesSlotArg));
+    if (!job.worker_ctx || !job.partials || !job.heaps || !threads || !args) ok = 0;
+
+    for (size_t t = 0; ok && t < nthreads; t++) {
+        if (bc_alloc_worker(&job.worker_ctx[t], N) != 0) { ok = 0; break; }
+        job.partials[t] = (double *)gv_calloc(N, sizeof(double));
+        if (!job.partials[t]) { ok = 0; break; }
+        if (weighted && mh_init(&job.heaps[t], N) != 0) { ok = 0; break; }
+    }
+
+    size_t launched = nthreads;
+    if (ok) {
+        for (size_t t = 0; t < nthreads; t++) {
+            args[t].job = &job;
+            args[t].slot = t;
+        }
+        for (size_t t = 0; t + 1 < nthreads; t++) {
+            if (pthread_create(&threads[t], NULL, brandes_slot_worker, &args[t]) != 0) {
+                launched = t + 1;
+                break;
+            }
+        }
+        brandes_slot_worker(&args[launched - 1]);
+        for (size_t t = 0; t + 1 < launched; t++) pthread_join(threads[t], NULL);
+
+        for (size_t t = 0; t < nthreads; t++)
+            for (size_t i = 0; i < N; i++) out->scores[i] += job.partials[t][i] * scale;
+    }
+
+    if (job.heaps && weighted)
+        for (size_t t = 0; t < nthreads; t++) mh_free(&job.heaps[t]);
+    if (job.worker_ctx)
+        for (size_t t = 0; t < nthreads; t++) bc_free_worker(&job.worker_ctx[t], N);
+    if (job.partials)
+        for (size_t t = 0; t < nthreads; t++) gv_free(job.partials[t]);
+    gv_free(job.worker_ctx); gv_free(job.partials); gv_free(job.heaps);
+    gv_free(threads); gv_free(args);
+    gv_csr_free(adj);
+    return (ok && job.ok) ? 0 : -1;
 }
 
 int graph_betweenness_centrality(const GV_GraphDB *g, int weighted, int directed,
@@ -444,78 +455,7 @@ int graph_betweenness_centrality(const GV_GraphDB *g, int weighted, int directed
         memset(out, 0, sizeof(*out));
         return -1;
     }
-
-    long ncpu_long = gv_get_cpu_count();
-    size_t nthreads = (size_t)ncpu_long;
-    if (nthreads > N) nthreads = N;
-
-    BrandesJob job;
-    memset(&job, 0, sizeof(job));
-    job.g = g; job.ctx = ctx; job.N = N;
-    job.weighted = weighted; job.directed = directed;
-    job.n_pivots = 0;            /* exact: one source per dense index */
-    job.pivot_stride = 1;
-    job.ok = 1;
-
-    int ok = 1;
-    job.worker_ctx = (BrandesCtx *)gv_calloc(nthreads, sizeof(BrandesCtx));
-    job.partials = (double **)gv_calloc(nthreads, sizeof(double *));
-    job.heaps = (MinHeap *)gv_calloc(nthreads, sizeof(MinHeap));
-    pthread_t *threads = (pthread_t *)gv_calloc(nthreads, sizeof(pthread_t));
-    BrandesSlotArg *args = (BrandesSlotArg *)gv_calloc(nthreads, sizeof(BrandesSlotArg));
-
-    if (!job.worker_ctx || !job.partials || !job.heaps || !threads || !args) ok = 0;
-
-    for (size_t t = 0; ok && t < nthreads; t++) {
-        if (bc_alloc_worker(&job.worker_ctx[t], N) != 0) { ok = 0; break; }
-        job.partials[t] = (double *)gv_calloc(N, sizeof(double));
-        if (!job.partials[t]) { ok = 0; break; }
-        if (weighted && mh_init(&job.heaps[t], N) != 0) { ok = 0; break; }
-    }
-
-    /* Single-threaded path when allocation failed early or one core. */
-    if (ok && nthreads == 1) {
-        for (size_t s = 0; s < N && ok; s++)
-            brandes_run_source(&job, s, 0);
-    } else if (ok) {
-        for (size_t t = 0; t < nthreads; t++) {
-            args[t].job = &job;
-            args[t].slot = t;
-            if (t == nthreads - 1) break;   /* main thread runs last slot */
-            if (pthread_create(&threads[t], NULL, brandes_slot_worker,
-                               &args[t]) != 0) {
-                /* fall back: run remaining sources on this thread */
-                nthreads = t + 1;
-                break;
-            }
-        }
-        brandes_slot_worker(&args[nthreads - 1]);
-        for (size_t t = 0; t < nthreads - 1; t++)
-            pthread_join(threads[t], NULL);
-    }
-
-    /* Reduce per-worker partials into the result. */
-    for (size_t t = 0; t < nthreads; t++) {
-        if (!job.partials || !job.partials[t]) continue;
-        for (size_t i = 0; i < N; i++) out->scores[i] += job.partials[t][i];
-    }
-
-    if (job.heaps && weighted) {
-        for (size_t t = 0; t < nthreads; t++) {
-            while (job.heaps[t].size > 0) mh_pop(&job.heaps[t]);
-            mh_free(&job.heaps[t]);
-        }
-    }
-    if (job.worker_ctx) {
-        for (size_t t = 0; t < nthreads; t++) bc_free_worker(&job.worker_ctx[t], N);
-    }
-    if (job.partials) {
-        for (size_t t = 0; t < nthreads; t++) gv_free(job.partials[t]);
-    }
-    gv_free(job.worker_ctx); gv_free(job.partials); gv_free(job.heaps);
-    gv_free(threads); gv_free(args);
-
-    if (!ok || !job.ok) {
+    if (brandes_run(g, ctx, N, weighted, directed, 0, 1.0, out) != 0) {
         graph_node_scores_free(out);
         memset(out, 0, sizeof(*out));
         gv_ga_free(ctx);
@@ -526,9 +466,7 @@ int graph_betweenness_centrality(const GV_GraphDB *g, int weighted, int directed
 }
 
 /* Approximate (landmark) betweenness: run exact Brandes from K uniformly
- * spaced pivot sources and scale by N/K (Brandes' standard estimator).
- * Error concentrates on nodes far from all pivots; K=O(log N / eps^2) gives
- * good rankings at a fraction of the cost for large graphs. */
+ * spaced pivot sources and scale by N/K (Brandes' standard estimator). */
 int graph_betweenness_centrality_approx(const GV_GraphDB *g, int weighted,
                                         int directed, size_t num_pivots,
                                         GV_GraphNodeScores *out) {
@@ -548,82 +486,8 @@ int graph_betweenness_centrality_approx(const GV_GraphDB *g, int weighted,
         memset(out, 0, sizeof(*out));
         return -1;
     }
-
-    long ncpu_long = gv_get_cpu_count();
-    size_t nthreads = (size_t)ncpu_long;
-    if (nthreads > num_pivots) nthreads = num_pivots;
-
-    /* Run the exact engine but stop after num_pivots sources by clamping N:
-     * sources are dense indices [0, num_pivots), which are uniformly spread
-     * over the id space because gv_ga enumerates in bucket order. */
-    BrandesJob job;
-    memset(&job, 0, sizeof(job));
-    job.g = g; job.ctx = ctx;
-    job.N = num_pivots;                 /* only pivot sources get processed */
-    job.weighted = weighted; job.directed = directed;
-    job.ok = 1;
-
-    int ok = 1;
-    job.worker_ctx = (BrandesCtx *)gv_calloc(nthreads, sizeof(BrandesCtx));
-    job.partials = (double **)gv_calloc(nthreads, sizeof(double *));
-    job.heaps = (MinHeap *)gv_calloc(nthreads, sizeof(MinHeap));
-    pthread_t *threads = (pthread_t *)gv_calloc(nthreads, sizeof(pthread_t));
-    BrandesSlotArg *args = (BrandesSlotArg *)gv_calloc(nthreads,
-                                                       sizeof(BrandesSlotArg));
-    if (!job.worker_ctx || !job.partials || !job.heaps || !threads || !args)
-        ok = 0;
-
-    for (size_t t = 0; ok && t < nthreads; t++) {
-        if (bc_alloc_worker(&job.worker_ctx[t], N) != 0) { ok = 0; break; }
-        job.partials[t] = (double *)gv_calloc(N, sizeof(double));
-        if (!job.partials[t]) { ok = 0; break; }
-        if (weighted && mh_init(&job.heaps[t], N) != 0) { ok = 0; break; }
-    }
-
-    /* Landmark sampling: pivots at dense indices 0, stride, 2*stride, ...
-     * spread uniformly over the id space; each estimates N/K sources. */
-    job.n_pivots = num_pivots;
-    job.pivot_stride = N / num_pivots;
     double scale = (double)N / (double)num_pivots;
-
-    if (ok) {
-        for (size_t t = 0; t < nthreads; t++) {
-            args[t].job = &job;
-            args[t].slot = t;
-            if (t == nthreads - 1) break;   /* main thread runs last slot */
-            if (pthread_create(&threads[t], NULL, brandes_slot_worker,
-                               &args[t]) != 0) {
-                nthreads = t + 1;
-                break;
-            }
-        }
-        brandes_slot_worker(&args[nthreads - 1]);
-        for (size_t t = 0; t < nthreads - 1; t++)
-            pthread_join(threads[t], NULL);
-    }
-
-    for (size_t t = 0; ok && t < nthreads; t++) {
-        if (!job.partials || !job.partials[t]) continue;
-        for (size_t i = 0; i < N; i++) out->scores[i] += job.partials[t][i] * scale;
-    }
-
-    if (job.heaps && weighted) {
-        for (size_t t = 0; t < nthreads; t++) {
-            while (job.heaps[t].size > 0) mh_pop(&job.heaps[t]);
-            mh_free(&job.heaps[t]);
-        }
-    }
-    if (job.worker_ctx) {
-        for (size_t t = 0; t < nthreads; t++)
-            bc_free_worker(&job.worker_ctx[t], N);
-    }
-    if (job.partials) {
-        for (size_t t = 0; t < nthreads; t++) gv_free(job.partials[t]);
-    }
-    gv_free(job.worker_ctx); gv_free(job.partials); gv_free(job.heaps);
-    gv_free(threads); gv_free(args);
-
-    if (!ok || !job.ok) {
+    if (brandes_run(g, ctx, N, weighted, directed, num_pivots, scale, out) != 0) {
         graph_node_scores_free(out);
         memset(out, 0, sizeof(*out));
         gv_ga_free(ctx);

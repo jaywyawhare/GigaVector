@@ -9,6 +9,8 @@
 #define GV_FEATURES_GRAPH_DB_INTERNAL_H
 
 #include "features/graph_db.h"
+#include "features/graph_schema.h"
+#include "features/graph_prop_index.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,7 +18,8 @@
 
 #define GV_GRAPH_MAGIC       "GVGR"
 #define GV_GRAPH_MAGIC_LEN   4
-#define GV_GRAPH_VERSION     2
+#define GV_GRAPH_VERSION     3
+#define GV_GRAPH_VERSION_V2  2
 #define GV_GRAPH_VERSION_V1  1
 
 typedef struct NodeEntry {
@@ -97,6 +100,20 @@ struct GV_GraphDB {
     GV_GdbNodeFreeFn on_node_free;  /**< Ext teardown hook of a layered engine (NULL = none). */
     GV_GdbEdgeFreeFn on_edge_free;
     void *hook_ctx;
+
+    GV_GraphSchema *schema;         /**< Borrowed constraint set enforced on mutations (NULL = off). */
+
+    GV_GraphPropIndex *prop_index;  /**< Node property index over prop_index_keys (NULL = none). */
+    char  **prop_index_keys;
+    size_t  prop_index_nkeys;
+
+    pthread_mutex_t pr_mu;          /**< Guards the PageRank cache below. */
+    uint64_t  pr_version;           /**< mutation_count the cached scores were computed at. */
+    size_t    pr_iterations;
+    float     pr_damping;
+    uint64_t *pr_ids;               /**< Node ids sorted ascending (NULL = no cache). */
+    float    *pr_scores;
+    size_t    pr_count;
 };
 
 /* Linear-probe hash set for traversal visited tracking */
@@ -120,6 +137,10 @@ typedef struct {
  *   9 SET_NODE_PROP_TYPED u64 id, str key, u8 type, str repr
  *  10 SET_EDGE_PROP_TYPED u64 id, str key, u8 type, str repr
  *  11 RETARGET_EDGE       u64 id, u64 new_src, u64 new_dst
+ *  12 ADD_NODE_LABEL      u64 id, str label
+ *  13 REMOVE_NODE_LABEL   u64 id, str label
+ *  14 ADD_EDGE_LABEL      u64 id, str label
+ *  15 REMOVE_EDGE_LABEL   u64 id, str label
  * Ops >= GV_GWAL_OP_EXT_BASE belong to layered engines (the knowledge graph)
  * and are ignored by plain graph replay.
  * str = u32 length + bytes
@@ -135,6 +156,10 @@ typedef struct {
 #define GV_GWAL_OP_SET_NODE_PROP_TYPED 9
 #define GV_GWAL_OP_SET_EDGE_PROP_TYPED 10
 #define GV_GWAL_OP_RETARGET_EDGE       11
+#define GV_GWAL_OP_ADD_NODE_LABEL      12
+#define GV_GWAL_OP_REMOVE_NODE_LABEL   13
+#define GV_GWAL_OP_ADD_EDGE_LABEL      14
+#define GV_GWAL_OP_REMOVE_EDGE_LABEL   15
 #define GV_GWAL_OP_EXT_BASE            32
 #define GV_EDGE_JOURNAL_MAX 4096
 
@@ -154,6 +179,10 @@ void gdb_journal_break_locked(GV_GraphDB *g);
 void gdb_graph_wal_close(GV_GraphDB *g);
 int gdb_set_prop(GV_GraphProp **head, size_t *count, const char *key, const char *value);
 int gdb_label_index_add(GV_GraphDB *g, const char *label, uint64_t node_id);
+/** Append @p label to a label array without duplicates: 0 added, 1 present, -1 on OOM. */
+int gdb_labels_add(char ***labels, size_t *count, size_t *cap, const char *label);
+/** Add or remove a node/edge label (write lock held, no logging); 0 on success. */
+int  gdb_label_mutate_locked(GV_GraphDB *g, int is_edge, int add, uint64_t id, const char *label);
 int gdb_adj_add(GV_GraphEdgeRef **arr, size_t *count, size_t *cap,
             uint64_t edge_id, uint64_t neighbor_id);
 NodeEntry *gdb_node_pool_alloc(GV_GraphDB *g);
@@ -212,7 +241,7 @@ typedef struct {
 } GV_GdbLoadOps;
 /** Atomic save (+ WAL checkpoint when @p path is the WAL base) with an optional extension. */
 int  gdb_save_ex(const GV_GraphDB *g, const char *path, const GV_GdbExtWriter *ext);
-/** Read a GVGR v1/v2 snapshot body (after the 4-byte magic) into a new graph; NULL on error. */
+/** Read a GVGR v1/v2/v3 snapshot body (after the 4-byte magic) into a new graph; NULL on error. */
 GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops);
 typedef void (*GV_GdbApplyFn)(void *ctx, uint8_t op, const uint8_t *p, const uint8_t *end);
 /** Replay "<path>.wal" through @p apply (write lock held, logging suppressed) and keep it attached. */

@@ -6,12 +6,8 @@
 
 /*
  * Indexed binary min-heap over dense node indices, ordered by a double key,
- * with O(log n) decrease/increase-key via the pos[] back-index. Shared by the
- * graph shortest-path and centrality algorithms.
- *
- * The `mh_push` policy differs per algorithm (decrease-key-only for Dijkstra vs.
- * unconditional update elsewhere), so callers define their own mh_push on top of
- * mh_sift_up/mh_sift_down; everything else lives here.
+ * with O(log n) decrease-key via the pos[] back-index. Shared by the graph
+ * shortest-path and centrality algorithms.
  */
 typedef struct {
     size_t *idx;    /* heap array of dense node indices */
@@ -71,6 +67,22 @@ static inline void mh_sift_down(MinHeap *h, size_t i) {
         mh_swap(h, i, smallest);
         i = smallest;
     }
+}
+
+/** @brief Insert @p node with @p key, or lower its key if already queued (never raises a key). */
+static inline void mh_push(MinHeap *h, size_t node, double key) {
+    if (h->pos[node] != (size_t)-1) {
+        if (key < h->key[node]) {
+            h->key[node] = key;
+            mh_sift_up(h, h->pos[node]);
+        }
+        return;
+    }
+    h->key[node] = key;
+    h->idx[h->size] = node;
+    h->pos[node] = h->size;
+    h->size++;
+    mh_sift_up(h, h->size - 1);
 }
 
 /* Remove and return the min-key node index; returns (size_t)-1 when empty. */

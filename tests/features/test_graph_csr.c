@@ -148,6 +148,31 @@ int main(void) {
     graph_destroy(g1);
     graph_destroy(g2);
 
+    /* ---- build flags: parallel edges and self-loops ---- */
+    GV_GraphDB *gp = graph_create(NULL);
+    uint64_t p1 = graph_add_node(gp, "N");
+    uint64_t p2 = graph_add_node(gp, "N");
+    graph_add_edge(gp, p1, p2, "E", 1.0f);
+    graph_add_edge(gp, p1, p2, "F", 4.0f);
+    graph_add_edge(gp, p1, p1, "S", 1.0f);
+    GV_GAContext *cp = gv_ga_build(gp);
+    size_t i1 = gv_ga_index(cp, p1);
+    GV_CSR *dd = gv_csr_build_ex(gp, cp, GV_CSR_OUT, GV_CSR_WEIGHTED);
+    ASSERT(dd && dd->row_ptr[i1 + 1] - dd->row_ptr[i1] == 2, "dedup keeps one entry per neighbour");
+    GV_CSR *mp = gv_csr_build_ex(gp, cp, GV_CSR_OUT, GV_CSR_WEIGHTED | GV_CSR_KEEP_PARALLEL);
+    ASSERT(mp && mp->row_ptr[i1 + 1] - mp->row_ptr[i1] == 3, "keep-parallel lists every edge");
+    GV_CSR *ns = gv_csr_build_ex(gp, cp, GV_CSR_UNDIRECTED, GV_CSR_NO_SELF_LOOPS);
+    int self_seen = 0;
+    for (size_t k = ns ? ns->row_ptr[i1] : 0; ns && k < ns->row_ptr[i1 + 1]; k++)
+        if (ns->col_idx[k] == i1) self_seen = 1;
+    ASSERT(ns && !self_seen && ns->row_ptr[i1 + 1] - ns->row_ptr[i1] == 1,
+           "no-self-loops undirected row holds only the other node");
+    gv_csr_free(dd);
+    gv_csr_free(mp);
+    gv_csr_free(ns);
+    gv_ga_free(cp);
+    graph_destroy(gp);
+
     if (failures == 0) printf("All CSR-layer tests PASSED.\n");
     else printf("%d CSR test(s) FAILED.\n", failures);
     return failures ? 1 : 0;

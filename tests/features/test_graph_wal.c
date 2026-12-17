@@ -198,27 +198,143 @@ static int test_wal_failure_not_applied(void) {
 }
 
 static int test_snapshot_atomic(void) {
-    char path[512];
-    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graphsnap_atomic", ".gvgr") == 0,
-           "temp path");
+    char dir[512], path[600];
+    ASSERT(gv_test_make_temp_path(dir, sizeof(dir), "gv_graphsnap_atomic", "") == 0,
+           "temp dir path");
+    ASSERT(gv_test_mkdir(dir) == 0, "mkdir");
+    snprintf(path, sizeof(path), "%s/g.gvgr", dir);
     GV_GraphDB *g = graph_create(NULL);
     ASSERT(g && graph_add_node(g, "A") != 0, "add A");
     ASSERT(graph_save(g, path) == 0, "first save");
-
-    char tmp_path[540];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-    ASSERT(access(tmp_path, F_OK) != 0, "no temp file left behind");
-    ASSERT(gv_test_mkdir(tmp_path) == 0, "block temp path");
     ASSERT(graph_add_node(g, "B") != 0, "add B");
-    ASSERT(graph_save(g, path) != 0, "save fails when the temp file cannot be created");
-    rmdir(tmp_path);
+
+    int blocked = 0;
+#ifndef _WIN32
+    if (geteuid() != 0 && chmod(dir, 0500) == 0) {
+        blocked = 1;
+        ASSERT(graph_save(g, path) != 0, "save fails when the temp file cannot be created");
+        chmod(dir, 0700);
+    }
+#endif
     graph_destroy(g);
 
     GV_GraphDB *r = graph_load(path);
     int ok = r && graph_node_count(r) == 1;
     if (r) graph_destroy(r);
     unlink_with_wal(path);
-    ASSERT(ok, "previous snapshot still loads after a failed save");
+    rmdir(dir);
+    ASSERT(ok || !blocked, "previous snapshot still loads after a failed save");
+    ASSERT(ok, "snapshot round trip");
+    return 0;
+}
+
+static long file_size(const char *p) {
+    FILE *f = fopen(p, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fclose(f);
+    return n;
+}
+
+static int shrink_file(const char *p, long n) {
+    FILE *f = fopen(p, "rb");
+    if (!f) return -1;
+    char *buf = (char *)malloc((size_t)n + 1);
+    size_t got = buf ? fread(buf, 1, (size_t)n, f) : 0;
+    fclose(f);
+    if (!buf || got != (size_t)n) { free(buf); return -1; }
+    f = fopen(p, "wb");
+    int rc = (f && fwrite(buf, 1, (size_t)n, f) == (size_t)n) ? 0 : -1;
+    if (f) fclose(f);
+    free(buf);
+    return rc;
+}
+
+static int test_wal_txn_all_or_nothing(void) {
+    char path[512], wal_path[540];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graphwal_txn", ".gvgr") == 0,
+           "temp path");
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+    GV_GraphDB *g = graph_create(NULL);
+    ASSERT(g && graph_save(g, path) == 0 && graph_wal_attach(g, path) == 0, "save + attach");
+    ASSERT(graph_add_node(g, "Before") != 0, "single op");
+    long before = file_size(wal_path);
+    GV_GraphWriteTxn *t = graph_write_txn_begin(g);
+    uint64_t x = graph_write_txn_add_node(t, "T");
+    uint64_t y = graph_write_txn_add_node(t, "T");
+    ASSERT(x && y && graph_write_txn_add_edge(t, x, y, "E", 1.0f) != 0, "stage");
+    ASSERT(graph_write_txn_commit(t) == 0, "commit");
+    graph_destroy(g);
+    long after = file_size(wal_path);
+    ASSERT(before > 0 && after > before + 20, "txn appended");
+
+    /* Crash mid-append: keep all but the last 3 bytes of the txn frame. */
+    ASSERT(shrink_file(wal_path, after - 3) == 0, "truncate");
+    GV_GraphDB *r = graph_load(path);
+    ASSERT(r != NULL, "load");
+    uint64_t ids[4];
+    ASSERT(graph_node_count(r) == 1 && graph_find_nodes_by_label(r, "T", ids, 4) == 0,
+           "partial txn frame is not applied");
+    graph_destroy(r);
+    unlink_with_wal(path);
+    return 0;
+}
+
+static int test_wal_crc_rejects_corruption(void) {
+    char path[512], wal_path[540];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graphwal_crc", ".gvgr") == 0,
+           "temp path");
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+    GV_GraphDB *g = graph_create(NULL);
+    ASSERT(g && graph_save(g, path) == 0 && graph_wal_attach(g, path) == 0, "save + attach");
+    ASSERT(graph_add_node(g, "A") != 0, "add A");
+    long mid = file_size(wal_path);
+    ASSERT(graph_add_node(g, "BBBB") != 0, "add B");
+    graph_destroy(g);
+
+    FILE *f = fopen(wal_path, "r+b");
+    ASSERT(f != NULL, "open wal");
+    long end = file_size(wal_path);
+    ASSERT(end > mid + 2, "second frame present");
+    fseek(f, end - 2, SEEK_SET);
+    fputc('Z', f);
+    fclose(f);
+
+    GV_GraphDB *r = graph_load(path);
+    uint64_t ids[2];
+    int ok = r && graph_node_count(r) == 1 && graph_find_nodes_by_label(r, "A", ids, 2) == 1;
+    if (r) graph_destroy(r);
+    int cut = file_size(wal_path) == mid;
+    unlink_with_wal(path);
+    ASSERT(ok, "corrupt frame (bad CRC) is not applied");
+    ASSERT(cut, "corrupt tail is cut on recovery");
+    return 0;
+}
+
+static int test_wal_legacy_frames_replay(void) {
+    char path[512], wal_path[540];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graphwal_legacy", ".gvgr") == 0,
+           "temp path");
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+    GV_GraphDB *g = graph_create(NULL);
+    ASSERT(g && graph_save(g, path) == 0, "save");
+    graph_destroy(g);
+    /* Pre-CRC frame: [op=ADD_NODE][u32 len=13][u64 id=7][u32 1]['L'] */
+    const unsigned char rec[] = {1, 13, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'L'};
+    FILE *f = fopen(wal_path, "wb");
+    ASSERT(f != NULL, "open wal");
+    fwrite(rec, 1, sizeof(rec), f);
+    fclose(f);
+    GV_GraphDB *r = graph_load(path);
+    int ok = r && graph_get_node(r, 7) != NULL;
+    ok = ok && graph_add_node(r, "M") != 0;
+    if (r) graph_destroy(r);
+    GV_GraphDB *r2 = graph_load(path);
+    ok = ok && r2 && graph_node_count(r2) == 2;
+    if (r2) graph_destroy(r2);
+    unlink_with_wal(path);
+    ASSERT(ok, "legacy frames replay and mix with new frames");
     return 0;
 }
 
@@ -235,6 +351,12 @@ int main(void) {
     printf("ok: WAL failure does not apply mutation\n");
     if (test_snapshot_atomic() != 0) return 1;
     printf("ok: atomic snapshot\n");
+    if (test_wal_txn_all_or_nothing() != 0) return 1;
+    printf("ok: WAL txn all-or-nothing\n");
+    if (test_wal_crc_rejects_corruption() != 0) return 1;
+    printf("ok: WAL CRC rejects corruption\n");
+    if (test_wal_legacy_frames_replay() != 0) return 1;
+    printf("ok: WAL legacy frames replay\n");
     printf("All graph-WAL tests PASSED\n");
     return 0;
 }

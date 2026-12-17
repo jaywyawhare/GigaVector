@@ -38,6 +38,7 @@ int main(void) {
     /* Same-thread writes are not prevented by rwlock semantics; the txn
      * guarantees a consistent view only for threads that respect the lock
      * (all library mutations do). */
+    ASSERT(graph_node_count(g) == 1, "nested locking accessor inside a read txn");
     graph_read_txn_end(txn);
 
     graph_destroy(g);

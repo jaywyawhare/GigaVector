@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include "core/compat.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 
 #include "features/json_index.h"
 #include "features/json.h"
@@ -709,72 +710,163 @@ static const char GV_JPI_MAGIC[] = "GV_JPI";
 int json_index_save(const GV_JSONPathIndex *idx, const char *path_file) {
     if (!idx || !path_file) return -1;
 
-    FILE *fp = fopen(path_file, "wb");
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, path_file);
     if (!fp) return -1;
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&idx->rwlock);
 
-    /* Header */
-    (void)fwrite(GV_JPI_MAGIC, 1, GV_JPI_MAGIC_LEN, fp);
-    write_u32(fp, (uint32_t)GV_JPI_VERSION);
+    int ok = fwrite(GV_JPI_MAGIC, 1, GV_JPI_MAGIC_LEN, fp) == GV_JPI_MAGIC_LEN;
+    ok = ok && write_u32(fp, (uint32_t)GV_JPI_VERSION) == 0;
+    ok = ok && write_u32(fp, (uint32_t)idx->path_count) == 0;
 
-    /* Path count */
-    write_u32(fp, (uint32_t)idx->path_count);
-
-    /* Each path */
-    for (size_t i = 0; i < idx->path_count; i++) {
+    for (size_t i = 0; ok && i < idx->path_count; i++) {
         const GV_JPPathIndex *pi = &idx->paths[i];
-
-        /* Path string (length-prefixed) */
         uint32_t path_len = (uint32_t)strlen(pi->path);
-        write_u32(fp, path_len);
-        (void)fwrite(pi->path, 1, path_len, fp);
+        ok = write_u32(fp, path_len) == 0 && fwrite(pi->path, 1, path_len, fp) == path_len &&
+             write_u32(fp, (uint32_t)pi->type) == 0;
+        if (!ok) break;
 
-        /* Type */
-        write_u32(fp, (uint32_t)pi->type);
-
-        /* Entry count and entries */
         switch (pi->type) {
-            case GV_JP_STRING: {
-                write_u64(fp, (uint64_t)pi->data.str.count);
-                for (size_t j = 0; j < pi->data.str.count; j++) {
-                    uint32_t slen = (uint32_t)strlen(pi->data.str.entries[j].value);
-                    write_u32(fp, slen);
-                    (void)fwrite(pi->data.str.entries[j].value, 1, slen, fp);
-                    write_u64(fp, (uint64_t)pi->data.str.entries[j].vector_index);
+            case GV_JP_STRING:
+                ok = write_u64(fp, (uint64_t)pi->data.str.count) == 0;
+                for (size_t j = 0; ok && j < pi->data.str.count; j++) {
+                    const char *v = pi->data.str.entries[j].value;
+                    size_t slen = strlen(v);
+                    ok = slen <= UINT32_MAX && write_str(fp, v, (uint32_t)slen) == 0 &&
+                         write_u64(fp, (uint64_t)pi->data.str.entries[j].vector_index) == 0;
                 }
                 break;
-            }
-            case GV_JP_INT: {
-                write_u64(fp, (uint64_t)pi->data.int_data.count);
-                for (size_t j = 0; j < pi->data.int_data.count; j++) {
-                    write_u64(fp, (uint64_t)pi->data.int_data.entries[j].value);
-                    write_u64(fp, (uint64_t)pi->data.int_data.entries[j].vector_index);
+            case GV_JP_INT:
+                ok = write_u64(fp, (uint64_t)pi->data.int_data.count) == 0;
+                for (size_t j = 0; ok && j < pi->data.int_data.count; j++) {
+                    ok = write_u64(fp, (uint64_t)pi->data.int_data.entries[j].value) == 0 &&
+                         write_u64(fp, (uint64_t)pi->data.int_data.entries[j].vector_index) == 0;
                 }
                 break;
-            }
-            case GV_JP_FLOAT: {
-                write_u64(fp, (uint64_t)pi->data.float_data.count);
-                for (size_t j = 0; j < pi->data.float_data.count; j++) {
-                    write_f64(fp, pi->data.float_data.entries[j].value);
-                    write_u64(fp, (uint64_t)pi->data.float_data.entries[j].vector_index);
+            case GV_JP_FLOAT:
+                ok = write_u64(fp, (uint64_t)pi->data.float_data.count) == 0;
+                for (size_t j = 0; ok && j < pi->data.float_data.count; j++) {
+                    ok = write_f64(fp, pi->data.float_data.entries[j].value) == 0 &&
+                         write_u64(fp, (uint64_t)pi->data.float_data.entries[j].vector_index) == 0;
                 }
                 break;
-            }
-            case GV_JP_BOOL: {
-                write_u64(fp, (uint64_t)pi->data.bool_data.count);
-                for (size_t j = 0; j < pi->data.bool_data.count; j++) {
-                    write_u8(fp, pi->data.bool_data.entries[j].value ? 1 : 0);
-                    write_u64(fp, (uint64_t)pi->data.bool_data.entries[j].vector_index);
+            case GV_JP_BOOL:
+                ok = write_u64(fp, (uint64_t)pi->data.bool_data.count) == 0;
+                for (size_t j = 0; ok && j < pi->data.bool_data.count; j++) {
+                    ok = write_u8(fp, pi->data.bool_data.entries[j].value ? 1 : 0) == 0 &&
+                         write_u64(fp, (uint64_t)pi->data.bool_data.entries[j].vector_index) == 0;
                 }
                 break;
-            }
+            default:
+                ok = 0;
+                break;
         }
     }
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
-    fclose(fp);
+    return gv_atomic_commit(&af, ok);
+}
+
+/** @brief Read one path's entries, bounding every count and length by the bytes left in the file. */
+static int jpi_load_entries(FILE *fp, GV_JPPathIndex *pi, uint64_t remaining) {
+    uint64_t cnt;
+    if (read_u64(fp, &cnt) != 0) return -1;
+    remaining = remaining >= 8 ? remaining - 8 : 0;
+
+    size_t min_entry;
+    switch (pi->type) {
+        case GV_JP_STRING: min_entry = 4 + 8; break;
+        case GV_JP_INT:
+        case GV_JP_FLOAT:  min_entry = 8 + 8; break;
+        case GV_JP_BOOL:   min_entry = 1 + 8; break;
+        default: return -1;
+    }
+    if (cnt > remaining / min_entry) return -1;
+
+    if (jpi_init_path_entries(pi) != 0) return -1;
+    size_t cap = (cnt > GV_JPI_INITIAL_CAP) ? (size_t)cnt : GV_JPI_INITIAL_CAP;
+
+    switch (pi->type) {
+        case GV_JP_STRING: {
+            GV_JPStringEntry *e = (GV_JPStringEntry *)gv_realloc(pi->data.str.entries, cap * sizeof(*e));
+            if (!e) return -1;
+            pi->data.str.entries = e;
+            pi->data.str.capacity = cap;
+            for (uint64_t j = 0; j < cnt; j++) {
+                uint32_t slen;
+                uint64_t vi;
+                char *s = NULL;
+                if (read_u32(fp, &slen) != 0 || (uint64_t)slen > remaining ||
+                    read_str(fp, &s, slen) != 0)
+                    return -1;
+                remaining -= (uint64_t)slen;
+                if (read_u64(fp, &vi) != 0 ||
+                    (j > 0 && strcmp(e[j - 1].value, s) > 0)) {
+                    gv_free(s);
+                    return -1;
+                }
+                e[j].value = s;
+                e[j].vector_index = (size_t)vi;
+                pi->data.str.count++;
+            }
+            break;
+        }
+        case GV_JP_INT: {
+            GV_JPIntEntry *e = (GV_JPIntEntry *)gv_realloc(pi->data.int_data.entries, cap * sizeof(*e));
+            if (!e) return -1;
+            pi->data.int_data.entries = e;
+            pi->data.int_data.capacity = cap;
+            for (uint64_t j = 0; j < cnt; j++) {
+                uint64_t uval, vi;
+                if (read_u64(fp, &uval) != 0 || read_u64(fp, &vi) != 0) return -1;
+                if (j > 0 && e[j - 1].value > (int64_t)uval) return -1;
+                e[j].value = (int64_t)uval;
+                e[j].vector_index = (size_t)vi;
+                pi->data.int_data.count++;
+            }
+            break;
+        }
+        case GV_JP_FLOAT: {
+            GV_JPFloatEntry *e = (GV_JPFloatEntry *)gv_realloc(pi->data.float_data.entries, cap * sizeof(*e));
+            if (!e) return -1;
+            pi->data.float_data.entries = e;
+            pi->data.float_data.capacity = cap;
+            for (uint64_t j = 0; j < cnt; j++) {
+                double val;
+                uint64_t vi;
+                if (read_f64(fp, &val) != 0 || read_u64(fp, &vi) != 0) return -1;
+                if (val != val || (j > 0 && e[j - 1].value > val)) return -1;
+                e[j].value = val;
+                e[j].vector_index = (size_t)vi;
+                pi->data.float_data.count++;
+            }
+            break;
+        }
+        case GV_JP_BOOL: {
+            GV_JPBoolEntry *e = (GV_JPBoolEntry *)gv_realloc(pi->data.bool_data.entries, cap * sizeof(*e));
+            if (!e) return -1;
+            pi->data.bool_data.entries = e;
+            pi->data.bool_data.capacity = cap;
+            for (uint64_t j = 0; j < cnt; j++) {
+                uint8_t bval;
+                uint64_t vi;
+                if (read_u8(fp, &bval) != 0 || read_u64(fp, &vi) != 0) return -1;
+                e[j].value = bval ? true : false;
+                e[j].vector_index = (size_t)vi;
+                pi->data.bool_data.count++;
+            }
+            break;
+        }
+    }
     return 0;
+}
+
+/** @brief Bytes left between the current position and @p file_size, or 0 on error. */
+static uint64_t jpi_remaining(FILE *fp, uint64_t file_size) {
+    long pos = ftell(fp);
+    if (pos < 0 || (uint64_t)pos > file_size) return 0;
+    return file_size - (uint64_t)pos;
 }
 
 GV_JSONPathIndex *json_index_load(const char *path_file) {
@@ -783,24 +875,20 @@ GV_JSONPathIndex *json_index_load(const char *path_file) {
     FILE *fp = fopen(path_file, "rb");
     if (!fp) return NULL;
 
-    /* Verify magic */
+    long end = -1;
+    if (fseek(fp, 0, SEEK_END) == 0) end = ftell(fp);
+    if (end < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    uint64_t file_size = (uint64_t)end;
+
     char magic[GV_JPI_MAGIC_LEN];
+    uint32_t version, pc;
     if (fread(magic, 1, GV_JPI_MAGIC_LEN, fp) != GV_JPI_MAGIC_LEN ||
-        memcmp(magic, GV_JPI_MAGIC, GV_JPI_MAGIC_LEN) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-
-    /* Verify version */
-    uint32_t version;
-    if (read_u32(fp, &version) != 0 || version != GV_JPI_VERSION) {
-        fclose(fp);
-        return NULL;
-    }
-
-    /* Path count */
-    uint32_t pc;
-    if (read_u32(fp, &pc) != 0 || pc > GV_JSON_INDEX_MAX_PATHS) {
+        memcmp(magic, GV_JPI_MAGIC, GV_JPI_MAGIC_LEN) != 0 ||
+        read_u32(fp, &version) != 0 || version != GV_JPI_VERSION ||
+        read_u32(fp, &pc) != 0 || pc > GV_JSON_INDEX_MAX_PATHS) {
         fclose(fp);
         return NULL;
     }
@@ -812,175 +900,27 @@ GV_JSONPathIndex *json_index_load(const char *path_file) {
     }
 
     for (uint32_t i = 0; i < pc; i++) {
-        /* Path string */
-        uint32_t path_len;
-        if (read_u32(fp, &path_len) != 0 ||
-            path_len >= GV_JPI_PATH_MAXLEN) {
-            json_index_destroy(idx);
-            fclose(fp);
-            return NULL;
-        }
+        uint32_t path_len, type;
+        if (read_u32(fp, &path_len) != 0 || path_len >= GV_JPI_PATH_MAXLEN) goto fail;
 
         GV_JPPathIndex *pi = &idx->paths[idx->path_count];
         memset(pi, 0, sizeof(GV_JPPathIndex));
-
-        if (fread(pi->path, 1, path_len, fp) != path_len) {
-            json_index_destroy(idx);
-            fclose(fp);
-            return NULL;
-        }
+        if (fread(pi->path, 1, path_len, fp) != path_len) goto fail;
         pi->path[path_len] = '\0';
-
-        /* Type */
-        uint32_t type;
-        if (read_u32(fp, &type) != 0) {
-            json_index_destroy(idx);
-            fclose(fp);
-            return NULL;
-        }
+        if (read_u32(fp, &type) != 0 || type > (uint32_t)GV_JP_BOOL ||
+            jpi_find_path(idx, pi->path) != NULL)
+            goto fail;
         pi->type = (GV_JSONPathType)type;
-
-        /* Entry count */
-        uint64_t cnt;
-        if (read_u64(fp, &cnt) != 0) {
-            json_index_destroy(idx);
-            fclose(fp);
-            return NULL;
-        }
-
-        /* Allocate entries */
-        size_t cap = (cnt > GV_JPI_INITIAL_CAP) ? cnt : GV_JPI_INITIAL_CAP;
-
-        switch (pi->type) {
-            case GV_JP_STRING: {
-                pi->data.str.entries = (GV_JPStringEntry *)gv_alloc(
-                    cap * sizeof(GV_JPStringEntry));
-                if (!pi->data.str.entries) {
-                    json_index_destroy(idx);
-                    fclose(fp);
-                    return NULL;
-                }
-                pi->data.str.capacity = cap;
-                pi->data.str.count = 0;
-
-                for (uint64_t j = 0; j < cnt; j++) {
-                    uint32_t slen;
-                    if (read_u32(fp, &slen) != 0) {
-                        json_index_destroy(idx);
-                        fclose(fp);
-                        return NULL;
-                    }
-                    char *s = (char *)gv_alloc(slen + 1);
-                    if (!s) {
-                        json_index_destroy(idx);
-                        fclose(fp);
-                        return NULL;
-                    }
-                    if (fread(s, 1, slen, fp) != slen) {
-                        gv_free(s);
-                        json_index_destroy(idx);
-                        fclose(fp);
-                        return NULL;
-                    }
-                    s[slen] = '\0';
-
-                    uint64_t vi;
-                    if (read_u64(fp, &vi) != 0) {
-                        gv_free(s);
-                        json_index_destroy(idx);
-                        fclose(fp);
-                        return NULL;
-                    }
-
-                    pi->data.str.entries[pi->data.str.count].value = s;
-                    pi->data.str.entries[pi->data.str.count].vector_index = (size_t)vi;
-                    pi->data.str.count++;
-                }
-                break;
-            }
-            case GV_JP_INT: {
-                pi->data.int_data.entries = (GV_JPIntEntry *)gv_alloc(
-                    cap * sizeof(GV_JPIntEntry));
-                if (!pi->data.int_data.entries) {
-                    json_index_destroy(idx);
-                    fclose(fp);
-                    return NULL;
-                }
-                pi->data.int_data.capacity = cap;
-                pi->data.int_data.count = 0;
-
-                for (uint64_t j = 0; j < cnt; j++) {
-                    uint64_t uval;
-                    uint64_t vi;
-                    if (read_u64(fp, &uval) != 0 ||
-                        read_u64(fp, &vi) != 0) {
-                        json_index_destroy(idx);
-                        fclose(fp);
-                        return NULL;
-                    }
-                    pi->data.int_data.entries[pi->data.int_data.count].value = (int64_t)uval;
-                    pi->data.int_data.entries[pi->data.int_data.count].vector_index = (size_t)vi;
-                    pi->data.int_data.count++;
-                }
-                break;
-            }
-            case GV_JP_FLOAT: {
-                pi->data.float_data.entries = (GV_JPFloatEntry *)gv_alloc(
-                    cap * sizeof(GV_JPFloatEntry));
-                if (!pi->data.float_data.entries) {
-                    json_index_destroy(idx);
-                    fclose(fp);
-                    return NULL;
-                }
-                pi->data.float_data.capacity = cap;
-                pi->data.float_data.count = 0;
-
-                for (uint64_t j = 0; j < cnt; j++) {
-                    double val;
-                    uint64_t vi;
-                    if (read_f64(fp, &val) != 0 ||
-                        read_u64(fp, &vi) != 0) {
-                        json_index_destroy(idx);
-                        fclose(fp);
-                        return NULL;
-                    }
-                    pi->data.float_data.entries[pi->data.float_data.count].value = val;
-                    pi->data.float_data.entries[pi->data.float_data.count].vector_index = (size_t)vi;
-                    pi->data.float_data.count++;
-                }
-                break;
-            }
-            case GV_JP_BOOL: {
-                pi->data.bool_data.entries = (GV_JPBoolEntry *)gv_alloc(
-                    cap * sizeof(GV_JPBoolEntry));
-                if (!pi->data.bool_data.entries) {
-                    json_index_destroy(idx);
-                    fclose(fp);
-                    return NULL;
-                }
-                pi->data.bool_data.capacity = cap;
-                pi->data.bool_data.count = 0;
-
-                for (uint64_t j = 0; j < cnt; j++) {
-                    uint8_t bval;
-                    uint64_t vi;
-                    if (read_u8(fp, &bval) != 0 ||
-                        read_u64(fp, &vi) != 0) {
-                        json_index_destroy(idx);
-                        fclose(fp);
-                        return NULL;
-                    }
-                    pi->data.bool_data.entries[pi->data.bool_data.count].value = bval ? true : false;
-                    pi->data.bool_data.entries[pi->data.bool_data.count].vector_index = (size_t)vi;
-                    pi->data.bool_data.count++;
-                }
-                break;
-            }
-        }
-
         idx->path_count++;
+
+        if (jpi_load_entries(fp, pi, jpi_remaining(fp, file_size)) != 0) goto fail;
     }
 
     fclose(fp);
     return idx;
+
+fail:
+    json_index_destroy(idx);
+    fclose(fp);
+    return NULL;
 }

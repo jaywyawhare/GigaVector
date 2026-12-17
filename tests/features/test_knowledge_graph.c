@@ -549,6 +549,82 @@ static int test_table_growth(void) {
     return 0;
 }
 
+static int test_copy_api(void) {
+    GV_KGConfig cfg;
+    kg_config_init(&cfg);
+    cfg.embedding_dimension = DIM;
+    GV_KnowledgeGraph *kg = kg_create(&cfg);
+    float emb[DIM]; make_embedding(emb, 1.0f);
+    uint64_t a = kg_add_entity(kg, "Alice", "Person", emb, DIM);
+    uint64_t b = kg_add_entity(kg, "Bob", "Person", NULL, 0);
+    ASSERT(kg_set_entity_prop(kg, a, "email", "alice@test.com") == 0, "copy: set prop");
+    uint64_t r = kg_add_relation(kg, a, "knows", b, 0.5f);
+    ASSERT(r > 0 && kg_set_relation_prop(kg, r, "since", "2020") == 0, "copy: relation + prop");
+
+    GV_KGEntity e;
+    ASSERT(kg_get_entity_copy(kg, a, &e) == 0, "entity copy ok");
+    ASSERT(kg_remove_entity(kg, a) == 0, "remove after copy");
+    ASSERT(e.entity_id == a && strcmp(e.name, "Alice") == 0 && strcmp(e.type, "Person") == 0,
+           "copy survives removal");
+    ASSERT(e.embedding && e.dimension == DIM && fabsf(e.embedding[1] - emb[1]) < 1e-6f, "embedding copied");
+    int found = 0;
+    for (GV_KGProp *p = e.properties; p; p = p->next)
+        if (strcmp(p->key, "email") == 0 && strcmp(p->value.as.s, "alice@test.com") == 0) found = 1;
+    ASSERT(found, "properties copied");
+    kg_entity_free_copy(&e);
+    ASSERT(e.name == NULL && e.properties == NULL, "free_copy zeroes");
+    ASSERT(kg_get_entity_copy(kg, a, &e) == -1, "removed entity copy fails");
+
+    uint64_t c = kg_add_entity(kg, "Carol", "Person", NULL, 0);
+    r = kg_add_relation(kg, b, "knows", c, 0.25f);
+    ASSERT(kg_set_relation_prop(kg, r, "since", "2021") == 0, "relation prop");
+    GV_KGRelation rel;
+    ASSERT(kg_get_relation_copy(kg, r, &rel) == 0, "relation copy ok");
+    ASSERT(kg_remove_relation(kg, r) == 0, "remove relation after copy");
+    ASSERT(rel.subject_id == b && rel.object_id == c && strcmp(rel.predicate, "knows") == 0 &&
+           rel.weight == 0.25f && rel.properties != NULL, "relation copy survives removal");
+    kg_relation_free_copy(&rel);
+
+    char *v = kg_get_entity_prop_copy(kg, b, "name");
+    ASSERT(v && strcmp(v, "Bob") == 0, "prop copy");
+    gv_free(v);
+    ASSERT(kg_get_entity_prop_copy(kg, b, "missing") == NULL, "missing prop copy");
+    kg_destroy(kg);
+    return 0;
+}
+
+static int test_spreading_activation_cycle(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    uint64_t a = kg_add_entity(kg, "A", "T", NULL, 0);
+    uint64_t b = kg_add_entity(kg, "B", "T", NULL, 0);
+    uint64_t c = kg_add_entity(kg, "C", "T", NULL, 0);
+    uint64_t d = kg_add_entity(kg, "D", "T", NULL, 0);
+    kg_add_relation(kg, a, "rel", b, 1.0f);
+    kg_add_relation(kg, b, "rel", a, 1.0f);
+    kg_add_relation(kg, b, "rel", c, 1.0f);
+    kg_add_relation(kg, c, "rel", d, 1.0f);
+
+    GV_KGActivation out[4];
+    int n = kg_spreading_activation(kg, &a, 1, 5, 1.0f, out, 4);
+    ASSERT(n == 4, "all four entities activated despite the A<->B cycle");
+    float act[4] = {0};
+    for (int i = 0; i < n; i++) {
+        if (out[i].entity_id == a) act[0] = out[i].activation;
+        if (out[i].entity_id == b) act[1] = out[i].activation;
+        if (out[i].entity_id == c) act[2] = out[i].activation;
+        if (out[i].entity_id == d) act[3] = out[i].activation;
+    }
+    ASSERT(fabsf(act[0] - 1.0f) < 1e-5f, "seed keeps activation 1");
+    ASSERT(fabsf(act[1] - 0.7f) < 1e-5f, "B = 0.7");
+    ASSERT(fabsf(act[2] - 0.49f) < 1e-5f, "C = 0.49");
+    ASSERT(fabsf(act[3] - 0.343f) < 1e-5f, "D = 0.343 at depth 3");
+
+    n = kg_spreading_activation(kg, &a, 1, 1, 1.0f, out, 4);
+    ASSERT(n == 2, "depth 1 reaches only B");
+    kg_destroy(kg);
+    return 0;
+}
+
 int main(void) {
     TestEntry tests[] = {
         {"create/destroy",          test_create_destroy},
@@ -569,6 +645,8 @@ int main(void) {
         {"analytics",               test_analytics},
         {"save/load",               test_save_load},
         {"table growth",            test_table_growth},
+        {"copy api",                test_copy_api},
+        {"spreading activation",    test_spreading_activation_cycle},
     };
 
     int total = (int)(sizeof(tests) / sizeof(tests[0]));

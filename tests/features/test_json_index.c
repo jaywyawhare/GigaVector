@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdint.h>
+#include <sys/stat.h>
 #include "features/json_index.h"
 #include "../test_tmp.h"
 
@@ -172,6 +174,75 @@ static int test_save_load(void) {
     return 0;
 }
 
+/** @brief Write a GV_JPI v1 header plus one path whose body is @p body. */
+static int write_crafted(const char *path, uint32_t type, const unsigned char *body, size_t body_len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    unsigned char hdr[] = { 'G', 'V', '_', 'J', 'P', 'I', 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 'x' };
+    unsigned char t[4] = { (unsigned char)type, 0, 0, 0 };
+    int ok = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr) && fwrite(t, 1, 4, f) == 4 &&
+             fwrite(body, 1, body_len, f) == body_len;
+    return (fclose(f) == 0 && ok) ? 0 : -1;
+}
+
+static int test_load_rejects_crafted(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "test_json_index_bad", ".bin") == 0, "temp path");
+
+    unsigned char huge_cnt[8] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f };
+    ASSERT(write_crafted(path, 0, huge_cnt, sizeof(huge_cnt)) == 0, "write huge count");
+    ASSERT(json_index_load(path) == NULL, "huge entry count rejected");
+
+    unsigned char huge_slen[20] = { 1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0 };
+    ASSERT(write_crafted(path, 0, huge_slen, sizeof(huge_slen)) == 0, "write huge slen");
+    ASSERT(json_index_load(path) == NULL, "UINT32_MAX string length rejected");
+
+    unsigned char empty[8] = { 0 };
+    ASSERT(write_crafted(path, 99, empty, sizeof(empty)) == 0, "write bad type");
+    ASSERT(json_index_load(path) == NULL, "unknown type rejected");
+
+    unsigned char short_body[24] = { 2, 0, 0, 0, 0, 0, 0, 0,  9, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    ASSERT(write_crafted(path, 1, short_body, sizeof(short_body)) == 0, "write truncated int path");
+    ASSERT(json_index_load(path) == NULL, "truncated int entries rejected");
+
+    ASSERT(write_crafted(path, 1, empty, sizeof(empty)) == 0, "write empty int path");
+    GV_JSONPathIndex *ok = json_index_load(path);
+    ASSERT(ok != NULL && json_index_count(ok, "x") == 0, "well-formed empty path loads");
+    json_index_destroy(ok);
+    unlink(path);
+    return 0;
+}
+
+static int test_save_failure_keeps_old(void) {
+    char dir[512], path[600];
+    ASSERT(gv_test_make_temp_path(dir, sizeof(dir), "test_json_index_dir", "") == 0, "temp dir");
+    ASSERT(gv_test_mkdir(dir) == 0, "mkdir");
+    snprintf(path, sizeof(path), "%s/idx.bin", dir);
+
+    GV_JSONPathIndex *idx = json_index_create();
+    GV_JSONPathConfig pcfg = { .path = "n", .type = GV_JP_INT };
+    ASSERT(idx && json_index_add_path(idx, &pcfg) == 0, "add path");
+    ASSERT(json_index_insert(idx, 0, "{\"n\": 1}") == 0, "insert");
+    ASSERT(json_index_save(idx, path) == 0, "first save");
+    ASSERT(json_index_insert(idx, 1, "{\"n\": 2}") == 0, "insert 2");
+#ifndef _WIN32
+    if (geteuid() != 0 && chmod(dir, 0500) == 0) {
+        ASSERT(json_index_save(idx, path) != 0, "save reports failure when temp file cannot be created");
+        chmod(dir, 0700);
+    }
+#endif
+    json_index_destroy(idx);
+
+    GV_JSONPathIndex *r = json_index_load(path);
+    size_t n = r ? json_index_count(r, "n") : 0;
+    json_index_destroy(r);
+    unlink(path);
+    rmdir(dir);
+    ASSERT(n == 1, "previous file intact");
+    return 0;
+}
+
 static int test_float_range_lookup(void) {
     GV_JSONPathIndex *idx = json_index_create();
     ASSERT(idx != NULL, "index creation");
@@ -207,6 +278,8 @@ int main(void) {
         {"Testing count...",                   test_count},
         {"Testing save/load...",               test_save_load},
         {"Testing float range lookup...",      test_float_range_lookup},
+        {"Testing load rejects crafted files...", test_load_rejects_crafted},
+        {"Testing failed save keeps old file...", test_save_failure_keeps_old},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

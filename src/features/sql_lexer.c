@@ -106,25 +106,43 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
         return tok;
     }
 
-    /* Quoted string (single or double) */
+    /* Quoted string: a doubled quote is a literal quote; \\, \' and \" decode, other backslashes stay literal. */
     if (c == '\'' || c == '"') {
         char quote = c;
         lx->pos++;
         size_t start = lx->pos;
-        while (lx->input[lx->pos] != '\0' && lx->input[lx->pos] != quote) {
-            if (lx->input[lx->pos] == '\\' && lx->input[lx->pos + 1] != '\0')
-                lx->pos += 2;
-            else
-                lx->pos++;
+        for (;;) {
+            char ch = lx->input[lx->pos];
+            if (ch == '\0') break;
+            if (ch == quote) {
+                if (lx->input[lx->pos + 1] == quote) { lx->pos += 2; continue; }
+                break;
+            }
+            if (ch == '\\' && lx->input[lx->pos + 1] != '\0') lx->pos += 2;
+            else lx->pos++;
         }
         if (lx->input[lx->pos] != quote) {
             snprintf(lx->error, GV_SQL_ERROR_SIZE, "Unterminated string literal");
             tok.type = GV_SQL_TOK_ERROR;
             return tok;
         }
-        size_t len = lx->pos - start;
-        tok.text = sql_strndup(lx->input + start, len);
-        lx->pos++; /* consume closing quote */
+        size_t end = lx->pos;
+        char *out = (char *)gv_alloc(end - start + 1);
+        if (out) {
+            size_t o = 0;
+            for (size_t i = start; i < end; i++) {
+                char ch = lx->input[i];
+                if (ch == quote) { i++; out[o++] = quote; continue; }
+                if (ch == '\\' && i + 1 < end) {
+                    char nx = lx->input[i + 1];
+                    if (nx == '\\' || nx == '\'' || nx == '"') { out[o++] = nx; i++; continue; }
+                }
+                out[o++] = ch;
+            }
+            out[o] = '\0';
+        }
+        tok.text = out;
+        lx->pos++;
         tok.type = tok.text ? GV_SQL_TOK_STRING : GV_SQL_TOK_ERROR;
         return tok;
     }

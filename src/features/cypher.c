@@ -2111,13 +2111,23 @@ void cypher_destroy(GV_CypherEngine *eng) {
 int cypher_set_parameter(GV_CypherEngine *eng, const char *name, const char *value) {
     if (!eng || !name || !value) return -1;
     for (size_t i = 0; i < eng->nparam; i++)
-        if (strcmp(eng->pname[i], name) == 0) { gv_free(eng->pval[i]); eng->pval[i] = gv_dup_cstr(value); return 0; }
+        if (strcmp(eng->pname[i], name) == 0) {
+            char *v = gv_dup_cstr(value);
+            if (!v) return -1;
+            gv_free(eng->pval[i]); eng->pval[i] = v;
+            return 0;
+        }
+    char *dn = gv_dup_cstr(name);
+    char *dv = gv_dup_cstr(value);
+    if (!dn || !dv) { gv_free(dn); gv_free(dv); return -1; }
     char **nn = (char **)gv_realloc(eng->pname, (eng->nparam + 1) * sizeof(char *));
+    if (!nn) { gv_free(dn); gv_free(dv); return -1; }
+    eng->pname = nn;
     char **nv = (char **)gv_realloc(eng->pval, (eng->nparam + 1) * sizeof(char *));
-    if (!nn || !nv) { gv_free(nn); gv_free(nv); return -1; }
-    eng->pname = nn; eng->pval = nv;
-    eng->pname[eng->nparam] = gv_dup_cstr(name);
-    eng->pval[eng->nparam] = gv_dup_cstr(value);
+    if (!nv) { gv_free(dn); gv_free(dv); return -1; }
+    eng->pval = nv;
+    eng->pname[eng->nparam] = dn;
+    eng->pval[eng->nparam] = dv;
     eng->nparam++;
     return 0;
 }
