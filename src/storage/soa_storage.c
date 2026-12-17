@@ -2,6 +2,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include "storage/soa_storage.h"
 #include "schema/metadata.h"
 #include "schema/vector.h"
@@ -97,6 +100,11 @@ static int soa_storage_grow(GV_SoAStorage *storage, size_t min_capacity)
         if (bytes == 0 || soa_dir_reserve(storage, j + 1) != 0) return -1;
         void *base = soa_alloc(storage, bytes);
         if (base == NULL) return -1;
+#ifdef MADV_POPULATE_WRITE
+        if (bytes >= ((size_t)1 << 20))
+            (void)madvise((void *)(((uintptr_t)base + 4095u) & ~(uintptr_t)4095u), bytes - 4096u,
+                          MADV_POPULATE_WRITE);
+#endif
         GV_SoASegment *g = &storage->segs[j];
         soa_segment_layout(g, base, rows, storage->dimension);
         soa_segment_clear_rows(g, rows);

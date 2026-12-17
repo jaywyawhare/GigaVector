@@ -596,6 +596,26 @@ static inline size_t hash_u64(uint64_t id, size_t bucket_count) {
 #  define GV_LITTLE_ENDIAN 1  /* assume LE; the byte-wise scalar helpers are correct either way */
 #endif
 
+#if defined(_WIN32) && !defined(__CPROVER__)
+#  define GV_GETC_FAST(f) _getc_nolock(f)
+#elif (defined(__GLIBC__) || defined(__APPLE__) || defined(__FreeBSD__)) && !defined(__CPROVER__)
+#  define GV_GETC_FAST(f) getc_unlocked(f)
+#endif
+
+/** @brief Read @p n (at most 8) bytes without a stdio call per field; the caller owns @p f exclusively. */
+static inline int gv_read_small(FILE *f, uint8_t *b, size_t n) {
+#ifdef GV_GETC_FAST
+    for (size_t i = 0; i < n; ++i) {
+        int c = GV_GETC_FAST(f);
+        if (c == EOF) return -1;
+        b[i] = (uint8_t)c;
+    }
+    return 0;
+#else
+    return fread(b, 1, n, f) == n ? 0 : -1;
+#endif
+}
+
 static inline int write_u16(FILE *f, uint16_t v) {
     uint8_t b[2] = { (uint8_t)v, (uint8_t)(v >> 8) };
     return fwrite(b, 1, 2, f) == 2 ? 0 : -1;
@@ -603,7 +623,7 @@ static inline int write_u16(FILE *f, uint16_t v) {
 
 static inline int read_u16(FILE *f, uint16_t *v) {
     uint8_t b[2];
-    if (!v || fread(b, 1, 2, f) != 2) return -1;
+    if (!v || gv_read_small(f, b, 2) != 0) return -1;
     *v = (uint16_t)(b[0] | ((uint16_t)b[1] << 8));
     return 0;
 }
@@ -615,7 +635,7 @@ static inline int write_u32(FILE *f, uint32_t v) {
 
 static inline int read_u32(FILE *f, uint32_t *v) {
     uint8_t b[4];
-    if (!v || fread(b, 1, 4, f) != 4) return -1;
+    if (!v || gv_read_small(f, b, 4) != 0) return -1;
     *v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
     return 0;
 }
@@ -625,7 +645,7 @@ static inline int write_u8(FILE *f, uint8_t v) {
 }
 
 static inline int read_u8(FILE *f, uint8_t *v) {
-    return (v && fread(v, sizeof(uint8_t), 1, f) == 1) ? 0 : -1;
+    return (v && gv_read_small(f, v, 1) == 0) ? 0 : -1;
 }
 
 static inline int write_str(FILE *f, const char *s, uint32_t len) {
@@ -658,7 +678,7 @@ static inline int write_u64(FILE *f, uint64_t v) {
 
 static inline int read_u64(FILE *f, uint64_t *v) {
     uint8_t b[8];
-    if (!v || fread(b, 1, 8, f) != 8) return -1;
+    if (!v || gv_read_small(f, b, 8) != 0) return -1;
     uint64_t r = 0;
     for (int i = 0; i < 8; ++i) r |= (uint64_t)b[i] << (8 * i);
     *v = r;

@@ -102,9 +102,10 @@ static void hnsw_scratch_free(GV_HNSWScratch *s) {
 static int hnsw_scratch_reserve(GV_HNSWScratch *s, size_t nodes, size_t ef) {
     if (nodes > s->vcap) {
         size_t nc = nodes + (nodes >> 2) + 16;
-        uint32_t *nv = (uint32_t *)gv_realloc(s->visited, nc * sizeof(uint32_t));
+        uint32_t *nv = s->visited ? (uint32_t *)gv_realloc(s->visited, nc * sizeof(uint32_t))
+                                  : (uint32_t *)gv_calloc(nc, sizeof(uint32_t));
         if (!nv) return -1;
-        memset(nv + s->vcap, 0, (nc - s->vcap) * sizeof(uint32_t));
+        if (s->visited) memset(nv + s->vcap, 0, (nc - s->vcap) * sizeof(uint32_t));
         s->visited = nv;
         s->vcap = nc;
     }
@@ -1378,6 +1379,7 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
     size_t base = soa_storage_count(hnsw->soa_storage);
     float *vd = (float *)gv_alloc(dimension * sizeof(float));
     float *zero = keep_ids ? (float *)gv_calloc(dimension, sizeof(float)) : NULL;
+    uint8_t *nbuf = NULL;
     if (!vd || (keep_ids && !zero)) { gv_free(vd); gv_free(zero); gv_hnsw_destroy(idx); return -1; }
     for (size_t i = 0; i < (size_t)count; ++i) {
         uint32_t lev = 0;
@@ -1412,20 +1414,21 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
     vd = NULL;
     zero = NULL;
 
+    nbuf = modern ? (uint8_t *)gv_alloc(max_nb_at_level(hnsw, 0) * sizeof(uint32_t)) : NULL;
+    if (modern && !nbuf) goto fail;
     for (size_t i = 0; i < (size_t)count; ++i) {
         for (size_t l = 0; l <= hnsw->nodes[i].level; ++l) {
             uint32_t nc = 0;
             if (read_u32(in, &nc) != 0) goto fail;
             size_t max_n = max_nb_at_level(hnsw, l);
             if (modern ? nc > max_n : (uint64_t)nc > count) goto fail;
+            if (modern && nc > 0 && fread(nbuf, sizeof(uint32_t), nc, in) != nc) goto fail;
             int32_t *start = nb_begin(hnsw, i, l);
             size_t w = 0;
             for (uint32_t j = 0; j < nc; ++j) {
                 uint64_t ni = 0;
                 if (modern) {
-                    uint32_t v = 0;
-                    if (read_u32(in, &v) != 0) goto fail;
-                    ni = v;
+                    ni = gv_get_u32(nbuf + (size_t)j * sizeof(uint32_t));
                 } else if (read_u64(in, &ni) != 0) {
                     goto fail;
                 }
@@ -1436,6 +1439,8 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
         }
     }
 
+    gv_free(nbuf);
+    nbuf = NULL;
     if (entry_point_idx == UINT64_MAX) entry_point_idx = 0;
     hnsw->entry_point = (size_t)entry_point_idx;
     for (size_t i = 0; i < hnsw->count; ++i) {
@@ -1445,6 +1450,7 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
     return 0;
 
 fail:
+    gv_free(nbuf);
     gv_free(vd);
     gv_free(zero);
     gv_hnsw_destroy(idx);
