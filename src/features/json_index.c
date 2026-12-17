@@ -46,9 +46,25 @@ typedef struct {
     size_t vector_index;
 } GV_JPBoolEntry;
 
+typedef union {
+    int64_t     i;
+    double      f;
+    bool        b;
+    const char *s;
+} GV_JPKey;
+
+typedef struct {
+    size_t   vector_index;
+    GV_JPKey key;
+    bool     used;
+} GV_JPRev;
+
 typedef struct {
     char             path[GV_JPI_PATH_MAXLEN];
     GV_JSONPathType  type;
+    GV_JPRev        *rev;        /**< vector_index -> indexed value, open addressing */
+    size_t           rev_cap;
+    size_t           rev_n;
 
     union {
         struct { GV_JPStringEntry *entries; size_t count; size_t capacity; } str;
@@ -221,167 +237,236 @@ static size_t jpi_float_upper_bound(const GV_JPFloatEntry *entries, size_t count
     return lo;
 }
 
-static int jpi_insert_string(GV_JPPathIndex *pi, size_t vector_index, const char *value) {
-    if (pi->data.str.count >= pi->data.str.capacity) {
-        size_t new_cap = pi->data.str.capacity * 2;
-        GV_JPStringEntry *tmp = (GV_JPStringEntry *)gv_realloc(
-            pi->data.str.entries, new_cap * sizeof(GV_JPStringEntry));
-        if (!tmp) return -1;
-        pi->data.str.entries = tmp;
-        pi->data.str.capacity = new_cap;
-    }
-
-    char *dup = gv_dup_cstr(value);
-    if (!dup) return -1;
-
-    size_t pos = jpi_str_lower_bound(pi->data.str.entries, pi->data.str.count, value);
-    if (pos < pi->data.str.count) {
-        memmove(&pi->data.str.entries[pos + 1],
-                &pi->data.str.entries[pos],
-                (pi->data.str.count - pos) * sizeof(GV_JPStringEntry));
-    }
-    pi->data.str.entries[pos].value = dup;
-    pi->data.str.entries[pos].vector_index = vector_index;
-    pi->data.str.count++;
-    return 0;
+/** @brief Hash slot of @p vi in a table of @p cap (a power of two). */
+static size_t jpi_rev_home(size_t vi, size_t cap) {
+    uint64_t x = (uint64_t)vi + 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return (size_t)(x ^ (x >> 31)) & (cap - 1);
 }
 
-static int jpi_insert_int(GV_JPPathIndex *pi, size_t vector_index, int64_t value) {
-    if (pi->data.int_data.count >= pi->data.int_data.capacity) {
-        size_t new_cap = pi->data.int_data.capacity * 2;
-        GV_JPIntEntry *tmp = (GV_JPIntEntry *)gv_realloc(
-            pi->data.int_data.entries, new_cap * sizeof(GV_JPIntEntry));
-        if (!tmp) return -1;
-        pi->data.int_data.entries = tmp;
-        pi->data.int_data.capacity = new_cap;
-    }
-
-    size_t pos = jpi_int_upper_bound(pi->data.int_data.entries, pi->data.int_data.count, value);
-    if (pos < pi->data.int_data.count) {
-        memmove(&pi->data.int_data.entries[pos + 1],
-                &pi->data.int_data.entries[pos],
-                (pi->data.int_data.count - pos) * sizeof(GV_JPIntEntry));
-    }
-    pi->data.int_data.entries[pos].value = value;
-    pi->data.int_data.entries[pos].vector_index = vector_index;
-    pi->data.int_data.count++;
-    return 0;
-}
-
-static int jpi_insert_float(GV_JPPathIndex *pi, size_t vector_index, double value) {
-    if (pi->data.float_data.count >= pi->data.float_data.capacity) {
-        size_t new_cap = pi->data.float_data.capacity * 2;
-        GV_JPFloatEntry *tmp = (GV_JPFloatEntry *)gv_realloc(
-            pi->data.float_data.entries, new_cap * sizeof(GV_JPFloatEntry));
-        if (!tmp) return -1;
-        pi->data.float_data.entries = tmp;
-        pi->data.float_data.capacity = new_cap;
-    }
-
-    size_t pos = jpi_float_upper_bound(pi->data.float_data.entries,
-                                       pi->data.float_data.count, value);
-    if (pos < pi->data.float_data.count) {
-        memmove(&pi->data.float_data.entries[pos + 1],
-                &pi->data.float_data.entries[pos],
-                (pi->data.float_data.count - pos) * sizeof(GV_JPFloatEntry));
-    }
-    pi->data.float_data.entries[pos].value = value;
-    pi->data.float_data.entries[pos].vector_index = vector_index;
-    pi->data.float_data.count++;
-    return 0;
-}
-
-static int jpi_insert_bool(GV_JPPathIndex *pi, size_t vector_index, bool value) {
-    if (pi->data.bool_data.count >= pi->data.bool_data.capacity) {
-        size_t new_cap = pi->data.bool_data.capacity * 2;
-        GV_JPBoolEntry *tmp = (GV_JPBoolEntry *)gv_realloc(
-            pi->data.bool_data.entries, new_cap * sizeof(GV_JPBoolEntry));
-        if (!tmp) return -1;
-        pi->data.bool_data.entries = tmp;
-        pi->data.bool_data.capacity = new_cap;
-    }
-
-    size_t insert_pos = pi->data.bool_data.count;
-    if (!value) {
-        size_t lo = 0, hi = pi->data.bool_data.count;
-        while (lo < hi) {
-            size_t mid = lo + (hi - lo) / 2;
-            if (pi->data.bool_data.entries[mid].value) hi = mid;
-            else lo = mid + 1;
+/** @brief Record that @p vi carries @p key on this path. */
+static int jpi_rev_put(GV_JPPathIndex *pi, size_t vi, GV_JPKey key) {
+    if ((pi->rev_n + 1) * 2 > pi->rev_cap) {
+        size_t cap = pi->rev_cap ? pi->rev_cap * 2 : 64;
+        GV_JPRev *t = (GV_JPRev *)gv_calloc(cap, sizeof(GV_JPRev));
+        if (!t) return -1;
+        for (size_t i = 0; i < pi->rev_cap; i++) {
+            if (!pi->rev[i].used) continue;
+            size_t h = jpi_rev_home(pi->rev[i].vector_index, cap);
+            while (t[h].used) h = (h + 1) & (cap - 1);
+            t[h] = pi->rev[i];
         }
-        insert_pos = lo;
+        gv_free(pi->rev);
+        pi->rev = t;
+        pi->rev_cap = cap;
     }
-    if (insert_pos < pi->data.bool_data.count) {
-        memmove(&pi->data.bool_data.entries[insert_pos + 1],
-                &pi->data.bool_data.entries[insert_pos],
-                (pi->data.bool_data.count - insert_pos) * sizeof(GV_JPBoolEntry));
-    }
-    pi->data.bool_data.entries[insert_pos].value = value;
-    pi->data.bool_data.entries[insert_pos].vector_index = vector_index;
-    pi->data.bool_data.count++;
+    size_t h = jpi_rev_home(vi, pi->rev_cap);
+    while (pi->rev[h].used) h = (h + 1) & (pi->rev_cap - 1);
+    pi->rev[h] = (GV_JPRev){ vi, key, true };
+    pi->rev_n++;
     return 0;
 }
 
-static void jpi_remove_from_path(GV_JPPathIndex *pi, size_t vector_index) {
+/** @brief Pop one value recorded for @p vi into @p key; 0 when none is left. */
+static int jpi_rev_take(GV_JPPathIndex *pi, size_t vi, GV_JPKey *key) {
+    if (pi->rev_n == 0) return 0;
+    size_t mask = pi->rev_cap - 1, i = jpi_rev_home(vi, pi->rev_cap);
+    while (pi->rev[i].used && pi->rev[i].vector_index != vi) i = (i + 1) & mask;
+    if (!pi->rev[i].used) return 0;
+    *key = pi->rev[i].key;
+    pi->rev[i].used = false;
+    pi->rev_n--;
+    for (size_t j = (i + 1) & mask; pi->rev[j].used; j = (j + 1) & mask) {
+        size_t home = jpi_rev_home(pi->rev[j].vector_index, pi->rev_cap);
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            pi->rev[i] = pi->rev[j];
+            pi->rev[j].used = false;
+            i = j;
+        }
+    }
+    return 1;
+}
+
+/** @brief Order of an entry (value @p a, slot @p ai) against (@p b, @p bi): by value, then slot. */
+static int jpi_key_cmp(GV_JSONPathType type, GV_JPKey a, size_t ai, GV_JPKey b, size_t bi) {
+    int c = 0;
+    switch (type) {
+        case GV_JP_STRING: c = strcmp(a.s, b.s); break;
+        case GV_JP_INT:    c = (a.i > b.i) - (a.i < b.i); break;
+        case GV_JP_FLOAT:  c = (a.f > b.f) - (a.f < b.f); break;
+        case GV_JP_BOOL:   c = (int)a.b - (int)b.b; break;
+    }
+    if (c != 0) return c;
+    return (ai > bi) - (ai < bi);
+}
+
+/** @brief Entry array, element size and count of @p pi. */
+static char *jpi_entries(const GV_JPPathIndex *pi, size_t *esize, size_t *count) {
     switch (pi->type) {
-        case GV_JP_STRING: {
-            size_t w = 0;
-            for (size_t i = 0; i < pi->data.str.count; i++) {
-                if (pi->data.str.entries[i].vector_index != vector_index) {
-                    if (w != i) {
-                        pi->data.str.entries[w] = pi->data.str.entries[i];
-                    }
-                    w++;
-                } else {
-                    gv_free(pi->data.str.entries[i].value);
-                }
-            }
-            pi->data.str.count = w;
-            break;
-        }
-        case GV_JP_INT: {
-            size_t w = 0;
-            for (size_t i = 0; i < pi->data.int_data.count; i++) {
-                if (pi->data.int_data.entries[i].vector_index != vector_index) {
-                    if (w != i) {
-                        pi->data.int_data.entries[w] = pi->data.int_data.entries[i];
-                    }
-                    w++;
-                }
-            }
-            pi->data.int_data.count = w;
-            break;
-        }
-        case GV_JP_FLOAT: {
-            size_t w = 0;
-            for (size_t i = 0; i < pi->data.float_data.count; i++) {
-                if (pi->data.float_data.entries[i].vector_index != vector_index) {
-                    if (w != i) {
-                        pi->data.float_data.entries[w] = pi->data.float_data.entries[i];
-                    }
-                    w++;
-                }
-            }
-            pi->data.float_data.count = w;
-            break;
-        }
-        case GV_JP_BOOL: {
-            size_t w = 0;
-            for (size_t i = 0; i < pi->data.bool_data.count; i++) {
-                if (pi->data.bool_data.entries[i].vector_index != vector_index) {
-                    if (w != i) {
-                        pi->data.bool_data.entries[w] = pi->data.bool_data.entries[i];
-                    }
-                    w++;
-                }
-            }
-            pi->data.bool_data.count = w;
-            break;
-        }
+        case GV_JP_STRING:
+            *esize = sizeof(GV_JPStringEntry); *count = pi->data.str.count;
+            return (char *)pi->data.str.entries;
+        case GV_JP_INT:
+            *esize = sizeof(GV_JPIntEntry); *count = pi->data.int_data.count;
+            return (char *)pi->data.int_data.entries;
+        case GV_JP_FLOAT:
+            *esize = sizeof(GV_JPFloatEntry); *count = pi->data.float_data.count;
+            return (char *)pi->data.float_data.entries;
+        case GV_JP_BOOL:
+            *esize = sizeof(GV_JPBoolEntry); *count = pi->data.bool_data.count;
+            return (char *)pi->data.bool_data.entries;
     }
+    *esize = 0; *count = 0;
+    return NULL;
+}
+
+/** @brief Value and slot of entry @p i. */
+static GV_JPKey jpi_entry_key(const GV_JPPathIndex *pi, size_t i, size_t *vi) {
+    GV_JPKey k = { 0 };
+    *vi = 0;
+    switch (pi->type) {
+        case GV_JP_STRING: k.s = pi->data.str.entries[i].value; *vi = pi->data.str.entries[i].vector_index; break;
+        case GV_JP_INT:    k.i = pi->data.int_data.entries[i].value; *vi = pi->data.int_data.entries[i].vector_index; break;
+        case GV_JP_FLOAT:  k.f = pi->data.float_data.entries[i].value; *vi = pi->data.float_data.entries[i].vector_index; break;
+        case GV_JP_BOOL:   k.b = pi->data.bool_data.entries[i].value; *vi = pi->data.bool_data.entries[i].vector_index; break;
+    }
+    return k;
+}
+
+/** @brief First entry not ordered before (@p key, @p vi). */
+static size_t jpi_lower_bound(const GV_JPPathIndex *pi, GV_JPKey key, size_t vi) {
+    size_t esize, count;
+    (void)jpi_entries(pi, &esize, &count);
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2, mvi;
+        GV_JPKey mk = jpi_entry_key(pi, mid, &mvi);
+        if (jpi_key_cmp(pi->type, mk, mvi, key, vi) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/** @brief Grow the entry array of @p pi to hold one more entry. */
+static int jpi_reserve(GV_JPPathIndex *pi) {
+    size_t esize, count, *capp;
+    void **arr;
+    (void)jpi_entries(pi, &esize, &count);
+    switch (pi->type) {
+        case GV_JP_STRING: arr = (void **)&pi->data.str.entries;        capp = &pi->data.str.capacity; break;
+        case GV_JP_INT:    arr = (void **)&pi->data.int_data.entries;   capp = &pi->data.int_data.capacity; break;
+        case GV_JP_FLOAT:  arr = (void **)&pi->data.float_data.entries; capp = &pi->data.float_data.capacity; break;
+        default:           arr = (void **)&pi->data.bool_data.entries;  capp = &pi->data.bool_data.capacity; break;
+    }
+    if (count < *capp) return 0;
+    size_t cap = *capp ? *capp * 2 : GV_JPI_INITIAL_CAP;
+    void *t = gv_realloc(*arr, cap * esize);
+    if (!t) return -1;
+    *arr = t;
+    *capp = cap;
+    return 0;
+}
+
+/** @brief Adjust the entry count of @p pi by @p delta. */
+static void jpi_count_add(GV_JPPathIndex *pi, int delta) {
+    switch (pi->type) {
+        case GV_JP_STRING: pi->data.str.count += (size_t)(ptrdiff_t)delta; break;
+        case GV_JP_INT:    pi->data.int_data.count += (size_t)(ptrdiff_t)delta; break;
+        case GV_JP_FLOAT:  pi->data.float_data.count += (size_t)(ptrdiff_t)delta; break;
+        case GV_JP_BOOL:   pi->data.bool_data.count += (size_t)(ptrdiff_t)delta; break;
+    }
+}
+
+/** @brief Insert (@p key, @p vi) in order and record it in the reverse map; strings are copied. */
+static int jpi_insert(GV_JPPathIndex *pi, size_t vi, GV_JPKey key) {
+    if (jpi_reserve(pi) != 0) return -1;
+    if (pi->type == GV_JP_STRING) {
+        char *dup = gv_dup_cstr(key.s);
+        if (!dup) return -1;
+        key.s = dup;
+    }
+    if (jpi_rev_put(pi, vi, key) != 0) {
+        if (pi->type == GV_JP_STRING) gv_free((char *)key.s);
+        return -1;
+    }
+    size_t pos = jpi_lower_bound(pi, key, vi), esize, count;
+    char *base = jpi_entries(pi, &esize, &count);
+    memmove(base + (pos + 1) * esize, base + pos * esize, (count - pos) * esize);
+    switch (pi->type) {
+        case GV_JP_STRING: pi->data.str.entries[pos] = (GV_JPStringEntry){ (char *)key.s, vi }; break;
+        case GV_JP_INT:    pi->data.int_data.entries[pos] = (GV_JPIntEntry){ key.i, vi }; break;
+        case GV_JP_FLOAT:  pi->data.float_data.entries[pos] = (GV_JPFloatEntry){ key.f, vi }; break;
+        case GV_JP_BOOL:   pi->data.bool_data.entries[pos] = (GV_JPBoolEntry){ key.b, vi }; break;
+    }
+    jpi_count_add(pi, 1);
+    return 0;
+}
+
+/** @brief Drop every entry of @p vector_index: one reverse lookup and one binary search each. */
+static void jpi_remove_from_path(GV_JPPathIndex *pi, size_t vector_index) {
+    GV_JPKey key;
+    while (jpi_rev_take(pi, vector_index, &key)) {
+        size_t pos = jpi_lower_bound(pi, key, vector_index), esize, count, vi;
+        char *base = jpi_entries(pi, &esize, &count);
+        if (pos >= count) continue;
+        GV_JPKey at = jpi_entry_key(pi, pos, &vi);
+        if (jpi_key_cmp(pi->type, at, vi, key, vector_index) != 0) continue;
+        if (pi->type == GV_JP_STRING) gv_free(pi->data.str.entries[pos].value);
+        memmove(base + pos * esize, base + (pos + 1) * esize, (count - pos - 1) * esize);
+        jpi_count_add(pi, -1);
+    }
+}
+
+/** @brief qsort order of string entries: value, then slot. */
+static int jpi_cmp_str(const void *a, const void *b) {
+    const GV_JPStringEntry *x = a, *y = b;
+    int c = strcmp(x->value, y->value);
+    return c ? c : (x->vector_index > y->vector_index) - (x->vector_index < y->vector_index);
+}
+
+/** @brief qsort order of int entries: value, then slot. */
+static int jpi_cmp_int(const void *a, const void *b) {
+    const GV_JPIntEntry *x = a, *y = b;
+    int c = (x->value > y->value) - (x->value < y->value);
+    return c ? c : (x->vector_index > y->vector_index) - (x->vector_index < y->vector_index);
+}
+
+/** @brief qsort order of float entries: value, then slot. */
+static int jpi_cmp_float(const void *a, const void *b) {
+    const GV_JPFloatEntry *x = a, *y = b;
+    int c = (x->value > y->value) - (x->value < y->value);
+    return c ? c : (x->vector_index > y->vector_index) - (x->vector_index < y->vector_index);
+}
+
+/** @brief qsort order of bool entries: value, then slot. */
+static int jpi_cmp_bool(const void *a, const void *b) {
+    const GV_JPBoolEntry *x = a, *y = b;
+    int c = (int)x->value - (int)y->value;
+    return c ? c : (x->vector_index > y->vector_index) - (x->vector_index < y->vector_index);
+}
+
+/** @brief Put loaded entries in (value, slot) order and rebuild the reverse map. */
+static int jpi_finish_load(GV_JPPathIndex *pi) {
+    size_t esize, count;
+    char *base = jpi_entries(pi, &esize, &count);
+    static int (*const cmps[])(const void *, const void *) = {
+        [GV_JP_STRING] = jpi_cmp_str, [GV_JP_INT] = jpi_cmp_int,
+        [GV_JP_FLOAT] = jpi_cmp_float, [GV_JP_BOOL] = jpi_cmp_bool,
+    };
+    if (count > 1) qsort(base, count, esize, cmps[pi->type]);
+    for (size_t i = 0; i < count; i++) {
+        size_t vi;
+        GV_JPKey k = jpi_entry_key(pi, i, &vi);
+        if (jpi_rev_put(pi, vi, k) != 0) return -1;
+    }
+    return 0;
 }
 
 static void jpi_free_path_entries(GV_JPPathIndex *pi) {
+    gv_free(pi->rev);
+    pi->rev = NULL;
+    pi->rev_cap = pi->rev_n = 0;
     switch (pi->type) {
         case GV_JP_STRING:
             for (size_t i = 0; i < pi->data.str.count; i++) {
@@ -547,28 +632,28 @@ int json_index_insert(GV_JSONPathIndex *idx, size_t vector_index, const char *js
         switch (pi->type) {
             case GV_JP_STRING: {
                 const char *s = gv_json_get_string(val);
-                if (s) jpi_insert_string(pi, vector_index, s);
+                if (s) (void)jpi_insert(pi, vector_index, (GV_JPKey){ .s = s });
                 break;
             }
             case GV_JP_INT: {
                 double num;
                 if (gv_json_get_number(val, &num) == GV_JSON_OK &&
                     num >= -9223372036854775808.0 && num < 9223372036854775808.0) {
-                    jpi_insert_int(pi, vector_index, (int64_t)num);
+                    (void)jpi_insert(pi, vector_index, (GV_JPKey){ .i = (int64_t)num });
                 }
                 break;
             }
             case GV_JP_FLOAT: {
                 double num;
                 if (gv_json_get_number(val, &num) == GV_JSON_OK && num == num) {
-                    jpi_insert_float(pi, vector_index, num);
+                    (void)jpi_insert(pi, vector_index, (GV_JPKey){ .f = num });
                 }
                 break;
             }
             case GV_JP_BOOL: {
                 bool b;
                 if (gv_json_get_bool(val, &b) == GV_JSON_OK) {
-                    jpi_insert_bool(pi, vector_index, b);
+                    (void)jpi_insert(pi, vector_index, (GV_JPKey){ .b = b });
                 }
                 break;
             }
@@ -908,7 +993,9 @@ GV_JSONPathIndex *json_index_load(const char *path_file) {
         pi->type = (GV_JSONPathType)type;
         idx->path_count++;
 
-        if (jpi_load_entries(fp, pi, jpi_remaining(fp, file_size)) != 0) goto fail;
+        if (jpi_load_entries(fp, pi, jpi_remaining(fp, file_size)) != 0 ||
+            jpi_finish_load(pi) != 0)
+            goto fail;
     }
 
     fclose(fp);

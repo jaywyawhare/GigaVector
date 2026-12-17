@@ -268,6 +268,50 @@ static int test_float_range_lookup(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
+/** @brief Removal drops exactly one slot's entries across types, before and after a reload. */
+static int test_remove_many(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "test_json_rm", ".bin") == 0, "temp path");
+    GV_JSONPathIndex *idx = json_index_create();
+    ASSERT(idx != NULL, "create");
+    GV_JSONPathConfig c1 = { .path = "n", .type = GV_JP_INT };
+    GV_JSONPathConfig c2 = { .path = "s", .type = GV_JP_STRING };
+    GV_JSONPathConfig c3 = { .path = "b", .type = GV_JP_BOOL };
+    ASSERT(json_index_add_path(idx, &c1) == 0 && json_index_add_path(idx, &c2) == 0 &&
+           json_index_add_path(idx, &c3) == 0, "add paths");
+    const size_t N = 3000;
+    char doc[128];
+    for (size_t i = 0; i < N; i++) {
+        snprintf(doc, sizeof(doc), "{\"n\": %zu, \"s\": \"v%zu\", \"b\": %s}",
+                 i % 7, i % 5, (i & 1) ? "true" : "false");
+        ASSERT(json_index_insert(idx, i, doc) == 0, "insert");
+    }
+    for (size_t i = 0; i < N; i += 3) ASSERT(json_index_remove(idx, i) == 0, "remove");
+    size_t live = N - (N + 2) / 3;
+    ASSERT(json_index_count(idx, "n") == live && json_index_count(idx, "s") == live &&
+           json_index_count(idx, "b") == live, "counts after remove");
+
+    ASSERT(json_index_save(idx, path) == 0, "save");
+    json_index_destroy(idx);
+    idx = json_index_load(path);
+    ASSERT(idx != NULL, "load");
+    for (size_t i = 1; i < N; i += 3) ASSERT(json_index_remove(idx, i) == 0, "remove after load");
+    live -= (N + 1) / 3;
+    ASSERT(json_index_count(idx, "n") == live && json_index_count(idx, "s") == live, "counts after reload");
+
+    size_t *out = malloc(N * sizeof(size_t));
+    ASSERT(out != NULL, "alloc");
+    int n = json_index_lookup_int_range(idx, "n", 0, 6, out, N);
+    ASSERT(n == (int)live, "range sees every survivor");
+    for (int k = 0; k < n; k++) ASSERT(out[k] % 3 == 2, "only untouched slots remain");
+    n = json_index_lookup_string(idx, "s", "v2", out, N);
+    for (int k = 0; k < n; k++) ASSERT(out[k] % 5 == 2 && out[k] % 3 == 2, "string lookup survivors");
+    free(out);
+    json_index_destroy(idx);
+    remove(path);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing create/destroy...",          test_create_destroy},
@@ -280,6 +324,7 @@ int main(void) {
         {"Testing float range lookup...",      test_float_range_lookup},
         {"Testing load rejects crafted files...", test_load_rejects_crafted},
         {"Testing failed save keeps old file...", test_save_failure_keeps_old},
+        {"Testing remove many...",             test_remove_many},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;
