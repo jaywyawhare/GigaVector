@@ -9,6 +9,7 @@
 #include "core/utils.h"
 #include "core/atomic_file.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -19,7 +20,8 @@
 
 typedef struct {
     size_t doc_id;
-    size_t term_freq;
+    uint32_t term_freq;
+    uint32_t doc_length;   /**< Copy of the document's length so scoring skips the doc lookup. */
 } GV_Posting;
 
 typedef struct GV_PostingList {
@@ -219,7 +221,8 @@ static int compare_postings(const void *a, const void *b) {
 static int add_posting(GV_DocInfo *di, GV_PostingList *pl, size_t term_freq) {
     size_t pos = posting_lower_bound(pl, di->doc_id);
     if (pos < pl->count && pl->postings[pos].doc_id == di->doc_id) {
-        pl->postings[pos].term_freq += term_freq;
+        size_t sum = pl->postings[pos].term_freq + term_freq;
+        pl->postings[pos].term_freq = sum > UINT32_MAX ? UINT32_MAX : (uint32_t)sum;
         return 0;
     }
 
@@ -236,7 +239,8 @@ static int add_posting(GV_DocInfo *di, GV_PostingList *pl, size_t term_freq) {
 
     memmove(&pl->postings[pos + 1], &pl->postings[pos], (pl->count - pos) * sizeof(GV_Posting));
     pl->postings[pos].doc_id = di->doc_id;
-    pl->postings[pos].term_freq = term_freq;
+    pl->postings[pos].term_freq = term_freq > UINT32_MAX ? UINT32_MAX : (uint32_t)term_freq;
+    pl->postings[pos].doc_length = di->doc_length > UINT32_MAX ? UINT32_MAX : (uint32_t)di->doc_length;
     pl->count++;
     return 0;
 }
@@ -363,11 +367,17 @@ typedef struct {
     double score;
 } DocScore;
 
+/** @brief Ranking order: higher score first, then lower doc_id. */
+static int doc_score_before(const DocScore *a, const DocScore *b) {
+    if (a->score != b->score) return a->score > b->score;
+    return a->doc_id < b->doc_id;
+}
+
 static int compare_doc_scores(const void *a, const void *b) {
     const DocScore *da = (const DocScore *)a;
     const DocScore *db = (const DocScore *)b;
-    if (db->score > da->score) return 1;
-    if (db->score < da->score) return -1;
+    if (doc_score_before(da, db)) return -1;
+    if (doc_score_before(db, da)) return 1;
     return 0;
 }
 
@@ -396,87 +406,196 @@ int bm25_search(GV_BM25Index *index, const char *query, size_t k,
     return result;
 }
 
+typedef struct {
+    const GV_PostingList *pl;
+    double idf;
+    double ub;   /**< Upper bound of one posting's score: idf * (k1 + 1). */
+} QTerm;
+
+static int qterm_ub_desc(const void *a, const void *b) {
+    double x = ((const QTerm *)a)->ub, y = ((const QTerm *)b)->ub;
+    return (x < y) - (x > y);
+}
+
+typedef struct {
+    DocScore *tab;
+    size_t cap;
+    size_t count;
+} Acc;
+
+#define ACC_EMPTY ((size_t)-1)
+
+static int acc_init(Acc *a, size_t want) {
+    a->cap = 16;
+    while (a->cap < want * 2) a->cap <<= 1;
+    a->count = 0;
+    a->tab = gv_alloc(a->cap * sizeof(DocScore));
+    if (!a->tab) return -1;
+    for (size_t i = 0; i < a->cap; i++) a->tab[i].doc_id = ACC_EMPTY;
+    return 0;
+}
+
+/** @brief Slot of @p doc_id, or of the empty slot where it would go. */
+static size_t acc_slot(const Acc *a, size_t doc_id) {
+    size_t mask = a->cap - 1, h = doc_id & mask;
+    while (a->tab[h].doc_id != ACC_EMPTY && a->tab[h].doc_id != doc_id) h = (h + 1) & mask;
+    return h;
+}
+
+static int acc_grow(Acc *a) {
+    Acc n;
+    if (acc_init(&n, a->cap) != 0) return -1;
+    for (size_t i = 0; i < a->cap; i++) {
+        if (a->tab[i].doc_id == ACC_EMPTY) continue;
+        n.tab[acc_slot(&n, a->tab[i].doc_id)] = a->tab[i];
+    }
+    n.count = a->count;
+    gv_free(a->tab);
+    *a = n;
+    return 0;
+}
+
+/** @brief Best @p k accumulated scores into @p heap as a min-heap (heap[0] is the k-th best). */
+static size_t acc_top_k(const Acc *a, size_t k, DocScore *heap) {
+    size_t hn = 0;
+    for (size_t i = 0; i < a->cap; i++) {
+        if (a->tab[i].doc_id == ACC_EMPTY) continue;
+        DocScore c = a->tab[i];
+        if (hn < k) {
+            size_t j = hn++;
+            while (j > 0 && doc_score_before(&heap[(j - 1) / 2], &c)) {
+                heap[j] = heap[(j - 1) / 2];
+                j = (j - 1) / 2;
+            }
+            heap[j] = c;
+        } else if (doc_score_before(&c, &heap[0])) {
+            size_t j = 0;
+            for (;;) {
+                size_t l = 2 * j + 1, r = l + 1, m = j;
+                const DocScore *mv = &c;
+                if (l < hn && doc_score_before(mv, &heap[l])) { m = l; mv = &heap[l]; }
+                if (r < hn && doc_score_before(mv, &heap[r])) m = r;
+                if (m == j) break;
+                heap[j] = heap[m];
+                j = m;
+            }
+            heap[j] = c;
+        }
+    }
+    return hn;
+}
+
+/**
+ * @brief Exact top-k BM25 with MaxScore-style pruning.
+ *
+ * Terms run in descending score bound. Once the bounds of the remaining terms cannot lift an
+ * unseen document past the current k-th score, those terms only add to documents already
+ * accumulated (by binary search when cheaper than a scan), so common terms never fan out.
+ */
 int bm25_search_terms(GV_BM25Index *index, const char **terms, size_t term_count,
                           size_t k, GV_BM25Result *results) {
     if (!index || !terms || term_count == 0 || !results || k == 0) return -1;
 
     pthread_rwlock_rdlock(&index->rwlock);
-
     if (index->total_documents == 0) {
         pthread_rwlock_unlock(&index->rwlock);
         return 0;
     }
 
-    size_t total_postings = 0;
-    for (size_t t = 0; t < term_count; t++) {
-        GV_PostingList *pl = find_posting_list(index, terms[t]);
-        if (pl) total_postings += pl->count;
-    }
-    if (total_postings == 0) {
-        pthread_rwlock_unlock(&index->rwlock);
-        return 0;
-    }
-
-    size_t cap = 16;
-    while (cap < total_postings * 2) cap <<= 1;
-    const size_t mask = cap - 1;
-    const size_t EMPTY = (size_t)-1;
-    DocScore *tab = gv_alloc(cap * sizeof(DocScore));
-    if (!tab) {
-        pthread_rwlock_unlock(&index->rwlock);
-        return -1;
-    }
-    for (size_t i = 0; i < cap; i++) tab[i].doc_id = EMPTY;
-
     const double n = (double)index->total_documents;
     const double k1 = index->config.k1;
     const double b = index->config.b;
     const double avgdl = (double)index->total_doc_length / n;
+    size_t kk = k < index->total_documents ? k : index->total_documents;
 
+    QTerm *qt = gv_alloc(term_count * sizeof(QTerm));
+    double *rest = gv_alloc((term_count + 1) * sizeof(double));
+    DocScore *heap = gv_alloc(kk * sizeof(DocScore));
+    Acc acc = {0};
+    int rc = -1;
+    if (!qt || !rest || !heap) goto out;
+
+    size_t nq = 0;
     for (size_t t = 0; t < term_count; t++) {
-        GV_PostingList *pl = find_posting_list(index, terms[t]);
-        if (!pl) continue;
+        const GV_PostingList *pl = find_posting_list(index, terms[t]);
+        if (!pl || pl->count == 0) continue;
         double idf = bm25_idf(n, pl->count);
+        qt[nq++] = (QTerm){pl, idf, idf * (k1 + 1.0)};
+    }
+    if (nq == 0) {
+        rc = 0;
+        goto out;
+    }
+    qsort(qt, nq, sizeof(QTerm), qterm_ub_desc);
+    rest[nq] = 0.0;
+    for (size_t i = nq; i-- > 0; ) rest[i] = rest[i + 1] + qt[i].ub;
+    if (acc_init(&acc, qt[0].pl->count) != 0) goto out;
 
-        for (size_t p = 0; p < pl->count; p++) {
-            size_t doc_id = pl->postings[p].doc_id;
-            GV_DocInfo *di = find_doc_info(index, doc_id);
-            if (!di) continue;
-
-            double term_score = bm25_term_score(idf, pl->postings[p].term_freq,
-                                                di->doc_length, k1, b, avgdl);
-
-            size_t h = doc_id & mask;
-            while (tab[h].doc_id != EMPTY && tab[h].doc_id != doc_id)
-                h = (h + 1) & mask;
-            if (tab[h].doc_id == EMPTY) {
-                tab[h].doc_id = doc_id;
-                tab[h].score = term_score;
-            } else {
-                tab[h].score += term_score;
+    int closed = 0;
+    for (size_t i = 0; i < nq; i++) {
+        const GV_PostingList *pl = qt[i].pl;
+        double idf = qt[i].idf;
+        if (!closed && acc.count >= kk) {
+            size_t hn = acc_top_k(&acc, kk, heap);
+            closed = hn == kk && rest[i] < heap[0].score;
+        }
+        if (!closed) {
+            for (size_t p = 0; p < pl->count; p++) {
+                if ((acc.count + 1) * 2 > acc.cap && acc_grow(&acc) != 0) goto out;
+                const GV_Posting *po = &pl->postings[p];
+                double sc = bm25_term_score(idf, po->term_freq, po->doc_length, k1, b, avgdl);
+                size_t h = acc_slot(&acc, po->doc_id);
+                if (acc.tab[h].doc_id == ACC_EMPTY) {
+                    acc.tab[h].doc_id = po->doc_id;
+                    acc.tab[h].score = sc;
+                    acc.count++;
+                } else {
+                    acc.tab[h].score += sc;
+                }
+            }
+            continue;
+        }
+        size_t lg = 1;
+        while (((size_t)1 << lg) < pl->count) lg++;
+        if (acc.count * lg < pl->count) {
+            for (size_t s2 = 0; s2 < acc.cap; s2++) {
+                if (acc.tab[s2].doc_id == ACC_EMPTY) continue;
+                size_t pos = posting_lower_bound(pl, acc.tab[s2].doc_id);
+                if (pos < pl->count && pl->postings[pos].doc_id == acc.tab[s2].doc_id) {
+                    acc.tab[s2].score += bm25_term_score(idf, pl->postings[pos].term_freq,
+                                                         pl->postings[pos].doc_length, k1, b, avgdl);
+                }
+            }
+        } else {
+            for (size_t p = 0; p < pl->count; p++) {
+                const GV_Posting *po = &pl->postings[p];
+                size_t h = acc_slot(&acc, po->doc_id);
+                if (acc.tab[h].doc_id != ACC_EMPTY) {
+                    acc.tab[h].score += bm25_term_score(idf, po->term_freq, po->doc_length, k1, b, avgdl);
+                }
             }
         }
     }
 
-    size_t matched = 0;
-    for (size_t i = 0; i < cap; i++)
-        if (tab[i].doc_id != EMPTY) tab[matched++] = tab[i];
-    qsort(tab, matched, sizeof(DocScore), compare_doc_scores);
-
-    size_t limit = matched < k ? matched : k;
-    size_t actual_count = 0;
-    for (size_t i = 0; i < limit; i++) {
-        if (tab[i].score > 0.0) {
-            results[actual_count].doc_id = tab[i].doc_id;
-            results[actual_count].score = tab[i].score;
-            actual_count++;
+    size_t hn = acc_top_k(&acc, kk, heap);
+    qsort(heap, hn, sizeof(DocScore), compare_doc_scores);
+    size_t actual = 0;
+    for (size_t i = 0; i < hn; i++) {
+        if (heap[i].score > 0.0) {
+            results[actual].doc_id = heap[i].doc_id;
+            results[actual].score = heap[i].score;
+            actual++;
         }
     }
+    rc = (int)actual;
 
-    gv_free(tab);
+out:
+    gv_free(acc.tab);
+    gv_free(heap);
+    gv_free(rest);
+    gv_free(qt);
     pthread_rwlock_unlock(&index->rwlock);
-
-    return (int)actual_count;
+    return rc;
 }
 
 int bm25_score_document(GV_BM25Index *index, size_t doc_id, const char *query,
@@ -689,9 +808,12 @@ static int bm25_read_body(GV_BM25Index *index, FILE *fp, uint32_t version) {
         for (uint64_t p = 0; p < posting_count; p++) {
             uint64_t doc_id, tf;
             if (bm25_read_size(fp, version, &doc_id) != 0 || bm25_read_size(fp, version, &tf) != 0) return -1;
-            if (doc_id >= SIZE_MAX || !find_doc_info(index, (size_t)doc_id)) return -1;
+            GV_DocInfo *pdi = doc_id < SIZE_MAX ? find_doc_info(index, (size_t)doc_id) : NULL;
+            if (pdi == NULL || tf > UINT32_MAX) return -1;
             pl->postings[pl->count].doc_id = (size_t)doc_id;
-            pl->postings[pl->count].term_freq = (size_t)tf;
+            pl->postings[pl->count].term_freq = (uint32_t)tf;
+            pl->postings[pl->count].doc_length =
+                pdi->doc_length > UINT32_MAX ? UINT32_MAX : (uint32_t)pdi->doc_length;
             pl->count++;
         }
         qsort(pl->postings, pl->count, sizeof(GV_Posting), compare_postings);
