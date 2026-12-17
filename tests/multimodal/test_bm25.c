@@ -208,6 +208,73 @@ static int test_load_native_v1(void) {
     return 0;
 }
 
+static int test_save_load_dense_ids(void) {
+    static const char *words[] = {"alpha", "beta", "gamma", "delta", "omega"};
+    GV_BM25Index *idx = bm25_create(NULL);
+    ASSERT(idx != NULL, "create");
+    char text[128];
+    for (size_t d = 0; d < 64; d++) {
+        snprintf(text, sizeof(text), "%s %s %s", words[d % 5], words[(d * 3) % 5], d % 2 ? "odd" : "even");
+        ASSERT(bm25_add_document(idx, d, text) == 0, "add");
+    }
+    ASSERT(bm25_remove_document(idx, 10) == 0, "remove 10");
+
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_test_bm25_dense", ".bm25") == 0, "temp path");
+    ASSERT(bm25_save(idx, path) == 0, "save");
+    GV_BM25Index *loaded = bm25_load(path);
+    remove(path);
+    ASSERT(loaded != NULL, "load");
+
+    static const char *queries[] = {"alpha", "beta odd", "omega even", "gamma delta"};
+    for (size_t q = 0; q < 4; q++) {
+        GV_BM25Result a[8], b[8];
+        int na = bm25_search(idx, queries[q], 8, a);
+        int nb = bm25_search(loaded, queries[q], 8, b);
+        ASSERT(na > 0 && na == nb, "same hit count after load");
+        for (int i = 0; i < na; i++) {
+            ASSERT(a[i].doc_id == b[i].doc_id, "same ranking after load");
+            ASSERT(a[i].score - b[i].score < 1e-9 && b[i].score - a[i].score < 1e-9, "same scores after load");
+        }
+    }
+    ASSERT(bm25_remove_document(loaded, 20) == 0, "remove after load");
+    ASSERT(bm25_get_doc_freq(loaded, "even") == bm25_get_doc_freq(idx, "even") - 1, "postings unlinked");
+    ASSERT(bm25_has_document(loaded, 10) == 0, "removed doc stays removed");
+
+    bm25_destroy(loaded);
+    bm25_destroy(idx);
+    return 0;
+}
+
+static int test_load_rejects_duplicate_posting(void) {
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_test_bm25_dup", ".bm25") == 0, "temp path");
+    FILE *fp = fopen(path, "wb");
+    ASSERT(fp != NULL, "open v1 file");
+    uint32_t version = 1;
+    double k1 = 1.2, b = 0.75;
+    size_t hdr[3] = { 2, 1, 4 };
+    size_t docs[5] = { 0, 2, 1, 2, SIZE_MAX };
+    size_t term_len = 4, pcount = 2, postings[4] = { 1, 1, 1, 1 }, end = 0;
+    fwrite("GV_BM25", 1, 7, fp);
+    fwrite(&version, sizeof(version), 1, fp);
+    fwrite(&k1, sizeof(k1), 1, fp);
+    fwrite(&b, sizeof(b), 1, fp);
+    fwrite(hdr, sizeof(size_t), 3, fp);
+    fwrite(docs, sizeof(size_t), 5, fp);
+    fwrite(&term_len, sizeof(term_len), 1, fp);
+    fwrite("kiwi", 1, 4, fp);
+    fwrite(&pcount, sizeof(pcount), 1, fp);
+    fwrite(postings, sizeof(size_t), 4, fp);
+    fwrite(&end, sizeof(end), 1, fp);
+    fclose(fp);
+
+    GV_BM25Index *idx = bm25_load(path);
+    remove(path);
+    ASSERT(idx == NULL, "duplicate posting is rejected");
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -223,6 +290,8 @@ int main(void) {
         {"Testing BM25 score_document...",             test_score_document},
         {"Testing BM25 save/load v2...",               test_save_load_roundtrip},
         {"Testing BM25 load native v1...",             test_load_native_v1},
+        {"Testing BM25 save/load dense ids...",        test_save_load_dense_ids},
+        {"Testing BM25 load rejects duplicates...",    test_load_rejects_duplicate_posting},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

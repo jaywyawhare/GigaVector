@@ -758,6 +758,10 @@ static int bm25_read_double(FILE *fp, uint32_t version, double *out) {
 }
 
 /** @brief Read the document and posting sections into the empty @p index; returns 0, or -1 when short or corrupt. */
+static uint32_t *bm25_dense_slots(const GV_BM25Index *index, size_t *n_out);
+static int bm25_read_postings(GV_BM25Index *index, FILE *fp, uint32_t version, const uint32_t *dense,
+                              size_t dense_n);
+
 static int bm25_read_body(GV_BM25Index *index, FILE *fp, uint32_t version) {
     uint64_t total_docs, total_terms, total_len;
     if (bm25_read_size(fp, version, &total_docs) != 0 || bm25_read_size(fp, version, &total_terms) != 0 ||
@@ -779,8 +783,48 @@ static int bm25_read_body(GV_BM25Index *index, FILE *fp, uint32_t version) {
         if (!di) return -1;
         di->doc_length = (size_t)doc_length;
         index->total_doc_length += (size_t)doc_length;
+        size_t cap = doc_length < 64 ? (size_t)doc_length : 64;
+        if (cap > 0 && (di->terms = gv_alloc(cap * sizeof(*di->terms))) != NULL) di->term_capacity = cap;
     }
 
+    size_t dense_n = 0;
+    uint32_t *dense = bm25_dense_slots(index, &dense_n);
+    int rc = bm25_read_postings(index, fp, version, dense, dense_n);
+    gv_free(dense);
+    return rc;
+}
+
+/**
+ * @brief Map doc_id to slot+1 in a flat array when ids are dense (max id under 4x the doc count).
+ *
+ * Posting lists are read in ascending doc_id order, so a flat array turns the per-posting
+ * hash probe into a sequential read. Returns NULL (callers fall back to the hash map) otherwise.
+ */
+static uint32_t *bm25_dense_slots(const GV_BM25Index *index, size_t *n_out) {
+    *n_out = 0;
+    size_t n = index->total_documents;
+    if (n == 0 || n >= UINT32_MAX) return NULL;
+    size_t max_id = 0;
+    for (size_t i = 0; i < n; i++)
+        if (index->docs[i].doc_id > max_id) max_id = index->docs[i].doc_id;
+    if (max_id / 4 >= n) return NULL;
+    uint32_t *slots = gv_calloc(max_id + 1, sizeof(uint32_t));
+    if (!slots) return NULL;
+    for (size_t i = 0; i < n; i++) slots[index->docs[i].doc_id] = (uint32_t)(i + 1);
+    *n_out = max_id + 1;
+    return slots;
+}
+
+/** @brief Info of @p doc_id through the dense table when present, else the hash map. */
+static GV_DocInfo *bm25_load_doc(const GV_BM25Index *index, const uint32_t *dense, size_t dense_n,
+                                 uint64_t doc_id) {
+    if (dense) return doc_id < dense_n && dense[doc_id] ? &index->docs[dense[doc_id] - 1] : NULL;
+    return doc_id < SIZE_MAX ? find_doc_info(index, (size_t)doc_id) : NULL;
+}
+
+/** @brief Read the term section: each term's postings, linked to their documents. */
+static int bm25_read_postings(GV_BM25Index *index, FILE *fp, uint32_t version, const uint32_t *dense,
+                              size_t dense_n) {
     for (;;) {
         uint64_t term_len, posting_count;
         if (bm25_read_size(fp, version, &term_len) != 0) return -1;
@@ -805,21 +849,28 @@ static int bm25_read_body(GV_BM25Index *index, FILE *fp, uint32_t version) {
             pl->postings = np;
             pl->capacity = (size_t)posting_count;
         }
+        int sorted = 1;
         for (uint64_t p = 0; p < posting_count; p++) {
             uint64_t doc_id, tf;
             if (bm25_read_size(fp, version, &doc_id) != 0 || bm25_read_size(fp, version, &tf) != 0) return -1;
-            GV_DocInfo *pdi = doc_id < SIZE_MAX ? find_doc_info(index, (size_t)doc_id) : NULL;
+            GV_DocInfo *pdi = bm25_load_doc(index, dense, dense_n, doc_id);
             if (pdi == NULL || tf > UINT32_MAX) return -1;
+            if (p > 0 && pl->postings[pl->count - 1].doc_id >= doc_id) sorted = 0;
+            if (sorted && link_doc_term(pdi, pl) != 0) return -1;
             pl->postings[pl->count].doc_id = (size_t)doc_id;
             pl->postings[pl->count].term_freq = (uint32_t)tf;
             pl->postings[pl->count].doc_length =
                 pdi->doc_length > UINT32_MAX ? UINT32_MAX : (uint32_t)pdi->doc_length;
             pl->count++;
         }
-        qsort(pl->postings, pl->count, sizeof(GV_Posting), compare_postings);
-        for (size_t p = 0; p < pl->count; p++) {
-            if (p > 0 && pl->postings[p].doc_id == pl->postings[p - 1].doc_id) return -1;
-            if (link_doc_term(find_doc_info(index, pl->postings[p].doc_id), pl) != 0) return -1;
+        if (!sorted) {
+            qsort(pl->postings, pl->count, sizeof(GV_Posting), compare_postings);
+            for (size_t p = 0; p < pl->count; p++) {
+                if (p > 0 && pl->postings[p].doc_id == pl->postings[p - 1].doc_id) return -1;
+                GV_DocInfo *pdi = bm25_load_doc(index, dense, dense_n, pl->postings[p].doc_id);
+                size_t linked = pdi->term_count;
+                if ((linked == 0 || pdi->terms[linked - 1] != pl) && link_doc_term(pdi, pl) != 0) return -1;
+            }
         }
         if (pl->count == 0) posting_list_drop(index, pl);
     }
