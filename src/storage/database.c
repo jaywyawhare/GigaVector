@@ -72,6 +72,9 @@ static FILE *fmemopen(void *buf, size_t size, const char *mode) {
 #include "index/lsh.h"
 #include "index/rabitq.h"
 #include "core/crc32.h"
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include "core/utils.h"
 #include "core/sim_time.h"
 #include "search/filter.h"
@@ -1380,6 +1383,25 @@ static void db_rwlock_init_writer_pref(pthread_rwlock_t *lock) {
 #define GV_DB_SNAPSHOT_MAX_VERSION 8u
 
 /** @brief Read and validate a snapshot header, index type and whole-file CRC; leaves @p in at the index payload. */
+/** @brief CRC of the first @p len bytes of @p in through a read-only mapping: 1 when done, 0 when unmappable, -1 on error. */
+static int db_crc_mapped(FILE *in, size_t len, uint32_t *crc) {
+#ifndef _WIN32
+    int fd = fileno(in);
+    if (fd < 0 || len == 0) return 0;
+    void *m = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) return 0;
+    (void)madvise(m, len, MADV_SEQUENTIAL);
+    *crc = gv_crc32_update_bulk(*crc, m, len);
+    munmap(m, len);
+    return 1;
+#else
+    (void)in;
+    (void)len;
+    (void)crc;
+    return 0;
+#endif
+}
+
 static int db_read_snapshot_prelude(FILE *in, const char *what, size_t dimension, GV_IndexType index_type,
                                     uint32_t *dim_out, uint64_t *count_out, uint32_t *version_out,
                                     uint64_t *gen_out) {
@@ -1411,11 +1433,13 @@ static int db_read_snapshot_prelude(FILE *in, const char *what, size_t dimension
             return -1;
         }
         uint32_t crc = gv_crc32_init();
-        const size_t bufsz = (size_t)1 << 20;
-        char *crcbuf = gv_alloc(bufsz);
-        if (!crcbuf) return -1;
         long remaining = end_pos - (long)sizeof(uint32_t);
-        while (remaining > 0) {
+        int mapped = db_crc_mapped(in, (size_t)remaining, &crc);
+        if (mapped < 0) return -1;
+        const size_t bufsz = (size_t)1 << 20;
+        char *crcbuf = mapped ? NULL : gv_alloc(bufsz);
+        if (!mapped && !crcbuf) return -1;
+        while (!mapped && remaining > 0) {
             size_t chunk = (remaining > (long)bufsz) ? bufsz : (size_t)remaining;
             if (fread(crcbuf, 1, chunk, in) != chunk) {
                 gv_free(crcbuf);
