@@ -440,6 +440,10 @@ int snapshot_load(GV_SnapshotManager **mgr_ptr, FILE *in)
             return -1;
         }
         size_t total_floats = e->vector_count * e->dimension;
+        if (!gv_file_has_bytes(in, (uint64_t)total_floats * sizeof(float))) {
+            snapshot_manager_destroy(mgr);
+            return -1;
+        }
         if (total_floats > 0) {
             e->data = gv_alloc(total_floats * sizeof(float));
             if (!e->data) {

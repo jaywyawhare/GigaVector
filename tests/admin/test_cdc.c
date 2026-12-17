@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "admin/cdc.h"
+#include "storage/database.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -184,6 +185,37 @@ static int test_multiple_event_types(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
+/** @brief Metadata updates and upsert-with-metadata each publish exactly one UPDATE event. */
+static int test_db_metadata_update_events(void) {
+    GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open");
+    GV_CDCStream *stream = cdc_create(NULL);
+    ASSERT(stream != NULL, "create");
+    db_set_cdc_stream(db, stream);
+    GV_CDCCursor cursor = cdc_get_cursor(stream);
+
+    float v[2] = {1.0f, 2.0f};
+    ASSERT(db_add_vector(db, v, 2) == 0, "insert");
+    const char *k[1] = {"tag"};
+    const char *val[1] = {"x"};
+    ASSERT(db_update_vector_metadata(db, 0, k, val, 1) == 0, "metadata update");
+    float w[2] = {3.0f, 4.0f};
+    ASSERT(db_upsert_with_metadata(db, 0, w, 2, k, val, 1) == 0, "upsert with metadata");
+
+    GV_CDCEvent ev[8];
+    memset(ev, 0, sizeof(ev));
+    int n = cdc_poll(stream, &cursor, ev, 8);
+    ASSERT(n == 3, "insert + two updates");
+    ASSERT(ev[0].type == GV_CDC_INSERT, "insert event");
+    ASSERT(ev[1].type == GV_CDC_UPDATE && ev[1].vector_index == 0, "metadata update event");
+    ASSERT(ev[2].type == GV_CDC_UPDATE && ev[2].dimension == 2, "upsert emits one update with data");
+    cdc_free_events(ev, (size_t)n);
+    db_set_cdc_stream(db, NULL);
+    db_close(db);
+    cdc_destroy(stream);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing config_init...",           test_config_init},
@@ -193,6 +225,7 @@ int main(void) {
         {"Testing cursor_from_sequence...",  test_cursor_from_sequence},
         {"Testing pending_count...",         test_pending_count},
         {"Testing multiple_event_types...",  test_multiple_event_types},
+        {"Testing db_metadata_update_events.", test_db_metadata_update_events},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

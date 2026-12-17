@@ -428,6 +428,7 @@ int soa_storage_load(GV_SoAStorage *storage, FILE *in, uint32_t version)
     if (read_u64(in, &count) != 0) return -1;
     if (dim == 0 || count > 100000000u) return -1;
     if (storage->dimension != (size_t)dim) return -1;
+    if (!gv_file_has_bytes(in, count * (uint64_t)dim * sizeof(float))) return -1;
 
     if (soa_storage_grow(storage, (size_t)count) != 0) return -1;
 

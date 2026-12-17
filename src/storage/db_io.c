@@ -386,7 +386,7 @@ int db_export_json(const GV_Database *db, const char *filepath) {
     if (rows != NULL) {
         size_t total = rows->count;
         for (size_t i = 0; i < total; i++) {
-            if (soa_storage_is_deleted(rows, i) == 1) {
+            if (!db_row_live_locked(db, rows, i)) {
                 continue;
             }
             const float *data = soa_storage_get_data(rows, i);
@@ -421,15 +421,19 @@ int db_export_json(const GV_Database *db, const char *filepath) {
             char *line = gv_json_stringify(obj, false);
             gv_json_free(obj);
             if (line) {
-                fprintf(fp, "%s\n", line);
+                int w = fprintf(fp, "%s\n", line);
                 gv_free(line);
+                if (w < 0) {
+                    exported = -1;
+                    break;
+                }
                 exported++;
             }
         }
     }
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
-    fclose(fp);
+    if (fclose(fp) != 0) exported = -1;
     return exported;
 }
 
@@ -575,7 +579,7 @@ int db_get_vector_copy(const GV_Database *db, size_t index, float *out, size_t o
     GV_SoAStorage *rows = db_row_store(db);
     if (!rows || index >= rows->count) {
         rc = -1;
-    } else if (soa_storage_is_deleted(rows, index) > 0) {
+    } else if (!db_row_live_locked(db, rows, index)) {
         rc = -2;
     } else {
         const float *src = soa_storage_get_data(rows, index);

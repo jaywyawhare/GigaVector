@@ -26,6 +26,7 @@ struct GV_SparseIndex {
     GV_SparsePosting **postings; /* array of length dimension */
     double *df;                  /* document frequency per dimension */
     double *doc_len;             /* document length per vector (sum of values) */
+    double *doc_norm;  /**< L2 norm per vector, cached for cosine scoring */
     double avg_doc_len;
     int use_bm25;                /* non-zero to use BM25 scoring */
     int *deleted;                /* Deletion flags: 1 if deleted, 0 if active */
@@ -146,7 +147,10 @@ GV_SparseIndex *sparse_index_create(size_t dimension) {
         return NULL;
     }
     idx->doc_len = (double *)gv_calloc(idx->capacity, sizeof(double));
-    if (!idx->doc_len) {
+    idx->doc_norm = (double *)gv_calloc(idx->capacity, sizeof(double));
+    if (!idx->doc_len || !idx->doc_norm) {
+        gv_free(idx->doc_norm);
+        gv_free(idx->doc_len);
         gv_free(idx->df);
         gv_free(idx->postings);
         gv_free(idx->deleted);
@@ -181,6 +185,7 @@ void sparse_index_destroy(GV_SparseIndex *index) {
     gv_free(index->postings);
     gv_free(index->df);
     gv_free(index->doc_len);
+    gv_free(index->doc_norm);
     gv_free(index->deleted);
     if (index->vectors) {
         for (size_t i = 0; i < index->count; ++i) {
@@ -189,6 +194,27 @@ void sparse_index_destroy(GV_SparseIndex *index) {
     }
     gv_free(index->vectors);
     gv_free(index);
+}
+
+size_t sparse_index_slot_count(const GV_SparseIndex *index) {
+    return index ? index->count : 0;
+}
+
+GV_Metadata *sparse_index_get_metadata(const GV_SparseIndex *index, size_t vector_index) {
+    if (index == NULL || vector_index >= index->count || index->deleted[vector_index] != 0 ||
+        index->vectors[vector_index] == NULL) {
+        return NULL;
+    }
+    return index->vectors[vector_index]->metadata;
+}
+
+/** @brief L2 norm of a sparse vector's values. */
+static double sparse_l2_norm(const GV_SparseVector *v) {
+    double sum = 0.0;
+    for (size_t i = 0; v && i < v->nnz; ++i) {
+        sum += (double)v->entries[i].value * (double)v->entries[i].value;
+    }
+    return sqrt(sum);
 }
 
 int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
@@ -221,6 +247,11 @@ int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
             return -1;
         }
         index->doc_len = tmp_len;
+        double *tmp_norm = (double *)gv_realloc(index->doc_norm, newcap * sizeof(double));
+        if (!tmp_norm) {
+            return -1;
+        }
+        index->doc_norm = tmp_norm;
 
         int *tmp_deleted = (int *)gv_realloc(index->deleted, newcap * sizeof(int));
         if (!tmp_deleted) {
@@ -278,6 +309,7 @@ int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
         index->df[dim] += 1.0;
     }
     index->doc_len[vid] = dl > 0.0 ? dl : 0.0;
+    index->doc_norm[vid] = sparse_l2_norm(vector);
     index->deleted[vid] = 0;
 
     index->count++;
@@ -384,12 +416,7 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
         size_t vid = touched[t];
         float dist = -scores[vid];
         if (as_cosine) {
-            const GV_SparseVector *sv = index->vectors[vid];
-            double vnorm = 0.0;
-            for (size_t i = 0; sv && i < sv->nnz; ++i) {
-                vnorm += (double)sv->entries[i].value * (double)sv->entries[i].value;
-            }
-            double denom = qnorm * sqrt(vnorm);
+            double denom = qnorm * index->doc_norm[vid];
             dist = denom > 0.0 ? (float)(1.0 - (double)scores[vid] / denom) : 1.0f;
         }
         sparse_heap_push(heap, &filled, k, (GV_SparseHit){ .dist = dist, .id = vid });
@@ -658,6 +685,7 @@ int sparse_index_update(GV_SparseIndex *index, size_t vector_index, GV_SparseVec
         new_dl += (double)new_vector->entries[i].value;
     }
     index->doc_len[vector_index] = new_dl > 0.0 ? new_dl : 0.0;
+    index->doc_norm[vector_index] = sparse_l2_norm(new_vector);
 
     /* Update the running total over live documents and recompute avg_doc_len.
      * The document being updated is live (deleted was checked above), so its

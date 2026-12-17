@@ -34,6 +34,8 @@
 #define GV_WAL_TYPE_TXN 5u
 #define GV_WAL_TYPE_INSERT_AT 6u
 #define GV_WAL_TYPE_TXN_AT 7u
+#define GV_WAL_TYPE_SPARSE_INSERT_AT 8u
+#define GV_WAL_TYPE_SPARSE_META 9u
 
 #define GV_WAL_MAX_DIM (1u << 20)
 #define GV_WAL_MAX_META 65536u
@@ -82,6 +84,10 @@ static int wal_writes_blocked(const GV_WAL *wal) {
 
 int wal_is_failed(const GV_WAL *wal) {
     return wal ? wal_writes_blocked(wal) : 0;
+}
+
+void wal_poison(GV_WAL *wal) {
+    if (wal) wal_mark_failed(wal);
 }
 
 static int wal_sync(FILE *f) {
@@ -204,23 +210,36 @@ static void wb_str(WalBuf *b, const char *s) {
     if (at && n) memcpy(at, s, n);
 }
 
-/** @brief Serialize a vector body: dim, floats, metadata pairs. */
-static int wb_vec_body(WalBuf *b, const float *data, size_t dimension,
-                       const char *const *keys, const char *const *values, size_t count) {
+/** @brief Serialize metadata pairs: count, then key/value strings. */
+static int wb_meta(WalBuf *b, const char *const *keys, const char *const *values, size_t count) {
     if (count > 0 && (keys == NULL || values == NULL)) return -1;
     if (count > GV_WAL_MAX_META) return -1;
     for (size_t i = 0; i < count; i++) {
         if (keys[i] == NULL || values[i] == NULL) return -1;
         if (strlen(keys[i]) > GV_WAL_MAX_STR || strlen(values[i]) > GV_WAL_MAX_STR) return -1;
     }
-    wb_u32(b, (uint32_t)dimension);
-    wb_floats(b, data, dimension);
     wb_u32(b, (uint32_t)count);
     for (size_t i = 0; i < count; i++) {
         wb_str(b, keys[i]);
         wb_str(b, values[i]);
     }
     return 0;
+}
+
+/** @brief Serialize a vector body: dim, floats, metadata pairs. */
+static int wb_vec_body(WalBuf *b, const float *data, size_t dimension,
+                       const char *const *keys, const char *const *values, size_t count) {
+    WalBuf meta;
+    wb_init(&meta);
+    int rc = wb_meta(&meta, keys, values, count);
+    if (rc == 0) {
+        wb_u32(b, (uint32_t)dimension);
+        wb_floats(b, data, dimension);
+        uint8_t *at = wb_room(b, meta.len);
+        if (at) memcpy(at, meta.p, meta.len);
+    }
+    wb_free(&meta);
+    return rc;
 }
 
 /**
@@ -457,6 +476,37 @@ int wal_append_insert_at(GV_WAL *wal, uint64_t slot, const float *data, size_t d
                           metadata_values, metadata_count, 0);
 }
 
+int wal_append_sparse_insert_at(GV_WAL *wal, uint64_t slot, const uint32_t *indices,
+                                const float *values, size_t nnz,
+                                const char *const *metadata_keys,
+                                const char *const *metadata_values, size_t metadata_count) {
+    if (wal == NULL || nnz > wal->dimension || (nnz > 0 && (indices == NULL || values == NULL)))
+        return -1;
+    WalBuf b;
+    wb_init(&b);
+    wb_u8(&b, GV_WAL_TYPE_SPARSE_INSERT_AT);
+    wb_u64(&b, slot);
+    wb_u32(&b, (uint32_t)wal->dimension);
+    wb_u32(&b, (uint32_t)nnz);
+    for (size_t i = 0; i < nnz; i++) wb_u32(&b, indices[i]);
+    wb_floats(&b, values, nnz);
+    int rc = wb_meta(&b, metadata_keys, metadata_values, metadata_count) == 0 ? wal_emit(wal, &b, 0) : -1;
+    wb_free(&b);
+    return rc;
+}
+
+int wal_append_sparse_meta(GV_WAL *wal, uint64_t slot, const char *const *metadata_keys,
+                           const char *const *metadata_values, size_t metadata_count) {
+    if (wal == NULL) return -1;
+    WalBuf b;
+    wb_init(&b);
+    wb_u8(&b, GV_WAL_TYPE_SPARSE_META);
+    wb_u64(&b, slot);
+    int rc = wb_meta(&b, metadata_keys, metadata_values, metadata_count) == 0 ? wal_emit(wal, &b, 0) : -1;
+    wb_free(&b);
+    return rc;
+}
+
 int wal_fsync_deferred(GV_WAL *wal) {
     if (wal == NULL) return -1;
     pthread_rwlock_rdlock(&wal->sync_lock);
@@ -606,12 +656,9 @@ static int wc_skip(WalCur *c, uint64_t n) {
     return 0;
 }
 
-/** @brief Skip a vector body. 0 ok, 1 runs past EOF, -1 structurally invalid. */
-static int wc_vec_body(WalCur *c, uint32_t expected_dim) {
-    uint32_t dim = 0, mc = 0;
-    if (wc_u32(c, &dim)) return 1;
-    if (dim == 0 || dim > GV_WAL_MAX_DIM || (expected_dim != 0 && dim != expected_dim)) return -1;
-    if (wc_skip(c, (uint64_t)dim * 4u)) return 1;
+/** @brief Skip metadata pairs. 0 ok, 1 runs past EOF, -1 structurally invalid. */
+static int wc_meta(WalCur *c) {
+    uint32_t mc = 0;
     if (wc_u32(c, &mc)) return 1;
     if (mc > GV_WAL_MAX_META) return -1;
     for (uint32_t i = 0; i < 2u * mc; i++) {
@@ -621,6 +668,24 @@ static int wc_vec_body(WalCur *c, uint32_t expected_dim) {
         if (wc_skip(c, slen)) return 1;
     }
     return 0;
+}
+
+/** @brief Skip a vector body. 0 ok, 1 runs past EOF, -1 structurally invalid. */
+static int wc_vec_body(WalCur *c, uint32_t expected_dim) {
+    uint32_t dim = 0;
+    if (wc_u32(c, &dim)) return 1;
+    if (dim == 0 || dim > GV_WAL_MAX_DIM || (expected_dim != 0 && dim != expected_dim)) return -1;
+    if (wc_skip(c, (uint64_t)dim * 4u)) return 1;
+    return wc_meta(c);
+}
+
+/** @brief Skip a sparse body: dim, nnz, indices, values, metadata. */
+static int wc_sparse_body(WalCur *c, uint32_t expected_dim) {
+    uint32_t dim = 0, nnz = 0;
+    if (wc_u32(c, &dim) || wc_u32(c, &nnz)) return 1;
+    if (dim == 0 || (expected_dim != 0 && dim != expected_dim) || nnz > dim) return -1;
+    if (wc_skip(c, (uint64_t)nnz * 8u)) return 1;
+    return wc_meta(c);
 }
 
 /**
@@ -651,6 +716,14 @@ static int wal_record_extent(FILE *f, uint64_t start, uint64_t end, uint32_t exp
         case GV_WAL_TYPE_INSERT_AT:
             rc = wc_u64(&c, &u64);
             if (rc == 0) rc = wc_vec_body(&c, expected_dim);
+            break;
+        case GV_WAL_TYPE_SPARSE_INSERT_AT:
+            rc = wc_u64(&c, &u64);
+            if (rc == 0) rc = wc_sparse_body(&c, expected_dim);
+            break;
+        case GV_WAL_TYPE_SPARSE_META:
+            rc = wc_u64(&c, &u64);
+            if (rc == 0) rc = wc_meta(&c);
             break;
         case GV_WAL_TYPE_IVFDISK_APPEND:
             rc = wc_skip(&c, 16);
@@ -725,16 +798,14 @@ static void wal_vec_free(WalVec *v) {
     memset(v, 0, sizeof(*v));
 }
 
-/** @brief Decode a vector body at the reader position into @p out (caller frees with wal_vec_free). */
-static int rd_vec_body(WalRd *r, size_t expected_dim, WalVec *out) {
+/**
+ * @brief Decode metadata pairs at the reader position into one block that starts with
+ * @p prefix_bytes of caller space (returned as out->block); caller frees with wal_vec_free.
+ */
+static int rd_meta_block(WalRd *r, size_t prefix_bytes, WalVec *out) {
     memset(out, 0, sizeof(*out));
-    uint32_t dim = 0, mc = 0;
-    if (rd_u32(r, &dim) != 0 || dim != (uint32_t)expected_dim) return -1;
-    if (r->len - r->pos < (size_t)dim * 4u) return -1;
-    size_t floats_at = r->pos;
-    r->pos += (size_t)dim * 4u;
+    uint32_t mc = 0;
     if (rd_u32(r, &mc) != 0 || mc > GV_WAL_MAX_META) return -1;
-
     size_t strings_at = r->pos;
     size_t str_bytes = 0;
     for (uint32_t i = 0; i < 2u * mc; i++) {
@@ -743,20 +814,18 @@ static int rd_vec_body(WalRd *r, size_t expected_dim, WalVec *out) {
         r->pos += slen;
         str_bytes += (size_t)slen + 1u;
     }
-
+    prefix_bytes = (prefix_bytes + sizeof(char *) - 1) / sizeof(char *) * sizeof(char *);
     size_t ptr_bytes = (size_t)mc * 2u * sizeof(char *);
-    size_t total = (size_t)dim * sizeof(float) + ptr_bytes + str_bytes;
+    size_t total = prefix_bytes + ptr_bytes + str_bytes;
     uint8_t *block = (uint8_t *)gv_alloc(total ? total : 1);
     if (block == NULL) return -1;
     out->block = block;
-    out->data = (float *)(void *)block;
-    rd_floats(r->p + floats_at, out->data, dim);
     out->meta_count = mc;
     if (mc > 0) {
-        const char **ptrs = (const char **)(block + (size_t)dim * sizeof(float));
+        const char **ptrs = (const char **)(void *)(block + prefix_bytes);
         out->keys = ptrs;
         out->values = ptrs + mc;
-        char *sp = (char *)(block + (size_t)dim * sizeof(float) + ptr_bytes);
+        char *sp = (char *)(block + prefix_bytes + ptr_bytes);
         size_t at = strings_at;
         for (uint32_t i = 0; i < 2u * mc; i++) {
             uint32_t slen = gv_get_u32(r->p + at);
@@ -770,6 +839,60 @@ static int rd_vec_body(WalRd *r, size_t expected_dim, WalVec *out) {
         }
     }
     return 0;
+}
+
+/** @brief Decode a vector body at the reader position into @p out (caller frees with wal_vec_free). */
+static int rd_vec_body(WalRd *r, size_t expected_dim, WalVec *out) {
+    memset(out, 0, sizeof(*out));
+    uint32_t dim = 0;
+    if (rd_u32(r, &dim) != 0 || dim != (uint32_t)expected_dim) return -1;
+    if (r->len - r->pos < (size_t)dim * 4u) return -1;
+    size_t floats_at = r->pos;
+    r->pos += (size_t)dim * 4u;
+    if (rd_meta_block(r, (size_t)dim * sizeof(float), out) != 0) return -1;
+    out->data = (float *)out->block;
+    rd_floats(r->p + floats_at, out->data, dim);
+    return 0;
+}
+
+/** @brief Decode and apply a SPARSE_INSERT_AT or SPARSE_META record body. */
+static int wal_apply_sparse(WalRd *r, uint8_t type, size_t dim, const GV_WALReplayOps *ops,
+                            void *ctx) {
+    uint64_t slot = 0;
+    uint32_t rdim = 0, nnz = 0;
+    if (rd_u64(r, &slot) != 0) return -1;
+    size_t pair_at = 0;
+    if (type == GV_WAL_TYPE_SPARSE_INSERT_AT) {
+        if (rd_u32(r, &rdim) != 0 || rdim != (uint32_t)dim || rd_u32(r, &nnz) != 0 || nnz > rdim ||
+            (r->len - r->pos) / 8u < nnz)
+            return -1;
+        pair_at = r->pos;
+        r->pos += (size_t)nnz * 8u;
+    }
+    WalVec v;
+    if (rd_meta_block(r, (size_t)nnz * (sizeof(uint32_t) + sizeof(float)), &v) != 0) return -1;
+    if (r->pos != r->len) {
+        wal_vec_free(&v);
+        return -1;
+    }
+    int rc = 0;
+    if (type == GV_WAL_TYPE_SPARSE_META) {
+        if (ops->on_sparse_meta &&
+            ops->on_sparse_meta(ctx, slot, v.keys, v.values, v.meta_count) != 0) rc = -2;
+    } else {
+        uint32_t *idx = (uint32_t *)v.block;
+        float *val = (float *)(void *)(idx + nnz);
+        for (uint32_t i = 0; i < nnz; i++) {
+            idx[i] = gv_get_u32(r->p + pair_at + 4u * i);
+            if (idx[i] >= rdim) rc = -1;
+        }
+        rd_floats(r->p + pair_at + 4u * nnz, val, nnz);
+        if (rc == 0 && ops->on_sparse_insert &&
+            ops->on_sparse_insert(ctx, slot, idx, val, nnz, v.keys, v.values, v.meta_count) != 0)
+            rc = -2;
+    }
+    wal_vec_free(&v);
+    return rc;
 }
 
 /** @brief Apply a fully-decoded transaction (inserts then deletes). */
@@ -816,7 +939,7 @@ static int wal_apply_txn(WalRd *r, uint8_t type, size_t dim, const GV_WALReplayO
 
 int wal_apply_record_ops(const uint8_t *record, size_t len, int has_crc,
                          size_t expected_dimension, const GV_WALReplayOps *ops, void *ctx) {
-    static const GV_WALReplayOps no_ops = { NULL, NULL, NULL, NULL };
+    static const GV_WALReplayOps no_ops = { 0 };
     if (!record || len == 0 || expected_dimension == 0) return -1;
     if (ops == NULL) ops = &no_ops;
     size_t body = len;
@@ -852,6 +975,9 @@ int wal_apply_record_ops(const uint8_t *record, size_t len, int has_crc,
         case GV_WAL_TYPE_TXN:
         case GV_WAL_TYPE_TXN_AT:
             return wal_apply_txn(&r, type, expected_dimension, ops, ctx);
+        case GV_WAL_TYPE_SPARSE_INSERT_AT:
+        case GV_WAL_TYPE_SPARSE_META:
+            return wal_apply_sparse(&r, type, expected_dimension, ops, ctx);
         case GV_WAL_TYPE_INSERT:
         case GV_WAL_TYPE_INSERT_AT:
         case GV_WAL_TYPE_UPDATE: {
@@ -994,6 +1120,7 @@ static int legacy_ivfdisk(void *c, uint64_t head, uint64_t vid, const float *dat
 /** @brief Translate a legacy callback set into GV_WALReplayOps. */
 static GV_WALReplayOps legacy_ops(const WalLegacy *l) {
     GV_WALReplayOps ops;
+    memset(&ops, 0, sizeof(ops));
     ops.on_insert = (l->simple_insert || l->rich_insert) ? legacy_insert : NULL;
     ops.on_delete = l->on_delete ? legacy_delete : NULL;
     ops.on_update = l->on_update ? legacy_update : NULL;
@@ -1096,6 +1223,27 @@ static int dump_ivfdisk(void *c, uint64_t head, uint64_t vid, const float *data,
     return 0;
 }
 
+static int dump_sparse_insert(void *c, uint64_t slot, const uint32_t *indices, const float *values,
+                              size_t nnz, const char *const *keys, const char *const *vals,
+                              size_t count) {
+    WalDump *d = (WalDump *)c;
+    (void)indices;
+    (void)values;
+    fprintf(d->out, "#%zu SPARSE_INSERT slot=%llu nnz=%zu", d->index++, (unsigned long long)slot, nnz);
+    for (size_t i = 0; i < count; i++) fprintf(d->out, " meta[%s]=%s", keys[i], vals[i]);
+    fprintf(d->out, "\n");
+    return 0;
+}
+
+static int dump_sparse_meta(void *c, uint64_t slot, const char *const *keys,
+                            const char *const *vals, size_t count) {
+    WalDump *d = (WalDump *)c;
+    fprintf(d->out, "#%zu SPARSE_META slot=%llu", d->index++, (unsigned long long)slot);
+    for (size_t i = 0; i < count; i++) fprintf(d->out, " meta[%s]=%s", keys[i], vals[i]);
+    fprintf(d->out, "\n");
+    return 0;
+}
+
 int wal_dump(const char *path, size_t expected_dimension, uint32_t expected_index_type, FILE *out) {
     if (path == NULL || expected_dimension == 0 || out == NULL) return -1;
     FILE *f = fopen(path, "rb");
@@ -1107,7 +1255,8 @@ int wal_dump(const char *path, size_t expected_dimension, uint32_t expected_inde
     fprintf(out, "WAL %s: version=%u dimension=%zu index_type=%u\n", path, version,
             expected_dimension, file_index);
     WalDump d = { out, 0 };
-    GV_WALReplayOps ops = { dump_insert, dump_delete, dump_update, dump_ivfdisk };
+    GV_WALReplayOps ops = { dump_insert, dump_delete, dump_update, dump_ivfdisk,
+                            dump_sparse_insert, dump_sparse_meta };
     return wal_replay_ops(path, expected_dimension, &ops, &d, expected_index_type);
 }
 
@@ -1189,6 +1338,7 @@ static int wal_truncate_locked(GV_WAL *wal, uint64_t gen) {
     wal->version = GV_WAL_VERSION;
     wal->gen = gen;
     wal->since_sync = 0;
+    __atomic_store_n(&wal->failed, 0, __ATOMIC_SEQ_CST);
     (void)wal_fseek(wal->file, 0, SEEK_END);
     long long end = wal_ftell(wal->file);
     pthread_mutex_lock(&wal->index_lock);

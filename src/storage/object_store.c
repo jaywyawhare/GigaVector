@@ -11,6 +11,7 @@
 #include <sys/types.h>
 
 #include "core/memory.h"
+#include "core/atomic_file.h"
 #include "core/utils.h"
 
 #ifdef _WIN32
@@ -72,10 +73,11 @@ static char *fs_encode_key(const char *root, const char *key) {
     memcpy(path, root, rl); p = rl;
     path[p++] = '/';
     static const char hex[] = "0123456789ABCDEF";
+    int all_dots = kl > 0 && strspn(key, ".") == kl;
     for (size_t i = 0; i < kl; i++) {
         unsigned char c = (unsigned char)key[i];
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+            (c >= '0' && c <= '9') || (c == '.' && !all_dots) || c == '_' || c == '-') {
             path[p++] = (char)c;
         } else {
             path[p++] = '%'; path[p++] = hex[c >> 4]; path[p++] = hex[c & 0xF];
@@ -87,36 +89,10 @@ static char *fs_encode_key(const char *root, const char *key) {
 
 static int fs_put(void *ctx, const char *key, const void *data, size_t len) {
     FsCtx *fs = (FsCtx *)ctx;
+    if (key[0] == '\0' || (len > 0 && data == NULL)) return -1;
     char *path = fs_encode_key(fs->root, key);
     if (!path) return -1;
-    char *tmp = (char *)gv_alloc(strlen(path) + 16);
-    if (!tmp) { gv_free(path); return -1; }
-    snprintf(tmp, strlen(path) + 16, "%s.tmp%d", path, (int)getpid());
-
-    int rc = -1;
-    FILE *f = fopen(tmp, "wb");
-    if (f) {
-        int ok = (len == 0) || (fwrite(data, 1, len, f) == len);
-        if (ok) ok = (fflush(f) == 0 && fsync(fileno(f)) == 0);
-        fclose(f);
-        if (ok && rename(tmp, path) == 0) {
-            rc = 0;
-#ifndef _WIN32
-            /* fsync the containing directory so the rename itself survives a
-             * crash (the file bytes were fsync'd above, the link was not). */
-            char *slash = strrchr(path, '/');
-            if (slash) {
-                *slash = '\0';
-                int dfd = open(path[0] ? path : "/", O_RDONLY | O_DIRECTORY);
-                *slash = '/';
-                if (dfd >= 0) { fsync(dfd); close(dfd); }
-            }
-#endif
-        } else {
-            remove(tmp);
-        }
-    }
-    gv_free(tmp);
+    int rc = gv_atomic_write_file(path, data, len);
     gv_free(path);
     return rc;
 }

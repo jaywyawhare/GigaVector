@@ -22,56 +22,55 @@
 #include "search/filter_ops.h"
 #include "multimodal/metadata_index.h"
 
+#include "storage/db_internal.h"
+
 #define MEMORY_ID_PREFIX "mem_"
 #define MEMORY_ID_BUFFER_SIZE 64
 
-/** @brief Resolve a memory id to its live row through the metadata inverted index. */
-static int memory_find_vector_index(GV_Database *db, const char *memory_id,
-                                    size_t *out_index) {
-    if (db == NULL || memory_id == NULL || out_index == NULL) {
+/** @brief Resolve a memory id to its live row; caller holds db->rwlock (read or write). */
+static int memory_find_vector_index_locked(GV_Database *db, const char *memory_id,
+                                           size_t *out_index) {
+    GV_SoAStorage *rows = db_row_store(db);
+    if (memory_id == NULL || out_index == NULL || rows == NULL) {
         return -1;
     }
-    size_t scratch[4];
-    int n = -1;
-    pthread_rwlock_rdlock(&db->rwlock);
+    size_t count = rows->count;
     if (db->metadata_index != NULL) {
-        n = metadata_index_query(db->metadata_index, "memory_id", memory_id, scratch, 4);
-    }
-    pthread_rwlock_unlock(&db->rwlock);
-    if (db->metadata_index == NULL) {
-        char filter_expr[256];
-        snprintf(filter_expr, sizeof(filter_expr), "memory_id == \"%s\"", memory_id);
-        n = db_find_by_filter(db, filter_expr, scratch, 4);
-    }
-    if (n <= 0 || db->soa_storage == NULL) {
+        size_t scratch[4];
+        int n = metadata_index_query(db->metadata_index, "memory_id", memory_id, scratch, 4);
+        for (int i = 0; i < n && i < 4; i++) {
+            if (scratch[i] < count && soa_storage_is_deleted(rows, scratch[i]) == 0) {
+                *out_index = scratch[i];
+                return 0;
+            }
+        }
         return -1;
     }
-    for (int i = 0; i < n && i < 4; i++) {
-        if (scratch[i] < db->soa_storage->count &&
-            soa_storage_is_deleted(db->soa_storage, scratch[i]) == 0) {
-            *out_index = scratch[i];
-            return 0;
+    for (size_t i = 0; i < count; i++) {
+        if (soa_storage_is_deleted(rows, i) != 0) continue;
+        for (const GV_Metadata *m = soa_storage_get_metadata(rows, i); m; m = m->next) {
+            if (m->key && m->value && strcmp(m->key, "memory_id") == 0 &&
+                strcmp(m->value, memory_id) == 0) {
+                *out_index = i;
+                return 0;
+            }
         }
     }
     return -1;
 }
 
-static int memory_get_vector_by_id(GV_Database *db, const char *memory_id,
-                                   GV_Vector *out_vec, size_t *out_index) {
+/** @brief GV_DbSlotResolver adapter over memory_find_vector_index_locked. */
+static int memory_resolve_slot(GV_Database *db, void *ctx, size_t *slot) {
+    return memory_find_vector_index_locked(db, (const char *)ctx, slot);
+}
+
+/** @brief View of the live row for @p memory_id; caller holds db->rwlock and copies before unlocking. */
+static int memory_get_vector_locked(GV_Database *db, const char *memory_id, GV_Vector *out_vec) {
     size_t idx;
-    if (memory_find_vector_index(db, memory_id, &idx) != 0) {
+    if (memory_find_vector_index_locked(db, memory_id, &idx) != 0) {
         return -1;
     }
-    if (db->soa_storage == NULL || soa_storage_is_deleted(db->soa_storage, idx) == 1) {
-        return -1;
-    }
-    if (soa_storage_get_vector_view(db->soa_storage, idx, out_vec) != 0) {
-        return -1;
-    }
-    if (out_index != NULL) {
-        *out_index = idx;
-    }
-    return 0;
+    return soa_storage_get_vector_view(db_row_store(db), idx, out_vec) == 0 ? 0 : -1;
 }
 
 static void memory_layer_free_extracted_entities(GV_GraphEntity *entities, size_t entity_count,
@@ -1073,7 +1072,10 @@ int memory_get(GV_MemoryLayer *layer, const char *memory_id,
     }
 
     GV_Vector vec;
-    if (memory_get_vector_by_id(layer->db, memory_id, &vec, NULL) != 0) {
+    GV_Database *db = layer->db;
+    pthread_rwlock_rdlock(&db->rwlock);
+    if (memory_get_vector_locked(db, memory_id, &vec) != 0) {
+        pthread_rwlock_unlock(&db->rwlock);
         return -1;
     }
 
@@ -1091,6 +1093,7 @@ int memory_get(GV_MemoryLayer *layer, const char *memory_id,
         parse_memory_metadata(vec.metadata, meta);
         result->metadata = meta;
     }
+    pthread_rwlock_unlock(&db->rwlock);
 
     result->related = NULL;
     result->related_count = 0;
@@ -1105,15 +1108,13 @@ int memory_get_embedding(GV_MemoryLayer *layer, const char *memory_id,
     }
 
     GV_Vector vec;
-    if (memory_get_vector_by_id(layer->db, memory_id, &vec, NULL) != 0) {
-        return -1;
-    }
-    if (vec.data == NULL || vec.dimension != dimension) {
-        return -2;
-    }
-
-    memcpy(out_embedding, vec.data, dimension * sizeof(float));
-    return 0;
+    GV_Database *db = layer->db;
+    pthread_rwlock_rdlock(&db->rwlock);
+    int rc = memory_get_vector_locked(db, memory_id, &vec) != 0 ? -1 : 0;
+    if (rc == 0 && (vec.data == NULL || vec.dimension != dimension)) rc = -2;
+    if (rc == 0) memcpy(out_embedding, vec.data, dimension * sizeof(float));
+    pthread_rwlock_unlock(&db->rwlock);
+    return rc;
 }
 
 int memory_delete(GV_MemoryLayer *layer, const char *memory_id) {
@@ -1121,13 +1122,8 @@ int memory_delete(GV_MemoryLayer *layer, const char *memory_id) {
         return -1;
     }
 
-    size_t vector_index;
-    if (memory_find_vector_index(layer->db, memory_id, &vector_index) != 0) {
-        return -1;
-    }
-
     pthread_mutex_lock(&layer->mutex);
-    int rc = db_delete_vector_by_index(layer->db, vector_index);
+    int rc = db_delete_resolved(layer->db, memory_resolve_slot, (void *)memory_id);
     pthread_mutex_unlock(&layer->mutex);
     return rc;
 }
@@ -1136,9 +1132,15 @@ int memory_delete_by_source(GV_MemoryLayer *layer, const char *source) {
     if (layer == NULL || layer->db == NULL || source == NULL) {
         return -1;
     }
-    /* Memories carry their provenance as the "source" metadata key. */
-    char filter[512];
-    snprintf(filter, sizeof(filter), "source == \"%s\"", source);
+    char filter[1100];
+    size_t o = (size_t)snprintf(filter, sizeof(filter), "source == \"");
+    for (const char *p = source; *p; p++) {
+        if (o + 4 >= sizeof(filter)) return -1;
+        if (*p == '"' || *p == '\\') filter[o++] = '\\';
+        filter[o++] = *p;
+    }
+    filter[o++] = '"';
+    filter[o] = '\0';
     return db_delete_by_filter(layer->db, filter);
 }
 
@@ -1512,11 +1514,6 @@ int memory_update(GV_MemoryLayer *layer, const char *memory_id,
         return -1;
     }
 
-    size_t vector_index;
-    if (memory_find_vector_index(layer->db, memory_id, &vector_index) != 0) {
-        return -1;
-    }
-
     GV_Metadata *meta_list = create_memory_metadata(new_metadata);
     if (meta_list == NULL) {
         return -1;
@@ -1530,7 +1527,8 @@ int memory_update(GV_MemoryLayer *layer, const char *memory_id,
         return -1;
     }
 
-    int result = db_update_vector_metadata(layer->db, vector_index, keys, values, meta_count);
+    int result = db_update_metadata_resolved(layer->db, memory_resolve_slot, (void *)memory_id,
+                                             keys, values, meta_count);
     gv_free(keys);
     gv_free(values);
     metadata_free(meta_list);

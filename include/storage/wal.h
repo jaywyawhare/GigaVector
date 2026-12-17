@@ -132,6 +132,9 @@ int wal_fsync_deferred(GV_WAL *wal);
  */
 int wal_is_failed(const GV_WAL *wal);
 
+/** @brief Latch @p wal failed so it rejects appends until the next successful truncate. */
+void wal_poison(GV_WAL *wal);
+
 /**
  * @brief Append a whole transaction as ONE atomic record.
  *
@@ -321,7 +324,22 @@ typedef struct {
                      size_t metadata_count);
     int (*on_ivfdisk_append)(void *ctx, uint64_t head_id, uint64_t vector_id,
                              const float *data, size_t dimension);
+    int (*on_sparse_insert)(void *ctx, uint64_t slot, const uint32_t *indices,
+                            const float *values, size_t nnz, const char *const *metadata_keys,
+                            const char *const *metadata_values, size_t metadata_count);
+    int (*on_sparse_meta)(void *ctx, uint64_t slot, const char *const *metadata_keys,
+                          const char *const *metadata_values, size_t metadata_count);
 } GV_WALReplayOps;
+
+/** @brief Durable sparse row insert at @p slot (indices must be < the WAL dimension). */
+int wal_append_sparse_insert_at(GV_WAL *wal, uint64_t slot, const uint32_t *indices,
+                                const float *values, size_t nnz,
+                                const char *const *metadata_keys,
+                                const char *const *metadata_values, size_t metadata_count);
+
+/** @brief Durable merge of metadata pairs into the sparse row at @p slot. */
+int wal_append_sparse_meta(GV_WAL *wal, uint64_t slot, const char *const *metadata_keys,
+                           const char *const *metadata_values, size_t metadata_count);
 
 /** @brief Deferred-fsync INSERT record that carries the slot the insert was assigned. */
 int wal_append_insert_at_deferred(GV_WAL *wal, uint64_t slot, const float *data, size_t dimension,

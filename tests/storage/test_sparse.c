@@ -193,6 +193,42 @@ static int test_sparse_persistence(void) {
     return 0;
 }
 
+/** @brief Sparse inserts and metadata updates survive a crash via WAL replay. */
+static int test_sparse_wal_replay(void) {
+    char path[512];
+    gv_test_make_temp_path(path, sizeof(path), "tmp_sparse_wal", ".bin");
+    gv_test_remove_db(path);
+
+    GV_Database *db = db_open(path, 100, GV_INDEX_TYPE_SPARSE);
+    ASSERT(db != NULL, "open");
+    uint32_t i0[2] = {1, 7};
+    float v0[2] = {1.0f, 2.0f};
+    uint32_t i1[2] = {3, 9};
+    float v1[2] = {4.0f, 1.0f};
+    ASSERT(db_add_sparse_vector(db, i0, v0, 2, 100, "tag", "a") == 0, "add 0");
+    ASSERT(db_add_sparse_vector(db, i1, v1, 2, 100, "tag", "b") == 0, "add 1");
+    uint32_t bad[1] = {100};
+    ASSERT(db_add_sparse_vector(db, bad, v0, 1, 100, NULL, NULL) != 0, "reject index >= dim");
+    const char *k[1] = {"tag"};
+    const char *v[1] = {"c"};
+    ASSERT(db_update_vector_metadata(db, 1, k, v, 1) == 0, "update meta");
+    db_close(db);
+
+    db = db_open(path, 100, GV_INDEX_TYPE_SPARSE);
+    ASSERT(db != NULL, "reopen");
+    ASSERT(db->count == 2, "count after replay");
+    const char *m = db_get_metadata_value(db, 1, "tag");
+    ASSERT(m && strcmp(m, "c") == 0, "metadata update replayed");
+    GV_SearchResult res[1] = {0};
+    int n = db_search_sparse(db, i1, v1, 2, 1, res, GV_DISTANCE_COSINE);
+    ASSERT(n == 1, "search after replay");
+    ASSERT(fabsf(res[0].distance) < 1e-5f, "cosine self-distance");
+    gv_search_results_free(res, (size_t)n);
+    db_close(db);
+    gv_test_remove_db(path);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_sparse_basic_insert_search();
@@ -201,6 +237,7 @@ int main(void) {
     rc |= test_sparse_large_dataset();
     rc |= test_sparse_empty_query();
     rc |= test_sparse_persistence();
+    rc |= test_sparse_wal_replay();
     return rc;
 }
 

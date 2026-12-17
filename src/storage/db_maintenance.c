@@ -281,8 +281,63 @@ static int db_wal_apply_ivfdisk_append(void *ctx, uint64_t head_id, uint64_t vec
     return 0;
 }
 
+static int db_wal_apply_sparse_insert(void *ctx, uint64_t slot, const uint32_t *indices,
+                                      const float *values, size_t nnz, const char *const *keys,
+                                      const char *const *vals, size_t count) {
+    DbReplayCtx *rc = (DbReplayCtx *)ctx;
+    GV_Database *db = rc->db;
+    if (db->index_type != GV_INDEX_TYPE_SPARSE || db->sparse_index == NULL) return -1;
+    if (nnz > 0 && !db_vector_is_finite(values, nnz)) return -1;
+    pthread_rwlock_wrlock(&db->rwlock);
+    int saved_replaying = db->wal_replaying;
+    db->wal_replaying = !rc->idempotent;
+    int status = 0;
+    size_t cur = sparse_index_slot_count(db->sparse_index);
+    if (slot < (uint64_t)cur) {
+        if (!rc->idempotent) {
+            GV_LOG_ERROR("WAL replay: sparse insert for slot %llu but database already holds %zu slots",
+                         (unsigned long long)slot, cur);
+            status = -1;
+        }
+        db->wal_replaying = saved_replaying;
+        pthread_rwlock_unlock(&db->rwlock);
+        return status;
+    }
+    int pad_replaying = db->wal_replaying;
+    db->wal_replaying = 1;
+    while (status == 0 && cur < slot) {
+        size_t placed = 0;
+        status = db_sparse_insert_locked(db, NULL, NULL, 0, NULL, NULL, 0, &placed);
+        if (status == 0) status = sparse_index_delete(db->sparse_index, placed);
+        cur = sparse_index_slot_count(db->sparse_index);
+    }
+    db->wal_replaying = pad_replaying;
+    if (status == 0) status = db_sparse_insert_locked(db, indices, values, nnz, keys, vals, count, NULL);
+    if (status == 0) db->generation += 1;
+    db->wal_replaying = saved_replaying;
+    pthread_rwlock_unlock(&db->rwlock);
+    return status;
+}
+
+static int db_wal_apply_sparse_meta(void *ctx, uint64_t slot, const char *const *keys,
+                                    const char *const *vals, size_t count) {
+    DbReplayCtx *rc = (DbReplayCtx *)ctx;
+    GV_Database *db = rc->db;
+    if (db->index_type != GV_INDEX_TYPE_SPARSE) return -1;
+    pthread_rwlock_wrlock(&db->rwlock);
+    int saved_replaying = db->wal_replaying;
+    db->wal_replaying = !rc->idempotent;
+    if (db_update_vector_metadata_locked(db, (size_t)slot, keys, vals, count) != 0)
+        GV_LOG_WARN("WAL replay: sparse metadata update of slot %llu skipped",
+                    (unsigned long long)slot);
+    db->wal_replaying = saved_replaying;
+    pthread_rwlock_unlock(&db->rwlock);
+    return 0;
+}
+
 static const GV_WALReplayOps db_replay_ops = {
-    db_wal_apply_insert, db_wal_apply_delete, db_wal_apply_update, db_wal_apply_ivfdisk_append
+    db_wal_apply_insert, db_wal_apply_delete, db_wal_apply_update, db_wal_apply_ivfdisk_append,
+    db_wal_apply_sparse_insert, db_wal_apply_sparse_meta
 };
 
 GV_IndexType index_suggest(size_t dimension, size_t expected_count) {
@@ -614,7 +669,10 @@ int db_compact_soa_storage_locked(GV_Database *db) {
     db_refresh_count(db);
 
     if (db->filepath != NULL && db_save_locked(db, db->filepath) != 0) {
-        GV_LOG_ERROR("db_compact: checkpoint after compaction failed - restart may misapply the WAL");
+        GV_LOG_ERROR("db_compact: checkpoint after compaction failed - WAL rejects writes until the next save");
+        pthread_mutex_lock(&db->wal_mutex);
+        wal_poison(db->wal);
+        pthread_mutex_unlock(&db->wal_mutex);
         return -1;
     }
     if (db->filepath == NULL && db->wal != NULL) {

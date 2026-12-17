@@ -42,6 +42,12 @@ void sparse_index_destroy(GV_SparseIndex *index);
  */
 int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector);
 
+/** @brief Slots ever assigned (deleted slots included); the next add lands at this index. */
+size_t sparse_index_slot_count(const GV_SparseIndex *index);
+
+/** @brief Metadata list of a live slot (owned by the index), or NULL if deleted or out of range. */
+GV_Metadata *sparse_index_get_metadata(const GV_SparseIndex *index, size_t vector_index);
+
 /**
  * @brief Search top-k for a sparse query.
  *

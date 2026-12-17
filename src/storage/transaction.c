@@ -48,9 +48,14 @@ GV_DBTxn *db_begin(GV_Database *db) {
 GV_TxnState db_txn_state(const GV_DBTxn *t) { return t ? t->state : GV_TXN_ABORTED; }
 uint64_t db_txn_read_version(const GV_DBTxn *t) { return t ? t->read_version : 0; }
 
+/** One transaction stages at most this much vector data and this many deletes. */
+#define GV_TXN_MAX_STAGED_BYTES ((size_t)256 << 20)
+#define GV_TXN_MAX_DELETES      ((size_t)1 << 22)
+
 int db_txn_add_vector(GV_DBTxn *t, const float *data, size_t dimension) {
     if (!t || !data || t->state != GV_TXN_ACTIVE || dimension != t->dimension) return -1;
     if (!db_vector_is_finite(data, dimension)) return -1;
+    if (t->ins_n + 1 > GV_TXN_MAX_STAGED_BYTES / (dimension * sizeof(float))) return -1;
     if (t->ins_n == t->ins_cap) {
         size_t nc = t->ins_cap ? t->ins_cap * 2 : 8;
         float **na = (float **)gv_realloc(t->ins_data, nc * sizeof(float *));
@@ -65,7 +70,7 @@ int db_txn_add_vector(GV_DBTxn *t, const float *data, size_t dimension) {
 }
 
 int db_txn_delete(GV_DBTxn *t, size_t vector_index) {
-    if (!t || t->state != GV_TXN_ACTIVE) return -1;
+    if (!t || t->state != GV_TXN_ACTIVE || t->del_n >= GV_TXN_MAX_DELETES) return -1;
     if (t->del_n == t->del_cap) {
         size_t nc = t->del_cap ? t->del_cap * 2 : 8;
         size_t *nd = (size_t *)gv_realloc(t->del_idx, nc * sizeof(size_t));
@@ -258,9 +263,21 @@ int db_commit(GV_DBTxn *t) {
     __atomic_add_fetch(&db->total_inserts, t->ins_n, __ATOMIC_RELAXED);
     db->generation += 1;
     if (t->ins_n) db_update_memory_usage(db);
+    size_t n_ev = t->ins_n + del_n;
+    uint64_t *seqs = n_ev ? (uint64_t *)gv_alloc(n_ev * sizeof(uint64_t)) : NULL;
+    for (size_t i = 0; seqs && i < n_ev; i++) seqs[i] = db_cdc_reserve_locked(db);
     pthread_rwlock_unlock(&db->rwlock);
     pthread_mutex_unlock(&db->txn_mutex);
     (void)db_wal_settle(owed);
+    for (size_t i = 0; seqs && i < t->ins_n; i++) {
+        db_emit_change_seq(db, seqs[i], GV_CDC_INSERT, GV_EVENT_INSERT, (size_t)slots[i],
+                           t->ins_data[i], t->dimension);
+    }
+    for (size_t i = 0; seqs && i < del_n; i++) {
+        db_emit_change_seq(db, seqs[t->ins_n + i], GV_CDC_DELETE, GV_EVENT_DELETE,
+                           (size_t)dels[i], NULL, 0);
+    }
+    gv_free(seqs);
     gv_free(slots);
     gv_free(dels);
 

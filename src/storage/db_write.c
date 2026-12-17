@@ -90,12 +90,17 @@ int db_hnsw_link_slots(GV_Database *db, const size_t *slots, size_t n) {
 /** @brief Open a thread-local WAL batch that coalesces deferred fsyncs. */
 void db_wal_batch_begin(void) { g_wal_batch_depth++; }
 
-/** @brief Close a WAL batch; the outermost end performs the owed fsync. */
+int db_wal_batch_active(void) { return g_wal_batch_depth > 0; }
+
+/** @brief Close a WAL batch; the outermost end performs the owed fsync, then releases or
+ *  cancels the change events held back until the batch was durable. */
 int db_wal_batch_end(void) {
     if (g_wal_batch_depth > 0 && --g_wal_batch_depth > 0) return 0;
     GV_WAL *owed = g_wal_batch_owed;
     g_wal_batch_owed = NULL;
-    if (owed != NULL && wal_fsync_deferred(owed) != 0) {
+    int durable = owed == NULL || wal_fsync_deferred(owed) == 0;
+    db_emit_flush_deferred(durable);
+    if (!durable) {
         GV_LOG_ERROR("db_wal_batch_end: WAL fsync failed - batch not durable");
         return -1;
     }
@@ -537,7 +542,7 @@ static void db_ivfdisk_flush_locked(GV_Database *db, const size_t *idx, size_t m
  */
 static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t n,
                               uint64_t start_us, int *status, size_t *slots, uint64_t *seqs,
-                              GV_WAL **owed) {
+                              GV_WAL **owed, const char *point_id) {
     size_t link[GV_BATCH_LOCK_CHUNK];
     size_t staged[GV_BATCH_LOCK_CHUNK];
     size_t nlink = 0, nstaged = 0, ok = 0;
@@ -560,6 +565,10 @@ static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t
         }
         if (defer && applied) link[nlink++] = slots[i];
     }
+    if (point_id != NULL && n == 1 && status[0] == GV_BATCH_OK && db->id_map != NULL &&
+        point_id_set(db->id_map, point_id, slots[0]) != 0) {
+        GV_LOG_ERROR("db_insert: id map update for slot %zu failed", slots[0]);
+    }
     g_ivfdisk_defer = prev_disk;
     if (disk_batch) db_ivfdisk_flush_locked(db, staged, nstaged, status, slots, &ok, owed);
     (void)db_set_hnsw_defer_link(prev_defer);
@@ -580,7 +589,7 @@ static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t
 /** @brief The single-vector insert entry point behind every db_add_vector* call. */
 static int db_insert_common(GV_Database *db, const float *data, size_t dimension,
                             const char *const *keys, const char *const *values, size_t count,
-                            size_t *out_index) {
+                            size_t *out_index, const char *point_id) {
     if (db == NULL) return -1;
     GV_BatchItem it = { data, dimension, keys, values, count };
     int status = db_batch_validate(db, &it);
@@ -590,7 +599,7 @@ static int db_insert_common(GV_Database *db, const float *data, size_t dimension
     size_t slot = 0;
     uint64_t seq = 0;
     GV_WAL *owed = NULL;
-    int rc = db_insert_items(db, &it, 1, start_us, &status, &slot, &seq, &owed) == 1 ? 0 : -1;
+    int rc = db_insert_items(db, &it, 1, start_us, &status, &slot, &seq, &owed, point_id) == 1 ? 0 : -1;
 
     if (rc == 0 && db_wal_settle(owed) != 0) {
         GV_LOG_ERROR("db_add_vector: deferred WAL fsync failed - insert not durable");
@@ -609,13 +618,19 @@ static int db_insert_common(GV_Database *db, const float *data, size_t dimension
 }
 
 int db_add_vector(GV_Database *db, const float *data, size_t dimension) {
-    return db_insert_common(db, data, dimension, NULL, NULL, 0, NULL);
+    return db_insert_common(db, data, dimension, NULL, NULL, 0, NULL, NULL);
 }
 
 int db_add_vector_with_metadata(GV_Database *db, const float *data, size_t dimension,
                                 const char *metadata_key, const char *metadata_value) {
     if (metadata_key == NULL || metadata_value == NULL) return -1;
-    return db_insert_common(db, data, dimension, &metadata_key, &metadata_value, 1, NULL);
+    return db_insert_common(db, data, dimension, &metadata_key, &metadata_value, 1, NULL, NULL);
+}
+
+int db_add_vector_with_rich_metadata_id(GV_Database *db, const char *point_id, const float *data,
+                                        size_t dimension, const char *const *keys,
+                                        const char *const *values, size_t count, size_t *out_index) {
+    return db_insert_common(db, data, dimension, keys, values, count, out_index, point_id);
 }
 
 int db_add_vector_with_rich_metadata_at(GV_Database *db, const float *data, size_t dimension,
@@ -623,14 +638,59 @@ int db_add_vector_with_rich_metadata_at(GV_Database *db, const float *data, size
                                         const char *const *metadata_values,
                                         size_t metadata_count, size_t *out_index) {
     return db_insert_common(db, data, dimension, metadata_keys, metadata_values, metadata_count,
-                            out_index);
+                            out_index, NULL);
 }
 
 int db_add_vector_with_rich_metadata(GV_Database *db, const float *data, size_t dimension,
                                      const char *const *metadata_keys, const char *const *metadata_values,
                                      size_t metadata_count) {
     return db_insert_common(db, data, dimension, metadata_keys, metadata_values, metadata_count,
-                            NULL);
+                            NULL, NULL);
+}
+
+int db_sparse_insert_locked(GV_Database *db, const uint32_t *indices, const float *values,
+                            size_t nnz, const char *const *keys, const char *const *vals,
+                            size_t count, size_t *out_slot) {
+    GV_SparseVector *sv = sparse_vector_create(db->dimension, indices, values, nnz);
+    if (sv == NULL) return -1;
+    if (count > 0) {
+        GV_Vector holder = { 0, NULL, NULL };
+        for (size_t i = 0; i < count; i++) {
+            if (keys[i] != NULL && vals[i] != NULL &&
+                vector_set_metadata(&holder, keys[i], vals[i]) != 0) {
+                vector_clear_metadata(&holder);
+                sparse_vector_destroy(sv);
+                return -1;
+            }
+        }
+        sv->metadata = holder.metadata;
+    }
+    size_t slot = sparse_index_slot_count(db->sparse_index);
+    if (sparse_index_add(db->sparse_index, sv) != 0) {
+        sparse_vector_destroy(sv);
+        return -1;
+    }
+    db->count += 1;
+    if (db->wal != NULL && !db->wal_replaying) {
+        pthread_mutex_lock(&db->wal_mutex);
+        int r = wal_append_sparse_insert_at(db->wal, (uint64_t)slot, indices, values, nnz,
+                                            keys, vals, count);
+        if (r >= 0) __atomic_add_fetch(&db->total_wal_records, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&db->wal_mutex);
+        if (r < 0) {
+            GV_LOG_ERROR("db_add_sparse_vector: WAL append failed - insert at slot %zu rolled back", slot);
+            (void)sparse_index_delete(db->sparse_index, slot);
+            return -1;
+        }
+    }
+    if (db->metadata_index != NULL) {
+        for (size_t i = 0; i < count; i++) {
+            if (keys[i] != NULL && vals[i] != NULL)
+                metadata_index_add(db->metadata_index, keys[i], vals[i], slot);
+        }
+    }
+    if (out_slot != NULL) *out_slot = slot;
+    return 0;
 }
 
 int db_add_sparse_vector(GV_Database *db, const uint32_t *indices, const float *values,
@@ -645,37 +705,25 @@ int db_add_sparse_vector(GV_Database *db, const uint32_t *indices, const float *
     if (nnz > 0 && !db_vector_is_finite(values, nnz)) {
         return -1;
     }
+    for (size_t i = 0; i < nnz; i++) {
+        if (indices[i] >= dimension) return -1;
+    }
+    size_t n_meta = (metadata_key != NULL && metadata_value != NULL) ? 1u : 0u;
 
     pthread_rwlock_wrlock(&db->rwlock);
-    GV_SparseVector *sv = sparse_vector_create(dimension, indices, values, nnz);
-    if (sv == NULL) {
+    size_t slot = 0;
+    if (db->sparse_index == NULL ||
+        db_sparse_insert_locked(db, indices, values, nnz, &metadata_key, &metadata_value, n_meta,
+                                &slot) != 0) {
         pthread_rwlock_unlock(&db->rwlock);
         return -1;
     }
-    if (metadata_key && metadata_value) {
-        GV_Vector meta_holder = { 0, NULL, NULL };
-        if (vector_set_metadata(&meta_holder, metadata_key, metadata_value) != 0) {
-            sparse_vector_destroy(sv);
-            pthread_rwlock_unlock(&db->rwlock);
-            return -1;
-        }
-        sv->metadata = meta_holder.metadata;
-    }
-
-    int status = sparse_index_add(db->sparse_index, sv);
-    if (status != 0) {
-        sparse_vector_destroy(sv);
-        pthread_rwlock_unlock(&db->rwlock);
-        return -1;
-    }
-    db->count += 1;
     __atomic_add_fetch(&db->total_inserts, 1, __ATOMIC_RELAXED);
     db->generation += 1;
-    size_t emit_index = db->count - 1;
     uint64_t seq = db_cdc_reserve_locked(db);
     pthread_rwlock_unlock(&db->rwlock);
 
-    db_emit_change_seq(db, seq, GV_CDC_INSERT, GV_EVENT_INSERT, emit_index, NULL, 0);
+    db_emit_change_seq(db, seq, GV_CDC_INSERT, GV_EVENT_INSERT, slot, NULL, 0);
     return 0;
 }
 
@@ -774,7 +822,7 @@ int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
         size_t ok = 0;
         if (valid > 0) {
             GV_WAL *owed = NULL;
-            ok = db_insert_items(db, chunk, n, start_us, status, slots, seqs, &owed);
+            ok = db_insert_items(db, chunk, n, start_us, status, slots, seqs, &owed, NULL);
             (void)db_wal_settle(owed);
         }
 
@@ -841,6 +889,12 @@ int db_add_vectors(GV_Database *db, const float *data, size_t count, size_t dime
             return -1;
         }
         pthread_rwlock_wrlock(&db->rwlock);
+        if (db->wal != NULL) {
+            pthread_rwlock_unlock(&db->rwlock);
+            gv_free(slots);
+            gv_free(seqs);
+            return db_add_rows(db, data, NULL, NULL, count, dimension);
+        }
         if (db->index_type != GV_INDEX_TYPE_HNSW || db->hnsw_index == NULL ||
             db_check_capacity_locked(db, count) != 0) {
             pthread_rwlock_unlock(&db->rwlock);
@@ -1051,6 +1105,32 @@ int db_update_vector(GV_Database *db, size_t vector_index, const float *new_data
     return status;
 }
 
+/** @brief Replace the vector and merge metadata of one slot under a single lock and WAL batch. */
+static int db_update_vector_and_metadata(GV_Database *db, size_t vector_index,
+                                         const float *data, size_t dimension,
+                                         const char *const *keys, const char *const *values,
+                                         size_t count) {
+    if (db->index_type == GV_INDEX_TYPE_SPARSE || !db_vector_is_finite(data, dimension)) {
+        return -1;
+    }
+    db_wal_batch_begin();
+    pthread_rwlock_wrlock(&db->rwlock);
+    int status = db_update_vector_locked(db, vector_index, data, dimension);
+    if (status == 0 && count > 0) {
+        status = db_update_vector_metadata_locked(db, vector_index, keys, values, count);
+    }
+    uint64_t seq = status == 0 ? db_cdc_reserve_locked(db) : 0;
+    pthread_rwlock_unlock(&db->rwlock);
+    if (db_wal_batch_end() != 0) {
+        db_cdc_cancel(db, seq);
+        return -1;
+    }
+    if (status == 0) {
+        db_emit_change_seq(db, seq, GV_CDC_UPDATE, GV_EVENT_UPDATE, vector_index, data, dimension);
+    }
+    return status;
+}
+
 /** @brief Existing metadata of @p vector_index overlaid with the given pairs, as a new chain. */
 static int db_merge_metadata(const GV_Database *db, size_t vector_index,
                              const char *const *keys, const char *const *values, size_t count,
@@ -1084,6 +1164,15 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
 
     int status = -1;
     if (db->index_type == GV_INDEX_TYPE_SPARSE) {
+        if (db->sparse_index != NULL && vector_index < sparse_index_slot_count(db->sparse_index) &&
+            db->wal != NULL && !db->wal_replaying) {
+            pthread_mutex_lock(&db->wal_mutex);
+            int r = wal_append_sparse_meta(db->wal, (uint64_t)vector_index, metadata_keys,
+                                           metadata_values, metadata_count);
+            if (r >= 0) __atomic_add_fetch(&db->total_wal_records, 1, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&db->wal_mutex);
+            if (r < 0) return -1;
+        }
         if (db->sparse_index != NULL) {
             status = 0;
             for (size_t i = 0; i < metadata_count && status == 0; i++) {
@@ -1165,9 +1254,14 @@ int db_update_vector_metadata(GV_Database *db, size_t vector_index,
     pthread_rwlock_wrlock(&db->rwlock);
     int status = db_update_vector_metadata_locked(db, vector_index, metadata_keys, metadata_values,
                                                   metadata_count);
+    uint64_t seq = status == 0 ? db_cdc_reserve_locked(db) : 0;
     pthread_rwlock_unlock(&db->rwlock);
     if (db_wal_batch_end() != 0) {
+        db_cdc_cancel(db, seq);
         return -1;
+    }
+    if (status == 0) {
+        db_emit_change_seq(db, seq, GV_CDC_UPDATE, GV_EVENT_UPDATE, vector_index, NULL, 0);
     }
     return status;
 }
@@ -1180,6 +1274,16 @@ static size_t db_slot_count_shared(GV_Database *db) {
     return n;
 }
 
+/** @brief Append for an upsert at the end; fails if a concurrent insert took @p want first. */
+static int db_upsert_append(GV_Database *db, size_t want, const float *data, size_t dimension,
+                            const char *const *keys, const char *const *values, size_t count) {
+    size_t got = 0;
+    if (db_insert_common(db, data, dimension, keys, values, count, &got, NULL) != 0) return -1;
+    if (got == want) return 0;
+    (void)db_delete_vector_by_index(db, got);
+    return -1;
+}
+
 int db_upsert(GV_Database *db, size_t vector_index, const float *data, size_t dimension) {
     if (db == NULL || data == NULL || dimension != db->dimension) {
         return -1;
@@ -1188,7 +1292,7 @@ int db_upsert(GV_Database *db, size_t vector_index, const float *data, size_t di
     if (vector_index < slots) {
         return db_update_vector(db, vector_index, data, dimension);
     } else if (vector_index == slots) {
-        return db_add_vector(db, data, dimension);
+        return db_upsert_append(db, vector_index, data, dimension, NULL, NULL, 0);
     }
     return -1;
 }
@@ -1203,16 +1307,12 @@ int db_upsert_with_metadata(GV_Database *db, size_t vector_index,
     }
     size_t slots = db_slot_count_shared(db);
     if (vector_index < slots) {
-        int status = db_update_vector(db, vector_index, data, dimension);
-        if (status != 0) return status;
-        if (metadata_keys && metadata_values && metadata_count > 0) {
-            return db_update_vector_metadata(db, vector_index, metadata_keys, metadata_values,
-                                             metadata_count);
-        }
-        return 0;
+        size_t n = metadata_keys && metadata_values ? metadata_count : 0;
+        return db_update_vector_and_metadata(db, vector_index, data, dimension, metadata_keys,
+                                             metadata_values, n);
     } else if (vector_index == slots) {
-        return db_add_vector_with_rich_metadata(db, data, dimension, metadata_keys,
-                                                metadata_values, metadata_count);
+        return db_upsert_append(db, vector_index, data, dimension, metadata_keys,
+                                metadata_values, metadata_count);
     }
     return -1;
 }
@@ -1247,7 +1347,7 @@ int db_scroll(const GV_Database *db, size_t offset, size_t limit,
         size_t total = rows->count;
 
         for (size_t i = 0; i < total && found < limit; i++) {
-            if (soa_storage_is_deleted(rows, i) == 1) {
+            if (!db_row_live_locked(db, rows, i)) {
                 continue;
             }
             if (skipped < offset) {

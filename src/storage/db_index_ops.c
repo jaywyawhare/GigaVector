@@ -200,6 +200,12 @@ static inline int db_row_visible(const GV_SoAStorage *s, size_t id, uint64_t sna
     return !(dv != 0 && dv <= snap);
 }
 
+int db_row_live_locked(const GV_Database *db, const GV_SoAStorage *rows, size_t id) {
+    if (rows == NULL || id >= rows->count || soa_storage_is_deleted(rows, id) != 0) return 0;
+    uint64_t snap = __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST);
+    return snap == 0 || db_row_visible(rows, id, snap);
+}
+
 static int db_meta_has(const GV_Metadata *m, const char *key, const char *value) {
     const char *v = metadata_find(m, key);
     return v != NULL && strcmp(v, value) == 0;

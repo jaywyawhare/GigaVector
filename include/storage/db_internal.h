@@ -54,6 +54,10 @@ int db_diskann_range_search(GV_Database *db, const float *query, float radius,
 void db_normalize_vector(GV_Vector *vector);
 void db_wal_batch_begin(void);
 int db_wal_batch_end(void);
+/** 1 while the calling thread is inside a WAL batch. */
+int db_wal_batch_active(void);
+/** Publish (@p durable) or cancel the change events this thread deferred during its batch. */
+void db_emit_flush_deferred(int durable);
 int db_add_vector_with_rich_metadata_at(GV_Database *db, const float *data, size_t dimension,
                                         const char *const *metadata_keys,
                                         const char *const *metadata_values,
@@ -70,6 +74,27 @@ int db_insert_locked(GV_Database *db, const float *data, size_t dimension,
                      int log_routes, GV_WAL **owed, size_t *out_slot);
 /** Delete @p vector_index from the index and metadata index without logging; write lock held. */
 int db_delete_slot_locked(GV_Database *db, size_t vector_index);
+/** 1 if row @p id is live: not deleted and visible at the latest committed version (lock held). */
+int db_row_live_locked(const GV_Database *db, const GV_SoAStorage *rows, size_t id);
+
+/** Resolves a row under the held write lock; 0 with *slot set, -1 if absent. */
+typedef int (*GV_DbSlotResolver)(GV_Database *db, void *ctx, size_t *slot);
+
+/** Resolve and delete one row under a single write lock, so no compaction renumbers it between. */
+int db_delete_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx);
+
+/** Resolve and merge metadata into one row under a single write lock. */
+int db_update_metadata_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx,
+                                const char *const *keys, const char *const *values, size_t n);
+
+/** Insert one vector and map @p point_id to its slot under the same write lock. */
+int db_add_vector_with_rich_metadata_id(GV_Database *db, const char *point_id, const float *data,
+                                        size_t dimension, const char *const *keys,
+                                        const char *const *values, size_t count, size_t *out_index);
+/** Insert a sparse row (write lock held), logging it unless replaying; *out_slot gets its slot. */
+int db_sparse_insert_locked(GV_Database *db, const uint32_t *indices, const float *values,
+                            size_t nnz, const char *const *keys, const char *const *vals,
+                            size_t count, size_t *out_slot);
 /** 0 when @p vector_index names a live row (bounds + tombstone); write lock held. */
 int db_validate_slot_locked(const GV_Database *db, size_t vector_index);
 /** fsync a deferred WAL write now, or defer it to the enclosing WAL batch. */

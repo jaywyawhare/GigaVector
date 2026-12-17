@@ -333,11 +333,72 @@ void db_emit_change(GV_Database *db, GV_CDCEventType cdc_type,
     db_emit_change_seq(db, 0, cdc_type, wh_type, vector_index, vector_data, dimension);
 }
 
+/** One change event held back until the enclosing WAL batch is durable. */
+typedef struct {
+    GV_Database *db;
+    uint64_t seq;
+    GV_CDCEventType cdc_type;
+    GV_EventType wh_type;
+    size_t vector_index;
+    float *data;
+    size_t dimension;
+} DbDeferredEmit;
+
+static _Thread_local DbDeferredEmit *g_emit_q = NULL;
+static _Thread_local size_t g_emit_n = 0, g_emit_cap = 0;
+
+static void db_emit_now(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
+                        GV_EventType wh_type, size_t vector_index,
+                        const float *vector_data, size_t dimension);
+
+void db_emit_flush_deferred(int durable) {
+    DbDeferredEmit *q = g_emit_q;
+    size_t n = g_emit_n;
+    g_emit_q = NULL;
+    g_emit_n = g_emit_cap = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (durable) {
+            db_emit_now(q[i].db, q[i].seq, q[i].cdc_type, q[i].wh_type, q[i].vector_index,
+                        q[i].data, q[i].dimension);
+        } else {
+            db_cdc_cancel(q[i].db, q[i].seq);
+        }
+        gv_free(q[i].data);
+    }
+    gv_free(q);
+}
+
 void db_emit_change_seq(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
                         GV_EventType wh_type, size_t vector_index,
                         const float *vector_data, size_t dimension) {
     if (db->wal_replaying) return;
     if (db->cdc_stream == NULL && db->webhook_mgr == NULL) return;
+    if (db_wal_batch_active()) {
+        if (g_emit_n == g_emit_cap) {
+            size_t cap = g_emit_cap ? g_emit_cap * 2 : 16;
+            DbDeferredEmit *q = (DbDeferredEmit *)gv_realloc(g_emit_q, cap * sizeof(*q));
+            if (q == NULL) {
+                db_cdc_cancel(db, seq);
+                return;
+            }
+            g_emit_q = q;
+            g_emit_cap = cap;
+        }
+        float *copy = NULL;
+        if (vector_data != NULL && dimension > 0) {
+            copy = (float *)gv_alloc(dimension * sizeof(float));
+            if (copy != NULL) memcpy(copy, vector_data, dimension * sizeof(float));
+        }
+        g_emit_q[g_emit_n++] = (DbDeferredEmit){ db, seq, cdc_type, wh_type, vector_index, copy,
+                                                 copy ? dimension : 0 };
+        return;
+    }
+    db_emit_now(db, seq, cdc_type, wh_type, vector_index, vector_data, dimension);
+}
+
+static void db_emit_now(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
+                        GV_EventType wh_type, size_t vector_index,
+                        const float *vector_data, size_t dimension) {
 
     uint64_t ts_ns = db_get_time_us() * 1000ULL;
 
@@ -447,7 +508,15 @@ int db_add_vectors_parallel(GV_Database *db, const float *data, size_t count,
         }
         db_soa_truncate(db->soa_storage, 0);
     }
+    int notify = rc == 0 && (db->cdc_stream != NULL || db->webhook_mgr != NULL);
+    uint64_t *seqs = notify ? (uint64_t *)gv_alloc(count * sizeof(uint64_t)) : NULL;
+    for (size_t i = 0; seqs && i < count; ++i) seqs[i] = db_cdc_reserve_locked(db);
     pthread_rwlock_unlock(&db->rwlock);
+    for (size_t i = 0; notify && i < count; ++i) {
+        db_emit_change_seq(db, seqs ? seqs[i] : 0, GV_CDC_INSERT, GV_EVENT_INSERT, i,
+                           data + i * dimension, dimension);
+    }
+    gv_free(seqs);
     return rc;
 }
 
@@ -502,16 +571,10 @@ int db_add_vector_with_id_meta(GV_Database *db, const char *string_id,
         v[i + 1] = vals[i];
     }
     size_t idx = 0;
-    int rc = db_add_vector_with_rich_metadata_at(db, data, dimension, k, v, total, &idx);
+    int rc = db_add_vector_with_rich_metadata_id(db, string_id, data, dimension, k, v, total, &idx);
     gv_free((void *)k);
     gv_free((void *)v);
-    if (rc != 0) {
-        return rc;
-    }
-    if (db->id_map != NULL) {
-        point_id_set(db->id_map, string_id, idx);
-    }
-    return 0;
+    return rc;
 }
 
 int db_add_vector_with_id(GV_Database *db, const char *string_id,
@@ -555,10 +618,12 @@ int db_get_id_by_index_copy(const GV_Database *db, size_t index, char *out, size
 
 const char *db_get_metadata_value(const GV_Database *db, size_t index,
                                   const char *key) {
-    if (db == NULL || db->soa_storage == NULL || key == NULL) {
+    if (db == NULL || key == NULL) {
         return NULL;
     }
-    GV_Metadata *m = soa_storage_get_metadata(db->soa_storage, index);
+    GV_Metadata *m = db->index_type == GV_INDEX_TYPE_SPARSE
+                         ? sparse_index_get_metadata(db->sparse_index, index)
+                         : db->soa_storage ? soa_storage_get_metadata(db->soa_storage, index) : NULL;
     for (; m != NULL; m = m->next) {
         if (m->key != NULL && strcmp(m->key, key) == 0) {
             return m->value;
@@ -567,19 +632,54 @@ const char *db_get_metadata_value(const GV_Database *db, size_t index,
     return NULL;
 }
 
+int db_delete_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx) {
+    if (db == NULL || resolve == NULL) return -1;
+    size_t idx = 0;
+    db_wal_batch_begin();
+    pthread_rwlock_wrlock(&db->rwlock);
+    int rc = resolve(db, ctx, &idx);
+    if (rc == 0) rc = db_delete_vector_by_index_locked(db, idx);
+    uint64_t seq = rc == 0 ? db_cdc_reserve_locked(db) : 0;
+    pthread_rwlock_unlock(&db->rwlock);
+    if (db_wal_batch_end() != 0) {
+        db_cdc_cancel(db, seq);
+        return -1;
+    }
+    if (rc == 0) db_emit_change_seq(db, seq, GV_CDC_DELETE, GV_EVENT_DELETE, idx, NULL, 0);
+    return rc;
+}
+
+int db_update_metadata_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx,
+                                const char *const *keys, const char *const *values, size_t n) {
+    if (db == NULL || resolve == NULL) return -1;
+    size_t idx = 0;
+    db_wal_batch_begin();
+    pthread_rwlock_wrlock(&db->rwlock);
+    int rc = resolve(db, ctx, &idx);
+    if (rc == 0) rc = db_update_vector_metadata_locked(db, idx, keys, values, n);
+    uint64_t seq = rc == 0 ? db_cdc_reserve_locked(db) : 0;
+    pthread_rwlock_unlock(&db->rwlock);
+    if (db_wal_batch_end() != 0) {
+        db_cdc_cancel(db, seq);
+        return -1;
+    }
+    if (rc == 0) db_emit_change_seq(db, seq, GV_CDC_UPDATE, GV_EVENT_UPDATE, idx, NULL, 0);
+    return rc;
+}
+
+/** @brief Resolve a point id and drop its mapping (write lock held). */
+static int db_take_point_id(GV_Database *db, void *ctx, size_t *slot) {
+    const char *id = (const char *)ctx;
+    if (point_id_get(db->id_map, id, slot) != 0) return -1;
+    point_id_remove(db->id_map, id);
+    return 0;
+}
+
 int db_delete_by_id(GV_Database *db, const char *string_id) {
     if (db == NULL || db->id_map == NULL || string_id == NULL) {
         return -1;
     }
-    size_t idx = 0;
-    if (point_id_get(db->id_map, string_id, &idx) != 0) {
-        return -1;
-    }
-    int rc = db_delete_vector_by_index(db, idx);
-    if (rc == 0) {
-        point_id_remove(db->id_map, string_id);
-    }
-    return rc;
+    return db_delete_resolved(db, db_take_point_id, (void *)string_id);
 }
 
 typedef struct {
@@ -849,6 +949,8 @@ void db_refresh_count(GV_Database *db) {
                                     : (db->hnsw_index ? ivfdisk_count((GV_IVFDiskIndex *)db->hnsw_index) : 0);
     } else if (db->index_type == GV_INDEX_TYPE_DISKANN) {
         db->count = soa_storage_count(db->soa_storage);
+    } else if (db->index_type == GV_INDEX_TYPE_SPARSE) {
+        db->count = sparse_index_slot_count(db->sparse_index);
     }
 }
 

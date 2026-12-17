@@ -36,7 +36,9 @@ int gv_db_cursor_open(GV_Database *db, const float *query,
     }
 
     pthread_rwlock_rdlock(&db->rwlock);
-    uint64_t snap = (db->soa_storage != NULL) ? (uint64_t)db->soa_storage->count : 0u;
+    GV_SoAStorage *rows = db_row_store(db);
+    uint64_t snap = rows != NULL ? (uint64_t)rows->count : 0u;
+    out->compaction_epoch = db_compaction_epoch(db);
     pthread_rwlock_unlock(&db->rwlock);
 
     out->last_id        = 0;
@@ -63,8 +65,12 @@ int gv_db_cursor_next(GV_Database *db, GV_ScrollCursor *cursor,
 
     pthread_rwlock_rdlock(&db->rwlock);
 
-    GV_SoAStorage *soa = db->soa_storage;
+    GV_SoAStorage *soa = db_row_store(db);
 
+    if (db_compaction_epoch(db) != cursor->compaction_epoch) {
+        pthread_rwlock_unlock(&db->rwlock);
+        return -1;
+    }
     if (soa == NULL) {
         pthread_rwlock_unlock(&db->rwlock);
         cursor->exhausted = 1;
@@ -83,7 +89,7 @@ int gv_db_cursor_next(GV_Database *db, GV_ScrollCursor *cursor,
     size_t i     = (size_t)cursor->last_id;
 
     while (i < total && found < cursor->page_size) {
-        if (soa_storage_is_deleted(soa, i) == 1) {
+        if (!db_row_live_locked(db, soa, i)) {
             i++;
             continue;
         }

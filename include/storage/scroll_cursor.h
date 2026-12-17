@@ -25,6 +25,7 @@ typedef struct {
     size_t   page_size;      /**< Maximum results per cursor_next() call. */
     int      exhausted;      /**< Non-zero once all vectors have been returned. */
     uint64_t snapshot_count; /**< soa_storage count captured at cursor open (upper bound). */
+    uint64_t compaction_epoch; /**< db_compaction_epoch() at open; a later compaction ends the cursor with -1. */
 } GV_ScrollCursor;
 
 /**

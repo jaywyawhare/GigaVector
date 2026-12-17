@@ -741,13 +741,34 @@ static inline int write_string(FILE *f, const char *s) {
     return 0;
 }
 
+/** @brief 1 if at least @p need bytes remain after the current position (or @p f is not seekable). */
+static inline int gv_file_has_bytes(FILE *f, uint64_t need) {
+    long here = ftell(f);
+    if (here < 0 || fseek(f, 0, SEEK_END) != 0) return 1;
+    long end = ftell(f);
+    if (fseek(f, here, SEEK_SET) != 0 || end < here) return 0;
+    return (uint64_t)(end - here) >= need;
+}
+
 /* Read a length-prefixed string, allocating the buffer. Caller must free. */
 static inline char *read_string(FILE *f) {
     uint32_t len;
     if (read_u32(f, &len) != 0) return NULL;
-    char *s = (char *)gv_alloc((size_t)len + 1);
+    size_t cap = len < 65536u ? (size_t)len : 65536u;
+    char *s = (char *)gv_alloc(cap + 1);
     if (!s) return NULL;
-    if (len > 0 && fread(s, 1, len, f) != len) { gv_free(s); return NULL; }
+    for (size_t got = 0; got < len;) {
+        if (got == cap) {
+            size_t ncap = cap * 2 < len ? cap * 2 : (size_t)len;
+            char *ns = (char *)gv_realloc(s, ncap + 1);
+            if (!ns) { gv_free(s); return NULL; }
+            s = ns;
+            cap = ncap;
+        }
+        size_t n = fread(s + got, 1, cap - got, f);
+        if (n == 0) { gv_free(s); return NULL; }
+        got += n;
+    }
     s[len] = '\0';
     return s;
 }
