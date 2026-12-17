@@ -24,18 +24,19 @@ typedef enum {
  *
  * @param a First vector; must be non-NULL with matching dimension.
  * @param b Second vector; must be non-NULL with matching dimension.
- * @return Euclidean distance (non-negative), or -1.0f on invalid arguments.
+ * @return Euclidean distance (non-negative), or NAN on invalid arguments.
  */
 float distance_euclidean(const GV_Vector *a, const GV_Vector *b);
 
 /**
- * @brief Calculate cosine similarity between two vectors.
+ * @brief Calculate cosine distance (1 - cosine similarity) between two vectors.
  *
- * Returns a value in [-1, 1] where 1 means identical direction.
+ * Returns a value in [0, 2] where 0 means identical direction. A zero-norm
+ * input yields 1.
  *
  * @param a First vector; must be non-NULL with matching dimension.
  * @param b Second vector; must be non-NULL with matching dimension.
- * @return Cosine similarity in [-1, 1], or -2.0f on invalid arguments.
+ * @return Cosine distance in [0, 2], or NAN on invalid arguments.
  */
 float distance_cosine(const GV_Vector *a, const GV_Vector *b);
 
@@ -48,7 +49,7 @@ float distance_cosine(const GV_Vector *a, const GV_Vector *b);
  *
  * @param a First vector; must be non-NULL with matching dimension.
  * @param b Second vector; must be non-NULL with matching dimension.
- * @return Negative dot product (distance), or -1.0f on invalid arguments.
+ * @return Negative dot product (distance), or NAN on invalid arguments.
  */
 float distance_dot_product(const GV_Vector *a, const GV_Vector *b);
 
@@ -57,7 +58,7 @@ float distance_dot_product(const GV_Vector *a, const GV_Vector *b);
  *
  * @param a First vector; must be non-NULL with matching dimension.
  * @param b Second vector; must be non-NULL with matching dimension.
- * @return Manhattan distance (non-negative), or -1.0f on invalid arguments.
+ * @return Manhattan distance (non-negative), or NAN on invalid arguments.
  */
 float distance_manhattan(const GV_Vector *a, const GV_Vector *b);
 
@@ -69,7 +70,7 @@ float distance_manhattan(const GV_Vector *a, const GV_Vector *b);
  *
  * @param a First vector; must be non-NULL with matching dimension.
  * @param b Second vector; must be non-NULL with matching dimension.
- * @return Hamming distance (non-negative integer as float), or -1.0f on invalid arguments.
+ * @return Hamming distance (non-negative integer as float), or NAN on invalid arguments.
  */
 float distance_hamming(const GV_Vector *a, const GV_Vector *b);
 
@@ -80,7 +81,7 @@ float distance_hamming(const GV_Vector *a, const GV_Vector *b);
  * {0,1} vectors it is exactly 1 - |A∩B|/|A∪B|. Two all-zero vectors are treated
  * as identical (distance 0). Used for fingerprints, one-hot, and sparse-set vectors.
  *
- * @return Distance in [0, 1] (0 = identical), or -1.0f on invalid arguments.
+ * @return Distance in [0, 1] (0 = identical), or NAN on invalid arguments.
  */
 float distance_jaccard(const GV_Vector *a, const GV_Vector *b);
 
@@ -90,7 +91,9 @@ float distance_jaccard(const GV_Vector *a, const GV_Vector *b);
  * @param a First vector; must be non-NULL.
  * @param b Second vector; must be non-NULL.
  * @param type Distance metric to use.
- * @return Distance value (interpretation depends on metric), or negative on error.
+ * @return Distance value (interpretation depends on metric), or NAN on error
+ *         (NULL/empty/mismatched vectors or unknown metric). DOT_PRODUCT distances
+ *         are legitimately negative, so test errors with isnan(), never `< 0`.
  */
 float distance(const GV_Vector *a, const GV_Vector *b, GV_DistanceType type);
 
@@ -104,7 +107,9 @@ float distance(const GV_Vector *a, const GV_Vector *b, GV_DistanceType type);
  * @param a First vector; must be non-NULL.
  * @param b Second vector; must be non-NULL.
  * @param type Distance metric to use.
- * @return Distance value (interpretation depends on metric), or negative on error.
+ * @return Distance value (interpretation depends on metric), or NAN on error
+ *         (NULL/empty/mismatched vectors or unknown metric). DOT_PRODUCT distances
+ *         are legitimately negative, so test errors with isnan(), never `< 0`.
  */
 float distance_scalar(const GV_Vector *a, const GV_Vector *b, GV_DistanceType type);
 
@@ -140,14 +145,30 @@ void gv_distance_batch4(const float *q,
                         size_t dim, GV_DistanceType type,
                         float *d0, float *d1, float *d2, float *d3);
 
-/** @brief ::distance over two raw @p dim float arrays. */
+/** @brief ::distance over two raw @p dim float arrays (NAN on error). */
 float gv_distance_raw(const float *a, const float *b, size_t dim, GV_DistanceType type);
 
-/** @brief Distances from @p q to @p n vectors given by pointer. */
+/** @brief Squared L2 distance of two raw @p dim float arrays, SIMD dispatched (no sqrt). */
+float gv_l2sq_raw(const float *a, const float *b, size_t dim);
+
+/** @brief Squared L2 distances from @p q to @p n contiguous row-major @p dim vectors at @p rows into @p out. */
+void gv_l2sq_rows(const float *q, const float *rows, size_t n, size_t dim, float *out);
+
+/**
+ * @brief Cosine distance 1 - a.b for vectors already normalized to unit length.
+ *
+ * Skips the norm accumulation of ::distance_cosine. For batched scans over a
+ * cosine-normalized store, run the DOT_PRODUCT kernels (::gv_distance_rows,
+ * ::gv_distance_gather, ::gv_distance_batch4) and add 1.0f to each result:
+ * DOT returns -a.b, so -a.b + 1 is the same cosine distance. NAN on NULL/zero dim.
+ */
+float gv_distance_cosine_unit(const float *a, const float *b, size_t dim);
+
+/** @brief Distances from @p q to @p n vectors given by pointer; COSINE computes |q| once per call. */
 void gv_distance_gather(const float *q, const float *const *vecs, size_t n, size_t dim,
                         GV_DistanceType type, float *out);
 
-/** @brief Distances from @p q to @p n contiguous row-major vectors starting at @p base. */
+/** @brief Distances from @p q to @p n contiguous row-major vectors at @p base; COSINE computes |q| once per call. */
 void gv_distance_rows(const float *q, const float *base, size_t n, size_t dim,
                       GV_DistanceType type, float *out);
 

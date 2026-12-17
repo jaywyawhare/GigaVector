@@ -31,11 +31,58 @@ int main(void) {
     ASSERT(fabsf(distance(&vp, &vq, GV_DISTANCE_JACCARD) - (1.0f - 4.0f / 6.0f)) < 1e-5f, "continuous tanimoto");
 
     /* invalid args */
-    ASSERT(distance_jaccard(NULL, &vb) < 0.0f, "null -> negative");
+    ASSERT(isnan(distance_jaccard(NULL, &vb)), "null -> NAN");
+    ASSERT(isnan(distance(&va, &vb, (GV_DistanceType)99)), "unknown metric -> NAN");
+    ASSERT(isnan(distance(NULL, &vb, GV_DISTANCE_DOT_PRODUCT)), "dot error is NAN, not a valid -1");
+    ASSERT(distance_scalar(&va, &vb, GV_DISTANCE_HAMMING) == 2.0f, "scalar hamming = 2");
 
     /* sanity: other metrics still route */
     ASSERT(distance(&va, &vb, GV_DISTANCE_EUCLIDEAN) >= 0.0f, "euclidean routes");
     ASSERT(distance(&va, &vb, GV_DISTANCE_HAMMING) == 2.0f, "hamming = 2");
+
+    {
+        enum { N = 7, D = 37 };
+        float rows[N * D], qv[D], out[N], l2[N], cosr[N], dotr[N];
+        for (size_t i = 0; i < D; i++) qv[i] = sinf((float)i * 0.37f) + 0.1f;
+        for (size_t r = 0; r < N; r++)
+            for (size_t i = 0; i < D; i++) rows[r * D + i] = cosf((float)(r * D + i) * 0.11f);
+        gv_l2sq_rows(qv, rows, N, D, out);
+        gv_distance_rows(qv, rows, N, D, GV_DISTANCE_EUCLIDEAN, l2);
+        gv_distance_rows(qv, rows, N, D, GV_DISTANCE_COSINE, cosr);
+        int ok_sq = 1, ok_raw = 1, ok_cos = 1;
+        for (size_t r = 0; r < N; r++) {
+            float ref = 0.0f;
+            for (size_t i = 0; i < D; i++) { float t = qv[i] - rows[r * D + i]; ref += t * t; }
+            if (fabsf(out[r] - ref) > 1e-3f * (1.0f + ref)) ok_sq = 0;
+            if (fabsf(gv_l2sq_raw(qv, rows + r * D, D) - ref) > 1e-3f * (1.0f + ref)) ok_raw = 0;
+            if (fabsf(sqrtf(out[r]) - l2[r]) > 1e-3f) ok_sq = 0;
+            float c = gv_distance_raw(qv, rows + r * D, D, GV_DISTANCE_COSINE);
+            if (fabsf(c - cosr[r]) > 1e-4f) ok_cos = 0;
+        }
+        ASSERT(ok_sq, "gv_l2sq_rows matches scalar squared L2 and sqrt matches EUCLIDEAN rows");
+        ASSERT(ok_raw, "gv_l2sq_raw matches scalar squared L2");
+        ASSERT(ok_cos, "cosine rows with hoisted query norm match per-pair cosine");
+
+        float qn = 0.0f;
+        for (size_t i = 0; i < D; i++) qn += qv[i] * qv[i];
+        qn = sqrtf(qn);
+        for (size_t i = 0; i < D; i++) qv[i] /= qn;
+        for (size_t r = 0; r < N; r++) {
+            float rn = 0.0f;
+            for (size_t i = 0; i < D; i++) rn += rows[r * D + i] * rows[r * D + i];
+            rn = sqrtf(rn);
+            for (size_t i = 0; i < D; i++) rows[r * D + i] /= rn;
+        }
+        gv_distance_rows(qv, rows, N, D, GV_DISTANCE_DOT_PRODUCT, dotr);
+        int ok_unit = 1;
+        for (size_t r = 0; r < N; r++) {
+            float c = gv_distance_raw(qv, rows + r * D, D, GV_DISTANCE_COSINE);
+            if (fabsf(gv_distance_cosine_unit(qv, rows + r * D, D) - c) > 1e-4f) ok_unit = 0;
+            if (fabsf(dotr[r] + 1.0f - c) > 1e-4f) ok_unit = 0;
+        }
+        ASSERT(ok_unit, "unit cosine equals 1 - dot and DOT rows + 1");
+        ASSERT(isnan(gv_distance_cosine_unit(NULL, qv, D)), "unit cosine NULL -> NAN");
+    }
 
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL DISTANCE TESTS PASSED\n", failures);
     return failures ? 1 : 0;
