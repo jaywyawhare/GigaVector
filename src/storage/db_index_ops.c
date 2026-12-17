@@ -23,6 +23,8 @@
 #include "storage/tiered_storage.h"
 
 #define GV_EXACT_SCAN_POSTING_MIN 4096u
+/** Allow-lists at or under 1/DIV of the rows scan exactly: filtered graph walks degrade below ~2%. */
+#define GV_EXACT_SCAN_SELECTIVITY_DIV 50u
 #define GV_SCAN_BLOCK 64u
 #define GV_PROBE_ALL ((size_t)1 << 24)
 
@@ -265,6 +267,7 @@ static int db_plan_brute(const DbPlan *p, size_t k) {
     if (p->allow == NULL) return 0;
     uint64_t limit = GV_EXACT_SCAN_POSTING_MIN;
     if ((uint64_t)k * 16u > limit) limit = (uint64_t)k * 16u;
+    if (p->total / GV_EXACT_SCAN_SELECTIVITY_DIV > limit) limit = p->total / GV_EXACT_SCAN_SELECTIVITY_DIV;
     return p->allow_card <= limit;
 }
 
