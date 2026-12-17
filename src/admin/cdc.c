@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <time.h>
+#include <sched.h>
 
 #define MAX_SUBSCRIBERS         32
 #define DEFAULT_RING_SIZE       65536
@@ -52,11 +53,27 @@ typedef struct {
     int in_use;
 } CDCSubscriber;
 
+typedef struct {
+    uint64_t seq;
+    int skip;
+    GV_CDCEvent ev;                 /* owns vector_data and metadata_json */
+} CDCOwnedEvent;
+
+typedef struct {
+    CDCOwnedEvent *items;
+    size_t count;
+    size_t cap;
+} CDCEventList;
+
 struct GV_CDCStream {
     CDCRingEntry *ring;
     size_t ring_size;
     size_t head;                    /* next write position */
-    uint64_t next_sequence;         /* monotonically increasing counter */
+    uint64_t next_sequence;         /* next sequence to become visible */
+    uint64_t next_reserve;          /* next sequence handed out by cdc_reserve */
+    CDCEventList pending;           /* reserved events waiting for earlier sequences, sorted */
+    CDCEventList outbox;            /* visible events awaiting persistence / callbacks, in order */
+    int delivering;                 /* 1 while one thread drains the outbox */
 
     CDCSubscriber subscribers[MAX_SUBSCRIBERS];
 
@@ -73,7 +90,8 @@ struct GV_CDCStream {
 static void  free_ring_entry(CDCRingEntry *entry);
 static int   store_event(CDCRingEntry *dst, const GV_CDCEvent *src,
                          uint64_t seq, int include_vector_data);
-static void  persist_event(GV_CDCStream *stream, const CDCRingEntry *entry);
+static void  persist_event(GV_CDCStream *stream, const GV_CDCEvent *ev);
+static void  cdc_list_clear(CDCEventList *l);
 
 static const GV_CDCConfig DEFAULT_CONFIG = {
     .ring_buffer_size    = DEFAULT_RING_SIZE,
@@ -106,6 +124,7 @@ GV_CDCStream *cdc_create(const GV_CDCConfig *config) {
     stream->ring_size           = cfg.ring_buffer_size;
     stream->head                = 0;
     stream->next_sequence       = 1; /* sequences start at 1 */
+    stream->next_reserve        = 1;
     stream->persist_to_file     = cfg.persist_to_file;
     stream->include_vector_data = cfg.include_vector_data;
     stream->max_log_size_bytes  = cfg.max_log_size_mb * 1024ULL * 1024ULL;
@@ -148,6 +167,8 @@ void cdc_destroy(GV_CDCStream *stream) {
         free_ring_entry(&stream->ring[i]);
     }
     gv_free(stream->ring);
+    cdc_list_clear(&stream->pending);
+    cdc_list_clear(&stream->outbox);
 
     if (stream->log_fp) {
         fflush(stream->log_fp);
@@ -161,71 +182,179 @@ void cdc_destroy(GV_CDCStream *stream) {
 
 int cdc_publish(GV_CDCStream *stream, const GV_CDCEvent *event) {
     if (!stream || !event) return -1;
+    return cdc_publish_reserved(stream, cdc_reserve(stream), event);
+}
 
+uint64_t cdc_reserve(GV_CDCStream *stream) {
+    if (!stream) return 0;
     pthread_mutex_lock(&stream->mutex);
+    uint64_t seq = stream->next_reserve++;
+    pthread_mutex_unlock(&stream->mutex);
+    return seq;
+}
 
-    uint64_t seq = stream->next_sequence++;
-    size_t slot = stream->head;
-
-    if (store_event(&stream->ring[slot], event, seq,
-                    stream->include_vector_data) != 0) {
-        pthread_mutex_unlock(&stream->mutex);
-        return -1;
-    }
-
-    stream->head = (stream->head + 1) % stream->ring_size;
-
-    if (stream->persist_to_file && stream->log_fp) {
-        persist_event(stream, &stream->ring[slot]);
-    }
-
-    CDCSubscriber subs_copy[MAX_SUBSCRIBERS];
-    int matched = 0;
-    for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
-        subs_copy[i] = stream->subscribers[i];
-        if (subs_copy[i].in_use && (subs_copy[i].event_mask & (uint32_t)event->type)) {
-            matched = 1;
-        } else {
-            subs_copy[i].in_use = 0;
-        }
-    }
-    if (!matched) {
-        pthread_mutex_unlock(&stream->mutex);
+/** @brief Deep-copy @p src into @p dst (vector data only when @p include_vector_data). */
+static int cdc_own_event(CDCOwnedEvent *dst, uint64_t seq, const GV_CDCEvent *src,
+                         int include_vector_data) {
+    memset(dst, 0, sizeof(*dst));
+    dst->seq = seq;
+    if (src == NULL) {
+        dst->skip = 1;
         return 0;
     }
+    dst->ev = *src;
+    dst->ev.sequence_number = seq;
+    dst->ev.vector_data = NULL;
+    dst->ev.metadata_json = NULL;
+    dst->ev.dimension = 0;
+    if (include_vector_data && src->vector_data && src->dimension > 0) {
+        float *v = (float *)gv_alloc(src->dimension * sizeof(float));
+        if (!v) return -1;
+        memcpy(v, src->vector_data, src->dimension * sizeof(float));
+        dst->ev.vector_data = v;
+        dst->ev.dimension = src->dimension;
+    }
+    if (src->metadata_json) {
+        char *m = gv_dup_cstr(src->metadata_json);
+        if (!m) {
+            gv_free((void *)dst->ev.vector_data);
+            dst->ev.vector_data = NULL;
+            return -1;
+        }
+        dst->ev.metadata_json = m;
+    }
+    return 0;
+}
 
-    float *vd_copy = NULL;
-    char  *mj_copy = NULL;
-    if (stream->ring[slot].vector_data && stream->ring[slot].dimension > 0) {
-        vd_copy = (float *)gv_alloc(stream->ring[slot].dimension * sizeof(float));
-        if (vd_copy) {
-            memcpy(vd_copy, stream->ring[slot].vector_data,
-                   stream->ring[slot].dimension * sizeof(float));
+/** @brief Release the buffers owned by @p e. */
+static void cdc_owned_free(CDCOwnedEvent *e) {
+    gv_free((void *)e->ev.vector_data);
+    gv_free((void *)e->ev.metadata_json);
+    e->ev.vector_data = NULL;
+    e->ev.metadata_json = NULL;
+}
+
+/** @brief Free every event in @p l and its storage. */
+static void cdc_list_clear(CDCEventList *l) {
+    for (size_t i = 0; i < l->count; i++) cdc_owned_free(&l->items[i]);
+    gv_free(l->items);
+    memset(l, 0, sizeof(*l));
+}
+
+/** @brief Insert @p e at position @p at of @p l (takes ownership on success). */
+static int cdc_list_insert(CDCEventList *l, size_t at, const CDCOwnedEvent *e) {
+    if (l->count == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 16;
+        CDCOwnedEvent *grown = (CDCOwnedEvent *)gv_realloc(l->items, nc * sizeof(CDCOwnedEvent));
+        if (!grown) return -1;
+        l->items = grown;
+        l->cap = nc;
+    }
+    memmove(&l->items[at + 1], &l->items[at], (l->count - at) * sizeof(CDCOwnedEvent));
+    l->items[at] = *e;
+    l->count++;
+    return 0;
+}
+
+/** @brief 1 when a subscriber wants @p type or events are persisted; caller holds the mutex. */
+static int cdc_wanted_locked(const GV_CDCStream *stream, GV_CDCEventType type) {
+    if (stream->persist_to_file && stream->log_fp) return 1;
+    for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
+        if (stream->subscribers[i].in_use && (stream->subscribers[i].event_mask & (uint32_t)type)) {
+            return 1;
         }
     }
-    if (stream->ring[slot].metadata_json) {
-        mj_copy = gv_dup_cstr(stream->ring[slot].metadata_json);
-    }
-
-    GV_CDCEvent cb_event;
-    cb_event.sequence_number = stream->ring[slot].sequence_number;
-    cb_event.type            = stream->ring[slot].type;
-    cb_event.vector_index    = stream->ring[slot].vector_index;
-    cb_event.timestamp       = stream->ring[slot].timestamp;
-    cb_event.vector_data     = vd_copy;
-    cb_event.dimension       = vd_copy ? stream->ring[slot].dimension : 0;
-    cb_event.metadata_json   = mj_copy;
-
-    pthread_mutex_unlock(&stream->mutex);
-
-    for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
-        if (!subs_copy[i].in_use) continue;
-        subs_copy[i].callback(&cb_event, subs_copy[i].user_data);
-    }
-
-    gv_free(vd_copy);
-    gv_free(mj_copy);
     return 0;
+}
+
+/** @brief Make @p e (sequence next_sequence) visible in the ring and queue it for delivery; consumes @p e. */
+static int cdc_commit_locked(GV_CDCStream *stream, CDCOwnedEvent *e) {
+    size_t slot = (size_t)((e->seq - 1) % stream->ring_size);
+    int rc = 0;
+    if (e->skip) {
+        stream->ring[slot].valid = 0;
+    } else if (store_event(&stream->ring[slot], &e->ev, e->seq, stream->include_vector_data) != 0) {
+        stream->ring[slot].valid = 0;
+        rc = -1;
+    }
+    stream->next_sequence = e->seq + 1;
+    stream->head = (size_t)(e->seq % stream->ring_size);
+    if (!e->skip && rc == 0 && cdc_wanted_locked(stream, e->ev.type) &&
+        cdc_list_insert(&stream->outbox, stream->outbox.count, e) == 0) {
+        return 0;
+    }
+    cdc_owned_free(e);
+    return rc;
+}
+
+/** @brief Persist and deliver queued events in order; the caller holds the mutex and returns holding it. */
+static void cdc_drain_locked(GV_CDCStream *stream) {
+    if (stream->delivering) return;
+    stream->delivering = 1;
+    while (stream->outbox.count > 0) {
+        CDCEventList batch = stream->outbox;
+        memset(&stream->outbox, 0, sizeof(stream->outbox));
+        CDCSubscriber subs[MAX_SUBSCRIBERS];
+        memcpy(subs, stream->subscribers, sizeof(subs));
+        int persist = stream->persist_to_file && stream->log_fp;
+        pthread_mutex_unlock(&stream->mutex);
+
+        for (size_t k = 0; k < batch.count; k++) {
+            const GV_CDCEvent *ev = &batch.items[k].ev;
+            if (persist) persist_event(stream, ev);
+            for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
+                if (subs[i].in_use && (subs[i].event_mask & (uint32_t)ev->type)) {
+                    subs[i].callback(ev, subs[i].user_data);
+                }
+            }
+        }
+        cdc_list_clear(&batch);
+        pthread_mutex_lock(&stream->mutex);
+    }
+    stream->delivering = 0;
+}
+
+int cdc_publish_reserved(GV_CDCStream *stream, uint64_t seq, const GV_CDCEvent *event) {
+    if (!stream || seq == 0) return -1;
+    CDCOwnedEvent e;
+    int rc = cdc_own_event(&e, seq, event, stream->include_vector_data);
+    if (rc != 0) cdc_own_event(&e, seq, NULL, 0);
+
+    pthread_mutex_lock(&stream->mutex);
+    if (seq < stream->next_sequence || seq >= stream->next_reserve) {
+        pthread_mutex_unlock(&stream->mutex);
+        cdc_owned_free(&e);
+        return -1;
+    }
+    if (seq == stream->next_sequence) {
+        if (cdc_commit_locked(stream, &e) != 0) rc = -1;
+    } else {
+        size_t at = stream->pending.count;
+        while (at > 0 && stream->pending.items[at - 1].seq > seq) at--;
+        if (cdc_list_insert(&stream->pending, at, &e) != 0) {
+            /* Out of memory: keep the sequence gap-free by publishing a skip marker in place. */
+            cdc_owned_free(&e);
+            e.skip = 1;
+            e.ev.vector_data = NULL;
+            e.ev.metadata_json = NULL;
+            while (cdc_list_insert(&stream->pending, at, &e) != 0) {
+                pthread_mutex_unlock(&stream->mutex);
+                sched_yield();
+                pthread_mutex_lock(&stream->mutex);
+            }
+            rc = -1;
+        }
+    }
+    while (stream->pending.count > 0 && stream->pending.items[0].seq == stream->next_sequence) {
+        CDCOwnedEvent head = stream->pending.items[0];
+        memmove(&stream->pending.items[0], &stream->pending.items[1],
+                (stream->pending.count - 1) * sizeof(CDCOwnedEvent));
+        stream->pending.count--;
+        (void)cdc_commit_locked(stream, &head);
+    }
+    cdc_drain_locked(stream);
+    pthread_mutex_unlock(&stream->mutex);
+    return event == NULL ? 0 : rc;
 }
 
 int cdc_subscribe(GV_CDCStream *stream, uint32_t event_mask,
@@ -494,9 +623,8 @@ static int store_event(CDCRingEntry *dst, const GV_CDCEvent *src,
  *   [metadata_len: 4 bytes]
  *   [metadata    : metadata_len bytes]
  */
-static void persist_event(GV_CDCStream *stream, const CDCRingEntry *entry) {
-    if (!stream->log_fp || !entry || !entry->valid) return;
-
+static void persist_event(GV_CDCStream *stream, const GV_CDCEvent *entry) {
+    if (!stream->log_fp || !entry) return;
     /* Respect maximum log size */
     if (stream->log_bytes_written >= stream->max_log_size_bytes) return;
 
