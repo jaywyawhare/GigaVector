@@ -17,6 +17,7 @@
 #include "features/json.h"
 
 #define ENTITY_ID_PREFIX "ent_"
+#define ENTITY_NAME_PREFIX "name:"
 #define RELATIONSHIP_ID_PREFIX "rel_"
 #define CG_DEFAULT_PREDICATE "related_to"
 #define CG_PROP_USER "user_id"
@@ -170,12 +171,12 @@ static const char *cg_json_str(const GV_JsonValue *item, const char *k1, const c
     return s != NULL && *s != '\0' ? s : NULL;
 }
 
-/** @brief "ent_<name>" reference for an extracted entity name. */
+/** @brief "name:<name>" reference for an extracted entity; never parsed as an id. */
 static char *cg_entity_ref(const char *name) {
-    size_t plen = strlen(ENTITY_ID_PREFIX), n = strlen(name);
+    size_t plen = strlen(ENTITY_NAME_PREFIX), n = strlen(name);
     char *ref = (char *)gv_alloc(plen + n + 1);
     if (ref != NULL) {
-        memcpy(ref, ENTITY_ID_PREFIX, plen);
+        memcpy(ref, ENTITY_NAME_PREFIX, plen);
         memcpy(ref + plen, name, n + 1);
     }
     return ref;
@@ -486,9 +487,11 @@ static uint64_t cg_find_named(const GV_KnowledgeGraph *kg, const char *name, con
     return hit;
 }
 
-/** @brief Resolve "ent_<id>", "ent_<name>" or a bare name to a live entity id. */
+/** @brief Resolve "name:<name>", "ent_<id>", "ent_<name>" or a bare name to a live entity id. */
 static uint64_t cg_resolve(const GV_KnowledgeGraph *kg, const char *ref) {
     if (ref == NULL) return 0;
+    if (strncmp(ref, ENTITY_NAME_PREFIX, strlen(ENTITY_NAME_PREFIX)) == 0)
+        return cg_find_named(kg, ref + strlen(ENTITY_NAME_PREFIX), NULL);
     uint64_t id = cg_parse_id(ref, ENTITY_ID_PREFIX);
     if (id != 0) {
         kg_lock_read(kg);

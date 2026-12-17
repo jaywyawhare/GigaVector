@@ -256,7 +256,7 @@ static int jpi_insert_int(GV_JPPathIndex *pi, size_t vector_index, int64_t value
         pi->data.int_data.capacity = new_cap;
     }
 
-    size_t pos = jpi_int_lower_bound(pi->data.int_data.entries, pi->data.int_data.count, value);
+    size_t pos = jpi_int_upper_bound(pi->data.int_data.entries, pi->data.int_data.count, value);
     if (pos < pi->data.int_data.count) {
         memmove(&pi->data.int_data.entries[pos + 1],
                 &pi->data.int_data.entries[pos],
@@ -278,7 +278,7 @@ static int jpi_insert_float(GV_JPPathIndex *pi, size_t vector_index, double valu
         pi->data.float_data.capacity = new_cap;
     }
 
-    size_t pos = jpi_float_lower_bound(pi->data.float_data.entries,
+    size_t pos = jpi_float_upper_bound(pi->data.float_data.entries,
                                        pi->data.float_data.count, value);
     if (pos < pi->data.float_data.count) {
         memmove(&pi->data.float_data.entries[pos + 1],
@@ -301,22 +301,16 @@ static int jpi_insert_bool(GV_JPPathIndex *pi, size_t vector_index, bool value) 
         pi->data.bool_data.capacity = new_cap;
     }
 
-    /* Keep false entries before true entries for consistent ordering */
-    size_t insert_pos;
+    size_t insert_pos = pi->data.bool_data.count;
     if (!value) {
-        insert_pos = 0;
-        for (size_t i = 0; i < pi->data.bool_data.count; i++) {
-            if (pi->data.bool_data.entries[i].value) {
-                insert_pos = i;
-                goto do_bool_insert;
-            }
+        size_t lo = 0, hi = pi->data.bool_data.count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (pi->data.bool_data.entries[mid].value) hi = mid;
+            else lo = mid + 1;
         }
-        insert_pos = pi->data.bool_data.count;
-    } else {
-        insert_pos = pi->data.bool_data.count;
+        insert_pos = lo;
     }
-
-do_bool_insert:
     if (insert_pos < pi->data.bool_data.count) {
         memmove(&pi->data.bool_data.entries[insert_pos + 1],
                 &pi->data.bool_data.entries[insert_pos],
@@ -558,14 +552,15 @@ int json_index_insert(GV_JSONPathIndex *idx, size_t vector_index, const char *js
             }
             case GV_JP_INT: {
                 double num;
-                if (gv_json_get_number(val, &num) == GV_JSON_OK) {
+                if (gv_json_get_number(val, &num) == GV_JSON_OK &&
+                    num >= -9223372036854775808.0 && num < 9223372036854775808.0) {
                     jpi_insert_int(pi, vector_index, (int64_t)num);
                 }
                 break;
             }
             case GV_JP_FLOAT: {
                 double num;
-                if (gv_json_get_number(val, &num) == GV_JSON_OK) {
+                if (gv_json_get_number(val, &num) == GV_JSON_OK && num == num) {
                     jpi_insert_float(pi, vector_index, num);
                 }
                 break;

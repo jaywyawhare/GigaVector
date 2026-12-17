@@ -273,7 +273,14 @@ GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
     GV_GraphDBConfig cfg;
     graph_config_init(&cfg);
     cfg.enforce_referential_integrity = 0;
-    /* Presize for the on-disk counts so no rehash churn happens mid-load. */
+    long here = ftell(f);
+    uint64_t remain = (uint64_t)1 << 20;
+    if (here >= 0 && fseek(f, 0, SEEK_END) == 0) {
+        long end = ftell(f);
+        if (end >= here) remain = (uint64_t)(end - here);
+        if (fseek(f, here, SEEK_SET) != 0) return NULL;
+    }
+    if (node_count > remain / 16 || edge_count > remain / 32) return NULL;
     while (cfg.node_bucket_count < node_count * 2 && cfg.node_bucket_count < ((size_t)1 << 30))
         cfg.node_bucket_count *= 2;
     while (cfg.edge_bucket_count < edge_count * 2 && cfg.edge_bucket_count < ((size_t)1 << 30))

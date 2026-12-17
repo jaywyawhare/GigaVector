@@ -57,7 +57,7 @@ static uint32_t hash_prop_value(GV_PropValue v)
         conv.i = v.as.i;
         return fnv1a_hash((const char *)&conv.u, sizeof(conv.u));
     case GV_PROP_FLOAT64:
-        conv.f = v.as.f;
+        conv.f = v.as.f == 0.0 ? 0.0 : v.as.f;
         return fnv1a_hash((const char *)&conv.u, sizeof(conv.u));
     case GV_PROP_BOOL:
         conv.b = v.as.b;
@@ -272,8 +272,18 @@ static int remove_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue va
     if (rc != 0) return rc;
 
     if (e->node_count == 0 && e->edge_count == 0) {
+        size_t cap = idx->capacity;
+        size_t hole = (size_t)(e - idx->entries);
         prop_entry_free(e);
         idx->count--;
+        for (size_t j = (hole + 1) % cap; idx->entries[j].occupied; j = (j + 1) % cap) {
+            size_t home = idx->entries[j].hash % cap;
+            if ((j + cap - home) % cap >= (j + cap - hole) % cap) {
+                idx->entries[hole] = idx->entries[j];
+                memset(&idx->entries[j], 0, sizeof(PropEntry));
+                hole = j;
+            }
+        }
     }
     return 0;
 }

@@ -119,9 +119,10 @@ int gv_prop_compare(GV_PropValue a, GV_PropValue b)
         if (a.as.i > b.as.i) return 1;
         return 0;
     case GV_PROP_FLOAT64: {
-        double diff = a.as.f - b.as.f;
-        if (diff < 0.0) return -1;
-        if (diff > 0.0) return 1;
+        int na = isnan(a.as.f), nb = isnan(b.as.f);
+        if (na || nb) return na - nb;
+        if (a.as.f < b.as.f) return -1;
+        if (a.as.f > b.as.f) return 1;
         return 0;
     }
     case GV_PROP_BOOL:

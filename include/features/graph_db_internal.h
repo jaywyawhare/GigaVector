@@ -175,6 +175,7 @@ int  gdb_visited_init(VisitedSet *vs, size_t capacity);
 void gdb_visited_free(VisitedSet *vs);
 int  gdb_visited_contains(const VisitedSet *vs, uint64_t id);
 int  gdb_visited_insert(VisitedSet *vs, uint64_t id);
+int  gdb_visited_relax(VisitedSet *vs, uint64_t id, size_t depth);
 void gdb_journal_break_locked(GV_GraphDB *g);
 void gdb_graph_wal_close(GV_GraphDB *g);
 int gdb_set_prop(GV_GraphProp **head, size_t *count, const char *key, const char *value);

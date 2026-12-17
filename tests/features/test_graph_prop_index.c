@@ -498,6 +498,27 @@ static int test_load_hardening(void)
     return 0;
 }
 
+/** @brief Deleting entries keeps every surviving value reachable, and -0.0 matches 0.0. */
+static int test_remove_keeps_probe_chains(void)
+{
+    GV_GraphPropIndex *idx = graph_prop_index_create();
+    const int N = 2000;
+    for (int i = 0; i < N; i++)
+        ASSERT(graph_prop_index_add_node(idx, "k", gv_prop_int64(i), (uint64_t)i + 1) == 0, "add");
+    for (int i = 0; i < N; i += 2)
+        ASSERT(graph_prop_index_remove_node(idx, "k", gv_prop_int64(i), (uint64_t)i + 1) == 0, "remove even");
+    uint64_t ids[4];
+    for (int i = 0; i < N; i++) {
+        int n = graph_prop_index_find_exact(idx, "k", gv_prop_int64(i), ids, 4);
+        ASSERT(n == (i % 2 ? 1 : 0), "only odd values remain and all are found");
+    }
+
+    ASSERT(graph_prop_index_add_node(idx, "f", gv_prop_float64(-0.0), 7) == 0, "add -0.0");
+    ASSERT(graph_prop_index_find_exact(idx, "f", gv_prop_float64(0.0), ids, 4) == 1, "0.0 finds -0.0");
+    graph_prop_index_destroy(idx);
+    return 0;
+}
+
 int main(void)
 {
     TestEntry tests[] = {
@@ -515,6 +536,7 @@ int main(void)
         {"persistence",        test_persistence},
         {"stress",             test_stress},
         {"load hardening",     test_load_hardening},
+        {"remove keeps chains", test_remove_keeps_probe_chains},
     };
 
     int total = (int)(sizeof(tests) / sizeof(tests[0]));

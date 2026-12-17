@@ -183,7 +183,7 @@ int geo_insert(GV_GeoIndex *index, size_t point_index, double lat, double lng)
     if (index == NULL) {
         return -1;
     }
-    if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
+    if (!(lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0)) {
         return -1;
     }
 
@@ -198,7 +198,7 @@ int geo_update(GV_GeoIndex *index, size_t point_index, double lat, double lng)
     if (index == NULL) {
         return -1;
     }
-    if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
+    if (!(lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0)) {
         return -1;
     }
 

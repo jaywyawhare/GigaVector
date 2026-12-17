@@ -49,8 +49,10 @@ static uint64_t hash_prop_value(GV_PropValue v) {
         return fnv1a_hash(v.as.s, strlen(v.as.s));
     case GV_PROP_INT64:
         return fnv1a_hash(&v.as.i, sizeof(v.as.i));
-    case GV_PROP_FLOAT64:
-        return fnv1a_hash(&v.as.f, sizeof(v.as.f));
+    case GV_PROP_FLOAT64: {
+        double f = v.as.f == 0.0 ? 0.0 : v.as.f;
+        return fnv1a_hash(&f, sizeof(f));
+    }
     case GV_PROP_BOOL:
         return fnv1a_hash(&v.as.b, sizeof(v.as.b));
     case GV_PROP_BLOB:

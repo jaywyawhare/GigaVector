@@ -66,7 +66,7 @@ int graph_dfs(const GV_GraphDB *g, uint64_t start, size_t max_depth,
     }
 
     size_t count = 0, top = 0;
-    gdb_visited_insert(&visited, start);
+    gdb_visited_relax(&visited, start, 0);
     if (count < max_count) out_ids[count] = start;
     count++;
     stack[top++] = (DfsFrame){ start, 0, 0 };
@@ -82,17 +82,17 @@ int graph_dfs(const GV_GraphDB *g, uint64_t start, size_t max_depth,
         size_t k = fr->next++;
         uint64_t nid = k < ne->node.out_count ? ne->node.out_edges[k].neighbor_id
                                               : ne->node.in_edges[k - ne->node.out_count].neighbor_id;
-        int ins = gdb_visited_insert(&visited, nid);
+        size_t d = fr->depth + 1;
+        int ins = gdb_visited_relax(&visited, nid, d);
         if (ins < 0) break;
         if (ins == 0) continue;
-        out_ids[count++] = nid;
+        if (ins == 1) out_ids[count++] = nid;
         if (top == cap) {
             DfsFrame *ns = (DfsFrame *)gv_realloc(stack, cap * 2 * sizeof(DfsFrame));
             if (!ns) break;
             stack = ns;
             cap *= 2;
         }
-        size_t d = stack[top - 1].depth + 1;
         stack[top++] = (DfsFrame){ nid, d, 0 };
     }
 
@@ -621,7 +621,7 @@ int graph_shortest_path_hops(const GV_GraphDB *g, uint64_t from, uint64_t to,
         return -1;
     }
     int rc = -1;
-    if (gdb_bfs_run(g, from, max_len, to, &bfs)) {
+    if (gdb_bfs_run(g, from, max_len - 1, to, &bfs)) {
         size_t path_len = bfs.depth[bfs.count - 1] + 1;
         size_t out_len = path_len < max_len ? path_len : max_len;
         size_t slot = bfs.count - 1;

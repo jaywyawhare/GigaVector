@@ -38,7 +38,7 @@ typedef struct {
 
 typedef struct {
     char *relationship_id;          /**< Unique relationship identifier. */
-    char *source_entity_id;         /**< Source entity ID. */
+    char *source_entity_id;         /**< "ent_<id>", "ent_<name>" or "name:<name>" (extracted). */
     char *destination_entity_id;    /**< Destination entity ID. */
     char *relationship_type;        /**< Relationship type (e.g., "knows", "works_with"). */
     time_t created;                 /**< Creation timestamp. */

@@ -14,6 +14,7 @@
 #include "core/memory.h"
 #include "core/utils.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -1106,6 +1107,25 @@ int gdb_visited_insert(VisitedSet *vs, uint64_t id)
         if (vs->slots[pos] == id) return 0; /* already present */
     }
     return -1; /* should not happen */
+}
+
+/** @brief Record id at depth; returns 1 new, 2 reached shallower, 0 not shallower, -1 on OOM. */
+int gdb_visited_relax(VisitedSet *vs, uint64_t id, size_t depth)
+{
+    int tag = depth >= (size_t)INT_MAX - 1 ? INT_MAX : (int)depth + 1;
+    int rc = gdb_visited_insert(vs, id);
+    if (rc < 0) return -1;
+    size_t idx = (size_t)(id * 2654435761ULL) % vs->capacity;
+    for (size_t i = 0; i < vs->capacity; i++) {
+        size_t pos = (idx + i) % vs->capacity;
+        if (vs->slots[pos] != id) continue;
+        if (rc == 1 || tag < vs->occupied[pos]) {
+            vs->occupied[pos] = tag;
+            return rc == 1 ? 1 : 2;
+        }
+        return 0;
+    }
+    return -1;
 }
 
 

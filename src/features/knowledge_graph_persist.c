@@ -74,8 +74,9 @@ static int kg_ext_write(const void *ctx, FILE *f) {
 
 static int kg_ext_read(void *ctx, GV_GraphDB *g, uint32_t tag, FILE *f, uint64_t len) {
     GV_KnowledgeGraph *kg = (GV_KnowledgeGraph *)ctx;
-    (void)len;
     if (tag != KG_EXT_TAG) return 0;
+    uint64_t used = 4 + 4 + 4 + 8 + 8;
+    if (len < used) return -1;
     uint32_t dim32;
     uint64_t max_ent, n;
     if (read_u32(f, &dim32) != 0 ||
@@ -91,8 +92,13 @@ static int kg_ext_read(void *ctx, GV_GraphDB *g, uint32_t tag, FILE *f, uint64_t
         float conf;
         uint32_t dim;
         if (read_u64(f, &id) != 0 || read_u64(f, &created) != 0 ||
-            read_f32(f, &conf) != 0 || read_u32(f, &dim) != 0 || dim > (1u << 28))
+            read_f32(f, &conf) != 0 || read_u32(f, &dim) != 0)
             return -1;
+        used += 8 + 8 + 4 + 4;
+        if (used > len || (uint64_t)dim * sizeof(float) > len - used ||
+            (dim && dim32 && dim != dim32))
+            return -1;
+        used += (uint64_t)dim * sizeof(float);
         float *emb = dim ? (float *)gv_alloc((size_t)dim * sizeof(float)) : NULL;
         if (dim && (!emb || read_bytes(f, emb, (size_t)dim * sizeof(float)) != 0)) {
             gv_free(emb);
@@ -252,7 +258,7 @@ static GV_KnowledgeGraph *kg_load_legacy(FILE *fp) {
         read_u32(fp, &emb_dim) != 0 || read_f32(fp, &sim_thresh) != 0 ||
         read_f32(fp, &lp_thresh) != 0 || read_u64(fp, &entity_count) != 0 ||
         read_u64(fp, &relation_count) != 0 || read_u64(fp, &next_eid) != 0 ||
-        read_u64(fp, &next_rid) != 0)
+        read_u64(fp, &next_rid) != 0 || emb_dim > (1u << 16))
         return NULL;
 
     GV_KGConfig cfg;

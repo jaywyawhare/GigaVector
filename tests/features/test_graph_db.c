@@ -616,6 +616,43 @@ static int test_schema_enforced(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestEntry;
 
+/** @brief DFS revisits a node reached by a shorter path; hop paths respect max_len. */
+static int test_dfs_depth_relax_and_hop_limit(void) {
+    for (int order = 0; order < 2; order++) {
+        GV_GraphDB *g = graph_create(NULL);
+        ASSERT(g != NULL, "create");
+        uint64_t a = graph_add_node(g, "N"), b = graph_add_node(g, "N");
+        uint64_t c = graph_add_node(g, "N"), d = graph_add_node(g, "N");
+        if (order == 0) {
+            graph_add_edge(g, a, b, "E", 1.0f);
+            graph_add_edge(g, a, c, "E", 1.0f);
+        } else {
+            graph_add_edge(g, a, c, "E", 1.0f);
+            graph_add_edge(g, a, b, "E", 1.0f);
+        }
+        graph_add_edge(g, b, c, "E", 1.0f);
+        graph_add_edge(g, c, d, "E", 1.0f);
+        uint64_t out[8];
+        int n = graph_dfs(g, a, 2, out, 8);
+        ASSERT(n == 4, "DFS reports each reachable node once");
+        int saw_d = 0;
+        for (int i = 0; i < n; i++) saw_d |= out[i] == d;
+        ASSERT(saw_d, "DFS reaches d via the depth-1 route to c");
+        graph_destroy(g);
+    }
+
+    GV_GraphDB *g = graph_create(NULL);
+    uint64_t ids[4];
+    for (int i = 0; i < 4; i++) ids[i] = graph_add_node(g, "N");
+    for (int i = 0; i < 3; i++) graph_add_edge(g, ids[i], ids[i + 1], "E", 1.0f);
+    uint64_t path[4];
+    ASSERT(graph_shortest_path_hops(g, ids[0], ids[3], path, 3) == -1, "path longer than max_len rejected");
+    ASSERT(graph_shortest_path_hops(g, ids[0], ids[3], path, 4) == 4, "path of exactly max_len found");
+    ASSERT(path[0] == ids[0] && path[3] == ids[3], "hop path endpoints");
+    graph_destroy(g);
+    return 0;
+}
+
 int main(void) {
     TestEntry tests[] = {
         {"create/destroy",          test_create_destroy},
@@ -642,6 +679,7 @@ int main(void) {
         {"clustering reciprocal",   test_clustering_reciprocal},
         {"pagerank cache",          test_pagerank_cache},
         {"schema enforced",         test_schema_enforced},
+        {"DFS depth relax / hop limit", test_dfs_depth_relax_and_hop_limit},
     };
 
     int total = (int)(sizeof(tests) / sizeof(tests[0]));
