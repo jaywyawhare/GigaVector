@@ -32,7 +32,9 @@ CDEF = """
 typedef enum { GV_RAFT_FOLLOWER = 0, GV_RAFT_CANDIDATE = 1, GV_RAFT_LEADER = 2 } GV_RaftRole;
 typedef enum {
     GV_RAFT_MSG_REQUEST_VOTE = 1, GV_RAFT_MSG_REQUEST_VOTE_RESP = 2,
-    GV_RAFT_MSG_APPEND_ENTRIES = 3, GV_RAFT_MSG_APPEND_ENTRIES_RESP = 4
+    GV_RAFT_MSG_APPEND_ENTRIES = 3, GV_RAFT_MSG_APPEND_ENTRIES_RESP = 4,
+    GV_RAFT_MSG_INSTALL_SNAPSHOT = 5, GV_RAFT_MSG_INSTALL_SNAPSHOT_RESP = 6,
+    GV_RAFT_MSG_PRE_VOTE = 7, GV_RAFT_MSG_PRE_VOTE_RESP = 8
 } GV_RaftMsgType;
 
 typedef struct { uint64_t term; void *data; size_t len; } GV_RaftEntry;
@@ -63,6 +65,10 @@ typedef struct {
     int  (*truncate_log)(void *ctx, uint64_t keep_upto);
     int  (*persist_vote)(void *ctx, uint64_t current_term, int voted_for);
     int  (*sync_log)(void *ctx);
+    int  (*install_snapshot)(void *ctx, uint64_t index, uint64_t term,
+                             const void *data, size_t len);
+    void (*persist_commit)(void *ctx, uint64_t commit_index);
+    int  (*apply_checked)(void *ctx, uint64_t index, const void *data, size_t len);
 } GV_RaftCallbacks;
 
 typedef struct {
@@ -71,6 +77,8 @@ typedef struct {
     uint32_t heartbeat_ms;
     uint32_t max_append_entries;
     uint32_t max_append_bytes;
+    uint32_t max_inflight_msgs;
+    uint32_t pre_vote;
 } GV_RaftConfig;
 
 typedef struct GV_Raft GV_Raft;
@@ -111,6 +119,8 @@ class RaftCluster:
         self.nodes = {}
         cfg = ffi.new("GV_RaftConfig *")
         lib.raft_config_init(cfg)
+        # raft.qnt models the classic election without PreVote: a timeout bumps the term.
+        cfg.pre_vote = 0
         # The model drives message delivery explicitly, so the C send/apply
         # callbacks are sinks -- we never consume what the implementation emits.
         self._send = ffi.callback("void(void *, int, const GV_RaftMsg *)", lambda c, t, m: None)

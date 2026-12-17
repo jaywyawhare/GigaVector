@@ -23,8 +23,9 @@ extern "C" {
 typedef struct {
     const char *name;           /**< Span name (owned, strdup'd). */
     uint64_t start_us;          /**< Start time in microseconds (CLOCK_MONOTONIC). */
-    uint64_t duration_us;       /**< Duration in microseconds (0 if still running). */
+    uint64_t duration_us;       /**< Duration in microseconds (0 while open; a closed span may also be 0). */
     const char *metadata;       /**< Optional metadata string (owned, strdup'd, or NULL). */
+    int open;                   /**< 1 while started and not yet ended, 0 once closed or added. */
 } GV_TraceSpan;
 
 /**
@@ -79,7 +80,7 @@ void trace_span_start(GV_QueryTrace *trace, const char *name);
 /**
  * @brief End the most recently started open span.
  *
- * Finds the last span with duration_us == 0 and computes its duration.
+ * Finds the most recent open span and closes it, computing its duration.
  *
  * @param trace Active trace.
  */

@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include "admin/replication.h"
+#include "admin/repl_transport.h"
 #include "schema/vector.h"
 #include "storage/database.h"
 #include "storage/wal.h"
@@ -163,7 +164,38 @@ static int test_follower_commit_gating(void) {
     return 0;
 }
 
+/* The TCP transport refuses to listen without a secret unless explicitly opted out. */
+static int test_transport_requires_secret(void) {
+    unsetenv("GV_REPL_SECRET");
+    char addr[64];
+    snprintf(addr, sizeof(addr), "127.0.0.1:%d", pick_port());
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open db");
+    GV_ReplicationConfig cfg;
+    replication_config_init(&cfg);
+    cfg.node_id = "secretless";
+    cfg.listen_address = addr;
+    GV_ReplicationManager *mgr = replication_create(db, &cfg);
+    ASSERT(mgr != NULL, "create manager");
+    GV_ReplTransport *t = repl_transport_create(mgr);
+    ASSERT(t != NULL, "create transport");
+    ASSERT(repl_transport_start(t) != 0, "no secret: transport refuses to start");
+    ASSERT(repl_transport_set_auth(t, NULL, 1) == 0, "opt in to unauthenticated");
+    ASSERT(repl_transport_start(t) == 0, "allow_unauthenticated starts");
+    ASSERT(repl_transport_set_auth(t, "x", 0) != 0, "auth is fixed while running");
+    repl_transport_stop(t);
+    ASSERT(repl_transport_set_auth(t, "explicit-secret", 0) == 0, "explicit secret");
+    ASSERT(repl_transport_start(t) == 0, "explicit secret starts");
+    repl_transport_stop(t);
+    repl_transport_destroy(t);
+    replication_destroy(mgr);
+    db_close(db);
+    setenv("GV_REPL_SECRET", "test-cluster-secret", 1);
+    return 0;
+}
+
 int main(void) {
+    if (test_transport_requires_secret() != 0) return 1;
     setenv("GV_REPL_SECRET", "test-cluster-secret", 1);
     if (test_follower_commit_gating() != 0) return 1;
     return test_tcp_wal_replication();

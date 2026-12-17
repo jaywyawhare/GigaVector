@@ -23,21 +23,8 @@
 #include "schema/vector.h"
 #include "storage/sparse_vector.h"
 #include "storage/soa_storage.h"
+#include "storage/database.h"
 
-/* Index type constants matching GV_IndexType enum used across the codebase */
-#define MIG_INDEX_KDTREE        0
-#define MIG_INDEX_HNSW          1
-#define MIG_INDEX_IVFPQ         2
-#define MIG_INDEX_SPARSE        3
-#define MIG_INDEX_FLAT          4
-#define MIG_INDEX_IVFFLAT       5
-#define MIG_INDEX_PQ            6
-#define MIG_INDEX_LSH           7
-#define MIG_INDEX_IVFSQ8        8
-#define MIG_INDEX_IVFTURBOQUANT 9
-#define MIG_INDEX_DISKANN       10
-#define MIG_INDEX_IVFDISK       11
-#define MIG_INDEX_RABITQ        12
 
 /* Batch size for progress updates and cancel checks */
 #define MIGRATION_BATCH_SIZE 100
@@ -352,7 +339,7 @@ static void *create_rabitq_index(GV_Migration *mig)
 {
     /* Mirror database.c default RaBitQ config. Passing NULL soa_storage lets
        RaBitQ create and own its internal storage, which its destroy frees. */
-    GV_RaBitQConfig cfg = {.seed = 42, .rerank_factor = 4};
+    GV_RaBitQConfig cfg = {.seed = 42, .rerank_factor = 0};
     const GV_RaBitQConfig *use_cfg =
         mig->new_index_config ? (const GV_RaBitQConfig *)mig->new_index_config : &cfg;
 
@@ -503,20 +490,22 @@ static void *create_ivfdisk_index(GV_Migration *mig)
         return NULL;
     }
 
-    for (size_t i = 0; i < mig->total_vectors; i++) {
+    size_t ids[MIGRATION_BATCH_SIZE];
+    for (size_t start = 0; start < mig->total_vectors; start += MIGRATION_BATCH_SIZE) {
         if (migration_is_cancelled(mig)) {
             ivfdisk_destroy(index);
             return NULL;
         }
-        const float *vec_data = mig->source_data + i * mig->dimension;
-        if (ivfdisk_insert(index, vec_data, mig->dimension, i) != 0) {
+        size_t n = mig->total_vectors - start;
+        if (n > MIGRATION_BATCH_SIZE) n = MIGRATION_BATCH_SIZE;
+        for (size_t j = 0; j < n; j++) ids[j] = start + j;
+        if (ivfdisk_insert_batch(index, mig->source_data + start * mig->dimension, n,
+                                 mig->dimension, ids) != 0) {
             ivfdisk_destroy(index);
             migration_set_error(mig, "Failed to insert vector into IVFDISK index");
             return NULL;
         }
-        if ((i + 1) % MIGRATION_BATCH_SIZE == 0 || i + 1 == mig->total_vectors) {
-            migration_update_progress(mig, i + 1);
-        }
+        migration_update_progress(mig, start + n);
     }
 
     return index;
@@ -534,44 +523,44 @@ static void *migration_thread_func(void *arg)
 
     void *new_index = NULL;
 
-    switch (mig->new_index_type) {
-    case MIG_INDEX_KDTREE:
+    switch ((GV_IndexType)mig->new_index_type) {
+    case GV_INDEX_TYPE_KDTREE:
         new_index = create_kdtree_index(mig);
         break;
-    case MIG_INDEX_HNSW:
+    case GV_INDEX_TYPE_HNSW:
         new_index = create_hnsw_index(mig);
         break;
-    case MIG_INDEX_FLAT:
+    case GV_INDEX_TYPE_FLAT:
         new_index = create_flat_index(mig);
         break;
-    case MIG_INDEX_IVFFLAT:
+    case GV_INDEX_TYPE_IVFFLAT:
         new_index = create_ivfflat_index(mig);
         break;
-    case MIG_INDEX_PQ:
+    case GV_INDEX_TYPE_PQ:
         new_index = create_pq_index(mig);
         break;
-    case MIG_INDEX_LSH:
+    case GV_INDEX_TYPE_LSH:
         new_index = create_lsh_index(mig);
         break;
-    case MIG_INDEX_IVFPQ:
+    case GV_INDEX_TYPE_IVFPQ:
         new_index = create_ivfpq_index(mig);
         break;
-    case MIG_INDEX_IVFSQ8:
+    case GV_INDEX_TYPE_IVFSQ8:
         new_index = create_ivfsq8_index(mig);
         break;
-    case MIG_INDEX_IVFTURBOQUANT:
+    case GV_INDEX_TYPE_IVFTURBOQUANT:
         new_index = create_ivfturboquant_index(mig);
         break;
-    case MIG_INDEX_RABITQ:
+    case GV_INDEX_TYPE_RABITQ:
         new_index = create_rabitq_index(mig);
         break;
-    case MIG_INDEX_DISKANN:
+    case GV_INDEX_TYPE_DISKANN:
         new_index = create_diskann_index(mig);
         break;
-    case MIG_INDEX_SPARSE:
+    case GV_INDEX_TYPE_SPARSE:
         new_index = create_sparse_index(mig);
         break;
-    case MIG_INDEX_IVFDISK:
+    case GV_INDEX_TYPE_IVFDISK:
         new_index = create_ivfdisk_index(mig);
         break;
     default: {
@@ -741,44 +730,44 @@ void migration_destroy(GV_Migration *mig)
 
     /* If the index was built but never taken, destroy it based on type */
     if (mig->new_index != NULL) {
-        switch (mig->new_index_type) {
-        case MIG_INDEX_KDTREE:
+        switch ((GV_IndexType)mig->new_index_type) {
+        case GV_INDEX_TYPE_KDTREE:
             soa_storage_destroy((GV_SoAStorage *)mig->new_index);
             break;
-        case MIG_INDEX_HNSW:
+        case GV_INDEX_TYPE_HNSW:
             gv_hnsw_destroy(mig->new_index);
             break;
-        case MIG_INDEX_FLAT:
+        case GV_INDEX_TYPE_FLAT:
             flat_destroy(mig->new_index);
             break;
-        case MIG_INDEX_IVFFLAT:
+        case GV_INDEX_TYPE_IVFFLAT:
             ivfflat_destroy(mig->new_index);
             break;
-        case MIG_INDEX_PQ:
+        case GV_INDEX_TYPE_PQ:
             pq_destroy(mig->new_index);
             break;
-        case MIG_INDEX_LSH:
+        case GV_INDEX_TYPE_LSH:
             lsh_destroy(mig->new_index);
             break;
-        case MIG_INDEX_IVFPQ:
+        case GV_INDEX_TYPE_IVFPQ:
             gv_ivfpq_destroy(mig->new_index);
             break;
-        case MIG_INDEX_IVFSQ8:
+        case GV_INDEX_TYPE_IVFSQ8:
             ivfsq8_destroy(mig->new_index);
             break;
-        case MIG_INDEX_IVFTURBOQUANT:
+        case GV_INDEX_TYPE_IVFTURBOQUANT:
             ivfturboquant_destroy(mig->new_index);
             break;
-        case MIG_INDEX_RABITQ:
+        case GV_INDEX_TYPE_RABITQ:
             rabitq_destroy(mig->new_index);
             break;
-        case MIG_INDEX_DISKANN:
+        case GV_INDEX_TYPE_DISKANN:
             diskann_destroy((GV_DiskANNIndex *)mig->new_index);
             break;
-        case MIG_INDEX_SPARSE:
+        case GV_INDEX_TYPE_SPARSE:
             sparse_index_destroy((GV_SparseIndex *)mig->new_index);
             break;
-        case MIG_INDEX_IVFDISK:
+        case GV_INDEX_TYPE_IVFDISK:
             ivfdisk_destroy((GV_IVFDiskIndex *)mig->new_index);
             break;
         default:

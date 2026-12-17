@@ -53,6 +53,8 @@ typedef struct {
     uint32_t election_timeout_ms;   /**< Election timeout. */
     uint32_t heartbeat_interval_ms; /**< Leader heartbeat interval. */
     size_t max_lag_entries;         /**< Max WAL entries before resync. */
+    const char *secret;             /**< Shared replication secret (copied; NULL = GV_REPL_SECRET env var). */
+    int allow_unauthenticated;      /**< Non-zero allows TCP replication without any secret (insecure). */
 } GV_ReplicationConfig;
 
 /**

@@ -79,9 +79,15 @@ static void sim_apply(void *ctx, uint64_t index, const void *data, size_t len) {
 static int g_ids[MAXN];
 static int g_snap_installs[MAXN];
 
+static uint8_t g_snap_data[MAXN][64];
+static size_t  g_snap_len[MAXN];
+
 static int sim_install_snapshot(void *ctx, uint64_t index, uint64_t term, const void *data, size_t len) {
-    (void)index; (void)term; (void)data; (void)len;
-    g_snap_installs[*(int *)ctx]++;
+    (void)index; (void)term;
+    int id = *(int *)ctx;
+    g_snap_installs[id]++;
+    g_snap_len[id] = len;
+    if (len && len <= sizeof(g_snap_data[id])) memcpy(g_snap_data[id], data, len);
     return 0;
 }
 
@@ -126,11 +132,12 @@ static int find_leader_in_group(int grp) {
     return -1;
 }
 
-static void sim_init(int n) {
+static void sim_init_cfg(int n, uint32_t max_append_bytes) {
     memset(&g_sim, 0, sizeof(g_sim));
     g_sim.n = n;
     GV_RaftConfig cfg; raft_config_init(&cfg);
     cfg.election_timeout_min_ms = 150; cfg.election_timeout_max_ms = 300; cfg.heartbeat_ms = 50;
+    if (max_append_bytes) cfg.max_append_bytes = max_append_bytes;
     for (int i = 0; i < n; i++) {
         g_ids[i] = i;
         int peers[MAXN]; size_t np = 0;
@@ -139,10 +146,26 @@ static void sim_init(int n) {
         cb.send = sim_send; cb.apply = sim_apply; cb.install_snapshot = sim_install_snapshot;
         cb.ctx = &g_ids[i];
         g_snap_installs[i] = 0;
+        g_snap_len[i] = 0;
         g_sim.nodes[i] = raft_create(i, peers, np, &cfg, &cb);
         g_sim.group[i] = 0;
     }
 }
+static void sim_init(int n) { sim_init_cfg(n, 0); }
+
+static int g_apply_fail_left;
+static uint64_t g_checked_applied[8];
+static size_t g_checked_n;
+
+static int flaky_apply(void *ctx, uint64_t index, const void *data, size_t len) {
+    (void)ctx; (void)data; (void)len;
+    if (g_apply_fail_left > 0) { g_apply_fail_left--; return -1; }
+    if (g_checked_n < 8) g_checked_applied[g_checked_n++] = index;
+    return 0;
+}
+
+static void noop_send(void *ctx, int to, const GV_RaftMsg *msg) { (void)ctx; (void)to; (void)msg; }
+
 static void sim_free(void) { for (int i = 0; i < g_sim.n; i++) raft_destroy(g_sim.nodes[i]); }
 
 static void submit_to_leader(int leader, uint64_t val) {
@@ -400,6 +423,49 @@ int main(void) {
     ASSERT(raft_campaign(NULL) == -1, "campaign: NULL rejected");
     sim_free();
     sim_deliver_round();
+
+    /* Chunked InstallSnapshot: a 40-byte snapshot crosses in 8-byte chunks. */
+    sim_init_cfg(3, 8);
+    sim_run(60, 10);
+    leader = find_leader_in_group(0);
+    ASSERT(leader >= 0, "chunked snapshot: leader elected");
+    lagger = (leader + 1) % 3;
+    g_sim.group[lagger] = 1;
+    for (uint64_t v = 1; v <= 4; v++) submit_to_leader(leader, v);
+    sim_run(40, 10);
+    snap_at = raft_applied_index(g_sim.nodes[leader]);
+    uint8_t big[40];
+    for (size_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 7 + 1);
+    ASSERT(raft_compact(g_sim.nodes[leader], snap_at, big, sizeof(big)) == 0,
+           "chunked snapshot: leader compacts");
+    g_sim.group[lagger] = 0;
+    sim_run(120, 10);
+    ASSERT(g_snap_installs[lagger] == 1, "chunked snapshot: installed exactly once");
+    ASSERT(g_snap_len[lagger] == sizeof(big) && memcmp(g_snap_data[lagger], big, sizeof(big)) == 0,
+           "chunked snapshot: reassembled byte-exact");
+    ASSERT(raft_snapshot_index(g_sim.nodes[lagger]) == snap_at, "chunked snapshot: index adopted");
+    sim_free();
+    sim_deliver_round();
+
+    /* apply_checked: a failing apply is retried on later ticks, in order, without skipping. */
+    {
+        GV_RaftCallbacks cb; memset(&cb, 0, sizeof(cb));
+        cb.send = noop_send; cb.apply_checked = flaky_apply;
+        GV_Raft *solo = raft_create(0, NULL, 0, NULL, &cb);
+        ASSERT(solo != NULL, "apply_checked: create with only apply_checked");
+        raft_campaign(solo);
+        g_apply_fail_left = 3;
+        g_checked_n = 0;
+        uint64_t v = 5;
+        uint64_t idx = 0;
+        ASSERT(raft_submit(solo, &v, sizeof(v), &idx) == 0, "apply_checked: submit");
+        ASSERT(raft_commit_index(solo) == idx && raft_applied_index(solo) < idx,
+               "apply_checked: failed apply leaves the entry unapplied");
+        for (int t = 0; t < 5; t++) raft_tick(solo, 1);
+        ASSERT(raft_applied_index(solo) == idx && g_checked_n == 1 && g_checked_applied[0] == idx,
+               "apply_checked: retried until applied exactly once");
+        raft_destroy(solo);
+    }
 
     /* drain any remaining queued messages' allocations */
     sim_deliver_round();

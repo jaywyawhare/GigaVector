@@ -525,6 +525,40 @@ static int test_replication_role_enum_values(void) {
     return 0;
 }
 
+static int test_replication_requires_secret(void) {
+    GV_ReplicationConfig config;
+    replication_config_init(&config);
+    ASSERT(config.secret == NULL && config.allow_unauthenticated == 0, "secure defaults");
+
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "create test database");
+    const char *saved = getenv("GV_REPL_SECRET");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+    unsetenv("GV_REPL_SECRET");
+
+    char *secret = strdup("replication-secret");
+    ASSERT(secret != NULL, "alloc");
+    config.node_id = "secret-node";
+    config.listen_address = "127.0.0.1:9130";
+    GV_ReplicationManager *mgr = replication_create(db, &config);
+    ASSERT(mgr != NULL, "create without secret");
+    ASSERT(replication_start(mgr) == -1, "start refused without any secret");
+    replication_destroy(mgr);
+
+    config.secret = secret;
+    mgr = replication_create(db, &config);
+    ASSERT(mgr != NULL, "create with secret");
+    free(secret);
+    replication_destroy(mgr);
+
+    if (saved_copy) {
+        setenv("GV_REPL_SECRET", saved_copy, 1);
+        free(saved_copy);
+    }
+    db_close(db);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -533,6 +567,7 @@ int main(void) {
         {"Testing replication_config_init...", test_replication_config_init},
         {"Testing replication_config_init_idempotent...", test_replication_config_init_idempotent},
         {"Testing replication_create_destroy...", test_replication_create_destroy},
+        {"Testing replication_requires_secret...", test_replication_requires_secret},
         {"Testing replication_initial_role...", test_replication_initial_role},
         {"Testing replication_get_stats...", test_replication_get_stats},
         {"Testing replication_get_stats_null...", test_replication_get_stats_null},

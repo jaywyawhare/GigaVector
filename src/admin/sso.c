@@ -99,7 +99,8 @@ static int json_extract_string_array(const char *json, const char *key,
                                      char ***out, size_t *count);
 
 /* JWT helpers */
-static GV_SSOToken *decode_jwt_claims(const char *jwt);
+static GV_SSOToken *decode_jwt_claims(const char *jwt, const GV_SSOConfig *config,
+                                      const char *expected_nonce);
 
 /* ISO 8601 timestamp parsing */
 
@@ -117,6 +118,14 @@ static int verify_jwt_signature(const GV_SSOManager *mgr, const char *jwt);
 static EVP_PKEY *rsa_pkey_from_pem(const char *pem);
 static void jwks_keys_free(JWKSKey *keys, size_t count);
 #endif
+
+/** Byte ranges of a verified XML-DSig: the signed element and its enveloped Signature. */
+typedef struct {
+    const char *signed_start;
+    const char *signed_end;
+    const char *sig_start;
+    const char *sig_end;
+} SamlSignedExtent;
 
 /* SAML helpers */
 static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
@@ -165,6 +174,31 @@ static int url_encode(const char *src, char *dst, size_t dst_size) {
     return 0;
 }
 
+/** @brief Free every string field owned by a deep-copied config. */
+static void sso_config_free_strings(GV_SSOConfig *c) {
+    if (c->client_secret) {
+        gv_secure_zero((void *)c->client_secret, strlen(c->client_secret));
+    }
+    gv_free((void *)c->issuer_url);
+    gv_free((void *)c->client_id);
+    gv_free((void *)c->client_secret);
+    gv_free((void *)c->oidc_rsa_public_key_pem);
+    gv_free((void *)c->redirect_uri);
+    gv_free((void *)c->saml_metadata_url);
+    gv_free((void *)c->saml_entity_id);
+    gv_free((void *)c->saml_idp_cert_pem);
+    gv_free((void *)c->allowed_groups);
+    gv_free((void *)c->admin_groups);
+}
+
+/** @brief Duplicate @p src into @p dst; NULL stays NULL. Returns -1 on OOM. */
+static int sso_dup_field(const char **dst, const char *src) {
+    *dst = NULL;
+    if (!src) return 0;
+    *dst = gv_dup_cstr(src);
+    return *dst ? 0 : -1;
+}
+
 GV_SSOManager *sso_create(const GV_SSOConfig *config) {
     if (!config) return NULL;
 
@@ -172,20 +206,36 @@ GV_SSOManager *sso_create(const GV_SSOConfig *config) {
     if (!mgr) return NULL;
 
     mgr->config = *config;
+    GV_SSOConfig *c = &mgr->config;
+    int bad = 0;
+    bad |= sso_dup_field(&c->issuer_url, config->issuer_url);
+    bad |= sso_dup_field(&c->client_id, config->client_id);
+    bad |= sso_dup_field(&c->client_secret, config->client_secret);
+    bad |= sso_dup_field(&c->oidc_rsa_public_key_pem, config->oidc_rsa_public_key_pem);
+    bad |= sso_dup_field(&c->redirect_uri, config->redirect_uri);
+    bad |= sso_dup_field(&c->saml_metadata_url, config->saml_metadata_url);
+    bad |= sso_dup_field(&c->saml_entity_id, config->saml_entity_id);
+    bad |= sso_dup_field(&c->saml_idp_cert_pem, config->saml_idp_cert_pem);
+    bad |= sso_dup_field(&c->allowed_groups, config->allowed_groups);
+    bad |= sso_dup_field(&c->admin_groups, config->admin_groups);
+    if (bad) {
+        sso_config_free_strings(c);
+        gv_free(mgr);
+        return NULL;
+    }
 
-    /* Apply defaults. TLS verification is on unless explicitly disabled, so a
-     * zero-initialized config is secure by default (no MITM window). */
-    if (mgr->config.token_ttl == 0) {
-        mgr->config.token_ttl = 3600;
+    if (c->token_ttl == 0) {
+        c->token_ttl = 3600;
     }
 
     if (pthread_mutex_init(&mgr->mutex, NULL) != 0) {
+        sso_config_free_strings(c);
         gv_free(mgr);
         return NULL;
     }
 
 #ifdef GV_HAVE_OPENSSL
-    mgr->pem_pkey = rsa_pkey_from_pem(mgr->config.oidc_rsa_public_key_pem);
+    mgr->pem_pkey = rsa_pkey_from_pem(c->oidc_rsa_public_key_pem);
 #endif
 
     return mgr;
@@ -199,6 +249,7 @@ void sso_destroy(GV_SSOManager *mgr) {
     jwks_keys_free(mgr->jwks, mgr->jwks_count);
 #endif
     pthread_mutex_destroy(&mgr->mutex);
+    sso_config_free_strings(&mgr->config);
     gv_free(mgr);
 }
 
@@ -260,10 +311,25 @@ int sso_discover(GV_SSOManager *mgr) {
 
 int sso_get_auth_url(const GV_SSOManager *mgr, const char *state,
                          char *url, size_t url_size) {
+    return sso_get_auth_url_nonce(mgr, state, NULL, url, url_size);
+}
+
+int sso_get_auth_url_nonce(const GV_SSOManager *mgr, const char *state,
+                           const char *nonce, char *url, size_t url_size) {
     if (!mgr || !state || !url || url_size == 0) return -1;
     if (mgr->config.provider != GV_SSO_OIDC) return -1;
 
-    /* Cast away const to lock; logical state is not modified */
+    char enc_client_id[MAX_URL_LEN];
+    char enc_redirect_uri[MAX_URL_LEN];
+    char enc_state[MAX_URL_LEN];
+    char enc_nonce[MAX_URL_LEN];
+    if (url_encode(mgr->config.client_id, enc_client_id, sizeof(enc_client_id)) != 0 ||
+        url_encode(mgr->config.redirect_uri, enc_redirect_uri, sizeof(enc_redirect_uri)) != 0 ||
+        url_encode(state, enc_state, sizeof(enc_state)) != 0 ||
+        url_encode(nonce, enc_nonce, sizeof(enc_nonce)) != 0) {
+        return -1;
+    }
+
     GV_SSOManager *m = (GV_SSOManager *)mgr;
 
     pthread_mutex_lock(&m->mutex);
@@ -275,11 +341,10 @@ int sso_get_auth_url(const GV_SSOManager *mgr, const char *state,
 
     int written = snprintf(url, url_size,
         "%s?client_id=%s&redirect_uri=%s"
-        "&response_type=code&scope=openid+profile+email+groups&state=%s",
-        m->endpoints.authorization_endpoint,
-        mgr->config.client_id ? mgr->config.client_id : "",
-        mgr->config.redirect_uri ? mgr->config.redirect_uri : "",
-        state);
+        "&response_type=code&scope=openid+profile+email+groups&state=%s%s%s",
+        m->endpoints.authorization_endpoint, enc_client_id, enc_redirect_uri,
+        enc_state, (nonce && nonce[0]) ? "&nonce=" : "",
+        (nonce && nonce[0]) ? enc_nonce : "");
 
     pthread_mutex_unlock(&m->mutex);
 
@@ -289,6 +354,11 @@ int sso_get_auth_url(const GV_SSOManager *mgr, const char *state,
 }
 
 GV_SSOToken *sso_exchange_code(GV_SSOManager *mgr, const char *auth_code) {
+    return sso_exchange_code_nonce(mgr, auth_code, NULL);
+}
+
+GV_SSOToken *sso_exchange_code_nonce(GV_SSOManager *mgr, const char *auth_code,
+                                     const char *expected_nonce) {
     if (!mgr || !auth_code) return NULL;
     if (mgr->config.provider != GV_SSO_OIDC) return NULL;
 
@@ -366,8 +436,7 @@ GV_SSOToken *sso_exchange_code(GV_SSOManager *mgr, const char *auth_code) {
         return NULL;
     }
 
-    /* Decode and validate the JWT (also enforces exp/nbf). */
-    GV_SSOToken *token = decode_jwt_claims(id_token);
+    GV_SSOToken *token = decode_jwt_claims(id_token, &mgr->config, expected_nonce);
     if (!token) return NULL;
 
     /* Populate admin flag based on configured admin groups */
@@ -377,6 +446,11 @@ GV_SSOToken *sso_exchange_code(GV_SSOManager *mgr, const char *auth_code) {
 }
 
 GV_SSOToken *sso_validate_token(GV_SSOManager *mgr, const char *token_string) {
+    return sso_validate_token_nonce(mgr, token_string, NULL);
+}
+
+GV_SSOToken *sso_validate_token_nonce(GV_SSOManager *mgr, const char *token_string,
+                                      const char *expected_nonce) {
     if (!mgr || !token_string) return NULL;
 
     GV_SSOToken *token = NULL;
@@ -393,8 +467,7 @@ GV_SSOToken *sso_validate_token(GV_SSOManager *mgr, const char *token_string) {
             return NULL;  /* signature / algorithm verification failed */
         }
 
-        /* Signature verified; decode_jwt_claims also enforces exp/nbf. */
-        token = decode_jwt_claims(token_string);
+        token = decode_jwt_claims(token_string, &mgr->config, expected_nonce);
         if (!token) return NULL;
     } else if (mgr->config.provider == GV_SSO_SAML) {
         /* SAML assertion path (validates signature policy + time window). */
@@ -481,7 +554,7 @@ GV_SSOToken *sso_refresh_token(GV_SSOManager *mgr, const char *refresh_token) {
         return NULL;
     }
 
-    GV_SSOToken *token = decode_jwt_claims(id_token);
+    GV_SSOToken *token = decode_jwt_claims(id_token, &mgr->config, NULL);
     if (!token) return NULL;
 
     populate_admin_flag(token, mgr->config.admin_groups);
@@ -1042,11 +1115,68 @@ static int verify_jwt_signature(const GV_SSOManager *mgr, const char *jwt) {
     return -1;
 }
 
+/** @brief Compare two issuer URLs, ignoring one trailing '/' on either side. */
+static int issuer_equal(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la > 0 && a[la - 1] == '/') la--;
+    if (lb > 0 && b[lb - 1] == '/') lb--;
+    return la == lb && memcmp(a, b, la) == 0;
+}
+
+/** @brief Return 1 when the "aud" claim (string or array) contains @p client_id. */
+static int jwt_aud_contains(const char *payload_json, const char *client_id) {
+    char buf[512];
+    if (gv_json_extract_string(payload_json, "aud", buf, sizeof(buf)) == 0) {
+        return strcmp(buf, client_id) == 0;
+    }
+    char **arr = NULL;
+    size_t n = 0;
+    if (json_extract_string_array(payload_json, "aud", &arr, &n) != 0) return 0;
+    int found = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (arr[i] && strcmp(arr[i], client_id) == 0) found = 1;
+        gv_free(arr[i]);
+    }
+    gv_free(arr);
+    return found;
+}
+
+/** @brief Check iss, aud, azp and nonce of a decoded OIDC payload; 0 when all match. */
+static int jwt_check_binding(const char *payload_json, const GV_SSOConfig *config,
+                             const char *expected_nonce) {
+    if (!config || !config->issuer_url || !config->issuer_url[0] ||
+        !config->client_id || !config->client_id[0]) {
+        return -1;
+    }
+    char buf[1024];
+    if (gv_json_extract_string(payload_json, "iss", buf, sizeof(buf)) != 0 ||
+        !issuer_equal(buf, config->issuer_url)) {
+        return -1;
+    }
+    if (!jwt_aud_contains(payload_json, config->client_id)) return -1;
+    if (strstr(payload_json, "\"azp\"")) {
+        if (gv_json_extract_string(payload_json, "azp", buf, sizeof(buf)) != 0 ||
+            strcmp(buf, config->client_id) != 0) {
+            return -1;
+        }
+    }
+    if (expected_nonce) {
+        if (gv_json_extract_string(payload_json, "nonce", buf, sizeof(buf)) != 0) return -1;
+        size_t ln = strlen(buf);
+        if (ln != strlen(expected_nonce) ||
+            crypto_constant_time_compare((const unsigned char *)buf,
+                                         (const unsigned char *)expected_nonce, ln) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /**
- * Decode a JWT and extract claims into a GV_SSOToken.
- * Verifies HS256 signature when a secret is available, and checks expiry.
+ * @brief Decode a signature-verified JWT into a token, enforcing exp/nbf, iss, aud and nonce.
  */
-static GV_SSOToken *decode_jwt_claims(const char *jwt) {
+static GV_SSOToken *decode_jwt_claims(const char *jwt, const GV_SSOConfig *config,
+                                      const char *expected_nonce) {
     if (!jwt) return NULL;
 
     /* A JWT has three dot-separated segments: header.payload.signature */
@@ -1073,6 +1203,8 @@ static GV_SSOToken *decode_jwt_claims(const char *jwt) {
     decoded[decoded_len] = '\0';
 
     const char *payload_json = (const char *)decoded;
+
+    if (jwt_check_binding(payload_json, config, expected_nonce) != 0) return NULL;
 
     /* Extract standard claims */
     GV_SSOToken *token = alloc_token();
@@ -1268,7 +1400,6 @@ static int xml_extract_attribute_value(const char *xml, const char *attr_name,
  */
 
 #ifdef GV_HAVE_OPENSSL
-
 /*
  * Decode standard (non-URL-safe) base64 into `out`.  SAML SignatureValue,
  * DigestValue and X509Certificate use standard base64 with '+' and '/', often
@@ -1295,6 +1426,8 @@ static int saml_b64_decode(const char *in, size_t in_len,
     gv_free(tmp);
     return rc;
 }
+
+#endif
 
 /*
  * Locate an element by (namespace-agnostic) local name.  `local` is e.g.
@@ -1326,6 +1459,8 @@ static const char *saml_find_open_tag(const char *from, const char *local) {
     }
     return NULL;
 }
+
+#ifdef GV_HAVE_OPENSSL
 
 /*
  * Given a pointer to an element open tag ('<...Name...>'), return the byte
@@ -1465,28 +1600,66 @@ static int saml_embedded_cert_ok(const char *sig_block, const char *sig_end,
     return match;
 }
 
+/**
+ * @brief Find the unique element whose ID, AssertionID or ResponseID attribute equals @p id.
+ *
+ * Returns the element's '<', or NULL when the value is absent, appears more than
+ * once anywhere in the document, or is carried by any other attribute name.
+ */
+static const char *saml_find_id_element(const char *xml, const char *id) {
+    size_t idl = strlen(id);
+    const char *hit = NULL;
+    for (const char *p = xml; (p = strstr(p, id)) != NULL; p++) {
+        if (p == xml) continue;
+        char q = p[-1];
+        if ((q != '"' && q != '\'') || p[idl] != q) continue;
+        if (hit) return NULL;
+        hit = p;
+    }
+    if (!hit) return NULL;
+    const char *eq = hit - 1;
+    while (eq > xml && (eq[-1] == ' ' || eq[-1] == '\t' || eq[-1] == '\r' || eq[-1] == '\n')) eq--;
+    if (eq <= xml || eq[-1] != '=') return NULL;
+    const char *ne = eq - 1;
+    while (ne > xml && (ne[-1] == ' ' || ne[-1] == '\t' || ne[-1] == '\r' || ne[-1] == '\n')) ne--;
+    const char *ns = ne;
+    while (ns > xml && (isalnum((unsigned char)ns[-1]) || ns[-1] == '_' || ns[-1] == '-' ||
+                        ns[-1] == '.' || ns[-1] == ':')) ns--;
+    size_t nl = (size_t)(ne - ns);
+    if (!((nl == 2 && memcmp(ns, "ID", 2) == 0) ||
+          (nl == 11 && memcmp(ns, "AssertionID", 11) == 0) ||
+          (nl == 10 && memcmp(ns, "ResponseID", 10) == 0))) {
+        return NULL;
+    }
+    const char *lt = ns;
+    while (lt > xml && *lt != '<' && *lt != '>') lt--;
+    if (*lt != '<') return NULL;
+    return lt;
+}
+
 /*
  * Core XML-DSig verification over the decoded assertion XML.
  *
  * Returns 1 iff the signature AND the reference digest both validate against
- * the configured trusted key.  Returns 0 on any failure (default deny).
+ * the configured trusted key, and fills @p ext with the signed element (an
+ * Assertion or the Response enclosing it) and the Signature extents.  Returns 0
+ * on any failure (default deny), including a document with more than one
+ * Signature or a Reference whose ID is not carried by exactly one element.
  *
  * `xml`      : NUL-terminated decoded SAML XML.
  * `xml_len`  : length of xml.
  * `trusted`  : config->saml_idp_cert_pem (already checked non-empty).
  */
 static int saml_verify_xmldsig(const char *xml, size_t xml_len,
-                               const char *trusted) {
-    if (!xml || !trusted || !trusted[0]) return 0;
+                               const char *trusted, SamlSignedExtent *ext) {
+    if (!xml || !trusted || !trusted[0] || !ext) return 0;
 
-    /* 1. Locate the <ds:Signature> element and its extent. */
+    /* 1. Locate the single <ds:Signature> element and its extent. */
     const char *sig_open = saml_find_open_tag(xml, "Signature");
     if (!sig_open) return 0;
+    if (saml_find_open_tag(sig_open + 1, "Signature")) return 0;
     const char *sig_end = NULL;
     if (saml_element_extent(sig_open, "Signature", &sig_end) != 0) return 0;
-    /* Reject if a second Signature exists at the same level we might confuse
-     * (defense against wrapping): we only ever verify the first, and bind it
-     * to its Reference URI below, but flag obvious duplication. */
 
     /* 2. Anti-bypass: embedded cert (if any) must equal the pinned cert. */
     if (saml_embedded_cert_ok(sig_open, sig_end, trusted) != 0) return 0;
@@ -1575,36 +1748,16 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
     }
 
     /*
-     * 9. Locate the referenced (signed) element.  It is the element whose
-     * ID/AssertionID/ResponseID attribute equals ref_id.  When ref_id is empty
-     * (URI=""), the whole document is the reference (rare for SAML; we take the
-     * root element).  We prefer the <Assertion>/<Response> element.
+     * 9. The signed element is the unique Assertion or Response carrying
+     * ID/AssertionID/ResponseID == ref_id.  URI="" (whole document) is refused.
      */
     const char *signed_elem = NULL;
     const char *signed_local = NULL;
     char lname[64];
-    if (ref_id[0]) {
-        /* Find an attribute value == ref_id: search for =\"<id>\" or =\'<id>\'. */
-        char pat1[300], pat2[300];
-        snprintf(pat1, sizeof(pat1), "\"%s\"", ref_id);
-        snprintf(pat2, sizeof(pat2), "'%s'", ref_id);
-        const char *hit = strstr(xml, pat1);
-        if (!hit) hit = strstr(xml, pat2);
-        if (!hit) return 0;
-        /* Walk back to the enclosing '<' to find that element's open tag. */
-        const char *lt = hit;
-        while (lt > xml && *lt != '<') lt--;
-        if (*lt != '<') return 0;
-        signed_elem = lt;
-    } else {
-        /* URI="" -> whole-document; use the first element that is Response or
-         * Assertion. */
-        signed_elem = saml_find_open_tag(xml, "Response");
-        if (!signed_elem) signed_elem = saml_find_open_tag(xml, "Assertion");
-        if (!signed_elem) return 0;
-    }
+    if (!ref_id[0]) return 0;
+    signed_elem = saml_find_id_element(xml, ref_id);
+    if (!signed_elem) return 0;
 
-    /* Determine the local name of the signed element for extent matching. */
     {
         const char *q = signed_elem + 1;
         const char *colon = NULL;
@@ -1622,6 +1775,8 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
         lname[nl] = '\0';
         signed_local = lname;
     }
+    if (strcmp(signed_local, "Assertion") != 0 && strcmp(signed_local, "Response") != 0)
+        return 0;
 
     const char *signed_end = NULL;
     if (saml_element_extent(signed_elem, signed_local, &signed_end) != 0)
@@ -1688,8 +1843,12 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
     }
     EVP_PKEY_free(pkey);
 
-    /* Only success when BOTH the digest and the signature validated. */
-    return sig_ok ? 1 : 0;
+    if (!sig_ok) return 0;
+    ext->signed_start = signed_elem;
+    ext->signed_end = signed_end;
+    ext->sig_start = sig_open;
+    ext->sig_end = sig_end;
+    return 1;
 }
 
 #endif /* GV_HAVE_OPENSSL */
@@ -1758,37 +1917,78 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
      * escape hatch (GV_SAML_ALLOW_UNSIGNED, default UNDEFINED / OFF) exists for
      * isolated development only and must be explicitly compiled in.
      */
+    if (strlen(xml) != decoded_len || strstr(xml, "<!DOCTYPE") || strstr(xml, "<!ENTITY")) {
+        gv_free(decoded);
+        return NULL;
+    }
+
+    const char *as_open = saml_find_open_tag(xml, "Assertion");
+    if (!as_open || saml_find_open_tag(as_open + 1, "Assertion")) {
+        gv_free(decoded);
+        return NULL;
+    }
+    const char *as_end = NULL;
+    {
+        const char *as_gt = strchr(as_open, '>');
+        const char *e = as_gt ? as_gt + 1 : NULL;
+        while (e) {
+            const char *c = strstr(e, "Assertion>");
+            if (!c) { e = NULL; break; }
+            const char *q = c - 1;
+            if (*q == ':') {
+                q--;
+                while (q > as_open && (isalnum((unsigned char)*q) || *q == '_' ||
+                                       *q == '-' || *q == '.')) q--;
+            }
+            if (q > as_open && q[0] == '/' && q[-1] == '<') {
+                as_end = c + strlen("Assertion>");
+                break;
+            }
+            e = c + 1;
+        }
+        if (!as_end) {
+            gv_free(decoded);
+            return NULL;
+        }
+    }
+
     {
         int verified = 0;
 
 #ifdef GV_HAVE_OPENSSL
         if (config && config->saml_idp_cert_pem &&
             config->saml_idp_cert_pem[0]) {
+            SamlSignedExtent ext;
+            memset(&ext, 0, sizeof(ext));
             verified = saml_verify_xmldsig(xml, decoded_len,
-                                           config->saml_idp_cert_pem);
+                                           config->saml_idp_cert_pem, &ext);
+            /* The one Assertion must lie inside the signed element and must not
+             * sit inside the Signature subtree, which the enveloped digest excludes. */
+            int in_sig = as_open >= ext.sig_start && as_end <= ext.sig_end;
+            if (verified &&
+                !(as_open >= ext.signed_start && as_end <= ext.signed_end && !in_sig)) {
+                verified = 0;
+            }
         }
-        /* else: no trust anchor -> cannot verify -> verified stays 0 (deny). */
 #else
-        /*
-         * No OpenSSL in this build: XML-DSig verification is impossible, so we
-         * fail closed exactly like RS256/GCM do without OpenSSL.
-         */
         (void)config;
 #endif
 
 #ifdef GV_SAML_ALLOW_UNSIGNED
-        /*
-         * INSECURE development escape hatch (OFF by default; NEVER define in
-         * production).  Accepts unsigned/unverified assertions, defeating all
-         * of the above.  Present only so local dev without an IdP cert can run.
-         */
         verified = 1;
 #endif
 
         if (!verified) {
             gv_free(decoded);
-            return NULL;  /* fail closed: unverified assertion rejected */
+            return NULL;
         }
+    }
+
+    {
+        size_t alen = (size_t)(as_end - as_open);
+        memmove(decoded, as_open, alen);
+        decoded[alen] = '\0';
+        decoded_len = alen;
     }
 
     GV_SSOToken *token = alloc_token();

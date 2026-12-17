@@ -120,6 +120,29 @@ static int test_trace_to_json(void) {
     return 0;
 }
 
+static int test_trace_zero_duration_child_closes(void) {
+    GV_QueryTrace *trace = trace_begin();
+    ASSERT(trace != NULL, "trace creation");
+
+    trace_span_start(trace, "parent");
+    trace_span_start(trace, "child");
+    trace_span_end(trace);
+    ASSERT(trace->spans[1].open == 0, "child span is closed");
+    ASSERT(trace->spans[0].open == 1, "parent stays open after the child ends");
+
+    trace->spans[1].duration_us = 0;
+    trace_span_end(trace);
+    ASSERT(trace->spans[0].open == 0, "second end closes the parent, not the zero-duration child");
+    trace_span_end(trace);
+    ASSERT(trace->spans[1].duration_us == 0, "ending with no open span changes nothing");
+
+    trace_span_add(trace, "added", 0);
+    ASSERT(trace->spans[2].open == 0, "added spans are closed");
+
+    trace_destroy(trace);
+    return 0;
+}
+
 static int test_trace_get_time_us(void) {
     uint64_t t1 = trace_get_time_us();
     uint64_t t2 = trace_get_time_us();
@@ -140,6 +163,7 @@ int main(void) {
         {"Testing trace end...", test_trace_end},
         {"Testing trace to JSON...", test_trace_to_json},
         {"Testing trace get time...", test_trace_get_time_us},
+        {"Testing zero-duration child closes...", test_trace_zero_duration_child_closes},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

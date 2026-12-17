@@ -7,6 +7,7 @@
 #include "core/memory.h"
 #include "storage/database.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +75,9 @@ struct GV_Namespace {
     _Atomic uint64_t last_modified;
     char *filepath;
     pthread_mutex_t mutex;
+    GV_NamespaceManager *mgr;
+    _Atomic size_t refcount;
+    _Atomic int deleted;
 };
 
 /**
@@ -109,18 +113,19 @@ GV_NamespaceManager *namespace_manager_create(const char *base_path) {
     return mgr;
 }
 
+/** @brief Close the database and free the struct; leaves files on disk. */
+static void namespace_free(GV_Namespace *ns) {
+    pthread_mutex_destroy(&ns->mutex);
+    if (ns->db) db_close(ns->db);
+    gv_free(ns->filepath);
+    gv_free(ns);
+}
+
 void namespace_manager_destroy(GV_NamespaceManager *mgr) {
     if (!mgr) return;
 
     for (size_t i = 0; i < mgr->namespace_count; i++) {
-        if (mgr->namespaces[i]) {
-            pthread_mutex_destroy(&mgr->namespaces[i]->mutex);
-            if (mgr->namespaces[i]->db) {
-                db_close(mgr->namespaces[i]->db);
-            }
-            gv_free(mgr->namespaces[i]->filepath);
-            gv_free(mgr->namespaces[i]);
-        }
+        if (mgr->namespaces[i]) namespace_free(mgr->namespaces[i]);
     }
 
     pthread_rwlock_destroy(&mgr->rwlock);
@@ -128,13 +133,29 @@ void namespace_manager_destroy(GV_NamespaceManager *mgr) {
     gv_free(mgr);
 }
 
-static GV_Namespace *find_namespace(GV_NamespaceManager *mgr, const char *name) {
+/** @brief Find a namespace by name; deleted ones are only returned when @p include_deleted is set. */
+static GV_Namespace *find_namespace_any(GV_NamespaceManager *mgr, const char *name, int include_deleted) {
     for (size_t i = 0; i < mgr->namespace_count; i++) {
-        if (mgr->namespaces[i] && strcmp(mgr->namespaces[i]->name, name) == 0) {
-            return mgr->namespaces[i];
-        }
+        GV_Namespace *ns = mgr->namespaces[i];
+        if (ns && (include_deleted || !ns->deleted) && strcmp(ns->name, name) == 0) return ns;
     }
     return NULL;
+}
+
+/** @brief Find a live (not deleted) namespace by name. */
+static GV_Namespace *find_namespace(GV_NamespaceManager *mgr, const char *name) {
+    return find_namespace_any(mgr, name, 0);
+}
+
+/** @brief 1 if @p name is 1..63 chars of [A-Za-z0-9_-], else 0. */
+static int namespace_name_valid(const char *name) {
+    size_t n = 0;
+    for (const char *c = name; *c; c++, n++) {
+        int ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+                 (*c >= '0' && *c <= '9') || *c == '_' || *c == '-';
+        if (!ok || n + 1 >= MAX_NAMESPACE_NAME) return 0;
+    }
+    return n > 0;
 }
 
 static char *build_filepath(const char *base_path, const char *name) {
@@ -146,27 +167,24 @@ static char *build_filepath(const char *base_path, const char *name) {
     return path;
 }
 
-static GV_IndexType ns_index_to_db_index(GV_NSIndexType ns_type) {
-    switch (ns_type) {
-        case GV_NS_INDEX_KDTREE: return GV_INDEX_TYPE_KDTREE;
-        case GV_NS_INDEX_HNSW:   return GV_INDEX_TYPE_HNSW;
-        case GV_NS_INDEX_IVFPQ:  return GV_INDEX_TYPE_IVFPQ;
-        case GV_NS_INDEX_SPARSE: return GV_INDEX_TYPE_SPARSE;
-        default:                 return GV_INDEX_TYPE_HNSW;
-    }
-}
+_Static_assert((int)GV_NS_INDEX_KDTREE == (int)GV_INDEX_TYPE_KDTREE &&
+               (int)GV_NS_INDEX_HNSW == (int)GV_INDEX_TYPE_HNSW &&
+               (int)GV_NS_INDEX_IVFPQ == (int)GV_INDEX_TYPE_IVFPQ &&
+               (int)GV_NS_INDEX_SPARSE == (int)GV_INDEX_TYPE_SPARSE &&
+               (int)GV_NS_INDEX_FLAT == (int)GV_INDEX_TYPE_FLAT &&
+               (int)GV_NS_INDEX_IVFFLAT == (int)GV_INDEX_TYPE_IVFFLAT &&
+               (int)GV_NS_INDEX_PQ == (int)GV_INDEX_TYPE_PQ &&
+               (int)GV_NS_INDEX_LSH == (int)GV_INDEX_TYPE_LSH &&
+               (int)GV_NS_INDEX_IVFSQ8 == (int)GV_INDEX_TYPE_IVFSQ8 &&
+               (int)GV_NS_INDEX_IVFTURBOQUANT == (int)GV_INDEX_TYPE_IVFTURBOQUANT &&
+               (int)GV_NS_INDEX_DISKANN == (int)GV_INDEX_TYPE_DISKANN &&
+               (int)GV_NS_INDEX_IVFDISK == (int)GV_INDEX_TYPE_IVFDISK &&
+               (int)GV_NS_INDEX_RABITQ == (int)GV_INDEX_TYPE_RABITQ,
+               "GV_NSIndexType must mirror GV_IndexType");
 
-/* Convert database index type to namespace index type.
- * Reserved for future use when reading existing database configurations. */
-static GV_NSIndexType db_index_to_ns_index(GV_IndexType db_type) __attribute__((unused));
-static GV_NSIndexType db_index_to_ns_index(GV_IndexType db_type) {
-    switch (db_type) {
-        case GV_INDEX_TYPE_KDTREE: return GV_NS_INDEX_KDTREE;
-        case GV_INDEX_TYPE_HNSW:   return GV_NS_INDEX_HNSW;
-        case GV_INDEX_TYPE_IVFPQ:  return GV_NS_INDEX_IVFPQ;
-        case GV_INDEX_TYPE_SPARSE: return GV_NS_INDEX_SPARSE;
-        default:                   return GV_NS_INDEX_HNSW;
-    }
+/** @brief 1 if @p t names one of the GV_IndexType values, else 0. */
+static int ns_index_type_valid(int t) {
+    return t >= (int)GV_INDEX_TYPE_KDTREE && t <= (int)GV_INDEX_TYPE_RABITQ;
 }
 
 /**
@@ -199,22 +217,32 @@ static int write_manifest(const char *db_filepath, size_t dimension,
     char *manifest_path = build_manifest_path(db_filepath);
     if (!manifest_path) return -1;
 
-    FILE *fp = fopen(manifest_path, "w");
-    if (!fp) {
-        gv_free(manifest_path);
-        return -1;
-    }
-
-    fprintf(fp, "{\n");
-    fprintf(fp, "  \"dimension\": %zu,\n", dimension);
-    fprintf(fp, "  \"index_type\": %d,\n", (int)index_type);
-    fprintf(fp, "  \"max_vectors\": %zu,\n", max_vectors);
-    fprintf(fp, "  \"max_memory_bytes\": %zu\n", max_memory_bytes);
-    fprintf(fp, "}\n");
-
-    fclose(fp);
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, manifest_path);
     gv_free(manifest_path);
-    return 0;
+    if (!fp) return -1;
+
+    int ok = fprintf(fp, "{\n  \"dimension\": %zu,\n  \"index_type\": %d,\n"
+                         "  \"max_vectors\": %zu,\n  \"max_memory_bytes\": %zu\n}\n",
+                     dimension, (int)index_type, max_vectors, max_memory_bytes) > 0;
+    return gv_atomic_commit(&af, ok);
+}
+
+/** @brief Remove the database, WAL, lock and manifest files of a namespace. */
+static void remove_namespace_files(const char *db_filepath) {
+    if (!db_filepath) return;
+    static const char *const suffixes[] = {"", ".wal", ".lock"};
+    char path[4096];
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        if (snprintf(path, sizeof(path), "%s%s", db_filepath, suffixes[i]) < (int)sizeof(path)) {
+            remove(path);
+        }
+    }
+    char *manifest_path = build_manifest_path(db_filepath);
+    if (manifest_path) {
+        remove(manifest_path);
+        gv_free(manifest_path);
+    }
 }
 
 /**
@@ -275,7 +303,14 @@ static int read_manifest(const char *db_filepath, size_t *dimension,
     }
     if ((p = strstr(content, "\"index_type\"")) != NULL) {
         p = strchr(p, ':');
-        if (p) *index_type = (GV_NSIndexType)(int)strtol(p + 1, NULL, 10);
+        if (p) {
+            int t = (int)strtol(p + 1, NULL, 10);
+            if (!ns_index_type_valid(t)) {
+                gv_free(content);
+                return -1;
+            }
+            *index_type = (GV_NSIndexType)t;
+        }
     }
     if ((p = strstr(content, "\"max_vectors\"")) != NULL) {
         p = strchr(p, ':');
@@ -295,25 +330,23 @@ GV_Namespace *namespace_create(GV_NamespaceManager *mgr, const GV_NamespaceConfi
         return NULL;
     }
 
-    if (strlen(config->name) >= MAX_NAMESPACE_NAME) {
+    if (!namespace_name_valid(config->name) || !ns_index_type_valid((int)config->index_type)) {
         return NULL;
     }
 
     pthread_rwlock_wrlock(&mgr->rwlock);
 
-    /* Check if namespace already exists */
-    if (find_namespace(mgr, config->name)) {
+    /* A deleted namespace still referenced keeps its files until the last release. */
+    if (find_namespace_any(mgr, config->name, 1)) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return NULL;
     }
 
-    /* Check max namespaces */
     if (mgr->namespace_count >= MAX_NAMESPACES) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return NULL;
     }
 
-    /* Create namespace */
     GV_Namespace *ns = gv_calloc(1, sizeof(GV_Namespace));
     if (!ns) {
         pthread_rwlock_unlock(&mgr->rwlock);
@@ -324,6 +357,8 @@ GV_Namespace *namespace_create(GV_NamespaceManager *mgr, const GV_NamespaceConfi
     ns->max_vectors = config->max_vectors;
     ns->max_memory_bytes = config->max_memory_bytes;
     ns->created_at = (uint64_t)time(NULL);
+    ns->mgr = mgr;
+    atomic_init(&ns->refcount, 1);
     atomic_init(&ns->last_modified, ns->created_at);
 
     if (pthread_mutex_init(&ns->mutex, NULL) != 0) {
@@ -332,25 +367,27 @@ GV_Namespace *namespace_create(GV_NamespaceManager *mgr, const GV_NamespaceConfi
         return NULL;
     }
 
-    /* Build filepath */
     ns->filepath = build_filepath(mgr->base_path, config->name);
-
-    /* Create underlying database */
-    GV_IndexType index_type = ns_index_to_db_index(config->index_type);
-    ns->db = db_open(ns->filepath, config->dimension, index_type);
-    if (!ns->db) {
-        pthread_mutex_destroy(&ns->mutex);
-        gv_free(ns->filepath);
-        gv_free(ns);
+    if (mgr->base_path && !ns->filepath) {
+        namespace_free(ns);
         pthread_rwlock_unlock(&mgr->rwlock);
         return NULL;
     }
 
-    /* Write manifest file for persistence */
-    write_manifest(ns->filepath, config->dimension, config->index_type,
-                   config->max_vectors, config->max_memory_bytes);
+    ns->db = db_open(ns->filepath, config->dimension, (GV_IndexType)config->index_type);
+    if (!ns->db) {
+        namespace_free(ns);
+        pthread_rwlock_unlock(&mgr->rwlock);
+        return NULL;
+    }
 
-    /* Add to manager */
+    if (ns->filepath && write_manifest(ns->filepath, config->dimension, config->index_type,
+                                       config->max_vectors, config->max_memory_bytes) != 0) {
+        namespace_free(ns);
+        pthread_rwlock_unlock(&mgr->rwlock);
+        return NULL;
+    }
+
     mgr->namespaces[mgr->namespace_count++] = ns;
 
     pthread_rwlock_unlock(&mgr->rwlock);
@@ -367,52 +404,56 @@ GV_Namespace *namespace_get(GV_NamespaceManager *mgr, const char *name) {
     return ns;
 }
 
+GV_Namespace *namespace_acquire(GV_NamespaceManager *mgr, const char *name) {
+    if (!mgr || !name) return NULL;
+
+    pthread_rwlock_rdlock(&mgr->rwlock);
+    GV_Namespace *ns = find_namespace(mgr, name);
+    if (ns) atomic_fetch_add_explicit(&ns->refcount, 1, memory_order_relaxed);
+    pthread_rwlock_unlock(&mgr->rwlock);
+
+    return ns;
+}
+
+void namespace_release(GV_Namespace *ns) {
+    if (!ns) return;
+    if (atomic_fetch_sub_explicit(&ns->refcount, 1, memory_order_acq_rel) != 1) return;
+
+    /* Last reference of a deleted namespace: close before unlinking, then drop the slot. */
+    GV_NamespaceManager *mgr = ns->mgr;
+    if (ns->db) {
+        db_close(ns->db);
+        ns->db = NULL;
+    }
+    remove_namespace_files(ns->filepath);
+
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    for (size_t i = 0; i < mgr->namespace_count; i++) {
+        if (mgr->namespaces[i] == ns) {
+            memmove(&mgr->namespaces[i], &mgr->namespaces[i + 1],
+                    (mgr->namespace_count - i - 1) * sizeof(mgr->namespaces[0]));
+            mgr->namespaces[--mgr->namespace_count] = NULL;
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&mgr->rwlock);
+
+    namespace_free(ns);
+}
+
 int namespace_delete(GV_NamespaceManager *mgr, const char *name) {
     if (!mgr || !name) return -1;
 
     pthread_rwlock_wrlock(&mgr->rwlock);
-
-    /* Find namespace */
-    size_t index = (size_t)-1;
-    for (size_t i = 0; i < mgr->namespace_count; i++) {
-        if (mgr->namespaces[i] && strcmp(mgr->namespaces[i]->name, name) == 0) {
-            index = i;
-            break;
-        }
-    }
-
-    if (index == (size_t)-1) {
+    GV_Namespace *ns = find_namespace(mgr, name);
+    if (!ns) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return -1;
     }
-
-    GV_Namespace *ns = mgr->namespaces[index];
-
-    /* Remove from array */
-    for (size_t i = index; i < mgr->namespace_count - 1; i++) {
-        mgr->namespaces[i] = mgr->namespaces[i + 1];
-    }
-    mgr->namespaces[--mgr->namespace_count] = NULL;
-
+    ns->deleted = 1;
     pthread_rwlock_unlock(&mgr->rwlock);
 
-    /* Delete file if exists */
-    if (ns->filepath) {
-        remove(ns->filepath);
-        /* Also remove WAL file */
-        char wal_path[512];
-        snprintf(wal_path, sizeof(wal_path), "%s.wal", ns->filepath);
-        remove(wal_path);
-    }
-
-    /* Cleanup */
-    pthread_mutex_destroy(&ns->mutex);
-    if (ns->db) {
-        db_close(ns->db);
-    }
-    gv_free(ns->filepath);
-    gv_free(ns);
-
+    namespace_release(ns);
     return 0;
 }
 
@@ -421,24 +462,39 @@ int namespace_list(GV_NamespaceManager *mgr, char ***names, size_t *count) {
 
     pthread_rwlock_rdlock(&mgr->rwlock);
 
-    *count = mgr->namespace_count;
-    if (*count == 0) {
-        *names = NULL;
+    *count = 0;
+    *names = NULL;
+    if (mgr->namespace_count == 0) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return 0;
     }
 
-    *names = gv_alloc(*count * sizeof(char *));
-    if (!*names) {
+    char **out = gv_alloc(mgr->namespace_count * sizeof(char *));
+    if (!out) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return -1;
     }
 
-    for (size_t i = 0; i < *count; i++) {
-        (*names)[i] = gv_dup_cstr(mgr->namespaces[i]->name);
+    size_t n = 0;
+    for (size_t i = 0; i < mgr->namespace_count; i++) {
+        if (mgr->namespaces[i]->deleted) continue;
+        out[n] = gv_dup_cstr(mgr->namespaces[i]->name);
+        if (!out[n]) {
+            for (size_t j = 0; j < n; j++) gv_free(out[j]);
+            gv_free(out);
+            pthread_rwlock_unlock(&mgr->rwlock);
+            return -1;
+        }
+        n++;
     }
 
     pthread_rwlock_unlock(&mgr->rwlock);
+    if (n == 0) {
+        gv_free(out);
+        return 0;
+    }
+    *names = out;
+    *count = n;
     return 0;
 }
 
@@ -451,23 +507,14 @@ int namespace_get_info(const GV_Namespace *ns, GV_NamespaceInfo *info) {
 
     info->name = gv_dup_cstr(ns->name);
     info->dimension = ns->db ? ns->db->dimension : 0;
-    info->vector_count = ns->db ? ns->db->count : 0;
+    info->vector_count = ns->db ? database_live_count(ns->db) : 0;
     info->memory_bytes = ns->db ? db_get_memory_usage(ns->db) : 0;
     info->created_at = ns->created_at;
     info->last_modified = atomic_load_explicit(&ns->last_modified, memory_order_relaxed);
-
-    /* Determine index type */
-    if (ns->db) {
-        switch (ns->db->index_type) {
-            case GV_INDEX_TYPE_KDTREE: info->index_type = GV_NS_INDEX_KDTREE; break;
-            case GV_INDEX_TYPE_HNSW:   info->index_type = GV_NS_INDEX_HNSW; break;
-            case GV_INDEX_TYPE_IVFPQ:  info->index_type = GV_NS_INDEX_IVFPQ; break;
-            case GV_INDEX_TYPE_SPARSE: info->index_type = GV_NS_INDEX_SPARSE; break;
-            default:                   info->index_type = GV_NS_INDEX_HNSW; break;
-        }
-    }
+    info->index_type = ns->db ? (GV_NSIndexType)ns->db->index_type : GV_NS_INDEX_HNSW;
 
     pthread_mutex_unlock((pthread_mutex_t *)&ns->mutex);
+    if (!info->name) return -1;
     return 0;
 }
 
@@ -487,18 +534,19 @@ int namespace_exists(GV_NamespaceManager *mgr, const char *name) {
     return exists;
 }
 
+/** @brief 1 if one more vector fits within the namespace limits; caller holds ns->mutex. */
+static int namespace_has_room(const GV_Namespace *ns) {
+    if (ns->max_vectors > 0 && database_live_count(ns->db) >= ns->max_vectors) return 0;
+    if (ns->max_memory_bytes > 0 && db_get_memory_usage(ns->db) >= ns->max_memory_bytes) return 0;
+    return 1;
+}
+
 int namespace_add_vector(GV_Namespace *ns, const float *data, size_t dimension) {
     if (!ns || !ns->db || !data) return -1;
 
     pthread_mutex_lock(&ns->mutex);
 
-    /* Check limits */
-    if (ns->max_vectors > 0 && ns->db->count >= ns->max_vectors) {
-        pthread_mutex_unlock(&ns->mutex);
-        return -1;
-    }
-
-    if (ns->max_memory_bytes > 0 && db_get_memory_usage(ns->db) >= ns->max_memory_bytes) {
+    if (!namespace_has_room(ns)) {
         pthread_mutex_unlock(&ns->mutex);
         return -1;
     }
@@ -519,8 +567,7 @@ int namespace_add_vector_with_metadata(GV_Namespace *ns, const float *data, size
 
     pthread_mutex_lock(&ns->mutex);
 
-    /* Check limits */
-    if (ns->max_vectors > 0 && ns->db->count >= ns->max_vectors) {
+    if (!namespace_has_room(ns)) {
         pthread_mutex_unlock(&ns->mutex);
         return -1;
     }
@@ -565,11 +612,11 @@ int namespace_delete_vector(GV_Namespace *ns, size_t vector_index) {
 size_t namespace_count(const GV_Namespace *ns) {
     if (!ns || !ns->db) return 0;
 
-    return __atomic_load_n(&ns->db->count, __ATOMIC_RELAXED);
+    return database_live_count(ns->db);
 }
 
 int namespace_save(GV_Namespace *ns) {
-    if (!ns || !ns->db) return -1;
+    if (!ns || !ns->db || atomic_load(&ns->deleted)) return -1;
 
     pthread_mutex_lock(&ns->mutex);
     int result = db_save(ns->db, ns->filepath);
@@ -585,6 +632,7 @@ int namespace_manager_save_all(GV_NamespaceManager *mgr) {
 
     int errors = 0;
     for (size_t i = 0; i < mgr->namespace_count; i++) {
+        if (mgr->namespaces[i]->deleted) continue;
         if (namespace_save(mgr->namespaces[i]) != 0) {
             errors++;
         }
@@ -619,8 +667,10 @@ int namespace_manager_load_all(GV_NamespaceManager *mgr) {
         name[name_len] = '\0';
 
         /* Build full path */
-        char filepath[512];
-        snprintf(filepath, sizeof(filepath), "%s/%s", mgr->base_path, entry->d_name);
+        char filepath[4096];
+        if (snprintf(filepath, sizeof(filepath), "%s/%s", mgr->base_path, entry->d_name) >= (int)sizeof(filepath)) {
+            continue;
+        }
 
         /* Read namespace config from manifest file */
         GV_NamespaceConfig config;

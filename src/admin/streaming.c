@@ -2,10 +2,9 @@
  * @file streaming.c
  * @brief Streaming ingestion implementation.
  *
- * When built with HAVE_RDKAFKA, GV_STREAM_KAFKA sources use the real
- * librdkafka consumer (rd_kafka_consumer_poll).  Without it, every source
- * falls back to the embedded synthetic-message path that keeps statistics,
- * callbacks, and the database consistent for tests and single-process use.
+ * GV_STREAM_KAFKA uses librdkafka and exists only in builds with HAVE_RDKAFKA.
+ * GV_STREAM_TEST_SYNTHETIC generates deterministic vectors for tests. Every other
+ * source, or a Kafka source that cannot be configured, is rejected by stream_create.
  */
 
 #include "admin/streaming.h"
@@ -25,8 +24,6 @@
 #ifdef HAVE_RDKAFKA
 #include <librdkafka/rdkafka.h>
 #endif
-
-#define GV_STREAM_STACK_VEC_CAP 4096
 
 struct GV_StreamConsumer {
     GV_StreamConfig config;
@@ -108,53 +105,96 @@ void stream_config_init(GV_StreamConfig *config) {
     *config = DEFAULT_CONFIG;
 }
 
-/**
- * One embedded batch: synthetic messages -> optional handler -> extractor -> db_add_vector.
- * Updates *stats, *current_offset, *committed_offset under caller-held consumer mutex.
- */
-static void stream_process_embedded_batch(GV_StreamConsumer *consumer) {
-    GV_Database *db = consumer->db;
-    if (!db) {
-        consumer->state = GV_STREAM_ERROR;
-        return;
-    }
+/** @brief Callbacks and limits a batch runs with, snapshotted under the consumer mutex. */
+typedef struct {
+    GV_VectorExtractor extract;
+    void *ext_ud;
+    GV_StreamMessageHandler handler;
+    void *hand_ud;
+    size_t batch;
+    int auto_commit;
+    int64_t base_offset;
+} StreamBatchCtx;
 
-    size_t dimension = database_dimension(db);
-    if (dimension == 0) {
-        consumer->state = GV_STREAM_ERROR;
-        return;
-    }
+/** @brief Snapshot callbacks and config for one batch. */
+static void stream_batch_ctx(GV_StreamConsumer *consumer, StreamBatchCtx *ctx) {
+    pthread_mutex_lock(&consumer->mutex);
+    ctx->extract = consumer->extractor ? consumer->extractor : default_extractor;
+    ctx->ext_ud = consumer->extractor_user_data;
+    ctx->handler = consumer->handler;
+    ctx->hand_ud = consumer->handler_user_data;
+    ctx->batch = consumer->config.batch_size ? consumer->config.batch_size : 1;
+    ctx->auto_commit = consumer->config.auto_commit;
+    ctx->base_offset = consumer->stats.current_offset;
+    pthread_mutex_unlock(&consumer->mutex);
+}
 
-    GV_VectorExtractor extract = consumer->extractor ? consumer->extractor : default_extractor;
-    void *ext_ud = consumer->extractor_user_data;
-    GV_StreamMessageHandler handler = consumer->handler;
-    void *hand_ud = consumer->handler_user_data;
+/** @brief Outcome of one message: ingested, rejected (handler/extractor, skipped for good) or insert failed. */
+enum { STREAM_MSG_OK = 0, STREAM_MSG_REJECTED = 1, STREAM_MSG_INSERT_FAILED = 2 };
 
-    size_t batch = consumer->config.batch_size;
-    if (batch == 0) batch = 1;
+/** @brief Run handler, extractor and insert for one message; no consumer lock held. */
+static int stream_ingest_message(GV_Database *db, const StreamBatchCtx *ctx,
+                                 const GV_StreamMessage *msg, float *vec, size_t dimension) {
+    if (ctx->handler && ctx->handler(msg, ctx->hand_ud) != 0) return STREAM_MSG_REJECTED;
 
-    float stack_vec[GV_STREAM_STACK_VEC_CAP];
-    float *heap_vec = NULL;
-    float *vec = stack_vec;
-    if (dimension > GV_STREAM_STACK_VEC_CAP) {
-        heap_vec = (float *)gv_alloc(dimension * sizeof(float));
-        vec = heap_vec;
-        if (!vec) {
-            consumer->state = GV_STREAM_ERROR;
-            return;
+    char **mkeys = NULL, **mvals = NULL;
+    size_t mcount = 0;
+    if (ctx->extract(msg, vec, dimension, &mkeys, &mvals, &mcount, ctx->ext_ud) != 0)
+        return STREAM_MSG_REJECTED;
+
+    int added = (mcount > 0 && mkeys && mvals)
+        ? db_add_vector_with_rich_metadata(db, vec, dimension, (const char **)mkeys,
+                                           (const char **)mvals, mcount)
+        : db_add_vector(db, vec, dimension);
+
+    if (mkeys || mvals) {
+        for (size_t m = 0; m < mcount; m++) {
+            if (mkeys) gv_free(mkeys[m]);
+            if (mvals) gv_free(mvals[m]);
         }
+        gv_free(mkeys);
+        gv_free(mvals);
     }
+    return added == 0 ? STREAM_MSG_OK : STREAM_MSG_INSERT_FAILED;
+}
 
+/** @brief Fold one message outcome into the stats; caller holds the consumer mutex. */
+static void stream_count(GV_StreamConsumer *consumer, size_t bytes, int outcome) {
+    consumer->stats.messages_received++;
+    consumer->stats.bytes_received += bytes;
+    if (outcome == STREAM_MSG_OK) {
+        consumer->stats.messages_processed++;
+        consumer->stats.vectors_ingested++;
+    } else {
+        consumer->stats.messages_failed++;
+    }
+}
+
+/**
+ * @brief One batch of the test-only synthetic source: deterministic vectors -> handler ->
+ * extractor -> db_add_vector. Runs without the consumer mutex except for stats updates.
+ * @return 0 to keep running, -1 on a fatal error.
+ */
+static int stream_process_synthetic_batch(GV_StreamConsumer *consumer) {
+    GV_Database *db = consumer->db;
+    size_t dimension = database_dimension(db);
+    if (dimension == 0) return -1;
+
+    StreamBatchCtx ctx;
+    stream_batch_ctx(consumer, &ctx);
+
+    float *vec = (float *)gv_alloc(dimension * sizeof(float));
     const size_t payload_bytes = dimension * sizeof(float);
     unsigned char *payload = (unsigned char *)gv_alloc(payload_bytes);
-    if (!payload) {
-        gv_free(heap_vec);
-        consumer->state = GV_STREAM_ERROR;
-        return;
+    if (!vec || !payload) {
+        gv_free(vec);
+        gv_free(payload);
+        return -1;
     }
 
-    for (size_t i = 0; i < batch; i++) {
-        int64_t off = consumer->stats.current_offset + (int64_t)i;
+    size_t done = 0;
+    for (; done < ctx.batch && !__atomic_load_n(&consumer->stop_requested, __ATOMIC_SEQ_CST); done++) {
+        int64_t off = ctx.base_offset + (int64_t)done;
         for (size_t j = 0; j < dimension; j++) {
             uint64_t mix = (uint64_t)(off * 1315423911u) ^ (uint64_t)j * 2654435761u;
             float x = (float)(mix % 1000u) * 0.001f - 0.5f;
@@ -169,77 +209,61 @@ static void stream_process_embedded_batch(GV_StreamConsumer *consumer) {
         msg.timestamp = (int64_t)time(NULL);
         msg.partition = 0;
 
-        consumer->stats.messages_received += 1;
-        consumer->stats.bytes_received += payload_bytes;
-
-        if (handler && handler(&msg, hand_ud) != 0) {
-            consumer->stats.messages_failed += 1;
-            continue;
-        }
-
-        if (extract(&msg, vec, dimension, NULL, NULL, NULL, ext_ud) != 0) {
-            consumer->stats.messages_failed += 1;
-            continue;
-        }
-
-        if (db_add_vector(db, vec, dimension) != 0) {
-            consumer->stats.messages_failed += 1;
-            continue;
-        }
-
-        consumer->stats.messages_processed += 1;
-        consumer->stats.vectors_ingested += 1;
+        int outcome = stream_ingest_message(db, &ctx, &msg, vec, dimension);
+        pthread_mutex_lock(&consumer->mutex);
+        stream_count(consumer, payload_bytes, outcome);
+        pthread_mutex_unlock(&consumer->mutex);
     }
 
     gv_free(payload);
-    gv_free(heap_vec);
+    gv_free(vec);
 
-    consumer->stats.current_offset += (int64_t)batch;
-    if (consumer->config.auto_commit) {
-        consumer->committed_offset = consumer->stats.current_offset;
+    pthread_mutex_lock(&consumer->mutex);
+    if (consumer->stats.current_offset == ctx.base_offset) {
+        consumer->stats.current_offset = ctx.base_offset + (int64_t)done;
+        if (ctx.auto_commit) consumer->committed_offset = consumer->stats.current_offset;
     }
+    pthread_mutex_unlock(&consumer->mutex);
+    return 0;
 }
 
 #ifdef HAVE_RDKAFKA
-/* Process one librdkafka poll batch. Caller holds consumer->mutex. */
-static void stream_process_kafka_batch(GV_StreamConsumer *consumer) {
+/**
+ * @brief Poll and ingest one Kafka batch without holding the consumer mutex.
+ *
+ * Offsets are stored only for messages that were ingested or permanently rejected. On an insert
+ * failure the batch stops, nothing at or after that message is stored, and the partition is
+ * rewound to it so it is redelivered on the next batch.
+ * @return 0 to keep running, 1 to back off after an insert failure, -1 on a fatal error.
+ */
+static int stream_process_kafka_batch(GV_StreamConsumer *consumer) {
     GV_Database *db = consumer->db;
-    if (!db || !consumer->rk) {
-        consumer->state = GV_STREAM_ERROR;
-        return;
-    }
-
     size_t dimension = database_dimension(db);
-    if (dimension == 0) {
-        consumer->state = GV_STREAM_ERROR;
-        return;
-    }
+    if (dimension == 0) return -1;
 
-    GV_VectorExtractor extract = consumer->extractor ? consumer->extractor : default_extractor;
-    void *ext_ud = consumer->extractor_user_data;
-    GV_StreamMessageHandler handler = consumer->handler;
-    void *hand_ud = consumer->handler_user_data;
+    StreamBatchCtx ctx;
+    stream_batch_ctx(consumer, &ctx);
 
-    float stack_vec[GV_STREAM_STACK_VEC_CAP];
-    float *heap_vec = NULL;
-    float *vec = stack_vec;
-    if (dimension > GV_STREAM_STACK_VEC_CAP) {
-        heap_vec = gv_alloc(dimension * sizeof(float));
-        if (!heap_vec) { consumer->state = GV_STREAM_ERROR; return; }
-        vec = heap_vec;
+    float *vec = gv_alloc(dimension * sizeof(float));
+    rd_kafka_topic_partition_list_t *done = rd_kafka_topic_partition_list_new(16);
+    if (!vec || !done) {
+        gv_free(vec);
+        if (done) rd_kafka_topic_partition_list_destroy(done);
+        return -1;
     }
 
     int timeout_ms = (int)consumer->config.batch_timeout_ms;
-    size_t batch = consumer->config.batch_size;
-    if (batch == 0) batch = 1;
+    int any_done = 0, backoff = 0;
 
-    for (size_t i = 0; i < batch && !__atomic_load_n(&consumer->stop_requested, __ATOMIC_SEQ_CST); i++) {
+    for (size_t i = 0; i < ctx.batch && !__atomic_load_n(&consumer->stop_requested, __ATOMIC_SEQ_CST); i++) {
         rd_kafka_message_t *rkmsg = rd_kafka_consumer_poll(consumer->rk, timeout_ms);
         if (!rkmsg) break;
 
         if (rkmsg->err) {
             if (rkmsg->err != RD_KAFKA_RESP_ERR__PARTITION_EOF) {
+                pthread_mutex_lock(&consumer->mutex);
                 consumer->stats.messages_failed++;
+                pthread_mutex_unlock(&consumer->mutex);
             }
             rd_kafka_message_destroy(rkmsg);
             continue;
@@ -249,58 +273,69 @@ static void stream_process_kafka_batch(GV_StreamConsumer *consumer) {
         memset(&msg, 0, sizeof(msg));
         msg.value     = rkmsg->payload;
         msg.value_len = rkmsg->len;
+        msg.key       = rkmsg->key;
+        msg.key_len   = rkmsg->key_len;
         msg.offset    = (int64_t)rkmsg->offset;
         msg.timestamp = (int64_t)(rd_kafka_message_timestamp(rkmsg, NULL) / 1000);
-        msg.partition = (int)rkmsg->partition;
-        if (rkmsg->key)
-            msg.key = (const char *)rkmsg->key;
+        msg.partition = (int32_t)rkmsg->partition;
 
-        consumer->stats.messages_received++;
-        consumer->stats.bytes_received += rkmsg->len;
-        consumer->stats.current_offset = msg.offset + 1;
+        int outcome = stream_ingest_message(db, &ctx, &msg, vec, dimension);
+        const char *topic = rd_kafka_topic_name(rkmsg->rkt);
 
-        if (handler && handler(&msg, hand_ud) != 0) {
-            consumer->stats.messages_failed++;
+        pthread_mutex_lock(&consumer->mutex);
+        stream_count(consumer, rkmsg->len, outcome);
+        if (outcome != STREAM_MSG_INSERT_FAILED) consumer->stats.current_offset = msg.offset + 1;
+        pthread_mutex_unlock(&consumer->mutex);
+
+        if (outcome == STREAM_MSG_INSERT_FAILED) {
+            rd_kafka_topic_partition_list_t *rewind = rd_kafka_topic_partition_list_new(1);
+            if (rewind) {
+                rd_kafka_topic_partition_list_add(rewind, topic, rkmsg->partition)->offset = rkmsg->offset;
+                rd_kafka_error_t *err = rd_kafka_seek_partitions(consumer->rk, rewind, timeout_ms);
+                if (err) rd_kafka_error_destroy(err);
+                rd_kafka_topic_partition_list_destroy(rewind);
+            }
             rd_kafka_message_destroy(rkmsg);
-            continue;
+            backoff = 1;
+            break;
         }
 
-        char **mkeys = NULL, **mvals = NULL;
-        size_t mcount = 0;
-        if (extract(&msg, vec, dimension,
-                    (char ***)&mkeys, (char ***)&mvals, &mcount, ext_ud) != 0) {
-            consumer->stats.messages_failed++;
-            rd_kafka_message_destroy(rkmsg);
-            continue;
-        }
-
-        int added = (mcount > 0)
-            ? db_add_vector_with_rich_metadata(db, vec, dimension,
-                                               (const char **)mkeys,
-                                               (const char **)mvals, mcount)
-            : db_add_vector(db, vec, dimension);
-
-        if (mkeys) { for (size_t m = 0; m < mcount; m++) { gv_free(mkeys[m]); gv_free(mvals[m]); } gv_free(mkeys); gv_free(mvals); }
-
-        if (added != 0) {
-            consumer->stats.messages_failed++;
-        } else {
-            consumer->stats.messages_processed++;
-            consumer->stats.vectors_ingested++;
-        }
-
+        rd_kafka_topic_partition_t *tp = rd_kafka_topic_partition_list_find(done, topic, rkmsg->partition);
+        if (!tp) tp = rd_kafka_topic_partition_list_add(done, topic, rkmsg->partition);
+        tp->offset = rkmsg->offset + 1;
+        any_done = 1;
         rd_kafka_message_destroy(rkmsg);
     }
 
-    if (consumer->config.auto_commit && consumer->rk) {
-        rd_kafka_commit(consumer->rk, NULL, 0 /* sync */);
-        consumer->committed_offset = consumer->stats.current_offset;
-    }
+    if (done->cnt > 0) rd_kafka_offsets_store(consumer->rk, done);
+    rd_kafka_topic_partition_list_destroy(done);
+    gv_free(vec);
 
-    gv_free(heap_vec);
+    if (ctx.auto_commit && any_done) stream_commit(consumer);
+    return backoff;
 }
 #endif /* HAVE_RDKAFKA */
 
+/** @brief Sleep up to batch_timeout_ms, waking early on pause or stop. */
+static void stream_idle(GV_StreamConsumer *consumer) {
+    pthread_mutex_lock(&consumer->mutex);
+    if (!__atomic_load_n(&consumer->stop_requested, __ATOMIC_SEQ_CST) &&
+        !__atomic_load_n(&consumer->pause_requested, __ATOMIC_SEQ_CST)) {
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        long ms = (long)consumer->config.batch_timeout_ms;
+        deadline.tv_sec  += ms / 1000;
+        deadline.tv_nsec += (ms % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&consumer->state_cond, &consumer->mutex, &deadline);
+    }
+    pthread_mutex_unlock(&consumer->mutex);
+}
+
+/** @brief Consumer thread: pause handling, then one batch from the configured backend per loop. */
 static void *consumer_thread_func(void *arg) {
     GV_StreamConsumer *consumer = (GV_StreamConsumer *)arg;
 
@@ -309,10 +344,11 @@ static void *consumer_thread_func(void *arg) {
     pthread_cond_broadcast(&consumer->state_cond);
     pthread_mutex_unlock(&consumer->mutex);
 
+    int failed = 0;
     while (!__atomic_load_n(&consumer->stop_requested, __ATOMIC_SEQ_CST)) {
-        /* Check for pause */
         pthread_mutex_lock(&consumer->mutex);
-        while (__atomic_load_n(&consumer->pause_requested, __ATOMIC_SEQ_CST) && !__atomic_load_n(&consumer->stop_requested, __ATOMIC_SEQ_CST)) {
+        while (__atomic_load_n(&consumer->pause_requested, __ATOMIC_SEQ_CST) &&
+               !__atomic_load_n(&consumer->stop_requested, __ATOMIC_SEQ_CST)) {
             consumer->state = GV_STREAM_PAUSED;
             pthread_cond_wait(&consumer->state_cond, &consumer->mutex);
         }
@@ -323,48 +359,109 @@ static void *consumer_thread_func(void *arg) {
 
         if (__atomic_load_n(&consumer->stop_requested, __ATOMIC_SEQ_CST)) break;
 
-        pthread_mutex_lock(&consumer->mutex);
 #ifdef HAVE_RDKAFKA
         if (consumer->rk) {
-            stream_process_kafka_batch(consumer);
-        } else {
-            stream_process_embedded_batch(consumer);
+            int rc = stream_process_kafka_batch(consumer);
+            failed = rc < 0;
+            if (failed) break;
+            if (rc > 0) stream_idle(consumer);
+            continue;
         }
-#else
-        stream_process_embedded_batch(consumer);
 #endif
-
-        /* Interruptible sleep: wake early on pause/stop signal */
-        if (!__atomic_load_n(&consumer->stop_requested, __ATOMIC_SEQ_CST) && !__atomic_load_n(&consumer->pause_requested, __ATOMIC_SEQ_CST)) {
-            struct timespec deadline;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            long ms = (long)consumer->config.batch_timeout_ms;
-            deadline.tv_sec  += ms / 1000;
-            deadline.tv_nsec += (ms % 1000) * 1000000L;
-            if (deadline.tv_nsec >= 1000000000L) {
-                deadline.tv_sec++;
-                deadline.tv_nsec -= 1000000000L;
-            }
-            pthread_cond_timedwait(&consumer->state_cond, &consumer->mutex, &deadline);
-        }
-        pthread_mutex_unlock(&consumer->mutex);
+        failed = stream_process_synthetic_batch(consumer) != 0;
+        if (failed) break;
+        stream_idle(consumer);
     }
 
     pthread_mutex_lock(&consumer->mutex);
-    consumer->state = GV_STREAM_STOPPED;
+    consumer->state = failed ? GV_STREAM_ERROR : GV_STREAM_STOPPED;
     pthread_cond_broadcast(&consumer->state_cond);
     pthread_mutex_unlock(&consumer->mutex);
 
     return NULL;
 }
 
+#ifdef HAVE_RDKAFKA
+/** @brief Set one librdkafka property, skipping NULL values; -1 if librdkafka rejects it. */
+static int kafka_conf_set(rd_kafka_conf_t *conf, const char *key, const char *value) {
+    char errstr[512];
+    if (!value) return 0;
+    return rd_kafka_conf_set(conf, key, value, errstr, sizeof(errstr)) == RD_KAFKA_CONF_OK ? 0 : -1;
+}
+
+/**
+ * @brief Create and subscribe the librdkafka consumer. Offsets are stored manually (only after
+ * a message is ingested or rejected) and committed by the consumer, never automatically.
+ * @return 0 on success, -1 when the configuration is incomplete or librdkafka fails.
+ */
+static int stream_kafka_open(GV_StreamConsumer *consumer) {
+    const GV_KafkaConfig *k = &consumer->config.kafka;
+    if (!k->brokers || !k->topic) return -1;
+
+    rd_kafka_conf_t *conf = rd_kafka_conf_new();
+    if (!conf) return -1;
+    char errstr[512];
+    if (kafka_conf_set(conf, "bootstrap.servers", k->brokers) != 0 ||
+        kafka_conf_set(conf, "group.id", k->consumer_group ? k->consumer_group : "gigavector") != 0 ||
+        kafka_conf_set(conf, "enable.auto.commit", "false") != 0 ||
+        kafka_conf_set(conf, "enable.auto.offset.store", "false") != 0 ||
+        kafka_conf_set(conf, "auto.offset.reset", k->start_offset == 0 ? "earliest" : "latest") != 0 ||
+        kafka_conf_set(conf, "security.protocol", k->security_protocol) != 0 ||
+        kafka_conf_set(conf, "sasl.mechanism", k->sasl_mechanism) != 0 ||
+        kafka_conf_set(conf, "sasl.username", k->sasl_username) != 0 ||
+        kafka_conf_set(conf, "sasl.password", k->sasl_password) != 0) {
+        rd_kafka_conf_destroy(conf);
+        return -1;
+    }
+
+    consumer->rk = rd_kafka_new(RD_KAFKA_CONSUMER, conf, errstr, sizeof(errstr));
+    if (!consumer->rk) {
+        rd_kafka_conf_destroy(conf);
+        return -1;
+    }
+    rd_kafka_poll_set_consumer(consumer->rk);
+
+    consumer->rk_topics = rd_kafka_topic_partition_list_new(1);
+    if (!consumer->rk_topics) goto fail;
+    int partition = k->partition >= 0 ? k->partition : RD_KAFKA_PARTITION_UA;
+    rd_kafka_topic_partition_t *tp =
+        rd_kafka_topic_partition_list_add(consumer->rk_topics, k->topic, partition);
+    rd_kafka_resp_err_t err;
+    if (k->partition >= 0) {
+        tp->offset = k->start_offset < 0 ? RD_KAFKA_OFFSET_STORED : k->start_offset;
+        err = rd_kafka_assign(consumer->rk, consumer->rk_topics);
+    } else {
+        err = rd_kafka_subscribe(consumer->rk, consumer->rk_topics);
+    }
+    if (err == RD_KAFKA_RESP_ERR_NO_ERROR) return 0;
+
+fail:
+    if (consumer->rk_topics) rd_kafka_topic_partition_list_destroy(consumer->rk_topics);
+    rd_kafka_destroy(consumer->rk);
+    consumer->rk = NULL;
+    consumer->rk_topics = NULL;
+    return -1;
+}
+#endif /* HAVE_RDKAFKA */
+
+/** @brief 1 when @p source has a backend in this build. */
+static int stream_source_supported(GV_StreamSource source) {
+#ifdef HAVE_RDKAFKA
+    if (source == GV_STREAM_KAFKA) return 1;
+#endif
+    return source == GV_STREAM_TEST_SYNTHETIC;
+}
+
 GV_StreamConsumer *stream_create(GV_Database *db, const GV_StreamConfig *config) {
     if (!db) return NULL;
+
+    const GV_StreamConfig *cfg = config ? config : &DEFAULT_CONFIG;
+    if (!stream_source_supported(cfg->source)) return NULL;
 
     GV_StreamConsumer *consumer = gv_calloc(1, sizeof(GV_StreamConsumer));
     if (!consumer) return NULL;
 
-    consumer->config = config ? *config : DEFAULT_CONFIG;
+    consumer->config = *cfg;
     consumer->db = db;
     consumer->state = GV_STREAM_STOPPED;
     consumer->extractor = default_extractor;
@@ -381,75 +478,13 @@ GV_StreamConsumer *stream_create(GV_Database *db, const GV_StreamConfig *config)
     }
 
 #ifdef HAVE_RDKAFKA
-    if (consumer->config.source == GV_STREAM_KAFKA &&
-        consumer->config.kafka.brokers && consumer->config.kafka.topic) {
-        char errstr[512];
-        rd_kafka_conf_t *conf = rd_kafka_conf_new();
-        if (!conf) {
-            goto kafka_setup_done;
-        }
-        rd_kafka_conf_set(conf, "bootstrap.servers",
-                          consumer->config.kafka.brokers, errstr, sizeof(errstr));
-
-        if (consumer->config.kafka.consumer_group) {
-            rd_kafka_conf_set(conf, "group.id",
-                              consumer->config.kafka.consumer_group,
-                              errstr, sizeof(errstr));
-        }
-
-        if (consumer->config.kafka.security_protocol) {
-            rd_kafka_conf_set(conf, "security.protocol",
-                              consumer->config.kafka.security_protocol,
-                              errstr, sizeof(errstr));
-        }
-        if (consumer->config.kafka.sasl_mechanism) {
-            rd_kafka_conf_set(conf, "sasl.mechanism",
-                              consumer->config.kafka.sasl_mechanism,
-                              errstr, sizeof(errstr));
-        }
-        if (consumer->config.kafka.sasl_username) {
-            rd_kafka_conf_set(conf, "sasl.username",
-                              consumer->config.kafka.sasl_username,
-                              errstr, sizeof(errstr));
-        }
-        if (consumer->config.kafka.sasl_password) {
-            rd_kafka_conf_set(conf, "sasl.password",
-                              consumer->config.kafka.sasl_password,
-                              errstr, sizeof(errstr));
-        }
-
-        consumer->rk = rd_kafka_new(RD_KAFKA_CONSUMER, conf, errstr, sizeof(errstr));
-        if (!consumer->rk) {
-            rd_kafka_conf_destroy(conf);
-            /* Fall back to synthetic mode rather than failing hard */
-        } else {
-            rd_kafka_poll_set_consumer(consumer->rk);
-
-            consumer->rk_topics = rd_kafka_topic_partition_list_new(1);
-            int partition = consumer->config.kafka.partition >= 0
-                            ? consumer->config.kafka.partition
-                            : RD_KAFKA_PARTITION_UA;
-            rd_kafka_topic_partition_list_add(consumer->rk_topics,
-                                              consumer->config.kafka.topic,
-                                              partition);
-
-            int64_t start_offset = consumer->config.kafka.start_offset < 0
-                                   ? RD_KAFKA_OFFSET_END
-                                   : consumer->config.kafka.start_offset;
-            rd_kafka_topic_partition_list_set_offset(consumer->rk_topics,
-                                                     consumer->config.kafka.topic,
-                                                     partition, start_offset);
-
-            if (rd_kafka_subscribe(consumer->rk, consumer->rk_topics) != RD_KAFKA_RESP_ERR_NO_ERROR) {
-                rd_kafka_topic_partition_list_destroy(consumer->rk_topics);
-                rd_kafka_destroy(consumer->rk);
-                consumer->rk = NULL;
-                consumer->rk_topics = NULL;
-            }
-        }
+    if (consumer->config.source == GV_STREAM_KAFKA && stream_kafka_open(consumer) != 0) {
+        pthread_cond_destroy(&consumer->state_cond);
+        pthread_mutex_destroy(&consumer->mutex);
+        gv_free(consumer);
+        return NULL;
     }
-kafka_setup_done:
-#endif /* HAVE_RDKAFKA */
+#endif
 
     return consumer;
 }
@@ -481,10 +516,16 @@ int stream_start(GV_StreamConsumer *consumer) {
 
     pthread_mutex_lock(&consumer->mutex);
 
-    if (consumer->thread_running) {
+    if (consumer->thread_running || !stream_source_supported(consumer->config.source)) {
         pthread_mutex_unlock(&consumer->mutex);
         return -1;
     }
+#ifdef HAVE_RDKAFKA
+    if (consumer->config.source == GV_STREAM_KAFKA && !consumer->rk) {
+        pthread_mutex_unlock(&consumer->mutex);
+        return -1;
+    }
+#endif
 
     __atomic_store_n(&consumer->stop_requested, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&consumer->pause_requested, 0, __ATOMIC_SEQ_CST);
@@ -619,7 +660,7 @@ int stream_commit(GV_StreamConsumer *consumer) {
     if (!consumer) return -1;
 
     pthread_mutex_lock(&consumer->mutex);
-    consumer->committed_offset = consumer->stats.current_offset;
+    int64_t offset = consumer->stats.current_offset;
 #ifdef HAVE_RDKAFKA
     rd_kafka_t *rk = consumer->rk;
 #endif
@@ -627,10 +668,13 @@ int stream_commit(GV_StreamConsumer *consumer) {
 
 #ifdef HAVE_RDKAFKA
     if (rk) {
-        rd_kafka_resp_err_t err = rd_kafka_commit(rk, NULL, 0 /* sync */);
-        return (err == RD_KAFKA_RESP_ERR_NO_ERROR) ? 0 : -1;
+        rd_kafka_resp_err_t err = rd_kafka_commit(rk, NULL, 0);
+        if (err != RD_KAFKA_RESP_ERR_NO_ERROR && err != RD_KAFKA_RESP_ERR__NO_OFFSET) return -1;
     }
 #endif
+    pthread_mutex_lock(&consumer->mutex);
+    consumer->committed_offset = offset;
+    pthread_mutex_unlock(&consumer->mutex);
     return 0;
 }
 

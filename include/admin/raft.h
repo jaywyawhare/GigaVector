@@ -16,8 +16,8 @@ extern "C" {
  * algorithm (Ongaro & Ousterhout). It implements the parts the older simulated
  * replication lacked: per-entry {term,index} logs, RequestVote / AppendEntries
  * RPCs with the log-consistency check, commit advancement on a quorum of
- * matchIndex, randomised election timeouts, and the leader/candidate/follower
- * state machine with the Raft safety rules.
+ * matchIndex, randomised election timeouts, PreVote, chunked InstallSnapshot,
+ * and the leader/candidate/follower state machine with the Raft safety rules.
  *
  * The core is driven by two entry points - raft_tick() (clock) and raft_step()
  * (an incoming message) - and emits outbound messages through a caller-supplied
@@ -38,7 +38,10 @@ typedef enum {
     GV_RAFT_MSG_REQUEST_VOTE_RESP  = 2,
     GV_RAFT_MSG_APPEND_ENTRIES      = 3,
     GV_RAFT_MSG_APPEND_ENTRIES_RESP = 4,
-    GV_RAFT_MSG_INSTALL_SNAPSHOT    = 5
+    GV_RAFT_MSG_INSTALL_SNAPSHOT    = 5,
+    GV_RAFT_MSG_INSTALL_SNAPSHOT_RESP = 6, /**< Chunk ack: match_index = snapshot bytes held, last_log_index = snapshot index. */
+    GV_RAFT_MSG_PRE_VOTE            = 7, /**< Non-binding vote probe for term+1; changes no state on the receiver. */
+    GV_RAFT_MSG_PRE_VOTE_RESP       = 8
 } GV_RaftMsgType;
 
 /** One replicated log entry. */
@@ -50,7 +53,9 @@ typedef struct {
 
 /**
  * A Raft RPC message. AppendEntries carries a (possibly empty) run of entries
- * and InstallSnapshot carries exactly one (the snapshot blob); the pointer is
+ * and InstallSnapshot carries exactly one: a chunk of at most max_append_bytes of
+ * the snapshot blob, at byte offset prev_log_index of a prev_log_term-byte blob
+ * (offset 0 with total 0 means the entry is the whole blob); the pointer is
  * borrowed for the duration of the send/step call - a transport that queues the
  * message must deep-copy the entries of both message types.
  */
@@ -113,6 +118,7 @@ typedef struct {
     int  (*install_snapshot)(void *ctx, uint64_t index, uint64_t term,
                              const void *data, size_t len); /**< Restore and persist a leader snapshot; non-zero rejects it (may be NULL). */
     void (*persist_commit)(void *ctx, uint64_t commit_index); /**< Lazily record the commit index (may be NULL). */
+    int  (*apply_checked)(void *ctx, uint64_t index, const void *data, size_t len); /**< Used instead of apply when set; non-zero leaves the entry unapplied and retries it on the next tick. */
 } GV_RaftCallbacks;
 
 typedef struct {
@@ -122,6 +128,7 @@ typedef struct {
     uint32_t max_append_entries;      /**< Max entries per AppendEntries (0 = default). */
     uint32_t max_append_bytes;        /**< Max payload bytes per AppendEntries (0 = default). */
     uint32_t max_inflight_msgs;       /**< Pipelined AppendEntries per follower (0 = default 8). */
+    uint32_t pre_vote;                /**< Probe a majority before bumping the term so a rejoining node cannot depose a live leader (default 1). */
 } GV_RaftConfig;
 
 typedef struct GV_Raft GV_Raft;

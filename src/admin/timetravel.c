@@ -12,6 +12,7 @@
 #include "admin/timetravel.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -604,7 +605,8 @@ int tt_save(const GV_TimeTravelManager *mgr, const char *path)
     if (!mgr || !path)
         return -1;
 
-    FILE *f = fopen(path, "wb");
+    GV_AtomicFile af;
+    FILE *f = gv_atomic_open(&af, path);
     if (!f)
         return -1;
 
@@ -656,12 +658,11 @@ int tt_save(const GV_TimeTravelManager *mgr, const char *path)
     }
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-    fclose(f);
-    return 0;
+    return gv_atomic_commit(&af, 1);
 
 fail:
     pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-    fclose(f);
+    gv_atomic_abort(&af);
     return -1;
 }
 

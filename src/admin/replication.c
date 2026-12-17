@@ -150,7 +150,9 @@ static const GV_ReplicationConfig DEFAULT_CONFIG = {
     .sync_interval_ms = 100,
     .election_timeout_ms = 3000,
     .heartbeat_interval_ms = 500,
-    .max_lag_entries = 10000
+    .max_lag_entries = 10000,
+    .secret = NULL,
+    .allow_unauthenticated = 0
 };
 
 void replication_config_init(GV_ReplicationConfig *config) {
@@ -310,6 +312,12 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
 
     mgr->config = config ? *config : DEFAULT_CONFIG;
     mgr->db = db;
+    mgr->config.secret = NULL;
+    if (config && config->secret && config->secret[0] &&
+        !(mgr->config.secret = gv_dup_cstr(config->secret))) {
+        gv_free(mgr);
+        return NULL;
+    }
 
     if (mgr->config.node_id) {
         mgr->node_id = gv_dup_cstr(mgr->config.node_id);
@@ -328,6 +336,7 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
 
     if (pthread_rwlock_init(&mgr->rwlock, NULL) != 0) {
         gv_free(mgr->node_id);
+        gv_free((char *)mgr->config.secret);
         gv_free(mgr->leader_id);
         gv_free(mgr);
         return NULL;
@@ -336,6 +345,7 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
     if (pthread_mutex_init(&mgr->election_mutex, NULL) != 0) {
         pthread_rwlock_destroy(&mgr->rwlock);
         gv_free(mgr->node_id);
+        gv_free((char *)mgr->config.secret);
         gv_free(mgr->leader_id);
         gv_free(mgr);
         return NULL;
@@ -345,6 +355,7 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
         pthread_mutex_destroy(&mgr->election_mutex);
         pthread_rwlock_destroy(&mgr->rwlock);
         gv_free(mgr->node_id);
+        gv_free((char *)mgr->config.secret);
         gv_free(mgr->leader_id);
         gv_free(mgr);
         return NULL;
@@ -355,6 +366,7 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
         pthread_mutex_destroy(&mgr->election_mutex);
         pthread_rwlock_destroy(&mgr->rwlock);
         gv_free(mgr->node_id);
+        gv_free((char *)mgr->config.secret);
         gv_free(mgr->leader_id);
         gv_free(mgr);
         return NULL;
@@ -366,6 +378,7 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
         pthread_mutex_destroy(&mgr->election_mutex);
         pthread_rwlock_destroy(&mgr->rwlock);
         gv_free(mgr->node_id);
+        gv_free((char *)mgr->config.secret);
         gv_free(mgr->leader_id);
         gv_free(mgr);
         return NULL;
@@ -419,6 +432,7 @@ void replication_destroy(GV_ReplicationManager *mgr) {
     pthread_rwlock_destroy(&mgr->rwlock);
 
     gv_free(mgr->node_id);
+    gv_free((char *)mgr->config.secret);
     gv_free(mgr->leader_id);
     gv_free(mgr->voted_for);
     gv_free(mgr);
@@ -438,6 +452,20 @@ int replication_start(GV_ReplicationManager *mgr) {
 
     if (!mgr->transport) {
         mgr->transport = repl_transport_create(mgr);
+    }
+    const char *env_secret = getenv("GV_REPL_SECRET");
+    if (!mgr->config.allow_unauthenticated && !mgr->config.secret &&
+        !(env_secret && env_secret[0])) {
+        GV_LOG_ERROR("replication: refusing to start without a secret "
+                     "(set config.secret or GV_REPL_SECRET, or allow_unauthenticated)");
+        pthread_rwlock_unlock(&mgr->rwlock);
+        return -1;
+    }
+    if (mgr->transport &&
+        repl_transport_set_auth(mgr->transport, mgr->config.secret,
+                                mgr->config.allow_unauthenticated) != 0) {
+        pthread_rwlock_unlock(&mgr->rwlock);
+        return -1;
     }
 
     /*
@@ -1075,9 +1103,12 @@ static void replication_route_read_locked(GV_ReplicationManager *mgr,
             break;
         }
 
-        case GV_READ_RANDOM:
-            chosen = (size_t)(gv_time_now_sec() * 2654435761UL) % eligible_count;
+        case GV_READ_RANDOM: {
+            static _Thread_local uint32_t seed;
+            if (seed == 0) seed = (uint32_t)(uintptr_t)&seed ^ (uint32_t)time(NULL) ^ 0x9E3779B9u;
+            chosen = (size_t)gv_xorshift32(&seed) % eligible_count;
             break;
+        }
 
         default:
             return;

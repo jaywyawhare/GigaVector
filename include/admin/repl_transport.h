@@ -31,6 +31,17 @@ typedef enum {
 GV_ReplTransport *repl_transport_create(GV_ReplicationManager *mgr);
 void repl_transport_destroy(GV_ReplTransport *transport);
 
+/**
+ * @brief Set the replication secret and the insecure opt-in; call before repl_transport_start().
+ *
+ * A NULL or empty @p secret falls back to GV_REPL_SECRET at start. Without any
+ * secret the TCP listener and follower link refuse to start unless
+ * @p allow_unauthenticated is non-zero.
+ * @return 0 on success, -1 on error or while running.
+ */
+int repl_transport_set_auth(GV_ReplTransport *transport, const char *secret,
+                            int allow_unauthenticated);
+
 int repl_transport_start(GV_ReplTransport *transport);
 int repl_transport_stop(GV_ReplTransport *transport);
 

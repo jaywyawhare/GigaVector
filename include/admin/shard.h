@@ -186,7 +186,7 @@ int shard_rebalance_start(GV_ShardManager *mgr);
 int shard_rebalance_status(GV_ShardManager *mgr, double *progress);
 
 /**
- * @brief Cancel rebalancing.
+ * @brief Ask a running rebalance to stop after the vector it is moving; it exits with progress left as is.
  *
  * @param mgr Shard manager.
  * @return 0 on success, -1 on error.
@@ -221,7 +221,8 @@ size_t shard_manager_dimension(GV_ShardManager *mgr);
 /**
  * @brief Migrate vectors between attached local shard databases.
  *
- * Copies full vector metadata and inverted-index entries to the destination.
+ * Moves up to @p count live (not deleted) vectors with their metadata, newest slot first.
+ * The manager lock is only held for the shard lookup, so searches are not blocked.
  *
  * @return Number of vectors migrated, or -1 on error.
  */
@@ -235,7 +236,7 @@ int shard_migrate_vectors(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to
  * @param to_shard Destination shard ID.
  * @param vector_index Vector index on the source shard database.
  * @param out_new_index Optional output for destination vector index.
- * @return 0 on success, -1 on error.
+ * @return 0 on success, -1 on error (including a deleted or out-of-range slot).
  */
 int shard_migrate_vector_at(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to_shard,
                             size_t vector_index, size_t *out_new_index);

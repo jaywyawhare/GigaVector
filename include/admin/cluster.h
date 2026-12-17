@@ -52,6 +52,10 @@ typedef struct {
                                          under this directory (one file per node)
                                          and reloaded on restart for durable HA.
                                          NULL keeps the older in-memory behaviour. */
+    int allow_unauthenticated;      /**< INSECURE opt-in: run the RPC listener and raft without a
+                                         cluster secret. Default 0: cluster_start() and
+                                         cluster_enable_raft() fail unless a secret is set via
+                                         cluster_set_secret() or GV_CLUSTER_SECRET. */
 } GV_ClusterConfig;
 
 typedef struct {
@@ -90,7 +94,8 @@ void cluster_destroy(GV_Cluster *cluster);
  * @brief Start cluster services.
  *
  * @param cluster Cluster instance.
- * @return 0 on success, -1 on error.
+ * @return 0 on success, -1 on error (including a listen_address with no cluster
+ *         secret and allow_unauthenticated unset).
  */
 int cluster_start(GV_Cluster *cluster);
 
@@ -191,8 +196,10 @@ int cluster_search_ex(GV_Cluster *cluster, const float *query_data, size_t dim,
                       GV_DistanceType distance_type, int *result_nodes);
 
 /**
- * @brief Set the HMAC secret for raft traffic; call before cluster_enable_raft().
- * @return 0 on success, -1 on error.
+ * @brief Set the shared HMAC secret for search, membership and raft traffic.
+ *
+ * Call before cluster_start(); GV_CLUSTER_SECRET is used when it is never called.
+ * @return 0 on success, -1 on error or once the listener is running.
  */
 int cluster_set_secret(GV_Cluster *cluster, const char *secret);
 

@@ -112,5 +112,6 @@ static int test_tcp_wal_with_drop_hooks(void) {
 }
 
 int main(void) {
+    setenv("GV_REPL_SECRET", "test-repl-fault-secret", 1);
     return test_tcp_wal_with_drop_hooks();
 }

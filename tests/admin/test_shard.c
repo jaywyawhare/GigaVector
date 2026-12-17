@@ -351,6 +351,47 @@ static int test_shard_migrate_vector_at(void) {
     return 0;
 }
 
+static int test_shard_migrate_many_live(void) {
+    GV_ShardManager *mgr = shard_manager_create(NULL);
+    ASSERT(mgr != NULL, "create shard manager");
+    shard_add(mgr, 0, "node0:6000");
+    shard_add(mgr, 1, "node1:6000");
+
+    GV_Database *db0 = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    GV_Database *db1 = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(db0 != NULL && db1 != NULL, "open databases");
+    for (int i = 0; i < 6; i++) {
+        float v[4] = {(float)i, 1.0f, 0.0f, 0.0f};
+        ASSERT(db_add_vector(db0, v, 4) == 0, "add vector");
+    }
+    ASSERT(db_delete_vector_by_index(db0, 5) == 0, "delete tail vector");
+    ASSERT(shard_attach_local(mgr, 0, db0) == 0, "attach shard 0");
+    ASSERT(shard_attach_local(mgr, 1, db1) == 0, "attach shard 1");
+
+    GV_ShardInfo info;
+    ASSERT(shard_get_info(mgr, 0, &info) == 0, "info shard 0");
+    ASSERT(info.vector_count == 5, "cached count excludes deleted vectors");
+    gv_free(info.node_address);
+
+    ASSERT(shard_migrate_vectors(mgr, 0, 1, 3) == 3, "migrates three live vectors in one call");
+    ASSERT(database_live_count(db0) == 2, "two left on source");
+    ASSERT(database_live_count(db1) == 3, "three on destination");
+
+    ASSERT(shard_migrate_vectors(mgr, 0, 1, 10) == 2, "only remaining live vectors move");
+    ASSERT(database_live_count(db0) == 0, "source drained");
+    ASSERT(database_live_count(db1) == 5, "deleted vector not copied");
+    ASSERT(shard_migrate_vector_at(mgr, 0, 1, 5, NULL) == -1, "deleted slot rejected");
+
+    ASSERT(shard_get_info(mgr, 1, &info) == 0, "info shard 1");
+    ASSERT(info.vector_count == 5, "destination cached count refreshed");
+    gv_free(info.node_address);
+
+    shard_manager_destroy(mgr);
+    db_close(db0);
+    db_close(db1);
+    return 0;
+}
+
 static int test_shard_rebalance(void) {
     GV_ShardManager *mgr = shard_manager_create(NULL);
     ASSERT(mgr != NULL, "create shard manager");
@@ -530,6 +571,7 @@ int main(void) {
         {"Testing shard_get_local_db...", test_shard_get_local_db},
         {"Testing shard_migrate_preserves_metadata...", test_shard_migrate_preserves_metadata},
         {"Testing shard_migrate_vector_at...", test_shard_migrate_vector_at},
+        {"Testing shard_migrate_many_live...", test_shard_migrate_many_live},
         {"Testing shard_rebalance...", test_shard_rebalance},
         {"Testing shard_rebalance_null...", test_shard_rebalance_null},
         {"Testing shard_strategies...", test_shard_strategies},

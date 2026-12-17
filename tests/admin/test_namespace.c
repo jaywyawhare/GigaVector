@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "admin/namespace.h"
+#include "storage/database.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -158,6 +160,102 @@ static int test_get_db(void) {
     return 0;
 }
 
+static int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+static int test_name_validation(void) {
+    GV_NamespaceManager *mgr = namespace_manager_create(NULL);
+    ASSERT(mgr != NULL, "create manager");
+    GV_NamespaceConfig cfg;
+    namespace_config_init(&cfg);
+    cfg.dimension = 4;
+    const char *bad[] = {"", "../escape", "a/b", "dot.name", "sp ace",
+                         "0123456789012345678901234567890123456789012345678901234567890123"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        cfg.name = bad[i];
+        ASSERT(namespace_create(mgr, &cfg) == NULL, "invalid name rejected");
+    }
+    cfg.name = "Ok_name-1";
+    ASSERT(namespace_create(mgr, &cfg) != NULL, "valid name accepted");
+    cfg.name = "bad_type";
+    cfg.index_type = (GV_NSIndexType)99;
+    ASSERT(namespace_create(mgr, &cfg) == NULL, "unknown index type rejected");
+    namespace_manager_destroy(mgr);
+    return 0;
+}
+
+static int test_all_index_types(void) {
+    GV_NamespaceManager *mgr = namespace_manager_create(NULL);
+    ASSERT(mgr != NULL, "create manager");
+    GV_NamespaceConfig cfg;
+    namespace_config_init(&cfg);
+    cfg.dimension = 8;
+    const GV_NSIndexType types[] = {GV_NS_INDEX_FLAT, GV_NS_INDEX_LSH, GV_NS_INDEX_IVFFLAT};
+    const char *names[] = {"t_flat", "t_lsh", "t_ivfflat"};
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        cfg.name = names[i];
+        cfg.index_type = types[i];
+        GV_Namespace *ns = namespace_create(mgr, &cfg);
+        ASSERT(ns != NULL, "create typed namespace");
+        ASSERT((int)namespace_get_db(ns)->index_type == (int)types[i], "db uses requested index type");
+        GV_NamespaceInfo info;
+        ASSERT(namespace_get_info(ns, &info) == 0, "get_info");
+        ASSERT(info.index_type == types[i], "info reports requested index type");
+        namespace_free_info(&info);
+    }
+    namespace_manager_destroy(mgr);
+    return 0;
+}
+
+static int test_acquire_delete_files(void) {
+    char dir[512], gvdb[640], manifest[640];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_ns_del") == 0, "mkdtemp");
+    snprintf(gvdb, sizeof(gvdb), "%s/del_ns.gvdb", dir);
+    snprintf(manifest, sizeof(manifest), "%s/del_ns.manifest.json", dir);
+
+    GV_NamespaceManager *mgr = namespace_manager_create(dir);
+    ASSERT(mgr != NULL, "create manager");
+    GV_NamespaceConfig cfg;
+    namespace_config_init(&cfg);
+    cfg.name = "del_ns";
+    cfg.dimension = 4;
+    cfg.index_type = GV_NS_INDEX_FLAT;
+    GV_Namespace *ns = namespace_create(mgr, &cfg);
+    ASSERT(ns != NULL, "create ns");
+    float v[4] = {1, 2, 3, 4};
+    ASSERT(namespace_add_vector(ns, v, 4) == 0, "add vector");
+    ASSERT(namespace_save(ns) == 0, "save");
+    ASSERT(file_exists(gvdb) && file_exists(manifest), "db and manifest written");
+
+    namespace_manager_destroy(mgr);
+    mgr = namespace_manager_create(dir);
+    ASSERT(mgr != NULL, "reopen manager");
+    ASSERT(namespace_manager_load_all(mgr) == 1, "reload one namespace");
+    GV_Namespace *held = namespace_acquire(mgr, "del_ns");
+    ASSERT(held != NULL, "acquire");
+    ASSERT((int)namespace_get_db(held)->index_type == (int)GV_INDEX_TYPE_FLAT, "index type survives reload");
+
+    ASSERT(namespace_delete(mgr, "del_ns") == 0, "delete while referenced");
+    ASSERT(namespace_exists(mgr, "del_ns") == 0, "hidden after delete");
+    ASSERT(namespace_acquire(mgr, "del_ns") == NULL, "no new references after delete");
+    ASSERT(namespace_create(mgr, &cfg) == NULL, "name busy until last release");
+    ASSERT(namespace_count(held) == 1, "referenced handle still usable");
+    ASSERT(file_exists(gvdb), "files kept while referenced");
+
+    namespace_release(held);
+    ASSERT(!file_exists(gvdb), "db file removed after last release");
+    ASSERT(!file_exists(manifest), "manifest removed after last release");
+    ASSERT(namespace_create(mgr, &cfg) != NULL, "name reusable after release");
+
+    namespace_manager_destroy(mgr);
+    remove(manifest);
+    remove(gvdb);
+    rmdir(dir);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -171,6 +269,9 @@ int main(void) {
         {"Testing add_vector_and_count...", test_add_vector_and_count},
         {"Testing get_info...",             test_get_info},
         {"Testing get_db...",               test_get_db},
+        {"Testing name_validation...",      test_name_validation},
+        {"Testing all_index_types...",      test_all_index_types},
+        {"Testing acquire_delete_files...", test_acquire_delete_files},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

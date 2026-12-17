@@ -6,6 +6,7 @@
  * is elected and a submitted command commits across the cluster.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "admin/replication.h"
 #include "storage/database.h"
@@ -30,6 +31,7 @@ static int count_leaders(GV_ReplicationManager **mgr) {
 }
 
 int main(void) {
+    setenv("GV_REPL_SECRET", "test-repl-raft-secret", 1);
     GV_Database *db[N];
     GV_ReplicationManager *mgr[N];
     const char *ids[N] = { "n0", "n1", "n2" };

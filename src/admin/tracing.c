@@ -54,7 +54,7 @@ static int trace_ensure_capacity(GV_QueryTrace *trace) {
 }
 
 /**
- * @brief Find the last open span (duration_us == 0), searching backwards.
+ * @brief Find the last open span, searching backwards.
  *
  * @param trace Trace to search.
  * @return Pointer to the last open span, or NULL if none found.
@@ -65,7 +65,7 @@ static GV_TraceSpan *trace_find_last_open_span(GV_QueryTrace *trace) {
     }
 
     for (size_t i = trace->span_count; i > 0; i--) {
-        if (trace->spans[i - 1].duration_us == 0) {
+        if (trace->spans[i - 1].open) {
             return &trace->spans[i - 1];
         }
     }
@@ -137,6 +137,7 @@ void trace_span_start(GV_QueryTrace *trace, const char *name) {
     span->start_us = trace_get_time_us();
     span->duration_us = 0;
     span->metadata = NULL;
+    span->open = 1;
 
     if (!span->name) {
         return; /* allocation failed, do not increment count */
@@ -157,6 +158,7 @@ void trace_span_end(GV_QueryTrace *trace) {
 
     uint64_t now = trace_get_time_us();
     span->duration_us = now - span->start_us;
+    span->open = 0;
 }
 
 void trace_span_add(GV_QueryTrace *trace, const char *name, uint64_t duration_us) {
@@ -173,6 +175,7 @@ void trace_span_add(GV_QueryTrace *trace, const char *name, uint64_t duration_us
     span->start_us = trace_get_time_us();
     span->duration_us = duration_us;
     span->metadata = NULL;
+    span->open = 0;
 
     if (!span->name) {
         return;

@@ -23,20 +23,29 @@ struct GV_Database;
 typedef struct GV_Database GV_Database;
 
 /**
- * @brief Index type enumeration (from database.h).
+ * @brief Index type of a namespace; values are identical to GV_IndexType (storage/database.h).
  */
 typedef enum {
     GV_NS_INDEX_KDTREE = 0,
     GV_NS_INDEX_HNSW = 1,
     GV_NS_INDEX_IVFPQ = 2,
-    GV_NS_INDEX_SPARSE = 3
+    GV_NS_INDEX_SPARSE = 3,
+    GV_NS_INDEX_FLAT = 4,
+    GV_NS_INDEX_IVFFLAT = 5,
+    GV_NS_INDEX_PQ = 6,
+    GV_NS_INDEX_LSH = 7,
+    GV_NS_INDEX_IVFSQ8 = 8,
+    GV_NS_INDEX_IVFTURBOQUANT = 9,
+    GV_NS_INDEX_DISKANN = 10,
+    GV_NS_INDEX_IVFDISK = 11,
+    GV_NS_INDEX_RABITQ = 12
 } GV_NSIndexType;
 
 /**
  * @brief Namespace configuration.
  */
 typedef struct {
-    const char *name;                  /**< Namespace name (required, max 64 chars). */
+    const char *name;                  /**< Namespace name (required, 1..63 chars of [A-Za-z0-9_-]). */
     size_t dimension;                  /**< Vector dimension (required). */
     GV_NSIndexType index_type;         /**< Index type (default: HNSW). */
     size_t max_vectors;                /**< Maximum vectors (0 = unlimited). */
@@ -77,6 +86,8 @@ GV_NamespaceManager *namespace_manager_create(const char *base_path);
 /**
  * @brief Destroy a namespace manager and all namespaces.
  *
+ * Every handle from namespace_acquire() must have been released first.
+ *
  * @param mgr Namespace manager instance (safe to call with NULL).
  */
 void namespace_manager_destroy(GV_NamespaceManager *mgr);
@@ -91,23 +102,39 @@ void namespace_manager_destroy(GV_NamespaceManager *mgr);
 GV_Namespace *namespace_create(GV_NamespaceManager *mgr, const GV_NamespaceConfig *config);
 
 /**
- * @brief Get an existing namespace by name.
+ * @brief Get an existing namespace by name without taking a reference.
+ *
+ * The handle is borrowed: it is valid only until namespace_delete() of the same
+ * name. Code that may race with a delete must use namespace_acquire() instead.
  *
  * @param mgr Namespace manager.
  * @param name Namespace name.
  * @return Namespace handle, or NULL if not found.
- *
- * LIFETIME CONTRACT: the returned handle is owned by the manager and is valid
- * only until that namespace is deleted. namespace_delete() destroys the handle
- * (mutex + db + struct), so a handle obtained here MUST NOT be used concurrently
- * with, or after, a namespace_delete() of the same name - doing so is a
- * use-after-free. Callers that delete namespaces concurrently with use must
- * provide their own synchronization guaranteeing no in-flight use during delete.
  */
 GV_Namespace *namespace_get(GV_NamespaceManager *mgr, const char *name);
 
 /**
+ * @brief Look up a namespace and take a reference that keeps it alive across a concurrent delete.
+ *
+ * @param mgr Namespace manager.
+ * @param name Namespace name.
+ * @return Referenced handle (release with namespace_release()), or NULL if not found.
+ */
+GV_Namespace *namespace_acquire(GV_NamespaceManager *mgr, const char *name);
+
+/**
+ * @brief Drop a reference from namespace_acquire(); the last one of a deleted namespace closes it and removes its files.
+ *
+ * @param ns Handle from namespace_acquire() (NULL is a no-op).
+ */
+void namespace_release(GV_Namespace *ns);
+
+/**
  * @brief Delete a namespace and all its data.
+ *
+ * The namespace disappears from lookups immediately. Its database is closed and
+ * its files (.gvdb, .wal, .lock, .manifest.json) removed once the last acquired
+ * reference is released; until then the name cannot be re-created.
  *
  * @param mgr Namespace manager.
  * @param name Namespace name.
@@ -214,7 +241,7 @@ int namespace_search_filtered(const GV_Namespace *ns, const float *query, size_t
 int namespace_delete_vector(GV_Namespace *ns, size_t vector_index);
 
 /**
- * @brief Get vector count in a namespace.
+ * @brief Get the number of live (not deleted) vectors in a namespace.
  *
  * @param ns Namespace handle.
  * @return Vector count, or 0 on error.

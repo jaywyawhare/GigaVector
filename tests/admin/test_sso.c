@@ -1,7 +1,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "admin/sso.h"
+#include "security/crypto.h"
+
+#ifdef GV_HAVE_OPENSSL
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/bio.h>
+#endif
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -257,6 +265,253 @@ static int test_refresh_token_invalid(void) {
     return 0;
 }
 
+static void b64_encode(const unsigned char *in, size_t n, char *out, int url) {
+    const char *std = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const char *safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const char *a = url ? safe : std;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)in[i] << 16;
+        if (i + 1 < n) v |= (unsigned)in[i + 1] << 8;
+        if (i + 2 < n) v |= in[i + 2];
+        out[o++] = a[(v >> 18) & 63];
+        out[o++] = a[(v >> 12) & 63];
+        if (i + 1 < n) out[o++] = a[(v >> 6) & 63]; else if (!url) out[o++] = '=';
+        if (i + 2 < n) out[o++] = a[v & 63]; else if (!url) out[o++] = '=';
+    }
+    out[o] = '\0';
+}
+
+static void make_hs256_jwt(const char *secret, const char *payload, char *out) {
+    const char *header = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+    char h[256], p[2048];
+    b64_encode((const unsigned char *)header, strlen(header), h, 1);
+    b64_encode((const unsigned char *)payload, strlen(payload), p, 1);
+    sprintf(out, "%s.%s", h, p);
+    unsigned char mac[32];
+    crypto_hmac_sha256((const unsigned char *)secret, strlen(secret),
+                       (const unsigned char *)out, strlen(out), mac);
+    char sig[64];
+    b64_encode(mac, sizeof(mac), sig, 1);
+    strcat(out, ".");
+    strcat(out, sig);
+}
+
+static GV_SSOToken *validate_claims(GV_SSOManager *mgr, const char *claims_fmt,
+                                    const char *nonce) {
+    char payload[1024];
+    snprintf(payload, sizeof(payload), claims_fmt, (unsigned long long)time(NULL) + 600);
+    char jwt[4096];
+    make_hs256_jwt("oidc-secret", payload, jwt);
+    return sso_validate_token_nonce(mgr, jwt, nonce);
+}
+
+static int test_oidc_binding_and_config_copy(void) {
+    char *issuer = strdup("https://idp.example.com");
+    char *client = strdup("my-client");
+    char *secret = strdup("oidc-secret");
+    char *admins = strdup("g-admin");
+    GV_SSOConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.provider = GV_SSO_OIDC;
+    cfg.issuer_url = issuer;
+    cfg.client_id = client;
+    cfg.client_secret = secret;
+    cfg.admin_groups = admins;
+    GV_SSOManager *mgr = sso_create(&cfg);
+    ASSERT(mgr != NULL, "create");
+    memset(issuer, 'x', strlen(issuer)); free(issuer);
+    memset(client, 'x', strlen(client)); free(client);
+    memset(secret, 'x', strlen(secret)); free(secret);
+    memset(admins, 'x', strlen(admins)); free(admins);
+
+    GV_SSOToken *t = validate_claims(mgr,
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"my-client\",\"sub\":\"u1\","
+        "\"exp\":%llu,\"groups\":[\"g-admin\"]}", NULL);
+    ASSERT(t != NULL, "valid token after caller freed config strings");
+    ASSERT(t->subject && strcmp(t->subject, "u1") == 0, "subject");
+    ASSERT(t->is_admin == 1, "admin group from copied config");
+    sso_free_token(t);
+
+    t = validate_claims(mgr,
+        "{\"iss\":\"https://idp.example.com/\",\"aud\":[\"other\",\"my-client\"],"
+        "\"azp\":\"my-client\",\"sub\":\"u2\",\"exp\":%llu}", NULL);
+    ASSERT(t != NULL, "aud array containing client id accepted");
+    sso_free_token(t);
+
+    t = validate_claims(mgr,
+        "{\"iss\":\"https://evil.example.com\",\"aud\":\"my-client\",\"sub\":\"u\",\"exp\":%llu}", NULL);
+    ASSERT(t == NULL, "wrong iss rejected");
+    t = validate_claims(mgr,
+        "{\"aud\":\"my-client\",\"sub\":\"u\",\"exp\":%llu}", NULL);
+    ASSERT(t == NULL, "missing iss rejected");
+    t = validate_claims(mgr,
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"other-client\",\"sub\":\"u\",\"exp\":%llu}", NULL);
+    ASSERT(t == NULL, "wrong aud rejected");
+    t = validate_claims(mgr,
+        "{\"iss\":\"https://idp.example.com\",\"aud\":[\"a\",\"b\"],\"sub\":\"u\",\"exp\":%llu}", NULL);
+    ASSERT(t == NULL, "aud array without client id rejected");
+    t = validate_claims(mgr,
+        "{\"iss\":\"https://idp.example.com\",\"aud\":[\"my-client\",\"x\"],\"azp\":\"x\",\"sub\":\"u\",\"exp\":%llu}", NULL);
+    ASSERT(t == NULL, "azp mismatch rejected");
+
+    sso_destroy(mgr);
+    return 0;
+}
+
+static int test_oidc_nonce(void) {
+    GV_SSOConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.provider = GV_SSO_OIDC;
+    cfg.issuer_url = "https://idp.example.com";
+    cfg.client_id = "my-client";
+    cfg.client_secret = "oidc-secret";
+    GV_SSOManager *mgr = sso_create(&cfg);
+    ASSERT(mgr != NULL, "create");
+    const char *claims = "{\"iss\":\"https://idp.example.com\",\"aud\":\"my-client\","
+                         "\"sub\":\"u\",\"nonce\":\"n-123\",\"exp\":%llu}";
+    GV_SSOToken *t = validate_claims(mgr, claims, "n-123");
+    ASSERT(t != NULL, "matching nonce accepted");
+    sso_free_token(t);
+    t = validate_claims(mgr, claims, "n-999");
+    ASSERT(t == NULL, "nonce mismatch rejected");
+    t = validate_claims(mgr, "{\"iss\":\"https://idp.example.com\",\"aud\":\"my-client\","
+                             "\"sub\":\"u\",\"exp\":%llu}", "n-123");
+    ASSERT(t == NULL, "missing nonce rejected when expected");
+    sso_destroy(mgr);
+    return 0;
+}
+
+#ifdef GV_HAVE_OPENSSL
+static void xs_time(time_t t, char *out, size_t n) {
+    struct tm tmv;
+    gmtime_r(&t, &tmv);
+    strftime(out, n, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+}
+
+static void build_assertion(char *out, size_t n, const char *id, const char *user,
+                            const char *group, const char *sig) {
+    char nb[64], na[64];
+    time_t now = time(NULL);
+    xs_time(now - 60, nb, sizeof(nb));
+    xs_time(now + 3600, na, sizeof(na));
+    snprintf(out, n,
+        "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"%s\">"
+        "<saml:Issuer>idp</saml:Issuer>%s"
+        "<saml:Subject><saml:NameID>%s</saml:NameID></saml:Subject>"
+        "<saml:Conditions NotBefore=\"%s\" NotOnOrAfter=\"%s\">"
+        "<saml:AudienceRestriction><saml:Audience>urn:sp</saml:Audience></saml:AudienceRestriction>"
+        "</saml:Conditions><saml:AttributeStatement><saml:Attribute Name=\"groups\">"
+        "<saml:AttributeValue>%s</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>"
+        "</saml:Assertion>", id, sig, user, nb, na, group);
+}
+
+static int sign_assertion(EVP_PKEY *key, char *out, size_t n) {
+    char bare[4096];
+    build_assertion(bare, sizeof(bare), "_a1", "alice", "users", "");
+    unsigned char dig[32];
+    unsigned int dl = 0;
+    EVP_Digest(bare, strlen(bare), dig, &dl, EVP_sha256(), NULL);
+    char dig_b64[64];
+    b64_encode(dig, dl, dig_b64, 0);
+    char si[1024];
+    snprintf(si, sizeof(si),
+        "<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/>"
+        "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/>"
+        "<ds:Reference URI=\"#_a1\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/>"
+        "<ds:DigestValue>%s</ds:DigestValue></ds:Reference></ds:SignedInfo>", dig_b64);
+    unsigned char sigv[512];
+    size_t sl = sizeof(sigv);
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    int ok = ctx && EVP_DigestSignInit(ctx, NULL, EVP_sha256(), NULL, key) == 1 &&
+             EVP_DigestSign(ctx, sigv, &sl, (const unsigned char *)si, strlen(si)) == 1;
+    EVP_MD_CTX_free(ctx);
+    if (!ok) return -1;
+    char sig_b64[1024];
+    b64_encode(sigv, sl, sig_b64, 0);
+    char sig[2560];
+    snprintf(sig, sizeof(sig),
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+        "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature>", si, sig_b64);
+    build_assertion(out, n, "_a1", "alice", "users", sig);
+    return 0;
+}
+
+static GV_SSOToken *saml_validate(GV_SSOManager *mgr, const char *xml) {
+    size_t len = strlen(xml);
+    char *b64 = malloc(len * 2 + 8);
+    if (!b64) return NULL;
+    b64_encode((const unsigned char *)xml, len, b64, 0);
+    GV_SSOToken *t = sso_validate_token(mgr, b64);
+    free(b64);
+    return t;
+}
+
+static int test_saml_signature_wrapping(void) {
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    ASSERT(key != NULL, "rsa keygen");
+    BIO *bio = BIO_new(BIO_s_mem());
+    PEM_write_bio_PUBKEY(bio, key);
+    char *pem_data = NULL;
+    long pem_len = BIO_get_mem_data(bio, &pem_data);
+    char *pem = calloc(1, (size_t)pem_len + 1);
+    memcpy(pem, pem_data, (size_t)pem_len);
+    BIO_free(bio);
+
+    GV_SSOConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.provider = GV_SSO_SAML;
+    cfg.saml_entity_id = "urn:sp";
+    cfg.saml_idp_cert_pem = pem;
+    cfg.admin_groups = "admins";
+    GV_SSOManager *mgr = sso_create(&cfg);
+    free(pem);
+    ASSERT(mgr != NULL, "create saml");
+
+    static char signed_a[8192], evil[4096], doc[16384];
+    ASSERT(sign_assertion(key, signed_a, sizeof(signed_a)) == 0, "sign");
+
+    GV_SSOToken *t = saml_validate(mgr, signed_a);
+    ASSERT(t != NULL, "genuine signed assertion accepted");
+    ASSERT(t->subject && strcmp(t->subject, "alice") == 0, "subject from signed assertion");
+    ASSERT(t->is_admin == 0, "not admin");
+    sso_free_token(t);
+
+    build_assertion(evil, sizeof(evil), "_evil", "root", "admins", "");
+    snprintf(doc, sizeof(doc),
+        "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"_r\">%s%s</samlp:Response>",
+        evil, signed_a);
+    ASSERT(saml_validate(mgr, doc) == NULL, "unsigned assertion before signed one rejected");
+
+    snprintf(doc, sizeof(doc),
+        "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"_r\">%s%s</samlp:Response>",
+        signed_a, evil);
+    ASSERT(saml_validate(mgr, doc) == NULL, "unsigned assertion after signed one rejected");
+
+    snprintf(doc, sizeof(doc),
+        "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"_r\">%s"
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"></ds:Signature></samlp:Response>",
+        signed_a);
+    ASSERT(saml_validate(mgr, doc) == NULL, "second Signature rejected");
+
+    snprintf(doc, sizeof(doc),
+        "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"_r\">"
+        "<samlp:Extensions Note=\"_a1\"/>%s</samlp:Response>", signed_a);
+    ASSERT(saml_validate(mgr, doc) == NULL, "duplicated reference id rejected");
+
+    char tampered[8192];
+    snprintf(tampered, sizeof(tampered), "%s", signed_a);
+    char *nm = strstr(tampered, ">alice<");
+    ASSERT(nm != NULL, "nameid present");
+    memcpy(nm + 1, "admin", 5);
+    ASSERT(saml_validate(mgr, tampered) == NULL, "tampered signed assertion rejected");
+
+    sso_destroy(mgr);
+    EVP_PKEY_free(key);
+    return 0;
+}
+#endif
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -277,6 +532,11 @@ int main(void) {
         {"Testing get_auth_url_small_buf...", test_get_auth_url_small_buffer},
         {"Testing exchange_code_invalid...",  test_exchange_code_invalid},
         {"Testing refresh_token_invalid...",  test_refresh_token_invalid},
+        {"Testing oidc_binding_config_copy...", test_oidc_binding_and_config_copy},
+        {"Testing oidc_nonce...",             test_oidc_nonce},
+#ifdef GV_HAVE_OPENSSL
+        {"Testing saml_signature_wrapping...", test_saml_signature_wrapping},
+#endif
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

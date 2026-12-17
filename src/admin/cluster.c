@@ -126,7 +126,9 @@ static const GV_ClusterConfig DEFAULT_CONFIG = {
     .seed_nodes = NULL,
     .role = GV_NODE_DATA,
     .heartbeat_interval_ms = 1000,
-    .failure_timeout_ms = 5000
+    .failure_timeout_ms = 5000,
+    .raft_data_dir = NULL,
+    .allow_unauthenticated = 0
 };
 
 void cluster_config_init(GV_ClusterConfig *config) {
@@ -289,7 +291,7 @@ void cluster_destroy(GV_Cluster *cluster) {
 }
 
 int cluster_set_secret(GV_Cluster *cluster, const char *secret) {
-    if (!cluster || cluster->raft) return -1;
+    if (!cluster || cluster->raft || cluster->rpc_server) return -1;
     if (cluster->secret) {
         memset(cluster->secret, 0, cluster->secret_len);
         gv_free(cluster->secret);
@@ -400,11 +402,12 @@ static void cluster_gossip_pull(GV_Cluster *cluster) {
 
     char *buf = (char *)gv_alloc(1 << 16);
     if (!buf) return;
+    GV_ShardRpcAuth auth = { cluster->secret, cluster->secret_len };
     for (size_t i = 0; i < npeers && !cluster->stop_requested; i++) {
         char host[256];
         uint16_t port;
         if (shard_rpc_split_addr(peers[i], host, sizeof(host), &port) != 0) continue;
-        if (shard_rpc_fetch_members_timeout(host, port, buf, 1 << 16, timeout) < 0) continue;
+        if (shard_rpc_fetch_members_auth(host, port, &auth, buf, 1 << 16, timeout) < 0) continue;
 
         pthread_rwlock_wrlock(&cluster->rwlock);
         NodeEntry *n = find_node_by_addr(cluster, peers[i]);
@@ -627,15 +630,15 @@ static size_t placement_find(const GV_Cluster *c, uint64_t shard, int *found) {
     return lo;
 }
 
-/** @brief Upsert shard -> node in the sorted placement (caller holds raft_lock). */
-static void placement_set(GV_Cluster *c, uint64_t shard, int node) {
+/** @brief Upsert shard -> node in the sorted placement (caller holds raft_lock); -1 on allocation failure. */
+static int placement_set(GV_Cluster *c, uint64_t shard, int node) {
     int found;
     size_t at = placement_find(c, shard, &found);
-    if (found) { c->placement[at].node = node; return; }
+    if (found) { c->placement[at].node = node; return 0; }
     if (c->placement_n == c->placement_cap) {
         size_t nc = c->placement_cap ? c->placement_cap * 2 : 64;
         Placement *np = (Placement *)gv_realloc(c->placement, nc * sizeof(Placement));
-        if (!np) return;
+        if (!np) return -1;
         c->placement = np;
         c->placement_cap = nc;
     }
@@ -643,20 +646,20 @@ static void placement_set(GV_Cluster *c, uint64_t shard, int node) {
     c->placement[at].shard = shard;
     c->placement[at].node = node;
     c->placement_n++;
+    return 0;
 }
 
-/* Apply a committed raft log entry to the replicated state machine. Runs on
- * every node under the raft lock (invoked from within raft_step/raft_tick). */
-static void cluster_raft_apply(void *ctx, uint64_t index, const void *data, size_t len) {
+/** @brief Apply a committed entry to the placement (raft_lock held); non-zero makes raft retry it. */
+static int cluster_raft_apply(void *ctx, uint64_t index, const void *data, size_t len) {
     (void)index;
     GV_Cluster *c = (GV_Cluster *)ctx;
     const uint8_t *b = (const uint8_t *)data;
-    if (len < CLUSTER_CMD_LEN || b[0] != CLUSTER_OP_ASSIGN_SHARD) return;
+    if (len < CLUSTER_CMD_LEN || b[0] != CLUSTER_OP_ASSIGN_SHARD) return 0;
     uint64_t shard;
     uint32_t node;
     memcpy(&shard, b + 1, 8);
     memcpy(&node, b + 9, 4);
-    placement_set(c, shard, (int)node);
+    return placement_set(c, shard, (int)node);
 }
 
 /** @brief Serialize the placement as [u64 count]([u64 shard][u32 node])*. Caller frees. */
@@ -917,6 +920,7 @@ int cluster_enable_raft(GV_Cluster *cluster, const char *const *addrs,
                         size_t n, int my_index) {
     if (!cluster || !addrs || n < 1 || my_index < 0 || (size_t)my_index >= n) return -1;
     if (!cluster->rpc_server || cluster->raft) return -1;
+    if (!cluster->secret && !cluster->config.allow_unauthenticated) return -1;
     if (cluster->config.raft_data_dir && !cluster->config.node_id) return -1;
 
     cluster->raft_addrs = (char **)gv_calloc(n, sizeof(char *));
@@ -963,7 +967,7 @@ int cluster_enable_raft(GV_Cluster *cluster, const char *const *addrs,
     raft_config_init(&cfg);
     GV_RaftCallbacks cb = {
         .send = raft_send_cb,
-        .apply = cluster_raft_apply,
+        .apply_checked = cluster_raft_apply,
         .persist_vote = cluster_raft_persist_vote,
         .persist_log = cluster_raft_persist_log,
         .truncate_log = cluster_raft_truncate_log,
@@ -1139,6 +1143,12 @@ int cluster_shard_route(GV_Cluster *cluster, uint64_t shard_id, char *addr, size
 
 int cluster_start(GV_Cluster *cluster) {
     if (!cluster) return -1;
+    if (cluster->config.listen_address && !cluster->secret &&
+        !cluster->config.allow_unauthenticated) {
+        fprintf(stderr, "[GV_Cluster] refusing to start: no cluster secret (cluster_set_secret, "
+                        "GV_CLUSTER_SECRET or allow_unauthenticated)\n");
+        return -1;
+    }
 
     pthread_rwlock_wrlock(&cluster->rwlock);
 
@@ -1182,7 +1192,14 @@ int cluster_start(GV_Cluster *cluster) {
         uint16_t port;
         if (shard_rpc_split_addr(cluster->config.listen_address, host,
                                  sizeof(host), &port) == 0) {
-            cluster->rpc_server = shard_rpc_serve(cluster->shard_mgr, host, port);
+            GV_ShardRpcConfig rc;
+            shard_rpc_config_init(&rc);
+            rc.bind_addr = host;
+            rc.port = port;
+            rc.secret = cluster->secret;
+            rc.secret_len = cluster->secret_len;
+            rc.allow_unauthenticated = cluster->config.allow_unauthenticated;
+            cluster->rpc_server = shard_rpc_serve_ex(cluster->shard_mgr, &rc);
             if (cluster->rpc_server) {
                 shard_rpc_set_members_provider(cluster->rpc_server,
                                                cluster_members_cb, cluster);
@@ -1391,8 +1408,9 @@ static int cluster_search_placement(GV_Cluster *c, const float *q, size_t dim, s
     }
     pthread_rwlock_unlock(&c->rwlock);
     int include_local = owns[c->raft_my_index];
-    int rc = shard_rpc_search_targets(c->shard_mgr, include_local, c->raft_my_index,
-                                      targets, nt, q, dim, k, dt, results, nodes);
+    GV_ShardRpcAuth auth = { c->secret, c->secret_len };
+    int rc = shard_rpc_search_targets_auth(c->shard_mgr, &auth, include_local, c->raft_my_index,
+                                           targets, nt, q, dim, k, dt, results, nodes);
     gv_free(targets);
     gv_free(owns);
     return rc;
@@ -1426,8 +1444,9 @@ int cluster_search_ex(GV_Cluster *cluster, const float *query_data, size_t dim,
         targets[nt].node_id = (int)shards[i].shard_id;
         nt++;
     }
-    rc = shard_rpc_search_targets(mgr, 1, 0, targets, nt, query_data, dim, k,
-                                  distance_type, results, result_nodes);
+    GV_ShardRpcAuth auth = { cluster->secret, cluster->secret_len };
+    rc = shard_rpc_search_targets_auth(mgr, &auth, 1, 0, targets, nt, query_data, dim, k,
+                                       distance_type, results, result_nodes);
     gv_free(targets);
     shard_free_list(shards, nshards);
     return rc;

@@ -245,11 +245,42 @@ static int test_config_with_seeds(void) {
     return 0;
 }
 
+/* Without a cluster secret a node with a listen address refuses to start unless
+ * allow_unauthenticated is set; a secret (env or cluster_set_secret) enables it. */
+static int test_start_requires_secret(void) {
+    unsetenv("GV_CLUSTER_SECRET");
+    GV_ClusterConfig cfg;
+    cluster_config_init(&cfg);
+    ASSERT(cfg.allow_unauthenticated == 0, "secure by default");
+    cfg.node_id = "secret-node";
+    cfg.listen_address = "127.0.0.1:0";
+    GV_Cluster *cluster = cluster_create(&cfg);
+    ASSERT(cluster != NULL, "create");
+    ASSERT(cluster_start(cluster) != 0, "start without a secret refused");
+    ASSERT(cluster_set_secret(cluster, "explicit-secret") == 0, "set secret");
+    ASSERT(cluster_start(cluster) == 0, "start with an explicit secret");
+    ASSERT(cluster_rpc_port(cluster) != 0, "listener running");
+    ASSERT(cluster_set_secret(cluster, "other") != 0, "secret is fixed while the listener runs");
+    cluster_stop(cluster);
+    cluster_destroy(cluster);
+
+    cfg.allow_unauthenticated = 1;
+    cluster = cluster_create(&cfg);
+    ASSERT(cluster != NULL, "create insecure");
+    ASSERT(cluster_start(cluster) == 0, "allow_unauthenticated starts without a secret");
+    cluster_stop(cluster);
+    cluster_destroy(cluster);
+    setenv("GV_CLUSTER_SECRET", "test-cluster-secret", 1);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 int main(void) {
+    setenv("GV_CLUSTER_SECRET", "test-cluster-secret", 1);
     TestCase tests[] = {
+        {"Testing start_requires_secret...", test_start_requires_secret},
         {"Testing config_init...",         test_config_init},
         {"Testing create_destroy...",      test_create_destroy},
         {"Testing destroy_null...",        test_destroy_null},
@@ -269,6 +300,7 @@ int main(void) {
     int passed = 0;
     for (int i = 0; i < n; i++) {
         if (tests[i].fn() == 0) { passed++; }
+        else fprintf(stderr, "%s FAILED\n", tests[i].name);
     }
     return passed == n ? 0 : 1;
 }

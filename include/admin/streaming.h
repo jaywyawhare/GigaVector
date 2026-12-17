@@ -13,6 +13,9 @@ extern "C" {
  * @brief Streaming data ingestion for GigaVector.
  *
  * Provides integration with message queues like Kafka for real-time vector ingestion.
+ * Only sources with a working backend can be created: Kafka needs a build with librdkafka
+ * and a reachable configuration; Pulsar, Redis and custom sources have no backend yet and
+ * stream_create rejects them.
  */
 
 struct GV_Database;
@@ -22,10 +25,11 @@ typedef struct GV_Database GV_Database;
  * @brief Stream source type.
  */
 typedef enum {
-    GV_STREAM_KAFKA = 0,            /**< Apache Kafka. */
-    GV_STREAM_PULSAR = 1,           /**< Apache Pulsar. */
-    GV_STREAM_REDIS = 2,            /**< Redis Streams. */
-    GV_STREAM_CUSTOM = 3            /**< Custom source. */
+    GV_STREAM_KAFKA = 0,            /**< Apache Kafka (requires a build with librdkafka). */
+    GV_STREAM_PULSAR = 1,           /**< Apache Pulsar (no backend; stream_create fails). */
+    GV_STREAM_REDIS = 2,            /**< Redis Streams (no backend; stream_create fails). */
+    GV_STREAM_CUSTOM = 3,           /**< Custom source (no backend; stream_create fails). */
+    GV_STREAM_TEST_SYNTHETIC = 4    /**< Test only: inserts deterministic synthetic vectors every batch. */
 } GV_StreamSource;
 
 /**
@@ -138,7 +142,7 @@ void stream_config_init(GV_StreamConfig *config);
  *
  * @param db Database to ingest vectors into.
  * @param config Stream configuration.
- * @return Stream consumer, or NULL on error.
+ * @return Stream consumer, or NULL on error or when the source has no working backend.
  */
 GV_StreamConsumer *stream_create(GV_Database *db, const GV_StreamConfig *config);
 
@@ -229,7 +233,10 @@ int stream_get_stats(GV_StreamConsumer *consumer, GV_StreamStats *stats);
 int stream_reset_stats(GV_StreamConsumer *consumer);
 
 /**
- * @brief Commit current offsets.
+ * @brief Commit offsets of messages that were ingested or permanently rejected.
+ *
+ * A message whose database insert failed is never committed; the consumer seeks back to it
+ * and retries it on the next batch.
  *
  * @param consumer Stream consumer.
  * @return 0 on success, -1 on error.

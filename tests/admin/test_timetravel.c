@@ -190,6 +190,30 @@ static int test_save_load(void) {
     return 0;
 }
 
+static int test_save_overwrite_and_bad_dir(void) {
+    char path_buf[512];
+    gv_test_make_temp_path(path_buf, sizeof(path_buf), "tmp_timetravel_ow", ".bin");
+    gv_test_remove_db(path_buf);
+
+    GV_TimeTravelManager *mgr = tt_create(NULL);
+    ASSERT(mgr != NULL, "create");
+    float vec[] = {1.0f, 2.0f};
+    tt_record_insert(mgr, 0, vec, 2);
+    ASSERT(tt_save(mgr, path_buf) == 0, "first save");
+    tt_record_insert(mgr, 1, vec, 2);
+    ASSERT(tt_save(mgr, path_buf) == 0, "overwrite save");
+    ASSERT(tt_save(mgr, "/nonexistent_gv_dir/x/tt.bin") == -1, "save into missing dir fails");
+    tt_destroy(mgr);
+
+    GV_TimeTravelManager *loaded = tt_load(path_buf);
+    ASSERT(loaded != NULL, "load after overwrite");
+    GV_VersionEntry entries[10];
+    ASSERT(tt_list_versions(loaded, entries, 10) == 2, "overwrite holds latest state");
+    tt_destroy(loaded);
+    gv_test_remove_db(path_buf);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -204,6 +228,7 @@ int main(void) {
         {"Testing list_versions...",     test_list_versions},
         {"Testing gc...",                test_gc},
         {"Testing save_load...",         test_save_load},
+        {"Testing save_overwrite...",    test_save_overwrite_and_bad_dir},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

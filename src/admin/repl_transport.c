@@ -10,6 +10,7 @@
 #include "storage/database.h"
 #include "storage/wal.h"
 #include "core/utils.h"
+#include "security/auth.h"
 #include "security/crypto.h"
 
 #include <stdlib.h>
@@ -25,6 +26,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -70,6 +72,7 @@ typedef struct PendingWal {
 typedef struct {
     int keyed;
     uint8_t key[REPL_MAC_LEN];
+    GV_HmacSha256Key hk;
     uint8_t send_dir, recv_dir;
     uint64_t send_seq, recv_seq;
 } ReplSession;
@@ -113,6 +116,8 @@ typedef struct {
 
 struct GV_ReplTransport {
     GV_ReplicationManager *mgr;
+    char *secret;
+    int allow_unauthenticated;
     int running;
     _Atomic int stop_requested;
     GV_ReplTransportHooks hooks;
@@ -151,33 +156,65 @@ static uint64_t read_u64_be(const uint8_t *buf) {
 
 #ifndef _WIN32
 
-static pthread_once_t repl_secret_once = PTHREAD_ONCE_INIT;
-static const char *repl_secret;
-
-/** Read GV_REPL_SECRET once; an unset or empty value disables replica auth. */
-static void repl_secret_load(void) {
-    const char *s = getenv("GV_REPL_SECRET");
-    repl_secret = (s && s[0] != '\0') ? s : NULL;
+/** @brief The replication secret resolved at start (explicit or GV_REPL_SECRET), or NULL when auth is off. */
+static const char *repl_shared_secret(const GV_ReplTransport *transport) {
+    return transport->secret;
 }
 
-/** Return the replication shared secret, or NULL when replica auth is off. */
-static const char *repl_shared_secret(void) {
-    pthread_once(&repl_secret_once, repl_secret_load);
-    return repl_secret;
+/** @brief Write every byte of @p iov without raising SIGPIPE, retrying short writes; 0 or -1. */
+static int repl_writev_all(int fd, struct iovec *iov, int cnt) {
+    int is_sock = 1;
+#ifndef MSG_NOSIGNAL
+    gv_net_nosigpipe(fd);
+#endif
+    while (cnt > 0) {
+        ssize_t n;
+        if (is_sock) {
+            struct msghdr mh;
+            memset(&mh, 0, sizeof(mh));
+            mh.msg_iov = iov;
+            mh.msg_iovlen = (size_t)cnt;
+#ifdef MSG_NOSIGNAL
+            n = sendmsg(fd, &mh, MSG_NOSIGNAL);
+#else
+            n = sendmsg(fd, &mh, 0);
+#endif
+            if (n < 0 && errno == ENOTSOCK) { is_sock = 0; continue; }
+        } else {
+            n = writev(fd, iov, cnt);
+        }
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        if (n == 0) return -1;
+        size_t left = (size_t)n;
+        while (cnt > 0 && left >= iov->iov_len) { left -= iov->iov_len; iov++; cnt--; }
+        if (cnt > 0) {
+            iov->iov_base = (uint8_t *)iov->iov_base + left;
+            iov->iov_len -= left;
+        }
+    }
+    return 0;
+}
+
+/** @brief Send one frame: header, @p payload and, when @p mac is non-NULL, a trailing MAC. */
+static int repl_send_frame(int fd, uint8_t msg_type, uint32_t request_id,
+                           const uint8_t *payload, size_t payload_len, const uint8_t *mac) {
+    size_t body = payload_len + (mac ? REPL_MAC_LEN : 0);
+    if (body > REPL_MAX_MSG_BYTES - 5) return -1;
+    uint8_t header[9];
+    gv_put_u32_be(header, (uint32_t)(5 + body));
+    header[4] = msg_type;
+    gv_put_u32_be(header + 5, request_id);
+    struct iovec iov[3];
+    int n = 0;
+    iov[n].iov_base = header; iov[n].iov_len = sizeof(header); n++;
+    if (payload_len && payload) { iov[n].iov_base = (void *)payload; iov[n].iov_len = payload_len; n++; }
+    if (mac) { iov[n].iov_base = (void *)mac; iov[n].iov_len = REPL_MAC_LEN; n++; }
+    return repl_writev_all(fd, iov, n);
 }
 
 static int repl_send_message(int fd, uint8_t msg_type, uint32_t request_id,
                              const uint8_t *payload, size_t payload_len) {
-    uint32_t length = (uint32_t)(5 + payload_len);
-    uint8_t header[9];
-    gv_put_u32_be(header, length);
-    header[4] = msg_type;
-    gv_put_u32_be(header + 5, request_id);
-    if (gv_net_write_all(fd, header, 9) != 0) return -1;
-    if (payload_len > 0 && payload) {
-        if (gv_net_write_all(fd, payload, payload_len) != 0) return -1;
-    }
-    return 0;
+    return repl_send_frame(fd, msg_type, request_id, payload, payload_len, NULL);
 }
 
 static int repl_recv_message(int fd, uint8_t *msg_type, uint32_t *request_id,
@@ -228,20 +265,27 @@ static void shared_frame_release(SharedFrame *f) {
     if (f && atomic_fetch_sub(&f->refs, 1) == 1) gv_free(f);
 }
 
-/** @brief MAC of one frame under the session key. */
-static int repl_frame_mac(const ReplSession *s, uint8_t dir, uint64_t seq, uint8_t msg_type,
-                          uint32_t request_id, const uint8_t *payload, size_t payload_len,
-                          uint8_t *mac) {
-    uint8_t *buf = (uint8_t *)gv_alloc(14 + payload_len);
-    if (!buf) return -1;
-    buf[0] = dir;
-    write_u64_be(buf + 1, seq);
-    buf[9] = msg_type;
-    gv_put_u32_be(buf + 10, request_id);
-    if (payload_len) memcpy(buf + 14, payload, payload_len);
-    int rc = crypto_hmac_sha256(s->key, sizeof(s->key), buf, 14 + payload_len, mac);
-    gv_free(buf);
-    return rc;
+/** @brief Derive the cached HMAC key schedule from the session key and wipe the raw key. */
+static void repl_session_key_ready(ReplSession *s) {
+    auth_hmac_sha256_key(&s->hk, s->key, sizeof(s->key));
+    memset(s->key, 0, sizeof(s->key));
+    s->keyed = 1;
+}
+
+/** @brief MAC of one frame under the cached session key schedule, streamed without copying. */
+static void repl_frame_mac(const ReplSession *s, uint8_t dir, uint64_t seq, uint8_t msg_type,
+                           uint32_t request_id, const uint8_t *payload, size_t payload_len,
+                           uint8_t *mac) {
+    uint8_t hdr[14];
+    hdr[0] = dir;
+    write_u64_be(hdr + 1, seq);
+    hdr[9] = msg_type;
+    gv_put_u32_be(hdr + 10, request_id);
+    GV_Sha256Ctx work;
+    auth_hmac_sha256_begin(&s->hk, &work);
+    auth_sha256_update(&work, hdr, sizeof(hdr));
+    if (payload_len) auth_sha256_update(&work, payload, payload_len);
+    auth_hmac_sha256_end(&s->hk, &work, mac);
 }
 
 static int repl_transport_send(GV_ReplTransport *transport, ReplSession *sess, int fd,
@@ -255,14 +299,11 @@ static int repl_transport_send(GV_ReplTransport *transport, ReplSession *sess, i
     }
     if (!sess || !sess->keyed)
         return repl_send_message(fd, msg_type, request_id, payload, payload_len);
-    uint8_t *out = (uint8_t *)gv_alloc(payload_len + REPL_MAC_LEN);
-    if (!out) return -1;
-    if (payload_len) memcpy(out, payload, payload_len);
-    int rc = repl_frame_mac(sess, sess->send_dir, sess->send_seq, msg_type, request_id,
-                            payload, payload_len, out + payload_len);
-    if (rc == 0) rc = repl_send_message(fd, msg_type, request_id, out, payload_len + REPL_MAC_LEN);
+    uint8_t mac[REPL_MAC_LEN];
+    repl_frame_mac(sess, sess->send_dir, sess->send_seq, msg_type, request_id,
+                   payload, payload_len, mac);
+    int rc = repl_send_frame(fd, msg_type, request_id, payload, payload_len, mac);
     if (rc == 0) sess->send_seq++;
-    gv_free(out);
     return rc;
 }
 
@@ -273,11 +314,12 @@ static int repl_transport_recv(GV_ReplTransport *transport, ReplSession *sess, i
         return -1;
     }
     if (sess && sess->keyed) {
-        uint8_t want[REPL_MAC_LEN];
+        uint8_t want[REPL_MAC_LEN] = {0};
         size_t body = *payload_len >= REPL_MAC_LEN ? *payload_len - REPL_MAC_LEN : 0;
-        if (*payload_len < REPL_MAC_LEN ||
+        if (*payload_len >= REPL_MAC_LEN)
             repl_frame_mac(sess, sess->recv_dir, sess->recv_seq, *msg_type, *request_id,
-                           *payload, body, want) != 0 ||
+                           *payload, body, want);
+        if (*payload_len < REPL_MAC_LEN ||
             crypto_constant_time_compare(want, *payload + body, REPL_MAC_LEN) != 0) {
             gv_free(*payload);
             *payload = NULL;
@@ -514,7 +556,7 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
     gv_free(payload);
     payload = NULL;
 
-    const char *secret = repl_shared_secret();
+    const char *secret = repl_shared_secret(transport);
     uint8_t chal[REPL_NONCE_LEN + 1];
     if (gv_secure_random_bytes(snonce, sizeof(snonce)) != 0) {
         repl_release_fd(transport, tslot, fd);
@@ -550,7 +592,7 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
         repl_release_fd(transport, tslot, fd);
         return;
     }
-    sess.keyed = secret != NULL;
+    if (secret) repl_session_key_ready(&sess);
 
     uint64_t catchup_from = 0;
     replication_replica_handshake(mgr, node_id, &catchup_from);
@@ -811,7 +853,7 @@ static void *repl_follower_thread_func(void *arg) {
         if (!node_id) node_id = "follower";
         size_t nid_len = strlen(node_id);
         if (nid_len >= 256) nid_len = 255;
-        const char *secret = repl_shared_secret();
+        const char *secret = repl_shared_secret(transport);
         ReplSession sess;
         memset(&sess, 0, sizeof(sess));
         sess.send_dir = 'F';
@@ -855,7 +897,7 @@ static void *repl_follower_thread_func(void *arg) {
                      repl_auth_mac(secret, "gv-repl-server", cnonce, snonce, nid, want) == 0 &&
                      crypto_constant_time_compare(want, payload, REPL_MAC_LEN) == 0 &&
                      repl_auth_mac(secret, "gv-repl-session", cnonce, snonce, NULL, sess.key) == 0;
-                sess.keyed = ok;
+                if (ok) repl_session_key_ready(&sess);
             }
         }
         gv_free(payload);
@@ -1012,9 +1054,30 @@ GV_ReplTransport *repl_transport_create(GV_ReplicationManager *mgr) {
     return t;
 }
 
+/** @brief Replace the stored secret with a copy of @p secret (NULL or empty clears it). */
+static int repl_store_secret(GV_ReplTransport *transport, const char *secret) {
+    if (transport->secret) {
+        memset(transport->secret, 0, strlen(transport->secret));
+        gv_free(transport->secret);
+        transport->secret = NULL;
+    }
+    if (!secret || !secret[0]) return 0;
+    transport->secret = gv_dup_cstr(secret);
+    return transport->secret ? 0 : -1;
+}
+
+int repl_transport_set_auth(GV_ReplTransport *transport, const char *secret,
+                            int allow_unauthenticated) {
+    if (!transport || transport->running) return -1;
+    if (repl_store_secret(transport, secret) != 0) return -1;
+    transport->allow_unauthenticated = allow_unauthenticated ? 1 : 0;
+    return 0;
+}
+
 void repl_transport_destroy(GV_ReplTransport *transport) {
     if (!transport) return;
     repl_transport_stop(transport);
+    repl_store_secret(transport, NULL);
 #ifndef _WIN32
     pthread_mutex_destroy(&transport->conn_mutex);
     pthread_mutex_destroy(&transport->hooks_mutex);
@@ -1024,12 +1087,23 @@ void repl_transport_destroy(GV_ReplTransport *transport) {
 
 int repl_transport_start(GV_ReplTransport *transport) {
     if (!transport || !transport->mgr || transport->running) return -1;
-    atomic_store(&transport->stop_requested, 0);
-    transport->running = 1;
 
 #ifndef _WIN32
     GV_ReplicationManager *mgr = transport->mgr;
     const GV_ReplicationConfig *cfg = replication_get_config(mgr);
+    if (!transport->secret && repl_store_secret(transport, getenv("GV_REPL_SECRET")) != 0)
+        return -1;
+    if (cfg && (cfg->listen_address || cfg->leader_address) && !transport->secret &&
+        !transport->allow_unauthenticated) {
+        fprintf(stderr, "[GV_Repl] refusing to start the TCP transport: no replication secret "
+                        "(GV_REPL_SECRET or allow_unauthenticated)\n");
+        return -1;
+    }
+#endif
+    atomic_store(&transport->stop_requested, 0);
+    transport->running = 1;
+
+#ifndef _WIN32
     GV_ReplicationRole role = replication_get_role_for_transport(mgr);
     if (role == GV_REPL_LEADER || (cfg && cfg->leader_address == NULL)) {
         if (repl_start_leader_listener(transport) != 0) {

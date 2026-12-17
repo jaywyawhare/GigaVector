@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 
 #define VIRTUAL_NODES_DEFAULT 150
@@ -45,8 +46,10 @@ struct GV_ShardManager {
     /* Rebalancing state */
     int rebalancing;
     double rebalance_progress;
+    _Atomic uint64_t cancel_gen;
 
     pthread_rwlock_t rwlock;
+    pthread_mutex_t migrate_mutex;
 };
 
 static const GV_ShardConfig DEFAULT_CONFIG = {
@@ -134,6 +137,11 @@ GV_ShardManager *shard_manager_create(const GV_ShardConfig *config) {
         gv_free(mgr);
         return NULL;
     }
+    if (pthread_mutex_init(&mgr->migrate_mutex, NULL) != 0) {
+        pthread_rwlock_destroy(&mgr->rwlock);
+        gv_free(mgr);
+        return NULL;
+    }
 
     return mgr;
 }
@@ -147,6 +155,7 @@ void shard_manager_destroy(GV_ShardManager *mgr) {
 
     gv_free(mgr->shards);
     gv_free(mgr->ring);
+    pthread_mutex_destroy(&mgr->migrate_mutex);
     pthread_rwlock_destroy(&mgr->rwlock);
     gv_free(mgr);
 }
@@ -333,15 +342,6 @@ int shard_set_state(GV_ShardManager *mgr, uint32_t shard_id, GV_ShardState state
     return -1;
 }
 
-/**
- * @brief Internal structure for tracking rebalance moves.
- */
-typedef struct {
-    uint32_t from_shard;
-    uint32_t to_shard;
-    size_t count;
-} RebalanceMove;
-
 /** @brief Move one vector with its metadata from @p from_db to @p to_db. */
 static int migrate_vector_at_index(GV_Database *from_db, GV_Database *to_db, size_t idx,
                                    size_t *out_new_index) {
@@ -398,76 +398,87 @@ static int migrate_vector_at_index(GV_Database *from_db, GV_Database *to_db, siz
     return db_delete_vector_by_index(from_db, idx);
 }
 
+/** @brief Resolve both shards' local databases under the manager read lock; 0 if usable for migration. */
+static int lookup_migration_dbs(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to_shard,
+                                GV_Database **from_db, GV_Database **to_db) {
+    *from_db = NULL;
+    *to_db = NULL;
+    pthread_rwlock_rdlock(&mgr->rwlock);
+    for (size_t i = 0; i < mgr->shard_count; i++) {
+        if (mgr->shards[i].shard_id == from_shard) *from_db = mgr->shards[i].local_db;
+        if (mgr->shards[i].shard_id == to_shard) *to_db = mgr->shards[i].local_db;
+    }
+    pthread_rwlock_unlock(&mgr->rwlock);
+    if (!*from_db || !*to_db || *from_db == *to_db ||
+        database_dimension(*from_db) != database_dimension(*to_db)) {
+        return -1;
+    }
+    return 0;
+}
+
+/** @brief Refresh the cached live vector counts of two shards under the write lock. */
+static void refresh_shard_counts(GV_ShardManager *mgr, uint32_t a, uint32_t b) {
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    for (size_t i = 0; i < mgr->shard_count; i++) {
+        ShardEntry *e = &mgr->shards[i];
+        if ((e->shard_id == a || e->shard_id == b) && e->local_db) {
+            e->vector_count = database_live_count(e->local_db);
+        }
+    }
+    pthread_rwlock_unlock(&mgr->rwlock);
+}
+
 int shard_migrate_vector_at(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to_shard,
                             size_t vector_index, size_t *out_new_index) {
     if (!mgr) return -1;
-    /* Guard shards[] lookup and vector_count writes against concurrent shard
-     * add/remove (which reorder/compact the array). The per-DB migration below
-     * takes each database's own lock, independent of mgr->rwlock. */
-    pthread_rwlock_wrlock(&mgr->rwlock);
 
-    ShardEntry *from = NULL;
-    ShardEntry *to = NULL;
-    for (size_t i = 0; i < mgr->shard_count; i++) {
-        if (mgr->shards[i].shard_id == from_shard) from = &mgr->shards[i];
-        if (mgr->shards[i].shard_id == to_shard) to = &mgr->shards[i];
+    GV_Database *from_db, *to_db;
+    if (lookup_migration_dbs(mgr, from_shard, to_shard, &from_db, &to_db) != 0) return -1;
+
+    /* migrate_mutex serializes movers so one slot is never copied twice; searches only need rwlock. */
+    pthread_mutex_lock(&mgr->migrate_mutex);
+    int rc = -1;
+    if (database_is_deleted(from_db, vector_index) == 0) {
+        rc = migrate_vector_at_index(from_db, to_db, vector_index, out_new_index);
     }
+    pthread_mutex_unlock(&mgr->migrate_mutex);
 
-    int rc = 0;
-    if (!from || !to || !from->local_db || !to->local_db ||
-        database_dimension(from->local_db) != database_dimension(to->local_db) ||
-        vector_index >= database_count(from->local_db) ||
-        migrate_vector_at_index(from->local_db, to->local_db, vector_index, out_new_index) != 0) {
-        rc = -1;
-    } else {
-        from->vector_count = database_count(from->local_db);
-        to->vector_count = database_count(to->local_db);
-    }
-
-    pthread_rwlock_unlock(&mgr->rwlock);
+    refresh_shard_counts(mgr, from_shard, to_shard);
     return rc;
 }
 
-/**
- * @brief Perform actual vector migration between local shards.
- */
+/** @brief Move up to @p count live vectors, newest slot first; stops early when the cancel generation moves past @p gen. */
+static int migrate_vectors_gen(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to_shard,
+                               size_t count, int check_cancel, uint64_t gen) {
+    GV_Database *from_db, *to_db;
+    if (lookup_migration_dbs(mgr, from_shard, to_shard, &from_db, &to_db) != 0) return -1;
+
+    size_t migrated = 0;
+    pthread_mutex_lock(&mgr->migrate_mutex);
+    size_t slot = database_count(from_db);
+    while (migrated < count && slot > 0) {
+        if (check_cancel && atomic_load(&mgr->cancel_gen) != gen) break;
+        slot--;
+        int deleted = database_is_deleted(from_db, slot);
+        if (deleted < 0) {
+            size_t n = database_count(from_db);
+            if (n > slot) break;
+            slot = n;
+            continue;
+        }
+        if (deleted) continue;
+        if (migrate_vector_at_index(from_db, to_db, slot, NULL) != 0) break;
+        migrated++;
+    }
+    pthread_mutex_unlock(&mgr->migrate_mutex);
+
+    refresh_shard_counts(mgr, from_shard, to_shard);
+    return (int)migrated;
+}
+
 int shard_migrate_vectors(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to_shard, size_t count) {
     if (!mgr) return -1;
-    pthread_rwlock_wrlock(&mgr->rwlock);
-
-    ShardEntry *from = NULL;
-    ShardEntry *to = NULL;
-    for (size_t i = 0; i < mgr->shard_count; i++) {
-        if (mgr->shards[i].shard_id == from_shard) from = &mgr->shards[i];
-        if (mgr->shards[i].shard_id == to_shard) to = &mgr->shards[i];
-    }
-
-    if (!from || !to || !from->local_db || !to->local_db ||
-        database_dimension(from->local_db) != database_dimension(to->local_db)) {
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;  /* missing DBs or dimension mismatch */
-    }
-
-    /* Migrate vectors one at a time (could be batched for efficiency) */
-    size_t migrated = 0;
-    size_t from_count = database_count(from->local_db);
-
-    for (size_t i = 0; i < count && from_count > 0; i++) {
-        size_t idx = from_count - 1;
-
-        if (migrate_vector_at_index(from->local_db, to->local_db, idx, NULL) != 0) {
-            break;
-        }
-
-        migrated++;
-        from_count = database_count(from->local_db);
-
-        from->vector_count = from_count;
-        to->vector_count = database_count(to->local_db);
-    }
-
-    pthread_rwlock_unlock(&mgr->rwlock);
-    return (int)migrated;
+    return migrate_vectors_gen(mgr, from_shard, to_shard, count, 0, 0);
 }
 
 int shard_rebalance_start(GV_ShardManager *mgr) {
@@ -482,12 +493,15 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
 
     mgr->rebalancing = 1;
     mgr->rebalance_progress = 0.0;
+    uint64_t gen = atomic_load(&mgr->cancel_gen);
 
-    /* Calculate total vectors and target per shard */
     uint64_t total_vectors = 0;
     size_t active_shards = 0;
 
     for (size_t i = 0; i < mgr->shard_count; i++) {
+        if (mgr->shards[i].local_db) {
+            mgr->shards[i].vector_count = database_live_count(mgr->shards[i].local_db);
+        }
         if (mgr->shards[i].state == GV_SHARD_ACTIVE) {
             total_vectors += mgr->shards[i].vector_count;
             active_shards++;
@@ -549,7 +563,8 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
     pthread_rwlock_unlock(&mgr->rwlock);
 
     /* Perform actual migrations (outside lock for long operations) */
-    for (size_t o = 0; o < over_count && under_count > 0; o++) {
+    int cancelled = 0;
+    for (size_t o = 0; o < over_count && under_count > 0 && !cancelled; o++) {
         size_t over_idx = overloaded[o];
         int64_t to_move = excess[over_idx] - (int64_t)tolerance;
 
@@ -561,10 +576,8 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
 
             size_t move_count = (size_t)(to_move < can_receive ? to_move : can_receive);
 
-            int migrated = shard_migrate_vectors(mgr,
-                ids[over_idx],
-                ids[under_idx],
-                move_count);
+            int migrated = migrate_vectors_gen(mgr, ids[over_idx], ids[under_idx], move_count, 1, gen);
+            if (atomic_load(&mgr->cancel_gen) != gen) cancelled = 1;
 
             if (migrated > 0) {
                 excess[over_idx] -= migrated;
@@ -585,7 +598,7 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
     /* Mark rebalancing complete */
     pthread_rwlock_wrlock(&mgr->rwlock);
     mgr->rebalancing = 0;
-    mgr->rebalance_progress = 1.0;
+    if (!cancelled) mgr->rebalance_progress = 1.0;
     pthread_rwlock_unlock(&mgr->rwlock);
 
     gv_free(overloaded);
@@ -610,10 +623,7 @@ int shard_rebalance_status(GV_ShardManager *mgr, double *progress) {
 int shard_rebalance_cancel(GV_ShardManager *mgr) {
     if (!mgr) return -1;
 
-    pthread_rwlock_wrlock(&mgr->rwlock);
-    mgr->rebalancing = 0;
-    pthread_rwlock_unlock(&mgr->rwlock);
-
+    atomic_fetch_add(&mgr->cancel_gen, 1);
     return 0;
 }
 
@@ -625,7 +635,7 @@ int shard_attach_local(GV_ShardManager *mgr, uint32_t shard_id, GV_Database *db)
     for (size_t i = 0; i < mgr->shard_count; i++) {
         if (mgr->shards[i].shard_id == shard_id) {
             mgr->shards[i].local_db = db;
-            mgr->shards[i].vector_count = database_count(db);
+            mgr->shards[i].vector_count = database_live_count(db);
             pthread_rwlock_unlock(&mgr->rwlock);
             return 0;
         }

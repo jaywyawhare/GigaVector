@@ -61,12 +61,18 @@ static int test_create_custom(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    const GV_StreamSource no_backend[] = {GV_STREAM_CUSTOM, GV_STREAM_PULSAR, GV_STREAM_REDIS};
+    for (size_t i = 0; i < sizeof(no_backend) / sizeof(no_backend[0]); i++) {
+        cfg.source = no_backend[i];
+        GV_StreamConsumer *consumer = stream_create(db, &cfg);
+        ASSERT(consumer == NULL, "sources without a backend must be rejected");
+    }
 
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
-    ASSERT(consumer != NULL, "stream_create with CUSTOM source should succeed");
-
+    ASSERT(consumer != NULL, "stream_create with the test synthetic source should succeed");
     stream_destroy(consumer);
+
     db_close(db);
     cleanup();
     return 0;
@@ -79,7 +85,10 @@ static int test_create_kafka(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_KAFKA;
+    ASSERT(cfg.source == GV_STREAM_KAFKA, "default source is Kafka");
+    ASSERT(stream_create(db, &cfg) == NULL, "Kafka without brokers/topic must be rejected");
+    ASSERT(stream_create(db, NULL) == NULL, "default config has no brokers and must be rejected");
+
     cfg.kafka.brokers = "localhost:9092";
     cfg.kafka.topic = "test-vectors";
     cfg.kafka.consumer_group = "gv-test-group";
@@ -87,7 +96,11 @@ static int test_create_kafka(void) {
     cfg.kafka.start_offset = -1;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
-    ASSERT(consumer != NULL, "stream_create with KAFKA source should succeed");
+#ifdef HAVE_RDKAFKA
+    ASSERT(consumer != NULL, "stream_create with KAFKA source should succeed with librdkafka");
+#else
+    ASSERT(consumer == NULL, "stream_create with KAFKA source must fail without librdkafka");
+#endif
 
     stream_destroy(consumer);
     db_close(db);
@@ -107,7 +120,7 @@ static int test_get_state_initial(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
@@ -128,7 +141,7 @@ static int test_get_stats_initial(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
@@ -156,7 +169,7 @@ static int test_set_handler(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
@@ -177,7 +190,7 @@ static int test_set_extractor(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
@@ -198,7 +211,7 @@ static int test_start_stop(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
@@ -206,7 +219,7 @@ static int test_start_stop(void) {
     int rc = stream_start(consumer);
     ASSERT(rc == 0, "stream_start should succeed");
 
-    /* CUSTOM source thread may exit quickly - state could be RUNNING or STOPPED */
+    /* The synthetic source thread may exit quickly - state could be RUNNING or STOPPED */
     GV_StreamState state = stream_get_state(consumer);
     ASSERT(state == GV_STREAM_RUNNING || state == GV_STREAM_STOPPED || state == GV_STREAM_ERROR,
            "state after start should be RUNNING, STOPPED, or ERROR");
@@ -227,7 +240,7 @@ static int test_pause_resume(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
@@ -235,12 +248,12 @@ static int test_pause_resume(void) {
     int rc = stream_start(consumer);
     ASSERT(rc == 0, "start");
 
-    /* CUSTOM source thread may exit quickly, so pause/resume may or may not
+    /* The synthetic source thread may exit quickly, so pause/resume may or may not
        transition states. We just verify no crash and valid return codes. */
     rc = stream_pause(consumer);
     /* rc == 0 means paused, non-zero means already stopped - both OK */
 
-    /* wait up to 200ms for pause to take effect */
+    /* Pause takes effect at the next batch boundary; allow slow (sanitized) batches. */
     int waited = 0;
     GV_StreamState state;
     do {
@@ -248,7 +261,7 @@ static int test_pause_resume(void) {
         if (state != GV_STREAM_RUNNING) break;
         usleep(10000); /* 10ms */
         waited += 10;
-    } while (waited < 200);
+    } while (waited < 5000);
 
     ASSERT(state == GV_STREAM_PAUSED || state == GV_STREAM_STOPPED || state == GV_STREAM_ERROR,
            "state after pause should be PAUSED, STOPPED, or ERROR");
@@ -275,7 +288,7 @@ static int test_commit(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
@@ -297,7 +310,7 @@ static int test_seek_operations(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
@@ -327,7 +340,7 @@ static int test_reset_stats(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
 
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
@@ -347,6 +360,43 @@ static int test_reset_stats(void) {
     return 0;
 }
 
+static int reject_all_handler(const GV_StreamMessage *msg, void *user_data) {
+    (void)msg;
+    (void)user_data;
+    return 1;
+}
+
+static int test_rejected_messages_not_ingested(void) {
+    cleanup();
+    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "database open");
+
+    GV_StreamConfig cfg;
+    stream_config_init(&cfg);
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
+    cfg.batch_size = 5;
+    cfg.batch_timeout_ms = 20;
+
+    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    ASSERT(consumer != NULL, "create");
+    ASSERT(stream_set_handler(consumer, reject_all_handler, NULL) == 0, "set handler");
+    ASSERT(stream_start(consumer) == 0, "start");
+    usleep(100000);
+    ASSERT(stream_stop(consumer) == 0, "stop");
+
+    GV_StreamStats stats;
+    ASSERT(stream_get_stats(consumer, &stats) == 0, "stats");
+    ASSERT(stats.messages_received > 0, "messages were generated");
+    ASSERT(stats.vectors_ingested == 0, "rejected messages are not ingested");
+    ASSERT(stats.messages_failed == stats.messages_received, "every message counted as failed");
+    ASSERT(database_count(db) == 0, "database untouched");
+
+    stream_destroy(consumer);
+    db_close(db);
+    cleanup();
+    return 0;
+}
+
 static int test_actual_ingestion(void) {
     cleanup();
     GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
@@ -354,7 +404,7 @@ static int test_actual_ingestion(void) {
 
     GV_StreamConfig cfg;
     stream_config_init(&cfg);
-    cfg.source = GV_STREAM_CUSTOM;
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
     cfg.batch_size = 10;
     cfg.batch_timeout_ms = 50;
 
@@ -417,6 +467,7 @@ TestCase tests[] = {
         {"Testing seek_operations...",  test_seek_operations},
         {"Testing reset_stats...",       test_reset_stats},
         {"Testing actual_ingestion...",  test_actual_ingestion},
+        {"Testing rejected_messages_not_ingested...", test_rejected_messages_not_ingested},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

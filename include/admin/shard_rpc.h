@@ -9,6 +9,14 @@
  *
  * Wire format is a fixed binary frame; a cluster is assumed homogeneous
  * (matching float/size endianness), as is typical for internal DB RPC.
+ *
+ * Authentication: when the listener has a shared secret (config or the
+ * GV_CLUSTER_SECRET environment variable) every search and membership request
+ * runs a challenge-response: the server sends a random nonce, the client MACs
+ * the request with HMAC-SHA256 over both nonces, and the server MACs its reply
+ * the same way. Every raft frame must end with HMAC-SHA256(secret, preceding
+ * bytes) or the link is dropped. A listener without a secret only starts when
+ * allow_unauthenticated is set explicitly.
  */
 
 #ifndef GIGAVECTOR_GV_SHARD_RPC_H
@@ -27,12 +35,40 @@ extern "C" {
 typedef struct GV_ShardManager GV_ShardManager;
 typedef struct GV_ShardRpcServer GV_ShardRpcServer;
 
+/** Listener settings for shard_rpc_serve_ex(). */
+typedef struct {
+    const char *bind_addr;          /**< IPv4 address to bind; NULL or "" binds 127.0.0.1. */
+    uint16_t port;                  /**< Port to bind (0 = ephemeral). */
+    const unsigned char *secret;    /**< Shared cluster secret; NULL falls back to GV_CLUSTER_SECRET. */
+    size_t secret_len;              /**< Length of @c secret in bytes. */
+    int allow_unauthenticated;      /**< INSECURE opt-in: serve without any secret (default 0 refuses to start). */
+    uint32_t lane_idle_timeout_ms;  /**< Close a raft link that stays silent this long (0 = 60000). */
+} GV_ShardRpcConfig;
+
+/** Client credentials for the *_auth calls; a NULL or empty secret falls back to GV_CLUSTER_SECRET. */
+typedef struct {
+    const unsigned char *secret;    /**< Shared cluster secret. */
+    size_t secret_len;              /**< Length of @c secret in bytes. */
+} GV_ShardRpcAuth;
+
+/** @brief Fill @p cfg with defaults (loopback, ephemeral port, no secret, authentication required). */
+void shard_rpc_config_init(GV_ShardRpcConfig *cfg);
+
+/**
+ * @brief Start a listener with explicit settings.
+ * @return Server handle, or NULL on error or when no secret is available and
+ *         allow_unauthenticated is not set.
+ */
+GV_ShardRpcServer *shard_rpc_serve_ex(GV_ShardManager *mgr, const GV_ShardRpcConfig *cfg);
+
 /**
  * @brief Start a search-serving listener bound to a shard manager.
  *
  * A worker pool answers requests with shard_search() over @p mgr's local shards;
  * raft links get a dedicated thread each. Pass port 0 to bind an ephemeral port
- * (retrieve it with shard_rpc_server_port()).
+ * (retrieve it with shard_rpc_server_port()). The secret comes from
+ * GV_CLUSTER_SECRET; without it the call fails (use shard_rpc_serve_ex() with
+ * allow_unauthenticated to opt out).
  *
  * @return Server handle, or NULL on error.
  */
@@ -65,6 +101,10 @@ int shard_rpc_fetch_members(const char *host, uint16_t port,
 /** @brief shard_rpc_fetch_members() with an explicit connect/IO timeout in milliseconds. */
 int shard_rpc_fetch_members_timeout(const char *host, uint16_t port,
                                     char *out, size_t out_sz, uint32_t timeout_ms);
+
+/** @brief shard_rpc_fetch_members_timeout() with explicit credentials (@p auth may be NULL). */
+int shard_rpc_fetch_members_auth(const char *host, uint16_t port, const GV_ShardRpcAuth *auth,
+                                 char *out, size_t out_sz, uint32_t timeout_ms);
 
 /** @brief Handler for an inbound raft message payload. */
 typedef void (*GV_RaftMsgHandler)(const void *bytes, size_t len, void *ctx);
@@ -128,6 +168,11 @@ int shard_rpc_search(const char *host, uint16_t port,
                      const float *query, size_t dim, size_t k,
                      GV_DistanceType distance_type, GV_SearchResult *results);
 
+/** @brief shard_rpc_search() with explicit credentials (@p auth may be NULL). */
+int shard_rpc_search_auth(const char *host, uint16_t port, const GV_ShardRpcAuth *auth,
+                          const float *query, size_t dim, size_t k,
+                          GV_DistanceType distance_type, GV_SearchResult *results);
+
 /**
  * @brief Distributed k-NN across a shard manager's local AND remote shards.
  *
@@ -170,6 +215,14 @@ int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_
                              const float *query, size_t dim, size_t k,
                              GV_DistanceType distance_type,
                              GV_SearchResult *results, int *result_nodes);
+
+/** @brief shard_rpc_search_targets() with explicit credentials (@p auth may be NULL). */
+int shard_rpc_search_targets_auth(GV_ShardManager *mgr, const GV_ShardRpcAuth *auth,
+                                  int include_local, int local_node_id,
+                                  const GV_ShardRpcTarget *targets, size_t n_targets,
+                                  const float *query, size_t dim, size_t k,
+                                  GV_DistanceType distance_type,
+                                  GV_SearchResult *results, int *result_nodes);
 
 #ifdef __cplusplus
 }

@@ -476,6 +476,7 @@ typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 int main(void) {
+    setenv("GV_CLUSTER_SECRET", "test-cluster-membership-secret", 1);
     TestCase tests[] = {
         {"Testing two_node_discovery...", test_two_node_discovery},
         {"Testing gossip_discovery...", test_gossip_discovery},
