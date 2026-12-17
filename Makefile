@@ -6,10 +6,10 @@ UNAME_M := $(shell uname -m)
 
 cc_flag = $(shell $(CC) $(1) -x c -c /dev/null -o /dev/null >/dev/null 2>&1 && echo $(1))
 
-BASE_CFLAGS := -O3 -g -Wall -Wextra -Wimplicit-fallthrough -Wformat-truncation -MMD -Iinclude -pthread -fPIC \
+BASE_CFLAGS := -std=gnu11 -O3 -g -Wall -Wextra -Wimplicit-fallthrough -Wformat-truncation -MMD -MP -Iinclude -pthread -fPIC \
                $(call cc_flag,-fno-semantic-interposition)
 
-GV_SIMD ?= native
+GV_SIMD ?= portable
 ifneq ($(filter x86_64 amd64 i386 i686,$(UNAME_M)),)
   SIMD_PORTABLE_FLAGS := -msse4.2 -mpopcnt -mtune=generic
   SIMD_AVX2_FLAGS     := -mavx2 -mfma
@@ -45,6 +45,18 @@ ifeq ($(origin OPENSSL_LIBS),undefined)
   OPENSSL_LIBS := $(if $(OPENSSL_FLAGS),$(or $(shell pkg-config --libs openssl 2>/dev/null),-lssl -lcrypto),)
 endif
 ONNX_FLAGS ?=
+ifeq ($(origin ZLIB_FLAGS),undefined)
+  ZLIB_FLAGS := $(shell pkg-config --exists zlib 2>/dev/null && echo -DGV_HAVE_ZLIB $$(pkg-config --cflags zlib 2>/dev/null))
+endif
+ifeq ($(origin ZLIB_LIBS),undefined)
+  ZLIB_LIBS := $(if $(ZLIB_FLAGS),$(or $(shell pkg-config --libs zlib 2>/dev/null),-lz),)
+endif
+ifeq ($(origin RDKAFKA_FLAGS),undefined)
+  RDKAFKA_FLAGS := $(shell pkg-config --exists rdkafka 2>/dev/null && echo -DHAVE_RDKAFKA $$(pkg-config --cflags rdkafka 2>/dev/null))
+endif
+ifeq ($(origin RDKAFKA_LIBS),undefined)
+  RDKAFKA_LIBS := $(if $(RDKAFKA_FLAGS),$(or $(shell pkg-config --libs rdkafka 2>/dev/null),-lrdkafka),)
+endif
 ifeq ($(origin MHD_FLAGS),undefined)
   MHD_FLAGS := $(shell pkg-config --exists libmicrohttpd 2>/dev/null && echo -DHAVE_MICROHTTPD $$(pkg-config --cflags libmicrohttpd 2>/dev/null))
 endif
@@ -59,8 +71,8 @@ ifeq ($(origin URING_CFLAGS),undefined)
   URING_CFLAGS := $(shell pkg-config --exists liburing 2>/dev/null && echo -DGV_HAVE_LIBURING)
 endif
 URING_LIBS  := $(if $(URING_CFLAGS),-luring,)
-CFLAGS  := $(BASE_CFLAGS) $(SIMD_FLAGS) $(HARDENING_FLAGS) $(CURL_FLAGS) $(OPENSSL_FLAGS) $(MHD_FLAGS) $(ONNX_FLAGS) $(ALLOC_FLAGS) $(URING_CFLAGS) $(EXTRA_CFLAGS)
-LDFLAGS := $(HARDENING_LDFLAGS) -lm -pthread $(CURL_LIBS) $(OPENSSL_LIBS) $(MHD_LIBS)
+CFLAGS  := $(BASE_CFLAGS) $(SIMD_FLAGS) $(HARDENING_FLAGS) $(CURL_FLAGS) $(OPENSSL_FLAGS) $(MHD_FLAGS) $(ZLIB_FLAGS) $(RDKAFKA_FLAGS) $(ONNX_FLAGS) $(ALLOC_FLAGS) $(URING_CFLAGS) $(EXTRA_CFLAGS)
+LDFLAGS := $(HARDENING_LDFLAGS) -lm -pthread $(CURL_LIBS) $(OPENSSL_LIBS) $(MHD_LIBS) $(ZLIB_LIBS) $(RDKAFKA_LIBS)
 
 BUILD_DIR   := build
 SRC_DIR     := src
@@ -529,8 +541,8 @@ test-all: c-test python-test-comprehensive test-asan test-tsan test-ubsan \
 test-coverage:
 	@$(MAKE) clean
 	@echo "Building with coverage instrumentation (using -O0 for accurate coverage)..."
-	@$(MAKE) CFLAGS="-O0 -g -Wall -Wextra -MMD -Iinclude -pthread -fPIC -DHAVE_CURL --coverage" \
-		LDFLAGS="-lm -pthread -lcurl --coverage" lib $(TEST_BINS)
+	@$(MAKE) CFLAGS="$(filter-out -O3,$(CFLAGS)) -O0 --coverage" \
+		LDFLAGS="$(LDFLAGS) --coverage" lib $(TEST_BINS)
 	@echo "Running tests with coverage..."
 	@for test in $(TEST_BINS); do \
 		LD_LIBRARY_PATH=$(LIB_DIR):$$LD_LIBRARY_PATH $$test || exit 1; \

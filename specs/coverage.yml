@@ -242,6 +242,7 @@ tiers:
       files:
         - admin/raft_log.c
         - admin/shard_rpc.c
+        - core/atomic_file.c
         - core/datetime.c
         - core/io_batch.c
         - core/memory.c
@@ -256,7 +257,6 @@ tiers:
         - features/graph_rpc.c
         - features/graph_schema.c
         - index/hnsw_filtered.c
-        - multimodal/payload_inverted.c
         - search/cross_encoder_rerank.c
         - search/sparse_dense_fusion.c
         - api/admin_jobs.c
@@ -271,7 +271,6 @@ tiers:
       why: "shares its contract with the representative verified in harness_ann_index.c, but is NOT itself symbolically executed -- covered by unit/differential tests only"
       files:
         - index/diskann.c
-        - index/hnsw_opt.c
         - index/ivf_base.c
         - index/ivfdisk.c
         - index/ivfflat.c

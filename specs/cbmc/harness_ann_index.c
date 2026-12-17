@@ -1,6 +1,6 @@
 /*
  * CBMC harness: ANN index STRUCTURAL invariants
- * (index/hnsw.c, hnsw_opt.c, diskann.c, ivf_base.c, ivfdisk.c, ivfflat.c,
+ * (index/hnsw.c, diskann.c, ivf_base.c, ivfdisk.c, ivfflat.c,
  *  ivfpq.c, ivfsq8.c, ivfturboquant.c, lsh.c, rabitq.c).
  *
  * Recall is statistical and rightly lives in benchmarks. But an ANN index also

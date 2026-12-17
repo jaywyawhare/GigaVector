@@ -27,6 +27,7 @@ SCAN_DIRS = ("src", "include")
 
 ALLOWED_STATIC = {
     ("src/admin/repl_transport.c", "repl_secret"): "written only inside pthread_once",
+    ("src/storage/database.c", "g_db_open_paths"): "guarded by g_db_open_paths_lock",
     ("src/core/log.c", "g_hook"): "guarded by g_log_mutex",
     ("src/core/log.c", "g_ctx"): "guarded by g_log_mutex",
     ("src/core/log.c", "g_max_level"): "guarded by g_log_mutex",
