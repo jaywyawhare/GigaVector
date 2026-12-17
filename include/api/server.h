@@ -107,6 +107,7 @@ typedef struct {
     struct GV_QuotaManager *quota;     /**< Optional per-principal quotas (may be NULL). */
     const char *trusted_proxies;       /**< Comma-separated proxy IPs trusted for X-Forwarded-For. */
     size_t per_ip_connection_limit;    /**< Max connections per client IP (0 = unlimited). */
+    const char *rbac_namespace;        /**< RBAC resource name of the served database (NULL = "*"). */
 } GV_ServerConfig;
 
 /**

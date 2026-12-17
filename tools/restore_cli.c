@@ -11,6 +11,7 @@
 #include <getopt.h>
 
 #include "storage/backup.h"
+#include "cli_key.h"
 
 static void print_usage(const char *program) {
     printf("GigaVector Restore Tool\n\n");
@@ -18,7 +19,9 @@ static void print_usage(const char *program) {
     printf("Options:\n");
     printf("  -s, --source <path>     Source backup file (required)\n");
     printf("  -d, --dest <path>       Destination database file (required)\n");
-    printf("  -k, --key <password>    Decryption password (if encrypted)\n");
+    printf("  -k, --key <password>    Decryption password (visible in ps; prefer --key-file)\n");
+    printf("  -K, --key-file <path>   Read the decryption password from a file\n");
+    printf("                          (GV_BACKUP_KEY in the environment also works)\n");
     printf("  -f, --force             Overwrite existing destination\n");
     printf("  -n, --no-verify         Skip checksum verification\n");
     printf("  -v, --verbose           Verbose output\n");
@@ -26,7 +29,7 @@ static void print_usage(const char *program) {
     printf("\n");
     printf("Examples:\n");
     printf("  %s --source /backups/vectors.gvb --dest /data/vectors.gvdb\n", program);
-    printf("  %s -s backup.gvb -d db.gvdb --key mypassword --force\n", program);
+    printf("  %s -s backup.gvb -d db.gvdb --key-file /run/secrets/gv_key --force\n", program);
 }
 
 static void progress_callback(size_t current, size_t total, void *user_data) {
@@ -45,6 +48,8 @@ int main(int argc, char *argv[]) {
     const char *source = NULL;
     const char *dest = NULL;
     const char *decrypt_key = NULL;
+    const char *key_file = NULL;
+    char key_buf[GV_CLI_KEY_MAX];
     int force = 0;
     int no_verify = 0;
     int verbose = 0;
@@ -53,6 +58,7 @@ int main(int argc, char *argv[]) {
         {"source",    required_argument, 0, 's'},
         {"dest",      required_argument, 0, 'd'},
         {"key",       required_argument, 0, 'k'},
+        {"key-file",  required_argument, 0, 'K'},
         {"force",     no_argument,       0, 'f'},
         {"no-verify", no_argument,       0, 'n'},
         {"verbose",   no_argument,       0, 'v'},
@@ -61,11 +67,12 @@ int main(int argc, char *argv[]) {
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "s:d:k:fnvh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "s:d:k:K:fnvh", long_options, NULL)) != -1) {
         switch (opt) {
             case 's': source = optarg; break;
             case 'd': dest = optarg; break;
             case 'k': decrypt_key = optarg; break;
+            case 'K': key_file = optarg; break;
             case 'f': force = 1; break;
             case 'n': no_verify = 1; break;
             case 'v': verbose = 1; break;
@@ -81,6 +88,9 @@ int main(int argc, char *argv[]) {
     if (!source || !dest) {
         fprintf(stderr, "Error: --source and --dest are required\n\n");
         print_usage(argv[0]);
+        return 1;
+    }
+    if (cli_resolve_key(decrypt_key, key_file, key_buf, sizeof(key_buf), &decrypt_key) != 0) {
         return 1;
     }
 
@@ -106,6 +116,7 @@ int main(int argc, char *argv[]) {
         &verbose
     );
 
+    cli_wipe_key(key_buf, sizeof(key_buf));
     if (!result) {
         fprintf(stderr, "Error: Restore failed (unknown error)\n");
         return 1;

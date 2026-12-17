@@ -618,6 +618,46 @@ static int test_health_minimal_and_search_shape(void) {
     return 0;
 }
 
+static int test_batch_search_and_distance(void) {
+    GV_Database *db = db_open(NULL, TEST_DIM, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "database creation");
+    GV_ServerConfig scfg;
+    GV_HandlerContext ctx = create_test_ctx(db, &scfg);
+
+    GV_HttpResponse *r = post_json(&ctx, "/vectors",
+                                   "{\"vectors\":[{\"data\":[1,0,0,0]},{\"data\":[0,1,0,0]}]}");
+    ASSERT(r && r->status == GV_HTTP_201_CREATED, "insert two vectors");
+    rest_response_free(r);
+
+    r = post_json(&ctx, "/search/batch",
+                  "{\"queries\":[[1,0,0,0],[0,1,0,0]],\"k\":5}");
+    ASSERT(r && r->status == GV_HTTP_200_OK, "batch search 200");
+    GV_JsonError jerr;
+    GV_JsonValue *doc = r ? gv_json_parse(r->body, &jerr) : NULL;
+    const GV_JsonValue *rows = doc ? gv_json_object_get(doc, "results") : NULL;
+    ASSERT(rows && gv_json_array_length(rows) == 2, "one result row per query");
+    ASSERT(rows && gv_json_array_length(gv_json_array_get(rows, 0)) == 2,
+           "k larger than the corpus returns only real hits");
+    gv_json_free(doc);
+    rest_response_free(r);
+
+    r = post_json(&ctx, "/search", "{\"query\":[1,0,0,0],\"k\":1,\"distance\":\"cosin\"}");
+    ASSERT(r && r->status == GV_HTTP_400_BAD_REQUEST, "unknown distance name is a 400");
+    rest_response_free(r);
+
+    r = post_json(&ctx, "/search", "{\"query\":[1,0,0,0],\"k\":1,\"distance\":\"cosine\"}");
+    ASSERT(r && r->status == GV_HTTP_200_OK, "known distance name accepted");
+    rest_response_free(r);
+
+    r = post_json(&ctx, "/search",
+                  "{\"query\":[1,0,0,0],\"k\":1,\"filter\":\"missing ==\"}");
+    ASSERT(r && r->status == GV_HTTP_400_BAD_REQUEST, "unparseable filter is a 400");
+    rest_response_free(r);
+
+    db_close(db);
+    return 0;
+}
+
 static int test_query_param_decoding(void) {
     char v[64];
     ASSERT(rest_parse_query_param("a=x%26y&b=1", "a", v, sizeof(v)) == 0 && strcmp(v, "x&y") == 0,
@@ -719,6 +759,7 @@ int main(void) {
         {"test_route_method_mismatch",     test_route_method_mismatch},
         {"test_health_minimal_and_search_shape", test_health_minimal_and_search_shape},
         {"test_query_param_decoding",      test_query_param_decoding},
+        {"test_batch_search_and_distance", test_batch_search_and_distance},
     };
 
     int num_tests = (int)(sizeof(tests) / sizeof(tests[0]));

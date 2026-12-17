@@ -44,6 +44,7 @@ typedef struct {
     char *query_string;   /* rebuilt from MHD GET args; freed with state */
     int body_too_large;
     int rejected;
+    int discard_body;     /* probe/OPTIONS routes: never buffer an upload */
     char principal[GV_PRINCIPAL_MAX];
 } GV_ConnectionInfo;
 
@@ -355,7 +356,8 @@ static enum MHD_Result admit_request(GV_Server *server, struct MHD_Connection *c
             return reject_request(server, connection, MHD_HTTP_UNAUTHORIZED,
                                   "{\"error\":\"Unauthorized\",\"message\":\"Invalid or missing API key\"}");
         }
-        GV_ApiDecision d = api_policy_authorize(server->policy, &principal, required);
+        GV_ApiDecision d = api_policy_authorize_ns(server->policy, &principal, required,
+                                                   server->config.rbac_namespace);
         if (d == GV_API_READ_ONLY) {
             return reject_request(server, connection, GV_HTTP_403_FORBIDDEN,
                                   "{\"error\":\"read_only\",\"message\":\"Server is in read-only mode\"}");
@@ -371,7 +373,8 @@ static enum MHD_Result admit_request(GV_Server *server, struct MHD_Connection *c
     if (cl) {
         char *end = NULL;
         unsigned long long n = strtoull(cl, &end, 10);
-        if (end == cl || *end != '\0' || n > (unsigned long long)server->config.max_request_body_bytes) {
+        if (end == cl || *end != '\0' || n > (unsigned long long)server->config.max_request_body_bytes ||
+            (probe && n > 0)) {
             return reject_request(server, connection, GV_HTTP_413_PAYLOAD_TOO_LARGE,
                                   "{\"error\":\"Payload Too Large\",\"message\":\"Request body exceeds max_request_body_bytes\"}");
         }
@@ -381,6 +384,7 @@ static enum MHD_Result admit_request(GV_Server *server, struct MHD_Connection *c
             con_info->capacity = (size_t)n;
         }
     }
+    con_info->discard_body = probe;
     *rejected = 0;
     return MHD_YES;
 }
@@ -461,6 +465,7 @@ static enum MHD_Result answer_to_connection(void *cls,
         }
         *con_cls = con_info;
         if (strcmp(method, "OPTIONS") == 0) {
+            con_info->discard_body = 1;
             return MHD_YES;
         }
         int rejected = 0;
@@ -477,6 +482,10 @@ static enum MHD_Result answer_to_connection(void *cls,
 
     if (*upload_data_size != 0) {
         size_t new_size;
+        if (con_info->discard_body) {
+            *upload_data_size = 0;
+            return MHD_YES;
+        }
         if (con_info->body_too_large ||
             __builtin_add_overflow(con_info->size, *upload_data_size, &new_size) ||
             new_size > server->config.max_request_body_bytes) {
@@ -636,6 +645,7 @@ static void server_policy_config(const GV_ServerConfig *cfg, GV_ApiPolicyConfig 
     out->max_requests_per_second = cfg->max_requests_per_second;
     out->rate_limit_burst = cfg->rate_limit_burst;
     out->trusted_proxies = cfg->trusted_proxies;
+    out->rbac_namespace = cfg->rbac_namespace;
 }
 
 GV_Server *server_create(GV_Database *db, const GV_ServerConfig *config) {

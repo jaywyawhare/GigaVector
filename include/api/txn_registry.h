@@ -82,6 +82,20 @@ int txn_registry_commit(GV_TxnRegistry *reg, const char *token);
  */
 int txn_registry_rollback(GV_TxnRegistry *reg, const char *token);
 
+/** @brief Count @p inserts / @p deletes staged on a transaction the caller holds via txn_registry_get(). */
+void txn_registry_add_staged(GV_TxnRegistry *reg, const char *token, size_t inserts,
+                             size_t deletes);
+
+/** @brief Read the staged insert / delete counts of a transaction the caller holds. */
+void txn_registry_staged(GV_TxnRegistry *reg, const char *token, size_t *inserts,
+                         size_t *deletes);
+
+/** @brief Commit and remove a transaction the caller holds via txn_registry_get() (replaces txn_registry_put). */
+int txn_registry_commit_held(GV_TxnRegistry *reg, const char *token);
+
+/** @brief Roll back and remove a transaction the caller holds via txn_registry_get() (replaces txn_registry_put). */
+int txn_registry_rollback_held(GV_TxnRegistry *reg, const char *token);
+
 /**
  * @brief Number of currently open (registered) transactions.
  */

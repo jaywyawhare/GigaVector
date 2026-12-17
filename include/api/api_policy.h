@@ -33,6 +33,7 @@ typedef struct {
     double max_requests_per_second;      /**< Per-client rate limit (0 = unlimited). */
     size_t rate_limit_burst;             /**< Rate-limit burst (0 -> 10). */
     const char *trusted_proxies;         /**< Comma-separated proxy IPs trusted for X-Forwarded-For. */
+    const char *rbac_namespace;          /**< RBAC resource of the served database (NULL = "*": only wildcard rules match). */
 } GV_ApiPolicyConfig;
 
 typedef enum {
@@ -75,6 +76,10 @@ int api_policy_has_credentials(const GV_ApiPolicy *policy);
 GV_ApiDecision api_policy_authenticate(const GV_ApiPolicy *policy, const char *credential,
                                        GV_ApiPrincipal *out);
 
+/** @brief Check that @p principal may perform @p required (GV_API_PERM_*) on namespace @p ns (NULL = the configured rbac_namespace). */
+GV_ApiDecision api_policy_authorize_ns(const GV_ApiPolicy *policy, const GV_ApiPrincipal *principal,
+                                       uint32_t required, const char *ns);
+
 /** @brief Check that @p principal may perform an operation needing @p required (GV_API_PERM_*). */
 GV_ApiDecision api_policy_authorize(const GV_ApiPolicy *policy, const GV_ApiPrincipal *principal,
                                     uint32_t required);
@@ -91,6 +96,10 @@ GV_ApiDecision api_policy_rate_limit(GV_ApiPolicy *policy, uint64_t client_key);
 
 /** @brief Admit one query against the principal's quota (unknown tenants are unlimited). */
 GV_ApiDecision api_policy_quota_query(const GV_ApiPolicy *policy, const char *principal);
+
+/** @brief Charge @p count queries (a batch) against @p principal's quota. */
+GV_ApiDecision api_policy_quota_queries(const GV_ApiPolicy *policy, const char *principal,
+                                        size_t count);
 
 /**
  * @brief Reserve quota for inserting @p count vectors.

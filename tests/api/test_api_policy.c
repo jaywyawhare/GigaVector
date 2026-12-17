@@ -14,6 +14,7 @@ int main(void) {
 #include "api/rest_handlers.h"
 #include "api/server.h"
 #include "security/auth.h"
+#include "security/rbac.h"
 
 static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
@@ -146,6 +147,71 @@ static void test_rate_limit(void) {
     api_policy_destroy(p);
 }
 
+static void test_rate_limit_slot_collision(void) {
+    GV_ApiPolicyConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.max_requests_per_second = 0.001;
+    cfg.rate_limit_burst = 1;
+    GV_ApiPolicy *p = api_policy_create(&cfg);
+    uint64_t a = 42, b = 42 + 4096;
+    ASSERT(api_policy_rate_limit(p, a) == GV_API_ALLOW, "client a burst");
+    ASSERT(api_policy_rate_limit(p, a) == GV_API_RATE_LIMITED, "client a exhausted");
+    ASSERT(api_policy_rate_limit(p, b) == GV_API_ALLOW, "colliding client b gets its own bucket");
+    ASSERT(api_policy_rate_limit(p, a) == GV_API_RATE_LIMITED,
+           "client a stays limited after a colliding key arrives");
+    ASSERT(api_policy_rate_limit(p, b) == GV_API_RATE_LIMITED, "client b exhausted independently");
+    api_policy_destroy(p);
+}
+
+static void test_rbac_namespace(void) {
+    GV_AuthConfig ac;
+    auth_config_init(&ac);
+    ac.type = GV_AUTH_JWT;
+    ac.jwt.secret = "0123456789abcdef0123456789abcdef";
+    ac.jwt.secret_len = strlen(ac.jwt.secret);
+    GV_AuthManager *auth = auth_create(&ac);
+    GV_RBACManager *rbac = rbac_create();
+    ASSERT(auth && rbac, "auth + rbac managers");
+    if (!auth || !rbac) {
+        auth_destroy(auth);
+        rbac_destroy(rbac);
+        return;
+    }
+    ASSERT(rbac_create_role(rbac, "tenant_a_reader") == 0, "create scoped role");
+    ASSERT(rbac_add_rule(rbac, "tenant_a_reader", "tenant_a", GV_API_PERM_READ) == 0,
+           "rule on namespace tenant_a");
+    ASSERT(rbac_assign_role(rbac, "alice", "tenant_a_reader") == 0, "assign role");
+
+    char tok[2048];
+    GV_ApiPrincipal pr;
+    ASSERT(auth_generate_jwt_scoped(auth, "alice", 600, GV_SCOPE_READ_ONLY, tok, sizeof(tok)) == 0,
+           "mint jwt for alice");
+
+    GV_ApiPolicyConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.auth_manager = auth;
+    cfg.rbac = rbac;
+    GV_ApiPolicy *p = api_policy_create(&cfg);
+    api_policy_authenticate(p, tok, &pr);
+    ASSERT(api_policy_authorize(p, &pr, GV_API_PERM_READ) == GV_API_FORBIDDEN,
+           "namespace-scoped role does not grant the unnamed server");
+    ASSERT(api_policy_authorize_ns(p, &pr, GV_API_PERM_READ, "tenant_a") == GV_API_ALLOW,
+           "explicit namespace matches the scoped rule");
+    ASSERT(api_policy_authorize_ns(p, &pr, GV_API_PERM_READ, "tenant_b") == GV_API_FORBIDDEN,
+           "other namespace denied");
+    api_policy_destroy(p);
+
+    cfg.rbac_namespace = "tenant_a";
+    p = api_policy_create(&cfg);
+    api_policy_authenticate(p, tok, &pr);
+    ASSERT(api_policy_authorize(p, &pr, GV_API_PERM_READ) == GV_API_ALLOW,
+           "server configured for tenant_a admits the scoped reader");
+    api_policy_destroy(p);
+
+    rbac_destroy(rbac);
+    auth_destroy(auth);
+}
+
 static void test_routing_and_query(void) {
     ASSERT(rest_required_permission("/health", GV_HTTP_GET) == 0, "health is public");
     ASSERT(rest_required_permission("/stats", GV_HTTP_GET) == GV_API_PERM_READ, "stats needs read");
@@ -171,6 +237,8 @@ int main(void) {
     test_jwt_scopes();
     test_client_keys();
     test_rate_limit();
+    test_rate_limit_slot_collision();
+    test_rbac_namespace();
     test_routing_and_query();
     printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;

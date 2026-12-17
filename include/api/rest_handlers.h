@@ -400,7 +400,8 @@ GV_HttpResponse *rest_handle_kg_expand(const GV_HandlerContext *ctx,
                                        const GV_HttpRequest *request);
 
 /** POST /graph/wal/attach and POST /kg/wal/attach body: {"path": "..."}.
- *  Paths are confined to the server data_dir like /save. */
+ *  Snapshots live in data_dir/graph/ (".gvgraph") or data_dir/kg/ (".gvkg"); paths aliasing the
+ *  vector database file or its WAL are rejected. */
 GV_HttpResponse *rest_handle_graph_wal_attach(const GV_HandlerContext *ctx,
                                               const GV_HttpRequest *request);
 GV_HttpResponse *rest_handle_kg_wal_attach(const GV_HandlerContext *ctx,

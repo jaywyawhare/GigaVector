@@ -12,6 +12,7 @@
 #include "core/memory.h"
 #include "core/utils.h"
 #include "storage/database.h"
+#include "storage/db_index_ops.h"
 #include <stdint.h>          /* SIZE_MAX for overflow-safe wire-length checks */
 
 /* Overflow-safe base + n*elem, for validating wire payload lengths against
@@ -315,10 +316,7 @@ int grpc_fuzz_dispatch_message(GV_GrpcServer *server, int response_fd,
 #include <fcntl.h>
 #include <math.h>
 
-#define GV_GRPC_SEARCH_ARENA_BYTES   (64u * 1024u)
-#define GV_GRPC_BATCH_SEARCH_ARENA_BYTES (256u * 1024u)
-#define GV_GRPC_INSERT_ARENA_BYTES   (1024u * 1024u)
-#define GV_GRPC_WIRE_ARENA_BYTES       GV_TLS_ARENA_BYTES
+#define GV_GRPC_ARENA_SEED_BYTES 256u
 
 static _Thread_local int gv_grpc_payload_on_heap;
 
@@ -703,6 +701,13 @@ static int grpc_put_id(const GV_GrpcIo *io, uint8_t *p, uint64_t id) {
     return 0;
 }
 
+/** @brief Map a wire distance code to GV_DistanceType; -1 when out of range. */
+static int grpc_distance(int32_t raw, GV_DistanceType *out) {
+    if (raw < (int32_t)GV_DISTANCE_EUCLIDEAN || raw > (int32_t)GV_DISTANCE_JACCARD) return -1;
+    *out = (GV_DistanceType)raw;
+    return 0;
+}
+
 /** @brief Principal subject for quota accounting (NULL when none). */
 static const char *grpc_principal(const GV_GrpcIo *io) {
     return io->principal && io->principal->subject[0] ? io->principal->subject : NULL;
@@ -740,7 +745,7 @@ static void handle_add_vector(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         return;
     }
 
-    GV_WITH_ARENA(scratch, GV_GRPC_SEARCH_ARENA_BYTES) {
+    GV_WITH_ARENA(scratch, (size_t)dimension * sizeof(float) + 64) {
         float *vec = (float *)gv_arena_alloc(
             &scratch, (size_t)dimension * sizeof(float), sizeof(float));
         if (!vec) {
@@ -779,7 +784,11 @@ static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
 
     uint32_t dimension = gv_get_u32_be(msg->payload);
     uint32_t k = gv_get_u32_be(msg->payload + 4);
-    int32_t distance_type = (int32_t)gv_get_u32_be(msg->payload + 8);
+    GV_DistanceType distance_type;
+    if (grpc_distance((int32_t)gv_get_u32_be(msg->payload + 8), &distance_type) != 0) {
+        grpc_fail(io, msg->request_id, "invalid distance type");
+        return;
+    }
 
     if (!grpc_dimension_matches(server, dimension)) {
         grpc_fail(io, msg->request_id, "dimension mismatch");
@@ -800,7 +809,7 @@ static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         return;
     }
 
-    GV_WITH_ARENA(scratch, GV_GRPC_SEARCH_ARENA_BYTES) {
+    GV_WITH_ARENA(scratch, GV_GRPC_ARENA_SEED_BYTES) {
         size_t resp_cap = 4 + search_k * (grpc_id_width(io) + 4);
         gv_arena_reserve(&scratch,
                          (size_t)dimension * sizeof(float) +
@@ -819,8 +828,7 @@ static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
             return;
         }
 
-        int found = db_search_scored(server->db, query, search_k, results,
-                                     (GV_DistanceType)distance_type);
+        int found = db_search_ids(server->db, query, search_k, results, distance_type);
         if (found < 0) {
             grpc_fail(io, msg->request_id, "search failed");
             return;
@@ -881,7 +889,7 @@ static void handle_update(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         return;
     }
 
-    GV_WITH_ARENA(scratch, GV_GRPC_SEARCH_ARENA_BYTES) {
+    GV_WITH_ARENA(scratch, (size_t)dimension * sizeof(float) + 64) {
         float *vec = (float *)gv_arena_alloc(
             &scratch, (size_t)dimension * sizeof(float), sizeof(float));
         if (!vec) {
@@ -916,7 +924,7 @@ static void handle_get(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         return;
     }
 
-    GV_WITH_ARENA(scratch, GV_GRPC_SEARCH_ARENA_BYTES) {
+    GV_WITH_ARENA(scratch, GV_GRPC_ARENA_SEED_BYTES) {
         size_t resp_len = 4 + dim * sizeof(float);
         gv_arena_reserve(&scratch, resp_len + dim * sizeof(float) + 64);
         uint8_t *resp = (uint8_t *)gv_arena_alloc(&scratch, resp_len, 4);
@@ -1012,7 +1020,11 @@ static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     uint32_t qcount = gv_get_u32_be(msg->payload);
     uint32_t dimension = gv_get_u32_be(msg->payload + 4);
     uint32_t k = gv_get_u32_be(msg->payload + 8);
-    int32_t distance_type = (int32_t)gv_get_u32_be(msg->payload + 12);
+    GV_DistanceType distance_type;
+    if (grpc_distance((int32_t)gv_get_u32_be(msg->payload + 12), &distance_type) != 0) {
+        grpc_fail(io, msg->request_id, "invalid distance type");
+        return;
+    }
 
     if (!grpc_dimension_matches(server, dimension)) {
         grpc_fail(io, msg->request_id, "dimension mismatch");
@@ -1033,7 +1045,7 @@ static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         grpc_fail(io, msg->request_id, "incomplete batch query data");
         return;
     }
-    if (api_policy_quota_query(server->policy, grpc_principal(io)) != GV_API_ALLOW) {
+    if (api_policy_quota_queries(server->policy, grpc_principal(io), qcount) != GV_API_ALLOW) {
         grpc_fail(io, msg->request_id, "quota exceeded");
         return;
     }
@@ -1042,10 +1054,12 @@ static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     size_t resp_cap = 4 + (size_t)qcount * 4 + total_results * (w + 4);
     float *queries = (float *)gv_alloc(total_floats * sizeof(float));
     GV_SearchResult *results = (GV_SearchResult *)gv_calloc(total_results, sizeof(GV_SearchResult));
+    int *counts = (int *)gv_calloc(qcount, sizeof(int));
     uint8_t *resp = (uint8_t *)gv_alloc(resp_cap);
-    if (!queries || !results || !resp) {
+    if (!queries || !results || !counts || !resp) {
         gv_free(queries);
         gv_free(results);
+        gv_free(counts);
         gv_free(resp);
         grpc_fail(io, msg->request_id, "out of memory");
         return;
@@ -1053,24 +1067,23 @@ static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     const char *err = NULL;
     if (grpc_read_floats(msg->payload + 16, total_floats, queries) != 0) {
         err = "query values must be finite";
-    } else if (db_search_batch(server->db, queries, qcount, k, results,
-                               (GV_DistanceType)distance_type) < 0) {
-        err = "batch search failed";
     }
     size_t resp_len = 4;
+    if (!err && db_search_batch_ids(server->db, queries, qcount, k, results, distance_type,
+                                    counts) < 0) {
+        err = "batch search failed";
+    }
     if (!err) {
         gv_put_u32_be(resp, qcount);
         for (uint32_t q = 0; q < qcount && !err; q++) {
-            const GV_SearchResult *row = results + (size_t)q * k;
-            size_t found = 0;
-            while (found < k && row[found].vector) found++;
-            if (grpc_encode_hits(io, resp + resp_len, row, found) != 0) {
+            size_t found = (size_t)counts[q];
+            if (grpc_encode_hits(io, resp + resp_len, results + (size_t)q * k, found) != 0) {
                 err = "vector id exceeds 32-bit wire range; use GV_MSG_FLAG_WIDE_IDS";
+            } else {
+                resp_len += 4 + found * (w + 4);
             }
-            resp_len += 4 + found * (w + 4);
         }
     }
-    gv_search_results_free(results, total_results);
     if (err) {
         grpc_fail(io, msg->request_id, err);
     } else {
@@ -1078,6 +1091,7 @@ static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     }
     gv_free(queries);
     gv_free(results);
+    gv_free(counts);
     gv_free(resp);
 }
 
@@ -1142,7 +1156,11 @@ static void handle_range_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     }
     uint32_t dimension = gv_get_u32_be(msg->payload);
     uint32_t max_results = gv_get_u32_be(msg->payload + 4);
-    int32_t distance_type = (int32_t)gv_get_u32_be(msg->payload + 8);
+    GV_DistanceType distance_type;
+    if (grpc_distance((int32_t)gv_get_u32_be(msg->payload + 8), &distance_type) != 0) {
+        grpc_fail(io, msg->request_id, "invalid distance type");
+        return;
+    }
 
     if (!grpc_dimension_matches(server, dimension)) {
         grpc_fail(io, msg->request_id, "dimension mismatch");
@@ -1163,7 +1181,7 @@ static void handle_range_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         return;
     }
 
-    GV_WITH_ARENA(scratch, GV_GRPC_SEARCH_ARENA_BYTES) {
+    GV_WITH_ARENA(scratch, GV_GRPC_ARENA_SEED_BYTES) {
         size_t resp_cap = 4 + cap * (grpc_id_width(io) + 4);
         gv_arena_reserve(&scratch,
                          (size_t)dimension * sizeof(float) +
@@ -1183,15 +1201,12 @@ static void handle_range_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
             return;
         }
 
-        int found = db_range_search(server->db, query, radius, results, cap,
-                                    (GV_DistanceType)distance_type);
+        int found = db_range_search_ids(server->db, query, radius, results, cap, distance_type);
         if (found < 0) {
             grpc_fail(io, msg->request_id, "range search failed");
             return;
         }
-        int enc = grpc_encode_hits(io, resp, results, (size_t)found);
-        gv_search_results_free(results, (size_t)found);
-        if (enc != 0) {
+        if (grpc_encode_hits(io, resp, results, (size_t)found) != 0) {
             grpc_fail(io, msg->request_id, "vector id exceeds 32-bit wire range; use GV_MSG_FLAG_WIDE_IDS");
             return;
         }
@@ -1316,7 +1331,8 @@ static void dispatch_message(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         return;
     }
     if (io->principal && required) {
-        GV_ApiDecision d = api_policy_authorize(server->policy, io->principal, required);
+        GV_ApiDecision d = api_policy_authorize_ns(server->policy, io->principal, required,
+                                                   server->config.rbac_namespace);
         if (d != GV_API_ALLOW) {
             grpc_fail(io, msg->request_id, api_policy_decision_string(d));
             return;
@@ -1425,6 +1441,10 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
     if (!c->authenticated) {
         if (base == GV_MSG_HEALTH) {
             handle_health(&io, &msg);
+        } else if (base == GV_MSG_AUTH &&
+                   api_policy_rate_limit(server->policy, c->client_key) != GV_API_ALLOW) {
+            grpc_fail(&io, msg.request_id, "rate limit exceeded");
+            c->close_after = 1;
         } else if (base == GV_MSG_AUTH && msg.payload_len > 0 &&
                    memchr(msg.payload, '\0', msg.payload_len) == NULL) {
             char cred[GV_GRPC_DEFAULT_PREAUTH_BYTES + 1];
@@ -1727,6 +1747,7 @@ static void grpc_policy_config(const GV_GrpcConfig *cfg, GV_ApiPolicyConfig *out
     out->read_only = cfg->read_only;
     out->max_requests_per_second = cfg->max_requests_per_second;
     out->rate_limit_burst = cfg->rate_limit_burst;
+    out->rbac_namespace = cfg->rbac_namespace;
 }
 
 GV_GrpcServer *grpc_create(GV_Database *db, const GV_GrpcConfig *config) {

@@ -25,6 +25,8 @@ typedef struct TxnEntry {
     uint32_t        refs;
     int             linked;
     uint64_t        last_used_ms;
+    size_t          staged_inserts;
+    size_t          staged_deletes;
 } TxnEntry;
 
 struct GV_TxnRegistry {
@@ -316,11 +318,32 @@ void txn_registry_put(GV_TxnRegistry *reg, const char *token) {
     entry_release(reg, e);
 }
 
-/** @brief Unlink and finish the transaction for @p token with @p finish (commit or rollback). */
-static int txn_registry_finish(GV_TxnRegistry *reg, const char *token, int (*finish)(GV_DBTxn *)) {
-    if (!reg || !token) return -1;
-    TxnEntry *e = entry_acquire(reg, token);
-    if (!e) return -2;
+/** @brief Entry for a handle the caller already holds via txn_registry_get(), or NULL. */
+static TxnEntry *entry_held(GV_TxnRegistry *reg, const char *token) {
+    if (!reg || !token) return NULL;
+    pthread_mutex_lock(&reg->mutex);
+    TxnEntry *e = find_locked(reg, token);
+    pthread_mutex_unlock(&reg->mutex);
+    return e;
+}
+
+void txn_registry_add_staged(GV_TxnRegistry *reg, const char *token, size_t inserts,
+                             size_t deletes) {
+    TxnEntry *e = entry_held(reg, token);
+    if (!e) return;
+    e->staged_inserts += inserts;
+    e->staged_deletes += deletes;
+}
+
+void txn_registry_staged(GV_TxnRegistry *reg, const char *token, size_t *inserts,
+                         size_t *deletes) {
+    TxnEntry *e = entry_held(reg, token);
+    if (inserts) *inserts = e ? e->staged_inserts : 0;
+    if (deletes) *deletes = e ? e->staged_deletes : 0;
+}
+
+/** @brief Unlink, finish with @p finish and release an entry whose operation lock the caller holds. */
+static int txn_entry_finish(GV_TxnRegistry *reg, TxnEntry *e, int (*finish)(GV_DBTxn *)) {
     pthread_mutex_lock(&reg->mutex);
     unlink_locked(reg, e);
     pthread_mutex_unlock(&reg->mutex);
@@ -332,8 +355,28 @@ static int txn_registry_finish(GV_TxnRegistry *reg, const char *token, int (*fin
     return rc;
 }
 
+/** @brief Unlink and finish the transaction for @p token with @p finish (commit or rollback). */
+static int txn_registry_finish(GV_TxnRegistry *reg, const char *token, int (*finish)(GV_DBTxn *)) {
+    if (!reg || !token) return -1;
+    TxnEntry *e = entry_acquire(reg, token);
+    if (!e) return -2;
+    return txn_entry_finish(reg, e, finish);
+}
+
 int txn_registry_commit(GV_TxnRegistry *reg, const char *token) {
     return txn_registry_finish(reg, token, db_commit);
+}
+
+int txn_registry_commit_held(GV_TxnRegistry *reg, const char *token) {
+    TxnEntry *e = entry_held(reg, token);
+    if (!e) return -2;
+    return txn_entry_finish(reg, e, db_commit);
+}
+
+int txn_registry_rollback_held(GV_TxnRegistry *reg, const char *token) {
+    TxnEntry *e = entry_held(reg, token);
+    if (!e) return -2;
+    return txn_entry_finish(reg, e, db_rollback);
 }
 
 int txn_registry_rollback(GV_TxnRegistry *reg, const char *token) {

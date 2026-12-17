@@ -134,6 +134,9 @@ int gv_quota_release_insert(GV_QuotaManager *mgr, const char *tenant_id, size_t 
  */
 GV_QuotaResult gv_quota_check_query(GV_QuotaManager *mgr, const char *tenant_id);
 
+/** @brief gv_quota_check_query for @p count queries at once; a batch larger than the burst needs a full bucket and drains it. */
+GV_QuotaResult gv_quota_check_queries(GV_QuotaManager *mgr, const char *tenant_id, size_t count);
+
 /**
  * @brief Record an insert operation for accounting/usage tracking.
  *

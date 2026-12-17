@@ -26,6 +26,7 @@
 #endif
 
 #define GV_RATE_BUCKETS 4096u
+#define GV_RATE_PROBE 16u
 #define GV_MAX_TRUSTED_PROXIES 16u
 
 typedef struct {
@@ -202,14 +203,21 @@ GV_ApiDecision api_policy_authenticate(const GV_ApiPolicy *policy, const char *c
 
 GV_ApiDecision api_policy_authorize(const GV_ApiPolicy *policy, const GV_ApiPrincipal *principal,
                                     uint32_t required) {
+    return api_policy_authorize_ns(policy, principal, required, NULL);
+}
+
+GV_ApiDecision api_policy_authorize_ns(const GV_ApiPolicy *policy, const GV_ApiPrincipal *principal,
+                                       uint32_t required, const char *ns) {
     if (!policy || !principal) return GV_API_ERROR;
+    if (!ns || !ns[0]) ns = policy->config.rbac_namespace;
+    if (!ns || !ns[0]) ns = "*";
     if (policy->config.read_only &&
         (required & (GV_API_PERM_WRITE | GV_API_PERM_DELETE | GV_API_PERM_ADMIN))) {
         return GV_API_READ_ONLY;
     }
     if ((principal->permissions & required) != required) return GV_API_FORBIDDEN;
     if (policy->config.rbac && principal->kind == GV_API_PRINCIPAL_AUTH_MANAGER && required != 0 &&
-        !rbac_check(policy->config.rbac, principal->subject, "*", (GV_Permission)required)) {
+        !rbac_check(policy->config.rbac, principal->subject, ns, (GV_Permission)required)) {
         return GV_API_FORBIDDEN;
     }
     return GV_API_ALLOW;
@@ -260,17 +268,37 @@ uint64_t api_policy_client_key(const GV_ApiPolicy *policy, const struct sockaddr
     return h ? h : 1;
 }
 
+/**
+ * @brief Find @p key's bucket in its probe window, else claim an empty slot, else evict the
+ *        least recently used one (a bucket idle long enough to be full again loses nothing).
+ */
+static GV_RateBucket *policy_bucket(GV_ApiPolicy *p, uint64_t key, uint64_t now) {
+    size_t home = (size_t)(key % GV_RATE_BUCKETS);
+    GV_RateBucket *empty = NULL;
+    GV_RateBucket *oldest = NULL;
+    for (size_t i = 0; i < GV_RATE_PROBE; i++) {
+        GV_RateBucket *b = &p->buckets[(home + i) % GV_RATE_BUCKETS];
+        if (b->key == key) return b;
+        if (b->key == 0) {
+            if (!empty) empty = b;
+            continue;
+        }
+        if (!oldest || b->last_refill_us < oldest->last_refill_us) oldest = b;
+    }
+    GV_RateBucket *b = empty ? empty : oldest;
+    b->key = key;
+    b->tokens = p->max_tokens;
+    b->last_refill_us = now;
+    return b;
+}
+
 GV_ApiDecision api_policy_rate_limit(GV_ApiPolicy *policy, uint64_t client_key) {
     if (!policy || !policy->buckets) return GV_API_ALLOW;
+    if (client_key == 0) client_key = 1;
     pthread_mutex_lock(&policy->rate_mutex);
-    GV_RateBucket *b = &policy->buckets[client_key % GV_RATE_BUCKETS];
     uint64_t now = trace_get_time_us();
-    if (b->key != client_key) {
-        b->key = client_key;
-        b->tokens = policy->max_tokens;
-        b->last_refill_us = now;
-    }
-    double elapsed = (double)(now - b->last_refill_us) / 1000000.0;
+    GV_RateBucket *b = policy_bucket(policy, client_key, now);
+    double elapsed = now > b->last_refill_us ? (double)(now - b->last_refill_us) / 1000000.0 : 0.0;
     b->last_refill_us = now;
     b->tokens += elapsed * policy->refill_rate;
     if (b->tokens > policy->max_tokens) b->tokens = policy->max_tokens;
@@ -281,8 +309,13 @@ GV_ApiDecision api_policy_rate_limit(GV_ApiPolicy *policy, uint64_t client_key) 
 }
 
 GV_ApiDecision api_policy_quota_query(const GV_ApiPolicy *policy, const char *principal) {
-    if (!policy || !policy->config.quota || !principal) return GV_API_ALLOW;
-    GV_QuotaResult r = gv_quota_check_query(policy->config.quota, principal);
+    return api_policy_quota_queries(policy, principal, 1);
+}
+
+GV_ApiDecision api_policy_quota_queries(const GV_ApiPolicy *policy, const char *principal,
+                                        size_t count) {
+    if (!policy || !policy->config.quota || !principal || count == 0) return GV_API_ALLOW;
+    GV_QuotaResult r = gv_quota_check_queries(policy->config.quota, principal, count);
     if (r == GV_QUOTA_THROTTLED || r == GV_QUOTA_EXCEEDED) return GV_API_QUOTA_EXCEEDED;
     if (r == GV_QUOTA_OK) gv_quota_record_query(policy->config.quota, principal);
     return GV_API_ALLOW;

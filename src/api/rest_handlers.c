@@ -17,7 +17,7 @@
 #include "features/json.h"
 #include "storage/database.h"
 #include "storage/db_internal.h"
-#include "storage/wal.h"
+#include "storage/db_index_ops.h"
 #include "core/types.h"
 #include "core/arena.h"
 #include "core/scope.h"
@@ -28,9 +28,7 @@
 
 #define GV_REST_MAX_K 65536u
 
-#define GV_REST_SEARCH_ARENA_BYTES (64u * 1024u)
-#define GV_REST_BATCH_ARENA_BYTES  (256u * 1024u)
-#define GV_REST_INSERT_ARENA_BYTES (1024u * 1024u)
+#define GV_REST_ARENA_SEED_BYTES 256u
 
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +39,10 @@
 #include <float.h>
 #include <ctype.h>
 #include <stdbool.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 /** @brief Milliseconds of monotonic wall time elapsed since @p start. */
 static double rest_elapsed_ms(const struct timespec *start) {
@@ -415,15 +417,28 @@ GV_JsonValue *rest_parse_body(const GV_HttpRequest *request, GV_JsonError *error
     return gv_json_parse(request->body, error);
 }
 
-static GV_DistanceType parse_distance_type(const char *str) {
-    if (!str) return GV_DISTANCE_EUCLIDEAN;
-    if (strcmp(str, "euclidean") == 0) return GV_DISTANCE_EUCLIDEAN;
-    if (strcmp(str, "cosine") == 0) return GV_DISTANCE_COSINE;
-    if (strcmp(str, "dot_product") == 0) return GV_DISTANCE_DOT_PRODUCT;
-    if (strcmp(str, "manhattan") == 0) return GV_DISTANCE_MANHATTAN;
-    if (strcmp(str, "hamming") == 0) return GV_DISTANCE_HAMMING;
-    if (strcmp(str, "jaccard") == 0 || strcmp(str, "tanimoto") == 0) return GV_DISTANCE_JACCARD;
-    return GV_DISTANCE_EUCLIDEAN;
+/** @brief Read the optional "distance" name from @p body (default euclidean); -1 when present but unknown. */
+static int parse_distance_type(const GV_JsonValue *body, GV_DistanceType *out) {
+    *out = GV_DISTANCE_EUCLIDEAN;
+    const GV_JsonValue *v = gv_json_object_get(body, "distance");
+    if (!v) return 0;
+    const char *str = gv_json_is_string(v) ? gv_json_get_string(v) : NULL;
+    if (!str) return -1;
+    if (strcmp(str, "euclidean") == 0) *out = GV_DISTANCE_EUCLIDEAN;
+    else if (strcmp(str, "cosine") == 0) *out = GV_DISTANCE_COSINE;
+    else if (strcmp(str, "dot_product") == 0) *out = GV_DISTANCE_DOT_PRODUCT;
+    else if (strcmp(str, "manhattan") == 0) *out = GV_DISTANCE_MANHATTAN;
+    else if (strcmp(str, "hamming") == 0) *out = GV_DISTANCE_HAMMING;
+    else if (strcmp(str, "jaccard") == 0 || strcmp(str, "tanimoto") == 0) *out = GV_DISTANCE_JACCARD;
+    else return -1;
+    return 0;
+}
+
+/** @brief 400 response for an unknown distance name. */
+static GV_HttpResponse *rest_distance_error(void) {
+    return rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_distance",
+                               "'distance' must be one of euclidean, cosine, dot_product, "
+                               "manhattan, hamming, jaccard");
 }
 
 /** @brief Copy a JSON array of exactly @p dim finite floats into @p out; 0 or -1. */
@@ -638,7 +653,7 @@ GV_HttpResponse *rest_handle_metrics(const GV_HandlerContext *ctx,
         ds.health_status = db_health_check(ctx->db);
     }
     size_t memory = db_get_memory_usage(ctx->db);
-    int wal_failed = ctx->db->wal != NULL && wal_is_failed(ctx->db->wal);
+    int wal_failed = db_wal_failed(ctx->db) == 1;
     size_t slot_count = database_count(ctx->db);
     size_t dimension = database_dimension(ctx->db);
 
@@ -760,8 +775,29 @@ GV_HttpResponse *rest_handle_txn_commit(const GV_HandlerContext *ctx,
         return rest_response_error(GV_HTTP_400_BAD_REQUEST, "missing_txn_id",
                                        "Request must include 'txn_id'");
     }
-    int rc = txn_registry_commit(ctx->txn_registry, tid);
-    if (body) gv_json_free(body);
+    if (!txn_registry_get(ctx->txn_registry, tid)) {
+        gv_json_free(body);
+        return rest_response_error(GV_HTTP_404_NOT_FOUND, "unknown_txn",
+                                       "No such transaction");
+    }
+    size_t inserts = 0, deletes = 0, reserved = 0;
+    txn_registry_staged(ctx->txn_registry, tid, &inserts, &deletes);
+    if (api_policy_quota_reserve_insert(ctx->policy, request->principal, inserts, &reserved) !=
+        GV_API_ALLOW) {
+        txn_registry_rollback_held(ctx->txn_registry, tid);
+        gv_json_free(body);
+        return rest_quota_error();
+    }
+    int rc = txn_registry_commit_held(ctx->txn_registry, tid);
+    gv_json_free(body);
+    size_t row_bytes = ctx->db ? database_dimension(ctx->db) * sizeof(float) : 0;
+    api_policy_quota_finish_insert(ctx->policy, request->principal, reserved,
+                                   rc == GV_TXN_OK ? inserts : 0,
+                                   rc == GV_TXN_OK ? inserts * row_bytes : 0);
+    if (rc == GV_TXN_OK) {
+        api_policy_quota_record_delete(ctx->policy, request->principal, deletes,
+                                       deletes * row_bytes);
+    }
 
     if (rc == -2) {
         return rest_response_error(GV_HTTP_404_NOT_FOUND, "unknown_txn",
@@ -879,6 +915,7 @@ GV_HttpResponse *rest_handle_txn_vectors(const GV_HandlerContext *ctx,
             }
         }
     }
+    txn_registry_add_staged(ctx->txn_registry, tid, staged, 0);
     gv_free(vec);
     txn_registry_put(ctx->txn_registry, tid);
     gv_json_free(body);
@@ -905,6 +942,8 @@ GV_HttpResponse *rest_handle_txn_delete(const GV_HandlerContext *ctx,
     } else if (db_txn_delete(txn, (size_t)idx) != 0) {
         resp = rest_response_error(GV_HTTP_404_NOT_FOUND, "not_found",
                                    "Vector not found or transaction inactive");
+    } else {
+        txn_registry_add_staged(ctx->txn_registry, tid, 0, 1);
     }
     txn_registry_put(ctx->txn_registry, tid);
     gv_json_free(body);
@@ -937,6 +976,10 @@ GV_HttpResponse *rest_handle_txn_search(const GV_HandlerContext *ctx,
     } else if (!resp && rest_parse_vector(gv_json_object_get(body, "query"), dim, query) != 0) {
         resp = rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_vector",
                                    "'query' must hold 'dimension' finite numbers");
+    }
+    GV_DistanceType distance = GV_DISTANCE_EUCLIDEAN;
+    if (!resp && parse_distance_type(body, &distance) != 0) {
+        resp = rest_distance_error();
     } else if (!resp && api_policy_quota_query(ctx->policy, request->principal) != GV_API_ALLOW) {
         resp = rest_quota_error();
     }
@@ -944,8 +987,7 @@ GV_HttpResponse *rest_handle_txn_search(const GV_HandlerContext *ctx,
         RestResultShape shape = rest_result_shape(body);
         struct timespec start;
         clock_gettime(CLOCK_MONOTONIC, &start);
-        int found = db_txn_search(txn, query, k, results,
-                                  parse_distance_type(gv_json_get_string_path(body, "distance")));
+        int found = db_txn_search(txn, query, k, results, distance);
         double latency_ms = rest_elapsed_ms(&start);
         resp = found < 0
             ? rest_response_error(GV_HTTP_500_INTERNAL_ERROR, "search_failed", "Search failed")
@@ -1258,7 +1300,7 @@ GV_HttpResponse *rest_handle_vectors_put(const GV_HandlerContext *ctx,
                                            "Vector dimension does not match database");
         }
 
-    GV_WITH_ARENA(scratch, GV_REST_INSERT_ARENA_BYTES) {
+    GV_WITH_ARENA(scratch, dim * sizeof(float) + 64) {
         float *vec = (float *)gv_arena_alloc(&scratch, dim * sizeof(float), sizeof(float));
         if (!vec) {
             gv_json_free(body);
@@ -1339,7 +1381,7 @@ GV_HttpResponse *rest_handle_search(const GV_HandlerContext *ctx,
                                        "Query dimension does not match database");
     }
 
-    GV_WITH_ARENA(scratch, GV_REST_SEARCH_ARENA_BYTES) {
+    GV_WITH_ARENA(scratch, GV_REST_ARENA_SEED_BYTES) {
         /* Parse k first, then reserve the arena for BOTH the query and the
          * result buffer up front. Reserving before any gv_arena_alloc means no
          * later allocation grows (reallocs) the arena, which would dangle the
@@ -1374,8 +1416,11 @@ GV_HttpResponse *rest_handle_search(const GV_HandlerContext *ctx,
                                            "Query values must be finite numbers");
         }
 
-        const char *dist_str = gv_json_get_string_path(body, "distance");
-        GV_DistanceType distance = parse_distance_type(dist_str);
+        GV_DistanceType distance;
+        if (parse_distance_type(body, &distance) != 0) {
+            gv_json_free(body);
+            return rest_distance_error();
+        }
         RestResultShape shape = rest_result_shape(body);
 
         if (api_policy_quota_query(ctx->policy, request->principal) != GV_API_ALLOW) {
@@ -1395,35 +1440,48 @@ GV_HttpResponse *rest_handle_search(const GV_HandlerContext *ctx,
         clock_gettime(CLOCK_MONOTONIC, &start);
         int found;
 
+        int ids_only = !shape.include_vectors && !shape.include_metadata;
         GV_JsonValue *filter = gv_json_object_get(body, "filter");
+        const char *expr = NULL;
+        char *expr_owned = NULL;
+        const GV_JsonEntry *kv = NULL;
+        if (filter && gv_json_is_object(filter) && gv_json_object_length(filter) == 1 &&
+            gv_json_is_string(filter->data.object.entries[0].value)) {
+            kv = &filter->data.object.entries[0];
+        }
         if (filter && gv_json_is_string(filter)) {
-            GV_Filter *parsed = filter_parse(gv_json_get_string(filter));
-            if (parsed == NULL) {
+            expr = gv_json_get_string(filter);
+        } else if (filter && gv_json_is_object(filter) && gv_json_object_length(filter) > 0 &&
+                   (ids_only || !kv)) {
+            expr_owned = rest_filter_object_to_expr(filter);
+            if (expr_owned == NULL && !kv) {
                 gv_json_free(body);
                 return rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_filter",
-                                               "Filter expression does not parse");
+                                               "Filter fields must be identifiers and values strings, numbers or booleans");
             }
-            filter_destroy(parsed);
-            found = db_search_with_filter_expr(ctx->db, query, k, results, distance,
-                                               gv_json_get_string(filter));
-        } else if (filter && gv_json_is_object(filter) && gv_json_object_length(filter) > 0) {
-            GV_JsonEntry *entries = filter->data.object.entries;
-            if (gv_json_object_length(filter) == 1 && gv_json_is_string(entries[0].value)) {
-                found = db_search_filtered(ctx->db, query, k, results, distance,
-                                               entries[0].key,
-                                               gv_json_get_string(entries[0].value));
-            } else {
-                char *expr = rest_filter_object_to_expr(filter);
-                if (expr == NULL) {
+            expr = expr_owned;
+        }
+        if (expr) {
+            found = ids_only
+                ? db_search_ids_with_filter_expr(ctx->db, query, k, results, distance, expr)
+                : db_search_with_filter_expr(ctx->db, query, k, results, distance, expr);
+            if (found < 0) {
+                GV_Filter *parsed = filter_parse(expr);
+                gv_free(expr_owned);
+                if (parsed == NULL) {
                     gv_json_free(body);
                     return rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_filter",
-                                                   "Filter fields must be identifiers and values strings, numbers or booleans");
+                                                   "Filter expression does not parse");
                 }
-                found = db_search_with_filter_expr(ctx->db, query, k, results, distance, expr);
-                gv_free(expr);
+                filter_destroy(parsed);
+            } else {
+                gv_free(expr_owned);
             }
-        } else if (!shape.include_vectors && !shape.include_metadata) {
-            found = db_search_scored(ctx->db, query, k, results, distance);
+        } else if (kv) {
+            found = db_search_filtered(ctx->db, query, k, results, distance, kv->key,
+                                       gv_json_get_string(kv->value));
+        } else if (ids_only) {
+            found = db_search_ids(ctx->db, query, k, results, distance);
         } else {
             found = db_search(ctx->db, query, k, results, distance);
         }
@@ -1490,7 +1548,7 @@ GV_HttpResponse *rest_handle_search_range(const GV_HandlerContext *ctx,
                                        "Query dimension does not match database");
     }
 
-    GV_WITH_ARENA(scratch, GV_REST_SEARCH_ARENA_BYTES) {
+    GV_WITH_ARENA(scratch, GV_REST_ARENA_SEED_BYTES) {
         /* Parse max_results, then reserve the arena for query+results up front
          * so the results allocation never reallocs (which would dangle query).
          * See rest_handle_search for the use-after-free this prevents. */
@@ -1535,8 +1593,11 @@ GV_HttpResponse *rest_handle_search_range(const GV_HandlerContext *ctx,
             radius = (float)radius_num;
         }
 
-        const char *dist_str = gv_json_get_string_path(body, "distance");
-        GV_DistanceType distance = parse_distance_type(dist_str);
+        GV_DistanceType distance;
+        if (parse_distance_type(body, &distance) != 0) {
+            gv_json_free(body);
+            return rest_distance_error();
+        }
         RestResultShape shape = rest_result_shape(body);
 
         if (api_policy_quota_query(ctx->policy, request->principal) != GV_API_ALLOW) {
@@ -1554,7 +1615,9 @@ GV_HttpResponse *rest_handle_search_range(const GV_HandlerContext *ctx,
 
         struct timespec start;
         clock_gettime(CLOCK_MONOTONIC, &start);
-        int found = db_range_search(ctx->db, query, radius, results, max_results, distance);
+        int found = (!shape.include_vectors && !shape.include_metadata)
+                        ? db_range_search_ids(ctx->db, query, radius, results, max_results, distance)
+                        : db_range_search(ctx->db, query, radius, results, max_results, distance);
         double latency_ms = rest_elapsed_ms(&start);
 
         gv_json_free(body);
@@ -1617,10 +1680,13 @@ GV_HttpResponse *rest_handle_search_batch(const GV_HandlerContext *ctx,
         k = (size_t)k_num;
     }
 
-    const char *dist_str = gv_json_get_string_path(body, "distance");
-    GV_DistanceType distance = parse_distance_type(dist_str);
+    GV_DistanceType distance;
+    if (parse_distance_type(body, &distance) != 0) {
+        gv_json_free(body);
+        return rest_distance_error();
+    }
 
-    GV_WITH_ARENA(scratch, GV_REST_BATCH_ARENA_BYTES) {
+    GV_WITH_ARENA(scratch, GV_REST_ARENA_SEED_BYTES) {
         size_t total_floats = qcount * database_dimension(ctx->db);
 
         /* Validate the result count and reserve query+result space up front, so
@@ -1635,7 +1701,7 @@ GV_HttpResponse *rest_handle_search_batch(const GV_HandlerContext *ctx,
         }
 
         gv_arena_reserve(&scratch,
-                         total_floats * sizeof(float) +
+                         total_floats * sizeof(float) + qcount * sizeof(int) +
                          total_results * sizeof(GV_SearchResult) + 128);
 
         float *queries = (float *)gv_arena_alloc(
@@ -1658,26 +1724,26 @@ GV_HttpResponse *rest_handle_search_batch(const GV_HandlerContext *ctx,
 
         GV_SearchResult *results = (GV_SearchResult *)gv_arena_calloc(
             &scratch, total_results, sizeof(GV_SearchResult));
-        if (!results) {
+        int *found = (int *)gv_arena_calloc(&scratch, qcount, sizeof(int));
+        if (!results || !found) {
             gv_json_free(body);
             return rest_response_error(GV_HTTP_500_INTERNAL_ERROR, "memory_error",
                                            "Failed to allocate memory");
         }
 
-        if (api_policy_quota_query(ctx->policy, request->principal) != GV_API_ALLOW) {
+        if (api_policy_quota_queries(ctx->policy, request->principal, qcount) != GV_API_ALLOW) {
             gv_json_free(body);
             return rest_quota_error();
         }
 
         struct timespec start;
         clock_gettime(CLOCK_MONOTONIC, &start);
-        int total = db_search_batch(ctx->db, queries, qcount, k, results, distance);
+        int failed = db_search_batch_ids(ctx->db, queries, qcount, k, results, distance, found) < 0;
         double latency_ms = rest_elapsed_ms(&start);
 
         gv_json_free(body);
 
-        if (total < 0) {
-            gv_search_results_free(results, total_results);
+        if (failed) {
             return rest_response_error(GV_HTTP_500_INTERNAL_ERROR, "search_failed",
                                            "Batch search operation failed");
         }
@@ -1687,23 +1753,19 @@ GV_HttpResponse *rest_handle_search_batch(const GV_HandlerContext *ctx,
 
         for (size_t q = 0; q < qcount; q++) {
             GV_JsonValue *query_results = gv_json_array();
-            for (size_t i = 0; i < k; i++) {
-                GV_SearchResult *r = &results[q * k + i];
-                if (r->vector) {
-                    GV_JsonValue *result_obj = gv_json_object();
-                    char sid[GV_REST_RESULT_ID_MAX];
-                    gv_json_object_set(result_obj, "index", gv_json_number((double)r->id));
-                    if (db_get_id_by_index_copy(ctx->db, r->id, sid, sizeof(sid)) == 0) {
-                        gv_json_object_set(result_obj, "id", gv_json_string(sid));
-                    }
-                    gv_json_object_set(result_obj, "distance", gv_json_number(r->distance));
-                    gv_json_array_push(query_results, result_obj);
+            for (size_t i = 0; i < (size_t)found[q]; i++) {
+                const GV_SearchResult *r = &results[q * k + i];
+                GV_JsonValue *result_obj = gv_json_object();
+                char sid[GV_REST_RESULT_ID_MAX];
+                gv_json_object_set(result_obj, "index", gv_json_number((double)r->id));
+                if (db_get_id_by_index_copy(ctx->db, r->id, sid, sizeof(sid)) == 0) {
+                    gv_json_object_set(result_obj, "id", gv_json_string(sid));
                 }
+                gv_json_object_set(result_obj, "distance", gv_json_number(r->distance));
+                gv_json_array_push(query_results, result_obj);
             }
             gv_json_array_push(batch_results, query_results);
         }
-
-        gv_search_results_free(results, total_results);
 
         gv_json_object_set(response, "results", batch_results);
         gv_json_object_set(response, "query_count", gv_json_number((double)qcount));
@@ -2076,26 +2138,80 @@ GV_HttpResponse *rest_handle_graph_stats(const GV_HandlerContext *ctx,
     return rest_response_json(obj);
 }
 
-static GV_HttpResponse *kg_wal_attach_response(const GV_HandlerContext *ctx,
-                                               const GV_HttpRequest *request) {
+/** @brief Create directory @p path (owner-only) if it does not exist; errors surface on attach. */
+static void rest_mkdir(const char *path) {
+#ifdef _WIN32
+    (void)_mkdir(path);
+#else
+    (void)mkdir(path, 0700);
+#endif
+}
+
+/** @brief 1 when @p a and @p b name the same file (inode match when both exist, else path match). */
+static int rest_same_file(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    struct stat sa, sb;
+    if (stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_ino != 0) {
+        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    }
+    return strcmp(a, b) == 0;
+}
+
+/** @brief 1 when graph snapshot @p snap or its "<snap>.wal" would alias the vector database's files. */
+static int rest_aliases_db_files(const GV_Database *db, const char *snap) {
+    if (!db || !db->filepath) return 0;
+    char wal[1100], db_wal[1100];
+    snprintf(wal, sizeof(wal), "%s.wal", snap);
+    snprintf(db_wal, sizeof(db_wal), "%s.wal", db->filepath);
+    const char *db_files[3] = {db->filepath, db->wal_path, db_wal};
+    for (size_t i = 0; i < 3; i++) {
+        if (rest_same_file(snap, db_files[i]) || rest_same_file(wal, db_files[i])) return 1;
+    }
+    return 0;
+}
+
+/**
+ * @brief Shared /graph/wal/attach and /kg/wal/attach: confine {"path"} to data_dir/<subdir>/,
+ *        force the @p suffix and refuse anything aliasing the vector database or its WAL.
+ */
+static GV_HttpResponse *rest_graph_wal_attach(const GV_HandlerContext *ctx,
+                                              const GV_HttpRequest *request, int is_kg) {
+    const char *subdir = is_kg ? "kg" : "graph";
+    const char *suffix = is_kg ? ".gvkg" : ".gvgraph";
     const char *req_path = NULL;
     GV_JsonValue *body = NULL;
     if (request->body && request->body_length > 0) {
         GV_JsonError error;
         body = rest_parse_body(request, &error);
-        if (body) req_path = gv_json_get_string_path(body, "path");
+        if (!body) {
+            return rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_json",
+                                       gv_json_error_string(error));
+        }
+        req_path = gv_json_get_string_path(body, "path");
     }
+    if (!req_path || !req_path[0]) req_path = "default";
+    size_t rl = strlen(req_path), sl = strlen(suffix);
+    int has_suffix = rl >= sl && strcmp(req_path + rl - sl, suffix) == 0;
+    char rel[512];
+    int n = snprintf(rel, sizeof(rel), "%s/%s%s", subdir, req_path, has_suffix ? "" : suffix);
+    if (body) gv_json_free(body);
     const char *base_dir = (ctx->config && ctx->config->data_dir)
                                ? ctx->config->data_dir : "./data";
     char confined[1024];
-    if (server_confine_save_path(base_dir, req_path, confined,
-                                 sizeof(confined)) != 0) {
-        if (body) gv_json_free(body);
+    if (n < 0 || (size_t)n >= sizeof(rel) ||
+        server_confine_save_path(base_dir, rel, confined, sizeof(confined)) != 0) {
         return rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_path",
                                    "Invalid or unsafe path");
     }
-    if (body) gv_json_free(body);
-    int rc = kg_wal_attach(ctx->kg, confined);
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s/%s", base_dir, subdir);
+    rest_mkdir(base_dir);
+    rest_mkdir(dir);
+    if (rest_aliases_db_files(ctx->db, confined)) {
+        return rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_path",
+                                   "Path aliases the vector database or its WAL");
+    }
+    int rc = is_kg ? kg_wal_attach(ctx->kg, confined) : graph_wal_attach(ctx->graph, confined);
     if (rc != 0) {
         return rest_response_error(GV_HTTP_500_INTERNAL_ERROR, "wal_attach_failed",
                                    "Failed to attach WAL");
@@ -2109,7 +2225,7 @@ GV_HttpResponse *rest_handle_kg_wal_attach(const GV_HandlerContext *ctx,
         return rest_response_error(GV_HTTP_404_NOT_FOUND, "not_found",
                                    "No knowledge graph attached to server");
     }
-    return kg_wal_attach_response(ctx, request);
+    return rest_graph_wal_attach(ctx, request, 1);
 }
 
 GV_HttpResponse *rest_handle_kg_wal_checkpoint(const GV_HandlerContext *ctx,
@@ -2132,29 +2248,7 @@ GV_HttpResponse *rest_handle_graph_wal_attach(const GV_HandlerContext *ctx,
         return rest_response_error(GV_HTTP_404_NOT_FOUND, "not_found",
                                    "No graph attached to server");
     }
-    /* Same body/confine flow as the KG variant but against the property graph. */
-    const char *req_path = NULL;
-    GV_JsonValue *body = NULL;
-    if (request->body && request->body_length > 0) {
-        GV_JsonError error;
-        body = rest_parse_body(request, &error);
-        if (body) req_path = gv_json_get_string_path(body, "path");
-    }
-    const char *base_dir = (ctx->config && ctx->config->data_dir)
-                               ? ctx->config->data_dir : "./data";
-    char confined[1024];
-    if (server_confine_save_path(base_dir, req_path, confined,
-                                 sizeof(confined)) != 0) {
-        if (body) gv_json_free(body);
-        return rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_path",
-                                   "Invalid or unsafe path");
-    }
-    if (body) gv_json_free(body);
-    if (graph_wal_attach(ctx->graph, confined) != 0) {
-        return rest_response_error(GV_HTTP_500_INTERNAL_ERROR,
-                                   "wal_attach_failed", "Failed to attach WAL");
-    }
-    return rest_response_success("WAL attached");
+    return rest_graph_wal_attach(ctx, request, 0);
 }
 
 GV_HttpResponse *rest_handle_graph_wal_checkpoint(const GV_HandlerContext *ctx,

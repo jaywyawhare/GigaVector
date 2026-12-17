@@ -73,6 +73,7 @@ typedef struct {
     size_t max_queued_requests;     /**< Worker queue bound (default: 4 * thread_pool_size) */
     const char *tls_cert_file;      /**< PEM certificate chain */
     const char *tls_key_file;       /**< PEM private key */
+    const char *rbac_namespace;     /**< RBAC resource name of the served database (NULL = "*") */
 } GV_GrpcConfig;
 
 /** Default confinement base directory for the gRPC SAVE handler. */

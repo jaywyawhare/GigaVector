@@ -92,6 +92,29 @@ int main(void) {
         txn_registry_destroy(r2);
     }
 
+    {
+        GV_TxnRegistry *r3 = txn_registry_create_ttl(0);
+        char tk[GV_TXN_TOKEN_SIZE];
+        ASSERT(txn_registry_begin(r3, db, tk, sizeof(tk)) == 0, "begin counted txn");
+        GV_DBTxn *ct = txn_registry_get(r3, tk);
+        ASSERT(ct != NULL && db_txn_add_vector(ct, v, D) == 0, "stage into counted txn");
+        txn_registry_add_staged(r3, tk, 1, 0);
+        txn_registry_add_staged(r3, tk, 0, 2);
+        size_t ins = 0, del = 0;
+        txn_registry_staged(r3, tk, &ins, &del);
+        ASSERT(ins == 1 && del == 2, "staged counts accumulate");
+        ASSERT(txn_registry_commit_held(r3, tk) == GV_TXN_OK, "commit a held txn");
+        ASSERT(txn_registry_count(r3) == 0, "held commit removes the entry");
+        ASSERT(txn_registry_get(r3, tk) == NULL, "token invalid after held commit");
+
+        ASSERT(txn_registry_begin(r3, db, tk, sizeof(tk)) == 0, "begin txn to roll back");
+        ASSERT(txn_registry_get(r3, tk) != NULL, "hold txn");
+        ASSERT(txn_registry_rollback_held(r3, tk) == 0, "roll back a held txn");
+        ASSERT(txn_registry_count(r3) == 0, "held rollback removes the entry");
+        ASSERT(txn_registry_commit_held(r3, "deadbeef") == -2, "held commit of unknown token");
+        txn_registry_destroy(r3);
+    }
+
     db_close(db);
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL TXN-REGISTRY TESTS PASSED\n", failures);
     return failures ? 1 : 0;

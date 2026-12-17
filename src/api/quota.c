@@ -317,7 +317,12 @@ GV_QuotaResult gv_quota_check_insert(GV_QuotaManager *mgr, const char *tenant_id
 }
 
 GV_QuotaResult gv_quota_check_query(GV_QuotaManager *mgr, const char *tenant_id) {
+    return gv_quota_check_queries(mgr, tenant_id, 1);
+}
+
+GV_QuotaResult gv_quota_check_queries(GV_QuotaManager *mgr, const char *tenant_id, size_t count) {
     if (!mgr || !tenant_id) return GV_QUOTA_ERROR;
+    if (count == 0) return GV_QUOTA_OK;
 
     pthread_mutex_lock(&mgr->mutex);
 
@@ -331,7 +336,9 @@ GV_QuotaResult gv_quota_check_query(GV_QuotaManager *mgr, const char *tenant_id)
     const GV_QuotaConfig *cfg = &entry->config;
 
     if (cfg->max_qps > 0.0) {
-        if (!token_bucket_try_consume(&entry->qps_bucket, 1.0)) {
+        double need = (double)count;
+        if (need > entry->qps_bucket.max_tokens) need = entry->qps_bucket.max_tokens;
+        if (!token_bucket_try_consume(&entry->qps_bucket, need)) {
             entry->usage.total_throttled++;
             pthread_mutex_unlock(&mgr->mutex);
             return GV_QUOTA_THROTTLED;
