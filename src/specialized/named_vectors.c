@@ -14,6 +14,7 @@
 #include "core/heap.h"
 #include "core/types.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -533,7 +534,8 @@ int named_vectors_save(const GV_NamedVectorStore *store, const char *filepath) {
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&store->rwlock);
 
-    FILE *fp = fopen(filepath, "wb");
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, filepath);
     if (!fp) {
         pthread_rwlock_unlock((pthread_rwlock_t *)&store->rwlock);
         return -1;
@@ -573,12 +575,11 @@ int named_vectors_save(const GV_NamedVectorStore *store, const char *filepath) {
         }
     }
 
-    fclose(fp);
     pthread_rwlock_unlock((pthread_rwlock_t *)&store->rwlock);
-    return 0;
+    return gv_atomic_commit(&af, 1) == 0 ? 0 : -1;
 
 fail:
-    fclose(fp);
+    gv_atomic_abort(&af);
     pthread_rwlock_unlock((pthread_rwlock_t *)&store->rwlock);
     return -1;
 }
@@ -588,6 +589,12 @@ GV_NamedVectorStore *named_vectors_load(const char *filepath) {
 
     FILE *fp = fopen(filepath, "rb");
     if (!fp) return NULL;
+
+    uint64_t file_size = 0;
+    if (fseek(fp, 0, SEEK_END) != 0) goto fail;
+    long end_pos = ftell(fp);
+    if (end_pos < 0 || fseek(fp, 0, SEEK_SET) != 0) goto fail;
+    file_size = (uint64_t)end_pos;
 
     uint32_t magic = 0, version = 0;
     if (read_u32(fp, &magic) != 0 || magic != GV_NV_MAGIC) goto fail;
@@ -599,6 +606,7 @@ GV_NamedVectorStore *named_vectors_load(const char *filepath) {
 
     uint64_t point_count_u64 = 0;
     if (read_u64(fp, &point_count_u64) != 0) goto fail;
+    if (point_count_u64 > file_size) goto fail;
     size_t point_count = (size_t)point_count_u64;
 
     GV_NamedVectorStore *store = named_vectors_create();
@@ -633,6 +641,12 @@ GV_NamedVectorStore *named_vectors_load(const char *filepath) {
             goto fail;
         }
         if (read_u32(fp, &dist_type) != 0) {
+            gv_free(name);
+            named_vectors_destroy(store);
+            goto fail;
+        }
+
+        if (dimension_u64 == 0 || dimension_u64 > file_size / sizeof(float)) {
             gv_free(name);
             named_vectors_destroy(store);
             goto fail;

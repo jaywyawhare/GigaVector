@@ -7,7 +7,9 @@
 #include <stdint.h>
 
 #include "specialized/quantization.h"
+#include "specialized/binary_quant.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 
 /* File format constants */
 #define GV_QUANT_MAGIC_0 'G'
@@ -342,13 +344,14 @@ int quant_encode(const GV_QuantCodebook *cb, const float *vector,
     case GV_QUANT_TERNARY: {
         /* 1.5-bit stored as 2 bits per value.
          * Encoding:  00 = -1,  01 = 0,  10 = +1.
-         * Values within [-threshold*std, +threshold*std] map to 0. */
+         * Values within mean +- threshold*std map to 0. */
         for (size_t d = 0; d < dimension; d++) {
             float thresh = cb->ternary_threshold * cb->std_vals[d];
+            float centred = vector[d] - cb->mean_vals[d];
             uint8_t code;
-            if (vector[d] > thresh) {
+            if (centred > thresh) {
                 code = 2; /* +1 */
-            } else if (vector[d] < -thresh) {
+            } else if (centred < -thresh) {
                 code = 0; /* -1 */
             } else {
                 code = 1; /*  0 */
@@ -415,9 +418,9 @@ static float quant_decode_scalar(const GV_QuantCodebook *cb, const uint8_t *code
     switch (cb->type) {
     case GV_QUANT_TERNARY:
         q = (codes[d / 4] >> (6 - (d * 2) % 8)) & 0x03;
-        if (q == 2) return cb->std_vals[d];
-        if (q == 0) return -cb->std_vals[d];
-        return 0.0f;
+        if (q == 2) return cb->mean_vals[d] + cb->std_vals[d];
+        if (q == 0) return cb->mean_vals[d] - cb->std_vals[d];
+        return cb->mean_vals[d];
     case GV_QUANT_2BIT:
         q = (codes[d / 4] >> (6 - (d * 2) % 8)) & 0x03;
         break;
@@ -472,30 +475,6 @@ int quant_decode(const GV_QuantCodebook *cb, const uint8_t *codes,
     return 0;
 }
 
-/** @brief Hamming distance between two packed MSB-first bit codes of @p dimension bits. */
-static size_t quant_hamming(const uint8_t *a_codes, const uint8_t *b_codes,
-                            size_t code_bytes, size_t dimension) {
-    size_t hamming = 0;
-    size_t full_u64 = code_bytes / 8;
-    for (size_t i = 0; i < full_u64; i++) {
-        uint64_t a, b;
-        memcpy(&a, a_codes + i * 8, sizeof(a));
-        memcpy(&b, b_codes + i * 8, sizeof(b));
-        hamming += gv_popcount64(a ^ b);
-    }
-    for (size_t i = full_u64 * 8; i < code_bytes; i++) {
-        hamming += gv_popcount64((uint64_t)(a_codes[i] ^ b_codes[i]));
-    }
-
-    size_t tail_bits = dimension % 8;
-    if (tail_bits > 0 && code_bytes > 0) {
-        uint8_t mask = (uint8_t)(0xFF << (8 - tail_bits));
-        uint8_t last_xor = (a_codes[code_bytes - 1] ^ b_codes[code_bytes - 1]);
-        hamming = hamming - gv_popcount64((uint64_t)last_xor) + gv_popcount64((uint64_t)(last_xor & mask));
-    }
-    return hamming;
-}
-
 /** @brief Level index of dimension @p d inside a packed code of @p type. */
 static inline size_t quant_code_level(GV_QuantType type, const uint8_t *codes, size_t d) {
     switch (type) {
@@ -515,9 +494,9 @@ static float quant_level_value(const GV_QuantCodebook *cb, size_t d, size_t l, s
         return l ? mag : -mag;
     }
     if (cb->type == GV_QUANT_TERNARY) {
-        if (l == 2) return cb->std_vals[d];
-        if (l == 0) return -cb->std_vals[d];
-        return 0.0f;
+        if (l == 2) return cb->mean_vals[d] + cb->std_vals[d];
+        if (l == 0) return cb->mean_vals[d] - cb->std_vals[d];
+        return cb->mean_vals[d];
     }
     float lo, hi;
     get_quant_range(cb, d, &lo, &hi);
@@ -610,7 +589,7 @@ float quant_distance_prepared(const GV_QuantQuery *query, const uint8_t *codes) 
     size_t dimension = query->dimension;
 
     if (query->qcodes) {
-        return (float)quant_hamming(query->qcodes, codes,
+        return (float)binary_hamming_bytes(query->qcodes, codes,
                                     quant_code_size(cb, dimension), dimension);
     }
     const float *table = query->dist_table;
@@ -678,7 +657,7 @@ float quant_distance_qq(const GV_QuantCodebook *cb,
     if (dimension != cb->dimension) return -1.0f;
 
     if (cb->type == GV_QUANT_BINARY) {
-        return (float)quant_hamming(codes_a, codes_b, quant_code_size(cb, dimension), dimension);
+        return (float)binary_hamming_bytes(codes_a, codes_b, quant_code_size(cb, dimension), dimension);
     }
 
     float dist_sq = 0.0f;
@@ -693,7 +672,8 @@ float quant_distance_qq(const GV_QuantCodebook *cb,
 int quant_codebook_save(const GV_QuantCodebook *cb, const char *path) {
     if (!cb || !path) return -1;
 
-    FILE *f = fopen(path, "wb");
+    GV_AtomicFile af;
+    FILE *f = gv_atomic_open(&af, path);
     if (!f) return -1;
 
     if (write_u8(f, GV_QUANT_MAGIC_0) != 0) goto fail;
@@ -721,11 +701,10 @@ int quant_codebook_save(const GV_QuantCodebook *cb, const char *path) {
         if (fwrite(cb->rotation, sizeof(float), n, f) != n) goto fail;
     }
 
-    if (fclose(f) != 0) return -1;
-    return 0;
+    return gv_atomic_commit(&af, 1) == 0 ? 0 : -1;
 
 fail:
-    fclose(f);
+    gv_atomic_abort(&af);
     return -1;
 }
 
@@ -761,6 +740,10 @@ GV_QuantCodebook *quant_codebook_load(const char *path) {
 
     size_t dim = (size_t)dim_u32;
     if (dim == 0) goto fail;
+    if (type_u32 > (uint32_t)GV_QUANT_8BIT) goto fail;
+    if (mode_u32 > (uint32_t)GV_QUANT_ASYMMETRIC) goto fail;
+    if (rabitq_u32 > 1) goto fail;
+    if (type_u32 == (uint32_t)GV_QUANT_TERNARY && !(isfinite(thresh_f) && thresh_f >= 0.0f)) goto fail;
 
     GV_QuantCodebook *cb = (GV_QuantCodebook *)gv_calloc(1, sizeof(GV_QuantCodebook));
     if (!cb) goto fail;

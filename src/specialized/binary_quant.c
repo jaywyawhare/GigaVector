@@ -84,35 +84,27 @@ size_t binary_hamming_distance_fast(const GV_BinaryVector *a, const GV_BinaryVec
         return SIZE_MAX;
     }
 
-    size_t distance = 0;
-    size_t bytes = a->bytes_per_vector;
-    size_t full_uint64s = bytes / 8;
-
-    for (size_t i = 0; i < full_uint64s * 8; i += 8) {
-        uint64_t av, bv;
-        memcpy(&av, a->bits + i, sizeof(av));
-        memcpy(&bv, b->bits + i, sizeof(bv));
-        distance += gv_popcount64(av ^ bv);
-    }
-
-    for (size_t i = full_uint64s * 8; i < bytes; ++i) {
-        uint8_t x = a->bits[i] ^ b->bits[i];
-        distance += gv_popcount64((uint64_t)x);
-    }
-
-    size_t bits_used = a->dimension;
-    size_t bits_in_last_byte = bits_used % 8;
-    if (bits_in_last_byte > 0 && bytes > 0) {
-        uint8_t mask = (uint8_t)(0xFF << (8 - bits_in_last_byte));
-        uint8_t last_byte_a = a->bits[bytes - 1] & mask;
-        uint8_t last_byte_b = b->bits[bytes - 1] & mask;
-        uint8_t last_xor = last_byte_a ^ last_byte_b;
-        
-        size_t last_distance = gv_popcount64((uint64_t)last_xor);
-        size_t full_last_distance = gv_popcount64((uint64_t)(a->bits[bytes - 1] ^ b->bits[bytes - 1]));
-        distance = distance - full_last_distance + last_distance;
-    }
-
-    return distance;
+    return binary_hamming_bytes(a->bits, b->bits, a->bytes_per_vector, a->dimension);
 }
 
+
+size_t binary_hamming_bytes(const uint8_t *a, const uint8_t *b, size_t bytes, size_t dimension) {
+    size_t distance = 0;
+    size_t full = bytes / 8;
+    for (size_t i = 0; i < full * 8; i += 8) {
+        uint64_t av, bv;
+        memcpy(&av, a + i, sizeof(av));
+        memcpy(&bv, b + i, sizeof(bv));
+        distance += gv_popcount64(av ^ bv);
+    }
+    for (size_t i = full * 8; i < bytes; ++i) {
+        distance += gv_popcount64((uint64_t)(uint8_t)(a[i] ^ b[i]));
+    }
+    size_t tail = dimension % 8;
+    if (tail > 0 && bytes > 0) {
+        uint8_t x = (uint8_t)(a[bytes - 1] ^ b[bytes - 1]);
+        uint8_t mask = (uint8_t)(0xFF << (8 - tail));
+        distance = distance - gv_popcount64((uint64_t)x) + gv_popcount64((uint64_t)(uint8_t)(x & mask));
+    }
+    return distance;
+}

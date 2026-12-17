@@ -10,7 +10,7 @@ extern "C" {
 
 typedef enum {
     GV_EMBEDDED_INDEX_FLAT = 0, /**< Brute-force linear scan. */
-    GV_EMBEDDED_INDEX_HNSW = 1, /**< Simplified single-level HNSW graph. */
+    GV_EMBEDDED_INDEX_HNSW = 1, /**< Single-layer HNSW graph (L2-built, heuristic links, beam search in the query metric). */
     GV_EMBEDDED_INDEX_LSH  = 2  /**< Random hyperplane LSH with multiple tables. */
 } GV_EmbeddedIndexType;
 
@@ -21,7 +21,7 @@ typedef struct {
     size_t memory_limit_mb;  /**< Soft memory budget in MiB; default 64. */
     int mmap_storage;        /**< Use mmap for file-backed storage; default 0. */
     const char *storage_path; /**< File path for persistence; NULL = in-memory only. */
-    int quantize;            /**< Quantization bits: 0=none, 4=4bit, 8=8bit; default 0. */
+    int quantize;            /**< Accepted for compatibility (0, 4 or 8) and persisted; vectors are always stored as float32. */
 } GV_EmbeddedConfig;
 
 typedef struct GV_EmbeddedDB GV_EmbeddedDB;
@@ -142,8 +142,10 @@ size_t embedded_memory_usage(const GV_EmbeddedDB *db);
 /**
  * @brief Save the database to a binary file.
  *
- * File format: header (magic "GVEM", dimension, count, index_type, quant)
- * followed by vector data and index-specific data.
+ * Written atomically (temp file, fsync, rename). Format version 2: header
+ * (magic "GVEM", version, dimension, count, index_type, quantize, max_vectors,
+ * memory_limit_mb), deleted bitmap, vector data, then the HNSW graph or LSH
+ * hyperplanes. embedded_load() also reads version 1 files.
  *
  * @param db Database handle; must be non-NULL.
  * @param path Output file path.
@@ -154,6 +156,8 @@ int embedded_save(const GV_EmbeddedDB *db, const char *path);
 /**
  * @brief Load a database from a binary file previously saved with
  *        embedded_save().
+ *
+ * Rejects files whose sizes, counts or graph ids are inconsistent.
  *
  * @param path File path to load.
  * @return New database handle, or NULL on error.

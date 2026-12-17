@@ -69,6 +69,9 @@ size_t binary_hamming_distance_fast(const GV_BinaryVector *a, const GV_BinaryVec
  */
 size_t binary_bytes_needed(size_t dimension);
 
+/** @brief Hamming distance between two MSB-first packed bit codes of @p bytes bytes, counting only the first @p dimension bits. */
+size_t binary_hamming_bytes(const uint8_t *a, const uint8_t *b, size_t bytes, size_t dimension);
+
 /**
  * @brief Create a binary vector from pre-allocated bit array.
  *

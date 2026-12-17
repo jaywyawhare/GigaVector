@@ -11,6 +11,8 @@
 #include "specialized/conditional.h"
 #include "core/memory.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
+#include "storage/soa_storage.h"
 #include "schema/metadata.h"
 #include "core/utils.h"
 
@@ -79,31 +81,10 @@ static int ensure_slot_capacity(GV_CondManager *mgr, size_t index)
     return 0;
 }
 
-/**
- * @brief Find a metadata value by key in a linked list.
- *
- * @return Pointer to the value string, or NULL if not found.
- */
-static const char *find_metadata_value(const GV_Metadata *meta, const char *key)
-{
-    const GV_Metadata *cur = meta;
-    while (cur) {
-        if (cur->key && strcmp(cur->key, key) == 0) {
-            return cur->value;
-        }
-        cur = cur->next;
-    }
-    return NULL;
-}
-
-/**
- * @brief Check whether a metadata field exists in a linked list.
- *
- * @return 1 if found, 0 if not found.
- */
+/** @brief 1 when @p key is present in @p meta. */
 static int metadata_field_exists(const GV_Metadata *meta, const char *key)
 {
-    return find_metadata_value(meta, key) != NULL ? 1 : 0;
+    return metadata_find(meta, key) != NULL ? 1 : 0;
 }
 
 /**
@@ -118,7 +99,7 @@ static GV_ConditionalResult evaluate_condition(const GV_CondManager *mgr,
                                                 const GV_Condition *cond)
 {
     GV_Database *db = mgr->db;
-    GV_SoAStorage *soa = db->soa_storage;
+    GV_SoAStorage *soa = db_row_store(db);
 
     switch (cond->type) {
 
@@ -141,7 +122,7 @@ static GV_ConditionalResult evaluate_condition(const GV_CondManager *mgr,
     case GV_COND_METADATA_EQ: {
         if (!cond->field_name || !cond->field_value) return GV_COND_FAILED;
         GV_Metadata *meta = soa_storage_get_metadata(soa, index);
-        const char *val = find_metadata_value(meta, cond->field_name);
+        const char *val = metadata_find(meta, cond->field_name);
         if (!val || strcmp(val, cond->field_value) != 0) {
             return GV_COND_FAILED;
         }
@@ -221,46 +202,67 @@ void cond_destroy(GV_CondManager *mgr)
     gv_free(mgr);
 }
 
+/**
+ * @brief Take the write lock inside a WAL batch and check that @p index names a row with satisfied conditions.
+ * @return GV_COND_OK with the lock held, else the failure result with the lock released.
+ */
+static GV_ConditionalResult cond_begin(GV_CondManager *mgr, size_t index,
+                                       const GV_Condition *conditions, size_t condition_count)
+{
+    GV_Database *db = mgr->db;
+    db_wal_batch_begin();
+    pthread_rwlock_wrlock(&db->rwlock);
+    GV_SoAStorage *rows = db_row_store(db);
+    GV_ConditionalResult r = GV_COND_OK;
+    if (!rows || index >= rows->count) {
+        r = GV_COND_NOT_FOUND;
+    } else if (ensure_slot_capacity(mgr, index) != 0) {
+        r = GV_COND_FAILED;
+    } else {
+        r = evaluate_all(mgr, index, conditions, condition_count);
+    }
+    if (r != GV_COND_OK) {
+        pthread_rwlock_unlock(&db->rwlock);
+        (void)db_wal_batch_end();
+    }
+    return r;
+}
+
+/**
+ * @brief Finish an operation begun by cond_begin: bump the version on success, release the lock, settle the WAL, emit CDC.
+ * @param rc Result of the *_locked mutation (0 = applied).
+ */
+static GV_ConditionalResult cond_end(GV_CondManager *mgr, size_t index, int rc,
+                                     GV_CDCEventType cdc_type, GV_EventType wh_type,
+                                     const float *data)
+{
+    GV_Database *db = mgr->db;
+    uint64_t seq = 0;
+    if (rc == 0) {
+        bump_version(mgr, index);
+        seq = db_cdc_reserve_locked(db);
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    if (db_wal_batch_end() != 0) {
+        db_cdc_cancel(db, seq);
+        return GV_COND_FAILED;
+    }
+    if (rc != 0) return GV_COND_FAILED;
+    db_emit_change_seq(db, seq, cdc_type, wh_type, index, data, data ? db->dimension : 0);
+    return GV_COND_OK;
+}
+
 GV_ConditionalResult cond_update_vector(GV_CondManager *mgr, size_t index,
                                             const float *new_data, size_t dimension,
                                             const GV_Condition *conditions,
                                             size_t condition_count)
 {
-    if (!mgr || !new_data) return GV_COND_FAILED;
-
-    GV_Database *db = mgr->db;
-
-    if (dimension != db->dimension) return GV_COND_FAILED;
-
-    pthread_rwlock_wrlock(&db->rwlock);
-
-    if (!db->soa_storage || index >= db->soa_storage->count) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return GV_COND_NOT_FOUND;
-    }
-
-    if (ensure_slot_capacity(mgr, index) != 0) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return GV_COND_FAILED;
-    }
-
-    GV_ConditionalResult result = evaluate_all(mgr, index, conditions, condition_count);
-    if (result != GV_COND_OK) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return result;
-    }
-
-    if (soa_storage_update_data(db->soa_storage, index, new_data) != 0) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return GV_COND_FAILED;
-    }
-
-    bump_version(mgr, index);
-
-    pthread_rwlock_unlock(&db->rwlock);
-    return GV_COND_OK;
+    if (!mgr || !new_data || dimension != mgr->db->dimension) return GV_COND_FAILED;
+    GV_ConditionalResult r = cond_begin(mgr, index, conditions, condition_count);
+    if (r != GV_COND_OK) return r;
+    int rc = db_update_vector_locked(mgr->db, index, new_data, dimension);
+    return cond_end(mgr, index, rc, GV_CDC_UPDATE, GV_EVENT_UPDATE, new_data);
 }
-
 
 GV_ConditionalResult cond_update_metadata(GV_CondManager *mgr, size_t index,
                                               const char *key, const char *value,
@@ -268,140 +270,21 @@ GV_ConditionalResult cond_update_metadata(GV_CondManager *mgr, size_t index,
                                               size_t condition_count)
 {
     if (!mgr || !key || !value) return GV_COND_FAILED;
-
-    GV_Database *db = mgr->db;
-
-    pthread_rwlock_wrlock(&db->rwlock);
-
-    if (!db->soa_storage || index >= db->soa_storage->count) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return GV_COND_NOT_FOUND;
-    }
-
-    if (ensure_slot_capacity(mgr, index) != 0) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return GV_COND_FAILED;
-    }
-
-    GV_ConditionalResult result = evaluate_all(mgr, index, conditions, condition_count);
-    if (result != GV_COND_OK) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return result;
-    }
-
-    GV_Metadata *existing = soa_storage_get_metadata(db->soa_storage, index);
-
-    /* Clone existing metadata into a temporary GV_Vector for set_metadata */
-    GV_Metadata *new_list = NULL;
-    GV_Metadata **tail = &new_list;
-    for (const GV_Metadata *cur = existing; cur; cur = cur->next) {
-        GV_Metadata *node = gv_alloc(sizeof(GV_Metadata));
-        if (!node) {
-            metadata_free(new_list);
-            pthread_rwlock_unlock(&db->rwlock);
-            return GV_COND_FAILED;
-        }
-        node->key = gv_dup_cstr(cur->key);
-        node->value = gv_dup_cstr(cur->value);
-        node->next = NULL;
-        if (!node->key || !node->value) {
-            gv_free(node->key);
-            gv_free(node->value);
-            gv_free(node);
-            metadata_free(new_list);
-            pthread_rwlock_unlock(&db->rwlock);
-            return GV_COND_FAILED;
-        }
-        *tail = node;
-        tail = &node->next;
-    }
-
-    int found = 0;
-    for (GV_Metadata *cur = new_list; cur; cur = cur->next) {
-        if (strcmp(cur->key, key) == 0) {
-            char *dup = gv_dup_cstr(value);
-            if (!dup) {
-                metadata_free(new_list);
-                pthread_rwlock_unlock(&db->rwlock);
-                return GV_COND_FAILED;
-            }
-            gv_free(cur->value);
-            cur->value = dup;
-            found = 1;
-            break;
-        }
-    }
-
-    if (!found) {
-        GV_Metadata *node = gv_alloc(sizeof(GV_Metadata));
-        if (!node) {
-            metadata_free(new_list);
-            pthread_rwlock_unlock(&db->rwlock);
-            return GV_COND_FAILED;
-        }
-        node->key = gv_dup_cstr(key);
-        node->value = gv_dup_cstr(value);
-        node->next = new_list;
-        if (!node->key || !node->value) {
-            gv_free(node->key);
-            gv_free(node->value);
-            gv_free(node);
-            metadata_free(new_list);
-            pthread_rwlock_unlock(&db->rwlock);
-            return GV_COND_FAILED;
-        }
-        new_list = node;
-    }
-
-    /* Apply: soa_storage_update_metadata transfers ownership of new_list */
-    if (soa_storage_update_metadata(db->soa_storage, index, new_list) != 0) {
-        metadata_free(new_list);
-        pthread_rwlock_unlock(&db->rwlock);
-        return GV_COND_FAILED;
-    }
-
-    bump_version(mgr, index);
-
-    pthread_rwlock_unlock(&db->rwlock);
-    return GV_COND_OK;
+    GV_ConditionalResult r = cond_begin(mgr, index, conditions, condition_count);
+    if (r != GV_COND_OK) return r;
+    int rc = db_update_vector_metadata_locked(mgr->db, index, &key, &value, 1);
+    return cond_end(mgr, index, rc, GV_CDC_UPDATE, GV_EVENT_UPDATE, NULL);
 }
-
 
 GV_ConditionalResult cond_delete(GV_CondManager *mgr, size_t index,
                                      const GV_Condition *conditions,
                                      size_t condition_count)
 {
     if (!mgr) return GV_COND_FAILED;
-
-    GV_Database *db = mgr->db;
-
-    pthread_rwlock_wrlock(&db->rwlock);
-
-    if (!db->soa_storage || index >= db->soa_storage->count) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return GV_COND_NOT_FOUND;
-    }
-
-    if (ensure_slot_capacity(mgr, index) != 0) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return GV_COND_FAILED;
-    }
-
-    GV_ConditionalResult result = evaluate_all(mgr, index, conditions, condition_count);
-    if (result != GV_COND_OK) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return result;
-    }
-
-    if (soa_storage_mark_deleted(db->soa_storage, index) != 0) {
-        pthread_rwlock_unlock(&db->rwlock);
-        return GV_COND_FAILED;
-    }
-
-    bump_version(mgr, index);
-
-    pthread_rwlock_unlock(&db->rwlock);
-    return GV_COND_OK;
+    GV_ConditionalResult r = cond_begin(mgr, index, conditions, condition_count);
+    if (r != GV_COND_OK) return r;
+    int rc = db_delete_vector_by_index_locked(mgr->db, index);
+    return cond_end(mgr, index, rc, GV_CDC_DELETE, GV_EVENT_DELETE, NULL);
 }
 
 uint64_t cond_get_version(const GV_CondManager *mgr, size_t index)
@@ -434,57 +317,52 @@ int cond_batch_update(GV_CondManager *mgr,
     }
 
     GV_Database *db = mgr->db;
-    size_t dimension = db->dimension;
+    uint64_t *seqs = (uint64_t *)gv_calloc(batch_size, sizeof(uint64_t));
+    if (!seqs) return -1;
     int success_count = 0;
 
-    /* Acquire write lock once for the entire batch */
+    db_wal_batch_begin();
     pthread_rwlock_wrlock(&db->rwlock);
-
+    GV_SoAStorage *rows = db_row_store(db);
     for (size_t i = 0; i < batch_size; i++) {
         size_t idx = indices[i];
-
-        if (!db->soa_storage || idx >= db->soa_storage->count) {
+        if (!rows || idx >= rows->count) {
             results[i] = GV_COND_NOT_FOUND;
             continue;
         }
-
-        if (ensure_slot_capacity(mgr, idx) != 0) {
+        if (ensure_slot_capacity(mgr, idx) != 0 || !vectors[i]) {
             results[i] = GV_COND_FAILED;
             continue;
         }
-
-        GV_ConditionalResult r = evaluate_all(mgr, idx,
-                                               conditions[i],
-                                               condition_counts[i]);
+        GV_ConditionalResult r = evaluate_all(mgr, idx, conditions[i], condition_counts[i]);
         if (r != GV_COND_OK) {
             results[i] = r;
             continue;
         }
-
-        /* Guard the per-element vector: the single-item path checks it, but the
-         * batch path fed it straight to update_data, dereferencing a NULL entry. */
-        if (!vectors[i]) {
+        if (db_update_vector_locked(db, idx, vectors[i], db->dimension) != 0) {
             results[i] = GV_COND_FAILED;
             continue;
         }
-
-        if (soa_storage_update_data(db->soa_storage, idx, vectors[i]) != 0) {
-            results[i] = GV_COND_FAILED;
-            continue;
-        }
-
         bump_version(mgr, idx);
+        seqs[i] = db_cdc_reserve_locked(db);
         results[i] = GV_COND_OK;
         success_count++;
     }
-
     pthread_rwlock_unlock(&db->rwlock);
 
-    /* Suppress unused-variable warning for dimension; it is implicitly
-     * validated by soa_storage_update_data against the SoA storage. */
-    (void)dimension;
-
-    return success_count;
+    int durable = db_wal_batch_end() == 0;
+    for (size_t i = 0; i < batch_size; i++) {
+        if (results[i] != GV_COND_OK) continue;
+        if (durable) {
+            db_emit_change_seq(db, seqs[i], GV_CDC_UPDATE, GV_EVENT_UPDATE, indices[i], vectors[i],
+                               db->dimension);
+        } else {
+            db_cdc_cancel(db, seqs[i]);
+            results[i] = GV_COND_FAILED;
+        }
+    }
+    gv_free(seqs);
+    return durable ? success_count : 0;
 }
 
 GV_ConditionalResult cond_migrate_embedding(GV_CondManager *mgr, size_t index,

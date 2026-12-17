@@ -141,11 +141,15 @@ GV_GPUIndex *gpu_index_create(GV_GPUContext *ctx, const float *vectors,
                                   size_t count, size_t dimension);
 
 /**
- * @brief Create a GPU index from a database.
+ * @brief Create a GPU index from a database's live (non-deleted) rows, read under its lock.
+ *
+ * Search results from this index are database vector ids, and gpu_index_remove /
+ * gpu_index_update take database ids too. Rows appended with gpu_index_add get
+ * ids continuing from the database's slot count at creation time.
  *
  * @param ctx GPU context.
  * @param db Database to upload.
- * @return GPU index, or NULL on error.
+ * @return GPU index, or NULL on error or when the database has no readable rows.
  */
 GV_GPUIndex *gpu_index_from_db(GV_GPUContext *ctx, GV_Database *db);
 
@@ -162,8 +166,11 @@ int gpu_index_add(GV_GPUIndex *index, const float *vectors, size_t count);
 /**
  * @brief Remove vectors from a GPU index.
  *
+ * Remaining rows may be reordered; for an index from gpu_index_create the ids are
+ * row positions, so ids returned before the call can change.
+ *
  * @param index GPU index.
- * @param indices Indices to remove.
+ * @param indices Ids to remove (database ids for a gpu_index_from_db index); unknown ids are ignored.
  * @param count Number of indices.
  * @return 0 on success, -1 on error.
  */
@@ -173,7 +180,7 @@ int gpu_index_remove(GV_GPUIndex *index, const size_t *indices, size_t count);
  * @brief Update vectors in a GPU index.
  *
  * @param index GPU index.
- * @param indices Indices to update.
+ * @param indices Ids to update (database ids for a gpu_index_from_db index); unknown ids are ignored.
  * @param vectors New vector data.
  * @param count Number of vectors.
  * @return 0 on success, -1 on error.
@@ -234,7 +241,11 @@ int gpu_index_compute_distances(GV_GPUIndex *index, const float *queries,
                                     float *distances);
 
 /**
- * @brief Perform k-NN search on GPU.
+ * @brief Perform exact k-NN search on GPU (CPU fallback when CUDA is unavailable or fails).
+ *
+ * Each query's results are sorted by ascending distance. When fewer than k vectors
+ * qualify (k > num_vectors, or radius filtering), the remaining slots hold
+ * index (size_t)-1 and distance FLT_MAX.
  *
  * @param ctx GPU context.
  * @param queries Query vectors.
@@ -310,6 +321,18 @@ int gpu_batch_search(GV_GPUContext *ctx, GV_Database *db,
                          const float *queries, size_t num_queries, size_t k,
                          size_t *indices, float *distances);
 
+/**
+ * @brief gpu_batch_search with an explicit metric (gpu_batch_search uses GV_GPU_EUCLIDEAN).
+ *
+ * Searches only live rows, snapshotted once under the database read lock; result
+ * indices are database vector ids, padded with (size_t)-1 / FLT_MAX when k exceeds
+ * the live count.
+ */
+int gpu_batch_search_ex(GV_GPUContext *ctx, GV_Database *db,
+                        const float *queries, size_t num_queries, size_t k,
+                        GV_GPUDistanceMetric metric,
+                        size_t *indices, float *distances);
+
 /* ---- Multi-device (multi-GPU) search ---- */
 
 /**
@@ -348,10 +371,10 @@ int gpu_multi_batch_search(GV_GPUMultiContext *mctx, GV_Database *db,
  * @param ctx GPU context.
  * @param vectors Training vectors.
  * @param num_vectors Number of training vectors.
- * @param dimension Vector dimension.
+ * @param dimension Vector dimension, a multiple of num_subquantizers.
  * @param num_centroids Number of coarse centroids.
  * @param num_subquantizers Number of PQ subquantizers.
- * @param bits_per_subquantizer Bits per subquantizer (typically 8).
+ * @param bits_per_subquantizer Bits per subquantizer, 1..16 (typically 8).
  * @param centroids Output coarse centroids.
  * @param codebooks Output PQ codebooks.
  * @return 0 on success, -1 on error.

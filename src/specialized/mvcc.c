@@ -394,28 +394,26 @@ GV_Transaction *gv_txn_begin(GV_MVCCManager *mgr)
     txn->gv_txn_id = mgr->next_txn_id++;
     txn->snapshot_txn_id = txn->gv_txn_id - 1;
 
-    /* Freeze the in-flight set. Counting first keeps this a single allocation;
-     * an allocation failure degrades to the old watermark-only behaviour
-     * rather than failing the begin outright. */
     size_t n_active = 0;
     for (const GV_TxnEntry *e = mgr->active_txns; e; e = e->next) n_active++;
-    if (n_active > 0) {
-        txn->snapshot_active = (uint64_t *)gv_alloc(n_active * sizeof(uint64_t));
-        if (txn->snapshot_active) {
-            size_t k = 0;
-            for (const GV_TxnEntry *e = mgr->active_txns; e && k < n_active; e = e->next)
-                txn->snapshot_active[k++] = e->gv_txn_id;
-            txn->snapshot_active_count = k;
-            qsort(txn->snapshot_active, k, sizeof(uint64_t), mvcc_cmp_u64);
-        }
-    }
-
     GV_TxnEntry *entry = gv_alloc(sizeof(GV_TxnEntry));
-    if (!entry) {
+    if (n_active > 0 && entry) {
+        txn->snapshot_active = (uint64_t *)gv_alloc(n_active * sizeof(uint64_t));
+    }
+    if (!entry || (n_active > 0 && !txn->snapshot_active)) {
         pthread_mutex_unlock(&mgr->mutex);
+        gv_free(entry);
+        gv_free(txn->snapshot_active);
         gv_free(txn);
         return NULL;
     }
+    size_t k = 0;
+    for (const GV_TxnEntry *e = mgr->active_txns; e && k < n_active; e = e->next)
+        txn->snapshot_active[k++] = e->gv_txn_id;
+    txn->snapshot_active_count = k;
+    if (k > 1)
+        qsort(txn->snapshot_active, k, sizeof(uint64_t), mvcc_cmp_u64);
+
     entry->gv_txn_id = txn->gv_txn_id;
     entry->txn = txn;
     entry->next = mgr->active_txns;

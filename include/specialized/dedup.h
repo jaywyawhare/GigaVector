@@ -86,6 +86,12 @@ size_t dedup_count(const GV_DedupIndex *dedup);
  */
 void dedup_clear(GV_DedupIndex *dedup);
 
+/** @brief Fill @p count rows of @p dimension floats with N(0,1) LSH hyperplanes drawn from @p seed (0 means 42). */
+void dedup_lsh_hyperplanes(float *planes, size_t count, size_t dimension, uint64_t seed);
+
+/** @brief Random-hyperplane signature: bit b is set when dot(@p data, plane b) >= 0; @p bits is capped at 32. */
+uint32_t dedup_lsh_signature(const float *data, const float *planes, size_t bits, size_t dimension);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,7 +1,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <float.h>
 #include "specialized/gpu.h"
+#include "storage/database.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -203,6 +206,131 @@ static int test_gpu_index_search_null(void) {
     return 0;
 }
 
+#define KN_DIM 8u
+#define KN_N 700u
+#define KN_Q 5u
+#define KN_K 10u
+
+/** @brief Deterministic pseudo-random float in [-1, 1). */
+static float kn_rand(unsigned *state) {
+    *state = *state * 1103515245u + 12345u;
+    return (float)((*state >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+}
+
+/** @brief Brute-force distance matching the gpu metric contract. */
+static float kn_dist(const float *a, const float *b, GV_GPUDistanceMetric m) {
+    float s = 0, dot = 0, na = 0, nb = 0;
+    for (unsigned d = 0; d < KN_DIM; d++) {
+        float diff = a[d] - b[d];
+        s += (m == GV_GPU_MANHATTAN) ? (diff < 0 ? -diff : diff) : diff * diff;
+        dot += a[d] * b[d];
+        na += a[d] * a[d];
+        nb += b[d] * b[d];
+    }
+    if (m == GV_GPU_DOT_PRODUCT) return -dot;
+    if (m == GV_GPU_COSINE) return 1.0f - dot / (sqrtf(na) * sqrtf(nb));
+    return m == GV_GPU_MANHATTAN ? s : sqrtf(s);
+}
+
+static int test_gpu_knn_matches_bruteforce(void) {
+    static float base[KN_N * KN_DIM];
+    float queries[KN_Q * KN_DIM];
+    unsigned st = 7;
+    for (unsigned i = 0; i < KN_N * KN_DIM; i++) base[i] = kn_rand(&st);
+    for (unsigned i = 0; i < KN_Q * KN_DIM; i++) queries[i] = kn_rand(&st);
+
+    GV_GPUContext *ctx = gpu_create(NULL);
+    ASSERT(ctx != NULL, "create ctx");
+    for (int m = GV_GPU_EUCLIDEAN; m <= GV_GPU_MANHATTAN; m++) {
+        GV_GPUSearchParams p = { .metric = (GV_GPUDistanceMetric)m, .k = KN_K };
+        size_t idx[KN_Q * KN_K];
+        float dist[KN_Q * KN_K];
+        ASSERT(gpu_knn_search(ctx, queries, KN_Q, base, KN_N, KN_DIM, &p, idx, dist) == 0, "knn");
+        for (unsigned q = 0; q < KN_Q; q++) {
+            for (unsigned j = 0; j < KN_K; j++) {
+                ASSERT(idx[q * KN_K + j] < KN_N, "result index in range");
+                float want = kn_dist(queries + q * KN_DIM, base + idx[q * KN_K + j] * KN_DIM,
+                                     (GV_GPUDistanceMetric)m);
+                ASSERT(fabsf(want - dist[q * KN_K + j]) < 1e-4f, "reported distance matches");
+                if (j) ASSERT(dist[q * KN_K + j - 1] <= dist[q * KN_K + j], "sorted ascending");
+            }
+            float kth = dist[q * KN_K + KN_K - 1];
+            unsigned closer = 0;
+            for (unsigned v = 0; v < KN_N; v++) {
+                if (kn_dist(queries + q * KN_DIM, base + v * KN_DIM, (GV_GPUDistanceMetric)m) < kth - 1e-5f)
+                    closer++;
+            }
+            ASSERT(closer < KN_K, "no unreported vector is closer than the k-th result");
+        }
+    }
+
+    GV_GPUSearchParams big = { .metric = GV_GPU_EUCLIDEAN, .k = 6 };
+    size_t idx6[6];
+    float dist6[6];
+    ASSERT(gpu_knn_search(ctx, queries, 1, base, 4, KN_DIM, &big, idx6, dist6) == 0,
+           "k larger than vector count succeeds");
+    for (unsigned j = 0; j < 4; j++) ASSERT(idx6[j] < 4, "first rows are real results");
+    ASSERT(idx6[4] == (size_t)-1 && idx6[5] == (size_t)-1, "tail padded with -1");
+    ASSERT(dist6[4] == FLT_MAX, "tail distance padded with FLT_MAX");
+    gpu_destroy(ctx);
+    return 0;
+}
+
+static int test_gpu_db_live_rows_only(void) {
+    GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open db");
+    float rows[4][2] = {{0, 0}, {1, 0}, {5, 5}, {9, 1}};
+    for (int i = 0; i < 4; i++) ASSERT(db_add_vector(db, rows[i], 2) == 0, "add");
+    ASSERT(db_delete_vector_by_index(db, 0) == 0, "delete row 0");
+
+    GV_GPUContext *ctx = gpu_create(NULL);
+    ASSERT(ctx != NULL, "create ctx");
+    float q[2] = {0, 0};
+    size_t idx[5];
+    float dist[5];
+    ASSERT(gpu_batch_search(ctx, db, q, 1, 5, idx, dist) == 0, "batch search with k > live");
+    ASSERT(idx[0] == 1 && idx[1] == 2 && idx[2] == 3, "deleted row skipped, db ids returned");
+    ASSERT(idx[3] == (size_t)-1 && idx[4] == (size_t)-1, "padding past live rows");
+
+    float q2[2] = {1, 1};
+    ASSERT(gpu_batch_search_ex(ctx, db, q2, 1, 1, GV_GPU_COSINE, idx, dist) == 0, "cosine batch");
+    ASSERT(idx[0] == 2, "cosine nearest is the diagonal row");
+
+    GV_GPUIndex *gi = gpu_index_from_db(ctx, db);
+    ASSERT(gi != NULL, "index from db");
+    size_t n = 0;
+    ASSERT(gpu_index_info(gi, &n, NULL, NULL) == 0 && n == 3, "index holds live rows only");
+    GV_GPUSearchParams p = { .metric = GV_GPU_EUCLIDEAN, .k = 1 };
+    ASSERT(gpu_index_search(gi, q, &p, idx, dist) == 1 && idx[0] == 1, "index returns db id");
+    size_t rm = 1;
+    ASSERT(gpu_index_remove(gi, &rm, 1) == 0, "remove by db id");
+    ASSERT(gpu_index_search(gi, q, &p, idx, dist) == 1 && idx[0] == 2, "removed id gone");
+    float extra[2] = {0.1f, 0.0f};
+    ASSERT(gpu_index_add(gi, extra, 1) == 0, "append");
+    ASSERT(gpu_index_search(gi, q, &p, idx, dist) == 1 && idx[0] == 4, "appended row continues ids");
+    gpu_index_destroy(gi);
+
+    gpu_destroy(ctx);
+    db_close(db);
+    return 0;
+}
+
+static int test_gpu_train_ivfpq_args(void) {
+    GV_GPUContext *ctx = gpu_create(NULL);
+    ASSERT(ctx != NULL, "create ctx");
+    float v[64 * 4];
+    unsigned st = 3;
+    for (unsigned i = 0; i < 64 * 4; i++) v[i] = kn_rand(&st);
+    float cents[4 * 4];
+    float books[2 * 16 * 2];
+    ASSERT(gpu_train_ivfpq(ctx, v, 64, 4, 4, 3, 4, cents, books) == -1, "dim not divisible rejected");
+    ASSERT(gpu_train_ivfpq(ctx, v, 64, 4, 4, 2, 64, cents, books) == -1, "oversized bits rejected");
+    ASSERT(gpu_train_ivfpq(ctx, v, 64, 4, 4, 2, 4, cents, books) == 0, "train succeeds");
+    for (unsigned i = 0; i < 2 * 16 * 2; i++) ASSERT(isfinite(books[i]), "codebooks finite");
+    gpu_destroy(ctx);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -227,6 +355,9 @@ int main(void) {
         {"Testing gpu_distance_metric_values...", test_gpu_distance_metric_values},
         {"Testing gpu_batch_add_null...", test_gpu_batch_add_null},
         {"Testing gpu_index_search_null...", test_gpu_index_search_null},
+        {"Testing gpu_knn_matches_bruteforce...", test_gpu_knn_matches_bruteforce},
+        {"Testing gpu_db_live_rows_only...", test_gpu_db_live_rows_only},
+        {"Testing gpu_train_ivfpq_args...", test_gpu_train_ivfpq_args},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

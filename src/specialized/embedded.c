@@ -1,36 +1,47 @@
 #include <float.h>
-#include "core/memory.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "specialized/embedded.h"
-#include "search/distance.h"
+#include "core/atomic_file.h"
 #include "core/heap.h"
+#include "core/memory.h"
 #include "core/utils.h"
+#include "search/distance.h"
+#include "specialized/dedup.h"
+#include "specialized/embedded.h"
 
 #define GV_EMBEDDED_MAGIC "GVEM"
 #define GV_EMBEDDED_MAGIC_LEN 4
-#define GV_EMBEDDED_FILE_VERSION 1
+#define GV_EMBEDDED_FILE_VERSION 2
+#define GV_EMBEDDED_FILE_VERSION_V1 1
 
 #define GV_EMBEDDED_HNSW_M_DEFAULT 16
+#define GV_EMBEDDED_HNSW_M_MAX 128
+#define GV_EMBEDDED_HNSW_EF_CONSTRUCTION 100
+#define GV_EMBEDDED_HNSW_EF_MAX 4096
+#define GV_EMBEDDED_HNSW_EF_SEARCH_MIN 64
+#define GV_EMBEDDED_NONE ((size_t)-1)
+#define GV_EMBEDDED_UNLINKED UINT32_MAX
 
 typedef struct {
-    size_t *neighbors;     /**< Neighbor indices (up to M entries). */
+    size_t *neighbors;     /**< Out-links (capacity 2*M); NULL while the row is not in the graph. */
     size_t neighbor_count;
 } GV_EmbeddedHNSWNode;
 
 typedef struct {
     GV_EmbeddedHNSWNode *nodes;
     size_t capacity;
-    size_t M;             /**< Max neighbors per node. */
+    size_t M;               /**< Links chosen per insert; nodes keep up to 2*M. */
     size_t ef_construction;
+    size_t entry;           /**< Graph entry row, GV_EMBEDDED_NONE when empty. */
 } GV_EmbeddedHNSW;
 
 #define GV_EMBEDDED_LSH_TABLES_DEFAULT 8
 #define GV_EMBEDDED_LSH_BITS_DEFAULT   12
+#define GV_EMBEDDED_LSH_SEED           42
 
 typedef struct {
     size_t *indices;
@@ -39,7 +50,7 @@ typedef struct {
 } GV_EmbeddedLSHBucket;
 
 typedef struct {
-    float **hyperplanes;         /**< [num_tables * num_bits][dimension] */
+    float *hyperplanes;            /**< [num_tables * num_bits][dimension], row-major. */
     GV_EmbeddedLSHBucket **tables; /**< [num_tables][num_buckets] */
     size_t num_tables;
     size_t num_bits;
@@ -48,25 +59,19 @@ typedef struct {
 } GV_EmbeddedLSH;
 
 typedef struct {
-    float *min_vals;   /**< Per-dimension minimum (dimension floats). */
-    float *max_vals;   /**< Per-dimension maximum (dimension floats). */
-    uint8_t *data;     /**< Quantized vector storage. */
-    size_t bytes_per_vector;
-} GV_EmbeddedQuant;
-
-typedef struct {
     float dist;
     size_t idx;
 } GV_EmbeddedHeapItem;
 
 GV_HEAP_DEFINE(emb_heap, GV_EmbeddedHeapItem)
+GV_MIN_HEAP_DEFINE(emb_minheap, GV_EmbeddedHeapItem)
 
 struct GV_EmbeddedDB {
     size_t dimension;
     int index_type;
     size_t max_vectors;
     size_t memory_limit_mb;
-    int quantize;
+    int quantize;            /**< Accepted config value, persisted; storage is always float32. */
 
     float *vectors;          /**< [capacity * dimension] floats. */
     size_t count;            /**< Next insertion slot (total slots used). */
@@ -77,48 +82,28 @@ struct GV_EmbeddedDB {
 
     size_t memory_used;
 
-    GV_EmbeddedQuant *quant;
-
     GV_EmbeddedHNSW *hnsw;
     GV_EmbeddedLSH  *lsh;
 };
 
-static void *emb_tracked_malloc(GV_EmbeddedDB *db, size_t size) {
-    if (db->memory_limit_mb > 0) {
-        size_t limit = db->memory_limit_mb * 1024UL * 1024UL;
-        if (db->memory_used + size > limit) {
-            return NULL;
-        }
-    }
-    void *ptr = gv_alloc(size);
-    if (ptr) {
-        db->memory_used += size;
-    }
-    return ptr;
+/** @brief 1 when allocating @p size more bytes stays within the memory budget. */
+static int emb_budget_ok(const GV_EmbeddedDB *db, size_t size) {
+    if (db->memory_limit_mb == 0) return 1;
+    size_t limit = db->memory_limit_mb * 1024UL * 1024UL;
+    return db->memory_used <= limit && size <= limit - db->memory_used;
 }
 
 static void *emb_tracked_calloc(GV_EmbeddedDB *db, size_t nmemb, size_t size) {
+    if (size != 0 && nmemb > SIZE_MAX / size) return NULL;
     size_t total = nmemb * size;
-    if (db->memory_limit_mb > 0) {
-        size_t limit = db->memory_limit_mb * 1024UL * 1024UL;
-        if (db->memory_used + total > limit) {
-            return NULL;
-        }
-    }
+    if (!emb_budget_ok(db, total)) return NULL;
     void *ptr = gv_calloc(nmemb, size);
-    if (ptr) {
-        db->memory_used += total;
-    }
+    if (ptr) db->memory_used += total;
     return ptr;
 }
 
 static void *emb_tracked_realloc(GV_EmbeddedDB *db, void *ptr, size_t old_size, size_t new_size) {
-    if (new_size > old_size && db->memory_limit_mb > 0) {
-        size_t limit = db->memory_limit_mb * 1024UL * 1024UL;
-        if (db->memory_used + (new_size - old_size) > limit) {
-            return NULL;
-        }
-    }
+    if (new_size > old_size && !emb_budget_ok(db, new_size - old_size)) return NULL;
     void *new_ptr = gv_realloc(ptr, new_size);
     if (new_ptr) {
         if (new_size > old_size) {
@@ -133,11 +118,7 @@ static void *emb_tracked_realloc(GV_EmbeddedDB *db, void *ptr, size_t old_size, 
 static void emb_tracked_free(GV_EmbeddedDB *db, void *ptr, size_t size) {
     if (ptr) {
         gv_free(ptr);
-        if (db->memory_used >= size) {
-            db->memory_used -= size;
-        } else {
-            db->memory_used = 0;
-        }
+        db->memory_used = db->memory_used >= size ? db->memory_used - size : 0;
     }
 }
 
@@ -154,14 +135,21 @@ static void emb_clear_deleted(GV_EmbeddedDB *db, size_t idx) {
     db->deleted[idx / 8] &= (uint8_t)~(1U << (idx % 8));
 }
 
+static const float *emb_row(const GV_EmbeddedDB *db, size_t idx) {
+    return db->vectors + idx * db->dimension;
+}
+
 /** @brief Clamp an embedded distance selector to a GV_DistanceType (unknown -> EUCLIDEAN). */
 static GV_DistanceType emb_metric(int dist_type) {
     return (dist_type >= GV_DISTANCE_EUCLIDEAN && dist_type <= GV_DISTANCE_JACCARD)
                ? (GV_DistanceType)dist_type : GV_DISTANCE_EUCLIDEAN;
 }
 
-static float emb_compute_distance(const float *a, const float *b, size_t dim, int dist_type) {
-    return gv_distance_raw(a, b, dim, emb_metric(dist_type));
+/** @brief Order heap items by ascending distance. */
+static int emb_item_cmp(const void *a, const void *b) {
+    float da = ((const GV_EmbeddedHeapItem *)a)->dist;
+    float db = ((const GV_EmbeddedHeapItem *)b)->dist;
+    return (da > db) - (da < db);
 }
 
 /** @brief Pop a max-heap into out[] in ascending distance order; empties the heap. */
@@ -177,99 +165,23 @@ static size_t emb_heap_drain(GV_EmbeddedHeapItem *heap, size_t size, GV_Embedded
 
 /** @brief Exact top-k over all live rows, scored in blocks with the batched kernels. */
 static void emb_brute_search(const GV_EmbeddedDB *db, const float *query, int dist_type,
-                             size_t k, GV_EmbeddedHeapItem *heap, size_t *heap_size,
-                             size_t skip) {
+                             size_t k, GV_EmbeddedHeapItem *heap, size_t *heap_size) {
     enum { BLK = 64 };
     float d[BLK];
     GV_DistanceType m = emb_metric(dist_type);
     for (size_t base = 0; base < db->count; base += BLK) {
         size_t n = db->count - base < BLK ? db->count - base : BLK;
-        gv_distance_rows(query, db->vectors + base * db->dimension, n, db->dimension, m, d);
+        gv_distance_rows(query, emb_row(db, base), n, db->dimension, m, d);
         for (size_t j = 0; j < n; ++j) {
             size_t i = base + j;
-            if (i == skip || emb_is_deleted(db, i)) continue;
+            if (emb_is_deleted(db, i)) continue;
             emb_heap_push(heap, heap_size, k, (GV_EmbeddedHeapItem){d[j], i});
         }
     }
 }
 
-static size_t emb_quant_bytes_per_vector(size_t dimension, int bits) {
-    return (dimension * (size_t)bits + 7) / 8;
-}
-
-static GV_EmbeddedQuant *emb_quant_create(GV_EmbeddedDB *db, size_t capacity) {
-    GV_EmbeddedQuant *q = (GV_EmbeddedQuant *)emb_tracked_calloc(db, 1, sizeof(GV_EmbeddedQuant));
-    if (!q) return NULL;
-
-    q->min_vals = (float *)emb_tracked_calloc(db, db->dimension, sizeof(float));
-    q->max_vals = (float *)emb_tracked_calloc(db, db->dimension, sizeof(float));
-    if (!q->min_vals || !q->max_vals) {
-        emb_tracked_free(db, q->min_vals, db->dimension * sizeof(float));
-        emb_tracked_free(db, q->max_vals, db->dimension * sizeof(float));
-        emb_tracked_free(db, q, sizeof(GV_EmbeddedQuant));
-        return NULL;
-    }
-
-    for (size_t d = 0; d < db->dimension; ++d) {
-        q->min_vals[d] =  FLT_MAX;
-        q->max_vals[d] = -FLT_MAX;
-    }
-
-    q->bytes_per_vector = emb_quant_bytes_per_vector(db->dimension, db->quantize);
-    size_t data_size = capacity * q->bytes_per_vector;
-    if (data_size > 0) {
-        q->data = (uint8_t *)emb_tracked_calloc(db, data_size, 1);
-        if (!q->data) {
-            emb_tracked_free(db, q->min_vals, db->dimension * sizeof(float));
-            emb_tracked_free(db, q->max_vals, db->dimension * sizeof(float));
-            emb_tracked_free(db, q, sizeof(GV_EmbeddedQuant));
-            return NULL;
-        }
-    }
-    return q;
-}
-
-static void emb_quant_destroy(GV_EmbeddedDB *db, GV_EmbeddedQuant *q) {
-    if (!q) return;
-    emb_tracked_free(db, q->data, db->capacity * q->bytes_per_vector);
-    emb_tracked_free(db, q->min_vals, db->dimension * sizeof(float));
-    emb_tracked_free(db, q->max_vals, db->dimension * sizeof(float));
-    emb_tracked_free(db, q, sizeof(GV_EmbeddedQuant));
-}
-
-static void emb_quant_update_minmax(GV_EmbeddedQuant *q, const float *vec, size_t dim) {
-    for (size_t d = 0; d < dim; ++d) {
-        if (vec[d] < q->min_vals[d]) q->min_vals[d] = vec[d];
-        if (vec[d] > q->max_vals[d]) q->max_vals[d] = vec[d];
-    }
-}
-
-static void emb_quant_encode(const GV_EmbeddedQuant *q, const float *vec,
-                              size_t dim, int bits, uint8_t *out) {
-    int max_val = (1 << bits) - 1;
-    memset(out, 0, q->bytes_per_vector);
-
-    size_t bit_offset = 0;
-    for (size_t d = 0; d < dim; ++d) {
-        float range = q->max_vals[d] - q->min_vals[d];
-        float normalized;
-        if (range < 1e-9f) {
-            normalized = 0.0f;
-        } else {
-            normalized = (vec[d] - q->min_vals[d]) / range;
-        }
-        if (normalized < 0.0f) normalized = 0.0f;
-        if (normalized > 1.0f) normalized = 1.0f;
-
-        uint8_t quantized = (uint8_t)(normalized * max_val + 0.5f);
-
-        for (int b = 0; b < bits; ++b) {
-            if (quantized & (1U << b)) {
-                out[bit_offset / 8] |= (uint8_t)(1U << (bit_offset % 8));
-            }
-            bit_offset++;
-        }
-    }
+static size_t emb_hnsw_links(const GV_EmbeddedHNSW *h) {
+    return 2 * h->M;
 }
 
 static GV_EmbeddedHNSW *emb_hnsw_create(GV_EmbeddedDB *db, size_t capacity) {
@@ -277,7 +189,8 @@ static GV_EmbeddedHNSW *emb_hnsw_create(GV_EmbeddedDB *db, size_t capacity) {
     if (!h) return NULL;
 
     h->M = GV_EMBEDDED_HNSW_M_DEFAULT;
-    h->ef_construction = 64;
+    h->ef_construction = GV_EMBEDDED_HNSW_EF_CONSTRUCTION;
+    h->entry = GV_EMBEDDED_NONE;
     h->capacity = capacity;
 
     h->nodes = (GV_EmbeddedHNSWNode *)emb_tracked_calloc(db, capacity, sizeof(GV_EmbeddedHNSWNode));
@@ -285,16 +198,13 @@ static GV_EmbeddedHNSW *emb_hnsw_create(GV_EmbeddedDB *db, size_t capacity) {
         emb_tracked_free(db, h, sizeof(GV_EmbeddedHNSW));
         return NULL;
     }
-
     return h;
 }
 
 static void emb_hnsw_destroy(GV_EmbeddedDB *db, GV_EmbeddedHNSW *h) {
     if (!h) return;
     for (size_t i = 0; i < h->capacity; ++i) {
-        if (h->nodes[i].neighbors) {
-            emb_tracked_free(db, h->nodes[i].neighbors, h->M * sizeof(size_t));
-        }
+        emb_tracked_free(db, h->nodes[i].neighbors, emb_hnsw_links(h) * sizeof(size_t));
     }
     emb_tracked_free(db, h->nodes, h->capacity * sizeof(GV_EmbeddedHNSWNode));
     emb_tracked_free(db, h, sizeof(GV_EmbeddedHNSW));
@@ -303,8 +213,10 @@ static void emb_hnsw_destroy(GV_EmbeddedDB *db, GV_EmbeddedHNSW *h) {
 static int emb_hnsw_ensure_capacity(GV_EmbeddedDB *db, GV_EmbeddedHNSW *h, size_t needed) {
     if (needed <= h->capacity) return 0;
 
+    size_t max_nodes = SIZE_MAX / sizeof(GV_EmbeddedHNSWNode);
+    if (needed > max_nodes) return -1;
     size_t new_cap = h->capacity == 0 ? 64 : h->capacity;
-    while (new_cap < needed) new_cap *= 2;
+    while (new_cap < needed) new_cap = new_cap > max_nodes / 2 ? max_nodes : new_cap * 2;
 
     GV_EmbeddedHNSWNode *new_nodes = (GV_EmbeddedHNSWNode *)emb_tracked_realloc(
         db, h->nodes, h->capacity * sizeof(GV_EmbeddedHNSWNode),
@@ -317,250 +229,229 @@ static int emb_hnsw_ensure_capacity(GV_EmbeddedDB *db, GV_EmbeddedHNSW *h, size_
     return 0;
 }
 
-static int emb_hnsw_insert(GV_EmbeddedDB *db, size_t vec_idx) {
-    GV_EmbeddedHNSW *h = db->hnsw;
+/** @brief Graph distance: squared L2 while building, the query metric while searching. */
+static float emb_hnsw_dist(const GV_EmbeddedDB *db, const float *q, size_t idx,
+                           GV_DistanceType m, int build) {
+    return build ? gv_l2sq_raw(q, emb_row(db, idx), db->dimension)
+                 : gv_distance_raw(q, emb_row(db, idx), db->dimension, m);
+}
 
-    if (emb_hnsw_ensure_capacity(db, h, vec_idx + 1) != 0) return -1;
+/**
+ * @brief Best-first beam search from the entry row; writes up to @p ef nearest rows ascending to @p out.
+ * Deleted rows and @p skip are traversed but never returned.
+ */
+static int emb_hnsw_beam(const GV_EmbeddedDB *db, const float *q, size_t ef, GV_DistanceType m,
+                         int build, size_t skip, GV_EmbeddedHeapItem *out, size_t *out_n) {
+    const GV_EmbeddedHNSW *h = db->hnsw;
+    *out_n = 0;
+    if (h->entry == GV_EMBEDDED_NONE || h->entry >= db->count || ef == 0) return 0;
 
-    GV_EmbeddedHNSWNode *node = &h->nodes[vec_idx];
-    if (!node->neighbors) {
-        node->neighbors = (size_t *)emb_tracked_calloc(db, h->M, sizeof(size_t));
-        if (!node->neighbors) return -1;
-    }
-    node->neighbor_count = 0;
+    size_t ccap = 2 * ef + 16;
+    uint8_t *visited = (uint8_t *)gv_calloc((db->count + 7) / 8, 1);
+    GV_EmbeddedHeapItem *w = (GV_EmbeddedHeapItem *)gv_alloc(ef * sizeof(GV_EmbeddedHeapItem));
+    GV_EmbeddedHeapItem *c = (GV_EmbeddedHeapItem *)gv_alloc(ccap * sizeof(GV_EmbeddedHeapItem));
+    int rc = -1;
+    if (!visited || !w || !c) goto done;
 
-    const float *new_vec = db->vectors + vec_idx * db->dimension;
+    size_t wn = 0, cn = 0;
+    size_t e = h->entry;
+    GV_EmbeddedHeapItem start = {emb_hnsw_dist(db, q, e, m, build), e};
+    visited[e / 8] |= (uint8_t)(1U << (e % 8));
+    emb_minheap_push(c, &cn, ccap, start);
+    if (e != skip && !emb_is_deleted(db, e)) emb_heap_push(w, &wn, ef, start);
 
-    /* Find ef_construction nearest active nodes via brute-force scan
-     * (single-level HNSW -- we keep it simple for embedded mode). */
-    size_t ef = h->ef_construction;
-    if (ef > db->count) ef = db->count;
+    while (cn > 0) {
+        GV_EmbeddedHeapItem cur = c[0];
+        c[0] = c[--cn];
+        if (cn > 0) emb_minheap_sift_down(c, cn, 0);
+        if (wn == ef && cur.dist > w[0].dist) break;
+        if (cur.idx >= h->capacity) continue;
 
-    GV_EmbeddedHeapItem *candidates = NULL;
-    size_t cand_count = 0;
+        const GV_EmbeddedHNSWNode *node = &h->nodes[cur.idx];
+        if (!node->neighbors) continue;
+        for (size_t n = 0; n < node->neighbor_count; ++n) {
+            size_t nb = node->neighbors[n];
+            if (nb >= db->count || ((visited[nb / 8] >> (nb % 8)) & 1)) continue;
+            visited[nb / 8] |= (uint8_t)(1U << (nb % 8));
 
-    if (ef > 0) {
-        candidates = (GV_EmbeddedHeapItem *)gv_alloc(ef * sizeof(GV_EmbeddedHeapItem));
-        if (!candidates) return -1;
-
-        emb_brute_search(db, new_vec, GV_DISTANCE_EUCLIDEAN, ef, candidates, &cand_count, vec_idx);
-    }
-
-    size_t connect_count = cand_count < h->M ? cand_count : h->M;
-
-    if (cand_count > 0) {
-        GV_EmbeddedHeapItem *sorted = (GV_EmbeddedHeapItem *)gv_alloc(cand_count * sizeof(GV_EmbeddedHeapItem));
-        if (sorted) {
-            emb_heap_drain(candidates, cand_count, sorted);
-
-            for (size_t c = 0; c < connect_count; ++c) {
-                size_t neighbor_idx = sorted[c].idx;
-                node->neighbors[node->neighbor_count++] = neighbor_idx;
-
-                GV_EmbeddedHNSWNode *nb = &h->nodes[neighbor_idx];
-                if (!nb->neighbors) {
-                    nb->neighbors = (size_t *)emb_tracked_calloc(db, h->M, sizeof(size_t));
-                }
-                if (nb->neighbors && nb->neighbor_count < h->M) {
-                    nb->neighbors[nb->neighbor_count++] = vec_idx;
-                }
+            float d = emb_hnsw_dist(db, q, nb, m, build);
+            if (wn == ef && !(d < w[0].dist)) continue;
+            if (cn == ccap) {
+                GV_EmbeddedHeapItem *grown = (GV_EmbeddedHeapItem *)gv_realloc(
+                    c, 2 * ccap * sizeof(GV_EmbeddedHeapItem));
+                if (!grown) goto done;
+                c = grown;
+                ccap *= 2;
             }
-
-            gv_free(sorted);
+            GV_EmbeddedHeapItem item = {d, nb};
+            emb_minheap_push(c, &cn, ccap, item);
+            if (nb != skip && !emb_is_deleted(db, nb)) emb_heap_push(w, &wn, ef, item);
         }
     }
+    *out_n = emb_heap_drain(w, wn, out);
+    rc = 0;
 
-    gv_free(candidates);
+done:
+    gv_free(c);
+    gv_free(w);
+    gv_free(visited);
+    return rc;
+}
+
+/**
+ * @brief HNSW neighbour heuristic over @p cand (ascending squared L2 to the base row):
+ * keep a candidate only when it is closer to the base than to every row already kept.
+ */
+static size_t emb_hnsw_select(const GV_EmbeddedDB *db, const GV_EmbeddedHeapItem *cand, size_t n,
+                              size_t max, size_t *out) {
+    size_t kept = 0;
+    for (size_t i = 0; i < n && kept < max; ++i) {
+        const float *ci = emb_row(db, cand[i].idx);
+        int diverse = 1;
+        for (size_t j = 0; j < kept; ++j) {
+            if (gv_l2sq_raw(ci, emb_row(db, out[j]), db->dimension) < cand[i].dist) {
+                diverse = 0;
+                break;
+            }
+        }
+        if (diverse) out[kept++] = cand[i].idx;
+    }
+    return kept;
+}
+
+/** @brief Add the edge from -> to, re-pruning from's list with the heuristic when it is full. */
+static int emb_hnsw_link(GV_EmbeddedDB *db, size_t from, size_t to) {
+    GV_EmbeddedHNSW *h = db->hnsw;
+    GV_EmbeddedHNSWNode *node = &h->nodes[from];
+    size_t links = emb_hnsw_links(h);
+    if (!node->neighbors) return 0;
+    for (size_t i = 0; i < node->neighbor_count; ++i) {
+        if (node->neighbors[i] == to) return 0;
+    }
+    if (node->neighbor_count < links) {
+        node->neighbors[node->neighbor_count++] = to;
+        return 0;
+    }
+
+    GV_EmbeddedHeapItem *cand = (GV_EmbeddedHeapItem *)gv_alloc((links + 1) * sizeof(GV_EmbeddedHeapItem));
+    if (!cand) return -1;
+    const float *base = emb_row(db, from);
+    for (size_t i = 0; i < links; ++i) {
+        size_t nb = node->neighbors[i];
+        cand[i] = (GV_EmbeddedHeapItem){gv_l2sq_raw(base, emb_row(db, nb), db->dimension), nb};
+    }
+    cand[links] = (GV_EmbeddedHeapItem){gv_l2sq_raw(base, emb_row(db, to), db->dimension), to};
+    qsort(cand, links + 1, sizeof(GV_EmbeddedHeapItem), emb_item_cmp);
+    node->neighbor_count = emb_hnsw_select(db, cand, links + 1, links, node->neighbors);
+    gv_free(cand);
     return 0;
+}
+
+/** @brief Link row @p idx into the graph (or relink it after an overwrite). */
+static int emb_hnsw_insert(GV_EmbeddedDB *db, size_t idx) {
+    GV_EmbeddedHNSW *h = db->hnsw;
+    if (emb_hnsw_ensure_capacity(db, h, idx + 1) != 0) return -1;
+
+    GV_EmbeddedHNSWNode *node = &h->nodes[idx];
+    if (!node->neighbors) {
+        node->neighbors = (size_t *)emb_tracked_calloc(db, emb_hnsw_links(h), sizeof(size_t));
+        if (!node->neighbors) return -1;
+        node->neighbor_count = 0;
+    }
+    if (h->entry == GV_EMBEDDED_NONE) {
+        h->entry = idx;
+        return 0;
+    }
+
+    size_t ef = h->ef_construction;
+    GV_EmbeddedHeapItem *cand = (GV_EmbeddedHeapItem *)gv_alloc(ef * sizeof(GV_EmbeddedHeapItem));
+    size_t *sel = (size_t *)gv_alloc(h->M * sizeof(size_t));
+    int rc = -1;
+    size_t n = 0;
+    if (cand && sel &&
+        emb_hnsw_beam(db, emb_row(db, idx), ef, GV_DISTANCE_EUCLIDEAN, 1, idx, cand, &n) == 0) {
+        size_t s = emb_hnsw_select(db, cand, n, h->M, sel);
+        memcpy(node->neighbors, sel, s * sizeof(size_t));
+        node->neighbor_count = s;
+        rc = 0;
+        for (size_t i = 0; i < s && rc == 0; ++i) rc = emb_hnsw_link(db, sel[i], idx);
+    }
+    gv_free(sel);
+    gv_free(cand);
+    return rc;
 }
 
 static int emb_hnsw_search(const GV_EmbeddedDB *db, const float *query, size_t k,
-                            int dist_type, GV_EmbeddedHeapItem *heap, size_t *heap_size) {
-    GV_EmbeddedHNSW *h = db->hnsw;
-
-    size_t entry = (size_t)-1;
-    for (size_t i = 0; i < db->count; ++i) {
-        if (!emb_is_deleted(db, i)) { entry = i; break; }
-    }
-    if (entry == (size_t)-1) return 0;
-
-    size_t ef = k < 64 ? 64 : k * 2;
-    if (ef > db->count) ef = db->count;
-
-    uint8_t *visited = (uint8_t *)gv_calloc((db->count + 7) / 8, 1);
-    if (!visited) return -1;
-
-    GV_EmbeddedHeapItem *candidates = (GV_EmbeddedHeapItem *)gv_alloc(ef * sizeof(GV_EmbeddedHeapItem));
-    if (!candidates) { gv_free(visited); return -1; }
-    size_t cand_size = 0;
-
-    float entry_dist = emb_compute_distance(query, db->vectors + entry * db->dimension,
-                                             db->dimension, dist_type);
-    emb_heap_push(heap, heap_size, k, (GV_EmbeddedHeapItem){entry_dist, entry});
-    candidates[cand_size].dist = entry_dist;
-    candidates[cand_size].idx  = entry;
-    cand_size++;
-    visited[entry / 8] |= (uint8_t)(1U << (entry % 8));
-
-    size_t cursor = 0;
-    while (cursor < cand_size) {
-        size_t cur_idx = candidates[cursor].idx;
-        cursor++;
-
-        if (cur_idx >= h->capacity) continue;
-        GV_EmbeddedHNSWNode *node = &h->nodes[cur_idx];
-        if (!node->neighbors) continue;
-
-        for (size_t n = 0; n < node->neighbor_count; ++n) {
-            size_t nb_idx = node->neighbors[n];
-            if (nb_idx >= db->count) continue;
-            if (visited[nb_idx / 8] & (1U << (nb_idx % 8))) continue;
-            visited[nb_idx / 8] |= (uint8_t)(1U << (nb_idx % 8));
-
-            if (emb_is_deleted(db, nb_idx)) continue;
-
-            float dist = emb_compute_distance(query, db->vectors + nb_idx * db->dimension,
-                                               db->dimension, dist_type);
-            emb_heap_push(heap, heap_size, k, (GV_EmbeddedHeapItem){dist, nb_idx});
-
-            if (cand_size < ef) {
-                candidates[cand_size].dist = dist;
-                candidates[cand_size].idx  = nb_idx;
-                cand_size++;
-            }
-        }
+                           int dist_type, GV_EmbeddedHeapItem *heap, size_t *heap_size) {
+    size_t ef = k * 2 > GV_EMBEDDED_HNSW_EF_SEARCH_MIN ? k * 2 : GV_EMBEDDED_HNSW_EF_SEARCH_MIN;
+    if (db->count <= ef) {
+        emb_brute_search(db, query, dist_type, k, heap, heap_size);
+        return 0;
     }
 
-    gv_free(candidates);
-    gv_free(visited);
+    GV_EmbeddedHeapItem *out = (GV_EmbeddedHeapItem *)gv_alloc(ef * sizeof(GV_EmbeddedHeapItem));
+    if (!out) return -1;
+    size_t n = 0;
+    if (emb_hnsw_beam(db, query, ef, emb_metric(dist_type), 0, GV_EMBEDDED_NONE, out, &n) != 0) {
+        gv_free(out);
+        return -1;
+    }
+    for (size_t i = 0; i < n; ++i) emb_heap_push(heap, heap_size, k, out[i]);
+    gv_free(out);
     return 0;
-}
-
-static uint64_t emb_xorshift64(uint64_t *state) {
-    uint64_t x = *state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    return x;
-}
-
-static float emb_gaussian_random(uint64_t *state) {
-    float u1 = (float)emb_xorshift64(state) / (float)UINT64_MAX;
-    float u2 = (float)emb_xorshift64(state) / (float)UINT64_MAX;
-    if (u1 < 1e-9f) u1 = 1e-9f;
-    return sqrtf(-2.0f * logf(u1)) * cosf(2.0f * 3.14159265358979323846f * u2);
 }
 
 static GV_EmbeddedLSH *emb_lsh_create(GV_EmbeddedDB *db) {
     GV_EmbeddedLSH *l = (GV_EmbeddedLSH *)emb_tracked_calloc(db, 1, sizeof(GV_EmbeddedLSH));
     if (!l) return NULL;
 
-    l->num_tables = GV_EMBEDDED_LSH_TABLES_DEFAULT;
-    l->num_bits   = GV_EMBEDDED_LSH_BITS_DEFAULT;
-    l->dimension  = db->dimension;
-    l->num_buckets = 1UL << l->num_bits;
-    if (l->num_buckets > 4096) l->num_buckets = 4096;
+    l->num_tables  = GV_EMBEDDED_LSH_TABLES_DEFAULT;
+    l->num_bits    = GV_EMBEDDED_LSH_BITS_DEFAULT;
+    l->dimension   = db->dimension;
+    l->num_buckets = (size_t)1 << l->num_bits;
 
     size_t total_planes = l->num_tables * l->num_bits;
-    l->hyperplanes = (float **)emb_tracked_calloc(db, total_planes, sizeof(float *));
-    if (!l->hyperplanes) {
-        emb_tracked_free(db, l, sizeof(GV_EmbeddedLSH));
-        return NULL;
-    }
-
-    uint64_t rng_state = 42;
-    for (size_t i = 0; i < total_planes; ++i) {
-        l->hyperplanes[i] = (float *)emb_tracked_malloc(db, db->dimension * sizeof(float));
-        if (!l->hyperplanes[i]) {
-            for (size_t j = 0; j < i; ++j) {
-                emb_tracked_free(db, l->hyperplanes[j], db->dimension * sizeof(float));
-            }
-            emb_tracked_free(db, l->hyperplanes, total_planes * sizeof(float *));
-            emb_tracked_free(db, l, sizeof(GV_EmbeddedLSH));
-            return NULL;
-        }
-        for (size_t d = 0; d < db->dimension; ++d) {
-            l->hyperplanes[i][d] = emb_gaussian_random(&rng_state);
-        }
-    }
-
+    l->hyperplanes = (float *)emb_tracked_calloc(db, total_planes * db->dimension, sizeof(float));
     l->tables = (GV_EmbeddedLSHBucket **)emb_tracked_calloc(db, l->num_tables, sizeof(GV_EmbeddedLSHBucket *));
-    if (!l->tables) {
-        for (size_t i = 0; i < total_planes; ++i) {
-            emb_tracked_free(db, l->hyperplanes[i], db->dimension * sizeof(float));
+    if (l->hyperplanes && l->tables) {
+        dedup_lsh_hyperplanes(l->hyperplanes, total_planes, db->dimension, GV_EMBEDDED_LSH_SEED);
+        size_t t = 0;
+        for (; t < l->num_tables; ++t) {
+            l->tables[t] = (GV_EmbeddedLSHBucket *)emb_tracked_calloc(db, l->num_buckets,
+                                                                     sizeof(GV_EmbeddedLSHBucket));
+            if (!l->tables[t]) break;
         }
-        emb_tracked_free(db, l->hyperplanes, total_planes * sizeof(float *));
-        emb_tracked_free(db, l, sizeof(GV_EmbeddedLSH));
-        return NULL;
+        if (t == l->num_tables) return l;
     }
 
-    for (size_t t = 0; t < l->num_tables; ++t) {
-        l->tables[t] = (GV_EmbeddedLSHBucket *)emb_tracked_calloc(db, l->num_buckets, sizeof(GV_EmbeddedLSHBucket));
-        if (!l->tables[t]) {
-            for (size_t j = 0; j < t; ++j) {
-                for (size_t b = 0; b < l->num_buckets; ++b) {
-                    emb_tracked_free(db, l->tables[j][b].indices,
-                                     l->tables[j][b].capacity * sizeof(size_t));
-                }
-                emb_tracked_free(db, l->tables[j], l->num_buckets * sizeof(GV_EmbeddedLSHBucket));
-            }
-            emb_tracked_free(db, l->tables, l->num_tables * sizeof(GV_EmbeddedLSHBucket *));
-            for (size_t i = 0; i < total_planes; ++i) {
-                emb_tracked_free(db, l->hyperplanes[i], db->dimension * sizeof(float));
-            }
-            emb_tracked_free(db, l->hyperplanes, total_planes * sizeof(float *));
-            emb_tracked_free(db, l, sizeof(GV_EmbeddedLSH));
-            return NULL;
+    if (l->tables) {
+        for (size_t t = 0; t < l->num_tables; ++t) {
+            emb_tracked_free(db, l->tables[t], l->num_buckets * sizeof(GV_EmbeddedLSHBucket));
         }
+        emb_tracked_free(db, l->tables, l->num_tables * sizeof(GV_EmbeddedLSHBucket *));
     }
-
-    return l;
+    emb_tracked_free(db, l->hyperplanes, total_planes * db->dimension * sizeof(float));
+    emb_tracked_free(db, l, sizeof(GV_EmbeddedLSH));
+    return NULL;
 }
 
 static void emb_lsh_destroy(GV_EmbeddedDB *db, GV_EmbeddedLSH *l) {
     if (!l) return;
-
-    if (l->tables) {
-        for (size_t t = 0; t < l->num_tables; ++t) {
-            if (l->tables[t]) {
-                for (size_t b = 0; b < l->num_buckets; ++b) {
-                    emb_tracked_free(db, l->tables[t][b].indices,
-                                     l->tables[t][b].capacity * sizeof(size_t));
-                }
-                emb_tracked_free(db, l->tables[t], l->num_buckets * sizeof(GV_EmbeddedLSHBucket));
-            }
+    for (size_t t = 0; t < l->num_tables; ++t) {
+        for (size_t b = 0; b < l->num_buckets; ++b) {
+            emb_tracked_free(db, l->tables[t][b].indices, l->tables[t][b].capacity * sizeof(size_t));
         }
-        emb_tracked_free(db, l->tables, l->num_tables * sizeof(GV_EmbeddedLSHBucket *));
+        emb_tracked_free(db, l->tables[t], l->num_buckets * sizeof(GV_EmbeddedLSHBucket));
     }
-
-    if (l->hyperplanes) {
-        size_t total_planes = l->num_tables * l->num_bits;
-        for (size_t i = 0; i < total_planes; ++i) {
-            emb_tracked_free(db, l->hyperplanes[i], l->dimension * sizeof(float));
-        }
-        emb_tracked_free(db, l->hyperplanes, total_planes * sizeof(float *));
-    }
-
+    emb_tracked_free(db, l->tables, l->num_tables * sizeof(GV_EmbeddedLSHBucket *));
+    emb_tracked_free(db, l->hyperplanes, l->num_tables * l->num_bits * l->dimension * sizeof(float));
     emb_tracked_free(db, l, sizeof(GV_EmbeddedLSH));
 }
 
-static uint32_t emb_lsh_hash(const GV_EmbeddedLSH *l, const float *data, size_t table_idx) {
-    uint32_t hash = 0;
-    size_t base = table_idx * l->num_bits;
-
-    for (size_t b = 0; b < l->num_bits; ++b) {
-        const float *plane = l->hyperplanes[base + b];
-        float dot = 0.0f;
-        for (size_t d = 0; d < l->dimension; ++d) {
-            dot += data[d] * plane[d];
-        }
-        if (dot >= 0.0f) {
-            hash |= (1U << b);
-        }
-    }
-
-    return hash;
+static size_t emb_lsh_bucket(const GV_EmbeddedLSH *l, const float *data, size_t table_idx) {
+    uint32_t hash = dedup_lsh_signature(data, l->hyperplanes + table_idx * l->num_bits * l->dimension,
+                                        l->num_bits, l->dimension);
+    return (size_t)hash % l->num_buckets;
 }
 
 static int emb_lsh_bucket_add(GV_EmbeddedDB *db, GV_EmbeddedLSHBucket *bucket, size_t idx) {
@@ -579,41 +470,33 @@ static int emb_lsh_bucket_add(GV_EmbeddedDB *db, GV_EmbeddedLSHBucket *bucket, s
 
 static int emb_lsh_insert(GV_EmbeddedDB *db, size_t vec_idx) {
     GV_EmbeddedLSH *l = db->lsh;
-    const float *data = db->vectors + vec_idx * db->dimension;
-
+    const float *data = emb_row(db, vec_idx);
     for (size_t t = 0; t < l->num_tables; ++t) {
-        uint32_t hash = emb_lsh_hash(l, data, t);
-        uint32_t bucket_idx = l->num_buckets ? hash % (uint32_t)l->num_buckets : 0;
-        if (emb_lsh_bucket_add(db, &l->tables[t][bucket_idx], vec_idx) != 0) {
+        if (emb_lsh_bucket_add(db, &l->tables[t][emb_lsh_bucket(l, data, t)], vec_idx) != 0) {
             return -1;
         }
     }
-
     return 0;
 }
 
 static int emb_lsh_search(const GV_EmbeddedDB *db, const float *query, size_t k,
-                           int dist_type, GV_EmbeddedHeapItem *heap, size_t *heap_size) {
+                          int dist_type, GV_EmbeddedHeapItem *heap, size_t *heap_size) {
     GV_EmbeddedLSH *l = db->lsh;
+    GV_DistanceType m = emb_metric(dist_type);
 
     uint8_t *seen = (uint8_t *)gv_calloc((db->count + 7) / 8, 1);
     if (!seen) return -1;
 
     for (size_t t = 0; t < l->num_tables; ++t) {
-        uint32_t hash = emb_lsh_hash(l, query, t);
-        uint32_t bucket_idx = l->num_buckets ? hash % (uint32_t)l->num_buckets : 0;
-        GV_EmbeddedLSHBucket *bucket = &l->tables[t][bucket_idx];
-
+        const GV_EmbeddedLSHBucket *bucket = &l->tables[t][emb_lsh_bucket(l, query, t)];
         for (size_t i = 0; i < bucket->count; ++i) {
             size_t vec_idx = bucket->indices[i];
             if (vec_idx >= db->count) continue;
             if (seen[vec_idx / 8] & (1U << (vec_idx % 8))) continue;
             seen[vec_idx / 8] |= (uint8_t)(1U << (vec_idx % 8));
-
             if (emb_is_deleted(db, vec_idx)) continue;
 
-            float dist = emb_compute_distance(query, db->vectors + vec_idx * db->dimension,
-                                               db->dimension, dist_type);
+            float dist = gv_distance_raw(query, emb_row(db, vec_idx), db->dimension, m);
             emb_heap_push(heap, heap_size, k, (GV_EmbeddedHeapItem){dist, vec_idx});
         }
     }
@@ -624,42 +507,44 @@ static int emb_lsh_search(const GV_EmbeddedDB *db, const float *query, size_t k,
 
 static int emb_ensure_capacity(GV_EmbeddedDB *db, size_t needed) {
     if (needed <= db->capacity) return 0;
-
     if (db->max_vectors > 0 && needed > db->max_vectors) return -1;
 
+    size_t row_bytes = db->dimension * sizeof(float);
+    size_t max_rows = SIZE_MAX / row_bytes;
+    if (needed > max_rows) return -1;
+
     size_t new_cap = db->capacity == 0 ? 64 : db->capacity;
-    while (new_cap < needed) new_cap *= 2;
+    while (new_cap < needed) new_cap = new_cap > max_rows / 2 ? max_rows : new_cap * 2;
     if (db->max_vectors > 0 && new_cap > db->max_vectors) new_cap = db->max_vectors;
 
-    size_t old_vec_bytes = db->capacity * db->dimension * sizeof(float);
-    size_t new_vec_bytes = new_cap * db->dimension * sizeof(float);
-    float *new_vecs = (float *)emb_tracked_realloc(db, db->vectors, old_vec_bytes, new_vec_bytes);
+    size_t new_del_bytes = new_cap / 8 + 1;
+    if (new_del_bytes > db->deleted_bytes) {
+        uint8_t *new_del = (uint8_t *)emb_tracked_realloc(db, db->deleted, db->deleted_bytes, new_del_bytes);
+        if (!new_del) return -1;
+        memset(new_del + db->deleted_bytes, 0, new_del_bytes - db->deleted_bytes);
+        db->deleted = new_del;
+        db->deleted_bytes = new_del_bytes;
+    }
+
+    float *new_vecs = (float *)emb_tracked_realloc(db, db->vectors, db->capacity * row_bytes,
+                                                   new_cap * row_bytes);
     if (!new_vecs) return -1;
-    memset(new_vecs + db->capacity * db->dimension, 0,
-           (new_cap - db->capacity) * db->dimension * sizeof(float));
+    memset(new_vecs + db->capacity * db->dimension, 0, (new_cap - db->capacity) * row_bytes);
     db->vectors = new_vecs;
-
-    size_t old_del_bytes = db->deleted_bytes;
-    size_t new_del_bytes = (new_cap + 7) / 8;
-    uint8_t *new_del = (uint8_t *)emb_tracked_realloc(db, db->deleted, old_del_bytes, new_del_bytes);
-    if (!new_del) return -1;
-    if (new_del_bytes > old_del_bytes) {
-        memset(new_del + old_del_bytes, 0, new_del_bytes - old_del_bytes);
-    }
-    db->deleted = new_del;
-    db->deleted_bytes = new_del_bytes;
-
-    if (db->quant && db->quant->data) {
-        size_t old_q = db->capacity * db->quant->bytes_per_vector;  /* use old capacity before update */
-        size_t new_q = new_cap * db->quant->bytes_per_vector;
-        uint8_t *new_qdata = (uint8_t *)emb_tracked_realloc(db, db->quant->data, old_q, new_q);
-        if (!new_qdata) return -1;
-        if (new_q > old_q) memset(new_qdata + old_q, 0, new_q - old_q);
-        db->quant->data = new_qdata;
-    }
-
     db->capacity = new_cap;
     return 0;
+}
+
+/** @brief Add row @p idx to the configured index; on failure the row is marked deleted. */
+static int emb_index_row(GV_EmbeddedDB *db, size_t idx) {
+    int rc = 0;
+    if (db->hnsw) {
+        rc = emb_hnsw_insert(db, idx);
+    } else if (db->lsh) {
+        rc = emb_lsh_insert(db, idx);
+    }
+    if (rc != 0) emb_mark_deleted(db, idx);
+    return rc;
 }
 
 void embedded_config_init(GV_EmbeddedConfig *config) {
@@ -676,6 +561,7 @@ void embedded_config_init(GV_EmbeddedConfig *config) {
 
 GV_EmbeddedDB *embedded_open(const GV_EmbeddedConfig *config) {
     if (!config || config->dimension == 0) return NULL;
+    if (config->dimension > SIZE_MAX / sizeof(float)) return NULL;
 
     if (config->index_type != GV_EMBEDDED_INDEX_FLAT &&
         config->index_type != GV_EMBEDDED_INDEX_HNSW &&
@@ -703,36 +589,20 @@ GV_EmbeddedDB *embedded_open(const GV_EmbeddedConfig *config) {
     }
 
     if (emb_ensure_capacity(db, init_cap) != 0) {
-        gv_free(db);
+        embedded_close(db);
         return NULL;
-    }
-
-    if (db->quantize > 0) {
-        db->quant = emb_quant_create(db, db->capacity);
-        if (!db->quant) {
-            emb_tracked_free(db, db->vectors, db->capacity * db->dimension * sizeof(float));
-            emb_tracked_free(db, db->deleted, db->deleted_bytes);
-            gv_free(db);
-            return NULL;
-        }
     }
 
     if (db->index_type == GV_EMBEDDED_INDEX_HNSW) {
         db->hnsw = emb_hnsw_create(db, init_cap);
         if (!db->hnsw) {
-            if (db->quant) emb_quant_destroy(db, db->quant);
-            emb_tracked_free(db, db->vectors, db->capacity * db->dimension * sizeof(float));
-            emb_tracked_free(db, db->deleted, db->deleted_bytes);
-            gv_free(db);
+            embedded_close(db);
             return NULL;
         }
     } else if (db->index_type == GV_EMBEDDED_INDEX_LSH) {
         db->lsh = emb_lsh_create(db);
         if (!db->lsh) {
-            if (db->quant) emb_quant_destroy(db, db->quant);
-            emb_tracked_free(db, db->vectors, db->capacity * db->dimension * sizeof(float));
-            emb_tracked_free(db, db->deleted, db->deleted_bytes);
-            gv_free(db);
+            embedded_close(db);
             return NULL;
         }
     }
@@ -745,7 +615,6 @@ void embedded_close(GV_EmbeddedDB *db) {
 
     if (db->hnsw) emb_hnsw_destroy(db, db->hnsw);
     if (db->lsh)  emb_lsh_destroy(db, db->lsh);
-    if (db->quant) emb_quant_destroy(db, db->quant);
 
     emb_tracked_free(db, db->vectors, db->capacity * db->dimension * sizeof(float));
     emb_tracked_free(db, db->deleted, db->deleted_bytes);
@@ -754,9 +623,8 @@ void embedded_close(GV_EmbeddedDB *db) {
 
 int embedded_add(GV_EmbeddedDB *db, const float *vector) {
     if (!db || !vector) return -1;
-
+    if (db->count >= (size_t)INT32_MAX) return -1;
     if (db->max_vectors > 0 && db->count >= db->max_vectors) return -1;
-
     if (emb_ensure_capacity(db, db->count + 1) != 0) return -1;
 
     size_t idx = db->count;
@@ -764,24 +632,13 @@ int embedded_add(GV_EmbeddedDB *db, const float *vector) {
     emb_clear_deleted(db, idx);
     db->count++;
 
-    if (db->quant) {
-        emb_quant_update_minmax(db->quant, vector, db->dimension);
-        emb_quant_encode(db->quant, vector, db->dimension, db->quantize,
-                         db->quant->data + idx * db->quant->bytes_per_vector);
-    }
-
-    if (db->index_type == GV_EMBEDDED_INDEX_HNSW) {
-        if (emb_hnsw_insert(db, idx) != 0) return -1;
-    } else if (db->index_type == GV_EMBEDDED_INDEX_LSH) {
-        if (emb_lsh_insert(db, idx) != 0) return -1;
-    }
-
+    if (emb_index_row(db, idx) != 0) return -1;
     return (int)idx;
 }
 
 int embedded_add_with_id(GV_EmbeddedDB *db, size_t id, const float *vector) {
     if (!db || !vector) return -1;
-
+    if (id == SIZE_MAX) return -1;
     if (db->max_vectors > 0 && id >= db->max_vectors) return -1;
 
     size_t needed = id + 1;
@@ -795,45 +652,31 @@ int embedded_add_with_id(GV_EmbeddedDB *db, size_t id, const float *vector) {
     memcpy(db->vectors + id * db->dimension, vector, db->dimension * sizeof(float));
     emb_clear_deleted(db, id);
 
-    if (db->quant) {
-        emb_quant_update_minmax(db->quant, vector, db->dimension);
-        emb_quant_encode(db->quant, vector, db->dimension, db->quantize,
-                         db->quant->data + id * db->quant->bytes_per_vector);
-    }
-
-    if (db->index_type == GV_EMBEDDED_INDEX_HNSW) {
-        if (emb_hnsw_insert(db, id) != 0) return -1;
-    } else if (db->index_type == GV_EMBEDDED_INDEX_LSH) {
-        if (emb_lsh_insert(db, id) != 0) return -1;
-    }
-
-    return 0;
+    return emb_index_row(db, id) == 0 ? 0 : -1;
 }
 
 int embedded_search(const GV_EmbeddedDB *db, const float *query, size_t k,
-                       int distance_type, GV_EmbeddedResult *results) {
+                    int distance_type, GV_EmbeddedResult *results) {
     if (!db || !query || !results || k == 0) return -1;
     if (db->count == 0) return 0;
+    if (k > db->count) k = db->count;
 
     GV_EmbeddedHeapItem *heap = (GV_EmbeddedHeapItem *)gv_alloc(k * sizeof(GV_EmbeddedHeapItem));
     if (!heap) return -1;
     size_t heap_size = 0;
 
+    int rc = 0;
     if (db->index_type == GV_EMBEDDED_INDEX_HNSW && db->hnsw) {
-        if (emb_hnsw_search(db, query, k, distance_type, heap, &heap_size) != 0) {
-            gv_free(heap);
-            return -1;
-        }
+        rc = emb_hnsw_search(db, query, k, distance_type, heap, &heap_size);
     } else if (db->index_type == GV_EMBEDDED_INDEX_LSH && db->lsh) {
-        if (emb_lsh_search(db, query, k, distance_type, heap, &heap_size) != 0) {
-            gv_free(heap);
-            return -1;
-        }
+        rc = emb_lsh_search(db, query, k, distance_type, heap, &heap_size);
     } else {
-        emb_brute_search(db, query, distance_type, k, heap, &heap_size, (size_t)-1);
+        emb_brute_search(db, query, distance_type, k, heap, &heap_size);
     }
 
-    GV_EmbeddedHeapItem *sorted = (GV_EmbeddedHeapItem *)gv_alloc((heap_size ? heap_size : 1) * sizeof(GV_EmbeddedHeapItem));
+    GV_EmbeddedHeapItem *sorted = rc == 0
+        ? (GV_EmbeddedHeapItem *)gv_alloc((heap_size ? heap_size : 1) * sizeof(GV_EmbeddedHeapItem))
+        : NULL;
     if (!sorted) {
         gv_free(heap);
         return -1;
@@ -862,7 +705,7 @@ int embedded_get(const GV_EmbeddedDB *db, size_t index, float *output) {
     if (index >= db->count) return -1;
     if (emb_is_deleted(db, index)) return -1;
 
-    memcpy(output, db->vectors + index * db->dimension, db->dimension * sizeof(float));
+    memcpy(output, emb_row(db, index), db->dimension * sizeof(float));
     return 0;
 }
 
@@ -881,111 +724,134 @@ size_t embedded_memory_usage(const GV_EmbeddedDB *db) {
     return db->memory_used;
 }
 
-
 int embedded_save(const GV_EmbeddedDB *db, const char *path) {
     if (!db || !path) return -1;
 
-    FILE *f = fopen(path, "wb");
+    GV_AtomicFile af;
+    FILE *f = gv_atomic_open(&af, path);
     if (!f) return -1;
 
-    if (fwrite(GV_EMBEDDED_MAGIC, 1, GV_EMBEDDED_MAGIC_LEN, f) != GV_EMBEDDED_MAGIC_LEN) {
-        fclose(f);
-        return -1;
-    }
-
-    if (write_u32(f, GV_EMBEDDED_FILE_VERSION) != 0) { fclose(f); return -1; }
-    if (write_u64(f, (uint64_t)db->dimension) != 0)  { fclose(f); return -1; }
-    if (write_u64(f, (uint64_t)db->count) != 0)      { fclose(f); return -1; }
-    if (write_u32(f, (uint32_t)db->index_type) != 0)  { fclose(f); return -1; }
-    if (write_u32(f, (uint32_t)db->quantize) != 0)    { fclose(f); return -1; }
-    if (write_u64(f, (uint64_t)db->max_vectors) != 0) { fclose(f); return -1; }
-    if (write_u64(f, (uint64_t)db->memory_limit_mb) != 0) { fclose(f); return -1; }
+    int ok = fwrite(GV_EMBEDDED_MAGIC, 1, GV_EMBEDDED_MAGIC_LEN, f) == GV_EMBEDDED_MAGIC_LEN &&
+             write_u32(f, GV_EMBEDDED_FILE_VERSION) == 0 &&
+             write_u64(f, (uint64_t)db->dimension) == 0 &&
+             write_u64(f, (uint64_t)db->count) == 0 &&
+             write_u32(f, (uint32_t)db->index_type) == 0 &&
+             write_u32(f, (uint32_t)db->quantize) == 0 &&
+             write_u64(f, (uint64_t)db->max_vectors) == 0 &&
+             write_u64(f, (uint64_t)db->memory_limit_mb) == 0;
 
     size_t del_bytes = (db->count + 7) / 8;
-    if (del_bytes > 0) {
-        if (fwrite(db->deleted, 1, del_bytes, f) != del_bytes) { fclose(f); return -1; }
-    }
+    if (ok && del_bytes > 0) ok = fwrite(db->deleted, 1, del_bytes, f) == del_bytes;
 
     size_t vec_floats = db->count * db->dimension;
-    if (vec_floats > 0) {
-        if (fwrite(db->vectors, sizeof(float), vec_floats, f) != vec_floats) { fclose(f); return -1; }
-    }
+    if (ok && vec_floats > 0) ok = fwrite(db->vectors, sizeof(float), vec_floats, f) == vec_floats;
 
-    if (db->quantize > 0 && db->quant) {
-        if (fwrite(db->quant->min_vals, sizeof(float), db->dimension, f) != db->dimension) {
-            fclose(f);
-            return -1;
-        }
-        if (fwrite(db->quant->max_vals, sizeof(float), db->dimension, f) != db->dimension) {
-            fclose(f);
-            return -1;
-        }
-        size_t q_bytes = db->count * db->quant->bytes_per_vector;
-        if (q_bytes > 0) {
-            if (fwrite(db->quant->data, 1, q_bytes, f) != q_bytes) { fclose(f); return -1; }
-        }
-    }
-
-    if (db->index_type == GV_EMBEDDED_INDEX_HNSW && db->hnsw) {
-        if (write_u64(f, (uint64_t)db->hnsw->M) != 0) { fclose(f); return -1; }
-        if (write_u64(f, (uint64_t)db->hnsw->ef_construction) != 0) { fclose(f); return -1; }
-
-        for (size_t i = 0; i < db->count; ++i) {
-            GV_EmbeddedHNSWNode *node = (i < db->hnsw->capacity) ? &db->hnsw->nodes[i] : NULL;
-            uint32_t nc = (node && node->neighbors) ? (uint32_t)node->neighbor_count : 0;
-            if (write_u32(f, nc) != 0) { fclose(f); return -1; }
-            for (uint32_t n = 0; n < nc; ++n) {
-                if (write_u64(f, (uint64_t)node->neighbors[n]) != 0) { fclose(f); return -1; }
+    if (ok && db->index_type == GV_EMBEDDED_INDEX_HNSW && db->hnsw) {
+        const GV_EmbeddedHNSW *h = db->hnsw;
+        ok = write_u64(f, (uint64_t)h->M) == 0 &&
+             write_u64(f, (uint64_t)h->ef_construction) == 0 &&
+             write_u64(f, h->entry == GV_EMBEDDED_NONE ? UINT64_MAX : (uint64_t)h->entry) == 0;
+        for (size_t i = 0; ok && i < db->count; ++i) {
+            const GV_EmbeddedHNSWNode *node = i < h->capacity ? &h->nodes[i] : NULL;
+            if (!node || !node->neighbors) {
+                ok = write_u32(f, GV_EMBEDDED_UNLINKED) == 0;
+                continue;
+            }
+            ok = write_u32(f, (uint32_t)node->neighbor_count) == 0;
+            for (size_t n = 0; ok && n < node->neighbor_count; ++n) {
+                ok = write_u64(f, (uint64_t)node->neighbors[n]) == 0;
             }
         }
     }
 
-    if (db->index_type == GV_EMBEDDED_INDEX_LSH && db->lsh) {
-        if (write_u64(f, (uint64_t)db->lsh->num_tables) != 0) { fclose(f); return -1; }
-        if (write_u64(f, (uint64_t)db->lsh->num_bits) != 0)   { fclose(f); return -1; }
-        if (write_u64(f, (uint64_t)db->lsh->num_buckets) != 0){ fclose(f); return -1; }
-
-        size_t total_planes = db->lsh->num_tables * db->lsh->num_bits;
-        for (size_t i = 0; i < total_planes; ++i) {
-            if (fwrite(db->lsh->hyperplanes[i], sizeof(float), db->dimension, f) != db->dimension) {
-                fclose(f);
-                return -1;
-            }
-        }
+    if (ok && db->index_type == GV_EMBEDDED_INDEX_LSH && db->lsh) {
+        const GV_EmbeddedLSH *l = db->lsh;
+        size_t plane_floats = l->num_tables * l->num_bits * l->dimension;
+        ok = write_u64(f, (uint64_t)l->num_tables) == 0 &&
+             write_u64(f, (uint64_t)l->num_bits) == 0 &&
+             write_u64(f, (uint64_t)l->num_buckets) == 0 &&
+             fwrite(l->hyperplanes, sizeof(float), plane_floats, f) == plane_floats;
     }
 
-    fclose(f);
+    return gv_atomic_commit(&af, ok);
+}
+
+/** @brief Byte count from the current position of @p f to its end, or -1. */
+static long long emb_bytes_left(FILE *f) {
+    long pos = ftell(f);
+    if (pos < 0 || fseek(f, 0, SEEK_END) != 0) return -1;
+    long end = ftell(f);
+    if (end < pos || fseek(f, pos, SEEK_SET) != 0) return -1;
+    return (long long)(end - pos);
+}
+
+/** @brief Read a version 2 graph section into db->hnsw; every id is validated against the row count. */
+static int emb_load_hnsw(GV_EmbeddedDB *db, FILE *f) {
+    GV_EmbeddedHNSW *h = db->hnsw;
+    uint64_t M64 = 0, ef64 = 0, entry64 = 0;
+    if (read_u64(f, &M64) != 0 || read_u64(f, &ef64) != 0 || read_u64(f, &entry64) != 0) return -1;
+    if (M64 == 0 || M64 > GV_EMBEDDED_HNSW_M_MAX) return -1;
+    if (ef64 == 0 || ef64 > GV_EMBEDDED_HNSW_EF_MAX) return -1;
+    if (entry64 != UINT64_MAX && entry64 >= db->count) return -1;
+
+    h->M = (size_t)M64;
+    h->ef_construction = (size_t)ef64;
+    if (emb_hnsw_ensure_capacity(db, h, db->count) != 0) return -1;
+
+    size_t links = emb_hnsw_links(h);
+    for (size_t i = 0; i < db->count; ++i) {
+        uint32_t nc = 0;
+        if (read_u32(f, &nc) != 0) return -1;
+        if (nc == GV_EMBEDDED_UNLINKED) continue;
+        if (nc > links) return -1;
+
+        GV_EmbeddedHNSWNode *node = &h->nodes[i];
+        node->neighbors = (size_t *)emb_tracked_calloc(db, links, sizeof(size_t));
+        if (!node->neighbors) return -1;
+        for (uint32_t n = 0; n < nc; ++n) {
+            uint64_t nb = 0;
+            if (read_u64(f, &nb) != 0 || nb >= db->count || nb == i) return -1;
+            node->neighbors[n] = (size_t)nb;
+        }
+        node->neighbor_count = nc;
+    }
+
+    if (entry64 == UINT64_MAX) return 0;
+    if (!h->nodes[entry64].neighbors) return -1;
+    h->entry = (size_t)entry64;
     return 0;
 }
 
-GV_EmbeddedDB *embedded_load(const char *path) {
-    if (!path) return NULL;
-
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-
+/** @brief Parse an embedded database file (version 1 or 2) from @p f. */
+static GV_EmbeddedDB *emb_load_stream(FILE *f) {
     char magic[GV_EMBEDDED_MAGIC_LEN];
     if (fread(magic, 1, GV_EMBEDDED_MAGIC_LEN, f) != GV_EMBEDDED_MAGIC_LEN ||
         memcmp(magic, GV_EMBEDDED_MAGIC, GV_EMBEDDED_MAGIC_LEN) != 0) {
-        fclose(f);
         return NULL;
     }
 
     uint32_t version = 0;
-    if (read_u32(f, &version) != 0 || version != GV_EMBEDDED_FILE_VERSION) {
-        fclose(f);
+    if (read_u32(f, &version) != 0 ||
+        (version != GV_EMBEDDED_FILE_VERSION && version != GV_EMBEDDED_FILE_VERSION_V1)) {
         return NULL;
     }
 
     uint64_t dim64 = 0, count64 = 0, max_vec64 = 0, mem_limit64 = 0;
     uint32_t idx_type = 0, quant = 0;
+    if (read_u64(f, &dim64) != 0 || read_u64(f, &count64) != 0 ||
+        read_u32(f, &idx_type) != 0 || read_u32(f, &quant) != 0 ||
+        read_u64(f, &max_vec64) != 0 || read_u64(f, &mem_limit64) != 0) {
+        return NULL;
+    }
 
-    if (read_u64(f, &dim64) != 0)       { fclose(f); return NULL; }
-    if (read_u64(f, &count64) != 0)      { fclose(f); return NULL; }
-    if (read_u32(f, &idx_type) != 0)     { fclose(f); return NULL; }
-    if (read_u32(f, &quant) != 0)        { fclose(f); return NULL; }
-    if (read_u64(f, &max_vec64) != 0)    { fclose(f); return NULL; }
-    if (read_u64(f, &mem_limit64) != 0)  { fclose(f); return NULL; }
+    if (dim64 == 0 || dim64 > SIZE_MAX / sizeof(float)) return NULL;
+    if (count64 > (uint64_t)(SIZE_MAX / sizeof(float)) / dim64 || count64 >= (uint64_t)INT32_MAX) return NULL;
+    if (max_vec64 > SIZE_MAX || mem_limit64 > SIZE_MAX / (1024UL * 1024UL)) return NULL;
+    if (max_vec64 > 0 && count64 > max_vec64) return NULL;
+
+    long long left = emb_bytes_left(f);
+    uint64_t payload = (count64 + 7) / 8 + count64 * dim64 * sizeof(float);
+    if (left < 0 || payload > (uint64_t)left) return NULL;
 
     GV_EmbeddedConfig config;
     embedded_config_init(&config);
@@ -993,131 +859,64 @@ GV_EmbeddedDB *embedded_load(const char *path) {
     config.index_type      = (int)idx_type;
     config.quantize        = (int)quant;
     config.max_vectors     = (size_t)max_vec64;
-    config.memory_limit_mb = (size_t)mem_limit64;
+    config.memory_limit_mb = 0;
 
-    size_t saved_limit = config.memory_limit_mb;
-    config.memory_limit_mb = 0; /* Disable limit during load */
     GV_EmbeddedDB *db = embedded_open(&config);
-    if (!db) { fclose(f); return NULL; }
-    db->memory_limit_mb = saved_limit;
+    if (!db) return NULL;
+    db->memory_limit_mb = 0;
 
     size_t count = (size_t)count64;
     if (count > 0) {
-        if (emb_ensure_capacity(db, count) != 0) {
-            embedded_close(db);
-            fclose(f);
-            return NULL;
-        }
-
+        if (emb_ensure_capacity(db, count) != 0) goto fail;
         size_t del_bytes = (count + 7) / 8;
-        if (fread(db->deleted, 1, del_bytes, f) != del_bytes) {
-            embedded_close(db);
-            fclose(f);
-            return NULL;
-        }
-
         size_t vec_floats = count * db->dimension;
-        if (fread(db->vectors, sizeof(float), vec_floats, f) != vec_floats) {
-            embedded_close(db);
-            fclose(f);
-            return NULL;
-        }
-
+        if (fread(db->deleted, 1, del_bytes, f) != del_bytes) goto fail;
+        if (count % 8) db->deleted[count / 8] &= (uint8_t)((1U << (count % 8)) - 1);
+        if (fread(db->vectors, sizeof(float), vec_floats, f) != vec_floats) goto fail;
         db->count = count;
     }
 
-    if (db->quantize > 0 && db->quant && count > 0) {
-        if (fread(db->quant->min_vals, sizeof(float), db->dimension, f) != db->dimension) {
-            embedded_close(db);
-            fclose(f);
-            return NULL;
+    if (version == GV_EMBEDDED_FILE_VERSION_V1) {
+        if (count > 0 && quant > 0) {
+            long long skip = 2LL * (long long)db->dimension * (long long)sizeof(float) +
+                             (long long)count * (long long)((db->dimension * quant + 7) / 8);
+            if (skip > emb_bytes_left(f) || fseek(f, (long)skip, SEEK_CUR) != 0) goto fail;
         }
-        if (fread(db->quant->max_vals, sizeof(float), db->dimension, f) != db->dimension) {
-            embedded_close(db);
-            fclose(f);
-            return NULL;
-        }
-        size_t q_bytes = count * db->quant->bytes_per_vector;
-        if (q_bytes > 0) {
-            if (fread(db->quant->data, 1, q_bytes, f) != q_bytes) {
-                embedded_close(db);
-                fclose(f);
-                return NULL;
+        if (db->index_type == GV_EMBEDDED_INDEX_HNSW) {
+            for (size_t i = 0; i < count; ++i) {
+                if (!emb_is_deleted(db, i) && emb_hnsw_insert(db, i) != 0) goto fail;
             }
         }
+    } else if (db->index_type == GV_EMBEDDED_INDEX_HNSW) {
+        if (emb_load_hnsw(db, f) != 0) goto fail;
     }
 
-    if (db->index_type == GV_EMBEDDED_INDEX_HNSW && db->hnsw && count > 0) {
-        uint64_t M64 = 0, ef64 = 0;
-        if (read_u64(f, &M64) != 0 || read_u64(f, &ef64) != 0) {
-            embedded_close(db);
-            fclose(f);
-            return NULL;
-        }
-        db->hnsw->M = (size_t)M64;
-        db->hnsw->ef_construction = (size_t)ef64;
-
-        if (emb_hnsw_ensure_capacity(db, db->hnsw, count) != 0) {
-            embedded_close(db);
-            fclose(f);
-            return NULL;
-        }
-
-        for (size_t i = 0; i < count; ++i) {
-            uint32_t nc = 0;
-            if (read_u32(f, &nc) != 0) {
-                embedded_close(db);
-                fclose(f);
-                return NULL;
-            }
-
-            GV_EmbeddedHNSWNode *node = &db->hnsw->nodes[i];
-            if (nc > 0) {
-                node->neighbors = (size_t *)emb_tracked_calloc(db, db->hnsw->M, sizeof(size_t));
-                if (!node->neighbors) {
-                    embedded_close(db);
-                    fclose(f);
-                    return NULL;
-                }
-                node->neighbor_count = nc;
-                for (uint32_t n = 0; n < nc; ++n) {
-                    uint64_t nb64 = 0;
-                    if (read_u64(f, &nb64) != 0) {
-                        embedded_close(db);
-                        fclose(f);
-                        return NULL;
-                    }
-                    node->neighbors[n] = (size_t)nb64;
-                }
-            }
-        }
-    }
-
-    if (db->index_type == GV_EMBEDDED_INDEX_LSH && db->lsh && count > 0) {
+    if (db->index_type == GV_EMBEDDED_INDEX_LSH &&
+        (version == GV_EMBEDDED_FILE_VERSION || count > 0)) {
+        GV_EmbeddedLSH *l = db->lsh;
         uint64_t nt64 = 0, nb64 = 0, nbk64 = 0;
-        if (read_u64(f, &nt64) != 0 || read_u64(f, &nb64) != 0 ||
-            read_u64(f, &nbk64) != 0) {
-            embedded_close(db);
-            fclose(f);
-            return NULL;
-        }
-
-        size_t total_planes = (size_t)nt64 * (size_t)nb64;
-        for (size_t i = 0; i < total_planes && i < db->lsh->num_tables * db->lsh->num_bits; ++i) {
-            if (fread(db->lsh->hyperplanes[i], sizeof(float), db->dimension, f) != db->dimension) {
-                embedded_close(db);
-                fclose(f);
-                return NULL;
-            }
-        }
-
+        if (read_u64(f, &nt64) != 0 || read_u64(f, &nb64) != 0 || read_u64(f, &nbk64) != 0) goto fail;
+        if (nt64 != l->num_tables || nb64 != l->num_bits || nbk64 != l->num_buckets) goto fail;
+        size_t plane_floats = l->num_tables * l->num_bits * l->dimension;
+        if (fread(l->hyperplanes, sizeof(float), plane_floats, f) != plane_floats) goto fail;
         for (size_t i = 0; i < count; ++i) {
-            if (!emb_is_deleted(db, i)) {
-                emb_lsh_insert(db, i);
-            }
+            if (!emb_is_deleted(db, i) && emb_lsh_insert(db, i) != 0) goto fail;
         }
     }
 
+    db->memory_limit_mb = mem_limit64 > 0 ? (size_t)mem_limit64 : 64;
+    return db;
+
+fail:
+    embedded_close(db);
+    return NULL;
+}
+
+GV_EmbeddedDB *embedded_load(const char *path) {
+    if (!path) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    GV_EmbeddedDB *db = emb_load_stream(f);
     fclose(f);
     return db;
 }
@@ -1125,43 +924,24 @@ GV_EmbeddedDB *embedded_load(const char *path) {
 int embedded_compact(GV_EmbeddedDB *db) {
     if (!db) return -1;
 
-    size_t active = 0;
-    for (size_t i = 0; i < db->count; ++i) {
-        if (!emb_is_deleted(db, i)) active++;
-    }
-
-    if (active == db->count) return 0; /* Nothing to compact */
-
     size_t write_pos = 0;
     for (size_t read_pos = 0; read_pos < db->count; ++read_pos) {
         if (emb_is_deleted(db, read_pos)) continue;
-
         if (write_pos != read_pos) {
-            memcpy(db->vectors + write_pos * db->dimension,
-                   db->vectors + read_pos * db->dimension,
+            memcpy(db->vectors + write_pos * db->dimension, emb_row(db, read_pos),
                    db->dimension * sizeof(float));
         }
-
-        if (db->quant && db->quant->data) {
-            emb_quant_encode(db->quant, db->vectors + write_pos * db->dimension,
-                             db->dimension, db->quantize,
-                             db->quant->data + write_pos * db->quant->bytes_per_vector);
-        }
-
         write_pos++;
     }
+    if (write_pos == db->count) return 0;
 
-    db->count = active;
-
-    size_t del_bytes = (db->count + 7) / 8;
+    db->count = write_pos;
     memset(db->deleted, 0, db->deleted_bytes);
-    (void)del_bytes;
 
     if (db->index_type == GV_EMBEDDED_INDEX_HNSW && db->hnsw) {
         emb_hnsw_destroy(db, db->hnsw);
         db->hnsw = emb_hnsw_create(db, db->capacity);
         if (!db->hnsw) return -1;
-
         for (size_t i = 0; i < db->count; ++i) {
             if (emb_hnsw_insert(db, i) != 0) return -1;
         }
@@ -1171,7 +951,6 @@ int embedded_compact(GV_EmbeddedDB *db) {
                 db->lsh->tables[t][b].count = 0;
             }
         }
-
         for (size_t i = 0; i < db->count; ++i) {
             if (emb_lsh_insert(db, i) != 0) return -1;
         }

@@ -1,41 +1,46 @@
 /**
  * @file gpu.c
- * @brief GPU acceleration implementation.
- *
- * This file provides the CPU fallback implementation.
- * When compiled with CUDA support, gpu_cuda.cu provides GPU implementations.
+ * @brief GPU acceleration: CUDA dispatch (gpu_kernels.cu) with a CPU fallback.
  */
 
 #include "specialized/gpu.h"
 #include "search/distance.h"
 #include "core/memory.h"
 #include "storage/database.h"
-#include "storage/soa_storage.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 #include <math.h>
 #include <float.h>
 #include <pthread.h>
 
-/* Check for CUDA availability at compile time */
-#ifdef HAVE_CUDA
-extern int gv_cuda_available(void);
-extern int gv_cuda_device_count(void);
-extern int gv_cuda_get_device_info(int device_id, GV_GPUDeviceInfo *info);
-extern GV_GPUContext *gv_cuda_create(const GV_GPUConfig *config);
-extern void gv_cuda_destroy(GV_GPUContext *ctx);
-extern int gv_cuda_synchronize(GV_GPUContext *ctx);
-extern int gv_cuda_compute_distances(GV_GPUContext *ctx, const float *queries,
-                                         size_t num_queries, const float *database,
-                                         size_t num_vectors, size_t dimension,
-                                         GV_GPUDistanceMetric metric, float *distances);
-extern int gv_cuda_knn_search(GV_GPUContext *ctx, const float *queries,
-                                  size_t num_queries, const float *database,
-                                  size_t num_vectors, size_t dimension,
-                                  const GV_GPUSearchParams *params,
-                                  size_t *indices, float *distances);
+#if defined(HAVE_CUDA) && !defined(GV_HAVE_CUDA)
+#define GV_HAVE_CUDA 1
 #endif
+
+#ifdef GV_HAVE_CUDA
+int gv_cuda_available(void);
+int gv_cuda_device_count(void);
+int gv_cuda_get_device_info(int device_id, GV_GPUDeviceInfo *info);
+void *gv_cuda_create(int device_id, int *device_out);
+void gv_cuda_destroy(void *cctx);
+int gv_cuda_synchronize(void *cctx);
+void *gv_cuda_upload(void *cctx, const void *host, size_t bytes);
+int gv_cuda_upload_at(void *cctx, void *dev, size_t offset, const void *host, size_t bytes);
+void gv_cuda_free(void *cctx, void *dev);
+int gv_cuda_compute_distances(void *cctx,
+                              const float *queries, int queries_on_device, size_t num_queries,
+                              const float *database, int database_on_device, size_t num_vectors,
+                              size_t dim, int metric, float *out, int out_on_device);
+int gv_cuda_knn_search(void *cctx, const float *queries, size_t num_queries,
+                       const float *database, int database_on_device,
+                       size_t num_vectors, size_t dim, int metric, size_t k, float radius,
+                       size_t *indices, float *distances);
+#endif
+
+#define GPU_NO_ID ((size_t)-1)
 
 struct GV_GPUContext {
     GV_GPUConfig config;
@@ -43,19 +48,16 @@ struct GV_GPUContext {
     int cuda_available;
     GV_GPUStats stats;
     char last_error[256];
-
-#ifdef HAVE_CUDA
-    void *cuda_context;  /* CUcontext */
-    void *cuda_streams;  /* cudaStream_t array */
-#endif
+    void *cuda;              /* opaque gpu_kernels.cu context, NULL when on CPU */
 };
 
 struct GV_GPUIndex {
     GV_GPUContext *ctx;
-    float *vectors;         /* Host copy (CPU fallback) */
-    float *d_vectors;       /* Device copy (CUDA) */
-    float *norms;           /* Precomputed L2 norms */
-    float *d_norms;         /* Device norms */
+    float *vectors;          /* host copy, always authoritative */
+    void *d_vectors;         /* device copy (capacity rows) or NULL */
+    size_t d_capacity;
+    size_t *labels;          /* external id per row; NULL means the row position is the id */
+    size_t next_label;
     size_t count;
     size_t capacity;
     size_t dimension;
@@ -70,397 +72,15 @@ static const GV_GPUConfig DEFAULT_CONFIG = {
     .enable_async_transfers = 1,
     .stream_count = 4,
     .memory = {
-        .initial_size = 256 * 1024 * 1024,  /* 256 MB */
-        .max_size = 2UL * 1024 * 1024 * 1024, /* 2 GB */
+        .initial_size = 256 * 1024 * 1024,
+        .max_size = 2UL * 1024 * 1024 * 1024,
         .allow_growth = 1
     }
 };
 
-void gpu_config_init(GV_GPUConfig *config) {
-    if (!config) return;
-    *config = DEFAULT_CONFIG;
-}
-
-int gpu_available(void) {
-#ifdef HAVE_CUDA
-    return gv_cuda_available();
-#else
-    return 0;  /* CPU fallback always available, but no GPU */
-#endif
-}
-
-int gpu_device_count(void) {
-#ifdef HAVE_CUDA
-    return gv_cuda_device_count();
-#else
-    return 0;
-#endif
-}
-
-int gpu_get_device_info(int device_id, GV_GPUDeviceInfo *info) {
-    if (!info) return -1;
-
-#ifdef HAVE_CUDA
-    return gv_cuda_get_device_info(device_id, info);
-#else
-    (void)device_id;
-    /* Return CPU "device" info for fallback */
-    memset(info, 0, sizeof(*info));
-    info->device_id = -1;
-    strncpy(info->name, "CPU Fallback (No CUDA)", sizeof(info->name) - 1);
-    return 0;
-#endif
-}
-
-GV_GPUContext *gpu_create(const GV_GPUConfig *config) {
-    GV_GPUContext *ctx = gv_calloc(1, sizeof(GV_GPUContext));
-    if (!ctx) return NULL;
-
-    ctx->config = config ? *config : DEFAULT_CONFIG;
-
-#ifdef HAVE_CUDA
-    ctx->cuda_available = gv_cuda_available();
-    if (ctx->cuda_available) {
-        GV_GPUContext *cuda_ctx = gv_cuda_create(&ctx->config);
-        if (cuda_ctx) {
-            ctx->cuda_context = cuda_ctx->cuda_context;
-            ctx->cuda_streams = cuda_ctx->cuda_streams;
-            ctx->device_id = cuda_ctx->device_id;
-            gv_free(cuda_ctx);
-        } else {
-            ctx->cuda_available = 0;
-        }
-    }
-#else
-    ctx->cuda_available = 0;
-#endif
-
-    ctx->device_id = ctx->cuda_available ? ctx->config.device_id : -1;
-
-    return ctx;
-}
-
-void gpu_destroy(GV_GPUContext *ctx) {
-    if (!ctx) return;
-
-#ifdef HAVE_CUDA
-    if (ctx->cuda_available) {
-        gv_cuda_destroy(ctx);
-    }
-#endif
-
-    gv_free(ctx);
-}
-
-int gpu_synchronize(GV_GPUContext *ctx) {
-    if (!ctx) return -1;
-
-#ifdef HAVE_CUDA
-    if (ctx->cuda_available) {
-        return gv_cuda_synchronize(ctx);
-    }
-#endif
-
-    return 0;  /* CPU is always synchronized */
-}
-
-GV_GPUIndex *gpu_index_create(GV_GPUContext *ctx, const float *vectors,
-                                  size_t count, size_t dimension) {
-    if (!ctx || !vectors || count == 0 || dimension == 0) return NULL;
-
-    GV_GPUIndex *index = gv_calloc(1, sizeof(GV_GPUIndex));
-    if (!index) return NULL;
-
-    index->ctx = ctx;
-    index->count = count;
-    index->capacity = count;
-    index->dimension = dimension;
-
-    size_t data_size = count * dimension * sizeof(float);
-    index->vectors = gv_alloc(data_size);
-    if (!index->vectors) {
-        gv_free(index);
-        return NULL;
-    }
-    memcpy(index->vectors, vectors, data_size);
-
-    /* Precompute L2 norms for optimized cosine/euclidean */
-    index->norms = gv_alloc(count * sizeof(float));
-    if (index->norms) {
-        for (size_t i = 0; i < count; i++) {
-            float norm = 0;
-            const float *v = vectors + i * dimension;
-            for (size_t j = 0; j < dimension; j++) {
-                norm += v[j] * v[j];
-            }
-            index->norms[i] = sqrtf(norm);
-        }
-    }
-
-    index->memory_usage = data_size + count * sizeof(float);
-
-#ifdef HAVE_CUDA
-    if (ctx->cuda_available) {
-        size_t norms_size = count * sizeof(float);
-        if (cudaMalloc((void **)&index->d_vectors, data_size) != cudaSuccess) {
-            snprintf(ctx->last_error, sizeof(ctx->last_error),
-                     "cudaMalloc failed for vectors (%zu bytes)", data_size);
-            /* Continue with CPU-only fallback */
-        } else {
-            cudaMemcpy(index->d_vectors, vectors, data_size, cudaMemcpyHostToDevice);
-            if (index->norms) {
-                if (cudaMalloc((void **)&index->d_norms, norms_size) == cudaSuccess) {
-                    cudaMemcpy(index->d_norms, index->norms, norms_size, cudaMemcpyHostToDevice);
-                }
-            }
-            index->memory_usage += data_size + norms_size;
-            ctx->stats.device_memory_used += data_size + norms_size;
-        }
-    }
-#endif
-
-    return index;
-}
-
-GV_GPUIndex *gpu_index_from_db(GV_GPUContext *ctx, GV_Database *db) {
-    if (!ctx || !db) return NULL;
-
-    size_t count = database_count(db);
-    size_t dimension = database_dimension(db);
-
-    if (count == 0 || dimension == 0) return NULL;
-
-    float *vectors = gv_alloc(count * dimension * sizeof(float));
-    if (!vectors) return NULL;
-
-    for (size_t i = 0; i < count; i++) {
-        const float *v = database_get_vector(db, i);
-        if (v) {
-            memcpy(vectors + i * dimension, v, dimension * sizeof(float));
-        }
-    }
-
-    GV_GPUIndex *index = gpu_index_create(ctx, vectors, count, dimension);
-    gv_free(vectors);
-
-    return index;
-}
-
-int gpu_index_add(GV_GPUIndex *index, const float *vectors, size_t count) {
-    if (!index || !vectors || count == 0) return -1;
-
-    size_t new_count = index->count + count;
-
-    if (new_count > index->capacity) {
-        size_t new_capacity = index->capacity * 2;
-        if (new_capacity < new_count) new_capacity = new_count;
-
-        float *new_vectors = gv_realloc(index->vectors,
-                                      new_capacity * index->dimension * sizeof(float));
-        if (!new_vectors) return -1;
-        index->vectors = new_vectors;
-
-        float *new_norms = gv_realloc(index->norms, new_capacity * sizeof(float));
-        if (!new_norms) return -1;
-        index->norms = new_norms;
-
-        index->capacity = new_capacity;
-    }
-
-    memcpy(index->vectors + index->count * index->dimension,
-           vectors, count * index->dimension * sizeof(float));
-
-    for (size_t i = 0; i < count; i++) {
-        float norm = 0;
-        const float *v = vectors + i * index->dimension;
-        for (size_t j = 0; j < index->dimension; j++) {
-            norm += v[j] * v[j];
-        }
-        index->norms[index->count + i] = sqrtf(norm);
-    }
-
-    index->count = new_count;
-    index->memory_usage = index->count * (index->dimension * sizeof(float) + sizeof(float));
-
-#ifdef HAVE_CUDA
-    if (index->ctx->cuda_available && index->d_vectors) {
-        size_t new_data_size = index->count * index->dimension * sizeof(float);
-        size_t new_norms_size = index->count * sizeof(float);
-        float *new_d_vectors = NULL;
-        if (cudaMalloc((void **)&new_d_vectors, new_data_size) == cudaSuccess) {
-            cudaMemcpy(new_d_vectors, index->vectors, new_data_size, cudaMemcpyHostToDevice);
-            cudaFree(index->d_vectors);
-            index->d_vectors = new_d_vectors;
-        }
-        if (index->d_norms) {
-            float *new_d_norms = NULL;
-            if (cudaMalloc((void **)&new_d_norms, new_norms_size) == cudaSuccess) {
-                cudaMemcpy(new_d_norms, index->norms, new_norms_size, cudaMemcpyHostToDevice);
-                cudaFree(index->d_norms);
-                index->d_norms = new_d_norms;
-            }
-        }
-        index->ctx->stats.device_memory_used = new_data_size + new_norms_size;
-    }
-#endif
-
-    return 0;
-}
-
-int gpu_index_remove(GV_GPUIndex *index, const size_t *indices, size_t count) {
-    if (!index || !indices || count == 0) return -1;
-
-    /*
-     * Real removal via swap-remove compaction. The storage is a set of parallel
-     * arrays (vectors, norms) with no id->slot mapping and no deleted flag, so the
-     * cheapest correct removal is to move the last live element into each removed
-     * slot and shrink index->count. Because gpu_knn_search / gpu_index_search only
-     * ever scan the first index->count entries, shrinking count guarantees removed
-     * vectors are no longer searchable.
-     *
-     * Build a boolean removal mask first so that (a) duplicate/out-of-range indices
-     * in the caller's list are handled once, and (b) a slot that would be filled by
-     * a swap is not itself pending removal (we always pull from a live tail slot).
-     */
-    unsigned char *removed = gv_calloc(index->count, sizeof(unsigned char));
-    if (!removed) return -1;
-
-    for (size_t i = 0; i < count; i++) {
-        if (indices[i] < index->count) {
-            removed[indices[i]] = 1;
-        }
-    }
-
-    size_t dim = index->dimension;
-    size_t new_count = index->count;
-
-    /*
-     * Walk from the front. When we find a removed slot, pull a live element from the
-     * tail into it. The tail pointer (new_count) only ever shrinks, and we skip tail
-     * elements that are themselves removed. Slots >= new_count become dead.
-     */
-    for (size_t i = 0; i < new_count; i++) {
-        if (!removed[i]) continue;
-
-        /* Shrink the tail past any trailing removed elements. */
-        while (new_count > i + 1 && removed[new_count - 1]) {
-            new_count--;
-        }
-
-        if (new_count == i + 1) {
-            /* Only trailing removed elements remain; drop slot i as well. */
-            new_count = i;
-            break;
-        }
-
-        /* Move the last live element into slot i. */
-        size_t last = new_count - 1;
-        memcpy(index->vectors + i * dim,
-               index->vectors + last * dim,
-               dim * sizeof(float));
-        index->norms[i] = index->norms[last];
-        /* Slot i now holds a live element; the moved-from tail slot is retired. */
-        removed[i] = 0;
-        new_count--;
-    }
-
-    index->count = new_count;
-    index->memory_usage = index->count * (dim * sizeof(float) + sizeof(float));
-
-    gv_free(removed);
-
-#ifdef HAVE_CUDA
-    if (index->ctx->cuda_available && index->d_vectors) {
-        /* Re-upload the compacted host arrays to the device. */
-        size_t new_data_size = index->count * dim * sizeof(float);
-        size_t new_norms_size = index->count * sizeof(float);
-        if (new_data_size > 0) {
-            cudaMemcpy(index->d_vectors, index->vectors, new_data_size,
-                       cudaMemcpyHostToDevice);
-            if (index->d_norms) {
-                cudaMemcpy(index->d_norms, index->norms, new_norms_size,
-                           cudaMemcpyHostToDevice);
-            }
-        }
-        index->ctx->stats.device_memory_used = new_data_size + new_norms_size;
-    }
-#endif
-
-    return 0;
-}
-
-int gpu_index_update(GV_GPUIndex *index, const size_t *indices,
-                         const float *vectors, size_t count) {
-    if (!index || !indices || !vectors || count == 0) return -1;
-
-    for (size_t i = 0; i < count; i++) {
-        if (indices[i] < index->count) {
-            memcpy(index->vectors + indices[i] * index->dimension,
-                   vectors + i * index->dimension,
-                   index->dimension * sizeof(float));
-
-            float norm = 0;
-            const float *v = vectors + i * index->dimension;
-            for (size_t j = 0; j < index->dimension; j++) {
-                norm += v[j] * v[j];
-            }
-            index->norms[indices[i]] = sqrtf(norm);
-        }
-    }
-
-#ifdef HAVE_CUDA
-    if (index->ctx->cuda_available && index->d_vectors) {
-        for (size_t i = 0; i < count; i++) {
-            if (indices[i] < index->count) {
-                size_t offset = indices[i] * index->dimension;
-                cudaMemcpy(index->d_vectors + offset,
-                           index->vectors + offset,
-                           index->dimension * sizeof(float),
-                           cudaMemcpyHostToDevice);
-                if (index->d_norms) {
-                    cudaMemcpy(index->d_norms + indices[i],
-                               index->norms + indices[i],
-                               sizeof(float),
-                               cudaMemcpyHostToDevice);
-                }
-            }
-        }
-    }
-#endif
-
-    return 0;
-}
-
-int gpu_index_info(GV_GPUIndex *index, size_t *count, size_t *dimension,
-                       size_t *memory_usage) {
-    if (!index) return -1;
-
-    if (count) *count = index->count;
-    if (dimension) *dimension = index->dimension;
-    if (memory_usage) *memory_usage = index->memory_usage;
-
-    return 0;
-}
-
-void gpu_index_destroy(GV_GPUIndex *index) {
-    if (!index) return;
-
-#ifdef HAVE_CUDA
-    if (index->ctx && index->ctx->cuda_available) {
-        if (index->d_vectors) {
-            cudaFree(index->d_vectors);
-            index->d_vectors = NULL;
-        }
-        if (index->d_norms) {
-            cudaFree(index->d_norms);
-            index->d_norms = NULL;
-        }
-    }
-#endif
-
-    gv_free(index->vectors);
-    gv_free(index->norms);
-    gv_free(index);
+/** @brief Record @p msg as the context's last error. */
+static void gpu_set_error(GV_GPUContext *ctx, const char *msg) {
+    snprintf(ctx->last_error, sizeof(ctx->last_error), "%s", msg);
 }
 
 /** @brief Map a GPU metric onto the shared distance contract (unknown -> EUCLIDEAN). */
@@ -469,490 +89,690 @@ static GV_DistanceType gpu_metric(GV_GPUDistanceMetric m) {
                                                             : GV_DISTANCE_EUCLIDEAN;
 }
 
+/** @brief rows * dim * sizeof(float), or 0 on overflow. */
+static size_t gpu_bytes(size_t rows, size_t dim) {
+    if (dim != 0 && rows > SIZE_MAX / dim / sizeof(float)) return 0;
+    return rows * dim * sizeof(float);
+}
+
+void gpu_config_init(GV_GPUConfig *config) {
+    if (!config) return;
+    *config = DEFAULT_CONFIG;
+}
+
+int gpu_available(void) {
+#ifdef GV_HAVE_CUDA
+    return gv_cuda_available();
+#else
+    return 0;
+#endif
+}
+
+int gpu_device_count(void) {
+#ifdef GV_HAVE_CUDA
+    return gv_cuda_device_count();
+#else
+    return 0;
+#endif
+}
+
+int gpu_get_device_info(int device_id, GV_GPUDeviceInfo *info) {
+    if (!info) return -1;
+#ifdef GV_HAVE_CUDA
+    if (gv_cuda_available()) return gv_cuda_get_device_info(device_id, info);
+#endif
+    (void)device_id;
+    memset(info, 0, sizeof(*info));
+    info->device_id = -1;
+    strncpy(info->name, "CPU Fallback (No CUDA)", sizeof(info->name) - 1);
+    return 0;
+}
+
+GV_GPUContext *gpu_create(const GV_GPUConfig *config) {
+    GV_GPUContext *ctx = gv_calloc(1, sizeof(GV_GPUContext));
+    if (!ctx) return NULL;
+
+    ctx->config = config ? *config : DEFAULT_CONFIG;
+    ctx->device_id = -1;
+#ifdef GV_HAVE_CUDA
+    if (gv_cuda_available()) {
+        int dev = -1;
+        ctx->cuda = gv_cuda_create(ctx->config.device_id, &dev);
+        if (ctx->cuda) {
+            ctx->cuda_available = 1;
+            ctx->device_id = dev;
+        } else {
+            gpu_set_error(ctx, "CUDA device init failed; using CPU fallback");
+        }
+    }
+#endif
+    return ctx;
+}
+
+void gpu_destroy(GV_GPUContext *ctx) {
+    if (!ctx) return;
+#ifdef GV_HAVE_CUDA
+    gv_cuda_destroy(ctx->cuda);
+#endif
+    gv_free(ctx);
+}
+
+int gpu_synchronize(GV_GPUContext *ctx) {
+    if (!ctx) return -1;
+#ifdef GV_HAVE_CUDA
+    if (ctx->cuda) return gv_cuda_synchronize(ctx->cuda);
+#endif
+    return 0;
+}
+
+#ifdef GV_HAVE_CUDA
+/** @brief Add @p bytes to the context's device-memory accounting. */
+static void gpu_mem_add(GV_GPUContext *ctx, size_t bytes) {
+    ctx->stats.current_memory_usage += bytes;
+    if (ctx->stats.current_memory_usage > ctx->stats.peak_memory_usage) {
+        ctx->stats.peak_memory_usage = ctx->stats.current_memory_usage;
+    }
+}
+#endif
+
+/** @brief Release the index's device copy so searches use the host copy. */
+static void gpu_index_drop_device(GV_GPUIndex *index) {
+#ifdef GV_HAVE_CUDA
+    if (index->d_vectors) {
+        size_t bytes = gpu_bytes(index->d_capacity, index->dimension);
+        gv_cuda_free(index->ctx->cuda, index->d_vectors);
+        index->ctx->stats.current_memory_usage -=
+            bytes < index->ctx->stats.current_memory_usage ? bytes : index->ctx->stats.current_memory_usage;
+    }
+#endif
+    index->d_vectors = NULL;
+    index->d_capacity = 0;
+}
+
+/** @brief Mirror rows [from, count) to the device, reallocating when capacity grew. */
+static void gpu_index_sync_device(GV_GPUIndex *index, size_t from) {
+#ifdef GV_HAVE_CUDA
+    GV_GPUContext *ctx = index->ctx;
+    if (!ctx->cuda || index->count == 0) return;
+    if (!index->d_vectors || index->d_capacity < index->capacity) {
+        gpu_index_drop_device(index);
+        size_t bytes = gpu_bytes(index->capacity, index->dimension);
+        void *dev = bytes ? gv_cuda_upload(ctx->cuda, NULL, bytes) : NULL;
+        if (!dev) {
+            gpu_set_error(ctx, "device allocation failed; index searches use CPU");
+            return;
+        }
+        index->d_vectors = dev;
+        index->d_capacity = index->capacity;
+        gpu_mem_add(ctx, bytes);
+        from = 0;
+    }
+    if (from >= index->count) return;
+    if (gv_cuda_upload_at(ctx->cuda, index->d_vectors, gpu_bytes(from, index->dimension),
+                          index->vectors + from * index->dimension,
+                          gpu_bytes(index->count - from, index->dimension)) != 0) {
+        gpu_set_error(ctx, "device upload failed; index searches use CPU");
+        gpu_index_drop_device(index);
+    }
+#else
+    (void)index;
+    (void)from;
+#endif
+}
+
+/** @brief Recompute the host memory footprint of @p index. */
+static void gpu_index_account(GV_GPUIndex *index) {
+    index->memory_usage = gpu_bytes(index->capacity, index->dimension) +
+                          (index->labels ? index->capacity * sizeof(size_t) : 0) +
+                          gpu_bytes(index->d_capacity, index->dimension);
+}
+
+/** @brief Build an index that takes ownership of @p vectors and @p labels (may be NULL). */
+static GV_GPUIndex *gpu_index_adopt(GV_GPUContext *ctx, float *vectors, size_t *labels,
+                                    size_t next_label, size_t count, size_t dimension) {
+    GV_GPUIndex *index = gv_calloc(1, sizeof(GV_GPUIndex));
+    if (!index) {
+        gv_free(vectors);
+        gv_free(labels);
+        return NULL;
+    }
+    index->ctx = ctx;
+    index->vectors = vectors;
+    index->labels = labels;
+    index->next_label = next_label;
+    index->count = count;
+    index->capacity = count;
+    index->dimension = dimension;
+    gpu_index_sync_device(index, 0);
+    gpu_index_account(index);
+    return index;
+}
+
+GV_GPUIndex *gpu_index_create(GV_GPUContext *ctx, const float *vectors,
+                              size_t count, size_t dimension) {
+    if (!ctx || !vectors || count == 0 || dimension == 0) return NULL;
+    size_t bytes = gpu_bytes(count, dimension);
+    if (!bytes) return NULL;
+    float *copy = gv_alloc(bytes);
+    if (!copy) return NULL;
+    memcpy(copy, vectors, bytes);
+    return gpu_index_adopt(ctx, copy, NULL, 0, count, dimension);
+}
+
+/**
+ * @brief Copy every live row of @p db under its read lock.
+ *        *ids_out maps snapshot row -> db slot; *slots_out is the db's slot count.
+ */
+static int gpu_db_snapshot(GV_Database *db, float **vectors_out, size_t **ids_out,
+                           size_t *count_out, size_t *slots_out) {
+    size_t dim = database_dimension(db);
+    float *vectors = NULL;
+    size_t *ids = NULL;
+    size_t count = 0;
+    int rc = -1;
+
+    *vectors_out = NULL;
+    *ids_out = NULL;
+    *count_out = 0;
+    if (dim == 0) return -1;
+
+    pthread_rwlock_rdlock(&db->rwlock);
+    size_t total = db->count;
+    *slots_out = total;
+    size_t bytes = gpu_bytes(total, dim);
+    if (total == 0 || bytes == 0) goto out;
+    vectors = gv_alloc(bytes);
+    ids = gv_alloc(total * sizeof(size_t));
+    if (!vectors || !ids) goto out;
+    for (size_t i = 0; i < total; i++) {
+        if (database_is_deleted(db, i) != 0) continue;
+        const float *v = database_get_vector(db, i);
+        if (!v) continue;
+        memcpy(vectors + count * dim, v, dim * sizeof(float));
+        ids[count++] = i;
+    }
+    rc = count ? 0 : -1;
+out:
+    pthread_rwlock_unlock(&db->rwlock);
+    if (rc != 0) {
+        gv_free(vectors);
+        gv_free(ids);
+        return -1;
+    }
+    *vectors_out = vectors;
+    *ids_out = ids;
+    *count_out = count;
+    return 0;
+}
+
+GV_GPUIndex *gpu_index_from_db(GV_GPUContext *ctx, GV_Database *db) {
+    if (!ctx || !db) return NULL;
+    float *vectors;
+    size_t *ids, count, slots = 0;
+    if (gpu_db_snapshot(db, &vectors, &ids, &count, &slots) != 0) return NULL;
+    return gpu_index_adopt(ctx, vectors, ids, slots, count, database_dimension(db));
+}
+
+int gpu_index_add(GV_GPUIndex *index, const float *vectors, size_t count) {
+    if (!index || !vectors || count == 0) return -1;
+    size_t dim = index->dimension;
+    if (count > SIZE_MAX - index->count) return -1;
+    size_t new_count = index->count + count;
+
+    if (new_count > index->capacity) {
+        size_t new_capacity = index->capacity > SIZE_MAX / 2 ? new_count : index->capacity * 2;
+        if (new_capacity < new_count) new_capacity = new_count;
+        size_t bytes = gpu_bytes(new_capacity, dim);
+        if (!bytes) return -1;
+        float *nv = gv_realloc(index->vectors, bytes);
+        if (!nv) return -1;
+        index->vectors = nv;
+        if (index->labels) {
+            size_t *nl = gv_realloc(index->labels, new_capacity * sizeof(size_t));
+            if (!nl) return -1;
+            index->labels = nl;
+        }
+        index->capacity = new_capacity;
+    }
+
+    memcpy(index->vectors + index->count * dim, vectors, gpu_bytes(count, dim));
+    if (index->labels) {
+        for (size_t i = 0; i < count; i++) index->labels[index->count + i] = index->next_label++;
+    }
+    size_t from = index->count;
+    index->count = new_count;
+    gpu_index_sync_device(index, from);
+    gpu_index_account(index);
+    return 0;
+}
+
+/**
+ * @brief Translate caller ids into row positions: labels for a db-backed index, positions otherwise.
+ *        Unknown ids map to GPU_NO_ID. Returns NULL on allocation failure.
+ */
+static size_t *gpu_index_resolve(const GV_GPUIndex *index, const size_t *ids, size_t n) {
+    size_t *pos = gv_alloc(n * sizeof(size_t));
+    if (!pos) return NULL;
+    if (!index->labels) {
+        for (size_t i = 0; i < n; i++) pos[i] = ids[i] < index->count ? ids[i] : GPU_NO_ID;
+        return pos;
+    }
+    size_t *map = gv_alloc((index->next_label ? index->next_label : 1) * sizeof(size_t));
+    if (!map) {
+        gv_free(pos);
+        return NULL;
+    }
+    for (size_t i = 0; i < index->next_label; i++) map[i] = GPU_NO_ID;
+    for (size_t r = 0; r < index->count; r++) map[index->labels[r]] = r;
+    for (size_t i = 0; i < n; i++) pos[i] = ids[i] < index->next_label ? map[ids[i]] : GPU_NO_ID;
+    gv_free(map);
+    return pos;
+}
+
+int gpu_index_remove(GV_GPUIndex *index, const size_t *indices, size_t count) {
+    if (!index || !indices || count == 0) return -1;
+    if (index->count == 0) return 0;
+
+    size_t *pos = gpu_index_resolve(index, indices, count);
+    unsigned char *removed = gv_calloc(index->count, 1);
+    if (!pos || !removed) {
+        gv_free(pos);
+        gv_free(removed);
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (pos[i] != GPU_NO_ID) removed[pos[i]] = 1;
+    }
+    gv_free(pos);
+
+    size_t dim = index->dimension;
+    size_t n = index->count;
+    for (size_t i = 0; i < n; i++) {
+        if (!removed[i]) continue;
+        while (n > i + 1 && removed[n - 1]) n--;
+        if (n == i + 1) {
+            n = i;
+            break;
+        }
+        size_t last = n - 1;
+        memcpy(index->vectors + i * dim, index->vectors + last * dim, dim * sizeof(float));
+        if (index->labels) index->labels[i] = index->labels[last];
+        removed[i] = 0;
+        n--;
+    }
+    gv_free(removed);
+
+    index->count = n;
+    gpu_index_sync_device(index, 0);
+    gpu_index_account(index);
+    return 0;
+}
+
+int gpu_index_update(GV_GPUIndex *index, const size_t *indices,
+                     const float *vectors, size_t count) {
+    if (!index || !indices || !vectors || count == 0) return -1;
+    size_t *pos = gpu_index_resolve(index, indices, count);
+    if (!pos) return -1;
+    size_t dim = index->dimension;
+    for (size_t i = 0; i < count; i++) {
+        if (pos[i] == GPU_NO_ID) continue;
+        memcpy(index->vectors + pos[i] * dim, vectors + i * dim, dim * sizeof(float));
+#ifdef GV_HAVE_CUDA
+        if (index->d_vectors &&
+            gv_cuda_upload_at(index->ctx->cuda, index->d_vectors, gpu_bytes(pos[i], dim),
+                              index->vectors + pos[i] * dim, dim * sizeof(float)) != 0) {
+            gpu_set_error(index->ctx, "device upload failed; index searches use CPU");
+            gpu_index_drop_device(index);
+            gpu_index_account(index);
+        }
+#endif
+    }
+    gv_free(pos);
+    return 0;
+}
+
+int gpu_index_info(GV_GPUIndex *index, size_t *count, size_t *dimension,
+                   size_t *memory_usage) {
+    if (!index) return -1;
+    if (count) *count = index->count;
+    if (dimension) *dimension = index->dimension;
+    if (memory_usage) *memory_usage = index->memory_usage;
+    return 0;
+}
+
+void gpu_index_destroy(GV_GPUIndex *index) {
+    if (!index) return;
+    gpu_index_drop_device(index);
+    gv_free(index->vectors);
+    gv_free(index->labels);
+    gv_free(index);
+}
+
 int gpu_compute_distances(GV_GPUContext *ctx, const float *queries,
-                              size_t num_queries, const float *database,
-                              size_t num_vectors, size_t dimension,
-                              GV_GPUDistanceMetric metric, float *distances) {
+                          size_t num_queries, const float *database,
+                          size_t num_vectors, size_t dimension,
+                          GV_GPUDistanceMetric metric, float *distances) {
     if (!ctx || !queries || !database || !distances) return -1;
     if (num_queries == 0 || num_vectors == 0 || dimension == 0) return -1;
+    GV_DistanceType m = gpu_metric(metric);
 
-#ifdef HAVE_CUDA
-    if (ctx->cuda_available) {
-        return gv_cuda_compute_distances(ctx, queries, num_queries, database,
-                                          num_vectors, dimension, metric, distances);
+#ifdef GV_HAVE_CUDA
+    if (ctx->cuda) {
+        if (gv_cuda_compute_distances(ctx->cuda, queries, 0, num_queries, database, 0,
+                                      num_vectors, dimension, (int)m, distances, 0) == 0) {
+            ctx->stats.total_distance_computations += num_queries * num_vectors;
+            return 0;
+        }
+        gpu_set_error(ctx, "CUDA distance computation failed; used CPU fallback");
     }
 #endif
 
-    GV_DistanceType m = gpu_metric(metric);
     for (size_t q = 0; q < num_queries; q++) {
         gv_distance_rows(queries + q * dimension, database, num_vectors, dimension, m,
                          distances + q * num_vectors);
     }
-
     ctx->stats.total_distance_computations += num_queries * num_vectors;
-
     return 0;
 }
 
 int gpu_index_compute_distances(GV_GPUIndex *index, const float *queries,
-                                    size_t num_queries,
-                                    GV_GPUDistanceMetric metric,
-                                    float *distances) {
+                                size_t num_queries, GV_GPUDistanceMetric metric,
+                                float *distances) {
     if (!index || !queries || !distances) return -1;
-
-    return gpu_compute_distances(index->ctx, queries, num_queries,
-                                     index->vectors, index->count,
-                                     index->dimension, metric, distances);
+    return gpu_compute_distances(index->ctx, queries, num_queries, index->vectors,
+                                 index->count, index->dimension, metric, distances);
 }
 
 #define GPU_CPU_BLOCK 256
 
-/* Simple insertion sort for maintaining top-k */
+/** @brief Insert (dist, idx) into an ascending top-k list holding *count entries. */
 static void insert_result(size_t *indices, float *distances, size_t k,
                           size_t idx, float dist, size_t *count) {
+    size_t pos;
     if (*count < k) {
-        size_t pos = *count;
-        while (pos > 0 && distances[pos - 1] > dist) {
-            distances[pos] = distances[pos - 1];
-            indices[pos] = indices[pos - 1];
-            pos--;
-        }
-        distances[pos] = dist;
-        indices[pos] = idx;
-        (*count)++;
+        pos = (*count)++;
     } else if (dist < distances[k - 1]) {
-        size_t pos = k - 1;
-        while (pos > 0 && distances[pos - 1] > dist) {
-            distances[pos] = distances[pos - 1];
-            indices[pos] = indices[pos - 1];
-            pos--;
-        }
-        distances[pos] = dist;
-        indices[pos] = idx;
+        pos = k - 1;
+    } else {
+        return;
     }
+    while (pos > 0 && distances[pos - 1] > dist) {
+        distances[pos] = distances[pos - 1];
+        indices[pos] = indices[pos - 1];
+        pos--;
+    }
+    distances[pos] = dist;
+    indices[pos] = idx;
 }
 
-int gpu_knn_search(GV_GPUContext *ctx, const float *queries,
-                       size_t num_queries, const float *database,
-                       size_t num_vectors, size_t dimension,
-                       const GV_GPUSearchParams *params,
-                       size_t *indices, float *distances) {
-    if (!ctx || !queries || !database || !params || !indices || !distances) return -1;
-    if (num_queries == 0 || num_vectors == 0 || dimension == 0) return -1;
-    if (params->k == 0 || params->k > num_vectors) return -1;
-
-#ifdef HAVE_CUDA
-    if (ctx->cuda_available) {
-        return gv_cuda_knn_search(ctx, queries, num_queries, database,
-                                   num_vectors, dimension, params,
-                                   indices, distances);
-    }
-#endif
-
+/**
+ * @brief Exact k-NN of @p num_queries queries against @p num_vectors rows.
+ *        @p db_dev, when set, is a device mirror of @p db_host used by CUDA. Results are
+ *        sorted ascending and padded with (GPU_NO_ID, FLT_MAX) when fewer rows qualify.
+ */
+static int gpu_knn_core(GV_GPUContext *ctx, const float *queries, size_t num_queries,
+                        const float *db_host, const void *db_dev, size_t num_vectors,
+                        size_t dimension, const GV_GPUSearchParams *params,
+                        size_t *indices, float *distances) {
     size_t k = params->k;
     GV_DistanceType m = gpu_metric(params->metric);
-    float block[GPU_CPU_BLOCK];
+#ifdef GV_HAVE_CUDA
+    if (ctx->cuda) {
+        const float *src = db_dev ? (const float *)db_dev : db_host;
+        if (gv_cuda_knn_search(ctx->cuda, queries, num_queries, src, db_dev != NULL,
+                               num_vectors, dimension, (int)m, k, params->radius,
+                               indices, distances) == 0) {
+            ctx->stats.total_searches += num_queries;
+            ctx->stats.total_vectors_processed += num_queries * num_vectors;
+            ctx->stats.total_distance_computations += num_queries * num_vectors;
+            return 0;
+        }
+        gpu_set_error(ctx, "CUDA k-NN failed; used CPU fallback");
+    }
+#else
+    (void)db_dev;
+#endif
 
+    float block[GPU_CPU_BLOCK];
     for (size_t q = 0; q < num_queries; q++) {
         const float *query = queries + q * dimension;
         size_t *q_indices = indices + q * k;
         float *q_distances = distances + q * k;
-
         for (size_t i = 0; i < k; i++) {
-            q_indices[i] = (size_t)-1;
+            q_indices[i] = GPU_NO_ID;
             q_distances[i] = FLT_MAX;
         }
-
         size_t count = 0;
         for (size_t base = 0; base < num_vectors; base += GPU_CPU_BLOCK) {
             size_t n = num_vectors - base < GPU_CPU_BLOCK ? num_vectors - base : GPU_CPU_BLOCK;
-            gv_distance_rows(query, database + base * dimension, n, dimension, m, block);
+            gv_distance_rows(query, db_host + base * dimension, n, dimension, m, block);
             for (size_t j = 0; j < n; j++) {
+                if (isnan(block[j])) continue;
                 if (params->radius > 0 && block[j] > params->radius) continue;
                 insert_result(q_indices, q_distances, k, base + j, block[j], &count);
             }
         }
     }
-
     ctx->stats.total_searches += num_queries;
     ctx->stats.total_vectors_processed += num_queries * num_vectors;
-
+    ctx->stats.total_distance_computations += num_queries * num_vectors;
     return 0;
 }
 
-int gpu_index_knn_search(GV_GPUIndex *index, const float *queries,
-                             size_t num_queries, const GV_GPUSearchParams *params,
-                             size_t *indices, float *distances) {
-    if (!index || !queries || !params || !indices || !distances) return -1;
+/** @brief Validate the shape of a k-NN request (k > num_vectors is allowed and padded). */
+static int gpu_knn_args_ok(size_t num_queries, size_t num_vectors, size_t dimension, size_t k) {
+    if (num_queries == 0 || num_vectors == 0 || dimension == 0 || k == 0) return 0;
+    if (num_queries > SIZE_MAX / k / sizeof(size_t)) return 0;
+    return 1;
+}
 
-    return gpu_knn_search(index->ctx, queries, num_queries,
-                              index->vectors, index->count,
-                              index->dimension, params,
-                              indices, distances);
+int gpu_knn_search(GV_GPUContext *ctx, const float *queries,
+                   size_t num_queries, const float *database,
+                   size_t num_vectors, size_t dimension,
+                   const GV_GPUSearchParams *params,
+                   size_t *indices, float *distances) {
+    if (!ctx || !queries || !database || !params || !indices || !distances) return -1;
+    if (!gpu_knn_args_ok(num_queries, num_vectors, dimension, params->k)) return -1;
+    return gpu_knn_core(ctx, queries, num_queries, database, NULL, num_vectors, dimension,
+                        params, indices, distances);
+}
+
+int gpu_index_knn_search(GV_GPUIndex *index, const float *queries,
+                         size_t num_queries, const GV_GPUSearchParams *params,
+                         size_t *indices, float *distances) {
+    if (!index || !queries || !params || !indices || !distances) return -1;
+    if (!gpu_knn_args_ok(num_queries, index->count, index->dimension, params->k)) return -1;
+    int rc = gpu_knn_core(index->ctx, queries, num_queries, index->vectors, index->d_vectors,
+                          index->count, index->dimension, params, indices, distances);
+    if (rc == 0 && index->labels) {
+        for (size_t i = 0; i < num_queries * params->k; i++) {
+            if (indices[i] < index->count) indices[i] = index->labels[indices[i]];
+        }
+    }
+    return rc;
 }
 
 int gpu_index_search(GV_GPUIndex *index, const float *query,
-                         const GV_GPUSearchParams *params,
-                         size_t *indices, float *distances) {
+                     const GV_GPUSearchParams *params,
+                     size_t *indices, float *distances) {
     if (!index || !query || !params || !indices || !distances) return -1;
-
-    int result = gpu_index_knn_search(index, query, 1, params, indices, distances);
-    if (result != 0) return -1;
-
+    if (gpu_index_knn_search(index, query, 1, params, indices, distances) != 0) return -1;
     int count = 0;
     for (size_t i = 0; i < params->k; i++) {
-        if (indices[i] != (size_t)-1) count++;
+        if (indices[i] != GPU_NO_ID) count++;
     }
-
     return count;
 }
 
 int gpu_batch_add(GV_GPUContext *ctx, GV_Database *db,
-                      const float *vectors, size_t count) {
+                  const float *vectors, size_t count) {
     if (!ctx || !db || !vectors || count == 0) return -1;
-
-    /* Correct per-vector insertion; adds are serialised through the database's
-     * own index. (A CUDA build could stage the batch on-device, but inserts go
-     * through the host index either way, so there is no GPU batching to add.) */
     size_t dim = database_dimension(db);
     for (size_t i = 0; i < count; i++) {
-        if (db_add_vector(db, vectors + i * dim, dim) < 0) {
-            return -1;
-        }
+        if (db_add_vector(db, vectors + i * dim, dim) < 0) return -1;
     }
-
     return 0;
 }
 
-int gpu_batch_search(GV_GPUContext *ctx, GV_Database *db,
-                         const float *queries, size_t num_queries, size_t k,
-                         size_t *indices, float *distances) {
-    if (!ctx || !db || !queries || !indices || !distances) return -1;
-    if (num_queries == 0 || k == 0) return -1;
-
-    size_t dimension = database_dimension(db);
-
-    pthread_rwlock_rdlock(&db->rwlock);
-    size_t total = db->count;
-    float *vectors = total ? gv_alloc(total * dimension * sizeof(float)) : NULL;
-    size_t *live_ids = total ? gv_alloc(total * sizeof(size_t)) : NULL;
-    size_t count = 0;
-    if (vectors && live_ids) {
-        for (size_t i = 0; i < total; i++) {
-            const float *v = database_get_vector(db, i);
-            if (!v || soa_storage_is_deleted(db->soa_storage, i) == 1) continue;
-            memcpy(vectors + count * dimension, v, dimension * sizeof(float));
-            live_ids[count++] = i;
-        }
+/** @brief Map snapshot rows in @p indices back to db slots. */
+static void gpu_remap_ids(size_t *indices, size_t n, const size_t *live_ids, size_t count) {
+    for (size_t i = 0; i < n; i++) {
+        if (indices[i] < count) indices[i] = live_ids[indices[i]];
     }
-    pthread_rwlock_unlock(&db->rwlock);
+}
 
-    if (!vectors || !live_ids || count == 0) {
-        gv_free(vectors);
-        gv_free(live_ids);
+int gpu_batch_search_ex(GV_GPUContext *ctx, GV_Database *db,
+                        const float *queries, size_t num_queries, size_t k,
+                        GV_GPUDistanceMetric metric,
+                        size_t *indices, float *distances) {
+    if (!ctx || !db || !queries || !indices || !distances) return -1;
+    size_t dimension = database_dimension(db);
+    if (!gpu_knn_args_ok(num_queries, 1, dimension, k)) return -1;
+
+    float *vectors;
+    size_t *live_ids, count, slots = 0;
+    if (gpu_db_snapshot(db, &vectors, &live_ids, &count, &slots) != 0) {
+        gpu_set_error(ctx, "database has no searchable vectors");
         return -1;
     }
-
     GV_GPUSearchParams params = {
-        .metric = GV_GPU_EUCLIDEAN,
+        .metric = metric,
         .k = k,
         .radius = 0,
         .use_precomputed_norms = 1
     };
-
-    int result = gpu_knn_search(ctx, queries, num_queries, vectors,
-                                    count, dimension, &params, indices, distances);
-    if (result == 0) {
-        for (size_t i = 0; i < num_queries * k; i++) {
-            if (indices[i] < count) indices[i] = live_ids[indices[i]];
-        }
-    }
-
+    int rc = gpu_knn_core(ctx, queries, num_queries, vectors, NULL, count, dimension,
+                          &params, indices, distances);
+    if (rc == 0) gpu_remap_ids(indices, num_queries * k, live_ids, count);
     gv_free(vectors);
     gv_free(live_ids);
-    return result;
+    return rc;
+}
+
+int gpu_batch_search(GV_GPUContext *ctx, GV_Database *db,
+                     const float *queries, size_t num_queries, size_t k,
+                     size_t *indices, float *distances) {
+    return gpu_batch_search_ex(ctx, db, queries, num_queries, k, GV_GPU_EUCLIDEAN,
+                               indices, distances);
+}
+
+/**
+ * @brief Assign rows [v0, v0+n) of @p vectors to their nearest centroid, on the device when
+ *        @p d_vectors is set (falling back to CPU on failure). @p dist holds n*nc floats.
+ */
+static void gpu_kmeans_assign(GV_GPUContext *ctx, const float *vectors, const void *d_vectors,
+                              size_t v0, size_t n, size_t dim,
+                              const float *centroids, size_t nc,
+                              float *dist, size_t *assign) {
+    int done = 0;
+#ifdef GV_HAVE_CUDA
+    if (ctx->cuda && d_vectors) {
+        done = gv_cuda_compute_distances(ctx->cuda, (const float *)d_vectors + v0 * dim, 1, n,
+                                         centroids, 0, nc, dim, GV_DISTANCE_EUCLIDEAN,
+                                         dist, 0) == 0;
+        if (!done) gpu_set_error(ctx, "CUDA k-means distances failed; used CPU fallback");
+    }
+#else
+    (void)ctx;
+    (void)d_vectors;
+#endif
+    if (!done) {
+        for (size_t v = 0; v < n; v++) {
+            gv_distance_rows(vectors + (v0 + v) * dim, centroids, nc, dim,
+                             GV_DISTANCE_EUCLIDEAN, dist + v * nc);
+        }
+    }
+    for (size_t v = 0; v < n; v++) {
+        const float *row = dist + v * nc;
+        size_t best = 0;
+        for (size_t c = 1; c < nc; c++) {
+            if (row[c] < row[best]) best = c;
+        }
+        assign[v0 + v] = best;
+    }
+}
+
+/** @brief Ten Lloyd iterations over @p n rows of @p vectors into @p nc centroids. */
+static int gpu_kmeans(GV_GPUContext *ctx, const float *vectors, const void *d_vectors,
+                      size_t n, size_t dim, float *centroids, size_t nc) {
+    size_t chunk = ((size_t)1 << 22) / nc;
+    if (chunk > 4096) chunk = 4096;
+    if (chunk == 0) chunk = 1;
+    float *dist = gv_alloc(chunk * nc * sizeof(float));
+    size_t *assign = gv_alloc(n * sizeof(size_t));
+    size_t *counts = gv_alloc(nc * sizeof(size_t));
+    float *sums = gv_alloc(nc * dim * sizeof(float));
+    int rc = -1;
+    if (!dist || !assign || !counts || !sums) goto out;
+
+    for (size_t c = 0; c < nc; c++) {
+        memcpy(centroids + c * dim, vectors + ((c * n) / nc) * dim, dim * sizeof(float));
+    }
+    for (int iter = 0; iter < 10; iter++) {
+        for (size_t v0 = 0; v0 < n; v0 += chunk) {
+            size_t m = n - v0 < chunk ? n - v0 : chunk;
+            gpu_kmeans_assign(ctx, vectors, d_vectors, v0, m, dim, centroids, nc, dist, assign);
+        }
+        memset(counts, 0, nc * sizeof(size_t));
+        memset(sums, 0, nc * dim * sizeof(float));
+        for (size_t v = 0; v < n; v++) {
+            float *s = sums + assign[v] * dim;
+            const float *row = vectors + v * dim;
+            counts[assign[v]]++;
+            for (size_t d = 0; d < dim; d++) s[d] += row[d];
+        }
+        for (size_t c = 0; c < nc; c++) {
+            if (!counts[c]) continue;
+            for (size_t d = 0; d < dim; d++) {
+                centroids[c * dim + d] = sums[c * dim + d] / (float)counts[c];
+            }
+        }
+    }
+    rc = 0;
+out:
+    gv_free(dist);
+    gv_free(assign);
+    gv_free(counts);
+    gv_free(sums);
+    return rc;
 }
 
 int gpu_train_ivfpq(GV_GPUContext *ctx, const float *vectors,
-                        size_t num_vectors, size_t dimension,
-                        size_t num_centroids, size_t num_subquantizers,
-                        size_t bits_per_subquantizer,
-                        float *centroids, float *codebooks) {
+                    size_t num_vectors, size_t dimension,
+                    size_t num_centroids, size_t num_subquantizers,
+                    size_t bits_per_subquantizer,
+                    float *centroids, float *codebooks) {
     if (!ctx || !vectors || !centroids || !codebooks) return -1;
     if (num_vectors == 0 || dimension == 0) return -1;
     if (num_centroids == 0 || num_subquantizers == 0) return -1;
+    if (dimension % num_subquantizers != 0) return -1;
+    if (bits_per_subquantizer == 0 || bits_per_subquantizer > 16) return -1;
+    if (!gpu_bytes(num_vectors, dimension) || !gpu_bytes(num_centroids, dimension)) return -1;
 
-#ifdef HAVE_CUDA
-    if (ctx->cuda_available) {
-        /* GPU-accelerated k-means: compute distances on device, assign on host */
-        float *d_vectors = NULL;
-        float *d_centroids = NULL;
-        float *d_distances = NULL;
-        size_t vec_size = num_vectors * dimension * sizeof(float);
-        size_t cent_size = num_centroids * dimension * sizeof(float);
-        size_t dist_size = num_vectors * num_centroids * sizeof(float);
-
-        int gpu_ok = (cudaMalloc((void **)&d_vectors, vec_size) == cudaSuccess &&
-                      cudaMalloc((void **)&d_centroids, cent_size) == cudaSuccess &&
-                      cudaMalloc((void **)&d_distances, dist_size) == cudaSuccess);
-
-        if (gpu_ok) {
-            cudaMemcpy(d_vectors, vectors, vec_size, cudaMemcpyHostToDevice);
-
-            /* Initialize centroids on host first */
-            size_t stride = num_vectors / num_centroids;
-            if (stride == 0) stride = 1;
-            for (size_t i = 0; i < num_centroids && i * stride < num_vectors; i++) {
-                memcpy(centroids + i * dimension,
-                       vectors + (i * stride) * dimension,
-                       dimension * sizeof(float));
-            }
-
-            size_t *assignments = gv_calloc(num_vectors, sizeof(size_t));
-            size_t *counts = gv_calloc(num_centroids, sizeof(size_t));
-            float *new_centroids = gv_calloc(num_centroids * dimension, sizeof(float));
-            float *host_distances = gv_alloc(dist_size);
-
-            if (assignments && counts && new_centroids && host_distances) {
-                for (int iter = 0; iter < 10; iter++) {
-                    cudaMemcpy(d_centroids, centroids, cent_size, cudaMemcpyHostToDevice);
-
-                    /* Use GPU to compute all pairwise distances */
-                    GV_GPUSearchParams params = {0};
-                    params.metric = GV_GPU_METRIC_EUCLIDEAN;
-                    gv_cuda_compute_distances(ctx, d_vectors, num_vectors,
-                                              d_centroids, num_centroids,
-                                              dimension, params.metric, d_distances);
-                    cudaMemcpy(host_distances, d_distances, dist_size, cudaMemcpyDeviceToHost);
-
-                    /* Assign vectors to nearest centroid (host-side) */
-                    memset(counts, 0, num_centroids * sizeof(size_t));
-                    memset(new_centroids, 0, num_centroids * dimension * sizeof(float));
-                    for (size_t v = 0; v < num_vectors; v++) {
-                        float min_dist = FLT_MAX;
-                        size_t best = 0;
-                        for (size_t c = 0; c < num_centroids; c++) {
-                            float dist = host_distances[v * num_centroids + c];
-                            if (dist < min_dist) { min_dist = dist; best = c; }
-                        }
-                        assignments[v] = best;
-                        counts[best]++;
-                        const float *vec = vectors + v * dimension;
-                        float *nc = new_centroids + best * dimension;
-                        for (size_t d = 0; d < dimension; d++) nc[d] += vec[d];
-                    }
-
-                    /* Update centroids */
-                    for (size_t c = 0; c < num_centroids; c++) {
-                        if (counts[c] > 0) {
-                            float *nc = new_centroids + c * dimension;
-                            for (size_t d = 0; d < dimension; d++) {
-                                centroids[c * dimension + d] = nc[d] / (float)counts[c];
-                            }
-                        }
-                    }
-                }
-            }
-
-            gv_free(assignments);
-            gv_free(counts);
-            gv_free(new_centroids);
-            gv_free(host_distances);
-            cudaFree(d_vectors);
-            cudaFree(d_centroids);
-            cudaFree(d_distances);
-
-            /* Train subquantizer codebooks using CPU (codebook training is fast) */
-            size_t sub_dim = dimension / num_subquantizers;
-            size_t codes_per_sub = (size_t)1 << bits_per_subquantizer;
-            for (size_t sq = 0; sq < num_subquantizers; sq++) {
-                size_t sq_stride = num_vectors / codes_per_sub;
-                if (sq_stride == 0) sq_stride = 1;
-                for (size_t c = 0; c < codes_per_sub && c * sq_stride < num_vectors; c++) {
-                    memcpy(codebooks + (sq * codes_per_sub + c) * sub_dim,
-                           vectors + (c * sq_stride) * dimension + sq * sub_dim,
-                           sub_dim * sizeof(float));
-                }
-            }
-
-            return 0;  /* GPU path complete */
-        }
-
-        /* Cleanup on allocation failure, fall through to CPU */
-        if (d_vectors) cudaFree(d_vectors);
-        if (d_centroids) cudaFree(d_centroids);
-        if (d_distances) cudaFree(d_distances);
-    }
+    void *d_vectors = NULL;
+#ifdef GV_HAVE_CUDA
+    if (ctx->cuda) d_vectors = gv_cuda_upload(ctx->cuda, vectors, gpu_bytes(num_vectors, dimension));
 #endif
+    int rc = gpu_kmeans(ctx, vectors, d_vectors, num_vectors, dimension, centroids, num_centroids);
+#ifdef GV_HAVE_CUDA
+    gv_cuda_free(ctx->cuda, d_vectors);
+#endif
+    if (rc != 0) return -1;
 
-    /* CPU fallback - simple k-means */
-    (void)bits_per_subquantizer;
-
-    /* Initialize centroids randomly */
-    size_t stride = num_vectors / num_centroids;
-    if (stride == 0) stride = 1;
-
-    for (size_t i = 0; i < num_centroids && i * stride < num_vectors; i++) {
-        memcpy(centroids + i * dimension,
-               vectors + (i * stride) * dimension,
-               dimension * sizeof(float));
-    }
-
-    /* Simple k-means iterations */
-    size_t *assignments = gv_calloc(num_vectors, sizeof(size_t));
-    size_t *counts = gv_calloc(num_centroids, sizeof(size_t));
-    float *new_centroids = gv_calloc(num_centroids * dimension, sizeof(float));
-    float *cdist = gv_alloc(num_centroids * sizeof(float));
-
-    if (!assignments || !counts || !new_centroids || !cdist) {
-        gv_free(assignments);
-        gv_free(counts);
-        gv_free(new_centroids);
-        gv_free(cdist);
-        return -1;
-    }
-
-    for (int iter = 0; iter < 10; iter++) {  /* Fixed iterations */
-        /* Assign vectors to nearest centroid */
-        for (size_t v = 0; v < num_vectors; v++) {
-            float min_dist = FLT_MAX;
-            size_t best = 0;
-
-            gv_distance_rows(vectors + v * dimension, centroids, num_centroids, dimension,
-                             GV_DISTANCE_EUCLIDEAN, cdist);
-            for (size_t c = 0; c < num_centroids; c++) {
-                if (cdist[c] < min_dist) {
-                    min_dist = cdist[c];
-                    best = c;
-                }
-            }
-            assignments[v] = best;
-        }
-
-        /* Update centroids */
-        memset(new_centroids, 0, num_centroids * dimension * sizeof(float));
-        memset(counts, 0, num_centroids * sizeof(size_t));
-
-        for (size_t v = 0; v < num_vectors; v++) {
-            size_t c = assignments[v];
-            counts[c]++;
-            for (size_t d = 0; d < dimension; d++) {
-                new_centroids[c * dimension + d] += vectors[v * dimension + d];
-            }
-        }
-
-        for (size_t c = 0; c < num_centroids; c++) {
-            if (counts[c] > 0) {
-                for (size_t d = 0; d < dimension; d++) {
-                    centroids[c * dimension + d] = new_centroids[c * dimension + d] / counts[c];
-                }
-            }
-        }
-    }
-
-    gv_free(assignments);
-    gv_free(counts);
-    gv_free(new_centroids);
-    gv_free(cdist);
-
-    /*
-     * Train PQ codebooks properly: one independent k-means per subquantizer.
-     * This mirrors pq_train / pq_train_subquantizer in src/index/pq.c. Each vector
-     * is split into num_subquantizers contiguous subvectors of length subdim; for
-     * each subquantizer we run k-means with codes_per_sub (= 2^bits) clusters over
-     * that subvector slice across the whole training set, and the resulting
-     * sub-centroids are the sub-codebook. codebooks layout is preserved:
-     * codebooks[(s * codes_per_sub + c) * subdim + d].
-     */
     size_t subdim = dimension / num_subquantizers;
-    size_t codes_per_sub = (size_t)1 << bits_per_subquantizer;
-
-    /* Contiguous copy of one subquantizer's slice across all training vectors. */
+    size_t codes = (size_t)1 << bits_per_subquantizer;
     float *subvecs = gv_alloc(num_vectors * subdim * sizeof(float));
-    size_t *sub_assign = gv_alloc(num_vectors * sizeof(size_t));
-    float *sub_new = gv_calloc(codes_per_sub * subdim, sizeof(float));
-    size_t *sub_counts = gv_calloc(codes_per_sub, sizeof(size_t));
-
-    if (!subvecs || !sub_assign || !sub_new || !sub_counts) {
-        gv_free(subvecs);
-        gv_free(sub_assign);
-        gv_free(sub_new);
-        gv_free(sub_counts);
-        return -1;
-    }
-
-    for (size_t s = 0; s < num_subquantizers; s++) {
-        float *subcodebook = codebooks + s * codes_per_sub * subdim;
-
-        /* Gather this subquantizer's subvectors contiguously. */
+    if (!subvecs) return -1;
+    for (size_t s = 0; s < num_subquantizers && rc == 0; s++) {
         for (size_t v = 0; v < num_vectors; v++) {
-            memcpy(subvecs + v * subdim,
-                   vectors + v * dimension + s * subdim,
+            memcpy(subvecs + v * subdim, vectors + v * dimension + s * subdim,
                    subdim * sizeof(float));
         }
-
-        /* Initialize sub-centroids by spreading picks across the training set. */
-        for (size_t c = 0; c < codes_per_sub && c < num_vectors; c++) {
-            size_t idx = (c * num_vectors) / codes_per_sub;
-            memcpy(subcodebook + c * subdim, subvecs + idx * subdim,
-                   subdim * sizeof(float));
-        }
-        /* Zero any centroids beyond the available training points. */
-        for (size_t c = num_vectors; c < codes_per_sub; c++) {
-            memset(subcodebook + c * subdim, 0, subdim * sizeof(float));
-        }
-
-        /* k-means over this subquantizer's subvectors. */
-        for (int iter = 0; iter < 10; iter++) {
-            /* Assign each subvector to its nearest sub-centroid. */
-            for (size_t v = 0; v < num_vectors; v++) {
-                float min_dist = FLT_MAX;
-                size_t best = 0;
-                const float *sv = subvecs + v * subdim;
-                for (size_t c = 0; c < codes_per_sub; c++) {
-                    const float *cc = subcodebook + c * subdim;
-                    float d2 = 0.0f;
-                    for (size_t d = 0; d < subdim; d++) {
-                        float diff = sv[d] - cc[d];
-                        d2 += diff * diff;
-                    }
-                    if (d2 < min_dist) {
-                        min_dist = d2;
-                        best = c;
-                    }
-                }
-                sub_assign[v] = best;
-            }
-
-            /* Recompute sub-centroids as the mean of their assigned subvectors. */
-            memset(sub_new, 0, codes_per_sub * subdim * sizeof(float));
-            memset(sub_counts, 0, codes_per_sub * sizeof(size_t));
-            for (size_t v = 0; v < num_vectors; v++) {
-                size_t c = sub_assign[v];
-                sub_counts[c]++;
-                const float *sv = subvecs + v * subdim;
-                float *nc = sub_new + c * subdim;
-                for (size_t d = 0; d < subdim; d++) {
-                    nc[d] += sv[d];
-                }
-            }
-            for (size_t c = 0; c < codes_per_sub; c++) {
-                if (sub_counts[c] > 0) {
-                    float *nc = sub_new + c * subdim;
-                    for (size_t d = 0; d < subdim; d++) {
-                        subcodebook[c * subdim + d] = nc[d] / (float)sub_counts[c];
-                    }
-                }
-            }
-        }
+        rc = gpu_kmeans(ctx, subvecs, NULL, num_vectors, subdim,
+                        codebooks + s * codes * subdim, codes);
     }
-
     gv_free(subvecs);
-    gv_free(sub_assign);
-    gv_free(sub_new);
-    gv_free(sub_counts);
-
-    return 0;
+    return rc;
 }
 
 int gpu_get_stats(GV_GPUContext *ctx, GV_GPUStats *stats) {
@@ -969,8 +789,10 @@ int gpu_get_stats(GV_GPUContext *ctx, GV_GPUStats *stats) {
 
 int gpu_reset_stats(GV_GPUContext *ctx) {
     if (!ctx) return -1;
-
+    size_t cur = ctx->stats.current_memory_usage;
     memset(&ctx->stats, 0, sizeof(ctx->stats));
+    ctx->stats.current_memory_usage = cur;
+    ctx->stats.peak_memory_usage = cur;
     return 0;
 }
 
@@ -978,8 +800,6 @@ const char *gpu_get_error(GV_GPUContext *ctx) {
     if (!ctx) return "Invalid context";
     return ctx->last_error[0] ? ctx->last_error : "No error";
 }
-
-/* ---- Multi-device (multi-GPU) fan-out ---- */
 
 struct GV_GPUMultiContext {
     GV_GPUContext **ctxs;
@@ -1001,8 +821,6 @@ GV_GPUMultiContext *gpu_multi_create(const GV_GPUConfig *base_config, size_t dev
 
     for (size_t i = 0; i < device_count; i++) {
         GV_GPUConfig c = base;
-        /* Bind each context to a distinct device (round-robin) when GPUs exist;
-         * otherwise -1 (CPU-fallback contexts that still parallelise the batch). */
         c.device_id = (avail > 0) ? (int)(i % (size_t)avail) : -1;
         m->ctxs[i] = gpu_create(&c);
         if (!m->ctxs[i]) {
@@ -1028,21 +846,25 @@ size_t gpu_multi_device_count(const GV_GPUMultiContext *mctx) {
 }
 
 typedef struct {
-    GV_GPUContext *ctx;
-    GV_Database   *db;
-    const float   *queries;
-    size_t         num;
-    size_t         k;
-    size_t        *indices;
-    float         *distances;
-    int            rc;
+    GV_GPUContext            *ctx;
+    const float              *vectors;
+    size_t                    count;
+    size_t                    dim;
+    const GV_GPUSearchParams *params;
+    const float              *queries;
+    size_t                    num;
+    size_t                   *indices;
+    float                    *distances;
+    int                       rc;
 } GPUShardJob;
 
+/** @brief Run one shard of a multi-device batch against the shared snapshot. */
 static void *gpu_shard_worker(void *arg) {
     GPUShardJob *j = (GPUShardJob *)arg;
     j->rc = (j->num == 0)
         ? 0
-        : gpu_batch_search(j->ctx, j->db, j->queries, j->num, j->k, j->indices, j->distances);
+        : gpu_knn_core(j->ctx, j->queries, j->num, j->vectors, NULL, j->count, j->dim,
+                       j->params, j->indices, j->distances);
     return NULL;
 }
 
@@ -1050,28 +872,39 @@ int gpu_multi_batch_search(GV_GPUMultiContext *mctx, GV_Database *db,
                            const float *queries, size_t num_queries, size_t k,
                            size_t *indices, float *distances) {
     if (!mctx || mctx->n == 0 || !db || !queries || !indices || !distances) return -1;
-    if (num_queries == 0 || k == 0) return -1;
-
     size_t dim = database_dimension(db);
-    if (dim == 0) return -1;
+    if (!gpu_knn_args_ok(num_queries, 1, dim, k)) return -1;
 
-    /* One shard per device, but never more shards than queries. */
-    size_t n = mctx->n;
-    if (n > num_queries) n = num_queries;
+    float *vectors;
+    size_t *live_ids, count, slots = 0;
+    if (gpu_db_snapshot(db, &vectors, &live_ids, &count, &slots) != 0) return -1;
 
+    GV_GPUSearchParams params = {
+        .metric = GV_GPU_EUCLIDEAN,
+        .k = k,
+        .radius = 0,
+        .use_precomputed_norms = 1
+    };
+    size_t n = mctx->n < num_queries ? mctx->n : num_queries;
     GPUShardJob *jobs = (GPUShardJob *)gv_alloc(n * sizeof(GPUShardJob));
     pthread_t   *th   = (pthread_t *)gv_alloc(n * sizeof(pthread_t));
     int         *spawned = (int *)gv_calloc(n, sizeof(int));
-    if (!jobs || !th || !spawned) { gv_free(jobs); gv_free(th); gv_free(spawned); return -1; }
+    if (!jobs || !th || !spawned) {
+        gv_free(jobs); gv_free(th); gv_free(spawned);
+        gv_free(vectors); gv_free(live_ids);
+        return -1;
+    }
 
     size_t base = num_queries / n, rem = num_queries % n, off = 0;
     for (size_t i = 0; i < n; i++) {
         size_t cnt = base + (i < rem ? 1 : 0);
         jobs[i].ctx = mctx->ctxs[i];
-        jobs[i].db = db;
+        jobs[i].vectors = vectors;
+        jobs[i].count = count;
+        jobs[i].dim = dim;
+        jobs[i].params = &params;
         jobs[i].queries = queries + off * dim;
         jobs[i].num = cnt;
-        jobs[i].k = k;
         jobs[i].indices = indices + off * k;
         jobs[i].distances = distances + off * k;
         jobs[i].rc = -1;
@@ -1082,13 +915,15 @@ int gpu_multi_batch_search(GV_GPUMultiContext *mctx, GV_Database *db,
         if (pthread_create(&th[i], NULL, gpu_shard_worker, &jobs[i]) == 0) {
             spawned[i] = 1;
         } else {
-            gpu_shard_worker(&jobs[i]); /* fall back to running inline */
+            gpu_shard_worker(&jobs[i]);
         }
     }
     for (size_t i = 0; i < n; i++) if (spawned[i]) pthread_join(th[i], NULL);
 
     int rc = 0;
     for (size_t i = 0; i < n; i++) if (jobs[i].rc != 0) rc = -1;
+    if (rc == 0) gpu_remap_ids(indices, num_queries * k, live_ids, count);
     gv_free(jobs); gv_free(th); gv_free(spawned);
+    gv_free(vectors); gv_free(live_ids);
     return rc;
 }

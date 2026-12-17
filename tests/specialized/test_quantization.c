@@ -4,6 +4,7 @@
 #include <string.h>
 #include <math.h>
 #include "specialized/quantization.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -193,6 +194,70 @@ static int test_quant_codebook_destroy_null(void) {
 }
 
 typedef int (*test_fn)(void);
+static int test_quant_ternary_offset_data(void) {
+    float data[TRAIN_COUNT * DIM];
+    for (size_t i = 0; i < TRAIN_COUNT; i++)
+        for (size_t j = 0; j < DIM; j++)
+            data[i * DIM + j] = 5.0f + sinf((float)(i * DIM + j) * 0.37f);
+
+    GV_QuantConfig config;
+    quant_config_init(&config);
+    config.type = GV_QUANT_TERNARY;
+    GV_QuantCodebook *cb = quant_train(data, TRAIN_COUNT, DIM, &config);
+    ASSERT(cb != NULL, "ternary train");
+
+    size_t code_sz = quant_code_size(cb, DIM);
+    uint8_t *codes = (uint8_t *)gv_calloc(code_sz, 1);
+    ASSERT(codes != NULL, "alloc");
+    double err = 0.0, base = 0.0;
+    int saw_low = 0, saw_high = 0;
+    for (size_t i = 0; i < TRAIN_COUNT; i++) {
+        memset(codes, 0, code_sz);
+        ASSERT(quant_encode(cb, data + i * DIM, DIM, codes) == 0, "encode");
+        float dec[DIM];
+        ASSERT(quant_decode(cb, codes, DIM, dec) == 0, "decode");
+        for (size_t j = 0; j < DIM; j++) {
+            double d = dec[j] - data[i * DIM + j];
+            err += d * d;
+            double b = data[i * DIM + j] - 5.0;
+            base += b * b;
+            if (dec[j] < 4.5f) saw_low = 1;
+            if (dec[j] > 5.5f) saw_high = 1;
+        }
+    }
+    ASSERT(saw_low && saw_high, "ternary codes use both signs around the mean");
+    ASSERT(err < base, "ternary reconstruction beats predicting the mean");
+    gv_free(codes);
+    quant_codebook_destroy(cb);
+    return 0;
+}
+
+static int test_quant_load_rejects_bad_type(void) {
+    float data[TRAIN_COUNT * DIM];
+    generate_data(data, TRAIN_COUNT, DIM);
+    GV_QuantConfig config;
+    quant_config_init(&config);
+    GV_QuantCodebook *cb = quant_train(data, TRAIN_COUNT, DIM, &config);
+    ASSERT(cb != NULL, "train");
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "quant_cb", ".bin") == 0, "tmp path");
+    ASSERT(quant_codebook_save(cb, path) == 0, "save");
+    quant_codebook_destroy(cb);
+
+    GV_QuantCodebook *ok = quant_codebook_load(path);
+    ASSERT(ok != NULL, "load valid codebook");
+    quant_codebook_destroy(ok);
+
+    FILE *f = fopen(path, "r+b");
+    ASSERT(f != NULL, "reopen");
+    unsigned char bad[4] = { 0x39, 0, 0, 0 };
+    ASSERT(fseek(f, 8, SEEK_SET) == 0 && fwrite(bad, 1, 4, f) == 4, "corrupt type");
+    fclose(f);
+    ASSERT(quant_codebook_load(path) == NULL, "unknown type rejected");
+    remove(path);
+    return 0;
+}
+
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 int main(void) {
@@ -205,6 +270,8 @@ int main(void) {
         {"Testing quant binary mode...",             test_quant_binary_mode},
         {"Testing quant memory ratio...",            test_quant_memory_ratio},
         {"Testing quant codebook destroy null...",   test_quant_codebook_destroy_null},
+        {"Testing quant ternary offset data...",     test_quant_ternary_offset_data},
+        {"Testing quant load rejects bad type...",   test_quant_load_rejects_bad_type},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

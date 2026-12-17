@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "specialized/dedup.h"
+#include "search/distance.h"
 
 typedef struct {
     size_t *indices;
@@ -41,7 +42,6 @@ struct GV_DedupIndex {
     uint32_t epoch;
 };
 
-/* PRNG helpers (xorshift64) */
 static uint64_t dedup_xorshift64(uint64_t *state) {
     uint64_t x = *state;
     x ^= x << 13;
@@ -51,53 +51,33 @@ static uint64_t dedup_xorshift64(uint64_t *state) {
     return x;
 }
 
-static float dedup_uniform_random(uint64_t *state) {
-    return (float)dedup_xorshift64(state) / (float)UINT64_MAX;
-}
-
 static float dedup_gaussian_random(uint64_t *state) {
-    float u1 = dedup_uniform_random(state);
-    float u2 = dedup_uniform_random(state);
+    float u1 = (float)dedup_xorshift64(state) / (float)UINT64_MAX;
+    float u2 = (float)dedup_xorshift64(state) / (float)UINT64_MAX;
     if (u1 < 1e-9f) u1 = 1e-9f;
     return sqrtf(-2.0f * logf(u1)) * cosf(2.0f * 3.14159265358979323846f * u2);
 }
 
-/* Hyperplane generation */
-static void dedup_generate_hyperplanes(float *hyperplanes,
-                                       size_t num_tables,
-                                       size_t hash_bits,
-                                       size_t dimension,
-                                       uint64_t seed) {
-    uint64_t state = seed;
-    size_t total = num_tables * hash_bits * dimension;
+void dedup_lsh_hyperplanes(float *planes, size_t count, size_t dimension, uint64_t seed) {
+    uint64_t state = seed ? seed : 42;
+    size_t total = count * dimension;
     for (size_t i = 0; i < total; ++i) {
-        hyperplanes[i] = dedup_gaussian_random(&state);
+        planes[i] = dedup_gaussian_random(&state);
     }
 }
 
-/* Hash a single vector for one table */
-static uint32_t dedup_hash_vector(const float *data,
-                                  size_t dimension,
-                                  const float *hyperplanes,
-                                  size_t table_idx,
-                                  size_t hash_bits) {
+uint32_t dedup_lsh_signature(const float *data, const float *planes, size_t bits, size_t dimension) {
+    float neg_dots[32];
+    if (bits > 32) bits = 32;
+    gv_distance_rows(data, planes, bits, dimension, GV_DISTANCE_DOT_PRODUCT, neg_dots);
     uint32_t hash = 0;
-    size_t base = table_idx * hash_bits * dimension;
-
-    for (size_t b = 0; b < hash_bits; ++b) {
-        const float *plane = hyperplanes + base + b * dimension;
-        float dot = 0.0f;
-        for (size_t d = 0; d < dimension; ++d) {
-            dot += data[d] * plane[d];
-        }
-        if (dot >= 0.0f) {
-            hash |= (1U << b);
-        }
+    for (size_t b = 0; b < bits; ++b) {
+        if (neg_dots[b] <= 0.0f) hash |= (1U << b);
     }
     return hash;
 }
 
-static float dedup_l2_distance_sq(const float *a, const float *b, size_t dimension);
+
 
 /** @brief Append @p vec_index to a bucket, growing its array geometrically. */
 static int dedup_bucket_add(GV_DedupBucket *bucket, size_t vec_index) {
@@ -117,8 +97,9 @@ static int dedup_bucket_add(GV_DedupBucket *bucket, size_t vec_index) {
 /** @brief Compute the bucket of @p data in every table into dedup->bucket_scratch. */
 static void dedup_compute_buckets(GV_DedupIndex *dedup, const float *data) {
     for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
-        uint32_t h = dedup_hash_vector(data, dedup->dimension, dedup->hyperplanes,
-                                       t, dedup->config.hash_bits);
+        size_t bits = dedup->config.hash_bits;
+        uint32_t h = dedup_lsh_signature(data, dedup->hyperplanes + t * bits * dedup->dimension,
+                                         bits, dedup->dimension);
         dedup->bucket_scratch[t] = h % (uint32_t)dedup->tables[t].num_buckets;
     }
 }
@@ -145,22 +126,12 @@ static int dedup_find(GV_DedupIndex *dedup, const float *data) {
             }
             dedup->seen_epoch[idx] = epoch;
             const float *existing = dedup->vectors + idx * dedup->dimension;
-            if (dedup_l2_distance_sq(data, existing, dedup->dimension) <= eps_sq) {
+            if (gv_l2sq_raw(data, existing, dedup->dimension) <= eps_sq) {
                 return (int)idx;
             }
         }
     }
     return -1;
-}
-
-/* L2 squared distance */
-static float dedup_l2_distance_sq(const float *a, const float *b, size_t dimension) {
-    float sum = 0.0f;
-    for (size_t d = 0; d < dimension; ++d) {
-        float diff = a[d] - b[d];
-        sum += diff * diff;
-    }
-    return sum;
 }
 
 /** @brief Insert @p vec_index into every table at the precomputed buckets, all or nothing. */
@@ -225,11 +196,9 @@ GV_DedupIndex *dedup_create(size_t dimension, const GV_DedupConfig *config) {
         dedup_destroy(dedup);
         return NULL;
     }
-    dedup_generate_hyperplanes(dedup->hyperplanes,
-                               dedup->config.num_hash_tables,
-                               dedup->config.hash_bits,
-                               dimension,
-                               dedup->config.seed);
+    dedup_lsh_hyperplanes(dedup->hyperplanes,
+                          dedup->config.num_hash_tables * dedup->config.hash_bits,
+                          dimension, dedup->config.seed);
 
     for (size_t t = 0; t < dedup->config.num_hash_tables; ++t) {
         dedup->tables[t].buckets = (GV_DedupBucket *)gv_calloc(num_buckets, sizeof(GV_DedupBucket));
@@ -350,7 +319,7 @@ int dedup_scan(GV_DedupIndex *dedup, GV_DedupResult *results, size_t max_results
                 }
                 dedup->seen_epoch[j] = epoch;
                 const float *vec_j = dedup->vectors + j * dedup->dimension;
-                float dist_sq = dedup_l2_distance_sq(vec_i, vec_j, dedup->dimension);
+                float dist_sq = gv_l2sq_raw(vec_i, vec_j, dedup->dimension);
                 if (dist_sq <= eps_sq) {
                     results[result_count].original_index = i;
                     results[result_count].duplicate_index = j;

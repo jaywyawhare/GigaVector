@@ -79,6 +79,7 @@ int named_vectors_delete(GV_NamedVectorStore *store, size_t point_id);
 int named_vectors_search(const GV_NamedVectorStore *store, const char *field_name,
                              const float *query, size_t k, GV_NamedSearchResult *results);
 
+/** @brief Borrowed pointer to a point's field vector, valid only until the next write; concurrent callers use named_vectors_get_copy. */
 const float *named_vectors_get(const GV_NamedVectorStore *store, size_t point_id, const char *field_name);
 
 /** @brief Copy a point's field vector into @p out under the lock; returns its dimension or -1. */
