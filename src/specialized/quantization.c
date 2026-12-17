@@ -194,6 +194,10 @@ GV_QuantCodebook *quant_train(const float *vectors, size_t count,
                                  size_t dimension,
                                  const GV_QuantConfig *config) {
     if (!vectors || count == 0 || dimension == 0 || !config) return NULL;
+    if (count > SIZE_MAX / dimension) return NULL;
+    for (size_t i = 0; i < count * dimension; i++) {
+        if (!isfinite(vectors[i])) return NULL;
+    }
 
     GV_QuantCodebook *cb = (GV_QuantCodebook *)gv_calloc(1, sizeof(GV_QuantCodebook));
     if (!cb) return NULL;
@@ -278,7 +282,7 @@ static uint8_t scalar_quantize_value(float val, float lo, float hi,
                                      size_t levels) {
     if (hi <= lo) return 0;
     float norm = (val - lo) / (hi - lo);
-    if (norm < 0.0f) norm = 0.0f;
+    if (!(norm >= 0.0f)) norm = 0.0f;
     if (norm > 1.0f) norm = 1.0f;
     size_t q = (size_t)(norm * (float)(levels - 1) + 0.5f);
     if (q >= levels) q = levels - 1;

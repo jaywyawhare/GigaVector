@@ -58,9 +58,8 @@ static size_t compute_ef_search(const GV_QueryOptimizer *opt, size_t k)
         ef = (size_t)((double)ef * 1.5);
     }
 
-    /* Large collection clamp */
     if (opt->stats.total_vectors > 100000) {
-        ef = size_min(ef, 200);
+        ef = size_max(size_min(ef, 200), k);
     }
 
     /* Hard cap */

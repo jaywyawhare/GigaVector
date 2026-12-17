@@ -84,12 +84,14 @@ static int test_phrase_search(void) {
 
     GV_FTResult results[10];
     int n = ft_search_phrase(idx, "quick brown fox", 10, results);
-    /* Only document 0 should match the exact phrase "quick brown fox" */
-    ASSERT(n >= 0, "phrase search should not error");
+    ASSERT(n == 1 && results[0].doc_id == 0, "only the in-order document matches");
+    ft_free_results(results, (size_t)n);
 
-    if (n > 0) {
-        ft_free_results(results, (size_t)n);
-    }
+    ft_add_document(idx, 2, "bank of england");
+    ft_add_document(idx, 3, "bank england of");
+    n = ft_search_phrase(idx, "bank of england", 10, results);
+    ASSERT(n == 1 && results[0].doc_id == 2, "a stopword inside the phrase keeps its slot");
+    ft_free_results(results, (size_t)n);
 
     ft_destroy(idx);
     return 0;

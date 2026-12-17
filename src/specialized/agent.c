@@ -442,8 +442,7 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
     double resp_k           = json_get_number_or(root, "k", (double)k);
     const char *dist_str    = json_get_string_or_null(root, "distance");
 
-    size_t effective_k = (size_t)resp_k;
-    if (effective_k == 0 || effective_k > k) effective_k = k;
+    size_t effective_k = (resp_k >= 1.0 && resp_k < (double)k) ? (size_t)resp_k : k;
 
     GV_DistanceType dist_type = distance_from_string(dist_str);
 
@@ -516,7 +515,7 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
         result->result_indices = (size_t *)gv_alloc((size_t)found * sizeof(size_t));
         result->result_distances = (float *)gv_alloc((size_t)found * sizeof(float));
 
-        if (result->result_indices == NULL || result->result_distances == NULL) {
+        if (found > 0 && (result->result_indices == NULL || result->result_distances == NULL)) {
             gv_free(result->result_indices);
             result->result_indices = NULL;
             gv_free(result->result_distances);
@@ -858,7 +857,8 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
         (void)db_metadata_values_copy(agent->db, ids, nfound, field, values);
         for (size_t i = 0; i < nfound; i++) {
             if (values[i] != NULL && strcmp(values[i], value) == 0) {
-                entries[i].adjusted_distance *= (float)(1.0 / boost);
+                float d = entries[i].adjusted_distance;
+                entries[i].adjusted_distance = d >= 0.0f ? d / (float)boost : d * (float)boost;
             }
             gv_free(values[i]);
         }
@@ -874,7 +874,7 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
     result->result_indices = (size_t *)gv_alloc(final_count * sizeof(size_t));
     result->result_distances = (float *)gv_alloc(final_count * sizeof(float));
 
-    if (result->result_indices == NULL || result->result_distances == NULL) {
+    if (final_count > 0 && (result->result_indices == NULL || result->result_distances == NULL)) {
         gv_free(result->result_indices);
         result->result_indices = NULL;
         gv_free(result->result_distances);

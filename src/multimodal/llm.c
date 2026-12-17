@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdlib.h>
 #include "core/memory.h"
 #include <string.h>
@@ -23,6 +24,13 @@ struct GV_LLM {
     pthread_mutex_t error_mutex;
     char last_error[MAX_ERROR_MESSAGE];
 };
+
+
+/** @brief Token count from provider JSON, clamped to [0, INT_MAX] (NaN gives 0). */
+static int llm_tok(double v) {
+    if (!(v > 0.0)) return 0;
+    return v >= (double)INT_MAX ? INT_MAX : (int)v;
+}
 
 static _Thread_local char llm_tls_error[MAX_ERROR_MESSAGE];
 
@@ -336,13 +344,13 @@ static int parse_openai_response(const char *response_json, GV_LLMResponse *out)
             }
         }
         if (cached_tokens > prompt_tokens) cached_tokens = prompt_tokens;
-        out->cache_read_tokens = (int)cached_tokens;
-        out->input_tokens = (int)(prompt_tokens - cached_tokens);
-        out->output_tokens = (int)completion_tokens;
+        out->cache_read_tokens = llm_tok(cached_tokens);
+        out->input_tokens = llm_tok(prompt_tokens - cached_tokens);
+        out->output_tokens = llm_tok(completion_tokens);
         if (total_tokens > 0.0) {
-            out->token_count = (int)total_tokens;
+            out->token_count = llm_tok(total_tokens);
         } else {
-            out->token_count = (int)(prompt_tokens + completion_tokens);
+            out->token_count = llm_tok(prompt_tokens + completion_tokens);
         }
     }
 
@@ -408,13 +416,13 @@ static int parse_gemini_response(const char *response_json, GV_LLMResponse *out)
             gv_json_get_number(cached, &cached_tokens);
         }
         if (cached_tokens > prompt_tokens) cached_tokens = prompt_tokens;
-        out->cache_read_tokens = (int)cached_tokens;
-        out->input_tokens = (int)(prompt_tokens - cached_tokens);
-        out->output_tokens = (int)completion_tokens;
+        out->cache_read_tokens = llm_tok(cached_tokens);
+        out->input_tokens = llm_tok(prompt_tokens - cached_tokens);
+        out->output_tokens = llm_tok(completion_tokens);
         if (total_tokens > 0.0) {
-            out->token_count = (int)total_tokens;
+            out->token_count = llm_tok(total_tokens);
         } else {
-            out->token_count = (int)(prompt_tokens + completion_tokens);
+            out->token_count = llm_tok(prompt_tokens + completion_tokens);
         }
     }
 
@@ -518,20 +526,20 @@ static int parse_anthropic_response(const char *response_json, GV_LLMResponse *o
                 gv_json_get_number(ephemeral_1h, &cache_write_1h);
             }
         }
-        out->input_tokens = (int)input_tokens;
-        out->output_tokens = (int)output_tokens;
-        out->cache_read_tokens = (int)cache_read;
+        out->input_tokens = llm_tok(input_tokens);
+        out->output_tokens = llm_tok(output_tokens);
+        out->cache_read_tokens = llm_tok(cache_read);
         if (cache_write_5m > 0.0 || cache_write_1h > 0.0) {
-            out->cache_write_5m_tokens = (int)cache_write_5m;
-            out->cache_write_1h_tokens = (int)cache_write_1h;
-            out->cache_write_tokens = (int)(cache_write_5m + cache_write_1h);
+            out->cache_write_5m_tokens = llm_tok(cache_write_5m);
+            out->cache_write_1h_tokens = llm_tok(cache_write_1h);
+            out->cache_write_tokens = llm_tok(cache_write_5m + cache_write_1h);
         } else {
-            out->cache_write_tokens = (int)cache_write;
+            out->cache_write_tokens = llm_tok(cache_write);
         }
-        out->token_count = (int)(input_tokens + output_tokens + cache_read
-                               + (cache_write_5m > 0.0 || cache_write_1h > 0.0
-                                  ? cache_write_5m + cache_write_1h
-                                  : cache_write));
+        out->token_count = llm_tok(input_tokens + output_tokens + cache_read
+                                   + (cache_write_5m > 0.0 || cache_write_1h > 0.0
+                                      ? cache_write_5m + cache_write_1h
+                                      : cache_write));
     }
 
     gv_json_free(root);

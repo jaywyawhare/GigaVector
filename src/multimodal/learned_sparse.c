@@ -727,7 +727,8 @@ GV_LearnedSparseIndex *ls_load(const char *path) {
     cfg.wand_block_size = (size_t)wand_block_size;
 
     uint64_t doc_count_raw = 0;
-    if (read_u64(fp, &doc_count_raw) != 0) { fclose(fp); return NULL; }
+    if (read_u64(fp, &doc_count_raw) != 0 || doc_count_raw > UINT64_MAX / 12 ||
+        !gv_file_has_bytes(fp, doc_count_raw * 12)) { fclose(fp); return NULL; }
 
     GV_LearnedSparseIndex *idx = ls_create(&cfg);
     if (!idx) { fclose(fp); return NULL; }

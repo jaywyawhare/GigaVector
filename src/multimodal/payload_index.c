@@ -338,7 +338,7 @@ int payload_index_insert_int(GV_PayloadIndex *idx, size_t vector_id,
 
 int payload_index_insert_float(GV_PayloadIndex *idx, size_t vector_id,
                                    const char *field, double value) {
-    if (idx == NULL || field == NULL) {
+    if (idx == NULL || field == NULL || value != value) {
         return -1;
     }
     GV_FieldIndex *fi = find_field(idx, field);

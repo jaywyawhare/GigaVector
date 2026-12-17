@@ -29,6 +29,7 @@
 #define GV_LI_MAGIC_LEN   7
 #define GV_LI_VERSION      1
 #define GV_LI_INITIAL_DOC_CAPACITY   64
+#define GV_LI_MAX_TOKEN_DIM ((size_t)1 << 16)
 #define GV_LI_INITIAL_POOL_CAPACITY  (64 * 128)  /* tokens */
 
 /**
@@ -125,10 +126,12 @@ static float li_maxsim(const float *query_tokens, size_t num_query,
 static int li_grow_pool(GV_LateInteractionIndex *idx, size_t needed_tokens) {
     if (idx->pool_used + needed_tokens <= idx->pool_capacity) return 0;
 
+    if (needed_tokens > SIZE_MAX / 2 - idx->pool_used) return -1;
     size_t new_cap = idx->pool_capacity;
     while (new_cap < idx->pool_used + needed_tokens) {
         new_cap = new_cap < 1024 ? new_cap * 2 : new_cap + new_cap / 2;
     }
+    if (new_cap > SIZE_MAX / sizeof(float) / idx->config.token_dimension) return -1;
 
     float *new_pool = (float *)gv_realloc(idx->token_pool,
                                        new_cap * idx->config.token_dimension * sizeof(float));
@@ -171,6 +174,8 @@ GV_LateInteractionIndex *late_interaction_create(const GV_LateInteractionConfig 
     if (cfg.max_doc_tokens  == 0) cfg.max_doc_tokens  = 512;
     if (cfg.max_query_tokens == 0) cfg.max_query_tokens = 32;
     if (cfg.candidate_pool  == 0) cfg.candidate_pool  = 1000;
+    if (cfg.token_dimension > GV_LI_MAX_TOKEN_DIM ||
+        GV_LI_INITIAL_POOL_CAPACITY > SIZE_MAX / sizeof(float) / cfg.token_dimension) return NULL;
 
     GV_LateInteractionIndex *idx = (GV_LateInteractionIndex *)gv_calloc(
         1, sizeof(GV_LateInteractionIndex));
@@ -511,6 +516,11 @@ GV_LateInteractionIndex *late_interaction_load(const char *filepath) {
     if (read_u64(fp, &mqt) != 0) { fclose(fp); return NULL; }
     if (read_u64(fp, &cp)  != 0) { fclose(fp); return NULL; }
 
+    if (td == 0 || td > GV_LI_MAX_TOKEN_DIM || mdt > (UINT64_C(1) << 24) ||
+        mqt > (UINT64_C(1) << 24) || cp > (UINT64_C(1) << 32)) {
+        fclose(fp);
+        return NULL;
+    }
     GV_LateInteractionConfig cfg;
     cfg.token_dimension  = (size_t)td;
     cfg.max_doc_tokens   = (size_t)mdt;
@@ -535,6 +545,11 @@ GV_LateInteractionIndex *late_interaction_load(const char *filepath) {
 
         size_t floats = (size_t)num_tokens * dim;
         float *tokens = NULL;
+        if (!gv_file_has_bytes(fp, (uint64_t)floats * sizeof(float))) {
+            late_interaction_destroy(idx);
+            fclose(fp);
+            return NULL;
+        }
         if (floats > 0) {
             tokens = (float *)gv_alloc(floats * sizeof(float));
             if (!tokens) {

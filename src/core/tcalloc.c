@@ -466,6 +466,7 @@ static void gv_tc_lcache_put(void *base, size_t len) {
 static void *gv_tc_large_alloc(size_t size, int zero) {
     if (size > SIZE_MAX - GV_TC_HDR_BYTES - g_page) return NULL;
     size_t len = gv_tc_align_up(GV_TC_HDR_BYTES + size, g_page);
+    if (len < GV_TC_SLAB_SIZE) len = GV_TC_SLAB_SIZE;
     GV_Slab *slab = zero ? NULL : (GV_Slab *)gv_tc_lcache_take(len);
     if (slab) return (char *)slab + GV_TC_HDR_BYTES;
     slab = (GV_Slab *)gv_tc_map_tagged(len, GV_TC_TAG_LARGE);
@@ -575,6 +576,7 @@ static void *gv_tc_large_resize(GV_Slab *slab, size_t size) {
     size_t old_len = slab->map_len;
     if (size > SIZE_MAX - GV_TC_HDR_BYTES - g_page) return NULL;
     size_t new_len = gv_tc_align_up(GV_TC_HDR_BYTES + size, g_page);
+    if (new_len < GV_TC_SLAB_SIZE) new_len = GV_TC_SLAB_SIZE;
     if (new_len <= old_len) {
         if (old_len - new_len >= GV_TC_SLAB_SIZE) {
             munmap((char *)slab + new_len, old_len - new_len);

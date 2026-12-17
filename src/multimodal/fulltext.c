@@ -1314,8 +1314,11 @@ int ft_search(const GV_FTIndex *idx, const char *query, size_t limit,
     return count;
 }
 
-/** @brief Whether @p postings hold the phrase at consecutive positions, returning every match start. */
-static int ft_check_phrase(FT_Posting *const *postings, size_t nterms,
+/**
+ * @brief Whether @p postings hold the phrase, term t at start + @p offsets[t] (offsets keep the
+ * gaps left by stopwords), returning every match start.
+ */
+static int ft_check_phrase(FT_Posting *const *postings, const size_t *offsets, size_t nterms,
                             size_t **match_positions_out, size_t *match_count_out) {
     if (nterms == 0) return 0;
 
@@ -1332,7 +1335,7 @@ static int ft_check_phrase(FT_Posting *const *postings, size_t nterms,
         int matched = 1;
 
         for (size_t t = 1; t < nterms; t++) {
-            size_t target = start_pos + t;
+            size_t target = start_pos + offsets[t];
             int found = 0;
             for (size_t q = 0; q < postings[t]->pos.count; q++) {
                 if (postings[t]->pos.positions[q] == target) {
@@ -1394,8 +1397,10 @@ int ft_search_phrase(const GV_FTIndex *idx, const char *phrase, size_t limit,
     }
 
     const char *terms[256];
+    size_t offsets[256];
     size_t nterms = 0;
     for (size_t i = 0; i < tokens.count && nterms < 256; i++) {
+        offsets[nterms] = tokens.tokens[i].position - tokens.tokens[0].position;
         terms[nterms++] = tokens.tokens[i].text;
     }
 
@@ -1434,7 +1439,7 @@ int ft_search_phrase(const GV_FTIndex *idx, const char *phrase, size_t limit,
 
         size_t *match_pos = NULL;
         size_t match_cnt = 0;
-        if (!ft_check_phrase(postings, nterms, &match_pos, &match_cnt)) continue;
+        if (!ft_check_phrase(postings, offsets, nterms, &match_pos, &match_cnt)) continue;
 
         float score = 0.0f;
         for (size_t t = 0; t < nterms; t++) {
@@ -1566,7 +1571,8 @@ static int ft_read(GV_FTIndex *idx, FILE *fp) {
         uint64_t pcount;
         if (fread(term, 1, term_len, fp) != term_len || read_u64(fp, &pcount) != 0) return -1;
         term[term_len] = '\0';
-        if (pcount > idx->total_documents) return -1;
+        if (pcount > idx->total_documents || pcount > UINT64_MAX / 24 ||
+            !gv_file_has_bytes(fp, pcount * 24)) return -1;
 
         FT_PostingList *pl = ft_get_or_create_posting_list(idx, term);
         if (!pl || pl->count != 0) return -1;
@@ -1580,7 +1586,7 @@ static int ft_read(GV_FTIndex *idx, FILE *fp) {
         for (uint64_t j = 0; j < pcount; j++) {
             uint64_t did, tf, pcnt;
             if (read_u64(fp, &did) != 0 || read_u64(fp, &tf) != 0 || read_u64(fp, &pcnt) != 0 ||
-                pcnt > tf) {
+                pcnt > tf || pcnt > UINT64_MAX / 8 || !gv_file_has_bytes(fp, pcnt * 8)) {
                 return -1;
             }
             FT_DocInfo *di = did < SIZE_MAX ? ft_find_doc_info(idx, (size_t)did) : NULL;

@@ -748,9 +748,10 @@ GV_MediaStore *media_load_index(const char *index_path,
 
         if (fread(node->entry.hash, 1, 64, fp) != 64) goto load_error;
         node->entry.hash[64] = '\0';
+        if (strspn(node->entry.hash, "0123456789abcdef") != 64) goto load_error;
 
         uint32_t fn_len;
-        if (read_u32(fp, &fn_len) != 0) goto load_error;
+        if (read_u32(fp, &fn_len) != 0 || !gv_file_has_bytes(fp, fn_len)) goto load_error;
         if (fn_len > 0) {
             node->entry.filename = gv_alloc(fn_len + 1);
             if (!node->entry.filename) goto load_error;
