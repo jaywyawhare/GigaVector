@@ -68,7 +68,7 @@ The [usage guide](docs/usage.md) covers the rest of the Python API; the
 |------|-----------------|
 | Search | k-NN · range · batch · metadata filters · hybrid BM25 and vector · SQL · MMR diversity · grouping · geo · ColBERT late interaction · recommendations |
 | Text search | Full-text search with stemming for six languages · BlockMax WAND · phrase matching · learned sparse (SPLADE style) |
-| Storage | Write-ahead log with replay · atomic snapshots · point-in-time snapshots · collection versioning · hot, warm and cold tiering · value log |
+| Storage | Write-ahead log with replay · atomic snapshots · point-in-time snapshots · collection versioning · hot, warm and cold tier classification (no data movement) · value log |
 | Transactions | MVCC snapshot isolation · crash-atomic commit · transactions over REST · automatic tombstone cleanup |
 | Quantization | PQ and OPQ · scalar 8-bit · TurboQuant · binary · RaBitQ · 1.5 to 8 bit codes |
 | Distributed | REST and gRPC servers · TLS · Raft replication with failover · sharding and resharding · namespaces · per-tenant quotas · streaming ingestion |
@@ -87,14 +87,14 @@ The [feature specification](FEATURE_SPEC.md) describes each of these in detail.
 | HNSW | General use, high recall |
 | IVF-PQ · IVF-Flat · IVF-SQ8 · IVF-TurboQuant | Large datasets, trading memory against recall |
 | DiskANN · IVFDisk | Data larger than RAM |
-| PQ · LSH · RaBitQ | Compressed or hash-based approximate search, RaBitQ with exact rerank |
+| PQ · LSH · RaBitQ | Compressed or hash-based approximate search, RaBitQ (IVF lists, 1-bit residual codes) with exact rerank |
 | Flat · KD-Tree | Exact search on small or low-dimensional data |
 | Sparse | Sparse vectors such as BM25 |
 
 GigaVector can also [pick the index for you](docs/performance.md#dual-mode-index-selection-in-memory-vs-on-disk)
 from the data size and a memory budget.
 
-Distance metrics: Euclidean, cosine, dot product, Manhattan and Hamming, with SSE4.2,
+Distance metrics: Euclidean, cosine, dot product, Manhattan, Hamming and Jaccard, with SSE4.2,
 AVX2, AVX-512, FMA and NEON kernels chosen at runtime.
 
 ## Architecture

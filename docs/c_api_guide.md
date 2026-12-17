@@ -330,7 +330,7 @@ int n = db_search_at_version(db, query, k, results, GV_DISTANCE_EUCLIDEAN, snaps
 ```
 
 The WiscKey value store (`db_value_store_*`), access-aware storage tiers
-(`gv_db_set_access_tiering_policy` / `gv_db_record_vector_access`), and the Raft consensus core
+(`gv_db_set_access_tiering_policy` / `gv_db_record_vector_access`; classification only, no data movement), and the Raft consensus core
 (`admin/raft.h`) are documented in [api_reference.md](api_reference.md).
 
 ## Tips

@@ -77,7 +77,64 @@ if (result != GV_AUTH_SUCCESS) { /* reject */ }
 auth_free_identity(&identity);
 ```
 
-`auth_authenticate()` auto-detects whether a credential is an API key or JWT and validates accordingly.
+`auth_authenticate()` validates the credential kind configured in `type`: an API key for
+`GV_AUTH_API_KEY`, a JWT for `GV_AUTH_JWT`. The other kind is rejected with
+`GV_AUTH_INVALID_FORMAT`. `auth_add_api_key` rejects a malformed hash (64 lowercase hex characters) and
+a duplicate key id or hash. A revoked key stays listed as disabled; revoked and expired keys are purged
+when the key table fills.
+
+---
+
+## Authorization (RBAC)
+
+RBAC rules (`include/security/rbac.h`) grant permissions on a resource: a namespace name, a `prefix*`
+pattern, or `*`. The REST and gRPC servers check each request against `rbac_namespace` in
+`GV_ServerConfig` / `GV_GrpcConfig` (`GV_RBAC_NAMESPACE` for `gvserver`). When it is NULL the resource
+is `"*"` and only wildcard rules match. `api_policy_authorize_ns` checks a principal against a
+specific namespace. `rbac_replace_rules` replaces all rules of a role atomically, and
+`rbac_delete_role` also revokes the role from every user.
+
+Namespace names are 1 to 63 characters of `[A-Za-z0-9_-]`, so a name cannot escape the namespace
+directory.
+
+---
+
+## SSO (OIDC and SAML)
+
+`sso_validate_token` checks the OIDC signature (HS256 with `client_secret`, or RS256 via PEM/JWKS),
+`exp`/`nbf`, that `iss` equals `issuer_url`, that `aud` contains `client_id`, and that `azp`, when
+present, equals `client_id`. A manager without `issuer_url` and `client_id` rejects every token. To
+bind an id_token to one login, generate a nonce and use `sso_get_auth_url_nonce`, then
+`sso_exchange_code_nonce` or `sso_validate_token_nonce` with the same value. SAML claims are read only
+from the single signed Assertion, which closes signature-wrapping attacks.
+
+---
+
+## Cluster and RPC Authentication
+
+Shard RPC, Raft and replication require a shared secret and refuse to start without one unless
+`allow_unauthenticated` is set:
+
+| Traffic | Secret |
+|---------|--------|
+| Shard RPC, cluster, Raft | `cluster_set_secret()`, `GV_ShardRpcConfig.secret`, or `GV_CLUSTER_SECRET` |
+| Replication | `GV_ReplicationConfig.secret` or `GV_REPL_SECRET` |
+| Graph RPC (`GGR2`) | `GV_GraphRpcConfig.auth_token` |
+
+Shard RPC and graph RPC listeners bind 127.0.0.1 unless given an address. The shard RPC and Raft wire
+formats changed in this release; nodes of different versions cannot talk to each other.
+
+---
+
+## Encrypted Files and Backups
+
+`crypto_encrypt_file` writes file format v2, which binds each chunk to its position so reordering and
+truncation are detected. `crypto_decrypt_file` reads v2 only; use `crypto_decrypt_file_legacy` for
+trusted v1 files. The `crypto_stream_*` API was removed.
+
+The `gvbackup` / `gvrestore` CLIs take the password from `--key-file` or `GV_BACKUP_KEY`. A password
+passed on the command line (`--encrypt`, `--key`) still works but warns, since it is visible in the
+process list. `backup_merge_with_key` merges encrypted incrementals.
 
 ---
 
@@ -97,6 +154,8 @@ auth_free_identity(&identity);
 - [ ] `bind_address` restricted (not `0.0.0.0` in production without a reverse proxy)
 - [ ] `max_connections` and `max_request_body_bytes` tuned for your deployment
 - [ ] `enable_cors` disabled or `cors_origins` scoped to your domains
+- [ ] `GV_CLUSTER_SECRET` / `GV_REPL_SECRET` set on clustered nodes; `allow_unauthenticated` left at 0
+- [ ] `rbac_namespace` set when RBAC rules are scoped to namespaces
 
 ### Ongoing
 

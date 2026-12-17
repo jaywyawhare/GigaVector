@@ -40,10 +40,14 @@ sudo dnf install libcurl-devel              # RHEL/Fedora
 brew install curl                           # macOS
 ```
 
-**SIMD compilation errors** -- Rebuild with native arch detection:
+**SIMD compilation errors** -- The default `GV_SIMD=portable` build needs only SSE4.2; AVX2 and AVX-512 kernels are compiled per function and chosen at runtime. To build for the local CPU only:
 ```bash
-make clean && make SIMD_FLAGS=-march=native lib
+make clean && make GV_SIMD=native lib
 ```
+
+**"Illegal instruction" on another machine** -- The library was built with `GV_SIMD=native` (or `avx2`) on a newer CPU. Rebuild with the default `GV_SIMD=portable`.
+
+**"is already open (another handle or process holds it)"** -- A path can be open in only one handle at a time. Close the other handle, or share one handle (in Python, `DatabasePool` shares one `Database`).
 
 ### Library Not Found at Runtime
 
@@ -92,7 +96,7 @@ GV_HNSWConfig config = {
 ```
 
 Other levers:
-- **Enable SIMD:** `make clean && make lib` (uses `-march=native` by default)
+- **SIMD:** the default build dispatches AVX2/AVX-512 kernels at runtime; `make GV_SIMD=native lib` also tunes the rest of the code for the build CPU
 - **Cosine normalization:** `db_set_cosine_normalized(db, 1);` avoids redundant normalization per query
 - **Use IVFPQ for large datasets:** `index_suggest(dimension, expected_count)` picks an appropriate index
 - **Retrain IVFPQ with more clusters** if recall is still low (e.g. `nlist = 512` in `GV_IVFPQConfig`)

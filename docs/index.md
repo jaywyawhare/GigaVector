@@ -30,9 +30,9 @@ with Database.open("example.db", dimension=128, index=IndexType.HNSW) as db:
 | | |
 |---|---|
 | **13** Index Types | HNSW, IVF-PQ, IVF-Flat, IVF-SQ8, IVF-TurboQuant, IVFDisk, DiskANN, Flat, KD-Tree, PQ, LSH, RaBitQ, Sparse |
-| **5** Distance Metrics | Euclidean, Cosine, Dot Product, Manhattan, Hamming |
+| **6** Distance Metrics | Euclidean, Cosine, Dot Product, Manhattan, Hamming, Jaccard |
 | **0** Dependencies | Pure C core, no external libraries |
-| **SIMD** Optimized | SSE4.2, AVX2, AVX-512F, optional CUDA GPU |
+| **SIMD** Optimized | Portable SSE4.2 baseline with AVX2 / AVX-512F kernels chosen at runtime, optional CUDA GPU |
 
 ---
 
@@ -72,7 +72,7 @@ OpenAI, Anthropic, Gemini integrations, auto-embedding, semantic memory, ONNX mo
 | **KD-Tree** | Exact | No | Low-dimensional data (< 20D) |
 | **LSH** | Approximate | No | Fast hash-based search |
 | **PQ** | Approximate | Yes | Compressed-domain search |
-| **RaBitQ** | Approximate | No | 1-bit codes with exact rerank, spread-out data |
+| **RaBitQ** | Approximate | No (k-means lists trained automatically) | IVF lists with 1-bit residual codes and exact rerank |
 | **Flat** | Exact | No | Small datasets, ground-truth |
 | **Sparse** | Exact | No | Sparse vectors (NLP, BoW) |
 

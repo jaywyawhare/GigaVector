@@ -71,9 +71,13 @@ make lib
 # Run tests
 make c-test
 
-# Build with debug symbols
-make CFLAGS="-g -O0" lib
+# Build without optimization (debug symbols are always on; EXTRA_CFLAGS is appended)
+make EXTRA_CFLAGS=-O0 lib
 ```
+
+The build is `-std=gnu11` with the portable SIMD baseline (`GV_SIMD=portable`); AVX2 and AVX-512
+kernels are chosen at runtime. curl, OpenSSL, libmicrohttpd, zlib and librdkafka are detected with
+`pkg-config` when installed.
 
 ### Development Tools
 

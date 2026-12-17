@@ -11,14 +11,14 @@
 
 - **OS**: Linux (Ubuntu 20.04+, RHEL 8+, Debian 11+)
 - **Compiler**: GCC 9+ or Clang 10+ (C11)
-- **Libraries**: `pthread`, `m`; `libcurl` optional (detected via pkg-config, needed for LLM/embedding HTTP calls)
+- **Libraries**: `pthread`, `m`. Optional, detected via pkg-config by `make` and CMake: `libcurl` (LLM/embedding HTTP calls), `libmicrohttpd` (REST server), OpenSSL (TLS, AES-GCM backups), zlib (zlib backup compression, PDF FlateDecode), librdkafka (Kafka ingestion)
 
 ### SIMD Support
 
-GigaVector auto-detects SIMD instructions (SSE4.2 minimum, AVX2 recommended, AVX-512F optimal).
+The default build (`GV_SIMD=portable`) targets an SSE4.2 + POPCNT baseline and selects AVX2 or AVX-512 kernels at runtime, so one binary runs on any x86-64-v2 machine. `make GV_SIMD=native` (CMake `-DGV_SIMD=native`) builds with `-march=native`; use it only when the binary runs on the build machine.
 
 ```bash
-gcc -march=native -Q --help=target | grep -E "mavx|msse"
+grep -o -w -E 'avx2|avx512f|fma' /proc/cpuinfo | sort -u   # kernels the runtime dispatch can use
 ```
 
 ---
@@ -60,6 +60,10 @@ cd python && pip install .  # from source
 
 ### Docker
 
+The repository ships `gvserver` (`make gvserver`), a REST server daemon configured entirely by
+environment variables; see [gvserver environment](#gvserver-environment). A minimal image that embeds
+the library in your own application:
+
 ```dockerfile
 FROM ubuntu:22.04
 
@@ -81,6 +85,34 @@ CMD ["python3", "app.py"]
 ---
 
 ## Configuration
+
+### gvserver Environment
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `GV_PORT` | `8080` | REST listen port |
+| `GV_BIND` | `0.0.0.0` | Bind address (also used for gRPC) |
+| `GV_DATA_DIR` | `/data` | Data directory; save/restore paths are confined to it |
+| `GV_DB_PATH` | `$GV_DATA_DIR/gigavector.db` | Database file |
+| `GV_DIMENSION` | `128` | Vector dimension |
+| `GV_INDEX` | `hnsw` | One of `kdtree`, `hnsw`, `ivfpq`, `sparse`, `flat`, `ivfflat`, `pq`, `lsh`, `ivfsq8`, `ivfturboquant`, `diskann`, `ivfdisk`, `rabitq`; an unknown name is an error |
+| `GV_API_KEY` | none | API key; enables authentication |
+| `GV_ALLOW_UNAUTH` | `0` | `1` allows unauthenticated requests when no key is set |
+| `GV_READ_ONLY` | `0` | `1` rejects writes and admin calls (read replica) |
+| `GV_THREADS` | `4` | Worker threads |
+| `GV_TLS_CERT` / `GV_TLS_KEY` | none | PEM certificate chain and private key for HTTPS. Set both or neither: one without the other is an error, never a fallback to plain HTTP |
+| `GV_RATE_LIMIT_RPS` | `0` | Per-client requests per second (0 = unlimited) |
+| `GV_RATE_LIMIT_BURST` | `10` | Per-client burst |
+| `GV_TRUSTED_PROXIES` | none | Comma-separated proxy IPs whose `X-Forwarded-For` is trusted |
+| `GV_CORS_ORIGINS` | none | Allowed CORS origins; setting it enables CORS |
+| `GV_MAX_BODY_BYTES` | 10 MiB | Maximum request body size |
+| `GV_RBAC_NAMESPACE` | `*` | RBAC resource name of the served database |
+| `GV_GRPC_PORT` | off | Also serve the binary gRPC protocol on this port, with the same key, TLS, rate limit and RBAC namespace |
+
+Numeric values are validated; a malformed or out-of-range value stops the server at start.
+
+A path can be opened by only one `GV_Database` handle at a time: a second `db_open` of the same path,
+from the same process or another, fails.
 
 ### WAL Configuration
 
@@ -137,7 +169,7 @@ GV_IVFPQConfig config = {
     .nlist = 256,           // Coarse centroids; more = better quality, more memory
     .m = 8,                 // Subquantizers (must divide dimension); more = better quality
     .nbits = 8,             // Bits per subquantizer code; 8 = good balance
-    .nprobe = 16            // Lists probed per query (<= nlist)
+    .nprobe = 16            // Lists probed per query (0 = default 4, clamped to nlist)
 };
 ```
 
@@ -187,6 +219,30 @@ int save_snapshot(GV_Database *db, const char *backup_path) {
     return db_save(db, snapshot_path);
 }
 ```
+
+### Backup CLI
+
+```bash
+gvbackup --source /data/gigavector.db --dest /backup/db.gvb --compress --key-file /run/secrets/gv_key
+gvrestore --source /backup/db.gvb --dest /data/restored.db --key-file /run/secrets/gv_key
+```
+
+Pass the password with `--key-file` or `GV_BACKUP_KEY`. Passing it on the command line (`--encrypt`,
+`--key`) still works but warns, because other users can read it from the process list. Incremental
+backups cannot be restored alone; merge them into a full backup first (`backup_merge` /
+`backup_merge_with_key`).
+
+### Cluster Secrets
+
+Shard RPC, Raft and replication refuse to start without a shared secret unless
+`allow_unauthenticated` is set: set `GV_CLUSTER_SECRET` (or call `cluster_set_secret`) for cluster
+and shard traffic and `GV_REPL_SECRET` (or `GV_ReplicationConfig.secret`) for replication. Shard and
+graph RPC listeners bind 127.0.0.1 unless given an address. The shard RPC and Raft wire formats changed
+in this release, so upgrade every node together; mixed-version clusters cannot talk.
+
+The Python dashboard's cluster listener address is `GV_DASHBOARD_CLUSTER_LISTEN` (default
+`127.0.0.1:7000`) and its secret is `GV_CLUSTER_SECRET`. Without a secret it runs unauthenticated only
+on a loopback address.
 
 ### Recovery
 

@@ -153,7 +153,7 @@ with Database.open(None, dimension=128) as db:
 
 The Python bindings expose the following module groups. See [usage.md](usage.md) and [c_api_guide.md](c_api_guide.md) for full examples.
 
-- **Async & Concurrency:** `AsyncDatabase`, `DatabasePool` -- asyncio-native API and connection pooling.
+- **Async & Concurrency:** `AsyncDatabase`, `DatabasePool` -- asyncio-native API; `DatabasePool` caps concurrent users of one shared `Database` handle, since a path can be opened only once per process.
 - **Benchmarking:** `Benchmark`, `BenchmarkResult` -- latency and throughput measurement.
 - **Core:** `Database`, `Vector`, `SearchHit`, `IndexType`, `DistanceType` -- database operations and search.
 - **Transactions:** `DBTransaction`, `TransactionConflict` (import from `gigavector._core`; not re-exported) -- MVCC snapshot-isolation transactions from `Database.begin()`.

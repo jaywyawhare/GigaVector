@@ -11,6 +11,26 @@ commit-level history before it, see `git log`.
 
 ### Security
 
+- Arch-review fix round (2026-12-17):
+  - Shard RPC, Raft and replication require a shared secret (`cluster_set_secret`,
+    `GV_CLUSTER_SECRET`, `GV_REPL_SECRET`) unless `allow_unauthenticated` is set;
+    shard and graph RPC listeners bind 127.0.0.1 by default.
+  - Graph RPC protocol `GGR2` carries an auth token (`graph_rpc_serve_config`).
+  - OIDC checks `iss`, `aud` and `azp`; nonce binding via `sso_get_auth_url_nonce`,
+    `sso_exchange_code_nonce`, `sso_validate_token_nonce`. SAML claims come only
+    from the signed Assertion (signature-wrapping fix).
+  - Namespace names are restricted to `[A-Za-z0-9_-]{1,63}`.
+  - RBAC rules can be namespace-scoped; servers check them against `rbac_namespace`
+    (`GV_RBAC_NAMESPACE` in `gvserver`); `api_policy_authorize_ns`, `rbac_replace_rules`.
+  - API keys: duplicate ids or hashes are rejected, revoked and expired keys are
+    purged when the table fills, and `auth_authenticate` accepts only the configured
+    credential kind.
+  - Encrypted file format v2 binds chunks to their position (reordering and
+    truncation detected); `crypto_decrypt_file_legacy` reads v1.
+  - `gvbackup` / `gvrestore` take `--key-file` or `GV_BACKUP_KEY`; a password on the
+    command line warns.
+  - `gvserver` refuses to start with only one of `GV_TLS_CERT` / `GV_TLS_KEY`.
+
 - Architecture-review hardening (2026-12):
   - gRPC fails closed: with no `auth_token`/`auth_manager` only HEALTH is served
     unless `allow_unauthenticated` is set. It shares one `GV_ApiPolicy` (auth,
@@ -56,6 +76,10 @@ commit-level history before it, see `git log`.
   checks recall@10 and QPS for flat, HNSW, IVF-Flat, IVF-PQ, IVF-SQ8, RaBitQ
   and DiskANN against `benchmarks/baseline.json`; a weekly Bench workflow runs it.
 - CI runs the JS and Rust clients against a live `gvserver`.
+- Raft PreVote (`GV_RaftConfig.pre_vote`, on by default): a node probes a
+  majority before raising its term, so a partitioned node that rejoins cannot
+  depose a healthy leader. Followers that heard from a leader within the minimum
+  election timeout refuse pre-votes.
 
 - `database_live_count()` and `database_is_deleted()` (Python
   `Database.live_count` and `Database.is_deleted()`). `database_count()`
@@ -109,6 +133,65 @@ commit-level history before it, see `git log`.
   no longer open (and corrupt) a database that is already open.
 
 ### Changed
+
+- HNSW draws node levels from a fixed seed, so the same inserts build the same graph
+  and benchmark recall is reproducible.
+- Arch-review fix round (2026-12-17), formats (old files still load):
+  - WAL v5 keeps the checkpoint generation in its header; the `.ckptgen` sidecar
+    is read only for older WALs.
+  - Snapshot v8 records deletes staged by open transactions.
+  - Backup v4: incrementals are differentials with a base checksum and cannot be
+    restored alone; `backup_merge_with_key` merges encrypted ones. LZ4 uses the
+    in-tree compressor; ZLIB needs a build with zlib.
+  - Graph snapshot `GVGR` v3 (multi-label nodes and edges); graph WAL frames carry
+    a CRC-32 and multi-record mutations replay atomically.
+  - RaBitQ format 2 (IVF-RaBitQ), KD-tree format 2 (row ids and tombstones), HNSW
+    format 3 (row ids preserved), IVF-PQ format 3 (SQ template), BM25 v2,
+    embedded index v2.
+- Arch-review fix round (2026-12-17), behaviour:
+  - A second `db_open` of an open path fails, in this process or another; Python
+    `DatabasePool` shares one handle.
+  - `distance()` and the per-metric functions return `NAN` on error, not -1.
+  - RaBitQ is IVF-RaBitQ: k-means lists with 1-bit residual codes; new `nlist` /
+    `nprobe` config, default `rerank_factor` 10.
+  - DiskANN builds with exact distances from a seeded random graph in two Vamana
+    passes; `pq_dim` defaults to `dim / 2` (max 128); `diskann_consolidate`
+    repairs the graph around tombstones (FreshDiskANN).
+  - IVF variants share one k-means and list implementation; `nprobe = 0` means 4
+    everywhere; cosine queries rank centroids by angle; IVF-SQ8 scores codes directly.
+  - `db_commit` returns `GV_TXN_CONFLICT` when staged deletes meet a compaction;
+    CDC events are published in commit order (`cdc_reserve` / `cdc_publish_reserved`).
+  - Sparse index results are owned copies (free with `sparse_vector_destroy`).
+  - Kafka streaming requires librdkafka; there is no synthetic fallback
+    (`GV_STREAM_TEST_SYNTHETIC` is for tests).
+  - TTL: `default_ttl_seconds` and `lazy_expiration` are honoured.
+  - `cypher_vector_distance` returns an `int` status and writes the distance to
+    an out parameter.
+  - SQL `LIKE` supports `%` and `_` anywhere; `DISTINCT` is applied before `LIMIT`.
+    Geo bounding boxes with `min_lng > max_lng` cross the antimeridian; results
+    are nearest first.
+  - LLM system messages are mapped per provider; `GV_TOKENIZER_STANDARD` always
+    removes stopwords; ternary quantization is mean-centred; ONNX models get a
+    BERT WordPiece tokenizer and int64 inputs.
+  - GPU indexes built from a database take and return database ids.
+  - PDF FlateDecode streams are extracted when built with zlib; otherwise
+    extraction fails with `ENOTSUP`.
+  - The shard RPC and Raft wire formats changed; mixed-version clusters cannot talk.
+  - Build: `make` defaults to `GV_SIMD=portable` (runtime AVX2/AVX-512 dispatch;
+    `GV_SIMD=native` opts in), compiles with `-std=gnu11`, and auto-detects zlib
+    and librdkafka. CMake `ENABLE_CUDA` defaults to OFF. `make test-coverage`
+    uses the real build flags.
+  - Storage tiering still only classifies vectors; it moves no data.
+- Arch-review fix round (2026-12-17), API:
+  - New: `db_update_vector_locked`, `db_compaction_epoch`, `db_wal_failed`,
+    `db_search_batch_ids`, `db_range_search_ids`, `gv_l2sq_raw`, `gv_l2sq_rows`,
+    `gv_distance_cosine_unit`, `metadata_find`, `gv_tls_arena_mark` /
+    `gv_tls_arena_rewind`, `hybrid_set_bm25`, `sparse_index_set_bm25`,
+    `ttl_bind_database` / `ttl_save` / `ttl_load`, `namespace_acquire` /
+    `namespace_release`, `kg_get_entity_copy` / `kg_get_relation_copy` /
+    `kg_get_entity_prop_copy`, `kg_set_entity_embedding`, `graph_set_schema` /
+    `graph_validate_node`, `gpu_batch_search_ex`, `onnx_wordpiece_*`.
+  - `db_count_locked` is renamed `db_count`.
 
 - Architecture review round (2026-12), behaviour changes:
   - Every index reports true (square-root) Euclidean distance; HNSW, IVFPQ, PQ,
@@ -264,10 +347,19 @@ commit-level history before it, see `git log`.
 
 ### Removed
 
+- `hnsw_opt` (`hnsw_inline_*`; Python `HNSWOpt`), `payload_inverted`,
+  `gv_build_filter_bitmap`, `ivfflat_retrain`, `metadata_from_keys_values` and the
+  `crypto_stream_*` API.
+
 - `cypher_register_vector_functions()`: it was a no-op (the vector distance
   functions are always available in Cypher) and nothing called it.
 
 ### Fixed
+
+- TTL entries follow their rows through compaction (row fingerprints).
+- Hybrid search refuses a BM25 index made stale by compaction instead of returning
+  wrong rows; rebuild it and call `hybrid_set_bm25`.
+- HNSW and KD-tree save/load keep row ids.
 
 - Rust client: `stats().vector_count` read a field `/stats` never sends, and
   `add_vector` returned 0 instead of the assigned index. Search hits now carry

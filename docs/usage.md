@@ -86,7 +86,7 @@ GigaVector supports multiple index types. Choose based on your requirements:
 | **IVFTurboQuant** | IVF with TurboQuant-compressed lists, optional exact rerank (needs training) | Large | Any | Fast | Very Low |
 | **DiskANN** | On-disk Vamana graph with in-memory PQ navigation | Larger than RAM | Any | Fast | Low (graph and vectors on disk) |
 | **IVFDisk** | IVF head in RAM, posting lists on disk per centroid (needs training) | Larger than RAM | Any | Fast | Low (lists on disk) |
-| **RaBitQ** | 1-bit randomized binary codes scanned with popcount, exact cosine rerank | Medium to large | Any | Fast | Low (codes) + float vectors for rerank |
+| **RaBitQ** | IVF lists with 1-bit RaBitQ residual codes, unbiased distance estimate, exact rerank | Medium to large | Any | Fast | Low (codes) + float vectors for rerank |
 
 **Quick Decision Guide:**
 - **Small dataset (< 100K vectors) and need exact results?** -> KD-Tree
@@ -111,11 +111,15 @@ db = Database.open(None, dimension=128, index=IndexType.HNSW)
 db = Database.open("data.db", dimension=128, index=IndexType.HNSW)
 
 # Auto-select index type
-db = Database.open_auto("data.db", dimension=128, expected_count=1000000)
+db = Database.open_auto("auto.db", dimension=128, expected_count=1000000)
 
 # Memory-mapped read-only database
-db = Database.open_mmap("data.db", dimension=128)
+db = Database.open_mmap("snapshot.db", dimension=128)
 ```
+
+A path can be open in only one handle at a time, in this process or any other; a second open of the
+same path raises. Close the first handle before reopening, or share one `Database` between threads
+(it is thread-safe). `DatabasePool` does this for asyncio code.
 
 ### Adding Vectors
 

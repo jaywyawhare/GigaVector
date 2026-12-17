@@ -134,8 +134,6 @@ the allowed set bitmap.
 - `gv_hnsw_search_filtered(index, query, dim, k, allowed_set, results, config)`
   - search only visiting nodes in the bitmap
 - `gv_hnsw_range_search_filtered` - range search with bitmap filter
-- `gv_build_filter_bitmap(payload_index, key, op, value)` - build bitmap from
-  payload filter expression
 
 **Implementation:** Mirrors internal `GV_HNSWIndex` struct. Entry point fallback:
 if global entry point isn't in allowed set, greedy descent through allowed
@@ -145,164 +143,25 @@ Uses existing distance computation.
 **Tested:** 5 tests - basic search+filter, comparison vs unfiltered, range search
 with filter, empty bitmap (no results), null bitmap (all results).
 
-### 2.2 Per-Field Inverted Payload Index (`include/multimodal/payload_inverted.h`,
-  `src/multimodal/payload_inverted.c`)
+### 2.2 Metadata Inverted Index (`include/multimodal/metadata_index.h`)
 
-**Problem:** No efficient per-field metadata filtering. All filtering was post-scan.
+**Problem:** Filtering every candidate row by its metadata is a full scan.
 
-**Solution:** Inverted index per field: hash map from tokenized value -> bitmap of
-vector IDs.
+**Solution:** The database keeps one inverted index from each `key=value` pair to a
+bitmap of slots. The filter planner turns equality nodes into one bitmap lookup and
+range, inequality, prefix and geo nodes into a scan over that key's values only. Each
+value's number is parsed once at insert, so range filters never re-parse per query.
+Delete and update remove only the row's own pairs, and entries whose bitmap empties are
+freed.
 
-**Structure:** Per-field open-addressing hash map: `value_string -> GV_IdBitmap*`.
-
-**Features:**
-- `payload_inverted_add_field(idx, field, type)` - register a field (type: 0=string,
-  1=int64, 2=float64, 3=bool)
-- `payload_inverted_index(idx, field, vector_id, value)` - index a vector's
-  metadata field
-- `payload_inverted_find(idx, field, value)` - exact match bitmap
-- `payload_inverted_find_prefix(idx, field, prefix)` - prefix match
-- `payload_inverted_find_range(idx, field, min, max)` - numeric range query
-- `payload_inverted_remove(idx, vector_id)` - remove vector from index
-- Persistence: `payload_inverted_save/load` (length-prefixed strings)
-- Stats: `payload_inverted_field_count/entry_count`
-
-**Tokenization for strings:** Auto-tokenize on whitespace for prefix search and
-multi-token exact match.
-
-**Tested:** 7 tests - create/destroy, add fields, exact match, prefix, range,
-remove, persistence round-trip.
-
-### 2.3 Cross-Encoder Reranking (`include/search/cross_encoder_rerank.h`,
-  `src/search/cross_encoder_rerank.c`)
-
-**Problem:** No cross-encoder reranking in the search pipeline. Only BM25/dense
-scores available after ANN.
-
-**Solution:** Wire cross-encoder ONNX model into the phased ranking pipeline.
-
-**API:**
-- `cross_encoder_create(model_path, max_seq_len)` - load ONNX model
-- `cross_encoder_destroy(ce)` - free
-- `cross_encoder_rerank(ce, query, results, count, text_getter, user_data)` -
-  rerank in-place using callback to get each result's text
-- `cross_encoder_rerank_batch(ce, query, document_texts, doc_count, out_scores)` -
-  batch rerank with pre-extracted texts
-
-**Fallback:** When ONNX runtime unavailable, uses BM25-like term-overlap scoring.
-
-### 2.4 Learned Sparse + Dense Fusion (`include/search/sparse_dense_fusion.h`,
-  `src/search/sparse_dense_fusion.c`)
-
-**Problem:** Hybrid search only fused BM25 + dense. No support for learned sparse
-(SPLADE-style) + dense fusion.
-
-**Fusion strategies:**
-- `GV_SPARSE_DENSE_FUSION_RRF` - Reciprocal Rank Fusion:
-  score = 1/(k + rank) summed across both lists
-- `GV_SPARSE_DENSE_FUSION_WEIGHTED_RRF` - Weighted RRF with configurable
-  weights per source
-- `GV_SPARSE_DENSE_FUSION_LINEAR` - Normalize both scores to [0,1], weighted sum
-- `GV_SPARSE_DENSE_FUSION_CONVEX` - Convex combination:
-  `alpha * normalized_dense + (1-alpha) * normalized_sparse`
-
-**API:**
-- `sparse_dense_fuse(sparse_results, sparse_count, dense_results, dense_count,
-  fused, max_fused, config)` - fuse two sorted result sets
-- `sparse_dense_search(sparse_index, dense_index, sparse_terms/weights,
-  sparse_term_count, dense_query, dim, k, fused, config)` - one-call hybrid search
-
-**Tested:** Fusion type tests + deduplication + weight effects.
-
----
-
-## 3. Cypher Extensions
-
-### 3.1 Vector Distance Functions in Cypher (`include/features/cypher_vector.h`,
-  `src/features/cypher_vector.c`)
-
-**Problem:** Cypher had no vector distance functions. Could not do
-`WHERE vector_distance(a.embedding, $query) < 0.5`.
-
-**New functions:**
-- `vector_distance(prop_ref, $query_param[, metric])` and the
-  `vector_distance_l2` / `vector_distance_cosine` variants, built into every
-  Cypher engine (no registration step)
-- `cypher_vector_distance(stored, stored_dim, query, query_dim, type)` - compute
-  L2, cosine, dot, or Hamming distance
-- `cypher_parse_vecdist_type(s)` - parse "l2"/"euclidean"/"cosine"/"dot"/"hamming"
-
-**Supported metrics:**
-- `GV_VECDIST_L2` / `GV_VECDIST_EUCLIDEAN` - sqrt(sum((a[i]-b[i])^2))
-- `GV_VECDIST_COSINE` - 1.0 - (dot(a,b) / (||a|| * ||b||))
-- `GV_VECDIST_DOT` - -dot(a,b) (lower = more similar)
-- `GV_VECDIST_HAMMING` - bit difference count (for binary vectors)
-
-### 3.2 Variable-Length Paths with Vector Predicates
-
-Enables Cypher queries like:
-```cypher
-MATCH (a:Person)-[r:KNOWS*1..3]->(b:Person)
-WHERE vector_distance(a.embedding, $query) < 0.5
-RETURN b.name
-```
-
-This requires extending the Cypher pattern expansion to support vector distance
-predicates on node properties during traversal. The implementation integrates
-`cypher_vector_distance()` into the pattern evaluation path.
-
----
-
-## 4. DiskANN Graph Index
-
-**Problem:** No disk-resident ANN index for billion-scale vectors. IVF-Disk exists
-but uses flat search per centroid, not graph-based Vamana traversal.
-
-**`include/index/diskann.h` / `src/index/diskann.c`** - Simplified Vamana graph:
-- Fixed-degree neighbor arrays per node (max_degree configurable)
-- Vamana build: GreedySearch + RobustPrune for each vector
-- Vamana search: Beam search from entry point
-- Save/load persists the graph structure
-
-**Note:** Full DiskANN with out-of-core Vamana graph requires on-disk node storage
-and page-level eviction. The current implementation keeps vectors in memory but
-provides the Vamana graph structure for in-memory billion-scale approximate search.
-
----
-
-## 5. What Was NOT Implemented (gaps)
-
-These features were identified as critical remaining gaps but were not implemented
-in this session due to scope:
-
-| Feature | Priority | Notes |
-|---|---|---|
-| **Cross-encoder reranking** | High | API and implementation created (`include/search/cross_encoder_rerank.h`),
-  but ONNX integration needs the ONNX runtime; fallback BM2OR scorer provided |
-| **Learned sparse + dense fusion** | High | API created (`include/search/sparse_dense_fusion.h`), fusion strategies |
-  implemented, but sparse index infrastructure needs SPLADE model integration |
-| **Cypher vector distance** | High | API created (`include/features/cypher_vector.h`), distance functions |
-  implemented, but Cypher expression integration not fully wired into `cypher.c` |
-| **DiskANN full Vamana** | Medium | API created (`include/index/diskann.h`), simplified Vamana graph |
-  implemented in-memory; full out-of-core requires disk-based node storage |
-| **Variable-length paths with vector predicates** | Medium | Pattern for enabled; full Cypher integration pending |
-| **Multi-GPU support** | Low | Single-device GPU support exists; multi-GPU requires distributed build |
-| **PDF/DOCX auto-ingestion** | Low | Chunker infrastructure exists; file-format parsers not added |
-
----
-
-## 6. Build & Test
-
-**Build:** `make -j$(nproc)` (clean build, zero warnings)
-`make strict` - passes with only pre-existing errors in `knowledge_graph.c:414`
-and `graph_algos_util.c:38` (unrelated to this work)
+**Tested:** `tests/multimodal/test_metadata_index.c` and the filter planner tests in
+`tests/search/test_filter.c`.
 
 **Tests:** `make c-test` auto-discovers all `tests/**/test_*.c` files. Key test
 targets:
 - `test_graph_prop_index` - 13 tests
 - `test_graph_schema` - 14 tests
 - `test_hnsw_filtered` - 5 tests
-- `test_payload_inverted` - 7 tests
 
 **ASAN:** `make test-asan` - passes with zero errors and zero leaks.
 
@@ -334,11 +193,11 @@ targets:
 | Category | Status | Notes |
 |---|---|---|
 | Foundation (typed props, multi-label, indexes, schema) | Done | - |
-| Search pipeline (filtered HNSW, inverted payload, cross-encoder, sparse-dense fusion) | Done | ONNX cross-encoder/model serving optional (built when ONNX Runtime is present) |
+| Search pipeline (filtered HNSW, metadata inverted index, cross-encoder, sparse-dense fusion) | Done | ONNX cross-encoder/model serving optional (built when ONNX Runtime is present) |
 | Cypher extensions (vector distance, variable-length paths) | Done | Variable-length paths and vector-distance predicates wired; broad Cypher subset supported |
-| DiskANN graph index | Done | In-memory Vamana by default; opt-in out-of-core mode (`GV_DiskANNConfig.graph_on_disk`) stores adjacency lists on disk so serving RAM is bounded by PQ codes + page cache rather than graph degree. Out-of-core supports incremental insert (back-edges patched on disk), delete and search after flush. Vectors already live on disk via page cache. |
+| DiskANN graph index | Done | Exact-distance build (seeded random init, two Vamana passes), FreshDiskANN-style `diskann_consolidate`. In-memory Vamana by default; opt-in out-of-core mode (`GV_DiskANNConfig.graph_on_disk`) stores adjacency lists on disk so serving RAM is bounded by PQ codes + page cache rather than graph degree. Out-of-core supports incremental insert (back-edges patched on disk), delete and search after flush. Vectors already live on disk via page cache. |
 | Multi-GPU fan-out | Done | `GV_GPUMultiContext` shards a query batch across N per-device contexts (CUDA; CPU-fallback safe) |
-| Document ingestion (Markdown / HTML / PDF) | Done | Plain-text extraction via `gv_document_extract_text`; DOCX and FlateDecode-only PDF need a decompression lib (out of scope) |
+| Document ingestion (Markdown / HTML / PDF) | Done | Plain-text extraction via `gv_document_extract_text`; PDF FlateDecode streams need a build with zlib (auto-detected), otherwise extraction fails with `ENOTSUP`; DOCX is not handled |
 | Transactions over REST | Done | `POST /txn/begin\|commit\|rollback` with crash-atomic WAL commit |
 
 **Total lines added:** ~8,000 across 25+ new files

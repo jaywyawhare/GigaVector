@@ -71,6 +71,8 @@ typedef struct {
 - **Latency**: Sub-millisecond for most queries
 - **Recall**: 95%+ with default settings
 
+Saved graphs are format 3, which preserves row ids across save and load (format 2 still loads).
+
 ---
 
 ### IVF-PQ (Inverted File with Product Quantization)
@@ -93,7 +95,7 @@ typedef struct {
     size_t nlist;              // Coarse centroids (default: 64)
     size_t m;                  // Subquantizers, must divide dimension (default: 8 for dim >= 64)
     uint8_t nbits;             // Bits per code, 1-8 (default: 8)
-    size_t nprobe;             // Lists to search (default: 4, capped at nlist)
+    size_t nprobe;             // Lists to search (0 = default 4, capped at nlist)
     size_t train_iters;        // K-means iterations (default: 25)
     size_t default_rerank;     // Rerank pool size (default: 200)
     int use_cosine;            // Cosine normalization
@@ -142,6 +144,9 @@ Memory = n_vectors * (m * nbits / 8) + codebook_size
 - **Latency**: Higher than HNSW but scalable
 - **Recall**: 90%+ with proper nprobe/rerank
 
+Saved indexes are file format 3, which also stores the scalar-quantization template when
+`use_scalar_quant` is set; older files still load.
+
 ---
 
 ### K-D Tree
@@ -166,6 +171,10 @@ Each level of the tree splits space along alternating dimensions. For example, t
 - **Curse of dimensionality**: Performance degrades significantly above 20-30 dimensions
 - Not suitable for high-dimensional embeddings (768, 1536 dimensions)
 
+Saving writes format 2: the SoA storage with row ids and tombstones; the tree is rebuilt on load, so
+row ids survive a round trip. The legacy pre-order node format still loads, with rows appended in
+tree order.
+
 ---
 
 ### FLAT (Brute Force)
@@ -183,6 +192,11 @@ Exact search: every query scans all live vectors in SoA storage and keeps the to
 K-means partitions vectors into `nlist` inverted lists holding the raw float vectors. A query probes the `nprobe` nearest lists and computes exact distances inside them. Requires `ivfflat_train()` before inserts.
 
 Defaults (NULL config): `nlist` 64, `nprobe` 4 (capped at `nlist`), `train_iters` 15, `use_cosine` 0.
+
+All IVF variants share one k-means and inverted-list implementation (`index/ivf_base.h`). `nprobe = 0`
+means the default 4 for every variant, clamped to `nlist`. A `GV_DISTANCE_COSINE` query ranks
+centroids by angle, so it finds the right lists even when centroids were trained on unnormalized
+data.
 
 ---
 
@@ -210,7 +224,7 @@ Defaults: `num_tables` 8, `num_hash_bits` 4, `bucket_width` 4.0, `seed` 42.
 
 **File**: `include/index/ivfsq8.h`, `src/index/ivfsq8.c`
 
-IVF partitioning (as IVF-Flat) where the probed lists are scanned with 8-bit scalar-quantized codes. `per_dimension` selects per-dimension or global min/max. Each entry also keeps its raw float vector, which is used to rerank the best `default_rerank` candidates with exact distance. Requires `ivfsq8_train()`.
+IVF partitioning (as IVF-Flat) where the probed lists are scanned with 8-bit scalar-quantized codes, computing an asymmetric distance from the float query straight off each code. `per_dimension` selects per-dimension or global min/max. Each entry also keeps its raw float vector, which is used to rerank the best `default_rerank` candidates with exact distance. Requires `ivfsq8_train()`.
 
 Defaults (NULL config): `nlist` 64, `nprobe` 4, `train_iters` 15, `per_dimension` 0, `default_rerank` 200.
 
@@ -230,9 +244,9 @@ Defaults (NULL config): `nlist` 64, `nprobe` 4, `train_iters` 15, `default_reran
 
 **File**: `include/index/rabitq.h`, `src/index/rabitq.c`
 
-1-bit quantization without training. Each vector is L2-normalized, passed through a randomized Hadamard transform (seeded random signs, padded to a power of two >= 64), and binarized to its sign bits. There is no centroid or residual step. Search binarizes the query the same way, scans all codes by popcount similarity to keep the top `rerank_factor * k` candidates, then reranks them with exact distance on the raw vectors kept in SoA storage.
+IVF-RaBitQ: k-means coarse lists plus 1-bit RaBitQ codes of each row's residual. A row stores the sign bits of `R((o - c) / ||o - c||)` for its list centroid `c` and a random orthogonal rotation `R` (sign flips and Walsh-Hadamard rounds), plus the residual norm, the vector norm and the code's projection. Search probes the lists nearest the query, ranks their rows with the unbiased RaBitQ distance estimator, and reranks the best `rerank_factor * k` with exact distance on the raw vectors kept in SoA storage. Centroids are trained once the index holds enough rows (a single zero centroid is used before that) and retrained as it grows.
 
-Defaults: `seed` 42, `rerank_factor` 4 (0 means 4).
+Defaults: `seed` 42, `rerank_factor` 10 (0 means 10), `nlist` 0 (sqrt(n)), `nprobe` 0 (max(8, nlist / 8)). Saved indexes are format 2; the earlier format still loads.
 
 ---
 
@@ -282,6 +296,10 @@ GV_SparseVector doc = {
 - **Memory**: Proportional to non-zero entries
 - **Latency**: Fast for sparse queries
 
+`GV_DISTANCE_DOT_PRODUCT` search returns the negated BM25 score by default; `sparse_index_set_bm25(index, 0)`
+switches to the negated raw dot product. Each result's `sparse_vector` is an owned deep copy that the
+caller frees with `sparse_vector_destroy`.
+
 ---
 
 ## Distance Metrics
@@ -298,6 +316,11 @@ GV_SparseVector doc = {
 | **Manhattan** | `Σ|aᵢ - bᵢ|` | [0, ∞) | Sparse data, grid-based |
 | **Hamming** | count of `(aᵢ > 0) ≠ (bᵢ > 0)` | [0, d] | Binary / sign-quantized vectors |
 | **Jaccard** | `1 - a·b / (‖a‖² + ‖b‖² - a·b)` | [0, 1] | Sets, binary fingerprints (exact Jaccard for {0,1} vectors) |
+
+`distance()` and the per-metric functions return `NAN` on error (NULL, empty or mismatched vectors, or
+an unknown metric). Dot-product distances are legitimately negative, so test errors with `isnan()`,
+not `< 0`. Raw-array helpers: `gv_l2sq_raw` (squared L2, no sqrt), `gv_l2sq_rows` (squared L2 from one
+query to `n` contiguous rows) and `gv_distance_cosine_unit` (cosine distance for unit-length vectors).
 
 ### SIMD Optimization
 
@@ -893,8 +916,9 @@ GigaVector includes a full property-graph database and a knowledge graph layer t
 
 The graph database (`graph_db.h`) implements a directed property graph:
 
-- **Nodes** have a label (e.g. "Person"), key-value properties, and adjacency lists (in/out edges)
-- **Edges** are directed and weighted, with a label (e.g. "KNOWS") and key-value properties
+- **Nodes** have one or more labels (e.g. "Person"; the first is the primary label), key-value properties, and adjacency lists (in/out edges)
+- **Edges** are directed and weighted, with labels (e.g. "KNOWS") and key-value properties
+- **Schema**: `graph_set_schema` attaches constraints enforced on mutation; `graph_validate_node` checks a node in full
 - **Storage** uses hash tables (djb2 on uint64_t) with chaining for O(1) average lookup
 - **Adjacency lists** are dynamic arrays with doubling growth strategy
 
@@ -941,8 +965,12 @@ Both layers use binary persistence:
 
 | Format | Magic | Contents |
 |--------|-------|----------|
-| Graph DB | `GVGR` | Version, counts, ID counters, serialized nodes (label + properties), serialized edges (endpoints + label + weight + properties) |
+| Graph DB | `GVGR` | Version (3), counts, ID counters, serialized nodes (label list + typed properties), serialized edges (endpoints + label list + weight + typed properties), optional extension sections. Versions 1 and 2 still load |
 | Knowledge Graph | `GVGR` + KG extension | A graph snapshot carrying a tagged KG extension block (embeddings, KG config). Legacy `GVKG` v1 snapshots and their WAL load through a one-time migration |
+
+Snapshots are written atomically. The graph WAL frames each record with a CRC-32 and writes a
+multi-record mutation as one transaction frame that replays atomically; older unchecksummed frames
+still replay.
 
 Thread safety is provided via `pthread_rwlock_t`: concurrent reads, exclusive writes.
 
@@ -999,6 +1027,15 @@ wal_replay(path, dimension, on_insert, ctx, index_type);
 wal_truncate(wal);  // After checkpoint
 wal_close(wal);
 ```
+
+The current WAL format is v5: the header records the checkpoint generation the log was last truncated
+for (`wal_open_gen`, `wal_truncate_gen`, `wal_generation`), so replay can tell whether a snapshot
+already contains the log's records. Older WALs still replay; for them the generation comes from the
+legacy `<wal>.ckptgen` sidecar (`wal_read_ckpt_gen`), which is not written for v5 logs.
+
+Database snapshots are format v8, which adds the deletes staged by open transactions; older snapshots
+still load. A path can be open by only one handle: `db_open` takes an OFD lock on `<path>.lock` and
+checks an in-process registry, so a second open of the same path, from this process or another, fails.
 
 ### Quantization
 
@@ -1179,7 +1216,9 @@ GigaVector distinguishes **fast in-memory** indexes from **large on-disk** index
 
 **IVFDisk** (Phase 2) combines an in-memory IVF/HNSW head with Phase 1 posting lists per partition. **DiskANN** stores the Vamana graph and vectors on disk with a sharded LRU page cache (`src/index/diskann.c`). Search seeds its candidate list from the medoid plus up to 96 evenly strided entry nodes (`DISKANN_ENTRY_SEEDS`), since a single medoid can strand queries on clustered data.
 
-RAM-aware selection returns `GV_INDEX_TYPE_IVFDISK` when estimated dataset size exceeds 70% of the caller's memory budget (`GV_INDEX_SUGGEST_RAM_THRESHOLD_RATIO`). It never returns `GV_INDEX_TYPE_DISKANN`: DiskANN is a standalone API that `db_open()` cannot build. See [performance.md](performance.md#dual-mode-index-selection-in-memory-vs-on-disk).
+DiskANN builds with exact distances on the in-RAM data: the graph starts from a seeded random initialization, then two Vamana passes run over a random order (alpha 1 for a sparse, navigable base graph, then the configured alpha for long-range edges). PQ navigation codes default to `dim / 2` sub-quantizers, capped at 128. Deletes are tombstones; `diskann_consolidate` repairs the graph around them FreshDiskANN-style, pruning each live node over its live neighbours plus its deleted neighbours' live neighbours, so routes through deleted nodes survive.
+
+RAM-aware selection returns `GV_INDEX_TYPE_IVFDISK` when estimated dataset size exceeds 70% of the caller's memory budget (`GV_INDEX_SUGGEST_RAM_THRESHOLD_RATIO`). It never returns `GV_INDEX_TYPE_DISKANN`; open a DiskANN database explicitly with `db_open(..., GV_INDEX_TYPE_DISKANN)`. See [performance.md](performance.md#dual-mode-index-selection-in-memory-vs-on-disk).
 
 ---
 
@@ -1190,6 +1229,11 @@ RAM-aware selection returns `GV_INDEX_TYPE_IVFDISK` when estimated dataset size 
 ### Sharding
 
 Horizontal partitioning across multiple nodes. A router assigns vectors to shards via hash or range-based routing.
+
+Shard RPC, Raft and replication traffic is authenticated with a shared secret (`cluster_set_secret` or
+`GV_CLUSTER_SECRET`; `GV_REPL_SECRET` for replication); listeners refuse to start without one unless
+`allow_unauthenticated` is set. Shard RPC and graph RPC listeners bind 127.0.0.1 by default. The graph
+RPC protocol (`GGR2`) carries an auth token.
 
 ### Replication
 
@@ -1211,6 +1255,8 @@ CUDA-accelerated distance computation and batch search.
 | Batch search (1K queries) | 100ms | ~10x faster |
 | Distance matrix | 500ms | ~20x faster |
 | Index build | Variable | ~5x faster |
+
+An index built with `gpu_index_from_db` holds the database's live rows, and its results, `gpu_index_remove` and `gpu_index_update` use database vector ids. `gpu_batch_search_ex` searches a database's live rows directly. The CMake option `ENABLE_CUDA` is OFF by default.
 
 Query batches are transferred to the GPU, distance kernels run in CUDA, and results are copied back. Supported CUDA architectures: 75 (Turing), 80/86 (Ampere), 89/90 (Ada/Hopper).
 

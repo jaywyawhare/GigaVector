@@ -17,7 +17,9 @@ Creates or opens a vector database.
 - `dimension`: Vector dimensionality (must be consistent)
 - `index_type`: Index algorithm (`GV_INDEX_TYPE_KDTREE`, `GV_INDEX_TYPE_HNSW`, `GV_INDEX_TYPE_IVFPQ`, `GV_INDEX_TYPE_SPARSE`, `GV_INDEX_TYPE_FLAT`, `GV_INDEX_TYPE_IVFFLAT`, `GV_INDEX_TYPE_PQ`, `GV_INDEX_TYPE_LSH`, `GV_INDEX_TYPE_IVFSQ8`, `GV_INDEX_TYPE_IVFTURBOQUANT`, `GV_INDEX_TYPE_DISKANN`, `GV_INDEX_TYPE_IVFDISK`, `GV_INDEX_TYPE_RABITQ`)
 
-**Returns:** Database handle or NULL on error
+**Returns:** Database handle or NULL on error. Opening a path that is already open fails, whether the
+other handle is in another process (OFD lock on `<path>.lock`) or in this one (process registry).
+Share one handle instead; the Python `DatabasePool` does this.
 
 **Example:**
 ```c
@@ -237,6 +239,19 @@ Finds all vectors within specified radius.
 - `radius`: Maximum distance threshold
 - `max_results`: Maximum number of results to return
 
+#### `db_search_batch_ids` / `db_range_search_ids`
+
+```c
+int db_search_batch_ids(const GV_Database *db, const float *queries, size_t qcount, size_t k,
+                        GV_SearchResult *results, GV_DistanceType distance_type, int *counts);
+int db_range_search_ids(const GV_Database *db, const float *query_data, float radius,
+                        GV_SearchResult *results, size_t max_results, GV_DistanceType distance_type);
+```
+
+Variants of `db_search_batch` and `db_range_search` that fill only `id` and `distance`. No vectors or
+metadata are copied, so the results need no freeing. `counts[i]` receives the hit count of query `i`;
+`db_search_batch_ids` returns the total hit count, or -1 on error.
+
 ---
 
 ## Metadata Management
@@ -384,6 +399,11 @@ GV_LLM *llm_create(const GV_LLMConfig *config);
 ```
 
 Release with `llm_destroy(llm)`.
+
+Messages with role `"system"` are mapped per provider: Anthropic receives them in the top-level
+`system` field, Gemini in `systemInstruction`, and OpenAI-style providers as ordinary messages.
+`llm_build_request_json` returns the request body that `llm_generate_response` would send (free with
+`gv_free`).
 
 **Example:**
 ```c
@@ -664,7 +684,22 @@ int graph_save(const GV_GraphDB *g, const char *path);
 GV_GraphDB *graph_load(const char *path);
 ```
 
-Binary format with magic "GVGR".
+Binary format with magic "GVGR", version 3 (nodes and edges carry a list of labels). Versions 1 and 2
+still load. Snapshots are written atomically. The graph WAL (`<path>.wal`) writes each record as a
+frame with a CRC-32, and a multi-record mutation as one transaction frame that replays atomically;
+older unchecksummed frames still replay.
+
+### Schema
+
+```c
+int graph_set_schema(GV_GraphDB *g, GV_GraphSchema *schema);
+int graph_validate_node(const GV_GraphDB *g, uint64_t node_id, char *error_buf,
+                        size_t error_buf_len);
+```
+
+`graph_set_schema` attaches a borrowed constraint set (NULL detaches it) that is enforced on later
+mutations; it fails if existing data violates it. REQUIRED properties are not checked when a node is
+created, so call `graph_validate_node` to check a node in full.
 
 ---
 
@@ -697,6 +732,29 @@ uint64_t kg_add_entity(GV_KnowledgeGraph *kg, const char *name, const char *type
 ```
 
 Add an entity with optional embedding. Returns entity_id (>0) on success.
+
+#### `kg_set_entity_embedding`
+
+```c
+int kg_set_entity_embedding(GV_KnowledgeGraph *kg, uint64_t entity_id, const float *embedding,
+                            size_t dimension);
+```
+
+Replace an entity's embedding. Fails when the entity is missing or the dimension differs from the KG's.
+
+#### Owned copies
+
+```c
+int kg_get_entity_copy(GV_KnowledgeGraph *kg, uint64_t id, GV_KGEntity *out);
+void kg_entity_free_copy(GV_KGEntity *e);
+char *kg_get_entity_prop_copy(GV_KnowledgeGraph *kg, uint64_t id, const char *key);
+int kg_get_relation_copy(GV_KnowledgeGraph *kg, uint64_t id, GV_KGRelation *out);
+void kg_relation_free_copy(GV_KGRelation *r);
+```
+
+`kg_get_entity` and `kg_get_relation` return internal pointers that are only stable while no other
+thread mutates the graph. Concurrent callers use these deep copies instead. Free the result of
+`kg_get_entity_prop_copy` with `gv_free`.
 
 #### `kg_remove_entity`
 
@@ -816,7 +874,8 @@ int kg_save(const GV_KnowledgeGraph *kg, const char *path);
 GV_KnowledgeGraph *kg_load(const char *path);
 ```
 
-Binary format with magic "GVKG".
+A "GVGR" graph snapshot with a KG extension section. Legacy "GVKG" v1 files load through a one-time
+migration.
 
 ---
 
@@ -1049,6 +1108,8 @@ token_list_free(&tokens);
 tokenizer_destroy(tokenizer);
 ```
 
+`GV_TOKENIZER_STANDARD` splits on non-alphanumerics and always removes stopwords.
+
 ### BM25 Search
 
 ```c
@@ -1075,6 +1136,10 @@ GV_HybridResult results[10];
 int count = hybrid_search(searcher, query_vector, "query text", 10, results);
 hybrid_destroy(searcher);
 ```
+
+BM25 document ids are database slot indices, so a compaction invalidates them: after one, a text query
+on the searcher fails with -1. Rebuild the BM25 index and attach it with
+`hybrid_set_bm25(searcher, bm25)`.
 
 ---
 
@@ -1110,6 +1175,11 @@ namespace_delete(mgr, "project_a");
 namespace_manager_destroy(mgr);
 ```
 
+Names are 1 to 63 characters of `[A-Za-z0-9_-]`. `namespace_get` returns a borrowed handle that is
+invalid after `namespace_delete` of the same name. Code that may race with a delete uses
+`namespace_acquire` and `namespace_release` instead; the last release of a deleted namespace closes
+it and removes its files. Release every acquired handle before `namespace_manager_destroy`.
+
 ---
 
 ## TTL (Time-To-Live)
@@ -1142,6 +1212,13 @@ ttl_stop_background_cleanup(mgr);
 ttl_destroy(mgr);
 ```
 
+`ttl_bind_database(mgr, db)` binds the manager to a database: `ttl_set` then rejects slots that are not
+live rows and fingerprints each row, so TTLs follow their rows through compaction. With
+`lazy_expiration = 0` binding also starts background cleanup; with the default `1`, rows expire only on
+`ttl_cleanup_expired`. `default_ttl_seconds` applies to rows inserted after the first sync with the
+database. `ttl_save` / `ttl_load` persist the entries (versioned, checksummed); loaded entries are
+re-resolved by fingerprint, so slot renumbering between save and load is tolerated.
+
 ---
 
 ## Backup and Restore
@@ -1149,10 +1226,10 @@ ttl_destroy(mgr);
 ### CLI Tools
 
 ```bash
-# Backup database (add --compress, --encrypt <key> as needed)
+# Backup database (add --compress, --key-file <path> as needed)
 gvbackup --source mydb.db --dest backup.gvb
 
-# Restore database (add --key <password>, --force as needed)
+# Restore database (add --key-file <path>, --force as needed)
 gvrestore --source backup.gvb --dest restored.db
 
 # Inspect database
@@ -1179,6 +1256,16 @@ backup_result_free(res);
 ```
 
 The `progress` callback (`GV_BackupProgressCallback`) and its `user_data` may be NULL. `backup_restore_to_db` restores straight into an in-memory `GV_Database **`.
+
+Both CLIs read the password from `--key-file <path>` (first line) or `GV_BACKUP_KEY`. The older
+`--encrypt <key>` / `--key <password>` arguments still work but print a warning, since the password is
+visible in the process list.
+
+Backups are format v4; v1 to v3 files still load. `GV_BACKUP_COMPRESS_LZ4` uses the in-tree compressor;
+`GV_BACKUP_COMPRESS_ZLIB` needs a build with zlib (`GV_HAVE_ZLIB`) and is rejected otherwise. An
+incremental backup (`backup_create_incremental`) is a differential against its base and cannot be
+restored on its own: merge it into a full backup with `backup_merge`, or `backup_merge_with_key` when
+the inputs are encrypted (the key decrypts every input and encrypts the output).
 
 ---
 
@@ -1286,6 +1373,12 @@ if (result.allowed) { /* proceed */ }
 authz_destroy(authz);
 ```
 
+`authz` is a thin layer over `rbac` (`security/rbac.h`). RBAC rules name a resource: a namespace, a
+`prefix*` pattern, or `*`. The REST and gRPC servers check rules against `rbac_namespace` in
+`GV_ServerConfig` / `GV_GrpcConfig` (NULL means `"*"`, so only wildcard rules match), and
+`api_policy_authorize_ns` checks a specific namespace. `rbac_replace_rules` swaps all rules of a role
+atomically; `rbac_delete_role` also revokes the role from every user.
+
 ---
 
 ## GPU Acceleration
@@ -1325,6 +1418,11 @@ gpu_index_destroy(gi);
 gpu_destroy(ctx);
 ```
 
+An index built with `gpu_index_from_db` holds the database's live rows. Its search results are database
+vector ids, and `gpu_index_remove` / `gpu_index_update` take database ids. `gpu_batch_search_ex(ctx, db,
+queries, num_queries, k, metric, indices, distances)` searches a database's live rows directly; it pads
+with `(size_t)-1` / `FLT_MAX` when `k` exceeds the live count.
+
 ---
 
 ## Streaming Ingestion
@@ -1347,7 +1445,7 @@ stream_stop(consumer);
 stream_destroy(consumer);
 ```
 
-Kafka uses librdkafka when built with `HAVE_RDKAFKA`; without it every source falls back to an embedded synthetic-message path.
+Kafka needs a build with librdkafka (`HAVE_RDKAFKA`; `make` and CMake enable it when librdkafka is found). Without it, and for the Pulsar, Redis and custom sources, which have no backend, `stream_create` fails; there is no synthetic fallback. Tests use the `GV_STREAM_TEST_SYNTHETIC` source, which inserts deterministic vectors every batch.
 
 ---
 
@@ -1510,6 +1608,14 @@ int n = shard_search(mgr, query, k, results, GV_DISTANCE_COSINE);
 shard_manager_destroy(mgr);
 ```
 
+Shard RPC listeners (`shard_rpc_serve_ex` with a `GV_ShardRpcConfig` from `shard_rpc_config_init`) bind
+127.0.0.1 unless `bind_addr` is set and refuse to start without a shared secret (`secret`, else
+`GV_CLUSTER_SECRET`) unless `allow_unauthenticated` is set. Clients pass credentials with the `*_auth`
+calls (`shard_rpc_search_auth`, `shard_rpc_search_targets_auth`, `shard_rpc_fetch_members_auth`).
+`cluster_start` and `cluster_enable_raft` likewise fail without `cluster_set_secret` or
+`GV_CLUSTER_SECRET`. The shard RPC and Raft wire formats changed in this release, so nodes of different
+versions cannot talk to each other.
+
 ### Replication
 
 ```c
@@ -1526,6 +1632,8 @@ replication_start(repl);
 replication_stop(repl);
 replication_destroy(repl);
 ```
+
+TCP replication needs a shared secret (`GV_ReplicationConfig.secret`, else `GV_REPL_SECRET`) unless `allow_unauthenticated` is set. The default `listen_address` is `0.0.0.0:7001`.
 
 Read routing across replicas is set with `replication_set_read_policy` (`GV_READ_LEADER_ONLY`, `GV_READ_ROUND_ROBIN`, `GV_READ_LEAST_LAG`, `GV_READ_RANDOM`). Raft consensus is opt-in via `replication_enable_raft` (see `admin/replication.h`).
 
@@ -1724,6 +1832,24 @@ int db_save(const GV_Database *db, const char *filepath);
 
 Saves database snapshot. WAL is automatically replayed on next open.
 
+Current formats: snapshot v8 (adds the list of deletes staged by open transactions) and WAL v5 (the
+checkpoint generation lives in the WAL header). Older snapshots and WALs still load; the
+`<wal>.ckptgen` sidecar is read only for pre-v5 WALs.
+
+#### Storage helpers
+
+```c
+size_t   db_count(const GV_Database *db);   /* storage/db_index_ops.h; was db_count_locked */
+uint64_t db_compaction_epoch(const GV_Database *db);
+int      db_wal_failed(GV_Database *db);
+int      db_update_vector_locked(GV_Database *db, size_t vector_index, const float *data, size_t dimension);
+```
+
+`db_compaction_epoch` is bumped by every compaction that renumbers slots, so a changed value
+invalidates saved slot ids. `db_wal_failed` returns 1 when the WAL has latched a failure and rejects
+writes. `db_update_vector_locked` is `db_update_vector` for a caller already holding the write lock; it
+emits no change event.
+
 ---
 
 ## Transactions (MVCC)
@@ -1760,6 +1886,8 @@ int db_rollback(GV_DBTxn *txn);  /* discards buffered writes; frees txn */
 
 `db_commit` assigns a new `commit_version`, checks for write-write conflicts against concurrently
 committed changes (returns `GV_TXN_CONFLICT` on conflict), applies the writes, and WAL-logs deletes.
+A transaction with staged deletes also gets `GV_TXN_CONFLICT` when a compaction renumbered slots after
+`db_begin`. CDC events are published in commit order (`cdc_reserve` / `cdc_publish_reserved`).
 
 #### `db_search_at_version`
 
@@ -1825,6 +1953,8 @@ int gv_db_tiering_stats(const GV_Database *db, size_t *hot, size_t *warm, size_t
 ```
 
 `GV_StorageTier` is `GV_TIER_HOT` / `GV_TIER_WARM` / `GV_TIER_COLD`.
+
+Tiering only classifies vectors; it does not move data between memory and disk.
 
 ---
 

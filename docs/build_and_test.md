@@ -4,7 +4,8 @@
 
 1. **Build Tools:**
    - Linux: `gcc`, `make`, `cmake`, `libcurl-dev`
-   - Optional: `libmicrohttpd-dev` for the REST server, `libssl-dev` for TLS and encrypted backups
+   - Optional: `libmicrohttpd-dev` for the REST server, `libssl-dev` for TLS and encrypted backups,
+     `zlib1g-dev` for zlib backup compression and PDF FlateDecode, `librdkafka-dev` for Kafka ingestion
    - macOS: Xcode CLT + `brew install cmake curl`
    - Windows (source builds only): [MSYS2](https://www.msys2.org/) with `mingw-w64-x86_64-gcc`, `mingw-w64-x86_64-cmake`, `mingw-w64-x86_64-make` and `C:\msys64\mingw64\bin` on `PATH`. PyPI wheel users need nothing extra.
 
@@ -45,7 +46,10 @@ make lib
 ```
 
 This will:
-- Compile all source files
+- Compile all source files with `-std=gnu11`. The default `GV_SIMD=portable` baseline (SSE4.2 and
+  POPCNT on x86-64) runs on any x86-64-v2 CPU, and AVX2 / AVX-512 kernels are picked at runtime.
+  `make GV_SIMD=avx2` raises the baseline; `make GV_SIMD=native` builds with `-march=native` for
+  the build machine only.
 - Create static library: `build/lib/libGigaVector.a`
 - Create shared library: `build/lib/libGigaVector.so`
 - Build main executable: `build/main`
@@ -77,7 +81,7 @@ The LLM tests (`test_llm.c`, `test_memory_llm.c`) are not included in the standa
 make lib
 
 # Build test_llm
-gcc -O3 -g -Wall -Wextra -Iinclude -march=native -msse4.2 -mavx2 -mavx512f -mfma -pthread -fPIC -DHAVE_CURL \
+gcc -std=gnu11 -O3 -g -Wall -Wextra -Iinclude -pthread -fPIC -DHAVE_CURL \
     tests/test_llm.c -Lbuild/lib -lGigaVector -lm -pthread -lcurl \
     -Wl,-rpath,$(pwd)/build/lib -o build/test_llm
 
@@ -98,7 +102,7 @@ LD_LIBRARY_PATH=build/lib:${LD_LIBRARY_PATH} ./build/test_llm
 
 ```bash
 # Build test_memory_llm
-gcc -O3 -g -Wall -Wextra -Iinclude -march=native -msse4.2 -mavx2 -mavx512f -mfma -pthread -fPIC -DHAVE_CURL \
+gcc -std=gnu11 -O3 -g -Wall -Wextra -Iinclude -pthread -fPIC -DHAVE_CURL \
     tests/test_memory_llm.c -Lbuild/lib -lGigaVector -lm -pthread -lcurl \
     -Wl,-rpath,$(pwd)/build/lib -o build/test_memory_llm
 
@@ -110,7 +114,7 @@ LD_LIBRARY_PATH=build/lib:${LD_LIBRARY_PATH} ./build/test_memory_llm
 
 ```bash
 # Build test_embedding
-gcc -O3 -g -Wall -Wextra -Iinclude -march=native -msse4.2 -mavx2 -mavx512f -mfma -pthread -fPIC -DHAVE_CURL \
+gcc -std=gnu11 -O3 -g -Wall -Wextra -Iinclude -pthread -fPIC -DHAVE_CURL \
     tests/test_embedding.c -Lbuild/lib -lGigaVector -lm -pthread -lcurl \
     -Wl,-rpath,$(pwd)/build/lib -o build/test_embedding
 
@@ -136,15 +140,15 @@ make c-test
 
 echo ""
 echo "=== Building LLM Tests ==="
-gcc -O3 -g -Wall -Wextra -Iinclude -march=native -msse4.2 -mavx2 -mavx512f -mfma -pthread -fPIC -DHAVE_CURL \
+gcc -std=gnu11 -O3 -g -Wall -Wextra -Iinclude -pthread -fPIC -DHAVE_CURL \
     tests/test_llm.c -Lbuild/lib -lGigaVector -lm -pthread -lcurl \
     -Wl,-rpath,$(pwd)/build/lib -o build/test_llm
 
-gcc -O3 -g -Wall -Wextra -Iinclude -march=native -msse4.2 -mavx2 -mavx512f -mfma -pthread -fPIC -DHAVE_CURL \
+gcc -std=gnu11 -O3 -g -Wall -Wextra -Iinclude -pthread -fPIC -DHAVE_CURL \
     tests/test_memory_llm.c -Lbuild/lib -lGigaVector -lm -pthread -lcurl \
     -Wl,-rpath,$(pwd)/build/lib -o build/test_memory_llm
 
-gcc -O3 -g -Wall -Wextra -Iinclude -march=native -msse4.2 -mavx2 -mavx512f -mfma -pthread -fPIC -DHAVE_CURL \
+gcc -std=gnu11 -O3 -g -Wall -Wextra -Iinclude -pthread -fPIC -DHAVE_CURL \
     tests/test_embedding.c -Lbuild/lib -lGigaVector -lm -pthread -lcurl \
     -Wl,-rpath,$(pwd)/build/lib -o build/test_embedding
 
@@ -191,7 +195,9 @@ Options (pass as `-D<OPTION>=ON|OFF`):
 | `ENABLE_SANITIZERS` | OFF | AddressSanitizer and UBSan |
 | `ENABLE_TSAN` | OFF | ThreadSanitizer (not combinable with ASAN) |
 | `ENABLE_COVERAGE` | OFF | Code coverage instrumentation |
-| `ENABLE_NATIVE_OPTIMIZATIONS` | OFF | `-march=native -mtune=native` |
+| `GV_SIMD` | `portable` | SIMD baseline: `portable`, `avx2` or `native` (`-march=native`); wider kernels are dispatched at runtime |
+| `ENABLE_NATIVE_OPTIMIZATIONS` | OFF | Shorthand for `GV_SIMD=native` |
+| `ENABLE_CUDA` | OFF | CUDA kernels (offered only when a CUDA compiler is found) |
 | `ENABLE_TCALLOC` | ON | Make the built-in slab allocator the default (`GV_ALLOC=libc` opts out at runtime) |
 
 The HTTP REST server is compiled in only when libmicrohttpd is installed
@@ -199,6 +205,12 @@ The HTTP REST server is compiled in only when libmicrohttpd is installed
 detects it through `pkg-config`, the same way it detects OpenSSL for TLS and AES-GCM
 backups. Without it, `make gvserver` builds a server that exits with
 "libmicrohttpd not available".
+
+zlib and librdkafka are detected the same way by both `make` (`pkg-config`) and CMake. zlib
+(`GV_HAVE_ZLIB`) enables `GV_BACKUP_COMPRESS_ZLIB` and PDF FlateDecode; without it, compressed PDF
+streams fail with `ENOTSUP` and zlib backups are rejected (LZ4 backups need nothing extra).
+librdkafka (`HAVE_RDKAFKA`) enables the Kafka stream source; without it `stream_create` with
+`GV_STREAM_KAFKA` fails.
 
 ## Using a Local Build from Python
 
@@ -315,7 +327,7 @@ make test-valgrind
 ### Code Coverage
 
 ```bash
-# Generate coverage data
+# Generate coverage data (builds with the normal flags and detected libraries, plus -O0 --coverage)
 make test-coverage
 
 # Generate HTML coverage report
@@ -351,7 +363,7 @@ make lib
 ### Missing Dependencies
 
 ```bash
-# Ubuntu/Debian
+# Ubuntu/Debian (optional: libmicrohttpd-dev libssl-dev zlib1g-dev librdkafka-dev)
 sudo apt-get install build-essential cmake libcurl4-openssl-dev
 
 # Fedora/RHEL
