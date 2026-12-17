@@ -7,6 +7,7 @@
 #include "core/id_map.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "core/bufread.h"
 #include "core/atomic_file.h"
 
 #include <stdint.h>
@@ -741,14 +742,14 @@ int bm25_save(const GV_BM25Index *index, const char *filepath) {
 }
 
 /** @brief Read one size field: native size_t in v1 files, little-endian u64 in v2. */
-static int bm25_read_size(FILE *fp, uint32_t version, uint64_t *out) {
+static int bm25_read_size(GV_BufReader *r, uint32_t version, uint64_t *out) {
     if (version == BM25_VERSION_NATIVE) {
         size_t v;
-        if (fread(&v, sizeof(v), 1, fp) != 1) return -1;
+        if (gv_br_bytes(r, &v, sizeof(v)) != 0) return -1;
         *out = v == SIZE_MAX ? UINT64_MAX : (uint64_t)v;
         return 0;
     }
-    return read_u64(fp, out);
+    return gv_br_u64(r, out);
 }
 
 /** @brief Read a double: native in v1 files, little-endian in v2. */
@@ -759,10 +760,10 @@ static int bm25_read_double(FILE *fp, uint32_t version, double *out) {
 
 /** @brief Read the document and posting sections into the empty @p index; returns 0, or -1 when short or corrupt. */
 static uint32_t *bm25_dense_slots(const GV_BM25Index *index, size_t *n_out);
-static int bm25_read_postings(GV_BM25Index *index, FILE *fp, uint32_t version, const uint32_t *dense,
+static int bm25_read_postings(GV_BM25Index *index, GV_BufReader *fp, uint32_t version, const uint32_t *dense,
                               size_t dense_n);
 
-static int bm25_read_body(GV_BM25Index *index, FILE *fp, uint32_t version) {
+static int bm25_read_body(GV_BM25Index *index, GV_BufReader *fp, uint32_t version) {
     uint64_t total_docs, total_terms, total_len;
     if (bm25_read_size(fp, version, &total_docs) != 0 || bm25_read_size(fp, version, &total_terms) != 0 ||
         bm25_read_size(fp, version, &total_len) != 0) {
@@ -823,7 +824,7 @@ static GV_DocInfo *bm25_load_doc(const GV_BM25Index *index, const uint32_t *dens
 }
 
 /** @brief Read the term section: each term's postings, linked to their documents. */
-static int bm25_read_postings(GV_BM25Index *index, FILE *fp, uint32_t version, const uint32_t *dense,
+static int bm25_read_postings(GV_BM25Index *index, GV_BufReader *fp, uint32_t version, const uint32_t *dense,
                               size_t dense_n) {
     for (;;) {
         uint64_t term_len, posting_count;
@@ -833,7 +834,7 @@ static int bm25_read_postings(GV_BM25Index *index, FILE *fp, uint32_t version, c
 
         char *term = gv_alloc((size_t)term_len + 1);
         if (!term) return -1;
-        if (fread(term, 1, (size_t)term_len, fp) != term_len ||
+        if (gv_br_bytes(fp, term, (size_t)term_len) != 0 ||
             bm25_read_size(fp, version, &posting_count) != 0 ||
             posting_count > index->total_documents) {
             gv_free(term);
@@ -852,6 +853,13 @@ static int bm25_read_postings(GV_BM25Index *index, FILE *fp, uint32_t version, c
         int sorted = 1;
         for (uint64_t p = 0; p < posting_count; p++) {
             uint64_t doc_id, tf;
+#if GV_LITTLE_ENDIAN
+            if (version == BM25_VERSION && fp->len - fp->pos >= 16) {
+                memcpy(&doc_id, fp->buf + fp->pos, 8);
+                memcpy(&tf, fp->buf + fp->pos + 8, 8);
+                fp->pos += 16;
+            } else
+#endif
             if (bm25_read_size(fp, version, &doc_id) != 0 || bm25_read_size(fp, version, &tf) != 0) return -1;
             GV_DocInfo *pdi = bm25_load_doc(index, dense, dense_n, doc_id);
             if (pdi == NULL || tf > UINT32_MAX) return -1;
@@ -896,9 +904,18 @@ GV_BM25Index *bm25_load(const char *filepath) {
     }
 
     GV_BM25Index *index = bm25_create(&config);
-    if (index && bm25_read_body(index, fp, version) != 0) {
+    GV_BufReader br;
+    if (index && gv_br_open(&br, fp, (size_t)1 << 20) != 0) {
         bm25_destroy(index);
         index = NULL;
+    }
+    if (index) {
+        int rc = bm25_read_body(index, &br, version);
+        (void)gv_br_close(&br);
+        if (rc != 0) {
+            bm25_destroy(index);
+            index = NULL;
+        }
     }
     fclose(fp);
     return index;
