@@ -79,9 +79,7 @@ int db_hnsw_link_slots(GV_Database *db, const size_t *slots, size_t n) {
     int rc = 0;
     pthread_rwlock_rdlock(&db->rwlock);
     if (db->index_type == GV_INDEX_TYPE_HNSW && db->hnsw_index != NULL) {
-        for (size_t i = 0; i < n; i++) {
-            if (gv_hnsw_link_vector(db->hnsw_index, slots[i]) != 0) rc = -1;
-        }
+        rc = gv_hnsw_link_vectors(db->hnsw_index, slots, n, 0);
     }
     pthread_rwlock_unlock(&db->rwlock);
     return rc;

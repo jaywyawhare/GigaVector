@@ -363,10 +363,16 @@ int db_replay_wal(GV_Database *db) {
     }
 
     DbReplayCtx rc = { db, 0, NULL, 0, 0 };
+    int hnsw = db->index_type == GV_INDEX_TYPE_HNSW && db->hnsw_index != NULL;
+    int prev_defer = db_set_hnsw_defer_link(hnsw);
     db->wal_replaying = 1;
     int status = wal_replay_ops(db->wal_path, db->dimension, &db_replay_ops, &rc,
                                 (uint32_t)db->index_type);
     db->wal_replaying = 0;
+    (void)db_set_hnsw_defer_link(prev_defer);
+    if (hnsw && gv_hnsw_link_vectors(db->hnsw_index, NULL, 0, 0) != 0) {
+        GV_LOG_WARN("db_replay_wal: some replayed HNSW nodes stay pending for a later link");
+    }
     if (rc.pending_n > 0) {
         GV_LOG_WARN("db_replay_wal: %zu IVFDISK head append(s) without a matching insert dropped",
                     rc.pending_n);

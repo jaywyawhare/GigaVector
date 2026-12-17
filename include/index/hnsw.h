@@ -117,6 +117,13 @@ int gv_hnsw_link_vector(void *index, size_t vector_index);
 /** @brief Link every pending node; shared access suffices. Returns 0 or -1. */
 int gv_hnsw_link_pending(void *index);
 
+/**
+ * @brief Link the given storage rows (every pending node when @p vector_indices is NULL)
+ *        on up to @p num_threads threads (0 = one per CPU); shared access suffices.
+ * @return 0 on success, -1 when any link failed (the node stays pending for retry).
+ */
+int gv_hnsw_link_vectors(void *index, const size_t *vector_indices, size_t n, size_t num_threads);
+
 /** @brief Number of nodes not yet fully linked (0 for a quiescent index). */
 size_t gv_hnsw_unlinked_count(const void *index);
 

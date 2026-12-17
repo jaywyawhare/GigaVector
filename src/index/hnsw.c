@@ -13,6 +13,7 @@
 #include "search/distance.h"
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>
 #include "schema/metadata.h"
 #include "schema/vector.h"
 #include "specialized/binary_quant.h"
@@ -362,11 +363,11 @@ static int hnsw_search_layer(const HQuery *hq, GV_HNSWScratch *s, size_t lc,
     return 0;
 }
 
-/** HNSW diversity heuristic over ascending @p cands, back-filled with the closest pruned ones. */
+/** HNSW diversity heuristic over ascending @p cands; pruned candidates are dropped so lists keep headroom. */
 static size_t hnsw_select(const GV_HNSWIndex *ix, const GV_HNSWPair *cands, size_t n,
                           size_t max_sel, size_t self, size_t *sel) {
     size_t sn = 0;
-    size_t limit = n < 3 * max_sel ? n : 3 * max_sel;
+    size_t limit = n;
     for (size_t ci = 0; ci < limit && sn < max_sel; ++ci) {
         size_t cn = cands[ci].id;
         if (cn == self || ix->nodes[cn].deleted) continue;
@@ -380,15 +381,6 @@ static size_t hnsw_select(const GV_HNSWIndex *ix, const GV_HNSWPair *cands, size
             }
         }
         if (keep) sel[sn++] = cn;
-    }
-    for (size_t ci = 0; ci < limit && sn < max_sel; ++ci) {
-        size_t cn = cands[ci].id;
-        if (cn == self || ix->nodes[cn].deleted) continue;
-        int dup = 0;
-        for (size_t si = 0; si < sn; ++si) {
-            if (sel[si] == cn) { dup = 1; break; }
-        }
-        if (!dup) sel[sn++] = cn;
     }
     return sn;
 }
@@ -509,7 +501,7 @@ static int hnsw_connect(GV_HNSWIndex *ix, size_t node, size_t ep) {
         nseeds = rn;
         qsort(seeds, nseeds, sizeof(GV_HNSWPair), pair_cmp);
         size_t max_n = max_nb_at_level(ix, lc);
-        size_t sn = hnsw_select(ix, seeds, nseeds, max_n, node, sel);
+        size_t sn = hnsw_select(ix, seeds, nseeds, ix->M < max_n ? ix->M : max_n, node, sel);
         int32_t *start = nb_begin(ix, node, lc);
         pthread_mutex_t *mu = hnsw_stripe(ix, node);
         pthread_mutex_lock(mu);
@@ -906,6 +898,55 @@ int gv_hnsw_link_pending(void *index_ptr) {
     return hnsw_link_all((GV_HNSWIndex *)index_ptr, 1);
 }
 
+typedef struct {
+    GV_HNSWIndex *ix;
+    const size_t *vecs;
+    size_t n;
+    size_t next;
+    int failed;
+} LinkJob;
+
+/** Link worker: pulls the next storage row (or node, when @c vecs is NULL) off a shared counter. */
+static void *link_worker(void *arg) {
+    LinkJob *j = (LinkJob *)arg;
+    for (;;) {
+        size_t i = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
+        if (i >= j->n) break;
+        size_t node = i;
+        if (j->vecs != NULL) {
+            size_t vi = j->vecs[i];
+            if (vi >= j->ix->node_of_vec_cap) continue;
+            node = j->ix->node_of_vec[vi];
+            if (node >= j->ix->count || j->ix->nodes[node].vector_index != vi) continue;
+        }
+        if (__atomic_load_n(&j->ix->nodes[node].link_state, __ATOMIC_ACQUIRE) == GV_HNSW_LINKED) continue;
+        if (hnsw_link_node(j->ix, node, 1) != 0) __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+
+int gv_hnsw_link_vectors(void *index_ptr, const size_t *vector_indices, size_t n, size_t num_threads) {
+    GV_HNSWIndex *ix = (GV_HNSWIndex *)index_ptr;
+    if (!ix) return -1;
+    LinkJob job = {.ix = ix, .vecs = vector_indices, .n = vector_indices ? n : ix->count};
+    if (num_threads == 0) {
+        long c = sysconf(_SC_NPROCESSORS_ONLN);
+        num_threads = c > 0 ? (size_t)c : 1;
+    }
+    if (num_threads > 64) num_threads = 64;
+    if (num_threads > job.n / 16) num_threads = job.n / 16;
+    pthread_t th[64];
+    size_t spawned = 0;
+    for (size_t t = 1; t < num_threads; ++t) {
+        if (pthread_create(&th[spawned], NULL, link_worker, &job) != 0) break;
+        spawned++;
+    }
+    link_worker(&job);
+    for (size_t t = 0; t < spawned; ++t) pthread_join(th[t], NULL);
+    if (__atomic_load_n(&ix->n_link_failed, __ATOMIC_RELAXED) > 0) (void)hnsw_link_all(ix, 0);
+    return job.failed ? -1 : 0;
+}
+
 size_t gv_hnsw_unlinked_count(const void *index_ptr) {
     if (!index_ptr) return 0;
     return __atomic_load_n(&((const GV_HNSWIndex *)index_ptr)->n_unlinked, __ATOMIC_ACQUIRE);
@@ -1037,97 +1078,22 @@ int gv_hnsw_search(void *index_ptr, const GV_Vector *query, size_t k,
 }
 
 
-/* Parallel bulk build - race-free "parallel search + serial link": every node
- * is pre-allocated with an empty neighbour list (so an un-linked node has no
- * in-links and is unreachable). Per batch, worker threads search the
- * already-linked subgraph READ-ONLY (each with its own scratch) to collect
- * candidate neighbours; a single thread then applies the links. */
-#define GV_PB_CAND_CAP 96
-
-typedef struct { GV_HNSWPair *c; size_t *cnt; } PCand;
 typedef struct {
     GV_HNSWIndex *index;
-    const size_t *levels;
-    PCand *pc;
-    size_t start, end, frozen_entry, nparts;
-    pthread_mutex_t mu;
-    pthread_cond_t go, done;
-    uint64_t gen;
-    size_t pending;
-    int stop;
+    size_t next;
+    size_t end;
     int failed;
-} PBPool;
-typedef struct { PBPool *pool; GV_HNSWScratch s; size_t part; } PBWork;
+} PBShared;
 
-/** Collect per-level candidates for node @p i against the frozen graph. */
-static int pb_collect(GV_HNSWIndex *index, size_t i, size_t level, size_t ep, GV_HNSWScratch *s, PCand *c) {
-    const float *nv = HVEC(index, i);
-    HQuery hq = {.index = index, .q = nv, .dt = index->distance_type, .exclude = i};
-    size_t ep_level = index->nodes[ep].level;
-    size_t cur = (ep_level > level) ? hnsw_greedy(index, nv, index->distance_type, ep, level) : ep;
-    size_t top = level < ep_level ? level : ep_level;
-    for (size_t lc = 0; lc <= level; ++lc) c->cnt[lc] = 0;
-    GV_HNSWPair *seeds = s->aux;
-    seeds[0].id = cur;
-    seeds[0].d = gv_distance_raw(nv, HVEC(index, cur), index->dimension, index->distance_type);
-    size_t nseeds = 1;
-    for (size_t lc = top + 1; lc-- > 0; ) {
-        size_t rn = 0;
-        if (hnsw_search_layer(&hq, s, lc, seeds, nseeds, __atomic_load_n(&index->efConstruction, __ATOMIC_RELAXED), &rn) != 0) return -1;
-        if (rn == 0) continue;
-        memcpy(seeds, s->res, rn * sizeof(GV_HNSWPair));
-        nseeds = rn;
-        qsort(seeds, nseeds, sizeof(GV_HNSWPair), pair_cmp);
-        size_t n = rn < GV_PB_CAND_CAP ? rn : GV_PB_CAND_CAP;
-        memcpy(c->c + lc * GV_PB_CAND_CAP, seeds, n * sizeof(GV_HNSWPair));
-        c->cnt[lc] = n;
-    }
-    return 0;
-}
-
-/** Search candidates for this worker's slice of the current batch. */
-static void pb_run_slice(PBPool *p, PBWork *w) {
-    size_t bsz = p->end - p->start;
-    size_t per = (bsz + p->nparts - 1) / p->nparts;
-    size_t lo = p->start + w->part * per, hi = lo + per;
-    if (hi > p->end) hi = p->end;
-    for (size_t i = lo; i < hi; ++i) {
-        if (pb_collect(p->index, i, p->levels[i], p->frozen_entry, &w->s, &p->pc[i - p->start]) != 0) {
-            __atomic_store_n(&p->failed, 1, __ATOMIC_RELAXED);
-            return;
-        }
-    }
-}
-
-/** Persistent build worker: runs one slice per published batch until stopped. */
+/** Build worker: claims node ids off a shared counter and links each one concurrently. */
 static void *pb_worker(void *arg) {
-    PBWork *w = (PBWork *)arg;
-    PBPool *p = w->pool;
-    uint64_t seen = 0;
+    PBShared *p = (PBShared *)arg;
     for (;;) {
-        pthread_mutex_lock(&p->mu);
-        while (p->gen == seen && !p->stop) pthread_cond_wait(&p->go, &p->mu);
-        if (p->stop) { pthread_mutex_unlock(&p->mu); break; }
-        seen = p->gen;
-        pthread_mutex_unlock(&p->mu);
-        pb_run_slice(p, w);
-        pthread_mutex_lock(&p->mu);
-        if (--p->pending == 0) pthread_cond_signal(&p->done);
-        pthread_mutex_unlock(&p->mu);
+        size_t i = __atomic_fetch_add(&p->next, 1, __ATOMIC_RELAXED);
+        if (i >= p->end) break;
+        if (hnsw_link_node(p->index, i, 0) != 0) __atomic_store_n(&p->failed, 1, __ATOMIC_RELAXED);
     }
     return NULL;
-}
-
-/** Serial link of node i using its precomputed per-level candidate lists. */
-static void pb_link_node(GV_HNSWIndex *index, size_t i, size_t level, const PCand *c) {
-    size_t sel[2 * GV_HNSW_MAX_M];
-    for (size_t lc = 0; lc <= level; ++lc) {
-        size_t max_n = max_nb_at_level(index, lc);
-        size_t sn = hnsw_select(index, c->c + lc * GV_PB_CAND_CAP, c->cnt[lc], max_n, i, sel);
-        int32_t *start = nb_begin(index, i, lc);
-        for (size_t k = 0; k < sn; ++k) start[k] = (int32_t)sel[k];
-        for (size_t k = 0; k < sn; ++k) add_link(index, sel[k], i, lc);
-    }
 }
 
 int gv_hnsw_build_parallel(void *index_ptr, size_t num_threads) {
@@ -1138,97 +1104,34 @@ int gv_hnsw_build_parallel(void *index_ptr, size_t num_threads) {
     if (N == 0) return 0;
     if (N > (size_t)INT32_MAX) return -1;
     if (num_threads == 0) num_threads = 1;
+    if (num_threads > 64) num_threads = 64;
 
     if (gv_hnsw_reserve(index, N) != 0) return -1;
-    size_t *levels = (size_t *)gv_alloc(N * sizeof(size_t));
-    if (!levels) return -1;
-    size_t maxlvl = 0;
     for (size_t i = 0; i < N; ++i) {
-        size_t lv = calculate_level(index);
-        levels[i] = lv; if (lv > maxlvl) maxlvl = lv;
-        if (hnsw_init_node(index, i, i, lv) != 0) {
-            index->count = i;
-            gv_free(levels);
-            return -1;
-        }
-        index->count = i + 1;
+        if (hnsw_init_node(index, i, i, calculate_level(index)) != 0) return -1;
         if (soa_storage_is_deleted(index->soa_storage, i) == 1) index->nodes[i].deleted = 1;
+        index->nodes[i].link_state = i == 0 ? GV_HNSW_LINKED : GV_HNSW_PENDING;
+        index->count = i + 1;
     }
-    index->entry_point = 0;
+    gv_hnsw_ep_store(index, 0);
+    __atomic_store_n(&index->n_unlinked, N - 1, __ATOMIC_RELEASE);
 
-    size_t batch_mult = 16;
-    { const char *e = getenv("GV_PB_BATCH_MULT"); if (e) { long m = strtol(e, NULL, 10); if (m > 0) batch_mult = (size_t)m; } }
-    size_t batch = num_threads * batch_mult; if (batch < 16) batch = 16;
-    if (batch > N - 1) batch = N - 1;
-    size_t nt = num_threads; if (nt > 64) nt = 64; if (nt > batch) nt = batch; if (nt == 0) nt = 1;
-
+    /* A serially linked seed keeps early concurrent inserts from racing over a near-empty graph. */
+    size_t seed = N < 1024 ? N : 1024;
     int rc = 0;
-    PBPool pool = { .index = index, .levels = levels };
-    PBWork wk[64];
+    for (size_t i = 1; i < seed; ++i) {
+        if (hnsw_link_node(index, i, 0) != 0) rc = -1;
+    }
+    PBShared sh = {.index = index, .next = seed, .end = N};
     pthread_t th[64];
-    size_t spawned = 0, scratch_ok = 0;
-    size_t cand_stride = (maxlvl + 1) * GV_PB_CAND_CAP;
-    GV_HNSWPair *cand_c = batch ? (GV_HNSWPair *)gv_alloc(batch * cand_stride * sizeof(GV_HNSWPair)) : NULL;
-    size_t *cand_cnt = batch ? (size_t *)gv_alloc(batch * (maxlvl + 1) * sizeof(size_t)) : NULL;
-    pool.pc = batch ? (PCand *)gv_alloc(batch * sizeof(PCand)) : NULL;
-    if (batch && (!cand_c || !cand_cnt || !pool.pc)) rc = -1;
-    for (size_t k = 0; rc == 0 && k < batch; ++k) {
-        pool.pc[k].c = cand_c + k * cand_stride;
-        pool.pc[k].cnt = cand_cnt + k * (maxlvl + 1);
+    size_t spawned = 0;
+    for (size_t t = 1; t < num_threads && seed < N; ++t) {
+        if (pthread_create(&th[spawned], NULL, pb_worker, &sh) != 0) break;
+        spawned++;
     }
-    while (rc == 0 && scratch_ok < nt) {
-        memset(&wk[scratch_ok], 0, sizeof(PBWork));
-        wk[scratch_ok].pool = &pool;
-        if (hnsw_scratch_reserve(&wk[scratch_ok].s, N, __atomic_load_n(&index->efConstruction, __ATOMIC_RELAXED)) != 0) {
-            hnsw_scratch_free(&wk[scratch_ok].s);
-            rc = -1;
-        } else {
-            scratch_ok++;
-        }
-    }
-    if (rc == 0) {
-        pthread_mutex_init(&pool.mu, NULL);
-        pthread_cond_init(&pool.go, NULL);
-        pthread_cond_init(&pool.done, NULL);
-        for (size_t t = 1; t < nt; ++t) {
-            wk[spawned + 1].part = spawned + 1;
-            if (pthread_create(&th[spawned], NULL, pb_worker, &wk[spawned + 1]) != 0) break;
-            spawned++;
-        }
-        pool.nparts = spawned + 1;
-        wk[0].part = 0;
-        for (size_t start = 1; start < N && rc == 0; start += batch) {
-            size_t end = start + batch; if (end > N) end = N;
-            pthread_mutex_lock(&pool.mu);
-            pool.start = start; pool.end = end; pool.frozen_entry = index->entry_point;
-            pool.pending = spawned;
-            pool.gen++;
-            pthread_cond_broadcast(&pool.go);
-            pthread_mutex_unlock(&pool.mu);
-            pb_run_slice(&pool, &wk[0]);
-            pthread_mutex_lock(&pool.mu);
-            while (pool.pending > 0) pthread_cond_wait(&pool.done, &pool.mu);
-            pthread_mutex_unlock(&pool.mu);
-            if (__atomic_load_n(&pool.failed, __ATOMIC_RELAXED)) { rc = -1; break; }
-            for (size_t i = start; i < end; ++i) {
-                pb_link_node(index, i, levels[i], &pool.pc[i - start]);
-                if (levels[i] > index->nodes[index->entry_point].level) index->entry_point = i;
-            }
-        }
-        pthread_mutex_lock(&pool.mu);
-        pool.stop = 1;
-        pthread_cond_broadcast(&pool.go);
-        pthread_mutex_unlock(&pool.mu);
-        for (size_t t = 0; t < spawned; ++t) pthread_join(th[t], NULL);
-        pthread_cond_destroy(&pool.done);
-        pthread_cond_destroy(&pool.go);
-        pthread_mutex_destroy(&pool.mu);
-    }
-    for (size_t t = 0; t < scratch_ok; ++t) hnsw_scratch_free(&wk[t].s);
-    gv_free(pool.pc);
-    gv_free(cand_cnt);
-    gv_free(cand_c);
-    gv_free(levels);
+    pb_worker(&sh);
+    for (size_t t = 0; t < spawned; ++t) pthread_join(th[t], NULL);
+    if (sh.failed) rc = -1;
     return rc;
 }
 
