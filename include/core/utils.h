@@ -577,13 +577,11 @@ static inline uint32_t hash_str(const char *s) {
     return h;
 }
 
+/** @brief Bucket of @p id: dense ids map to consecutive buckets, high bits are folded in. */
 static inline size_t hash_u64(uint64_t id, size_t bucket_count) {
-    size_t hash = 5381;
-    const unsigned char *p = (const unsigned char *)&id;
-    for (size_t i = 0; i < sizeof(id); i++) {
-        hash = ((hash << 5) + hash) + p[i];
-    }
-    return hash % bucket_count;
+    uint64_t h = id ^ (id >> 21) ^ (id >> 42);
+    if ((bucket_count & (bucket_count - 1)) == 0) return (size_t)(h & (bucket_count - 1));
+    return (size_t)(h % bucket_count);
 }
 
 /* Portable serialization primitives: multi-byte scalars in little-endian,
@@ -777,6 +775,17 @@ static inline char *read_string(FILE *f) {
     size_t cap = len < 65536u ? (size_t)len : 65536u;
     char *s = (char *)gv_alloc(cap + 1);
     if (!s) return NULL;
+#ifdef GV_GETC_FAST
+    if (len <= 64) {
+        for (uint32_t i = 0; i < len; ++i) {
+            int c = GV_GETC_FAST(f);
+            if (c == EOF) { gv_free(s); return NULL; }
+            s[i] = (char)c;
+        }
+        s[len] = '\0';
+        return s;
+    }
+#endif
     for (size_t got = 0; got < len;) {
         if (got == cap) {
             size_t ncap = cap * 2 < len ? cap * 2 : (size_t)len;

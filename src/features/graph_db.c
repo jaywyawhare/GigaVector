@@ -391,8 +391,8 @@ static int grow_edge_table(GV_GraphDB *g)
     return 0;
 }
 
-static void free_node_internals(GV_GraphNode *node);
-static void free_edge_internals(GV_GraphEdge *edge);
+static void free_node_internals(const GV_GraphDB *g, GV_GraphNode *node);
+static void free_edge_internals(const GV_GraphDB *g, GV_GraphEdge *edge);
 int gdb_adj_add(GV_GraphEdgeRef **arr, size_t *count, size_t *cap,
                    uint64_t edge_id, uint64_t neighbor_id);
 static void adj_remove(GV_GraphEdgeRef *arr, size_t *count, uint64_t edge_id);
@@ -582,7 +582,7 @@ void gdb_node_pool_free(GV_GraphDB *g, NodeEntry *e)
     if (!e) return;
     if (e->ext && g->on_node_free) g->on_node_free(g->hook_ctx, &e->node, e->ext);
     e->ext = NULL;
-    free_node_internals(&e->node);
+    free_node_internals(g, &e->node);
     e->in_use = 0;
     e->next_free = g->node_free;
     g->node_free = e;
@@ -615,7 +615,7 @@ void gdb_edge_pool_free(GV_GraphDB *g, EdgeEntry *e)
     if (!e) return;
     if (e->ext && g->on_edge_free) g->on_edge_free(g->hook_ctx, &e->edge, e->ext);
     e->ext = NULL;
-    free_edge_internals(&e->edge);
+    free_edge_internals(g, &e->edge);
     e->in_use = 0;
     e->next_free = g->edge_free;
     g->edge_free = e;
@@ -847,25 +847,69 @@ static void adj_remove(GV_GraphEdgeRef *arr, size_t *count, uint64_t edge_id)
     }
 }
 
-static void free_labels(char **labels, size_t count)
+/** @brief Intern-table slot holding @p s, or the empty slot where it belongs. */
+static size_t strtab_slot(const GV_GraphDB *g, const char *s)
 {
-    for (size_t i = 0; i < count; i++) gv_free(labels[i]);
+    size_t mask = g->strtab_cap - 1, h = hash_str(s) & mask;
+    while (g->strtab[h] && strcmp(g->strtab[h], s) != 0) h = (h + 1) & mask;
+    return h;
+}
+
+char *gdb_intern(GV_GraphDB *g, const char *s)
+{
+    if (g->strtab_last && strcmp(g->strtab_last, s) == 0) return g->strtab_last;
+    if ((g->strtab_count + 1) * 2 > g->strtab_cap) {
+        size_t ncap = g->strtab_cap ? g->strtab_cap * 2 : 16;
+        char **old = g->strtab;
+        size_t ocap = g->strtab_cap;
+        g->strtab = (char **)gv_calloc(ncap, sizeof(char *));
+        if (!g->strtab) {
+            g->strtab = old;
+            return NULL;
+        }
+        g->strtab_cap = ncap;
+        for (size_t i = 0; i < ocap; i++)
+            if (old[i]) g->strtab[strtab_slot(g, old[i])] = old[i];
+        gv_free(old);
+    }
+    size_t h = strtab_slot(g, s);
+    if (!g->strtab[h]) {
+        char *d = gv_dup_cstr(s);
+        if (!d) return NULL;
+        g->strtab[h] = d;
+        g->strtab_count++;
+    }
+    g->strtab_last = g->strtab[h];
+    return g->strtab[h];
+}
+
+/** @brief Free @p p unless it is one of @p g's interned strings. */
+static void gdb_str_free(const GV_GraphDB *g, char *p)
+{
+    if (!p) return;
+    if (g->strtab_cap && g->strtab[strtab_slot(g, p)] == p) return;
+    gv_free(p);
+}
+
+static void free_labels(const GV_GraphDB *g, char **labels, size_t count)
+{
+    for (size_t i = 0; i < count; i++) gdb_str_free(g, labels[i]);
     gv_free(labels);
 }
 
-static void free_node_internals(GV_GraphNode *node)
+static void free_node_internals(const GV_GraphDB *g, GV_GraphNode *node)
 {
-    gv_free(node->label);
-    free_labels(node->labels, node->label_count);
+    gdb_str_free(g, node->label);
+    free_labels(g, node->labels, node->label_count);
     free_prop_list(node->properties);
     gv_free(node->out_edges);
     gv_free(node->in_edges);
 }
 
-static void free_edge_internals(GV_GraphEdge *edge)
+static void free_edge_internals(const GV_GraphDB *g, GV_GraphEdge *edge)
 {
-    gv_free(edge->label);
-    free_labels(edge->labels, edge->label_count);
+    gdb_str_free(g, edge->label);
+    free_labels(g, edge->labels, edge->label_count);
     free_prop_list(edge->properties);
 }
 
@@ -1637,7 +1681,7 @@ void graph_destroy(GV_GraphDB *g)
             if (ns->slots[i].in_use) {
                 NodeEntry *ne = &ns->slots[i];
                 if (ne->ext && g->on_node_free) g->on_node_free(g->hook_ctx, &ne->node, ne->ext);
-                free_node_internals(&ne->node);
+                free_node_internals(g, &ne->node);
             }
         gv_free(ns);
         ns = next;
@@ -1650,7 +1694,7 @@ void graph_destroy(GV_GraphDB *g)
             if (es->slots[i].in_use) {
                 EdgeEntry *ee = &es->slots[i];
                 if (ee->ext && g->on_edge_free) g->on_edge_free(g->hook_ctx, &ee->edge, ee->ext);
-                free_edge_internals(&ee->edge);
+                free_edge_internals(g, &ee->edge);
             }
         gv_free(es);
         es = next;
@@ -1671,6 +1715,9 @@ void graph_destroy(GV_GraphDB *g)
         }
     }
     gv_free(g->label_buckets);
+
+    for (size_t i = 0; i < g->strtab_cap; i++) gv_free(g->strtab[i]);
+    gv_free(g->strtab);
 
     gdb_graph_wal_close(g);
     pidx_drop(g);
@@ -1968,22 +2015,22 @@ int gdb_labels_add(char ***labels, size_t *count, size_t *cap, const char *label
 }
 
 /** @brief Point the legacy single-label field at a fresh copy of labels[0]; -1 on OOM (old value kept). */
-static int sync_legacy_label(char **label, char **labels, size_t count)
+static int sync_legacy_label(const GV_GraphDB *g, char **label, char **labels, size_t count)
 {
     if (count == 0 || (*label && strcmp(*label, labels[0]) == 0)) return 0;
     char *dup = gv_dup_cstr(labels[0]);
     if (!dup) return -1;
-    gv_free(*label);
+    gdb_str_free(g, *label);
     *label = dup;
     return 0;
 }
 
 /** @brief Remove a label, keeping order so labels[0] stays primary. @return 0 on success, -1 if absent. */
-static int labels_remove(char **labels, size_t *count, const char *label)
+static int labels_remove(const GV_GraphDB *g, char **labels, size_t *count, const char *label)
 {
     for (size_t i = 0; i < *count; i++) {
         if (strcmp(labels[i], label) == 0) {
-            gv_free(labels[i]);
+            gdb_str_free(g, labels[i]);
             memmove(&labels[i], &labels[i + 1], (*count - i - 1) * sizeof(char *));
             (*count)--;
             return 0;
@@ -2035,8 +2082,8 @@ int gdb_label_mutate_locked(GV_GraphDB *g, int is_edge, int add, uint64_t id, co
         schema_label_added(g, is_edge, id, props, label);
     } else {
         if (*count <= 1 || !labels_contain(*labels, *count, label)) return -1;
-        labels_remove(*labels, count, label);
-        if (sync_legacy_label(legacy, *labels, *count) != 0) {
+        labels_remove(g, *labels, count, label);
+        if (sync_legacy_label(g, legacy, *labels, *count) != 0) {
             gdb_labels_add(labels, count, cap, label);
             return -1;
         }

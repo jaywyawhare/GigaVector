@@ -454,6 +454,18 @@ static int test_multi_label_persisted(void) {
     const GV_GraphEdge *ge = graph_get_edge(r, e);
     ASSERT(ge && ge->label_count == 2 && strcmp(ge->label, "KNOWS") == 0,
            "edge labels persisted");
+    ASSERT(graph_edge_remove_label(r, e, "KNOWS") == 0, "drop loaded edge label");
+    ASSERT(graph_node_remove_label(r, b, "Admin") == 0, "drop loaded node label");
+    ASSERT(graph_node_add_label(r, a, "Person") == 0, "re-add a label that is interned");
+    uint64_t c = graph_add_node(r, "Admin");
+    ASSERT(c != 0, "new node with an interned label");
+    ASSERT(graph_remove_edge(r, e) == 0 && graph_remove_node(r, b) == 0, "remove loaded edge and node");
+    ASSERT(graph_save(r, path) == 0, "resave");
+    graph_destroy(r);
+    r = graph_load(path);
+    ASSERT(r != NULL, "reload");
+    ASSERT(graph_find_nodes_by_label(r, "Admin", ids, 4) == 2, "Admin on a and c");
+    ASSERT(graph_find_nodes_by_label(r, "Person", ids, 4) == 1 && ids[0] == a, "Person back on a");
     graph_destroy(r);
     unlink(path);
     unlink(wal_path);

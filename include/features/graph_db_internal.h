@@ -102,6 +102,10 @@ struct GV_GraphDB {
     void *hook_ctx;
 
     GV_GraphSchema *schema;         /**< Borrowed constraint set enforced on mutations (NULL = off). */
+    char **strtab;                  /**< Interned label strings shared by entries; freed on destroy. */
+    size_t strtab_cap;              /**< Slots in strtab (power of two, 0 when unused). */
+    size_t strtab_count;            /**< Occupied strtab slots. */
+    char *strtab_last;              /**< Most recently interned string, checked first. */
 
     GV_GraphPropIndex *prop_index;  /**< Node property index over prop_index_keys (NULL = none). */
     char  **prop_index_keys;
@@ -167,6 +171,8 @@ typedef struct {
 /* Shared hash-table / pool / WAL / visited-set helpers (graph_db.c) used by the
  * traversal (graph_db_traverse.c) and persistence (graph_db_persist.c) splits. */
 NodeEntry *gdb_find_node_entry(const GV_GraphDB *g, uint64_t node_id);
+/** @brief Shared copy of @p s owned by @p g (entries may point at it; never free it directly); NULL on OOM. */
+char *gdb_intern(GV_GraphDB *g, const char *s);
 EdgeEntry *gdb_find_edge_entry(const GV_GraphDB *g, uint64_t edge_id);
 size_t gdb_idmap_lookup(const uint64_t *keys, const int *occ,
                     const size_t *idx_arr, size_t cap, uint64_t key);

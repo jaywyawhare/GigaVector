@@ -257,6 +257,35 @@ int graph_save(const GV_GraphDB *g, const char *path)
     return gdb_save_ex(g, path, NULL);
 }
 
+/** @brief Read a length-prefixed string and return @p g's shared copy of it; NULL on error. */
+static char *read_interned(FILE *f, GV_GraphDB *g)
+{
+    char buf[256];
+    uint32_t len;
+    if (read_u32(f, &len) != 0) return NULL;
+    if (len >= sizeof(buf)) {
+        if (fseek(f, -4, SEEK_CUR) != 0) return NULL;
+        char *raw = read_string(f);
+        char *s = raw ? gdb_intern(g, raw) : NULL;
+        gv_free(raw);
+        return s;
+    }
+    if (len > 0 && fread(buf, 1, len, f) != len) return NULL;
+    buf[len] = '\0';
+    return gdb_intern(g, buf);
+}
+
+/** @brief Make @p label (interned) the only entry of a fresh label array; -1 on OOM. */
+static int labels_start(char ***labels, size_t *count, size_t *cap, char *label)
+{
+    *labels = (char **)gv_alloc(sizeof(char *));
+    if (!*labels) return -1;
+    (*labels)[0] = label;
+    *count = 1;
+    *cap = 1;
+    return 0;
+}
+
 GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
 {
     uint32_t version;
@@ -294,22 +323,14 @@ GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
         uint64_t nid;
         uint32_t prop_count;
         if (read_u64(f, &nid) != 0) goto load_fail;
-        char *label = read_string(f);
-        if (!label) goto load_fail;
-        if (read_u32(f, &prop_count) != 0 || gdb_find_node_entry(g, nid)) {
-            gv_free(label);
-            goto load_fail;
-        }
+        char *label = read_interned(f, g);
+        if (!label || read_u32(f, &prop_count) != 0 || gdb_find_node_entry(g, nid)) goto load_fail;
 
         NodeEntry *entry = gdb_node_pool_alloc(g);
-        if (!entry) {
-            gv_free(label);
-            goto load_fail;
-        }
+        if (!entry) goto load_fail;
         entry->node.node_id = nid;
         entry->node.label = label;
-        if (gdb_labels_add(&entry->node.labels, &entry->node.label_count,
-                           &entry->node.label_cap, label) < 0 ||
+        if (labels_start(&entry->node.labels, &entry->node.label_count, &entry->node.label_cap, label) != 0 ||
             gdb_label_index_add(g, label, nid) != 0 ||
             read_props(f, version, prop_count, &entry->node.properties,
                        &entry->node.prop_count) != 0 ||
@@ -333,26 +354,19 @@ GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
         float weight;
         if (read_u64(f, &eid) != 0 || read_u64(f, &src_id) != 0 ||
             read_u64(f, &tgt_id) != 0) goto load_fail;
-        char *label = read_string(f);
-        if (!label) goto load_fail;
-        if (read_f32(f, &weight) != 0 || read_u32(f, &prop_count) != 0 ||
-            gdb_find_edge_entry(g, eid)) {
-            gv_free(label);
+        char *label = read_interned(f, g);
+        if (!label || read_f32(f, &weight) != 0 || read_u32(f, &prop_count) != 0 ||
+            gdb_find_edge_entry(g, eid))
             goto load_fail;
-        }
 
         EdgeEntry *entry = gdb_edge_pool_alloc(g);
-        if (!entry) {
-            gv_free(label);
-            goto load_fail;
-        }
+        if (!entry) goto load_fail;
         entry->edge.edge_id = eid;
         entry->edge.source_id = src_id;
         entry->edge.target_id = tgt_id;
         entry->edge.label = label;
         entry->edge.weight = weight;
-        if (gdb_labels_add(&entry->edge.labels, &entry->edge.label_count,
-                           &entry->edge.label_cap, label) < 0 ||
+        if (labels_start(&entry->edge.labels, &entry->edge.label_count, &entry->edge.label_cap, label) != 0 ||
             read_props(f, version, prop_count, &entry->edge.properties,
                        &entry->edge.prop_count) != 0 ||
             (version >= 3 &&
