@@ -27,6 +27,7 @@
 #include "search/score_threshold.h"
 
 #define GV_REST_MAX_K 65536u
+#define GV_REST_MAX_META_PAIRS 1024u
 
 #define GV_REST_ARENA_SEED_BYTES 256u
 
@@ -491,12 +492,9 @@ static char *rest_filter_object_to_expr(const GV_JsonValue *filter) {
             double num = 0.0;
             gv_json_get_number(v, &num);
             if (!isfinite(num)) goto bad;
-            int w = gv_snprintf_c(expr + pos, cap - pos, "%.17f", num);
+            int w = gv_snprintf_c(expr + pos, cap - pos, "%.17g", num);
             if (w < 0 || (size_t)w >= cap - pos) goto bad;
             pos += (size_t)w;
-            while (expr[pos - 1] == '0') pos--;
-            if (expr[pos - 1] == '.') pos--;
-            expr[pos] = '\0';
         } else if (gv_json_is_bool(v)) {
             bool b = false;
             gv_json_get_bool(v, &b);
@@ -907,7 +905,12 @@ GV_HttpResponse *rest_handle_txn_vectors(const GV_HandlerContext *ctx,
             if (rest_parse_vector(arr, dim, vec) != 0) {
                 resp = rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_vector",
                                            "Each vector must hold 'dimension' finite numbers");
-            } else if (db_txn_add_vector(txn, vec, dim) != 0) {
+            }
+        }
+        for (size_t i = 0; i < n && !resp; i++) {
+            const GV_JsonValue *arr = many ? gv_json_array_get(many, i) : single;
+            (void)rest_parse_vector(arr, dim, vec);
+            if (db_txn_add_vector(txn, vec, dim) != 0) {
                 resp = rest_response_error(GV_HTTP_409_CONFLICT, "txn_stage_failed",
                                            "Transaction is no longer active");
             } else {
@@ -1009,6 +1012,7 @@ static const char *rest_validate_insert_item(const GV_JsonValue *item, size_t di
     if (rest_parse_vector(data, dim, vec) != 0) return "vector values must be finite numbers";
     const GV_JsonValue *meta = gv_json_object_get(item, "metadata");
     if (meta && !gv_json_is_object(meta)) return "'metadata' must be an object";
+    if (meta && gv_json_object_length(meta) > GV_REST_MAX_META_PAIRS) return "too many metadata keys";
     return NULL;
 }
 
@@ -1075,7 +1079,7 @@ GV_HttpResponse *rest_handle_vectors_post(const GV_HandlerContext *ctx,
     if (count > 0) {
         size_t floats;
         if (__builtin_mul_overflow(count, dim, &floats) ||
-            floats > SIZE_MAX / sizeof(float)) {
+            floats > SIZE_MAX / sizeof(float) || floats > request->body_length) {
             gv_json_free(body);
             return rest_response_error(GV_HTTP_413_PAYLOAD_TOO_LARGE, "too_large", "Batch too large");
         }
@@ -1390,8 +1394,9 @@ GV_HttpResponse *rest_handle_search(const GV_HandlerContext *ctx,
         GV_JsonValue *k_val = gv_json_object_get(body, "k");
         double k_num;
         size_t k = 10;
-        if (k_val && gv_json_get_number(k_val, &k_num) == GV_JSON_OK) {
-            if (k_num < 1 || k_num > (double)GV_REST_MAX_K) {
+        if (k_val) {
+            if (gv_json_get_number(k_val, &k_num) != GV_JSON_OK ||
+                !(k_num >= 1 && k_num <= (double)GV_REST_MAX_K)) {
                 gv_json_free(body);
                 return rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_request",
                                                "'k' must be between 1 and 65536");
@@ -1555,8 +1560,9 @@ GV_HttpResponse *rest_handle_search_range(const GV_HandlerContext *ctx,
         GV_JsonValue *max_val = gv_json_object_get(body, "max_results");
         double max_num;
         size_t max_results = 100;
-        if (max_val && gv_json_get_number(max_val, &max_num) == GV_JSON_OK) {
-            if (max_num < 1 || max_num > (double)GV_REST_MAX_K) {
+        if (max_val) {
+            if (gv_json_get_number(max_val, &max_num) != GV_JSON_OK ||
+                !(max_num >= 1 && max_num <= (double)GV_REST_MAX_K)) {
                 gv_json_free(body);
                 return rest_response_error(GV_HTTP_400_BAD_REQUEST, "invalid_request",
                                                "'max_results' must be between 1 and 65536");
@@ -1870,7 +1876,7 @@ GV_HttpResponse *rest_handle_ivfdisk_train(const GV_HandlerContext *ctx,
     size_t dim = database_dimension(ctx->db);
     size_t floats;
     if (count == 0 || dim == 0 || __builtin_mul_overflow(count, dim, &floats) ||
-        floats > SIZE_MAX / sizeof(float)) {
+        floats > SIZE_MAX / sizeof(float) || floats > request->body_length) {
         gv_json_free(body);
         return rest_response_error(GV_HTTP_400_BAD_REQUEST, "bad_request", "Empty or oversized training set");
     }
@@ -2052,6 +2058,11 @@ GV_HttpResponse *rest_route(const GV_HandlerContext *ctx,
     }
 
     GV_HttpMethod m = request->method;
+    if (m == GV_HTTP_UNKNOWN) {
+        return rest_response_error(GV_HTTP_405_METHOD_NOT_ALLOWED, "method_not_allowed",
+                                   "Method not allowed");
+    }
+    if (m == GV_HTTP_HEAD) m = GV_HTTP_GET;
     if (m == GV_HTTP_GET) {
         if (strcmp(url, "/health") == 0) return rest_handle_health(ctx, request);
         if (strcmp(url, "/health/details") == 0) return rest_handle_health_details(ctx, request);

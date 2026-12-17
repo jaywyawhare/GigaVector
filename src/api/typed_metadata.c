@@ -568,7 +568,11 @@ int typed_value_serialize(const GV_TypedValue *value, uint8_t **buf, size_t *len
 
 static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_TypedValue *out, size_t depth);
 
-static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_TypedValue *out, size_t depth) {
+static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_TypedValue *out, size_t depth);
+
+/** @brief Decode one value; on failure @p out may hold a partial value for the caller to free. */
+static int deserialize_value_impl(const uint8_t *buf, size_t len, size_t *pos, GV_TypedValue *out,
+                                  size_t depth) {
     if (depth > TYPED_META_MAX_DEPTH) return -1;
     if (*pos >= len) return -1;
 
@@ -618,15 +622,16 @@ static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_Typ
              * left is corrupt - reject before count*sizeof overflows (32-bit)
              * or forces a multi-GB allocation. */
             if (count > (uint32_t)(len - *pos)) return -1;
-            out->data.array_val.count = count;
+            out->data.array_val.count = 0;
             out->data.array_val.capacity = count;
             if (count > 0) {
-                out->data.array_val.items = gv_alloc(count * sizeof(GV_TypedValue));
+                out->data.array_val.items = gv_calloc(count, sizeof(GV_TypedValue));
                 if (!out->data.array_val.items) return -1;
                 for (uint32_t i = 0; i < count; i++) {
                     if (deserialize_value(buf, len, pos, &out->data.array_val.items[i], depth + 1) < 0) {
                         return -1;
                     }
+                    out->data.array_val.count = i + 1;
                 }
             }
             break;
@@ -639,11 +644,11 @@ static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_Typ
             /* Each entry consumes >=4 bytes (key_len); a count beyond the bytes
              * left is corrupt - reject before count*sizeof overflows/over-allocs. */
             if (count > (uint32_t)(len - *pos)) return -1;
-            out->data.object_val.count = count;
+            out->data.object_val.count = 0;
             out->data.object_val.capacity = count;
             if (count > 0) {
-                out->data.object_val.keys = gv_alloc(count * sizeof(char *));
-                out->data.object_val.values = gv_alloc(count * sizeof(GV_TypedValue));
+                out->data.object_val.keys = gv_calloc(count, sizeof(char *));
+                out->data.object_val.values = gv_calloc(count, sizeof(GV_TypedValue));
                 if (!out->data.object_val.keys || !out->data.object_val.values) return -1;
                 for (uint32_t i = 0; i < count; i++) {
                     if (*pos + 4 > len) return -1;
@@ -656,8 +661,11 @@ static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_Typ
                     out->data.object_val.keys[i][key_len] = '\0';
                     *pos += key_len;
                     if (deserialize_value(buf, len, pos, &out->data.object_val.values[i], depth + 1) < 0) {
+                        gv_free(out->data.object_val.keys[i]);
+                        out->data.object_val.keys[i] = NULL;
                         return -1;
                     }
+                    out->data.object_val.count = i + 1;
                 }
             }
             break;
@@ -668,6 +676,13 @@ static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_Typ
     }
 
     return 0;
+}
+
+static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_TypedValue *out,
+                             size_t depth) {
+    int rc = deserialize_value_impl(buf, len, pos, out, depth);
+    if (rc < 0) typed_value_free(out);
+    return rc;
 }
 
 int typed_value_deserialize(const uint8_t *buf, size_t len, GV_TypedValue *out) {

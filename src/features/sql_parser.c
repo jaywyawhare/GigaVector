@@ -15,6 +15,14 @@
 
 /* AST cleanup */
 
+
+/** @brief A LIMIT/OFFSET/k literal: a non-negative integer below 2^53; -1 otherwise. */
+static int sql_count_value(double v, size_t *out) {
+    if (!(v >= 0.0 && v < 9007199254740992.0) || v != (double)(uint64_t)v) return -1;
+    *out = (size_t)v;
+    return 0;
+}
+
 static void sql_where_free(GV_SQLWhere *w)
 {
     if (!w) return;
@@ -106,8 +114,8 @@ static int sql_parse_ann_params(GV_SQLTokenBuf *buf, GV_SQLAnn *ann, int require
             if (!sql_expect(buf, GV_SQL_TOK_RBRACKET)) return -1;
         } else if (sql_kw_match(kname, strlen(kname), "k")) {
             GV_SQLToken *num = sql_peek(buf);
-            if (!num || num->type != GV_SQL_TOK_NUMBER) return -1;
-            ann->k = (size_t)num->num_value;
+            if (!num || num->type != GV_SQL_TOK_NUMBER || sql_count_value(num->num_value, &ann->k) != 0)
+                return -1;
             sql_advance(buf);
         } else if (sql_kw_match(kname, strlen(kname), "metric")) {
             GV_SQLToken *val = sql_peek(buf);
@@ -620,14 +628,8 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
                 }
                 stmt->has_order_ann = 1;
             } else {
-                int depth = 0;
-                do {
-                    tok = sql_peek(buf);
-                    if (!tok) { sql_stmt_free(stmt); return NULL; }
-                    if (tok->type == GV_SQL_TOK_LPAREN) depth++;
-                    else if (tok->type == GV_SQL_TOK_RPAREN) depth--;
-                    sql_advance(buf);
-                } while (depth > 0);
+                sql_stmt_free(stmt);
+                return NULL;
             }
         }
 
@@ -646,8 +648,10 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
     if (tok && tok->type == GV_SQL_TOK_LIMIT) {
         sql_advance(buf);
         tok = sql_peek(buf);
-        if (!tok || tok->type != GV_SQL_TOK_NUMBER) { sql_stmt_free(stmt); return NULL; }
-        stmt->limit = (size_t)tok->num_value;
+        if (!tok || tok->type != GV_SQL_TOK_NUMBER || sql_count_value(tok->num_value, &stmt->limit) != 0) {
+            sql_stmt_free(stmt);
+            return NULL;
+        }
         stmt->has_limit = 1;
         sql_advance(buf);
     }
@@ -657,8 +661,10 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
     if (tok && tok->type == GV_SQL_TOK_OFFSET) {
         sql_advance(buf);
         tok = sql_peek(buf);
-        if (!tok || tok->type != GV_SQL_TOK_NUMBER) { sql_stmt_free(stmt); return NULL; }
-        stmt->offset = (size_t)tok->num_value;
+        if (!tok || tok->type != GV_SQL_TOK_NUMBER || sql_count_value(tok->num_value, &stmt->offset) != 0) {
+            sql_stmt_free(stmt);
+            return NULL;
+        }
         stmt->has_offset = 1;
         sql_advance(buf);
     }

@@ -185,14 +185,14 @@ const char *server_error_string(int error) {
 #ifdef HAVE_MICROHTTPD
 
 static GV_HttpMethod parse_method(const char *method) {
-    if (!method) return GV_HTTP_GET;
+    if (!method) return GV_HTTP_UNKNOWN;
     if (strcmp(method, "GET") == 0) return GV_HTTP_GET;
     if (strcmp(method, "POST") == 0) return GV_HTTP_POST;
     if (strcmp(method, "PUT") == 0) return GV_HTTP_PUT;
     if (strcmp(method, "DELETE") == 0) return GV_HTTP_DELETE;
     if (strcmp(method, "OPTIONS") == 0) return GV_HTTP_OPTIONS;
     if (strcmp(method, "HEAD") == 0) return GV_HTTP_HEAD;
-    return GV_HTTP_GET;
+    return GV_HTTP_UNKNOWN;
 }
 
 /** @brief Free per-request accumulation state. */

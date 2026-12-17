@@ -558,6 +558,7 @@ static char *sql_metadata_to_json(const GV_Metadata *meta)
 struct GV_SQLEngine {
     GV_Database *db;
     pthread_mutex_t mutex;
+    uint64_t serial;
     char last_error[GV_SQL_ERROR_SIZE];
 };
 
@@ -567,9 +568,11 @@ typedef struct {
 } SqlCtx;
 
 typedef struct {
-    const GV_SQLEngine *eng;
+    uint64_t serial;
     char msg[GV_SQL_ERROR_SIZE];
 } SqlTlsError;
+
+static uint64_t sql_next_serial;
 
 static _Thread_local SqlTlsError sql_tls_err;
 
@@ -588,7 +591,7 @@ static void sql_set_error(SqlCtx *eng, const char *fmt, ...)
 /** @brief Publish a finished call's error to the engine (under its mutex) and to the calling thread. */
 static void sql_publish_error(GV_SQLEngine *eng, const SqlCtx *ctx)
 {
-    sql_tls_err.eng = eng;
+    sql_tls_err.serial = eng->serial;
     memcpy(sql_tls_err.msg, ctx->last_error, GV_SQL_ERROR_SIZE);
     pthread_mutex_lock(&eng->mutex);
     memcpy(eng->last_error, ctx->last_error, GV_SQL_ERROR_SIZE);
@@ -616,7 +619,7 @@ static float sql_row_vector_distance(GV_Database *db, const GV_SQLStmt *stmt,
                                      const GV_SQLRow *row)
 {
     const GV_SQLAnn *ann = sql_order_distance_ann(stmt);
-    if (!ann || !ann->query_vector || ann->query_dim == 0) {
+    if (!ann || !ann->query_vector || ann->query_dim == 0 || ann->query_dim != db->dimension) {
         return row->has_distance ? row->distance : 0.0f;
     }
 
@@ -958,7 +961,10 @@ static int sql_exec_ann(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *resul
     for (;;) {
         pthread_rwlock_rdlock(&db->rwlock);
         uint64_t gen0 = db->generation;
+        size_t slots = db->count;
+        if (db->soa_storage && db->soa_storage->count > slots) slots = db->soa_storage->count;
         pthread_rwlock_unlock(&db->rwlock);
+        if (want > slots) want = slots ? slots : 1;
 
         GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(want, sizeof(GV_SearchResult));
         GV_SQLRow *rows = (GV_SQLRow *)gv_calloc(want, sizeof(GV_SQLRow));
@@ -1661,12 +1667,26 @@ static int sql_exec_insert(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *re
         return -1;
     }
 
+    memset(result, 0, sizeof(*result));
+    result->column_names = (char **)gv_calloc(1, sizeof(char *));
+    result->indices = (size_t *)gv_calloc(1, sizeof(size_t));
+    if (result->column_names) {
+        result->column_count = 1;
+        result->column_names[0] = gv_dup_cstr("inserted");
+    }
+    if (!result->column_names || !result->column_names[0] || !result->indices) {
+        sql_free_result(result);
+        sql_set_error(eng, "Out of memory");
+        return -1;
+    }
+
     int rc;
     if (stmt->set_count > 0) {
         const char **keys = (const char **)gv_alloc(stmt->set_count * sizeof(char *));
         const char **vals = (const char **)gv_alloc(stmt->set_count * sizeof(char *));
         if (!keys || !vals) {
             gv_free(keys); gv_free(vals);
+            sql_free_result(result);
             sql_set_error(eng, "Out of memory");
             return -1;
         }
@@ -1682,21 +1702,11 @@ static int sql_exec_insert(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *re
         rc = db_add_vector(db, stmt->insert_vector, stmt->insert_dim);
     }
     if (rc < 0) {
+        sql_free_result(result);
         sql_set_error(eng, "INSERT failed");
         return -1;
     }
-
-    memset(result, 0, sizeof(*result));
     result->row_count = 1;
-    result->column_count = 1;
-    result->column_names = (char **)gv_calloc(1, sizeof(char *));
-    result->indices = (size_t *)gv_calloc(1, sizeof(size_t));
-    if (!result->column_names || !result->indices) {
-        sql_free_result(result);
-        sql_set_error(eng, "Out of memory");
-        return -1;
-    }
-    result->column_names[0] = gv_dup_cstr("inserted");
     result->indices[0] = 1;
     return 0;
 }
@@ -1711,6 +1721,7 @@ GV_SQLEngine *sql_create(void *db)
     if (!eng) return NULL;
 
     eng->db = (GV_Database *)db;
+    eng->serial = __atomic_add_fetch(&sql_next_serial, 1, __ATOMIC_RELAXED);
     if (pthread_mutex_init(&eng->mutex, NULL) != 0) {
         gv_free(eng);
         return NULL;
@@ -1722,7 +1733,7 @@ GV_SQLEngine *sql_create(void *db)
 void sql_destroy(GV_SQLEngine *eng)
 {
     if (!eng) return;
-    if (sql_tls_err.eng == eng) sql_tls_err.eng = NULL;
+    if (sql_tls_err.serial == eng->serial) sql_tls_err.serial = 0;
     pthread_mutex_destroy(&eng->mutex);
     gv_free(eng);
 }
@@ -1787,8 +1798,14 @@ int sql_execute(GV_SQLEngine *engine, const char *query, GV_SQLResult *result)
         if (stmt->group_by_count == 0 && sel_has_agg && sel_has_plain && stmt->proj_count > 1) {
             sql_set_error(eng, "aggregate and non-aggregate columns cannot be mixed without GROUP BY");
             rc = -1;
-        } else if (stmt->has_ann && stmt->group_by_count == 0 && stmt->agg_kind == GV_SQL_AGG_NONE &&
-                   !(sel_has_agg && stmt->proj_count > 1)) {
+        } else if (stmt->has_order_ann && stmt->order_ann.query_dim != eng->db->dimension) {
+            sql_set_error(eng, "vector_distance query dimension does not match the table");
+            rc = -1;
+        } else if (stmt->has_ann && (stmt->group_by_count > 0 || sel_has_agg ||
+                                     stmt->agg_kind != GV_SQL_AGG_NONE)) {
+            sql_set_error(eng, "ANN cannot be combined with aggregates or GROUP BY");
+            rc = -1;
+        } else if (stmt->has_ann) {
             rc = sql_exec_ann(eng, stmt, result);
         } else {
             pthread_rwlock_rdlock(&eng->db->rwlock);
@@ -1853,12 +1870,12 @@ void sql_free_result(GV_SQLResult *result)
 const char *sql_last_error(const GV_SQLEngine *eng)
 {
     if (!eng) return "";
-    if (sql_tls_err.eng == eng) return sql_tls_err.msg;
+    if (sql_tls_err.serial == eng->serial) return sql_tls_err.msg;
     GV_SQLEngine *m = (GV_SQLEngine *)eng;
     pthread_mutex_lock(&m->mutex);
     memcpy(sql_tls_err.msg, m->last_error, GV_SQL_ERROR_SIZE);
     pthread_mutex_unlock(&m->mutex);
-    sql_tls_err.eng = eng;
+    sql_tls_err.serial = eng->serial;
     return sql_tls_err.msg;
 }
 

@@ -41,7 +41,8 @@ typedef enum {
     GV_HTTP_PUT = 2,
     GV_HTTP_DELETE = 3,
     GV_HTTP_OPTIONS = 4,
-    GV_HTTP_HEAD = 5
+    GV_HTTP_HEAD = 5,
+    GV_HTTP_UNKNOWN = 6     /**< Any other method; answered with 405. */
 } GV_HttpMethod;
 
 /**
