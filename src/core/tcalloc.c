@@ -113,7 +113,9 @@ static GV_Central     g_central[GV_TC_MAX_CLASSES];
 static int            g_inited; /* 0 until gv_tc_init runs; guarded by g_init_lock */
 static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t  g_tcache_key;
-static int            g_use_libc; /* GV_ALLOC=libc opt-out, decided once at init */
+static int            g_use_libc; /* routes new allocations to libc; atomic, flipped by gv_tc_set_enabled */
+/** @brief 1 while new allocations go to libc; frees always resolve ownership by registry tag. */
+static inline int gv_tc_libc(void) { return __atomic_load_n(&g_use_libc, __ATOMIC_RELAXED); }
 static int            g_check;    /* GV_TC_CHECK=1: poison + verify freed objects */
 static size_t         g_page;
 static uint32_t       g_epoch;
@@ -238,16 +240,17 @@ static void gv_tc_init(void) {
      * (-DGV_TCALLOC_DEFAULT_ON, set by the Makefile). GV_ALLOC=libc opts out at
      * runtime; GV_ALLOC=tc/gv/custom forces it on when compiled without the flag. */
 #ifdef GV_TCALLOC_DEFAULT_ON
-    g_use_libc = 0;
+    int use_libc = 0;
 #else
-    g_use_libc = 1;
+    int use_libc = 1;
 #endif
     const char *env = getenv("GV_ALLOC");
     if (env) {
-        if (strcmp(env, "libc") == 0) g_use_libc = 1;
+        if (strcmp(env, "libc") == 0) use_libc = 1;
         else if (strcmp(env, "tc") == 0 || strcmp(env, "gv") == 0 ||
-                 strcmp(env, "custom") == 0) g_use_libc = 0;
+                 strcmp(env, "custom") == 0) use_libc = 0;
     }
+    __atomic_store_n(&g_use_libc, use_libc, __ATOMIC_RELAXED);
     const char *chk = getenv("GV_TC_CHECK");
     if (chk && chk[0] == '1') g_check = 1;
     g_page = (size_t)sysconf(_SC_PAGESIZE);
@@ -474,7 +477,7 @@ static void *gv_tc_large_alloc(size_t size, int zero) {
 void *gv_tc_malloc(size_t size) {
     if (size == 0) return NULL;
     gv_tc_ensure();
-    if (g_use_libc) return malloc(size);
+    if (gv_tc_libc()) return malloc(size);
 
     if (size <= GV_TC_MAX_SMALL) {
         uint32_t k = (uint32_t)((size + GV_TC_ALIGN - 1) / GV_TC_ALIGN);
@@ -499,7 +502,7 @@ void *gv_tc_calloc(size_t nmemb, size_t size) {
     if (nmemb > SIZE_MAX / size) return NULL;
     size_t total = nmemb * size;
     gv_tc_ensure();
-    if (g_use_libc) return calloc(nmemb, size);
+    if (gv_tc_libc()) return calloc(nmemb, size);
     if (total > GV_TC_MAX_SMALL) return gv_tc_large_alloc(total, 1);
     void *p = gv_tc_malloc(total);
     if (p) memset(p, 0, total);
@@ -509,7 +512,7 @@ void *gv_tc_calloc(size_t nmemb, size_t size) {
 size_t gv_tc_usable_size(void *ptr) {
     if (!ptr) return 0;
     gv_tc_ensure();
-    uint8_t tag = g_use_libc ? 0 : gv_tc_tag(ptr);
+    uint8_t tag = gv_tc_tag(ptr);
     if (tag == 0) return GV_TC_USABLE(ptr);
     if (tag == GV_TC_TAG_LARGE) {
         GV_Slab *slab = (GV_Slab *)((uintptr_t)ptr & ~GV_TC_SLAB_MASK);
@@ -525,10 +528,6 @@ void gv_tc_free(void *ptr) {
      * them to libc rather than masking to a header on a possibly unmapped page.
      * The tag also carries the size class, so the small path reads no slab header. */
     uint8_t tag;
-    if (g_use_libc) {
-        free(ptr);
-        return;
-    }
     uintptr_t base = (uintptr_t)ptr & ~GV_TC_SLAB_MASK;
     uint32_t epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
     if (base == t_last_base && t_last_tag && t_last_epoch == epoch) {
@@ -611,7 +610,7 @@ void *gv_tc_realloc(void *ptr, size_t size) {
     if (size == 0) { gv_tc_free(ptr); return NULL; }
     gv_tc_ensure();
     /* A foreign pointer stays with libc so its allocator pairing is preserved. */
-    uint8_t tag = g_use_libc ? 0 : gv_tc_tag(ptr);
+    uint8_t tag = gv_tc_tag(ptr);
     if (tag == 0) return realloc(ptr, size);
 
     size_t old;
@@ -651,7 +650,6 @@ static inline void gv_tc_bump_epoch(int *bumped) {
 
 size_t gv_tc_release(void) {
     gv_tc_ensure();
-    if (g_use_libc) return 0;
     size_t released = 0;
     int bumped = 0;
 
@@ -719,12 +717,12 @@ size_t gv_tc_release(void) {
 
 int gv_tc_active(void) {
     gv_tc_ensure();
-    return !g_use_libc;
+    return !gv_tc_libc();
 }
 
 void gv_tc_set_enabled(int on) {
     gv_tc_ensure();
-    g_use_libc = on ? 0 : 1;
+    __atomic_store_n(&g_use_libc, on ? 0 : 1, __ATOMIC_RELAXED);
 }
 
 #endif /* GV_TC_FORCE_LIBC */

@@ -113,19 +113,19 @@ static int test_distance_null_vectors(void) {
     ASSERT(v != NULL, "vector creation");
     
     float dist = distance_euclidean(NULL, v);
-    ASSERT(dist < 0.0f, "euclidean with NULL first vector");
+    ASSERT(isnan(dist), "euclidean with NULL first vector");
     
     dist = distance_euclidean(v, NULL);
-    ASSERT(dist < 0.0f, "euclidean with NULL second vector");
+    ASSERT(isnan(dist), "euclidean with NULL second vector");
     
     dist = distance_cosine(NULL, v);
-    ASSERT(dist < -1.0f, "cosine with NULL first vector");
+    ASSERT(isnan(dist), "cosine with NULL first vector");
     
     dist = distance_dot_product(NULL, v);
-    ASSERT(dist < 0.0f, "dot product with NULL first vector");
+    ASSERT(isnan(dist), "dot product with NULL first vector");
     
     dist = distance_manhattan(NULL, v);
-    ASSERT(dist < 0.0f, "manhattan with NULL first vector");
+    ASSERT(isnan(dist), "manhattan with NULL first vector");
     
     vector_destroy(v);
     return 0;
@@ -141,7 +141,7 @@ static int test_distance_mismatched_dimensions(void) {
     ASSERT(v2 != NULL, "v2 creation");
     
     float dist = distance_euclidean(v1, v2);
-    ASSERT(dist < 0.0f, "euclidean with mismatched dimensions");
+    ASSERT(isnan(dist), "euclidean with mismatched dimensions");
     
     vector_destroy(v1);
     vector_destroy(v2);

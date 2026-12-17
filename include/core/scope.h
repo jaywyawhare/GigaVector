@@ -32,7 +32,12 @@ GV_Bytes gv_bytes_copy_heap(const void *data, size_t len);
 #endif
 
 GV_Arena *gv_tls_arena(void);
+/** @brief Drop every TLS arena allocation on this thread; prefer mark/rewind inside library code. */
 void      gv_tls_arena_reset(void);
+/** @brief Current TLS arena position; pass to gv_tls_arena_rewind to free only what was allocated after it. */
+size_t    gv_tls_arena_mark(void);
+/** @brief Rewind the TLS arena to @p mark, keeping allocations made before the mark valid (no-op if already below it). */
+void      gv_tls_arena_rewind(size_t mark);
 void     *gv_tls_alloc(size_t size, size_t alignment);
 void     *gv_tls_calloc(size_t nmemb, size_t size);
 void     *gv_tls_alloc_or_heap(size_t size, size_t alignment, int *on_heap);

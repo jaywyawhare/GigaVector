@@ -350,6 +350,34 @@ static void test_fork_safety(void) {
 }
 #endif
 
+static void test_flip_disabled(void) {
+    printf("== slab pointers stay valid after gv_tc_set_enabled(0) ==\n");
+    gv_tc_set_enabled(1);
+    unsigned char *small = (unsigned char *)gv_tc_malloc(48);
+    unsigned char *big = (unsigned char *)gv_tc_malloc(3u << 20);
+    unsigned char *grow = (unsigned char *)gv_tc_malloc(64);
+    CHECK(small && big && grow, "allocations before the flip");
+    if (!small || !big || !grow) { gv_tc_set_enabled(1); return; }
+    memset(small, 0x5a, 48);
+    memset(big, 0x6b, 4096);
+    memset(grow, 0x7c, 64);
+    gv_tc_set_enabled(0);
+    CHECK(gv_tc_usable_size(small) >= 48, "usable_size of a slab pointer while disabled");
+    CHECK(gv_tc_usable_size(big) >= (3u << 20), "usable_size of a large span while disabled");
+    unsigned char *g2 = (unsigned char *)gv_tc_realloc(grow, 100000);
+    int ok = g2 != NULL;
+    for (int i = 0; ok && i < 64; i++) if (g2[i] != 0x7c) ok = 0;
+    CHECK(ok, "realloc of a slab pointer while disabled keeps content");
+    gv_tc_free(small);
+    gv_tc_free(big);
+    gv_tc_free(g2);
+    void *libc_side = gv_tc_malloc(32);
+    CHECK(libc_side != NULL, "allocation while disabled");
+    gv_tc_set_enabled(1);
+    gv_tc_free(libc_side);
+    CHECK(1, "freeing across both flips survives");
+}
+
 int main(void) {
     gv_tc_set_enabled(1);
     printf("gv_tcalloc tests (active=%d)\n", gv_tc_active());
@@ -363,6 +391,7 @@ int main(void) {
     test_release_concurrent();
     test_large_realloc();
     test_large_cache_calloc();
+    test_flip_disabled();
 #ifndef _WIN32
     test_fork_safety();
 #endif

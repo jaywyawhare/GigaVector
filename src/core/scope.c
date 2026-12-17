@@ -51,9 +51,7 @@ GV_Arena *gv_tls_arena(void) {
         gv_free(arena);
         return NULL;
     }
-    /* Prevent growth: a growing arena would realloc its base and invalidate
-       all previously returned arena pointers held by the caller.  Oversized
-       requests simply fall back to heap via gv_tls_alloc_or_heap. */
+    /* Single fixed block: keeps per-thread memory bounded and makes mark/rewind a plain offset; oversized requests fall back to heap. */
     arena->flags |= GV_ARENA_STATIC;
     pthread_setspecific(gv_tls_arena_key, arena);
     pthread_once(&gv_tls_atexit_once, gv_tls_register_atexit);
@@ -228,6 +226,20 @@ void gv_tls_free_or_heap(void *ptr, int on_heap) {
 }
 
 #endif
+
+/** @brief Current TLS arena position, to hand to gv_tls_arena_rewind. */
+size_t gv_tls_arena_mark(void) {
+    GV_Arena *arena = gv_tls_arena();
+    return arena != NULL ? arena->offset : 0;
+}
+
+/** @brief Release TLS arena allocations made after @p mark; earlier ones stay valid. */
+void gv_tls_arena_rewind(size_t mark) {
+    GV_Arena *arena = gv_tls_arena();
+    if (arena != NULL && mark <= arena->offset) {
+        arena->offset = mark;
+    }
+}
 
 void gv_bytes_release(GV_Bytes *bytes) {
     if (bytes == NULL) {

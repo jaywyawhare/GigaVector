@@ -93,8 +93,10 @@ unsigned int cpu_detect_features(void) {
     if (eax >= 7) {
         cpuid(7, 0, &eax, &ebx, &ecx, &edx);
         if ((ebx & (1u <<  5)) && avx_os) features |= GV_CPU_FEATURE_AVX2;
-        /* AVX-512F also needs opmask (bit 5) + ZMM_Hi256 (bit 6) + Hi16_ZMM (bit 7) in XCR0. */
-        if ((ebx & (1u << 16)) && osxsave && ((xcr0 & 0xe6u) == 0xe6u))
+        /* GV_TARGET_AVX512 code is built for F+BW+DQ+VL, so report AVX512F only when all
+         * four are present, plus opmask/ZMM_Hi256/Hi16_ZMM state (XCR0 bits 5-7). */
+        const unsigned int avx512_bits = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+        if ((ebx & avx512_bits) == avx512_bits && osxsave && ((xcr0 & 0xe6u) == 0xe6u))
             features |= GV_CPU_FEATURE_AVX512F;
     }
 #endif /* GV_ARCH_X86 */
@@ -190,7 +192,13 @@ static long gv_cgroup_v1_cpus(void) {
 /** Uncached CPU-count probe behind gv_get_cpu_count. */
 static long gv_probe_cpu_count(void) {
 #ifdef _WIN32
-    return 1;
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (n == 0) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        n = si.dwNumberOfProcessors;
+    }
+    return n > 0 ? (long)n : 1;
 #else
     long ncpu = 0;
 #if defined(_SC_NPROCESSORS_ONLN)

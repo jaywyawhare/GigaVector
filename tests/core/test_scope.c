@@ -107,6 +107,29 @@ static int test_tls_arena_reuse(void) {
     return 0;
 }
 
+static int test_tls_arena_mark_rewind(void) {
+    gv_tls_arena_reset();
+    GV_Arena *a = gv_tls_arena();
+    ASSERT(a != NULL, "tls arena");
+    int *outer = (int *)gv_tls_alloc(sizeof(int), sizeof(int));
+    ASSERT(outer != NULL, "outer alloc");
+    *outer = 0x5a5a;
+    size_t mark = gv_tls_arena_mark();
+    ASSERT(mark == gv_arena_used(a), "mark is current offset");
+    int *inner = (int *)gv_tls_alloc(64 * sizeof(int), sizeof(int));
+    ASSERT(inner != NULL, "inner alloc");
+    memset(inner, 0xff, 64 * sizeof(int));
+    gv_tls_arena_rewind(mark);
+    ASSERT(gv_arena_used(a) == mark, "rewind restores offset");
+    ASSERT(*outer == 0x5a5a, "pre-mark allocation intact");
+    void *again = gv_tls_alloc(8, 8);
+    ASSERT(again != NULL && (char *)again >= (char *)(outer + 1), "post-rewind alloc does not overlap outer");
+    gv_tls_arena_reset();
+    gv_tls_arena_rewind(mark);
+    ASSERT(gv_arena_used(a) == 0, "rewind past a reset is a no-op");
+    return 0;
+}
+
 int main(void) {
     struct { const char *name; int (*fn)(void); } tests[] = {
         {"test_nested_arena_scopes", test_nested_arena_scopes},
@@ -114,6 +137,7 @@ int main(void) {
         {"test_with_db_scope", test_with_db_scope},
         {"test_bytes_heap_copy", test_bytes_heap_copy},
         {"test_tls_arena_reuse", test_tls_arena_reuse},
+        {"test_tls_arena_mark_rewind", test_tls_arena_mark_rewind},
     };
 
     int passed = 0;

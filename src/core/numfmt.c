@@ -55,6 +55,25 @@ static locale_t gv_c_locale(void) {
     return fresh;
 }
 
+#if defined(__GLIBC__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
+    defined(__OpenBSD__) || defined(__DragonFly__)
+#define GV_HAVE_STRTOD_L 1
+#endif
+
+#ifdef GV_HAVE_STRTOD_L
+/** @brief strtod() in the cached C locale via strtod_l, no per-call thread-locale switch. */
+double gv_strtod_c(const char *s, char **end) {
+    locale_t c = gv_c_locale();
+    return c ? strtod_l(s, end, c) : strtod(s, end);
+}
+
+/** @brief strtof() in the cached C locale via strtof_l. */
+float gv_strtof_c(const char *s, char **end) {
+    locale_t c = gv_c_locale();
+    return c ? strtof_l(s, end, c) : strtof(s, end);
+}
+#else
+/** @brief strtod() under a temporary uselocale() switch to the C locale. */
 double gv_strtod_c(const char *s, char **end) {
     locale_t c = gv_c_locale();
     locale_t old = c ? uselocale(c) : (locale_t)0;
@@ -63,6 +82,7 @@ double gv_strtod_c(const char *s, char **end) {
     return v;
 }
 
+/** @brief strtof() under a temporary uselocale() switch to the C locale. */
 float gv_strtof_c(const char *s, char **end) {
     locale_t c = gv_c_locale();
     locale_t old = c ? uselocale(c) : (locale_t)0;
@@ -70,9 +90,14 @@ float gv_strtof_c(const char *s, char **end) {
     if (c) uselocale(old);
     return v;
 }
+#endif
 
+/** @brief vsnprintf() in the C locale. */
 int gv_vsnprintf_c(char *buf, size_t cap, const char *fmt, va_list ap) {
     locale_t c = gv_c_locale();
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    if (c) return vsnprintf_l(buf, cap, c, fmt, ap);
+#endif
     locale_t old = c ? uselocale(c) : (locale_t)0;
     int n = vsnprintf(buf, cap, fmt, ap);
     if (c) uselocale(old);
