@@ -14,6 +14,10 @@
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
 #include "schema/metadata.h"
 #include "schema/vector.h"
 #include "specialized/binary_quant.h"
@@ -21,7 +25,7 @@
 #include "core/utils.h"
 
 #define GV_HNSW_MAGIC 0x57534E48u
-#define GV_HNSW_FORMAT 3u
+#define GV_HNSW_FORMAT 4u
 #define GV_HNSW_FORMAT_MIN 2u
 #define GV_HNSW_MAX_EF ((size_t)1 << 24)
 
@@ -1256,6 +1260,54 @@ int gv_hnsw_update(void *index_ptr, size_t node_index, const float *new_data, si
     return 0;
 }
 
+
+#define GV_HNSW_SECTION_ALIGN 4096u
+
+/** @brief Write @p n int32 values little-endian through a bounce buffer. */
+static int write_i32s(FILE *out, const int32_t *v, size_t n) {
+    uint8_t buf[4096];
+    while (n > 0) {
+        size_t k = n < sizeof(buf) / 4 ? n : sizeof(buf) / 4;
+        for (size_t j = 0; j < k; ++j) gv_put_u32(buf + 4 * j, (uint32_t)gv_hnsw_nb_load(&v[j]));
+        if (fwrite(buf, 4, k, out) != k) return -1;
+        v += k;
+        n -= k;
+    }
+    return 0;
+}
+
+/**
+ * @brief Format 4 body: node table, per-row metadata, raw neighbor slots, then the vectors of every
+ * storage row as one page-aligned block so a loader can map them instead of copying.
+ */
+static int hnsw_save_sections(const GV_HNSWIndex *index, FILE *out) {
+    const GV_SoAStorage *st = index->soa_storage;
+    size_t rows = soa_storage_count(st);
+    for (size_t i = 0; i < index->count; ++i)
+        if (write_u8(out, (uint8_t)index->nodes[i].level) != 0) return -1;
+    for (size_t i = 0; i < index->count; ++i)
+        if (write_u8(out, (uint8_t)(index->nodes[i].deleted ? 1 : 0)) != 0) return -1;
+    for (size_t i = 0; i < index->count; ++i)
+        if (write_u32(out, (uint32_t)index->nodes[i].vector_index) != 0) return -1;
+    for (size_t r = 0; r < rows; ++r)
+        if (write_metadata(out, soa_storage_get_metadata(st, r)) != 0) return -1;
+    for (size_t i = 0; i < index->count; ++i)
+        if (write_i32s(out, nb_begin(index, i, 0), nb_slots_for_level(index, index->nodes[i].level)) != 0)
+            return -1;
+
+    long pos = ftell(out);
+    uint32_t pad = pos < 0 ? 0u : (uint32_t)((GV_HNSW_SECTION_ALIGN - ((size_t)pos + 4u) % GV_HNSW_SECTION_ALIGN) %
+                                             GV_HNSW_SECTION_ALIGN);
+    static const uint8_t zeros[GV_HNSW_SECTION_ALIGN];
+    if (write_u32(out, pad) != 0 || fwrite(zeros, 1, pad, out) != pad) return -1;
+    for (size_t r = 0, n = 0; r < rows; r += n) {
+        const float *run = soa_storage_run(st, r, &n);
+        if (n > rows - r) n = rows - r;
+        if (write_floats(out, run, n * index->dimension) != 0) return -1;
+    }
+    return 0;
+}
+
 int gv_hnsw_save(const void *index_ptr, FILE *out, uint32_t version) {
     if (!index_ptr || !out) return -1;
     (void)hnsw_link_all((GV_HNSWIndex *)(uintptr_t)index_ptr, 1);
@@ -1285,6 +1337,7 @@ int gv_hnsw_save(const void *index_ptr, FILE *out, uint32_t version) {
     if (modern && write_u32(out, (uint32_t)(index->quant_rerank > UINT32_MAX ? UINT32_MAX : index->quant_rerank)) != 0)
         return -1;
     if (modern && write_u64(out, (uint64_t)soa_storage_count(index->soa_storage)) != 0) return -1;
+    if (modern) return hnsw_save_sections(index, out);
 
     for (size_t i = 0; i < index->count; ++i) {
         if (write_u32(out, (uint32_t)index->nodes[i].level) != 0) return -1;
@@ -1322,6 +1375,141 @@ static int hnsw_pad_rows(GV_SoAStorage *st, size_t target, const float *zero) {
         if (vi == (size_t)-1 || soa_storage_mark_deleted(st, vi) != 0) return -1;
     }
     return 0;
+}
+
+
+/** @brief Map the next @p rows vectors of @p in into empty storage @p st; -1 when mapping is unavailable, -2 on a hard failure. */
+static int hnsw_map_rows(GV_SoAStorage *st, FILE *in, size_t rows) {
+#if !defined(_WIN32) && GV_LITTLE_ENDIAN
+    int fd = fileno(in);
+    long off = ftell(in);
+    long page = sysconf(_SC_PAGESIZE);
+    if (fd < 0 || off < 0 || page <= 0 || off % page != 0) return -1;
+    if (st->dimension > SIZE_MAX / sizeof(float) / rows) return -2;
+    size_t len = rows * st->dimension * sizeof(float);
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || (uint64_t)sb.st_size < (uint64_t)off + len || len > (size_t)LONG_MAX - (size_t)off)
+        return -1;
+    void *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, (off_t)off);
+    if (m == MAP_FAILED) return -1;
+#ifdef MADV_POPULATE_READ
+    (void)madvise(m, len, MADV_POPULATE_READ);
+#endif
+    if (soa_storage_adopt_rows(st, (float *)m, rows, m, len) != 0) return -2;
+    return fseek(in, off + (long)len, SEEK_SET) == 0 ? 0 : -2;
+#else
+    (void)st;
+    (void)in;
+    (void)rows;
+    return -1;
+#endif
+}
+
+/** @brief Load a format 4 body (see hnsw_save_sections) into the empty index @p h. */
+static int hnsw_load_sections(GV_HNSWIndex *h, FILE *in, size_t count, size_t rows) {
+    GV_SoAStorage *st = h->soa_storage;
+    size_t base = soa_storage_count(st), dim = h->dimension;
+    int rc = -1;
+    uint8_t *lev = (uint8_t *)gv_alloc(count ? count : 1);
+    uint8_t *del = (uint8_t *)gv_alloc(count ? count : 1);
+    uint32_t *row = (uint32_t *)gv_alloc((count ? count : 1) * sizeof(uint32_t));
+    GV_Metadata **meta = (GV_Metadata **)gv_calloc(rows ? rows : 1, sizeof(GV_Metadata *));
+    float *vd = NULL;
+    if (!lev || !del || !row || !meta) goto out;
+    if (count > 0 && (fread(lev, 1, count, in) != count || fread(del, 1, count, in) != count ||
+                      fread(row, sizeof(uint32_t), count, in) != count))
+        goto out;
+    for (size_t i = 0; i < count; ++i) {
+        row[i] = gv_get_u32((const uint8_t *)&row[i]);
+        if (lev[i] > h->maxLevel || del[i] > 1 || row[i] >= rows) goto out;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        GV_Vector tmp = {.data = NULL, .dimension = dim, .metadata = NULL};
+        int bad = read_metadata_into_vector(in, &tmp) != 0;
+        meta[r] = tmp.metadata;
+        if (bad) goto out;
+    }
+
+    if (count > 0 && hnsw_grow_nodes(h, count) != 0) goto out;
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        h->offsets[i] = total;
+        total += nb_slots_for_level(h, lev[i]);
+    }
+    if (total > h->neighbors_capacity) {
+        int32_t *nb = (int32_t *)gv_realloc(h->neighbors, total * sizeof(int32_t));
+        if (!nb) goto out;
+        h->neighbors = nb;
+        h->neighbors_capacity = total;
+    }
+    if (total > 0 && fread(h->neighbors, sizeof(int32_t), total, in) != total) goto out;
+    for (size_t k = 0; k < total; ++k) h->neighbors[k] = (int32_t)gv_get_u32((const uint8_t *)&h->neighbors[k]);
+    h->neighbors_size = total;
+
+    uint32_t pad = 0;
+    if (read_u32(in, &pad) != 0 || pad >= GV_HNSW_SECTION_ALIGN || fseek(in, (long)pad, SEEK_CUR) != 0) goto out;
+    int mapped = base == 0 && rows > 0 ? hnsw_map_rows(st, in, rows) : -1;
+    if (mapped == -2) goto out;
+    if (mapped != 0) {
+        vd = (float *)gv_alloc(dim * sizeof(float));
+        if (!vd) goto out;
+        for (size_t r = 0; r < rows; ++r)
+            if (read_floats(in, vd, dim) != 0 || soa_storage_add(st, vd, NULL) != base + r) goto out;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        if (meta[r] && soa_storage_update_metadata(st, base + r, meta[r]) != 0) goto out;
+        meta[r] = NULL;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        size_t vi = base + row[i];
+        if (vi < h->node_of_vec_cap && h->node_of_vec[vi] != SIZE_MAX) goto out;
+        GV_HNSWNode *nd = &h->nodes[i];
+        nd->vector_index = vi;
+        nd->vec = soa_storage_get_data(st, vi);
+        nd->level = lev[i];
+        nd->deleted = 0;
+        nd->binary_vector = NULL;
+        if (!nd->vec || hnsw_map_vec(h, vi, i) != 0) goto out;
+        if (h->use_binary_quant && !(nd->binary_vector = binary_quantize(nd->vec, dim))) goto out;
+        h->count = i + 1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t l = 0; l <= lev[i]; ++l) {
+            int32_t *slot = nb_begin(h, i, l);
+            size_t mx = max_nb_at_level(h, l), w = 0;
+            for (size_t j = 0; j < mx; ++j) {
+                int32_t v = slot[j];
+                if (v < 0) continue;
+                if ((size_t)v >= count) goto out;
+                if ((size_t)v != i && lev[v] >= l) slot[w++] = v;
+            }
+            for (; w < mx; ++w) slot[w] = -1;
+        }
+        if (del[i]) {
+            h->nodes[i].deleted = 1;
+            soa_storage_mark_deleted(st, h->nodes[i].vector_index);
+        }
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        size_t vi = base + r;
+        if (vi >= h->node_of_vec_cap || h->node_of_vec[vi] == SIZE_MAX) soa_storage_mark_deleted(st, vi);
+    }
+    rc = 0;
+
+out:
+    if (meta) {
+        for (size_t r = 0; r < rows; ++r) {
+            GV_Vector tmp = {.data = NULL, .dimension = dim, .metadata = meta[r]};
+            if (meta[r]) vector_clear_metadata(&tmp);
+        }
+    }
+    gv_free(meta);
+    gv_free(vd);
+    gv_free(row);
+    gv_free(del);
+    gv_free(lev);
+    return rc;
 }
 
 int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
@@ -1373,6 +1561,13 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
     if (!idx) return -1;
     GV_HNSWIndex *hnsw = (GV_HNSWIndex *)idx;
 
+    if (modern && fmt >= 4) {
+        if (hnsw_load_sections(hnsw, in, (size_t)count, (size_t)rows) != 0) {
+            gv_hnsw_destroy(idx);
+            return -1;
+        }
+        goto finish;
+    }
     if (count == 0) { *index_ptr = idx; return 0; }
     if (hnsw_grow_nodes(hnsw, (size_t)count) != 0) { gv_hnsw_destroy(idx); return -1; }
 
@@ -1441,6 +1636,11 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
 
     gv_free(nbuf);
     nbuf = NULL;
+finish:
+    if (hnsw->count == 0) {
+        *index_ptr = idx;
+        return 0;
+    }
     if (entry_point_idx == UINT64_MAX) entry_point_idx = 0;
     hnsw->entry_point = (size_t)entry_point_idx;
     for (size_t i = 0; i < hnsw->count; ++i) {

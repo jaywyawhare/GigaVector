@@ -2,7 +2,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
-#ifdef __linux__
+#ifndef _WIN32
 #include <sys/mman.h>
 #endif
 #include "storage/soa_storage.h"
@@ -33,20 +33,34 @@ static void soa_free(GV_SoAStorage *storage, void *ptr) {
     gv_pool_free(db, ptr);
 }
 
+#define SOA_ROW_META (sizeof(GV_Metadata *) + 3 * sizeof(uint64_t) + sizeof(uint8_t))
+
 /** @brief Bytes needed for a segment of @p rows rows, or 0 on overflow. */
 static size_t soa_segment_bytes(size_t rows, size_t dim) {
-    const size_t per_row_meta = sizeof(GV_Metadata *) + 3 * sizeof(uint64_t) + sizeof(uint8_t);
     if (dim > SIZE_MAX / sizeof(float) / rows) return 0;
     size_t vec = rows * dim * sizeof(float);
-    if (rows > (SIZE_MAX - vec - GV_SOA_VEC_ALIGN) / per_row_meta) return 0;
-    return GV_SOA_VEC_ALIGN + vec + rows * per_row_meta;
+    if (rows > (SIZE_MAX - vec - GV_SOA_VEC_ALIGN) / SOA_ROW_META) return 0;
+    return GV_SOA_VEC_ALIGN + vec + rows * SOA_ROW_META;
 }
+
+static void soa_segment_carve(GV_SoASegment *g, char *p, size_t rows);
 
 /** @brief Carve the per-row arrays of a segment out of @p base. */
 static void soa_segment_layout(GV_SoASegment *g, void *base, size_t rows, size_t dim) {
     g->base = base;
     g->data = soa_align_data(base);
-    char *p = (char *)(g->data + rows * dim);
+    soa_segment_carve(g, (char *)(g->data + rows * dim), rows);
+}
+
+/** @brief Lay out a segment whose vectors stay at @p data; @p base holds only the per-row fields. */
+static void soa_segment_layout_external(GV_SoASegment *g, void *base, float *data, size_t rows) {
+    g->base = base;
+    g->data = data;
+    soa_segment_carve(g, (char *)base, rows);
+}
+
+/** @brief Carve the per-row fields of a @p rows row segment starting at @p p. */
+static void soa_segment_carve(GV_SoASegment *g, char *p, size_t rows) {
     g->metadata = (GV_Metadata **)p;
     p += rows * sizeof(GV_Metadata *);
     g->insert_timestamps = (uint64_t *)p;
@@ -221,7 +235,59 @@ void soa_storage_destroy(GV_SoAStorage *storage) {
         gv_free(d);
         d = prev;
     }
+#ifndef _WIN32
+    if (storage->map_len > 0) munmap(storage->map_base, storage->map_len);
+#endif
     gv_free(storage);
+}
+
+/** @brief Give segment @p j (of @p rows rows) the vectors at @p at, in place when it is mappable. */
+static int soa_adopt_segment(GV_SoAStorage *st, size_t j, size_t rows, size_t n, float *at) {
+    int in_place = st->map_len > 0 && n == rows && ((uintptr_t)at & (GV_SOA_VEC_ALIGN - 1)) == 0;
+    GV_SoASegment *g = &st->segs[j];
+    int exists = j < st->seg_count;
+    if (in_place) {
+        void *meta = soa_alloc(st, rows * SOA_ROW_META);
+        if (meta == NULL) return -1;
+        if (exists) soa_free(st, g->base);
+        soa_segment_layout_external(g, meta, at, rows);
+    } else {
+        if (!exists) {
+            void *base = soa_alloc(st, soa_segment_bytes(rows, st->dimension));
+            if (base == NULL) return -1;
+            soa_segment_layout(g, base, rows, st->dimension);
+        }
+        memcpy(g->data, at, n * st->dimension * sizeof(float));
+    }
+    soa_segment_clear_rows(g, rows);
+    if (!exists) {
+        st->seg_count = j + 1;
+        st->capacity += rows;
+    }
+    return 0;
+}
+
+int soa_storage_adopt_rows(GV_SoAStorage *storage, float *src, size_t rows, void *map_base, size_t map_len) {
+    if (storage == NULL || storage->count != 0 || storage->map_len != 0 || (rows > 0 && src == NULL)) {
+#ifndef _WIN32
+        if (map_len > 0) munmap(map_base, map_len);
+#endif
+        return -1;
+    }
+    storage->map_base = map_base;
+    storage->map_len = map_len;
+    uint64_t now = gv_time_now_ms();
+    size_t dim = storage->dimension;
+    for (size_t j = 0, start = 0; start < rows; ++j) {
+        size_t seg_rows = soa_storage_segment_rows(storage, j);
+        size_t n = rows - start < seg_rows ? rows - start : seg_rows;
+        if (j >= storage->seg_count && soa_dir_reserve(storage, j + 1) != 0) return -1;
+        if (soa_adopt_segment(storage, j, seg_rows, n, src + start * dim) != 0) return -1;
+        for (size_t r = 0; r < n; ++r) storage->segs[j].insert_timestamps[r] = now;
+        start += n;
+        storage->count = start;
+    }
+    return 0;
 }
 
 size_t soa_storage_add(GV_SoAStorage *storage, const float *data, GV_Metadata *metadata) {

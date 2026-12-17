@@ -52,6 +52,8 @@ typedef struct {
     size_t seg_count;              /**< Allocated segments. */
     void *dir;                     /**< Current directory block; older blocks chained from it. */
     struct GV_Database *owner_db;  /**< When set, segment allocations use gv_db_alloc. */
+    void *map_base;                /**< Private file mapping some segments' vectors live in, or NULL. */
+    size_t map_len;                /**< Length of map_base, unmapped on destroy. */
 } GV_SoAStorage;
 
 static inline unsigned soa__log2(size_t x) {
@@ -157,6 +159,15 @@ void soa_storage_bind_database(GV_SoAStorage *storage, struct GV_Database *db);
  * @param storage Storage to destroy; safe to call with NULL.
  */
 void soa_storage_destroy(GV_SoAStorage *storage);
+
+/**
+ * @brief Fill an empty storage with @p rows rows whose vectors are the rows x dimension floats at @p src.
+ *
+ * Full, 64-byte aligned segments keep their vectors in place at @p src; the rest are copied. When
+ * @p map_len is nonzero, @p map_base is a private mapping covering @p src that the storage owns from
+ * then on (unmapped on destroy, also on failure). Rows start live with no metadata.
+ */
+int soa_storage_adopt_rows(GV_SoAStorage *storage, float *src, size_t rows, void *map_base, size_t map_len);
 
 /**
  * @brief Add a vector to the storage.

@@ -8,6 +8,7 @@
 #include "index/hnsw_filtered.h"
 #include "core/id_bitmap.h"
 #include "storage/soa_storage.h"
+#include "schema/metadata.h"
 #include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
@@ -547,6 +548,107 @@ static int test_hnsw_save_load_keeps_ids(void) {
     return 0;
 }
 
+/** @brief Load @p path through a real file (mmap) or a memory stream (copy fallback). */
+static void *load_fmt4(const char *path, const char *buf, size_t len, size_t dim, GV_SoAStorage *st) {
+    FILE *f = buf ? fmemopen((void *)buf, len, "rb") : fopen(path, "rb");
+    if (!f) return NULL;
+    void *idx = NULL;
+    if (gv_hnsw_load(&idx, f, dim, 7, st) != 0) idx = NULL;
+    fclose(f);
+    return idx;
+}
+
+/** Format 4 round trip across several storage segments, via mmap and via the copy fallback. */
+static int test_hnsw_format4_mapped_and_copied(void) {
+    const size_t dim = 1024, n = 5000;
+    char path[256];
+    if (gv_test_make_temp_path(path, sizeof(path), "gv_hnsw_fmt4", ".bin") != 0) return 0;
+    GV_HNSWConfig cfg = {0};
+    cfg.M = 8;
+    cfg.efConstruction = 32;
+    GV_SoAStorage *st = soa_storage_create(dim, 0);
+    void *idx = gv_hnsw_create(dim, &cfg, st);
+    ASSERT(st && idx, "fmt4: create");
+    float *v = (float *)malloc(n * dim * sizeof(float));
+    ASSERT(v != NULL, "fmt4: alloc");
+    unsigned int seed = 3;
+    for (size_t i = 0; i < n; ++i) {
+        fill_random(v + i * dim, dim, &seed);
+        GV_Vector gv = {.dimension = dim, .data = v + i * dim, .metadata = NULL};
+        char val[32];
+        snprintf(val, sizeof(val), "r%zu", i);
+        if (i % 7 == 0) ASSERT(vector_set_metadata(&gv, "tag", val) == 0, "fmt4: metadata");
+        if (i % 7 == 0) ASSERT(vector_set_metadata(&gv, "k2", "x") == 0, "fmt4: metadata 2");
+        ASSERT(gv_hnsw_insert(idx, &gv) == 0, "fmt4: insert");
+    }
+    for (size_t i = 10; i < 20; ++i) ASSERT(gv_hnsw_delete_by_vector_index(idx, i) == 0, "fmt4: delete");
+
+    FILE *f = fopen(path, "wb");
+    ASSERT(f != NULL, "fmt4: open");
+    ASSERT(gv_hnsw_save(idx, f, 7) == 0, "fmt4: save");
+    fclose(f);
+    f = fopen(path, "rb");
+    ASSERT(f != NULL, "fmt4: reopen");
+    fseek(f, 0, SEEK_END);
+    size_t len = (size_t)ftell(f);
+    rewind(f);
+    char *buf = (char *)malloc(len);
+    ASSERT(buf && fread(buf, 1, len, f) == len, "fmt4: slurp");
+    fclose(f);
+
+    for (int mode = 0; mode < 2; ++mode) {
+        GV_SoAStorage *st2 = soa_storage_create(dim, 0);
+        void *loaded = load_fmt4(path, mode ? buf : NULL, len, dim, st2);
+        ASSERT(loaded != NULL, "fmt4: load");
+        ASSERT(soa_storage_count(st2) == n, "fmt4: rows restored");
+        for (size_t i = 0; i < n; i += 97)
+            ASSERT(memcmp(soa_storage_get_data(st2, i), v + i * dim, dim * sizeof(float)) == 0, "fmt4: row bytes");
+        for (size_t i = 0; i < n; i += 7) {
+            GV_Vector mv = {.dimension = dim, .metadata = soa_storage_get_metadata(st2, i)};
+            char val[32];
+            snprintf(val, sizeof(val), "r%zu", i);
+            const char *tag = vector_get_metadata(&mv, "tag");
+            ASSERT(tag && strcmp(tag, val) == 0 && vector_get_metadata(&mv, "k2"), "fmt4: metadata restored");
+        }
+        ASSERT(soa_storage_get_metadata(st2, 1) == NULL, "fmt4: rows without metadata stay bare");
+        for (size_t i = 0; i < n; i += 211) {
+            GV_Vector q = {.dimension = dim, .data = v + i * dim, .metadata = NULL};
+            GV_SearchResult res[5], want[5];
+            int got = gv_hnsw_search(loaded, &q, 5, res, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+            int exp = gv_hnsw_search(idx, &q, 5, want, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+            ASSERT(got == 5 && exp == 5, "fmt4: search");
+            for (int r = 0; r < 5; ++r)
+                ASSERT(res[r].id == want[r].id && res[r].distance == want[r].distance, "fmt4: same hits as before save");
+            free_hits(res, got);
+            free_hits(want, exp);
+        }
+        ASSERT(gv_hnsw_delete_by_vector_index(loaded, 15) != 0, "fmt4: tombstone kept");
+        ASSERT(gv_hnsw_update_by_vector_index(loaded, 4000, v, dim) == 0, "fmt4: update a loaded row");
+        ASSERT(memcmp(soa_storage_get_data(st2, 4000), v, dim * sizeof(float)) == 0, "fmt4: update visible");
+        float extra[1024];
+        fill_random(extra, dim, &seed);
+        ASSERT(gv_hnsw_insert_raw(loaded, extra, dim) == 0, "fmt4: insert after load");
+        ASSERT(soa_storage_count(st2) == n + 1, "fmt4: append after loaded rows");
+        gv_hnsw_destroy(loaded);
+        soa_storage_destroy(st2);
+    }
+
+    GV_SoAStorage *st3 = soa_storage_create(dim, 0);
+    void *again = load_fmt4(path, NULL, 0, dim, st3);
+    ASSERT(again != NULL, "fmt4: reload after private writes");
+    ASSERT(memcmp(soa_storage_get_data(st3, 4000), v + 4000 * dim, dim * sizeof(float)) == 0,
+           "fmt4: writes to a mapped row never reach the file");
+    gv_hnsw_destroy(again);
+    soa_storage_destroy(st3);
+
+    remove(path);
+    free(buf);
+    free(v);
+    gv_hnsw_destroy(idx);
+    soa_storage_destroy(st);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_hnsw_basic_insert_search();
@@ -556,6 +658,7 @@ int main(void) {
     rc |= test_hnsw_filtered_fills_k();
     rc |= test_hnsw_range_search();
     rc |= test_hnsw_persistence();
+    rc |= test_hnsw_format4_mapped_and_copied();
     rc |= test_hnsw_all_distances();
     rc |= test_hnsw_non_euclidean_batch_metrics();
     rc |= test_hnsw_deletes_survive_reload();
