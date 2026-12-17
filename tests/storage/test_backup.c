@@ -198,7 +198,7 @@ static int test_encrypted_backup_salt(void) {
     ASSERT(fread(ha, 1, 25, fa) == 25, "read bakA header"); fclose(fa);
     FILE *fb = fopen(bakB, "rb"); ASSERT(fb != NULL, "open bakB");
     ASSERT(fread(hb, 1, 25, fb) == 25, "read bakB header"); fclose(fb);
-    ASSERT(memcmp(ha, "GVBKENC4", 8) == 0, "backup uses V4 (random-salt, self-describing AEAD) magic");
+    ASSERT(memcmp(ha, "GVBKENC5", 8) == 0, "backup uses V5 (chunk-bound AEAD) magic");
     ASSERT(memcmp(ha + 8, hb + 8, 16) != 0, "per-backup salts differ for same passphrase");
     /* The on-disk AEAD tag must equal this build's preferred AEAD: GCM when
      * OpenSSL is present, else CBC encrypt-then-MAC. Both restore below. */
@@ -504,7 +504,7 @@ static int test_incremental_updates_deletes_encrypted(void) {
     char magic[8];
     ASSERT(fread(magic, 1, 8, f) == 8, "read incr magic");
     fclose(f);
-    ASSERT(memcmp(magic, "GVBKENC4", 8) == 0, "incremental is encrypted");
+    ASSERT(memcmp(magic, "GVBKENC5", 8) == 0, "incremental is encrypted");
 
     GV_RestoreOptions ro;
     restore_options_init(&ro);
@@ -576,9 +576,58 @@ static int test_compression_roundtrip_or_reject(void) {
     return 0;
 }
 
+/** @brief A V5 backup with a replayed trailing chunk must not restore. */
+static int test_encrypted_backup_rejects_extra_chunk(void) {
+    char srcdb[512], bak[512], restored[512];
+    ASSERT(gv_test_make_temp_path(srcdb, sizeof(srcdb), "gv_encx_src", ".db") == 0, "src path");
+    ASSERT(gv_test_make_temp_path(bak, sizeof(bak), "gv_encx", ".bak") == 0, "bak path");
+    ASSERT(gv_test_make_temp_path(restored, sizeof(restored), "gv_encx_rst", ".db") == 0, "restore path");
+    remove(srcdb); remove(bak); remove(restored);
+
+    GV_Database *db = db_open(srcdb, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open source db");
+    float v[4] = {1, 0, 0, 0};
+    ASSERT(db_add_vector(db, v, 4) == 0, "add vector");
+    GV_BackupOptions opts;
+    backup_options_init(&opts);
+    opts.encryption_key = "k";
+    GV_BackupResult *r = backup_create(db, bak, &opts, NULL, NULL);
+    ASSERT(r && r->success, "encrypted backup succeeds");
+    backup_result_free(r);
+    db_close(db);
+
+    FILE *f = fopen(bak, "rb");
+    ASSERT(f != NULL, "open backup");
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    ASSERT(len > 29, "backup has a chunk");
+    unsigned char *buf = malloc((size_t)len);
+    ASSERT(buf && fread(buf, 1, (size_t)len, f) == (size_t)len, "read backup");
+    fclose(f);
+    size_t first = 25 + 4 + ((size_t)buf[25] | (size_t)buf[26] << 8 | (size_t)buf[27] << 16 | (size_t)buf[28] << 24);
+    ASSERT(first <= (size_t)len, "first chunk fits");
+    f = fopen(bak, "ab");
+    ASSERT(f != NULL, "append backup");
+    ASSERT(fwrite(buf + 25, 1, first - 25, f) == first - 25, "duplicate first chunk");
+    fclose(f);
+    free(buf);
+
+    GV_RestoreOptions ropts;
+    restore_options_init(&ropts);
+    ropts.decryption_key = "k";
+    ropts.overwrite = 1;
+    GV_BackupResult *rr = backup_restore(bak, restored, &ropts, NULL, NULL);
+    ASSERT(!rr || !rr->success, "restore rejects a replayed chunk");
+    backup_result_free(rr);
+    remove(srcdb); remove(bak); remove(restored);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing encrypted backup salt...",        test_encrypted_backup_salt},
+        {"Testing encrypted extra chunk...",        test_encrypted_backup_rejects_extra_chunk},
         {"Testing tombstones survive merge...",     test_tombstones_survive_merge_restore},
         {"Testing restore drops stale sidecars...", test_restore_overwrite_drops_stale_sidecars},
         {"Testing short backup rejected...",        test_restore_rejects_short_backup},

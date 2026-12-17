@@ -73,6 +73,7 @@ typedef struct {
     size_t          qlen;
     int             fd;
     int             stop;
+    int             inited;  /**< mu and cv initialised */
 } RaftPeer;
 
 typedef struct ClusterProposal {
@@ -234,6 +235,10 @@ GV_Cluster *cluster_create(const GV_ClusterConfig *config) {
     if (pthread_rwlock_init(&cluster->rwlock, NULL) != 0) goto fail_mgr;
     if (pthread_mutex_init(&cluster->state_mutex, NULL) != 0) goto fail_rw;
     if (pthread_cond_init(&cluster->ready_cond, NULL) != 0) goto fail_state;
+    if (pthread_mutex_init(&cluster->raft_lock, NULL) != 0) {
+        pthread_cond_destroy(&cluster->ready_cond);
+        goto fail_state;
+    }
 
     const char *secret = getenv("GV_CLUSTER_SECRET");
     if (secret && secret[0]) cluster_set_secret(cluster, secret);
@@ -277,6 +282,7 @@ void cluster_destroy(GV_Cluster *cluster) {
     }
 
     pthread_cond_destroy(&cluster->ready_cond);
+    pthread_mutex_destroy(&cluster->raft_lock);
     pthread_mutex_destroy(&cluster->state_mutex);
     pthread_rwlock_destroy(&cluster->rwlock);
 
@@ -869,7 +875,7 @@ static void raft_peers_stop(GV_Cluster *c) {
     for (size_t i = 0; i < c->raft_n; i++) {
         RaftPeer *p = &c->raft_peers[i];
         if (p->started) pthread_join(p->thread, NULL);
-        if ((int)i != c->raft_my_index || p->started) {
+        if (p->inited) {
             raft_peer_free_queue(p->head);
             pthread_cond_destroy(&p->cv);
             pthread_mutex_destroy(&p->mu);
@@ -893,13 +899,11 @@ static void cluster_raft_shutdown(GV_Cluster *c) {
     pthread_mutex_lock(&c->raft_lock);
     raft_destroy(c->raft);
     c->raft = NULL;
-    pthread_mutex_unlock(&c->raft_lock);
-    pthread_mutex_destroy(&c->raft_lock);
-
     for (size_t i = 0; i < c->raft_n; i++) gv_free(c->raft_addrs[i]);
     gv_free(c->raft_addrs);
     c->raft_addrs = NULL;
     c->raft_n = 0;
+    pthread_mutex_unlock(&c->raft_lock);
 
     if (c->raft_log) { raft_log_close(c->raft_log); c->raft_log = NULL; }
 }
@@ -947,6 +951,7 @@ int cluster_enable_raft(GV_Cluster *cluster, const char *const *addrs,
         raft_resolve_ip(p->host, p->ip, sizeof(p->ip));
         pthread_mutex_init(&p->mu, NULL);
         pthread_cond_init(&p->cv, NULL);
+        p->inited = 1;
     }
 
     if (cluster->config.raft_data_dir) {
@@ -1014,13 +1019,11 @@ int cluster_enable_raft(GV_Cluster *cluster, const char *const *addrs,
         p->started = 1;
     }
 
-    pthread_mutex_init(&cluster->raft_lock, NULL);
     shard_rpc_set_raft_handler_ex(cluster->rpc_server, cluster_raft_recv, cluster);
     atomic_store(&cluster->raft_running, 1);
     if (pthread_create(&cluster->raft_thread, NULL, raft_thread_func, cluster) != 0) {
         atomic_store(&cluster->raft_running, 0);
         shard_rpc_set_raft_handler_ex(cluster->rpc_server, NULL, NULL);
-        pthread_mutex_destroy(&cluster->raft_lock);
         cluster_raft_abort(cluster);
         return -1;
     }
@@ -1028,17 +1031,17 @@ int cluster_enable_raft(GV_Cluster *cluster, const char *const *addrs,
 }
 
 int cluster_raft_leader(GV_Cluster *cluster) {
-    if (!cluster || !cluster->raft) return -1;
+    if (!cluster) return -1;
     pthread_mutex_lock(&cluster->raft_lock);
-    int leader = raft_leader_id(cluster->raft);
+    int leader = cluster->raft ? raft_leader_id(cluster->raft) : -1;
     pthread_mutex_unlock(&cluster->raft_lock);
     return leader;
 }
 
 int cluster_is_raft_leader(GV_Cluster *cluster) {
-    if (!cluster || !cluster->raft) return 0;
+    if (!cluster) return 0;
     pthread_mutex_lock(&cluster->raft_lock);
-    int is_leader = raft_role(cluster->raft) == GV_RAFT_LEADER;
+    int is_leader = cluster->raft && raft_role(cluster->raft) == GV_RAFT_LEADER;
     pthread_mutex_unlock(&cluster->raft_lock);
     return is_leader;
 }
@@ -1070,18 +1073,19 @@ static int cluster_propose_and_wait(GV_Cluster *c, ClusterProposal *props, size_
 
     uint64_t deadline = mono_ms() + CLUSTER_COMMIT_WAIT_MS;
     for (;;) {
-        int rc = 0;
+        int rc = 0, unknown = 0;
         pthread_mutex_lock(&c->raft_lock);
         for (size_t i = 0; i < n && rc == 0; i++) {
             if (props[i].state < 0) { rc = -1; break; }
             if (props[i].state == 0) { rc = 1; break; }
             uint64_t idx = props[i].index;
-            if (idx <= raft_snapshot_index(c->raft)) continue;
+            if (idx < raft_snapshot_index(c->raft)) { unknown = 1; continue; }
             uint64_t t = raft_log_term_at(c->raft, idx);
             if (t != props[i].term) rc = -1;
             else if (raft_commit_index(c->raft) < idx) rc = 1;
         }
         pthread_mutex_unlock(&c->raft_lock);
+        if (rc == 0 && unknown) return 1;
         if (rc <= 0) return rc;
         if (mono_ms() >= deadline) {
             pthread_mutex_lock(&c->raft_lock);
@@ -1129,9 +1133,13 @@ int cluster_shard_owner(GV_Cluster *cluster, uint64_t shard_id) {
 
 int cluster_shard_route(GV_Cluster *cluster, uint64_t shard_id, char *addr, size_t addr_sz) {
     if (addr && addr_sz) addr[0] = '\0';
-    if (!cluster || !cluster->raft) return -1;
+    if (!cluster) return -1;
     int owner = -1;
     pthread_mutex_lock(&cluster->raft_lock);
+    if (!cluster->raft) {
+        pthread_mutex_unlock(&cluster->raft_lock);
+        return -1;
+    }
     int found;
     size_t at = placement_find(cluster, shard_id, &found);
     if (found) owner = cluster->placement[at].node;

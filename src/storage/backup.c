@@ -57,6 +57,8 @@
 #define BACKUP_ENC_MAGIC_V2  "GVBKENC2"
 #define BACKUP_ENC_MAGIC_V3  "GVBKENC3"
 #define BACKUP_ENC_MAGIC_V4  "GVBKENC4"
+#define BACKUP_ENC_MAGIC_V5  "GVBKENC5"
+#define BACKUP_ENC_HDR       9  /**< V5 chunk plaintext prefix: u64 LE index, u8 final */
 #define BACKUP_ENC_MAGIC_LEN 8
 #define BACKUP_ENC_SALT_LEN  16
 #define BACKUP_ENC_CHUNK     (64 * 1024)
@@ -327,10 +329,11 @@ static int bak_is_encrypted(const unsigned char *data, size_t len) {
            (memcmp(data, BACKUP_ENC_MAGIC, BACKUP_ENC_MAGIC_LEN) == 0 ||
             memcmp(data, BACKUP_ENC_MAGIC_V2, BACKUP_ENC_MAGIC_LEN) == 0 ||
             memcmp(data, BACKUP_ENC_MAGIC_V3, BACKUP_ENC_MAGIC_LEN) == 0 ||
-            memcmp(data, BACKUP_ENC_MAGIC_V4, BACKUP_ENC_MAGIC_LEN) == 0);
+            memcmp(data, BACKUP_ENC_MAGIC_V4, BACKUP_ENC_MAGIC_LEN) == 0 ||
+            memcmp(data, BACKUP_ENC_MAGIC_V5, BACKUP_ENC_MAGIC_LEN) == 0);
 }
 
-/** @brief Encrypt @p in into @p out using the current V4 wrapper. */
+/** @brief Encrypt @p in into @p out using the V5 wrapper (each chunk binds its index and a final flag). */
 static int bak_encrypt(const unsigned char *in, size_t n, const char *pw, BakBuf *out) {
     GV_CryptoAlgorithm algo = crypto_preferred_aead();
     GV_CryptoContext *ctx = backup_crypto_for_algo(algo);
@@ -343,34 +346,50 @@ static int bak_encrypt(const unsigned char *in, size_t n, const char *pw, BakBuf
         return -1;
     }
     int rc = 0;
-    unsigned char *cipher = gv_alloc(BACKUP_ENC_CHUNK + 64);
-    if (!cipher) rc = -1;
+    unsigned char *cipher = gv_alloc(BACKUP_ENC_HDR + BACKUP_ENC_CHUNK + 64);
+    unsigned char *plain = gv_alloc(BACKUP_ENC_HDR + BACKUP_ENC_CHUNK);
+    if (!cipher || !plain) rc = -1;
     unsigned char algo_byte = (unsigned char)algo;
-    bb_put(out, BACKUP_ENC_MAGIC_V4, BACKUP_ENC_MAGIC_LEN);
+    bb_put(out, BACKUP_ENC_MAGIC_V5, BACKUP_ENC_MAGIC_LEN);
     bb_put(out, salt, sizeof(salt));
     bb_put(out, &algo_byte, 1);
-    for (size_t off = 0; rc == 0 && off < n; off += BACKUP_ENC_CHUNK) {
+    uint64_t index = 0;
+    for (size_t off = 0; rc == 0; off += BACKUP_ENC_CHUNK, index++) {
         size_t chunk = n - off < BACKUP_ENC_CHUNK ? n - off : BACKUP_ENC_CHUNK;
+        int final = off + chunk >= n;
+        for (int b = 0; b < 8; b++) plain[b] = (unsigned char)(index >> (8 * b));
+        plain[8] = (unsigned char)final;
+        if (chunk) memcpy(plain + BACKUP_ENC_HDR, in + off, chunk);
         size_t clen = 0;
-        if (crypto_encrypt(ctx, &key, in + off, chunk, cipher, &clen) != 0) { rc = -1; break; }
+        if (crypto_encrypt(ctx, &key, plain, BACKUP_ENC_HDR + chunk, cipher, &clen) != 0) {
+            rc = -1;
+            break;
+        }
         bb_u32(out, (uint32_t)clen);
         bb_put(out, cipher, clen);
+        if (final) break;
     }
+    if (plain) gv_secure_zero(plain, BACKUP_ENC_HDR + BACKUP_ENC_CHUNK);
+    gv_free(plain);
     gv_free(cipher);
     crypto_wipe_key(&key);
     crypto_destroy(ctx);
     return (rc == 0 && !out->err) ? 0 : -1;
 }
 
-/** @brief Decrypt an encrypted wrapper (V1..V4) into @p out; -1 on wrong key or corruption. */
-static int bak_decrypt(const unsigned char *in, size_t n, const char *pw, BakBuf *out) {
+/**
+ * @brief Decrypt an encrypted wrapper (V1..V5) into @p out; -1 on wrong key or corruption.
+ * @p bound is set to 1 only for V5, whose chunks cannot be dropped, reordered or truncated.
+ */
+static int bak_decrypt(const unsigned char *in, size_t n, const char *pw, BakBuf *out, int *bound) {
     BakRd r = { in, n, 0 };
     const unsigned char *m, *s;
     unsigned char salt[BACKUP_ENC_SALT_LEN];
     if (rd_take(&r, BACKUP_ENC_MAGIC_LEN, &m) != 0) return -1;
-    int legacy_cbc = 0;
+    int legacy_cbc = 0, v5 = memcmp(m, BACKUP_ENC_MAGIC_V5, BACKUP_ENC_MAGIC_LEN) == 0;
+    *bound = 0;
     GV_CryptoAlgorithm algo = GV_CRYPTO_AES_256_CBC;
-    if (memcmp(m, BACKUP_ENC_MAGIC_V4, BACKUP_ENC_MAGIC_LEN) == 0) {
+    if (v5 || memcmp(m, BACKUP_ENC_MAGIC_V4, BACKUP_ENC_MAGIC_LEN) == 0) {
         const unsigned char *a;
         if (rd_take(&r, sizeof(salt), &s) != 0 || rd_take(&r, 1, &a) != 0) return -1;
         if (a[0] != GV_CRYPTO_AES_256_CBC && a[0] != GV_CRYPTO_AES_256_GCM) return -1;
@@ -396,8 +415,9 @@ static int bak_decrypt(const unsigned char *in, size_t n, const char *pw, BakBuf
         crypto_destroy(ctx);
         return -1;
     }
-    int rc = 0;
-    size_t cap = BACKUP_ENC_CHUNK + 64;
+    int rc = 0, final_seen = 0;
+    uint64_t index = 0;
+    size_t cap = BACKUP_ENC_HDR + BACKUP_ENC_CHUNK + 64;
     unsigned char *plain = gv_alloc(cap);
     if (!plain) rc = -1;
     while (rc == 0 && r.pos < r.len) {
@@ -411,8 +431,20 @@ static int bak_decrypt(const unsigned char *in, size_t n, const char *pw, BakBuf
         int drc = legacy_cbc ? crypto_decrypt_cbc_legacy(&key, c, clen, plain, &plen)
                              : crypto_decrypt(ctx, &key, c, clen, plain, &plen);
         if (drc != 0) { rc = -1; break; }
-        bb_put(out, plain, plen);
+        if (!v5) {
+            bb_put(out, plain, plen);
+            continue;
+        }
+        uint64_t got = 0;
+        for (int b = 0; b < 8 && plen >= BACKUP_ENC_HDR; b++) got |= (uint64_t)plain[b] << (8 * b);
+        if (plen < BACKUP_ENC_HDR || final_seen || got != index || plain[8] > 1) { rc = -1; break; }
+        final_seen = plain[8];
+        index++;
+        bb_put(out, plain + BACKUP_ENC_HDR, plen - BACKUP_ENC_HDR);
     }
+    if (rc == 0 && v5 && !final_seen) rc = -1;
+    if (rc == 0) *bound = v5;
+    if (plain) gv_secure_zero(plain, cap);
     gv_free(plain);
     crypto_wipe_key(&key);
     crypto_destroy(ctx);
@@ -548,12 +580,14 @@ static int backup_read_whole_file(const char *path, void **out, size_t *len_out)
     return rc;
 }
 
-/** @brief Load a backup file and strip its encryption and compression wrappers. */
-static int bak_load(const char *path, const char *key, BakBuf *out, int *cmp_algo, const char **err) {
+/** @brief Load a backup file and strip its wrappers; *bound = 0 for a pre-V5 encrypted wrapper. */
+static int bak_load_raw(const char *path, const char *key, BakBuf *out, int *cmp_algo,
+                        int *bound_out, const char **err) {
     void *raw = NULL;
     size_t len = 0;
     memset(out, 0, sizeof(*out));
     if (cmp_algo) *cmp_algo = 0;
+    int bound = 1;
     if (backup_read_whole_file(path, &raw, &len) != 0) {
         *err = "Failed to open backup file";
         return -1;
@@ -566,7 +600,7 @@ static int bak_load(const char *path, const char *key, BakBuf *out, int *cmp_alg
             return -1;
         }
         BakBuf dec = {0};
-        int rc = bak_decrypt(cur.data, cur.len, key, &dec);
+        int rc = bak_decrypt(cur.data, cur.len, key, &dec, &bound);
         bb_free(&cur);
         if (rc != 0) {
             bb_free(&dec);
@@ -593,6 +627,7 @@ static int bak_load(const char *path, const char *key, BakBuf *out, int *cmp_alg
         *err = "Invalid backup file format";
         return -1;
     }
+    *bound_out = bound;
     *out = cur;
     return 0;
 }
@@ -762,6 +797,28 @@ static int bak_checksum_ok(unsigned char *buf, size_t len, const BakImage *img, 
     auth_to_hex(hash, 32, hex);
     if (memcmp(hex, saved, BACKUP_CHECKSUM_LEN) != 0) {
         *err = "Checksum mismatch - backup may be corrupted";
+        return -1;
+    }
+    return 0;
+}
+
+/**
+ * @brief Load a backup and strip its wrappers. A pre-V5 encrypted wrapper does not bind its
+ * chunks (and V1/V2 are unauthenticated CBC), so it is accepted only with a valid checksum.
+ */
+static int bak_load(const char *path, const char *key, BakBuf *out, int *cmp_algo, const char **err) {
+    int bound = 1;
+    if (bak_load_raw(path, key, out, cmp_algo, &bound, err) != 0) return -1;
+    if (bound) return 0;
+    BakImage img;
+    int rc = bak_parse(out->data, out->len, &img, err);
+    if (rc == 0 && !img.has_checksum) {
+        *err = "Legacy encrypted backup has no checksum to authenticate it";
+        rc = -1;
+    }
+    if (rc == 0) rc = bak_checksum_ok(out->data, out->len, &img, err);
+    if (rc != 0) {
+        bb_free(out);
         return -1;
     }
     return 0;

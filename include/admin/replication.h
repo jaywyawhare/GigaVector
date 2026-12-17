@@ -425,6 +425,11 @@ void replication_leader_state(const GV_ReplicationManager *mgr, uint64_t *wal_po
                               uint64_t *commit_position, uint64_t *term);
 /** Leader: term in which WAL entry @p entry_index was written (0 if unknown). */
 uint64_t replication_entry_term(const GV_ReplicationManager *mgr, uint64_t entry_index);
+
+/** @brief 0 if a follower at @p from whose entry from-1 has @p prev_term (0 = unknown)
+ *  holds history this node never wrote, so streaming to it would diverge silently. */
+int replication_catchup_consistent(const GV_ReplicationManager *mgr, uint64_t from,
+                                   uint64_t prev_term);
 /** Leader: step down if a follower reports a newer term than ours. */
 void replication_leader_observe_term(GV_ReplicationManager *mgr, uint64_t term);
 GV_ReplicationRole replication_get_role_for_transport(const GV_ReplicationManager *mgr);

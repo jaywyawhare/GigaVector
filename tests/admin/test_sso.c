@@ -354,6 +354,14 @@ static int test_oidc_binding_and_config_copy(void) {
     t = validate_claims(mgr,
         "{\"iss\":\"https://idp.example.com\",\"aud\":[\"my-client\",\"x\"],\"azp\":\"x\",\"sub\":\"u\",\"exp\":%llu}", NULL);
     ASSERT(t == NULL, "azp mismatch rejected");
+    t = validate_claims(mgr,
+        "{\"profile\":{\"sub\":\"admin\",\"iss\":\"https://idp.example.com\",\"x\":[{\"y\":1}]},"
+        "\"iss\":\"https://idp.example.com\",\"aud\":\"my-client\",\"sub\":\"u3\",\"exp\":%llu}", NULL);
+    ASSERT(t != NULL && t->subject && strcmp(t->subject, "u3") == 0, "nested claims do not shadow top-level ones");
+    sso_free_token(t);
+    t = validate_claims(mgr,
+        "{\"profile\":{\"iss\":\"https://idp.example.com\"},\"aud\":\"my-client\",\"sub\":\"u\",\"exp\":%llu}", NULL);
+    ASSERT(t == NULL, "iss only inside a nested object rejected");
 
     sso_destroy(mgr);
     return 0;

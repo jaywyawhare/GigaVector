@@ -1175,6 +1175,37 @@ static int jwt_check_binding(const char *payload_json, const GV_SSOConfig *confi
 /**
  * @brief Decode a signature-verified JWT into a token, enforcing exp/nbf, iss, aud and nonce.
  */
+/** @brief Blank the contents of every object nested in @p json so key lookups see top-level claims only. */
+static void jwt_blank_nested_objects(char *json) {
+    int in_str = 0, esc = 0;
+    size_t depth = 0, blank_from = 0;
+    for (char *p = json; *p; p++) {
+        char c = *p;
+        int blank = blank_from != 0 && depth >= blank_from;
+        if (in_str) {
+            if (esc) esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"') in_str = 0;
+        } else if (c == '"') {
+            in_str = 1;
+        } else if (c == '{' || c == '[') {
+            depth++;
+            if (c == '{' && depth >= 2 && blank_from == 0) {
+                blank_from = depth;
+                continue;
+            }
+        } else if (c == '}' || c == ']') {
+            if (blank_from != 0 && depth == blank_from) {
+                blank_from = 0;
+                depth--;
+                continue;
+            }
+            if (depth > 0) depth--;
+        }
+        if (blank) *p = ' ';
+    }
+}
+
 static GV_SSOToken *decode_jwt_claims(const char *jwt, const GV_SSOConfig *config,
                                       const char *expected_nonce) {
     if (!jwt) return NULL;
@@ -1201,6 +1232,7 @@ static GV_SSOToken *decode_jwt_claims(const char *jwt, const GV_SSOConfig *confi
     /* Null-terminate the decoded JSON */
     if (decoded_len >= sizeof(decoded)) decoded_len = sizeof(decoded) - 1;
     decoded[decoded_len] = '\0';
+    jwt_blank_nested_objects((char *)decoded);
 
     const char *payload_json = (const char *)decoded;
 
@@ -1952,6 +1984,7 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
         }
     }
 
+    const char *unsigned_start = NULL, *unsigned_end = NULL;
     {
         int verified = 0;
 
@@ -1969,6 +2002,8 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
                 !(as_open >= ext.signed_start && as_end <= ext.signed_end && !in_sig)) {
                 verified = 0;
             }
+            unsigned_start = ext.sig_start;
+            unsigned_end = ext.sig_end;
         }
 #else
         (void)config;
@@ -1985,6 +2020,9 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
     }
 
     {
+        const char *us = unsigned_start > as_open ? unsigned_start : as_open;
+        const char *ue = unsigned_end < as_end ? unsigned_end : as_end;
+        if (unsigned_start && us < ue) memset((char *)us, ' ', (size_t)(ue - us));
         size_t alen = (size_t)(as_end - as_open);
         memmove(decoded, as_open, alen);
         decoded[alen] = '\0';

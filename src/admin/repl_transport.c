@@ -4,6 +4,7 @@
  */
 
 #include "admin/repl_transport.h"
+#include "core/log.h"
 #include "admin/shard_rpc.h"
 #include "core/memory.h"
 #include "admin/replication.h"
@@ -600,6 +601,14 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
     if (repl_transport_recv(transport, &sess, fd, &msg_type, &req_id, &payload, &payload_len) == 0 &&
         msg_type == REPL_MSG_CATCHUP && payload_len >= 8) {
         catchup_from = read_u64_be(payload);
+        uint64_t prev_term = payload_len >= 16 ? read_u64_be(payload + 8) : 0;
+        if (!replication_catchup_consistent(mgr, catchup_from, prev_term)) {
+            GV_LOG_ERROR("replication: follower %s holds entries this leader never wrote; reseed it",
+                         node_id);
+            gv_free(payload);
+            repl_release_fd(transport, tslot, fd);
+            return;
+        }
     } else if (sess.keyed) {
         gv_free(payload);
         repl_release_fd(transport, tslot, fd);
@@ -905,8 +914,10 @@ static void *repl_follower_thread_func(void *arg) {
 
         uint64_t catchup_from = 0;
         replication_get_positions(mgr, &catchup_from, NULL);
-        uint8_t catchup_payload[8];
+        uint8_t catchup_payload[16];
         write_u64_be(catchup_payload, catchup_from);
+        write_u64_be(catchup_payload + 8,
+                     catchup_from > 0 ? replication_entry_term(mgr, catchup_from - 1) : 0);
         if (ok)
             ok = repl_transport_send(transport, &sess, fd, REPL_MSG_CATCHUP, 3, catchup_payload,
                                      sizeof(catchup_payload)) == 0;

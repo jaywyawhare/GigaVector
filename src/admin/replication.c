@@ -19,6 +19,7 @@
 #include "core/utils.h"
 #include "core/sim_time.h"
 
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -1213,6 +1214,20 @@ GV_MemoryLayer *replication_route_read_memory(GV_ReplicationManager *mgr) {
     return target.memory;
 }
 
+/** @brief Record that entries from @p first_index on carry @p term (rwlock held for write). */
+static void repl_epoch_note_locked(GV_ReplicationManager *mgr, uint64_t first_index, uint64_t term) {
+    if (term == 0 || (mgr->epoch_count > 0 && mgr->epochs[mgr->epoch_count - 1].term == term)) return;
+    while (mgr->epoch_count > 0 && mgr->epochs[mgr->epoch_count - 1].first_index >= first_index)
+        mgr->epoch_count--;
+    if (mgr->epoch_count == REPL_MAX_EPOCHS) {
+        memmove(mgr->epochs, mgr->epochs + 1, (REPL_MAX_EPOCHS - 1) * sizeof(LeaderEpoch));
+        mgr->epoch_count--;
+    }
+    mgr->epochs[mgr->epoch_count].first_index = first_index;
+    mgr->epochs[mgr->epoch_count].term = term;
+    mgr->epoch_count++;
+}
+
 int replication_leader_append_wal(GV_ReplicationManager *mgr,
                                      uint64_t entry_delta,
                                      uint64_t byte_delta) {
@@ -1225,16 +1240,7 @@ int replication_leader_append_wal(GV_ReplicationManager *mgr,
         return -1;
     }
 
-    if (entry_delta > 0 &&
-        (mgr->epoch_count == 0 || mgr->epochs[mgr->epoch_count - 1].term != mgr->term)) {
-        if (mgr->epoch_count == REPL_MAX_EPOCHS) {
-            memmove(mgr->epochs, mgr->epochs + 1, (REPL_MAX_EPOCHS - 1) * sizeof(LeaderEpoch));
-            mgr->epoch_count--;
-        }
-        mgr->epochs[mgr->epoch_count].first_index = mgr->wal_position;
-        mgr->epochs[mgr->epoch_count].term = mgr->term;
-        mgr->epoch_count++;
-    }
+    if (entry_delta > 0) repl_epoch_note_locked(mgr, mgr->wal_position, mgr->term);
     mgr->wal_position += entry_delta;
     mgr->bytes_replicated += byte_delta;
     if (!mgr->dst_simulation_mode) {
@@ -1353,9 +1359,10 @@ static int follower_commit_to(GV_ReplicationManager *mgr, uint64_t leader_commit
         n++;
     }
     if (n == 0) return rc;
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    for (size_t i = 0; i < n; i++) repl_epoch_note_locked(mgr, applied + i, mgr->pending[i].term);
     memmove(mgr->pending, mgr->pending + n, (mgr->pending_n - n) * sizeof(FollowerPending));
     mgr->pending_n -= n;
-    pthread_rwlock_wrlock(&mgr->rwlock);
     mgr->wal_position = applied + n;
     mgr->commit_position = mgr->wal_position;
     pthread_rwlock_unlock(&mgr->rwlock);
@@ -1388,6 +1395,14 @@ int replication_follower_receive(GV_ReplicationManager *mgr, const GV_ReplFrameM
     if (rc != 0) goto out;
     if (meta->prev_index != idx) { rc = -1; goto out; }
     if (idx < applied) { rc = 1; goto commit; }
+    if (idx == applied && idx > 0 && meta->prev_term != 0) {
+        uint64_t mine = replication_entry_term(mgr, idx - 1);
+        if (mine != 0 && mine != meta->prev_term) {
+            GV_LOG_ERROR("replication: leader history diverges at entry %" PRIu64 "; reseed this follower", idx - 1);
+            rc = -2;
+            goto out;
+        }
+    }
     uint64_t end = applied + mgr->pending_n;
     if (idx > end) { rc = -1; goto out; }
     if (idx > applied && mgr->pending[idx - 1 - applied].term != meta->prev_term) {
@@ -1474,6 +1489,17 @@ uint64_t replication_entry_term(const GV_ReplicationManager *mgr, uint64_t entry
     }
     pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
     return term;
+}
+
+int replication_catchup_consistent(const GV_ReplicationManager *mgr, uint64_t from,
+                                   uint64_t prev_term) {
+    if (!mgr) return 0;
+    uint64_t wal = 0;
+    replication_get_positions(mgr, &wal, NULL);
+    if (from > wal) return 0;
+    if (from == 0 || prev_term == 0) return 1;
+    uint64_t mine = replication_entry_term(mgr, from - 1);
+    return mine == 0 || mine == prev_term;
 }
 
 void replication_leader_observe_term(GV_ReplicationManager *mgr, uint64_t term) {
