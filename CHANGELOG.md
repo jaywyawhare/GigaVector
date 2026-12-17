@@ -11,6 +11,18 @@ commit-level history before it, see `git log`.
 
 ### Security
 
+- Arch-review round 2 (2026-12-17):
+  - SAML: the Signature subtree is blanked before claims are read, so attributes
+    injected inside it (outside the enveloped digest) are ignored.
+  - Encrypted backups use wrapper V5 (`GVBKENC5`): each chunk binds its index and a
+    final flag, so dropped, replayed or truncated chunks fail to restore. V1-V4
+    backups now need a valid checksum to restore.
+  - Replication followers send the term of their last applied entry on catch-up;
+    a leader with a diverged history refuses the session instead of streaming.
+  - Loaders (graph, knowledge graph, snapshot, SoA, IVF, PQ, fulltext, late
+    interaction, learned sparse) size allocations against the bytes left in the
+    file, and `read_string` grows its buffer as data arrives.
+
 - Arch-review fix round (2026-12-17):
   - Shard RPC, Raft and replication require a shared secret (`cluster_set_secret`,
     `GV_CLUSTER_SECRET`, `GV_REPL_SECRET`) unless `allow_unauthenticated` is set;
@@ -67,6 +79,34 @@ commit-level history before it, see `git log`.
 - Replication shared-secret lookup (`GV_REPL_SECRET`) is now initialised with
   `pthread_once`; the previous lazy cache could let a thread observe
   "initialised" before the secret, skipping replica authentication.
+
+
+### Fixed (arch-review round 2, 2026-12-17)
+
+- Sparse databases are WAL-logged: new record types `SPARSE_INSERT_AT` (8) and
+  `SPARSE_META` (9) replay sparse inserts and metadata updates after a crash.
+  Indices `>= dimension` are rejected. A compaction whose save fails poisons the WAL.
+- `db_delete_by_id`, `memory_delete` and `memory_update` resolve the slot under the
+  write lock; `db_add_vector_with_id_meta` sets the id map under the insert lock.
+- Change events raised inside a WAL batch are emitted after the batch commits;
+  transaction commits emit their inserts and deletes; transactions cap staged
+  bytes (256 MiB) and deletes.
+- Scroll cursors, `db_get_vector_copy` and JSON export skip rows not visible at the
+  commit version; a cursor fails after a compaction instead of returning shifted rows.
+- Graph property index deletes keep probe chains intact; `-0.0` and `0.0` hash
+  alike and NaN has a total order. DFS revisits a node reached at a smaller depth;
+  `graph_shortest_path_hops` honours `max_len` as a node count.
+- Context-graph entity refs are `name:<name>`; geo, JSON-path and payload indexes
+  reject NaN; out-of-range JSON integers are skipped.
+- Fulltext phrase search keeps stopword gaps; sparse cosine scoring uses cached
+  per-document norms; MMR and importance rerank release their arena scratch.
+- REST: unknown methods return 405, `HEAD` maps to `GET`, a non-numeric `k`
+  returns 400, filter numbers keep full precision, metadata pairs are capped.
+- SQL: `ORDER BY` accepts only `vector_distance`; ANN queries reject aggregates and
+  `GROUP BY`; a query vector of the wrong dimension is an error; ANN candidate
+  count is clamped to the row count.
+- `cluster_*` accessors read Raft state under the lock; DiskANN load keeps
+  `disable_slot_reuse`; the slab allocator rounds large spans to a slab.
 
 ### Added
 
