@@ -11,6 +11,14 @@ extern "C" {
 
 typedef struct GV_MetadataIndex GV_MetadataIndex;
 
+/** @brief An indexed value with its number parsed once at insert time (gv_strtod_c rules). */
+typedef struct {
+    const char *value;
+    double num;
+    int has_num;
+    int full_num;
+} GV_MetadataIndexValue;
+
 /**
  * @brief Create a new metadata inverted index.
  *
@@ -82,7 +90,11 @@ const GV_IdBitmap *metadata_index_query_bitmap(const GV_MetadataIndex *index,
 size_t metadata_index_count(const GV_MetadataIndex *index, const char *key, const char *value);
 
 /**
- * @brief Remove all entries for a given vector index (used when vector is deleted).
+ * @brief Remove all entries for a given vector index by scanning every entry.
+ *
+ * O(number of indexed key=value pairs). When the row's metadata is known, prefer
+ * metadata_index_update(index, vector_index, row_metadata, NULL), which touches only
+ * that row's pairs.
  *
  * @param index Metadata index; must be non-NULL.
  * @param vector_index Vector index to remove all entries for.
@@ -92,6 +104,9 @@ int metadata_index_remove_vector(GV_MetadataIndex *index, size_t vector_index);
 
 /**
  * @brief Update metadata for a vector (remove old entries, add new ones).
+ *
+ * Cost is proportional to the two metadata lists only. Entries whose posting
+ * empties are freed. Pass new_metadata NULL to remove a deleted row.
  *
  * @param index Metadata index; must be non-NULL.
  * @param vector_index Vector index to update.
@@ -125,6 +140,19 @@ int metadata_index_copy_vector(const GV_MetadataIndex *from_index, size_t from_v
 int metadata_index_foreach_key(const GV_MetadataIndex *index, const char *key,
                                int (*fn)(const char *value, const GV_IdBitmap *ids, void *ctx),
                                void *ctx);
+
+/**
+ * @brief Visit every indexed value of @p key with its cached parsed number and borrowed posting.
+ * @param fn Callback; returns non-zero to stop early.
+ * @return 0 on success, -1 on invalid arguments.
+ */
+int metadata_index_foreach_key_parsed(const GV_MetadataIndex *index, const char *key,
+                                      int (*fn)(const GV_MetadataIndexValue *value,
+                                                const GV_IdBitmap *ids, void *ctx),
+                                      void *ctx);
+
+/** @brief Number of distinct key=value entries currently indexed. */
+size_t metadata_index_entry_count(const GV_MetadataIndex *index);
 
 #ifdef __cplusplus
 }

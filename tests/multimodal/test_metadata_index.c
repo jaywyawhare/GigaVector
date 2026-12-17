@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "multimodal/metadata_index.h"
+#include "core/types.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while (0)
 
@@ -101,6 +102,83 @@ static int test_nonexistent_query(void) {
     return 0;
 }
 
+typedef struct {
+    double sum;
+    size_t n;
+    size_t numeric;
+} ParsedCtx;
+
+static int parsed_visit(const GV_MetadataIndexValue *v, const GV_IdBitmap *ids, void *ctx) {
+    ParsedCtx *p = (ParsedCtx *)ctx;
+    p->n++;
+    if (v->full_num) {
+        p->numeric++;
+        p->sum += v->num * (double)gv_id_bitmap_cardinality(ids);
+    }
+    return 0;
+}
+
+static int test_update_frees_empty_entries(void) {
+    GV_MetadataIndex *idx = metadata_index_create();
+    ASSERT(idx != NULL, "create");
+    GV_Metadata m2 = { (char *)"price", (char *)"12.5", NULL };
+    GV_Metadata m1 = { (char *)"color", (char *)"red", &m2 };
+    GV_Metadata n1 = { (char *)"color", (char *)"blue", NULL };
+    for (size_t i = 0; i < 100; i++) {
+        ASSERT(metadata_index_update(idx, i, NULL, &m1) == 0, "insert row");
+    }
+    ASSERT(metadata_index_entry_count(idx) == 2, "two entries");
+    ASSERT(metadata_index_add(idx, "price", "7", 500) == 0, "add numeric");
+
+    ParsedCtx pc = { 0.0, 0, 0 };
+    ASSERT(metadata_index_foreach_key_parsed(idx, "price", parsed_visit, &pc) == 0, "foreach parsed");
+    ASSERT(pc.n == 2 && pc.numeric == 2, "only the price values are visited");
+    ASSERT(pc.sum == 12.5 * 100 + 7, "cached numbers match");
+
+    for (size_t i = 0; i < 100; i++) {
+        ASSERT(metadata_index_update(idx, i, &m1, i % 2 ? &n1 : NULL) == 0, "update row");
+    }
+    ASSERT(metadata_index_count(idx, "color", "red") == 0, "red emptied");
+    ASSERT(metadata_index_query_bitmap(idx, "color", "red") == NULL, "red entry freed");
+    ASSERT(metadata_index_count(idx, "color", "blue") == 50, "50 blue");
+    ASSERT(metadata_index_entry_count(idx) == 2, "blue + price=7 remain");
+
+    metadata_index_remove_vector(idx, 500);
+    pc.n = 0;
+    metadata_index_foreach_key_parsed(idx, "price", parsed_visit, &pc);
+    ASSERT(pc.n == 0, "price key group freed");
+    ASSERT(metadata_index_entry_count(idx) == 1, "only blue remains");
+
+    ASSERT(metadata_index_add(idx, "price", "3", 1) == 0, "key group recreated");
+    ASSERT(metadata_index_count(idx, "price", "3") == 1, "recreated entry queryable");
+
+    metadata_index_destroy(idx);
+    return 0;
+}
+
+static int test_many_keys_grow(void) {
+    GV_MetadataIndex *idx = metadata_index_create();
+    char key[32], val[32];
+    for (size_t i = 0; i < 2000; i++) {
+        snprintf(key, sizeof(key), "k%zu", i % 300);
+        snprintf(val, sizeof(val), "%zu", i);
+        ASSERT(metadata_index_add(idx, key, val, i) == 0, "add");
+    }
+    for (size_t i = 0; i < 2000; i++) {
+        snprintf(key, sizeof(key), "k%zu", i % 300);
+        snprintf(val, sizeof(val), "%zu", i);
+        ASSERT(metadata_index_count(idx, key, val) == 1, "lookup after growth");
+    }
+    for (size_t i = 0; i < 2000; i++) {
+        snprintf(key, sizeof(key), "k%zu", i % 300);
+        snprintf(val, sizeof(val), "%zu", i);
+        ASSERT(metadata_index_remove(idx, key, val, i) == 0, "remove");
+    }
+    ASSERT(metadata_index_entry_count(idx) == 0, "all entries freed");
+    metadata_index_destroy(idx);
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
     struct { const char *name; int (*fn)(void); } tests[] = {
@@ -108,6 +186,8 @@ int main(void) {
         {"add_and_query", test_add_and_query},
         {"remove_specific", test_remove_specific},
         {"remove_vector", test_remove_vector},
+        {"update_frees_empty_entries", test_update_frees_empty_entries},
+        {"many_keys_grow", test_many_keys_grow},
         {"query_max_limit", test_query_max_limit},
         {"nonexistent_query", test_nonexistent_query},
     };
