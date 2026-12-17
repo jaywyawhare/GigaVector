@@ -566,8 +566,9 @@ NodeEntry *gdb_node_pool_alloc(GV_GraphDB *g)
     }
     NodeSlab *head = g->node_slabs;
     if (!head || head->used == GV_SLAB_SLOTS) {
-        head = (NodeSlab *)gv_calloc(1, sizeof(NodeSlab));
+        head = (NodeSlab *)gv_alloc(sizeof(NodeSlab));
         if (!head) return NULL;
+        head->used = 0;
         head->next = g->node_slabs;
         g->node_slabs = head;
     }
@@ -599,8 +600,9 @@ EdgeEntry *gdb_edge_pool_alloc(GV_GraphDB *g)
     }
     EdgeSlab *head = g->edge_slabs;
     if (!head || head->used == GV_SLAB_SLOTS) {
-        head = (EdgeSlab *)gv_calloc(1, sizeof(EdgeSlab));
+        head = (EdgeSlab *)gv_alloc(sizeof(EdgeSlab));
         if (!head) return NULL;
+        head->used = 0;
         head->next = g->edge_slabs;
         g->edge_slabs = head;
     }
@@ -880,6 +882,7 @@ char *gdb_intern(GV_GraphDB *g, const char *s)
         g->strtab_count++;
     }
     g->strtab_last = g->strtab[h];
+    g->strtab_last_len = strlen(g->strtab_last);
     return g->strtab[h];
 }
 
@@ -891,8 +894,10 @@ static void gdb_str_free(const GV_GraphDB *g, char *p)
     gv_free(p);
 }
 
-static void free_labels(const GV_GraphDB *g, char **labels, size_t count)
+/** @brief Free an owned label array; a borrowed one (cap 0, see ::gdb_labels_borrow) owns nothing. */
+static void free_labels(const GV_GraphDB *g, char **labels, size_t count, size_t cap)
 {
+    if (cap == 0) return;
     for (size_t i = 0; i < count; i++) gdb_str_free(g, labels[i]);
     gv_free(labels);
 }
@@ -900,7 +905,7 @@ static void free_labels(const GV_GraphDB *g, char **labels, size_t count)
 static void free_node_internals(const GV_GraphDB *g, GV_GraphNode *node)
 {
     gdb_str_free(g, node->label);
-    free_labels(g, node->labels, node->label_count);
+    free_labels(g, node->labels, node->label_count, node->label_cap);
     free_prop_list(node->properties);
     gv_free(node->out_edges);
     gv_free(node->in_edges);
@@ -909,7 +914,7 @@ static void free_node_internals(const GV_GraphDB *g, GV_GraphNode *node)
 static void free_edge_internals(const GV_GraphDB *g, GV_GraphEdge *edge)
 {
     gdb_str_free(g, edge->label);
-    free_labels(g, edge->labels, edge->label_count);
+    free_labels(g, edge->labels, edge->label_count, edge->label_cap);
     free_prop_list(edge->properties);
 }
 
@@ -1996,14 +2001,27 @@ const char *graph_get_edge_prop(const GV_GraphDB *g, uint64_t edge_id,
 
 /* ── Multi-label support ─────────────────────────────────────────────── */
 
+void gdb_labels_borrow(char **legacy, char ***labels, size_t *count, size_t *cap)
+{
+    *labels = legacy;
+    *count = 1;
+    *cap = 0;
+}
+
 int gdb_labels_add(char ***labels, size_t *count, size_t *cap, const char *label)
 {
     for (size_t i = 0; i < *count; i++) {
         if (strcmp((*labels)[i], label) == 0) return 1;
     }
-    if (*count == *cap) {
+    if (*count >= *cap) {
         size_t newcap = *cap ? *cap * 2 : 4;
-        char **grown = (char **)gv_realloc(*labels, newcap * sizeof(char *));
+        char **grown;
+        if (*cap == 0 && *count > 0) {
+            grown = (char **)gv_alloc(newcap * sizeof(char *));
+            if (grown) memcpy(grown, *labels, *count * sizeof(char *));
+        } else {
+            grown = (char **)gv_realloc(*labels, newcap * sizeof(char *));
+        }
         if (!grown) return -1;
         *labels = grown;
         *cap = newcap;

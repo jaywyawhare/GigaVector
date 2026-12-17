@@ -8,6 +8,7 @@
 #include "features/graph_db_internal.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "core/bufread.h"
 #include "core/atomic_file.h"
 #include "gv_graph_persist.h"
 
@@ -102,15 +103,15 @@ static int write_props_typed(FILE *f, const GV_GraphProp *props, size_t count)
 }
 
 /** @brief Read @p count props (v2 typed or v1 string-only) into a list; 0 on success. */
-static int read_props(FILE *f, uint32_t version, uint32_t count,
+static int read_props(GV_BufReader *r, uint32_t version, uint32_t count,
                       GV_GraphProp **head, size_t *n)
 {
     for (uint32_t p = 0; p < count; p++) {
         uint8_t type = GV_PROP_STRING;
-        char *key = read_string(f);
+        char *key = gv_br_string(r);
         if (!key) return -1;
-        if (version >= 2 && read_u8(f, &type) != 0) { gv_free(key); return -1; }
-        char *val = read_string(f);
+        if (version >= 2 && gv_br_u8(r, &type) != 0) { gv_free(key); return -1; }
+        char *val = gv_br_string(r);
         if (!val) { gv_free(key); return -1; }
         GV_PropValue v = type == GV_PROP_STRING ? gv_prop_string(val)
                                                 : gv_prop_parse(val, (GV_PropType)type);
@@ -140,13 +141,13 @@ static int write_extra_labels(FILE *f, char *const *labels, size_t count)
 }
 
 /** @brief Read u32 count + str* extra labels into a label array seeded with the primary label. */
-static int read_extra_labels(FILE *f, char ***labels, size_t *count, size_t *cap,
+static int read_extra_labels(GV_BufReader *r, char ***labels, size_t *count, size_t *cap,
                              GV_GraphDB *g, uint64_t node_id, int is_node)
 {
     uint32_t n;
-    if (read_u32(f, &n) != 0) return -1;
+    if (gv_br_u32(r, &n) != 0) return -1;
     for (uint32_t i = 0; i < n; i++) {
-        char *l = read_string(f);
+        char *l = gv_br_string(r);
         if (!l) return -1;
         int rc = gdb_labels_add(labels, count, cap, l);
         if (rc == 0 && is_node && gdb_label_index_add(g, l, node_id) != 0) rc = -1;
@@ -258,31 +259,62 @@ int graph_save(const GV_GraphDB *g, const char *path)
 }
 
 /** @brief Read a length-prefixed string and return @p g's shared copy of it; NULL on error. */
-static char *read_interned(FILE *f, GV_GraphDB *g)
+static char *read_interned(GV_BufReader *r, GV_GraphDB *g)
 {
     char buf[256];
     uint32_t len;
-    if (read_u32(f, &len) != 0) return NULL;
-    if (len >= sizeof(buf)) {
-        if (fseek(f, -4, SEEK_CUR) != 0) return NULL;
-        char *raw = read_string(f);
-        char *s = raw ? gdb_intern(g, raw) : NULL;
-        gv_free(raw);
-        return s;
+    if (gv_br_u32(r, &len) != 0) return NULL;
+    if (len < sizeof(buf)) {
+        if (gv_br_fill(r, len) != 0) return NULL;
+        const uint8_t *p = r->buf + r->pos;
+        r->pos += len;
+        if (g->strtab_last && g->strtab_last_len == len && memcmp(g->strtab_last, p, len) == 0)
+            return g->strtab_last;
+        memcpy(buf, p, len);
+        buf[len] = '\0';
+        return gdb_intern(g, buf);
     }
-    if (len > 0 && fread(buf, 1, len, f) != len) return NULL;
-    buf[len] = '\0';
-    return gdb_intern(g, buf);
+    char *raw = gv_br_str_body(r, len);
+    char *s = raw ? gdb_intern(g, raw) : NULL;
+    gv_free(raw);
+    return s;
 }
 
-/** @brief Make @p label (interned) the only entry of a fresh label array; -1 on OOM. */
-static int labels_start(char ***labels, size_t *count, size_t *cap, char *label)
+/**
+ * @brief Size every adjacency list exactly from the degree counts left in out_count/in_count, then fill
+ *        them in file order from @p order.
+ */
+static int adjacency_fill(GV_GraphDB *g, EdgeEntry **order, size_t n)
 {
-    *labels = (char **)gv_alloc(sizeof(char *));
-    if (!*labels) return -1;
-    (*labels)[0] = label;
-    *count = 1;
-    *cap = 1;
+    int rc = 0;
+    for (size_t b = 0; b < g->node_bucket_count; b++) {
+        for (NodeEntry *e = g->node_buckets[b]; e; e = e->next) {
+            GV_GraphNode *nd = &e->node;
+            nd->out_cap = nd->out_count;
+            nd->in_cap = nd->in_count;
+            nd->out_edges = nd->out_cap ? (GV_GraphEdgeRef *)gv_alloc(nd->out_cap * sizeof(GV_GraphEdgeRef)) : NULL;
+            nd->in_edges = nd->in_cap ? (GV_GraphEdgeRef *)gv_alloc(nd->in_cap * sizeof(GV_GraphEdgeRef)) : NULL;
+            if ((nd->out_cap && !nd->out_edges) || (nd->in_cap && !nd->in_edges)) rc = -1;
+            nd->out_count = 0;
+            nd->in_count = 0;
+            if (rc != 0) {
+                nd->out_cap = nd->out_edges ? nd->out_cap : 0;
+                nd->in_cap = nd->in_edges ? nd->in_cap : 0;
+            }
+        }
+    }
+    if (rc != 0) return -1;
+    for (size_t i = 0; i < n; i++) {
+        const GV_GraphEdge *ed = &order[i]->edge;
+        NodeEntry *src = gdb_find_node_entry(g, ed->source_id);
+        NodeEntry *tgt = gdb_find_node_entry(g, ed->target_id);
+        if (src && gdb_adj_add(&src->node.out_edges, &src->node.out_count, &src->node.out_cap,
+                               ed->edge_id, ed->target_id) != 0)
+            return -1;
+        if (tgt && gdb_adj_add(&tgt->node.in_edges, &tgt->node.in_count, &tgt->node.in_cap,
+                               ed->edge_id, ed->source_id) != 0)
+            return -1;
+    }
     return 0;
 }
 
@@ -318,24 +350,31 @@ GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
     GV_GraphDB *g = graph_create(&cfg);
     if (!g) return NULL;
     if (ops) gdb_set_ext_hooks(g, ops->on_node_free, ops->on_edge_free, ops->hook_ctx);
+    GV_BufReader br;
+    if (gv_br_open(&br, f, (size_t)1 << 20) != 0) {
+        graph_destroy(g);
+        return NULL;
+    }
+    GV_BufReader *r = &br;
+    EdgeEntry **order = NULL;
 
     for (uint64_t i = 0; i < node_count; i++) {
         uint64_t nid;
         uint32_t prop_count;
-        if (read_u64(f, &nid) != 0) goto load_fail;
-        char *label = read_interned(f, g);
-        if (!label || read_u32(f, &prop_count) != 0 || gdb_find_node_entry(g, nid)) goto load_fail;
+        if (gv_br_u64(r, &nid) != 0) goto load_fail;
+        char *label = read_interned(r, g);
+        if (!label || gv_br_u32(r, &prop_count) != 0 || gdb_find_node_entry(g, nid)) goto load_fail;
 
         NodeEntry *entry = gdb_node_pool_alloc(g);
         if (!entry) goto load_fail;
         entry->node.node_id = nid;
         entry->node.label = label;
-        if (labels_start(&entry->node.labels, &entry->node.label_count, &entry->node.label_cap, label) != 0 ||
-            gdb_label_index_add(g, label, nid) != 0 ||
-            read_props(f, version, prop_count, &entry->node.properties,
+        gdb_labels_borrow(&entry->node.label, &entry->node.labels, &entry->node.label_count, &entry->node.label_cap);
+        if (gdb_label_index_add(g, label, nid) != 0 ||
+            read_props(r, version, prop_count, &entry->node.properties,
                        &entry->node.prop_count) != 0 ||
             (version >= 3 &&
-             read_extra_labels(f, &entry->node.labels, &entry->node.label_count,
+             read_extra_labels(r, &entry->node.labels, &entry->node.label_count,
                                &entry->node.label_cap, g, nid, 1) != 0)) {
             gdb_node_pool_free(g, entry);
             goto load_fail;
@@ -348,32 +387,34 @@ GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
     }
     g->next_node_id = next_node_id;
 
+    order = (EdgeEntry **)gv_alloc((edge_count ? edge_count : 1) * sizeof(EdgeEntry *));
+    if (!order) goto load_fail;
     for (uint64_t i = 0; i < edge_count; i++) {
         uint64_t eid, src_id, tgt_id;
         uint32_t prop_count;
         float weight;
-        if (read_u64(f, &eid) != 0 || read_u64(f, &src_id) != 0 ||
-            read_u64(f, &tgt_id) != 0) goto load_fail;
-        char *label = read_interned(f, g);
-        if (!label || read_f32(f, &weight) != 0 || read_u32(f, &prop_count) != 0 ||
+        if (gv_br_u64(r, &eid) != 0 || gv_br_u64(r, &src_id) != 0 ||
+            gv_br_u64(r, &tgt_id) != 0) goto edge_fail;
+        char *label = read_interned(r, g);
+        if (!label || gv_br_f32(r, &weight) != 0 || gv_br_u32(r, &prop_count) != 0 ||
             gdb_find_edge_entry(g, eid))
-            goto load_fail;
+            goto edge_fail;
 
         EdgeEntry *entry = gdb_edge_pool_alloc(g);
-        if (!entry) goto load_fail;
+        if (!entry) goto edge_fail;
         entry->edge.edge_id = eid;
         entry->edge.source_id = src_id;
         entry->edge.target_id = tgt_id;
         entry->edge.label = label;
         entry->edge.weight = weight;
-        if (labels_start(&entry->edge.labels, &entry->edge.label_count, &entry->edge.label_cap, label) != 0 ||
-            read_props(f, version, prop_count, &entry->edge.properties,
+        gdb_labels_borrow(&entry->edge.label, &entry->edge.labels, &entry->edge.label_count, &entry->edge.label_cap);
+        if (read_props(r, version, prop_count, &entry->edge.properties,
                        &entry->edge.prop_count) != 0 ||
             (version >= 3 &&
-             read_extra_labels(f, &entry->edge.labels, &entry->edge.label_count,
+             read_extra_labels(r, &entry->edge.labels, &entry->edge.label_count,
                                &entry->edge.label_cap, g, eid, 0) != 0)) {
             gdb_edge_pool_free(g, entry);
-            goto load_fail;
+            goto edge_fail;
         }
 
         size_t idx = hash_u64(eid, g->edge_bucket_count);
@@ -381,43 +422,50 @@ GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
         g->edge_buckets[idx] = entry;
         g->edge_count++;
 
+        order[i] = entry;
         NodeEntry *src_node = gdb_find_node_entry(g, src_id);
         NodeEntry *tgt_node = gdb_find_node_entry(g, tgt_id);
-        /* Abort the load on adjacency OOM rather than build a graph whose edge
-         * table and adjacency lists disagree. `entry` is already linked into the
-         * bucket, so graph_destroy() (via load_fail) frees it. */
-        if (src_node &&
-            gdb_adj_add(&src_node->node.out_edges, &src_node->node.out_count,
-                    &src_node->node.out_cap, eid, tgt_id) != 0) {
-            goto load_fail;
-        }
-        if (tgt_node &&
-            gdb_adj_add(&tgt_node->node.in_edges, &tgt_node->node.in_count,
-                    &tgt_node->node.in_cap, eid, src_id) != 0) {
-            goto load_fail;
-        }
+        if (src_node) src_node->node.out_count++;
+        if (tgt_node) tgt_node->node.in_count++;
     }
     g->next_edge_id = next_edge_id;
+    if (adjacency_fill(g, order, (size_t)edge_count) != 0) goto edge_fail;
+    gv_free(order);
+    order = NULL;
+    if (gv_br_close(r) != 0) {
+        graph_destroy(g);
+        return NULL;
+    }
 
     if (version >= 2) {
         uint32_t n_ext;
-        if (read_u32(f, &n_ext) != 0) goto load_fail;
+        if (read_u32(f, &n_ext) != 0) goto ext_fail;
         for (uint32_t i = 0; i < n_ext; i++) {
             uint32_t tag;
             uint64_t len;
-            if (read_u32(f, &tag) != 0 || read_u64(f, &len) != 0) goto load_fail;
+            if (read_u32(f, &tag) != 0 || read_u64(f, &len) != 0) goto ext_fail;
             long start = ftell(f);
-            if (start < 0 || len > (uint64_t)LONG_MAX - (uint64_t)start) goto load_fail;
+            if (start < 0 || len > (uint64_t)LONG_MAX - (uint64_t)start) goto ext_fail;
             if (ops && ops->read && ops->read(ops->ctx, g, tag, f, len) != 0)
-                goto load_fail;
-            if (fseek(f, start + (long)len, SEEK_SET) != 0) goto load_fail;
+                goto ext_fail;
+            if (fseek(f, start + (long)len, SEEK_SET) != 0) goto ext_fail;
         }
     }
 
     g->enforce_referential_integrity = 1;
     return g;
 
+edge_fail:
+    gv_free(order);
+    for (size_t b = 0; b < g->node_bucket_count; b++) {
+        for (NodeEntry *e = g->node_buckets[b]; e; e = e->next) {
+            if (!e->node.out_edges) e->node.out_count = e->node.out_cap = 0;
+            if (!e->node.in_edges) e->node.in_count = e->node.in_cap = 0;
+        }
+    }
 load_fail:
+    (void)gv_br_close(r);
+ext_fail:
     graph_destroy(g);
     return NULL;
 }

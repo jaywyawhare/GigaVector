@@ -665,6 +665,74 @@ static int test_dfs_depth_relax_and_hop_limit(void) {
     return 0;
 }
 
+/** @brief Write @p n bytes of @p data to @p path. */
+static int write_bytes(const char *path, const unsigned char *data, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int ok = fwrite(data, 1, n, f) == n;
+    return fclose(f) == 0 && ok ? 0 : -1;
+}
+
+static int test_snapshot_truncated_and_corrupt(void) {
+    char path[512], bad[540];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graph_corrupt", ".gvgr") == 0, "temp path");
+    snprintf(bad, sizeof(bad), "%s.bad", path);
+    GV_GraphDB *g = graph_create(NULL);
+    uint64_t ids[40];
+    for (int i = 0; i < 40; i++) {
+        ids[i] = graph_add_node(g, i % 3 ? "Person" : "Company");
+        char v[32];
+        snprintf(v, sizeof(v), "value-%d", i);
+        ASSERT(graph_set_node_prop(g, ids[i], "name", v) == 0, "node prop");
+        if (i % 5 == 0) ASSERT(graph_node_add_label(g, ids[i], "Tagged") == 0, "extra label");
+    }
+    for (int i = 0; i < 39; i++) {
+        uint64_t e = graph_add_edge(g, ids[i], ids[(i * 7 + 1) % 40], i % 2 ? "KNOWS" : "OWNS", 1.0f + (float)i);
+        ASSERT(e != 0 && graph_set_edge_prop(g, e, "since", "2020") == 0, "edge with prop");
+        if (i % 4 == 0) ASSERT(graph_edge_add_label(g, e, "STRONG") == 0, "edge extra label");
+    }
+    ASSERT(graph_save(g, path) == 0, "save");
+    graph_destroy(g);
+
+    FILE *f = fopen(path, "rb");
+    ASSERT(f != NULL, "reopen");
+    fseek(f, 0, SEEK_END);
+    size_t n = (size_t)ftell(f);
+    rewind(f);
+    unsigned char *data = (unsigned char *)malloc(n);
+    ASSERT(data && fread(data, 1, n, f) == n, "slurp");
+    fclose(f);
+
+    GV_GraphDB *full = graph_load(path);
+    ASSERT(full && graph_node_count(full) == 40 && graph_edge_count(full) == 39, "intact snapshot loads");
+    uint64_t out[64];
+    ASSERT(graph_find_nodes_by_label(full, "Tagged", out, 64) == 8, "extra labels survive");
+    graph_destroy(full);
+
+    for (size_t cut = 0; cut < n; cut++) {
+        ASSERT(write_bytes(bad, data, cut) == 0, "write prefix");
+        GV_GraphDB *r = graph_load(bad);
+        ASSERT(r == NULL, "truncated snapshot is rejected");
+    }
+    unsigned seed = 77;
+    for (int round = 0; round < 400; round++) {
+        unsigned char *mut = (unsigned char *)malloc(n);
+        memcpy(mut, data, n);
+        for (int k = 0; k < 3; k++) {
+            seed = seed * 1103515245u + 12345u;
+            mut[(seed >> 8) % n] ^= (unsigned char)(1u << ((seed >> 4) & 7));
+        }
+        ASSERT(write_bytes(bad, mut, n) == 0, "write mutant");
+        GV_GraphDB *r = graph_load(bad);
+        if (r) graph_destroy(r);
+        free(mut);
+    }
+    free(data);
+    unlink(bad);
+    unlink(path);
+    return 0;
+}
+
 int main(void) {
     TestEntry tests[] = {
         {"create/destroy",          test_create_destroy},
@@ -685,6 +753,7 @@ int main(void) {
         {"save/load",               test_save_load},
         {"multi-label index",       test_multi_label_index},
         {"multi-label persisted",   test_multi_label_persisted},
+        {"snapshot truncated/corrupt", test_snapshot_truncated_and_corrupt},
         {"v2 snapshot loads",       test_snapshot_v2_loads},
         {"traversal bounds",        test_traversal_bounds},
         {"find by prop clamp/index", test_find_by_prop_clamp_and_index},

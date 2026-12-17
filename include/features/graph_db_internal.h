@@ -105,7 +105,8 @@ struct GV_GraphDB {
     char **strtab;                  /**< Interned label strings shared by entries; freed on destroy. */
     size_t strtab_cap;              /**< Slots in strtab (power of two, 0 when unused). */
     size_t strtab_count;            /**< Occupied strtab slots. */
-    char *strtab_last;              /**< Most recently interned string, checked first. */
+    char *strtab_last;
+    size_t strtab_last_len;              /**< Most recently interned string, checked first. */
 
     GV_GraphPropIndex *prop_index;  /**< Node property index over prop_index_keys (NULL = none). */
     char  **prop_index_keys;
@@ -186,6 +187,14 @@ void gdb_journal_break_locked(GV_GraphDB *g);
 void gdb_graph_wal_close(GV_GraphDB *g);
 int gdb_set_prop(GV_GraphProp **head, size_t *count, const char *key, const char *value);
 int gdb_label_index_add(GV_GraphDB *g, const char *label, uint64_t node_id);
+/**
+ * @brief Use the entity's own interned @p legacy label slot as its one-entry label array.
+ *
+ * Saves an allocation per entity on load. The array is borrowed (cap 0): the first
+ * ::gdb_labels_add copies it into an owned array, and freeing skips it.
+ */
+void gdb_labels_borrow(char **legacy, char ***labels, size_t *count, size_t *cap);
+
 /** Append @p label to a label array without duplicates: 0 added, 1 present, -1 on OOM. */
 int gdb_labels_add(char ***labels, size_t *count, size_t *cap, const char *label);
 /** Add or remove a node/edge label (write lock held, no logging); 0 on success. */
