@@ -94,6 +94,16 @@ static inline void prefetch_L2(const void *addr) {
 
 #define HVEC(ix, node) ((ix)->nodes[(node)].vec)
 
+/** @brief Comparison distance: squared L2 for EUCLIDEAN (same order, no sqrt), the metric itself otherwise. */
+static inline float hnsw_cmp(const GV_HNSWIndex *ix, const float *a, const float *b, GV_DistanceType dt) {
+    return dt == GV_DISTANCE_EUCLIDEAN ? ix->l2sq(a, b, ix->dimension) : gv_distance_raw(a, b, ix->dimension, dt);
+}
+
+/** @brief Reported distance for a comparison distance from ::hnsw_cmp. */
+static inline float hnsw_report(GV_DistanceType dt, float d) {
+    return dt == GV_DISTANCE_EUCLIDEAN ? sqrtf(d) : d;
+}
+
 static void hnsw_scratch_free(GV_HNSWScratch *s) {
     gv_free(s->visited);
     gv_free(s->cand);
@@ -106,10 +116,10 @@ static void hnsw_scratch_free(GV_HNSWScratch *s) {
 static int hnsw_scratch_reserve(GV_HNSWScratch *s, size_t nodes, size_t ef) {
     if (nodes > s->vcap) {
         size_t nc = nodes + (nodes >> 2) + 16;
-        uint32_t *nv = s->visited ? (uint32_t *)gv_realloc(s->visited, nc * sizeof(uint32_t))
-                                  : (uint32_t *)gv_calloc(nc, sizeof(uint32_t));
+        uint16_t *nv = s->visited ? (uint16_t *)gv_realloc(s->visited, nc * sizeof(uint16_t))
+                                  : (uint16_t *)gv_calloc(nc, sizeof(uint16_t));
         if (!nv) return -1;
-        if (s->visited) memset(nv + s->vcap, 0, (nc - s->vcap) * sizeof(uint32_t));
+        if (s->visited) memset(nv + s->vcap, 0, (nc - s->vcap) * sizeof(uint16_t));
         s->visited = nv;
         s->vcap = nc;
     }
@@ -137,7 +147,7 @@ static int hnsw_scratch_reserve(GV_HNSWScratch *s, size_t nodes, size_t ef) {
 
 static inline void hnsw_scratch_next_epoch(GV_HNSWScratch *s) {
     if (++s->epoch == 0) {
-        memset(s->visited, 0, s->vcap * sizeof(uint32_t));
+        memset(s->visited, 0, s->vcap * sizeof(uint16_t));
         s->epoch = 1;
     }
 }
@@ -235,7 +245,7 @@ static inline float hq_dist(const HQuery *hq, size_t node) {
         const GV_BinaryVector *bv = ix->nodes[node].binary_vector;
         return bv ? (float)binary_hamming_distance_fast(hq->qbin, bv) : (float)ix->dimension;
     }
-    return gv_distance_raw(hq->q, HVEC(ix, node), ix->dimension, hq->dt);
+    return hnsw_cmp(ix, hq->q, HVEC(ix, node), hq->dt);
 }
 
 /** Distances from the query to @p m nodes, four at a time on the float path. */
@@ -244,7 +254,7 @@ static void hq_dist_many(const HQuery *hq, const size_t *ids, size_t m, float *o
     size_t j = 0;
     if (!hq->qbin) {
         for (; j + 4 <= m; j += 4) {
-            gv_distance_batch4(hq->q, HVEC(ix, ids[j]), HVEC(ix, ids[j + 1]),
+            gv_distance_batch4_sq(hq->q, HVEC(ix, ids[j]), HVEC(ix, ids[j + 1]),
                              HVEC(ix, ids[j + 2]), HVEC(ix, ids[j + 3]), ix->dimension, hq->dt,
                              &out[j], &out[j + 1], &out[j + 2], &out[j + 3]);
         }
@@ -269,7 +279,7 @@ static size_t hnsw_greedy(const GV_HNSWIndex *ix, const float *q, GV_DistanceTyp
                           size_t cur, size_t stop_level) {
     size_t top = ix->nodes[cur].level;
     for (size_t lc = top; lc > stop_level; --lc) {
-        float cd = gv_distance_raw(q, HVEC(ix, cur), ix->dimension, dt);
+        float cd = hnsw_cmp(ix, q, HVEC(ix, cur), dt);
         int improved = 1;
         while (improved) {
             improved = 0;
@@ -280,7 +290,7 @@ static size_t hnsw_greedy(const GV_HNSWIndex *ix, const float *q, GV_DistanceTyp
                 int32_t nb = gv_hnsw_nb_load(&nbs[i]);
                 if (nb < 0) break;
                 if ((size_t)nb >= ix->count || ix->nodes[nb].level < lc) continue;
-                float d = gv_distance_raw(q, HVEC(ix, (size_t)nb), ix->dimension, dt);
+                float d = hnsw_cmp(ix, q, HVEC(ix, (size_t)nb), dt);
                 if (d < cd) { cd = d; cur = (size_t)nb; improved = 1; }
             }
         }
@@ -348,7 +358,7 @@ static int hnsw_search_layer(const HQuery *hq, GV_HNSWScratch *s, size_t lc,
         for (size_t i = 0; i < mx; ++i) {
             int32_t nb = gv_hnsw_nb_load(&nbs[i]);
             if (nb < 0) break;
-            if ((size_t)nb >= ix->count || ix->nodes[nb].level < lc) continue;
+            if ((size_t)nb >= ix->count || (lc > 0 && ix->nodes[nb].level < lc)) continue;
             if (s->visited[nb] == s->epoch) continue;
             s->visited[nb] = s->epoch;
             prefetch_L2(HVEC(ix, (size_t)nb));
@@ -380,7 +390,7 @@ static size_t hnsw_select(const GV_HNSWIndex *ix, const GV_HNSWPair *cands, size
         int keep = 1;
         for (size_t si = 0; si < sn; ++si) {
             if (sel[si] == cn ||
-                gv_distance_raw(cd, HVEC(ix, sel[si]), ix->dimension, ix->distance_type) < cands[ci].d) {
+                hnsw_cmp(ix, cd, HVEC(ix, sel[si]), ix->distance_type) < cands[ci].d) {
                 keep = 0;
                 break;
             }
@@ -453,7 +463,7 @@ static void add_link(GV_HNSWIndex *ix, size_t from, size_t to, size_t level) {
 }
 
 static inline pthread_mutex_t *hnsw_stripe(GV_HNSWIndex *ix, size_t node) {
-    return &ix->link_mu[node & (GV_HNSW_LOCK_STRIPES - 1u)];
+    return &ix->link_mu[node & (GV_HNSW_LOCK_STRIPES - 1u)].mu;
 }
 
 /** add_link under @p from's stripe mutex. */
@@ -509,7 +519,7 @@ static void hnsw_rescue(GV_HNSWIndex *ix, size_t node) {
                 pthread_mutex_unlock(mu);
                 return;
             }
-            float d = gv_distance_raw(HVEC(ix, (size_t)y), HVEC(ix, (size_t)v), ix->dimension, ix->distance_type);
+            float d = hnsw_cmp(ix, HVEC(ix, (size_t)y), HVEC(ix, (size_t)v), ix->distance_type);
             if (d > worst && hnsw_backlinked(ix, (size_t)v, (size_t)y)) {
                 worst = d;
                 victim = j;
@@ -553,7 +563,7 @@ static int hnsw_connect(GV_HNSWIndex *ix, size_t node, size_t ep) {
 
     GV_HNSWPair *seeds = s->aux;
     seeds[0].id = cur;
-    seeds[0].d = gv_distance_raw(nv, HVEC(ix, cur), ix->dimension, ix->distance_type);
+    seeds[0].d = hnsw_cmp(ix, nv, HVEC(ix, cur), ix->distance_type);
     size_t nseeds = 1;
     for (size_t lc = top + 1; lc-- > 0; ) {
         size_t rn = 0;
@@ -592,6 +602,7 @@ void *gv_hnsw_create(size_t dimension, const GV_HNSWConfig *config, GV_SoAStorag
     if (!index) return NULL;
 
     index->dimension = dimension;
+    index->l2sq = gv_l2sq_kernel(dimension);
     index->M = (config && config->M > 0) ? config->M : 16;
     if (index->M > GV_HNSW_MAX_M) index->M = GV_HNSW_MAX_M;
     index->efConstruction = (config && config->efConstruction > 0) ? config->efConstruction : 200;
@@ -631,13 +642,13 @@ void *gv_hnsw_create(size_t dimension, const GV_HNSWConfig *config, GV_SoAStorag
     }
     memset(index->neighbors, 0xFF, index->neighbors_capacity * sizeof(int32_t));
 
-    index->link_mu = (pthread_mutex_t *)gv_alloc(GV_HNSW_LOCK_STRIPES * sizeof(pthread_mutex_t));
+    index->link_mu = (GV_HNSWStripe *)gv_aligned_alloc(GV_HNSW_LOCK_STRIPES * sizeof(GV_HNSWStripe), 64);
     if (!index->link_mu) {
         gv_free(index->neighbors); gv_free(index->offsets);
         gv_free(index->cum_nb_per_level); gv_free(index->nodes); gv_free(index);
         return NULL;
     }
-    for (size_t i = 0; i < GV_HNSW_LOCK_STRIPES; ++i) pthread_mutex_init(&index->link_mu[i], NULL);
+    for (size_t i = 0; i < GV_HNSW_LOCK_STRIPES; ++i) pthread_mutex_init(&index->link_mu[i].mu, NULL);
     pthread_mutex_init(&index->ep_mu, NULL);
 
     if (soa_storage) {
@@ -1120,7 +1131,7 @@ static int hnsw_brute_visit(uint64_t id, void *ctx) {
     size_t node = ix->node_of_vec[id];
     if (node >= ix->count || ix->nodes[node].vector_index != id) return 0;
     if (!hq_eligible(b->hq, node)) return 0;
-    float d = gv_distance_raw(b->hq->q, HVEC(ix, node), ix->dimension, b->hq->dt);
+    float d = hnsw_cmp(ix, b->hq->q, HVEC(ix, node), b->hq->dt);
     res_push(b->s->res, b->rn, b->cap, node, d);
     return 0;
 }
@@ -1191,7 +1202,7 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
         size_t rr = index->quant_rerank > k ? index->quant_rerank : k;
         if (rr > rn) rr = rn;
         for (size_t i = 0; i < rr; ++i) {
-            sorted[i].d = gv_distance_raw(query, HVEC(index, sorted[i].id), index->dimension, distance_type);
+            sorted[i].d = hnsw_cmp(index, query, HVEC(index, sorted[i].id), distance_type);
         }
         qsort(sorted, rr, sizeof(GV_HNSWPair), pair_cmp);
         rn = rr;
@@ -1203,7 +1214,7 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
     for (size_t i = 0; i < out; ++i) {
         size_t cn = sorted[i].id;
         size_t vi = index->nodes[cn].vector_index;
-        results[i].distance = sorted[i].d;
+        results[i].distance = hnsw_report(distance_type, sorted[i].d);
         results[i].id = vi;
         if (out_mode == GV_HNSW_OUT_IDS) continue;
         GV_Vector *rv = (GV_Vector *)gv_alloc(sizeof(GV_Vector));
@@ -1310,9 +1321,9 @@ void gv_hnsw_destroy(void *index_ptr) {
     if (index->soa_storage && index->soa_storage_owned)
         soa_storage_destroy(index->soa_storage);
     if (index->link_mu) {
-        for (size_t i = 0; i < GV_HNSW_LOCK_STRIPES; ++i) pthread_mutex_destroy(&index->link_mu[i]);
+        for (size_t i = 0; i < GV_HNSW_LOCK_STRIPES; ++i) pthread_mutex_destroy(&index->link_mu[i].mu);
         pthread_mutex_destroy(&index->ep_mu);
-        gv_free(index->link_mu);
+        gv_aligned_free(index->link_mu);
     }
     gv_free(index->node_of_vec);
     gv_free(index);

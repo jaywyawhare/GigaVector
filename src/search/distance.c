@@ -386,6 +386,25 @@ float gv_l2sq_raw(const float *a, const float *b, size_t dim) {
     return l2sq_scalar(a, b, dim);
 }
 
+GV_L2sqKernel gv_l2sq_kernel(size_t dim) {
+    unsigned feats = gv_cpu_features();
+    (void)feats;
+    (void)dim;
+#if GV_HAVE_TARGET_AVX512
+    if ((feats & GV_CPU_FEATURE_AVX512F) && dim >= 16) return l2sq_avx512;
+#endif
+#if GV_HAVE_TARGET_AVX2
+    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA) && dim >= 8) return l2sq_avx2;
+#endif
+#if GV_HAVE_TARGET_SSE42
+    if ((feats & GV_CPU_FEATURE_SSE4_2) && dim >= 4) return l2sq_sse;
+#endif
+#ifdef GV_HAVE_NEON
+    if ((feats & GV_CPU_FEATURE_NEON) && dim >= 4) return l2sq_neon;
+#endif
+    return l2sq_scalar;
+}
+
 /** @brief Euclidean distance of two vectors, NAN on invalid arguments. */
 float distance_euclidean(const GV_Vector *a, const GV_Vector *b) {
     if (!dist_args_ok(a, b)) return NAN;
@@ -825,6 +844,14 @@ void gv_distance_batch4(const float *q,
                         size_t dim, GV_DistanceType type,
                         float *d0, float *d1, float *d2, float *d3) {
     batch4_dispatch(q, v0, v1, v2, v3, dim, type, 0, -1.0f, d0, d1, d2, d3);
+}
+
+void gv_distance_batch4_sq(const float *q,
+                           const float *v0, const float *v1,
+                           const float *v2, const float *v3,
+                           size_t dim, GV_DistanceType type,
+                           float *d0, float *d1, float *d2, float *d3) {
+    batch4_dispatch(q, v0, v1, v2, v3, dim, type, 1, -1.0f, d0, d1, d2, d3);
 }
 
 /** @brief ::distance over two raw @p dim float arrays. */

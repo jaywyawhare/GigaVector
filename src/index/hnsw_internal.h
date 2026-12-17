@@ -27,7 +27,13 @@ enum {
     GV_HNSW_LINK_FAILED = 3
 };
 
-#define GV_HNSW_LOCK_STRIPES 512u
+#define GV_HNSW_LOCK_STRIPES 4096u
+
+/** A link stripe mutex alone on its cache line, so neighbouring stripes never bounce together. */
+typedef union {
+    pthread_mutex_t mu;
+    char pad[64 * ((sizeof(pthread_mutex_t) + 63) / 64)];
+} GV_HNSWStripe;
 
 typedef struct {
     float d;
@@ -35,9 +41,9 @@ typedef struct {
 } GV_HNSWPair;
 
 typedef struct {
-    uint32_t *visited;
+    uint16_t *visited;
     size_t vcap;
-    uint32_t epoch;
+    uint16_t epoch;
     GV_HNSWPair *cand;
     size_t cand_cap;
     GV_HNSWPair *res;
@@ -76,11 +82,12 @@ typedef struct {
     size_t *node_of_vec;
     size_t node_of_vec_cap;
 
-    pthread_mutex_t *link_mu;
+    GV_HNSWStripe *link_mu;
     pthread_mutex_t ep_mu;
     size_t n_unlinked;
     size_t n_link_failed;
     size_t link_floor;
+    GV_L2sqKernel l2sq;
 } GV_HNSWIndex;
 
 static inline int32_t *gv_hnsw_nb_begin(const GV_HNSWIndex *index, size_t node_idx, size_t level) {

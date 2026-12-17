@@ -36,6 +36,29 @@ int main(void) {
     ASSERT(isnan(distance(NULL, &vb, GV_DISTANCE_DOT_PRODUCT)), "dot error is NAN, not a valid -1");
     ASSERT(distance_scalar(&va, &vb, GV_DISTANCE_HAMMING) == 2.0f, "scalar hamming = 2");
 
+    {
+        static float x[768], y[4][768];
+        for (int i = 0; i < 768; i++) {
+            x[i] = (float)((i * 37) % 101) / 50.0f - 1.0f;
+            for (int r = 0; r < 4; r++) y[r][i] = (float)((i * 53 + r * 17) % 97) / 48.0f - 1.0f;
+        }
+        size_t dims[] = {3, 8, 17, 64, 768};
+        int same = 1;
+        for (size_t di = 0; di < 5; di++) {
+            size_t d = dims[di];
+            GV_L2sqKernel k = gv_l2sq_kernel(d);
+            for (int r = 0; r < 4; r++)
+                if (k == NULL || fabsf(k(x, y[r], d) - gv_l2sq_raw(x, y[r], d)) > 1e-3f) same = 0;
+            float o[4];
+            gv_distance_batch4_sq(x, y[0], y[1], y[2], y[3], d, GV_DISTANCE_EUCLIDEAN, &o[0], &o[1], &o[2], &o[3]);
+            for (int r = 0; r < 4; r++)
+                if (fabsf(o[r] - gv_l2sq_raw(x, y[r], d)) > 1e-3f * (1.0f + o[r])) same = 0;
+            gv_distance_batch4_sq(x, y[0], y[1], y[2], y[3], d, GV_DISTANCE_DOT_PRODUCT, &o[0], &o[1], &o[2], &o[3]);
+            if (fabsf(o[1] - gv_distance_raw(x, y[1], d, GV_DISTANCE_DOT_PRODUCT)) > 1e-3f * (1.0f + fabsf(o[1]))) same = 0;
+        }
+        ASSERT(same, "resolved l2sq kernel and squared batch4 match gv_l2sq_raw");
+    }
+
     /* sanity: other metrics still route */
     ASSERT(distance(&va, &vb, GV_DISTANCE_EUCLIDEAN) >= 0.0f, "euclidean routes");
     ASSERT(distance(&va, &vb, GV_DISTANCE_HAMMING) == 2.0f, "hamming = 2");

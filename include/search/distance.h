@@ -151,6 +151,19 @@ float gv_distance_raw(const float *a, const float *b, size_t dim, GV_DistanceTyp
 /** @brief Squared L2 distance of two raw @p dim float arrays, SIMD dispatched (no sqrt). */
 float gv_l2sq_raw(const float *a, const float *b, size_t dim);
 
+/** Squared-L2 kernel over two raw float arrays of the given dimension. */
+typedef float (*GV_L2sqKernel)(const float *a, const float *b, size_t dim);
+
+/** @brief The ::gv_l2sq_raw kernel this CPU uses for @p dim, resolved once so hot loops skip dispatch. */
+GV_L2sqKernel gv_l2sq_kernel(size_t dim);
+
+/** @brief ::gv_distance_batch4 returning squared L2 for EUCLIDEAN; other metrics are unchanged. */
+void gv_distance_batch4_sq(const float *q,
+                           const float *v0, const float *v1,
+                           const float *v2, const float *v3,
+                           size_t dim, GV_DistanceType type,
+                           float *d0, float *d1, float *d2, float *d3);
+
 /** @brief Squared L2 distances from @p q to @p n contiguous row-major @p dim vectors at @p rows into @p out. */
 void gv_l2sq_rows(const float *q, const float *rows, size_t n, size_t dim, float *out);
 
