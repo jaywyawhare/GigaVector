@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdint.h>
 #include "security/crypto.h"
 #include "../test_tmp.h"
 
@@ -165,6 +166,99 @@ static int test_algorithm_string(void) {
     return 0;
 }
 
+/** @brief Read a whole file into a malloc'd buffer. */
+static unsigned char *slurp(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char *buf = malloc(n > 0 ? (size_t)n : 1);
+    if (buf && fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); buf = NULL; }
+    fclose(f);
+    *len = (size_t)n;
+    return buf;
+}
+
+/** @brief Write @p len bytes to @p path. */
+static int spew(const char *path, const unsigned char *buf, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int ok = fwrite(buf, 1, len, f) == len;
+    return (fclose(f) == 0 && ok) ? 0 : -1;
+}
+
+/** @brief Offsets of the length-framed chunks after the 21-byte v2 header. */
+static size_t frame_offsets(const unsigned char *buf, size_t len, size_t *offs, size_t max) {
+    size_t n = 0, pos = 21;
+    while (pos + 4 <= len && n < max) {
+        uint32_t clen = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1] << 8) |
+                        ((uint32_t)buf[pos + 2] << 16) | ((uint32_t)buf[pos + 3] << 24);
+        offs[n++] = pos;
+        pos += 4 + clen;
+    }
+    offs[n] = pos;
+    return n;
+}
+
+static int test_file_encrypt_bound_chunks(void) {
+    char plain[512], enc[512], dec[512];
+    gv_test_make_temp_path(plain, sizeof(plain), "gv_test_crypto_plain", ".bin");
+    gv_test_make_temp_path(enc, sizeof(enc), "gv_test_crypto_enc", ".bin");
+    gv_test_make_temp_path(dec, sizeof(dec), "gv_test_crypto_dec", ".bin");
+
+    GV_CryptoContext *ctx = crypto_create(NULL);
+    GV_CryptoKey key;
+    ASSERT(ctx && crypto_generate_key(&key) == 0, "ctx + key");
+
+    size_t plen = 3 * 64 * 1024 + 123;
+    unsigned char *data = malloc(plen);
+    ASSERT(data != NULL, "alloc");
+    for (size_t i = 0; i < plen; i++) data[i] = (unsigned char)(i * 31 + 7);
+    ASSERT(spew(plain, data, plen) == 0, "write plaintext");
+
+    ASSERT(crypto_encrypt_file(ctx, &key, plain, enc) == 0, "encrypt file");
+    ASSERT(crypto_decrypt_file(ctx, &key, enc, dec) == 0, "decrypt file");
+    size_t dlen = 0;
+    unsigned char *out = slurp(dec, &dlen);
+    ASSERT(out && dlen == plen && memcmp(out, data, plen) == 0, "roundtrip matches");
+    free(out);
+
+    size_t elen = 0;
+    unsigned char *e = slurp(enc, &elen);
+    ASSERT(e != NULL, "read ciphertext");
+    size_t offs[16];
+    size_t frames = frame_offsets(e, elen, offs, 15);
+    ASSERT(frames == 4 && offs[frames] == elen, "four chunks");
+
+    ASSERT(spew(enc, e, offs[3]) == 0, "truncate final chunk");
+    ASSERT(crypto_decrypt_file(ctx, &key, enc, dec) != 0, "truncation detected");
+
+    size_t l0 = offs[1] - offs[0], l1 = offs[2] - offs[1];
+    unsigned char *swapped = malloc(elen);
+    ASSERT(swapped != NULL, "alloc");
+    memcpy(swapped, e, offs[0]);
+    memcpy(swapped + offs[0], e + offs[1], l1);
+    memcpy(swapped + offs[0] + l1, e + offs[0], l0);
+    memcpy(swapped + offs[2], e + offs[2], elen - offs[2]);
+    ASSERT(spew(enc, swapped, elen) == 0, "write reordered");
+    ASSERT(crypto_decrypt_file(ctx, &key, enc, dec) != 0, "reorder detected");
+    free(swapped);
+
+    ASSERT(spew(plain, data, 0) == 0, "empty plaintext");
+    ASSERT(crypto_encrypt_file(ctx, &key, plain, enc) == 0, "encrypt empty");
+    ASSERT(crypto_decrypt_file(ctx, &key, enc, dec) == 0, "decrypt empty");
+    out = slurp(dec, &dlen);
+    ASSERT(out && dlen == 0, "empty roundtrip");
+    free(out);
+
+    free(e);
+    free(data);
+    crypto_wipe_key(&key);
+    crypto_destroy(ctx);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -178,6 +272,7 @@ int main(void) {
         {"Testing constant time compare...",   test_constant_time_compare},
         {"Testing HMAC-SHA256...",             test_hmac_sha256},
         {"Testing algorithm string...",        test_algorithm_string},
+        {"Testing file chunks bound to position...", test_file_encrypt_bound_chunks},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

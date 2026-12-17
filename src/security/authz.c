@@ -40,21 +40,19 @@ int authz_define_role(GV_AuthzManager *authz, const char *name,
                           size_t namespace_count) {
     if (!authz || !name || (namespace_count > 0 && !namespaces)) return -1;
 
-    if (rbac_has_role(authz->rbac, name)) {
-        if (rbac_clear_rules(authz->rbac, name) != 0) return -1;
-    } else if (rbac_create_role(authz->rbac, name) != 0) {
-        return -1;
-    }
-
+    GV_RBACRule wildcard = { (char *)"*", permissions };
     if (namespace_count == 0) {
-        return rbac_add_rule(authz->rbac, name, "*", permissions);
+        return rbac_replace_rules(authz->rbac, name, &wildcard, 1, 1);
     }
+    GV_RBACRule *rules = gv_calloc(namespace_count, sizeof(GV_RBACRule));
+    if (!rules) return -1;
     for (size_t i = 0; i < namespace_count; i++) {
-        if (!namespaces[i] || rbac_add_rule(authz->rbac, name, namespaces[i], permissions) != 0) {
-            return -1;
-        }
+        rules[i].resource = (char *)namespaces[i];
+        rules[i].permissions = permissions;
     }
-    return 0;
+    int rc = rbac_replace_rules(authz->rbac, name, rules, namespace_count, 1);
+    gv_free(rules);
+    return rc;
 }
 
 int authz_remove_role(GV_AuthzManager *authz, const char *name) {

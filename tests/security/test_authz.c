@@ -169,6 +169,31 @@ static int test_authz_permission_string(void) {
     return 0;
 }
 
+static int test_authz_namespace_roles(void) {
+    GV_AuthzManager *authz = authz_create();
+    ASSERT(authz != NULL, "authz manager creation");
+    const char *ns[2] = { "alpha", "beta" };
+    ASSERT(authz_define_role(authz, "scoped", GV_PERM_READ, ns, 2) == 0, "define scoped role");
+    ASSERT(authz_assign_role(authz, "carol", "scoped") == 0, "assign");
+    GV_Identity id = make_identity("carol");
+    ASSERT(authz_can_read(authz, &id, "alpha") == 1, "alpha readable");
+    ASSERT(authz_can_read(authz, &id, "gamma") == 0, "gamma not readable");
+    ASSERT(authz_can_write(authz, &id, "alpha") == 0, "alpha not writable");
+
+    const char *ns2[1] = { "gamma" };
+    ASSERT(authz_define_role(authz, "scoped", GV_PERM_READ | GV_PERM_WRITE, ns2, 1) == 0, "redefine");
+    ASSERT(authz_can_read(authz, &id, "alpha") == 0, "old namespace dropped");
+    ASSERT(authz_can_write(authz, &id, "gamma") == 1, "new namespace applies to existing assignment");
+
+    const char *bad[2] = { "delta", NULL };
+    ASSERT(authz_define_role(authz, "scoped", GV_PERM_READ, bad, 2) == -1, "NULL namespace rejected");
+    ASSERT(authz_can_write(authz, &id, "gamma") == 1, "failed redefine leaves role intact");
+
+    free_identity(&id);
+    authz_destroy(authz);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -182,6 +207,7 @@ int main(void) {
         {"Testing authz revoke role...", test_authz_revoke_role},
         {"Testing authz builtin roles...", test_authz_builtin_roles},
         {"Testing authz permission string...", test_authz_permission_string},
+        {"Testing authz namespace roles...", test_authz_namespace_roles},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

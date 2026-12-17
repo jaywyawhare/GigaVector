@@ -81,7 +81,7 @@ void auth_config_init(GV_AuthConfig *config);
 /**
  * @brief Create an authentication manager.
  *
- * @param config Authentication configuration (NULL for no auth).
+ * @param config Authentication configuration (NULL for no auth); its strings are copied.
  * @return Auth manager instance, or NULL on error.
  */
 GV_AuthManager *auth_create(const GV_AuthConfig *config);
@@ -121,10 +121,10 @@ int auth_generate_api_key_scoped(GV_AuthManager *auth, const char *description,
  *
  * @param auth Auth manager.
  * @param key_id Key identifier.
- * @param key_hash SHA-256 hash of key (hex string).
+ * @param key_hash SHA-256 hash of key (64 lowercase hex chars).
  * @param description Human-readable description.
  * @param expires_at Expiration timestamp (0 = never).
- * @return 0 on success, -1 on error.
+ * @return 0 on success, -1 on error (malformed hash, duplicate key id or hash, or no free slot).
  */
 int auth_add_api_key(GV_AuthManager *auth, const char *key_id,
                          const char *key_hash, const char *description,
@@ -133,6 +133,7 @@ int auth_add_api_key(GV_AuthManager *auth, const char *key_id,
 /**
  * @brief Revoke an API key.
  *
+ * The key stays listed as disabled; revoked and expired keys are purged when the key table fills.
  * @param auth Auth manager.
  * @param key_id Key identifier to revoke.
  * @return 0 on success, -1 on error.
@@ -182,7 +183,8 @@ GV_AuthResult auth_verify_jwt(GV_AuthManager *auth, const char *token,
 /**
  * @brief Authenticate with any credential.
  *
- * Auto-detects credential type and validates.
+ * Validates an API key when the type is GV_AUTH_API_KEY, a JWT when it is GV_AUTH_JWT;
+ * the other kind is rejected with GV_AUTH_INVALID_FORMAT.
  *
  * @param auth Auth manager.
  * @param credential Credential string (API key or JWT).

@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "security/rbac.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -152,6 +153,77 @@ static int test_role_inheritance(void) {
     return 0;
 }
 
+static int test_delete_role_revokes_users(void) {
+    GV_RBACManager *mgr = rbac_create();
+    ASSERT(mgr != NULL, "RBAC manager creation");
+    ASSERT(rbac_create_role(mgr, "ops") == 0, "create ops");
+    ASSERT(rbac_add_rule(mgr, "ops", "*", GV_PERM_ALL) == 0, "ops rule");
+    ASSERT(rbac_assign_role(mgr, "alice", "ops") == 0, "assign ops");
+    ASSERT(rbac_delete_role(mgr, "ops") == 0, "delete ops");
+
+    char **roles = NULL;
+    size_t count = 0;
+    ASSERT(rbac_get_user_roles(mgr, "alice", &roles, &count) == 0, "get roles");
+    ASSERT(count == 0, "deleted role stripped from user");
+    rbac_free_string_list(roles, count);
+
+    ASSERT(rbac_create_role(mgr, "ops") == 0, "recreate ops");
+    ASSERT(rbac_add_rule(mgr, "ops", "*", GV_PERM_ALL) == 0, "recreated rule");
+    ASSERT(rbac_check(mgr, "alice", "*", GV_PERM_READ) == 0, "recreated role not silently regranted");
+    rbac_destroy(mgr);
+    return 0;
+}
+
+static int test_namespace_scoped_rules(void) {
+    GV_RBACManager *mgr = rbac_create();
+    ASSERT(mgr != NULL, "RBAC manager creation");
+    rbac_create_role(mgr, "tenant");
+    ASSERT(rbac_add_rule(mgr, "tenant", "tenant_a", GV_PERM_READ) == 0, "exact rule");
+    ASSERT(rbac_add_rule(mgr, "tenant", "team_*", GV_PERM_READ | GV_PERM_WRITE) == 0, "prefix rule");
+    rbac_assign_role(mgr, "bob", "tenant");
+
+    ASSERT(rbac_check(mgr, "bob", "tenant_a", GV_PERM_READ) == 1, "exact namespace granted");
+    ASSERT(rbac_check(mgr, "bob", "tenant_a", GV_PERM_WRITE) == 0, "exact namespace write denied");
+    ASSERT(rbac_check(mgr, "bob", "tenant_b", GV_PERM_READ) == 0, "other namespace denied");
+    ASSERT(rbac_check(mgr, "bob", "team_x", GV_PERM_WRITE) == 1, "prefix namespace granted");
+    ASSERT(rbac_check(mgr, "bob", "teamx", GV_PERM_READ) == 0, "prefix must match fully");
+    ASSERT(rbac_check(mgr, "bob", "*", GV_PERM_READ) == 0, "scoped role grants nothing global");
+    rbac_destroy(mgr);
+    return 0;
+}
+
+static int test_replace_rules_atomic(void) {
+    GV_RBACManager *mgr = rbac_create();
+    ASSERT(mgr != NULL, "RBAC manager creation");
+    GV_RBACRule first[2] = { { (char *)"a", GV_PERM_READ }, { (char *)"b", GV_PERM_READ } };
+    ASSERT(rbac_replace_rules(mgr, "r", first, 2, 0) == -1, "missing role without create fails");
+    ASSERT(rbac_replace_rules(mgr, "r", first, 2, 1) == 0, "create with rules");
+    rbac_assign_role(mgr, "u", "r");
+    ASSERT(rbac_check(mgr, "u", "b", GV_PERM_READ) == 1, "rule b present");
+
+    GV_RBACRule bad[2] = { { (char *)"c", GV_PERM_READ }, { NULL, GV_PERM_READ } };
+    ASSERT(rbac_replace_rules(mgr, "r", bad, 2, 1) == -1, "invalid rule set rejected");
+    ASSERT(rbac_check(mgr, "u", "b", GV_PERM_READ) == 1, "failed replace leaves rules intact");
+    ASSERT(rbac_check(mgr, "u", "c", GV_PERM_READ) == 0, "failed replace adds nothing");
+
+    GV_RBACRule second[1] = { { (char *)"c", GV_PERM_WRITE } };
+    ASSERT(rbac_replace_rules(mgr, "r", second, 1, 1) == 0, "replace");
+    ASSERT(rbac_check(mgr, "u", "a", GV_PERM_READ) == 0, "old rule gone");
+    ASSERT(rbac_check(mgr, "u", "c", GV_PERM_WRITE) == 1, "new rule active");
+
+    char path[512];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_test_rbac_save", ".json") == 0, "temp path");
+    ASSERT(rbac_save(mgr, path) == 0, "save");
+    ASSERT(rbac_save(mgr, path) == 0, "save over existing file");
+    GV_RBACManager *loaded = rbac_load(path);
+    ASSERT(loaded != NULL, "load");
+    ASSERT(rbac_check(loaded, "u", "c", GV_PERM_WRITE) == 1, "rules survive save/load");
+    rbac_destroy(loaded);
+    unlink(path);
+    rbac_destroy(mgr);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -165,6 +237,9 @@ int main(void) {
         {"Testing revoke role...",              test_revoke_role},
         {"Testing init defaults...",            test_init_defaults},
         {"Testing role inheritance...",         test_role_inheritance},
+        {"Testing delete role revokes users...", test_delete_role_revokes_users},
+        {"Testing namespace-scoped rules...",   test_namespace_scoped_rules},
+        {"Testing replace rules atomically...", test_replace_rules_atomic},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

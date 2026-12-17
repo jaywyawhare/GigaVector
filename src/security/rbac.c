@@ -7,6 +7,7 @@
 #include "security/rbac.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "core/atomic_file.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -103,14 +104,14 @@ static void index_user(GV_RBACManager *mgr, size_t ui) {
     }
 }
 
-/**
- * @brief Check if a resource string matches a rule resource.
- *
- * Wildcard "*" matches everything. Otherwise exact match.
- */
+/** @brief Rule "*" matches everything, "prefix*" matches names starting with prefix, else exact; target "*" (global) only matches "*". */
 static int resource_matches(const char *rule_resource, const char *target) {
     if (strcmp(rule_resource, "*") == 0) return 1;
-    if (target == NULL) return 0;
+    if (target == NULL || strcmp(target, "*") == 0) return 0;
+    size_t rlen = strlen(rule_resource);
+    if (rlen > 1 && rule_resource[rlen - 1] == '*') {
+        return strncmp(rule_resource, target, rlen - 1) == 0;
+    }
     return strcmp(rule_resource, target) == 0;
 }
 
@@ -339,6 +340,20 @@ int rbac_delete_role(GV_RBACManager *mgr, const char *role_name) {
     if (idx < 0) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return -1;
+    }
+
+    for (size_t u = 0; u < mgr->user_count; u++) {
+        UserEntry *user = &mgr->users[u];
+        size_t kept = 0;
+        for (size_t r = 0; r < user->role_count; r++) {
+            if (strcmp(user->role_names[r], role_name) == 0) {
+                gv_free(user->role_names[r]);
+            } else {
+                user->role_names[kept++] = user->role_names[r];
+            }
+        }
+        for (size_t r = kept; r < user->role_count; r++) user->role_names[r] = NULL;
+        user->role_count = kept;
     }
 
     gv_free(mgr->roles[idx].name);
@@ -683,7 +698,8 @@ int rbac_save(const GV_RBACManager *mgr, const char *filepath) {
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
 
-    FILE *fp = fopen(filepath, "w");
+    GV_AtomicFile af;
+    FILE *fp = gv_atomic_open(&af, filepath);
     if (!fp) {
         pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
         return -1;
@@ -747,10 +763,10 @@ int rbac_save(const GV_RBACManager *mgr, const char *filepath) {
 
     fprintf(fp, "}\n");
 
-    fclose(fp);
+    int rc = gv_atomic_commit(&af, !ferror(fp));
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-    return 0;
+    return rc;
 }
 
 GV_RBACManager *rbac_load(const char *filepath) {
@@ -1118,6 +1134,57 @@ int rbac_clear_rules(GV_RBACManager *mgr, const char *role_name) {
     }
     pthread_rwlock_unlock(&mgr->rwlock);
     return idx >= 0 ? 0 : -1;
+}
+
+int rbac_replace_rules(GV_RBACManager *mgr, const char *role_name,
+                       const GV_RBACRule *rules, size_t count, int create) {
+    if (!mgr || !role_name || (count > 0 && !rules) || count > MAX_RULES_PER_ROLE) return -1;
+
+    RuleEntry fresh[MAX_RULES_PER_ROLE];
+    size_t n = 0;
+    char *name_copy = NULL;
+    int rc = -1;
+    for (size_t i = 0; i < count; i++) {
+        if (!rules[i].resource) goto out;
+        size_t dup = n;
+        for (size_t j = 0; j < n; j++) {
+            if (strcmp(fresh[j].resource, rules[i].resource) == 0) { dup = j; break; }
+        }
+        if (dup < n) {
+            fresh[dup].permissions = rules[i].permissions;
+            continue;
+        }
+        fresh[n].resource = gv_dup_cstr(rules[i].resource);
+        if (!fresh[n].resource) goto out;
+        fresh[n].permissions = rules[i].permissions;
+        n++;
+    }
+    if (create && !(name_copy = gv_dup_cstr(role_name))) goto out;
+
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    int idx = find_role_index(mgr, role_name);
+    if (idx < 0 && create && mgr->role_count < MAX_ROLES) {
+        idx = (int)mgr->role_count++;
+        memset(&mgr->roles[idx], 0, sizeof(RoleEntry));
+        mgr->roles[idx].name = name_copy;
+        mgr->roles[idx].parent_index = -1;
+        name_copy = NULL;
+    }
+    if (idx >= 0) {
+        RoleEntry *role = &mgr->roles[idx];
+        for (size_t i = 0; i < role->rule_count; i++) gv_free(role->rules[i].resource);
+        memset(role->rules, 0, sizeof(role->rules));
+        memcpy(role->rules, fresh, n * sizeof(RuleEntry));
+        role->rule_count = n;
+        n = 0;
+        rc = 0;
+    }
+    pthread_rwlock_unlock(&mgr->rwlock);
+
+out:
+    for (size_t i = 0; i < n; i++) gv_free(fresh[i].resource);
+    gv_free(name_copy);
+    return rc;
 }
 
 int rbac_get_role_rules(const GV_RBACManager *mgr, const char *role_name,

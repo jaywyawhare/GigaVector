@@ -10,6 +10,7 @@
 #include "core/memory.h"
 #include "core/utils.h"
 #include "security/auth.h"  /* For SHA-256 */
+#include "core/atomic_file.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -47,20 +48,6 @@
 
 struct GV_CryptoContext {
     GV_CryptoConfig config;
-};
-
-struct GV_CryptoStream {
-    GV_CryptoContext *ctx;
-    GV_CryptoKey key;
-    unsigned char roundkeys[240];
-    int encrypting;
-    unsigned char buffer[16];   /* partial input block accumulator */
-    size_t buffer_len;
-    unsigned char prev[16];     /* CBC chaining block (holds the IV initially) */
-    int iv_done;                /* encrypt: IV emitted; decrypt: IV consumed */
-    unsigned char held[16];     /* decrypt: previous plaintext block, held back so
-                                 * final() can strip the PKCS7 padding of the LAST block */
-    int have_held;
 };
 
 /* Software AES-256 (table-based) used ONLY on the AES-256-CBC path, and ONLY in
@@ -686,6 +673,27 @@ int crypto_decrypt_cbc_legacy(const GV_CryptoKey *key,
 }
 
 #define FILE_BUFFER_SIZE (64 * 1024)
+#define FILE_MAGIC "GVEF"
+#define FILE_VERSION 2
+#define FILE_ID_LEN 16
+#define FILE_CHUNK_HDR (FILE_ID_LEN + 8 + 1)
+
+/** @brief Write a 32-bit little-endian length prefix; 0 on success. */
+static int file_write_len(FILE *fp, size_t len) {
+    unsigned char b[4] = { (unsigned char)len, (unsigned char)(len >> 8),
+                           (unsigned char)(len >> 16), (unsigned char)(len >> 24) };
+    return fwrite(b, 1, 4, fp) == 4 ? 0 : -1;
+}
+
+/** @brief Read a 32-bit little-endian length prefix: 1 read, 0 clean EOF, -1 error. */
+static int file_read_len(FILE *fp, uint32_t *len) {
+    unsigned char b[4];
+    size_t got = fread(b, 1, 4, fp);
+    if (got == 0 && feof(fp)) return 0;
+    if (got != 4) return -1;
+    *len = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return 1;
+}
 
 int crypto_encrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                             const char *input_path, const char *output_path) {
@@ -693,49 +701,58 @@ int crypto_encrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
 
     FILE *fin = fopen(input_path, "rb");
     if (!fin) return -1;
-
-    FILE *fout = fopen(output_path, "wb");
+    GV_AtomicFile af;
+    FILE *fout = gv_atomic_open(&af, output_path);
     if (!fout) {
         fclose(fin);
         return -1;
     }
 
-    unsigned char *buffer = gv_alloc(FILE_BUFFER_SIZE);
-    unsigned char *cipher = gv_alloc(FILE_BUFFER_SIZE + CRYPTO_MAX_OVERHEAD);
-    if (!buffer || !cipher) {
-        gv_free(buffer);
-        gv_free(cipher);
-        fclose(fin);
-        fclose(fout);
-        return -1;
+    unsigned char *cur = gv_alloc(FILE_CHUNK_HDR + FILE_BUFFER_SIZE);
+    unsigned char *next = gv_alloc(FILE_BUFFER_SIZE);
+    unsigned char *cipher = gv_alloc(FILE_CHUNK_HDR + FILE_BUFFER_SIZE + CRYPTO_MAX_OVERHEAD);
+    unsigned char file_id[FILE_ID_LEN];
+    int ok = cur && next && cipher && gv_secure_random_bytes(file_id, FILE_ID_LEN) == 0;
+    if (ok) {
+        unsigned char hdr[4 + 1 + FILE_ID_LEN];
+        memcpy(hdr, FILE_MAGIC, 4);
+        hdr[4] = FILE_VERSION;
+        memcpy(hdr + 5, file_id, FILE_ID_LEN);
+        ok = fwrite(hdr, 1, sizeof(hdr), fout) == sizeof(hdr);
     }
 
-    /* Each 64 KiB plaintext chunk is encrypted independently (crypto_encrypt now
-     * embeds its own nonce/IV + tag/pad, so a chunk's ciphertext is larger than
-     * its plaintext by a variable amount). Length-FRAME every chunk so the
-     * decryptor reads exactly cipher_len bytes - the old code re-read fixed 64 KiB
-     * chunks, which desynced after the first chunk for any file > 64 KiB. */
-    int rc = 0;
-    size_t nread;
-    while ((nread = fread(buffer, 1, FILE_BUFFER_SIZE, fin)) > 0) {
+    /* Each chunk's plaintext carries [file id][chunk index LE64][final flag], so the
+     * AEAD tag binds it to its file and position and the last chunk is marked. */
+    size_t cur_len = ok ? fread(cur + FILE_CHUNK_HDR, 1, FILE_BUFFER_SIZE, fin) : 0;
+    uint64_t index = 0;
+    while (ok) {
+        size_t next_len = cur_len == FILE_BUFFER_SIZE ? fread(next, 1, FILE_BUFFER_SIZE, fin) : 0;
+        if (ferror(fin)) { ok = 0; break; }
+        int final = next_len == 0;
+        memcpy(cur, file_id, FILE_ID_LEN);
+        for (int i = 0; i < 8; i++) cur[FILE_ID_LEN + i] = (unsigned char)(index >> (8 * i));
+        cur[FILE_ID_LEN + 8] = (unsigned char)final;
         size_t cipher_len = 0;
-        if (crypto_encrypt(ctx, key, buffer, nread, cipher, &cipher_len) != 0) { rc = -1; break; }
-        unsigned char lenbuf[4];
-        lenbuf[0] = (unsigned char)(cipher_len & 0xFF);
-        lenbuf[1] = (unsigned char)((cipher_len >> 8) & 0xFF);
-        lenbuf[2] = (unsigned char)((cipher_len >> 16) & 0xFF);
-        lenbuf[3] = (unsigned char)((cipher_len >> 24) & 0xFF);
-        if (fwrite(lenbuf, 1, 4, fout) != 4 ||
-            fwrite(cipher, 1, cipher_len, fout) != cipher_len) { rc = -1; break; }
+        if (crypto_encrypt(ctx, key, cur, FILE_CHUNK_HDR + cur_len, cipher, &cipher_len) != 0 ||
+            file_write_len(fout, cipher_len) != 0 ||
+            fwrite(cipher, 1, cipher_len, fout) != cipher_len) {
+            ok = 0;
+            break;
+        }
+        if (final) break;
+        memcpy(cur + FILE_CHUNK_HDR, next, next_len);
+        cur_len = next_len;
+        index++;
     }
-    if (ferror(fin)) rc = -1;
+    if (ferror(fin) || ferror(fout)) ok = 0;
 
-    gv_free(buffer);
+    if (cur) gv_secure_zero(cur, FILE_CHUNK_HDR + FILE_BUFFER_SIZE);
+    if (next) gv_secure_zero(next, FILE_BUFFER_SIZE);
+    gv_free(cur);
+    gv_free(next);
     gv_free(cipher);
-    if (fclose(fout) != 0) rc = -1;
     fclose(fin);
-
-    return rc;
+    return gv_atomic_commit(&af, ok);
 }
 
 int crypto_decrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
@@ -744,176 +761,88 @@ int crypto_decrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
 
     FILE *fin = fopen(input_path, "rb");
     if (!fin) return -1;
+    GV_AtomicFile af;
+    FILE *fout = gv_atomic_open(&af, output_path);
+    if (!fout) {
+        fclose(fin);
+        return -1;
+    }
 
-    FILE *fout = fopen(output_path, "wb");
+    size_t cap = FILE_CHUNK_HDR + FILE_BUFFER_SIZE + CRYPTO_MAX_OVERHEAD;
+    unsigned char *cbuf = gv_alloc(cap);
+    unsigned char *plain = gv_alloc(cap);
+    unsigned char hdr[4 + 1 + FILE_ID_LEN];
+    int ok = cbuf && plain && fread(hdr, 1, sizeof(hdr), fin) == sizeof(hdr) &&
+             memcmp(hdr, FILE_MAGIC, 4) == 0 && hdr[4] == FILE_VERSION;
+
+    uint64_t expect = 0;
+    int saw_final = 0;
+    while (ok) {
+        uint32_t clen = 0;
+        int r = file_read_len(fin, &clen);
+        if (r == 0) break;
+        size_t plain_len = 0;
+        if (r < 0 || saw_final || clen == 0 || clen > cap ||
+            fread(cbuf, 1, clen, fin) != clen ||
+            crypto_decrypt(ctx, key, cbuf, clen, plain, &plain_len) != 0 ||
+            plain_len < FILE_CHUNK_HDR ||
+            crypto_constant_time_compare(plain, hdr + 5, FILE_ID_LEN) != 0) {
+            ok = 0;
+            break;
+        }
+        uint64_t index = 0;
+        for (int i = 0; i < 8; i++) index |= (uint64_t)plain[FILE_ID_LEN + i] << (8 * i);
+        unsigned char final = plain[FILE_ID_LEN + 8];
+        if (index != expect || final > 1) { ok = 0; break; }
+        size_t data_len = plain_len - FILE_CHUNK_HDR;
+        if (fwrite(plain + FILE_CHUNK_HDR, 1, data_len, fout) != data_len) { ok = 0; break; }
+        saw_final = final;
+        expect++;
+    }
+    if (!saw_final || ferror(fin) || ferror(fout)) ok = 0;
+
+    if (plain) gv_secure_zero(plain, cap);
+    gv_free(cbuf);
+    gv_free(plain);
+    fclose(fin);
+    return gv_atomic_commit(&af, ok);
+}
+
+int crypto_decrypt_file_legacy(GV_CryptoContext *ctx, const GV_CryptoKey *key,
+                               const char *input_path, const char *output_path) {
+    if (!ctx || !key || !input_path || !output_path) return -1;
+
+    FILE *fin = fopen(input_path, "rb");
+    if (!fin) return -1;
+    GV_AtomicFile af;
+    FILE *fout = gv_atomic_open(&af, output_path);
     if (!fout) {
         fclose(fin);
         return -1;
     }
 
     size_t cap = FILE_BUFFER_SIZE + CRYPTO_MAX_OVERHEAD;
-    unsigned char *cbuf  = gv_alloc(cap);
-    unsigned char *plain = gv_alloc(cap);   /* plaintext is never larger than its ciphertext */
-    if (!cbuf || !plain) {
-        gv_free(cbuf);
-        gv_free(plain);
-        fclose(fin);
-        fclose(fout);
-        return -1;
-    }
-
-    /* Read each length-framed chunk: [4-byte LE cipher_len][cipher bytes]. */
-    int rc = 0;
-    size_t got;
-    unsigned char lenbuf[4];
-    while ((got = fread(lenbuf, 1, 4, fin)) == 4) {
-        uint32_t clen = (uint32_t)lenbuf[0] | ((uint32_t)lenbuf[1] << 8) |
-                        ((uint32_t)lenbuf[2] << 16) | ((uint32_t)lenbuf[3] << 24);
-        if (clen == 0 || clen > cap) { rc = -1; break; }   /* corrupt/oversized frame */
-        if (fread(cbuf, 1, clen, fin) != clen) { rc = -1; break; }
+    unsigned char *cbuf = gv_alloc(cap);
+    unsigned char *plain = gv_alloc(cap);
+    int ok = cbuf && plain;
+    while (ok) {
+        uint32_t clen = 0;
+        int r = file_read_len(fin, &clen);
+        if (r == 0) break;
         size_t plain_len = 0;
-        if (crypto_decrypt(ctx, key, cbuf, clen, plain, &plain_len) != 0) { rc = -1; break; }
-        if (fwrite(plain, 1, plain_len, fout) != plain_len) { rc = -1; break; }
+        if (r < 0 || clen == 0 || clen > cap || fread(cbuf, 1, clen, fin) != clen ||
+            crypto_decrypt(ctx, key, cbuf, clen, plain, &plain_len) != 0 ||
+            fwrite(plain, 1, plain_len, fout) != plain_len) {
+            ok = 0;
+        }
     }
-    if (got != 0 && got != 4) rc = -1;   /* trailing partial length header = corruption */
-    if (ferror(fin)) rc = -1;
+    if (ferror(fin) || ferror(fout)) ok = 0;
 
+    if (plain) gv_secure_zero(plain, cap);
     gv_free(cbuf);
     gv_free(plain);
-    if (fclose(fout) != 0) rc = -1;
     fclose(fin);
-
-    return rc;
-}
-
-GV_CryptoStream *crypto_stream_create(GV_CryptoContext *ctx,
-                                          const GV_CryptoKey *key,
-                                          int encrypting) {
-    if (!ctx || !key) return NULL;
-
-    GV_CryptoStream *stream = gv_calloc(1, sizeof(GV_CryptoStream));
-    if (!stream) return NULL;
-
-    stream->ctx = ctx;
-    stream->key = *key;
-    aes256_key_expansion(key->key, stream->roundkeys);
-    stream->encrypting = encrypting;
-    stream->buffer_len = 0;
-    stream->iv_done = 0;
-    stream->have_held = 0;
-    if (encrypting) {
-        /* Fresh random IV per stream (emitted to the output before any ciphertext
-         * on the first update/final). Never the fixed key->iv, which would reuse
-         * the IV across streams. */
-        if (gv_secure_random_bytes(stream->prev, 16) != 0) { gv_free(stream); return NULL; }
-    }
-
-    return stream;
-}
-
-int crypto_stream_update(GV_CryptoStream *stream,
-                             const unsigned char *input, size_t input_len,
-                             unsigned char *output, size_t *output_len) {
-    if (!stream || (!input && input_len) || !output || !output_len) return -1;
-
-    *output_len = 0;
-    const unsigned char *roundkeys = stream->roundkeys;
-
-    /* Encrypt: emit the random IV once, before any ciphertext. */
-    if (stream->encrypting && !stream->iv_done) {
-        memcpy(output, stream->prev, 16);
-        *output_len = 16;
-        stream->iv_done = 1;
-    }
-
-    size_t processed = 0;
-    while (processed < input_len) {
-        size_t space = 16 - stream->buffer_len;
-        size_t to_copy = input_len - processed;
-        if (to_copy > space) to_copy = space;
-
-        memcpy(stream->buffer + stream->buffer_len, input + processed, to_copy);
-        stream->buffer_len += to_copy;
-        processed += to_copy;
-
-        if (stream->buffer_len == 16) {
-            if (stream->encrypting) {
-                for (int i = 0; i < 16; i++) stream->buffer[i] ^= stream->prev[i];
-                aes256_encrypt_block(stream->buffer, output + *output_len, roundkeys);
-                memcpy(stream->prev, output + *output_len, 16);  /* chain */
-                *output_len += 16;
-            } else if (!stream->iv_done) {
-                /* Decrypt: the FIRST block of the input stream is the IV. */
-                memcpy(stream->prev, stream->buffer, 16);
-                stream->iv_done = 1;
-            } else {
-                unsigned char cipher[16], plain[16];
-                memcpy(cipher, stream->buffer, 16);
-                aes256_decrypt_block(stream->buffer, plain, roundkeys);
-                for (int i = 0; i < 16; i++) plain[i] ^= stream->prev[i];
-                memcpy(stream->prev, cipher, 16);  /* chain */
-                /* Hold back one plaintext block so final() can strip the PKCS7
-                 * padding from the genuine last block; emit the prior held block. */
-                if (stream->have_held) {
-                    memcpy(output + *output_len, stream->held, 16);
-                    *output_len += 16;
-                }
-                memcpy(stream->held, plain, 16);
-                stream->have_held = 1;
-            }
-            stream->buffer_len = 0;
-        }
-    }
-
-    return 0;
-}
-
-int crypto_stream_final(GV_CryptoStream *stream,
-                            unsigned char *output, size_t *output_len) {
-    if (!stream || !output || !output_len) return -1;
-
-    *output_len = 0;
-    const unsigned char *roundkeys = stream->roundkeys;
-
-    if (stream->encrypting) {
-        /* Emit the IV first if no update() ever did (empty plaintext). */
-        if (!stream->iv_done) {
-            memcpy(output, stream->prev, 16);
-            *output_len = 16;
-            stream->iv_done = 1;
-        }
-        /* PKCS7-pad the final (possibly empty) partial block, then CBC-encrypt. */
-        size_t pad_len = 16 - stream->buffer_len;
-        for (size_t i = stream->buffer_len; i < 16; i++) {
-            stream->buffer[i] = (unsigned char)pad_len;
-        }
-        for (int i = 0; i < 16; i++) stream->buffer[i] ^= stream->prev[i];
-        aes256_encrypt_block(stream->buffer, output + *output_len, roundkeys);
-        *output_len += 16;
-    } else {
-        /* A leftover partial block means the ciphertext was truncated. */
-        if (stream->buffer_len != 0) return -1;
-        /* The held block is the last plaintext block; strip and validate its
-         * PKCS7 padding. Without a held block the stream carried no data block
-         * (IV only / empty) - invalid, since encrypt always emits ≥1 padded block. */
-        if (!stream->have_held) return -1;
-        unsigned char pad = stream->held[15];
-        if (pad == 0 || pad > 16) return -1;
-        for (unsigned char pi = 1; pi < pad; pi++) {
-            if (stream->held[16 - 1 - pi] != pad) return -1;
-        }
-        size_t out = 16 - (size_t)pad;
-        if (out > 0) memcpy(output, stream->held, out);
-        *output_len = out;
-    }
-
-    return 0;
-}
-
-void crypto_stream_destroy(GV_CryptoStream *stream) {
-    if (!stream) return;
-    gv_secure_zero(stream, sizeof(*stream));
-    gv_free(stream);
+    return gv_atomic_commit(&af, ok);
 }
 
 int crypto_hmac_sha256(const unsigned char *key, size_t key_len,

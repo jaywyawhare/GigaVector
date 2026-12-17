@@ -184,76 +184,39 @@ int crypto_decrypt_cbc_legacy(const GV_CryptoKey *key,
                               unsigned char *plaintext, size_t *plaintext_len);
 
 /**
- * @brief Encrypt a file.
+ * @brief Encrypt a file (format v2).
  *
- * @param ctx Crypto context.
- * @param key Encryption key.
- * @param input_path Input file path.
- * @param output_path Output file path.
+ * Output is "GVEF", a version byte and a random 16-byte file id, then length-framed
+ * AEAD chunks whose authenticated plaintext carries the file id, the chunk index
+ * and a final-chunk flag, so reordering, truncation and cross-file splicing are
+ * detected. The output path is replaced atomically.
+ *
  * @return 0 on success, -1 on error.
  */
 int crypto_encrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                             const char *input_path, const char *output_path);
 
 /**
- * @brief Decrypt a file.
+ * @brief Decrypt a file written by crypto_encrypt_file.
  *
- * @param ctx Crypto context.
- * @param key Decryption key.
- * @param input_path Input file path.
- * @param output_path Output file path.
- * @return 0 on success, -1 on error.
+ * The output path is replaced atomically and only when every chunk verified,
+ * the chunks are in order and the final chunk is present.
+ *
+ * @return 0 on success, -1 on error or tampering.
  */
 int crypto_decrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                             const char *input_path, const char *output_path);
 
-typedef struct GV_CryptoStream GV_CryptoStream;
-
 /**
- * @brief Create an encryption stream.
+ * @brief Decrypt a headerless v1 file (independent length-framed chunks).
  *
- * @param ctx Crypto context.
- * @param key Encryption key.
- * @param encrypting 1 for encryption, 0 for decryption.
- * @return Stream handle, or NULL on error.
- */
-GV_CryptoStream *crypto_stream_create(GV_CryptoContext *ctx,
-                                          const GV_CryptoKey *key,
-                                          int encrypting);
-
-/**
- * @brief Process data through stream.
+ * v1 does not bind chunks to their position, so chunk reordering and truncation at
+ * a chunk boundary go undetected; use only on trusted files written before v2.
  *
- * @param stream Stream handle.
- * @param input Input data.
- * @param input_len Input length.
- * @param output Output buffer (size it for at least input_len + 32: an encrypting
- *        stream prepends a 16-byte IV on the first call, and block alignment can
- *        add one 16-byte block).
- * @param output_len Output length.
  * @return 0 on success, -1 on error.
  */
-int crypto_stream_update(GV_CryptoStream *stream,
-                             const unsigned char *input, size_t input_len,
-                             unsigned char *output, size_t *output_len);
-
-/**
- * @brief Finalize stream processing.
- *
- * @param stream Stream handle.
- * @param output Output buffer for final block.
- * @param output_len Output length.
- * @return 0 on success, -1 on error.
- */
-int crypto_stream_final(GV_CryptoStream *stream,
-                            unsigned char *output, size_t *output_len);
-
-/**
- * @brief Destroy stream.
- *
- * @param stream Stream handle (safe to call with NULL).
- */
-void crypto_stream_destroy(GV_CryptoStream *stream);
+int crypto_decrypt_file_legacy(GV_CryptoContext *ctx, const GV_CryptoKey *key,
+                               const char *input_path, const char *output_path);
 
 /**
  * @brief Compute HMAC-SHA256.

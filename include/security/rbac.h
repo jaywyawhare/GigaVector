@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    char *resource;           /* Collection/namespace name, or "*" for all */
+    char *resource;           /* Namespace name, "prefix*" for names starting with prefix, or "*" for all */
     uint32_t permissions;     /* Bitmask of GV_Permission */
 } GV_RBACRule;
 
@@ -38,7 +38,7 @@ int rbac_create_role(GV_RBACManager *mgr, const char *role_name);
  * @param role_name Name string.
  * @return 0 on success, -1 on error.
  */
-int rbac_delete_role(GV_RBACManager *mgr, const char *role_name);
+int rbac_delete_role(GV_RBACManager *mgr, const char *role_name); /* also revokes it from every user */
 int rbac_add_rule(GV_RBACManager *mgr, const char *role_name,
                       const char *resource, uint32_t permissions);
 /**
@@ -126,6 +126,14 @@ int rbac_has_role(const GV_RBACManager *mgr, const char *role_name);
 
 /** @brief Remove every rule of @p role_name (the role itself stays). */
 int rbac_clear_rules(GV_RBACManager *mgr, const char *role_name);
+
+/**
+ * @brief Atomically replace every rule of @p role_name with @p rules (duplicate resources: last wins).
+ * @param create When nonzero, create the role if it does not exist.
+ * @return 0 on success, -1 on error (role unchanged).
+ */
+int rbac_replace_rules(GV_RBACManager *mgr, const char *role_name,
+                       const GV_RBACRule *rules, size_t count, int create);
 
 /** @brief Copy the rules of @p role_name; free with rbac_free_rules. */
 int rbac_get_role_rules(const GV_RBACManager *mgr, const char *role_name,

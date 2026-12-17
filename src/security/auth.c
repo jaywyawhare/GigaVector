@@ -274,18 +274,76 @@ void auth_config_init(GV_AuthConfig *config) {
     *config = DEFAULT_CONFIG;
 }
 
+/** @brief Free the manager's private copies of the JWT config strings (secret wiped first). */
+static void auth_free_config_strings(GV_AuthManager *auth) {
+    if (auth->config.jwt.secret) {
+        gv_secure_zero((void *)auth->config.jwt.secret, auth->config.jwt.secret_len);
+        gv_free((void *)auth->config.jwt.secret);
+    }
+    gv_free((void *)auth->config.jwt.issuer);
+    gv_free((void *)auth->config.jwt.audience);
+    auth->config.jwt.secret = NULL;
+    auth->config.jwt.issuer = NULL;
+    auth->config.jwt.audience = NULL;
+}
+
+/** @brief Index of the entry with @p key_id, or -1 (caller holds the lock). */
+static int find_key_index(const GV_AuthManager *auth, const char *key_id) {
+    for (size_t i = 0; i < auth->key_count; i++) {
+        if (strcmp(auth->keys[i].key_id, key_id) == 0) return (int)i;
+    }
+    return -1;
+}
+
+/** @brief Drop revoked and expired entries to make room; returns 1 if a slot is free (caller holds the write lock). */
+static int reclaim_key_slots(GV_AuthManager *auth) {
+    if (auth->key_count < MAX_API_KEYS) return 1;
+    uint64_t now = (uint64_t)time(NULL);
+    size_t kept = 0;
+    for (size_t i = 0; i < auth->key_count; i++) {
+        APIKeyEntry *e = &auth->keys[i];
+        if (!e->enabled || (e->expires_at > 0 && e->expires_at < now)) {
+            gv_free(e->description);
+            continue;
+        }
+        if (kept != i) auth->keys[kept] = *e;
+        kept++;
+    }
+    memset(&auth->keys[kept], 0, (auth->key_count - kept) * sizeof(APIKeyEntry));
+    auth->key_count = kept;
+    return kept < MAX_API_KEYS;
+}
+
 GV_AuthManager *auth_create(const GV_AuthConfig *config) {
     GV_AuthManager *auth = gv_calloc(1, sizeof(GV_AuthManager));
     if (!auth) return NULL;
 
     auth->config = config ? *config : DEFAULT_CONFIG;
-
-    if (pthread_rwlock_init(&auth->rwlock, NULL) != 0) {
-        gv_free(auth);
-        return NULL;
+    auth->config.jwt.secret = NULL;
+    auth->config.jwt.issuer = NULL;
+    auth->config.jwt.audience = NULL;
+    if (config && config->jwt.secret) {
+        size_t slen = config->jwt.secret_len ? config->jwt.secret_len : strlen(config->jwt.secret);
+        char *secret = gv_alloc(slen + 1);
+        if (!secret) goto fail;
+        memcpy(secret, config->jwt.secret, slen);
+        secret[slen] = '\0';
+        auth->config.jwt.secret = secret;
+        auth->config.jwt.secret_len = slen;
     }
+    if (config && config->jwt.issuer &&
+        !(auth->config.jwt.issuer = gv_dup_cstr(config->jwt.issuer))) goto fail;
+    if (config && config->jwt.audience &&
+        !(auth->config.jwt.audience = gv_dup_cstr(config->jwt.audience))) goto fail;
+
+    if (pthread_rwlock_init(&auth->rwlock, NULL) != 0) goto fail;
 
     return auth;
+
+fail:
+    auth_free_config_strings(auth);
+    gv_free(auth);
+    return NULL;
 }
 
 void auth_destroy(GV_AuthManager *auth) {
@@ -294,6 +352,7 @@ void auth_destroy(GV_AuthManager *auth) {
     for (size_t i = 0; i < auth->key_count; i++) {
         gv_free(auth->keys[i].description);
     }
+    auth_free_config_strings(auth);
 
     pthread_rwlock_destroy(&auth->rwlock);
     gv_free(auth);
@@ -312,20 +371,23 @@ int auth_generate_api_key_scoped(GV_AuthManager *auth, const char *description,
 
     pthread_rwlock_wrlock(&auth->rwlock);
 
-    if (auth->key_count >= MAX_API_KEYS) {
+    if (!reclaim_key_slots(auth)) {
         pthread_rwlock_unlock(&auth->rwlock);
         return -1;
     }
 
     unsigned char key_id_bytes[KEY_ID_LEN];
     unsigned char key_bytes[KEY_LEN];
-    if (gv_secure_random_bytes(key_id_bytes, KEY_ID_LEN) != 0 ||
-        gv_secure_random_bytes(key_bytes, KEY_LEN) != 0) {
-        pthread_rwlock_unlock(&auth->rwlock);
-        return -1;
-    }
-
-    auth_to_hex(key_id_bytes, KEY_ID_LEN, key_id_out);
+    int attempts = 0;
+    do {
+        if (++attempts > 8 ||
+            gv_secure_random_bytes(key_id_bytes, KEY_ID_LEN) != 0 ||
+            gv_secure_random_bytes(key_bytes, KEY_LEN) != 0) {
+            pthread_rwlock_unlock(&auth->rwlock);
+            return -1;
+        }
+        auth_to_hex(key_id_bytes, KEY_ID_LEN, key_id_out);
+    } while (find_key_index(auth, key_id_out) >= 0);
     auth_to_hex(key_bytes, KEY_LEN, key_out);
 
     /* Hash the key for storage */
@@ -356,15 +418,32 @@ int auth_add_api_key(GV_AuthManager *auth, const char *key_id,
 
     pthread_rwlock_wrlock(&auth->rwlock);
 
-    if (auth->key_count >= MAX_API_KEYS) {
+    if (key_id[0] == '\0' || strlen(key_id) >= KEY_ID_LEN * 2 + 1 ||
+        strlen(key_hash) != HASH_LEN * 2 || find_key_index(auth, key_id) >= 0 ||
+        !reclaim_key_slots(auth)) {
         pthread_rwlock_unlock(&auth->rwlock);
         return -1;
     }
 
+    APIKeyEntry candidate;
+    memset(&candidate, 0, sizeof(candidate));
+    strncpy(candidate.key_hash, key_hash, sizeof(candidate.key_hash) - 1);
+    entry_cache_raw_hash(&candidate);
+    if (!candidate.key_hash_raw_valid) {
+        pthread_rwlock_unlock(&auth->rwlock);
+        return -1;
+    }
+    for (size_t i = 0; i < auth->key_count; i++) {
+        if (auth->keys[i].key_hash_raw_valid &&
+            memcmp(auth->keys[i].key_hash_raw, candidate.key_hash_raw, HASH_LEN) == 0) {
+            pthread_rwlock_unlock(&auth->rwlock);
+            return -1;
+        }
+    }
+
     APIKeyEntry *entry = &auth->keys[auth->key_count];
+    *entry = candidate;
     strncpy(entry->key_id, key_id, sizeof(entry->key_id) - 1);
-    strncpy(entry->key_hash, key_hash, sizeof(entry->key_hash) - 1);
-    entry_cache_raw_hash(entry);
     entry->description = description ? gv_dup_cstr(description) : NULL;
     entry->created_at = (uint64_t)time(NULL);
     entry->expires_at = expires_at;
@@ -382,16 +461,11 @@ int auth_revoke_api_key(GV_AuthManager *auth, const char *key_id) {
 
     pthread_rwlock_wrlock(&auth->rwlock);
 
-    for (size_t i = 0; i < auth->key_count; i++) {
-        if (strcmp(auth->keys[i].key_id, key_id) == 0) {
-            auth->keys[i].enabled = 0;
-            pthread_rwlock_unlock(&auth->rwlock);
-            return 0;
-        }
-    }
+    int idx = find_key_index(auth, key_id);
+    if (idx >= 0) auth->keys[idx].enabled = 0;
 
     pthread_rwlock_unlock(&auth->rwlock);
-    return -1;
+    return idx >= 0 ? 0 : -1;
 }
 
 int auth_list_api_keys(GV_AuthManager *auth, GV_APIKey **keys, size_t *count) {
@@ -738,12 +812,10 @@ GV_AuthResult auth_authenticate(GV_AuthManager *auth, const char *credential,
         return GV_AUTH_SUCCESS;
     }
 
-    /* Detect type: JWT has dots, API key is hex */
-    if (strchr(credential, '.') != NULL) {
-        return auth_verify_jwt(auth, credential, identity);
-    } else {
-        return auth_verify_api_key(auth, credential, identity);
-    }
+    int is_jwt = strchr(credential, '.') != NULL;
+    if (is_jwt != (auth->config.type == GV_AUTH_JWT)) return GV_AUTH_INVALID_FORMAT;
+    return is_jwt ? auth_verify_jwt(auth, credential, identity)
+                  : auth_verify_api_key(auth, credential, identity);
 }
 
 GV_AuthResult auth_authenticate_scope(GV_AuthManager *auth, const char *credential,
@@ -754,6 +826,8 @@ GV_AuthResult auth_authenticate_scope(GV_AuthManager *auth, const char *credenti
         r = GV_AUTH_MISSING;
     } else if (auth->config.type == GV_AUTH_NONE) {
         r = GV_AUTH_SUCCESS;
+    } else if ((strchr(credential, '.') != NULL) != (auth->config.type == GV_AUTH_JWT)) {
+        r = GV_AUTH_INVALID_FORMAT;
     } else if (strchr(credential, '.') != NULL) {
         r = jwt_verify(auth, credential, NULL, &scope);
     } else {
@@ -806,6 +880,18 @@ int auth_generate_jwt_scoped(GV_AuthManager *auth, const char *subject,
     return jwt_generate(auth, subject, expires_in, claim, token_out, token_size);
 }
 
+/** @brief Copy @p in into @p out escaping quotes and backslashes and dropping control characters (NULL gives ""). */
+static void jwt_json_escape(const char *in, char *out, size_t out_size) {
+    size_t si = 0;
+    for (size_t i = 0; in && in[i] && si + 2 < out_size; i++) {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch < 0x20) continue;
+        if (ch == '"' || ch == '\\') out[si++] = '\\';
+        out[si++] = (char)ch;
+    }
+    out[si] = '\0';
+}
+
 static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expires_in,
                         const char *scope_claim, char *token_out, size_t token_size) {
     if (!auth || !subject || !token_out || token_size < 256) return -1;
@@ -824,39 +910,30 @@ static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expi
     uint64_t now = (uint64_t)time(NULL);
     uint64_t exp = now + expires_in;
 
-    char safe_subject[512];
-    {
-        size_t si = 0;
-        for (size_t i = 0; subject[i] && si + 2 < sizeof(safe_subject); i++) {
-            unsigned char ch = (unsigned char)subject[i];
-            if (ch == '"' || ch == '\\') {
-                safe_subject[si++] = '\\';
-            } else if (ch < 0x20) {
-                /* Drop control characters */
-                continue;
-            }
-            safe_subject[si++] = (char)ch;
-        }
-        safe_subject[si] = '\0';
-    }
+    char safe_subject[512], safe_iss[256], safe_aud[256];
+    jwt_json_escape(subject, safe_subject, sizeof(safe_subject));
+    jwt_json_escape(auth->config.jwt.issuer, safe_iss, sizeof(safe_iss));
+    jwt_json_escape(auth->config.jwt.audience, safe_aud, sizeof(safe_aud));
 
-    char payload[512];
-    int payload_written = scope_claim
-        ? snprintf(payload, sizeof(payload),
-                   "{\"sub\":\"%s\",\"iat\":%llu,\"exp\":%llu,\"scope\":\"%s\"}",
-                   safe_subject, (unsigned long long)now, (unsigned long long)exp, scope_claim)
-        : snprintf(payload, sizeof(payload),
-                   "{\"sub\":\"%s\",\"iat\":%llu,\"exp\":%llu}",
-                   safe_subject, (unsigned long long)now, (unsigned long long)exp);
+    char payload[1024];
+    int payload_written = snprintf(payload, sizeof(payload),
+                                   "{\"sub\":\"%s\",\"iat\":%llu,\"exp\":%llu%s%s%s%s%s%s%s%s%s}",
+                                   safe_subject, (unsigned long long)now, (unsigned long long)exp,
+                                   auth->config.jwt.issuer ? ",\"iss\":\"" : "", safe_iss,
+                                   auth->config.jwt.issuer ? "\"" : "",
+                                   auth->config.jwt.audience ? ",\"aud\":\"" : "", safe_aud,
+                                   auth->config.jwt.audience ? "\"" : "",
+                                   scope_claim ? ",\"scope\":\"" : "", scope_claim ? scope_claim : "",
+                                   scope_claim ? "\"" : "");
     if (payload_written < 0 || (size_t)payload_written >= sizeof(payload)) {
         return -1;  /* payload truncated */
     }
 
-    /* base64url of a <512 byte payload needs up to ceil(512/3)*4 + 1 bytes. */
-    char payload_b64[768];
+    /* base64url of a <1024 byte payload needs up to ceil(1024/3)*4 + 1 bytes. */
+    char payload_b64[1400];
     base64url_encode(payload, strlen(payload), payload_b64);
 
-    char sig_input[1024];
+    char sig_input[1600];
     int sig_written = snprintf(sig_input, sizeof(sig_input), "%s.%s",
                                header_b64, payload_b64);
     if (sig_written < 0 || (size_t)sig_written >= sizeof(sig_input)) {

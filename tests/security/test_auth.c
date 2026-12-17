@@ -140,6 +140,68 @@ static int test_auth_result_string(void) {
     return 0;
 }
 
+static int test_key_table_reclaim_and_duplicates(void) {
+    GV_AuthConfig cfg;
+    auth_config_init(&cfg);
+    cfg.type = GV_AUTH_API_KEY;
+    GV_AuthManager *mgr = auth_create(&cfg);
+    ASSERT(mgr != NULL, "create");
+
+    char key[65], key_id[33];
+    for (int i = 0; i < 300; i++) {
+        ASSERT(auth_generate_api_key(mgr, "churn", 0, key, key_id) == 0, "generate after revokes");
+        ASSERT(auth_revoke_api_key(mgr, key_id) == 0, "revoke");
+    }
+    ASSERT(auth_generate_api_key(mgr, "live", 0, key, key_id) == 0, "generate live key");
+    ASSERT(auth_verify_api_key(mgr, key, NULL) == GV_AUTH_SUCCESS, "live key verifies");
+
+    const char *hash = "0000000000000000000000000000000000000000000000000000000000000001";
+    ASSERT(auth_add_api_key(mgr, "imported", hash, NULL, 0) == 0, "import key");
+    ASSERT(auth_add_api_key(mgr, "imported", hash, NULL, 0) == -1, "duplicate key id rejected");
+    ASSERT(auth_add_api_key(mgr, "other", hash, NULL, 0) == -1, "duplicate hash rejected");
+    ASSERT(auth_add_api_key(mgr, "short", "abcd", NULL, 0) == -1, "malformed hash rejected");
+    auth_destroy(mgr);
+    return 0;
+}
+
+static int test_type_enforced_and_config_copied(void) {
+    GV_AuthConfig cfg;
+    auth_config_init(&cfg);
+    cfg.type = GV_AUTH_API_KEY;
+    GV_AuthManager *keys = auth_create(&cfg);
+    ASSERT(keys != NULL, "create api-key manager");
+    GV_Identity id;
+    ASSERT(auth_authenticate(keys, "aaa.bbb.ccc", &id) == GV_AUTH_INVALID_FORMAT,
+           "api-key manager rejects JWTs");
+    auth_destroy(keys);
+
+    char *secret = strdup("0123456789abcdef0123456789abcdef");
+    char *issuer = strdup("issuer-x");
+    ASSERT(secret && issuer, "alloc");
+    auth_config_init(&cfg);
+    cfg.type = GV_AUTH_JWT;
+    cfg.jwt.secret = secret;
+    cfg.jwt.issuer = issuer;
+    cfg.jwt.audience = "aud-y";
+    GV_AuthManager *jwt = auth_create(&cfg);
+    ASSERT(jwt != NULL, "create jwt manager");
+    memset(secret, 'x', strlen(secret));
+    free(secret);
+    free(issuer);
+
+    char tok[2048];
+    ASSERT(auth_generate_jwt(jwt, "svc", 600, tok, sizeof(tok)) == 0, "mint jwt after config freed");
+    memset(&id, 0, sizeof(id));
+    ASSERT(auth_authenticate(jwt, tok, &id) == GV_AUTH_SUCCESS, "jwt verifies with copied config");
+    auth_free_identity(&id);
+
+    char key[65], key_id[33];
+    ASSERT(auth_generate_api_key(jwt, "k", 0, key, key_id) == 0, "generate key");
+    ASSERT(auth_authenticate(jwt, key, &id) == GV_AUTH_INVALID_FORMAT, "jwt manager rejects api keys");
+    auth_destroy(jwt);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -153,6 +215,8 @@ int main(void) {
         {"Testing list API keys...",            test_list_api_keys},
         {"Testing SHA-256 and hex...",          test_sha256_and_hex},
         {"Testing auth result strings...",      test_auth_result_string},
+        {"Testing key table reclaim/duplicates...", test_key_table_reclaim_and_duplicates},
+        {"Testing auth type enforced + config copy...", test_type_enforced_and_config_copied},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;
