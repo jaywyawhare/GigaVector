@@ -132,7 +132,8 @@ static int test_db_concurrent_insert_search(void) {
     }
     ASSERT(searches > 0, "readers ran during the inserts");
     ASSERT(database_count(db) == TOTAL, "count equals seed + all inserts");
-    ASSERT(gv_hnsw_unlinked_count(db->hnsw_index) == 0, "every node is linked once inserts return");
+    ASSERT(db_wait_indexed(db) == 0, "background linking drains");
+    ASSERT(gv_hnsw_unlinked_count(db->hnsw_index) == 0, "every node is linked after db_wait_indexed");
 
     gv_hnsw_set_ef_search(db->hnsw_index, 128);
     double sum = 0.0;
@@ -274,8 +275,8 @@ static int test_pending_nodes(void) {
     GV_Vector q = {.dimension = DIM, .data = g_vecs[n - 1], .metadata = NULL};
     GV_SearchResult res[K];
     int got = gv_hnsw_search(idx, &q, K, res, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
-    ASSERT(got == 1 && res[0].id == 0, "pending: only the linked entry node is reachable");
-    vector_destroy((GV_Vector *)res[0].vector);
+    ASSERT(got == K && res[0].id == n - 1 && res[0].distance < 1e-6f, "pending: unlinked rows are found exactly");
+    for (int i = 0; i < got; ++i) vector_destroy((GV_Vector *)res[i].vector);
 
     ASSERT(gv_hnsw_delete_by_vector_index(idx, 5) == 0, "pending: delete a pending node");
     float upd[DIM];

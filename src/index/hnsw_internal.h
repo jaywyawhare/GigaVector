@@ -80,6 +80,7 @@ typedef struct {
     pthread_mutex_t ep_mu;
     size_t n_unlinked;
     size_t n_link_failed;
+    size_t link_floor;
 } GV_HNSWIndex;
 
 static inline int32_t *gv_hnsw_nb_begin(const GV_HNSWIndex *index, size_t node_idx, size_t level) {

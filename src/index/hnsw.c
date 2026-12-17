@@ -464,6 +464,63 @@ static void add_link_locked(GV_HNSWIndex *ix, size_t from, size_t to, size_t lev
     pthread_mutex_unlock(mu);
 }
 
+/** @brief 1 when a level-0 neighbour of @p node other than @p skip links back to it. */
+static int hnsw_backlinked(const GV_HNSWIndex *ix, size_t node, size_t skip) {
+    const int32_t *own = nb_begin(ix, node, 0);
+    size_t mx = max_nb_at_level(ix, 0);
+    for (size_t i = 0; i < mx; ++i) {
+        int32_t y = gv_hnsw_nb_load(&own[i]);
+        if (y < 0) break;
+        if ((size_t)y == skip || ix->nodes[y].deleted) continue;
+        const int32_t *ys = nb_begin(ix, (size_t)y, 0);
+        for (size_t j = 0; j < mx; ++j) {
+            int32_t v = gv_hnsw_nb_load(&ys[j]);
+            if (v < 0) break;
+            if ((size_t)v == node) return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * @brief Give @p node an in-edge when concurrent linking left it unreferenced.
+ *
+ * Nodes linked at the same time cannot see each other, so a neighbour's pruning can
+ * drop a newcomer that no sibling links to. The nearest neighbour with room, or with
+ * an entry still referenced elsewhere, takes @p node back.
+ */
+static void hnsw_rescue(GV_HNSWIndex *ix, size_t node) {
+    if (node == gv_hnsw_ep_load(ix) || ix->nodes[node].deleted || hnsw_backlinked(ix, node, SIZE_MAX)) return;
+    const int32_t *own = nb_begin(ix, node, 0);
+    size_t mx = max_nb_at_level(ix, 0);
+    for (size_t i = 0; i < mx; ++i) {
+        int32_t y = gv_hnsw_nb_load(&own[i]);
+        if (y < 0) break;
+        if (ix->nodes[y].deleted) continue;
+        pthread_mutex_t *mu = hnsw_stripe(ix, (size_t)y);
+        pthread_mutex_lock(mu);
+        int32_t *ys = nb_begin(ix, (size_t)y, 0);
+        size_t victim = SIZE_MAX;
+        float worst = -1.0f;
+        for (size_t j = 0; j < mx; ++j) {
+            int32_t v = gv_hnsw_nb_load(&ys[j]);
+            if (v < 0 || v == (int32_t)node) {
+                if (v < 0) gv_hnsw_nb_store(&ys[j], (int32_t)node);
+                pthread_mutex_unlock(mu);
+                return;
+            }
+            float d = gv_distance_raw(HVEC(ix, (size_t)y), HVEC(ix, (size_t)v), ix->dimension, ix->distance_type);
+            if (d > worst && hnsw_backlinked(ix, (size_t)v, (size_t)y)) {
+                worst = d;
+                victim = j;
+            }
+        }
+        if (victim < mx) gv_hnsw_nb_store(&ys[victim], (int32_t)node);
+        pthread_mutex_unlock(mu);
+        if (victim < mx) return;
+    }
+}
+
 /** Remove @p target from @p from's level-@p level list, keeping it compact. */
 static int hnsw_unlink(GV_HNSWIndex *ix, size_t from, size_t target, size_t level) {
     int32_t *start = nb_begin(ix, from, level);
@@ -729,6 +786,24 @@ static int hnsw_init_node(GV_HNSWIndex *index, size_t node_idx, size_t vi, size_
     return 0;
 }
 
+/** @brief Lower the watermark below which every node is linked to at most @p node. */
+static void hnsw_floor_lower(GV_HNSWIndex *ix, size_t node) {
+    size_t cur = __atomic_load_n(&ix->link_floor, __ATOMIC_RELAXED);
+    while (node < cur &&
+           !__atomic_compare_exchange_n(&ix->link_floor, &cur, node, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
+
+/** @brief Raise the link watermark past every node that is now linked. */
+static void hnsw_floor_advance(GV_HNSWIndex *ix) {
+    size_t cur = __atomic_load_n(&ix->link_floor, __ATOMIC_ACQUIRE);
+    size_t f = cur;
+    while (f < ix->count && __atomic_load_n(&ix->nodes[f].link_state, __ATOMIC_ACQUIRE) == GV_HNSW_LINKED) ++f;
+    while (f > cur &&
+           !__atomic_compare_exchange_n(&ix->link_floor, &cur, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
+
 /** Allocate an unlinked node for storage row @p vector_index; the first node becomes the entry point. */
 static int hnsw_reserve_node(GV_HNSWIndex *index, size_t vector_index, size_t *out_node) {
     size_t level = calculate_level(index);
@@ -745,6 +820,7 @@ static int hnsw_reserve_node(GV_HNSWIndex *index, size_t vector_index, size_t *o
     } else {
         index->nodes[node_idx].link_state = GV_HNSW_PENDING;
         __atomic_add_fetch(&index->n_unlinked, 1, __ATOMIC_RELAXED);
+        hnsw_floor_lower(index, node_idx);
     }
     index->count = node_idx + 1;
     *out_node = node_idx;
@@ -837,12 +913,16 @@ static int hnsw_link_all(GV_HNSWIndex *ix, int wait) {
 static int hnsw_insert_impl(GV_HNSWIndex *index, size_t vector_index) {
     size_t node = 0;
     if (hnsw_reserve_node(index, vector_index, &node) != 0) return -1;
-    if (hnsw_link_node(index, node, 0) == 0) return 0;
+    if (hnsw_link_node(index, node, 0) == 0) {
+        hnsw_floor_advance(index);
+        return 0;
+    }
     index->nodes[node].deleted = 1;
     index->nodes[node].link_state = GV_HNSW_LINKED;
     __atomic_sub_fetch(&index->n_unlinked, 1, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&index->n_link_failed, 1, __ATOMIC_RELAXED);
     soa_storage_mark_deleted(index->soa_storage, vector_index);
+    hnsw_floor_advance(index);
     return -1;
 }
 
@@ -895,13 +975,19 @@ int gv_hnsw_link_vector(void *index_ptr, size_t vector_index) {
     if (node >= index->count || index->nodes[node].vector_index != vector_index) return 0;
     int rc = hnsw_link_node(index, node, 1);
     if (__atomic_load_n(&index->n_link_failed, __ATOMIC_RELAXED) > 0) (void)hnsw_link_all(index, 0);
+    hnsw_floor_advance(index);
     return rc;
 }
 
 int gv_hnsw_link_pending(void *index_ptr) {
     if (!index_ptr) return -1;
-    return hnsw_link_all((GV_HNSWIndex *)index_ptr, 1);
+    int rc = hnsw_link_all((GV_HNSWIndex *)index_ptr, 1);
+    hnsw_floor_advance((GV_HNSWIndex *)index_ptr);
+    return rc;
 }
+
+/** Linked-node count below which linking stays serial, so early nodes never race over a near-empty graph. */
+#define GV_HNSW_SERIAL_SEED 1024u
 
 typedef struct {
     GV_HNSWIndex *ix;
@@ -909,6 +995,7 @@ typedef struct {
     size_t n;
     size_t next;
     int failed;
+    int rescue;
 } LinkJob;
 
 /** Link worker: pulls the next storage row (or node, when @c vecs is NULL) off a shared counter. */
@@ -924,32 +1011,94 @@ static void *link_worker(void *arg) {
             node = j->ix->node_of_vec[vi];
             if (node >= j->ix->count || j->ix->nodes[node].vector_index != vi) continue;
         }
+        if (j->rescue) {
+            if (__atomic_load_n(&j->ix->nodes[node].link_state, __ATOMIC_ACQUIRE) == GV_HNSW_LINKED)
+                hnsw_rescue(j->ix, node);
+            continue;
+        }
         if (__atomic_load_n(&j->ix->nodes[node].link_state, __ATOMIC_ACQUIRE) == GV_HNSW_LINKED) continue;
         if (hnsw_link_node(j->ix, node, 1) != 0) __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED);
     }
     return NULL;
 }
 
-int gv_hnsw_link_vectors(void *index_ptr, const size_t *vector_indices, size_t n, size_t num_threads) {
-    GV_HNSWIndex *ix = (GV_HNSWIndex *)index_ptr;
-    if (!ix) return -1;
-    LinkJob job = {.ix = ix, .vecs = vector_indices, .n = vector_indices ? n : ix->count};
+/** @brief Process the next item of @p job on the calling thread. */
+static void link_job_run_one(LinkJob *job) {
+    size_t end = job->n, at = job->next;
+    job->n = at + 1;
+    link_worker(job);
+    job->n = end;
+    job->next = at + 1;
+}
+
+/** @brief Run @p job on up to @p num_threads threads (0 = one per CPU), at most one per 16 items. */
+static void link_job_run(LinkJob *job, size_t num_threads) {
     if (num_threads == 0) {
         long c = sysconf(_SC_NPROCESSORS_ONLN);
         num_threads = c > 0 ? (size_t)c : 1;
     }
     if (num_threads > 64) num_threads = 64;
-    if (num_threads > job.n / 16) num_threads = job.n / 16;
+    if (num_threads > job->n / 16) num_threads = job->n / 16;
     pthread_t th[64];
     size_t spawned = 0;
     for (size_t t = 1; t < num_threads; ++t) {
-        if (pthread_create(&th[spawned], NULL, link_worker, &job) != 0) break;
+        if (pthread_create(&th[spawned], NULL, link_worker, job) != 0) break;
         spawned++;
     }
-    link_worker(&job);
+    link_worker(job);
     for (size_t t = 0; t < spawned; ++t) pthread_join(th[t], NULL);
+}
+
+int gv_hnsw_link_vectors(void *index_ptr, const size_t *vector_indices, size_t n, size_t num_threads) {
+    GV_HNSWIndex *ix = (GV_HNSWIndex *)index_ptr;
+    if (!ix) return -1;
+    LinkJob job = {.ix = ix, .vecs = vector_indices, .n = vector_indices ? n : ix->count};
+    while (job.next < job.n && ix->count - __atomic_load_n(&ix->n_unlinked, __ATOMIC_ACQUIRE) < GV_HNSW_SERIAL_SEED)
+        link_job_run_one(&job);
+    link_job_run(&job, num_threads);
     if (__atomic_load_n(&ix->n_link_failed, __ATOMIC_RELAXED) > 0) (void)hnsw_link_all(ix, 0);
+    LinkJob fix = {.ix = ix, .vecs = job.vecs, .n = job.n, .rescue = 1};
+    link_job_run(&fix, num_threads);
+    hnsw_floor_advance(ix);
     return job.failed ? -1 : 0;
+}
+
+size_t gv_hnsw_link_some(void *index_ptr, size_t budget, size_t num_threads) {
+    GV_HNSWIndex *ix = (GV_HNSWIndex *)index_ptr;
+    if (!ix || budget == 0 || __atomic_load_n(&ix->n_unlinked, __ATOMIC_ACQUIRE) == 0) return 0;
+    size_t *vecs = (size_t *)gv_alloc(budget * sizeof(size_t));
+    if (!vecs) return 0;
+    size_t floor = __atomic_load_n(&ix->link_floor, __ATOMIC_ACQUIRE), m = 0;
+    for (size_t i = floor; i < ix->count && m < budget; ++i) {
+        uint8_t st = __atomic_load_n(&ix->nodes[i].link_state, __ATOMIC_ACQUIRE);
+        if (st == GV_HNSW_PENDING || st == GV_HNSW_LINK_FAILED) vecs[m++] = ix->nodes[i].vector_index;
+    }
+    if (m > 0) (void)gv_hnsw_link_vectors(ix, vecs, m, num_threads);
+    else hnsw_floor_advance(ix);
+    gv_free(vecs);
+    return m;
+}
+
+/** @brief Scan every node at or above the link watermark directly, so rows awaiting links or rescue are found exactly. */
+static void hnsw_scan_unlinked(const HQuery *hq, GV_HNSWScratch *s, size_t ef, size_t *rn) {
+    const GV_HNSWIndex *ix = hq->index;
+    size_t ids[64];
+    float ds[64];
+    size_t m = 0;
+    for (size_t i = __atomic_load_n(&ix->link_floor, __ATOMIC_ACQUIRE); i < ix->count; ++i) {
+        if (s->visited[i] == s->epoch || !hq_eligible(hq, i)) continue;
+        s->visited[i] = s->epoch;
+        ids[m++] = i;
+        if (m == 64) {
+            hq_dist_many(hq, ids, m, ds);
+            for (size_t j = 0; j < m; ++j) res_push(s->res, rn, ef, ids[j], ds[j]);
+            m = 0;
+        }
+    }
+    if (m > 0) {
+        hq_dist_many(hq, ids, m, ds);
+        for (size_t j = 0; j < m; ++j) res_push(s->res, rn, ef, ids[j], ds[j]);
+    }
 }
 
 size_t gv_hnsw_unlinked_count(const void *index_ptr) {
@@ -992,7 +1141,7 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
     if (k == 0) return 0;
     memset(results, 0, k * sizeof(GV_SearchResult));
     size_t entry = gv_hnsw_ep_load(index);
-    if (index->count == 0 || entry == SIZE_MAX) return 0;
+    if (index->count == 0) return 0;
 
     if (ef == 0) ef = gv_search_override_ef() ? gv_search_override_ef() : __atomic_load_n(&index->efSearch, __ATOMIC_RELAXED);
     if ((filter_key || allowed) && index->use_acorn) {
@@ -1016,6 +1165,9 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
     if (allowed && gv_id_bitmap_cardinality(allowed) <= (uint64_t)ef * 2 * index->M) {
         HBrute b = {.hq = &hq, .s = s, .rn = &rn, .cap = ef};
         gv_id_bitmap_iterate(allowed, hnsw_brute_visit, &b);
+    } else if (entry == SIZE_MAX) {
+        hnsw_scratch_next_epoch(s);
+        hnsw_scan_unlinked(&hq, s, ef, &rn);
     } else {
         size_t cur = hnsw_greedy(index, query, distance_type, entry, 0);
         if (index->use_binary_quant) {
@@ -1029,6 +1181,7 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
             if (qbin) binary_vector_destroy(qbin);
             return -1;
         }
+        if (__atomic_load_n(&index->link_floor, __ATOMIC_ACQUIRE) < index->count) hnsw_scan_unlinked(&hq, s, ef, &rn);
     }
 
     GV_HNSWPair *sorted = s->aux;
@@ -1120,9 +1273,9 @@ int gv_hnsw_build_parallel(void *index_ptr, size_t num_threads) {
     }
     gv_hnsw_ep_store(index, 0);
     __atomic_store_n(&index->n_unlinked, N - 1, __ATOMIC_RELEASE);
+    hnsw_floor_lower(index, 1);
 
-    /* A serially linked seed keeps early concurrent inserts from racing over a near-empty graph. */
-    size_t seed = N < 1024 ? N : 1024;
+    size_t seed = N < GV_HNSW_SERIAL_SEED ? N : GV_HNSW_SERIAL_SEED;
     int rc = 0;
     for (size_t i = 1; i < seed; ++i) {
         if (hnsw_link_node(index, i, 0) != 0) rc = -1;
@@ -1137,6 +1290,9 @@ int gv_hnsw_build_parallel(void *index_ptr, size_t num_threads) {
     pb_worker(&sh);
     for (size_t t = 0; t < spawned; ++t) pthread_join(th[t], NULL);
     if (sh.failed) rc = -1;
+    LinkJob fix = {.ix = index, .n = N, .rescue = 1};
+    link_job_run(&fix, num_threads);
+    hnsw_floor_advance(index);
     return rc;
 }
 
@@ -1244,6 +1400,7 @@ int gv_hnsw_update(void *index_ptr, size_t node_index, const float *new_data, si
     if (hnsw_connect(index, node_index, ep) != 0) {
         if (gv_hnsw_ep_load(index) == node_index) gv_hnsw_ep_store(index, ep);
         if (st == GV_HNSW_LINKED) {
+            hnsw_floor_lower(index, node_index);
             __atomic_add_fetch(&index->n_unlinked, 1, __ATOMIC_RELAXED);
             __atomic_add_fetch(&index->n_link_failed, 1, __ATOMIC_RELAXED);
             __atomic_store_n(&index->nodes[node_index].link_state, (uint8_t)GV_HNSW_LINK_FAILED,
@@ -1310,7 +1467,10 @@ static int hnsw_save_sections(const GV_HNSWIndex *index, FILE *out) {
 
 int gv_hnsw_save(const void *index_ptr, FILE *out, uint32_t version) {
     if (!index_ptr || !out) return -1;
-    (void)hnsw_link_all((GV_HNSWIndex *)(uintptr_t)index_ptr, 1);
+    if (gv_hnsw_unlinked_count(index_ptr) > 0) {
+        (void)gv_hnsw_link_vectors((void *)(uintptr_t)index_ptr, NULL, 0, 0);
+        (void)hnsw_link_all((GV_HNSWIndex *)(uintptr_t)index_ptr, 1);
+    }
     const GV_HNSWIndex *index = (const GV_HNSWIndex *)index_ptr;
     int modern = version >= 7;
 
@@ -1646,6 +1806,7 @@ finish:
     for (size_t i = 0; i < hnsw->count; ++i) {
         if (hnsw->nodes[i].level > hnsw->nodes[hnsw->entry_point].level) hnsw->entry_point = i;
     }
+    hnsw_floor_advance(hnsw);
     *index_ptr = idx;
     return 0;
 

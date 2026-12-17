@@ -128,6 +128,15 @@ int gv_hnsw_link_vectors(void *index, const size_t *vector_indices, size_t n, si
 size_t gv_hnsw_unlinked_count(const void *index);
 
 /**
+ * @brief Link up to @p budget pending nodes, oldest first, on up to @p num_threads threads (0 = one per CPU).
+ *
+ * Shared access suffices. Searches stay exact for pending rows meanwhile: they are
+ * scanned directly until linked.
+ * @return Number of nodes attempted (0 once nothing is pending).
+ */
+size_t gv_hnsw_link_some(void *index, size_t budget, size_t num_threads);
+
+/**
  * @brief Search for k nearest neighbors in HNSW.
  *
  * @param index HNSW index instance; must be non-NULL.
