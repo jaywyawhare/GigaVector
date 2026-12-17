@@ -126,11 +126,29 @@ int read_metadata_into_vector(FILE *in, GV_Vector *vector) {
     if (read_u32(in, &count) != 0) return -1;
     for (uint32_t i = 0; i < count; i++) {
         char *key = read_string(in);
-        char *value = read_string(in);
-        int rc = (key && value) ? vector_set_metadata(vector, key, value) : -1;
-        gv_free(key);
-        gv_free(value);
-        if (rc != 0) return -1;
+        char *value = key ? read_string(in) : NULL;
+        if (!value) {
+            gv_free(key);
+            return -1;
+        }
+        GV_Metadata *m = vector->metadata;
+        while (m && strcmp(m->key, key) != 0) m = m->next;
+        if (m) {
+            gv_free(key);
+            gv_free(m->value);
+            m->value = value;
+            continue;
+        }
+        m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
+        if (!m) {
+            gv_free(key);
+            gv_free(value);
+            return -1;
+        }
+        m->key = key;
+        m->value = value;
+        m->next = vector->metadata;
+        vector->metadata = m;
     }
     return 0;
 }
