@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include "admin/cluster.h"
 #include "storage/database.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -476,7 +477,7 @@ typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 int main(void) {
-    setenv("GV_CLUSTER_SECRET", "test-cluster-membership-secret", 1);
+    gv_test_setenv("GV_CLUSTER_SECRET", "test-cluster-membership-secret");
     TestCase tests[] = {
         {"Testing two_node_discovery...", test_two_node_discovery},
         {"Testing gossip_discovery...", test_gossip_discovery},

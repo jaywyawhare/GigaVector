@@ -133,6 +133,38 @@ static inline int gv_test_rmrf(const char *path) {
 }
 #endif
 
+/** @brief Set environment variable @p key to @p value, replacing any existing value. */
+static inline int gv_test_setenv(const char *key, const char *value) {
+#ifdef _WIN32
+    return _putenv_s(key, value);
+#else
+    return setenv(key, value, 1);
+#endif
+}
+
+/** @brief Remove environment variable @p key. */
+static inline int gv_test_unsetenv(const char *key) {
+#ifdef _WIN32
+    return _putenv_s(key, "");
+#else
+    return unsetenv(key);
+#endif
+}
+
+/** @brief Read-only stream over @p len bytes of @p buf that cannot be memory-mapped where mapping exists. */
+static inline FILE *gv_test_memstream(const void *buf, size_t len) {
+#ifdef _WIN32
+    FILE *f = tmpfile();
+    if (f && (fwrite(buf, 1, len, f) != len || fseek(f, 0, SEEK_SET) != 0)) {
+        fclose(f);
+        f = NULL;
+    }
+    return f;
+#else
+    return fmemopen((void *)buf, len, "rb");
+#endif
+}
+
 /** @brief Remove a database file and every sidecar the library writes next to it. */
 static inline void gv_test_remove_db(const char *path) {
     static const char *const sidecars[] = {

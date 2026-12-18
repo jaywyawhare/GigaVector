@@ -550,7 +550,7 @@ static int test_hnsw_save_load_keeps_ids(void) {
 
 /** @brief Load @p path through a real file (mmap) or a memory stream (copy fallback). */
 static void *load_fmt4(const char *path, const char *buf, size_t len, size_t dim, GV_SoAStorage *st) {
-    FILE *f = buf ? fmemopen((void *)buf, len, "rb") : fopen(path, "rb");
+    FILE *f = buf ? gv_test_memstream(buf, len) : fopen(path, "rb");
     if (!f) return NULL;
     void *idx = NULL;
     if (gv_hnsw_load(&idx, f, dim, 7, st) != 0) idx = NULL;

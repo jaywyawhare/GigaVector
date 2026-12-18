@@ -10,6 +10,7 @@
 #include <string.h>
 #include "admin/replication.h"
 #include "storage/database.h"
+#include "../test_tmp.h"
 
 static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
@@ -31,7 +32,7 @@ static int count_leaders(GV_ReplicationManager **mgr) {
 }
 
 int main(void) {
-    setenv("GV_REPL_SECRET", "test-repl-raft-secret", 1);
+    gv_test_setenv("GV_REPL_SECRET", "test-repl-raft-secret");
     GV_Database *db[N];
     GV_ReplicationManager *mgr[N];
     const char *ids[N] = { "n0", "n1", "n2" };

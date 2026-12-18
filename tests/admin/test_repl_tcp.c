@@ -166,7 +166,7 @@ static int test_follower_commit_gating(void) {
 
 /** @brief The TCP transport refuses to listen without a secret unless explicitly opted out. */
 static int test_transport_requires_secret(void) {
-    unsetenv("GV_REPL_SECRET");
+    gv_test_unsetenv("GV_REPL_SECRET");
     char addr[64];
     snprintf(addr, sizeof(addr), "127.0.0.1:%d", pick_port());
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
@@ -190,13 +190,13 @@ static int test_transport_requires_secret(void) {
     repl_transport_destroy(t);
     replication_destroy(mgr);
     db_close(db);
-    setenv("GV_REPL_SECRET", "test-cluster-secret", 1);
+    gv_test_setenv("GV_REPL_SECRET", "test-cluster-secret");
     return 0;
 }
 
 int main(void) {
     if (test_transport_requires_secret() != 0) return 1;
-    setenv("GV_REPL_SECRET", "test-cluster-secret", 1);
+    gv_test_setenv("GV_REPL_SECRET", "test-cluster-secret");
     if (test_follower_commit_gating() != 0) return 1;
     return test_tcp_wal_replication();
 }

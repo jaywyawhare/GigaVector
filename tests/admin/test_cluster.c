@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "admin/cluster.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -247,7 +248,7 @@ static int test_config_with_seeds(void) {
 
 /** @brief A listening node starts only with a cluster secret or allow_unauthenticated. */
 static int test_start_requires_secret(void) {
-    unsetenv("GV_CLUSTER_SECRET");
+    gv_test_unsetenv("GV_CLUSTER_SECRET");
     GV_ClusterConfig cfg;
     cluster_config_init(&cfg);
     ASSERT(cfg.allow_unauthenticated == 0, "secure by default");
@@ -269,7 +270,7 @@ static int test_start_requires_secret(void) {
     ASSERT(cluster_start(cluster) == 0, "allow_unauthenticated starts without a secret");
     cluster_stop(cluster);
     cluster_destroy(cluster);
-    setenv("GV_CLUSTER_SECRET", "test-cluster-secret", 1);
+    gv_test_setenv("GV_CLUSTER_SECRET", "test-cluster-secret");
     return 0;
 }
 
@@ -277,7 +278,7 @@ typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 int main(void) {
-    setenv("GV_CLUSTER_SECRET", "test-cluster-secret", 1);
+    gv_test_setenv("GV_CLUSTER_SECRET", "test-cluster-secret");
     TestCase tests[] = {
         {"Testing start_requires_secret...", test_start_requires_secret},
         {"Testing config_init...",         test_config_init},

@@ -4,6 +4,7 @@
 #include "admin/replication.h"
 #include "storage/database.h"
 #include "storage/memory_layer.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -534,7 +535,7 @@ static int test_replication_requires_secret(void) {
     ASSERT(db != NULL, "create test database");
     const char *saved = getenv("GV_REPL_SECRET");
     char *saved_copy = saved ? strdup(saved) : NULL;
-    unsetenv("GV_REPL_SECRET");
+    gv_test_unsetenv("GV_REPL_SECRET");
 
     char *secret = strdup("replication-secret");
     ASSERT(secret != NULL, "alloc");
@@ -552,7 +553,7 @@ static int test_replication_requires_secret(void) {
     replication_destroy(mgr);
 
     if (saved_copy) {
-        setenv("GV_REPL_SECRET", saved_copy, 1);
+        gv_test_setenv("GV_REPL_SECRET", saved_copy);
         free(saved_copy);
     }
     db_close(db);

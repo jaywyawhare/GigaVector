@@ -8,6 +8,7 @@
 #include "admin/shard_rpc.h"
 #include "security/crypto.h"
 #include "storage/database.h"
+#include "../test_tmp.h"
 
 #define TEST_SECRET "test-shard-rpc-secret"
 
@@ -160,7 +161,7 @@ static int test_refuses_without_secret(void) {
     GV_Database *db[3];
     GV_ShardManager *mgr = make_cluster(db);
     ASSERT(mgr != NULL, "create cluster");
-    unsetenv("GV_CLUSTER_SECRET");
+    gv_test_unsetenv("GV_CLUSTER_SECRET");
     ASSERT(shard_rpc_serve(mgr, "127.0.0.1", 0) == NULL, "no secret: serve refuses");
 
     GV_ShardRpcConfig cfg;
@@ -183,7 +184,7 @@ static int test_refuses_without_secret(void) {
            "keyed client refuses an unauthenticated listener");
 
     shard_rpc_server_stop(srv);
-    setenv("GV_CLUSTER_SECRET", TEST_SECRET, 1);
+    gv_test_setenv("GV_CLUSTER_SECRET", TEST_SECRET);
     shard_manager_destroy(mgr);
     for (int i = 0; i < 3; i++) db_close(db[i]);
     return 0;
@@ -218,12 +219,12 @@ static int test_secret_required(void) {
     int ml = shard_rpc_fetch_members_auth("127.0.0.1", port, &good, buf, sizeof(buf), 2000);
     ASSERT(ml > 0 && strstr(buf, "127.0.0.1:2") != NULL, "members with the right secret");
 
-    unsetenv("GV_CLUSTER_SECRET");
+    gv_test_unsetenv("GV_CLUSTER_SECRET");
     ASSERT(shard_rpc_search("127.0.0.1", port, q, 4, 3, GV_DISTANCE_EUCLIDEAN, res) == -1,
            "unauthenticated search against a keyed listener rejected");
     ASSERT(shard_rpc_fetch_members("127.0.0.1", port, buf, sizeof(buf)) == -1,
            "unauthenticated members against a keyed listener rejected");
-    setenv("GV_CLUSTER_SECRET", TEST_SECRET, 1);
+    gv_test_setenv("GV_CLUSTER_SECRET", TEST_SECRET);
 
     shard_rpc_server_stop(srv);
     shard_manager_destroy(mgr);
@@ -291,7 +292,7 @@ typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 int main(void) {
-    setenv("GV_CLUSTER_SECRET", TEST_SECRET, 1);
+    gv_test_setenv("GV_CLUSTER_SECRET", TEST_SECRET);
     TestCase tests[] = {
         {"Testing refuses_without_secret...", test_refuses_without_secret},
         {"Testing secret_required...", test_secret_required},

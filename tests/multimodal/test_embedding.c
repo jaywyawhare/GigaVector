@@ -3,15 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "multimodal/embedding.h"
+#include "../test_tmp.h"
 
-static void set_env_if_unset(const char *key, const char *value) {
-    if (getenv(key)) return;
-#ifdef _WIN32
-    _putenv_s(key, value);
-#else
-    setenv(key, value, 0);
-#endif
-}
 
 static void read_env_file(const char *filename) {
     FILE *fp = fopen(filename, "r");
@@ -43,7 +36,7 @@ static void read_env_file(const char *filename) {
         }
         
         
-        set_env_if_unset(key, value);
+        if (!getenv(key)) gv_test_setenv(key, value);
     }
     
     fclose(fp);
