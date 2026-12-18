@@ -17,6 +17,11 @@ on:
 # it is a single arm64 model where -mavx2 is invalid; valgrind passes empty).
 env:
   SIMD_FLAGS: -mavx2 -mfma
+  MAKEFLAGS: -j4
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-test:

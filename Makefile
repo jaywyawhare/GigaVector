@@ -629,55 +629,37 @@ FUZZ_CRASH_DIR := $(FUZZ_DIR)/crashes
 FUZZ_ARTIFACT_PREFIX := -artifact_prefix=$(FUZZ_CRASH_DIR)/
 
 CORPUS_CACHE ?= .fuzz-corpus
-FUZZ_CORPUS_ARGS := $(if $(CORPUS_CACHE),$(CORPUS_CACHE),)
+FUZZ_TIME ?= 30
 
-fuzz-run: export LSAN_OPTIONS = suppressions=$(abspath tests/fuzz/lsan.supp)
-fuzz-run: fuzz
-	@mkdir -p $(FUZZ_CRASH_DIR) $(CORPUS_CACHE)
-	@echo "Running fuzz_wal_apply..."
-	@$(FUZZ_DIR)/fuzz_wal_apply $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/wal $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_grpc_decode..."
-	@$(FUZZ_DIR)/fuzz_grpc_decode $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/grpc $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_grpc_frame..."
-	@$(FUZZ_DIR)/fuzz_grpc_frame $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/grpc $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_grpc_dispatch..."
-	@$(FUZZ_DIR)/fuzz_grpc_dispatch $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/grpc $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_repl_frame..."
-	@$(FUZZ_DIR)/fuzz_repl_frame $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/repl $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_posting_segment..."
-	@mkdir -p tests/fuzz/corpus/posting
-	@$(FUZZ_DIR)/fuzz_posting_segment $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/posting $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_wal_replay (empty seed corpus; full-file replay)..."
-	@mkdir -p tests/fuzz/corpus/wal_replay_empty
-	@$(FUZZ_DIR)/fuzz_wal_replay $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/wal_replay_empty $(FUZZ_ARTIFACT_PREFIX) -runs=5000 -max_len=8192 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_json..."
-	@mkdir -p tests/fuzz/corpus/json
-	@$(FUZZ_DIR)/fuzz_json $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/json $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_filter_expr..."
-	@mkdir -p tests/fuzz/corpus/filter_expr
-	@$(FUZZ_DIR)/fuzz_filter_expr $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/filter_expr $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_sql..."
-	@mkdir -p tests/fuzz/corpus/sql
-	@$(FUZZ_DIR)/fuzz_sql $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/sql $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_cypher..."
-	@mkdir -p tests/fuzz/corpus/cypher
-	@echo "Running fuzz_graph_wal..."
-	@$(FUZZ_DIR)/fuzz_graph_wal $(FUZZ_CORPUS_ARGS) $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@$(FUZZ_DIR)/fuzz_cypher $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/cypher $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_compression..."
-	@mkdir -p tests/fuzz/corpus/compression
-	@$(FUZZ_DIR)/fuzz_compression $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/compression $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_backup_restore..."
-	@mkdir -p tests/fuzz/corpus/backup
-	@$(FUZZ_DIR)/fuzz_backup_restore $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/backup $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_rest_decode..."
-	@mkdir -p tests/fuzz/corpus/rest
-	@$(FUZZ_DIR)/fuzz_rest_decode $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/rest $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_vlog_open..."
-	@mkdir -p tests/fuzz/corpus/vlog
-	@$(FUZZ_DIR)/fuzz_vlog_open $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/vlog $(FUZZ_ARTIFACT_PREFIX) -max_total_time=30 -rss_limit_mb=512 -print_final_stats=1
-	@echo "Running fuzz_xs_datetime..."
-	@$(FUZZ_DIR)/fuzz_xs_datetime $(FUZZ_CORPUS_ARGS) tests/fuzz/corpus/xs_datetime $(FUZZ_ARTIFACT_PREFIX) -max_total_time=10 -rss_limit_mb=512 -print_final_stats=1
+FUZZ_TARGETS := wal_apply grpc_decode grpc_frame grpc_dispatch repl_frame posting_segment wal_replay \
+	json filter_expr sql graph_wal cypher compression backup_restore rest_decode vlog_open xs_datetime
+FUZZ_SEED_wal_apply := wal
+FUZZ_SEED_grpc_decode := grpc
+FUZZ_SEED_grpc_frame := grpc
+FUZZ_SEED_grpc_dispatch := grpc
+FUZZ_SEED_repl_frame := repl
+FUZZ_SEED_posting_segment := posting
+FUZZ_SEED_wal_replay := wal_replay_empty
+FUZZ_SEED_json := json
+FUZZ_SEED_filter_expr := filter_expr
+FUZZ_SEED_sql := sql
+FUZZ_SEED_cypher := cypher
+FUZZ_SEED_compression := compression
+FUZZ_SEED_backup_restore := backup
+FUZZ_SEED_rest_decode := rest
+FUZZ_SEED_vlog_open := vlog
+FUZZ_SEED_xs_datetime := xs_datetime
+FUZZ_OPTS_wal_replay := -runs=5000 -max_len=8192
+
+fuzz-run: $(addprefix fuzz-run-,$(FUZZ_TARGETS))
+
+fuzz-run-%: export LSAN_OPTIONS = suppressions=$(abspath tests/fuzz/lsan.supp)
+fuzz-run-%: fuzz
+	@mkdir -p $(FUZZ_CRASH_DIR) $(if $(CORPUS_CACHE),$(CORPUS_CACHE)/$*) $(if $(FUZZ_SEED_$*),tests/fuzz/corpus/$(FUZZ_SEED_$*))
+	@$(FUZZ_DIR)/fuzz_$* $(if $(CORPUS_CACHE),$(CORPUS_CACHE)/$*) $(if $(FUZZ_SEED_$*),tests/fuzz/corpus/$(FUZZ_SEED_$*)) \
+	  $(FUZZ_ARTIFACT_PREFIX) $(or $(FUZZ_OPTS_$*),-max_total_time=$(FUZZ_TIME)) -rss_limit_mb=512 -print_final_stats=1 \
+	  > $(FUZZ_DIR)/fuzz_$*.log 2>&1 || { cat $(FUZZ_DIR)/fuzz_$*.log; echo "fuzz_$* FAILED"; exit 1; }
+	@echo "fuzz_$*: $$(grep -m1 -E '^stat::number_of_executed_units' $(FUZZ_DIR)/fuzz_$*.log | sed 's/.*: *//') runs ok"
 
 fuzz-corpus: lib
 	@bash tests/fuzz/gen_corpus.sh
