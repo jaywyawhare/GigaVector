@@ -119,9 +119,8 @@ int gv_hnsw_link_vector(void *index, size_t vector_index);
 int gv_hnsw_link_pending(void *index);
 
 /**
- * @brief Link the given storage rows (every pending node when @p vector_indices is NULL)
- *        on up to @p num_threads threads (0 = one per CPU); shared access suffices.
- * @return 0 on success, -1 when any link failed (the node stays pending for retry).
+ * @brief Link the given rows (all pending when @p vector_indices is NULL) on @p num_threads threads.
+ * @return 0 on success, -1 when any link failed.
  */
 int gv_hnsw_link_vectors(void *index, const size_t *vector_indices, size_t n, size_t num_threads);
 
@@ -129,10 +128,7 @@ int gv_hnsw_link_vectors(void *index, const size_t *vector_indices, size_t n, si
 size_t gv_hnsw_unlinked_count(const void *index);
 
 /**
- * @brief Link up to @p budget pending nodes, oldest first, on up to @p num_threads threads (0 = one per CPU).
- *
- * Shared access suffices. Searches stay exact for pending rows meanwhile: they are
- * scanned directly until linked.
+ * @brief Link up to @p budget pending nodes, oldest first, on @p num_threads threads (0 = one per CPU).
  * @return Number of nodes attempted (0 once nothing is pending).
  */
 size_t gv_hnsw_link_some(void *index, size_t budget, size_t num_threads);

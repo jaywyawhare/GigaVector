@@ -49,12 +49,7 @@ size_t sparse_index_slot_count(const GV_SparseIndex *index);
 GV_Metadata *sparse_index_get_metadata(const GV_SparseIndex *index, size_t vector_index);
 
 /**
- * @brief Search top-k for a sparse query.
- *
- * GV_DISTANCE_DOT_PRODUCT returns the negated BM25 score when BM25 is enabled (the default,
- * see sparse_index_set_bm25) and the negated raw dot product otherwise. GV_DISTANCE_COSINE
- * always returns 1 - cosine similarity of the raw values. Each result's sparse_vector is an
- * owned deep copy (entries and metadata) the caller frees with sparse_vector_destroy.
+ * @brief Search top-k for a sparse query; results own deep copies of their sparse vectors.
  *
  * @param index Sparse index; must be non-NULL.
  * @param query Sparse query vector; must be non-NULL.

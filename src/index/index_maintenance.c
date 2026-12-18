@@ -85,15 +85,7 @@ static void maint_split_free(SplitScratch *s)
     gv_free(s->km.assign);
 }
 
-/**
- * @brief Split an oversized head into k clusters, keeping the largest in place.
- *
- * Failure-atomic order: new heads are added and filled first, the source head is
- * rewritten with only its remaining cluster last, and its centroid moves after
- * that. A failure or crash at any step leaves every live vector reachable, at
- * worst as an extra copy of the same version that the location map treats as a
- * replica. Copies superseded elsewhere are dropped rather than carried over.
- */
+/** @brief Split an oversized head into k clusters failure-atomically, keeping the largest in place. */
 static int maint_split_head(GV_IVFDiskIndex *index, uint64_t head_id)
 {
     const GV_IVFDiskConfig *cfg = ivfdisk_get_config(index);

@@ -16,8 +16,8 @@ typedef struct {
     GV_IVFSQ8Config config;
     GV_IVFEntrySet set;
     GV_ScalarQuantVector *scalar_quant_template;
-    float *sq_min;    /* per-dimension decode offset */
-    float *sq_scale;  /* per-dimension decode step: value = sq_min + code * sq_scale */
+    float *sq_min;    /**< Per-dimension decode offset. */
+    float *sq_scale;  /**< Per-dimension decode step: value = sq_min + code * sq_scale. */
     int trained;
 } GV_IVFSQ8Index;
 
@@ -149,19 +149,11 @@ int ivfsq8_train(void *index, const float *data, size_t count) {
     if (count < nlist) return -1;
 
     GV_ScalarQuantConfig sq_cfg = {.bits = 8, .per_dimension = idx->config.per_dimension ? 1 : 0};
-    float *train_buf = ivf_prepare_training_buffer(data, count, dim, idx->config.use_cosine);
-    float *centroids = (float *)gv_alloc(nlist * dim * sizeof(float));
-    int rc = (train_buf && centroids)
-                 ? ivf_train_centroids(train_buf, count, dim, nlist, idx->config.train_iters, centroids)
-                 : -1;
-    gv_free(train_buf);
+    float *centroids = ivf_train_coarse(data, count, dim, nlist, idx->config.train_iters, idx->config.use_cosine);
+    int rc = centroids ? 0 : -1;
     GV_ScalarQuantVector *tmpl = rc == 0 ? scalar_quantize_train(data, count, dim, &sq_cfg) : NULL;
     if (!tmpl) rc = -1;
-    if (rc == 0 && idx->set.next_id > 0) {
-        rc = ivf_set_apply_centroids(&idx->set, centroids);
-    } else if (rc == 0) {
-        memcpy(idx->set.centroids, centroids, nlist * dim * sizeof(float));
-    }
+    if (rc == 0) rc = ivf_set_install_centroids(&idx->set, centroids);
     if (rc == 0 && ivfsq8_set_template(idx, tmpl) != 0) rc = -1;
     else if (rc == 0) tmpl = NULL;
     if (rc == 0) {

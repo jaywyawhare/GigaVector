@@ -108,9 +108,7 @@ void hybrid_destroy(GV_HybridSearcher *searcher);
  * @param query_text Query text (can be NULL for vector-only).
  * @param k Number of results to return.
  * @param results Output results array (must be pre-allocated with k elements).
- * @return Number of results found, or -1 on error. A text query also fails with -1
- *         once the database has compacted since the searcher was bound to its BM25
- *         index (BM25 doc ids are slot indices); rebuild BM25 and call hybrid_set_bm25.
+ * @return Number of results found, or -1 on error (also when BM25 is stale after a compaction).
  */
 int hybrid_search(GV_HybridSearcher *searcher, const float *query_vector,
                      const char *query_text, size_t k, GV_HybridResult *results);
@@ -132,10 +130,6 @@ int hybrid_search_with_stats(GV_HybridSearcher *searcher, const float *query_vec
 
 /**
  * @brief Bind @p searcher to a BM25 index built against the database's current slot numbering.
- *
- * Records db_compaction_epoch() so text queries work again after a compaction
- * invalidated the previous index. Does not take ownership of @p bm25.
- *
  * @return 0 on success, -1 on NULL arguments.
  */
 int hybrid_set_bm25(GV_HybridSearcher *searcher, GV_BM25Index *bm25);

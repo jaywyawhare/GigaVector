@@ -32,9 +32,6 @@ float distance_euclidean(const GV_Vector *a, const GV_Vector *b);
 /**
  * @brief Calculate cosine distance (1 - cosine similarity) between two vectors.
  *
- * Returns a value in [0, 2] where 0 means identical direction. A zero-norm
- * input yields 1.
- *
  * @param a First vector; must be non-NULL with matching dimension.
  * @param b Second vector; must be non-NULL with matching dimension.
  * @return Cosine distance in [0, 2], or NAN on invalid arguments.
@@ -92,9 +89,7 @@ float distance_jaccard(const GV_Vector *a, const GV_Vector *b);
  * @param a First vector; must be non-NULL.
  * @param b Second vector; must be non-NULL.
  * @param type Distance metric to use.
- * @return Distance value (interpretation depends on metric), or NAN on error
- *         (NULL/empty/mismatched vectors or unknown metric). DOT_PRODUCT distances
- *         are legitimately negative, so test errors with isnan(), never `< 0`.
+ * @return Distance value (interpretation depends on metric), or NAN on error.
  */
 float distance(const GV_Vector *a, const GV_Vector *b, GV_DistanceType type);
 
@@ -108,9 +103,7 @@ float distance(const GV_Vector *a, const GV_Vector *b, GV_DistanceType type);
  * @param a First vector; must be non-NULL.
  * @param b Second vector; must be non-NULL.
  * @param type Distance metric to use.
- * @return Distance value (interpretation depends on metric), or NAN on error
- *         (NULL/empty/mismatched vectors or unknown metric). DOT_PRODUCT distances
- *         are legitimately negative, so test errors with isnan(), never `< 0`.
+ * @return Distance value (interpretation depends on metric), or NAN on error.
  */
 float distance_scalar(const GV_Vector *a, const GV_Vector *b, GV_DistanceType type);
 
@@ -165,10 +158,7 @@ void gv_distance_batch4_sq(const float *q,
                            size_t dim, GV_DistanceType type,
                            float *d0, float *d1, float *d2, float *d3);
 
-/**
- * Weighted squared distances sum_j w[j] * (qn[j] - c[j])^2 from one shifted query @p qn to
- * @p n 8-bit codes, written to @p out.
- */
+/** Weighted squared distances sum_j w[j] * (qn[j] - c[j])^2 from query @p qn to @p n 8-bit codes. */
 typedef void (*GV_SQ8Kernel)(const float *qn, const float *w, const uint8_t *const *codes, size_t n,
                              size_t dim, float *out);
 
@@ -178,14 +168,7 @@ GV_SQ8Kernel gv_sq8_kernel(void);
 /** @brief Squared L2 distances from @p q to @p n contiguous row-major @p dim vectors at @p rows into @p out. */
 void gv_l2sq_rows(const float *q, const float *rows, size_t n, size_t dim, float *out);
 
-/**
- * @brief Cosine distance 1 - a.b for vectors already normalized to unit length.
- *
- * Skips the norm accumulation of ::distance_cosine. For batched scans over a
- * cosine-normalized store, run the DOT_PRODUCT kernels (::gv_distance_rows,
- * ::gv_distance_gather, ::gv_distance_batch4) and add 1.0f to each result:
- * DOT returns -a.b, so -a.b + 1 is the same cosine distance. NAN on NULL/zero dim.
- */
+/** @brief Cosine distance 1 - a.b for unit-length vectors; NAN on NULL/zero dim. */
 float gv_distance_cosine_unit(const float *a, const float *b, size_t dim);
 
 /** @brief Distances from @p q to @p n vectors given by pointer; COSINE computes |q| once per call. */

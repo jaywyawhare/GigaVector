@@ -314,12 +314,7 @@ typedef struct {
     uint64_t head_id;
 } IVFDiskRebuildCtx;
 
-/**
- * @brief Fold one on-disk entry into the location map.
- *
- * The highest version wins; a live copy of that same version in a second head is
- * a border replica and becomes the secondary location.
- */
+/** @brief Fold one on-disk entry into the location map (highest version wins, same-version copy is a replica). */
 static int ivfdisk_rebuild_visit(void *ctx, const GV_PostingEntry *entry)
 {
     IVFDiskRebuildCtx *rc = (IVFDiskRebuildCtx *)ctx;
@@ -440,13 +435,7 @@ static int ivfdisk_tombstone_copies(GV_IVFDiskIndex *index, size_t vector_id,
     return rc;
 }
 
-/**
- * @brief Write @p data for @p vector_id to @p heads, superseding any live copy.
- *
- * New copies are appended first at a version above the tombstones that then retire
- * the previous copy, so a reader or a crash at any point sees either the old copy or
- * the new one and the map rebuild picks the new copy regardless of visit order.
- */
+/** @brief Write @p data for @p vector_id to @p heads, superseding any live copy. */
 static int ivfdisk_write_copies(GV_IVFDiskIndex *index, size_t vector_id, const float *data,
                                 const uint64_t *heads, size_t nh)
 {
@@ -574,13 +563,7 @@ static int ivfdisk_check_head_ratio(const GV_IVFDiskIndex *index)
     return 0;
 }
 
-/**
- * @brief Train the coarse centroids of an empty index.
- *
- * Postings already on disk are routed to the current heads, so retraining a
- * non-empty index would strand them; it is rejected. The new centroids are
- * checkpointed so a reopen never replays a stale head log over them.
- */
+/** @brief Train and checkpoint the coarse centroids of an empty index. */
 int ivfdisk_train(GV_IVFDiskIndex *index, const float *data, size_t count)
 {
     if (!index || !data || count < index->config.nlist) return -1;
@@ -664,12 +647,7 @@ static int ivfdisk_size_cmp(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/**
- * @brief Insert @p count new vectors writing one posting segment per touched head.
- *
- * Ids that are already live or repeat within the batch take the single-vector path
- * so their previous copies are retired in order.
- */
+/** @brief Insert @p count new vectors writing one posting segment per touched head. */
 int ivfdisk_insert_batch(GV_IVFDiskIndex *index, const float *data, size_t count,
                          size_t dimension, const size_t *vector_ids)
 {
@@ -1115,12 +1093,7 @@ static int ivfdisk_head_wal_file_size(GV_IVFDiskIndex *index, size_t *out_bytes)
     return 0;
 }
 
-/**
- * @brief Durably append one head-log record: [magic][ver][dim][type u8][len][payload][crc].
- *
- * A failed write is rolled back to the previous end so no torn record is left
- * ahead of later appends; a newly created log also has its directory entry synced.
- */
+/** @brief Durably append one head-log record: [magic][ver][dim][type u8][len][payload][crc]. */
 static int ivfdisk_head_wal_append(GV_IVFDiskIndex *index, uint8_t type,
                                    const void *payload, size_t payload_len)
 {
@@ -1130,7 +1103,6 @@ static int ivfdisk_head_wal_append(GV_IVFDiskIndex *index, uint8_t type,
 
     FILE *f = fopen(path, "ab");
     if (!f) return -1;
-    /* The append position is implementation-defined until the first write; seek so ftell is the tail. */
     /* cppcheck-suppress seekOnAppendedFile */
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
@@ -1174,12 +1146,7 @@ static int ivfdisk_log_centroid(GV_IVFDiskIndex *index, uint8_t type, uint64_t h
     return rc;
 }
 
-/**
- * @brief Add a head; the centroid graph is dropped and rebuilt by maintenance.
- *
- * Probing scans the centroids exactly while the graph is absent, so callers
- * adding several heads pay for one graph build instead of one per head.
- */
+/** @brief Add a head; the centroid graph is dropped and rebuilt by maintenance. */
 int ivfdisk_add_centroid(GV_IVFDiskIndex *index, const float *centroid, uint64_t *out_head_id)
 {
     if (!index || !centroid || !index->trained) return -1;
@@ -1346,20 +1313,7 @@ static int ivfdisk_apply_head_record(GV_IVFDiskIndex *index, uint32_t type,
     return -1;
 }
 
-static uint32_t ivfdisk_get_u32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-/**
- * @brief Restore centroids from the checkpoint and replay the head log over them.
- *
- * Records are fsynced one at a time, so the first incomplete or CRC-failing record
- * marks a torn tail: replay stops there and the log is truncated to the last good
- * record. A CRC-valid record that does not fit this index is corruption.
- */
+/** @brief Restore centroids from the checkpoint and replay the head log, truncating a torn tail. */
 int ivfdisk_head_wal_replay(GV_IVFDiskIndex *index)
 {
     if (!index || !index->data_dir) return 0;
@@ -1391,16 +1345,16 @@ int ivfdisk_head_wal_replay(GV_IVFDiskIndex *index)
     while (off < size) {
         if (size - off < GV_HEAD_WAL_HDR_BYTES + 4) break;
         const uint8_t *h = buf + off;
-        uint32_t magic = ivfdisk_get_u32(h);
-        uint32_t dim = ivfdisk_get_u32(h + 8);
+        uint32_t magic = gv_get_u32(h);
+        uint32_t dim = gv_get_u32(h + 8);
         uint32_t type = h[12];
-        uint32_t plen = ivfdisk_get_u32(h + 13);
+        uint32_t plen = gv_get_u32(h + 13);
         if (magic != GV_HEAD_WAL_MAGIC || plen > max_payload ||
             size - off - GV_HEAD_WAL_HDR_BYTES - 4 < plen) {
             break;
         }
         const uint8_t *payload = h + GV_HEAD_WAL_HDR_BYTES;
-        if (ivfdisk_get_u32(payload + plen) != gv_crc32(payload, plen)) break;
+        if (gv_get_u32(payload + plen) != gv_crc32(payload, plen)) break;
         if (dim != index->dimension ||
             ivfdisk_apply_head_record(index, type, payload, plen) != 0) {
             rc = -1;

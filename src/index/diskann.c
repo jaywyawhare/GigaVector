@@ -269,13 +269,7 @@ static float diskann_distance_m(const GV_DiskANNIndex *index, const float *a, co
     return gv_distance_raw(a, b, index->dimension, metric);
 }
 
-/**
- * @brief Metric the graph is built and navigated in.
- *
- * Robust pruning needs a metric (alpha * d(a, b) <= d(p, b) is meaningless for negative inner
- * products) and PQ navigation is L2, so a DOT_PRODUCT index builds an L2 graph and only
- * reranks by inner product.
- */
+/** @brief Metric the graph is built and navigated in (L2 for DOT_PRODUCT, which only reranks). */
 static GV_DistanceType diskann_graph_metric(const GV_DiskANNIndex *index) {
     return index->metric == GV_DISTANCE_DOT_PRODUCT ? GV_DISTANCE_EUCLIDEAN : index->metric;
 }
@@ -1297,12 +1291,7 @@ static uint32_t *diskann_visit_begin(size_t n, uint32_t *epoch) {
 }
 
 /**
- * @brief Beam search from the medoid plus strided seed nodes.
- *
- * Deleted nodes are expanded (they keep routing until consolidation repairs their in-edges)
- * but never reported. Distances come from @p exact_data rows when given (build), else from the
- * PQ lookup table, else from disk reads.
- *
+ * @brief Beam search from the medoid plus strided seed nodes; deleted nodes route but are not reported.
  * @param exact_data Every vector in RAM (row-major), or NULL.
  * @param visited Receives up to @p max_visited live (and allowed) ids in expansion order.
  * @return 0 on success, -1 on allocation failure.
@@ -1416,8 +1405,6 @@ static int diskann_greedy_search(const GV_DiskANNIndex *index, const float *quer
             ram_nbrs[0] = diskann_node_neighbors(index, picks[0], NULL, NULL, &pick_counts[0]);
         }
 
-        /* Expand every node for graph connectivity, but only report live ids that
-         * pass the filter (NULL = no filter). */
         for (size_t p = 0; p < np && result_count < max_visited; p++) {
             if (index->deleted_count && index->nodes[picks[p]].deleted) continue;
             if (!allowed || gv_id_bitmap_contains(allowed, (uint64_t)picks[p])) {
@@ -1743,10 +1730,9 @@ void diskann_destroy(GV_DiskANNIndex *index) {
 
 /** @brief Next value of a splitmix64 stream. */
 static uint64_t diskann_rng_next(uint64_t *state) {
-    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
+    uint64_t z = *state;
+    *state += 0x9E3779B97F4A7C15ULL;
+    return gv_mix64(z);
 }
 
 /** @brief Take the index's API lock exclusively. */
@@ -2093,9 +2079,6 @@ static int diskann_build_locked(GV_DiskANNIndex *index, const float *data, size_
         node->neighbor_count = nc;
     }
 
-    /* Two Vamana passes over a random order: alpha 1 builds a sparse, well-navigable base
-     * graph, then the configured alpha adds the long-range edges. Every distance comes from
-     * the in-RAM data, so the search phase is read-only and safe to run in parallel. */
     float cfg_alpha = index->alpha;
     for (int pass = 0; pass < 2; pass++) {
         index->alpha = pass == 0 ? 1.0f : cfg_alpha;
@@ -2615,12 +2598,7 @@ static int diskann_neighbors_copy(const GV_DiskANNIndex *index, size_t id, uint3
     return 0;
 }
 
-/**
- * @brief FreshDiskANN delete consolidation.
- *
- * Every live node p with a deleted out-neighbour d is re-pruned over N(p) plus N(d) for each
- * such d, minus deleted nodes, so routing that went through deleted nodes is preserved.
- */
+/** @brief FreshDiskANN delete consolidation: re-prune live nodes around deleted neighbours. */
 static int diskann_consolidate_locked(GV_DiskANNIndex *index) {
     if (!index) return -1;
     if (index->count == 0 || index->deleted_count == 0) return 0;
@@ -2769,7 +2747,6 @@ static int diskann_write_index(const GV_DiskANNIndex *index, FILE *f) {
         size_t nbr_count = node->neighbor_count;
         const size_t *nbrs = node->neighbors;
         if (index->graph_flushed) {
-            /* A read error must abort the save, not persist an empty adjacency list. */
             if (diskann_graph_read_node(index, i, slot_buf, nbr_scratch, &nbr_count) != 0) { rc = -1; break; }
             nbrs = nbr_scratch;
         } else if (!nbrs) {

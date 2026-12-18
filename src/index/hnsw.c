@@ -344,12 +344,7 @@ static size_t hnsw_greedy(const GV_HNSWIndex *ix, const float *q, GV_DistanceTyp
     return cur;
 }
 
-/**
- * @brief ACORN two-hop step: reach past neighbours the filter rejects to their own neighbours.
- *
- * A restrictive filter disconnects the eligible subgraph; expanding through the
- * rejected nodes keeps the walk moving toward eligible ones.
- */
+/** @brief ACORN two-hop step: reach past neighbours the filter rejects to their own neighbours. */
 static int hnsw_acorn_expand(const HQuery *hq, GV_HNSWScratch *s, size_t lc, const size_t *hop1,
                              size_t m1, size_t ef, size_t *cn, size_t *rn) {
     const GV_HNSWIndex *ix = hq->index;
@@ -543,13 +538,7 @@ static int hnsw_backlinked(const GV_HNSWIndex *ix, size_t node, size_t skip) {
     return 0;
 }
 
-/**
- * @brief Give @p node an in-edge when concurrent linking left it unreferenced.
- *
- * Nodes linked at the same time cannot see each other, so a neighbour's pruning can
- * drop a newcomer that no sibling links to. The nearest neighbour with room, or with
- * an entry still referenced elsewhere, takes @p node back.
- */
+/** @brief Give @p node an in-edge when concurrent linking left it unreferenced. */
 static void hnsw_rescue(GV_HNSWIndex *ix, size_t node) {
     if (node == gv_hnsw_ep_load(ix) || ix->nodes[node].deleted || hnsw_backlinked(ix, node, SIZE_MAX)) return;
     const int32_t *own = nb_begin(ix, node, 0);
@@ -674,7 +663,7 @@ void *gv_hnsw_create(size_t dimension, const GV_HNSWConfig *config, GV_SoAStorag
     if ((unsigned)index->distance_type > (unsigned)GV_DISTANCE_JACCARD) index->distance_type = GV_DISTANCE_EUCLIDEAN;
     index->sq_mode = config ? config->sq8 : 0;
     index->sq_kernel = gv_sq8_kernel();
-    index->rand_seed = 0x9e3779b9u; /* fixed: identical inserts build identical graphs */
+    index->rand_seed = 0x9e3779b9u;
     index->entry_point = SIZE_MAX;
     index->count = 0;
     index->nodes_capacity = 1024;
@@ -1619,10 +1608,7 @@ static int write_i32s(FILE *out, const int32_t *v, size_t n) {
     return 0;
 }
 
-/**
- * @brief Format 4 body: node table, per-row metadata, raw neighbor slots, then the vectors of every
- * storage row as one page-aligned block so a loader can map them instead of copying.
- */
+/** @brief Format 4 body: node table, metadata, neighbor slots, then page-aligned vectors. */
 static int hnsw_save_sections(const GV_HNSWIndex *index, FILE *out) {
     const GV_SoAStorage *st = index->soa_storage;
     size_t rows = soa_storage_count(st);

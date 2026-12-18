@@ -84,17 +84,8 @@ int ivfturboquant_train(void *index, const float *data, size_t count) {
     GV_IVFTurboQuantIndex *idx = (GV_IVFTurboQuantIndex *)index;
     const size_t dim = idx->set.dim, nlist = idx->config.nlist;
     if (count < nlist) return -1;
-    float *train_buf = ivf_prepare_training_buffer(data, count, dim, idx->config.use_cosine);
-    float *centroids = (float *)gv_alloc(nlist * dim * sizeof(float));
-    int rc = (train_buf && centroids)
-                 ? ivf_train_centroids(train_buf, count, dim, nlist, idx->config.train_iters, centroids)
-                 : -1;
-    gv_free(train_buf);
-    if (rc == 0 && idx->set.next_id > 0) {
-        rc = ivf_set_apply_centroids(&idx->set, centroids);
-    } else if (rc == 0) {
-        memcpy(idx->set.centroids, centroids, nlist * dim * sizeof(float));
-    }
+    float *centroids = ivf_train_coarse(data, count, dim, nlist, idx->config.train_iters, idx->config.use_cosine);
+    int rc = centroids ? ivf_set_install_centroids(&idx->set, centroids) : -1;
     gv_free(centroids);
     if (rc == 0) idx->trained = 1;
     return rc;

@@ -25,12 +25,9 @@ extern "C" {
 int kdtree_insert(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index, size_t depth);
 
 /**
- * @brief Serialize a K-D tree by persisting its SoA storage (ids, tombstones, vectors, metadata).
+ * @brief Serialize a K-D tree by persisting its SoA storage; the tree is rebuilt on load.
  *
- * Writes a format marker byte (2), a magic and soa_storage_save(); the tree itself is rebuilt
- * on load, so row ids survive a save/load round trip.
- *
- * @param node Root of the tree (unused beyond argument checking; the storage is authoritative).
+ * @param node Root of the tree (only checked; the storage is authoritative).
  * @param storage SoA storage containing vectors; must be non-NULL.
  * @param out Open FILE stream in binary mode.
  * @param version Database file format version.
@@ -39,11 +36,7 @@ int kdtree_insert(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index,
 int kdtree_save_recursive(const GV_KDNode *node, const GV_SoAStorage *storage, FILE *out, uint32_t version);
 
 /**
- * @brief Load a K-D tree written by kdtree_save_recursive().
- *
- * The current format loads the storage and builds a balanced tree over its live rows. The
- * legacy pre-order node format (first byte 0 or 1) is still accepted; it did not persist row
- * ids, so its rows are appended to @p storage in tree order.
+ * @brief Load a K-D tree written by kdtree_save_recursive() or the legacy node format.
  *
  * @param root Pointer to receive the root pointer; must be non-NULL.
  * @param storage Empty SoA storage to load the rows into; must be non-NULL.
@@ -141,9 +134,6 @@ int kdtree_delete(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index)
 
 /**
  * @brief Update a vector in the K-D tree by its index in SoA storage.
- *
- * Unlinks the row's node (without tombstoning the row), overwrites the vector and relinks the
- * node at its new position. On failure the tree and the row are left unchanged.
  *
  * @param root Pointer to the root node pointer; will be updated if needed.
  * @param storage SoA storage containing vectors; must be non-NULL.

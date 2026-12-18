@@ -126,12 +126,7 @@ void *pq_create(size_t dimension, const GV_PQConfig *config) {
     return idx;
 }
 
-/**
- * @brief Train the rotation and codebooks, then re-encode any stored entries.
- *
- * Everything is built into temporaries first and swapped in only when complete,
- * so a failed retrain leaves the index exactly as it was.
- */
+/** @brief Train the rotation and codebooks, then re-encode stored entries; failure leaves the index unchanged. */
 int pq_train(void *index, const float *data, size_t count) {
     if (!index || !data || count == 0) return -1;
     GV_PQIndex *idx = (GV_PQIndex *)index;

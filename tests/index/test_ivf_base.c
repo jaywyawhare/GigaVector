@@ -165,7 +165,7 @@ static int test_mul_overflow(void) {
     return 0;
 }
 
-/* Cosine probes rank centroids by angle, so a far centroid in the query's direction wins. */
+/** Cosine probes rank centroids by angle, so a far centroid in the query's direction wins. */
 static int test_cosine_probe_by_angle(void) {
     float centroids[2 * 2] = {0.f, 100.f, 0.5f, 0.f};
     float q[2] = {0.f, 1.f};
@@ -177,7 +177,7 @@ static int test_cosine_probe_by_angle(void) {
     return 0;
 }
 
-/* IVF-Flat built without use_cosine still probes the right list for a cosine query on raw data. */
+/** IVF-Flat built without use_cosine still probes the right list for a cosine query on raw data. */
 static int test_ivfflat_cosine_non_normalized(void) {
     GV_IVFFlatConfig cfg = {.nlist = 2, .nprobe = 1, .train_iters = 10, .use_cosine = 0};
     void *idx = ivfflat_create(2, &cfg);

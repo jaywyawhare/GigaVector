@@ -20,7 +20,7 @@ typedef struct {
     float alpha;              /* Pruning parameter alpha (default: 1.2) */
     size_t build_beam_width;  /* Beam width during build (default: 128) */
     size_t search_beam_width; /* Beam width during search (default: 64) */
-    size_t pq_dim;            /* PQ sub-quantizers for in-memory nav (default: 0 = auto, dim/2 capped at 128) */
+    size_t pq_dim;            /**< PQ sub-quantizers for in-memory nav (0 = auto: dim/2, max 128) */
     const char *data_path;    /* Path for on-disk vector storage */
     size_t cache_size_mb;     /* Memory cache size in MB (default: 256) */
     size_t sector_size;       /* Disk sector alignment (default: 4096) */
@@ -220,10 +220,7 @@ int diskann_delete(GV_DiskANNIndex *index, size_t vector_index);
  */
 int diskann_get_stats(const GV_DiskANNIndex *index, GV_DiskANNStats *stats);
 /**
- * @brief Save state to a file.
- *
- * The vector (and graph) data files are fsynced first; the index file is then replaced
- * atomically, so a crash leaves either the old or the new index.
+ * @brief Save state to a file, replacing the index file atomically.
  *
  * @param index Index instance.
  * @param filepath Filesystem path.
@@ -247,10 +244,6 @@ size_t diskann_count(const GV_DiskANNIndex *index);
 
 /**
  * @brief Repair the graph around tombstoned nodes (FreshDiskANN consolidation).
- *
- * Every live node with a deleted out-neighbour d is robust-pruned over its live neighbours
- * plus d's live neighbours, so routes through deleted nodes survive. Does not renumber ids
- * or reclaim vector slots (those stay available via the insert free list).
  *
  * @param index Index instance.
  * @return 0 on success, -1 on error.

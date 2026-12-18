@@ -32,7 +32,6 @@ int gv_hnsw_range_search_filtered(void *index, const float *query, size_t dimens
 
 /**
  * @brief k-NN returning ids and distances only (result vectors stay NULL).
- * @param allowed rows to consider (NULL = all); @p ef 0 = index efSearch.
  * @return number of results written, or -1 on error.
  */
 int gv_hnsw_search_ids(void *index, const float *query, size_t dimension, size_t k,

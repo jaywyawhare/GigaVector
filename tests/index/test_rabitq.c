@@ -214,7 +214,7 @@ static int test_rabitq_dot_range_negative_radius(void) {
     return 0;
 }
 
-/* Standard normal sample (Box-Muller over rf). */
+/** Standard normal sample (Box-Muller over rf). */
 static float gauss(unsigned int *s) {
     float u1 = rf(s), u2 = rf(s);
     if (u1 < 1e-7f) u1 = 1e-7f;
@@ -225,7 +225,7 @@ static float gauss(unsigned int *s) {
 #define CL_N 4000
 #define CL_CLUSTERS 20
 
-/* 20 Gaussian clusters (sigma 1) around centres drawn from [-10, 10]^32. */
+/** 20 Gaussian clusters (sigma 1) around centres drawn from [-10, 10]^32. */
 static float *make_clustered(unsigned int seed) {
     float *data = (float *)malloc((size_t)CL_N * CL_DIM * sizeof(float));
     float centres[CL_CLUSTERS][CL_DIM];
@@ -244,7 +244,7 @@ static float l2sq(const float *a, const float *b, size_t d) {
     return s;
 }
 
-/* recall@k of rabitq_search against brute force over data, for nq queries near data rows. */
+/** recall@k of rabitq_search against brute force over data, for nq queries near data rows. */
 static double clustered_recall(void *index, const float *data, size_t n, int nq, size_t k) {
     unsigned int s = 4242u;
     size_t hits = 0;
@@ -285,7 +285,7 @@ static void *build_clustered(const float *data, size_t n, GV_SoAStorage *storage
     return index;
 }
 
-/* IVF-RaBitQ at default settings must reach recall@10 >= 0.9 on clustered data. */
+/** IVF-RaBitQ at default settings must reach recall@10 >= 0.9 on clustered data. */
 static int test_rabitq_clustered_recall(void) {
     float *data = make_clustered(17u);
     ASSERT(data != NULL);
@@ -299,7 +299,7 @@ static int test_rabitq_clustered_recall(void) {
     return 0;
 }
 
-/* Current format: save then load (self-owned and into a caller storage) gives identical results. */
+/** Current format: save then load (self-owned and into a caller storage) gives identical results. */
 static int test_rabitq_save_load_v2(void) {
     const size_t n = 2000;
     float *data = make_clustered(29u);
@@ -343,7 +343,7 @@ static int test_rabitq_save_load_v2(void) {
     return 0;
 }
 
-/* Legacy format (magic RBTQ, global codes + deleted bytes + storage) still loads and searches. */
+/** Legacy format (magic RBTQ, global codes + deleted bytes + storage) still loads and searches. */
 static int test_rabitq_load_v1(void) {
     const size_t dim = 16, n = 40, cap = 64, cw = 1;
     GV_SoAStorage *st = soa_storage_create(dim, 0);
@@ -391,7 +391,7 @@ static int test_rabitq_load_v1(void) {
     return 0;
 }
 
-/* Updating a row moves it: the new position is found, the old one is gone. */
+/** Updating a row moves it: the new position is found, the old one is gone. */
 static int test_rabitq_update_moves_row(void) {
     float *data = make_clustered(5u);
     ASSERT(data != NULL);

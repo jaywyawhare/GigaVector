@@ -360,32 +360,6 @@ static inline int dist_args_ok(const GV_Vector *a, const GV_Vector *b) {
 }
 
 /** @brief Squared L2 distance of two @p dim float arrays on the widest available kernel. */
-float gv_l2sq_raw(const float *a, const float *b, size_t dim) {
-    unsigned feats = gv_cpu_features();
-    (void)feats;
-#if GV_HAVE_TARGET_AVX512
-    if ((feats & GV_CPU_FEATURE_AVX512F) && dim >= 16) {
-        return l2sq_avx512(a, b, dim);
-    }
-#endif
-#if GV_HAVE_TARGET_AVX2
-    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA) && dim >= 8) {
-        return l2sq_avx2(a, b, dim);
-    }
-#endif
-#if GV_HAVE_TARGET_SSE42
-    if ((feats & GV_CPU_FEATURE_SSE4_2) && dim >= 4) {
-        return l2sq_sse(a, b, dim);
-    }
-#endif
-#ifdef GV_HAVE_NEON
-    if ((feats & GV_CPU_FEATURE_NEON) && dim >= 4) {
-        return l2sq_neon(a, b, dim);
-    }
-#endif
-    return l2sq_scalar(a, b, dim);
-}
-
 GV_L2sqKernel gv_l2sq_kernel(size_t dim) {
     unsigned feats = gv_cpu_features();
     (void)feats;
@@ -403,6 +377,11 @@ GV_L2sqKernel gv_l2sq_kernel(size_t dim) {
     if ((feats & GV_CPU_FEATURE_NEON) && dim >= 4) return l2sq_neon;
 #endif
     return l2sq_scalar;
+}
+
+/** @brief Squared L2 distance of two @p dim float arrays on the widest available kernel. */
+float gv_l2sq_raw(const float *a, const float *b, size_t dim) {
+    return gv_l2sq_kernel(dim)(a, b, dim);
 }
 
 /** @brief Euclidean distance of two vectors, NAN on invalid arguments. */

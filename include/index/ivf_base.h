@@ -27,9 +27,6 @@ int ivf_train_centroids(const float *data, size_t count, size_t dim,
 
 /**
  * @brief Train @p m product-quantizer sub-codebooks of @p ksub centroids each over @p data.
- *
- * Sub-codebook j covers dimensions [j*dim/m, (j+1)*dim/m) and is written to
- * out + j*ksub*(dim/m). With fewer rows than @p ksub the spare centroids are zero.
  * @return 0 on success, -1 on OOM or invalid arguments.
  */
 int ivf_train_codebooks(const float *data, size_t count, size_t dim, size_t m,
@@ -44,6 +41,10 @@ size_t ivf_nearest_codeword(const float *sub, const float *codebook, size_t ksub
  */
 float *ivf_prepare_training_buffer(const float *data, size_t count, size_t dim,
                                    int use_cosine);
+
+/** @brief Train @p nlist coarse centroids over @p data (normalised first when @p use_cosine); gv_alloc'd, or NULL. */
+float *ivf_train_coarse(const float *data, size_t count, size_t dim, size_t nlist, size_t iters,
+                        int use_cosine);
 
 /** @brief Serialize one raw-float entry: id, deleted flag, @p dim floats, then its metadata. */
 int ivf_write_entry(FILE *out, size_t id, int deleted, const GV_Vector *vec, size_t dim);
@@ -73,12 +74,7 @@ size_t ivf_resolve_nprobe(size_t nprobe, size_t nlist);
 size_t ivf_select_probes(const float *query, const float *centroids, size_t nlist,
                          size_t dim, size_t nprobe, size_t *out);
 
-/**
- * @brief ivf_select_probes ranking centroids by angle when @p metric is COSINE, by L2 otherwise.
- *
- * Angle ranking is scale free, so a cosine query finds the right lists even when
- * the centroids were trained on non-normalised data.
- */
+/** @brief ivf_select_probes ranking centroids by angle when @p metric is COSINE, by L2 otherwise. */
 size_t ivf_select_probes_metric(const float *query, const float *centroids, size_t nlist,
                                 size_t dim, size_t nprobe, GV_DistanceType metric, size_t *out);
 
@@ -89,13 +85,7 @@ int ivf_metric_valid(uint32_t metric);
 size_t ivf_assign_list(const float *vec, const float *centroids, size_t nlist, size_t dim,
                        int use_cosine);
 
-/**
- * @brief Ids of the lists to probe for @p q as a gv_alloc'd array (count in *np), or NULL.
- *
- * COSINE queries rank centroids by angle; otherwise the query is normalised when
- * @p use_cosine is set and centroids are ranked by L2. @p nprobe follows
- * ivf_resolve_nprobe after the thread-local search override.
- */
+/** @brief Ids of the lists to probe for @p q as a gv_alloc'd array (count in *np), or NULL. */
 size_t *ivf_probe_lists(const float *q, const float *centroids, size_t nlist, size_t dim,
                         size_t nprobe, int use_cosine, GV_DistanceType metric, size_t *np);
 
@@ -195,13 +185,13 @@ float *ivf_set_snapshot_live(const GV_IVFEntrySet *s, size_t *out_count);
 /** @brief Replace the centroids and reassign every live entry, dropping tombstones; 0 or -1. */
 int ivf_set_apply_centroids(GV_IVFEntrySet *s, const float *centroids);
 
+/** @brief Install trained centroids: reassign entries when any were added, else copy; 0 or -1. */
+int ivf_set_install_centroids(GV_IVFEntrySet *s, const float *centroids);
+
 /** @brief Mean squared L2 distance of live entries to their centroid. */
 float ivf_set_inertia(const GV_IVFEntrySet *s);
 
-/**
- * @brief k-NN over the probed lists: rank by @p approx, rerank the best @p rerank exactly.
- * @return result count, or -1 on error.
- */
+/** @brief k-NN over the probed lists ranked by @p approx, best @p rerank reranked; count or -1. */
 int ivf_set_search(const GV_IVFEntrySet *s, const float *q, size_t k, size_t nprobe, size_t rerank,
                    GV_DistanceType dt, const char *fk, const char *fv,
                    GV_IVFApproxFn approx, void *ctx, GV_SearchResult *results);

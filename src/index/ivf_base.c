@@ -98,6 +98,19 @@ float *ivf_prepare_training_buffer(const float *data, size_t count, size_t dim,
     return buf;
 }
 
+float *ivf_train_coarse(const float *data, size_t count, size_t dim, size_t nlist, size_t iters,
+                        int use_cosine) {
+    float *train_buf = ivf_prepare_training_buffer(data, count, dim, use_cosine);
+    float *centroids = (float *)gv_alloc(nlist * dim * sizeof(float));
+    int rc = (train_buf && centroids) ? ivf_train_centroids(train_buf, count, dim, nlist, iters, centroids) : -1;
+    gv_free(train_buf);
+    if (rc != 0) {
+        gv_free(centroids);
+        return NULL;
+    }
+    return centroids;
+}
+
 /** @brief Nearest of @p n contiguous rows to @p vec by squared L2; writes that distance to *out_d. */
 static size_t ivf_argmin_rows(const float *vec, const float *rows, size_t n, size_t dim, float *out_d) {
     float d[IVF_DIST_BLOCK];
@@ -498,6 +511,12 @@ float *ivf_set_snapshot_live(const GV_IVFEntrySet *s, size_t *out_count) {
     return buf;
 }
 
+int ivf_set_install_centroids(GV_IVFEntrySet *s, const float *centroids) {
+    if (s->next_id > 0) return ivf_set_apply_centroids(s, centroids);
+    memcpy(s->centroids, centroids, s->nlist * s->dim * sizeof(float));
+    return 0;
+}
+
 int ivf_set_apply_centroids(GV_IVFEntrySet *s, const float *centroids) {
     if (!s || !centroids) return -1;
     GV_IVFEntryList *nl = (GV_IVFEntryList *)gv_calloc(s->nlist, sizeof(GV_IVFEntryList));
@@ -575,13 +594,13 @@ typedef struct {
 
 GV_HEAP_DEFINE(ivf_set_heap, IvfSetItem)
 
-/** @brief Pop @p heap into @p out in ascending distance order. */
 /** @brief qsort order: ascending distance. */
 static int ivf_set_item_cmp(const void *a, const void *b) {
     float x = ((const IvfSetItem *)a)->dist, y = ((const IvfSetItem *)b)->dist;
     return (x > y) - (x < y);
 }
 
+/** @brief Pop @p heap into @p out in ascending distance order. */
 static void ivf_set_heap_drain(IvfSetItem *heap, size_t n, IvfSetItem *out) {
     for (size_t i = n; i > 0; --i) {
         out[i - 1] = heap[0];

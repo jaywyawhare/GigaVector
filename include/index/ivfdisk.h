@@ -65,15 +65,16 @@ int ivfdisk_insert_routed(GV_IVFDiskIndex *index, const float *data, size_t dime
                           size_t out_head_cap);
 
 /**
- * @brief Insert @p count vectors (row-major) with ids @p vector_ids, one posting segment per head.
- * @return 0 on success, -1 on error (vectors written before the failure stay indexed).
+ * @brief Insert @p count row-major vectors with ids @p vector_ids, one posting segment per head.
+ * @return 0 on success, -1 on error.
  */
 int ivfdisk_insert_batch(GV_IVFDiskIndex *index, const float *data, size_t count,
                          size_t dimension, const size_t *vector_ids);
 
 /**
- * @brief ivfdisk_insert_batch that also reports each vector's heads (out_heads[i*2..], out_nheads[i]).
- * @param out_heads count*2 slots or NULL; @param out_nheads count slots or NULL (0 = not indexed).
+ * @brief ivfdisk_insert_batch that also reports each vector's heads.
+ * @param out_heads - count*2 slots or NULL
+ * @param out_nheads - count slots or NULL (0 = not indexed)
  */
 int ivfdisk_insert_batch_routed(GV_IVFDiskIndex *index, const float *data, size_t count,
                                 size_t dimension, const size_t *vector_ids, uint64_t *out_heads,
@@ -121,10 +122,7 @@ int ivfdisk_maint_is_current(const GV_IVFDiskIndex *index, size_t vector_id, uin
 /** @brief Record that the live copy of @p vector_id held by @p from_head now lives in @p to_head. */
 void ivfdisk_maint_move_loc(GV_IVFDiskIndex *index, size_t vector_id, uint64_t from_head,
                             uint64_t to_head);
-/**
- * @brief Re-home @p vector_id to @p to_head if its current copy still has @p version.
- * @return 1 moved, 0 skipped (stale copy), -1 on error.
- */
+/** @brief Re-home @p vector_id to @p to_head if its copy still has @p version; 1 moved, 0 stale, -1 error. */
 int ivfdisk_maint_move(GV_IVFDiskIndex *index, size_t vector_id, uint32_t version,
                        uint64_t to_head, const float *data);
 void ivfdisk_maint_inc_split(GV_IVFDiskIndex *index);

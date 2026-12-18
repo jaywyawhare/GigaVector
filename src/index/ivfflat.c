@@ -173,12 +173,9 @@ int ivfflat_train(void *index, const float *data, size_t count) {
     GV_IVFFlatIndex *idx = (GV_IVFFlatIndex *)index;
     if (count < idx->config.nlist) return -1;
 
-    float *train_buf = ivf_prepare_training_buffer(data, count, idx->dimension,
-                                                   idx->config.use_cosine);
-    float *centroids = (float *)gv_alloc(idx->config.nlist * idx->dimension * sizeof(float));
-    int rc = (train_buf && centroids) ? ivf_train_centroids(train_buf, count, idx->dimension, idx->config.nlist,
-                                                            idx->config.train_iters, centroids) : -1;
-    gv_free(train_buf);
+    float *centroids = ivf_train_coarse(data, count, idx->dimension, idx->config.nlist,
+                                        idx->config.train_iters, idx->config.use_cosine);
+    int rc = centroids ? 0 : -1;
     if (rc == 0 && idx->total_count > 0) {
         int was = idx->trained;
         idx->trained = 1;

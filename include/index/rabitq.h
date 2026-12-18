@@ -13,16 +13,7 @@
 extern "C" {
 #endif
 
-/**
- * IVF-RaBitQ index: k-means coarse lists plus 1-bit RaBitQ residual codes, with exact rerank.
- *
- * Each row stores sign(R((o - c) / ||o - c||)) for its list centroid c and a random
- * orthogonal R (sign flips + Walsh-Hadamard rounds), plus ||o - c||, ||o|| and the code's
- * projection x0.  Search probes the lists nearest the query, ranks their rows with the
- * unbiased RaBitQ distance estimator and reranks the best candidates with exact distances.
- * Centroids are trained lazily once the index holds enough rows; before that a single
- * zero centroid is used.
- */
+/** IVF-RaBitQ index: k-means coarse lists plus 1-bit RaBitQ residual codes, with exact rerank. */
 typedef struct {
     uint64_t seed;          /**< RNG seed for the random rotation (default: 42). */
     size_t   rerank_factor; /**< Rerank top (rerank_factor * k) candidates; 0 = use 10. */
