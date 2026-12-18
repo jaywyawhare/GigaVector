@@ -1584,16 +1584,17 @@ static int wal_truncate_locked(GV_WAL *wal, uint64_t gen) {
         return -1;
     }
     int ok = wal_write_header(f, GV_WAL_VERSION, wal->dimension, wal->index_type, gen) == 0;
-    if (gv_atomic_commit(&af, ok) != 0) {
-        return -1;
-    }
-
     if (wal->file != NULL) {
         fclose(wal->file);
     }
+    int committed = gv_atomic_commit(&af, ok) == 0;
     wal->file = fopen(wal->path, "rb+");
     if (wal->file == NULL) {
         wal_mark_failed(wal);
+        return -1;
+    }
+    if (!committed) {
+        (void)wal_fseek(wal->file, (long long)wal_mark(wal), SEEK_SET);
         return -1;
     }
     wal->version = GV_WAL_VERSION;

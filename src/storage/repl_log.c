@@ -215,17 +215,15 @@ static int rl_rewrite_committed_locked(GV_ReplLog *log, uint64_t applied) {
     if (t != NULL) {
         int ok = fwrite(hdr, 1, sizeof(hdr), t) == sizeof(hdr) && rl_sync(t) == 0;
         ok = (fclose(t) == 0) && ok;
-        if (ok && gv_rename_replace(tmp, log->path) == 0) published = 1;
+        if (ok) {
+            if (log->f != NULL) fclose(log->f);
+            published = gv_rename_replace(tmp, log->path) == 0;
+            log->f = fopen(log->path, "a+b");
+        }
     }
-    if (!published) {
-        (void)remove(tmp);
-        gv_free(tmp);
-        return -1;
-    }
+    if (!published) (void)remove(tmp);
     gv_free(tmp);
-    if (log->f != NULL) fclose(log->f);
-    log->f = fopen(log->path, "a+b");
-    if (log->f == NULL) return -1;
+    if (!published || log->f == NULL) return -1;
     return gv_fsync_parent_dir(log->path) == 0 ? 0 : -1;
 }
 
