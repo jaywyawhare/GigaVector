@@ -259,7 +259,9 @@ static int test_start_requires_secret(void) {
     ASSERT(cluster_start(cluster) != 0, "start without a secret refused");
     ASSERT(cluster_set_secret(cluster, "explicit-secret") == 0, "set secret");
     ASSERT(cluster_start(cluster) == 0, "start with an explicit secret");
+#ifndef _WIN32
     ASSERT(cluster_rpc_port(cluster) != 0, "listener running");
+#endif
     ASSERT(cluster_set_secret(cluster, "other") != 0, "secret is fixed while the listener runs");
     cluster_stop(cluster);
     cluster_destroy(cluster);

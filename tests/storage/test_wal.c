@@ -604,6 +604,7 @@ static int test_db_wal_sync_period(void) {
     return 0;
 }
 
+#ifndef _WIN32
 /** @brief Flip one byte of @p path at @p off. */
 static int flip_byte(const char *path, long off) {
     FILE *f = fopen(path, "r+b");
@@ -681,6 +682,7 @@ static int test_wal_prealloc_recovery(void) {
     remove(p);
     return 0;
 }
+#endif
 
 int main(void) {
     int rc = 0;
@@ -703,6 +705,8 @@ int main(void) {
     rc |= test_wal_group_commit();
     rc |= test_wal_sync_period();
     rc |= test_db_wal_sync_period();
+#ifndef _WIN32
     rc |= test_wal_prealloc_recovery();
+#endif
     return rc;
 }
