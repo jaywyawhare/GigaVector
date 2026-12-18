@@ -1099,12 +1099,7 @@ static void ft_cursor_sort(FT_TermCursor *c, size_t n) {
     }
 }
 
-/**
- * @brief BlockMax WAND over the query term cursors; read-only on the index.
- *
- * Pivot selection uses each term's whole-list upper bound; block bounds are only consulted for the blocks that
- * cover the pivot doc, and a failed block check skips to the first doc past the nearest block boundary.
- */
+/** @brief BlockMax WAND over the query term cursors; read-only on the index. */
 static int ft_search_blockmax_wand(const GV_FTIndex *idx, FT_TermCursor *cursors,
                                     size_t ncursors, size_t limit,
                                     FT_MinHeap *heap) {
@@ -1314,10 +1309,7 @@ int ft_search(const GV_FTIndex *idx, const char *query, size_t limit,
     return count;
 }
 
-/**
- * @brief Whether @p postings hold the phrase, term t at start + @p offsets[t] (offsets keep the
- * gaps left by stopwords), returning every match start.
- */
+/** @brief Whether @p postings hold the phrase with term t at start + @p offsets[t], returning every match start. */
 static int ft_check_phrase(FT_Posting *const *postings, const size_t *offsets, size_t nterms,
                             size_t **match_positions_out, size_t *match_count_out) {
     if (nterms == 0) return 0;

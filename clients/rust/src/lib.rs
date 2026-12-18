@@ -127,7 +127,6 @@ impl Client {
         let payload = body.map(|b| b.to_string()).unwrap_or_default();
         let bytes = payload.into_bytes();
 
-        // Retry a stale reused socket once, only when that cannot duplicate a write.
         let idempotent = method == "GET" || method == "HEAD";
         let req =
             http::build_request(method, &self.host, self.port, path, self.api_key.as_deref(), &bytes);

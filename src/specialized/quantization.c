@@ -347,8 +347,7 @@ int quant_encode(const GV_QuantCodebook *cb, const float *vector,
 
     case GV_QUANT_TERNARY: {
         /* 1.5-bit stored as 2 bits per value.
-         * Encoding:  00 = -1,  01 = 0,  10 = +1.
-         * Values within mean +- threshold*std map to 0. */
+         * Encoding:  00 = -1,  01 = 0,  10 = +1. */
         for (size_t d = 0; d < dimension; d++) {
             float thresh = cb->ternary_threshold * cb->std_vals[d];
             float centred = vector[d] - cb->mean_vals[d];

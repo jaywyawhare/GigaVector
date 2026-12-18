@@ -1,11 +1,6 @@
 /**
  * metadata_index.c - inverted index mapping metadata (key=value) -> the set of
  * vectors carrying it, used to accelerate filtered search.
- *
- * Posting lists are roaring-lite bitmaps (GV_IdBitmap). Entries live in a
- * key=value hash table for equality lookups and are also linked into a per-key
- * group so range scans visit only that key's values, each with its number
- * parsed once at insert time. Entries whose posting empties are freed.
  */
 #include <stdlib.h>
 #include <string.h>

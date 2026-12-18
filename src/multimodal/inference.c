@@ -8,8 +8,6 @@
  *
  * Original text is stored in vector metadata under the reserved key
  * "_text".  User-supplied JSON metadata is stored under "_meta".
- * Thread-safe: the embedder and the database synchronise themselves, so no
- * engine lock is held across the embedding HTTP call.
  */
 
 #include <stdlib.h>

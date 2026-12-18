@@ -143,10 +143,6 @@ GV_GPUIndex *gpu_index_create(GV_GPUContext *ctx, const float *vectors,
 /**
  * @brief Create a GPU index from a database's live (non-deleted) rows, read under its lock.
  *
- * Search results from this index are database vector ids, and gpu_index_remove /
- * gpu_index_update take database ids too. Rows appended with gpu_index_add get
- * ids continuing from the database's slot count at creation time.
- *
  * @param ctx GPU context.
  * @param db Database to upload.
  * @return GPU index, or NULL on error or when the database has no readable rows.
@@ -165,9 +161,6 @@ int gpu_index_add(GV_GPUIndex *index, const float *vectors, size_t count);
 
 /**
  * @brief Remove vectors from a GPU index.
- *
- * Remaining rows may be reordered; for an index from gpu_index_create the ids are
- * row positions, so ids returned before the call can change.
  *
  * @param index GPU index.
  * @param indices Ids to remove (database ids for a gpu_index_from_db index); unknown ids are ignored.
@@ -243,10 +236,6 @@ int gpu_index_compute_distances(GV_GPUIndex *index, const float *queries,
 /**
  * @brief Perform exact k-NN search on GPU (CPU fallback when CUDA is unavailable or fails).
  *
- * Each query's results are sorted by ascending distance. When fewer than k vectors
- * qualify (k > num_vectors, or radius filtering), the remaining slots hold
- * index (size_t)-1 and distance FLT_MAX.
- *
  * @param ctx GPU context.
  * @param queries Query vectors.
  * @param num_queries Number of queries.
@@ -321,13 +310,7 @@ int gpu_batch_search(GV_GPUContext *ctx, GV_Database *db,
                          const float *queries, size_t num_queries, size_t k,
                          size_t *indices, float *distances);
 
-/**
- * @brief gpu_batch_search with an explicit metric (gpu_batch_search uses GV_GPU_EUCLIDEAN).
- *
- * Searches only live rows, snapshotted once under the database read lock; result
- * indices are database vector ids, padded with (size_t)-1 / FLT_MAX when k exceeds
- * the live count.
- */
+/** @brief gpu_batch_search with an explicit metric over the database's live rows. */
 int gpu_batch_search_ex(GV_GPUContext *ctx, GV_Database *db,
                         const float *queries, size_t num_queries, size_t k,
                         GV_GPUDistanceMetric metric,

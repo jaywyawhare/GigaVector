@@ -313,7 +313,6 @@ static int test_load_rejects_corrupt(void) {
     ASSERT(embedded_save(db, good) == 0, "save");
     embedded_close(db);
 
-    /* header 48 bytes, bitmap 1, vectors 48, then M@97 ef@105 entry@113 node0.nc@121 node0.id0@125 */
     const long count_off = 16, m_off = 97, entry_off = 113, id_off = 125;
     uint64_t huge = 0x00FFFFFFFFFFFFFFULL, zero = 0, big_m = 1000, bad_id = 77;
     ASSERT(patch_and_load(good, bad, -1, NULL, 0, -1) == 1, "untouched copy loads");

@@ -203,8 +203,8 @@ void cond_destroy(GV_CondManager *mgr)
 }
 
 /**
- * @brief Take the write lock inside a WAL batch and check that @p index names a row with satisfied conditions.
- * @return GV_COND_OK with the lock held, else the failure result with the lock released.
+ * @brief Take the write lock inside a WAL batch and check @p index's conditions.
+ * @return GV_COND_OK with the lock held, else the failure with the lock released.
  */
 static GV_ConditionalResult cond_begin(GV_CondManager *mgr, size_t index,
                                        const GV_Condition *conditions, size_t condition_count)
@@ -229,8 +229,8 @@ static GV_ConditionalResult cond_begin(GV_CondManager *mgr, size_t index,
 }
 
 /**
- * @brief Finish an operation begun by cond_begin: bump the version on success, release the lock, settle the WAL, emit CDC.
- * @param rc Result of the *_locked mutation (0 = applied).
+ * @brief Finish a cond_begin operation: bump the version, unlock, settle the WAL, emit CDC.
+ * @param rc - result of the locked mutation, 0 when applied
  */
 static GV_ConditionalResult cond_end(GV_CondManager *mgr, size_t index, int rc,
                                      GV_CDCEventType cdc_type, GV_EventType wh_type,

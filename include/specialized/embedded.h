@@ -142,11 +142,6 @@ size_t embedded_memory_usage(const GV_EmbeddedDB *db);
 /**
  * @brief Save the database to a binary file.
  *
- * Written atomically (temp file, fsync, rename). Format version 2: header
- * (magic "GVEM", version, dimension, count, index_type, quantize, max_vectors,
- * memory_limit_mb), deleted bitmap, vector data, then the HNSW graph or LSH
- * hyperplanes. embedded_load() also reads version 1 files.
- *
  * @param db Database handle; must be non-NULL.
  * @param path Output file path.
  * @return 0 on success, -1 on error.
@@ -156,8 +151,6 @@ int embedded_save(const GV_EmbeddedDB *db, const char *path);
 /**
  * @brief Load a database from a binary file previously saved with
  *        embedded_save().
- *
- * Rejects files whose sizes, counts or graph ids are inconsistent.
  *
  * @param path File path to load.
  * @return New database handle, or NULL on error.

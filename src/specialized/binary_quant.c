@@ -87,7 +87,6 @@ size_t binary_hamming_distance_fast(const GV_BinaryVector *a, const GV_BinaryVec
     return binary_hamming_bytes(a->bits, b->bits, a->bytes_per_vector, a->dimension);
 }
 
-
 size_t binary_hamming_bytes(const uint8_t *a, const uint8_t *b, size_t bytes, size_t dimension) {
     size_t distance = 0;
     size_t full = bytes / 8;

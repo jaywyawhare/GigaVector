@@ -75,20 +75,6 @@ static int validate_url(const char *url) {
     return (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0);
 }
 
-/** @brief gv_json_object_set that takes ownership of @p v (freed on failure); 1 on success. */
-static int llm_jset(GV_JsonValue *o, const char *k, GV_JsonValue *v) {
-    if (!v) return 0;
-    if (gv_json_object_set(o, k, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
-    return 1;
-}
-
-/** @brief gv_json_array_push that takes ownership of @p v (freed on failure); 1 on success. */
-static int llm_jpush(GV_JsonValue *a, GV_JsonValue *v) {
-    if (!v) return 0;
-    if (gv_json_array_push(a, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
-    return 1;
-}
-
 /** @brief Sampling temperature to send: the configured one, or 0.7 when unset. */
 static double llm_temperature(const GV_LLMConfig *config) {
     return config->temperature > 0 ? config->temperature : 0.7;
@@ -109,36 +95,29 @@ static const char *llm_content(const GV_LLMMessage *m) {
     return m->content ? m->content : "";
 }
 
-/** @brief Stringify @p root (freeing it) when @p ok, else free it and return NULL. */
-static char *llm_finish(GV_JsonValue *root, int ok) {
-    char *out = ok ? gv_json_stringify(root, false) : NULL;
-    gv_json_free(root);
-    return out;
-}
-
 /** @brief Build an OpenAI-compatible chat completion body. */
 static char *build_openai_request(const GV_LLMConfig *config, const GV_LLMMessage *messages,
                                   size_t message_count, const char *response_format) {
     GV_JsonValue *root = gv_json_object();
     if (!root) return NULL;
-    int ok = llm_jset(root, "model", gv_json_string(config->model ? config->model : "gpt-4o-mini"));
+    int ok = gv_provider_json_set(root, "model", gv_json_string(config->model ? config->model : "gpt-4o-mini"));
     GV_JsonValue *msgs = ok ? gv_json_array() : NULL;
-    ok = ok && llm_jset(root, "messages", msgs);
+    ok = ok && gv_provider_json_set(root, "messages", msgs);
     for (size_t i = 0; ok && i < message_count; i++) {
         GV_JsonValue *m = gv_json_object();
-        ok = llm_jpush(msgs, m) && llm_jset(m, "role", gv_json_string(llm_role(&messages[i]))) &&
-             llm_jset(m, "content", gv_json_string(llm_content(&messages[i])));
+        ok = gv_provider_json_push(msgs, m) && gv_provider_json_set(m, "role", gv_json_string(llm_role(&messages[i]))) &&
+             gv_provider_json_set(m, "content", gv_json_string(llm_content(&messages[i])));
     }
-    ok = ok && llm_jset(root, "temperature", gv_json_number(llm_temperature(config)));
+    ok = ok && gv_provider_json_set(root, "temperature", gv_json_number(llm_temperature(config)));
     if (ok && llm_json_mode(response_format)) {
         GV_JsonValue *rf = gv_json_object();
-        ok = llm_jset(root, "response_format", rf) &&
-             llm_jset(rf, "type", gv_json_string("json_object"));
+        ok = gv_provider_json_set(root, "response_format", rf) &&
+             gv_provider_json_set(rf, "type", gv_json_string("json_object"));
     }
     if (ok && config->max_tokens > 0) {
-        ok = llm_jset(root, "max_tokens", gv_json_number((double)config->max_tokens));
+        ok = gv_provider_json_set(root, "max_tokens", gv_json_number((double)config->max_tokens));
     }
-    return llm_finish(root, ok);
+    return gv_provider_json_finish(root, ok);
 }
 
 /** @brief Append @p text to a growing system prompt joined by blank lines; returns 0 or -1 on OOM. */
@@ -189,47 +168,48 @@ static char *build_gemini_request(const GV_LLMConfig *config, const GV_LLMMessag
         GV_JsonValue *si = gv_json_object();
         GV_JsonValue *parts = gv_json_array();
         GV_JsonValue *part = gv_json_object();
-        if (!llm_jset(root, "systemInstruction", si)) {
+        if (!gv_provider_json_set(root, "systemInstruction", si)) {
             gv_json_free(parts);
             gv_json_free(part);
             ok = 0;
-        } else if (!llm_jset(si, "parts", parts)) {
+        } else if (!gv_provider_json_set(si, "parts", parts)) {
             gv_json_free(part);
             ok = 0;
         } else {
-            ok = llm_jpush(parts, part) && llm_jset(part, "text", gv_json_string(sys));
+            ok = gv_provider_json_push(parts, part) && gv_provider_json_set(part, "text", gv_json_string(sys));
         }
         gv_free(sys);
     }
     GV_JsonValue *contents = ok ? gv_json_array() : NULL;
-    ok = ok && llm_jset(root, "contents", contents);
+    ok = ok && gv_provider_json_set(root, "contents", contents);
     for (size_t i = 0; ok && i < message_count; i++) {
         const char *role = llm_role(&messages[i]);
         if (strcmp(role, "system") == 0) continue;
         GV_JsonValue *c = gv_json_object();
-        if (!llm_jpush(contents, c) ||
-            !llm_jset(c, "role", gv_json_string(strcmp(role, "assistant") == 0 ? "model" : "user"))) {
+        if (!gv_provider_json_push(contents, c) ||
+            !gv_provider_json_set(c, "role", gv_json_string(strcmp(role, "assistant") == 0 ? "model" : "user"))) {
             ok = 0;
             break;
         }
         GV_JsonValue *parts = gv_json_array();
-        if (!llm_jset(c, "parts", parts)) {
+        if (!gv_provider_json_set(c, "parts", parts)) {
             ok = 0;
             break;
         }
         GV_JsonValue *part = gv_json_object();
-        ok = llm_jpush(parts, part) && llm_jset(part, "text", gv_json_string(llm_content(&messages[i])));
+        ok = gv_provider_json_push(parts, part) &&
+             gv_provider_json_set(part, "text", gv_json_string(llm_content(&messages[i])));
     }
     GV_JsonValue *gen = ok ? gv_json_object() : NULL;
-    ok = ok && llm_jset(root, "generationConfig", gen) &&
-         llm_jset(gen, "temperature", gv_json_number(llm_temperature(config)));
+    ok = ok && gv_provider_json_set(root, "generationConfig", gen) &&
+         gv_provider_json_set(gen, "temperature", gv_json_number(llm_temperature(config)));
     if (ok && config->max_tokens > 0) {
-        ok = llm_jset(gen, "maxOutputTokens", gv_json_number((double)config->max_tokens));
+        ok = gv_provider_json_set(gen, "maxOutputTokens", gv_json_number((double)config->max_tokens));
     }
     if (ok && llm_json_mode(response_format)) {
-        ok = llm_jset(gen, "responseMimeType", gv_json_string("application/json"));
+        ok = gv_provider_json_set(gen, "responseMimeType", gv_json_string("application/json"));
     }
-    return llm_finish(root, ok);
+    return gv_provider_json_finish(root, ok);
 }
 
 /** @brief Build an Anthropic Messages body; system messages go to the top-level "system" field. */
@@ -248,27 +228,27 @@ static char *build_anthropic_request(const GV_LLMConfig *config, const GV_LLMMes
         gv_free(sys);
         return NULL;
     }
-    int ok = llm_jset(root, "model",
-                      gv_json_string(config->model ? config->model : "claude-3-haiku-20240307")) &&
-             llm_jset(root, "max_tokens",
-                      gv_json_number((double)(config->max_tokens > 0 ? config->max_tokens : 4096)));
+    int ok = gv_provider_json_set(root, "model",
+                                  gv_json_string(config->model ? config->model : "claude-3-haiku-20240307")) &&
+             gv_provider_json_set(root, "max_tokens",
+                                  gv_json_number((double)(config->max_tokens > 0 ? config->max_tokens : 4096)));
     if (ok && config->temperature > 0) {
-        ok = llm_jset(root, "temperature",
-                      gv_json_number(config->temperature > 1.0 ? 1.0 : config->temperature));
+        ok = gv_provider_json_set(root, "temperature",
+                                  gv_json_number(config->temperature > 1.0 ? 1.0 : config->temperature));
     }
-    if (ok && sys) ok = llm_jset(root, "system", gv_json_string(sys));
+    if (ok && sys) ok = gv_provider_json_set(root, "system", gv_json_string(sys));
     gv_free(sys);
     GV_JsonValue *msgs = ok ? gv_json_array() : NULL;
-    ok = ok && llm_jset(root, "messages", msgs);
+    ok = ok && gv_provider_json_set(root, "messages", msgs);
     for (size_t i = 0; ok && i < message_count; i++) {
         const char *role = llm_role(&messages[i]);
         if (strcmp(role, "system") == 0) continue;
         GV_JsonValue *m = gv_json_object();
-        ok = llm_jpush(msgs, m) &&
-             llm_jset(m, "role", gv_json_string(strcmp(role, "assistant") == 0 ? "assistant" : "user")) &&
-             llm_jset(m, "content", gv_json_string(llm_content(&messages[i])));
+        ok = gv_provider_json_push(msgs, m) &&
+             gv_provider_json_set(m, "role", gv_json_string(strcmp(role, "assistant") == 0 ? "assistant" : "user")) &&
+             gv_provider_json_set(m, "content", gv_json_string(llm_content(&messages[i])));
     }
-    return llm_finish(root, ok);
+    return gv_provider_json_finish(root, ok);
 }
 
 /** @brief True when @p model is safe to splice into a URL path segment. */

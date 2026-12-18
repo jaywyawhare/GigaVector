@@ -92,10 +92,6 @@ size_t metadata_index_count(const GV_MetadataIndex *index, const char *key, cons
 /**
  * @brief Remove all entries for a given vector index by scanning every entry.
  *
- * O(number of indexed key=value pairs). When the row's metadata is known, prefer
- * metadata_index_update(index, vector_index, row_metadata, NULL), which touches only
- * that row's pairs.
- *
  * @param index Metadata index; must be non-NULL.
  * @param vector_index Vector index to remove all entries for.
  * @return 0 on success, -1 on error.
@@ -105,13 +101,10 @@ int metadata_index_remove_vector(GV_MetadataIndex *index, size_t vector_index);
 /**
  * @brief Update metadata for a vector (remove old entries, add new ones).
  *
- * Cost is proportional to the two metadata lists only. Entries whose posting
- * empties are freed. Pass new_metadata NULL to remove a deleted row.
- *
  * @param index Metadata index; must be non-NULL.
  * @param vector_index Vector index to update.
  * @param old_metadata Old metadata (to remove).
- * @param new_metadata New metadata (to add).
+ * @param new_metadata New metadata (to add), NULL to remove a deleted row.
  * @return 0 on success, -1 on error.
  */
 int metadata_index_update(GV_MetadataIndex *index, size_t vector_index,

@@ -170,12 +170,7 @@ int onnx_get_input_info(const GV_ONNXModel *model, size_t *input_count,
 int onnx_get_output_info(const GV_ONNXModel *model, size_t *output_count,
                              char ***output_names);
 
-/**
- * @brief BERT WordPiece tokenizer loaded from a vocab.txt file.
- *
- * onnx_load() looks for vocab.txt in the model's directory. The tokenizer
- * is available whether or not ONNX Runtime is compiled in.
- */
+/** @brief BERT WordPiece tokenizer loaded from vocab.txt, available with or without ONNX Runtime. */
 typedef struct GV_ONNXWordPiece GV_ONNXWordPiece;
 
 /** @brief Special tokens of a WordPiece vocabulary. */

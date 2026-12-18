@@ -397,20 +397,6 @@ static void embedding_url(const GV_EmbeddingService *service, char *url, size_t 
     }
 }
 
-/** gv_json_object_set that takes ownership of @p v (freed on failure); 1 on success. */
-static int emb_jset(GV_JsonValue *o, const char *k, GV_JsonValue *v) {
-    if (!v) return 0;
-    if (gv_json_object_set(o, k, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
-    return 1;
-}
-
-/** gv_json_array_push that takes ownership of @p v (freed on failure); 1 on success. */
-static int emb_jpush(GV_JsonValue *a, GV_JsonValue *v) {
-    if (!v) return 0;
-    if (gv_json_array_push(a, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
-    return 1;
-}
-
 /** Build the provider request body for @p texts; gv_alloc'd JSON or NULL. */
 static char *embedding_build_request(const GV_EmbeddingService *service,
                                      const char *const *texts, size_t n) {
@@ -423,38 +409,36 @@ static char *embedding_build_request(const GV_EmbeddingService *service,
         size_t mlen = strlen(model) + 8;
         char *qualified = (char *)gv_alloc(mlen);
         GV_JsonValue *reqs = gv_json_array();
-        ok = qualified != NULL && emb_jset(root, "requests", reqs);
+        ok = qualified != NULL && gv_provider_json_set(root, "requests", reqs);
         if (!qualified) gv_json_free(reqs);
         if (ok) snprintf(qualified, mlen, "%s%s",
                          strncmp(model, "models/", 7) == 0 ? "" : "models/", model);
         for (size_t i = 0; ok && i < n; i++) {
             GV_JsonValue *r = gv_json_object();
-            if (!emb_jpush(reqs, r)) { ok = 0; break; }
+            if (!gv_provider_json_push(reqs, r)) { ok = 0; break; }
             GV_JsonValue *content = gv_json_object();
-            if (!emb_jset(r, "content", content)) { ok = 0; break; }
+            if (!gv_provider_json_set(r, "content", content)) { ok = 0; break; }
             GV_JsonValue *parts = gv_json_array();
-            if (!emb_jset(content, "parts", parts)) { ok = 0; break; }
+            if (!gv_provider_json_set(content, "parts", parts)) { ok = 0; break; }
             GV_JsonValue *part = gv_json_object();
-            if (!emb_jpush(parts, part)) { ok = 0; break; }
-            ok = emb_jset(part, "text", gv_json_string(texts[i])) &&
-                 emb_jset(r, "model", gv_json_string(qualified)) &&
-                 (dim == 0 || emb_jset(r, "outputDimensionality", gv_json_number((double)dim)));
+            if (!gv_provider_json_push(parts, part)) { ok = 0; break; }
+            ok = gv_provider_json_set(part, "text", gv_json_string(texts[i])) &&
+                 gv_provider_json_set(r, "model", gv_json_string(qualified)) &&
+                 (dim == 0 || gv_provider_json_set(r, "outputDimensionality", gv_json_number((double)dim)));
         }
         gv_free(qualified);
     } else {
         GV_JsonValue *input = gv_json_array();
-        ok = emb_jset(root, "input", input);
+        ok = gv_provider_json_set(root, "input", input);
         for (size_t i = 0; ok && i < n; i++)
-            ok = emb_jpush(input, gv_json_string(texts[i]));
+            ok = gv_provider_json_push(input, gv_json_string(texts[i]));
         int hf = service->config.provider == GV_EMBEDDING_PROVIDER_HUGGINGFACE;
         if (ok && (!hf || service->config.model))
-            ok = emb_jset(root, "model", gv_json_string(embedding_model(service)));
+            ok = gv_provider_json_set(root, "model", gv_json_string(embedding_model(service)));
         if (ok && dim > 0 && !hf)
-            ok = emb_jset(root, "dimensions", gv_json_number((double)dim));
+            ok = gv_provider_json_set(root, "dimensions", gv_json_number((double)dim));
     }
-    char *out = ok ? gv_json_stringify(root, false) : NULL;
-    gv_json_free(root);
-    return out;
+    return gv_provider_json_finish(root, ok);
 }
 
 /** Copy a JSON array of numbers into a gv_alloc'd float vector; 0 on success. */

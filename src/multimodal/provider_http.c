@@ -133,3 +133,21 @@ void gv_provider_reply_free(GV_ProviderReply *reply) {
     reply->body = NULL;
     reply->error = NULL;
 }
+
+int gv_provider_json_set(GV_JsonValue *o, const char *k, GV_JsonValue *v) {
+    if (!v) return 0;
+    if (gv_json_object_set(o, k, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
+    return 1;
+}
+
+int gv_provider_json_push(GV_JsonValue *a, GV_JsonValue *v) {
+    if (!v) return 0;
+    if (gv_json_array_push(a, v) != GV_JSON_OK) { gv_json_free(v); return 0; }
+    return 1;
+}
+
+char *gv_provider_json_finish(GV_JsonValue *root, int ok) {
+    char *out = ok ? gv_json_stringify(root, false) : NULL;
+    gv_json_free(root);
+    return out;
+}

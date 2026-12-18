@@ -1,9 +1,6 @@
 /**
  * @file gpu_kernels.cu
  * @brief CUDA kernels and the host-side C entry points used by gpu.c.
- *
- * Only compiled when CUDA is enabled. gpu.c talks to this file through the
- * extern "C" gv_cuda_* functions below and never includes CUDA headers itself.
  */
 
 #if defined(HAVE_CUDA) && !defined(GV_HAVE_CUDA)
@@ -114,10 +111,7 @@ __device__ static int gv_list_merge(float *ad, size_t *ai, int ca,
     return r;
 }
 
-/**
- * @brief Per (segment, query) block: each thread keeps its own top-k over a strided slice of
- *        the segment, then the block tree-merges the thread lists into list slot 0.
- */
+/** @brief Per (segment, query) block: per-thread top-k over a strided slice, tree-merged into list slot 0. */
 __global__ void gv_knn_block_kernel(const float *__restrict__ queries,
                                     const float *__restrict__ database,
                                     size_t num_vectors, size_t dim, int metric,
@@ -295,10 +289,7 @@ void gv_cuda_free(void *cctx, void *dev) {
     cudaFree(dev);
 }
 
-/**
- * @brief Distance matrix num_queries x num_vectors. Each of queries, database and out may be
- *        host or device memory as flagged; host inputs are staged, host output is copied back.
- */
+/** @brief Distance matrix num_queries x num_vectors; each buffer is host or device memory as flagged. */
 int gv_cuda_compute_distances(void *cctx,
                               const float *queries, int queries_on_device, size_t num_queries,
                               const float *database, int database_on_device, size_t num_vectors,
@@ -351,11 +342,7 @@ done:
     return rc;
 }
 
-/**
- * @brief Exact k-NN over every vector: results per query sorted ascending, padded with
- *        (SIZE_MAX, FLT_MAX) when fewer than @p k vectors qualify. Queries and outputs are host
- *        memory; @p database is host or device memory as flagged.
- */
+/** @brief Exact k-NN per query, sorted ascending and padded with (SIZE_MAX, FLT_MAX). */
 int gv_cuda_knn_search(void *cctx, const float *queries, size_t num_queries,
                        const float *database, int database_on_device,
                        size_t num_vectors, size_t dim, int metric, size_t k, float radius,
@@ -434,4 +421,4 @@ done:
 
 } /* extern "C" */
 
-#endif /* GV_HAVE_CUDA */
+#endif

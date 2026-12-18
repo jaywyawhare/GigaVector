@@ -236,10 +236,7 @@ static float emb_hnsw_dist(const GV_EmbeddedDB *db, const float *q, size_t idx,
                  : gv_distance_raw(q, emb_row(db, idx), db->dimension, m);
 }
 
-/**
- * @brief Best-first beam search from the entry row; writes up to @p ef nearest rows ascending to @p out.
- * Deleted rows and @p skip are traversed but never returned.
- */
+/** @brief Beam search from the entry row; writes up to @p ef nearest live rows other than @p skip to @p out. */
 static int emb_hnsw_beam(const GV_EmbeddedDB *db, const float *q, size_t ef, GV_DistanceType m,
                          int build, size_t skip, GV_EmbeddedHeapItem *out, size_t *out_n) {
     const GV_EmbeddedHNSW *h = db->hnsw;
@@ -298,10 +295,7 @@ done:
     return rc;
 }
 
-/**
- * @brief HNSW neighbour heuristic over @p cand (ascending squared L2 to the base row):
- * keep a candidate only when it is closer to the base than to every row already kept.
- */
+/** @brief HNSW neighbour heuristic over @p cand, sorted by ascending squared L2 to the base row. */
 static size_t emb_hnsw_select(const GV_EmbeddedDB *db, const GV_EmbeddedHeapItem *cand, size_t n,
                               size_t max, size_t *out) {
     size_t kept = 0;

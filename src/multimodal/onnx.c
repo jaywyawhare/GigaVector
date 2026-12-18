@@ -1,11 +1,6 @@
 /**
  * @file onnx.c
  * @brief ONNX model serving with a BERT WordPiece tokenizer.
- *
- * When GV_HAVE_ONNX is defined the ONNX Runtime C API is used to load
- * models, run inference, and drive the cross-encoder / bi-encoder pipelines.
- * Without GV_HAVE_ONNX the model functions return errors; the WordPiece
- * tokenizer is always available.
  */
 
 #include "multimodal/onnx.h"
@@ -48,16 +43,9 @@ struct GV_ONNXWordPiece {
     int64_t         sep_id;
 };
 
-/** @brief djb2 hash over @p len bytes. */
-static size_t vocab_hash(const char *s, size_t len, size_t bucket_count) {
-    size_t h = 5381;
-    for (size_t i = 0; i < len; i++) h = ((h << 5) + h) + (unsigned char)s[i];
-    return h % bucket_count;
-}
-
 /** @brief Look up a token of @p len bytes; -1 when absent. */
 static int64_t vocab_lookup_n(const GV_ONNXWordPiece *wp, const char *s, size_t len) {
-    size_t idx = vocab_hash(s, len, wp->bucket_count);
+    size_t idx = gv_fnv1a(s, len) % wp->bucket_count;
     for (const GV_VocabEntry *e = wp->buckets[idx]; e; e = e->next) {
         if (e->len == len && memcmp(e->token, s, len) == 0) return e->id;
     }
@@ -75,7 +63,7 @@ static int vocab_insert(GV_ONNXWordPiece *wp, const char *s, size_t len, int64_t
     e->token[len] = '\0';
     e->len = len;
     e->id = id;
-    size_t idx = vocab_hash(s, len, wp->bucket_count);
+    size_t idx = gv_fnv1a(s, len) % wp->bucket_count;
     e->next = wp->buckets[idx];
     wp->buckets[idx] = e;
     wp->size++;

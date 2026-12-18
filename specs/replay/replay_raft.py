@@ -119,7 +119,6 @@ class RaftCluster:
         self.nodes = {}
         cfg = ffi.new("GV_RaftConfig *")
         lib.raft_config_init(cfg)
-        # raft.qnt models the classic election without PreVote: a timeout bumps the term.
         cfg.pre_vote = 0
         # The model drives message delivery explicitly, so the C send/apply
         # callbacks are sinks -- we never consume what the implementation emits.

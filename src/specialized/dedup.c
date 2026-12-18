@@ -77,8 +77,6 @@ uint32_t dedup_lsh_signature(const float *data, const float *planes, size_t bits
     return hash;
 }
 
-
-
 /** @brief Append @p vec_index to a bucket, growing its array geometrically. */
 static int dedup_bucket_add(GV_DedupBucket *bucket, size_t vec_index) {
     if (bucket->count >= bucket->capacity) {

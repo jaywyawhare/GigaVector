@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include "core/http_client.h"
+#include "features/json.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,15 @@ void gv_provider_reply_free(GV_ProviderReply *reply);
  * @return gv_alloc'd message, or NULL when the body carries no error.
  */
 char *gv_provider_error_message(const char *body);
+
+/** @brief gv_json_object_set that takes ownership of @p v (freed on failure); 1 on success. */
+int gv_provider_json_set(GV_JsonValue *o, const char *k, GV_JsonValue *v);
+
+/** @brief gv_json_array_push that takes ownership of @p v (freed on failure); 1 on success. */
+int gv_provider_json_push(GV_JsonValue *a, GV_JsonValue *v);
+
+/** @brief Stringify @p root when @p ok (NULL otherwise), freeing it either way. */
+char *gv_provider_json_finish(GV_JsonValue *root, int ok);
 
 #ifdef __cplusplus
 }

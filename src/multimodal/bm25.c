@@ -486,13 +486,7 @@ static size_t acc_top_k(const Acc *a, size_t k, DocScore *heap) {
     return hn;
 }
 
-/**
- * @brief Exact top-k BM25 with MaxScore-style pruning.
- *
- * Terms run in descending score bound. Once the bounds of the remaining terms cannot lift an
- * unseen document past the current k-th score, those terms only add to documents already
- * accumulated (by binary search when cheaper than a scan), so common terms never fan out.
- */
+/** @brief Exact top-k BM25 with MaxScore-style pruning. */
 int bm25_search_terms(GV_BM25Index *index, const char **terms, size_t term_count,
                           size_t k, GV_BM25Result *results) {
     if (!index || !terms || term_count == 0 || !results || k == 0) return -1;
@@ -758,11 +752,11 @@ static int bm25_read_double(FILE *fp, uint32_t version, double *out) {
     return read_f64(fp, out);
 }
 
-/** @brief Read the document and posting sections into the empty @p index; returns 0, or -1 when short or corrupt. */
 static uint32_t *bm25_dense_slots(const GV_BM25Index *index, size_t *n_out);
 static int bm25_read_postings(GV_BM25Index *index, GV_BufReader *fp, uint32_t version, const uint32_t *dense,
                               size_t dense_n);
 
+/** @brief Read the document and posting sections into the empty @p index; returns 0, or -1 when short or corrupt. */
 static int bm25_read_body(GV_BM25Index *index, GV_BufReader *fp, uint32_t version) {
     uint64_t total_docs, total_terms, total_len;
     if (bm25_read_size(fp, version, &total_docs) != 0 || bm25_read_size(fp, version, &total_terms) != 0 ||
@@ -795,12 +789,7 @@ static int bm25_read_body(GV_BM25Index *index, GV_BufReader *fp, uint32_t versio
     return rc;
 }
 
-/**
- * @brief Map doc_id to slot+1 in a flat array when ids are dense (max id under 4x the doc count).
- *
- * Posting lists are read in ascending doc_id order, so a flat array turns the per-posting
- * hash probe into a sequential read. Returns NULL (callers fall back to the hash map) otherwise.
- */
+/** @brief Map doc_id to slot+1 in a flat array when ids are dense (max id under 4x the doc count), else NULL. */
 static uint32_t *bm25_dense_slots(const GV_BM25Index *index, size_t *n_out) {
     *n_out = 0;
     size_t n = index->total_documents;

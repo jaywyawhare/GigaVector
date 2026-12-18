@@ -48,15 +48,15 @@ struct GV_GPUContext {
     int cuda_available;
     GV_GPUStats stats;
     char last_error[256];
-    void *cuda;              /* opaque gpu_kernels.cu context, NULL when on CPU */
+    void *cuda;              /**< gpu_kernels.cu context, NULL on CPU. */
 };
 
 struct GV_GPUIndex {
     GV_GPUContext *ctx;
-    float *vectors;          /* host copy, always authoritative */
-    void *d_vectors;         /* device copy (capacity rows) or NULL */
+    float *vectors;          /**< Authoritative host copy. */
+    void *d_vectors;         /**< Device copy (capacity rows) or NULL. */
     size_t d_capacity;
-    size_t *labels;          /* external id per row; NULL means the row position is the id */
+    size_t *labels;          /**< External id per row; NULL means position is the id. */
     size_t next_label;
     size_t count;
     size_t capacity;
@@ -259,10 +259,7 @@ GV_GPUIndex *gpu_index_create(GV_GPUContext *ctx, const float *vectors,
     return gpu_index_adopt(ctx, copy, NULL, 0, count, dimension);
 }
 
-/**
- * @brief Copy every live row of @p db under its read lock.
- *        *ids_out maps snapshot row -> db slot; *slots_out is the db's slot count.
- */
+/** @brief Copy every live row of @p db under its read lock, with each row's db slot in *ids_out. */
 static int gpu_db_snapshot(GV_Database *db, float **vectors_out, size_t **ids_out,
                            size_t *count_out, size_t *slots_out) {
     size_t dim = database_dimension(db);
@@ -346,10 +343,7 @@ int gpu_index_add(GV_GPUIndex *index, const float *vectors, size_t count) {
     return 0;
 }
 
-/**
- * @brief Translate caller ids into row positions: labels for a db-backed index, positions otherwise.
- *        Unknown ids map to GPU_NO_ID. Returns NULL on allocation failure.
- */
+/** @brief Translate caller ids into row positions (unknown ids map to GPU_NO_ID); NULL on OOM. */
 static size_t *gpu_index_resolve(const GV_GPUIndex *index, const size_t *ids, size_t n) {
     size_t *pos = gv_alloc(n * sizeof(size_t));
     if (!pos) return NULL;
@@ -505,11 +499,7 @@ static void insert_result(size_t *indices, float *distances, size_t k,
     indices[pos] = idx;
 }
 
-/**
- * @brief Exact k-NN of @p num_queries queries against @p num_vectors rows.
- *        @p db_dev, when set, is a device mirror of @p db_host used by CUDA. Results are
- *        sorted ascending and padded with (GPU_NO_ID, FLT_MAX) when fewer rows qualify.
- */
+/** @brief Exact k-NN of @p num_queries queries, on @p db_dev when set, padded with (GPU_NO_ID, FLT_MAX). */
 static int gpu_knn_core(GV_GPUContext *ctx, const float *queries, size_t num_queries,
                         const float *db_host, const void *db_dev, size_t num_vectors,
                         size_t dimension, const GV_GPUSearchParams *params,
@@ -656,10 +646,7 @@ int gpu_batch_search(GV_GPUContext *ctx, GV_Database *db,
                                indices, distances);
 }
 
-/**
- * @brief Assign rows [v0, v0+n) of @p vectors to their nearest centroid, on the device when
- *        @p d_vectors is set (falling back to CPU on failure). @p dist holds n*nc floats.
- */
+/** @brief Assign rows [v0, v0+n) to their nearest centroid, on the device when @p d_vectors is set. */
 static void gpu_kmeans_assign(GV_GPUContext *ctx, const float *vectors, const void *d_vectors,
                               size_t v0, size_t n, size_t dim,
                               const float *centroids, size_t nc,
