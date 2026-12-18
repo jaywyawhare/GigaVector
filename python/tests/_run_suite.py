@@ -12,12 +12,14 @@ from __future__ import annotations
 import faulthandler
 import os
 import sys
+import threading
 import unittest
 
 # Dump all thread stacks and exit non-zero if the suite runs longer than this.
 # Kept under the CI step's own timeout so we capture the stack before the job is
 # killed. Override with GV_TEST_WATCHDOG_SECONDS.
 _WATCHDOG = int(os.environ.get("GV_TEST_WATCHDOG_SECONDS", "480"))
+_SHUTDOWN_WATCHDOG = 60
 
 
 def main() -> int:
@@ -36,5 +38,17 @@ def main() -> int:
         faulthandler.cancel_dump_traceback_later()
 
 
+def _exit_watchdog(code: int) -> None:
+    """Dump every thread and force the exit code if interpreter shutdown hangs."""
+    print("FAILED: interpreter shutdown hung", flush=True)
+    faulthandler.dump_traceback(all_threads=True)
+    os._exit(code if code else 3)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = main()
+    sys.stdout.flush()
+    timer = threading.Timer(_SHUTDOWN_WATCHDOG, _exit_watchdog, args=(rc,))
+    timer.daemon = True
+    timer.start()
+    sys.exit(rc)
