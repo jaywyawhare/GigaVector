@@ -465,7 +465,6 @@ static int test_load_hardening(void)
     graph_prop_index_destroy(loaded);
     gv_prop_free(&empty);
 
-    /* cap=1 cnt=1, occupied slot, STRING value with length 0xFFFFFFFF. */
     unsigned char bad[64];
     size_t n = 0;
     uint64_t cap = 1, cnt = 1;
@@ -485,7 +484,6 @@ static int test_load_hardening(void)
     ASSERT(graph_prop_index_load(&loaded, f) != 0, "oversized string length rejected");
     fclose(f);
 
-    /* Huge slot count against a tiny file. */
     cap = (uint64_t)1 << 40;
     memcpy(bad, &cap, 8);
     f = fopen(path, "wb");

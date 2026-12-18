@@ -90,8 +90,7 @@ static int test_typed_traversal(void) {
     return 0;
 }
 
-/* Every node fans out to 200 fresh ids, far more distinct ids than max_nodes;
- * the visited set must grow instead of probing a full table forever. */
+/** @brief Neighbour source fanning every node out to 200 fresh ids. */
 static int fanout_fetch(uint64_t node_id, uint64_t *out, size_t max, void *ctx) {
     (void)ctx;
     size_t n = max < 200 ? max : 200;

@@ -255,12 +255,7 @@ static void geo_query_set_lng(GV_GeoQuery *q, double lo, double hi)
     q->nlng = 2;
 }
 
-/**
- * @brief Bounding region of the circle of @p radius_km around (lat, lng).
- *
- * A circle that reaches a pole covers every longitude; otherwise the longitude
- * span wraps across the antimeridian into two intervals when needed.
- */
+/** @brief Bounding region of the circle of @p radius_km around (lat, lng). */
 static void radius_to_query(GV_GeoQuery *q, double lat, double lng, double radius_km)
 {
     double dlat = radius_km / (GV_GEO_EARTH_RADIUS_KM * GV_GEO_DEG_TO_RAD);
@@ -380,10 +375,7 @@ static int64_t geo_cell_span(const GV_GeoQuery *q, int i)
     return (la < 0 || lo < 0) ? 0 : la * lo;
 }
 
-/**
- * @brief Collect the @p max_count matches of @p q nearest its anchor, sorted ascending by distance
- *        (caller holds the read lock). Fills @p results and/or @p out_indices.
- */
+/** @brief Collect the @p max_count matches of @p q nearest its anchor, sorted by distance. */
 static int geo_scan(const GV_GeoIndex *index, const GV_GeoQuery *q,
                     GV_GeoResult *results, size_t *out_indices, size_t max_count)
 {

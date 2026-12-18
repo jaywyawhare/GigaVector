@@ -56,8 +56,7 @@ static inline void gv_gp_apply_txn(const uint8_t *p, size_t len, GV_GpApplyFn ap
 {
     size_t off = 0;
     while (len - off >= 5) {
-        uint32_t plen = 0;
-        for (int i = 0; i < 4; i++) plen |= (uint32_t)p[off + 1 + i] << (8 * i);
+        uint32_t plen = gv_get_u32(p + off + 1);
         if ((size_t)plen > len - off - 5) return;
         apply(ctx, p[off], p + off + 5, p + off + 5 + plen);
         off += 5 + (size_t)plen;
@@ -65,13 +64,8 @@ static inline void gv_gp_apply_txn(const uint8_t *p, size_t len, GV_GpApplyFn ap
 }
 
 /**
- * @brief Replay every complete record of @p f through @p apply.
- *
- * Legacy frames [op][u32 len][payload] are applied as read. Checksummed frames
- * [op|0x80][u32 len][u32 crc][payload] are applied only when the CRC matches; a
- * mismatch is treated like a torn tail and ends the replay. TXN frames apply
- * their packed records all together or not at all.
- * @param valid_end byte length of the prefix before the first torn or corrupt record
+ * @brief Replay every complete record of @p f through @p apply, stopping at a torn or bad-CRC frame.
+ * @param valid_end - length of the prefix before the first torn or corrupt record
  * @return 0, or -1 on read/allocation failure
  */
 static inline int gv_gp_wal_replay(FILE *f, GV_GpApplyFn apply, void *ctx,

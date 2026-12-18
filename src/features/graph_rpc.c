@@ -115,8 +115,8 @@ int cypher_dist_query(const GV_GraphPartition *parts, size_t nparts,
 #include <sys/socket.h>
 #include <arpa/inet.h>
 
-#define GRAPH_RPC_REQ_MAGIC  0x32524747u  /* "GGR2" */
-#define GRAPH_RPC_RESP_MAGIC 0x32534747u  /* "GGS2" */
+#define GRAPH_RPC_REQ_MAGIC  0x32524747u  /**< "GGR2" */
+#define GRAPH_RPC_RESP_MAGIC 0x32534747u  /**< "GGS2" */
 #define GRAPH_RPC_MAX_NEIGH  (1u << 24)
 #define GRAPH_RPC_MAX_BATCH  65536u
 #define GRAPH_RPC_MAX_TOTAL  ((size_t)1 << 24)

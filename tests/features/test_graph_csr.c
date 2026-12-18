@@ -148,7 +148,6 @@ int main(void) {
     graph_destroy(g1);
     graph_destroy(g2);
 
-    /* ---- build flags: parallel edges and self-loops ---- */
     GV_GraphDB *gp = graph_create(NULL);
     uint64_t p1 = graph_add_node(gp, "N");
     uint64_t p2 = graph_add_node(gp, "N");

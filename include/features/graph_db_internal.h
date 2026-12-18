@@ -105,8 +105,8 @@ struct GV_GraphDB {
     char **strtab;                  /**< Interned label strings shared by entries; freed on destroy. */
     size_t strtab_cap;              /**< Slots in strtab (power of two, 0 when unused). */
     size_t strtab_count;            /**< Occupied strtab slots. */
-    char *strtab_last;
-    size_t strtab_last_len;              /**< Most recently interned string, checked first. */
+    char *strtab_last;              /**< Most recently interned string, checked first. */
+    size_t strtab_last_len;
 
     GV_GraphPropIndex *prop_index;  /**< Node property index over prop_index_keys (NULL = none). */
     char  **prop_index_keys;
@@ -187,17 +187,12 @@ void gdb_journal_break_locked(GV_GraphDB *g);
 void gdb_graph_wal_close(GV_GraphDB *g);
 int gdb_set_prop(GV_GraphProp **head, size_t *count, const char *key, const char *value);
 int gdb_label_index_add(GV_GraphDB *g, const char *label, uint64_t node_id);
-/**
- * @brief Use the entity's own interned @p legacy label slot as its one-entry label array.
- *
- * Saves an allocation per entity on load. The array is borrowed (cap 0): the first
- * ::gdb_labels_add copies it into an owned array, and freeing skips it.
- */
+/** @brief Borrow the interned @p legacy label slot as a one-entry label array (cap 0). */
 void gdb_labels_borrow(char **legacy, char ***labels, size_t *count, size_t *cap);
 
-/** Append @p label to a label array without duplicates: 0 added, 1 present, -1 on OOM. */
+/** @brief Append @p label without duplicates: 0 added, 1 present, -1 on OOM. */
 int gdb_labels_add(char ***labels, size_t *count, size_t *cap, const char *label);
-/** Add or remove a node/edge label (write lock held, no logging); 0 on success. */
+/** @brief Add or remove a node/edge label (write lock held, no logging); 0 on success. */
 int  gdb_label_mutate_locked(GV_GraphDB *g, int is_edge, int add, uint64_t id, const char *label);
 int gdb_adj_add(GV_GraphEdgeRef **arr, size_t *count, size_t *cap,
             uint64_t edge_id, uint64_t neighbor_id);
@@ -220,6 +215,8 @@ int  gdb_edge_prop_set_locked(GV_GraphDB *g, uint64_t id, const char *key, GV_Pr
 int  gdb_node_prop_remove_locked(GV_GraphDB *g, uint64_t id, const char *key);
 int  gdb_edge_prop_remove_locked(GV_GraphDB *g, uint64_t id, const char *key);
 GV_GraphProp *gdb_prop_find(GV_GraphProp *head, const char *key);
+/** @brief Free a property list and every key and value in it. */
+void gdb_prop_list_free(GV_GraphProp *head);
 /** Label-index posting list of @p label (NULL when unused); valid under the lock. */
 const uint64_t *gdb_label_ids(const GV_GraphDB *g, const char *label, size_t *count);
 void gdb_set_ext_hooks(GV_GraphDB *g, GV_GdbNodeFreeFn nf, GV_GdbEdgeFreeFn ef, void *ctx);

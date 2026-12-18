@@ -636,7 +636,6 @@ int graph_prop_index_load(GV_GraphPropIndex **out, FILE *in)
         tmp.key = (char *)read_payload(in, klen, 1);
         if (!tmp.key) goto fail;
 
-        /* Re-place by the recomputed hash so probing stays valid whatever the file says. */
         tmp.hash = compute_hash(tmp.key, tmp.value);
         tmp.occupied = 1;
         size_t pos = tmp.hash % idx->capacity;

@@ -227,7 +227,6 @@ int gdb_save_ex(const GV_GraphDB *g, const char *path, const GV_GdbExtWriter *ex
     if (!g || !path) return -1;
     GV_GraphDB *mg = (GV_GraphDB *)g;
 
-    /* Serialize under the read lock only; the fsync and rename run unlocked. */
     GV_AtomicFile af;
     graph_read_lock(g);
     FILE *f = gv_atomic_open(&af, path);
@@ -240,8 +239,6 @@ int gdb_save_ex(const GV_GraphDB *g, const char *path, const GV_GdbExtWriter *ex
     if (gv_atomic_commit(&af, ok) != 0) return -1;
     if (!is_wal_base || !wal) return 0;
 
-    /* Checkpoint: drop the WAL only if nothing was appended since the snapshot was
-     * taken; otherwise re-snapshot under the write lock so no logged record is lost. */
     pthread_rwlock_wrlock(&mg->rwlock);
     int rc = 0;
     if (mg->wal_file && gv_gp_is_wal_of(mg->wal_path, path)) {
@@ -280,10 +277,7 @@ static char *read_interned(GV_BufReader *r, GV_GraphDB *g)
     return s;
 }
 
-/**
- * @brief Size every adjacency list exactly from the degree counts left in out_count/in_count, then fill
- *        them in file order from @p order.
- */
+/** @brief Size adjacency lists from out_count/in_count, then fill them in file order from @p order. */
 static int adjacency_fill(GV_GraphDB *g, EdgeEntry **order, size_t n)
 {
     int rc = 0;

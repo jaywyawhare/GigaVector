@@ -218,11 +218,11 @@ static inline void gv_wal_crc_header(uint8_t *hdr, uint8_t op, const uint8_t *pa
                                      uint32_t plen)
 {
     hdr[0] = (uint8_t)(op | GV_WAL_FRAME_CRC);
-    for (int i = 0; i < 4; i++) hdr[1 + i] = (uint8_t)(plen >> (8 * i));
+    gv_put_u32(hdr + 1, plen);
     uint32_t crc = gv_crc32_update(gv_crc32_init(), hdr, 5);
     if (plen) crc = gv_crc32_update(crc, payload, plen);
     crc = gv_crc32_finish(crc);
-    for (int i = 0; i < 4; i++) hdr[5 + i] = (uint8_t)(crc >> (8 * i));
+    gv_put_u32(hdr + 5, crc);
 }
 
 /** @brief Nonzero when the stored CRC of a checksummed frame matches its header and payload. */
@@ -245,17 +245,12 @@ static inline size_t gv_wal_put_plain(uint8_t *dst, const GV_WalBuf *b)
 {
     uint32_t plen = (uint32_t)(b->len - 1);
     dst[0] = b->buf[0];
-    for (int i = 0; i < 4; i++) dst[1 + i] = (uint8_t)(plen >> (8 * i));
+    gv_put_u32(dst + 1, plen);
     if (plen) memcpy(dst + 5, b->buf + 1, plen);
     return 5 + (size_t)plen;
 }
 
-/**
- * @brief Append @p len bytes of concatenated plain frames as one checksummed TXN frame and fsync.
- *
- * Replay applies the inner records only when the whole frame is present and its CRC matches,
- * so a crash mid-append never exposes part of the group.
- */
+/** @brief Append @p len bytes of concatenated plain frames as one checksummed TXN frame and fsync. */
 static inline int gv_wal_append_txn(FILE *f, const uint8_t *inner, size_t len)
 {
     if (!f || len > UINT32_MAX - 64) return -1;

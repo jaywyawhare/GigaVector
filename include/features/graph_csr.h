@@ -59,17 +59,14 @@ GV_CSR *gv_csr_build(const GV_GraphDB *g, const GV_GAContext *ctx,
 
 /** Build flags for gv_csr_build_ex. */
 enum {
-    GV_CSR_WEIGHTED      = 1u, /**< store edge weights in ->val. */
-    GV_CSR_KEEP_PARALLEL = 2u, /**< one entry per edge reference (no dedup, raw weights). */
-    GV_CSR_NO_SELF_LOOPS = 4u  /**< drop i->i entries. */
+    GV_CSR_WEIGHTED      = 1u, /**< Store edge weights in ->val. */
+    GV_CSR_KEEP_PARALLEL = 2u, /**< One entry per edge reference, raw weights. */
+    GV_CSR_NO_SELF_LOOPS = 4u  /**< Drop i->i entries. */
 };
 
 /**
- * @brief gv_csr_build with flags. GV_CSR_UNDIRECTED | NO_SELF_LOOPS is the deduplicated
- *        simple undirected graph used by community detection and embeddings;
- *        KEEP_PARALLEL lists every out (and, undirected, in) edge reference in
- *        adjacency order, matching per-node edge iteration exactly.
- * @return heap CSR (free with gv_csr_free), or NULL on error.
+ * @brief gv_csr_build with GV_CSR_* flags.
+ * @return Heap CSR (free with gv_csr_free), or NULL on error.
  */
 GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
                         GV_CSRDir dir, unsigned flags);

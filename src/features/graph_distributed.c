@@ -5,63 +5,14 @@
 
 #include "features/graph_distributed.h"
 #include "core/memory.h"
+#include "core/id_map.h"
 
 #include <string.h>
 
-typedef struct {
-    uint64_t *slots;
-    size_t    cap;
-    size_t    count;
-} IdSet;
-
-static size_t next_pow2(size_t n) {
-    size_t p = 16;
-    while (p < n) p <<= 1;
-    return p;
-}
-
-/** @brief Allocate an id set sized for about @p hint ids. */
-static int idset_init(IdSet *s, size_t hint) {
-    s->cap = next_pow2(hint * 2 + 16);
-    s->count = 0;
-    s->slots = (uint64_t *)gv_calloc(s->cap, sizeof(uint64_t));
-    return s->slots ? 0 : -1;
-}
-
-/** @brief Release an id set. */
-static void idset_free(IdSet *s) { gv_free(s->slots); s->slots = NULL; }
-
-/** @brief Insert into the table without growing (the caller guarantees a free slot). */
-static int idset_put(uint64_t *slots, size_t cap, uint64_t id) {
-    uint64_t h = (id * 1099511628211ULL) & (cap - 1);
-    while (slots[h] != 0) {
-        if (slots[h] == id) return 0;
-        h = (h + 1) & (cap - 1);
-    }
-    slots[h] = id;
-    return 1;
-}
-
-/** @brief Double the table. @return 0 or -1 on OOM. */
-static int idset_grow(IdSet *s) {
-    size_t ncap = s->cap * 2;
-    uint64_t *ns = (uint64_t *)gv_calloc(ncap, sizeof(uint64_t));
-    if (!ns) return -1;
-    for (size_t i = 0; i < s->cap; i++)
-        if (s->slots[i] != 0) idset_put(ns, ncap, s->slots[i]);
-    gv_free(s->slots);
-    s->slots = ns;
-    s->cap = ncap;
-    return 0;
-}
-
 /** @brief Insert @p id (0 is never a node id). @return 1 if new, 0 if present, -1 on OOM. */
-static int idset_add(IdSet *s, uint64_t id) {
-    if (id == 0) return 0;
-    if ((s->count + 1) * 2 > s->cap && idset_grow(s) != 0) return -1;
-    int r = idset_put(s->slots, s->cap, id);
-    s->count += (size_t)r;
-    return r;
+static int idset_add(GV_IdMap *s, uint64_t id) {
+    if (id == 0 || gv_id_map_get(s, id) != GV_ID_MAP_NONE) return 0;
+    return gv_id_map_put(s, id, 0) == 0 ? 1 : -1;
 }
 
 static uint32_t default_placement(uint64_t node_id, size_t nparts, void *ctx) {
@@ -77,8 +28,8 @@ int graph_dist_khop_multi_batch(GV_GraphNeighborBatchFn fetch, void *fetch_ctx,
     if (max_nodes < 16) max_nodes = 16;
     if (max_nodes < n_starts) max_nodes = n_starts;
 
-    IdSet visited;
-    if (idset_init(&visited, max_nodes) != 0) return -1;
+    GV_IdMap visited = {0};
+    if (gv_id_map_reserve(&visited, max_nodes) != 0) return -1;
 
     uint64_t *frontier = (uint64_t *)gv_alloc(max_nodes * sizeof(uint64_t));
     uint64_t *next = (uint64_t *)gv_alloc(max_nodes * sizeof(uint64_t));
@@ -129,7 +80,7 @@ out:
     gv_free(next);
     gv_free(nstart);
     gv_free(ncount);
-    idset_free(&visited);
+    gv_id_map_free(&visited);
     return rc;
 }
 

@@ -106,7 +106,6 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
         return tok;
     }
 
-    /* Quoted string: a doubled quote is a literal quote; \\, \' and \" decode, other backslashes stay literal. */
     if (c == '\'' || c == '"') {
         char quote = c;
         lx->pos++;

@@ -173,7 +173,7 @@ void gdb_graph_wal_close(GV_GraphDB *g)
 }
 
 
-static void free_prop_list(GV_GraphProp *head)
+void gdb_prop_list_free(GV_GraphProp *head)
 {
     while (head) {
         GV_GraphProp *next = head->next;
@@ -399,8 +399,6 @@ static void adj_remove(GV_GraphEdgeRef *arr, size_t *count, uint64_t edge_id);
 static int adj_reserve(GV_GraphEdgeRef **arr, size_t count, size_t *cap);
 static int remove_edge_internal(GV_GraphDB *g, uint64_t edge_id);
 static int graph_remove_node_internal(GV_GraphDB *g, uint64_t node_id);
-
-/* ── Schema enforcement and node property index maintenance ─────────── */
 
 /** @brief Check a property set (@p v) or removal (@p v NULL) against the attached schema; 0 if allowed. */
 static int schema_check_prop(const GV_GraphDB *g, int is_edge, uint64_t id,
@@ -906,7 +904,7 @@ static void free_node_internals(const GV_GraphDB *g, GV_GraphNode *node)
 {
     gdb_str_free(g, node->label);
     free_labels(g, node->labels, node->label_count, node->label_cap);
-    free_prop_list(node->properties);
+    gdb_prop_list_free(node->properties);
     gv_free(node->out_edges);
     gv_free(node->in_edges);
 }
@@ -915,7 +913,7 @@ static void free_edge_internals(const GV_GraphDB *g, GV_GraphEdge *edge)
 {
     gdb_str_free(g, edge->label);
     free_labels(g, edge->labels, edge->label_count, edge->label_cap);
-    free_prop_list(edge->properties);
+    gdb_prop_list_free(edge->properties);
 }
 
 static int remove_edge_internal(GV_GraphDB *g, uint64_t edge_id)
@@ -1324,7 +1322,7 @@ struct GV_GraphWriteTxn {
     size_t   len;
     size_t   cap;
     uint64_t *staged_nodes;/* ids of nodes created inside this txn */
-    char    **staged_labels;/* their labels, parallel to staged_nodes */
+    char    **staged_labels;/**< Labels parallel to staged_nodes. */
     size_t   n_staged;
     size_t   cap_staged;
     int      finished;
@@ -1375,13 +1373,7 @@ static int gtxn_stage_frame(GV_GraphWriteTxn *t, const GV_WalBuf *b)
         t->buf = nb;
         t->cap = nc;
     }
-    t->buf[t->len++] = b->buf[0];
-    uint32_t plen = (uint32_t)(b->len - 1);
-    for (int i = 0; i < 4; i++) t->buf[t->len++] = (uint8_t)(plen >> (8 * i));
-    if (b->len > 1) {
-        memcpy(t->buf + t->len, b->buf + 1, b->len - 1);
-        t->len += b->len - 1;
-    }
+    t->len += gv_wal_put_plain(t->buf + t->len, b);
     return 0;
 }
 
@@ -1513,8 +1505,6 @@ int graph_write_txn_commit(GV_GraphWriteTxn *t)
     if (!t || t->finished) { gtxn_finish(t); return -1; }
     GV_GraphDB *g = t->g;
 
-    /* 1. Write-ahead: the whole transaction as one checksummed TXN frame with a
-     *    single fsync, so replay applies all of it or none of it. */
     if (gwal_active(g) && t->len > 0) {
         if (gv_wal_append_txn(g->wal_file, t->buf, t->len) != 0) {
             t->finished = 1;

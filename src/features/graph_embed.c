@@ -219,7 +219,6 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
         w = (double *)gv_alloc(max_deg * sizeof(double));
         if (!w) { gv_free(walks); gv_csr_free(ua); gv_ga_free(ctx); return -1; }
     }
-    /* mark[x] == gen iff x is a neighbour of the walk's previous node. */
     uint64_t *mark = (uint64_t *)gv_calloc(N, sizeof(uint64_t));
     if (!mark) { gv_free(w); gv_free(walks); gv_csr_free(ua); gv_ga_free(ctx); return -1; }
     uint64_t gen = 0;

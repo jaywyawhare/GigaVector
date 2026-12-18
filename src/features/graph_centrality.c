@@ -54,11 +54,7 @@ static double clamp_w(float w) {
     return d < 0.0 ? 0.0 : d;
 }
 
-/**
- * @brief Adjacency for the path-based centralities, built once per call: out-edges
- *        (directed) or out+in edges (undirected), parallel edges kept as separate
- *        transitions, raw weights when @p weighted.
- */
+/** @brief Adjacency for the path-based centralities, parallel edges kept as separate transitions. */
 static GV_CSR *centrality_adj(const GV_GraphDB *g, const GV_GAContext *ctx,
                               int weighted, int directed) {
     return gv_csr_build_ex(g, ctx, directed ? GV_CSR_OUT : GV_CSR_UNDIRECTED,
@@ -213,8 +209,8 @@ typedef struct {
     size_t **preds;  /* predecessor lists on shortest paths */
     size_t  *pred_n; /* predecessor count per node */
     size_t  *pred_cap;
-    size_t  *queue;  /* BFS queue (unweighted) */
-    uint8_t *done;   /* settled flags (weighted) */
+    size_t  *queue;  /**< BFS queue (unweighted). */
+    uint8_t *done;   /**< Settled flags (weighted). */
 } BrandesCtx;
 
 static int bc_push_pred(BrandesCtx *b, size_t v, size_t u) {
@@ -369,10 +365,7 @@ static void bc_free_worker(BrandesCtx *b, size_t N) {
     gv_free(b->queue); gv_free(b->done);
 }
 
-/**
- * @brief Run Brandes from every source (num_pivots == 0) or from num_pivots
- *        uniformly spaced landmark sources, scaling each contribution by @p scale.
- */
+/** @brief Brandes from every source (num_pivots 0) or num_pivots spaced pivots, scaled by @p scale. */
 static int brandes_run(const GV_GraphDB *g, const GV_GAContext *ctx, size_t N,
                        int weighted, int directed, size_t num_pivots, double scale,
                        GV_GraphNodeScores *out) {

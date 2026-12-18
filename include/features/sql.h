@@ -115,11 +115,7 @@ void sql_free_result(GV_SQLResult *result);
 /**
  * @brief Retrieve the last error message from the engine.
  *
- * Returns the error of the calling thread's most recent sql_execute() or
- * sql_explain() on @p eng (or the engine's latest error when this thread has
- * not called it). The pointer is thread-local and valid until this thread's
- * next sql_* call. Concurrent calls on one engine run in parallel; isolation
- * comes from the database lock.
+ * The returned pointer is thread-local and valid until this thread's next sql_* call.
  *
  * @param eng Engine instance; must be non-NULL.
  * @return Null-terminated error string, or empty string if no error.

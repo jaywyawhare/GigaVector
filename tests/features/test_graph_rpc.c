@@ -41,8 +41,8 @@ static int test_networked_khop(void) {
     ASSERT(graph_add_edge(p0, 2, 3, "next", 1.0f) != 0, "edge 2->3");
 
     GV_GraphPartition parts[2] = {
-        { p0, NULL, NULL },     /* partition 0: local */
-        { NULL, addr, NULL },   /* partition 1: remote over TCP */
+        { p0, NULL, NULL },
+        { NULL, addr, NULL },
     };
 
     uint64_t out[16];
@@ -193,8 +193,7 @@ static int test_dist_cypher_chain(void) {
     return 0;
 }
 
-/* A token-protected server rejects missing or wrong tokens; the unauthenticated
- * shortcut refuses non-loopback binds. */
+/** @brief Token-protected servers reject bad tokens; the unauthenticated shortcut refuses non-loopback binds. */
 static int test_rpc_auth(void) {
     GV_GraphDBConfig cfg;
     graph_config_init(&cfg);

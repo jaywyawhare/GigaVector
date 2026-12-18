@@ -239,10 +239,7 @@ static size_t jpi_float_upper_bound(const GV_JPFloatEntry *entries, size_t count
 
 /** @brief Hash slot of @p vi in a table of @p cap (a power of two). */
 static size_t jpi_rev_home(size_t vi, size_t cap) {
-    uint64_t x = (uint64_t)vi + 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return (size_t)(x ^ (x >> 31)) & (cap - 1);
+    return (size_t)gv_mix64((uint64_t)vi) & (cap - 1);
 }
 
 /** @brief Record that @p vi carries @p key on this path. */

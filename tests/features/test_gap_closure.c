@@ -149,8 +149,6 @@ static int test_approx_betweenness(void) {
         ASSERT(fabs(exact.scores[i] - full.scores[i]) < 1e-9,
                "K=N equals exact");
 
-    /* Pivots are a subset of sources and every dependency is non-negative, so
-     * each sampled estimate is at most the exact score in the same mode times N/K. */
     GV_GraphNodeScores undirected, sampled2;
     ASSERT(graph_betweenness_centrality(g, 0, 0, &undirected) == 0, "exact undirected run");
     ASSERT(graph_betweenness_centrality_approx(g, 0, 0, 5, &sampled2) == 0,

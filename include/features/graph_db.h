@@ -547,9 +547,7 @@ void graph_free_path(GV_GraphPath *path);
 /**
  * @brief Compute the PageRank score for a single node.
  *
- * Uses the iterative power method over the entire graph. Scores are cached per
- * (graph version, iterations, damping), so repeated calls on an unchanged graph
- * are O(log N).
+ * Uses the iterative power method over the entire graph; scores are cached per graph version.
  *
  * @param g Graph database; must be non-NULL.
  * @param node_id Node whose PageRank to return.
@@ -661,10 +659,6 @@ int graph_node_add_label(GV_GraphDB *g, uint64_t node_id, const char *label);
  *
  * @param g Graph database; must be non-NULL.
  * @param node_id Target node.
- * Every node keeps at least one label: removing the last one fails. When the
- * primary label (labels[0], mirrored in GV_GraphNode.label) is removed, the next
- * label becomes primary.
- *
  * @param label Label to remove; must be non-NULL.
  * @return 0 on success, -1 if not found, label not present, last label, or on error.
  */
@@ -694,8 +688,6 @@ int graph_edge_add_label(GV_GraphDB *g, uint64_t edge_id, const char *label);
  *
  * @param g Graph database; must be non-NULL.
  * @param edge_id Target edge.
- * Every edge keeps at least one label: removing the last one fails.
- *
  * @param label Label to remove; must be non-NULL.
  * @return 0 on success, -1 if not found, label not present, last label, or on error.
  */
@@ -806,9 +798,7 @@ int graph_get_edge_prop_bool(const GV_GraphDB *g, uint64_t edge_id,
 /**
  * @brief Find nodes whose property falls within [min_val, max_val].
  *
- * Only compares values of the same type. Returns node IDs of matches. Uses the
- * node property index when @p key was registered with graph_index_node_prop
- * (results then come in value order), otherwise scans all nodes.
+ * Only compares values of the same type. Returns node IDs of matches.
  *
  * @param g Graph database; must be non-NULL.
  * @param key Property key to filter on; must be non-NULL.
@@ -823,38 +813,20 @@ int graph_find_nodes_by_prop(const GV_GraphDB *g, const char *key,
                              uint64_t *out_ids, size_t max_count);
 
 /**
- * @brief Maintain a node property index on @p key (opt-in, in memory only).
- *
- * Builds the index from existing nodes and keeps it current on every node
- * property change; graph_find_nodes_by_prop then avoids a full scan. Not
- * persisted: call again after graph_load.
- *
- * @return 0 on success, -1 on error (no index is left behind on failure).
+ * @brief Maintain an in-memory node property index on @p key (not persisted).
+ * @return 0 on success, -1 on error.
  */
 int graph_index_node_prop(GV_GraphDB *g, const char *key);
 
 /**
- * @brief Attach a constraint schema enforced on later mutations (opt-in).
- *
- * The schema is borrowed: the caller keeps ownership and must keep it alive
- * while attached; pass NULL to detach. Attaching validates existing data and
- * registers unique values; it fails (and leaves nothing attached) when existing
- * data violates a TYPE, RANGE or UNIQUE constraint.
- *
- * While attached: property sets are checked against TYPE, RANGE and UNIQUE
- * constraints of every label of the node or edge; removing a REQUIRED property
- * fails; adding a label checks the entity's properties against all of that
- * label's constraints. New nodes start without properties, so REQUIRED is not
- * checked at creation; use graph_validate_node to check a node in full. WAL
- * replay applies records without checks (they were checked when logged).
- *
+ * @brief Attach a borrowed constraint schema enforced on later mutations (NULL detaches).
+ * @param schema - caller-owned, must outlive the attachment
  * @return 0 on success, -1 on error or when existing data violates the schema.
  */
 int graph_set_schema(GV_GraphDB *g, GV_GraphSchema *schema);
 
 /**
  * @brief Check a node against every constraint (REQUIRED included) of the attached schema.
- *
  * @return 0 when the node conforms or no schema is attached, -1 otherwise.
  */
 int graph_validate_node(const GV_GraphDB *g, uint64_t node_id, char *error_buf,
@@ -864,8 +836,7 @@ int graph_validate_node(const GV_GraphDB *g, uint64_t node_id, char *error_buf,
  * @brief Save the graph to a binary file.
  *
  * Format uses magic bytes "GVGR" followed by version (3), counts, serialized
- * nodes/edges with their typed properties and label lists, and optional
- * extension sections. Versions 1 and 2 still load.
+ * nodes/edges with their typed properties and labels, and optional extension sections.
  *
  * If @p path is the snapshot this graph's WAL is attached to (see
  * graph_wal_attach), a successful save also truncates the WAL - it acts as a

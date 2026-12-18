@@ -42,7 +42,7 @@ int graph_bfs(const GV_GraphDB *g, uint64_t start, size_t max_depth,
 typedef struct {
     uint64_t id;
     size_t   depth;
-    size_t   next;   /* next adjacency slot: out_edges first, then in_edges */
+    size_t   next;   /**< Next adjacency slot: out_edges first, then in_edges. */
 } DfsFrame;
 
 int graph_dfs(const GV_GraphDB *g, uint64_t start, size_t max_depth,
@@ -157,7 +157,6 @@ int graph_all_paths(const GV_GraphDB *g, uint64_t from, uint64_t to,
         graph_read_unlock(g);
         return -1;
     }
-    /* A simple path visits each node at most once. */
     if (max_depth > g->node_count) max_depth = g->node_count;
 
     uint64_t *node_stack = (uint64_t *)gv_alloc((max_depth + 2) * sizeof(uint64_t));
@@ -262,8 +261,6 @@ float graph_pagerank(const GV_GraphDB *g, uint64_t node_id,
     pthread_mutex_unlock(&mg->pr_mu);
     if (hit) return result;
 
-    /* Computed without pr_mu: graph_pagerank_all takes the graph read lock, and
-     * holding pr_mu across it could deadlock against a reader queued behind a writer. */
     GV_GraphNodeScores all;
     if (graph_pagerank_all(g, iterations, damping, &all) != 0) return 0.0f;
     PrPair *pairs = all.count ? (PrPair *)gv_alloc(all.count * sizeof(PrPair)) : NULL;
@@ -497,8 +494,6 @@ float graph_clustering_coefficient(const GV_GraphDB *g, uint64_t node_id)
         gdb_visited_insert(&nbr_set, neighbors[i]);
     }
 
-    /* Count each unordered neighbour pair once, however many parallel or
-     * reciprocal edges join it, so the coefficient stays within [0, 1]. */
     size_t edge_count_among = 0;
     for (size_t i = 0; i < k; i++) {
         NodeEntry *nne = gdb_find_node_entry(g, neighbors[i]);

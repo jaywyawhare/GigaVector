@@ -7,10 +7,7 @@
  * graph_rpc_neighbors(). graph_dist_khop_net() drives a k-hop traversal over a
  * mix of local and remote partitions, routing each node's expansion to its owner.
  *
- * Wire format is a fixed binary frame; a homogeneous cluster is assumed. A server
- * started with graph_rpc_serve_config() requires a shared token unless it is
- * explicitly configured as unauthenticated; graph_rpc_serve() is an
- * unauthenticated loopback-only shortcut.
+ * Wire format is a fixed binary frame; a homogeneous cluster is assumed.
  */
 
 #ifndef GIGAVECTOR_GV_GRAPH_RPC_H
@@ -43,16 +40,14 @@ void graph_rpc_config_init(GV_GraphRpcConfig *cfg);
 
 /**
  * @brief Start a neighbour-serving listener for a local partition.
- * @return Server handle, or NULL on error or when no token is set and
- *         allow_unauthenticated is 0.
+ * @return Server handle, or NULL on error or a missing token without allow_unauthenticated.
  */
 GV_GraphRpcServer *graph_rpc_serve_config(GV_GraphDB *partition,
                                           const GV_GraphRpcConfig *cfg);
 
 /**
  * @brief Start an unauthenticated listener on a loopback address (port 0 = ephemeral).
- * @return Server handle, or NULL if @p bind_addr is not loopback (use
- *         graph_rpc_serve_config() with a token for other interfaces).
+ * @return Server handle, or NULL if @p bind_addr is not loopback.
  */
 GV_GraphRpcServer *graph_rpc_serve(GV_GraphDB *partition,
                                    const char *bind_addr, uint16_t port);
@@ -72,10 +67,8 @@ int graph_rpc_neighbors(const char *host, uint16_t port, uint64_t node_id,
 
 /**
  * @brief Fetch the neighbours of @p n nodes from a remote partition in one request.
- *
- * On success @p *ids_out is gv_alloc'd (caller frees) and node i's neighbours are
- * (*ids_out)[start[i] .. start[i] + count[i]), with count[i] <= @p max_per_node.
- * @param auth_token Token the server requires, or NULL for an unauthenticated server.
+ * @param auth_token - server token, or NULL when unauthenticated
+ * @param ids_out - gv_alloc'd ids, node i at [start[i], start[i] + count[i])
  * @return 0 on success, -1 on transport, protocol or authentication failure.
  */
 int graph_rpc_neighbors_batch(const char *host, uint16_t port, const char *auth_token,

@@ -12,6 +12,8 @@
 #include "features/knowledge_graph_internal.h"
 #include "core/memory.h"
 #include "core/id_bitmap.h"
+#include "core/id_map.h"
+#include "core/heap.h"
 #include "core/utils.h"
 #include "core/types.h"
 #include "storage/database.h"
@@ -104,38 +106,10 @@ static int kg_pairs_push(KG_ScorePair **pairs, size_t *count, size_t *cap,
     return 0;
 }
 
-/** @brief Restore the min-heap (by score) property below slot @p p of a @p k-element heap. */
-static void kg_pairs_sift(KG_ScorePair *h, size_t k, size_t p) {
-    for (;;) {
-        size_t l = 2 * p + 1, m = p;
-        if (l < k && h[l].score < h[m].score) m = l;
-        if (l + 1 < k && h[l + 1].score < h[m].score) m = l + 1;
-        if (m == p) return;
-        KG_ScorePair t = h[p]; h[p] = h[m]; h[m] = t;
-        p = m;
-    }
-}
-
-/** @brief Move the @p k best-scoring pairs to pairs[0..k) in descending order via a k-heap; returns min(k, n). */
-static size_t kg_pairs_topk(KG_ScorePair *pairs, size_t n, size_t k) {
-    if (k > n) k = n;
-    if (k == 0) return 0;
-    if (k < n) {
-        for (size_t r = k / 2; r-- > 0;) kg_pairs_sift(pairs, k, r);
-        for (size_t i = k; i < n; i++) {
-            if (pairs[i].score <= pairs[0].score) continue;
-            pairs[0] = pairs[i];
-            kg_pairs_sift(pairs, k, 0);
-        }
-    }
-    if (k > 1) qsort(pairs, k, sizeof(KG_ScorePair), kg_score_cmp_desc);
-    return k;
-}
-
 /** @brief Write the top @p k of @p pairs as search results; returns the count. */
 static int kg_emit_results(const GV_KnowledgeGraph *kg, KG_ScorePair *pairs, size_t n,
                            size_t k, GV_KGSearchResult *results) {
-    size_t rc = kg_pairs_topk(pairs, n, k);
+    size_t rc = gv_topk_select(pairs, n, sizeof(KG_ScorePair), k, kg_score_cmp_desc);
     for (size_t i = 0; i < rc; i++) {
         KG_EntityExt *x = kg_entity_ext(kg, pairs[i].id);
         results[i].entity_id  = pairs[i].id;
@@ -455,7 +429,7 @@ static int kg_link_score(const GV_KnowledgeGraph *kg, uint64_t entity_id, uint64
 /** @brief Write the top @p k candidates as "related_to" predictions; returns the count. */
 static int kg_emit_links(uint64_t entity_id, KG_ScorePair *cand, size_t n, size_t k,
                          GV_KGLinkPrediction *results) {
-    size_t rc = kg_pairs_topk(cand, n, k);
+    size_t rc = gv_topk_select(cand, n, sizeof(KG_ScorePair), k, kg_score_cmp_desc);
     for (size_t i = 0; i < rc; i++) {
         results[i].entity_a = entity_id;
         results[i].entity_b = cand[i].id;
@@ -507,7 +481,7 @@ static int kg_predict_links_vdb(const GV_KnowledgeGraph *kg, GV_Database *vdb,
         }
         KG_RDUNLOCK(kg);
         gv_free(sr);
-        size_t top = kg_pairs_topk(cand, nc, k);
+        size_t top = gv_topk_select(cand, nc, sizeof(KG_ScorePair), k, kg_score_cmp_desc);
         if (top >= k && cand[k - 1].score >= last_sim + 0.2f) done = 1;
         int rc = done ? kg_emit_links(entity_id, cand, top, k, results) : 0;
         gv_free(cand);
@@ -604,64 +578,6 @@ int kg_shortest_path(const GV_KnowledgeGraph *kg, uint64_t from,
     return graph_shortest_path_hops(kg->g, from, to, path_ids, max_len);
 }
 
-typedef struct {
-    uint64_t *keys;
-    size_t   *vals;
-    size_t    mask;
-    size_t    used;
-} KG_SlotMap;
-
-/** @brief Empty id->slot map with room for 8 keys. */
-static int kg_slotmap_init(KG_SlotMap *m) {
-    m->keys = (uint64_t *)gv_calloc(16, sizeof(uint64_t));
-    m->vals = (size_t *)gv_alloc(16 * sizeof(size_t));
-    m->mask = 15;
-    m->used = 0;
-    if (!m->keys || !m->vals) { gv_free(m->keys); gv_free(m->vals); return -1; }
-    return 0;
-}
-
-static void kg_slotmap_free(KG_SlotMap *m) {
-    gv_free(m->keys);
-    gv_free(m->vals);
-}
-
-/** @brief Probe position of @p id: its slot when present, else the empty slot where it belongs. */
-static size_t kg_slotmap_probe(const KG_SlotMap *m, uint64_t id) {
-    size_t h = (size_t)(id * 0x9E3779B97F4A7C15ULL) & m->mask;
-    while (m->keys[h] && m->keys[h] != id) h = (h + 1) & m->mask;
-    return h;
-}
-
-/** @brief Slot value of @p id, or SIZE_MAX when absent. */
-static size_t kg_slotmap_get(const KG_SlotMap *m, uint64_t id) {
-    size_t h = kg_slotmap_probe(m, id);
-    return m->keys[h] ? m->vals[h] : SIZE_MAX;
-}
-
-/** @brief Insert absent @p id -> @p val, doubling the table at 50% load; 0 on success. */
-static int kg_slotmap_put(KG_SlotMap *m, uint64_t id, size_t val) {
-    if ((m->used + 1) * 2 > m->mask + 1) {
-        size_t cap = (m->mask + 1) * 2;
-        KG_SlotMap n = { (uint64_t *)gv_calloc(cap, sizeof(uint64_t)),
-                         (size_t *)gv_alloc(cap * sizeof(size_t)), cap - 1, m->used };
-        if (!n.keys || !n.vals) { kg_slotmap_free(&n); return -1; }
-        for (size_t i = 0; i <= m->mask; i++) {
-            if (!m->keys[i]) continue;
-            size_t h = kg_slotmap_probe(&n, m->keys[i]);
-            n.keys[h] = m->keys[i];
-            n.vals[h] = m->vals[i];
-        }
-        kg_slotmap_free(m);
-        *m = n;
-    }
-    size_t h = kg_slotmap_probe(m, id);
-    m->keys[h] = id;
-    m->vals[h] = val;
-    m->used++;
-    return 0;
-}
-
 static int kg_is_causal_predicate(const char *predicate) {
     if (!predicate) return 0;
     return strcmp(predicate, "causes") == 0 ||
@@ -683,7 +599,7 @@ typedef struct {
 } KG_ActItem;
 
 typedef struct {
-    KG_SlotMap  map;
+    GV_IdMap    map;
     KG_ActNode *nodes;
     size_t      n_nodes, nodes_cap;
     KG_ActItem *queue;
@@ -694,8 +610,8 @@ typedef struct {
 
 /** @brief Record activation @p act at @p depth for @p id; enqueue it only when it improves the best seen. -1 on OOM. */
 static int kg_act_offer(KG_ActState *st, uint64_t id, float act, size_t depth) {
-    size_t slot = kg_slotmap_get(&st->map, id);
-    if (slot != SIZE_MAX) {
+    size_t slot = gv_id_map_get(&st->map, id);
+    if (slot != GV_ID_MAP_NONE) {
         KG_ActNode *nd = &st->nodes[slot];
         if (act < nd->act || (act == nd->act && depth >= nd->depth)) return 0;
         if (act > nd->act) {
@@ -711,7 +627,7 @@ static int kg_act_offer(KG_ActState *st, uint64_t id, float act, size_t depth) {
             st->nodes = t;
             st->nodes_cap = nc;
         }
-        if (kg_slotmap_put(&st->map, id, st->n_nodes) != 0) return -1;
+        if (gv_id_map_put(&st->map, id, st->n_nodes) != 0) return -1;
         KG_ActNode *nd = &st->nodes[st->n_nodes++];
         nd->act = act;
         nd->depth = depth;
@@ -756,7 +672,6 @@ int kg_spreading_activation(const GV_KnowledgeGraph *kg,
     memset(&st, 0, sizeof(st));
     st.out = out;
     st.max_out = max_out;
-    if (kg_slotmap_init(&st.map) != 0) return -1;
 
     KG_RDLOCK(kg);
     int rc = 0;
@@ -766,8 +681,8 @@ int kg_spreading_activation(const GV_KnowledgeGraph *kg,
 
     while (rc == 0 && st.q_head < st.q_tail) {
         KG_ActItem it = st.queue[st.q_head++];
-        size_t slot = kg_slotmap_get(&st.map, it.id);
-        if (slot != SIZE_MAX && st.nodes[slot].act > it.act) continue;
+        size_t slot = gv_id_map_get(&st.map, it.id);
+        if (slot != GV_ID_MAP_NONE && st.nodes[slot].act > it.act) continue;
         if (it.depth >= max_depth || it.act < 0.05f) continue;
 
         NodeEntry *ne = gdb_find_node_entry(kg->g, it.id);
@@ -788,7 +703,7 @@ int kg_spreading_activation(const GV_KnowledgeGraph *kg,
     }
     KG_RDUNLOCK(kg);
 
-    kg_slotmap_free(&st.map);
+    gv_id_map_free(&st.map);
     gv_free(st.nodes);
     gv_free(st.queue);
     return rc != 0 ? -1 : (int)st.out_count;

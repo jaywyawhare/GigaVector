@@ -1177,17 +1177,6 @@ const char *kg_get_entity_prop(const GV_KnowledgeGraph *kg, uint64_t entity_id,
     return v;
 }
 
-/** @brief Free a property list built by kg_props_copy. */
-static void kg_props_free(GV_GraphProp *p) {
-    while (p) {
-        GV_GraphProp *next = p->next;
-        gv_free(p->key);
-        gv_prop_free(&p->value);
-        gv_free(p);
-        p = next;
-    }
-}
-
 /** @brief Deep copy of property list @p src in order; 0 on success. */
 static int kg_props_copy(const GV_GraphProp *src, GV_GraphProp **out) {
     GV_GraphProp *head = NULL, **tail = &head;
@@ -1206,7 +1195,7 @@ static int kg_props_copy(const GV_GraphProp *src, GV_GraphProp **out) {
     *out = head;
     return 0;
 fail:
-    kg_props_free(head);
+    gdb_prop_list_free(head);
     *out = NULL;
     return -1;
 }
@@ -1246,7 +1235,7 @@ void kg_entity_free_copy(GV_KGEntity *e) {
     gv_free(e->name);
     gv_free(e->type);
     gv_free(e->embedding);
-    kg_props_free(e->properties);
+    gdb_prop_list_free(e->properties);
     memset(e, 0, sizeof(*e));
 }
 
@@ -1275,7 +1264,7 @@ int kg_get_relation_copy(GV_KnowledgeGraph *kg, uint64_t id, GV_KGRelation *out)
 void kg_relation_free_copy(GV_KGRelation *r) {
     if (!r) return;
     gv_free(r->predicate);
-    kg_props_free(r->properties);
+    gdb_prop_list_free(r->properties);
     memset(r, 0, sizeof(*r));
 }
 

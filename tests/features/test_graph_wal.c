@@ -269,7 +269,6 @@ static int test_wal_txn_all_or_nothing(void) {
     long after = file_size(wal_path);
     ASSERT(before > 0 && after > before + 20, "txn appended");
 
-    /* Crash mid-append: keep all but the last 3 bytes of the txn frame. */
     ASSERT(shrink_file(wal_path, after - 3) == 0, "truncate");
     GV_GraphDB *r = graph_load(path);
     ASSERT(r != NULL, "load");
@@ -320,7 +319,6 @@ static int test_wal_legacy_frames_replay(void) {
     GV_GraphDB *g = graph_create(NULL);
     ASSERT(g && graph_save(g, path) == 0, "save");
     graph_destroy(g);
-    /* Pre-CRC frame: [op=ADD_NODE][u32 len=13][u64 id=7][u32 1]['L'] */
     const unsigned char rec[] = {1, 13, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'L'};
     FILE *f = fopen(wal_path, "wb");
     ASSERT(f != NULL, "open wal");
