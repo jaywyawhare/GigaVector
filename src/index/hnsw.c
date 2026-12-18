@@ -1730,7 +1730,7 @@ static int hnsw_pad_rows(GV_SoAStorage *st, size_t target, const float *zero) {
 
 
 /** @brief Map the next @p rows vectors of @p in into empty storage @p st; -1 when mapping is unavailable, -2 on a hard failure. */
-static int hnsw_map_rows(GV_SoAStorage *st, FILE *in, size_t rows) {
+static int hnsw_map_rows(GV_SoAStorage *st, FILE *in, size_t rows, int pin) {
 #if !defined(_WIN32) && GV_LITTLE_ENDIAN
     int fd = fileno(in);
     long off = ftell(in);
@@ -1747,11 +1747,13 @@ static int hnsw_map_rows(GV_SoAStorage *st, FILE *in, size_t rows) {
     (void)madvise(m, len, MADV_POPULATE_READ);
 #endif
     if (soa_storage_adopt_rows(st, (float *)m, rows, m, len) != 0) return -2;
+    if (pin) soa_storage_pin(st);
     return fseek(in, off + (long)len, SEEK_SET) == 0 ? 0 : -2;
 #else
     (void)st;
     (void)in;
     (void)rows;
+    (void)pin;
     return -1;
 #endif
 }
@@ -1799,7 +1801,7 @@ static int hnsw_load_sections(GV_HNSWIndex *h, FILE *in, size_t count, size_t ro
 
     uint32_t pad = 0;
     if (read_u32(in, &pad) != 0 || pad >= GV_HNSW_SECTION_ALIGN || fseek(in, (long)pad, SEEK_CUR) != 0) goto out;
-    int mapped = base == 0 && rows > 0 ? hnsw_map_rows(st, in, rows) : -1;
+    int mapped = base == 0 && rows > 0 ? hnsw_map_rows(st, in, rows, !hnsw_sq_wanted(h) || count < GV_HNSW_SQ_TRAIN) : -1;
     if (mapped == -2) goto out;
     if (mapped != 0) {
         vd = (float *)gv_alloc(dim * sizeof(float));
@@ -1850,6 +1852,7 @@ static int hnsw_load_sections(GV_HNSWIndex *h, FILE *in, size_t count, size_t ro
         uint32_t mode = 0, ready = 0;
         if (read_u32(in, &mode) != 0 || read_u32(in, &ready) != 0 || ready > 1) goto out;
         h->sq_mode = (int32_t)mode < 0 ? -1 : (int32_t)mode > 0 ? 1 : 0;
+        if (!hnsw_sq_wanted(h)) soa_storage_pin(st);
         if (ready) {
             float *lo = (float *)gv_alloc(3 * dim * sizeof(float));
             if (!lo) goto out;

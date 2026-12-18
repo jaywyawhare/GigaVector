@@ -337,8 +337,11 @@ int soa_storage_adopt_rows(GV_SoAStorage *storage, float *src, size_t rows, void
         start += n;
         storage->count = start;
     }
-    if (map_len > 0) soa_pin_start(storage);
     return 0;
+}
+
+void soa_storage_pin(GV_SoAStorage *storage) {
+    if (storage != NULL && storage->map_len > 0 && storage->pinner == NULL) soa_pin_start(storage);
 }
 
 size_t soa_storage_add(GV_SoAStorage *storage, const float *data, GV_Metadata *metadata) {

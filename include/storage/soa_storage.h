@@ -171,6 +171,12 @@ void soa_storage_destroy(GV_SoAStorage *storage);
 int soa_storage_adopt_rows(GV_SoAStorage *storage, float *src, size_t rows, void *map_base, size_t map_len);
 
 /**
+ * @brief Copy the adopted mapping into private memory on a background thread, so reclaim
+ *        cannot drop vectors that hot loops read. Without it, unmodified rows stay file-backed.
+ */
+void soa_storage_pin(GV_SoAStorage *storage);
+
+/**
  * @brief Add a vector to the storage.
  *
  * @param storage Target storage; must be non-NULL.
