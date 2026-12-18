@@ -46,6 +46,7 @@ int wal_replay(const char *path, size_t expected_dimension,
                void *ctx, uint32_t expected_index_type);
 void wal_close(GV_WAL *wal);
 void wal_set_sync_interval(GV_WAL *wal, size_t interval);
+uint64_t wal_mark(const GV_WAL *wal);
 """
 
 DIMENSION = 4
@@ -70,20 +71,24 @@ class WalRig:
         # are header_len + k * record_len.
         self.payload = [0.25, -0.5, 2.0, 0.0]
 
-    def _open(self):
+    def _open(self, may_refuse=False):
         self.wal = self.lib.wal_open(self.path.encode(), DIMENSION, 0)
         if self.wal == self.ffi.NULL:
-            raise RuntimeError(f"wal_open failed for {self.path}")
+            self.wal = None
+            if not may_refuse:
+                raise RuntimeError(f"wal_open failed for {self.path}")
 
     def _close(self):
         if self.wal is not None:
             self.lib.wal_close(self.wal)
             self.wal = None
 
-    def _size(self):
-        return os.stat(self.path).st_size
+    def _end(self):
+        return self.lib.wal_mark(self.wal)
 
     def append_rec(self):
+        if self.wal is None:
+            return
         vec = self.ffi.new("float[]", self.payload)
         rc = self.lib.wal_append_insert(self.wal, vec, DIMENSION,
                                         self.ffi.NULL, self.ffi.NULL)
@@ -102,29 +107,32 @@ class WalRig:
         if self.lib.wal_append_insert(wal, vec, DIMENSION,
                                       self.ffi.NULL, self.ffi.NULL) != 0:
             raise RuntimeError("probe wal_append_insert failed")
-        one = os.stat(probe).st_size
+        one = self.lib.wal_mark(wal)
         if self.lib.wal_append_insert(wal, vec, DIMENSION,
                                       self.ffi.NULL, self.ffi.NULL) != 0:
             raise RuntimeError("probe wal_append_insert failed")
-        two = os.stat(probe).st_size
+        two = self.lib.wal_mark(wal)
         self.record_len = two - one
         self.header_len = one - self.record_len
         self.lib.wal_close(wal)
         os.unlink(probe)
 
     def sync_now(self):
+        if self.wal is None:
+            return
         # Forces fflush+fsync of everything pending (wal.c:55).
         self.lib.wal_set_sync_interval(self.wal, 1)
 
     def process_crash(self):
+        refused = self.wal is None
         self._close()
-        self._open()
+        self._open(may_refuse=refused)
 
     def machine_crash(self, n_lost):
         """Drop the last n_lost (flushed-but-not-fsynced) records."""
-        if n_lost <= 0 or self.record_len is None:
+        if n_lost <= 0 or self.record_len is None or self.wal is None:
             return
-        target = self._size() - n_lost * self.record_len
+        target = self._end() - n_lost * self.record_len
         self._close()
         with open(self.path, "r+b") as f:
             f.truncate(target)
@@ -134,10 +142,11 @@ class WalRig:
         # Model keeps the torn record in `durable`; replay drops exactly it.
         target = self.header_len + max(n_durable - 1, 0) * self.record_len \
             + self.record_len // 2
+        refused = self.wal is None
         self._close()
         with open(self.path, "r+b") as f:
             f.truncate(target)
-        self._open()
+        self._open(may_refuse=refused)
 
     def corrupt_middle(self):
         offset = self.header_len + self.record_len // 2
@@ -147,7 +156,7 @@ class WalRig:
             byte = f.read(1)
             f.seek(offset)
             f.write(bytes([byte[0] ^ 0xFF]))
-        self._open()
+        self._open(may_refuse=True)
 
     def replay(self):
         counter = {"n": 0}
@@ -160,7 +169,7 @@ class WalRig:
         self._close()
         rc = self.lib.wal_replay(self.path.encode(), DIMENSION, on_insert,
                                  self.ffi.NULL, 0)
-        self._open()
+        self._open(may_refuse=rc != 0)
         return rc, counter["n"]
 
     def destroy(self):
