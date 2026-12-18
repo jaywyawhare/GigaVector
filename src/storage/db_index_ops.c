@@ -724,7 +724,7 @@ static void pool_shutdown(void) {
     for (size_t i = 0; i < n; i++) pthread_join(g_pool.threads[i], NULL);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
 __attribute__((destructor)) static void pool_destructor(void) { pool_shutdown(); }
 #endif
 
@@ -743,7 +743,7 @@ static void pool_start(void) {
 #ifndef _WIN32
     pthread_atfork(NULL, NULL, pool_after_fork_child);
 #endif
-#if !defined(__GNUC__) && !defined(__clang__)
+#if !defined(__GNUC__) && !defined(__clang__) && !defined(_WIN32)
     atexit(pool_shutdown);
 #endif
 }
