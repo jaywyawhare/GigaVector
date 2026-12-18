@@ -50,6 +50,8 @@ typedef struct {
     size_t res_cap;
     GV_HNSWPair *aux;
     size_t aux_cap;
+    float *sqq;
+    size_t sqq_cap;
 } GV_HNSWScratch;
 
 typedef struct {
@@ -88,6 +90,13 @@ typedef struct {
     size_t n_link_failed;
     size_t link_floor;
     GV_L2sqKernel l2sq;
+    int sq_mode;           /**< Config sq8 value: 0 auto, 1 on, -1 off. */
+    int sq_ready;          /**< 1 once every node has a code; read with acquire. */
+    uint8_t *sq;           /**< nodes_capacity x dimension 8-bit codes, indexed by node id. */
+    float *sq_lo;          /**< Per-dimension code origin. */
+    float *sq_inv;         /**< Per-dimension codes per unit (0 for a constant dimension). */
+    float *sq_w;           /**< Per-dimension squared code step. */
+    GV_SQ8Kernel sq_kernel;
 } GV_HNSWIndex;
 
 static inline int32_t *gv_hnsw_nb_begin(const GV_HNSWIndex *index, size_t node_idx, size_t level) {

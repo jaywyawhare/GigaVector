@@ -59,6 +59,36 @@ int main(void) {
         ASSERT(same, "resolved l2sq kernel and squared batch4 match gv_l2sq_raw");
     }
 
+    {
+        static float qn[100], w[100];
+        static uint8_t codes[7][100];
+        for (int i = 0; i < 100; i++) {
+            qn[i] = (float)((i * 29) % 255) + 0.25f;
+            w[i] = 0.001f * (float)(1 + i % 5);
+            for (int r = 0; r < 7; r++) codes[r][i] = (uint8_t)((i * 31 + r * 7) % 256);
+        }
+        GV_SQ8Kernel k = gv_sq8_kernel();
+        size_t dims[] = {5, 8, 64, 100};
+        int same = k != NULL;
+        for (size_t di = 0; same && di < 4; di++) {
+            for (size_t n = 1; n <= 7; n++) {
+                const uint8_t *ptrs[7];
+                float out[7];
+                for (size_t r = 0; r < n; r++) ptrs[r] = codes[r];
+                k(qn, w, ptrs, n, dims[di], out);
+                for (size_t r = 0; r < n; r++) {
+                    double ref = 0;
+                    for (size_t i = 0; i < dims[di]; i++) {
+                        double e = (double)qn[i] - codes[r][i];
+                        ref += w[i] * e * e;
+                    }
+                    if (fabs(out[r] - ref) > 1e-4 * (1.0 + ref)) same = 0;
+                }
+            }
+        }
+        ASSERT(same, "8-bit code kernel matches the weighted reference for 1-7 codes");
+    }
+
     /* sanity: other metrics still route */
     ASSERT(distance(&va, &vb, GV_DISTANCE_EUCLIDEAN) >= 0.0f, "euclidean routes");
     ASSERT(distance(&va, &vb, GV_DISTANCE_HAMMING) == 2.0f, "hamming = 2");

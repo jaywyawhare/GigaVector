@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "core/types.h"
 
@@ -163,6 +164,16 @@ void gv_distance_batch4_sq(const float *q,
                            const float *v2, const float *v3,
                            size_t dim, GV_DistanceType type,
                            float *d0, float *d1, float *d2, float *d3);
+
+/**
+ * Weighted squared distances sum_j w[j] * (qn[j] - c[j])^2 from one shifted query @p qn to
+ * @p n 8-bit codes, written to @p out.
+ */
+typedef void (*GV_SQ8Kernel)(const float *qn, const float *w, const uint8_t *const *codes, size_t n,
+                             size_t dim, float *out);
+
+/** @brief The ::GV_SQ8Kernel this CPU uses, resolved once. */
+GV_SQ8Kernel gv_sq8_kernel(void);
 
 /** @brief Squared L2 distances from @p q to @p n contiguous row-major @p dim vectors at @p rows into @p out. */
 void gv_l2sq_rows(const float *q, const float *rows, size_t n, size_t dim, float *out);

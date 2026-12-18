@@ -854,6 +854,79 @@ void gv_distance_batch4_sq(const float *q,
     batch4_dispatch(q, v0, v1, v2, v3, dim, type, 1, -1.0f, d0, d1, d2, d3);
 }
 
+/** @brief Portable ::GV_SQ8Kernel. */
+static void sq8_scalar(const float *qn, const float *w, const uint8_t *const *codes, size_t n,
+                       size_t dim, float *out) {
+    for (size_t k = 0; k < n; ++k) {
+        const uint8_t *c = codes[k];
+        float acc = 0.0f;
+        for (size_t j = 0; j < dim; ++j) {
+            float d = qn[j] - (float)c[j];
+            acc += w[j] * d * d;
+        }
+        out[k] = acc;
+    }
+}
+
+#if GV_HAVE_TARGET_AVX2
+/** @brief Eight 8-bit codes at @p c widened to floats. */
+GV_TARGET_AVX2 static inline __m256 sq8_load8(const uint8_t *c) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)c)));
+}
+
+/** @brief AVX2 ::GV_SQ8Kernel, four codes per pass so query and weight loads are shared. */
+GV_TARGET_AVX2 static void sq8_avx2(const float *qn, const float *w, const uint8_t *const *codes,
+                                    size_t n, size_t dim, float *out) {
+    size_t k = 0, d8 = dim & ~(size_t)7;
+    for (; k + 4 <= n; k += 4) {
+        const uint8_t *c0 = codes[k], *c1 = codes[k + 1], *c2 = codes[k + 2], *c3 = codes[k + 3];
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (size_t j = 0; j < d8; j += 8) {
+            __m256 q = _mm256_loadu_ps(qn + j), ww = _mm256_loadu_ps(w + j);
+            __m256 e0 = _mm256_sub_ps(q, sq8_load8(c0 + j));
+            __m256 e1 = _mm256_sub_ps(q, sq8_load8(c1 + j));
+            __m256 e2 = _mm256_sub_ps(q, sq8_load8(c2 + j));
+            __m256 e3 = _mm256_sub_ps(q, sq8_load8(c3 + j));
+            a0 = _mm256_fmadd_ps(_mm256_mul_ps(e0, ww), e0, a0);
+            a1 = _mm256_fmadd_ps(_mm256_mul_ps(e1, ww), e1, a1);
+            a2 = _mm256_fmadd_ps(_mm256_mul_ps(e2, ww), e2, a2);
+            a3 = _mm256_fmadd_ps(_mm256_mul_ps(e3, ww), e3, a3);
+        }
+        float r[4] = {hsum256_ps(a0), hsum256_ps(a1), hsum256_ps(a2), hsum256_ps(a3)};
+        for (size_t j = d8; j < dim; ++j) {
+            for (int i = 0; i < 4; ++i) {
+                float e = qn[j] - (float)codes[k + i][j];
+                r[i] += w[j] * e * e;
+            }
+        }
+        memcpy(out + k, r, sizeof(r));
+    }
+    for (; k < n; ++k) {
+        const uint8_t *c = codes[k];
+        __m256 a = _mm256_setzero_ps();
+        for (size_t j = 0; j < d8; j += 8) {
+            __m256 e = _mm256_sub_ps(_mm256_loadu_ps(qn + j), sq8_load8(c + j));
+            a = _mm256_fmadd_ps(_mm256_mul_ps(e, _mm256_loadu_ps(w + j)), e, a);
+        }
+        float r = hsum256_ps(a);
+        for (size_t j = d8; j < dim; ++j) {
+            float e = qn[j] - (float)c[j];
+            r += w[j] * e * e;
+        }
+        out[k] = r;
+    }
+}
+#endif
+
+GV_SQ8Kernel gv_sq8_kernel(void) {
+#if GV_HAVE_TARGET_AVX2
+    unsigned feats = gv_cpu_features();
+    if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA)) return sq8_avx2;
+#endif
+    return sq8_scalar;
+}
+
 /** @brief ::distance over two raw @p dim float arrays. */
 float gv_distance_raw(const float *a, const float *b, size_t dim, GV_DistanceType type) {
     GV_Vector va = {0}, vb = {0};

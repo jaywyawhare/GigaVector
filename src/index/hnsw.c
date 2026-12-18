@@ -25,7 +25,7 @@
 #include "core/utils.h"
 
 #define GV_HNSW_MAGIC 0x57534E48u
-#define GV_HNSW_FORMAT 4u
+#define GV_HNSW_FORMAT 5u
 #define GV_HNSW_FORMAT_MIN 2u
 #define GV_HNSW_MAX_EF ((size_t)1 << 24)
 
@@ -109,6 +109,7 @@ static void hnsw_scratch_free(GV_HNSWScratch *s) {
     gv_free(s->cand);
     gv_free(s->res);
     gv_free(s->aux);
+    gv_free(s->sqq);
     memset(s, 0, sizeof(*s));
 }
 
@@ -237,10 +238,46 @@ typedef struct {
     const char *fval;
     size_t exclude;
     int acorn;
+    const float *sqq;
 } HQuery;
+
+/** @brief Code of node @p node. */
+static inline const uint8_t *hnsw_code(const GV_HNSWIndex *ix, size_t node) {
+    return ix->sq + node * ix->dimension;
+}
+
+/** @brief Shift @p q into code space in @p s's buffer; NULL when the index has no codes. */
+static const float *hnsw_sq_query(const GV_HNSWIndex *ix, GV_HNSWScratch *s, const float *q) {
+    if (!__atomic_load_n(&ix->sq_ready, __ATOMIC_ACQUIRE)) return NULL;
+    if (s->sqq_cap < ix->dimension) {
+        float *nq = (float *)gv_realloc(s->sqq, ix->dimension * sizeof(float));
+        if (!nq) return NULL;
+        s->sqq = nq;
+        s->sqq_cap = ix->dimension;
+    }
+    for (size_t j = 0; j < ix->dimension; ++j) s->sqq[j] = (q[j] - ix->sq_lo[j]) * ix->sq_inv[j];
+    return s->sqq;
+}
+
+/** @brief Replace the distances of @p n pairs with exact ones from @p q. */
+static void hnsw_exact(const GV_HNSWIndex *ix, const float *q, GV_HNSWPair *p, size_t n) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        gv_distance_batch4_sq(q, HVEC(ix, p[i].id), HVEC(ix, p[i + 1].id), HVEC(ix, p[i + 2].id),
+                              HVEC(ix, p[i + 3].id), ix->dimension, ix->distance_type,
+                              &p[i].d, &p[i + 1].d, &p[i + 2].d, &p[i + 3].d);
+    }
+    for (; i < n; ++i) p[i].d = hnsw_cmp(ix, q, HVEC(ix, p[i].id), ix->distance_type);
+}
 
 static inline float hq_dist(const HQuery *hq, size_t node) {
     const GV_HNSWIndex *ix = hq->index;
+    if (hq->sqq) {
+        const uint8_t *c = hnsw_code(ix, node);
+        float d;
+        ix->sq_kernel(hq->sqq, ix->sq_w, &c, 1, ix->dimension, &d);
+        return d;
+    }
     if (hq->qbin) {
         const GV_BinaryVector *bv = ix->nodes[node].binary_vector;
         return bv ? (float)binary_hamming_distance_fast(hq->qbin, bv) : (float)ix->dimension;
@@ -252,6 +289,15 @@ static inline float hq_dist(const HQuery *hq, size_t node) {
 static void hq_dist_many(const HQuery *hq, const size_t *ids, size_t m, float *out) {
     const GV_HNSWIndex *ix = hq->index;
     size_t j = 0;
+    if (hq->sqq) {
+        const uint8_t *codes[2 * GV_HNSW_MAX_M];
+        for (size_t at = 0; at < m; at += 2 * GV_HNSW_MAX_M) {
+            size_t n = m - at < 2 * GV_HNSW_MAX_M ? m - at : 2 * GV_HNSW_MAX_M;
+            for (size_t i = 0; i < n; ++i) codes[i] = hnsw_code(ix, ids[at + i]);
+            ix->sq_kernel(hq->sqq, ix->sq_w, codes, n, ix->dimension, out + at);
+        }
+        return;
+    }
     if (!hq->qbin) {
         for (; j + 4 <= m; j += 4) {
             gv_distance_batch4_sq(hq->q, HVEC(ix, ids[j]), HVEC(ix, ids[j + 1]),
@@ -361,7 +407,12 @@ static int hnsw_search_layer(const HQuery *hq, GV_HNSWScratch *s, size_t lc,
             if ((size_t)nb >= ix->count || (lc > 0 && ix->nodes[nb].level < lc)) continue;
             if (s->visited[nb] == s->epoch) continue;
             s->visited[nb] = s->epoch;
-            prefetch_L2(HVEC(ix, (size_t)nb));
+            if (hq->sqq) {
+                const char *cp = (const char *)hnsw_code(ix, (size_t)nb);
+                for (size_t o = 0; o < ix->dimension && o < 256; o += 64) prefetch_L2(cp + o);
+            } else {
+                prefetch_L2(HVEC(ix, (size_t)nb));
+            }
             ids[m++] = (size_t)nb;
         }
         if (m == 0) continue;
@@ -557,20 +608,24 @@ static int hnsw_connect(GV_HNSWIndex *ix, size_t node, size_t ep) {
     GV_HNSWScratch *s = &ts_scratch;
     if (hnsw_scratch_reserve(s, ix->count, efc) != 0) return -1;
     HQuery hq = {.index = ix, .q = nv, .dt = ix->distance_type, .exclude = node};
+    hq.sqq = hnsw_sq_query(ix, s, nv);
     size_t cur = (ep_level > level) ? hnsw_greedy(ix, nv, ix->distance_type, ep, level) : ep;
     size_t top = level < ep_level ? level : ep_level;
     size_t sel[2 * GV_HNSW_MAX_M];
 
     GV_HNSWPair *seeds = s->aux;
     seeds[0].id = cur;
-    seeds[0].d = hnsw_cmp(ix, nv, HVEC(ix, cur), ix->distance_type);
+    seeds[0].d = hq_dist(&hq, cur);
     size_t nseeds = 1;
     for (size_t lc = top + 1; lc-- > 0; ) {
         size_t rn = 0;
+        if (hq.sqq && lc < top)
+            for (size_t i = 0; i < nseeds; ++i) seeds[i].d = hq_dist(&hq, seeds[i].id);
         if (hnsw_search_layer(&hq, s, lc, seeds, nseeds, efc, &rn) != 0) return -1;
         if (rn == 0) continue;
         memcpy(seeds, s->res, rn * sizeof(GV_HNSWPair));
         nseeds = rn;
+        if (hq.sqq) hnsw_exact(ix, nv, seeds, nseeds);
         qsort(seeds, nseeds, sizeof(GV_HNSWPair), pair_cmp);
         size_t max_n = max_nb_at_level(ix, lc);
         size_t sn = hnsw_select(ix, seeds, nseeds, ix->M < max_n ? ix->M : max_n, node, sel);
@@ -617,6 +672,8 @@ void *gv_hnsw_create(size_t dimension, const GV_HNSWConfig *config, GV_SoAStorag
     index->acorn_hops = (config && config->acorn_hops > 0 && config->acorn_hops <= 2) ? config->acorn_hops : 1;
     index->distance_type = config ? config->distance_type : GV_DISTANCE_EUCLIDEAN;
     if ((unsigned)index->distance_type > (unsigned)GV_DISTANCE_JACCARD) index->distance_type = GV_DISTANCE_EUCLIDEAN;
+    index->sq_mode = config ? config->sq8 : 0;
+    index->sq_kernel = gv_sq8_kernel();
     index->rand_seed = 0x9e3779b9u; /* fixed: identical inserts build identical graphs */
     index->entry_point = SIZE_MAX;
     index->count = 0;
@@ -694,6 +751,7 @@ int gv_hnsw_get_config(const void *index_ptr, GV_HNSWConfig *out) {
     out->use_acorn = index->use_acorn;
     out->acorn_hops = index->acorn_hops;
     out->distance_type = index->distance_type;
+    out->sq8 = index->sq_mode;
     return 0;
 }
 
@@ -710,6 +768,11 @@ static int hnsw_grow_nodes(GV_HNSWIndex *index, size_t total) {
     size_t *new_off = (size_t *)gv_realloc(index->offsets, new_cap * sizeof(size_t));
     if (!new_off) return -1;
     index->offsets = new_off;
+    if (index->sq) {
+        uint8_t *nsq = (uint8_t *)gv_realloc(index->sq, new_cap * index->dimension);
+        if (!nsq) return -1;
+        index->sq = nsq;
+    }
     index->nodes_capacity = new_cap;
     return 0;
 }
@@ -776,6 +839,106 @@ static int hnsw_map_vec(GV_HNSWIndex *index, size_t vi, size_t node) {
     return 0;
 }
 
+#define GV_HNSW_SQ_TRAIN 4096u
+#define GV_HNSW_SQ_SAMPLE 65536u
+#define GV_HNSW_SQ_MIN_DIM 64u
+
+/** @brief 1 when @p ix should walk its graph on 8-bit codes. */
+static int hnsw_sq_wanted(const GV_HNSWIndex *ix) {
+    if (ix->sq_mode < 0 || ix->use_binary_quant || ix->distance_type != GV_DISTANCE_EUCLIDEAN) return 0;
+    return ix->sq_mode > 0 || ix->dimension >= GV_HNSW_SQ_MIN_DIM;
+}
+
+/** @brief Write node @p node's code from its float vector. */
+static void hnsw_sq_encode(GV_HNSWIndex *ix, size_t node) {
+    const float *v = HVEC(ix, node);
+    uint8_t *c = ix->sq + node * ix->dimension;
+    for (size_t j = 0; j < ix->dimension; ++j) {
+        float x = (v[j] - ix->sq_lo[j]) * ix->sq_inv[j] + 0.5f;
+        c[j] = x <= 0.0f ? 0 : x >= 255.0f ? 255 : (uint8_t)x;
+    }
+}
+
+typedef struct {
+    GV_HNSWIndex *ix;
+    size_t from, to;
+} SQRange;
+
+/** @brief Encode a node range on a worker thread. */
+static void *hnsw_sq_encode_run(void *arg) {
+    SQRange *r = (SQRange *)arg;
+    for (size_t i = r->from; i < r->to; ++i) hnsw_sq_encode(r->ix, i);
+    return NULL;
+}
+
+/** @brief Install codes with origin @p lo and scale @p inv (dim floats each, taken), encode every node, then publish. */
+static int hnsw_sq_apply(GV_HNSWIndex *ix, float *lo) {
+    size_t dim = ix->dimension, n = ix->count;
+    uint8_t *sq = (uint8_t *)gv_alloc((ix->nodes_capacity ? ix->nodes_capacity : 1) * dim);
+    if (!sq) {
+        gv_free(lo);
+        return -1;
+    }
+    float *inv = lo + dim, *w = lo + 2 * dim;
+    for (size_t j = 0; j < dim; ++j) {
+        if (!isfinite(lo[j]) || !isfinite(inv[j]) || inv[j] < 0.0f) lo[j] = inv[j] = 0.0f;
+        w[j] = inv[j] > 0.0f ? 1.0f / (inv[j] * inv[j]) : 0.0f;
+    }
+    gv_free(ix->sq);
+    gv_free(ix->sq_lo);
+    ix->sq = sq;
+    ix->sq_lo = lo;
+    ix->sq_inv = inv;
+    ix->sq_w = w;
+    size_t threads = n >= GV_HNSW_SQ_SAMPLE ? 8 : 1;
+    pthread_t th[8];
+    SQRange rg[8];
+    size_t spawned = 0;
+    for (size_t t = 0; t < threads; ++t) rg[t] = (SQRange){ix, n * t / threads, n * (t + 1) / threads};
+    for (size_t t = 1; t < threads; ++t) {
+        if (pthread_create(&th[spawned], NULL, hnsw_sq_encode_run, &rg[t]) == 0) spawned++;
+        else hnsw_sq_encode_run(&rg[t]);
+    }
+    hnsw_sq_encode_run(&rg[0]);
+    for (size_t t = 0; t < spawned; ++t) pthread_join(th[t], NULL);
+    __atomic_store_n(&ix->sq_ready, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/** @brief Fit per-dimension code ranges on a node sample and install them. */
+static int hnsw_sq_train(GV_HNSWIndex *ix) {
+    size_t dim = ix->dimension, n = ix->count;
+    if (n == 0 || !hnsw_sq_wanted(ix)) return 0;
+    float *lo = (float *)gv_alloc(3 * dim * sizeof(float));
+    float *hi = (float *)gv_alloc(dim * sizeof(float));
+    if (!lo || !hi) {
+        gv_free(lo);
+        gv_free(hi);
+        return -1;
+    }
+    for (size_t j = 0; j < dim; ++j) {
+        lo[j] = INFINITY;
+        hi[j] = -INFINITY;
+    }
+    size_t step = n > GV_HNSW_SQ_SAMPLE ? n / GV_HNSW_SQ_SAMPLE : 1;
+    for (size_t i = 0; i < n; i += step) {
+        const float *v = HVEC(ix, i);
+        for (size_t j = 0; j < dim; ++j) {
+            if (!isfinite(v[j])) continue;
+            if (v[j] < lo[j]) lo[j] = v[j];
+            if (v[j] > hi[j]) hi[j] = v[j];
+        }
+    }
+    float *inv = lo + dim;
+    for (size_t j = 0; j < dim; ++j) {
+        float span = hi[j] - lo[j];
+        inv[j] = isfinite(span) && span > 0.0f ? 255.0f / span : 0.0f;
+        if (!isfinite(lo[j])) lo[j] = 0.0f;
+    }
+    gv_free(hi);
+    return hnsw_sq_apply(ix, lo);
+}
+
 /** Initialise node @p node_idx for storage row @p vi at @p level (no links yet). */
 static int hnsw_init_node(GV_HNSWIndex *index, size_t node_idx, size_t vi, size_t level) {
     index->nodes[node_idx].vector_index = vi;
@@ -784,6 +947,7 @@ static int hnsw_init_node(GV_HNSWIndex *index, size_t node_idx, size_t vi, size_
     index->nodes[node_idx].level = level;
     index->nodes[node_idx].deleted = 0;
     if (index->nodes[node_idx].vec == NULL) return -1;
+    if (index->sq_ready) hnsw_sq_encode(index, node_idx);
     if (index->use_binary_quant) {
         index->nodes[node_idx].binary_vector = binary_quantize(index->nodes[node_idx].vec, index->dimension);
         if (!index->nodes[node_idx].binary_vector) return -1;
@@ -835,6 +999,7 @@ static int hnsw_reserve_node(GV_HNSWIndex *index, size_t vector_index, size_t *o
     }
     index->count = node_idx + 1;
     *out_node = node_idx;
+    if (!index->sq_ready && index->count >= GV_HNSW_SQ_TRAIN) (void)hnsw_sq_train(index);
     return 0;
 }
 
@@ -1181,6 +1346,8 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
         hnsw_scan_unlinked(&hq, s, ef, &rn);
     } else {
         size_t cur = hnsw_greedy(index, query, distance_type, entry, 0);
+        if (distance_type == index->distance_type) hq.sqq = hnsw_sq_query(index, s, query);
+        if (hq.sqq) exact = 0;
         if (index->use_binary_quant) {
             qbin = binary_quantize(query, index->dimension);
             if (!qbin) return -1;
@@ -1197,6 +1364,10 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
 
     GV_HNSWPair *sorted = s->aux;
     memcpy(sorted, s->res, rn * sizeof(GV_HNSWPair));
+    if (hq.sqq) {
+        hnsw_exact(index, query, sorted, rn);
+        exact = 1;
+    }
     qsort(sorted, rn, sizeof(GV_HNSWPair), pair_cmp);
     if (!exact) {
         size_t rr = index->quant_rerank > k ? index->quant_rerank : k;
@@ -1285,6 +1456,7 @@ int gv_hnsw_build_parallel(void *index_ptr, size_t num_threads) {
     gv_hnsw_ep_store(index, 0);
     __atomic_store_n(&index->n_unlinked, N - 1, __ATOMIC_RELEASE);
     hnsw_floor_lower(index, 1);
+    if (N >= GV_HNSW_SQ_TRAIN) (void)hnsw_sq_train(index);
 
     size_t seed = N < GV_HNSW_SERIAL_SEED ? N : GV_HNSW_SERIAL_SEED;
     int rc = 0;
@@ -1326,6 +1498,8 @@ void gv_hnsw_destroy(void *index_ptr) {
         gv_aligned_free(index->link_mu);
     }
     gv_free(index->node_of_vec);
+    gv_free(index->sq);
+    gv_free(index->sq_lo);
     gv_free(index);
 }
 
@@ -1382,6 +1556,7 @@ int gv_hnsw_update(void *index_ptr, size_t node_index, const float *new_data, si
             binary_vector_destroy(index->nodes[node_index].binary_vector);
         index->nodes[node_index].binary_vector = nbv;
     }
+    if (index->sq_ready) hnsw_sq_encode(index, node_index);
     if (index->count == 1) return 0;
 
     size_t level = index->nodes[node_index].level;
@@ -1473,6 +1648,11 @@ static int hnsw_save_sections(const GV_HNSWIndex *index, FILE *out) {
         if (n > rows - r) n = rows - r;
         if (write_floats(out, run, n * index->dimension) != 0) return -1;
     }
+    int ready = __atomic_load_n(&index->sq_ready, __ATOMIC_ACQUIRE);
+    if (write_u32(out, (uint32_t)index->sq_mode) != 0 || write_u32(out, (uint32_t)ready) != 0) return -1;
+    if (ready && (write_floats(out, index->sq_lo, index->dimension) != 0 ||
+                  write_floats(out, index->sq_inv, index->dimension) != 0))
+        return -1;
     return 0;
 }
 
@@ -1577,7 +1757,7 @@ static int hnsw_map_rows(GV_SoAStorage *st, FILE *in, size_t rows) {
 }
 
 /** @brief Load a format 4 body (see hnsw_save_sections) into the empty index @p h. */
-static int hnsw_load_sections(GV_HNSWIndex *h, FILE *in, size_t count, size_t rows) {
+static int hnsw_load_sections(GV_HNSWIndex *h, FILE *in, size_t count, size_t rows, uint32_t fmt) {
     GV_SoAStorage *st = h->soa_storage;
     size_t base = soa_storage_count(st), dim = h->dimension;
     int rc = -1;
@@ -1666,6 +1846,21 @@ static int hnsw_load_sections(GV_HNSWIndex *h, FILE *in, size_t count, size_t ro
         size_t vi = base + r;
         if (vi >= h->node_of_vec_cap || h->node_of_vec[vi] == SIZE_MAX) soa_storage_mark_deleted(st, vi);
     }
+    if (fmt >= 5) {
+        uint32_t mode = 0, ready = 0;
+        if (read_u32(in, &mode) != 0 || read_u32(in, &ready) != 0 || ready > 1) goto out;
+        h->sq_mode = (int32_t)mode < 0 ? -1 : (int32_t)mode > 0 ? 1 : 0;
+        if (ready) {
+            float *lo = (float *)gv_alloc(3 * dim * sizeof(float));
+            if (!lo) goto out;
+            if (read_floats(in, lo, dim) != 0 || read_floats(in, lo + dim, dim) != 0) {
+                gv_free(lo);
+                goto out;
+            }
+            if (count > 0 && hnsw_sq_wanted(h) && hnsw_sq_apply(h, lo) != 0) goto out;
+            if (!h->sq_lo) gv_free(lo);
+        }
+    }
     rc = 0;
 
 out:
@@ -1733,7 +1928,7 @@ int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
     GV_HNSWIndex *hnsw = (GV_HNSWIndex *)idx;
 
     if (modern && fmt >= 4) {
-        if (hnsw_load_sections(hnsw, in, (size_t)count, (size_t)rows) != 0) {
+        if (hnsw_load_sections(hnsw, in, (size_t)count, (size_t)rows, fmt) != 0) {
             gv_hnsw_destroy(idx);
             return -1;
         }
@@ -1818,6 +2013,7 @@ finish:
         if (hnsw->nodes[i].level > hnsw->nodes[hnsw->entry_point].level) hnsw->entry_point = i;
     }
     hnsw_floor_advance(hnsw);
+    if (!hnsw->sq_ready && hnsw->count >= GV_HNSW_SQ_TRAIN) (void)hnsw_sq_train(hnsw);
     *index_ptr = idx;
     return 0;
 

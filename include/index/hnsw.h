@@ -27,6 +27,7 @@ typedef struct {
     int use_acorn;         /**< Filtered search also expands through filtered-out neighbours (default: 0) */
     size_t acorn_hops;     /**< ACORN ef multiplier is acorn_hops + 1 (1-2; default: 1) */
     GV_DistanceType distance_type; /**< Distance metric for construction (default: EUCLIDEAN) */
+    int sq8;               /**< Walk the graph on 8-bit codes and rerank exactly: 0 auto (Euclidean, dim >= 64), 1 on, -1 off */
 } GV_HNSWConfig;
 
 /**

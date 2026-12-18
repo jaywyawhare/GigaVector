@@ -449,7 +449,7 @@ static int test_hnsw_update_relinks(void) {
     }
     float moved[8];
     for (size_t d = 0; d < dim; ++d) moved[d] = 20.0f + 0.01f * (float)d;
-    ASSERT(gv_hnsw_update_by_vector_index(idx, 5, moved, dim) == 0, "update: move row 5 into the far cluster");
+    ASSERT(gv_hnsw_update_by_vector_index(idx, 5, moved, dim) == 0, "update: move row 5 into the probe cluster");
     GV_Vector q = {.dimension = dim, .data = moved, .metadata = NULL};
     GV_SearchResult res[1];
     int got = gv_hnsw_search(idx, &q, 1, res, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
@@ -649,6 +649,113 @@ static int test_hnsw_format4_mapped_and_copied(void) {
     return 0;
 }
 
+/** @brief Exact top-@p k row ids of @p q over @p n rows. */
+static void brute_topk(const float *rows, size_t n, size_t dim, const float *q, size_t k, size_t *out) {
+    float best[16];
+    for (size_t j = 0; j < k; ++j) best[j] = INFINITY;
+    for (size_t i = 0; i < n; ++i) {
+        float d = 0.0f;
+        for (size_t j = 0; j < dim; ++j) d += (rows[i * dim + j] - q[j]) * (rows[i * dim + j] - q[j]);
+        if (d >= best[k - 1]) continue;
+        size_t at = k - 1;
+        while (at > 0 && best[at - 1] > d) {
+            best[at] = best[at - 1];
+            out[at] = out[at - 1];
+            at--;
+        }
+        best[at] = d;
+        out[at] = i;
+    }
+}
+
+/** 8-bit traversal: recall near the float graph, exact distances, stable across save/load, update and insert. */
+static int test_hnsw_sq8(void) {
+    enum { DIM = 96, N = 6000, NQ = 40, K = 10, CL = 20 };
+    float *rows = (float *)malloc(sizeof(float) * N * DIM);
+    float *cent = (float *)malloc(sizeof(float) * CL * DIM);
+    float *qs = (float *)malloc(sizeof(float) * NQ * DIM);
+    ASSERT(rows && cent && qs, "sq8: alloc");
+    unsigned int seed = 11;
+    fill_random(cent, CL * DIM, &seed);
+    for (size_t i = 0; i < N; ++i) {
+        fill_random(rows + i * DIM, DIM, &seed);
+        for (size_t j = 0; j < DIM; ++j) rows[i * DIM + j] = cent[(i % CL) * DIM + j] + 0.2f * rows[i * DIM + j];
+    }
+    for (size_t q = 0; q < NQ; ++q) {
+        fill_random(qs + q * DIM, DIM, &seed);
+        for (size_t j = 0; j < DIM; ++j) qs[q * DIM + j] = rows[(q * 131) * DIM + j] + 0.05f * qs[q * DIM + j];
+    }
+    double recall[2] = {0, 0};
+    int modes[2] = {1, -1};
+    char path[256];
+    if (gv_test_make_temp_path(path, sizeof(path), "gv_hnsw_sq8", ".bin") != 0) return 0;
+    for (int m = 0; m < 2; ++m) {
+        GV_SoAStorage *st = soa_storage_create(DIM, N);
+        for (size_t i = 0; i < N; ++i) ASSERT(soa_storage_add(st, rows + i * DIM, NULL) == i, "sq8: add row");
+        GV_HNSWConfig cfg = {0};
+        cfg.M = 16;
+        cfg.efConstruction = 100;
+        cfg.sq8 = modes[m];
+        void *idx = gv_hnsw_create(DIM, &cfg, st);
+        ASSERT(idx != NULL && gv_hnsw_build_parallel(idx, 4) == 0, "sq8: build");
+        GV_HNSWConfig got = {0};
+        ASSERT(gv_hnsw_get_config(idx, &got) == 0 && got.sq8 == modes[m], "sq8: config round trip");
+        size_t hits = 0, ids[NQ][K];
+        for (size_t q = 0; q < NQ; ++q) {
+            GV_SearchResult r[K];
+            size_t truth[K];
+            int n = gv_hnsw_search_ids(idx, qs + q * DIM, DIM, K, 64, GV_DISTANCE_EUCLIDEAN, NULL, r);
+            ASSERT(n == K, "sq8: full result list");
+            brute_topk(rows, N, DIM, qs + q * DIM, K, truth);
+            for (int a = 0; a < n; ++a) {
+                ids[q][a] = r[a].id;
+                for (int b = 0; b < K; ++b) hits += r[a].id == truth[b];
+            }
+            float exact = 0.0f;
+            for (size_t j = 0; j < DIM; ++j) {
+                float e = rows[r[0].id * DIM + j] - qs[q * DIM + j];
+                exact += e * e;
+            }
+            ASSERT(fabsf(r[0].distance - sqrtf(exact)) < 1e-3f, "sq8: reported distances are exact");
+        }
+        recall[m] = (double)hits / (NQ * K);
+        if (m == 0) {
+            FILE *f = fopen(path, "wb");
+            ASSERT(f && gv_hnsw_save(idx, f, 7) == 0, "sq8: save");
+            fclose(f);
+            GV_SoAStorage *st2 = soa_storage_create(DIM, 0);
+            void *loaded = load_fmt4(path, NULL, 0, DIM, st2);
+            ASSERT(loaded != NULL, "sq8: load");
+            for (size_t q = 0; q < NQ; ++q) {
+                GV_SearchResult r[K];
+                int n = gv_hnsw_search_ids(loaded, qs + q * DIM, DIM, K, 64, GV_DISTANCE_EUCLIDEAN, NULL, r);
+                ASSERT(n == K, "sq8: loaded result count");
+                for (int a = 0; a < n; ++a) ASSERT(r[a].id == ids[q][a], "sq8: same hits after reload");
+            }
+            float probe[DIM];
+            for (size_t j = 0; j < DIM; ++j) probe[j] = rows[4000 * DIM + j] + 0.01f;
+            ASSERT(gv_hnsw_update_by_vector_index(loaded, 17, probe, DIM) == 0, "sq8: update");
+            GV_SearchResult r[K];
+            ASSERT(gv_hnsw_search_ids(loaded, probe, DIM, 1, 64, GV_DISTANCE_EUCLIDEAN, NULL, r) == 1 &&
+                   r[0].id == 17 && r[0].distance < 1e-4f, "sq8: updated row found by its new vector");
+            for (size_t j = 0; j < DIM; ++j) probe[j] = rows[2500 * DIM + j] - 0.01f;
+            ASSERT(gv_hnsw_insert_raw(loaded, probe, DIM) == 0, "sq8: insert after load");
+            ASSERT(gv_hnsw_search_ids(loaded, probe, DIM, 1, 64, GV_DISTANCE_EUCLIDEAN, NULL, r) == 1 &&
+                   r[0].id == N && r[0].distance < 1e-4f, "sq8: inserted row found");
+            gv_hnsw_destroy(loaded);
+            soa_storage_destroy(st2);
+            remove(path);
+        }
+        gv_hnsw_destroy(idx);
+        soa_storage_destroy(st);
+    }
+    ASSERT(recall[0] >= 0.9 && recall[0] >= recall[1] - 0.05, "sq8: recall holds against the float graph");
+    free(rows);
+    free(cent);
+    free(qs);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_hnsw_basic_insert_search();
@@ -670,6 +777,7 @@ int main(void) {
     rc |= test_hnsw_large_m_and_filtered_metric();
     rc |= test_hnsw_binary_quant_exact_distances();
     rc |= test_hnsw_save_load_keeps_ids();
+    rc |= test_hnsw_sq8();
     return rc;
 }
 
