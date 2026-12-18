@@ -23,6 +23,7 @@
 #include "core/memory.h"
 #include "core/log.h"
 #include "core/utils.h"
+#include "core/compat.h"
 #include "core/sim_time.h"
 
 #include "storage/database.h"
@@ -89,7 +90,7 @@ int db_hnsw_link_slots(GV_Database *db, const size_t *slots, size_t n) {
 
 /** @brief Linker thread count: all CPUs but two, leaving room for foreground queries. */
 static size_t db_linker_threads(void) {
-    long c = sysconf(_SC_NPROCESSORS_ONLN);
+    long c = gv_get_cpu_count();
     return c > 3 ? (size_t)c - 2 : 1;
 }
 
@@ -680,6 +681,7 @@ static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t
             seqs[staged[j]] = 0;
         }
     }
+    /* cppcheck-suppress uninitvar */
     db_hnsw_link_later(db, link, nlink);
     return ok;
 }

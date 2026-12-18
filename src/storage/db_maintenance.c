@@ -25,6 +25,7 @@ typedef SSIZE_T ssize_t;
 #include "core/memory.h"
 #include "core/log.h"
 #include "core/utils.h"
+#include "core/compat.h"
 #include "storage/database.h"
 #include "storage/db_internal.h"
 #include "storage/tiered_storage.h"
@@ -476,12 +477,8 @@ static int db_compact_remap_id_cb(const char *id, size_t old_index, void *vctx) 
 
 /** @brief Worker count for the post-compaction HNSW rebuild. */
 static size_t db_compact_threads(void) {
-#if defined(_SC_NPROCESSORS_ONLN)
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = gv_get_cpu_count();
     return n > 0 ? (size_t)n : 1;
-#else
-    return 4;
-#endif
 }
 
 /** @brief Build a fresh index of the database's type over the compacted @p soa (old index untouched). */

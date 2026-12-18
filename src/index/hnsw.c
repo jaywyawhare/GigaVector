@@ -23,6 +23,7 @@
 #include "specialized/binary_quant.h"
 #include "storage/soa_storage.h"
 #include "core/utils.h"
+#include "core/compat.h"
 
 #define GV_HNSW_MAGIC 0x57534E48u
 #define GV_HNSW_FORMAT 5u
@@ -1199,7 +1200,7 @@ static void link_job_run_one(LinkJob *job) {
 /** @brief Run @p job on up to @p num_threads threads (0 = one per CPU), at most one per 16 items. */
 static void link_job_run(LinkJob *job, size_t num_threads) {
     if (num_threads == 0) {
-        long c = sysconf(_SC_NPROCESSORS_ONLN);
+        long c = gv_get_cpu_count();
         num_threads = c > 0 ? (size_t)c : 1;
     }
     if (num_threads > 64) num_threads = 64;
@@ -1601,6 +1602,7 @@ static int write_i32s(FILE *out, const int32_t *v, size_t n) {
     while (n > 0) {
         size_t k = n < sizeof(buf) / 4 ? n : sizeof(buf) / 4;
         for (size_t j = 0; j < k; ++j) gv_put_u32(buf + 4 * j, (uint32_t)gv_hnsw_nb_load(&v[j]));
+        /* cppcheck-suppress uninitvar */
         if (fwrite(buf, 4, k, out) != k) return -1;
         v += k;
         n -= k;
