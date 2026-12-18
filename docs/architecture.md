@@ -53,8 +53,35 @@ typedef struct {
     int use_acorn;           // ACORN-style exploration for filtered search
     size_t acorn_hops;       // Exploration depth (1-2 hops)
     GV_DistanceType distance_type; // Metric used during construction (default: EUCLIDEAN)
+    int sq8;                 // 8-bit graph walk with exact rerank: 0 auto, 1 on, -1 off
 } GV_HNSWConfig;
 ```
+
+#### 8-bit graph walk
+
+At scale, HNSW search is limited by memory bandwidth, not compute: an ef=100 query at 768
+dimensions reads about 5 MB of float vectors, so on a laptop memory bus throughput stops growing
+after about 4 threads. For Euclidean indexes with 64 or more dimensions, the index therefore keeps an
+8-bit code per vector (one byte per dimension, with a per-dimension origin and step fitted on a
+sample of up to 65,536 vectors) and walks the graph on those codes. Every candidate in the final list
+is then re-scored with the float vector, so reported distances stay exact. Construction does the
+same: candidate search uses codes, and neighbor selection uses exact distances.
+
+The codes cost one byte per dimension (768 MB at 1M x 768). Because the float vectors are then
+only read to re-score candidates, a snapshot's mapped vector section is left file-backed and
+reclaimable instead of being copied into private memory. The code ranges are saved with the index
+(HNSW format 5), so a reloaded index walks the graph exactly as it did before the save; older
+snapshots fit new ranges when they load. Set `sq8 = -1` to walk the float vectors instead.
+
+At 200k x 768 on an i7-1255U (M=16, efConstruction=200, 12 threads), against hnswlib on the
+same data:
+
+| | hnswlib | float walk | 8-bit walk |
+|---|---|---|---|
+| Build | 100.7 s | 106.7 s | 55-67 s |
+| Recall@10, ef=50 / 100 | 0.991 / 0.9996 | 0.991 / 0.9996 | 0.987-0.991 / 0.9996 |
+| Latency, ef=100, one thread | 0.84 ms | 1.09 ms | 0.54 ms (0.41 ms pinned to a P-core) |
+| QPS, ef=100, 12 threads | 5,557 | 4,652 | 8,300-9,400 |
 
 #### Trade-offs
 
