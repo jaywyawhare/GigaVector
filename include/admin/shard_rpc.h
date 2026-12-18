@@ -9,14 +9,6 @@
  *
  * Wire format is a fixed binary frame; a cluster is assumed homogeneous
  * (matching float/size endianness), as is typical for internal DB RPC.
- *
- * Authentication: when the listener has a shared secret (config or the
- * GV_CLUSTER_SECRET environment variable) every search and membership request
- * runs a challenge-response: the server sends a random nonce, the client MACs
- * the request with HMAC-SHA256 over both nonces, and the server MACs its reply
- * the same way. Every raft frame must end with HMAC-SHA256(secret, preceding
- * bytes) or the link is dropped. A listener without a secret only starts when
- * allow_unauthenticated is set explicitly.
  */
 
 #ifndef GIGAVECTOR_GV_SHARD_RPC_H
@@ -41,23 +33,22 @@ typedef struct {
     uint16_t port;                  /**< Port to bind (0 = ephemeral). */
     const unsigned char *secret;    /**< Shared cluster secret; NULL falls back to GV_CLUSTER_SECRET. */
     size_t secret_len;              /**< Length of @c secret in bytes. */
-    int allow_unauthenticated;      /**< INSECURE opt-in: serve without any secret (default 0 refuses to start). */
-    uint32_t lane_idle_timeout_ms;  /**< Close a raft link that stays silent this long (0 = 60000). */
+    int allow_unauthenticated;      /**< INSECURE opt-in: serve without a secret. */
+    uint32_t lane_idle_timeout_ms;  /**< Raft link idle timeout (0 = 60000). */
 } GV_ShardRpcConfig;
 
-/** Client credentials for the *_auth calls; a NULL or empty secret falls back to GV_CLUSTER_SECRET. */
+/** Client credentials for the *_auth calls (empty secret = GV_CLUSTER_SECRET). */
 typedef struct {
     const unsigned char *secret;    /**< Shared cluster secret. */
     size_t secret_len;              /**< Length of @c secret in bytes. */
 } GV_ShardRpcAuth;
 
-/** @brief Fill @p cfg with defaults (loopback, ephemeral port, no secret, authentication required). */
+/** @brief Fill @p cfg with defaults (loopback, ephemeral port, auth required). */
 void shard_rpc_config_init(GV_ShardRpcConfig *cfg);
 
 /**
  * @brief Start a listener with explicit settings.
- * @return Server handle, or NULL on error or when no secret is available and
- *         allow_unauthenticated is not set.
+ * @return Server handle, or NULL on error or when no secret is available.
  */
 GV_ShardRpcServer *shard_rpc_serve_ex(GV_ShardManager *mgr, const GV_ShardRpcConfig *cfg);
 
@@ -66,9 +57,7 @@ GV_ShardRpcServer *shard_rpc_serve_ex(GV_ShardManager *mgr, const GV_ShardRpcCon
  *
  * A worker pool answers requests with shard_search() over @p mgr's local shards;
  * raft links get a dedicated thread each. Pass port 0 to bind an ephemeral port
- * (retrieve it with shard_rpc_server_port()). The secret comes from
- * GV_CLUSTER_SECRET; without it the call fails (use shard_rpc_serve_ex() with
- * allow_unauthenticated to opt out).
+ * (retrieve it with shard_rpc_server_port()). Requires GV_CLUSTER_SECRET.
  *
  * @return Server handle, or NULL on error.
  */

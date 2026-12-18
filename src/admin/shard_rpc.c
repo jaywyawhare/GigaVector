@@ -168,7 +168,7 @@ int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_
 #define SHARD_RPC_RESP_MAGIC 0x47565352u  /* "GVSR" search response */
 #define SHARD_RPC_MEM_MAGIC  0x47564D45u  /* "GVME" members request/response */
 #define SHARD_RPC_RAFT_MAGIC 0x47565254u
-#define SHARD_RPC_AUTH_MAGIC 0x47565341u  /* "GVSA" challenge-response request */
+#define SHARD_RPC_AUTH_MAGIC 0x47565341u  /**< "GVSA" challenge-response request. */
 #define SHARD_RPC_MAX_DIM    (1u << 20)
 #define SHARD_RPC_MAX_K      100000u
 #define SHARD_RPC_CONNECT_TIMEOUT_MS 3000u
@@ -751,8 +751,7 @@ void shard_rpc_server_stop(GV_ShardRpcServer *server) {
 /* ── client ───────────────────────────────────────────────────────────── */
 
 /**
- * @brief Connect and send the opening of a request: plain @p op, or the
- *        challenge-response preamble when a secret is available.
+ * @brief Connect and send @p op, or the challenge-response preamble when keyed.
  * @return Connected socket with @p c ready for the request body, or -1.
  */
 static int rpc_client_open(const char *host, uint16_t port, const GV_ShardRpcAuth *auth,

@@ -53,8 +53,8 @@ typedef struct {
     uint32_t election_timeout_ms;   /**< Election timeout. */
     uint32_t heartbeat_interval_ms; /**< Leader heartbeat interval. */
     size_t max_lag_entries;         /**< Max WAL entries before resync. */
-    const char *secret;             /**< Shared replication secret (copied; NULL = GV_REPL_SECRET env var). */
-    int allow_unauthenticated;      /**< Non-zero allows TCP replication without any secret (insecure). */
+    const char *secret;             /**< Shared secret (copied; NULL = GV_REPL_SECRET). */
+    int allow_unauthenticated;      /**< Allow TCP replication without a secret (insecure). */
 } GV_ReplicationConfig;
 
 /**
@@ -426,8 +426,7 @@ void replication_leader_state(const GV_ReplicationManager *mgr, uint64_t *wal_po
 /** Leader: term in which WAL entry @p entry_index was written (0 if unknown). */
 uint64_t replication_entry_term(const GV_ReplicationManager *mgr, uint64_t entry_index);
 
-/** @brief 0 if a follower at @p from whose entry from-1 has @p prev_term (0 = unknown)
- *  holds history this node never wrote, so streaming to it would diverge silently. */
+/** @brief Return 0 if a follower at @p from with @p prev_term holds history this node never wrote. */
 int replication_catchup_consistent(const GV_ReplicationManager *mgr, uint64_t from,
                                    uint64_t prev_term);
 /** Leader: step down if a follower reports a newer term than ours. */

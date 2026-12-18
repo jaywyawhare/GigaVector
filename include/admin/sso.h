@@ -84,9 +84,6 @@ typedef struct {
 /**
  * @brief Create an SSO manager.
  *
- * Every string field of @p config is copied, so the caller may free its
- * strings once this returns.
- *
  * @param config SSO configuration.
  * @return SSO manager instance, or NULL on error.
  */
@@ -127,11 +124,6 @@ int sso_get_auth_url(const GV_SSOManager *mgr, const char *state,
 
 /**
  * @brief Build the authorization URL like sso_get_auth_url, adding a nonce parameter.
- *
- * All query values are percent-encoded.  Pass the same @p nonce to
- * sso_exchange_code_nonce() so the returned id_token is bound to this login.
- * A NULL or empty @p nonce omits the parameter.
- *
  * @return 0 on success, -1 on error.
  */
 int sso_get_auth_url_nonce(const GV_SSOManager *mgr, const char *state,
@@ -152,9 +144,6 @@ GV_SSOToken *sso_exchange_code(GV_SSOManager *mgr, const char *auth_code);
 
 /**
  * @brief Exchange an authorization code and require the id_token nonce to equal @p expected_nonce.
- *
- * With @p expected_nonce NULL this behaves exactly like sso_exchange_code().
- *
  * @return SSO token, or NULL on error or nonce mismatch.  Free with sso_free_token().
  */
 GV_SSOToken *sso_exchange_code_nonce(GV_SSOManager *mgr, const char *auth_code,
@@ -163,12 +152,7 @@ GV_SSOToken *sso_exchange_code_nonce(GV_SSOManager *mgr, const char *auth_code,
 /**
  * @brief Validate an existing token string (JWT or SAML assertion).
  *
- * For OIDC: verifies the signature (HS256 with client_secret or RS256 via
- * PEM/JWKS), then requires exp/nbf to be valid, iss to equal issuer_url,
- * aud (string or array) to contain client_id and azp, when present, to equal
- * client_id.  An OIDC manager without issuer_url and client_id rejects every
- * token.  For SAML: verifies the XML-DSig signature and reads claims only from
- * the single signed Assertion.
+ * OIDC checks signature, exp/nbf, iss, aud and azp; SAML checks the XML-DSig signature.
  *
  * @param mgr SSO manager.
  * @param token_string Raw token / assertion string.
@@ -178,10 +162,7 @@ GV_SSOToken *sso_exchange_code_nonce(GV_SSOManager *mgr, const char *auth_code,
 GV_SSOToken *sso_validate_token(GV_SSOManager *mgr, const char *token_string);
 
 /**
- * @brief Validate a token like sso_validate_token and, for OIDC, require its nonce claim to equal @p expected_nonce.
- *
- * @p expected_nonce NULL skips the nonce check; it is ignored for SAML.
- *
+ * @brief Validate a token like sso_validate_token, also requiring the OIDC nonce to equal @p expected_nonce.
  * @return SSO token, or NULL on error.  Free with sso_free_token().
  */
 GV_SSOToken *sso_validate_token_nonce(GV_SSOManager *mgr, const char *token_string,

@@ -219,7 +219,6 @@ static int test_start_stop(void) {
     int rc = stream_start(consumer);
     ASSERT(rc == 0, "stream_start should succeed");
 
-    /* The synthetic source thread may exit quickly - state could be RUNNING or STOPPED */
     GV_StreamState state = stream_get_state(consumer);
     ASSERT(state == GV_STREAM_RUNNING || state == GV_STREAM_STOPPED || state == GV_STREAM_ERROR,
            "state after start should be RUNNING, STOPPED, or ERROR");
@@ -248,12 +247,9 @@ static int test_pause_resume(void) {
     int rc = stream_start(consumer);
     ASSERT(rc == 0, "start");
 
-    /* The synthetic source thread may exit quickly, so pause/resume may or may not
-       transition states. We just verify no crash and valid return codes. */
     rc = stream_pause(consumer);
     /* rc == 0 means paused, non-zero means already stopped - both OK */
 
-    /* Pause takes effect at the next batch boundary; allow slow (sanitized) batches. */
     int waited = 0;
     GV_StreamState state;
     do {

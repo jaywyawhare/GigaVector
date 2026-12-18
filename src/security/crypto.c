@@ -680,18 +680,18 @@ int crypto_decrypt_cbc_legacy(const GV_CryptoKey *key,
 
 /** @brief Write a 32-bit little-endian length prefix; 0 on success. */
 static int file_write_len(FILE *fp, size_t len) {
-    unsigned char b[4] = { (unsigned char)len, (unsigned char)(len >> 8),
-                           (unsigned char)(len >> 16), (unsigned char)(len >> 24) };
+    uint8_t b[4];
+    gv_put_u32(b, (uint32_t)len);
     return fwrite(b, 1, 4, fp) == 4 ? 0 : -1;
 }
 
 /** @brief Read a 32-bit little-endian length prefix: 1 read, 0 clean EOF, -1 error. */
 static int file_read_len(FILE *fp, uint32_t *len) {
-    unsigned char b[4];
+    uint8_t b[4];
     size_t got = fread(b, 1, 4, fp);
     if (got == 0 && feof(fp)) return 0;
     if (got != 4) return -1;
-    *len = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    *len = gv_get_u32(b);
     return 1;
 }
 
@@ -721,8 +721,6 @@ int crypto_encrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
         ok = fwrite(hdr, 1, sizeof(hdr), fout) == sizeof(hdr);
     }
 
-    /* Each chunk's plaintext carries [file id][chunk index LE64][final flag], so the
-     * AEAD tag binds it to its file and position and the last chunk is marked. */
     size_t cur_len = ok ? fread(cur + FILE_CHUNK_HDR, 1, FILE_BUFFER_SIZE, fin) : 0;
     uint64_t index = 0;
     while (ok) {
@@ -730,7 +728,7 @@ int crypto_encrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
         if (ferror(fin)) { ok = 0; break; }
         int final = next_len == 0;
         memcpy(cur, file_id, FILE_ID_LEN);
-        for (int i = 0; i < 8; i++) cur[FILE_ID_LEN + i] = (unsigned char)(index >> (8 * i));
+        gv_put_u64(cur + FILE_ID_LEN, index);
         cur[FILE_ID_LEN + 8] = (unsigned char)final;
         size_t cipher_len = 0;
         if (crypto_encrypt(ctx, key, cur, FILE_CHUNK_HDR + cur_len, cipher, &cipher_len) != 0 ||
@@ -790,8 +788,7 @@ int crypto_decrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
             ok = 0;
             break;
         }
-        uint64_t index = 0;
-        for (int i = 0; i < 8; i++) index |= (uint64_t)plain[FILE_ID_LEN + i] << (8 * i);
+        uint64_t index = gv_get_u64(plain + FILE_ID_LEN);
         unsigned char final = plain[FILE_ID_LEN + 8];
         if (index != expect || final > 1) { ok = 0; break; }
         size_t data_len = plain_len - FILE_CHUNK_HDR;

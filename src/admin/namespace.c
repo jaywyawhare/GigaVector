@@ -336,7 +336,6 @@ GV_Namespace *namespace_create(GV_NamespaceManager *mgr, const GV_NamespaceConfi
 
     pthread_rwlock_wrlock(&mgr->rwlock);
 
-    /* A deleted namespace still referenced keeps its files until the last release. */
     if (find_namespace_any(mgr, config->name, 1)) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return NULL;
@@ -419,7 +418,6 @@ void namespace_release(GV_Namespace *ns) {
     if (!ns) return;
     if (atomic_fetch_sub_explicit(&ns->refcount, 1, memory_order_acq_rel) != 1) return;
 
-    /* Last reference of a deleted namespace: close before unlinking, then drop the slot. */
     GV_NamespaceManager *mgr = ns->mgr;
     if (ns->db) {
         db_close(ns->db);

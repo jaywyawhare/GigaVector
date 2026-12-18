@@ -568,8 +568,6 @@ int typed_value_serialize(const GV_TypedValue *value, uint8_t **buf, size_t *len
 
 static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_TypedValue *out, size_t depth);
 
-static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_TypedValue *out, size_t depth);
-
 /** @brief Decode one value; on failure @p out may hold a partial value for the caller to free. */
 static int deserialize_value_impl(const uint8_t *buf, size_t len, size_t *pos, GV_TypedValue *out,
                                   size_t depth) {

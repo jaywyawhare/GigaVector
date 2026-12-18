@@ -435,7 +435,6 @@ int shard_migrate_vector_at(GV_ShardManager *mgr, uint32_t from_shard, uint32_t 
     GV_Database *from_db, *to_db;
     if (lookup_migration_dbs(mgr, from_shard, to_shard, &from_db, &to_db) != 0) return -1;
 
-    /* migrate_mutex serializes movers so one slot is never copied twice; searches only need rwlock. */
     pthread_mutex_lock(&mgr->migrate_mutex);
     int rc = -1;
     if (database_is_deleted(from_db, vector_index) == 0) {
@@ -447,7 +446,7 @@ int shard_migrate_vector_at(GV_ShardManager *mgr, uint32_t from_shard, uint32_t 
     return rc;
 }
 
-/** @brief Move up to @p count live vectors, newest slot first; stops early when the cancel generation moves past @p gen. */
+/** @brief Move up to @p count live vectors, newest slot first, until cancel generation passes @p gen. */
 static int migrate_vectors_gen(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to_shard,
                                size_t count, int check_cancel, uint64_t gen) {
     GV_Database *from_db, *to_db;

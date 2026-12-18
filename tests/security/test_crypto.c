@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include "security/crypto.h"
+#include "core/utils.h"
 #include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
@@ -192,8 +193,7 @@ static int spew(const char *path, const unsigned char *buf, size_t len) {
 static size_t frame_offsets(const unsigned char *buf, size_t len, size_t *offs, size_t max) {
     size_t n = 0, pos = 21;
     while (pos + 4 <= len && n < max) {
-        uint32_t clen = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1] << 8) |
-                        ((uint32_t)buf[pos + 2] << 16) | ((uint32_t)buf[pos + 3] << 24);
+        uint32_t clen = gv_get_u32(buf + pos);
         offs[n++] = pos;
         pos += 4 + clen;
     }

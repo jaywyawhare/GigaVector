@@ -23,7 +23,7 @@ struct GV_Database;
 typedef struct GV_Database GV_Database;
 
 /**
- * @brief Index type of a namespace; values are identical to GV_IndexType (storage/database.h).
+ * @brief Index type of a namespace; values match GV_IndexType.
  */
 typedef enum {
     GV_NS_INDEX_KDTREE = 0,
@@ -86,8 +86,6 @@ GV_NamespaceManager *namespace_manager_create(const char *base_path);
 /**
  * @brief Destroy a namespace manager and all namespaces.
  *
- * Every handle from namespace_acquire() must have been released first.
- *
  * @param mgr Namespace manager instance (safe to call with NULL).
  */
 void namespace_manager_destroy(GV_NamespaceManager *mgr);
@@ -102,10 +100,7 @@ void namespace_manager_destroy(GV_NamespaceManager *mgr);
 GV_Namespace *namespace_create(GV_NamespaceManager *mgr, const GV_NamespaceConfig *config);
 
 /**
- * @brief Get an existing namespace by name without taking a reference.
- *
- * The handle is borrowed: it is valid only until namespace_delete() of the same
- * name. Code that may race with a delete must use namespace_acquire() instead.
+ * @brief Get an existing namespace by name; borrowed until namespace_delete(), see namespace_acquire().
  *
  * @param mgr Namespace manager.
  * @param name Namespace name.
@@ -114,7 +109,7 @@ GV_Namespace *namespace_create(GV_NamespaceManager *mgr, const GV_NamespaceConfi
 GV_Namespace *namespace_get(GV_NamespaceManager *mgr, const char *name);
 
 /**
- * @brief Look up a namespace and take a reference that keeps it alive across a concurrent delete.
+ * @brief Look up a namespace and take a reference that survives a concurrent delete.
  *
  * @param mgr Namespace manager.
  * @param name Namespace name.
@@ -123,7 +118,7 @@ GV_Namespace *namespace_get(GV_NamespaceManager *mgr, const char *name);
 GV_Namespace *namespace_acquire(GV_NamespaceManager *mgr, const char *name);
 
 /**
- * @brief Drop a reference from namespace_acquire(); the last one of a deleted namespace closes it and removes its files.
+ * @brief Drop a reference from namespace_acquire().
  *
  * @param ns Handle from namespace_acquire() (NULL is a no-op).
  */
@@ -131,10 +126,6 @@ void namespace_release(GV_Namespace *ns);
 
 /**
  * @brief Delete a namespace and all its data.
- *
- * The namespace disappears from lookups immediately. Its database is closed and
- * its files (.gvdb, .wal, .lock, .manifest.json) removed once the last acquired
- * reference is released; until then the name cannot be re-created.
  *
  * @param mgr Namespace manager.
  * @param name Namespace name.

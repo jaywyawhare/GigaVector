@@ -56,7 +56,7 @@ typedef struct {
 typedef struct {
     uint64_t seq;
     int skip;
-    GV_CDCEvent ev;                 /* owns vector_data and metadata_json */
+    GV_CDCEvent ev;                 /**< Owns vector_data and metadata_json. */
 } CDCOwnedEvent;
 
 typedef struct {
@@ -69,11 +69,11 @@ struct GV_CDCStream {
     CDCRingEntry *ring;
     size_t ring_size;
     size_t head;                    /* next write position */
-    uint64_t next_sequence;         /* next sequence to become visible */
-    uint64_t next_reserve;          /* next sequence handed out by cdc_reserve */
-    CDCEventList pending;           /* reserved events waiting for earlier sequences, sorted */
-    CDCEventList outbox;            /* visible events awaiting persistence / callbacks, in order */
-    int delivering;                 /* 1 while one thread drains the outbox */
+    uint64_t next_sequence;         /**< Next sequence to become visible. */
+    uint64_t next_reserve;          /**< Next sequence handed out by cdc_reserve. */
+    CDCEventList pending;           /**< Reserved events waiting for earlier sequences, sorted. */
+    CDCEventList outbox;            /**< Visible events awaiting persistence and callbacks. */
+    int delivering;                 /**< 1 while one thread drains the outbox. */
 
     CDCSubscriber subscribers[MAX_SUBSCRIBERS];
 
@@ -332,11 +332,8 @@ int cdc_publish_reserved(GV_CDCStream *stream, uint64_t seq, const GV_CDCEvent *
         size_t at = stream->pending.count;
         while (at > 0 && stream->pending.items[at - 1].seq > seq) at--;
         if (cdc_list_insert(&stream->pending, at, &e) != 0) {
-            /* Out of memory: keep the sequence gap-free by publishing a skip marker in place. */
             cdc_owned_free(&e);
             e.skip = 1;
-            e.ev.vector_data = NULL;
-            e.ev.metadata_json = NULL;
             while (cdc_list_insert(&stream->pending, at, &e) != 0) {
                 pthread_mutex_unlock(&stream->mutex);
                 sched_yield();

@@ -1,10 +1,6 @@
 /**
  * @file streaming.c
  * @brief Streaming ingestion implementation.
- *
- * GV_STREAM_KAFKA uses librdkafka and exists only in builds with HAVE_RDKAFKA.
- * GV_STREAM_TEST_SYNTHETIC generates deterministic vectors for tests. Every other
- * source, or a Kafka source that cannot be configured, is rejected by stream_create.
  */
 
 #include "admin/streaming.h"
@@ -171,8 +167,7 @@ static void stream_count(GV_StreamConsumer *consumer, size_t bytes, int outcome)
 }
 
 /**
- * @brief One batch of the test-only synthetic source: deterministic vectors -> handler ->
- * extractor -> db_add_vector. Runs without the consumer mutex except for stats updates.
+ * @brief Ingest one batch of the test-only synthetic source.
  * @return 0 to keep running, -1 on a fatal error.
  */
 static int stream_process_synthetic_batch(GV_StreamConsumer *consumer) {
@@ -229,11 +224,7 @@ static int stream_process_synthetic_batch(GV_StreamConsumer *consumer) {
 
 #ifdef HAVE_RDKAFKA
 /**
- * @brief Poll and ingest one Kafka batch without holding the consumer mutex.
- *
- * Offsets are stored only for messages that were ingested or permanently rejected. On an insert
- * failure the batch stops, nothing at or after that message is stored, and the partition is
- * rewound to it so it is redelivered on the next batch.
+ * @brief Poll and ingest one Kafka batch, rewinding to the first failed insert.
  * @return 0 to keep running, 1 to back off after an insert failure, -1 on a fatal error.
  */
 static int stream_process_kafka_batch(GV_StreamConsumer *consumer) {
@@ -390,8 +381,7 @@ static int kafka_conf_set(rd_kafka_conf_t *conf, const char *key, const char *va
 }
 
 /**
- * @brief Create and subscribe the librdkafka consumer. Offsets are stored manually (only after
- * a message is ingested or rejected) and committed by the consumer, never automatically.
+ * @brief Create and subscribe the librdkafka consumer with manual offset storage.
  * @return 0 on success, -1 when the configuration is incomplete or librdkafka fails.
  */
 static int stream_kafka_open(GV_StreamConsumer *consumer) {
@@ -442,7 +432,7 @@ fail:
     consumer->rk_topics = NULL;
     return -1;
 }
-#endif /* HAVE_RDKAFKA */
+#endif
 
 /** @brief 1 when @p source has a backend in this build. */
 static int stream_source_supported(GV_StreamSource source) {

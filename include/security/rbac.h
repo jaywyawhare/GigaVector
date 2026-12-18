@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    char *resource;           /* Namespace name, "prefix*" for names starting with prefix, or "*" for all */
+    char *resource;           /**< Namespace name, "prefix*" prefix match, or "*" for all. */
     uint32_t permissions;     /* Bitmask of GV_Permission */
 } GV_RBACRule;
 
@@ -38,7 +38,7 @@ int rbac_create_role(GV_RBACManager *mgr, const char *role_name);
  * @param role_name Name string.
  * @return 0 on success, -1 on error.
  */
-int rbac_delete_role(GV_RBACManager *mgr, const char *role_name); /* also revokes it from every user */
+int rbac_delete_role(GV_RBACManager *mgr, const char *role_name);
 int rbac_add_rule(GV_RBACManager *mgr, const char *role_name,
                       const char *resource, uint32_t permissions);
 /**

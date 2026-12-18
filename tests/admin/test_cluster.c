@@ -245,8 +245,7 @@ static int test_config_with_seeds(void) {
     return 0;
 }
 
-/* Without a cluster secret a node with a listen address refuses to start unless
- * allow_unauthenticated is set; a secret (env or cluster_set_secret) enables it. */
+/** @brief A listening node starts only with a cluster secret or allow_unauthenticated. */
 static int test_start_requires_secret(void) {
     unsetenv("GV_CLUSTER_SECRET");
     GV_ClusterConfig cfg;

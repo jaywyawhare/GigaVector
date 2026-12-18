@@ -157,11 +157,6 @@ static uint64_t read_u64_be(const uint8_t *buf) {
 
 #ifndef _WIN32
 
-/** @brief The replication secret resolved at start (explicit or GV_REPL_SECRET), or NULL when auth is off. */
-static const char *repl_shared_secret(const GV_ReplTransport *transport) {
-    return transport->secret;
-}
-
 /** @brief Write every byte of @p iov without raising SIGPIPE, retrying short writes; 0 or -1. */
 static int repl_writev_all(int fd, struct iovec *iov, int cnt) {
     int is_sock = 1;
@@ -557,7 +552,7 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
     gv_free(payload);
     payload = NULL;
 
-    const char *secret = repl_shared_secret(transport);
+    const char *secret = transport->secret;
     uint8_t chal[REPL_NONCE_LEN + 1];
     if (gv_secure_random_bytes(snonce, sizeof(snonce)) != 0) {
         repl_release_fd(transport, tslot, fd);
@@ -862,7 +857,7 @@ static void *repl_follower_thread_func(void *arg) {
         if (!node_id) node_id = "follower";
         size_t nid_len = strlen(node_id);
         if (nid_len >= 256) nid_len = 255;
-        const char *secret = repl_shared_secret(transport);
+        const char *secret = transport->secret;
         ReplSession sess;
         memset(&sess, 0, sizeof(sess));
         sess.send_dir = 'F';

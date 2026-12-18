@@ -39,7 +39,6 @@ struct GV_Raft {
     void    *snap_data;
     size_t   snap_len;
 
-    /* Follower-side reassembly of a chunked InstallSnapshot. */
     uint64_t rx_index;
     uint64_t rx_term;
     size_t   rx_total;
@@ -56,11 +55,11 @@ struct GV_Raft {
     uint64_t *match_index;
     uint64_t *match_scratch;
     uint8_t  *replicating;
-    uint64_t *snap_offset;   /* per peer: next snapshot byte to send */
+    uint64_t *snap_offset;   /**< Per peer: next snapshot byte to send. */
 
     size_t   votes_granted;
     uint8_t *voted_by;
-    int      pre_voting;    /* follower probing for term+1 before campaigning */
+    int      pre_voting;    /**< Follower probing for term+1 before campaigning. */
 
     /* Timers (ms). */
     uint32_t election_elapsed;

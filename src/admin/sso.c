@@ -1172,9 +1172,6 @@ static int jwt_check_binding(const char *payload_json, const GV_SSOConfig *confi
     return 0;
 }
 
-/**
- * @brief Decode a signature-verified JWT into a token, enforcing exp/nbf, iss, aud and nonce.
- */
 /** @brief Blank the contents of every object nested in @p json so key lookups see top-level claims only. */
 static void jwt_blank_nested_objects(char *json) {
     int in_str = 0, esc = 0;
@@ -1206,6 +1203,7 @@ static void jwt_blank_nested_objects(char *json) {
     }
 }
 
+/** @brief Decode a signature-verified JWT into a token, enforcing exp/nbf, iss, aud and nonce. */
 static GV_SSOToken *decode_jwt_claims(const char *jwt, const GV_SSOConfig *config,
                                       const char *expected_nonce) {
     if (!jwt) return NULL;
@@ -1632,12 +1630,7 @@ static int saml_embedded_cert_ok(const char *sig_block, const char *sig_end,
     return match;
 }
 
-/**
- * @brief Find the unique element whose ID, AssertionID or ResponseID attribute equals @p id.
- *
- * Returns the element's '<', or NULL when the value is absent, appears more than
- * once anywhere in the document, or is carried by any other attribute name.
- */
+/** @brief Find the unique element whose ID, AssertionID or ResponseID equals @p id; its '<' or NULL. */
 static const char *saml_find_id_element(const char *xml, const char *id) {
     size_t idl = strlen(id);
     const char *hit = NULL;
@@ -1669,24 +1662,14 @@ static const char *saml_find_id_element(const char *xml, const char *id) {
     return lt;
 }
 
-/*
- * Core XML-DSig verification over the decoded assertion XML.
- *
- * Returns 1 iff the signature AND the reference digest both validate against
- * the configured trusted key, and fills @p ext with the signed element (an
- * Assertion or the Response enclosing it) and the Signature extents.  Returns 0
- * on any failure (default deny), including a document with more than one
- * Signature or a Reference whose ID is not carried by exactly one element.
- *
- * `xml`      : NUL-terminated decoded SAML XML.
- * `xml_len`  : length of xml.
- * `trusted`  : config->saml_idp_cert_pem (already checked non-empty).
+/**
+ * @brief Verify the XML-DSig of decoded SAML @p xml against @p trusted and fill @p ext.
+ * @return 1 when signature and reference digest validate, else 0.
  */
 static int saml_verify_xmldsig(const char *xml, size_t xml_len,
                                const char *trusted, SamlSignedExtent *ext) {
     if (!xml || !trusted || !trusted[0] || !ext) return 0;
 
-    /* 1. Locate the single <ds:Signature> element and its extent. */
     const char *sig_open = saml_find_open_tag(xml, "Signature");
     if (!sig_open) return 0;
     if (saml_find_open_tag(sig_open + 1, "Signature")) return 0;
@@ -1779,10 +1762,6 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
         }
     }
 
-    /*
-     * 9. The signed element is the unique Assertion or Response carrying
-     * ID/AssertionID/ResponseID == ref_id.  URI="" (whole document) is refused.
-     */
     const char *signed_elem = NULL;
     const char *signed_local = NULL;
     char lname[64];
@@ -1995,8 +1974,6 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
             memset(&ext, 0, sizeof(ext));
             verified = saml_verify_xmldsig(xml, decoded_len,
                                            config->saml_idp_cert_pem, &ext);
-            /* The one Assertion must lie inside the signed element and must not
-             * sit inside the Signature subtree, which the enveloped digest excludes. */
             int in_sig = as_open >= ext.sig_start && as_end <= ext.sig_end;
             if (verified &&
                 !(as_open >= ext.signed_start && as_end <= ext.signed_end && !in_sig)) {

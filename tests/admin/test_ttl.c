@@ -230,7 +230,7 @@ static int test_heap_order_tracks_updates(void) {
     return 0;
 }
 
-/** @brief Open an in-memory KD-tree db holding @p n distinct 4-d vectors (row i = {i,i,i,i}). */
+/** @brief Open an in-memory KD-tree db holding @p n distinct 4-d vectors (row i starts with i). */
 static GV_Database *open_db_with(size_t n) {
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_KDTREE);
     if (!db) return NULL;

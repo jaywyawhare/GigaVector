@@ -164,7 +164,7 @@ static int test_follower_commit_gating(void) {
     return 0;
 }
 
-/* The TCP transport refuses to listen without a secret unless explicitly opted out. */
+/** @brief The TCP transport refuses to listen without a secret unless explicitly opted out. */
 static int test_transport_requires_secret(void) {
     unsetenv("GV_REPL_SECRET");
     char addr[64];

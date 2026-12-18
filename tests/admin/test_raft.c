@@ -424,7 +424,6 @@ int main(void) {
     sim_free();
     sim_deliver_round();
 
-    /* Chunked InstallSnapshot: a 40-byte snapshot crosses in 8-byte chunks. */
     sim_init_cfg(3, 8);
     sim_run(60, 10);
     leader = find_leader_in_group(0);
@@ -447,7 +446,6 @@ int main(void) {
     sim_free();
     sim_deliver_round();
 
-    /* apply_checked: a failing apply is retried on later ticks, in order, without skipping. */
     {
         GV_RaftCallbacks cb; memset(&cb, 0, sizeof(cb));
         cb.send = noop_send; cb.apply_checked = flaky_apply;

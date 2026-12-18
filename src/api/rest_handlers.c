@@ -2181,10 +2181,7 @@ static int rest_aliases_db_files(const GV_Database *db, const char *snap) {
     return 0;
 }
 
-/**
- * @brief Shared /graph/wal/attach and /kg/wal/attach: confine {"path"} to data_dir/<subdir>/,
- *        force the @p suffix and refuse anything aliasing the vector database or its WAL.
- */
+/** @brief Shared /graph/wal/attach and /kg/wal/attach: confine {"path"} to data_dir and refuse database aliases. */
 static GV_HttpResponse *rest_graph_wal_attach(const GV_HandlerContext *ctx,
                                               const GV_HttpRequest *request, int is_kg) {
     const char *subdir = is_kg ? "kg" : "graph";

@@ -44,7 +44,7 @@ typedef struct {
     char *query_string;   /* rebuilt from MHD GET args; freed with state */
     int body_too_large;
     int rejected;
-    int discard_body;     /* probe/OPTIONS routes: never buffer an upload */
+    int discard_body;     /**< Probe/OPTIONS routes: never buffer an upload. */
     char principal[GV_PRINCIPAL_MAX];
 } GV_ConnectionInfo;
 

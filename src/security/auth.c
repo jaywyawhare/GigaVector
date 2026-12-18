@@ -929,7 +929,6 @@ static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expi
         return -1;  /* payload truncated */
     }
 
-    /* base64url of a <1024 byte payload needs up to ceil(1024/3)*4 + 1 bytes. */
     char payload_b64[1400];
     base64url_encode(payload, strlen(payload), payload_b64);
 

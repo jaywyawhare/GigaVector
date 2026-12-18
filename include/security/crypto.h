@@ -184,35 +184,21 @@ int crypto_decrypt_cbc_legacy(const GV_CryptoKey *key,
                               unsigned char *plaintext, size_t *plaintext_len);
 
 /**
- * @brief Encrypt a file (format v2).
- *
- * Output is "GVEF", a version byte and a random 16-byte file id, then length-framed
- * AEAD chunks whose authenticated plaintext carries the file id, the chunk index
- * and a final-chunk flag, so reordering, truncation and cross-file splicing are
- * detected. The output path is replaced atomically.
- *
+ * @brief Encrypt a file (format v2: position-bound AEAD chunks, atomic replace).
  * @return 0 on success, -1 on error.
  */
 int crypto_encrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                             const char *input_path, const char *output_path);
 
 /**
- * @brief Decrypt a file written by crypto_encrypt_file.
- *
- * The output path is replaced atomically and only when every chunk verified,
- * the chunks are in order and the final chunk is present.
- *
+ * @brief Decrypt a file written by crypto_encrypt_file (atomic replace once every chunk verifies).
  * @return 0 on success, -1 on error or tampering.
  */
 int crypto_decrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                             const char *input_path, const char *output_path);
 
 /**
- * @brief Decrypt a headerless v1 file (independent length-framed chunks).
- *
- * v1 does not bind chunks to their position, so chunk reordering and truncation at
- * a chunk boundary go undetected; use only on trusted files written before v2.
- *
+ * @brief Decrypt a headerless v1 file (chunks not position-bound: trusted files only).
  * @return 0 on success, -1 on error.
  */
 int crypto_decrypt_file_legacy(GV_CryptoContext *ctx, const GV_CryptoKey *key,

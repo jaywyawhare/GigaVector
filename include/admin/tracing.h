@@ -23,9 +23,9 @@ extern "C" {
 typedef struct {
     const char *name;           /**< Span name (owned, strdup'd). */
     uint64_t start_us;          /**< Start time in microseconds (CLOCK_MONOTONIC). */
-    uint64_t duration_us;       /**< Duration in microseconds (0 while open; a closed span may also be 0). */
+    uint64_t duration_us;       /**< Duration in microseconds (0 while open). */
     const char *metadata;       /**< Optional metadata string (owned, strdup'd, or NULL). */
-    int open;                   /**< 1 while started and not yet ended, 0 once closed or added. */
+    int open;                   /**< 1 while the span is open. */
 } GV_TraceSpan;
 
 /**

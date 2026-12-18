@@ -268,10 +268,7 @@ uint64_t api_policy_client_key(const GV_ApiPolicy *policy, const struct sockaddr
     return h ? h : 1;
 }
 
-/**
- * @brief Find @p key's bucket in its probe window, else claim an empty slot, else evict the
- *        least recently used one (a bucket idle long enough to be full again loses nothing).
- */
+/** @brief Find @p key's bucket in its probe window, else claim an empty slot, else evict the LRU one. */
 static GV_RateBucket *policy_bucket(GV_ApiPolicy *p, uint64_t key, uint64_t now) {
     size_t home = (size_t)(key % GV_RATE_BUCKETS);
     GV_RateBucket *empty = NULL;

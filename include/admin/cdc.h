@@ -95,10 +95,10 @@ void cdc_destroy(GV_CDCStream *stream);
  */
 int cdc_publish(GV_CDCStream *stream, const GV_CDCEvent *event);
 
-/** @brief Reserve the next sequence number; publish it later with cdc_publish_reserved (events become visible in sequence order). */
+/** @brief Reserve the next sequence number for cdc_publish_reserved. */
 uint64_t cdc_reserve(GV_CDCStream *stream);
 
-/** @brief Publish @p event under the sequence @p seq from cdc_reserve; @p event NULL abandons the reservation. */
+/** @brief Publish @p event under reserved @p seq; NULL @p event abandons it. */
 int cdc_publish_reserved(GV_CDCStream *stream, uint64_t seq, const GV_CDCEvent *event);
 
 /**

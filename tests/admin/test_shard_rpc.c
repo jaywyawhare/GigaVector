@@ -155,8 +155,7 @@ static int members_cb(char *out, size_t sz, void *ctx) {
     return snprintf(out, sz, "127.0.0.1:1\n127.0.0.1:2\n");
 }
 
-/* Without a secret the listener refuses to start unless explicitly opted out;
- * an unauthenticated listener then serves plain requests and refuses MAC'd ones. */
+/** @brief Without a secret serving needs an opt-out; that listener refuses MAC'd requests. */
 static int test_refuses_without_secret(void) {
     GV_Database *db[3];
     GV_ShardManager *mgr = make_cluster(db);
@@ -190,7 +189,7 @@ static int test_refuses_without_secret(void) {
     return 0;
 }
 
-/* A keyed listener only answers search and membership requests MAC'd with its secret. */
+/** @brief A keyed listener only answers search and membership requests MAC'd with its secret. */
 static int test_secret_required(void) {
     GV_Database *db[3];
     GV_ShardManager *mgr = make_cluster(db);
@@ -245,7 +244,7 @@ static int wait_frames(int want) {
     return atomic_load(&g_raft_frames);
 }
 
-/* Raft frames must carry a valid trailing MAC; idle raft links are closed. */
+/** @brief Raft frames need a valid trailing MAC; idle raft links are closed. */
 static int test_raft_frame_mac_and_idle(void) {
     GV_Database *db[3];
     GV_ShardManager *mgr = make_cluster(db);

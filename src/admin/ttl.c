@@ -1,13 +1,6 @@
 /**
  * @file ttl.c
  * @brief TTL (Time-to-Live) implementation.
- *
- * Entries are keyed by slot index but also carry a fingerprint of the row (vector bytes and
- * metadata) and the compaction epoch the slot number belongs to. A sync pass against the
- * database drops entries whose row was deleted, refreshes fingerprints of rows updated in
- * place, and remaps entries to their new slot after a compaction by fingerprint. Expiry only
- * deletes a slot whose current fingerprint still matches, checked under the write lock, so a
- * stale entry can never delete an unrelated live vector.
  */
 
 #include "admin/ttl.h"
@@ -389,8 +382,7 @@ static int fp_table_take(TTLFpSlot *t, size_t mask, uint64_t fp, size_t *slot) {
 }
 
 /**
- * @brief Reconcile entries with @p db: drop deleted rows, refresh fingerprints, remap after
- * compaction and give rows inserted since the last sync the default TTL.
+ * @brief Reconcile entries with @p db: drop deleted rows, refresh fingerprints, remap, apply default TTL.
  * @return 0 when applied, 1 when a concurrent compaction forced a retry later, -1 on error.
  */
 static int ttl_sync(GV_TTLManager *mgr, GV_Database *db) {

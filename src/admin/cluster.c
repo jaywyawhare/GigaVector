@@ -73,7 +73,7 @@ typedef struct {
     size_t          qlen;
     int             fd;
     int             stop;
-    int             inited;  /**< mu and cv initialised */
+    int             inited;  /**< mu and cv initialised. */
 } RaftPeer;
 
 typedef struct ClusterProposal {
