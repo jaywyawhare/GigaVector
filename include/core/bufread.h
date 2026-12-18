@@ -6,14 +6,11 @@
 #include <string.h>
 
 #include "core/memory.h"
+#include "core/utils.h"
 
 /**
  * @file bufread.h
  * @brief Block-buffered little-endian reader over a seekable FILE.
- *
- * Snapshot loaders parse millions of small fields; going through stdio for each
- * one costs more than the parse. This reader pulls large blocks and decodes from
- * memory, then hands the stream back positioned just past what it consumed.
  */
 
 /** Block reader state; see ::gv_br_open. */
@@ -92,8 +89,7 @@ static inline int gv_br_u8(GV_BufReader *r, uint8_t *v) {
 /** @brief Read a little-endian u32; 0 or -1. */
 static inline int gv_br_u32(GV_BufReader *r, uint32_t *v) {
     if (gv_br_fill(r, 4) != 0) return -1;
-    const uint8_t *b = r->buf + r->pos;
-    *v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    *v = gv_get_u32(r->buf + r->pos);
     r->pos += 4;
     return 0;
 }

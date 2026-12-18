@@ -113,7 +113,7 @@ static GV_Central     g_central[GV_TC_MAX_CLASSES];
 static int            g_inited; /* 0 until gv_tc_init runs; guarded by g_init_lock */
 static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t  g_tcache_key;
-static int            g_use_libc; /* routes new allocations to libc; atomic, flipped by gv_tc_set_enabled */
+static int            g_use_libc;
 /** @brief 1 while new allocations go to libc; frees always resolve ownership by registry tag. */
 static inline int gv_tc_libc(void) { return __atomic_load_n(&g_use_libc, __ATOMIC_RELAXED); }
 static int            g_check;    /* GV_TC_CHECK=1: poison + verify freed objects */

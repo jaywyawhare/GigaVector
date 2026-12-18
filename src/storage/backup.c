@@ -46,13 +46,6 @@
 #define BACKUP_FLAG_ENCRYPTED  0x02
 #define BACKUP_FLAG_INCREMENTAL 0x04
 
-/* Encryption is an outer wrapper around the whole (possibly compressed) plaintext backup:
- *   V4 (current): [GVBKENC4][16-byte salt][1-byte algo][ per chunk: 4-byte LE len | cipher ]
- *   V3 (legacy):  [GVBKENC3][16-byte salt][ chunks ]  (CBC EtM)
- *   V2 (legacy):  [GVBKENC2][16-byte salt][ chunks ]  (CBC, no MAC)
- *   V1 (legacy):  [GVBKENC1][ chunks ]                (zero salt, CBC, no MAC)
- * Compression is a second wrapper applied before encryption:
- *   [GVBKCMP1][1-byte algo][ per chunk: u32 raw_len | u32 comp_len | comp bytes ] */
 #define BACKUP_ENC_MAGIC     "GVBKENC1"
 #define BACKUP_ENC_MAGIC_V2  "GVBKENC2"
 #define BACKUP_ENC_MAGIC_V3  "GVBKENC3"
@@ -153,15 +146,15 @@ static void bb_zero(BakBuf *b, size_t n) {
 
 /** @brief Append a little-endian u32. */
 static void bb_u32(BakBuf *b, uint32_t v) {
-    unsigned char x[4] = { (unsigned char)v, (unsigned char)(v >> 8),
-                           (unsigned char)(v >> 16), (unsigned char)(v >> 24) };
+    uint8_t x[4];
+    gv_put_u32(x, v);
     bb_put(b, x, 4);
 }
 
 /** @brief Append a little-endian u64. */
 static void bb_u64(BakBuf *b, uint64_t v) {
-    unsigned char x[8];
-    for (int i = 0; i < 8; i++) x[i] = (unsigned char)(v >> (8 * i));
+    uint8_t x[8];
+    gv_put_u64(x, v);
     bb_put(b, x, 8);
 }
 
@@ -199,11 +192,6 @@ static void bb_free(BakBuf *b) {
     memset(b, 0, sizeof(*b));
 }
 
-/** @brief Overwrite a little-endian u64 at @p off. */
-static void bb_patch_u64(BakBuf *b, size_t off, uint64_t v) {
-    for (int i = 0; i < 8; i++) b->data[off + (size_t)i] = (unsigned char)(v >> (8 * i));
-}
-
 typedef struct {
     const unsigned char *p;
     size_t len;
@@ -222,7 +210,7 @@ static int rd_take(BakRd *r, size_t n, const unsigned char **out) {
 static int rd_u32(BakRd *r, uint32_t *v) {
     const unsigned char *b;
     if (rd_take(r, 4, &b) != 0) return -1;
-    *v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    *v = gv_get_u32(b);
     return 0;
 }
 
@@ -230,17 +218,8 @@ static int rd_u32(BakRd *r, uint32_t *v) {
 static int rd_u64(BakRd *r, uint64_t *v) {
     const unsigned char *b;
     if (rd_take(r, 8, &b) != 0) return -1;
-    uint64_t x = 0;
-    for (int i = 0; i < 8; i++) x |= (uint64_t)b[i] << (8 * i);
-    *v = x;
+    *v = gv_get_u64(b);
     return 0;
-}
-
-/** @brief Decode a little-endian u64 from raw bytes. */
-static uint64_t bak_get_u64(const unsigned char *b) {
-    uint64_t x = 0;
-    for (int i = 0; i < 8; i++) x |= (uint64_t)b[i] << (8 * i);
-    return x;
 }
 
 /** @brief Decode @p n little-endian floats from @p src. */
@@ -249,8 +228,7 @@ static void bak_get_floats(float *dst, const unsigned char *src, size_t n) {
     memcpy(dst, src, n * sizeof(float));
 #else
     for (size_t i = 0; i < n; i++) {
-        uint32_t u = (uint32_t)src[4 * i] | ((uint32_t)src[4 * i + 1] << 8) |
-                     ((uint32_t)src[4 * i + 2] << 16) | ((uint32_t)src[4 * i + 3] << 24);
+        uint32_t u = gv_get_u32(src + 4 * i);
         memcpy(&dst[i], &u, sizeof(u));
     }
 #endif
@@ -377,10 +355,7 @@ static int bak_encrypt(const unsigned char *in, size_t n, const char *pw, BakBuf
     return (rc == 0 && !out->err) ? 0 : -1;
 }
 
-/**
- * @brief Decrypt an encrypted wrapper (V1..V5) into @p out; -1 on wrong key or corruption.
- * @p bound is set to 1 only for V5, whose chunks cannot be dropped, reordered or truncated.
- */
+/** @brief Decrypt an encrypted wrapper (V1..V5) into @p out; *bound = 1 only for chunk-bound V5, -1 on wrong key. */
 static int bak_decrypt(const unsigned char *in, size_t n, const char *pw, BakBuf *out, int *bound) {
     BakRd r = { in, n, 0 };
     const unsigned char *m, *s;
@@ -724,7 +699,7 @@ static int bak_parse(const unsigned char *buf, size_t len, BakImage *img, const 
             return -1;
         }
         for (uint64_t i = 0; i < img->n_upd; i++) {
-            uint64_t slot = bak_get_u64(img->upd + i * (per_vec + 8));
+            uint64_t slot = gv_get_u64(img->upd + i * (per_vec + 8));
             if (slot >= img->base_count || slot >= img->total_slots) {
                 *err = "Incremental backup has an out-of-range update";
                 return -1;
@@ -737,7 +712,7 @@ static int bak_parse(const unsigned char *buf, size_t len, BakImage *img, const 
             return -1;
         }
         for (uint64_t i = 0; i < img->n_dead; i++) {
-            if (bak_get_u64(img->dead + i * 8) >= img->total_slots) {
+            if (gv_get_u64(img->dead + i * 8) >= img->total_slots) {
                 *err = "Backup has an out-of-range deleted slot";
                 return -1;
             }
@@ -802,10 +777,7 @@ static int bak_checksum_ok(unsigned char *buf, size_t len, const BakImage *img, 
     return 0;
 }
 
-/**
- * @brief Load a backup and strip its wrappers. A pre-V5 encrypted wrapper does not bind its
- * chunks (and V1/V2 are unauthenticated CBC), so it is accepted only with a valid checksum.
- */
+/** @brief Load a backup and strip its wrappers; a pre-V5 encrypted backup must carry a valid checksum. */
 static int bak_load(const char *path, const char *key, BakBuf *out, int *cmp_algo, const char **err) {
     int bound = 1;
     if (bak_load_raw(path, key, out, cmp_algo, &bound, err) != 0) return -1;
@@ -842,8 +814,8 @@ static void bak_write_header(BakBuf *b, uint32_t flags, uint64_t created, uint64
 /** @brief Patch the size fields and SHA-256 checksum into a serialized backup. */
 static int bak_finalize(BakBuf *b, uint64_t data_size) {
     if (b->err || b->len < BACKUP_HEADER_SIZE) return -1;
-    bb_patch_u64(b, BACKUP_SIZES_OFFSET, data_size);
-    bb_patch_u64(b, BACKUP_SIZES_OFFSET + 8, 0);
+    gv_put_u64(b->data + BACKUP_SIZES_OFFSET, data_size);
+    gv_put_u64(b->data + BACKUP_SIZES_OFFSET + 8, 0);
     memset(b->data + BACKUP_HEADER_FIXED_SIZE, 0, BACKUP_CHECKSUM_LEN);
     unsigned char hash[32];
     char hex[65];
@@ -1036,7 +1008,7 @@ static int bak_build_db(const BakImage *img, GV_Database **out, int *meta_comple
         *err = "Memory allocation failed";
         return -1;
     }
-    for (uint64_t i = 0; i < img->n_dead; i++) dead[bak_get_u64(img->dead + i * 8)] = 1;
+    for (uint64_t i = 0; i < img->n_dead; i++) dead[gv_get_u64(img->dead + i * 8)] = 1;
     bak_get_floats(all, img->vecs, count * dim);
 
     GV_Database *db = db_open(NULL, dim, (GV_IndexType)img->h.index_type);
@@ -1504,7 +1476,7 @@ GV_BackupResult *backup_merge_with_key(const char *base_backup_path,
     dead = gv_calloc(slots ? slots : 1, 1);
     if (!vsrc || !msrc || !mlen || !dead) { err = "Memory allocation failed"; goto fail; }
     for (uint64_t i = 0; i < base_count; i++) vsrc[i] = bi.vecs + (size_t)i * per_vec;
-    for (uint64_t i = 0; i < bi.n_dead; i++) dead[bak_get_u64(bi.dead + i * 8)] = 1;
+    for (uint64_t i = 0; i < bi.n_dead; i++) dead[gv_get_u64(bi.dead + i * 8)] = 1;
     int meta_present = (int)bi.meta_present;
     (void)bak_index_metadata(&bi, msrc, mlen);
     if (pick != SIZE_MAX) {
@@ -1513,11 +1485,11 @@ GV_BackupResult *backup_merge_with_key(const char *base_backup_path,
         }
         for (uint64_t i = 0; i < chosen.n_upd; i++) {
             const unsigned char *e = chosen.upd + (size_t)i * (per_vec + 8);
-            vsrc[bak_get_u64(e)] = e + 8;
+            vsrc[gv_get_u64(e)] = e + 8;
         }
         if (!chosen.legacy_incremental) {
             memset(dead, 0, slots ? slots : 1);
-            for (uint64_t i = 0; i < chosen.n_dead; i++) dead[bak_get_u64(chosen.dead + i * 8)] = 1;
+            for (uint64_t i = 0; i < chosen.n_dead; i++) dead[gv_get_u64(chosen.dead + i * 8)] = 1;
         }
         if (chosen.meta_present) {
             meta_present = 1;

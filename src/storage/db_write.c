@@ -198,8 +198,7 @@ void db_wal_batch_begin(void) { g_wal_batch_depth++; }
 
 int db_wal_batch_active(void) { return g_wal_batch_depth > 0; }
 
-/** @brief Close a WAL batch; the outermost end performs the owed fsync, then releases or
- *  cancels the change events held back until the batch was durable. */
+/** @brief Close a WAL batch; the outermost end performs the owed fsync and publishes or cancels deferred events. */
 int db_wal_batch_end(void) {
     if (g_wal_batch_depth > 0 && --g_wal_batch_depth > 0) return 0;
     GV_WAL *owed = g_wal_batch_owed;
@@ -589,12 +588,7 @@ static int db_insert_item_locked(GV_Database *db, const GV_BatchItem *it, uint64
     return GV_BATCH_OK;
 }
 
-/**
- * @brief Index the IVFDisk rows staged by a deferred batch with one posting segment per head.
- *
- * With a WAL, each row's head routes are logged after the batch is written. On failure every
- * staged row is tombstoned and reported as GV_BATCH_EINSERT.
- */
+/** @brief Index the IVFDisk rows staged by a deferred batch, one posting segment per head; failures become GV_BATCH_EINSERT. */
 static void db_ivfdisk_flush_locked(GV_Database *db, const size_t *idx, size_t m, int *status,
                                     const size_t *slots, size_t *ok, GV_WAL **owed) {
     if (m == 0) return;
@@ -844,12 +838,7 @@ static int db_train_dispatch_locked(GV_Database *db, const float *data, size_t c
     }
 }
 
-/**
- * @brief Shared body of the db_*_train entry points.
- *
- * Trains under the write lock when the index holds no rows; a populated index is
- * retrained from its own live rows (IVFFLAT/IVFSQ8/IVFTURBOQUANT) or rejected.
- */
+/** @brief Shared body of the db_*_train entry points; a populated index is retrained from its rows or rejected. */
 static int db_train(GV_Database *db, GV_IndexType type, const float *data, size_t count,
                     size_t dimension) {
     if (db == NULL || data == NULL || count == 0 || dimension == 0 || dimension != db->dimension ||

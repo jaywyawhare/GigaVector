@@ -608,12 +608,8 @@ int db_wal_failed(GV_Database *db);
 void db_set_bulk_load(GV_Database *db, int on);
 
 /**
- * @brief Choose how writes reach disk.
- * 0 (default): each write returns after its WAL record is synced; concurrent writers
- * share one sync. Nonzero: writes return before the sync and the WAL is synced every
- * @p ms, so a power loss can drop up to @p ms of acknowledged writes (a process crash
- * loses nothing). Everything written so far is synced before this returns.
- * @return 0 on success, -1 on error. No-op returning 0 for in-memory databases.
+ * @brief Sync the WAL every @p ms instead of per write (0 = every write durable).
+ * @return 0 on success (also for in-memory databases), -1 on error.
  */
 int db_set_wal_sync_period_ms(GV_Database *db, unsigned ms);
 
@@ -1043,12 +1039,7 @@ void db_set_exact_search_threshold(GV_Database *db, size_t threshold);
 void db_set_force_exact_search(GV_Database *db, int enabled);
 
 /**
- * @brief Choose whether HNSW inserts return before their graph links are built.
- *
- * On (the default), inserts append the row and return; a background thread links
- * the graph while searches scan not-yet-linked rows exactly, so results never miss
- * a committed row. Off, every insert links before returning.
- *
+ * @brief Choose whether HNSW inserts return before a background thread links them (default on).
  * @param db Database handle.
  * @param enabled Non-zero for background linking.
  */

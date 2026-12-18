@@ -1,12 +1,6 @@
 /**
  * @file document_extract.h
- * @brief Plain-text extraction from common document formats, so the ingest
- *        pipeline is no longer limited to pre-extracted text.
- *
- * Supported formats: plain text, Markdown, HTML, and PDF text operators from
- * uncompressed content streams and, when built with zlib (GV_HAVE_ZLIB),
- * FlateDecode content streams. DOCX/ZIP is not handled; see
- * gv_document_extract_text() for the exact contract.
+ * @brief Plain-text extraction from plain text, Markdown, HTML and PDF documents.
  */
 #ifndef GIGAVECTOR_GV_DOCUMENT_EXTRACT_H
 #define GIGAVECTOR_GV_DOCUMENT_EXTRACT_H
@@ -38,11 +32,8 @@ GV_DocFormat gv_doc_format_from_extension(const char *path);
  *             back to plain text).
  * @param data Document bytes (need not be NUL-terminated).
  * @param len  Length of @p data in bytes.
- * @return A newly allocated NUL-terminated string (free with gv_free), or
- *         NULL on allocation failure, when @p data is NULL, or (errno set to
- *         ENOTSUP) for a PDF whose content streams use a filter this build
- *         cannot decode (FlateDecode without zlib, or any other filter) or
- *         fail to inflate. Image, font, xref and object streams are skipped.
+ * @return A newly allocated string (free with gv_free), or NULL on error
+ *         (errno ENOTSUP for a PDF stream this build cannot decode).
  */
 char *gv_document_extract_text(GV_DocFormat fmt, const void *data, size_t len);
 

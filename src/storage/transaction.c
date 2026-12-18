@@ -13,7 +13,7 @@
 struct GV_DBTxn {
     GV_Database *db;
     uint64_t read_version;
-    uint64_t compaction_epoch;  /* slot numbering the staged deletes refer to */
+    uint64_t compaction_epoch;  /**< Slot numbering the staged deletes refer to. */
     GV_TxnState state;
     size_t dimension;
     float **ins_data;  size_t ins_n, ins_cap;   /* staged inserts (owned copies) */

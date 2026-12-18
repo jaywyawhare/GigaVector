@@ -31,9 +31,9 @@
 
 #define GV_POSTING_SEG_MAGIC       "GVPS"
 #define GV_POSTING_CAT_MAGIC       "GVPC"
-#define GV_POSTING_CAT_VERSION     3u   /* v2 persists commit_counter after seg_count; v3 adds log_gen */
+#define GV_POSTING_CAT_VERSION     3u   /**< v2 adds commit_counter, v3 adds log_gen. */
 #define GV_POSTING_CAT_LOG_SUFFIX  ".log"
-#define GV_POSTING_CAT_LOG_MAGIC   0x4C434756u  /* "VGCL" */
+#define GV_POSTING_CAT_LOG_MAGIC   0x4C434756u  /**< "VGCL" */
 #define GV_POSTING_CAT_LOG_MIN_COMPACT (1u << 20)
 #define GV_POSTING_SEG_FMT_V1      1u
 #define GV_POSTING_SEG_FMT_V2      2u
@@ -712,8 +712,6 @@ int posting_catalog_save(GV_PostingCatalog *cat)
     }
 #endif
     if (gv_fsync_parent_dir(final_path) != 0) return -1;
-    /* The snapshot now covers every log record of generation <= log_gen; a leftover
-     * log (crash before the remove) is skipped on load by that generation. */
     cat->log_gen++;
     cat->log_bytes = 0;
     char log_path[1100];
@@ -741,13 +739,7 @@ static int posting_catalog_log_path(const GV_PostingCatalog *cat, char *buf, siz
     return snprintf(buf, buflen, "%s%s", base, GV_POSTING_CAT_LOG_SUFFIX) < (int)buflen ? 0 : -1;
 }
 
-/**
- * @brief Durably append one catalog log record: new refs [from, from+n_new) plus the live counts of @p head_id.
- *
- * Record: magic u32, body_len u32, body, crc32(body) u32. Body: gen u64, commit_counter u64,
- * n_add u32, n_add x (head u64, seq u64, bytes u64, live u32, plen u16, path), n_live u32,
- * n_live x (head u64, seq u64, live u32). Replay is idempotent.
- */
+/** @brief Durably append one catalog log record: the @p added refs plus the live counts of @p head_id. */
 static int posting_catalog_log_append(GV_PostingCatalog *cat, const PostingSegmentRef *added,
                                       size_t n_add, uint64_t head_id)
 {

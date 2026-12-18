@@ -51,7 +51,6 @@ GV_Arena *gv_tls_arena(void) {
         gv_free(arena);
         return NULL;
     }
-    /* Single fixed block: keeps per-thread memory bounded and makes mark/rewind a plain offset; oversized requests fall back to heap. */
     arena->flags |= GV_ARENA_STATIC;
     pthread_setspecific(gv_tls_arena_key, arena);
     pthread_once(&gv_tls_atexit_once, gv_tls_register_atexit);

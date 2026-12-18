@@ -97,11 +97,7 @@ static FILE *db_open_temp(const char *out_path, char *tmp, size_t tmp_size) {
 
 static int db_save_locked_impl(const GV_Database *db, const char *filepath);
 
-/**
- * @brief Write the v8 pending-delete list: live rows a committed transaction deleted but GC has not tombstoned.
- *
- * Index payloads persist only real tombstones, so without this list such rows would come back after reopen.
- */
+/** @brief Write the v8 pending-delete list: live rows a committed transaction deleted but GC has not tombstoned. */
 static int db_write_pending_deletes(const GV_Database *db, FILE *out) {
     GV_SoAStorage *rows = db_row_store(db);
     uint64_t n = 0;
@@ -148,10 +144,6 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
         return -1;
     }
 
-    /* v8 appends the pending-delete list after the index payload.
-     * v5 adds the per-vector deleted flag to the sparse-index payload; v7 adds
-     * the checkpoint generation (stamped into the WAL header on truncate). The snapshot being
-     * published represents generation checkpoint_gen+1. */
     const uint32_t version = 8;
     uint64_t new_gen = checkpoint ? __atomic_load_n(&db->checkpoint_gen, __ATOMIC_ACQUIRE) + 1 : 0;
     int status = db_write_header(out, (uint32_t)db->dimension, db->count, version, new_gen);

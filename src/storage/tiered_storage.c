@@ -8,8 +8,6 @@
  *
  * The manager keeps a per-slot insertion timestamp (microseconds since epoch).
  * Classification is performed on-demand from the current wall-clock time.
- * Tiers are a classification only: rows stay in the database's SoA storage;
- * callers (stats, compact_store, eviction policies) act on the reported tier.
  */
 
 #include <stdlib.h>

@@ -1,4 +1,3 @@
-/* Plain-text extraction from Markdown / HTML / PDF (uncompressed and FlateDecode) documents. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

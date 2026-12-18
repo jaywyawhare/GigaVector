@@ -429,19 +429,7 @@ int db_set_wal(GV_Database *db, const char *wal_path) {
 }
 
 void db_disable_wal(GV_Database *db) {
-    if (db == NULL) {
-        return;
-    }
-    pthread_rwlock_wrlock(&db->rwlock);
-    pthread_mutex_lock(&db->wal_mutex);
-    if (db->wal) {
-        wal_close(db->wal);
-        db->wal = NULL;
-    }
-    gv_free(db->wal_path);
-    db->wal_path = NULL;
-    pthread_mutex_unlock(&db->wal_mutex);
-    pthread_rwlock_unlock(&db->rwlock);
+    (void)db_set_wal(db, NULL);
 }
 
 int db_wal_dump(const GV_Database *db, FILE *out) {

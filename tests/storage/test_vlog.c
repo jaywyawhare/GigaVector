@@ -116,7 +116,6 @@ int main(void) {
         vlog_close(vl);
     }
 
-    /* ---- torn tail: a zero-extended record and trailing garbage are cut on reopen ---- */
     {
         remove(PATH);
         vl = vlog_open(PATH);

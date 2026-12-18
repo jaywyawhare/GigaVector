@@ -1400,7 +1400,6 @@ static void db_rwlock_init_writer_pref(pthread_rwlock_t *lock) {
 /** @brief Highest snapshot format version this build reads (v8 adds the pending-delete list). */
 #define GV_DB_SNAPSHOT_MAX_VERSION 8u
 
-/** @brief Read and validate a snapshot header, index type and whole-file CRC; leaves @p in at the index payload. */
 /** @brief CRC of the first @p len bytes of @p in through a read-only mapping: 1 when done, 0 when unmappable, -1 on error. */
 static int db_crc_mapped(FILE *in, size_t len, uint32_t *crc) {
 #ifndef _WIN32
@@ -1420,6 +1419,7 @@ static int db_crc_mapped(FILE *in, size_t len, uint32_t *crc) {
 #endif
 }
 
+/** @brief Read and validate a snapshot header, index type and whole-file CRC; leaves @p in at the index payload. */
 static int db_read_snapshot_prelude(FILE *in, const char *what, size_t dimension, GV_IndexType index_type,
                                     uint32_t *dim_out, uint64_t *count_out, uint32_t *version_out,
                                     uint64_t *gen_out) {

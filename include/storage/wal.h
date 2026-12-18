@@ -229,11 +229,8 @@ void wal_close(GV_WAL *wal);
 void wal_set_sync_interval(GV_WAL *wal, size_t interval);
 
 /**
- * @brief Sync the log on a timer instead of inside each append.
- * With @p ms nonzero, appends return before their record is on disk and a background
- * thread syncs every @p ms, so a power loss can drop up to @p ms of acknowledged writes.
- * 0 (default) restores per-append durability. Either way, everything appended so far is
- * synced before this returns. Returns 0, or -1 when that sync or the thread start fails.
+ * @brief Sync the log every @p ms on a background thread instead of per append (0 = per append).
+ * @return 0, or -1 when the initial sync or the thread start fails.
  */
 int wal_set_sync_period_ms(GV_WAL *wal, unsigned ms);
 

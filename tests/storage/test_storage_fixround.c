@@ -1,6 +1,3 @@
-/* Storage regressions: WAL generation in the header, txn deletes across a checkpoint,
- * compaction vs staged deletes, filtered search after reopen, single-open lock,
- * CDC sequence order, batch id search, training a populated index. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,7 +38,7 @@ static int has_id(const GV_SearchResult *r, int n, size_t id) {
     return 0;
 }
 
-/* Post-checkpoint WAL records must survive without the legacy .ckptgen sidecar. */
+/** Post-checkpoint WAL records must survive without the legacy .ckptgen sidecar. */
 static void test_wal_gen_in_header(void) {
     char path[256], wal[300], cp[256], cpwal[300];
     gv_test_make_temp_path(path, sizeof(path), "gv_fix_gen", ".db");
@@ -68,8 +65,7 @@ static void test_wal_gen_in_header(void) {
     gv_test_remove_db(cp);
 }
 
-/* A txn delete GC cannot reclaim (older snapshot open) must stay deleted after save+reopen,
- * and db_save must not hard-delete rows the older snapshot still sees. */
+/** A txn delete GC cannot reclaim stays deleted after save+reopen without hard-deleting visible rows. */
 static void test_txn_delete_survives_checkpoint(void) {
     char path[256];
     gv_test_make_temp_path(path, sizeof(path), "gv_fix_txn", ".db");
@@ -105,7 +101,7 @@ static void test_txn_delete_survives_checkpoint(void) {
     gv_test_remove_db(path);
 }
 
-/* A staged delete refers to pre-compaction slot ids; commit after a compaction must conflict. */
+/** A staged delete refers to pre-compaction slot ids; commit after a compaction must conflict. */
 static void test_commit_after_compaction_conflicts(void) {
     GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "epoch: open");
@@ -122,7 +118,7 @@ static void test_commit_after_compaction_conflicts(void) {
     db_close(db);
 }
 
-/* FLAT rows keep their metadata index after reopen, so filtered search still matches. */
+/** FLAT rows keep their metadata index after reopen, so filtered search still matches. */
 static void test_flat_filter_after_reopen(void) {
     char path[256];
     gv_test_make_temp_path(path, sizeof(path), "gv_fix_flat", ".db");
@@ -150,7 +146,7 @@ static void test_flat_filter_after_reopen(void) {
     gv_test_remove_db(path);
 }
 
-/* A second handle on the same file in one process is refused. */
+/** A second handle on the same file in one process is refused. */
 static void test_single_open_per_process(void) {
     char path[256];
     gv_test_make_temp_path(path, sizeof(path), "gv_fix_lock", ".db");
@@ -167,7 +163,7 @@ static void test_single_open_per_process(void) {
     gv_test_remove_db(path);
 }
 
-/* Reserved sequences become visible strictly in order, and db events arrive in apply order. */
+/** Reserved sequences become visible strictly in order, and db events arrive in apply order. */
 static void test_cdc_order(void) {
     GV_CDCStream *s = cdc_create(NULL);
     ASSERT(s != NULL, "cdc: create");
@@ -205,7 +201,7 @@ static void test_cdc_order(void) {
     cdc_destroy(s);
 }
 
-/* db_search_batch_ids reports per-query hit counts without materializing vectors. */
+/** db_search_batch_ids reports per-query hit counts without materializing vectors. */
 static void test_batch_ids(void) {
     GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_FLAT);
     float v[D];
@@ -224,7 +220,7 @@ static void test_batch_ids(void) {
     db_close(db);
 }
 
-/* Training an index that already holds rows and has no retrain support is rejected. */
+/** Training an index that already holds rows and has no retrain support is rejected. */
 static void test_train_populated_rejected(void) {
     GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_PQ);
     if (!db) return;

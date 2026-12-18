@@ -57,7 +57,7 @@ struct GV_WAL {
     size_t dimension;
     uint32_t index_type;
     uint32_t version;
-    uint64_t gen;           /* checkpoint generation this log was last truncated for */
+    uint64_t gen;           /**< Checkpoint generation this log was last truncated for. */
     size_t sync_interval;   /* fsync every N appended records (1 = every record) */
     size_t since_sync;      /* records appended since the last fsync */
     /* Coordinates a deferred fsync (held SHARED) against wal_truncate's
@@ -139,10 +139,7 @@ static void wal_mark_durable(GV_WAL *wal) {
     pthread_mutex_unlock(&wal->gc_lock);
 }
 
-/**
- * @brief Make records up to @p target durable; concurrent callers share one fdatasync.
- * One caller leads and syncs everything written so far while the rest wait on its result.
- */
+/** @brief Make records up to @p target durable; concurrent callers share one fdatasync. */
 static int wal_sync_upto(GV_WAL *wal, uint64_t target) {
     int rc = 0;
     pthread_mutex_lock(&wal->gc_lock);
@@ -552,10 +549,7 @@ static int wal_record_intact(FILE *f, uint64_t pos, uint64_t end, uint32_t dim, 
     return rc;
 }
 
-/**
- * @brief Find the end of the intact records of a v6 log and cut everything after it.
- * A bad record before the header's durable mark is corruption (-1); after it, a torn tail.
- */
+/** @brief Cut a v6 log after its intact records; -1 when a bad record precedes the durable mark. */
 static int wal_settle_tail(FILE *f, size_t dimension, uint64_t durable) {
     if (wal_fseek(f, 0, SEEK_END) != 0) return -1;
     long long fend = wal_ftell(f);
@@ -1061,10 +1055,7 @@ static void wal_vec_free(WalVec *v) {
     memset(v, 0, sizeof(*v));
 }
 
-/**
- * @brief Decode metadata pairs at the reader position into one block that starts with
- * @p prefix_bytes of caller space (returned as out->block); caller frees with wal_vec_free.
- */
+/** @brief Decode metadata pairs into one block led by @p prefix_bytes of caller space; free with wal_vec_free. */
 static int rd_meta_block(WalRd *r, size_t prefix_bytes, WalVec *out) {
     memset(out, 0, sizeof(*out));
     uint32_t mc = 0;

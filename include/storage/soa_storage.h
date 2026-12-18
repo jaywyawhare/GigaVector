@@ -162,18 +162,12 @@ void soa_storage_bind_database(GV_SoAStorage *storage, struct GV_Database *db);
 void soa_storage_destroy(GV_SoAStorage *storage);
 
 /**
- * @brief Fill an empty storage with @p rows rows whose vectors are the rows x dimension floats at @p src.
- *
- * Full, 64-byte aligned segments keep their vectors in place at @p src; the rest are copied. When
- * @p map_len is nonzero, @p map_base is a private mapping covering @p src that the storage owns from
- * then on (unmapped on destroy, also on failure). Rows start live with no metadata.
+ * @brief Fill an empty storage with @p rows rows of vectors at @p src, kept in place where aligned.
+ * @param map_base - private mapping covering @p src, owned by the storage when @p map_len is nonzero
  */
 int soa_storage_adopt_rows(GV_SoAStorage *storage, float *src, size_t rows, void *map_base, size_t map_len);
 
-/**
- * @brief Copy the adopted mapping into private memory on a background thread, so reclaim
- *        cannot drop vectors that hot loops read. Without it, unmodified rows stay file-backed.
- */
+/** @brief Copy the adopted mapping into private memory on a background thread. */
 void soa_storage_pin(GV_SoAStorage *storage);
 
 /**

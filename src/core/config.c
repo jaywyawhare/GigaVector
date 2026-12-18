@@ -93,8 +93,6 @@ unsigned int cpu_detect_features(void) {
     if (eax >= 7) {
         cpuid(7, 0, &eax, &ebx, &ecx, &edx);
         if ((ebx & (1u <<  5)) && avx_os) features |= GV_CPU_FEATURE_AVX2;
-        /* GV_TARGET_AVX512 code is built for F+BW+DQ+VL, so report AVX512F only when all
-         * four are present, plus opmask/ZMM_Hi256/Hi16_ZMM state (XCR0 bits 5-7). */
         const unsigned int avx512_bits = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
         if ((ebx & avx512_bits) == avx512_bits && osxsave && ((xcr0 & 0xe6u) == 0xe6u))
             features |= GV_CPU_FEATURE_AVX512F;
