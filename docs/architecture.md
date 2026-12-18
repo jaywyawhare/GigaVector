@@ -1028,10 +1028,24 @@ wal_truncate(wal);  // After checkpoint
 wal_close(wal);
 ```
 
-The current WAL format is v5: the header records the checkpoint generation the log was last truncated
+The current WAL format is v6. The header records the checkpoint generation the log was last truncated
 for (`wal_open_gen`, `wal_truncate_gen`, `wal_generation`), so replay can tell whether a snapshot
-already contains the log's records. Older WALs still replay; for them the generation comes from the
-legacy `<wal>.ckptgen` sidecar (`wal_read_ckpt_gen`), which is not written for v5 logs.
+already contains the log's records. Older WALs still replay; for v4 and earlier the generation comes
+from the legacy `<wal>.ckptgen` sidecar (`wal_read_ckpt_gen`).
+
+v6 makes durable writes cheaper. The log is zero-filled ahead of the records in 4 MB steps, and records
+overwrite that space in place. The file size and block map no longer change on each write, so a sync
+is an `fdatasync` without a filesystem journal commit: about 3 ms instead of 9 ms per durable write on
+ext4 with NVMe. Because a power loss can now leave a torn record followed by zeros or by later
+unacknowledged records, the header also carries a durable mark: the end of the records known to be on
+disk, stored one sync behind. On recovery, a bad record before the mark is corruption and the log is
+refused. A bad record after it is an unacknowledged tail, and it is cut along with everything after
+it. A v5 log keeps using plain appends until its next checkpoint rewrites it as v6.
+
+Writers that sync at the same moment share one `fdatasync`: one leads, and the others wait for it to
+cover their records. `wal_set_sync_period_ms` (`db_set_wal_sync_period_ms` on a database) moves the
+sync to a background timer for callers that accept losing the last few milliseconds of acknowledged
+writes on power loss. A process crash loses nothing either way.
 
 Database snapshots are format v8, which adds the deletes staged by open transactions; older snapshots
 still load. A path can be open by only one handle: `db_open` takes an OFD lock on `<path>.lock` and

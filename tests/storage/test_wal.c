@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sys/stat.h>
 
 #include "gigavector.h"
 #include "../test_tmp.h"
@@ -480,6 +482,206 @@ static int test_wal_in_database(void) {
     return 0;
 }
 
+#define GC_THREADS 8
+#define GC_PER 200
+
+typedef struct {
+    GV_WAL *wal;
+    pthread_mutex_t *lock;
+    int fails;
+} GroupCommitArg;
+
+/** @brief Append under a writer lock, then settle the fsync outside it, like the database does. */
+static void *group_commit_writer(void *p) {
+    GroupCommitArg *a = (GroupCommitArg *)p;
+    float v[2] = {1.0f, 2.0f};
+    for (int i = 0; i < GC_PER; i++) {
+        pthread_mutex_lock(a->lock);
+        int r = wal_append_insert_deferred(a->wal, v, 2, NULL, NULL);
+        pthread_mutex_unlock(a->lock);
+        if (r < 0 || (r == 1 && wal_fsync_deferred(a->wal) != 0)) a->fails++;
+    }
+    return NULL;
+}
+
+static int test_wal_group_commit(void) {
+    char wal_path[256];
+    if (gv_test_make_temp_path(wal_path, sizeof(wal_path), "gv_wal_gc", ".wal") != 0) return 0;
+    remove(wal_path);
+    GV_WAL *wal = wal_open(wal_path, 2, GV_INDEX_TYPE_KDTREE);
+    ASSERT(wal != NULL, "wal open");
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_t th[GC_THREADS];
+    GroupCommitArg args[GC_THREADS];
+    for (int t = 0; t < GC_THREADS; t++) {
+        args[t] = (GroupCommitArg){ wal, &lock, 0 };
+        ASSERT(pthread_create(&th[t], NULL, group_commit_writer, &args[t]) == 0, "spawn writer");
+    }
+    int fails = 0;
+    for (int t = 0; t < GC_THREADS; t++) {
+        pthread_join(th[t], NULL);
+        fails += args[t].fails;
+    }
+    ASSERT(fails == 0, "every grouped append became durable");
+    wal_close(wal);
+    int n = 0;
+    ReplayCtx ctx = { .count = &n };
+    ASSERT(wal_replay_rich(wal_path, 2, on_insert_rich_cb, NULL, NULL, NULL, &ctx,
+                           GV_INDEX_TYPE_KDTREE) == 0, "replay grouped log");
+    ASSERT(n == GC_THREADS * GC_PER, "every grouped record replays");
+    remove(wal_path);
+    return 0;
+}
+
+static int test_wal_sync_period(void) {
+    char wal_path[256];
+    if (gv_test_make_temp_path(wal_path, sizeof(wal_path), "gv_wal_period", ".wal") != 0) return 0;
+    remove(wal_path);
+    GV_WAL *wal = wal_open(wal_path, 2, GV_INDEX_TYPE_KDTREE);
+    ASSERT(wal != NULL, "wal open");
+    ASSERT(wal_get_sync_period_ms(wal) == 0, "per-write durability by default");
+    ASSERT(wal_set_sync_period_ms(wal, 2) == 0, "enable timed sync");
+    ASSERT(wal_get_sync_period_ms(wal) == 2, "period reported");
+    float v[2] = {1.0f, 2.0f};
+    for (int i = 0; i < 100; i++) ASSERT(wal_append_insert(wal, v, 2, NULL, NULL) == 0, "timed append");
+    ASSERT(wal_append_insert_deferred(wal, v, 2, NULL, NULL) == 0, "timed deferred append owes nothing");
+    usleep(10000);
+    ASSERT(wal_set_sync_period_ms(wal, 0) == 0, "back to per-write durability");
+    ASSERT(wal_append_insert(wal, v, 2, NULL, NULL) == 0, "durable append");
+    ASSERT(wal_set_sync_period_ms(wal, 1) == 0, "timed again before close");
+    ASSERT(wal_append_insert(wal, v, 2, NULL, NULL) == 0, "timed append before close");
+    wal_close(wal);
+    int n = 0;
+    ReplayCtx ctx = { .count = &n };
+    ASSERT(wal_replay_rich(wal_path, 2, on_insert_rich_cb, NULL, NULL, NULL, &ctx,
+                           GV_INDEX_TYPE_KDTREE) == 0, "replay timed log");
+    ASSERT(n == 103, "close syncs records the timer had not reached");
+    remove(wal_path);
+    return 0;
+}
+
+typedef struct {
+    GV_Database *db;
+    int fails;
+} DbWriterArg;
+
+/** @brief Insert 100 vectors into a shared database. */
+static void *db_period_writer(void *p) {
+    DbWriterArg *a = (DbWriterArg *)p;
+    float v[2] = {0.5f, 0.25f};
+    for (int i = 0; i < 100; i++)
+        if (db_add_vector(a->db, v, 2) != 0) a->fails++;
+    return NULL;
+}
+
+static int test_db_wal_sync_period(void) {
+    char db_path[256];
+    if (gv_test_make_temp_path(db_path, sizeof(db_path), "gv_wal_dbperiod", ".bin") != 0) return 0;
+    gv_test_remove_db(db_path);
+    for (unsigned ms = 0; ms <= 5; ms += 5) {
+        GV_Database *db = db_open(db_path, 2, GV_INDEX_TYPE_FLAT);
+        ASSERT(db != NULL, "db open");
+        ASSERT(db_set_wal_sync_period_ms(db, ms) == 0, "set sync period");
+        pthread_t th[4];
+        DbWriterArg args[4];
+        for (int t = 0; t < 4; t++) {
+            args[t] = (DbWriterArg){ db, 0 };
+            ASSERT(pthread_create(&th[t], NULL, db_period_writer, &args[t]) == 0, "spawn db writer");
+        }
+        int fails = 0;
+        for (int t = 0; t < 4; t++) {
+            pthread_join(th[t], NULL);
+            fails += args[t].fails;
+        }
+        ASSERT(fails == 0, "concurrent inserts succeed");
+        db_close(db);
+    }
+    GV_Database *db = db_open(db_path, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "db reopen");
+    ASSERT(database_count(db) == 800, "both rounds replay from the WAL");
+    db_close(db);
+    gv_test_remove_db(db_path);
+    return 0;
+}
+
+/** @brief Flip one byte of @p path at @p off. */
+static int flip_byte(const char *path, long off) {
+    FILE *f = fopen(path, "r+b");
+    if (f == NULL) return -1;
+    int c = (fseek(f, off, SEEK_SET) == 0) ? fgetc(f) : EOF;
+    int rc = (c != EOF && fseek(f, off, SEEK_SET) == 0 && fputc(c ^ 0x5A, f) != EOF) ? 0 : -1;
+    fclose(f);
+    return rc;
+}
+
+/** @brief Set the durable-prefix mark of a v6 log header, as a power loss before later syncs would. */
+static int set_durable_mark(const char *path, uint64_t end) {
+    FILE *f = fopen(path, "r+b");
+    if (f == NULL) return -1;
+    unsigned char le[8];
+    for (int i = 0; i < 8; i++) le[i] = (unsigned char)(end >> (8 * i));
+    int rc = (fseek(f, 24, SEEK_SET) == 0 && fwrite(le, 1, 8, f) == 8) ? 0 : -1;
+    fclose(f);
+    return rc;
+}
+
+/** @brief Replay @p path and return its insert count, or -1 when replay refuses the log. */
+static int replay_count(const char *path) {
+    int n = 0;
+    ReplayCtx ctx = { .count = &n };
+    if (wal_replay_rich(path, 2, on_insert_rich_cb, NULL, NULL, NULL, &ctx, GV_INDEX_TYPE_KDTREE) != 0)
+        return -1;
+    return n;
+}
+
+/** @brief Write four synced records and report the offset where each starts. */
+static int write_four(const char *path, uint64_t at[5]) {
+    remove(path);
+    GV_WAL *wal = wal_open(path, 2, GV_INDEX_TYPE_KDTREE);
+    if (wal == NULL) return -1;
+    float v[2] = {1.0f, 2.0f};
+    for (int i = 0; i < 4; i++) {
+        at[i] = wal_size(wal);
+        if (wal_append_insert(wal, v, 2, NULL, NULL) != 0) return -1;
+    }
+    at[4] = wal_size(wal);
+    wal_close(wal);
+    return 0;
+}
+
+static int test_wal_prealloc_recovery(void) {
+    char p[256];
+    if (gv_test_make_temp_path(p, sizeof(p), "gv_wal_prealloc", ".wal") != 0) return 0;
+    uint64_t at[5];
+
+    ASSERT(write_four(p, at) == 0, "write four records");
+    struct stat st;
+    ASSERT(stat(p, &st) == 0 && (uint64_t)st.st_size > at[4], "log is zero-filled past its records");
+    ASSERT(replay_count(p) == 4, "clean preallocated log replays every record");
+
+    ASSERT(write_four(p, at) == 0, "rewrite");
+    ASSERT(flip_byte(p, (long)at[3] + 6) == 0, "tear the last record");
+    ASSERT(replay_count(p) == 3, "torn record past the durable mark is dropped");
+
+    ASSERT(write_four(p, at) == 0, "rewrite");
+    ASSERT(flip_byte(p, (long)at[2] + 6) == 0, "tear the third record, keep the fourth");
+    ASSERT(replay_count(p) == -1, "a tear the header marks durable is corruption");
+    ASSERT(set_durable_mark(p, at[2]) == 0, "power loss before the third sync");
+    GV_WAL *wal = wal_open(p, 2, GV_INDEX_TYPE_KDTREE);
+    ASSERT(wal != NULL, "open settles the torn tail");
+    float v[2] = {3.0f, 4.0f};
+    ASSERT(wal_append_insert(wal, v, 2, NULL, NULL) == 0, "append after settling");
+    wal_close(wal);
+    ASSERT(replay_count(p) == 3, "unacknowledged record after the tear never comes back");
+
+    ASSERT(write_four(p, at) == 0, "rewrite");
+    ASSERT(flip_byte(p, (long)at[0] + 6) == 0, "corrupt the first record");
+    ASSERT(replay_count(p) == -1, "corruption inside the durable prefix is refused");
+    ASSERT(wal_open(p, 2, GV_INDEX_TYPE_KDTREE) == NULL, "open refuses it too");
+    remove(p);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_wal_open_close();
@@ -498,5 +700,9 @@ int main(void) {
     rc |= test_wal_txn_replay();
     rc |= test_wal_txn_crash_atomic();
     rc |= test_wal_in_database();
+    rc |= test_wal_group_commit();
+    rc |= test_wal_sync_period();
+    rc |= test_db_wal_sync_period();
+    rc |= test_wal_prealloc_recovery();
     return rc;
 }

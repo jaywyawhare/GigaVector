@@ -535,6 +535,18 @@ void db_set_bulk_load(GV_Database *db, int on) {
     wal_set_sync_interval(db->wal, on ? 8192 : 1);
 }
 
+int db_set_wal_sync_period_ms(GV_Database *db, unsigned ms) {
+    if (db == NULL) return -1;
+    db->wal_sync_period_ms = ms;
+    return db->wal != NULL ? wal_set_sync_period_ms(db->wal, ms) : 0;
+}
+
+GV_WAL *db_wal_open(GV_Database *db) {
+    GV_WAL *wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
+    if (wal != NULL && db->wal_sync_period_ms != 0) (void)wal_set_sync_period_ms(wal, db->wal_sync_period_ms);
+    return wal;
+}
+
 void db_set_cdc_stream(GV_Database *db, GV_CDCStream *stream) {
     if (db != NULL) db->cdc_stream = stream;
 }
@@ -1323,7 +1335,7 @@ static GV_Database *db_open_without_snapshot(GV_Database *db, const char *filepa
         return NULL;
     }
     if (db->wal_path != NULL) {
-        db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
+        db->wal = db_wal_open(db);
         if (db->wal == NULL) {
             GV_LOG_ERROR("db_open: wal_open failed for '%s' (errno=%d)",
                          db->wal_path, errno);
@@ -1682,7 +1694,7 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
             return NULL;
         }
         if (db->wal_path != NULL) {
-            db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
+            db->wal = db_wal_open(db);
         }
         return db;
     }
@@ -1740,7 +1752,7 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
     in = NULL;
 
     if (db->wal_path != NULL) {
-        db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
+        db->wal = db_wal_open(db);
         if (db->wal == NULL) {
             db_free_open_failure(db);
             return NULL;

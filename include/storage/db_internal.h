@@ -107,6 +107,9 @@ int db_hnsw_link_slots(GV_Database *db, const size_t *slots, size_t n);
 void db_hnsw_link_later(GV_Database *db, const size_t *slots, size_t n);
 /** Stop and join the background linker; caller holds no db lock. */
 void db_linker_stop(GV_Database *db);
+
+/** @brief Open db->wal for the current checkpoint generation and apply the sync period. */
+GV_WAL *db_wal_open(GV_Database *db);
 void db_emit_change(GV_Database *db, GV_CDCEventType cdc_type,
                      GV_EventType event_type, size_t index,
                      const float *data, size_t dimension);

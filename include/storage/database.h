@@ -125,6 +125,7 @@ typedef struct GV_Database {
     int cosine_normalized;         /**< If non-zero, stored dense vectors are L2-normalized. */
     GV_MetadataIndex *metadata_index; /**< Inverted index for fast metadata filtering. */
     int async_indexing;            /**< Non-zero: inserts return before HNSW linking; a background linker catches up. */
+    unsigned wal_sync_period_ms;   /**< Nonzero: the WAL syncs on this timer instead of per write; reapplied on reopen. */
     int link_started;              /**< 1 once the background linker thread exists. */
     int link_stop;                 /**< Set to ask the linker to exit. */
     int link_kicked;               /**< Set when new rows await linking. */
@@ -605,6 +606,16 @@ int db_wal_failed(GV_Database *db);
  * @param on 1 to enable bulk load, 0 to restore per-record durability.
  */
 void db_set_bulk_load(GV_Database *db, int on);
+
+/**
+ * @brief Choose how writes reach disk.
+ * 0 (default): each write returns after its WAL record is synced; concurrent writers
+ * share one sync. Nonzero: writes return before the sync and the WAL is synced every
+ * @p ms, so a power loss can drop up to @p ms of acknowledged writes (a process crash
+ * loses nothing). Everything written so far is synced before this returns.
+ * @return 0 on success, -1 on error. No-op returning 0 for in-memory databases.
+ */
+int db_set_wal_sync_period_ms(GV_Database *db, unsigned ms);
 
 /**
  * @brief Set HNSW efConstruction at runtime (build speed/recall knob). Lower is

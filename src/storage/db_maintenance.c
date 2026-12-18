@@ -385,7 +385,7 @@ int db_replay_wal(GV_Database *db) {
     }
     db_refresh_count(db);
 
-    db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
+    db->wal = db_wal_open(db);
     if (db->wal == NULL) {
         GV_LOG_ERROR("db_replay_wal: wal_open failed for '%s' (errno=%d)", db->wal_path, errno);
         return -1;
@@ -415,7 +415,7 @@ int db_set_wal(GV_Database *db, const char *wal_path) {
     db->wal_path = new_path;
     int rc = 0;
     if (new_path != NULL) {
-        db->wal = wal_open_gen(db->wal_path, db->dimension, (uint32_t)db->index_type, db->checkpoint_gen);
+        db->wal = db_wal_open(db);
         if (db->wal == NULL) {
             GV_LOG_ERROR("db_set_wal: wal_open failed for '%s' (errno=%d)", wal_path, errno);
             gv_free(db->wal_path);

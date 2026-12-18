@@ -194,6 +194,21 @@ int total_found = db_search_batch(
 );
 ```
 
+### Durability
+
+By default, a write returns only after its WAL record is on disk, so it survives a power loss.
+Concurrent writers share one sync. For write-heavy workloads that can lose the last few
+milliseconds of acknowledged writes on power loss (a process crash loses nothing), sync on a
+timer instead:
+
+```c
+db_set_wal_sync_period_ms(db, 5);  /* writes return before the sync; WAL synced every 5 ms */
+db_set_wal_sync_period_ms(db, 0);  /* back to per-write durability (the default) */
+```
+
+At 1M x 768 on a laptop NVMe, a durable single insert takes about 2.8 ms; with a 5 ms period it
+takes about 0.01 ms.
+
 ### Updating and Deleting
 
 ```c
