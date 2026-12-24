@@ -407,14 +407,14 @@ int kg_find_duplicates(const GV_KnowledgeGraph *kg, float threshold,
     size_t dim = kg->config.embedding_dimension;
     size_t n = kg->embedding_count;
     size_t head = threshold >= 0.9f && dim >= 32 ? dim / 4 : dim;
-    float *heads = NULL, far[KG_DUP_BLOCK], limit = 2.0f - 2.0f * threshold + 1e-3f;
+    float *heads = NULL, gaps[KG_DUP_BLOCK], limit = 2.0f - 2.0f * threshold + 1e-3f;
     for (size_t i = 0; i < n && found < max_count; i++) {
         if (i == KG_DUP_PLAIN) heads = kg_unit_heads(kg, head);
         for (size_t j = i + 1; j < n && found < max_count; j++) {
             size_t at = (j - i - 1) % KG_DUP_BLOCK;
             if (heads && at == 0)
-                gv_l2sq_rows(heads + i * head, heads + j * head, n - j < KG_DUP_BLOCK ? n - j : KG_DUP_BLOCK, head, far);
-            if (heads && far[at] > limit) continue;
+                gv_l2sq_rows(heads + i * head, heads + j * head, n - j < KG_DUP_BLOCK ? n - j : KG_DUP_BLOCK, head, gaps);
+            if (heads && gaps[at] > limit) continue;
             float sim = cosine_similarity(kg->emb_nodes[i]->view.embedding,
                                           kg->emb_nodes[j]->view.embedding, dim);
             if (sim >= threshold) {
