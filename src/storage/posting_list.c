@@ -27,7 +27,6 @@
 #include "core/io_batch.h"
 #include "storage/db_index_ops.h"
 #include "storage/disk_page_cache.h"
-#include "storage/mmap.h"
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -599,36 +598,19 @@ int posting_segment_encode_ex(uint64_t head_id, uint64_t sequence,
     return 0;
 }
 
+/** @brief Read the whole file at @p path, which must not be empty, into a gv_alloc'd buffer; 0 or -1. */
 static int posting_read_file_bytes(const char *path, uint8_t **out_buf, size_t *out_len)
 {
-    GV_MMap *mm = mmap_open_readonly(path);
-    if (mm) {
-        const void *data = mmap_data(mm);
-        size_t size = mmap_size(mm);
-        if (!data || size == 0) { mmap_close(mm); return -1; }
-        uint8_t *copy = (uint8_t *)gv_alloc(size);
-        if (!copy) { mmap_close(mm); return -1; }
-        memcpy(copy, data, size);
-        mmap_close(mm);
-        *out_buf = copy;
-        *out_len = size;
-        return 0;
-    }
-
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
-    long sz = ftell(f);
-    if (sz <= 0) { fclose(f); return -1; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
-    uint8_t *buf = (uint8_t *)gv_alloc((size_t)sz);
-    if (!buf) { fclose(f); return -1; }
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+    long sz = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    uint8_t *buf = sz > 0 && fseek(f, 0, SEEK_SET) == 0 ? (uint8_t *)gv_alloc((size_t)sz) : NULL;
+    int ok = buf && fread(buf, 1, (size_t)sz, f) == (size_t)sz;
+    fclose(f);
+    if (!ok) {
         gv_free(buf);
-        fclose(f);
         return -1;
     }
-    fclose(f);
     *out_buf = buf;
     *out_len = (size_t)sz;
     return 0;
@@ -1105,40 +1087,27 @@ int posting_catalog_load(GV_PostingCatalog *cat)
         return -1;
     }
 
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    uint8_t *body = NULL;
+    size_t file_size = 0;
+    errno = 0;
+    if (posting_read_file_bytes(path, &body, &file_size) != 0) {
         if (errno != ENOENT) return -1;
         cat->log_gen = 0;
         return posting_catalog_log_replay(cat);
     }
 
-    char magic[4];
-    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, GV_POSTING_CAT_MAGIC, 4) != 0) {
-        fclose(f);
+    size_t body_len = file_size - sizeof(uint32_t);
+    if (file_size < GV_POSTING_CAT_HDR_SIZE + sizeof(uint32_t) || memcmp(body, GV_POSTING_CAT_MAGIC, 4) != 0 ||
+        gv_crc32(body, body_len) != gv_get_u32(body + body_len)) {
+        gv_free(body);
         return -1;
     }
-    uint32_t version = 0;
-    uint64_t segment_count = 0;
-    if (read_u32(f, &version) != 0 ||
-        version < 1u || version > GV_POSTING_CAT_VERSION ||
-        read_u64(f, &segment_count) != 0) {
-        fclose(f);
+    uint32_t version = gv_get_u32(body + 4);
+    uint64_t segment_count = gv_get_u64(body + 8);
+    if (version < 1u || version > GV_POSTING_CAT_VERSION) {
+        gv_free(body);
         return -1;
     }
-
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
-    long file_size = ftell(f);
-    if (file_size < (long)(GV_POSTING_CAT_HDR_SIZE + sizeof(uint32_t))) { fclose(f); return -1; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
-
-    size_t body_len = (size_t)file_size - sizeof(uint32_t);
-    uint8_t *body = (uint8_t *)gv_alloc(body_len);
-    if (!body) { fclose(f); return -1; }
-    if (fread(body, 1, body_len, f) != body_len) { gv_free(body); fclose(f); return -1; }
-    uint32_t stored_crc = 0;
-    if (read_u32(f, &stored_crc) != 0) { gv_free(body); fclose(f); return -1; }
-    fclose(f);
-    if (gv_crc32(body, body_len) != stored_crc) { gv_free(body); return -1; }
 
     posting_free_segment_refs(cat->segments, cat->segment_count);
     cat->segments = NULL;
