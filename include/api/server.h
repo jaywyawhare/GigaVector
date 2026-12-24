@@ -114,7 +114,7 @@ typedef struct {
 /**
  * @brief Validate and confine a request-supplied save path under a base directory.
  *
- * Deny-by-default confinement helper shared by the REST and gRPC save handlers.
+ * Deny-by-default confinement helper; save handlers go through server_save_path().
  * Rejects absolute paths, any path containing a ".." component, and paths
  * containing NUL or newline bytes. On success writes the joined path
  * (base_dir + "/" + rel_path) into @p out.
@@ -127,6 +127,10 @@ typedef struct {
  */
 int server_confine_save_path(const char *base_dir, const char *rel_path,
                              char *out, size_t out_size);
+
+/** @brief Confine a save of @p db like server_confine_save_path(), also refusing collections and the files @p db keeps next to its own. */
+int server_save_path(const GV_Database *db, const char *base_dir, const char *rel_path,
+                     char *out, size_t out_size);
 
 /**
  * @brief HTTP request context passed to handlers.

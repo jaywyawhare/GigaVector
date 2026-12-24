@@ -154,8 +154,8 @@ void rest_row_id_from_metadata(const GV_Database *db, const GV_Metadata *meta, c
 /** @brief 1 when @p snap or "<snap>.wal" is one of the files of @p db. */
 int rest_aliases_db_files(const GV_Database *db, const char *snap);
 
-/** @brief 1 when @p path is the write-ahead log or text index of @p db. */
-int rest_is_wal_path(const GV_Database *db, const char *path);
+/** @brief 1 when @p path is a file @p db keeps next to its own: its write-ahead log, text index, id map or index data. */
+int rest_is_side_file(const GV_Database *db, const char *path);
 
 /** @brief Queue an admin job (202 + job id), or run it inline without a runner. */
 GV_HttpResponse *rest_run_admin_job(const GV_HandlerContext *ctx, const char *kind, GV_JobFn fn,

@@ -229,17 +229,6 @@ static int rest_job_save(void *arg, char *msg, size_t msg_size) {
     return rc;
 }
 
-/** @brief 1 when a component of @p rel names the directory of the collections. */
-static int rest_enters_collections(const char *rel) {
-    static const char dir[] = "collections";
-    for (const char *p = rel; p && *p;) {
-        size_t n = strcspn(p, "/\\");
-        if (n >= sizeof(dir) - 1 && strncasecmp(p, dir, sizeof(dir) - 1) == 0) return 1;
-        p += n + (p[n] != '\0');
-    }
-    return 0;
-}
-
 GV_HttpResponse *rest_handle_save(const GV_HandlerContext *ctx, const GV_HttpRequest *request) {
     if (!ctx || !ctx->db) return rest_no_database();
     GV_HttpResponse *resp = NULL;
@@ -249,8 +238,7 @@ GV_HttpResponse *rest_handle_save(const GV_HandlerContext *ctx, const GV_HttpReq
     RestFileJob *job = (RestFileJob *)gv_calloc(1, sizeof(*job));
     if (!job) {
         resp = rest_memory_error();
-    } else if (server_confine_save_path(rest_data_dir(ctx), rel, job->path, sizeof(job->path)) != 0 ||
-               rest_enters_collections(rel) || rest_is_wal_path(ctx->db, job->path)) {
+    } else if (server_save_path(ctx->db, rest_data_dir(ctx), rel, job->path, sizeof(job->path)) != 0) {
         resp = rest_bad_request("invalid_path", "Invalid or unsafe save path");
     }
     gv_json_free(body);

@@ -1087,7 +1087,7 @@ static void handle_save(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     const char *base_dir = server->config.data_dir
                                ? server->config.data_dir : GV_GRPC_DEFAULT_DATA_DIR;
     char confined[1024];
-    if (server_confine_save_path(base_dir, path, confined, sizeof(confined)) != 0) {
+    if (server_save_path(server->db, base_dir, path, confined, sizeof(confined)) != 0) {
         grpc_fail(io, msg->request_id, "invalid or unsafe save path");
         return;
     }

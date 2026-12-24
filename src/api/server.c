@@ -156,6 +156,26 @@ int server_confine_save_path(const char *base_dir, const char *rel_path,
     return 0;
 }
 
+/** @brief 1 when a component of @p rel names the directory of the collections. */
+static int enters_collections(const char *rel) {
+    static const char dir[] = "collections";
+    for (const char *p = rel; p && *p;) {
+        size_t n = strcspn(p, "/\\");
+        if (n >= sizeof(dir) - 1 && strncasecmp(p, dir, sizeof(dir) - 1) == 0) return 1;
+        p += n + (p[n] != '\0');
+    }
+    return 0;
+}
+
+int server_save_path(const GV_Database *db, const char *base_dir, const char *rel_path,
+                     char *out, size_t out_size) {
+    if (!db || enters_collections(rel_path) ||
+        server_confine_save_path(base_dir, rel_path, out, out_size) != 0) {
+        return -1;
+    }
+    return rest_is_side_file(db, out) ? -1 : 0;
+}
+
 void server_config_init(GV_ServerConfig *config) {
     if (!config) return;
     *config = DEFAULT_CONFIG;

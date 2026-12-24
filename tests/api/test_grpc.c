@@ -11,6 +11,8 @@
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/socket.h>
+#include "api/rest_handlers.h"
+#include "core/utils.h"
 #endif
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
@@ -561,6 +563,96 @@ static int test_grpc_fail_closed_and_token(void) {
     db_close(db);
     return 0;
 }
+
+/** @brief Status of a gRPC SAVE to @p path. */
+static int32_t save_over_grpc(GV_GrpcServer *server, const char *path) {
+    uint8_t resp[300];
+    size_t n = 0;
+    if (grpc_roundtrip_fuzz(server, GV_MSG_SAVE, (const uint8_t *)path, strlen(path), resp, sizeof(resp), &n) != 0 || n < 4) {
+        return -99;
+    }
+    return (int32_t)gv_get_u32_be(resp);
+}
+
+/** @brief Status of a REST POST /save to @p path. */
+static int save_over_rest(GV_Database *db, const char *dir, const char *path) {
+    GV_ServerConfig cfg;
+    server_config_init(&cfg);
+    cfg.data_dir = dir;
+    GV_HandlerContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.db = db;
+    ctx.config = &cfg;
+    char body[256];
+    snprintf(body, sizeof(body), "{\"filepath\":\"%s\"}", path);
+    GV_HttpRequest req;
+    memset(&req, 0, sizeof(req));
+    req.method = GV_HTTP_POST;
+    req.url = "/save";
+    req.body = body;
+    req.body_length = strlen(body);
+    GV_HttpResponse *resp = rest_route(&ctx, &req);
+    int status = resp ? (int)resp->status : 0;
+    rest_response_free(resp);
+    return status;
+}
+
+static int test_grpc_save_keeps_database_files(void) {
+    static const char *const refused[] = {
+        "live.gvdb.wal", "./live.gvdb.wal", "live.gvdb.wal.ckptgen", "live.gvdb.text", "live.gvdb.ids",
+        "live.gvdb.ids.g3", "live.gvdb.diskann", "live.gvdb.ivfdisk/x", "collections/x.gvdb",
+        "Collections/x.gvdb", "sub/collections/x.gvdb", "../x.gvdb", "/x.gvdb",
+    };
+    char dir[256], coll[300], live[300], wal[320], snap[300];
+    ASSERT(gv_test_make_temp_path(dir, sizeof(dir), "gv_grpc_save", "") == 0, "temp path");
+    snprintf(coll, sizeof(coll), "%s/collections", dir);
+    snprintf(live, sizeof(live), "%s/live.gvdb", dir);
+    snprintf(wal, sizeof(wal), "%s/live.gvdb.wal", dir);
+    snprintf(snap, sizeof(snap), "%s/live.gvdb.bak", dir);
+    ASSERT(gv_test_mkdir(dir) == 0 && gv_test_mkdir(coll) == 0, "make directories");
+
+    GV_Database *db = db_open(live, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open");
+    float v[2] = {1.0f, 0.0f};
+    ASSERT(db_add_vector(db, v, 2) == 0, "add");
+    size_t before = 0, after = 0;
+    unsigned char *was = gv_test_read_file(wal, &before);
+    ASSERT(was != NULL && before > 0, "the row is in the log");
+
+    GV_GrpcConfig config;
+    grpc_config_init(&config);
+    config.data_dir = dir;
+    GV_GrpcServer *server = grpc_create(db, &config);
+    ASSERT(server != NULL, "grpc_create");
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        int32_t g = save_over_grpc(server, refused[i]);
+        int r = save_over_rest(db, dir, refused[i]);
+        if (g != -1 || r != 400) {
+            fprintf(stderr, "FAIL: save to %s: grpc %d, rest %d\n", refused[i], (int)g, r);
+            bad++;
+        }
+    }
+    unsigned char *now = gv_test_read_file(wal, &after);
+    if (!now || after != before || memcmp(was, now, before) != 0) {
+        fprintf(stderr, "FAIL: a save replaced the write-ahead log\n");
+        bad++;
+    }
+    free(was);
+    free(now);
+    if (save_over_grpc(server, "live.gvdb.bak") != 0 || !gv_test_file_exists(snap) ||
+        save_over_rest(db, dir, "live.gvdb.bak") != 200 || save_over_grpc(server, "live.gvdb") != 0) {
+        fprintf(stderr, "FAIL: snapshots and the database file itself can be saved to\n");
+        bad++;
+    }
+    grpc_destroy(server);
+    db_close(db);
+    gv_test_remove_db(live);
+    gv_test_remove_db(snap);
+    rmdir(coll);
+    rmdir(dir);
+    return bad ? -1 : 0;
+}
 #endif
 
 typedef int (*test_fn)(void);
@@ -593,6 +685,7 @@ int main(void) {
 #ifndef _WIN32
         {"Testing grpc_wide_ids_and_nan_dispatch...", test_grpc_wide_ids_and_nan_dispatch},
         {"Testing grpc_fail_closed_and_token...", test_grpc_fail_closed_and_token},
+        {"Testing grpc_save_keeps_database_files...", test_grpc_save_keeps_database_files},
 #endif
     };
     int n = sizeof(tests) / sizeof(tests[0]);

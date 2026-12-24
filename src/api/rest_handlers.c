@@ -977,21 +977,35 @@ static int rest_same_file(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
 
-int rest_is_wal_path(const GV_Database *db, const char *path) {
+/** @brief 1 when @p path is @p own, or @p own with a further suffix or component. */
+static int rest_extends_file(const char *path, const char *own) {
+    char head[1100];
+    for (size_t n = 0; own && n < sizeof(head); n++) {
+        head[n] = '\0';
+        if (strchr("./\\", path[n]) && rest_same_file(head, own)) return 1;
+        if (path[n] == '\0') break;
+        head[n] = path[n];
+    }
+    return 0;
+}
+
+int rest_is_side_file(const GV_Database *db, const char *path) {
+    static const char *const suffixes[] = {"wal", "text", "ids", "diskann", "ivfdisk", "repl", "lock"};
     char own[1100];
     if (!db->filepath) return 0;
-    snprintf(own, sizeof(own), "%s.wal", db->filepath);
-    if (rest_same_file(path, own) || rest_same_file(path, db->wal_path)) return 1;
-    snprintf(own, sizeof(own), "%s.text", db->filepath);
-    return rest_same_file(path, own);
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        snprintf(own, sizeof(own), "%s.%s", db->filepath, suffixes[i]);
+        if (rest_extends_file(path, own)) return 1;
+    }
+    return rest_extends_file(path, db->wal_path);
 }
 
 int rest_aliases_db_files(const GV_Database *db, const char *snap) {
     if (!db || !db->filepath) return 0;
     char wal[1100];
     snprintf(wal, sizeof(wal), "%s.wal", snap);
-    return rest_same_file(snap, db->filepath) || rest_is_wal_path(db, snap) ||
-           rest_same_file(wal, db->filepath) || rest_is_wal_path(db, wal);
+    return rest_same_file(snap, db->filepath) || rest_is_side_file(db, snap) ||
+           rest_same_file(wal, db->filepath) || rest_is_side_file(db, wal);
 }
 
 /** @brief Shared /graph/wal/attach and /kg/wal/attach: confine {"path"} to data_dir and refuse database aliases. */
