@@ -1,5 +1,7 @@
 #include <locale.h>
 #include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -61,6 +63,41 @@ static int test_numfmt(void) {
     return 0;
 }
 
+/** @brief Next value of a xorshift sequence. */
+static uint64_t next_random(uint64_t *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    return *state;
+}
+
+/** @brief gv_fmt_double_c prints what snprintf does. */
+static int check_exact(double v) {
+    char want[64], got[64];
+    snprintf(want, sizeof(want), "%.17g", v);
+    ASSERT(gv_fmt_double_c(got, sizeof(got), v) == (int)strlen(want) && strcmp(got, want) == 0, want);
+    return 0;
+}
+
+static int test_exact_decimals(void) {
+    static const double edges[] = {0.0, -0.0, 1.0, -1.0, 0.1, 0.5, 1e-4, 9.9999999999999991e-05, 1e-5, 1e-10,
+        9.9999999999999994e-11, 1e15, 1e16, 9999999999999998.0, 99999999999999984.0, 1e17, 1e22, 1e300, 5e-324,
+        9007199254740991.0, 9007199254740993.0, 0.99999999999999989, 1.0000000000000002, 123456789012345680.0};
+    uint64_t state = 88172645463325252u;
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) if (check_exact(edges[i]) != 0) return -1;
+    for (int i = 0; i < 200000; i++) {
+        uint64_t r = next_random(&state), exponent = 1023 - 40 + next_random(&state) % 100;
+        uint64_t bits = (r & 0x800fffffffffffffu) | exponent << 52;
+        double v;
+        memcpy(&v, &bits, sizeof(v));
+        if (check_exact(v) != 0 || check_exact((double)(float)v) != 0) return -1;
+        if (check_exact((double)(int64_t)(r % 2000000) / 1000.0) != 0) return -1;
+    }
+    char small[4];
+    ASSERT(gv_fmt_double_c(small, sizeof(small), 0.125) == 5 && strcmp(small, "0.1") == 0, "a short buffer is cut");
+    return 0;
+}
+
 static int test_cpu_count(void) {
     long n = gv_get_cpu_count();
     ASSERT(n >= 1, "cpu count >= 1");
@@ -74,6 +111,7 @@ static int test_cpu_count(void) {
 
 int main(void) {
     if (test_numfmt() != 0) return 1;
+    if (test_exact_decimals() != 0) return 1;
     if (test_cpu_count() != 0) return 1;
     fprintf(stderr, "OK: numfmt/cpu-count tests passed\n");
     return 0;

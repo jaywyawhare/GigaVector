@@ -1182,11 +1182,7 @@ static int stringify_value(StringifyState *state, const GV_JsonValue *value) {
                 return stringify_append(state, "null");
             }
 
-            if (num == floor(num) && fabs(num) < 9007199254740992.0) {
-                gv_snprintf_c(num_buf, sizeof(num_buf), "%.0f", num);
-            } else {
-                gv_snprintf_c(num_buf, sizeof(num_buf), "%.17g", num);
-            }
+            gv_fmt_double_c(num_buf, sizeof(num_buf), num);
             return stringify_append(state, num_buf);
         }
 

@@ -61,6 +61,8 @@ GV_HttpResponse *rest_response_json(GV_JsonValue *data) {
     return response;
 }
 
+#define REST_NUMBER_MAX 32
+
 /** @brief Ensure room for @p extra more bytes plus a NUL. */
 void rest_sb_reserve(RestSb *sb, size_t extra) {
     if (sb->err) return;
@@ -98,17 +100,12 @@ void rest_sb_puts(RestSb *sb, const char *s) {
 
 /** @brief Append @p num formatted exactly as gv_json_stringify formats a number. */
 void rest_sb_number(RestSb *sb, double num) {
-    char tmp[64];
     if (isnan(num) || isinf(num)) {
         rest_sb_puts(sb, "null");
         return;
     }
-    if (num == floor(num) && fabs(num) < 9007199254740992.0) {
-        gv_snprintf_c(tmp, sizeof(tmp), "%.0f", num);
-    } else {
-        gv_snprintf_c(tmp, sizeof(tmp), "%.17g", num);
-    }
-    rest_sb_puts(sb, tmp);
+    rest_sb_reserve(sb, REST_NUMBER_MAX);
+    if (!sb->err) sb->len += (size_t)gv_fmt_double_c(sb->data + sb->len, REST_NUMBER_MAX, num);
 }
 
 /** @brief Append @p str as an escaped JSON string (null when NULL). */
