@@ -334,7 +334,7 @@ TEST_BINS := $(patsubst $(TEST_DIR)/%.c,$(BUILD_DIR)/%$(EXE_EXT),$(TEST_SRCS))
 # not unblock a thread blocked in accept(), so a server stop-path join never
 # returns (on Linux shutdown() does wake accept()). They are fully covered on
 # Linux and already skipped on Windows (stubbed sockets); skip on macOS too.
-# Matched by basename in the c-test loop below.
+# Matched by basename in scripts/run_tests.sh.
 ifeq ($(UNAME_S),Darwin)
 CTEST_SKIP := test_repl_tcp test_repl_tcp_fault test_repl_checkpoint test_shard_rpc test_graph_rpc \
               test_cluster_membership test_repl_raft test_graph_distributed test_grpc
@@ -350,10 +350,7 @@ DST_BINS := $(patsubst $(TEST_DIR)/%.c,$(BUILD_DIR)/%$(EXE_EXT),$(DST_SRCS))
 .PHONY: dst-test
 dst-test: lib $(DST_BINS)
 	@echo "Running DST oracles..."
-	@for test in $(DST_BINS); do \
-		echo "Running $$test..."; \
-		LD_LIBRARY_PATH=$(LIB_DIR):$$LD_LIBRARY_PATH $$test || exit 1; \
-	done
+	@scripts/run_tests.sh $(DST_BINS)
 	@echo "All DST oracles passed"
 
 ASAN_FLAGS := -fsanitize=address -fno-omit-frame-pointer -g
@@ -376,12 +373,7 @@ python-test-comprehensive: lib
 .PHONY: c-test
 c-test: lib $(TEST_BINS)
 	@echo "Running all C tests..."
-	@for test in $(TEST_BINS); do \
-		base=$$(basename $$test); \
-		case " $(CTEST_SKIP) " in *" $$base "*) echo "Skipping $$base (platform-excluded)"; continue;; esac; \
-		echo "Running $$test..."; \
-		LD_LIBRARY_PATH=$(LIB_DIR):$$LD_LIBRARY_PATH $$test || exit 1; \
-	done
+	@TEST_SKIP="$(CTEST_SKIP)" scripts/run_tests.sh $(TEST_BINS)
 	@echo "All C tests passed"
 
 .PHONY: c-test-single
@@ -409,11 +401,7 @@ test-asan:
 	@$(MAKE) CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" lib
 	@$(MAKE) CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" $(TEST_BINS)
 	@echo "Running tests with AddressSanitizer..."
-	@for test in $(TEST_BINS); do \
-		echo "Running $$test with ASAN..."; \
-		ASAN_OPTIONS=detect_leaks=1 \
-		LD_LIBRARY_PATH=$(LIB_DIR):$$LD_LIBRARY_PATH $$test || exit 1; \
-	done
+	@ASAN_OPTIONS=detect_leaks=1 scripts/run_tests.sh $(TEST_BINS)
 	@echo "All ASAN tests passed"
 
 .PHONY: test-tsan
@@ -424,10 +412,7 @@ test-tsan:
 	@$(MAKE) CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" lib
 	@$(MAKE) CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" $(TEST_BINS)
 	@echo "Running tests with ThreadSanitizer..."
-	@for test in $(TEST_BINS); do \
-		echo "Running $$test with TSAN..."; \
-		LD_LIBRARY_PATH=$(LIB_DIR):$$LD_LIBRARY_PATH $$test || exit 1; \
-	done
+	@scripts/run_tests.sh $(TEST_BINS)
 	@echo "All TSAN tests passed"
 
 .PHONY: test-ubsan
@@ -438,11 +423,7 @@ test-ubsan:
 	@$(MAKE) CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" lib
 	@$(MAKE) CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" $(TEST_BINS)
 	@echo "Running tests with UndefinedBehaviorSanitizer..."
-	@for test in $(TEST_BINS); do \
-		echo "Running $$test with UBSAN..."; \
-		UBSAN_OPTIONS=halt_on_error=1 \
-		LD_LIBRARY_PATH=$(LIB_DIR):$$LD_LIBRARY_PATH $$test || exit 1; \
-	done
+	@UBSAN_OPTIONS=halt_on_error=1 scripts/run_tests.sh $(TEST_BINS)
 	@echo "All UBSAN tests passed"
 
 .PHONY: test-valgrind
@@ -540,13 +521,11 @@ test-all: c-test python-test-comprehensive test-asan test-tsan test-ubsan \
 .PHONY: test-coverage
 test-coverage:
 	@$(MAKE) clean
-	@echo "Building with coverage instrumentation (using -O0 for accurate coverage)..."
-	@$(MAKE) CFLAGS="$(filter-out -O3,$(CFLAGS)) -O0 --coverage" \
+	@echo "Building with coverage instrumentation at -O1..."
+	@$(MAKE) CFLAGS="$(filter-out -O3,$(CFLAGS)) -O1 --coverage" \
 		LDFLAGS="$(LDFLAGS) --coverage" lib $(TEST_BINS)
 	@echo "Running tests with coverage..."
-	@for test in $(TEST_BINS); do \
-		LD_LIBRARY_PATH=$(LIB_DIR):$$LD_LIBRARY_PATH $$test || exit 1; \
-	done
+	@scripts/run_tests.sh $(TEST_BINS)
 	@echo "Coverage data generated in .gcda files in $(OBJ_DIR)/"
 	@if command -v lcov >/dev/null 2>&1; then \
 		echo ""; \
@@ -758,11 +737,11 @@ server-test: gvserver
 clients-test: gvserver
 	@bash scripts/run_client_tests.sh $(BIN_DIR)/gvserver
 
-# Everything push CI runs that can run on this machine, one step at a time.
+# What push CI always runs and this machine can run, one step at a time. `make formal` and
+# `make test-asan` are separate: CI runs those only when related files change.
 # macOS and Windows jobs stay CI-only. Missing optional tools fail the step.
 CI_LOCAL_STEPS := lib check-exports c-test python-test dst-test test-corrupt-resilience \
 	src-lint formal-lint formal-coverage ci-lint \
-	quint-typecheck quint-test quint-witness cbmc-smoke quint-replay \
 	fuzz-corpus cppcheck clang-tidy clients-test strict
 
 .PHONY: ci-local
