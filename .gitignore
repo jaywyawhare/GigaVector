@@ -111,3 +111,7 @@ _apalache-out/
 /.fuzz-corpus/
 python/build-make-py/
 python/build-cmake-py/
+
+# The Rust client is a library crate
+clients/rust/target/
+clients/rust/Cargo.lock
