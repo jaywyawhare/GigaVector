@@ -1136,19 +1136,19 @@ static int saml_attribute(const char *xml, const char *name, char *out, size_t o
     return 0;
 }
 
-/** @brief Add every value of attribute @p name to the groups of @p token, at most MAX_GROUPS. */
+/** @brief Add every value of every attribute @p name to the groups of @p token, at most MAX_GROUPS. */
 static void saml_take_groups(GV_SSOToken *token, const char *xml, const char *name) {
     const char *end = NULL;
-    size_t len = 0;
-    const char *at = saml_find_attribute(xml, name, &end);
-    if (!at || !(at = saml_next_text(at, end, "AttributeValue", &len))) return;
-    token->groups = gv_calloc(MAX_GROUPS, sizeof(char *));
-    for (; token->groups && at && token->group_count < MAX_GROUPS;
-         at = saml_next_text(at + len, end, "AttributeValue", &len)) {
-        char buf[512];
-        if (len >= sizeof(buf)) continue;
-        saml_copy_text(at, len, buf, sizeof(buf));
-        if ((token->groups[token->group_count] = gv_dup_cstr(buf)) != NULL) token->group_count++;
+    for (const char *at = saml_find_attribute(xml, name, &end); at; at = saml_find_attribute(end, name, &end)) {
+        size_t len = 0;
+        while ((at = saml_next_text(at + len, end, "AttributeValue", &len)) != NULL) {
+            char buf[512];
+            if (!token->groups) token->groups = gv_calloc(MAX_GROUPS, sizeof(char *));
+            if (!token->groups || token->group_count >= MAX_GROUPS) return;
+            if (len >= sizeof(buf)) continue;
+            saml_copy_text(at, len, buf, sizeof(buf));
+            if ((token->groups[token->group_count] = gv_dup_cstr(buf)) != NULL) token->group_count++;
+        }
     }
 }
 
@@ -1541,7 +1541,8 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
     }
 
     static const char *const group_attributes[] = {
-        "groups", "http://schemas.xmlsoap.org/claims/Group", "urn:oid:1.3.6.1.4.1.5923.1.5.1.1",
+        "groups", "http://schemas.microsoft.com/ws/2008/06/identity/claims/groups",
+        "http://schemas.xmlsoap.org/claims/Group", "urn:oid:1.3.6.1.4.1.5923.1.5.1.1",
     };
     for (size_t i = 0; i < sizeof(group_attributes) / sizeof(group_attributes[0]) && !token->groups; i++) {
         saml_take_groups(token, xml, group_attributes[i]);

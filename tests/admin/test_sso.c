@@ -667,6 +667,37 @@ static int test_saml_conditions(void) {
     return bad ? -1 : 0;
 }
 
+static int test_saml_repeated_groups(void) {
+    static const char *const names[] = {
+        "groups", "http://schemas.microsoft.com/ws/2008/06/identity/claims/groups",
+    };
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    ASSERT(key != NULL, "rsa keygen");
+    GV_SSOManager *mgr = saml_manager(key);
+    ASSERT(mgr != NULL, "create saml");
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        static char attrs[4096], doc[8192];
+        snprintf(attrs, sizeof(attrs),
+            "<saml:Attribute Name=\"%s\"><saml:AttributeValue>users</saml:AttributeValue></saml:Attribute>"
+            "<saml:Attribute Name=\"%s\"/>"
+            "<saml:Attribute Name=\"other\"><saml:AttributeValue>x</saml:AttributeValue></saml:Attribute>"
+            "<saml:Attribute FriendlyName=\"g\" Name=\"%s\"><saml:AttributeValue>dev</saml:AttributeValue>"
+            "<saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>", names[i], names[i], names[i]);
+        ASSERT(sign_assertion(key, attrs, "saml:", doc, sizeof(doc)) == 0, "sign");
+        GV_SSOToken *t = saml_validate(mgr, doc);
+        if (!t || t->group_count != 3 || strcmp(t->groups[0], "users") != 0 || strcmp(t->groups[1], "dev") != 0 ||
+            strcmp(t->groups[2], "admins") != 0 || !t->is_admin) {
+            fprintf(stderr, "FAIL: repeated '%s': token %d, %zu groups\n", names[i], t != NULL, t ? t->group_count : 0);
+            bad++;
+        }
+        sso_free_token(t);
+    }
+    sso_destroy(mgr);
+    EVP_PKEY_free(key);
+    return bad ? -1 : 0;
+}
+
 static int test_saml_signature_wrapping(void) {
     EVP_PKEY *key = EVP_RSA_gen(2048);
     ASSERT(key != NULL, "rsa keygen");
@@ -745,6 +776,7 @@ int main(void) {
         {"Testing saml_attribute_prefixes...", test_saml_attribute_prefixes},
         {"Testing saml_moved_signature...", test_saml_moved_signature},
         {"Testing saml_conditions...", test_saml_conditions},
+        {"Testing saml_repeated_groups...", test_saml_repeated_groups},
 #endif
     };
     int n = sizeof(tests) / sizeof(tests[0]);
