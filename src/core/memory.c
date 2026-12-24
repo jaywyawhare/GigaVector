@@ -5,6 +5,16 @@
 
 #include "core/tcalloc.h"
 
+#ifdef _WIN32
+#include <windows.h>
+
+/** @brief Keep the DLL mapped until the process ends: pool threads and thread-exit handlers run its code after an unload. */
+__attribute__((constructor)) static void gv_pin_module(void) {
+    HMODULE self;
+    (void)GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)(void *)&gv_pin_module, &self);
+}
+#endif
+
 #ifdef GV_PROFILE_ALLOC
 
 static size_t   s_live_bytes;
