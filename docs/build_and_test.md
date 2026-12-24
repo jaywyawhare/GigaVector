@@ -180,7 +180,7 @@ chmod +x build_and_test.sh
 ## CMake Build
 
 ```bash
-cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+cmake -B build-cmake
 cmake --build build-cmake
 cd build-cmake && ctest
 ```
@@ -189,12 +189,14 @@ Options (pass as `-D<OPTION>=ON|OFF`):
 
 | Option | Default | Effect |
 |--------|---------|--------|
+| `CMAKE_BUILD_TYPE` | `Release` | Build type; `Debug` compiles without optimisation |
 | `BUILD_SHARED_LIBS` | ON | Build the shared library |
 | `BUILD_TESTS` | ON | Build the test executables |
 | `BUILD_BENCHMARKS` | ON | Build the benchmark executables |
 | `ENABLE_SANITIZERS` | OFF | AddressSanitizer and UBSan |
 | `ENABLE_TSAN` | OFF | ThreadSanitizer (not combinable with ASAN) |
 | `ENABLE_COVERAGE` | OFF | Code coverage instrumentation |
+| `GV_NO_DISK_FLUSH` | OFF | Skip disk flushes, only for running the tests on a slow disk |
 | `GV_SIMD` | `portable` | SIMD baseline: `portable`, `avx2` or `native` (`-march=native`); wider kernels are dispatched at runtime |
 | `ENABLE_NATIVE_OPTIMIZATIONS` | OFF | Shorthand for `GV_SIMD=native` |
 | `ENABLE_CUDA` | OFF | CUDA kernels (offered only when a CUDA compiler is found) |

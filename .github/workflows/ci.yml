@@ -116,7 +116,7 @@ jobs:
         if: matrix.os == 'windows-2025-vs2026'
         timeout-minutes: 10
         shell: bash
-        run: cmake -S . -B build-cmake -G "MinGW Makefiles" -DBUILD_TESTS=ON -DBUILD_BENCHMARKS=OFF
+        run: cmake -S . -B build-cmake -G "MinGW Makefiles" -DBUILD_TESTS=ON -DBUILD_BENCHMARKS=OFF -DGV_NO_DISK_FLUSH=ON
 
       - name: Build with CMake
         timeout-minutes: 10

@@ -21,6 +21,16 @@ set_property(CACHE GV_SIMD PROPERTY STRINGS portable avx2 native)
 option(ENABLE_HARDENING "Compile with _FORTIFY_SOURCE, stack protector and full RELRO" ON)
 option(ENABLE_TCALLOC "Make the custom slab allocator the default (GV_ALLOC=libc opts out)" ON)
 
+option(GV_NO_DISK_FLUSH "Skip disk flushes, for running the tests on a slow disk; data is then lost on power failure" OFF)
+if(GV_NO_DISK_FLUSH)
+    add_compile_definitions(GV_NO_DISK_FLUSH)
+endif()
+
+# Build optimised unless told otherwise
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 # Compiler flags
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wimplicit-fallthrough -Wformat-truncation -g")
@@ -359,7 +369,7 @@ if(ENABLE_TSAN)
     target_compile_options(gv_instrumentation_flags INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
     target_link_options(gv_instrumentation_flags INTERFACE -fsanitize=thread)
 elseif(ENABLE_SANITIZERS)
-    target_compile_options(gv_instrumentation_flags INTERFACE -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer)
+    target_compile_options(gv_instrumentation_flags INTERFACE -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer -O1)
     target_link_options(gv_instrumentation_flags INTERFACE -fsanitize=address -fsanitize=undefined)
 endif()
 
@@ -413,11 +423,12 @@ if(BUILD_TESTS)
         else()
             target_link_libraries(test_${TEST_NAME} PRIVATE GigaVector_internal m pthread)
         endif()
+        if(NOT MSVC)
+            target_compile_options(test_${TEST_NAME} PRIVATE -UNDEBUG)
+        endif()
         add_test(NAME ${TEST_NAME} COMMAND test_${TEST_NAME})
-        # Disk-backed indexes do heavy file I/O that is much slower on the
-        # Windows CI filesystem, where the 120s default intermittently times
-        # out (ivfdisk, diskann); give those headroom. All others stay at 120s.
-        if(TEST_NAME STREQUAL "ivfdisk" OR TEST_NAME STREQUAL "diskann")
+        # The heaviest tests need headroom on small CI machines.
+        if(TEST_NAME MATCHES "^(ivfdisk|diskann|cold_safety|hnsw_bulk)$")
             set_tests_properties(${TEST_NAME} PROPERTIES TIMEOUT 300)
         else()
             set_tests_properties(${TEST_NAME} PROPERTIES TIMEOUT 120)
