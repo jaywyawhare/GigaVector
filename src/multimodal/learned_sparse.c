@@ -459,6 +459,19 @@ void ls_destroy(GV_LearnedSparseIndex *idx) {
     gv_free(idx);
 }
 
+/** @brief Make room for @p need documents; 0 or -1. Caller holds the write lock. */
+static int ls_docs_reserve(GV_LearnedSparseIndex *idx, size_t need) {
+    size_t cap = idx->doc_capacity;
+    while (cap < need) cap *= 2;
+    if (cap == idx->doc_capacity) return 0;
+    GV_LSDocMeta *docs = (GV_LSDocMeta *)gv_realloc(idx->docs, cap * sizeof(GV_LSDocMeta));
+    if (!docs) return -1;
+    memset(docs + idx->doc_capacity, 0, (cap - idx->doc_capacity) * sizeof(GV_LSDocMeta));
+    idx->docs = docs;
+    idx->doc_capacity = cap;
+    return 0;
+}
+
 int ls_insert(GV_LearnedSparseIndex *idx, const GV_LSSparseEntry *entries,
                  size_t count) {
     if (!idx || !entries || count == 0) return -1;
@@ -466,18 +479,9 @@ int ls_insert(GV_LearnedSparseIndex *idx, const GV_LSSparseEntry *entries,
 
     pthread_rwlock_wrlock(&idx->rwlock);
 
-    if (idx->doc_count >= idx->doc_capacity) {
-        size_t new_cap = idx->doc_capacity * 2;
-        GV_LSDocMeta *new_docs = (GV_LSDocMeta *)gv_realloc(
-            idx->docs, new_cap * sizeof(GV_LSDocMeta));
-        if (!new_docs) {
-            pthread_rwlock_unlock(&idx->rwlock);
-            return -1;
-        }
-        memset(new_docs + idx->doc_capacity, 0,
-               (new_cap - idx->doc_capacity) * sizeof(GV_LSDocMeta));
-        idx->docs = new_docs;
-        idx->doc_capacity = new_cap;
+    if (ls_docs_reserve(idx, idx->doc_count + 1) != 0) {
+        pthread_rwlock_unlock(&idx->rwlock);
+        return -1;
     }
 
     size_t doc_id = idx->doc_count;
@@ -653,25 +657,20 @@ GV_LearnedSparseIndex *ls_load(const char *path) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
 
+    GV_LearnedSparseIndex *idx = NULL;
     char magic[GV_LS_MAGIC_LEN];
     if (fread(magic, 1, GV_LS_MAGIC_LEN, fp) != GV_LS_MAGIC_LEN ||
-        memcmp(magic, GV_LS_MAGIC, GV_LS_MAGIC_LEN) != 0) {
-        fclose(fp);
-        return NULL;
-    }
+        memcmp(magic, GV_LS_MAGIC, GV_LS_MAGIC_LEN) != 0) goto fail;
 
     uint32_t version = 0;
-    if (read_u32(fp, &version) != 0 || version != GV_LS_VERSION) {
-        fclose(fp);
-        return NULL;
-    }
+    if (read_u32(fp, &version) != 0 || version != GV_LS_VERSION) goto fail;
 
     uint64_t vocab_size = 0, max_nonzeros = 0, wand_block_size = 0;
     uint32_t use_wand = 0;
-    if (read_u64(fp, &vocab_size) != 0)      { fclose(fp); return NULL; }
-    if (read_u64(fp, &max_nonzeros) != 0)    { fclose(fp); return NULL; }
-    if (read_u32(fp, &use_wand) != 0)        { fclose(fp); return NULL; }
-    if (read_u64(fp, &wand_block_size) != 0) { fclose(fp); return NULL; }
+    if (read_u64(fp, &vocab_size) != 0)      goto fail;
+    if (read_u64(fp, &max_nonzeros) != 0)    goto fail;
+    if (read_u32(fp, &use_wand) != 0)        goto fail;
+    if (read_u64(fp, &wand_block_size) != 0) goto fail;
 
     GV_LearnedSparseConfig cfg;
     cfg.vocab_size      = (size_t)vocab_size;
@@ -681,28 +680,13 @@ GV_LearnedSparseIndex *ls_load(const char *path) {
 
     uint64_t doc_count_raw = 0;
     if (read_u64(fp, &doc_count_raw) != 0 || doc_count_raw > UINT64_MAX / 12 ||
-        !gv_file_has_bytes(fp, doc_count_raw * 12)) { fclose(fp); return NULL; }
+        !gv_file_has_bytes(fp, doc_count_raw * 12)) goto fail;
 
-    GV_LearnedSparseIndex *idx = ls_create(&cfg);
-    if (!idx) { fclose(fp); return NULL; }
+    idx = ls_create(&cfg);
+    if (!idx) goto fail;
 
     size_t doc_count = (size_t)doc_count_raw;
-    if (doc_count > 0) {
-        while (idx->doc_capacity < doc_count) {
-            size_t new_cap = idx->doc_capacity * 2;
-            GV_LSDocMeta *new_docs = (GV_LSDocMeta *)gv_realloc(
-                idx->docs, new_cap * sizeof(GV_LSDocMeta));
-            if (!new_docs) {
-                ls_destroy(idx);
-                fclose(fp);
-                return NULL;
-            }
-            memset(new_docs + idx->doc_capacity, 0,
-                   (new_cap - idx->doc_capacity) * sizeof(GV_LSDocMeta));
-            idx->docs = new_docs;
-            idx->doc_capacity = new_cap;
-        }
-    }
+    if (ls_docs_reserve(idx, doc_count) != 0) goto fail;
 
     idx->doc_count         = doc_count;
     idx->active_docs       = 0;
@@ -710,11 +694,7 @@ GV_LearnedSparseIndex *ls_load(const char *path) {
     for (size_t i = 0; i < doc_count; i++) {
         uint64_t ec = 0;
         uint32_t del = 0;
-        if (read_u64(fp, &ec) != 0 || read_u32(fp, &del) != 0) {
-            ls_destroy(idx);
-            fclose(fp);
-            return NULL;
-        }
+        if (read_u64(fp, &ec) != 0 || read_u32(fp, &del) != 0) goto fail;
         idx->docs[i].entry_count = (size_t)ec;
         idx->docs[i].deleted     = (int)del;
         if (!del) {
@@ -724,11 +704,7 @@ GV_LearnedSparseIndex *ls_load(const char *path) {
     }
 
     uint64_t non_empty_count = 0;
-    if (read_u64(fp, &non_empty_count) != 0) {
-        ls_destroy(idx);
-        fclose(fp);
-        return NULL;
-    }
+    if (read_u64(fp, &non_empty_count) != 0) goto fail;
 
     size_t block_size = cfg.use_wand ? cfg.wand_block_size : 0;
     idx->total_postings = 0;
@@ -736,45 +712,30 @@ GV_LearnedSparseIndex *ls_load(const char *path) {
     for (uint64_t t = 0; t < non_empty_count; t++) {
         uint32_t tid = 0;
         uint64_t pcount = 0;
-        if (read_u32(fp, &tid) != 0 || read_u64(fp, &pcount) != 0) {
-            ls_destroy(idx);
-            fclose(fp);
-            return NULL;
-        }
+        if (read_u32(fp, &tid) != 0 || read_u64(fp, &pcount) != 0) goto fail;
 
-        if ((size_t)tid >= cfg.vocab_size) {
-            ls_destroy(idx);
-            fclose(fp);
-            return NULL;
-        }
+        if ((size_t)tid >= cfg.vocab_size) goto fail;
 
         for (uint64_t p = 0; p < pcount; p++) {
             uint64_t did = 0;
             float    w   = 0.0f;
-            if (read_u64(fp, &did) != 0 || read_f32(fp, &w) != 0) {
-                ls_destroy(idx);
-                fclose(fp);
-                return NULL;
-            }
+            if (read_u64(fp, &did) != 0 || read_f32(fp, &w) != 0) goto fail;
             const GV_LSPostingList *cur = &idx->posting_lists[tid];
             if ((size_t)did >= idx->doc_count ||
-                (cur->count > 0 && cur->postings[cur->count - 1].doc_id > (size_t)did)) {
-                ls_destroy(idx);
-                fclose(fp);
-                return NULL;
-            }
+                (cur->count > 0 && cur->postings[cur->count - 1].doc_id > (size_t)did)) goto fail;
 
             size_t before = cur->count;
             if (ls_posting_append(&idx->posting_lists[tid], (size_t)did, w,
-                                      block_size) != 0) {
-                ls_destroy(idx);
-                fclose(fp);
-                return NULL;
-            }
+                                      block_size) != 0) goto fail;
             idx->total_postings += cur->count - before;
         }
     }
 
     fclose(fp);
     return idx;
+
+fail:
+    ls_destroy(idx);
+    fclose(fp);
+    return NULL;
 }
