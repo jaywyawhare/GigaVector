@@ -26,7 +26,10 @@
 /** Floats an exact scan reads in the 0.2 ms an index probe takes. */
 #define GV_EXACT_SCAN_QUICK_FLOATS 1500000u
 #define GV_SCAN_BLOCK 64u
+#define GV_SCAN_BLOCK_FLOATS 12288u
 #define GV_SCAN_AHEAD 512
+#define GV_SCAN_TASK_ROWS 1024u
+#define GV_SCAN_GROUP 256u
 
 static GV_Vector db_query_view(const GV_Database *db, const float *q) {
     GV_Vector v;
@@ -374,9 +377,94 @@ static int db_scan_item_cmp(const void *a, const void *b) {
     return (x->id > y->id) - (x->id < y->id);
 }
 
-/** @brief Exact top-@p cap (optionally within @p radius) over the plan's candidate rows. */
-static int db_exact_scan(const DbPlan *p, const float *q, size_t cap, int use_radius, float radius,
-                         GV_SearchResult *out) {
+/** One exact scan: every candidate row against @p nq queries, split into tasks of @p step rows. */
+typedef struct {
+    const DbPlan *p;
+    const float **queries;
+    const uint8_t *unit;   /**< Per query: 1 when it is unit-normalised and COSINE runs as DOT + 1. */
+    size_t nq;
+    size_t cap;
+    int use_radius;
+    float radius;
+    const size_t *ids;     /**< Candidate rows, NULL for all. */
+    size_t ncand;
+    size_t step;
+    DbScanItem *heaps;     /**< One heap of cap items per task and query. */
+    size_t *sizes;
+} DbScan;
+
+/** @brief Score a block of @p nb rows against every query and push the hits to the heaps of task @p t. */
+static void db_scan_block(const DbScan *sc, size_t t, const float *const *rows, const size_t *row_ids, size_t nb) {
+    float dists[GV_SCAN_BLOCK];
+    for (size_t i = 0; i < sc->nq; i++) {
+        DbScanItem *heap = sc->heaps + (t * sc->nq + i) * sc->cap;
+        size_t *hn = &sc->sizes[t * sc->nq + i];
+        float bias = sc->unit[i] ? 1.0f : 0.0f;
+        gv_distance_gather(sc->queries[i], rows, nb, sc->p->soa->dimension,
+                           sc->unit[i] ? GV_DISTANCE_DOT_PRODUCT : sc->p->spec->metric, dists);
+        for (size_t j = 0; j < nb; j++) {
+            float d = dists[j] + bias;
+            if (isnan(d) || (sc->use_radius && d > sc->radius)) continue;
+            db_scan_heap_push(heap, hn, sc->cap, (DbScanItem){ d, row_ids[j] });
+        }
+    }
+    gv_search_work_add(nb * sc->nq, 0);
+}
+
+/** @brief Pool task: scan candidates [@p t * step, (@p t + 1) * step). */
+static void db_scan_task(void *ctx, size_t t) {
+    const DbScan *sc = (const DbScan *)ctx;
+    const GV_SoAStorage *s = sc->p->soa;
+    const float *rows[GV_SCAN_BLOCK];
+    size_t row_ids[GV_SCAN_BLOCK];
+    size_t fit = GV_SCAN_BLOCK_FLOATS / s->dimension & ~(size_t)3, block = fit < 4 ? 4 : fit < GV_SCAN_BLOCK ? fit : GV_SCAN_BLOCK;
+    size_t nb = 0, ahead = t * sc->step, end = ahead + sc->step < sc->ncand ? ahead + sc->step : sc->ncand;
+    GV_SoACursor cur = {0};
+    for (size_t c = ahead; c < end; c++) {
+        if (sc->ids && gv_pf_pending(s->pf) && c + GV_SCAN_AHEAD / 2 >= ahead)
+            for (size_t stop = c + GV_SCAN_AHEAD; ahead < stop && ahead < end; ahead++)
+                soa_storage_readahead(s, sc->ids[ahead]);
+        GV_SearchResult r;
+        memset(&r, 0, sizeof(r));
+        r.id = sc->ids ? sc->ids[c] : c;
+        if (r.id >= s->count) continue;
+        size_t off;
+        const GV_SoASegment *g = soa_storage_cursor(s, &cur, r.id, &off);
+        if (g->deleted[off]) continue;
+        if (!db_plan_accept(sc->p, &r, 1)) continue;
+        rows[nb] = soa_storage_row(s, r.id);
+        row_ids[nb] = r.id;
+        if (++nb < block) continue;
+        db_scan_block(sc, t, rows, row_ids, nb);
+        nb = 0;
+    }
+    if (nb > 0) db_scan_block(sc, t, rows, row_ids, nb);
+}
+
+/** @brief Merge the task heaps of query @p i and write its hits to @p out, nearest first; returns their count. */
+static int db_scan_emit(const DbScan *sc, size_t ntasks, size_t i, GV_SearchResult *out) {
+    DbScanItem *heap = sc->heaps + i * sc->cap;
+    size_t hn = sc->sizes[i];
+    for (size_t t = 1; t < ntasks; t++) {
+        const DbScanItem *part = sc->heaps + (t * sc->nq + i) * sc->cap;
+        for (size_t j = 0; j < sc->sizes[t * sc->nq + i]; j++) db_scan_heap_push(heap, &hn, sc->cap, part[j]);
+    }
+    qsort(heap, hn, sizeof(DbScanItem), db_scan_item_cmp);
+    for (size_t j = 0; j < hn; j++) {
+        memset(&out[j], 0, sizeof(out[j]));
+        out[j].id = heap[j].id;
+        out[j].distance = heap[j].dist;
+    }
+    return (int)hn;
+}
+
+/**
+ * @brief Exact top-@p cap (optionally within @p radius) of the plan's candidate rows for @p nq queries, on up to
+ *        @p lanes pool tasks; row i * @p cap of @p out and counts[i] receive query i.
+ * @return 0 or -1.
+ */
+static int db_exact_scan(const DbPlan *p, const float *queries, size_t nq, size_t cap, int use_radius, float radius,
+                         size_t lanes, GV_SearchResult *out, int *counts) {
     const GV_SoAStorage *s = p->soa;
     size_t dim = s->dimension;
     DbIdList list = { NULL, 0 };
@@ -387,64 +475,33 @@ static int db_exact_scan(const DbPlan *p, const float *q, size_t cap, int use_ra
         gv_id_bitmap_iterate(p->allow, db_collect_ids, &list);
         ncand = list.n;
     }
-    DbScanItem *heap = (DbScanItem *)gv_alloc((cap ? cap : 1) * sizeof(DbScanItem));
-    if (heap == NULL) {
-        gv_free(list.ids);
-        return -1;
-    }
-    float *unit = (float *)gv_alloc(dim * sizeof(float));
-    GV_DistanceType kmetric = p->spec->metric;
-    float bias = 0.0f;
-    if (db_unit_query(p, q, dim, unit)) {
-        q = unit;
-        kmetric = GV_DISTANCE_DOT_PRODUCT;
-        bias = 1.0f;
-    }
-    size_t hn = 0;
-    const float *rows[GV_SCAN_BLOCK];
-    size_t row_ids[GV_SCAN_BLOCK];
-    float dists[GV_SCAN_BLOCK];
-    size_t nb = 0, scored = 0;
-    GV_SoACursor cur = {0};
-    size_t ahead = 0;
-    for (size_t c = 0; c <= ncand; c++) {
-        if (list.ids && gv_pf_pending(s->pf) && c + GV_SCAN_AHEAD / 2 >= ahead)
-            for (size_t stop = c + GV_SCAN_AHEAD; ahead < stop && ahead < ncand; ahead++)
-                soa_storage_readahead(s, list.ids[ahead]);
-        if (c < ncand) {
-            GV_SearchResult r;
-            memset(&r, 0, sizeof(r));
-            r.id = list.ids ? list.ids[c] : c;
-            if (r.id >= s->count) continue;
-            size_t off;
-            const GV_SoASegment *g = soa_storage_cursor(s, &cur, r.id, &off);
-            if (g->deleted[off]) continue;
-            if (!db_plan_accept(p, &r, 1)) continue;
-            rows[nb] = soa_storage_row(s, r.id);
-            row_ids[nb] = r.id;
-            if (++nb < GV_SCAN_BLOCK) continue;
+    size_t hcap = cap < ncand ? cap : ncand > 0 ? ncand : 1;
+    size_t ntasks = ncand / GV_SCAN_TASK_ROWS < lanes ? ncand / GV_SCAN_TASK_ROWS : lanes;
+    if (ntasks == 0) ntasks = 1;
+    DbScan sc = { .p = p, .nq = nq, .cap = hcap, .use_radius = use_radius, .radius = radius, .ids = list.ids,
+                  .ncand = ncand, .step = (ncand + ntasks - 1) / ntasks };
+    float *units = (float *)gv_alloc(nq * dim * sizeof(float));
+    const float **qs = (const float **)gv_alloc(nq * (sizeof(float *) + 1));
+    sc.heaps = (DbScanItem *)gv_alloc(ntasks * nq * hcap * sizeof(DbScanItem));
+    sc.sizes = (size_t *)gv_calloc(ntasks * nq, sizeof(size_t));
+    int rc = units && qs && sc.heaps && sc.sizes ? 0 : -1;
+    if (rc == 0) {
+        uint8_t *unit = (uint8_t *)(qs + nq);
+        for (size_t i = 0; i < nq; i++) {
+            unit[i] = (uint8_t)db_unit_query(p, queries + i * dim, dim, units + i * dim);
+            qs[i] = unit[i] ? units + i * dim : queries + i * dim;
         }
-        if (nb == 0) continue;
-        gv_distance_gather(q, rows, nb, dim, kmetric, dists);
-        scored += nb;
-        for (size_t j = 0; j < nb; j++) {
-            dists[j] += bias;
-            if (isnan(dists[j]) || (use_radius && dists[j] > radius)) continue;
-            db_scan_heap_push(heap, &hn, cap, (DbScanItem){ dists[j], row_ids[j] });
-        }
-        nb = 0;
+        sc.queries = qs;
+        sc.unit = unit;
+        gv_search_pool_run(ntasks, db_scan_task, &sc);
+        for (size_t i = 0; i < nq; i++) counts[i] = db_scan_emit(&sc, ntasks, i, out + i * cap);
     }
-    gv_search_work_add(scored, 0);
-    qsort(heap, hn, sizeof(DbScanItem), db_scan_item_cmp);
-    for (size_t i = 0; i < hn; i++) {
-        memset(&out[i], 0, sizeof(out[i]));
-        out[i].id = heap[i].id;
-        out[i].distance = heap[i].dist;
-    }
-    gv_free(heap);
+    gv_free(sc.heaps);
+    gv_free(sc.sizes);
+    gv_free(qs);
+    gv_free(units);
     gv_free(list.ids);
-    gv_free(unit);
-    return (int)hn;
+    return rc;
 }
 
 /** @brief Build the adapter query for this plan; @p native_allow reports index-side allow-list support. */
@@ -555,8 +612,9 @@ static int db_exec_locked(const GV_Database *db, const float *query, size_t cap,
         db_plan_free(&p);
         return rc > 0 && !gv_pf_damaged(db->snapshot) ? 0 : -1;
     }
-    int n = db_plan_brute(&p, cap) ? db_exact_scan(&p, query, cap, range, radius, out)
-                                   : db_ann_collect(&p, query, cap, range, radius, out);
+    int n = 0;
+    if (!db_plan_brute(&p, cap)) n = db_ann_collect(&p, query, cap, range, radius, out);
+    else if (db_exact_scan(&p, query, 1, cap, range, radius, 1, out, &n) != 0) n = -1;
     if (n > 0) n = db_materialize(&p, out, n);
     db_plan_free(&p);
     if (n >= 0 && gv_pf_damaged(db->snapshot)) {
@@ -569,6 +627,27 @@ static int db_exec_locked(const GV_Database *db, const float *query, size_t cap,
 int db_search_exec_locked(const GV_Database *db, const float *query, size_t k,
                           GV_SearchResult *out, const GV_DbSearchSpec *spec) {
     return db_exec_locked(db, query, k, 0, 0.0f, out, spec);
+}
+
+int db_search_scan_locked(const GV_Database *db, const float *queries, size_t nq, size_t k,
+                          GV_SearchResult *out, const GV_DbSearchSpec *spec, int *counts) {
+    if ((unsigned)spec->metric > GV_DISTANCE_JACCARD) return 1;
+    DbPlan p;
+    int rc = db_plan_init(&p, db, spec);
+    if (rc != 0 || p.soa == NULL || !(db_plan_brute(&p, k) || p.ops->type == GV_INDEX_TYPE_FLAT)) {
+        db_plan_free(&p);
+        return 1;
+    }
+    size_t lanes = (size_t)gv_get_cpu_count() * 4;
+    for (size_t at = 0, n; at < nq && rc == 0; at += n) {
+        n = nq - at < GV_SCAN_GROUP ? nq - at : GV_SCAN_GROUP;
+        rc = db_exact_scan(&p, queries + at * db->dimension, n, k, 0, 0.0f, lanes, out + at * k, counts + at);
+        for (size_t i = at; i < at + n && rc == 0; i++) {
+            if (db_materialize(&p, out + i * k, counts[i]) < 0) rc = -1;
+        }
+    }
+    db_plan_free(&p);
+    return rc != 0 || gv_pf_damaged(db->snapshot) ? -1 : 0;
 }
 
 int db_range_exec_locked(const GV_Database *db, const float *query, float radius,

@@ -73,6 +73,13 @@ void db_search_spec_init(GV_DbSearchSpec *spec, const GV_Database *db, GV_Distan
 int db_search_exec_locked(const GV_Database *db, const float *query, size_t k,
                           GV_SearchResult *out, const GV_DbSearchSpec *spec);
 
+/**
+ * @brief db_search_exec_locked for @p nq queries in one shared exact scan; query i fills out[i * k] and counts[i].
+ * @return 0, -1 on error, or 1 with nothing done when @p db does not answer @p spec by scanning its rows.
+ */
+int db_search_scan_locked(const GV_Database *db, const float *queries, size_t nq, size_t k,
+                          GV_SearchResult *out, const GV_DbSearchSpec *spec, int *counts);
+
 /** @brief Range search counterpart of db_search_exec_locked; caller holds db->rwlock (read). */
 int db_range_exec_locked(const GV_Database *db, const float *query, float radius,
                          GV_SearchResult *out, size_t max_results, const GV_DbSearchSpec *spec);

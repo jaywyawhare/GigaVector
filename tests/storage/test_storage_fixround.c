@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -204,6 +205,54 @@ static void test_batch_ids(void) {
     db_close(db);
 }
 
+/** @brief 1 when a batch of @p nq queries returns exactly what single searches return. */
+static int batch_matches_single(GV_Database *db, const float *q, size_t nq, size_t k, GV_DistanceType metric) {
+    GV_SearchResult *batch = (GV_SearchResult *)calloc(nq * k, sizeof(*batch));
+    GV_SearchResult *one = (GV_SearchResult *)calloc(k, sizeof(*one));
+    int same = batch && one && db_search_batch(db, q, nq, k, batch, metric) == (int)(nq * k);
+    for (size_t i = 0; same && i < nq; i++) {
+        int n = db_search(db, q + i * D, k, one, metric);
+        for (int j = 0; j < (int)k; j++) {
+            const GV_SearchResult *b = &batch[i * k + (size_t)j];
+            int tied = n > 1 && one[0].distance == one[n - 1].distance;
+            same &= j < n ? (tied || b->id == one[j].id) && fabsf(b->distance - one[j].distance) < 1e-4f &&
+                                b->vector != NULL &&
+                                (tied || memcmp(b->vector->data, one[j].vector->data, D * sizeof(float)) == 0)
+                          : b->vector == NULL;
+        }
+        gv_search_results_free(one, n > 0 ? (size_t)n : 0);
+    }
+    if (batch) gv_search_results_free(batch, nq * k);
+    free(batch);
+    free(one);
+    return same;
+}
+
+/** A batch over a scanned index answers like single searches: many tasks, deleted rows, more hits than rows. */
+static void test_batch_scan(void) {
+    enum { N = 5000, NQ = 300 };
+    float *rows = (float *)malloc((N + NQ) * D * sizeof(float));
+    ASSERT(rows != NULL, "batch scan: rows");
+    srand(3);
+    for (size_t i = 0; i < (N + NQ) * D; i++) rows[i] = (float)rand() / (float)RAND_MAX - 0.4f;
+    memset(rows + N * D, 0, D * sizeof(float));
+    GV_IndexType types[] = { GV_INDEX_TYPE_FLAT, GV_INDEX_TYPE_HNSW };
+    for (int t = 0; t < 2; t++) {
+        GV_Database *db = db_open(NULL, D, types[t]);
+        if (t == 1) db_set_force_exact_search(db, 1);
+        ASSERT(batch_matches_single(db, rows + N * D, 3, 4, GV_DISTANCE_EUCLIDEAN), "batch scan: empty db");
+        ASSERT(db_add_vectors(db, rows, 6, D) == 0, "batch scan: first rows");
+        ASSERT(batch_matches_single(db, rows + N * D, 3, 9, GV_DISTANCE_EUCLIDEAN), "batch scan: k over the row count");
+        ASSERT(db_add_vectors(db, rows + 6 * D, N - 6, D) == 0, "batch scan: rows");
+        for (size_t i = 0; i < N; i += 7) ASSERT(db_delete_vector_by_index(db, i) == 0, "batch scan: delete");
+        ASSERT(batch_matches_single(db, rows + N * D, NQ, 10, GV_DISTANCE_EUCLIDEAN), "batch scan: euclidean");
+        ASSERT(batch_matches_single(db, rows + N * D, NQ, 10, GV_DISTANCE_COSINE), "batch scan: cosine");
+        ASSERT(batch_matches_single(db, rows + N * D, 1, 10, GV_DISTANCE_DOT_PRODUCT), "batch scan: dot");
+        db_close(db);
+    }
+    free(rows);
+}
+
 /** Training an index that already holds rows and has no retrain support is rejected. */
 static void test_train_populated_rejected(void) {
     GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_PQ);
@@ -228,6 +277,7 @@ int main(void) {
     test_single_open_per_process();
     test_cdc_order();
     test_batch_ids();
+    test_batch_scan();
     test_train_populated_rejected();
     if (failures == 0) printf("test_storage_fixround: all passed\n");
     return failures == 0 ? 0 : 1;

@@ -129,7 +129,13 @@ static int db_search_batch_run(const GV_Database *db, const float *queries, size
     __atomic_add_fetch(&((GV_Database *)db)->total_queries, qcount, __ATOMIC_RELAXED);
     db_search_spec_init(&job.spec, db, distance_type);
     job.spec.materialize = materialize;
-    gv_search_pool_run(ntasks, db_batch_search_task, &job);
+    int *hits_of = counts != NULL ? counts : (int *)gv_calloc(qcount, sizeof(int));
+    uint64_t t0 = db_get_time_us();
+    int scan = hits_of ? db_search_scan_locked(db, queries, qcount, k, results, &job.spec, hits_of) : -1;
+    if (counts == NULL) gv_free(hits_of);
+    for (size_t i = 0; scan == 0 && i < qcount; i++) job.latency_us[i] = (db_get_time_us() - t0) / qcount;
+    if (scan < 0) job.error = 1;
+    if (scan > 0) gv_search_pool_run(ntasks, db_batch_search_task, &job);
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
 
     for (size_t i = 0; i < qcount; i++) db_record_latency((GV_Database *)db, job.latency_us[i], 0);
