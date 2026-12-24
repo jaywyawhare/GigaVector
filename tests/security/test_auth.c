@@ -282,7 +282,7 @@ static int test_jwt_claims_are_top_level(void) {
         {hs256, "{\"ctx\":{\"exp\":4000000000},\"exp\":1}", 0, "nested exp before an old one"},
         {hs256, "{\"exp\":4000000000", 0, "truncated payload"},
         {hs256, "[{\"exp\":4000000000}]", 0, "payload that is no object"},
-        {hs256, "{\"exp\":4000000000}\0,\"scope\":\"read\"}", 38, "payload with a NUL byte"},
+        {hs256, "{\"exp\":4000000000}\0,\"scope\":\"read\"}", 35, "payload with a NUL byte"},
         {"{\"alg\":\"none\",\"x\":{\"alg\":\"HS256\"}}", "{\"exp\":4000000000}", 0, "alg none"},
         {"{\"x\":{\"alg\":\"HS256\"},\"alg\":\"none\"}", "{\"exp\":4000000000}", 0, "alg none after a nested one"},
     };
