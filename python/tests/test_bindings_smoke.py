@@ -106,6 +106,17 @@ class TestInferenceEngine(unittest.TestCase):
         db.close()
 
 
+class TestGroupedSearch(unittest.TestCase):
+    def test_groups_and_hits(self) -> None:
+        db = gv.Database.open(None, dimension=3, index=gv.IndexType.FLAT)
+        for i, color in enumerate(("red", "blue", "red", "red")):
+            db.add_vector([float(i), 0.0, 0.0], {"color": color})
+        groups = gv.GroupedSearch.search(db._db, [0.0, 0.0, 0.0], gv.GroupSearchConfig("color", hits_per_group=2))
+        self.assertEqual([(g.group_value, [(h.index, h.distance) for h in g.hits]) for g in groups],
+                         [("red", [(0, 0.0), (2, 2.0)]), ("blue", [(1, 1.0)])])
+        db.close()
+
+
 class TestHybridSearch(unittest.TestCase):
     def test_dense_sparse_fusion(self) -> None:
         db = gv.Database.open(None, dimension=3, index=gv.IndexType.FLAT)
