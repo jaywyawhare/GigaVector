@@ -15,6 +15,7 @@
 #include "search/filter.h"
 
 #define FUZZ_MAX_INPUT (64 * 1024)
+#include "fuzz_common.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size > FUZZ_MAX_INPUT) return 0;
@@ -32,19 +33,3 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     gv_free(expr);
     return 0;
 }
-
-#ifdef GV_FUZZ_STANDALONE
-#include <stdio.h>
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s <input-file>\n", argv[0]);
-        return 1;
-    }
-    FILE *f = fopen(argv[1], "rb");
-    if (!f) return 1;
-    uint8_t buf[FUZZ_MAX_INPUT];
-    size_t n = fread(buf, 1, sizeof(buf), f);
-    fclose(f);
-    return LLVMFuzzerTestOneInput(buf, n);
-}
-#endif

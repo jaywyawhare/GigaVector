@@ -6,7 +6,7 @@ mkdir -p "$ROOT/tests/fuzz/corpus/grpc" "$ROOT/tests/fuzz/corpus/wal" \
          "$ROOT/tests/fuzz/corpus/repl" "$ROOT/tests/fuzz/corpus/wal_files" \
          "$ROOT/tests/fuzz/corpus/posting" "$ROOT/tests/fuzz/corpus/compression" \
          "$ROOT/tests/fuzz/corpus/backup" "$ROOT/tests/fuzz/corpus/rest" \
-         "$ROOT/tests/fuzz/corpus/vlog"
+         "$ROOT/tests/fuzz/corpus/vlog" "$ROOT/tests/fuzz/corpus/cold"
 
 make -C "$ROOT" lib >/dev/null
 
@@ -29,6 +29,7 @@ cat > "$GEN_SRC" <<'EOF'
 #include "storage/backup.h"
 #include "storage/vlog.h"
 #include "storage/database.h"
+#include "../src/index/cold_internal.h"
 
 static void write_u32_be(uint8_t *buf, uint32_t val) {
     buf[0] = (uint8_t)(val >> 24);
@@ -47,6 +48,87 @@ static void write_file(const char *path, const uint8_t *data, size_t len) {
     if (!f) { perror(path); exit(1); }
     fwrite(data, 1, len, f);
     fclose(f);
+}
+
+/* A cold index block behind the byte that picks its decoder in fuzz_cold_aux.c. */
+static void write_cold(const char *root, const char *name, uint8_t kind, const uint8_t *data, size_t len) {
+    char path[512];
+    uint8_t *buf = malloc(len + 1);
+    if (!buf) return;
+    buf[0] = kind;
+    memcpy(buf + 1, data, len);
+    snprintf(path, sizeof(path), "%s/tests/fuzz/corpus/cold/%s", root, name);
+    write_file(path, buf, len + 1);
+    free(buf);
+}
+
+static int cold_sink(void *arg, const void *data, size_t len, ColdAddr *at) {
+    ColdOut *image = arg;
+    *at = (ColdAddr){0, (uint32_t)image->len, (uint32_t)len};
+    cold_out_bytes(image, data, len);
+    return image->failed ? -1 : 0;
+}
+
+/* Zeroes for the codes stored in value order. */
+static int no_codes(void *arg, const uint32_t *rows, size_t n, uint8_t *out) {
+    (void)rows;
+    memset(out, 0, n * cold_slot_bytes(*(const size_t *)arg));
+    return 0;
+}
+
+/* A block of values behind the bytes for its decoder and format. */
+static void write_values(const char *root, const char *name, const ColdOut *image, ColdAddr at) {
+    ColdOut b = {0};
+    cold_out_u8(&b, 1);
+    cold_out_bytes(&b, image->buf + at.off, at.len - 4);
+    if (!b.failed) write_cold(root, name, 1, b.buf, b.len);
+    gv_free(b.buf);
+}
+
+/* Index 5000 small documents and keep the directory and its first blocks. */
+static void write_cold_corpus(const char *root) {
+    ColdOut image = {0}, dir = {0}, log = {0};
+    ColdInverter *v = gv_cold_inverter_new("/tmp", (size_t)64 << 20);
+    int ok = v != NULL;
+    gv_cold_aux_begin(&dir, 5000, NULL, 0, 0.0f, NULL, 0, NULL, 0, (ColdAddr){0, 0, 0});
+    for (uint32_t i = 0; ok && i < 5000; i++) {
+        ColdOut rec = {0};
+        GV_TypedMetadata n = {.key = "n", .value = {.type = GV_META_TYPE_INT64, .data.int_val = i % 37}};
+        GV_TypedMetadata s = {.key = "s", .value = {.type = GV_META_TYPE_STRING, .data.string_val = i % 3 ? "red" : "dark blue"}, .next = &n};
+        GV_ColdDoc d = {i % 5 ? &s : &n, i % 7 ? "common alpha" : i % 2 ? "beta, common common" : NULL};
+        ok = gv_cold_record_encode(&rec, &d) == 0 && gv_cold_inverter_add(v, i, rec.buf, rec.len) == 0;
+        if (i < 4) {
+            cold_out_varint(&log, rec.len);
+            cold_out_bytes(&log, rec.buf, rec.len);
+        }
+        gv_free(rec.buf);
+    }
+    size_t bits = 64;
+    ColdSlotSource slots = {.bits = bits, .budget = 10000, .read = no_codes, .arg = &bits};
+    if (ok && gv_cold_inverter_finish(v, 5000, cold_sink, &image, &slots, &dir) == 0) {
+        write_cold(root, "directory", 0, dir.buf, dir.len);
+        write_cold(root, "log", 4, log.buf, log.len);
+        uint8_t *copy = gv_alloc(dir.len);
+        if (copy) memcpy(copy, dir.buf, dir.len);
+        ColdAux *a = copy ? gv_cold_aux_decode(copy, dir.len, 8, bits) : NULL;
+        if (a) {
+            write_values(root, "values", &image, a->keys[0].blocks[0].addr);
+            write_values(root, "strings", &image, a->keys[1].blocks[0].addr);
+            write_cold(root, "present", 5, image.buf + a->keys[1].present.addr.off, a->keys[1].present.addr.len - 4);
+            const uint8_t *dict = image.buf + a->dict[0].addr.off;
+            write_cold(root, "dict", 2, dict, a->dict[0].addr.len - 4);
+            ColdTerm t;
+            ColdPostBlock b[20];
+            if (gv_cold_dict_find(dict, a->dict[0].addr.len - 4, "common", &t) == 1 && !t.is_inline && t.df <= 5000 &&
+                gv_cold_post_blocks(&t, 5000, b) == 0)
+                write_cold(root, "postings", 3, image.buf + t.region.off + b[0].off, b[0].len);
+        }
+        gv_cold_aux_free(a);
+    }
+    gv_cold_inverter_free(v);
+    gv_free(image.buf);
+    gv_free(dir.buf);
+    gv_free(log.buf);
 }
 
 /* Copy an existing file's raw bytes into a corpus path (libc malloc/free only;
@@ -179,6 +261,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    write_cold_corpus(root);
+
     /* compression: a real compressor-produced blob gv_decompress() accepts. */
     {
         GV_CompressionConfig ccfg;
@@ -275,7 +359,34 @@ open(os.path.join(out, "b_stats"), "wb").write(b"\x00/stats")
 open(os.path.join(out, "c_search"), "wb").write(b"\x01/search\n" + b'{"vector":[0,0,0,0],"k":1}')
 open(os.path.join(out, "d_vectors"), "wb").write(b"\x01/vectors\n" + b'{"vector":[1,2,3,4]}')
 open(os.path.join(out, "e_vec_get"), "wb").write(b"\x00/vectors/0")
+post = {
+    "ids": ("/vectors", '{"vectors":[{"id":"a/b","data":[1,2,3,4],"metadata":{"t":"red fox","n":1}}]}'),
+    "upsert": ("/collections/c/vectors/upsert", '{"vectors":[{"id":"a","data":[1,2,3,4],"metadata":{"t":"red"}}]}'),
+    "fetch": ("/vectors/get", '{"ids":["a/b","x"],"include_vectors":true}'),
+    "remove": ("/vectors/delete", '{"filter":"n == 1 AND t != \\"x\\""}'),
+    "list": ("/collections/c/vectors/list", '{"limit":1,"cursor":"","filter":{"n":1}}'),
+    "knn": ("/search", '{"query":[1,2,3,4],"k":3,"ef_search":9,"filter":"n > 0","include_vectors":true}'),
+    "range": ("/search/range", '{"query":[1,2,3,4],"radius":2.5,"max_results":3}'),
+    "batch": ("/search/batch", '{"queries":[[1,2,3,4],[4,3,2,1]],"k":2}'),
+    "text": ("/collections/c/search/text", '{"query":"red fo","k":3,"prefix":"last","fuzzy":"auto","highlight":true}'),
+    "hybrid": ("/search/hybrid", '{"query":[1,2,3,4],"text":"red","fusion":"linear","text_weight":2,"highlight":{"pre_tag":"[","max_length":9}}'),
+    "phrase": ("/search/text", '{"query":"red fox","phrase":true,"filter":{"n":1}}'),
+    "sql": ("/sql", '{"query":"SELECT * FROM t WHERE n = 1 LIMIT 3"}'),
+    "train": ("/train", '{"vectors":[[1,2,3,4]]}'),
+    "backup": ("/backup", '{"name":"one"}'),
+}
+for name, (url, body) in post.items():
+    open(os.path.join(out, "p_" + name), "wb").write(b"\x01" + url.encode() + b"\n" + body.encode())
+open(os.path.join(out, "q_list"), "wb").write(b"\x00/vectors?limit=2&filter=n%20%3D%3D%201&include_vectors=true")
+open(os.path.join(out, "q_id"), "wb").write(b"\x00/collections/c/vectors/id/a/b")
+open(os.path.join(out, "q_update"), "wb").write(b"\x02/vectors/id/a/b\n" + b'{"metadata":{"n":2}}')
+open(os.path.join(out, "q_make"), "wb").write(b"\x02/collections/d\n" + b'{"dimension":4,"index":"flat","text_field":"t"}')
+open(os.path.join(out, "q_drop"), "wb").write(b"\x03/collections/d")
 print("REST corpus written")
+keys = os.path.join(os.path.dirname(out), "api_keys")
+os.makedirs(keys, exist_ok=True)
+open(os.path.join(keys, "a_keys"), "w").write('{"keys":[{"id":"a","sha256":"' + "ab" * 32 + '","expires_at":0,'
+    '"permissions":{"docs":"read","logs-*":"write","*":"admin"},"quota":{"max_vectors":9,"max_qps":1.5}}]}')
 PYEOF
 
 gcc -O2 -I"$ROOT/include" "$GEN_SRC" -L"$ROOT/build/lib" -lGigaVectorInternal -lm -pthread \

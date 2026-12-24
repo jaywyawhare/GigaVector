@@ -1,0 +1,2 @@
+/vectors/delete
+{"filter":"n == 1 AND t != \"x\""}

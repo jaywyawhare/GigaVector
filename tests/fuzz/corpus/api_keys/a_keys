@@ -1,0 +1,1 @@
+{"keys":[{"id":"a","sha256":"abababababababababababababababababababababababababababababababab","expires_at":0,"permissions":{"docs":"read","logs-*":"write","*":"admin"},"quota":{"max_vectors":9,"max_qps":1.5}}]}

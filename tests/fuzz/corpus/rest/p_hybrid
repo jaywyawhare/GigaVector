@@ -1,0 +1,2 @@
+/search/hybrid
+{"query":[1,2,3,4],"text":"red","fusion":"linear","text_weight":2,"highlight":{"pre_tag":"[","max_length":9}}

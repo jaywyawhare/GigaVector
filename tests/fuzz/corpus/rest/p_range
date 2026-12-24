@@ -1,0 +1,2 @@
+/search/range
+{"query":[1,2,3,4],"radius":2.5,"max_results":3}

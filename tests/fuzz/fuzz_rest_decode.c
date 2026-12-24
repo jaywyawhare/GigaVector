@@ -25,19 +25,52 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "admin/collections.h"
 #include "api/rest_handlers.h"
+#include "api/rest_internal.h"
 #include "api/server.h"
+#include "core/memory.h"
 #include "storage/database.h"
 #include "../test_tmp.h"
 
 #define FUZZ_MAX_INPUT (64 * 1024)
 #define FUZZ_DIM 4
+#include "fuzz_common.h"
 
 static GV_Database *g_db = NULL;
 static GV_HandlerContext g_ctx;
 static GV_ServerConfig g_cfg;
 static int g_ready = 0;
 static char g_db_path[256];
+static char g_col_path[256];
+
+/** @brief Give collections opened by the fuzzed routes a text index. */
+static int fuzz_attach(GV_Database *db, const GV_CollectionSpec *spec, void *ctx) {
+    (void)ctx;
+    return spec->text_field[0] ? rest_text_enable(db, spec->text_field) : 0;
+}
+
+/** @brief Keep the collection directory small: drop all but "c", which always exists. */
+static void fuzz_trim_collections(void) {
+    char **names = NULL;
+    size_t n = 0;
+    if (collections_list(g_ctx.collections, &names, &n) != 0) return;
+    int have = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(names[i], "c") == 0) have = 1;
+        else if (n > 4) collections_drop(g_ctx.collections, names[i]);
+        gv_free(names[i]);
+    }
+    gv_free(names);
+    if (have) return;
+    GV_CollectionSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    strcpy(spec.name, "c");
+    strcpy(spec.text_field, "t");
+    spec.dimension = FUZZ_DIM;
+    spec.index_type = GV_INDEX_TYPE_HNSW;
+    collections_make(g_ctx.collections, &spec);
+}
 
 static void fuzz_setup_once(void) {
     if (g_ready) return;
@@ -55,6 +88,14 @@ static void fuzz_setup_once(void) {
     memset(&g_ctx, 0, sizeof(g_ctx));
     g_ctx.db = g_db;
     g_ctx.config = &g_cfg;
+    if (rest_text_enable(g_db, "t") != 0) return;
+    g_ctx.backup_dir = "/nonexistent";
+    if (gv_test_make_temp_path(g_col_path, sizeof(g_col_path), "gv_fuzz_col", "") != 0) return;
+    remove(g_col_path);
+    GV_CollectionsConfig cc = {2, fuzz_attach, NULL};
+    g_ctx.collections = collections_create(g_col_path, &cc);
+    if (!g_ctx.collections) return;
+    fuzz_trim_collections();
 
     g_ready = 1;
 }
@@ -107,28 +148,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     req.body_length = body_len;
     req.content_type = "application/json";
     req.authorization = NULL;
+    req.url_is_path = 1;
 
     GV_HttpResponse *resp = rest_route(&g_ctx, &req);
     if (resp) {
         rest_response_free(resp);
     }
 
+    if (strncmp(url, "/collections/", 13) == 0 && (req.method == GV_HTTP_PUT || req.method == GV_HTTP_DELETE)) {
+        fuzz_trim_collections();
+    }
     free(url);
     free(body);
     return 0;
 }
-
-#ifdef GV_FUZZ_STANDALONE
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s <input-file>\n", argv[0]);
-        return 1;
-    }
-    FILE *f = fopen(argv[1], "rb");
-    if (!f) return 1;
-    uint8_t buf[FUZZ_MAX_INPUT];
-    size_t n = fread(buf, 1, sizeof(buf), f);
-    fclose(f);
-    return LLVMFuzzerTestOneInput(buf, n);
-}
-#endif

@@ -1,0 +1,2 @@
+/search/text
+{"query":"red fox","phrase":true,"filter":{"n":1}}

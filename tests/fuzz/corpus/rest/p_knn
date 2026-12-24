@@ -1,0 +1,2 @@
+/search
+{"query":[1,2,3,4],"k":3,"ef_search":9,"filter":"n > 0","include_vectors":true}
