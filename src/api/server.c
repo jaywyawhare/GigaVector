@@ -7,6 +7,7 @@
 #include "features/knowledge_graph.h"
 #include "features/graph_db.h"
 #include "core/memory.h"
+#include "core/utils.h"
 #include "admin/collections.h"
 #include "api/rest_internal.h"
 #include "api/txn_registry.h"
@@ -279,28 +280,6 @@ static void add_cors_headers(struct MHD_Response *response, const GV_Server *ser
     MHD_add_response_header(response, "Access-Control-Allow-Headers",
                             "Content-Type, Authorization, X-API-Key");
     MHD_add_response_header(response, "Access-Control-Max-Age", "86400");
-}
-
-static void json_escape_field(const char *src, char *dst, size_t dst_size) {
-    size_t o = 0;
-    if (dst_size == 0) return;
-    for (size_t i = 0; src[i] != '\0' && o + 7 < dst_size; i++) {
-        unsigned char c = (unsigned char)src[i];
-        switch (c) {
-            case '"':  dst[o++] = '\\'; dst[o++] = '"'; break;
-            case '\\': dst[o++] = '\\'; dst[o++] = '\\'; break;
-            case '\n': dst[o++] = '\\'; dst[o++] = 'n'; break;
-            case '\r': dst[o++] = '\\'; dst[o++] = 'r'; break;
-            case '\t': dst[o++] = '\\'; dst[o++] = 't'; break;
-            default:
-                if (c < 0x20) {
-                    o += (size_t)snprintf(dst + o, dst_size - o, "\\u%04x", c);
-                } else {
-                    dst[o++] = (char)c;
-                }
-        }
-    }
-    dst[o] = '\0';
 }
 
 static const char *extract_credential(struct MHD_Connection *connection) {
@@ -602,7 +581,7 @@ static enum MHD_Result answer_to_connection(void *cls,
         int log_status = http_response ? (int)http_response->status : 500;
         size_t log_bytes = (http_response && http_response->body) ? http_response->body_length : 0;
         char esc_url[1024];
-        json_escape_field(url ? url : "", esc_url, sizeof(esc_url));
+        gv_json_escape(esc_url, sizeof(esc_url), url);
         fprintf(stderr,
                 "{\"ts\":%lld,\"method\":\"%s\",\"path\":\"%s\",\"status\":%d,"
                 "\"latency_ms\":%.3f,\"bytes\":%zu}\n",
