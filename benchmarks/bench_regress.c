@@ -88,7 +88,7 @@ static int bench_db(BenchRow *row, GV_IndexType type, const float *data,
     case GV_INDEX_TYPE_IVFSQ8: rc = db_ivfsq8_train(db, data, TRAIN, DIM); break;
     default: break;
     }
-    if (rc != 0 || db_add_vectors(db, data, N, DIM) != 0) { db_close(db); return -1; }
+    if (rc != 0 || db_add_vectors(db, data, N, DIM) != 0 || db_wait_indexed(db) != 0) { db_close(db); return -1; }
     row->build_s = now_s() - t0;
 
     GV_SearchResult res[K];
