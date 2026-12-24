@@ -270,5 +270,68 @@ class TestClosedDatabase(LifetimeCase):
         """)
 
 
+class TestServers(LifetimeCase):
+    _START = """
+        port = free_port()
+        db = database()
+        server = gv.Server(db, gv.ServerConfig(port=port, bind_address="127.0.0.1", api_key="k" * 32,
+                                               enable_logging=False))
+        server.start()
+        socket.create_connection(("127.0.0.1", port), 5).close()
+    """
+    _STOPPED = """
+        try:
+            socket.create_connection(("127.0.0.1", port), 5).close()
+        except ConnectionRefusedError:
+            pass
+        else:
+            raise SystemExit("the server still runs")
+    """
+
+    @unittest.skipUnless("microhttpd" in gv.build_features(), "needs libmicrohttpd")
+    def test_database_closed(self) -> None:
+        self.survive(textwrap.dedent(self._START) + "db.close()\n" + textwrap.dedent(self._STOPPED)
+                     + "refused(server.get_stats)\nserver.close()\n")
+
+    @unittest.skipUnless("microhttpd" in gv.build_features(), "needs libmicrohttpd")
+    def test_dropped_without_close(self) -> None:
+        self.survive(textwrap.dedent(self._START) + "del server\ngc.collect()\n" + textwrap.dedent(self._STOPPED))
+
+    def test_managers_closed(self) -> None:
+        for name, kind in (("auth_manager", "AuthManager"), ("rbac", "RBACManager"), ("quota", "QuotaManager")):
+            with self.subTest(name):
+                self.survive(f"""
+                    manager = gv.{kind}()
+                    server = gv.Server(database(), gv.ServerConfig({name}=manager))
+                    manager.close()
+                    refused(server.get_stats)
+                """)
+
+    def test_graph_closed(self) -> None:
+        self.survive("""
+            server = gv.Server(database())
+            first, second = gv.KnowledgeGraph(), gv.KnowledgeGraph()
+            server.set_graphs(kg=first)
+            server.set_graphs(kg=second)
+            first.close()
+            server.get_stats()
+            second.close()
+            refused(server.get_stats)
+        """)
+
+
+class TestGrpcServer(LifetimeCase):
+    def test_database_closed(self) -> None:
+        self.survive("""
+            port = free_port()
+            db = database()
+            server = gv.GrpcServer(db, gv.GrpcConfig(port=port, bind_address="127.0.0.1", allow_unauthenticated=True))
+            server.start()
+            db.close()
+            refused(server.start)
+            server.close()
+        """)
+
+
 if __name__ == "__main__":
     unittest.main()

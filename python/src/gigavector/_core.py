@@ -3730,6 +3730,7 @@ class Server(_Closeable):
 
     def __init__(self, db: Database, config: ServerConfig | None = None) -> None:
         self._db = db
+        _depend(self, "db", db)
         c_config = ffi.new("GV_ServerConfig *")
         lib.gv_server_config_init(c_config)
         self._bind_address = None
@@ -3766,9 +3767,9 @@ class Server(_Closeable):
             c_config.tls_key_pem = _cstr(config.tls_key_pem, self._keepalive)
             c_config.trusted_proxies = _cstr(config.trusted_proxies, self._keepalive)
             c_config.rbac_namespace = _cstr(config.rbac_namespace, self._keepalive)
-            self._auth_manager = config.auth_manager
-            self._rbac = config.rbac
-            self._quota = config.quota
+            _depend(self, "auth_manager", config.auth_manager)
+            _depend(self, "rbac", config.rbac)
+            _depend(self, "quota", config.quota)
             c_config.auth_manager = config.auth_manager._auth if config.auth_manager is not None else ffi.NULL
             c_config.rbac = config.rbac._mgr if config.rbac is not None else ffi.NULL
             c_config.quota = config.quota._mgr if config.quota is not None else ffi.NULL
@@ -3786,6 +3787,12 @@ class Server(_Closeable):
             self._server = ffi.NULL
             self._closed = True
 
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def set_graphs(self, kg=None, graph=None) -> None:
         """Expose optional KnowledgeGraph / GraphDB under /kg/* and /graph/*."""
         lib.gv_server_set_graphs(
@@ -3793,8 +3800,8 @@ class Server(_Closeable):
             kg._kg if kg is not None else ffi.NULL,
             graph._g if graph is not None else ffi.NULL,
         )
-        self._kg = kg
-        self._graph = graph
+        _depend(self, "kg", kg)
+        _depend(self, "graph", graph)
 
     def start(self) -> None:
         rc = lib.gv_server_start(self._server)
@@ -5194,6 +5201,7 @@ class AuthManager(_Closeable):
 
     def close(self) -> None:
         if not self._closed and self._auth != ffi.NULL:
+            _close_dependents(self)
             lib.gv_auth_destroy(self._auth)
             self._auth = ffi.NULL
             self._closed = True
@@ -6575,6 +6583,8 @@ class GrpcServer(_AutoClose):
         self._server = lib.gv_grpc_create(db_ptr, c_cfg)
         if self._server == ffi.NULL:
             raise RuntimeError("Failed to create gRPC server")
+        if isinstance(db, Database):
+            _depend(self, "db", db)
 
     def start(self) -> None:
         if lib.gv_grpc_start(self._server) != 0:
@@ -7182,6 +7192,7 @@ class QuotaManager(_AutoClose):
 
     def close(self) -> None:
         if self._mgr != ffi.NULL:
+            _close_dependents(self)
             lib.gv_quota_destroy(self._mgr)
             self._mgr = ffi.NULL
 
@@ -7354,6 +7365,7 @@ class RBACManager(_AutoClose):
 
     def close(self) -> None:
         if self._mgr != ffi.NULL:
+            _close_dependents(self)
             lib.gv_rbac_destroy(self._mgr)
             self._mgr = ffi.NULL
 
@@ -9276,6 +9288,7 @@ class KnowledgeGraph:
     def close(self) -> None:
         """Release the knowledge graph handle."""
         if not self._closed and self._kg != ffi.NULL:
+            _close_dependents(self)
             lib.gv_kg_destroy(self._kg)
             self._kg = ffi.NULL
             self._closed = True
