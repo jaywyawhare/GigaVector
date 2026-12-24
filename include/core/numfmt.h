@@ -3,6 +3,7 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +17,12 @@ float gv_strtof_c(const char *s, char **end);
 
 /** atof() in the C locale (0.0 when @p s is NULL or not a number). */
 double gv_atof_c(const char *s);
+
+/** Append the digits at @p p to @p w (modulo 2^64) and return the first character after them, at most @p end. */
+const char *gv_scan_digits(const char *p, const char *end, uint64_t *w);
+
+/** The double nearest to @p w / 10^@p q; 0, or -1 when this range is left to strtod(). */
+int gv_decimal(uint64_t w, int q, double *out);
 
 /** snprintf() in the C locale; same return contract as snprintf. */
 int gv_snprintf_c(char *buf, size_t cap, const char *fmt, ...)

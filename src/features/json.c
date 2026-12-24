@@ -14,7 +14,6 @@
 #include <stdio.h>
 #include <ctype.h>
 #include <math.h>
-#include <float.h>
 #include "core/utils.h"
 #include "core/numfmt.h"
 
@@ -25,11 +24,14 @@
 #define INITIAL_ARRAY_CAPACITY 8
 #define INITIAL_OBJECT_CAPACITY 8
 #define JSON_LINEAR_KEY_SCAN 16
+#define JSON_EXACT_DIGITS 19
+#define JSON_SCAN_BLOCK 240
 #define STRING_BUFFER_INITIAL 256
 
 typedef struct {
     const char *input;
     const char *pos;
+    const char *end;
     int depth;
     bool strict;    /**< strings must be valid UTF-8 */
     GV_JsonError error;
@@ -143,7 +145,7 @@ void gv_json_free(GV_JsonValue *value) {
             gv_free(value->data.string);
             break;
         case GV_JSON_ARRAY:
-            for (size_t i = 0; i < value->data.array.count; i++) {
+            for (size_t i = 0; !value->pooled && i < value->data.array.count; i++) {
                 gv_json_free(value->data.array.items[i]);
             }
             gv_free(value->data.array.items);
@@ -268,12 +270,25 @@ const char *gv_json_get_string(const GV_JsonValue *value) {
     return value->data.string;
 }
 
+/** @brief Give every element of a pooled array its own allocation. */
+static GV_JsonError json_array_unpool(GV_JsonValue *array) {
+    GV_JsonValue *own = gv_json_copy(array);
+    if (own == NULL) return GV_JSON_ERROR_MEMORY;
+    gv_free(array->data.array.items);
+    *array = *own;
+    gv_free(own);
+    return GV_JSON_OK;
+}
+
 GV_JsonError gv_json_array_push(GV_JsonValue *array, GV_JsonValue *value) {
     if (array == NULL || value == NULL) {
         return GV_JSON_ERROR_NULL_INPUT;
     }
     if (array->type != GV_JSON_ARRAY) {
         return GV_JSON_ERROR_TYPE_MISMATCH;
+    }
+    if (array->pooled && json_array_unpool(array) != GV_JSON_OK) {
+        return GV_JSON_ERROR_MEMORY;
     }
 
     if (array->data.array.count >= array->data.array.capacity) {
@@ -622,102 +637,129 @@ static GV_JsonValue *parse_string(ParserState *state) {
     return value;
 }
 
-/** @brief Value of the number in [s, end) when one exact division gives it: no exponent, at most 15 digits. */
-static bool short_decimal(const char *s, const char *end, double *out) {
-    static const double pow10[] = {1e0, 1e1, 1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
-                                   1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
-    bool neg = *s == '-';
-    s += neg;
-    if (FLT_EVAL_METHOD != 0 || end - s > 16) return false;
-    int64_t digits = 0;
-    const char *dot = NULL;
-    for (const char *p = s; p < end; p++) {
-        if (*p == '.') {
-            dot = p;
-        } else if (*p >= '0' && *p <= '9') {
-            digits = digits * 10 + (*p - '0');
-        } else {
-            return false;
-        }
-    }
-    if (!dot && end - s > 15) return false;
-    double v = (double)digits / pow10[dot ? end - dot - 1 : 0];
-    *out = neg ? -v : v;
-    return true;
+/** @brief Consume digits into @p w; how many, or 0 with state->error set. */
+static size_t scan_digits(ParserState *state, uint64_t *w) {
+    const char *start = state->pos;
+    state->pos = gv_scan_digits(start, state->end, w);
+    if (state->pos == start) state->error = GV_JSON_ERROR_INVALID_NUMBER;
+    return (size_t)(state->pos - start);
 }
 
-static GV_JsonValue *parse_number(ParserState *state) {
+/** @brief Read a number into the zeroed @p value; false with state->error set. */
+static bool read_number(ParserState *state, GV_JsonValue *value) {
     const char *start = state->pos;
-
-    if (*state->pos == '-') {
-        state->pos++;
-    }
+    uint64_t w = 0, power = 0;
+    size_t whole = 1, frac = 0;
+    bool minus = *start == '-', down = false;
+    state->pos += minus;
 
     if (*state->pos == '0') {
         state->pos++;
-    } else if (*state->pos >= '1' && *state->pos <= '9') {
-        while (*state->pos >= '0' && *state->pos <= '9') {
-            state->pos++;
-        }
-    } else {
-        state->error = GV_JSON_ERROR_INVALID_NUMBER;
-        return NULL;
+    } else if ((whole = scan_digits(state, &w)) == 0) {
+        return false;
     }
 
     bool whole_token = *state->pos != '.' && *state->pos != 'e' && *state->pos != 'E';
 
     if (*state->pos == '.') {
         state->pos++;
-        if (*state->pos < '0' || *state->pos > '9') {
-            state->error = GV_JSON_ERROR_INVALID_NUMBER;
-            return NULL;
-        }
-        while (*state->pos >= '0' && *state->pos <= '9') {
-            state->pos++;
-        }
+        if ((frac = scan_digits(state, &w)) == 0) return false;
     }
 
     if (*state->pos == 'e' || *state->pos == 'E') {
         state->pos++;
+        down = *state->pos == '-';
         if (*state->pos == '+' || *state->pos == '-') {
             state->pos++;
         }
-        if (*state->pos < '0' || *state->pos > '9') {
-            state->error = GV_JSON_ERROR_INVALID_NUMBER;
-            return NULL;
-        }
-        while (*state->pos >= '0' && *state->pos <= '9') {
-            state->pos++;
-        }
+        if (scan_digits(state, &power) == 0) return false;
     }
 
-    double num;
-    if (!short_decimal(start, state->pos, &num)) {
+    double num = 0.0;
+    size_t digits = whole + frac;
+    for (const char *p = start + minus; digits > JSON_EXACT_DIGITS && (*p == '0' || *p == '.'); p++) digits -= *p == '0';
+    bool simple = digits <= JSON_EXACT_DIGITS && frac <= 99 && power <= 99;
+    if (simple && gv_decimal(w, (int)frac + (down ? (int)power : -(int)power), &num) == 0) {
+        value->data.number = minus ? -num : num;
+    } else {
         char *endptr;
-        num = gv_strtod_c(start, &endptr);
+        value->data.number = gv_strtod_c(start, &endptr);
         if (endptr != state->pos) {
             state->error = GV_JSON_ERROR_INVALID_NUMBER;
-            return NULL;
+            return false;
         }
-    }
-
-    GV_JsonValue *value = (GV_JsonValue *)gv_calloc(1, sizeof(GV_JsonValue));
-    if (value == NULL) {
-        state->error = GV_JSON_ERROR_MEMORY;
-        return NULL;
     }
 
     value->type = GV_JSON_NUMBER;
-    value->data.number = num;
     if (whole_token) {
         errno = 0;
-        long long whole = strtoll(start, NULL, 10);
+        long long integer = strtoll(start, NULL, 10);
         if (errno == 0) {
-            value->data.num.integer = whole;
-            value->data.num.is_integer = !(whole == 0 && *start == '-');
+            value->data.num.integer = integer;
+            value->data.num.is_integer = !(integer == 0 && minus);
         }
     }
+    return true;
+}
+
+static GV_JsonValue *parse_number(ParserState *state) {
+    GV_JsonValue *value = (GV_JsonValue *)gv_calloc(1, sizeof(GV_JsonValue));
+    if (value == NULL) {
+        state->error = GV_JSON_ERROR_MEMORY;
+    } else if (!read_number(state, value)) {
+        gv_free(value);
+        value = NULL;
+    }
     return value;
+}
+
+/** @brief How many elements the array at @p text has when they can only be numbers, else 0. */
+static size_t count_numbers(const char *text) {
+    if (*text != '-' && (*text < '0' || *text > '9')) return 0;
+    const char *end = strchr(text, ']');
+    size_t count = 1;
+    for (const char *p = text; p < end;) {
+        size_t n = end - p < JSON_SCAN_BLOCK ? (size_t)(end - p) : JSON_SCAN_BLOCK;
+        unsigned char commas = 0, other = 0;
+        for (size_t i = 0; i < n; i++) {
+            commas = (unsigned char)(commas + (p[i] == ','));
+            other |= (p[i] == '"') | (p[i] == '[') | (p[i] == '{') | (p[i] == 'n') | (p[i] == 't') | (p[i] == 'f');
+        }
+        if (other) return 0;
+        count += commas;
+        p += n;
+    }
+    return end ? count : 0;
+}
+
+/** @brief Parse the @p n numbers of @p array and its closing bracket into one allocation. */
+static bool parse_numbers(ParserState *state, GV_JsonValue *array, size_t n) {
+    GV_JsonValue **items = (GV_JsonValue **)gv_calloc(n, sizeof(*items) + sizeof(GV_JsonValue));
+    if (items == NULL) {
+        state->error = GV_JSON_ERROR_MEMORY;
+        return false;
+    }
+    GV_JsonValue *values = (GV_JsonValue *)(void *)(items + n);
+    array->pooled = true;
+    array->data.array.items = items;
+    array->data.array.capacity = n;
+    for (size_t i = 0; i < n; i++) {
+        skip_whitespace(state);
+        if (*state->pos != '-' && (*state->pos < '0' || *state->pos > '9')) {
+            state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
+            return false;
+        }
+        if (!read_number(state, &values[i])) return false;
+        items[i] = &values[i];
+        array->data.array.count++;
+        skip_whitespace(state);
+        if (*state->pos != (i + 1 < n ? ',' : ']')) {
+            state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
+            return false;
+        }
+        state->pos++;
+    }
+    return true;
 }
 
 static GV_JsonValue *parse_array(ParserState *state) {
@@ -747,6 +789,15 @@ static GV_JsonValue *parse_array(ParserState *state) {
         state->pos++;
         state->depth--;
         return array;
+    }
+
+    size_t numbers = count_numbers(state->pos);
+    if (numbers > 0) {
+        bool ok = parse_numbers(state, array, numbers);
+        state->depth--;
+        if (ok) return array;
+        gv_json_free(array);
+        return NULL;
     }
 
     while (1) {
@@ -984,6 +1035,7 @@ static GV_JsonValue *parse_text(const char *json_str, bool strict, GV_JsonError 
     ParserState state = {
         .input = json_str,
         .pos = json_str,
+        .end = json_str + strlen(json_str),
         .depth = 0,
         .strict = strict,
         .error = GV_JSON_OK

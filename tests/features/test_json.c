@@ -529,7 +529,8 @@ void test_locale_independent_numbers(void) {
 /** Every number must parse to the double strtod() gives, bit for bit. */
 void test_number_values(void) {
     TEST("number values match strtod");
-    static const char *formats[] = {"%.0f", "%.1f", "%.5f", "%.14f", "%.15f", "%.6g", "%.15g", "%.16g", "%.17g"};
+    static const char *formats[] = {"%.0f", "%.1f", "%.5f", "%.14f", "%.15f", "%.6g", "%.15g", "%.16g", "%.17g",
+                                    "%.19g", "%.20f", "%.17e"};
     static const char *fixed[] = {"-0", "0.0", "-0.0", "0.000000000000001", "999999999999999", "9999999999999999",
                                   "99999999999999.9", "9007199254740993", "0.1", "1e-7", "-1.5E+3", "123456789012345.5"};
     int bad = 0;
@@ -538,7 +539,7 @@ void test_number_values(void) {
         char text[400];
         double v = ((double)rand() / RAND_MAX - 0.5) * pow(10, rand() % 16);
         if (i < 12) snprintf(text, sizeof(text), "%s", fixed[i]);
-        else snprintf(text, sizeof(text), formats[i % 9], v);
+        else snprintf(text, sizeof(text), formats[i % 12], v);
         double want = strtod(text, NULL), got = 0;
         GV_JsonValue *val = gv_json_parse(text, NULL);
         gv_json_get_number(val, &got);
@@ -546,6 +547,37 @@ void test_number_values(void) {
         gv_json_free(val);
     }
     if (bad) { FAIL("a number parsed to another double"); return; }
+    PASS();
+}
+
+/** Arrays of numbers answer, copy, grow and fail like any other array. */
+void test_number_arrays(void) {
+    TEST("number arrays");
+    static const struct { const char *text; const char *want; GV_JsonError err; } cases[] = {
+        {"[1, -2.5 ,3e2\t,\n0]", "[1,-2.5,300,0]", GV_JSON_OK}, {"[7]", "[7]", GV_JSON_OK},
+        {"[1,[2,3],4]", "[1,[2,3],4]", GV_JSON_OK}, {"[1,\"a,b]\",2]", "[1,\"a,b]\",2]", GV_JSON_OK},
+        {"[1,null,true,false]", "[1,null,true,false]", GV_JSON_OK}, {"{\"a\":[1,2],\"b\":[3]}", "{\"a\":[1,2],\"b\":[3]}", GV_JSON_OK},
+        {"[1,]", NULL, GV_JSON_ERROR_UNEXPECTED_TOKEN}, {"[1 2]", NULL, GV_JSON_ERROR_UNEXPECTED_TOKEN},
+        {"[1,2", NULL, GV_JSON_ERROR_UNEXPECTED_TOKEN}, {"[1,-]", NULL, GV_JSON_ERROR_INVALID_NUMBER},
+        {"[1,2.]", NULL, GV_JSON_ERROR_INVALID_NUMBER}, {"[1,01]", NULL, GV_JSON_ERROR_UNEXPECTED_TOKEN},
+        {"[1,2e]", NULL, GV_JSON_ERROR_INVALID_NUMBER}, {"[1,2}]", NULL, GV_JSON_ERROR_UNEXPECTED_TOKEN}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        GV_JsonError err = GV_JSON_OK;
+        GV_JsonValue *val = gv_json_parse(cases[i].text, &err), *copy = gv_json_copy(val);
+        char *text = val ? gv_json_stringify(copy, false) : NULL;
+        bad += err != cases[i].err || !val != !cases[i].want || (val && (!text || strcmp(text, cases[i].want) != 0));
+        gv_free(text);
+        gv_json_free(copy);
+        gv_json_free(val);
+    }
+    GV_JsonValue *arr = gv_json_parse("[1,2.5]", NULL);
+    for (int i = 0; i < 20; i++) bad += gv_json_array_push(arr, gv_json_number(i)) != GV_JSON_OK;
+    double v = 0;
+    bad += gv_json_array_length(arr) != 22 || gv_json_get_number(gv_json_array_get(arr, 1), &v) != GV_JSON_OK || v != 2.5;
+    bad += gv_json_get_number(gv_json_array_get(arr, 21), &v) != GV_JSON_OK || v != 19;
+    gv_json_free(arr);
+    if (bad) { FAIL("an array of numbers differs"); return; }
     PASS();
 }
 
@@ -570,6 +602,7 @@ void test_strict_strings(void) {
 int main(void) {
     test_strict_strings();
     test_number_values();
+    test_number_arrays();
     test_parse_null();
     test_parse_bool();
     test_parse_numbers();

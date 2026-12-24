@@ -71,11 +71,19 @@ static uint64_t next_random(uint64_t *state) {
     return *state;
 }
 
-/** @brief gv_fmt_double_c prints what snprintf does. */
+/** @brief gv_fmt_double_c prints what snprintf does, and gv_decimal reads it as strtod does. */
 static int check_exact(double v) {
     char want[64], got[64];
     snprintf(want, sizeof(want), "%.17g", v);
     ASSERT(gv_fmt_double_c(got, sizeof(got), v) == (int)strlen(want) && strcmp(got, want) == 0, want);
+    if (fabs(v) >= 100.0) return 0;
+    snprintf(want, sizeof(want), "%.17f", fabs(v));
+    const char *dot = strchr(want, '.'), *end = want + strlen(want);
+    uint64_t w = 0;
+    ASSERT(gv_scan_digits(want, end, &w) == dot && gv_scan_digits(dot + 1, end, &w) == end, "digits end at the dot");
+    double back = 0.0, exact = strtod(want, NULL);
+    if (gv_decimal(w, (int)(end - dot - 1), &back) != 0) return 0;
+    ASSERT(memcmp(&back, &exact, sizeof(back)) == 0, want);
     return 0;
 }
 
@@ -93,6 +101,8 @@ static int test_exact_decimals(void) {
         if (check_exact(v) != 0 || check_exact((double)(float)v) != 0) return -1;
         if (check_exact((double)(int64_t)(r % 2000000) / 1000.0) != 0) return -1;
     }
+    double out;
+    ASSERT(gv_decimal(1, -1, &out) != 0 && gv_decimal(1, 28, &out) != 0, "other powers are refused");
     char small[4];
     ASSERT(gv_fmt_double_c(small, sizeof(small), 0.125) == 5 && strcmp(small, "0.1") == 0, "a short buffer is cut");
     return 0;

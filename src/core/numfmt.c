@@ -3,6 +3,7 @@
 #endif
 #include "core/numfmt.h"
 
+#include <float.h>
 #include <locale.h>
 #include <math.h>
 #include <stdarg.h>
@@ -128,12 +129,25 @@ __extension__ typedef unsigned __int128 NumWide;
 
 #define FIVE_MAX 27
 
-/** Powers of five that fit in 63 bits. */
-static const uint64_t FIVE[FIVE_MAX + 1] = {
-    1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625, 1220703125,
-    6103515625, 30517578125, 152587890625, 762939453125, 3814697265625, 19073486328125, 95367431640625,
-    476837158203125, 2384185791015625, 11920928955078125, 59604644775390625, 298023223876953125,
-    1490116119384765625, 7450580596923828125};
+#define RECIPROCAL(five, up) {(five) << (up), (uint64_t)(~(NumWide)0 / ((five) << (up))), (up)}
+
+/** Powers of five shifted to 64 bits, the low half of floor((2^128 - 1) / power), and the shift. */
+static const struct {
+    uint64_t power, inverse;
+    int up;
+} FIVES[FIVE_MAX + 1] = {
+    RECIPROCAL(UINT64_C(1), 63), RECIPROCAL(UINT64_C(5), 61), RECIPROCAL(UINT64_C(25), 59),
+    RECIPROCAL(UINT64_C(125), 57), RECIPROCAL(UINT64_C(625), 54), RECIPROCAL(UINT64_C(3125), 52),
+    RECIPROCAL(UINT64_C(15625), 50), RECIPROCAL(UINT64_C(78125), 47), RECIPROCAL(UINT64_C(390625), 45),
+    RECIPROCAL(UINT64_C(1953125), 43), RECIPROCAL(UINT64_C(9765625), 40), RECIPROCAL(UINT64_C(48828125), 38),
+    RECIPROCAL(UINT64_C(244140625), 36), RECIPROCAL(UINT64_C(1220703125), 33),
+    RECIPROCAL(UINT64_C(6103515625), 31), RECIPROCAL(UINT64_C(30517578125), 29),
+    RECIPROCAL(UINT64_C(152587890625), 26), RECIPROCAL(UINT64_C(762939453125), 24),
+    RECIPROCAL(UINT64_C(3814697265625), 22), RECIPROCAL(UINT64_C(19073486328125), 19),
+    RECIPROCAL(UINT64_C(95367431640625), 17), RECIPROCAL(UINT64_C(476837158203125), 15),
+    RECIPROCAL(UINT64_C(2384185791015625), 12), RECIPROCAL(UINT64_C(11920928955078125), 10),
+    RECIPROCAL(UINT64_C(59604644775390625), 8), RECIPROCAL(UINT64_C(298023223876953125), 5),
+    RECIPROCAL(UINT64_C(1490116119384765625), 3), RECIPROCAL(UINT64_C(7450580596923828125), 1)};
 
 static const uint64_t TEN[18] = {
     1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000,
@@ -149,7 +163,7 @@ static uint64_t decimal_digits(double v, int digits, int *exponent) {
     for (;; x++) {
         int scale = digits - 1 - x;
         if (scale < 0 || scale > FIVE_MAX) return 0;
-        NumWide n = (NumWide)mantissa * FIVE[scale];
+        NumWide n = (NumWide)mantissa * (FIVES[scale].power >> FIVES[scale].up);
         int shift = -(e2 + scale);
         uint64_t q = shift > 0 ? (uint64_t)(n >> shift) : (uint64_t)(n << -shift);
         if (q >= TEN[digits]) continue;
@@ -213,11 +227,72 @@ static int fmt_general(char *out, double v, int digits) {
     *p = '\0';
     return (int)(p - out);
 }
+
+/** @brief gv_decimal() for 0 <= q <= 27 and w > 0: a division by a stored reciprocal (Moller and Granlund). */
+static double decimal_ratio(uint64_t w, int q) {
+    int up = __builtin_clzll(w);
+    uint64_t den = FIVES[q].power;
+    NumWide num = (NumWide)(w << up) << 63;
+    uint64_t high = (uint64_t)(num >> 64), low = (uint64_t)num;
+    NumWide guess = (NumWide)FIVES[q].inverse * high + num;
+    uint64_t quot = (uint64_t)(guess >> 64) + 1, rest = low - quot * den;
+    if (rest > (uint64_t)guess) {
+        quot--;
+        rest += den;
+    }
+    if (rest >= den) {
+        quot++;
+        rest -= den;
+    }
+    quot |= rest != 0;
+    uint64_t scale = (uint64_t)(1023 - 63 + FIVES[q].up - up - q) << 52;
+    double power;
+    memcpy(&power, &scale, sizeof(power));
+    return (double)quot * power;
+}
+
+/** @brief Whether the eight characters loaded into @p x are all digits. */
+static int all_digits(uint64_t x) {
+    return ((x & UINT64_C(0xf0f0f0f0f0f0f0f0)) |
+            ((x + UINT64_C(0x0606060606060606)) & UINT64_C(0xf0f0f0f0f0f0f0f0)) >> 4) == UINT64_C(0x3333333333333333);
+}
+
+const char *gv_scan_digits(const char *p, const char *end, uint64_t *w) {
+    uint64_t x;
+    while (end - p >= 8 && (memcpy(&x, p, 8), all_digits(x))) {
+        x = (x & UINT64_C(0x0f0f0f0f0f0f0f0f)) * 2561 >> 8;
+        x = (x & UINT64_C(0x00ff00ff00ff00ff)) * 6553601 >> 16;
+        x = (x & UINT64_C(0x0000ffff0000ffff)) * UINT64_C(42949672960001) >> 32;
+        *w = *w * 100000000 + x;
+        p += 8;
+    }
+    for (; p < end && *p >= '0' && *p <= '9'; p++) *w = *w * 10 + (uint64_t)(*p - '0');
+    return p;
+}
+
+int gv_decimal(uint64_t w, int q, double *out) {
+    if (q < 0 || q > FIVE_MAX) return -1;
+    *out = w ? decimal_ratio(w, q) : 0.0;
+    return 0;
+}
 #else
 static int fmt_general(char *out, double v, int digits) {
     (void)out;
     (void)v;
     (void)digits;
+    return 0;
+}
+
+const char *gv_scan_digits(const char *p, const char *end, uint64_t *w) {
+    for (; p < end && *p >= '0' && *p <= '9'; p++) *w = *w * 10 + (uint64_t)(*p - '0');
+    return p;
+}
+
+int gv_decimal(uint64_t w, int q, double *out) {
+    static const double tens[] = {1e0, 1e1, 1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                  1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+    if (FLT_EVAL_METHOD != 0 || q < 0 || q > 15 || w >= UINT64_C(1000000000000000)) return -1;
+    *out = (double)w / tens[q];
     return 0;
 }
 #endif

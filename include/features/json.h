@@ -50,6 +50,7 @@ typedef struct {
 
 struct GV_JsonValue {
     GV_JsonType type;
+    bool pooled;    /**< array whose elements live behind its item pointers */
     union {
         bool boolean;
         double number;
