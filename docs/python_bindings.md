@@ -22,6 +22,7 @@ print(db.index_type.name)
 - A path can be open in one handle at a time, in this process or any other. Share one `Database` between
   threads: it is thread-safe, and C calls release the GIL.
 - `close()` waits for calls on other threads to finish. Later calls raise `RuntimeError`.
+  It also closes the transactions, engines, managers and servers made from the database.
 - Writes to a database with a path are in its write-ahead log when they return. `save()` writes a snapshot.
 
 ## Errors

@@ -168,5 +168,107 @@ class TestTransactions(LifetimeCase):
         """)
 
 
+class TestClosedDatabase(LifetimeCase):
+    """Closing a database closes what was built on it."""
+
+    def test_engines(self) -> None:
+        cases = {
+            "sql": """
+                x = gv.SQLEngine(db)
+                db.close()
+                refused(x.execute, "SELECT * FROM vectors LIMIT 1")
+                refused(x.explain, "SELECT * FROM vectors LIMIT 1")
+            """,
+            "conditions": """
+                x = gv.CondManager(db)
+                db.close()
+                assert x.update_metadata(0, "a", "b", []) != gv.ConditionalResult.OK
+                assert x.update_vector(0, [1.0, 0.0, 0.0], []) != gv.ConditionalResult.OK
+                assert x.delete(0, []) != gv.ConditionalResult.OK
+                assert x.get_version(0) == 0
+            """,
+            "hybrid": """
+                x = gv.HybridSearcher(db, gv.BM25Index())
+                db.close()
+                refused(x.search, [1.0, 0.0, 0.0], None, 1)
+            """,
+            "memory": """
+                x = gv.MemoryLayer(db)
+                db.close()
+                refused(x.add, "text", [1.0, 0.0, 0.0])
+            """,
+            "vacuum": """
+                x = gv.VacuumManager(db, gv.VacuumConfig(interval_sec=1))
+                x.start_auto()
+                db.close()
+                assert x.get_fragmentation() == 0.0
+                refused(x.run)
+            """,
+            "expiry": """
+                x = gv.TTLManager(gv.TTLConfig(cleanup_interval_seconds=1))
+                x.start_background_cleanup(db)
+                db.close()
+                time.sleep(1.5)
+                assert not x.is_background_cleanup_running()
+            """,
+            "bound expiry": """
+                x = gv.TTLManager()
+                x.bind_database(db)
+                db.close()
+                refused(x.set, 0, 60)
+            """,
+            "shards": """
+                x = gv.ShardManager()
+                x.add_shard(0, "local")
+                x.attach_local(0, db)
+                db.close()
+                refused(x.rebalance_start)
+            """,
+        }
+        for name, snippet in cases.items():
+            with self.subTest(name):
+                self.survive("db = database()\n" + textwrap.dedent(snippet) + "x.close()\n")
+
+    def test_vacuum_holds_database(self) -> None:
+        self.survive("""
+            vacuum = gv.VacuumManager(database())
+            gc.collect()
+            assert vacuum.get_fragmentation() == 0.0
+        """)
+
+    def test_agents(self) -> None:
+        if "curl" not in gv.build_features():
+            self.skipTest("needs libcurl")
+        self.survive("""
+            db = database()
+            agent = gv.Agent(db, gv.AgentConfig(api_key="sk-" + "a" * 48))
+            engine = gv.InferenceEngine(db, gv.InferenceConfig(api_key="sk-" + "a" * 48, dimension=3))
+            db.close()
+            agent.set_schema_hint("{}")
+            refused(engine.add, "text")
+        """)
+
+    def test_rebound_expiry_stays_open(self) -> None:
+        self.survive("""
+            first, second = database(), database()
+            ttl = gv.TTLManager()
+            ttl.bind_database(first)
+            ttl.bind_database(second)
+            first.close()
+            ttl.set(0, 60)
+            second.close()
+            refused(ttl.set, 0, 60)
+        """)
+
+    def test_expiry_dropped_without_close(self) -> None:
+        self.survive("""
+            ttl = gv.TTLManager(gv.TTLConfig(cleanup_interval_seconds=1))
+            ttl.start_background_cleanup(database())
+            del ttl
+            gc.collect()
+            time.sleep(1.5)
+        """)
+
+
 if __name__ == "__main__":
     unittest.main()

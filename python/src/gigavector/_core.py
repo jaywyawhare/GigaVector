@@ -2649,6 +2649,7 @@ class MemoryLayer(_Closeable):
             raise RuntimeError("Failed to create memory layer")
         
         self._db = db
+        _depend(self, "db", db)
         self._closed = False
         self._owned = True
 
@@ -4049,6 +4050,7 @@ class ShardManager(_Closeable):
     def remove_shard(self, shard_id: int) -> None:
         if lib.gv_shard_remove(self._mgr, shard_id) != 0:
             raise RuntimeError("Failed to remove shard")
+        _depend(self, shard_id, None)
 
     def get_shard_for_vector(self, vector_id: int) -> int:
         return int(lib.gv_shard_for_vector(self._mgr, vector_id))
@@ -4118,7 +4120,7 @@ class ShardManager(_Closeable):
     def attach_local(self, shard_id: int, db: Database) -> None:
         if lib.gv_shard_attach_local(self._mgr, shard_id, db._db) != 0:
             raise RuntimeError("Failed to attach local database")
-        self.__dict__.setdefault("_attached_dbs", {})[shard_id] = db
+        _depend(self, shard_id, db)
 
     def migrate_vectors(self, from_shard: int, to_shard: int, count: int = 1) -> int:
         """Migrate vectors between attached local shard databases."""
@@ -4790,11 +4792,17 @@ class TTLManager(_Closeable):
             self._mgr = ffi.NULL
             self._closed = True
 
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def bind_database(self, db: Database) -> None:
         """Track *db*'s rows (default TTL for new rows; background cleanup when lazy_expiration is off)."""
         if lib.gv_ttl_bind_database(self._mgr, db._db) != 0:
             raise RuntimeError("Failed to bind TTL manager to database")
-        self._bound_db = db
+        _depend(self, "bound", db)
 
     def save(self, path: str) -> None:
         if lib.gv_ttl_save(self._mgr, path.encode()) != 0:
@@ -4840,10 +4848,11 @@ class TTLManager(_Closeable):
     def start_background_cleanup(self, db: Database) -> None:
         if lib.gv_ttl_start_background_cleanup(self._mgr, db._db) != 0:
             raise RuntimeError("Failed to start background cleanup")
-        self._cleanup_db = db
+        _depend(self, "cleanup", db)
 
     def stop_background_cleanup(self) -> None:
         lib.gv_ttl_stop_background_cleanup(self._mgr)
+        _depend(self, "cleanup", None)
 
     def is_background_cleanup_running(self) -> bool:
         return lib.gv_ttl_is_background_cleanup_running(self._mgr) == 1
@@ -5038,6 +5047,7 @@ class HybridSearcher(_Closeable):
         self._searcher = lib.gv_hybrid_create(db._db, bm25._index if bm25 else ffi.NULL, _hybrid_config(config))
         if self._searcher == ffi.NULL:
             raise RuntimeError("Failed to create hybrid searcher")
+        _depend(self, "db", db)
         self._closed = False
 
     def close(self) -> None:
@@ -7032,7 +7042,7 @@ class VacuumStats:
 
 
 class VacuumManager(_AutoClose):
-    def __init__(self, db_ptr: CData, config: Optional[VacuumConfig] = None):
+    def __init__(self, db: "Database | CData", config: Optional[VacuumConfig] = None):
         c_cfg = ffi.new("GV_VacuumConfig *")
         lib.gv_vacuum_config_init(c_cfg)
         if config:
@@ -7041,9 +7051,11 @@ class VacuumManager(_AutoClose):
             c_cfg.batch_size = config.batch_size
             c_cfg.priority = config.priority
             c_cfg.interval_sec = config.interval_sec
-        self._mgr = lib.gv_vacuum_create(db_ptr, c_cfg)
+        self._mgr = lib.gv_vacuum_create(db._db if isinstance(db, Database) else db, c_cfg)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create VacuumManager")
+        if isinstance(db, Database):
+            _depend(self, "db", db)
 
     def close(self) -> None:
         if self._mgr != ffi.NULL:
@@ -7745,6 +7757,7 @@ class Agent(_AutoClose):
         self._agent = lib.gv_agent_create(db._db, c_cfg)
         if self._agent == ffi.NULL:
             raise RuntimeError("Failed to create agent")
+        _depend(self, "db", db)
 
     def close(self) -> None:
         if self._agent != ffi.NULL:
@@ -8096,6 +8109,7 @@ class InferenceEngine(_AutoClose):
         self._eng = lib.gv_inference_create(db._db, c_cfg)
         if self._eng == ffi.NULL:
             raise RuntimeError("Failed to create inference engine")
+        _depend(self, "db", db)
 
     def close(self) -> None:
         if self._eng != ffi.NULL:
@@ -8405,6 +8419,7 @@ class CondManager(_AutoClose):
         self._mgr = lib.gv_cond_create(db._db)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create conditional manager")
+        _depend(self, "db", db)
 
     def close(self) -> None:
         if self._mgr != ffi.NULL:
@@ -8645,6 +8660,7 @@ class SQLEngine(_AutoClose):
         self._eng = lib.gv_sql_create(db._db)
         if self._eng == ffi.NULL:
             raise RuntimeError("Failed to create SQL engine")
+        _depend(self, "db", db)
 
     def close(self) -> None:
         if self._eng != ffi.NULL:
