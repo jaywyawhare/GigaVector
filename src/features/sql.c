@@ -444,6 +444,18 @@ static size_t sql_live_rows(const GV_SoAStorage *soa, const GV_IdBitmap *rows, s
     return n;
 }
 
+/** @brief Exactly the rows, deleted ones included, that match @p w, or NULL when the index cannot tell. Caller holds db->rwlock. */
+static GV_IdBitmap *sql_exact_rows(const GV_Database *db, const GV_SQLWhere *w)
+{
+    int exact;
+    GV_Filter *filter = sql_where_filter(db, w, &exact);
+    GV_IdBitmap *rows = filter ? sql_index_rows(db, w, filter, &exact) : NULL;
+    filter_destroy(filter);
+    if (exact) return rows;
+    gv_id_bitmap_free(rows);
+    return NULL;
+}
+
 /** @brief Number of live rows matching @p w (caller holds db->rwlock); 0, or -1 on OOM. */
 static int sql_count_matches(GV_Database *db, const GV_SQLWhere *w, size_t *count)
 {
@@ -452,14 +464,13 @@ static int sql_count_matches(GV_Database *db, const GV_SQLWhere *w, size_t *coun
         *count = soa->count - soa->deleted_count;
         return 0;
     }
-    int exact;
-    size_t first;
-    GV_Filter *filter = sql_where_filter(db, w, &exact);
-    GV_IdBitmap *rows = filter ? sql_index_rows(db, w, filter, &exact) : NULL;
-    filter_destroy(filter);
-    if (rows && exact) *count = sql_live_rows(soa, rows, &first);
-    gv_id_bitmap_free(rows);
-    if (rows && exact) return 0;
+    GV_IdBitmap *rows = sql_exact_rows(db, w);
+    if (rows) {
+        size_t first;
+        *count = sql_live_rows(soa, rows, &first);
+        gv_id_bitmap_free(rows);
+        return 0;
+    }
     SqlIdSet ids;
     if (sql_collect_matches(db, w, SIZE_MAX, &ids) != 0) return -1;
     *count = ids.n;
@@ -1064,12 +1075,9 @@ static int sql_index_groups(GV_Database *db, const GV_SQLWhere *w, const char *f
     if (values > v.soa->count / GV_FILTER_VALUES_PER_ROW) return 0;
     GV_IdBitmap *rows = NULL;
     if (w) {
-        int exact;
         size_t first;
-        GV_Filter *filter = sql_where_filter(db, w, &exact);
-        if (filter) rows = sql_index_rows(db, w, filter, &exact);
-        filter_destroy(filter);
-        if (!rows || !exact || gv_id_bitmap_cardinality(rows) / GV_FILTER_VALUES_PER_ROW < values) {
+        rows = sql_exact_rows(db, w);
+        if (!rows || gv_id_bitmap_cardinality(rows) / GV_FILTER_VALUES_PER_ROW < values) {
             gv_id_bitmap_free(rows);
             return 0;
         }
@@ -1105,11 +1113,8 @@ static int sql_index_top(GV_Database *db, const GV_SQLWhere *w, const char *fiel
         k > budget) return 0;
     GV_IdBitmap *rows = NULL;
     if (w) {
-        int exact;
-        GV_Filter *filter = sql_where_filter(db, w, &exact);
-        if (filter) rows = sql_index_rows(db, w, filter, &exact);
-        filter_destroy(filter);
-        if (!rows || !exact || gv_id_bitmap_cardinality(rows) < k) {
+        rows = sql_exact_rows(db, w);
+        if (!rows || gv_id_bitmap_cardinality(rows) < k) {
             gv_id_bitmap_free(rows);
             return 0;
         }
@@ -1134,10 +1139,10 @@ static int sql_exec_where_scan(SqlCtx *eng, const GV_SQLStmt *stmt,
     GV_Database *db = eng->db;
     if (!db->soa_storage) { sql_set_error(eng, "Database has no storage"); return -1; }
 
-    size_t stop_after = SIZE_MAX;
-    if (!stmt->order_field && !stmt->distinct && stmt->has_limit) {
+    size_t need = SIZE_MAX;
+    if (!stmt->distinct && stmt->has_limit) {
         size_t off = stmt->has_offset ? stmt->offset : 0;
-        stop_after = off > SIZE_MAX - stmt->limit ? SIZE_MAX : off + stmt->limit;
+        need = off > SIZE_MAX - stmt->limit ? SIZE_MAX : off + stmt->limit;
     }
     SqlIdSet m = {0};
     const char *only = stmt->distinct && stmt->select_column_count == 1 ? stmt->select_columns[0] : NULL;
@@ -1150,12 +1155,9 @@ static int sql_exec_where_scan(SqlCtx *eng, const GV_SQLStmt *stmt,
         for (size_t i = 0; i < n && found > 0; i++) if (sql_idset_push(&m, groups[i].rep) != 0) found = -1;
         gv_free(groups);
     }
-    if (stmt->order_field && !stmt->distinct && !sql_order_distance_ann(stmt) && stmt->has_limit) {
-        size_t off = stmt->has_offset ? stmt->offset : 0;
-        size_t k = off > SIZE_MAX - stmt->limit ? 0 : off + stmt->limit;
-        found = sql_index_top(db, stmt->where, stmt->order_field, stmt->order_desc, !stmt->order_desc, k, &m);
-    }
-    if (found < 0 || (found == 0 && sql_collect_matches(db, stmt->where, stop_after, &m) != 0)) {
+    if (stmt->order_field && !stmt->distinct && !sql_order_distance_ann(stmt))
+        found = sql_index_top(db, stmt->where, stmt->order_field, stmt->order_desc, !stmt->order_desc, need, &m);
+    if (found < 0 || (found == 0 && sql_collect_matches(db, stmt->where, stmt->order_field ? SIZE_MAX : need, &m) != 0)) {
         gv_free(m.ids);
         sql_set_error(eng, "Out of memory");
         return -1;
@@ -1450,14 +1452,6 @@ done:
     return rc;
 }
 
-typedef int (*SqlMutateFn)(GV_Database *db, size_t index, const GV_SQLStmt *stmt);
-
-static int sql_mutate_delete(GV_Database *db, size_t index, const GV_SQLStmt *stmt)
-{
-    (void)stmt;
-    return db_delete_vector_by_index_locked(db, index);
-}
-
 /** @brief Borrow the statement's SET fields and values as two arrays the caller frees; -1 on OOM. */
 static int sql_set_arrays(const GV_SQLStmt *stmt, const char ***keys, const char ***vals)
 {
@@ -1476,7 +1470,7 @@ static int sql_set_arrays(const GV_SQLStmt *stmt, const char ***keys, const char
     return 0;
 }
 
-static int sql_mutate_update(GV_Database *db, size_t index, const GV_SQLStmt *stmt)
+static int sql_update_row(GV_Database *db, size_t index, const GV_SQLStmt *stmt)
 {
     const char **keys, **vals;
     if (sql_set_arrays(stmt, &keys, &vals) != 0) return -1;
@@ -1487,12 +1481,11 @@ static int sql_mutate_update(GV_Database *db, size_t index, const GV_SQLStmt *st
 }
 
 /**
- * @brief Apply @p fn under one write lock to every row matching the statement's WHERE.
+ * @brief Delete or update under one write lock every row matching the statement's WHERE.
  * @param done number of rows mutated
  * @return 0, or -1 if a matched row fails
  */
-static int sql_mutate_matches(SqlCtx *eng, const GV_SQLStmt *stmt, SqlMutateFn fn,
-                              size_t *done)
+static int sql_mutate_matches(SqlCtx *eng, const GV_SQLStmt *stmt, size_t *done)
 {
     GV_Database *db = eng->db;
     int is_delete = stmt->type == GV_SQL_STMT_DELETE;
@@ -1527,7 +1520,7 @@ static int sql_mutate_matches(SqlCtx *eng, const GV_SQLStmt *stmt, SqlMutateFn f
     int failed = 0;
     size_t fail_row = 0;
     for (size_t j = 0; j < m.n; j++) {
-        if (fn(db, m.ids[j], stmt) != 0) {
+        if ((is_delete ? db_delete_vector_by_index_locked(db, m.ids[j]) : sql_update_row(db, m.ids[j], stmt)) != 0) {
             failed = 1;
             fail_row = m.ids[j];
             break;
@@ -1576,20 +1569,6 @@ static int sql_count_result(SqlCtx *eng, const char *name, size_t n, GV_SQLResul
     }
     result->indices[0] = n;
     return 0;
-}
-
-static int sql_exec_delete(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
-{
-    size_t deleted = 0;
-    if (sql_mutate_matches(eng, stmt, sql_mutate_delete, &deleted) != 0) return -1;
-    return sql_count_result(eng, "deleted_count", deleted, result);
-}
-
-static int sql_exec_update(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
-{
-    size_t updated = 0;
-    if (sql_mutate_matches(eng, stmt, sql_mutate_update, &updated) != 0) return -1;
-    return sql_count_result(eng, "updated_count", updated, result);
 }
 
 static int sql_exec_insert(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
@@ -1726,11 +1705,13 @@ int sql_execute(GV_SQLEngine *engine, const char *query, GV_SQLResult *result)
         break;
     }
     case GV_SQL_STMT_DELETE:
-        rc = sql_exec_delete(eng, stmt, result);
+    case GV_SQL_STMT_UPDATE: {
+        size_t done;
+        rc = sql_mutate_matches(eng, stmt, &done);
+        if (rc == 0)
+            rc = sql_count_result(eng, stmt->type == GV_SQL_STMT_DELETE ? "deleted_count" : "updated_count", done, result);
         break;
-    case GV_SQL_STMT_UPDATE:
-        rc = sql_exec_update(eng, stmt, result);
-        break;
+    }
     case GV_SQL_STMT_INSERT:
         rc = sql_exec_insert(eng, stmt, result);
         break;
