@@ -182,10 +182,10 @@ class TestClosedDatabase(LifetimeCase):
             "conditions": """
                 x = gv.CondManager(db)
                 db.close()
-                assert x.update_metadata(0, "a", "b", []) != gv.ConditionalResult.OK
-                assert x.update_vector(0, [1.0, 0.0, 0.0], []) != gv.ConditionalResult.OK
-                assert x.delete(0, []) != gv.ConditionalResult.OK
-                assert x.get_version(0) == 0
+                refused(x.update_metadata, 0, "a", "b", [])
+                refused(x.update_vector, 0, [1.0, 0.0, 0.0], [])
+                refused(x.delete, 0, [])
+                refused(x.get_version, 0)
             """,
             "hybrid": """
                 x = gv.HybridSearcher(db, gv.BM25Index())
@@ -201,7 +201,7 @@ class TestClosedDatabase(LifetimeCase):
                 x = gv.VacuumManager(db, gv.VacuumConfig(interval_sec=1))
                 x.start_auto()
                 db.close()
-                assert x.get_fragmentation() == 0.0
+                refused(x.get_fragmentation)
                 refused(x.run)
             """,
             "expiry": """
@@ -244,7 +244,7 @@ class TestClosedDatabase(LifetimeCase):
             agent = gv.Agent(db, gv.AgentConfig(api_key="sk-" + "a" * 48))
             engine = gv.InferenceEngine(db, gv.InferenceConfig(api_key="sk-" + "a" * 48, dimension=3))
             db.close()
-            agent.set_schema_hint("{}")
+            refused(agent.set_schema_hint, "{}")
             refused(engine.add, "text")
         """)
 
@@ -702,6 +702,51 @@ class TestCloseOrder(LifetimeCase):
                     time.sleep(0.1)
                     assert freed.count("gv_db_close") == 1 and freed.index("gv_db_close") > 0, freed
                 """)
+
+    def test_calls_in_flight(self) -> None:
+        cases = {
+            "hybrid": ("gv.HybridSearcher(db, bm25)", "x.search([1.0, 0.0, 0.0], 'words', 50)"),
+            "memory": ("gv.MemoryLayer(db)", "x.search([1.0, 0.0, 0.0], 50)"),
+            "sql": ("gv.SQLEngine(db)", "x.execute('SELECT * FROM vectors LIMIT 500')"),
+            "conditions": ("gv.CondManager(db)", "x.update_metadata(1, 'a', 'b', [])"),
+            "transaction": ("db.begin()", "x.search([1.0, 0.0, 0.0], 50)"),
+            "vacuum": ("gv.VacuumManager(db)", "x.get_fragmentation()"),
+            "expiry": ("gv.TTLManager()", "x.cleanup_expired(db)"),
+        }
+        for closed in "db", "bm25", "x":
+            for name, (make, call) in cases.items():
+                if closed == "bm25" and name != "hybrid":
+                    continue
+                with self.subTest(name, closed=closed):
+                    self.survive(f"""
+                        import threading
+                        bm25 = gv.BM25Index()
+                        for i in range(2000):
+                            bm25.add_document(i, "some words " * 5)
+
+                        def work():
+                            try:
+                                while True:
+                                    {call}
+                            except (RuntimeError, ValueError):
+                                pass
+
+                        for _ in range(2):
+                            db = database(3000)
+                            x = {make}
+                            threads = [threading.Thread(target=work, daemon=True) for _ in range(4)]
+                            for t in threads:
+                                t.start()
+                            time.sleep(0.05)
+                            {closed}.close()
+                            if {name == "expiry"}:
+                                x.close()
+                            for t in threads:
+                                t.join(20)
+                                assert not t.is_alive()
+                            if "{closed}" == "bm25":
+                                break
+                    """)
 
 
 class TestOldCallers(LifetimeCase):

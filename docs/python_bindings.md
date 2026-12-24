@@ -22,7 +22,9 @@ print(db.index_type.name)
 - A path can be open in one handle at a time, in this process or any other. Share one `Database` between
   threads: it is thread-safe, and C calls release the GIL.
 - `close()` waits for calls on other threads to finish. Later calls raise `RuntimeError`.
-  It also closes the transactions, engines, managers and servers made from the database.
+  It also closes the transactions, engines, managers and servers made from the database, after their calls
+  in flight; in the same way, closing an index, client or manager closes what was built on it. Calls on those
+  other objects, such as `BM25Index` or `KnowledgeGraph`, are not waited for: finish them before closing.
 - After `os.fork()`, only the parent process may use and close what it made; the child opens its own. Dropping
   the parent's objects in the child, or exiting, is safe.
 - Writes to a database with a path are in its write-ahead log when they return. `save()` writes a snapshot.

@@ -3716,6 +3716,7 @@ class ServerConfig:
     rbac_namespace: str | None = None
 
 
+@_guard_methods("is_running")
 class Server(_Closeable, handle="_server", free="gv_server_destroy"):
     """HTTP REST API server for GigaVector."""
 
@@ -4002,6 +4003,7 @@ class ShardConfig:
     replication_factor: int = 3
 
 
+@_guard_methods()
 class ShardManager(_Closeable, handle="_mgr", free="gv_shard_manager_destroy"):
     """Shard manager for distributed GigaVector."""
 
@@ -4171,6 +4173,7 @@ class ReplicationConfig:
     allow_unauthenticated: bool = False
 
 
+@_guard_methods("remove_follower")
 class ReplicationManager(_Closeable, handle="_mgr", free="gv_replication_destroy"):
     """Replication manager for high availability."""
 
@@ -4537,6 +4540,7 @@ class NamespaceConfig:
     max_memory_bytes: int = 0
 
 
+@_guard_methods()
 class Namespace(_Closeable, handle="_ns", free="gv_namespace_release"):
     """A single namespace within the namespace manager."""
 
@@ -4613,6 +4617,7 @@ class Namespace(_Closeable, handle="_ns", free="gv_namespace_release"):
         return result
 
 
+@_guard_methods()
 class NamespaceManager(_Closeable, handle="_mgr", free="gv_namespace_manager_destroy"):
     """Manager for multiple namespaces."""
 
@@ -4698,6 +4703,7 @@ class TTLConfig:
     max_expired_per_cleanup: int = 1000
 
 
+@_guard_methods("stop_background_cleanup", "is_background_cleanup_running")
 class TTLManager(_Closeable, handle="_mgr", free="gv_ttl_destroy"):
     """TTL manager for automatic data expiration."""
 
@@ -4943,6 +4949,7 @@ def _hybrid_results(results: CData, n: int) -> list[HybridResult]:
     ) for r in (results[i] for i in range(n))]
 
 
+@_guard_methods()
 class HybridSearcher(_Closeable, handle="_searcher", free="gv_hybrid_destroy"):
     """Hybrid searcher combining vector and text search."""
 
@@ -5283,6 +5290,7 @@ class TxnStatus(IntEnum):
     ABORTED = 2
 
 
+@_guard_methods("commit", "rollback")
 class DBTransaction(_Closeable, handle="_txn", free="gv_db_rollback"):
     """Database-level MVCC transaction (snapshot isolation) from ``Database.begin()``.
 
@@ -6351,6 +6359,7 @@ class RemoteShardClient:
             )
 
 
+@_guard_methods("stop", "is_running")
 class GrpcServer(_Closeable, handle="_server", free="gv_grpc_destroy"):
     def __init__(self, db: "Database | CData", config: Optional[GrpcConfig] = None):
         c_cfg = ffi.new("GV_GrpcConfig *")
@@ -6816,6 +6825,7 @@ class VacuumStats:
     total_runs: int
 
 
+@_guard_methods("stop_auto")
 class VacuumManager(_Closeable, handle="_mgr", free="gv_vacuum_destroy"):
     def __init__(self, db: "Database | CData", config: Optional[VacuumConfig] = None):
         c_cfg = ffi.new("GV_VacuumConfig *")
@@ -7462,6 +7472,7 @@ class AgentResult:
     error_message: str
 
 
+@_guard_methods()
 class Agent(_Closeable, handle="_agent", free="gv_agent_destroy"):
     def __init__(self, db: "Database", config: AgentConfig):
         _ka: list = []
@@ -7791,6 +7802,7 @@ class InferenceResult:
     metadata_json: str
 
 
+@_guard_methods()
 class InferenceEngine(_Closeable, handle="_eng", free="gv_inference_destroy"):
     def __init__(self, db: "Database", config: Optional[InferenceConfig] = None):
         _ka: list = []
@@ -8092,6 +8104,7 @@ def _conditions(conditions: Sequence[Condition], keep: list) -> CData:
     } for cond in conditions])
 
 
+@_guard_methods()
 class CondManager(_Closeable, handle="_mgr", free="gv_cond_destroy"):
     def __init__(self, db: "Database"):
         self._db = db
@@ -8322,6 +8335,7 @@ class SQLResult:
     column_values: list[list[str]]
 
 
+@_guard_methods()
 class SQLEngine(_Closeable, handle="_eng", free="gv_sql_destroy"):
     def __init__(self, db: "Database"):
         self._db = db
