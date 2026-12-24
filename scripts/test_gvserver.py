@@ -102,11 +102,11 @@ def until(check, seconds, what):
 @test
 def maintenance_compacts_and_checkpoints(binary):
     with Server(binary, GV_MAINTENANCE_INTERVAL="1", GV_MAINTENANCE_WAL_BYTES="4096") as s:
-        s.ok("POST", "/vectors", {"vectors": [{"data": [i, 1, 2, 3]} for i in range(200)]}, 201)
+        s.ok("POST", "/vectors", {"vectors": [{"id": f"v{i}", "data": [i, 1, 2, 3]} for i in range(200)]}, 201)
         wal = os.path.join(s.dir, "gigavector.db.wal")
         assert os.path.getsize(wal) > 4096
         for i in range(150):
-            s.ok("DELETE", f"/vectors/{i}")
+            s.ok("DELETE", f"/vectors/id/v{i}")
         until(lambda: s.metric("gigavector_deleted_vectors") == 0, 10, "compaction")
         until(lambda: os.path.getsize(wal) < 4096, 10, "a log checkpoint")
         assert s.ok("GET", "/health/details")["live_vector_count"] == 50
