@@ -564,7 +564,7 @@ static int rbq_knn(void *index, const GV_Vector *query, size_t k, GV_SearchResul
         qsort(pick.cand, pick.n, sizeof(*pick.cand), rbq_pick_est_cmp);
         pick.n = max_rerank;
     }
-    qsort(pick.cand, pick.n, sizeof(*pick.cand), rbq_pick_low_cmp);
+    if (pick.n > 1) qsort(pick.cand, pick.n, sizeof(*pick.cand), rbq_pick_low_cmp);
     size_t top_sz = 0, reranked = 0;
     for (size_t i = 0; i < pick.n; i++, reranked++) {
         if (bounded && top_sz == k) {
