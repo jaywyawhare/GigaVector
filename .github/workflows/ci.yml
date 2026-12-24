@@ -4,6 +4,9 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 0"
 
 # Portable SIMD baseline for every Make build in CI. The Makefile defaults to
 # -march=native (correct locally: build host == run host), but ccache restores
@@ -24,6 +27,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # ── Which of the slow, narrow checks this change needs ─────────────────
+  # Weekly and manual runs, and changes that cannot be listed, get all of them.
+  changes:
+    name: changed areas
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      asan: ${{ steps.pick.outputs.asan }}
+      formal: ${{ steps.pick.outputs.formal }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[].filename') || files=
+          pick() {
+            if [ -z "$files" ] || [ "$(wc -l <<< "$files")" -ge 300 ] || grep -qE "$2" <<< "$files"; then
+              echo "$1=true"
+            else
+              echo "$1=false"
+            fi | tee -a "$GITHUB_OUTPUT"
+          }
+          pick asan '^(src|include)/(core|storage|api)/|^src/.*(pars|json|codec|format|persist|snapshot)|^tests/fuzz/|^CMakeLists.txt$|^\.github/workflows/ci\.yml$'
+          pick formal '^specs/|^(src|include)/.*(raft|repl|cluster|wal)|^scripts/run_(cbmc|quint)|^\.github/workflows/ci\.yml$'
+
   build-and-test:
     name: build & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -68,7 +98,7 @@ jobs:
 
       # Compiler cache (incremental builds across CI runs). ccache is
       # content-addressed and flag-aware, so Make and CMake share cache and the
-      # sanitizer jobs keep their own entries. Windows (ucrt64) is left uncached.
+      # sanitizer jobs keep their own entries. Windows (ucrt64) has a cache step of its own.
       - name: Set up ccache (Linux/macOS)
         if: matrix.os != 'windows-2025-vs2026'
         uses: hendrikmuhs/ccache-action@v1.2
@@ -87,8 +117,19 @@ jobs:
             mingw-w64-ucrt-x86_64-cmake \
             mingw-w64-ucrt-x86_64-make \
             mingw-w64-ucrt-x86_64-curl \
-            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-openssl \
+            mingw-w64-ucrt-x86_64-ccache
           echo "C:/msys64/ucrt64/bin" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+
+      - name: Restore compiler cache (Windows)
+        if: matrix.os == 'windows-2025-vs2026'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-windows-${{ github.run_id }}
+          restore-keys: ccache-windows-
 
       # ── Build (Makefile - Linux/macOS only) ───────────────────────────────
       - name: Build library with Make
@@ -184,6 +225,8 @@ jobs:
   # ── Sanitizer build (ASAN + UBSAN, Linux only) ──────────────────────────
   sanitizers:
     name: sanitizers (ASAN + UBSAN)
+    needs: changes
+    if: needs.changes.outputs.asan == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -372,11 +415,13 @@ jobs:
           path: build/fuzz/crashes/
           if-no-files-found: ignore
 
-  # ── Formal verification: Quint specs, CBMC harnesses, lock order ───────
+  # ── Formal verification: Quint specs, CBMC harnesses ───────────────────
   #
   # See docs/formal_verification_plan.md.
   formal:
-    name: formal (Quint + CBMC + lock order)
+    name: formal (Quint + CBMC)
+    needs: changes
+    if: needs.changes.outputs.formal == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     # The Quint CLI fetches its evaluator backend from GitHub releases at
@@ -429,27 +474,6 @@ jobs:
 
       - name: Build library
         run: make lib CC="ccache gcc"
-
-      # No toolchain needed: parses docs/lock_ordering.md and checks every lock
-      # acquisition in src/ against it. Includes a self-test, so a broken
-      # checker fails loudly instead of passing vacuously.
-      - name: Lock-order static check
-        run: make formal-lint
-
-      - name: Source rules (allocator, shared statics, reentrancy)
-        run: make src-lint
-
-      # Every .c file under src/ must carry a verification classification, and
-      # every classification must resolve to an artifact that exists. New code
-      # cannot merge unverified-and-unclassified, and the manifest cannot
-      # over-claim coverage it does not have.
-      - name: Verification coverage manifest
-        run: |
-          pip install pyyaml==6.0.3
-          make formal-coverage
-
-      - name: CI dependency pins
-        run: make ci-lint
 
       # Globs specs/quint/*.qnt so a new spec cannot drift out of CI.
       - name: Typecheck all Quint specs
@@ -541,6 +565,36 @@ jobs:
         with:
           name: cppcheck-report
           path: cppcheck-report.txt
+
+  # ── Source rules (no build) ─────────────────────────────────────────────
+  source-rules:
+    name: source rules (lock order, allocator, manifests)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.2.2
+
+      # No toolchain needed: parses docs/lock_ordering.md and checks every lock
+      # acquisition in src/ against it. Includes a self-test, so a broken
+      # checker fails loudly instead of passing vacuously.
+      - name: Lock-order static check
+        run: make formal-lint
+
+      - name: Source rules (allocator, shared statics, reentrancy)
+        run: make src-lint
+
+      # Every .c file under src/ must carry a verification classification, and
+      # every classification must resolve to an artifact that exists. New code
+      # cannot merge unverified-and-unclassified, and the manifest cannot
+      # over-claim coverage it does not have.
+      - name: Verification coverage manifest
+        run: |
+          pip install pyyaml==6.0.3
+          make formal-coverage
+
+      - name: CI dependency pins
+        run: make ci-lint
 
   # ── Strict-warnings build (-Werror, Linux only) ─────────────────────────
   strict-warnings:

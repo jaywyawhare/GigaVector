@@ -123,10 +123,10 @@ The enforced hooks are defined in `.pre-commit-config.yaml`:
 CI re-runs the equivalent checks, so running `pre-commit` locally keeps your
 pull request green.
 
-Before pushing a large change, run `make ci-local`. It runs every push-CI step
-this machine can run (tests, exports, lints, Quint, CBMC smoke, ITF replay, fuzz
-corpus, cppcheck, clang-tidy, live client tests, `-Werror` build) one at a time
-and stops at the first failure. Only the macOS and Windows jobs stay CI-only.
+Before pushing a large change, run `make ci-local`. It runs the steps every push
+gets in CI and this machine can run (tests, exports, lints, fuzz corpus, cppcheck,
+clang-tidy, live client tests, `-Werror` build) one at a time and stops at the
+first failure. `make test-asan` and `make formal` (Quint, CBMC) are separate; run them when you touch memory handling, parsers, raft, the WAL or `specs/`.
 
 `make bench-gate` runs a fixed recall/QPS workload over every index type and
 compares it with `benchmarks/baseline.json`. Recall drops beyond 0.02 fail; pass
@@ -440,11 +440,14 @@ can merge. The gates are:
   runs the C test suite and the Python tests, and lints Python with `ruff`/`mypy`.
 - **strict warnings** — `make strict` (`-Werror`) must compile clean.
 - **static analysis (cppcheck)** and **static analysis (clang-tidy)**.
-- **sanitizers** — ASAN + UBSAN, plus a separate **TSAN** (ThreadSanitizer) job.
+- **sanitizers** — **TSAN** (ThreadSanitizer) on every push; ASAN + UBSAN when core,
+  storage, API or parser code changes, and weekly.
 - **valgrind** — a curated memcheck run.
 - **custom allocator** — the test suite under `gv_tcalloc` and the `libc` opt-out path.
 - **coverage gate** — tests run with coverage and an enforced threshold.
-- **formal** — Quint + CBMC model checking and lock-order verification.
+- **source rules** — lock order, allocator rules, verification manifest, CI pins.
+- **formal** — Quint + CBMC model checking when raft, replication, WAL or `specs/`
+  change, and weekly.
 - **fuzz** — libFuzzer + deterministic simulation testing (DST), including
   corrupt-input resilience for the WAL and snapshots.
 - **go-client** / **rust-client** — build, lint, and test the language clients.

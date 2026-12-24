@@ -276,12 +276,14 @@ Without `GV_URL` set, the clients' own test suites skip the live tests.
 make ci-local
 ```
 
-Runs every push-CI step this machine can run, one at a time, and stops at the first
-failure: library build, export check, C and Python tests, DST, corruption tests,
-source lints, Quint, CBMC smoke, ITF replay, fuzz corpus, `make cppcheck`,
-`make clang-tidy`, `make clients-test` and the `-Werror` build. Only the macOS and
-Windows jobs stay CI-only. Each step is also a target of its own; `cppcheck` and
-`clang-tidy` take `CPPCHECK_JOBS` / `CLANG_TIDY_JOBS` (default 2).
+Runs the steps every push gets in CI and this machine can run, one at a time, and stops
+at the first failure: library build, export check, C and Python tests, DST, corruption
+tests, source lints, fuzz corpus, `make cppcheck`, `make clang-tidy`, `make clients-test`
+and the `-Werror` build. Each step is also a target of its own; `cppcheck` and
+`clang-tidy` take `CPPCHECK_JOBS` / `CLANG_TIDY_JOBS` (default 2). `make test-asan` and
+`make formal` (Quint, CBMC) are separate: CI runs them when related files change and weekly.
+
+The C test targets run several programs at once; `TEST_JOBS=2 make c-test` limits that.
 
 ## Benchmark Gate
 
@@ -329,7 +331,7 @@ make test-valgrind
 ### Code Coverage
 
 ```bash
-# Generate coverage data (builds with the normal flags and detected libraries, plus -O0 --coverage)
+# Generate coverage data (builds with the normal flags and detected libraries, plus -O1 --coverage)
 make test-coverage
 
 # Generate HTML coverage report
