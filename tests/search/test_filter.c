@@ -297,7 +297,9 @@ static int test_numeric_bitmap_matches_rows(void) {
     static char value[ROWS][32];
     static const char *const exprs[] = {
         "v >= 7", "v > 7", "v < 7", "v <= 7", "v == 7", "v > 200 AND v < 230", "v < -100000", "v BETWEEN 5 AND 100",
-        "v BETWEEN 100 AND 5", "v IN [7, 12, \"abc\", 1500]", "v == \"7\"", "v >= 0 OR v == \"abc\""
+        "v BETWEEN 100 AND 5", "v IN [7, 12, \"abc\", 1500]", "v == \"7\"", "v >= 0 OR v == \"abc\"",
+        "v >= 5 AND v <= 100 AND v != 7", "v >= 5 AND v > 5 AND v < 9 AND v <= 9", "v > 200 AND v < 100",
+        "v BETWEEN 5 AND 900 AND (v < 20 AND v >= 6 OR v == 7)", "v == 7 AND v > 7"
     };
     uint32_t rng = 9;
     GV_MetadataIndex *mi = metadata_index_create();
@@ -338,9 +340,56 @@ static int test_numeric_bitmap_matches_rows(void) {
     return 0;
 }
 
+/** Chains of conditions of very different cost find the rows that a row by row evaluation finds. */
+static int test_and_chains_match_rows(void) {
+    enum { ROWS = 5000 };
+    static const char *const exprs[] = {
+        "cat == \"c3\" AND v > 1", "v > 1 AND cat == \"c3\"", "cat == \"c3\" AND v >= 100 AND v < 900 AND flag == 1",
+        "v == 77 AND NOT (flag == 1)", "cat == \"c3\" AND NOT (flag == 1) AND v < 2900", "cat == \"none\" AND v > 1",
+        "cat == \"c3\" AND (v > 1 OR flag == 0)", "(cat == \"c3\" AND v > 1) OR (cat == \"c4\" AND v != 5)",
+        "cat != \"c3\" AND v < 40 AND v CONTAINS \"1\"", "NOT (cat == \"c3\") AND flag IS NULL",
+        "v > 1 AND v > 2 AND cat != \"a\" AND cat != \"b\" AND cat != \"c\" AND cat != \"d\" AND cat != \"e\" AND cat != \"f\" AND "
+        "cat != \"g\" AND cat != \"h\" AND cat != \"i\" AND cat != \"j\" AND cat != \"k\" AND cat != \"l\" AND cat != \"m\" AND "
+        "cat != \"n\" AND cat != \"o\" AND cat != \"p\" AND v < 50"
+    };
+    static size_t got[ROWS];
+    uint32_t rng = 5;
+    GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open");
+    for (int i = 0; i < ROWS; i++) {
+        char cat[16], v[16], flag[16];
+        const char *keys[] = { "cat", "v", "flag" }, *values[] = { cat, v, flag };
+        snprintf(cat, sizeof(cat), "c%u", next_random(&rng) % 100);
+        snprintf(v, sizeof(v), "%u", next_random(&rng) % 3000);
+        snprintf(flag, sizeof(flag), "%u", next_random(&rng) % 2);
+        float x[2] = { (float)i, 1.0f };
+        ASSERT(db_add_vector_with_rich_metadata(db, x, 2, keys, values, 2 + next_random(&rng) % 2) == 0, "add");
+    }
+    for (size_t i = 0; i < ROWS; i += 7) ASSERT(db_delete_vector_by_index(db, i) == 0, "delete");
+    for (size_t e = 0; e < sizeof(exprs) / sizeof(exprs[0]); e++) {
+        GV_Filter *f = filter_parse(exprs[e]);
+        ASSERT(f != NULL, "parse");
+        int n = db_find_by_filter(db, exprs[e], got, ROWS), at = 0;
+        for (size_t i = 0; i < ROWS; i++) {
+            float x[2];
+            GV_Metadata *m = NULL;
+            int want = db_get_vector_copy(db, i, x, 2, &m) == 0 && filter_eval_metadata(f, m) == 1;
+            metadata_free(m);
+            if (!want) continue;
+            if (at >= n || got[at] != i) fprintf(stderr, "%s misses row %zu\n", exprs[e], i);
+            ASSERT(at < n && got[at++] == i, "same rows");
+        }
+        ASSERT(at == n && db_count_by_filter(db, exprs[e]) == n, "no other rows");
+        filter_destroy(f);
+    }
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_numeric_bitmap_matches_rows();
+    rc |= test_and_chains_match_rows();
     rc |= test_filter_number_lexing();
     rc |= test_filter_parse_simple();
     rc |= test_filter_parse_and();

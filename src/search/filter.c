@@ -10,6 +10,11 @@
 #include "core/id_bitmap.h"
 #include "core/numfmt.h"
 #include "multimodal/metadata_index.h"
+#include "storage/soa_storage.h"
+
+#define GV_FILTER_MAX_CONJ 16
+/** Index values worth reading to save evaluating one row. */
+#define GV_FILTER_VALUES_PER_ROW 8u
 
 #define GV_FILTER_ARENA_BYTES (2u * 1024u)
 #define GV_FILTER_MAX_DEPTH 64
@@ -856,35 +861,161 @@ static int filter_bitmap_visit(const GV_MetadataIndexValue *value, const GV_IdBi
     return 0;
 }
 
-/** @brief Gather the ids of a numeric interval or IN list; 1 when done, 0 when @p node is neither, -1 on OOM. */
-static int filter_node_ranges(const GV_FilterNode *node, const GV_MetadataIndex *mi, GV_IdBits *out) {
-    double v = node->numeric_value, lo = -INFINITY, hi = INFINITY;
-    int open = 0;
-    if (node->op == GV_FILTER_OP_IN) {
-        for (size_t i = 0; i < node->n_values; i++) {
-            const char *value = node->values[i];
-            if (!value) continue;
-            if (gv_id_bits_or(out, metadata_index_query_bitmap(mi, node->key, value)) != 0 ||
-                metadata_index_range(mi, node->key, node->num_values[i], node->num_values[i], 4, out) != 0) return -1;
-        }
-        return 1;
-    }
-    if (node->op != GV_FILTER_OP_BETWEEN && !node->is_numeric) return 0;
+/** Where filter bitmaps come from; without @c rows every condition is read from the index. */
+typedef struct {
+    const GV_MetadataIndex *mi;
+    const GV_SoAStorage *rows;
+} GV_FilterSource;
+
+/** One side of an AND chain; intervals of the same key are joined into one. */
+typedef struct {
+    const GV_FilterNode *node;
+    double lo, hi;
+    int open, ranged;
+    size_t work;               /**< Index values that finding its rows reads. */
+} GV_FilterConj;
+
+/** @brief Numeric interval that comparison @p node accepts; 0 when it is not one. */
+static int filter_node_interval(const GV_FilterNode *node, GV_FilterConj *out) {
+    double v = node->numeric_value;
+    *out = (GV_FilterConj){ .node = node, .lo = -INFINITY, .hi = INFINITY };
+    if (node->type != GV_FILTER_NODE_COMPARISON || (node->op != GV_FILTER_OP_BETWEEN && !node->is_numeric)) return 0;
     switch (node->op) {
-    case GV_FILTER_OP_EQ: lo = hi = v; break;
-    case GV_FILTER_OP_LT: hi = v; open = 2; break;
-    case GV_FILTER_OP_LE: hi = v; break;
-    case GV_FILTER_OP_GT: lo = v; open = 1; break;
-    case GV_FILTER_OP_GE: lo = v; break;
-    case GV_FILTER_OP_BETWEEN: lo = v; hi = node->numeric_value2; break;
+    case GV_FILTER_OP_EQ: out->lo = out->hi = v; break;
+    case GV_FILTER_OP_LT: out->hi = v; out->open = 2; break;
+    case GV_FILTER_OP_LE: out->hi = v; break;
+    case GV_FILTER_OP_GT: out->lo = v; out->open = 1; break;
+    case GV_FILTER_OP_GE: out->lo = v; break;
+    case GV_FILTER_OP_BETWEEN: out->lo = v; out->hi = node->numeric_value2; break;
     default: return 0;
     }
-    return metadata_index_range(mi, node->key, lo, hi, open, out) == 0 ? 1 : -1;
+    out->ranged = 1;
+    return 1;
+}
+
+/** @brief Gather the ids of an IN list; 1 when done, 0 when @p node is not one, -1 on OOM. */
+static int filter_node_list(const GV_FilterNode *node, const GV_MetadataIndex *mi, GV_IdBits *out) {
+    if (node->op != GV_FILTER_OP_IN) return 0;
+    for (size_t i = 0; i < node->n_values; i++) {
+        const char *value = node->values[i];
+        if (!value) continue;
+        if (gv_id_bits_or(out, metadata_index_query_bitmap(mi, node->key, value)) != 0 ||
+            metadata_index_range(mi, node->key, node->num_values[i], node->num_values[i], 4, out) != 0) return -1;
+    }
+    return 1;
+}
+
+static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_FilterSource *src, int *exact);
+
+/** @brief Rows in the interval of @p c. */
+static GV_IdBitmap *filter_conj_range(const GV_FilterConj *c, const GV_FilterSource *src) {
+    GV_IdBits ids = { 0 };
+    int rc = metadata_index_range(src->mi, c->node->key, c->lo, c->hi, c->open, &ids);
+    return gv_id_bits_finish(&ids, rc == 0);
+}
+
+/** @brief Index values read to find the rows of @p node, SIZE_MAX when the index cannot. */
+static size_t filter_node_work(const GV_FilterNode *node, const GV_MetadataIndex *mi) {
+    GV_FilterConj c;
+    if (node->type == GV_FILTER_NODE_NOT) return SIZE_MAX;
+    if (node->type != GV_FILTER_NODE_COMPARISON) {
+        size_t l = filter_node_work(node->left, mi), r = filter_node_work(node->right, mi);
+        if (node->type == GV_FILTER_NODE_AND) return l < r ? l : r;
+        return l > SIZE_MAX - r ? SIZE_MAX : l + r;
+    }
+    if (filter_node_interval(node, &c)) return metadata_index_range_values(mi, node->key, c.lo, c.hi, c.open);
+    if (node->op == GV_FILTER_OP_ISNULL) return SIZE_MAX;
+    if (node->op == GV_FILTER_OP_IN) return node->n_values;
+    if (node->op == GV_FILTER_OP_EQ) return metadata_index_count(mi, node->key, node->value) / 64;
+    return metadata_index_key_values(mi, node->key);
+}
+
+/** @brief Add the sides of the AND chain @p node to the @p n conjuncts in @p c; the new number. One too many clears *@p exact. */
+static size_t filter_conj_split(const GV_FilterNode *node, GV_FilterConj *c, size_t n, int *exact) {
+    if (node->type == GV_FILTER_NODE_AND)
+        return filter_conj_split(node->right, c, filter_conj_split(node->left, c, n, exact), exact);
+    GV_FilterConj x;
+    (void)filter_node_interval(node, &x);
+    for (size_t i = 0; x.ranged && i < n; i++) {
+        if (!c[i].ranged || strcmp(c[i].node->key, node->key) != 0) continue;
+        if (x.lo > c[i].lo || (x.lo == c[i].lo && (x.open & 1))) {
+            c[i].lo = x.lo;
+            c[i].open = (c[i].open & 2) | (x.open & 1);
+        }
+        if (x.hi < c[i].hi || (x.hi == c[i].hi && (x.open & 2))) {
+            c[i].hi = x.hi;
+            c[i].open = (c[i].open & 1) | (x.open & 2);
+        }
+        return n;
+    }
+    if (n == GV_FILTER_MAX_CONJ) {
+        *exact = 0;
+        return n;
+    }
+    c[n] = x;
+    return n + 1;
+}
+
+/** @brief Order conjuncts by the index values they read. */
+static int filter_conj_cmp(const void *a, const void *b) {
+    size_t x = ((const GV_FilterConj *)a)->work, y = ((const GV_FilterConj *)b)->work;
+    return (x > y) - (x < y);
+}
+
+/** @brief Members of @p in whose row satisfies @p node. */
+static GV_IdBitmap *filter_rows_matching(const GV_FilterNode *node, const GV_SoAStorage *rows, const GV_IdBitmap *in) {
+    GV_IdBitmap *out = gv_id_bitmap_create();
+    GV_FilterEvalCtx ctx;
+    for (uint64_t id = gv_id_bitmap_next(in, 0); out && id < rows->count; id = gv_id_bitmap_next(in, id + 1)) {
+        ctx.meta = soa_storage_get_metadata(rows, (size_t)id);
+        memset(ctx.resolved, 0, sizeof(ctx.resolved));
+        if (filter_eval_node(node, &ctx) != 1 || gv_id_bitmap_add(out, id) == 0) continue;
+        gv_id_bitmap_free(out);
+        out = NULL;
+    }
+    return out;
+}
+
+/** @brief Rows of an AND chain: cheapest side first, and the rows left are checked one by one once that costs less than the next side. */
+static GV_IdBitmap *filter_and_bitmap(const GV_FilterNode *node, const GV_FilterSource *src, int *exact) {
+    GV_FilterConj c[GV_FILTER_MAX_CONJ];
+    GV_IdBitmap *acc = NULL;
+    size_t n = filter_conj_split(node, c, 0, exact);
+    for (size_t i = 0; i < n; i++)
+        c[i].work = c[i].ranged ? metadata_index_range_values(src->mi, c[i].node->key, c[i].lo, c[i].hi, c[i].open)
+                                : filter_node_work(c[i].node, src->mi);
+    qsort(c, n, sizeof(*c), filter_conj_cmp);
+    for (size_t i = 0; i < n; i++) {
+        uint64_t left = acc ? gv_id_bitmap_cardinality(acc) : UINT64_MAX;
+        if (left == 0) break;
+        if (c[i].work == SIZE_MAX) {
+            *exact = 0;
+            break;
+        }
+        if (src->rows && acc && c[i].work / GV_FILTER_VALUES_PER_ROW > left) {
+            GV_IdBitmap *few = filter_rows_matching(node, src->rows, acc);
+            gv_id_bitmap_free(acc);
+            *exact = 1;
+            return few;
+        }
+        GV_IdBitmap *b = c[i].ranged ? filter_conj_range(&c[i], src) : filter_node_bitmap(c[i].node, src, exact);
+        if (!b) *exact = 0;
+        if (!acc || !b) {
+            if (!acc) acc = b;
+            continue;
+        }
+        GV_IdBitmap *both = gv_id_bitmap_and(acc, b);
+        gv_id_bitmap_free(acc);
+        gv_id_bitmap_free(b);
+        if (!both) return NULL;
+        acc = both;
+    }
+    return acc;
 }
 
 /** @brief Candidate bitmap for @p node; NULL when the index cannot bound it. *exact is cleared when it is only a superset. */
-static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_MetadataIndex *mi,
-                                       int *exact) {
+static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_FilterSource *src, int *exact) {
+    const GV_MetadataIndex *mi = src->mi;
     if (!node) return NULL;
     switch (node->type) {
     case GV_FILTER_NODE_COMPARISON: {
@@ -893,9 +1024,11 @@ static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_Metad
             const GV_IdBitmap *posting = metadata_index_query_bitmap(mi, node->key, node->value);
             return posting ? gv_id_bitmap_clone(posting) : gv_id_bitmap_create();
         }
-        GV_IdBits sorted = { 0 };
-        int ranged = filter_node_ranges(node, mi, &sorted);
-        if (ranged != 0) return gv_id_bits_finish(&sorted, ranged > 0);
+        GV_FilterConj c;
+        if (filter_node_interval(node, &c)) return filter_conj_range(&c, src);
+        GV_IdBits listed = { 0 };
+        int in = filter_node_list(node, mi, &listed);
+        if (in != 0) return gv_id_bits_finish(&listed, in > 0);
         GV_FilterBitmapScan scan = { node, gv_id_bitmap_create(), 0 };
         if (!scan.out) return NULL;
         if (metadata_index_foreach_key_parsed(mi, node->key, filter_bitmap_visit, &scan) != 0 || scan.failed) {
@@ -904,25 +1037,12 @@ static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_Metad
         }
         return scan.out;
     }
-    case GV_FILTER_NODE_AND: {
-        int le = 1, re = 1;
-        GV_IdBitmap *l = filter_node_bitmap(node->left, mi, &le);
-        GV_IdBitmap *r = filter_node_bitmap(node->right, mi, &re);
-        if (l && r) {
-            GV_IdBitmap *both = gv_id_bitmap_and(l, r);
-            gv_id_bitmap_free(l);
-            gv_id_bitmap_free(r);
-            if (!both) return NULL;
-            *exact = *exact && le && re;
-            return both;
-        }
-        *exact = 0;
-        return l ? l : r;
-    }
+    case GV_FILTER_NODE_AND:
+        return filter_and_bitmap(node, src, exact);
     case GV_FILTER_NODE_OR: {
         int le = 1, re = 1;
-        GV_IdBitmap *l = filter_node_bitmap(node->left, mi, &le);
-        GV_IdBitmap *r = l ? filter_node_bitmap(node->right, mi, &re) : NULL;
+        GV_IdBitmap *l = filter_node_bitmap(node->left, src, &le);
+        GV_IdBitmap *r = l ? filter_node_bitmap(node->right, src, &re) : NULL;
         if (!l || !r) {
             gv_id_bitmap_free(l);
             gv_id_bitmap_free(r);
@@ -942,13 +1062,18 @@ static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_Metad
     }
 }
 
-GV_IdBitmap *filter_build_bitmap(const GV_Filter *filter, const struct GV_MetadataIndex *index,
-                                 int *exact) {
+GV_IdBitmap *gv_filter_build_bitmap_rows(const GV_Filter *filter, const struct GV_MetadataIndex *index,
+                                         const GV_SoAStorage *rows, int *exact) {
     int ex = 1;
-    GV_IdBitmap *b = (filter && filter->root && index) ? filter_node_bitmap(filter->root, index, &ex)
-                                                       : NULL;
+    GV_FilterSource src = { index, rows };
+    GV_IdBitmap *b = (filter && filter->root && index) ? filter_node_bitmap(filter->root, &src, &ex) : NULL;
     if (exact) *exact = b ? ex : 0;
     return b;
+}
+
+GV_IdBitmap *filter_build_bitmap(const GV_Filter *filter, const struct GV_MetadataIndex *index,
+                                 int *exact) {
+    return gv_filter_build_bitmap_rows(filter, index, NULL, exact);
 }
 
 int filter_single_equality(const GV_Filter *filter, const char **key, const char **value) {

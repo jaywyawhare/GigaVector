@@ -154,6 +154,12 @@ int metadata_index_foreach_key_parsed(const GV_MetadataIndex *index, const char 
 int metadata_index_range(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open,
                          GV_IdBits *out);
 
+/** @brief Number of values metadata_index_range() reads for the same interval. */
+size_t metadata_index_range_values(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open);
+
+/** @brief Number of distinct values of @p key. */
+size_t metadata_index_key_values(const GV_MetadataIndex *index, const char *key);
+
 /** @brief Number of distinct key=value entries currently indexed. */
 size_t metadata_index_entry_count(const GV_MetadataIndex *index);
 

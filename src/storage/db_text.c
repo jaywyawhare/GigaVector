@@ -342,7 +342,7 @@ int gv_db_filter_rows_locked(const GV_Database *db, const GV_Filter *filter, con
     if (!filter) return 0;
     const GV_SoAStorage *rows = db_row_store(db);
     int exact = 0, rc = 0;
-    GV_IdBitmap *b = db->metadata_index ? filter_build_bitmap(filter, db->metadata_index, &exact) : NULL;
+    GV_IdBitmap *b = db->metadata_index ? gv_filter_build_bitmap_rows(filter, db->metadata_index, rows, &exact) : NULL;
     if (!b && !rows) return -1;
     if (!b || !exact) {
         GV_IdBitmap *hit = gv_id_bitmap_create();

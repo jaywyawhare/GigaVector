@@ -73,7 +73,7 @@ static int filter_ops_scan_locked(const GV_Database *db, const GV_Filter *filter
     FilterOpsScan sc = { storage, filter, out_indices, max_count, grow, 0, 0, 0,
                          __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST), {0} };
     int exact = 0;
-    GV_IdBitmap *bm = db->metadata_index ? filter_build_bitmap(filter, db->metadata_index, &exact) : NULL;
+    GV_IdBitmap *bm = db->metadata_index ? gv_filter_build_bitmap_rows(filter, db->metadata_index, storage, &exact) : NULL;
     if (bm) {
         if (exact) sc.residual = NULL;
         gv_id_bitmap_iterate(bm, filter_ops_visit, &sc);

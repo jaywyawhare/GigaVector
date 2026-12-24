@@ -699,24 +699,49 @@ static int metadata_num_collect(const GV_MetadataNum *n, int full_only, GV_IdBit
     return n->only != UINT64_MAX ? gv_id_bits_add(out, n->only) : gv_id_bits_or(out, n->entry->ids);
 }
 
+/** @brief Group of @p key with its sorted array ready and the sorted records of the interval in [*@p from, *@p to); NULL when absent, *@p rc -1 on OOM. */
+static const GV_MetadataKeyGroup *metadata_num_span(const GV_MetadataIndex *index, const char *key, double lo, double hi,
+                                                    int open, size_t *from, size_t *to, int *rc) {
+    GV_MetadataKeyGroup *g = metadata_index_full_group(index, key);
+    *rc = 0;
+    if (g == NULL || lo != lo || hi != hi) return NULL;
+    GV_MetadataIndex *mut = (GV_MetadataIndex *)(uintptr_t)index;
+    pthread_mutex_lock(&mut->mu);
+    *rc = metadata_nums_ready(g);
+    pthread_mutex_unlock(&mut->mu);
+    if (*rc != 0) return NULL;
+    *from = metadata_num_bound(g->nums, g->nsorted, lo, open & 1);
+    *to = metadata_num_bound(g->nums, g->nsorted, hi, !(open & 2));
+    return g;
+}
+
 int metadata_index_range(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open,
                          GV_IdBits *out) {
     if (index == NULL || key == NULL || out == NULL) return -1;
-    GV_MetadataKeyGroup *g = metadata_index_full_group(index, key);
-    if (g == NULL || lo != lo || hi != hi) return 0;
-    GV_MetadataIndex *mut = (GV_MetadataIndex *)(uintptr_t)index;
-    pthread_mutex_lock(&mut->mu);
-    int rc = metadata_nums_ready(g);
-    pthread_mutex_unlock(&mut->mu);
-    size_t end = rc == 0 ? metadata_num_bound(g->nums, g->nsorted, hi, !(open & 2)) : 0;
-    for (size_t i = rc == 0 ? metadata_num_bound(g->nums, g->nsorted, lo, open & 1) : 0; i < end && rc == 0; ++i)
-        rc = metadata_num_collect(&g->nums[i], open & 4, out);
+    size_t from, to;
+    int rc;
+    const GV_MetadataKeyGroup *g = metadata_num_span(index, key, lo, hi, open, &from, &to, &rc);
+    if (g == NULL) return rc;
+    for (size_t i = from; i < to && rc == 0; ++i) rc = metadata_num_collect(&g->nums[i], open & 4, out);
     for (size_t i = g->nsorted; i < g->nnums && rc == 0; ++i) {
         double x = g->nums[i].num;
         if ((open & 1 ? x > lo : x >= lo) && (open & 2 ? x < hi : x <= hi))
             rc = metadata_num_collect(&g->nums[i], open & 4, out);
     }
     return rc;
+}
+
+size_t metadata_index_range_values(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open) {
+    if (index == NULL || key == NULL) return 0;
+    size_t from, to;
+    int rc;
+    const GV_MetadataKeyGroup *g = metadata_num_span(index, key, lo, hi, open, &from, &to, &rc);
+    return g == NULL ? 0 : (to > from ? to - from : 0) + (g->nnums - g->nsorted);
+}
+
+size_t metadata_index_key_values(const GV_MetadataIndex *index, const char *key) {
+    const GV_MetadataKeyGroup *g = index && key ? metadata_index_full_group(index, key) : NULL;
+    return g ? g->count : 0;
 }
 
 size_t metadata_index_entry_count(const GV_MetadataIndex *index) {

@@ -6,6 +6,7 @@
 
 #include "core/types.h"
 #include "core/id_bitmap.h"
+#include "storage/soa_storage.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,6 +59,10 @@ struct GV_MetadataIndex;
  */
 GV_IdBitmap *filter_build_bitmap(const GV_Filter *filter, const struct GV_MetadataIndex *index,
                                  int *exact);
+
+/** @brief filter_build_bitmap() that may read the metadata of a few @p rows instead of a long part of the index; caller holds the db lock. */
+GV_IdBitmap *gv_filter_build_bitmap_rows(const GV_Filter *filter, const struct GV_MetadataIndex *index,
+                                         const GV_SoAStorage *rows, int *exact);
 
 /** @brief Return 1 and the key/value (owned by the filter) when the filter is a lone `key == "string"`. */
 int filter_single_equality(const GV_Filter *filter, const char **key, const char **value);
