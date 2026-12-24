@@ -1042,12 +1042,12 @@ static char **memory_store_candidates(GV_MemoryLayer *layer, GV_MemoryCandidate 
                                       const char *source, float **embeddings, size_t *memory_count) {
     *memory_count = 0;
     char **memory_ids = (char **)gv_alloc(count * sizeof(char *));
-    if (memory_ids == NULL) {
-        return NULL;
-    }
-    *embeddings = (float *)gv_alloc(count * layer->db->dimension * sizeof(float));
-    if (*embeddings == NULL) {
+    *embeddings = (float *)gv_calloc(count * layer->db->dimension, sizeof(float));
+    if (memory_ids == NULL || *embeddings == NULL) {
         gv_free(memory_ids);
+        gv_free(*embeddings);
+        *embeddings = NULL;
+        memory_candidates_free(candidates, count);
         return NULL;
     }
     for (size_t i = 0; i < count; i++) {

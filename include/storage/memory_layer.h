@@ -184,7 +184,7 @@ char *memory_add_opts(GV_MemoryLayer *layer, const char *content,
  * @param layer Memory layer; must be non-NULL.
  * @param conversation Conversation text to extract from; must be non-NULL.
  * @param conversation_id Conversation identifier; can be NULL.
- * @param embeddings Array of embeddings for extracted memories; must be pre-allocated.
+ * @param embeddings Output: the zero vectors the memories were stored with, one after another; gv_free it.
  * @param memory_count Output: number of memories extracted.
  * @return Array of memory IDs (caller must free) or NULL on failure.
  */
@@ -200,7 +200,7 @@ char **memory_extract_from_conversation(GV_MemoryLayer *layer,
  * @param layer Memory layer; must be non-NULL.
  * @param text Document text; must be non-NULL.
  * @param source Source identifier; can be NULL.
- * @param embeddings Array of embeddings for extracted memories; must be pre-allocated.
+ * @param embeddings Output: the zero vectors the memories were stored with, one after another; gv_free it.
  * @param memory_count Output: number of memories extracted.
  * @return Array of memory IDs (caller must free) or NULL on failure.
  */

@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/memory.h"
 #include "storage/memory_layer.h"
 #include "storage/database.h"
 
@@ -53,6 +54,42 @@ static int test_memory_link_reciprocal(void) {
     return 0;
 }
 
+/** @brief Leave a freed block of @p size bytes holding non-zero floats for the allocator to hand out again. */
+static void dirty_block(size_t size) {
+    void *p = gv_alloc(size);
+    if (p == NULL) return;
+    memset(p, 0x3f, size);
+    gv_free(p);
+}
+
+static int test_memory_extract_embeddings_zeroed(void) {
+    enum { DIM = 64 };
+    GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "create db");
+    GV_MemoryLayer *layer = memory_layer_create(db, NULL);
+    ASSERT(layer != NULL, "create memory layer");
+    layer->config.extraction_threshold = 0.1;
+
+    for (size_t n = 1; n <= 8; n++) dirty_block(n * DIM * sizeof(float));
+    float *embeddings = NULL;
+    size_t count = 0;
+    char **ids = memory_extract_from_text(layer, "The user prefers Python over Java. They work at a technology company.",
+                                          "notes", &embeddings, &count);
+    ASSERT(ids != NULL && count > 0 && count <= 8, "extract memories");
+    for (size_t i = 0; i < count * DIM; i++) ASSERT(embeddings[i] == 0.0f, "returned embedding is zeroed");
+    for (size_t i = 0; i < count; i++) {
+        float stored[DIM];
+        ASSERT(ids[i] != NULL && memory_get_embedding(layer, ids[i], stored, DIM) == 0, "stored embedding");
+        for (size_t d = 0; d < DIM; d++) ASSERT(stored[d] == 0.0f, "stored embedding is zeroed");
+        gv_free(ids[i]);
+    }
+    gv_free(ids);
+    gv_free(embeddings);
+    memory_layer_destroy(layer);
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"memory_layer_config_default", test_memory_layer_config_default},
@@ -60,6 +97,7 @@ int main(void) {
         {"memory_layer_create", test_memory_layer_create},
         {"memory_layer_destroy_null", test_memory_layer_destroy_null},
         {"memory_link_reciprocal", test_memory_link_reciprocal},
+        {"memory_extract_embeddings_zeroed", test_memory_extract_embeddings_zeroed},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;
