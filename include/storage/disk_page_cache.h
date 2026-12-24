@@ -55,6 +55,14 @@ GV_DiskPageRef *gv_disk_page_cache_acquire(GV_DiskPageCache *cache, const void *
 GV_DiskPageRef *gv_disk_page_cache_adopt(GV_DiskPageCache *cache, const void *key, size_t key_len, uint8_t *data,
                                          size_t len);
 
+/**
+ * @brief Keep a copy of @p data for as long as no block stored by the other calls needs the room.
+ *
+ * Meant for small pages that are cheap to read again: they fill what the blocks leave free, displace
+ * only each other, and once the cache is full most offers are declined.
+ */
+void gv_disk_page_cache_offer(GV_DiskPageCache *cache, const void *key, size_t key_len, const uint8_t *data, size_t len);
+
 /** @brief Bytes of a pinned block. */
 const uint8_t *gv_disk_page_ref_data(const GV_DiskPageRef *ref, size_t *len_out);
 

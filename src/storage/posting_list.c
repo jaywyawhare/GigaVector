@@ -1936,6 +1936,13 @@ typedef struct {
     uint64_t offset;
 } PostingBlockKey;
 
+/** Key of a full vector; the checksum keeps it apart from anything else ever stored at the place. */
+typedef struct {
+    uint64_t extent;
+    uint64_t offset;
+    uint64_t crc;
+} PostingVectorKey;
+
 /** @brief Release what a segment no longer in the catalog occupies: cached bytes and, with @p unlink_file, disk space. */
 static void posting_segment_forget(GV_PostingCatalog *cat, const PostingSegmentRef *ref, int unlink_file)
 {
@@ -2576,14 +2583,33 @@ int posting_catalog_block_centroid(GV_PostingCatalog *cat, const GV_PostingBlock
     return rc;
 }
 
+/** @brief Turn the stored bytes of a vector into floats. */
+static void posting_vector_restore(const GV_PostingVectorLoc *l, const uint8_t *bytes, size_t dimension, float *out)
+{
+    if (l->sq8) posting_vector_decode(bytes, dimension, 1, out);
+    else if ((const uint8_t *)out != bytes) memcpy(out, bytes, dimension * sizeof(float));
+}
+
+/** @brief Restore vector @p l from the cache; 1 on a hit. */
+static int posting_vector_cached(GV_DiskPageCache *cache, const GV_PostingVectorLoc *l, size_t dimension, float *out)
+{
+    PostingVectorKey key = { l->extent, l->offset, l->crc };
+    GV_DiskPageRef *ref = gv_disk_page_cache_acquire(cache, &key, sizeof(key));
+    if (!ref) return 0;
+    posting_vector_restore(l, gv_disk_page_ref_data(ref, NULL), dimension, out);
+    gv_disk_page_ref_release(ref);
+    return 1;
+}
+
 int posting_catalog_read_vectors(GV_PostingCatalog *cat, const GV_PostingVectorLoc *locs, size_t n, size_t dimension,
-                                 float *out)
+                                 int cached, float *out)
 {
     if (n == 0) return 0;
     size_t row = dimension * sizeof(float), sq8_row = posting_vector_bytes(dimension, 1);
     int any_sq8 = 0;
     for (size_t i = 0; i < n; ++i) any_sq8 |= locs[i].sq8 != 0;
-    GV_IoRead *reads = (GV_IoRead *)gv_alloc(n * (sizeof(*reads) + sizeof(PostingExtent *)));
+    GV_DiskPageCache *cache = cached ? posting_active_cache(cat) : NULL;
+    GV_IoRead *reads = (GV_IoRead *)gv_alloc(n * (sizeof(*reads) + sizeof(PostingExtent *) + sizeof(size_t)));
     uint8_t *packed = any_sq8 ? (uint8_t *)gv_alloc(n * sq8_row) : NULL;
     if (!reads || (any_sq8 && !packed)) {
         gv_free(reads);
@@ -2591,23 +2617,33 @@ int posting_catalog_read_vectors(GV_PostingCatalog *cat, const GV_PostingVectorL
         return -1;
     }
     PostingExtent **pins = (PostingExtent **)(void *)(reads + n);
-    size_t pinned = 0;
-    for (; pinned < n; ++pinned) {
-        const GV_PostingVectorLoc *l = &locs[pinned];
-        PostingExtent *e = posting_extent_pin(cat, l->extent);
-        if (!e) break;
-        pins[pinned] = e;
-        reads[pinned] = (GV_IoRead){ .fd = e->fd, .off = l->offset, .len = l->sq8 ? sq8_row : row,
-                                     .buf = l->sq8 ? packed + pinned * sq8_row : (uint8_t *)out + pinned * row };
-    }
-    int rc = pinned == n ? gv_io_read_batch(reads, n) : -1;
-    for (size_t i = 0; i < pinned; ++i) posting_extent_unpin(cat, pins[i]);
+    size_t *who = (size_t *)(void *)(pins + n), miss = 0;
+    int rc = 0;
     for (size_t i = 0; i < n && rc == 0; ++i) {
-        if (reads[i].res != (long long)reads[i].len || posting_crc32_bulk(reads[i].buf, reads[i].len) != locs[i].crc) {
+        const GV_PostingVectorLoc *l = &locs[i];
+        if (cache && posting_vector_cached(cache, l, dimension, out + i * dimension)) continue;
+        PostingExtent *e = posting_extent_pin(cat, l->extent);
+        if (!e) {
             rc = -1;
-        } else if (locs[i].sq8) {
-            posting_vector_decode((const uint8_t *)reads[i].buf, dimension, 1, out + i * dimension);
+            break;
         }
+        pins[miss] = e;
+        who[miss] = i;
+        reads[miss++] = (GV_IoRead){ .fd = e->fd, .off = l->offset, .len = l->sq8 ? sq8_row : row,
+                                     .buf = l->sq8 ? packed + i * sq8_row : (uint8_t *)out + i * row };
+    }
+    if (rc == 0 && miss > 0) rc = gv_io_read_batch(reads, miss);
+    for (size_t j = 0; j < miss; ++j) posting_extent_unpin(cat, pins[j]);
+    for (size_t j = 0; j < miss && rc == 0; ++j) {
+        const GV_PostingVectorLoc *l = &locs[who[j]];
+        const uint8_t *bytes = (const uint8_t *)reads[j].buf;
+        if (reads[j].res != (long long)reads[j].len || posting_crc32_bulk(bytes, reads[j].len) != l->crc) {
+            rc = -1;
+            break;
+        }
+        PostingVectorKey key = { l->extent, l->offset, l->crc };
+        if (cache) gv_disk_page_cache_offer(cache, &key, sizeof(key), bytes, reads[j].len);
+        posting_vector_restore(l, bytes, dimension, out + who[j] * dimension);
     }
     gv_free(reads);
     gv_free(packed);

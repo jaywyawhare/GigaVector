@@ -201,9 +201,9 @@ GV_PostingVectorLoc posting_block_vector(const GV_PostingBlock *block, size_t sl
 /** @brief Read the centroid the codes of @p block refer to. */
 int posting_catalog_block_centroid(GV_PostingCatalog *cat, const GV_PostingBlock *block, size_t dimension, float *out);
 
-/** @brief Read @p n vectors into rows of @p out, checking each one's checksum. */
+/** @brief Read @p n vectors into rows of @p out, checking each one's checksum; @p cached goes through the page cache. */
 int posting_catalog_read_vectors(GV_PostingCatalog *cat, const GV_PostingVectorLoc *locs, size_t n, size_t dimension,
-                                 float *out);
+                                 int cached, float *out);
 
 int posting_catalog_visit_segment(GV_PostingCatalog *cat, uint64_t head_id, uint64_t sequence, GV_PostingVisitFn fn,
                                   void *ctx);

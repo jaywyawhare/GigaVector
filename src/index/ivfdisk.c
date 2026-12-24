@@ -431,7 +431,7 @@ static int ivfdisk_read_rows(GV_IVFDiskIndex *index, const GV_PostingVectorLoc *
     int rc = 0;
     for (size_t i = 0; i < n && rc == 0; i += IVFDISK_READ_BATCH) {
         size_t m = n - i < IVFDISK_READ_BATCH ? n - i : IVFDISK_READ_BATCH;
-        rc = posting_catalog_read_vectors(index->catalog, at + i, m, index->dimension, rows + i * index->dimension);
+        rc = posting_catalog_read_vectors(index->catalog, at + i, m, index->dimension, 0, rows + i * index->dimension);
     }
     return rc;
 }
@@ -1218,7 +1218,7 @@ static int ivfdisk_rerank(IVFDiskSearch *s)
             m++;
         }
         if (m == 0) break;
-        rc = posting_catalog_read_vectors(idx->catalog, locs, m, idx->dimension, rows);
+        rc = posting_catalog_read_vectors(idx->catalog, locs, m, idx->dimension, 1, rows);
         gv_search_work_add(m, 0);
         for (size_t i = 0; i < m && rc == 0; ++i) {
             ivfdisk_offer(s, s->cand[at + i].id,
@@ -1976,7 +1976,7 @@ int ivfdisk_maint_load(GV_IVFDiskIndex *index, const uint64_t *heads, size_t n, 
     for (size_t i = 0; i < out->count && rc == 0;) {
         size_t m = 0;
         while (i + m < out->count && m < IVFDISK_READ_BATCH && c.at[i + m].extent != 0) m++;
-        rc = posting_catalog_read_vectors(index->catalog, c.at + i, m, dim, out->rows + i * dim);
+        rc = posting_catalog_read_vectors(index->catalog, c.at + i, m, dim, 0, out->rows + i * dim);
         i += m ? m : 1;
     }
     gv_free(c.at);

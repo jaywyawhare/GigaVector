@@ -82,7 +82,7 @@ static int vectors_match(GV_PostingCatalog *cat, uint64_t head, float tolerance)
         for (size_t j = 0; j < b[i].vector_count; ++j) {
             float out[DIM];
             GV_PostingVectorLoc at = posting_block_vector(&b[i], j, DIM);
-            ok = ok && posting_catalog_read_vectors(cat, &at, 1, DIM, out) == 0;
+            ok = ok && posting_catalog_read_vectors(cat, &at, 1, DIM, 0, out) == 0;
             for (size_t d = 0; ok && d < DIM; ++d) ok = fabsf(out[d] - g_rows[(b[i].ids[j] % ROWS) * DIM + d]) <= tolerance;
         }
     }

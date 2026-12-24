@@ -230,6 +230,58 @@ static int test_pinned_block_survives_eviction(void) {
     return 0;
 }
 
+static int test_offered_pages_yield_to_blocks(void) {
+    GV_DiskPageCache *cache = gv_disk_page_cache_create(1024);
+    uint8_t page[64];
+    for (uint64_t k = 0; k < 400; k++) {
+        uint64_t key[2] = {1, k};
+        fill_buf(page, sizeof(page), (uint8_t)k);
+        gv_disk_page_ref_release(gv_disk_page_cache_acquire(cache, key, sizeof(key)));
+        gv_disk_page_cache_offer(cache, key, sizeof(key), page, sizeof(page));
+    }
+    GV_DiskPageCacheStats st;
+    gv_disk_page_cache_get_stats(cache, &st);
+    ASSERT(st.used_bytes == 1024 && st.cached_entries == 16, "offered pages fill the cache and no more");
+    size_t late = 0;
+    for (uint64_t k = 0; k < 400; k++) {
+        uint64_t key[2] = {1, k};
+        GV_DiskPageRef *r = gv_disk_page_cache_acquire(cache, key, sizeof(key));
+        if (!r) continue;
+        ASSERT(gv_disk_page_ref_data(r, NULL)[0] == (uint8_t)k, "an offered page holds its own bytes");
+        gv_disk_page_ref_release(r);
+        late += k >= 16;
+    }
+    ASSERT(late > 0, "a full cache still takes some offers");
+    for (uint64_t k = 0; k < 2; k++) {
+        gv_disk_page_ref_release(gv_disk_page_cache_adopt(cache, &k, sizeof(k), owned_buf(512, 0x33), 512));
+    }
+    for (uint64_t k = 0; k < 100; k++) {
+        uint64_t key[2] = {2, k};
+        gv_disk_page_cache_offer(cache, key, sizeof(key), page, sizeof(page));
+        gv_disk_page_ref_release(gv_disk_page_cache_acquire(cache, key, sizeof(key)));
+    }
+    gv_disk_page_cache_get_stats(cache, &st);
+    ASSERT(st.used_bytes == 1024 && st.cached_entries == 2, "offers never displace a block");
+    gv_disk_page_cache_destroy(cache);
+    return 0;
+}
+
+static int test_many_small_pages(void) {
+    GV_DiskPageCache *cache = gv_disk_page_cache_create(1024 * 1024);
+    uint8_t page[16];
+    for (uint64_t k = 0; k < 20000; k++) {
+        memcpy(page, &k, sizeof(k));
+        gv_disk_page_cache_offer(cache, &k, sizeof(k), page, sizeof(page));
+    }
+    for (uint64_t k = 0; k < 20000; k++) {
+        GV_DiskPageRef *r = gv_disk_page_cache_acquire(cache, &k, sizeof(k));
+        ASSERT(r != NULL && memcmp(gv_disk_page_ref_data(r, NULL), &k, sizeof(k)) == 0, "every page is found after the table grew");
+        gv_disk_page_ref_release(r);
+    }
+    gv_disk_page_cache_destroy(cache);
+    return 0;
+}
+
 static void *cache_hammer(void *arg) {
     GV_DiskPageCache *cache = (GV_DiskPageCache *)arg;
     uint64_t x = (uint64_t)(uintptr_t)&x | 1;
@@ -274,6 +326,8 @@ int main(void) {
         {"Testing disk page cache remove/reinsert...",  test_remove_and_reinsert},
         {"Testing disk page cache set_max_bytes...",    test_set_max_bytes_shrinks},
         {"Testing disk page cache pinned blocks...",    test_pinned_block_survives_eviction},
+        {"Testing disk page cache offered pages...",    test_offered_pages_yield_to_blocks},
+        {"Testing disk page cache many pages...",       test_many_small_pages},
         {"Testing disk page cache concurrent pins...",  test_concurrent_pins},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
