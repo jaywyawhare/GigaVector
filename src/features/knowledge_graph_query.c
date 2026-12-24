@@ -1,11 +1,8 @@
 /**
-  * @file knowledge_graph_query.c
-  * @brief KG search, reasoning and analytics over the graph-DB core:
-  *        similarity/text/hybrid search, entity resolution, link prediction,
-  *        hop visiting, spreading activation, context expansion, stats. BFS
-  *        traversal, hop-count shortest path, neighbours and subgraph BFS are
-  *        the graph DB's own implementations.
-  */
+ * @file knowledge_graph_query.c
+ * @brief Search, entity resolution, link prediction, spreading activation, context expansion and stats of the
+ * knowledge graph.
+ */
 #define _POSIX_C_SOURCE 200112L
 
 #include "features/knowledge_graph.h"

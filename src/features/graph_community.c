@@ -559,17 +559,12 @@ static int modularity_levels(const GV_GraphDB *g, size_t max_levels,
     return 0;
 }
 
-/** Louvain modularity-maximizing community detection, multi-level: iterates
- *  local moves then aggregates the graph, repeating until modularity stops
- *  improving (at most max_levels aggregations). Treated as undirected. */
+/** @brief Louvain communities of the undirected graph, at most @p max_levels aggregations. */
 int graph_louvain(const GV_GraphDB *g, size_t max_levels, GV_GraphNodeLabels *out) {
     return modularity_levels(g, max_levels, 0, out);
 }
 
-/** Leiden community detection: like multi-level Louvain but each aggregation
- *  is preceded by a refinement phase that re-partitions communities into
- *  internally-connected sub-communities (restricted local moving with a
- *  cut-vertex guard), guaranteeing well-connected communities. Deterministic. */
+/** @brief Louvain with a refinement before each aggregation that keeps every community connected. */
 int graph_leiden(const GV_GraphDB *g, size_t max_levels, GV_GraphNodeLabels *out) {
     return modularity_levels(g, max_levels, 1, out);
 }

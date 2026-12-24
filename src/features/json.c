@@ -1,9 +1,6 @@
 /**
  * @file json.c
- * @brief Lightweight JSON parser and serializer implementation.
- *
- * A proper recursive descent JSON parser with tokenization,
- * supporting the full JSON specification (RFC 8259).
+ * @brief JSON parser and serializer (RFC 8259).
  */
 
 #include <errno.h>

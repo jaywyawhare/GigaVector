@@ -1,9 +1,6 @@
 /**
  * @file sql_internal.h
- * @brief Internal SQL engine types and cross-file prototypes.
- *
- * Shared between sql_lexer.c, sql_parser.c and sql.c (executor/core).
- * Not a public API; do not include outside the SQL engine.
+ * @brief Types and prototypes shared by the SQL engine's files. Internal.
  */
 #ifndef GV_FEATURES_SQL_INTERNAL_H
 #define GV_FEATURES_SQL_INTERNAL_H
@@ -208,7 +205,6 @@ typedef struct {
     size_t insert_dim;       /**< dimension of insert_vector */
 } GV_SQLStmt;
 
-
 int sql_kw_match(const char *s, size_t len, const char *kw);
 int sql_tokenize(GV_SQLTokenBuf *buf, const char *query);
 void sql_tokenbuf_free(GV_SQLTokenBuf *buf);
@@ -220,4 +216,4 @@ int sql_expect(GV_SQLTokenBuf *buf, GV_SQLTokenType type);
 GV_SQLStmt *sql_parse(GV_SQLTokenBuf *buf);
 void sql_stmt_free(GV_SQLStmt *s);
 
-#endif /* GV_FEATURES_SQL_INTERNAL_H */
+#endif

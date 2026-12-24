@@ -1,15 +1,10 @@
 /**
  * @file gv_wal_codec.h
- * @brief Internal write-ahead-log record codec shared by the graph layers.
+ * @brief Write-ahead-log record codec of the graph layers. Internal.
  *
- * Record framing (little-endian): legacy frames are [u8 op][u32 payload_len][payload];
- * current frames set bit 0x80 on the op byte and carry a CRC-32 of header and payload:
- * [u8 op|0x80][u32 payload_len][u32 crc][payload]. Op GV_WAL_OP_TXN wraps a group of
- * legacy-framed records that replay atomically.
- * Strings are u32 length + raw bytes. The encoder grows its buffer on demand,
- * so records carrying large payloads (e.g. entity embeddings) are fine.
- *
- * Not part of the public API.
+ * Little-endian frames: [u8 op|0x80][u32 payload_len][u32 crc][payload], the CRC-32 covering header and payload.
+ * Legacy frames [u8 op][u32 payload_len][payload] have bit 0x80 clear and no crc. GV_WAL_OP_TXN wraps
+ * legacy frames that replay atomically. A string is u32 length and bytes.
  */
 #ifndef GIGAVECTOR_FEATURES_GV_WAL_CODEC_H
 #define GIGAVECTOR_FEATURES_GV_WAL_CODEC_H
@@ -292,4 +287,4 @@ static inline int gv_wal_append_frame(FILE *f, const GV_WalBuf *b)
     return gv_wal_append_batch(f, b, 1);
 }
 
-#endif /* GIGAVECTOR_FEATURES_GV_WAL_CODEC_H */
+#endif

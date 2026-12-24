@@ -80,11 +80,7 @@ int json_index_add_path(GV_JSONPathIndex *idx, const GV_JSONPathConfig *config);
 int json_index_remove_path(GV_JSONPathIndex *idx, const char *path);
 
 /**
- * @brief Parse a JSON string and insert index entries for all registered paths.
- *
- * For each registered path, the JSON tree is walked to extract the value at
- * that path.  If the value exists and matches the expected type, an entry is
- * inserted into the corresponding sorted array.
+ * @brief Index the values that a JSON document has at the registered paths; a value of another type is skipped.
  *
  * @param idx          Index handle; must be non-NULL.
  * @param vector_index The vector index to associate with extracted values.
@@ -176,4 +172,4 @@ GV_JSONPathIndex *json_index_load(const char *path_file);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_JSON_INDEX_H */
+#endif

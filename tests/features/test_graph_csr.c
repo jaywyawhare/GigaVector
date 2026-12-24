@@ -1,7 +1,6 @@
 /**
- * test_graph_csr.c - unit tests for the GraphBLAS-lite CSR layer (graph_csr.h):
- * build + SpMV/SpMM/row-sums/bool-reachability kernels vs hand-computed values.
- * Graph: a -w2-> b -w3-> c   (3 nodes, 2 weighted directed edges)
+ * @file test_graph_csr.c
+ * @brief CSR kernels of graph_csr.h against hand-computed values on a -2-> b -3-> c.
  */
 #include <stdio.h>
 #include <string.h>

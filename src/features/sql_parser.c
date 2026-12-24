@@ -1,6 +1,6 @@
 /**
  * @file sql_parser.c
- * @brief SQL statement parser and AST destructors (split from sql.c).
+ * @brief SQL statement parser and AST destructors.
  */
 #include <ctype.h>
 #include <stdio.h>

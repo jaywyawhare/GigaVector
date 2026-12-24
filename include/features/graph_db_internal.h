@@ -1,10 +1,7 @@
 /**
-  * @file graph_db_internal.h
-  * @brief Internal graph-DB storage structs, WAL macros and cross-file prototypes.
-  *
-  * Shared between graph_db.c (core), graph_db_traverse.c and graph_db_persist.c.
-  * Not a public API; do not include outside the graph-DB engine.
-  */
+ * @file graph_db_internal.h
+ * @brief Storage structs, WAL macros and prototypes shared by the graph DB's files. Internal.
+ */
 #ifndef GV_FEATURES_GRAPH_DB_INTERNAL_H
 #define GV_FEATURES_GRAPH_DB_INTERNAL_H
 
@@ -402,4 +399,4 @@ double gv_ga_weight(const GV_GAContext *ctx, const GV_GdbAdj *adj, int in, size_
 
 void gv_csr_cache_forget(uint64_t uid);
 
-#endif /* GV_FEATURES_GRAPH_DB_INTERNAL_H */
+#endif

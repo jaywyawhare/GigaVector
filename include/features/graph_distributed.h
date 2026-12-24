@@ -28,14 +28,9 @@ extern "C" {
 typedef uint32_t (*GV_GraphPlacementFn)(uint64_t node_id, size_t nparts, void *ctx);
 
 /**
- * @brief Breadth-first k-hop expansion across partitioned graph shards.
+ * @brief Breadth-first k-hop expansion over partitions.
  *
- * Starting from @p start, follows neighbours for up to @p k hops, fetching each
- * node's neighbours from its owning partition (via @p place, or node_id %%
- * nparts when @p place is NULL). Every distinct node reached within k hops
- * (including @p start) is written to @p out_ids until it is full; the traversal
- * continues internally so the reachable set is complete even if @p out_ids
- * fills.
+ * Writes every distinct node within k hops of @p start, itself included, until @p out_ids is full.
  *
  * @param parts       Array of @p nparts partition graphs (entries may be NULL).
  * @param nparts      Number of partitions (> 0).
@@ -80,9 +75,7 @@ int graph_dist_khop_fetch(GV_GraphNeighborFn fetch, void *fetch_ctx,
                           size_t min_hops, uint64_t *out_ids, size_t max_out);
 
 /**
- * @brief Multi-source variant of graph_dist_khop_fetch: BFS seeded from all of
- *        @p starts at once (used to chain Cypher pattern segments, where one
- *        segment's result set is the next segment's frontier).
+ * @brief graph_dist_khop_fetch() from all of @p starts at once.
  *
  * @return Number of node ids written, or -1 on error.
  */
@@ -113,4 +106,4 @@ int graph_dist_khop_multi_batch(GV_GraphNeighborBatchFn fetch, void *fetch_ctx,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_GRAPH_DISTRIBUTED_H */
+#endif

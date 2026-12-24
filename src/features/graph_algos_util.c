@@ -1,6 +1,6 @@
 /**
- * graph_algos_util.c - shared helpers for the graph-algorithms layer:
- * a dense node id<->index context and the result-container free functions.
+ * @file graph_algos_util.c
+ * @brief Shared by the graph algorithms: dense node id to index context and the free functions of the results.
  */
 #include "features/graph_algos.h"
 #include "features/graph_db_internal.h"

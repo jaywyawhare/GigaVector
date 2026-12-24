@@ -244,5 +244,5 @@ GV_ContextGraphConfig context_graph_config_default(void);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CONTEXT_GRAPH_H */
+#endif
 

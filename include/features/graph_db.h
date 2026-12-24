@@ -1,11 +1,6 @@
 /**
  * @file graph_db.h
- * @brief Full graph database layer for GigaVector.
- *
- * Provides a property-graph model with nodes, directed edges, key-value
- * properties, traversal algorithms (BFS, DFS, Dijkstra, all-paths), analytics
- * (PageRank, clustering coefficient, connected components), and binary
- * persistence.
+ * @brief Property graph: nodes, directed edges, properties, traversal, analytics and persistence.
  */
 
 #ifndef GIGAVECTOR_GV_GRAPH_DB_H
@@ -97,22 +92,14 @@ typedef struct {
  */
 typedef struct GV_GraphDB GV_GraphDB;
 
-/**
- * @brief Opaque repeatable-read read transaction over a graph.
- *
- * A read transaction pins a consistent snapshot: between
- * graph_read_txn_begin() and graph_read_txn_end() every accessor sees the
- * same version of the graph even if other threads mutate concurrently.
- */
+/** @brief Read transaction: every accessor sees the same graph between begin and end. */
 typedef struct GV_GraphReadTxn GV_GraphReadTxn;
 
 /**
- * @brief Begin a repeatable-read read transaction.
+ * @brief Begin a read transaction.
  *
- * Holds the graph-wide read lock until graph_read_txn_end(). Writers are not
- * blocked from preparing mutations, but they cannot commit while any read
- * transaction is open. Keep transactions short; do not mutate the graph (or
- * call blocking functions) inside one.
+ * Holds the graph-wide read lock until graph_read_txn_end(): writers wait, so keep it short and never change the graph
+ * inside one.
  *
  * @param g Graph database; must be non-NULL.
  * @return Transaction handle, or NULL on error. Release with
@@ -168,13 +155,10 @@ int graph_read_txn_find_nodes_by_label(GV_GraphReadTxn *txn, const char *label,
                                        uint64_t *out_ids, size_t max_count);
 
 /**
- * @brief Opaque write transaction over a graph.
+ * @brief Write transaction: staged changes that all become visible at commit or not at all.
  *
- * Mutations are staged locally and become visible to all threads only at
- * graph_write_txn_commit() - abort discards everything. The transaction
- * holds the graph write lock from begin() until commit/abort, so keep it
- * short-lived. On commit the whole batch is appended to the WAL (when
- * attached) with a single fsync before being applied.
+ * Holds the graph write lock from begin until commit or abort. A commit appends the batch to the WAL with one fsync
+ * before applying it.
  */
 typedef struct GV_GraphWriteTxn GV_GraphWriteTxn;
 
@@ -263,12 +247,9 @@ int graph_write_txn_commit(GV_GraphWriteTxn *txn);
 void graph_write_txn_abort(GV_GraphWriteTxn *txn);
 
 /**
- * @brief Acquire the graph-wide read lock for a consistent multi-call snapshot.
+ * @brief Take the graph-wide read lock, so that several calls see one version of the graph.
  *
- * Analytics that traverse many nodes/edges across several calls should wrap the
- * whole traversal in graph_read_lock()/graph_read_unlock() so concurrent
- * mutations cannot produce torn reads between calls. Do not mutate the graph
- * while holding the read lock, and never hold it across graph_save().
+ * Do not change the graph while holding it and never hold it across graph_save().
  *
  * @param g Graph database; must be non-NULL.
  */
@@ -281,12 +262,7 @@ void graph_read_lock(const GV_GraphDB *g);
  */
 void graph_read_unlock(const GV_GraphDB *g);
 
-/**
- * @brief Node lookup WITHOUT taking the read lock.
- *
- * Only for callers that already hold graph_read_lock() (the pinned-snapshot
- * analytics layer, GV_GAContext). Using it without the lock is a data race.
- */
+/** @brief graph_get_node() without the lock; the caller holds graph_read_lock(). */
 const GV_GraphNode *graph_get_node_unlocked(const GV_GraphDB *g, uint64_t node_id);
 
 /** @brief Edge lookup without locking; see graph_get_node_unlocked(). */
@@ -447,11 +423,9 @@ typedef struct {
 } GV_GraphEdgeDelta;
 
 /**
- * @brief Fetch edge mutations recorded after `since_version`.
+ * @brief Edge mutations after `since_version`, for patching a cached matrix.
  *
- * Used by the CSR cache to patch matrices incrementally. The journal covers
- * plain edge add/remove only - node changes, write transactions and WAL
- * replay invalidate coverage.
+ * The journal covers plain edge add and remove only; node changes, write transactions and WAL replay end its coverage.
  *
  * @param g Graph database; must be non-NULL.
  * @param since_version caller's last observed graph_version().
@@ -536,11 +510,7 @@ int graph_get_neighbors(const GV_GraphDB *g, uint64_t node_id,
                            uint64_t *out_ids, size_t max_count);
 
 /**
- * @brief Get outgoing neighbour node IDs, optionally filtered by edge label.
- *
- * Directed (out-edges only). When @p predicate is non-NULL, only neighbours
- * reached by an edge whose label equals @p predicate are returned - the typed
- * traversal step used by graph queries.
+ * @brief Outgoing neighbours, optionally over edges of one label only.
  *
  * @param g Graph database; must be non-NULL.
  * @param node_id Source node.
@@ -626,9 +596,7 @@ int graph_all_paths(const GV_GraphDB *g, uint64_t from, uint64_t to,
 void graph_free_path(GV_GraphPath *path);
 
 /**
- * @brief Compute the PageRank score for a single node.
- *
- * Uses the iterative power method over the entire graph; scores are cached per graph version.
+ * @brief PageRank of one node by power iteration over the whole graph; cached per graph version.
  *
  * @param g Graph database; must be non-NULL.
  * @param node_id Node whose PageRank to return.
@@ -683,10 +651,7 @@ int graph_connected_components(const GV_GraphDB *g,
                                   uint64_t *component_ids, size_t max_count);
 
 /**
- * @brief Local clustering coefficient of a node.
- *
- * Measures the fraction of a node's neighbor pairs that are themselves
- * connected (treating edges as undirected).
+ * @brief Fraction of a node's neighbour pairs that are connected, edges taken as undirected.
  *
  * @param g Graph database; must be non-NULL.
  * @param node_id Node identifier.
@@ -712,11 +677,7 @@ size_t graph_node_count(const GV_GraphDB *g);
 size_t graph_edge_count(const GV_GraphDB *g);
 
 /**
- * @brief Enumerate all node IDs in the graph.
- *
- * Fills out_ids (which must hold at least graph_node_count(g) entries) with
- * every node ID. Order is unspecified but stable within a single call. Used as
- * the enumeration primitive by the graph-algorithms layer (graph_algos.h).
+ * @brief All node ids, in no particular order.
  *
  * @param g Graph database; must be non-NULL.
  * @param out_ids Output array; must be pre-allocated to >= graph_node_count(g).
@@ -914,14 +875,9 @@ int graph_validate_node(const GV_GraphDB *g, uint64_t node_id, char *error_buf,
                         size_t error_buf_len);
 
 /**
- * @brief Save the graph to a binary file.
+ * @brief Save the graph to a binary file (magic "GVGR", version 5, a checksum per page), fsync'd before returning.
  *
- * The file starts with the magic bytes "GVGR" and version 4 and carries a checksum per page. graph_load maps it
- * and also still reads versions 1 to 3.
- *
- * If @p path is the snapshot this graph's WAL is attached to (see
- * graph_wal_attach), a successful save also truncates the WAL - it acts as a
- * checkpoint. The file is fsync'd before returning.
+ * Saving to the snapshot path the WAL is attached to also truncates the WAL.
  *
  * @param g Graph database; must be non-NULL.
  * @param path File path to write; must be non-NULL.
@@ -930,13 +886,10 @@ int graph_validate_node(const GV_GraphDB *g, uint64_t node_id, char *error_buf,
 int graph_save(const GV_GraphDB *g, const char *path);
 
 /**
- * @brief Load a graph from a binary file previously written by graph_save.
+ * @brief Load a file written by graph_save(), versions 1 to 5.
  *
- * If "<path>.wal" exists, it is replayed on top of the snapshot (crash
- * recovery) and stays attached for future appends.
- *
- * A version 4 file is verified completely before this returns, so a damaged file is always refused here. Its nodes
- * and edges stay in the mapped file until they are first used; calls on the graph remain safe from many threads.
+ * An existing "<path>.wal" is replayed on top and stays attached. Version 4 and 5 files are verified completely
+ * before this returns; their records stay in the mapped file until first used, safely for many threads.
  *
  * @param path File path to read; must be non-NULL.
  * @return Loaded graph database, or NULL on error.
@@ -944,11 +897,10 @@ int graph_save(const GV_GraphDB *g, const char *path);
 GV_GraphDB *graph_load(const char *path);
 
 /**
- * @brief Attach a write-ahead log for crash-safe durability.
+ * @brief Attach a write-ahead log.
  *
- * Every subsequent mutation is appended to "<snapshot_path>.wal" and fsync'd
- * before the mutating call returns. After a crash, graph_load(snapshot_path)
- * replays the WAL over the last saved snapshot.
+ * Every later mutation is appended to "<snapshot_path>.wal" and fsync'd before its call returns;
+ * graph_load(snapshot_path) replays it.
  *
  * @param g Graph database; must be non-NULL.
  * @param snapshot_path Path of the snapshot file the log belongs to; must be
@@ -958,11 +910,7 @@ GV_GraphDB *graph_load(const char *path);
 int graph_wal_attach(GV_GraphDB *g, const char *snapshot_path);
 
 /**
- * @brief Truncate and fsync the attached WAL (checkpoint).
- *
- * Call after graph_save() when saving to a different path than the one the
- * WAL was attached to. graph_save() already checkpoints automatically when
- * the paths match.
+ * @brief Truncate and fsync the attached WAL; needed only after graph_save() to a path other than the attached one.
  *
  * @param g Graph database; must be non-NULL.
  * @return 0 on success, -1 if no WAL is attached or on error.
@@ -973,4 +921,4 @@ int graph_wal_checkpoint(GV_GraphDB *g);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_GRAPH_DB_H */
+#endif

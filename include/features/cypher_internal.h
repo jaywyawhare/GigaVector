@@ -1,11 +1,7 @@
 /**
-  * @file cypher_internal.h
-  * @brief Internal Cypher engine types, macros and cross-file prototypes.
-  *
-  * Shared between cypher_frontend.c (lexer + parser), cypher_match.c (pattern
-  * matching), cypher_project.c (WITH and RETURN) and cypher.c (values, clauses).
-  * Not a public API; do not include outside the Cypher engine.
-  */
+ * @file cypher_internal.h
+ * @brief Types and prototypes shared by the Cypher engine's files. Internal.
+ */
 #ifndef GV_FEATURES_CYPHER_INTERNAL_H
 #define GV_FEATURES_CYPHER_INTERNAL_H
 
@@ -84,7 +80,6 @@ typedef enum { AG_NONE, AG_COUNT, AG_COUNTSTAR, AG_COLLECT, AG_SUM, AG_AVG, AG_M
 typedef struct { Agg agg; int distinct; Opd opd; char *alias; double aggarg; } Ret;
 typedef struct { Ret by; int desc; } Ord;
 typedef struct { char *var; char *prop; Opd *valexpr; } SetItem;
-
 
 /** A variable of a row: a node (id), a relationship (id, type in pred) or a value (pred; NULL is null). */
 typedef struct {
@@ -236,4 +231,4 @@ int cy_nearest(const Opd *by, size_t k, const CyMatch *m, const RowSet *in, RowS
 /** Hits of index args[0] for the count args[1] and vector args[2], bound to the yielded node, score and distance names (NULL to leave out). */
 int cy_nearest_call(const Opd args[3], const char *const yield[3], const RowSet *in, RowSet *out);
 
-#endif /* GV_FEATURES_CYPHER_INTERNAL_H */
+#endif

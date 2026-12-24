@@ -114,4 +114,4 @@ void gv_csr_bool_spmv(const GV_CSR *A, const uint8_t *x, uint8_t *y);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_GRAPH_CSR_H */
+#endif

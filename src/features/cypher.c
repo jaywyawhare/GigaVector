@@ -1,15 +1,9 @@
 /**
  * @file cypher.c
- * @brief A broad openCypher subset executed over the knowledge-graph triple store.
+ * @brief Runs the clauses of a Cypher query over the knowledge graph.
  *
- * Pipeline: tokenize -> parse clauses (MATCH/OPTIONAL MATCH, WHERE, CREATE,
- * MERGE, SET, DELETE, RETURN) -> match patterns into binding rows via
- * backtracking DFS -> evaluate WHERE -> project (aggregate/distinct/order/limit)
- * or apply updates.
- *
- * A query runs under one knowledge-graph lock (read for read-only queries,
- * write when it mutates), so every KG access goes through the *_locked API and
- * interior pointers stay valid for the whole query.
+ * A query holds one knowledge-graph lock (read, or write when it mutates) from start to end, so it uses the *_locked
+ * API only and interior pointers stay valid for the whole query.
  */
 #include "features/cypher.h"
 #include "features/cypher_vector.h"
@@ -219,7 +213,7 @@ int cy_val_cmp(const CyVal *a, const CyVal *b) {
 
 int cy_is_list(const char *s) { return s && s[0] == CY_LTAG; }
 char *cy_list_encode(char *const *elems, size_t n) {
-    /* cppcheck-suppress uninitvar */
+
     size_t len = 1;
     for (size_t i = 0; i < n; i++) len += (elems[i] ? strlen(elems[i]) : 0) + 1;
     char *r = (char *)gv_alloc(len + 1);
@@ -607,7 +601,7 @@ char *cy_val_of(const Opd *o, const Row *row) {
             else if (strcasecmp(fn, "atan2") == 0) res = cy_fmt_num(atan2(cy_is_num(a0, &x) ? x : 0, num_arg(o, 1, row, 0)));
             else if (strcasecmp(fn, "e") == 0) { res = cy_fmt_num(2.718281828459045235); }
             else if (strcasecmp(fn, "pi") == 0) { res = cy_fmt_num(3.141592653589793238); }
-            else if (strcasecmp(fn, "rand") == 0) { res = cy_fmt_num((double)rand() / ((double)RAND_MAX + 1.0)); } /* NOLINT(cert-msc30-c,cert-msc50-cpp): non-cryptographic RNG for Cypher rand(). */
+            else if (strcasecmp(fn, "rand") == 0) { res = cy_fmt_num((double)rand() / ((double)RAND_MAX + 1.0)); }
             else if (strcasecmp(fn, "toboolean") == 0) {
                 res = gv_dup_cstr(strcasecmp(a0, "true") == 0 || strcmp(a0, "1") == 0 ? "true" : "false");
             }

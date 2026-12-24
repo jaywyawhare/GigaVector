@@ -1,7 +1,7 @@
 /**
-  * @file cypher_frontend.c
-  * @brief Cypher tokenizer and clause/expression parser (split from cypher.c).
-  */
+ * @file cypher_frontend.c
+ * @brief Cypher tokenizer and clause/expression parser.
+ */
 #include "features/cypher.h"
 #include "features/cypher_internal.h"
 #include "core/memory.h"
@@ -329,9 +329,8 @@ void cy_expr_free(Expr *e) {
 }
 
 /**
- * Parse a `{ key: value, ... }` map of a node or relationship pattern. A lone
- * literal or $param is stored as text; anything else is an expression that is
- * evaluated for every input row.
+ * @brief Parse a `{ key: value, ... }` map of a pattern. A lone literal or $param is kept as text, anything else
+ * as an expression evaluated for every input row.
  */
 static int parse_props(Lex *lx, Props *p) {
     if (!cy_skip(lx, T_LC)) return 0;

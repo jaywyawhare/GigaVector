@@ -1,10 +1,6 @@
 /**
  * @file json_index.c
- * @brief JSON path indexing implementation for fast filtered vector search.
- *
- * Each registered path maintains a sorted array of (value, vector_index)
- * pairs.  Lookups use binary search; range queries find lower and upper
- * bounds.  Thread-safety is provided by a single pthread_rwlock_t.
+ * @brief JSON path indexes: a sorted array of (value, vector_index) pairs per registered path.
  */
 
 #define _POSIX_C_SOURCE 200809L

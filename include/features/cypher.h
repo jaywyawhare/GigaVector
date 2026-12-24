@@ -114,4 +114,4 @@ const char *cypher_last_error(const GV_CypherEngine *eng);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CYPHER_H */
+#endif

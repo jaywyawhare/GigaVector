@@ -1,18 +1,7 @@
 /**
  * @file knowledge_graph.h
- * @brief Knowledge graph layer combining graph structure, vector embeddings,
- *        and a triple store (Subject-Predicate-Object) for semantic reasoning.
- *
- * The knowledge graph provides:
- *  - Entity and relation management with property bags
- *  - SPO triple-pattern queries with wildcard support
- *  - Cosine-similarity semantic search over entity embeddings
- *  - Entity resolution / deduplication
- *  - Link prediction via embedding similarity + structural patterns
- *  - BFS traversal, shortest-path, and subgraph extraction
- *  - Hybrid (vector + graph) search
- *  - Degree-centrality analytics
- *  - Persistence through the graph-DB snapshot/WAL (magic "GVGR")
+ * @brief Knowledge graph: subject-predicate-object triples with properties and embeddings, their search, reasoning and
+ * persistence.
  */
 
 #ifndef GIGAVECTOR_GV_KNOWLEDGE_GRAPH_H
@@ -482,11 +471,7 @@ int kg_search_by_text(const GV_KnowledgeGraph *kg, const char *text,
 void kg_free_search_results(GV_KGSearchResult *results, size_t count);
 
 /**
- * @brief Resolve an entity: find an existing match or create a new one.
- *
- * Returns the full 64-bit entity_id. Entity IDs start at 1, so 0 is
- * reserved as the "error"/"not found" sentinel. Prefer this over
- * kg_resolve_entity() which narrows the id to int.
+ * @brief Find an existing entity that matches or create a new one; ids start at 1.
  *
  * @param kg         Knowledge graph handle.
  * @param name       Entity name.
@@ -563,10 +548,8 @@ int kg_get_neighbors(const GV_KnowledgeGraph *kg, uint64_t entity_id,
                          uint64_t *out_ids, size_t max_count);
 
 /**
- * @brief Roaring-bitmap set of relation IDs for a predicate (Dgraph-style
- *        typed posting). Returns a new owned GV_IdBitmap (free with
- *        gv_id_bitmap_free), or NULL on error; empty if the predicate is unused.
- *        Compose several with gv_id_bitmap_and / gv_id_bitmap_or for typed joins.
+ * @brief Relation ids of a predicate as a new bitmap, empty for an unused one; free it with gv_id_bitmap_free().
+ * NULL on error.
  */
 GV_IdBitmap *kg_predicate_relation_set(const GV_KnowledgeGraph *kg, const char *predicate);
 
@@ -579,12 +562,7 @@ GV_IdBitmap *kg_predicate_relation_set(const GV_KnowledgeGraph *kg, const char *
 GV_IdBitmap *kg_entity_neighbor_set(const GV_KnowledgeGraph *kg, uint64_t entity_id,
                                     int direction);
 
-/**
- * @brief A single adjacency hop, resolved by direct pointer dereference.
- *
- * All fields reference graph-internal storage; @p predicate is an interior
- * pointer (do NOT free) valid until the graph is next mutated.
- */
+/** @brief One hop of an entity; @p predicate is owned by the graph and valid until its next mutation. */
 typedef struct {
     uint64_t    relation_id;   /**< Edge (relation) id. */
     uint64_t    neighbor_id;   /**< Entity id at the far end of the edge. */
@@ -599,10 +577,9 @@ typedef struct {
 typedef int (*GV_KGHopVisitor)(const GV_KGHop *hop, void *ctx);
 
 /**
- * @brief Visit an entity's adjacency in O(degree) with zero allocation.
+ * @brief Visit an entity's hops without allocating.
  *
- * The graph read-lock is held for the duration of the call, so the visitor MUST
- * NOT re-enter the graph or mutate it; collect what you need and process after.
+ * The read lock is held for the whole call: the visitor must not call into the graph.
  *
  * @param kg         Knowledge graph handle.
  * @param entity_id  Centre entity.
@@ -741,13 +718,10 @@ int kg_get_predicates(const GV_KnowledgeGraph *kg, char **out_predicates,
 int kg_all_entity_ids(const GV_KnowledgeGraph *kg, uint64_t *out_ids, size_t max_count);
 
 /**
- * @brief Attach a vector database so entity similarity resolves via db_search
- *        instead of the KG's private embedding store ("vectors as a predicate").
+ * @brief Attach a vector database that holds the entity embeddings, or detach it with NULL.
  *
- * When attached, entities added WITH an embedding are mirrored into the DB under
- * the id "kgent:{entity_id}", and kg_search_similar delegates to db_search. Pass
- * NULL to detach. The KG does not own the database. In combined-pipeline mode,
- * add entities WITHOUT embeddings so vectors live only in the DB (no duplication).
+ * Entities added with an embedding are mirrored under the id "kgent:{entity_id}" and kg_search_similar() uses
+ * db_search. The database is not owned.
  *
  * @param kg  Knowledge graph handle.
  * @param db  Vector database to attach, or NULL to detach.
@@ -805,11 +779,7 @@ uint64_t kg_add_relation_with_chunk(GV_KnowledgeGraph *kg, uint64_t subject,
                                      float weight, const char *chunk_id);
 
 /**
- * @brief Add a relation and attach a batch of properties in one call.
- *
- * Convenience over kg_add_relation + repeated kg_set_relation_prop(). Properties
- * with a NULL key or value are skipped. Special keys (e.g. "chunk_id") are
- * indexed exactly as they would be via kg_set_relation_prop.
+ * @brief kg_add_relation() and kg_set_relation_prop() for each property, in one call; a NULL key or value is skipped.
  *
  * @param kg         Knowledge graph handle.
  * @param subject    Subject (source) entity ID; must exist.
@@ -826,33 +796,24 @@ uint64_t kg_add_relation_with_props(GV_KnowledgeGraph *kg, uint64_t subject,
                                     const GV_KGPropKV *props, size_t n_props);
 
 /**
- * @brief Query all triples whose relation carries the given chunk_id facet.
+ * @brief Triples whose relation has the given chunk_id.
  *
- * The cross-layer join primitive: given a chunk_id, return its graph facts.
  * @return Number of triples written, or -1 on error.
  */
 int kg_query_triples_by_chunk(const GV_KnowledgeGraph *kg, const char *chunk_id,
                               GV_KGTriple *out, size_t max_count);
 
 /**
- * @brief Remove every relation carrying the given chunk_id facet.
- *
- * Cross-layer rollback primitive: deletes a chunk's graph facts (e.g. when a
- * document ingest fails partway). Resolves relation ids via the chunk index,
- * so this is O(removed), not O(relations).
+ * @brief Remove every relation with the given chunk_id, in time proportional to their number.
  *
  * @return Number of relations removed, or -1 on error.
  */
 int kg_remove_relations_by_chunk(GV_KnowledgeGraph *kg, const char *chunk_id);
 
 /**
- * @brief Multi-hop graph expansion (GraphRAG-style context retrieval).
+ * @brief Triples whose subject or object is within @p radius hops, in either direction, of a seed.
  *
- * Starting from seed entity ids, collect every triple whose subject or object
- * is within @p radius hops of any seed.
- *
- * Seeds may reference unknown entities; unknown ids are skipped. Expansion
- * follows both outgoing and incoming edges per hop.
+ * Unknown seeds are skipped.
  *
  * @param kg          Knowledge graph handle.
  * @param seeds       Seed entity ids.
@@ -867,10 +828,8 @@ int kg_expand_context(const GV_KnowledgeGraph *kg,
                       size_t radius, GV_KGTriple *out, size_t max_count);
 
 /**
- * @brief Reverse-edge query: triples where @p object is the object of @p predicate.
+ * @brief Triples with @p object as the object of @p predicate, NULL for any.
  *
- * Thin convenience over kg_query_triples using the existing object index
- * ("who relates to X via p?"). @p predicate may be NULL (any).
  * @return Number of triples written, or -1 on error.
  */
 int kg_query_reverse(const GV_KnowledgeGraph *kg, uint64_t object,
@@ -903,11 +862,10 @@ int kg_save(const GV_KnowledgeGraph *kg, const char *path);
 GV_KnowledgeGraph *kg_load(const char *path);
 
 /**
- * @brief Attach a write-ahead log for crash-safe durability.
+ * @brief Attach a write-ahead log.
  *
- * Every subsequent entity/relation/property mutation is appended to
- * "<snapshot_path>.wal" and fsync'd before the mutating call returns. After a
- * crash, kg_load(snapshot_path) replays the WAL over the last saved snapshot.
+ * Every later mutation is appended to "<snapshot_path>.wal" and fsync'd before its call returns;
+ * kg_load(snapshot_path) replays it.
  *
  * @param kg  Knowledge graph handle.
  * @param snapshot_path Path of the snapshot file the log belongs to.
@@ -916,10 +874,7 @@ GV_KnowledgeGraph *kg_load(const char *path);
 int kg_wal_attach(GV_KnowledgeGraph *kg, const char *snapshot_path);
 
 /**
- * @brief Truncate and fsync the attached WAL (checkpoint).
- *
- * kg_save() already checkpoints automatically when saving to the path the WAL
- * was attached to; call this after saving elsewhere.
+ * @brief Truncate and fsync the attached WAL; needed only after kg_save() to a path other than the attached one.
  *
  * @return 0 on success, -1 if no WAL is attached or on error.
  */
@@ -929,4 +884,4 @@ int kg_wal_checkpoint(GV_KnowledgeGraph *kg);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_KNOWLEDGE_GRAPH_H */
+#endif

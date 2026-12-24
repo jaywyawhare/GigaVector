@@ -93,4 +93,4 @@ static inline size_t mh_pop(MinHeap *h) {
     return top;
 }
 
-#endif /* GIGAVECTOR_FEATURES_GRAPH_MINHEAP_H */
+#endif

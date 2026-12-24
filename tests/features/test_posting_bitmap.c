@@ -1,8 +1,6 @@
 /**
- * test_posting_bitmap.c - validates the Dgraph-style roaring-bitmap posting
- * conversions: the metadata inverted index (key=value -> roaring UID set, with
- * AND-based multi-filter) and the knowledge-graph typed sets (predicate ->
- * relation set, entity -> neighbour set, joined by bitmap intersection).
+ * @file test_posting_bitmap.c
+ * @brief Bitmap postings of the metadata index and the knowledge graph, and their intersections.
  */
 #include <stdio.h>
 #include <string.h>

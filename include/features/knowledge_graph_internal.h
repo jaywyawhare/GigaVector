@@ -1,10 +1,7 @@
 /**
-  * @file knowledge_graph_internal.h
-  * @brief Internal knowledge-graph storage structs, WAL macros and cross-file prototypes.
-  *
-  * Shared between knowledge_graph.c (core), knowledge_graph_query.c,
-  * knowledge_graph_persist.c and the Cypher engine. Not a public API.
-  */
+ * @file knowledge_graph_internal.h
+ * @brief Storage structs, WAL macros and prototypes shared by the knowledge graph and the Cypher engine. Internal.
+ */
 #ifndef GV_FEATURES_KNOWLEDGE_GRAPH_INTERNAL_H
 #define GV_FEATURES_KNOWLEDGE_GRAPH_INTERNAL_H
 
@@ -195,4 +192,4 @@ int kg_drop_prop_index_locked(GV_KnowledgeGraph *kg, const char *key);
 GV_IdBitmap *kg_predicate_relation_set(const GV_KnowledgeGraph *kg, const char *predicate);
 GV_IdBitmap *kg_entity_neighbor_set(const GV_KnowledgeGraph *kg, uint64_t entity_id,
                                     int direction);
-#endif /* GV_FEATURES_KNOWLEDGE_GRAPH_INTERNAL_H */
+#endif

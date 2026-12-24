@@ -1,14 +1,9 @@
 /**
  * @file graph_algos.h
- * @brief Graph data-science algorithm library for the GigaVector property graph.
+ * @brief Centrality, communities, paths, similarity, link prediction, classification and embeddings over a GV_GraphDB.
  *
- * Centrality, community detection, paths, similarity and link prediction, classification and
- * node embeddings over a GV_GraphDB. Each function says whether it follows edge direction and
- * uses edge weights.
- *
- * Node results are returned in parallel arrays keyed by node_id; the caller owns
- * the result and frees it with the matching *_free helper. Every algorithm is
- * read-only w.r.t. the graph.
+ * Algorithms only read the graph. Node results are parallel arrays keyed by node_id; the caller frees them with the
+ * matching *_free function.
  */
 
 #ifndef GIGAVECTOR_GV_GRAPH_ALGOS_H
@@ -83,9 +78,9 @@ void graph_edge_set_free(GV_GraphEdgeSet *s);
 int graph_betweenness_centrality(const GV_GraphDB *g, int weighted, int directed,
                                  GV_GraphNodeScores *out);
 
-/** Approximate (landmark) betweenness: exact Brandes from num_pivots uniformly
- *  spaced pivot sources, scaled by N/K (Brandes' estimator). Parallel over
- *  pivots; use for large graphs where exact Brandes is too slow. */
+/**
+ * Betweenness estimated from num_pivots evenly spaced sources and scaled by N/K; for graphs too large for the exact one.
+ */
 int graph_betweenness_centrality_approx(const GV_GraphDB *g, int weighted,
                                         int directed, size_t num_pivots,
                                         GV_GraphNodeScores *out);
@@ -120,23 +115,20 @@ int graph_personalized_pagerank(const GV_GraphDB *g,
 int graph_article_rank(const GV_GraphDB *g, size_t iters, double damping,
                        GV_GraphNodeScores *out);
 
-/** HITS hubs & authorities via power iteration. Fills `hubs` and `authorities`
- *  (either may be NULL to skip). iters default 100 if 0, tol default 1e-8 if <=0. */
+/** HITS hubs and authorities by power iteration; either output may be NULL. iters 0 means 100, tol <= 0 means 1e-8. */
 int graph_hits(const GV_GraphDB *g, size_t iters, double tol,
                GV_GraphNodeScores *hubs, GV_GraphNodeScores *authorities);
 
-/** k-hop reachability from a seed set, via repeated boolean SpMV (matrix-based
- *  variable-length path expansion). out->scores[i] = 1.0 if node i is reachable
- *  from any of `sources` within `k` hops, else 0.0. directed!=0 follows edge
- *  direction (forward), else undirected. k==0 marks only the sources. */
+/**
+ * Nodes within k hops of any source: scores 1.0 or 0.0. directed follows edges forward; k 0 marks the sources only.
+ */
 int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t num_sources,
                          size_t k, int directed, GV_GraphNodeScores *out);
 
-/** Spreading activation via weighted SpMV: seeds start at activation 1.0 and
- *  propagate for `iters` rounds - each round adds decay*(A*a) to the accumulated
- *  activation (A = in-adjacency so activation flows along edges toward targets).
- *  directed!=0 follows edges; weighted!=0 uses edge weights. out->scores = total
- *  accumulated activation per node. */
+/**
+ * Spreading activation: seeds start at 1.0 and each of iters rounds adds decay times what flows in along the edges.
+ * directed follows edges, weighted uses their weights; scores hold the accumulated activation.
+ */
 int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t num_seeds,
                             size_t iters, double decay, int directed, int weighted,
                             GV_GraphNodeScores *out);
@@ -145,17 +137,15 @@ int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t n
 int graph_label_propagation(const GV_GraphDB *g, size_t max_iters,
                             GV_GraphNodeLabels *out);
 
-/** Louvain modularity-maximizing community detection, multi-level: iterates
- *  local moves then aggregates the graph, repeating until modularity stops
- *  improving (at most max_levels aggregation rounds). Treated as undirected. */
+/**
+ * Louvain communities, taken as undirected: local moves and at most max_levels aggregations while modularity improves.
+ */
 int graph_louvain(const GV_GraphDB *g, size_t max_passes, GV_GraphNodeLabels *out);
 
-/** Leiden community detection: multi-level Louvain where each aggregation is
- *  preceded by a refinement phase that re-partitions communities into
- *  internally-connected sub-communities (restricted local moving with a
- *  cut-vertex guard), so every output community is guaranteed connected - the
- * known Louvain failure mode of disconnected communities cannot occur.
- * Deterministic. Treated as undirected. */
+/**
+ * Leiden communities: Louvain with a refinement before each aggregation, so that every community is connected.
+ * Deterministic; taken as undirected.
+ */
 int graph_leiden(const GV_GraphDB *g, size_t max_levels, GV_GraphNodeLabels *out);
 
 /** Per-node triangle count (undirected). Sets *total to the graph triangle count
@@ -223,17 +213,16 @@ int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out);
  *  nodes in the set, 0.0 otherwise (scores container reused as a 0/1 mask). */
 int graph_maximal_independent_set(const GV_GraphDB *g, GV_GraphNodeScores *out);
 
-/** FastRP structural embeddings. `dim` = embedding dimension; `iters` = number of
- *  neighborhood-propagation hops; `weights[iters]` scale each hop's contribution
- *  (pass NULL for a sensible default); `seed` for the sparse random projection. */
+/**
+ * FastRP embeddings of `dim` values; weights[iters] scales each of `iters` propagation hops, NULL for the default.
+ */
 int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters,
                  const double *weights, uint64_t seed, GV_GraphEmbeddings *out);
 
-/** node2vec-style biased random walks. Generates `num_walks` walks of length
- *  `walk_len` from every node using return param p and in-out param q. On success
- *  *out_walks is an allocated (N*num_walks) x walk_len array of node IDs (0-padded
- *  for early-terminated walks) and *out_num_walks / *out_walk_len are set. Caller
- *  frees *out_walks with gv_free (or free()). */
+/**
+ * node2vec walks: num_walks of walk_len nodes from every node, with return parameter p and in-out parameter q.
+ * *out_walks gets (N*num_walks) x walk_len node ids, 0 after an early end; free it with gv_free.
+ */
 int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
                          double p, double q, uint64_t seed,
                          uint64_t **out_walks, size_t *out_num_walks, size_t *out_walk_len);
@@ -242,4 +231,4 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_GRAPH_ALGOS_H */
+#endif

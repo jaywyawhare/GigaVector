@@ -2,12 +2,8 @@
  * @file graph_rpc.h
  * @brief TCP transport for cross-partition graph traversal.
  *
- * A node runs graph_rpc_serve() to answer neighbour lookups against its local
- * graph partition; a coordinator fetches neighbours from a remote partition with
- * graph_rpc_neighbors(). graph_dist_khop_net() drives a k-hop traversal over a
- * mix of local and remote partitions, routing each node's expansion to its owner.
- *
- * Wire format is a fixed binary frame; a homogeneous cluster is assumed.
+ * graph_rpc_serve() answers neighbour lookups on the local partition, graph_rpc_neighbors() asks a remote one and
+ * graph_dist_khop_net() traverses a mix of both. The frame is binary in host layout: all nodes must be alike.
  */
 
 #ifndef GIGAVECTOR_GV_GRAPH_RPC_H
@@ -86,12 +82,7 @@ typedef struct {
 } GV_GraphPartition;
 
 /**
- * @brief k-hop traversal across local and remote partitions.
- *
- * Routes each node's neighbour fetch to its owning partition (@p place, or
- * modulo), calling graph_get_neighbors() locally or graph_rpc_neighbors()
- * remotely, and merges a global visited set. An unreachable remote partition
- * contributes nothing rather than failing the query.
+ * @brief k-hop traversal across local and remote partitions; an unreachable partition contributes nothing.
  *
  * @param parts     Array of @p nparts partitions (local or remote).
  * @param nparts    Number of partitions (> 0).
@@ -133,13 +124,8 @@ typedef struct {
 } GV_CypherSegment;
 
 /**
- * @brief Distributed chained multi-segment pattern match:
- *        `MATCH (a)-[seg0]->(x)-[seg1]->(y)...->(z) WHERE id(a)=start_id
- *        RETURN id(z)`.
- *
- * Each segment expands the previous segment's result set (multi-source), so the
- * pattern is evaluated left-to-right across partitions. Returns the final node
- * set (the @c z bindings).
+ * @brief Distributed match of a chain, segment by segment from the left:
+ * `MATCH (a)-[seg0]->(x)-[seg1]->(y)...->(z) WHERE id(a)=start_id RETURN id(z)`.
  *
  * @return Number of matched node ids written, or -1 on error.
  */
@@ -167,4 +153,4 @@ int cypher_dist_query(const GV_GraphPartition *parts, size_t nparts,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_GRAPH_RPC_H */
+#endif

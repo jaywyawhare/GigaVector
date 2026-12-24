@@ -11,10 +11,6 @@ extern "C" {
  * @file sql.h
  * @brief SQL-like query interface for GigaVector.
  *
- * Parse and execute SQL-like queries against the vector database.
- * Supports SELECT with WHERE, ORDER BY, LIMIT, and ANN (approximate
- * nearest neighbor) operators, as well as DELETE and UPDATE statements.
- *
  * Supported SQL syntax:
  *
  *   -- Vector search
@@ -140,4 +136,4 @@ int sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_si
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_SQL_H */
+#endif

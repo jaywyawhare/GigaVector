@@ -1,9 +1,8 @@
 /**
-  * @file knowledge_graph_persist.c
-  * @brief KG persistence through the graph-DB snapshot/WAL: the KG extension
-  *        section ("KGX1": config, embeddings, timestamps), the KG-only WAL
-  *        record, and load-time migration of legacy "GVKG" snapshots and logs.
-  */
+ * @file knowledge_graph_persist.c
+ * @brief Knowledge graph in the graph DB snapshot and WAL: extension section "KGX1" (config, embeddings,
+ * timestamps), its own WAL record, and migration of legacy "GVKG" files.
+ */
 #define _POSIX_C_SOURCE 200112L
 
 #include "features/knowledge_graph.h"

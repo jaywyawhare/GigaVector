@@ -1,6 +1,6 @@
 /**
  * @file sql_lexer.c
- * @brief SQL tokenizer and token-buffer cursor (split from sql.c).
+ * @brief SQL tokenizer and token-buffer cursor.
  */
 #include <ctype.h>
 #include <stdio.h>

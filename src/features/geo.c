@@ -38,14 +38,7 @@ struct GV_GeoIndex {
     pthread_rwlock_t rwlock;
 };
 
-/**
- * @brief Compute a bucket index from a (lat, lng) pair.
- *
- * The world is divided into a grid of cells where each cell is roughly
- * 1 km at the equator (scale factor 100 means 0.01-degree steps which
- * is ~1.11 km in latitude).  The two grid coordinates are combined with
- * a simple hash to map into the fixed bucket array.
- */
+/** @brief Hash bucket of the grid cell that holds (lat, lng); a cell is 0.01 degrees, about 1.11 km of latitude. */
 static uint32_t geo_hash(double lat, double lng)
 {
     int64_t ilat = (int64_t)(lat * GV_GEO_GRID_SCALE);
@@ -55,10 +48,7 @@ static uint32_t geo_hash(double lat, double lng)
     return h % GV_GEO_HASH_BUCKETS;
 }
 
-/**
- * @brief Convert grid coordinate back to the integer pair for cell
- *        enumeration during range scans.
- */
+/** @brief Grid cell of (lat, lng), for walking the cells of a range. */
 static void geo_cell(double lat, double lng, int *out_ilat, int *out_ilng)
 {
     *out_ilat = (int)(lat * GV_GEO_GRID_SCALE);

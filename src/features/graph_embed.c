@@ -1,11 +1,7 @@
 /**
- * graph_embed.c - graph node-embedding algorithms for GigaVector.
- *
- * FastRP structural embeddings (sparse random projection + degree-normalized
- * neighborhood propagation) and node2vec-style biased 2nd-order random walks.
- * Both treat the graph as UNDIRECTED: a node's neighbors are the dedup union of
- * its out-edge and in-edge endpoints (self-loops excluded). Read-only on the
- * graph and fully deterministic given `seed`.
+ * @file graph_embed.c
+ * @brief FastRP embeddings and node2vec walks over undirected, deduplicated neighbours without self-loops.
+ * Deterministic for a given seed.
  */
 #include "features/graph_algos.h"
 #include "features/graph_csr.h"

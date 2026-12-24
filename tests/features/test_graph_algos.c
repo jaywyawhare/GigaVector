@@ -1,12 +1,8 @@
 /**
- * test_graph_algos.c - exercises the graph data-science library (graph_algos.h)
- * on a small hand-computable graph, asserting known values where possible.
+ * @file test_graph_algos.c
+ * @brief graph_algos.h on a graph with known answers.
  *
- * Test graph (directed, weight 1 unless noted):
- *   Triangle / 3-cycle:   1->2, 2->3, 3->1
- *   Bridge:               3->4
- *   2-cycle:              4->5, 5->4
- *   Separate 2-cycle:     6->7, 7->6   (disconnected from 1..5)
+ * Directed, weight 1 unless noted: 1->2, 2->3, 3->1 (triangle), 3->4 (bridge), 4->5, 5->4, and apart 6->7, 7->6.
  */
 #include <stdio.h>
 #include <string.h>

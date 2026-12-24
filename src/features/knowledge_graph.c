@@ -2,10 +2,8 @@
 
 /**
  * @file knowledge_graph.c
- * @brief Knowledge-graph core layered on the graph DB: entities are graph
- *        nodes and relations are graph edges; this file maintains the KG-only
- *        indexes (name, predicate, chunk, embedding, property), the entity and
- *        relation views, WAL logging of KG mutations and the SPO/lookup API.
+ * @brief Knowledge graph over the graph DB: entities are nodes and relations are edges, plus the indexes, views and
+ * WAL records that only the knowledge graph has.
  */
 
 #include "features/knowledge_graph.h"

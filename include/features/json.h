@@ -11,10 +11,7 @@ extern "C" {
 
 /**
  * @file json.h
- * @brief Lightweight JSON parser and serializer for GigaVector.
- *
- * This module provides a proper JSON parser with tokenization,
- * supporting all JSON types: objects, arrays, strings, numbers, booleans, and null.
+ * @brief JSON parser and serializer.
  */
 
 typedef enum {
@@ -263,7 +260,7 @@ const char *gv_json_get_string(const GV_JsonValue *value);
 GV_JsonValue *gv_json_get_path(const GV_JsonValue *root, const char *path);
 
 /**
- * @brief Get string at a path (convenience function).
+ * @brief Get string at a path.
  *
  * @param root Root JSON value.
  * @param path Dot-separated path.
@@ -290,4 +287,4 @@ GV_JsonValue *gv_json_copy(const GV_JsonValue *value);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_JSON_H */
+#endif

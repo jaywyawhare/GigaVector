@@ -92,7 +92,7 @@ int cypher_dist_query(const GV_GraphPartition *parts, size_t nparts,
     return -1;
 }
 
-#else  /* POSIX implementation below */
+#else
 
 #include "features/graph_rpc.h"
 #include "core/memory.h"
@@ -723,4 +723,4 @@ int cypher_dist_query(const GV_GraphPartition *parts, size_t nparts,
                             out_ids, max_out, max_nodes);
 }
 
-#endif /* _WIN32 */
+#endif
