@@ -128,11 +128,8 @@ static int group_emit(GroupMap *map, size_t group_limit, size_t hits_per_group,
 void group_search_config_init(GV_GroupSearchConfig *config) {
     if (!config) return;
     memset(config, 0, sizeof(*config));
-    config->group_by      = NULL;
-    config->group_limit   = 10;
+    config->group_limit    = 10;
     config->hits_per_group = 3;
-    config->distance_type = 0;
-    config->oversample    = 0;
 }
 
 int group_search(const GV_Database *db, const float *query, size_t dimension,

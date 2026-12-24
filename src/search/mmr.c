@@ -66,12 +66,7 @@ static int mmr_rerank_impl(const float *query, size_t dimension,
         return -1;
     }
 
-    GV_MMRConfig cfg;
-    if (config) {
-        cfg = *config;
-    } else {
-        cfg = DEFAULT_CONFIG;
-    }
+    GV_MMRConfig cfg = config ? *config : DEFAULT_CONFIG;
 
     if (cfg.lambda < 0.0f) cfg.lambda = 0.0f;
     if (cfg.lambda > 1.0f) cfg.lambda = 1.0f;
@@ -173,12 +168,7 @@ static int mmr_search_impl(const void *db_ptr, const float *query, size_t dimens
     if (dimension == 0 || k == 0) return -1;
     if (dimension != database_dimension(db)) return -1;
 
-    GV_MMRConfig cfg;
-    if (config) {
-        cfg = *config;
-    } else {
-        cfg = DEFAULT_CONFIG;
-    }
+    GV_MMRConfig cfg = config ? *config : DEFAULT_CONFIG;
 
     if (oversample < 1) oversample = 1;
 
@@ -233,25 +223,15 @@ static int mmr_search_impl(const void *db_ptr, const float *query, size_t dimens
     }
     gv_free(search_res);
 
-    if (rc != 0 || valid == 0) {
-        gv_tls_free_or_heap(cand_vectors, vec_on_heap);
-        gv_tls_free_or_heap(cand_indices, idx_on_heap);
-        gv_tls_free_or_heap(cand_distances, dist_on_heap);
-        gv_tls_free_or_heap(cand_ok, ok_on_heap);
-        return rc;
+    if (rc == 0 && valid > 0) {
+        rc = mmr_rerank_impl(query, dimension, cand_vectors, cand_indices, cand_distances, valid, k, &cfg, results);
     }
-
-    int result_count = mmr_rerank_impl(query, dimension,
-                                     cand_vectors, cand_indices,
-                                     cand_distances, valid,
-                                     k, &cfg, results);
-
     gv_tls_free_or_heap(cand_vectors, vec_on_heap);
     gv_tls_free_or_heap(cand_indices, idx_on_heap);
     gv_tls_free_or_heap(cand_distances, dist_on_heap);
     gv_tls_free_or_heap(cand_ok, ok_on_heap);
 
-    return result_count;
+    return rc;
 }
 
 int mmr_search(const void *db_ptr, const float *query, size_t dimension,

@@ -75,13 +75,8 @@ GV_HybridSearcher *hybrid_create(GV_Database *db, GV_BM25Index *bm25,
 
 void hybrid_destroy(GV_HybridSearcher *searcher) {
     if (!searcher) return;
-    GV_Database *db = searcher->db;
     pthread_mutex_destroy(&searcher->mutex);
-    if (db != NULL) {
-        gv_db_free(db, searcher);
-    } else {
-        gv_free(searcher);
-    }
+    gv_db_free(searcher->db, searcher);
 }
 
 double hybrid_linear_fusion(double vector_score, double text_score,
