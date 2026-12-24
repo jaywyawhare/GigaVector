@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import gigavector as gv
 
@@ -153,6 +154,13 @@ class TestVectorLengths(unittest.TestCase):
             self.refuse(e.encode, [[1.0, 2.0, 3.0, 4.0], [1.0]])
         default = gv.MuveraEncoder(gv.MuveraConfig(token_dimension=0))
         self.assertEqual(len(default.encode([[0.5] * 128])), default.output_dimension)
+
+    def test_saved_dimension_on_big_endian(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sys, "byteorder", "big"):
+            path = os.path.join(tmp, "embedded")
+            gv.EmbeddedDB(gv.EmbeddedConfig(dimension=3, index_type=gv.EmbeddedIndexType.FLAT)).save(path)
+            self.refuse(gv.EmbeddedDB.load(path).add, [1.0])
+            gv.EmbeddedDB.load(path).add([1.0, 2.0, 3.0])
 
     def test_late_interaction(self) -> None:
         idx = gv.LateInteractionIndex(gv.LateInteractionConfig(token_dimension=4))

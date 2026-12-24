@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import functools
 import re
-import sys
 import threading
 import warnings
 import weakref
@@ -456,7 +455,7 @@ def _saved_dimension(path: str, magic_len: int) -> int:
     """Dimension stored after the magic and the version of a file that C has just loaded."""
     with open(path, "rb") as f:
         f.seek(magic_len + 4)
-        return int.from_bytes(f.read(8), sys.byteorder)
+        return int.from_bytes(f.read(8), "little")
 
 
 def _metadata_value(value: Any) -> bytes:
