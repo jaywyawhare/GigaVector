@@ -34,7 +34,15 @@ double gv_strtod_c(const char *s, char **end) { return _strtod_l(s, end, gv_c_lo
 float gv_strtof_c(const char *s, char **end) { return (float)_strtod_l(s, end, gv_c_locale()); }
 
 int gv_vsnprintf_c(char *buf, size_t cap, const char *fmt, va_list ap) {
-    return _vsnprintf_l(buf, cap, fmt, gv_c_locale(), ap);
+    va_list again;
+    va_copy(again, ap);
+    int n = cap ? _vsnprintf_l(buf, cap, fmt, gv_c_locale(), ap) : -1;
+    if (n < 0 || (size_t)n >= cap) {
+        if (cap) buf[cap - 1] = '\0';
+        n = _vscprintf_l(fmt, gv_c_locale(), again);
+    }
+    va_end(again);
+    return n;
 }
 
 #else
