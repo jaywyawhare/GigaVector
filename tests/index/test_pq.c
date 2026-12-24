@@ -21,13 +21,32 @@ static void generate_training_data(float *data, size_t count, size_t dim) {
     }
 }
 
-static int test_pq_create_destroy(void) {
-    GV_PQConfig config = {0};
-    config.m           = M;
-    config.nbits       = 8;
-    config.train_iters = 10;
+static const GV_PQConfig CONFIG = { .m = M, .nbits = 8, .train_iters = 10 };
 
-    void *index = pq_create(DIM, &config);
+static int train_and_insert(void *index) {
+    float train_data[TRAIN_COUNT * DIM];
+    generate_training_data(train_data, TRAIN_COUNT, DIM);
+    ASSERT(pq_train(index, train_data, TRAIN_COUNT) == 0);
+    for (size_t i = 0; i < INSERT_COUNT; i++) {
+        GV_Vector *vec = vector_create_from_data(DIM, &train_data[i * DIM]);
+        ASSERT(vec != NULL);
+        ASSERT(pq_insert(index, vec) == 0);
+    }
+    return 0;
+}
+
+static int db_train_and_add(GV_Database *db) {
+    float train_data[TRAIN_COUNT * DIM];
+    generate_training_data(train_data, TRAIN_COUNT, DIM);
+    ASSERT(db_pq_train(db, train_data, TRAIN_COUNT, DIM) == 0);
+    for (size_t i = 0; i < INSERT_COUNT; i++) {
+        ASSERT(db_add_vector(db, &train_data[i * DIM], DIM) == 0);
+    }
+    return 0;
+}
+
+static int test_pq_create_destroy(void) {
+    void *index = pq_create(DIM, &CONFIG);
     ASSERT(index != NULL);
 
     pq_destroy(index);
@@ -35,29 +54,14 @@ static int test_pq_create_destroy(void) {
 }
 
 static int test_pq_train_insert_search(void) {
-    GV_PQConfig config = {0};
-    config.m           = M;
-    config.nbits       = 8;
-    config.train_iters = 10;
-
-    void *index = pq_create(DIM, &config);
+    void *index = pq_create(DIM, &CONFIG);
     ASSERT(index != NULL);
 
-    float train_data[TRAIN_COUNT * DIM];
-    generate_training_data(train_data, TRAIN_COUNT, DIM);
-    ASSERT(pq_train(index, train_data, TRAIN_COUNT) == 0);
-
-    for (size_t i = 0; i < INSERT_COUNT; i++) {
-        GV_Vector *vec = vector_create_from_data(DIM, &train_data[i * DIM]);
-        ASSERT(vec != NULL);
-        ASSERT(pq_insert(index, vec) == 0);
-    }
+    ASSERT(train_and_insert(index) == 0);
     ASSERT(pq_count(index) == INSERT_COUNT);
 
     float query[DIM];
-    for (size_t j = 0; j < DIM; j++) {
-        query[j] = sinf((float)j);
-    }
+    generate_training_data(query, 1, DIM);
     GV_Vector *qvec = vector_create_from_data(DIM, query);
     ASSERT(qvec != NULL);
 
@@ -73,12 +77,7 @@ static int test_pq_train_insert_search(void) {
 }
 
 static int test_pq_is_trained(void) {
-    GV_PQConfig config = {0};
-    config.m           = M;
-    config.nbits       = 8;
-    config.train_iters = 10;
-
-    void *index = pq_create(DIM, &config);
+    void *index = pq_create(DIM, &CONFIG);
     ASSERT(index != NULL);
 
     ASSERT(pq_is_trained(index) == 0);
@@ -94,28 +93,13 @@ static int test_pq_is_trained(void) {
 }
 
 static int test_pq_range_search(void) {
-    GV_PQConfig config = {0};
-    config.m           = M;
-    config.nbits       = 8;
-    config.train_iters = 10;
-
-    void *index = pq_create(DIM, &config);
+    void *index = pq_create(DIM, &CONFIG);
     ASSERT(index != NULL);
 
-    float train_data[TRAIN_COUNT * DIM];
-    generate_training_data(train_data, TRAIN_COUNT, DIM);
-    ASSERT(pq_train(index, train_data, TRAIN_COUNT) == 0);
-
-    for (size_t i = 0; i < INSERT_COUNT; i++) {
-        GV_Vector *vec = vector_create_from_data(DIM, &train_data[i * DIM]);
-        ASSERT(vec != NULL);
-        ASSERT(pq_insert(index, vec) == 0);
-    }
+    ASSERT(train_and_insert(index) == 0);
 
     float query[DIM];
-    for (size_t j = 0; j < DIM; j++) {
-        query[j] = sinf((float)j);
-    }
+    generate_training_data(query, 1, DIM);
     GV_Vector *qvec = vector_create_from_data(DIM, query);
     ASSERT(qvec != NULL);
 
@@ -136,23 +120,10 @@ static int test_pq_range_search(void) {
 }
 
 static int test_pq_delete_update(void) {
-    GV_PQConfig config = {0};
-    config.m           = M;
-    config.nbits       = 8;
-    config.train_iters = 10;
-
-    void *index = pq_create(DIM, &config);
+    void *index = pq_create(DIM, &CONFIG);
     ASSERT(index != NULL);
 
-    float train_data[TRAIN_COUNT * DIM];
-    generate_training_data(train_data, TRAIN_COUNT, DIM);
-    ASSERT(pq_train(index, train_data, TRAIN_COUNT) == 0);
-
-    for (size_t i = 0; i < INSERT_COUNT; i++) {
-        GV_Vector *vec = vector_create_from_data(DIM, &train_data[i * DIM]);
-        ASSERT(vec != NULL);
-        ASSERT(pq_insert(index, vec) == 0);
-    }
+    ASSERT(train_and_insert(index) == 0);
     ASSERT(pq_count(index) == INSERT_COUNT);
 
     ASSERT(pq_delete(index, 0) == 0);
@@ -171,18 +142,10 @@ static int test_pq_db_integration(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_PQ);
     ASSERT(db != NULL);
 
-    float train_data[TRAIN_COUNT * DIM];
-    generate_training_data(train_data, TRAIN_COUNT, DIM);
-    ASSERT(db_pq_train(db, train_data, TRAIN_COUNT, DIM) == 0);
-
-    for (size_t i = 0; i < INSERT_COUNT; i++) {
-        ASSERT(db_add_vector(db, &train_data[i * DIM], DIM) == 0);
-    }
+    ASSERT(db_train_and_add(db) == 0);
 
     float query[DIM];
-    for (size_t j = 0; j < DIM; j++) {
-        query[j] = sinf((float)j);
-    }
+    generate_training_data(query, 1, DIM);
 
     GV_SearchResult results[5];
     memset(results, 0, sizeof(results));
@@ -204,13 +167,7 @@ static int test_pq_save_load(void) {
     GV_Database *db = db_open(filepath, DIM, GV_INDEX_TYPE_PQ);
     ASSERT(db != NULL);
 
-    float train_data[TRAIN_COUNT * DIM];
-    generate_training_data(train_data, TRAIN_COUNT, DIM);
-    ASSERT(db_pq_train(db, train_data, TRAIN_COUNT, DIM) == 0);
-
-    for (size_t i = 0; i < INSERT_COUNT; i++) {
-        ASSERT(db_add_vector(db, &train_data[i * DIM], DIM) == 0);
-    }
+    ASSERT(db_train_and_add(db) == 0);
 
     ASSERT(db_save(db, filepath) == 0);
     db_close(db);
@@ -219,9 +176,7 @@ static int test_pq_save_load(void) {
     ASSERT(db2 != NULL);
 
     float query[DIM];
-    for (size_t j = 0; j < DIM; j++) {
-        query[j] = sinf((float)j);
-    }
+    generate_training_data(query, 1, DIM);
 
     GV_SearchResult results[5];
     memset(results, 0, sizeof(results));

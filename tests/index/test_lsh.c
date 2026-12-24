@@ -8,17 +8,40 @@
 
 #define ASSERT(cond) do { if (!(cond)) { fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); return -1; } } while (0)
 
+static const GV_LSHConfig CONFIG = { .num_tables = 4, .num_hash_bits = 8, .seed = 42 };
+
+/** @brief Fill an 8-dimensional vector with row @p row of one long ramp in steps of 0.1. */
+static void ramp(float *data, int row) {
+    for (int j = 0; j < 8; j++) data[j] = (float)(row * 8 + j) / 10.0f;
+}
+
+static int insert_ramps(void *index, int count) {
+    for (int i = 0; i < count; i++) {
+        float data[8];
+        ramp(data, i);
+        GV_Vector *vec = vector_create_from_data(8, data);
+        ASSERT(vec != NULL);
+        ASSERT(lsh_insert(index, vec) == 0);
+    }
+    return 0;
+}
+
+static int add_ramps(GV_Database *db, int count) {
+    for (int i = 0; i < count; i++) {
+        float data[8];
+        ramp(data, i);
+        ASSERT(db_add_vector(db, data, 8) == 0);
+    }
+    return 0;
+}
+
 static int test_lsh_create_destroy(void) {
     const size_t dim = 8;
-    GV_LSHConfig config = {0};
-    config.num_tables = 4;
-    config.num_hash_bits = 8;
-    config.seed = 42;
 
     GV_SoAStorage *storage = soa_storage_create(dim, 0);
     ASSERT(storage != NULL);
 
-    void *index = lsh_create(dim, &config, storage);
+    void *index = lsh_create(dim, &CONFIG, storage);
     ASSERT(index != NULL);
 
     lsh_destroy(index);
@@ -30,34 +53,19 @@ static int test_lsh_create_destroy(void) {
 static int test_lsh_insert_search(void) {
     const size_t dim = 8;
     const int num_vectors = 20;
-    GV_LSHConfig config = {0};
-    config.num_tables = 4;
-    config.num_hash_bits = 8;
-    config.seed = 42;
 
     GV_SoAStorage *storage = soa_storage_create(dim, 0);
     ASSERT(storage != NULL);
 
-    void *index = lsh_create(dim, &config, storage);
+    void *index = lsh_create(dim, &CONFIG, storage);
     ASSERT(index != NULL);
 
-    for (int i = 0; i < num_vectors; i++) {
-        float data[8];
-        for (int j = 0; j < (int)dim; j++) {
-            data[j] = (float)(i * (int)dim + j) / 10.0f;
-        }
-        GV_Vector *vec = vector_create_from_data(dim, data);
-        ASSERT(vec != NULL);
-        int rc = lsh_insert(index, vec);
-        ASSERT(rc == 0);
-    }
+    ASSERT(insert_ramps(index, num_vectors) == 0);
 
     ASSERT(lsh_count(index) == (size_t)num_vectors);
 
     float query_data[8];
-    for (int j = 0; j < (int)dim; j++) {
-        query_data[j] = (float)j / 10.0f;
-    }
+    ramp(query_data, 0);
     GV_Vector *query = vector_create_from_data(dim, query_data);
     ASSERT(query != NULL);
 
@@ -77,28 +85,17 @@ static int test_lsh_insert_search(void) {
 static int test_lsh_range_search(void) {
     const size_t dim = 8;
     const int num_vectors = 20;
-    GV_LSHConfig config = {0};
-    config.num_tables = 4;
-    config.num_hash_bits = 8;
-    config.seed = 42;
 
     GV_SoAStorage *storage = soa_storage_create(dim, 0);
     ASSERT(storage != NULL);
 
-    void *index = lsh_create(dim, &config, storage);
+    void *index = lsh_create(dim, &CONFIG, storage);
     ASSERT(index != NULL);
 
-    for (int i = 0; i < num_vectors; i++) {
-        float data[8];
-        for (int j = 0; j < (int)dim; j++) {
-            data[j] = (float)(i * (int)dim + j) / 10.0f;
-        }
-        GV_Vector *vec = vector_create_from_data(dim, data);
-        ASSERT(vec != NULL);
-        ASSERT(lsh_insert(index, vec) == 0);
-    }
+    ASSERT(insert_ramps(index, num_vectors) == 0);
 
-    float query_data[8] = {0.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
+    float query_data[8];
+    ramp(query_data, 0);
     GV_Vector *query = vector_create_from_data(dim, query_data);
     ASSERT(query != NULL);
 
@@ -122,26 +119,14 @@ static int test_lsh_range_search(void) {
 
 static int test_lsh_delete(void) {
     const size_t dim = 8;
-    GV_LSHConfig config = {0};
-    config.num_tables = 4;
-    config.num_hash_bits = 8;
-    config.seed = 42;
 
     GV_SoAStorage *storage = soa_storage_create(dim, 0);
     ASSERT(storage != NULL);
 
-    void *index = lsh_create(dim, &config, storage);
+    void *index = lsh_create(dim, &CONFIG, storage);
     ASSERT(index != NULL);
 
-    for (int i = 0; i < 5; i++) {
-        float data[8];
-        for (int j = 0; j < (int)dim; j++) {
-            data[j] = (float)(i * (int)dim + j) / 10.0f;
-        }
-        GV_Vector *vec = vector_create_from_data(dim, data);
-        ASSERT(vec != NULL);
-        ASSERT(lsh_insert(index, vec) == 0);
-    }
+    ASSERT(insert_ramps(index, 5) == 0);
 
     ASSERT(lsh_count(index) == 5);
 
@@ -156,15 +141,11 @@ static int test_lsh_delete(void) {
 
 static int test_lsh_update(void) {
     const size_t dim = 8;
-    GV_LSHConfig config = {0};
-    config.num_tables = 4;
-    config.num_hash_bits = 8;
-    config.seed = 42;
 
     GV_SoAStorage *storage = soa_storage_create(dim, 0);
     ASSERT(storage != NULL);
 
-    void *index = lsh_create(dim, &config, storage);
+    void *index = lsh_create(dim, &CONFIG, storage);
     ASSERT(index != NULL);
 
     float data[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
@@ -192,15 +173,10 @@ static int test_lsh_db_integration(void) {
         return 0;
     }
 
-    for (int i = 0; i < 20; i++) {
-        float data[8];
-        for (int j = 0; j < (int)dim; j++) {
-            data[j] = (float)(i * (int)dim + j) / 10.0f;
-        }
-        ASSERT(db_add_vector(db, data, dim) == 0);
-    }
+    ASSERT(add_ramps(db, 20) == 0);
 
-    float query[8] = {0.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
+    float query[8];
+    ramp(query, 0);
     GV_SearchResult results[5];
     memset(results, 0, sizeof(results));
     int count = db_search(db, query, 5, results, GV_DISTANCE_EUCLIDEAN);
@@ -229,13 +205,7 @@ static int test_lsh_save_load(void) {
         return 0;
     }
 
-    for (int i = 0; i < 10; i++) {
-        float data[8];
-        for (int j = 0; j < (int)dim; j++) {
-            data[j] = (float)(i * (int)dim + j) / 10.0f;
-        }
-        ASSERT(db_add_vector(db, data, dim) == 0);
-    }
+    ASSERT(add_ramps(db, 10) == 0);
 
     ASSERT(db_save(db, filepath) == 0);
     db_close(db);
@@ -243,7 +213,8 @@ static int test_lsh_save_load(void) {
     GV_Database *db2 = db_open(filepath, dim, GV_INDEX_TYPE_LSH);
     ASSERT(db2 != NULL);
 
-    float query[8] = {0.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
+    float query[8];
+    ramp(query, 0);
     GV_SearchResult results[5];
     memset(results, 0, sizeof(results));
     int count = db_search(db2, query, 5, results, GV_DISTANCE_EUCLIDEAN);
@@ -267,14 +238,13 @@ static int test_lsh_metadata_filter(void) {
 
     for (int i = 0; i < 10; i++) {
         float data[8];
-        for (int j = 0; j < (int)dim; j++) {
-            data[j] = (float)(i * (int)dim + j) / 10.0f;
-        }
+        ramp(data, i);
         const char *value = (i % 2 == 0) ? "even" : "odd";
         ASSERT(db_add_vector_with_metadata(db, data, dim, "category", value) == 0);
     }
 
-    float query[8] = {0.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
+    float query[8];
+    ramp(query, 0);
     GV_SearchResult results[10];
     memset(results, 0, sizeof(results));
     int count = db_search_filtered(db, query, 5, results, GV_DISTANCE_EUCLIDEAN,
