@@ -6832,7 +6832,12 @@ class VacuumStats:
 
 @_guard_methods("stop_auto")
 class VacuumManager(_Closeable, handle="_mgr", free="gv_vacuum_destroy"):
-    def __init__(self, db: "Database | CData", config: Optional[VacuumConfig] = None):
+    def __init__(self, db: "Database | CData | None" = None, config: Optional[VacuumConfig] = None, *,
+                 db_ptr: "Database | CData | None" = None):
+        """``db_ptr`` is the former name of ``db``."""
+        db = db_ptr if db is None else db
+        if db is None:
+            raise TypeError("VacuumManager needs a database")
         c_cfg = ffi.new("GV_VacuumConfig *")
         lib.gv_vacuum_config_init(c_cfg)
         if config:

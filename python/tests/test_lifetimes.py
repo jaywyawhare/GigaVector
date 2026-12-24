@@ -774,6 +774,19 @@ class TestOldCallers(LifetimeCase):
         for other in object(), Slotted():
             gv.ContextGraph(gv.ContextGraphConfig(llm=other, embedding_service=other)).close()
 
+    def test_vacuum_keyword(self) -> None:
+        self.survive("""
+            db = database()
+            for vacuum in gv.VacuumManager(db_ptr=db), gv.VacuumManager(db_ptr=db._db), gv.VacuumManager(db=db):
+                assert vacuum.get_fragmentation() == 0.0
+            try:
+                gv.VacuumManager()
+            except TypeError:
+                pass
+            else:
+                raise SystemExit("a vacuum without a database")
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()
