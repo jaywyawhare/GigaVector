@@ -61,7 +61,7 @@ GV_DiskANNIndex *diskann_create(size_t dimension, const GV_DiskANNConfig *config
 void diskann_destroy(GV_DiskANNIndex *index);
 
 /**
- * @brief Perform the operation.
+ * @brief Build the graph over @p count row-major vectors on one thread.
  *
  * @param index Index instance.
  * @param data Input data buffer.
@@ -87,7 +87,7 @@ int diskann_build(GV_DiskANNIndex *index, const float *data, size_t count, size_
 int diskann_build_parallel(GV_DiskANNIndex *index, const float *data, size_t count,
                            size_t dimension, size_t num_threads);
 /**
- * @brief Perform the operation.
+ * @brief Insert one vector.
  *
  * @param index Index instance.
  * @param data Input data buffer.

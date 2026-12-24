@@ -39,15 +39,6 @@ static void generate_random_batch(float *data, size_t count, size_t dim) {
     }
 }
 
-static float brute_force_l2(const float *a, const float *b, size_t dim) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < dim; i++) {
-        float d = a[i] - b[i];
-        sum += d * d;
-    }
-    return sqrtf(sum);
-}
-
 static int test_diskann_config_init(void) {
     GV_DiskANNConfig config;
     memset(&config, 0xFF, sizeof(config));
@@ -239,20 +230,9 @@ static int test_diskann_recall(void) {
         size_t qi = (q * 7) % LARGE_COUNT;
         memcpy(query, &data[qi * LARGE_DIM], LARGE_DIM * sizeof(float));
 
-        size_t exact_idx[LARGE_COUNT];
-        float exact_dist[LARGE_COUNT];
-        for (size_t i = 0; i < LARGE_COUNT; i++) {
-            exact_idx[i] = i;
-            exact_dist[i] = brute_force_l2(query, &data[i * LARGE_DIM], LARGE_DIM);
-        }
-        for (size_t i = 0; i < k && i < LARGE_COUNT; i++) {
-            size_t min_j = i;
-            for (size_t j = i + 1; j < LARGE_COUNT; j++) {
-                if (exact_dist[j] < exact_dist[min_j]) min_j = j;
-            }
-            size_t ti = exact_idx[i]; exact_idx[i] = exact_idx[min_j]; exact_idx[min_j] = ti;
-            float td = exact_dist[i]; exact_dist[i] = exact_dist[min_j]; exact_dist[min_j] = td;
-        }
+        size_t exact_idx[16];
+        float exact_dist[16];
+        gv_test_nearest_l2(data, LARGE_COUNT, LARGE_DIM, query, k, exact_dist, exact_idx);
 
         GV_DiskANNResult results[16];
         memset(results, 0, sizeof(results));
@@ -390,20 +370,9 @@ static int test_diskann_ooc_recall(void) {
         size_t qi = (q * 7) % LARGE_COUNT;
         memcpy(query, &data[qi * LARGE_DIM], LARGE_DIM * sizeof(float));
 
-        size_t exact_idx[LARGE_COUNT];
-        float exact_dist[LARGE_COUNT];
-        for (size_t i = 0; i < LARGE_COUNT; i++) {
-            exact_idx[i] = i;
-            exact_dist[i] = brute_force_l2(query, &data[i * LARGE_DIM], LARGE_DIM);
-        }
-        for (size_t i = 0; i < k && i < LARGE_COUNT; i++) {
-            size_t min_j = i;
-            for (size_t j = i + 1; j < LARGE_COUNT; j++) {
-                if (exact_dist[j] < exact_dist[min_j]) min_j = j;
-            }
-            size_t ti = exact_idx[i]; exact_idx[i] = exact_idx[min_j]; exact_idx[min_j] = ti;
-            float td = exact_dist[i]; exact_dist[i] = exact_dist[min_j]; exact_dist[min_j] = td;
-        }
+        size_t exact_idx[16];
+        float exact_dist[16];
+        gv_test_nearest_l2(data, LARGE_COUNT, LARGE_DIM, query, k, exact_dist, exact_idx);
 
         GV_DiskANNResult results[16];
         memset(results, 0, sizeof(results));
@@ -647,28 +616,20 @@ static int test_diskann_legacy_layout_separate_graph(void) {
     ASSERT(diskann_save(idx, save_path) == 0, "legacy save failed");
     diskann_destroy(idx);
 
-    FILE *f = fopen(save_path, "rb");
-    ASSERT(f != NULL, "open saved index");
-    fseek(f, 0, SEEK_END);
-    long len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    unsigned char *buf = (unsigned char *)malloc((size_t)len);
-    ASSERT(buf && fread(buf, 1, (size_t)len, f) == (size_t)len, "read saved index");
-    fclose(f);
+    size_t len;
+    unsigned char *buf = gv_test_read_file(save_path, &len);
+    ASSERT(buf, "read saved index");
     const size_t layout_off = 4 + 4 + 8 * 3 + 4 + 8 * 4 + 4 + 4;
     uint32_t v3 = 3;
     memcpy(buf + 4, &v3, sizeof(v3));
-    f = fopen(save_path, "wb");
+    FILE *f = fopen(save_path, "wb");
     ASSERT(f != NULL, "rewrite saved index");
     fwrite(buf, 1, layout_off, f);
-    fwrite(buf + layout_off + 4, 1, (size_t)len - layout_off - 4, f);
+    fwrite(buf + layout_off + 4, 1, len - layout_off - 4, f);
     fclose(f);
     free(buf);
 
-    f = fopen(legacy_path, "wb");
-    ASSERT(f != NULL, "create legacy data file");
-    for (size_t i = 0; i < SEP_COUNT; i++) fwrite(&data[i * SEP_DIM], sizeof(float), SEP_DIM, f);
-    fclose(f);
+    ASSERT(gv_test_write_file(legacy_path, data, SEP_COUNT * SEP_DIM * sizeof(float)) == 0, "create legacy data file");
 
     GV_DiskANNConfig lcfg;
     diskann_config_init(&lcfg);
@@ -982,18 +943,9 @@ static int test_diskann_parallel_build(void) {
         float query[LARGE_DIM];
         size_t qi = (q * 7) % LARGE_COUNT;
         memcpy(query, &data[qi * LARGE_DIM], LARGE_DIM * sizeof(float));
-        size_t exact_idx[LARGE_COUNT];
-        float exact_dist[LARGE_COUNT];
-        for (size_t i = 0; i < LARGE_COUNT; i++) {
-            exact_idx[i] = i;
-            exact_dist[i] = brute_force_l2(query, &data[i * LARGE_DIM], LARGE_DIM);
-        }
-        for (size_t i = 0; i < k; i++) {
-            size_t m = i;
-            for (size_t j = i + 1; j < LARGE_COUNT; j++) if (exact_dist[j] < exact_dist[m]) m = j;
-            size_t ti = exact_idx[i]; exact_idx[i] = exact_idx[m]; exact_idx[m] = ti;
-            float td = exact_dist[i]; exact_dist[i] = exact_dist[m]; exact_dist[m] = td;
-        }
+        size_t exact_idx[16];
+        float exact_dist[16];
+        gv_test_nearest_l2(data, LARGE_COUNT, LARGE_DIM, query, k, exact_dist, exact_idx);
         GV_DiskANNResult r[16];
         memset(r, 0, sizeof(r));
         int found = diskann_search(idx, query, LARGE_DIM, k, r);
@@ -1080,6 +1032,15 @@ static int test_diskann_filtered_search(void) {
         ASSERT(gv_id_bitmap_contains(allowed, (uint64_t)results[i].index),
                "every result is in the allow-set");
     }
+    ASSERT(found == 10, "a full result");
+    size_t nearer = 0;
+    for (size_t i = 0; i < LARGE_COUNT; i += 5) {
+        float d = 0.0f;
+        for (size_t j = 0; j < LARGE_DIM; j++)
+            d += (query[j] - data[i * LARGE_DIM + j]) * (query[j] - data[i * LARGE_DIM + j]);
+        nearer += sqrtf(d) < results[9].distance * 0.9999f;
+    }
+    ASSERT(nearer <= 10, "at most one allowed row nearer than the last result is missing");
 
     gv_id_bitmap_free(allowed);
     diskann_destroy(idx);
@@ -1226,8 +1187,7 @@ static int test_diskann_clustered_recall(void) {
     ASSERT(idx != NULL, "create failed");
 
     float *data = (float *)malloc((size_t)CL_COUNT * CL_DIM * sizeof(float));
-    float *dist = (float *)malloc(CL_COUNT * sizeof(float));
-    ASSERT(data && dist, "alloc");
+    ASSERT(data, "alloc");
     float centres[CL_CLUSTERS][CL_DIM];
     rng_state = 1234;
     for (int c = 0; c < CL_CLUSTERS; c++)
@@ -1243,14 +1203,9 @@ static int test_diskann_clustered_recall(void) {
         float query[CL_DIM];
         size_t base = ((size_t)q * 61u) % CL_COUNT;
         for (int j = 0; j < CL_DIM; j++) query[j] = data[base * CL_DIM + j] + 0.5f * rand_gauss();
-        for (size_t i = 0; i < CL_COUNT; i++) dist[i] = brute_force_l2(query, &data[i * CL_DIM], CL_DIM);
         size_t truth[10];
-        for (size_t r = 0; r < k; r++) {
-            size_t best = 0;
-            for (size_t i = 1; i < CL_COUNT; i++) if (dist[i] < dist[best]) best = i;
-            truth[r] = best;
-            dist[best] = INFINITY;
-        }
+        float dist[10];
+        gv_test_nearest_l2(data, CL_COUNT, CL_DIM, query, k, dist, truth);
         GV_DiskANNResult res[10];
         int found = diskann_search(idx, query, CL_DIM, k, res);
         for (int r = 0; r < found; r++)
@@ -1261,7 +1216,6 @@ static int test_diskann_clustered_recall(void) {
     fprintf(stderr, "  clustered recall@10 = %.3f\n", recall);
     ASSERT(recall >= 0.9, "clustered recall@10 >= 0.9 at the default beam");
 
-    free(dist);
     free(data);
     diskann_destroy(idx);
     remove(path);

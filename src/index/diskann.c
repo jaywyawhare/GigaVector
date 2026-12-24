@@ -68,6 +68,7 @@ static ssize_t pwrite(int fd, const void *buf, size_t count, long long offset) {
 #include "core/io_batch.h"
 #include "core/utils.h"
 #include "core/atomic_file.h"
+#include "core/scope.h"
 #include "search/distance.h"
 
 #define DISKANN_MAGIC           0x44414E4E
@@ -78,12 +79,10 @@ static ssize_t pwrite(int fd, const void *buf, size_t count, long long offset) {
 #define DISKANN_DEFAULT_BUILD_BW  128
 #define DISKANN_DEFAULT_SEARCH_BW 64
 #define DISKANN_DEFAULT_CACHE_MB  256
-#define DISKANN_DEFAULT_SECTOR    GV_DISK_SECTOR_SIZE_DEFAULT
 #define DISKANN_ENTRY_SEEDS       96  /**< Evenly strided extra entry points; one medoid strands queries on clustered data. */
 #define DISKANN_PQ_MAX_AUTO_M     128 /**< Auto PQ uses dim/2 sub-quantizers, capped here. */
 #define DISKANN_MAX_DEGREE_LIMIT  65536
 #define DISKANN_BUILD_SEED        0x9E3779B97F4A7C15ULL
-#define DISKANN_PQ_NBITS          8
 #define DISKANN_PQ_KSUB           256
 #define DISKANN_INITIAL_CAPACITY  1024
 #define DISKANN_STAT_ADD(field, n) atomic_fetch_add_explicit(&(field), (uint64_t)(n), memory_order_relaxed)
@@ -91,6 +90,11 @@ static ssize_t pwrite(int fd, const void *buf, size_t count, long long offset) {
 #ifndef DISKANN_IO_BEAM
 #define DISKANN_IO_BEAM 4
 #endif
+
+#define DISKANN_SCAN_ROWS 4096u
+#define DISKANN_SCAN_BATCH 64u
+#define DISKANN_SPARSE_SHARE 0.5
+#define DISKANN_FEW_FOUND 4u
 
 typedef struct {
     size_t m;
@@ -250,7 +254,7 @@ static size_t diskann_compute_medoid(const float *data, size_t count, size_t dim
 static int diskann_greedy_search(const GV_DiskANNIndex *index, const float *query,
                                   const float *exact_data, size_t beam_width, size_t *visited,
                                   DiskANN_ExactOut *exact, size_t *visited_count, size_t max_visited,
-                                  const GV_IdBitmap *allowed);
+                                  const GV_IdBitmap *allowed, size_t *expanded);
 static void diskann_robust_prune(GV_DiskANNIndex *index, size_t node_id, const float *data,
                                   size_t *candidates, float *distances, size_t cand_count);
 
@@ -1275,12 +1279,13 @@ static uint32_t *diskann_visit_begin(size_t n, uint32_t *epoch) {
  * @brief Beam search from the medoid plus strided seed nodes; deleted nodes route but are not reported.
  * @param exact_data Every vector in RAM (row-major), or NULL.
  * @param visited Receives up to @p max_visited live (and allowed) ids in expansion order.
+ * @param expanded Receives the number of nodes expanded; may be NULL.
  * @return 0 on success, -1 on allocation failure.
  */
 static int diskann_greedy_search(const GV_DiskANNIndex *index, const float *query,
                                   const float *exact_data, size_t beam_width, size_t *visited,
                                   DiskANN_ExactOut *exact, size_t *visited_count, size_t max_visited,
-                                  const GV_IdBitmap *allowed) {
+                                  const GV_IdBitmap *allowed, size_t *expanded) {
     *visited_count = 0;
     if (index->count == 0) return 0;
 
@@ -1357,7 +1362,7 @@ static int diskann_greedy_search(const GV_DiskANNIndex *index, const float *quer
         diskann_cand_insert(candidates, &cand_count, keep, id, d);
     }
 
-    size_t result_count = 0;
+    size_t result_count = 0, scored = cand_count, opened = 0;
 
     while (result_count < max_visited) {
         size_t picks[DISKANN_IO_BEAM];
@@ -1368,6 +1373,7 @@ static int diskann_greedy_search(const GV_DiskANNIndex *index, const float *quer
             picks[np++] = candidates[i].index;
         }
         if (np == 0) break;
+        opened += np;
 
         size_t pick_counts[DISKANN_IO_BEAM];
         const uint32_t *disk_nbrs[DISKANN_IO_BEAM] = {0};
@@ -1415,11 +1421,14 @@ static int diskann_greedy_search(const GV_DiskANNIndex *index, const float *quer
                 }
                 nf = w;
             }
+            scored += nf;
             for (size_t i = 0; i < nf; i++) diskann_cand_insert(candidates, &cand_count, keep, fresh[i], fdist[i]);
         }
     }
 
+    gv_search_work_add(lut ? 0 : scored, lut ? scored : 0);
     *visited_count = result_count;
+    if (expanded) *expanded = opened;
     gv_free(scratch);
     return 0;
 }
@@ -1845,7 +1854,7 @@ static void *diskann_build_worker(void *arg) {
             size_t node = w->order[w->base + r], visited = 0;
             if (diskann_greedy_search(index, &w->data[node * w->dimension], w->data,
                                       index->build_beam_width, &w->results[r * w->max_results], NULL,
-                                      &visited, w->max_results, NULL) != 0) {
+                                      &visited, w->max_results, NULL, NULL) != 0) {
                 visited = 0;
             }
             w->vcounts[r] = visited;
@@ -1995,8 +2004,7 @@ static int diskann_build_locked(GV_DiskANNIndex *index, const float *data, size_
     index->medoid = diskann_compute_medoid(data, count, dimension);
 
     size_t pq_dim = index->pq_dim;
-    if (diskann_pq_train(&index->pq, data, count, dimension, pq_dim, num_threads) != 0) {
-    }
+    (void)diskann_pq_train(&index->pq, data, count, dimension, pq_dim, num_threads);
 
     if (index->pq.trained) {
         if (diskann_codes_reserve(index, index->capacity) != 0) return -1;
@@ -2058,7 +2066,7 @@ static int diskann_build_locked(GV_DiskANNIndex *index, const float *data, size_
             size_t i = order[r];
             size_t visited_count = 0;
             if (diskann_greedy_search(index, &data[i * dimension], data, index->build_beam_width,
-                                      search_results, NULL, &visited_count, max_results, NULL) != 0) {
+                                      search_results, NULL, &visited_count, max_results, NULL, NULL) != 0) {
                 continue;
             }
             diskann_build_link_node(index, data, dimension, i,
@@ -2154,7 +2162,7 @@ static int diskann_insert_locked(GV_DiskANNIndex *index, const float *data, size
 
     size_t visited_count = 0;
     diskann_greedy_search(index, data, NULL, index->build_beam_width,
-                           search_results, NULL, &visited_count, max_results, NULL);
+                           search_results, NULL, &visited_count, max_results, NULL, NULL);
 
     size_t valid_count = 0;
     for (size_t vi = 0; vi < visited_count; vi++) {
@@ -2305,6 +2313,80 @@ static long diskann_rerank(GV_DiskANNIndex *index, const float *query, GV_Distan
     return (long)out;
 }
 
+/** State of one pass over the codes of an allow-list. */
+typedef struct {
+    const GV_DiskANNIndex *index;
+    const float *lut;
+    DiskANN_Candidate *best;    /**< Ascending by distance. */
+    size_t n;
+    size_t cap;
+    size_t ids[DISKANN_SCAN_BATCH];
+    size_t pending;
+    size_t scored;
+} DiskANN_CodeScan;
+
+/** @brief Measure the pending ids of @p s on their codes. */
+static void diskann_code_scan_flush(DiskANN_CodeScan *s) {
+    float d[DISKANN_SCAN_BATCH];
+    if (s->pending == 0) return;
+    diskann_pq_lut_distance_batch(&s->index->pq, s->lut, s->index->pq_codes, s->ids, s->pending, d);
+    for (size_t i = 0; i < s->pending; i++) {
+        if (s->n < s->cap || d[i] < s->best[s->n - 1].distance) diskann_cand_insert(s->best, &s->n, s->cap, s->ids[i], d[i]);
+    }
+    s->scored += s->pending;
+    s->pending = 0;
+}
+
+static int diskann_code_scan_visit(uint64_t id, void *ctx) {
+    DiskANN_CodeScan *s = (DiskANN_CodeScan *)ctx;
+    if (id >= s->index->count || s->index->nodes[id].deleted) return 0;
+    s->ids[s->pending++] = (size_t)id;
+    if (s->pending == DISKANN_SCAN_BATCH) diskann_code_scan_flush(s);
+    return 0;
+}
+
+/** @brief Write the @p cap allowed ids nearest @p query by code to @p out; the count, or -1 on OOM. */
+static long diskann_scan_allowed_codes(const GV_DiskANNIndex *index, const float *query,
+                                       const GV_IdBitmap *allowed, size_t *out, size_t cap) {
+    DiskANN_CodeScan s = { .index = index, .cap = cap };
+    float *lut = (float *)gv_alloc(index->pq.m * index->pq.ksub * sizeof(float));
+    s.best = (DiskANN_Candidate *)gv_alloc((cap + 1) * sizeof(*s.best));
+    long n = -1;
+    if (lut && s.best) {
+        diskann_pq_build_lut(&index->pq, query, lut);
+        s.lut = lut;
+        gv_id_bitmap_iterate(allowed, diskann_code_scan_visit, &s);
+        diskann_code_scan_flush(&s);
+        for (size_t i = 0; i < s.n; i++) out[i] = s.best[i].index;
+        gv_search_work_add(0, s.scored);
+        n = (long)s.n;
+    }
+    gv_free(lut);
+    gv_free(s.best);
+    return n;
+}
+
+typedef struct {
+    const GV_DiskANNIndex *index;
+    size_t *out;
+    size_t n;
+    size_t cap;
+} DiskANN_IdList;
+
+static int diskann_live_allowed_visit(uint64_t id, void *ctx) {
+    DiskANN_IdList *l = (DiskANN_IdList *)ctx;
+    if (l->n == l->cap) return 1;
+    if (id < l->index->count && !l->index->nodes[id].deleted) l->out[l->n++] = (size_t)id;
+    return 0;
+}
+
+/** @brief Write the live allowed ids to @p out; returns how many. */
+static size_t diskann_live_allowed(const GV_DiskANNIndex *index, const GV_IdBitmap *allowed, size_t *out, size_t cap) {
+    DiskANN_IdList l = { .index = index, .out = out, .cap = cap };
+    gv_id_bitmap_iterate(allowed, diskann_live_allowed_visit, &l);
+    return l.n;
+}
+
 static int diskann_search_locked(const GV_DiskANNIndex *index, const float *query, size_t dimension,
                        size_t k, GV_DiskANNResult *results, size_t beam_width,
                        const GV_IdBitmap *allowed, GV_DistanceType metric) {
@@ -2326,11 +2408,40 @@ static int diskann_search_locked(const GV_DiskANNIndex *index, const float *quer
     DiskANN_ExactOut ex = { (float *)(void *)(visited + max_visited), metric };
     DiskANN_ExactOut *exp = index->graph_colocated && index->graph_flushed ? &ex : NULL;
 
-    size_t visited_count = 0;
-    if (diskann_greedy_search(index, query, NULL, beam,
-                               visited, exp, &visited_count, max_visited, allowed) != 0) {
+    size_t visited_count = 0, expanded = 0;
+    uint64_t card = allowed ? gv_id_bitmap_cardinality(allowed) : 0;
+    int coded = index->pq.trained && index->pq_codes != NULL;
+    double expect = 2.0 * (double)beam * (double)card / (double)index->count;
+    int scan = allowed && coded && (card <= DISKANN_SCAN_ROWS || expect < 2.0 * (double)k);
+    if (!scan && diskann_greedy_search(index, query, NULL, beam, visited, exp, &visited_count, max_visited,
+                                       allowed, &expanded) != 0) {
         gv_free(visited);
         return -1;
+    }
+    if (!scan && allowed) {
+        scan = visited_count < k ? visited_count < card
+                                 : coded && visited_count < DISKANN_FEW_FOUND * k && (double)visited_count < DISKANN_SPARSE_SHARE * (double)expanded *
+                                                                        (double)card / (double)index->count;
+    }
+    if (scan) {
+        size_t cap = beam > 4 * k ? beam : 4 * k;
+        if (!coded || cap > card) cap = (size_t)card;
+        exp = NULL;
+        if (cap > max_visited) {
+            size_t *grown = (size_t *)gv_realloc(visited, cap * sizeof(size_t));
+            if (!grown) {
+                gv_free(visited);
+                return -1;
+            }
+            visited = grown;
+        }
+        long n = coded ? diskann_scan_allowed_codes(index, query, allowed, visited, cap)
+                       : (long)diskann_live_allowed(index, allowed, visited, cap);
+        if (n < 0) {
+            gv_free(visited);
+            return -1;
+        }
+        visited_count = (size_t)n;
     }
 
     DiskANN_Candidate *refined = (DiskANN_Candidate *)gv_alloc((visited_count + 1) * sizeof(DiskANN_Candidate));
@@ -2342,6 +2453,7 @@ static int diskann_search_locked(const GV_DiskANNIndex *index, const float *quer
         return -1;
     }
     size_t refined_count = (size_t)scored;
+    gv_search_work_add(refined_count, 0);
 
     qsort(refined, refined_count, sizeof(DiskANN_Candidate), diskann_cand_compare);
 
@@ -2380,7 +2492,7 @@ static int diskann_range_search_locked(const GV_DiskANNIndex *index, const float
     DiskANN_ExactOut ex = { (float *)(void *)(visited + max_visited), metric };
     DiskANN_ExactOut *exp = index->graph_colocated && index->graph_flushed ? &ex : NULL;
     size_t visited_count = 0;
-    if (diskann_greedy_search(index, query, NULL, beam, visited, exp, &visited_count, max_visited, NULL) != 0) {
+    if (diskann_greedy_search(index, query, NULL, beam, visited, exp, &visited_count, max_visited, NULL, NULL) != 0) {
         gv_free(visited);
         return -1;
     }
@@ -2428,7 +2540,7 @@ static int diskann_update_locked(GV_DiskANNIndex *index, size_t id, const float 
     if (!sr || !sd || !vb) { gv_free(vb); gv_free(sd); gv_free(sr); return -1; }
 
     size_t vc = 0;
-    diskann_greedy_search(index, data, NULL, index->build_beam_width, sr, NULL, &vc, max_results, NULL);
+    diskann_greedy_search(index, data, NULL, index->build_beam_width, sr, NULL, &vc, max_results, NULL, NULL);
     size_t valid = 0;
     for (size_t i = 0; i < vc; i++) {
         if (sr[i] == id || index->nodes[sr[i]].deleted) continue;
@@ -3006,11 +3118,7 @@ fail:
 }
 
 int diskann_build(GV_DiskANNIndex *index, const float *data, size_t count, size_t dimension) {
-    if (!index) return -1;
-    diskann_lock(index);
-    int rc = diskann_build_locked(index, data, count, dimension, 1);
-    diskann_unlock(index);
-    return rc;
+    return diskann_build_parallel(index, data, count, dimension, 1);
 }
 
 int diskann_build_parallel(GV_DiskANNIndex *index, const float *data, size_t count,
@@ -3033,20 +3141,12 @@ int diskann_insert(GV_DiskANNIndex *index, const float *data, size_t dimension) 
 
 int diskann_search(const GV_DiskANNIndex *index, const float *query, size_t dimension,
                    size_t k, GV_DiskANNResult *results) {
-    if (!index) return -1;
-    diskann_rdlock(index);
-    int rc = diskann_search_locked(index, query, dimension, k, results, 0, NULL, index->metric);
-    diskann_unlock(index);
-    return rc;
+    return diskann_search_filtered(index, query, dimension, k, results, NULL, 0);
 }
 
 int diskann_search_ex(const GV_DiskANNIndex *index, const float *query, size_t dimension,
                       size_t k, GV_DiskANNResult *results, size_t beam_width) {
-    if (!index) return -1;
-    diskann_rdlock(index);
-    int rc = diskann_search_locked(index, query, dimension, k, results, beam_width, NULL, index->metric);
-    diskann_unlock(index);
-    return rc;
+    return diskann_search_filtered(index, query, dimension, k, results, NULL, beam_width);
 }
 
 int diskann_search_filtered(const GV_DiskANNIndex *index, const float *query, size_t dimension,

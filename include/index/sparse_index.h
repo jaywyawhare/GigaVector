@@ -34,7 +34,7 @@ void sparse_index_destroy(GV_SparseIndex *index);
 /**
  * @brief Add a sparse vector to the index.
  *
- * Ownership of @p vector is transferred to the index on success.
+ * Ownership of @p vector is transferred to the index on success. The values of a repeated dimension are added up.
  *
  * @param index Sparse index; must be non-NULL.
  * @param vector Sparse vector to add; must be non-NULL.
@@ -49,7 +49,7 @@ size_t sparse_index_slot_count(const GV_SparseIndex *index);
 GV_Metadata *sparse_index_get_metadata(const GV_SparseIndex *index, size_t vector_index);
 
 /**
- * @brief Search top-k for a sparse query; results own deep copies of their sparse vectors.
+ * @brief Exact top-k for a sparse query, ties by lower id; results own deep copies of their sparse vectors.
  *
  * @param index Sparse index; must be non-NULL.
  * @param query Sparse query vector; must be non-NULL.
