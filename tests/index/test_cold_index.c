@@ -391,6 +391,13 @@ static void test_faults(void) {
     gv_test_rmrf(root);
 }
 
+/** @brief 1 when @p a and @p b hold the same @p n hits, padding aside. */
+static int same_hits(const GV_ColdHit *a, const GV_ColdHit *b, size_t n) {
+    size_t i = 0;
+    while (i < n && a[i].id == b[i].id && a[i].distance == b[i].distance) i++;
+    return i == n;
+}
+
 static void test_cache(void) {
     char root[512], cache[600], path[700];
     gv_test_mkdtemp(root, sizeof(root), "coldk");
@@ -410,7 +417,7 @@ static void test_cache(void) {
     GV_ColdStats st;
     ASSERT(cold_index_search(ci, rows, K, h, &st) == K && st.round_trips == 3, "first query goes to the store");
     ASSERT(cold_index_search(ci, rows, K, h2, &st) == K && st.round_trips == 0 && st.bytes_cached > 0 &&
-               memcmp(h, h2, sizeof(h)) == 0, "the same query is then served locally");
+               same_hits(h, h2, K), "the same query is then served locally");
     ASSERT(cold_index_warm(ci, 0) == 0, "warm");
     cold_index_close(ci);
     ci = cold_index_open(os, "k", &cfg, NULL);
