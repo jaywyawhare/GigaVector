@@ -10,6 +10,9 @@ from setuptools.command.build_py import build_py
 from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
 from setuptools.command.sdist import sdist as _sdist
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+import build_ffi  # noqa: E402
+
 _CSRC_DIR = Path(__file__).resolve().parent / "_csrc"
 
 
@@ -144,11 +147,13 @@ class BuildPyWithMake(build_py):
         package_lib_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(lib_path, package_lib_path)
         self.announce(f"Copied {lib_path} -> {package_lib_path}", level=3)
+        build_ffi.build(pkg_dir, pkg_dir / _COMPILED_FFI)
 
         super().run()
 
 
-_PREBUILT_LIBS = ("libGigaVector.so", "libGigaVector.dylib", "GigaVector.dll")
+_COMPILED_FFI = "_ffi_abi.py"
+_PREBUILT_LIBS = ("libGigaVector.so", "libGigaVector.dylib", "GigaVector.dll", _COMPILED_FFI)
 
 
 class sdist(_sdist):

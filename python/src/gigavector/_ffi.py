@@ -3,18 +3,14 @@ from __future__ import annotations
 
 import os
 import sys
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING
-
-from cffi import FFI
 
 if TYPE_CHECKING:
     from cffi import FFI as FFIType
 
-ffi: FFIType = FFI()
-
-ffi.cdef(
-    """
+CDEF = """
 typedef long long time_t;
 
 typedef struct GV_AllocStats {
@@ -3644,7 +3640,23 @@ const char *gv_build_features(void);
 
 void gv_free(void *ptr);
 """
-)
+
+
+def _make_ffi() -> "FFIType":
+    """The bindings a wheel ships compiled (tools/build_ffi.py), or CDEF parsed here when they are absent or stale."""
+    try:
+        from . import _ffi_abi
+        if _ffi_abi.CDEF_CRC == zlib.crc32(CDEF.encode()):
+            return _ffi_abi.ffi
+    except ImportError:
+        pass
+    from cffi import FFI
+    parsed = FFI()
+    parsed.cdef(CDEF)
+    return parsed
+
+
+ffi: "FFIType" = _make_ffi()
 
 
 _DLL_DIR_HANDLES = []

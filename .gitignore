@@ -82,6 +82,7 @@ python/build/
 
 # Native artifacts copied into Python package during local builds
 python/src/gigavector/libGigaVector.so
+python/src/gigavector/_ffi_abi.py
 python/src/gigavector/libGigaVector.a
 
 # Sanitizer / test run logs and scratch artifacts

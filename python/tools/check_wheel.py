@@ -18,6 +18,9 @@ def main() -> int:
     if "site-packages" not in where.parts:
         print("FAIL: this is not an installed wheel")
         return 1
+    if "gigavector._ffi_abi" not in sys.modules:
+        print("FAIL: the wheel has no compiled bindings; every import parses them")
+        return 1
     missing = REQUIRED - build_features()
     if missing:
         print(f"FAIL: the library was built without {', '.join(sorted(missing))}")

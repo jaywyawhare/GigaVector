@@ -1,5 +1,7 @@
 import os
+import pathlib
 import pickle
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,7 @@ try:
 except ImportError:
     np = None
 
+import gigavector
 from gigavector import (
     Database,
     DistanceType,
@@ -20,6 +23,14 @@ from gigavector import (
     Vector,
 )
 from gigavector.dashboard.backend.server import DashboardServer
+
+
+def _lib_path():
+    """The library the bindings under test loaded."""
+    names = ("libGigaVector.dylib", "libGigaVector.so")
+    build = pathlib.Path(__file__).resolve().parents[2] / "build" / "lib"
+    found = [d / n for d in (pathlib.Path(gigavector.__file__).parent, build) for n in names if (d / n).exists()]
+    return os.environ.get("GIGAVECTOR_LIB") or str(found[0])
 
 
 class TestAPI(unittest.TestCase):
@@ -218,13 +229,48 @@ class TestAPI(unittest.TestCase):
     def test_finalizer_inside_the_cffi_lock_does_not_deadlock(self):
         """The garbage collector may finalize an object while cffi holds its lock to parse a type."""
         code = (
+            "import contextlib\n"
             "from gigavector import GraphDB\n"
             "from gigavector._ffi import ffi\n"
             "g = GraphDB()\n"
-            "with ffi._lock:\n"
+            "with getattr(ffi, '_lock', contextlib.nullcontext()):\n"
             "    del g\n"
         )
         subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+    @unittest.skipIf(sys.platform == "win32", "the copied package would not find the DLLs next to the library")
+    def test_compiled_bindings(self):
+        """The bindings a wheel ships behave as the parsed ones, and are ignored once CDEF changes."""
+        python = pathlib.Path(__file__).resolve().parent.parent
+        tool, package = python / "tools" / "build_ffi.py", python / "src" / "gigavector"
+        if not tool.exists() or not (package / "_ffi.py").exists():
+            self.skipTest("not a source checkout")
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = pathlib.Path(tmp) / "gigavector"
+            shutil.copytree(package, copy, ignore=shutil.ignore_patterns("*.so", "*.dylib", "*.dll", "__pycache__"))
+            subprocess.run([sys.executable, str(tool), str(copy / "_ffi_abi.py")], check=True, timeout=120,
+                           stdout=subprocess.DEVNULL)
+            code = (
+                "import sys, gigavector as g\n"
+                "from gigavector._ffi import ffi\n"
+                "with g.Database.open(None, 2, g.IndexType.FLAT) as db:\n"
+                "    db.add_vector([1.0, 2.0], {'k': 'v'}, id='a')\n"
+                "    hit = db.search([1.0, 2.0], 1)[0]\n"
+                "    assert (hit.point_id, hit.vector.data, hit.distance) == ('a', [1.0, 2.0], 0.0)\n"
+                "assert 'pycparser' not in sys.modules or 'stale' in sys.argv\n"
+                "print(hasattr(ffi, 'cdef'), sorted((t, ffi.sizeof(t)) for t in ffi.list_types()[0]\n"
+                "      if ffi.typeof(t).kind == 'struct' and ffi.typeof(t).fields is not None))\n"
+            )
+            env = {**os.environ, "PYTHONPATH": tmp, "GIGAVECTOR_LIB": _lib_path()}
+            run = [sys.executable, "-c", code]
+            compiled = subprocess.run(run, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            with open(copy / "_ffi_abi.py", "a") as f:
+                f.write("CDEF_CRC += 1\n")
+            parsed = subprocess.run([*run, "stale"], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(parsed.returncode, 0, parsed.stderr)
+            self.assertIn("GV_SearchResult", compiled.stdout)
+            self.assertEqual(compiled.stdout.replace("False", "True", 1), parsed.stdout)
 
 
 if __name__ == "__main__":

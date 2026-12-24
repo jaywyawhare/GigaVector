@@ -1,5 +1,6 @@
 include README.md
 include LICENCE.md
+include tools/build_ffi.py
 recursive-include tests *.py
 include _csrc/CMakeLists.txt
 include _csrc/Makefile
