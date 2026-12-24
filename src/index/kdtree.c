@@ -385,6 +385,22 @@ typedef struct {
 
 GV_HEAP_DEFINE(kd_hits, GV_KDHit)
 
+static int kd_hit_cmp(const void *a, const void *b) {
+    const GV_KDHit *x = (const GV_KDHit *)a, *y = (const GV_KDHit *)b;
+    return x->dist != y->dist ? (x->dist > y->dist) - (x->dist < y->dist) : (x->id > y->id) - (x->id < y->id);
+}
+
+/** @brief Store the @p n hits as the results, nearest first and by row among equals. */
+static void kd_store_hits(GV_KNNContext *ctx, GV_KDHit *hits, size_t n) {
+    qsort(hits, n, sizeof(*hits), kd_hit_cmp);
+    for (size_t i = 0; i < n; ++i) {
+        ctx->results[i].vector = NULL;
+        ctx->results[i].distance = hits[i].dist;
+        ctx->results[i].id = hits[i].id;
+    }
+    ctx->count = n;
+}
+
 #define GV_KD_SCAN_SHARE 16
 #define GV_KD_SCAN_ROWS 64
 
@@ -418,11 +434,10 @@ static int knn_search_scan(const GV_SoAStorage *storage, const GV_Vector *query,
         }
     }
     if (m > 0) kd_scan_flush(query, ctx, rows, ids, m, hits, &n, cap);
-    ctx->count = 0;
-    ctx->worst_distance = FLT_MAX;
     for (size_t i = 0; i < n; ++i)
-        knn_insert_result(ctx, hits[i].id, gv_distance_raw(soa_storage_row(storage, hits[i].id), query->data,
-                                                           storage->dimension, ctx->distance_type));
+        hits[i].dist = gv_distance_raw(soa_storage_row(storage, hits[i].id), query->data, storage->dimension,
+                                       ctx->distance_type);
+    kd_store_hits(ctx, hits, n);
     gv_free(hits);
     return 0;
 }
@@ -508,11 +523,6 @@ int kdtree_knn_search_filtered(const GV_KDNode *root, const GV_SoAStorage *stora
     return kd_finish(&ctx, storage, k, knn_search_iter(root, storage, query, &ctx));
 }
 
-static int kd_hit_cmp(const void *a, const void *b) {
-    float x = ((const GV_KDHit *)a)->dist, y = ((const GV_KDHit *)b)->dist;
-    return (x > y) - (x < y);
-}
-
 /** @brief Iterative range walk, near side before far side, keeping the nearest rows. */
 static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, const GV_Vector *query,
                              GV_KNNContext *ctx) {
@@ -546,13 +556,7 @@ static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage
         }
     }
     gv_free(st.items);
-    if (rc == 0) {
-        qsort(hits, ctx->count, sizeof(*hits), kd_hit_cmp);
-        for (size_t i = 0; i < ctx->count; ++i) {
-            ctx->results[i].distance = hits[i].dist;
-            ctx->results[i].id = hits[i].id;
-        }
-    }
+    if (rc == 0) kd_store_hits(ctx, hits, ctx->count);
     gv_free(hits);
     return rc;
 }
