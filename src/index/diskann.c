@@ -776,9 +776,6 @@ static void diskann_cache_destroy(DiskANN_Cache *root) {
 
 /**
  * @brief Write a whole buffer at a file offset, retrying short/interrupted writes.
- * @param fd File descriptor.
- * @param buf Source buffer.
- * @param len Bytes to write.
  * @param offset Absolute file offset.
  * @return 0 on success, -1 on error.
  */
@@ -795,8 +792,6 @@ static int diskann_pwrite_all(int fd, const void *buf, size_t len, long long off
 
 /**
  * @brief Read up to len bytes at a file offset, retrying interrupted reads, stopping at EOF.
- * @param fd File descriptor.
- * @param buf Destination buffer.
  * @param len Bytes requested.
  * @param offset Absolute file offset.
  * @return Bytes read (may be < len at EOF) on success, -1 on error.
@@ -842,7 +837,6 @@ static inline uint64_t diskann_node_off(const GV_DiskANNIndex *index, size_t id)
 
 /**
  * @brief Open (create if absent) the on-disk vector data file.
- * @param index Index instance.
  * @return 0 on success, -1 on error.
  */
 static int diskann_disk_open(GV_DiskANNIndex *index) {
@@ -896,7 +890,6 @@ static inline uint64_t diskann_graph_off(const GV_DiskANNIndex *index, size_t no
 
 /**
  * @brief Open the out-of-core adjacency store.
- * @param index Index instance.
  * @return 0 on success (including when out-of-core is disabled), -1 on error.
  */
 static int diskann_graph_open(GV_DiskANNIndex *index) {
@@ -928,8 +921,6 @@ static int diskann_graph_open(GV_DiskANNIndex *index) {
 
 /**
  * @brief Write one node's adjacency list to its disk slot.
- * @param index Index instance.
- * @param node_id Node position.
  * @return 0 on success, -1 on error.
  */
 static int diskann_graph_write_node(GV_DiskANNIndex *index, size_t node_id) {
@@ -953,8 +944,6 @@ static int diskann_graph_write_node(GV_DiskANNIndex *index, size_t node_id) {
 
 /**
  * @brief Read one node's adjacency list from its disk slot.
- * @param index Index instance.
- * @param node_id Node position.
  * @param slot_buf Caller-owned scratch of (1 + max_degree) uint32_t.
  * @param out_ids Caller buffer of at least max_degree ids.
  * @param out_count Receives the neighbour count (0 for an unwritten slot).
@@ -986,7 +975,6 @@ static size_t diskann_graph_read_len(const GV_DiskANNIndex *index) {
 
 /**
  * @brief Fetch several nodes' adjacency lists, those the node cache lacks in one batched read.
- * @param index Index instance (graph flushed to disk).
  * @param ids Node positions to read.
  * @param n Number of nodes (at most DISKANN_IO_BEAM).
  * @param buf Scratch of n * diskann_graph_read_len() bytes (4-byte aligned); results stay in it.
@@ -1060,7 +1048,6 @@ static inline void diskann_cand_insert(DiskANN_Candidate *c, size_t *count, size
 
 /**
  * @brief Add the back-edge node_id -> new_id to an on-disk adjacency slot.
- * @param index Index instance.
  * @param node_id Node whose slot is updated.
  * @param new_id Neighbour id to add.
  * @param slot_buf Caller-owned scratch of (1 + max_degree) uint32_t.
@@ -1112,7 +1099,6 @@ static int diskann_graph_append_neighbor(GV_DiskANNIndex *index, size_t node_id,
 
 /**
  * @brief Flush all in-RAM adjacency lists to disk and free them (neighbor_count kept).
- * @param index Index instance.
  * @return 0 on success (no-op if already flushed or out-of-core is off), -1 on error.
  */
 static int diskann_flush_graph(GV_DiskANNIndex *index) {
@@ -1132,8 +1118,6 @@ static int diskann_flush_graph(GV_DiskANNIndex *index) {
 
 /**
  * @brief Return a node's adjacency list (RAM pointer, or disk slot read into scratch).
- * @param index Index instance.
- * @param node_id Node position.
  * @param slot_buf Caller-owned uint32_t scratch (used only out-of-core).
  * @param scratch Caller buffer of at least max_degree ids (used only out-of-core).
  * @param out_count Receives the neighbour count.
@@ -1679,7 +1663,6 @@ static void diskann_unlock(const GV_DiskANNIndex *index) {
 
 /**
  * @brief Record a tombstoned slot id for reuse by a later insert.
- * @param index Index instance.
  * @param id Slot id to recycle.
  */
 static void diskann_freelist_push(GV_DiskANNIndex *index, size_t id) {
