@@ -202,7 +202,10 @@ void gv_csr_spmv(const GV_CSR *A, const double *x, double *y) {
         jobs[t].start = t * chunk;
         jobs[t].end = jobs[t].start + chunk < A->n ? jobs[t].start + chunk : A->n;
         if (t == nthreads - 1) continue;
-        pthread_create(&threads[t], NULL, csr_spmv_worker, &jobs[t]);
+        if (pthread_create(&threads[t], NULL, csr_spmv_worker, &jobs[t]) != 0) {
+            jobs[t].end = A->n;
+            nthreads = t + 1;
+        }
     }
     csr_spmv_worker(&jobs[nthreads - 1]);
     for (size_t t = 0; t < nthreads - 1; t++) pthread_join(threads[t], NULL);
