@@ -13,11 +13,13 @@
  */
 
 #include "admin/sso.h"
+#include "security/auth.h"
 #include "security/crypto.h"
 #include "core/memory.h"
 #include "core/http_client.h"
 #include "core/utils.h"
 #include "core/datetime.h"
+#include "features/json.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +46,6 @@
 #define MAX_RESPONSE_SIZE   (256 * 1024)
 #define MAX_GROUPS          64
 #define MAX_JWT_SEGMENTS    3
-#define BASE64_DECODE_MAX   8192
 #define JWKS_MAX_KEYS       16
 #define JWKS_TTL_SEC        300
 #define JWKS_MIN_REFETCH_SEC 10
@@ -87,10 +88,8 @@ static char **split_csv(const char *csv, size_t *count);
 static int check_group_in_list(const char *csv_list, const char *group);
 static void populate_admin_flag(GV_SSOToken *token, const char *admin_groups);
 
-
-static int json_extract_uint64(const char *json, const char *key, uint64_t *out);
-static int json_extract_string_array(const char *json, const char *key,
-                                     char ***out, size_t *count);
+static const char *json_string(const GV_JsonValue *obj, const char *key);
+static int json_copy_string(const GV_JsonValue *obj, const char *key, char *out, size_t out_size);
 
 static GV_SSOToken *decode_jwt_claims(const char *jwt, const GV_SSOConfig *config,
                                       const char *expected_nonce);
@@ -251,28 +250,16 @@ int sso_discover(GV_SSOManager *mgr) {
         return -1;
     }
 
+    GV_JsonValue *doc = gv_json_parse(response, NULL);
+    gv_free(response);
+
     pthread_mutex_lock(&mgr->mutex);
 
-    int ok = 1;
-
-    if (gv_json_extract_string(response, "authorization_endpoint",
-                            mgr->endpoints.authorization_endpoint,
-                            MAX_ENDPOINT_LEN) != 0) {
-        ok = 0;
-    }
-    if (gv_json_extract_string(response, "token_endpoint",
-                            mgr->endpoints.token_endpoint,
-                            MAX_ENDPOINT_LEN) != 0) {
-        ok = 0;
-    }
-    if (gv_json_extract_string(response, "jwks_uri",
-                            mgr->endpoints.jwks_uri,
-                            MAX_ENDPOINT_LEN) != 0) {
-        ok = 0;
-    }
-    gv_json_extract_string(response, "userinfo_endpoint",
-                        mgr->endpoints.userinfo_endpoint,
-                        MAX_ENDPOINT_LEN);
+    OIDCEndpoints *ep = &mgr->endpoints;
+    int ok = json_copy_string(doc, "authorization_endpoint", ep->authorization_endpoint, MAX_ENDPOINT_LEN) == 0;
+    if (json_copy_string(doc, "token_endpoint", ep->token_endpoint, MAX_ENDPOINT_LEN) != 0) ok = 0;
+    if (json_copy_string(doc, "jwks_uri", ep->jwks_uri, MAX_ENDPOINT_LEN) != 0) ok = 0;
+    (void)json_copy_string(doc, "userinfo_endpoint", ep->userinfo_endpoint, MAX_ENDPOINT_LEN);
 
     if (ok) {
         mgr->endpoints.discovered = 1;
@@ -282,7 +269,7 @@ int sso_discover(GV_SSOManager *mgr) {
 #endif
 
     pthread_mutex_unlock(&mgr->mutex);
-    gv_free(response);
+    gv_json_free(doc);
 
     return ok ? 0 : -1;
 }
@@ -354,20 +341,15 @@ static GV_SSOToken *sso_request_token(GV_SSOManager *mgr, const char *post_field
         return NULL;
     }
 
-    char id_token[BASE64_DECODE_MAX];
-    if (gv_json_extract_string(response, "id_token",
-                            id_token, sizeof(id_token)) != 0) {
-        gv_free(response);
-        return NULL;
-    }
-
+    GV_JsonValue *doc = gv_json_parse(response, NULL);
     gv_free(response);
 
-    if (verify_jwt_signature(mgr, id_token) != 0) {
-        return NULL;
+    const char *id_token = json_string(doc, "id_token");
+    GV_SSOToken *token = NULL;
+    if (id_token && verify_jwt_signature(mgr, id_token) == 0) {
+        token = decode_jwt_claims(id_token, &mgr->config, expected_nonce);
     }
-
-    GV_SSOToken *token = decode_jwt_claims(id_token, &mgr->config, expected_nonce);
+    gv_json_free(doc);
     if (!token) return NULL;
 
     populate_admin_flag(token, mgr->config.admin_groups);
@@ -598,120 +580,27 @@ static void populate_admin_flag(GV_SSOToken *token, const char *admin_groups) {
     }
 }
 
-/** @brief First character of the value of the first "key": in @p json, or NULL. */
-static const char *json_value_of(const char *json, const char *key) {
-    char pattern[256];
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-
-    const char *pos = strstr(json, pattern);
-    if (!pos) return NULL;
-
-    pos += strlen(pattern);
-    pos += strspn(pos, " \t\n\r");
-    if (*pos != ':') return NULL;
-    pos++;
-    return pos + strspn(pos, " \t\n\r");
+/** @brief The string member @p key of @p obj, NULL when absent or of another type. */
+static const char *json_string(const GV_JsonValue *obj, const char *key) {
+    return gv_json_get_string(gv_json_object_get(obj, key));
 }
 
-/**
- * Extract an unsigned 64-bit integer value for a given key from JSON.
- */
-static int json_extract_uint64(const char *json, const char *key, uint64_t *out) {
-    if (!json || !key || !out) return -1;
-
-    const char *pos = json_value_of(json, key);
-    if (!pos || *pos < '0' || *pos > '9') return -1;
-
-    uint64_t val = 0;
-    while (*pos >= '0' && *pos <= '9') {
-        val = val * 10 + (uint64_t)(*pos - '0');
-        pos++;
-    }
-
-    *out = val;
-    return 0;
-}
-
-/**
- * Extract a JSON array of strings for a given key.
- * Expects "key":["str1","str2",...] format.
- */
-static int json_extract_string_array(const char *json, const char *key,
-                                     char ***out, size_t *count) {
-    if (!json || !key || !out || !count) return -1;
-
-    *out = NULL;
-    *count = 0;
-
-    const char *pos = json_value_of(json, key);
-    if (!pos || *pos != '[') return -1;
-    pos++;
-
-    char **arr = gv_calloc(MAX_GROUPS, sizeof(char *));
-    if (!arr) return -1;
-
-    size_t idx = 0;
-
-    while (*pos && *pos != ']' && idx < MAX_GROUPS) {
-        while (*pos == ' ' || *pos == '\t' || *pos == '\n' ||
-               *pos == '\r' || *pos == ',') {
-            pos++;
-        }
-
-        if (*pos == ']') break;
-        if (*pos != '"') {
-            while (*pos && *pos != ',' && *pos != ']') pos++;
-            continue;
-        }
-
-        pos++;
-
-        const char *end = pos;
-        while (*end && *end != '"') {
-            if (*end == '\\' && *(end + 1)) end++;
-            end++;
-        }
-
-        size_t len = (size_t)(end - pos);
-        arr[idx] = gv_alloc(len + 1);
-        if (arr[idx]) {
-            memcpy(arr[idx], pos, len);
-            arr[idx][len] = '\0';
-            idx++;
-        }
-
-        if (*end == '"') pos = end + 1;
-    }
-
-    *out = arr;
-    *count = idx;
+/** @brief Copy the string member @p key of @p obj; -1 when it is no string or does not fit. */
+static int json_copy_string(const GV_JsonValue *obj, const char *key, char *out, size_t out_size) {
+    const char *s = json_string(obj, key);
+    if (!s || strlen(s) >= out_size) return -1;
+    memcpy(out, s, strlen(s) + 1);
     return 0;
 }
 
 static int jwt_header_parse(const char *jwt, const char *dot1,
                             char *alg_out, size_t alg_size,
                             char *kid_out, size_t kid_size) {
-    size_t header_b64_len = (size_t)(dot1 - jwt);
-    if (header_b64_len == 0) return -1;
-
-    unsigned char decoded[1024];
-    size_t decoded_len = sizeof(decoded);
-    if (crypto_base64url_decode(jwt, header_b64_len, decoded, &decoded_len) != 0) {
-        return -1;
-    }
-    if (decoded_len >= sizeof(decoded)) decoded_len = sizeof(decoded) - 1;
-    decoded[decoded_len] = '\0';
-
-    if (gv_json_extract_string((const char *)decoded, "alg", alg_out, alg_size) != 0) {
-        return -1;
-    }
-    if (kid_out && kid_size > 0) {
-        if (gv_json_extract_string((const char *)decoded, "kid",
-                                kid_out, kid_size) != 0) {
-            kid_out[0] = '\0';
-        }
-    }
-    return 0;
+    GV_JsonValue *header = auth_jwt_segment(jwt, (size_t)(dot1 - jwt));
+    int rc = json_copy_string(header, "alg", alg_out, alg_size);
+    if (json_copy_string(header, "kid", kid_out, kid_size) != 0) kid_out[0] = '\0';
+    gv_json_free(header);
+    return rc;
 }
 
 /**
@@ -830,36 +719,20 @@ static int jwks_fetch(const char *jwks_uri, int verify_ssl, JWKSKey *keys, size_
     size_t doc_len = 0;
     if (http_get(jwks_uri, verify_ssl, &doc, &doc_len) != 0 || !doc) return -1;
 
-    size_t n = 0;
-    const char *scan = doc;
-    while (n < max_keys && (scan = strchr(scan, '{')) != NULL) {
-        const char *next_obj = strchr(scan + 1, '{');
-        size_t obj_len = next_obj ? (size_t)(next_obj - scan) : strlen(scan);
-        if (obj_len >= 8192) obj_len = 8191;
-
-        char obj[8192];
-        memcpy(obj, scan, obj_len);
-        obj[obj_len] = '\0';
-
-        char kty[16];
-        char n_b64[1400];
-        char e_b64[64];
-        if (gv_json_extract_string(obj, "kty", kty, sizeof(kty)) == 0 &&
-            strcmp(kty, "RSA") == 0 &&
-            gv_json_extract_string(obj, "n", n_b64, sizeof(n_b64)) == 0 &&
-            gv_json_extract_string(obj, "e", e_b64, sizeof(e_b64)) == 0) {
-            EVP_PKEY *pkey = rsa_pkey_from_jwk(n_b64, e_b64);
-            if (pkey) {
-                if (gv_json_extract_string(obj, "kid", keys[n].kid, sizeof(keys[n].kid)) != 0) {
-                    keys[n].kid[0] = '\0';
-                }
-                keys[n++].pkey = pkey;
-            }
-        }
-        scan = next_obj ? next_obj : (scan + obj_len);
-    }
-
+    GV_JsonValue *root = gv_json_parse(doc, NULL);
     gv_free(doc);
+    const GV_JsonValue *set = gv_json_object_get(root, "keys");
+    size_t n = 0;
+    for (size_t i = 0; i < gv_json_array_length(set) && n < max_keys; i++) {
+        const GV_JsonValue *jwk = gv_json_array_get(set, i);
+        const char *kty = json_string(jwk, "kty");
+        if (!kty || strcmp(kty, "RSA") != 0) continue;
+        EVP_PKEY *pkey = rsa_pkey_from_jwk(json_string(jwk, "n"), json_string(jwk, "e"));
+        if (!pkey) continue;
+        if (json_copy_string(jwk, "kid", keys[n].kid, sizeof(keys[n].kid)) != 0) keys[n].kid[0] = '\0';
+        keys[n++].pkey = pkey;
+    }
+    gv_json_free(root);
     return (int)n;
 }
 
@@ -987,47 +860,36 @@ static int issuer_equal(const char *a, const char *b) {
 }
 
 /** @brief Return 1 when the "aud" claim (string or array) contains @p client_id. */
-static int jwt_aud_contains(const char *payload_json, const char *client_id) {
-    char buf[512];
-    if (gv_json_extract_string(payload_json, "aud", buf, sizeof(buf)) == 0) {
-        return strcmp(buf, client_id) == 0;
+static int jwt_aud_contains(const GV_JsonValue *claims, const char *client_id) {
+    const GV_JsonValue *aud = gv_json_object_get(claims, "aud");
+    if (gv_json_is_string(aud)) return strcmp(gv_json_get_string(aud), client_id) == 0;
+    for (size_t i = 0; i < gv_json_array_length(aud); i++) {
+        const char *s = gv_json_get_string(gv_json_array_get(aud, i));
+        if (s && strcmp(s, client_id) == 0) return 1;
     }
-    char **arr = NULL;
-    size_t n = 0;
-    if (json_extract_string_array(payload_json, "aud", &arr, &n) != 0) return 0;
-    int found = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (arr[i] && strcmp(arr[i], client_id) == 0) found = 1;
-        gv_free(arr[i]);
-    }
-    gv_free(arr);
-    return found;
+    return 0;
 }
 
-/** @brief Check iss, aud, azp and nonce of a decoded OIDC payload; 0 when all match. */
-static int jwt_check_binding(const char *payload_json, const GV_SSOConfig *config,
+/** @brief Check iss, aud, azp and nonce of decoded OIDC claims; 0 when all match. */
+static int jwt_check_binding(const GV_JsonValue *claims, const GV_SSOConfig *config,
                              const char *expected_nonce) {
     if (!config || !config->issuer_url || !config->issuer_url[0] ||
         !config->client_id || !config->client_id[0]) {
         return -1;
     }
-    char buf[1024];
-    if (gv_json_extract_string(payload_json, "iss", buf, sizeof(buf)) != 0 ||
-        !issuer_equal(buf, config->issuer_url)) {
-        return -1;
-    }
-    if (!jwt_aud_contains(payload_json, config->client_id)) return -1;
-    if (strstr(payload_json, "\"azp\"")) {
-        if (gv_json_extract_string(payload_json, "azp", buf, sizeof(buf)) != 0 ||
-            strcmp(buf, config->client_id) != 0) {
-            return -1;
-        }
+    const char *iss = json_string(claims, "iss");
+    if (!iss || !issuer_equal(iss, config->issuer_url)) return -1;
+    if (!jwt_aud_contains(claims, config->client_id)) return -1;
+    if (gv_json_object_has(claims, "azp")) {
+        const char *azp = json_string(claims, "azp");
+        if (!azp || strcmp(azp, config->client_id) != 0) return -1;
     }
     if (expected_nonce) {
-        if (gv_json_extract_string(payload_json, "nonce", buf, sizeof(buf)) != 0) return -1;
-        size_t ln = strlen(buf);
+        const char *nonce = json_string(claims, "nonce");
+        if (!nonce) return -1;
+        size_t ln = strlen(nonce);
         if (ln != strlen(expected_nonce) ||
-            crypto_constant_time_compare((const unsigned char *)buf,
+            crypto_constant_time_compare((const unsigned char *)nonce,
                                          (const unsigned char *)expected_nonce, ln) != 0) {
             return -1;
         }
@@ -1035,109 +897,47 @@ static int jwt_check_binding(const char *payload_json, const GV_SSOConfig *confi
     return 0;
 }
 
-/** @brief Blank the contents of every object nested in @p json so key lookups see top-level claims only. */
-static void jwt_blank_nested_objects(char *json) {
-    int in_str = 0, esc = 0;
-    size_t depth = 0, blank_from = 0;
-    for (char *p = json; *p; p++) {
-        char c = *p;
-        int blank = blank_from != 0 && depth >= blank_from;
-        if (in_str) {
-            if (esc) esc = 0;
-            else if (c == '\\') esc = 1;
-            else if (c == '"') in_str = 0;
-        } else if (c == '"') {
-            in_str = 1;
-        } else if (c == '{' || c == '[') {
-            depth++;
-            if (c == '{' && depth >= 2 && blank_from == 0) {
-                blank_from = depth;
-                continue;
-            }
-        } else if (c == '}' || c == ']') {
-            if (blank_from != 0 && depth == blank_from) {
-                blank_from = 0;
-                depth--;
-                continue;
-            }
-            if (depth > 0) depth--;
-        }
-        if (blank) *p = ' ';
+/** @brief Copy the strings of the "groups" array into @p token, at most MAX_GROUPS. */
+static void token_take_groups(GV_SSOToken *token, const GV_JsonValue *claims) {
+    const GV_JsonValue *groups = gv_json_object_get(claims, "groups");
+    if (!gv_json_is_array(groups)) return;
+    token->groups = gv_calloc(MAX_GROUPS, sizeof(char *));
+    for (size_t i = 0; token->groups && i < gv_json_array_length(groups) && token->group_count < MAX_GROUPS; i++) {
+        const char *name = gv_json_get_string(gv_json_array_get(groups, i));
+        if (name && (token->groups[token->group_count] = gv_dup_cstr(name)) != NULL) token->group_count++;
     }
 }
 
-/** @brief Decode a signature-verified JWT into a token, enforcing exp/nbf, iss, aud and nonce. */
-static GV_SSOToken *decode_jwt_claims(const char *jwt, const GV_SSOConfig *config,
+/** @brief Turn checked claims into a token, enforcing exp/nbf, iss, aud and nonce. */
+static GV_SSOToken *token_from_claims(const GV_JsonValue *claims, const GV_SSOConfig *config,
                                       const char *expected_nonce) {
-    if (!jwt) return NULL;
-
-    const char *dot1 = strchr(jwt, '.');
-    if (!dot1) return NULL;
-
-    const char *dot2 = strchr(dot1 + 1, '.');
-    if (!dot2) return NULL;
-
-    const char *payload_start = dot1 + 1;
-    size_t payload_b64_len = (size_t)(dot2 - payload_start);
-
-    unsigned char decoded[BASE64_DECODE_MAX];
-    size_t decoded_len = sizeof(decoded);
-
-    if (crypto_base64url_decode(payload_start, payload_b64_len,
-                         decoded, &decoded_len) != 0) {
-        return NULL;
-    }
-
-    if (decoded_len >= sizeof(decoded)) decoded_len = sizeof(decoded) - 1;
-    decoded[decoded_len] = '\0';
-    jwt_blank_nested_objects((char *)decoded);
-
-    const char *payload_json = (const char *)decoded;
-
-    if (jwt_check_binding(payload_json, config, expected_nonce) != 0) return NULL;
+    const uint64_t skew = 60;
+    uint64_t now = (uint64_t)time(NULL), iat = 0, exp = 0, nbf = 0;
+    if (jwt_check_binding(claims, config, expected_nonce) != 0) return NULL;
+    if (auth_jwt_time(claims, "exp", &exp) != 1 || exp == 0 || exp + skew < now) return NULL;
+    if (auth_jwt_time(claims, "nbf", &nbf) < 0 || nbf > now + skew) return NULL;
+    (void)auth_jwt_time(claims, "iat", &iat);
 
     GV_SSOToken *token = alloc_token();
     if (!token) return NULL;
+    token->subject = gv_dup_cstr(json_string(claims, "sub"));
+    token->email = gv_dup_cstr(json_string(claims, "email"));
+    token->name = gv_dup_cstr(json_string(claims, "name"));
+    token->issued_at = iat;
+    token->expires_at = exp;
+    token_take_groups(token, claims);
+    return token;
+}
 
-    char buf[512];
-
-    if (gv_json_extract_string(payload_json, "sub", buf, sizeof(buf)) == 0) {
-        token->subject = gv_dup_cstr(buf);
-    }
-    if (gv_json_extract_string(payload_json, "email", buf, sizeof(buf)) == 0) {
-        token->email = gv_dup_cstr(buf);
-    }
-    if (gv_json_extract_string(payload_json, "name", buf, sizeof(buf)) == 0) {
-        token->name = gv_dup_cstr(buf);
-    }
-
-    json_extract_uint64(payload_json, "iat", &token->issued_at);
-
-    if (json_extract_uint64(payload_json, "exp", &token->expires_at) != 0 ||
-        token->expires_at == 0) {
-        sso_free_token(token);
-        return NULL;
-    }
-
-    {
-        const uint64_t skew = 60;
-        uint64_t now = (uint64_t)time(NULL);
-        if (token->expires_at + skew < now) {
-            sso_free_token(token);
-            return NULL;
-        }
-        uint64_t nbf = 0;
-        if (json_extract_uint64(payload_json, "nbf", &nbf) == 0) {
-            if (nbf > now + skew) {
-                sso_free_token(token);
-                return NULL;
-            }
-        }
-    }
-
-    json_extract_string_array(payload_json, "groups",
-                              &token->groups, &token->group_count);
-
+/** @brief Decode a signature-verified JWT into a token. */
+static GV_SSOToken *decode_jwt_claims(const char *jwt, const GV_SSOConfig *config,
+                                      const char *expected_nonce) {
+    const char *dot1 = jwt ? strchr(jwt, '.') : NULL;
+    const char *dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
+    if (!dot2) return NULL;
+    GV_JsonValue *claims = auth_jwt_segment(dot1 + 1, (size_t)(dot2 - dot1 - 1));
+    GV_SSOToken *token = claims ? token_from_claims(claims, config, expected_nonce) : NULL;
+    gv_json_free(claims);
     return token;
 }
 

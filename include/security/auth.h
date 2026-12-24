@@ -292,6 +292,12 @@ int auth_generate_jwt_scoped(GV_AuthManager *auth, const char *subject,
 /** @brief Map a JWT "scope"/"role" claim to a GV_AuthScope; unknown values map to read-only. */
 GV_AuthScope auth_scope_from_claim(const char *scope_claim, const char *role_claim);
 
+/** @brief Decode one base64url segment of a JWT to a JSON object to free, NULL when it is not exactly one. */
+struct GV_JsonValue *auth_jwt_segment(const char *b64, size_t len);
+
+/** @brief Read the top-level time claim @p key: 1 when set, 0 when absent, -1 when it is no usable time. */
+int auth_jwt_time(const struct GV_JsonValue *claims, const char *key, uint64_t *out);
+
 /** @brief auth_authenticate's decision without allocating an identity; *scope_out gets the credential scope. */
 GV_AuthResult auth_authenticate_scope(GV_AuthManager *auth, const char *credential,
                                       GV_AuthScope *scope_out);

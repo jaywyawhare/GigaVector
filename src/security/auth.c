@@ -7,6 +7,7 @@
 #include "security/crypto.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "features/json.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 #define KEY_ID_LEN 16
 #define KEY_LEN 32
 #define HASH_LEN 32
+#define JWT_SEGMENT_MAX 8192
 
 typedef struct {
     char key_id[KEY_ID_LEN * 2 + 1];
@@ -565,37 +567,38 @@ GV_AuthResult auth_verify_api_key(GV_AuthManager *auth, const char *api_key,
     return api_key_verify(auth, api_key, identity, NULL);
 }
 
-static int jwt_extract_uint64(const char *json, const char *key, uint64_t *out) {
-    char pattern[128];
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    const char *pos = strstr(json, pattern);
-    if (!pos) return -1;
-    pos += strlen(pattern);
-    while (*pos == ' ' || *pos == ':') pos++;
-    if (*pos < '0' || *pos > '9') return -1;
-    *out = (uint64_t)strtoull(pos, NULL, 10);
-    return 0;
+GV_JsonValue *auth_jwt_segment(const char *b64, size_t len) {
+    unsigned char decoded[JWT_SEGMENT_MAX + 1];
+    size_t n = JWT_SEGMENT_MAX;
+    if (crypto_base64url_decode(b64, len, decoded, &n) != 0 || memchr(decoded, '\0', n)) return NULL;
+    decoded[n] = '\0';
+    GV_JsonValue *obj = gv_json_parse((const char *)decoded, NULL);
+    if (gv_json_is_object(obj)) return obj;
+    gv_json_free(obj);
+    return NULL;
+}
+
+int auth_jwt_time(const GV_JsonValue *claims, const char *key, uint64_t *out) {
+    const GV_JsonValue *v = gv_json_object_get(claims, key);
+    double t;
+    if (!v) return 0;
+    if (gv_json_get_number(v, &t) != GV_JSON_OK || !(t >= 0 && t < 9.0e18)) return -1;
+    *out = (uint64_t)t;
+    return 1;
 }
 
 static int jwt_header_alg_is_hs256(const char *token, const char *dot1) {
-    unsigned char decoded[512];
-    size_t decoded_len = sizeof(decoded);
-    size_t header_b64_len = (size_t)(dot1 - token);
-    if (header_b64_len == 0) return -1;
-    if (crypto_base64url_decode(token, header_b64_len, decoded, &decoded_len) != 0) {
-        return -1;
-    }
-    if (decoded_len >= sizeof(decoded)) decoded_len = sizeof(decoded) - 1;
-    decoded[decoded_len] = '\0';
+    GV_JsonValue *header = auth_jwt_segment(token, (size_t)(dot1 - token));
+    const char *alg = gv_json_get_string(gv_json_object_get(header, "alg"));
+    int rc = alg && strcmp(alg, "HS256") == 0 ? 0 : -1;
+    gv_json_free(header);
+    return rc;
+}
 
-    char alg[64] = {0};
-    if (gv_json_extract_string((const char *)decoded, "alg", alg, sizeof(alg)) != 0) {
-        return -1;
-    }
-    if (strcmp(alg, "HS256") != 0) {
-        return -1;
-    }
-    return 0;
+/** @brief 1 when the top-level claim @p key is the string @p want. */
+static int jwt_claim_is(const GV_JsonValue *claims, const char *key, const char *want) {
+    const char *got = gv_json_get_string(gv_json_object_get(claims, key));
+    return got && strcmp(got, want) == 0;
 }
 
 /** @brief Case-sensitive whole-word search for @p word in a space-separated list. */
@@ -625,12 +628,51 @@ GV_AuthScope auth_scope_from_claim(const char *scope_claim, const char *role_cla
     return GV_SCOPE_READ_WRITE;
 }
 
-/** @brief Scope carried by a verified JWT payload ("scope" wins over "role"). */
-static GV_AuthScope jwt_payload_scope(const char *payload_json) {
-    char scope[256], role[64];
-    int has_scope = gv_json_extract_string(payload_json, "scope", scope, sizeof(scope)) == 0;
-    int has_role = gv_json_extract_string(payload_json, "role", role, sizeof(role)) == 0;
-    return auth_scope_from_claim(has_scope ? scope : NULL, has_role ? role : NULL);
+/** @brief Scope carried by verified claims ("scope" wins over "role"); -1 when the claim that decides is no string. */
+static int jwt_claims_scope(const GV_JsonValue *claims, GV_AuthScope *out) {
+    const GV_JsonValue *scope = gv_json_object_get(claims, "scope");
+    const GV_JsonValue *role = gv_json_object_get(claims, "role");
+    const GV_JsonValue *decides = scope ? scope : role;
+    if (decides && !gv_json_is_string(decides)) return -1;
+    *out = auth_scope_from_claim(gv_json_get_string(scope), gv_json_get_string(role));
+    return 0;
+}
+
+/** @brief Check the claims of a token whose signature holds and fill @p identity and @p scope_out. */
+static GV_AuthResult jwt_check_claims(const GV_AuthManager *auth, const GV_JsonValue *claims,
+                                      GV_Identity *identity, GV_AuthScope *scope_out) {
+    uint64_t now = (uint64_t)time(NULL);
+    uint64_t skew = auth->config.jwt.clock_skew_seconds > 0
+                    ? auth->config.jwt.clock_skew_seconds : 60;
+    uint64_t exp_time = 0;
+    if (auth_jwt_time(claims, "exp", &exp_time) != 1 || exp_time + skew < now) {
+        return GV_AUTH_EXPIRED;
+    }
+
+    uint64_t nbf_time = 0;
+    if (auth_jwt_time(claims, "nbf", &nbf_time) < 0) return GV_AUTH_INVALID_FORMAT;
+    if (nbf_time > now + skew) return GV_AUTH_EXPIRED;
+
+    if ((auth->config.jwt.issuer && !jwt_claim_is(claims, "iss", auth->config.jwt.issuer)) ||
+        (auth->config.jwt.audience && !jwt_claim_is(claims, "aud", auth->config.jwt.audience))) {
+        return GV_AUTH_INVALID_SIGNATURE;
+    }
+
+    GV_AuthScope scope;
+    if (jwt_claims_scope(claims, &scope) != 0) return GV_AUTH_INVALID_FORMAT;
+    if (scope_out) *scope_out = scope;
+
+    if (identity) {
+        const char *sub = gv_json_get_string(gv_json_object_get(claims, "sub"));
+        memset(identity, 0, sizeof(*identity));
+        identity->scope = scope;
+        identity->subject = gv_dup_cstr(sub ? sub : "unknown");
+        identity->auth_time = now;
+        (void)auth_jwt_time(claims, "iat", &identity->auth_time);
+        identity->expires_at = exp_time;
+    }
+
+    return GV_AUTH_SUCCESS;
 }
 
 static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
@@ -687,78 +729,11 @@ static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
         return GV_AUTH_INVALID_SIGNATURE;
     }
 
-    const char *payload_start = dot1 + 1;
-    size_t payload_b64_len = (size_t)(dot2 - payload_start);
-
-    unsigned char decoded[4096];
-    size_t decoded_len = sizeof(decoded);
-    if (crypto_base64url_decode(payload_start, payload_b64_len, decoded, &decoded_len) != 0) {
-        return GV_AUTH_INVALID_FORMAT;
-    }
-    if (decoded_len >= sizeof(decoded)) decoded_len = sizeof(decoded) - 1;
-    decoded[decoded_len] = '\0';
-
-    const char *payload_json = (const char *)decoded;
-
-    uint64_t now = (uint64_t)time(NULL);
-    uint64_t skew = auth->config.jwt.clock_skew_seconds > 0
-                    ? auth->config.jwt.clock_skew_seconds : 60;
-    uint64_t exp_time = 0;
-    if (jwt_extract_uint64(payload_json, "exp", &exp_time) != 0) {
-        return GV_AUTH_EXPIRED;
-    }
-    if (exp_time + skew < now) {
-        return GV_AUTH_EXPIRED;
-    }
-
-    uint64_t nbf_time = 0;
-    if (jwt_extract_uint64(payload_json, "nbf", &nbf_time) == 0) {
-        if (nbf_time > now + skew) {
-            return GV_AUTH_EXPIRED;
-        }
-    }
-
-    if (auth->config.jwt.issuer) {
-        char iss[256] = {0};
-        if (gv_json_extract_string(payload_json, "iss", iss, sizeof(iss)) != 0 ||
-            strcmp(iss, auth->config.jwt.issuer) != 0) {
-            return GV_AUTH_INVALID_SIGNATURE;
-        }
-    }
-
-    if (auth->config.jwt.audience) {
-        char aud[256] = {0};
-        if (gv_json_extract_string(payload_json, "aud", aud, sizeof(aud)) != 0 ||
-            strcmp(aud, auth->config.jwt.audience) != 0) {
-            return GV_AUTH_INVALID_SIGNATURE;
-        }
-    }
-
-    GV_AuthScope scope = jwt_payload_scope(payload_json);
-    if (scope_out) *scope_out = scope;
-
-    if (identity) {
-        memset(identity, 0, sizeof(*identity));
-        identity->scope = scope;
-
-        char sub[256] = {0};
-        if (gv_json_extract_string(payload_json, "sub", sub, sizeof(sub)) == 0) {
-            identity->subject = gv_dup_cstr(sub);
-        } else {
-            identity->subject = gv_dup_cstr("unknown");
-        }
-
-        uint64_t iat = 0;
-        if (jwt_extract_uint64(payload_json, "iat", &iat) == 0) {
-            identity->auth_time = iat;
-        } else {
-            identity->auth_time = (uint64_t)time(NULL);
-        }
-
-        identity->expires_at = exp_time;
-    }
-
-    return GV_AUTH_SUCCESS;
+    GV_JsonValue *claims = auth_jwt_segment(dot1 + 1, (size_t)(dot2 - dot1 - 1));
+    if (!claims) return GV_AUTH_INVALID_FORMAT;
+    GV_AuthResult result = jwt_check_claims(auth, claims, identity, scope_out);
+    gv_json_free(claims);
+    return result;
 }
 
 GV_AuthResult auth_authenticate(GV_AuthManager *auth, const char *credential,

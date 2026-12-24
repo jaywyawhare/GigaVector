@@ -63,42 +63,6 @@ static inline size_t gv_json_escape(char *dst, size_t dst_size, const char *src)
     return w;
 }
 
-static inline int gv_json_extract_string(const char *json, const char *key,
-                                         char *out, size_t out_size) {
-    if (!json || !key || !out || out_size == 0) return -1;
-    char pattern[256];
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    const char *pos = strstr(json, pattern);
-    if (!pos) return -1;
-    pos += strlen(pattern);
-    while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') pos++;
-    if (*pos != ':') return -1;
-    pos++;
-    while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') pos++;
-    if (*pos != '"') return -1;
-    pos++;
-    size_t i = 0;
-    while (*pos && *pos != '"' && i < out_size - 1) {
-        if (*pos == '\\' && *(pos + 1)) {
-            pos++;
-            switch (*pos) {
-                case '"':  out[i++] = '"';  break;
-                case '\\': out[i++] = '\\'; break;
-                case '/':  out[i++] = '/';  break;
-                case 'n':  out[i++] = '\n'; break;
-                case 't':  out[i++] = '\t'; break;
-                case 'r':  out[i++] = '\r'; break;
-                default:   out[i++] = *pos; break;
-            }
-        } else {
-            out[i++] = *pos;
-        }
-        pos++;
-    }
-    out[i] = '\0';
-    return (*pos == '"') ? 0 : -1;
-}
-
 static inline uint32_t gv_fnv1a(const void *data, size_t len) {
     const unsigned char *p = (const unsigned char *)data;
     uint32_t h = 2166136261u;

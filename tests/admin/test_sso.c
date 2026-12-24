@@ -362,6 +362,15 @@ static int test_oidc_binding_and_config_copy(void) {
     t = validate_claims(mgr,
         "{\"profile\":{\"iss\":\"https://idp.example.com\"},\"aud\":\"my-client\",\"sub\":\"u\",\"exp\":%llu}", NULL);
     ASSERT(t == NULL, "iss only inside a nested object rejected");
+    t = validate_claims(mgr,
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"my-client\",\"name\":\"sub\",\"sub\":\"groups\","
+        "\"groups\":[\"a\\\\b\",\"g-admin\"],\"exp\":%llu}", NULL);
+    ASSERT(t != NULL && t->subject && strcmp(t->subject, "groups") == 0, "a value equal to a claim name is no claim");
+    ASSERT(t->group_count == 2 && strcmp(t->groups[0], "a\\b") == 0 && t->is_admin == 1, "escaped groups");
+    sso_free_token(t);
+    t = validate_claims(mgr,
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"my-client\",\"sub\":\"u\",\"nbf\":\"x\",\"exp\":%llu}", NULL);
+    ASSERT(t == NULL, "unreadable nbf rejected");
 
     sso_destroy(mgr);
     return 0;
