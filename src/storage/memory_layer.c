@@ -614,15 +614,40 @@ static void memory_fill_result(const GV_Vector *vec, GV_MemoryResult *out) {
     }
 }
 
+/** @brief Filter expression matching @p source exactly, after @p prefix; the caller frees it, NULL without memory. */
+static char *memory_source_filter(const char *prefix, const char *source) {
+    static const char match[] = "source == \"";
+    size_t o = strlen(prefix);
+    char *filter = (char *)gv_alloc(o + sizeof(match) + strlen(source) * 2 + 1);
+    if (filter == NULL) return NULL;
+    memcpy(filter, prefix, o);
+    memcpy(filter + o, match, sizeof(match) - 1);
+    o += sizeof(match) - 1;
+    for (const char *p = source; *p; p++) {
+        if (*p == '"' || *p == '\\') filter[o++] = '\\';
+        filter[o++] = *p;
+    }
+    filter[o++] = '"';
+    filter[o] = '\0';
+    return filter;
+}
+
 /** @brief Vector search limited to a memory type (>= 0) and source (non-NULL); as db_search. */
 static int memory_search_rows(GV_MemoryLayer *layer, const float *query, size_t k, GV_SearchResult *results,
                               GV_DistanceType distance_type, int memory_type, const char *source) {
-    char by_type[48] = "", by_source[256] = "", filter_expr[512];
-    if (memory_type >= 0) snprintf(by_type, sizeof(by_type), "memory_type == \"%d\"", memory_type);
-    if (source != NULL) snprintf(by_source, sizeof(by_source), "source == \"%s\"", source);
-    snprintf(filter_expr, sizeof(filter_expr), "%s%s%s", by_type, by_type[0] && by_source[0] ? " AND " : "", by_source);
-    return filter_expr[0] ? db_search_with_filter_expr(layer->db, query, k, results, distance_type, filter_expr)
+    char by_type[48] = "";
+    if (memory_type >= 0) {
+        snprintf(by_type, sizeof(by_type), "memory_type == \"%d\"%s", memory_type, source != NULL ? " AND " : "");
+    }
+    if (source == NULL) {
+        return by_type[0] ? db_search_with_filter_expr(layer->db, query, k, results, distance_type, by_type)
                           : db_search(layer->db, query, k, results, distance_type);
+    }
+    char *filter = memory_source_filter(by_type, source);
+    if (filter == NULL) return -1;
+    int count = db_search_with_filter_expr(layer->db, query, k, results, distance_type, filter);
+    gv_free(filter);
+    return count;
 }
 
 GV_MemoryLayerConfig memory_layer_config_default(void) {
@@ -978,16 +1003,11 @@ int memory_delete_by_source(GV_MemoryLayer *layer, const char *source) {
     if (layer == NULL || layer->db == NULL || source == NULL) {
         return -1;
     }
-    char filter[1100];
-    size_t o = (size_t)snprintf(filter, sizeof(filter), "source == \"");
-    for (const char *p = source; *p; p++) {
-        if (o + 4 >= sizeof(filter)) return -1;
-        if (*p == '"' || *p == '\\') filter[o++] = '\\';
-        filter[o++] = *p;
-    }
-    filter[o++] = '"';
-    filter[o] = '\0';
-    return db_delete_by_filter(layer->db, filter);
+    char *filter = memory_source_filter("", source);
+    if (filter == NULL) return -1;
+    int deleted = db_delete_by_filter(layer->db, filter);
+    gv_free(filter);
+    return deleted;
 }
 
 void memory_result_free(GV_MemoryResult *result) {

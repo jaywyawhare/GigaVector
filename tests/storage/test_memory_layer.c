@@ -90,6 +90,42 @@ static int test_memory_extract_embeddings_zeroed(void) {
     return 0;
 }
 
+static int test_memory_source_filter(void) {
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "create db");
+    GV_MemoryLayer *layer = memory_layer_create(db, NULL);
+    ASSERT(layer != NULL, "create memory layer");
+
+    char longest[2001];
+    memset(longest, 'x', sizeof(longest) - 1);
+    longest[sizeof(longest) - 1] = '\0';
+    char *sources[] = {"plain", "say \"hi\"", "C:\\notes\\", "a\" OR source == \"plain", longest};
+    enum { SOURCES = sizeof(sources) / sizeof(sources[0]) };
+    const float embedding[4] = {1.0f, 0.5f, 0.25f, 0.125f};
+    for (int i = 0; i < SOURCES; i++) {
+        GV_MemoryMetadata meta = {.memory_type = GV_MEMORY_TYPE_FACT, .source = sources[i]};
+        char *id = memory_add(layer, sources[i], embedding, &meta, NULL);
+        ASSERT(id != NULL, "add memory");
+        gv_free(id);
+    }
+    for (int i = 0; i < SOURCES; i++) {
+        for (int type = -1; type <= GV_MEMORY_TYPE_FACT; type++) {
+            GV_MemoryResult results[SOURCES] = {0};
+            int n = memory_search_filtered(layer, embedding, SOURCES, results, GV_DISTANCE_EUCLIDEAN, type,
+                                           sources[i], 0, 0);
+            ASSERT(n == 1, "one memory has the source");
+            ASSERT(strcmp(results[0].content, sources[i]) == 0, "it is the right one");
+            memory_result_free(&results[0]);
+        }
+    }
+    for (int i = 0; i < SOURCES; i++) {
+        ASSERT(memory_delete_by_source(layer, sources[i]) == 1, "delete the memory of the source");
+    }
+    memory_layer_destroy(layer);
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"memory_layer_config_default", test_memory_layer_config_default},
@@ -98,6 +134,7 @@ int main(void) {
         {"memory_layer_destroy_null", test_memory_layer_destroy_null},
         {"memory_link_reciprocal", test_memory_link_reciprocal},
         {"memory_extract_embeddings_zeroed", test_memory_extract_embeddings_zeroed},
+        {"memory_source_filter", test_memory_source_filter},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;
