@@ -13,22 +13,12 @@
 #include <stdio.h>
 #include <time.h>
 #include <pthread.h>
-#ifdef __linux__
-#include <sys/random.h>
-#elif defined(_WIN32)
-#include <windows.h>
-#include <bcrypt.h>
-#pragma comment(lib, "bcrypt.lib")
-#endif
 
 #define MAX_API_KEYS 256
 #define KEY_ID_LEN 16
 #define KEY_LEN 32
 #define HASH_LEN 32
 
-/**
- * @brief API key entry.
- */
 typedef struct {
     char key_id[KEY_ID_LEN * 2 + 1];
     char key_hash[HASH_LEN * 2 + 1];
@@ -41,9 +31,6 @@ typedef struct {
     GV_AuthScope scope;
 } APIKeyEntry;
 
-/**
- * @brief Auth manager internal structure.
- */
 struct GV_AuthManager {
     GV_AuthConfig config;
     APIKeyEntry keys[MAX_API_KEYS];
@@ -257,7 +244,6 @@ static void entry_cache_raw_hash(APIKeyEntry *entry) {
         (auth_to_hex(entry->key_hash_raw, HASH_LEN, canon), strcmp(canon, entry->key_hash) == 0);
 }
 
-
 static const GV_AuthConfig DEFAULT_CONFIG = {
     .type = GV_AUTH_NONE,
     .jwt = {
@@ -358,6 +344,18 @@ void auth_destroy(GV_AuthManager *auth) {
     gv_free(auth);
 }
 
+/** @brief Fill in the slot after the last key, whose hash is set, and count it (caller holds the write lock). */
+static void append_key(GV_AuthManager *auth, const char *key_id, const char *description,
+                       uint64_t expires_at, GV_AuthScope scope) {
+    APIKeyEntry *entry = &auth->keys[auth->key_count++];
+    strncpy(entry->key_id, key_id, sizeof(entry->key_id) - 1);
+    entry->description = description ? gv_dup_cstr(description) : NULL;
+    entry->created_at = (uint64_t)time(NULL);
+    entry->expires_at = expires_at;
+    entry->enabled = 1;
+    entry->scope = scope;
+}
+
 int auth_generate_api_key(GV_AuthManager *auth, const char *description,
                               uint64_t expires_at, char *key_out, char *key_id_out) {
     return auth_generate_api_key_scoped(auth, description, expires_at,
@@ -394,17 +392,10 @@ int auth_generate_api_key_scoped(GV_AuthManager *auth, const char *description,
     auth_sha256(key_bytes, KEY_LEN, hash);
 
     APIKeyEntry *entry = &auth->keys[auth->key_count];
-    strncpy(entry->key_id, key_id_out, sizeof(entry->key_id) - 1);
     auth_to_hex(hash, HASH_LEN, entry->key_hash);
     memcpy(entry->key_hash_raw, hash, HASH_LEN);
     entry->key_hash_raw_valid = 1;
-    entry->description = description ? gv_dup_cstr(description) : NULL;
-    entry->created_at = (uint64_t)time(NULL);
-    entry->expires_at = expires_at;
-    entry->enabled = 1;
-    entry->scope = scope;
-
-    auth->key_count++;
+    append_key(auth, key_id_out, description, expires_at, scope);
 
     pthread_rwlock_unlock(&auth->rwlock);
     return 0;
@@ -413,6 +404,20 @@ int auth_generate_api_key_scoped(GV_AuthManager *auth, const char *description,
 int auth_add_api_key(GV_AuthManager *auth, const char *key_id,
                          const char *key_hash, const char *description,
                          uint64_t expires_at) {
+    return auth_add_api_key_scoped(auth, key_id, key_hash, description, expires_at, GV_SCOPE_READ_WRITE);
+}
+
+int auth_hash_api_key(const char *api_key, char out[65]) {
+    unsigned char key[KEY_LEN], hash[HASH_LEN];
+    if (!api_key || !out || strlen(api_key) != KEY_LEN * 2 || hex_decode(api_key, KEY_LEN, key) != 0) return -1;
+    auth_sha256(key, KEY_LEN, hash);
+    gv_secure_zero(key, sizeof(key));
+    auth_to_hex(hash, HASH_LEN, out);
+    return 0;
+}
+
+int auth_add_api_key_scoped(GV_AuthManager *auth, const char *key_id, const char *key_hash,
+                            const char *description, uint64_t expires_at, GV_AuthScope scope) {
     if (!auth || !key_id || !key_hash) return -1;
 
     pthread_rwlock_wrlock(&auth->rwlock);
@@ -440,16 +445,8 @@ int auth_add_api_key(GV_AuthManager *auth, const char *key_id,
         }
     }
 
-    APIKeyEntry *entry = &auth->keys[auth->key_count];
-    *entry = candidate;
-    strncpy(entry->key_id, key_id, sizeof(entry->key_id) - 1);
-    entry->description = description ? gv_dup_cstr(description) : NULL;
-    entry->created_at = (uint64_t)time(NULL);
-    entry->expires_at = expires_at;
-    entry->enabled = 1;
-    entry->scope = GV_SCOPE_READ_WRITE;
-
-    auth->key_count++;
+    auth->keys[auth->key_count] = candidate;
+    append_key(auth, key_id, description, expires_at, scope);
 
     pthread_rwlock_unlock(&auth->rwlock);
     return 0;
@@ -657,20 +654,15 @@ static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
     if (auth->config.jwt.secret == NULL) {
         return GV_AUTH_INVALID_SIGNATURE;
     }
-    {
-        size_t slen = auth->config.jwt.secret_len;
-        if (slen == 0) slen = strlen(auth->config.jwt.secret);
-        if (slen == 0) return GV_AUTH_INVALID_SIGNATURE;
-    }
+    size_t secret_len = auth->config.jwt.secret_len;
+    if (secret_len == 0) secret_len = strlen(auth->config.jwt.secret);
+    if (secret_len == 0) return GV_AUTH_INVALID_SIGNATURE;
 
     if (jwt_header_alg_is_hs256(token, dot1) != 0) {
         return GV_AUTH_INVALID_SIGNATURE;
     }
 
     size_t signed_len = (size_t)(dot2 - token);
-
-    size_t secret_len = auth->config.jwt.secret_len;
-    if (secret_len == 0) secret_len = strlen(auth->config.jwt.secret);
 
     GV_HmacSha256Key hk;
     auth_hmac_sha256_key(&hk, (const unsigned char *)auth->config.jwt.secret, secret_len);

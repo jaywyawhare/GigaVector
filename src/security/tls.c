@@ -1,11 +1,6 @@
 /**
  * @file tls.c
- * @brief TLS/HTTPS transport layer for the GigaVector HTTP server.
- *
- * This module wraps OpenSSL to provide TLS support.  When compiled without
- * GV_HAVE_OPENSSL every public function degrades gracefully: the availability
- * check returns 0 and context creation fails with a clear error, so the rest
- * of the server can still operate in plain-HTTP mode.
+ * @brief OpenSSL transport for the servers; without GV_HAVE_OPENSSL every entry point reports failure.
  */
 
 #include <limits.h>
@@ -16,6 +11,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+void tls_config_init(GV_TLSConfig *config) {
+    if (!config) return;
+    memset(config, 0, sizeof(*config));
+    config->min_version   = GV_TLS_1_2;
+    config->cipher_list   = NULL;
+    config->verify_client = 0;
+}
 
 #ifdef GV_HAVE_OPENSSL
 #include <errno.h>
@@ -48,14 +51,6 @@ static void tls_log_errors(const char *prefix) {
 
 int tls_is_available(void) {
     return 1;
-}
-
-void tls_config_init(GV_TLSConfig *config) {
-    if (!config) return;
-    memset(config, 0, sizeof(*config));
-    config->min_version   = GV_TLS_1_2;
-    config->cipher_list   = NULL;
-    config->verify_client = 0;
 }
 
 GV_TLSContext *tls_create(const GV_TLSConfig *config) {
@@ -153,23 +148,28 @@ const char *tls_version_string(const GV_TLSContext *ctx) {
     return ver;
 }
 
-int tls_accept(GV_TLSContext *ctx, int client_fd, void **tls_conn) {
-    if (!ctx || !tls_conn || client_fd < 0) return -1;
-
+/** @brief New server-side SSL on @p client_fd, or NULL with the reason logged. */
+static SSL *tls_attach(GV_TLSContext *ctx, int client_fd) {
     SSL *ssl = SSL_new(ctx->ssl_ctx);
     if (!ssl) {
         tls_log_errors("SSL_new");
-        return -1;
+        return NULL;
     }
-
 #ifndef _WIN32
     gv_net_nosigpipe(client_fd);
 #endif
     if (SSL_set_fd(ssl, client_fd) != 1) {
         tls_log_errors("SSL_set_fd");
         SSL_free(ssl);
-        return -1;
+        return NULL;
     }
+    return ssl;
+}
+
+int tls_accept(GV_TLSContext *ctx, int client_fd, void **tls_conn) {
+    if (!ctx || !tls_conn || client_fd < 0) return -1;
+    SSL *ssl = tls_attach(ctx, client_fd);
+    if (!ssl) return -1;
 
     int ret = SSL_accept(ssl);
     if (ret != 1) {
@@ -239,19 +239,8 @@ void tls_close_conn(void *tls_conn) {
 
 int tls_accept_nb(GV_TLSContext *ctx, int client_fd, void **tls_conn) {
     if (!ctx || !tls_conn || client_fd < 0) return -1;
-    SSL *ssl = SSL_new(ctx->ssl_ctx);
-    if (!ssl) {
-        tls_log_errors("SSL_new");
-        return -1;
-    }
-#ifndef _WIN32
-    gv_net_nosigpipe(client_fd);
-#endif
-    if (SSL_set_fd(ssl, client_fd) != 1) {
-        tls_log_errors("SSL_set_fd");
-        SSL_free(ssl);
-        return -1;
-    }
+    SSL *ssl = tls_attach(ctx, client_fd);
+    if (!ssl) return -1;
     SSL_set_accept_state(ssl);
     *tls_conn = ssl;
     return 0;
@@ -359,14 +348,6 @@ struct GV_TLSContext {
 
 int tls_is_available(void) {
     return 0;
-}
-
-void tls_config_init(GV_TLSConfig *config) {
-    if (!config) return;
-    memset(config, 0, sizeof(*config));
-    config->min_version   = GV_TLS_1_2;
-    config->cipher_list   = NULL;
-    config->verify_client = 0;
 }
 
 GV_TLSContext *tls_create(const GV_TLSConfig *config) {

@@ -1,9 +1,6 @@
 /**
  * @file crypto.c
- * @brief Encryption implementation.
- *
- * This is a portable implementation. For production, consider using
- * OpenSSL or libsodium for better performance and security auditing.
+ * @brief AES-256 encryption of buffers and files, key derivation and random bytes.
  */
 
 #include "security/crypto.h"
@@ -411,6 +408,14 @@ done:
 }
 #endif /* GV_HAVE_OPENSSL */
 
+/** @brief Encrypt-then-MAC tag of @p len bytes of IV and ciphertext. */
+static void cbc_mac(const GV_CryptoKey *key, const unsigned char *data, size_t len,
+                    unsigned char *mac) {
+    unsigned char mac_key[32];
+    crypto_hmac_sha256(key->key, 32, (const unsigned char *)"GV-CBC-EtM-v1", 13, mac_key);
+    crypto_hmac_sha256(mac_key, 32, data, len, mac);
+}
+
 int crypto_encrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                        const unsigned char *plaintext, size_t plaintext_len,
                        unsigned char *ciphertext, size_t *ciphertext_len) {
@@ -437,7 +442,6 @@ int crypto_encrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
 
     size_t pad_len = 16 - (plaintext_len % 16);
     size_t total_len = plaintext_len + pad_len;
-    *ciphertext_len = CBC_IV_LEN + total_len;
 
     memcpy(ciphertext, iv, CBC_IV_LEN);
     unsigned char prev_block[16];
@@ -465,77 +469,8 @@ int crypto_encrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
         pos += 16;
     }
 
-    unsigned char mac_key[32];
-    crypto_hmac_sha256(key->key, 32, (const unsigned char *)"GV-CBC-EtM-v1", 13, mac_key);
-    crypto_hmac_sha256(mac_key, 32, ciphertext, CBC_IV_LEN + total_len,
-                       ciphertext + CBC_IV_LEN + total_len);
+    cbc_mac(key, ciphertext, CBC_IV_LEN + total_len, ciphertext + CBC_IV_LEN + total_len);
     *ciphertext_len = CBC_IV_LEN + total_len + CBC_MAC_LEN;
-    return 0;
-}
-
-int crypto_decrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
-                       const unsigned char *ciphertext, size_t ciphertext_len,
-                       unsigned char *plaintext, size_t *plaintext_len) {
-    if (!ctx || !key || !ciphertext || !plaintext || !plaintext_len) return -1;
-
-    if (ctx->config.algorithm == GV_CRYPTO_AES_256_GCM) {
-#ifdef GV_HAVE_OPENSSL
-        return gcm_decrypt_openssl(key, ciphertext, ciphertext_len,
-                                   plaintext, plaintext_len);
-#else
-        return -1;
-#endif
-    }
-    if (ctx->config.algorithm != GV_CRYPTO_AES_256_CBC) {
-        return -1;
-    }
-
-    if (ciphertext_len < CBC_IV_LEN + CBC_MAC_LEN) return -1;
-
-    size_t maced_len = ciphertext_len - CBC_MAC_LEN;
-    unsigned char mac_key[32], expect_mac[32];
-    crypto_hmac_sha256(key->key, 32, (const unsigned char *)"GV-CBC-EtM-v1", 13, mac_key);
-    crypto_hmac_sha256(mac_key, 32, ciphertext, maced_len, expect_mac);
-    if (crypto_constant_time_compare(expect_mac, ciphertext + maced_len, CBC_MAC_LEN) != 0) {
-        return -1;
-    }
-
-    const unsigned char *iv = ciphertext;
-    const unsigned char *ct = ciphertext + CBC_IV_LEN;
-    size_t ct_len = maced_len - CBC_IV_LEN;
-    if (ct_len == 0 || ct_len % 16 != 0) return -1;
-
-    unsigned char roundkeys[240];
-    aes256_key_expansion(key->key, roundkeys);
-
-    unsigned char prev_block[16];
-    memcpy(prev_block, iv, CBC_IV_LEN);
-
-    for (size_t pos = 0; pos < ct_len; pos += 16) {
-        unsigned char block[16];
-        aes256_decrypt_block(ct + pos, block, roundkeys);
-
-        for (int i = 0; i < 16; i++) {
-            block[i] ^= prev_block[i];
-        }
-
-        memcpy(plaintext + pos, block, 16);
-        memcpy(prev_block, ct + pos, 16);
-    }
-
-    unsigned char pad = plaintext[ct_len - 1];
-    unsigned int bad = (pad == 0) | (pad > 16);
-    unsigned int eff = (pad >= 1 && pad <= 16) ? pad : 1;
-    for (unsigned int i = 0; i < 16; i++) {
-        unsigned int in_pad = (i < eff) ? 1u : 0u;
-        unsigned int mism = (plaintext[ct_len - 1 - i] != pad) ? 1u : 0u;
-        bad |= (in_pad & mism);
-    }
-    if (bad) {
-        return -1;
-    }
-    *plaintext_len = ct_len - pad;
-
     return 0;
 }
 
@@ -573,6 +508,35 @@ int crypto_decrypt_cbc_legacy(const GV_CryptoKey *key,
     return 0;
 }
 
+int crypto_decrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
+                       const unsigned char *ciphertext, size_t ciphertext_len,
+                       unsigned char *plaintext, size_t *plaintext_len) {
+    if (!ctx || !key || !ciphertext || !plaintext || !plaintext_len) return -1;
+
+    if (ctx->config.algorithm == GV_CRYPTO_AES_256_GCM) {
+#ifdef GV_HAVE_OPENSSL
+        return gcm_decrypt_openssl(key, ciphertext, ciphertext_len,
+                                   plaintext, plaintext_len);
+#else
+        return -1;
+#endif
+    }
+    if (ctx->config.algorithm != GV_CRYPTO_AES_256_CBC) {
+        return -1;
+    }
+
+    if (ciphertext_len < CBC_IV_LEN + CBC_MAC_LEN) return -1;
+
+    size_t maced_len = ciphertext_len - CBC_MAC_LEN;
+    unsigned char expect_mac[CBC_MAC_LEN];
+    cbc_mac(key, ciphertext, maced_len, expect_mac);
+    if (crypto_constant_time_compare(expect_mac, ciphertext + maced_len, CBC_MAC_LEN) != 0) {
+        return -1;
+    }
+
+    return crypto_decrypt_cbc_legacy(key, ciphertext, maced_len, plaintext, plaintext_len);
+}
+
 #define FILE_BUFFER_SIZE (64 * 1024)
 #define FILE_MAGIC "GVEF"
 #define FILE_VERSION 2
@@ -596,18 +560,24 @@ static int file_read_len(FILE *fp, uint32_t *len) {
     return 1;
 }
 
+/** @brief Open @p input_path for reading and @p output_path for an atomic write; -1 with neither open. */
+static int file_open_pair(const char *input_path, const char *output_path, FILE **fin,
+                          GV_AtomicFile *af, FILE **fout) {
+    *fin = fopen(input_path, "rb");
+    if (!*fin) return -1;
+    *fout = gv_atomic_open(af, output_path);
+    if (*fout) return 0;
+    fclose(*fin);
+    return -1;
+}
+
 int crypto_encrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                             const char *input_path, const char *output_path) {
     if (!ctx || !key || !input_path || !output_path) return -1;
 
-    FILE *fin = fopen(input_path, "rb");
-    if (!fin) return -1;
+    FILE *fin, *fout;
     GV_AtomicFile af;
-    FILE *fout = gv_atomic_open(&af, output_path);
-    if (!fout) {
-        fclose(fin);
-        return -1;
-    }
+    if (file_open_pair(input_path, output_path, &fin, &af, &fout) != 0) return -1;
 
     unsigned char *cur = gv_alloc(FILE_CHUNK_HDR + FILE_BUFFER_SIZE);
     unsigned char *next = gv_alloc(FILE_BUFFER_SIZE);
@@ -658,14 +628,9 @@ int crypto_decrypt_file(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                             const char *input_path, const char *output_path) {
     if (!ctx || !key || !input_path || !output_path) return -1;
 
-    FILE *fin = fopen(input_path, "rb");
-    if (!fin) return -1;
+    FILE *fin, *fout;
     GV_AtomicFile af;
-    FILE *fout = gv_atomic_open(&af, output_path);
-    if (!fout) {
-        fclose(fin);
-        return -1;
-    }
+    if (file_open_pair(input_path, output_path, &fin, &af, &fout) != 0) return -1;
 
     size_t cap = FILE_CHUNK_HDR + FILE_BUFFER_SIZE + CRYPTO_MAX_OVERHEAD;
     unsigned char *cbuf = gv_alloc(cap);
@@ -710,14 +675,9 @@ int crypto_decrypt_file_legacy(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                                const char *input_path, const char *output_path) {
     if (!ctx || !key || !input_path || !output_path) return -1;
 
-    FILE *fin = fopen(input_path, "rb");
-    if (!fin) return -1;
+    FILE *fin, *fout;
     GV_AtomicFile af;
-    FILE *fout = gv_atomic_open(&af, output_path);
-    if (!fout) {
-        fclose(fin);
-        return -1;
-    }
+    if (file_open_pair(input_path, output_path, &fin, &af, &fout) != 0) return -1;
 
     size_t cap = FILE_BUFFER_SIZE + CRYPTO_MAX_OVERHEAD;
     unsigned char *cbuf = gv_alloc(cap);

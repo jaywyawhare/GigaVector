@@ -130,6 +130,13 @@ int auth_add_api_key(GV_AuthManager *auth, const char *key_id,
                          const char *key_hash, const char *description,
                          uint64_t expires_at);
 
+/** @brief auth_add_api_key granting @p scope. */
+int auth_add_api_key_scoped(GV_AuthManager *auth, const char *key_id, const char *key_hash,
+                            const char *description, uint64_t expires_at, GV_AuthScope scope);
+
+/** @brief Write the hash auth_add_api_key takes for @p api_key (64 hex characters) to @p out; 0 or -1. */
+int auth_hash_api_key(const char *api_key, char out[65]);
+
 /**
  * @brief Revoke an API key.
  *
