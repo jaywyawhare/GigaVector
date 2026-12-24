@@ -427,8 +427,8 @@ if(BUILD_TESTS)
             target_compile_options(test_${TEST_NAME} PRIVATE -UNDEBUG)
         endif()
         add_test(NAME ${TEST_NAME} COMMAND test_${TEST_NAME})
-        # The heaviest tests need headroom on small CI machines.
-        if(TEST_NAME MATCHES "^(ivfdisk|diskann|cold_safety|hnsw_bulk)$")
+        # Instrumented builds and the heaviest tests need headroom on small CI machines.
+        if(ENABLE_SANITIZERS OR ENABLE_TSAN OR TEST_NAME MATCHES "^(ivfdisk|diskann|cold_safety|hnsw_bulk)$")
             set_tests_properties(${TEST_NAME} PROPERTIES TIMEOUT 300)
         else()
             set_tests_properties(${TEST_NAME} PROPERTIES TIMEOUT 120)
