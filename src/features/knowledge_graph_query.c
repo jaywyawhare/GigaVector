@@ -24,6 +24,10 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <limits.h>
+#include <math.h>
+
+#define KG_DUP_BLOCK 256 /**< Pairs whose distance is computed in one go. */
+#define KG_DUP_PLAIN 4   /**< Entities compared before the unit vectors of all are worth making. */
 
 /** @brief Edge record behind an adjacency ref (NULL if it vanished). */
 static const GV_GraphEdge *kg_ref_edge(const GV_KnowledgeGraph *kg, const GV_GraphEdgeRef *r) {
@@ -379,6 +383,20 @@ int kg_resolve_entity(GV_KnowledgeGraph *kg, const char *name,
     return (int)id;
 }
 
+/** @brief First @p head numbers of every embedding scaled to length one, in slot order; NULL on OOM. */
+static float *kg_unit_heads(const GV_KnowledgeGraph *kg, size_t head) {
+    size_t dim = kg->config.embedding_dimension, n = kg->embedding_count;
+    float *out = n > SIZE_MAX / sizeof(float) / head ? NULL : (float *)gv_alloc(n * head * sizeof(float));
+    for (size_t i = 0; out && i < n; i++) {
+        const float *v = kg->emb_nodes[i]->view.embedding;
+        float dot, na, nb;
+        gv_dot_norms(v, v, dim, &dot, &na, &nb);
+        float scale = na < 1e-12f ? 0.0f : 1.0f / sqrtf(na);
+        for (size_t d = 0; d < head; d++) out[i * head + d] = v[d] * scale;
+    }
+    return out;
+}
+
 int kg_find_duplicates(const GV_KnowledgeGraph *kg, float threshold,
                        GV_KGLinkPrediction *out, size_t max_count) {
     if (!kg || !out || max_count == 0) return -1;
@@ -388,8 +406,15 @@ int kg_find_duplicates(const GV_KnowledgeGraph *kg, float threshold,
     size_t found = 0;
     size_t dim = kg->config.embedding_dimension;
     size_t n = kg->embedding_count;
+    size_t head = threshold >= 0.9f && dim >= 32 ? dim / 4 : dim;
+    float *heads = NULL, far[KG_DUP_BLOCK], limit = 2.0f - 2.0f * threshold + 1e-3f;
     for (size_t i = 0; i < n && found < max_count; i++) {
+        if (i == KG_DUP_PLAIN) heads = kg_unit_heads(kg, head);
         for (size_t j = i + 1; j < n && found < max_count; j++) {
+            size_t at = (j - i - 1) % KG_DUP_BLOCK;
+            if (heads && at == 0)
+                gv_l2sq_rows(heads + i * head, heads + j * head, n - j < KG_DUP_BLOCK ? n - j : KG_DUP_BLOCK, head, far);
+            if (heads && far[at] > limit) continue;
             float sim = cosine_similarity(kg->emb_nodes[i]->view.embedding,
                                           kg->emb_nodes[j]->view.embedding, dim);
             if (sim >= threshold) {
@@ -401,6 +426,7 @@ int kg_find_duplicates(const GV_KnowledgeGraph *kg, float threshold,
             }
         }
     }
+    gv_free(heads);
     KG_RDUNLOCK(kg);
     return (int)found;
 }

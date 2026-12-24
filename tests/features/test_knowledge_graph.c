@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "features/knowledge_graph.h"
+#include "search/distance.h"
 #include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
@@ -622,6 +623,46 @@ static int test_spreading_activation_cycle(void) {
     return 0;
 }
 
+/** @brief Duplicate search reports the pairs and similarities that comparing every two entities gives, in that order. */
+static int test_duplicates_match_all_pairs(void) {
+    enum { N = 400, D = 64 };
+    static float v[N][D];
+    static GV_KGLinkPrediction out[N * N / 2];
+    GV_KGConfig cfg;
+    kg_config_init(&cfg);
+    cfg.embedding_dimension = D;
+    GV_KnowledgeGraph *kg = kg_create(&cfg);
+    uint64_t rng = 5;
+    for (int i = 0; i < N; i++) {
+        char name[16];
+        float noise = (float)(i % 5) * 0.05f;
+        for (int d = 0; d < D; d++) {
+            float r = (float)((gv_test_xorshift64(&rng) >> 16) % 2001) / 1000.0f - 1.0f;
+            v[i][d] = i == 7 ? 0.0f : i < 40 ? r : v[i % 40][d] * (float)(1 + i % 3) + noise * r;
+        }
+        snprintf(name, sizeof(name), "e%d", i);
+        ASSERT(kg_add_entity(kg, name, "T", v[i], D) == (uint64_t)i + 1, "entity");
+    }
+    static const float thresholds[] = {0.0f, 0.3f, 0.8f, 0.9f, 0.99f, 1.0f};
+    for (size_t t = 0; t < sizeof(thresholds) / sizeof(*thresholds); t++)
+        for (int pass = 0; pass < 2; pass++) {
+            size_t max = pass ? 25 : N * N / 2, want = 0;
+            int got = kg_find_duplicates(kg, thresholds[t], out, max);
+            for (int i = 0; i < N && want < max; i++)
+                for (int j = i + 1; j < N && want < max; j++) {
+                    float sim = cosine_similarity(v[i], v[j], D);
+                    if (sim < thresholds[t]) continue;
+                    ASSERT((int)want < got && out[want].entity_a == (uint64_t)i + 1 && out[want].entity_b == (uint64_t)j + 1 &&
+                               out[want].confidence == sim, "pair");
+                    want++;
+                }
+            ASSERT((int)want == got && (want > 0 || t == 5), "number of pairs");
+            for (int i = 0; i < got; i++) gv_free(out[i].predicted_predicate);
+        }
+    kg_destroy(kg);
+    return 0;
+}
+
 int main(void) {
     TestEntry tests[] = {
         {"create/destroy",          test_create_destroy},
@@ -644,6 +685,7 @@ int main(void) {
         {"table growth",            test_table_growth},
         {"copy api",                test_copy_api},
         {"spreading activation",    test_spreading_activation_cycle},
+        {"duplicates",              test_duplicates_match_all_pairs},
     };
 
     int total = (int)(sizeof(tests) / sizeof(tests[0]));
