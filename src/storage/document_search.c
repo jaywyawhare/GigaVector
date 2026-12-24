@@ -58,17 +58,20 @@ static void cand_add_fact(Cand *c, const char *fact) {
     if (c->facts[c->fact_count]) c->fact_count++;
 }
 
-void gv_enriched_results_free(GV_EnrichedResult *r, size_t n) {
-    if (!r) return;
+/** @brief Free what the @p n results at @p r own, not the array. */
+static void enriched_clear(GV_EnrichedResult *r, size_t n) {
     for (size_t i = 0; i < n; i++) {
         gv_free(r[i].chunk_text);
         if (r[i].triplets) kg_free_triples(r[i].triplets, r[i].triplet_count);
         gv_free(r[i].triplets);
-        if (r[i].facts) {
-            for (size_t j = 0; j < r[i].fact_count; j++) gv_free(r[i].facts[j]);
-            gv_free(r[i].facts);
-        }
+        for (size_t j = 0; j < r[i].fact_count; j++) gv_free(r[i].facts[j]);
+        gv_free(r[i].facts);
     }
+}
+
+void gv_enriched_results_free(GV_EnrichedResult *r, size_t n) {
+    if (!r) return;
+    enriched_clear(r, n);
     gv_free(r);
 }
 
@@ -129,9 +132,10 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
 
     GV_EnrichedResult *res = (GV_EnrichedResult *)gv_alloc(ncand * sizeof(GV_EnrichedResult));
     if (!res) {
-        for (size_t i = 0; i < ncand; i++)
+        for (size_t i = 0; i < ncand; i++) {
             for (size_t j = 0; j < cands[i].fact_count; j++) gv_free(cands[i].facts[j]);
-        for (size_t i = 0; i < ncand; i++) gv_free(cands[i].facts);
+            gv_free(cands[i].facts);
+        }
         gv_free(cands);
         return -1;
     }
@@ -199,28 +203,20 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
                 for (size_t s3 = 0; s3 < nseeds; s3++) {
                     gv_id_bitmap_add(ctx_set, seeds[s3]);
                     GV_IdBitmap *nb =
-                        kg_entity_neighbor_set(kg, seeds[s3], 2 );
+                        kg_entity_neighbor_set(kg, seeds[s3], 2);
                     if (!nb) continue;
                     gv_id_bitmap_or_into(ctx_set, nb);
                     gv_id_bitmap_free(nb);
                 }
-                if (gv_id_bitmap_cardinality(ctx_set) > nseeds ||
-                    gv_id_bitmap_cardinality(ctx_set) > 0) {
-                    for (size_t i = 0; i < ncand; i++) {
-                        GV_EnrichedResult *e = &res[i];
-                        int hits = 0;
-                        for (size_t t = 0; t < e->triplet_count; t++) {
-                            if (gv_id_bitmap_contains(ctx_set,
-                                                      e->triplets[t].subject_id))
-                                hits++;
-                            if (gv_id_bitmap_contains(ctx_set,
-                                                      e->triplets[t].object_id))
-                                hits++;
-                        }
-                        e->graph_neighbor_hits = hits;
-                        if (hits > 0)
-                            e->score = (float)(e->score + rrf(0));
+                for (size_t i = 0; i < ncand; i++) {
+                    GV_EnrichedResult *e = &res[i];
+                    int hits = 0;
+                    for (size_t t = 0; t < e->triplet_count; t++) {
+                        if (gv_id_bitmap_contains(ctx_set, e->triplets[t].subject_id)) hits++;
+                        if (gv_id_bitmap_contains(ctx_set, e->triplets[t].object_id)) hits++;
                     }
+                    e->graph_neighbor_hits = hits;
+                    if (hits > 0) e->score = (float)(e->score + rrf(0));
                 }
                 gv_id_bitmap_free(ctx_set);
             }
@@ -237,15 +233,7 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
     gv_free(cands);
 
     size_t keep = ncand < k ? ncand : k;
-    for (size_t i = keep; i < ncand; i++) {
-        gv_free(res[i].chunk_text);
-        if (res[i].triplets) kg_free_triples(res[i].triplets, res[i].triplet_count);
-        gv_free(res[i].triplets);
-        if (res[i].facts) {
-            for (size_t j = 0; j < res[i].fact_count; j++) gv_free(res[i].facts[j]);
-            gv_free(res[i].facts);
-        }
-    }
+    enriched_clear(res + keep, ncand - keep);
 
     *out = res;
     *out_count = keep;
