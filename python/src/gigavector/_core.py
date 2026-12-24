@@ -7270,14 +7270,10 @@ class WebhookManager(_AutoClose):
 
     def register(self, webhook_id: str, config: WebhookConfig) -> None:
         c_cfg = ffi.new("GV_WebhookConfig *")
-        self._url = config.url.encode()
-        c_cfg.url = ffi.new("char[]", self._url)
+        keep: list = []
+        c_cfg.url = _cstr(config.url, keep)
         c_cfg.event_mask = config.event_mask
-        if config.secret:
-            self._secret = config.secret.encode()
-            c_cfg.secret = ffi.new("char[]", self._secret)
-        else:
-            c_cfg.secret = ffi.NULL
+        c_cfg.secret = _cstr(config.secret or None, keep)
         c_cfg.max_retries = config.max_retries
         c_cfg.timeout_ms = config.timeout_ms
         c_cfg.active = 1

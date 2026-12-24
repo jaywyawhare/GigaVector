@@ -10,8 +10,10 @@ import subprocess
 import sys
 import textwrap
 import unittest
+from unittest import mock
 
 import gigavector as gv
+from gigavector import _core
 
 _PRELUDE = """
 import gc, socket, sys, time
@@ -90,6 +92,23 @@ class TestStructStrings(LifetimeCase):
                     == ("chat_42", "extract", ("rel_one", "rel_two")), got
                 assert layer.update(memory, metadata=meta)
         """)
+
+    def test_webhook(self) -> None:
+        seen = []
+
+        class Lib:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def gv_webhook_register(self, mgr, webhook_id, config):
+                seen.append((_core._str(config.url), _core._str(config.secret)))
+                return 0
+
+        real = _core.lib
+        manager = gv.WebhookManager()
+        with mock.patch.object(_core, "lib", Lib()):
+            manager.register("hook", gv.WebhookConfig(url="http://host/one", secret="0123456789abcde"))
+        self.assertEqual(seen, [("http://host/one", "0123456789abcde")])
 
 
 if __name__ == "__main__":
