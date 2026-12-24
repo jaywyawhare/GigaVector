@@ -60,6 +60,21 @@ static size_t encode_varint(uint8_t *dst, size_t dst_cap, size_t value)
     return written;
 }
 
+/** @brief Append a block of @p len literals and the match offset @p off at @p dst + *@p op; 0, or -1 when it does not fit. */
+static int put_literals(uint8_t *dst, size_t dst_cap, size_t *op, const uint8_t *src, size_t len, size_t off)
+{
+    size_t at = *op, n = encode_varint(dst + at, dst_cap - at, len);
+    if (n == 0) return -1;
+    at += n;
+    if (at + len + 2 > dst_cap) return -1;
+    memcpy(dst + at, src, len);
+    at += len;
+    dst[at++] = (uint8_t)(off & 0xFF);
+    dst[at++] = (uint8_t)((off >> 8) & 0xFF);
+    *op = at;
+    return 0;
+}
+
 /** @brief Decode what encode_varint wrote; bytes consumed, or 0 on error. */
 static size_t decode_varint(const uint8_t *src, size_t src_len, size_t *value_out)
 {
@@ -97,14 +112,6 @@ static size_t compress_core(GV_Compressor *comp,
                             const uint8_t *src, size_t src_len,
                             uint8_t *dst, size_t dst_cap)
 {
-    if (src_len == 0) {
-        if (dst_cap < 3) return 0;
-        dst[0] = 0;
-        dst[1] = 0;
-        dst[2] = 0;
-        return 3;
-    }
-
     int search_depth = (comp->config.level <= 3)
                        ? GV_SEARCH_DEPTH_LOW
                        : GV_SEARCH_DEPTH_HIGH;
@@ -127,13 +134,10 @@ static size_t compress_core(GV_Compressor *comp,
 
         if (ip + GV_MIN_MATCH <= src_len && src + ip < match_limit) {
             uint32_t h = hash4(src + ip);
-            uint32_t candidate = comp->hash_table[h];
-
-            uint32_t cur_candidate = candidate;
+            uint32_t cur_candidate = comp->hash_table[h];
             for (int d = 0; d < search_depth; d++) {
-                if (cur_candidate == 0 && d > 0) break;
-                if (d == 0) cur_candidate = candidate;
-                else {
+                if (d > 0) {
+                    if (cur_candidate == 0) break;
                     if (cur_candidate >= GV_WINDOW_SIZE + 1) break;
                     cur_candidate = comp->chain[cur_candidate % (GV_WINDOW_SIZE + 1)];
                 }
@@ -155,22 +159,8 @@ static size_t compress_core(GV_Compressor *comp,
         }
 
         if (best_len >= GV_MIN_MATCH) {
-            size_t lit_len = ip - anchor;
-
-            size_t n = encode_varint(dst + op, dst_cap - op, lit_len);
-            if (n == 0) return 0;
-            op += n;
-
-            if (op + lit_len > dst_cap) return 0;
-            memcpy(dst + op, src + anchor, lit_len);
-            op += lit_len;
-
-            if (op + 2 > dst_cap) return 0;
-            dst[op++] = (uint8_t)(best_off & 0xFF);
-            dst[op++] = (uint8_t)((best_off >> 8) & 0xFF);
-
-            size_t encoded_ml = best_len - GV_MIN_MATCH;
-            n = encode_varint(dst + op, dst_cap - op, encoded_ml);
+            if (put_literals(dst, dst_cap, &op, src + anchor, ip - anchor, best_off) != 0) return 0;
+            size_t n = encode_varint(dst + op, dst_cap - op, best_len - GV_MIN_MATCH);
             if (n == 0) return 0;
             op += n;
 
@@ -187,30 +177,8 @@ static size_t compress_core(GV_Compressor *comp,
         }
     }
 
-    size_t lit_len = src_len - anchor;
-    if (lit_len > 0) {
-        size_t n = encode_varint(dst + op, dst_cap - op, lit_len);
-        if (n == 0) return 0;
-        op += n;
-
-        if (op + lit_len > dst_cap) return 0;
-        memcpy(dst + op, src + anchor, lit_len);
-        op += lit_len;
-
-        if (op + 2 > dst_cap) return 0;
-        dst[op++] = 0;
-        dst[op++] = 0;
-    }
-
-    size_t n = encode_varint(dst + op, dst_cap - op, 0);
-    if (n == 0) return 0;
-    op += n;
-
-    if (op + 2 > dst_cap) return 0;
-    dst[op++] = 0;
-    dst[op++] = 0;
-
-    return op;
+    if (anchor < src_len && put_literals(dst, dst_cap, &op, src + anchor, src_len - anchor, 0) != 0) return 0;
+    return put_literals(dst, dst_cap, &op, src_end, 0, 0) == 0 ? op : 0;
 }
 
 /** @brief Decode blocks up to the end marker; bytes written, or 0 on malformed input or a small buffer. */
