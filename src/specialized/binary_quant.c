@@ -15,16 +15,10 @@ GV_BinaryVector *binary_quantize(const float *data, size_t dimension) {
         return NULL;
     }
 
-    GV_BinaryVector *bv = (GV_BinaryVector *)gv_alloc(sizeof(GV_BinaryVector));
+    uint8_t *bits = (uint8_t *)gv_calloc(binary_bytes_needed(dimension), sizeof(uint8_t));
+    GV_BinaryVector *bv = binary_vector_wrap(bits, dimension);
     if (bv == NULL) {
-        return NULL;
-    }
-
-    bv->dimension = dimension;
-    bv->bytes_per_vector = binary_bytes_needed(dimension);
-    bv->bits = (uint8_t *)gv_calloc(bv->bytes_per_vector, sizeof(uint8_t));
-    if (bv->bits == NULL) {
-        gv_free(bv);
+        gv_free(bits);
         return NULL;
     }
 
@@ -59,20 +53,11 @@ void binary_vector_destroy(GV_BinaryVector *bv) {
     if (bv == NULL) {
         return;
     }
-    if (bv->bits != NULL) {
-        gv_free(bv->bits);
-    }
+    gv_free(bv->bits);
     gv_free(bv);
 }
 
 size_t binary_hamming_distance(const GV_BinaryVector *a, const GV_BinaryVector *b) {
-    if (a == NULL || b == NULL || a->bits == NULL || b->bits == NULL) {
-        return SIZE_MAX;
-    }
-    if (a->dimension != b->dimension) {
-        return SIZE_MAX;
-    }
-
     return binary_hamming_distance_fast(a, b);
 }
 
