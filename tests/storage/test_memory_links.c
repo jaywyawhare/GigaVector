@@ -168,6 +168,82 @@ static int test_memory_hnsw_delete(void) {
     return 0;
 }
 
+static int test_memory_link_reason_round_trip(void) {
+    GV_Database *db = NULL;
+    GV_MemoryLayer *layer = make_layer(&db);
+    ASSERT(layer != NULL, "create layer");
+
+    char longest[1001];
+    memset(longest, 'r', sizeof(longest) - 1);
+    longest[sizeof(longest) - 1] = '\0';
+    const char *reasons[] = {longest, "C:\\new\\table", "line\nbreak\x01", "a, {b}: [c]", "they said \"yes\" twice"};
+    enum { REASONS = sizeof(reasons) / sizeof(reasons[0]) };
+    float *embedding = make_embedding(2);
+    ASSERT(embedding != NULL, "embedding");
+    char *hub = memory_add(layer, "hub", embedding, NULL, NULL);
+    ASSERT(hub != NULL, "add hub");
+    for (int i = 0; i < REASONS; i++) {
+        char *id = memory_add(layer, "spoke", embedding, NULL, NULL);
+        ASSERT(id != NULL, "add spoke");
+        ASSERT(memory_link_create(layer, hub, id, GV_LINK_EXTENDS, 0.5f, reasons[i]) == 0, "create link");
+        gv_free(id);
+    }
+
+    GV_MemoryLink links[REASONS];
+    ASSERT(memory_link_get(layer, hub, links, REASONS) == REASONS, "every link kept");
+    for (int i = 0; i < REASONS; i++) {
+        ASSERT(links[i].target_memory_id != NULL, "target kept");
+        ASSERT(links[i].reason != NULL && strcmp(links[i].reason, reasons[i]) == 0, "reason kept");
+        ASSERT(links[i].link_type == GV_LINK_EXTENDS && links[i].strength == 0.5f, "type and strength kept");
+        memory_link_free(&links[i]);
+    }
+
+    gv_free(embedding);
+    gv_free(hub);
+    memory_layer_destroy(layer);
+    db_close(db);
+    return 0;
+}
+
+static int test_memory_links_malformed(void) {
+    GV_Database *db = NULL;
+    GV_MemoryLayer *layer = make_layer(&db);
+    ASSERT(layer != NULL, "create layer");
+
+    static const struct { const char *text, *target, *reason; } cases[] = {
+        {"[{\"target\":\"mem_9\",\"reason\":\"D:\\data\"}]", "mem_9", "D:\\data"},
+        {"[{\"target\":\"mem_9\",\"reason\":\"a\",\"reason\":\"b\"}]", "mem_9", "b"},
+        {"[{\"target\":\"mem_9\",\"reason\":\"cut", "mem_9", NULL},
+        {"[{\"target\":\"mem_9\",\"reason\":\"cut\\", "mem_9", NULL},
+        {"[{\"target\":\"mem_9\",\"reason", "mem_9", NULL},
+        {"[{\"target\":\"mem_9\",\"other\":\"cut", "mem_9", NULL},
+        {"[{\"target\":\"mem_9", NULL, NULL},
+        {"[{\"target\":\"mem_9\",\"type\":x}]", "mem_9", NULL},
+        {"[{target:mem_9}]", NULL, NULL},
+    };
+    float *embedding = make_embedding(3);
+    ASSERT(embedding != NULL, "embedding");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char id[16];
+        snprintf(id, sizeof(id), "raw_%zu", i);
+        const char *keys[] = {"memory_id", "memory_links"};
+        const char *values[] = {id, cases[i].text};
+        ASSERT(db_add_vector_with_rich_metadata(db, embedding, 8, keys, values, 2) == 0, "add row");
+        GV_MemoryLink link;
+        ASSERT(memory_link_get(layer, id, &link, 1) == 1, "one link");
+        ASSERT(cases[i].target ? link.target_memory_id && strcmp(link.target_memory_id, cases[i].target) == 0
+                               : link.target_memory_id == NULL, "target");
+        ASSERT(cases[i].reason ? link.reason && strcmp(link.reason, cases[i].reason) == 0 : link.reason == NULL,
+               "reason");
+        memory_link_free(&link);
+    }
+
+    gv_free(embedding);
+    memory_layer_destroy(layer);
+    db_close(db);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -177,6 +253,8 @@ int main(void) {
         {"memory_typed_links", test_memory_typed_links},
         {"memory_record_access_persists", test_memory_record_access_persists},
         {"memory_hnsw_delete", test_memory_hnsw_delete},
+        {"memory_link_reason_round_trip", test_memory_link_reason_round_trip},
+        {"memory_links_malformed", test_memory_links_malformed},
     };
     int n = (int)(sizeof(tests) / sizeof(tests[0]));
     int passed = 0;
