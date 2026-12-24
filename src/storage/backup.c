@@ -749,21 +749,27 @@ static int bak_parse(const unsigned char *buf, size_t len, BakImage *img, const 
     return 0;
 }
 
+/** @brief SHA-256 of a plaintext backup as hex, its checksum field zeroed and left so; 0 or -1. */
+static int bak_hash(unsigned char *buf, size_t len, char hex[65]) {
+    unsigned char hash[32];
+    memset(buf + BACKUP_HEADER_FIXED_SIZE, 0, BACKUP_CHECKSUM_LEN);
+    if (auth_sha256(buf, len, hash) != 0) return -1;
+    auth_to_hex(hash, 32, hex);
+    return 0;
+}
+
 /** @brief Check the embedded SHA-256 of a plaintext backup held in @p buf. */
 static int bak_checksum_ok(unsigned char *buf, size_t len, const BakImage *img, const char **err) {
     if (!img->has_checksum) return 0;
     unsigned char saved[BACKUP_CHECKSUM_LEN];
     memcpy(saved, buf + BACKUP_HEADER_FIXED_SIZE, BACKUP_CHECKSUM_LEN);
-    memset(buf + BACKUP_HEADER_FIXED_SIZE, 0, BACKUP_CHECKSUM_LEN);
-    unsigned char hash[32];
     char hex[65];
-    int rc = auth_sha256(buf, len, hash);
+    int rc = bak_hash(buf, len, hex);
     memcpy(buf + BACKUP_HEADER_FIXED_SIZE, saved, BACKUP_CHECKSUM_LEN);
     if (rc != 0) {
         *err = "Failed to compute backup checksum";
         return -1;
     }
-    auth_to_hex(hash, 32, hex);
     if (memcmp(hex, saved, BACKUP_CHECKSUM_LEN) != 0) {
         *err = "Checksum mismatch - backup may be corrupted";
         return -1;
@@ -832,11 +838,8 @@ static int bak_finalize(BakBuf *b, uint64_t data_size) {
     if (b->err || b->len < BACKUP_HEADER_SIZE) return -1;
     gv_put_u64(b->data + BACKUP_SIZES_OFFSET, data_size);
     gv_put_u64(b->data + BACKUP_SIZES_OFFSET + 8, 0);
-    memset(b->data + BACKUP_HEADER_FIXED_SIZE, 0, BACKUP_CHECKSUM_LEN);
-    unsigned char hash[32];
     char hex[65];
-    if (auth_sha256(b->data, b->len, hash) != 0) return -1;
-    auth_to_hex(hash, 32, hex);
+    if (bak_hash(b->data, b->len, hex) != 0) return -1;
     memcpy(b->data + BACKUP_HEADER_FIXED_SIZE, hex, BACKUP_CHECKSUM_LEN);
     return 0;
 }
@@ -1335,9 +1338,10 @@ GV_BackupResult *backup_create_incremental(GV_Database *db, const char *backup_p
     size_t *bmeta_len = gv_calloc(base_count ? base_count : 1, sizeof(*bmeta_len));
     float *bvec = gv_alloc(dim * sizeof(float));
     BakBuf b = {0}, upd = {0}, meta = {0}, scratch = {0};
+    GV_BackupResult *result = NULL;
     if (!bmeta || !bmeta_len || !bvec) {
         err = "Memory allocation failed";
-        goto fail;
+        goto done;
     }
     (void)bak_index_metadata(&bi, bmeta, bmeta_len);
 
@@ -1345,7 +1349,7 @@ GV_BackupResult *backup_create_incremental(GV_Database *db, const char *backup_p
     if (db->dimension != dim) {
         pthread_rwlock_unlock(&db->rwlock);
         err = "Dimension mismatch with base backup";
-        goto fail;
+        goto done;
     }
     const GV_SoAStorage *rows = db_row_store(db);
     uint64_t total = db->count;
@@ -1396,25 +1400,23 @@ GV_BackupResult *backup_create_incremental(GV_Database *db, const char *backup_p
     }
     if (upd.err || meta.err || scratch.err || bak_finalize(&b, appended * dim * sizeof(float)) != 0) {
         err = "Failed to serialize incremental backup (out of memory?)";
-        goto fail;
+        goto done;
     }
-    if (opts->verify_after && bak_self_verify(&b, &err) != 0) goto fail;
-    if (bak_publish(backup_path, &b, cmp_algo, opts->encryption_key, &err) != 0) goto fail;
+    if (opts->verify_after && bak_self_verify(&b, &err) != 0) goto done;
+    if (bak_publish(backup_path, &b, cmp_algo, opts->encryption_key, &err) != 0) goto done;
 
-    bb_free(&b); bb_free(&upd); bb_free(&meta); bb_free(&scratch); bb_free(&base);
-    gv_free(bmeta); gv_free(bmeta_len); gv_free(bvec);
-    GV_BackupResult *result = create_result(1, NULL);
+    err = NULL;
+    result = create_result(1, NULL);
     if (result) {
         result->vectors_processed = appended + n_upd;
         result->bytes_processed = (appended + n_upd) * dim * sizeof(float);
         result->elapsed_seconds = get_time_seconds() - start_time;
     }
-    return result;
 
-fail:
+done:
     bb_free(&b); bb_free(&upd); bb_free(&meta); bb_free(&scratch); bb_free(&base);
     gv_free(bmeta); gv_free(bmeta_len); gv_free(bvec);
-    return create_result(0, err);
+    return err ? create_result(0, err) : result;
 }
 
 GV_BackupResult *backup_merge(const char *base_backup_path,
@@ -1440,23 +1442,24 @@ GV_BackupResult *backup_merge_with_key(const char *base_backup_path,
     unsigned char *dead = NULL;
     BakBuf *incs = NULL;
     size_t pick = SIZE_MAX;
+    GV_BackupResult *result = NULL;
     if (bak_load_base(base_backup_path, key, &base, &bi, &cmp_algo, &err) != 0) return create_result(0, err);
     incs = gv_calloc(incremental_count ? incremental_count : 1, sizeof(*incs));
-    if (!incs) { err = "Memory allocation failed"; goto fail; }
+    if (!incs) { err = "Memory allocation failed"; goto done; }
     for (size_t i = 0; i < incremental_count; i++) {
-        if (bak_load_image(incremental_paths[i], key, 1, &incs[i], &ii, NULL, &err) != 0) goto fail;
+        if (bak_load_image(incremental_paths[i], key, 1, &incs[i], &ii, NULL, &err) != 0) goto done;
         if (!ii.incremental || ii.h.dimension != bi.h.dimension) {
             err = "Incremental backup does not match the base (not incremental or dimension differs)";
-            goto fail;
+            goto done;
         }
         if (!ii.legacy_incremental && bi.has_checksum &&
             memcmp(ii.base_checksum, bi.h.checksum, BACKUP_CHECKSUM_LEN) != 0) {
             err = "Incremental backup was taken against a different base backup";
-            goto fail;
+            goto done;
         }
         if (ii.base_count != bi.h.vector_count) {
             err = "Incremental backup does not start at the base backup's slot count";
-            goto fail;
+            goto done;
         }
         if (pick == SIZE_MAX || ii.h.created_at >= chosen.h.created_at) {
             pick = i;
@@ -1473,7 +1476,7 @@ GV_BackupResult *backup_merge_with_key(const char *base_backup_path,
     msrc = gv_calloc(slots ? slots : 1, sizeof(*msrc));
     mlen = gv_calloc(slots ? slots : 1, sizeof(*mlen));
     dead = gv_calloc(slots ? slots : 1, 1);
-    if (!vsrc || !msrc || !mlen || !dead) { err = "Memory allocation failed"; goto fail; }
+    if (!vsrc || !msrc || !mlen || !dead) { err = "Memory allocation failed"; goto done; }
     for (uint64_t i = 0; i < base_count; i++) vsrc[i] = bi.vecs + (size_t)i * per_vec;
     for (uint64_t i = 0; i < bi.n_dead; i++) dead[gv_get_u64(bi.dead + i * 8)] = 1;
     int meta_present = (int)bi.meta_present;
@@ -1499,7 +1502,7 @@ GV_BackupResult *backup_merge_with_key(const char *base_backup_path,
                 size_t l;
                 if (rd_u64(&r, &slot) != 0 || rd_metadata(&r, &s, &l) != 0) {
                     err = "Incremental backup metadata section is corrupt";
-                    goto fail;
+                    goto done;
                 }
                 msrc[slot] = s;
                 mlen[slot] = l;
@@ -1527,25 +1530,21 @@ GV_BackupResult *backup_merge_with_key(const char *base_backup_path,
     }
     if (bak_finalize(&out, total * per_vec) != 0) {
         err = "Failed to serialize merged backup (out of memory?)";
-        goto fail;
+        goto done;
     }
-    if (bak_self_verify(&out, &err) != 0) goto fail;
-    if (bak_publish(output_path, &out, cmp_algo, key, &err) != 0) goto fail;
+    if (bak_self_verify(&out, &err) != 0) goto done;
+    if (bak_publish(output_path, &out, cmp_algo, key, &err) != 0) goto done;
 
-    for (size_t i = 0; i < incremental_count; i++) bb_free(&incs[i]);
-    gv_free(incs);
-    bb_free(&base); bb_free(&out);
-    gv_free(vsrc); gv_free(msrc); gv_free(mlen); gv_free(dead);
-    GV_BackupResult *result = create_result(1, NULL);
+    err = NULL;
+    result = create_result(1, NULL);
     if (result) result->vectors_processed = total;
-    return result;
 
-fail:
+done:
     for (size_t i = 0; incs && i < incremental_count; i++) bb_free(&incs[i]);
     gv_free(incs);
     bb_free(&base); bb_free(&out);
     gv_free(vsrc); gv_free(msrc); gv_free(mlen); gv_free(dead);
-    return create_result(0, err);
+    return err ? create_result(0, err) : result;
 }
 
 int backup_compute_checksum(const char *backup_path, char *checksum_out) {
@@ -1590,7 +1589,7 @@ static int backup_tmp_path(char *buf, size_t n, const char *key) {
     unsigned char rnd[8];
     if (gv_secure_random_bytes(rnd, sizeof(rnd)) != 0) return -1;
     char rhex[17];
-    for (int i = 0; i < 8; i++) snprintf(rhex + i * 2, 3, "%02x", rnd[i]);
+    auth_to_hex(rnd, sizeof(rnd), rhex);
     int w = snprintf(buf, n, "%s/gvbackup-%d-%08x-%s.tmp", dir, (int)getpid(), h, rhex);
     return (w > 0 && (size_t)w < n) ? 0 : -1;
 }
