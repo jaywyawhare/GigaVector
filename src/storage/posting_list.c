@@ -14,9 +14,16 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <dirent.h>
+#include <fcntl.h>
+#include <pthread.h>
+
 #include "core/compat.h"
+#include "core/crc32.h"
 #include "core/utils.h"
 #include "core/id_bitmap.h"
+#include "core/io_batch.h"
+#include "storage/db_index_ops.h"
 #include "storage/disk_page_cache.h"
 #include "storage/mmap.h"
 
@@ -28,17 +35,27 @@
 #define mkdir(path, mode) _mkdir(path)
 #define fsync(fd) _commit(fd)
 #endif
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 
 #define GV_POSTING_SEG_MAGIC       "GVPS"
 #define GV_POSTING_CAT_MAGIC       "GVPC"
-#define GV_POSTING_CAT_VERSION     3u   /**< v2 adds commit_counter, v3 adds log_gen. */
+#define GV_POSTING_CAT_VERSION     4u   /**< v2 adds commit_counter, v3 adds log_gen, v4 adds extent refs. */
 #define GV_POSTING_CAT_LOG_SUFFIX  ".log"
 #define GV_POSTING_CAT_LOG_MAGIC   0x4C434756u  /**< "VGCL" */
+#define GV_POSTING_CAT_LOG_MAGIC2  0x324C4356u  /**< "VCL2": records that also drop segments and name extents. */
 #define GV_POSTING_CAT_LOG_MIN_COMPACT (1u << 20)
 #define GV_POSTING_SEG_FMT_V1      1u
 #define GV_POSTING_SEG_FMT_V2      2u
 #define GV_POSTING_SEG_FMT_V3      3u
+#define GV_POSTING_SEG_FMT_CODED   4u
 #define GV_POSTING_SEG_HDR_SIZE    64u
+#define GV_POSTING_CODED_HDR       128u
+#define GV_POSTING_EXTENT_BYTES    (256u * 1024u * 1024u)
+#define GV_POSTING_ENCODE_WINDOW   (32u * 1024u * 1024u)
+#define GV_POSTING_MAX_OPEN_EXTENTS 96u
+#define GV_POSTING_FOLD_RUN        8u
 #define GV_POSTING_ENTRY_HDR_V12   16u
 #define GV_POSTING_ENTRY_HDR_V3    24u
 #define GV_POSTING_MAX_SEGMENT_BYTES (2u * 1024u * 1024u)
@@ -52,8 +69,21 @@ typedef struct {
     uint64_t sequence;
     uint64_t byte_len;
     uint32_t live_count;
+    uint32_t records;       /**< Entries, 0 when unknown (legacy segments). */
+    uint32_t hot_len;       /**< Header plus hot region of a coded segment. */
+    uint64_t extent;        /**< Extent holding a coded segment; 0 for a segment with its own file. */
+    uint64_t offset;
     char *rel_path;
 } PostingSegmentRef;
+
+typedef struct {
+    uint64_t id;
+    uint64_t size;
+    uint64_t live;
+    uint64_t last_use;
+    unsigned pins;
+    int fd;
+} PostingExtent;
 
 struct GV_PostingCatalog {
     char *base_dir;
@@ -69,6 +99,15 @@ struct GV_PostingCatalog {
     uint64_t log_gen;          /**< Generation stamped on catalog log records; the snapshot covers lower ones. */
     uint64_t log_bytes;        /**< Current size of the catalog append log. */
     uint64_t snapshot_bytes;   /**< Size of the last full catalog snapshot. */
+    int force_snapshot;        /**< The log cannot take the next record; write a snapshot instead. */
+    pthread_mutex_t extent_mu; /**< Guards the open handles, pins and last_use of extents. */
+    PostingExtent **extents;   /**< Sorted by id. */
+    size_t extent_count;
+    size_t extent_cap;
+    size_t extent_open;
+    uint64_t extent_clock;
+    uint64_t next_extent;
+    PostingExtent *write_extent;
 };
 
 typedef struct {
@@ -95,6 +134,12 @@ typedef struct {
 
 static int posting_catalog_reconcile_head_live_counts(GV_PostingCatalog *cat,
                                                       uint64_t head_id);
+static int posting_coded_visit_buffer(const uint8_t *data, size_t len, size_t max_dimension, GV_PostingVisitFn fn,
+                                      void *ctx);
+static int posting_coded_visit(GV_PostingCatalog *cat, const PostingSegmentRef *ref, GV_PostingVisitFn fn, void *ctx);
+static int posting_extents_attach(GV_PostingCatalog *cat);
+static void posting_extents_close(GV_PostingCatalog *cat);
+static void posting_segment_forget(GV_PostingCatalog *cat, const PostingSegmentRef *ref, int unlink_file);
 
 static const float *posting_bytes_as_floats(const uint8_t *bytes)
 {
@@ -120,13 +165,6 @@ static int posting_join_path(char *buf, size_t buflen, const char *a, const char
     if (!buf || buflen == 0 || !a || !b) return -1;
     int n = snprintf(buf, buflen, "%s/%s", a, b);
     return (n < 0 || (size_t)n >= buflen) ? -1 : 0;
-}
-
-static uint32_t posting_crc32(const void *data, size_t len)
-{
-    uint32_t crc = gv_crc32_init();
-    crc = gv_crc32_update(crc, data, len);
-    return gv_crc32_finish(crc);
 }
 
 static size_t posting_align_up(size_t value, size_t align)
@@ -275,8 +313,8 @@ static int posting_catalog_add_ref(GV_PostingCatalog *cat, const PostingSegmentR
         cat->segment_cap = new_cap;
     }
     cat->segments[cat->segment_count] = *ref;
-    cat->segments[cat->segment_count].rel_path = gv_dup_cstr(ref->rel_path);
-    if (!cat->segments[cat->segment_count].rel_path) return -1;
+    cat->segments[cat->segment_count].rel_path = ref->rel_path ? gv_dup_cstr(ref->rel_path) : NULL;
+    if (ref->rel_path && !cat->segments[cat->segment_count].rel_path) return -1;
     cat->segment_count++;
     return 0;
 }
@@ -297,7 +335,7 @@ static void posting_write_segment_header(uint8_t *hdr, uint64_t head_id, uint64_
     memcpy(hdr + 32, &entries_crc, 4);
     hdr[GV_POSTING_HDR_PAYLOAD_OFF] = payload_type;
     memcpy(hdr + GV_POSTING_HDR_PQ_M_OFF, &pq_m, 4);
-    uint32_t header_crc = posting_crc32(hdr, 36);
+    uint32_t header_crc = gv_crc32(hdr, 36);
     memcpy(hdr + 36, &header_crc, 4);
 }
 
@@ -309,7 +347,7 @@ static int posting_parse_seg_info(const uint8_t *hdr, size_t file_len, size_t se
 
     uint32_t stored_hdr_crc = 0;
     memcpy(&stored_hdr_crc, hdr + 36, 4);
-    if (stored_hdr_crc != posting_crc32(hdr, 36)) return -1;
+    if (stored_hdr_crc != gv_crc32(hdr, 36)) return -1;
 
     memset(info, 0, sizeof(*info));
     memcpy(&info->format_version, hdr + 4, 4);
@@ -405,6 +443,9 @@ static int posting_segment_parse_buffer_impl(const uint8_t *data, size_t len,
                                              GV_PostingVisitFn fn, void *ctx)
 {
     if (!data || len == 0) return -1;
+    if (len >= 8 && memcmp(data, GV_POSTING_SEG_MAGIC, 4) == 0 && gv_get_u32(data + 4) == GV_POSTING_SEG_FMT_CODED) {
+        return posting_coded_visit_buffer(data, len, max_dimension, fn, ctx);
+    }
 
     PostingSegInfo info;
     if (posting_parse_seg_info(data, len, sector_size, max_dimension, &info) != 0) return -1;
@@ -414,7 +455,7 @@ static int posting_segment_parse_buffer_impl(const uint8_t *data, size_t len,
 
     uint32_t entries_crc = 0;
     memcpy(&entries_crc, data + 32, 4);
-    if (entries_crc != posting_crc32(data + info.entries_offset, entries_size)) return -1;
+    if (entries_crc != gv_crc32(data + info.entries_offset, entries_size)) return -1;
 
     const float *sq8_min = NULL;
     const float *sq8_max = NULL;
@@ -533,7 +574,7 @@ int posting_segment_encode_ex(uint64_t head_id, uint64_t sequence,
         off += entry_stride;
     }
 
-    uint32_t entries_crc = posting_crc32(buf + entries_offset, entries_size);
+    uint32_t entries_crc = gv_crc32(buf + entries_offset, entries_size);
     posting_write_segment_header(buf, head_id, sequence, (uint32_t)entry_count,
                                  (uint32_t)dimension, entries_crc, payload_type, pq_m);
     gv_free(sq8_min);
@@ -577,45 +618,25 @@ static int posting_read_file_bytes(const char *path, uint8_t **out_buf, size_t *
     return 0;
 }
 
-static int posting_segment_read_file_cached(GV_PostingCatalog *cat, const char *path,
-                                            GV_PostingVisitFn fn, void *ctx)
+/** @brief Visit the entries of the segment file at @p path, going through the page cache when it is enabled. */
+static int posting_segment_visit_file(GV_PostingCatalog *cat, const char *path, GV_PostingVisitFn fn, void *ctx)
 {
-    if (!path) return -1;
-
     GV_DiskPageCache *cache = posting_active_cache(cat);
-    if (cache) {
-        GV_DiskPageCacheStats stats;
-        gv_disk_page_cache_get_stats(cache, &stats);
-        char key[1024];
-        if (stats.max_bytes > 0 &&
-            posting_cache_make_key(key, sizeof(key), path) == 0) {
-            size_t len = 0;
-            const uint8_t *cached = gv_disk_page_cache_lookup(cache, key, &len);
-            if (cached && len > 0) {
-                return posting_segment_parse_buffer_impl(cached, len, cat->sector_size,
-                                                         0, fn, ctx);
-            }
-
-            uint8_t *buf = NULL;
-            if (posting_read_file_bytes(path, &buf, &len) != 0) return -1;
-            int rc = posting_segment_parse_buffer_impl(buf, len, cat->sector_size, 0, fn, ctx);
-            (void)gv_disk_page_cache_insert(cache, key, buf, len);
-            gv_free(buf);
-            return rc;
-        }
-    }
-
-    uint8_t *buf = NULL;
+    GV_DiskPageCacheStats stats = {0};
+    if (cache) gv_disk_page_cache_get_stats(cache, &stats);
+    char key[1024];
     size_t len = 0;
+    int caching = stats.max_bytes > 0 && posting_cache_make_key(key, sizeof(key), path) == 0;
+    if (caching) {
+        const uint8_t *cached = gv_disk_page_cache_lookup(cache, key, &len);
+        if (cached && len > 0) return posting_segment_parse_buffer_impl(cached, len, cat->sector_size, 0, fn, ctx);
+    }
+    uint8_t *buf = NULL;
     if (posting_read_file_bytes(path, &buf, &len) != 0) return -1;
-    int rc = posting_segment_parse_buffer_impl(buf, len, cat ? cat->sector_size : 0, 0, fn, ctx);
+    int rc = posting_segment_parse_buffer_impl(buf, len, cat->sector_size, 0, fn, ctx);
+    if (caching) (void)gv_disk_page_cache_insert(cache, key, buf, len);
     gv_free(buf);
     return rc;
-}
-
-int posting_segment_read_file(const char *path, GV_PostingVisitFn fn, void *ctx)
-{
-    return posting_segment_read_file_cached(NULL, path, fn, ctx);
 }
 
 static int posting_buf_append(uint8_t **buf, size_t *len, size_t *cap,
@@ -631,6 +652,57 @@ static int posting_buf_append(uint8_t **buf, size_t *len, size_t *cap,
     }
     memcpy(*buf + *len, src, n);
     *len += n;
+    return 0;
+}
+
+/** @brief Append the serialized form of @p r, shared by snapshot v4 and log v2. */
+static int posting_ref_append(uint8_t **buf, size_t *len, size_t *cap, const PostingSegmentRef *r)
+{
+    size_t pl = r->rel_path ? strlen(r->rel_path) : 0;
+    if (pl > 65535u) return -1;
+    uint8_t fixed[54];
+    uint16_t plen = (uint16_t)pl;
+    gv_put_u64(fixed, r->head_id);
+    gv_put_u64(fixed + 8, r->sequence);
+    gv_put_u64(fixed + 16, r->byte_len);
+    gv_put_u32(fixed + 24, r->live_count);
+    gv_put_u32(fixed + 28, r->records);
+    gv_put_u32(fixed + 32, r->hot_len);
+    gv_put_u64(fixed + 36, r->extent);
+    gv_put_u64(fixed + 44, r->offset);
+    memcpy(fixed + 52, &plen, 2);
+    if (posting_buf_append(buf, len, cap, fixed, sizeof(fixed)) != 0) return -1;
+    return plen ? posting_buf_append(buf, len, cap, r->rel_path, plen) : 0;
+}
+
+/** @brief Decode one ref written by posting_ref_append (or the older layout) at @p *p; rel_path is owned by the caller. */
+static int posting_ref_parse(const uint8_t **p, const uint8_t *end, int extended, PostingSegmentRef *r)
+{
+    const uint8_t *q = *p;
+    size_t fixed = extended ? 54 : 30;
+    memset(r, 0, sizeof(*r));
+    if ((size_t)(end - q) < fixed) return -1;
+    r->head_id = gv_get_u64(q);
+    r->sequence = gv_get_u64(q + 8);
+    r->byte_len = gv_get_u64(q + 16);
+    r->live_count = gv_get_u32(q + 24);
+    if (extended) {
+        r->records = gv_get_u32(q + 28);
+        r->hot_len = gv_get_u32(q + 32);
+        r->extent = gv_get_u64(q + 36);
+        r->offset = gv_get_u64(q + 44);
+    }
+    uint16_t plen;
+    memcpy(&plen, q + fixed - 2, 2);
+    q += fixed;
+    if ((size_t)(end - q) < plen || (r->extent == 0) != (plen > 0)) return -1;
+    if (plen > 0) {
+        r->rel_path = (char *)gv_alloc((size_t)plen + 1);
+        if (!r->rel_path) return -1;
+        memcpy(r->rel_path, q, plen);
+        r->rel_path[plen] = '\0';
+    }
+    *p = q + plen;
     return 0;
 }
 
@@ -650,18 +722,10 @@ static int posting_catalog_write_file(const GV_PostingCatalog *cat, const char *
     if (posting_buf_append(&buf, &len, &cap, &cat->log_gen, 8) != 0) goto fail;
 
     for (size_t i = 0; i < cat->segment_count; ++i) {
-        const PostingSegmentRef *ref = &cat->segments[i];
-        uint16_t plen = ref->rel_path ? (uint16_t)strlen(ref->rel_path) : 0;
-        if (ref->rel_path && strlen(ref->rel_path) > 65535u) goto fail;
-        if (posting_buf_append(&buf, &len, &cap, &ref->head_id, 8) != 0) goto fail;
-        if (posting_buf_append(&buf, &len, &cap, &ref->sequence, 8) != 0) goto fail;
-        if (posting_buf_append(&buf, &len, &cap, &ref->byte_len, 8) != 0) goto fail;
-        if (posting_buf_append(&buf, &len, &cap, &ref->live_count, 4) != 0) goto fail;
-        if (posting_buf_append(&buf, &len, &cap, &plen, 2) != 0) goto fail;
-        if (plen > 0 && posting_buf_append(&buf, &len, &cap, ref->rel_path, plen) != 0) goto fail;
+        if (posting_ref_append(&buf, &len, &cap, &cat->segments[i]) != 0) goto fail;
     }
 
-    uint32_t file_crc = posting_crc32(buf, len);
+    uint32_t file_crc = gv_crc32(buf, len);
     if (posting_buf_append(&buf, &len, &cap, &file_crc, 4) != 0) goto fail;
 
     FILE *f = fopen(path, "wb");
@@ -677,6 +741,14 @@ fail:
     return -1;
 }
 
+/** @brief Path of the catalog append log. */
+static int posting_catalog_log_path(const GV_PostingCatalog *cat, char *buf, size_t buflen)
+{
+    char base[1024];
+    if (posting_join_path(base, sizeof(base), cat->base_dir, GV_POSTING_CATALOG_FILENAME) != 0) return -1;
+    return snprintf(buf, buflen, "%s%s", base, GV_POSTING_CAT_LOG_SUFFIX) < (int)buflen ? 0 : -1;
+}
+
 int posting_catalog_save(GV_PostingCatalog *cat)
 {
     if (!cat || !cat->base_dir) return -1;
@@ -690,96 +762,84 @@ int posting_catalog_save(GV_PostingCatalog *cat)
         remove(tmp_path);
         return -1;
     }
-#ifndef _WIN32
     if (gv_rename_replace(tmp_path, final_path) != 0) { remove(tmp_path); return -1; }
-#else
-    if (MoveFileExA(tmp_path, final_path, MOVEFILE_REPLACE_EXISTING) == 0) {
-        remove(tmp_path);
+    if (gv_fsync_parent_dir(final_path) != 0) {
+        cat->force_snapshot = 1;
         return -1;
     }
-#endif
-    if (gv_fsync_parent_dir(final_path) != 0) return -1;
     cat->log_gen++;
     cat->log_bytes = 0;
+    cat->force_snapshot = 0;
     char log_path[1100];
-    if (snprintf(log_path, sizeof(log_path), "%s%s", final_path, GV_POSTING_CAT_LOG_SUFFIX) <
-        (int)sizeof(log_path)) {
-        (void)remove(log_path);
-    }
+    if (posting_catalog_log_path(cat, log_path, sizeof(log_path)) == 0) (void)remove(log_path);
     return 0;
 }
 
-/** @brief Index of the segment ref (head, seq), or -1. */
-static long posting_catalog_find_ref(const GV_PostingCatalog *cat, uint64_t head_id, uint64_t seq)
+/** @brief Cut the file at @p path to @p size bytes; 0 or -1. */
+static int posting_truncate(const char *path, uint64_t size)
 {
-    for (size_t i = 0; i < cat->segment_count; ++i) {
-        if (cat->segments[i].head_id == head_id && cat->segments[i].sequence == seq) return (long)i;
-    }
-    return -1;
+#ifndef _WIN32
+    return truncate(path, (off_t)size);
+#else
+    int fd = open(path, O_RDWR | O_BINARY);
+    int rc = fd >= 0 && _chsize_s(fd, (long long)size) == 0 ? 0 : -1;
+    if (fd >= 0) close(fd);
+    return rc;
+#endif
 }
 
-/** @brief Path of the catalog append log. */
-static int posting_catalog_log_path(const GV_PostingCatalog *cat, char *buf, size_t buflen)
-{
-    char base[1024];
-    if (posting_join_path(base, sizeof(base), cat->base_dir, GV_POSTING_CATALOG_FILENAME) != 0) return -1;
-    return snprintf(buf, buflen, "%s%s", base, GV_POSTING_CAT_LOG_SUFFIX) < (int)buflen ? 0 : -1;
-}
-
-/** @brief Durably append one catalog log record: the @p added refs plus the live counts of @p head_id. */
-static int posting_catalog_log_append(GV_PostingCatalog *cat, const PostingSegmentRef *added,
-                                      size_t n_add, uint64_t head_id)
+/**
+ * @brief Durably append one log record: @p dropped and @p added refs, plus the live counts of the
+ * segments of @p live_head unless it is NULL.
+ */
+static int posting_catalog_log_append(GV_PostingCatalog *cat, const PostingSegmentRef *dropped, size_t n_drop,
+                                      const PostingSegmentRef *added, size_t n_add, const uint64_t *live_head)
 {
     size_t cap = 256, len = 0;
     uint8_t *buf = (uint8_t *)gv_alloc(cap);
     if (!buf) return -1;
-    uint32_t zero = 0;
-    uint32_t magic = GV_POSTING_CAT_LOG_MAGIC;
-    int ok = posting_buf_append(&buf, &len, &cap, &magic, 4) == 0 &&
-             posting_buf_append(&buf, &len, &cap, &zero, 4) == 0 &&
-             posting_buf_append(&buf, &len, &cap, &cat->log_gen, 8) == 0 &&
-             posting_buf_append(&buf, &len, &cap, &cat->commit_counter, 8) == 0;
-    uint32_t na = (uint32_t)n_add;
-    ok = ok && posting_buf_append(&buf, &len, &cap, &na, 4) == 0;
-    for (size_t i = 0; ok && i < n_add; ++i) {
-        const PostingSegmentRef *r = &added[i];
-        size_t pl = r->rel_path ? strlen(r->rel_path) : 0;
-        uint16_t plen = (uint16_t)pl;
-        ok = pl <= 65535u &&
-             posting_buf_append(&buf, &len, &cap, &r->head_id, 8) == 0 &&
-             posting_buf_append(&buf, &len, &cap, &r->sequence, 8) == 0 &&
-             posting_buf_append(&buf, &len, &cap, &r->byte_len, 8) == 0 &&
-             posting_buf_append(&buf, &len, &cap, &r->live_count, 4) == 0 &&
-             posting_buf_append(&buf, &len, &cap, &plen, 2) == 0 &&
-             (plen == 0 || posting_buf_append(&buf, &len, &cap, r->rel_path, plen) == 0);
-    }
     uint32_t nl = 0;
-    for (size_t i = 0; i < cat->segment_count; ++i) nl += cat->segments[i].head_id == head_id;
-    ok = ok && posting_buf_append(&buf, &len, &cap, &nl, 4) == 0;
-    for (size_t i = 0; ok && i < cat->segment_count; ++i) {
-        const PostingSegmentRef *r = &cat->segments[i];
-        if (r->head_id != head_id) continue;
-        ok = posting_buf_append(&buf, &len, &cap, &r->head_id, 8) == 0 &&
-             posting_buf_append(&buf, &len, &cap, &r->sequence, 8) == 0 &&
-             posting_buf_append(&buf, &len, &cap, &r->live_count, 4) == 0;
+    for (size_t i = 0; live_head && i < cat->segment_count; ++i) nl += cat->segments[i].head_id == *live_head;
+    uint8_t head[36];
+    gv_put_u32(head, GV_POSTING_CAT_LOG_MAGIC2);
+    gv_put_u32(head + 4, 0);
+    gv_put_u64(head + 8, cat->log_gen);
+    gv_put_u64(head + 16, cat->commit_counter);
+    gv_put_u32(head + 24, (uint32_t)n_drop);
+    gv_put_u32(head + 28, (uint32_t)n_add);
+    gv_put_u32(head + 32, nl);
+    int ok = n_drop <= UINT32_MAX && n_add <= UINT32_MAX &&
+             posting_buf_append(&buf, &len, &cap, head, sizeof(head)) == 0;
+    for (size_t i = 0; ok && i < n_drop; ++i) {
+        gv_put_u64(head, dropped[i].head_id);
+        gv_put_u64(head + 8, dropped[i].sequence);
+        ok = posting_buf_append(&buf, &len, &cap, head, 16) == 0;
     }
+    for (size_t i = 0; ok && i < n_add; ++i) ok = posting_ref_append(&buf, &len, &cap, &added[i]) == 0;
+    for (size_t i = 0; ok && live_head && i < cat->segment_count; ++i) {
+        const PostingSegmentRef *r = &cat->segments[i];
+        if (r->head_id != *live_head) continue;
+        gv_put_u64(head, r->head_id);
+        gv_put_u64(head + 8, r->sequence);
+        gv_put_u32(head + 16, r->live_count);
+        ok = posting_buf_append(&buf, &len, &cap, head, 20) == 0;
+    }
+    ok = ok && len - 8 <= UINT32_MAX;
     if (ok) {
-        uint32_t body_len = (uint32_t)(len - 8);
-        memcpy(buf + 4, &body_len, 4);
-        uint32_t crc = posting_crc32(buf + 8, body_len);
-        ok = posting_buf_append(&buf, &len, &cap, &crc, 4) == 0;
+        gv_put_u32(buf + 4, (uint32_t)(len - 8));
+        gv_put_u32(head, gv_crc32(buf + 8, len - 8));
+        ok = posting_buf_append(&buf, &len, &cap, head, 4) == 0;
     }
     char path[1100];
-    FILE *f = NULL;
     if (ok && posting_catalog_log_path(cat, path, sizeof(path)) == 0) {
         int fresh = cat->log_bytes == 0;
-        f = fopen(path, fresh ? "wb" : "ab");
+        FILE *f = fopen(path, fresh ? "wb" : "ab");
+        ok = f != NULL;
         if (f) {
             ok = fwrite(buf, 1, len, f) == len && posting_file_sync(f) == 0;
             if (fclose(f) != 0) ok = 0;
             if (ok && fresh && gv_fsync_parent_dir(path) != 0) ok = 0;
-        } else {
-            ok = 0;
+            if (!ok && posting_truncate(path, cat->log_bytes) != 0) cat->force_snapshot = 1;
         }
     } else {
         ok = 0;
@@ -790,49 +850,156 @@ static int posting_catalog_log_append(GV_PostingCatalog *cat, const PostingSegme
     return 0;
 }
 
-/** @brief Apply one decoded log record body to the in-memory catalog (idempotent). */
-static int posting_catalog_log_apply(GV_PostingCatalog *cat, const uint8_t *p, const uint8_t *end)
+/** @brief Make a change to the segment list durable: as a log record, or as a snapshot when the log cannot take it. */
+static int posting_catalog_persist(GV_PostingCatalog *cat, const PostingSegmentRef *dropped, size_t n_drop,
+                                   const PostingSegmentRef *added, size_t n_add, const uint64_t *live_head)
 {
-    uint64_t gen = 0, cc = 0;
-    uint32_t na = 0, nl = 0;
-    if ((size_t)(end - p) < 20) return -1;
-    memcpy(&gen, p, 8); p += 8;
-    memcpy(&cc, p, 8); p += 8;
-    memcpy(&na, p, 4); p += 4;
-    if (gen < cat->log_gen) return 0;
-    for (uint32_t i = 0; i < na; ++i) {
-        if ((size_t)(end - p) < 30) return -1;
-        PostingSegmentRef ref;
-        memset(&ref, 0, sizeof(ref));
-        memcpy(&ref.head_id, p, 8); p += 8;
-        memcpy(&ref.sequence, p, 8); p += 8;
-        memcpy(&ref.byte_len, p, 8); p += 8;
-        memcpy(&ref.live_count, p, 4); p += 4;
-        uint16_t plen = 0;
-        memcpy(&plen, p, 2); p += 2;
-        if ((size_t)(end - p) < plen) return -1;
-        char *path = (char *)gv_alloc((size_t)plen + 1);
-        if (!path) return -1;
-        memcpy(path, p, plen);
-        path[plen] = '\0';
-        p += plen;
-        ref.rel_path = path;
-        int rc = posting_catalog_find_ref(cat, ref.head_id, ref.sequence) >= 0
-                     ? 0 : posting_catalog_add_ref(cat, &ref);
-        gv_free(path);
-        if (rc != 0) return -1;
+    uint64_t compact_at = cat->snapshot_bytes > GV_POSTING_CAT_LOG_MIN_COMPACT
+                              ? cat->snapshot_bytes : GV_POSTING_CAT_LOG_MIN_COMPACT;
+    if (cat->log_gen == 0 || cat->force_snapshot || cat->log_bytes >= compact_at) return posting_catalog_save(cat);
+    return posting_catalog_log_append(cat, dropped, n_drop, added, n_add, live_head);
+}
+
+/** @brief First segment at or after (head, seq) in the sorted catalog. */
+static size_t posting_lower_bound(const GV_PostingCatalog *cat, uint64_t head_id, uint64_t seq)
+{
+    size_t lo = 0, hi = cat->segment_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const PostingSegmentRef *r = &cat->segments[mid];
+        if (r->head_id < head_id || (r->head_id == head_id && r->sequence < seq)) lo = mid + 1;
+        else hi = mid;
     }
-    if ((size_t)(end - p) < 4) return -1;
-    memcpy(&nl, p, 4); p += 4;
-    for (uint32_t i = 0; i < nl; ++i) {
-        if ((size_t)(end - p) < 20) return -1;
-        uint64_t h = 0, sq = 0;
-        uint32_t live = 0;
-        memcpy(&h, p, 8); p += 8;
-        memcpy(&sq, p, 8); p += 8;
-        memcpy(&live, p, 4); p += 4;
-        long at = posting_catalog_find_ref(cat, h, sq);
-        if (at >= 0) cat->segments[at].live_count = live;
+    return lo;
+}
+
+/** @brief Index range [*lo, *hi) of the segments of @p head_id. */
+static void posting_head_range(const GV_PostingCatalog *cat, uint64_t head_id, size_t *lo, size_t *hi)
+{
+    *lo = *hi = posting_lower_bound(cat, head_id, 0);
+    while (*hi < cat->segment_count && cat->segments[*hi].head_id == head_id) ++*hi;
+}
+
+/** @brief The segment with this exact key, or NULL. */
+static const PostingSegmentRef *posting_find_ref(const GV_PostingCatalog *cat, uint64_t head_id, uint64_t sequence)
+{
+    size_t at = posting_lower_bound(cat, head_id, sequence);
+    if (at >= cat->segment_count) return NULL;
+    const PostingSegmentRef *ref = &cat->segments[at];
+    return ref->head_id == head_id && ref->sequence == sequence ? ref : NULL;
+}
+
+/** What a log record does to one segment. */
+typedef enum { POSTING_LOG_DROP, POSTING_LOG_ADD, POSTING_LOG_LIVE } PostingLogOp;
+
+/** One change read from the log; ref carries the key and what the operation needs. */
+typedef struct {
+    PostingSegmentRef ref;
+    size_t order;
+    PostingLogOp op;
+} PostingLogChange;
+
+typedef struct {
+    PostingLogChange *at;
+    size_t count;
+    size_t cap;
+} PostingLogChanges;
+
+/** @brief Append one change; takes over ref->rel_path, also on failure. */
+static int posting_log_push(PostingLogChanges *c, const PostingSegmentRef *ref, PostingLogOp op)
+{
+    if (c->count == c->cap) {
+        size_t cap = c->cap ? c->cap * 2 : 256;
+        PostingLogChange *grown = (PostingLogChange *)gv_realloc(c->at, cap * sizeof(*grown));
+        if (!grown) {
+            gv_free(ref->rel_path);
+            return -1;
+        }
+        c->at = grown;
+        c->cap = cap;
+    }
+    c->at[c->count] = (PostingLogChange){ .ref = *ref, .order = c->count, .op = op };
+    c->count++;
+    return 0;
+}
+
+/** @brief Order changes by segment, and those of one segment as they were logged. */
+static int posting_log_change_cmp(const void *a, const void *b)
+{
+    const PostingLogChange *x = (const PostingLogChange *)a, *y = (const PostingLogChange *)b;
+    int c = posting_segment_ref_cmp(&x->ref, &y->ref);
+    return c != 0 ? c : (x->order > y->order) - (x->order < y->order);
+}
+
+/** @brief Merge the logged changes into the sorted catalog in one pass; uses up the changes when it succeeds. */
+static int posting_log_merge(GV_PostingCatalog *cat, PostingLogChanges *c)
+{
+    if (c->count == 0) return 0;
+    size_t cap = cat->segment_count + c->count, n = 0, s = 0;
+    PostingSegmentRef *next = (PostingSegmentRef *)gv_alloc(cap * sizeof(*next));
+    if (!next) return -1;
+    qsort(c->at, c->count, sizeof(*c->at), posting_log_change_cmp);
+    for (size_t i = 0; i < c->count;) {
+        PostingSegmentRef key = c->at[i].ref, cur = {0};
+        while (s < cat->segment_count && posting_segment_ref_cmp(&cat->segments[s], &key) < 0) next[n++] = cat->segments[s++];
+        int present = s < cat->segment_count && posting_segment_ref_cmp(&cat->segments[s], &key) == 0;
+        if (present) cur = cat->segments[s++];
+        for (; i < c->count && posting_segment_ref_cmp(&c->at[i].ref, &key) == 0; ++i) {
+            if (c->at[i].op == POSTING_LOG_LIVE) {
+                cur.live_count = c->at[i].ref.live_count;
+                continue;
+            }
+            gv_free(cur.rel_path);
+            present = c->at[i].op == POSTING_LOG_ADD;
+            cur = c->at[i].ref;
+        }
+        if (present) next[n++] = cur;
+    }
+    while (s < cat->segment_count) next[n++] = cat->segments[s++];
+    gv_free(cat->segments);
+    cat->segments = next;
+    cat->segment_count = n;
+    cat->segment_cap = cap;
+    c->count = 0;
+    return 0;
+}
+
+/** @brief Decode one log record body into @p out. */
+static int posting_catalog_log_decode(GV_PostingCatalog *cat, const uint8_t *p, const uint8_t *end, int extended,
+                                      PostingLogChanges *out)
+{
+    uint32_t n_drop = 0, na = 0, nl = 0;
+    if ((size_t)(end - p) < (extended ? 28u : 20u)) return -1;
+    uint64_t gen = gv_get_u64(p), cc = gv_get_u64(p + 8);
+    p += 16;
+    if (extended) {
+        n_drop = gv_get_u32(p);
+        na = gv_get_u32(p + 4);
+        nl = gv_get_u32(p + 8);
+        p += 12;
+    } else {
+        na = gv_get_u32(p);
+        p += 4;
+    }
+    if (gen < cat->log_gen) return 0;
+    if ((size_t)(end - p) / 16 < n_drop) return -1;
+    for (uint32_t i = 0; i < n_drop; ++i, p += 16) {
+        PostingSegmentRef ref = { .head_id = gv_get_u64(p), .sequence = gv_get_u64(p + 8) };
+        if (posting_log_push(out, &ref, POSTING_LOG_DROP) != 0) return -1;
+    }
+    for (uint32_t i = 0; i < na; ++i) {
+        PostingSegmentRef ref;
+        if (posting_ref_parse(&p, end, extended, &ref) != 0 || posting_log_push(out, &ref, POSTING_LOG_ADD) != 0) return -1;
+    }
+    if (!extended) {
+        if ((size_t)(end - p) < 4) return -1;
+        nl = gv_get_u32(p);
+        p += 4;
+    }
+    if ((size_t)(end - p) / 20 < nl) return -1;
+    for (uint32_t i = 0; i < nl; ++i, p += 20) {
+        PostingSegmentRef ref = { .head_id = gv_get_u64(p), .sequence = gv_get_u64(p + 8), .live_count = gv_get_u32(p + 16) };
+        if (posting_log_push(out, &ref, POSTING_LOG_LIVE) != 0) return -1;
     }
     if (cc > cat->commit_counter) cat->commit_counter = cc;
     return 0;
@@ -847,34 +1014,33 @@ static int posting_catalog_log_replay(GV_PostingCatalog *cat)
     size_t len = 0;
     FILE *probe = fopen(path, "rb");
     if (!probe) return errno == ENOENT ? 0 : -1;
+    int empty = fgetc(probe) == EOF, bad = ferror(probe);
     fclose(probe);
+    if (bad) return -1;
+    if (empty) return 0;
     if (posting_read_file_bytes(path, &data, &len) != 0) return -1;
     size_t off = 0;
+    PostingLogChanges changes = {0};
+    int rc = 0;
     while (off + 12 <= len) {
         uint32_t magic = 0, body_len = 0, crc = 0;
         memcpy(&magic, data + off, 4);
         memcpy(&body_len, data + off + 4, 4);
-        if (magic != GV_POSTING_CAT_LOG_MAGIC || body_len > len - off - 12) break;
+        if ((magic != GV_POSTING_CAT_LOG_MAGIC && magic != GV_POSTING_CAT_LOG_MAGIC2) || body_len > len - off - 12) break;
         memcpy(&crc, data + off + 8 + body_len, 4);
-        if (posting_crc32(data + off + 8, body_len) != crc) break;
-        if (posting_catalog_log_apply(cat, data + off + 8, data + off + 8 + body_len) != 0) {
-            gv_free(data);
-            return -1;
-        }
+        if (gv_crc32(data + off + 8, body_len) != crc) break;
+        rc = posting_catalog_log_decode(cat, data + off + 8, data + off + 8 + body_len,
+                                        magic == GV_POSTING_CAT_LOG_MAGIC2, &changes);
+        if (rc != 0) break;
         off += 12 + (size_t)body_len;
     }
     gv_free(data);
-    if (off < len) {
-#ifndef _WIN32
-        if (truncate(path, (off_t)off) != 0) return -1;
-#else
-        FILE *tf = fopen(path, "r+b");
-        if (!tf || _chsize_s(_fileno(tf), (long long)off) != 0) { if (tf) fclose(tf); return -1; }
-        fclose(tf);
-#endif
-    }
+    if (rc == 0) rc = posting_log_merge(cat, &changes);
+    for (size_t i = 0; i < changes.count; ++i) gv_free(changes.at[i].ref.rel_path);
+    gv_free(changes.at);
+    if (rc != 0) return -1;
+    if (off < len && posting_truncate(path, off) != 0) return -1;
     cat->log_bytes = off;
-    qsort(cat->segments, cat->segment_count, sizeof(PostingSegmentRef), posting_segment_ref_cmp);
     return 0;
 }
 
@@ -920,7 +1086,7 @@ int posting_catalog_load(GV_PostingCatalog *cat)
     uint32_t stored_crc = 0;
     if (read_u32(f, &stored_crc) != 0) { gv_free(body); fclose(f); return -1; }
     fclose(f);
-    if (posting_crc32(body, body_len) != stored_crc) { gv_free(body); return -1; }
+    if (gv_crc32(body, body_len) != stored_crc) { gv_free(body); return -1; }
 
     posting_free_segment_refs(cat->segments, cat->segment_count);
     cat->segments = NULL;
@@ -942,31 +1108,22 @@ int posting_catalog_load(GV_PostingCatalog *cat)
         p += 8;
     }
     for (uint64_t i = 0; i < segment_count; ++i) {
-        if ((size_t)(end - p) < 30) { gv_free(body); return -1; }
         PostingSegmentRef ref;
-        memset(&ref, 0, sizeof(ref));
-        memcpy(&ref.head_id, p, 8); p += 8;
-        memcpy(&ref.sequence, p, 8); p += 8;
-        memcpy(&ref.byte_len, p, 8); p += 8;
-        memcpy(&ref.live_count, p, 4); p += 4;
-        uint16_t plen = 0;
-        memcpy(&plen, p, 2); p += 2;
-        if ((size_t)(end - p) < plen) { gv_free(body); return -1; }
-        ref.rel_path = (char *)gv_alloc((size_t)plen + 1);
-        if (!ref.rel_path) { gv_free(body); return -1; }
-        if (plen > 0) { memcpy(ref.rel_path, p, plen); p += plen; }
-        ref.rel_path[plen] = '\0';
-        if (posting_catalog_add_ref(cat, &ref) != 0) {
+        int rc = posting_ref_parse(&p, end, version >= 4u, &ref);
+        if (rc == 0) {
+            rc = posting_catalog_add_ref(cat, &ref);
             gv_free(ref.rel_path);
+        }
+        if (rc != 0) {
             gv_free(body);
             return -1;
         }
-        gv_free(ref.rel_path);
     }
     gv_free(body);
     qsort(cat->segments, cat->segment_count, sizeof(PostingSegmentRef), posting_segment_ref_cmp);
     cat->snapshot_bytes = (uint64_t)file_size;
     cat->log_gen = version >= 3u ? covered_gen + 1 : 0;
+    cat->force_snapshot = version < GV_POSTING_CAT_VERSION;
     return posting_catalog_log_replay(cat);
 }
 
@@ -986,6 +1143,13 @@ GV_PostingCatalog *posting_catalog_open(const char *base_dir, size_t sector_size
         return NULL;
     }
     cat->auto_live_count = 1;
+    cat->next_extent = 1;
+    if (pthread_mutex_init(&cat->extent_mu, NULL) != 0) {
+        gv_disk_page_cache_destroy(cat->page_cache);
+        gv_free(cat->base_dir);
+        gv_free(cat);
+        return NULL;
+    }
 
     char segments_dir[1024];
     if (posting_mkdir_p(cat->base_dir) != 0 ||
@@ -995,7 +1159,7 @@ GV_PostingCatalog *posting_catalog_open(const char *base_dir, size_t sector_size
         posting_catalog_close(cat);
         return NULL;
     }
-    if (posting_catalog_load(cat) != 0) {
+    if (posting_catalog_load(cat) != 0 || posting_extents_attach(cat) != 0) {
         posting_catalog_close(cat);
         return NULL;
     }
@@ -1005,6 +1169,8 @@ GV_PostingCatalog *posting_catalog_open(const char *base_dir, size_t sector_size
 void posting_catalog_close(GV_PostingCatalog *cat)
 {
     if (!cat) return;
+    posting_extents_close(cat);
+    pthread_mutex_destroy(&cat->extent_mu);
     gv_disk_page_cache_destroy(cat->page_cache);
     posting_free_segment_refs(cat->segments, cat->segment_count);
     gv_free(cat->base_dir);
@@ -1048,23 +1214,30 @@ size_t posting_catalog_segment_count(const GV_PostingCatalog *cat)
 size_t posting_catalog_segment_count_for_head(const GV_PostingCatalog *cat, uint64_t head_id)
 {
     if (!cat) return 0;
-    size_t n = 0;
-    for (size_t i = 0; i < cat->segment_count; ++i) {
-        if (cat->segments[i].head_id == head_id) n++;
-    }
-    return n;
+    size_t lo, hi;
+    posting_head_range(cat, head_id, &lo, &hi);
+    return hi - lo;
 }
 
 size_t posting_catalog_head_byte_total(const GV_PostingCatalog *cat, uint64_t head_id)
 {
-    if (!cat) return 0;
-    size_t total = 0;
-    for (size_t i = 0; i < cat->segment_count; ++i) {
-        if (cat->segments[i].head_id == head_id) {
-            total += (size_t)cat->segments[i].byte_len;
-        }
+    GV_PostingHeadSize size;
+    posting_catalog_head_size(cat, head_id, &size);
+    return size.byte_total;
+}
+
+void posting_catalog_head_size(const GV_PostingCatalog *cat, uint64_t head_id, GV_PostingHeadSize *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!cat) return;
+    size_t lo, hi;
+    posting_head_range(cat, head_id, &lo, &hi);
+    out->segment_count = hi - lo;
+    for (size_t i = lo; i < hi; ++i) {
+        out->byte_total += (size_t)cat->segments[i].byte_len;
+        out->record_count += cat->segments[i].records;
+        out->has_legacy |= cat->segments[i].extent == 0;
     }
-    return total;
 }
 
 static uint32_t posting_count_append_live(const GV_PostingWriteEntry *entries, size_t entry_count)
@@ -1114,21 +1287,14 @@ static int posting_catalog_write_segment(GV_PostingCatalog *cat, uint64_t head_i
 
     FILE *f = fopen(tmp_path, "wb");
     if (!f) { gv_free(seg_buf); return -1; }
-    if (fwrite(seg_buf, 1, seg_len, f) != seg_len || posting_file_sync(f) != 0 || fclose(f) != 0) {
-        gv_free(seg_buf);
-        remove(tmp_path);
-        return -1;
-    }
+    int ok = fwrite(seg_buf, 1, seg_len, f) == seg_len && posting_file_sync(f) == 0;
     gv_free(seg_buf);
-
-#ifndef _WIN32
-    if (gv_rename_replace(tmp_path, abs_path) != 0) { remove(tmp_path); return -1; }
-#else
-    if (MoveFileExA(tmp_path, abs_path, MOVEFILE_REPLACE_EXISTING) == 0) {
+    if (fclose(f) != 0 || !ok) {
         remove(tmp_path);
         return -1;
     }
-#endif
+
+    if (gv_rename_replace(tmp_path, abs_path) != 0) { remove(tmp_path); return -1; }
 
     PostingSegmentRef ref;
     memset(&ref, 0, sizeof(ref));
@@ -1136,6 +1302,7 @@ static int posting_catalog_write_segment(GV_PostingCatalog *cat, uint64_t head_i
     ref.sequence = sequence;
     ref.byte_len = seg_len;
     ref.live_count = posting_count_append_live(entries, entry_count);
+    ref.records = (uint32_t)entry_count;
     ref.rel_path = rel_path;
     if (posting_catalog_add_ref(cat, &ref) != 0) {
         remove(abs_path);
@@ -1171,9 +1338,7 @@ int posting_catalog_append_segment_ex(GV_PostingCatalog *cat, uint64_t head_id,
 
     size_t stride = posting_entry_stride_fmt(GV_POSTING_SEG_FMT_V3, (uint8_t)local.payload_type,
                                              dimension, local.pq_m);
-    size_t max_per_seg = (stride && GV_POSTING_MAX_SEGMENT_BYTES > stride)
-                             ? (GV_POSTING_MAX_SEGMENT_BYTES / stride) : 1;
-    if (max_per_seg == 0) max_per_seg = 1;
+    size_t max_per_seg = GV_POSTING_MAX_SEGMENT_BYTES > stride ? GV_POSTING_MAX_SEGMENT_BYTES / stride : 1;
 
     size_t batch_start = cat->segment_count;
 
@@ -1206,14 +1371,7 @@ int posting_catalog_append_segment_ex(GV_PostingCatalog *cat, uint64_t head_id,
     if (cat->auto_live_count && cat->reconcile_depth == 0) {
         (void)posting_catalog_reconcile_head_live_counts(cat, head_id);
     }
-    uint64_t compact_at = cat->snapshot_bytes > GV_POSTING_CAT_LOG_MIN_COMPACT
-                              ? cat->snapshot_bytes : GV_POSTING_CAT_LOG_MIN_COMPACT;
-    int rc;
-    if (cat->log_gen == 0 || cat->log_bytes >= compact_at) {
-        rc = posting_catalog_save(cat);
-    } else {
-        rc = posting_catalog_log_append(cat, added, n_new, head_id);
-    }
+    int rc = posting_catalog_persist(cat, NULL, 0, added, n_new, &head_id);
     gv_free(added);
     return rc;
 }
@@ -1232,52 +1390,55 @@ int posting_catalog_get_auto_live_count(const GV_PostingCatalog *cat)
 uint32_t posting_catalog_segment_live_count(const GV_PostingCatalog *cat,
                                             uint64_t head_id, uint64_t sequence)
 {
-    if (!cat) return 0;
-    for (size_t i = 0; i < cat->segment_count; ++i) {
-        if (cat->segments[i].head_id == head_id && cat->segments[i].sequence == sequence) {
-            return cat->segments[i].live_count;
-        }
-    }
-    return 0;
+    const PostingSegmentRef *ref = cat ? posting_find_ref(cat, head_id, sequence) : NULL;
+    return ref ? ref->live_count : 0;
 }
 
-static int posting_catalog_visit_head_impl(const GV_PostingCatalog *cat, uint64_t head_id,
-                                           GV_PostingVisitFn fn, void *ctx)
+/** @brief Visit every entry of one segment, whichever way it is stored. */
+static int posting_visit_ref(GV_PostingCatalog *cat, const PostingSegmentRef *ref, GV_PostingVisitFn fn, void *ctx)
 {
-    if (!cat) return -1;
-    for (size_t i = 0; i < cat->segment_count; ++i) {
-        if (cat->segments[i].head_id != head_id) continue;
-        char abs_path[1024];
-        if (posting_join_path(abs_path, sizeof(abs_path), cat->base_dir,
-                              cat->segments[i].rel_path) != 0) {
-            return -1;
-        }
-        if (posting_segment_read_file_cached((GV_PostingCatalog *)cat, abs_path, fn, ctx) != 0) {
-            return -1;
-        }
-    }
-    return 0;
+    if (ref->extent) return posting_coded_visit(cat, ref, fn, ctx);
+    char abs_path[1024];
+    if (posting_join_path(abs_path, sizeof(abs_path), cat->base_dir, ref->rel_path) != 0) return -1;
+    return posting_segment_visit_file(cat, abs_path, fn, ctx);
 }
 
 int posting_catalog_visit_head(GV_PostingCatalog *cat, uint64_t head_id,
                                GV_PostingVisitFn fn, void *ctx)
 {
-    return posting_catalog_visit_head_impl(cat, head_id, fn, ctx);
+    if (!cat) return -1;
+    size_t lo, hi;
+    posting_head_range(cat, head_id, &lo, &hi);
+    for (size_t i = lo; i < hi; ++i) {
+        if (posting_visit_ref(cat, &cat->segments[i], fn, ctx) != 0) return -1;
+    }
+    return 0;
+}
+
+int posting_catalog_visit_segment(GV_PostingCatalog *cat, uint64_t head_id, uint64_t sequence, GV_PostingVisitFn fn,
+                                  void *ctx)
+{
+    const PostingSegmentRef *ref = cat ? posting_find_ref(cat, head_id, sequence) : NULL;
+    return ref ? posting_visit_ref(cat, ref, fn, ctx) : -1;
 }
 
 typedef struct {
     uint64_t vector_id;
-    uint32_t version;
     uint64_t commit_ts;
+    uint32_t version;
     uint8_t flags;
     size_t dimension;
+    size_t segment;
     float *data;
 } CollectedEntry;
 
+/** Entries gathered from the segments of a head. */
 typedef struct {
     CollectedEntry *items;
     size_t count;
     size_t cap;
+    size_t segment;   /**< Index of the segment being visited, recorded with each entry. */
+    int with_data;    /**< Copy the vectors too. */
 } CollectState;
 
 static int posting_collect_visit(void *ctx, const GV_PostingEntry *entry)
@@ -1292,31 +1453,24 @@ static int posting_collect_visit(void *ctx, const GV_PostingEntry *entry)
         st->cap = new_cap;
     }
     CollectedEntry *ce = &st->items[st->count++];
-    ce->vector_id = entry->vector_id;
-    ce->version = entry->version;
-    ce->commit_ts = entry->commit_ts;
-    ce->flags = entry->flags;
-    ce->dimension = entry->dimension;
-    if (entry->data) {
+    *ce = (CollectedEntry){ .vector_id = entry->vector_id, .commit_ts = entry->commit_ts, .version = entry->version,
+                            .flags = entry->flags, .dimension = entry->dimension, .segment = st->segment };
+    if (st->with_data && entry->data) {
         ce->data = (float *)gv_alloc(entry->dimension * sizeof(float));
         if (!ce->data) return -1;
         memcpy(ce->data, entry->data, entry->dimension * sizeof(float));
-    } else {
-        ce->data = NULL;
     }
     return 0;
 }
 
 static void posting_collect_free(CollectState *st)
 {
-    if (!st) return;
     for (size_t i = 0; i < st->count; ++i) gv_free(st->items[i].data);
     gv_free(st->items);
-    st->items = NULL;
-    st->count = 0;
-    st->cap = 0;
+    memset(st, 0, sizeof(*st));
 }
 
+/** @brief Order by vector id, oldest version first. */
 static int posting_collected_cmp(const void *a, const void *b)
 {
     const CollectedEntry *ea = (const CollectedEntry *)a;
@@ -1328,21 +1482,22 @@ static int posting_collected_cmp(const void *a, const void *b)
     uint8_t db = (uint8_t)(eb->flags & GV_POSTING_FLAG_DELETED);
     if (da != db) return (da < db) ? -1 : 1;
     if (ea->flags != eb->flags) return (ea->flags < eb->flags) ? -1 : 1;
-    if (ea->data != eb->data) return (ea->data < eb->data) ? -1 : 1;
-    return 0;
+    if (ea->segment != eb->segment) return (ea->segment < eb->segment) ? -1 : 1;
+    return (ea->data > eb->data) - (ea->data < eb->data);
 }
 
-static size_t posting_materialize_live_count(CollectState *collected)
+/** @brief Keep only the newest version of each vector that is not deleted, in id order. */
+static void posting_collect_live(CollectState *st)
 {
     size_t live = 0;
-    for (size_t i = 0; i < collected->count; ++i) {
-        if (i + 1 < collected->count &&
-            collected->items[i].vector_id == collected->items[i + 1].vector_id) {
-            continue;
-        }
-        if (!(collected->items[i].flags & GV_POSTING_FLAG_DELETED)) live++;
+    if (st->count > 0) qsort(st->items, st->count, sizeof(CollectedEntry), posting_collected_cmp);
+    for (size_t i = 0; i < st->count; ++i) {
+        const CollectedEntry *e = &st->items[i];
+        int newest = i + 1 == st->count || e->vector_id != st->items[i + 1].vector_id;
+        if (newest && !(e->flags & GV_POSTING_FLAG_DELETED)) st->items[live++] = *e;
+        else gv_free(e->data);
     }
-    return live;
+    st->count = live;
 }
 
 int posting_catalog_materialize_head(GV_PostingCatalog *cat, uint64_t head_id,
@@ -1351,51 +1506,37 @@ int posting_catalog_materialize_head(GV_PostingCatalog *cat, uint64_t head_id,
     if (!cat || !out) return -1;
     memset(out, 0, sizeof(*out));
 
-    CollectState collected;
-    memset(&collected, 0, sizeof(collected));
-    if (posting_catalog_visit_head_impl(cat, head_id, posting_collect_visit, &collected) != 0) {
-        posting_collect_free(&collected);
+    CollectState live = { .with_data = 1 };
+    if (posting_catalog_visit_head(cat, head_id, posting_collect_visit, &live) != 0) {
+        posting_collect_free(&live);
         return -1;
     }
-    if (collected.count == 0) return 0;
-
-    qsort(collected.items, collected.count, sizeof(CollectedEntry), posting_collected_cmp);
-
-    size_t dim = collected.items[0].dimension;
-    size_t live = posting_materialize_live_count(&collected);
-    if (live == 0) {
-        posting_collect_free(&collected);
+    posting_collect_live(&live);
+    if (live.count == 0) {
+        posting_collect_free(&live);
         return 0;
     }
 
-    out->entries = (GV_PostingEntry *)gv_calloc(live, sizeof(GV_PostingEntry));
-    out->data_pool = (float *)gv_alloc(live * dim * sizeof(float));
+    size_t dim = live.items[0].dimension;
+    out->entries = (GV_PostingEntry *)gv_calloc(live.count, sizeof(GV_PostingEntry));
+    out->data_pool = (float *)gv_alloc(live.count * dim * sizeof(float));
     if (!out->entries || !out->data_pool) {
         posting_head_view_free(out);
-        posting_collect_free(&collected);
+        posting_collect_free(&live);
         return -1;
     }
     out->dimension = dim;
 
-    size_t out_i = 0;
-    for (size_t i = 0; i < collected.count; ++i) {
-        if (i + 1 < collected.count &&
-            collected.items[i].vector_id == collected.items[i + 1].vector_id) {
-            continue;
-        }
-        if (collected.items[i].flags & GV_POSTING_FLAG_DELETED) continue;
-        if (!collected.items[i].data) continue;
-        out->entries[out_i].vector_id = collected.items[i].vector_id;
-        out->entries[out_i].version = collected.items[i].version;
-        out->entries[out_i].flags = collected.items[i].flags;
-        out->entries[out_i].dimension = dim;
-        out->entries[out_i].payload_type = GV_POSTING_PAYLOAD_FLOAT;
-        out->entries[out_i].data = out->data_pool + out_i * dim;
-        memcpy(out->data_pool + out_i * dim, collected.items[i].data, dim * sizeof(float));
-        out_i++;
+    for (size_t i = 0; i < live.count; ++i) {
+        const CollectedEntry *e = &live.items[i];
+        if (!e->data) continue;
+        float *row = out->data_pool + out->count * dim;
+        memcpy(row, e->data, dim * sizeof(float));
+        out->entries[out->count++] = (GV_PostingEntry){ .vector_id = e->vector_id, .version = e->version, .flags = e->flags,
+                                                        .payload_type = GV_POSTING_PAYLOAD_FLOAT, .dimension = dim,
+                                                        .data = row };
     }
-    out->count = out_i;
-    posting_collect_free(&collected);
+    posting_collect_free(&live);
     return 0;
 }
 
@@ -1409,141 +1550,26 @@ size_t posting_catalog_head_live_count(GV_PostingCatalog *cat, uint64_t head_id)
     return n;
 }
 
-typedef struct {
-    uint64_t vector_id;
-    uint32_t version;
-    uint64_t commit_ts;
-    uint8_t flags;
-    size_t segment_index;
-} TaggedEntry;
-
-typedef struct {
-    TaggedEntry *items;
-    size_t count;
-    size_t cap;
-} TaggedCollect;
-
-typedef struct {
-    TaggedCollect *collect;
-    size_t segment_index;
-} TaggedVisitCtx;
-
-static int posting_tagged_visit_wrapper(void *ctx, const GV_PostingEntry *entry)
-{
-    TaggedVisitCtx *tv = (TaggedVisitCtx *)ctx;
-    if (tv->collect->count >= tv->collect->cap) {
-        size_t new_cap = tv->collect->cap ? tv->collect->cap * 2 : 64;
-        TaggedEntry *tmp = (TaggedEntry *)gv_realloc(tv->collect->items, new_cap * sizeof(TaggedEntry));
-        if (!tmp) return -1;
-        tv->collect->items = tmp;
-        tv->collect->cap = new_cap;
-    }
-    tv->collect->items[tv->collect->count++] = (TaggedEntry){
-        .vector_id = entry->vector_id,
-        .version = entry->version,
-        .commit_ts = entry->commit_ts,
-        .flags = entry->flags,
-        .segment_index = tv->segment_index
-    };
-    return 0;
-}
-
-static int tagged_entry_cmp(const void *a, const void *b)
-{
-    const TaggedEntry *ea = (const TaggedEntry *)a;
-    const TaggedEntry *eb = (const TaggedEntry *)b;
-    if (ea->vector_id != eb->vector_id) return (ea->vector_id < eb->vector_id) ? -1 : 1;
-    if (ea->version != eb->version) return (ea->version < eb->version) ? -1 : 1;
-    if (ea->commit_ts != eb->commit_ts) return (ea->commit_ts < eb->commit_ts) ? -1 : 1;
-    uint8_t da = (uint8_t)(ea->flags & GV_POSTING_FLAG_DELETED);
-    uint8_t db = (uint8_t)(eb->flags & GV_POSTING_FLAG_DELETED);
-    if (da != db) return (da < db) ? -1 : 1;
-    if (ea->flags != eb->flags) return (ea->flags < eb->flags) ? -1 : 1;
-    if (ea->segment_index != eb->segment_index)
-        return (ea->segment_index < eb->segment_index) ? -1 : 1;
-    return 0;
-}
-
+/** @brief Count, for each segment of @p head_id, the vectors whose newest version it holds. */
 static int posting_catalog_reconcile_head_live_counts(GV_PostingCatalog *cat,
                                                       uint64_t head_id)
 {
-    if (!cat) return -1;
-
-    size_t seg_start = cat->segment_count;
-    size_t seg_end = 0;
-    for (size_t i = 0; i < cat->segment_count; ++i) {
-        if (cat->segments[i].head_id == head_id) {
-            if (seg_start > i) seg_start = i;
-            seg_end = i + 1;
-        }
-    }
-    if (seg_start >= seg_end) return 0;
-
-    TaggedCollect tagged;
-    memset(&tagged, 0, sizeof(tagged));
-
-    for (size_t i = seg_start; i < seg_end; ++i) {
-        char abs_path[1024];
-        if (posting_join_path(abs_path, sizeof(abs_path), cat->base_dir,
-                              cat->segments[i].rel_path) != 0) {
-            gv_free(tagged.items);
-            return -1;
-        }
-        TaggedVisitCtx tv = { .collect = &tagged, .segment_index = i };
-        if (posting_segment_read_file_cached(cat, abs_path, posting_tagged_visit_wrapper, &tv) != 0) {
-            gv_free(tagged.items);
+    size_t lo, hi;
+    posting_head_range(cat, head_id, &lo, &hi);
+    CollectState live = {0};
+    for (size_t i = lo; i < hi; ++i) {
+        live.segment = i;
+        if (posting_visit_ref(cat, &cat->segments[i], posting_collect_visit, &live) != 0) {
+            posting_collect_free(&live);
             return -1;
         }
     }
-
-    if (tagged.count == 0) return 0;
-
-    qsort(tagged.items, tagged.count, sizeof(TaggedEntry), tagged_entry_cmp);
-
-    uint32_t *seg_counts = (uint32_t *)gv_calloc(cat->segment_count, sizeof(uint32_t));
-    if (!seg_counts) {
-        gv_free(tagged.items);
-        return -1;
+    if (live.count > 0) {
+        posting_collect_live(&live);
+        for (size_t i = lo; i < hi; ++i) cat->segments[i].live_count = 0;
+        for (size_t i = 0; i < live.count; ++i) cat->segments[live.items[i].segment].live_count++;
     }
-
-    CollectState collected;
-    memset(&collected, 0, sizeof(collected));
-    if (posting_catalog_visit_head_impl(cat, head_id, posting_collect_visit, &collected) != 0) {
-        posting_collect_free(&collected);
-        gv_free(seg_counts);
-        gv_free(tagged.items);
-        return -1;
-    }
-    qsort(collected.items, collected.count, sizeof(CollectedEntry), posting_collected_cmp);
-
-    for (size_t i = 0; i < collected.count; ++i) {
-        if (i + 1 < collected.count &&
-            collected.items[i].vector_id == collected.items[i + 1].vector_id) {
-            continue;
-        }
-        if (collected.items[i].flags & GV_POSTING_FLAG_DELETED) continue;
-
-        int found = 0;
-        size_t win_seg = 0;
-        for (size_t t = 0; t < tagged.count; ++t) {
-            if (tagged.items[t].vector_id == collected.items[i].vector_id &&
-                tagged.items[t].version == collected.items[i].version &&
-                tagged.items[t].commit_ts == collected.items[i].commit_ts &&
-                tagged.items[t].flags == collected.items[i].flags) {
-                win_seg = tagged.items[t].segment_index;
-                found = 1;
-            }
-        }
-        if (found) seg_counts[win_seg]++;
-    }
-    posting_collect_free(&collected);
-
-    for (size_t si = seg_start; si < seg_end; ++si) {
-        cat->segments[si].live_count = seg_counts[si];
-    }
-
-    gv_free(seg_counts);
-    gv_free(tagged.items);
+    posting_collect_free(&live);
     return 0;
 }
 
@@ -1562,139 +1588,37 @@ int posting_catalog_reconcile_live_counts(GV_PostingCatalog *cat)
     return posting_catalog_save(cat);
 }
 
-typedef struct {
-    size_t record_count;
-} HeadStatsCtx;
-
-static int posting_head_stats_visit(void *ctx, const GV_PostingEntry *entry)
-{
-    (void)entry;
-    HeadStatsCtx *st = (HeadStatsCtx *)ctx;
-    st->record_count++;
-    return 0;
-}
-
-int posting_catalog_head_stats(GV_PostingCatalog *cat, uint64_t head_id,
-                               GV_PostingHeadStats *out)
-{
-    if (!cat || !out) return -1;
-    memset(out, 0, sizeof(*out));
-
-    HeadStatsCtx ctx = {0};
-    if (posting_catalog_visit_head_impl(cat, head_id, posting_head_stats_visit, &ctx) != 0) {
-        return -1;
-    }
-    out->record_count = ctx.record_count;
-    out->segment_count = posting_catalog_segment_count_for_head(cat, head_id);
-    out->byte_total = posting_catalog_head_byte_total(cat, head_id);
-    out->live_count = posting_catalog_head_live_count(cat, head_id);
-    out->live_ratio = out->record_count > 0
-        ? (float)out->live_count / (float)out->record_count
-        : 1.f;
-    return 0;
-}
-
-static int posting_catalog_drop_head_segments_below(GV_PostingCatalog *cat, uint64_t head_id,
-                                                    uint64_t seq_below,
-                                                    char ***out_paths, size_t *out_count)
-{
-    if (!cat) return -1;
-
-    char **paths = NULL;
-    size_t path_cap = 0;
-    size_t path_n = 0;
-
-    PostingSegmentRef *kept = NULL;
-    size_t kept_cap = cat->segment_count;
-    size_t kept_n = 0;
-    if (kept_cap > 0) {
-        kept = (PostingSegmentRef *)gv_alloc(kept_cap * sizeof(PostingSegmentRef));
-        if (!kept) return -1;
-    }
-
-    for (size_t i = 0; i < cat->segment_count; ++i) {
-        if (cat->segments[i].head_id == head_id && cat->segments[i].sequence < seq_below) {
-            char abs_path[1024];
-            if (posting_join_path(abs_path, sizeof(abs_path), cat->base_dir,
-                                  cat->segments[i].rel_path) != 0) {
-                for (size_t j = 0; j < path_n; ++j) gv_free(paths[j]);
-                gv_free(paths);
-                gv_free(kept);
-                return -1;
-            }
-            if (path_n >= path_cap) {
-                size_t new_cap = path_cap ? path_cap * 2 : 4;
-                char **tmp = (char **)gv_realloc(paths, new_cap * sizeof(char *));
-                if (!tmp) {
-                    for (size_t j = 0; j < path_n; ++j) gv_free(paths[j]);
-                    gv_free(paths);
-                    posting_free_segment_refs(kept, kept_n);
-                    gv_free(kept);
-                    return -1;
-                }
-                paths = tmp;
-                path_cap = new_cap;
-            }
-            paths[path_n] = gv_dup_cstr(abs_path);
-            if (!paths[path_n]) {
-                for (size_t j = 0; j < path_n; ++j) gv_free(paths[j]);
-                gv_free(paths);
-                gv_free(kept);
-                return -1;
-            }
-            path_n++;
-            gv_free(cat->segments[i].rel_path);
-            cat->segments[i].rel_path = NULL;
-            GV_DiskPageCache *cache = posting_active_cache(cat);
-            if (cache) {
-                char key[1024];
-                if (posting_cache_make_key(key, sizeof(key), abs_path) == 0) {
-                    gv_disk_page_cache_remove(cache, key);
-                }
-            }
-        } else {
-            kept[kept_n++] = cat->segments[i];
-        }
-    }
-
-    gv_free(cat->segments);
-    cat->segments = kept;
-    cat->segment_count = kept_n;
-    cat->segment_cap = kept_n;
-
-    if (out_paths) {
-        *out_paths = paths;
-    } else {
-        for (size_t i = 0; i < path_n; ++i) {
-            remove(paths[i]);
-            gv_free(paths[i]);
-        }
-        gv_free(paths);
-        paths = NULL;
-    }
-    if (out_count) *out_count = path_n;
-    return 0;
-}
-
+/**
+ * @brief Drop the segments of @p head_id older than @p keep_seq: first from the durable catalog, then from disk.
+ *
+ * On failure the segments stay registered and their files stay in place.
+ */
 static int posting_catalog_supersede_old_head_segments(GV_PostingCatalog *cat,
                                                         uint64_t head_id, uint64_t keep_seq)
 {
-    char **old_paths = NULL;
-    size_t old_count = 0;
-    if (posting_catalog_drop_head_segments_below(cat, head_id, keep_seq,
-                                                 &old_paths, &old_count) != 0) {
-        return -1;
+    size_t lo = posting_lower_bound(cat, head_id, 0), hi = posting_lower_bound(cat, head_id, keep_seq);
+    size_t n = hi - lo, tail = cat->segment_count - hi;
+    PostingSegmentRef *old = (PostingSegmentRef *)gv_alloc((n ? n : 1) * sizeof(PostingSegmentRef));
+    if (!old) return -1;
+    if (n) {
+        memcpy(old, cat->segments + lo, n * sizeof(PostingSegmentRef));
+        memmove(cat->segments + lo, cat->segments + hi, tail * sizeof(PostingSegmentRef));
+        cat->segment_count -= n;
     }
     if (posting_catalog_save(cat) != 0) {
-        for (size_t i = 0; i < old_count; ++i) gv_free(old_paths[i]);
-        gv_free(old_paths);
+        if (n) {
+            memmove(cat->segments + hi, cat->segments + lo, tail * sizeof(PostingSegmentRef));
+            memcpy(cat->segments + lo, old, n * sizeof(PostingSegmentRef));
+            cat->segment_count += n;
+        }
+        gv_free(old);
         return -1;
     }
-    for (size_t i = 0; i < old_count; ++i) {
-        remove(old_paths[i]);
-        gv_free(old_paths[i]);
+    for (size_t i = 0; i < n; ++i) {
+        posting_segment_forget(cat, &old[i], 1);
+        gv_free(old[i].rel_path);
     }
-    gv_free(old_paths);
+    gv_free(old);
     return 0;
 }
 
@@ -1711,40 +1635,18 @@ int posting_catalog_compact_head(GV_PostingCatalog *cat, uint64_t head_id,
     memset(&view, 0, sizeof(view));
     if (posting_catalog_materialize_head(cat, head_id, &view) != 0) return -1;
 
-    uint64_t keep_seq = posting_next_sequence(cat, head_id);
-    int rc = 0;
-    if (view.count > 0) {
-        GV_PostingWriteEntry *writes =
-            (GV_PostingWriteEntry *)gv_calloc(view.count, sizeof(GV_PostingWriteEntry));
-        if (!writes) {
-            posting_head_view_free(&view);
-            return -1;
-        }
-        for (size_t i = 0; i < view.count; ++i) {
-            writes[i].vector_id = view.entries[i].vector_id;
-            writes[i].version = view.entries[i].version;
-            writes[i].flags = view.entries[i].flags;
-            writes[i].data = view.entries[i].data;
-        }
-
-        GV_PostingSegmentParams params = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
-        if (use_sq8) params.payload_type = GV_POSTING_PAYLOAD_SQ8;
-
-        cat->reconcile_depth++;
-        if (params.payload_type == GV_POSTING_PAYLOAD_FLOAT) {
-            rc = posting_catalog_append_segment(cat, head_id, writes, view.count, dimension);
-        } else {
-            rc = posting_catalog_append_segment_ex(cat, head_id, writes, view.count,
-                                                   dimension, &params);
-        }
-        cat->reconcile_depth--;
-
-        gv_free(writes);
+    GV_PostingWriteEntry *writes =
+        (GV_PostingWriteEntry *)gv_calloc(view.count ? view.count : 1, sizeof(GV_PostingWriteEntry));
+    for (size_t i = 0; writes && i < view.count; ++i) {
+        writes[i].vector_id = view.entries[i].vector_id;
+        writes[i].version = view.entries[i].version;
+        writes[i].flags = view.entries[i].flags;
+        writes[i].data = view.entries[i].data;
     }
+    int rc = writes ? posting_catalog_rewrite_head(cat, head_id, writes, view.count, dimension, use_sq8) : -1;
+    gv_free(writes);
     posting_head_view_free(&view);
-    if (rc != 0) return rc;
-
-    return posting_catalog_supersede_old_head_segments(cat, head_id, keep_seq);
+    return rc;
 }
 
 int posting_catalog_maybe_rollup_head(GV_PostingCatalog *cat, uint64_t head_id,
@@ -1756,78 +1658,22 @@ int posting_catalog_maybe_rollup_head(GV_PostingCatalog *cat, uint64_t head_id,
     return posting_catalog_compact_head(cat, head_id, dimension, use_sq8);
 }
 
-typedef struct {
-    uint64_t vector_id;
-    uint32_t version;
-    uint64_t commit_ts;
-    uint8_t flags;
-} PostingIdVer;
-
-typedef struct {
-    PostingIdVer *items;
-    size_t count;
-    size_t cap;
-} PostingIdVerCollect;
-
-static int posting_idver_visit(void *ctx, const GV_PostingEntry *entry)
-{
-    PostingIdVerCollect *c = (PostingIdVerCollect *)ctx;
-    if (c->count >= c->cap) {
-        size_t nc = c->cap ? c->cap * 2 : 64;
-        PostingIdVer *tmp = (PostingIdVer *)gv_realloc(c->items, nc * sizeof(PostingIdVer));
-        if (!tmp) return -1;
-        c->items = tmp;
-        c->cap = nc;
-    }
-    c->items[c->count].vector_id = entry->vector_id;
-    c->items[c->count].version = entry->version;
-    c->items[c->count].commit_ts = entry->commit_ts;
-    c->items[c->count].flags = entry->flags;
-    c->count++;
-    return 0;
-}
-
-static int posting_idver_cmp(const void *a, const void *b)
-{
-    const PostingIdVer *ea = (const PostingIdVer *)a;
-    const PostingIdVer *eb = (const PostingIdVer *)b;
-    if (ea->vector_id != eb->vector_id) return (ea->vector_id < eb->vector_id) ? -1 : 1;
-    if (ea->version != eb->version) return (ea->version < eb->version) ? -1 : 1;
-    if (ea->commit_ts != eb->commit_ts) return (ea->commit_ts < eb->commit_ts) ? -1 : 1;
-    uint8_t da = (uint8_t)(ea->flags & GV_POSTING_FLAG_DELETED);
-    uint8_t db = (uint8_t)(eb->flags & GV_POSTING_FLAG_DELETED);
-    if (da != db) return (da < db) ? -1 : 1;
-    if (ea->flags != eb->flags) return (ea->flags < eb->flags) ? -1 : 1;
-    return 0;
-}
-
 int posting_catalog_head_live_ids(GV_PostingCatalog *cat, uint64_t head_id, GV_IdBitmap **out)
 {
     if (!cat || !out) return -1;
     *out = NULL;
 
-    PostingIdVerCollect c;
-    memset(&c, 0, sizeof(c));
-    if (posting_catalog_visit_head_impl(cat, head_id, posting_idver_visit, &c) != 0) {
-        gv_free(c.items);
+    CollectState live = {0};
+    GV_IdBitmap *bm = NULL;
+    int rc = posting_catalog_visit_head(cat, head_id, posting_collect_visit, &live);
+    if (rc == 0 && !(bm = gv_id_bitmap_create())) rc = -1;
+    if (rc == 0) posting_collect_live(&live);
+    for (size_t i = 0; i < live.count && rc == 0; ++i) rc = gv_id_bitmap_add(bm, live.items[i].vector_id) != 0 ? -1 : 0;
+    posting_collect_free(&live);
+    if (rc != 0) {
+        gv_id_bitmap_free(bm);
         return -1;
     }
-
-    GV_IdBitmap *bm = gv_id_bitmap_create();
-    if (!bm) { gv_free(c.items); return -1; }
-    if (c.count == 0) { gv_free(c.items); *out = bm; return 0; }
-
-    qsort(c.items, c.count, sizeof(PostingIdVer), posting_idver_cmp);
-    for (size_t i = 0; i < c.count; ++i) {
-        if (i + 1 < c.count && c.items[i].vector_id == c.items[i + 1].vector_id) continue;
-        if (c.items[i].flags & GV_POSTING_FLAG_DELETED) continue;
-        if (gv_id_bitmap_add(bm, c.items[i].vector_id) != 0) {
-            gv_id_bitmap_free(bm);
-            gv_free(c.items);
-            return -1;
-        }
-    }
-    gv_free(c.items);
     *out = bm;
     return 0;
 }
@@ -1843,15 +1689,9 @@ int posting_catalog_rewrite_head(GV_PostingCatalog *cat, uint64_t head_id,
 
     int rc = 0;
     if (entry_count > 0) {
-        GV_PostingSegmentParams params = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
-        if (use_sq8) params.payload_type = GV_POSTING_PAYLOAD_SQ8;
+        GV_PostingSegmentParams params = { .payload_type = use_sq8 ? GV_POSTING_PAYLOAD_SQ8 : GV_POSTING_PAYLOAD_FLOAT };
         cat->reconcile_depth++;
-        if (params.payload_type == GV_POSTING_PAYLOAD_FLOAT) {
-            rc = posting_catalog_append_segment(cat, head_id, entries, entry_count, dimension);
-        } else {
-            rc = posting_catalog_append_segment_ex(cat, head_id, entries, entry_count,
-                                                   dimension, &params);
-        }
+        rc = posting_catalog_append_segment_ex(cat, head_id, entries, entry_count, dimension, &params);
         cat->reconcile_depth--;
     }
     if (rc != 0) return rc;
@@ -1865,4 +1705,900 @@ void posting_head_view_free(GV_PostingHeadView *view)
     gv_free(view->entries);
     gv_free(view->data_pool);
     memset(view, 0, sizeof(*view));
+}
+
+/** @brief Path of extent @p id. */
+static int posting_extent_path(const GV_PostingCatalog *cat, uint64_t id, char *buf, size_t cap)
+{
+    int n = snprintf(buf, cap, "%s/%s/ext_%016llx.gvx", cat->base_dir, GV_POSTING_SEGMENTS_SUBDIR,
+                     (unsigned long long)id);
+    return n < 0 || (size_t)n >= cap ? -1 : 0;
+}
+
+/** @brief Position of the first extent with an id of at least @p id. */
+static size_t posting_extent_slot(const GV_PostingCatalog *cat, uint64_t id)
+{
+    size_t lo = 0, hi = cat->extent_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cat->extents[mid]->id < id) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static PostingExtent *posting_extent_find(const GV_PostingCatalog *cat, uint64_t id)
+{
+    size_t at = posting_extent_slot(cat, id);
+    return at < cat->extent_count && cat->extents[at]->id == id ? cat->extents[at] : NULL;
+}
+
+/** @brief Register extent @p id with no open handle. */
+static PostingExtent *posting_extent_add(GV_PostingCatalog *cat, uint64_t id, uint64_t size)
+{
+    if (cat->extent_count == cat->extent_cap) {
+        size_t cap = cat->extent_cap ? cat->extent_cap * 2 : 16;
+        PostingExtent **t = (PostingExtent **)gv_realloc(cat->extents, cap * sizeof(*t));
+        if (!t) return NULL;
+        cat->extents = t;
+        cat->extent_cap = cap;
+    }
+    PostingExtent *e = (PostingExtent *)gv_calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    e->id = id;
+    e->size = size;
+    e->fd = -1;
+    size_t at = posting_extent_slot(cat, id);
+    memmove(cat->extents + at + 1, cat->extents + at, (cat->extent_count - at) * sizeof(*cat->extents));
+    cat->extents[at] = e;
+    cat->extent_count++;
+    if (id >= cat->next_extent) cat->next_extent = id + 1;
+    return e;
+}
+
+/** @brief Close the least recently used unpinned handles while too many are open; extent_mu is held. */
+static void posting_extents_trim(GV_PostingCatalog *cat)
+{
+    while (cat->extent_open >= GV_POSTING_MAX_OPEN_EXTENTS) {
+        PostingExtent *lru = NULL;
+        for (size_t i = 0; i < cat->extent_count; ++i) {
+            PostingExtent *e = cat->extents[i];
+            if (e->fd >= 0 && e->pins == 0 && (!lru || e->last_use < lru->last_use)) lru = e;
+        }
+        if (!lru) return;
+        close(lru->fd);
+        lru->fd = -1;
+        cat->extent_open--;
+    }
+}
+
+/** @brief Keep extent @p id open until posting_extent_unpin; returns NULL when it cannot be opened. */
+static PostingExtent *posting_extent_pin(GV_PostingCatalog *cat, uint64_t id)
+{
+    PostingExtent *e = posting_extent_find(cat, id);
+    if (!e) return NULL;
+    pthread_mutex_lock(&cat->extent_mu);
+    if (e->fd < 0) {
+        char path[1100];
+        posting_extents_trim(cat);
+        if (posting_extent_path(cat, id, path, sizeof(path)) == 0) e->fd = open(path, O_RDONLY | O_BINARY);
+        if (e->fd >= 0) cat->extent_open++;
+    }
+    int ok = e->fd >= 0;
+    if (ok) {
+        e->pins++;
+        e->last_use = ++cat->extent_clock;
+    }
+    pthread_mutex_unlock(&cat->extent_mu);
+    return ok ? e : NULL;
+}
+
+static void posting_extent_unpin(GV_PostingCatalog *cat, PostingExtent *e)
+{
+    if (!e) return;
+    pthread_mutex_lock(&cat->extent_mu);
+    e->pins--;
+    pthread_mutex_unlock(&cat->extent_mu);
+}
+
+/** @brief Close an extent and drop it from the table. */
+static void posting_extent_remove(GV_PostingCatalog *cat, PostingExtent *e, int unlink_file)
+{
+    char path[1100];
+    size_t at = posting_extent_slot(cat, e->id);
+    if (e->fd >= 0) {
+        close(e->fd);
+        cat->extent_open--;
+    }
+    if (unlink_file && posting_extent_path(cat, e->id, path, sizeof(path)) == 0) (void)remove(path);
+    cat->extent_count--;
+    memmove(cat->extents + at, cat->extents + at + 1, (cat->extent_count - at) * sizeof(*cat->extents));
+    if (cat->write_extent == e) cat->write_extent = NULL;
+    gv_free(e);
+}
+
+static void posting_extents_close(GV_PostingCatalog *cat)
+{
+    while (cat->extent_count > 0) posting_extent_remove(cat, cat->extents[cat->extent_count - 1], 0);
+    gv_free(cat->extents);
+}
+
+/** @brief Build the extent table from the loaded refs, refusing refs past the end of a file, and delete orphans. */
+static int posting_extents_attach(GV_PostingCatalog *cat)
+{
+    char path[1100];
+    for (size_t i = 0; i < cat->segment_count; ++i) {
+        const PostingSegmentRef *r = &cat->segments[i];
+        if (r->extent == 0) continue;
+        PostingExtent *e = posting_extent_find(cat, r->extent);
+        if (!e) {
+            struct stat st;
+            if (posting_extent_path(cat, r->extent, path, sizeof(path)) != 0 || stat(path, &st) != 0) return -1;
+            e = posting_extent_add(cat, r->extent, (uint64_t)st.st_size);
+            if (!e) return -1;
+        }
+        if (r->offset > e->size || r->byte_len > e->size - r->offset || r->hot_len < GV_POSTING_CODED_HDR ||
+            r->hot_len > r->byte_len) {
+            return -1;
+        }
+        e->live += r->byte_len;
+    }
+    if (posting_join_path(path, sizeof(path), cat->base_dir, GV_POSTING_SEGMENTS_SUBDIR) != 0) return -1;
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        unsigned long long id = 0;
+        int used = 0;
+        if (sscanf(ent->d_name, "ext_%16llx.gvx%n", &id, &used) != 1 || used == 0 || ent->d_name[used] != '\0') continue;
+        if (posting_extent_find(cat, id)) continue;
+        if (posting_extent_path(cat, id, path, sizeof(path)) == 0) (void)remove(path);
+        if (id >= cat->next_extent) cat->next_extent = id + 1;
+    }
+    closedir(d);
+    return 0;
+}
+
+/** @brief Make the current write extent durable and stop writing to it. */
+static int posting_extent_seal(GV_PostingCatalog *cat)
+{
+    PostingExtent *e = cat->write_extent;
+    if (!e) return 0;
+    int rc = fsync(e->fd) == 0 ? 0 : -1;
+    cat->write_extent = NULL;
+    posting_extent_unpin(cat, e);
+    return rc;
+}
+
+/** @brief Extent that takes the next segment, starting a new file when the current one is full. */
+static PostingExtent *posting_extent_for_write(GV_PostingCatalog *cat)
+{
+    if (cat->write_extent && cat->write_extent->size < GV_POSTING_EXTENT_BYTES) return cat->write_extent;
+    if (posting_extent_seal(cat) != 0) return NULL;
+    char path[1100];
+    int fd = -1;
+    uint64_t id = cat->next_extent;
+    for (int tries = 0; tries < 1000 && fd < 0; ++tries, ++id) {
+        if (posting_extent_path(cat, id, path, sizeof(path)) != 0) return NULL;
+        fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_BINARY, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return NULL;
+    }
+    if (fd < 0) return NULL;
+    PostingExtent *e = gv_fsync_parent_dir(path) == 0 ? posting_extent_add(cat, id, 0) : NULL;
+    if (!e) {
+        close(fd);
+        (void)remove(path);
+        return NULL;
+    }
+    pthread_mutex_lock(&cat->extent_mu);
+    posting_extents_trim(cat);
+    e->fd = fd;
+    e->pins = 1;
+    e->last_use = ++cat->extent_clock;
+    cat->extent_open++;
+    pthread_mutex_unlock(&cat->extent_mu);
+    cat->write_extent = e;
+    return e;
+}
+
+/** @brief Append @p len bytes to the current extent; *id and *off receive their place. Not yet durable. */
+static int posting_extent_write(GV_PostingCatalog *cat, const uint8_t *data, size_t len, uint64_t *id, uint64_t *off)
+{
+    PostingExtent *e = posting_extent_for_write(cat);
+    if (!e || lseek(e->fd, (off_t)e->size, SEEK_SET) < 0) return -1;
+    for (size_t done = 0; done < len;) {
+        size_t chunk = len - done < (1u << 30) ? len - done : (1u << 30);
+        long long w = (long long)write(e->fd, data + done, (unsigned)chunk);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return -1;
+        done += (size_t)w;
+    }
+    *id = e->id;
+    *off = e->size;
+    e->size += len;
+    return 0;
+}
+
+typedef struct {
+    uint64_t extent;
+    uint64_t offset;
+} PostingBlockKey;
+
+/** @brief Release what a segment no longer in the catalog occupies: cached bytes and, with @p unlink_file, disk space. */
+static void posting_segment_forget(GV_PostingCatalog *cat, const PostingSegmentRef *ref, int unlink_file)
+{
+    GV_DiskPageCache *cache = posting_active_cache(cat);
+    if (ref->extent) {
+        PostingBlockKey key = { ref->extent, ref->offset };
+        gv_disk_page_cache_remove_key(cache, &key, sizeof(key));
+        PostingExtent *e = posting_extent_find(cat, ref->extent);
+        if (!e) return;
+        e->live -= ref->byte_len;
+        if (e->live == 0 && e != cat->write_extent) posting_extent_remove(cat, e, unlink_file);
+        return;
+    }
+    char abs_path[1024], key[1024];
+    if (posting_join_path(abs_path, sizeof(abs_path), cat->base_dir, ref->rel_path) != 0) return;
+    if (posting_cache_make_key(key, sizeof(key), abs_path) == 0) gv_disk_page_cache_remove(cache, key);
+    if (unlink_file) (void)remove(abs_path);
+}
+
+/** Byte offsets of the parts of a coded segment, all relative to its start. */
+typedef struct {
+    size_t ids;
+    size_t versions;
+    size_t factors;
+    size_t crcs;
+    size_t codes;
+    size_t hot_len;
+    size_t centroid;
+    size_t vectors;
+    size_t vector_bytes;
+    size_t total;
+} PostingCodedLayout;
+
+/** @brief Bytes one stored vector takes: floats, or its minimum, step and one byte per dimension. */
+static size_t posting_vector_bytes(size_t dimension, int sq8)
+{
+    return sq8 ? 2 * sizeof(float) + dimension : dimension * sizeof(float);
+}
+
+/** @brief Layout for @p n entries of which @p nvec carry vectors; the caller bounds all three counts. */
+static PostingCodedLayout posting_coded_layout(size_t n, size_t nvec, size_t dimension, int sq8)
+{
+    PostingCodedLayout l;
+    size_t bits = (dimension + 63) / 64 * 64;
+    l.ids = GV_POSTING_CODED_HDR;
+    l.versions = l.ids + n * 8;
+    l.factors = posting_align_up(l.versions + n * 4, 16);
+    l.crcs = l.factors + nvec * sizeof(GV_RbqFactor);
+    l.codes = posting_align_up(l.crcs + nvec * 4, 32);
+    l.hot_len = posting_align_up(l.codes + gv_rbq_codes_size(bits, nvec), 64);
+    l.centroid = l.hot_len;
+    l.vector_bytes = posting_vector_bytes(dimension, sq8);
+    l.vectors = posting_align_up(l.centroid + (nvec ? dimension * sizeof(float) : 0), 64);
+    l.total = posting_align_up(l.vectors + nvec * l.vector_bytes, 64);
+    return l;
+}
+
+typedef struct {
+    uint64_t head_id;
+    uint64_t sequence;
+    uint64_t commit_ts;
+    uint64_t seed;
+    size_t dimension;
+    int sq8;
+    uint32_t centroid_crc;
+    PostingCodedLayout layout;
+} PostingCodedInfo;
+
+/** @brief CRC-32 over large buffers with the fast kernel. */
+static uint32_t posting_crc32_bulk(const void *data, size_t len)
+{
+    return gv_crc32_finish(gv_crc32_update_bulk(gv_crc32_init(), data, len));
+}
+
+/**
+ * @brief Validate a coded segment's header and hot region and point @p b into it.
+ * @param verify - also check the hot region's checksum
+ */
+static int posting_coded_parse(const uint8_t *data, size_t len, size_t max_dimension, int verify, PostingCodedInfo *info,
+                               GV_PostingBlock *b)
+{
+    if (len < GV_POSTING_CODED_HDR || memcmp(data, GV_POSTING_SEG_MAGIC, 4) != 0 ||
+        gv_get_u32(data + 4) != GV_POSTING_SEG_FMT_CODED ||
+        gv_get_u32(data + 124) != gv_crc32(data, 124)) {
+        return -1;
+    }
+    size_t n = gv_get_u32(data + 24), dim = gv_get_u32(data + 28), nvec = gv_get_u32(data + 32);
+    uint32_t flags = gv_get_u32(data + 36);
+    if (dim == 0 || dim > (1u << 24) || (max_dimension > 0 && dim > max_dimension) || flags > 1 || nvec > n ||
+        n > GV_POSTING_BLOCK_MAX) {
+        return -1;
+    }
+    info->head_id = gv_get_u64(data + 8);
+    info->sequence = gv_get_u64(data + 16);
+    info->commit_ts = gv_get_u64(data + 40);
+    info->seed = gv_get_u64(data + 48);
+    info->centroid_crc = gv_get_u32(data + 76);
+    info->dimension = dim;
+    info->sq8 = (int)flags;
+    info->layout = posting_coded_layout(n, nvec, dim, info->sq8);
+    if (gv_get_u64(data + 56) != info->layout.hot_len || gv_get_u64(data + 64) != info->layout.total ||
+        info->layout.hot_len > len) {
+        return -1;
+    }
+    if (verify && gv_get_u32(data + 72) != posting_crc32_bulk(data + GV_POSTING_CODED_HDR,
+                                                              info->layout.hot_len - GV_POSTING_CODED_HDR)) {
+        return -1;
+    }
+    memset(b, 0, sizeof(*b));
+    b->head_id = info->head_id;
+    b->sequence = info->sequence;
+    b->count = n;
+    b->vector_count = nvec;
+    b->ids = (const uint64_t *)(const void *)(data + info->layout.ids);
+    b->versions = (const uint32_t *)(const void *)(data + info->layout.versions);
+    b->factors = (const GV_RbqFactor *)(const void *)(data + info->layout.factors);
+    b->vector_crcs = (const uint32_t *)(const void *)(data + info->layout.crcs);
+    b->codes = data + info->layout.codes;
+    b->centroid_crc = info->centroid_crc;
+    b->sq8 = (uint32_t)info->sq8;
+    return 0;
+}
+
+/** @brief Decode one stored vector into @p out. */
+static void posting_vector_decode(const uint8_t *rec, size_t dimension, int sq8, float *out)
+{
+    if (!sq8) {
+        memcpy(out, rec, dimension * sizeof(float));
+        return;
+    }
+    float lo, step;
+    memcpy(&lo, rec, sizeof(lo));
+    memcpy(&step, rec + sizeof(lo), sizeof(step));
+    rec += 2 * sizeof(float);
+    for (size_t d = 0; d < dimension; ++d) out[d] = lo + step * (float)rec[d];
+}
+
+/** @brief Store @p vec as its minimum, step and one byte per dimension. */
+static void posting_vector_encode_sq8(const float *vec, size_t dimension, uint8_t *rec)
+{
+    float lo = vec[0], hi = vec[0];
+    for (size_t d = 1; d < dimension; ++d) {
+        if (vec[d] < lo) lo = vec[d];
+        if (vec[d] > hi) hi = vec[d];
+    }
+    float step = (hi - lo) / 255.0f, inv = step > 0.0f ? 1.0f / step : 0.0f;
+    memcpy(rec, &lo, sizeof(lo));
+    memcpy(rec + sizeof(lo), &step, sizeof(step));
+    rec += 2 * sizeof(float);
+    for (size_t d = 0; d < dimension; ++d) {
+        float c = (vec[d] - lo) * inv + 0.5f;
+        rec[d] = (uint8_t)(c >= 255.0f ? 255.0f : c > 0.0f ? c : 0.0f);
+    }
+}
+
+/** @brief Visit every entry of a complete coded segment held in an 8-byte aligned buffer. */
+static int posting_coded_visit_aligned(const uint8_t *data, size_t len, size_t max_dimension, GV_PostingVisitFn fn,
+                                       void *ctx)
+{
+    PostingCodedInfo info;
+    GV_PostingBlock b;
+    if (posting_coded_parse(data, len, max_dimension, 1, &info, &b) != 0 || info.layout.total > len) return -1;
+    float *vec = (float *)gv_alloc(info.dimension * sizeof(float));
+    if (!vec) return -1;
+    int rc = 0;
+    for (size_t i = 0; rc == 0 && i < b.count; ++i) {
+        GV_PostingEntry e;
+        memset(&e, 0, sizeof(e));
+        e.vector_id = b.ids[i];
+        e.version = b.versions[i];
+        e.commit_ts = info.commit_ts;
+        e.dimension = info.dimension;
+        e.flags = i >= b.vector_count ? GV_POSTING_FLAG_DELETED : 0;
+        if (i < b.vector_count) {
+            const uint8_t *rec = data + info.layout.vectors + i * info.layout.vector_bytes;
+            if (posting_crc32_bulk(rec, info.layout.vector_bytes) != b.vector_crcs[i]) {
+                rc = -1;
+                break;
+            }
+            posting_vector_decode(rec, info.dimension, info.sq8, vec);
+            e.data = vec;
+        }
+        if (fn && fn(ctx, &e) != 0) rc = -1;
+    }
+    gv_free(vec);
+    return rc;
+}
+
+/** @brief posting_coded_visit_aligned for a buffer with any alignment. */
+static int posting_coded_visit_buffer(const uint8_t *data, size_t len, size_t max_dimension, GV_PostingVisitFn fn,
+                                      void *ctx)
+{
+    if (((uintptr_t)data & 7) == 0) return posting_coded_visit_aligned(data, len, max_dimension, fn, ctx);
+    uint8_t *copy = (uint8_t *)gv_alloc(len);
+    if (!copy) return -1;
+    memcpy(copy, data, len);
+    int rc = posting_coded_visit_aligned(copy, len, max_dimension, fn, ctx);
+    gv_free(copy);
+    return rc;
+}
+
+/** @brief Read @p len bytes at @p off of extent @p id into a new buffer. */
+static uint8_t *posting_extent_read(GV_PostingCatalog *cat, uint64_t id, uint64_t off, size_t len)
+{
+    PostingExtent *e = posting_extent_pin(cat, id);
+    uint8_t *buf = e ? (uint8_t *)gv_alloc(len) : NULL;
+    if (buf) {
+        GV_IoRead r = { .fd = e->fd, .buf = buf, .len = len, .off = off };
+        if (gv_io_read_batch(&r, 1) != 0 || r.res != (long long)len) {
+            gv_free(buf);
+            buf = NULL;
+        }
+    }
+    posting_extent_unpin(cat, e);
+    return buf;
+}
+
+static int posting_coded_visit(GV_PostingCatalog *cat, const PostingSegmentRef *ref, GV_PostingVisitFn fn, void *ctx)
+{
+    uint8_t *buf = posting_extent_read(cat, ref->extent, ref->offset, (size_t)ref->byte_len);
+    if (!buf) return -1;
+    int rc = gv_get_u64(buf + 8) == ref->head_id && gv_get_u64(buf + 16) == ref->sequence
+                 ? posting_coded_visit_aligned(buf, (size_t)ref->byte_len, 0, fn, ctx) : -1;
+    gv_free(buf);
+    return rc;
+}
+
+/** One segment being encoded for a commit. */
+typedef struct {
+    const GV_PostingHeadWrite *write;
+    const GV_PostingWriteEntry *const *entries;
+    size_t count;
+    size_t vector_count;
+    PostingSegmentRef ref;
+    uint8_t *buf;
+} PostingPiece;
+
+typedef struct {
+    PostingPiece *pieces;
+    const GV_RbqCodec *codec;
+    size_t dimension;
+    uint64_t commit_ts;
+    int sq8;
+} PostingEncodeJob;
+
+/** @brief Encode piece @p t of the job into its own buffer; buf stays NULL on failure. */
+static void posting_encode_task(void *ctx, size_t t)
+{
+    PostingEncodeJob *job = (PostingEncodeJob *)ctx;
+    PostingPiece *p = &job->pieces[t];
+    size_t dim = job->dimension, bits = gv_rbq_bits(job->codec), nvec = p->vector_count;
+    PostingCodedLayout l = posting_coded_layout(p->count, nvec, dim, job->sq8);
+    uint8_t *buf = (uint8_t *)gv_calloc(1, l.total);
+    float *rot = (float *)gv_alloc(bits * sizeof(float));
+    uint8_t *codes = (uint8_t *)gv_alloc((nvec ? nvec : 1) * (bits / 8));
+    if (!buf || !rot || !codes) {
+        gv_free(buf);
+        gv_free(rot);
+        gv_free(codes);
+        return;
+    }
+    uint64_t *ids = (uint64_t *)(void *)(buf + l.ids);
+    uint32_t *versions = (uint32_t *)(void *)(buf + l.versions), *crcs = (uint32_t *)(void *)(buf + l.crcs);
+    GV_RbqFactor *factors = (GV_RbqFactor *)(void *)(buf + l.factors);
+    for (size_t i = 0; i < p->count; ++i) {
+        ids[i] = p->entries[i]->vector_id;
+        versions[i] = p->entries[i]->version;
+        if (i >= nvec) continue;
+        const float *vec = p->entries[i]->data;
+        uint8_t *rec = buf + l.vectors + i * l.vector_bytes;
+        gv_rbq_rotate(job->codec, vec, rot);
+        gv_rbq_encode(job->codec, rot, p->write->rot_centroid, codes + i * (bits / 8), &factors[i]);
+        if (job->sq8) posting_vector_encode_sq8(vec, dim, rec);
+        else memcpy(rec, vec, dim * sizeof(float));
+        crcs[i] = posting_crc32_bulk(rec, l.vector_bytes);
+    }
+    gv_rbq_pack(bits, codes, nvec, buf + l.codes);
+    gv_free(rot);
+    gv_free(codes);
+    memcpy(buf, GV_POSTING_SEG_MAGIC, 4);
+    gv_put_u32(buf + 4, GV_POSTING_SEG_FMT_CODED);
+    gv_put_u64(buf + 8, p->ref.head_id);
+    gv_put_u64(buf + 16, p->ref.sequence);
+    gv_put_u32(buf + 24, (uint32_t)p->count);
+    gv_put_u32(buf + 28, (uint32_t)dim);
+    gv_put_u32(buf + 32, (uint32_t)nvec);
+    gv_put_u32(buf + 36, job->sq8 ? 1u : 0u);
+    gv_put_u64(buf + 40, job->commit_ts);
+    gv_put_u64(buf + 48, gv_rbq_seed(job->codec));
+    gv_put_u64(buf + 56, l.hot_len);
+    gv_put_u64(buf + 64, l.total);
+    if (nvec) {
+        memcpy(buf + l.centroid, p->write->centroid, dim * sizeof(float));
+        gv_put_u32(buf + 76, posting_crc32_bulk(p->write->centroid, dim * sizeof(float)));
+    }
+    gv_put_u32(buf + 72, posting_crc32_bulk(buf + GV_POSTING_CODED_HDR, l.hot_len - GV_POSTING_CODED_HDR));
+    gv_put_u32(buf + 124, gv_crc32(buf, 124));
+    p->buf = buf;
+}
+
+/** @brief Encode and append every piece, a bounded amount in memory at a time, then make the data durable. */
+static int posting_write_pieces(GV_PostingCatalog *cat, PostingEncodeJob *job, size_t n)
+{
+    int rc = 0;
+    PostingPiece *all = job->pieces;
+    for (size_t at = 0; at < n && rc == 0;) {
+        size_t end = at, bytes = 0;
+        while (end < n && (end == at || bytes + all[end].ref.byte_len <= GV_POSTING_ENCODE_WINDOW)) {
+            bytes += (size_t)all[end++].ref.byte_len;
+        }
+        job->pieces = all + at;
+        gv_search_pool_run(end - at, posting_encode_task, job);
+        for (size_t i = at; i < end; ++i) {
+            if (rc == 0 && (!all[i].buf || posting_extent_write(cat, all[i].buf, (size_t)all[i].ref.byte_len,
+                                                                &all[i].ref.extent, &all[i].ref.offset) != 0)) {
+                rc = -1;
+            }
+            gv_free(all[i].buf);
+            all[i].buf = NULL;
+        }
+        at = end;
+    }
+    job->pieces = all;
+    if (rc == 0 && n > 0 && fsync(cat->write_extent->fd) != 0) rc = -1;
+    return rc;
+}
+
+/**
+ * @brief Swap in a catalog without @p dropped and with @p added, durably; -1 leaves the old one in place.
+ *
+ * Both lists are sorted by (head, sequence).
+ */
+static int posting_catalog_swap(GV_PostingCatalog *cat, const PostingSegmentRef *dropped, size_t n_drop,
+                                const PostingSegmentRef *added, size_t n_add)
+{
+    size_t cap = cat->segment_count + n_add, n = 0, d = 0, a = 0;
+    PostingSegmentRef *next = (PostingSegmentRef *)gv_alloc((cap ? cap : 1) * sizeof(*next));
+    if (!next) return -1;
+    for (size_t i = 0; i < cat->segment_count; ++i) {
+        if (d < n_drop && posting_segment_ref_cmp(&cat->segments[i], &dropped[d]) == 0) {
+            d++;
+            continue;
+        }
+        while (a < n_add && posting_segment_ref_cmp(&added[a], &cat->segments[i]) < 0) next[n++] = added[a++];
+        next[n++] = cat->segments[i];
+    }
+    while (a < n_add) next[n++] = added[a++];
+
+    PostingSegmentRef *old = cat->segments;
+    size_t old_count = cat->segment_count, old_cap = cat->segment_cap;
+    cat->segments = next;
+    cat->segment_count = n;
+    cat->segment_cap = cap ? cap : 1;
+    if (posting_catalog_persist(cat, dropped, n_drop, added, n_add, NULL) != 0) {
+        cat->segments = old;
+        cat->segment_count = old_count;
+        cat->segment_cap = old_cap;
+        cat->force_snapshot = 1;
+        gv_free(next);
+        return -1;
+    }
+    gv_free(old);
+    return 0;
+}
+
+static int posting_head_write_cmp(const void *a, const void *b)
+{
+    uint64_t x = (*(const GV_PostingHeadWrite *const *)a)->head_id, y = (*(const GV_PostingHeadWrite *const *)b)->head_id;
+    return (x > y) - (x < y);
+}
+
+int posting_catalog_commit(GV_PostingCatalog *cat, const GV_PostingHeadWrite *writes, size_t n, size_t dimension,
+                           const GV_RbqCodec *codec, int use_sq8)
+{
+    if (!cat || !codec || dimension == 0 || (n > 0 && !writes) || (dimension + 63) / 64 * 64 != gv_rbq_bits(codec)) return -1;
+    size_t entries = 0, max_pieces = 0, max_drop = 0, n_drop = 0;
+    const GV_PostingHeadWrite **order = (const GV_PostingHeadWrite **)gv_alloc((n ? n : 1) * sizeof(*order));
+    if (!order) return -1;
+    for (size_t i = 0; i < n; ++i) {
+        order[i] = &writes[i];
+        entries += writes[i].entry_count;
+        max_pieces += writes[i].entry_count / GV_POSTING_BLOCK_MAX + 1;
+        size_t lo, hi;
+        posting_head_range(cat, writes[i].head_id, &lo, &hi);
+        if (writes[i].replace) max_drop += hi - lo;
+    }
+    qsort(order, n, sizeof(*order), posting_head_write_cmp);
+
+    const GV_PostingWriteEntry **sorted = (const GV_PostingWriteEntry **)gv_alloc((entries ? entries : 1) * sizeof(*sorted));
+    PostingPiece *pieces = (PostingPiece *)gv_calloc(max_pieces ? max_pieces : 1, sizeof(*pieces));
+    PostingSegmentRef *added = (PostingSegmentRef *)gv_calloc(max_pieces ? max_pieces : 1, sizeof(*added));
+    PostingSegmentRef *dropped = (PostingSegmentRef *)gv_alloc((max_drop ? max_drop : 1) * sizeof(*dropped));
+    int rc = -1;
+    if (!sorted || !pieces || !added || !dropped) goto done;
+
+    size_t np = 0, base = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const GV_PostingHeadWrite *w = order[i];
+        if (i > 0 && order[i - 1]->head_id == w->head_id) goto done;
+        size_t lo, hi, live = 0;
+        posting_head_range(cat, w->head_id, &lo, &hi);
+        uint64_t seq = hi > lo ? cat->segments[hi - 1].sequence + 1 : 0;
+        for (size_t j = lo; w->replace && j < hi; ++j) {
+            if (cat->segments[j].sequence >= w->replace_from) dropped[n_drop++] = cat->segments[j];
+        }
+        for (int pass = 0, at = 0; pass < 2; ++pass) {
+            for (size_t j = 0; j < w->entry_count; ++j) {
+                int del = (w->entries[j].flags & GV_POSTING_FLAG_DELETED) != 0;
+                if (del != pass) continue;
+                if (!del && (!w->entries[j].data || !w->centroid || !w->rot_centroid)) goto done;
+                sorted[base + (size_t)at++] = &w->entries[j];
+                live += !del;
+            }
+        }
+        for (size_t at = 0; at < w->entry_count; at += GV_POSTING_BLOCK_MAX) {
+            PostingPiece *p = &pieces[np++];
+            p->write = w;
+            p->entries = sorted + base + at;
+            p->count = w->entry_count - at < GV_POSTING_BLOCK_MAX ? w->entry_count - at : GV_POSTING_BLOCK_MAX;
+            p->vector_count = live <= at ? 0 : live - at < p->count ? live - at : p->count;
+            PostingCodedLayout l = posting_coded_layout(p->count, p->vector_count, dimension, use_sq8);
+            if (l.hot_len > UINT32_MAX) goto done;
+            p->ref = (PostingSegmentRef){ .head_id = w->head_id, .sequence = seq++, .byte_len = l.total,
+                                          .live_count = (uint32_t)p->vector_count, .records = (uint32_t)p->count,
+                                          .hot_len = (uint32_t)l.hot_len };
+        }
+        base += w->entry_count;
+    }
+    if (np == 0 && n_drop == 0) {
+        rc = 0;
+        goto done;
+    }
+    PostingEncodeJob job = { .pieces = pieces, .codec = codec, .dimension = dimension,
+                             .commit_ts = ++cat->commit_counter, .sq8 = use_sq8 };
+    if (posting_write_pieces(cat, &job, np) != 0) goto done;
+    for (size_t i = 0; i < np; ++i) added[i] = pieces[i].ref;
+    if (posting_catalog_swap(cat, dropped, n_drop, added, np) != 0) goto done;
+    for (size_t i = 0; i < np; ++i) posting_extent_find(cat, added[i].extent)->live += added[i].byte_len;
+    for (size_t i = 0; i < n_drop; ++i) {
+        posting_segment_forget(cat, &dropped[i], 1);
+        gv_free(dropped[i].rel_path);
+    }
+    rc = 0;
+
+done:
+    gv_free(order);
+    gv_free(sorted);
+    gv_free(pieces);
+    gv_free(added);
+    gv_free(dropped);
+    return rc;
+}
+
+void posting_catalog_tail(const GV_PostingCatalog *cat, uint64_t head_id, size_t max_bytes, GV_PostingTail *out)
+{
+    memset(out, 0, sizeof(*out));
+    size_t lo, hi;
+    posting_head_range(cat, head_id, &lo, &hi);
+    for (size_t tier = GV_POSTING_FOLD_RUN; tier <= GV_POSTING_BLOCK_MAX; tier *= GV_POSTING_FOLD_RUN) {
+        size_t at = hi, records = 0, bytes = 0;
+        while (at > lo && cat->segments[at - 1].extent != 0 && cat->segments[at - 1].records < tier) {
+            at--;
+            records += cat->segments[at].records;
+            bytes += (size_t)cat->segments[at].byte_len;
+        }
+        if (bytes > max_bytes) break;
+        if (hi - at < GV_POSTING_FOLD_RUN) continue;
+        *out = (GV_PostingTail){ .from = cat->segments[at].sequence, .records = records, .bytes = bytes, .whole = at == lo };
+    }
+}
+
+int posting_catalog_reclaim(GV_PostingCatalog *cat, size_t max_bytes, size_t *out_freed)
+{
+    if (out_freed) *out_freed = 0;
+    if (!cat) return -1;
+    size_t copied = 0;
+    for (size_t x = cat->extent_count; x-- > 0 && copied < max_bytes;) {
+        if (x >= cat->extent_count) continue;
+        PostingExtent *e = cat->extents[x];
+        if (e == cat->write_extent || e->live * 2 >= e->size) continue;
+        uint64_t id = e->id, size = e->size, live = e->live;
+        size_t n = 0;
+        for (size_t i = 0; i < cat->segment_count; ++i) n += cat->segments[i].extent == id;
+        PostingSegmentRef *from = (PostingSegmentRef *)gv_alloc((n ? n : 1) * 2 * sizeof(*from)), *to = from + n;
+        if (!from) return -1;
+        n = 0;
+        int rc = 0;
+        for (size_t i = 0; i < cat->segment_count && rc == 0; ++i) {
+            const PostingSegmentRef *r = &cat->segments[i];
+            if (r->extent != id) continue;
+            uint8_t *buf = posting_extent_read(cat, id, r->offset, (size_t)r->byte_len);
+            from[n] = to[n] = *r;
+            if (!buf || posting_coded_visit_aligned(buf, (size_t)r->byte_len, 0, NULL, NULL) != 0 ||
+                posting_extent_write(cat, buf, (size_t)r->byte_len, &to[n].extent, &to[n].offset) != 0) {
+                rc = -1;
+            }
+            gv_free(buf);
+            n++;
+        }
+        if (rc == 0 && n > 0 && fsync(cat->write_extent->fd) != 0) rc = -1;
+        if (rc == 0) rc = posting_catalog_swap(cat, from, n, to, n);
+        for (size_t i = 0; i < n && rc == 0; ++i) {
+            posting_extent_find(cat, to[i].extent)->live += to[i].byte_len;
+            posting_segment_forget(cat, &from[i], 1);
+        }
+        gv_free(from);
+        if (rc != 0) return -1;
+        copied += (size_t)live;
+        if (out_freed) *out_freed += (size_t)(size - live);
+    }
+    return 0;
+}
+
+void posting_blocks_free(GV_PostingBlock *blocks, size_t count)
+{
+    if (!blocks) return;
+    for (size_t i = 0; i < count; ++i) gv_disk_page_ref_release(blocks[i].ref);
+    gv_free(blocks);
+}
+
+/** @brief Point @p b at the pinned bytes of @p ref; @p verify is set for bytes that come straight from disk. */
+static int posting_block_attach(const PostingSegmentRef *ref, const uint8_t *data, size_t len, size_t dimension,
+                                uint64_t seed, int verify, GV_PostingBlock *b)
+{
+    PostingCodedInfo info;
+    if (posting_coded_parse(data, len, dimension, verify, &info, b) != 0 || info.head_id != ref->head_id ||
+        info.sequence != ref->sequence || info.dimension != dimension || info.seed != seed ||
+        info.layout.total != ref->byte_len) {
+        return -1;
+    }
+    b->extent = ref->extent;
+    b->cold_offset = ref->offset + info.layout.centroid;
+    return 0;
+}
+
+int posting_catalog_load_blocks(GV_PostingCatalog *cat, const uint64_t *heads, size_t nheads, size_t dimension,
+                                const GV_RbqCodec *codec, GV_PostingBlock **out, size_t *out_count)
+{
+    *out = NULL;
+    *out_count = 0;
+    size_t n = 0, lo, hi, miss = 0;
+    for (size_t i = 0; i < nheads; ++i) {
+        posting_head_range(cat, heads[i], &lo, &hi);
+        n += hi - lo;
+    }
+    if (n == 0) return 0;
+    GV_DiskPageCache *cache = posting_active_cache(cat);
+    uint64_t seed = gv_rbq_seed(codec);
+    GV_PostingBlock *blocks = (GV_PostingBlock *)gv_calloc(n, sizeof(*blocks));
+    GV_IoRead *reads = (GV_IoRead *)gv_alloc(n * sizeof(*reads));
+    size_t *read_block = (size_t *)gv_alloc(n * sizeof(*read_block));
+    const PostingSegmentRef **refs = (const PostingSegmentRef **)gv_alloc(n * sizeof(*refs));
+    PostingExtent **pins = (PostingExtent **)gv_alloc(n * sizeof(*pins));
+    int rc = blocks && reads && read_block && refs && pins ? 0 : -1;
+    size_t at = 0;
+    for (size_t i = 0; i < nheads && rc == 0; ++i) {
+        posting_head_range(cat, heads[i], &lo, &hi);
+        for (size_t j = lo; j < hi && rc == 0; ++j, ++at) {
+            const PostingSegmentRef *r = refs[at] = &cat->segments[j];
+            GV_PostingBlock *b = &blocks[at];
+            if (r->extent == 0) {
+                b->head_id = r->head_id;
+                b->sequence = r->sequence;
+                b->legacy = 1;
+                continue;
+            }
+            PostingBlockKey key = { r->extent, r->offset };
+            GV_DiskPageRef *ref = gv_disk_page_cache_acquire(cache, &key, sizeof(key));
+            if (ref) {
+                size_t len;
+                const uint8_t *data = gv_disk_page_ref_data(ref, &len);
+                rc = posting_block_attach(r, data, len, dimension, seed, 0, b);
+                b->ref = ref;
+                continue;
+            }
+            PostingExtent *e = posting_extent_pin(cat, r->extent);
+            uint8_t *buf = e ? (uint8_t *)gv_alloc(r->hot_len) : NULL;
+            if (e && !buf) posting_extent_unpin(cat, e);
+            if (!buf) {
+                rc = -1;
+                break;
+            }
+            pins[miss] = e;
+            read_block[miss] = at;
+            reads[miss++] = (GV_IoRead){ .fd = e->fd, .buf = buf, .len = r->hot_len, .off = r->offset };
+        }
+    }
+    if (rc == 0 && miss > 0) rc = gv_io_read_batch(reads, miss);
+    for (size_t i = 0; i < miss; ++i) {
+        posting_extent_unpin(cat, pins[i]);
+        const PostingSegmentRef *r = refs[read_block[i]];
+        GV_PostingBlock *b = &blocks[read_block[i]];
+        if (rc != 0 || reads[i].res != (long long)r->hot_len ||
+            posting_block_attach(r, (const uint8_t *)reads[i].buf, r->hot_len, dimension, seed, 1, b) != 0) {
+            rc = -1;
+            gv_free(reads[i].buf);
+            continue;
+        }
+        PostingBlockKey key = { r->extent, r->offset };
+        b->ref = gv_disk_page_cache_adopt(cache, &key, sizeof(key), (uint8_t *)reads[i].buf, r->hot_len);
+        size_t len;
+        const uint8_t *data = gv_disk_page_ref_data(b->ref, &len);
+        GV_DiskPageRef *ref = b->ref;
+        if (!data || posting_block_attach(r, data, len, dimension, seed, 0, b) != 0) rc = -1;
+        b->ref = ref;
+    }
+    gv_free(reads);
+    gv_free(read_block);
+    gv_free(refs);
+    gv_free(pins);
+    if (rc != 0) {
+        posting_blocks_free(blocks, blocks ? n : 0);
+        return -1;
+    }
+    *out = blocks;
+    *out_count = n;
+    return 0;
+}
+
+GV_PostingVectorLoc posting_block_vector(const GV_PostingBlock *block, size_t slot, size_t dimension)
+{
+    size_t bytes = posting_vector_bytes(dimension, (int)block->sq8);
+    return (GV_PostingVectorLoc){
+        .extent = block->extent,
+        .offset = block->cold_offset + posting_align_up(dimension * sizeof(float), 64) + slot * bytes,
+        .crc = block->vector_crcs[slot],
+        .sq8 = block->sq8
+    };
+}
+
+int posting_catalog_block_centroid(GV_PostingCatalog *cat, const GV_PostingBlock *block, size_t dimension, float *out)
+{
+    uint8_t *buf = posting_extent_read(cat, block->extent, block->cold_offset, dimension * sizeof(float));
+    if (!buf) return -1;
+    int rc = posting_crc32_bulk(buf, dimension * sizeof(float)) == block->centroid_crc ? 0 : -1;
+    memcpy(out, buf, dimension * sizeof(float));
+    gv_free(buf);
+    return rc;
+}
+
+int posting_catalog_read_vectors(GV_PostingCatalog *cat, const GV_PostingVectorLoc *locs, size_t n, size_t dimension,
+                                 float *out)
+{
+    if (n == 0) return 0;
+    size_t row = dimension * sizeof(float), sq8_row = posting_vector_bytes(dimension, 1);
+    int any_sq8 = 0;
+    for (size_t i = 0; i < n; ++i) any_sq8 |= locs[i].sq8 != 0;
+    GV_IoRead *reads = (GV_IoRead *)gv_alloc(n * (sizeof(*reads) + sizeof(PostingExtent *)));
+    uint8_t *packed = any_sq8 ? (uint8_t *)gv_alloc(n * sq8_row) : NULL;
+    if (!reads || (any_sq8 && !packed)) {
+        gv_free(reads);
+        gv_free(packed);
+        return -1;
+    }
+    PostingExtent **pins = (PostingExtent **)(void *)(reads + n);
+    size_t pinned = 0;
+    for (; pinned < n; ++pinned) {
+        const GV_PostingVectorLoc *l = &locs[pinned];
+        PostingExtent *e = posting_extent_pin(cat, l->extent);
+        if (!e) break;
+        pins[pinned] = e;
+        reads[pinned] = (GV_IoRead){ .fd = e->fd, .off = l->offset, .len = l->sq8 ? sq8_row : row,
+                                     .buf = l->sq8 ? packed + pinned * sq8_row : (uint8_t *)out + pinned * row };
+    }
+    int rc = pinned == n ? gv_io_read_batch(reads, n) : -1;
+    for (size_t i = 0; i < pinned; ++i) posting_extent_unpin(cat, pins[i]);
+    for (size_t i = 0; i < n && rc == 0; ++i) {
+        if (reads[i].res != (long long)reads[i].len || posting_crc32_bulk(reads[i].buf, reads[i].len) != locs[i].crc) {
+            rc = -1;
+        } else if (locs[i].sq8) {
+            posting_vector_decode((const uint8_t *)reads[i].buf, dimension, 1, out + i * dimension);
+        }
+    }
+    gv_free(reads);
+    gv_free(packed);
+    return rc;
 }

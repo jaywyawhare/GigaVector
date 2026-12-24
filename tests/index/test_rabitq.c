@@ -11,6 +11,7 @@
 #include "gigavector.h"
 #include "index/rabitq.h"
 #include "storage/soa_storage.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond) do { if (!(cond)) { fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); return -1; } } while (0)
 
@@ -230,40 +231,26 @@ static float *make_clustered(unsigned int seed) {
     return data;
 }
 
-static float l2sq(const float *a, const float *b, size_t d) {
-    float s = 0.0f;
-    for (size_t i = 0; i < d; i++) { float t = a[i] - b[i]; s += t * t; }
-    return s;
-}
-
 /** recall@k of rabitq_search against brute force over data, for nq queries near data rows. */
 static double clustered_recall(void *index, const float *data, size_t n, int nq, size_t k) {
     unsigned int s = 4242u;
     size_t hits = 0;
-    float *dist = (float *)malloc(n * sizeof(float));
     for (int q = 0; q < nq; q++) {
         float qv[CL_DIM];
         size_t base = ((size_t)q * 97u) % n;
         for (int j = 0; j < CL_DIM; j++) qv[j] = data[base * CL_DIM + j] + 0.5f * gauss(&s);
-        for (size_t i = 0; i < n; i++) dist[i] = l2sq(qv, &data[i * CL_DIM], CL_DIM);
-        float kth = 0.0f;
-        for (size_t r = 0; r < k; r++) {
-            size_t best = 0;
-            for (size_t i = 1; i < n; i++) if (dist[i] < dist[best]) best = i;
-            kth = dist[best];
-            dist[best] = INFINITY;
-        }
+        float best[16];
+        gv_test_nearest_l2(data, n, CL_DIM, qv, k, best, NULL);
         GV_Vector *query = vector_create_from_data(CL_DIM, qv);
         GV_SearchResult res[16];
         memset(res, 0, sizeof(res));
         int got = rabitq_search(index, query, k, res, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
         for (int r = 0; r < got; r++) {
-            if (res[r].distance * res[r].distance <= kth * 1.0001f) hits++;
+            if (res[r].distance * res[r].distance <= best[k - 1] * 1.0001f) hits++;
         }
         gv_search_results_free(res, got > 0 ? (size_t)got : 0);
         vector_destroy(query);
     }
-    free(dist);
     return (double)hits / ((double)nq * (double)k);
 }
 
@@ -292,7 +279,7 @@ static int test_rabitq_clustered_recall(void) {
 }
 
 /** Current format: save then load (self-owned and into a caller storage) gives identical results. */
-static int test_rabitq_save_load_v2(void) {
+static int test_rabitq_save_load(void) {
     const size_t n = 2000;
     float *data = make_clustered(29u);
     ASSERT(data != NULL);
@@ -406,6 +393,158 @@ static int test_rabitq_update_moves_row(void) {
     return 0;
 }
 
+/** @brief 1 when a self query finds every row of @p data[0, n) at distance 0. */
+static int finds_every_row(void *index, const float *data, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        GV_Vector *q = vector_create_from_data(CL_DIM, &data[i * CL_DIM]);
+        GV_SearchResult r[1];
+        memset(r, 0, sizeof(r));
+        int got = rabitq_search(index, q, 1, r, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
+        int ok = got == 1 && r[0].id == i && r[0].distance < 1e-3f;
+        gv_search_results_free(r, got > 0 ? (size_t)got : 0);
+        vector_destroy(q);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+/** Many updates in random order keep the packed lists consistent through every tail length. */
+static int test_rabitq_update_churn(void) {
+    const size_t n = 1100;
+    float *data = make_clustered(6u), *fresh = make_clustered(7u);
+    ASSERT(data != NULL && fresh != NULL);
+    void *index = build_clustered(data, n, NULL);
+    ASSERT(index != NULL);
+    unsigned int s = 3u;
+    for (int i = 0; i < 3000; i++) {
+        size_t id = (size_t)(rf(&s) * (float)n) % n, from = (size_t)(rf(&s) * CL_N) % CL_N;
+        for (size_t j = 0; j < CL_DIM; j++) data[id * CL_DIM + j] = fresh[from * CL_DIM + j] + (float)i * 1e-3f;
+        ASSERT(rabitq_update(index, id, &data[id * CL_DIM], CL_DIM) == 0);
+    }
+    ASSERT(finds_every_row(index, data, n));
+    rabitq_destroy(index);
+    free(data);
+    free(fresh);
+    return 0;
+}
+
+/** Format 2 (per-row codes in the old layout) loads by re-encoding its rows. */
+static int test_rabitq_load_v2(void) {
+    const size_t n = 300, nlist = 2;
+    float *data = make_clustered(8u);
+    GV_SoAStorage *st = soa_storage_create(CL_DIM, 0);
+    FILE *f = tmpfile();
+    ASSERT(data != NULL && st != NULL && f != NULL);
+    for (size_t i = 0; i < n; i++) ASSERT(soa_storage_add(st, &data[i * CL_DIM], NULL) == i);
+    uint32_t head[2] = { 0x32515452u, 2 };
+    uint64_t hdr[8] = { CL_DIM, 42, 10, nlist, 0, n, nlist, n };
+    ASSERT(fwrite(head, sizeof(head), 1, f) == 1 && fwrite(hdr, sizeof(hdr), 1, f) == 1);
+    ASSERT(fwrite(data, sizeof(float), nlist * CL_DIM, f) == nlist * CL_DIM);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t list = 0;
+        float row[3] = { 1.0f, 0.8f, 1.0f };
+        uint64_t code = 0;
+        ASSERT(fwrite(&list, 4, 1, f) == 1 && fwrite(row, 4, 3, f) == 3 && fwrite(&code, 8, 1, f) == 1);
+    }
+    ASSERT(soa_storage_save(st, f, 7) == 0);
+    rewind(f);
+    void *index = NULL;
+    ASSERT(rabitq_load(&index, f, CL_DIM, 7, NULL) == 0 && index != NULL);
+    ASSERT(rabitq_count(index) == n && finds_every_row(index, data, n));
+    rabitq_destroy(index);
+    fclose(f);
+    soa_storage_destroy(st);
+    free(data);
+    return 0;
+}
+
+/** A list that names a row twice or a row that does not exist is refused, as is a cut file. */
+static int test_rabitq_load_corrupt(void) {
+    const size_t n = 200;
+    float *data = make_clustered(9u);
+    void *index = data ? build_clustered(data, n, NULL) : NULL;
+    ASSERT(index != NULL);
+    const long first_id = 8 + 64 + (long)(CL_DIM * sizeof(float)) + 8;
+    uint64_t bad[2] = { 1, 1000000 };
+    for (int i = 0; i < 3; i++) {
+        FILE *f = tmpfile();
+        ASSERT(f != NULL && rabitq_save(index, f, 7) == 0);
+        FILE *g = f;
+        if (i < 2) {
+            ASSERT(fseek(f, first_id, SEEK_SET) == 0 && fwrite(&bad[i], 8, 1, f) == 1);
+        } else {
+            char buf[4096];
+            g = tmpfile();
+            rewind(f);
+            ASSERT(g != NULL && fread(buf, 1, sizeof(buf), f) == sizeof(buf) && fwrite(buf, 1, sizeof(buf), g) == sizeof(buf));
+            fclose(f);
+        }
+        rewind(g);
+        void *loaded = NULL;
+        ASSERT(rabitq_load(&loaded, g, CL_DIM, 7, NULL) != 0 && loaded == NULL);
+        fclose(g);
+    }
+    rabitq_destroy(index);
+    free(data);
+    return 0;
+}
+
+/** An allow-list search and range return the nearest allowed rows, at every size of list. */
+static int test_rabitq_allowed(void) {
+    enum { DIM = 32, ROWS = 6000, TOP = 10 };
+    static float data[ROWS][DIM];
+    static const size_t every[] = { 1, 5, 50, 1000 };
+    GV_RaBitQConfig cfg = { .seed = 42, .rerank_factor = 0 };
+    GV_SoAStorage *storage = soa_storage_create(DIM, 0);
+    void *index = rabitq_create(DIM, &cfg, storage);
+    ASSERT(storage != NULL && index != NULL);
+    unsigned int s = 11u;
+    for (size_t i = 0; i < ROWS; i++) {
+        for (size_t j = 0; j < DIM; j++) data[i][j] = rf(&s);
+        ASSERT(rabitq_insert(index, vector_create_from_data(DIM, data[i])) == 0);
+    }
+    float q[DIM];
+    for (size_t j = 0; j < DIM; j++) q[j] = rf(&s);
+    GV_Vector *query = vector_create_from_data(DIM, q);
+    for (size_t e = 0; e < sizeof(every) / sizeof(every[0]); e++) {
+        GV_IdBitmap *allow = gv_id_bitmap_create();
+        float best[TOP];
+        int nb = 0;
+        for (size_t i = 0; i < ROWS; i += every[e]) {
+            ASSERT(gv_id_bitmap_add(allow, i) == 0);
+            float d = 0;
+            for (size_t j = 0; j < DIM; j++) d += (q[j] - data[i][j]) * (q[j] - data[i][j]);
+            if (nb == TOP && d >= best[TOP - 1]) continue;
+            int at = nb < TOP ? nb++ : TOP - 1;
+            for (; at > 0 && best[at - 1] > d; at--) best[at] = best[at - 1];
+            best[at] = d;
+        }
+        for (int range = 0; range < 2; range++) {
+            GV_SearchResult r[TOP];
+            memset(r, 0, sizeof(r));
+            int n = range ? rabitq_range_search_allowed(index, query, 1e6f, r, TOP, GV_DISTANCE_EUCLIDEAN, allow)
+                          : rabitq_search_allowed(index, query, TOP, r, GV_DISTANCE_EUCLIDEAN, allow);
+            ASSERT(n == nb);
+            int hit = 0;
+            for (int i = 0; i < n; i++) {
+                ASSERT(gv_id_bitmap_contains(allow, r[i].id) == 1);
+                hit += r[i].distance <= sqrtf(best[nb - 1]) * 1.0001f;
+                vector_destroy((GV_Vector *)r[i].vector);
+            }
+            ASSERT(hit >= nb - 1);
+        }
+        gv_id_bitmap_free(allow);
+    }
+    GV_IdBitmap *none = gv_id_bitmap_create();
+    GV_SearchResult r[TOP];
+    ASSERT(rabitq_search_allowed(index, query, TOP, r, GV_DISTANCE_EUCLIDEAN, none) == 0);
+    gv_id_bitmap_free(none);
+    vector_destroy(query);
+    rabitq_destroy(index);
+    soa_storage_destroy(storage);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_rabitq_load_rejects_bad_counts();
@@ -416,9 +555,13 @@ int main(void) {
     rc |= test_rabitq_delete_update();
     rc |= test_rabitq_db_integration();
     rc |= test_rabitq_clustered_recall();
-    rc |= test_rabitq_save_load_v2();
+    rc |= test_rabitq_save_load();
     rc |= test_rabitq_load_v1();
     rc |= test_rabitq_update_moves_row();
+    rc |= test_rabitq_update_churn();
+    rc |= test_rabitq_load_v2();
+    rc |= test_rabitq_load_corrupt();
+    rc |= test_rabitq_allowed();
     if (rc == 0) printf("All rabitq tests PASSED.\n");
     return rc != 0;
 }

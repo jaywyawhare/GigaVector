@@ -67,6 +67,33 @@ int flat_insert(void *index, GV_Vector *vector) {
 }
 
 
+/** @brief Write the heap to @p results nearest first, with owned vectors when @p copy_vectors is set. */
+static void flat_emit(const GV_FlatIndex *idx, GV_FlatHeapItem *heap, size_t heap_size,
+                      GV_SearchResult *results, int copy_vectors) {
+    for (int i = (int)heap_size - 1; i >= 0; i--) {
+        size_t vi = heap[0].idx;
+        float dist = heap[0].dist;
+
+        results[i].distance = dist;
+        results[i].is_sparse = 0;
+        results[i].sparse_vector = NULL;
+        results[i].id = vi;
+        results[i].vector = NULL;
+
+        if (copy_vectors) {
+            GV_Vector *copy = vector_create_from_data(idx->dimension, soa_storage_get_data(idx->storage, vi));
+            if (copy) copy->metadata = metadata_copy(soa_storage_get_metadata(idx->storage, vi));
+            results[i].vector = copy;
+        }
+
+        heap[0] = heap[heap_size - 1];
+        heap_size--;
+        if (heap_size > 0) {
+            flat_heap_sift_down(heap, heap_size, 0);
+        }
+    }
+}
+
 static int flat_search_impl(void *index, const GV_Vector *query, size_t k,
                    GV_SearchResult *results, GV_DistanceType distance_type,
                    const char *filter_key, const char *filter_value,
@@ -99,7 +126,7 @@ static int flat_search_impl(void *index, const GV_Vector *query, size_t k,
             if (soa_storage_run(idx->storage, i, &run) == NULL) break;
             for (size_t r = 0; r < run; r++, off++) {
                 if (g->deleted[off]) continue;
-                if (filter_key && filter_value && !metadata_match(g->metadata[off], filter_key, filter_value)) {
+                if (filter_key && filter_value && !metadata_match(soa_storage_get_metadata(idx->storage, i + r), filter_key, filter_value)) {
                     continue;
                 }
                 bidx[bi] = i + r;
@@ -134,32 +161,9 @@ static int flat_search_impl(void *index, const GV_Vector *query, size_t k,
         }
     }
 
-    int n = (int)heap_size;
-    for (int i = n - 1; i >= 0; i--) {
-        size_t vi = heap[0].idx;
-        float dist = heap[0].dist;
-
-        results[i].distance = dist;
-        results[i].is_sparse = 0;
-        results[i].sparse_vector = NULL;
-        results[i].id = vi;
-        results[i].vector = NULL;
-
-        if (copy_vectors) {
-            GV_Vector *copy = vector_create_from_data(idx->dimension, soa_storage_get_data(idx->storage, vi));
-            if (copy) copy->metadata = metadata_copy(soa_storage_get_metadata(idx->storage, vi));
-            results[i].vector = copy;
-        }
-
-        heap[0] = heap[heap_size - 1];
-        heap_size--;
-        if (heap_size > 0) {
-            flat_heap_sift_down(heap, heap_size, 0);
-        }
-    }
-
+    flat_emit(idx, heap, heap_size, results, copy_vectors);
     gv_free(heap);
-    return n;
+    return (int)heap_size;
 }
 
 int flat_search(void *index, const GV_Vector *query, size_t k,
@@ -188,13 +192,17 @@ int flat_range_search(void *index, const GV_Vector *query, float radius,
     if (max_results == 0) return 0;
 
     size_t count = idx->storage->count;
+    if (count == 0) return 0;
+    if (max_results > count) max_results = count;
+    GV_FlatHeapItem *heap = (GV_FlatHeapItem *)gv_alloc(max_results * sizeof(GV_FlatHeapItem));
+    if (!heap) return -1;
     size_t found = 0;
 
     GV_Vector tmp_vec;
     tmp_vec.dimension = idx->dimension;
     tmp_vec.metadata = NULL;
 
-    for (size_t i = 0; i < count && found < max_results; i++) {
+    for (size_t i = 0; i < count; i++) {
         if (soa_storage_is_deleted(idx->storage, i) == 1) continue;
 
         if (filter_key && filter_value) {
@@ -207,18 +215,10 @@ int flat_range_search(void *index, const GV_Vector *query, float radius,
                          ? distance(query, &tmp_vec, distance_type)
                          : distance_scalar(query, &tmp_vec, distance_type);
 
-        if (dist <= radius) {
-            GV_Vector *copy = vector_create_from_data(idx->dimension, tmp_vec.data);
-            if (copy) copy->metadata = metadata_copy(soa_storage_get_metadata(idx->storage, i));
-            results[found].vector = copy;
-            results[found].distance = dist;
-            results[found].is_sparse = 0;
-            results[found].sparse_vector = NULL;
-            results[found].id = i;
-            found++;
-        }
+        if (dist <= radius) flat_heap_push(heap, &found, max_results, (GV_FlatHeapItem){dist, i});
     }
-
+    flat_emit(idx, heap, found, results, 1);
+    gv_free(heap);
     return (int)found;
 }
 

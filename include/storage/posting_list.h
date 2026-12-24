@@ -6,6 +6,7 @@
 
 #include "storage/disk_layout.h"
 #include "core/id_bitmap.h"
+#include "index/rabitq_code.h"
 
 struct GV_DiskPageCache;
 
@@ -17,6 +18,7 @@ extern "C" {
 #define GV_POSTING_SEGMENTS_SUBDIR   "segments"
 
 #define GV_POSTING_FLAG_DELETED      0x01u
+#define GV_POSTING_BLOCK_MAX         4096u  /**< Entries in one coded segment at most. */
 
 typedef enum {
     GV_POSTING_PAYLOAD_FLOAT = 0,
@@ -50,14 +52,6 @@ typedef struct {
     uint32_t pq_m;                 /**< PQ subquantizers (required for PQ). */
     const float *pq_codebook;      /**< m * 256 * (dimension/m) floats for PQ segments. */
 } GV_PostingSegmentParams;
-
-typedef struct {
-    size_t segment_count;
-    size_t byte_total;
-    size_t live_count;
-    size_t record_count;
-    float live_ratio;
-} GV_PostingHeadStats;
 
 typedef struct {
     GV_PostingEntry *entries;
@@ -107,10 +101,6 @@ int posting_catalog_append_segment_ex(GV_PostingCatalog *cat, uint64_t head_id,
 size_t posting_catalog_head_byte_total(const GV_PostingCatalog *cat, uint64_t head_id);
 size_t posting_catalog_segment_count_for_head(const GV_PostingCatalog *cat, uint64_t head_id);
 
-/** Per-head segment/byte/live stats (live_ratio = live_count / record_count). */
-int posting_catalog_head_stats(GV_PostingCatalog *cat, uint64_t head_id,
-                               GV_PostingHeadStats *out);
-
 /**
  * Compact all segments for @p head_id into a single live-only segment.
  * Old segment files are removed after the new segment is persisted.
@@ -119,9 +109,7 @@ int posting_catalog_compact_head(GV_PostingCatalog *cat, uint64_t head_id,
                                  size_t dimension, int use_sq8);
 
 /**
- * Incremental rollup: compact @p head_id only when it has accumulated at least
- * @p min_segments delta segments (min 2).  A head already condensed to a single
- * segment is skipped in O(1), avoiding redundant full rewrites.
+ * @brief Compact @p head_id only when it has at least @p min_segments segments (min 2).
  */
 int posting_catalog_maybe_rollup_head(GV_PostingCatalog *cat, uint64_t head_id,
                                       size_t dimension, int use_sq8, size_t min_segments);
@@ -130,7 +118,6 @@ int posting_catalog_maybe_rollup_head(GV_PostingCatalog *cat, uint64_t head_id,
  * Build a compact bitmap of the head's live (non-tombstoned, latest-version)
  * vector ids without materializing payloads.  On success *out owns a new
  * GV_IdBitmap (free with gv_id_bitmap_free); on failure *out is NULL.
- * Intended for IVF multi-probe set intersection/union across probed heads.
  */
 int posting_catalog_head_live_ids(GV_PostingCatalog *cat, uint64_t head_id, GV_IdBitmap **out);
 
@@ -152,10 +139,105 @@ int posting_catalog_materialize_head(GV_PostingCatalog *cat, uint64_t head_id,
 
 void posting_head_view_free(GV_PostingHeadView *view);
 
-int posting_segment_read_file(const char *path, GV_PostingVisitFn fn, void *ctx);
-
 int posting_segment_parse_buffer(const uint8_t *data, size_t len, size_t max_dimension,
                                  GV_PostingVisitFn fn, void *ctx);
+
+/** One head's part of a posting_catalog_commit. */
+typedef struct {
+    uint64_t head_id;
+    const GV_PostingWriteEntry *entries; /**< Entries flagged deleted need no data. */
+    size_t entry_count;
+    const float *centroid;       /**< The head's centroid. */
+    const float *rot_centroid;   /**< The same centroid through the codec's rotation. */
+    int replace;                 /**< Drop the segments the head had before, from replace_from on. */
+    uint64_t replace_from;       /**< First sequence number to drop; 0 drops them all. */
+} GV_PostingHeadWrite;
+
+/**
+ * @brief Write coded segments for any number of distinct heads as one atomic, durable step.
+ * @return 0 when all of it is durable, -1 when none of it took effect.
+ */
+int posting_catalog_commit(GV_PostingCatalog *cat, const GV_PostingHeadWrite *writes, size_t n, size_t dimension,
+                           const GV_RbqCodec *codec, int use_sq8);
+
+/** Where one stored vector lives; stays usable until the next write to the catalog. */
+typedef struct {
+    uint64_t extent;
+    uint64_t offset;
+    uint32_t crc;
+    uint32_t sq8;
+} GV_PostingVectorLoc;
+
+/** The searchable part of one segment, held in memory until released. */
+typedef struct {
+    uint64_t head_id;
+    uint64_t sequence;
+    int legacy;                      /**< Segment without codes: visit it with posting_catalog_visit_segment. */
+    size_t count;                    /**< Entries; those from vector_count on are delete markers. */
+    size_t vector_count;
+    const uint64_t *ids;
+    const uint32_t *versions;
+    const GV_RbqFactor *factors;
+    const uint32_t *vector_crcs;
+    const uint8_t *codes;
+    uint32_t centroid_crc;           /**< CRC of the centroid the codes refer to. */
+    uint64_t extent;
+    uint64_t cold_offset;
+    uint32_t sq8;
+    struct GV_DiskPageRef *ref;
+} GV_PostingBlock;
+
+/**
+ * @brief Load the blocks of @p heads, reading all cache misses as one batch.
+ * @param out - array from gv_alloc; release with posting_blocks_free
+ */
+int posting_catalog_load_blocks(GV_PostingCatalog *cat, const uint64_t *heads, size_t nheads, size_t dimension,
+                                const GV_RbqCodec *codec, GV_PostingBlock **out, size_t *out_count);
+void posting_blocks_free(GV_PostingBlock *blocks, size_t count);
+
+/** @brief Location of vector @p slot (< vector_count) of @p block. */
+GV_PostingVectorLoc posting_block_vector(const GV_PostingBlock *block, size_t slot, size_t dimension);
+
+/** @brief Read the centroid the codes of @p block refer to. */
+int posting_catalog_block_centroid(GV_PostingCatalog *cat, const GV_PostingBlock *block, size_t dimension, float *out);
+
+/** @brief Read @p n vectors into rows of @p out, checking each one's checksum. */
+int posting_catalog_read_vectors(GV_PostingCatalog *cat, const GV_PostingVectorLoc *locs, size_t n, size_t dimension,
+                                 float *out);
+
+int posting_catalog_visit_segment(GV_PostingCatalog *cat, uint64_t head_id, uint64_t sequence, GV_PostingVisitFn fn,
+                                  void *ctx);
+
+/** Size of a head as the catalog records it, without reading any segment. */
+typedef struct {
+    size_t segment_count;
+    size_t byte_total;
+    size_t record_count;   /**< Entries including delete markers; 0 when a legacy segment did not record it. */
+    int has_legacy;
+} GV_PostingHeadSize;
+
+void posting_catalog_head_size(const GV_PostingCatalog *cat, uint64_t head_id, GV_PostingHeadSize *out);
+
+/** Newest segments of a head that are worth folding into one. */
+typedef struct {
+    uint64_t from;         /**< Sequence number of the first of them. */
+    size_t records;        /**< Entries they hold; 0 when there is nothing to fold. */
+    size_t bytes;
+    int whole;             /**< They are all the head has. */
+} GV_PostingTail;
+
+/**
+ * @brief Pick the largest run of at least eight similar small segments at the end of a head.
+ * @param max_bytes - ignore runs larger than this
+ */
+void posting_catalog_tail(const GV_PostingCatalog *cat, uint64_t head_id, size_t max_bytes, GV_PostingTail *out);
+
+/**
+ * @brief Copy live segments out of extents that are less than half used and delete those files.
+ * @param max_bytes - bytes to copy at most
+ * @param out_freed - bytes given back, may be NULL
+ */
+int posting_catalog_reclaim(GV_PostingCatalog *cat, size_t max_bytes, size_t *out_freed);
 
 int posting_segment_encode(uint64_t head_id, uint64_t sequence,
                            const GV_PostingWriteEntry *entries, size_t entry_count,

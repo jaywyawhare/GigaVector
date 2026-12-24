@@ -17,14 +17,18 @@ enum {
     GV_IXCAP_KV          = 1u << 1, /**< knn/range accept a native key == value filter. */
     GV_IXCAP_ALLOW       = 1u << 2, /**< knn walks only the ids of an allow-list bitmap. */
     GV_IXCAP_RANGE_ALLOW = 1u << 3, /**< range walks only the ids of an allow-list bitmap. */
-    GV_IXCAP_IDS_ONLY    = 1u << 4  /**< knn can skip the per-result vector copy. */
+    GV_IXCAP_IDS_ONLY    = 1u << 4, /**< knn can skip the per-result vector copy. */
+    GV_IXCAP_EXPR        = 1u << 5  /**< knn/range test filter expressions on the index's own metadata. */
 };
+
+#define GV_PROBE_ALL ((size_t)1 << 24) /**< nprobe that asks for an exact scan of every list. */
 
 typedef struct {
     const GV_Vector *query;
     GV_DistanceType metric;
     const char *filter_key;     /**< Native key == value filter (only when GV_IXCAP_KV). */
     const char *filter_value;
+    const GV_Filter *filter;    /**< Filter expression (only when GV_IXCAP_EXPR). */
     const GV_IdBitmap *allow;   /**< Allow-list (only when GV_IXCAP_ALLOW / GV_IXCAP_RANGE_ALLOW). */
     size_t ef;                  /**< Beam width for graph indexes; 0 = index default. */
     size_t nprobe;              /**< IVF lists to probe; 0 = index default. */
@@ -56,6 +60,7 @@ typedef struct {
     int exhaustive;             /**< Force exact search regardless of db settings. */
     size_t nprobe;              /**< IVF overrides (0 = default). */
     size_t rerank;
+    const GV_IdBitmap *allow;   /**< Optional resolved row filter, used instead of the filters above. */
 } GV_DbSearchSpec;
 
 /** @brief Default spec: @p metric, latest committed snapshot, no filter, materialized results. */

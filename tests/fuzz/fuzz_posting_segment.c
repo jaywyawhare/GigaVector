@@ -12,6 +12,7 @@
 
 #define FUZZ_MAX_INPUT (512 * 1024)
 #define FUZZ_MAX_DIM 256
+#include "fuzz_common.h"
 
 static int noop_visit(void *ctx, const GV_PostingEntry *entry)
 {
@@ -27,24 +28,3 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     (void)posting_segment_parse_buffer(data, size, 0, noop_visit, NULL);
     return 0;
 }
-
-#ifdef GV_FUZZ_STANDALONE
-#include <stdio.h>
-int main(int argc, char **argv)
-{
-    if (argc < 2) return 0;
-    FILE *f = fopen(argv[1], "rb");
-    if (!f) return 0;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > (long)FUZZ_MAX_INPUT) { fclose(f); return 0; }
-    uint8_t *buf = (uint8_t *)gv_alloc((size_t)sz);
-    if (!buf) { fclose(f); return 0; }
-    fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    LLVMFuzzerTestOneInput(buf, (size_t)sz);
-    gv_free(buf);
-    return 0;
-}
-#endif

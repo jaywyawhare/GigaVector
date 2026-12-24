@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "core/id_bitmap.h"
 #include "core/types.h"
 #include "search/distance.h"
 #include "storage/soa_storage.h"
@@ -16,7 +17,7 @@ extern "C" {
 /** IVF-RaBitQ index: k-means coarse lists plus 1-bit RaBitQ residual codes, with exact rerank. */
 typedef struct {
     uint64_t seed;          /**< RNG seed for the random rotation (default: 42). */
-    size_t   rerank_factor; /**< Rerank top (rerank_factor * k) candidates; 0 = use 10. */
+    size_t   rerank_factor; /**< Rerank at most rerank_factor * k candidates; 0 = as many as the error bound asks for. */
     size_t   nlist;         /**< Coarse lists; 0 = sqrt(n), retrained as the index grows. */
     size_t   nprobe;        /**< Lists probed per query; 0 = max(8, nlist / 8). */
 } GV_RaBitQConfig;
@@ -34,6 +35,14 @@ int    rabitq_range_search(void *index, const GV_Vector *query, float radius,
                            GV_SearchResult *results, size_t max_results,
                            GV_DistanceType distance_type,
                            const char *filter_key, const char *filter_value);
+
+/** @brief rabitq_search over the ids of @p allow (NULL = every row). */
+int    rabitq_search_allowed(void *index, const GV_Vector *query, size_t k, GV_SearchResult *results,
+                             GV_DistanceType distance_type, const GV_IdBitmap *allow);
+
+/** @brief rabitq_range_search over the ids of @p allow (NULL = every row). */
+int    rabitq_range_search_allowed(void *index, const GV_Vector *query, float radius, GV_SearchResult *results,
+                                   size_t max_results, GV_DistanceType distance_type, const GV_IdBitmap *allow);
 
 int    rabitq_delete(void *index, size_t vector_index);
 int    rabitq_update(void *index, size_t vector_index,

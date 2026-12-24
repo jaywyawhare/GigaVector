@@ -88,12 +88,7 @@ int main(void) {
     vlog_close(vl);
 
     {
-        FILE *f = fopen(PATH, "r+b");
-        fseek(f, 24, SEEK_SET);
-        int c = fgetc(f);
-        fseek(f, 24, SEEK_SET);
-        fputc(c ^ 0xFF, f);
-        fclose(f);
+        ASSERT(gv_test_flip_byte(PATH, 24, 0xFF) == 0, "corrupt a value");
         vl = vlog_open(PATH);
         void *buf = NULL; size_t len = 0;
         int rc = vlog_read(vl, 16, &buf, &len);
@@ -124,10 +119,7 @@ int main(void) {
         ASSERT(vl != NULL, "torn: reopen succeeds despite bad tail");
         ASSERT(vl && vlog_record_count(vl) == 2, "torn: only the two good records counted");
         ASSERT(vl && vlog_size(vl) == good_size, "torn: write position at last good record");
-        f = fopen(PATH, "rb");
-        fseek(f, 0, SEEK_END);
-        ASSERT((uint64_t)ftell(f) == good_size, "torn: file truncated at last good record");
-        fclose(f);
+        ASSERT((uint64_t)gv_test_file_size(PATH) == good_size, "torn: file truncated at last good record");
         uint64_t o3 = 0;
         ASSERT(vl && vlog_append(vl, "third", 5, &o3) == 0 && o3 == good_size, "torn: append reuses torn space");
         vlog_close(vl);

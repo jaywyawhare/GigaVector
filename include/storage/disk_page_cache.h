@@ -25,28 +25,10 @@ void gv_disk_page_cache_set_max_bytes(GV_DiskPageCache *cache, size_t max_bytes)
 void gv_disk_page_cache_get_stats(const GV_DiskPageCache *cache, GV_DiskPageCacheStats *out);
 
 /**
- * @brief Lookup cached bytes by key.
+ * @brief Cached bytes under @p key, NULL on a miss or without memory; safe to call from any thread.
  *
- * Thread-safety / lifetime contract:
- *   The cache is fully internally locked, so lookup/insert/remove/etc. may be
- *   called concurrently from multiple threads (e.g. concurrent searches holding
- *   only the DB read lock).
- *
- *   On a hit, the cached bytes are COPIED, under the cache lock, into a
- *   per-thread scratch buffer that is OWNED by the cache library and is
- *   thread-local to the CALLING thread. The returned pointer therefore does NOT
- *   alias the internal cache entry and is immune to a concurrent eviction/free
- *   of that entry - this is what makes the returned pointer safe under
- *   concurrent eviction without changing this function's signature.
- *
- *   The returned pointer is valid on the calling thread until that same thread's
- *   NEXT call to gv_disk_page_cache_lookup() (which reuses the scratch buffer),
- *   or until the thread exits (the buffer is freed by a TLS destructor). The
- *   caller must NOT free it and must NOT retain it across another lookup on the
- *   same thread. This matches all in-tree callers, which consume the bytes (copy
- *   the pointer value, or parse the buffer) before issuing another lookup.
- *
- *   Returns NULL on miss (or on a rare scratch-buffer allocation failure).
+ * The bytes are a copy in a buffer of the calling thread, valid until that thread's next lookup or its exit.
+ * The caller must not free it.
  */
 const uint8_t *gv_disk_page_cache_lookup(GV_DiskPageCache *cache, const char *key, size_t *len_out);
 
@@ -57,6 +39,29 @@ int gv_disk_page_cache_insert(GV_DiskPageCache *cache, const char *key,
                               const uint8_t *data, size_t len);
 
 void gv_disk_page_cache_remove(GV_DiskPageCache *cache, const char *key);
+
+/** A cached block held by a reader; it stays valid until released, even if the cache evicts it. */
+typedef struct GV_DiskPageRef GV_DiskPageRef;
+
+/** @brief Pin the block stored under a binary key; NULL on a miss. */
+GV_DiskPageRef *gv_disk_page_cache_acquire(GV_DiskPageCache *cache, const void *key, size_t key_len);
+
+/**
+ * @brief Hand @p data (from gv_alloc) to the cache and return it pinned.
+ *
+ * The cache owns @p data even when it is too large to be kept. A block already stored under the key
+ * wins and @p data is freed. NULL on allocation failure, with @p data freed.
+ */
+GV_DiskPageRef *gv_disk_page_cache_adopt(GV_DiskPageCache *cache, const void *key, size_t key_len, uint8_t *data,
+                                         size_t len);
+
+/** @brief Bytes of a pinned block. */
+const uint8_t *gv_disk_page_ref_data(const GV_DiskPageRef *ref, size_t *len_out);
+
+void gv_disk_page_ref_release(GV_DiskPageRef *ref);
+
+/** @brief gv_disk_page_cache_remove for a binary key. */
+void gv_disk_page_cache_remove_key(GV_DiskPageCache *cache, const void *key, size_t key_len);
 
 #ifdef __cplusplus
 }

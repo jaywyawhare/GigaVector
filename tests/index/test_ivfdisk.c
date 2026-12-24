@@ -1,11 +1,14 @@
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "gigavector.h"
+#include "core/id_bitmap.h"
 #include "core/sim_time.h"
+#include "core/utils.h"
 #include "index/flat.h"
 #include "index/ivfdisk.h"
 #include "index/index_maintenance.h"
@@ -334,12 +337,8 @@ static int test_ivfdisk_recall_vs_flat(void)
         ASSERT(nf > 0 && nb > 0, "searches");
 
         for (int i = 0; i < nf; ++i) {
-            for (int j = 0; j < nb; ++j) {
-                if (ivf_res[i].id == flat_res[j].id) {
-                    hits++;
-                    break;
-                }
-            }
+            float exact = gv_distance_raw(query, data + ivf_res[i].id * dim, dim, GV_DISTANCE_EUCLIDEAN);
+            hits += exact <= flat_res[nb - 1].distance + 1e-6f;
         }
         for (int i = 0; i < nb; ++i) {
             if (flat_res[i].vector) vector_destroy((GV_Vector *)flat_res[i].vector);
@@ -594,7 +593,7 @@ static int test_ivfdisk_maintenance_split(void)
     ivfdisk_config_init(&cfg);
     cfg.nlist = 2;
     cfg.nprobe = 2;
-    cfg.max_list_bytes = 4096;
+    cfg.max_list_bytes = 1024;
     cfg.data_dir = dir;
 
     const size_t dim = 2;
@@ -1005,6 +1004,397 @@ static int test_ivfdisk_update_reopen_latest_wins(void)
     return 0;
 }
 
+#define CLUSTER_DIM 32
+
+/** @brief Overlapping clusters, unit length. */
+static float *clustered_rows(size_t n, uint32_t seed)
+{
+    float *out = (float *)gv_alloc(n * CLUSTER_DIM * sizeof(float));
+    if (!out) return NULL;
+    uint32_t rng = seed;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t c = gv_xorshift32(&rng) % 40, crng = c * 7919u + 13u;
+        float norm = 0;
+        for (size_t d = 0; d < CLUSTER_DIM; ++d) {
+            float centre = (float)(gv_xorshift32(&crng) % 2000) / 1000.f - 1.f;
+            float v = centre + 0.8f * ((float)(gv_xorshift32(&rng) % 2000) / 1000.f - 1.f);
+            out[i * CLUSTER_DIM + d] = v;
+            norm += v * v;
+        }
+        for (size_t d = 0; d < CLUSTER_DIM; ++d) out[i * CLUSTER_DIM + d] /= sqrtf(norm);
+    }
+    return out;
+}
+
+/** @brief recall@10 against an exact scan of the rows that are neither dead nor outside @p allow. */
+static double ivfdisk_recall(GV_IVFDiskIndex *idx, const float *data, size_t n, const uint8_t *dead,
+                             GV_DistanceType metric, const GV_IdBitmap *allow)
+{
+    float *queries = clustered_rows(30, 991);
+    float *dist = (float *)gv_alloc(n * sizeof(float));
+    size_t hits = 0, want = 0;
+    for (size_t q = 0; queries && dist && q < 30; ++q) {
+        GV_SearchResult r[10];
+        const float *qv = queries + q * CLUSTER_DIM;
+        int found = ivfdisk_search_filtered(idx, qv, 10, r, metric, allow);
+        for (size_t i = 0; i < n; ++i) {
+            int skip = (dead && dead[i]) || (allow && !gv_id_bitmap_contains(allow, i));
+            dist[i] = skip ? INFINITY : gv_distance_raw(qv, data + i * CLUSTER_DIM, CLUSTER_DIM, metric);
+        }
+        for (int i = 0; i < found; ++i) {
+            size_t closer = 0;
+            for (int j = 0; j < i; ++j) if (r[j].id == r[i].id) hits = 0, want += 1000000;
+            for (size_t j = 0; j < n; ++j) closer += dist[j] < dist[r[i].id];
+            hits += closer < 10 && isfinite(dist[r[i].id]) && fabsf(r[i].distance - dist[r[i].id]) < 1e-2f;
+        }
+        size_t have = 0;
+        for (size_t i = 0; i < n; ++i) have += isfinite(dist[i]);
+        want += have < 10 ? have : 10;
+    }
+    gv_free(queries);
+    gv_free(dist);
+    return want ? (double)hits / (double)want : 1.0;
+}
+
+static GV_IVFDiskIndex *ivfdisk_built(const char *stem, char *dir, size_t cap, const float *data, size_t n, int sq8,
+                                      size_t max_list_bytes)
+{
+    if (gv_test_mkdtemp(dir, cap, stem) != 0) return NULL;
+    GV_IVFDiskConfig cfg;
+    ivfdisk_config_init(&cfg);
+    cfg.use_sq8 = sq8;
+    cfg.data_dir = dir;
+    if (max_list_bytes) cfg.max_list_bytes = max_list_bytes;
+    GV_IVFDiskIndex *idx = ivfdisk_create(CLUSTER_DIM, &cfg);
+    size_t *ids = (size_t *)gv_alloc(n * sizeof(size_t));
+    for (size_t i = 0; ids && i < n; ++i) ids[i] = i;
+    if (!idx || !ids || ivfdisk_train(idx, data, n) != 0 ||
+        ivfdisk_insert_batch(idx, data, n, CLUSTER_DIM, ids) != 0) {
+        ivfdisk_destroy(idx);
+        idx = NULL;
+    }
+    gv_free(ids);
+    return idx;
+}
+
+static int test_ivfdisk_coded_recall(void)
+{
+    const size_t n = 6000;
+    float *data = clustered_rows(n, 5);
+    ASSERT(data != NULL, "data");
+    for (int sq8 = 0; sq8 < 2; ++sq8) {
+        char dir[512];
+        GV_IVFDiskIndex *idx = ivfdisk_built("gv_ivfdisk_coded", dir, sizeof(dir), data, n, sq8, 0);
+        ASSERT(idx != NULL, "build with automatic nlist");
+        ASSERT(ivfdisk_nlist(idx) > 100, "nlist chosen from the data");
+        ivfdisk_set_nprobe(idx, 64);
+        GV_DistanceType metrics[] = { GV_DISTANCE_EUCLIDEAN, GV_DISTANCE_DOT_PRODUCT, GV_DISTANCE_COSINE, GV_DISTANCE_MANHATTAN };
+        for (size_t m = 0; m < 4; ++m) {
+            double r = ivfdisk_recall(idx, data, n, NULL, metrics[m], NULL);
+            fprintf(stderr, "  sq8 %d metric %zu recall %.3f\n", sq8, m, r);
+            ASSERT(r >= (sq8 ? 0.85 : 0.93), "recall");
+        }
+        ivfdisk_destroy(idx);
+    }
+    gv_free(data);
+    return 0;
+}
+
+/** A range search returns the nearest rows inside the radius, all of them when they fit. */
+static int test_ivfdisk_range(void)
+{
+    const size_t n = 6000;
+    char dir[512];
+    float *data = clustered_rows(n, 8), *dist = (float *)gv_alloc(n * sizeof(float));
+    GV_IVFDiskIndex *idx = data && dist ? ivfdisk_built("gv_ivfdisk_range", dir, sizeof(dir), data, n, 0, 0) : NULL;
+    ASSERT(idx != NULL, "build");
+    GV_IdBitmap *allow = gv_id_bitmap_create();
+    for (size_t i = 0; i < n; i += 9) ASSERT(gv_id_bitmap_add(allow, i) == 0, "allow");
+    GV_DistanceType metrics[] = { GV_DISTANCE_EUCLIDEAN, GV_DISTANCE_DOT_PRODUCT, GV_DISTANCE_COSINE };
+    static GV_SearchResult r[6000];
+    for (size_t m = 0; m < 3; ++m) {
+        for (int filtered = 0; filtered < 2; ++filtered) {
+            size_t found = 0, inside = 0, near = 0, capped = 0;
+            for (size_t q = 0; q < 20; ++q) {
+                const float *qv = data + q * 37 * CLUSTER_DIM;
+                float radius = metrics[m] == GV_DISTANCE_EUCLIDEAN ? 0.9f : metrics[m] == GV_DISTANCE_COSINE ? 0.4f : -0.6f;
+                int got = ivfdisk_range_search(idx, qv, radius, r, n, metrics[m], filtered ? allow : NULL);
+                ASSERT(got >= 0, "range");
+                for (size_t i = 0; i < n; ++i) {
+                    dist[i] = gv_distance_raw(qv, data + i * CLUSTER_DIM, CLUSTER_DIM, metrics[m]);
+                    inside += dist[i] <= radius && (!filtered || i % 9 == 0);
+                }
+                for (int i = 0; i < got; ++i) {
+                    ASSERT(r[i].distance <= radius && fabsf(r[i].distance - dist[r[i].id]) < 1e-3f, "inside the radius");
+                    ASSERT(!filtered || r[i].id % 9 == 0, "allowed");
+                    ASSERT(i == 0 || r[i - 1].distance <= r[i].distance, "ascending");
+                }
+                found += (size_t)got;
+                if (got > 3) {
+                    GV_SearchResult top[3];
+                    ASSERT(ivfdisk_range_search(idx, qv, radius, top, 3, metrics[m], filtered ? allow : NULL) == 3, "capped");
+                    for (int i = 0; i < 3; ++i) near += fabsf(top[i].distance - r[i].distance) < 1e-4f;
+                    capped += 3;
+                }
+            }
+            fprintf(stderr, "  metric %zu filtered %d: %zu of %zu rows inside\n", m, filtered, found, inside);
+            ASSERT(inside > 60 && (double)found >= 0.95 * (double)inside, "range recall");
+            ASSERT((double)near >= 0.9 * (double)capped, "a cap keeps the nearest");
+        }
+    }
+    ASSERT(ivfdisk_range_search(idx, data, -1.0f, r, 5, GV_DISTANCE_EUCLIDEAN, NULL) == -1, "negative radius");
+    ASSERT(ivfdisk_range_search(idx, data, NAN, r, 5, GV_DISTANCE_EUCLIDEAN, NULL) == -1, "NaN radius");
+    ASSERT(ivfdisk_range_search(idx, data, 1.0f, r, 0, GV_DISTANCE_EUCLIDEAN, NULL) == 0, "no room");
+    gv_id_bitmap_free(allow);
+    ivfdisk_destroy(idx);
+    gv_free(data);
+    gv_free(dist);
+    return 0;
+}
+
+static int test_ivfdisk_filtered(void)
+{
+    const size_t n = 6000;
+    char dir[512];
+    float *data = clustered_rows(n, 6);
+    GV_IVFDiskIndex *idx = data ? ivfdisk_built("gv_ivfdisk_filter", dir, sizeof(dir), data, n, 0, 0) : NULL;
+    ASSERT(idx != NULL, "build");
+    size_t steps[] = { 2, 50, 1500 };
+    for (size_t s = 0; s < 3; ++s) {
+        GV_IdBitmap *allow = gv_id_bitmap_create();
+        for (size_t i = 1; i < n; i += steps[s]) ASSERT(gv_id_bitmap_add(allow, i) == 0, "allow");
+        double r = ivfdisk_recall(idx, data, n, NULL, GV_DISTANCE_EUCLIDEAN, allow);
+        fprintf(stderr, "  one in %zu allowed: recall %.3f\n", steps[s], r);
+        ASSERT(r >= 0.9, "filtered recall");
+        gv_id_bitmap_free(allow);
+    }
+    GV_IdBitmap *none = gv_id_bitmap_create();
+    GV_SearchResult r[4];
+    ASSERT(ivfdisk_search_filtered(idx, data, 4, r, GV_DISTANCE_EUCLIDEAN, none) == 0, "empty allow-list");
+    ASSERT(gv_id_bitmap_add(none, 999999) == 0, "unknown id");
+    ASSERT(ivfdisk_search_filtered(idx, data, 4, r, GV_DISTANCE_EUCLIDEAN, none) == 0, "unknown id matches nothing");
+    gv_id_bitmap_free(none);
+    ivfdisk_destroy(idx);
+    gv_free(data);
+    return 0;
+}
+
+static int test_ivfdisk_churn_reload(void)
+{
+    const size_t n = 5000;
+    char dir[512], snap[512];
+    float *data = clustered_rows(n, 8), *other = clustered_rows(n, 9);
+    uint8_t *dead = (uint8_t *)gv_calloc(n, 1);
+    GV_IVFDiskIndex *idx = data && other && dead ? ivfdisk_built("gv_ivfdisk_churn", dir, sizeof(dir), data, n, 0, 8192) : NULL;
+    ASSERT(idx != NULL, "build");
+    for (size_t i = 0; i < 300; ++i) {
+        size_t id = i * 10;
+        ASSERT(ivfdisk_delete(idx, id, NULL) == 0, "delete");
+        ASSERT(ivfdisk_delete(idx, id, NULL) != 0, "second delete fails");
+        dead[id] = 1;
+        id += 5;
+        memcpy(data + id * CLUSTER_DIM, other + id * CLUSTER_DIM, CLUSTER_DIM * sizeof(float));
+        ASSERT(ivfdisk_update(idx, id, data + id * CLUSTER_DIM, CLUSTER_DIM) == 0, "update");
+    }
+    for (size_t id = 0; id < 100; id += 10) {
+        ASSERT(ivfdisk_insert(idx, data + id * CLUSTER_DIM, CLUSTER_DIM, id) == 0, "insert a deleted id again");
+        dead[id] = 0;
+    }
+    size_t live = 0, splits = 0;
+    GV_IVFDiskMaintenanceConfig mc;
+    ivfdisk_maintenance_config_init(&mc);
+    for (int round = 0; round < 3; ++round) {
+        ivfdisk_set_nprobe(idx, ivfdisk_nlist(idx));
+        ASSERT(ivfdisk_recall(idx, data, n, dead, GV_DISTANCE_EUCLIDEAN, NULL) >= 0.99, "recall after churn");
+        live = 0;
+        for (size_t h = 0; h < ivfdisk_nlist(idx); ++h) live += ivfdisk_head_live_count(idx, h);
+        ASSERT(live >= n - 290 && live <= 2 * n, "live counts");
+        if (round == 0) {
+            GV_IVFDiskMaintenanceStats ms;
+            do {
+                ASSERT(ivfdisk_maintenance_run(idx, &mc, &ms) == 0, "maintenance");
+                splits += ms.splits;
+            } while (ms.jobs_run > 0 && splits < 1000);
+            ASSERT(splits > 0, "lists beyond the limit were split");
+        } else if (round == 1) {
+            ASSERT(ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "save");
+            ivfdisk_destroy(idx);
+            idx = ivfdisk_reload(snap, CLUSTER_DIM, dir);
+            unlink(snap);
+            ASSERT(idx != NULL, "reload");
+            size_t again = 0;
+            for (size_t h = 0; h < ivfdisk_nlist(idx); ++h) again += ivfdisk_head_live_count(idx, h);
+            ASSERT(again == live, "live counts rebuilt");
+        }
+    }
+    ivfdisk_destroy(idx);
+    gv_free(data);
+    gv_free(other);
+    gv_free(dead);
+    return 0;
+}
+
+/** @brief Most segments any head has. */
+static size_t longest_chain(GV_IVFDiskIndex *idx)
+{
+    size_t most = 0;
+    for (size_t h = 0; h < ivfdisk_nlist(idx); ++h) {
+        GV_PostingHeadSize sz;
+        posting_catalog_head_size(ivfdisk_catalog(idx), h, &sz);
+        if (sz.segment_count > most) most = sz.segment_count;
+    }
+    return most;
+}
+
+static int test_ivfdisk_single_writes_fold(void)
+{
+    const size_t n = 800;
+    char dir[512], snap[512];
+    float *data = clustered_rows(n, 11), *other = clustered_rows(n, 12);
+    uint8_t *dead = (uint8_t *)gv_calloc(n, 1);
+    GV_IVFDiskIndex *idx = data && other && dead ? ivfdisk_built("gv_ivfdisk_fold", dir, sizeof(dir), data, n, 0, 0) : NULL;
+    ASSERT(idx != NULL, "build");
+    uint32_t rng = 3;
+    for (size_t op = 0; op < 6000; ++op) {
+        size_t id = gv_xorshift32(&rng) % n;
+        if (!dead[id] && gv_xorshift32(&rng) % 3 == 0) {
+            ASSERT(ivfdisk_delete(idx, id, NULL) == 0, "delete");
+            dead[id] = 1;
+            continue;
+        }
+        memcpy(data + id * CLUSTER_DIM, other + (gv_xorshift32(&rng) % n) * CLUSTER_DIM, CLUSTER_DIM * sizeof(float));
+        ASSERT((dead[id] ? ivfdisk_insert(idx, data + id * CLUSTER_DIM, CLUSTER_DIM, id)
+                         : ivfdisk_update(idx, id, data + id * CLUSTER_DIM, CLUSTER_DIM)) == 0, "write");
+        dead[id] = 0;
+    }
+    ASSERT(longest_chain(idx) <= 24, "small segments were folded");
+    for (int round = 0; round < 2; ++round) {
+        ivfdisk_set_nprobe(idx, ivfdisk_nlist(idx));
+        ASSERT(ivfdisk_recall(idx, data, n, dead, GV_DISTANCE_EUCLIDEAN, NULL) >= 0.999, "every write is found");
+        for (size_t id = 0; id < n; ++id) {
+            ASSERT((ivfdisk_delete(idx, id, NULL) == 0) == !dead[id], "live set matches");
+            if (!dead[id]) ASSERT(ivfdisk_insert(idx, data + id * CLUSTER_DIM, CLUSTER_DIM, id) == 0, "put back");
+        }
+        if (round == 1) break;
+        ASSERT(ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "save");
+        ivfdisk_destroy(idx);
+        idx = ivfdisk_reload(snap, CLUSTER_DIM, dir);
+        unlink(snap);
+        ASSERT(idx != NULL, "reload");
+    }
+    ivfdisk_destroy(idx);
+    gv_free(data);
+    gv_free(other);
+    gv_free(dead);
+    return 0;
+}
+
+static int test_ivfdisk_fold_unreadable_tail(void)
+{
+    char dir[512], path[600];
+    float *data = clustered_rows(64, 13);
+    ASSERT(data != NULL && gv_test_mkdtemp(dir, sizeof(dir), "gv_ivfdisk_tail") == 0, "setup");
+    GV_IVFDiskConfig cfg;
+    ivfdisk_config_init(&cfg);
+    cfg.nlist = 1;
+    cfg.data_dir = dir;
+    GV_IVFDiskIndex *idx = ivfdisk_create(CLUSTER_DIM, &cfg);
+    ASSERT(idx && ivfdisk_train(idx, data, 64) == 0, "train");
+    for (size_t i = 0; i < 8; ++i) ASSERT(ivfdisk_insert(idx, data + i * CLUSTER_DIM, CLUSTER_DIM, i) == 0, "insert");
+    ASSERT(longest_chain(idx) == 8, "one segment per write so far");
+    snprintf(path, sizeof(path), "%s/segments/ext_%016llx.gvx", dir, 1ull);
+    FILE *f = fopen(path, "r+b");
+    uint8_t junk[16];
+    memset(junk, 0xa5, sizeof(junk));
+    ASSERT(f && fseek(f, -(long)(CLUSTER_DIM * sizeof(float)), SEEK_END) == 0 &&
+           fwrite(junk, 1, sizeof(junk), f) == sizeof(junk) && fclose(f) == 0, "damage the newest vector");
+    ASSERT(ivfdisk_insert(idx, data + 8 * CLUSTER_DIM, CLUSTER_DIM, 8) == 0, "a write does not depend on old segments");
+    ASSERT(longest_chain(idx) == 9 && ivfdisk_count(idx) == 9, "nothing was dropped");
+    ivfdisk_destroy(idx);
+    gv_free(data);
+    return 0;
+}
+
+static int test_ivfdisk_batch_same_id(void)
+{
+    char dir[512];
+    float *data = clustered_rows(400, 10);
+    GV_IVFDiskIndex *idx = data ? ivfdisk_built("gv_ivfdisk_same", dir, sizeof(dir), data, 400, 0, 0) : NULL;
+    ASSERT(idx != NULL, "build");
+    size_t ids[3] = { 500, 500, 7 };
+    ASSERT(ivfdisk_insert_batch(idx, data + 10 * CLUSTER_DIM, 3, CLUSTER_DIM, ids) == 0, "batch naming an id twice");
+    ivfdisk_set_nprobe(idx, ivfdisk_nlist(idx));
+    GV_SearchResult r[3];
+    ASSERT(ivfdisk_search(idx, data + 11 * CLUSTER_DIM, 3, r, GV_DISTANCE_EUCLIDEAN) == 3, "search");
+    ASSERT((r[0].id == 500 || r[1].id == 500) && r[2].id != 500 && r[1].distance < 1e-3f, "last copy wins, once");
+    ivfdisk_destroy(idx);
+    gv_free(data);
+    return 0;
+}
+
+static int test_ivfdisk_untrained_auto_roundtrip(void)
+{
+    char dir[512], snap[512];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_ivfdisk_auto") == 0, "mkdtemp");
+    GV_IVFDiskConfig cfg;
+    ivfdisk_config_init(&cfg);
+    ASSERT(cfg.nlist == 0, "automatic by default");
+    cfg.data_dir = dir;
+    GV_IVFDiskIndex *idx = ivfdisk_create(CLUSTER_DIM, &cfg);
+    ASSERT(idx != NULL && !ivfdisk_is_trained(idx), "create");
+    ASSERT(ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "save untrained");
+    ivfdisk_destroy(idx);
+    idx = ivfdisk_reload(snap, CLUSTER_DIM, dir);
+    unlink(snap);
+    ASSERT(idx != NULL && !ivfdisk_is_trained(idx), "load untrained");
+    float *data = clustered_rows(1000, 3);
+    ASSERT(data && ivfdisk_train(idx, data, 1000) == 0 && ivfdisk_nlist(idx) > 1, "train after load");
+    ivfdisk_destroy(idx);
+    gv_free(data);
+    return 0;
+}
+
+typedef struct {
+    GV_IVFDiskIndex *idx;
+    const float *data;
+    int ok;
+} SearchThread;
+
+static void *search_thread(void *arg)
+{
+    SearchThread *t = (SearchThread *)arg;
+    t->ok = 1;
+    for (size_t i = 0; i < 150; ++i) {
+        GV_SearchResult r[5];
+        int n = ivfdisk_search(t->idx, t->data + i * CLUSTER_DIM, 5, r, GV_DISTANCE_EUCLIDEAN);
+        t->ok = t->ok && n == 5 && r[0].id == i;
+    }
+    return NULL;
+}
+
+static int test_ivfdisk_concurrent_search(void)
+{
+    char dir[512];
+    float *data = clustered_rows(3000, 12);
+    GV_IVFDiskIndex *idx = data ? ivfdisk_built("gv_ivfdisk_conc", dir, sizeof(dir), data, 3000, 0, 0) : NULL;
+    ASSERT(idx != NULL, "build");
+    pthread_t th[4];
+    SearchThread ctx[4];
+    for (int i = 0; i < 4; ++i) {
+        ctx[i] = (SearchThread){ idx, data, 0 };
+        ASSERT(pthread_create(&th[i], NULL, search_thread, &ctx[i]) == 0, "thread");
+    }
+    int ok = 1;
+    for (int i = 0; i < 4; ++i) {
+        pthread_join(th[i], NULL);
+        ok = ok && ctx[i].ok;
+    }
+    ASSERT(ok, "every thread finds every vector");
+    ivfdisk_destroy(idx);
+    gv_free(data);
+    return 0;
+}
+
 int main(void)
 {
     struct { const char *name; int (*fn)(void); } tests[] = {
@@ -1027,6 +1417,15 @@ int main(void)
         { "split reopen reachable", test_ivfdisk_split_reopen_reachable },
         { "head wal torn tail", test_ivfdisk_head_wal_torn_tail },
         { "update reopen latest wins", test_ivfdisk_update_reopen_latest_wins },
+        { "coded recall", test_ivfdisk_coded_recall },
+        { "filtered search", test_ivfdisk_filtered },
+        { "range search", test_ivfdisk_range },
+        { "churn, maintenance, reload", test_ivfdisk_churn_reload },
+        { "single writes fold", test_ivfdisk_single_writes_fold },
+        { "fold with an unreadable tail", test_ivfdisk_fold_unreadable_tail },
+        { "batch naming an id twice", test_ivfdisk_batch_same_id },
+        { "untrained automatic nlist", test_ivfdisk_untrained_auto_roundtrip },
+        { "concurrent search", test_ivfdisk_concurrent_search },
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {

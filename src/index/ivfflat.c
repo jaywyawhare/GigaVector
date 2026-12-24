@@ -11,6 +11,7 @@
 #include "schema/vector.h"
 #include "schema/metadata.h"
 #include "core/heap.h"
+#include "core/scope.h"
 #include "core/utils.h"
 
 typedef struct {
@@ -207,20 +208,22 @@ int ivfflat_insert(void *index, GV_Vector *vector) {
 
 /** Score every live, filter-matching row of list @p li with batch4 and pass it to the heap. */
 static void ivfflat_scan_list(const GV_IVFFlatIndex *idx, size_t li, const float *q,
-                              GV_DistanceType dt, const char *fk, const char *fv,
+                              GV_DistanceType dt, GV_IVFWalk *w,
                               int range, float radius,
                               GV_IVFFlatHeapItem *heap, size_t *heap_size, size_t cap) {
     const GV_IVFFlatList *l = &idx->lists[li];
     const size_t dim = idx->dimension;
     size_t pend[4];
     size_t np = 0;
+    int late = !range && *heap_size == cap && ivf_walk_distance_first(w, dim);
     for (size_t p = 0; p <= l->size; ++p) {
         if (p < l->size) {
-            if (l->deleted[p] || !metadata_match(l->meta[p], fk, fv)) continue;
+            if (l->deleted[p] || (!late && !ivf_walk_pass(w, l->meta[p]))) continue;
             pend[np++] = p;
             if (np < 4) continue;
         }
         if (np == 0) break;
+        gv_search_work_add(np, 0);
         float d[4];
         if (np == 4) {
             gv_distance_batch4(q, l->data + pend[0] * dim, l->data + pend[1] * dim,
@@ -230,7 +233,10 @@ static void ivfflat_scan_list(const GV_IVFFlatIndex *idx, size_t li, const float
             for (size_t j = 0; j < np; ++j) d[j] = gv_distance_raw(q, l->data + pend[j] * dim, dim, dt);
         }
         for (size_t j = 0; j < np; ++j) {
-            if (isnan(d[j]) || (range && d[j] > radius)) continue;
+            if (isnan(d[j]) || (late && !ivf_walk_near_pass(w, d[j], heap[0].dist, l->meta[pend[j]]))) continue;
+            ivf_walk_score(w, d[j]);
+            if (range && d[j] > radius) continue;
+            w->idle.improved |= range;
             ivfflat_heap_push(heap, heap_size, cap, (GV_IVFFlatHeapItem){d[j], li, pend[j]});
         }
         np = 0;
@@ -243,20 +249,20 @@ static int ivfflat_query(GV_IVFFlatIndex *idx, const GV_Vector *query, size_t ca
                          GV_DistanceType dt, const char *fk, const char *fv) {
     if (cap > idx->total_count) cap = idx->total_count;
 
-    size_t np = 0;
-    size_t *probes = ivf_probe_lists(query->data, idx->centroids, idx->config.nlist, idx->dimension,
-                                     idx->config.nprobe, idx->config.use_cosine, dt, &np);
+    size_t nprobe = gv_search_override_nprobe() ? gv_search_override_nprobe() : idx->config.nprobe;
+    GV_IVFWalk w;
+    if (ivf_walk_init(&w, query->data, idx->centroids, idx->config.nlist, idx->dimension, nprobe,
+                      idx->config.use_cosine, dt, range ? 1 : cap, fk, fv) != 0) return -1;
     GV_IVFFlatHeapItem *heap = (GV_IVFFlatHeapItem *)gv_alloc(cap * sizeof(GV_IVFFlatHeapItem));
-    if (!probes || !heap) {
-        gv_free(probes); gv_free(heap);
+    if (!heap) {
+        ivf_walk_free(&w);
         return -1;
     }
     size_t heap_size = 0;
-    for (size_t i = 0; i < np; ++i) {
-        ivfflat_scan_list(idx, probes[i], query->data, dt, fk, fv, range, radius,
-                          heap, &heap_size, cap);
+    for (size_t li; ivf_walk_next(&w, &li);) {
+        ivfflat_scan_list(idx, li, query->data, dt, &w, range, radius, heap, &heap_size, cap);
     }
-    gv_free(probes);
+    ivf_walk_free(&w);
 
     size_t n = heap_size;
     for (size_t i = n; i > 0; i--) {

@@ -23,7 +23,7 @@ typedef struct {
 void *lsh_create(size_t dimension, const GV_LSHConfig *config, GV_SoAStorage *soa_storage);
 
 /**
- * @brief Perform the operation.
+ * @brief Hash and store a vector, taking over its metadata.
  *
  * @param index Index instance.
  * @return 0 on success, -1 on error.

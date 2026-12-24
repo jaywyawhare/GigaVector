@@ -10,15 +10,9 @@ extern "C" {
 
 /**
  * @file vlog.h
- * @brief WiscKey-style append-only value log with garbage collection.
+ * @brief Append-only value log with garbage collection.
  *
- * Key-value separation (WiscKey): an index keeps small keys mapped to compact
- * value-log offsets, while the (potentially large) values live in this
- * append-only log. That keeps the index dense and cheap to scan/compact while
- * values are written sequentially. Dead values accumulate as keys are updated
- * or deleted and are reclaimed by vlog_gc(), which rewrites only the live
- * records into a fresh log and returns an old->new offset remap so the caller
- * can fix up its index.
+ * An index maps keys to log offsets. vlog_gc() rewrites the live records and returns an old->new offset map for it.
  *
  * On-disk layout:
  *   [16-byte header: magic "GVVL", version u32, flags u32, reserved u32]

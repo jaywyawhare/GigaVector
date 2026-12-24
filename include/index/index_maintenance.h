@@ -19,14 +19,14 @@ typedef enum {
 typedef struct {
     float live_ratio_threshold;   /**< Merge when live_ratio falls below (default 0.5). */
     size_t segment_count_max;     /**< Defrag/merge when segments/head exceed (default 4). */
-    size_t max_jobs_per_run;      /**< Cap work per db_compact call (default 8). */
+    size_t max_jobs_per_run;      /**< Cap work per db_compact call (default 64). */
 } GV_IVFDiskMaintenanceConfig;
 
 typedef struct {
     size_t splits;
     size_t merges;
     size_t defrags;
-    size_t reassigns;
+    size_t reassigns;             /**< Vectors moved to a nearer head. */
     size_t jobs_run;
 } GV_IVFDiskMaintenanceStats;
 

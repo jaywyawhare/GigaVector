@@ -655,6 +655,20 @@ static int test_posting_catalog_log(void)
     cat = posting_catalog_open(dir, 4096);
     ASSERT(cat != NULL && posting_catalog_segment_count(cat) == 51, "append after torn tail persisted");
     posting_catalog_close(cat);
+
+    for (size_t left = 0; left < 10; left += 5) {
+        lf = fopen(log_path, "wb");
+        ASSERT(lf != NULL && fwrite("first", 1, left, lf) == left && fclose(lf) == 0, "log cut inside its first record");
+        size_t had = 0;
+        for (int pass = 0; pass < 3; pass++) {
+            cat = posting_catalog_open(dir, 4096);
+            ASSERT(cat != NULL, "a log without a whole record opens");
+            ASSERT(pass == 0 || posting_catalog_segment_count(cat) == had, "same segments on every open");
+            if (pass == 1) ASSERT(posting_catalog_append_segment(cat, 3, &e, 1, 4) == 0, "append to an emptied log");
+            had = posting_catalog_segment_count(cat);
+            posting_catalog_close(cat);
+        }
+    }
     return 0;
 }
 

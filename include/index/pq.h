@@ -24,11 +24,11 @@ typedef struct {
 
 void *pq_create(size_t dimension, const GV_PQConfig *config);
 /**
- * @brief Perform the operation.
+ * @brief Train the codebooks and re-encode stored entries; a failure leaves the index unchanged.
  *
  * @param index Index instance.
- * @param data Input data buffer.
- * @param count Number of items.
+ * @param data Training vectors, row-major.
+ * @param count Number of training vectors.
  * @return 0 on success, -1 on error.
  */
 int pq_train(void *index, const float *data, size_t count);

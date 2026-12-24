@@ -252,13 +252,8 @@ static float pq_adc_distance(const GV_PQIndex *idx, const float *table, size_t e
     return d;
 }
 
-static int pq_entry_live(const GV_PQIndex *idx, size_t i, const char *filter_key,
-                         const char *filter_value) {
-    if (idx->entries[i].deleted) return 0;
-    if (filter_key && filter_value && !metadata_match(idx->entries[i].metadata, filter_key, filter_value)) {
-        return 0;
-    }
-    return 1;
+static int pq_entry_live(const GV_PQIndex *idx, size_t i, const GV_IVFRowTest *test) {
+    return !idx->entries[i].deleted && ivf_row_pass(test, idx->entries[i].metadata);
 }
 
 static float pq_exact_distance(const GV_PQIndex *idx, size_t entry, const GV_Vector *query,
@@ -291,10 +286,11 @@ static int pq_knn_impl(void *index, const GV_Vector *query, size_t k, GV_SearchR
     GV_PQHeapItem *candidates = (GV_PQHeapItem *)gv_alloc(k * sizeof(GV_PQHeapItem));
     if (!candidates) return -1;
     size_t cand_count = 0;
+    GV_IVFRowTest test = ivf_row_test(filter_key, filter_value);
 
     if (exact) {
         for (size_t i = 0; i < idx->entry_count; i++) {
-            if (!pq_entry_live(idx, i, filter_key, filter_value)) continue;
+            if (!pq_entry_live(idx, i, &test)) continue;
             float d = pq_exact_distance(idx, i, query, distance_type);
             if (isnan(d)) continue;
             pq_heap_push(candidates, &cand_count, k, (GV_PQHeapItem){d, i});
@@ -318,7 +314,7 @@ static int pq_knn_impl(void *index, const GV_Vector *query, size_t k, GV_SearchR
         }
         size_t heap_size = 0;
         for (size_t i = 0; i < idx->entry_count; i++) {
-            if (!pq_entry_live(idx, i, filter_key, filter_value)) continue;
+            if (!pq_entry_live(idx, i, &test)) continue;
             pq_heap_push(heap, &heap_size, oversample_k,
                          (GV_PQHeapItem){pq_adc_distance(idx, distance_table, i), i});
         }
@@ -372,19 +368,25 @@ static int pq_range_impl(void *index, const GV_Vector *query, float radius,
         }
     }
     float slack = radius * 1.5f;
+    if (max_results > idx->entry_count) max_results = idx->entry_count;
+    GV_PQHeapItem *heap = (GV_PQHeapItem *)gv_alloc(max_results * sizeof(GV_PQHeapItem));
+    if (!heap) {
+        gv_free(distance_table);
+        return -1;
+    }
+    GV_IVFRowTest test = ivf_row_test(filter_key, filter_value);
 
     size_t found = 0;
-    for (size_t i = 0; i < idx->entry_count && found < max_results; i++) {
-        if (!pq_entry_live(idx, i, filter_key, filter_value)) continue;
+    for (size_t i = 0; i < idx->entry_count; i++) {
+        if (!pq_entry_live(idx, i, &test)) continue;
         if (adc_prune && pq_adc_distance(idx, distance_table, i) > slack * slack) continue;
-        float exact_dist = pq_exact_distance(idx, i, query, distance_type);
-        if (!(exact_dist <= radius)) continue;
-        pq_emit_result(idx, i, exact_dist, &results[found]);
-        if (!results[found].vector) continue;
-        found++;
+        float d = pq_exact_distance(idx, i, query, distance_type);
+        if (d <= radius) pq_heap_push(heap, &found, max_results, (GV_PQHeapItem){d, i});
     }
-
     gv_free(distance_table);
+    qsort(heap, found, sizeof(*heap), pq_item_cmp);
+    for (size_t i = 0; i < found; i++) pq_emit_result(idx, heap[i].idx, heap[i].dist, &results[i]);
+    gv_free(heap);
     return (int)found;
 }
 

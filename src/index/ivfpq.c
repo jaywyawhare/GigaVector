@@ -447,6 +447,8 @@ int gv_ivfpq_is_trained(const void *index_ptr) {
     return ((const GV_IVFPQIndex *)index_ptr)->trained;
 }
 
+#define IVFPQ_FILTER_RERANK 8u
+
 /** Number of lists to probe: explicit, then thread override, then the index default. */
 static size_t ivfpq_nprobe(const GV_IVFPQIndex *idx, size_t nprobe_override) {
     size_t nprobe = nprobe_override ? nprobe_override
@@ -454,11 +456,11 @@ static size_t ivfpq_nprobe(const GV_IVFPQIndex *idx, size_t nprobe_override) {
     return ivf_resolve_nprobe(nprobe, idx->nlist);
 }
 
-/** Lists to probe for @p q (already normalised when the index or metric is cosine). */
-static size_t ivfpq_probe(const GV_IVFPQIndex *idx, const float *q, GV_DistanceType metric,
-                          size_t nprobe, size_t *out) {
+/** Walk the lists for @p q (already normalised when the index or metric is cosine), wanting @p k rows. */
+static int ivfpq_walk(const GV_IVFPQIndex *idx, const float *q, GV_DistanceType metric,
+                      size_t nprobe, size_t k, GV_IVFWalk *w) {
     GV_DistanceType rank = metric == GV_DISTANCE_COSINE ? GV_DISTANCE_COSINE : GV_DISTANCE_EUCLIDEAN;
-    return ivf_select_probes_metric(q, idx->coarse, idx->nlist, idx->dimension, nprobe, rank, out);
+    return ivf_walk_init(w, q, idx->coarse, idx->nlist, idx->dimension, nprobe, 0, rank, k, NULL, NULL);
 }
 
 /** Exact distance of @p ent to @p q under @p metric (SQ8 estimate when enabled and meaningful). */
@@ -470,6 +472,13 @@ static float ivfpq_exact_distance(const GV_IVFPQIndex *idx, const GV_IVFPQEntry 
         if (d >= 0.0f) return d;
     }
     return gv_distance_raw(q, ent->vector->data, idx->dimension, metric);
+}
+
+/** Position of the first live row of @p list passing @p test, or its count. */
+static size_t ivfpq_first_match(const GV_IVFPQList *list, const GV_IVFRowTest *test) {
+    size_t e = 0;
+    while (e < list->count && (list->entries[e].deleted || !ivf_row_pass(test, list->entries[e].vector->metadata))) e++;
+    return e;
 }
 
 int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
@@ -498,13 +507,17 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
     size_t oversampled_k = (size_t)(k * idx->oversampling_factor + 0.5f);
     if (oversampled_k < k) oversampled_k = k;
     size_t rr_target = (rerank_top > 0) ? rerank_top : idx->default_rerank;
+    int filtered = ivf_row_test(NULL, NULL).active;
+    if (filtered && k <= SIZE_MAX / IVFPQ_FILTER_RERANK && rr_target < k * IVFPQ_FILTER_RERANK) {
+        rr_target = k * IVFPQ_FILTER_RERANK;
+    }
     if (rr_target > oversampled_k) oversampled_k = rr_target;
     if (cosine && k <= SIZE_MAX / 8 && oversampled_k < k * 8) oversampled_k = k * 8;
     if (oversampled_k > idx->count) oversampled_k = idx->count;
     if (k > oversampled_k) k = oversampled_k;
 
     size_t lut_n = idx_m * idx_cbsz;
-    size_t bytes = nprobe * sizeof(size_t) + (lut_n + 2 * idx_dim) * sizeof(float) +
+    size_t bytes = (lut_n + 2 * idx_dim) * sizeof(float) +
                    oversampled_k * (sizeof(GV_IVFPQHeapItem) + sizeof(float) + sizeof(GV_IVFPQEntry *));
     unsigned char *block = (unsigned char *)gv_alloc(bytes);
     if (!block) {
@@ -513,18 +526,24 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
     }
     GV_IVFPQHeapItem *heap = (GV_IVFPQHeapItem *)block;
     GV_IVFPQEntry **beste = (GV_IVFPQEntry **)(heap + oversampled_k);
-    size_t *probe_ids = (size_t *)(beste + oversampled_k);
-    float *lut = (float *)(void *)(probe_ids + nprobe);
+    float *lut = (float *)(void *)(beste + oversampled_k);
     float *qres = lut + lut_n;
     float *qbuf = qres + idx_dim;
     float *bestd = qbuf + idx_dim;
 
     const float *qdata = ivf_coarse_query(query->data, idx_dim, cosine || idx->use_cosine, qbuf);
-    size_t np = ivfpq_probe(idx, qdata, distance_type, nprobe, probe_ids);
+    GV_IVFWalk w;
+    if (ivfpq_walk(idx, qdata, distance_type, nprobe, k, &w) != 0) {
+        gv_free(block);
+        pthread_rwlock_unlock(&idx->rwlock);
+        return -1;
+    }
 
-    size_t hsize = 0;
-    for (size_t pi = 0; pi < np; ++pi) {
-        size_t lid = probe_ids[pi];
+    size_t hsize = 0, scored = 0;
+    for (size_t lid; ivf_walk_next(&w, &lid);) {
+        size_t first = 0;
+        if (filtered) first = ivfpq_first_match(&idx->lists[lid], &w.test);
+        if (first >= idx->lists[lid].count) continue;
         const float *centroid = idx->coarse + lid * idx_dim;
 
         float list_base = 0.0f;
@@ -547,8 +566,10 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
         const uint8_t *codes_soa = list->codes_soa;
         const size_t cap = list->capacity;
         GV_IVFPQEntry *entries = list->entries;
-        for (size_t e = 0; e < list->count; ++e) {
+        int late = hsize == oversampled_k && ivf_walk_distance_first(&w, idx_m);
+        for (size_t e = first; e < list->count; ++e) {
             if (entries[e].deleted != 0) continue;
+            if (filtered && !late && !ivf_walk_pass(&w, entries[e].vector->metadata)) continue;
             const uint8_t *base = codes_soa + e;
             float d = list_base;
             size_t m = 0;
@@ -559,9 +580,14 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
                 d += lut[(m + 3) * idx_cbsz + base[(m + 3) * cap]];
             }
             for (; m < idx_m; ++m) d += lut[m * idx_cbsz + base[m * cap]];
+            scored++;
+            if (late && !ivf_walk_near_pass(&w, d, heap[0].dist, entries[e].vector->metadata)) continue;
+            ivf_walk_score(&w, d);
             ivfpq_heap_push(heap, &hsize, oversampled_k, (GV_IVFPQHeapItem){d, &entries[e]});
         }
     }
+
+    ivf_walk_free(&w);
 
     size_t found = hsize;
     for (size_t i = found; i-- > 0;) {
@@ -579,6 +605,7 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
     for (size_t i = 0; i < rr; ++i) {
         bestd[i] = ivfpq_exact_distance(idx, beste[i], qdata, rerank_metric);
     }
+    gv_search_work_add(rr, scored);
     size_t result_count = (k < rr) ? k : rr;
     for (size_t i = 0; i < result_count; ++i) {
         size_t minj = i;
@@ -1003,24 +1030,31 @@ int gv_ivfpq_range_search(void *index_ptr, const GV_Vector *query, float radius,
     size_t nprobe = ivfpq_nprobe(idx, 0);
     if (max_results > idx->count) max_results = idx->count;
     float *qbuf = (float *)gv_alloc(idx->dimension * sizeof(float));
-    size_t *probe_ids = (size_t *)gv_alloc(nprobe * sizeof(size_t));
     GV_IVFPQHeapItem *heap = (GV_IVFPQHeapItem *)gv_alloc(max_results * sizeof(GV_IVFPQHeapItem));
-    if (!qbuf || !probe_ids || !heap) {
-        gv_free(qbuf); gv_free(probe_ids); gv_free(heap);
+    if (!qbuf || !heap) {
+        gv_free(qbuf); gv_free(heap);
         pthread_rwlock_unlock(&idx->rwlock);
         return -1;
     }
     const float *q = ivf_coarse_query(query->data, idx->dimension, cosine, qbuf);
-    size_t np = ivfpq_probe(idx, q, distance_type, nprobe, probe_ids);
+    GV_IVFWalk w;
+    if (ivfpq_walk(idx, q, distance_type, nprobe, 1, &w) != 0) {
+        gv_free(qbuf); gv_free(heap);
+        pthread_rwlock_unlock(&idx->rwlock);
+        return -1;
+    }
 
     size_t hsize = 0;
-    for (size_t pi = 0; pi < np; ++pi) {
-        GV_IVFPQList *list = &idx->lists[probe_ids[pi]];
+    for (size_t lid; ivf_walk_next(&w, &lid);) {
+        GV_IVFPQList *list = &idx->lists[lid];
         for (size_t e = 0; e < list->count; ++e) {
             GV_IVFPQEntry *ent = &list->entries[e];
-            if (ent->deleted || ent->vector == NULL) continue;
+            if (ent->deleted || ent->vector == NULL || !ivf_row_pass(&w.test, ent->vector->metadata)) continue;
             float d = ivfpq_exact_distance(idx, ent, q, metric);
-            if (isnan(d) || d > radius) continue;
+            if (isnan(d)) continue;
+            ivf_walk_score(&w, d);
+            if (d > radius) continue;
+            w.idle.improved = 1;
             ivfpq_heap_push(heap, &hsize, max_results, (GV_IVFPQHeapItem){d, ent});
         }
     }
@@ -1041,7 +1075,7 @@ int gv_ivfpq_range_search(void *index_ptr, const GV_Vector *query, float radius,
     }
 
     gv_free(heap);
-    gv_free(probe_ids);
+    ivf_walk_free(&w);
     gv_free(qbuf);
     pthread_rwlock_unlock(&idx->rwlock);
     return (int)n;

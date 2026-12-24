@@ -10,6 +10,9 @@
 /** Lists probed when a config or setter passes nprobe = 0. */
 #define GV_IVF_DEFAULT_NPROBE 4
 
+/** Lists with matching rows a filtered search scans without a better row before it ends. */
+#define GV_IVF_IDLE_LISTS 12
+
 /** @brief Write the nearest (L2) centroid of each of the @p count rows of @p data to @p assign. */
 void ivf_assign_to_list(const float *data, size_t count, size_t dim,
                         const float *centroids, size_t nlist, int *assign);
@@ -85,9 +88,78 @@ int ivf_metric_valid(uint32_t metric);
 size_t ivf_assign_list(const float *vec, const float *centroids, size_t nlist, size_t dim,
                        int use_cosine);
 
-/** @brief Ids of the lists to probe for @p q as a gv_alloc'd array (count in *np), or NULL. */
-size_t *ivf_probe_lists(const float *q, const float *centroids, size_t nlist, size_t dim,
-                        size_t nprobe, int use_cosine, GV_DistanceType metric, size_t *np);
+/** Metadata test a search applies to its rows. */
+typedef struct {
+    const char *key;
+    const char *value;
+    const struct GV_Filter *expr;
+    int active;
+} GV_IVFRowTest;
+
+/** @brief Row test for @p fk == @p fv plus the filters of this thread's search override. */
+GV_IVFRowTest ivf_row_test(const char *fk, const char *fv);
+
+/** @brief 1 when a row with @p meta passes @p t. */
+int ivf_row_pass(const GV_IVFRowTest *t, const GV_Metadata *meta);
+
+/** Tells when scanning further lists stopped paying for a filtered or range search. */
+typedef struct {
+    size_t rows;       /**< Matching rows in the list being scanned. */
+    int improved;      /**< Set when one of them entered the result. */
+    size_t idle_rows;
+    size_t idle_lists;
+} GV_IVFIdle;
+
+/** @brief Close the list just scanned; 1 when at least @p lists in a row with matching rows brought nothing. */
+int ivf_idle(GV_IVFIdle *s, size_t lists);
+
+/**
+ * Lists of one query, nearest first. An unfiltered walk visits nprobe lists; a filtered one goes on
+ * until it holds k rows and further matching rows stopped improving them.
+ */
+typedef struct {
+    size_t *order;
+    size_t n;
+    size_t pos;
+    size_t nprobe;
+    GV_IVFRowTest test;
+    float *best;
+    size_t k;
+    size_t nbest;
+    size_t tested;     /**< Rows whose metadata was read, and those of them that passed. */
+    size_t passed;
+    size_t skipped;    /**< Rows of this list too far to need their metadata read. */
+    GV_IVFIdle idle;
+} GV_IVFWalk;
+
+/** @brief Order the lists for @p q and size the walk for the best @p k rows; 0 or -1 on OOM. */
+int ivf_walk_init(GV_IVFWalk *w, const float *q, const float *centroids, size_t nlist, size_t dim,
+                  size_t nprobe, int use_cosine, GV_DistanceType metric, size_t k,
+                  const char *fk, const char *fv);
+
+/** @brief Store the next list to scan in *list and return 1, or return 0 when the walk is over. */
+int ivf_walk_next(GV_IVFWalk *w, size_t *list);
+
+/** @brief Record a matching row at distance @p d. */
+void ivf_walk_score(GV_IVFWalk *w, float d);
+
+/** @brief 1 when a row with @p meta passes the walk's test. */
+int ivf_walk_pass(GV_IVFWalk *w, const GV_Metadata *meta);
+
+/** @brief 1 when measuring a row of @p dims floats before reading its metadata is the cheaper order. */
+int ivf_walk_distance_first(const GV_IVFWalk *w, size_t dims);
+
+/** @brief 1 when a row at @p d is nearer than @p worst and passes; farther rows are only counted. */
+static inline int ivf_walk_near_pass(GV_IVFWalk *w, float d, float worst, const GV_Metadata *meta) {
+    if (!(d < worst)) {
+        w->skipped++;
+        return 0;
+    }
+    return ivf_walk_pass(w, meta);
+}
+
+/** @brief Release the walk. */
+void ivf_walk_free(GV_IVFWalk *w);
 
 /** Position of an entry inside an inverted list. */
 typedef struct {

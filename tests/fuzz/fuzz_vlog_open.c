@@ -25,14 +25,7 @@
 #include "../test_tmp.h"
 
 #define FUZZ_MAX_INPUT (256 * 1024)
-
-static int write_file(const char *path, const uint8_t *data, size_t size) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
-    if (size) fwrite(data, 1, size, f);
-    fclose(f);
-    return 0;
-}
+#include "fuzz_common.h"
 
 static int scan_cb(uint64_t offset, const void *value, size_t len, void *ctx) {
     (void)offset; (void)value; (void)len; (void)ctx;
@@ -47,7 +40,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         return 0;
     }
 
-    if (write_file(path, data, size) == 0) {
+    if (gv_test_write_file(path, data, size) == 0) {
         GV_VLog *vl = vlog_open(path);
         if (vl) {
             (void)vlog_scan(vl, scan_cb, NULL);
@@ -57,7 +50,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
     }
 
-    if (write_file(path, data, size) == 0) {
+    if (gv_test_write_file(path, data, size) == 0) {
         GV_ValueStore *vs = value_store_open(path);
         if (vs) {
             (void)value_store_count(vs);
@@ -68,18 +61,3 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     unlink(path);
     return 0;
 }
-
-#ifdef GV_FUZZ_STANDALONE
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s <input-file>\n", argv[0]);
-        return 1;
-    }
-    FILE *f = fopen(argv[1], "rb");
-    if (!f) return 1;
-    uint8_t buf[FUZZ_MAX_INPUT];
-    size_t n = fread(buf, 1, sizeof(buf), f);
-    fclose(f);
-    return LLVMFuzzerTestOneInput(buf, n);
-}
-#endif

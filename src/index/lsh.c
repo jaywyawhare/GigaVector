@@ -337,9 +337,10 @@ static int lsh_collect_candidates(GV_LSHIndex *lsh, const float *q, size_t stora
     return 0;
 }
 
-int lsh_search(void *index, const GV_Vector *query, size_t k,
-                  GV_SearchResult *results, GV_DistanceType distance_type,
-                  const char *filter_key, const char *filter_value) {
+/** @brief The @p k nearest hashed candidates no farther than @p radius (INFINITY for k-NN), ascending. */
+static int lsh_query(void *index, const GV_Vector *query, size_t k, float radius,
+                     GV_SearchResult *results, GV_DistanceType distance_type,
+                     const char *filter_key, const char *filter_value) {
     if (index == NULL || query == NULL || results == NULL) {
         return -1;
     }
@@ -365,6 +366,7 @@ int lsh_search(void *index, const GV_Vector *query, size_t k,
         return 0;
     }
 
+    if (k > candidate_count) k = candidate_count;
     GV_LSHCandidate *heap = (GV_LSHCandidate *)gv_alloc(k * sizeof(GV_LSHCandidate));
     if (heap == NULL) {
         gv_free(candidates);
@@ -388,6 +390,7 @@ int lsh_search(void *index, const GV_Vector *query, size_t k,
         };
 
         float dist = distance(&temp_vec, query, distance_type);
+        if (dist > radius || (isnan(dist) && isfinite(radius))) continue;
 
         lsh_heap_push(heap, &heap_size, k, (GV_LSHCandidate){ .dist = dist, .vec_idx = vec_idx });
     }
@@ -428,90 +431,18 @@ int lsh_search(void *index, const GV_Vector *query, size_t k,
     return (int)out;
 }
 
+int lsh_search(void *index, const GV_Vector *query, size_t k,
+                  GV_SearchResult *results, GV_DistanceType distance_type,
+                  const char *filter_key, const char *filter_value) {
+    return lsh_query(index, query, k, INFINITY, results, distance_type, filter_key, filter_value);
+}
+
 int lsh_range_search(void *index, const GV_Vector *query, float radius,
                         GV_SearchResult *results, size_t max_results,
                         GV_DistanceType distance_type,
                         const char *filter_key, const char *filter_value) {
-    if (index == NULL || query == NULL || results == NULL) {
-        return -1;
-    }
-
-    GV_LSHIndex *lsh = (GV_LSHIndex *)index;
-    if (query->dimension != lsh->dimension || (unsigned)distance_type > GV_DISTANCE_JACCARD) {
-        return -1;
-    }
-
-    size_t storage_count = soa_storage_count(lsh->storage);
-    if (storage_count == 0 || max_results == 0) {
-        return 0;
-    }
-
-    size_t *candidates = NULL;
-    size_t candidate_count = 0;
-    if (lsh_collect_candidates(lsh, query->data, storage_count, &candidates, &candidate_count) != 0) {
-        return -1;
-    }
-
-    if (candidate_count == 0) {
-        gv_free(candidates);
-        return 0;
-    }
-
-    size_t result_count = 0;
-    for (size_t i = 0; i < candidate_count && result_count < max_results; ++i) {
-        size_t vec_idx = candidates[i];
-        const float *data = soa_storage_get_data(lsh->storage, vec_idx);
-        GV_Metadata *metadata = soa_storage_get_metadata(lsh->storage, vec_idx);
-
-        if (data == NULL) continue;
-
-        if (!metadata_match(metadata, filter_key, filter_value)) continue;
-
-        GV_Vector temp_vec = {
-            .data = (float *)data,
-            .dimension = lsh->dimension,
-            .metadata = NULL
-        };
-
-        float dist = distance(&temp_vec, query, distance_type);
-        if (!(dist <= radius)) continue;
-
-        GV_Vector *result_vec = vector_create_from_data(lsh->dimension, data);
-        if (result_vec == NULL) {
-            for (size_t j = 0; j < result_count; ++j) {
-                if (results[j].vector != NULL) {
-                    vector_destroy((GV_Vector *)results[j].vector);
-                }
-            }
-            gv_free(candidates);
-            return -1;
-        }
-
-        result_vec->metadata = metadata_copy(metadata);
-
-        results[result_count].vector = result_vec;
-        results[result_count].sparse_vector = NULL;
-        results[result_count].is_sparse = 0;
-        results[result_count].distance = dist;
-        results[result_count].id = vec_idx;
-        result_count++;
-    }
-
-    gv_free(candidates);
-
-    for (size_t i = 0; i + 1 < (size_t)result_count; ++i) {
-        size_t minj = i;
-        for (size_t j = i + 1; j < (size_t)result_count; ++j) {
-            if (results[j].distance < results[minj].distance) minj = j;
-        }
-        if (minj != i) {
-            GV_SearchResult tmp = results[i];
-            results[i] = results[minj];
-            results[minj] = tmp;
-        }
-    }
-
-    return (int)result_count;
+    if (isnan(radius)) return index && query && results ? 0 : -1;
+    return lsh_query(index, query, max_results, radius, results, distance_type, filter_key, filter_value);
 }
 
 void lsh_destroy(void *index) {

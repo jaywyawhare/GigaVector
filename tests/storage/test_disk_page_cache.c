@@ -3,6 +3,9 @@
 #include <string.h>
 #include <stdint.h>
 
+#include <pthread.h>
+
+#include "core/memory.h"
 #include "storage/disk_page_cache.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
@@ -193,6 +196,74 @@ static int test_set_max_bytes_shrinks(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
+static uint8_t *owned_buf(size_t len, uint8_t marker) {
+    uint8_t *b = (uint8_t *)gv_alloc(len);
+    if (b) fill_buf(b, len, marker);
+    return b;
+}
+
+static int test_pinned_block_survives_eviction(void) {
+    GV_DiskPageCache *cache = gv_disk_page_cache_create(100);
+    uint64_t k1[2] = {1, 0}, k2[2] = {2, 0};
+    GV_DiskPageRef *a = gv_disk_page_cache_adopt(cache, k1, sizeof(k1), owned_buf(64, 0x5A), 64);
+    ASSERT(a != NULL, "adopt returns a pinned block");
+    GV_DiskPageRef *b = gv_disk_page_cache_adopt(cache, k2, sizeof(k2), owned_buf(64, 0x6B), 64);
+    ASSERT(b != NULL, "second block");
+    ASSERT(gv_disk_page_cache_acquire(cache, k1, sizeof(k1)) == NULL, "first block was evicted");
+    size_t len = 0;
+    const uint8_t *d = gv_disk_page_ref_data(a, &len);
+    ASSERT(len == 64 && d[0] == 0x5A && d[63] == 0x5A, "evicted block still readable through its pin");
+    GV_DiskPageRef *again = gv_disk_page_cache_adopt(cache, k2, sizeof(k2), owned_buf(32, 0x7C), 32);
+    ASSERT(again == b, "the stored block wins over a duplicate");
+    gv_disk_page_ref_release(again);
+    gv_disk_page_ref_release(a);
+    GV_DiskPageRef *big = gv_disk_page_cache_adopt(cache, k1, sizeof(k1), owned_buf(4096, 0x11), 4096);
+    ASSERT(big != NULL && gv_disk_page_ref_data(big, &len)[4095] == 0x11, "oversized block is pinned, not cached");
+    gv_disk_page_ref_release(big);
+    GV_DiskPageCacheStats st;
+    gv_disk_page_cache_get_stats(cache, &st);
+    ASSERT(st.used_bytes == 64 && st.cached_entries == 1, "oversized block did not flush the cache");
+    gv_disk_page_cache_remove_key(cache, k2, sizeof(k2));
+    ASSERT(gv_disk_page_ref_data(b, NULL)[0] == 0x6B, "removed block still readable through its pin");
+    gv_disk_page_cache_destroy(cache);
+    gv_disk_page_ref_release(b);
+    return 0;
+}
+
+static void *cache_hammer(void *arg) {
+    GV_DiskPageCache *cache = (GV_DiskPageCache *)arg;
+    uint64_t x = (uint64_t)(uintptr_t)&x | 1;
+    for (int i = 0; i < 20000; i++) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        uint64_t key = x % 300;
+        GV_DiskPageRef *r = gv_disk_page_cache_acquire(cache, &key, sizeof(key));
+        if (!r) r = gv_disk_page_cache_adopt(cache, &key, sizeof(key), owned_buf(1024, (uint8_t)key), 1024);
+        size_t len = 0;
+        const uint8_t *d = gv_disk_page_ref_data(r, &len);
+        if (!d || len != 1024 || d[0] != (uint8_t)key || d[1023] != (uint8_t)key) return arg;
+        gv_disk_page_ref_release(r);
+        if (x % 97 == 0) gv_disk_page_cache_remove_key(cache, &key, sizeof(key));
+    }
+    return NULL;
+}
+
+static int test_concurrent_pins(void) {
+    size_t caps[2] = { 100 * 1024, 64u << 20 };
+    for (int c = 0; c < 2; c++) {
+        GV_DiskPageCache *cache = gv_disk_page_cache_create(caps[c]);
+        pthread_t th[6];
+        int bad = 0;
+        for (int i = 0; i < 6; i++) ASSERT(pthread_create(&th[i], NULL, cache_hammer, cache) == 0, "thread");
+        for (int i = 0; i < 6; i++) { void *r; pthread_join(th[i], &r); bad |= r != NULL; }
+        ASSERT(!bad, "every reader saw its own block");
+        GV_DiskPageCacheStats st;
+        gv_disk_page_cache_get_stats(cache, &st);
+        ASSERT(st.used_bytes <= st.max_bytes && st.used_bytes == st.cached_entries * 1024, "accounting holds");
+        gv_disk_page_cache_destroy(cache);
+    }
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing disk page cache create/destroy...",   test_create_destroy},
@@ -202,6 +273,8 @@ int main(void) {
         {"Testing disk page cache replace same key...", test_replace_same_key},
         {"Testing disk page cache remove/reinsert...",  test_remove_and_reinsert},
         {"Testing disk page cache set_max_bytes...",    test_set_max_bytes_shrinks},
+        {"Testing disk page cache pinned blocks...",    test_pinned_block_survives_eviction},
+        {"Testing disk page cache concurrent pins...",  test_concurrent_pins},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

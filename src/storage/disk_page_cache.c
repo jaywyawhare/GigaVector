@@ -11,7 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GV_DISK_PAGE_CACHE_BUCKETS 64u
+#define GV_DISK_PAGE_CACHE_BUCKETS 1024u
+#define GV_DISK_PAGE_CACHE_SHARDS 16u
+#define GV_DISK_PAGE_CACHE_SHARD_MIN (4u * 1024u * 1024u)
 
 typedef struct DiskPageLookupScratch {
     uint8_t *data;
@@ -49,228 +51,289 @@ static uint8_t *disk_page_scratch_get(size_t len)
     return s->data;
 }
 
-typedef struct DiskPageCacheNode {
-    char *key;
+struct GV_DiskPageRef {
+    void *key;
+    size_t key_len;
     uint8_t *data;
     size_t len;
-    struct DiskPageCacheNode *lru_prev;
-    struct DiskPageCacheNode *lru_next;
-    struct DiskPageCacheNode *hash_next;
+    GV_DiskPageRef *lru_prev;
+    GV_DiskPageRef *lru_next;
+    GV_DiskPageRef *hash_next;
     uint32_t hash;
-} DiskPageCacheNode;
+    int refs;
+};
 
-struct GV_DiskPageCache {
-    DiskPageCacheNode *buckets[GV_DISK_PAGE_CACHE_BUCKETS];
-    DiskPageCacheNode *lru_head;
-    DiskPageCacheNode *lru_tail;
+typedef struct {
+    pthread_mutex_t lock;
+    GV_DiskPageRef **buckets;
+    GV_DiskPageRef *lru_head;
+    GV_DiskPageRef *lru_tail;
     size_t count;
     size_t used_bytes;
     size_t max_bytes;
     size_t hits;
     size_t misses;
-    pthread_mutex_t lock; /**< Serializes all mutations of the fields above. */
+} DiskPageShard;
+
+struct GV_DiskPageCache {
+    DiskPageShard shards[GV_DISK_PAGE_CACHE_SHARDS];
+    size_t shard_count;
+    size_t max_bytes;
 };
 
+void gv_disk_page_ref_release(GV_DiskPageRef *ref)
+{
+    if (!ref || __atomic_sub_fetch(&ref->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+    gv_free(ref->key);
+    gv_free(ref->data);
+    gv_free(ref);
+}
 
-static void disk_page_cache_unlink(GV_DiskPageCache *cache, DiskPageCacheNode *node)
+const uint8_t *gv_disk_page_ref_data(const GV_DiskPageRef *ref, size_t *len_out)
+{
+    if (len_out) *len_out = ref ? ref->len : 0;
+    return ref ? ref->data : NULL;
+}
+
+/** @brief Unlink @p node from the recency list of @p s. */
+static void shard_lru_remove(DiskPageShard *s, GV_DiskPageRef *node)
 {
     if (node->lru_prev) node->lru_prev->lru_next = node->lru_next;
-    else cache->lru_head = node->lru_next;
+    else s->lru_head = node->lru_next;
     if (node->lru_next) node->lru_next->lru_prev = node->lru_prev;
-    else cache->lru_tail = node->lru_prev;
+    else s->lru_tail = node->lru_prev;
     node->lru_prev = node->lru_next = NULL;
 }
 
-static void disk_page_cache_push_front(GV_DiskPageCache *cache, DiskPageCacheNode *node)
+/** @brief Make the unlinked @p node the most recent one of @p s. */
+static void shard_lru_push(DiskPageShard *s, GV_DiskPageRef *node)
 {
     node->lru_prev = NULL;
-    node->lru_next = cache->lru_head;
-    if (cache->lru_head) cache->lru_head->lru_prev = node;
-    cache->lru_head = node;
-    if (!cache->lru_tail) cache->lru_tail = node;
+    node->lru_next = s->lru_head;
+    if (s->lru_head) s->lru_head->lru_prev = node;
+    s->lru_head = node;
+    if (!s->lru_tail) s->lru_tail = node;
 }
 
-static void disk_page_cache_touch(GV_DiskPageCache *cache, DiskPageCacheNode *node)
+/** @brief Index of the bucket of @p hash within its shard. */
+static inline size_t bucket_of(uint32_t hash)
 {
-    disk_page_cache_unlink(cache, node);
-    disk_page_cache_push_front(cache, node);
+    return hash / GV_DISK_PAGE_CACHE_SHARDS % GV_DISK_PAGE_CACHE_BUCKETS;
 }
 
-static void disk_page_cache_node_free(DiskPageCacheNode *node)
+/** @brief Drop @p node from the shard and give up the shard's reference. */
+static void shard_drop(DiskPageShard *s, GV_DiskPageRef *node)
 {
-    if (!node) return;
-    gv_free(node->key);
-    gv_free(node->data);
-    gv_free(node);
+    GV_DiskPageRef **pp = &s->buckets[bucket_of(node->hash)];
+    while (*pp && *pp != node) pp = &(*pp)->hash_next;
+    if (*pp) *pp = node->hash_next;
+    shard_lru_remove(s, node);
+    s->used_bytes -= node->len;
+    s->count--;
+    gv_disk_page_ref_release(node);
 }
 
-static void disk_page_cache_evict(GV_DiskPageCache *cache)
+/** @brief Evict least recently used blocks until the shard fits its budget. */
+static void shard_evict(DiskPageShard *s)
 {
-    while (cache->lru_tail && cache->used_bytes > cache->max_bytes) {
-        DiskPageCacheNode *victim = cache->lru_tail;
-        disk_page_cache_unlink(cache, victim);
-        uint32_t bucket = victim->hash % GV_DISK_PAGE_CACHE_BUCKETS;
-        DiskPageCacheNode **pp = &cache->buckets[bucket];
-        while (*pp && *pp != victim) pp = &(*pp)->hash_next;
-        if (*pp == victim) *pp = victim->hash_next;
-        cache->used_bytes -= victim->len;
-        cache->count--;
-        disk_page_cache_node_free(victim);
+    while (s->lru_tail && s->used_bytes > s->max_bytes) shard_drop(s, s->lru_tail);
+}
+
+/** @brief Block stored under the key, or NULL; the shard lock is held. */
+static GV_DiskPageRef *shard_find(const DiskPageShard *s, uint32_t hash, const void *key, size_t key_len)
+{
+    GV_DiskPageRef *n = s->buckets[bucket_of(hash)];
+    while (n && (n->hash != hash || n->key_len != key_len || memcmp(n->key, key, key_len) != 0)) n = n->hash_next;
+    return n;
+}
+
+static DiskPageShard *shard_of(GV_DiskPageCache *cache, uint32_t hash)
+{
+    return &cache->shards[hash % GV_DISK_PAGE_CACHE_SHARDS % cache->shard_count];
+}
+
+/** @brief Unlinked block with one reference that owns @p data; NULL with @p data freed on failure. */
+static GV_DiskPageRef *page_node_new(uint32_t hash, const void *key, size_t key_len, uint8_t *data, size_t len)
+{
+    GV_DiskPageRef *n = (GV_DiskPageRef *)gv_calloc(1, sizeof(*n));
+    void *k = n ? gv_alloc(key_len ? key_len : 1) : NULL;
+    if (!k) {
+        gv_free(n);
+        gv_free(data);
+        return NULL;
     }
+    memcpy(k, key, key_len);
+    n->key = k;
+    n->key_len = key_len;
+    n->data = data;
+    n->len = len;
+    n->hash = hash;
+    n->refs = 1;
+    return n;
+}
+
+/** @brief Store @p node, adding the shard's reference; the shard lock is held. */
+static void shard_store(DiskPageShard *s, GV_DiskPageRef *node)
+{
+    GV_DiskPageRef **bucket = &s->buckets[bucket_of(node->hash)];
+    __atomic_add_fetch(&node->refs, 1, __ATOMIC_RELAXED);
+    node->hash_next = *bucket;
+    *bucket = node;
+    shard_lru_push(s, node);
+    s->count++;
+    s->used_bytes += node->len;
+    shard_evict(s);
 }
 
 GV_DiskPageCache *gv_disk_page_cache_create(size_t max_bytes)
 {
     GV_DiskPageCache *cache = (GV_DiskPageCache *)gv_calloc(1, sizeof(GV_DiskPageCache));
     if (!cache) return NULL;
-    if (pthread_mutex_init(&cache->lock, NULL) != 0) {
-        gv_free(cache);
-        return NULL;
+    size_t want = max_bytes / GV_DISK_PAGE_CACHE_SHARDS >= GV_DISK_PAGE_CACHE_SHARD_MIN ? GV_DISK_PAGE_CACHE_SHARDS : 1;
+    for (size_t i = 0; i < want; ++i) {
+        DiskPageShard *s = &cache->shards[i];
+        s->buckets = (GV_DiskPageRef **)gv_calloc(GV_DISK_PAGE_CACHE_BUCKETS, sizeof(*s->buckets));
+        if (!s->buckets || pthread_mutex_init(&s->lock, NULL) != 0) {
+            gv_free(s->buckets);
+            gv_disk_page_cache_destroy(cache);
+            return NULL;
+        }
+        cache->shard_count = i + 1;
     }
     cache->max_bytes = max_bytes;
+    for (size_t i = 0; i < want; ++i) cache->shards[i].max_bytes = max_bytes / want;
     return cache;
 }
 
 void gv_disk_page_cache_destroy(GV_DiskPageCache *cache)
 {
     if (!cache) return;
-    for (size_t i = 0; i < GV_DISK_PAGE_CACHE_BUCKETS; ++i) {
-        DiskPageCacheNode *node = cache->buckets[i];
-        while (node) {
-            DiskPageCacheNode *next = node->hash_next;
-            disk_page_cache_node_free(node);
-            node = next;
-        }
+    for (size_t i = 0; i < cache->shard_count; ++i) {
+        DiskPageShard *s = &cache->shards[i];
+        while (s->lru_head) shard_drop(s, s->lru_head);
+        gv_free(s->buckets);
+        pthread_mutex_destroy(&s->lock);
     }
-    pthread_mutex_destroy(&cache->lock);
     gv_free(cache);
 }
 
 void gv_disk_page_cache_set_max_bytes(GV_DiskPageCache *cache, size_t max_bytes)
 {
     if (!cache) return;
-    pthread_mutex_lock(&cache->lock);
-    cache->max_bytes = max_bytes;
-    disk_page_cache_evict(cache);
-    pthread_mutex_unlock(&cache->lock);
+    __atomic_store_n(&cache->max_bytes, max_bytes, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < cache->shard_count; ++i) {
+        DiskPageShard *s = &cache->shards[i];
+        pthread_mutex_lock(&s->lock);
+        s->max_bytes = max_bytes / cache->shard_count;
+        shard_evict(s);
+        pthread_mutex_unlock(&s->lock);
+    }
 }
 
 void gv_disk_page_cache_get_stats(const GV_DiskPageCache *cache, GV_DiskPageCacheStats *out)
 {
     if (!cache || !out) return;
-    pthread_mutex_t *lock = (pthread_mutex_t *)&cache->lock;
-    pthread_mutex_lock(lock);
     memset(out, 0, sizeof(*out));
-    out->cache_hits = cache->hits;
-    out->cache_misses = cache->misses;
-    out->cached_entries = cache->count;
-    out->used_bytes = cache->used_bytes;
-    out->max_bytes = cache->max_bytes;
-    pthread_mutex_unlock(lock);
+    out->max_bytes = __atomic_load_n(&cache->max_bytes, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < cache->shard_count; ++i) {
+        DiskPageShard *s = (DiskPageShard *)&cache->shards[i];
+        pthread_mutex_lock(&s->lock);
+        out->cache_hits += s->hits;
+        out->cache_misses += s->misses;
+        out->cached_entries += s->count;
+        out->used_bytes += s->used_bytes;
+        pthread_mutex_unlock(&s->lock);
+    }
+}
+
+GV_DiskPageRef *gv_disk_page_cache_acquire(GV_DiskPageCache *cache, const void *key, size_t key_len)
+{
+    if (!cache || !key) return NULL;
+    uint32_t hash = gv_fnv1a((const char *)key, key_len);
+    DiskPageShard *s = shard_of(cache, hash);
+    pthread_mutex_lock(&s->lock);
+    GV_DiskPageRef *n = shard_find(s, hash, key, key_len);
+    if (n) {
+        __atomic_add_fetch(&n->refs, 1, __ATOMIC_RELAXED);
+        s->hits++;
+        shard_lru_remove(s, n);
+        shard_lru_push(s, n);
+    } else {
+        s->misses++;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return n;
+}
+
+GV_DiskPageRef *gv_disk_page_cache_adopt(GV_DiskPageCache *cache, const void *key, size_t key_len, uint8_t *data,
+                                         size_t len)
+{
+    if (!cache || !key || !data) {
+        gv_free(data);
+        return NULL;
+    }
+    uint32_t hash = gv_fnv1a((const char *)key, key_len);
+    GV_DiskPageRef *node = page_node_new(hash, key, key_len, data, len);
+    if (!node) return NULL;
+    DiskPageShard *s = shard_of(cache, hash);
+    pthread_mutex_lock(&s->lock);
+    GV_DiskPageRef *old = shard_find(s, hash, key, key_len);
+    if (old) __atomic_add_fetch(&old->refs, 1, __ATOMIC_RELAXED);
+    else if (len <= s->max_bytes) shard_store(s, node);
+    pthread_mutex_unlock(&s->lock);
+    if (!old) return node;
+    gv_disk_page_ref_release(node);
+    return old;
 }
 
 const uint8_t *gv_disk_page_cache_lookup(GV_DiskPageCache *cache, const char *key, size_t *len_out)
 {
     if (!cache || !key) return NULL;
-    uint32_t hash = gv_fnv1a(key, strlen(key));
-    pthread_mutex_lock(&cache->lock);
-    for (DiskPageCacheNode *node = cache->buckets[hash % GV_DISK_PAGE_CACHE_BUCKETS];
-         node; node = node->hash_next) {
-        if (node->hash == hash && strcmp(node->key, key) == 0) {
-            uint8_t *scratch = disk_page_scratch_get(node->len);
-            if (!scratch) {
-                cache->misses++;
-                pthread_mutex_unlock(&cache->lock);
-                return NULL;
-            }
-            memcpy(scratch, node->data, node->len);
-            size_t len = node->len;
-            cache->hits++;
-            disk_page_cache_touch(cache, node);
-            pthread_mutex_unlock(&cache->lock);
-            if (len_out) *len_out = len;
-            return scratch;
-        }
+    GV_DiskPageRef *ref = gv_disk_page_cache_acquire(cache, key, strlen(key));
+    if (!ref) return NULL;
+    uint8_t *scratch = disk_page_scratch_get(ref->len);
+    if (scratch) {
+        memcpy(scratch, ref->data, ref->len);
+        if (len_out) *len_out = ref->len;
     }
-    cache->misses++;
-    pthread_mutex_unlock(&cache->lock);
-    return NULL;
+    gv_disk_page_ref_release(ref);
+    return scratch;
 }
 
 int gv_disk_page_cache_insert(GV_DiskPageCache *cache, const char *key,
                               const uint8_t *data, size_t len)
 {
-    if (!cache || !key || !data || len == 0 || cache->max_bytes == 0) return -1;
-
-    uint32_t hash = gv_fnv1a(key, strlen(key));
-    uint32_t bucket = hash % GV_DISK_PAGE_CACHE_BUCKETS;
-    pthread_mutex_lock(&cache->lock);
-    for (DiskPageCacheNode *node = cache->buckets[bucket]; node; node = node->hash_next) {
-        if (node->hash == hash && strcmp(node->key, key) == 0) {
-            if (node->len != len) {
-                uint8_t *tmp = (uint8_t *)gv_realloc(node->data, len);
-                if (!tmp) {
-                    pthread_mutex_unlock(&cache->lock);
-                    return -1;
-                }
-                cache->used_bytes -= node->len;
-                cache->used_bytes += len;
-                node->data = tmp;
-                node->len = len;
-            }
-            memcpy(node->data, data, len);
-            disk_page_cache_touch(cache, node);
-            disk_page_cache_evict(cache);
-            pthread_mutex_unlock(&cache->lock);
-            return 0;
-        }
-    }
-
-    DiskPageCacheNode *node = (DiskPageCacheNode *)gv_calloc(1, sizeof(*node));
-    if (!node) {
-        pthread_mutex_unlock(&cache->lock);
-        return -1;
-    }
-    node->key = (char *)gv_alloc(strlen(key) + 1);
-    node->data = (uint8_t *)gv_alloc(len);
-    if (!node->key || !node->data) {
-        disk_page_cache_node_free(node);
-        pthread_mutex_unlock(&cache->lock);
-        return -1;
-    }
-    memcpy(node->key, key, strlen(key) + 1);
-    memcpy(node->data, data, len);
-    node->len = len;
-    node->hash = hash;
-    node->hash_next = cache->buckets[bucket];
-    cache->buckets[bucket] = node;
-    disk_page_cache_push_front(cache, node);
-    cache->count++;
-    cache->used_bytes += len;
-    disk_page_cache_evict(cache);
-    pthread_mutex_unlock(&cache->lock);
+    if (!cache || !key || !data || len == 0) return -1;
+    size_t key_len = strlen(key);
+    uint32_t hash = gv_fnv1a(key, key_len);
+    DiskPageShard *s = shard_of(cache, hash);
+    if (__atomic_load_n(&cache->max_bytes, __ATOMIC_RELAXED) == 0) return -1;
+    uint8_t *copy = (uint8_t *)gv_alloc(len);
+    if (!copy) return -1;
+    memcpy(copy, data, len);
+    GV_DiskPageRef *node = page_node_new(hash, key, key_len, copy, len);
+    if (!node) return -1;
+    pthread_mutex_lock(&s->lock);
+    GV_DiskPageRef *old = shard_find(s, hash, key, key_len);
+    if (old) shard_drop(s, old);
+    shard_store(s, node);
+    pthread_mutex_unlock(&s->lock);
+    gv_disk_page_ref_release(node);
     return 0;
+}
+
+void gv_disk_page_cache_remove_key(GV_DiskPageCache *cache, const void *key, size_t key_len)
+{
+    if (!cache || !key) return;
+    uint32_t hash = gv_fnv1a((const char *)key, key_len);
+    DiskPageShard *s = shard_of(cache, hash);
+    pthread_mutex_lock(&s->lock);
+    GV_DiskPageRef *n = shard_find(s, hash, key, key_len);
+    if (n) shard_drop(s, n);
+    pthread_mutex_unlock(&s->lock);
 }
 
 void gv_disk_page_cache_remove(GV_DiskPageCache *cache, const char *key)
 {
-    if (!cache || !key) return;
-    uint32_t hash = gv_fnv1a(key, strlen(key));
-    uint32_t bucket = hash % GV_DISK_PAGE_CACHE_BUCKETS;
-    pthread_mutex_lock(&cache->lock);
-    DiskPageCacheNode **pp = &cache->buckets[bucket];
-    while (*pp) {
-        DiskPageCacheNode *node = *pp;
-        if (node->hash == hash && strcmp(node->key, key) == 0) {
-            *pp = node->hash_next;
-            disk_page_cache_unlink(cache, node);
-            cache->used_bytes -= node->len;
-            cache->count--;
-            disk_page_cache_node_free(node);
-            pthread_mutex_unlock(&cache->lock);
-            return;
-        }
-        pp = &node->hash_next;
-    }
-    pthread_mutex_unlock(&cache->lock);
+    if (key) gv_disk_page_cache_remove_key(cache, key, strlen(key));
 }

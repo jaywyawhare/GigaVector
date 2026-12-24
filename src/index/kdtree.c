@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "core/memory.h"
+#include "core/heap.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -454,11 +455,26 @@ int kdtree_knn_search_filtered(const GV_KDNode *root, const GV_SoAStorage *stora
     return kd_finish(&ctx, storage, k, knn_search_iter(root, storage, query, &ctx));
 }
 
-/** @brief Iterative range walk, near side before far side. */
+/** A row inside the radius of a range search. */
+typedef struct {
+    float dist;
+    size_t id;
+} GV_KDHit;
+
+GV_HEAP_DEFINE(kd_hits, GV_KDHit)
+
+static int kd_hit_cmp(const void *a, const void *b) {
+    float x = ((const GV_KDHit *)a)->dist, y = ((const GV_KDHit *)b)->dist;
+    return (x > y) - (x < y);
+}
+
+/** @brief Iterative range walk, near side before far side, keeping the nearest rows. */
 static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, const GV_Vector *query,
                              GV_KNNContext *ctx) {
     GV_KDStack st = { NULL, 0, 0 };
-    int rc = kd_push(&st, root, 0.0f, 0);
+    size_t cap = ctx->capacity < storage->count ? ctx->capacity : storage->count;
+    GV_KDHit *hits = (GV_KDHit *)gv_alloc((cap ? cap : 1) * sizeof(GV_KDHit));
+    int rc = hits ? kd_push(&st, root, 0.0f, 0) : -1;
     while (rc == 0 && st.n > 0) {
         const GV_KDNode *node = st.items[--st.n].node;
         const float *node_data = soa_storage_get_data(storage, node->vector_index);
@@ -471,12 +487,7 @@ static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage
         }
 
         float dist = kd_row_distance(storage, node->vector_index, query, ctx, node_data);
-        if (dist <= ctx->radius && ctx->count < ctx->capacity) {
-            ctx->results[ctx->count].vector = NULL;
-            ctx->results[ctx->count].distance = dist;
-            ctx->results[ctx->count].id = node->vector_index;
-            ctx->count++;
-        }
+        if (dist <= ctx->radius) kd_hits_push(hits, &ctx->count, cap, (GV_KDHit){ dist, node->vector_index });
 
         float query_value = query->data[node->axis];
         float node_value = node_data[node->axis];
@@ -490,6 +501,14 @@ static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage
         }
     }
     gv_free(st.items);
+    if (rc == 0) {
+        qsort(hits, ctx->count, sizeof(*hits), kd_hit_cmp);
+        for (size_t i = 0; i < ctx->count; ++i) {
+            ctx->results[i].distance = hits[i].dist;
+            ctx->results[i].id = hits[i].id;
+        }
+    }
+    gv_free(hits);
     return rc;
 }
 
