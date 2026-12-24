@@ -14,6 +14,9 @@
 
 #include "index/ivf_base.h"
 #include "index/ivfflat.h"
+#include "index/ivfpq.h"
+#include "index/ivfsq8.h"
+#include "index/ivfturboquant.h"
 #include "schema/vector.h"
 
 #define ASSERT(cond, msg) do { \
@@ -190,6 +193,84 @@ static int test_ivfflat_cosine_non_normalized(void) {
     return 0;
 }
 
+static void *auto_flat(size_t dim) { return ivfflat_create(dim, NULL); }
+static void *auto_sq8(size_t dim) { return ivfsq8_create(dim, NULL); }
+static void *auto_turbo(size_t dim) { return ivfturboquant_create(dim, NULL); }
+static void *auto_pq(size_t dim) { return gv_ivfpq_create(dim, NULL); }
+
+static int auto_pq_search(void *idx, const GV_Vector *q, size_t k, GV_SearchResult *r, GV_DistanceType dt,
+                          const char *key, const char *value) {
+    (void)key;
+    (void)value;
+    return gv_ivfpq_search(idx, q, k, r, dt, 0, 0);
+}
+
+/** Every IVF index left without a list count takes one from its training set and keeps it across a save. */
+static int test_automatic_lists(void) {
+    enum { DIM = 16, ROWS = 4096 };
+    ASSERT(ivf_auto_nlist(1) == 64 && ivf_auto_nlist(500) == 64, "small training sets");
+    ASSERT(ivf_auto_nlist(ROWS) == 256 && ivf_auto_nlist(10000000) == 1024, "large training sets");
+    ASSERT(ivf_resolve_nprobe(0, 64) == 4 && ivf_resolve_nprobe(0, 1024) == 16 && ivf_resolve_nprobe(0, 2) == 2,
+           "default probes grow with the lists");
+    ASSERT(ivf_resolve_nprobe(1, 1024) == 1 && ivf_resolve_nprobe(9, 0) == 9, "a chosen nprobe stays");
+
+    static float data[ROWS * DIM];
+    uint32_t seed = 7;
+    for (size_t i = 0; i < ROWS * DIM; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        data[i] = (float)(seed >> 8) / 16777216.0f;
+    }
+    static const struct {
+        void *(*create)(size_t dim);
+        int (*train)(void *, const float *, size_t);
+        int (*insert)(void *, GV_Vector *);
+        int (*search)(void *, const GV_Vector *, size_t, GV_SearchResult *, GV_DistanceType, const char *, const char *);
+        int (*save)(const void *, FILE *, uint32_t);
+        int (*load)(void **, FILE *, size_t, uint32_t);
+        void (*destroy)(void *);
+    } kinds[] = {
+        {auto_flat, ivfflat_train, ivfflat_insert, ivfflat_search, ivfflat_save, ivfflat_load, ivfflat_destroy},
+        {auto_sq8, ivfsq8_train, ivfsq8_insert, ivfsq8_search, ivfsq8_save, ivfsq8_load, ivfsq8_destroy},
+        {auto_turbo, ivfturboquant_train, ivfturboquant_insert, ivfturboquant_search,
+         ivfturboquant_save, ivfturboquant_load, ivfturboquant_destroy},
+        {auto_pq, gv_ivfpq_train, gv_ivfpq_insert, auto_pq_search, gv_ivfpq_save, gv_ivfpq_load, gv_ivfpq_destroy},
+    };
+    for (size_t t = 0; t < sizeof(kinds) / sizeof(kinds[0]); ++t) {
+        void *idx = kinds[t].create(DIM);
+        ASSERT(idx != NULL, "create without a list count");
+        for (int trained = 0; trained < 2; ++trained) {
+            if (trained) {
+                ASSERT(kinds[t].train(idx, data, ROWS) == 0, "train");
+                for (size_t i = 0; i < ROWS; ++i) {
+                    GV_Vector *v = vector_create_from_data(DIM, data + i * DIM);
+                    ASSERT(v != NULL && kinds[t].insert(idx, v) == 0, "insert");
+                }
+            }
+            FILE *f = tmpfile();
+            ASSERT(f != NULL && kinds[t].save(idx, f, 5) == 0, "save");
+            rewind(f);
+            kinds[t].destroy(idx);
+            idx = NULL;
+            ASSERT(kinds[t].load(&idx, f, DIM, 5) == 0 && idx != NULL, "load");
+            fclose(f);
+        }
+        size_t found = 0;
+        for (size_t i = 0; i < ROWS; i += 64) {
+            GV_Vector q = {.dimension = DIM, .data = data + i * DIM};
+            GV_SearchResult r[1] = {0};
+            ASSERT(kinds[t].search(idx, &q, 1, r, GV_DISTANCE_EUCLIDEAN, NULL, NULL) == 1, "search");
+            found += r[0].id == i;
+            vector_destroy((GV_Vector *)r[0].vector);
+        }
+        ASSERT(found == ROWS / 64, "each row finds itself");
+        if (t == 0) {
+            ASSERT(ivfflat_nlist(idx) == 256 && ivfflat_get_nprobe(idx) == 8, "lists and probes from 4096 rows");
+        }
+        kinds[t].destroy(idx);
+    }
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_invalid_args();
@@ -202,6 +283,7 @@ int main(void) {
     rc |= test_mul_overflow();
     rc |= test_cosine_probe_by_angle();
     rc |= test_ivfflat_cosine_non_normalized();
+    rc |= test_automatic_lists();
     if (rc == 0) printf("All ivf_base tests PASSED.\n");
     return rc != 0;
 }

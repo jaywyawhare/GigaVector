@@ -165,13 +165,10 @@ void *ivfsq8_create(size_t dimension, const GV_IVFSQ8Config *config) {
     if (config) {
         idx->config = *config;
     } else {
-        idx->config.nlist = 64;
-        idx->config.nprobe = GV_IVF_DEFAULT_NPROBE;
         idx->config.train_iters = 15;
         idx->config.default_rerank = 200;
     }
-    if (idx->config.nlist == 0 ||
-        ivf_set_init(&idx->set, dimension, idx->config.nlist, idx->config.use_cosine, ivfsq8_code_free) != 0) {
+    if (ivf_set_init(&idx->set, dimension, idx->config.nlist, idx->config.use_cosine, ivfsq8_code_free) != 0) {
         gv_free(idx);
         return NULL;
     }
@@ -183,7 +180,7 @@ void *ivfsq8_create(size_t dimension, const GV_IVFSQ8Config *config) {
 int ivfsq8_train(void *index, const float *data, size_t count) {
     if (!index || !data || count == 0) return -1;
     GV_IVFSQ8Index *idx = (GV_IVFSQ8Index *)index;
-    const size_t dim = idx->set.dim, nlist = idx->config.nlist;
+    const size_t dim = idx->set.dim, nlist = idx->config.nlist ? idx->config.nlist : ivf_auto_nlist(count);
     if (count < nlist) return -1;
 
     GV_ScalarQuantConfig sq_cfg = {.bits = 8, .per_dimension = idx->config.per_dimension ? 1 : 0};
@@ -191,7 +188,11 @@ int ivfsq8_train(void *index, const float *data, size_t count) {
     int rc = centroids ? 0 : -1;
     GV_ScalarQuantVector *tmpl = rc == 0 ? scalar_quantize_train(data, count, dim, &sq_cfg) : NULL;
     if (!tmpl) rc = -1;
-    if (rc == 0) rc = ivf_set_install_centroids(&idx->set, centroids);
+    if (rc == 0) rc = ivf_set_install_centroids(&idx->set, centroids, nlist);
+    if (rc == 0) {
+        idx->config.nlist = nlist;
+        idx->config.nprobe = ivf_resolve_nprobe(idx->config.nprobe, nlist);
+    }
     if (rc == 0 && ivfsq8_set_template(idx, tmpl) != 0) rc = -1;
     else if (rc == 0) tmpl = NULL;
     if (rc == 0) {
@@ -382,7 +383,7 @@ int ivfsq8_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) 
         read_u32(in, &per_dimension) != 0 || read_u32(in, &default_rerank) != 0 ||
         read_u32(in, &trained) != 0 || read_u32(in, &next_id) != 0) return -1;
     if (dimension != 0 && dimension != (size_t)file_dim) return -1;
-    if (file_dim == 0 || nlist == 0 || trained > 1 || use_cosine > 1 || per_dimension > 1) return -1;
+    if (file_dim == 0 || (nlist == 0 && trained) || trained > 1 || use_cosine > 1 || per_dimension > 1) return -1;
     size_t centroid_bytes;
     if (ivf_mul3_size(nlist, file_dim, sizeof(float), &centroid_bytes) != 0) return -1;
     if (!ivf_load_sizes_plausible(in, nlist, centroid_bytes, (int)trained)) return -1;

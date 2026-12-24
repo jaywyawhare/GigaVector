@@ -9,6 +9,19 @@ commit-level history before it, see `git log`.
 
 ## [Unreleased]
 
+### Speed
+
+- The IVF indexes choose their number of lists at training when `nlist` is 0, which is now the default: 4 * sqrt(training
+  rows), between 64 and 1024. It was always 64. `nprobe` 0 now means sqrt(nlist) / 2 instead of 4. Searches over large
+  databases get faster and find more; training and inserts take longer. Set `nlist` and `nprobe` to keep the old values.
+- DiskANN builds link each row once and skip repeated prune checks. Its node cache now covers graphs kept on disk.
+- Filters with ranges, SQL conditions, Cypher lookups and counts, and REST listing by metadata read the metadata index
+  instead of every row.
+- IVF-SQ8 and IVF-TurboQuant score packed codes with integer kernels and tables.
+- The server prints and parses number arrays itself, and uses epoll where the system has it.
+- The Python client copies search results in one call. `hit.vector.data` is built when it is first read. Wheels carry
+  compiled declarations, so importing the package is faster.
+
 ### Maintenance beside traffic
 
 - `db_compact` copies the remaining rows and builds their index while reads and writes go on; only the final swap

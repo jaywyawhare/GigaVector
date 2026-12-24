@@ -25,8 +25,8 @@ static void ivfturboquant_code_free(void *p) {
 }
 
 static void ivfturboquant_default_config(size_t dimension, GV_IVFTurboQuantConfig *cfg) {
-    cfg->nlist = 64;
-    cfg->nprobe = GV_IVF_DEFAULT_NPROBE;
+    cfg->nlist = 0;
+    cfg->nprobe = 0;
     cfg->train_iters = 15;
     cfg->use_cosine = 0;
     cfg->default_rerank = 200;
@@ -63,8 +63,7 @@ void *ivfturboquant_create(size_t dimension, const GV_IVFTurboQuantConfig *confi
     if (!idx) return NULL;
     if (config) idx->config = *config;
     else ivfturboquant_default_config(dimension, &idx->config);
-    if (idx->config.nlist == 0 ||
-        ivf_set_init(&idx->set, dimension, idx->config.nlist, idx->config.use_cosine,
+    if (ivf_set_init(&idx->set, dimension, idx->config.nlist, idx->config.use_cosine,
                      ivfturboquant_code_free) != 0) {
         gv_free(idx);
         return NULL;
@@ -83,12 +82,16 @@ void *ivfturboquant_create(size_t dimension, const GV_IVFTurboQuantConfig *confi
 int ivfturboquant_train(void *index, const float *data, size_t count) {
     if (!index || !data || count == 0) return -1;
     GV_IVFTurboQuantIndex *idx = (GV_IVFTurboQuantIndex *)index;
-    const size_t dim = idx->set.dim, nlist = idx->config.nlist;
+    const size_t dim = idx->set.dim, nlist = idx->config.nlist ? idx->config.nlist : ivf_auto_nlist(count);
     if (count < nlist) return -1;
     float *centroids = ivf_train_coarse(data, count, dim, nlist, idx->config.train_iters, idx->config.use_cosine);
-    int rc = centroids ? ivf_set_install_centroids(&idx->set, centroids) : -1;
+    int rc = centroids ? ivf_set_install_centroids(&idx->set, centroids, nlist) : -1;
     gv_free(centroids);
-    if (rc == 0) idx->trained = 1;
+    if (rc == 0) {
+        idx->config.nlist = nlist;
+        idx->config.nprobe = ivf_resolve_nprobe(idx->config.nprobe, nlist);
+        idx->trained = 1;
+    }
     return rc;
 }
 
@@ -236,7 +239,7 @@ int ivfturboquant_load(void **index_ptr, FILE *in, size_t dimension, uint32_t ve
         read_u32(in, &turbo_rotation) != 0 || read_u32(in, &trained) != 0 ||
         read_u32(in, &next_id) != 0) return -1;
     if (dimension != 0 && dimension != (size_t)file_dim) return -1;
-    if (file_dim == 0 || nlist == 0 || trained > 1 || use_cosine > 1 || turbo_use_qjl > 1 ||
+    if (file_dim == 0 || (nlist == 0 && trained) || trained > 1 || use_cosine > 1 || turbo_use_qjl > 1 ||
         turbo_bits < 2 || turbo_bits > 16 || turbo_rotation > (uint32_t)GV_TURBOQUANT_ROTATION_QR) return -1;
     size_t centroid_bytes;
     if (ivf_mul3_size(nlist, file_dim, sizeof(float), &centroid_bytes) != 0) return -1;

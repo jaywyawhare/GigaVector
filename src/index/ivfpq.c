@@ -66,7 +66,6 @@ typedef struct {
     GV_OPQ *opq;
     GV_IVFPQList *lists;
     pthread_rwlock_t rwlock;
-    pthread_mutex_t *list_mutex;
     size_t count;
     GV_IVFLocMap loc;
 } GV_IVFPQIndex;
@@ -135,7 +134,7 @@ void *gv_ivfpq_create(size_t dimension, const GV_IVFPQConfig *config) {
     if (!idx) return NULL;
     idx->dimension = dimension;
     size_t def_m = (dimension >= 64) ? 8 : (dimension >= 32 ? 4 : 2);
-    idx->nlist = (config && config->nlist) ? config->nlist : 64;
+    idx->nlist = config ? config->nlist : 0;
     idx->m = (config && config->m) ? config->m : def_m;
     idx->nbits = (config && config->nbits) ? config->nbits : 8;
     idx->nprobe = config ? config->nprobe : 0;
@@ -159,28 +158,15 @@ void *gv_ivfpq_create(size_t dimension, const GV_IVFPQConfig *config) {
     }
     idx->codebook_size = 1u << idx->nbits;
     idx->nprobe = ivf_resolve_nprobe(idx->nprobe, idx->nlist);
-    size_t coarse_bytes, pq_floats = 0;
-    if (ivf_mul3_size(idx->nlist, idx->dimension, sizeof(float), &coarse_bytes) != 0 ||
-        (pq_floats = ivf_codebooks_floats(idx->m, idx->codebook_size, idx->subdim)) == 0) {
-        gv_free(idx);
-        return NULL;
-    }
-    idx->coarse = (float *)gv_alloc(coarse_bytes);
-    idx->pq = (float *)gv_alloc(pq_floats * sizeof(float));
-    idx->lists = (GV_IVFPQList *)gv_calloc(idx->nlist, sizeof(GV_IVFPQList));
-    idx->list_mutex = (pthread_mutex_t *)gv_calloc(idx->nlist, sizeof(pthread_mutex_t));
-    if (!idx->coarse || !idx->pq || !idx->lists || !idx->list_mutex) {
-        gv_free(idx->coarse);
+    size_t pq_floats = ivf_codebooks_floats(idx->m, idx->codebook_size, idx->subdim);
+    idx->pq = pq_floats ? (float *)gv_alloc(pq_floats * sizeof(float)) : NULL;
+    if (!idx->pq || (idx->nlist != 0 && ivf_lists_new(idx->nlist, dimension, sizeof(GV_IVFPQList), &idx->coarse,
+                                                      (void **)&idx->lists) != 0)) {
         gv_free(idx->pq);
-        gv_free(idx->lists);
-        gv_free(idx->list_mutex);
         gv_free(idx);
         return NULL;
     }
     pthread_rwlock_init(&idx->rwlock, NULL);
-    for (size_t i = 0; i < idx->nlist; ++i) {
-        pthread_mutex_init(&idx->list_mutex[i], NULL);
-    }
     return idx;
 }
 
@@ -211,15 +197,15 @@ static void ivfpq_params_free(GV_IVFPQParams *p) {
     memset(p, 0, sizeof(*p));
 }
 
-/** @brief Train coarse centroids, OPQ, PQ codebooks and the SQ template into @p p. */
-static int ivfpq_train_params(const GV_IVFPQIndex *idx, const float *data, size_t count, GV_IVFPQParams *p) {
+/** @brief Train @p nlist coarse centroids, OPQ, PQ codebooks and the SQ template into @p p. */
+static int ivfpq_train_params(const GV_IVFPQIndex *idx, const float *data, size_t count, size_t nlist, GV_IVFPQParams *p) {
     const size_t dim = idx->dimension;
     memset(p, 0, sizeof(*p));
     float *train_buf = ivf_prepare_training_buffer(data, count, dim, idx->use_cosine);
-    p->coarse = (float *)gv_alloc(idx->nlist * dim * sizeof(float));
+    p->coarse = (float *)gv_alloc(nlist * dim * sizeof(float));
     p->pq = (float *)gv_alloc(ivf_codebooks_floats(idx->m, idx->codebook_size, idx->subdim) * sizeof(float));
     int rc = (train_buf && p->coarse && p->pq) ? 0 : -1;
-    if (rc == 0) rc = ivf_train_centroids(train_buf, count, dim, idx->nlist, idx->train_iters, p->coarse);
+    if (rc == 0) rc = ivf_train_lists(train_buf, count, dim, nlist, idx->train_iters, p->coarse);
     if (rc == 0 && idx->use_scalar_quant) {
         GV_ScalarQuantConfig sq_cfg = idx->scalar_quant_config;
         p->sq = scalar_quantize_train(train_buf, count, dim, &sq_cfg);
@@ -228,7 +214,7 @@ static int ivfpq_train_params(const GV_IVFPQIndex *idx, const float *data, size_
     if (rc == 0) {
         for (size_t i = 0; i < count; ++i) {
             float *v = train_buf + i * dim;
-            const float *centroid = p->coarse + ivf_nearest_centroid(v, p->coarse, idx->nlist, dim) * dim;
+            const float *centroid = p->coarse + ivf_nearest_centroid(v, p->coarse, nlist, dim) * dim;
             for (size_t j = 0; j < dim; ++j) v[j] -= centroid[j];
         }
     }
@@ -309,13 +295,31 @@ static int ivfpq_reencode_all(GV_IVFPQIndex *idx) {
     return rc;
 }
 
+/** @brief Create the lists of an index that left their number to training; fails when another training chose a different one. */
+static int ivfpq_size_lists(GV_IVFPQIndex *idx, size_t nlist) {
+    if (idx->nlist != 0) return idx->nlist == nlist ? 0 : -1;
+    if (ivf_lists_new(nlist, idx->dimension, sizeof(GV_IVFPQList), &idx->coarse, (void **)&idx->lists) != 0) return -1;
+    idx->nlist = nlist;
+    idx->nprobe = ivf_resolve_nprobe(idx->nprobe, nlist);
+    return 0;
+}
+
 int gv_ivfpq_train(void *index_ptr, const float *data, size_t count) {
     GV_IVFPQIndex *idx = (GV_IVFPQIndex *)index_ptr;
     if (idx == NULL || data == NULL) return -1;
-    if (count < idx->nlist || count < idx->m) return -1;
+    pthread_rwlock_rdlock(&idx->rwlock);
+    size_t nlist = idx->nlist;
+    pthread_rwlock_unlock(&idx->rwlock);
+    if (nlist == 0) nlist = ivf_auto_nlist(count);
+    if (count == 0 || count < nlist || count < idx->m) return -1;
     GV_IVFPQParams p;
-    if (ivfpq_train_params(idx, data, count, &p) != 0) return -1;
+    if (ivfpq_train_params(idx, data, count, nlist, &p) != 0) return -1;
     pthread_rwlock_wrlock(&idx->rwlock);
+    if (ivfpq_size_lists(idx, nlist) != 0) {
+        pthread_rwlock_unlock(&idx->rwlock);
+        ivfpq_params_free(&p);
+        return -1;
+    }
     ivfpq_swap_params(idx, &p);
     int rc = ivfpq_reencode_all(idx);
     if (rc != 0) ivfpq_swap_params(idx, &p);
@@ -420,9 +424,7 @@ int gv_ivfpq_insert(void *index_ptr, GV_Vector *vector) {
         return -1;
     }
     if (idx->use_scalar_quant) ent.scalar_quant = ivfpq_sq_make(idx, vector->data);
-    pthread_mutex_lock(&idx->list_mutex[list_id]);
     int rc = ivfpq_list_push(idx, list_id, &ent);
-    pthread_mutex_unlock(&idx->list_mutex[list_id]);
     if (rc != 0) {
         gv_free(ent.codes);
         if (ent.scalar_quant) scalar_quant_vector_destroy(ent.scalar_quant);
@@ -652,14 +654,8 @@ void gv_ivfpq_destroy(void *index_ptr) {
         scalar_quant_vector_destroy(idx->scalar_quant_template);
     }
     gv_free(idx->lists);
-    if (idx->list_mutex) {
-        for (size_t i = 0; i < idx->nlist; ++i) {
-            pthread_mutex_destroy(&idx->list_mutex[i]);
-        }
-    }
     pthread_rwlock_unlock(&idx->rwlock);
     pthread_rwlock_destroy(&idx->rwlock);
-    gv_free(idx->list_mutex);
     gv_free(idx->coarse);
     gv_free(idx->pq);
     ivf_loc_free(&idx->loc);
@@ -867,7 +863,7 @@ int gv_ivfpq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version
     }
     crc = gv_crc32_update(crc, &use_cosine, sizeof(int));
     size_t tmp_sz;
-    if (nlist == 0 || m == 0 || nbits == 0 || nbits > 8 || dim % m != 0 ||
+    if (m == 0 || nbits == 0 || nbits > 8 || dim % m != 0 ||
         ivf_mul3_size(nlist, dim, sizeof(float), &tmp_sz) != 0 ||
         ivf_mul3_size(dim, dim, sizeof(float), &tmp_sz) != 0) {
         return -1;
@@ -892,7 +888,7 @@ int gv_ivfpq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version
     crc = gv_crc32_update(crc, &oversampling_factor, sizeof(float));
     {
         uint32_t u = 0;
-        if (read_u32(in, &u) != 0 || u > 1) { gv_free(opq_R); return -1; }
+        if (read_u32(in, &u) != 0 || u > 1 || (u && nlist == 0)) { gv_free(opq_R); return -1; }
         trained = (int)u;
     }
     crc = gv_crc32_update(crc, &trained, sizeof(int));
@@ -1087,11 +1083,7 @@ int gv_ivfpq_delete(void *index_ptr, size_t entry_index) {
     pthread_rwlock_wrlock(&idx->rwlock);
     size_t list_id = 0, e = 0;
     GV_IVFPQEntry *ent = ivfpq_find(idx, entry_index, &list_id, &e);
-    if (ent != NULL) {
-        pthread_mutex_lock(&idx->list_mutex[list_id]);
-        ent->deleted = 1;
-        pthread_mutex_unlock(&idx->list_mutex[list_id]);
-    }
+    if (ent != NULL) ent->deleted = 1;
     pthread_rwlock_unlock(&idx->rwlock);
     return ent != NULL ? 0 : -1;
 }

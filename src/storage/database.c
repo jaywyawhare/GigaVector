@@ -1067,7 +1067,7 @@ static int db_create_fresh_index(GV_Database *db, const char *filepath, const Db
             db->hnsw_index = gv_hnsw_create(dim, cfg->hnsw, db->soa_storage);
             break;
         case GV_INDEX_TYPE_IVFPQ: {
-            GV_IVFPQConfig d = {.nlist = 64, .m = 8, .nbits = 8, .nprobe = 4, .train_iters = 15};
+            GV_IVFPQConfig d = {.m = 8, .nbits = 8, .train_iters = 15};
             db->hnsw_index = gv_ivfpq_create(dim, cfg->ivfpq ? cfg->ivfpq : &d);
             break;
         }
@@ -1078,13 +1078,13 @@ static int db_create_fresh_index(GV_Database *db, const char *filepath, const Db
             db->hnsw_index = flat_create(dim, NULL, db->soa_storage);
             break;
         case GV_INDEX_TYPE_IVFFLAT: {
-            GV_IVFFlatConfig d = {.nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0};
+            GV_IVFFlatConfig d = {.train_iters = 15, .use_cosine = 0};
             db->hnsw_index = ivfflat_create(dim, cfg->ivfflat ? cfg->ivfflat : &d);
             break;
         }
         case GV_INDEX_TYPE_IVFSQ8: {
             GV_IVFSQ8Config d = {
-                .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
+                .train_iters = 15, .use_cosine = 0,
                 .per_dimension = 0, .default_rerank = 200
             };
             db->hnsw_index = ivfsq8_create(dim, cfg->ivfsq8 ? cfg->ivfsq8 : &d);
@@ -1092,7 +1092,7 @@ static int db_create_fresh_index(GV_Database *db, const char *filepath, const Db
         }
         case GV_INDEX_TYPE_IVFTURBOQUANT: {
             GV_IVFTurboQuantConfig d = {
-                .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
+                .train_iters = 15, .use_cosine = 0,
                 .default_rerank = 200,
                 .turbo = {.bits = 8, .projections = dim / 4 ? dim / 4 : 2, .seed = 42,
                           .use_qjl = 1, .rotation = GV_TURBOQUANT_ROTATION_AUTO}

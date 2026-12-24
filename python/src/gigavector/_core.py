@@ -481,10 +481,10 @@ class ScalarQuantConfig:
 
 @dataclass
 class IVFPQConfig:
-    nlist: int = 64
+    nlist: int = 0
     m: int = 8
     nbits: int = 8
-    nprobe: int = 4
+    nprobe: int = 0
     train_iters: int = 25
     default_rerank: int = 200
     use_cosine: bool = False
@@ -500,8 +500,8 @@ class IVFPQConfig:
 
 @dataclass
 class IVFFlatConfig:
-    nlist: int = 64
-    nprobe: int = 4
+    nlist: int = 0
+    nprobe: int = 0
     train_iters: int = 15
     use_cosine: bool = False
 
@@ -524,8 +524,8 @@ class IVFDiskConfig:
 
 @dataclass
 class IVFSQ8Config:
-    nlist: int = 64
-    nprobe: int = 4
+    nlist: int = 0
+    nprobe: int = 0
     train_iters: int = 15
     use_cosine: bool = False
     per_dimension: bool = False
@@ -549,8 +549,8 @@ class TurboQuantConfig:
 
 @dataclass
 class IVFTurboQuantConfig:
-    nlist: int = 64
-    nprobe: int = 4
+    nlist: int = 0
+    nprobe: int = 0
     train_iters: int = 15
     use_cosine: bool = False
     default_rerank: int = 200
@@ -1907,7 +1907,7 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
         self._check_dimension(query)
         qbuf = _as_float_buffer(query)
         results = ffi.new("GV_SearchResult[]", k)
-        nprobe = nprobe_override if nprobe_override is not None else 4
+        nprobe = nprobe_override or 0
         rerank = rerank_top if rerank_top is not None else 32
         n = lib.gv_db_search_ivfpq_opts(self._db, qbuf, k, results, int(distance), nprobe, rerank)
         if n < 0:

@@ -162,7 +162,7 @@ GV_IVFPQConfig config = {
     .nlist = 256,           // Coarse centroids; more = better quality, more memory
     .m = 8,                 // Subquantizers (must divide dimension); more = better quality
     .nbits = 8,             // Bits per subquantizer code; 8 = good balance
-    .nprobe = 16            // Lists probed per query (0 = default 4, clamped to nlist)
+    .nprobe = 16            // Lists probed per query (0 = sqrt(nlist) / 2, at least 4)
 };
 ```
 

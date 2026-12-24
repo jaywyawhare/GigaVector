@@ -13,10 +13,10 @@ extern "C" {
 #endif
 
 typedef struct {
-    size_t nlist;      /**< Number of coarse centroids (inverted lists). */
+    size_t nlist;      /**< Coarse centroids, one inverted list each (0 = chosen from the training set). */
     size_t m;          /**< Number of subquantizers (must divide dimension). */
     uint8_t nbits;     /**< Bits per subquantizer code (typically 8). */
-    size_t nprobe;     /**< Lists to probe during search (0 = default 4, clamped to nlist). */
+    size_t nprobe;     /**< Lists to probe during search (0 = sqrt(nlist) / 2, at least 4; clamped to nlist). */
     size_t train_iters;/**< K-means iterations for coarse/PQ codebooks. */
     size_t default_rerank; /**< Default rerank pool size (0 to disable). */
     int use_cosine;     /**< Treat vectors as cosine (normalize query; LUT uses dot). */

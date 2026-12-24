@@ -168,16 +168,17 @@ Notes:
 ### IVFPQ Parameters
 
 #### `nlist` (Number of coarse centroids)
-- **Default:** 64
+- **Default:** 0, chosen when the index is trained: 4 * sqrt(training rows), at most training rows / 16,
+  between 64 and 1024. It stays fixed afterwards, so train on a sample that reflects the final size, or set `nlist`.
 - **Range:** 16-4096
 - **Higher values:**
-  - Better accuracy
+  - Shorter lists, so faster search at the same recall
   - More memory for centroids
-  - Slower training
+  - Slower training and inserts
 - **Lower values:**
-  - Faster training and search
+  - Faster training and inserts
   - Lower memory
-  - Potentially lower accuracy
+  - Slower search on large datasets
 - **Recommendation:** 
   - Small datasets (< 1M): 64-256
   - Medium datasets (1M-10M): 256-1024
@@ -209,7 +210,7 @@ Notes:
 - **Recommendation:** Use 8 bits unless memory is critical
 
 #### `nprobe` (Lists to probe during search)
-- **Default:** 4 (`nprobe = 0` means 4 for every IVF variant; values above `nlist` are clamped)
+- **Default:** 0, meaning sqrt(nlist) / 2 and at least 4, for every IVF variant; values above `nlist` are clamped
 - **Range:** 1 to nlist
 - **Higher values:**
   - Better recall

@@ -127,10 +127,10 @@ Zero-valued fields take the defaults set in `gv_ivfpq_create()`:
 
 ```c
 typedef struct {
-    size_t nlist;              // Coarse centroids (default: 64)
+    size_t nlist;              // Coarse centroids (0 = chosen at training)
     size_t m;                  // Subquantizers, must divide dimension (default: 8 for dim >= 64)
     uint8_t nbits;             // Bits per code, 1-8 (default: 8)
-    size_t nprobe;             // Lists to search (0 = default 4, capped at nlist)
+    size_t nprobe;             // Lists to search (0 = sqrt(nlist) / 2, at least 4)
     size_t train_iters;        // K-means iterations (default: 25)
     size_t default_rerank;     // Rerank pool size (default: 200)
     int use_cosine;            // Cosine normalization
@@ -226,10 +226,10 @@ Exact search: every query scans all live vectors in SoA storage and keeps the to
 
 K-means partitions vectors into `nlist` inverted lists holding the raw float vectors. A query probes the `nprobe` nearest lists and computes exact distances inside them. Requires `ivfflat_train()` before inserts.
 
-Defaults (NULL config): `nlist` 64, `nprobe` 4 (capped at `nlist`), `train_iters` 15, `use_cosine` 0.
+Defaults (NULL config): `nlist` 0 (4 * sqrt(training rows), between 64 and 1024), `nprobe` 0, `train_iters` 15, `use_cosine` 0.
 
 All IVF variants share one k-means and inverted-list implementation (`index/ivf_base.h`). `nprobe = 0`
-means the default 4 for every variant, clamped to `nlist`. A `GV_DISTANCE_COSINE` query ranks
+means sqrt(nlist) / 2 and at least 4 for every variant, clamped to `nlist`. A `GV_DISTANCE_COSINE` query ranks
 centroids by angle, so it finds the right lists even when centroids were trained on unnormalized
 data.
 
@@ -261,7 +261,7 @@ Defaults: `num_tables` 8, `num_hash_bits` 4, `bucket_width` 4.0, `seed` 42.
 
 IVF partitioning (as IVF-Flat) where the probed lists are scanned with 8-bit scalar-quantized codes, computing an asymmetric distance from the float query straight off each code. `per_dimension` selects per-dimension or global min/max. Each entry also keeps its raw float vector, which is used to rerank the best `default_rerank` candidates with exact distance. Requires `ivfsq8_train()`.
 
-Defaults (NULL config): `nlist` 64, `nprobe` 4, `train_iters` 15, `per_dimension` 0, `default_rerank` 200.
+Defaults (NULL config): `nlist` 0, `nprobe` 0, `train_iters` 15, `per_dimension` 0, `default_rerank` 200.
 
 ---
 
@@ -271,7 +271,7 @@ Defaults (NULL config): `nlist` 64, `nprobe` 4, `train_iters` 15, `per_dimension
 
 IVF partitioning with vectors encoded by TurboQuant (`GV_TurboQuantConfig`): a random rotation, PolarQuant scalar codes, and optionally a QJL sketch of the residual (`use_qjl`). Probed lists are scanned with the TurboQuant codes; the raw float vector kept with each entry is used to rerank the best `default_rerank` candidates. Requires `ivfturboquant_train()`.
 
-Defaults (NULL config): `nlist` 64, `nprobe` 4, `train_iters` 15, `default_rerank` 200, `turbo.bits` 8, `turbo.projections` dim/4, `turbo.use_qjl` 1, `turbo.rotation` `GV_TURBOQUANT_ROTATION_AUTO`, `turbo.seed` 42.
+Defaults (NULL config): `nlist` 0, `nprobe` 0, `train_iters` 15, `default_rerank` 200, `turbo.bits` 8, `turbo.projections` dim/4, `turbo.use_qjl` 1, `turbo.rotation` `GV_TURBOQUANT_ROTATION_AUTO`, `turbo.seed` 42.
 
 ---
 

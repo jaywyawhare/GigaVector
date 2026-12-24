@@ -210,7 +210,7 @@ static void *create_lsh_index(GV_Migration *mig)
 
 static void *create_ivfpq_index(GV_Migration *mig)
 {
-    GV_IVFPQConfig cfg = {.nlist = 64, .m = 8, .nbits = 8, .nprobe = 4, .train_iters = 15};
+    GV_IVFPQConfig cfg = {.m = 8, .nbits = 8, .train_iters = 15};
     const GV_IVFPQConfig *use_cfg =
         mig->new_index_config ? (const GV_IVFPQConfig *)mig->new_index_config : &cfg;
 
@@ -222,7 +222,7 @@ static void *create_ivfpq_index(GV_Migration *mig)
 static void *create_ivfsq8_index(GV_Migration *mig)
 {
     GV_IVFSQ8Config cfg = {
-        .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
+        .train_iters = 15, .use_cosine = 0,
         .per_dimension = 0, .default_rerank = 200
     };
     const GV_IVFSQ8Config *use_cfg =
@@ -236,7 +236,7 @@ static void *create_ivfsq8_index(GV_Migration *mig)
 static void *create_ivfturboquant_index(GV_Migration *mig)
 {
     GV_IVFTurboQuantConfig cfg = {
-        .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
+        .train_iters = 15, .use_cosine = 0,
         .default_rerank = 200,
         .turbo = {.bits = 8, .projections = mig->dimension / 4, .seed = 42,
                   .use_qjl = 1, .rotation = GV_TURBOQUANT_ROTATION_AUTO}

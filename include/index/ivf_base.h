@@ -7,8 +7,12 @@
 #include "core/types.h"
 #include "search/distance.h"
 
-/** Lists probed when a config or setter passes nprobe = 0. */
+/** Fewest lists probed when a config or setter passes nprobe = 0. */
 #define GV_IVF_DEFAULT_NPROBE 4
+
+/** Bounds of the list count ivf_auto_nlist picks. */
+#define GV_IVF_AUTO_MIN_LISTS 64
+#define GV_IVF_AUTO_MAX_LISTS 1024
 
 /** Lists with matching rows a filtered search scans without a better row before it ends. */
 #define GV_IVF_IDLE_LISTS 12
@@ -62,6 +66,9 @@ void ivf_pq_encode(const float *codebooks, size_t m, size_t ksub, size_t dsub, c
 float *ivf_prepare_training_buffer(const float *data, size_t count, size_t dim,
                                    int use_cosine);
 
+/** @brief Train coarse centroids into @p out from at most 256 rows a list, on the worker pool when there are many lists. */
+int ivf_train_lists(const float *data, size_t count, size_t dim, size_t nlist, size_t iters, float *out);
+
 /** @brief Train @p nlist coarse centroids over @p data (normalised first when @p use_cosine); gv_alloc'd, or NULL. */
 float *ivf_train_coarse(const float *data, size_t count, size_t dim, size_t nlist, size_t iters,
                         int use_cosine);
@@ -87,7 +94,10 @@ void ivf_normalize(float *v, size_t dim);
 /** @brief Return @p q, or its normalised copy in @p scratch when @p normalize is set. */
 const float *ivf_coarse_query(const float *q, size_t dim, int normalize, float *scratch);
 
-/** @brief Resolve a configured nprobe: 0 means GV_IVF_DEFAULT_NPROBE, result clamped to [1, nlist]. */
+/** @brief List count for an index trained on @p count rows: 4 * sqrt(count), 16 rows to a list, within the bounds above. */
+size_t ivf_auto_nlist(size_t count);
+
+/** @brief Resolve a configured nprobe: 0 means sqrt(nlist) / 2, at least GV_IVF_DEFAULT_NPROBE; at most nlist, unless that is still 0. */
 size_t ivf_resolve_nprobe(size_t nprobe, size_t nlist);
 
 /** @brief Write the ids of the @p nprobe centroids nearest @p query (L2) to @p out, nearest first; returns the count. */
@@ -248,7 +258,13 @@ typedef struct {
     size_t code_size;   /**< Set right after ivf_set_init to keep fixed-size payloads inside the lists. */
 } GV_IVFEntrySet;
 
-/** @brief Allocate centroids and @p nlist empty lists; returns 0 or -1. */
+/** @brief Allocate @p nlist centroids of @p dim floats and as many zeroed lists of @p list_size bytes; returns 0 or -1. */
+int ivf_lists_new(size_t nlist, size_t dim, size_t list_size, float **centroids, void **lists);
+
+/** @brief Allocate the lists of a set made with nlist 0; a set that already has them must have @p nlist. */
+int ivf_set_size(GV_IVFEntrySet *s, size_t nlist);
+
+/** @brief Allocate centroids and @p nlist empty lists, or none yet for 0; returns 0 or -1. */
 int ivf_set_init(GV_IVFEntrySet *s, size_t dim, size_t nlist, int use_cosine,
                  GV_IVFPayloadFree payload_free);
 
@@ -277,7 +293,7 @@ float *ivf_set_snapshot_live(const GV_IVFEntrySet *s, size_t *out_count);
 int ivf_set_apply_centroids(GV_IVFEntrySet *s, const float *centroids);
 
 /** @brief Install trained centroids: reassign entries when any were added, else copy; 0 or -1. */
-int ivf_set_install_centroids(GV_IVFEntrySet *s, const float *centroids);
+int ivf_set_install_centroids(GV_IVFEntrySet *s, const float *centroids, size_t nlist);
 
 /** @brief Mean squared L2 distance of live entries to their centroid. */
 float ivf_set_inertia(const GV_IVFEntrySet *s);

@@ -69,10 +69,10 @@ Opens database with custom IVFPQ parameters.
 **IVFPQ Configuration:**
 ```c
 typedef struct {
-    size_t nlist;              // Coarse centroids / inverted lists (default: 64)
+    size_t nlist;              // Coarse centroids / inverted lists (0 = chosen at training)
     size_t m;                  // Subquantizers, must divide dimension (default: 8 if dim >= 64, 4 if >= 32, else 2)
     uint8_t nbits;             // Bits per subquantizer code (default: 8)
-    size_t nprobe;             // Lists to probe during search (default: 4)
+    size_t nprobe;             // Lists to probe during search (0 = sqrt(nlist) / 2, at least 4)
     size_t train_iters;        // K-means iterations for codebooks (default: 25)
     size_t default_rerank;     // Rerank pool size (default: 200)
     int use_cosine;            // Normalize query for cosine (default: 0)

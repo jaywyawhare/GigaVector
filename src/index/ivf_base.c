@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "index/ivf_base.h"
+#include "index/ivf_parallel.h"
 #include "core/heap.h"
 #include "core/memory.h"
 #include "core/scope.h"
@@ -17,6 +18,7 @@
 #define IVF_FILTER_RERANK 8u
 #define IVF_IDLE_ROWS 128u
 #define IVF_COLUMN_DIMS 16u  /**< Up to this many dimensions k-means scans centroids by column. */
+#define IVF_TRAIN_ROWS_PER_LIST 256u
 #define IVF_TEST_DIMS 400.0
 #define IVF_APPROX_DIMS 5u
 
@@ -105,11 +107,33 @@ float *ivf_prepare_training_buffer(const float *data, size_t count, size_t dim,
     return buf;
 }
 
+int ivf_train_lists(const float *data, size_t count, size_t dim, size_t nlist, size_t iters, float *out) {
+    size_t take = nlist * IVF_TRAIN_ROWS_PER_LIST, bytes;
+    if (nlist < GV_IVF_AUTO_MIN_LISTS * 2 || count <= take) {
+        return ivf_train_centroids_parallel(data, count, dim, nlist, iters, out);
+    }
+    if (ivf_mul3_size(take, dim, sizeof(float), &bytes) != 0) return -1;
+    float *rows = (float *)gv_alloc(bytes);
+    if (!rows) return -1;
+    uint32_t rng = 0x9E3779B9u ^ (uint32_t)count;
+    double step = (double)count / (double)take;
+    for (size_t i = 0; i < take; ++i) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        size_t at = (size_t)(((double)i + (double)rng / 4294967296.0) * step);
+        memcpy(rows + i * dim, data + (at < count ? at : count - 1) * dim, dim * sizeof(float));
+    }
+    int rc = ivf_train_centroids_parallel(rows, take, dim, nlist, iters, out);
+    gv_free(rows);
+    return rc;
+}
+
 float *ivf_train_coarse(const float *data, size_t count, size_t dim, size_t nlist, size_t iters,
                         int use_cosine) {
     float *train_buf = ivf_prepare_training_buffer(data, count, dim, use_cosine);
     float *centroids = (float *)gv_alloc(nlist * dim * sizeof(float));
-    int rc = (train_buf && centroids) ? ivf_train_centroids(train_buf, count, dim, nlist, iters, centroids) : -1;
+    int rc = (train_buf && centroids) ? ivf_train_lists(train_buf, count, dim, nlist, iters, centroids) : -1;
     gv_free(train_buf);
     if (rc != 0) {
         gv_free(centroids);
@@ -204,8 +228,34 @@ void ivf_assign_to_list(const float *data, size_t count, size_t dim,
     }
 }
 
+int ivf_lists_new(size_t nlist, size_t dim, size_t list_size, float **centroids, void **lists) {
+    size_t bytes;
+    if (nlist == 0 || ivf_mul3_size(nlist, dim, sizeof(float), &bytes) != 0) return -1;
+    float *c = (float *)gv_alloc(bytes);
+    void *l = gv_calloc(nlist, list_size);
+    if (!c || !l) {
+        gv_free(c);
+        gv_free(l);
+        return -1;
+    }
+    *centroids = c;
+    *lists = l;
+    return 0;
+}
+
+size_t ivf_auto_nlist(size_t count) {
+    size_t n = (size_t)(4.0 * sqrt((double)count));
+    if (n > count / 16) n = count / 16;
+    if (n > GV_IVF_AUTO_MAX_LISTS) n = GV_IVF_AUTO_MAX_LISTS;
+    return n < GV_IVF_AUTO_MIN_LISTS ? GV_IVF_AUTO_MIN_LISTS : n;
+}
+
 size_t ivf_resolve_nprobe(size_t nprobe, size_t nlist) {
-    if (nprobe == 0) nprobe = GV_IVF_DEFAULT_NPROBE;
+    if (nlist == 0) return nprobe;
+    if (nprobe == 0) {
+        nprobe = (size_t)(sqrt((double)nlist) / 2.0);
+        if (nprobe < GV_IVF_DEFAULT_NPROBE) nprobe = GV_IVF_DEFAULT_NPROBE;
+    }
     if (nprobe > nlist) nprobe = nlist;
     return nprobe;
 }
@@ -515,24 +565,22 @@ void ivf_loc_free(GV_IVFLocMap *m) {
     m->cap = 0;
 }
 
+int ivf_set_size(GV_IVFEntrySet *s, size_t nlist) {
+    if (s->nlist == nlist) return 0;
+    if (s->nlist != 0) return -1;
+    if (ivf_lists_new(nlist, s->dim, sizeof(GV_IVFEntryList), &s->centroids, (void **)&s->lists) != 0) return -1;
+    s->nlist = nlist;
+    return 0;
+}
+
 int ivf_set_init(GV_IVFEntrySet *s, size_t dim, size_t nlist, int use_cosine,
                  GV_IVFPayloadFree payload_free) {
     memset(s, 0, sizeof(*s));
-    size_t cbytes;
-    if (dim == 0 || nlist == 0 || ivf_mul3_size(nlist, dim, sizeof(float), &cbytes) != 0) return -1;
+    if (dim == 0) return -1;
     s->dim = dim;
-    s->nlist = nlist;
     s->use_cosine = use_cosine ? 1 : 0;
     s->payload_free = payload_free;
-    s->centroids = (float *)gv_alloc(cbytes);
-    s->lists = (GV_IVFEntryList *)gv_calloc(nlist, sizeof(GV_IVFEntryList));
-    if (!s->centroids || !s->lists) {
-        gv_free(s->centroids);
-        gv_free(s->lists);
-        memset(s, 0, sizeof(*s));
-        return -1;
-    }
-    return 0;
+    return nlist ? ivf_set_size(s, nlist) : 0;
 }
 
 /** @brief Free one entry's vector and payload. */
@@ -666,7 +714,8 @@ float *ivf_set_snapshot_live(const GV_IVFEntrySet *s, size_t *out_count) {
     return buf;
 }
 
-int ivf_set_install_centroids(GV_IVFEntrySet *s, const float *centroids) {
+int ivf_set_install_centroids(GV_IVFEntrySet *s, const float *centroids, size_t nlist) {
+    if (ivf_set_size(s, nlist) != 0) return -1;
     if (s->next_id > 0) return ivf_set_apply_centroids(s, centroids);
     memcpy(s->centroids, centroids, s->nlist * s->dim * sizeof(float));
     return 0;

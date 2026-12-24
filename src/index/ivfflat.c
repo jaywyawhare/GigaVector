@@ -145,24 +145,11 @@ void *ivfflat_create(size_t dimension, const GV_IVFFlatConfig *config) {
     if (config) {
         idx->config = *config;
     } else {
-        idx->config.nlist = 64;
-        idx->config.nprobe = GV_IVF_DEFAULT_NPROBE;
         idx->config.train_iters = 15;
-        idx->config.use_cosine = 0;
     }
-    if (idx->config.nlist == 0) { gv_free(idx); return NULL; }
     idx->config.nprobe = ivf_resolve_nprobe(idx->config.nprobe, idx->config.nlist);
-
-    size_t cbytes;
-    if (ivf_mul3_size(idx->config.nlist, dimension, sizeof(float), &cbytes) != 0) {
-        gv_free(idx);
-        return NULL;
-    }
-    idx->centroids = (float *)gv_alloc(cbytes);
-    idx->lists = (GV_IVFFlatList *)gv_calloc(idx->config.nlist, sizeof(GV_IVFFlatList));
-    if (!idx->centroids || !idx->lists) {
-        gv_free(idx->centroids);
-        gv_free(idx->lists);
+    if (idx->config.nlist != 0 && ivf_lists_new(idx->config.nlist, dimension, sizeof(GV_IVFFlatList),
+                                                &idx->centroids, (void **)&idx->lists) != 0) {
         gv_free(idx);
         return NULL;
     }
@@ -172,11 +159,19 @@ void *ivfflat_create(size_t dimension, const GV_IVFFlatConfig *config) {
 int ivfflat_train(void *index, const float *data, size_t count) {
     if (!index || !data || count == 0) return -1;
     GV_IVFFlatIndex *idx = (GV_IVFFlatIndex *)index;
-    if (count < idx->config.nlist) return -1;
+    size_t nlist = idx->config.nlist ? idx->config.nlist : ivf_auto_nlist(count);
+    if (count < nlist) return -1;
 
-    float *centroids = ivf_train_coarse(data, count, idx->dimension, idx->config.nlist,
+    float *centroids = ivf_train_coarse(data, count, idx->dimension, nlist,
                                         idx->config.train_iters, idx->config.use_cosine);
     int rc = centroids ? 0 : -1;
+    if (rc == 0 && idx->config.nlist == 0) {
+        rc = ivf_lists_new(nlist, idx->dimension, sizeof(GV_IVFFlatList), &idx->centroids, (void **)&idx->lists);
+        if (rc == 0) {
+            idx->config.nlist = nlist;
+            idx->config.nprobe = ivf_resolve_nprobe(idx->config.nprobe, nlist);
+        }
+    }
     if (rc == 0 && idx->total_count > 0) {
         int was = idx->trained;
         idx->trained = 1;
@@ -416,7 +411,7 @@ int ivfflat_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version)
     if (read_u32(in, &trained) != 0) return -1;
     if (read_u32(in, &next_id) != 0) return -1;
 
-    if (file_dim == 0 || nlist == 0 || trained > 1 || use_cosine > 1) return -1;
+    if (file_dim == 0 || (nlist == 0 && trained) || trained > 1 || use_cosine > 1) return -1;
     if (dimension != 0 && dimension != (size_t)file_dim) return -1;
     size_t centroid_floats;
     if (ivf_mul3_size(nlist, file_dim, sizeof(float), &centroid_floats) != 0) return -1;
