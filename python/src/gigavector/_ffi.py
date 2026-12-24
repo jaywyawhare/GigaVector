@@ -36,7 +36,7 @@ typedef struct GV_SparseVector {
     size_t dimension;
     size_t nnz;
     GV_SparseEntry *entries;
-    void *metadata; /* GV_Metadata* */
+    void *metadata;
 } GV_SparseVector;
 
 typedef struct {
@@ -158,8 +158,6 @@ typedef struct GV_KDNode {
     struct GV_KDNode *right;
 } GV_KDNode;
 
-/* Opaque: Python reads database properties only through accessor functions
-   (gv_database_dimension, gv_database_index_type, ...), never struct fields. */
 typedef struct GV_Database GV_Database;
 
 typedef struct {
@@ -217,13 +215,11 @@ int gv_db_txn_search(GV_DBTxn *txn, const float *query, size_t k, GV_SearchResul
 int gv_db_commit(GV_DBTxn *txn);
 int gv_db_rollback(GV_DBTxn *txn);
 uint64_t gv_db_txn_gc(GV_Database *db, uint64_t safe_below);
-/* WiscKey value store (opt-in key -> value separation) */
 int gv_db_value_store_enable(GV_Database *db, const char *path);
 int gv_db_value_store_put(GV_Database *db, uint64_t key, const void *value, size_t len);
 int gv_db_value_store_get(GV_Database *db, uint64_t key, void **value_out, size_t *len_out);
 int gv_db_value_store_delete(GV_Database *db, uint64_t key);
 int gv_db_value_store_gc(GV_Database *db);
-/* Access-aware storage tiers */
 int gv_db_set_access_tiering_policy(GV_Database *db, uint64_t access_recency_window_sec, uint32_t hot_min_access_count);
 int gv_db_record_vector_access(GV_Database *db, size_t vec_id);
 int gv_db_warmup(GV_Database *db);
@@ -277,12 +273,10 @@ void gv_search_results_free(GV_SearchResult *results, size_t count);
 size_t gv_search_results_pack(const GV_SearchResult *results, size_t count, size_t dimension,
                               float *vectors, int *pairs, char *text, size_t text_cap);
 
-// Vector creation and metadata management
 GV_Vector *gv_vector_create_from_data(size_t dimension, const float *data);
 int gv_vector_set_metadata(GV_Vector *vector, const char *key, const char *value);
 void gv_vector_destroy(GV_Vector *vector);
 
-// Posting list (on-disk larger-than-RAM partitions)
 typedef struct GV_PostingCatalog GV_PostingCatalog;
 
 typedef struct {
@@ -354,7 +348,6 @@ int gv_posting_catalog_materialize_head(GV_PostingCatalog *cat, uint64_t head_id
                                         GV_PostingHeadView *out);
 void gv_posting_head_view_free(GV_PostingHeadView *out);
 
-// Resource limits
 typedef struct {
     size_t max_memory_bytes;
     size_t max_vectors;
@@ -366,7 +359,6 @@ void gv_db_get_resource_limits(const GV_Database *db, GV_ResourceLimits *limits)
 size_t gv_db_get_memory_usage(const GV_Database *db);
 size_t gv_db_get_concurrent_operations(const GV_Database *db);
 
-// Compaction functions
 int gv_db_start_background_compaction(GV_Database *db);
 void gv_db_stop_background_compaction(GV_Database *db);
 int gv_db_compact(GV_Database *db);
@@ -374,7 +366,6 @@ void gv_db_set_compaction_interval(GV_Database *db, size_t interval_sec);
 void gv_db_set_wal_compaction_threshold(GV_Database *db, size_t threshold_bytes);
 void gv_db_set_deleted_ratio_threshold(GV_Database *db, double ratio);
 
-// Observability structures
 typedef struct {
     uint64_t *buckets;
     size_t bucket_count;
@@ -412,14 +403,12 @@ typedef struct {
     double deleted_ratio;
 } GV_DetailedStats;
 
-// Observability functions
 int gv_db_get_detailed_stats(const GV_Database *db, GV_DetailedStats *out);
 void gv_db_free_detailed_stats(GV_DetailedStats *stats);
 int gv_db_health_check(const GV_Database *db);
 void gv_db_record_latency(GV_Database *db, uint64_t latency_us, int is_insert);
 void gv_db_record_recall(GV_Database *db, double recall);
 
-// LLM types
 typedef enum { GV_LLM_PROVIDER_OPENAI = 0, GV_LLM_PROVIDER_ANTHROPIC = 1, GV_LLM_PROVIDER_GOOGLE = 2, GV_LLM_PROVIDER_CUSTOM = 3 } GV_LLMProvider;
 
 typedef struct {
@@ -452,7 +441,6 @@ typedef struct {
 
 typedef struct GV_LLM GV_LLM;
 
-// LLM functions
 GV_LLM *gv_llm_create(const GV_LLMConfig *config);
 void gv_llm_destroy(GV_LLM *llm);
 int gv_llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t message_count, const char *response_format, GV_LLMResponse *response);
@@ -460,7 +448,6 @@ void gv_llm_response_free(GV_LLMResponse *response);
 void gv_llm_message_free(GV_LLMMessage *message);
 void gv_llm_messages_free(GV_LLMMessage *messages, size_t count);
 
-// Embedding service types
 typedef enum { GV_EMBEDDING_PROVIDER_OPENAI = 0, GV_EMBEDDING_PROVIDER_HUGGINGFACE = 1, GV_EMBEDDING_PROVIDER_CUSTOM = 2, GV_EMBEDDING_PROVIDER_NONE = 3, GV_EMBEDDING_PROVIDER_GOOGLE = 4 } GV_EmbeddingProvider;
 
 typedef struct {
@@ -479,7 +466,6 @@ typedef struct {
 typedef struct GV_EmbeddingService GV_EmbeddingService;
 typedef struct GV_EmbeddingCache GV_EmbeddingCache;
 
-// Embedding service functions
 GV_EmbeddingService *gv_embedding_service_create(const GV_EmbeddingConfig *config);
 void gv_embedding_service_destroy(GV_EmbeddingService *service);
 int gv_embedding_generate(GV_EmbeddingService *service, const char *text, size_t *embedding_dim, float **embedding);
@@ -493,7 +479,6 @@ int gv_embedding_cache_put(GV_EmbeddingCache *cache, const char *text, size_t em
 void gv_embedding_cache_clear(GV_EmbeddingCache *cache);
 void gv_embedding_cache_stats(GV_EmbeddingCache *cache, size_t *size, uint64_t *hits, uint64_t *misses);
 
-// Context graph types
 typedef enum { GV_ENTITY_TYPE_PERSON = 0, GV_ENTITY_TYPE_ORGANIZATION = 1, GV_ENTITY_TYPE_LOCATION = 2, GV_ENTITY_TYPE_EVENT = 3, GV_ENTITY_TYPE_OBJECT = 4, GV_ENTITY_TYPE_CONCEPT = 5, GV_ENTITY_TYPE_USER = 6 } GV_EntityType;
 
 typedef struct {
@@ -544,7 +529,6 @@ typedef struct {
     size_t embedding_dimension;
 } GV_ContextGraphConfig;
 
-// Context graph functions
 GV_ContextGraph *gv_context_graph_create(const GV_ContextGraphConfig *config);
 void gv_context_graph_destroy(GV_ContextGraph *graph);
 int gv_context_graph_extract(GV_ContextGraph *graph, const char *text, const char *user_id, const char *agent_id, const char *run_id, GV_GraphEntity **entities, size_t *entity_count, GV_GraphRelationship **relationships, size_t *relationship_count);
@@ -559,7 +543,6 @@ void gv_graph_relationship_free(GV_GraphRelationship *relationship);
 void gv_graph_query_result_free(GV_GraphQueryResult *result);
 GV_ContextGraphConfig gv_context_graph_config_default(void);
 
-// Memory layer types
 typedef enum { GV_MEMORY_TYPE_FACT = 0, GV_MEMORY_TYPE_PREFERENCE = 1, GV_MEMORY_TYPE_RELATIONSHIP = 2, GV_MEMORY_TYPE_EVENT = 3 } GV_MemoryType;
 typedef enum { GV_CONSOLIDATION_MERGE = 0, GV_CONSOLIDATION_UPDATE = 1, GV_CONSOLIDATION_LINK = 2, GV_CONSOLIDATION_ARCHIVE = 3 } GV_ConsolidationStrategy;
 
@@ -626,7 +609,6 @@ typedef struct {
 
 typedef struct GV_MemoryLayer GV_MemoryLayer;
 
-// Memory layer functions
 GV_MemoryLayerConfig gv_memory_layer_config_default(void);
 GV_MemoryLayer *gv_memory_layer_create(GV_Database *db, const GV_MemoryLayerConfig *config);
 void gv_memory_layer_destroy(GV_MemoryLayer *layer);
@@ -671,7 +653,6 @@ int gv_memory_record_access(GV_MemoryLayer *layer, const char *memory_id, float 
 int gv_memory_layer_extract_context_entities(GV_MemoryLayer *layer, const char *text, char ***out_names, size_t *out_count);
 void gv_memory_layer_free_context_entity_names(char **names, size_t count);
 
-// Database Accessor Functions
 size_t gv_database_count(const GV_Database *db);
 size_t gv_database_live_count(const GV_Database *db);
 int gv_database_is_deleted(const GV_Database *db, size_t index);
@@ -679,7 +660,6 @@ size_t gv_database_dimension(const GV_Database *db);
 int gv_database_index_type(const GV_Database *db);
 const float *gv_database_get_vector(const GV_Database *db, size_t index);
 
-// Upsert, Batch Delete, Scroll, Search Params, JSON Import/Export
 int gv_db_upsert(GV_Database *db, size_t vector_index, const float *data, size_t dimension);
 int gv_db_upsert_with_metadata(GV_Database *db, size_t vector_index,
                                 const float *data, size_t dimension,
@@ -711,7 +691,6 @@ int gv_db_search_with_params(const GV_Database *db, const float *query_data, siz
 int gv_db_export_json(const GV_Database *db, const char *filepath);
 int gv_db_import_json(GV_Database *db, const char *filepath);
 
-// GPU Acceleration
 typedef struct {
     int device_id;
     char name[256];
@@ -788,7 +767,6 @@ int gv_gpu_get_stats(GV_GPUContext *ctx, GV_GPUStats *stats);
 int gv_gpu_reset_stats(GV_GPUContext *ctx);
 const char *gv_gpu_get_error(GV_GPUContext *ctx);
 
-// HTTP Server & REST API
 typedef enum { GV_SERVER_OK = 0, GV_SERVER_ERROR_NULL_POINTER = -1, GV_SERVER_ERROR_INVALID_CONFIG = -2, GV_SERVER_ERROR_ALREADY_RUNNING = -3, GV_SERVER_ERROR_NOT_RUNNING = -4, GV_SERVER_ERROR_START_FAILED = -5, GV_SERVER_ERROR_MEMORY = -6, GV_SERVER_ERROR_BIND_FAILED = -7 } GV_ServerError;
 
 typedef struct {
@@ -838,7 +816,6 @@ int gv_server_get_stats(const GV_Server *server, GV_ServerStats *stats);
 uint16_t gv_server_get_port(const GV_Server *server);
 const char *gv_server_error_string(int error);
 
-// Backup & Restore
 typedef enum { GV_BACKUP_COMPRESS_NONE = 0, GV_BACKUP_COMPRESS_ZLIB = 1, GV_BACKUP_COMPRESS_LZ4 = 2 } GV_BackupCompression;
 
 typedef struct {
@@ -893,7 +870,6 @@ GV_BackupResult *gv_backup_merge(const char *base_backup_path, const char **incr
 int gv_backup_compute_checksum(const char *backup_path, char *checksum_out);
 const char *gv_backup_compression_string(GV_BackupCompression compression);
 
-// Shard Management
 typedef enum { GV_SHARD_ACTIVE = 0, GV_SHARD_READONLY = 1, GV_SHARD_MIGRATING = 2, GV_SHARD_OFFLINE = 3 } GV_ShardState;
 typedef enum { GV_SHARD_HASH = 0, GV_SHARD_RANGE = 1, GV_SHARD_CONSISTENT = 2 } GV_ShardStrategy;
 
@@ -935,7 +911,6 @@ GV_Database *gv_shard_get_local_db(GV_ShardManager *mgr, uint32_t shard_id);
 int gv_shard_migrate_vectors(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to_shard, size_t count);
 int gv_shard_migrate_vector_at(GV_ShardManager *mgr, uint32_t from_shard, uint32_t to_shard, size_t vector_index, size_t *out_new_index);
 
-// Replication
 typedef enum { GV_REPL_LEADER = 0, GV_REPL_FOLLOWER = 1, GV_REPL_CANDIDATE = 2 } GV_ReplicationRole;
 typedef enum { GV_REPL_SYNCING = 0, GV_REPL_STREAMING = 1, GV_REPL_LAGGING = 2, GV_REPL_DISCONNECTED = 3 } GV_ReplicationState;
 
@@ -992,7 +967,6 @@ int gv_replication_get_stats(GV_ReplicationManager *mgr, GV_ReplicationStats *st
 void gv_replication_free_stats(GV_ReplicationStats *stats);
 int gv_replication_is_healthy(GV_ReplicationManager *mgr);
 
-// Cluster Management
 typedef enum { GV_NODE_COORDINATOR = 0, GV_NODE_DATA = 1, GV_NODE_QUERY = 2 } GV_NodeRole;
 typedef enum { GV_NODE_JOINING = 0, GV_NODE_ACTIVE = 1, GV_NODE_LEAVING = 2, GV_NODE_DEAD = 3 } GV_NodeState;
 
@@ -1044,7 +1018,6 @@ GV_ShardManager *gv_cluster_get_shard_manager(GV_Cluster *cluster);
 int gv_cluster_is_healthy(GV_Cluster *cluster);
 int gv_cluster_wait_ready(GV_Cluster *cluster, uint32_t timeout_ms);
 
-// Namespace / Multi-tenancy
 typedef enum { GV_NS_INDEX_KDTREE = 0, GV_NS_INDEX_HNSW = 1, GV_NS_INDEX_IVFPQ = 2, GV_NS_INDEX_SPARSE = 3, GV_NS_INDEX_FLAT = 4, GV_NS_INDEX_IVFFLAT = 5, GV_NS_INDEX_PQ = 6, GV_NS_INDEX_LSH = 7, GV_NS_INDEX_IVFSQ8 = 8, GV_NS_INDEX_IVFTURBOQUANT = 9, GV_NS_INDEX_DISKANN = 10, GV_NS_INDEX_IVFDISK = 11, GV_NS_INDEX_RABITQ = 12 } GV_NSIndexType;
 
 typedef struct {
@@ -1091,7 +1064,6 @@ int gv_namespace_manager_save_all(GV_NamespaceManager *mgr);
 int gv_namespace_manager_load_all(GV_NamespaceManager *mgr);
 GV_Database *gv_namespace_get_db(GV_Namespace *ns);
 
-// TTL (Time-to-Live)
 typedef struct {
     uint64_t default_ttl_seconds;
     uint64_t cleanup_interval_seconds;
@@ -1128,7 +1100,6 @@ int gv_ttl_bind_database(GV_TTLManager *mgr, GV_Database *db);
 int gv_ttl_save(const GV_TTLManager *mgr, const char *path);
 int gv_ttl_load(GV_TTLManager *mgr, const char *path);
 
-// BM25 Full-text Search
 typedef struct {
     int type;
     int lowercase;
@@ -1174,7 +1145,6 @@ int gv_bm25_has_document(const GV_BM25Index *index, size_t doc_id);
 int gv_bm25_save(const GV_BM25Index *index, const char *filepath);
 GV_BM25Index *gv_bm25_load(const char *filepath);
 
-// Hybrid Search
 typedef enum { GV_FUSION_LINEAR = 0, GV_FUSION_RRF = 1, GV_FUSION_WEIGHTED_RRF = 2, GV_FUSION_DBSF = 3 } GV_FusionType;
 
 typedef struct {
@@ -1221,7 +1191,6 @@ double gv_hybrid_linear_fusion(double vector_score, double text_score, double ve
 double gv_hybrid_rrf_fusion(size_t vector_rank, size_t text_rank, double k);
 double gv_hybrid_normalize_score(double score, double min_score, double max_score);
 
-// Authentication
 typedef enum { GV_AUTH_NONE = 0, GV_AUTH_API_KEY = 1, GV_AUTH_JWT = 2 } GV_AuthType;
 typedef enum { GV_AUTH_SUCCESS = 0, GV_AUTH_INVALID_KEY = 1, GV_AUTH_EXPIRED = 2, GV_AUTH_INVALID_SIGNATURE = 3, GV_AUTH_INVALID_FORMAT = 4, GV_AUTH_MISSING = 5 } GV_AuthResult;
 typedef enum { GV_SCOPE_READ_WRITE = 0, GV_SCOPE_READ_ONLY = 1, GV_SCOPE_ADMIN = 2 } GV_AuthScope;
@@ -1278,7 +1247,6 @@ const char *gv_auth_result_string(GV_AuthResult result);
 int gv_auth_sha256(const void *data, size_t len, unsigned char *hash_out);
 void gv_auth_to_hex(const unsigned char *hash, size_t hash_len, char *hex_out);
 
-// Multi-Vector / Chunked Documents
 typedef enum { GV_DOC_AGG_MAX_SIM = 0, GV_DOC_AGG_AVG_SIM = 1, GV_DOC_AGG_SUM_SIM = 2 } GV_DocAggregation;
 
 typedef struct {
@@ -1301,7 +1269,6 @@ int gv_multivec_search(void *index, const float *query, size_t k, GV_DocSearchRe
 size_t gv_multivec_count_documents(const void *index);
 size_t gv_multivec_count_chunks(const void *index);
 
-// Point-in-Time Snapshots
 typedef struct {
     uint64_t snapshot_id;
     uint64_t timestamp_us;
@@ -1323,7 +1290,6 @@ size_t gv_snapshot_dimension(const GV_Snapshot *snap);
 int gv_snapshot_list(const GV_SnapshotManager *mgr, GV_SnapshotInfo *infos, size_t max_infos);
 int gv_snapshot_delete(GV_SnapshotManager *mgr, uint64_t snapshot_id);
 
-// MVCC Transactions
 typedef enum { GV_TXN_ACTIVE = 0, GV_TXN_COMMITTED = 1, GV_TXN_ABORTED = 2 } GV_TxnStatus;
 
 typedef struct GV_MVCCManager GV_MVCCManager;
@@ -1352,7 +1318,6 @@ int gv_mvcc_gc(GV_MVCCManager *mgr);
 size_t gv_mvcc_version_count(const GV_MVCCManager *mgr);
 size_t gv_mvcc_active_txn_count(const GV_MVCCManager *mgr);
 
-// Query Optimizer
 typedef enum { GV_PLAN_EXACT_SCAN = 0, GV_PLAN_INDEX_SEARCH = 1, GV_PLAN_OVERSAMPLE_FILTER = 2 } GV_PlanStrategy;
 
 typedef struct {
@@ -1386,7 +1351,6 @@ void gv_optimizer_record_result(GV_QueryOptimizer *opt, const GV_QueryPlan *plan
 size_t gv_optimizer_recommend_ef_search(const GV_QueryOptimizer *opt, size_t k);
 size_t gv_optimizer_recommend_nprobe(const GV_QueryOptimizer *opt, size_t k);
 
-// Payload Indexing
 typedef enum { GV_FIELD_INT = 0, GV_FIELD_FLOAT = 1, GV_FIELD_STRING = 2, GV_FIELD_BOOL = 3 } GV_FieldType;
 typedef enum { GV_PAYLOAD_OP_EQ = 0, GV_PAYLOAD_OP_NE = 1, GV_PAYLOAD_OP_GT = 2, GV_PAYLOAD_OP_GE = 3, GV_PAYLOAD_OP_LT = 4, GV_PAYLOAD_OP_LE = 5, GV_PAYLOAD_OP_CONTAINS = 6, GV_PAYLOAD_OP_PREFIX = 7 } GV_PayloadOp;
 
@@ -1418,7 +1382,6 @@ int gv_payload_index_query(const GV_PayloadIndex *idx, const GV_PayloadQuery *qu
 int gv_payload_index_query_multi(const GV_PayloadIndex *idx, const GV_PayloadQuery *queries, size_t query_count, size_t *result_ids, size_t max_results);
 size_t gv_payload_index_total_entries(const GV_PayloadIndex *idx);
 
-// Vector Deduplication
 typedef struct {
     float epsilon;
     size_t num_hash_tables;
@@ -1442,7 +1405,6 @@ int gv_dedup_scan(GV_DedupIndex *dedup, GV_DedupResult *results, size_t max_resu
 size_t gv_dedup_count(const GV_DedupIndex *dedup);
 void gv_dedup_clear(GV_DedupIndex *dedup);
 
-// Auto Index Migration
 typedef enum { GV_MIGRATION_PENDING = 0, GV_MIGRATION_RUNNING = 1, GV_MIGRATION_COMPLETED = 2, GV_MIGRATION_FAILED = 3, GV_MIGRATION_CANCELLED = 4 } GV_MigrationStatus;
 
 typedef struct {
@@ -1464,7 +1426,6 @@ int gv_migration_cancel(GV_Migration *mig);
 void *gv_migration_take_index(GV_Migration *mig);
 void gv_migration_destroy(GV_Migration *mig);
 
-// Collection Versioning
 typedef struct {
     uint64_t version_id;
     uint64_t timestamp_us;
@@ -1486,7 +1447,6 @@ float *gv_version_get_data(const GV_VersionManager *mgr, uint64_t version_id, si
 int gv_version_delete(GV_VersionManager *mgr, uint64_t version_id);
 int gv_version_compare(const GV_VersionManager *mgr, uint64_t v1, uint64_t v2, size_t *added, size_t *removed, size_t *modified);
 
-// Read Replica Load Balancing
 typedef enum { GV_READ_LEADER_ONLY = 0, GV_READ_ROUND_ROBIN = 1, GV_READ_LEAST_LAG = 2, GV_READ_RANDOM = 3 } GV_ReadPolicy;
 
 int gv_replication_set_read_policy(GV_ReplicationManager *mgr, GV_ReadPolicy policy);
@@ -1499,7 +1459,6 @@ int gv_replication_register_follower_memory(GV_ReplicationManager *mgr, const ch
 GV_MemoryLayer *gv_replication_route_read_memory(GV_ReplicationManager *mgr);
 int gv_replication_leader_append_wal(GV_ReplicationManager *mgr, uint64_t entry_delta, uint64_t byte_delta);
 
-// Bloom Filter
 typedef struct GV_BloomFilter GV_BloomFilter;
 
 GV_BloomFilter *gv_bloom_create(size_t expected_items, double fp_rate);
@@ -1512,7 +1471,6 @@ size_t gv_bloom_count(const GV_BloomFilter *bf);
 double gv_bloom_fp_rate(const GV_BloomFilter *bf);
 void gv_bloom_clear(GV_BloomFilter *bf);
 
-// Query Tracing
 typedef struct {
     const char *name;
     uint64_t start_us;
@@ -1540,7 +1498,6 @@ void gv_trace_set_metadata(GV_QueryTrace *trace, const char *metadata);
 char *gv_trace_to_json(const GV_QueryTrace *trace);
 uint64_t gv_trace_get_time_us(void);
 
-// Client-Side Caching
 typedef enum { GV_CACHE_LRU = 0, GV_CACHE_LFU = 1 } GV_CachePolicy;
 
 typedef struct {
@@ -1581,7 +1538,6 @@ void gv_cache_free_result(GV_CachedResult *result);
 int gv_cache_get_stats(const GV_Cache *cache, GV_CacheStats *stats);
 void gv_cache_reset_stats(GV_Cache *cache);
 
-// Schema Evolution
 typedef enum { GV_SCHEMA_STRING = 0, GV_SCHEMA_INT = 1, GV_SCHEMA_FLOAT = 2, GV_SCHEMA_BOOL = 3 } GV_SchemaFieldType;
 
 typedef struct {
@@ -1620,7 +1576,6 @@ int gv_schema_diff(const GV_Schema *old_schema, const GV_Schema *new_schema, GV_
 int gv_schema_is_compatible(const GV_Schema *old_schema, const GV_Schema *new_schema);
 char *gv_schema_to_json(const GV_Schema *schema);
 
-// Codebook Sharing
 typedef struct {
     size_t dimension;
     size_t m;
@@ -1640,8 +1595,6 @@ float gv_codebook_distance_adc(const GV_Codebook *cb, const float *query, const 
 int gv_codebook_save(const GV_Codebook *cb, const char *filepath);
 GV_Codebook *gv_codebook_load(const char *filepath);
 GV_Codebook *gv_codebook_copy(const GV_Codebook *cb);
-
-/* --- Point IDs --- */
 
 typedef struct GV_PointIDMap GV_PointIDMap;
 
@@ -1663,8 +1616,6 @@ int gv_point_id_iterate(const GV_PointIDMap *map, void *callback, void *ctx);
 
 int gv_point_id_save(const GV_PointIDMap *map, const char *filepath);
 GV_PointIDMap *gv_point_id_load(const char *filepath);
-
-/* --- TLS/HTTPS --- */
 
 typedef enum {
     GV_TLS_1_2 = 0,
@@ -1697,8 +1648,6 @@ void gv_tls_close_conn(void *tls_conn);
 int gv_tls_get_peer_cn(void *tls_conn, char *buf, size_t buf_size);
 int gv_tls_cert_days_remaining(const GV_TLSContext *ctx);
 
-/* --- Score Threshold --- */
-
 typedef struct {
     size_t index;
     float distance;
@@ -1712,8 +1661,6 @@ size_t gv_threshold_filter(GV_ThresholdResult *results, size_t count,
                             float threshold, int distance_type);
 
 int gv_threshold_passes(float distance, float threshold, int distance_type);
-
-/* --- Named Vectors --- */
 
 typedef struct GV_NamedVectorStore GV_NamedVectorStore;
 
@@ -1759,8 +1706,6 @@ size_t gv_named_vectors_count(const GV_NamedVectorStore *store);
 int gv_named_vectors_save(const GV_NamedVectorStore *store, const char *filepath);
 GV_NamedVectorStore *gv_named_vectors_load(const char *filepath);
 
-/* --- Filter Ops --- */
-
 int gv_db_delete_by_filter(GV_Database *db, const char *filter_expr);
 
 int gv_db_update_by_filter(GV_Database *db, const char *filter_expr,
@@ -1775,8 +1720,6 @@ int gv_db_count_by_filter(const GV_Database *db, const char *filter_expr);
 
 int gv_db_find_by_filter(const GV_Database *db, const char *filter_expr,
                           size_t *out_indices, size_t max_count);
-
-/* --- gRPC Binary Protocol --- */
 
 typedef enum {
     GV_GRPC_OK = 0,
@@ -1886,8 +1829,6 @@ void gv_grpc_search_response_free(GV_GrpcSearchResponse *resp);
 int gv_db_apply_wal_record(GV_Database *db, const uint8_t *record, size_t len);
 const char *gv_db_wal_path(const GV_Database *db);
 
-/* --- Auto Embed --- */
-
 typedef enum {
     GV_EMBED_PROVIDER_OPENAI = 0,
     GV_EMBED_PROVIDER_GOOGLE = 1,
@@ -1937,8 +1878,6 @@ float *gv_auto_embed_text(GV_AutoEmbedder *embedder, const char *text, size_t *o
 
 int gv_auto_embed_get_stats(const GV_AutoEmbedder *embedder, GV_AutoEmbedStats *stats);
 void gv_auto_embed_clear_cache(GV_AutoEmbedder *embedder);
-
-/* --- DiskANN On-Disk Index --- */
 
 typedef struct {
     GV_DistanceType metric;
@@ -1994,8 +1933,6 @@ GV_DiskANNIndex *gv_diskann_load(const char *filepath, const GV_DiskANNConfig *c
 
 size_t gv_diskann_count(const GV_DiskANNIndex *index);
 
-/* --- Group Search --- */
-
 typedef struct {
     size_t index;
     float distance;
@@ -2027,8 +1964,6 @@ int gv_group_search(const GV_Database *db, const float *query, size_t dimension,
                      const GV_GroupSearchConfig *config, GV_GroupedResult *result);
 
 void gv_group_search_free_result(GV_GroupedResult *result);
-
-/* --- Geo-Spatial Filtering --- */
 
 typedef struct { double lat; double lng; } GV_GeoPoint;
 typedef struct { GV_GeoPoint min; GV_GeoPoint max; } GV_GeoBBox;
@@ -2064,8 +1999,6 @@ size_t gv_geo_count(const GV_GeoIndex *index);
 
 int gv_geo_save(const GV_GeoIndex *index, const char *filepath);
 GV_GeoIndex *gv_geo_load(const char *filepath);
-
-/* --- ColBERT Late Interaction (MaxSim) --- */
 
 typedef struct GV_LateInteractionIndex GV_LateInteractionIndex;
 
@@ -2106,8 +2039,6 @@ size_t gv_late_interaction_count(const GV_LateInteractionIndex *index);
 int gv_late_interaction_save(const GV_LateInteractionIndex *index, const char *filepath);
 GV_LateInteractionIndex *gv_late_interaction_load(const char *filepath);
 
-/* --- Recommendation API --- */
-
 typedef struct {
     float positive_weight;
     float negative_weight;
@@ -2140,8 +2071,6 @@ int gv_recommend_discover(const GV_Database *db,
                            size_t dimension, size_t k, const GV_RecommendConfig *config,
                            GV_RecommendResult *results);
 
-/* --- Collection Aliases --- */
-
 typedef struct GV_AliasManager GV_AliasManager;
 
 typedef struct {
@@ -2172,8 +2101,6 @@ size_t gv_alias_count(const GV_AliasManager *mgr);
 
 int gv_alias_save(const GV_AliasManager *mgr, const char *filepath);
 GV_AliasManager *gv_alias_load(const char *filepath);
-
-/* --- Async Vacuum --- */
 
 typedef enum {
     GV_VACUUM_IDLE = 0,
@@ -2218,8 +2145,6 @@ double gv_vacuum_get_fragmentation(const GV_VacuumManager *mgr);
 int gv_vacuum_get_stats(const GV_VacuumManager *mgr, GV_VacuumStats *stats);
 GV_VacuumState gv_vacuum_get_state(const GV_VacuumManager *mgr);
 
-/* --- Consistency Levels --- */
-
 typedef enum {
     GV_CONSISTENCY_STRONG = 0,
     GV_CONSISTENCY_EVENTUAL = 1,
@@ -2253,8 +2178,6 @@ GV_ConsistencyConfig gv_consistency_strong(void);
 GV_ConsistencyConfig gv_consistency_eventual(void);
 GV_ConsistencyConfig gv_consistency_bounded(uint64_t max_staleness_ms);
 GV_ConsistencyConfig gv_consistency_session(uint64_t token);
-
-/* --- Tenant Quotas --- */
 
 typedef struct {
     size_t max_vectors;
@@ -2305,8 +2228,6 @@ int gv_quota_reset_usage(GV_QuotaManager *mgr, const char *tenant_id);
 
 void gv_quota_config_init(GV_QuotaConfig *config);
 
-/* --- Payload Compression --- */
-
 typedef enum {
     GV_COMPRESS_NONE = 0,
     GV_COMPRESS_LZ4 = 1,
@@ -2343,8 +2264,6 @@ size_t gv_decompress(GV_Compressor *comp, const void *input, size_t input_len,
 size_t gv_compress_bound(const GV_Compressor *comp, size_t input_len);
 
 int gv_compression_get_stats(const GV_Compressor *comp, GV_CompressionStats *stats);
-
-/* --- Webhooks / Change Streams --- */
 
 typedef enum {
     GV_EVENT_INSERT = 1,
@@ -2395,8 +2314,6 @@ typedef struct {
 } GV_WebhookStats;
 
 int gv_webhook_get_stats(const GV_WebhookManager *mgr, GV_WebhookStats *stats);
-
-/* --- RBAC Refinements --- */
 
 typedef enum {
     GV_PERM_READ = 1,
@@ -2452,8 +2369,6 @@ int gv_rbac_init_defaults(GV_RBACManager *mgr);
 int gv_rbac_save(const GV_RBACManager *mgr, const char *filepath);
 GV_RBACManager *gv_rbac_load(const char *filepath);
 
-/* MMR Reranking */
-
 typedef struct {
     float lambda;
     int distance_type;
@@ -2469,8 +2384,6 @@ typedef struct {
 void gv_mmr_config_init(GV_MMRConfig *config);
 int gv_mmr_rerank(const float *query, size_t dimension, const float *candidates, const size_t *candidate_indices, const float *candidate_distances, size_t candidate_count, size_t k, const GV_MMRConfig *config, GV_MMRResult *results);
 int gv_mmr_search(const void *db, const float *query, size_t dimension, size_t k, size_t oversample, const GV_MMRConfig *config, GV_MMRResult *results);
-
-/* Custom Ranking */
 
 typedef struct GV_RankExpr GV_RankExpr;
 
@@ -2490,8 +2403,6 @@ GV_RankExpr *gv_rank_expr_create_weighted(size_t n, const char **signal_names, c
 double gv_rank_expr_eval(const GV_RankExpr *expr, float vector_score, const GV_RankSignal *signals, size_t signal_count);
 void gv_rank_expr_destroy(GV_RankExpr *expr);
 int gv_rank_search(const void *db, const float *query, size_t dimension, size_t k, size_t oversample, int distance_type, const GV_RankExpr *expr, const GV_RankSignal *per_vector_signals, size_t signal_stride, GV_RankedResult *results);
-
-/* Advanced Quantization */
 
 typedef enum { GV_QUANT_BINARY = 0, GV_QUANT_TERNARY = 1, GV_QUANT_2BIT = 2, GV_QUANT_4BIT = 3, GV_QUANT_8BIT = 4 } GV_QuantType;
 typedef enum { GV_QUANT_SYMMETRIC = 0, GV_QUANT_ASYMMETRIC = 1 } GV_QuantMode;
@@ -2516,8 +2427,6 @@ int gv_quant_codebook_save(const GV_QuantCodebook *cb, const char *path);
 GV_QuantCodebook *gv_quant_codebook_load(const char *path);
 void gv_quant_codebook_destroy(GV_QuantCodebook *cb);
 float gv_quant_memory_ratio(const GV_QuantCodebook *cb, size_t dimension);
-
-/* Full-Text Search */
 
 typedef enum { GV_FT_ENGLISH = 0, GV_FT_GERMAN = 1, GV_FT_FRENCH = 2, GV_FT_SPANISH = 3, GV_FT_ITALIAN = 4, GV_FT_PORTUGUESE = 5, GV_FT_AUTO = 6 } GV_FTLanguage;
 
@@ -2579,8 +2488,6 @@ char *db_text_highlight(const GV_Database *db, size_t id, const char *query, con
 int hybrid_search_opts(GV_HybridSearcher *searcher, const float *query_vector, const char *query_text, size_t k, const GV_TextSearchOptions *opts, const char *filter_expr, GV_HybridResult *results, void *stats);
 uint64_t db_compaction_epoch(const GV_Database *db);
 
-/* ONNX Model Serving */
-
 typedef struct {
     const char *model_path;
     int num_threads;
@@ -2608,8 +2515,6 @@ GV_ONNXTensor gv_onnx_tensor_create(const size_t *shape, size_t ndim);
 void gv_onnx_tensor_destroy(GV_ONNXTensor *tensor);
 int gv_onnx_get_input_info(const GV_ONNXModel *model, size_t *input_count, char ***input_names);
 int gv_onnx_get_output_info(const GV_ONNXModel *model, size_t *output_count, char ***output_names);
-
-/* Agentic Interfaces */
 
 typedef enum { GV_AGENT_QUERY = 0, GV_AGENT_TRANSFORM = 1, GV_AGENT_PERSONALIZE = 2 } GV_AgentType;
 
@@ -2643,8 +2548,6 @@ GV_AgentResult *gv_agent_personalize(GV_Agent *agent, const char *query, const c
 void gv_agent_free_result(GV_AgentResult *result);
 void gv_agent_set_schema_hint(GV_Agent *agent, const char *schema_json);
 
-/* MUVERA Encoder */
-
 typedef struct {
     size_t token_dimension;
     size_t num_projections;
@@ -2663,8 +2566,6 @@ size_t gv_muvera_output_dimension(const GV_MuveraEncoder *enc);
 int gv_muvera_encode_batch(const GV_MuveraEncoder *enc, const float **token_sets, const size_t *token_counts, size_t batch_size, float *outputs);
 int gv_muvera_save(const GV_MuveraEncoder *enc, const char *path);
 GV_MuveraEncoder *gv_muvera_load(const char *path);
-
-/* Enterprise SSO */
 
 typedef enum { GV_SSO_OIDC = 0, GV_SSO_SAML = 1 } GV_SSOProvider;
 
@@ -2710,8 +2611,6 @@ GV_SSOToken *gv_sso_refresh_token(GV_SSOManager *mgr, const char *refresh_token)
 void gv_sso_free_token(GV_SSOToken *token);
 int gv_sso_has_group(const GV_SSOToken *token, const char *group);
 
-/* Tiered Multitenancy */
-
 typedef enum { GV_TIER_SHARED = 0, GV_TIER_DEDICATED = 1, GV_TIER_PREMIUM = 2 } GV_TenantTier;
 
 typedef struct {
@@ -2755,8 +2654,6 @@ size_t gv_tiered_tenant_count(const GV_TieredManager *mgr);
 int gv_tiered_save(const GV_TieredManager *mgr, const char *path);
 GV_TieredManager *gv_tiered_load(const char *path);
 
-/* Integrated Inference */
-
 typedef struct {
     const char *embed_provider;
     const char *api_key;
@@ -2785,8 +2682,6 @@ int gv_inference_search_filtered(GV_InferenceEngine *eng, const char *query_text
 int gv_inference_upsert(GV_InferenceEngine *eng, size_t index, const char *text, const char *metadata_json);
 void gv_inference_free_results(GV_InferenceResult *results, size_t count);
 
-/* JSON Path Indexing */
-
 typedef enum { GV_JSON_PATH_STRING = 0, GV_JSON_PATH_INT = 1, GV_JSON_PATH_FLOAT = 2, GV_JSON_PATH_BOOL = 3 } GV_JSONPathType;
 
 typedef struct {
@@ -2808,8 +2703,6 @@ int gv_json_index_lookup_float_range(const GV_JSONPathIndex *idx, const char *pa
 size_t gv_json_index_count(const GV_JSONPathIndex *idx, const char *path);
 int gv_json_index_save(const GV_JSONPathIndex *idx, const char *path_file);
 GV_JSONPathIndex *gv_json_index_load(const char *path_file);
-
-/* Change Data Capture */
 
 typedef enum { GV_CDC_INSERT = 1, GV_CDC_UPDATE = 2, GV_CDC_DELETE = 4, GV_CDC_SNAPSHOT = 8, GV_CDC_ALL = 15 } GV_CDCEventType;
 
@@ -2844,8 +2737,6 @@ int gv_cdc_publish(GV_CDCStream *stream, const GV_CDCEvent *event);
 int gv_cdc_subscribe(GV_CDCStream *stream, uint32_t event_mask, void *callback, void *user_data);
 int gv_cdc_unsubscribe(GV_CDCStream *stream, int subscriber_id);
 
-/* Attach CDC / webhook sinks to a database so mutations emit change events.
- * (Declared here, after both opaque typedefs are known.) */
 void gv_db_set_bulk_load(GV_Database *db, int on);
 void gv_db_set_cdc_stream(GV_Database *db, GV_CDCStream *stream);
 GV_CDCStream *gv_db_get_cdc_stream(const GV_Database *db);
@@ -2855,8 +2746,6 @@ int gv_cdc_poll(GV_CDCStream *stream, GV_CDCCursor *cursor, GV_CDCEvent *events,
 GV_CDCCursor gv_cdc_get_cursor(const GV_CDCStream *stream);
 GV_CDCCursor gv_cdc_cursor_from_sequence(uint64_t seq);
 size_t gv_cdc_pending_count(const GV_CDCStream *stream, const GV_CDCCursor *cursor);
-
-/* Embedded/Edge Mode */
 
 typedef enum { GV_EMBEDDED_FLAT = 0, GV_EMBEDDED_HNSW = 1, GV_EMBEDDED_LSH = 2 } GV_EmbeddedIndexType;
 
@@ -2891,8 +2780,6 @@ int gv_embedded_save(const GV_EmbeddedDB *db, const char *path);
 GV_EmbeddedDB *gv_embedded_load(const char *path);
 int gv_embedded_compact(GV_EmbeddedDB *db);
 
-/* Conditional Updates */
-
 typedef enum { GV_COND_VERSION_EQ = 0, GV_COND_VERSION_LT = 1, GV_COND_METADATA_EQ = 2, GV_COND_METADATA_EXISTS = 3, GV_COND_METADATA_NOT_EXISTS = 4, GV_COND_NOT_DELETED = 5 } GV_ConditionType;
 
 typedef struct {
@@ -2918,8 +2805,6 @@ int gv_cond_delete(GV_CondManager *mgr, size_t index, const GV_Condition *condit
 uint64_t gv_cond_get_version(const GV_CondManager *mgr, size_t index);
 int gv_cond_batch_update(GV_CondManager *mgr, const size_t *indices, const float **vectors, const GV_Condition **conditions, const size_t *condition_counts, size_t batch_size, int *results);
 int gv_cond_migrate_embedding(GV_CondManager *mgr, size_t index, const float *new_embedding, size_t dimension, uint64_t expected_version);
-
-/* Time Travel */
 
 typedef struct {
     size_t max_versions;
@@ -2951,8 +2836,6 @@ int gv_tt_list_versions(const GV_TimeTravelManager *mgr, GV_VersionEntry *out, s
 int gv_tt_gc(GV_TimeTravelManager *mgr);
 int gv_tt_save(const GV_TimeTravelManager *mgr, const char *path);
 GV_TimeTravelManager *gv_tt_load(const char *path);
-
-/* Multimodal Storage */
 
 typedef enum { GV_MEDIA_IMAGE = 0, GV_MEDIA_AUDIO = 1, GV_MEDIA_VIDEO = 2, GV_MEDIA_DOCUMENT = 3, GV_MEDIA_BLOB = 4 } GV_MediaType;
 
@@ -2990,8 +2873,6 @@ size_t gv_media_total_size(const GV_MediaStore *store);
 int gv_media_save_index(const GV_MediaStore *store, const char *path);
 GV_MediaStore *gv_media_load_index(const char *index_path, const char *storage_dir);
 
-/* SQL Interface */
-
 typedef struct {
     size_t *indices;
     float *distances;
@@ -3010,8 +2891,6 @@ int gv_sql_execute(GV_SQLEngine *eng, const char *query, GV_SQLResult *result);
 void gv_sql_free_result(GV_SQLResult *result);
 const char *gv_sql_last_error(const GV_SQLEngine *eng);
 int gv_sql_explain(GV_SQLEngine *eng, const char *query, char *plan, size_t plan_size);
-
-/* Phased Ranking Pipeline */
 
 typedef enum { GV_PHASE_ANN = 0, GV_PHASE_RERANK_EXPR = 1, GV_PHASE_RERANK_MMR = 2, GV_PHASE_RERANK_CALLBACK = 3, GV_PHASE_FILTER = 4 } GV_PhaseType;
 
@@ -3058,8 +2937,6 @@ int gv_pipeline_execute(GV_Pipeline *pipe, const float *query, size_t dimension,
 int gv_pipeline_get_stats(const GV_Pipeline *pipe, GV_PipelineStats *stats);
 void gv_pipeline_free_stats(GV_PipelineStats *stats);
 
-/* Learned Sparse Index */
-
 typedef struct {
     size_t vocab_size;
     size_t max_nonzeros;
@@ -3092,8 +2969,6 @@ int gv_ls_get_stats(const GV_LearnedSparseIndex *idx, GV_LearnedSparseStats *sta
 size_t gv_ls_count(const GV_LearnedSparseIndex *idx);
 int gv_ls_save(const GV_LearnedSparseIndex *idx, const char *path);
 GV_LearnedSparseIndex *gv_ls_load(const char *path);
-
-/* Graph Database */
 
 typedef enum { GV_PROP_NULL = 0, GV_PROP_STRING, GV_PROP_INT64, GV_PROP_FLOAT64, GV_PROP_BOOL, GV_PROP_BLOB } GV_PropType;
 typedef struct {
@@ -3210,8 +3085,6 @@ int gv_graph_wal_attach(GV_GraphDB *g, const char *snapshot_path);
 int gv_graph_wal_checkpoint(GV_GraphDB *g);
 uint64_t gv_graph_version(const GV_GraphDB *g);
 
-/* Knowledge Graph */
-
 typedef struct GV_KnowledgeGraph GV_KnowledgeGraph;
 
 typedef struct GV_KGProp {
@@ -3294,7 +3167,6 @@ void gv_kg_config_init(GV_KGConfig *config);
 GV_KnowledgeGraph *gv_kg_create(const GV_KGConfig *config);
 void gv_kg_destroy(GV_KnowledgeGraph *kg);
 
-/* ---- cypher (query language over the knowledge graph) ---- */
 typedef struct {
     char **column_names;
     size_t column_count;
@@ -3313,7 +3185,6 @@ const char *gv_cypher_last_error(const GV_CypherEngine *eng);
 
 const GV_GraphDB *kg_graph(const GV_KnowledgeGraph *kg);
 
-/* ---- graph algorithms ---- */
 typedef struct {
     uint64_t *node_ids;
     double   *scores;
@@ -3380,7 +3251,6 @@ int graph_maximal_independent_set(const GV_GraphDB *g, GV_GraphNodeScores *out);
 int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters, const double *weights, uint64_t seed, GV_GraphEmbeddings *out);
 int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len, double p, double q, uint64_t seed, uint64_t **out_walks, size_t *out_num_walks, size_t *out_walk_len);
 
-/* ---- object stores and the cold index ---- */
 typedef struct GV_ObjectStore GV_ObjectStore;
 typedef struct {
     const char *endpoint;
@@ -3723,19 +3593,7 @@ def _discover_repo_roots(here: Path) -> list[Path]:
 
 
 def _load_lib() -> "FFIType.CData":
-    """Load the GigaVector shared library.
-
-    Searches for the platform shared library in the following locations (in order):
-    1. ``GIGAVECTOR_LIB`` env override
-    2. Packaged alongside this module
-    3. Repository build outputs (development builds)
-
-    Returns:
-        CFFI library handle for calling C functions.
-
-    Raises:
-        FileNotFoundError: If the library is not found in any location.
-    """
+    """Load the library from ``GIGAVECTOR_LIB``, else beside this module, else the repository's build output."""
     here = Path(__file__).resolve().parent
 
     env_lib = os.environ.get("GIGAVECTOR_LIB")

@@ -391,12 +391,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_exception("stats_failed", e)
 
     def _handle_profiler_run(self) -> None:
-        """Run the nested e2e op profiler against a throwaway db and return the
-        aggregated per-scope stats (inclusive/self/min/max time + allocator
-        deltas) plus a flat span list for the flamegraph. Never touches the live
-        collection.
-
-        Query params: n, dim, queries, index (FLAT/HNSW/DISKANN/...)."""
+        """Profile a throwaway database (query: n, dim, queries, index); return per-scope totals and spans."""
         import random
 
         from gigavector._core import (

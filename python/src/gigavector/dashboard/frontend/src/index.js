@@ -1,6 +1,5 @@
 const API = window.location.origin;
 
-// Design tokens from style.css, so canvas drawing matches the CSS theme.
 const cssToken = (name) =>
   getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const T = {
@@ -21,8 +20,6 @@ const T = {
 };
 const CHART_FONT = '11px "IBM Plex Sans", sans-serif';
 
-// Size for a canvas: fills its .chart-body when it has one, otherwise the
-// parent's width at a fixed fallback height.
 function canvasBox(canvas, fallbackH, padX = 0) {
   const p = canvas.parentElement;
   if (p.classList.contains("chart-body")) {
@@ -33,7 +30,6 @@ function canvasBox(canvas, fallbackH, padX = 0) {
 const CHART_FONT_MONO = '11px "IBM Plex Mono", monospace';
 
 
-// utils
 
 /** First five components of a vector at 4 decimals, e.g. "[0.1000, -0.2000, ...]". */
 function vectorPreview(data) {
@@ -57,7 +53,6 @@ function jsonHighlight(obj) {
   );
 }
 
-// api wrapper
 
 let activeCollection = "";
 
@@ -198,10 +193,6 @@ document.querySelectorAll(".tabs").forEach((tabs) => {
 
 let refreshTimer = null;
 
-// ---- Server stats ----------------------------------------------------------
-// /api/detailed-stats reports search latency as a histogram (per-bucket counts
-// with upper boundaries in microseconds), memory as a breakdown and health as
-// an int. Older builds sent plain numbers, so both shapes are accepted.
 const HEALTH_NAMES = { 0: "healthy", "-1": "degraded", "-2": "unhealthy" };
 function healthName(v) {
   if (typeof v === "number") return HEALTH_NAMES[v] || "unknown";
@@ -244,9 +235,9 @@ function setText(id, text) {
   if (el) el.textContent = text;
 }
 
-// ---- Overview state --------------------------------------------------------
 const OV_INTERVAL_S = 2.5;
-const OV_MAX_SAMPLES = 360; // 15 minutes
+/** 15 minutes. */
+const OV_MAX_SAMPLES = 360;
 const ov = {
   qps: [],
   ips: [],
@@ -313,7 +304,6 @@ async function refreshOverview() {
   setText("side-version", I.version ? `Version ${I.version}` : "");
   setText("ov-subtitle", `${I.index_type || "Unknown"} index, ${I.dimension ?? "?"} dimensions`);
 
-  // KPIs
   const count = I.vector_count ?? H.vector_count ?? S.total_vectors ?? 0;
   setText("kpi-vectors", count.toLocaleString());
   if (D && D.deleted) {
@@ -335,7 +325,6 @@ async function refreshOverview() {
   );
   const lastLat = [...ov.lat].reverse().find((v) => v != null);
   setText("kpi-lat", lastLat != null ? fmtMs(lastLat) : "-");
-  // Percentiles come from histogram buckets, so report the bucket bound.
   const p95 = D ? histPercentile(D.hist, 0.95) : null;
   setText(
     "kpi-lat-sub",
@@ -550,8 +539,6 @@ document.querySelectorAll("[data-ov-range]").forEach((b) =>
   }),
 );
 
-// Redraw a canvas whenever its .chart-body changes size (view shown, window
-// resized, table view opened).
 const chartRedraw = {
   "traffic-chart": drawTraffic,
   "latency-hist": () => {},
@@ -688,7 +675,6 @@ async function addVector() {
   }
 }
 
-// scatter plot vis
 
 let vizData = null;
 async function runVisualization() {
@@ -798,9 +784,6 @@ function randomProject(data) {
   });
 }
 
-// Vector fingerprint: one column per component on a diverging scale (blue for
-// negative, gray at zero, red for positive), normalized to the vector's own
-// largest magnitude. Lets two vectors be compared by shape at a glance.
 const FP_NEG = [57, 135, 229],
   FP_MID = [56, 56, 53],
   FP_POS = [230, 103, 103];
@@ -825,14 +808,11 @@ function fingerprintCanvas(vec, w, h) {
       a = Math.min(1, Math.abs(t));
     const rgb = FP_MID.map((m, j) => Math.round(m + (pole[j] - m) * a));
     ctx.fillStyle = `rgb(${rgb})`;
-    // Columns overlap by a pixel so wide vectors do not show seams.
     ctx.fillRect(Math.floor(i * cw), 0, Math.ceil(cw) + 1, c.height);
   }
   return c;
 }
 
-// k nearest neighbors of point idx by cosine similarity in the original space
-// (not the 2D projection), over the loaded sample. Cached per point.
 function vizNeighbors(idx, k) {
   const cache = vizData.nbrCache || (vizData.nbrCache = new Map());
   if (cache.has(idx)) return cache.get(idx);
@@ -852,9 +832,6 @@ function vizNeighbors(idx, k) {
   return out;
 }
 
-// Categorical slots validated (all pairs, normal + CVD, >= 3:1 contrast) against
-// the --chart-surface token. A scatter overlaps every pair, so only three hues pass;
-// further groups fold into a muted "Other" bucket instead of a generated hue.
 const VIZ_PALETTE = [T.s1, T.s2, T.s3];
 const VIZ_OTHER_COLOR = T.other;
 const VIZ_DEFAULT_COLOR = T.s1;
@@ -864,8 +841,6 @@ const VIZ_AXIS = T.axis;
 const VIZ_INK_PRIMARY = T.ink;
 const VIZ_INK_SECONDARY = T.ink2;
 
-// Populate the "Color by" dropdown: keep the fixed None / K-means options, then
-// append any metadata keys found, preserving the current selection.
 function populateColorByOptions(metas) {
   const sel = document.getElementById("viz-color");
   if (!sel) return;
@@ -882,8 +857,6 @@ function populateColorByOptions(metas) {
   sel.value = prev === "__cluster__" || sorted.includes(prev) ? prev : "";
 }
 
-// Deterministic k-means (fixed seed) over the raw vectors. Returns an int label
-// per row. Small k and point counts keep this well within interactive budget.
 function kmeansLabels(data, k) {
   const n = data.length;
   if (!n) return [];
@@ -932,10 +905,6 @@ function kmeansLabels(data, k) {
   return labels;
 }
 
-// Group each point by k-means cluster or a metadata field. The three largest
-// groups get a palette slot (largest first, so a group keeps its color as long
-// as it stays in the top three); the rest share "Other". Returns
-// { groups: string[], colors: string[], legend: {label,color,count}[] }.
 function computeVizGroups() {
   const field = (document.getElementById("viz-color") || {}).value || "";
   const raw = vizData.raw,
@@ -975,8 +944,6 @@ function computeVizGroups() {
   };
 }
 
-// Recompute grouping (k-means is not free) and redraw. Hover redraws reuse the
-// cached result instead of re-clustering on every mouse move.
 function recolorScatter() {
   if (!vizData) return;
   vizData.coloring = computeVizGroups();
@@ -1073,7 +1040,6 @@ function drawScatter() {
   }
   const rx = mxX - mnX || 1,
     ry = mxY - mnY || 1;
-  // 4% breathing room so edge points are not clipped by the frame.
   mnX -= rx * 0.04;
   mxX += rx * 0.04;
   mnY -= ry * 0.04;
@@ -1086,7 +1052,6 @@ function drawScatter() {
     return [(x - mnX) * sx + padL, padT + ph - (y - mnY) * sy];
   }
 
-  // Recessive solid hairline grid; 1px lines snapped to the pixel grid.
   ctx.strokeStyle = VIZ_GRID;
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -1119,8 +1084,6 @@ function drawScatter() {
   ctx.fillText(ay, 0, 0);
   ctx.restore();
 
-  // 8px markers with a 2px surface ring so overlapping points stay separable.
-  // "Other" draws first so the named groups sit on top.
   const { colors } = vizData.coloring;
   const order = pts.map((_, i) => i);
   order.sort(
@@ -1144,7 +1107,6 @@ let scatterHovered = -1,
   scatterSelected = -1;
 const vizTooltip = document.getElementById("viz-tooltip");
 
-// Nearest point within 12px: a 24px hit target around an 8px mark.
 function scatterFindNearest(mx, my) {
   if (!vizData || !vizData.pts) return -1;
   const { pts, toS } = document.getElementById("scatter-canvas")._vizMap || {};
@@ -1173,7 +1135,6 @@ function placeVizTooltip(clientX, clientY) {
   vizTooltip.style.top = `${ty}px`;
 }
 
-// Tooltip body built with textContent: metadata values are user data.
 function showPointTooltip(idx, clientX, clientY) {
   const pt = vizData.raw[idx],
     id = vizData.indices[idx];
@@ -1290,8 +1251,6 @@ function drawScatterWithHighlights() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   const { colors } = vizData.coloring;
 
-  // Redraw the emphasized point on top, then ring it: hover in secondary ink,
-  // selection in primary ink with a wider gap.
   const ring = (i, r, color, width) => {
     const [sx, sy] = toS(pts[i][0], pts[i][1]);
     ctx.beginPath();
@@ -1307,8 +1266,6 @@ function drawScatterWithHighlights() {
     ctx.lineWidth = width;
     ctx.stroke();
   };
-  // Hairlines from the selection to its full-dimension neighbors: long lines
-  // mean the projection pulled true neighbors apart.
   if (scatterSelected >= 0 && scatterSelected < pts.length) {
     const [ox, oy] = toS(pts[scatterSelected][0], pts[scatterSelected][1]);
     ctx.strokeStyle = VIZ_INK_SECONDARY;
@@ -1370,8 +1327,6 @@ scatterCanvas.addEventListener("click", function (e) {
   const idx = scatterFindNearest(e.clientX - rect.left, e.clientY - rect.top);
   if (idx >= 0 || scatterSelected >= 0) selectScatterPoint(idx);
 });
-// Keyboard: arrows step through points left-to-right, Enter/Space selects,
-// Escape clears. The tooltip follows the focused point.
 scatterCanvas.addEventListener("keydown", function (e) {
   if (!this._vizMap || !vizData || !vizData.pts.length) return;
   const { pts, toS } = this._vizMap;
@@ -1404,7 +1359,6 @@ document.getElementById("viz-table-body")?.addEventListener("click", (e) => {
   if (tr) selectScatterPoint(+tr.dataset.idx);
 });
 
-// similarlty graph
 
 let graphNodes = [],
   graphEdges = [],
@@ -1531,16 +1485,16 @@ function showGraphDetail(idx) {
   body.innerHTML = html;
 }
 
-// Force simulation tuning constants
-const SIM_REPULSION = 4000; // node-node charge repulsion strength
-const SIM_GE_REPULSION = 3000; // graph explorer repulsion (fewer, denser nodes)
-const SIM_SPRING_LEN = 80; // spring rest length in px
-const SIM_SPRING_K = 0.04; // spring stiffness
-const SIM_GRAVITY = 0.001; // pull toward canvas center
-const SIM_DAMPING = 0.85; // velocity damping per tick
-const SIM_MAX_ITERS = 250; // similarity graph tick budget
-const SIM_GE_MAX_ITERS = 200; // graph explorer tick budget
-const SIM_NODE_MARGIN = 24; // keep nodes this far from canvas edges (px)
+/** Force simulation of the similarity graph and of the graph explorer (GE): lengths in px, iterations in ticks. */
+const SIM_REPULSION = 4000;
+const SIM_GE_REPULSION = 3000;
+const SIM_SPRING_LEN = 80;
+const SIM_SPRING_K = 0.04;
+const SIM_GRAVITY = 0.001;
+const SIM_DAMPING = 0.85;
+const SIM_MAX_ITERS = 250;
+const SIM_GE_MAX_ITERS = 200;
+const SIM_NODE_MARGIN = 24;
 
 function simGraph() {
   const canvas = document.getElementById("graph-canvas");
@@ -1569,7 +1523,6 @@ function simGraph() {
       for (const nb of getNodeNeighbors(graphSelected)) highlightIds.add(nb.id);
     }
 
-    // Edges
     for (const e of graphEdges) {
       const a = graphNodes.find((n) => n.id === e.from),
         b = graphNodes.find((n) => n.id === e.to);
@@ -1593,7 +1546,6 @@ function simGraph() {
     }
     ctx.globalAlpha = 1;
 
-    // Nodes
     for (let i = 0; i < graphNodes.length; i++) {
       const n = graphNodes[i];
       const isHov = i === graphHovered,
@@ -1601,7 +1553,6 @@ function simGraph() {
       const inHL = highlightIds.has(n.id);
       ctx.globalAlpha = hovNode || selNode ? (inHL ? 1 : 0.2) : 1;
       const r = n.depth === 0 ? 7 : 5;
-      // Selected outer ring
       if (isSel) {
         ctx.beginPath();
         ctx.arc(n.x, n.y, r + 4, 0, Math.PI * 2);
@@ -1609,7 +1560,6 @@ function simGraph() {
         ctx.lineWidth = 2;
         ctx.stroke();
       }
-      // Hover ring
       if (isHov && !isSel) {
         ctx.beginPath();
         ctx.arc(n.x, n.y, r + 4, 0, Math.PI * 2);
@@ -1717,7 +1667,6 @@ function simGraph() {
   });
 }
 
-// search
 
 function renderSearchResults(r, tbodyId, metaId, tableId, emptyId) {
   const tbody = document.getElementById(tbodyId),
@@ -1830,7 +1779,6 @@ async function doRangeSearch() {
   }
 }
 
-// console UI section
 
 async function consoleSend() {
   const method = document.getElementById("con-method").value,
@@ -1893,7 +1841,6 @@ document.getElementById("con-url").addEventListener("keydown", (e) => {
   if (e.key === "Enter") consoleSend();
 });
 
-// chart primitives
 
 function prepCanvas(canvas, w, h) {
   const dpr = window.devicePixelRatio || 1;
@@ -1912,9 +1859,6 @@ function fmtAgo(sec) {
   return `${Math.round(sec / 60)} min ago`;
 }
 
-// Hover for canvas charts: the chart stores a hitTest(x) -> {index, x, lines}
-// on canvas._hit; the shared handler redraws with the hover index and shows
-// the tooltip. Installed once per canvas.
 function ensureChartHover(canvas) {
   if (canvas._hoverBound) return;
   canvas._hoverBound = true;
@@ -1965,8 +1909,6 @@ function drawLineChart(canvas, data, opts = {}) {
     canvas._hit = null;
     return;
   }
-  // Magnitudes: anchor at zero and round the top so noise does not read as
-  // a swing.
   const mn = Math.min(0, ...vals),
     ax = niceAxis(Math.max(...vals) * 1.1 - mn),
     mx = mn + ax.max;
@@ -1983,7 +1925,6 @@ function drawLineChart(canvas, data, opts = {}) {
     ctx.textAlign = "right";
     ctx.fillText((mx - ax.step * i).toFixed(ax.digits), pad.l - 8, y + 4);
   }
-  // The window is always the full span; short histories sit at the right.
   const slots = opts.spanSec && opts.intervalSec ? Math.round(opts.spanSec / opts.intervalSec) : data.length;
   const offset = Math.max(0, slots - data.length);
   const X = (i) => pad.l + (pw * (i + offset)) / Math.max(1, slots - 1);
@@ -1996,7 +1937,6 @@ function drawLineChart(canvas, data, opts = {}) {
     ctx.fillText("now", pad.l + pw, h - 6);
   }
   const color = opts.color || T.s1;
-  // Area then line, breaking at gaps (null samples).
   const runs = [];
   let run = [];
   data.forEach((v, i) => {
@@ -2031,7 +1971,6 @@ function drawLineChart(canvas, data, opts = {}) {
       ctx.fill();
     }
   }
-  // Crosshair for the hovered sample.
   const hi = canvas._hoverIdx;
   if (hi != null && hi >= 0 && hi < data.length) {
     const x = Math.round(X(hi)) + 0.5;
@@ -2227,7 +2166,6 @@ function drawGauge(canvas, value, max, opts = {}) {
   }
 }
 
-// monitoring
 
 const monRing = { qps: [], ips: [], latency: [], mem: [], lastHist: null };
 
@@ -2282,7 +2220,6 @@ async function refreshMonitoring() {
   document.getElementById("mon-detail-json").innerHTML = jsonHighlight(r.data);
 }
 
-// SQL console
 
 async function runSQL() {
   const query = document.getElementById("sql-input").value.trim();
@@ -2348,7 +2285,6 @@ document.getElementById("sql-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) runSQL();
 });
 
-//  backup & restore section
 
 async function createBackup() {
   const path = document.getElementById("bk-path").value.trim();
@@ -2569,7 +2505,6 @@ function resetImport() {
 }
 
 async function loadNamespaces() {
-  // namespaces
   const r = await apiCall("/api/namespaces");
   const tbody = document.getElementById("ns-tbody");
   const empty = document.getElementById("ns-empty");
@@ -2638,7 +2573,6 @@ async function nsInfo(name) {
   el.innerHTML = jsonHighlight(r.data);
 }
 
-//  graph UI
 
 let geNodes = [],
   geEdges = [],
@@ -2839,10 +2773,8 @@ function simGraphExplorer() {
 }
 
 async function loadCollections() {
-  //  collections
   const r = await apiCall("/api/collections");
   const picker = document.getElementById("collectionPicker");
-  // keep first option (Default)
   while (picker.options.length > 1) picker.remove(1);
   if (r.ok && r.data.collections) {
     r.data.collections.forEach((c) => {
@@ -2864,7 +2796,6 @@ document
 loadCollections();
 
 async function loadCluster() {
-  // cluster
   const r = await apiCall("/api/cluster/info");
   if (r.ok) {
     document.getElementById("cl-nodes").textContent = r.data.total_nodes;
@@ -2912,7 +2843,6 @@ async function loadCluster() {
   }
 }
 
-// profiler
 
 let profSpans = null;
 let profFocus = null;
@@ -3112,7 +3042,6 @@ async function runProfiler() {
   }
 }
 
-// navigation/ routing
 
 const viewHooks = {
   monitoring: () => {

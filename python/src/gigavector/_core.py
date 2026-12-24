@@ -261,7 +261,8 @@ class _Closeable:
         self.close()
 
     def __del__(self) -> None:
-        if self._pid == os.getpid():    # threads that close() joins do not exist in a forked child
+        """Close, unless in a forked child, where the threads that close() joins do not exist."""
+        if self._pid == os.getpid():
             self.close()
 
 
@@ -735,23 +736,23 @@ def _copy_vector(vec_ptr: CData) -> Vector:
         return Vector(data=[], metadata={})
 
 
-_HIT = struct.Struct("@PPifN")     # GV_SearchResult
-_HIT_TEXT = 256                    # first guess at the metadata bytes of one hit
-_HIT_CHUNK = 1024                  # hits copied per C call
+_GV_SEARCH_RESULT = struct.Struct("@PPifN")
+_HIT_TEXT_GUESS = 256
+_HITS_PER_CALL = 1024
 _raw_new = ffi.new_allocator(should_clear_after_alloc=False)
 
 
 def _copy_hits(results: CData, n: int, dimension: int) -> list[SearchHit | None]:
     """Copy ``GV_SearchResult[n]``; None in place of a hit without a dense vector."""
     out: list[SearchHit | None] = []
-    for at in range(0, n, _HIT_CHUNK):
-        _copy_hit_chunk(results + at, min(_HIT_CHUNK, n - at), dimension, out)
+    for at in range(0, n, _HITS_PER_CALL):
+        _copy_hit_chunk(results + at, min(_HITS_PER_CALL, n - at), dimension, out)
     return out
 
 
 def _copy_hit_chunk(results: CData, n: int, dimension: int, out: list[SearchHit | None]) -> None:
     """Append ``GV_SearchResult[n]`` to ``out``, fetched in one C call."""
-    vectors, pairs, cap = _raw_new("float[]", n * dimension), _raw_new("int[]", n), n * _HIT_TEXT
+    vectors, pairs, cap = _raw_new("float[]", n * dimension), _raw_new("int[]", n), n * _HIT_TEXT_GUESS
     text = _raw_new("char[]", cap)
     used = lib.gv_search_results_pack(results, n, dimension, vectors, pairs, text, cap)
     if used > cap:
@@ -763,7 +764,7 @@ def _copy_hit_chunk(results: CData, n: int, dimension: int, out: list[SearchHit 
         out.extend(_copy_hit(results[i]) for i in range(n))
         return
     data, width, at = ffi.buffer(vectors), dimension * 4, 0
-    rows = _HIT.iter_unpack(ffi.buffer(results, n * _HIT.size))
+    rows = _GV_SEARCH_RESULT.iter_unpack(ffi.buffer(results, n * _GV_SEARCH_RESULT.size))
     for i, (count, (_, _, _, distance, slot)) in enumerate(zip(ffi.unpack(pairs, n), rows)):
         if count < 0:
             out.append(_copy_hit(results[i]))
@@ -2585,15 +2586,7 @@ class MemoryLayerConfig:
 
 
 def _create_c_metadata(meta: Optional[MemoryMetadata], keep: list) -> CData:
-    """Convert Python MemoryMetadata to C structure.
-
-    Args:
-        meta: Python memory metadata object, or None.
-        keep: Receives the buffers the structure points into.
-
-    Returns:
-        CFFI pointer to GV_MemoryMetadata, or ffi.NULL if meta is None.
-    """
+    """GV_MemoryMetadata for ``meta``, ffi.NULL for None; ``keep`` receives the buffers it points into."""
     if meta is None:
         return ffi.NULL
 
@@ -2624,14 +2617,7 @@ def _create_c_metadata(meta: Optional[MemoryMetadata], keep: list) -> CData:
 
 
 def _copy_memory_metadata(c_meta_ptr: CData) -> Optional[MemoryMetadata]:
-    """Copy C memory metadata structure to Python object.
-
-    Args:
-        c_meta_ptr: CFFI pointer to GV_MemoryMetadata structure.
-
-    Returns:
-        Python MemoryMetadata object, or None on error.
-    """
+    """Copy a GV_MemoryMetadata; None on error."""
     if c_meta_ptr == ffi.NULL:
         return None
 
@@ -2665,14 +2651,7 @@ def _copy_memory_metadata(c_meta_ptr: CData) -> Optional[MemoryMetadata]:
 
 
 def _copy_memory_result(c_result_ptr: CData) -> Optional[MemoryResult]:
-    """Copy C memory result structure to Python object.
-
-    Args:
-        c_result_ptr: CFFI pointer to GV_MemoryResult structure.
-
-    Returns:
-        Python MemoryResult object, or None on error.
-    """
+    """Copy a GV_MemoryResult; None on error."""
     if c_result_ptr == ffi.NULL:
         return None
 
@@ -3094,14 +3073,7 @@ class GraphEntity:
     run_id: Optional[str] = None
 
     def _to_c_entity(self, keep: list) -> CData:
-        """Convert to C entity structure.
-
-        Args:
-            keep: Receives the buffers the structure points into.
-
-        Returns:
-            CFFI pointer to GV_GraphEntity structure.
-        """
+        """GV_GraphEntity for this entity; ``keep`` receives the buffers it points into."""
         c_entity = ffi.new("GV_GraphEntity *")
         if self.entity_id:
             c_entity.entity_id = _cstr(self.entity_id, keep)
@@ -3136,14 +3108,7 @@ class GraphRelationship:
     mentions: int = 0
 
     def _to_c_relationship(self, keep: list) -> CData:
-        """Convert to C relationship structure.
-
-        Args:
-            keep: Receives the buffers the structure points into.
-
-        Returns:
-            CFFI pointer to GV_GraphRelationship structure.
-        """
+        """GV_GraphRelationship for this one; ``keep`` receives the buffers it points into."""
         c_rel = ffi.new("GV_GraphRelationship *")
         if self.relationship_id:
             c_rel.relationship_id = _cstr(self.relationship_id, keep)
