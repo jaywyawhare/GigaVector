@@ -815,7 +815,7 @@ int server_start(GV_Server *server) {
 #ifndef MHD_USE_TLS
 #define MHD_USE_TLS MHD_USE_SSL
 #endif
-    unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
+    unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_AUTO;
 
     if ((server->config.tls_cert_pem != NULL) != (server->config.tls_key_pem != NULL)) {
         fprintf(stderr, "[GV_Server] Error: both tls_cert_pem and tls_key_pem are required for HTTPS\n");
