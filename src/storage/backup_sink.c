@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "storage/backup_sink.h"
+#include "core/sim_time.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,8 +13,12 @@
 #include <sys/wait.h>
 #endif
 
-/** @brief Create a directory only this user can enter; @p tmpl ends in XXXXXX and receives its name. 0 or -1. */
-static int make_private_dir(char *tmpl) {
+/**
+ * @brief Create a new directory; @p tmpl ends in XXXXXX and receives its name. 0 or -1.
+ *
+ * Only this user can enter it, except on Windows, where it inherits the access rules of its parent.
+ */
+static int make_staging_dir(char *tmpl) {
 #ifdef _WIN32
     return _mktemp_s(tmpl, strlen(tmpl) + 1) == 0 && _mkdir(tmpl) == 0 ? 0 : -1;
 #else
@@ -26,9 +31,9 @@ int db_backup_to_sink(GV_Database *db, const char *object_name,
     if (!db || !object_name || !sink || !sink->put) return -1;
 
     char dir[] = "/tmp/gv_backup_XXXXXX";
-    if (make_private_dir(dir) != 0) return -1;
-    char path[sizeof(dir) + sizeof("/backup")];
-    snprintf(path, sizeof(path), "%s/backup", dir);
+    if (make_staging_dir(dir) != 0) return -1;
+    char path[2 * sizeof(dir) + 24];
+    snprintf(path, sizeof(path), "%s%s_%llu", dir, strrchr(dir, '/'), (unsigned long long)gv_time_now_ms());
 
     GV_BackupResult *res = backup_create(db, path, options, NULL, NULL);
     int ok = res && res->success;

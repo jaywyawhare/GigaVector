@@ -29,8 +29,9 @@ typedef struct {
 /**
  * @brief Back up a database and hand the artifact to an object-storage sink.
  *
- * Writes a normal backup into a private temporary directory, invokes @p sink to upload it
- * under @p object_name, then removes both. This keeps the (SDK-specific,
+ * Writes a normal backup under a unique file name into a new temporary directory, invokes @p sink
+ * to upload it under @p object_name, then removes both. Only this user can enter the directory,
+ * except on Windows, where it inherits the access rules of its parent. This keeps the (SDK-specific,
  * network) upload out of the core while still letting backups reach the cloud.
  *
  * @param db          Database to back up.

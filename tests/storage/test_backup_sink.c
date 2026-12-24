@@ -17,6 +17,15 @@ static int my_put(void *ctx, const char *obj, const char *path) {
     return gv_test_file_size(path) > 0 ? 0 : 1;
 }
 
+/** @brief Keeps the file name of the last two local copies, newest first. */
+static int name_put(void *ctx, const char *obj, const char *path) {
+    (void)obj;
+    char (*names)[256] = (char (*)[256])ctx;
+    memcpy(names[1], names[0], sizeof(names[0]));
+    snprintf(names[0], sizeof(names[0]), "%s", strrchr(path, '/') + 1);
+    return 0;
+}
+
 #ifndef _WIN32
 /** @brief Succeeds when no other user can reach, or swap, the file at @p path. */
 static int private_put(void *ctx, const char *obj, const char *path) {
@@ -49,6 +58,11 @@ int main(void) {
 
     GV_BackupSink csink = { gv_backup_command_put, (void *)"cp %f /tmp/gv_out_%o" };
     ASSERT(db_backup_to_sink(db, "cloud.bak", NULL, &csink) == 0, "command sink uploads");
+
+    char names[2][256] = {"", ""};
+    GV_BackupSink nsink = { name_put, names };
+    ASSERT(db_backup_to_sink(db, "o", NULL, &nsink) == 0 && db_backup_to_sink(db, "o", NULL, &nsink) == 0, "two backups");
+    ASSERT(strcmp(names[0], names[1]) != 0, "copied into one directory they do not overwrite each other");
 
 #ifndef _WIN32
     char dir[256];
