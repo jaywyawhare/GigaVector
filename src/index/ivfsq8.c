@@ -21,26 +21,16 @@ typedef struct {
     int trained;
 } GV_IVFSQ8Index;
 
-/** @brief Expand @p tmpl's (global or per-dimension) ranges into dim-long offset/step arrays. */
-static int ivfsq8_decode_tables(size_t dim, const GV_ScalarQuantVector *tmpl, float **mn, float **sc) {
-    float *a = (float *)gv_alloc(dim * sizeof(float));
-    float *b = (float *)gv_alloc(dim * sizeof(float));
-    if (!a || !b) { gv_free(a); gv_free(b); return -1; }
-    for (size_t i = 0; i < dim; ++i) {
-        float lo = tmpl->per_dimension ? tmpl->min_vals[i] : tmpl->min_vals[0];
-        float hi = tmpl->per_dimension ? tmpl->max_vals[i] : tmpl->max_vals[0];
-        a[i] = lo;
-        b[i] = (hi - lo) / 255.0f;
-    }
-    *mn = a;
-    *sc = b;
-    return 0;
-}
-
-/** @brief Install @p tmpl as the trained template, rebuilding the decode tables; frees the old one. */
+/** @brief Install @p tmpl as the trained template with its per-dimension decode tables; frees the old one. */
 static int ivfsq8_set_template(GV_IVFSQ8Index *idx, GV_ScalarQuantVector *tmpl) {
-    float *mn = NULL, *sc = NULL;
-    if (ivfsq8_decode_tables(idx->set.dim, tmpl, &mn, &sc) != 0) return -1;
+    float *mn = (float *)gv_alloc(idx->set.dim * sizeof(float));
+    float *sc = (float *)gv_alloc(idx->set.dim * sizeof(float));
+    if (!mn || !sc) { gv_free(mn); gv_free(sc); return -1; }
+    for (size_t i = 0; i < idx->set.dim; ++i) {
+        size_t r = tmpl->per_dimension ? i : 0;
+        mn[i] = tmpl->min_vals[r];
+        sc[i] = (tmpl->max_vals[r] - tmpl->min_vals[r]) / 255.0f;
+    }
     scalar_quant_vector_destroy(idx->scalar_quant_template);
     gv_free(idx->sq_min);
     gv_free(idx->sq_scale);
@@ -80,18 +70,6 @@ static void ivfsq8_set_norm(const GV_IVFSQ8Index *idx, Sq8Code *c) {
 static void ivfsq8_fill(const GV_IVFSQ8Index *idx, const float *data, Sq8Code *c) {
     ivfsq8_encode(idx, data, c->code);
     ivfsq8_set_norm(idx, c);
-}
-
-/** @brief Allocate and fill the payload for @p data; NULL on OOM. */
-static Sq8Code *ivfsq8_code_new(const GV_IVFSQ8Index *idx, const float *data) {
-    Sq8Code *c = (Sq8Code *)gv_alloc(idx->set.code_size);
-    if (c) ivfsq8_fill(idx, data, c);
-    return c;
-}
-
-/** @brief Payload destructor for the entry set. */
-static void ivfsq8_code_free(void *p) {
-    gv_free(p);
 }
 
 typedef struct {
@@ -168,7 +146,7 @@ void *ivfsq8_create(size_t dimension, const GV_IVFSQ8Config *config) {
         idx->config.train_iters = 15;
         idx->config.default_rerank = 200;
     }
-    if (ivf_set_init(&idx->set, dimension, idx->config.nlist, idx->config.use_cosine, ivfsq8_code_free) != 0) {
+    if (ivf_set_init(&idx->set, dimension, idx->config.nlist, idx->config.use_cosine, gv_free) != 0) {
         gv_free(idx);
         return NULL;
     }
@@ -211,8 +189,9 @@ int ivfsq8_insert(void *index, GV_Vector *vector) {
     if (!index || !vector || !vector->data) return -1;
     GV_IVFSQ8Index *idx = (GV_IVFSQ8Index *)index;
     if (!idx->trained || vector->dimension != idx->set.dim) return -1;
-    Sq8Code *code = ivfsq8_code_new(idx, vector->data);
+    Sq8Code *code = (Sq8Code *)gv_alloc(idx->set.code_size);
     if (!code) return -1;
+    ivfsq8_fill(idx, vector->data, code);
     size_t list = ivf_set_assign(&idx->set, idx->set.centroids, vector->data);
     if (ivf_set_add(&idx->set, list, vector, code, idx->set.next_id, 0) != 0) {
         gv_free(code);
@@ -334,7 +313,8 @@ static int ivfsq8_read_scalar_template(FILE *in, GV_ScalarQuantVector **out) {
 
 /** @brief Write an entry's code bytes. */
 static int ivfsq8_payload_write(void *ctx, FILE *out, const GV_IVFEntry *e) {
-    size_t dim = *(const size_t *)ctx;
+    (void)ctx;
+    size_t dim = e->vector->dimension;
     return fwrite(((const Sq8Code *)e->payload)->code, 1, dim, out) == dim ? 0 : -1;
 }
 
@@ -366,11 +346,9 @@ int ivfsq8_save(const void *index, FILE *out, uint32_t version) {
     if (idx->trained) {
         size_t nf = idx->config.nlist * idx->set.dim;
         if (fwrite(idx->set.centroids, sizeof(float), nf, out) != nf) return -1;
-        if (!idx->scalar_quant_template || ivfsq8_write_scalar_template(out, idx->scalar_quant_template) != 0)
-            return -1;
+        if (ivfsq8_write_scalar_template(out, idx->scalar_quant_template) != 0) return -1;
     }
-    size_t dim = idx->set.dim;
-    return ivf_set_save_lists(&idx->set, out, ivfsq8_payload_write, &dim);
+    return ivf_set_save_lists(&idx->set, out, ivfsq8_payload_write, NULL);
 }
 
 int ivfsq8_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
