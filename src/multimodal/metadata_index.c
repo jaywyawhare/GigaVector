@@ -521,18 +521,12 @@ static int metadata_index_build_all(const GV_MetadataIndex *index) {
     return rc;
 }
 
-/** @brief Look up or insert the key=value entry; NULL on OOM. */
-static GV_MetadataKVEntry *metadata_index_find_or_create(GV_MetadataIndex *index, const char *key,
-                                                         const char *value) {
-    GV_MetadataKVEntry *entry = metadata_index_find(index, key, value);
-    return entry != NULL ? entry : metadata_index_insert(index, key, value, gv_id_bitmap_create());
-}
-
 int metadata_index_add(GV_MetadataIndex *index, const char *key, const char *value, size_t vector_index) {
     if (index == NULL || key == NULL || value == NULL) {
         return -1;
     }
-    GV_MetadataKVEntry *entry = metadata_index_find_or_create(index, key, value);
+    GV_MetadataKVEntry *entry = metadata_index_find(index, key, value);
+    if (entry == NULL) entry = metadata_index_insert(index, key, value, gv_id_bitmap_create());
     if (entry == NULL) {
         return -1;
     }
