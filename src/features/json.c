@@ -31,6 +31,7 @@ typedef struct {
     const char *input;
     const char *pos;
     int depth;
+    bool strict;    /**< strings must be valid UTF-8 */
     GV_JsonError error;
 } ParserState;
 
@@ -472,6 +473,20 @@ static int parse_hex4(const char *str, unsigned int *out) {
     return 0;
 }
 
+/** @brief Whether @p text is well-formed UTF-8: no overlong forms, surrogates or values past U+10FFFF. */
+static bool utf8_valid(const char *text) {
+    const unsigned char *s = (const unsigned char *)text;
+    while (*s) {
+        unsigned char c = *s++;
+        if (c < 0x80) continue;
+        int more = c >= 0xC2 && c <= 0xDF ? 1 : (c & 0xF0) == 0xE0 ? 2 : c >= 0xF0 && c <= 0xF4 ? 3 : 0;
+        unsigned char low = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80, high = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+        if (more == 0 || *s < low || *s > high) return false;
+        for (s++; --more > 0; s++) if ((*s & 0xC0) != 0x80) return false;
+    }
+    return true;
+}
+
 static char *parse_string_content(ParserState *state) {
     if (*state->pos != '"') {
         state->error = GV_JSON_ERROR_INVALID_STRING;
@@ -581,6 +596,11 @@ static char *parse_string_content(ParserState *state) {
     state->pos++;
 
     buffer[length] = '\0';
+    if (state->strict && !utf8_valid(buffer)) {
+        gv_free(buffer);
+        state->error = GV_JSON_ERROR_INVALID_STRING;
+        return NULL;
+    }
     return buffer;
 }
 
@@ -955,7 +975,7 @@ static GV_JsonValue *parse_value(ParserState *state) {
     }
 }
 
-GV_JsonValue *gv_json_parse(const char *json_str, GV_JsonError *error) {
+static GV_JsonValue *parse_text(const char *json_str, bool strict, GV_JsonError *error) {
     if (json_str == NULL) {
         if (error) *error = GV_JSON_ERROR_NULL_INPUT;
         return NULL;
@@ -965,6 +985,7 @@ GV_JsonValue *gv_json_parse(const char *json_str, GV_JsonError *error) {
         .input = json_str,
         .pos = json_str,
         .depth = 0,
+        .strict = strict,
         .error = GV_JSON_OK
     };
 
@@ -984,6 +1005,14 @@ GV_JsonValue *gv_json_parse(const char *json_str, GV_JsonError *error) {
     }
 
     return result;
+}
+
+GV_JsonValue *gv_json_parse(const char *json_str, GV_JsonError *error) {
+    return parse_text(json_str, false, error);
+}
+
+GV_JsonValue *gv_json_parse_strict(const char *json_str, GV_JsonError *error) {
+    return parse_text(json_str, true, error);
 }
 
 typedef struct {

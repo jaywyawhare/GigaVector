@@ -52,6 +52,31 @@ static void test_ids_crud(void) {
     done(&c);
 }
 
+static void test_text_is_utf8(void) {
+    static const char *const bad[] = {"\\ud800", "\\udc00", "\\ud800x", "\\udc00\\ud800", "\xff", "\xc0\xaf", "\xe0\x80\x80",
+                                      "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "\xe2\x82", "a\x80"};
+    static const char *const good[] = {"\\ud83d\\ude00", "\xf0\x9f\x98\x80", "\xc3\xa9", "\\u00e9", "\xe2\x82\xac", "\xed\x9f\xbf", "\xf4\x8f\xbf\xbf"};
+    GV_HandlerContext c = fresh(GV_INDEX_TYPE_HNSW);
+    char body[200];
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(body, sizeof(body), "{\"id\":\"a\",\"data\":[1,0],\"metadata\":{\"t\":\"%s\"}}", bad[i]);
+        STEP(&c, "POST /vectors", body, 400, "invalid_json");
+        snprintf(body, sizeof(body), "{\"id\":\"a\",\"data\":[1,0],\"metadata\":{\"%s\":\"t\"}}", bad[i]);
+        STEP(&c, "POST /vectors/upsert", body, 400, "invalid_json");
+        snprintf(body, sizeof(body), "{\"id\":\"%s\",\"data\":[1,0]}", bad[i]);
+        STEP(&c, "POST /vectors", body, 400, "invalid_json");
+    }
+    CHECK(database_count(c.db) == 0);
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        snprintf(body, sizeof(body), "{\"id\":\"g%zu\",\"data\":[1,0],\"metadata\":{\"t\":\"%s\"}}", i, good[i]);
+        STEP(&c, "POST /vectors", body, 201, NULL);
+    }
+    const float v[2] = {5, 5};
+    CHECK(db_add_vector_with_metadata(c.db, v, 2, "t", "old \xff") == 0);
+    STEP(&c, "POST /search", "{\"query\":[5,5],\"k\":1}", 200, "old \xff");
+    done(&c);
+}
+
 static void test_upsert(void) {
     GV_HandlerContext c = fresh(GV_INDEX_TYPE_HNSW);
     STEP(&c, "POST /vectors/upsert", "{\"id\":\"a\",\"data\":[1,0],\"metadata\":{\"t\":\"x\",\"u\":\"1\"}}", 201, "\"created\":1");
@@ -86,7 +111,7 @@ static void test_hostile_ids(void) {
     STEP(&c, "POST /vectors", "{\"id\":7,\"data\":[1,0]}", 400, "invalid_id");
     STEP(&c, "POST /vectors", "{\"id\":\"a\\u0000b\",\"data\":[1,0]}", 400, "invalid_json");
     STEP(&c, "POST /vectors", "{\"id\":\"a\\nb\",\"data\":[1,0]}", 400, "invalid_id");
-    STEP(&c, "POST /vectors", "{\"id\":\"\xff\",\"data\":[1,0]}", 400, "invalid_id");
+    STEP(&c, "POST /vectors", "{\"id\":\"\xff\",\"data\":[1,0]}", 400, "invalid_json");
     STEP(&c, "POST /vectors", "{\"id\":\"a\",\"data\":[1,0],\"metadata\":{\"chunk_id\":\"b\"}}", 400, "reserved");
     STEP(&c, "POST /vectors/get", "{\"ids\":[]}", 400, NULL);
     STEP(&c, "POST /vectors/get", "{\"ids\":[1]}", 400, NULL);
@@ -380,6 +405,7 @@ static void test_concurrent_upserts_and_compaction(void) {
 int main(void) {
     RUN(test_ids_crud);
     RUN(test_upsert);
+    RUN(test_text_is_utf8);
     RUN(test_hostile_ids);
     RUN(test_ids_survive_compaction);
     RUN(test_listing);

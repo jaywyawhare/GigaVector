@@ -549,7 +549,26 @@ void test_number_values(void) {
     PASS();
 }
 
+/** Client text must be UTF-8; stored text and provider replies are taken as they are. */
+void test_strict_strings(void) {
+    TEST("strict strings");
+    static const struct { const char *text; int valid; } cases[] = {
+        {"\"\\ud83d\\ude00 \xc3\xa9\"", 1}, {"{\"\xe2\x82\xac\":1}", 1}, {"\"\"", 1},
+        {"\"\\ud800\"", 0}, {"[\"\\udfff\"]", 0}, {"\"\xff\"", 0}, {"{\"\xc0\xaf\":1}", 0}, {"\"\xe2\x82\"", 0}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        GV_JsonError err = GV_JSON_OK;
+        GV_JsonValue *strict = gv_json_parse_strict(cases[i].text, &err), *lax = gv_json_parse(cases[i].text, NULL);
+        bad += !lax || (strict != NULL) != cases[i].valid || err != (cases[i].valid ? GV_JSON_OK : GV_JSON_ERROR_INVALID_STRING);
+        gv_json_free(strict);
+        gv_json_free(lax);
+    }
+    if (bad) { FAIL("strict strings"); return; }
+    PASS();
+}
+
 int main(void) {
+    test_strict_strings();
     test_number_values();
     test_parse_null();
     test_parse_bool();

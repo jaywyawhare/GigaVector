@@ -506,7 +506,7 @@ GV_JsonValue *rest_parse_body(const GV_HttpRequest *request, GV_JsonError *error
         return NULL;
     }
 
-    return gv_json_parse(request->body, error);
+    return gv_json_parse_strict(request->body, error);
 }
 
 /** @brief Read the optional "distance" name from @p body (default euclidean); -1 when present but unknown. */

@@ -82,6 +82,11 @@ struct GV_JsonValue {
 GV_JsonValue *gv_json_parse(const char *json_str, GV_JsonError *error);
 
 /**
+ * @brief gv_json_parse() for text from clients: also refuses strings that are not valid UTF-8, lone surrogates included.
+ */
+GV_JsonValue *gv_json_parse_strict(const char *json_str, GV_JsonError *error);
+
+/**
  * @brief Get error description string.
  *
  * @param error Error code.

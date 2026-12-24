@@ -30,6 +30,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (value) {
         gv_json_free(value);
     }
+    gv_json_free(gv_json_parse_strict(str, &err));
 
     gv_free(str);
     return 0;
