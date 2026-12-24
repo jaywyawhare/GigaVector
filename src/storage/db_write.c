@@ -356,12 +356,20 @@ int db_validate_slot_locked(const GV_Database *db, size_t vector_index) {
     return vector_index < db_slot_count(db) ? 0 : -1;
 }
 
-/** @brief Account a WAL append result, recording the deferred-fsync owner in @p owed. */
-static int db_log_locked(GV_Database *db, int rc_from_append, GV_WAL **owed) {
-    if (rc_from_append < 0) return -1;
-    __atomic_add_fetch(&db->total_wal_records, 1, __ATOMIC_RELAXED);
+/** @brief Start logging a change: 1 with wal_mutex held and @p mark at the end of the log, 0 when nothing is logged. */
+static int db_log_begin(GV_Database *db, uint64_t *mark) {
+    if (db->wal == NULL || db->wal_replaying) return 0;
+    pthread_mutex_lock(&db->wal_mutex);
+    *mark = wal_mark(db->wal);
+    return 1;
+}
+
+/** @brief Account a WAL append result, recording the deferred-fsync owner in @p owed, and drop wal_mutex; 0 or -1. */
+static int db_log_end(GV_Database *db, int rc_from_append, GV_WAL **owed) {
+    if (rc_from_append >= 0) __atomic_add_fetch(&db->total_wal_records, 1, __ATOMIC_RELAXED);
     if (rc_from_append > 0) *owed = db->wal;
-    return 0;
+    pthread_mutex_unlock(&db->wal_mutex);
+    return rc_from_append < 0 ? -1 : 0;
 }
 
 /** @brief 1 for the IVF index types that have centroid-retrain support (ivf_retrain.c). */
@@ -433,9 +441,7 @@ static int db_insert_item_locked(GV_Database *db, const GV_BatchItem *it, size_t
                                                     it->keys, it->values, it->n_meta)
                     : wal_append_replace_at_deferred(db->wal, (uint64_t)slot, (uint64_t)replaces, it->data,
                                                      it->dimension, it->keys, it->values, it->n_meta);
-        int rc = db_log_locked(db, r, owed);
-        pthread_mutex_unlock(&db->wal_mutex);
-        if (rc != 0) {
+        if (db_log_end(db, r, owed) != 0) {
             GV_LOG_ERROR("db_insert: WAL append failed - insert at slot %zu rolled back", slot);
             (void)db_delete_slot_locked(db, slot);
             db->count += 1;
@@ -964,18 +970,11 @@ int db_delete_vector_by_index_locked(GV_Database *db, size_t vector_index) {
 
     GV_WAL *owed = NULL;
     uint64_t mark = 0;
-    int logged = 0;
-    if (db->wal != NULL && db->wal_replaying == 0) {
-        pthread_mutex_lock(&db->wal_mutex);
-        mark = wal_mark(db->wal);
-        int rc = db_log_locked(db, wal_append_delete_deferred(db->wal, vector_index), &owed);
-        pthread_mutex_unlock(&db->wal_mutex);
-        if (rc != 0) {
-            GV_LOG_ERROR("db_delete_vector_by_index: WAL append (index=%zu) failed - delete not applied",
-                         vector_index);
-            return -1;
-        }
-        logged = 1;
+    int logged = db_log_begin(db, &mark);
+    if (logged && db_log_end(db, wal_append_delete_deferred(db->wal, vector_index), &owed) != 0) {
+        GV_LOG_ERROR("db_delete_vector_by_index: WAL append (index=%zu) failed - delete not applied",
+                     vector_index);
+        return -1;
     }
 
     int status = db_delete_slot_locked(db, vector_index);
@@ -1061,19 +1060,12 @@ int db_update_vector_locked(GV_Database *db, size_t vector_index, const float *n
 
     GV_WAL *owed = NULL;
     uint64_t mark = 0;
-    int logged = 0;
-    if (db->wal != NULL && db->wal_replaying == 0) {
-        pthread_mutex_lock(&db->wal_mutex);
-        mark = wal_mark(db->wal);
-        int rc = db_log_locked(db, wal_append_update_deferred(db->wal, vector_index, new_data,
-                                                              dimension, NULL, NULL, 0), &owed);
-        pthread_mutex_unlock(&db->wal_mutex);
-        if (rc != 0) {
-            GV_LOG_ERROR("db_update_vector: WAL append (index=%zu) failed - update not applied",
-                         vector_index);
-            return -1;
-        }
-        logged = 1;
+    int logged = db_log_begin(db, &mark);
+    if (logged && db_log_end(db, wal_append_update_deferred(db->wal, vector_index, new_data, dimension,
+                                                            NULL, NULL, 0), &owed) != 0) {
+        GV_LOG_ERROR("db_update_vector: WAL append (index=%zu) failed - update not applied",
+                     vector_index);
+        return -1;
     }
 
     if (logged && db->index_type == GV_INDEX_TYPE_IVFDISK) {
@@ -1198,21 +1190,13 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
 
     GV_WAL *owed = NULL;
     uint64_t mark = 0;
-    int logged = 0;
-    if (db->wal != NULL && db->wal_replaying == 0) {
-        const float *vector_data = soa_storage_get_data(rows, vector_index);
-        pthread_mutex_lock(&db->wal_mutex);
-        mark = wal_mark(db->wal);
-        int rc = db_log_locked(db, wal_append_update_deferred(db->wal, vector_index, vector_data,
-                                                              db->dimension, metadata_keys,
-                                                              metadata_values, metadata_count),
-                               &owed);
-        pthread_mutex_unlock(&db->wal_mutex);
-        if (rc != 0) {
-            metadata_free(merged);
-            return -1;
-        }
-        logged = 1;
+    const float *vector_data = db->wal != NULL ? soa_storage_get_data(rows, vector_index) : NULL;
+    int logged = db_log_begin(db, &mark);
+    if (logged && db_log_end(db, wal_append_update_deferred(db->wal, vector_index, vector_data, db->dimension,
+                                                            metadata_keys, metadata_values, metadata_count),
+                             &owed) != 0) {
+        metadata_free(merged);
+        return -1;
     }
 
     if (db->metadata_index != NULL) {
