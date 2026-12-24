@@ -777,6 +777,7 @@ static GV_SearchPool g_pool = { .mu = PTHREAD_MUTEX_INITIALIZER, .work = PTHREAD
 
 static pthread_mutex_t g_pool_run_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_pool_once = PTHREAD_ONCE_INIT;
+static size_t g_pool_refused;
 
 /** @brief Claim and run tasks of the current job; called and returns with g_pool.mu held. */
 static void pool_drain_locked(void) {
@@ -852,25 +853,32 @@ static void pool_start(void) {
 #endif
 }
 
+size_t gv_search_pool_refused(void) { return __atomic_load_n(&g_pool_refused, __ATOMIC_RELAXED); }
+
 void gv_search_pool_run(size_t ntasks, GV_SearchPoolTask fn, void *ctx) {
     if (ntasks == 0 || fn == NULL) return;
     if (ntasks > 1) pthread_once(&g_pool_once, pool_start);
-    if (ntasks == 1 || pthread_mutex_trylock(&g_pool_run_mu) != 0) {
-        for (size_t t = 0; t < ntasks; t++) fn(ctx, t);
+    size_t at = 0;
+    while (at + 1 < ntasks && pthread_mutex_trylock(&g_pool_run_mu) != 0) {
+        if (at == 0) __atomic_fetch_add(&g_pool_refused, 1, __ATOMIC_RELAXED);
+        fn(ctx, at++);
+    }
+    if (at + 1 == ntasks) {
+        fn(ctx, at);
         return;
     }
     pthread_mutex_lock(&g_pool.mu);
     if (g_pool.nthreads == 0 || g_pool.shutdown) {
         pthread_mutex_unlock(&g_pool.mu);
         pthread_mutex_unlock(&g_pool_run_mu);
-        for (size_t t = 0; t < ntasks; t++) fn(ctx, t);
+        for (; at < ntasks; at++) fn(ctx, at);
         return;
     }
     g_pool.fn = fn;
     g_pool.ctx = ctx;
     g_pool.ntasks = ntasks;
-    g_pool.next = 0;
-    g_pool.finished = 0;
+    g_pool.next = at;
+    g_pool.finished = at;
     g_pool.gen++;
     pthread_cond_broadcast(&g_pool.work);
     pool_drain_locked();

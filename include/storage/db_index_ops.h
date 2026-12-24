@@ -120,8 +120,11 @@ int db_metadata_values_copy(const GV_Database *db, const size_t *ids, size_t n,
 
 typedef void (*GV_SearchPoolTask)(void *ctx, size_t task);
 
-/** @brief Run @p ntasks tasks on the shared search worker pool, inline when it is busy. */
+/** @brief Run @p ntasks tasks on the shared search worker pool, inline for as long as it is busy. */
 void gv_search_pool_run(size_t ntasks, GV_SearchPoolTask fn, void *ctx);
+
+/** @brief How many runs have found the pool busy so far. */
+size_t gv_search_pool_refused(void);
 
 #ifdef __cplusplus
 }
