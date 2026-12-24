@@ -1003,9 +1003,24 @@ static const char *saml_find_open_tag(const char *from, const char *local) {
     return NULL;
 }
 
+/** @brief The '>' that ends @p tag, skipping quoted attribute values; NULL when there is none. */
+static const char *saml_tag_end(const char *tag) {
+    char quote = '\0';
+    for (const char *p = tag; *p; p++) {
+        if (quote) {
+            if (*p == quote) quote = '\0';
+        } else if (*p == '"' || *p == '\'') {
+            quote = *p;
+        } else if (*p == '>') {
+            return p;
+        }
+    }
+    return NULL;
+}
+
 static int saml_element_extent(const char *open_tag, const char *local,
                                const char **elem_end) {
-    const char *gt = strchr(open_tag, '>');
+    const char *gt = saml_tag_end(open_tag);
     if (!gt) return -1;
     if (gt > open_tag && gt[-1] == '/') {
         *elem_end = gt + 1;
@@ -1039,7 +1054,7 @@ static int saml_element_extent(const char *open_tag, const char *local,
         }
         if (!found_close) return -1;
         if (nxt && nxt < found_close) {
-            const char *ngt = strchr(nxt, '>');
+            const char *ngt = saml_tag_end(nxt);
             if (!ngt) return -1;
             if (!(ngt > nxt && ngt[-1] == '/')) depth++;
             p = ngt + 1;
@@ -1054,33 +1069,38 @@ static int saml_element_extent(const char *open_tag, const char *local,
     return -1;
 }
 
-/** @brief The '>' that ends @p tag, skipping quoted attribute values; NULL when there is none. */
-static const char *saml_tag_end(const char *tag) {
-    char quote = '\0';
-    for (const char *p = tag; *p; p++) {
-        if (quote) {
-            if (*p == quote) quote = '\0';
-        } else if (*p == '"' || *p == '\'') {
-            quote = *p;
-        } else if (*p == '>') {
-            return p;
+/** @brief Value of the XML attribute of @p tag whose whole name is @p name, with its length; NULL when absent. */
+static const char *saml_tag_attribute(const char *tag, const char *name, size_t *len) {
+    static const char space[] = " \t\r\n";
+    size_t want = strlen(name);
+    const char *p = tag + strcspn(tag, " \t\r\n/>");
+    for (;;) {
+        p += strspn(p, space);
+        const char *key = p;
+        size_t key_len = strcspn(p, " \t\r\n=/><\"'");
+        p += key_len;
+        p += strspn(p, space);
+        if (key_len == 0 || *p != '=') return NULL;
+        p++;
+        p += strspn(p, space);
+        const char *end = *p == '"' || *p == '\'' ? strchr(p + 1, *p) : NULL;
+        if (!end) return NULL;
+        if (key_len == want && memcmp(key, name, want) == 0) {
+            *len = (size_t)(end - p) - 1;
+            return p + 1;
         }
+        p = end + 1;
     }
-    return NULL;
 }
 
 /** @brief Content of the first <Attribute> whose Name is @p name, in any namespace prefix, up to *@p end; NULL when absent. */
 static const char *saml_find_attribute(const char *xml, const char *name, const char **end) {
-    char needle[512];
-    size_t len = (size_t)snprintf(needle, sizeof(needle), "Name=\"%s\"", name);
-    if (len >= sizeof(needle)) return NULL;
     for (const char *p = xml; (p = saml_find_open_tag(p, "Attribute")) != NULL; p++) {
-        const char *gt = strchr(p, '>');
+        size_t len = 0;
+        const char *gt = saml_tag_end(p), *at = saml_tag_attribute(p, "Name", &len);
         if (!gt) return NULL;
-        for (const char *at = p; (at = strstr(at, needle)) != NULL && at < gt; at += len) {
-            if (!isspace((unsigned char)at[-1])) continue;
-            return saml_element_extent(p, "Attribute", end) == 0 ? gt + 1 : NULL;
-        }
+        if (!at || len != strlen(name) || memcmp(at, name, len) != 0) continue;
+        return saml_element_extent(p, "Attribute", end) == 0 ? gt + 1 : NULL;
     }
     return NULL;
 }
@@ -1529,16 +1549,11 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
 
     const char *conditions = saml_find_open_tag(xml, "Conditions");
     if (conditions) {
-        const char *not_before = strstr(conditions, "NotBefore=\"");
-        if (not_before) {
-            not_before += strlen("NotBefore=\"");
-            token->issued_at = gv_parse_xs_datetime(not_before);
-        }
-        const char *not_after = strstr(conditions, "NotOnOrAfter=\"");
-        if (not_after) {
-            not_after += strlen("NotOnOrAfter=\"");
-            token->expires_at = gv_parse_xs_datetime(not_after);
-        }
+        size_t len = 0;
+        const char *not_before = saml_tag_attribute(conditions, "NotBefore", &len);
+        const char *not_after = saml_tag_attribute(conditions, "NotOnOrAfter", &len);
+        if (not_before) token->issued_at = gv_parse_xs_datetime(not_before);
+        if (not_after) token->expires_at = gv_parse_xs_datetime(not_after);
     }
 
     {

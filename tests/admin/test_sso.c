@@ -630,6 +630,43 @@ static int test_saml_moved_signature(void) {
     return bad ? -1 : 0;
 }
 
+static int test_saml_conditions(void) {
+    static const char session[] =
+        "<saml:AuthnStatement NotBefore=\"2001-01-01T00:00:00Z\" "
+        "NotOnOrAfter=\"2100-01-01T00:00:00Z\" SessionNotOnOrAfter=\"2100-01-01T00:00:00Z\"/>";
+    static const struct { const char *from, *to; int ok; } edits[] = {
+        {" NotOnOrAfter=\"", " NotOnOrAfter = \"", 1},
+        {" NotOnOrAfter=\"", " Was=\"", 0},
+        {" NotOnOrAfter=\"", " SessionNotOnOrAfter=\"", 0},
+        {" NotOnOrAfter=\"", " x:NotOnOrAfter=\"", 0},
+        {" NotOnOrAfter=\"", " Note=' NotOnOrAfter=\"2100-01-01T00:00:00Z\"' Was=\"", 0},
+        {" NotBefore=\"", " Was=\"", 0},
+        {" NotBefore=\"", " XNotBefore=\"", 0},
+        {" NotOnOrAfter=\"", " Note=\">\" NotOnOrAfter=\"", 1},
+    };
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    ASSERT(key != NULL, "rsa keygen");
+    GV_SSOManager *mgr = saml_manager(key);
+    ASSERT(mgr != NULL, "create saml");
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        static char bare[4096], doc[8192];
+        build_assertion(bare, sizeof(bare), "_a1", "alice", "");
+        replace_all(bare, sizeof(bare), edits[i].from, edits[i].to);
+        replace_all(bare, sizeof(bare), "<saml:AttributeStatement></saml:AttributeStatement>", session);
+        ASSERT(sign_element(key, bare, doc, sizeof(doc)) == 0, "sign");
+        GV_SSOToken *t = saml_validate(mgr, doc);
+        if ((t != NULL) != edits[i].ok) {
+            fprintf(stderr, "FAIL: conditions with%s for%s: accepted %d\n", edits[i].to, edits[i].from, t != NULL);
+            bad++;
+        }
+        sso_free_token(t);
+    }
+    sso_destroy(mgr);
+    EVP_PKEY_free(key);
+    return bad ? -1 : 0;
+}
+
 static int test_saml_signature_wrapping(void) {
     EVP_PKEY *key = EVP_RSA_gen(2048);
     ASSERT(key != NULL, "rsa keygen");
@@ -707,6 +744,7 @@ int main(void) {
         {"Testing saml_signature_wrapping...", test_saml_signature_wrapping},
         {"Testing saml_attribute_prefixes...", test_saml_attribute_prefixes},
         {"Testing saml_moved_signature...", test_saml_moved_signature},
+        {"Testing saml_conditions...", test_saml_conditions},
 #endif
     };
     int n = sizeof(tests) / sizeof(tests[0]);
