@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "search/filter.h"
+#include "core/compat.h"
 #include "schema/metadata.h"
 #include "core/arena.h"
 #include "core/id_bitmap.h"
@@ -77,6 +78,7 @@ typedef struct {
     size_t pos;
 } GV_FilterLexer;
 
+/** Tokens; TOK_EQ up to TOK_PREFIX are in the order of GV_FilterOp. */
 typedef enum {
     TOK_EOF,
     TOK_IDENT,
@@ -85,14 +87,14 @@ typedef enum {
     TOK_AND,
     TOK_OR,
     TOK_NOT,
-    TOK_CONTAINS,
-    TOK_PREFIX,
     TOK_EQ,
     TOK_NE,
     TOK_LT,
     TOK_LE,
     TOK_GT,
     TOK_GE,
+    TOK_CONTAINS,
+    TOK_PREFIX,
     TOK_LPAREN,
     TOK_RPAREN,
     TOK_IN,
@@ -111,6 +113,26 @@ typedef struct {
     GV_FilterTokenType type;
     char *text;
 } GV_FilterToken;
+
+static const struct {
+    const char *word;
+    GV_FilterTokenType type;
+} FILTER_KEYWORDS[] = {
+    {"AND", TOK_AND}, {"OR", TOK_OR}, {"NOT", TOK_NOT}, {"CONTAINS", TOK_CONTAINS}, {"PREFIX", TOK_PREFIX},
+    {"IN", TOK_IN}, {"BETWEEN", TOK_BETWEEN}, {"GEORADIUS", TOK_GEORADIUS}, {"GEOBBOX", TOK_GEOBBOX},
+    {"IS", TOK_IS}, {"NULL", TOK_NULL},
+};
+
+/** Operators and punctuation; one that starts with another comes first. */
+static const struct {
+    const char *text;
+    GV_FilterTokenType type;
+} FILTER_SYMBOLS[] = {
+    {"==", TOK_EQ}, {"!=", TOK_NE}, {"<=", TOK_LE}, {">=", TOK_GE}, {"<", TOK_LT}, {">", TOK_GT},
+    {"(", TOK_LPAREN}, {")", TOK_RPAREN}, {"[", TOK_LBRACK}, {"]", TOK_RBRACK}, {",", TOK_COMMA},
+};
+
+#define FILTER_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 /** @brief Length of the number literal -?digits[.digits][e[+-]digits] at @p s, 0 if malformed or run into an identifier. */
 static size_t filter_lex_number_len(const char *s) {
@@ -151,25 +173,6 @@ typedef struct {
     size_t nodes;
 } GV_FilterParser;
 
-static void filter_lexer_skip_ws(GV_FilterLexer *lx) {
-    while (lx->input[lx->pos] != '\0' &&
-           (lx->input[lx->pos] == ' ' || lx->input[lx->pos] == '\t' ||
-            lx->input[lx->pos] == '\n' || lx->input[lx->pos] == '\r')) {
-        lx->pos++;
-    }
-}
-
-static int filter_match_kw(const char *s, size_t len, const char *kw) {
-    size_t kwlen = strlen(kw);
-    if (len != kwlen) return 0;
-    for (size_t i = 0; i < len; ++i) {
-        if ((char)tolower((unsigned char)s[i]) != (char)tolower((unsigned char)kw[i])) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 static char *filter_alloc_text(GV_Arena *arena, const char *src, size_t len) {
     char *text = (char *)gv_arena_alloc(arena, len + 1, 1);
     if (!text) {
@@ -181,11 +184,9 @@ static char *filter_alloc_text(GV_Arena *arena, const char *src, size_t len) {
 }
 
 static GV_FilterToken filter_lexer_next(GV_Arena *arena, GV_FilterLexer *lx) {
-    GV_FilterToken tok;
-    tok.type = TOK_EOF;
-    tok.text = NULL;
+    GV_FilterToken tok = {TOK_ERROR, NULL};
 
-    filter_lexer_skip_ws(lx);
+    lx->pos += strspn(lx->input + lx->pos, " \t\n\r");
     char c = lx->input[lx->pos];
     if (c == '\0') {
         tok.type = TOK_EOF;
@@ -199,38 +200,11 @@ static GV_FilterToken filter_lexer_next(GV_Arena *arena, GV_FilterLexer *lx) {
                lx->input[lx->pos] == '.') {
             lx->pos++;
         }
-        size_t len = lx->pos - start;
-        char *text = filter_alloc_text(arena, lx->input + start, len);
-        if (!text) {
-            tok.type = TOK_ERROR;
-            return tok;
-        }
-
-        if (filter_match_kw(text, len, "AND")) {
-            tok.type = TOK_AND;
-        } else if (filter_match_kw(text, len, "OR")) {
-            tok.type = TOK_OR;
-        } else if (filter_match_kw(text, len, "NOT")) {
-            tok.type = TOK_NOT;
-        } else if (filter_match_kw(text, len, "CONTAINS")) {
-            tok.type = TOK_CONTAINS;
-        } else if (filter_match_kw(text, len, "PREFIX")) {
-            tok.type = TOK_PREFIX;
-        } else if (filter_match_kw(text, len, "IN")) {
-            tok.type = TOK_IN;
-        } else if (filter_match_kw(text, len, "BETWEEN")) {
-            tok.type = TOK_BETWEEN;
-        } else if (filter_match_kw(text, len, "GEORADIUS")) {
-            tok.type = TOK_GEORADIUS;
-        } else if (filter_match_kw(text, len, "GEOBBOX")) {
-            tok.type = TOK_GEOBBOX;
-        } else if (filter_match_kw(text, len, "IS")) {
-            tok.type = TOK_IS;
-        } else if (filter_match_kw(text, len, "NULL")) {
-            tok.type = TOK_NULL;
-        } else {
-            tok.type = TOK_IDENT;
-            tok.text = text;
+        tok.text = filter_alloc_text(arena, lx->input + start, lx->pos - start);
+        if (!tok.text) return tok;
+        tok.type = TOK_IDENT;
+        for (size_t i = 0; i < FILTER_LEN(FILTER_KEYWORDS); i++) {
+            if (strcasecmp(tok.text, FILTER_KEYWORDS[i].word) == 0) tok.type = FILTER_KEYWORDS[i].type;
         }
         return tok;
     }
@@ -246,16 +220,10 @@ static GV_FilterToken filter_lexer_next(GV_Arena *arena, GV_FilterLexer *lx) {
                 lx->pos++;
             }
         }
-        if (lx->input[lx->pos] != quote) {
-            tok.type = TOK_ERROR;
-            return tok;
-        }
+        if (lx->input[lx->pos] != quote) return tok;
         size_t len = lx->pos - start;
         char *text = filter_alloc_text(arena, lx->input + start, len);
-        if (!text) {
-            tok.type = TOK_ERROR;
-            return tok;
-        }
+        if (!text) return tok;
         size_t w = 0;
         for (size_t r = 0; r < len; r++) {
             if (text[r] == '\\' && r + 1 < len &&
@@ -273,81 +241,21 @@ static GV_FilterToken filter_lexer_next(GV_Arena *arena, GV_FilterLexer *lx) {
     }
 
     if (c == '-' || c == '.' || isdigit((unsigned char)c)) {
-        size_t start = lx->pos;
-        size_t len = filter_lex_number_len(lx->input + start);
-        if (len == 0) {
-            tok.type = TOK_ERROR;
-            return tok;
-        }
+        size_t len = filter_lex_number_len(lx->input + lx->pos);
+        if (len == 0) return tok;
+        tok.text = filter_alloc_text(arena, lx->input + lx->pos, len);
+        if (tok.text) tok.type = TOK_NUMBER;
         lx->pos += len;
-        char *text = filter_alloc_text(arena, lx->input + start, len);
-        if (!text) {
-            tok.type = TOK_ERROR;
-            return tok;
-        }
-        tok.type = TOK_NUMBER;
-        tok.text = text;
         return tok;
     }
 
-    if (c == '=' && lx->input[lx->pos + 1] == '=') {
-        lx->pos += 2;
-        tok.type = TOK_EQ;
-        return tok;
+    for (size_t i = 0; i < FILTER_LEN(FILTER_SYMBOLS); i++) {
+        size_t len = strlen(FILTER_SYMBOLS[i].text);
+        if (strncmp(lx->input + lx->pos, FILTER_SYMBOLS[i].text, len) != 0) continue;
+        lx->pos += len;
+        tok.type = FILTER_SYMBOLS[i].type;
+        break;
     }
-    if (c == '!' && lx->input[lx->pos + 1] == '=') {
-        lx->pos += 2;
-        tok.type = TOK_NE;
-        return tok;
-    }
-    if (c == '<') {
-        if (lx->input[lx->pos + 1] == '=') {
-            lx->pos += 2;
-            tok.type = TOK_LE;
-        } else {
-            lx->pos++;
-            tok.type = TOK_LT;
-        }
-        return tok;
-    }
-    if (c == '>') {
-        if (lx->input[lx->pos + 1] == '=') {
-            lx->pos += 2;
-            tok.type = TOK_GE;
-        } else {
-            lx->pos++;
-            tok.type = TOK_GT;
-        }
-        return tok;
-    }
-    if (c == '(') {
-        lx->pos++;
-        tok.type = TOK_LPAREN;
-        return tok;
-    }
-    if (c == ')') {
-        lx->pos++;
-        tok.type = TOK_RPAREN;
-        return tok;
-    }
-    if (c == '[') {
-        lx->pos++;
-        tok.type = TOK_LBRACK;
-        return tok;
-    }
-    if (c == ']') {
-        lx->pos++;
-        tok.type = TOK_RBRACK;
-        return tok;
-    }
-    if (c == ',') {
-        lx->pos++;
-        tok.type = TOK_COMMA;
-        return tok;
-    }
-
-    lx->pos++;
-    tok.type = TOK_ERROR;
     return tok;
 }
 
@@ -434,8 +342,8 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         for (size_t i = 0; i < nv; i++) {
             char *end = NULL;
             node->values[i] = tmp[i];
-            node->num_values[i] = tmp[i] ? gv_strtod_c(tmp[i], &end) : NAN;
-            if (tmp[i] && (end == tmp[i] || *end != '\0')) node->num_values[i] = NAN;
+            node->num_values[i] = gv_strtod_c(tmp[i], &end);
+            if (end == tmp[i] || *end != '\0') node->num_values[i] = NAN;
         }
         return node;
     }
@@ -496,63 +404,20 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         return filter_cmp_new(p, key, negate ? GV_FILTER_OP_ISNOTNULL : GV_FILTER_OP_ISNULL);
     }
 
-    GV_FilterOp op;
-    if (p->current.type == TOK_EQ) {
-        op = GV_FILTER_OP_EQ;
-    } else if (p->current.type == TOK_NE) {
-        op = GV_FILTER_OP_NE;
-    } else if (p->current.type == TOK_LT) {
-        op = GV_FILTER_OP_LT;
-    } else if (p->current.type == TOK_LE) {
-        op = GV_FILTER_OP_LE;
-    } else if (p->current.type == TOK_GT) {
-        op = GV_FILTER_OP_GT;
-    } else if (p->current.type == TOK_GE) {
-        op = GV_FILTER_OP_GE;
-    } else if (p->current.type == TOK_CONTAINS) {
-        op = GV_FILTER_OP_CONTAINS;
-    } else if (p->current.type == TOK_PREFIX) {
-        op = GV_FILTER_OP_PREFIX;
-    } else {
-        return NULL;
-    }
     GV_FilterTokenType optype = p->current.type;
+    if (optype < TOK_EQ || optype > TOK_PREFIX) return NULL;
     filter_parser_advance(p);
-
-    if (optype == TOK_CONTAINS || optype == TOK_PREFIX) {
-        if (p->current.type != TOK_STRING && p->current.type != TOK_IDENT) {
-            return NULL;
-        }
-        char *val = p->current.text;
-        filter_parser_advance(p);
-
-        GV_FilterNode *node = filter_cmp_new(p, key, op);
-        if (!node) {
-            return NULL;
-        }
-        node->value = val;
-        return node;
-    }
-
-    if (p->current.type != TOK_STRING && p->current.type != TOK_NUMBER &&
-        p->current.type != TOK_IDENT) {
-        return NULL;
-    }
+    GV_FilterToken val = p->current;
+    int numeric = val.type == TOK_NUMBER && optype < TOK_CONTAINS;
     double num = 0.0;
-    if (p->current.type == TOK_NUMBER && filter_tok_number(&p->current, &num) != 0) return NULL;
-    char *val = p->current.text;
-    GV_FilterTokenType vtype = p->current.type;
+    if (numeric ? filter_tok_number(&val, &num) != 0 : val.type != TOK_STRING && val.type != TOK_IDENT) return NULL;
     filter_parser_advance(p);
 
-    GV_FilterNode *node = filter_cmp_new(p, key, op);
-    if (!node) {
-        return NULL;
-    }
-    node->value = val;
-    if (vtype == TOK_NUMBER) {
-        node->numeric_value = num;
-        node->is_numeric = 1;
-    }
+    GV_FilterNode *node = filter_cmp_new(p, key, (GV_FilterOp)(optype - TOK_EQ));
+    if (!node) return NULL;
+    node->value = val.text;
+    node->numeric_value = num;
+    node->is_numeric = numeric;
     return node;
 }
 
@@ -573,19 +438,15 @@ static GV_FilterNode *filter_parse_not(GV_FilterParser *p) {
     return filter_parse_primary(p);
 }
 
-static GV_FilterNode *filter_parse_and(GV_FilterParser *p) {
-    GV_FilterNode *left = filter_parse_not(p);
-    if (!left) return NULL;
-    while (p->current.type == TOK_AND) {
+/** @brief Left-associative run of @p operand separated by @p sep, joined by nodes of @p type. */
+static GV_FilterNode *filter_parse_chain(GV_FilterParser *p, GV_FilterTokenType sep, GV_FilterNodeType type,
+                                         GV_FilterNode *(*operand)(GV_FilterParser *)) {
+    GV_FilterNode *left = operand(p);
+    while (left && p->current.type == sep) {
         filter_parser_advance(p);
-        GV_FilterNode *right = filter_parse_not(p);
-        if (!right) {
-            return NULL;
-        }
-        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_AND);
-        if (!node) {
-            return NULL;
-        }
+        GV_FilterNode *right = operand(p);
+        GV_FilterNode *node = right ? filter_node_new(p, type) : NULL;
+        if (!node) return NULL;
         node->left = left;
         node->right = right;
         left = node;
@@ -593,24 +454,12 @@ static GV_FilterNode *filter_parse_and(GV_FilterParser *p) {
     return left;
 }
 
+static GV_FilterNode *filter_parse_and(GV_FilterParser *p) {
+    return filter_parse_chain(p, TOK_AND, GV_FILTER_NODE_AND, filter_parse_not);
+}
+
 static GV_FilterNode *filter_parse_expr(GV_FilterParser *p) {
-    GV_FilterNode *left = filter_parse_and(p);
-    if (!left) return NULL;
-    while (p->current.type == TOK_OR) {
-        filter_parser_advance(p);
-        GV_FilterNode *right = filter_parse_and(p);
-        if (!right) {
-            return NULL;
-        }
-        GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_OR);
-        if (!node) {
-            return NULL;
-        }
-        node->left = left;
-        node->right = right;
-        left = node;
-    }
-    return left;
+    return filter_parse_chain(p, TOK_OR, GV_FILTER_NODE_OR, filter_parse_and);
 }
 
 /** @brief Assign every comparison node a per-filter key slot so evaluation resolves each key once. */
@@ -637,35 +486,23 @@ GV_Filter *filter_parse(const char *expr) {
         return NULL;
     }
 
-    GV_Filter *filter = (GV_Filter *)gv_alloc(sizeof(GV_Filter));
+    GV_Filter *filter = (GV_Filter *)gv_calloc(1, sizeof(GV_Filter));
     if (!filter) {
         return NULL;
     }
-    memset(filter, 0, sizeof(*filter));
     if (gv_arena_init(&filter->arena, GV_FILTER_ARENA_BYTES) != 0) {
         gv_free(filter);
         return NULL;
     }
 
-    GV_FilterParser parser;
-    parser.lexer.input = expr;
-    parser.lexer.pos = 0;
-    parser.current.type = TOK_EOF;
-    parser.current.text = NULL;
-    parser.arena = &filter->arena;
-    parser.depth = 0;
-    parser.nodes = 0;
+    GV_FilterParser parser = {.lexer = {.input = expr}, .arena = &filter->arena};
     filter_parser_advance(&parser);
-
-    GV_FilterNode *root = filter_parse_expr(&parser);
-    if (!root || parser.current.type != TOK_EOF) {
-        gv_arena_fini(&filter->arena);
-        gv_free(filter);
+    filter->root = filter_parse_expr(&parser);
+    if (!filter->root || parser.current.type != TOK_EOF) {
+        filter_destroy(filter);
         return NULL;
     }
-
-    filter->root = root;
-    filter_intern_keys(filter, root);
+    filter_intern_keys(filter, filter->root);
     return filter;
 }
 
@@ -714,9 +551,7 @@ static int filter_compare(const GV_FilterNode *node, GV_FilterValue *fv) {
     case GV_FILTER_OP_IN:
         filter_value_parse(fv);
         for (size_t i = 0; i < node->n_values; i++) {
-            const char *cand = node->values[i];
-            if (!cand) continue;
-            if (strcmp(meta_val, cand) == 0) return 1;
+            if (strcmp(meta_val, node->values[i]) == 0) return 1;
             if (fv->full_num && fv->num == node->num_values[i]) return 1;
         }
         return 0;
@@ -845,13 +680,8 @@ typedef struct {
 static int filter_bitmap_visit(const GV_MetadataIndexValue *value, const GV_IdBitmap *ids,
                                void *ctx) {
     GV_FilterBitmapScan *scan = (GV_FilterBitmapScan *)ctx;
-    GV_FilterValue fv;
-    memset(&fv, 0, sizeof(fv));
-    fv.val = value->value;
-    fv.num = value->num;
-    fv.parsed = 1;
-    fv.has_num = (unsigned char)(value->has_num != 0);
-    fv.full_num = (unsigned char)(value->full_num != 0);
+    GV_FilterValue fv = {.val = value->value, .num = value->num, .parsed = 1,
+                         .has_num = value->has_num != 0, .full_num = value->full_num != 0};
     if (filter_compare(scan->node, &fv) && gv_id_bitmap_or_into(scan->out, ids) != 0) {
         scan->failed = 1;
         return 1;
@@ -895,9 +725,7 @@ static int filter_node_interval(const GV_FilterNode *node, GV_FilterConj *out) {
 static int filter_node_list(const GV_FilterNode *node, const GV_MetadataIndex *mi, GV_IdBits *out) {
     if (node->op != GV_FILTER_OP_IN) return 0;
     for (size_t i = 0; i < node->n_values; i++) {
-        const char *value = node->values[i];
-        if (!value) continue;
-        if (gv_id_bits_or(out, metadata_index_query_bitmap(mi, node->key, value)) != 0 ||
+        if (gv_id_bits_or(out, metadata_index_query_bitmap(mi, node->key, node->values[i])) != 0 ||
             metadata_index_range(mi, node->key, node->num_values[i], node->num_values[i], 4, out) != 0) return -1;
     }
     return 1;
@@ -1041,12 +869,7 @@ static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_Filte
         int le = 1, re = 1;
         GV_IdBitmap *l = filter_node_bitmap(node->left, src, &le);
         GV_IdBitmap *r = l ? filter_node_bitmap(node->right, src, &re) : NULL;
-        if (!l || !r) {
-            gv_id_bitmap_free(l);
-            gv_id_bitmap_free(r);
-            return NULL;
-        }
-        if (gv_id_bitmap_or_into(l, r) != 0) {
+        if (!l || !r || gv_id_bitmap_or_into(l, r) != 0) {
             gv_id_bitmap_free(l);
             gv_id_bitmap_free(r);
             return NULL;
@@ -1170,7 +993,7 @@ int gv_filter_leaf_span(const GV_FilterLeaf *leaf, const GV_FilterSpan *span) {
         return filter_span_has(span, "");
     case GV_FILTER_OP_IN:
         for (size_t i = 0; i < leaf->n_values; i++) {
-            if (leaf->values[i] && filter_span_has(span, leaf->values[i])) return 1;
+            if (filter_span_has(span, leaf->values[i])) return 1;
         }
         return 0;
     case GV_FILTER_OP_LT: return leaf->is_numeric ? filter_span_range(span, -INFINITY, v, 0, 1) : 0;
