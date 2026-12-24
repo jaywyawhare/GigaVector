@@ -9,6 +9,7 @@
  */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 
@@ -22,6 +23,35 @@
 #define ASSERT(cond, msg) do { \
     if (!(cond)) { fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, msg); return -1; } \
 } while (0)
+
+/** @brief The column kernel finds what a plain loop finds, for group sizes that do and do not fill its blocks. */
+static int test_nearest_column_matches_loop(void) {
+    static const size_t sizes[] = { 1, 7, 16, 63, 64, 65, 200, 256 }, dims[] = { 1, 5, 16, 32 };
+    static float cols[256 * 32];
+    float x[32], dist[256], best;
+    srand(5);
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (size_t t = 0; t < sizeof(dims) / sizeof(dims[0]); ++t) {
+            size_t n = sizes[s], dim = dims[t];
+            for (size_t i = 0; i < n * dim; ++i) cols[i] = (float)(rand() % 64);
+            for (int r = 0; r < 20; ++r) {
+                size_t want = 0;
+                float least = INFINITY;
+                for (size_t d = 0; d < dim; ++d) x[d] = (float)(rand() % 64);
+                for (size_t i = 0; i < n; ++i) {
+                    float sum = 0.0f;
+                    for (size_t d = 0; d < dim; ++d) sum += (x[d] - cols[d * n + i]) * (x[d] - cols[d * n + i]);
+                    if (sum < least) { least = sum; want = i; }
+                }
+                ASSERT(ivf_nearest_column(x, cols, n, dim, dist, &best) == want, "first nearest column");
+                ASSERT(best == least && dist[want] == least, "its distance");
+            }
+        }
+    }
+    x[0] = NAN;
+    ASSERT(ivf_nearest_column(x, cols, 64, 1, dist, &best) < 64, "NaN stays in range");
+    return 0;
+}
 
 static int test_invalid_args(void) {
     float centroids[4 * 2];
@@ -273,6 +303,7 @@ static int test_automatic_lists(void) {
 
 int main(void) {
     int rc = 0;
+    rc |= test_nearest_column_matches_loop();
     rc |= test_invalid_args();
     rc |= test_empty_input();
     rc |= test_duplicate_points();

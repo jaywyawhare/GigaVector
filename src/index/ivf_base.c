@@ -5,19 +5,26 @@
 
 #include "index/ivf_base.h"
 #include "index/ivf_parallel.h"
+#include "core/config.h"
 #include "core/heap.h"
 #include "core/memory.h"
 #include "core/scope.h"
+#include "core/simd_target.h"
 #include "core/utils.h"
 #include "schema/vector.h"
 #include "schema/metadata.h"
 #include "search/filter.h"
+#include "storage/db_index_ops.h"
+
+#if GV_HAVE_TARGET_AVX2
+#include <immintrin.h>
+#endif
 
 #define IVF_DIST_BLOCK 256u
 #define IVF_SCORE_BLOCK 64u
 #define IVF_FILTER_RERANK 8u
 #define IVF_IDLE_ROWS 128u
-#define IVF_COLUMN_DIMS 16u  /**< Up to this many dimensions k-means scans centroids by column. */
+#define IVF_COLUMN_DIMS 32u  /**< Up to this many dimensions k-means scans centroids by column. */
 #define IVF_TRAIN_ROWS_PER_LIST 256u
 #define IVF_TEST_DIMS 400.0
 #define IVF_APPROX_DIMS 5u
@@ -169,27 +176,70 @@ size_t ivf_nearest_codeword(const float *sub, const float *codebook, size_t ksub
     return ivf_argmin_rows(sub, codebook, ksub, dsub, NULL);
 }
 
-size_t ivf_nearest_column(const float *x, const float *cols, size_t n, size_t dim, float *dist, float *best) {
-    for (size_t i = 0; i < n; ++i) {
-        float t = x[0] - cols[i];
-        dist[i] = t * t;
+#define IVF_COLUMN_LANES 16u
+
+/** @brief Squared distances from @p x to columns [@p i, @p n), and the smallest of them and @p least. */
+static float ivf_columns_from(const float *x, const float *cols, size_t n, size_t dim, size_t i, float *dist, float least) {
+    float low[IVF_COLUMN_LANES];
+    for (size_t j = 0; j < IVF_COLUMN_LANES; ++j) low[j] = least;
+    for (; i + IVF_COLUMN_LANES <= n; i += IVF_COLUMN_LANES) {
+        float sum[IVF_COLUMN_LANES] = {0};
+        for (size_t d = 0; d < dim; ++d) {
+            const float *col = cols + d * n + i;
+            for (size_t j = 0; j < IVF_COLUMN_LANES; ++j) sum[j] += (x[d] - col[j]) * (x[d] - col[j]);
+        }
+        for (size_t j = 0; j < IVF_COLUMN_LANES; ++j) low[j] = sum[j] < low[j] ? sum[j] : low[j];
+        memcpy(dist + i, sum, sizeof(sum));
     }
-    for (size_t d = 1; d < dim; ++d) {
-        const float *col = cols + d * n;
-        float v = x[d];
-        for (size_t i = 0; i < n; ++i) {
-            float t = v - col[i];
-            dist[i] += t * t;
+    for (size_t j = 0; j < IVF_COLUMN_LANES; ++j) least = low[j] < least ? low[j] : least;
+    for (; i < n; ++i) {
+        float sum = 0.0f;
+        for (size_t d = 0; d < dim; ++d) sum += (x[d] - cols[d * n + i]) * (x[d] - cols[d * n + i]);
+        dist[i] = sum;
+        least = sum < least ? sum : least;
+    }
+    return least;
+}
+
+#if GV_HAVE_TARGET_AVX2
+/** @brief ivf_columns_from() for the leading whole groups of 64 columns; returns how many columns that was. */
+GV_TARGET_AVX2 static size_t ivf_columns_avx2(const float *x, const float *cols, size_t n, size_t dim, float *dist, float *least) {
+    __m256 low = _mm256_set1_ps(*least);
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+        const float *c = cols + i;
+        for (size_t d = 0; d < dim; ++d, c += n) {
+            __m256 v = _mm256_set1_ps(x[d]);
+            __m256 t0 = _mm256_sub_ps(v, _mm256_loadu_ps(c)), t1 = _mm256_sub_ps(v, _mm256_loadu_ps(c + 8));
+            __m256 t2 = _mm256_sub_ps(v, _mm256_loadu_ps(c + 16)), t3 = _mm256_sub_ps(v, _mm256_loadu_ps(c + 24));
+            s0 = _mm256_fmadd_ps(t0, t0, s0); s1 = _mm256_fmadd_ps(t1, t1, s1);
+            s2 = _mm256_fmadd_ps(t2, t2, s2); s3 = _mm256_fmadd_ps(t3, t3, s3);
+            t0 = _mm256_sub_ps(v, _mm256_loadu_ps(c + 32)); t1 = _mm256_sub_ps(v, _mm256_loadu_ps(c + 40));
+            t2 = _mm256_sub_ps(v, _mm256_loadu_ps(c + 48)); t3 = _mm256_sub_ps(v, _mm256_loadu_ps(c + 56));
+            s4 = _mm256_fmadd_ps(t0, t0, s4); s5 = _mm256_fmadd_ps(t1, t1, s5);
+            s6 = _mm256_fmadd_ps(t2, t2, s6); s7 = _mm256_fmadd_ps(t3, t3, s7);
+        }
+        const __m256 sums[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
+        for (size_t g = 0; g < 8; ++g) {
+            _mm256_storeu_ps(dist + i + 8 * g, sums[g]);
+            low = _mm256_min_ps(sums[g], low);
         }
     }
-    float low[8], least = INFINITY;
+    float l[8];
+    _mm256_storeu_ps(l, low);
+    for (size_t j = 0; j < 8; ++j) *least = l[j] < *least ? l[j] : *least;
+    return i;
+}
+#endif
+
+size_t ivf_nearest_column(const float *x, const float *cols, size_t n, size_t dim, float *dist, float *best) {
+    float least = INFINITY;
     size_t i = 0;
-    for (size_t j = 0; j < 8; ++j) low[j] = INFINITY;
-    for (; i + 8 <= n; i += 8) {
-        for (size_t j = 0; j < 8; ++j) low[j] = dist[i + j] < low[j] ? dist[i + j] : low[j];
-    }
-    for (size_t j = 0; j < 8; ++j) least = low[j] < least ? low[j] : least;
-    for (; i < n; ++i) least = dist[i] < least ? dist[i] : least;
+#if GV_HAVE_TARGET_AVX2
+    if (gv_cpu_has_avx2_fma()) i = ivf_columns_avx2(x, cols, n, dim, dist, &least);
+#endif
+    least = ivf_columns_from(x, cols, n, dim, i, dist, least);
     for (i = 0; i + 1 < n && dist[i] != least; ++i) {}
     if (best) *best = least;
     return i;
@@ -504,26 +554,38 @@ int ivf_train_centroids(const float *data, size_t count, size_t dim,
     return 0;
 }
 
+/** One codebook per slice of dsub columns, trained independently. */
+typedef struct {
+    const float *data;
+    size_t count, dim, dsub, ksub, iters;
+    float *out;
+    int failed;
+} IvfCodebookJob;
+
+/** @brief Train the codebook of slice @p j. */
+static void ivf_codebook_task(void *ctx, size_t j) {
+    IvfCodebookJob *job = (IvfCodebookJob *)ctx;
+    size_t dsub = job->dsub, k = job->ksub < job->count ? job->ksub : job->count;
+    float *sub = (float *)gv_alloc(job->count * dsub * sizeof(float)), *cb = job->out + j * job->ksub * dsub;
+    for (size_t i = 0; sub && i < job->count; ++i) {
+        memcpy(sub + i * dsub, job->data + i * job->dim + j * dsub, dsub * sizeof(float));
+    }
+    if (!sub || ivf_train_centroids(sub, job->count, dsub, k, job->iters, cb) != 0) {
+        __atomic_store_n(&job->failed, 1, __ATOMIC_RELAXED);
+    } else {
+        for (size_t c = k; c < job->ksub; ++c) memcpy(cb + c * dsub, cb + (c % k) * dsub, dsub * sizeof(float));
+    }
+    gv_free(sub);
+}
+
 int ivf_train_codebooks(const float *data, size_t count, size_t dim, size_t m,
                         size_t ksub, size_t iters, float *out) {
     if (!data || !out || count == 0 || m == 0 || ksub == 0 || dim % m != 0) return -1;
-    size_t dsub = dim / m;
     size_t bytes;
-    if (ivf_mul3_size(count, dsub, sizeof(float), &bytes) != 0) return -1;
-    float *sub = (float *)gv_alloc(bytes);
-    if (!sub) return -1;
-    size_t k = ksub < count ? ksub : count;
-    int rc = 0;
-    for (size_t j = 0; j < m && rc == 0; ++j) {
-        for (size_t i = 0; i < count; ++i) {
-            memcpy(sub + i * dsub, data + i * dim + j * dsub, dsub * sizeof(float));
-        }
-        float *cb = out + j * ksub * dsub;
-        rc = ivf_train_centroids(sub, count, dsub, k, iters, cb);
-        for (size_t c = k; c < ksub; ++c) memcpy(cb + c * dsub, cb + (c % k) * dsub, dsub * sizeof(float));
-    }
-    gv_free(sub);
-    return rc;
+    if (ivf_mul3_size(count, dim / m, sizeof(float), &bytes) != 0) return -1;
+    IvfCodebookJob job = { data, count, dim, dim / m, ksub, iters, out, 0 };
+    gv_search_pool_run(m, ivf_codebook_task, &job);
+    return job.failed ? -1 : 0;
 }
 
 int ivf_loc_reserve(GV_IVFLocMap *m, size_t id) {

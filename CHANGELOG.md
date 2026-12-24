@@ -19,6 +19,8 @@ commit-level history before it, see `git log`.
   instead of every row.
 - K-d tree searches read the rows in order once the tree turns out not to rule many out, and always for other metrics
   than Euclidean.
+- PQ codebooks train on all cores, and finding the nearest codeword uses AVX2 where the CPU has it. IVF-PQ and PQ
+  indexes train and take inserts faster.
 - IVF-SQ8 and IVF-TurboQuant score packed codes with integer kernels and tables.
 - The server prints and parses number arrays itself, and uses epoll where the system has it.
 - The Python client copies search results in one call. `hit.vector.data` is built when it is first read. Wheels carry
