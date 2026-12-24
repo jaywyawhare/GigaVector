@@ -25,6 +25,7 @@
 #define CY_MAX_RECURSION_DEPTH 256
 #define CY_MAX_RETRIES 64
 #define CY_MAX_TOKENS  4096
+#define CY_CHAIN_PARTS 16 /**< more than the bits in CY_MAX_TOKENS */
 
 typedef enum {
     T_EOF, T_LP, T_RP, T_LB, T_RB, T_LC, T_RC, T_COLON, T_COMMA, T_DOT,

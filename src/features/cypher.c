@@ -33,6 +33,7 @@
 
 #define CY_MAXPAT 16
 #define CY_MAXSCOPE 64
+#define CY_CHAIN_FEW 4 /**< operators of a chain held without an allocation */
 
 struct GV_CypherEngine {
     GV_KnowledgeGraph *kg; char err[CY_ERR];
@@ -426,6 +427,27 @@ static char *time_text(const char *given, const char *fmt) {
     return gv_dup_cstr(b);
 }
 
+/** @brief The operators of the chain of kind @p o->k that ends in @p o, last first; from @p few when they fit, else to be freed. */
+static const Opd **chain_ops(const Opd *o, const Opd *few[CY_CHAIN_FEW], size_t *n) {
+    const OpdK k = o->k;
+    size_t len = 0;
+    for (const Opd *p = o; p->k == k; p = p->l) len++;
+    const Opd **ops = len <= CY_CHAIN_FEW ? few : (const Opd **)gv_alloc(len * sizeof(*ops));
+    for (*n = 0; ops && *n < len; o = o->l) ops[(*n)++] = o;
+    return ops;
+}
+
+/** @brief Element @p iv of the list or map @p lv, taking both; owned, "" when there is none. */
+static char *element_text(char *lv, char *iv) {
+    if (cy_is_map(lv)) { char *r = cy_map_get(lv, iv); gv_free(lv); gv_free(iv); return r; }
+    double di = 0; cy_is_num(iv, &di); gv_free(iv);
+    CyTexts e = list_split(lv);
+    if (di < 0) di += (double)e.n;
+    size_t idx = di > -1 ? cut_count(di, e.n) : e.n;
+    char *r = gv_dup_cstr(idx < e.n ? e.v[idx] : "");
+    cy_texts_free(&e); gv_free(lv); return r;
+}
+
 /** @brief Text of @p o on @p row, owned; "" for null and NULL only when memory runs out. */
 char *cy_val_of(const Opd *o, const Row *row) {
     const GV_KnowledgeGraph *kg = g_query->kg;
@@ -448,14 +470,13 @@ char *cy_val_of(const Opd *o, const Row *row) {
             gv_free(els); return r;
         }
         case OPD_INDEX: {
-            char *lv = cy_val_of(o->l, row), *iv = cy_val_of(o->r, row);
-            if (cy_is_map(lv)) { char *r = cy_map_get(lv, iv); gv_free(lv); gv_free(iv); return r; }
-            double di = 0; cy_is_num(iv, &di); gv_free(iv);
-            CyTexts e = list_split(lv);
-            if (di < 0) di += (double)e.n;
-            size_t idx = di > -1 ? cut_count(di, e.n) : e.n;
-            char *r = gv_dup_cstr(idx < e.n ? e.v[idx] : "");
-            cy_texts_free(&e); gv_free(lv); return r;
+            const Opd *few[CY_CHAIN_FEW], **ops;
+            size_t n;
+            if (!(ops = chain_ops(o, few, &n))) return NULL;
+            char *v = cy_val_of(ops[n - 1]->l, row);
+            while (n-- > 0) v = element_text(v, cy_val_of(ops[n]->r, row));
+            if (ops != few) gv_free(ops);
+            return v;
         }
         case OPD_MAP: {
             size_t len = 1;
@@ -769,6 +790,21 @@ static CyVal list_pred(const Opd *o, const Row *row) {
     }
 }
 
+/** @brief @p a @p op @p b, freeing both; null when either is. */
+static CyVal bin_op(CyVal a, CyVal b, char op) {
+    if (a.t == CT_NULL || b.t == CT_NULL) { cy_val_free(&a); cy_val_free(&b); return cv_null(); }
+    CyNum x, y;
+    int nums = cy_val_exact(&a, &x) && cy_val_exact(&b, &y);
+    if (op == '+' && !nums) {
+        char *as = cy_val_render(&a), *bs = cy_val_render(&b), *r = NULL;
+        if (as && bs && (r = (char *)gv_alloc(strlen(as) + strlen(bs) + 1))) { strcpy(r, as); strcat(r, bs); }
+        gv_free(as); gv_free(bs); cy_val_free(&a); cy_val_free(&b); return cv_str(r);
+    }
+    CyVal r = nums ? num_op(&a, &b, x, y, op) : cv_null();
+    cy_val_free(&a); cy_val_free(&b);
+    return r;
+}
+
 CyVal cy_eval_val(const Opd *o, const Row *row) {
     switch (o->k) {
         case OPD_LIT:
@@ -793,18 +829,13 @@ CyVal cy_eval_val(const Opd *o, const Row *row) {
             return r;
         }
         case OPD_BIN: {
-            CyVal a = cy_eval_val(o->l, row), b = cy_eval_val(o->r, row);
-            if (a.t == CT_NULL || b.t == CT_NULL) { cy_val_free(&a); cy_val_free(&b); return cv_null(); }
-            CyNum x, y;
-            int nums = cy_val_exact(&a, &x) && cy_val_exact(&b, &y);
-            if (o->binop == '+' && !nums) {
-                char *as = cy_val_render(&a), *bs = cy_val_render(&b), *r = NULL;
-                if (as && bs && (r = (char *)gv_alloc(strlen(as) + strlen(bs) + 1))) { strcpy(r, as); strcat(r, bs); }
-                gv_free(as); gv_free(bs); cy_val_free(&a); cy_val_free(&b); return cv_str(r);
-            }
-            CyVal r = nums ? num_op(&a, &b, x, y, o->binop) : cv_null();
-            cy_val_free(&a); cy_val_free(&b);
-            return r;
+            const Opd *few[CY_CHAIN_FEW], **ops;
+            size_t n;
+            if (!(ops = chain_ops(o, few, &n))) return cv_null();
+            CyVal v = cy_eval_val(ops[n - 1]->l, row);
+            while (n-- > 0) v = bin_op(v, cy_eval_val(ops[n]->r, row), ops[n]->binop);
+            if (ops != few) gv_free(ops);
+            return v;
         }
         case OPD_PRED: { int c = eval3(o->lcwhere, row); return c < 0 ? cv_null() : cv_bool(c); }
         case OPD_CASE:

@@ -78,8 +78,14 @@ int cy_opd_bound(const Opd *o, const Row *row) {
         case OPD_VAR: case OPD_PROP: case OPD_TYPE: return cy_row_find(row, o->var) != NULL;
         case OPD_NEG: return cy_opd_bound(o->l, row);
         case OPD_BIN: case OPD_INDEX: {
-            int l = cy_opd_bound(o->l, row), r = cy_opd_bound(o->r, row);
-            return l < 0 || r < 0 ? -1 : l && r;
+            int all = 1;
+            for (; o->k == OPD_BIN || o->k == OPD_INDEX; o = o->l) {
+                int r = cy_opd_bound(o->r, row);
+                if (r < 0) return -1;
+                all &= r;
+            }
+            int l = cy_opd_bound(o, row);
+            return l < 0 ? -1 : l && all;
         }
         case OPD_FUNC: case OPD_LIST: case OPD_MAP: {
             if (o->lclist || o->l) return -1;

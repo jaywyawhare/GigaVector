@@ -2,6 +2,7 @@
  * @file test_cypher_errors.c
  * @brief Cypher when something goes wrong: failed allocations, numbers out of range, mistakes found before any write, nulls and mixed values.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -255,12 +256,65 @@ static int test_nulls_and_order(void) {
     return bad ? -1 : 0;
 }
 
+/** @brief @p head, then @p n copies of @p term, then @p tail; the caller frees it. */
+static char *repeated(const char *head, const char *term, size_t n, const char *tail) {
+    size_t h = strlen(head), t = strlen(term);
+    char *q = malloc(h + n * t + strlen(tail) + 1);
+    if (!q) return NULL;
+    memcpy(q, head, h);
+    for (size_t i = 0; i < n; i++) memcpy(q + h + i * t, term, t);
+    strcpy(q + h + n * t, tail);
+    return q;
+}
+
+/** @brief Chains near the token limit; gives NULL when every one of them has the right rows. */
+static void *long_chains(void *arg) {
+    static const struct { const char *head, *term; size_t n; const char *tail, *rows; } chains[] = {
+        {"RETURN 1", "+1", 1900, " AS x", "1901"},
+        {"RETURN 2000", "-1", 1900, " AS x", "100"},
+        {"RETURN 7", "*1", 1900, " AS x", "7"},
+        {"RETURN [[1,2],3]", "[0]", 1200, " AS x", ""},
+        {"RETURN CASE 1", "+1", 900, " WHEN 901 THEN 'y' ELSE 'n' END AS x", "y"},
+        {"MATCH (n:P) RETURN n.name AS x ORDER BY 1", "+1", 900, "", "a"},
+        {"MATCH (n:P) WHERE n.age = 1", "+0", 1900, " RETURN n.name", "a"},
+        {"MATCH (n:P) WHERE n.name = 'a'", " AND n.name = 'a'", 600, " RETURN n.name", "a"},
+        {"MATCH (n:P) WHERE n.name = 'a'", " OR n.name = 'q'", 600, " RETURN n.name", "a"},
+        {"RETURN true", " AND true", 2000, " AND null AS x", ""},
+        {"RETURN true", " AND true", 2000, " AND null AND false AS x", "false"},
+        {"RETURN false", " OR false", 2000, " OR null OR true AS x", "true"},
+        {"RETURN true", " XOR true", 2000, " AS x", "true"}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(chains) / sizeof(chains[0]); i++) {
+        char *q = repeated(chains[i].head, chains[i].term, chains[i].n, chains[i].tail);
+        bad |= !q || gives(arg, q, chains[i].rows);
+        free(q);
+    }
+    return bad ? arg : NULL;
+}
+
+static int test_long_chains(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    ASSERT(cy, "engine");
+    ASSERT(gives(cy, "CREATE (:P {name:'a',age:1})", "") == 0, "node");
+    pthread_attr_t small;
+    pthread_t t;
+    void *bad = cy;
+    ASSERT(pthread_attr_init(&small) == 0 && pthread_attr_setstacksize(&small, 512 * 1024) == 0, "stack size");
+    ASSERT(pthread_create(&t, &small, long_chains, cy) == 0 && pthread_join(t, &bad) == 0, "thread");
+    pthread_attr_destroy(&small);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+    return bad ? -1 : 0;
+}
+
 int main(void) {
     static const struct { const char *name; int (*fn)(void); } tests[] = {
         {"test_numbers", test_numbers},
         {"test_nothing_written", test_nothing_written},
         {"test_nulls_and_order", test_nulls_and_order},
         {"test_out_of_memory", test_out_of_memory},
+        {"test_long_chains", test_long_chains},
     };
     size_t passed = 0, n = sizeof(tests) / sizeof(tests[0]);
     for (size_t i = 0; i < n; i++) {

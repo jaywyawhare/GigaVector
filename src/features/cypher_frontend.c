@@ -168,12 +168,11 @@ static void node_clear(Node *n) {
     props_clear(&n->props);
     memset(n, 0, sizeof(*n));
 }
-void cy_opd_clear(Opd *o) {
-    if (!o) return;
+/** @brief Clear all of @p o but its left operand. */
+static void opd_clear_node(Opd *o) {
     gv_free(o->var); gv_free(o->prop); gv_free(o->lit); gv_free(o->fname);
     for (size_t i = 0; i < o->nargs; i++) opd_drop(o->args[i]);
     gv_free(o->args);
-    opd_drop(o->l);
     opd_drop(o->r);
     for (size_t i = 0; i < o->ncase; i++) {
         cy_expr_free(o->cw[i]);
@@ -190,6 +189,15 @@ void cy_opd_clear(Opd *o) {
     opd_drop(o->pcproj);
     for (size_t i = 0; i < o->nmk; i++) gv_free(o->mk[i]);
     gv_free(o->mk);
+}
+void cy_opd_clear(Opd *o) {
+    if (!o) return;
+    opd_clear_node(o);
+    for (Opd *l = o->l, *next; l; l = next) {
+        next = l->l;
+        opd_clear_node(l);
+        gv_free(l);
+    }
     memset(o, 0, sizeof(*o));
 }
 void cy_setitem_free(SetItem *s) {
@@ -258,8 +266,8 @@ static Expr *expr_copy(const Expr *s) {
     return d;
 }
 
-/** Deep-copy an operand, including CASE branches and both comprehension forms. */
-static Opd opd_copy(const Opd *s) {
+/** Deep-copy all of an operand but its left operand, including CASE branches and both comprehension forms. */
+static Opd opd_copy_node(const Opd *s) {
     Opd d; memset(&d, 0, sizeof(d));
     d.k = s->k; d.binop = s->binop; d.littype = s->littype;
     d.var = gv_dup_cstr(s->var);
@@ -280,7 +288,6 @@ static Opd opd_copy(const Opd *s) {
             for (size_t i = 0; i < s->nmk; i++) d.mk[i] = gv_dup_cstr(s->mk[i]);
         }
     }
-    d.l = opd_alloc_copy(s->l);
     d.r = opd_alloc_copy(s->r);
     if (s->ncase) {
         d.cw = (Expr **)gv_alloc(s->ncase * sizeof(Expr *));
@@ -304,6 +311,13 @@ static Opd opd_copy(const Opd *s) {
     if (s->pcpat) d.pcpat = cy_pattern_copy(s->pcpat);
     d.pcwhere = expr_copy(s->pcwhere);
     d.pcproj = opd_alloc_copy(s->pcproj);
+    return d;
+}
+
+/** Deep-copy an operand, walking down its left operands so that a long chain needs no stack. */
+static Opd opd_copy(const Opd *s) {
+    Opd d = opd_copy_node(s);
+    for (Opd **at = &d.l; (s = s->l) && (*at = (Opd *)gv_alloc(sizeof(Opd))); at = &(*at)->l) **at = opd_copy_node(s);
     return d;
 }
 void cy_expr_free(Expr *e) {
@@ -832,15 +846,21 @@ static Expr *parse_cmp(Lex *lx) {
     lx->depth--;
     return e;
 }
-/** Left-associative chain of @p next joined by keyword @p word into nodes of kind @p k. */
+/** Chain of @p next joined by keyword @p word into nodes of the associative kind @p k, as a tree no deeper than its length needs. */
 static Expr *parse_chain(Lex *lx, const char *word, ExK k, Expr *(*next)(Lex *)) {
-    Expr *l = next(lx);
-    while (l && cy_skip_kw(lx, word)) {
-        Expr *r = next(lx);
-        if (!r) { cy_expr_free(l); return NULL; }
-        l = expr_new(lx, k, l, r);
+    Expr *part[CY_CHAIN_PARTS], *e;
+    size_t n = 0, count = 0;
+    for (;;) {
+        e = next(lx);
+        for (size_t c = ++count; e && c % 2 == 0; c /= 2) e = expr_new(lx, k, part[--n], e);
+        if (!e || !cy_skip_kw(lx, word)) break;
+        part[n++] = e;
     }
-    return l;
+    while (n > 0) {
+        if (e) e = expr_new(lx, k, part[--n], e);
+        else cy_expr_free(part[--n]);
+    }
+    return e;
 }
 static Expr *parse_and(Lex *lx) { return parse_chain(lx, "and", EX_AND, parse_cmp); }
 static Expr *parse_xor(Lex *lx) { return parse_chain(lx, "xor", EX_XOR, parse_and); }

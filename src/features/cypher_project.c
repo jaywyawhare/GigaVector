@@ -161,17 +161,24 @@ static char *col_name(const Ret *r) {
     return gv_dup_cstr(buf);
 }
 
-/** @brief Whether two simple expressions are written the same; 0 when either has scopes of its own. */
-static int opd_same(const Opd *a, const Opd *b) {
+static int opd_same(const Opd *a, const Opd *b);
+
+/** @brief Whether two simple expressions are written the same but for their left operands; 0 when either has scopes of its own. */
+static int opd_same_node(const Opd *a, const Opd *b) {
     if (a->k != b->k || a->nargs != b->nargs || a->binop != b->binop || a->littype != b->littype) return 0;
     if (a->ncase || a->celse || a->lclist || a->lcwhere || a->pcpat || a->nmk || b->ncase || b->celse || b->lclist || b->lcwhere || b->pcpat || b->nmk) return 0;
     const char *x[] = {a->var, a->prop, a->lit}, *y[] = {b->var, b->prop, b->lit};
     for (int i = 0; i < 3; i++) if (strcmp(x[i] ? x[i] : "", y[i] ? y[i] : "") != 0) return 0;
     if (strcasecmp(a->fname ? a->fname : "", b->fname ? b->fname : "") != 0) return 0;
-    if (!a->l != !b->l || !a->r != !b->r) return 0;
-    if ((a->l && !opd_same(a->l, b->l)) || (a->r && !opd_same(a->r, b->r))) return 0;
+    if (!a->r != !b->r || (a->r && !opd_same(a->r, b->r))) return 0;
     for (size_t i = 0; i < a->nargs; i++) if (!opd_same(a->args[i], b->args[i])) return 0;
     return 1;
+}
+
+/** @brief Whether two simple expressions are written the same; 0 when either has scopes of its own. */
+static int opd_same(const Opd *a, const Opd *b) {
+    for (; a && b; a = a->l, b = b->l) if (!opd_same_node(a, b)) return 0;
+    return !a && !b;
 }
 
 static const char *item_name(const Ret *it) {
