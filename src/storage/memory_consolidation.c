@@ -14,9 +14,6 @@
 #include "storage/db_internal.h"
 
 static void l2_normalize(float *vector, size_t dimension) {
-    if (vector == NULL || dimension == 0) {
-        return;
-    }
     double sum = 0.0;
     for (size_t i = 0; i < dimension; i++) {
         sum += (double)vector[i] * (double)vector[i];
@@ -45,49 +42,20 @@ static char *merge_provenance_source(const char *source_a, const char *source_b)
         snprintf(combined, len, "%s;%s", a, b);
         return combined;
     }
-    if (a_swap) {
-        return gv_dup_cstr(a);
-    }
-    if (b_swap) {
-        return gv_dup_cstr(b);
-    }
-    if (source_a && source_a[0] != '\0') {
-        return gv_dup_cstr(source_a);
-    }
-    if (source_b && source_b[0] != '\0') {
-        return gv_dup_cstr(source_b);
-    }
-    return gv_dup_cstr("merged");
+    return gv_dup_cstr(a_swap ? a : b_swap ? b : *a ? a : *b ? b : "merged");
 }
 
 static void copy_parent_links(GV_MemoryLayer *layer,
                               const char *new_id,
                               const GV_MemoryMetadata *meta,
                               const char *skip_id) {
-    if (layer == NULL || new_id == NULL || meta == NULL || meta->links == NULL) {
-        return;
-    }
-
-    for (size_t i = 0; i < meta->link_count; i++) {
+    for (size_t i = 0; meta != NULL && i < meta->link_count; i++) {
         const char *target = meta->links[i].target_memory_id;
         if (target == NULL || strcmp(target, skip_id) == 0) {
             continue;
         }
         memory_link_create(layer, new_id, target, meta->links[i].link_type,
                            meta->links[i].strength, meta->links[i].reason);
-    }
-}
-
-static float calculate_similarity_from_distance(float distance, GV_DistanceType dist_type) {
-    switch (dist_type) {
-        case GV_DISTANCE_COSINE:
-            return 1.0f - distance;
-        case GV_DISTANCE_EUCLIDEAN:
-            return 1.0f / (1.0f + distance);
-        case GV_DISTANCE_DOT_PRODUCT:
-            return distance;
-        default:
-            return 1.0f - (distance / 2.0f);
     }
 }
 
@@ -136,8 +104,7 @@ int memory_find_similar(GV_MemoryLayer *layer, double threshold,
                 continue;
             }
             
-            float similarity = calculate_similarity_from_distance(search_results[j].distance,
-                                                                   GV_DISTANCE_COSINE);
+            float similarity = 1.0f - search_results[j].distance;
             
             if (similarity >= (float)threshold) {
                 int duplicate = 0;
@@ -210,90 +177,37 @@ char *memory_merge(GV_MemoryLayer *layer, const char *memory_id_1,
         return NULL;
     }
     
-    size_t merged_len = 0;
-    if (mem1.content) merged_len += strlen(mem1.content);
-    if (mem2.content) merged_len += strlen(mem2.content);
-    merged_len += 10;
-    
-    char *merged_content = (char *)gv_alloc(merged_len);
-    if (merged_content == NULL) {
-        memory_result_free(&mem1);
-        memory_result_free(&mem2);
-        return NULL;
-    }
-    
-    size_t pos = 0;
-    if (mem1.content) {
-        size_t l = strlen(mem1.content);
-        memcpy(merged_content + pos, mem1.content, l);
-        pos += l;
-    }
-    if (mem2.content) {
-        if (mem1.content) {
-            memcpy(merged_content + pos, ". ", 2);
-            pos += 2;
-        }
-        size_t l = strlen(mem2.content);
-        memcpy(merged_content + pos, mem2.content, l);
-        pos += l;
-    }
-    merged_content[pos] = '\0';
-
+    char *new_id = NULL;
     size_t dimension = layer->db->dimension;
-    float *merged_embedding = (float *)gv_alloc(dimension * sizeof(float));
-    if (merged_embedding == NULL) {
-        gv_free(merged_content);
-        memory_result_free(&mem1);
-        memory_result_free(&mem2);
-        return NULL;
+    const char *text1 = mem1.content ? mem1.content : "", *text2 = mem2.content ? mem2.content : "";
+    size_t cap = strlen(text1) + strlen(text2) + 3;
+    char *content = (char *)gv_alloc(cap);
+    float *embedding = (float *)gv_alloc(dimension * sizeof(float));
+    float *other = (float *)gv_alloc(dimension * sizeof(float));
+    if (content != NULL && embedding != NULL && other != NULL &&
+        memory_get_embedding(layer, memory_id_1, embedding, dimension) == 0 &&
+        memory_get_embedding(layer, memory_id_2, other, dimension) == 0) {
+        snprintf(content, cap, "%s%s%s", text1, mem1.content && mem2.content ? ". " : "", text2);
+        for (size_t i = 0; i < dimension; i++) {
+            embedding[i] = 0.5f * (embedding[i] + other[i]);
+        }
+        l2_normalize(embedding, dimension);
+
+        GV_MemoryMetadata meta;
+        memset(&meta, 0, sizeof(meta));
+        meta.memory_type = mem1.metadata ? mem1.metadata->memory_type : GV_MEMORY_TYPE_FACT;
+        meta.importance_score = mem1.metadata && mem2.metadata ?
+            (mem1.metadata->importance_score + mem2.metadata->importance_score) / 2.0 : 0.5;
+        meta.timestamp = time(NULL);
+        meta.consolidated = 1;
+        meta.source = merge_provenance_source(mem1.metadata ? mem1.metadata->source : NULL,
+                                              mem2.metadata ? mem2.metadata->source : NULL);
+        new_id = memory_add(layer, content, embedding, &meta, NULL);
+        gv_free(meta.source);
     }
-
-    float *emb1 = (float *)gv_alloc(dimension * sizeof(float));
-    float *emb2 = (float *)gv_alloc(dimension * sizeof(float));
-    if (emb1 == NULL || emb2 == NULL) {
-        gv_free(emb1);
-        gv_free(emb2);
-        gv_free(merged_embedding);
-        gv_free(merged_content);
-        memory_result_free(&mem1);
-        memory_result_free(&mem2);
-        return NULL;
-    }
-
-    if (memory_get_embedding(layer, memory_id_1, emb1, dimension) != 0 ||
-        memory_get_embedding(layer, memory_id_2, emb2, dimension) != 0) {
-        gv_free(emb1);
-        gv_free(emb2);
-        gv_free(merged_embedding);
-        gv_free(merged_content);
-        memory_result_free(&mem1);
-        memory_result_free(&mem2);
-        return NULL;
-    }
-
-    for (size_t i = 0; i < dimension; i++) {
-        merged_embedding[i] = 0.5f * (emb1[i] + emb2[i]);
-    }
-    l2_normalize(merged_embedding, dimension);
-    gv_free(emb1);
-    gv_free(emb2);
-
-    GV_MemoryMetadata merged_meta;
-    memset(&merged_meta, 0, sizeof(merged_meta));
-    merged_meta.memory_type = mem1.metadata ? mem1.metadata->memory_type : GV_MEMORY_TYPE_FACT;
-    merged_meta.importance_score = mem1.metadata && mem2.metadata ?
-        (mem1.metadata->importance_score + mem2.metadata->importance_score) / 2.0 : 0.5;
-    merged_meta.timestamp = time(NULL);
-    merged_meta.consolidated = 1;
-    merged_meta.source = merge_provenance_source(
-        mem1.metadata ? mem1.metadata->source : NULL,
-        mem2.metadata ? mem2.metadata->source : NULL);
-
-    char *new_id = memory_add(layer, merged_content, merged_embedding, &merged_meta, NULL);
-
-    gv_free(merged_meta.source);
-    gv_free(merged_embedding);
-    gv_free(merged_content);
+    gv_free(content);
+    gv_free(embedding);
+    gv_free(other);
 
     if (new_id != NULL) {
         copy_parent_links(layer, new_id, mem1.metadata, memory_id_2);
@@ -304,9 +218,6 @@ char *memory_merge(GV_MemoryLayer *layer, const char *memory_id_1,
 
     memory_result_free(&mem1);
     memory_result_free(&mem2);
-    merged_meta.source = NULL;
-    memory_metadata_free(&merged_meta);
-
     return new_id;
 }
 
@@ -396,13 +307,9 @@ int memory_archive(GV_MemoryLayer *layer, const char *memory_id) {
         return -1;
     }
     
-    if (mem.metadata == NULL) {
-        memory_result_free(&mem);
-        return -1;
-    }
-    
+    int rc = mem.metadata != NULL ? 0 : -1;
     memory_result_free(&mem);
-    return 0;
+    return rc;
 }
 
 void memory_pair_free(GV_MemoryPair *pair) {
