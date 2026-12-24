@@ -114,10 +114,15 @@ void rest_sb_string(RestSb *sb, const char *str) {
         rest_sb_puts(sb, "null");
         return;
     }
-    rest_sb_reserve(sb, strlen(str) + 2);
+    const char *end = str + strlen(str);
+    rest_sb_reserve(sb, (size_t)(end - str) + 2);
     rest_sb_put(sb, "\"", 1);
-    for (const unsigned char *c = (const unsigned char *)str; *c && !sb->err; c++) {
+    for (const char *c = str; c < end && !sb->err; c++) {
         char esc[8];
+        size_t run = gv_json_plain_run(c, (size_t)(end - c));
+        rest_sb_put(sb, c, run);
+        c += run;
+        if (c == end) break;
         switch (*c) {
             case '"':  rest_sb_put(sb, "\\\"", 2); break;
             case '\\': rest_sb_put(sb, "\\\\", 2); break;
@@ -125,12 +130,8 @@ void rest_sb_string(RestSb *sb, const char *str) {
             case '\r': rest_sb_put(sb, "\\r", 2); break;
             case '\t': rest_sb_put(sb, "\\t", 2); break;
             default:
-                if (*c < 0x20) {
-                    snprintf(esc, sizeof(esc), "\\u%04x", *c);
-                    rest_sb_put(sb, esc, 6);
-                } else {
-                    rest_sb_put(sb, (const char *)c, 1);
-                }
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned char)*c);
+                rest_sb_put(sb, esc, 6);
         }
     }
     rest_sb_put(sb, "\"", 1);

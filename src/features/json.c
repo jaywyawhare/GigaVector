@@ -502,6 +502,18 @@ static bool utf8_valid(const char *text) {
     return true;
 }
 
+size_t gv_json_plain_run(const char *s, size_t n) {
+    const uint64_t ones = UINT64_C(0x0101010101010101), tops = UINT64_C(0x8080808080808080);
+    size_t i = 0;
+    for (uint64_t x; i + sizeof(x) <= n; i += sizeof(x)) {
+        memcpy(&x, s + i, sizeof(x));
+        uint64_t quote = x ^ ones * '"', slash = x ^ ones * '\\';
+        if ((((x - ones * 0x20) & ~x) | ((quote - ones) & ~quote) | ((slash - ones) & ~slash)) & tops) break;
+    }
+    while (i < n && (unsigned char)s[i] >= 0x20 && s[i] != '"' && s[i] != '\\') i++;
+    return i;
+}
+
 static char *parse_string_content(ParserState *state) {
     if (*state->pos != '"') {
         state->error = GV_JSON_ERROR_INVALID_STRING;
@@ -518,8 +530,9 @@ static char *parse_string_content(ParserState *state) {
     }
 
     while (*state->pos && *state->pos != '"') {
-        if (length + 6 >= capacity) {
-            capacity *= 2;
+        size_t run = gv_json_plain_run(state->pos, (size_t)(state->end - state->pos));
+        if (length + run + 6 >= capacity) {
+            capacity = capacity * 2 > length + run + 6 ? capacity * 2 : length + run + 7;
             char *new_buffer = (char *)gv_realloc(buffer, capacity);
             if (new_buffer == NULL) {
                 gv_free(buffer);
@@ -527,6 +540,12 @@ static char *parse_string_content(ParserState *state) {
                 return NULL;
             }
             buffer = new_buffer;
+        }
+        if (run > 0) {
+            memcpy(buffer + length, state->pos, run);
+            length += run;
+            state->pos += run;
+            continue;
         }
 
         if (*state->pos == '\\') {
@@ -593,12 +612,10 @@ static char *parse_string_content(ParserState *state) {
                     state->error = GV_JSON_ERROR_INVALID_STRING;
                     return NULL;
             }
-        } else if ((unsigned char)*state->pos < 0x20) {
+        } else {
             gv_free(buffer);
             state->error = GV_JSON_ERROR_INVALID_STRING;
             return NULL;
-        } else {
-            buffer[length++] = *state->pos;
         }
         state->pos++;
     }
@@ -1091,8 +1108,7 @@ static int stringify_grow(StringifyState *state, size_t needed) {
     return 0;
 }
 
-static int stringify_append(StringifyState *state, const char *str) {
-    size_t len = strlen(str);
+static int stringify_append_text(StringifyState *state, const char *str, size_t len) {
     if (stringify_grow(state, len) != 0) {
         return -1;
     }
@@ -1102,13 +1118,12 @@ static int stringify_append(StringifyState *state, const char *str) {
     return 0;
 }
 
+static int stringify_append(StringifyState *state, const char *str) {
+    return stringify_append_text(state, str, strlen(str));
+}
+
 static int stringify_append_char(StringifyState *state, char c) {
-    if (stringify_grow(state, 1) != 0) {
-        return -1;
-    }
-    state->buffer[state->length++] = c;
-    state->buffer[state->length] = '\0';
-    return 0;
+    return stringify_append_text(state, &c, 1);
 }
 
 static int stringify_indent(StringifyState *state) {
@@ -1128,9 +1143,14 @@ static int stringify_string(StringifyState *state, const char *str) {
         return -1;
     }
 
-    for (const char *p = str; *p; p++) {
+    const char *end = str + strlen(str);
+    for (const char *p = str; p < end; p++) {
         char escape_buf[8];
-        const char *to_append = NULL;
+        const char *to_append = escape_buf;
+        size_t run = gv_json_plain_run(p, (size_t)(end - p));
+        if (stringify_append_text(state, p, run) != 0) return -1;
+        p += run;
+        if (p == end) break;
 
         switch (*p) {
             case '"':  to_append = "\\\""; break;
@@ -1140,19 +1160,10 @@ static int stringify_string(StringifyState *state, const char *str) {
             case '\n': to_append = "\\n";  break;
             case '\r': to_append = "\\r";  break;
             case '\t': to_append = "\\t";  break;
-            default:
-                if ((unsigned char)*p < 0x20) {
-                    snprintf(escape_buf, sizeof(escape_buf), "\\u%04x", (unsigned char)*p);
-                    to_append = escape_buf;
-                } else {
-                    if (stringify_append_char(state, *p) != 0) {
-                        return -1;
-                    }
-                    continue;
-                }
+            default:   snprintf(escape_buf, sizeof(escape_buf), "\\u%04x", (unsigned char)*p);
         }
 
-        if (to_append && stringify_append(state, to_append) != 0) {
+        if (stringify_append(state, to_append) != 0) {
             return -1;
         }
     }

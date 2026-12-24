@@ -581,6 +581,38 @@ void test_number_arrays(void) {
     PASS();
 }
 
+/** Text of every length with a special character at every place survives a round trip, in the expected spelling. */
+void test_string_runs(void) {
+    TEST("string runs");
+    static const struct { char raw; const char *json; } special[] = {
+        {'"', "\\\""}, {'\\', "\\\\"}, {'\n', "\\n"}, {'\x01', "\\u0001"}, {'\x1f', "\\u001f"}, {' ', " "},
+        {'\x7f', "\x7f"}, {'\xc3', "\xc3"}, {'!', "!"}, {'#', "#"}, {'[', "["}, {']', "]"}};
+    int bad = 0;
+    for (size_t n = 1; n <= 700; n += n < 40 ? 1 : 97) {
+        for (size_t at = 0; at < n; at += n < 40 ? 1 : 13) {
+            for (size_t s = 0; s < sizeof(special) / sizeof(special[0]); s++) {
+                char raw[701], want[720];
+                memset(raw, 'a' + (int)(n % 26), n);
+                raw[at] = special[s].raw;
+                raw[n] = '\0';
+                snprintf(want, sizeof(want), "\"%.*s%s%s\"", (int)at, raw, special[s].json, raw + at + 1);
+                GV_JsonValue *val = gv_json_string(raw);
+                char *text = gv_json_stringify(val, false);
+                GV_JsonValue *back = gv_json_parse(want, NULL);
+                bad += !text || strcmp(text, want) != 0 || !back || strcmp(gv_json_get_string(back), raw) != 0;
+                gv_json_free(back);
+                gv_free(text);
+                gv_json_free(val);
+            }
+        }
+    }
+    GV_JsonError err = GV_JSON_OK;
+    bad += gv_json_parse("\"abcdefgh\tijk\"", &err) != NULL || err != GV_JSON_ERROR_INVALID_STRING;
+    bad += gv_json_parse("\"abcdefghijk", &err) != NULL || err != GV_JSON_ERROR_UNEXPECTED_END;
+    if (bad) { FAIL("a string changed"); return; }
+    PASS();
+}
+
 /** Client text must be UTF-8; stored text and provider replies are taken as they are. */
 void test_strict_strings(void) {
     TEST("strict strings");
@@ -603,6 +635,7 @@ int main(void) {
     test_strict_strings();
     test_number_values();
     test_number_arrays();
+    test_string_runs();
     test_parse_null();
     test_parse_bool();
     test_parse_numbers();

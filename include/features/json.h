@@ -87,6 +87,9 @@ GV_JsonValue *gv_json_parse(const char *json_str, GV_JsonError *error);
  */
 GV_JsonValue *gv_json_parse_strict(const char *json_str, GV_JsonError *error);
 
+/** How many of the @p n characters at @p s stand for themselves in a JSON string: up to a quote, backslash or control character. */
+size_t gv_json_plain_run(const char *s, size_t n);
+
 /**
  * @brief Get error description string.
  *
