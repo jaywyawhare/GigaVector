@@ -395,6 +395,37 @@ class TestReplication(LifetimeCase):
             assert mgr.list_replicas() == []
         """))
 
+    def test_routed_while_registering(self) -> None:
+        self.survive("from unittest import mock\nfrom gigavector import _core\n" + textwrap.dedent(self._START)
+                     + textwrap.dedent("""
+            mgr.sync_commit(1000)
+            mgr.set_read_policy(gv.ReadPolicy.ROUND_ROBIN)
+            real, seen = _core.lib, []
+
+            class Lib:
+                def __getattr__(self, name):
+                    return getattr(real, name)
+
+                def gv_replication_register_follower_db(self, *args):
+                    status = real.gv_replication_register_follower_db(*args)
+                    seen.append(mgr.route_read_db()._db)
+                    return status
+
+                def gv_replication_register_follower_memory(self, *args):
+                    status = real.gv_replication_register_follower_memory(*args)
+                    seen.append(mgr.route_read_memory(None)._layer)
+                    return status
+
+            other = database()
+            other_layer = gv.MemoryLayer(other)
+            with mock.patch.object(_core, "lib", Lib()):
+                mgr.register_follower_db("b", other)
+                mgr.register_follower_memory("b", other_layer)
+            assert seen == [other._db, other_layer._layer], seen
+            follower.close()
+            mgr.get_stats()
+        """))
+
     def test_routed_read_outlives_manager(self) -> None:
         self.survive(textwrap.dedent(self._START) + textwrap.dedent("""
             mgr.sync_commit(1000)
@@ -482,6 +513,204 @@ class TestClosedParts(LifetimeCase):
             made.close()
             refused(layer.add, "Ann knows Bob.", [1.0, 0.0, 0.0])
         """)
+
+
+class TestFailedConstruction(LifetimeCase):
+    """An object that could not be made does not keep its database from closing."""
+
+    def test_failed_create(self) -> None:
+        self.survive("""
+            from unittest import mock
+            from gigavector import _core
+            real = _core.lib
+
+            class Refusing:
+                def __getattr__(self, name):
+                    refuse = name.startswith("gv_") and name.endswith("_create") and "config" not in name
+                    return (lambda *args: _core.ffi.NULL) if refuse else getattr(real, name)
+
+            for make in (gv.Server, gv.GrpcServer, gv.HybridSearcher, gv.MemoryLayer, gv.CondManager, gv.SQLEngine,
+                         gv.Pipeline, gv.VacuumManager, gv.InferenceEngine,
+                         lambda db: gv.Agent(db, gv.AgentConfig(api_key="k")),
+                         lambda db: gv.ReplicationManager(db, gv.ReplicationConfig("a", "127.0.0.1:0"))):
+                db = database()
+                with mock.patch.object(_core, "lib", Refusing()):
+                    try:
+                        make(db)
+                    except RuntimeError as e:
+                        kept = e
+                    else:
+                        raise SystemExit(f"{make} did not fail")
+                db.close()
+                assert db._db == _core.ffi.NULL
+        """)
+
+    def test_bad_server_config(self) -> None:
+        self.survive("""
+            db = database()
+            try:
+                gv.Server(db, gv.ServerConfig(tls_cert_pem="x"))
+            except ValueError as e:
+                kept = e
+            db.close()
+            refused(db.search, [1.0, 0.0, 0.0], 1)
+        """)
+
+
+@unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+class TestFork(LifetimeCase):
+    """Threads do not survive a fork, so the child must not wait for them when it drops an object."""
+
+    _MAKE = {
+        "server": """
+            made = gv.Server(db, gv.ServerConfig(port=free_port(), bind_address="127.0.0.1", api_key="k" * 32,
+                                                 enable_logging=False))
+            if "microhttpd" in gv.build_features():
+                made.start()
+        """,
+        "grpc": """
+            made = gv.GrpcServer(db, gv.GrpcConfig(port=free_port(), bind_address="127.0.0.1",
+                                                   allow_unauthenticated=True))
+            made.start()
+        """,
+        "expiry": """
+            made = gv.TTLManager(gv.TTLConfig(cleanup_interval_seconds=60))
+            made.start_background_cleanup(db)
+        """,
+        "vacuum": """
+            made = gv.VacuumManager(db, gv.VacuumConfig(interval_sec=60))
+            made.start_auto()
+        """,
+        "replication": """
+            made = gv.ReplicationManager(db, gv.ReplicationConfig(node_id="a", listen_address="127.0.0.1:0",
+                                                                  allow_unauthenticated=True))
+            made.start()
+        """,
+        "cluster": """
+            made = gv.Cluster(gv.ClusterConfig(node_id="a", listen_address="127.0.0.1:0", allow_unauthenticated=True))
+            made.start()
+        """,
+        "webhooks": "made = gv.WebhookManager()",
+        "database file": """
+            import tempfile
+            made = gv.Database.open(tempfile.mkdtemp() + "/a.db", dimension=3)
+            made.add_vector([1.0, 0.0, 0.0])
+        """,
+    }
+
+    def test_child_exits(self) -> None:
+        for name, make in self._MAKE.items():
+            with self.subTest(name):
+                self.survive("import os, signal\ndb = database()\n" + textwrap.dedent(make) + textwrap.dedent("""
+                    for drop in True, False:
+                        child = os.fork()
+                        if child == 0:
+                            if drop:
+                                del made
+                                gc.collect()
+                            sys.exit(0)
+                        for _ in range(100):
+                            done, status = os.waitpid(child, os.WNOHANG)
+                            if done:
+                                break
+                            time.sleep(0.1)
+                        else:
+                            os.kill(child, signal.SIGKILL)
+                            os.waitpid(child, 0)
+                            raise SystemExit(f"the forked child hangs, {drop=}")
+                        assert status == 0, status
+                    made.close()
+                """))
+
+
+class TestCloseOrder(LifetimeCase):
+    def test_objects_made_during_close(self) -> None:
+        self.survive("""
+            import threading
+            sys.setswitchinterval(1e-6)
+
+            def make():
+                kept = []
+                try:
+                    while True:
+                        kept.append(gv.CondManager(db))
+                except RuntimeError:
+                    pass
+
+            for _ in range(10):
+                db = database()
+                first = [gv.CondManager(db) for _ in range(3000)]
+                threads = [threading.Thread(target=make) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                time.sleep(0.005)
+                db.close()
+                for t in threads:
+                    t.join()
+                assert not db._db
+        """)
+
+    def test_failing_part(self) -> None:
+        self.survive("""
+            db = database()
+            bad, good = gv.CondManager(db), gv.SQLEngine(db)
+
+            def close():
+                raise KeyError("no")
+
+            bad.close = close
+            try:
+                db.close()
+            except KeyError:
+                pass
+            else:
+                raise SystemExit("the failure was hidden")
+            assert not db._db
+            refused(good.execute, "SELECT * FROM vectors LIMIT 1")
+            del bad.close
+        """)
+
+    def test_collected_in_one_cycle(self) -> None:
+        for name, make in {
+            "expiry": "x = gv.TTLManager(gv.TTLConfig(cleanup_interval_seconds=1)); x.start_background_cleanup(db)",
+            "vacuum": "x = gv.VacuumManager(db, gv.VacuumConfig(interval_sec=1)); x.start_auto()",
+            "transaction": "x = db.begin(); x.add_vector([1.0, 2.0, 3.0])",
+            "hybrid": "bm25 = gv.BM25Index(); x = gv.HybridSearcher(db, bm25)",
+        }.items():
+            with self.subTest(name):
+                self.survive(f"""
+                    from unittest import mock
+                    from gigavector import _core
+                    real, freed = _core.lib, []
+
+                    class Lib:
+                        def __getattr__(self, name):
+                            found = getattr(real, name)
+                            if not name.endswith(("_destroy", "_close", "_rollback")):
+                                return found
+                            return lambda *args: (freed.append(name), found(*args))[1]
+
+                    def cycle():
+                        db = database()
+                        {make}
+                        db.cycle = [db, x]
+
+                    gc.disable()
+                    with mock.patch.object(_core, "lib", Lib()):
+                        cycle()
+                        gc.collect()
+                    time.sleep(0.1)
+                    assert freed.count("gv_db_close") == 1 and freed.index("gv_db_close") > 0, freed
+                """)
+
+
+class TestOldCallers(LifetimeCase):
+    def test_other_llm_objects_are_ignored(self) -> None:
+        class Slotted:
+            __slots__ = ()
+
+        for other in object(), Slotted():
+            gv.ContextGraph(gv.ContextGraphConfig(llm=other, embedding_service=other)).close()
 
 
 if __name__ == "__main__":

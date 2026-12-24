@@ -121,9 +121,6 @@ class _Owner(_Closeable):
     _handle: _Handle
 
     def close(self) -> None:
-        self._handle.close()
-
-    def __del__(self) -> None:
         if hasattr(self, "_handle"):
             self._handle.close()
 

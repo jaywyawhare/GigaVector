@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import functools
+import os
 import re
 import threading
 import warnings
 import weakref
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from enum import IntEnum
+from types import FunctionType
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, TypeVar
 
 from . import _columns
@@ -85,11 +88,170 @@ def _row_error(status: int) -> GigaVectorError:
     return kind(_reason(text) if status in (-3, -4) else text)
 
 
+class _ClosedError(GigaVectorError, ValueError):
+    """A call on a closed object."""
+
+
 class _Closeable:
-    """Context manager that calls ``close`` on exit."""
+    """Owner of one C object, freed by ``close``, at the end of a ``with`` block or by the garbage collector.
+
+    ``handle`` names the attribute holding the C object and ``free`` the C function that frees it. The parents
+    of an object are those whose C objects it uses: closing a parent closes the object first.
+    """
+
+    _closed = False
+    _owned = True
+    _handle_name: str
+    _free_name: str
+
+    def __init_subclass__(cls, handle: str = "", free: str = "", **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if handle:
+            cls._handle_name, cls._free_name = handle, free
+            setattr(cls, handle, ffi.NULL)
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        self = super().__new__(cls)
+        self._pid = os.getpid()
+        self._lock = threading.RLock()
+        self._changed = threading.Condition(self._lock)
+        self._callers: dict[int, int] = {}
+        self._closer: Optional[int] = None
+        self._parents: dict[Any, Any] = {}
+        self._children: dict[int, weakref.ref] = {}
+        self._deferred = False
+        return self
 
     def close(self) -> None:
-        raise NotImplementedError
+        """Wait for guarded calls on other threads to finish, close what was built on this object, then free it."""
+        me = threading.get_ident()
+        with self._lock:
+            if self._closed:
+                if me not in self._callers:
+                    self._changed.wait_for(lambda: self._closer in (None, me))
+                return
+            self._closed, self._closer = True, me
+        try:
+            with self._lock:
+                self._changed.wait_for(lambda: all(caller == me for caller in self._callers))
+            failure = self._close_children()
+            with self._lock:
+                self._deferred = self._awaits_child()
+            if not self._deferred:
+                self._finish()
+            if failure is not None:
+                raise failure
+        finally:
+            with self._lock:
+                self._closer = None
+                self._changed.notify_all()
+
+    def _close_children(self) -> Optional[Exception]:
+        """Close every child, also those made meanwhile; returns the first failure."""
+        failure: Optional[Exception] = None
+        seen: list[Any] = []
+        while True:
+            with self._lock:
+                children = [ref() for ref in list(self._children.values())]
+            children = [c for c in children if c is not None and not any(c is s for s in seen)]
+            if not children:
+                return failure
+            for child in children:
+                try:
+                    child.close()
+                except Exception as e:
+                    failure = failure or e
+            seen += children
+
+    def _awaits_child(self) -> bool:
+        """Whether a child is still to be closed by the garbage collector, which clears weak references first."""
+        children = [ref() for ref in list(self._children.values())]
+        return any(child is None or child._deferred for child in children)
+
+    def _finish(self) -> None:
+        """Free the C object, then let go of the parents."""
+        try:
+            self._free()
+        finally:
+            parents, self._parents = self._parents, {}
+            for parent in parents.values():
+                self._leave(parent)
+
+    def _free(self) -> None:
+        handle = getattr(self, self._handle_name)
+        setattr(self, self._handle_name, ffi.NULL)
+        if handle and self._owned:
+            getattr(lib, self._free_name)(handle)
+
+    def _depend(self, slot: Any, parent: Any) -> None:
+        """Keep ``parent`` alive in ``slot``, and close this object before ``parent`` closes."""
+        ref = weakref.ref(self)
+        with self._lock:
+            old = self._parents.pop(slot, None)
+            if parent is not None:
+                self._parents[slot] = parent
+            if isinstance(parent, _Closeable):
+                with parent._lock:
+                    parent._children[id(self)] = ref
+            left = not any(held is old for held in self._parents.values())
+        if left:
+            self._leave(old)
+
+    def _leave(self, parent: Any) -> None:
+        """Forget this object in ``parent``, and free ``parent`` if it only waited for that."""
+        if not isinstance(parent, _Closeable):
+            return
+        with parent._lock:
+            parent._children.pop(id(self), None)
+            last = parent._deferred and not parent._awaits_child()
+            if last:
+                parent._deferred = False
+        if last:
+            parent._finish()
+
+    @contextmanager
+    def _built_on(self, parents: Mapping[Any, Any]) -> Iterator[None]:
+        """Hold ``parents`` (by slot) open while the block hands them to C; depend on them unless it fails."""
+        held: list[_Closeable] = []
+        try:
+            for slot, parent in parents.items():
+                if isinstance(parent, _Closeable):
+                    parent._begin_call()
+                    held.append(parent)
+                self._depend(("new", slot), parent)
+            yield
+            for slot, parent in parents.items():
+                self._depend(slot, parent)
+        finally:
+            for slot in parents:
+                self._depend(("new", slot), None)
+            for parent in held:
+                parent._end_call()
+
+    def _begin_call(self) -> None:
+        """Keep this object open until ``_end_call``."""
+        me = threading.get_ident()
+        with self._lock:
+            if self._closed:
+                raise _ClosedError(f"{type(self).__name__.lower()} is closed")
+            self._callers[me] = self._callers.get(me, 0) + 1
+
+    def _end_call(self) -> None:
+        me = threading.get_ident()
+        with self._lock:
+            self._callers[me] -= 1
+            if not self._callers[me]:
+                del self._callers[me]
+                if self._closed:
+                    self._changed.notify_all()
+
+    def _hold(self, fn: Callable[[], Any]) -> Any:
+        """``fn()`` with this object kept open."""
+        self._begin_call()
+        try:
+            return fn()
+        finally:
+            self._end_call()
 
     def __enter__(self: _Self) -> _Self:
         return self
@@ -97,29 +259,35 @@ class _Closeable:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-
-class _AutoClose:
-    """Calls ``close`` when the object is collected."""
-
-    def close(self) -> None:
-        raise NotImplementedError
-
     def __del__(self) -> None:
-        self.close()
+        if self._pid == os.getpid():    # threads that close() joins do not exist in a forked child
+            self.close()
 
 
-def _depend(child: Any, slot: Any, parent: Any) -> None:
-    """Keep ``parent`` alive in ``slot`` of ``child``, and close ``child`` before ``parent`` closes."""
-    child.__dict__.setdefault("_parents", {})[slot] = parent
-    if parent is not None:
-        parent.__dict__.setdefault("_dependents", weakref.WeakSet()).add(child)
+def _guarded(fn: Callable) -> Callable:
+    """Wrap a method so it fails once its object is closed, and close() waits for it to return."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        self._begin_call()
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._end_call()
+    return wrapper
 
 
-def _close_dependents(parent: Any) -> None:
-    """Close what still uses the C object of ``parent``."""
-    for child in list(parent.__dict__.get("_dependents", ())):
-        if any(held is parent for held in child._parents.values()):
-            child.close()
+def _guard_methods(*unguarded: str) -> Callable[[type], type]:
+    """Class decorator that guards every public method and property but ``unguarded``."""
+    def guard(cls: type) -> type:
+        for name, attr in list(vars(cls).items()):
+            if name in unguarded or name.startswith("_"):
+                continue
+            if isinstance(attr, property) and attr.fget is not None:
+                setattr(cls, name, property(_guarded(attr.fget), attr.fset, attr.fdel, attr.__doc__))
+            elif isinstance(attr, FunctionType):
+                setattr(cls, name, _guarded(attr))
+        return cls
+    return guard
 
 
 def _pairs(metadata: Any, keepalive: list) -> tuple[CData, CData, int]:
@@ -590,14 +758,13 @@ def _text_options(prefix: str, fuzzy: int | str) -> CData:
     return opts
 
 
-class Database(_Closeable):
+@_guard_methods()
+class Database(_Closeable, handle="_db", free="gv_db_close"):
     """GigaVector database for storing and querying high-dimensional vectors."""
 
     _db: CData
     dimension: int
     path: str | None = None
-    _closed: bool
-    _owned: bool
     _retry_policy: RetryPolicy
 
     def __init__(
@@ -610,11 +777,7 @@ class Database(_Closeable):
     ) -> None:
         self._db = handle
         self.dimension = int(dimension)
-        self._closed = False
         self._owned = owned
-        self._use_cv = threading.Condition()
-        self._in_flight = 0
-        self._tls = threading.local()
         self._retry_policy = retry_policy if retry_policy is not None else VECTOR_RETRY
 
     @classmethod
@@ -741,23 +904,6 @@ class Database(_Closeable):
         if db == ffi.NULL:
             raise DatabaseOpenError(_reason(f"cannot map {path}"))
         return cls(db, int(lib.gv_database_dimension(db)) or dimension)
-
-    def close(self) -> None:
-        """Close the database, waiting for calls in flight on other threads to finish."""
-        cv = getattr(self, "_use_cv", None)
-        if cv is None:
-            return
-        own = getattr(self._tls, "depth", 0)
-        with cv:
-            if self._closed:
-                return
-            self._closed = True
-            while self._in_flight > own:
-                cv.wait()
-            _close_dependents(self)
-            handle, self._db = self._db, ffi.NULL
-        if self._owned and handle is not None and handle != ffi.NULL:
-            lib.gv_db_close(handle)
 
     def get_stats(self) -> DBStats:
         """
@@ -1610,8 +1756,6 @@ class Database(_Closeable):
 
     def add_sparse_vector(self, indices: Sequence[int], values: Sequence[float],
                           metadata: dict[str, str] | None = None) -> None:
-        if self._db is None or self._closed:
-            raise RuntimeError("database is closed")
         if len(indices) != len(values):
             raise ValueError("indices and values must have same length")
         nnz = len(indices)
@@ -1900,59 +2044,6 @@ class Database(_Closeable):
             raise RuntimeError("gv_db_import_json failed")
         return int(n)
 
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
-
-
-_DB_UNGUARDED = frozenset({"close", "borrow", "open", "open_auto", "open_mmap"})
-
-
-def _db_guarded(fn: Callable) -> Callable:
-    """Wrap a Database method so it fails once closed and close() waits for it to return."""
-    @functools.wraps(fn)
-    def wrapper(self, *args, **kwargs):
-        cv = self._use_cv
-        with cv:
-            if self._closed:
-                raise RuntimeError("database is closed")
-            self._in_flight += 1
-        tls = self._tls
-        tls.depth = getattr(tls, "depth", 0) + 1
-        try:
-            return fn(self, *args, **kwargs)
-        finally:
-            tls.depth -= 1
-            with cv:
-                self._in_flight -= 1
-                if self._in_flight == 0 or self._closed:
-                    cv.notify_all()
-    return wrapper
-
-
-def _with_db(fn: Callable) -> Callable:
-    """Wrap a method of an object bound to ``self._db`` so the database stays open while it runs."""
-    @functools.wraps(fn)
-    def wrapper(self, *args, **kwargs):
-        return self._db._hold(fn, self, *args, **kwargs)
-    return wrapper
-
-
-def _guard_database_methods(cls: type) -> None:
-    for name, attr in list(vars(cls).items()):
-        if name in _DB_UNGUARDED or name.startswith("_"):
-            continue
-        if isinstance(attr, property) and attr.fget is not None:
-            setattr(cls, name, property(_db_guarded(attr.fget), attr.fset, attr.fdel, attr.__doc__))
-        elif callable(attr) and not isinstance(attr, (classmethod, staticmethod, type)):
-            setattr(cls, name, _db_guarded(attr))
-
-
-_guard_database_methods(Database)
-Database._hold = _db_guarded(lambda _self, fn, *args, **kwargs: fn(*args, **kwargs))
-
 
 class LLMError(IntEnum):
     SUCCESS = 0
@@ -2040,32 +2131,22 @@ class LLMResponse:
     cache_write_1h_tokens: int = 0
 
 
-class LLM(_Closeable):
+class LLM(_Closeable, handle="_llm", free="gv_llm_destroy"):
     """LLM client for generating responses using various providers."""
 
     _llm: CData
-    _closed: bool
 
     def __init__(self, config: LLMConfig) -> None:
         c_config, _refs = config._to_c_config()
         self._llm = lib.gv_llm_create(c_config)
         if self._llm == ffi.NULL:
             raise RuntimeError("Failed to create LLM instance. Make sure libcurl is installed and API key is valid.")
-        self._closed = False
         self._model = config.model
         self._retry_policy = RetryPolicy(
             max_retries=config.max_retries,
             base_delay=0.5,
             max_delay=8.0,
         )
-
-    def close(self) -> None:
-        """Close the LLM client and release resources."""
-        if not self._closed and self._llm != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_llm_destroy(self._llm)
-            self._llm = ffi.NULL
-            self._closed = True
 
     def generate_response(
         self,
@@ -2202,28 +2283,18 @@ class EmbeddingConfig:
         return c_config, _refs
 
 
-class EmbeddingService(_Closeable):
+class EmbeddingService(_Closeable, handle="_service", free="gv_embedding_service_destroy"):
     """Embedding service for generating vector embeddings from text."""
 
     _service: CData
-    _closed: bool
 
     def __init__(self, config: EmbeddingConfig, retry_policy: Optional[RetryPolicy] = None) -> None:
         c_config, _refs = config._to_c_config()
         self._service = lib.gv_embedding_service_create(c_config)
         if self._service == ffi.NULL:
             raise RuntimeError("Failed to create embedding service")
-        self._closed = False
         self._retry_policy = retry_policy if retry_policy is not None else NETWORK_RETRY
 
-    def close(self) -> None:
-        """Close the embedding service and release resources."""
-        if not self._closed and self._service != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_embedding_service_destroy(self._service)
-            self._service = ffi.NULL
-            self._closed = True
-    
     def generate(self, text: str) -> Optional[Sequence[float]]:
         """Generate embedding for a single text.
         
@@ -2309,25 +2380,16 @@ class EmbeddingService(_Closeable):
         return embeddings
 
 
-class EmbeddingCache(_Closeable):
+class EmbeddingCache(_Closeable, handle="_cache", free="gv_embedding_cache_destroy"):
     """Embedding cache for storing and retrieving embeddings."""
 
     _cache: CData
-    _closed: bool
 
     def __init__(self, max_size: int = 1000) -> None:
         self._cache = lib.gv_embedding_cache_create(max_size)
         if self._cache == ffi.NULL:
             raise RuntimeError("Failed to create embedding cache")
-        self._closed = False
 
-    def close(self) -> None:
-        """Close the cache and release resources."""
-        if not self._closed and self._cache != ffi.NULL:
-            lib.gv_embedding_cache_destroy(self._cache)
-            self._cache = ffi.NULL
-            self._closed = True
-    
     def get(self, text: str) -> Optional[Sequence[float]]:
         """Get embedding from cache.
         
@@ -2596,13 +2658,12 @@ def _copy_memory_result(c_result_ptr: CData) -> Optional[MemoryResult]:
         return None
 
 
-class MemoryLayer(_Closeable):
+@_guard_methods()
+class MemoryLayer(_Closeable, handle="_layer", free="gv_memory_layer_destroy"):
     """Memory layer for semantic memory storage and retrieval."""
 
     _layer: CData
     _db: Database
-    _closed: bool
-    _owned: bool
     _retry_policy: RetryPolicy
     _c_refs: list
 
@@ -2645,16 +2706,12 @@ class MemoryLayer(_Closeable):
         else:
             c_config.llm_config = ffi.NULL
         
-        self._layer = lib.gv_memory_layer_create(db._db, c_config)
-        if self._layer == ffi.NULL:
-            raise RuntimeError("Failed to create memory layer")
-        
         self._db = db
-        _depend(self, "db", db)
-        if config.enable_context_graph:
-            _depend(self, "embedding_service", cg_cfg.embedding_service)
-        self._closed = False
-        self._owned = True
+        service = cg_cfg.embedding_service if config.enable_context_graph else None
+        with self._built_on({"db": db, "embedding_service": service}):
+            self._layer = lib.gv_memory_layer_create(db._db, c_config)
+            if self._layer == ffi.NULL:
+                raise RuntimeError("Failed to create memory layer")
 
     @classmethod
     def borrow(cls, handle: CData, db: Database) -> "MemoryLayer":
@@ -2662,21 +2719,11 @@ class MemoryLayer(_Closeable):
         obj = cls.__new__(cls)
         obj._layer = handle
         obj._db = db
-        _depend(obj, "db", db)
-        obj._closed = False
+        obj._depend("db", db)
         obj._owned = False
         obj._retry_policy = db._retry_policy
         return obj
 
-    def close(self) -> None:
-        """Close the memory layer and release resources."""
-        if not self._closed and self._layer != ffi.NULL:
-            _close_dependents(self)
-            if self._owned:
-                lib.gv_memory_layer_destroy(self._layer)
-            self._layer = ffi.NULL
-            self._closed = True
-    
     def add(
         self,
         content: str,
@@ -2699,9 +2746,6 @@ class MemoryLayer(_Closeable):
         *,
         ingest_context: bool = True,
     ) -> str:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
-        
         if len(embedding) != self._db.dimension:
             raise ValueError(f"Embedding dimension {len(embedding)} does not match database dimension {self._db.dimension}")
         
@@ -2725,9 +2769,6 @@ class MemoryLayer(_Closeable):
         return memory_id
     
     def extract_from_conversation(self, conversation: str, conversation_id: Optional[str] = None) -> list[str]:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
-        
         conv_id_bytes = conversation_id.encode() if conversation_id else ffi.NULL
         embeddings_ptr = ffi.new("float**")
         count_ptr = ffi.new("size_t *")
@@ -2753,9 +2794,6 @@ class MemoryLayer(_Closeable):
         return memory_ids
     
     def extract_from_text(self, text: str, source: Optional[str] = None) -> list[str]:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
-        
         source_bytes = source.encode() if source else ffi.NULL
         embeddings_ptr = ffi.new("float**")
         count_ptr = ffi.new("size_t *")
@@ -2781,9 +2819,6 @@ class MemoryLayer(_Closeable):
         return memory_ids
     
     def consolidate(self, threshold: Optional[float] = None, strategy: Optional[ConsolidationStrategy] = None) -> int:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
-        
         actual_threshold = threshold if threshold is not None else -1.0
         actual_strategy = int(strategy) if strategy is not None else -1
         
@@ -2794,9 +2829,6 @@ class MemoryLayer(_Closeable):
         return result
     
     def search(self, query_embedding: Sequence[float], k: int = 10, distance: DistanceType = DistanceType.COSINE) -> list[MemoryResult]:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
-        
         if len(query_embedding) != self._db.dimension:
             raise ValueError(f"Query embedding dimension {len(query_embedding)} does not match database dimension {self._db.dimension}")
         
@@ -2832,8 +2864,6 @@ class MemoryLayer(_Closeable):
         source: Optional[str] = None,
         candidate_vector_indices: Optional[Sequence[int]] = None,
     ) -> list[MemoryResult]:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
         if len(query_embedding) != self._db.dimension:
             raise ValueError(
                 f"Query embedding dimension {len(query_embedding)} does not match "
@@ -2871,9 +2901,6 @@ class MemoryLayer(_Closeable):
         return results
     
     def get(self, memory_id: str) -> Optional[MemoryResult]:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
-        
         c_result = ffi.new("GV_MemoryResult *")
         ret = lib.gv_memory_get(self._layer, memory_id.encode(), c_result)
         
@@ -2885,9 +2912,6 @@ class MemoryLayer(_Closeable):
         return result
     
     def delete(self, memory_id: str) -> bool:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
-        
         result = lib.gv_memory_delete(self._layer, memory_id.encode())
         return result == 0
 
@@ -2898,8 +2922,6 @@ class MemoryLayer(_Closeable):
         embedding: Optional[Sequence[float]] = None,
         metadata: Optional[MemoryMetadata] = None,
     ) -> bool:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
         c_embedding = ffi.NULL
         if embedding is not None:
             if len(embedding) != self._db.dimension:
@@ -2924,8 +2946,6 @@ class MemoryLayer(_Closeable):
         strength: float = 1.0,
         reason: Optional[str] = None,
     ) -> None:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
         reason_bytes = reason.encode() if reason else ffi.NULL
         rc = lib.gv_memory_link_create(
             self._layer,
@@ -2939,8 +2959,6 @@ class MemoryLayer(_Closeable):
             raise RuntimeError("Failed to create memory link")
 
     def link_remove(self, source_id: str, target_id: str) -> None:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
         rc = lib.gv_memory_link_remove(
             self._layer, source_id.encode(), target_id.encode(),
         )
@@ -2948,8 +2966,6 @@ class MemoryLayer(_Closeable):
             raise RuntimeError("Failed to remove memory link")
 
     def links(self, memory_id: str, *, max_links: int = 64) -> list[MemoryLink]:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
         c_links = ffi.new("GV_MemoryLink[]", max_links)
         n = lib.gv_memory_link_get(self._layer, memory_id.encode(), c_links, max_links)
         if n < 0:
@@ -2980,8 +2996,6 @@ class MemoryLayer(_Closeable):
         return out
 
     def record_access(self, memory_id: str, relevance: float = 1.0) -> None:
-        if self._closed:
-            raise ValueError("Memory layer is closed")
         rc = lib.gv_memory_record_access(
             self._layer, memory_id.encode(), relevance,
         )
@@ -2990,8 +3004,6 @@ class MemoryLayer(_Closeable):
 
     def extract_context_entities(self, text: str) -> list[str]:
         """Extract entity names from text into the layer context graph."""
-        if self._closed:
-            raise ValueError("Memory layer is closed")
         names_ptr = ffi.new("char ***")
         count_ptr = ffi.new("size_t *")
         rc = lib.gv_memory_layer_extract_context_entities(
@@ -3167,33 +3179,23 @@ class ContextGraphConfig:
         return c_config
 
 
-class ContextGraph(_Closeable):
+class ContextGraph(_Closeable, handle="_graph", free="gv_context_graph_destroy"):
     """Context graph for entity and relationship extraction and querying."""
 
     _graph: CData
     _config: ContextGraphConfig
-    _closed: bool
 
     def __init__(self, config: Optional[ContextGraphConfig] = None) -> None:
         if config is None:
             config = ContextGraphConfig()
 
         c_config = config._to_c_config()
-        self._graph = lib.gv_context_graph_create(c_config)
-        if self._graph == ffi.NULL:
-            raise RuntimeError("Failed to create context graph")
-        _depend(self, "llm", config.llm)
-        _depend(self, "embedding_service", config.embedding_service)
+        with self._built_on({"llm": config.llm, "embedding_service": config.embedding_service}):
+            self._graph = lib.gv_context_graph_create(c_config)
+            if self._graph == ffi.NULL:
+                raise RuntimeError("Failed to create context graph")
         self._config = config
-        self._closed = False
 
-    def close(self) -> None:
-        """Close the context graph and release resources."""
-        if not self._closed and self._graph != ffi.NULL:
-            lib.gv_context_graph_destroy(self._graph)
-            self._graph = ffi.NULL
-            self._closed = True
-    
     def extract(
         self,
         text: str,
@@ -3558,11 +3560,10 @@ def gpu_get_device_info(device_id: int) -> GPUDeviceInfo | None:
     )
 
 
-class GPUContext(_Closeable):
+class GPUContext(_Closeable, handle="_ctx", free="gv_gpu_destroy"):
     """GPU context for CUDA-accelerated operations."""
 
     _ctx: CData
-    _closed: bool
 
     def __init__(self, config: GPUConfig | None = None) -> None:
         c_config = ffi.new("GV_GPUConfig *")
@@ -3580,14 +3581,6 @@ class GPUContext(_Closeable):
         self._ctx = lib.gv_gpu_create(c_config)
         if self._ctx == ffi.NULL:
             raise RuntimeError("Failed to create GPU context")
-        self._closed = False
-
-    def close(self) -> None:
-        if not self._closed and self._ctx != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_gpu_destroy(self._ctx)
-            self._ctx = ffi.NULL
-            self._closed = True
 
     def synchronize(self) -> None:
         if lib.gv_gpu_synchronize(self._ctx) != 0:
@@ -3619,12 +3612,11 @@ class GPUContext(_Closeable):
         return ffi.string(err).decode("utf-8")
 
 
-class GPUIndex(_Closeable):
+class GPUIndex(_Closeable, handle="_index", free="gv_gpu_index_destroy"):
     """GPU index for accelerated k-NN search."""
 
     _index: CData
     _dimension: int
-    _closed: bool
 
     def __init__(self, ctx: GPUContext, vectors: Sequence[Sequence[float]] | None = None,
                  db: Database | None = None) -> None:
@@ -3634,22 +3626,16 @@ class GPUIndex(_Closeable):
                 raise ValueError("vectors cannot be empty")
             self._dimension = len(vectors[0])
             vec_buf = _float_rows(vectors, self._dimension)
-            self._index = lib.gv_gpu_index_create(ctx._ctx, vec_buf, count, self._dimension)
+            create = functools.partial(lib.gv_gpu_index_create, ctx._ctx, vec_buf, count, self._dimension)
         elif db is not None:
             self._dimension = db.dimension
-            self._index = lib.gv_gpu_index_from_db(ctx._ctx, db._db)
+            create = functools.partial(db._hold, lambda: lib.gv_gpu_index_from_db(ctx._ctx, db._db))
         else:
             raise ValueError("Either vectors or db must be provided")
-        if self._index == ffi.NULL:
-            raise RuntimeError("Failed to create GPU index")
-        _depend(self, "ctx", ctx)
-        self._closed = False
-
-    def close(self) -> None:
-        if not self._closed and self._index != ffi.NULL:
-            lib.gv_gpu_index_destroy(self._index)
-            self._index = ffi.NULL
-            self._closed = True
+        with self._built_on({"ctx": ctx}):
+            self._index = create()
+            if self._index == ffi.NULL:
+                raise RuntimeError("Failed to create GPU index")
 
     def add(self, vectors: Sequence[Sequence[float]]) -> None:
         vec_buf = _float_rows(vectors, self._dimension)
@@ -3730,16 +3716,15 @@ class ServerConfig:
     rbac_namespace: str | None = None
 
 
-class Server(_Closeable):
+class Server(_Closeable, handle="_server", free="gv_server_destroy"):
     """HTTP REST API server for GigaVector."""
 
     _server: CData
-    _closed: bool
     _db: Database
 
     def __init__(self, db: Database, config: ServerConfig | None = None) -> None:
         self._db = db
-        _depend(self, "db", db)
+        parents: dict[str, Any] = {"db": db}
         c_config = ffi.new("GV_ServerConfig *")
         lib.gv_server_config_init(c_config)
         self._bind_address = None
@@ -3776,41 +3761,26 @@ class Server(_Closeable):
             c_config.tls_key_pem = _cstr(config.tls_key_pem, self._keepalive)
             c_config.trusted_proxies = _cstr(config.trusted_proxies, self._keepalive)
             c_config.rbac_namespace = _cstr(config.rbac_namespace, self._keepalive)
-            _depend(self, "auth_manager", config.auth_manager)
-            _depend(self, "rbac", config.rbac)
-            _depend(self, "quota", config.quota)
+            parents.update(auth_manager=config.auth_manager, rbac=config.rbac, quota=config.quota)
             c_config.auth_manager = config.auth_manager._auth if config.auth_manager is not None else ffi.NULL
             c_config.rbac = config.rbac._mgr if config.rbac is not None else ffi.NULL
             c_config.quota = config.quota._mgr if config.quota is not None else ffi.NULL
             if config.enable_dashboard:
                 warnings.warn("ServerConfig.enable_dashboard is ignored by the C server; "
                               "run gigavector.dashboard.DashboardServer instead", stacklevel=2)
-        self._server = lib.gv_server_create(db._db, c_config)
-        if self._server == ffi.NULL:
-            raise RuntimeError("Failed to create server")
-        self._closed = False
-
-    def close(self) -> None:
-        if not self._closed and self._server != ffi.NULL:
-            lib.gv_server_destroy(self._server)
-            self._server = ffi.NULL
-            self._closed = True
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
+        with self._built_on(parents):
+            self._server = lib.gv_server_create(db._db, c_config)
+            if self._server == ffi.NULL:
+                raise RuntimeError("Failed to create server")
 
     def set_graphs(self, kg=None, graph=None) -> None:
         """Expose optional KnowledgeGraph / GraphDB under /kg/* and /graph/*."""
-        lib.gv_server_set_graphs(
-            self._server,
-            kg._kg if kg is not None else ffi.NULL,
-            graph._g if graph is not None else ffi.NULL,
-        )
-        _depend(self, "kg", kg)
-        _depend(self, "graph", graph)
+        with self._built_on({"kg": kg, "graph": graph}):
+            lib.gv_server_set_graphs(
+                self._server,
+                kg._kg if kg is not None else ffi.NULL,
+                graph._g if graph is not None else ffi.NULL,
+            )
 
     def start(self) -> None:
         rc = lib.gv_server_start(self._server)
@@ -4032,11 +4002,10 @@ class ShardConfig:
     replication_factor: int = 3
 
 
-class ShardManager(_Closeable):
+class ShardManager(_Closeable, handle="_mgr", free="gv_shard_manager_destroy"):
     """Shard manager for distributed GigaVector."""
 
     _mgr: CData
-    _closed: bool
 
     def __init__(self, config: ShardConfig | None = None) -> None:
         c_config = ffi.new("GV_ShardConfig *")
@@ -4049,15 +4018,6 @@ class ShardManager(_Closeable):
         self._mgr = lib.gv_shard_manager_create(c_config)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create shard manager")
-        self._closed = False
-        self._owned = True
-
-    def close(self) -> None:
-        if not self._closed and self._mgr != ffi.NULL:
-            if getattr(self, "_owned", True):
-                lib.gv_shard_manager_destroy(self._mgr)
-            self._mgr = ffi.NULL
-            self._closed = True
 
     def add_shard(self, shard_id: int, node_address: str) -> None:
         if lib.gv_shard_add(self._mgr, shard_id, node_address.encode()) != 0:
@@ -4066,7 +4026,7 @@ class ShardManager(_Closeable):
     def remove_shard(self, shard_id: int) -> None:
         if lib.gv_shard_remove(self._mgr, shard_id) != 0:
             raise RuntimeError("Failed to remove shard")
-        _depend(self, shard_id, None)
+        self._depend(("shard", shard_id), None)
 
     def get_shard_for_vector(self, vector_id: int) -> int:
         return int(lib.gv_shard_for_vector(self._mgr, vector_id))
@@ -4134,9 +4094,9 @@ class ShardManager(_Closeable):
             raise RuntimeError("Failed to cancel rebalancing")
 
     def attach_local(self, shard_id: int, db: Database) -> None:
-        if lib.gv_shard_attach_local(self._mgr, shard_id, db._db) != 0:
-            raise RuntimeError("Failed to attach local database")
-        _depend(self, shard_id, db)
+        with self._built_on({("shard", shard_id): db}):
+            if lib.gv_shard_attach_local(self._mgr, shard_id, db._db) != 0:
+                raise RuntimeError("Failed to attach local database")
 
     def migrate_vectors(self, from_shard: int, to_shard: int, count: int = 1) -> int:
         """Migrate vectors between attached local shard databases."""
@@ -4161,12 +4121,6 @@ class ShardManager(_Closeable):
                 f"to={to_shard}, index={vector_index})"
             )
         return int(out[0])
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
 
 
 class ReplicationRole(IntEnum):
@@ -4217,11 +4171,10 @@ class ReplicationConfig:
     allow_unauthenticated: bool = False
 
 
-class ReplicationManager(_Closeable):
+class ReplicationManager(_Closeable, handle="_mgr", free="gv_replication_destroy"):
     """Replication manager for high availability."""
 
     _mgr: CData
-    _closed: bool
 
     def __init__(self, db: Database, config: ReplicationConfig) -> None:
         c_config = ffi.new("GV_ReplicationConfig *")
@@ -4243,18 +4196,11 @@ class ReplicationManager(_Closeable):
         self._secret = ffi.new("char[]", config.secret.encode()) if config.secret else None
         c_config.secret = self._secret if self._secret is not None else ffi.NULL
         c_config.allow_unauthenticated = 1 if config.allow_unauthenticated else 0
-        self._mgr = lib.gv_replication_create(db._db, c_config)
-        if self._mgr == ffi.NULL:
-            raise RuntimeError("Failed to create replication manager")
-        self._closed = False
         self._leader_db = db
-        _depend(self, "leader", db)
-
-    def close(self) -> None:
-        if not self._closed and self._mgr != ffi.NULL:
-            handle, self._mgr = self._mgr, ffi.NULL
-            self._closed = True
-            lib.gv_replication_destroy(handle)
+        with self._built_on({"leader": db}):
+            self._mgr = lib.gv_replication_create(db._db, c_config)
+            if self._mgr == ffi.NULL:
+                raise RuntimeError("Failed to create replication manager")
 
     def start(self) -> None:
         if lib.gv_replication_start(self._mgr) != 0:
@@ -4283,8 +4229,8 @@ class ReplicationManager(_Closeable):
         """Remove a follower, waiting until every read routed to it is closed or collected."""
         if lib.gv_replication_remove_follower(self._mgr, node_id.encode()) != 0:
             raise RuntimeError("Failed to remove follower")
-        _depend(self, (node_id, "db"), None)
-        _depend(self, (node_id, "memory"), None)
+        self._depend((node_id, "db"), None)
+        self._depend((node_id, "memory"), None)
 
     def list_replicas(self) -> list[ReplicaInfo]:
         replicas_ptr = ffi.new("GV_ReplicaInfo **")
@@ -4357,11 +4303,16 @@ class ReplicationManager(_Closeable):
         """Primary database handle passed at construction."""
         return self._leader_db
 
+    def _parent_with(self, attribute: str, handle: CData) -> _Closeable:
+        """The registered object whose C object is ``handle``."""
+        with self._lock:
+            return next(p for p in self._parents.values() if getattr(p, attribute, None) == handle)
+
     def route_read_db(self) -> Database:
         """Return a non-owning Database wrapper for read routing; close it when the reads are done."""
         handle = self.route_read()
         db = Database.borrow(handle, self._leader_db.dimension)
-        _depend(db, "owner", next(p for p in self._parents.values() if isinstance(p, Database) and p._db == handle))
+        db._depend("owner", self._parent_with("_db", handle))
         return db
 
     def route_read(self) -> CData:
@@ -4379,16 +4330,16 @@ class ReplicationManager(_Closeable):
         return ffi.gc(db, release)
 
     def register_follower_db(self, node_id: str, db: Database) -> None:
-        if lib.gv_replication_register_follower_db(self._mgr, node_id.encode(), db._db) != 0:
-            raise RuntimeError(f"Failed to register follower db for {node_id}")
-        _depend(self, (node_id, "db"), db)
+        with self._built_on({(node_id, "db"): db}):
+            if lib.gv_replication_register_follower_db(self._mgr, node_id.encode(), db._db) != 0:
+                raise RuntimeError(f"Failed to register follower db for {node_id}")
 
     def register_follower_memory(self, node_id: str, memory: MemoryLayer) -> None:
-        if lib.gv_replication_register_follower_memory(
-            self._mgr, node_id.encode(), memory._layer,
-        ) != 0:
-            raise RuntimeError(f"Failed to register follower memory for {node_id}")
-        _depend(self, (node_id, "memory"), memory)
+        with self._built_on({(node_id, "memory"): memory}):
+            if lib.gv_replication_register_follower_memory(
+                self._mgr, node_id.encode(), memory._layer,
+            ) != 0:
+                raise RuntimeError(f"Failed to register follower memory for {node_id}")
 
     def route_read_memory(self, leader_memory: MemoryLayer) -> MemoryLayer:
         """Return follower memory when read routing selects a replica, else leader."""
@@ -4396,19 +4347,12 @@ class ReplicationManager(_Closeable):
         if layer == ffi.NULL:
             return leader_memory
         memory = MemoryLayer.borrow(layer, self._leader_db)
-        _depend(memory, "owner", next(p for p in self._parents.values()
-                                      if isinstance(p, MemoryLayer) and p._layer == layer))
+        memory._depend("owner", self._parent_with("_layer", layer))
         return memory
 
     def set_max_read_lag(self, max_lag: int) -> None:
         if lib.gv_replication_set_max_read_lag(self._mgr, max_lag) != 0:
             raise RuntimeError("Failed to set max read lag")
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
 
 
 class NodeRole(IntEnum):
@@ -4456,11 +4400,10 @@ class ClusterConfig:
     allow_unauthenticated: bool = False
 
 
-class Cluster(_Closeable):
+class Cluster(_Closeable, handle="_cluster", free="gv_cluster_destroy"):
     """Cluster manager for distributed GigaVector."""
 
     _cluster: CData
-    _closed: bool
 
     def __init__(self, config: ClusterConfig) -> None:
         c_config = ffi.new("GV_ClusterConfig *")
@@ -4478,17 +4421,9 @@ class Cluster(_Closeable):
         self._cluster = lib.gv_cluster_create(c_config)
         if self._cluster == ffi.NULL:
             raise RuntimeError("Failed to create cluster")
-        self._closed = False
         if config.secret and lib.gv_cluster_set_secret(self._cluster, config.secret.encode()) != 0:
             self.close()
             raise RuntimeError("Failed to set cluster secret")
-
-    def close(self) -> None:
-        if not self._closed and self._cluster != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_cluster_destroy(self._cluster)
-            self._cluster = ffi.NULL
-            self._closed = True
 
     def start(self) -> None:
         if lib.gv_cluster_start(self._cluster) != 0:
@@ -4561,16 +4496,9 @@ class Cluster(_Closeable):
             raise RuntimeError("Cluster has no shard manager")
         sm = ShardManager.__new__(ShardManager)
         sm._mgr = mgr
-        sm._closed = False
         sm._owned = False
-        _depend(sm, "cluster", self)
+        sm._depend("cluster", self)
         return sm
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
 
 
 class NSIndexType(IntEnum):
@@ -4609,7 +4537,7 @@ class NamespaceConfig:
     max_memory_bytes: int = 0
 
 
-class Namespace(_Closeable):
+class Namespace(_Closeable, handle="_ns", free="gv_namespace_release"):
     """A single namespace within the namespace manager."""
 
     _ns: CData
@@ -4618,32 +4546,12 @@ class Namespace(_Closeable):
     def __init__(self, handle: CData, dimension: int, manager: "NamespaceManager | None" = None) -> None:
         self._ns = handle
         self._dimension = dimension
-        self._manager = manager
-
-    def close(self) -> None:
-        """Release the reference taken by NamespaceManager.get()/create()."""
-        handle, self._ns = self._ns, ffi.NULL
-        if handle != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_namespace_release(handle)
-            if self._manager is not None:
-                self._manager._handles.discard(self)
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
-
-    def _handle(self) -> CData:
-        if self._ns == ffi.NULL:
-            raise RuntimeError("namespace handle is closed")
-        return self._ns
+        self._depend("manager", manager)
 
     def database(self) -> Database:
         """The namespace's database, with the full Database API. Closing this handle closes it."""
-        db = Database.borrow(lib.gv_namespace_get_db(self._handle()), self._dimension)
-        _depend(db, "namespace", self)
+        db = Database.borrow(lib.gv_namespace_get_db(self._ns), self._dimension)
+        db._depend("namespace", self)
         return db
 
     def add_vector(self, data: Sequence[float], metadata: dict[str, str] | None = None) -> None:
@@ -4658,10 +4566,10 @@ class Namespace(_Closeable):
             for i, (k, v) in enumerate(metadata.items()):
                 keys_arr[i] = _cstr(k, _ka)
                 vals_arr[i] = _cstr(v, _ka)
-            if lib.gv_namespace_add_vector_with_metadata(self._handle(), vec_buf, self._dimension, keys_arr, vals_arr, n) != 0:
+            if lib.gv_namespace_add_vector_with_metadata(self._ns, vec_buf, self._dimension, keys_arr, vals_arr, n) != 0:
                 raise RuntimeError("Failed to add vector with metadata")
         else:
-            if lib.gv_namespace_add_vector(self._handle(), vec_buf, self._dimension) != 0:
+            if lib.gv_namespace_add_vector(self._ns, vec_buf, self._dimension) != 0:
                 raise RuntimeError("Failed to add vector")
 
     def search(self, query: Sequence[float], k: int, distance: DistanceType = DistanceType.COSINE) -> list[SearchHit]:
@@ -4669,7 +4577,7 @@ class Namespace(_Closeable):
             raise ValueError(f"Expected dimension {self._dimension}, got {len(query)}")
         query_buf = ffi.new("float[]", list(query))
         results = ffi.new("GV_SearchResult[]", k)
-        n = lib.gv_namespace_search(self._handle(), query_buf, k, results, int(distance))
+        n = lib.gv_namespace_search(self._ns, query_buf, k, results, int(distance))
         if n < 0:
             raise RuntimeError("Namespace search failed")
         out = [SearchHit(distance=float(results[i].distance), vector=_copy_vector(results[i].vector), id=int(results[i].id)) for i in range(n)]
@@ -4677,20 +4585,20 @@ class Namespace(_Closeable):
         return out
 
     def delete_vector(self, index: int) -> None:
-        if lib.gv_namespace_delete_vector(self._handle(), index) != 0:
+        if lib.gv_namespace_delete_vector(self._ns, index) != 0:
             raise RuntimeError("Failed to delete vector")
 
     @property
     def count(self) -> int:
-        return int(lib.gv_namespace_count(self._handle()))
+        return int(lib.gv_namespace_count(self._ns))
 
     def save(self) -> None:
-        if lib.gv_namespace_save(self._handle()) != 0:
+        if lib.gv_namespace_save(self._ns) != 0:
             raise RuntimeError("Failed to save namespace")
 
     def get_info(self) -> NamespaceInfo:
         info = ffi.new("GV_NamespaceInfo *")
-        if lib.gv_namespace_get_info(self._handle(), info) != 0:
+        if lib.gv_namespace_get_info(self._ns, info) != 0:
             raise RuntimeError("Failed to get namespace info")
         result = NamespaceInfo(
             name=_str(info.name),
@@ -4705,27 +4613,16 @@ class Namespace(_Closeable):
         return result
 
 
-class NamespaceManager(_Closeable):
+class NamespaceManager(_Closeable, handle="_mgr", free="gv_namespace_manager_destroy"):
     """Manager for multiple namespaces."""
 
     _mgr: CData
-    _closed: bool
 
     def __init__(self, base_path: str | None = None) -> None:
         path = base_path.encode() if base_path else ffi.NULL
         self._mgr = lib.gv_namespace_manager_create(path)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create namespace manager")
-        self._closed = False
-        self._handles: weakref.WeakSet[Namespace] = weakref.WeakSet()
-
-    def close(self) -> None:
-        if not self._closed and self._mgr != ffi.NULL:
-            for ns in list(self._handles):
-                ns.close()
-            lib.gv_namespace_manager_destroy(self._mgr)
-            self._mgr = ffi.NULL
-            self._closed = True
 
     def create(self, config: NamespaceConfig) -> Namespace:
         c_config = ffi.new("GV_NamespaceConfig *")
@@ -4745,8 +4642,6 @@ class NamespaceManager(_Closeable):
 
     def get(self, name: str) -> Namespace | None:
         """Acquire a reference to namespace *name*; it stays valid across a concurrent delete until closed."""
-        if self._closed:
-            raise RuntimeError("namespace manager is closed")
         ns = lib.gv_namespace_acquire(self._mgr, name.encode())
         if ns == ffi.NULL:
             return None
@@ -4755,9 +4650,7 @@ class NamespaceManager(_Closeable):
         if lib.gv_namespace_get_info(ns, info) == 0:
             dim = info.dimension
             lib.gv_namespace_free_info(info)
-        handle = Namespace(ns, dim, self)
-        self._handles.add(handle)
-        return handle
+        return Namespace(ns, dim, self)
 
     def delete(self, name: str) -> None:
         if lib.gv_namespace_delete(self._mgr, name.encode()) != 0:
@@ -4805,11 +4698,10 @@ class TTLConfig:
     max_expired_per_cleanup: int = 1000
 
 
-class TTLManager(_Closeable):
+class TTLManager(_Closeable, handle="_mgr", free="gv_ttl_destroy"):
     """TTL manager for automatic data expiration."""
 
     _mgr: CData
-    _closed: bool
 
     def __init__(self, config: TTLConfig | None = None) -> None:
         c_config = ffi.new("GV_TTLConfig *")
@@ -4822,25 +4714,13 @@ class TTLManager(_Closeable):
         self._mgr = lib.gv_ttl_create(c_config)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create TTL manager")
-        self._closed = False
-
-    def close(self) -> None:
-        if not self._closed and self._mgr != ffi.NULL:
-            lib.gv_ttl_destroy(self._mgr)
-            self._mgr = ffi.NULL
-            self._closed = True
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
 
     def bind_database(self, db: Database) -> None:
         """Track *db*'s rows (default TTL for new rows; background cleanup when lazy_expiration is off)."""
-        if lib.gv_ttl_bind_database(self._mgr, db._db) != 0:
-            raise RuntimeError("Failed to bind TTL manager to database")
-        _depend(self, "bound", db)
+        with self._built_on({"bound": db}):
+            if lib.gv_ttl_bind_database(self._mgr, db._db) != 0:
+                lib.gv_ttl_bind_database(self._mgr, ffi.NULL)
+                raise RuntimeError("Failed to bind TTL manager to database")
 
     def save(self, path: str) -> None:
         if lib.gv_ttl_save(self._mgr, path.encode()) != 0:
@@ -4878,19 +4758,19 @@ class TTLManager(_Closeable):
         return int(remaining[0])
 
     def cleanup_expired(self, db: Database) -> int:
-        n = lib.gv_ttl_cleanup_expired(self._mgr, db._db)
+        n = db._hold(lambda: lib.gv_ttl_cleanup_expired(self._mgr, db._db))
         if n < 0:
             raise RuntimeError("Failed to cleanup expired")
         return n
 
     def start_background_cleanup(self, db: Database) -> None:
-        if lib.gv_ttl_start_background_cleanup(self._mgr, db._db) != 0:
-            raise RuntimeError("Failed to start background cleanup")
-        _depend(self, "cleanup", db)
+        with self._built_on({"cleanup": db}):
+            if lib.gv_ttl_start_background_cleanup(self._mgr, db._db) != 0:
+                raise RuntimeError("Failed to start background cleanup")
 
     def stop_background_cleanup(self) -> None:
         lib.gv_ttl_stop_background_cleanup(self._mgr)
-        _depend(self, "cleanup", None)
+        self._depend("cleanup", None)
 
     def is_background_cleanup_running(self) -> bool:
         return lib.gv_ttl_is_background_cleanup_running(self._mgr) == 1
@@ -4928,11 +4808,10 @@ class BM25Config:
     b: float = 0.75
 
 
-class BM25Index(_Closeable):
+class BM25Index(_Closeable, handle="_index", free="gv_bm25_destroy"):
     """BM25 full-text search index."""
 
     _index: CData
-    _closed: bool
 
     def __init__(self, config: BM25Config | None = None) -> None:
         c_config = ffi.new("GV_BM25Config *")
@@ -4943,14 +4822,6 @@ class BM25Index(_Closeable):
         self._index = lib.gv_bm25_create(c_config)
         if self._index == ffi.NULL:
             raise RuntimeError("Failed to create BM25 index")
-        self._closed = False
-
-    def close(self) -> None:
-        if not self._closed and self._index != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_bm25_destroy(self._index)
-            self._index = ffi.NULL
-            self._closed = True
 
     def add_document(self, doc_id: int, text: str) -> None:
         if lib.gv_bm25_add_document(self._index, doc_id, text.encode()) != 0:
@@ -5006,7 +4877,6 @@ class BM25Index(_Closeable):
             raise RuntimeError("Failed to load BM25 index")
         obj = cls.__new__(cls)
         obj._index = index
-        obj._closed = False
         return obj
 
 
@@ -5073,27 +4943,18 @@ def _hybrid_results(results: CData, n: int) -> list[HybridResult]:
     ) for r in (results[i] for i in range(n))]
 
 
-class HybridSearcher(_Closeable):
+class HybridSearcher(_Closeable, handle="_searcher", free="gv_hybrid_destroy"):
     """Hybrid searcher combining vector and text search."""
 
     _searcher: CData
-    _closed: bool
 
     def __init__(self, db: Database, bm25: BM25Index | None = None, config: HybridConfig | None = None) -> None:
         """Without ``bm25`` the text side is the index of :meth:`Database.enable_text_search`."""
         self._db = db
-        self._searcher = lib.gv_hybrid_create(db._db, bm25._index if bm25 else ffi.NULL, _hybrid_config(config))
-        if self._searcher == ffi.NULL:
-            raise RuntimeError("Failed to create hybrid searcher")
-        _depend(self, "db", db)
-        _depend(self, "bm25", bm25)
-        self._closed = False
-
-    def close(self) -> None:
-        if not self._closed and self._searcher != ffi.NULL:
-            lib.gv_hybrid_destroy(self._searcher)
-            self._searcher = ffi.NULL
-            self._closed = True
+        with self._built_on({"db": db, "bm25": bm25}):
+            self._searcher = lib.gv_hybrid_create(db._db, bm25._index if bm25 else ffi.NULL, _hybrid_config(config))
+            if self._searcher == ffi.NULL:
+                raise RuntimeError("Failed to create hybrid searcher")
 
     def search(self, query_vector: Sequence[float] | None, query_text: str | None, k: int) -> list[HybridResult]:
         vec_buf = _float_rows([query_vector], self._db.dimension) if query_vector else ffi.NULL
@@ -5197,11 +5058,10 @@ class AuthConfig:
     jwt_config: JWTConfig | None = None
 
 
-class AuthManager(_Closeable):
+class AuthManager(_Closeable, handle="_auth", free="gv_auth_destroy"):
     """Authentication manager for API key and JWT authentication."""
 
     _auth: CData
-    _closed: bool
 
     def __init__(self, config: AuthConfig | None = None) -> None:
         c_config = ffi.new("GV_AuthConfig *")
@@ -5229,14 +5089,6 @@ class AuthManager(_Closeable):
         self._auth = lib.gv_auth_create(c_config)
         if self._auth == ffi.NULL:
             raise RuntimeError("Failed to create auth manager")
-        self._closed = False
-
-    def close(self) -> None:
-        if not self._closed and self._auth != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_auth_destroy(self._auth)
-            self._auth = ffi.NULL
-            self._closed = True
 
     def generate_api_key(self, description: str, expires_at: int = 0,
                          scope: "AuthScope | None" = None) -> tuple[str, str]:
@@ -5335,7 +5187,7 @@ class DocSearchResult:
     best_chunk_index: int
 
 
-class MultiVecIndex(_AutoClose):
+class MultiVecIndex(_Closeable, handle="_index", free="gv_multivec_destroy"):
     def __init__(self, dimension: int, config: MultiVecConfig | None = None):
         cfg = ffi.new("GV_MultiVecConfig *")
         if config:
@@ -5348,11 +5200,6 @@ class MultiVecIndex(_AutoClose):
         if self._index == ffi.NULL:
             raise RuntimeError("Failed to create multi-vector index")
         self._dimension = dimension
-
-    def close(self) -> None:
-        if self._index != ffi.NULL:
-            lib.gv_multivec_destroy(self._index)
-            self._index = ffi.NULL
 
     def add_document(self, doc_id: int, chunks: list[list[float]]) -> None:
         arr = _float_rows(chunks, self._dimension)
@@ -5387,16 +5234,11 @@ class SnapshotInfo:
     label: str
 
 
-class SnapshotManager(_AutoClose):
+class SnapshotManager(_Closeable, handle="_mgr", free="gv_snapshot_manager_destroy"):
     def __init__(self, max_snapshots: int = 64):
         self._mgr = lib.gv_snapshot_manager_create(max_snapshots)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create snapshot manager")
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_snapshot_manager_destroy(self._mgr)
-            self._mgr = ffi.NULL
 
     def create_snapshot(self, vectors: list[list[float]], dimension: int, label: str = "") -> int:
         arr = _float_rows(vectors, dimension) if len(vectors) else ffi.NULL
@@ -5441,7 +5283,7 @@ class TxnStatus(IntEnum):
     ABORTED = 2
 
 
-class DBTransaction:
+class DBTransaction(_Closeable, handle="_txn", free="gv_db_rollback"):
     """Database-level MVCC transaction (snapshot isolation) from ``Database.begin()``.
 
     Reads see a consistent snapshot as of begin; writes are staged and applied
@@ -5452,12 +5294,7 @@ class DBTransaction:
         self._db = db
         self._txn = handle
         self._done = False
-        _depend(self, "db", db)
-
-    def close(self) -> None:
-        """Drop the staged writes; a later commit fails."""
-        handle, self._txn = self._txn, ffi.NULL
-        lib.gv_db_rollback(handle)
+        self._depend("db", db)
 
     def add_vector(self, vector: Sequence[float]) -> None:
         buf = ffi.new("float[]", [float(x) for x in vector])
@@ -5487,13 +5324,17 @@ class DBTransaction:
         """Apply the transaction. Raises ``TransactionConflict`` on a write-write conflict."""
         if self._done:
             return
-        handle, self._txn = self._txn, ffi.NULL
-        rc = lib.gv_db_commit(handle)
+        rc = self._hold(self._commit)
         self._done = True
+        self.close()
         if rc == 1:
             raise TransactionConflict("transaction aborted: write-write conflict")
         if rc != 0:
             raise RuntimeError("commit failed")
+
+    def _commit(self) -> int:
+        handle, self._txn = self._txn, ffi.NULL
+        return lib.gv_db_commit(handle)
 
     def rollback(self) -> None:
         if not self._done:
@@ -5514,15 +5355,15 @@ class TransactionConflict(RuntimeError):
     """Raised when a transaction commit is rejected due to a write-write conflict."""
 
 
-class Transaction:
+class Transaction(_Closeable, handle="_txn", free="gv_txn_rollback"):
     def __init__(self, txn, dimension: int, manager: "MVCCManager | None" = None):
         self._txn = txn
         self._dimension = dimension
         self._id = lib.gv_txn_id(txn)
         self._status = TxnStatus.ACTIVE
-        _depend(self, "manager", manager)
+        self._depend("manager", manager)
 
-    def close(self) -> None:
+    def _free(self) -> None:
         """Roll back unless the transaction has ended."""
         if self._status == TxnStatus.ACTIVE:
             self.rollback()
@@ -5580,18 +5421,12 @@ class Transaction:
         return False
 
 
-class MVCCManager(_AutoClose):
+class MVCCManager(_Closeable, handle="_mgr", free="gv_mvcc_destroy"):
     def __init__(self, dimension: int):
         self._mgr = lib.gv_mvcc_create(dimension)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create MVCC manager")
         self._dimension = dimension
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_mvcc_destroy(self._mgr)
-            self._mgr = ffi.NULL
 
     def begin(self) -> Transaction:
         txn = lib.gv_txn_begin(self._mgr)
@@ -5640,16 +5475,11 @@ class CollectionStats:
     last_search_latency_us: int = 0
 
 
-class QueryOptimizer(_AutoClose):
+class QueryOptimizer(_Closeable, handle="_opt", free="gv_optimizer_destroy"):
     def __init__(self):
         self._opt = lib.gv_optimizer_create()
         if self._opt == ffi.NULL:
             raise RuntimeError("Failed to create query optimizer")
-
-    def close(self) -> None:
-        if self._opt != ffi.NULL:
-            lib.gv_optimizer_destroy(self._opt)
-            self._opt = ffi.NULL
 
     def update_stats(self, stats: CollectionStats) -> None:
         cs = ffi.new("GV_CollectionStats *")
@@ -5699,16 +5529,11 @@ class PayloadOp(IntEnum):
     PREFIX = 7
 
 
-class PayloadIndex(_AutoClose):
+class PayloadIndex(_Closeable, handle="_idx", free="gv_payload_index_destroy"):
     def __init__(self):
         self._idx = lib.gv_payload_index_create()
         if self._idx == ffi.NULL:
             raise RuntimeError("Failed to create payload index")
-
-    def close(self) -> None:
-        if self._idx != ffi.NULL:
-            lib.gv_payload_index_destroy(self._idx)
-            self._idx = ffi.NULL
 
     def add_field(self, name: str, field_type: FieldType) -> None:
         if lib.gv_payload_index_add_field(self._idx, name.encode(), int(field_type)) != 0:
@@ -5753,7 +5578,7 @@ class DedupResult:
     distance: float
 
 
-class DedupIndex(_AutoClose):
+class DedupIndex(_Closeable, handle="_dedup", free="gv_dedup_destroy"):
     def __init__(self, dimension: int, config: DedupConfig | None = None):
         cfg = ffi.new("GV_DedupConfig *")
         c = config or DedupConfig()
@@ -5764,11 +5589,6 @@ class DedupIndex(_AutoClose):
         self._dedup = lib.gv_dedup_create(dimension, cfg)
         if self._dedup == ffi.NULL:
             raise RuntimeError("Failed to create dedup index")
-
-    def close(self) -> None:
-        if self._dedup != ffi.NULL:
-            lib.gv_dedup_destroy(self._dedup)
-            self._dedup = ffi.NULL
 
     def check(self, data: list[float]) -> bool:
         arr = ffi.new("float[]", data)
@@ -5812,7 +5632,7 @@ class MigrationInfo:
     error_message: str
 
 
-class Migration(_AutoClose):
+class Migration(_Closeable, handle="_mig", free="gv_migration_destroy"):
     def __init__(self, source_data: list[list[float]], dimension: int,
                  new_index_type: IndexType, config=None):
         self._mig = ffi.NULL
@@ -5840,11 +5660,6 @@ class Migration(_AutoClose):
     def cancel(self) -> None:
         lib.gv_migration_cancel(self._mig)
 
-    def close(self) -> None:
-        if self._mig != ffi.NULL:
-            lib.gv_migration_destroy(self._mig)
-            self._mig = ffi.NULL
-
 
 @dataclass(frozen=True)
 class VersionInfo:
@@ -5856,16 +5671,11 @@ class VersionInfo:
     data_size_bytes: int
 
 
-class VersionManager(_AutoClose):
+class VersionManager(_Closeable, handle="_mgr", free="gv_version_manager_destroy"):
     def __init__(self, max_versions: int = 64):
         self._mgr = lib.gv_version_manager_create(max_versions)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create version manager")
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_version_manager_destroy(self._mgr)
-            self._mgr = ffi.NULL
 
     def create_version(self, vectors: list[list[float]], dimension: int, label: str = "") -> int:
         arr = _float_rows(vectors, dimension) if len(vectors) else ffi.NULL
@@ -5899,16 +5709,11 @@ class ReadPolicy(IntEnum):
     RANDOM = 3
 
 
-class BloomFilter(_AutoClose):
+class BloomFilter(_Closeable, handle="_bf", free="gv_bloom_destroy"):
     def __init__(self, expected_items: int = 1000, fp_rate: float = 0.01):
         self._bf = lib.gv_bloom_create(expected_items, fp_rate)
         if self._bf == ffi.NULL:
             raise RuntimeError("Failed to create Bloom filter")
-
-    def close(self) -> None:
-        if self._bf != ffi.NULL:
-            lib.gv_bloom_destroy(self._bf)
-            self._bf = ffi.NULL
 
     def add(self, data: bytes) -> None:
         lib.gv_bloom_add(self._bf, data, len(data))
@@ -5947,7 +5752,7 @@ class TraceSpan:
     metadata: str | None
 
 
-class QueryTrace(_AutoClose):
+class QueryTrace(_Closeable, handle="_trace", free="gv_trace_destroy"):
     def __init__(self):
         self._trace = lib.gv_trace_begin()
         if self._trace == ffi.NULL:
@@ -5955,11 +5760,6 @@ class QueryTrace(_AutoClose):
 
     def end(self) -> None:
         lib.gv_trace_end(self._trace)
-
-    def close(self) -> None:
-        if self._trace != ffi.NULL:
-            lib.gv_trace_destroy(self._trace)
-            self._trace = ffi.NULL
 
     def span_start(self, name: str) -> None:
         lib.gv_trace_span_start(self._trace, name.encode())
@@ -6009,7 +5809,7 @@ class CacheStats:
     hit_rate: float
 
 
-class Cache(_AutoClose):
+class Cache(_Closeable, handle="_cache", free="gv_cache_destroy"):
     def __init__(self, config: CacheConfig | None = None):
         cfg = ffi.new("GV_CacheConfig *")
         lib.gv_cache_config_init(cfg)
@@ -6022,11 +5822,6 @@ class Cache(_AutoClose):
         self._cache = lib.gv_cache_create(cfg)
         if self._cache == ffi.NULL:
             raise RuntimeError("Failed to create cache")
-
-    def close(self) -> None:
-        if self._cache != ffi.NULL:
-            lib.gv_cache_destroy(self._cache)
-            self._cache = ffi.NULL
 
     def generation(self) -> int:
         """Generation to pass to store(); capture it before running the search."""
@@ -6107,16 +5902,11 @@ class SchemaDiff:
     new_type: SchemaFieldType | None
 
 
-class Schema(_AutoClose):
+class Schema(_Closeable, handle="_schema", free="gv_schema_destroy"):
     def __init__(self, version: int = 1):
         self._schema = lib.gv_schema_create(version)
         if self._schema == ffi.NULL:
             raise RuntimeError("Failed to create schema")
-
-    def close(self) -> None:
-        if self._schema != ffi.NULL:
-            lib.gv_schema_destroy(self._schema)
-            self._schema = ffi.NULL
 
     def add_field(self, name: str, field_type: SchemaFieldType,
                   required: bool = False, default_value: str = "") -> None:
@@ -6160,7 +5950,7 @@ class Schema(_AutoClose):
         return lib.gv_schema_is_compatible(self._schema, other._schema) == 0
 
 
-class Codebook(_AutoClose):
+class Codebook(_Closeable, handle="_cb", free="gv_codebook_destroy"):
     def __init__(self, dimension: int = 0, m: int = 0, nbits: int = 8, *, _ptr=None):
         if _ptr:
             self._cb = _ptr
@@ -6168,11 +5958,6 @@ class Codebook(_AutoClose):
             self._cb = lib.gv_codebook_create(dimension, m, nbits)
             if self._cb == ffi.NULL:
                 raise RuntimeError("Failed to create codebook")
-
-    def close(self) -> None:
-        if self._cb != ffi.NULL:
-            lib.gv_codebook_destroy(self._cb)
-            self._cb = ffi.NULL
 
     def train(self, data: list[list[float]], train_iters: int = 25) -> None:
         arr = _float_rows(data, self._cb.dimension)
@@ -6215,16 +6000,11 @@ class Codebook(_AutoClose):
         return Codebook(_ptr=cb)
 
 
-class PointIDMap(_AutoClose):
+class PointIDMap(_Closeable, handle="_map", free="gv_point_id_destroy"):
     def __init__(self, initial_capacity: int = 1024):
         self._map = lib.gv_point_id_create(initial_capacity)
         if self._map == ffi.NULL:
             raise MemoryError("Failed to create PointIDMap")
-
-    def close(self) -> None:
-        if self._map != ffi.NULL:
-            lib.gv_point_id_destroy(self._map)
-            self._map = ffi.NULL
 
     def set(self, string_id: str, index: int) -> None:
         if lib.gv_point_id_set(self._map, string_id.encode(), index) != 0:
@@ -6287,7 +6067,7 @@ class TLSConfig:
     verify_client: bool = False
 
 
-class TLSContext(_AutoClose):
+class TLSContext(_Closeable, handle="_ctx", free="gv_tls_destroy"):
     def __init__(self, config: TLSConfig):
         _ka: list = []
         c_cfg = ffi.new("GV_TLSConfig *")
@@ -6297,11 +6077,6 @@ class TLSContext(_AutoClose):
         c_cfg.min_version = config.min_version.value
         c_cfg.verify_client = 1 if config.verify_client else 0
         self._ctx = lib.gv_tls_create(c_cfg)
-
-    def close(self) -> None:
-        if self._ctx != ffi.NULL:
-            lib.gv_tls_destroy(self._ctx)
-            self._ctx = ffi.NULL
 
     @staticmethod
     def is_available() -> bool:
@@ -6342,7 +6117,7 @@ class NamedVectorHit:
     distance: float
 
 
-class NamedVectorStore(_Closeable):
+class NamedVectorStore(_Closeable, handle="_store", free="gv_named_vectors_destroy"):
     """Points that each hold several vectors, one per named field, searched exactly field by field.
 
     Point ids are small integers: memory grows with the largest id in use.
@@ -6352,15 +6127,6 @@ class NamedVectorStore(_Closeable):
         self._store = lib.gv_named_vectors_create()
         if self._store == ffi.NULL:
             raise MemoryError("Failed to create NamedVectorStore")
-
-    def close(self) -> None:
-        if self._store != ffi.NULL:
-            lib.gv_named_vectors_destroy(self._store)
-            self._store = ffi.NULL
-
-    def __del__(self) -> None:
-        if hasattr(self, "_store"):
-            self.close()
 
     def add_field(self, name: str, dimension: int, distance_type: int = DistanceType.EUCLIDEAN) -> None:
         """Add a field; points already stored have no vector in it."""
@@ -6585,10 +6351,8 @@ class RemoteShardClient:
             )
 
 
-class GrpcServer(_AutoClose):
+class GrpcServer(_Closeable, handle="_server", free="gv_grpc_destroy"):
     def __init__(self, db: "Database | CData", config: Optional[GrpcConfig] = None):
-        self._db = db
-        db_ptr = db._db if isinstance(db, Database) else db
         c_cfg = ffi.new("GV_GrpcConfig *")
         lib.gv_grpc_config_init(c_cfg)
         self._bind_address = None
@@ -6612,11 +6376,10 @@ class GrpcServer(_AutoClose):
                     buf = ffi.new("char[]", value.encode())
                     self._keepalive.append(buf)
                     setattr(c_cfg, field, buf)
-        self._server = lib.gv_grpc_create(db_ptr, c_cfg)
-        if self._server == ffi.NULL:
-            raise RuntimeError("Failed to create gRPC server")
-        if isinstance(db, Database):
-            _depend(self, "db", db)
+        with self._built_on({"db": db}):
+            self._server = lib.gv_grpc_create(db._db if isinstance(db, Database) else db, c_cfg)
+            if self._server == ffi.NULL:
+                raise RuntimeError("Failed to create gRPC server")
 
     def start(self) -> None:
         if lib.gv_grpc_start(self._server) != 0:
@@ -6624,11 +6387,6 @@ class GrpcServer(_AutoClose):
 
     def stop(self) -> None:
         lib.gv_grpc_stop(self._server)
-
-    def close(self) -> None:
-        if self._server != ffi.NULL:
-            lib.gv_grpc_destroy(self._server)
-            self._server = ffi.NULL
 
     def is_running(self) -> bool:
         return lib.gv_grpc_is_running(self._server) == 1
@@ -6695,7 +6453,7 @@ class AutoEmbedStats:
     avg_latency_ms: float
 
 
-class AutoEmbedder(_AutoClose):
+class AutoEmbedder(_Closeable, handle="_embedder", free="gv_auto_embed_destroy"):
     def __init__(self, config: AutoEmbedConfig):
         c_cfg = ffi.new("GV_AutoEmbedConfig *")
         lib.gv_auto_embed_config_init(c_cfg)
@@ -6720,11 +6478,6 @@ class AutoEmbedder(_AutoClose):
                 "Failed to create AutoEmbedder. "
                 "This feature requires libcurl - recompile the library with libcurl-dev installed."
             )
-
-    def close(self) -> None:
-        if self._embedder != ffi.NULL:
-            lib.gv_auto_embed_destroy(self._embedder)
-            self._embedder = ffi.NULL
 
     def embed_text(self, text: str) -> list[float]:
         out_dim = ffi.new("size_t *")
@@ -6766,7 +6519,7 @@ class DiskANNStats:
     disk_usage_bytes: int
 
 
-class DiskANNIndex(_AutoClose):
+class DiskANNIndex(_Closeable, handle="_index", free="gv_diskann_destroy"):
     def __init__(self, dimension: int, config: Optional[DiskANNConfig] = None):
         c_cfg = ffi.new("GV_DiskANNConfig *")
         lib.gv_diskann_config_init(c_cfg)
@@ -6783,11 +6536,6 @@ class DiskANNIndex(_AutoClose):
         if self._index == ffi.NULL:
             raise MemoryError("Failed to create DiskANN index")
         self._dim = dimension
-
-    def close(self) -> None:
-        if self._index != ffi.NULL:
-            lib.gv_diskann_destroy(self._index)
-            self._index = ffi.NULL
 
     def build(self, data: list[list[float]]) -> None:
         c_data = _float_rows(data, self._dim)
@@ -6885,16 +6633,11 @@ class GeoResult:
     distance_km: float
 
 
-class GeoIndex(_AutoClose):
+class GeoIndex(_Closeable, handle="_index", free="gv_geo_destroy"):
     def __init__(self):
         self._index = lib.gv_geo_create()
         if self._index == ffi.NULL:
             raise MemoryError("Failed to create GeoIndex")
-
-    def close(self) -> None:
-        if self._index != ffi.NULL:
-            lib.gv_geo_destroy(self._index)
-            self._index = ffi.NULL
 
     def insert(self, point_index: int, lat: float, lng: float) -> None:
         if lib.gv_geo_insert(self._index, point_index, lat, lng) != 0:
@@ -6931,7 +6674,7 @@ class LateInteractionResult:
     score: float
 
 
-class LateInteractionIndex(_AutoClose):
+class LateInteractionIndex(_Closeable, handle="_index", free="gv_late_interaction_destroy"):
     def __init__(self, config: Optional[LateInteractionConfig] = None):
         c_cfg = ffi.new("GV_LateInteractionConfig *")
         lib.gv_late_interaction_config_init(c_cfg)
@@ -6944,11 +6687,6 @@ class LateInteractionIndex(_AutoClose):
         if self._index == ffi.NULL:
             raise MemoryError("Failed to create LateInteractionIndex")
         self._token_dimension = c_cfg.token_dimension or LateInteractionConfig.token_dimension
-
-    def close(self) -> None:
-        if self._index != ffi.NULL:
-            lib.gv_late_interaction_destroy(self._index)
-            self._index = ffi.NULL
 
     def add_doc(self, token_embeddings: list[list[float]]) -> None:
         c_data = _float_rows(token_embeddings, self._token_dimension)
@@ -7017,16 +6755,11 @@ class AliasInfo:
     updated_at: int
 
 
-class AliasManager(_AutoClose):
+class AliasManager(_Closeable, handle="_mgr", free="gv_alias_manager_destroy"):
     def __init__(self):
         self._mgr = lib.gv_alias_manager_create()
         if self._mgr == ffi.NULL:
             raise MemoryError("Failed to create AliasManager")
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_alias_manager_destroy(self._mgr)
-            self._mgr = ffi.NULL
 
     def create(self, alias_name: str, collection_name: str) -> None:
         if lib.gv_alias_create(self._mgr, alias_name.encode(), collection_name.encode()) != 0:
@@ -7083,7 +6816,7 @@ class VacuumStats:
     total_runs: int
 
 
-class VacuumManager(_AutoClose):
+class VacuumManager(_Closeable, handle="_mgr", free="gv_vacuum_destroy"):
     def __init__(self, db: "Database | CData", config: Optional[VacuumConfig] = None):
         c_cfg = ffi.new("GV_VacuumConfig *")
         lib.gv_vacuum_config_init(c_cfg)
@@ -7093,16 +6826,10 @@ class VacuumManager(_AutoClose):
             c_cfg.batch_size = config.batch_size
             c_cfg.priority = config.priority
             c_cfg.interval_sec = config.interval_sec
-        self._mgr = lib.gv_vacuum_create(db._db if isinstance(db, Database) else db, c_cfg)
-        if self._mgr == ffi.NULL:
-            raise RuntimeError("Failed to create VacuumManager")
-        if isinstance(db, Database):
-            _depend(self, "db", db)
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_vacuum_destroy(self._mgr)
-            self._mgr = ffi.NULL
+        with self._built_on({"db": db}):
+            self._mgr = lib.gv_vacuum_create(db._db if isinstance(db, Database) else db, c_cfg)
+            if self._mgr == ffi.NULL:
+                raise RuntimeError("Failed to create VacuumManager")
 
     def run(self) -> None:
         if lib.gv_vacuum_run(self._mgr) != 0:
@@ -7133,7 +6860,7 @@ class ConsistencyLevel(IntEnum):
     SESSION = 3
 
 
-class ConsistencyManager:
+class ConsistencyManager(_Closeable, handle="_mgr", free="gv_consistency_destroy"):
     """Decides whether a replica is fresh enough for a read.
 
     It reads nothing itself: ask :meth:`allows` with the replica's lag and position, and send the read to
@@ -7144,15 +6871,6 @@ class ConsistencyManager:
         self._mgr = lib.gv_consistency_create(int(default_level))
         if self._mgr == ffi.NULL:
             raise MemoryError("Failed to create ConsistencyManager")
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_consistency_destroy(self._mgr)
-            self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        if hasattr(self, "_mgr"):
-            self.close()
 
     def set_default(self, level: ConsistencyLevel) -> None:
         if lib.gv_consistency_set_default(self._mgr, int(level)) != 0:
@@ -7216,17 +6934,11 @@ class QuotaResult(IntEnum):
     EXCEEDED = 2
 
 
-class QuotaManager(_AutoClose):
+class QuotaManager(_Closeable, handle="_mgr", free="gv_quota_destroy"):
     def __init__(self):
         self._mgr = lib.gv_quota_create()
         if self._mgr == ffi.NULL:
             raise MemoryError("Failed to create QuotaManager")
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_quota_destroy(self._mgr)
-            self._mgr = ffi.NULL
 
     def set_quota(self, tenant_id: str, config: QuotaConfig) -> None:
         c_cfg = ffi.new("GV_QuotaConfig *")
@@ -7277,7 +6989,7 @@ class CompressionStats:
     avg_ratio: float
 
 
-class Compressor(_AutoClose):
+class Compressor(_Closeable, handle="_comp", free="gv_compression_destroy"):
     def __init__(self, config: Optional[CompressionConfig] = None):
         c_cfg = ffi.new("GV_CompressionConfig *")
         lib.gv_compression_config_init(c_cfg)
@@ -7288,11 +7000,6 @@ class Compressor(_AutoClose):
         self._comp = lib.gv_compression_create(c_cfg)
         if self._comp == ffi.NULL:
             raise RuntimeError("Failed to create Compressor")
-
-    def close(self) -> None:
-        if self._comp != ffi.NULL:
-            lib.gv_compression_destroy(self._comp)
-            self._comp = ffi.NULL
 
     def compress(self, data: bytes) -> bytes:
         bound = lib.gv_compress_bound(self._comp, len(data))
@@ -7342,16 +7049,11 @@ class WebhookStats:
     callbacks_invoked: int
 
 
-class WebhookManager(_AutoClose):
+class WebhookManager(_Closeable, handle="_mgr", free="gv_webhook_destroy"):
     def __init__(self):
         self._mgr = lib.gv_webhook_create()
         if self._mgr == ffi.NULL:
             raise MemoryError("Failed to create WebhookManager")
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_webhook_destroy(self._mgr)
-            self._mgr = ffi.NULL
 
     def register(self, webhook_id: str, config: WebhookConfig) -> None:
         c_cfg = ffi.new("GV_WebhookConfig *")
@@ -7389,17 +7091,11 @@ class Permission(IntEnum):
     ALL = 15
 
 
-class RBACManager(_AutoClose):
+class RBACManager(_Closeable, handle="_mgr", free="gv_rbac_destroy"):
     def __init__(self):
         self._mgr = lib.gv_rbac_create()
         if self._mgr == ffi.NULL:
             raise MemoryError("Failed to create RBACManager")
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_rbac_destroy(self._mgr)
-            self._mgr = ffi.NULL
 
     def create_role(self, name: str) -> None:
         if lib.gv_rbac_create_role(self._mgr, name.encode()) != 0:
@@ -7495,7 +7191,7 @@ class RankedResult:
     vector_score: float
 
 
-class RankExpr(_AutoClose):
+class RankExpr(_Closeable, handle="_expr", free="gv_rank_expr_destroy"):
     def __init__(self, expression: str):
         self._expr = lib.gv_rank_expr_parse(expression.encode())
         if self._expr == ffi.NULL:
@@ -7524,11 +7220,6 @@ class RankExpr(_AutoClose):
             c_sigs[i].value = s.value
         return lib.gv_rank_expr_eval(self._expr, vector_score, c_sigs, len(signals))
 
-    def close(self) -> None:
-        if self._expr != ffi.NULL:
-            lib.gv_rank_expr_destroy(self._expr)
-            self._expr = ffi.NULL
-
 
 class QuantType(IntEnum):
     BINARY = 0
@@ -7551,7 +7242,7 @@ class QuantConfig:
     rabitq_seed: int = 42
 
 
-class QuantCodebook(_AutoClose):
+class QuantCodebook(_Closeable, handle="_cb", free="gv_quant_codebook_destroy"):
     def __init__(self, _ptr: CData):
         self._cb = _ptr
 
@@ -7604,11 +7295,6 @@ class QuantCodebook(_AutoClose):
             raise RuntimeError("Failed to load codebook")
         return cls(cb)
 
-    def close(self) -> None:
-        if self._cb != ffi.NULL:
-            lib.gv_quant_codebook_destroy(self._cb)
-            self._cb = ffi.NULL
-
 
 class FTLanguage(IntEnum):
     ENGLISH = 0
@@ -7649,17 +7335,12 @@ def _ft_config(config: Optional[FTConfig]) -> CData:
     return c_cfg
 
 
-class FTIndex(_AutoClose):
+class FTIndex(_Closeable, handle="_idx", free="gv_ft_destroy"):
     def __init__(self, config: Optional[FTConfig] = None):
         self._idx = None
         self._idx = lib.gv_ft_create(_ft_config(config))
         if self._idx == ffi.NULL:
             raise RuntimeError("Failed to create full-text index")
-
-    def close(self) -> None:
-        if self._idx != ffi.NULL:
-            lib.gv_ft_destroy(self._idx)
-            self._idx = ffi.NULL
 
     def add_document(self, doc_id: int, text: str) -> None:
         if lib.gv_ft_add_document(self._idx, doc_id, text.encode()) != 0:
@@ -7720,7 +7401,7 @@ class ONNXConfig:
     optimization_level: int = 1
 
 
-class ONNXModel(_AutoClose):
+class ONNXModel(_Closeable, handle="_model", free="gv_onnx_destroy"):
     def __init__(self, config: ONNXConfig):
         _ka: list = []
         c_cfg = ffi.new("GV_ONNXConfig *")
@@ -7732,11 +7413,6 @@ class ONNXModel(_AutoClose):
         self._model = lib.gv_onnx_load(c_cfg)
         if self._model == ffi.NULL:
             raise RuntimeError("Failed to load ONNX model")
-
-    def close(self) -> None:
-        if self._model != ffi.NULL:
-            lib.gv_onnx_destroy(self._model)
-            self._model = ffi.NULL
 
     def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
         c_docs = [ffi.new("char[]", d.encode()) for d in documents]
@@ -7786,7 +7462,7 @@ class AgentResult:
     error_message: str
 
 
-class Agent(_AutoClose):
+class Agent(_Closeable, handle="_agent", free="gv_agent_destroy"):
     def __init__(self, db: "Database", config: AgentConfig):
         _ka: list = []
         c_cfg = ffi.new("GV_AgentConfig *")
@@ -7798,15 +7474,10 @@ class Agent(_AutoClose):
         c_cfg.max_retries = config.max_retries
         c_cfg.system_prompt_override = _cstr(config.system_prompt_override, _ka) if config.system_prompt_override else ffi.NULL
         self._db = db
-        self._agent = lib.gv_agent_create(db._db, c_cfg)
-        if self._agent == ffi.NULL:
-            raise RuntimeError("Failed to create agent")
-        _depend(self, "db", db)
-
-    def close(self) -> None:
-        if self._agent != ffi.NULL:
-            lib.gv_agent_destroy(self._agent)
-            self._agent = ffi.NULL
+        with self._built_on({"db": db}):
+            self._agent = lib.gv_agent_create(db._db, c_cfg)
+            if self._agent == ffi.NULL:
+                raise RuntimeError("Failed to create agent")
 
     def query(self, natural_language_query: str, k: int = 10) -> AgentResult:
         r = lib.gv_agent_query(self._agent, natural_language_query.encode(), k)
@@ -7847,7 +7518,7 @@ class MuveraConfig:
     normalize: bool = True
 
 
-class MuveraEncoder(_AutoClose):
+class MuveraEncoder(_Closeable, handle="_enc", free="gv_muvera_destroy"):
     def __init__(self, config: Optional[MuveraConfig] = None):
         c_cfg = ffi.new("GV_MuveraConfig *")
         lib.gv_muvera_config_init(c_cfg)
@@ -7861,11 +7532,6 @@ class MuveraEncoder(_AutoClose):
         if self._enc == ffi.NULL:
             raise RuntimeError("Failed to create MUVERA encoder")
         self._token_dimension = c_cfg.token_dimension or MuveraConfig.token_dimension
-
-    def close(self) -> None:
-        if self._enc != ffi.NULL:
-            lib.gv_muvera_destroy(self._enc)
-            self._enc = ffi.NULL
 
     def encode(self, tokens: Sequence[Sequence[float]]) -> list[float]:
         num = len(tokens)
@@ -7928,7 +7594,7 @@ class SSOToken:
     is_admin: bool
 
 
-class SSOManager(_AutoClose):
+class SSOManager(_Closeable, handle="_mgr", free="gv_sso_destroy"):
     def __init__(self, config: SSOConfig):
         if config.provider == SSOProvider.OIDC and (not config.issuer_url or not config.client_id):
             raise ValueError("OIDC SSO requires issuer_url and client_id")
@@ -7956,12 +7622,6 @@ class SSOManager(_AutoClose):
                 "Failed to create SSO manager. "
                 "This feature requires libcurl - recompile the library with libcurl-dev installed."
             )
-
-    def close(self) -> None:
-        mgr = getattr(self, "_mgr", ffi.NULL)
-        if mgr != ffi.NULL:
-            lib.gv_sso_destroy(mgr)
-            self._mgr = ffi.NULL
 
     def discover(self) -> None:
         if lib.gv_sso_discover(self._mgr) != 0:
@@ -8050,7 +7710,7 @@ class TenantInfo:
     qps_avg: float
 
 
-class TieredManager(_AutoClose):
+class TieredManager(_Closeable, handle="_mgr", free="gv_tiered_destroy"):
     def __init__(self, config: Optional[TieredTenantConfig] = None):
         c_cfg = ffi.new("GV_TieredTenantConfig *")
         lib.gv_tiered_config_init(c_cfg)
@@ -8066,11 +7726,6 @@ class TieredManager(_AutoClose):
         self._mgr = lib.gv_tiered_create(c_cfg)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create tiered manager")
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_tiered_destroy(self._mgr)
-            self._mgr = ffi.NULL
 
     def add_tenant(self, tenant_id: str, tier: TenantTier = TenantTier.SHARED) -> None:
         if lib.gv_tiered_add_tenant(self._mgr, tenant_id.encode(), tier.value) != 0:
@@ -8136,7 +7791,7 @@ class InferenceResult:
     metadata_json: str
 
 
-class InferenceEngine(_AutoClose):
+class InferenceEngine(_Closeable, handle="_eng", free="gv_inference_destroy"):
     def __init__(self, db: "Database", config: Optional[InferenceConfig] = None):
         _ka: list = []
         c_cfg = ffi.new("GV_InferenceConfig *")
@@ -8150,15 +7805,10 @@ class InferenceEngine(_AutoClose):
             c_cfg.distance_type = config.distance_type.value
             c_cfg.cache_size = config.cache_size
         self._db = db
-        self._eng = lib.gv_inference_create(db._db, c_cfg)
-        if self._eng == ffi.NULL:
-            raise RuntimeError("Failed to create inference engine")
-        _depend(self, "db", db)
-
-    def close(self) -> None:
-        if self._eng != ffi.NULL:
-            lib.gv_inference_destroy(self._eng)
-            self._eng = ffi.NULL
+        with self._built_on({"db": db}):
+            self._eng = lib.gv_inference_create(db._db, c_cfg)
+            if self._eng == ffi.NULL:
+                raise RuntimeError("Failed to create inference engine")
 
     def add(self, text: str, metadata_json: str = "{}") -> None:
         if lib.gv_inference_add(self._eng, text.encode(), metadata_json.encode()) < 0:
@@ -8191,16 +7841,11 @@ class JSONPathConfig:
     type: JSONPathType = JSONPathType.STRING
 
 
-class JSONPathIndex(_AutoClose):
+class JSONPathIndex(_Closeable, handle="_idx", free="gv_json_index_destroy"):
     def __init__(self) -> None:
         self._idx = lib.gv_json_index_create()
         if self._idx == ffi.NULL:
             raise RuntimeError("Failed to create JSON path index")
-
-    def close(self) -> None:
-        if self._idx != ffi.NULL:
-            lib.gv_json_index_destroy(self._idx)
-            self._idx = ffi.NULL
 
     def add_path(self, config: JSONPathConfig) -> None:
         _ka: list = []
@@ -8287,7 +7932,7 @@ class CDCCursor:
     sequence_number: int
 
 
-class CDCStream(_AutoClose):
+class CDCStream(_Closeable, handle="_stream", free="gv_cdc_destroy"):
     def __init__(self, config: Optional[CDCConfig] = None):
         c_cfg = ffi.new("GV_CDCConfig *")
         lib.gv_cdc_config_init(c_cfg)
@@ -8301,11 +7946,6 @@ class CDCStream(_AutoClose):
         self._stream = lib.gv_cdc_create(c_cfg)
         if self._stream == ffi.NULL:
             raise RuntimeError("Failed to create CDC stream")
-
-    def close(self) -> None:
-        if self._stream != ffi.NULL:
-            lib.gv_cdc_destroy(self._stream)
-            self._stream = ffi.NULL
 
     def get_cursor(self) -> CDCCursor:
         c = lib.gv_cdc_get_cursor(self._stream)
@@ -8356,7 +7996,7 @@ class EmbeddedResult:
     distance: float
 
 
-class EmbeddedDB(_AutoClose):
+class EmbeddedDB(_Closeable, handle="_db", free="gv_embedded_close"):
     def __init__(self, config: Optional[EmbeddedConfig] = None):
         self._db = None
         _ka: list = []
@@ -8374,11 +8014,6 @@ class EmbeddedDB(_AutoClose):
         if self._db == ffi.NULL:
             raise RuntimeError("Failed to open embedded database")
         self._dimension = c_cfg.dimension
-
-    def close(self) -> None:
-        if self._db != ffi.NULL:
-            lib.gv_embedded_close(self._db)
-            self._db = ffi.NULL
 
     def add(self, vector: Sequence[float]) -> int:
         c_vec = _float_rows([vector], self._dimension)
@@ -8457,18 +8092,13 @@ def _conditions(conditions: Sequence[Condition], keep: list) -> CData:
     } for cond in conditions])
 
 
-class CondManager(_AutoClose):
+class CondManager(_Closeable, handle="_mgr", free="gv_cond_destroy"):
     def __init__(self, db: "Database"):
         self._db = db
-        self._mgr = lib.gv_cond_create(db._db)
-        if self._mgr == ffi.NULL:
-            raise RuntimeError("Failed to create conditional manager")
-        _depend(self, "db", db)
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_cond_destroy(self._mgr)
-            self._mgr = ffi.NULL
+        with self._built_on({"db": db}):
+            self._mgr = lib.gv_cond_create(db._db)
+            if self._mgr == ffi.NULL:
+                raise RuntimeError("Failed to create conditional manager")
 
     def update_vector(self, index: int, new_data: Sequence[float], conditions: Sequence[Condition]) -> ConditionalResult:
         c_data = ffi.new("float[]", list(new_data))
@@ -8510,7 +8140,7 @@ class TTVersionEntry:
     description: str
 
 
-class TimeTravelManager(_AutoClose):
+class TimeTravelManager(_Closeable, handle="_mgr", free="gv_tt_destroy"):
     def __init__(self, config: Optional[TimeTravelConfig] = None):
         c_cfg = ffi.new("GV_TimeTravelConfig *")
         lib.gv_tt_config_init(c_cfg)
@@ -8522,11 +8152,6 @@ class TimeTravelManager(_AutoClose):
         self._mgr = lib.gv_tt_create(c_cfg)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create time-travel manager")
-
-    def close(self) -> None:
-        if self._mgr != ffi.NULL:
-            lib.gv_tt_destroy(self._mgr)
-            self._mgr = ffi.NULL
 
     def record_insert(self, index: int, vector: Sequence[float]) -> int:
         c_vec = ffi.new("float[]", list(vector))
@@ -8614,7 +8239,7 @@ class MediaEntry:
     mime_type: str
 
 
-class MediaStore(_AutoClose):
+class MediaStore(_Closeable, handle="_store", free="gv_media_destroy"):
     def __init__(self, config: Optional[MediaConfig] = None):
         _ka: list = []
         if config is None:
@@ -8628,11 +8253,6 @@ class MediaStore(_AutoClose):
         self._store = lib.gv_media_create(c_cfg)
         if self._store == ffi.NULL:
             raise RuntimeError("Failed to create media store")
-
-    def close(self) -> None:
-        if self._store != ffi.NULL:
-            lib.gv_media_destroy(self._store)
-            self._store = ffi.NULL
 
     def store_blob(self, vector_index: int, media_type: MediaType, data: bytes, filename: str = "", mime_type: str = "") -> None:
         if lib.gv_media_store_blob(self._store, vector_index, media_type.value, data, len(data),
@@ -8702,18 +8322,13 @@ class SQLResult:
     column_values: list[list[str]]
 
 
-class SQLEngine(_AutoClose):
+class SQLEngine(_Closeable, handle="_eng", free="gv_sql_destroy"):
     def __init__(self, db: "Database"):
         self._db = db
-        self._eng = lib.gv_sql_create(db._db)
-        if self._eng == ffi.NULL:
-            raise RuntimeError("Failed to create SQL engine")
-        _depend(self, "db", db)
-
-    def close(self) -> None:
-        if self._eng != ffi.NULL:
-            lib.gv_sql_destroy(self._eng)
-            self._eng = ffi.NULL
+        with self._built_on({"db": db}):
+            self._eng = lib.gv_sql_create(db._db)
+            if self._eng == ffi.NULL:
+                raise RuntimeError("Failed to create SQL engine")
 
     def execute(self, query: str) -> SQLResult:
         result = ffi.new("GV_SQLResult *")
@@ -8783,7 +8398,8 @@ class PipelineStats:
     latencies_ms: List[float] = field(default_factory=list)
 
 
-class Pipeline(_Closeable):
+@_guard_methods()
+class Pipeline(_Closeable, handle="_pipe", free="gv_pipeline_destroy"):
     """Search in stages: a wide vector search, then phases that filter or rescore what is left.
 
     Start with :meth:`add_ann`; every phase returns the pipeline, so calls can be chained. Scores are
@@ -8795,25 +8411,11 @@ class Pipeline(_Closeable):
         self._db = db
         self._keep: list[Any] = []
         self._failure: list[BaseException] = []
-        self._bind()
+        with self._built_on({"db": db}):
+            self._pipe = lib.gv_pipeline_create(db._db)
+            if self._pipe == ffi.NULL:
+                raise RuntimeError("Failed to create pipeline")
 
-    @_with_db
-    def _bind(self) -> None:
-        self._pipe = lib.gv_pipeline_create(self._db._db)
-        if self._pipe == ffi.NULL:
-            raise RuntimeError("Failed to create pipeline")
-        _depend(self, "db", self._db)
-
-    def close(self) -> None:
-        if self._pipe != ffi.NULL:
-            lib.gv_pipeline_destroy(self._pipe)
-            self._pipe = ffi.NULL
-
-    def __del__(self) -> None:
-        if hasattr(self, "_pipe"):
-            self.close()
-
-    @_with_db
     def _add(self, kind: int, output_k: int, problem: str, **params: Any) -> "Pipeline":
         config = ffi.new("GV_PhaseConfig *", {"type": kind, "output_k": output_k, "params": params})
         count = self.phase_count
@@ -8862,7 +8464,6 @@ class Pipeline(_Closeable):
         self._keep.append(callback)
         return self
 
-    @_with_db
     def clear_phases(self) -> None:
         lib.gv_pipeline_clear_phases(self._pipe)
         self._keep.clear()
@@ -8871,7 +8472,6 @@ class Pipeline(_Closeable):
     def phase_count(self) -> int:
         return lib.gv_pipeline_phase_count(self._pipe)
 
-    @_with_db
     def execute(self, query: Sequence[float], final_k: int = 10) -> list[PhasedResult]:
         """Run every phase and return at most ``final_k`` rows, best first."""
         if final_k <= 0:
@@ -8932,7 +8532,7 @@ class LearnedSparseStats:
     vocab_used: int
 
 
-class LearnedSparseIndex(_AutoClose):
+class LearnedSparseIndex(_Closeable, handle="_idx", free="gv_ls_destroy"):
     def __init__(self, config: Optional[LearnedSparseConfig] = None):
         c_cfg = ffi.new("GV_LearnedSparseConfig *")
         lib.gv_ls_config_init(c_cfg)
@@ -8944,11 +8544,6 @@ class LearnedSparseIndex(_AutoClose):
         self._idx = lib.gv_ls_create(c_cfg)
         if self._idx == ffi.NULL:
             raise RuntimeError("Failed to create learned sparse index")
-
-    def close(self) -> None:
-        if self._idx != ffi.NULL:
-            lib.gv_ls_destroy(self._idx)
-            self._idx = ffi.NULL
 
     def insert(self, entries: Sequence[LearnedSparseEntry]) -> int:
         c_entries = ffi.new("GV_SparseEntry[]", len(entries))
@@ -9013,7 +8608,7 @@ class GraphDBConfig:
     enforce_referential_integrity: bool = True
 
 
-class GraphDB(GraphAlgorithms):
+class GraphDB(_Closeable, GraphAlgorithms, handle="_g", free="gv_graph_destroy"):
     """Property graph database with traversal and analytics."""
 
     def __init__(self, config: Optional[GraphDBConfig] = None):
@@ -9026,10 +8621,6 @@ class GraphDB(GraphAlgorithms):
         self._g = lib.gv_graph_create(c_cfg)
         if self._g == ffi.NULL:
             raise RuntimeError("Failed to create graph database")
-
-    def __del__(self) -> None:
-        if hasattr(self, "_g") and self._g != ffi.NULL:
-            lib.gv_graph_destroy(self._g)
 
     @staticmethod
     def _take_text(ptr) -> Optional[str]:
@@ -9301,7 +8892,7 @@ def _take_kg_results(out: CData, n: int) -> List[KGSearchResult]:
     return results
 
 
-class KnowledgeGraph:
+class KnowledgeGraph(_Closeable, handle="_kg", free="gv_kg_destroy"):
     """Knowledge graph with entities, relations, triples, embeddings, and analytics."""
 
     def __init__(self, config: Optional[KGConfig] = None, retry_policy: Optional[RetryPolicy] = None):
@@ -9314,26 +8905,10 @@ class KnowledgeGraph:
             c_cfg.similarity_threshold = config.similarity_threshold
             c_cfg.link_prediction_threshold = config.link_prediction_threshold
             c_cfg.max_entities = config.max_entities
-        self._closed = True
         self._kg = lib.gv_kg_create(c_cfg)
         if self._kg == ffi.NULL:
             raise RuntimeError("Failed to create knowledge graph")
         self._retry_policy = retry_policy if retry_policy is not None else GRAPH_RETRY
-        self._closed = False
-
-    def close(self) -> None:
-        """Release the knowledge graph handle."""
-        if not self._closed and self._kg != ffi.NULL:
-            _close_dependents(self)
-            lib.gv_kg_destroy(self._kg)
-            self._kg = ffi.NULL
-            self._closed = True
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
 
     def add_entity(self, name: str, type_: str, embedding: Optional[List[float]] = None) -> int:
         return call_with_retry(
@@ -9736,7 +9311,6 @@ class KnowledgeGraph:
             raise RuntimeError("Failed to load knowledge graph")
         obj = cls.__new__(cls)
         obj._kg = kg
-        obj._closed = False
         obj._retry_policy = GRAPH_RETRY
         return obj
 
@@ -10710,7 +10284,7 @@ class PostingVector:
     data: list[float]
 
 
-class PostingCatalog(_Closeable):
+class PostingCatalog(_Closeable, handle="_cat", free="gv_posting_catalog_close"):
     """On-disk append-only posting list catalog for larger-than-RAM partitions."""
 
     def __init__(self, base_dir: str, sector_size: int = 4096) -> None:
@@ -10720,11 +10294,6 @@ class PostingCatalog(_Closeable):
         )
         if self._cat == ffi.NULL:
             raise RuntimeError(f"failed to open posting catalog at {base_dir}")
-
-    def close(self) -> None:
-        if self._cat != ffi.NULL:
-            lib.gv_posting_catalog_close(self._cat)
-            self._cat = ffi.NULL
 
     def set_cache_mb(self, cache_size_mb: int) -> None:
         lib.gv_posting_catalog_set_cache_mb(self._cat, cache_size_mb)
