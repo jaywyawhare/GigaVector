@@ -193,7 +193,7 @@ static void ivfpq_params_free(GV_IVFPQParams *p) {
     gv_free(p->coarse);
     gv_free(p->pq);
     opq_free(p->opq);
-    if (p->sq) scalar_quant_vector_destroy(p->sq);
+    scalar_quant_vector_destroy(p->sq);
     memset(p, 0, sizeof(*p));
 }
 
@@ -270,7 +270,7 @@ static int ivfpq_reencode_all(GV_IVFPQIndex *idx) {
     }
     if (rc != 0) {
         for (size_t l = 0; nl && l < idx->nlist; ++l) { gv_free(nl[l].entries); gv_free(nl[l].codes_soa); }
-        for (size_t i = 0; sq && i < n; ++i) if (sq[i]) scalar_quant_vector_destroy(sq[i]);
+        for (size_t i = 0; sq && i < n; ++i) scalar_quant_vector_destroy(sq[i]);
     } else {
         for (size_t l = 0; l < idx->nlist; ++l) {
             gv_free(idx->lists[l].entries);
@@ -281,7 +281,7 @@ static int ivfpq_reencode_all(GV_IVFPQIndex *idx) {
         nl = NULL;
         for (size_t i = 0; i < n; ++i) {
             memcpy(all[i].codes, codes + i * idx->m, idx->m);
-            if (all[i].scalar_quant) scalar_quant_vector_destroy(all[i].scalar_quant);
+            scalar_quant_vector_destroy(all[i].scalar_quant);
             all[i].scalar_quant = sq[i];
             (void)ivfpq_list_push(idx, target[i], &all[i]);
         }
@@ -427,7 +427,7 @@ int gv_ivfpq_insert(void *index_ptr, GV_Vector *vector) {
     int rc = ivfpq_list_push(idx, list_id, &ent);
     if (rc != 0) {
         gv_free(ent.codes);
-        if (ent.scalar_quant) scalar_quant_vector_destroy(ent.scalar_quant);
+        scalar_quant_vector_destroy(ent.scalar_quant);
         pthread_rwlock_unlock(&idx->rwlock);
         return -1;
     }
@@ -615,13 +615,7 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
             float td = bestd[i]; bestd[i] = bestd[minj]; bestd[minj] = td;
             GV_IVFPQEntry *te = beste[i]; beste[i] = beste[minj]; beste[minj] = te;
         }
-        results[i].distance = bestd[i];
-        results[i].id = beste[i]->vector_index;
-        results[i].is_sparse = 0;
-        results[i].sparse_vector = NULL;
-        GV_Vector *copy = vector_create_from_data(beste[i]->vector->dimension, beste[i]->vector->data);
-        if (copy) vector_apply_metadata(copy, beste[i]->vector->metadata);
-        results[i].vector = copy;
+        ivf_fill_result(&results[i], beste[i]->vector, beste[i]->vector_index, bestd[i]);
     }
 
     gv_free(block);
@@ -632,7 +626,7 @@ int gv_ivfpq_search(void *index_ptr, const GV_Vector *query, size_t k,
 /** Free an entry's owned buffers. */
 static void ivfpq_entry_free(GV_IVFPQEntry *ent) {
     gv_free(ent->codes);
-    if (ent->scalar_quant != NULL) scalar_quant_vector_destroy(ent->scalar_quant);
+    scalar_quant_vector_destroy(ent->scalar_quant);
     vector_destroy(ent->vector);
 }
 
@@ -650,9 +644,7 @@ void gv_ivfpq_destroy(void *index_ptr) {
             gv_free(list->codes_soa);
         }
     }
-    if (idx->scalar_quant_template != NULL) {
-        scalar_quant_vector_destroy(idx->scalar_quant_template);
-    }
+    scalar_quant_vector_destroy(idx->scalar_quant_template);
     gv_free(idx->lists);
     pthread_rwlock_unlock(&idx->rwlock);
     pthread_rwlock_destroy(&idx->rwlock);
@@ -663,29 +655,75 @@ void gv_ivfpq_destroy(void *index_ptr) {
     gv_free(idx);
 }
 
+/** @brief Write @p n raw bytes and fold them into *crc. */
+static int ivfpq_put_bytes(FILE *out, uint32_t *crc, const void *data, size_t n) {
+    *crc = gv_crc32_update(*crc, data, n);
+    return write_bytes(out, data, n);
+}
+
+/** @brief Write a 32-bit value and fold it into *crc. */
+static int ivfpq_put_u32(FILE *out, uint32_t *crc, uint32_t v) {
+    *crc = gv_crc32_update(*crc, &v, sizeof(v));
+    return write_u32(out, v);
+}
+
+/** @brief Write a 64-bit size and fold it into *crc. */
+static int ivfpq_put_size(FILE *out, uint32_t *crc, size_t v) {
+    *crc = gv_crc32_update(*crc, &v, sizeof(v));
+    return write_size(out, v);
+}
+
+/** @brief Write @p n floats and fold them into *crc. */
+static int ivfpq_put_floats(FILE *out, uint32_t *crc, const float *v, size_t n) {
+    *crc = gv_crc32_update(*crc, v, n * sizeof(float));
+    return write_floats(out, v, n);
+}
+
+/** @brief Read what ivfpq_put_bytes() wrote. */
+static int ivfpq_get_bytes(FILE *in, uint32_t *crc, void *data, size_t n) {
+    if (read_bytes(in, data, n) != 0) return -1;
+    *crc = gv_crc32_update(*crc, data, n);
+    return 0;
+}
+
+/** @brief Read what ivfpq_put_u32() wrote. */
+static int ivfpq_get_u32(FILE *in, uint32_t *crc, uint32_t *v) {
+    if (read_u32(in, v) != 0) return -1;
+    *crc = gv_crc32_update(*crc, v, sizeof(*v));
+    return 0;
+}
+
+/** @brief Read what ivfpq_put_size() wrote. */
+static int ivfpq_get_size(FILE *in, uint32_t *crc, size_t *v) {
+    if (read_size(in, v) != 0) return -1;
+    *crc = gv_crc32_update(*crc, v, sizeof(*v));
+    return 0;
+}
+
+/** @brief Read what ivfpq_put_floats() wrote; -1 also when @p v is NULL. */
+static int ivfpq_get_floats(FILE *in, uint32_t *crc, float *v, size_t n) {
+    if (read_floats(in, v, n) != 0) return -1;
+    *crc = gv_crc32_update(*crc, v, n * sizeof(float));
+    return 0;
+}
+
 /** @brief Write the SQ rerank flag, config and (when trained) template ranges, folding them into *crc. */
 static int ivfpq_write_sq(const GV_IVFPQIndex *idx, FILE *out, uint32_t *crc) {
     uint8_t hdr[3] = {(uint8_t)(idx->use_scalar_quant ? 1 : 0), idx->scalar_quant_config.bits,
                       (uint8_t)(idx->scalar_quant_config.per_dimension ? 1 : 0)};
     const GV_ScalarQuantVector *t = idx->scalar_quant_template;
     uint8_t has_tmpl = (idx->use_scalar_quant && t) ? 1 : 0;
-    if (write_bytes(out, hdr, sizeof(hdr)) != 0 || write_u8(out, has_tmpl) != 0) return -1;
-    *crc = gv_crc32_update(*crc, hdr, sizeof(hdr));
-    *crc = gv_crc32_update(*crc, &has_tmpl, 1);
+    if (ivfpq_put_bytes(out, crc, hdr, sizeof(hdr)) != 0 || ivfpq_put_bytes(out, crc, &has_tmpl, 1) != 0) return -1;
     if (!has_tmpl) return 0;
     size_t nvals = t->per_dimension ? idx->dimension : 1;
-    if (write_floats(out, t->min_vals, nvals) != 0 || write_floats(out, t->max_vals, nvals) != 0) return -1;
-    *crc = gv_crc32_update(*crc, t->min_vals, nvals * sizeof(float));
-    *crc = gv_crc32_update(*crc, t->max_vals, nvals * sizeof(float));
-    return 0;
+    return ivfpq_put_floats(out, crc, t->min_vals, nvals) != 0 ||
+           ivfpq_put_floats(out, crc, t->max_vals, nvals) != 0 ? -1 : 0;
 }
 
 /** @brief Read the block written by ivfpq_write_sq into @p idx. */
 static int ivfpq_read_sq(GV_IVFPQIndex *idx, FILE *in, uint32_t *crc) {
     uint8_t hdr[3] = {0, 0, 0}, has_tmpl = 0;
-    if (read_bytes(in, hdr, sizeof(hdr)) != 0 || read_u8(in, &has_tmpl) != 0) return -1;
-    *crc = gv_crc32_update(*crc, hdr, sizeof(hdr));
-    *crc = gv_crc32_update(*crc, &has_tmpl, 1);
+    if (ivfpq_get_bytes(in, crc, hdr, sizeof(hdr)) != 0 || ivfpq_get_bytes(in, crc, &has_tmpl, 1) != 0) return -1;
     if (hdr[0] > 1 || hdr[2] > 1 || has_tmpl > hdr[0]) return -1;
     if (hdr[0] && hdr[1] != 4 && hdr[1] != 8 && hdr[1] != 16) return -1;
     idx->use_scalar_quant = hdr[0];
@@ -701,13 +739,10 @@ static int ivfpq_read_sq(GV_IVFPQIndex *idx, FILE *in, uint32_t *crc) {
     t->bytes_per_vector = scalar_quant_bytes_needed(idx->dimension, hdr[1]);
     t->min_vals = (float *)gv_alloc(nvals * sizeof(float));
     t->max_vals = (float *)gv_alloc(nvals * sizeof(float));
-    if (!t->min_vals || !t->max_vals || read_floats(in, t->min_vals, nvals) != 0 ||
-        read_floats(in, t->max_vals, nvals) != 0) {
+    if (ivfpq_get_floats(in, crc, t->min_vals, nvals) != 0 || ivfpq_get_floats(in, crc, t->max_vals, nvals) != 0) {
         scalar_quant_vector_destroy(t);
         return -1;
     }
-    *crc = gv_crc32_update(*crc, t->min_vals, nvals * sizeof(float));
-    *crc = gv_crc32_update(*crc, t->max_vals, nvals * sizeof(float));
     idx->scalar_quant_template = t;
     return 0;
 }
@@ -718,102 +753,62 @@ int gv_ivfpq_save(const void *index_ptr, FILE *out, uint32_t version) {
     (void)version;
     uint32_t crc = gv_crc32_init();
     const uint64_t magic = GV_IVFPQ_FILE_MAGIC;
-    const uint32_t format = GV_IVFPQ_FILE_FORMAT;
-    if (write_u64(out, magic) != 0) return -1;
     crc = gv_crc32_update(crc, &magic, sizeof(magic));
-    if (write_u32(out, format) != 0) return -1;
-    crc = gv_crc32_update(crc, &format, sizeof(format));
-    if (write_size(out, idx->dimension) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->dimension, sizeof(size_t));
-    if (write_size(out, idx->nlist) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->nlist, sizeof(size_t));
-    if (write_size(out, idx->m) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->m, sizeof(size_t));
-    if (write_u8(out, idx->nbits) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->nbits, sizeof(uint8_t));
-    if (write_size(out, idx->nprobe) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->nprobe, sizeof(size_t));
-    if (write_size(out, idx->train_iters) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->train_iters, sizeof(size_t));
-    if (write_size(out, idx->default_rerank) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->default_rerank, sizeof(size_t));
-    if (write_u32(out, (uint32_t)idx->use_cosine) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->use_cosine, sizeof(int));
-    uint32_t has_opq = (idx->opq != NULL) ? 1u : 0u;
-    if (write_u32(out, has_opq) != 0) return -1;
-    crc = gv_crc32_update(crc, &has_opq, sizeof(uint32_t));
-    if (has_opq) {
-        size_t rsz = idx->dimension * idx->dimension;
-        if (write_floats(out, opq_matrix(idx->opq), rsz) != 0) return -1;
-        crc = gv_crc32_update(crc, opq_matrix(idx->opq), rsz * sizeof(float));
-    }
-    if (write_f32(out, idx->oversampling_factor) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->oversampling_factor, sizeof(float));
-    if (write_u32(out, (uint32_t)idx->trained) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->trained, sizeof(int));
-    if (idx->trained) {
-        size_t coarse_sz = idx->nlist * idx->dimension;
-        size_t pq_sz = idx->m * idx->codebook_size * idx->subdim;
-        if (write_floats(out, idx->coarse, coarse_sz) != 0) return -1;
-        crc = gv_crc32_update(crc, idx->coarse, coarse_sz * sizeof(float));
-        if (write_floats(out, idx->pq, pq_sz) != 0) return -1;
-        crc = gv_crc32_update(crc, idx->pq, pq_sz * sizeof(float));
-    }
-    if (ivfpq_write_sq(idx, out, &crc) != 0) return -1;
-    if (write_size(out, idx->count) != 0) return -1;
-    crc = gv_crc32_update(crc, &idx->count, sizeof(size_t));
+    size_t rsz = idx->opq ? idx->dimension * idx->dimension : 0;
+    if (write_u64(out, magic) != 0 || ivfpq_put_u32(out, &crc, GV_IVFPQ_FILE_FORMAT) != 0 ||
+        ivfpq_put_size(out, &crc, idx->dimension) != 0 || ivfpq_put_size(out, &crc, idx->nlist) != 0 ||
+        ivfpq_put_size(out, &crc, idx->m) != 0 || ivfpq_put_bytes(out, &crc, &idx->nbits, 1) != 0 ||
+        ivfpq_put_size(out, &crc, idx->nprobe) != 0 || ivfpq_put_size(out, &crc, idx->train_iters) != 0 ||
+        ivfpq_put_size(out, &crc, idx->default_rerank) != 0 ||
+        ivfpq_put_u32(out, &crc, (uint32_t)idx->use_cosine) != 0 || ivfpq_put_u32(out, &crc, rsz != 0) != 0 ||
+        (rsz && ivfpq_put_floats(out, &crc, opq_matrix(idx->opq), rsz) != 0) ||
+        ivfpq_put_floats(out, &crc, &idx->oversampling_factor, 1) != 0 ||
+        ivfpq_put_u32(out, &crc, (uint32_t)idx->trained) != 0) return -1;
+    if (idx->trained &&
+        (ivfpq_put_floats(out, &crc, idx->coarse, idx->nlist * idx->dimension) != 0 ||
+         ivfpq_put_floats(out, &crc, idx->pq, idx->m * idx->codebook_size * idx->subdim) != 0)) return -1;
+    if (ivfpq_write_sq(idx, out, &crc) != 0 || ivfpq_put_size(out, &crc, idx->count) != 0) return -1;
     for (size_t i = 0; i < idx->nlist; ++i) {
         GV_IVFPQList *list = &idx->lists[i];
-        if (write_size(out, list->count) != 0) return -1;
-        crc = gv_crc32_update(crc, &list->count, sizeof(size_t));
+        if (ivfpq_put_size(out, &crc, list->count) != 0) return -1;
         for (size_t e = 0; e < list->count; ++e) {
             GV_IVFPQEntry *ent = &list->entries[e];
-            if (write_bytes(out, ent->codes, idx->m) != 0) return -1;
-            crc = gv_crc32_update(crc, ent->codes, idx->m * sizeof(uint8_t));
-            if (write_floats(out, ent->vector->data, ent->vector->dimension) != 0) return -1;
-            crc = gv_crc32_update(crc, ent->vector->data, ent->vector->dimension * sizeof(float));
-            const GV_Metadata *meta = ent->vector->metadata;
             uint32_t mcount = 0;
-            for (const GV_Metadata *c = meta; c != NULL; c = c->next) mcount++;
-            if (write_u32(out, mcount) != 0) return -1;
-            crc = gv_crc32_update(crc, &mcount, sizeof(uint32_t));
-            for (const GV_Metadata *c = meta; c != NULL; c = c->next) {
+            for (const GV_Metadata *c = ent->vector->metadata; c != NULL; c = c->next) mcount++;
+            if (ivfpq_put_bytes(out, &crc, ent->codes, idx->m) != 0 ||
+                ivfpq_put_floats(out, &crc, ent->vector->data, ent->vector->dimension) != 0 ||
+                ivfpq_put_u32(out, &crc, mcount) != 0) return -1;
+            for (const GV_Metadata *c = ent->vector->metadata; c != NULL; c = c->next) {
                 uint32_t klen = (uint32_t)strlen(c->key);
                 uint32_t vlen = (uint32_t)strlen(c->value);
-                if (write_str(out, c->key, klen) != 0) return -1;
-                if (write_str(out, c->value, vlen) != 0) return -1;
-                crc = gv_crc32_update(crc, &klen, sizeof(uint32_t));
-                crc = gv_crc32_update(crc, c->key, klen);
-                crc = gv_crc32_update(crc, &vlen, sizeof(uint32_t));
-                crc = gv_crc32_update(crc, c->value, vlen);
+                if (ivfpq_put_u32(out, &crc, klen) != 0 || ivfpq_put_bytes(out, &crc, c->key, klen) != 0 ||
+                    ivfpq_put_u32(out, &crc, vlen) != 0 || ivfpq_put_bytes(out, &crc, c->value, vlen) != 0) return -1;
             }
             uint64_t vi = (uint64_t)ent->vector_index;
             uint8_t del = ent->deleted ? 1 : 0;
-            if (write_u64(out, vi) != 0 || write_u8(out, del) != 0) return -1;
             crc = gv_crc32_update(crc, &vi, sizeof(vi));
-            crc = gv_crc32_update(crc, &del, sizeof(del));
+            if (write_u64(out, vi) != 0 || ivfpq_put_bytes(out, &crc, &del, 1) != 0) return -1;
         }
     }
-    crc = gv_crc32_finish(crc);
-    if (write_u32(out, crc) != 0) return -1;
-    return 0;
+    return write_u32(out, gv_crc32_finish(crc));
 }
 
 /** Read one entry's metadata block into @p vec, folding it into *crc. */
 static int ivfpq_read_metadata(FILE *in, GV_Vector *vec, uint32_t *crc) {
     uint32_t mcount = 0;
-    if (read_u32(in, &mcount) != 0) return -1;
-    *crc = gv_crc32_update(*crc, &mcount, sizeof(uint32_t));
+    if (ivfpq_get_u32(in, crc, &mcount) != 0) return -1;
     for (uint32_t mi = 0; mi < mcount; ++mi) {
         uint32_t klen = 0, vlen = 0;
         char *k = NULL, *v = NULL;
-        if (read_u32(in, &klen) != 0 || read_str(in, &k, klen) != 0) { gv_free(k); return -1; }
-        if (read_u32(in, &vlen) != 0 || read_str(in, &v, vlen) != 0) { gv_free(k); gv_free(v); return -1; }
-        int rc = vector_set_metadata(vec, k, v);
-        *crc = gv_crc32_update(*crc, &klen, sizeof(uint32_t));
-        *crc = gv_crc32_update(*crc, k, klen);
-        *crc = gv_crc32_update(*crc, &vlen, sizeof(uint32_t));
-        *crc = gv_crc32_update(*crc, v, vlen);
+        int rc = ivfpq_get_u32(in, crc, &klen) != 0 || read_str(in, &k, klen) != 0 ? -1 : 0;
+        if (rc == 0) {
+            *crc = gv_crc32_update(*crc, k, klen);
+            if (ivfpq_get_u32(in, crc, &vlen) != 0 || read_str(in, &v, vlen) != 0) rc = -1;
+        }
+        if (rc == 0) {
+            *crc = gv_crc32_update(*crc, v, vlen);
+            rc = vector_set_metadata(vec, k, v);
+        }
         gv_free(k);
         gv_free(v);
         if (rc != 0) return -1;
@@ -821,185 +816,113 @@ static int ivfpq_read_metadata(FILE *in, GV_Vector *vec, uint32_t *crc) {
     return 0;
 }
 
+/** @brief Read one stored entry into @p ent, whose id defaults to @p id; on failure the caller frees @p ent. */
+static int ivfpq_read_entry(GV_IVFPQIndex *idx, FILE *in, uint32_t *crc, int extended, size_t total, size_t id,
+                            GV_IVFPQEntry *ent) {
+    ent->codes = (uint8_t *)gv_alloc(idx->m);
+    ent->vector = vector_create(idx->dimension);
+    if (!ent->codes || !ent->vector || ivfpq_get_bytes(in, crc, ent->codes, idx->m) != 0 ||
+        ivfpq_get_floats(in, crc, ent->vector->data, idx->dimension) != 0) return -1;
+    for (size_t c = 0; c < idx->m; ++c)
+        if (ent->codes[c] >= idx->codebook_size) return -1;
+    if (ivfpq_read_metadata(in, ent->vector, crc) != 0) return -1;
+    if (idx->use_cosine) ivf_normalize(ent->vector->data, idx->dimension);
+    ent->vector_index = id;
+    if (extended) {
+        uint64_t vi = 0;
+        uint8_t del = 0;
+        size_t dup_l, dup_s;
+        if (read_u64(in, &vi) != 0) return -1;
+        *crc = gv_crc32_update(*crc, &vi, sizeof(vi));
+        if (ivfpq_get_bytes(in, crc, &del, 1) != 0 || del > 1 || vi >= (uint64_t)total ||
+            ivf_loc_get(&idx->loc, (size_t)vi, &dup_l, &dup_s) == 0) return -1;
+        ent->vector_index = (size_t)vi;
+        ent->deleted = del;
+    }
+    if (!idx->scalar_quant_template) return 0;
+    ent->scalar_quant = ivfpq_sq_make(idx, ent->vector->data);
+    return ent->scalar_quant ? 0 : -1;
+}
+
 int gv_ivfpq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
     if (index_ptr == NULL || in == NULL) return -1;
-    size_t dim = 0, nlist = 0, m = 0, nprobe = 0, train_iters = 0, default_rerank = 0;
-    uint8_t nbits = 0;
-    int trained = 0, use_cosine = 0;
-    float oversampling_factor = 1.0f;
-    uint32_t crc = gv_crc32_init();
+    size_t dim = 0;
+    GV_IVFPQConfig cfg = {0};
+    uint32_t crc = gv_crc32_init(), format = 0, use_cosine = 0, has_opq = 0, trained = 0;
 
     uint64_t first = 0;
     if (read_u64(in, &first) != 0) return -1;
     int extended = (first == GV_IVFPQ_FILE_MAGIC);
-    uint32_t format = 0;
     if (extended) {
         crc = gv_crc32_update(crc, &first, sizeof(first));
-        if (read_u32(in, &format) != 0 || format < 2 || format > GV_IVFPQ_FILE_FORMAT) return -1;
-        crc = gv_crc32_update(crc, &format, sizeof(format));
-        if (read_size(in, &dim) != 0) return -1;
+        if (ivfpq_get_u32(in, &crc, &format) != 0 || format < 2 || format > GV_IVFPQ_FILE_FORMAT ||
+            ivfpq_get_size(in, &crc, &dim) != 0) return -1;
     } else {
         if (first > (uint64_t)SIZE_MAX) return -1;
         dim = (size_t)first;
+        crc = gv_crc32_update(crc, &dim, sizeof(dim));
     }
-    crc = gv_crc32_update(crc, &dim, sizeof(size_t));
     if (dim != dimension || dim == 0) return -1;
-    if (read_size(in, &nlist) != 0) return -1;
-    crc = gv_crc32_update(crc, &nlist, sizeof(size_t));
-    if (read_size(in, &m) != 0) return -1;
-    crc = gv_crc32_update(crc, &m, sizeof(size_t));
-    if (read_u8(in, &nbits) != 0) return -1;
-    crc = gv_crc32_update(crc, &nbits, sizeof(uint8_t));
-    if (read_size(in, &nprobe) != 0) return -1;
-    crc = gv_crc32_update(crc, &nprobe, sizeof(size_t));
-    if (read_size(in, &train_iters) != 0) return -1;
-    crc = gv_crc32_update(crc, &train_iters, sizeof(size_t));
-    if (read_size(in, &default_rerank) != 0) return -1;
-    crc = gv_crc32_update(crc, &default_rerank, sizeof(size_t));
-    {
-        uint32_t u = 0;
-        if (read_u32(in, &u) != 0 || u > 1) return -1;
-        use_cosine = (int)u;
-    }
-    crc = gv_crc32_update(crc, &use_cosine, sizeof(int));
-    size_t tmp_sz;
-    if (m == 0 || nbits == 0 || nbits > 8 || dim % m != 0 ||
-        ivf_mul3_size(nlist, dim, sizeof(float), &tmp_sz) != 0 ||
-        ivf_mul3_size(dim, dim, sizeof(float), &tmp_sz) != 0) {
-        return -1;
-    }
-    if (ivf_mul3_size(nlist, dim, sizeof(float), &tmp_sz) != 0 ||
-        !ivf_load_sizes_plausible(in, 0, tmp_sz, 0)) {
-        return -1;
-    }
-    uint32_t has_opq = 0;
-    float *opq_R = NULL;
-    if (extended || version >= 6) {
-        if (read_u32(in, &has_opq) != 0 || has_opq > 1) return -1;
-        crc = gv_crc32_update(crc, &has_opq, sizeof(uint32_t));
-        if (has_opq) {
-            size_t rsz = dim * dim;
-            opq_R = (float *)gv_alloc(rsz * sizeof(float));
-            if (!opq_R || read_floats(in, opq_R, rsz) != 0) { gv_free(opq_R); return -1; }
-            crc = gv_crc32_update(crc, opq_R, rsz * sizeof(float));
-        }
-    }
-    if (read_f32(in, &oversampling_factor) != 0) { gv_free(opq_R); return -1; }
-    crc = gv_crc32_update(crc, &oversampling_factor, sizeof(float));
-    {
-        uint32_t u = 0;
-        if (read_u32(in, &u) != 0 || u > 1 || (u && nlist == 0)) { gv_free(opq_R); return -1; }
-        trained = (int)u;
-    }
-    crc = gv_crc32_update(crc, &trained, sizeof(int));
+    size_t nbytes;
+    if (ivfpq_get_size(in, &crc, &cfg.nlist) != 0 || ivfpq_get_size(in, &crc, &cfg.m) != 0 ||
+        ivfpq_get_bytes(in, &crc, &cfg.nbits, 1) != 0 || ivfpq_get_size(in, &crc, &cfg.nprobe) != 0 ||
+        ivfpq_get_size(in, &crc, &cfg.train_iters) != 0 || ivfpq_get_size(in, &crc, &cfg.default_rerank) != 0 ||
+        ivfpq_get_u32(in, &crc, &use_cosine) != 0 || use_cosine > 1 ||
+        cfg.m == 0 || cfg.nbits == 0 || cfg.nbits > 8 || dim % cfg.m != 0 ||
+        ivf_mul3_size(dim, dim, sizeof(float), &nbytes) != 0 ||
+        ivf_mul3_size(cfg.nlist, dim, sizeof(float), &nbytes) != 0 ||
+        !ivf_load_sizes_plausible(in, 0, nbytes, 0)) return -1;
+    cfg.use_cosine = (int)use_cosine;
 
-    GV_IVFPQConfig cfg = {.nlist = nlist, .m = m, .nbits = nbits, .nprobe = nprobe, .train_iters = train_iters,
-                          .default_rerank = default_rerank, .use_cosine = use_cosine,
-                          .oversampling_factor = oversampling_factor};
-    void *idx_ptr = gv_ivfpq_create(dim, &cfg);
-    if (!idx_ptr) { gv_free(opq_R); return -1; }
-    GV_IVFPQIndex *idx = (GV_IVFPQIndex *)idx_ptr;
-    if (has_opq && opq_R) {
+    float *opq_R = NULL;
+    if ((extended || version >= 6) && (ivfpq_get_u32(in, &crc, &has_opq) != 0 || has_opq > 1)) return -1;
+    if (has_opq) opq_R = (float *)gv_alloc(dim * dim * sizeof(float));
+    if ((has_opq && ivfpq_get_floats(in, &crc, opq_R, dim * dim) != 0) ||
+        ivfpq_get_floats(in, &crc, &cfg.oversampling_factor, 1) != 0 ||
+        ivfpq_get_u32(in, &crc, &trained) != 0 || trained > 1 || (trained && cfg.nlist == 0)) {
+        gv_free(opq_R);
+        return -1;
+    }
+    GV_IVFPQIndex *idx = (GV_IVFPQIndex *)gv_ivfpq_create(dim, &cfg);
+    if (idx && has_opq) {
         idx->opq = opq_from_matrix(dim, opq_R);
-        if (!idx->opq) { gv_free(opq_R); gv_ivfpq_destroy(idx_ptr); return -1; }
         idx->use_opq = 1;
     }
     gv_free(opq_R);
-    idx->trained = trained;
+    if (!idx || (has_opq && !idx->opq)) goto fail;
+    idx->trained = (int)trained;
     if (trained) {
-        size_t coarse_sz = idx->nlist * idx->dimension;
-        size_t pq_sz = idx->m * idx->codebook_size * idx->subdim;
-        if (read_floats(in, idx->coarse, coarse_sz) != 0) goto fail;
-        crc = gv_crc32_update(crc, idx->coarse, coarse_sz * sizeof(float));
-        if (read_floats(in, idx->pq, pq_sz) != 0) goto fail;
-        crc = gv_crc32_update(crc, idx->pq, pq_sz * sizeof(float));
+        if (ivfpq_get_floats(in, &crc, idx->coarse, idx->nlist * dim) != 0 ||
+            ivfpq_get_floats(in, &crc, idx->pq, idx->m * idx->codebook_size * idx->subdim) != 0) goto fail;
         ivf_codebooks_columns(idx->pq, idx->m, idx->codebook_size, idx->subdim);
     }
     if (format >= 3 && ivfpq_read_sq(idx, in, &crc) != 0) goto fail;
-    size_t total = 0;
-    if (read_size(in, &total) != 0) goto fail;
-    crc = gv_crc32_update(crc, &total, sizeof(size_t));
-    {
-        size_t entry_min, need;
-        if (ivf_mul_size(dim, sizeof(float), &entry_min) != 0) goto fail;
-        entry_min += idx->m + sizeof(uint32_t) + (extended ? 9 : 0);
-        if (ivf_mul_size(total, entry_min, &need) != 0 || !ivf_load_sizes_plausible(in, 0, need, 1)) goto fail;
-    }
-    size_t loaded_total = 0;
+    size_t total = 0, loaded = 0, entry_min;
+    if (ivfpq_get_size(in, &crc, &total) != 0 || ivf_mul_size(dim, sizeof(float), &entry_min) != 0) goto fail;
+    entry_min += idx->m + sizeof(uint32_t) + (extended ? 9 : 0);
+    if (ivf_mul_size(total, entry_min, &nbytes) != 0 || !ivf_load_sizes_plausible(in, 0, nbytes, 1)) goto fail;
     for (size_t i = 0; i < idx->nlist; ++i) {
         size_t lcount = 0;
-        if (read_size(in, &lcount) != 0) goto fail;
-        crc = gv_crc32_update(crc, &lcount, sizeof(size_t));
-        if (lcount > total - loaded_total) goto fail;
-        GV_IVFPQList *list = &idx->lists[i];
-        if (lcount > 0 && ivfpq_list_reserve(idx, list, lcount) != 0) goto fail;
+        if (ivfpq_get_size(in, &crc, &lcount) != 0 || lcount > total - loaded ||
+            ivfpq_list_reserve(idx, &idx->lists[i], lcount) != 0) goto fail;
         for (size_t e = 0; e < lcount; ++e) {
             GV_IVFPQEntry ent = {0};
-            ent.codes = (uint8_t *)gv_alloc(idx->m);
-            ent.vector = vector_create(dim);
-            if (!ent.codes || !ent.vector ||
-                read_bytes(in, ent.codes, idx->m) != 0 ||
-                read_floats(in, ent.vector->data, dim) != 0) {
-                gv_free(ent.codes);
-                vector_destroy(ent.vector);
-                goto fail;
-            }
-            crc = gv_crc32_update(crc, ent.codes, idx->m * sizeof(uint8_t));
-            crc = gv_crc32_update(crc, ent.vector->data, dim * sizeof(float));
-            int bad_code = 0;
-            for (size_t c = 0; c < idx->m; ++c) bad_code |= ent.codes[c] >= idx->codebook_size;
-            if (bad_code) {
-                gv_free(ent.codes);
-                vector_destroy(ent.vector);
-                goto fail;
-            }
-            if (ivfpq_read_metadata(in, ent.vector, &crc) != 0) {
-                gv_free(ent.codes);
-                vector_destroy(ent.vector);
-                goto fail;
-            }
-            if (idx->use_cosine) ivf_normalize(ent.vector->data, dim);
-            ent.vector_index = loaded_total + e;
-            if (extended) {
-                uint64_t vi = 0;
-                uint8_t del = 0;
-                size_t dup_l, dup_s;
-                if (read_u64(in, &vi) != 0 || read_u8(in, &del) != 0 || del > 1 ||
-                    vi >= (uint64_t)total || ivf_loc_get(&idx->loc, (size_t)vi, &dup_l, &dup_s) == 0) {
-                    gv_free(ent.codes);
-                    vector_destroy(ent.vector);
-                    goto fail;
-                }
-                crc = gv_crc32_update(crc, &vi, sizeof(vi));
-                crc = gv_crc32_update(crc, &del, sizeof(del));
-                ent.vector_index = (size_t)vi;
-                ent.deleted = del;
-            }
-            if (idx->scalar_quant_template) {
-                ent.scalar_quant = ivfpq_sq_make(idx, ent.vector->data);
-                if (!ent.scalar_quant) {
-                    gv_free(ent.codes);
-                    vector_destroy(ent.vector);
-                    goto fail;
-                }
-            }
-            if (ivfpq_list_push(idx, i, &ent) != 0) {
+            if (ivfpq_read_entry(idx, in, &crc, extended, total, loaded++, &ent) != 0 ||
+                ivfpq_list_push(idx, i, &ent) != 0) {
                 ivfpq_entry_free(&ent);
                 goto fail;
             }
         }
-        loaded_total += lcount;
     }
-    if (loaded_total != total) goto fail;
+    if (loaded != total) goto fail;
     idx->count = total;
     uint32_t stored_crc = 0;
-    if (read_u32(in, &stored_crc) != 0) goto fail;
-    if (gv_crc32_finish(crc) != stored_crc) goto fail;
-    *index_ptr = idx_ptr;
+    if (read_u32(in, &stored_crc) != 0 || gv_crc32_finish(crc) != stored_crc) goto fail;
+    *index_ptr = idx;
     return 0;
 
 fail:
-    gv_ivfpq_destroy(idx_ptr);
+    gv_ivfpq_destroy(idx);
     return -1;
 }
 
@@ -1043,7 +966,7 @@ int gv_ivfpq_range_search(void *index_ptr, const GV_Vector *query, float radius,
         GV_IVFPQList *list = &idx->lists[lid];
         for (size_t e = 0; e < list->count; ++e) {
             GV_IVFPQEntry *ent = &list->entries[e];
-            if (ent->deleted || ent->vector == NULL || !ivf_row_pass(&w.test, ent->vector->metadata)) continue;
+            if (ent->deleted || !ivf_row_pass(&w.test, ent->vector->metadata)) continue;
             float d = ivfpq_exact_distance(idx, ent, q, metric);
             if (isnan(d)) continue;
             ivf_walk_score(&w, d);
@@ -1055,14 +978,7 @@ int gv_ivfpq_range_search(void *index_ptr, const GV_Vector *query, float radius,
 
     size_t n = hsize;
     for (size_t i = n; i-- > 0;) {
-        GV_IVFPQEntry *ent = heap[0].entry;
-        GV_Vector *copy = vector_create_from_data(ent->vector->dimension, ent->vector->data);
-        if (copy) vector_apply_metadata(copy, ent->vector->metadata);
-        results[i].vector = copy;
-        results[i].distance = heap[0].dist;
-        results[i].id = ent->vector_index;
-        results[i].is_sparse = 0;
-        results[i].sparse_vector = NULL;
+        ivf_fill_result(&results[i], heap[0].entry->vector, heap[0].entry->vector_index, heap[0].dist);
         heap[0] = heap[hsize - 1];
         hsize--;
         if (hsize > 0) ivfpq_heap_sift_down(heap, hsize, 0);
