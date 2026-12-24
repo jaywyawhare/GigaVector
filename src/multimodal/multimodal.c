@@ -216,11 +216,7 @@ static atomic_uint g_media_tmp_seq;
 /** @brief Fsync and close @p fp, a temp file at @p tmp_path; removes it and returns -1 on failure or when @p bad. */
 static int close_temp_file(FILE *fp, const char *tmp_path, int bad) {
     if (!bad) bad = fflush(fp) != 0;
-#ifndef _WIN32
-    if (!bad) bad = fsync(fileno(fp)) != 0;
-#else
-    if (!bad) bad = _commit(_fileno(fp)) != 0;
-#endif
+    if (!bad) bad = gv_fsync_file(fp) != 0;
     if (fclose(fp) != 0) bad = 1;
     if (bad) remove(tmp_path);
     return bad ? -1 : 0;

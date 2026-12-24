@@ -23,6 +23,7 @@
 #else
 #include <io.h>
 #endif
+#include "core/compat.h"
 #include "core/memory.h"
 #include "core/utils.h"
 
@@ -196,11 +197,7 @@ static inline int gv_wal_write_durable(FILE *f, const void *a, size_t alen,
     int bad = (alen && fwrite(a, 1, alen, f) != alen) ||
               (blen && fwrite(b, 1, blen, f) != blen) ||
               fflush(f) != 0;
-#ifndef _WIN32
-    if (!bad) bad = fsync(fileno(f)) != 0;
-#else
-    if (!bad) bad = _commit(_fileno(f)) != 0;
-#endif
+    if (!bad) bad = gv_fsync_file(f) != 0;
     if (bad) {
         gv_wal_rollback(f, off);
         return -1;

@@ -34,7 +34,6 @@
 #include <direct.h>
 #include <io.h>
 #define mkdir(path, mode) _mkdir(path)
-#define fsync(fd) _commit(fd)
 #endif
 #ifndef O_BINARY
 #define O_BINARY 0
@@ -152,7 +151,7 @@ static const float *posting_bytes_as_floats(const uint8_t *bytes)
 static int posting_file_sync(FILE *f)
 {
     if (fflush(f) != 0) return -1;
-    return fsync(fileno(f)) == 0 ? 0 : -1;
+    return gv_fsync_file(f) == 0 ? 0 : -1;
 }
 
 static int posting_mkdir_p(const char *path)
@@ -1866,7 +1865,7 @@ static int posting_extent_seal(GV_PostingCatalog *cat)
 {
     PostingExtent *e = cat->write_extent;
     if (!e) return 0;
-    int rc = fsync(e->fd) == 0 ? 0 : -1;
+    int rc = gv_fsync_fd(e->fd) == 0 ? 0 : -1;
     cat->write_extent = NULL;
     posting_extent_unpin(cat, e);
     return rc;
@@ -2250,7 +2249,7 @@ static int posting_write_pieces(GV_PostingCatalog *cat, PostingEncodeJob *job, s
         at = end;
     }
     job->pieces = all;
-    if (rc == 0 && n > 0 && fsync(cat->write_extent->fd) != 0) rc = -1;
+    if (rc == 0 && n > 0 && gv_fsync_fd(cat->write_extent->fd) != 0) rc = -1;
     return rc;
 }
 
@@ -2426,7 +2425,7 @@ int posting_catalog_reclaim(GV_PostingCatalog *cat, size_t max_bytes, size_t *ou
             gv_free(buf);
             n++;
         }
-        if (rc == 0 && n > 0 && fsync(cat->write_extent->fd) != 0) rc = -1;
+        if (rc == 0 && n > 0 && gv_fsync_fd(cat->write_extent->fd) != 0) rc = -1;
         if (rc == 0) rc = posting_catalog_swap(cat, from, n, to, n);
         for (size_t i = 0; i < n && rc == 0; ++i) {
             posting_extent_find(cat, to[i].extent)->live += to[i].byte_len;

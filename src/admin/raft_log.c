@@ -9,7 +9,6 @@
 
 #ifdef _WIN32
 #include <io.h>
-#define fsync(fd) _commit(fd)
 #else
 #include <unistd.h>
 #endif
@@ -53,7 +52,7 @@ static uint32_t get_u32(const uint8_t *b) {
 
 static int sync_file(FILE *f) {
     if (fflush(f) != 0) return -1;
-    return fsync(fileno(f));
+    return gv_fsync_file(f);
 }
 
 /** @brief Write one CRC-protected record: tag, fixed header @p hdr, optional payload. */

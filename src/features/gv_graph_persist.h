@@ -39,11 +39,10 @@ static inline int gv_gp_wal_truncate(FILE *f)
     if (fflush(f) != 0) return -1;
 #ifndef _WIN32
     if (ftruncate(fileno(f), 0) != 0) return -1;
-    if (fsync(fileno(f)) != 0) return -1;
 #else
     if (_chsize(_fileno(f), 0) != 0) return -1;
-    if (_commit(_fileno(f)) != 0) return -1;
 #endif
+    if (gv_fsync_file(f) != 0) return -1;
     clearerr(f);
     return fseek(f, 0, SEEK_END) == 0 ? 0 : -1;
 }
@@ -124,13 +123,11 @@ static inline FILE *gv_gp_wal_open_append(const char *wal_path, long valid_end)
     if (!f) return NULL;
     if (valid_end >= 0 && size > valid_end) {
 #ifndef _WIN32
-        int bad = ftruncate(fileno(f), (off_t)valid_end) != 0 ||
-                  fsync(fileno(f)) != 0;
+        int bad = ftruncate(fileno(f), (off_t)valid_end) != 0;
 #else
-        int bad = _chsize(_fileno(f), valid_end) != 0 ||
-                  _commit(_fileno(f)) != 0;
+        int bad = _chsize(_fileno(f), valid_end) != 0;
 #endif
-        if (bad) {
+        if (bad || gv_fsync_file(f) != 0) {
             fclose(f);
             return NULL;
         }

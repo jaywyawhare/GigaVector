@@ -24,7 +24,7 @@
 #include <pthread.h>
 #include <time.h>
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(GV_NO_DISK_FLUSH)
 #define wal_datasync(f) fdatasync(fileno(f))
 #else
 #define wal_datasync(f) gv_fsync_file(f)

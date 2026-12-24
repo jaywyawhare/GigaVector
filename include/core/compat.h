@@ -137,9 +137,14 @@ static inline int gv_win32_file_busy(int err, int attempt) {
 /** Atomically replace @p dst with @p src (MoveFileEx on Windows); -1 with errno set on failure. */
 static inline int gv_rename_replace(const char *src, const char *dst) {
 #ifdef _WIN32
+#ifdef GV_NO_DISK_FLUSH
+    const DWORD through = 0;
+#else
+    const DWORD through = MOVEFILE_WRITE_THROUGH;
+#endif
     int err = 0, attempt = 0;
     do {
-        if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+        if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | through)) return 0;
         err = gv_win32_errno(GetLastError());
     } while (gv_win32_file_busy(err, attempt++));
     errno = err;
@@ -155,13 +160,21 @@ static inline int gv_rename_replace(const char *src, const char *dst) {
 #include <unistd.h>
 #endif
 
+/** Force what was written to @p fd to stable storage; 0 on success. GV_NO_DISK_FLUSH builds, for tests only, skip it. */
+static inline int gv_fsync_fd(int fd) {
+#ifdef GV_NO_DISK_FLUSH
+    (void)fd;
+    return 0;
+#elif defined(_WIN32)
+    return _commit(fd);
+#else
+    return fsync(fd);
+#endif
+}
+
 /** fsync the file behind @p f, whose stdio buffer the caller has flushed; 0 on success. */
 static inline int gv_fsync_file(FILE *f) {
-#ifndef _WIN32
-    return fsync(fileno(f));
-#else
-    return _commit(_fileno(f));
-#endif
+    return gv_fsync_fd(fileno(f));
 }
 
 /** fsync the directory holding @p path so a rename into it is durable; 0 on success or on Windows. */
@@ -185,7 +198,7 @@ static inline int gv_fsync_parent_dir(const char *path) {
     int fd = open(dir, O_RDONLY);
 #endif
     if (fd < 0) return -1;
-    int rc = fsync(fd);
+    int rc = gv_fsync_fd(fd);
     close(fd);
     return rc;
 #else

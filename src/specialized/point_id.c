@@ -18,7 +18,6 @@
 #include <unistd.h>
 #else
 #include <io.h>
-#define fsync(fd) _commit(fd)
 #endif
 
 #define GV_POINTID_DEFAULT_CAPACITY 64

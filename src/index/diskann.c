@@ -2758,11 +2758,7 @@ static size_t diskann_count_locked(const GV_DiskANNIndex *index) {
 /** @brief Flush @p fd's data to stable storage; 0 on success (or when fd < 0). */
 static int diskann_fsync_fd(int fd) {
     if (fd < 0) return 0;
-#ifdef _WIN32
-    return _commit(fd);
-#else
-    return fsync(fd);
-#endif
+    return gv_fsync_fd(fd);
 }
 
 /** @brief Write the index header, codebooks and per-node records to @p f. */

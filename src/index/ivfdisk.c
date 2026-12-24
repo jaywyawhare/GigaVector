@@ -111,11 +111,7 @@ struct GV_IVFDiskIndex {
 static int ivfdisk_fsync_stream(FILE *f)
 {
     if (fflush(f) != 0) return -1;
-#ifdef _WIN32
-    return _commit(_fileno(f)) == 0 ? 0 : -1;
-#else
-    return fsync(fileno(f)) == 0 ? 0 : -1;
-#endif
+    return gv_fsync_file(f) == 0 ? 0 : -1;
 }
 
 /** @brief Truncate the open stream @p f to @p len bytes and make the new size durable. */
