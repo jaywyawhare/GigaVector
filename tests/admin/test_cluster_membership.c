@@ -167,11 +167,9 @@ static int test_gossip_discovery(void) {
     return 0;
 }
 
-static int test_raft_leader_election(void) {
-    GV_Cluster *cl[3];
+static int start_raft_nodes(GV_Cluster *cl[3], const char *const ids[3]) {
     char addr[3][64];
-    const char *ids[3] = { "R0", "R1", "R2" };
-
+    const char *addrs[3] = { addr[0], addr[1], addr[2] };
     for (int i = 0; i < 3; i++) {
         GV_ClusterConfig cfg;
         cluster_config_init(&cfg);
@@ -184,10 +182,24 @@ static int test_raft_leader_election(void) {
         ASSERT(cluster_start(cl[i]) == 0, "start raft node");
         snprintf(addr[i], sizeof(addr[i]), "127.0.0.1:%u", cluster_rpc_port(cl[i]));
     }
-
-    const char *addrs[3] = { addr[0], addr[1], addr[2] };
     for (int i = 0; i < 3; i++)
         ASSERT(cluster_enable_raft(cl[i], addrs, 3, i) == 0, "enable raft");
+    return 0;
+}
+
+static int wait_for_leader(GV_Cluster *cl[3]) {
+    for (int t = 0; t < 200; t++) {
+        usleep(50000);
+        int nl = 0, li = -1;
+        for (int i = 0; i < 3; i++) if (cluster_is_raft_leader(cl[i])) { nl++; li = i; }
+        if (nl == 1) return li;
+    }
+    return -1;
+}
+
+static int test_raft_leader_election(void) {
+    GV_Cluster *cl[3];
+    ASSERT(start_raft_nodes(cl, (const char *[3]){ "R0", "R1", "R2" }) == 0, "start raft nodes");
 
     int leader = -1, converged = 0;
     for (int t = 0; t < 200 && !converged; t++) {
@@ -209,32 +221,9 @@ static int test_raft_leader_election(void) {
 
 static int test_raft_replicated_placement(void) {
     GV_Cluster *cl[3];
-    char addr[3][64];
-    const char *ids[3] = { "P0", "P1", "P2" };
+    ASSERT(start_raft_nodes(cl, (const char *[3]){ "P0", "P1", "P2" }) == 0, "start raft nodes");
 
-    for (int i = 0; i < 3; i++) {
-        GV_ClusterConfig cfg;
-        cluster_config_init(&cfg);
-        cfg.node_id = ids[i];
-        cfg.listen_address = "127.0.0.1:0";
-        cfg.heartbeat_interval_ms = 1000;
-        cfg.failure_timeout_ms = 600000;
-        cl[i] = cluster_create(&cfg);
-        ASSERT(cl[i] != NULL, "create node");
-        ASSERT(cluster_start(cl[i]) == 0, "start node");
-        snprintf(addr[i], sizeof(addr[i]), "127.0.0.1:%u", cluster_rpc_port(cl[i]));
-    }
-    const char *addrs[3] = { addr[0], addr[1], addr[2] };
-    for (int i = 0; i < 3; i++)
-        ASSERT(cluster_enable_raft(cl[i], addrs, 3, i) == 0, "enable raft");
-
-    int leader = -1;
-    for (int t = 0; t < 200 && leader < 0; t++) {
-        usleep(50000);
-        int nl = 0, li = -1;
-        for (int i = 0; i < 3; i++) if (cluster_is_raft_leader(cl[i])) { nl++; li = i; }
-        if (nl == 1) leader = li;
-    }
+    int leader = wait_for_leader(cl);
     ASSERT(leader >= 0, "single leader elected");
 
     ASSERT(cluster_assign_shard(cl[(leader + 1) % 3], 42, 1) == -1,
@@ -266,32 +255,9 @@ static int test_raft_replicated_placement(void) {
 
 static int test_raft_failover(void) {
     GV_Cluster *cl[3];
-    char addr[3][64];
-    const char *ids[3] = { "F0", "F1", "F2" };
+    ASSERT(start_raft_nodes(cl, (const char *[3]){ "F0", "F1", "F2" }) == 0, "start raft nodes");
 
-    for (int i = 0; i < 3; i++) {
-        GV_ClusterConfig cfg;
-        cluster_config_init(&cfg);
-        cfg.node_id = ids[i];
-        cfg.listen_address = "127.0.0.1:0";
-        cfg.heartbeat_interval_ms = 1000;
-        cfg.failure_timeout_ms = 600000;
-        cl[i] = cluster_create(&cfg);
-        ASSERT(cl[i] != NULL, "create node");
-        ASSERT(cluster_start(cl[i]) == 0, "start node");
-        snprintf(addr[i], sizeof(addr[i]), "127.0.0.1:%u", cluster_rpc_port(cl[i]));
-    }
-    const char *addrs[3] = { addr[0], addr[1], addr[2] };
-    for (int i = 0; i < 3; i++)
-        ASSERT(cluster_enable_raft(cl[i], addrs, 3, i) == 0, "enable raft");
-
-    int leader = -1;
-    for (int t = 0; t < 200 && leader < 0; t++) {
-        usleep(50000);
-        int nl = 0, li = -1;
-        for (int i = 0; i < 3; i++) if (cluster_is_raft_leader(cl[i])) { nl++; li = i; }
-        if (nl == 1) leader = li;
-    }
+    int leader = wait_for_leader(cl);
     ASSERT(leader >= 0, "initial leader elected");
 
     cluster_destroy(cl[leader]);
@@ -323,32 +289,9 @@ static int test_raft_failover(void) {
 
 static int test_online_resharding(void) {
     GV_Cluster *cl[3];
-    char addr[3][64];
-    const char *ids[3] = { "S0", "S1", "S2" };
+    ASSERT(start_raft_nodes(cl, (const char *[3]){ "S0", "S1", "S2" }) == 0, "start raft nodes");
 
-    for (int i = 0; i < 3; i++) {
-        GV_ClusterConfig cfg;
-        cluster_config_init(&cfg);
-        cfg.node_id = ids[i];
-        cfg.listen_address = "127.0.0.1:0";
-        cfg.heartbeat_interval_ms = 1000;
-        cfg.failure_timeout_ms = 600000;
-        cl[i] = cluster_create(&cfg);
-        ASSERT(cl[i] != NULL, "create node");
-        ASSERT(cluster_start(cl[i]) == 0, "start node");
-        snprintf(addr[i], sizeof(addr[i]), "127.0.0.1:%u", cluster_rpc_port(cl[i]));
-    }
-    const char *addrs[3] = { addr[0], addr[1], addr[2] };
-    for (int i = 0; i < 3; i++)
-        ASSERT(cluster_enable_raft(cl[i], addrs, 3, i) == 0, "enable raft");
-
-    int leader = -1;
-    for (int t = 0; t < 200 && leader < 0; t++) {
-        usleep(50000);
-        int nl = 0, li = -1;
-        for (int i = 0; i < 3; i++) if (cluster_is_raft_leader(cl[i])) { nl++; li = i; }
-        if (nl == 1) leader = li;
-    }
+    int leader = wait_for_leader(cl);
     ASSERT(leader >= 0, "leader elected");
 
     ASSERT(cluster_rebalance_shards(cl[(leader + 1) % 3], 6) == -1, "non-leader rebalance rejected");

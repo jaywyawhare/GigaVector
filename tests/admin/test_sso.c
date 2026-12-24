@@ -13,6 +13,19 @@
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
+static GV_SSOManager *create_oidc(void) {
+    GV_SSOConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.provider = GV_SSO_OIDC;
+    cfg.issuer_url = "https://idp.example.com";
+    cfg.client_id = "test-client";
+    cfg.client_secret = "secret";
+    cfg.redirect_uri = "http://localhost:8080/callback";
+    cfg.disable_tls_verify = 1;
+    cfg.token_ttl = 3600;
+    return sso_create(&cfg);
+}
+
 static int test_create_oidc(void) {
     GV_SSOConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -91,17 +104,7 @@ static int test_discover_no_idp(void) {
 }
 
 static int test_validate_token_null(void) {
-    GV_SSOConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.provider = GV_SSO_OIDC;
-    cfg.issuer_url = "https://idp.example.com";
-    cfg.client_id = "test";
-    cfg.client_secret = "secret";
-    cfg.redirect_uri = "http://localhost/cb";
-    cfg.disable_tls_verify = 1;
-    cfg.token_ttl = 3600;
-
-    GV_SSOManager *mgr = sso_create(&cfg);
+    GV_SSOManager *mgr = create_oidc();
     ASSERT(mgr != NULL, "create");
 
     GV_SSOToken *tok = sso_validate_token(mgr, NULL);
@@ -112,17 +115,7 @@ static int test_validate_token_null(void) {
 }
 
 static int test_validate_token_invalid(void) {
-    GV_SSOConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.provider = GV_SSO_OIDC;
-    cfg.issuer_url = "https://idp.example.com";
-    cfg.client_id = "test";
-    cfg.client_secret = "secret";
-    cfg.redirect_uri = "http://localhost/cb";
-    cfg.disable_tls_verify = 1;
-    cfg.token_ttl = 3600;
-
-    GV_SSOManager *mgr = sso_create(&cfg);
+    GV_SSOManager *mgr = create_oidc();
     ASSERT(mgr != NULL, "create");
 
     GV_SSOToken *tok = sso_validate_token(mgr, "not-a-valid-jwt-token");
@@ -169,17 +162,7 @@ static int test_free_token_null(void) {
 }
 
 static int test_get_auth_url(void) {
-    GV_SSOConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.provider = GV_SSO_OIDC;
-    cfg.issuer_url = "https://idp.example.com";
-    cfg.client_id = "test-client";
-    cfg.client_secret = "secret";
-    cfg.redirect_uri = "http://localhost:8080/callback";
-    cfg.disable_tls_verify = 1;
-    cfg.token_ttl = 3600;
-
-    GV_SSOManager *mgr = sso_create(&cfg);
+    GV_SSOManager *mgr = create_oidc();
     ASSERT(mgr != NULL, "create");
 
     char url[2048];
@@ -195,17 +178,7 @@ static int test_get_auth_url(void) {
 }
 
 static int test_get_auth_url_small_buffer(void) {
-    GV_SSOConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.provider = GV_SSO_OIDC;
-    cfg.issuer_url = "https://idp.example.com";
-    cfg.client_id = "test-client";
-    cfg.client_secret = "secret";
-    cfg.redirect_uri = "http://localhost:8080/callback";
-    cfg.disable_tls_verify = 1;
-    cfg.token_ttl = 3600;
-
-    GV_SSOManager *mgr = sso_create(&cfg);
+    GV_SSOManager *mgr = create_oidc();
     ASSERT(mgr != NULL, "create");
 
     char url[8];
@@ -218,17 +191,7 @@ static int test_get_auth_url_small_buffer(void) {
 }
 
 static int test_exchange_code_invalid(void) {
-    GV_SSOConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.provider = GV_SSO_OIDC;
-    cfg.issuer_url = "https://idp.example.com";
-    cfg.client_id = "test";
-    cfg.client_secret = "secret";
-    cfg.redirect_uri = "http://localhost/cb";
-    cfg.disable_tls_verify = 1;
-    cfg.token_ttl = 3600;
-
-    GV_SSOManager *mgr = sso_create(&cfg);
+    GV_SSOManager *mgr = create_oidc();
     ASSERT(mgr != NULL, "create");
 
     GV_SSOToken *tok = sso_exchange_code(mgr, "invalid-auth-code");
@@ -242,17 +205,7 @@ static int test_exchange_code_invalid(void) {
 }
 
 static int test_refresh_token_invalid(void) {
-    GV_SSOConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.provider = GV_SSO_OIDC;
-    cfg.issuer_url = "https://idp.example.com";
-    cfg.client_id = "test";
-    cfg.client_secret = "secret";
-    cfg.redirect_uri = "http://localhost/cb";
-    cfg.disable_tls_verify = 1;
-    cfg.token_ttl = 3600;
-
-    GV_SSOManager *mgr = sso_create(&cfg);
+    GV_SSOManager *mgr = create_oidc();
     ASSERT(mgr != NULL, "create");
 
     GV_SSOToken *tok = sso_refresh_token(mgr, "invalid-refresh-token");

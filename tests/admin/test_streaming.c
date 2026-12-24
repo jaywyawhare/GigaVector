@@ -41,6 +41,17 @@ static int dummy_extractor(const GV_StreamMessage *msg, float *vector,
     return 0;
 }
 
+static GV_StreamConsumer *open_synthetic(GV_Database **db) {
+    cleanup();
+    *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
+    if (*db == NULL) return NULL;
+
+    GV_StreamConfig cfg;
+    stream_config_init(&cfg);
+    cfg.source = GV_STREAM_TEST_SYNTHETIC;
+    return stream_create(*db, &cfg);
+}
+
 static int test_config_init(void) {
     GV_StreamConfig cfg;
     memset(&cfg, 0xFF, sizeof(cfg));
@@ -114,15 +125,8 @@ static int test_destroy_null(void) {
 }
 
 static int test_get_state_initial(void) {
-    cleanup();
-    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
-    ASSERT(db != NULL, "database open");
-
-    GV_StreamConfig cfg;
-    stream_config_init(&cfg);
-    cfg.source = GV_STREAM_TEST_SYNTHETIC;
-
-    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    GV_Database *db = NULL;
+    GV_StreamConsumer *consumer = open_synthetic(&db);
     ASSERT(consumer != NULL, "create");
 
     GV_StreamState state = stream_get_state(consumer);
@@ -135,15 +139,8 @@ static int test_get_state_initial(void) {
 }
 
 static int test_get_stats_initial(void) {
-    cleanup();
-    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
-    ASSERT(db != NULL, "database open");
-
-    GV_StreamConfig cfg;
-    stream_config_init(&cfg);
-    cfg.source = GV_STREAM_TEST_SYNTHETIC;
-
-    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    GV_Database *db = NULL;
+    GV_StreamConsumer *consumer = open_synthetic(&db);
     ASSERT(consumer != NULL, "create");
 
     GV_StreamStats stats;
@@ -163,15 +160,8 @@ static int test_get_stats_initial(void) {
 }
 
 static int test_set_handler(void) {
-    cleanup();
-    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
-    ASSERT(db != NULL, "database open");
-
-    GV_StreamConfig cfg;
-    stream_config_init(&cfg);
-    cfg.source = GV_STREAM_TEST_SYNTHETIC;
-
-    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    GV_Database *db = NULL;
+    GV_StreamConsumer *consumer = open_synthetic(&db);
     ASSERT(consumer != NULL, "create");
 
     int rc = stream_set_handler(consumer, dummy_handler, NULL);
@@ -184,15 +174,8 @@ static int test_set_handler(void) {
 }
 
 static int test_set_extractor(void) {
-    cleanup();
-    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
-    ASSERT(db != NULL, "database open");
-
-    GV_StreamConfig cfg;
-    stream_config_init(&cfg);
-    cfg.source = GV_STREAM_TEST_SYNTHETIC;
-
-    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    GV_Database *db = NULL;
+    GV_StreamConsumer *consumer = open_synthetic(&db);
     ASSERT(consumer != NULL, "create");
 
     int rc = stream_set_extractor(consumer, dummy_extractor, NULL);
@@ -205,15 +188,8 @@ static int test_set_extractor(void) {
 }
 
 static int test_start_stop(void) {
-    cleanup();
-    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
-    ASSERT(db != NULL, "database open");
-
-    GV_StreamConfig cfg;
-    stream_config_init(&cfg);
-    cfg.source = GV_STREAM_TEST_SYNTHETIC;
-
-    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    GV_Database *db = NULL;
+    GV_StreamConsumer *consumer = open_synthetic(&db);
     ASSERT(consumer != NULL, "create");
 
     int rc = stream_start(consumer);
@@ -232,15 +208,8 @@ static int test_start_stop(void) {
 }
 
 static int test_pause_resume(void) {
-    cleanup();
-    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
-    ASSERT(db != NULL, "database open");
-
-    GV_StreamConfig cfg;
-    stream_config_init(&cfg);
-    cfg.source = GV_STREAM_TEST_SYNTHETIC;
-
-    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    GV_Database *db = NULL;
+    GV_StreamConsumer *consumer = open_synthetic(&db);
     ASSERT(consumer != NULL, "create");
 
     int rc = stream_start(consumer);
@@ -275,15 +244,8 @@ static int test_pause_resume(void) {
 }
 
 static int test_commit(void) {
-    cleanup();
-    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
-    ASSERT(db != NULL, "database open");
-
-    GV_StreamConfig cfg;
-    stream_config_init(&cfg);
-    cfg.source = GV_STREAM_TEST_SYNTHETIC;
-
-    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    GV_Database *db = NULL;
+    GV_StreamConsumer *consumer = open_synthetic(&db);
     ASSERT(consumer != NULL, "create");
 
     int rc = stream_commit(consumer);
@@ -296,15 +258,8 @@ static int test_commit(void) {
 }
 
 static int test_seek_operations(void) {
-    cleanup();
-    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
-    ASSERT(db != NULL, "database open");
-
-    GV_StreamConfig cfg;
-    stream_config_init(&cfg);
-    cfg.source = GV_STREAM_TEST_SYNTHETIC;
-
-    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    GV_Database *db = NULL;
+    GV_StreamConsumer *consumer = open_synthetic(&db);
     ASSERT(consumer != NULL, "create");
 
     int rc = stream_seek(consumer, 0);
@@ -326,15 +281,8 @@ static int test_seek_operations(void) {
 }
 
 static int test_reset_stats(void) {
-    cleanup();
-    GV_Database *db = db_open(DB_PATH, 4, GV_INDEX_TYPE_FLAT);
-    ASSERT(db != NULL, "database open");
-
-    GV_StreamConfig cfg;
-    stream_config_init(&cfg);
-    cfg.source = GV_STREAM_TEST_SYNTHETIC;
-
-    GV_StreamConsumer *consumer = stream_create(db, &cfg);
+    GV_Database *db = NULL;
+    GV_StreamConsumer *consumer = open_synthetic(&db);
     ASSERT(consumer != NULL, "create");
 
     int rc = stream_reset_stats(consumer);

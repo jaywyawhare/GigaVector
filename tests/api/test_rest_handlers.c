@@ -189,15 +189,7 @@ static int test_handle_health(void) {
 
     GV_ServerConfig scfg;
     GV_HandlerContext ctx = create_test_ctx(db, &scfg);
-    GV_HttpRequest request = {
-        .method = GV_HTTP_GET,
-        .url = "/health",
-        .query_string = NULL,
-        .body = NULL,
-        .body_length = 0,
-        .content_type = NULL,
-        .authorization = NULL
-    };
+    GV_HttpRequest request = { .method = GV_HTTP_GET, .url = "/health" };
 
     GV_HttpResponse *resp = rest_handle_health(&ctx, &request);
     ASSERT(resp != NULL, "health response creation");
@@ -225,15 +217,7 @@ static int test_handle_stats(void) {
 
     GV_ServerConfig scfg;
     GV_HandlerContext ctx = create_test_ctx(db, &scfg);
-    GV_HttpRequest request = {
-        .method = GV_HTTP_GET,
-        .url = "/stats",
-        .query_string = NULL,
-        .body = NULL,
-        .body_length = 0,
-        .content_type = NULL,
-        .authorization = NULL
-    };
+    GV_HttpRequest request = { .method = GV_HTTP_GET, .url = "/stats" };
 
     GV_HttpResponse *resp = rest_handle_stats(&ctx, &request);
     ASSERT(resp != NULL, "stats response creation");
@@ -260,15 +244,7 @@ static int test_handle_metrics(void) {
 
     GV_ServerConfig scfg;
     GV_HandlerContext ctx = create_test_ctx(db, &scfg);
-    GV_HttpRequest request = {
-        .method = GV_HTTP_GET,
-        .url = "/metrics",
-        .query_string = NULL,
-        .body = NULL,
-        .body_length = 0,
-        .content_type = NULL,
-        .authorization = NULL
-    };
+    GV_HttpRequest request = { .method = GV_HTTP_GET, .url = "/metrics" };
 
     GV_HttpResponse *resp = rest_handle_metrics(&ctx, &request);
     ASSERT(resp != NULL, "metrics response creation");
@@ -296,15 +272,7 @@ static int test_handle_stats_empty(void) {
 
     GV_ServerConfig scfg;
     GV_HandlerContext ctx = create_test_ctx(db, &scfg);
-    GV_HttpRequest request = {
-        .method = GV_HTTP_GET,
-        .url = "/stats",
-        .query_string = NULL,
-        .body = NULL,
-        .body_length = 0,
-        .content_type = NULL,
-        .authorization = NULL
-    };
+    GV_HttpRequest request = { .method = GV_HTTP_GET, .url = "/stats" };
 
     GV_HttpResponse *resp = rest_handle_stats(&ctx, &request);
     ASSERT(resp != NULL, "stats response for empty DB");
@@ -324,15 +292,7 @@ static int test_route_get_health(void) {
 
     GV_ServerConfig scfg;
     GV_HandlerContext ctx = create_test_ctx(db, &scfg);
-    GV_HttpRequest request = {
-        .method = GV_HTTP_GET,
-        .url = "/health",
-        .query_string = NULL,
-        .body = NULL,
-        .body_length = 0,
-        .content_type = NULL,
-        .authorization = NULL
-    };
+    GV_HttpRequest request = { .method = GV_HTTP_GET, .url = "/health" };
 
     GV_HttpResponse *resp = rest_route(&ctx, &request);
     ASSERT(resp != NULL, "route health response");
@@ -351,15 +311,7 @@ static int test_route_get_stats(void) {
 
     GV_ServerConfig scfg;
     GV_HandlerContext ctx = create_test_ctx(db, &scfg);
-    GV_HttpRequest request = {
-        .method = GV_HTTP_GET,
-        .url = "/stats",
-        .query_string = NULL,
-        .body = NULL,
-        .body_length = 0,
-        .content_type = NULL,
-        .authorization = NULL
-    };
+    GV_HttpRequest request = { .method = GV_HTTP_GET, .url = "/stats" };
 
     GV_HttpResponse *resp = rest_route(&ctx, &request);
     ASSERT(resp != NULL, "route stats response");
@@ -378,15 +330,7 @@ static int test_route_get_metrics(void) {
 
     GV_ServerConfig scfg;
     GV_HandlerContext ctx = create_test_ctx(db, &scfg);
-    GV_HttpRequest request = {
-        .method = GV_HTTP_GET,
-        .url = "/metrics",
-        .query_string = NULL,
-        .body = NULL,
-        .body_length = 0,
-        .content_type = NULL,
-        .authorization = NULL
-    };
+    GV_HttpRequest request = { .method = GV_HTTP_GET, .url = "/metrics" };
 
     GV_HttpResponse *resp = rest_route(&ctx, &request);
     ASSERT(resp != NULL, "route metrics response");
@@ -669,15 +613,7 @@ static int test_route_not_found(void) {
 
     GV_ServerConfig scfg;
     GV_HandlerContext ctx = create_test_ctx(db, &scfg);
-    GV_HttpRequest request = {
-        .method = GV_HTTP_GET,
-        .url = "/nonexistent/path",
-        .query_string = NULL,
-        .body = NULL,
-        .body_length = 0,
-        .content_type = NULL,
-        .authorization = NULL
-    };
+    GV_HttpRequest request = { .method = GV_HTTP_GET, .url = "/nonexistent/path" };
 
     GV_HttpResponse *resp = rest_route(&ctx, &request);
     ASSERT(resp != NULL, "route 404 response");
