@@ -112,10 +112,12 @@ typedef struct DiskANN_CachePage {
     struct DiskANN_CachePage *lru_prev;
     struct DiskANN_CachePage *lru_next;
     struct DiskANN_CachePage *hash_next;
+    size_t len;
     float data[];
 } DiskANN_CachePage;
 
 #define DISKANN_CACHE_SHARDS 16
+#define DISKANN_CACHE_ADMIT_EVERY 8 /**< A full shard takes one in this many new nodes, so hubs outlast one-time visits. */
 
 typedef struct {
     pthread_mutex_t lock;
@@ -123,13 +125,13 @@ typedef struct {
     size_t nbuckets;
     DiskANN_CachePage *lru_head;
     DiskANN_CachePage *lru_tail;
-    size_t count;
-    size_t max_pages;
+    size_t used_bytes;
+    size_t max_bytes;
+    size_t offered;
 } DiskANN_CacheShard;
 
 typedef struct {
     DiskANN_CacheShard shards[DISKANN_CACHE_SHARDS];
-    size_t page_data_bytes;
     _Atomic uint64_t hits;
     _Atomic uint64_t misses;
 } DiskANN_Cache;
@@ -232,11 +234,12 @@ static void diskann_pq_destroy(DiskANN_PQ *pq);
 static void diskann_pq_transpose(DiskANN_PQ *pq);
 
 static int diskann_cache_init(DiskANN_Cache *cache, size_t max_mb, size_t dimension);
-static int diskann_cache_get(DiskANN_Cache *cache, size_t page_id, float *out);
-static void diskann_cache_put(DiskANN_Cache *cache, size_t page_id, const float *data);
+static int diskann_cache_get(DiskANN_Cache *cache, size_t page_id, void *out, size_t len);
+static void diskann_cache_put(DiskANN_Cache *cache, size_t page_id, const void *data, size_t len);
 static void diskann_cache_destroy(DiskANN_Cache *cache);
-static int diskann_page_cache_lookup(GV_DiskANNIndex *index, size_t page_id, float *out);
-static void diskann_page_cache_store(GV_DiskANNIndex *index, size_t page_id, const float *data);
+static int diskann_page_cache_lookup(GV_DiskANNIndex *index, size_t page_id, void *out, size_t len);
+static void diskann_page_cache_store(GV_DiskANNIndex *index, size_t page_id, const void *data, size_t len);
+static void diskann_page_cache_invalidate(GV_DiskANNIndex *index, size_t page_id);
 
 static int diskann_disk_open(GV_DiskANNIndex *index);
 static int diskann_disk_write_vector(GV_DiskANNIndex *index, size_t vec_index, const float *data);
@@ -594,18 +597,16 @@ static void diskann_pq_destroy(DiskANN_PQ *pq) {
     pq->trained = 0;
 }
 
-/** Size the vector cache for max_mb across its shards; returns 0, or -1 on OOM. */
+/** Size the node cache for max_mb across its shards; returns 0, or -1 on OOM. */
 static int diskann_cache_init(DiskANN_Cache *cache, size_t max_mb, size_t dimension) {
     memset(cache, 0, sizeof(DiskANN_Cache));
     atomic_init(&cache->hits, 0);
     atomic_init(&cache->misses, 0);
-    cache->page_data_bytes = dimension * sizeof(float);
-    size_t total = cache->page_data_bytes ? (max_mb * 1024 * 1024) / cache->page_data_bytes : 0;
-    size_t per_shard = total / DISKANN_CACHE_SHARDS;
-    if (per_shard == 0) per_shard = 1;
+    size_t max_bytes = max_mb * 1024 * 1024 / DISKANN_CACHE_SHARDS;
+    size_t per_shard = max_bytes / (dimension * sizeof(float));
     for (size_t s = 0; s < DISKANN_CACHE_SHARDS; s++) {
         DiskANN_CacheShard *sh = &cache->shards[s];
-        sh->max_pages = per_shard;
+        sh->max_bytes = max_bytes;
         sh->nbuckets = 16;
         while (sh->nbuckets < per_shard) sh->nbuckets <<= 1;
         sh->buckets = (DiskANN_CachePage **)gv_calloc(sh->nbuckets, sizeof(DiskANN_CachePage *));
@@ -648,129 +649,103 @@ static void diskann_cache_lru_push_front(DiskANN_CacheShard *cache, DiskANN_Cach
     if (!cache->lru_tail) cache->lru_tail = page;
 }
 
-/** Copy cached vector page_id into out under its shard lock; returns 1 on a hit, 0 on a miss. */
-static int diskann_cache_get(DiskANN_Cache *root, size_t page_id, float *out) {
+/** Copy the first len bytes of cached node page_id into out; returns 1 on a hit, 0 when fewer are cached. */
+static int diskann_cache_get(DiskANN_Cache *root, size_t page_id, void *out, size_t len) {
     DiskANN_CacheShard *cache = diskann_cache_shard(root, page_id);
     pthread_mutex_lock(&cache->lock);
     DiskANN_CachePage *cur = cache->buckets[diskann_cache_bucket(cache, page_id)];
     while (cur && cur->page_id != page_id) cur = cur->hash_next;
+    if (cur && cur->len < len) cur = NULL;
     if (cur) {
         diskann_cache_lru_remove(cache, cur);
         diskann_cache_lru_push_front(cache, cur);
-        memcpy(out, cur->data, root->page_data_bytes);
+        memcpy(out, cur->data, len);
     }
     pthread_mutex_unlock(&cache->lock);
     atomic_fetch_add_explicit(cur ? &root->hits : &root->misses, 1, memory_order_relaxed);
     return cur != NULL;
 }
 
-static void diskann_cache_evict_lru(DiskANN_CacheShard *cache) {
-    DiskANN_CachePage *victim = cache->lru_tail;
-    if (!victim) return;
-
-    diskann_cache_lru_remove(cache, victim);
-
-    size_t bi = diskann_cache_bucket(cache, victim->page_id);
-    DiskANN_CachePage *prev = NULL;
-    DiskANN_CachePage *cur = cache->buckets[bi];
-    while (cur) {
-        if (cur == victim) {
-            if (prev) prev->hash_next = cur->hash_next;
-            else cache->buckets[bi] = cur->hash_next;
-            break;
-        }
-        prev = cur;
-        cur = cur->hash_next;
-    }
-
-    gv_free(victim);
-    cache->count--;
+/** Unlink node page_id from its bucket and the recency list and free it; the shard lock is held. */
+static void diskann_cache_drop(DiskANN_CacheShard *cache, size_t page_id) {
+    DiskANN_CachePage **pp = &cache->buckets[diskann_cache_bucket(cache, page_id)];
+    while (*pp && (*pp)->page_id != page_id) pp = &(*pp)->hash_next;
+    DiskANN_CachePage *cur = *pp;
+    if (!cur) return;
+    *pp = cur->hash_next;
+    diskann_cache_lru_remove(cache, cur);
+    cache->used_bytes -= cur->len;
+    gv_free(cur);
 }
 
-static void diskann_cache_put(DiskANN_Cache *root, size_t page_id, const float *data) {
+/** Cache the first len bytes of node page_id in place of what was held for it; a full shard declines most. */
+static void diskann_cache_put(DiskANN_Cache *root, size_t page_id, const void *data, size_t len) {
     DiskANN_CacheShard *cache = diskann_cache_shard(root, page_id);
     size_t bi = diskann_cache_bucket(cache, page_id);
     pthread_mutex_lock(&cache->lock);
-    DiskANN_CachePage *cur = cache->buckets[bi];
-    while (cur && cur->page_id != page_id) cur = cur->hash_next;
-    if (cur) {
-        memcpy(cur->data, data, root->page_data_bytes);
-        diskann_cache_lru_remove(cache, cur);
-        diskann_cache_lru_push_front(cache, cur);
+    int full = cache->used_bytes + len > cache->max_bytes;
+    DiskANN_CachePage *page = full && cache->offered++ % DISKANN_CACHE_ADMIT_EVERY != 0
+        ? NULL : (DiskANN_CachePage *)gv_alloc(sizeof(DiskANN_CachePage) + len);
+    if (!page) {
         pthread_mutex_unlock(&cache->lock);
         return;
     }
-
-    while (cache->count >= cache->max_pages) {
-        diskann_cache_evict_lru(cache);
+    page->page_id = page_id;
+    page->len = len;
+    memcpy(page->data, data, len);
+    diskann_cache_drop(cache, page_id);
+    while (cache->lru_tail && cache->used_bytes + len > cache->max_bytes) {
+        diskann_cache_drop(cache, cache->lru_tail->page_id);
     }
-
-    DiskANN_CachePage *page = (DiskANN_CachePage *)gv_alloc(sizeof(DiskANN_CachePage) + root->page_data_bytes);
-    if (page) {
-        page->page_id = page_id;
-        memcpy(page->data, data, root->page_data_bytes);
-        page->hash_next = cache->buckets[bi];
-        cache->buckets[bi] = page;
-        diskann_cache_lru_push_front(cache, page);
-        cache->count++;
-    }
+    page->hash_next = cache->buckets[bi];
+    cache->buckets[bi] = page;
+    diskann_cache_lru_push_front(cache, page);
+    cache->used_bytes += len;
     pthread_mutex_unlock(&cache->lock);
 }
 
-/** Copy vector page_id from the attached shared cache or the index's own into out; 1 on a hit. */
-static int diskann_page_cache_lookup(GV_DiskANNIndex *index, size_t page_id, float *out)
+/** Copy the first len bytes of node page_id from the attached shared cache or the index's own into out; 1 on a hit. */
+static int diskann_page_cache_lookup(GV_DiskANNIndex *index, size_t page_id, void *out, size_t len)
 {
     if (index->shared_page_cache) {
         char key[128];
         snprintf(key, sizeof(key), "dann:%p:%zu", (void *)index, page_id);
-        size_t len = 0;
-        const uint8_t *data = gv_disk_page_cache_lookup(index->shared_page_cache, key, &len);
-        if (data && len == index->cache.page_data_bytes) {
+        size_t cached = 0;
+        const uint8_t *data = gv_disk_page_cache_lookup(index->shared_page_cache, key, &cached);
+        if (data && cached >= len) {
             memcpy(out, data, len);
             return 1;
         }
         atomic_fetch_add_explicit(&index->cache.misses, 1, memory_order_relaxed);
         return 0;
     }
-    return diskann_cache_get(&index->cache, page_id, out);
+    return diskann_cache_get(&index->cache, page_id, out, len);
 }
 
-static void diskann_page_cache_store(GV_DiskANNIndex *index, size_t page_id, const float *data)
+static void diskann_page_cache_store(GV_DiskANNIndex *index, size_t page_id, const void *data, size_t len)
 {
     if (index->shared_page_cache) {
         char key[128];
         snprintf(key, sizeof(key), "dann:%p:%zu", (void *)index, page_id);
-        gv_disk_page_cache_insert(index->shared_page_cache, key,
-                                  (const uint8_t *)data, index->cache.page_data_bytes);
+        gv_disk_page_cache_insert(index->shared_page_cache, key, (const uint8_t *)data, len);
         return;
     }
-    diskann_cache_put(&index->cache, page_id, data);
+    diskann_cache_put(&index->cache, page_id, data, len);
 }
 
 static void diskann_cache_remove(DiskANN_Cache *root, size_t page_id) {
     DiskANN_CacheShard *cache = diskann_cache_shard(root, page_id);
     pthread_mutex_lock(&cache->lock);
-    DiskANN_CachePage **pp = &cache->buckets[diskann_cache_bucket(cache, page_id)];
-    while (*pp) {
-        DiskANN_CachePage *cur = *pp;
-        if (cur->page_id == page_id) {
-            *pp = cur->hash_next;
-            diskann_cache_lru_remove(cache, cur);
-            gv_free(cur);
-            cache->count--;
-            break;
-        }
-        pp = &cur->hash_next;
-    }
+    diskann_cache_drop(cache, page_id);
     pthread_mutex_unlock(&cache->lock);
 }
 
-/** Total vectors currently cached across all shards. */
-static size_t diskann_cache_count(DiskANN_Cache *root) {
+/** Bytes of nodes currently cached across all shards. */
+static size_t diskann_cache_bytes(DiskANN_Cache *root) {
     size_t n = 0;
     for (size_t s = 0; s < DISKANN_CACHE_SHARDS; s++) {
         pthread_mutex_lock(&root->shards[s].lock);
-        n += root->shards[s].count;
+        n += root->shards[s].used_bytes;
         pthread_mutex_unlock(&root->shards[s].lock);
     }
     return n;
@@ -803,7 +778,7 @@ static void diskann_cache_destroy(DiskANN_Cache *root) {
         cache->nbuckets = 0;
         cache->lru_head = NULL;
         cache->lru_tail = NULL;
-        cache->count = 0;
+        cache->used_bytes = 0;
         pthread_mutex_destroy(&cache->lock);
     }
 }
@@ -905,13 +880,13 @@ static int diskann_disk_read_vector(GV_DiskANNIndex *index, size_t vec_index, fl
     if (index->data_fd < 0) return -1;
 
     size_t vec_bytes = index->dimension * sizeof(float);
-    if (diskann_page_cache_lookup(index, vec_index, out)) return 0;
+    if (diskann_page_cache_lookup(index, vec_index, out, vec_bytes)) return 0;
 
     DISKANN_STAT_ADD(index->disk_reads, 1);
     ssize_t got = diskann_pread_all(index->data_fd, out, vec_bytes,
                                     (long long)diskann_node_off(index, vec_index));
     if (got < 0 || (size_t)got < vec_bytes) return -1;
-    diskann_page_cache_store(index, vec_index, out);
+    diskann_page_cache_store(index, vec_index, out, vec_bytes);
     return 0;
 }
 
@@ -980,6 +955,7 @@ static int diskann_graph_write_node(GV_DiskANNIndex *index, size_t node_id) {
 
     int rc = diskann_pwrite_all(index->graph_fd, buf, index->graph_slot_bytes,
                                 (long long)diskann_graph_off(index, node_id));
+    if (index->graph_colocated) diskann_page_cache_invalidate(index, node_id);
     gv_free(buf);
     return rc;
 }
@@ -1018,7 +994,7 @@ static size_t diskann_graph_read_len(const GV_DiskANNIndex *index) {
 }
 
 /**
- * @brief Read several nodes' adjacency lists from disk in one batched I/O.
+ * @brief Fetch several nodes' adjacency lists, those the node cache lacks in one batched read.
  * @param index Index instance (graph flushed to disk).
  * @param ids Node positions to read.
  * @param n Number of nodes (at most DISKANN_IO_BEAM).
@@ -1034,23 +1010,35 @@ static void diskann_graph_read_nodes(const GV_DiskANNIndex *index, const size_t 
     size_t len = vec_bytes + index->graph_slot_bytes;
     char *base = (char *)buf;
     GV_IoRead reqs[DISKANN_IO_BEAM];
+    size_t miss[DISKANN_IO_BEAM], nmiss = 0;
+    GV_DiskANNIndex *idx = (GV_DiskANNIndex *)index;
     for (size_t p = 0; p < n; p++) {
-        reqs[p] = (GV_IoRead){ index->graph_fd, base + p * len, len,
-                               diskann_graph_off(index, ids[p]) - vec_bytes, 0 };
+        out_counts[p] = 0;
+        if (out_vecs) out_vecs[p] = vec_bytes ? (const float *)(const void *)(base + p * len) : NULL;
+        if (vec_bytes && diskann_page_cache_lookup(idx, ids[p], base + p * len, len)) continue;
+        reqs[nmiss] = (GV_IoRead){ index->graph_fd, base + p * len, len,
+                                   diskann_graph_off(index, ids[p]) - vec_bytes, 0 };
+        miss[nmiss++] = p;
     }
-    (void)gv_io_read_batch(reqs, n);
+    if (nmiss) {
+        (void)gv_io_read_batch(reqs, nmiss);
+        DISKANN_STAT_ADD(idx->disk_reads, nmiss);
+    }
+    size_t failed = 0;
+    for (size_t r = 0; r < nmiss; r++) {
+        size_t p = miss[r];
+        if (reqs[r].res == (long long)len) {
+            if (vec_bytes) diskann_page_cache_store(idx, ids[p], base + p * len, len);
+            continue;
+        }
+        failed |= (size_t)1 << p;
+        if (out_vecs && reqs[r].res < (long long)vec_bytes) out_vecs[p] = NULL;
+    }
     for (size_t p = 0; p < n; p++) {
         const uint32_t *slot = (const uint32_t *)(const void *)(base + p * len + vec_bytes);
         out_nbrs[p] = slot + 1;
-        out_counts[p] = 0;
-        if (out_vecs) {
-            out_vecs[p] = (vec_bytes && reqs[p].res >= (long long)vec_bytes)
-                ? (const float *)(const void *)(base + p * len) : NULL;
-        }
-        if (reqs[p].res != (long long)len) continue;
-        out_counts[p] = slot[0] > index->max_degree ? index->max_degree : (size_t)slot[0];
+        if (!(failed >> p & 1)) out_counts[p] = slot[0] > index->max_degree ? index->max_degree : (size_t)slot[0];
     }
-    DISKANN_STAT_ADD(((GV_DiskANNIndex *)index)->disk_reads, n);
 }
 
 /**
@@ -1123,10 +1111,10 @@ static int diskann_graph_append_neighbor(GV_DiskANNIndex *index, size_t node_id,
 
     slot_buf[1 + count] = (uint32_t)new_id;
     slot_buf[0] = (uint32_t)(count + 1);
-    if (diskann_pwrite_all(index->graph_fd, slot_buf, index->graph_slot_bytes,
-                           (long long)diskann_graph_off(index, node_id)) != 0) {
-        return -1;
-    }
+    int wrote = diskann_pwrite_all(index->graph_fd, slot_buf, index->graph_slot_bytes,
+                                   (long long)diskann_graph_off(index, node_id));
+    if (index->graph_colocated) diskann_page_cache_invalidate(index, node_id);
+    if (wrote != 0) return -1;
     node->neighbor_count = count + 1;
     return 1;
 }
@@ -2172,7 +2160,7 @@ static long diskann_rerank(GV_DiskANNIndex *index, const float *query, GV_Distan
             refined[out].expanded = 0;
             refined[out].distance = exact[i];
             out++;
-        } else if (diskann_page_cache_lookup(index, vid, tmp)) {
+        } else if (diskann_page_cache_lookup(index, vid, tmp, vec_bytes)) {
             refined[out].index = vid;
             refined[out].expanded = 0;
             refined[out].distance = diskann_distance_m(index, query, tmp, metric);
@@ -2204,7 +2192,7 @@ static long diskann_rerank(GV_DiskANNIndex *index, const float *query, GV_Distan
             refined[out].expanded = 0;
             refined[out].distance = diskann_distance_m(index, query, &vecs[r * dim], metric);
             out++;
-            diskann_page_cache_store(index, miss[r], &vecs[r * dim]);
+            diskann_page_cache_store(index, miss[r], &vecs[r * dim], vec_bytes);
         }
         gv_free(reqs);
         gv_free(vecs);
@@ -2531,7 +2519,7 @@ static int diskann_get_stats_locked(const GV_DiskANNIndex *index, GV_DiskANNStat
     if (index->pq.trained) {
         mem += index->pq.m * index->pq.ksub * index->pq.dsub * sizeof(float);
     }
-    mem += diskann_cache_count((DiskANN_Cache *)&index->cache) * (sizeof(DiskANN_CachePage) + index->cache.page_data_bytes);
+    mem += diskann_cache_bytes((DiskANN_Cache *)&index->cache);
     stats->memory_usage_bytes = mem;
 
     stats->disk_usage_bytes = index->nodes_per_sector

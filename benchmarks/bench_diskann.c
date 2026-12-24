@@ -88,8 +88,10 @@ static void *gt_worker(void *arg) {
 static void evict_file(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return;
-    fdatasync(fd);
+    fsync(fd);
+#ifdef POSIX_FADV_DONTNEED
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
     close(fd);
 }
 
