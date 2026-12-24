@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import socket
+import socketserver
 import sys
 import tempfile
 import threading
@@ -1675,6 +1676,11 @@ class _DashboardHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     db: "Database"
+
+    def server_bind(self) -> None:
+        """Bind without the reverse DNS lookup of HTTPServer, which can take half a minute on macOS."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def __init__(self, db: "Database", server_address: tuple[str, int]) -> None:
         self.db = db
