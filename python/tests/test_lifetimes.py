@@ -460,6 +460,23 @@ class TestBorrowedHandles(LifetimeCase):
             assert [s.shard_id for s in shards.list_shards()] == [0]
         """)
 
+    def test_cluster_shard_database(self) -> None:
+        self.survive("""
+            cluster = gv.Cluster(gv.ClusterConfig(node_id="a", listen_address="127.0.0.1:0"))
+            cluster.get_shard_manager().add_shard(0, "here")
+            db = database()
+            cluster.get_shard_manager().attach_local(0, db)
+            del db
+            gc.collect()
+            junk = [bytes(4096) for _ in range(1000)]
+            db = gv.Database.borrow(cluster.get_shard_manager().get_local_db_handle(0), 3)
+            assert db.count == 4
+            second = database()
+            cluster.get_shard_manager().attach_local(0, second)
+            second.close()
+            refused(cluster.get_stats)
+        """)
+
     def test_cluster_closed(self) -> None:
         self.survive("""
             cluster = gv.Cluster(gv.ClusterConfig(node_id="a", listen_address="127.0.0.1:0"))

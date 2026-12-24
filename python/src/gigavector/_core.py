@@ -4021,6 +4021,11 @@ class ShardManager(_Closeable, handle="_mgr", free="gv_shard_manager_destroy"):
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create shard manager")
 
+    @property
+    def _holder(self) -> _Closeable:
+        """What owns the C object, and so the pointers to attached databases: a cluster or this object."""
+        return self._parents.get("cluster", self)
+
     def add_shard(self, shard_id: int, node_address: str) -> None:
         if lib.gv_shard_add(self._mgr, shard_id, node_address.encode()) != 0:
             raise RuntimeError("Failed to add shard")
@@ -4028,7 +4033,7 @@ class ShardManager(_Closeable, handle="_mgr", free="gv_shard_manager_destroy"):
     def remove_shard(self, shard_id: int) -> None:
         if lib.gv_shard_remove(self._mgr, shard_id) != 0:
             raise RuntimeError("Failed to remove shard")
-        self._depend(("shard", shard_id), None)
+        self._holder._depend(("shard", shard_id), None)
 
     def get_shard_for_vector(self, vector_id: int) -> int:
         return int(lib.gv_shard_for_vector(self._mgr, vector_id))
@@ -4096,7 +4101,7 @@ class ShardManager(_Closeable, handle="_mgr", free="gv_shard_manager_destroy"):
             raise RuntimeError("Failed to cancel rebalancing")
 
     def attach_local(self, shard_id: int, db: Database) -> None:
-        with self._built_on({("shard", shard_id): db}):
+        with self._holder._built_on({("shard", shard_id): db}):
             if lib.gv_shard_attach_local(self._mgr, shard_id, db._db) != 0:
                 raise RuntimeError("Failed to attach local database")
 
