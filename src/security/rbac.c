@@ -75,6 +75,14 @@ static int find_role_index(const GV_RBACManager *mgr, const char *name) {
     return -1;
 }
 
+/** @brief Take the write lock and find a role; -1 when absent, with the lock released. */
+static int wrlock_role(GV_RBACManager *mgr, const char *name) {
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    int idx = find_role_index(mgr, name);
+    if (idx < 0) pthread_rwlock_unlock(&mgr->rwlock);
+    return idx;
+}
+
 /**
  * @brief Find a user by id (caller must hold at least a read lock).
  */
@@ -262,6 +270,32 @@ static char *parse_key(const char **pp) {
     return key;
 }
 
+/** @brief Step over commas to the next element; 0 past @p close or at the end of the text. */
+static int next_item(const char **pp, char close) {
+    while (**pp) {
+        skip_ws(pp);
+        if (**pp == close) { (*pp)++; return 0; }
+        if (**pp != ',') return 1;
+        (*pp)++;
+    }
+    return 0;
+}
+
+/** @brief Step over a value opened by @p open at @p *pp, up to its matching @p close. */
+static void skip_nested(const char **pp, char open, char close) {
+    int depth = 1;
+    (*pp)++;
+    while (**pp && depth > 0) {
+        if (**pp == open) depth++;
+        else if (**pp == close) depth--;
+        (*pp)++;
+    }
+}
+
+static void free_strings(char **list, size_t count) {
+    for (size_t i = 0; i < count; i++) gv_free(list[i]);
+}
+
 GV_RBACManager *rbac_create(void) {
     GV_RBACManager *mgr = gv_calloc(1, sizeof(GV_RBACManager));
     if (!mgr) return NULL;
@@ -327,13 +361,8 @@ int rbac_create_role(GV_RBACManager *mgr, const char *role_name) {
 int rbac_delete_role(GV_RBACManager *mgr, const char *role_name) {
     if (!mgr || !role_name) return -1;
 
-    pthread_rwlock_wrlock(&mgr->rwlock);
-
-    int idx = find_role_index(mgr, role_name);
-    if (idx < 0) {
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;
-    }
+    int idx = wrlock_role(mgr, role_name);
+    if (idx < 0) return -1;
 
     for (size_t u = 0; u < mgr->user_count; u++) {
         UserEntry *user = &mgr->users[u];
@@ -378,13 +407,8 @@ int rbac_add_rule(GV_RBACManager *mgr, const char *role_name,
                       const char *resource, uint32_t permissions) {
     if (!mgr || !role_name || !resource) return -1;
 
-    pthread_rwlock_wrlock(&mgr->rwlock);
-
-    int idx = find_role_index(mgr, role_name);
-    if (idx < 0) {
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;
-    }
+    int idx = wrlock_role(mgr, role_name);
+    if (idx < 0) return -1;
 
     RoleEntry *role = &mgr->roles[idx];
 
@@ -396,34 +420,19 @@ int rbac_add_rule(GV_RBACManager *mgr, const char *role_name,
         }
     }
 
-    if (role->rule_count >= MAX_RULES_PER_ROLE) {
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;
-    }
-
-    role->rules[role->rule_count].resource = gv_dup_cstr(resource);
-    if (!role->rules[role->rule_count].resource) {
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;
-    }
-    role->rules[role->rule_count].permissions = permissions;
-    role->rule_count++;
+    char *copy = role->rule_count < MAX_RULES_PER_ROLE ? gv_dup_cstr(resource) : NULL;
+    if (copy) role->rules[role->rule_count++] = (RuleEntry){copy, permissions};
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return 0;
+    return copy ? 0 : -1;
 }
 
 int rbac_remove_rule(GV_RBACManager *mgr, const char *role_name,
                          const char *resource) {
     if (!mgr || !role_name || !resource) return -1;
 
-    pthread_rwlock_wrlock(&mgr->rwlock);
-
-    int idx = find_role_index(mgr, role_name);
-    if (idx < 0) {
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;
-    }
+    int idx = wrlock_role(mgr, role_name);
+    if (idx < 0) return -1;
 
     RoleEntry *role = &mgr->roles[idx];
 
@@ -448,13 +457,8 @@ int rbac_set_inheritance(GV_RBACManager *mgr, const char *role_name,
                              const char *parent_role) {
     if (!mgr || !role_name) return -1;
 
-    pthread_rwlock_wrlock(&mgr->rwlock);
-
-    int child_idx = find_role_index(mgr, role_name);
-    if (child_idx < 0) {
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;
-    }
+    int child_idx = wrlock_role(mgr, role_name);
+    if (child_idx < 0) return -1;
 
     if (!parent_role) {
         mgr->roles[child_idx].parent_index = -1;
@@ -463,12 +467,7 @@ int rbac_set_inheritance(GV_RBACManager *mgr, const char *role_name,
     }
 
     int parent_idx = find_role_index(mgr, parent_role);
-    if (parent_idx < 0) {
-        pthread_rwlock_unlock(&mgr->rwlock);
-        return -1;
-    }
-
-    if (child_idx == parent_idx) {
+    if (parent_idx < 0 || child_idx == parent_idx) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return -1;
     }
@@ -602,28 +601,7 @@ int rbac_get_user_roles(const GV_RBACManager *mgr, const char *user_id,
 
 int rbac_check(const GV_RBACManager *mgr, const char *user_id,
                    const char *resource, GV_Permission required) {
-    if (!mgr || !user_id || !resource) return 0;
-
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
-
-    const UserEntry *user = find_user(mgr, user_id);
-    if (!user) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-        return 0;
-    }
-
-    for (size_t i = 0; i < user->role_count; i++) {
-        int role_idx = find_role_index(mgr, user->role_names[i]);
-        if (role_idx < 0) continue;
-
-        if (role_grants(mgr, role_idx, resource, (uint32_t)required, 0)) {
-            pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-            return 1;
-        }
-    }
-
-    pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-    return 0;
+    return rbac_check_matched(mgr, user_id, resource, required, NULL, 0);
 }
 
 int rbac_list_roles(const GV_RBACManager *mgr, char ***out_names,
@@ -656,9 +634,7 @@ int rbac_list_roles(const GV_RBACManager *mgr, char ***out_names,
 
 void rbac_free_string_list(char **list, size_t count) {
     if (!list) return;
-    for (size_t i = 0; i < count; i++) {
-        gv_free(list[i]);
-    }
+    free_strings(list, count);
     gv_free(list);
 }
 
@@ -780,11 +756,7 @@ GV_RBACManager *rbac_load(const char *filepath) {
 
     if (expect_char(&p, '{') != 0) goto fail;
 
-    while (*p) {
-        skip_ws(&p);
-        if (*p == '}') break;
-        if (*p == ',') { p++; continue; }
-
+    while (next_item(&p, '}')) {
         char *key = parse_key(&p);
         if (!key) goto fail;
 
@@ -793,11 +765,7 @@ GV_RBACManager *rbac_load(const char *filepath) {
 
             if (expect_char(&p, '[') != 0) goto fail;
 
-            while (*p) {
-                skip_ws(&p);
-                if (*p == ']') { p++; break; }
-                if (*p == ',') { p++; continue; }
-
+            while (next_item(&p, ']')) {
                 if (expect_char(&p, '{') != 0) goto fail;
 
                 char *role_name = NULL;
@@ -807,16 +775,12 @@ GV_RBACManager *rbac_load(const char *filepath) {
                 uint32_t rule_permissions[MAX_RULES_PER_ROLE];
                 size_t rule_count = 0;
 
-                while (*p) {
-                    skip_ws(&p);
-                    if (*p == '}') { p++; break; }
-                    if (*p == ',') { p++; continue; }
-
+                while (next_item(&p, '}')) {
                     char *rkey = parse_key(&p);
                     if (!rkey) {
                         gv_free(role_name);
                         gv_free(inherits);
-                        for (size_t ri = 0; ri < rule_count; ri++) gv_free(rule_resources[ri]);
+                        free_strings(rule_resources, rule_count);
                         goto fail;
                     }
 
@@ -837,32 +801,24 @@ GV_RBACManager *rbac_load(const char *filepath) {
                             goto fail;
                         }
 
-                        while (*p) {
-                            skip_ws(&p);
-                            if (*p == ']') { p++; break; }
-                            if (*p == ',') { p++; continue; }
-
+                        while (next_item(&p, ']')) {
                             if (expect_char(&p, '{') != 0) {
                                 gv_free(role_name);
                                 gv_free(inherits);
-                                for (size_t ri = 0; ri < rule_count; ri++) gv_free(rule_resources[ri]);
+                                free_strings(rule_resources, rule_count);
                                 goto fail;
                             }
 
                             char *res = NULL;
                             uint32_t perms = 0;
 
-                            while (*p) {
-                                skip_ws(&p);
-                                if (*p == '}') { p++; break; }
-                                if (*p == ',') { p++; continue; }
-
+                            while (next_item(&p, '}')) {
                                 char *rrkey = parse_key(&p);
                                 if (!rrkey) {
                                     gv_free(res);
                                     gv_free(role_name);
                                     gv_free(inherits);
-                                    for (size_t ri = 0; ri < rule_count; ri++) gv_free(rule_resources[ri]);
+                                    free_strings(rule_resources, rule_count);
                                     goto fail;
                                 }
 
@@ -892,16 +848,9 @@ GV_RBACManager *rbac_load(const char *filepath) {
                         gv_free(rkey);
                         skip_ws(&p);
                         if (*p == '"') {
-                            char *tmp = parse_string(&p);
-                            gv_free(tmp);
+                            gv_free(parse_string(&p));
                         } else if (*p == '[') {
-                            int depth = 1;
-                            p++;
-                            while (*p && depth > 0) {
-                                if (*p == '[') depth++;
-                                else if (*p == ']') depth--;
-                                p++;
-                            }
+                            skip_nested(&p, '[', ']');
                         } else {
                             parse_int(&p);
                         }
@@ -930,9 +879,7 @@ GV_RBACManager *rbac_load(const char *filepath) {
                 } else {
                     gv_free(role_name);
                     gv_free(inherits);
-                    for (size_t rr = 0; rr < rule_count; rr++) {
-                        gv_free(rule_resources[rr]);
-                    }
+                    free_strings(rule_resources, rule_count);
                 }
             }
         } else if (strcmp(key, "users") == 0) {
@@ -940,26 +887,18 @@ GV_RBACManager *rbac_load(const char *filepath) {
 
             if (expect_char(&p, '[') != 0) goto fail;
 
-            while (*p) {
-                skip_ws(&p);
-                if (*p == ']') { p++; break; }
-                if (*p == ',') { p++; continue; }
-
+            while (next_item(&p, ']')) {
                 if (expect_char(&p, '{') != 0) goto fail;
 
                 char *uid = NULL;
                 char *parsed_roles[MAX_ROLES_PER_USER];
                 size_t prole_count = 0;
 
-                while (*p) {
-                    skip_ws(&p);
-                    if (*p == '}') { p++; break; }
-                    if (*p == ',') { p++; continue; }
-
+                while (next_item(&p, '}')) {
                     char *ukey = parse_key(&p);
                     if (!ukey) {
                         gv_free(uid);
-                        for (size_t ri = 0; ri < prole_count; ri++) gv_free(parsed_roles[ri]);
+                        free_strings(parsed_roles, prole_count);
                         goto fail;
                     }
 
@@ -971,15 +910,11 @@ GV_RBACManager *rbac_load(const char *filepath) {
 
                         if (expect_char(&p, '[') != 0) {
                             gv_free(uid);
-                            for (size_t ri = 0; ri < prole_count; ri++) gv_free(parsed_roles[ri]);
+                            free_strings(parsed_roles, prole_count);
                             goto fail;
                         }
 
-                        while (*p) {
-                            skip_ws(&p);
-                            if (*p == ']') { p++; break; }
-                            if (*p == ',') { p++; continue; }
-
+                        while (next_item(&p, ']')) {
                             char *rn = parse_string(&p);
                             if (rn && prole_count < MAX_ROLES_PER_USER) {
                                 parsed_roles[prole_count++] = rn;
@@ -991,8 +926,7 @@ GV_RBACManager *rbac_load(const char *filepath) {
                         gv_free(ukey);
                         skip_ws(&p);
                         if (*p == '"') {
-                            char *tmp = parse_string(&p);
-                            gv_free(tmp);
+                            gv_free(parse_string(&p));
                         } else {
                             parse_int(&p);
                         }
@@ -1013,33 +947,18 @@ GV_RBACManager *rbac_load(const char *filepath) {
                     mgr->user_count++;
                 } else {
                     gv_free(uid);
-                    for (size_t rr = 0; rr < prole_count; rr++) {
-                        gv_free(parsed_roles[rr]);
-                    }
+                    free_strings(parsed_roles, prole_count);
                 }
             }
         } else {
             gv_free(key);
             skip_ws(&p);
             if (*p == '"') {
-                char *tmp = parse_string(&p);
-                gv_free(tmp);
+                gv_free(parse_string(&p));
             } else if (*p == '[') {
-                int depth = 1;
-                p++;
-                while (*p && depth > 0) {
-                    if (*p == '[') depth++;
-                    else if (*p == ']') depth--;
-                    p++;
-                }
+                skip_nested(&p, '[', ']');
             } else if (*p == '{') {
-                int depth = 1;
-                p++;
-                while (*p && depth > 0) {
-                    if (*p == '{') depth++;
-                    else if (*p == '}') depth--;
-                    p++;
-                }
+                skip_nested(&p, '{', '}');
             } else {
                 parse_int(&p);
             }
@@ -1059,9 +978,7 @@ GV_RBACManager *rbac_load(const char *filepath) {
     return mgr;
 
 fail:
-    for (size_t i = 0; i < MAX_ROLES; i++) {
-        gv_free(inherit_names[i]);
-    }
+    free_strings(inherit_names, MAX_ROLES);
     gv_free(data);
     rbac_destroy(mgr);
     return NULL;
@@ -1099,18 +1016,16 @@ int rbac_has_role(const GV_RBACManager *mgr, const char *role_name) {
 
 int rbac_clear_rules(GV_RBACManager *mgr, const char *role_name) {
     if (!mgr || !role_name) return -1;
-    pthread_rwlock_wrlock(&mgr->rwlock);
-    int idx = find_role_index(mgr, role_name);
-    if (idx >= 0) {
-        RoleEntry *role = &mgr->roles[idx];
-        for (size_t i = 0; i < role->rule_count; i++) {
-            gv_free(role->rules[i].resource);
-            role->rules[i].resource = NULL;
-        }
-        role->rule_count = 0;
+    int idx = wrlock_role(mgr, role_name);
+    if (idx < 0) return -1;
+    RoleEntry *role = &mgr->roles[idx];
+    for (size_t i = 0; i < role->rule_count; i++) {
+        gv_free(role->rules[i].resource);
+        role->rules[i].resource = NULL;
     }
+    role->rule_count = 0;
     pthread_rwlock_unlock(&mgr->rwlock);
-    return idx >= 0 ? 0 : -1;
+    return 0;
 }
 
 int rbac_replace_rules(GV_RBACManager *mgr, const char *role_name,
