@@ -54,6 +54,16 @@ static int rl_sync(FILE *f) {
     return (fflush(f) == 0 && gv_fsync_file(f) == 0) ? 0 : -1;
 }
 
+/** @brief Cut the log back to @p len after a failed append; in a new stream, the old one may still hold unwritten bytes. */
+static void rl_cut_locked(GV_ReplLog *log, long len) {
+    fclose(log->f);
+    log->f = fopen(log->path, "a+b");
+    if (log->f != NULL && ftruncate(fileno(log->f), (off_t)len) != 0) {
+        fclose(log->f);
+        log->f = NULL;
+    }
+}
+
 /** @brief Append one frame and make it durable; on a failed write the tail is cut back. */
 static int rl_write_frame(GV_ReplLog *log, int type, uint64_t index, uint64_t term,
                           const uint8_t *payload, size_t len, int sync) {
@@ -65,16 +75,12 @@ static int rl_write_frame(GV_ReplLog *log, int type, uint64_t index, uint64_t te
     int rc = -1;
     if (log->f != NULL && fseek(log->f, 0, SEEK_END) == 0) {
         long start = ftell(log->f);
-        if (fwrite(hdr, 1, sizeof(hdr), log->f) == sizeof(hdr) &&
+        if (start >= 0 && fwrite(hdr, 1, sizeof(hdr), log->f) == sizeof(hdr) &&
             (len == 0 || fwrite(payload, 1, len, log->f) == len) &&
             (sync_each ? rl_sync(log->f) : fflush(log->f)) == 0) {
             rc = 0;
         } else if (start >= 0) {
-            (void)fflush(log->f);
-            if (ftruncate(fileno(log->f), (off_t)start) != 0) {
-                fclose(log->f);
-                log->f = NULL;
-            }
+            rl_cut_locked(log, start);
         }
     }
     pthread_mutex_unlock(&log->lock);

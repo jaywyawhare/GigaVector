@@ -169,28 +169,34 @@ static inline const uint8_t *gv_wal_get_bytes(const uint8_t *p, const uint8_t *e
     return p + *n;
 }
 
-/** @brief Truncate @p f back to @p off after a failed append so no torn record is left behind. */
+/** @brief Open the log at @p path for appending; unbuffered, so a failed write leaves nothing to be written later. */
+static inline FILE *gv_wal_open_append(const char *path)
+{
+    FILE *f = fopen(path, "ab");
+    if (f && setvbuf(f, NULL, _IONBF, 0) != 0) {
+        fclose(f);
+        f = NULL;
+    }
+    return f;
+}
+
+/** @brief Truncate @p f back to @p off after a failed append; if that fails the error flag stays set and refuses appends. */
 static inline void gv_wal_rollback(FILE *f, long off)
 {
-    clearerr(f);
-    (void)fseek(f, 0, SEEK_END);
 #ifndef _WIN32
-    if (ftruncate(fileno(f), (off_t)off) != 0) {
-        (void)fseek(f, 0, SEEK_END);
-        return;
-    }
+    int cut = ftruncate(fileno(f), (off_t)off) == 0;
 #else
-    (void)_chsize(_fileno(f), off);
+    int cut = _chsize(_fileno(f), off) == 0;
 #endif
-    clearerr(f);
+    if (cut) clearerr(f);
     (void)fseek(f, 0, SEEK_END);
 }
 
-/** @brief Append @p a then @p b to @p f and fsync; on failure roll the file back. Returns 0 on success. */
+/** @brief Append @p a then @p b to @p f, from gv_wal_open_append, and fsync; on failure roll the file back. 0 on success. */
 static inline int gv_wal_write_durable(FILE *f, const void *a, size_t alen,
                                        const void *b, size_t blen)
 {
-    if (!f) return -1;
+    if (!f || ferror(f)) return -1;
     if (fseek(f, 0, SEEK_END) != 0) return -1;
     long off = ftell(f);
     if (off < 0) return -1;

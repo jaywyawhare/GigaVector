@@ -119,7 +119,7 @@ static inline FILE *gv_gp_wal_open_append(const char *wal_path, long valid_end)
         if (fseek(r, 0, SEEK_END) == 0) size = ftell(r);
         fclose(r);
     }
-    FILE *f = fopen(wal_path, "ab");
+    FILE *f = gv_wal_open_append(wal_path);
     if (!f) return NULL;
     if (valid_end >= 0 && size > valid_end) {
 #ifndef _WIN32

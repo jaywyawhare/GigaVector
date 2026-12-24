@@ -109,6 +109,33 @@ int main(void) {
         repl_log_close(log);
     }
 
+#ifndef _WIN32
+    remove(repl_path);
+    log = repl_log_open(db);
+    CHECK(log != NULL, "open repl log for a full disk");
+    if (log != NULL) {
+        uint8_t rec = 0;
+        CHECK(repl_log_append(log, 0, 1, &rec, 1) == 0, "append before the disk fills");
+        long whole = gv_test_file_size(repl_path);
+        CHECK(gv_test_cap_file_size(whole + 10) == 0, "fill the disk");
+        rec = 1;
+        int rc = repl_log_append(log, 1, 1, &rec, 1);
+        CHECK(gv_test_cap_file_size(-1) == 0, "make room");
+        CHECK(rc != 0, "append on a full disk fails");
+        CHECK(gv_test_file_size(repl_path) == whole, "and leaves no part of its frame");
+        CHECK(repl_log_append(log, 1, 1, &rec, 1) == 0, "append once there is room");
+        repl_log_close(log);
+
+        log = repl_log_open(db);
+        Seen seen;
+        uint64_t applied = 0;
+        memset(&seen, 0, sizeof(seen));
+        CHECK(log != NULL && repl_log_load(log, &applied, collect, &seen) == 0, "load after a full disk");
+        CHECK(seen.n == 2, "every acknowledged entry is there");
+        repl_log_close(log);
+    }
+#endif
+
     db_close(db);
     gv_test_remove_db(db_path);
     if (failures == 0) printf("test_repl_log: all passed\n");

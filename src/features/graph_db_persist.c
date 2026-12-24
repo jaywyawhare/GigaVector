@@ -23,7 +23,7 @@ int graph_wal_attach(GV_GraphDB *g, const char *snapshot_path)
 
     char *path = gv_gp_wal_path(snapshot_path);
     if (!path) return -1;
-    FILE *f = fopen(path, "ab");
+    FILE *f = gv_wal_open_append(path);
     if (!f) {
         gv_free(path);
         return -1;

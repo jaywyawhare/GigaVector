@@ -179,6 +179,34 @@ static int test_wal_failure_not_applied(void) {
     return 0;
 }
 
+/** @brief Changes logged after one that hit a full disk survive a reload. */
+static int test_wal_full_disk(void) {
+#ifndef _WIN32
+    char path[512], wal_path[540];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graphwal_nospace", ".gvgr") == 0, "temp path");
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
+    GV_GraphDB *g = graph_create(NULL);
+    ASSERT(g && graph_save(g, path) == 0 && graph_wal_attach(g, path) == 0, "save + attach");
+    ASSERT(graph_add_node(g, "A") != 0, "add A");
+    long whole = gv_test_file_size(wal_path);
+    for (int pass = 0; pass < 2; ++pass) {
+        ASSERT(gv_test_cap_file_size(whole + 5) == 0, "fill the disk");
+        uint64_t failed = graph_add_node(g, "a label longer than what is left on the disk");
+        ASSERT(gv_test_cap_file_size(-1) == 0, "make room");
+        ASSERT(failed == 0, "add fails on a full disk");
+        ASSERT(gv_test_file_size(wal_path) == whole, "and leaves no part of its record");
+        ASSERT(graph_add_node(g, "B") != 0, "add once there is room");
+        graph_destroy(g);
+        g = graph_load(path);
+        ASSERT(g && graph_node_count(g) == (size_t)pass + 2, "every acknowledged node is replayed");
+        whole = gv_test_file_size(wal_path);
+    }
+    graph_destroy(g);
+    gv_test_remove_db(path);
+#endif
+    return 0;
+}
+
 static int test_snapshot_atomic(void) {
     char dir[512], path[600];
     ASSERT(gv_test_make_temp_path(dir, sizeof(dir), "gv_graphsnap_atomic", "") == 0,
@@ -376,6 +404,8 @@ int main(void) {
     printf("ok: WAL torn tail cut on recovery\n");
     if (test_wal_failure_not_applied() != 0) return 1;
     printf("ok: WAL failure does not apply mutation\n");
+    if (test_wal_full_disk() != 0) return 1;
+    printf("ok: WAL on a full disk\n");
     if (test_snapshot_atomic() != 0) return 1;
     printf("ok: atomic snapshot\n");
     if (test_wal_txn_all_or_nothing() != 0) return 1;
