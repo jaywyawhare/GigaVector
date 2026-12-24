@@ -54,7 +54,8 @@ static void test_ids_crud(void) {
 
 /** @brief The routes take a vector as base64 float32 text: AACAPwAAAAA= is [1,0], AACgQAAAoEA= is [5,5]. */
 static void test_packed_vectors(void) {
-    static const char *const bad[] = {"AACAPwAAAA*=", "AACA=wAAAAA=", "AACAPwAAwH8=", "AACAfwAAAAA=", "AACA_wAAAAA="};
+    static const char *const bad[] = {"AACAPwAAAA*=", "AACA=wAAAAA=", "AACAPwAAwH8=", "AACAfwAAAAA=", "AACA_wAAAAA=",
+                                      "AACAPwAAAAB="};
     static const char *const sizes[] = {"", "AACAPw==", "AACAPwAAAAA", "AACAPwAAAAAA", "AACAPwAAAAAAAAAA", "===="};
     GV_HandlerContext c = fresh(GV_INDEX_TYPE_FLAT);
     char body[200];

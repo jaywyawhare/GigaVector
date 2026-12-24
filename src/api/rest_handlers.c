@@ -558,7 +558,7 @@ static const unsigned char rest_b64[256] = {
     ['4'] = 120, ['5'] = 121, ['6'] = 122, ['7'] = 123, ['8'] = 124, ['9'] = 125, ['+'] = 126, ['/'] = 127,
 };
 
-/** @brief Decode padded base64 @p text that holds @p n bytes into @p out; 0, or -1 when a character is not base64. */
+/** @brief Decode padded base64 @p text that holds @p n bytes into @p out; 0, or -1 when a character is not base64 or a spare bit is set. */
 static int rest_b64_decode(const char *text, unsigned char *out, size_t n) {
     const unsigned char *in = (const unsigned char *)text;
     unsigned char ok = REST_B64_OK;
@@ -573,6 +573,7 @@ static int rest_b64_decode(const char *text, unsigned char *out, size_t n) {
     if (i < n) {
         unsigned char a = rest_b64[in[0]], b = rest_b64[in[1]], c = i + 1 < n ? rest_b64[in[2]] : REST_B64_OK;
         ok &= a & b & c;
+        if (i + 1 < n ? c & 3 : b & 15) return -1;
         out[i] = (unsigned char)(a << 2 | (b >> 4 & 3));
         if (i + 1 < n) out[i + 1] = (unsigned char)(b << 4 | (c >> 2 & 15));
     }
