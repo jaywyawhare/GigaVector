@@ -465,9 +465,7 @@ const char *gv_json_get_string_path(const GV_JsonValue *root, const char *path) 
 }
 
 static void skip_whitespace(ParserState *state) {
-    while (*state->pos && isspace((unsigned char)*state->pos)) {
-        state->pos++;
-    }
+    while (*state->pos <= ' ' && isspace((unsigned char)*state->pos)) state->pos++;
 }
 
 static int parse_hex4(const char *str, unsigned int *out) {
@@ -710,7 +708,7 @@ static bool read_number(ParserState *state, GV_JsonValue *value) {
     value->type = GV_JSON_NUMBER;
     if (whole_token) {
         errno = 0;
-        long long integer = strtoll(start, NULL, 10);
+        long long integer = whole >= JSON_EXACT_DIGITS ? strtoll(start, NULL, 10) : minus ? -(long long)w : (long long)w;
         if (errno == 0) {
             value->data.num.integer = integer;
             value->data.num.is_integer = !(integer == 0 && minus);
@@ -739,8 +737,13 @@ static size_t count_numbers(const char *text) {
         size_t n = end - p < JSON_SCAN_BLOCK ? (size_t)(end - p) : JSON_SCAN_BLOCK;
         unsigned char commas = 0, other = 0;
         for (size_t i = 0; i < n; i++) {
-            commas = (unsigned char)(commas + (p[i] == ','));
-            other |= (p[i] == '"') | (p[i] == '[') | (p[i] == '{') | (p[i] == 'n') | (p[i] == 't') | (p[i] == 'f');
+            unsigned char c = (unsigned char)p[i];
+            commas = (unsigned char)(commas + (c == ','));
+            other |= c == '"';
+            other |= (c | 0x20) == '{';
+            other |= c == 'n';
+            other |= c == 't';
+            other |= c == 'f';
         }
         if (other) return 0;
         count += commas;
