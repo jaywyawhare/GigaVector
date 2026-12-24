@@ -605,32 +605,44 @@ typedef struct {
     char cursor[48 + 2 * GV_REST_ID_MAX + 2];
 } RestList;
 
+/** @brief Whether option @p key is in @p qs, copied to @p val; one that cannot be read sets @p bad, after which none is. */
+static int rest_query_option(const char *qs, const char *key, char *val, size_t size, const char *code, GV_HttpResponse **bad) {
+    int rc = *bad ? -1 : rest_parse_query_param(qs, key, val, size);
+    if (rc == GV_REST_PARAM_BAD) {
+        char why[128];
+        snprintf(why, sizeof(why), "'%s' is malformed or longer than %zu bytes", key, size - 1);
+        *bad = rest_bad_request(code, why);
+    }
+    return rc == 0;
+}
+
 /** @brief Read listing options from the query string of a GET. */
 static GV_HttpResponse *rest_list_from_query(const char *qs, RestList *l) {
     char val[4096];
     uint64_t n;
+    GV_HttpResponse *bad = NULL;
     if (!qs) return NULL;
-    if (rest_parse_query_param(qs, "limit", val, sizeof(val)) == 0) {
+    if (rest_query_option(qs, "limit", val, sizeof(val), "invalid_request", &bad)) {
         if (rest_parse_index(val, &n) != 0 || n < 1 || n > REST_LIST_MAX) {
             return rest_bad_request("invalid_request", "'limit' must be between 1 and 1000");
         }
         l->limit = (size_t)n;
     }
-    if (rest_parse_query_param(qs, "include_vectors", val, sizeof(val)) == 0) {
+    if (rest_query_option(qs, "include_vectors", val, sizeof(val), "invalid_request", &bad)) {
         l->shape.include_vectors = strcmp(val, "true") == 0 || strcmp(val, "1") == 0;
     }
-    if (rest_parse_query_param(qs, "include_metadata", val, sizeof(val)) == 0) {
+    if (rest_query_option(qs, "include_metadata", val, sizeof(val), "invalid_request", &bad)) {
         l->shape.include_metadata = strcmp(val, "true") == 0 || strcmp(val, "1") == 0;
     }
-    if (rest_parse_query_param(qs, "filter", val, sizeof(val)) == 0 &&
+    if (rest_query_option(qs, "filter", val, sizeof(val), "invalid_filter", &bad) &&
         !(l->filter.expr = filter_parse(val))) {
         return rest_bad_request("invalid_filter", "Filter expression does not parse");
     }
-    if (rest_parse_query_param(qs, "cursor", val, sizeof(val)) == 0 &&
+    if (rest_query_option(qs, "cursor", val, sizeof(val), "invalid_cursor", &bad) &&
         snprintf(l->cursor, sizeof(l->cursor), "%s", val) >= (int)sizeof(l->cursor)) {
         return rest_bad_request("invalid_cursor", "Unknown cursor");
     }
-    return NULL;
+    return bad;
 }
 
 /** @brief Read listing options from the JSON body of a POST. */

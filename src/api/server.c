@@ -433,18 +433,20 @@ typedef struct {
     char *buf;
     size_t len;
     size_t cap;
-    int overflow;
+    unsigned int error; /**< status to answer instead, or 0 */
 } QsBuilder;
 
-/** @brief Append @p s, percent-encoding all but RFC 3986 unreserved bytes unless @p raw. */
+/** @brief Append @p s, percent-encoding all but RFC 3986 unreserved bytes unless @p raw; 0, or -1 with b->error set. */
 static int qs_append(QsBuilder *b, const char *s, int raw) {
     static const char hex[] = "0123456789ABCDEF";
     for (const unsigned char *c = (const unsigned char *)s; *c; c++) {
         if (b->len + 4 > b->cap) {
             size_t nc = b->cap ? b->cap * 2 : 256;
-            if (nc > 65536) return -1;
-            char *nb = (char *)gv_realloc(b->buf, nc);
-            if (!nb) return -1;
+            char *nb = nc > 65536 ? NULL : (char *)gv_realloc(b->buf, nc);
+            if (!nb) {
+                b->error = nc > 65536 ? GV_HTTP_414_URI_TOO_LONG : GV_HTTP_500_INTERNAL_ERROR;
+                return -1;
+            }
             b->buf = nb;
             b->cap = nc;
         }
@@ -464,10 +466,10 @@ static enum MHD_Result qs_collect(void *cls, enum MHD_ValueKind kind,
                                   const char *key, const char *value) {
     (void)kind;
     QsBuilder *b = (QsBuilder *)cls;
-    if (!key || b->overflow) return MHD_YES;
+    if (!key) return MHD_YES;
     if ((b->len > 0 && qs_append(b, "&", 1) != 0) || qs_append(b, key, 0) != 0 ||
         (value && (qs_append(b, "=", 1) != 0 || qs_append(b, value, 0) != 0))) {
-        b->overflow = 1;
+        return MHD_NO;
     }
     return MHD_YES;
 }
@@ -593,7 +595,14 @@ static enum MHD_Result answer_to_connection(void *cls,
         QsBuilder qb = {NULL, 0, 0, 0};
         MHD_get_connection_values(connection, MHD_GET_ARGUMENT_KIND,
                                   qs_collect, &qb);
-        if (qb.buf && !qb.overflow && qb.len > 0) {
+        if (qb.error) {
+            gv_free(qb.buf);
+            return reject_request(server, connection, qb.error,
+                                  qb.error == GV_HTTP_414_URI_TOO_LONG
+                                      ? "{\"error\":\"URI Too Long\",\"message\":\"Query string is too long; send the options in a POST body\"}"
+                                      : "{\"error\":\"Internal server error\"}");
+        }
+        if (qb.buf && qb.len > 0) {
             qb.buf[qb.len] = '\0';
             con_info->query_string = qb.buf;
             request.query_string = qb.buf;

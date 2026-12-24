@@ -122,6 +122,15 @@ def health_survives_deletes(binary):
 
 
 @test
+def long_queries_are_refused(binary):
+    with Server(binary) as s:
+        s.ok("POST", "/vectors", {"vectors": [{"data": [i, 1, 2, 3]} for i in range(3)]}, 201)
+        s.ok("GET", "/vectors?limit=2&filter=" + "(" * 5000, status=400)
+        s.ok("GET", "/vectors?limit=2&filter=" + "(" * 22000, status=414)
+        assert s.ok("GET", "/vectors?limit=2")["count"] == 2
+
+
+@test
 def deploy_files_are_safe_by_default(_binary):
     compose = (ROOT / "docker-compose.yml").read_text()
     live = [l for l in compose.splitlines() if not l.strip().startswith("#")]

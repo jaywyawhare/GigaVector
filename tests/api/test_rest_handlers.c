@@ -654,6 +654,11 @@ static int test_query_param_decoding(void) {
            "encoded '&'/'=' cannot smuggle a parameter");
     ASSERT(rest_parse_query_param_nth("s=1&s=22", "s", 1, v, sizeof(v)) == 0 && strcmp(v, "22") == 0,
            "second occurrence");
+    ASSERT(rest_parse_query_param_nth("s=1&s=22", "s", 2, v, sizeof(v)) == -1, "no third occurrence");
+    char small[4];
+    ASSERT(rest_parse_query_param("a=123&b=1234", "a", small, sizeof(small)) == 0, "a value that just fits");
+    ASSERT(rest_parse_query_param("a=123&b=1234", "b", small, sizeof(small)) == GV_REST_PARAM_BAD, "too long is not absent");
+    ASSERT(rest_parse_query_param("a=%zz", "a", v, sizeof(v)) == GV_REST_PARAM_BAD, "a bad escape is not absent");
     return 0;
 }
 

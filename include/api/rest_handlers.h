@@ -81,6 +81,9 @@ void rest_response_free(GV_HttpResponse *response);
 int rest_parse_path_param(const char *url, const char *prefix,
                               char *param_out, size_t param_size);
 
+/** A query parameter that is there but cannot be read: answer 400 instead of ignoring it. */
+#define GV_REST_PARAM_BAD (-2)
+
 /**
  * @brief Parse query string parameter.
  *
@@ -88,14 +91,14 @@ int rest_parse_path_param(const char *url, const char *prefix,
  * @param key Parameter key to find.
  * @param value_out Output buffer for value.
  * @param value_size Size of output buffer.
- * @return 0 on success, -1 if not found.
+ * @return 0 on success, -1 if absent, GV_REST_PARAM_BAD if malformed or too long for @p value_out.
  */
 int rest_parse_query_param(const char *query_string, const char *key,
                                char *value_out, size_t value_size);
 
 /**
  * @brief Find and percent-decode the @p nth (0-based) value of @p key in a query string.
- * @return 0 on success, -1 if absent, malformed or too long for @p value_out.
+ * @return 0 on success, -1 if absent, GV_REST_PARAM_BAD if malformed or too long for @p value_out.
  */
 int rest_parse_query_param_nth(const char *query_string, const char *key, size_t nth,
                                char *value_out, size_t value_size);

@@ -485,7 +485,7 @@ int rest_parse_query_param_nth(const char *query_string, const char *key, size_t
                     value_out[0] = '\0';
                     return 0;
                 }
-                return rest_url_decode(eq + 1, part_len - raw_key_len - 1, value_out, value_size);
+                return rest_url_decode(eq + 1, part_len - raw_key_len - 1, value_out, value_size) == 0 ? 0 : GV_REST_PARAM_BAD;
             }
             seen++;
         }
@@ -1092,17 +1092,17 @@ GV_HttpResponse *rest_handle_kg_expand(const GV_HandlerContext *ctx,
         char val[32];
         for (size_t i = 0; i < 64; i++) {
             uint64_t id;
-            if (rest_parse_query_param_nth(request->query_string, "seed", i, val, sizeof(val)) != 0) {
-                break;
-            }
-            if (rest_parse_index(val, &id) != 0) {
+            int rc = rest_parse_query_param_nth(request->query_string, "seed", i, val, sizeof(val));
+            if (rc == -1) break;
+            if (rc != 0 || rest_parse_index(val, &id) != 0) {
                 return rest_bad_request("invalid_request", "seed must be a non-negative integer");
             }
             seeds[n_seeds++] = id;
         }
-        if (rest_parse_query_param(request->query_string, "radius", val, sizeof(val)) == 0) {
+        int rc = rest_parse_query_param(request->query_string, "radius", val, sizeof(val));
+        if (rc != -1) {
             uint64_t r;
-            radius = rest_parse_index(val, &r) == 0 && r <= 8 ? (long)r : -1;
+            radius = rc == 0 && rest_parse_index(val, &r) == 0 && r <= 8 ? (long)r : -1;
         }
     }
 

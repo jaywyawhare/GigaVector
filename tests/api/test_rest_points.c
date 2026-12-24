@@ -155,6 +155,18 @@ static void test_listing(void) {
     STEP(&c, "GET /vectors?filter=%28%28", NULL, 400, "invalid_filter");
     STEP(&c, "GET /vectors?cursor=zz", NULL, 400, "invalid_cursor");
     STEP(&c, "POST /vectors/list", "{\"cursor\":5}", 400, "invalid_cursor");
+    static const struct { const char *name, *error; } options[] = {
+        {"filter", "invalid_filter"}, {"cursor", "invalid_cursor"}, {"limit", "invalid_request"},
+        {"include_vectors", "invalid_request"}, {"include_metadata", "invalid_request"}};
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++) {
+        char line[4200];
+        int n = snprintf(line, sizeof(line), "GET /vectors?%s=", options[i].name);
+        memset(line + n, '1', 4096);
+        line[n + 4096] = '\0';
+        STEP(&c, line, NULL, 400, options[i].error);
+        snprintf(line + n, sizeof(line) - (size_t)n, "%%zz");
+        STEP(&c, line, NULL, 400, options[i].error);
+    }
 
     STEP(&c, "POST /vectors/delete", "{\"ids\":[\"r3\",\"r4\",\"r5\"]}", 200, "\"deleted\":3");
     STEP(&c, "POST /compact", NULL, 200, NULL);
