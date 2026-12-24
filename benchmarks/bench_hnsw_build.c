@@ -1,20 +1,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <time.h>
 #include "index/hnsw.h"
 #include "core/types.h"
+#include "bench_util.h"
 
 static uint64_t xs = 0x12345678abcdefULL;
 static inline float frand(void) {
     xs ^= xs << 13; xs ^= xs >> 7; xs ^= xs << 17;
     return (float)((xs >> 11) & 0xFFFFFF) / (float)0xFFFFFF;
-}
-
-static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 int main(int argc, char **argv) {

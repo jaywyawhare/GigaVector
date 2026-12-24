@@ -4,11 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "core/memory.h"
 #include "index/diskann.h"
 #include "storage/database.h"
+#include "bench_util.h"
 
 enum { N = 20000, DIM = 64, NQ = 200, K = 10, CLUSTERS = 32, TRAIN = 5000 };
 
@@ -25,13 +25,6 @@ static uint64_t next_u64(void) {
 /** @brief Uniform float in [-1, 1). */
 static float next_signed(void) {
     return (float)((next_u64() >> 40) / (double)(1 << 23)) - 1.0f;
-}
-
-/** @brief Monotonic clock in seconds. */
-static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
 /** @brief Fill @p n points drawn around @p centers with a bell-shaped spread. */

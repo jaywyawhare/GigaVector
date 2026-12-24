@@ -2,7 +2,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -34,6 +33,7 @@
 #include "search/hybrid_search.h"
 #include "storage/database.h"
 #include "storage/transaction.h"
+#include "bench_util.h"
 
 #define PROF_MAX_SCOPES 256
 #define PROF_MAX_DEPTH  32
@@ -70,12 +70,6 @@ static int       g_depth;
 static ProfSpan *g_spans;
 static size_t    g_span_count;
 static double    g_t0_ms;
-
-static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
 
 static int prof_stat_for(const char *name) {
     for (int i = 0; i < g_stat_count; i++)

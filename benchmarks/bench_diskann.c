@@ -12,10 +12,10 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "index/diskann.h"
+#include "bench_util.h"
 
 #define K 10u
 
@@ -23,12 +23,6 @@ static size_t g_n, g_dim, g_q, g_threads, g_beam, g_cache_mb;
 static char g_dir[512], g_data_path[600], g_index_path[600];
 static float *g_queries;
 static size_t *g_gt;
-
-static double now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
-}
 
 static size_t env_size(const char *name, size_t fallback) {
     const char *v = getenv(name);
@@ -143,11 +137,6 @@ static void *run_worker(void *arg) {
         if (j->hits == before) j->lost++;
     }
     return NULL;
-}
-
-static int cmp_double(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
-    return (x > y) - (x < y);
 }
 
 static void run_phase(const char *name, GV_DiskANNIndex *idx, size_t threads) {

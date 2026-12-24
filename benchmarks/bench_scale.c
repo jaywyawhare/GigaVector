@@ -2,18 +2,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "storage/database.h"
 #include "index/hnsw.h"
 #include "core/memory.h"
-
-static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
+#include "bench_util.h"
 
 static uint64_t rng = 0x9E3779B97F4A7C15ULL;
 static uint64_t next_u64(void) {
@@ -33,11 +27,6 @@ static size_t rss_kb(void) {
         if (sscanf(line, "VmRSS: %zu kB", &kb) == 1) break;
     fclose(f);
     return kb;
-}
-
-static int cmp_double(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
-    return (x > y) - (x < y);
 }
 
 int main(int argc, char **argv) {

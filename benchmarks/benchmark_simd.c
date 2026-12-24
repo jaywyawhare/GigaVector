@@ -1,18 +1,12 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
 #include <string.h>
 
 #include "gigavector.h"
+#include "bench_util.h"
 
 #define ITERATIONS 1000000
 #define DIMENSION 128
-
-static double get_time_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
-}
 
 static void benchmark_euclidean(void) {
     printf("=== Euclidean Distance Benchmark ===\n");
@@ -34,13 +28,13 @@ static void benchmark_euclidean(void) {
     b.data = b_data;
     b.metadata = NULL;
 
-    double start = get_time_ms();
+    double start = now_ms();
     float total = 0.0f;
     for (int i = 0; i < ITERATIONS; ++i) {
         float dist = distance_euclidean(&a, &b);
         total += dist;
     }
-    double end = get_time_ms();
+    double end = now_ms();
     double elapsed = end - start;
     
     printf("Total distance sum: %.2f\n", total);
@@ -74,13 +68,13 @@ static void benchmark_cosine(void) {
     b.data = b_data;
     b.metadata = NULL;
 
-    double start = get_time_ms();
+    double start = now_ms();
     float total = 0.0f;
     for (int i = 0; i < ITERATIONS; ++i) {
         float sim = distance_cosine(&a, &b);
         total += sim;
     }
-    double end = get_time_ms();
+    double end = now_ms();
     double elapsed = end - start;
     
     printf("Total similarity sum: %.2f\n", total);
@@ -128,11 +122,11 @@ static void benchmark_different_dimensions(void) {
             iterations = ITERATIONS / 10;
         }
 
-        double start = get_time_ms();
+        double start = now_ms();
         for (int i = 0; i < iterations; ++i) {
             distance_euclidean(&a, &b);
         }
-        double end = get_time_ms();
+        double end = now_ms();
         double elapsed = end - start;
         
         printf("%-10d %-15.2f %-20.0f %-15.4f\n", 

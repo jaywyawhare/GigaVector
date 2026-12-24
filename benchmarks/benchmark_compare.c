@@ -1,17 +1,11 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
 #include <math.h>
 #include "gigavector.h"
+#include "bench_util.h"
 
 #define ITERATIONS 500000
 #define DIMENSION 128
-
-static double get_time_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
-}
 
 static float euclidean_scalar(const float *a, const float *b, size_t dim) {
     float sum_sq_diff = 0.0f;
@@ -49,12 +43,12 @@ int main(void) {
     printf("Euclidean Distance:\n");
     printf("-------------------\n");
     
-    double start = get_time_ms();
+    double start = now_ms();
     float total = 0.0f;
     for (int i = 0; i < ITERATIONS; ++i) {
         total += euclidean_scalar(a_data, b_data, DIMENSION);
     }
-    double scalar_time = get_time_ms() - start;
+    double scalar_time = now_ms() - start;
     printf("Scalar:    %.2f ms (%.2f ops/sec)\n",
            scalar_time, (ITERATIONS / scalar_time) * 1000.0);
 
@@ -66,12 +60,12 @@ int main(void) {
     b.data = b_data;
     b.metadata = NULL;
 
-    start = get_time_ms();
+    start = now_ms();
     total = 0.0f;
     for (int i = 0; i < ITERATIONS; ++i) {
         total += distance_euclidean(&a, &b);
     }
-    double simd_time = get_time_ms() - start;
+    double simd_time = now_ms() - start;
     printf("SIMD:      %.2f ms (%.2f ops/sec)\n", 
            simd_time, (ITERATIONS / simd_time) * 1000.0);
     printf("Speedup:   %.2fx\n\n", scalar_time / simd_time);
@@ -79,21 +73,21 @@ int main(void) {
     printf("Cosine Similarity:\n");
     printf("------------------\n");
     
-    start = get_time_ms();
+    start = now_ms();
     total = 0.0f;
     for (int i = 0; i < ITERATIONS; ++i) {
         total += cosine_scalar(a_data, b_data, DIMENSION);
     }
-    scalar_time = get_time_ms() - start;
+    scalar_time = now_ms() - start;
     printf("Scalar:    %.2f ms (%.2f ops/sec)\n", 
            scalar_time, (ITERATIONS / scalar_time) * 1000.0);
 
-    start = get_time_ms();
+    start = now_ms();
     total = 0.0f;
     for (int i = 0; i < ITERATIONS; ++i) {
         total += distance_cosine(&a, &b);
     }
-    simd_time = get_time_ms() - start;
+    simd_time = now_ms() - start;
     printf("SIMD:      %.2f ms (%.2f ops/sec)\n",
            simd_time, (ITERATIONS / simd_time) * 1000.0);
     printf("Speedup:   %.2fx\n\n", scalar_time / simd_time);

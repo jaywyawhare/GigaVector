@@ -16,7 +16,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #if defined(__linux__)
@@ -26,15 +25,9 @@
 #include "gigavector.h"
 #include "index/flat.h"
 #include "index/ivfdisk.h"
+#include "bench_util.h"
 
 #define BENCH_RECALL_K 10u
-
-static double now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
 
 static size_t rss_kb(void)
 {
@@ -60,15 +53,6 @@ static void fill_random(float *data, size_t n, size_t dim, unsigned seed)
     for (size_t i = 0; i < n * dim; ++i) {
         data[i] = (float)rand() / (float)RAND_MAX;
     }
-}
-
-static int cmp_double(const void *a, const void *b)
-{
-    double da = *(const double *)a;
-    double db = *(const double *)b;
-    if (da < db) return -1;
-    if (da > db) return 1;
-    return 0;
 }
 
 static float euclid_sq(const float *a, const float *b, size_t dim)

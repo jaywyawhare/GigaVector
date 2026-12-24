@@ -1,25 +1,11 @@
 #include "core/tcalloc.h"
+#include "bench_util.h"
 
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-
-static double now_s(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
-}
-
-static uint64_t xs(uint64_t *s) {
-    uint64_t x = *s;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    return (*s = x);
-}
 
 static void fill(unsigned char *p, size_t n, uint64_t tag) {
     for (size_t i = 0; i < n; i++) p[i] = (unsigned char)(tag + i * 131u);
@@ -38,10 +24,10 @@ static int stress(uint64_t seed, int iters) {
     uint64_t s = seed ? seed : 1;
 
     for (int it = 0; it < iters; it++) {
-        uint32_t i = (uint32_t)(xs(&s) % SLOTS);
-        uint32_t op = (uint32_t)(xs(&s) % 10);
-        size_t sz = (xs(&s) % 100 < 98) ? (1 + xs(&s) % 4096)
-                                        : (65536 + xs(&s) % (128 * 1024));
+        uint32_t i = (uint32_t)(bench_xorshift64(&s) % SLOTS);
+        uint32_t op = (uint32_t)(bench_xorshift64(&s) % 10);
+        size_t sz = (bench_xorshift64(&s) % 100 < 98) ? (1 + bench_xorshift64(&s) % 4096)
+                                                         : (65536 + bench_xorshift64(&s) % (128 * 1024));
 
         if (slot[i].p && !check(slot[i].p, slot[i].n, slot[i].tag)) {
             fprintf(stderr, "stress: content mismatch slot %u (n=%zu)\n", i, slot[i].n);
@@ -50,7 +36,7 @@ static int stress(uint64_t seed, int iters) {
 
         if (op < 4) {
             gv_tc_free(slot[i].p);
-            uint64_t tag = xs(&s);
+            uint64_t tag = bench_xorshift64(&s);
             unsigned char *p = (unsigned char *)gv_tc_malloc(sz);
             if (!p) { fprintf(stderr, "stress: malloc(%zu) failed\n", sz); return 1; }
             fill(p, sz, tag);
@@ -63,7 +49,7 @@ static int stress(uint64_t seed, int iters) {
                 fprintf(stderr, "stress: realloc lost data slot %u\n", i);
                 return 1;
             }
-            uint64_t tag = xs(&s);
+            uint64_t tag = bench_xorshift64(&s);
             fill(p, sz, tag);
             slot[i] = (typeof(slot[i])){p, sz, tag};
         } else {
@@ -102,8 +88,8 @@ static void *churn_small(void *a) {
     double end = now_s() + b->secs;
     while (now_s() < end) {
         for (int k = 0; k < 20000; k++) {
-            uint32_t i = (uint32_t)(xs(&s) & (RING_SMALL - 1));
-            size_t sz = 16 + (xs(&s) % 1024);
+            uint32_t i = (uint32_t)(bench_xorshift64(&s) & (RING_SMALL - 1));
+            size_t sz = 16 + (bench_xorshift64(&s) % 1024);
             if (b->use_libc) { free(ring[i]); ring[i] = malloc(sz); }
             else { gv_tc_free(ring[i]); ring[i] = gv_tc_malloc(sz); }
             if (ring[i]) *(volatile char *)ring[i] = 1;
@@ -123,8 +109,8 @@ static void *churn_wide(void *a) {
     double end = now_s() + b->secs;
     while (now_s() < end) {
         for (int k = 0; k < 20000; k++) {
-            uint32_t i = (uint32_t)(xs(&s) & (RING_WIDE - 1));
-            size_t sz = 16 + (xs(&s) % 512);
+            uint32_t i = (uint32_t)(bench_xorshift64(&s) & (RING_WIDE - 1));
+            size_t sz = 16 + (bench_xorshift64(&s) % 512);
             if (b->use_libc) { free(ring[i]); ring[i] = malloc(sz); }
             else { gv_tc_free(ring[i]); ring[i] = gv_tc_malloc(sz); }
             if (ring[i]) *(volatile char *)ring[i] = 1;
