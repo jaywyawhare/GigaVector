@@ -792,7 +792,7 @@ def _copy_sparse_vector(sv_ptr: CData, dim: int) -> Vector:
         idx = int(ent.index)
         if 0 <= idx < dim:
             data[idx] = float(ent.value)
-    metadata = _metadata_to_dict(sv_ptr.metadata)
+    metadata = _metadata_to_dict(ffi.cast("GV_Metadata *", sv_ptr.metadata))
     return Vector(data=data, metadata=metadata)
 
 

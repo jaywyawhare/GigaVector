@@ -163,6 +163,12 @@ class TestAPI(unittest.TestCase):
         self.assertIs(copy.vector.data, copy.vector.data)
         self.assertFalse(hasattr(copy.vector, "nothing"))
 
+    def test_sparse_hits_carry_metadata(self):
+        with Database.open(None, dimension=8, index=IndexType.SPARSE) as db:
+            db.add_sparse_vector([1, 3], [2.0, 1.0], metadata={"k": "v"})
+            hit = db.search_sparse([1], [1.0], 1)[0]
+            self.assertEqual((hit.vector.metadata, hit.vector.data[1]), ({"k": "v"}, 2.0))
+
     @unittest.skipIf(np is None, "numpy not installed")
     def test_numpy_queries_and_training(self):
         rng = np.random.default_rng(3)
@@ -258,8 +264,13 @@ class TestAPI(unittest.TestCase):
                 "    hit = db.search([1.0, 2.0], 1)[0]\n"
                 "    assert (hit.point_id, hit.vector.data, hit.distance) == ('a', [1.0, 2.0], 0.0)\n"
                 "assert 'pycparser' not in sys.modules or 'stale' in sys.argv\n"
-                "print(hasattr(ffi, 'cdef'), sorted((t, ffi.sizeof(t)) for t in ffi.list_types()[0]\n"
-                "      if ffi.typeof(t).kind == 'struct' and ffi.typeof(t).fields is not None))\n"
+                "def size(t):\n"
+                "    try:\n"
+                "        return ffi.sizeof(t)\n"
+                "    except Exception:\n"
+                "        return None\n"
+                "sizes = [(t, size(t)) for t in ffi.list_types()[0] if ffi.typeof(t).kind == 'struct']\n"
+                "print(hasattr(ffi, 'cdef'), sorted(s for s in sizes if s[1] is not None))\n"
             )
             env = {**os.environ, "PYTHONPATH": tmp, "GIGAVECTOR_LIB": _lib_path()}
             run = [sys.executable, "-c", code]
