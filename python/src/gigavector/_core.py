@@ -4252,9 +4252,9 @@ class ReplicationManager(_Closeable):
 
     def close(self) -> None:
         if not self._closed and self._mgr != ffi.NULL:
-            lib.gv_replication_destroy(self._mgr)
-            self._mgr = ffi.NULL
+            handle, self._mgr = self._mgr, ffi.NULL
             self._closed = True
+            lib.gv_replication_destroy(handle)
 
     def start(self) -> None:
         if lib.gv_replication_start(self._mgr) != 0:
@@ -4280,6 +4280,7 @@ class ReplicationManager(_Closeable):
             raise RuntimeError("Failed to add follower")
 
     def remove_follower(self, node_id: str) -> None:
+        """Remove a follower, waiting until every read routed to it is closed or collected."""
         if lib.gv_replication_remove_follower(self._mgr, node_id.encode()) != 0:
             raise RuntimeError("Failed to remove follower")
         _depend(self, (node_id, "db"), None)
@@ -4357,18 +4358,25 @@ class ReplicationManager(_Closeable):
         return self._leader_db
 
     def route_read_db(self) -> Database:
-        """Return a non-owning Database wrapper for read routing."""
+        """Return a non-owning Database wrapper for read routing; close it when the reads are done."""
         handle = self.route_read()
         db = Database.borrow(handle, self._leader_db.dimension)
         _depend(db, "owner", next(p for p in self._parents.values() if isinstance(p, Database) and p._db == handle))
         return db
 
     def route_read(self) -> CData:
-        """Return non-owning C database handle for read routing."""
+        """Return non-owning C database handle for read routing; its follower is released when it is collected."""
+        manager, release_read = weakref.ref(self), lib.gv_replication_release_read
+
+        def release(db: CData) -> None:
+            mgr = manager()
+            if mgr is not None and mgr._mgr != ffi.NULL:
+                release_read(mgr._mgr, db)
+
         db = lib.gv_replication_route_read(self._mgr)
         if db == ffi.NULL:
             raise RuntimeError("No database available for read routing")
-        return db
+        return ffi.gc(db, release)
 
     def register_follower_db(self, node_id: str, db: Database) -> None:
         if lib.gv_replication_register_follower_db(self._mgr, node_id.encode(), db._db) != 0:

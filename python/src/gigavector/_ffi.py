@@ -1494,6 +1494,7 @@ typedef enum { GV_READ_LEADER_ONLY = 0, GV_READ_ROUND_ROBIN = 1, GV_READ_LEAST_L
 int gv_replication_set_read_policy(GV_ReplicationManager *mgr, GV_ReadPolicy policy);
 GV_ReadPolicy gv_replication_get_read_policy(GV_ReplicationManager *mgr);
 GV_Database *gv_replication_route_read(GV_ReplicationManager *mgr);
+int gv_replication_release_read(GV_ReplicationManager *mgr, GV_Database *db);
 int gv_replication_set_max_read_lag(GV_ReplicationManager *mgr, uint64_t max_lag);
 int gv_replication_register_follower_db(GV_ReplicationManager *mgr, const char *node_id, GV_Database *db);
 int gv_replication_register_follower_memory(GV_ReplicationManager *mgr, const char *node_id, GV_MemoryLayer *layer);

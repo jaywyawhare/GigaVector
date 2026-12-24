@@ -376,6 +376,36 @@ class TestReplication(LifetimeCase):
             refused(memory.search, [1.0, 0.0, 0.0], 1)
         """))
 
+    def test_routed_reads_release_the_follower(self) -> None:
+        self.survive("import faulthandler, threading\nfaulthandler.dump_traceback_later(30, exit=True)\n"
+                     + textwrap.dedent(self._START) + textwrap.dedent("""
+            mgr.sync_commit(1000)
+            mgr.set_read_policy(gv.ReadPolicy.ROUND_ROBIN)
+            closed, dropped, raw, held = mgr.route_read_db(), mgr.route_read_db(), mgr.route_read(), mgr.route_read_db()
+            assert closed._db == dropped._db == raw == held._db == follower._db
+            closed.close()
+            del dropped, raw
+            gc.collect()
+            removal = threading.Thread(target=mgr.remove_follower, args=("b",))
+            removal.start()
+            removal.join(0.3)
+            assert removal.is_alive() and held.count == 4
+            held.close()
+            removal.join()
+            assert mgr.list_replicas() == []
+        """))
+
+    def test_routed_read_outlives_manager(self) -> None:
+        self.survive(textwrap.dedent(self._START) + textwrap.dedent("""
+            mgr.sync_commit(1000)
+            mgr.set_read_policy(gv.ReadPolicy.ROUND_ROBIN)
+            db, raw = mgr.route_read_db(), mgr.route_read()
+            mgr.close()
+            db.close()
+            del raw
+            gc.collect()
+        """))
+
 
 class TestBorrowedHandles(LifetimeCase):
     def test_namespace_database(self) -> None:
