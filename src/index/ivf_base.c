@@ -866,14 +866,17 @@ typedef struct {
 
 GV_HEAP_DEFINE(ivf_set_heap, IvfSetItem)
 
-/** @brief Sort the heap in place, nearest first. */
-static void ivf_set_heap_drain(IvfSetItem *heap, size_t n) {
+/** @brief Store the @p n items of @p heap, nearest first, as results and free it; the number stored. */
+static int ivf_set_emit(IvfSetItem *heap, size_t n, GV_SearchResult *results) {
     for (size_t i = n; i > 1; --i) {
         IvfSetItem farthest = heap[0];
         heap[0] = heap[i - 1];
         heap[i - 1] = farthest;
         ivf_set_heap_sift_down(heap, i - 1, 0);
     }
+    for (size_t i = 0; i < n; ++i) ivf_fill_result(&results[i], heap[i].entry->vector, heap[i].entry->id, heap[i].dist);
+    gv_free(heap);
+    return (int)n;
 }
 
 int ivf_set_search(const GV_IVFEntrySet *s, const float *q, size_t k, size_t nprobe, size_t rerank,
@@ -930,12 +933,7 @@ int ivf_set_search(const GV_IVFEntrySet *s, const float *q, size_t k, size_t npr
         }
         hn = kept;
     }
-    ivf_set_heap_drain(heap, hn);
-    for (size_t i = 0; i < hn; ++i) {
-        ivf_fill_result(&results[i], heap[i].entry->vector, heap[i].entry->id, heap[i].dist);
-    }
-    gv_free(heap);
-    return (int)hn;
+    return ivf_set_emit(heap, hn, results);
 }
 
 int ivf_set_range_search(const GV_IVFEntrySet *s, const float *q, float radius, size_t max_results,
@@ -967,10 +965,7 @@ int ivf_set_range_search(const GV_IVFEntrySet *s, const float *q, float radius, 
         }
     }
     ivf_walk_free(&w);
-    ivf_set_heap_drain(heap, hn);
-    for (size_t i = 0; i < hn; ++i) ivf_fill_result(&results[i], heap[i].entry->vector, heap[i].entry->id, heap[i].dist);
-    gv_free(heap);
-    return (int)hn;
+    return ivf_set_emit(heap, hn, results);
 }
 
 int ivf_set_save_lists(const GV_IVFEntrySet *s, FILE *out, GV_IVFPayloadWrite wp, void *ctx) {
