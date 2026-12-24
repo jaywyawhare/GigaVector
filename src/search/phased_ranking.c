@@ -128,8 +128,6 @@ GV_Pipeline *pipeline_create(const void *db) {
     if (!pipe) return NULL;
 
     pipe->db = database;
-    pipe->phase_count = 0;
-    pipe->total_latency_ms = 0.0;
 
     if (pthread_rwlock_init(&pipe->phase_lock, NULL) != 0) {
         gv_db_free((GV_Database *)database, pipe);
@@ -146,15 +144,10 @@ GV_Pipeline *pipeline_create(const void *db) {
 
 void pipeline_destroy(GV_Pipeline *pipe) {
     if (!pipe) return;
-    GV_Database *db = (GV_Database *)pipe->db;
     free_compiled_phases(pipe);
     pthread_rwlock_destroy(&pipe->phase_lock);
     pthread_mutex_destroy(&pipe->mutex);
-    if (db != NULL) {
-        gv_db_free(db, pipe);
-    } else {
-        gv_free(pipe);
-    }
+    gv_db_free((GV_Database *)pipe->db, pipe);
 }
 
 int pipeline_add_phase(GV_Pipeline *pipe, const GV_PhaseConfig *config) {
@@ -217,9 +210,7 @@ size_t pipeline_phase_count(const GV_Pipeline *pipe) {
  */
 static int execute_ann_phase(const GV_Database *db,
                              const GV_PhaseConfig *config,
-                             const float *query, size_t dimension,
-                             Candidate **out_candidates) {
-    (void)dimension;
+                             const float *query, Candidate **out_candidates) {
     size_t fetch_k = config->output_k;
     if (fetch_k == 0) fetch_k = 100;
 
@@ -300,11 +291,6 @@ static int execute_rerank_expr_phase(const GV_Database *db, const GV_PhaseConfig
     return 0;
 }
 
-static int mmr_phase_run(const GV_Database *db, const GV_PhaseConfig *config,
-                         const float *query, size_t dimension, GV_DistanceType metric, int phase_id,
-                         const Candidate *candidates, size_t count, size_t keep,
-                         Candidate **out_candidates, size_t *out_count);
-
 /** @brief Replace similarities by distances that gv_distance_to_similarity() maps back linearly. */
 static void candidates_to_distance(Candidate *c, size_t n, GV_DistanceType metric) {
     float lo = c[0].score, hi = c[0].score;
@@ -320,128 +306,58 @@ static void candidates_to_distance(Candidate *c, size_t n, GV_DistanceType metri
     }
 }
 
-/**
- * @brief Execute MMR diversity reranking phase.
- *
- * Uses mmr_rerank() to select diverse candidates from the current set.
- */
+/** @brief Pick diverse candidates with mmr_rerank() into a new array the caller frees. */
 static int execute_rerank_mmr_phase(const GV_Database *db,
                                     const GV_PhaseConfig *config,
                                     const float *query, size_t dimension,
                                     GV_DistanceType metric, int phase_id,
-                                    Candidate *candidates, size_t count,
+                                    const Candidate *candidates, size_t count,
                                     Candidate **out_candidates,
                                     size_t *out_count) {
+    size_t arena_mark = gv_tls_arena_mark();
     size_t keep = config->output_k;
     if (keep == 0 || keep > count) keep = count;
-    size_t arena_mark = gv_tls_arena_mark();
-    int rc = mmr_phase_run(db, config, query, dimension, metric, phase_id, candidates, count, keep,
-                           out_candidates, out_count);
-    gv_tls_arena_rewind(arena_mark);
-    return rc;
-}
+    int vectors_on_heap = 0, idx_on_heap = 0, dist_on_heap = 0, mmr_on_heap = 0;
+    float *vectors = (float *)gv_tls_alloc_or_heap(count * dimension * sizeof(float), sizeof(float), &vectors_on_heap);
+    size_t *indices = (size_t *)gv_tls_alloc_or_heap(count * sizeof(size_t), sizeof(size_t), &idx_on_heap);
+    float *distances = (float *)gv_tls_alloc_or_heap(count * sizeof(float), sizeof(float), &dist_on_heap);
+    GV_MMRResult *picked = (GV_MMRResult *)gv_tls_alloc_or_heap(keep * sizeof(GV_MMRResult), sizeof(GV_MMRResult), &mmr_on_heap);
+    unsigned char *ok = (unsigned char *)gv_alloc(count);
+    int rc = -1;
+    if (!vectors || !indices || !distances || !picked || !ok) goto out;
 
-/** @brief Body of execute_rerank_mmr_phase; its TLS scratch is released by the caller's rewind. */
-static int mmr_phase_run(const GV_Database *db, const GV_PhaseConfig *config,
-                         const float *query, size_t dimension, GV_DistanceType metric, int phase_id,
-                         const Candidate *candidates, size_t count, size_t keep,
-                         Candidate **out_candidates, size_t *out_count) {
-
-    int cand_on_heap = 0;
-    float  *cand_vectors = (float *)gv_tls_alloc_or_heap(
-        count * dimension * sizeof(float), sizeof(float), &cand_on_heap);
-    int idx_on_heap = 0;
-    size_t *cand_indices = (size_t *)gv_tls_alloc_or_heap(
-        count * sizeof(size_t), sizeof(size_t), &idx_on_heap);
-    int dist_on_heap = 0;
-    float  *cand_distances = (float *)gv_tls_alloc_or_heap(
-        count * sizeof(float), sizeof(float), &dist_on_heap);
-
-    if (!cand_vectors || !cand_indices || !cand_distances) {
-        gv_tls_free_or_heap(cand_vectors, cand_on_heap);
-        gv_tls_free_or_heap(cand_indices, idx_on_heap);
-        gv_tls_free_or_heap(cand_distances, dist_on_heap);
-        return -1;
-    }
-
-    unsigned char *ok = (unsigned char *)gv_alloc(count ? count : 1);
-    if (!ok) {
-        gv_tls_free_or_heap(cand_vectors, cand_on_heap);
-        gv_tls_free_or_heap(cand_indices, idx_on_heap);
-        gv_tls_free_or_heap(cand_distances, dist_on_heap);
-        return -1;
-    }
-    for (size_t i = 0; i < count; i++) cand_indices[i] = candidates[i].index;
-    if (db_copy_vectors(db, cand_indices, count, cand_vectors, ok) != 0) memset(ok, 0, count);
+    for (size_t i = 0; i < count; i++) indices[i] = candidates[i].index;
+    if (db_copy_vectors(db, indices, count, vectors, ok) != 0) memset(ok, 0, count);
     size_t valid = 0;
     for (size_t i = 0; i < count; i++) {
         if (!ok[i]) continue;
-        if (valid != i) {
-            memmove(cand_vectors + valid * dimension, cand_vectors + i * dimension,
-                    dimension * sizeof(float));
-        }
-        cand_indices[valid]   = candidates[i].index;
-        cand_distances[valid] = candidates[i].score;
+        if (valid != i) memmove(vectors + valid * dimension, vectors + i * dimension, dimension * sizeof(float));
+        indices[valid] = candidates[i].index;
+        distances[valid] = candidates[i].score;
         valid++;
     }
-    gv_free(ok);
-
     if (valid == 0) {
-        gv_tls_free_or_heap(cand_vectors, cand_on_heap);
-        gv_tls_free_or_heap(cand_indices, idx_on_heap);
-        gv_tls_free_or_heap(cand_distances, dist_on_heap);
         *out_count = 0;
-        return 0;
+        rc = 0;
+        goto out;
     }
 
-    if (keep > valid) keep = valid;
-
-    GV_MMRConfig mmr_cfg;
-    mmr_config_init(&mmr_cfg);
-    mmr_cfg.lambda = config->params.mmr.lambda;
-    mmr_cfg.distance_type = (int)metric;
-
-    int mmr_on_heap = 0;
-    GV_MMRResult *mmr_results = (GV_MMRResult *)gv_tls_alloc_or_heap(
-        keep * sizeof(GV_MMRResult), sizeof(GV_MMRResult), &mmr_on_heap);
-    if (!mmr_results) {
-        gv_tls_free_or_heap(cand_vectors, cand_on_heap);
-        gv_tls_free_or_heap(cand_indices, idx_on_heap);
-        gv_tls_free_or_heap(cand_distances, dist_on_heap);
-        return -1;
-    }
-
-    int mmr_count = mmr_rerank(query, dimension,
-                                   cand_vectors, cand_indices,
-                                   cand_distances, valid,
-                                   keep, &mmr_cfg, mmr_results);
-
-    gv_tls_free_or_heap(cand_vectors, cand_on_heap);
-    gv_tls_free_or_heap(cand_indices, idx_on_heap);
-    gv_tls_free_or_heap(cand_distances, dist_on_heap);
-
-    if (mmr_count < 0) {
-        gv_tls_free_or_heap(mmr_results, mmr_on_heap);
-        return -1;
-    }
-
-    Candidate *new_candidates = (Candidate *)gv_alloc((size_t)(mmr_count > 0 ? mmr_count : 1) * sizeof(Candidate));
-    if (!new_candidates) {
-        gv_tls_free_or_heap(mmr_results, mmr_on_heap);
-        return -1;
-    }
-
-    for (int i = 0; i < mmr_count; i++) {
-        new_candidates[i].index    = mmr_results[i].index;
-        new_candidates[i].score    = mmr_results[i].score;
-        new_candidates[i].phase_id = phase_id;
-    }
-
-    gv_tls_free_or_heap(mmr_results, mmr_on_heap);
-
-    *out_candidates = new_candidates;
-    *out_count = (size_t)mmr_count;
-    return 0;
+    GV_MMRConfig mmr_cfg = { .lambda = config->params.mmr.lambda, .distance_type = (int)metric };
+    int n = mmr_rerank(query, dimension, vectors, indices, distances, valid, keep, &mmr_cfg, picked);
+    Candidate *chosen = n < 0 ? NULL : (Candidate *)gv_alloc((size_t)(n > 0 ? n : 1) * sizeof(Candidate));
+    if (!chosen) goto out;
+    for (int i = 0; i < n; i++) chosen[i] = (Candidate){ picked[i].index, picked[i].score, phase_id };
+    *out_candidates = chosen;
+    *out_count = (size_t)n;
+    rc = 0;
+out:
+    gv_free(ok);
+    gv_tls_free_or_heap(picked, mmr_on_heap);
+    gv_tls_free_or_heap(distances, dist_on_heap);
+    gv_tls_free_or_heap(indices, idx_on_heap);
+    gv_tls_free_or_heap(vectors, vectors_on_heap);
+    gv_tls_arena_rewind(arena_mark);
+    return rc;
 }
 
 /** @brief Rescore every candidate with the user callback and keep the top output_k. */
@@ -578,7 +494,7 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
         switch (cfg->type) {
         case GV_PHASE_ANN: {
             Candidate *ann_cands = NULL;
-            int ann_count = execute_ann_phase(pipe->db, cfg, query, dimension, &ann_cands);
+            int ann_count = execute_ann_phase(pipe->db, cfg, query, &ann_cands);
             if (ann_count < 0) {
                 rc = -1;
             } else {
@@ -592,24 +508,18 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
             break;
         }
 
-        case GV_PHASE_RERANK_EXPR: {
-            if (!candidates || cand_count == 0) break;
-            if (score_is_distance) {
-                candidates_to_similarity(candidates, cand_count, score_metric);
-                score_is_distance = 0;
-            }
-            size_t new_count = cand_count;
-            if (execute_rerank_expr_phase(pipe->db, cfg, pipe->exprs[p], (int)p, candidates,
-                                          cand_count, &new_count) < 0) {
-                rc = -1;
-            } else {
-                cand_count = new_count;
-            }
+        case GV_PHASE_RERANK_EXPR:
+        case GV_PHASE_RERANK_CALLBACK:
+            if (cand_count == 0) break;
+            if (score_is_distance) candidates_to_similarity(candidates, cand_count, score_metric);
+            score_is_distance = 0;
+            rc = cfg->type == GV_PHASE_RERANK_EXPR
+                ? execute_rerank_expr_phase(pipe->db, cfg, pipe->exprs[p], (int)p, candidates, cand_count, &cand_count)
+                : execute_rerank_callback_phase(cfg, (int)p, candidates, cand_count, &cand_count);
             break;
-        }
 
         case GV_PHASE_RERANK_MMR: {
-            if (!candidates || cand_count == 0) break;
+            if (cand_count == 0) break;
             if (!score_is_distance) candidates_to_distance(candidates, cand_count, score_metric);
             Candidate *new_cands = NULL;
             size_t new_count = 0;
@@ -626,47 +536,17 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
             break;
         }
 
-        case GV_PHASE_RERANK_CALLBACK: {
-            if (!candidates || cand_count == 0) break;
-            if (score_is_distance) {
-                candidates_to_similarity(candidates, cand_count, score_metric);
-                score_is_distance = 0;
-            }
-            size_t new_count = cand_count;
-            if (execute_rerank_callback_phase(cfg, (int)p, candidates,
-                                              cand_count, &new_count) < 0) {
-                rc = -1;
-            } else {
-                cand_count = new_count;
-            }
+        case GV_PHASE_FILTER:
+            if (cand_count == 0) break;
+            rc = execute_filter_phase(pipe->db, pipe->filters[p], (int)p, candidates, cand_count, &cand_count);
             break;
-        }
 
-        case GV_PHASE_FILTER: {
-            if (!candidates || cand_count == 0) break;
-            size_t new_count = cand_count;
-            if (execute_filter_phase(pipe->db, pipe->filters[p], (int)p, candidates,
-                                     cand_count, &new_count) < 0) {
-                rc = -1;
-            } else {
-                cand_count = new_count;
-            }
+        case GV_PHASE_RERANK_QUANT:
+            if (cand_count == 0) break;
+            rc = execute_rerank_quant_phase(pipe->db, cfg, query, score_metric, (int)p, candidates, cand_count,
+                                            &cand_count);
+            score_is_distance = 1;
             break;
-        }
-
-        case GV_PHASE_RERANK_QUANT: {
-            if (!candidates || cand_count == 0) break;
-            size_t new_count = cand_count;
-            if (execute_rerank_quant_phase(pipe->db, cfg, query, score_metric, (int)p,
-                                           candidates, cand_count,
-                                           &new_count) < 0) {
-                rc = -1;
-            } else {
-                cand_count = new_count;
-                score_is_distance = 1;
-            }
-            break;
-        }
 
         default:
             rc = -1;
@@ -684,7 +564,7 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
     }
 
     int result_count = 0;
-    if (rc == 0 && candidates && cand_count > 0) {
+    if (rc == 0) {
         size_t copy_count = cand_count < final_k ? cand_count : final_k;
         for (size_t i = 0; i < copy_count; i++) {
             results[i].index         = candidates[i].index;
@@ -725,10 +605,7 @@ int pipeline_get_stats(const GV_Pipeline *pipe, GV_PipelineStats *stats) {
     if (!stats->phase_input_counts || !stats->phase_output_counts ||
         !stats->phase_latencies_ms) {
         pthread_rwlock_unlock(&mut->phase_lock);
-        gv_free(stats->phase_input_counts);
-        gv_free(stats->phase_output_counts);
-        gv_free(stats->phase_latencies_ms);
-        memset(stats, 0, sizeof(*stats));
+        pipeline_free_stats(stats);
         return -1;
     }
 
@@ -753,9 +630,5 @@ void pipeline_free_stats(GV_PipelineStats *stats) {
     gv_free(stats->phase_output_counts);
     gv_free(stats->phase_latencies_ms);
 
-    stats->phase_input_counts  = NULL;
-    stats->phase_output_counts = NULL;
-    stats->phase_latencies_ms  = NULL;
-    stats->phase_count         = 0;
-    stats->total_latency_ms    = 0.0;
+    memset(stats, 0, sizeof(*stats));
 }
