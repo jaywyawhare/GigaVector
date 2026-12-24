@@ -309,6 +309,66 @@ static int test_memory_update_from_new(void) {
     return 0;
 }
 
+/** @brief 1 when @p links holds exactly one link of @p type to @p target. */
+static int has_link(const GV_MemoryLink *links, int n, const char *target, GV_MemoryLinkType type) {
+    int found = 0;
+    for (int i = 0; i < n; i++) found += strcmp(links[i].target_memory_id, target) == 0 && links[i].link_type == type;
+    return found == 1;
+}
+
+/** @brief Update a linked memory from another linked one while allocation @p fail_at fails (never when negative). */
+static int update_linked(long fail_at, int *fired) {
+    GV_Database *db;
+    GV_MemoryLayer *layer = create_test_layer(&db);
+    ASSERT(layer != NULL, "memory layer creation");
+    char *ids[5];
+    for (int i = 0; i < 5; i++) {
+        float vec[DIM] = {1.0f, (float)i, 0.0f, 0.0f};
+        ids[i] = memory_add(layer, "User enjoys hiking", vec, NULL, NULL);
+        ASSERT(ids[i] != NULL, "add memory");
+    }
+    const char *old = ids[0], *fresh = ids[1], *a = ids[2], *b = ids[3], *c = ids[4];
+    ASSERT(memory_link_create(layer, old, a, GV_LINK_SUPPORTS, 0.9f, "first") == 0 &&
+           memory_link_create(layer, old, b, GV_LINK_EXTENDS, 0.9f, NULL) == 0 &&
+           memory_link_create(layer, old, fresh, GV_LINK_SIMILAR, 0.9f, NULL) == 0 &&
+           memory_link_create(layer, fresh, a, GV_LINK_SUPPORTS, 0.8f, NULL) == 0 &&
+           memory_link_create(layer, fresh, b, GV_LINK_CAUSAL, 0.8f, NULL) == 0 &&
+           memory_link_create(layer, fresh, c, GV_LINK_EXAMPLE, 0.8f, NULL) == 0, "links");
+
+    uint64_t failures = gv_alloc_failures();
+    if (fail_at >= 0) gv_alloc_set_fail_after(fail_at);
+    int rc = memory_update_from_new(layer, old, fresh);
+    gv_alloc_reset_fail();
+    *fired = gv_alloc_failures() != failures;
+    ASSERT(rc == 0 || *fired, "update");
+
+    GV_MemoryLink links[8];
+    int n = memory_link_get(layer, old, links, 8);
+    int found = n >= 0;
+    ASSERT(found || *fired, "the old memory stays");
+    ASSERT(!found || rc != 0 || n == 4, "the links of both memories, none to either of them");
+    ASSERT(!found || has_link(links, n, a, GV_LINK_SUPPORTS), "a link both had is there once");
+    ASSERT(!found || has_link(links, n, b, GV_LINK_EXTENDS), "an old link stays");
+    ASSERT(!found || rc != 0 || has_link(links, n, b, GV_LINK_CAUSAL), "beside a new one of another type");
+    ASSERT(!found || rc != 0 || has_link(links, n, c, GV_LINK_EXAMPLE), "a new link is added");
+    for (int i = 0; i < n; i++) memory_link_free(&links[i]);
+    for (int i = 0; i < 5; i++) gv_free(ids[i]);
+    cleanup(layer, db);
+    return 0;
+}
+
+static int test_update_from_new_keeps_links(void) {
+    int fired = 0;
+    if (update_linked(-1, &fired) != 0) return -1;
+    fired = 1;
+    for (long f = 0; fired; f++) {
+        if (update_linked(f, &fired) == 0) continue;
+        fprintf(stderr, "  allocation %ld failed\n", f);
+        return -1;
+    }
+    return 0;
+}
+
 static int test_update_from_new_without_content(void) {
     GV_Database *db;
     GV_MemoryLayer *layer = create_test_layer(&db);
@@ -442,6 +502,7 @@ int main(void) {
         {"test_memory_pairs_free_empty",     test_memory_pairs_free_empty},
         {"test_consolidate_pair",            test_consolidate_pair},
         {"test_memory_update_from_new",      test_memory_update_from_new},
+        {"test_update_from_new_keeps_links", test_update_from_new_keeps_links},
         {"test_update_from_new_without_content", test_update_from_new_without_content},
         {"test_find_similar_high_threshold", test_find_similar_high_threshold},
         {"test_merge_rows_without_content",  test_merge_rows_without_content},

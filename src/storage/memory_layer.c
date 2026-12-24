@@ -394,7 +394,7 @@ static int serialize_links(const GV_MemoryLink *links, size_t count, char **out)
     return 0;
 }
 
-/** @brief Replace @p *out by the text of the quoted string at @p p (NULL if empty), decoding JSON escapes if @p escaped; the position behind it. */
+/** @brief Replace @p *out by the text of the quoted string at @p p (NULL if empty), decoding JSON escapes if @p escaped; the position behind it, NULL without memory. */
 static const char *read_link_string(const char *p, int escaped, char **out) {
     if (*p != '"') return p;
     const char *end = p + 1;
@@ -403,7 +403,7 @@ static const char *read_link_string(const char *p, int escaped, char **out) {
     end++;
     size_t len = (size_t)(end - p);
     char *quoted = (char *)gv_alloc(len + 1);
-    if (quoted == NULL) return end;
+    if (quoted == NULL) return NULL;
     memcpy(quoted, p, len);
     quoted[len] = '\0';
     GV_JsonValue *value = escaped ? gv_json_parse(quoted, NULL) : NULL;
@@ -411,6 +411,7 @@ static const char *read_link_string(const char *p, int escaped, char **out) {
     const char *text = value != NULL ? gv_json_get_string(value) : quoted + 1;
     gv_free(*out);
     *out = *text ? gv_dup_cstr(text) : NULL;
+    if (*text && *out == NULL) end = NULL;
     gv_json_free(value);
     gv_free(quoted);
     return end;
@@ -490,6 +491,13 @@ static int deserialize_links(const char *serialized, GV_MemoryLink **out, size_t
                     } else {
                         while (*p && *p != ',' && *p != '}') p++;
                     }
+                }
+                if (p == NULL) {
+                    gv_free(target);
+                    gv_free(reason);
+                    while (idx > 0) memory_link_free(&links[--idx]);
+                    gv_free(links);
+                    return -1;
                 }
             } else if (*p) {
                 p++;
@@ -610,7 +618,7 @@ static int parse_memory_metadata(const GV_Metadata *meta_list, GV_MemoryMetadata
         } else if (strcmp(current->key, "related_memories") == 0) {
             deserialize_related_ids(current->value, &out->related_memory_ids, &out->related_count);
         } else if (strcmp(current->key, "memory_links") == 0) {
-            deserialize_links(current->value, &out->links, &out->link_count);
+            if (deserialize_links(current->value, &out->links, &out->link_count) != 0) return -1;
         } else if (strcmp(current->key, "valid_from") == 0) {
             out->valid_from = (time_t)strtol(current->value, NULL, 10);
         } else if (strcmp(current->key, "valid_to") == 0) {
@@ -626,15 +634,17 @@ static int parse_memory_metadata(const GV_Metadata *meta_list, GV_MemoryMetadata
     return 0;
 }
 
-/** @brief Copy the content, id and parsed metadata of @p vec into @p out; fields it lacks are NULL. */
+/** @brief Copy the content, id and parsed metadata of @p vec into @p out; fields it lacks are NULL, as is metadata whose links do not fit in memory. */
 static void memory_fill_result(const GV_Vector *vec, GV_MemoryResult *out) {
     const char *content = vector_get_metadata(vec, "content");
     const char *memory_id = vector_get_metadata(vec, "memory_id");
     out->content = content ? gv_dup_cstr(content) : NULL;
     out->memory_id = memory_id ? gv_dup_cstr(memory_id) : NULL;
     GV_MemoryMetadata *meta = (GV_MemoryMetadata *)gv_calloc(1, sizeof(GV_MemoryMetadata));
-    if (meta != NULL) {
-        parse_memory_metadata(vec->metadata, meta);
+    if (meta != NULL && vec->metadata != NULL && parse_memory_metadata(vec->metadata, meta) != 0) {
+        memory_metadata_free(meta);
+        gv_free(meta);
+        meta = NULL;
     }
     out->metadata = meta;
 }

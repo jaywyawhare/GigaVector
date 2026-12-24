@@ -310,6 +310,30 @@ char *memory_merge(GV_MemoryLayer *layer, const char *memory_id_1,
     return new_id;
 }
 
+/** @brief Move the links only @p from has behind those of @p into and drop links to @p id_1 or @p id_2; 0 or -1. */
+static int unite_links(GV_MemoryMetadata *into, GV_MemoryMetadata *from, const char *id_1, const char *id_2) {
+    size_t own = into->link_count, total = own + from->link_count, n = 0;
+    if (total == 0) return 0;
+    GV_MemoryLink *links = (GV_MemoryLink *)gv_calloc(total, sizeof(GV_MemoryLink));
+    if (links == NULL) return -1;
+    for (size_t i = 0; i < total; i++) {
+        GV_MemoryLink *link = i < own ? &into->links[i] : &from->links[i - own];
+        const char *target = link->target_memory_id;
+        int keep = target != NULL && strcmp(target, id_1) != 0 && strcmp(target, id_2) != 0;
+        for (size_t j = 0; keep && j < n; j++) {
+            keep = links[j].link_type != link->link_type || strcmp(links[j].target_memory_id, target) != 0;
+        }
+        if (!keep) continue;
+        links[n++] = *link;
+        memset(link, 0, sizeof(*link));
+    }
+    for (size_t i = 0; i < own; i++) memory_link_free(&into->links[i]);
+    gv_free(into->links);
+    into->links = links;
+    into->link_count = n;
+    return 0;
+}
+
 int memory_update_from_new(GV_MemoryLayer *layer,
                                const char *existing_memory_id,
                                const char *new_memory_id) {
@@ -318,10 +342,13 @@ int memory_update_from_new(GV_MemoryLayer *layer,
     }
     
     GV_MemoryResult existing, new_mem;
+    pthread_mutex_lock(&layer->mutex);
     if (memory_get(layer, existing_memory_id, &existing) != 0) {
+        pthread_mutex_unlock(&layer->mutex);
         return -1;
     }
     if (memory_get(layer, new_memory_id, &new_mem) != 0) {
+        pthread_mutex_unlock(&layer->mutex);
         memory_result_free(&existing);
         return -1;
     }
@@ -329,13 +356,15 @@ int memory_update_from_new(GV_MemoryLayer *layer,
     int rc = -1;
     size_t dimension = layer->db->dimension;
     float *embedding = (float *)gv_alloc(dimension * sizeof(float));
-    if (embedding != NULL && new_mem.metadata != NULL && new_mem.content != NULL &&
-        memory_get_embedding(layer, new_memory_id, embedding, dimension) == 0) {
+    if (embedding != NULL && existing.metadata != NULL && new_mem.metadata != NULL && new_mem.content != NULL &&
+        memory_get_embedding(layer, new_memory_id, embedding, dimension) == 0 &&
+        unite_links(new_mem.metadata, existing.metadata, existing_memory_id, new_memory_id) == 0) {
         new_mem.metadata->timestamp = time(NULL);
         gv_free(new_mem.metadata->memory_id);
         new_mem.metadata->memory_id = NULL;
         rc = memory_update_content(layer, existing_memory_id, new_mem.content, embedding, new_mem.metadata);
     }
+    pthread_mutex_unlock(&layer->mutex);
     gv_free(embedding);
     if (rc == 0) {
         memory_delete(layer, new_memory_id);
