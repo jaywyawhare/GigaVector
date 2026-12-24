@@ -24,8 +24,8 @@ struct GV_VLog {
     pthread_mutex_t  append_mutex;
 };
 
-/** @brief Read exactly @p len bytes at @p off; 0 on success. */
-static int vlog_pread_full(FILE *fp, void *buf, size_t len, uint64_t off) {
+/** @brief Read, or with @p write store, exactly @p len bytes of @p buf at @p off; 0 on success. */
+static int vlog_io_full(FILE *fp, void *buf, size_t len, uint64_t off, int write) {
     unsigned char *p = (unsigned char *)buf;
     while (len > 0) {
 #if defined(_WIN32)
@@ -35,11 +35,12 @@ static int vlog_pread_full(FILE *fp, void *buf, size_t len, uint64_t off) {
         ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
         ov.OffsetHigh = (DWORD)(off >> 32);
         DWORD chunk = len > 0x40000000u ? 0x40000000u : (DWORD)len;
-        DWORD got = 0;
-        if (!ReadFile(h, p, chunk, &got, &ov) || got == 0) return -1;
-        size_t n = (size_t)got;
+        DWORD moved = 0;
+        BOOL ok = write ? WriteFile(h, p, chunk, &moved, &ov) : ReadFile(h, p, chunk, &moved, &ov);
+        if (!ok || moved == 0) return -1;
+        size_t n = (size_t)moved;
 #else
-        ssize_t r = pread(fileno(fp), p, len, (off_t)off);
+        ssize_t r = write ? pwrite(fileno(fp), p, len, (off_t)off) : pread(fileno(fp), p, len, (off_t)off);
         if (r <= 0) return -1;
         size_t n = (size_t)r;
 #endif
@@ -50,30 +51,9 @@ static int vlog_pread_full(FILE *fp, void *buf, size_t len, uint64_t off) {
     return 0;
 }
 
-/** @brief Write exactly @p len bytes at @p off; 0 on success. */
-static int vlog_pwrite_full(FILE *fp, const void *buf, size_t len, uint64_t off) {
-    const unsigned char *p = (const unsigned char *)buf;
-    while (len > 0) {
-#if defined(_WIN32)
-        HANDLE h = (HANDLE)_get_osfhandle(_fileno(fp));
-        if (h == INVALID_HANDLE_VALUE) return -1;
-        OVERLAPPED ov = {0};
-        ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
-        ov.OffsetHigh = (DWORD)(off >> 32);
-        DWORD chunk = len > 0x40000000u ? 0x40000000u : (DWORD)len;
-        DWORD put = 0;
-        if (!WriteFile(h, p, chunk, &put, &ov) || put == 0) return -1;
-        size_t n = (size_t)put;
-#else
-        ssize_t r = pwrite(fileno(fp), p, len, (off_t)off);
-        if (r <= 0) return -1;
-        size_t n = (size_t)r;
-#endif
-        p += n;
-        len -= n;
-        off += n;
-    }
-    return 0;
+/** @brief Read exactly @p len bytes at @p off; 0 on success. */
+static int vlog_pread_full(FILE *fp, void *buf, size_t len, uint64_t off) {
+    return vlog_io_full(fp, buf, len, off, 0);
 }
 
 static int vlog_write_header(FILE *fp) {
@@ -135,7 +115,7 @@ static size_t vlog_scan_count(FILE *fp, uint64_t file_size, uint64_t *valid_end_
         pos = next;
     }
     gv_free(buf);
-    if (valid_end_out) *valid_end_out = pos;
+    *valid_end_out = pos;
     return count;
 }
 
@@ -147,23 +127,26 @@ GV_VLog *vlog_open(const char *path) {
     if (!vl->path) { gv_free(vl); return NULL; }
 
     FILE *fp = fopen(path, "r+b");
+    int ok;
     if (fp) {
         long long sz = vlog_check_header(fp) == 0 ? vlog_file_size(fp) : -1;
-        if (sz < 0) { fclose(fp); gv_free(vl->path); gv_free(vl); return NULL; }
-        if (sz < (long long)VLOG_HEADER_SIZE) sz = VLOG_HEADER_SIZE;
-        uint64_t valid_end = VLOG_HEADER_SIZE;
-        vl->record_count = vlog_scan_count(fp, (uint64_t)sz, &valid_end);
-        if (valid_end < (uint64_t)sz &&
-            (ftruncate(fileno(fp), (off_t)valid_end) != 0 || gv_fsync_file(fp) != 0)) {
-            fclose(fp); gv_free(vl->path); gv_free(vl); return NULL;
+        ok = sz >= 0;
+        if (ok) {
+            if (sz < (long long)VLOG_HEADER_SIZE) sz = VLOG_HEADER_SIZE;
+            vl->record_count = vlog_scan_count(fp, (uint64_t)sz, &vl->write_pos);
+            ok = vl->write_pos >= (uint64_t)sz ||
+                 (ftruncate(fileno(fp), (off_t)vl->write_pos) == 0 && gv_fsync_file(fp) == 0);
         }
-        vl->write_pos = valid_end;
     } else {
         fp = fopen(path, "w+b");
-        if (!fp) { gv_free(vl->path); gv_free(vl); return NULL; }
-        if (vlog_write_header(fp) != 0) { fclose(fp); gv_free(vl->path); gv_free(vl); return NULL; }
+        ok = fp && vlog_write_header(fp) == 0;
         vl->write_pos = VLOG_HEADER_SIZE;
-        vl->record_count = 0;
+    }
+    if (!ok) {
+        if (fp) fclose(fp);
+        gv_free(vl->path);
+        gv_free(vl);
+        return NULL;
     }
     vl->fp = fp;
     pthread_rwlock_init(&vl->lock, NULL);
@@ -183,7 +166,7 @@ int vlog_append(GV_VLog *vl, const void *value, size_t len, uint64_t *offset_out
     pthread_mutex_lock(&vl->append_mutex);
     int rc = -1;
     uint64_t at = __atomic_load_n(&vl->write_pos, __ATOMIC_RELAXED);
-    if (vl->fp && vlog_pwrite_full(vl->fp, rec, VLOG_RECHDR_SIZE + len, at) == 0) {
+    if (vl->fp && vlog_io_full(vl->fp, rec, VLOG_RECHDR_SIZE + len, at, 1) == 0) {
         *offset_out = at;
         vl->record_count++;
         __atomic_store_n(&vl->write_pos, at + VLOG_RECHDR_SIZE + len, __ATOMIC_RELEASE);
@@ -277,86 +260,84 @@ int vlog_gc(GV_VLog *vl, GV_VLogLiveFn live, void *ctx,
     pthread_rwlock_wrlock(&vl->lock);
     if (!vl->fp) { pthread_rwlock_unlock(&vl->lock); return -1; }
 
+    FILE *out = NULL;
+    uint64_t *old_arr = NULL, *new_arr = NULL;
+    size_t cap = 0, n = 0;
     char *tmp_path = (char *)gv_alloc(strlen(vl->path) + 5);
-    if (!tmp_path) { pthread_rwlock_unlock(&vl->lock); return -1; }
+    if (!tmp_path) goto fail;
     sprintf(tmp_path, "%s.gc", vl->path);
 
-    FILE *out = fopen(tmp_path, "w+b");
-    if (!out) { gv_free(tmp_path); pthread_rwlock_unlock(&vl->lock); return -1; }
-    if (vlog_write_header(out) != 0) { fclose(out); remove(tmp_path); gv_free(tmp_path); pthread_rwlock_unlock(&vl->lock); return -1; }
+    out = fopen(tmp_path, "w+b");
+    if (!out || vlog_write_header(out) != 0) goto fail;
 
     uint64_t out_pos = VLOG_HEADER_SIZE;
-    size_t cap = 0, n = 0;
-    uint64_t *old_arr = NULL, *new_arr = NULL;
-    size_t new_count = 0;
-    int err = 0;
-
     uint64_t end = vl->write_pos;
     uint64_t pos = VLOG_HEADER_SIZE;
     unsigned char rh[VLOG_RECHDR_SIZE];
     while (pos + VLOG_RECHDR_SIZE <= end) {
-        if (vlog_pread_full(vl->fp, rh, VLOG_RECHDR_SIZE, pos) != 0) { err = 1; break; }
-        uint32_t len = gv_get_u32(rh);
+        if (vlog_pread_full(vl->fp, rh, VLOG_RECHDR_SIZE, pos) != 0) goto fail;
+        size_t len = gv_get_u32(rh);
         if (len > VLOG_MAX_VALUE || pos + VLOG_RECHDR_SIZE + len > end) break;
 
         if (live(pos, ctx)) {
-            unsigned char *buf = (unsigned char *)gv_alloc(VLOG_RECHDR_SIZE + len);
-            if (!buf) { err = 1; break; }
-            memcpy(buf, rh, VLOG_RECHDR_SIZE);
-            if (len && vlog_pread_full(vl->fp, buf + VLOG_RECHDR_SIZE, len, pos + VLOG_RECHDR_SIZE) != 0) { gv_free(buf); err = 1; break; }
-            if (fwrite(buf, 1, VLOG_RECHDR_SIZE + len, out) != VLOG_RECHDR_SIZE + len) { gv_free(buf); err = 1; break; }
+            size_t size = VLOG_RECHDR_SIZE + len;
+            unsigned char *buf = (unsigned char *)gv_alloc(size);
+            int ok = buf && vlog_pread_full(vl->fp, buf, size, pos) == 0 && fwrite(buf, 1, size, out) == size;
             gv_free(buf);
+            if (!ok) goto fail;
 
             if (n == cap) {
                 size_t ncap = cap ? cap * 2 : 16;
                 uint64_t *o2 = (uint64_t *)gv_realloc(old_arr, ncap * sizeof(uint64_t));
-                if (!o2) { err = 1; break; }
+                if (!o2) goto fail;
                 old_arr = o2;
                 uint64_t *n2 = (uint64_t *)gv_realloc(new_arr, ncap * sizeof(uint64_t));
-                if (!n2) { err = 1; break; }
+                if (!n2) goto fail;
                 new_arr = n2;
                 cap = ncap;
             }
             old_arr[n] = pos;
             new_arr[n] = out_pos;
             n++;
-            out_pos += VLOG_RECHDR_SIZE + len;
-            new_count++;
+            out_pos += size;
         }
         pos += VLOG_RECHDR_SIZE + len;
     }
 
-    if (err) {
-        fclose(out); remove(tmp_path); gv_free(tmp_path);
-        gv_free(old_arr); gv_free(new_arr);
-        pthread_rwlock_unlock(&vl->lock);
-        return -1;
-    }
-
-    if (fflush(out) != 0 || gv_fsync_file(out) != 0) { fclose(out); remove(tmp_path); gv_free(tmp_path); gv_free(old_arr); gv_free(new_arr); pthread_rwlock_unlock(&vl->lock); return -1; }
+    if (fflush(out) != 0 || gv_fsync_file(out) != 0) goto fail;
     fclose(out);
+    out = NULL;
     fclose(vl->fp);
     if (gv_rename_replace(tmp_path, vl->path) != 0) {
-        remove(tmp_path); gv_free(tmp_path);
+        remove(tmp_path);
         vl->fp = fopen(vl->path, "r+b");
-        gv_free(old_arr); gv_free(new_arr);
-        pthread_rwlock_unlock(&vl->lock);
-        return -1;
+        goto fail;
     }
-    gv_free(tmp_path);
     (void)gv_fsync_parent_dir(vl->path);
 
     vl->fp = fopen(vl->path, "r+b");
-    if (!vl->fp) { gv_free(old_arr); gv_free(new_arr); pthread_rwlock_unlock(&vl->lock); return -1; }
+    if (!vl->fp) goto fail;
     __atomic_store_n(&vl->write_pos, out_pos, __ATOMIC_RELEASE);
-    vl->record_count = new_count;
+    vl->record_count = n;
 
     pthread_rwlock_unlock(&vl->lock);
+    gv_free(tmp_path);
 
     if (old_offsets_out) *old_offsets_out = old_arr; else gv_free(old_arr);
     if (new_offsets_out) *new_offsets_out = new_arr; else gv_free(new_arr);
     *n_remapped_out = n;
     return 0;
+
+fail:
+    if (out) {
+        fclose(out);
+        remove(tmp_path);
+    }
+    gv_free(tmp_path);
+    gv_free(old_arr);
+    gv_free(new_arr);
+    pthread_rwlock_unlock(&vl->lock);
+    return -1;
 }
 
 void vlog_close(GV_VLog *vl) {
