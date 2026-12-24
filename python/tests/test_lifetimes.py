@@ -333,5 +333,49 @@ class TestGrpcServer(LifetimeCase):
         """)
 
 
+class TestReplication(LifetimeCase):
+    _START = """
+        leader, follower = database(), database()
+        mgr = gv.ReplicationManager(leader, gv.ReplicationConfig(node_id="a", listen_address="127.0.0.1:0"))
+        mgr.add_follower("b", "127.0.0.1:1")
+        mgr.register_follower_db("b", follower)
+        layer = gv.MemoryLayer(follower)
+        mgr.register_follower_memory("b", layer)
+    """
+
+    def test_databases_closed(self) -> None:
+        for name in "leader", "follower":
+            with self.subTest(name):
+                self.survive(textwrap.dedent(self._START) + f"{name}.close()\n"
+                             "refused(mgr.route_read_db)\nrefused(mgr.get_stats)\nmgr.close()\n")
+
+    def test_removed_follower(self) -> None:
+        self.survive(textwrap.dedent(self._START) + "mgr.remove_follower('b')\nfollower.close()\nmgr.get_stats()\n")
+
+    def test_routed_reads(self) -> None:
+        self.survive(textwrap.dedent(self._START) + textwrap.dedent("""
+            mgr.sync_commit(1000)
+            mgr.set_read_policy(gv.ReadPolicy.ROUND_ROBIN)
+            db = mgr.route_read_db()
+            memory = mgr.route_read_memory(gv.MemoryLayer(leader))
+            assert db._db == follower._db and memory._layer == layer._layer
+            del mgr, follower, layer
+            gc.collect()
+            assert db.count == 4
+            memory.search([1.0, 0.0, 0.0], 1)
+        """))
+
+    def test_routed_reads_closed(self) -> None:
+        self.survive(textwrap.dedent(self._START) + textwrap.dedent("""
+            mgr.sync_commit(1000)
+            mgr.set_read_policy(gv.ReadPolicy.ROUND_ROBIN)
+            db = mgr.route_read_db()
+            memory = mgr.route_read_memory(gv.MemoryLayer(leader))
+            follower.close()
+            refused(db.search, [1.0, 0.0, 0.0], 1)
+            refused(memory.search, [1.0, 0.0, 0.0], 1)
+        """))
+
+
 if __name__ == "__main__":
     unittest.main()

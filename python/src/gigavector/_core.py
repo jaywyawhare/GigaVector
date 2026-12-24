@@ -2659,6 +2659,7 @@ class MemoryLayer(_Closeable):
         obj = cls.__new__(cls)
         obj._layer = handle
         obj._db = db
+        _depend(obj, "db", db)
         obj._closed = False
         obj._owned = False
         obj._retry_policy = db._retry_policy
@@ -2667,6 +2668,7 @@ class MemoryLayer(_Closeable):
     def close(self) -> None:
         """Close the memory layer and release resources."""
         if not self._closed and self._layer != ffi.NULL:
+            _close_dependents(self)
             if self._owned:
                 lib.gv_memory_layer_destroy(self._layer)
             self._layer = ffi.NULL
@@ -4239,6 +4241,7 @@ class ReplicationManager(_Closeable):
             raise RuntimeError("Failed to create replication manager")
         self._closed = False
         self._leader_db = db
+        _depend(self, "leader", db)
 
     def close(self) -> None:
         if not self._closed and self._mgr != ffi.NULL:
@@ -4272,6 +4275,8 @@ class ReplicationManager(_Closeable):
     def remove_follower(self, node_id: str) -> None:
         if lib.gv_replication_remove_follower(self._mgr, node_id.encode()) != 0:
             raise RuntimeError("Failed to remove follower")
+        _depend(self, (node_id, "db"), None)
+        _depend(self, (node_id, "memory"), None)
 
     def list_replicas(self) -> list[ReplicaInfo]:
         replicas_ptr = ffi.new("GV_ReplicaInfo **")
@@ -4346,7 +4351,10 @@ class ReplicationManager(_Closeable):
 
     def route_read_db(self) -> Database:
         """Return a non-owning Database wrapper for read routing."""
-        return Database.borrow(self.route_read(), self._leader_db.dimension)
+        handle = self.route_read()
+        db = Database.borrow(handle, self._leader_db.dimension)
+        _depend(db, "owner", next(p for p in self._parents.values() if isinstance(p, Database) and p._db == handle))
+        return db
 
     def route_read(self) -> CData:
         """Return non-owning C database handle for read routing."""
@@ -4358,21 +4366,24 @@ class ReplicationManager(_Closeable):
     def register_follower_db(self, node_id: str, db: Database) -> None:
         if lib.gv_replication_register_follower_db(self._mgr, node_id.encode(), db._db) != 0:
             raise RuntimeError(f"Failed to register follower db for {node_id}")
-        self.__dict__.setdefault("_follower_refs", {})[(node_id, "db")] = db
+        _depend(self, (node_id, "db"), db)
 
     def register_follower_memory(self, node_id: str, memory: MemoryLayer) -> None:
         if lib.gv_replication_register_follower_memory(
             self._mgr, node_id.encode(), memory._layer,
         ) != 0:
             raise RuntimeError(f"Failed to register follower memory for {node_id}")
-        self.__dict__.setdefault("_follower_refs", {})[(node_id, "memory")] = memory
+        _depend(self, (node_id, "memory"), memory)
 
     def route_read_memory(self, leader_memory: MemoryLayer) -> MemoryLayer:
         """Return follower memory when read routing selects a replica, else leader."""
         layer = lib.gv_replication_route_read_memory(self._mgr)
         if layer == ffi.NULL:
             return leader_memory
-        return MemoryLayer.borrow(layer, self._leader_db)
+        memory = MemoryLayer.borrow(layer, self._leader_db)
+        _depend(memory, "owner", next(p for p in self._parents.values()
+                                      if isinstance(p, MemoryLayer) and p._layer == layer))
+        return memory
 
     def set_max_read_lag(self, max_lag: int) -> None:
         if lib.gv_replication_set_max_read_lag(self._mgr, max_lag) != 0:
