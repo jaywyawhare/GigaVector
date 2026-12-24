@@ -1176,8 +1176,8 @@ static float rand_gauss(void) {
 #define CL_COUNT 3000
 #define CL_CLUSTERS 20
 
-/** @brief Clustered data at the default config and search beam reaches recall@10 >= 0.9. */
-static int test_diskann_clustered_recall(void) {
+/** @brief Recall@10 >= 0.9 on clustered data at the default config, built at once or by inserts between which rows move. */
+static int clustered_recall(int inserts) {
     char path[512];
     gv_test_make_temp_path(path, sizeof(path), "gv_diskann_clustered", ".bin");
     GV_DiskANNConfig config;
@@ -1194,7 +1194,17 @@ static int test_diskann_clustered_recall(void) {
         for (int j = 0; j < CL_DIM; j++) centres[c][j] = rand_float() * 20.0f - 10.0f;
     for (int i = 0; i < CL_COUNT; i++)
         for (int j = 0; j < CL_DIM; j++) data[i * CL_DIM + j] = centres[i % CL_CLUSTERS][j] + rand_gauss();
-    ASSERT(diskann_build(idx, data, CL_COUNT, CL_DIM) == 0, "build failed");
+    if (inserts) {
+        for (int i = 0; i < CL_COUNT; i++) {
+            const float *first = &data[(i % 3 == 0 ? CL_COUNT - 1 - i : i) * CL_DIM];
+            ASSERT(diskann_insert(idx, first, CL_DIM) == 0, "insert failed");
+            if (i % 3 == 0) ASSERT(diskann_update(idx, (size_t)i / 2, &data[i / 2 * CL_DIM], CL_DIM) == 0, "move failed");
+        }
+        for (int i = CL_COUNT / 2; i < CL_COUNT; i++)
+            ASSERT(diskann_update(idx, (size_t)i, &data[i * CL_DIM], CL_DIM) == 0, "move failed");
+    } else {
+        ASSERT(diskann_build(idx, data, CL_COUNT, CL_DIM) == 0, "build failed");
+    }
 
     const size_t k = 10;
     const int nq = 50;
@@ -1221,6 +1231,9 @@ static int test_diskann_clustered_recall(void) {
     remove(path);
     return 0;
 }
+
+static int test_diskann_clustered_recall(void) { return clustered_recall(0); }
+static int test_diskann_insert_recall(void) { return clustered_recall(1); }
 
 /** @brief A saved index whose first neighbour id points past the node count is rejected. */
 static int test_diskann_load_rejects_bad_neighbor(void) {
@@ -1308,6 +1321,7 @@ int main(void) {
         {"Testing diskann range search...",             test_diskann_range_search},
         {"Testing diskann update...",                   test_diskann_update},
         {"Testing diskann clustered recall...",         test_diskann_clustered_recall},
+        {"Testing diskann recall after inserts and moves...", test_diskann_insert_recall},
         {"Testing diskann load rejects bad neighbour...", test_diskann_load_rejects_bad_neighbor},
     };
     int n = sizeof(tests) / sizeof(tests[0]);

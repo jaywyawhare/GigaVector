@@ -71,11 +71,9 @@ void diskann_destroy(GV_DiskANNIndex *index);
  */
 int diskann_build(GV_DiskANNIndex *index, const float *data, size_t count, size_t dimension);
 /**
- * @brief Build the graph using multiple threads (parallel search, serial link).
+ * @brief Build the graph using multiple threads.
  *
- * Same result shape as diskann_build; the two Vamana passes run their greedy
- * searches across @p num_threads workers. Falls back to serial when PQ is
- * untrained (parallel search requires PQ for race-free RAM-only distances).
+ * Every vector is linked once, in random order; nodes linked at the same time do not see each other.
  *
  * @param index Index instance.
  * @param data Input data buffer (count * dimension floats).
