@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import re
+import sys
 import threading
 import warnings
 import weakref
@@ -422,6 +423,26 @@ def _as_float_buffer(values: Any) -> CData:
     if isinstance(values, memoryview) and values.format == "f" and values.c_contiguous:
         return ffi.from_buffer("float[]", values)
     return ffi.new("float[]", list(values))
+
+
+def _check_dim(vec: Sequence[float], dimension: int) -> None:
+    """Raise ValueError unless ``vec`` holds ``dimension`` values."""
+    if len(vec) != dimension:
+        raise ValueError(f"expected vector of dim {dimension}, got {len(vec)}")
+
+
+def _float_rows(rows: Sequence[Sequence[float]], dimension: int) -> CData:
+    """C ``float[]`` of ``rows`` back to back; ValueError unless each holds ``dimension`` values."""
+    for row in rows:
+        _check_dim(row, dimension)
+    return ffi.new("float[]", [v for row in rows for v in row])
+
+
+def _saved_dimension(path: str, magic_len: int) -> int:
+    """Dimension stored after the magic and the version of a file that C has just loaded."""
+    with open(path, "rb") as f:
+        f.seek(magic_len + 4)
+        return int.from_bytes(f.read(8), sys.byteorder)
 
 
 def _metadata_value(value: Any) -> bytes:
@@ -1030,8 +1051,7 @@ class Database(_Closeable):
         lib.gv_db_record_recall(self._db, float(recall))
 
     def _check_dimension(self, vec: Sequence[float]) -> None:
-        if len(vec) != self.dimension:
-            raise ValueError(f"expected vector of dim {self.dimension}, got {len(vec)}")
+        _check_dim(vec, self.dimension)
 
     def add_vector(self, vector: Sequence[float], metadata: dict[str, Any] | None = None,
                    id: str | None = None) -> int:
@@ -1503,8 +1523,7 @@ class Database(_Closeable):
         nq = len(queries)
         if nq == 0:
             return 0.0
-        flat = [float(x) for row in queries for x in row]
-        buf = ffi.new("float[]", flat)
+        buf = _float_rows(queries, self.dimension)
         return float(lib.gv_db_evaluate_recall(self._db, buf, nq, self.dimension, k, int(distance)))
 
     def import_csv(self, path: str, delimiter: str = ",", has_header: bool = False,
@@ -3568,6 +3587,7 @@ class GPUIndex(_Closeable):
     """GPU index for accelerated k-NN search."""
 
     _index: CData
+    _dimension: int
     _closed: bool
 
     def __init__(self, ctx: GPUContext, vectors: Sequence[Sequence[float]] | None = None,
@@ -3576,11 +3596,11 @@ class GPUIndex(_Closeable):
             count = len(vectors)
             if count == 0:
                 raise ValueError("vectors cannot be empty")
-            dimension = len(vectors[0])
-            flat = [v for vec in vectors for v in vec]
-            vec_buf = ffi.new("float[]", flat)
-            self._index = lib.gv_gpu_index_create(ctx._ctx, vec_buf, count, dimension)
+            self._dimension = len(vectors[0])
+            vec_buf = _float_rows(vectors, self._dimension)
+            self._index = lib.gv_gpu_index_create(ctx._ctx, vec_buf, count, self._dimension)
         elif db is not None:
+            self._dimension = db.dimension
             self._index = lib.gv_gpu_index_from_db(ctx._ctx, db._db)
         else:
             raise ValueError("Either vectors or db must be provided")
@@ -3595,13 +3615,12 @@ class GPUIndex(_Closeable):
             self._closed = True
 
     def add(self, vectors: Sequence[Sequence[float]]) -> None:
-        count = len(vectors)
-        flat = [v for vec in vectors for v in vec]
-        vec_buf = ffi.new("float[]", flat)
-        if lib.gv_gpu_index_add(self._index, vec_buf, count) != 0:
+        vec_buf = _float_rows(vectors, self._dimension)
+        if lib.gv_gpu_index_add(self._index, vec_buf, len(vectors)) != 0:
             raise RuntimeError("Failed to add vectors to GPU index")
 
     def search(self, query: Sequence[float], params: GPUSearchParams) -> tuple[list[int], list[float]]:
+        _check_dim(query, self._dimension)
         c_params = ffi.new("GV_GPUSearchParams *", {
             "metric": int(params.metric),
             "k": params.k,
@@ -5001,7 +5020,7 @@ class HybridSearcher(_Closeable):
             self._closed = True
 
     def search(self, query_vector: Sequence[float] | None, query_text: str | None, k: int) -> list[HybridResult]:
-        vec_buf = ffi.new("float[]", list(query_vector)) if query_vector else ffi.NULL
+        vec_buf = _float_rows([query_vector], self._db.dimension) if query_vector else ffi.NULL
         text_buf = query_text.encode() if query_text else ffi.NULL
         results = ffi.new("GV_HybridResult[]", k)
         n = lib.gv_hybrid_search(self._searcher, vec_buf, text_buf, k, results)
@@ -5010,7 +5029,7 @@ class HybridSearcher(_Closeable):
         return _hybrid_results(results, n)
 
     def search_with_stats(self, query_vector: Sequence[float] | None, query_text: str | None, k: int) -> tuple[list[HybridResult], HybridStats]:
-        vec_buf = ffi.new("float[]", list(query_vector)) if query_vector else ffi.NULL
+        vec_buf = _float_rows([query_vector], self._db.dimension) if query_vector else ffi.NULL
         text_buf = query_text.encode() if query_text else ffi.NULL
         results = ffi.new("GV_HybridResult[]", k)
         stats = ffi.new("GV_HybridStats *")
@@ -5030,7 +5049,7 @@ class HybridSearcher(_Closeable):
         return (result_list, stats_obj)
 
     def search_vector_only(self, query_vector: Sequence[float], k: int) -> list[HybridResult]:
-        vec_buf = ffi.new("float[]", list(query_vector))
+        vec_buf = _float_rows([query_vector], self._db.dimension)
         results = ffi.new("GV_HybridResult[]", k)
         n = lib.gv_hybrid_search_vector_only(self._searcher, vec_buf, k, results)
         if n < 0:
@@ -5259,10 +5278,7 @@ class MultiVecIndex(_AutoClose):
             self._index = ffi.NULL
 
     def add_document(self, doc_id: int, chunks: list[list[float]]) -> None:
-        flat = []
-        for chunk in chunks:
-            flat.extend(chunk)
-        arr = ffi.new("float[]", flat)
+        arr = _float_rows(chunks, self._dimension)
         if lib.gv_multivec_add_document(self._index, doc_id, arr, len(chunks), self._dimension) != 0:
             raise RuntimeError("Failed to add document")
 
@@ -5272,7 +5288,7 @@ class MultiVecIndex(_AutoClose):
 
     def search(self, query: list[float], k: int = 10, distance: DistanceType = DistanceType.EUCLIDEAN) -> list[DocSearchResult]:
         results = ffi.new("GV_DocSearchResult[]", k)
-        found = lib.gv_multivec_search(self._index, ffi.new("float[]", query), k, results, int(distance))
+        found = lib.gv_multivec_search(self._index, _float_rows([query], self._dimension), k, results, int(distance))
         return [DocSearchResult(doc_id=results[i].doc_id, score=results[i].score,
                                 num_chunks=results[i].num_chunks, best_chunk_index=results[i].best_chunk_index)
                 for i in range(max(0, found))]
@@ -5306,10 +5322,7 @@ class SnapshotManager(_AutoClose):
             self._mgr = ffi.NULL
 
     def create_snapshot(self, vectors: list[list[float]], dimension: int, label: str = "") -> int:
-        flat = []
-        for v in vectors:
-            flat.extend(v)
-        arr = ffi.new("float[]", flat) if flat else ffi.NULL
+        arr = _float_rows(vectors, dimension) if len(vectors) else ffi.NULL
         sid = lib.gv_snapshot_create(self._mgr, len(vectors), arr, dimension, label.encode())
         if sid == 0:
             raise RuntimeError("Failed to create snapshot")
@@ -5374,7 +5387,7 @@ class DBTransaction:
 
     def search(self, query: Sequence[float], k: int,
                distance: DistanceType = DistanceType.EUCLIDEAN) -> list[SearchHit]:
-        qbuf = ffi.new("float[]", [float(x) for x in query])
+        qbuf = _float_rows([query], self._db.dimension)
         results = ffi.new("GV_SearchResult[]", k)
         n = lib.gv_db_txn_search(self._txn, qbuf, k, results, int(distance))
         if n < 0:
@@ -5418,8 +5431,9 @@ class TransactionConflict(RuntimeError):
 
 
 class Transaction:
-    def __init__(self, txn):
+    def __init__(self, txn, dimension: int):
         self._txn = txn
+        self._dimension = dimension
 
     @property
     def id(self) -> int:
@@ -5430,7 +5444,7 @@ class Transaction:
         return TxnStatus(lib.gv_txn_status(self._txn))
 
     def add_vector(self, data: list[float]) -> int:
-        arr = ffi.new("float[]", data)
+        arr = _float_rows([data], self._dimension)
         result = lib.gv_txn_add_vector(self._txn, arr, len(data))
         if result < 0:
             raise RuntimeError("Failed to add vector in transaction")
@@ -5441,6 +5455,8 @@ class Transaction:
             raise RuntimeError("Failed to delete vector in transaction")
 
     def get_vector(self, index: int, dimension: int) -> list[float]:
+        if dimension != self._dimension:
+            raise ValueError(f"vectors hold {self._dimension} dimensions, not {dimension}")
         out = ffi.new("float[]", dimension)
         if lib.gv_txn_get_vector(self._txn, index, out) != 0:
             raise RuntimeError("Vector not visible in this transaction")
@@ -5475,6 +5491,7 @@ class MVCCManager(_AutoClose):
         self._mgr = lib.gv_mvcc_create(dimension)
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create MVCC manager")
+        self._dimension = dimension
 
     def close(self) -> None:
         if self._mgr != ffi.NULL:
@@ -5485,7 +5502,7 @@ class MVCCManager(_AutoClose):
         txn = lib.gv_txn_begin(self._mgr)
         if txn == ffi.NULL:
             raise RuntimeError("Failed to begin transaction")
-        return Transaction(txn)
+        return Transaction(txn, self._dimension)
 
     def gc(self) -> int:
         return lib.gv_mvcc_gc(self._mgr)
@@ -5703,10 +5720,8 @@ class MigrationInfo:
 class Migration(_AutoClose):
     def __init__(self, source_data: list[list[float]], dimension: int,
                  new_index_type: IndexType, config=None):
-        flat = []
-        for v in source_data:
-            flat.extend(v)
-        arr = ffi.new("float[]", flat) if flat else ffi.NULL
+        self._mig = ffi.NULL
+        arr = _float_rows(source_data, dimension) if len(source_data) else ffi.NULL
         cfg_ptr = ffi.NULL
         self._mig = lib.gv_migration_start(arr, len(source_data), dimension,
                                              int(new_index_type), cfg_ptr)
@@ -5758,10 +5773,7 @@ class VersionManager(_AutoClose):
             self._mgr = ffi.NULL
 
     def create_version(self, vectors: list[list[float]], dimension: int, label: str = "") -> int:
-        flat = []
-        for v in vectors:
-            flat.extend(v)
-        arr = ffi.new("float[]", flat) if flat else ffi.NULL
+        arr = _float_rows(vectors, dimension) if len(vectors) else ffi.NULL
         vid = lib.gv_version_create(self._mgr, arr, len(vectors), dimension, label.encode())
         if vid == 0:
             raise RuntimeError("Failed to create version")
@@ -6068,15 +6080,12 @@ class Codebook(_AutoClose):
             self._cb = ffi.NULL
 
     def train(self, data: list[list[float]], train_iters: int = 25) -> None:
-        flat = []
-        for v in data:
-            flat.extend(v)
-        arr = ffi.new("float[]", flat)
+        arr = _float_rows(data, self._cb.dimension)
         if lib.gv_codebook_train(self._cb, arr, len(data), train_iters) != 0:
             raise RuntimeError("Codebook training failed")
 
     def encode(self, vector: list[float]) -> bytes:
-        arr = ffi.new("float[]", vector)
+        arr = _float_rows([vector], self._cb.dimension)
         m = self._cb.m
         codes = ffi.new("uint8_t[]", m)
         if lib.gv_codebook_encode(self._cb, arr, codes) != 0:
@@ -6084,6 +6093,8 @@ class Codebook(_AutoClose):
         return bytes(codes[i] for i in range(m))
 
     def decode(self, codes: bytes) -> list[float]:
+        if len(codes) != self._cb.m:
+            raise ValueError(f"expected {self._cb.m} codes, got {len(codes)}")
         c_codes = ffi.new("uint8_t[]", list(codes))
         dim = self._cb.dimension
         output = ffi.new("float[]", dim)
@@ -6213,7 +6224,7 @@ class ThresholdResult:
 
 def search_with_threshold(db: 'Database', query: list[float], k: int,
                            distance_type: int, threshold: float) -> list[ThresholdResult]:
-    c_query = ffi.new("float[]", query)
+    c_query = _float_rows([query], db.dimension)
     c_results = ffi.new("GV_ThresholdResult[]", k)
     count = lib.gv_db_search_with_threshold(db._db, c_query, k, distance_type, threshold, c_results)
     if count < 0:
@@ -6682,8 +6693,7 @@ class DiskANNIndex(_AutoClose):
             self._index = ffi.NULL
 
     def build(self, data: list[list[float]]) -> None:
-        flat = [v for vec in data for v in vec]
-        c_data = ffi.new("float[]", flat)
+        c_data = _float_rows(data, self._dim)
         if lib.gv_diskann_build(self._index, c_data, len(data), self._dim) != 0:
             raise RuntimeError("DiskANN build failed")
 
@@ -6746,7 +6756,7 @@ class GroupedSearch:
         if config.oversample > 0:
             c_cfg.oversample = config.oversample
 
-        c_query = ffi.new("float[]", query)
+        c_query = _float_rows([query], lib.gv_database_dimension(db_ptr))
         c_result = ffi.new("GV_GroupedResult *")
         ret = lib.gv_group_search(db_ptr, c_query, len(query), c_cfg, c_result)
         if ret != 0:
@@ -6836,6 +6846,7 @@ class LateInteractionIndex(_AutoClose):
         self._index = lib.gv_late_interaction_create(c_cfg)
         if self._index == ffi.NULL:
             raise MemoryError("Failed to create LateInteractionIndex")
+        self._token_dimension = c_cfg.token_dimension or LateInteractionConfig.token_dimension
 
     def close(self) -> None:
         if self._index != ffi.NULL:
@@ -6843,14 +6854,12 @@ class LateInteractionIndex(_AutoClose):
             self._index = ffi.NULL
 
     def add_doc(self, token_embeddings: list[list[float]]) -> None:
-        flat = [v for tok in token_embeddings for v in tok]
-        c_data = ffi.new("float[]", flat)
+        c_data = _float_rows(token_embeddings, self._token_dimension)
         if lib.gv_late_interaction_add_doc(self._index, c_data, len(token_embeddings)) != 0:
             raise RuntimeError("Failed to add document")
 
     def search(self, query_tokens: list[list[float]], k: int = 10) -> list[LateInteractionResult]:
-        flat = [v for tok in query_tokens for v in tok]
-        c_query = ffi.new("float[]", flat)
+        c_query = _float_rows(query_tokens, self._token_dimension)
         c_results = ffi.new("GV_LateInteractionResult[]", k)
         count = lib.gv_late_interaction_search(self._index, c_query, len(query_tokens), k, c_results)
         if count < 0:
@@ -7358,11 +7367,10 @@ def mmr_rerank(
 ) -> list[MMRResult]:
     dim = len(query)
     n = len(candidate_indices)
+    if len(candidates) != n or len(candidate_distances) != n:
+        raise ValueError("candidates, candidate_indices and candidate_distances must have the same length")
     q = ffi.new("float[]", list(query))
-    flat = []
-    for c in candidates:
-        flat.extend(c)
-    cands = ffi.new("float[]", flat)
+    cands = _float_rows(candidates, dim)
     c_idx = ffi.new("size_t[]", list(candidate_indices))
     c_dist = ffi.new("float[]", list(candidate_distances))
     c_cfg = ffi.new("GV_MMRConfig *")
@@ -7454,10 +7462,7 @@ class QuantCodebook(_AutoClose):
     def train(cls, vectors: Sequence[Sequence[float]], config: Optional[QuantConfig] = None) -> "QuantCodebook":
         count = len(vectors)
         dim = len(vectors[0])
-        flat = []
-        for v in vectors:
-            flat.extend(v)
-        c_vecs = ffi.new("float[]", flat)
+        c_vecs = _float_rows(vectors, dim)
         c_cfg = ffi.new("GV_QuantConfig *")
         lib.gv_quant_config_init(c_cfg)
         if config:
@@ -7481,6 +7486,9 @@ class QuantCodebook(_AutoClose):
 
     def distance(self, query: Sequence[float], codes: bytes) -> float:
         dim = len(query)
+        code_sz = lib.gv_quant_code_size(self._cb, dim)
+        if len(codes) != code_sz:
+            raise ValueError(f"expected {code_sz} code bytes for dim {dim}, got {len(codes)}")
         c_q = ffi.new("float[]", list(query))
         c_codes = ffi.new("uint8_t[]", codes)
         return lib.gv_quant_distance(self._cb, c_q, dim, c_codes)
@@ -7754,6 +7762,7 @@ class MuveraEncoder(_AutoClose):
         self._enc = lib.gv_muvera_create(c_cfg)
         if self._enc == ffi.NULL:
             raise RuntimeError("Failed to create MUVERA encoder")
+        self._token_dimension = c_cfg.token_dimension or MuveraConfig.token_dimension
 
     def close(self) -> None:
         if self._enc != ffi.NULL:
@@ -7762,11 +7771,7 @@ class MuveraEncoder(_AutoClose):
 
     def encode(self, tokens: Sequence[Sequence[float]]) -> list[float]:
         num = len(tokens)
-        dim = len(tokens[0])
-        flat = []
-        for t in tokens:
-            flat.extend(t)
-        c_tokens = ffi.new("float[]", flat)
+        c_tokens = _float_rows(tokens, self._token_dimension)
         out_dim = lib.gv_muvera_output_dimension(self._enc)
         output = ffi.new("float[]", out_dim)
         if lib.gv_muvera_encode(self._enc, c_tokens, num, output) != 0:
@@ -7788,6 +7793,7 @@ class MuveraEncoder(_AutoClose):
             raise RuntimeError("Failed to load MUVERA encoder")
         obj = cls.__new__(cls)
         obj._enc = enc
+        obj._token_dimension = _saved_dimension(path, len(b"GV_MUVR"))
         return obj
 
 
@@ -8268,6 +8274,7 @@ class EmbeddedDB(_AutoClose):
         self._db = lib.gv_embedded_open(c_cfg)
         if self._db == ffi.NULL:
             raise RuntimeError("Failed to open embedded database")
+        self._dimension = c_cfg.dimension
 
     def close(self) -> None:
         if self._db != ffi.NULL:
@@ -8275,14 +8282,14 @@ class EmbeddedDB(_AutoClose):
             self._db = ffi.NULL
 
     def add(self, vector: Sequence[float]) -> int:
-        c_vec = ffi.new("float[]", list(vector))
+        c_vec = _float_rows([vector], self._dimension)
         rc = lib.gv_embedded_add(self._db, c_vec)
         if rc < 0:
             raise RuntimeError("Failed to add vector")
         return rc
 
     def search(self, query: Sequence[float], k: int = 10, distance: DistanceType = DistanceType.EUCLIDEAN) -> list[EmbeddedResult]:
-        c_q = ffi.new("float[]", list(query))
+        c_q = _float_rows([query], self._dimension)
         results = ffi.new("GV_EmbeddedResult[]", k)
         rc = lib.gv_embedded_search(self._db, c_q, k, distance.value, results)
         if rc < 0:
@@ -8314,6 +8321,7 @@ class EmbeddedDB(_AutoClose):
             raise RuntimeError("Failed to load embedded database")
         obj = cls.__new__(cls)
         obj._db = db
+        obj._dimension = _saved_dimension(path, len(b"GVEM"))
         return obj
 
 
@@ -8425,6 +8433,7 @@ class TimeTravelManager(_AutoClose):
         return lib.gv_tt_record_insert(self._mgr, index, c_vec, len(vector))
 
     def record_update(self, index: int, old_vector: Sequence[float], new_vector: Sequence[float]) -> int:
+        _check_dim(new_vector, len(old_vector))
         c_old = ffi.new("float[]", list(old_vector))
         c_new = ffi.new("float[]", list(new_vector))
         return lib.gv_tt_record_update(self._mgr, index, c_old, c_new, len(old_vector))
@@ -10696,6 +10705,8 @@ class PostingCatalog(_Closeable):
             params.pq_codebook = cb
             if codes is None:
                 raise ValueError("PQ append requires pre-encoded codes")
+            if len(codes) != pq_m or len(pq_codebook) != 256 * dim:
+                raise ValueError("PQ append requires pq_m codes and 256 * dimension codebook values")
 
         if lib.gv_posting_catalog_append_segment_ex(
             self._cat, head_id, entry, 1, dim, params

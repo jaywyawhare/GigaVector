@@ -7,7 +7,9 @@ surfacing when a user calls the affected class.
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import unittest
 
 import gigavector as gv
@@ -128,6 +130,109 @@ class TestQuantization(unittest.TestCase):
         self.assertGreater(len(codes), 0)
         self.assertLessEqual(cb.distance(vectors[0], codes), cb.distance(vectors[1], codes))
         self.assertGreater(cb.memory_ratio(dim), 1.0)
+
+
+class TestVectorLengths(unittest.TestCase):
+    """C reads a fixed number of floats, so a vector of another length must not reach it."""
+
+    def refuse(self, call, *args, **kwargs) -> None:
+        with self.assertRaises(ValueError):
+            call(*args, **kwargs)
+
+    def test_muvera(self) -> None:
+        enc = gv.MuveraEncoder(gv.MuveraConfig(token_dimension=4))
+        full = [[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]]
+        want = enc.encode(full)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "muvera")
+            enc.save(path)
+            again = gv.MuveraEncoder.load(path)
+        self.assertEqual(again.encode(full), want)
+        for e in (enc, again):
+            self.refuse(e.encode, [[1.0, 2.0]])
+            self.refuse(e.encode, [[1.0, 2.0, 3.0, 4.0], [1.0]])
+        default = gv.MuveraEncoder(gv.MuveraConfig(token_dimension=0))
+        self.assertEqual(len(default.encode([[0.5] * 128])), default.output_dimension)
+
+    def test_late_interaction(self) -> None:
+        idx = gv.LateInteractionIndex(gv.LateInteractionConfig(token_dimension=4))
+        self.refuse(idx.add_doc, [[1.0, 2.0]])
+        idx.add_doc([[1.0, 2.0, 3.0, 4.0]])
+        self.refuse(idx.search, [[1.0]], 1)
+        self.assertEqual(len(idx.search([[1.0, 2.0, 3.0, 4.0]], 1)), 1)
+
+    def test_codebooks(self) -> None:
+        rows = [[float(i), 0.0, 1.0, float(-i)] for i in range(16)]
+        cb = gv.Codebook(4, 2, 2)
+        self.refuse(cb.train, [[1.0]] * 16)
+        cb.train(rows)
+        self.refuse(cb.encode, [1.0])
+        self.refuse(cb.decode, b"\x00")
+        self.assertEqual(len(cb.decode(cb.encode(rows[0]))), 4)
+        self.refuse(gv.QuantCodebook.train, [[1.0, 2.0], [1.0]])
+        self.refuse(gv.QuantCodebook.train(rows).distance, rows[0], b"")
+
+    def test_embedded(self) -> None:
+        db = gv.EmbeddedDB(gv.EmbeddedConfig(dimension=3, index_type=gv.EmbeddedIndexType.FLAT))
+        db.add([1.0, 2.0, 3.0])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "embedded")
+            db.save(path)
+            again = gv.EmbeddedDB.load(path)
+        for d in (db, again):
+            self.refuse(d.add, [1.0])
+            self.refuse(d.search, [1.0], 1)
+            self.assertEqual(d.search([1.0, 2.0, 3.0], 1)[0].index, 0)
+
+    def test_database_queries(self) -> None:
+        db = gv.Database.open(None, dimension=3, index=gv.IndexType.FLAT)
+        db.add_vector([1.0, 0.0, 0.0], {"color": "red"})
+        hybrid = gv.HybridSearcher(db, gv.BM25Index())
+        self.refuse(hybrid.search, [1.0], None, 1)
+        self.refuse(hybrid.search_with_stats, [1.0], None, 1)
+        self.refuse(hybrid.search_vector_only, [1.0], 1)
+        self.refuse(db.evaluate_recall, [[1.0]], 1)
+        self.refuse(gv.search_with_threshold, db, [1.0], 1, 0, 1.0)
+        self.refuse(gv.GroupedSearch.search, db._db, [1.0], gv.GroupSearchConfig(group_by="color"))
+        txn = db.begin()
+        self.refuse(txn.search, [1.0], 1)
+        txn.rollback()
+
+    def test_rows(self) -> None:
+        short = [[1.0, 2.0, 3.0], [1.0]]
+        multi = gv.MultiVecIndex(dimension=3)
+        self.refuse(multi.add_document, 1, short)
+        self.refuse(multi.search, [1.0], 1)
+        self.refuse(gv.SnapshotManager().create_snapshot, short, 3)
+        self.refuse(gv.VersionManager().create_version, short, 3)
+        self.refuse(gv.Migration, short, 3, gv.IndexType.FLAT)
+        self.refuse(gv.DiskANNIndex(3).build, short)
+        self.refuse(gv.TimeTravelManager().record_update, 0, [1.0, 2.0], [1.0])
+        self.refuse(gv.mmr_rerank, [1.0, 2.0], [[1.0]], [0], [0.5], 1)
+        self.refuse(gv.mmr_rerank, [1.0, 2.0], [[1.0, 2.0]], [0, 1], [0.5], 1)
+
+    def test_mvcc(self) -> None:
+        mgr = gv.MVCCManager(3)
+        txn = mgr.begin()
+        self.refuse(txn.add_vector, [1.0])
+        slot = txn.add_vector([1.0, 2.0, 3.0])
+        self.refuse(txn.get_vector, slot, 1)
+        self.assertEqual(txn.get_vector(slot, 3), [1.0, 2.0, 3.0])
+
+    def test_gpu(self) -> None:
+        ctx = gv.GPUContext()
+        self.refuse(gv.GPUIndex, ctx, [[1.0, 2.0], [1.0]])
+        idx = gv.GPUIndex(ctx, [[1.0, 2.0]])
+        self.refuse(idx.add, [[1.0]])
+        self.refuse(idx.search, [1.0], gv.GPUSearchParams(k=1))
+
+    def test_posting_codes(self) -> None:
+        pq = {"payload_type": gv.PostingPayloadType.PQ, "pq_m": 2}
+        with tempfile.TemporaryDirectory() as tmp, gv.PostingCatalog(tmp) as cat:
+            self.refuse(cat.append, 0, 1, [1.0, 2.0], codes=[1], pq_codebook=[0.0] * 512, **pq)
+            self.refuse(cat.append, 0, 1, [1.0, 2.0], codes=[1, 2], pq_codebook=[0.0], **pq)
+            cat.append(0, 1, [1.0, 2.0], codes=[1, 2], pq_codebook=[0.0] * 512, **pq)
+            self.assertEqual(cat.segment_count(), 1)
 
 
 if __name__ == "__main__":
