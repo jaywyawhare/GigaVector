@@ -12,14 +12,20 @@ distinct from the in-process cffi bindings under ``python/src/gigavector``.
 
     c.create_collection("docs", 4)
     docs = c.collection("docs")          # the same methods, inside one collection
+
+``GigaVector(url, packed=True)`` sends vectors as base64 float32 text instead of number arrays, which is several
+times faster for large ones. Servers up to 0.8.25 refuse it with a 400.
 """
 
 from __future__ import annotations
 
+import array
+import base64
 import http.client
 import json
 import os
 import select
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -143,6 +149,16 @@ def _collection_path(name: str) -> str:
     return "/collections/" + _quote(name)
 
 
+def _pack(vector: Any) -> str:
+    """Base64 of the little-endian float32 values of a numpy array or any iterable of numbers."""
+    if hasattr(vector, "astype"):
+        return base64.b64encode(vector.astype("<f4").tobytes()).decode()
+    values = array.array("f", vector)
+    if sys.byteorder == "big":
+        values.byteswap()
+    return base64.b64encode(values.tobytes()).decode()
+
+
 def _given(**fields: Any) -> dict:
     return {k: v for k, v in fields.items() if v is not None}
 
@@ -151,11 +167,13 @@ class GigaVector:
     """A server's main database, or one collection of it: see :meth:`collection`."""
 
     def __init__(self, base_url: str, api_key: str | None = None, timeout: float = 30.0,
-                 collection: str | None = None):
+                 collection: str | None = None, packed: bool = False):
         self.base_url = base_url.rstrip("/")
         self._scope = _collection_path(collection) if collection is not None else ""
         self.api_key = api_key
         self.timeout = timeout
+        self.packed = packed
+        self._vector = _pack if packed else list
         self._pool = _Pool(self.base_url)
 
     def _request(self, method: str, path: str, body: Any = None) -> Any:
@@ -197,7 +215,7 @@ class GigaVector:
 
     def collection(self, name: str) -> "GigaVector":
         """The same client working inside collection ``name``."""
-        scoped = GigaVector(self.base_url, self.api_key, self.timeout, name)
+        scoped = GigaVector(self.base_url, self.api_key, self.timeout, name, self.packed)
         scoped._pool = self._pool
         return scoped
 
@@ -217,8 +235,13 @@ class GigaVector:
     def _data(self, method: str, path: str, body: Any = None) -> Any:
         return self._request(method, self._scope + path, body)
 
+    def _items(self, items) -> list:
+        if not self.packed:
+            return list(items)
+        return [{**item, "data": _pack(item["data"])} for item in items]
+
     def add_vector(self, data, metadata: dict | None = None, id: str | None = None) -> dict:
-        body: dict[str, Any] = {"data": list(data)}
+        body: dict[str, Any] = {"data": self._vector(data)}
         if metadata:
             body["metadata"] = metadata
         if id is not None:
@@ -227,11 +250,11 @@ class GigaVector:
 
     def add(self, items) -> dict:
         """Insert ``[{"id"?, "data", "metadata"?}, ...]``; an id that exists fails that item."""
-        return self._data("POST", "/vectors", {"vectors": list(items)})
+        return self._data("POST", "/vectors", {"vectors": self._items(items)})
 
     def upsert(self, items) -> dict:
         """Insert items, replacing the rows that already have their ids."""
-        return self._data("POST", "/vectors/upsert", {"vectors": list(items)})
+        return self._data("POST", "/vectors/upsert", {"vectors": self._items(items)})
 
     def get(self, id: str) -> dict:
         return self._data("GET", "/vectors/id/" + _quote(id))
@@ -243,7 +266,7 @@ class GigaVector:
     def update(self, id: str, data=None, metadata: dict | None = None) -> dict:
         body: dict[str, Any] = {}
         if data is not None:
-            body["data"] = list(data)
+            body["data"] = self._vector(data)
         if metadata is not None:
             body["metadata"] = metadata
         return self._data("PUT", "/vectors/id/" + _quote(id), body)
@@ -269,12 +292,12 @@ class GigaVector:
 
     def search(self, query, k: int, distance: str = Distance.EUCLIDEAN, **options: Any) -> list:
         """Nearest rows; options: filter, ef_search, nprobe, include_vectors, include_metadata, autocut."""
-        res = self._data("POST", "/search", _given(query=list(query), k=k, distance=distance, **options))
+        res = self._data("POST", "/search", _given(query=self._vector(query), k=k, distance=distance, **options))
         return (res or {}).get("results", [])
 
     def search_batch(self, queries, k: int, distance: str = Distance.EUCLIDEAN, **options: Any) -> list:
         """One list of hits per query."""
-        return self._data("POST", "/search/batch", _given(queries=[list(q) for q in queries], k=k,
+        return self._data("POST", "/search/batch", _given(queries=[self._vector(q) for q in queries], k=k,
                                                           distance=distance, **options))["results"]
 
     def search_text(self, query: str, k: int = 10, **options: Any) -> list:
@@ -283,7 +306,7 @@ class GigaVector:
 
     def search_hybrid(self, query, text: str, k: int = 10, **options: Any) -> list:
         """Both searches fused; options: fusion, *_weight, rrf_k, candidates, and those of search_text but phrase."""
-        return self._data("POST", "/search/hybrid", _given(query=list(query), text=text, k=k, **options))["results"]
+        return self._data("POST", "/search/hybrid", _given(query=self._vector(query), text=text, k=k, **options))["results"]
 
     def sql(self, query: str) -> dict:
         return self._data("POST", "/sql", {"query": query})

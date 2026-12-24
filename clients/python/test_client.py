@@ -1,5 +1,6 @@
 """Tests of the REST client against a running gvserver (GV_URL, GV_API_KEY)."""
 
+import array
 import json
 import os
 import socket
@@ -38,6 +39,22 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.docs.delete(["b", "zz"]), {"deleted": 1, "missing": ["zz"]})
         self.assertEqual(self.docs.delete(filter={"n": "3"})["deleted"], 1)
         self.assertEqual(self.docs.fetch([odd, "c"])["missing"], ["c"])
+
+    def test_packed_vectors(self):
+        packed = GigaVector(self.main.base_url, self.main.api_key, packed=True).collection("py")
+        packed.upsert([{"id": "p", "data": [0.5, -2, 0, 3], "metadata": {"body": "x"}}])
+        packed.add([{"id": "q", "data": (9, 9, 9, 9)}])
+        packed.add_vector(array.array("f", [7, 7, 7, 7]), id="r")
+        packed.update("q", [8, 8, 8, 8])
+        self.assertEqual(self.docs.get("p")["data"], [0.5, -2, 0, 3])
+        self.assertEqual(packed.search([8, 8, 8, 8], 1)[0]["id"], "q")
+        self.assertEqual([h[0]["id"] for h in packed.search_batch([[7, 7, 7, 7], [0.5, -2, 0, 3]], 1,
+                                                                  include_metadata=True)], ["r", "p"])
+        self.assertEqual(packed.search_hybrid([1, 0, 0, 0], "fox", 1)[0]["id"], "a/b?c d#%e")
+        for bad in ([1, 2, 3], [1, 2, 3, float("nan")], [1, 2, 3, 1e300]):
+            with self.assertRaises(GigaVectorError) as e:
+                packed.search(bad, 1)
+            self.assertEqual(e.exception.status, 400)
 
     def test_searches(self):
         hits = self.docs.search([1, 0, 0, 0], 3, filter='n == "2"')

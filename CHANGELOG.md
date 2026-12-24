@@ -23,6 +23,8 @@ commit-level history before it, see `git log`.
 - PQ codebooks train on all cores, and finding the nearest codeword uses AVX2 where the CPU has it. IVF-PQ and PQ
   indexes train and take inserts faster.
 - IVF-SQ8 and IVF-TurboQuant score packed codes with integer kernels and tables.
+- The server takes vectors as base64 float32 text wherever it takes arrays, and reads arrays faster. The Python REST
+  client sends that form with `packed=True`.
 - The server prints and parses number arrays itself, and uses epoll where the system has it.
 - The Python client copies search results in one call. `hit.vector.data` is built when it is first read. Wheels carry
   compiled declarations, so importing the package is faster.

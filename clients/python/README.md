@@ -20,6 +20,10 @@ for row in docs.scroll():
 
 Requests reuse idle connections, one per thread that is asking; `close()` drops them.
 
+`GigaVector(url, packed=True)` sends vectors as base64 float32 text instead of number
+arrays: smaller, several times faster to insert, and it takes numpy arrays as they are.
+Servers up to 0.8.25 refuse it with a 400.
+
 Keep `id`, not `index`: the server renumbers rows when it reclaims deleted
 ones. [`clients/openapi.json`](../openapi.json) describes every route.
 
