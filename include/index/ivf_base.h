@@ -211,21 +211,22 @@ void ivf_loc_free(GV_IVFLocMap *m);
 /** Inverted-list entry shared by the quantizing IVF variants (SQ8, TurboQuant). */
 typedef struct {
     GV_Vector *vector;  /**< Owned full-precision vector (rerank + output). */
-    void *payload;      /**< Owned variant-specific code, freed by the set's payload_free. */
+    void *payload;      /**< Variant-specific code: owned, or in the list's codes when the set has a code_size. */
     size_t id;
     int deleted;
 } GV_IVFEntry;
 
 typedef struct {
     GV_IVFEntry *items;
+    uint8_t *codes;     /**< Payloads side by side in slot order, code_size bytes each. */
     size_t size;
     size_t cap;
 } GV_IVFEntryList;
 
 typedef void (*GV_IVFPayloadFree)(void *payload);
 
-/** Approximate (code-based) distance from the prepared query in @p ctx to @p e; NAN to skip. */
-typedef float (*GV_IVFApproxFn)(void *ctx, const GV_IVFEntry *e);
+/** Approximate (code-based) distances from the prepared query in @p ctx to @p n entries; NAN to skip one. */
+typedef void (*GV_IVFApproxFn)(void *ctx, const GV_IVFEntry *const *e, size_t n, float *out);
 
 /** Write an entry's payload between its floats and its metadata. */
 typedef int (*GV_IVFPayloadWrite)(void *ctx, FILE *out, const GV_IVFEntry *e);
@@ -244,6 +245,7 @@ typedef struct {
     size_t live;
     size_t next_id;
     GV_IVFPayloadFree payload_free;
+    size_t code_size;   /**< Set right after ivf_set_init to keep fixed-size payloads inside the lists. */
 } GV_IVFEntrySet;
 
 /** @brief Allocate centroids and @p nlist empty lists; returns 0 or -1. */

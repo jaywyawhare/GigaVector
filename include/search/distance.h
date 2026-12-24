@@ -172,6 +172,9 @@ typedef void (*GV_SQ8IntKernel)(const uint8_t *q, float step2, const uint8_t *co
 /** @brief The ::GV_SQ8IntKernel this CPU uses, resolved once. */
 GV_SQ8IntKernel gv_sq8_int_kernel(void);
 
+/** @brief ::gv_sq8_int_kernel for codes that use the full 0 to 255 range. */
+GV_SQ8IntKernel gv_sq8_full_kernel(void);
+
 /** @brief Squared L2 distances from @p q to @p n contiguous row-major @p dim vectors at @p rows into @p out. */
 void gv_l2sq_rows(const float *q, const float *rows, size_t n, size_t dim, float *out);
 

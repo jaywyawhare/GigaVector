@@ -242,6 +242,68 @@ static int test_ivfsq8_negative_and_sqrt(void) {
     return 0;
 }
 
+/** @brief 1 when the nearest result of @p index to @p q is as near as the best of the @p n rows. */
+static int finds_nearest(void *index, const float *rows, size_t n, size_t dim, const float *q, GV_DistanceType dt) {
+    float best = INFINITY;
+    for (size_t i = 0; i < n; i++) {
+        float d = gv_distance_raw(q, rows + i * dim, dim, dt);
+        if (d < best) best = d;
+    }
+    GV_Vector *query = vector_create_from_data(dim, q);
+    GV_SearchResult r[5];
+    int got = ivfsq8_search(index, query, 5, r, dt, NULL, NULL);
+    int ok = got == 5 && fabsf(r[0].distance - best) <= 0.02f * (1.0f + fabsf(best));
+    for (int i = 1; i < got; i++) ok &= r[i].distance >= r[i - 1].distance;
+    if (got > 0) gv_search_results_free(r, (size_t)got);
+    vector_destroy(query);
+    return ok;
+}
+
+/** Every metric, step layout and rerank setting ranks well, also for queries outside the trained range and after moves. */
+static int test_ivfsq8_ranking(void) {
+    enum { N = 600, D = 37 };
+    static float rows[N * D], q[3][D];
+    srand(7);
+    for (size_t i = 0; i < N * D; i++) rows[i] = (float)rand() / (float)RAND_MAX * 2.0f - 1.0f;
+    for (size_t i = 0; i < N; i++) rows[i * D + 5] = 0.25f;
+    for (size_t i = 0; i < D; i++) {
+        q[0][i] = rows[17 * D + i] + 0.01f;
+        q[1][i] = rows[40 * D + i] * 3.0f;
+        q[2][i] = (float)rand() / (float)RAND_MAX - 0.5f;
+    }
+    for (int mode = 0; mode < 4; mode++) {
+        GV_IVFSQ8Config config = { .nlist = 4, .nprobe = 4, .train_iters = 5, .per_dimension = mode & 1,
+                                   .default_rerank = mode & 2 ? 50 : 0 };
+        void *index = ivfsq8_create(D, &config);
+        ASSERT(index != NULL && ivfsq8_train(index, rows, N) == 0);
+        for (size_t i = 0; i < N; i++) ASSERT(ivfsq8_insert(index, vector_create_from_data(D, rows + i * D)) == 0);
+        for (size_t i = 0; i < 50; i++) {
+            ASSERT(ivfsq8_update(index, i, rows + (N - 1 - i) * D, D) == 0);
+            ASSERT(ivfsq8_update(index, N - 1 - i, rows + i * D, D) == 0);
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < 3; i++) {
+                ASSERT(finds_nearest(index, rows, N, D, q[i], GV_DISTANCE_EUCLIDEAN));
+                ASSERT(finds_nearest(index, rows, N, D, q[i], GV_DISTANCE_COSINE));
+                ASSERT(finds_nearest(index, rows, N, D, q[i], GV_DISTANCE_DOT_PRODUCT));
+                ASSERT(finds_nearest(index, rows, N, D, q[i], GV_DISTANCE_MANHATTAN));
+            }
+            FILE *f = tmpfile();
+            void *loaded = NULL;
+            ASSERT(f != NULL && ivfsq8_save(index, f, 1) == 0);
+            rewind(f);
+            ASSERT(ivfsq8_load(&loaded, f, D, 1) == 0);
+            fclose(f);
+            ivfsq8_destroy(index);
+            index = loaded;
+        }
+        ASSERT(ivfsq8_train(index, rows, N) == 0);
+        ASSERT(finds_nearest(index, rows, N, D, q[0], GV_DISTANCE_EUCLIDEAN));
+        ivfsq8_destroy(index);
+    }
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_ivfsq8_create_destroy();
@@ -249,5 +311,6 @@ int main(void) {
     rc |= test_ivfsq8_db_integration();
     rc |= test_ivfsq8_save_load();
     rc |= test_ivfsq8_negative_and_sqrt();
+    rc |= test_ivfsq8_ranking();
     return rc;
 }

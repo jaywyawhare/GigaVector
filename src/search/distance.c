@@ -830,6 +830,7 @@ void gv_distance_batch4_sq(const float *q,
     batch4_dispatch(q, v0, v1, v2, v3, dim, type, 1, -1.0f, d0, d1, d2, d3);
 }
 
+#ifndef GV_HAVE_NEON
 /** @brief Portable ::GV_SQ8Kernel. */
 static void sq8_scalar(const float *qn, const float *w, const uint8_t *const *codes, size_t n,
                        size_t dim, float *out) {
@@ -843,6 +844,7 @@ static void sq8_scalar(const float *qn, const float *w, const uint8_t *const *co
         out[k] = acc;
     }
 }
+#endif
 
 #if GV_HAVE_TARGET_AVX2
 /** @brief Eight 8-bit codes at @p c widened to floats. */
@@ -895,12 +897,44 @@ GV_TARGET_AVX2 static void sq8_avx2(const float *qn, const float *w, const uint8
 }
 #endif
 
+#ifdef GV_HAVE_NEON
+/** @brief NEON ::GV_SQ8Kernel. */
+static void sq8_neon(const float *qn, const float *w, const uint8_t *const *codes, size_t n,
+                     size_t dim, float *out) {
+    size_t d16 = dim & ~(size_t)15;
+    for (size_t k = 0; k < n; ++k) {
+        const uint8_t *c = codes[k];
+        float32x4_t a[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+        for (size_t j = 0; j < d16; j += 16) {
+            uint8x16_t b = vld1q_u8(c + j);
+            uint16x8_t lo = vmovl_u8(vget_low_u8(b)), hi = vmovl_high_u8(b);
+            uint32x4_t u[4] = {vmovl_u16(vget_low_u16(lo)), vmovl_high_u16(lo),
+                               vmovl_u16(vget_low_u16(hi)), vmovl_high_u16(hi)};
+            for (size_t i = 0; i < 4; ++i) {
+                float32x4_t e = vsubq_f32(vld1q_f32(qn + j + i * 4), vcvtq_f32_u32(u[i]));
+                a[i] = vfmaq_f32(a[i], vmulq_f32(e, vld1q_f32(w + j + i * 4)), e);
+            }
+        }
+        float r = vaddvq_f32(vaddq_f32(vaddq_f32(a[0], a[1]), vaddq_f32(a[2], a[3])));
+        for (size_t j = d16; j < dim; ++j) {
+            float e = qn[j] - (float)c[j];
+            r += w[j] * e * e;
+        }
+        out[k] = r;
+    }
+}
+#endif
+
 GV_SQ8Kernel gv_sq8_kernel(void) {
 #if GV_HAVE_TARGET_AVX2
     unsigned feats = gv_cpu_features();
     if ((feats & GV_CPU_FEATURE_AVX2) && (feats & GV_CPU_FEATURE_FMA)) return sq8_avx2;
 #endif
+#ifdef GV_HAVE_NEON
+    return sq8_neon;
+#else
     return sq8_scalar;
+#endif
 }
 
 /** @brief Sum of squared code differences over [@p from, @p dim). */
@@ -973,6 +1007,25 @@ GV_TARGET_AVX2 static void sq8_int_avx2(const uint8_t *q, float step2, const uin
     }
 }
 
+/** @brief AVX2 ::GV_SQ8IntKernel for codes of 0 to 255. */
+GV_TARGET_AVX2 static void sq8_full_avx2(const uint8_t *q, float step2, const uint8_t *const *codes,
+                                         size_t n, size_t dim, float *out) {
+    const __m256i zero = _mm256_setzero_si256();
+    size_t d32 = dim & ~(size_t)31;
+    for (size_t k = 0; k < n; ++k) {
+        __m256i a = zero, b = zero;
+        for (size_t j = 0; j < d32; j += 32) {
+            __m256i x = _mm256_loadu_si256((const __m256i *)(q + j));
+            __m256i y = _mm256_loadu_si256((const __m256i *)(codes[k] + j));
+            __m256i e = _mm256_or_si256(_mm256_subs_epu8(x, y), _mm256_subs_epu8(y, x));
+            __m256i lo = _mm256_unpacklo_epi8(e, zero), hi = _mm256_unpackhi_epi8(e, zero);
+            a = _mm256_add_epi32(a, _mm256_madd_epi16(lo, lo));
+            b = _mm256_add_epi32(b, _mm256_madd_epi16(hi, hi));
+        }
+        out[k] = step2 * (float)(hsum256_u32(a) + hsum256_u32(b) + sq8_int_tail(q, codes[k], d32, dim));
+    }
+}
+
 #if GV_HAVE_TARGET_AVX_VNNI
 /** @brief AVX-VNNI ::GV_SQ8IntKernel. */
 GV_TARGET_AVX_VNNI static void sq8_int_vnni(const uint8_t *q, float step2, const uint8_t *const *codes,
@@ -997,6 +1050,17 @@ GV_SQ8IntKernel gv_sq8_int_kernel(void) {
     if (gv_cpu_features() & GV_CPU_FEATURE_AVX_VNNI) return sq8_int_vnni;
 #endif
     if (gv_cpu_features() & GV_CPU_FEATURE_AVX2) return sq8_int_avx2;
+#endif
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    return sq8_int_neon;
+#else
+    return sq8_int_scalar;
+#endif
+}
+
+GV_SQ8IntKernel gv_sq8_full_kernel(void) {
+#if GV_HAVE_TARGET_AVX2
+    if (gv_cpu_features() & GV_CPU_FEATURE_AVX2) return sq8_full_avx2;
 #endif
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
     return sq8_int_neon;

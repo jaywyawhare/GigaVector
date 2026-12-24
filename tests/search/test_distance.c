@@ -82,6 +82,21 @@ int main(void) {
             }
         }
         ASSERT(same, "8-bit code kernel matches the weighted reference for 1-7 codes");
+        for (int i = 0; i < 100; i++) {
+            codes[0][i] = (uint8_t)(i % 2 ? 255 : 0);
+            codes[1][i] = (uint8_t)(i % 2 ? 0 : 255);
+        }
+        const uint8_t *full[2] = {codes[1], codes[2]};
+        for (size_t di = 0; same && di < 4; di++) {
+            float out[2];
+            gv_sq8_full_kernel()(codes[0], 0.5f, full, 2, dims[di], out);
+            for (int r = 0; r < 2; r++) {
+                double ref = 0;
+                for (size_t i = 0; i < dims[di]; i++) ref += 0.5 * pow((double)codes[0][i] - full[r][i], 2);
+                if (fabs(out[r] - ref) > 1e-5 * (1.0 + ref)) same = 0;
+            }
+        }
+        ASSERT(same, "full-range code kernel matches the reference at the extremes");
     }
 
     ASSERT(distance(&va, &vb, GV_DISTANCE_EUCLIDEAN) >= 0.0f, "euclidean routes");

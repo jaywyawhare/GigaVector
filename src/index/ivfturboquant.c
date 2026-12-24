@@ -45,16 +45,16 @@ typedef struct {
     const GV_TurboQuantQuery *prepared;
 } TqQuery;
 
-/** @brief Code-based distance for EUCLIDEAN/COSINE/DOT, exact float distance for other metrics. */
-static float ivfturboquant_approx(void *ctx, const GV_IVFEntry *e) {
+/** @brief Code-based distances for EUCLIDEAN/COSINE/DOT, exact float distances for other metrics. */
+static void ivfturboquant_approx(void *ctx, const GV_IVFEntry *const *e, size_t n, float *out) {
     const TqQuery *c = (const TqQuery *)ctx;
-    if (c->dt == GV_DISTANCE_EUCLIDEAN || c->dt == GV_DISTANCE_COSINE || c->dt == GV_DISTANCE_DOT_PRODUCT) {
-        float d = turboquant_distance_prepared(c->idx->quantizer, (const GV_TurboQuantCode *)e->payload,
-                                               c->prepared, c->dt);
-        if (c->dt == GV_DISTANCE_EUCLIDEAN) d = sqrtf(d > 0.0f ? d : 0.0f);
-        return d;
+    int coded = c->dt == GV_DISTANCE_EUCLIDEAN || c->dt == GV_DISTANCE_COSINE || c->dt == GV_DISTANCE_DOT_PRODUCT;
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = coded ? turboquant_distance_prepared(c->idx->quantizer, (const GV_TurboQuantCode *)e[i]->payload,
+                                                      c->prepared, c->dt)
+                       : gv_distance_raw(c->q, e[i]->vector->data, c->idx->set.dim, c->dt);
+        if (c->dt == GV_DISTANCE_EUCLIDEAN) out[i] = sqrtf(out[i] > 0.0f ? out[i] : 0.0f);
     }
-    return gv_distance_raw(c->q, e->vector->data, c->idx->set.dim, c->dt);
 }
 
 void *ivfturboquant_create(size_t dimension, const GV_IVFTurboQuantConfig *config) {

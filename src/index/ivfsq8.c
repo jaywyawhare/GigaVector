@@ -60,11 +60,33 @@ static void ivfsq8_encode(const GV_IVFSQ8Index *idx, const float *data, uint8_t 
     }
 }
 
-/** @brief Allocate and fill a dim-byte code for @p data; NULL on OOM. */
-static uint8_t *ivfsq8_code_new(const GV_IVFSQ8Index *idx, const float *data) {
-    uint8_t *code = (uint8_t *)gv_alloc(idx->set.dim);
-    if (code) ivfsq8_encode(idx, data, code);
-    return code;
+/** An entry's payload: its code and the squared norm of the vector the code decodes to. */
+typedef struct {
+    float norm2;
+    uint8_t code[];
+} Sq8Code;
+
+/** @brief Set the squared norm that belongs to @p c's code. */
+static void ivfsq8_set_norm(const GV_IVFSQ8Index *idx, Sq8Code *c) {
+    float acc = 0.0f;
+    for (size_t i = 0; i < idx->set.dim; ++i) {
+        float v = idx->sq_min[i] + idx->sq_scale[i] * (float)c->code[i];
+        acc += v * v;
+    }
+    c->norm2 = acc;
+}
+
+/** @brief Fill @p c from @p data. */
+static void ivfsq8_fill(const GV_IVFSQ8Index *idx, const float *data, Sq8Code *c) {
+    ivfsq8_encode(idx, data, c->code);
+    ivfsq8_set_norm(idx, c);
+}
+
+/** @brief Allocate and fill the payload for @p data; NULL on OOM. */
+static Sq8Code *ivfsq8_code_new(const GV_IVFSQ8Index *idx, const float *data) {
+    Sq8Code *c = (Sq8Code *)gv_alloc(idx->set.code_size);
+    if (c) ivfsq8_fill(idx, data, c);
+    return c;
 }
 
 /** @brief Payload destructor for the entry set. */
@@ -76,48 +98,63 @@ typedef struct {
     const GV_IVFSQ8Index *idx;
     const float *q;
     GV_DistanceType dt;
-    float qnorm;
-    float *scratch;
+    float qnorm2;
+    float base;       /**< Squared distance over the dimensions whose step is zero. */
+    float *units;     /**< The query in code steps, then the squared steps, then room for one decoded vector. */
+    uint8_t *qcode;   /**< The query rounded to a code, NULL when rounding would cost accuracy. */
+    GV_SQ8Kernel kernel;
+    GV_SQ8IntKernel full;
 } Sq8Query;
 
-/** @brief Asymmetric distance from the float query to an 8-bit code, decoded on the fly. */
-static float ivfsq8_approx(void *ctx, const GV_IVFEntry *e) {
+/** @brief Prepare @p c to score codes; @p rough allows a rounded query, for distances that only rank. */
+static int ivfsq8_query_init(Sq8Query *c, const GV_IVFSQ8Index *idx, const float *q, GV_DistanceType dt, int rough) {
+    const size_t dim = idx->set.dim;
+    *c = (Sq8Query){.idx = idx, .q = q, .dt = dt, .kernel = gv_sq8_kernel(), .full = gv_sq8_full_kernel()};
+    c->units = (float *)gv_alloc(dim * (3 * sizeof(float) + 1));
+    if (!c->units) return -1;
+    float *w = c->units + dim, err = 0.0f;
+    uint8_t *code = (uint8_t *)(w + 2 * dim);
+    for (size_t i = 0; i < dim; ++i) {
+        float d = q[i] - idx->sq_min[i], sc = idx->sq_scale[i];
+        w[i] = sc * sc;
+        c->units[i] = w[i] > 0.0f ? d / sc : 0.0f;
+        if (!(w[i] > 0.0f)) c->base += d * d;
+        c->qnorm2 += q[i] * q[i];
+        float u = c->units[i] + 0.5f;
+        code[i] = !(u > 0.0f) ? 0 : u >= 255.0f ? 255 : (uint8_t)u;
+        err += (c->units[i] - (float)code[i]) * (c->units[i] - (float)code[i]);
+    }
+    if (rough && !idx->config.per_dimension && err <= 0.25f * (float)dim) c->qcode = code;
+    return 0;
+}
+
+/** @brief Asymmetric distances from the float query to the 8-bit codes of @p n entries. */
+static void ivfsq8_approx(void *ctx, const GV_IVFEntry *const *e, size_t n, float *out) {
     const Sq8Query *c = (const Sq8Query *)ctx;
-    const uint8_t *code = (const uint8_t *)e->payload;
-    const float *q = c->q, *mn = c->idx->sq_min, *sc = c->idx->sq_scale;
+    const float *mn = c->idx->sq_min, *sc = c->idx->sq_scale;
     const size_t dim = c->idx->set.dim;
-    switch (c->dt) {
-    case GV_DISTANCE_EUCLIDEAN: {
-        float acc = 0.0f;
-        for (size_t i = 0; i < dim; ++i) {
-            float d = q[i] - (mn[i] + sc[i] * (float)code[i]);
-            acc += d * d;
+    if (c->dt != GV_DISTANCE_EUCLIDEAN && c->dt != GV_DISTANCE_DOT_PRODUCT && c->dt != GV_DISTANCE_COSINE) {
+        float *row = c->units + 2 * dim;
+        for (size_t k = 0; k < n; ++k) {
+            const uint8_t *code = ((const Sq8Code *)e[k]->payload)->code;
+            for (size_t i = 0; i < dim; ++i) row[i] = mn[i] + sc[i] * (float)code[i];
+            out[k] = gv_distance_raw(c->q, row, dim, c->dt);
         }
-        return sqrtf(acc);
+        return;
     }
-    case GV_DISTANCE_DOT_PRODUCT: {
-        float acc = 0.0f;
-        for (size_t i = 0; i < dim; ++i) acc += q[i] * (mn[i] + sc[i] * (float)code[i]);
-        return -acc;
+    const uint8_t *codes[64];
+    for (size_t at = 0; at < n; at += 64) {
+        size_t m = n - at < 64 ? n - at : 64;
+        for (size_t k = 0; k < m; ++k) codes[k] = ((const Sq8Code *)e[at + k]->payload)->code;
+        if (c->qcode) c->full(c->qcode, c->units[dim], codes, m, dim, out + at);
+        else c->kernel(c->units, c->units + dim, codes, m, dim, out + at);
     }
-    case GV_DISTANCE_COSINE: {
-        float dot = 0.0f, nv = 0.0f;
-        for (size_t i = 0; i < dim; ++i) {
-            float v = mn[i] + sc[i] * (float)code[i];
-            dot += q[i] * v;
-            nv += v * v;
-        }
-        if (c->qnorm == 0.0f || nv == 0.0f) return 1.0f;
-        return 1.0f - dot / (c->qnorm * sqrtf(nv));
-    }
-    case GV_DISTANCE_MANHATTAN: {
-        float acc = 0.0f;
-        for (size_t i = 0; i < dim; ++i) acc += fabsf(q[i] - (mn[i] + sc[i] * (float)code[i]));
-        return acc;
-    }
-    default:
-        for (size_t i = 0; i < dim; ++i) c->scratch[i] = mn[i] + sc[i] * (float)code[i];
-        return gv_distance_raw(q, c->scratch, dim, c->dt);
+    for (size_t k = 0; k < n; ++k) {
+        float l2 = out[k] + c->base, norm2 = ((const Sq8Code *)e[k]->payload)->norm2;
+        float dot = 0.5f * (c->qnorm2 + norm2 - l2);
+        if (c->dt == GV_DISTANCE_EUCLIDEAN) out[k] = sqrtf(l2);
+        else if (c->dt == GV_DISTANCE_DOT_PRODUCT) out[k] = -dot;
+        else out[k] = c->qnorm2 > 0.0f && norm2 > 0.0f ? 1.0f - dot / sqrtf(c->qnorm2 * norm2) : 1.0f;
     }
 }
 
@@ -138,6 +175,7 @@ void *ivfsq8_create(size_t dimension, const GV_IVFSQ8Config *config) {
         gv_free(idx);
         return NULL;
     }
+    idx->set.code_size = (sizeof(Sq8Code) + dimension + sizeof(float) - 1) & ~(sizeof(float) - 1);
     idx->config.nprobe = ivf_resolve_nprobe(idx->config.nprobe, idx->config.nlist);
     return idx;
 }
@@ -159,7 +197,7 @@ int ivfsq8_train(void *index, const float *data, size_t count) {
     if (rc == 0) {
         for (size_t c = 0; c < nlist; ++c) {
             GV_IVFEntryList *l = &idx->set.lists[c];
-            for (size_t j = 0; j < l->size; ++j) ivfsq8_encode(idx, l->items[j].vector->data, l->items[j].payload);
+            for (size_t j = 0; j < l->size; ++j) ivfsq8_fill(idx, l->items[j].vector->data, (Sq8Code *)l->items[j].payload);
         }
         idx->trained = 1;
     }
@@ -172,7 +210,7 @@ int ivfsq8_insert(void *index, GV_Vector *vector) {
     if (!index || !vector || !vector->data) return -1;
     GV_IVFSQ8Index *idx = (GV_IVFSQ8Index *)index;
     if (!idx->trained || vector->dimension != idx->set.dim) return -1;
-    uint8_t *code = ivfsq8_code_new(idx, vector->data);
+    Sq8Code *code = ivfsq8_code_new(idx, vector->data);
     if (!code) return -1;
     size_t list = ivf_set_assign(&idx->set, idx->set.centroids, vector->data);
     if (ivf_set_add(&idx->set, list, vector, code, idx->set.next_id, 0) != 0) {
@@ -189,15 +227,11 @@ int ivfsq8_search(void *index, const GV_Vector *query, size_t k,
     GV_IVFSQ8Index *idx = (GV_IVFSQ8Index *)index;
     if (!idx->trained || query->dimension != idx->set.dim) return -1;
     if (k == 0 || idx->set.live == 0) return 0;
-    Sq8Query c = {.idx = idx, .q = query->data, .dt = distance_type};
-    float qn = 0.0f;
-    for (size_t i = 0; i < idx->set.dim; ++i) qn += query->data[i] * query->data[i];
-    c.qnorm = sqrtf(qn);
-    c.scratch = (float *)gv_alloc(idx->set.dim * sizeof(float));
-    if (!c.scratch) return -1;
+    Sq8Query c;
+    if (ivfsq8_query_init(&c, idx, query->data, distance_type, idx->config.default_rerank > 0) != 0) return -1;
     int n = ivf_set_search(&idx->set, query->data, k, idx->config.nprobe, idx->config.default_rerank,
                            distance_type, filter_key, filter_value, ivfsq8_approx, &c, results);
-    gv_free(c.scratch);
+    gv_free(c.units);
     return n;
 }
 
@@ -256,7 +290,7 @@ int ivfsq8_update(void *index, size_t entry_index, const float *new_data, size_t
     if (ivf_set_move(&idx->set, entry_index, target) != 0) return -1;
     e = ivf_set_find(&idx->set, entry_index, NULL);
     memcpy(e->vector->data, new_data, dimension * sizeof(float));
-    ivfsq8_encode(idx, new_data, (uint8_t *)e->payload);
+    ivfsq8_fill(idx, new_data, (Sq8Code *)e->payload);
     return 0;
 }
 
@@ -300,16 +334,17 @@ static int ivfsq8_read_scalar_template(FILE *in, GV_ScalarQuantVector **out) {
 /** @brief Write an entry's code bytes. */
 static int ivfsq8_payload_write(void *ctx, FILE *out, const GV_IVFEntry *e) {
     size_t dim = *(const size_t *)ctx;
-    return fwrite(e->payload, 1, dim, out) == dim ? 0 : -1;
+    return fwrite(((const Sq8Code *)e->payload)->code, 1, dim, out) == dim ? 0 : -1;
 }
 
 /** @brief Read an entry's code bytes. */
 static int ivfsq8_payload_read(void *ctx, FILE *in, const float *data, void **payload) {
     (void)data;
-    size_t dim = *(const size_t *)ctx;
-    uint8_t *code = (uint8_t *)gv_alloc(dim);
+    const GV_IVFSQ8Index *idx = (const GV_IVFSQ8Index *)ctx;
+    Sq8Code *code = (Sq8Code *)gv_alloc(idx->set.code_size);
     if (!code) return -1;
-    if (fread(code, 1, dim, in) != dim) { gv_free(code); return -1; }
+    if (fread(code->code, 1, idx->set.dim, in) != idx->set.dim) { gv_free(code); return -1; }
+    ivfsq8_set_norm(idx, code);
     *payload = code;
     return 0;
 }
@@ -369,8 +404,7 @@ int ivfsq8_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) 
         }
         idx->trained = 1;
     }
-    size_t dim = file_dim;
-    if (ivf_set_load_lists(&idx->set, in, trained ? ivfsq8_payload_read : NULL, &dim) != 0) goto fail;
+    if (ivf_set_load_lists(&idx->set, in, trained ? ivfsq8_payload_read : NULL, idx) != 0) goto fail;
     if (!trained && idx->set.next_id > 0) goto fail;
     if ((size_t)next_id > idx->set.next_id) idx->set.next_id = next_id;
     *index_ptr = idx;
