@@ -1496,6 +1496,43 @@ const SIM_MAX_ITERS = 250;
 const SIM_GE_MAX_ITERS = 200;
 const SIM_NODE_MARGIN = 24;
 
+/** Move @p nodes by one tick of repulsion, springs along the [node, node] @p links and gravity to the middle of w x h. */
+function stepForces(nodes, links, repulsion, iter, w, h) {
+  const alpha = Math.max(0.001, 0.3 * Math.pow(0.99, iter));
+  for (let i = 0; i < nodes.length; i++)
+    for (let j = i + 1; j < nodes.length; j++) {
+      const dx = nodes[j].x - nodes[i].x,
+        dy = nodes[j].y - nodes[i].y;
+      const dist = Math.hypot(dx, dy) || 1,
+        f = (repulsion / (dist * dist)) * alpha;
+      nodes[i].vx -= (dx / dist) * f;
+      nodes[i].vy -= (dy / dist) * f;
+      nodes[j].vx += (dx / dist) * f;
+      nodes[j].vy += (dy / dist) * f;
+    }
+  for (const [a, b] of links) {
+    if (!a || !b) continue;
+    const dx = b.x - a.x,
+      dy = b.y - a.y,
+      dist = Math.hypot(dx, dy) || 1,
+      f = (dist - SIM_SPRING_LEN) * SIM_SPRING_K * alpha;
+    a.vx += (dx / dist) * f;
+    a.vy += (dy / dist) * f;
+    b.vx -= (dx / dist) * f;
+    b.vy -= (dy / dist) * f;
+  }
+  for (const n of nodes) {
+    n.vx += (w / 2 - n.x) * SIM_GRAVITY * alpha;
+    n.vy += (h / 2 - n.y) * SIM_GRAVITY * alpha;
+    n.vx *= SIM_DAMPING;
+    n.vy *= SIM_DAMPING;
+    n.x += n.vx;
+    n.y += n.vy;
+    n.x = Math.max(SIM_NODE_MARGIN, Math.min(w - SIM_NODE_MARGIN, n.x));
+    n.y = Math.max(SIM_NODE_MARGIN, Math.min(h - SIM_NODE_MARGIN, n.y));
+  }
+}
+
 function simGraph() {
   const canvas = document.getElementById("graph-canvas");
   const [w, h] = canvasBox(canvas, 460),
@@ -1584,41 +1621,8 @@ function simGraph() {
   }
 
   function tick() {
-    const alpha = Math.max(0.001, 0.3 * Math.pow(0.99, iter));
-    for (let i = 0; i < graphNodes.length; i++)
-      for (let j = i + 1; j < graphNodes.length; j++) {
-        const dx = graphNodes[j].x - graphNodes[i].x,
-          dy = graphNodes[j].y - graphNodes[i].y;
-        const dist = Math.hypot(dx, dy) || 1,
-          f = (SIM_REPULSION / (dist * dist)) * alpha;
-        graphNodes[i].vx -= (dx / dist) * f;
-        graphNodes[i].vy -= (dy / dist) * f;
-        graphNodes[j].vx += (dx / dist) * f;
-        graphNodes[j].vy += (dy / dist) * f;
-      }
-    for (const e of graphEdges) {
-      const a = graphNodes.find((n) => n.id === e.from),
-        b = graphNodes.find((n) => n.id === e.to);
-      if (!a || !b) continue;
-      const dx = b.x - a.x,
-        dy = b.y - a.y,
-        dist = Math.hypot(dx, dy) || 1,
-        f = (dist - SIM_SPRING_LEN) * SIM_SPRING_K * alpha;
-      a.vx += (dx / dist) * f;
-      a.vy += (dy / dist) * f;
-      b.vx -= (dx / dist) * f;
-      b.vy -= (dy / dist) * f;
-    }
-    for (const n of graphNodes) {
-      n.vx += (w / 2 - n.x) * SIM_GRAVITY * alpha;
-      n.vy += (h / 2 - n.y) * SIM_GRAVITY * alpha;
-      n.vx *= SIM_DAMPING;
-      n.vy *= SIM_DAMPING;
-      n.x += n.vx;
-      n.y += n.vy;
-      n.x = Math.max(SIM_NODE_MARGIN, Math.min(w - SIM_NODE_MARGIN, n.x));
-      n.y = Math.max(SIM_NODE_MARGIN, Math.min(h - SIM_NODE_MARGIN, n.y));
-    }
+    const at = (id) => graphNodes.find((n) => n.id === id);
+    stepForces(graphNodes, graphEdges.map((e) => [at(e.from), at(e.to)]), SIM_REPULSION, iter, w, h);
     drawGraphFrame();
     iter++;
     if (iter < SIM_MAX_ITERS) graphAnim = requestAnimationFrame(tick);
@@ -1912,19 +1916,7 @@ function drawLineChart(canvas, data, opts = {}) {
   const mn = Math.min(0, ...vals),
     ax = niceAxis(Math.max(...vals) * 1.1 - mn),
     mx = mn + ax.max;
-  ctx.font = CHART_FONT;
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= ax.n; i++) {
-    const y = Math.round(pad.t + (ph * i) / ax.n) + 0.5;
-    ctx.strokeStyle = i === ax.n ? T.axis : T.grid;
-    ctx.beginPath();
-    ctx.moveTo(pad.l, y);
-    ctx.lineTo(pad.l + pw, y);
-    ctx.stroke();
-    ctx.fillStyle = T.ink3;
-    ctx.textAlign = "right";
-    ctx.fillText((mx - ax.step * i).toFixed(ax.digits), pad.l - 8, y + 4);
-  }
+  drawGrid(ctx, pad, pw, ph, ax, (i) => (mx - ax.step * i).toFixed(ax.digits));
   const slots = opts.spanSec && opts.intervalSec ? Math.round(opts.spanSec / opts.intervalSec) : data.length;
   const offset = Math.max(0, slots - data.length);
   const X = (i) => pad.l + (pw * (i + offset)) / Math.max(1, slots - 1);
@@ -2066,20 +2058,10 @@ function drawBars(canvas, labels, values, opts = {}) {
     ph = h - pad.t - pad.b;
   const ax = niceAxis(Math.max(...values) * 1.1),
     mx = ax.max;
-  ctx.font = CHART_FONT;
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= ax.n; i++) {
-    const y = Math.round(pad.t + (ph * i) / ax.n) + 0.5;
-    ctx.strokeStyle = i === ax.n ? T.axis : T.grid;
-    ctx.beginPath();
-    ctx.moveTo(pad.l, y);
-    ctx.lineTo(pad.l + pw, y);
-    ctx.stroke();
-    ctx.fillStyle = T.ink3;
-    ctx.textAlign = "right";
+  drawGrid(ctx, pad, pw, ph, ax, (i) => {
     const tv = mx - ax.step * i;
-    ctx.fillText(tv >= 1000 ? `${(tv / 1000).toFixed(1)}k` : tv.toFixed(ax.digits), pad.l - 8, y + 4);
-  }
+    return tv >= 1000 ? `${(tv / 1000).toFixed(1)}k` : tv.toFixed(ax.digits);
+  });
   const slot = pw / values.length,
     bw = Math.max(2, slot - 2);
   const hi = canvas._hoverIdx;
@@ -2121,6 +2103,23 @@ function drawBars(canvas, labels, values, opts = {}) {
       lines: opts.tip ? opts.tip(i) : [labels[i], String(values[i])],
     };
   };
+}
+
+/** Horizontal grid lines of @p ax from the top down, each with the text label(i) at its left. */
+function drawGrid(ctx, pad, pw, ph, ax, label) {
+  ctx.font = CHART_FONT;
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= ax.n; i++) {
+    const y = Math.round(pad.t + (ph * i) / ax.n) + 0.5;
+    ctx.strokeStyle = i === ax.n ? T.axis : T.grid;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, y);
+    ctx.lineTo(pad.l + pw, y);
+    ctx.stroke();
+    ctx.fillStyle = T.ink3;
+    ctx.textAlign = "right";
+    ctx.fillText(label(i), pad.l - 8, y + 4);
+  }
 }
 
 /** Axis from 0 to at least @p v in 3-5 round steps (1, 2, 2.5 or 5 x 10^k). */
@@ -2726,43 +2725,8 @@ function simGraphExplorer() {
   }
 
   function tick() {
-    const alpha = Math.max(0.001, 0.3 * Math.pow(0.99, iter));
-    for (let i = 0; i < geNodes.length; i++)
-      for (let j = i + 1; j < geNodes.length; j++) {
-        const dx = geNodes[j].x - geNodes[i].x,
-          dy = geNodes[j].y - geNodes[i].y;
-        const dist = Math.hypot(dx, dy) || 1,
-          f = (SIM_GE_REPULSION / (dist * dist)) * alpha;
-        geNodes[i].vx -= (dx / dist) * f;
-        geNodes[i].vy -= (dy / dist) * f;
-        geNodes[j].vx += (dx / dist) * f;
-        geNodes[j].vy += (dy / dist) * f;
-      }
-    for (const e of geEdges) {
-      const ai = idMap.get(e.source),
-        bi = idMap.get(e.target);
-      if (ai == null || bi == null) continue;
-      const a = geNodes[ai],
-        b = geNodes[bi];
-      const dx = b.x - a.x,
-        dy = b.y - a.y,
-        dist = Math.hypot(dx, dy) || 1,
-        f = (dist - SIM_SPRING_LEN) * SIM_SPRING_K * alpha;
-      a.vx += (dx / dist) * f;
-      a.vy += (dy / dist) * f;
-      b.vx -= (dx / dist) * f;
-      b.vy -= (dy / dist) * f;
-    }
-    for (const n of geNodes) {
-      n.vx += (w / 2 - n.x) * SIM_GRAVITY * alpha;
-      n.vy += (h / 2 - n.y) * SIM_GRAVITY * alpha;
-      n.vx *= SIM_DAMPING;
-      n.vy *= SIM_DAMPING;
-      n.x += n.vx;
-      n.y += n.vy;
-      n.x = Math.max(SIM_NODE_MARGIN, Math.min(w - SIM_NODE_MARGIN, n.x));
-      n.y = Math.max(SIM_NODE_MARGIN, Math.min(h - SIM_NODE_MARGIN, n.y));
-    }
+    const at = (id) => geNodes[idMap.get(id)];
+    stepForces(geNodes, geEdges.map((e) => [at(e.source), at(e.target)]), SIM_GE_REPULSION, iter, w, h);
     draw();
     iter++;
     if (iter < SIM_GE_MAX_ITERS) geAnim = requestAnimationFrame(tick);
