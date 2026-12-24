@@ -1,0 +1,63 @@
+"""Memory that C still uses must outlive the Python call or object that made it.
+
+Snippets that can crash the interpreter run in a child process whose freed memory is overwritten.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import textwrap
+import unittest
+
+import gigavector as gv
+
+_PRELUDE = """
+import gc, socket, sys, time
+import gigavector as gv
+
+def database(rows=4):
+    db = gv.Database.open(None, dimension=3, index=gv.IndexType.FLAT)
+    for i in range(rows):
+        db.add_vector([1.0, float(i), 0.0], {"color_name_of_row": "red" if i % 2 else "blue"})
+    return db
+
+def refused(call, *args):
+    try:
+        call(*args)
+    except (RuntimeError, ValueError):
+        return
+    raise SystemExit(f"{call} worked on closed memory")
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+"""
+
+
+def setUpModule() -> None:
+    if sys.platform == "win32":
+        raise unittest.SkipTest("subsystem CFFI bindings need Windows-native validation (cross-DLL heap)")
+
+
+class LifetimeCase(unittest.TestCase):
+    def survive(self, snippet: str) -> None:
+        """Run ``snippet`` in a child process; it must exit cleanly."""
+        env = dict(os.environ, GV_ALLOC="libc", PYTHONMALLOC="malloc", MALLOC_PERTURB_="85", MallocScribble="1",
+                   PYTHONFAULTHANDLER="1")
+        done = subprocess.run([sys.executable, "-c", _PRELUDE + textwrap.dedent(snippet)], env=env,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+
+
+class TestMigration(LifetimeCase):
+    def test_source_outlives_init(self) -> None:
+        mig = gv.Migration([[1.0, 2.0]] * 8, 2, gv.IndexType.FLAT)
+        self.assertEqual(list(mig._source), [1.0, 2.0] * 8)
+        mig.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

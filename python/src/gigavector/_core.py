@@ -5721,9 +5721,9 @@ class Migration(_AutoClose):
     def __init__(self, source_data: list[list[float]], dimension: int,
                  new_index_type: IndexType, config=None):
         self._mig = ffi.NULL
-        arr = _float_rows(source_data, dimension) if len(source_data) else ffi.NULL
+        self._source = _float_rows(source_data, dimension) if len(source_data) else ffi.NULL
         cfg_ptr = ffi.NULL
-        self._mig = lib.gv_migration_start(arr, len(source_data), dimension,
+        self._mig = lib.gv_migration_start(self._source, len(source_data), dimension,
                                              int(new_index_type), cfg_ptr)
         if self._mig == ffi.NULL:
             raise RuntimeError("Failed to start migration")
