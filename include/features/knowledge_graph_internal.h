@@ -41,6 +41,7 @@ typedef struct KG_RelationExt {
 typedef struct KG_IndexEntry {
     uint64_t               key;
     KG_IdList              list;
+    int                    mixed;   /**< Predicates: two texts with this hash have shared the list. */
     struct KG_IndexEntry  *next;
 } KG_IndexEntry;
 
@@ -107,6 +108,8 @@ KG_EntityExt *kg_entity_ext(const GV_KnowledgeGraph *kg, uint64_t entity_id);
 KG_RelationExt *kg_relation_ext(const GV_KnowledgeGraph *kg, uint64_t relation_id);
 KG_EntityExt *kg_entity_ext_ensure(NodeEntry *ne);
 KG_RelationExt *kg_relation_ext_ensure(EdgeEntry *ee);
+/** Text all relations of predicate entry @p e share, or NULL when only the relations tell. */
+const char *kg_predicate_text(const GV_KnowledgeGraph *kg, const KG_IndexEntry *e);
 KG_IndexEntry *kg_index_find(KG_IndexEntry **table, size_t buckets, uint64_t key);
 int kg_embedding_set(GV_KnowledgeGraph *kg, KG_EntityExt *x, const float *emb, size_t dim);
 const float *kg_embedding_get(const GV_KnowledgeGraph *kg, uint64_t entity_id);
@@ -159,6 +162,8 @@ int kg_for_each_hop_locked(const GV_KnowledgeGraph *kg, uint64_t entity_id, int 
 size_t kg_entity_count_locked(const GV_KnowledgeGraph *kg);
 size_t kg_name_count_locked(const GV_KnowledgeGraph *kg, const char *name);
 size_t kg_type_count_locked(const GV_KnowledgeGraph *kg, const char *type);
+/** Relations with predicate @p pred; all when it is NULL. */
+size_t kg_predicate_count_locked(const GV_KnowledgeGraph *kg, const char *pred);
 /** Candidate count for an indexed key=value, or -1 when @p key is not indexed. */
 long kg_prop_index_count_locked(const GV_KnowledgeGraph *kg, const char *key, const char *value);
 size_t kg_find_entities_by_name_locked(const GV_KnowledgeGraph *kg, const char *name,

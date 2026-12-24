@@ -754,8 +754,13 @@ static size_t kg_each_predicate(const GV_KnowledgeGraph *kg,
     size_t distinct = 0;
     for (size_t b = 0; b < kg->rel_bucket_count; b++) {
         for (KG_IndexEntry *e = kg->predicate_index[b]; e; e = e->next) {
-            const char *seen[8];
+            const char *seen[8], *only = kg_predicate_text(kg, e);
             size_t ns = 0;
+            if (only) {
+                distinct++;
+                if (fn && fn(ctx, only)) return distinct;
+                continue;
+            }
             for (size_t i = 0; i < e->list.count; i++) {
                 EdgeEntry *ee = gdb_find_edge_entry(kg->g, e->list.ids[i]);
                 if (!ee) continue;

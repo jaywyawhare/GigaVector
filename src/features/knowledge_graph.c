@@ -64,6 +64,25 @@ KG_IndexEntry *kg_index_find(KG_IndexEntry **table, size_t buckets, uint64_t key
     return NULL;
 }
 
+const char *kg_predicate_text(const GV_KnowledgeGraph *kg, const KG_IndexEntry *e) {
+    EdgeEntry *ee = e->mixed || e->list.count == 0 ? NULL : gdb_find_edge_entry(kg->g, e->list.ids[0]);
+    return ee ? ee->edge.label : NULL;
+}
+
+size_t kg_predicate_count_locked(const GV_KnowledgeGraph *kg, const char *pred) {
+    if (!kg) return 0;
+    if (!pred) return kg->g->edge_count;
+    KG_IndexEntry *e = kg_index_find(kg->predicate_index, kg->rel_bucket_count, kg_hash_string(pred));
+    const char *text = e ? kg_predicate_text(kg, e) : NULL;
+    if (text) return strcmp(text, pred) == 0 ? e->list.count : 0;
+    size_t n = 0;
+    for (size_t i = 0; e && i < e->list.count; i++) {
+        EdgeEntry *ee = gdb_find_edge_entry(kg->g, e->list.ids[i]);
+        n += ee && strcmp(ee->edge.label, pred) == 0;
+    }
+    return n;
+}
+
 static void kg_index_add(KG_IndexEntry **table, size_t buckets, uint64_t key, uint64_t id) {
     KG_IndexEntry *e = kg_index_find(table, buckets, key);
     if (!e) {
@@ -155,6 +174,11 @@ static void kg_relation_index(GV_KnowledgeGraph *kg, const GV_GraphEdge *e, int 
     uint64_t ph = kg_hash_string(e->label ? e->label : "");
     GV_GraphProp *cp = gdb_prop_find(e->properties, "chunk_id");
     void (*update)(KG_IndexEntry **, size_t, uint64_t, uint64_t) = add ? kg_index_add : kg_index_remove;
+    if (add) {
+        KG_IndexEntry *same = kg_index_find(kg->predicate_index, kg->rel_bucket_count, ph);
+        const char *text = same && same->list.count ? kg_predicate_text(kg, same) : NULL;
+        if (text && strcmp(text, e->label ? e->label : "") != 0) same->mixed = 1;
+    }
     update(kg->predicate_index, kg->rel_bucket_count, ph, e->edge_id);
     if (cp && cp->value.type != GV_PROP_NULL)
         update(kg->chunk_index, kg->rel_bucket_count, kg_prop_hash(cp->value), e->edge_id);

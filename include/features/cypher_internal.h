@@ -205,6 +205,10 @@ char *cy_fmt_num(double v);
 const char *cy_ref(const Opd *o, const Row *row, int *found);
 char *cy_val_of(const Opd *o, const Row *row);
 char *cy_finalize(char *v);
+/** Whether @p s is the text of a list. */
+int cy_is_list(const char *s);
+/** Elements of the list text @p s; none when it is no list or memory runs out. */
+CyTexts cy_list_split(const char *s);
 char *cy_list_encode(char *const *elems, size_t n);
 char *cy_path_encode(char *const *nodes, size_t nn, char *const *rels, size_t nr);
 int cy_eval_expr(const Expr *e, const Row *row);

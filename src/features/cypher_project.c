@@ -209,7 +209,8 @@ int cy_proj_counts_matches(const CyProj *p, const CyMatch *req) {
         for (size_t k = 0; k < req->npat; k++)
             for (size_t j = 0; j < req->pats[k].nn; j++) {
                 const char *v = req->pats[k].node[j].var;
-                bound |= v && strcmp(v, it->opd.var) == 0;
+                const char *r = j + 1 < req->pats[k].nn ? req->pats[k].rel[j].var : NULL;
+                bound |= (v && strcmp(v, it->opd.var) == 0) || (r && strcmp(r, it->opd.var) == 0);
             }
         if (!bound) return 0;
     }

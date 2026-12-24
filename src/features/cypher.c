@@ -217,7 +217,7 @@ int cy_val_cmp(const CyVal *a, const CyVal *b) {
     return r == 0 ? 0 : nx != ny ? nx - ny : r < 0 ? -1 : 1;
 }
 
-static int cy_is_list(const char *s) { return s && s[0] == CY_LTAG; }
+int cy_is_list(const char *s) { return s && s[0] == CY_LTAG; }
 char *cy_list_encode(char *const *elems, size_t n) {
     /* cppcheck-suppress uninitvar */
     size_t len = 1;
@@ -231,8 +231,7 @@ char *cy_list_encode(char *const *elems, size_t n) {
 /** @brief @p v as a count of at most @p max. */
 static size_t cut_count(double v, size_t max) { return !(v > 0) ? 0 : v >= (double)max ? max : (size_t)v; }
 
-/** @brief Elements of the list text @p s; none when it is no list or memory runs out. */
-static CyTexts list_split(const char *s) {
+CyTexts cy_list_split(const char *s) {
     CyTexts e = {0};
     if (!cy_is_list(s) || s[1] == 0) return e;
     for (const char *p = s + 1;;) {
@@ -441,7 +440,7 @@ static const Opd **chain_ops(const Opd *o, const Opd *few[CY_CHAIN_FEW], size_t 
 static char *element_text(char *lv, char *iv) {
     if (cy_is_map(lv)) { char *r = cy_map_get(lv, iv); gv_free(lv); gv_free(iv); return r; }
     double di = 0; cy_is_num(iv, &di); gv_free(iv);
-    CyTexts e = list_split(lv);
+    CyTexts e = cy_list_split(lv);
     if (di < 0) di += (double)e.n;
     size_t idx = di > -1 ? cut_count(di, e.n) : e.n;
     char *r = gv_dup_cstr(idx < e.n ? e.v[idx] : "");
@@ -511,7 +510,7 @@ char *cy_val_of(const Opd *o, const Row *row) {
         }
         case OPD_LISTCOMP: {
             char *lv = cy_val_of(o->lclist, row);
-            CyTexts e = list_split(lv), out = {0};
+            CyTexts e = cy_list_split(lv), out = {0};
             gv_free(lv);
             for (size_t i = 0; i < e.n; i++) {
                 Row tmp = cy_row_copy(row); (void)cy_row_bind_val(&tmp, o->lcvar, e.v[i]);
@@ -542,7 +541,7 @@ char *cy_val_of(const Opd *o, const Row *row) {
             if (o->lcproj && o->var && strcasecmp(fn, "reduce") == 0) {
                 char *acc = cy_val_of(o->l, row);
                 char *lv = cy_val_of(o->lclist, row);
-                CyTexts e = list_split(lv);
+                CyTexts e = cy_list_split(lv);
                 gv_free(lv);
                 for (size_t i = 0; i < e.n; i++) {
                     Row tmp = cy_row_copy(row);
@@ -592,7 +591,7 @@ char *cy_val_of(const Opd *o, const Row *row) {
                 cy_texts_free(&el);
             }
             else if (strcasecmp(fn, "head") == 0 || strcasecmp(fn, "last") == 0) {
-                CyTexts e = list_split(a0);
+                CyTexts e = cy_list_split(a0);
                 res = gv_dup_cstr(!e.n ? "" : tolower((unsigned char)fn[0]) == 'h' ? e.v[0] : e.v[e.n - 1]);
                 cy_texts_free(&e);
             }
@@ -769,7 +768,7 @@ static int list_pred_fn(const Opd *o) {
 /** @brief any, all, none or single (var IN list WHERE condition), null when the elements with a null condition decide. */
 static CyVal list_pred(const Opd *o, const Row *row) {
     char *lv = cy_val_of(o->lclist, row);
-    CyTexts e = list_split(lv);
+    CyTexts e = cy_list_split(lv);
     size_t yes = 0, no = 0;
     gv_free(lv);
     for (size_t i = 0; i < e.n; i++) {
@@ -891,7 +890,7 @@ static int eval_in(const CyVal *a, const CyVal *b) {
     const char *text = b->t == CT_STR ? b->s : NULL;
     if (b->t == CT_NULL) return -1;
     if (!cy_is_list(text)) return a->t == CT_NULL ? -1 : cy_val_cmp(a, b) == 0;
-    CyTexts el = list_split(text);
+    CyTexts el = cy_list_split(text);
     int res = el.n > 0 && a->t == CT_NULL ? -1 : 0;
     for (size_t i = 0; i < el.n && a->t != CT_NULL && res != 1; i++) {
         CyVal v = cv_ref(el.v[i]);
@@ -1121,7 +1120,7 @@ static int clause_unwind(Exec *x) {
     RowSet next = {0};
     for (size_t i = 0; i < x->rows.n && !cy_failed(); i++) {
         char *text = cy_val_of(&list, &x->rows.r[i]);
-        CyTexts el = list_split(text);
+        CyTexts el = cy_list_split(text);
         int scalar = text && text[0] && !cy_is_list(text);
         Row row = cy_row_copy(&x->rows.r[i]);
         for (size_t k = 0; k < (scalar ? 1 : el.n); k++) {
@@ -1377,7 +1376,7 @@ static int clause_foreach(Exec *x) {
     if (rc == 0 && cy_failed()) rc = -1;
     for (size_t i = 0; rc == 0 && i < x->rows.n; i++) {
         char *text = cy_val_of(&list, &x->rows.r[i]);
-        CyTexts el = list_split(text);
+        CyTexts el = cy_list_split(text);
         for (size_t k = 0; k < el.n; k++) {
             Row sym = cy_row_copy(&x->rows.r[i]);
             if (rc == 0) rc = cy_failed() || cy_row_bind_val(&sym, var, el.v[k]) != 0 ? -1 : create ? create_pattern(x, &p, &sym) : apply_sets(x, &sym, sets, ns);

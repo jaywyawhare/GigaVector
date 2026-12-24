@@ -483,10 +483,69 @@ static int test_dense_varlen(void) {
     return 0;
 }
 
+/** @brief Fill the expected rows with the answer to @p q; 0 or -1. */
+static int want_answer(GV_CypherEngine *cy, const char *q) {
+    GV_CypherResult r;
+    if (cypher_execute(cy, q, &r) != 0) { fprintf(stderr, "error: %s: %s\n", q, cypher_last_error(cy)); return -1; }
+    for (size_t i = 0; i < r.row_count; i++) {
+        char row[256] = "";
+        for (size_t c = 0; c < r.column_count; c++)
+            snprintf(row + strlen(row), sizeof(row) - strlen(row), "%s%s", c ? " " : "", r.column_values[i * r.column_count + c]);
+        want(row);
+    }
+    cypher_free_result(&r);
+    return 0;
+}
+
+/** @brief Entities looked up by id, list or alternative, and counts the graph keeps, equal what a scan finds. */
+static int test_lookup_matches_scan(void) {
+    static const char *const conds[] = {
+        "id(a) = 7", "7 = id(a)", "id(a) = 7.5", "id(a) = 9999", "id(a) = null", "id(a) = $id", "id(a) IN [3, 5, 3, 900, null]", "id(a) IN []",
+        "id(a) IN $ids", "id(a) = 3 OR id(a) = 4", "id(a) = 3 OR a.age = '4'", "a.name IN ['n1', 'n4', 'nope', 'n1']", "a.name = 'n1' OR a.name = 'n9'",
+        "a.name = 'n1' OR (a.grp = 'g1' AND id(a) IN [2, 6, 8])", "a.grp IN ['g0', 'g2']", "a.grp = 'g0' OR a.name IN ['n3', '7']",
+        "a.name IN ['n1', 7]", "NOT id(a) = 7", "id(a) = 7 AND id(a) = 8", "id(a) IN [1, 2, 3, 4] AND a.name IN ['n2', 'n3', 'n20']",
+        "a.name = 'n1' OR b.name = 'n2'", "id(a) = 5 OR id(b) = 6", "id(a) = id(b)", "id(b) = 6", "id(r) = 6", "id(a) = '7'", "a.name = ['n1']"
+    };
+    static const char *const heads[] = { "MATCH (a)-[r]->(b)", "MATCH (a:P)-[r:X]-(b)", "MATCH (b), (a:Q)-[r]->(b)" };
+    static const char *const counted[] = {
+        "(a)", "(a:P)", "(a:Nope)", "()-[r]->()", "(a)<-[r]-(b)", "()-[r:X]->()", "()-[r:X|Y]->()", "()-[r:None]->()", "(a)-[r]->(a)", "(a)-[r]-(b)",
+        "(a:P)-[r]->()", "(a), (b:Q)", "(a), ()-[r]->()", "(a {name:'n1'}), (b)", "()-[r]->(), ()-[s]->()", "(a)-[r]->(b)-[s]->(c)"
+    };
+    Ref ref;
+    char q[512];
+    GV_KnowledgeGraph *kg = build(&ref, MAXN, MAXE);
+    ASSERT(kg != NULL, "graph");
+    GV_CypherEngine *cy = cypher_create(kg);
+    ASSERT(cy && cypher_set_parameter(cy, "id", "11") == 0 && cypher_set_parameter(cy, "ids", "\x02" "2\x1f" "12\x1f" "x") == 0, "engine");
+    for (int round = 0; round < 3; round++) {
+        for (size_t h = 0; h < sizeof(heads) / sizeof(*heads); h++)
+            for (size_t c = 0; c < sizeof(conds) / sizeof(*conds); c++) {
+                snprintf(q, sizeof(q), "%s WHERE (%s) OR 1 = 2 RETURN a.name, r.w, b.name", heads[h], conds[c]);
+                ASSERT(want_answer(cy, q) == 0, "scan");
+                snprintf(q, sizeof(q), "%s WHERE %s RETURN a.name, r.w, b.name", heads[h], conds[c]);
+                ASSERT(check(cy, q, 0) == 0, "lookup");
+            }
+        for (size_t c = 0; c < sizeof(counted) / sizeof(*counted); c++) {
+            snprintf(q, sizeof(q), "UNWIND [1, 2] AS u MATCH %s WHERE 1 = 1 RETURN count(*)", counted[c]);
+            ASSERT(want_answer(cy, q) == 0, "count by scan");
+            snprintf(q, sizeof(q), "UNWIND [1, 2] AS u MATCH %s RETURN count(*)", counted[c]);
+            ASSERT(check(cy, q, 0) == 0, "count");
+        }
+        ASSERT(want_answer(cy, "MATCH ()-[r:X]->() WHERE 1 = 1 RETURN count(r)") == 0 && check(cy, "MATCH ()-[r:X]->() RETURN count(r)", 0) == 0,
+               "count of a relationship");
+        if (round == 0) ASSERT(kg_create_prop_index(kg, "grp") == 0 && kg_create_prop_index(kg, "age") == 0, "index");
+        if (round == 1) ASSERT(kg_remove_entity(kg, 4) == 0 && kg_remove_entity(kg, 7) == 0, "remove");
+    }
+    cypher_destroy(cy);
+    kg_destroy(kg);
+    return 0;
+}
+
 int main(void) {
     static const struct { const char *name; int (*fn)(void); } tests[] = {
         {"test_clauses", test_clauses},
         {"test_dense_varlen", test_dense_varlen},
+        {"test_lookup_matches_scan", test_lookup_matches_scan},
         {"test_reference", test_reference},
     };
     size_t passed = 0, n = sizeof(tests) / sizeof(tests[0]);

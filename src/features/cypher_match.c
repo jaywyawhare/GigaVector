@@ -9,6 +9,7 @@
 #include "core/utils.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CY_MAXCOND 32
@@ -28,6 +29,9 @@ typedef struct {
     size_t *end, nend, cend;
 } Reach;
 
+/** Candidate entities, ascending; @c known is 0 when nothing narrows them. */
+typedef struct { uint64_t *v; size_t n; int known; } Ids;
+
 /** One pattern of the clause being matched. */
 typedef struct {
     Pattern *p;
@@ -40,6 +44,7 @@ typedef struct {
     Hops hops[CY_MAXNODE];
     Reach reach[CY_MAXNODE];
     const char *seed_key[CY_MAXNODE], *seed_val[CY_MAXNODE];
+    Ids seed[CY_MAXNODE];
     char *list[CY_MAXNODE], *path;
 } Level;
 
@@ -55,7 +60,7 @@ typedef struct {
     int found, stop;
 } Run;
 
-typedef enum { CS_BOUND, CS_NAME, CS_PROP, CS_TYPE, CS_ALL } Source;
+typedef enum { CS_BOUND, CS_IDS, CS_NAME, CS_PROP, CS_TYPE, CS_ALL } Source;
 
 static void match_level(Run *m, size_t k, const Row *in);
 
@@ -145,6 +150,107 @@ static size_t probe_count(const GV_KnowledgeGraph *kg, const char *key, const ch
     return c < 0 ? SIZE_MAX : (size_t)c;
 }
 
+/** @brief Variable of `id(var)` or `var.prop`, with the property in @p prop, NULL for an id; NULL for anything else. */
+static const char *seed_var(const Opd *o, const char **prop) {
+    *prop = o->k == OPD_PROP ? o->prop : NULL;
+    if (o->k == OPD_PROP) return o->prop ? o->var : NULL;
+    if (o->k != OPD_FUNC || !o->fname || strcasecmp(o->fname, "id") != 0 || o->nargs != 1 || o->lclist) return NULL;
+    return o->args[0]->k == OPD_VAR ? o->args[0]->var : NULL;
+}
+
+/** @brief Add the entities whose @p prop, or id when that is NULL, may equal @p text; 0 when no index tells them. */
+static int seed_add(const Run *m, const char *prop, const char *text, Ids *out) {
+    double d;
+    size_t n = 1;
+    int num = cy_is_num(text, &d);
+    if (!prop && (!num || d < 0 || d >= 9e15 || d != (double)(uint64_t)d)) return 1;
+    if (prop) {
+        Source s;
+        if (!text[0] || num) return 0;
+        n = probe_count(m->kg, prop, text, &s);
+        if (n > kg_entity_count_locked(m->kg)) return 0;
+    }
+    uint64_t *v = (uint64_t *)gv_realloc(out->v, (out->n + n + 1) * sizeof(uint64_t));
+    if (!v) return 0;
+    out->v = v;
+    if (!prop) out->v[out->n++] = (uint64_t)d;
+    else if (strcmp(prop, KG_NAME_KEY) == 0) out->n += kg_find_entities_by_name_locked(m->kg, text, out->v + out->n, n);
+    else out->n += kg_find_entities_by_prop_locked(m->kg, prop, text, out->v + out->n, n);
+    return 1;
+}
+
+/** @brief Whether @p o has the same value for every row. */
+static int seed_const(const Opd *o) {
+    for (size_t i = 0; o->k == OPD_LIST && i < o->nargs; i++)
+        if (o->args[i]->k != OPD_LIT && o->args[i]->k != OPD_PARAM) return 0;
+    return o->k == OPD_LIT || o->k == OPD_PARAM || (o->k == OPD_LIST && !o->lclist && !o->l);
+}
+
+/** @brief Add to @p out every entity that @p var, which it sets when NULL, may be for @p e to hold; 0 when no index tells them. */
+static int seed_ids(const Run *m, const Expr *e, const char **var, Ids *out) {
+    if (e->k == EX_OR) return seed_ids(m, e->l, var, out) && seed_ids(m, e->r, var, out);
+    if (e->k == EX_AND) {
+        size_t n = out->n;
+        const char *was = *var;
+        if (seed_ids(m, e->l, var, out)) return 1;
+        out->n = n;
+        *var = was;
+        return seed_ids(m, e->r, var, out);
+    }
+    if (e->k != EX_CMP || (e->op != C_EQ && e->op != C_IN)) return 0;
+    const char *prop, *of = seed_var(&e->a, &prop);
+    const Opd *v = &e->b;
+    if (!of && e->op == C_EQ) {
+        of = seed_var(&e->b, &prop);
+        v = &e->a;
+    }
+    if (!of || (*var && strcmp(*var, of) != 0) || !seed_const(v)) return 0;
+    *var = of;
+    const Row none = {0};
+    CyVal val = cy_eval_val(v, &none);
+    char *text = val.t == CT_NULL ? NULL : cy_val_render(&val);
+    int ok = val.t == CT_NULL || (text && (e->op == C_IN || !cy_is_list(text)));
+    if (ok && cy_is_list(text)) {
+        CyTexts el = cy_list_split(text);
+        for (size_t i = 0; i < el.n && ok; i++) ok = !el.v[i][0] || seed_add(m, prop, el.v[i], out);
+        cy_texts_free(&el);
+    } else if (ok && text) {
+        ok = seed_add(m, prop, text, out);
+    }
+    gv_free(text);
+    cy_val_free(&val);
+    return ok;
+}
+
+/** @brief Look up the entities that an id, a list or alternatives in a condition leave for a pattern node. */
+static void find_seed_ids(Run *m) {
+    for (size_t c = 0; c < m->ncond; c++) {
+        const Expr *e = m->cond[c];
+        const char *var = NULL, *prop;
+        if (e->k == EX_CMP && e->op == C_EQ && seed_var(&e->a, &prop) && prop) continue;
+        Ids ids = {0};
+        ids.known = seed_ids(m, e, &var, &ids) && !cy_failed();
+        if (ids.known && ids.n > 1) {
+            size_t n = 1;
+            qsort(ids.v, ids.n, sizeof(*ids.v), gdb_u64_cmp);
+            for (size_t i = 1; i < ids.n; i++) if (ids.v[i] != ids.v[n - 1]) ids.v[n++] = ids.v[i];
+            ids.n = n;
+        }
+        for (size_t k = 0; k < m->req->npat && ids.known; k++) {
+            Level *l = &m->lv[k];
+            for (size_t i = 0; i < l->p->nn; i++) {
+                Ids *s = &l->seed[i];
+                if (!l->nvar[i] || strcmp(l->nvar[i], var) != 0 || (s->known && s->n <= ids.n)) continue;
+                uint64_t *v = (uint64_t *)gv_realloc(s->v, (ids.n + 1) * sizeof(uint64_t));
+                if (!v) continue;
+                if (ids.n) memcpy(v, ids.v, ids.n * sizeof(uint64_t));
+                *s = (Ids){v, ids.n, 1};
+            }
+        }
+        gv_free(ids.v);
+    }
+}
+
 /** @brief Cheapest source of candidates for pattern node @p i given @p in, with an upper bound on their number. */
 static size_t node_plan(const Run *m, const Level *l, size_t i, const Row *in, Source *src, const char **key, const char **val) {
     const Node *n = &l->p->node[i];
@@ -154,6 +260,10 @@ static size_t node_plan(const Run *m, const Level *l, size_t i, const Row *in, S
     if (n->label) {
         *src = CS_TYPE;
         best = kg_type_count_locked(m->kg, n->label);
+    }
+    if (l->seed[i].known && l->seed[i].n <= best) {
+        *src = CS_IDS;
+        best = l->seed[i].n;
     }
     for (size_t j = 0; j <= n->props.np; j++) {
         const char *k = j < n->props.np ? n->props.pk[j] : l->seed_key[i], *v = j < n->props.np ? n->props.pv[j] : l->seed_val[i];
@@ -651,11 +761,34 @@ static void match_step(Run *m, size_t k, size_t s) {
     }
 }
 
+/** @brief Set @p n to the matches of the last pattern @p k when the counts the graph keeps tell; 1, or 0 to match. */
+static int pattern_count(const Run *m, size_t k, const Row *in, size_t *n) {
+    const Level *l = &m->lv[k];
+    const Node *a = &l->p->node[0], *b = &l->p->node[1];
+    const Rel *r = &l->p->rel[0];
+    if (!m->req->count || k + 1 != m->req->npat || l->p->nn > 2 || a->props.np || a->nlabels > 1 || cy_row_find(in, l->nvar[0])) return 0;
+    for (size_t c = 0; c < m->ncond; c++) if (m->cond_level[c] >= k) return 0;
+    if (l->p->nn == 1) {
+        *n = a->label ? kg_type_count_locked(m->kg, a->label) : kg_entity_count_locked(m->kg);
+        return 1;
+    }
+    if (k > 0 || a->label || b->label || b->props.np || r->props.np || r->varlen || r->dir == 0 || r->ntypes > 1 ||
+        cy_row_find(in, l->nvar[1]) || cy_row_find(in, l->rvar[0]) || (l->nvar[0] && l->nvar[0] == l->nvar[1])) return 0;
+    *n = kg_predicate_count_locked(m->kg, r->ntypes ? r->type : NULL);
+    return 1;
+}
+
 /** @brief Match pattern @p k and those after it for the row @p in. */
 static void match_level(Run *m, size_t k, const Row *in) {
     if (k == m->req->npat) { match_done(m, in); return; }
     Level *l = &m->lv[k];
     Pattern *p = l->p;
+    size_t all;
+    if (pattern_count(m, k, in, &all)) {
+        *m->req->count += all;
+        if (all) m->found = 1;
+        return;
+    }
     l->row.n = 0;
     for (size_t i = 0; i < in->n; i++) if (cy_row_push(&l->row, in->b[i]) != 0) return;
     for (size_t i = 0; i < p->nn; i++) {
@@ -690,6 +823,9 @@ static void match_level(Run *m, size_t k, const Row *in) {
         const Bind *b = cy_row_find(in, l->nvar[start]);
         if (b->is_rel || b->is_val) return;
         one = b->id;
+    } else if (src == CS_IDS) {
+        ids = l->seed[start].v;
+        got = best;
     } else {
         ids = (uint64_t *)gv_alloc(best * sizeof(uint64_t));
         if (!ids) { m->q->oom = 1; return; }
@@ -707,7 +843,7 @@ static void match_level(Run *m, size_t k, const Row *in) {
         if (bind_node(m, l, start, ids[c], check) && (last || conds_hold(m, k, 1, &l->row))) match_step(m, k, 1);
         l->row.n = mark;
     }
-    if (ids != &one) gv_free(ids);
+    if (ids != &one && src != CS_IDS) gv_free(ids);
 }
 
 /** @brief Bind every variable of the clause that is not in @p row to null. */
@@ -739,6 +875,7 @@ int cy_match(const CyMatch *req, const Row *rows, size_t n) {
     split_conds(&m, req->where);
     memset(m.cond_level, CY_LATER, sizeof(m.cond_level));
     find_seeds(&m);
+    find_seed_ids(&m);
     for (size_t r = 0; r < n && !m.stop && !cy_failed(); r++) {
         m.found = 0;
         match_level(&m, 0, &rows[r]);
@@ -751,7 +888,7 @@ int cy_match(const CyMatch *req, const Row *rows, size_t n) {
     for (size_t k = 0; k < req->npat; k++) {
         Level *l = &m.lv[k];
         for (size_t i = 0; i < CY_MAXNODE; i++) {
-            gv_free(l->hops[i].v); gv_free(l->list[i]);
+            gv_free(l->hops[i].v); gv_free(l->list[i]); gv_free(l->seed[i].v);
             reach_free(&l->reach[i]);
         }
         gv_free(l->path);
