@@ -601,17 +601,17 @@ static int parse_memory_metadata(const GV_Metadata *meta_list, GV_MemoryMetadata
     return 0;
 }
 
-/** @brief Copy the content, id and parsed metadata of @p vec into @p out; fields it lacks stay as they are. */
+/** @brief Copy the content, id and parsed metadata of @p vec into @p out; fields it lacks are NULL. */
 static void memory_fill_result(const GV_Vector *vec, GV_MemoryResult *out) {
     const char *content = vector_get_metadata(vec, "content");
     const char *memory_id = vector_get_metadata(vec, "memory_id");
-    if (content) out->content = gv_dup_cstr(content);
-    if (memory_id) out->memory_id = gv_dup_cstr(memory_id);
+    out->content = content ? gv_dup_cstr(content) : NULL;
+    out->memory_id = memory_id ? gv_dup_cstr(memory_id) : NULL;
     GV_MemoryMetadata *meta = (GV_MemoryMetadata *)gv_calloc(1, sizeof(GV_MemoryMetadata));
     if (meta != NULL) {
         parse_memory_metadata(vec->metadata, meta);
-        out->metadata = meta;
     }
+    out->metadata = meta;
 }
 
 /** @brief Filter expression matching @p source exactly, after @p prefix; the caller frees it, NULL without memory. */

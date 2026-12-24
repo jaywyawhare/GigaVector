@@ -304,6 +304,33 @@ static int test_find_similar_high_threshold(void) {
     return 0;
 }
 
+static int test_merge_rows_without_content(void) {
+    GV_Database *db;
+    GV_MemoryLayer *layer = create_test_layer(&db);
+    ASSERT(layer != NULL, "memory layer creation");
+
+    const float vec[DIM] = {1.0f, 0.0f, 0.0f, 0.0f};
+    const char *key = "memory_id";
+    const char *ids[] = {"bare_1", "bare_2"};
+    for (int i = 0; i < 2; i++) {
+        ASSERT(db_add_vector_with_rich_metadata(db, vec, DIM, &key, &ids[i], 1) == 0, "add a row without content");
+    }
+
+    GV_MemoryResult got;
+    memset(&got, 0xA5, sizeof(got));
+    ASSERT(memory_get(layer, ids[0], &got) == 0, "get the row");
+    ASSERT(got.content == NULL, "missing content reads as NULL");
+    ASSERT(got.memory_id != NULL && strcmp(got.memory_id, ids[0]) == 0, "id");
+    memory_result_free(&got);
+
+    ASSERT(memory_merge(layer, ids[0], "missing") == NULL, "merge with a missing memory fails");
+    char *merged = memory_merge(layer, ids[0], ids[1]);
+    ASSERT(merged != NULL, "merge rows without content");
+    gv_free(merged);
+    cleanup(layer, db);
+    return 0;
+}
+
 int main(void) {
     int failed = 0;
     int passed = 0;
@@ -322,6 +349,7 @@ int main(void) {
         {"test_consolidate_pair",            test_consolidate_pair},
         {"test_memory_update_from_new",      test_memory_update_from_new},
         {"test_find_similar_high_threshold", test_find_similar_high_threshold},
+        {"test_merge_rows_without_content",  test_merge_rows_without_content},
     };
 
     int num_tests = (int)(sizeof(tests) / sizeof(tests[0]));
