@@ -32,22 +32,15 @@ typedef struct {
 } GV_EmbeddedResult;
 
 /**
- * @brief Initialize an embedded config with sensible defaults.
- *
- * Sets dimension=0, index_type=FLAT, max_vectors=0 (unlimited),
- * memory_limit_mb=64, mmap_storage=0, storage_path=NULL, quantize=0.
- * Caller must set dimension before calling embedded_open().
+ * @brief Set the defaults: index_type FLAT, max_vectors 0 (unlimited), memory_limit_mb 64, no mmap, no quantization.
+ * The caller must set dimension.
  *
  * @param config Config to initialize; must be non-NULL.
  */
 void embedded_config_init(GV_EmbeddedConfig *config);
 
 /**
- * @brief Open an embedded vector database.
- *
- * Creates an in-process, single-threaded vector store suitable for edge
- * devices, mobile, IoT, and embedded applications. No server, no threads,
- * no WAL -- minimal memory footprint by design.
+ * @brief Open an in-process vector store for one thread, without WAL.
  *
  * @param config Configuration; must be non-NULL with dimension > 0.
  * @return New database handle, or NULL on error.
@@ -73,10 +66,7 @@ void embedded_close(GV_EmbeddedDB *db);
 int embedded_add(GV_EmbeddedDB *db, const float *vector);
 
 /**
- * @brief Add a vector with a caller-chosen ID.
- *
- * If @p id exceeds the current capacity the storage is extended. Using an
- * ID that is already occupied overwrites the previous vector.
+ * @brief Add a vector under a chosen id, growing the storage; a used id is overwritten.
  *
  * @param db Database handle; must be non-NULL.
  * @param id Desired vector index.
@@ -158,10 +148,7 @@ int embedded_save(const GV_EmbeddedDB *db, const char *path);
 GV_EmbeddedDB *embedded_load(const char *path);
 
 /**
- * @brief Compact the database by removing deleted entries.
- *
- * Shifts remaining vectors into a contiguous block and rebuilds the
- * index. After compaction, vector indices may change.
+ * @brief Drop deleted entries and rebuild the index; vector indices may change.
  *
  * @param db Database handle; must be non-NULL.
  * @return 0 on success, -1 on error.

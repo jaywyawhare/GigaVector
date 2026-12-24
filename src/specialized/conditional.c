@@ -1,9 +1,6 @@
 /**
  * @file conditional.c
- * @brief CAS-style conditional mutation implementation.
- *
- * Provides compare-and-swap semantics for vector and metadata updates
- * with optimistic concurrency control via per-vector version tracking.
+ * @brief Mutations that apply only when conditions on version and metadata hold.
  */
 
 #define _POSIX_C_SOURCE 200809L

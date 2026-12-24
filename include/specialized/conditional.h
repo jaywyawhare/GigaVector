@@ -10,11 +10,7 @@ extern "C" {
 
 /**
  * @file conditional.h
- * @brief CAS-style conditional mutations for safe concurrent updates.
- *
- * Provides compare-and-swap semantics for vector and metadata updates,
- * supporting optimistic concurrency control and safe embedding model
- * migrations.
+ * @brief Compare-and-swap updates of vectors and metadata, checked against a version kept per vector.
  */
 
 struct GV_Database;
@@ -75,11 +71,7 @@ GV_CondManager *cond_create(void *db);
 void cond_destroy(GV_CondManager *mgr);
 
 /**
- * @brief Conditionally update vector data.
- *
- * Acquires the database write lock, evaluates all conditions against the
- * vector's current state, and if every condition holds, replaces the vector
- * data and increments the tracked version.
+ * @brief Replace a vector and raise its version when all conditions hold, under the database write lock.
  *
  * @param mgr Manager instance; must be non-NULL.
  * @param index Vector index in SoA storage.
@@ -95,10 +87,7 @@ GV_ConditionalResult cond_update_vector(GV_CondManager *mgr, size_t index,
                                             size_t condition_count);
 
 /**
- * @brief Conditionally update a single metadata key-value pair.
- *
- * Acquires the database write lock, evaluates all conditions, and if all
- * pass, sets the metadata key to the given value and increments the version.
+ * @brief Set one metadata key and raise the version when all conditions hold, under the database write lock.
  *
  * @param mgr Manager instance; must be non-NULL.
  * @param index Vector index in SoA storage.
@@ -114,10 +103,7 @@ GV_ConditionalResult cond_update_metadata(GV_CondManager *mgr, size_t index,
                                               size_t condition_count);
 
 /**
- * @brief Conditionally delete a vector.
- *
- * Acquires the database write lock, evaluates all conditions, and if all
- * pass, marks the vector as deleted and increments the version.
+ * @brief Delete a vector and raise its version when all conditions hold, under the database write lock.
  *
  * @param mgr Manager instance; must be non-NULL.
  * @param index Vector index in SoA storage.
@@ -139,10 +125,7 @@ GV_ConditionalResult cond_delete(GV_CondManager *mgr, size_t index,
 uint64_t cond_get_version(const GV_CondManager *mgr, size_t index);
 
 /**
- * @brief Conditionally update multiple vectors in a single pass.
- *
- * Each vector is evaluated and updated independently under the database
- * write lock. Per-vector results are written to the results array.
+ * @brief Update several vectors, each on its own conditions, under one database write lock.
  *
  * @param mgr Manager instance; must be non-NULL.
  * @param indices Array of vector indices (batch_size elements).
@@ -162,11 +145,7 @@ int cond_batch_update(GV_CondManager *mgr,
                           GV_ConditionalResult *results);
 
 /**
- * @brief Conditionally migrate a vector's embedding to a new model output.
- *
- * Convenience wrapper around cond_update_vector that checks the vector's
- * tracked version equals expected_version before replacing the embedding data.
- * Useful for safe embedding model migrations where stale writes must be rejected.
+ * @brief cond_update_vector() on the condition that the version is still @p expected_version.
  *
  * @param mgr Manager instance; must be non-NULL.
  * @param index Vector index in SoA storage.
@@ -184,4 +163,4 @@ GV_ConditionalResult cond_migrate_embedding(GV_CondManager *mgr, size_t index,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CONDITIONAL_H */
+#endif

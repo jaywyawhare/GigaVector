@@ -2,12 +2,7 @@
 
 /**
  * @file tiered_tenant.c
- * @brief Tiered multitenancy implementation for GigaVector.
- *
- * Manages tenants across shared, dedicated, and premium tiers with
- * automatic promotion/demotion based on usage thresholds.  Uses a
- * hash table keyed by tenant_id for O(1) lookups.  Thread-safe via
- * pthread_rwlock_t.
+ * @brief Tenants in shared, dedicated and premium tiers, promoted and demoted by usage.
  */
 
 #include "schema/tiered_tenant.h"

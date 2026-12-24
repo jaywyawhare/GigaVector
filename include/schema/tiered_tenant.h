@@ -10,12 +10,7 @@ extern "C" {
 
 /**
  * @file tiered_tenant.h
- * @brief Tiered multitenancy for GigaVector.
- *
- * Efficiently handle tenants with vastly different sizes.  Small tenants
- * share infrastructure (shared tier), medium tenants get isolated indexes
- * (dedicated tier), large tenants get dedicated resources (premium tier).
- * Auto-promotes tenants between tiers based on usage.
+ * @brief Tenants of very different sizes in shared, dedicated and premium tiers, moved between them by usage.
  */
 
 /**
@@ -153,13 +148,8 @@ int tiered_record_usage(GV_TieredManager *mgr, const char *tenant_id,
                             size_t vectors_delta, size_t memory_delta);
 
 /**
- * @brief Check all tenants for automatic tier promotion/demotion.
- *
- * Iterates all tenants:
- * - Shared tenants exceeding shared thresholds are promoted to dedicated.
- * - Dedicated tenants exceeding dedicated thresholds are promoted to premium.
- * - If auto_demote is enabled, tenants below 50% of the lower tier threshold
- *   for 7+ days are demoted.
+ * @brief Move every tenant above the limits of its tier one tier up. With auto_demote, move down those that stayed
+ * below 50% of the lower tier's limits for 7 days.
  *
  * @param mgr Manager instance.
  * @return Number of tenants promoted/demoted, or -1 on error.
@@ -207,4 +197,4 @@ GV_TieredManager *tiered_load(const char *path);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_TIERED_TENANT_H */
+#endif

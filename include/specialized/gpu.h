@@ -10,10 +10,7 @@ extern "C" {
 
 /**
  * @file gpu.h
- * @brief GPU acceleration for GigaVector.
- *
- * Provides CUDA-accelerated distance computations and k-NN search.
- * Falls back to CPU implementations when CUDA is not available.
+ * @brief Distances and k-NN search on CUDA devices, or on the CPU without them.
  */
 
 struct GV_Database;
@@ -317,13 +314,9 @@ int gpu_batch_search_ex(GV_GPUContext *ctx, GV_Database *db,
                         size_t *indices, float *distances);
 
 /**
- * @brief A fan-out over several GPU devices (one GV_GPUContext each).
+ * @brief Several GPU contexts that share a query batch, one thread each.
  *
- * gpu_multi_batch_search partitions the query batch across the devices and runs
- * each shard concurrently, so throughput scales with device count. With a CUDA
- * build each context binds a distinct device (round-robin over the available
- * ones); without CUDA each is a CPU-fallback context, so the fan-out still
- * parallelises the batch across threads and the API is exercised either way.
+ * With CUDA each context binds a device, round-robin over the available ones; without it each one is a CPU fallback.
  */
 typedef struct GV_GPUMultiContext GV_GPUMultiContext;
 
@@ -395,4 +388,4 @@ const char *gpu_get_error(GV_GPUContext *ctx);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_GPU_H */
+#endif

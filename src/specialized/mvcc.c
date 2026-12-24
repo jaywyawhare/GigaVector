@@ -1,6 +1,6 @@
 /**
  * @file mvcc.c
- * @brief Multi-Version Concurrency Control (MVCC) implementation.
+ * @brief Multi-version vectors with snapshot transactions.
  */
 
 #include "specialized/mvcc.h"

@@ -9,16 +9,7 @@ extern "C" {
 
 /**
  * @file agent.h
- * @brief Agentic interfaces for GigaVector.
- *
- * Provides LLM-powered agents that translate natural language into database
- * operations:
- *  - Query Agent:         NL query -> vector search with optional filtering.
- *  - Transformation Agent: NL instruction -> data mutations (delete/update).
- *  - Personalization Agent: NL query + user profile -> re-ranked results.
- *
- * Agents use the llm.h API for LLM calls and json.h for structured
- * response parsing.  All operations are thread-safe.
+ * @brief Natural language to searches, mutations and personalized results through an LLM. Thread-safe.
  */
 
 typedef enum {
@@ -48,13 +39,7 @@ typedef struct {
 
 typedef struct GV_Agent GV_Agent;
 
-/**
- * @brief Result structure returned by agent operations.
- *
- * For query/personalize agents, result_indices and result_distances contain
- * the search results.  For transform agents, result_count indicates the
- * number of affected rows.
- */
+/** @brief Result of an agent: the hits of a query, or the number of affected rows of a transformation. */
 typedef struct {
     int success;                /**< 1 on success, 0 on failure. */
     char *response_text;        /**< Human-readable explanation from the LLM. */
@@ -66,10 +51,7 @@ typedef struct {
 } GV_AgentResult;
 
 /**
- * @brief Create an agent bound to a database.
- *
- * The agent holds a read-only reference to @p db.  The database must remain
- * valid for the lifetime of the agent.
+ * @brief Create an agent on a database, which must outlive it.
  *
  * @param db     Database handle (cast to const void* to avoid circular includes);
  *               must be non-NULL.
@@ -88,14 +70,7 @@ GV_Agent *agent_create(const void *db, const GV_AgentConfig *config);
 void agent_destroy(GV_Agent *agent);
 
 /**
- * @brief Execute a natural-language query.
- *
- * The agent sends the query to the LLM, which produces a structured response
- * containing a search vector (or text to embed), an optional filter expression,
- * the number of results, and a distance metric.  The agent then executes the
- * search against the bound database.
- *
- * Only valid for GV_AGENT_QUERY agents.
+ * @brief Search as the LLM reads the query: vector or text, filter, count and metric. GV_AGENT_QUERY agents only.
  *
  * @param agent                Agent handle; must be non-NULL.
  * @param natural_language_query  Free-form query string; must be non-NULL.
@@ -106,13 +81,7 @@ void agent_destroy(GV_Agent *agent);
 GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query, size_t k);
 
 /**
- * @brief Execute a natural-language data transformation.
- *
- * The agent sends the instruction to the LLM, which produces an operation type
- * (delete or update) and a filter expression.  The agent then executes the
- * mutation against the bound database.
- *
- * Only valid for GV_AGENT_TRANSFORM agents.
+ * @brief Delete or update the vectors matching a filter that the LLM derives. GV_AGENT_TRANSFORM agents only.
  *
  * @param agent                      Agent handle; must be non-NULL.
  * @param natural_language_instruction  Free-form instruction; must be non-NULL.
@@ -122,13 +91,7 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
 GV_AgentResult *agent_transform(GV_Agent *agent, const char *natural_language_instruction);
 
 /**
- * @brief Execute a personalized query.
- *
- * The agent sends the query together with the user profile to the LLM, which
- * returns per-attribute boost/demote factors.  The agent executes a base
- * search and re-ranks results using these factors.
- *
- * Only valid for GV_AGENT_PERSONALIZE agents.
+ * @brief Search, then re-rank by boosts that the LLM derives from the profile. GV_AGENT_PERSONALIZE agents only.
  *
  * @param agent             Agent handle; must be non-NULL.
  * @param query             Natural-language query; must be non-NULL.
@@ -163,4 +126,4 @@ void agent_set_schema_hint(GV_Agent *agent, const char *schema_json);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_AGENT_H */
+#endif

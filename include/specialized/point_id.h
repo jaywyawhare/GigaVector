@@ -11,12 +11,7 @@ extern "C" {
 
 /**
  * @file point_id.h
- * @brief User-defined string/UUID point ID mapping for GigaVector.
- *
- * Provides a bidirectional mapping between user-supplied string identifiers
- * (e.g. UUIDs, slugs, arbitrary strings) and internal integer indices used
- * by the vector storage engine.  The map is thread-safe and supports
- * persistence to disk.
+ * @brief Two-way map between string ids and internal vector indices. Thread-safe.
  */
 
 /**
@@ -42,10 +37,7 @@ GV_PointIDMap *point_id_create(size_t initial_capacity);
 void point_id_destroy(GV_PointIDMap *map);
 
 /**
- * @brief Insert or update a mapping from a string ID to an internal index.
- *
- * The string is copied internally; the caller retains ownership of
- * @p string_id.  If the string ID already exists its index is updated.
+ * @brief Map a string id, which is copied, to an index, replacing its earlier one.
  *
  * @param map           Point-ID map.
  * @param string_id     NUL-terminated string identifier (must not be NULL).
@@ -83,10 +75,7 @@ int point_id_remove(GV_PointIDMap *map, const char *string_id);
 int point_id_has(const GV_PointIDMap *map, const char *string_id);
 
 /**
- * @brief Reverse lookup: retrieve the string ID for an internal index.
- *
- * The returned pointer is owned by the map and remains valid until the
- * entry is removed or the map is destroyed.
+ * @brief String id of an internal index, owned by the map until the entry or the map goes.
  *
  * @param map             Point-ID map (const).
  * @param internal_index  Internal integer index.
@@ -99,11 +88,7 @@ int point_id_reverse_lookup_copy(const GV_PointIDMap *map, size_t internal_index
                                  char *out, size_t out_size);
 
 /**
- * @brief Generate a random UUID v4 string (RFC 4122).
- *
- * The output format is "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx" where y is
- * one of {8, 9, a, b}.  Uses /dev/urandom when available, falling back to
- * time-based seeding.
+ * @brief Random UUID v4 (RFC 4122); /dev/urandom, or a seed from the time without it.
  *
  * @param buf       Output buffer (must hold at least 37 bytes including NUL).
  * @param buf_size  Size of @p buf in bytes.
@@ -120,11 +105,7 @@ int point_id_generate_uuid(char *buf, size_t buf_size);
 size_t point_id_count(const GV_PointIDMap *map);
 
 /**
- * @brief Iterate over all entries in the map.
- *
- * The callback is invoked once per entry.  Iteration stops early if the
- * callback returns a non-zero value; in that case the same value is
- * returned from this function.
+ * @brief Call @p callback for each entry until it returns nonzero.
  *
  * @param map       Point-ID map (const).
  * @param callback  Function called for each entry.
@@ -198,4 +179,4 @@ GV_PointIDMap *point_id_map_sections(GV_PageFile *pf, uint32_t first_id);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_POINT_ID_H */
+#endif

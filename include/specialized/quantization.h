@@ -38,21 +38,15 @@ typedef struct {
 typedef struct GV_QuantCodebook GV_QuantCodebook;
 
 /**
- * @brief Initialise a quantization config to safe defaults.
- *
- * Sets type to GV_QUANT_8BIT, mode to GV_QUANT_SYMMETRIC,
- * use_rabitq to 0, and rabitq_seed to 0.
+ * @brief Set the defaults: GV_QUANT_8BIT, GV_QUANT_SYMMETRIC, no RaBitQ, seed 0.
  *
  * @param config Configuration to initialise; must be non-NULL.
  */
 void quant_config_init(GV_QuantConfig *config);
 
 /**
- * @brief Train a quantization codebook from a set of vectors.
- *
- * Computes per-dimension statistics (min/max for asymmetric, mean/std for
- * symmetric) required for encoding.  For RaBitQ mode a seeded random
- * orthogonal rotation matrix is also generated and stored in the codebook.
+ * @brief Train a codebook: min/max (asymmetric) or mean/std (symmetric) per dimension, and for RaBitQ a seeded
+ * random rotation.
  *
  * @param vectors   Row-major training data (count * dimension floats).
  * @param count     Number of training vectors.
@@ -89,10 +83,7 @@ int quant_decode(const GV_QuantCodebook *cb, const uint8_t *codes,
                     size_t dimension, float *output);
 
 /**
- * @brief Compute asymmetric distance: raw float query vs quantized codes.
- *
- * In asymmetric mode a per-dimension lookup table is built from the codebook
- * so that the query is never quantized, preserving accuracy.
+ * @brief Distance between a raw query and codes.
  *
  * @param cb        Trained codebook.
  * @param query     Raw query vector (dimension floats).
@@ -134,10 +125,7 @@ float quant_distance_metric(const GV_QuantCodebook *cb, const float *query, size
 void quant_query_destroy(GV_QuantQuery *query);
 
 /**
- * @brief Compute symmetric distance: both operands are quantized codes.
- *
- * Works directly on packed codes, using Hamming distance for binary/RaBitQ
- * and reconstructed-value comparison for higher bit-widths.
+ * @brief Distance between two codes: Hamming for binary and RaBitQ, else over the reconstructed values.
  *
  * @param cb      Trained codebook.
  * @param codes_a First encoded vector.
@@ -185,10 +173,7 @@ GV_QuantCodebook *quant_codebook_load(const char *path);
 void quant_codebook_destroy(GV_QuantCodebook *cb);
 
 /**
- * @brief Compute the memory compression ratio vs float32.
- *
- * Returns sizeof(float)*dimension / code_size.  For example 8-bit
- * quantization of 128-d vectors yields a ratio of 4.0.
+ * @brief Bytes of a float32 vector divided by bytes of its code.
  *
  * @param cb        Trained codebook.
  * @param dimension Vector dimensionality.
@@ -200,4 +185,4 @@ float quant_memory_ratio(const GV_QuantCodebook *cb, size_t dimension);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_QUANTIZATION_H */
+#endif

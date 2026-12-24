@@ -1,14 +1,6 @@
 /**
  * @file agent.c
- * @brief Agentic interfaces: LLM-powered natural language to database operations.
- *
- * Implements three agent types:
- *  - Query Agent:          NL -> search vector + filter + k + distance type.
- *  - Transformation Agent: NL -> operation type (delete/update) + filter.
- *  - Personalization Agent: NL + user profile -> re-ranked search results.
- *
- * Thread-safe via pthread_mutex_t on the agent handle.  Uses llm.h for
- * LLM calls and json.h for structured response parsing.
+ * @brief Natural language to database operations through an LLM; a mutex on the agent serializes calls.
  */
 
 #include <stdlib.h>

@@ -419,6 +419,6 @@ done:
     return rc;
 }
 
-} /* extern "C" */
+}
 
 #endif

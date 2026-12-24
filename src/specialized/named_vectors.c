@@ -2,10 +2,7 @@
 
 /**
  * @file named_vectors.c
- * @brief Named vector fields implementation.
- *
- * Allows multiple named vector fields per document (e.g., "title", "content",
- * "image"), each with potentially different dimensions and distance metrics.
+ * @brief Several named vectors per point, each field with its own dimension and distance.
  */
 
 #include "specialized/named_vectors.h"
@@ -29,13 +26,7 @@
 #define GV_NV_MAGIC              0x47564E56U
 #define GV_NV_VERSION            1U
 
-/**
- * @brief Per-field storage for a single named vector field.
- *
- * Vectors for all points are stored in a flat contiguous array
- * (point_count * dimension floats).  A parallel bitmap tracks which
- * point slots are occupied.
- */
+/** @brief Vectors of one field, one slot per point. */
 typedef struct GV_NVField {
     char            *name;          /**< Heap-allocated field name. */
     size_t           dimension;     /**< Dimensionality of vectors in this field. */

@@ -62,11 +62,7 @@ void vector_clear_metadata(GV_Vector *vector);
 void metadata_free(GV_Metadata *meta);
 
 /**
- * @brief Read a metadata block written by write_metadata() and attach each
- *        key/value pair to @p vector (count + length-prefixed strings).
- *
- * The inverse of core/utils.h write_metadata(); shared by every index's load
- * path so the (de)serialization format lives in one place.
+ * @brief Read a metadata block written by write_metadata() (core/utils.h) and add its pairs to @p vector.
  *
  * @param in Input stream positioned at the metadata block.
  * @param vector Target vector; pairs are added via vector_set_metadata.
@@ -75,8 +71,7 @@ void metadata_free(GV_Metadata *meta);
 int read_metadata_into_vector(FILE *in, GV_Vector *vector);
 
 /**
- * @brief Apply every key/value pair in the @p src metadata list onto @p dst
- *        (skipping entries with a NULL key or value).
+ * @brief Copy every pair of the list @p src to @p dst, skipping a NULL key or value.
  *
  * @param dst Target vector; unchanged if NULL.
  * @param src Metadata list head; no-op if NULL.
