@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,6 +53,11 @@ struct GV_JsonValue {
     union {
         bool boolean;
         double number;
+        struct {
+            double value;       /**< Same storage as number. */
+            int64_t integer;    /**< Exact value when is_integer; a double rounds beyond 2^53. */
+            bool is_integer;
+        } num;
         char *string;
         struct {
             GV_JsonValue **items;

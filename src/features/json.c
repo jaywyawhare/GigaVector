@@ -6,6 +6,8 @@
  * supporting the full JSON specification (RFC 8259).
  */
 
+#include <errno.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include "core/memory.h"
 #include <string.h>
@@ -175,6 +177,7 @@ GV_JsonValue *gv_json_copy(const GV_JsonValue *value) {
             break;
         case GV_JSON_NUMBER:
             copy = gv_json_number(value->data.number);
+            if (copy) copy->data.num = value->data.num;
             break;
         case GV_JSON_STRING:
             copy = gv_json_string(value->data.string);
@@ -532,6 +535,12 @@ static char *parse_string_content(ParserState *state) {
                         }
                     }
 
+                    if (codepoint == 0) {
+                        gv_free(buffer);
+                        state->error = GV_JSON_ERROR_INVALID_STRING;
+                        return NULL;
+                    }
+
                     if (codepoint < 0x80) {
                         buffer[length++] = (char)codepoint;
                     } else if (codepoint < 0x800) {
@@ -593,6 +602,30 @@ static GV_JsonValue *parse_string(ParserState *state) {
     return value;
 }
 
+/** @brief Value of the number in [s, end) when one exact division gives it: no exponent, at most 15 digits. */
+static bool short_decimal(const char *s, const char *end, double *out) {
+    static const double pow10[] = {1e0, 1e1, 1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                   1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+    bool neg = *s == '-';
+    s += neg;
+    if (FLT_EVAL_METHOD != 0 || end - s > 16) return false;
+    int64_t digits = 0;
+    const char *dot = NULL;
+    for (const char *p = s; p < end; p++) {
+        if (*p == '.') {
+            dot = p;
+        } else if (*p >= '0' && *p <= '9') {
+            digits = digits * 10 + (*p - '0');
+        } else {
+            return false;
+        }
+    }
+    if (!dot && end - s > 15) return false;
+    double v = (double)digits / pow10[dot ? end - dot - 1 : 0];
+    *out = neg ? -v : v;
+    return true;
+}
+
 static GV_JsonValue *parse_number(ParserState *state) {
     const char *start = state->pos;
 
@@ -610,6 +643,8 @@ static GV_JsonValue *parse_number(ParserState *state) {
         state->error = GV_JSON_ERROR_INVALID_NUMBER;
         return NULL;
     }
+
+    bool whole_token = *state->pos != '.' && *state->pos != 'e' && *state->pos != 'E';
 
     if (*state->pos == '.') {
         state->pos++;
@@ -636,11 +671,14 @@ static GV_JsonValue *parse_number(ParserState *state) {
         }
     }
 
-    char *endptr;
-    double num = gv_strtod_c(start, &endptr);
-    if (endptr != state->pos) {
-        state->error = GV_JSON_ERROR_INVALID_NUMBER;
-        return NULL;
+    double num;
+    if (!short_decimal(start, state->pos, &num)) {
+        char *endptr;
+        num = gv_strtod_c(start, &endptr);
+        if (endptr != state->pos) {
+            state->error = GV_JSON_ERROR_INVALID_NUMBER;
+            return NULL;
+        }
     }
 
     GV_JsonValue *value = (GV_JsonValue *)gv_calloc(1, sizeof(GV_JsonValue));
@@ -651,6 +689,14 @@ static GV_JsonValue *parse_number(ParserState *state) {
 
     value->type = GV_JSON_NUMBER;
     value->data.number = num;
+    if (whole_token) {
+        errno = 0;
+        long long whole = strtoll(start, NULL, 10);
+        if (errno == 0) {
+            value->data.num.integer = whole;
+            value->data.num.is_integer = !(whole == 0 && *start == '-');
+        }
+    }
     return value;
 }
 
@@ -741,11 +787,11 @@ static GV_JsonError json_parse_member_set(GV_JsonValue *object, GV_InternSet *ke
         }
     } else {
         for (size_t i = keys->n; i < n; i++) {
-            if (gv_intern(keys, gv_hash_str_fold(14695981039346656037ULL, e[i].key), i, json_entry_key_eq, e) == SIZE_MAX) {
+            if (gv_intern(keys, gv_hash_str_fold(GV_HASH_SEED, e[i].key), i, json_entry_key_eq, e) == SIZE_MAX) {
                 return GV_JSON_ERROR_MEMORY;
             }
         }
-        dup = gv_intern(keys, gv_hash_str_fold(14695981039346656037ULL, key), n, json_entry_key_eq, e);
+        dup = gv_intern(keys, gv_hash_str_fold(GV_HASH_SEED, key), n, json_entry_key_eq, e);
         if (dup == SIZE_MAX) {
             return GV_JSON_ERROR_MEMORY;
         }
@@ -1035,101 +1081,52 @@ static int stringify_string(StringifyState *state, const char *str) {
 
 static int stringify_value(StringifyState *state, const GV_JsonValue *value);
 
+/** @brief Newline and indentation in pretty mode, nothing otherwise. */
+static int stringify_newline(StringifyState *state) {
+    if (state->pretty && stringify_append_char(state, '\n') != 0) return -1;
+    return stringify_indent(state);
+}
+
+/** @brief Start element @p i of a container: the separator after the first one, then its line. */
+static int stringify_element(StringifyState *state, size_t i) {
+    if (i == 0) state->indent++;
+    else if (stringify_append_char(state, ',') != 0) return -1;
+    return stringify_newline(state);
+}
+
+/** @brief Close a container of @p count elements with @p bracket. */
+static int stringify_close(StringifyState *state, size_t count, char bracket) {
+    if (count > 0) {
+        state->indent--;
+        if (stringify_newline(state) != 0) return -1;
+    }
+    return stringify_append_char(state, bracket);
+}
+
 static int stringify_array(StringifyState *state, const GV_JsonValue *value) {
-    if (stringify_append_char(state, '[') != 0) {
-        return -1;
-    }
-
-    if (value->data.array.count > 0) {
-        if (state->pretty) {
-            if (stringify_append_char(state, '\n') != 0) {
-                return -1;
-            }
-            state->indent++;
-        }
-
-        for (size_t i = 0; i < value->data.array.count; i++) {
-            if (i > 0) {
-                if (stringify_append_char(state, ',') != 0) {
-                    return -1;
-                }
-                if (state->pretty && stringify_append_char(state, '\n') != 0) {
-                    return -1;
-                }
-            }
-            if (stringify_indent(state) != 0) {
-                return -1;
-            }
-            if (stringify_value(state, value->data.array.items[i]) != 0) {
-                return -1;
-            }
-        }
-
-        if (state->pretty) {
-            state->indent--;
-            if (stringify_append_char(state, '\n') != 0) {
-                return -1;
-            }
-            if (stringify_indent(state) != 0) {
-                return -1;
-            }
+    size_t count = value->data.array.count;
+    if (stringify_append_char(state, '[') != 0) return -1;
+    for (size_t i = 0; i < count; i++) {
+        if (stringify_element(state, i) != 0 ||
+            stringify_value(state, value->data.array.items[i]) != 0) {
+            return -1;
         }
     }
-
-    return stringify_append_char(state, ']');
+    return stringify_close(state, count, ']');
 }
 
 static int stringify_object(StringifyState *state, const GV_JsonValue *value) {
-    if (stringify_append_char(state, '{') != 0) {
-        return -1;
-    }
-
-    if (value->data.object.count > 0) {
-        if (state->pretty) {
-            if (stringify_append_char(state, '\n') != 0) {
-                return -1;
-            }
-            state->indent++;
-        }
-
-        for (size_t i = 0; i < value->data.object.count; i++) {
-            if (i > 0) {
-                if (stringify_append_char(state, ',') != 0) {
-                    return -1;
-                }
-                if (state->pretty && stringify_append_char(state, '\n') != 0) {
-                    return -1;
-                }
-            }
-            if (stringify_indent(state) != 0) {
-                return -1;
-            }
-            if (stringify_string(state, value->data.object.entries[i].key) != 0) {
-                return -1;
-            }
-            if (stringify_append_char(state, ':') != 0) {
-                return -1;
-            }
-            if (state->pretty && stringify_append_char(state, ' ') != 0) {
-                return -1;
-            }
-            if (stringify_value(state, value->data.object.entries[i].value) != 0) {
-                return -1;
-            }
-        }
-
-        if (state->pretty) {
-            state->indent--;
-            if (stringify_append_char(state, '\n') != 0) {
-                return -1;
-            }
-            if (stringify_indent(state) != 0) {
-                return -1;
-            }
+    size_t count = value->data.object.count;
+    if (stringify_append_char(state, '{') != 0) return -1;
+    for (size_t i = 0; i < count; i++) {
+        if (stringify_element(state, i) != 0 ||
+            stringify_string(state, value->data.object.entries[i].key) != 0 ||
+            stringify_append(state, state->pretty ? ": " : ":") != 0 ||
+            stringify_value(state, value->data.object.entries[i].value) != 0) {
+            return -1;
         }
     }
-
-    return stringify_append_char(state, '}');
+    return stringify_close(state, count, '}');
 }
 
 static int stringify_value(StringifyState *state, const GV_JsonValue *value) {
@@ -1148,6 +1145,10 @@ static int stringify_value(StringifyState *state, const GV_JsonValue *value) {
             char num_buf[64];
             double num = value->data.number;
 
+            if (value->data.num.is_integer) {
+                snprintf(num_buf, sizeof(num_buf), "%" PRId64, value->data.num.integer);
+                return stringify_append(state, num_buf);
+            }
             if (isnan(num) || isinf(num)) {
                 return stringify_append(state, "null");
             }

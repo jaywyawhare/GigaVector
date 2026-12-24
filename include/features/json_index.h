@@ -13,11 +13,9 @@ extern "C" {
  * @file json_index.h
  * @brief JSON path indexing for fast filtered vector search.
  *
- * Pre-index specific JSON paths within nested metadata fields so that
- * filtered searches can look up a sorted index instead of scanning all
- * metadata.  Supports dot-notation paths ("address.city") and array
- * access ("tags[0]").  Each registered path maintains a sorted array of
- * (value, vector_index) pairs enabling O(log n) lookups and range queries.
+ * Paths use dot notation ("address.city") and array access ("tags[0]"). Each
+ * registered path keeps a sorted array of (value, vector_index) pairs for
+ * O(log n) lookups and range queries.
  *
  * Thread-safe: all operations are guarded by a pthread read-write lock.
  * A maximum of 64 indexed paths is supported per index instance.

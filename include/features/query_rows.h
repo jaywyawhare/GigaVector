@@ -18,6 +18,20 @@ typedef struct {
     size_t    n;
 } GV_InternSet;
 
+/** Start value of the FNV-1a 64-bit hashes below. */
+#define GV_HASH_SEED 14695981039346656037ULL
+
+/** @brief FNV-1a 64-bit hash of @p len bytes. */
+static inline uint64_t gv_hash_bytes(const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    uint64_t h = GV_HASH_SEED;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 /** @brief FNV-1a 64-bit hash of @p s folded into @p h, followed by a 0x1f separator. */
 static inline uint64_t gv_hash_str_fold(uint64_t h, const char *s) {
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
@@ -30,7 +44,7 @@ static inline uint64_t gv_hash_str_fold(uint64_t h, const char *s) {
 
 /** @brief FNV-1a 64-bit hash of an array of @p n strings (NULL hashes as ""). */
 static inline uint64_t gv_hash_cells(char *const *cells, size_t n) {
-    uint64_t h = 14695981039346656037ULL;
+    uint64_t h = GV_HASH_SEED;
     for (size_t i = 0; i < n; i++) h = gv_hash_str_fold(h, cells[i]);
     return h;
 }

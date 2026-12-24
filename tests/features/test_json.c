@@ -526,7 +526,31 @@ void test_locale_independent_numbers(void) {
     PASS();
 }
 
+/** Every number must parse to the double strtod() gives, bit for bit. */
+void test_number_values(void) {
+    TEST("number values match strtod");
+    static const char *formats[] = {"%.0f", "%.1f", "%.5f", "%.14f", "%.15f", "%.6g", "%.15g", "%.16g", "%.17g"};
+    static const char *fixed[] = {"-0", "0.0", "-0.0", "0.000000000000001", "999999999999999", "9999999999999999",
+                                  "99999999999999.9", "9007199254740993", "0.1", "1e-7", "-1.5E+3", "123456789012345.5"};
+    int bad = 0;
+    srand(7);
+    for (int i = 0; i < 200000 + 12; i++) {
+        char text[400];
+        double v = ((double)rand() / RAND_MAX - 0.5) * pow(10, rand() % 16);
+        if (i < 12) snprintf(text, sizeof(text), "%s", fixed[i]);
+        else snprintf(text, sizeof(text), formats[i % 9], v);
+        double want = strtod(text, NULL), got = 0;
+        GV_JsonValue *val = gv_json_parse(text, NULL);
+        gv_json_get_number(val, &got);
+        bad += !val || memcmp(&want, &got, sizeof(want)) != 0;
+        gv_json_free(val);
+    }
+    if (bad) { FAIL("a number parsed to another double"); return; }
+    PASS();
+}
+
 int main(void) {
+    test_number_values();
     test_parse_null();
     test_parse_bool();
     test_parse_numbers();
