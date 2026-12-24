@@ -10,14 +10,13 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+/** One block: this header, then dim / 2 radii, dim / 2 angle indices and the QJL signs. */
 struct GV_TurboQuantCode {
     size_t dim;
-    uint8_t bits;
     size_t projections;
-    float *radii;
-    uint16_t *angle_indices;
-    int8_t *qjl_signs;
     float residual_norm;
+    float norm_sq;
+    float radii[];
 };
 
 struct GV_TurboQuantizer {
@@ -31,7 +30,18 @@ struct GV_TurboQuantizer {
     float *rotation;
     float *fhwt_signs;
     float *qjl_matrix;
+    float *angles;  /**< Cosine and sine of every quantized angle, in pairs. */
 };
+
+/** @brief Angle indices of @p code. */
+static uint16_t *tq_code_angles(const GV_TurboQuantCode *code) {
+    return (uint16_t *)(uintptr_t)(code->radii + code->dim / 2);
+}
+
+/** @brief QJL signs of @p code. */
+static int8_t *tq_code_signs(const GV_TurboQuantCode *code) {
+    return (int8_t *)(tq_code_angles(code) + code->dim / 2);
+}
 
 static uint64_t tq_rng(uint64_t *state) {
     *state ^= *state >> 12;
@@ -146,12 +156,9 @@ static void tq_rotate_apply(const GV_TurboQuantizer *q, const float *input, floa
         tq_fwht(output, d);
         return;
     }
+    gv_distance_rows(input, q->rotation, d, d, GV_DISTANCE_DOT_PRODUCT, output);
     for (size_t i = 0; i < d; i++) {
-        float sum = 0.0f;
-        for (size_t j = 0; j < d; j++) {
-            sum += q->rotation[i * d + j] * input[j];
-        }
-        output[i] = sum;
+        output[i] = -output[i];
     }
 }
 
@@ -165,12 +172,13 @@ static void tq_rotate_inverse(const GV_TurboQuantizer *q, const float *input, fl
         }
         return;
     }
-    for (size_t j = 0; j < d; j++) {
-        float sum = 0.0f;
-        for (size_t i = 0; i < d; i++) {
-            sum += q->rotation[i * d + j] * input[i];
+    memset(output, 0, d * sizeof(float));
+    for (size_t i = 0; i < d; i++) {
+        const float *row = q->rotation + i * d;
+        float x = input[i];
+        for (size_t j = 0; j < d; j++) {
+            output[j] += row[j] * x;
         }
-        output[j] = sum;
     }
 }
 
@@ -210,38 +218,55 @@ static float tq_dequantize_angle(uint16_t index, uint8_t bits) {
     return (idx / (float)levels) * (2.0f * (float)M_PI) - (float)M_PI;
 }
 
-static float tq_polar_inner_product(const GV_TurboQuantCode *code, const float *rotated_query) {
-    size_t pairs = code->dim / 2;
-    float estimate = 0.0f;
-    for (size_t i = 0; i < pairs; i++) {
-        float theta = tq_dequantize_angle(code->angle_indices[i], code->bits);
-        float r = code->radii[i];
-        float qa = rotated_query[2 * i];
-        float qb = rotated_query[2 * i + 1];
-        estimate += r * (qa * cosf(theta) + qb * sinf(theta));
+/** @brief Tabulate the cosine and sine of every angle of @p bits; NULL on OOM. */
+static float *tq_build_angles(uint8_t bits) {
+    size_t levels = (size_t)1 << bits;
+    float *angles = (float *)gv_alloc(2 * levels * sizeof(float));
+    for (size_t i = 0; angles && i < levels; i++) {
+        float theta = tq_dequantize_angle((uint16_t)i, bits);
+        angles[2 * i] = cosf(theta);
+        angles[2 * i + 1] = sinf(theta);
     }
-    return estimate;
+    return angles;
 }
 
-static float tq_code_norm_sq(const GV_TurboQuantCode *code) {
-    float sum = 0.0f;
-    size_t pairs = code->dim / 2;
-    for (size_t i = 0; i < pairs; i++) {
-        float r = code->radii[i];
-        sum += r * r;
+/** @brief Inner product of the pairs of @p code and the rotated query. */
+static float tq_polar_inner_product(const float *angles, const GV_TurboQuantCode *code, const float *rotated_query) {
+    const uint16_t *index = tq_code_angles(code);
+    size_t pairs = code->dim / 2, whole = pairs & ~(size_t)3;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#define TQ_PAIR(i) (code->radii[i] * (rotated_query[2 * (i)] * angles[2 * (size_t)index[i]] + \
+                                      rotated_query[2 * (i) + 1] * angles[2 * (size_t)index[i] + 1]))
+    for (size_t i = 0; i < whole; i += 4) {
+        s0 += TQ_PAIR(i);
+        s1 += TQ_PAIR(i + 1);
+        s2 += TQ_PAIR(i + 2);
+        s3 += TQ_PAIR(i + 3);
     }
-    return sum;
+    for (size_t i = whole; i < pairs; i++) {
+        s0 += TQ_PAIR(i);
+    }
+#undef TQ_PAIR
+    return (s0 + s1) + (s2 + s3);
 }
 
-static float tq_qjl_inner_product(const GV_TurboQuantizer *q, const GV_TurboQuantCode *code,
-                                  const float *qjl_projected) {
-    (void)q;
-    if (code->projections == 0 || code->qjl_signs == NULL || qjl_projected == NULL) {
+static float tq_qjl_inner_product(const GV_TurboQuantCode *code, const float *qjl_projected) {
+    if (code->projections == 0 || qjl_projected == NULL) {
         return 0.0f;
     }
-    float sum = 0.0f;
-    for (size_t i = 0; i < code->projections; i++) {
-        sum += (float)code->qjl_signs[i] * qjl_projected[i];
+    const int8_t *signs = tq_code_signs(code);
+    float part[8] = {0.0f}, sum = 0.0f;
+    size_t whole = code->projections & ~(size_t)7;
+    for (size_t i = 0; i < whole; i += 8) {
+        for (size_t j = 0; j < 8; j++) {
+            part[j] += (float)signs[i + j] * qjl_projected[i + j];
+        }
+    }
+    for (size_t i = whole; i < code->projections; i++) {
+        part[i - whole] += (float)signs[i] * qjl_projected[i];
+    }
+    for (size_t j = 0; j < 8; j++) {
+        sum += part[j];
     }
     float scale = sqrtf((float)M_PI / 2.0f) * code->residual_norm / (float)code->projections;
     return scale * sum;
@@ -311,6 +336,12 @@ GV_TurboQuantizer *turboquant_create(size_t dimension, const GV_TurboQuantConfig
         }
     }
 
+    q->angles = tq_build_angles(q->polar_bits);
+    if (!q->angles) {
+        turboquant_destroy(q);
+        return NULL;
+    }
+
     if (q->use_qjl) {
         uint64_t qjl_seed = cfg.seed ^ 0xCAFEBABE00000001ULL;
         if (tq_build_qjl_matrix(dimension, q->projections, qjl_seed, &q->qjl_matrix) != 0) {
@@ -329,6 +360,7 @@ void turboquant_destroy(GV_TurboQuantizer *quantizer) {
     gv_free(quantizer->rotation);
     gv_free(quantizer->fhwt_signs);
     gv_free(quantizer->qjl_matrix);
+    gv_free(quantizer->angles);
     gv_free(quantizer);
 }
 
@@ -336,24 +368,46 @@ size_t turboquant_dimension(const GV_TurboQuantizer *quantizer) {
     return quantizer ? quantizer->dim : 0;
 }
 
-/** @brief Dot product of QJL projection row @p p and @p v. */
-static float tq_qjl_dot(const GV_TurboQuantizer *quantizer, size_t p, const float *v) {
-    const float *row = quantizer->qjl_matrix + p * quantizer->dim;
-    float dot = 0.0f;
-    for (size_t i = 0; i < quantizer->dim; i++) {
-        dot += row[i] * v[i];
+/** @brief Dot products of the QJL projection rows and @p v. */
+static void tq_qjl_project(const GV_TurboQuantizer *quantizer, const float *v, float *out) {
+    gv_distance_rows(v, quantizer->qjl_matrix, quantizer->projections, quantizer->dim, GV_DISTANCE_DOT_PRODUCT, out);
+    for (size_t p = 0; p < quantizer->projections; p++) {
+        out[p] = -out[p];
     }
-    return dot;
 }
 
-/** @brief Squared norm of the rotated query. */
-static float tq_query_norm_sq(const GV_TurboQuantizer *quantizer, const GV_TurboQuantQuery *query) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < quantizer->dim; i++) {
-        float v = query->rotated_query[i];
-        sum += v * v;
+size_t turboquant_code_size(const GV_TurboQuantizer *quantizer) {
+    if (!quantizer) {
+        return 0;
     }
-    return sum;
+    size_t bytes = sizeof(GV_TurboQuantCode) + quantizer->dim / 2 * (sizeof(float) + sizeof(uint16_t)) +
+                   quantizer->projections;
+    return (bytes + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1);
+}
+
+/** @brief Set the QJL signs and residual norm of @p code; @p work holds two vectors and the projections. */
+static void tq_encode_residual(const GV_TurboQuantizer *quantizer, const float *vector, GV_TurboQuantCode *code,
+                               float *work) {
+    size_t dim = quantizer->dim;
+    float *residual = work + dim, *projected = residual + dim;
+    const uint16_t *index = tq_code_angles(code);
+    int8_t *signs = tq_code_signs(code);
+    for (size_t i = 0; i < dim / 2; i++) {
+        const float *cs = quantizer->angles + 2 * (size_t)index[i];
+        work[2 * i] = code->radii[i] * cs[0];
+        work[2 * i + 1] = code->radii[i] * cs[1];
+    }
+    tq_rotate_inverse(quantizer, work, residual);
+    float norm_sq = 0.0f;
+    for (size_t i = 0; i < dim; i++) {
+        residual[i] = vector[i] - residual[i];
+        norm_sq += residual[i] * residual[i];
+    }
+    code->residual_norm = sqrtf(norm_sq);
+    tq_qjl_project(quantizer, residual, projected);
+    for (size_t p = 0; p < quantizer->projections; p++) {
+        signs[p] = projected[p] >= 0.0f ? 1 : -1;
+    }
 }
 
 GV_TurboQuantCode *turboquant_encode(const GV_TurboQuantizer *quantizer, const float *vector) {
@@ -362,91 +416,29 @@ GV_TurboQuantCode *turboquant_encode(const GV_TurboQuantizer *quantizer, const f
     }
 
     size_t dim = quantizer->dim;
-    size_t pairs = dim / 2;
-    float *rotated = (float *)gv_alloc(dim * sizeof(float));
-    if (!rotated) {
-        return NULL;
-    }
-    tq_rotate_apply(quantizer, vector, rotated);
-
-    GV_TurboQuantCode *code = (GV_TurboQuantCode *)gv_calloc(1, sizeof(GV_TurboQuantCode));
-    if (!code) {
-        gv_free(rotated);
+    float *work = (float *)gv_alloc((2 * dim + quantizer->projections) * sizeof(float));
+    GV_TurboQuantCode *code = (GV_TurboQuantCode *)gv_calloc(1, turboquant_code_size(quantizer));
+    if (!work || !code) {
+        gv_free(work);
+        gv_free(code);
         return NULL;
     }
     code->dim = dim;
-    code->bits = quantizer->polar_bits;
     code->projections = quantizer->projections;
-    code->radii = (float *)gv_alloc(pairs * sizeof(float));
-    code->angle_indices = (uint16_t *)gv_alloc(pairs * sizeof(uint16_t));
-    if (!code->radii || !code->angle_indices) {
-        turboquant_code_destroy(code);
-        gv_free(rotated);
-        return NULL;
+    tq_rotate_apply(quantizer, vector, work);
+    uint16_t *index = tq_code_angles(code);
+    for (size_t i = 0; i < dim / 2; i++) {
+        tq_encode_pair(work[2 * i], work[2 * i + 1], quantizer->polar_bits, &code->radii[i], &index[i]);
+        code->norm_sq += code->radii[i] * code->radii[i];
     }
-
-    for (size_t i = 0; i < pairs; i++) {
-        tq_encode_pair(rotated[2 * i], rotated[2 * i + 1], quantizer->polar_bits,
-                       &code->radii[i], &code->angle_indices[i]);
+    if (quantizer->projections > 0) {
+        tq_encode_residual(quantizer, vector, code, work);
     }
-
-    if (quantizer->use_qjl && quantizer->projections > 0) {
-        float *recon_rotated = (float *)gv_alloc(dim * sizeof(float));
-        float *residual = (float *)gv_alloc(dim * sizeof(float));
-        code->qjl_signs = (int8_t *)gv_alloc(quantizer->projections * sizeof(int8_t));
-        if (!recon_rotated || !residual || !code->qjl_signs) {
-            gv_free(recon_rotated);
-            gv_free(residual);
-            turboquant_code_destroy(code);
-            gv_free(rotated);
-            return NULL;
-        }
-
-        for (size_t i = 0; i < pairs; i++) {
-            float theta = tq_dequantize_angle(code->angle_indices[i], quantizer->polar_bits);
-            float r = code->radii[i];
-            recon_rotated[2 * i] = r * cosf(theta);
-            recon_rotated[2 * i + 1] = r * sinf(theta);
-        }
-
-        float *recon = (float *)gv_alloc(dim * sizeof(float));
-        if (!recon) {
-            gv_free(recon_rotated);
-            gv_free(residual);
-            turboquant_code_destroy(code);
-            gv_free(rotated);
-            return NULL;
-        }
-        tq_rotate_inverse(quantizer, recon_rotated, recon);
-        for (size_t i = 0; i < dim; i++) {
-            residual[i] = vector[i] - recon[i];
-        }
-        code->residual_norm = 0.0f;
-        for (size_t i = 0; i < dim; i++) {
-            code->residual_norm += residual[i] * residual[i];
-        }
-        code->residual_norm = sqrtf(code->residual_norm);
-
-        for (size_t p = 0; p < quantizer->projections; p++) {
-            code->qjl_signs[p] = (tq_qjl_dot(quantizer, p, residual) >= 0.0f) ? 1 : -1;
-        }
-
-        gv_free(recon);
-        gv_free(recon_rotated);
-        gv_free(residual);
-    }
-
-    gv_free(rotated);
+    gv_free(work);
     return code;
 }
 
 void turboquant_code_destroy(GV_TurboQuantCode *code) {
-    if (!code) {
-        return;
-    }
-    gv_free(code->radii);
-    gv_free(code->angle_indices);
-    gv_free(code->qjl_signs);
     gv_free(code);
 }
 
@@ -462,6 +454,9 @@ int turboquant_prepare_query(const GV_TurboQuantizer *quantizer, const float *qu
         return -1;
     }
     tq_rotate_apply(quantizer, query, out->rotated_query);
+    for (size_t i = 0; i < quantizer->dim; i++) {
+        out->norm_sq += out->rotated_query[i] * out->rotated_query[i];
+    }
 
     if (quantizer->use_qjl && quantizer->projections > 0) {
         out->qjl_projected = (float *)gv_alloc(quantizer->projections * sizeof(float));
@@ -469,9 +464,7 @@ int turboquant_prepare_query(const GV_TurboQuantizer *quantizer, const float *qu
             turboquant_query_destroy(out);
             return -1;
         }
-        for (size_t p = 0; p < quantizer->projections; p++) {
-            out->qjl_projected[p] = tq_qjl_dot(quantizer, p, query);
-        }
+        tq_qjl_project(quantizer, query, out->qjl_projected);
     }
     return 0;
 }
@@ -492,8 +485,8 @@ float turboquant_inner_product(const GV_TurboQuantizer *quantizer, const GV_Turb
     if (!quantizer || !code || !query || !query->rotated_query) {
         return -1.0f;
     }
-    float ip = tq_polar_inner_product(code, query->rotated_query);
-    ip += tq_qjl_inner_product(quantizer, code, query->qjl_projected);
+    float ip = tq_polar_inner_product(quantizer->angles, code, query->rotated_query);
+    ip += tq_qjl_inner_product(code, query->qjl_projected);
     return ip;
 }
 
@@ -502,9 +495,8 @@ float turboquant_l2_squared(const GV_TurboQuantizer *quantizer, const GV_TurboQu
     if (!quantizer || !code || !query || !query->rotated_query) {
         return -1.0f;
     }
-    float query_norm_sq = tq_query_norm_sq(quantizer, query);
     float ip = turboquant_inner_product(quantizer, code, query);
-    float dist = query_norm_sq + tq_code_norm_sq(code) - 2.0f * ip;
+    float dist = query->norm_sq + code->norm_sq - 2.0f * ip;
     return dist < 0.0f ? 0.0f : dist;
 }
 
@@ -520,9 +512,7 @@ float turboquant_distance_prepared(const GV_TurboQuantizer *quantizer,
         return turboquant_l2_squared(quantizer, code, query);
     case GV_DISTANCE_COSINE: {
         float ip = turboquant_inner_product(quantizer, code, query);
-        float query_norm_sq = tq_query_norm_sq(quantizer, query);
-        float code_norm_sq = tq_code_norm_sq(code);
-        float denom = sqrtf(query_norm_sq * code_norm_sq);
+        float denom = sqrtf(query->norm_sq * code->norm_sq);
         if (denom <= 0.0f) {
             return 1.0f;
         }

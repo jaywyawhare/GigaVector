@@ -31,12 +31,16 @@ typedef struct {
     float *rotated_query;
     float *qjl_projected;
     size_t projections;
+    float norm_sq;
 } GV_TurboQuantQuery;
 
 GV_TurboQuantizer *turboquant_create(size_t dimension, const GV_TurboQuantConfig *config);
 void turboquant_destroy(GV_TurboQuantizer *quantizer);
 
 GV_TurboQuantCode *turboquant_encode(const GV_TurboQuantizer *quantizer, const float *vector);
+/** @brief Bytes of one code; a code is one block without pointers, so it may be copied. */
+size_t turboquant_code_size(const GV_TurboQuantizer *quantizer);
+
 void turboquant_code_destroy(GV_TurboQuantCode *code);
 
 int turboquant_prepare_query(const GV_TurboQuantizer *quantizer, const float *query,

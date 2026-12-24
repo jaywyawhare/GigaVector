@@ -76,6 +76,7 @@ void *ivfturboquant_create(size_t dimension, const GV_IVFTurboQuantConfig *confi
         gv_free(idx);
         return NULL;
     }
+    idx->set.code_size = turboquant_code_size(idx->quantizer);
     return idx;
 }
 
@@ -181,8 +182,8 @@ int ivfturboquant_update(void *index, size_t entry_index, const float *new_data,
         e = ivf_set_find(&idx->set, entry_index, NULL);
     }
     memcpy(e->vector->data, new_data, dimension * sizeof(float));
-    turboquant_code_destroy((GV_TurboQuantCode *)e->payload);
-    e->payload = code;
+    memcpy(e->payload, code, idx->set.code_size);
+    turboquant_code_destroy(code);
     return 0;
 }
 
