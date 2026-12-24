@@ -16,7 +16,10 @@ distinct from the in-process cffi bindings under ``python/src/gigavector``.
 
 from __future__ import annotations
 
+import http.client
 import json
+import os
+import select
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,6 +43,98 @@ class GigaVectorError(Exception):
         self.code = code
 
 
+_MAX_IDLE = 32
+
+
+class _Pool:
+    """Idle keep-alive connections to one server, shared by a client and its collections."""
+
+    def __init__(self, base_url: str):
+        self.pid, self.idle = os.getpid(), []
+        url = urllib.parse.urlsplit(base_url)
+        self.kind = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(url.scheme)
+        if url.scheme in urllib.request.getproxies() and not urllib.request.proxy_bypass(url.netloc):
+            self.kind = None
+        self.netloc, self.path = url.netloc, url.path
+
+    def take(self) -> Any:
+        """An idle connection the server has not closed, or None."""
+        if self.pid != os.getpid():
+            self.pid, self.idle = os.getpid(), []
+        while True:
+            try:
+                conn = self.idle.pop()
+            except IndexError:
+                return None
+            if not _readable(conn.sock):
+                return conn
+            conn.close()
+
+    def close(self) -> None:
+        conn = self.take()
+        while conn is not None:
+            conn.close()
+            conn = self.take()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def exchange(self, method: str, path: str, data: bytes | None, headers: dict, timeout: float) -> tuple[int, bytes]:
+        """Send one request and read its whole answer, over an idle connection when there is one."""
+        conn = self.take()
+        if conn is not None:
+            try:
+                return self._send(conn, method, path, data, headers, timeout)
+            except _Stale:
+                pass
+        try:
+            return self._send(self.kind(self.netloc), method, path, data, headers, timeout)
+        except _Stale as e:
+            raise e.__cause__ from None
+
+    def _send(self, conn: Any, method: str, path: str, data: bytes | None, headers: dict,
+              timeout: float) -> tuple[int, bytes]:
+        """One attempt; raises _Stale when the connection broke and the request is safe to repeat."""
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        try:
+            try:
+                conn.request(method, self.path + path, data, headers)
+            except ConnectionError as e:
+                raise _Stale from urllib.error.URLError(e)
+            except OSError as e:
+                raise urllib.error.URLError(e) from None
+            try:
+                resp = conn.getresponse()
+            except ConnectionError as e:
+                if method != "GET":
+                    raise
+                raise _Stale from e
+            raw = resp.read()
+        except BaseException:
+            conn.close()
+            raise
+        if conn.sock is not None and len(self.idle) < _MAX_IDLE:
+            self.idle.append(conn)
+        else:
+            conn.close()
+        return resp.status, raw
+
+
+class _Stale(Exception):
+    """The server closed the connection before it took the request."""
+
+
+def _readable(sock: Any) -> bool:
+    """Whether an idle socket has data or was closed; either way it cannot carry another request."""
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(sock, select.POLLIN)
+        return bool(poller.poll(0))
+    return bool(select.select([sock], [], [], 0)[0])
+
+
 def _quote(part: str) -> str:
     return urllib.parse.quote(part, safe="")
 
@@ -61,6 +156,7 @@ class GigaVector:
         self._scope = _collection_path(collection) if collection is not None else ""
         self.api_key = api_key
         self.timeout = timeout
+        self._pool = _Pool(self.base_url)
 
     def _request(self, method: str, path: str, body: Any = None) -> Any:
         data = None
@@ -70,26 +166,40 @@ class GigaVector:
             headers["Content-Type"] = "application/json"
         if self.api_key:
             headers["X-API-Key"] = self.api_key
-        req = urllib.request.Request(self.base_url + path, data=data,
-                                     method=method, headers=headers)
+        status, raw = 0, b""
+        if self._pool.kind:
+            status, raw = self._pool.exchange(method, path, data, headers, self.timeout)
+        if status < 400 and not 200 <= status < 300:
+            status, raw = self._open(method, path, data, headers)
+        if status < 400:
+            return json.loads(raw) if raw else None
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            obj = {}
+        raise GigaVectorError(status, obj.get("error"), obj.get("message"))
+
+    def _open(self, method: str, path: str, data: bytes | None, headers: dict) -> tuple[int, bytes]:
+        """The same request through urllib, which knows proxies and redirects."""
+        req = urllib.request.Request(self.base_url + path, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
-                return json.loads(raw) if raw else None
+                return resp.status, resp.read()
         except urllib.error.HTTPError as e:
-            raw = e.read()
-            try:
-                obj = json.loads(raw)
-            except Exception:
-                obj = {}
-            raise GigaVectorError(e.code, obj.get("error"), obj.get("message")) from None
+            return e.code, e.read()
+
+    def close(self) -> None:
+        """Close the idle connections; the next request opens a new one."""
+        self._pool.close()
 
     def health(self) -> dict:
         return self._request("GET", "/health")
 
     def collection(self, name: str) -> "GigaVector":
         """The same client working inside collection ``name``."""
-        return GigaVector(self.base_url, self.api_key, self.timeout, name)
+        scoped = GigaVector(self.base_url, self.api_key, self.timeout, name)
+        scoped._pool = self._pool
+        return scoped
 
     def create_collection(self, name: str, dimension: int, **options: Any) -> dict:
         """Create a collection; options: index, text_field, max_vectors, max_memory_bytes."""

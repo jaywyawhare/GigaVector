@@ -18,6 +18,8 @@ for row in docs.scroll():
     print(row["id"])
 ```
 
+Requests reuse idle connections, one per thread that is asking; `close()` drops them.
+
 Keep `id`, not `index`: the server renumbers rows when it reclaims deleted
 ones. [`clients/openapi.json`](../openapi.json) describes every route.
 

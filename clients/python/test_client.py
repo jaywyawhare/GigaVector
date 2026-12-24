@@ -1,7 +1,13 @@
 """Tests of the REST client against a running gvserver (GV_URL, GV_API_KEY)."""
 
+import json
 import os
+import socket
+import threading
+import time
 import unittest
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from gigavector import GigaVector, GigaVectorError
 
@@ -49,6 +55,89 @@ class ClientTest(unittest.TestCase):
         with self.assertRaises(GigaVectorError) as e:
             self.main.collection("nope").stats()
         self.assertEqual(e.exception.status, 404)
+
+
+class _Echo(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 0.3
+
+    def log_message(self, *args):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.server.connections += 1
+
+    def do_GET(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.requests += 1
+        if self.path == "/old/health":
+            self.send_response(302)
+            self.send_header("Location", "/health")
+            body = b""
+        elif self.path == "/health":
+            self.send_response(200)
+            body = json.dumps({"key": self.headers.get("X-API-Key")}).encode()
+        elif self.path == "/stats":
+            self.close_connection = True
+            return
+        else:
+            self.send_response(409)
+            body = b'{"error": "taken", "message": "no"}'
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET
+
+
+class ConnectionTest(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Echo)
+        self.server.daemon_threads = True
+        self.server.connections = self.server.requests = 0
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.client = GigaVector(self.url, "k")
+        self.addCleanup(self.client.close)
+
+    def test_one_connection_serves_many_requests(self):
+        for _ in range(5):
+            self.assertEqual(self.client.health(), {"key": "k"})
+            with self.assertRaises(GigaVectorError) as e:
+                self.client.collection("c").add_vector([1.0])
+            self.assertEqual((e.exception.status, e.exception.code), (409, "taken"))
+        self.assertEqual((self.server.connections, self.server.requests), (1, 10))
+
+    def test_a_closed_idle_connection_is_replaced(self):
+        self.client.health()
+        time.sleep(0.6)
+        with self.assertRaises(GigaVectorError):
+            self.client.add_vector([1.0])
+        self.assertEqual((self.server.connections, self.server.requests), (2, 2))
+
+    def test_threads_get_their_own_connection(self):
+        def work():
+            for _ in range(20):
+                self.assertEqual(self.client.health(), {"key": "k"})
+        threads = [threading.Thread(target=work) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(self.server.requests, 120)
+        self.assertLessEqual(self.server.connections, 6)
+
+    def test_redirects_and_failures(self):
+        self.assertEqual(GigaVector(self.url + "/old", "k").health(), {"key": "k"})
+        with self.assertRaises(ConnectionError):
+            self.client.stats()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            with self.assertRaises(urllib.error.URLError):
+                GigaVector(f"http://127.0.0.1:{s.getsockname()[1]}").health()
 
 
 if __name__ == "__main__":
