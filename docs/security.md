@@ -106,7 +106,8 @@ directory.
 present, equals `client_id`. A manager without `issuer_url` and `client_id` rejects every token. To
 bind an id_token to one login, generate a nonce and use `sso_get_auth_url_nonce`, then
 `sso_exchange_code_nonce` or `sso_validate_token_nonce` with the same value. SAML claims are read only
-from the single signed Assertion, which closes signature-wrapping attacks.
+from the single signed Assertion, which closes signature-wrapping attacks. The Signature must be a direct
+child of the element it signs, and claims come from exactly the bytes its digest covers.
 
 ---
 

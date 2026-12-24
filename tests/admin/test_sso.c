@@ -410,19 +410,19 @@ static const char SAML_USERS[] =
     "<saml:Attribute Name=\"groups\"><saml:AttributeValue>users</saml:AttributeValue></saml:Attribute>";
 
 static void build_assertion(char *out, size_t n, const char *id, const char *user,
-                            const char *attrs, const char *sig) {
+                            const char *attrs) {
     char nb[64], na[64];
     time_t now = time(NULL);
     xs_time(now - 60, nb, sizeof(nb));
     xs_time(now + 3600, na, sizeof(na));
     snprintf(out, n,
         "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"%s\">"
-        "<saml:Issuer>idp</saml:Issuer>%s"
+        "<saml:Issuer>idp</saml:Issuer>"
         "<saml:Subject><saml:NameID>%s</saml:NameID></saml:Subject>"
         "<saml:Conditions NotBefore=\"%s\" NotOnOrAfter=\"%s\">"
         "<saml:AudienceRestriction><saml:Audience>urn:sp</saml:Audience></saml:AudienceRestriction>"
         "</saml:Conditions><saml:AttributeStatement>%s</saml:AttributeStatement>"
-        "</saml:Assertion>", id, sig, user, nb, na, attrs);
+        "</saml:Assertion>", id, user, nb, na, attrs);
 }
 
 /** @brief Replace every @p from in @p s, which holds @p n bytes, by @p to. */
@@ -435,11 +435,8 @@ static void replace_all(char *s, size_t n, const char *from, const char *to) {
     }
 }
 
-/** @brief Sign an assertion for alice carrying @p attrs, with its elements in namespace prefix @p prefix. */
-static int sign_assertion(EVP_PKEY *key, const char *attrs, const char *prefix, char *out, size_t n) {
-    char bare[4096];
-    build_assertion(bare, sizeof(bare), "_a1", "alice", attrs, "");
-    replace_all(bare, sizeof(bare), "saml:", prefix);
+/** @brief Sign the element "_a1" @p bare is and write it with the signature after its Issuer. */
+static int sign_element(EVP_PKEY *key, const char *bare, char *out, size_t n) {
     unsigned char dig[32];
     unsigned int dl = 0;
     EVP_Digest(bare, strlen(bare), dig, &dl, EVP_sha256(), NULL);
@@ -464,8 +461,34 @@ static int sign_assertion(EVP_PKEY *key, const char *attrs, const char *prefix, 
     snprintf(sig, sizeof(sig),
         "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
         "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature>", si, sig_b64);
-    build_assertion(out, n, "_a1", "alice", attrs, sig);
-    replace_all(out, n, "saml:", prefix);
+    const char *at = strstr(bare, ">idp</");
+    at = at ? strchr(at + 6, '>') : NULL;
+    if (!at) return -1;
+    snprintf(out, n, "%.*s%s%s", (int)(at + 1 - bare), bare, sig, at + 1);
+    return 0;
+}
+
+/** @brief Sign an assertion for alice carrying @p attrs, with its elements in namespace prefix @p prefix. */
+static int sign_assertion(EVP_PKEY *key, const char *attrs, const char *prefix, char *out, size_t n) {
+    char bare[4096];
+    build_assertion(bare, sizeof(bare), "_a1", "alice", attrs);
+    replace_all(bare, sizeof(bare), "saml:", prefix);
+    return sign_element(key, bare, out, n);
+}
+
+/** @brief Copy @p doc to @p out with its signature moved in front of the first @p mark outside it, @p skip bytes further. */
+static int move_signature(const char *doc, const char *mark, size_t skip, char *out, size_t n) {
+    static const char close[] = "</ds:Signature>";
+    const char *from = strstr(doc, "<ds:Signature "), *end = from ? strstr(from, close) : NULL;
+    if (!end || strlen(doc) >= n) return -1;
+    end += sizeof(close) - 1;
+    size_t len = (size_t)(end - from);
+    snprintf(out, n, "%.*s%s", (int)(from - doc), doc, end);
+    char *at = strstr(out, mark);
+    if (!at) return -1;
+    at += skip;
+    memmove(at + len, at, strlen(at) + 1);
+    memcpy(at, from, len);
     return 0;
 }
 
@@ -544,6 +567,69 @@ static int test_saml_attribute_prefixes(void) {
     return bad ? -1 : 0;
 }
 
+static int test_saml_moved_signature(void) {
+    static const char attrs[] =
+        "<saml:Attribute FriendlyName=\"groups\" Name=\"dept\"><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>"
+        "</saml:AttributeStatement><saml:AuthnStatement SessionNotOnOrAfter=\"2100-01-01T00:00:00Z\"/><saml:AttributeStatement>";
+    static const struct { const char *mark; size_t skip; int old, ok; } moves[] = {
+        {"<saml:Issuer>", 0, 0, 1},
+        {"</saml:Assertion>", 0, 0, 1},
+        {"<saml:Issuer>", 0, 1, 0},
+        {"NotOnOrAfter=", 7, 1, 0},
+        {"NotOnOrAfter=", 7, 0, 0},
+        {"FriendlyName=", 8, 0, 0},
+        {"FriendlyName=", 0, 0, 0},
+        {"<saml:NameID>", 0, 0, 0},
+        {"alice", 2, 0, 0},
+        {"<saml:Audience>", 0, 0, 0},
+        {"<!-- note -->", 5, 0, 0},
+        {"<saml:Assertion ", 0, 0, 0},
+    };
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    ASSERT(key != NULL, "rsa keygen");
+    GV_SSOManager *mgr = saml_manager(key);
+    ASSERT(mgr != NULL, "create saml");
+    static char bare[2][8192], fresh[2][8192], doc[8192];
+    for (int old = 0; old < 2; old++) {
+        build_assertion(bare[old], sizeof(bare[old]), "_a1", "alice", attrs);
+        replace_all(bare[old], sizeof(bare[old]), "<saml:Subject>", "<!-- note --><saml:Subject>");
+        if (old) replace_all(bare[old], sizeof(bare[old]), " NotOnOrAfter=\"", " NotOnOrAfter=\"2001-01-01T00:00:00Z\" Was=\"");
+        ASSERT(sign_element(key, bare[old], fresh[old], sizeof(fresh[old])) == 0, "sign");
+    }
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(moves) / sizeof(moves[0]); i++) {
+        ASSERT(move_signature(fresh[moves[i].old], moves[i].mark, moves[i].skip, doc, sizeof(doc)) == 0, "move signature");
+        GV_SSOToken *t = saml_validate(mgr, doc);
+        if ((t != NULL) != moves[i].ok || (t && t->is_admin)) {
+            fprintf(stderr, "FAIL: signature moved to '%s'+%zu, expired %d: accepted %d, admin %d\n", moves[i].mark,
+                    moves[i].skip, moves[i].old, t != NULL, t ? t->is_admin : 0);
+            bad++;
+        }
+        sso_free_token(t);
+    }
+
+    static char inner[4096], response[8192];
+    build_assertion(inner, sizeof(inner), "_a2", "alice", SAML_USERS);
+    snprintf(response, sizeof(response), "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"_a1\">"
+             "<saml:Issuer>idp</saml:Issuer>%s</samlp:Response>", inner);
+    ASSERT(sign_element(key, response, fresh[0], sizeof(fresh[0])) == 0, "sign response");
+    GV_SSOToken *t = saml_validate(mgr, fresh[0]);
+    if (!t || !t->subject || strcmp(t->subject, "alice") != 0 || t->group_count != 1) {
+        fprintf(stderr, "FAIL: signed response refused\n");
+        bad++;
+    }
+    sso_free_token(t);
+    ASSERT(move_signature(fresh[0], "<saml:Subject>", 0, doc, sizeof(doc)) == 0, "move signature");
+    if ((t = saml_validate(mgr, doc)) != NULL) {
+        fprintf(stderr, "FAIL: signature of the response accepted inside its assertion\n");
+        bad++;
+    }
+    sso_free_token(t);
+    sso_destroy(mgr);
+    EVP_PKEY_free(key);
+    return bad ? -1 : 0;
+}
+
 static int test_saml_signature_wrapping(void) {
     EVP_PKEY *key = EVP_RSA_gen(2048);
     ASSERT(key != NULL, "rsa keygen");
@@ -560,7 +646,7 @@ static int test_saml_signature_wrapping(void) {
     sso_free_token(t);
 
     build_assertion(evil, sizeof(evil), "_evil", "root",
-        "<saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>", "");
+        "<saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>");
     snprintf(doc, sizeof(doc),
         "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"_r\">%s%s</samlp:Response>",
         evil, signed_a);
@@ -620,6 +706,7 @@ int main(void) {
 #ifdef GV_HAVE_OPENSSL
         {"Testing saml_signature_wrapping...", test_saml_signature_wrapping},
         {"Testing saml_attribute_prefixes...", test_saml_attribute_prefixes},
+        {"Testing saml_moved_signature...", test_saml_moved_signature},
 #endif
     };
     int n = sizeof(tests) / sizeof(tests[0]);

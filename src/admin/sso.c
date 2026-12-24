@@ -1054,6 +1054,21 @@ static int saml_element_extent(const char *open_tag, const char *local,
     return -1;
 }
 
+/** @brief The '>' that ends @p tag, skipping quoted attribute values; NULL when there is none. */
+static const char *saml_tag_end(const char *tag) {
+    char quote = '\0';
+    for (const char *p = tag; *p; p++) {
+        if (quote) {
+            if (*p == quote) quote = '\0';
+        } else if (*p == '"' || *p == '\'') {
+            quote = *p;
+        } else if (*p == '>') {
+            return p;
+        }
+    }
+    return NULL;
+}
+
 /** @brief Content of the first <Attribute> whose Name is @p name, in any namespace prefix, up to *@p end; NULL when absent. */
 static const char *saml_find_attribute(const char *xml, const char *name, const char **end) {
     char needle[512];
@@ -1200,6 +1215,29 @@ static const char *saml_find_id_element(const char *xml, const char *id) {
     return lt;
 }
 
+/** @brief 1 when the tag at @p child opens a direct child element of the element at @p parent. */
+static int saml_is_child(const char *parent, const char *child) {
+    int depth = 0;
+    for (const char *p = parent; p && p <= child; p = strchr(p, '<')) {
+        if (p == child) return depth == 1;
+        const char *close = strncmp(p, "<!--", 4) == 0 ? "-->" : strncmp(p, "<![CDATA[", 9) == 0 ? "]]>"
+                            : strncmp(p, "<?", 2) == 0 ? "?>" : NULL;
+        if (close) {
+            p = strstr(p + (p[1] == '!' ? 4 : 2), close);
+            if (!p) return 0;
+            p += strlen(close);
+            continue;
+        }
+        const char *gt = saml_tag_end(p);
+        if (!gt) return 0;
+        if (p[1] == '/') depth--;
+        else if (gt[-1] != '/') depth++;
+        if (depth <= 0) return 0;
+        p = gt + 1;
+    }
+    return 0;
+}
+
 /**
  * @brief Verify the XML-DSig of decoded SAML @p xml against @p trusted and fill @p ext.
  * @return 1 when signature and reference digest validate, else 0.
@@ -1321,24 +1359,15 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
     if (saml_element_extent(signed_elem, signed_local, &signed_end) != 0)
         return 0;
     if (signed_end > xml + xml_len) return 0;
+    if (sig_end > signed_end || !saml_is_child(signed_elem, sig_open)) return 0;
 
     {
         EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
         if (!mdctx) return 0;
         int digest_ok = 0;
         if (EVP_DigestInit_ex(mdctx, dig_md, NULL) == 1) {
-            int ok = 1;
-            if (sig_open >= signed_elem && sig_end <= signed_end) {
-                if (EVP_DigestUpdate(mdctx, signed_elem,
-                                     (size_t)(sig_open - signed_elem)) != 1)
-                    ok = 0;
-                if (ok && EVP_DigestUpdate(mdctx, sig_end,
-                                     (size_t)(signed_end - sig_end)) != 1)
-                    ok = 0;
-            } else {
-                ok = 0;
-            }
-            if (ok) {
+            if (EVP_DigestUpdate(mdctx, signed_elem, (size_t)(sig_open - signed_elem)) == 1 &&
+                EVP_DigestUpdate(mdctx, sig_end, (size_t)(signed_end - sig_end)) == 1) {
                 unsigned char got[EVP_MAX_MD_SIZE];
                 unsigned int got_len = 0;
                 if (EVP_DigestFinal_ex(mdctx, got, &got_len) == 1 &&
@@ -1372,6 +1401,15 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
     ext->sig_start = sig_open;
     ext->sig_end = sig_end;
     return 1;
+}
+
+/** @brief Reduce @p doc to the bytes the digest of @p ext covers: the signed element without its Signature. */
+static void saml_keep_signed_text(char *doc, const SamlSignedExtent *ext) {
+    size_t head = (size_t)(ext->sig_start - ext->signed_start);
+    size_t tail = (size_t)(ext->signed_end - ext->sig_end);
+    memmove(doc, ext->signed_start, head);
+    memmove(doc + head, ext->sig_end, tail);
+    doc[head + tail] = '\0';
 }
 
 #endif /* GV_HAVE_OPENSSL */
@@ -1420,78 +1458,33 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
         return NULL;
     }
 
-    const char *as_open = saml_find_open_tag(xml, "Assertion");
-    if (!as_open || saml_find_open_tag(as_open + 1, "Assertion")) {
-        gv_free(decoded);
-        return NULL;
-    }
-    const char *as_end = NULL;
-    {
-        const char *as_gt = strchr(as_open, '>');
-        const char *e = as_gt ? as_gt + 1 : NULL;
-        while (e) {
-            const char *c = strstr(e, "Assertion>");
-            if (!c) { e = NULL; break; }
-            const char *q = c - 1;
-            if (*q == ':') {
-                q--;
-                while (q > as_open && (isalnum((unsigned char)*q) || *q == '_' ||
-                                       *q == '-' || *q == '.')) q--;
-            }
-            if (q > as_open && q[0] == '/' && q[-1] == '<') {
-                as_end = c + strlen("Assertion>");
-                break;
-            }
-            e = c + 1;
-        }
-        if (!as_end) {
-            gv_free(decoded);
-            return NULL;
-        }
-    }
-
-    const char *unsigned_start = NULL, *unsigned_end = NULL;
-    {
-        int verified = 0;
+    const char *as_open = saml_find_open_tag(xml, "Assertion"), *as_end = NULL;
+    int single = as_open && !saml_find_open_tag(as_open + 1, "Assertion");
+    int verified = 0;
 
 #ifdef GV_HAVE_OPENSSL
-        if (config && config->saml_idp_cert_pem &&
-            config->saml_idp_cert_pem[0]) {
-            SamlSignedExtent ext;
-            memset(&ext, 0, sizeof(ext));
-            verified = saml_verify_xmldsig(xml, decoded_len,
-                                           config->saml_idp_cert_pem, &ext);
-            int in_sig = as_open >= ext.sig_start && as_end <= ext.sig_end;
-            if (verified &&
-                !(as_open >= ext.signed_start && as_end <= ext.signed_end && !in_sig)) {
-                verified = 0;
-            }
-            unsigned_start = ext.sig_start;
-            unsigned_end = ext.sig_end;
-        }
+    SamlSignedExtent ext;
+    if (single && config &&
+        saml_verify_xmldsig(xml, decoded_len, config->saml_idp_cert_pem, &ext)) {
+        verified = 1;
+        saml_keep_signed_text((char *)decoded, &ext);
+        as_open = saml_find_open_tag(xml, "Assertion");
+    }
 #else
-        (void)config;
+    (void)config;
 #endif
 
 #ifdef GV_SAML_ALLOW_UNSIGNED
-        verified = 1;
+    verified = 1;
 #endif
 
-        if (!verified) {
-            gv_free(decoded);
-            return NULL;
-        }
+    if (!single || !verified || !as_open || saml_element_extent(as_open, "Assertion", &as_end) != 0) {
+        gv_free(decoded);
+        return NULL;
     }
-
-    {
-        const char *us = unsigned_start > as_open ? unsigned_start : as_open;
-        const char *ue = unsigned_end < as_end ? unsigned_end : as_end;
-        if (unsigned_start && us < ue) memset((char *)us, ' ', (size_t)(ue - us));
-        size_t alen = (size_t)(as_end - as_open);
-        memmove(decoded, as_open, alen);
-        decoded[alen] = '\0';
-        decoded_len = alen;
-    }
+    decoded_len = (size_t)(as_end - as_open);
+    memmove(decoded, as_open, decoded_len);
+    decoded[decoded_len] = '\0';
 
     GV_SSOToken *token = alloc_token();
     if (!token) {
