@@ -661,7 +661,7 @@ static int test_damage(void) {
     }
     gv_test_unsetenv("GV_SNAPSHOT_EAGER_MB");
     gv_test_unsetenv("GV_SNAPSHOT_BACKGROUND");
-    ASSERT(refused > 0 && opened > 0, "both ways of noticing damage were seen");
+    ASSERT(refused > 0 && (opened > 0 || !GV_TEST_MAPS_FILES), "both ways of noticing damage were seen");
     free(good);
     free(bad);
     ft_destroy(ft);

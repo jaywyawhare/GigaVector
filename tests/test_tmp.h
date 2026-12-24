@@ -24,6 +24,13 @@
 #include <unistd.h>
 #endif
 
+/** @brief 1 where snapshots are mapped, so that damage can surface after the open. */
+#ifdef _WIN32
+#define GV_TEST_MAPS_FILES 0
+#else
+#define GV_TEST_MAPS_FILES 1
+#endif
+
 static inline const char *gv_test_tmp_root(void) {
     const char *root = getenv("TMPDIR");
     if (!root || !*root) root = getenv("TEMP");

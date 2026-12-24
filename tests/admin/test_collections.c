@@ -33,7 +33,7 @@ static GV_Collections *reopen(size_t max_open) {
 /** @brief An empty directory of this test with a registry over it. */
 static GV_Collections *fresh(size_t max_open) {
     CHECK(gv_test_make_temp_path(g_dir, sizeof(g_dir), "gv_coll", "") == 0);
-    remove(g_dir);
+    rmdir(g_dir);
     return reopen(max_open);
 }
 
@@ -63,7 +63,7 @@ static void drop_all(GV_Collections *c) {
     }
     gv_free(names);
     collections_destroy(c);
-    CHECK(remove(g_dir) == 0);
+    CHECK(rmdir(g_dir) == 0);
 }
 
 static void test_names(void) {

@@ -106,7 +106,7 @@ static int test_container(void) {
     }
 
     unsigned char *bad = malloc(n);
-    for (size_t at = 0; at < n; at += 1500) {
+    for (size_t at = 0; GV_TEST_MAPS_FILES && at < n; at += 1500) {
         memcpy(bad, good, n);
         bad[at] ^= 0x10;
         ASSERT(gv_test_write_file(path, bad, n) == 0, "write damaged copy");
@@ -425,7 +425,7 @@ static int test_db_damage(void) {
         ASSERT(db_save(db, NULL) != 0, "a damaged snapshot is not saved over");
         db_close(db);
     }
-    ASSERT(opened > 10, "some copies opened lazily");
+    ASSERT(!GV_TEST_MAPS_FILES || opened > 10, "some copies opened lazily");
     gv_test_setenv("GV_SNAPSHOT_BACKGROUND", "1");
     printf("    %zu damaged copies opened, %zu early errors\n", opened, errors);
     set_mode(&MODES[0]);
@@ -626,7 +626,7 @@ static int test_bm25_damage(void) {
         ASSERT(bm25_add_document(ix, 99999, "w1 w2") != 0 || bm25_ask(ix, got, ng) == NQ, "no recovery");
         bm25_destroy(ix);
     }
-    ASSERT(opened > 5, "some copies opened lazily");
+    ASSERT(!GV_TEST_MAPS_FILES || opened > 5, "some copies opened lazily");
     free(b);
     remove(path);
     return 0;

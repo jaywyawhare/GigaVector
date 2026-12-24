@@ -90,7 +90,7 @@ static void test_permissions(void) {
     good_file(text, sizeof(text), ",\"quota\":{\"max_vectors\":2}");
     CHECK(load(text, &k, why) == 0 && k.count == 3);
     CHECK(gv_test_make_temp_path(dir, sizeof(dir), "gv_keys_coll", "") == 0);
-    remove(dir);
+    rmdir(dir);
     GV_ServerConfig cfg;
     server_config_init(&cfg);
     cfg.rbac_namespace = "default";
@@ -142,7 +142,7 @@ static void test_permissions(void) {
     CHECK(ask(&c, KEY_A, GV_HTTP_DELETE, "/collections/docs", NULL) == 200);
     CHECK(ask(&c, KEY_A, GV_HTTP_DELETE, "/collections/log-1", NULL) == 200);
     collections_destroy(c.collections);
-    CHECK(remove(dir) == 0);
+    CHECK(rmdir(dir) == 0);
     db_close(c.db);
     api_policy_destroy(c.policy);
     api_keys_free(&k);

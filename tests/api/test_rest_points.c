@@ -297,7 +297,7 @@ static void test_train(void) {
 static void test_backup(void) {
     char dir[512], path[700], restored[700];
     CHECK(gv_test_make_temp_path(dir, sizeof(dir), "gv_rest_backup", "") == 0);
-    remove(dir);
+    rmdir(dir);
 #ifdef _WIN32
     CHECK(_mkdir(dir) == 0);
 #else
