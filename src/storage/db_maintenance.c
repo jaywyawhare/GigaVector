@@ -1227,18 +1227,13 @@ int db_start_background_compaction(GV_Database *db) {
         return 0;
     }
 
-    db->compaction_running = 1;
     int result = pthread_create(&db->compaction_thread, NULL,
                                 db_compaction_thread, db);
+    db->compaction_running = result == 0;
 
     pthread_mutex_unlock(&db->compaction_mutex);
 
-    if (result != 0) {
-        db->compaction_running = 0;
-        return -1;
-    }
-
-    return 0;
+    return result == 0 ? 0 : -1;
 }
 
 void db_stop_background_compaction(GV_Database *db) {

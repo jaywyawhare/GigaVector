@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -205,6 +209,61 @@ static int test_background_compaction(void) {
     return 0;
 }
 
+#if defined(_WIN32) || defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define HOOK_THREADS 0
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define HOOK_THREADS 0
+#endif
+#endif
+#ifndef HOOK_THREADS
+#define HOOK_THREADS 1
+#endif
+
+#if HOOK_THREADS
+#include <dlfcn.h>
+#include <errno.h>
+
+static GV_Database *g_no_thread_for; /**< While set, no thread starts, and unlocks of its compaction mutex are watched. */
+static int g_refused;
+static int g_seen_running;
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*run)(void *), void *arg) {
+    static int (*real)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+    if (g_no_thread_for != NULL) {
+        g_refused++;
+        return EAGAIN;
+    }
+    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "pthread_create");
+    return real(thread, attr, run, arg);
+}
+
+int pthread_mutex_unlock(pthread_mutex_t *m) {
+    static int (*real)(pthread_mutex_t *);
+    if (g_no_thread_for != NULL && m == &g_no_thread_for->compaction_mutex) g_seen_running += g_no_thread_for->compaction_running;
+    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "pthread_mutex_unlock");
+    return real(m);
+}
+#endif
+
+/** @brief When the compaction thread cannot start, nobody who takes the mutex sees it as running. */
+static int test_background_compaction_no_thread(void) {
+#if HOOK_THREADS
+    GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_KDTREE);
+    ASSERT(db != NULL, "db open");
+    g_no_thread_for = db;
+    int rc = db_start_background_compaction(db);
+    g_no_thread_for = NULL;
+    if (g_refused > 0) {
+        ASSERT(rc == -1, "start reports the missing thread");
+        ASSERT(g_seen_running == 0, "never published as running");
+        ASSERT(db_start_background_compaction(db) == 0, "starts once threads are available");
+    }
+    db_close(db);
+#endif
+    return 0;
+}
+
 static int test_detailed_stats(void) {
     GV_Database *db = db_open(NULL, 3, GV_INDEX_TYPE_KDTREE);
     ASSERT(db != NULL, "db open");
@@ -308,6 +367,7 @@ int main(void) {
     rc |= test_resource_limits();
     rc |= test_compaction();
     rc |= test_background_compaction();
+    rc |= test_background_compaction_no_thread();
     rc |= test_detailed_stats();
     rc |= test_health_check();
     rc |= test_record_latency_recall();
