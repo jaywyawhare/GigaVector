@@ -9,6 +9,7 @@
 #include "features/knowledge_graph.h"
 #include "features/graph_db.h"
 #include "core/memory.h"
+#include "core/utils.h"
 #include "api/txn_registry.h"
 #include "api/api_policy.h"
 #include "admin/collections.h"
@@ -326,8 +327,8 @@ int rest_id_valid(const char *id) {
 const char *rest_validate_insert_item(const GV_JsonValue *item, size_t dim, float *vec) {
     if (!item || !gv_json_is_object(item)) return "item must be an object";
     const GV_JsonValue *data = gv_json_object_get(item, "data");
-    if (!data || !gv_json_is_array(data)) return "missing 'data' array";
-    if (gv_json_array_length(data) != dim) return "dimension mismatch";
+    if (!rest_is_vector(data)) return "missing 'data' array";
+    if (rest_vector_length(data) != dim) return "dimension mismatch";
     if (rest_parse_vector(data, dim, vec) != 0) return "vector values must be finite numbers";
     const GV_JsonValue *meta = gv_json_object_get(item, "metadata");
     if (meta && !gv_json_is_object(meta)) return "'metadata' must be an object";
@@ -531,11 +532,70 @@ GV_HttpResponse *rest_distance_error(void) {
                             "'distance' must be one of euclidean, cosine, dot_product, manhattan, hamming, jaccard");
 }
 
-/** @brief Copy a JSON array of exactly @p dim finite floats into @p out; 0 or -1. */
-int rest_parse_vector(const GV_JsonValue *arr, size_t dim, float *out) {
-    if (arr == NULL || !gv_json_is_array(arr) || gv_json_array_length(arr) != dim) {
-        return -1;
+int rest_is_vector(const GV_JsonValue *v) {
+    return gv_json_is_array(v) || gv_json_is_string(v);
+}
+
+size_t rest_vector_length(const GV_JsonValue *v) {
+    if (!gv_json_is_string(v)) return gv_json_array_length(v);
+    const char *text = gv_json_get_string(v);
+    size_t n = strlen(text);
+    if (n == 0 || n % 4 != 0) return 0;
+    size_t bytes = n / 4 * 3 - (text[n - 1] == '=') - (text[n - 1] == '=' && text[n - 2] == '=');
+    return bytes % sizeof(float) == 0 ? bytes / sizeof(float) : 0;
+}
+
+/** Six-bit value of each base64 character plus REST_B64_OK; 0 for the others. */
+#define REST_B64_OK 0x40
+static const unsigned char rest_b64[256] = {
+    ['A'] = 64, ['B'] = 65, ['C'] = 66, ['D'] = 67, ['E'] = 68, ['F'] = 69, ['G'] = 70, ['H'] = 71,
+    ['I'] = 72, ['J'] = 73, ['K'] = 74, ['L'] = 75, ['M'] = 76, ['N'] = 77, ['O'] = 78, ['P'] = 79,
+    ['Q'] = 80, ['R'] = 81, ['S'] = 82, ['T'] = 83, ['U'] = 84, ['V'] = 85, ['W'] = 86, ['X'] = 87,
+    ['Y'] = 88, ['Z'] = 89, ['a'] = 90, ['b'] = 91, ['c'] = 92, ['d'] = 93, ['e'] = 94, ['f'] = 95,
+    ['g'] = 96, ['h'] = 97, ['i'] = 98, ['j'] = 99, ['k'] = 100, ['l'] = 101, ['m'] = 102, ['n'] = 103,
+    ['o'] = 104, ['p'] = 105, ['q'] = 106, ['r'] = 107, ['s'] = 108, ['t'] = 109, ['u'] = 110, ['v'] = 111,
+    ['w'] = 112, ['x'] = 113, ['y'] = 114, ['z'] = 115, ['0'] = 116, ['1'] = 117, ['2'] = 118, ['3'] = 119,
+    ['4'] = 120, ['5'] = 121, ['6'] = 122, ['7'] = 123, ['8'] = 124, ['9'] = 125, ['+'] = 126, ['/'] = 127,
+};
+
+/** @brief Decode padded base64 @p text that holds @p n bytes into @p out; 0, or -1 when a character is not base64. */
+static int rest_b64_decode(const char *text, unsigned char *out, size_t n) {
+    const unsigned char *in = (const unsigned char *)text;
+    unsigned char ok = REST_B64_OK;
+    size_t i = 0;
+    for (; i + 3 <= n; i += 3, in += 4) {
+        unsigned char a = rest_b64[in[0]], b = rest_b64[in[1]], c = rest_b64[in[2]], d = rest_b64[in[3]];
+        ok &= a & b & c & d;
+        out[i] = (unsigned char)(a << 2 | (b >> 4 & 3));
+        out[i + 1] = (unsigned char)(b << 4 | (c >> 2 & 15));
+        out[i + 2] = (unsigned char)(c << 6 | (d & 63));
     }
+    if (i < n) {
+        unsigned char a = rest_b64[in[0]], b = rest_b64[in[1]], c = i + 1 < n ? rest_b64[in[2]] : REST_B64_OK;
+        ok &= a & b & c;
+        out[i] = (unsigned char)(a << 2 | (b >> 4 & 3));
+        if (i + 1 < n) out[i + 1] = (unsigned char)(b << 4 | (c >> 2 & 15));
+    }
+    return ok ? 0 : -1;
+}
+
+/** @brief Read @p dim base64 little-endian floats into @p out; 0, or -1 when one is malformed or not finite. */
+static int rest_unpack_vector(const char *text, size_t dim, float *out) {
+    if (rest_b64_decode(text, (unsigned char *)out, dim * sizeof(float)) != 0) return -1;
+    int bad = 0;
+    for (size_t i = 0; i < dim; i++) {
+        uint32_t bits;
+        memcpy(&bits, &out[i], sizeof(bits));
+        if (!GV_LITTLE_ENDIAN) bits = __builtin_bswap32(bits);
+        memcpy(&out[i], &bits, sizeof(bits));
+        bad |= (bits & 0x7F800000u) == 0x7F800000u;
+    }
+    return bad ? -1 : 0;
+}
+
+int rest_parse_vector(const GV_JsonValue *arr, size_t dim, float *out) {
+    if (!rest_is_vector(arr) || rest_vector_length(arr) != dim) return -1;
+    if (gv_json_is_string(arr)) return rest_unpack_vector(gv_json_get_string(arr), dim, out);
     for (size_t i = 0; i < dim; i++) {
         double num;
         if (gv_json_get_number(gv_json_array_get(arr, i), &num) != GV_JSON_OK ||
@@ -827,7 +887,7 @@ GV_HttpResponse *rest_handle_txn_vectors(const GV_HandlerContext *ctx,
     GV_JsonValue *single = gv_json_object_get(body, "data");
     GV_JsonValue *many = gv_json_object_get(body, "vectors");
     size_t n = (many && gv_json_is_array(many)) ? gv_json_array_length(many)
-             : (single && gv_json_is_array(single)) ? 1 : 0;
+             : rest_is_vector(single) ? 1 : 0;
     GV_HttpResponse *resp = NULL;
     float *vec = n ? rest_vectors_alloc(1, dim) : NULL;
     size_t staged = 0;

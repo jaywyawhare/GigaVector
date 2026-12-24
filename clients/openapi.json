@@ -1088,7 +1088,7 @@
           "type": "string"
          },
          "query": {
-          "$ref": "#/components/schemas/Vector"
+          "$ref": "#/components/schemas/VectorInput"
          },
          "k": {
           "type": "integer",
@@ -3150,7 +3150,7 @@
           "type": "string"
          },
          "query": {
-          "$ref": "#/components/schemas/Vector"
+          "$ref": "#/components/schemas/VectorInput"
          },
          "k": {
           "type": "integer",
@@ -3493,6 +3493,18 @@
     },
     "description": "As many finite numbers as the database has dimensions"
    },
+   "VectorInput": {
+    "oneOf": [
+     {
+      "$ref": "#/components/schemas/Vector"
+     },
+     {
+      "type": "string",
+      "contentEncoding": "base64",
+      "description": "The same values as little-endian float32 in padded base64"
+     }
+    ]
+   },
    "Metadata": {
     "type": "object",
     "additionalProperties": {
@@ -3555,7 +3567,7 @@
       "$ref": "#/components/schemas/Id"
      },
      "data": {
-      "$ref": "#/components/schemas/Vector"
+      "$ref": "#/components/schemas/VectorInput"
      },
      "metadata": {
       "$ref": "#/components/schemas/Metadata"
@@ -3647,7 +3659,7 @@
     "type": "object",
     "properties": {
      "data": {
-      "$ref": "#/components/schemas/Vector"
+      "$ref": "#/components/schemas/VectorInput"
      },
      "metadata": {
       "$ref": "#/components/schemas/Metadata"
@@ -3785,7 +3797,7 @@
     "type": "object",
     "properties": {
      "query": {
-      "$ref": "#/components/schemas/Vector"
+      "$ref": "#/components/schemas/VectorInput"
      },
      "k": {
       "type": "integer",
@@ -3831,7 +3843,7 @@
     "type": "object",
     "properties": {
      "query": {
-      "$ref": "#/components/schemas/Vector"
+      "$ref": "#/components/schemas/VectorInput"
      },
      "radius": {
       "type": "number",
@@ -3880,7 +3892,7 @@
      "queries": {
       "type": "array",
       "items": {
-       "$ref": "#/components/schemas/Vector"
+       "$ref": "#/components/schemas/VectorInput"
       },
       "minItems": 1,
       "maxItems": 10000
@@ -4032,7 +4044,7 @@
     "type": "object",
     "properties": {
      "query": {
-      "$ref": "#/components/schemas/Vector"
+      "$ref": "#/components/schemas/VectorInput"
      },
      "text": {
       "type": "string"
@@ -4377,7 +4389,7 @@
      "vectors": {
       "type": "array",
       "items": {
-       "$ref": "#/components/schemas/Vector"
+       "$ref": "#/components/schemas/VectorInput"
       },
       "minItems": 1
      }
@@ -4533,7 +4545,7 @@
         "type": "string"
        },
        "data": {
-        "$ref": "#/components/schemas/Vector"
+        "$ref": "#/components/schemas/VectorInput"
        }
       },
       "required": [
@@ -4550,7 +4562,7 @@
        "vectors": {
         "type": "array",
         "items": {
-         "$ref": "#/components/schemas/Vector"
+         "$ref": "#/components/schemas/VectorInput"
         }
        }
       },

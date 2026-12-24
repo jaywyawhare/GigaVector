@@ -25,7 +25,7 @@ def whole(lo=0, hi=None, **more):
 
 
 STR, NUM, BOOL = {"type": "string"}, {"type": "number"}, {"type": "boolean"}
-VECTOR, ID, META, FILTER = ref("Vector"), ref("Id"), ref("Metadata"), ref("Filter")
+VECTOR, VECTOR_IN, ID, META, FILTER = ref("Vector"), ref("VectorInput"), ref("Id"), ref("Metadata"), ref("Filter")
 KNN = {
     "k": whole(1, 65536, default=10),
     "distance": ref("Distance"),
@@ -51,6 +51,8 @@ SCHEMAS = {
            "description": "A row's stable id: 1 to 255 bytes without control characters. It survives compaction; "
                           "the number of a row does not."},
     "Vector": arr(NUM, description="As many finite numbers as the database has dimensions"),
+    "VectorInput": {"oneOf": [ref("Vector"), {**STR, "contentEncoding": "base64",
+                                              "description": "The same values as little-endian float32 in padded base64"}]},
     "Metadata": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]},
                  "description": "Stored as strings; the key chunk_id is reserved"},
     "Filter": {"oneOf": [{**STR, "description": "An expression, for example: color == \"red\" AND price < 10"},
@@ -59,13 +61,13 @@ SCHEMAS = {
     "Distance": {"type": "string", "enum": ["euclidean", "cosine", "dot_product", "manhattan", "hamming"],
                  "default": "euclidean"},
     "Error": obj({"error": STR, "message": STR}, ["error"]),
-    "Item": obj({"id": ID, "data": VECTOR, "metadata": META}, ["data"]),
+    "Item": obj({"id": ID, "data": VECTOR_IN, "metadata": META}, ["data"]),
     "Write": {"oneOf": [ref("Item"), obj({"vectors": arr(ref("Item"))}, ["vectors"])]},
     "Written": obj({"success": BOOL, "inserted": whole(), "upserted": whole(), "created": whole(), "failed": whole(),
                     "indices": arr({"type": ["integer", "null"]}),
                     "errors": arr(obj({"item": whole(), "id": ID, "error": STR}))},
                    ["success", "failed", "indices", "errors"]),
-    "Update": obj({"data": VECTOR, "metadata": META}, minProperties=1,
+    "Update": obj({"data": VECTOR_IN, "metadata": META}, minProperties=1,
                   description="Fields left out keep their value; metadata keys are merged"),
     "Row": obj({"index": whole(description="Row number; changes at compaction"), "id": ID, "data": VECTOR,
                 "metadata": META}, ["index"]),
@@ -76,19 +78,19 @@ SCHEMAS = {
     "Hits": obj({"results": arr(ref("Hit")), "count": whole(), "latency_ms": NUM}, ["results", "count"]),
     "ScoredHits": obj({"results": arr(ref("ScoredHit")), "count": whole(), "latency_ms": NUM},
                       ["results", "count"]),
-    "Search": obj({"query": VECTOR, **KNN, "autocut": {**NUM, "description": "Stop at this many jumps in distance"}},
+    "Search": obj({"query": VECTOR_IN, **KNN, "autocut": {**NUM, "description": "Stop at this many jumps in distance"}},
                   ["query"]),
-    "RangeSearch": obj({"query": VECTOR, "radius": {**NUM, "minimum": 0, "default": 1},
+    "RangeSearch": obj({"query": VECTOR_IN, "radius": {**NUM, "minimum": 0, "default": 1},
                         "max_results": whole(1, 65536, default=100), **{k: KNN[k] for k in KNN if k != "k"}},
                        ["query"]),
-    "BatchSearch": obj({"queries": arr(VECTOR, minItems=1, maxItems=10000), **KNN}, ["queries"],
+    "BatchSearch": obj({"queries": arr(VECTOR_IN, minItems=1, maxItems=10000), **KNN}, ["queries"],
                        description="queries times k may not exceed 65536"),
     "BatchHits": obj({"results": arr(arr(ref("Hit"))), "query_count": whole(), "latency_ms": NUM},
                      ["results", "query_count"]),
     "TextSearch": obj({"query": STR, "k": KNN["k"], "filter": FILTER, **MATCH,
                        "phrase": {**BOOL, "default": False, "description": "Only rows with the words in this order"}, "include_vectors": BOOL,
                        "include_metadata": BOOL}, ["query"]),
-    "HybridSearch": obj({"query": VECTOR, "text": STR, **KNN, **MATCH,
+    "HybridSearch": obj({"query": VECTOR_IN, "text": STR, **KNN, **MATCH,
                          "fusion": {"type": "string", "enum": ["rrf", "linear", "dbsf"], "default": "rrf"},
                          "vector_weight": {**NUM, "minimum": 0}, "text_weight": {**NUM, "minimum": 0},
                          "rrf_k": {**NUM, "exclusiveMinimum": 0}, "candidates": whole(1, 65536)},
@@ -108,7 +110,7 @@ SCHEMAS = {
     "SqlResult": {"oneOf": [obj({"columns": arr(STR), "row_count": whole(), "rows": arr(obj(
         {"index": whole(), "id": ID, "distance": NUM, "values": arr({"type": ["string", "null"]}),
          "metadata": META}))}, ["columns", "rows", "row_count"]), obj({"affected": whole()}, ["affected"])]},
-    "Train": obj({"vectors": arr(VECTOR, minItems=1)}, ["vectors"]),
+    "Train": obj({"vectors": arr(VECTOR_IN, minItems=1)}, ["vectors"]),
     "Job": obj({"job_id": whole(), "kind": STR, "status": {"type": "string",
                 "enum": ["queued", "running", "succeeded", "failed"]}, "status_url": STR, "message": STR},
                ["job_id", "kind", "status"]),
@@ -121,8 +123,8 @@ SCHEMAS = {
                                                         ["name"])]},
     "Collections": obj({"count": whole(), "collections": arr(ref("Collection"))}, ["count", "collections"]),
     "Transaction": obj({"txn_id": STR}, ["txn_id"]),
-    "TransactionWrite": {"oneOf": [obj({"txn_id": STR, "data": VECTOR}, ["txn_id", "data"]),
-                                   obj({"txn_id": STR, "vectors": arr(VECTOR)}, ["txn_id", "vectors"])]},
+    "TransactionWrite": {"oneOf": [obj({"txn_id": STR, "data": VECTOR_IN}, ["txn_id", "data"]),
+                                   obj({"txn_id": STR, "vectors": arr(VECTOR_IN)}, ["txn_id", "vectors"])]},
     "Object": {"type": "object"},
 }
 
@@ -166,7 +168,7 @@ OPS = [
     ("post", "/txn/delete", D, "txnDelete", "Stage a delete by number",
      obj({"txn_id": STR, "index": whole()}, ["txn_id", "index"]), {200: "Object"}, True),
     ("post", "/txn/search", R, "txnSearch", "Search including staged rows",
-     obj({"txn_id": STR, "query": VECTOR, "k": KNN["k"], "distance": ref("Distance")}, ["txn_id", "query"]),
+     obj({"txn_id": STR, "query": VECTOR_IN, "k": KNN["k"], "distance": ref("Distance")}, ["txn_id", "query"]),
      {200: "Object"}, True),
     ("post", "/train", A, "train", "Train the index", "Train", {202: "Job"}, True),
     ("post", "/ivfdisk/train", A, "trainIvfdisk", "Train an ivfdisk index", "Train", {202: "Job"}, True),

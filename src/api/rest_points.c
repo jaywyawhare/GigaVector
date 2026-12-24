@@ -90,7 +90,7 @@ static GV_HttpResponse *rest_items_parse(const GV_HandlerContext *ctx, const GV_
     it->list = gv_json_object_get(body, "vectors");
     it->batch = it->list && gv_json_is_array(it->list);
     const GV_JsonValue *data = gv_json_object_get(body, "data");
-    if (!it->batch && !(data && gv_json_is_array(data))) {
+    if (!it->batch && !rest_is_vector(data)) {
         return rest_bad_request("invalid_request", "Missing 'data' or 'vectors' field");
     }
     it->dim = database_dimension(ctx->db);
@@ -359,7 +359,7 @@ static GV_HttpResponse *rest_update_row(const GV_HandlerContext *ctx, const GV_H
     float *vec = NULL;
     if (!data && !meta) {
         resp = rest_bad_request("invalid_request", "Request must include 'data' or 'metadata'");
-    } else if (data && (!gv_json_is_array(data) || gv_json_array_length(data) != dim)) {
+    } else if (data && rest_vector_length(data) != dim) {
         resp = rest_bad_request("dimension_mismatch", "'data' must be an array of the database's dimension");
     } else if (meta && (!gv_json_is_object(meta) || gv_json_object_length(meta) > GV_REST_MAX_META_PAIRS)) {
         resp = rest_bad_request("invalid_metadata", "'metadata' must be an object of at most 1024 keys");

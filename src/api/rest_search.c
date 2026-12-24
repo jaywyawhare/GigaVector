@@ -226,11 +226,11 @@ GV_HttpResponse *rest_response_search_results(const GV_Database *db, GV_SearchRe
 
 float *rest_query_vector(const GV_JsonValue *body, size_t dim, GV_HttpResponse **err) {
     const GV_JsonValue *arr = gv_json_object_get(body, "query");
-    if (!arr || !gv_json_is_array(arr)) {
+    if (!rest_is_vector(arr)) {
         *err = rest_bad_request("invalid_request", "Missing 'query' array");
         return NULL;
     }
-    if (gv_json_array_length(arr) != dim) {
+    if (rest_vector_length(arr) != dim) {
         *err = rest_bad_request("dimension_mismatch", "Query dimension does not match database");
         return NULL;
     }
@@ -433,7 +433,7 @@ static float *rest_batch_queries(const GV_JsonValue *body, const RestKnn *q, siz
     }
     if (*err) return NULL;
     for (size_t i = 0; i < n; i++) {
-        if (gv_json_array_length(gv_json_array_get(arr, i)) == dim) continue;
+        if (rest_vector_length(gv_json_array_get(arr, i)) == dim) continue;
         *err = rest_bad_request("invalid_vector", "Each query must hold 'dimension' finite numbers");
         return NULL;
     }

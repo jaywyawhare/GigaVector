@@ -459,6 +459,9 @@ curl -H "Authorization: Bearer $GV_DASHBOARD_TOKEN" http://localhost:6969/api/da
 ```
 
 On the C server, `POST /vectors` also takes a batch as `{"vectors": [{"data": [...], "metadata": {...}}, ...]}`.
+Wherever it takes a vector, it also takes the vector's little-endian float32 values as padded base64 text, which is
+several times faster to send and read than an array of numbers:
+`base64.b64encode(np.asarray(v, "<f4").tobytes()).decode()` in Python. Answers hold arrays.
 `POST /search` defaults to `k` 10 and `euclidean`; `distance` is one of
 `euclidean`, `cosine`, `dot_product`, `manhattan`, `hamming`, `jaccard`. The C
 server takes an optional `filter` as a filter-expression string or an object of

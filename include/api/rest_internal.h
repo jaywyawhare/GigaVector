@@ -107,7 +107,14 @@ int rest_json_size(const GV_JsonValue *body, const char *key, size_t min, size_t
 int rest_json_double(const GV_JsonValue *body, const char *key, double *out);
 
 int parse_distance_type(const GV_JsonValue *body, GV_DistanceType *out);
-int rest_parse_vector(const GV_JsonValue *arr, size_t dim, float *out);
+/** @brief Whether @p v is a vector: an array of numbers, or a string of base64 little-endian float32 values. */
+int rest_is_vector(const GV_JsonValue *v);
+
+/** @brief How many values vector @p v holds; 0 when it is none or its text cannot hold a whole number of them. */
+size_t rest_vector_length(const GV_JsonValue *v);
+
+/** @brief Copy a vector of exactly @p dim finite floats into @p out; 0 or -1. */
+int rest_parse_vector(const GV_JsonValue *v, size_t dim, float *out);
 
 /** @brief Parse a non-empty all-digit decimal path segment into @p out; -1 otherwise. */
 int rest_parse_index(const char *s, uint64_t *out);

@@ -52,6 +52,64 @@ static void test_ids_crud(void) {
     done(&c);
 }
 
+/** @brief The routes take a vector as base64 float32 text: AACAPwAAAAA= is [1,0], AACgQAAAoEA= is [5,5]. */
+static void test_packed_vectors(void) {
+    static const char *const bad[] = {"AACAPwAAAA*=", "AACA=wAAAAA=", "AACAPwAAwH8=", "AACAfwAAAAA=", "AACA_wAAAAA="};
+    static const char *const sizes[] = {"", "AACAPw==", "AACAPwAAAAA", "AACAPwAAAAAA", "AACAPwAAAAAAAAAA", "===="};
+    GV_HandlerContext c = fresh(GV_INDEX_TYPE_FLAT);
+    char body[200];
+    STEP(&c, "POST /vectors", "{\"id\":\"a\",\"data\":\"AACAPwAAAAA=\"}", 201, "\"indices\":[0]");
+    STEP(&c, "GET /vectors/id/a", NULL, 200, "\"data\":[1,0]");
+    STEP(&c, "PUT /vectors/id/a", "{\"data\":\"AACgQAAAoEA=\"}", 200, NULL);
+    STEP(&c, "GET /vectors/id/a", NULL, 200, "\"data\":[5,5]");
+    STEP(&c, "POST /vectors", "{\"vectors\":[{\"data\":\"AACAPwAAAAA=\"},{\"data\":[2,0]},{\"data\":\"AACAPw==\"},{\"data\":\"AACAPwAAwH8=\"}]}",
+         200, "\"errors\":[{\"item\":2,\"error\":\"dimension mismatch\"},{\"item\":3,\"error\":\"vector values must be finite numbers\"}]");
+    STEP(&c, "POST /vectors/upsert", "{\"vectors\":[{\"id\":\"a\",\"data\":\"AACgQAAAoEA=\"}]}", 200, "\"upserted\":1");
+    STEP(&c, "POST /search", "{\"query\":\"AACgQAAAoEA=\",\"k\":1}", 200, "\"id\":\"a\",\"distance\":0");
+    STEP(&c, "POST /search/range", "{\"query\":\"AACgQAAAoEA=\",\"radius\":1}", 200, "\"id\":\"a\"");
+    STEP(&c, "POST /search/batch", "{\"queries\":[\"AACgQAAAoEA=\",[5,5]],\"k\":1}", 200, "\"query_count\":2");
+    STEP(&c, "POST /search/batch", "{\"queries\":[\"AACAPw==\"],\"k\":1}", 400, "invalid_vector");
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(body, sizeof(body), "{\"query\":\"%s\",\"data\":\"%s\",\"k\":1}", bad[i], bad[i]);
+        STEP(&c, "POST /search", body, 400, "invalid_vector");
+        STEP(&c, "POST /vectors", body, 400, "invalid_vector");
+        STEP(&c, "PUT /vectors/id/a", body, 400, "invalid_vector");
+    }
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        snprintf(body, sizeof(body), "{\"query\":\"%s\",\"data\":\"%s\",\"k\":1}", sizes[i], sizes[i]);
+        STEP(&c, "POST /search", body, 400, "dimension_mismatch");
+        STEP(&c, "POST /vectors", body, 400, "dimension_mismatch");
+        STEP(&c, "PUT /vectors/id/a", body, 400, "dimension_mismatch");
+    }
+    done(&c);
+}
+
+/** @brief Every byte pattern and padding length decodes to the floats that were packed. */
+static void test_packed_round_trip(void) {
+    static const char abc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    unsigned state = 7;
+    for (size_t dim = 1; dim <= 64; dim++) {
+        unsigned char raw[64 * 4 + 3] = {0};
+        char text[400];
+        float want[64], got[64];
+        size_t n = dim * 4, len = 0;
+        for (size_t i = 0; i < dim; i++) {
+            uint32_t bits = (state = state * 1664525u + 1013904223u) & 0xBFFFFFFFu;
+            memcpy(&want[i], &bits, sizeof(bits));
+            for (int b = 0; b < 4; b++) raw[i * 4 + (size_t)b] = (unsigned char)(bits >> (8 * b));
+        }
+        for (size_t i = 0; i < n; i += 3, len += 4) {
+            unsigned w = (unsigned)raw[i] << 16 | (unsigned)raw[i + 1] << 8 | raw[i + 2];
+            for (int j = 0; j < 4; j++) text[len + (size_t)j] = i + (size_t)j > n ? '=' : abc[w >> (18 - 6 * j) & 63];
+        }
+        text[len] = '\0';
+        GV_JsonValue *v = gv_json_string(text);
+        CHECK(rest_vector_length(v) == dim);
+        CHECK(rest_parse_vector(v, dim, got) == 0 && memcmp(got, want, n) == 0);
+        gv_json_free(v);
+    }
+}
+
 static void test_text_is_utf8(void) {
     static const char *const bad[] = {"\\ud800", "\\udc00", "\\ud800x", "\\udc00\\ud800", "\xff", "\xc0\xaf", "\xe0\x80\x80",
                                       "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "\xe2\x82", "a\x80"};
@@ -366,6 +424,7 @@ static void test_train(void) {
     STEP(&c, "POST /vectors", "{\"id\":\"a\",\"data\":[3,4]}", 201, NULL);
     STEP(&c, "POST /search", "{\"query\":[3,4],\"k\":1,\"nprobe\":64}", 200, "\"id\":\"a\"");
     STEP(&c, "POST /train", "{\"vectors\":[[1]]}", 400, NULL);
+    STEP(&c, "POST /train", "{\"vectors\":[\"AACAPw==\"]}", 400, "invalid_vector");
     STEP(&c, "POST /train", "{\"vectors\":[]}", 400, NULL);
     free(body);
     done(&c);
@@ -444,6 +503,8 @@ static void test_concurrent_upserts_and_compaction(void) {
 
 int main(void) {
     RUN(test_ids_crud);
+    RUN(test_packed_vectors);
+    RUN(test_packed_round_trip);
     RUN(test_upsert);
     RUN(test_text_is_utf8);
     RUN(test_hostile_ids);
