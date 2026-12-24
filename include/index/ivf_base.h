@@ -39,6 +39,23 @@ int ivf_train_codebooks(const float *data, size_t count, size_t dim, size_t m,
 size_t ivf_nearest_codeword(const float *sub, const float *codebook, size_t ksub, size_t dsub);
 
 /**
+ * @brief Nearest of @p n points to @p x by squared L2, the points stored one dimension after another.
+ * @param cols n values of dimension 0, then n of dimension 1, and so on; faster than rows for few dimensions.
+ * @param dist Room for @p n floats.
+ * @param best Receives the smallest distance; may be NULL.
+ */
+size_t ivf_nearest_column(const float *x, const float *cols, size_t n, size_t dim, float *dist, float *best);
+
+/** @brief Floats a buffer of @p m sub-codebooks needs with room for the by-column copy ivf_pq_encode scans; 0 on overflow. */
+size_t ivf_codebooks_floats(size_t m, size_t ksub, size_t dsub);
+
+/** @brief Fill the by-column copy behind the @p m sub-codebooks at @p codebooks. */
+void ivf_codebooks_columns(float *codebooks, size_t m, size_t ksub, size_t dsub);
+
+/** @brief Write the nearest codeword (ksub at most 256) of each of the @p m parts of @p x to @p codes. */
+void ivf_pq_encode(const float *codebooks, size_t m, size_t ksub, size_t dsub, const float *x, uint8_t *codes);
+
+/**
  * @brief Copy @p data into a gv_alloc'd buffer, L2-normalising rows when @p use_cosine is set.
  * @return The caller-owned buffer, or NULL on OOM/overflow.
  */

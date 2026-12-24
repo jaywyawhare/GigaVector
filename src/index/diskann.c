@@ -64,6 +64,7 @@ static ssize_t pwrite(int fd, const void *buf, size_t count, long long offset) {
 
 #include "core/id_bitmap.h"
 #include "index/diskann.h"
+#include "index/ivf_base.h"
 #include "storage/disk_page_cache.h"
 #include "core/io_batch.h"
 #include "core/utils.h"
@@ -296,35 +297,6 @@ static void diskann_pq_init(DiskANN_PQ *pq) {
     pq->ksub = DISKANN_PQ_KSUB;
 }
 
-/**
- * @brief Nearest centroid to x in a transposed sub-codebook (dsub rows of ksub floats).
- * @param dist Scratch of ksub floats.
- */
-static uint32_t diskann_pq_nearest(const float *x, const float *cbt, size_t dsub, size_t ksub, float *dist) {
-    for (size_t k = 0; k < ksub; k++) {
-        float t = x[0] - cbt[k];
-        dist[k] = t * t;
-    }
-    for (size_t d = 1; d < dsub; d++) {
-        const float *col = cbt + d * ksub;
-        float xd = x[d];
-        for (size_t k = 0; k < ksub; k++) {
-            float t = xd - col[k];
-            dist[k] += t * t;
-        }
-    }
-    float low[8];
-    size_t k = 0;
-    for (size_t j = 0; j < 8; j++) low[j] = FLT_MAX;
-    for (; k + 8 <= ksub; k += 8)
-        for (size_t j = 0; j < 8; j++) low[j] = dist[k + j] < low[j] ? dist[k + j] : low[j];
-    float best = FLT_MAX;
-    for (size_t j = 0; j < 8; j++) best = low[j] < best ? low[j] : best;
-    for (; k < ksub; k++) best = dist[k] < best ? dist[k] : best;
-    for (k = 0; k + 1 < ksub && dist[k] != best; k++) {}
-    return (uint32_t)k;
-}
-
 typedef struct {
     DiskANN_PQ *pq;
     const float *data;
@@ -362,7 +334,7 @@ static void *diskann_pq_train_worker(void *arg) {
         for (size_t iter = 0; iter < 10; iter++) {
             for (size_t k = 0; k < ksub; k++)
                 for (size_t d = 0; d < dsub; d++) cbt[d * ksub + k] = cb[k * dsub + d];
-            for (size_t i = 0; i < n; i++) assign[i] = diskann_pq_nearest(&subvecs[i * dsub], cbt, dsub, ksub, dist);
+            for (size_t i = 0; i < n; i++) assign[i] = (uint32_t)ivf_nearest_column(&subvecs[i * dsub], cbt, ksub, dsub, dist, NULL);
 
             memset(sums, 0, ksub * dsub * sizeof(float));
             memset(counts, 0, ksub * sizeof(uint32_t));
@@ -460,9 +432,8 @@ static void diskann_pq_encode(const DiskANN_PQ *pq, const float *vec, uint8_t *c
     if (pq->codebooks_t && pq->ksub <= DISKANN_PQ_KSUB) {
         float dist[DISKANN_PQ_KSUB];
         for (size_t mi = 0; mi < pq->m; mi++) {
-            code[mi] = (uint8_t)diskann_pq_nearest(&vec[mi * pq->dsub],
-                                                   &pq->codebooks_t[mi * pq->dsub * pq->ksub],
-                                                   pq->dsub, pq->ksub, dist);
+            code[mi] = (uint8_t)ivf_nearest_column(&vec[mi * pq->dsub], &pq->codebooks_t[mi * pq->dsub * pq->ksub],
+                                                   pq->ksub, pq->dsub, dist, NULL);
         }
         return;
     }

@@ -58,11 +58,7 @@ static void pq_encode_with(const GV_PQIndex *idx, const GV_OPQ *opq, const float
         opq_rotate(opq, data, idx->rot_scratch);
         data = idx->rot_scratch;
     }
-    for (size_t m_i = 0; m_i < idx->m; m_i++) {
-        codes[m_i] = (uint8_t)ivf_nearest_codeword(&data[m_i * idx->dsub],
-                                                   &codebooks[m_i * idx->ksub * idx->dsub],
-                                                   idx->ksub, idx->dsub);
-    }
+    ivf_pq_encode(codebooks, idx->m, idx->ksub, idx->dsub, data, codes);
 }
 
 static void pq_encode(const GV_PQIndex *idx, const float *data, uint8_t *codes) {
@@ -102,7 +98,7 @@ void *pq_create(size_t dimension, const GV_PQConfig *config) {
     idx->dsub = dimension / idx->m;
     idx->trained = 0;
 
-    idx->codebooks = (float *)gv_calloc(idx->m * idx->ksub * idx->dsub, sizeof(float));
+    idx->codebooks = (float *)gv_calloc(ivf_codebooks_floats(idx->m, idx->ksub, idx->dsub), sizeof(float));
     if (!idx->codebooks) {
         gv_free(idx);
         return NULL;
@@ -131,7 +127,7 @@ int pq_train(void *index, const float *data, size_t count) {
     if (!index || !data || count == 0) return -1;
     GV_PQIndex *idx = (GV_PQIndex *)index;
 
-    size_t cb_floats = idx->m * idx->ksub * idx->dsub;
+    size_t cb_floats = ivf_codebooks_floats(idx->m, idx->ksub, idx->dsub);
     float *codebooks = (float *)gv_alloc(cb_floats * sizeof(float));
     uint8_t *codes = idx->entry_count
         ? (uint8_t *)gv_alloc(idx->entry_count * idx->m) : NULL;
@@ -169,6 +165,7 @@ int pq_train(void *index, const float *data, size_t count) {
         gv_free(codes);
         return -1;
     }
+    ivf_codebooks_columns(codebooks, idx->m, idx->ksub, idx->dsub);
 
     for (size_t i = 0; i < idx->entry_count; i++) {
         pq_encode_with(idx, opq, codebooks, idx->entries[i].raw_data, codes + i * idx->m);
@@ -549,6 +546,8 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
         pq_destroy(index);
         return -1;
     }
+
+    ivf_codebooks_columns(idx->codebooks, idx->m, idx->ksub, idx->dsub);
 
     idx->trained = (int)trained;
 

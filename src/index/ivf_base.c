@@ -15,6 +15,7 @@
 #define IVF_DIST_BLOCK 256u
 #define IVF_FILTER_RERANK 8u
 #define IVF_IDLE_ROWS 128u
+#define IVF_COLUMN_DIMS 16u  /**< Up to this many dimensions k-means scans centroids by column. */
 #define IVF_TEST_DIMS 400.0
 #define IVF_APPROX_DIMS 5u
 
@@ -141,6 +142,58 @@ size_t ivf_nearest_centroid(const float *vec, const float *centroids,
 size_t ivf_nearest_codeword(const float *sub, const float *codebook, size_t ksub, size_t dsub) {
     if (ksub == 0) return 0;
     return ivf_argmin_rows(sub, codebook, ksub, dsub, NULL);
+}
+
+size_t ivf_nearest_column(const float *x, const float *cols, size_t n, size_t dim, float *dist, float *best) {
+    for (size_t i = 0; i < n; ++i) {
+        float t = x[0] - cols[i];
+        dist[i] = t * t;
+    }
+    for (size_t d = 1; d < dim; ++d) {
+        const float *col = cols + d * n;
+        float v = x[d];
+        for (size_t i = 0; i < n; ++i) {
+            float t = v - col[i];
+            dist[i] += t * t;
+        }
+    }
+    float low[8], least = INFINITY;
+    size_t i = 0;
+    for (size_t j = 0; j < 8; ++j) low[j] = INFINITY;
+    for (; i + 8 <= n; i += 8) {
+        for (size_t j = 0; j < 8; ++j) low[j] = dist[i + j] < low[j] ? dist[i + j] : low[j];
+    }
+    for (size_t j = 0; j < 8; ++j) least = low[j] < least ? low[j] : least;
+    for (; i < n; ++i) least = dist[i] < least ? dist[i] : least;
+    for (i = 0; i + 1 < n && dist[i] != least; ++i) {}
+    if (best) *best = least;
+    return i;
+}
+
+/** @brief Write @p n rows of @p dim floats to @p cols one dimension after another. */
+static void ivf_rows_to_columns(const float *rows, size_t n, size_t dim, float *cols) {
+    for (size_t i = 0; i < n; ++i)
+        for (size_t d = 0; d < dim; ++d) cols[d * n + i] = rows[i * dim + d];
+}
+
+size_t ivf_codebooks_floats(size_t m, size_t ksub, size_t dsub) {
+    size_t n;
+    return ivf_mul3_size(m, ksub, dsub, &n) == 0 && ivf_mul_size(n, 2, &n) == 0 && n <= SIZE_MAX / sizeof(float) ? n : 0;
+}
+
+void ivf_codebooks_columns(float *codebooks, size_t m, size_t ksub, size_t dsub) {
+    size_t one = ksub * dsub;
+    for (size_t j = 0; j < m; ++j) ivf_rows_to_columns(codebooks + j * one, ksub, dsub, codebooks + (m + j) * one);
+}
+
+void ivf_pq_encode(const float *codebooks, size_t m, size_t ksub, size_t dsub, const float *x, uint8_t *codes) {
+    size_t one = ksub * dsub;
+    float dist[IVF_DIST_BLOCK];
+    for (size_t j = 0; j < m; ++j, x += dsub) {
+        codes[j] = (uint8_t)(dsub <= IVF_COLUMN_DIMS
+                                 ? ivf_nearest_column(x, codebooks + (m + j) * one, ksub, dsub, dist, NULL)
+                                 : ivf_nearest_codeword(x, codebooks + j * one, ksub, dsub));
+    }
 }
 
 void ivf_assign_to_list(const float *data, size_t count, size_t dim,
@@ -347,8 +400,9 @@ int ivf_train_centroids(const float *data, size_t count, size_t dim,
     float *mind = (float *)gv_alloc(count * sizeof(float));
     double *sums = (double *)gv_alloc(cdim * sizeof(double));
     size_t *counts = (size_t *)gv_alloc(nlist * sizeof(size_t));
+    float *cols = dim <= IVF_COLUMN_DIMS ? (float *)gv_alloc((cdim + nlist) * sizeof(float)) : NULL;
     if (!assign || !mind || !sums || !counts) {
-        gv_free(assign); gv_free(mind); gv_free(sums); gv_free(counts);
+        gv_free(cols); gv_free(assign); gv_free(mind); gv_free(sums); gv_free(counts);
         return -1;
     }
 
@@ -358,10 +412,12 @@ int ivf_train_centroids(const float *data, size_t count, size_t dim,
     for (size_t iter = 0; iter < iters; iter++) {
         memset(sums, 0, cdim * sizeof(double));
         memset(counts, 0, nlist * sizeof(size_t));
+        if (cols) ivf_rows_to_columns(out_centroids, nlist, dim, cols);
         for (size_t i = 0; i < count; i++) {
             const float *vec = data + i * dim;
             float d;
-            size_t c = ivf_argmin_rows(vec, out_centroids, nlist, dim, &d);
+            size_t c = cols ? ivf_nearest_column(vec, cols, nlist, dim, cols + cdim, &d)
+                            : ivf_argmin_rows(vec, out_centroids, nlist, dim, &d);
             assign[i] = (int)c;
             mind[i] = d;
             double *s = sums + c * dim;
@@ -389,6 +445,7 @@ int ivf_train_centroids(const float *data, size_t count, size_t dim,
         }
     }
 
+    gv_free(cols);
     gv_free(assign);
     gv_free(mind);
     gv_free(sums);
