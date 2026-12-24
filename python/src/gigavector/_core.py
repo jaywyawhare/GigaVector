@@ -3014,30 +3014,35 @@ class GraphEntity:
     agent_id: Optional[str] = None
     run_id: Optional[str] = None
 
-    def _to_c_entity(self) -> CData:
+    def _to_c_entity(self, keep: list) -> CData:
         """Convert to C entity structure.
+
+        Args:
+            keep: Receives the buffers the structure points into.
 
         Returns:
             CFFI pointer to GV_GraphEntity structure.
         """
         c_entity = ffi.new("GV_GraphEntity *")
         if self.entity_id:
-            c_entity.entity_id = ffi.new("char[]", self.entity_id.encode())
+            c_entity.entity_id = _cstr(self.entity_id, keep)
         if self.name:
-            c_entity.name = ffi.new("char[]", self.name.encode())
+            c_entity.name = _cstr(self.name, keep)
         c_entity.entity_type = int(self.entity_type)
         if self.embedding:
-            c_entity.embedding = ffi.new("float[]", self.embedding)
+            embedding = ffi.new("float[]", self.embedding)
+            keep.append(embedding)
+            c_entity.embedding = embedding
             c_entity.embedding_dim = len(self.embedding)
         c_entity.created = self.created
         c_entity.updated = self.updated
         c_entity.mentions = self.mentions
         if self.user_id:
-            c_entity.user_id = ffi.new("char[]", self.user_id.encode())
+            c_entity.user_id = _cstr(self.user_id, keep)
         if self.agent_id:
-            c_entity.agent_id = ffi.new("char[]", self.agent_id.encode())
+            c_entity.agent_id = _cstr(self.agent_id, keep)
         if self.run_id:
-            c_entity.run_id = ffi.new("char[]", self.run_id.encode())
+            c_entity.run_id = _cstr(self.run_id, keep)
         return c_entity
 
 
@@ -3051,27 +3056,30 @@ class GraphRelationship:
     updated: int = 0
     mentions: int = 0
 
-    def _to_c_relationship(self) -> CData:
+    def _to_c_relationship(self, keep: list) -> CData:
         """Convert to C relationship structure.
+
+        Args:
+            keep: Receives the buffers the structure points into.
 
         Returns:
             CFFI pointer to GV_GraphRelationship structure.
         """
         c_rel = ffi.new("GV_GraphRelationship *")
         if self.relationship_id:
-            c_rel.relationship_id = ffi.new("char[]", self.relationship_id.encode())
+            c_rel.relationship_id = _cstr(self.relationship_id, keep)
         else:
             c_rel.relationship_id = ffi.NULL
         if self.source_entity_id:
-            c_rel.source_entity_id = ffi.new("char[]", self.source_entity_id.encode())
+            c_rel.source_entity_id = _cstr(self.source_entity_id, keep)
         else:
             c_rel.source_entity_id = ffi.NULL
         if self.destination_entity_id:
-            c_rel.destination_entity_id = ffi.new("char[]", self.destination_entity_id.encode())
+            c_rel.destination_entity_id = _cstr(self.destination_entity_id, keep)
         else:
             c_rel.destination_entity_id = ffi.NULL
         if self.relationship_type:
-            c_rel.relationship_type = ffi.new("char[]", self.relationship_type.encode())
+            c_rel.relationship_type = _cstr(self.relationship_type, keep)
         else:
             c_rel.relationship_type = ffi.NULL
         c_rel.created = self.created
@@ -3331,9 +3339,10 @@ class ContextGraph(_Closeable):
                     except Exception:
                         pass
         
+        keep: list = []
         c_entities = ffi.new("GV_GraphEntity[]", len(entities))
         for i, entity in enumerate(entities):
-            c_entity = entity._to_c_entity()
+            c_entity = entity._to_c_entity(keep)
             c_entities[i] = c_entity[0]
         
         result = lib.gv_context_graph_add_entities(self._graph, c_entities, len(entities))
@@ -3349,9 +3358,10 @@ class ContextGraph(_Closeable):
         if not relationships:
             return
         
+        keep: list = []
         c_rels = ffi.new("GV_GraphRelationship[]", len(relationships))
         for i, rel in enumerate(relationships):
-            c_rel = rel._to_c_relationship()
+            c_rel = rel._to_c_relationship(keep)
             c_rels[i] = c_rel[0]
         
         result = lib.gv_context_graph_add_relationships(self._graph, c_rels, len(relationships))

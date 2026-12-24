@@ -67,6 +67,17 @@ class TestStructStrings(LifetimeCase):
             assert sorted(g.group_value for g in groups) == ["blue", "red"], groups
         """)
 
+    def test_context_graph(self) -> None:
+        self.survive("""
+            graph = gv.ContextGraph(gv.ContextGraphConfig(embedding_dimension=3, similarity_threshold=0.0))
+            graph.add_entities([gv.GraphEntity(name=n, user_id="user1", embedding=[1.0, 0.0, 0.0])
+                                for n in ("alice", "bobby")])
+            graph.add_relationships([gv.GraphRelationship("rel_1", "alice", "bobby", "likes")])
+            found = graph.get_related("alice")
+            assert [(r.source_name, r.relationship_type, r.destination_name) for r in found] \\
+                == [("alice", "likes", "bobby")], found
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()
