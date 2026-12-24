@@ -279,6 +279,7 @@ static int validate_constraints(const GV_GraphSchema *schema, const char *label,
                                 int is_node, const char **prop_keys,
                                 const GV_PropValue *prop_values, size_t prop_count,
                                 char *error_buf, size_t error_buf_len) {
+    if (!schema || !label) return -1;
     int ok = 1;
     for (size_t i = 0; i < schema->constraint_count; i++) {
         const GV_SchemaConstraint *c = &schema->constraints[i];
@@ -296,7 +297,6 @@ int graph_schema_validate_node(const GV_GraphSchema *schema,
                                const GV_PropValue *prop_values,
                                size_t prop_count,
                                char *error_buf, size_t error_buf_len) {
-    if (!schema || !label) return -1;
     return validate_constraints(schema, label, 1, prop_keys, prop_values,
                                 prop_count, error_buf, error_buf_len);
 }
@@ -307,7 +307,6 @@ int graph_schema_validate_edge(const GV_GraphSchema *schema,
                                const GV_PropValue *prop_values,
                                size_t prop_count,
                                char *error_buf, size_t error_buf_len) {
-    if (!schema || !label) return -1;
     return validate_constraints(schema, label, 0, prop_keys, prop_values,
                                 prop_count, error_buf, error_buf_len);
 }
