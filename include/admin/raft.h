@@ -10,20 +10,10 @@ extern "C" {
 
 /**
  * @file raft.h
- * @brief A real Raft consensus core (leader election + log replication).
+ * @brief Raft consensus core: elections with PreVote, log replication, chunked InstallSnapshot.
  *
- * This is a self-contained, transport-agnostic implementation of the Raft
- * algorithm (Ongaro & Ousterhout). It implements the parts the older simulated
- * replication lacked: per-entry {term,index} logs, RequestVote / AppendEntries
- * RPCs with the log-consistency check, commit advancement on a quorum of
- * matchIndex, randomised election timeouts, PreVote, chunked InstallSnapshot,
- * and the leader/candidate/follower state machine with the Raft safety rules.
- *
- * The core is driven by two entry points - raft_tick() (clock) and raft_step()
- * (an incoming message) - and emits outbound messages through a caller-supplied
- * send callback. That keeps it independent of any particular transport, so it
- * can run over TCP or inside a deterministic in-memory simulation for testing.
- *
+ * Transport-agnostic: driven by raft_tick() (clock) and raft_step() (an
+ * incoming message), it emits messages through the caller's send callback.
  * Log indices are 1-based; index 0 is the empty sentinel.
  */
 
@@ -92,12 +82,8 @@ typedef struct {
  *                deleted from the durable store (may be NULL). Return 0 on
  *                success, non-zero on failure (the AppendEntries is then rejected).
  *
- * persist_log/truncate_log being NULL preserves the older in-memory-only
- * behaviour (no durability), which is fine for tests and simulations.
- *
- * ctx stays immediately after persist so older positional initializers
- * ({send, apply, persist, ctx}) keep assigning it correctly; the trailing
- * callbacks then default to NULL.
+ * With persist_log/truncate_log NULL the log lives in memory only.
+ * ctx must stay right after persist for positional initializers.
  */
 typedef struct {
     void (*send)(void *ctx, int to, const GV_RaftMsg *msg);
@@ -151,12 +137,9 @@ GV_Raft *raft_create(int id, const int *peers, size_t n_peers,
  * to persist_log (they are already durable).
  *
  * @p commit_index is the last index the host knows was committed (0 if unknown).
- * The entries up to it are re-applied to the state machine via the apply
- * callback, so a recovered node (notably a single-node cluster, which has no
- * leader to re-advance the commit index) does not come back with an empty state
- * machine. On a multi-node restart, pass 0 (or the persisted commit index) and
- * let the leader re-advance commitment; do not assume every durable entry is
- * committed, since the log may carry an uncommitted tail.
+ * Entries up to it are re-applied through the apply callback. On a multi-node
+ * restart pass 0 or the persisted commit index: the log may carry an
+ * uncommitted tail, and the leader re-advances commitment.
  *
  * Returns 0 on success, -1 on error.
  */

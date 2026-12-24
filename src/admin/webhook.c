@@ -2,20 +2,14 @@
 
 /**
  * @file webhook.c
- * @brief Webhook and change stream implementation.
- *
- * Provides event notification for insert/update/delete mutations via
- * HTTP webhooks (with HMAC-SHA256 signing and retry logic) and
- * in-process change stream callbacks.
- *
- * Note: Actual HTTP delivery requires libcurl.  This implementation
- * provides the full API with a libcurl-based POST path (compiled in
- * when CURL is available) and a stub fallback.
+ * @brief Signed HTTP webhooks with retries, and in-process change callbacks.
  */
 
 #include "admin/webhook.h"
+#include "admin/tracing.h"
 #include "core/memory.h"
 #include "core/http_client.h"
+#include "security/auth.h"
 #include "security/crypto.h"
 #include "core/utils.h"
 
@@ -49,7 +43,7 @@ typedef struct {
     int in_use;
 } SubscriberEntry;
 
-/** A single delivery work item placed on the queue. */
+/** @brief A single delivery work item placed on the queue. */
 typedef struct {
     char *url;
     char *json_body;
@@ -89,9 +83,12 @@ static void *delivery_thread_func(void *arg);
 static int  enqueue_delivery(GV_WebhookManager *mgr, DeliveryWork *work);
 static void free_delivery_work(DeliveryWork *work);
 static char *build_json_payload(const GV_Event *event);
-static int  compute_signature(const char *secret, const char *body,
-                               char *out_hex, size_t out_len);
-static int  deliver_webhook(const DeliveryWork *work);
+
+static void webhook_entry_free(WebhookEntry *entry) {
+    gv_free(entry->id);
+    gv_free(entry->config.url);
+    gv_free(entry->config.secret);
+}
 
 GV_WebhookManager *webhook_create(void) {
     GV_WebhookManager *mgr = gv_calloc(1, sizeof(GV_WebhookManager));
@@ -156,16 +153,21 @@ void webhook_destroy(GV_WebhookManager *mgr) {
     mgr->retry_count = 0;
 
     for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
-        if (mgr->webhooks[i].in_use) {
-            gv_free(mgr->webhooks[i].id);
-            gv_free(mgr->webhooks[i].config.url);
-            gv_free(mgr->webhooks[i].config.secret);
-        }
+        if (mgr->webhooks[i].in_use) webhook_entry_free(&mgr->webhooks[i]);
     }
 
     pthread_cond_destroy(&mgr->queue_cond);
     pthread_mutex_destroy(&mgr->mutex);
     gv_free(mgr);
+}
+
+/** @brief Registered webhook with @p webhook_id, or NULL. Caller holds the mutex. */
+static WebhookEntry *webhook_find(GV_WebhookManager *mgr, const char *webhook_id) {
+    for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
+        if (mgr->webhooks[i].in_use && strcmp(mgr->webhooks[i].id, webhook_id) == 0)
+            return &mgr->webhooks[i];
+    }
+    return NULL;
 }
 
 int webhook_register(GV_WebhookManager *mgr, const char *webhook_id,
@@ -174,12 +176,9 @@ int webhook_register(GV_WebhookManager *mgr, const char *webhook_id,
 
     pthread_mutex_lock(&mgr->mutex);
 
-    for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
-        if (mgr->webhooks[i].in_use &&
-            strcmp(mgr->webhooks[i].id, webhook_id) == 0) {
-            pthread_mutex_unlock(&mgr->mutex);
-            return -1;
-        }
+    if (webhook_find(mgr, webhook_id)) {
+        pthread_mutex_unlock(&mgr->mutex);
+        return -1;
     }
 
     int slot = -1;
@@ -226,58 +225,32 @@ int webhook_unregister(GV_WebhookManager *mgr, const char *webhook_id) {
     if (!mgr || !webhook_id) return -1;
 
     pthread_mutex_lock(&mgr->mutex);
-
-    for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
-        if (mgr->webhooks[i].in_use &&
-            strcmp(mgr->webhooks[i].id, webhook_id) == 0) {
-            gv_free(mgr->webhooks[i].id);
-            gv_free(mgr->webhooks[i].config.url);
-            gv_free(mgr->webhooks[i].config.secret);
-            memset(&mgr->webhooks[i], 0, sizeof(WebhookEntry));
-            mgr->webhook_count--;
-            pthread_mutex_unlock(&mgr->mutex);
-            return 0;
-        }
+    WebhookEntry *entry = webhook_find(mgr, webhook_id);
+    if (entry) {
+        webhook_entry_free(entry);
+        memset(entry, 0, sizeof(*entry));
+        mgr->webhook_count--;
     }
-
     pthread_mutex_unlock(&mgr->mutex);
-    return -1;
+    return entry ? 0 : -1;
+}
+
+static int webhook_set_active(GV_WebhookManager *mgr, const char *webhook_id, int active) {
+    if (!mgr || !webhook_id) return -1;
+
+    pthread_mutex_lock(&mgr->mutex);
+    WebhookEntry *entry = webhook_find(mgr, webhook_id);
+    if (entry) entry->config.active = active;
+    pthread_mutex_unlock(&mgr->mutex);
+    return entry ? 0 : -1;
 }
 
 int webhook_pause(GV_WebhookManager *mgr, const char *webhook_id) {
-    if (!mgr || !webhook_id) return -1;
-
-    pthread_mutex_lock(&mgr->mutex);
-
-    for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
-        if (mgr->webhooks[i].in_use &&
-            strcmp(mgr->webhooks[i].id, webhook_id) == 0) {
-            mgr->webhooks[i].config.active = 0;
-            pthread_mutex_unlock(&mgr->mutex);
-            return 0;
-        }
-    }
-
-    pthread_mutex_unlock(&mgr->mutex);
-    return -1;
+    return webhook_set_active(mgr, webhook_id, 0);
 }
 
 int webhook_resume(GV_WebhookManager *mgr, const char *webhook_id) {
-    if (!mgr || !webhook_id) return -1;
-
-    pthread_mutex_lock(&mgr->mutex);
-
-    for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
-        if (mgr->webhooks[i].in_use &&
-            strcmp(mgr->webhooks[i].id, webhook_id) == 0) {
-            mgr->webhooks[i].config.active = 1;
-            pthread_mutex_unlock(&mgr->mutex);
-            return 0;
-        }
-    }
-
-    pthread_mutex_unlock(&mgr->mutex);
-    return -1;
+    return webhook_set_active(mgr, webhook_id, 1);
 }
 
 int webhook_list(const GV_WebhookManager *mgr, char ***out_ids, size_t *out_count) {
@@ -306,8 +279,7 @@ int webhook_list(const GV_WebhookManager *mgr, char ***out_ids, size_t *out_coun
         if (m->webhooks[i].in_use) {
             ids[idx] = gv_dup_cstr(m->webhooks[i].id);
             if (!ids[idx]) {
-                for (size_t j = 0; j < idx; j++) gv_free(ids[j]);
-                gv_free(ids);
+                webhook_free_list(ids, idx);
                 pthread_mutex_unlock(&m->mutex);
                 return -1;
             }
@@ -404,9 +376,7 @@ int webhook_fire(GV_WebhookManager *mgr, const GV_Event *event) {
         work.timeout_ms = wh->config.timeout_ms;
 
         if (!work.url || !work.json_body) {
-            gv_free(work.url);
-            gv_free(work.json_body);
-            gv_free(work.secret);
+            free_delivery_work(&work);
             continue;
         }
 
@@ -458,8 +428,6 @@ static const char *event_type_string(GV_EventType type) {
 }
 
 static char *build_json_payload(const GV_Event *event) {
-    if (!event) return NULL;
-
     const char *collection = event->collection ? event->collection : "default";
     const char *type_str = event_type_string(event->event_type);
 
@@ -477,32 +445,8 @@ static char *build_json_payload(const GV_Event *event) {
     return buf;
 }
 
-static int compute_signature(const char *secret, const char *body,
-                              char *out_hex, size_t out_len) {
-    if (!secret || !body || !out_hex || out_len < 65) return -1;
-
-    unsigned char hmac[32];
-    int rc = crypto_hmac_sha256(
-        (const unsigned char *)secret, strlen(secret),
-        (const unsigned char *)body, strlen(body),
-        hmac);
-
-    if (rc != 0) return -1;
-
-    static const char hex_digits[] = "0123456789abcdef";
-    for (int i = 0; i < 32; i++) {
-        out_hex[i * 2]     = hex_digits[(hmac[i] >> 4) & 0x0f];
-        out_hex[i * 2 + 1] = hex_digits[hmac[i] & 0x0f];
-    }
-    out_hex[64] = '\0';
-
-    return 0;
-}
-
-/** POST the payload with HMAC signing and exponential-backoff retries. */
+/** @brief POST the payload once, signed when a secret is set: 0, -1 to retry, or -2 without curl. */
 static int deliver_webhook(const DeliveryWork *work) {
-    if (!work || !work->url || !work->json_body) return -1;
-
     const char *hdrs[2];
     size_t num_hdrs = 0;
     hdrs[num_hdrs++] = "Content-Type: application/json";
@@ -510,8 +454,11 @@ static int deliver_webhook(const DeliveryWork *work) {
     char sig_header[128];
     char sig_hex[65];
     if (work->secret && work->secret[0]) {
-        if (compute_signature(work->secret, work->json_body,
-                              sig_hex, sizeof(sig_hex)) == 0) {
+        unsigned char hmac[32];
+        if (crypto_hmac_sha256((const unsigned char *)work->secret, strlen(work->secret),
+                               (const unsigned char *)work->json_body, strlen(work->json_body),
+                               hmac) == 0) {
+            auth_to_hex(hmac, sizeof(hmac), sig_hex);
             snprintf(sig_header, sizeof(sig_header),
                      "X-Webhook-Signature: sha256=%s", sig_hex);
             hdrs[num_hdrs++] = sig_header;
@@ -537,9 +484,7 @@ static int deliver_webhook(const DeliveryWork *work) {
 }
 
 static uint64_t webhook_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return trace_get_time_us() / 1000u;
 }
 
 /** @brief Wait on queue_cond for at most @p ms. */
@@ -552,10 +497,7 @@ static void webhook_timed_wait(GV_WebhookManager *mgr, uint64_t ms) {
     pthread_cond_timedwait(&mgr->queue_cond, &mgr->mutex, &ts);
 }
 
-/**
- * Enqueue a delivery work item.  Caller must hold mgr->mutex.
- * Ownership of work's heap pointers transfers to the queue on success.
- */
+/** @brief Queue @p work, taking over its strings on success. Caller holds the mutex. */
 static int enqueue_delivery(GV_WebhookManager *mgr, DeliveryWork *work) {
     if (mgr->queue_size >= WORK_QUEUE_SIZE) return -1;
 
@@ -568,7 +510,6 @@ static int enqueue_delivery(GV_WebhookManager *mgr, DeliveryWork *work) {
 }
 
 static void free_delivery_work(DeliveryWork *work) {
-    if (!work) return;
     gv_free(work->url);
     gv_free(work->json_body);
     gv_free(work->secret);

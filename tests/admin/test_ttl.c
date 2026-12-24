@@ -383,13 +383,7 @@ static int test_save_load_roundtrip(void) {
     ASSERT(ttl_get(copy, 1, &at) == 0 && at == 0, "old entry gone");
     ASSERT(ttl_get(copy, 49 * 3, &at) == 0 && at == 100049, "value preserved");
 
-    FILE *f = fopen(path, "r+b");
-    ASSERT(f != NULL, "reopen");
-    fseek(f, 60, SEEK_SET);
-    int c = fgetc(f);
-    fseek(f, 60, SEEK_SET);
-    fputc(c ^ 0x5A, f);
-    fclose(f);
+    ASSERT(gv_test_flip_byte(path, 60, 0x5A) == 0, "corrupt");
     ASSERT(ttl_load(copy, path) == -1, "corrupted file rejected");
     ASSERT(ttl_get_stats(copy, &st) == 0 && st.total_vectors_with_ttl == 50, "failed load keeps state");
     ASSERT(ttl_load(copy, "/nonexistent/dir/x.ttl") == -1, "missing file rejected");

@@ -139,7 +139,7 @@ static void free_change_record(TT_ChangeRecord *rec)
 /**
  * @brief Append a change record to the log (internal, assumes write lock held).
  *
- * Handles auto-GC if configured. Returns the assigned version ID, or 0 on error.
+ * Returns the assigned version ID, or 0 on error.
  */
 static uint64_t append_change(GV_TimeTravelManager *mgr, TT_ChangeType type,
                                size_t index, const float *old_data,
@@ -169,10 +169,7 @@ static uint64_t append_change(GV_TimeTravelManager *mgr, TT_ChangeType type,
     rec->vector_count  = mgr->current_vector_count;
 
     if ((old_data && !rec->old_data) || (new_data && !rec->new_data)) {
-        gv_free(rec->old_data);
-        gv_free(rec->new_data);
-        rec->old_data = NULL;
-        rec->new_data = NULL;
+        free_change_record(rec);
         if (type == TT_CHANGE_INSERT && mgr->current_vector_count > 0)
             mgr->current_vector_count--;
         else if (type == TT_CHANGE_DELETE)
@@ -240,6 +237,20 @@ static int gc_internal(GV_TimeTravelManager *mgr)
     mgr->log_count = remaining;
 
     return (int)remove_count;
+}
+
+/** @brief Append a change under the write lock, then GC if configured; returns the version ID, or 0 on error. */
+static uint64_t record_change(GV_TimeTravelManager *mgr, TT_ChangeType type, size_t index,
+                              const float *old_data, const float *new_data, size_t dimension)
+{
+    pthread_rwlock_wrlock(&mgr->rwlock);
+
+    uint64_t ver = append_change(mgr, type, index, old_data, new_data, dimension);
+    if (ver != 0 && mgr->config.auto_gc)
+        gc_internal(mgr);
+
+    pthread_rwlock_unlock(&mgr->rwlock);
+    return ver;
 }
 
 /** Highest version_id whose timestamp is <= @p timestamp, or 0 (lock held). */
@@ -331,16 +342,7 @@ uint64_t tt_record_insert(GV_TimeTravelManager *mgr, size_t index,
     if (!mgr || !vector || dimension == 0)
         return 0;
 
-    pthread_rwlock_wrlock(&mgr->rwlock);
-
-    uint64_t ver = append_change(mgr, TT_CHANGE_INSERT, index,
-                                  NULL, vector, dimension);
-
-    if (ver != 0 && mgr->config.auto_gc)
-        gc_internal(mgr);
-
-    pthread_rwlock_unlock(&mgr->rwlock);
-    return ver;
+    return record_change(mgr, TT_CHANGE_INSERT, index, NULL, vector, dimension);
 }
 
 uint64_t tt_record_update(GV_TimeTravelManager *mgr, size_t index,
@@ -350,16 +352,7 @@ uint64_t tt_record_update(GV_TimeTravelManager *mgr, size_t index,
     if (!mgr || !old_vector || !new_vector || dimension == 0)
         return 0;
 
-    pthread_rwlock_wrlock(&mgr->rwlock);
-
-    uint64_t ver = append_change(mgr, TT_CHANGE_UPDATE, index,
-                                  old_vector, new_vector, dimension);
-
-    if (ver != 0 && mgr->config.auto_gc)
-        gc_internal(mgr);
-
-    pthread_rwlock_unlock(&mgr->rwlock);
-    return ver;
+    return record_change(mgr, TT_CHANGE_UPDATE, index, old_vector, new_vector, dimension);
 }
 
 uint64_t tt_record_delete(GV_TimeTravelManager *mgr, size_t index,
@@ -368,16 +361,7 @@ uint64_t tt_record_delete(GV_TimeTravelManager *mgr, size_t index,
     if (!mgr || !vector || dimension == 0)
         return 0;
 
-    pthread_rwlock_wrlock(&mgr->rwlock);
-
-    uint64_t ver = append_change(mgr, TT_CHANGE_DELETE, index,
-                                  vector, NULL, dimension);
-
-    if (ver != 0 && mgr->config.auto_gc)
-        gc_internal(mgr);
-
-    pthread_rwlock_unlock(&mgr->rwlock);
-    return ver;
+    return record_change(mgr, TT_CHANGE_DELETE, index, vector, NULL, dimension);
 }
 
 int tt_query_at_version(const GV_TimeTravelManager *mgr, uint64_t version_id,
@@ -406,12 +390,7 @@ int tt_query_at_version(const GV_TimeTravelManager *mgr, uint64_t version_id,
         if (rec->index != index)
             continue;
 
-        if (rec->type == TT_CHANGE_INSERT) {
-            if (rec->new_data && rec->dimension == dimension) {
-                memcpy(state, rec->new_data, dimension * sizeof(float));
-                exists = 1;
-            }
-        } else if (rec->type == TT_CHANGE_UPDATE) {
+        if (rec->type == TT_CHANGE_INSERT || rec->type == TT_CHANGE_UPDATE) {
             if (rec->new_data && rec->dimension == dimension) {
                 memcpy(state, rec->new_data, dimension * sizeof(float));
                 exists = 1;
@@ -432,12 +411,7 @@ int tt_query_at_version(const GV_TimeTravelManager *mgr, uint64_t version_id,
 
         if (rec->type == TT_CHANGE_INSERT) {
             exists = 0;
-        } else if (rec->type == TT_CHANGE_UPDATE) {
-            if (rec->old_data && rec->dimension == dimension) {
-                memcpy(state, rec->old_data, dimension * sizeof(float));
-                exists = 1;
-            }
-        } else if (rec->type == TT_CHANGE_DELETE) {
+        } else if (rec->type == TT_CHANGE_UPDATE || rec->type == TT_CHANGE_DELETE) {
             if (rec->old_data && rec->dimension == dimension) {
                 memcpy(state, rec->old_data, dimension * sizeof(float));
                 exists = 1;

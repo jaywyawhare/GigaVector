@@ -14,18 +14,6 @@
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
-static int pick_port(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    bind(fd, (struct sockaddr *)&addr, sizeof(addr));
-    socklen_t len = sizeof(addr);
-    getsockname(fd, (struct sockaddr *)&addr, &len);
-    close(fd);
-    return ntohs(addr.sin_port);
-}
-
 static int test_tcp_wal_replication(void) {
     char leader_path[512];
     char follower_path[512];
@@ -36,7 +24,7 @@ static int test_tcp_wal_replication(void) {
     gv_test_remove_db(leader_path);
     gv_test_remove_db(follower_path);
 
-    int port = pick_port();
+    int port = gv_test_pick_port();
     char addr[64];
     snprintf(addr, sizeof(addr), "127.0.0.1:%d", port);
 
@@ -168,7 +156,7 @@ static int test_follower_commit_gating(void) {
 static int test_transport_requires_secret(void) {
     gv_test_unsetenv("GV_REPL_SECRET");
     char addr[64];
-    snprintf(addr, sizeof(addr), "127.0.0.1:%d", pick_port());
+    snprintf(addr, sizeof(addr), "127.0.0.1:%d", gv_test_pick_port());
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "open db");
     GV_ReplicationConfig cfg;

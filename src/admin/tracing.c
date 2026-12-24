@@ -27,12 +27,7 @@ uint64_t trace_get_time_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
-/**
- * @brief Ensure the spans array has room for at least one more span.
- *
- * @param trace Trace whose span array may need to grow.
- * @return 0 on success, -1 on allocation failure.
- */
+/** @brief Make room for one more span; 0 on success, -1 on allocation failure. */
 static int trace_ensure_capacity(GV_QueryTrace *trace) {
     if (trace->span_count < trace->span_capacity) {
         return 0;
@@ -53,17 +48,8 @@ static int trace_ensure_capacity(GV_QueryTrace *trace) {
     return 0;
 }
 
-/**
- * @brief Find the last open span, searching backwards.
- *
- * @param trace Trace to search.
- * @return Pointer to the last open span, or NULL if none found.
- */
+/** @brief Last open span, or NULL if none. */
 static GV_TraceSpan *trace_find_last_open_span(GV_QueryTrace *trace) {
-    if (!trace || trace->span_count == 0) {
-        return NULL;
-    }
-
     for (size_t i = trace->span_count; i > 0; i--) {
         if (trace->spans[i - 1].open) {
             return &trace->spans[i - 1];
@@ -123,7 +109,8 @@ void trace_destroy(GV_QueryTrace *trace) {
     gv_free(trace);
 }
 
-void trace_span_start(GV_QueryTrace *trace, const char *name) {
+/** @brief Append a span starting now; dropped when the trace is inactive or out of memory. */
+static void trace_append_span(GV_QueryTrace *trace, const char *name, uint64_t duration_us, int open) {
     if (!trace || !trace->active || !name) {
         return;
     }
@@ -135,15 +122,19 @@ void trace_span_start(GV_QueryTrace *trace, const char *name) {
     GV_TraceSpan *span = &trace->spans[trace->span_count];
     span->name = gv_dup_cstr(name);
     span->start_us = trace_get_time_us();
-    span->duration_us = 0;
+    span->duration_us = duration_us;
     span->metadata = NULL;
-    span->open = 1;
+    span->open = open;
 
     if (!span->name) {
         return;
     }
 
     trace->span_count++;
+}
+
+void trace_span_start(GV_QueryTrace *trace, const char *name) {
+    trace_append_span(trace, name, 0, 1);
 }
 
 void trace_span_end(GV_QueryTrace *trace) {
@@ -162,26 +153,7 @@ void trace_span_end(GV_QueryTrace *trace) {
 }
 
 void trace_span_add(GV_QueryTrace *trace, const char *name, uint64_t duration_us) {
-    if (!trace || !trace->active || !name) {
-        return;
-    }
-
-    if (trace_ensure_capacity(trace) != 0) {
-        return;
-    }
-
-    GV_TraceSpan *span = &trace->spans[trace->span_count];
-    span->name = gv_dup_cstr(name);
-    span->start_us = trace_get_time_us();
-    span->duration_us = duration_us;
-    span->metadata = NULL;
-    span->open = 0;
-
-    if (!span->name) {
-        return;
-    }
-
-    trace->span_count++;
+    trace_append_span(trace, name, duration_us, 0);
 }
 
 void trace_set_metadata(GV_QueryTrace *trace, const char *metadata) {

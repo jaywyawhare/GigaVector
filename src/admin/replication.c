@@ -13,8 +13,10 @@
 #include "core/memory.h"
 #include "admin/repl_transport.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 #include "storage/memory_layer.h"
 #include "storage/repl_log.h"
+#include "storage/wal.h"
 #include "core/log.h"
 #include "core/utils.h"
 #include "core/sim_time.h"
@@ -114,6 +116,12 @@ struct GV_ReplicationManager {
     size_t pending_n, pending_cap;
     uint64_t leader_term_seen;
     GV_ReplLog *repl_log;
+
+    uint64_t log_origin;    /**< Replicated position minus position in this database's own log, modulo 2^64. */
+    uint64_t servable_from; /**< Oldest replicated position this node's own log can be trusted to hold. */
+    uint64_t compactions;   /**< Compactions of the database already counted in wal_position. */
+    int needs_reseed;       /**< The leader no longer has the entries this follower needs. */
+    uint64_t reseed_first;  /**< Oldest position the leader could still send. */
 };
 
 typedef struct RaftInboxMsg {
@@ -150,9 +158,10 @@ static char *generate_node_id(void) {
     return gv_dup_cstr(id);
 }
 
+/** @brief Registered replica named @p node_id, or NULL (rwlock held). */
 static ReplicaEntry *find_replica(GV_ReplicationManager *mgr, const char *node_id) {
     for (size_t i = 0; i < mgr->replica_count; i++) {
-        if (strcmp(mgr->replicas[i].node_id, node_id) == 0) {
+        if (mgr->replicas[i].node_id && strcmp(mgr->replicas[i].node_id, node_id) == 0) {
             return &mgr->replicas[i];
         }
     }
@@ -264,6 +273,78 @@ static void follower_restore(GV_ReplicationManager *mgr) {
     if (term > mgr->term) mgr->term = term;
 }
 
+/** @brief Line the replicated positions up with this database's own log as it starts to lead (rwlock held for write). */
+static void repl_lead_from_own_log_locked(GV_ReplicationManager *mgr) {
+    uint64_t end = 0;
+    const char *path = db_wal_path(mgr->db);
+    if (path == NULL) return;
+    mgr->compactions = __atomic_load_n(&mgr->db->log_compactions, __ATOMIC_ACQUIRE);
+    wal_positions(path, NULL, &end);
+    if (mgr->wal_position == 0) {
+        mgr->wal_position = end;
+        mgr->commit_position = end;
+    }
+    mgr->log_origin = mgr->wal_position - end;
+    mgr->servable_from = mgr->log_origin == 0 ? 0 : mgr->wal_position;
+}
+
+void replication_log_span(GV_ReplicationManager *mgr, const char *path, uint64_t *first, uint64_t *end) {
+    uint64_t from = 0, to = 0;
+    wal_positions(path, &from, &to);
+    pthread_rwlock_rdlock(&mgr->rwlock);
+    *first = from + mgr->log_origin > mgr->servable_from ? from + mgr->log_origin : mgr->servable_from;
+    *end = to + mgr->log_origin;
+    pthread_rwlock_unlock(&mgr->rwlock);
+}
+
+int replication_read_entry(GV_ReplicationManager *mgr, const char *path, uint64_t position, uint8_t *out_type,
+                           uint8_t **out_buf, size_t *out_len) {
+    pthread_rwlock_rdlock(&mgr->rwlock);
+    uint64_t origin = mgr->log_origin, oldest = mgr->servable_from;
+    pthread_rwlock_unlock(&mgr->rwlock);
+    return position < oldest ? 1 : wal_read_position(path, position - origin, out_type, out_buf, out_len);
+}
+
+void replication_follower_mark_reseed(GV_ReplicationManager *mgr, uint64_t first) {
+    if (!mgr) return;
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    int known = mgr->needs_reseed;
+    mgr->needs_reseed = 1;
+    mgr->reseed_first = first;
+    uint64_t at = mgr->wal_position;
+    pthread_rwlock_unlock(&mgr->rwlock);
+    if (!known)
+        GV_LOG_ERROR("replication: the leader cannot send entry %" PRIu64 " any more; this follower stopped there and "
+                     "has to start over from a copy of the leader", at);
+}
+
+int replication_needs_reseed(const GV_ReplicationManager *mgr, uint64_t *first_available) {
+    if (!mgr) return 0;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
+    int needs = mgr->needs_reseed;
+    if (first_available) *first_available = mgr->reseed_first;
+    pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
+    return needs;
+}
+
+int replication_follower_set_position(GV_ReplicationManager *mgr, uint64_t position) {
+    if (!mgr) return -1;
+    pthread_mutex_lock(&mgr->follower_mutex);
+    for (size_t i = 0; i < mgr->pending_n; i++) gv_free(mgr->pending[i].rec);
+    mgr->pending_n = 0;
+    pthread_rwlock_wrlock(&mgr->rwlock);
+    int rc = mgr->role == GV_REPL_LEADER ? -1 : 0;
+    if (rc == 0) {
+        mgr->wal_position = mgr->commit_position = position;
+        mgr->epoch_count = 0;
+        mgr->needs_reseed = 0;
+    }
+    pthread_rwlock_unlock(&mgr->rwlock);
+    if (rc == 0 && mgr->repl_log && repl_log_commit(mgr->repl_log, position, 1) != 0) rc = -1;
+    pthread_mutex_unlock(&mgr->follower_mutex);
+    return rc;
+}
+
 GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationConfig *config) {
     if (!db) return NULL;
 
@@ -349,6 +430,7 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
     pthread_mutex_init(&mgr->sync_mutex, NULL);
     pthread_mutex_init(&mgr->follower_mutex, NULL);
     follower_restore(mgr);
+    if (mgr->role == GV_REPL_LEADER) repl_lead_from_own_log_locked(mgr);
 
     return mgr;
 }
@@ -513,6 +595,7 @@ int replication_request_leadership(GV_ReplicationManager *mgr) {
     pthread_mutex_lock(&mgr->election_mutex);
     pthread_rwlock_wrlock(&mgr->rwlock);
 
+    int led = mgr->role == GV_REPL_LEADER;
     mgr->role = GV_REPL_CANDIDATE;
     mgr->term++;
     gv_free(mgr->voted_for);
@@ -520,6 +603,7 @@ int replication_request_leadership(GV_ReplicationManager *mgr) {
 
     if (replication_candidate_has_quorum_locked(mgr)) {
         mgr->role = GV_REPL_LEADER;
+        if (!led) repl_lead_from_own_log_locked(mgr);
         gv_free(mgr->leader_id);
         mgr->leader_id = gv_dup_cstr(mgr->node_id);
         replication_embedded_followers_catch_up_locked(mgr);
@@ -571,44 +655,24 @@ int replication_remove_follower(GV_ReplicationManager *mgr, const char *node_id)
     for (;;) {
         pthread_rwlock_wrlock(&mgr->rwlock);
 
-        size_t idx = mgr->replica_count;
-        for (size_t i = 0; i < mgr->replica_count; i++) {
-            if (mgr->replicas[i].node_id &&
-                strcmp(mgr->replicas[i].node_id, node_id) == 0) {
-                idx = i;
-                break;
-            }
-        }
-
-        if (idx == mgr->replica_count) {
+        ReplicaEntry *entry = find_replica(mgr, node_id);
+        if (!entry) {
             pthread_rwlock_unlock(&mgr->rwlock);
             return -1;
         }
 
-        mgr->replicas[idx].connected = 0;
+        size_t idx = (size_t)(entry - mgr->replicas);
+        entry->connected = 0;
 
         if (mgr->follower_pin[idx] > 0) {
             pthread_rwlock_unlock(&mgr->rwlock);
 
             pthread_mutex_lock(&mgr->pin_mutex);
-            /*
-             * Re-take the rwlock briefly to read the current pin count for this
-             * node under the pin_mutex, so we don't miss a wakeup. Order is
-             * always pin_mutex -> rwlock here; release_read never holds the
-             * rwlock while taking pin_mutex, so there is no lock-ordering cycle.
-             */
             int draining = 1;
             while (draining) {
                 pthread_rwlock_rdlock(&mgr->rwlock);
-                size_t cur = mgr->replica_count;
-                for (size_t i = 0; i < mgr->replica_count; i++) {
-                    if (mgr->replicas[i].node_id &&
-                        strcmp(mgr->replicas[i].node_id, node_id) == 0) {
-                        cur = i;
-                        break;
-                    }
-                }
-                int pinned = (cur < mgr->replica_count) ? mgr->follower_pin[cur] : 0;
+                const ReplicaEntry *cur = find_replica(mgr, node_id);
+                int pinned = cur ? mgr->follower_pin[cur - mgr->replicas] : 0;
                 pthread_rwlock_unlock(&mgr->rwlock);
 
                 if (pinned <= 0) {
@@ -622,8 +686,8 @@ int replication_remove_follower(GV_ReplicationManager *mgr, const char *node_id)
             continue;
         }
 
-        gv_free(mgr->replicas[idx].node_id);
-        gv_free(mgr->replicas[idx].address);
+        gv_free(entry->node_id);
+        gv_free(entry->address);
 
         for (size_t j = idx; j < mgr->replica_count - 1; j++) {
             mgr->replicas[j] = mgr->replicas[j + 1];
@@ -920,16 +984,11 @@ int replication_register_follower_db(GV_ReplicationManager *mgr,
 
     pthread_rwlock_wrlock(&mgr->rwlock);
 
-    for (size_t i = 0; i < mgr->replica_count; i++) {
-        if (strcmp(mgr->replicas[i].node_id, node_id) == 0) {
-            mgr->follower_dbs[i] = db;
-            pthread_rwlock_unlock(&mgr->rwlock);
-            return 0;
-        }
-    }
+    const ReplicaEntry *entry = find_replica(mgr, node_id);
+    if (entry) mgr->follower_dbs[entry - mgr->replicas] = db;
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return -1;
+    return entry ? 0 : -1;
 }
 
 int replication_register_follower_memory(GV_ReplicationManager *mgr,
@@ -939,16 +998,11 @@ int replication_register_follower_memory(GV_ReplicationManager *mgr,
 
     pthread_rwlock_wrlock(&mgr->rwlock);
 
-    for (size_t i = 0; i < mgr->replica_count; i++) {
-        if (strcmp(mgr->replicas[i].node_id, node_id) == 0) {
-            mgr->follower_memories[i] = layer;
-            pthread_rwlock_unlock(&mgr->rwlock);
-            return 0;
-        }
-    }
+    const ReplicaEntry *entry = find_replica(mgr, node_id);
+    if (entry) mgr->follower_memories[entry - mgr->replicas] = layer;
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return -1;
+    return entry ? 0 : -1;
 }
 
 static int replica_eligible_for_read(const GV_ReplicationManager *mgr, size_t idx) {
@@ -1117,6 +1171,9 @@ int replication_leader_append_wal(GV_ReplicationManager *mgr,
         return -1;
     }
 
+    uint64_t compactions = __atomic_load_n(&mgr->db->log_compactions, __ATOMIC_ACQUIRE);
+    entry_delta += compactions - mgr->compactions;
+    mgr->compactions = compactions;
     if (entry_delta > 0) repl_epoch_note_locked(mgr, mgr->wal_position, mgr->term);
     mgr->wal_position += entry_delta;
     mgr->bytes_replicated += byte_delta;
@@ -1153,14 +1210,12 @@ int replication_replica_handshake(GV_ReplicationManager *mgr, const char *node_i
     if (!mgr || !node_id) return -1;
     pthread_rwlock_wrlock(&mgr->rwlock);
     uint64_t catchup = 0;
-    for (size_t i = 0; i < mgr->replica_count; i++) {
-        if (mgr->replicas[i].node_id && strcmp(mgr->replicas[i].node_id, node_id) == 0) {
-            mgr->replicas[i].connected = 1;
-            mgr->replicas[i].state = GV_REPL_SYNCING;
-            mgr->replicas[i].last_heartbeat = gv_time_now_sec();
-            catchup = mgr->replicas[i].last_wal_position;
-            break;
-        }
+    ReplicaEntry *entry = find_replica(mgr, node_id);
+    if (entry) {
+        entry->connected = 1;
+        entry->state = GV_REPL_SYNCING;
+        entry->last_heartbeat = gv_time_now_sec();
+        catchup = entry->last_wal_position;
     }
     pthread_rwlock_unlock(&mgr->rwlock);
     if (catchup_from_out) *catchup_from_out = catchup;
@@ -1171,20 +1226,33 @@ int replication_replica_ack(GV_ReplicationManager *mgr, const char *node_id,
                             uint64_t entry_index) {
     if (!mgr || !node_id) return -1;
     pthread_rwlock_wrlock(&mgr->rwlock);
-    for (size_t i = 0; i < mgr->replica_count; i++) {
-        if (mgr->replicas[i].node_id && strcmp(mgr->replicas[i].node_id, node_id) == 0) {
-            if (entry_index + 1 > mgr->replicas[i].last_wal_position) {
-                mgr->replicas[i].last_wal_position = entry_index + 1;
-            }
-            mgr->replicas[i].last_heartbeat = gv_time_now_sec();
-            mgr->replicas[i].connected = 1;
-            mgr->replicas[i].state = GV_REPL_STREAMING;
-            break;
-        }
+    ReplicaEntry *entry = find_replica(mgr, node_id);
+    if (entry) {
+        if (entry_index + 1 > entry->last_wal_position) entry->last_wal_position = entry_index + 1;
+        entry->last_heartbeat = gv_time_now_sec();
+        entry->connected = 1;
+        entry->state = GV_REPL_STREAMING;
     }
     pthread_rwlock_unlock(&mgr->rwlock);
     replication_signal_progress(mgr);
     return 0;
+}
+
+/** @brief 1 when @p rec renumbers rows, so replaying entries before it a second time would hit the wrong ones. */
+static int follower_renumbers(const uint8_t *rec, size_t len) { return len > 0 && rec[0] == GV_WAL_TYPE_COMPACT; }
+
+/** @brief Apply the entry at @p index, a compaction only once even if a crash hides that it ran (follower_mutex held). */
+static int follower_apply(GV_ReplicationManager *mgr, uint64_t index, const uint8_t *rec, size_t len) {
+    uint64_t at = 0, slots = 0;
+    int marked = repl_log_marked(mgr->repl_log, &at, &slots);
+    if (marked && at != index && repl_log_commit(mgr->repl_log, index, 0) != 0) return -1;
+    if (mgr->repl_log != NULL && follower_renumbers(rec, len)) {
+        int done = marked && at == index ? db_compact_repeated(mgr->db, rec, len, (size_t)slots) : 0;
+        if (done != 0) return done > 0 ? 0 : -1;
+        size_t before = 0;
+        if (db_compact_prepare(mgr->db, rec, len, &before) != 0 || repl_log_mark_compact(mgr->repl_log, index, before) != 0) return -1;
+    }
+    return db_apply_wal_record(mgr->db, rec, len);
 }
 
 int replication_follower_apply_entry(GV_ReplicationManager *mgr, uint64_t entry_index,
@@ -1196,7 +1264,7 @@ int replication_follower_apply_entry(GV_ReplicationManager *mgr, uint64_t entry_
     int rc = 0;
     if (entry_index < expected) rc = 1;
     else if (entry_index > expected || mgr->pending_n > 0) rc = -1;
-    else if (db_apply_wal_record(mgr->db, record, len) != 0) rc = -1;
+    else if (follower_apply(mgr, entry_index, record, len) != 0) rc = -1;
     if (rc == 0) {
         pthread_rwlock_wrlock(&mgr->rwlock);
         if (mgr->wal_position == entry_index) mgr->wal_position = entry_index + 1;
@@ -1221,20 +1289,22 @@ static void follower_truncate_pending(GV_ReplicationManager *mgr, uint64_t appli
     }
 }
 
-/** @brief Apply buffered entries up to the leader's commit point (follower_mutex held). */
-static int follower_commit_to(GV_ReplicationManager *mgr, uint64_t leader_commit) {
+/** @brief Apply buffered entries up to the leader's commit point or a compaction (follower_mutex held). */
+static int follower_commit_some(GV_ReplicationManager *mgr, uint64_t leader_commit) {
     uint64_t applied = 0;
     replication_get_positions(mgr, &applied, NULL);
     size_t n = 0;
     int rc = 0;
     while (n < mgr->pending_n && applied + n < leader_commit) {
-        if (db_apply_wal_record(mgr->db, mgr->pending[n].rec, mgr->pending[n].len) != 0) {
+        const FollowerPending *e = &mgr->pending[n];
+        if (n > 0 && (follower_renumbers(e->rec, e->len) || follower_renumbers(e[-1].rec, e[-1].len))) break;
+        if (follower_apply(mgr, applied + n, e->rec, e->len) != 0) {
             rc = -1;
             break;
         }
-        gv_free(mgr->pending[n].rec);
         n++;
     }
+    for (size_t i = 0; i < n; i++) gv_free(mgr->pending[i].rec);
     if (n == 0) return rc;
     pthread_rwlock_wrlock(&mgr->rwlock);
     for (size_t i = 0; i < n; i++) repl_epoch_note_locked(mgr, applied + i, mgr->pending[i].term);
@@ -1246,6 +1316,18 @@ static int follower_commit_to(GV_ReplicationManager *mgr, uint64_t leader_commit
     if (mgr->repl_log && repl_log_commit(mgr->repl_log, applied + n, mgr->pending_n == 0) != 0)
         GV_LOG_ERROR("replication: follower commit marker write failed (entries re-applied on restart)");
     replication_signal_progress(mgr);
+    return rc;
+}
+
+/** @brief Apply every buffered entry up to the leader's commit point (follower_mutex held). */
+static int follower_commit_to(GV_ReplicationManager *mgr, uint64_t leader_commit) {
+    uint64_t before = 0, after = 0;
+    int rc;
+    do {
+        replication_get_positions(mgr, &before, NULL);
+        rc = follower_commit_some(mgr, leader_commit);
+        replication_get_positions(mgr, &after, NULL);
+    } while (rc == 0 && after > before);
     return rc;
 }
 
@@ -1465,6 +1547,7 @@ static void repl_raft_sync_role(GV_ReplicationManager *mgr) {
     GV_RaftRole rr = raft_role(mgr->raft);
     uint64_t rterm = raft_current_term(mgr->raft);
     pthread_rwlock_wrlock(&mgr->rwlock);
+    if (rr == GV_RAFT_LEADER && mgr->role != GV_REPL_LEADER) repl_lead_from_own_log_locked(mgr);
     mgr->role = (rr == GV_RAFT_LEADER) ? GV_REPL_LEADER
               : (rr == GV_RAFT_CANDIDATE) ? GV_REPL_CANDIDATE : GV_REPL_FOLLOWER;
     mgr->term = rterm;
@@ -1541,14 +1624,8 @@ void replication_note_leader_heartbeat(GV_ReplicationManager *mgr) {
     mgr->role = GV_REPL_FOLLOWER;
     mgr->last_leader_contact = gv_time_now_sec();
     if (mgr->leader_id) {
-        uint64_t now = gv_time_now_sec();
-        for (size_t i = 0; i < mgr->replica_count; i++) {
-            if (mgr->replicas[i].node_id &&
-                strcmp(mgr->replicas[i].node_id, mgr->leader_id) == 0) {
-                mgr->replicas[i].last_heartbeat = now;
-                break;
-            }
-        }
+        ReplicaEntry *leader = find_replica(mgr, mgr->leader_id);
+        if (leader) leader->last_heartbeat = gv_time_now_sec();
     }
     pthread_rwlock_unlock(&mgr->rwlock);
 }

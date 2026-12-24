@@ -331,6 +331,50 @@ int sso_get_auth_url_nonce(const GV_SSOManager *mgr, const char *state,
     return 0;
 }
 
+/**
+ * @brief Post @p post_fields to the token endpoint and return the verified ID token, or NULL.
+ *
+ * Called with mgr->mutex held; releases it before the request.
+ */
+static GV_SSOToken *sso_request_token(GV_SSOManager *mgr, const char *post_fields,
+                                      const char *expected_nonce) {
+    char token_endpoint[MAX_ENDPOINT_LEN];
+    strncpy(token_endpoint, mgr->endpoints.token_endpoint,
+            MAX_ENDPOINT_LEN - 1);
+    token_endpoint[MAX_ENDPOINT_LEN - 1] = '\0';
+    int verify_ssl = !mgr->config.disable_tls_verify;
+
+    pthread_mutex_unlock(&mgr->mutex);
+
+    char *response = NULL;
+    size_t response_len = 0;
+
+    if (http_post_form(token_endpoint, post_fields, verify_ssl,
+                       &response, &response_len) != 0) {
+        return NULL;
+    }
+
+    char id_token[BASE64_DECODE_MAX];
+    if (gv_json_extract_string(response, "id_token",
+                            id_token, sizeof(id_token)) != 0) {
+        gv_free(response);
+        return NULL;
+    }
+
+    gv_free(response);
+
+    if (verify_jwt_signature(mgr, id_token) != 0) {
+        return NULL;
+    }
+
+    GV_SSOToken *token = decode_jwt_claims(id_token, &mgr->config, expected_nonce);
+    if (!token) return NULL;
+
+    populate_admin_flag(token, mgr->config.admin_groups);
+
+    return token;
+}
+
 GV_SSOToken *sso_exchange_code(GV_SSOManager *mgr, const char *auth_code) {
     return sso_exchange_code_nonce(mgr, auth_code, NULL);
 }
@@ -369,41 +413,7 @@ GV_SSOToken *sso_exchange_code_nonce(GV_SSOManager *mgr, const char *auth_code,
         return NULL;
     }
 
-    char token_endpoint[MAX_ENDPOINT_LEN];
-    strncpy(token_endpoint, mgr->endpoints.token_endpoint,
-            MAX_ENDPOINT_LEN - 1);
-    token_endpoint[MAX_ENDPOINT_LEN - 1] = '\0';
-    int verify_ssl = !mgr->config.disable_tls_verify;
-
-    pthread_mutex_unlock(&mgr->mutex);
-
-    char *response = NULL;
-    size_t response_len = 0;
-
-    if (http_post_form(token_endpoint, post_fields, verify_ssl,
-                       &response, &response_len) != 0) {
-        return NULL;
-    }
-
-    char id_token[BASE64_DECODE_MAX];
-    if (gv_json_extract_string(response, "id_token",
-                            id_token, sizeof(id_token)) != 0) {
-        gv_free(response);
-        return NULL;
-    }
-
-    gv_free(response);
-
-    if (verify_jwt_signature(mgr, id_token) != 0) {
-        return NULL;
-    }
-
-    GV_SSOToken *token = decode_jwt_claims(id_token, &mgr->config, expected_nonce);
-    if (!token) return NULL;
-
-    populate_admin_flag(token, mgr->config.admin_groups);
-
-    return token;
+    return sso_request_token(mgr, post_fields, expected_nonce);
 }
 
 GV_SSOToken *sso_validate_token(GV_SSOManager *mgr, const char *token_string) {
@@ -466,41 +476,7 @@ GV_SSOToken *sso_refresh_token(GV_SSOManager *mgr, const char *refresh_token) {
         return NULL;
     }
 
-    char token_endpoint[MAX_ENDPOINT_LEN];
-    strncpy(token_endpoint, mgr->endpoints.token_endpoint,
-            MAX_ENDPOINT_LEN - 1);
-    token_endpoint[MAX_ENDPOINT_LEN - 1] = '\0';
-    int verify_ssl = !mgr->config.disable_tls_verify;
-
-    pthread_mutex_unlock(&mgr->mutex);
-
-    char *response = NULL;
-    size_t response_len = 0;
-
-    if (http_post_form(token_endpoint, post_fields, verify_ssl,
-                       &response, &response_len) != 0) {
-        return NULL;
-    }
-
-    char id_token[BASE64_DECODE_MAX];
-    if (gv_json_extract_string(response, "id_token",
-                            id_token, sizeof(id_token)) != 0) {
-        gv_free(response);
-        return NULL;
-    }
-
-    gv_free(response);
-
-    if (verify_jwt_signature(mgr, id_token) != 0) {
-        return NULL;
-    }
-
-    GV_SSOToken *token = decode_jwt_claims(id_token, &mgr->config, NULL);
-    if (!token) return NULL;
-
-    populate_admin_flag(token, mgr->config.admin_groups);
-
-    return token;
+    return sso_request_token(mgr, post_fields, NULL);
 }
 
 void sso_free_token(GV_SSOToken *token) {
@@ -622,30 +598,29 @@ static void populate_admin_flag(GV_SSOToken *token, const char *admin_groups) {
     }
 }
 
-/**
- * Extract a string value for a given key from a JSON object.
- * Very minimal: expects "key":"value" patterns, no nested objects.
- */
+/** @brief First character of the value of the first "key": in @p json, or NULL. */
+static const char *json_value_of(const char *json, const char *key) {
+    char pattern[256];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+
+    const char *pos = strstr(json, pattern);
+    if (!pos) return NULL;
+
+    pos += strlen(pattern);
+    pos += strspn(pos, " \t\n\r");
+    if (*pos != ':') return NULL;
+    pos++;
+    return pos + strspn(pos, " \t\n\r");
+}
+
 /**
  * Extract an unsigned 64-bit integer value for a given key from JSON.
  */
 static int json_extract_uint64(const char *json, const char *key, uint64_t *out) {
     if (!json || !key || !out) return -1;
 
-    char pattern[256];
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-
-    const char *pos = strstr(json, pattern);
-    if (!pos) return -1;
-
-    pos += strlen(pattern);
-
-    while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') pos++;
-    if (*pos != ':') return -1;
-    pos++;
-    while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') pos++;
-
-    if (*pos < '0' || *pos > '9') return -1;
+    const char *pos = json_value_of(json, key);
+    if (!pos || *pos < '0' || *pos > '9') return -1;
 
     uint64_t val = 0;
     while (*pos >= '0' && *pos <= '9') {
@@ -668,20 +643,8 @@ static int json_extract_string_array(const char *json, const char *key,
     *out = NULL;
     *count = 0;
 
-    char pattern[256];
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-
-    const char *pos = strstr(json, pattern);
-    if (!pos) return -1;
-
-    pos += strlen(pattern);
-
-    while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') pos++;
-    if (*pos != ':') return -1;
-    pos++;
-    while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') pos++;
-
-    if (*pos != '[') return -1;
+    const char *pos = json_value_of(json, key);
+    if (!pos || *pos != '[') return -1;
     pos++;
 
     char **arr = gv_calloc(MAX_GROUPS, sizeof(char *));
@@ -1178,10 +1141,7 @@ static GV_SSOToken *decode_jwt_claims(const char *jwt, const GV_SSOConfig *confi
     return token;
 }
 
-/**
- * Extract text content between <tag> and </tag> from XML.
- * Very basic: finds the first occurrence and extracts inner text.
- */
+/** @brief Decode the predefined XML entities of @p s in place. */
 static void xml_decode_entities(char *s) {
     if (!s) return;
     char *r = s, *w = s;
@@ -1903,6 +1863,19 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
     return token;
 }
 
+/** @brief Perform @p req and hand out the 2xx body (caller gv_free); -1 on any other outcome. */
+static int http_fetch(const GV_HttpRequest *req, char **response, size_t *response_len) {
+    GV_HttpResponse resp;
+    if (gv_http_perform(req, &resp) != GV_HTTP_OK) return -1;
+    if (resp.status < 200 || resp.status >= 300) {
+        gv_free(resp.body);
+        return -1;
+    }
+    *response = resp.body;
+    *response_len = resp.body_len;
+    return 0;
+}
+
 /** HTTP GET following redirects; returns the 2xx body (caller gv_free). */
 static int http_get(const char *url, int verify_ssl,
                     char **response, size_t *response_len) {
@@ -1916,15 +1889,7 @@ static int http_get(const char *url, int verify_ssl,
         .follow_redirects = 1,
         .max_response_bytes = MAX_RESPONSE_SIZE,
     };
-    GV_HttpResponse resp;
-    if (gv_http_perform(&req, &resp) != GV_HTTP_OK) return -1;
-    if (resp.status < 200 || resp.status >= 300) {
-        gv_free(resp.body);
-        return -1;
-    }
-    *response = resp.body;
-    *response_len = resp.body_len;
-    return 0;
+    return http_fetch(&req, response, response_len);
 }
 
 /** HTTP POST of form-encoded fields; returns the 2xx body (caller gv_free). */
@@ -1944,13 +1909,5 @@ static int http_post_form(const char *url, const char *post_fields,
         .verify_tls = verify_ssl,
         .max_response_bytes = MAX_RESPONSE_SIZE,
     };
-    GV_HttpResponse resp;
-    if (gv_http_perform(&req, &resp) != GV_HTTP_OK) return -1;
-    if (resp.status < 200 || resp.status >= 300) {
-        gv_free(resp.body);
-        return -1;
-    }
-    *response = resp.body;
-    *response_len = resp.body_len;
-    return 0;
+    return http_fetch(&req, response, response_len);
 }

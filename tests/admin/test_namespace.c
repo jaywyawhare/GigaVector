@@ -160,11 +160,6 @@ static int test_get_db(void) {
     return 0;
 }
 
-static int file_exists(const char *path) {
-    struct stat st;
-    return stat(path, &st) == 0;
-}
-
 static int test_name_validation(void) {
     GV_NamespaceManager *mgr = namespace_manager_create(NULL);
     ASSERT(mgr != NULL, "create manager");
@@ -227,7 +222,7 @@ static int test_acquire_delete_files(void) {
     float v[4] = {1, 2, 3, 4};
     ASSERT(namespace_add_vector(ns, v, 4) == 0, "add vector");
     ASSERT(namespace_save(ns) == 0, "save");
-    ASSERT(file_exists(gvdb) && file_exists(manifest), "db and manifest written");
+    ASSERT(gv_test_file_exists(gvdb) && gv_test_file_exists(manifest), "db and manifest written");
 
     namespace_manager_destroy(mgr);
     mgr = namespace_manager_create(dir);
@@ -242,11 +237,11 @@ static int test_acquire_delete_files(void) {
     ASSERT(namespace_acquire(mgr, "del_ns") == NULL, "no new references after delete");
     ASSERT(namespace_create(mgr, &cfg) == NULL, "name busy until last release");
     ASSERT(namespace_count(held) == 1, "referenced handle still usable");
-    ASSERT(file_exists(gvdb), "files kept while referenced");
+    ASSERT(gv_test_file_exists(gvdb), "files kept while referenced");
 
     namespace_release(held);
-    ASSERT(!file_exists(gvdb), "db file removed after last release");
-    ASSERT(!file_exists(manifest), "manifest removed after last release");
+    ASSERT(!gv_test_file_exists(gvdb), "db file removed after last release");
+    ASSERT(!gv_test_file_exists(manifest), "manifest removed after last release");
     ASSERT(namespace_create(mgr, &cfg) != NULL, "name reusable after release");
 
     namespace_manager_destroy(mgr);

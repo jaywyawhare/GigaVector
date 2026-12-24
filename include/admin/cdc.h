@@ -127,12 +127,9 @@ int cdc_unsubscribe(GV_CDCStream *stream, int subscriber_id);
 /**
  * @brief Poll for events starting from a cursor position.
  *
- * Copies up to @p max_events events into the caller-supplied buffer and
- * advances @p cursor past the returned events.  The vector_data and
- * metadata_json pointers in the returned events are DEEP COPIES owned by
- * the caller (not borrowed pointers into the ring buffer), so they remain
- * valid after the ring wraps.  The caller MUST release each returned batch
- * with cdc_free_events() to avoid leaking these buffers.
+ * Copies up to @p max_events events and advances @p cursor past them. The
+ * events' vector_data and metadata_json are deep copies owned by the caller;
+ * release each batch with cdc_free_events().
  *
  * @param stream     CDC stream.
  * @param cursor     In/out cursor (advanced on return).

@@ -25,6 +25,7 @@ typedef enum {
     REPL_MSG_CHALLENGE = 6,
     REPL_MSG_AUTH = 7,
     REPL_MSG_AUTH_OK = 8,
+    REPL_MSG_RESEED = 9, /**< Leader: the entries this follower needs are gone; payload is the oldest position left. */
     REPL_MSG_RESPONSE = 128
 } GV_ReplMsgType;
 

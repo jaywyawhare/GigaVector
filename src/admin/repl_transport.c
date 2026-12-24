@@ -4,6 +4,7 @@
  */
 
 #include "admin/repl_transport.h"
+#include "admin/tracing.h"
 #include "core/log.h"
 #include "admin/shard_rpc.h"
 #include "core/memory.h"
@@ -311,12 +312,14 @@ static int repl_auth_mac(const char *secret, const char *label, const uint8_t *a
     return rc;
 }
 
-/** @brief Build the WAL frame for entry @p idx; NULL on failure. */
-static SharedFrame *repl_build_wal_frame(GV_ReplicationManager *mgr, const char *path, uint64_t idx) {
+/** @brief Build the WAL frame for entry @p idx; NULL on failure, with @p gone set when a checkpoint dropped the entry. */
+static SharedFrame *repl_build_wal_frame(GV_ReplicationManager *mgr, const char *path, uint64_t idx, int *gone) {
     uint8_t type = 0;
     uint8_t *record = NULL;
     size_t record_len = 0;
-    if (wal_read_entry_at(path, idx, &type, &record, &record_len) != 0) {
+    int rc = replication_read_entry(mgr, path, idx, &type, &record, &record_len);
+    if (gone) *gone = rc > 0;
+    if (rc != 0) {
         gv_free(record);
         return NULL;
     }
@@ -354,9 +357,7 @@ static int repl_send_heartbeat(GV_ReplTransport *transport, ReplSession *sess, i
 }
 
 static uint64_t repl_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return trace_get_time_us() / 1000u;
 }
 
 static void repl_wake(ReplConnection *conn) {
@@ -433,16 +434,30 @@ static int repl_flush_connection_pending(GV_ReplTransport *transport, ReplSessio
     return rc;
 }
 
+/** @brief Tell a follower that the entries it needs are gone and it has to start over from a copy of this database. */
+static int repl_send_reseed(GV_ReplTransport *transport, ReplSession *sess, int fd, uint64_t first) {
+    uint8_t p[8];
+    write_u64_be(p, first);
+    GV_LOG_ERROR("replication: a follower needs entries older than %llu that a checkpoint dropped; reseed it",
+                 (unsigned long long)first);
+    return repl_transport_send(transport, sess, fd, REPL_MSG_RESEED, 0, p, sizeof(p));
+}
+
 /** @brief Stream WAL entries from *next_entry to the end, advancing *next_entry. */
 static int repl_send_catchup(GV_ReplTransport *transport, ReplSession *sess, int fd,
                              GV_Database *db, uint64_t *next_entry) {
     const char *path = db_wal_path(db);
     if (!path) return 0;
 
-    uint64_t total = wal_count_entries(path);
+    uint64_t first = 0, total = 0;
+    replication_log_span(transport->mgr, path, &first, &total);
     for (uint64_t i = *next_entry; i < total; i++) {
-        SharedFrame *f = repl_build_wal_frame(transport->mgr, path, i);
-        if (!f) return -1;
+        int gone = 0;
+        SharedFrame *f = repl_build_wal_frame(transport->mgr, path, i, &gone);
+        if (!f) {
+            if (gone) (void)repl_send_reseed(transport, sess, fd, first);
+            return -1;
+        }
         int rc = repl_transport_send(transport, sess, fd, REPL_MSG_WAL, (uint32_t)(i + 1),
                                      f->data, f->len);
         shared_frame_release(f);
@@ -544,6 +559,7 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
         if (!replication_catchup_consistent(mgr, catchup_from, prev_term)) {
             GV_LOG_ERROR("replication: follower %s holds entries this leader never wrote; reseed it",
                          node_id);
+            (void)repl_send_reseed(transport, &sess, fd, catchup_from);
             gv_free(payload);
             repl_release_fd(transport, tslot, fd);
             return;
@@ -862,6 +878,11 @@ static void *repl_follower_thread_func(void *arg) {
                 if (rc == -2) { status = REPL_ACK_STALE; send_now = 1; }
                 else if (rc < 0) { status = REPL_ACK_REJECT; send_now = 1; }
                 else if (next_expected > 0) { pending_ack = next_expected - 1; unacked++; }
+            } else if (msg_type == REPL_MSG_RESEED && payload_len >= 8) {
+                replication_follower_mark_reseed(mgr, read_u64_be(payload));
+                gv_free(payload);
+                payload = NULL;
+                break;
             } else if (msg_type == REPL_MSG_HEARTBEAT) {
                 replication_note_leader_heartbeat(mgr);
                 if (payload_len >= 24 &&
@@ -913,6 +934,7 @@ static int repl_start_leader_listener(GV_ReplTransport *transport) {
 
     transport->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (transport->listen_fd < 0) return -1;
+    __atomic_store_n(&replication_get_db(transport->mgr)->log_keep, 1, __ATOMIC_RELAXED);
 
     int opt = 1;
     setsockopt(transport->listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -1145,7 +1167,7 @@ int repl_transport_broadcast_range(GV_ReplTransport *transport, GV_Database *db,
 #ifndef _WIN32
     int rc = 0;
     for (uint64_t k = 0; k < count; k++) {
-        SharedFrame *f = repl_build_wal_frame(transport->mgr, path, first + k);
+        SharedFrame *f = repl_build_wal_frame(transport->mgr, path, first + k, NULL);
         if (!f) {
             pthread_mutex_lock(&transport->conn_mutex);
             for (int i = 0; i < REPL_MAX_CONNECTIONS; i++) {

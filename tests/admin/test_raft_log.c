@@ -65,15 +65,7 @@ int main(void) {
     ASSERT(raft_log_append(log, 6, 9, &a, sizeof(a)) != 0, "non-contiguous index rejected");
     raft_log_close(log);
 
-    FILE *fp = fopen(path, "r+b");
-    ASSERT(fp != NULL, "open log file for corruption");
-    if (fp) {
-        fseek(fp, -6, SEEK_END);
-        int ch = fgetc(fp);
-        fseek(fp, -6, SEEK_END);
-        fputc(ch ^ 0xFF, fp);
-        fclose(fp);
-    }
+    ASSERT(gv_test_flip_byte(path, -6, 0xFF) == 0, "corrupt the log file");
     log = raft_log_open(path);
     ASSERT(log != NULL, "reopen after corruption");
     ASSERT(raft_log_count(log) == 1, "corrupted entry 4 dropped, earlier records kept");

@@ -1,9 +1,6 @@
 /**
  * @file ab_test.c
- * @brief Index-level A/B testing implementation.
- *
- * Provides a shadow index alongside the primary index, routing a configurable
- * fraction of queries to each and accumulating per-variant latency statistics.
+ * @brief Split queries between the primary index and a shadow index and time both.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -20,15 +17,6 @@
 #include <time.h>
 #include <pthread.h>
 #include <inttypes.h>
-
-/**
- * @brief Return current monotonic time in microseconds.
- */
-static uint64_t ab_now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
-}
 
 GV_ABTest *ab_test_create(GV_Database *db, const char *name, int type_b, float split) {
     if (!db || !name) {
@@ -52,7 +40,7 @@ GV_ABTest *ab_test_create(GV_Database *db, const char *name, int type_b, float s
     test->latency_sum_a  = 0.0;
     test->latency_sum_b  = 0.0;
     test->route_counter  = 0;
-    test->creation_time_us = ab_now_us();
+    test->creation_time_us = trace_get_time_us();
     test->inflight       = 0;
     test->cv_inited      = 0;
 
@@ -215,9 +203,9 @@ int gv_db_ab_test_search(GV_Database *db, const float *query, size_t k,
     test->inflight++;
     pthread_mutex_unlock(&db->ab_mutex);
 
-    uint64_t t0 = ab_now_us();
+    uint64_t t0 = trace_get_time_us();
     int found = db_search(target, query, k, results, distance_type);
-    uint64_t t1 = ab_now_us();
+    uint64_t t1 = trace_get_time_us();
     double latency_us = (double)(t1 - t0);
 
     pthread_mutex_lock(&db->ab_mutex);

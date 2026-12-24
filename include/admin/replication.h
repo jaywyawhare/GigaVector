@@ -276,20 +276,12 @@ GV_ReadPolicy replication_get_read_policy(GV_ReplicationManager *mgr);
 /**
  * @brief Route a read query to the appropriate replica.
  *
- * Returns the database instance that should handle the read query,
- * based on the current read policy. When policy is LEADER_ONLY, always
- * returns the leader database. For other policies, may return a follower's
- * database if followers have registered their DB instances.
+ * LEADER_ONLY always returns the leader database; other policies may return a
+ * follower database that was registered.
  *
- * LIFETIME CONTRACT (pin/release): when this returns a *follower* database, that
- * follower is pinned (an in-flight read count is incremented) so that
- * replication_remove_follower() cannot free or reuse the slot while the returned
- * handle is in use. The caller MUST pair every non-NULL return with exactly one
- * call to replication_release_read(mgr, returned_db) once done reading. Calling
- * replication_release_read() with the leader database (or NULL) is a harmless
- * no-op, so callers may unconditionally release the handle they received.
- * Failing to release leaks the pin and will make a future
- * replication_remove_follower() for that node block indefinitely.
+ * A returned follower is pinned: pair every non-NULL return with exactly one
+ * replication_release_read(), or replication_remove_follower() for that node
+ * blocks forever. Releasing the leader database or NULL is a no-op.
  *
  * @param mgr Replication manager.
  * @return Database instance for reading, or NULL if no suitable replica found.
@@ -385,7 +377,32 @@ int replication_leader_append_wal(GV_ReplicationManager *mgr,
 int replication_set_dst_simulation_mode(GV_ReplicationManager *mgr, int enabled);
 int replication_get_dst_simulation_mode(const GV_ReplicationManager *mgr);
 
+/**
+ * @brief 1 when this follower stopped because a checkpoint on the leader dropped entries it still needs.
+ *
+ * Nothing was skipped: the follower keeps serving the state it had. To continue, replace its database with a copy of
+ * the leader's, create a new manager on it and call replication_follower_set_position().
+ * @param first_available Optional; the oldest position the leader could still send.
+ */
+int replication_needs_reseed(const GV_ReplicationManager *mgr, uint64_t *first_available);
+
+/**
+ * @brief Tell a follower whose database is a copy of the leader's that it already holds every entry before @p position.
+ *
+ * Call it before replication_start(). @p position is what replication_get_positions() reported on the leader when the
+ * copy was taken, with no write in between.
+ * @return 0, or -1 on error or when this node leads.
+ */
+int replication_follower_set_position(GV_ReplicationManager *mgr, uint64_t position);
+
 /** Transport helpers (used by repl_transport.c). */
+/** Replicated positions the log at @p path of this node can serve: [@p first, @p end). */
+void replication_log_span(GV_ReplicationManager *mgr, const char *path, uint64_t *first, uint64_t *end);
+/** Read the record at replicated @p position; 0, 1 when it is gone for good, -1 when it does not exist or cannot be read. */
+int replication_read_entry(GV_ReplicationManager *mgr, const char *path, uint64_t position, uint8_t *out_type,
+                           uint8_t **out_buf, size_t *out_len);
+/** Follower: the leader answered that the oldest entry it still has is @p first. */
+void replication_follower_mark_reseed(GV_ReplicationManager *mgr, uint64_t first);
 GV_Database *replication_get_db(GV_ReplicationManager *mgr);
 const char *replication_get_node_id(const GV_ReplicationManager *mgr);
 const GV_ReplicationConfig *replication_get_config(const GV_ReplicationManager *mgr);

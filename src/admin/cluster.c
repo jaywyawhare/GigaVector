@@ -5,6 +5,7 @@
 
 #include <stdatomic.h>
 #include "admin/cluster.h"
+#include "admin/tracing.h"
 #include "admin/shard_rpc.h"
 #include "admin/raft.h"
 #include "admin/raft_log.h"
@@ -138,9 +139,7 @@ void cluster_config_init(GV_ClusterConfig *config) {
 }
 
 static uint64_t mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return trace_get_time_us() / 1000u;
 }
 
 static char *generate_node_id(void) {

@@ -4,8 +4,10 @@
  */
 
 #include "admin/namespace.h"
+#include "admin/namespace_internal.h"
 #include "core/memory.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 #include "core/utils.h"
 #include "core/atomic_file.h"
 
@@ -146,8 +148,7 @@ static GV_Namespace *find_namespace(GV_NamespaceManager *mgr, const char *name) 
     return find_namespace_any(mgr, name, 0);
 }
 
-/** @brief 1 if @p name is 1..63 chars of [A-Za-z0-9_-], else 0. */
-static int namespace_name_valid(const char *name) {
+int namespace_name_valid(const char *name) {
     size_t n = 0;
     for (const char *c = name; *c; c++, n++) {
         int ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
@@ -229,7 +230,8 @@ static int write_manifest(const char *db_filepath, size_t dimension,
 /** @brief Remove the database, WAL, lock and manifest files of a namespace. */
 static void remove_namespace_files(const char *db_filepath) {
     if (!db_filepath) return;
-    static const char *const suffixes[] = {"", ".wal", ".lock"};
+    static const char *const suffixes[] = {"", ".lock"};
+    (void)db_remove_sidecars(db_filepath);
     char path[4096];
     for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
         if (snprintf(path, sizeof(path), "%s%s", db_filepath, suffixes[i]) < (int)sizeof(path)) {

@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "admin/migration.h"
+#include "admin/tracing.h"
 #include "index/hnsw.h"
 #include "index/flat.h"
 #include "index/ivfflat.h"
@@ -46,13 +47,6 @@ struct GV_Migration {
     char error_message[256];
 };
 
-static uint64_t now_us(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
-}
-
 static void migration_set_error(GV_Migration *mig, const char *msg)
 {
     pthread_mutex_lock(&mig->mutex);
@@ -80,13 +74,39 @@ static void migration_update_progress(GV_Migration *mig, size_t migrated)
     pthread_mutex_unlock(&mig->mutex);
 }
 
+typedef int  (*mig_train_fn)(void *index, const float *data, size_t count);
 typedef int  (*mig_insert_fn)(void *index, GV_Vector *vec);
 typedef void (*mig_destroy_fn)(void *index);
 
-static void *populate_index(GV_Migration *mig, void *index,
+/**
+ * @brief Train (when @p train is set) and fill @p index from the source vectors.
+ *
+ * Owns @p index: returns it filled, or destroys it and returns NULL on failure or cancel.
+ */
+static void *populate_index(GV_Migration *mig, void *index, mig_train_fn train,
                             mig_insert_fn insert, mig_destroy_fn destroy,
                             const char *type_name)
 {
+    char buf[256];
+    if (!index) {
+        snprintf(buf, sizeof(buf), "Failed to create %s index", type_name);
+        migration_set_error(mig, buf);
+        return NULL;
+    }
+
+    if (train) {
+        if (train(index, mig->source_data, mig->total_vectors) != 0) {
+            destroy(index);
+            snprintf(buf, sizeof(buf), "Failed to train %s index", type_name);
+            migration_set_error(mig, buf);
+            return NULL;
+        }
+        if (migration_is_cancelled(mig)) {
+            destroy(index);
+            return NULL;
+        }
+    }
+
     for (size_t i = 0; i < mig->total_vectors; i++) {
         if (migration_is_cancelled(mig)) {
             destroy(index);
@@ -97,7 +117,6 @@ static void *populate_index(GV_Migration *mig, void *index,
         GV_Vector *vec = vector_create_from_data(mig->dimension, vec_data);
         if (!vec) {
             destroy(index);
-            char buf[256];
             snprintf(buf, sizeof(buf), "Failed to create vector during %s migration", type_name);
             migration_set_error(mig, buf);
             return NULL;
@@ -106,7 +125,6 @@ static void *populate_index(GV_Migration *mig, void *index,
         if (insert(index, vec) != 0) {
             vector_destroy(vec);
             destroy(index);
-            char buf[256];
             snprintf(buf, sizeof(buf), "Failed to insert vector into %s index", type_name);
             migration_set_error(mig, buf);
             return NULL;
@@ -154,11 +172,7 @@ static void *create_hnsw_index(GV_Migration *mig)
 {
     void *index = gv_hnsw_create(mig->dimension,
                                  (const GV_HNSWConfig *)mig->new_index_config, NULL);
-    if (!index) {
-        migration_set_error(mig, "Failed to create HNSW index");
-        return NULL;
-    }
-    return populate_index(mig, index, (mig_insert_fn)gv_hnsw_insert,
+    return populate_index(mig, index, NULL, (mig_insert_fn)gv_hnsw_insert,
                           (mig_destroy_fn)gv_hnsw_destroy, "HNSW");
 }
 
@@ -166,11 +180,7 @@ static void *create_flat_index(GV_Migration *mig)
 {
     void *index = flat_create(mig->dimension,
                                  (const GV_FlatConfig *)mig->new_index_config, NULL);
-    if (!index) {
-        migration_set_error(mig, "Failed to create Flat index");
-        return NULL;
-    }
-    return populate_index(mig, index, (mig_insert_fn)flat_insert,
+    return populate_index(mig, index, NULL, (mig_insert_fn)flat_insert,
                           (mig_destroy_fn)flat_destroy, "Flat");
 }
 
@@ -178,23 +188,7 @@ static void *create_ivfflat_index(GV_Migration *mig)
 {
     void *index = ivfflat_create(mig->dimension,
                                     (const GV_IVFFlatConfig *)mig->new_index_config);
-    if (!index) {
-        migration_set_error(mig, "Failed to create IVF-Flat index");
-        return NULL;
-    }
-
-    if (ivfflat_train(index, mig->source_data, mig->total_vectors) != 0) {
-        ivfflat_destroy(index);
-        migration_set_error(mig, "Failed to train IVF-Flat index");
-        return NULL;
-    }
-
-    if (migration_is_cancelled(mig)) {
-        ivfflat_destroy(index);
-        return NULL;
-    }
-
-    return populate_index(mig, index, (mig_insert_fn)ivfflat_insert,
+    return populate_index(mig, index, ivfflat_train, (mig_insert_fn)ivfflat_insert,
                           (mig_destroy_fn)ivfflat_destroy, "IVF-Flat");
 }
 
@@ -202,23 +196,7 @@ static void *create_pq_index(GV_Migration *mig)
 {
     void *index = pq_create(mig->dimension,
                                (const GV_PQConfig *)mig->new_index_config);
-    if (!index) {
-        migration_set_error(mig, "Failed to create PQ index");
-        return NULL;
-    }
-
-    if (pq_train(index, mig->source_data, mig->total_vectors) != 0) {
-        pq_destroy(index);
-        migration_set_error(mig, "Failed to train PQ index");
-        return NULL;
-    }
-
-    if (migration_is_cancelled(mig)) {
-        pq_destroy(index);
-        return NULL;
-    }
-
-    return populate_index(mig, index, (mig_insert_fn)pq_insert,
+    return populate_index(mig, index, pq_train, (mig_insert_fn)pq_insert,
                           (mig_destroy_fn)pq_destroy, "PQ");
 }
 
@@ -226,11 +204,7 @@ static void *create_lsh_index(GV_Migration *mig)
 {
     void *index = lsh_create(mig->dimension,
                                 (const GV_LSHConfig *)mig->new_index_config, NULL);
-    if (!index) {
-        migration_set_error(mig, "Failed to create LSH index");
-        return NULL;
-    }
-    return populate_index(mig, index, (mig_insert_fn)lsh_insert,
+    return populate_index(mig, index, NULL, (mig_insert_fn)lsh_insert,
                           (mig_destroy_fn)lsh_destroy, "LSH");
 }
 
@@ -241,23 +215,7 @@ static void *create_ivfpq_index(GV_Migration *mig)
         mig->new_index_config ? (const GV_IVFPQConfig *)mig->new_index_config : &cfg;
 
     void *index = gv_ivfpq_create(mig->dimension, use_cfg);
-    if (!index) {
-        migration_set_error(mig, "Failed to create IVF-PQ index");
-        return NULL;
-    }
-
-    if (gv_ivfpq_train(index, mig->source_data, mig->total_vectors) != 0) {
-        gv_ivfpq_destroy(index);
-        migration_set_error(mig, "Failed to train IVF-PQ index");
-        return NULL;
-    }
-
-    if (migration_is_cancelled(mig)) {
-        gv_ivfpq_destroy(index);
-        return NULL;
-    }
-
-    return populate_index(mig, index, (mig_insert_fn)gv_ivfpq_insert,
+    return populate_index(mig, index, gv_ivfpq_train, (mig_insert_fn)gv_ivfpq_insert,
                           (mig_destroy_fn)gv_ivfpq_destroy, "IVF-PQ");
 }
 
@@ -271,23 +229,7 @@ static void *create_ivfsq8_index(GV_Migration *mig)
         mig->new_index_config ? (const GV_IVFSQ8Config *)mig->new_index_config : &cfg;
 
     void *index = ivfsq8_create(mig->dimension, use_cfg);
-    if (!index) {
-        migration_set_error(mig, "Failed to create IVF-SQ8 index");
-        return NULL;
-    }
-
-    if (ivfsq8_train(index, mig->source_data, mig->total_vectors) != 0) {
-        ivfsq8_destroy(index);
-        migration_set_error(mig, "Failed to train IVF-SQ8 index");
-        return NULL;
-    }
-
-    if (migration_is_cancelled(mig)) {
-        ivfsq8_destroy(index);
-        return NULL;
-    }
-
-    return populate_index(mig, index, (mig_insert_fn)ivfsq8_insert,
+    return populate_index(mig, index, ivfsq8_train, (mig_insert_fn)ivfsq8_insert,
                           (mig_destroy_fn)ivfsq8_destroy, "IVF-SQ8");
 }
 
@@ -304,23 +246,7 @@ static void *create_ivfturboquant_index(GV_Migration *mig)
         mig->new_index_config ? (const GV_IVFTurboQuantConfig *)mig->new_index_config : &cfg;
 
     void *index = ivfturboquant_create(mig->dimension, use_cfg);
-    if (!index) {
-        migration_set_error(mig, "Failed to create IVF-TurboQuant index");
-        return NULL;
-    }
-
-    if (ivfturboquant_train(index, mig->source_data, mig->total_vectors) != 0) {
-        ivfturboquant_destroy(index);
-        migration_set_error(mig, "Failed to train IVF-TurboQuant index");
-        return NULL;
-    }
-
-    if (migration_is_cancelled(mig)) {
-        ivfturboquant_destroy(index);
-        return NULL;
-    }
-
-    return populate_index(mig, index, (mig_insert_fn)ivfturboquant_insert,
+    return populate_index(mig, index, ivfturboquant_train, (mig_insert_fn)ivfturboquant_insert,
                           (mig_destroy_fn)ivfturboquant_destroy, "IVF-TurboQuant");
 }
 
@@ -331,11 +257,7 @@ static void *create_rabitq_index(GV_Migration *mig)
         mig->new_index_config ? (const GV_RaBitQConfig *)mig->new_index_config : &cfg;
 
     void *index = rabitq_create(mig->dimension, use_cfg, NULL);
-    if (!index) {
-        migration_set_error(mig, "Failed to create RaBitQ index");
-        return NULL;
-    }
-    return populate_index(mig, index, (mig_insert_fn)rabitq_insert,
+    return populate_index(mig, index, NULL, (mig_insert_fn)rabitq_insert,
                           (mig_destroy_fn)rabitq_destroy, "RaBitQ");
 }
 
@@ -432,7 +354,7 @@ static void ivfdisk_pick_data_dir(const GV_Migration *mig, char *out, size_t out
     if (!base || !*base) base = getenv("TMP");
     if (!base || !*base) base = ".";
     snprintf(out, out_size, "%s/gv-ivfdisk-mig-%ld-%p",
-             base, (long)now_us(), (const void *)mig);
+             base, (long)trace_get_time_us(), (const void *)mig);
 }
 
 static void *create_ivfdisk_index(GV_Migration *mig)
@@ -493,7 +415,7 @@ static void *migration_thread_func(void *arg)
 
     pthread_mutex_lock(&mig->mutex);
     mig->status = GV_MIGRATION_RUNNING;
-    mig->start_time_us = now_us();
+    mig->start_time_us = trace_get_time_us();
     pthread_mutex_unlock(&mig->mutex);
 
     void *new_index = NULL;
@@ -612,7 +534,7 @@ int migration_get_info(const GV_Migration *mig, GV_MigrationInfo *info)
     info->start_time_us = m->start_time_us;
 
     if (m->start_time_us > 0) {
-        info->elapsed_us = now_us() - m->start_time_us;
+        info->elapsed_us = trace_get_time_us() - m->start_time_us;
     } else {
         info->elapsed_us = 0;
     }

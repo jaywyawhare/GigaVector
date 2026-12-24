@@ -4,10 +4,8 @@
  * @file otlp.c
  * @brief OpenTelemetry Protocol (OTLP) / HTTP JSON exporter.
  *
- * Serialises GV_QueryTrace spans and GV_Database metrics to OTLP/HTTP JSON
- * and POSTs them to configured endpoints.  Actual HTTP delivery requires
- * libcurl; without it the functions log to stderr and return -1 (matching
- * the fallback pattern in webhook.c).
+ * Posts GV_QueryTrace spans and GV_Database metrics; without libcurl the
+ * functions return -1.
  */
 
 #include "core/numfmt.h"
@@ -24,28 +22,17 @@
 #include <stdint.h>
 #include <inttypes.h>
 
-/**
- * Encode a uint64 value as a 32-character zero-padded hex string (16 bytes
- * represented as hex - the minimum trace-id width for OTLP).
- */
+/** @brief 32 hex digits, the OTLP trace-id width. */
 static void u64_to_hex32(uint64_t val, char out[33]) {
     snprintf(out, 33, "%016" PRIx64 "%016" PRIx64, (uint64_t)0, val);
 }
 
-/**
- * Encode a uint64 value as a 16-character zero-padded hex string (8 bytes
- * - the span-id width for OTLP).
- */
+/** @brief 16 hex digits, the OTLP span-id width. */
 static void u64_to_hex16(uint64_t val, char out[17]) {
     snprintf(out, 17, "%016" PRIx64, val);
 }
 
-/**
- * Append @p src to @p *buf growing the allocation as needed.
- * @p *buf and @p *capacity are updated in place.
- * @p *len tracks the current string length.
- * Returns 0 on success, -1 on allocation failure.
- */
+/** @brief Append @p src to the growing buffer; 0 on success, -1 on allocation failure. */
 static int buf_append(char **buf, size_t *len, size_t *capacity, const char *src) {
     size_t src_len = strlen(src);
     if (*len + src_len + 1 > *capacity) {

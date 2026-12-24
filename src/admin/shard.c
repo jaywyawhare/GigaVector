@@ -154,16 +154,33 @@ void shard_manager_destroy(GV_ShardManager *mgr) {
     gv_free(mgr);
 }
 
+/** @brief Registered shard @p shard_id, or NULL (rwlock held). */
+static ShardEntry *find_shard(GV_ShardManager *mgr, uint32_t shard_id) {
+    for (size_t i = 0; i < mgr->shard_count; i++) {
+        if (mgr->shards[i].shard_id == shard_id) return &mgr->shards[i];
+    }
+    return NULL;
+}
+
+/** @brief Copy @p entry into @p info; info->node_address is the caller's to free. */
+static void shard_fill_info(const ShardEntry *entry, GV_ShardInfo *info) {
+    info->shard_id = entry->shard_id;
+    info->node_address = entry->node_address ? gv_dup_cstr(entry->node_address) : NULL;
+    info->state = entry->state;
+    info->vector_count = entry->vector_count;
+    info->capacity = entry->capacity;
+    info->replica_count = entry->replica_count;
+    info->last_heartbeat = entry->last_heartbeat;
+}
+
 int shard_add(GV_ShardManager *mgr, uint32_t shard_id, const char *node_address) {
     if (!mgr || !node_address) return -1;
 
     pthread_rwlock_wrlock(&mgr->rwlock);
 
-    for (size_t i = 0; i < mgr->shard_count; i++) {
-        if (mgr->shards[i].shard_id == shard_id) {
-            pthread_rwlock_unlock(&mgr->rwlock);
-            return -1;
-        }
+    if (find_shard(mgr, shard_id)) {
+        pthread_rwlock_unlock(&mgr->rwlock);
+        return -1;
     }
 
     if (mgr->shard_count == mgr->shard_cap) {
@@ -200,24 +217,18 @@ int shard_remove(GV_ShardManager *mgr, uint32_t shard_id) {
 
     pthread_rwlock_wrlock(&mgr->rwlock);
 
-    for (size_t i = 0; i < mgr->shard_count; i++) {
-        if (mgr->shards[i].shard_id == shard_id) {
-            gv_free(mgr->shards[i].node_address);
-
-            for (size_t j = i; j < mgr->shard_count - 1; j++) {
-                mgr->shards[j] = mgr->shards[j + 1];
-            }
-            mgr->shard_count--;
-
-            rebuild_ring(mgr);
-
-            pthread_rwlock_unlock(&mgr->rwlock);
-            return 0;
+    ShardEntry *entry = find_shard(mgr, shard_id);
+    if (entry) {
+        gv_free(entry->node_address);
+        for (size_t j = (size_t)(entry - mgr->shards); j < mgr->shard_count - 1; j++) {
+            mgr->shards[j] = mgr->shards[j + 1];
         }
+        mgr->shard_count--;
+        rebuild_ring(mgr);
     }
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return -1;
+    return entry ? 0 : -1;
 }
 
 int shard_for_vector(GV_ShardManager *mgr, uint64_t vector_id) {
@@ -254,23 +265,11 @@ int shard_get_info(GV_ShardManager *mgr, uint32_t shard_id, GV_ShardInfo *info) 
 
     pthread_rwlock_rdlock(&mgr->rwlock);
 
-    for (size_t i = 0; i < mgr->shard_count; i++) {
-        if (mgr->shards[i].shard_id == shard_id) {
-            info->shard_id = mgr->shards[i].shard_id;
-            info->node_address = mgr->shards[i].node_address ? gv_dup_cstr(mgr->shards[i].node_address) : NULL;
-            info->state = mgr->shards[i].state;
-            info->vector_count = mgr->shards[i].vector_count;
-            info->capacity = mgr->shards[i].capacity;
-            info->replica_count = mgr->shards[i].replica_count;
-            info->last_heartbeat = mgr->shards[i].last_heartbeat;
-
-            pthread_rwlock_unlock(&mgr->rwlock);
-            return 0;
-        }
-    }
+    const ShardEntry *entry = find_shard(mgr, shard_id);
+    if (entry) shard_fill_info(entry, info);
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return -1;
+    return entry ? 0 : -1;
 }
 
 int shard_list(GV_ShardManager *mgr, GV_ShardInfo **shards, size_t *count) {
@@ -292,13 +291,7 @@ int shard_list(GV_ShardManager *mgr, GV_ShardInfo **shards, size_t *count) {
     }
 
     for (size_t i = 0; i < *count; i++) {
-        (*shards)[i].shard_id = mgr->shards[i].shard_id;
-        (*shards)[i].node_address = mgr->shards[i].node_address ? gv_dup_cstr(mgr->shards[i].node_address) : NULL;
-        (*shards)[i].state = mgr->shards[i].state;
-        (*shards)[i].vector_count = mgr->shards[i].vector_count;
-        (*shards)[i].capacity = mgr->shards[i].capacity;
-        (*shards)[i].replica_count = mgr->shards[i].replica_count;
-        (*shards)[i].last_heartbeat = mgr->shards[i].last_heartbeat;
+        shard_fill_info(&mgr->shards[i], &(*shards)[i]);
     }
 
     pthread_rwlock_unlock(&mgr->rwlock);
@@ -318,19 +311,14 @@ int shard_set_state(GV_ShardManager *mgr, uint32_t shard_id, GV_ShardState state
 
     pthread_rwlock_wrlock(&mgr->rwlock);
 
-    for (size_t i = 0; i < mgr->shard_count; i++) {
-        if (mgr->shards[i].shard_id == shard_id) {
-            mgr->shards[i].state = state;
-
-            rebuild_ring(mgr);
-
-            pthread_rwlock_unlock(&mgr->rwlock);
-            return 0;
-        }
+    ShardEntry *entry = find_shard(mgr, shard_id);
+    if (entry) {
+        entry->state = state;
+        rebuild_ring(mgr);
     }
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return -1;
+    return entry ? 0 : -1;
 }
 
 /** @brief Move one vector with its metadata from @p from_db to @p to_db. */
@@ -617,17 +605,14 @@ int shard_attach_local(GV_ShardManager *mgr, uint32_t shard_id, GV_Database *db)
 
     pthread_rwlock_wrlock(&mgr->rwlock);
 
-    for (size_t i = 0; i < mgr->shard_count; i++) {
-        if (mgr->shards[i].shard_id == shard_id) {
-            mgr->shards[i].local_db = db;
-            mgr->shards[i].vector_count = database_live_count(db);
-            pthread_rwlock_unlock(&mgr->rwlock);
-            return 0;
-        }
+    ShardEntry *entry = find_shard(mgr, shard_id);
+    if (entry) {
+        entry->local_db = db;
+        entry->vector_count = database_live_count(db);
     }
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return -1;
+    return entry ? 0 : -1;
 }
 
 GV_Database *shard_get_local_db(GV_ShardManager *mgr, uint32_t shard_id) {
@@ -635,16 +620,11 @@ GV_Database *shard_get_local_db(GV_ShardManager *mgr, uint32_t shard_id) {
 
     pthread_rwlock_rdlock(&mgr->rwlock);
 
-    for (size_t i = 0; i < mgr->shard_count; i++) {
-        if (mgr->shards[i].shard_id == shard_id) {
-            GV_Database *db = mgr->shards[i].local_db;
-            pthread_rwlock_unlock(&mgr->rwlock);
-            return db;
-        }
-    }
+    const ShardEntry *entry = find_shard(mgr, shard_id);
+    GV_Database *db = entry ? entry->local_db : NULL;
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return NULL;
+    return db;
 }
 
 size_t shard_manager_dimension(GV_ShardManager *mgr) {
