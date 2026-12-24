@@ -330,6 +330,7 @@ static int test_reopen_from_log(void) {
     GV_Database *db = db_open(path, DIM, GV_INDEX_TYPE_HNSW);
     CHECK(db && add_rows(db, 0, 5000) == 0 && db_wait_indexed(db) == 0, "reopen: first load");
     CHECK(db_delete_vector_by_index(db, 4321) == 0, "reopen: delete");
+    if (gv_test_file_exists(links)) db_links_checkpoint(db);
     db_close(db);
     CHECK(gv_test_file_exists(links), "reopen: close leaves a links file");
 
