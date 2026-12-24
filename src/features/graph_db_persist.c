@@ -498,6 +498,7 @@ int graph_get_all_node_ids_unlocked(const GV_GraphDB *g, uint64_t *out_ids,
     if (g->node_count > max_count) return -1;
     size_t n = 0;
     uint64_t *ids = gdb_collect_all_node_ids(g, &n);
+    if (!ids && g->node_count > 0) return -1;
     if (n > 0) memcpy(out_ids, ids, n * sizeof(*ids));
     gv_free(ids);
     return (int)n;

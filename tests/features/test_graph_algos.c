@@ -77,6 +77,10 @@ int main(void) {
 
     uint64_t ids[7];
     ASSERT(graph_get_all_node_ids(g, ids, 7) == 7, "enumerate all node ids");
+    gv_alloc_set_fail_after(0);
+    int listed = graph_get_all_node_ids(g, ids, 7);
+    gv_alloc_reset_fail();
+    ASSERT(listed == -1, "enumerating node ids reports out of memory");
 
     GV_GraphNodeScores sc; GV_GraphNodeLabels lb;
 
