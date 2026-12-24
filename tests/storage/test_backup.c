@@ -15,6 +15,16 @@
 #define main gvinspect_main
 #include "../../tools/inspect_cli.c"
 #undef main
+#define main gvbackup_main
+#define print_usage gvbackup_usage
+#include "../../tools/backup_cli.c"
+#undef main
+#undef print_usage
+#define main gvrestore_main
+#define print_usage gvrestore_usage
+#include "../../tools/restore_cli.c"
+#undef main
+#undef print_usage
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -611,6 +621,41 @@ static int test_inspect_verify_exit_code(void) {
     return 0;
 }
 
+/** @brief Exit code of "<tool> --source <from> --dest <to>". */
+static int copy_exit(int (*tool)(int, char **), char *from, char *to) {
+    char *argv[] = {(char *)"tool", (char *)"--source", from, (char *)"--dest", to, NULL};
+    optind = 1;
+    return tool(5, argv);
+}
+
+static int test_tools_open_database_files(void) {
+    static const GV_IndexType types[] = {GV_INDEX_TYPE_KDTREE, GV_INDEX_TYPE_HNSW, GV_INDEX_TYPE_FLAT};
+    char dir[256], src[512], bak[512], copy[512];
+    for (int i = 0; i < 6; ++i) {
+        ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_tools") == 0, "temp dir");
+        snprintf(src, sizeof(src), "%s/src.gvdb", dir);
+        snprintf(bak, sizeof(bak), "%s/src.gvb", dir);
+        snprintf(copy, sizeof(copy), "%s/copy.gvdb", dir);
+        ASSERT(verify_exit(src, 0) != 0 && copy_exit(gvbackup_main, src, bak) != 0, "a missing database fails");
+        ASSERT(rmdir(dir) == 0 && gv_test_mkdir(dir) == 0, "and leaves no file behind");
+
+        const float v[4] = {1, 2, 3, 4};
+        GV_Database *db = db_open(src, 4, types[i / 2]);
+        ASSERT(db != NULL && db_add_vector(db, v, 4) == 0, "database");
+        ASSERT(i % 2 == 0 || db_save(db, NULL) == 0, "save");
+        db_close(db);
+        ASSERT(verify_exit(src, 0) == 0 && verify_exit(src, 1) == 0, "gvinspect opens the database");
+        ASSERT(copy_exit(gvbackup_main, src, bak) == 0, "gvbackup opens the database");
+        ASSERT(copy_exit(gvrestore_main, bak, copy) == 0, "gvrestore restores it");
+        ASSERT(verify_exit(copy, 0) == 0, "gvinspect opens the restored database");
+        db = db_open(copy, 0, GV_INDEX_TYPE_IVFPQ);
+        ASSERT(db != NULL && db->index_type == types[i / 2] && db->dimension == 4 && db->count == 1, "same rows");
+        db_close(db);
+        gv_test_rmrf(dir);
+    }
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing encrypted backup salt...",        test_encrypted_backup_salt},
@@ -631,6 +676,7 @@ int main(void) {
         {"Testing verify non-existent...",          test_verify_nonexistent},
         {"Testing header struct...",                test_header_struct},
         {"Testing gvinspect exit code...",          test_inspect_verify_exit_code},
+        {"Testing tools on database files...",      test_tools_open_database_files},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

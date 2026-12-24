@@ -225,8 +225,9 @@ typedef struct {
  * If the file does not exist, a new empty database is created.
  *
  * @param filepath Optional file path string to associate with the database.
- * @param dimension Expected dimensionality; if loading, it must match the file.
- * @param index_type Type of index to use (KD-tree or HNSW).
+ * @param dimension Expected dimensionality; if loading, it must match the file. 0 takes the dimension and
+ *                  index type from the file or its log, and fails when there is neither.
+ * @param index_type Type of index to use (KD-tree or HNSW); ignored when @p dimension is 0.
  * @return Allocated database instance or NULL on invalid arguments or failure.
  */
 GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_type);

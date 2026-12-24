@@ -1147,12 +1147,63 @@ static GV_Database *db_open_without_snapshot(GV_Database *db, const char *filepa
 static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_IndexType index_type,
                                  const DbIndexConfig *cfg);
 
+/** @brief Read a snapshot header and the index type behind it, which files before version 2 lack; 0 or -1. */
+static int db_read_shape(FILE *in, const char *what, uint32_t *dim_out, uint64_t *count_out, uint32_t *version_out,
+                         uint64_t *gen_out, uint32_t *index_type_out) {
+    if (db_read_header(in, dim_out, count_out, version_out, gen_out) != 0) {
+        GV_LOG_ERROR("db_open: failed to read/validate header of '%s' (truncated or corrupt)", what);
+        return -1;
+    }
+    if (*version_out < 1 || *version_out > GV_DB_SNAPSHOT_PAGED_VERSION) {
+        GV_LOG_ERROR("db_open: unsupported snapshot version %u in '%s' (supported: 1-%u)",
+                     *version_out, what, GV_DB_SNAPSHOT_PAGED_VERSION);
+        return -1;
+    }
+    *index_type_out = GV_INDEX_TYPE_KDTREE;
+    return *version_out >= 2 ? read_u32(in, index_type_out) : 0;
+}
+
+/** @brief Take the dimension and index type of the database at @p filepath from its snapshot, or its log before the first save. */
+static int db_stored_shape(const char *filepath, size_t *dimension, GV_IndexType *index_type) {
+    uint32_t dim = 0, version = 0, type = 0;
+    uint64_t count = 0, gen = 0;
+    FILE *in = fopen(filepath, "rb");
+    if (in == NULL && errno != ENOENT) {
+        GV_LOG_ERROR("db_open: cannot read '%s': %s", filepath, strerror(errno));
+        return -1;
+    }
+    int saved = in != NULL && fgetc(in) != EOF;
+    int rc = -1;
+    if (saved) {
+        rewind(in);
+        rc = db_read_shape(in, filepath, &dim, &count, &version, &gen, &type);
+    } else {
+        char sealed[4200];
+        char *wal = db_build_wal_path(filepath);
+        if (wal != NULL) rc = wal_file_shape(wal, &dim, &type);
+        if (wal != NULL && rc != 0 && wal_segment_path(wal, 0, sealed, sizeof(sealed)) == 0)
+            rc = wal_file_shape(sealed, &dim, &type);
+        gv_free(wal);
+        if (rc != 0) GV_LOG_ERROR("db_open: no readable snapshot or log at '%s' to take the dimension from", filepath);
+    }
+    if (in != NULL) fclose(in);
+    if (rc != 0) return -1;
+    if (dim == 0) {
+        GV_LOG_ERROR("db_open: '%s' stores dimension 0 (corrupt file)", filepath);
+        return -1;
+    }
+    *dimension = dim;
+    *index_type = (GV_IndexType)type;
+    return 0;
+}
+
 /** @brief Take the cross-process file lock, then open (load + replay) with @p cfg for a fresh index. */
 static GV_Database *db_open_locked(const char *filepath, size_t dimension, GV_IndexType index_type,
                                    const DbIndexConfig *cfg) {
     int lock_fd = -1;
     char *lock_path = NULL;
     gv_last_error_clear();
+    if (filepath != NULL && dimension == 0 && db_stored_shape(filepath, &dimension, &index_type) != 0) return NULL;
     if (filepath != NULL) {
         lock_fd = db_file_lock_acquire(filepath, &lock_path);
         if (lock_fd == -2) {
@@ -1203,24 +1254,14 @@ static int db_crc_mapped(FILE *in, size_t len, uint32_t *crc) {
 static int db_read_snapshot_prelude(FILE *in, const char *what, size_t dimension, GV_IndexType index_type,
                                     uint32_t *dim_out, uint64_t *count_out, uint32_t *version_out,
                                     uint64_t *gen_out) {
-    if (db_read_header(in, dim_out, count_out, version_out, gen_out) != 0) {
-        GV_LOG_ERROR("db_open: failed to read/validate header of '%s' (truncated or corrupt)", what);
-        return -1;
-    }
+    uint32_t file_index_type;
+    if (db_read_shape(in, what, dim_out, count_out, version_out, gen_out, &file_index_type) != 0) return -1;
     if (dimension != 0 && dimension != (size_t)*dim_out) {
         GV_LOG_ERROR("db_open: dimension mismatch for '%s' - requested %zu but file has %u",
                      what, dimension, *dim_out);
         return -1;
     }
     uint32_t version = *version_out;
-    if (version < 1 || version > GV_DB_SNAPSHOT_PAGED_VERSION) {
-        GV_LOG_ERROR("db_open: unsupported snapshot version %u in '%s' (supported: 1-%u)",
-                     version, what, GV_DB_SNAPSHOT_PAGED_VERSION);
-        return -1;
-    }
-    uint32_t file_index_type = GV_INDEX_TYPE_KDTREE;
-    if (version >= 2 && read_u32(in, &file_index_type) != 0) return -1;
-
     if (version >= 3 && version <= GV_DB_SNAPSHOT_STREAM_VERSION) {
         long resume_pos = ftell(in);
         long end_pos = -1;

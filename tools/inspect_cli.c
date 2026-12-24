@@ -10,6 +10,7 @@
 #include <string.h>
 #include <getopt.h>
 
+#include "core/log.h"
 #include "storage/backup.h"
 #include "storage/database.h"
 
@@ -119,7 +120,7 @@ static int inspect_database(const char *path, int stats, int verify, int json) {
         if (json) {
             printf("{\"error\": \"Failed to open database\"}\n");
         } else {
-            fprintf(stderr, "Error: Failed to open database\n");
+            fprintf(stderr, "Error: Failed to open database: %s\n", gv_last_error());
         }
         return 1;
     }

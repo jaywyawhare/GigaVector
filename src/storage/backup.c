@@ -9,6 +9,7 @@
 
 #include "storage/backup.h"
 #include "core/memory.h"
+#include "core/log.h"
 #include "core/atomic_file.h"
 #include "storage/database.h"
 #include "storage/db_internal.h"
@@ -964,7 +965,7 @@ GV_BackupResult *backup_create_from_file(const char *db_path, const char *backup
     }
     GV_Database *db = db_open(db_path, 0, GV_INDEX_TYPE_HNSW);
     if (!db) {
-        return create_result(0, "Failed to open database");
+        return create_result(0, gv_last_error());
     }
     GV_BackupResult *result = backup_create(db, backup_path, options, progress, user_data);
     db_close(db);

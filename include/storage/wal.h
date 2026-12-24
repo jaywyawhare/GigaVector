@@ -313,6 +313,9 @@ void wal_drop_segments(const char *path, uint64_t gen);
  */
 int wal_segment_info(const char *path, uint64_t *gen, uint64_t *prev_end, uint64_t *durable, uint64_t *first_entry);
 
+/** @brief Read the vector dimension and index type the log file at @p path was written with; 0 or -1. */
+int wal_file_shape(const char *path, uint32_t *dimension, uint32_t *index_type);
+
 /**
  * @brief Append a COMPACT record: rows with a nonzero @p drop byte leave and the others close the gaps in order.
  * @param deferred Set to 1 when the caller owes a wal_fsync_deferred().

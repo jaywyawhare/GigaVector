@@ -1854,6 +1854,15 @@ int wal_segment_info(const char *path, uint64_t *gen, uint64_t *prev_end, uint64
     return rc;
 }
 
+int wal_file_shape(const char *path, uint32_t *dimension, uint32_t *index_type) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return -1;
+    int rc = wal_read_header(f, 0, 0, NULL, index_type, NULL, NULL, NULL);
+    if (rc == 0 && (fseek(f, 8, SEEK_SET) != 0 || read_u32(f, dimension) != 0)) rc = -1;
+    fclose(f);
+    return rc;
+}
+
 int wal_start_after(const char *path, size_t dimension, uint32_t index_type, uint64_t gen, uint64_t prev_end) {
     GV_AtomicFile af;
     char seg[4200];

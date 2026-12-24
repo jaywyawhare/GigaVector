@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "core/log.h"
 #include "storage/database.h"
 #include "../test_tmp.h"
@@ -19,6 +20,8 @@ int main(void) {
 
     CHECK(why(db_open(missing, 4, GV_INDEX_TYPE_HNSW), "no/such/dir", "No such file"));
     CHECK(why(db_open(NULL, 0, GV_INDEX_TYPE_HNSW), "dimension", ""));
+    CHECK(why(db_open(path, 0, GV_INDEX_TYPE_HNSW), "no readable snapshot", path));
+    CHECK(rmdir(dir) == 0 && gv_test_mkdir(dir) == 0);
     CHECK(why(db_open(NULL, 4, GV_INDEX_TYPE_IVFDISK), "IVFDISK", "path"));
     CHECK(why(db_open(NULL, 4, (GV_IndexType)99), "99", "range"));
     GV_IVFPQConfig bad = { .nlist = 8, .m = 3, .nbits = 8, .nprobe = 1, .train_iters = 1 };
@@ -30,17 +33,25 @@ int main(void) {
     CHECK(why(db_open(path, 4, GV_INDEX_TYPE_HNSW), "already open", path));
     db_close(db);
     CHECK(why(db_open(path, 5, GV_INDEX_TYPE_HNSW), "another dimension", ".wal"));
+    CHECK(gv_test_file_size(path) < 0);
+    db = db_open(path, 0, GV_INDEX_TYPE_FLAT);
+    CHECK(db != NULL && db->dimension == 4 && db->index_type == GV_INDEX_TYPE_HNSW && db->count == 1);
+    db_close(db);
 
     db = db_open(path, 4, GV_INDEX_TYPE_HNSW);
     CHECK(db != NULL && gv_last_error()[0] == '\0' && db_save(db, NULL) == 0);
     db_close(db);
     CHECK(why(db_open(path, 5, GV_INDEX_TYPE_HNSW), "dimension mismatch", "file has 4"));
     CHECK(why(db_open(path, 4, GV_INDEX_TYPE_FLAT), "index-type mismatch", ""));
+    db = db_open(path, 0, GV_INDEX_TYPE_FLAT);
+    CHECK(db != NULL && db->dimension == 4 && db->index_type == GV_INDEX_TYPE_HNSW && db->count == 1);
+    db_close(db);
     CHECK(why(db_open_mmap(missing, 4, GV_INDEX_TYPE_HNSW), "cannot map", "No such file"));
 
     FILE *f = fopen(path, "r+b");
     CHECK(f != NULL && fputs("garbage!", f) >= 0 && fclose(f) == 0);
     CHECK(why(db_open(path, 4, GV_INDEX_TYPE_HNSW), "db_open", path));
+    CHECK(why(db_open(path, 0, GV_INDEX_TYPE_HNSW), "header", path));
     gv_last_error_clear();
     CHECK(gv_last_error()[0] == '\0');
     gv_test_rmrf(dir);
