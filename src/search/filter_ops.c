@@ -56,7 +56,7 @@ static int filter_ops_visit(uint64_t id, void *ctx) {
         uint64_t dv = g->delete_version[off];
         if (g->create_version[off] > sc->snapshot || (dv != 0 && dv <= sc->snapshot)) return 0;
     }
-    if (sc->residual && filter_eval_metadata(sc->residual, g->metadata[off]) != 1) return 0;
+    if (sc->residual && filter_eval_metadata(sc->residual, soa_storage_get_metadata(sc->storage, i)) != 1) return 0;
     if (filter_ops_emit(i, &sc->matched, sc->out_indices, sc->max_count, sc->grow, &sc->cap) != 0) {
         sc->failed = 1;
         return 1;
@@ -81,7 +81,7 @@ static int filter_ops_scan_locked(const GV_Database *db, const GV_Filter *filter
     } else {
         for (size_t i = 0; i < storage->count && !sc.failed; i++) filter_ops_visit((uint64_t)i, &sc);
     }
-    return sc.failed ? -1 : sc.matched;
+    return sc.failed || gv_pf_damaged(db->snapshot) ? -1 : sc.matched;
 }
 
 /** @brief Parse @p filter_expr and run one scan under the read lock; returns the match count or -1. */

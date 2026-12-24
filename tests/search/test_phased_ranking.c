@@ -224,6 +224,76 @@ static int test_stats(void) {
     return 0;
 }
 
+static int add_text_phase(GV_Pipeline *pipe, GV_PhaseType type, const char *text) {
+    GV_PhaseConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.type = type;
+    if (type == GV_PHASE_FILTER) cfg.params.filter.filter_expr = text;
+    else cfg.params.expr.expression = text;
+    return pipeline_add_phase(pipe, &cfg);
+}
+
+static int test_expression_reads_metadata(void) {
+    GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open");
+    const char *pop[] = {"1", "50", "n/a", "7.5"};
+    for (int i = 0; i < 4; i++) {
+        float v[2] = {(float)i, 0.0f};
+        ASSERT(db_add_vector_with_metadata(db, v, 2, "popularity", pop[i]) == 0, "add");
+    }
+    GV_Pipeline *pipe = pipeline_create(db);
+    GV_PhaseConfig ann;
+    memset(&ann, 0, sizeof(ann));
+    ann.type = GV_PHASE_ANN;
+    ann.output_k = 4;
+    ASSERT(pipeline_add_phase(pipe, &ann) == 0, "ann");
+    ASSERT(add_text_phase(pipe, GV_PHASE_RERANK_EXPR, "0.1 * _score + * 2") == -1, "bad expression refused");
+    ASSERT(add_text_phase(pipe, GV_PHASE_FILTER, "popularity >") == -1, "bad filter refused");
+    ASSERT(pipeline_phase_count(pipe) == 1, "refused phases are not added");
+    ASSERT(add_text_phase(pipe, GV_PHASE_RERANK_EXPR, "0.1 * _score + popularity") == 1, "expression");
+    float q[2] = {0.0f, 0.0f};
+    GV_PhasedResult out[4];
+    ASSERT(pipeline_execute(pipe, q, 2, 4, out) == 4, "execute");
+    ASSERT(out[0].index == 1 && out[1].index == 3 && out[2].index == 0 && out[3].index == 2, "ordered by popularity");
+    ASSERT(out[0].score > 50.0f && out[3].score < 1.0f, "field values enter the score");
+    pipeline_destroy(pipe);
+    db_close(db);
+    return 0;
+}
+
+static float only_third(size_t index, float score, const void *data) {
+    (void)score; (void)data;
+    return index == 3 ? 5.0f : (float)index;
+}
+
+static int test_mmr_after_rescoring(void) {
+    for (int metric = 0; metric < 4; metric++) {
+        GV_Database *db = create_test_db();
+        GV_Pipeline *pipe = pipeline_create(db);
+        GV_PhaseConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.type = GV_PHASE_ANN;
+        cfg.output_k = 5;
+        cfg.params.ann.distance_type = metric;
+        ASSERT(pipeline_add_phase(pipe, &cfg) == 0, "ann");
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.type = GV_PHASE_RERANK_CALLBACK;
+        cfg.params.callback.fn = only_third;
+        ASSERT(pipeline_add_phase(pipe, &cfg) == 1, "callback");
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.type = GV_PHASE_RERANK_MMR;
+        cfg.params.mmr.lambda = 1.0f;
+        ASSERT(pipeline_add_phase(pipe, &cfg) == 2, "mmr");
+        float q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        GV_PhasedResult out[5];
+        ASSERT(pipeline_execute(pipe, q, 4, 5, out) == 5, "execute");
+        ASSERT(out[0].index == 3 && out[1].index == 4 && out[4].index == 0, "mmr keeps the callback's order");
+        pipeline_destroy(pipe);
+        db_close(db);
+    }
+    return 0;
+}
+
 static int test_free_stats_null(void) {
     GV_PipelineStats stats;
     memset(&stats, 0, sizeof(stats));
@@ -244,6 +314,8 @@ int main(void) {
         {"Testing pipeline execute callback...", test_execute_callback},
         {"Testing pipeline stats...", test_stats},
         {"Testing pipeline free_stats null...", test_free_stats_null},
+        {"Testing pipeline expression over metadata...", test_expression_reads_metadata},
+        {"Testing pipeline mmr after rescoring...", test_mmr_after_rescoring},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

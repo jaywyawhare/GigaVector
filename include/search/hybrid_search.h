@@ -61,22 +61,9 @@ typedef struct {
 typedef struct GV_HybridSearcher GV_HybridSearcher;
 
 /**
- * @brief Initialize hybrid configuration with defaults.
- *
- * Default values:
- * - fusion_type: GV_FUSION_LINEAR
- * - vector_weight: 0.5
- * - text_weight: 0.5
- * - rrf_k: 60
- * - distance_type: GV_DIST_COSINE
- * - prefetch_k: 0 (auto: k * 3)
+ * @brief Set the defaults: linear fusion, weights 0.5 and 0.5, rrf_k 60, cosine, prefetch_k 0 (k * 3).
  *
  * @param config Configuration to initialize.
- */
-/**
- * @brief Initialize a configuration structure with default values.
- *
- * @param config Configuration to apply/output.
  */
 void hybrid_config_init(GV_HybridConfig *config);
 
@@ -84,9 +71,10 @@ void hybrid_config_init(GV_HybridConfig *config);
  * @brief Create a hybrid searcher.
  *
  * @param db Vector database.
- * @param bm25 BM25 text index.
+ * @param bm25 BM25 text index over the row numbers of @p db, or NULL to use the text index the database
+ *             owns (db_text_enable()), which follows deletes and compaction by itself.
  * @param config Hybrid configuration (NULL for defaults).
- * @return Hybrid searcher instance, or NULL on error.
+ * @return Hybrid searcher instance, or NULL on error (also without any text index).
  */
 GV_HybridSearcher *hybrid_create(GV_Database *db, GV_BM25Index *bm25,
                                      const GV_HybridConfig *config);
@@ -127,6 +115,20 @@ int hybrid_search(GV_HybridSearcher *searcher, const float *query_vector,
 int hybrid_search_with_stats(GV_HybridSearcher *searcher, const float *query_vector,
                                  const char *query_text, size_t k,
                                  GV_HybridResult *results, GV_HybridStats *stats);
+
+/**
+ * @brief Hybrid search over the rows that pass a filter.
+ *
+ * Both sides apply the filter before ranking, and rows the vector index misses are found by an exact scan, so a
+ * query with a vector returns k rows whenever k rows match.
+ * @param opts Text matching options and an optional row filter that also applies to the vector side (NULL for defaults).
+ * @param filter_expr Metadata filter as in db_search_with_filter_expr() (NULL for none).
+ * @param stats Output statistics (NULL if not needed).
+ * @return Number of results found, or -1 on error.
+ */
+int hybrid_search_opts(GV_HybridSearcher *searcher, const float *query_vector, const char *query_text, size_t k,
+                       const GV_TextSearchOptions *opts, const char *filter_expr, GV_HybridResult *results,
+                       GV_HybridStats *stats);
 
 /**
  * @brief Bind @p searcher to a BM25 index built against the database's current slot numbering.

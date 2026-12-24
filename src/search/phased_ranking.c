@@ -2,19 +2,9 @@
  * @file phased_ranking.c
  * @brief Multi-stage phased ranking pipeline implementation.
  *
- * Executes a configurable sequence of ranking phases:
- *   1. ANN -- fast approximate nearest-neighbor retrieval (id + distance only).
- *   2. RERANK_EXPR -- expression-based reranking via ranking.h.
- *   3. RERANK_MMR  -- diversity reranking via mmr.h.
- *   4. RERANK_CALLBACK -- user-supplied scoring function.
- *   5. FILTER -- metadata filter expression via filter.h.
- *
- * Each phase consumes the previous phase's output candidates, refines or
- * reorders them, and passes forward at most output_k results.
- *
+ * Each phase reorders or drops the previous phase's candidates and passes on at most output_k.
  * Phases are guarded by a rwlock held shared for a whole execution; the
  * per-phase statistics are published under a separate mutex.
- * Per-phase timing uses CLOCK_MONOTONIC via clock_gettime().
  */
 
 #include "search/phased_ranking.h"
@@ -28,6 +18,7 @@
 #include "search/ranking.h"
 #include "search/mmr.h"
 #include "search/filter.h"
+#include "core/numfmt.h"
 #include "core/types.h"
 #include "schema/vector.h"
 
@@ -41,6 +32,9 @@
 
 /** Maximum number of phases in a single pipeline. */
 #define GV_PIPELINE_MAX_PHASES 8
+
+/** Maximum number of metadata fields one ranking expression may read. */
+#define GV_PIPELINE_MAX_SIGNALS 32
 
 /**
  * @brief Internal per-phase statistics recorded during execution.
@@ -179,13 +173,23 @@ int pipeline_add_phase(GV_Pipeline *pipe, const GV_PhaseConfig *config) {
     }
 
     size_t phase_id = pipe->phase_count;
-    pipe->phases[phase_id] = *config;
-    pipe->exprs[phase_id] = NULL;
-    pipe->filters[phase_id] = NULL;
+    GV_RankExpr *expr = NULL;
+    GV_Filter *filter = NULL;
     if (config->type == GV_PHASE_RERANK_EXPR && config->params.expr.expression)
-        pipe->exprs[phase_id] = rank_expr_parse(config->params.expr.expression);
+        expr = rank_expr_parse(config->params.expr.expression);
     if (config->type == GV_PHASE_FILTER && config->params.filter.filter_expr)
-        pipe->filters[phase_id] = filter_parse(config->params.filter.filter_expr);
+        filter = filter_parse(config->params.filter.filter_expr);
+    if ((config->type == GV_PHASE_RERANK_EXPR &&
+         (!expr || rank_expr_signals(expr, NULL, 0) > GV_PIPELINE_MAX_SIGNALS)) ||
+        (config->type == GV_PHASE_FILTER && !filter)) {
+        rank_expr_destroy(expr);
+        filter_destroy(filter);
+        pthread_rwlock_unlock(&pipe->phase_lock);
+        return -1;
+    }
+    pipe->phases[phase_id] = *config;
+    pipe->exprs[phase_id] = expr;
+    pipe->filters[phase_id] = filter;
     pipe->phase_count++;
 
     pthread_rwlock_unlock(&pipe->phase_lock);
@@ -250,26 +254,75 @@ static int execute_ann_phase(const GV_Database *db,
     return found;
 }
 
+/** @brief Read metadata field @p key of every candidate as a number into every @p stride-th signal; missing is 0. */
+static int load_signal(const GV_Database *db, const char *key, const size_t *ids, size_t count,
+                       GV_RankSignal *signals, size_t stride) {
+    char **text = (char **)gv_calloc(count, sizeof(char *));
+    if (!text) return -1;
+    int rc = db_metadata_values_copy(db, ids, count, key, text);
+    for (size_t i = 0; i < count; i++) {
+        char *end = text[i];
+        double value = text[i] ? gv_strtod_c(text[i], &end) : 0.0;
+        signals[i * stride].name = key;
+        signals[i * stride].value = end != text[i] && *end == '\0' ? value : 0.0;
+        gv_free(text[i]);
+    }
+    gv_free(text);
+    return rc;
+}
+
 /** Rescore candidates with the phase's compiled expression and keep the top output_k. */
-static int execute_rerank_expr_phase(const GV_PhaseConfig *config,
+static int execute_rerank_expr_phase(const GV_Database *db, const GV_PhaseConfig *config,
                                      const GV_RankExpr *expr,
                                      int phase_id,
                                      Candidate *candidates, size_t count,
                                      size_t *out_count) {
     if (!expr) return -1;
 
-    for (size_t i = 0; i < count; i++) {
-        candidates[i].score = (float)rank_expr_eval(expr, candidates[i].score, NULL, 0);
+    const char *names[GV_PIPELINE_MAX_SIGNALS];
+    size_t width = rank_expr_signals(expr, names, GV_PIPELINE_MAX_SIGNALS);
+    size_t *ids = NULL;
+    GV_RankSignal *signals = NULL;
+    int rc = 0;
+    if (width > 0) {
+        ids = (size_t *)gv_alloc(count * sizeof(size_t));
+        signals = (GV_RankSignal *)gv_calloc(count, width * sizeof(GV_RankSignal));
+        if (!ids || !signals) rc = -1;
+        for (size_t i = 0; rc == 0 && i < count; i++) ids[i] = candidates[i].index;
+        for (size_t s = 0; rc == 0 && s < width; s++)
+            rc = load_signal(db, names[s], ids, count, signals + s, width);
+    }
+    for (size_t i = 0; rc == 0 && i < count; i++) {
+        candidates[i].score = (float)rank_expr_eval(expr, candidates[i].score,
+                                                    width ? signals + i * width : NULL, width);
         candidates[i].phase_id = phase_id;
     }
+    gv_free(ids);
+    gv_free(signals);
+    if (rc != 0) return -1;
     keep_top(config, candidates, count, compare_candidates_desc, out_count);
     return 0;
 }
 
 static int mmr_phase_run(const GV_Database *db, const GV_PhaseConfig *config,
-                         const float *query, size_t dimension, int phase_id,
+                         const float *query, size_t dimension, GV_DistanceType metric, int phase_id,
                          const Candidate *candidates, size_t count, size_t keep,
                          Candidate **out_candidates, size_t *out_count);
+
+/** @brief Replace similarities by distances that gv_distance_to_similarity() maps back linearly. */
+static void candidates_to_distance(Candidate *c, size_t n, GV_DistanceType metric) {
+    float lo = c[0].score, hi = c[0].score;
+    for (size_t i = 1; i < n; i++) {
+        if (c[i].score < lo) lo = c[i].score;
+        if (c[i].score > hi) hi = c[i].score;
+    }
+    for (size_t i = 0; i < n; i++) {
+        float s = hi > lo ? 0.25f + 0.5f * (c[i].score - lo) / (hi - lo) : 0.5f;
+        if (metric == GV_DISTANCE_COSINE) c[i].score = 2.0f * (1.0f - s);
+        else if (metric == GV_DISTANCE_DOT_PRODUCT) c[i].score = logf(1.0f / s - 1.0f);
+        else c[i].score = 1.0f / s - 1.0f;
+    }
+}
 
 /**
  * @brief Execute MMR diversity reranking phase.
@@ -279,14 +332,14 @@ static int mmr_phase_run(const GV_Database *db, const GV_PhaseConfig *config,
 static int execute_rerank_mmr_phase(const GV_Database *db,
                                     const GV_PhaseConfig *config,
                                     const float *query, size_t dimension,
-                                    int phase_id,
+                                    GV_DistanceType metric, int phase_id,
                                     Candidate *candidates, size_t count,
                                     Candidate **out_candidates,
                                     size_t *out_count) {
     size_t keep = config->output_k;
     if (keep == 0 || keep > count) keep = count;
     size_t arena_mark = gv_tls_arena_mark();
-    int rc = mmr_phase_run(db, config, query, dimension, phase_id, candidates, count, keep,
+    int rc = mmr_phase_run(db, config, query, dimension, metric, phase_id, candidates, count, keep,
                            out_candidates, out_count);
     gv_tls_arena_rewind(arena_mark);
     return rc;
@@ -294,7 +347,7 @@ static int execute_rerank_mmr_phase(const GV_Database *db,
 
 /** @brief Body of execute_rerank_mmr_phase; its TLS scratch is released by the caller's rewind. */
 static int mmr_phase_run(const GV_Database *db, const GV_PhaseConfig *config,
-                         const float *query, size_t dimension, int phase_id,
+                         const float *query, size_t dimension, GV_DistanceType metric, int phase_id,
                          const Candidate *candidates, size_t count, size_t keep,
                          Candidate **out_candidates, size_t *out_count) {
 
@@ -350,6 +403,7 @@ static int mmr_phase_run(const GV_Database *db, const GV_PhaseConfig *config,
     GV_MMRConfig mmr_cfg;
     mmr_config_init(&mmr_cfg);
     mmr_cfg.lambda = config->params.mmr.lambda;
+    mmr_cfg.distance_type = (int)metric;
 
     int mmr_on_heap = 0;
     GV_MMRResult *mmr_results = (GV_MMRResult *)gv_tls_alloc_or_heap(
@@ -568,7 +622,7 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
                 score_is_distance = 0;
             }
             size_t new_count = cand_count;
-            if (execute_rerank_expr_phase(cfg, pipe->exprs[p], (int)p, candidates,
+            if (execute_rerank_expr_phase(pipe->db, cfg, pipe->exprs[p], (int)p, candidates,
                                           cand_count, &new_count) < 0) {
                 rc = -1;
             } else {
@@ -579,10 +633,11 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
 
         case GV_PHASE_RERANK_MMR: {
             if (!candidates || cand_count == 0) break;
+            if (!score_is_distance) candidates_to_distance(candidates, cand_count, score_metric);
             Candidate *new_cands = NULL;
             size_t new_count = 0;
             if (execute_rerank_mmr_phase(pipe->db, cfg, query, dimension,
-                                         (int)p, candidates, cand_count,
+                                         score_metric, (int)p, candidates, cand_count,
                                          &new_cands, &new_count) < 0) {
                 rc = -1;
             } else {

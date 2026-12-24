@@ -10,6 +10,8 @@
 #include "core/memory.h"
 #include "storage/database.h"
 #include "storage/db_index_ops.h"
+#include "storage/db_internal.h"
+#include "storage/db_text.h"
 #include "search/fusion.h"
 
 #include <stdlib.h>
@@ -52,7 +54,7 @@ void hybrid_config_init(GV_HybridConfig *config) {
 
 GV_HybridSearcher *hybrid_create(GV_Database *db, GV_BM25Index *bm25,
                                      const GV_HybridConfig *config) {
-    if (!db || !bm25) return NULL;
+    if (!db || (!bm25 && db_text_field(db, NULL, 0) < 0)) return NULL;
 
     GV_HybridSearcher *searcher =
         (GV_HybridSearcher *)gv_db_calloc(db, 1, sizeof(GV_HybridSearcher));
@@ -111,92 +113,130 @@ static GV_FuseMethod hybrid_fuse_method(GV_FusionType t) {
 
 int hybrid_search(GV_HybridSearcher *searcher, const float *query_vector,
                      const char *query_text, size_t k, GV_HybridResult *results) {
-    return hybrid_search_with_stats(searcher, query_vector, query_text, k,
-                                        results, NULL);
+    return hybrid_search_opts(searcher, query_vector, query_text, k, NULL, NULL, results, NULL);
 }
 
 int hybrid_search_with_stats(GV_HybridSearcher *searcher, const float *query_vector,
                                  const char *query_text, size_t k,
                                  GV_HybridResult *results, GV_HybridStats *stats) {
-    if (!searcher || k == 0 || !results) return -1;
-    if (!query_vector && !query_text) return -1;
+    return hybrid_search_opts(searcher, query_vector, query_text, k, NULL, NULL, results, stats);
+}
 
-    double start_time = get_time_ms();
-    double vector_time = 0.0, text_time = 0.0;
+/** One hybrid query: what both sides search with and what they found. */
+typedef struct {
+    const GV_Database *db;
+    GV_BM25Index *bm25;             /**< NULL for the text index of the database. */
+    const GV_HybridConfig *cfg;
+    const float *vector;
+    const char *text;
+    size_t k;
+    size_t prefetch;
+    GV_FuseItem *vec;
+    GV_FuseItem *txt;
+    size_t vec_n;
+    size_t txt_n;
+    double vector_ms;
+    double text_ms;
+} HybridQuery;
 
-    pthread_mutex_lock(&searcher->mutex);
-    GV_HybridConfig config = searcher->config;
-    GV_BM25Index *bm25 = searcher->bm25;
-    uint64_t epoch = searcher->epoch;
-    pthread_mutex_unlock(&searcher->mutex);
-    const GV_HybridConfig *cfg = &config;
-
-    if (query_text && db_compaction_epoch(searcher->db) != epoch) return -1;
-
-    size_t prefetch_k = cfg->prefetch_k > 0 ? cfg->prefetch_k : k * 3;
-    if (prefetch_k < k) prefetch_k = k;
-
-    GV_FuseItem *vec_items = (GV_FuseItem *)gv_calloc(prefetch_k, sizeof(GV_FuseItem));
-    GV_FuseItem *txt_items = (GV_FuseItem *)gv_calloc(prefetch_k, sizeof(GV_FuseItem));
-    GV_FusedHit *fused = (GV_FusedHit *)gv_calloc(k, sizeof(GV_FusedHit));
-    if (!vec_items || !txt_items || !fused) {
-        gv_free(vec_items);
-        gv_free(txt_items);
-        gv_free(fused);
-        return -1;
+/** @brief Vector side over the rows of @p allow; searches exactly when the index finds fewer than k. */
+static int hybrid_vectors_locked(HybridQuery *q, const GV_IdBitmap *allow) {
+    double start = get_time_ms();
+    GV_DbSearchSpec spec;
+    db_search_spec_init(&spec, q->db, q->cfg->distance_type);
+    spec.materialize = 0;
+    spec.allow = allow;
+    size_t mark = gv_tls_arena_mark();
+    GV_SearchResult *r = (GV_SearchResult *)gv_calloc(q->prefetch, sizeof(*r));
+    int n = r ? db_search_exec_locked(q->db, q->vector, q->prefetch, r, &spec) : -1;
+    size_t rows = allow ? (size_t)gv_id_bitmap_cardinality(allow) : q->db->count;
+    if (n >= 0 && (size_t)n < q->k && (size_t)n < rows) {
+        spec.exhaustive = 1;
+        n = db_search_exec_locked(q->db, q->vector, q->prefetch, r, &spec);
     }
-    size_t vec_n = 0, txt_n = 0;
-    int failed = 0;
+    gv_tls_arena_rewind(mark);
+    if (n > 0) {
+        q->vec_n = (size_t)n;
+        gv_fuse_items_from_results(r, q->vec_n, 1, q->cfg->distance_type, q->vec);
+    }
+    gv_free(r);
+    q->vector_ms = get_time_ms() - start;
+    return n < 0 ? -1 : 0;
+}
 
-    if (query_vector) {
-        double vec_start = get_time_ms();
-        GV_SearchResult *vec_results = (GV_SearchResult *)gv_calloc(prefetch_k, sizeof(GV_SearchResult));
-        int vec_found = vec_results ? db_search_ids(searcher->db, query_vector, prefetch_k,
-                                                    vec_results, cfg->distance_type) : -1;
-        if (vec_found < 0) {
-            failed = 1;
-        } else if (vec_found > 0) {
-            vec_n = (size_t)vec_found;
-            gv_fuse_items_from_results(vec_results, vec_n, 1, cfg->distance_type, vec_items);
+/** @brief Text side over the rows of @p opts->allow; *@p stale as for gv_db_text_search_locked(). */
+static int hybrid_text_locked(HybridQuery *q, const GV_TextSearchOptions *opts, int *stale) {
+    double start = get_time_ms();
+    int n = -1;
+    if (q->bm25) {
+        const GV_SoAStorage *rows = db_row_store(q->db);
+        GV_BM25Result *r = (GV_BM25Result *)gv_calloc(q->prefetch, sizeof(*r));
+        n = r ? bm25_search_opts(q->bm25, q->text, q->prefetch, opts, r) : -1;
+        for (int i = 0; i < n; i++)
+            if (!rows || db_row_live_locked(q->db, rows, r[i].doc_id))
+                q->txt[q->txt_n++] = (GV_FuseItem){.id = r[i].doc_id, .score = (float)r[i].score};
+        gv_free(r);
+    } else {
+        GV_FTResult *r = (GV_FTResult *)gv_calloc(q->prefetch, sizeof(*r));
+        n = r ? gv_db_text_search_locked(q->db, q->text, q->prefetch, opts, 0, r, stale) : -1;
+        for (int i = 0; i < n; i++)
+            q->txt[q->txt_n++] = (GV_FuseItem){.id = r[i].doc_id, .score = r[i].score};
+        if (n > 0) ft_free_results(r, (size_t)n);
+        gv_free(r);
+    }
+    q->text_ms = get_time_ms() - start;
+    return n < 0 ? -1 : 0;
+}
+
+/** @brief Run both sides under one read lock, so they see the same rows and the same filter. */
+static int hybrid_collect(HybridQuery *q, uint64_t epoch, const GV_Filter *filter, const GV_TextSearchOptions *opts) {
+    GV_Database *db = (GV_Database *)(uintptr_t)q->db;
+    for (int tries = 0; tries < 3; tries++) {
+        GV_TextSearchOptions o = *opts;
+        GV_IdBitmap *own = NULL;
+        int stale = 0;
+        q->vec_n = q->txt_n = 0;
+        uint64_t start = db_get_time_us();
+        pthread_rwlock_rdlock(&db->rwlock);
+        int rc = q->text && q->bm25 && __atomic_load_n(&db->compaction_epoch, __ATOMIC_SEQ_CST) != epoch ? -1 : 0;
+        if (rc == 0) rc = gv_db_filter_rows_locked(db, filter, opts->allow, &own, &o.allow);
+        if (rc == 0 && q->text) rc = hybrid_text_locked(q, &o, &stale);
+        if (rc == 0 && q->vector) rc = hybrid_vectors_locked(q, o.allow);
+        pthread_rwlock_unlock(&db->rwlock);
+        gv_id_bitmap_free(own);
+        if (rc == 0 && q->vector) {
+            __atomic_add_fetch(&db->total_queries, 1, __ATOMIC_RELAXED);
+            db_record_latency(db, db_get_time_us() - start, 0);
+            for (size_t i = 0; db->tiering_enabled && db->tiered_storage && i < q->vec_n; i++)
+                gv_db_record_vector_access(db, q->vec[i].id);
         }
-        gv_free(vec_results);
-        vector_time = get_time_ms() - vec_start;
+        if (rc == 0) return 0;
+        if (!stale || gv_db_text_heal(db) != 0) return -1;
     }
+    return -1;
+}
 
-    if (query_text && !failed) {
-        double txt_start = get_time_ms();
-        GV_BM25Result *txt_results = (GV_BM25Result *)gv_calloc(prefetch_k, sizeof(GV_BM25Result));
-        int txt_found = txt_results ? bm25_search(bm25, query_text, prefetch_k, txt_results) : -1;
-        if (txt_found < 0) {
-            failed = 1;
-        } else {
-            for (int i = 0; i < txt_found; i++) {
-                txt_items[i].id = txt_results[i].doc_id;
-                txt_items[i].score = (float)txt_results[i].score;
-            }
-            txt_n = (size_t)txt_found;
-        }
-        gv_free(txt_results);
-        text_time = get_time_ms() - txt_start;
+/** @brief Candidates found by either side, counted once. */
+static size_t hybrid_unique(const HybridQuery *q) {
+    size_t unique = q->vec_n + q->txt_n;
+    GV_IdMap seen = {0};
+    if (gv_id_map_reserve(&seen, q->vec_n + 1) == 0) {
+        for (size_t i = 0; i < q->vec_n; i++) (void)gv_id_map_put(&seen, (uint64_t)q->vec[i].id, i);
+        for (size_t j = 0; j < q->txt_n; j++)
+            if (gv_id_map_get(&seen, (uint64_t)q->txt[j].id) != GV_ID_MAP_NONE) unique--;
     }
+    gv_id_map_free(&seen);
+    return unique;
+}
 
-    if (!failed && query_text && db_compaction_epoch(searcher->db) != epoch) failed = 1;
-    if (failed) {
-        gv_free(vec_items);
-        gv_free(txt_items);
-        gv_free(fused);
-        return -1;
-    }
-
-    double fusion_start = get_time_ms();
+/** @brief Fuse the candidates of @p q into @p results; the number of results. */
+static int hybrid_fuse(const HybridQuery *q, GV_FusedHit *fused, GV_HybridResult *results) {
     GV_FuseList lists[2] = {
-        { vec_items, vec_n, cfg->vector_weight },
-        { txt_items, txt_n, cfg->text_weight },
+        { q->vec, q->vec_n, q->cfg->vector_weight },
+        { q->txt, q->txt_n, q->cfg->text_weight },
     };
-    int result_count = gv_fuse(lists, 2, hybrid_fuse_method(cfg->fusion_type), cfg->rrf_k, fused, k);
-    double fusion_time = get_time_ms() - fusion_start;
-
-    for (int i = 0; i < result_count; i++) {
+    int n = gv_fuse(lists, 2, hybrid_fuse_method(q->cfg->fusion_type), q->cfg->rrf_k, fused, q->k);
+    for (int i = 0; i < n; i++) {
         results[i].vector_index = fused[i].id;
         results[i].combined_score = fused[i].fused;
         results[i].vector_score = fused[i].raw[0];
@@ -204,29 +244,52 @@ int hybrid_search_with_stats(GV_HybridSearcher *searcher, const float *query_vec
         results[i].vector_rank = fused[i].rank[0];
         results[i].text_rank = fused[i].rank[1];
     }
+    return n;
+}
 
-    if (stats) {
-        size_t unique = vec_n + txt_n;
-        GV_IdMap seen = {0};
-        if (gv_id_map_reserve(&seen, vec_n + 1) == 0) {
-            for (size_t i = 0; i < vec_n; i++) (void)gv_id_map_put(&seen, (uint64_t)vec_items[i].id, i);
-            for (size_t j = 0; j < txt_n; j++)
-                if (gv_id_map_get(&seen, (uint64_t)txt_items[j].id) != GV_ID_MAP_NONE) unique--;
+int hybrid_search_opts(GV_HybridSearcher *searcher, const float *query_vector, const char *query_text, size_t k,
+                       const GV_TextSearchOptions *opts, const char *filter_expr, GV_HybridResult *results,
+                       GV_HybridStats *stats) {
+    if (!searcher || k == 0 || !results) return -1;
+    if (!query_vector && !query_text) return -1;
+
+    double start_time = get_time_ms();
+    GV_TextSearchOptions defaults;
+    text_search_options_init(&defaults);
+    GV_Filter *filter = filter_expr ? filter_parse(filter_expr) : NULL;
+    if (filter_expr && !filter) return -1;
+
+    pthread_mutex_lock(&searcher->mutex);
+    GV_HybridConfig config = searcher->config;
+    HybridQuery q = {.db = searcher->db, .bm25 = searcher->bm25, .cfg = &config,
+                     .vector = query_vector, .text = query_text, .k = k};
+    uint64_t epoch = searcher->epoch;
+    pthread_mutex_unlock(&searcher->mutex);
+
+    q.prefetch = config.prefetch_k > 0 ? config.prefetch_k : k * 3;
+    if (q.prefetch < k) q.prefetch = k;
+    q.vec = (GV_FuseItem *)gv_calloc(q.prefetch, sizeof(GV_FuseItem));
+    q.txt = (GV_FuseItem *)gv_calloc(q.prefetch, sizeof(GV_FuseItem));
+    GV_FusedHit *fused = (GV_FusedHit *)gv_calloc(k, sizeof(GV_FusedHit));
+    int n = q.vec && q.txt && fused ? hybrid_collect(&q, epoch, filter, opts ? opts : &defaults) : -1;
+    if (n == 0) {
+        double fusion_start = get_time_ms();
+        n = hybrid_fuse(&q, fused, results);
+        if (stats) {
+            stats->vector_candidates = q.vec_n;
+            stats->text_candidates = q.txt_n;
+            stats->unique_candidates = hybrid_unique(&q);
+            stats->vector_search_time_ms = q.vector_ms;
+            stats->text_search_time_ms = q.text_ms;
+            stats->fusion_time_ms = get_time_ms() - fusion_start;
+            stats->total_time_ms = get_time_ms() - start_time;
         }
-        gv_id_map_free(&seen);
-        stats->vector_candidates = vec_n;
-        stats->text_candidates = txt_n;
-        stats->unique_candidates = unique;
-        stats->vector_search_time_ms = vector_time;
-        stats->text_search_time_ms = text_time;
-        stats->fusion_time_ms = fusion_time;
-        stats->total_time_ms = get_time_ms() - start_time;
     }
-
-    gv_free(vec_items);
-    gv_free(txt_items);
+    filter_destroy(filter);
+    gv_free(q.vec);
+    gv_free(q.txt);
     gv_free(fused);
-    return result_count;
+    return n;
 }
 
 /** @brief Point @p searcher at a (re)built BM25 index and accept the database's current slot numbering. */

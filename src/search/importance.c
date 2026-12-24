@@ -1,20 +1,6 @@
 /**
  * @file importance.c
- * @brief State-of-the-art importance scoring implementation.
- *
- * Implements a multi-factor importance scoring algorithm based on research from:
- * - BM25 (Okapi) ranking algorithm for statistical term importance
- * - Ebbinghaus forgetting curve for temporal decay
- * - Exponential recency decay for temporal weighting
- * - Spaced repetition (SM-2) for access patterns
- *
- * Key design principle: NO hardcoded keyword lists.
- * All scoring is based on statistical/structural features that are language-agnostic.
- *
- * References:
- * - Robertson & Zaragoza (2009) "The Probabilistic Relevance Framework: BM25 and Beyond"
- * - Ebbinghaus (1885) "Memory: A Contribution to Experimental Psychology"
- * - MemoryBank (Zhong et al., 2024) "Enhancing LLMs with Long-Term Memory"
+ * @brief Importance scoring from text statistics, exponential recency decay and access history.
  */
 
 #include <stdarg.h>
@@ -32,8 +18,6 @@
 
 #include "search/importance.h"
 
-#define BM25_K1 1.5
-#define BM25_B  0.75
 
 typedef struct {
     uint32_t h;

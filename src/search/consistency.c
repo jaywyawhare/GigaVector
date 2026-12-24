@@ -101,25 +101,13 @@ GV_ConsistencyLevel consistency_get_default(const GV_ConsistencyManager *mgr)
     return level;
 }
 
-/**
- * @brief Look up the write position recorded for a session token.
- *
- * Must be called with mgr->mutex held.
- *
- * @return The write position, or 0 if the token is not found.
- */
-static uint64_t session_lookup_locked(const GV_ConsistencyManager *mgr,
-                                      uint64_t session_token,
-                                      int *found_out)
+/** @brief The entry of a session token, or NULL; the caller holds mgr->mutex. */
+static GV_SessionEntry *session_find_locked(GV_ConsistencyManager *mgr, uint64_t session_token)
 {
     for (size_t i = 0; i < mgr->session_count; i++) {
-        if (mgr->sessions[i].token == session_token) {
-            if (found_out) *found_out = 1;
-            return mgr->sessions[i].write_position;
-        }
+        if (mgr->sessions[i].token == session_token) return &mgr->sessions[i];
     }
-    if (found_out) *found_out = 0;
-    return 0;
+    return NULL;
 }
 
 int consistency_check(const GV_ConsistencyManager *mgr,
@@ -146,18 +134,10 @@ int consistency_check(const GV_ConsistencyManager *mgr,
     case GV_CONSISTENCY_SESSION: {
         GV_ConsistencyManager *mutable_mgr = (GV_ConsistencyManager *)mgr;
         pthread_mutex_lock(&mutable_mgr->mutex);
-        int found = 0;
-        uint64_t required_pos =
-            session_lookup_locked(mgr, config->session_token, &found);
+        const GV_SessionEntry *session = session_find_locked(mutable_mgr, config->session_token);
+        int reached = session != NULL && replica_position >= session->write_position;
         pthread_mutex_unlock(&mutable_mgr->mutex);
-
-        if (!found) {
-            return 0;
-        }
-        if (required_pos == 0) {
-            return 1;
-        }
-        return (replica_position >= required_pos) ? 1 : 0;
+        return reached;
     }
 
     default:
@@ -201,18 +181,12 @@ int consistency_update_session(GV_ConsistencyManager *mgr,
 
     pthread_mutex_lock(&mgr->mutex);
 
-    for (size_t i = 0; i < mgr->session_count; i++) {
-        if (mgr->sessions[i].token == session_token) {
-            if (write_position > mgr->sessions[i].write_position) {
-                mgr->sessions[i].write_position = write_position;
-            }
-            pthread_mutex_unlock(&mgr->mutex);
-            return 0;
-        }
+    GV_SessionEntry *session = session_find_locked(mgr, session_token);
+    if (session != NULL && write_position > session->write_position) {
+        session->write_position = write_position;
     }
-
     pthread_mutex_unlock(&mgr->mutex);
-    return -1;
+    return session != NULL ? 0 : -1;
 }
 
 uint64_t consistency_get_session_position(const GV_ConsistencyManager *mgr,
@@ -224,11 +198,10 @@ uint64_t consistency_get_session_position(const GV_ConsistencyManager *mgr,
 
     GV_ConsistencyManager *mutable_mgr = (GV_ConsistencyManager *)mgr;
     pthread_mutex_lock(&mutable_mgr->mutex);
-    int found = 0;
-    uint64_t pos = session_lookup_locked(mgr, session_token, &found);
+    const GV_SessionEntry *session = session_find_locked(mutable_mgr, session_token);
+    uint64_t pos = session != NULL ? session->write_position : 0;
     pthread_mutex_unlock(&mutable_mgr->mutex);
-
-    return found ? pos : 0;
+    return pos;
 }
 
 void consistency_config_init(GV_ConsistencyConfig *config)

@@ -4,7 +4,12 @@
 #include <math.h>
 #include "search/hybrid_search.h"
 #include "multimodal/bm25.h"
+#include "core/id_bitmap.h"
+#include "schema/metadata.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
+#include "storage/db_text.h"
+#include "storage/soa_storage.h"
 #include "search/distance.h"
 
 #define DIM 4
@@ -189,6 +194,100 @@ static int test_text_fails_closed_after_compaction(void) {
     return 0;
 }
 
+#define ROWS 3000
+
+static float value(int row, int d) { return (float)(((unsigned)row * 2654435761u >> (d * 5)) & 255) + 1.0f; }
+
+/** Every 100th row is "rare", every other one "even"; the word of row i is w(i % 50), rows of the last tenth have no text. */
+static GV_Database *make_big(GV_IndexType type) {
+    GV_Database *db = db_open(NULL, DIM, type);
+    const char *keys[] = {"kind", "body"};
+    for (int i = 0; db && i < ROWS; i++) {
+        float v[DIM];
+        char body[64];
+        const char *vals[] = {i % 100 == 0 ? "rare" : i % 2 == 0 ? "even" : "odd", body};
+        for (int d = 0; d < DIM; d++) v[d] = value(i, d);
+        snprintf(body, sizeof(body), "w%d common text", i % 50);
+        if (db_add_vector_with_rich_metadata(db, v, DIM, keys, vals, i < ROWS - ROWS / 10 ? 2 : 1) != 0) return NULL;
+    }
+    return db;
+}
+
+static const char *kind_of(const GV_Database *db, size_t row) {
+    const char *k = metadata_find(soa_storage_get_metadata(db_row_store(db), row), "kind");
+    return k ? k : "";
+}
+
+static int filtered_on(GV_IndexType type) {
+    GV_Database *db = make_big(type);
+    ASSERT(db && hybrid_create(db, NULL, NULL) == NULL, "no text index to use yet");
+    ASSERT(db_text_enable(db, "body", NULL) == 0, "enable");
+    GV_HybridSearcher *hs = hybrid_create(db, NULL, NULL);
+    ASSERT(hs != NULL, "the database's own text index");
+    static GV_HybridResult r[200];
+    float q[DIM] = {200.0f, 3.0f, 90.0f, 40.0f};
+    const char *texts[] = {"w0", "common w7", "absent", NULL};
+    for (int t = 0; t < 4; t++) {
+        for (size_t k = 1; k <= 200; k = k * 3 + 1) {
+            size_t rare = k < 30 ? k : 30;
+            ASSERT(hybrid_search_opts(hs, q, texts[t], k, NULL, "kind == \"rare\"", r, NULL) == (int)rare, "all rare rows");
+            for (size_t i = 0; i < rare; i++) ASSERT(strcmp(kind_of(db, r[i].vector_index), "rare") == 0, "filter holds");
+            ASSERT(hybrid_search_opts(hs, q, texts[t], k, NULL, "kind == \"even\"", r, NULL) == (int)k, "k even rows");
+            for (size_t i = 0; i < k; i++) ASSERT(strcmp(kind_of(db, r[i].vector_index), "even") == 0, "filter holds");
+        }
+    }
+    ASSERT(hybrid_search_opts(hs, NULL, "common", 5, NULL, "kind == \"none\"", r, NULL) == 0, "nothing matches");
+    ASSERT(hybrid_search_opts(hs, q, "common", 5, NULL, "kind ==", r, NULL) == -1, "bad filter");
+
+    GV_TextSearchOptions o;
+    text_search_options_init(&o);
+    GV_IdBitmap *allow = gv_id_bitmap_create();
+    for (uint64_t i = 7; i < ROWS; i += 50) gv_id_bitmap_add(allow, i);
+    o.allow = allow;
+    int n = hybrid_search_opts(hs, q, "w7", 20, &o, "kind == \"odd\"", r, NULL);
+    ASSERT(n == 20, "bitmap and filter");
+    for (int i = 0; i < n; i++) ASSERT(r[i].vector_index % 50 == 7, "bitmap holds");
+    gv_id_bitmap_free(allow);
+
+    if (db_compact_supported(db)) {
+        for (size_t i = 0; i < 1000; i++) ASSERT(db_delete_vector_by_index(db, i) == 0, "delete");
+        ASSERT(db_compact(db) == 0, "compact");
+        n = hybrid_search(hs, NULL, "w7", 40, r);
+        ASSERT(n == 34, "rows with the word that are left");
+        for (int i = 0; i < n; i++) {
+            const char *b = metadata_find(soa_storage_get_metadata(db_row_store(db), r[i].vector_index), "body");
+            ASSERT(b && strncmp(b, "w7 ", 3) == 0, "text follows the rows through compaction");
+        }
+    }
+    ASSERT(db_text_disable(db) == 0 && hybrid_search(hs, q, "w7", 5, r) == -1, "text index gone");
+    ASSERT(hybrid_search(hs, q, NULL, 5, r) == 5, "vector only");
+    hybrid_destroy(hs);
+    db_close(db);
+    return 0;
+}
+
+static int test_filtered_flat(void) { return filtered_on(GV_INDEX_TYPE_FLAT); }
+static int test_filtered_hnsw(void) { return filtered_on(GV_INDEX_TYPE_HNSW); }
+static int test_filtered_lsh(void) { return filtered_on(GV_INDEX_TYPE_LSH); }
+
+static int test_filtered_external(void) {
+    GV_Database *db = make_big(GV_INDEX_TYPE_HNSW);
+    GV_BM25Index *bm = bm25_create(NULL);
+    ASSERT(db && bm, "setup");
+    for (size_t i = 0; i < ROWS; i++) ASSERT(bm25_add_document(bm, i, i % 3 ? "alpha" : "alpha bravo") == 0, "add");
+    GV_HybridSearcher *hs = hybrid_create(db, bm, NULL);
+    GV_HybridResult r[40];
+    ASSERT(hs && hybrid_search_opts(hs, NULL, "bravo", 40, NULL, "kind == \"rare\"", r, NULL) == 10, "text side filtered");
+    ASSERT(db_delete_vector_by_index(db, 300) == 0, "delete");
+    int n = hybrid_search_opts(hs, NULL, "bravo", 40, NULL, "kind == \"rare\"", r, NULL);
+    ASSERT(n == 9, "deleted row dropped");
+    ASSERT(hybrid_search(hs, NULL, "bravo", 40, r) == 40, "unfiltered");
+    hybrid_destroy(hs);
+    bm25_destroy(bm);
+    db_close(db);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -204,11 +303,16 @@ int main(void) {
         {"Testing hybrid set config...",           test_set_config},
         {"Testing hybrid stats counts...",         test_stats_report_real_counts},
         {"Testing hybrid compaction fail-closed...", test_text_fails_closed_after_compaction},
+        {"filtered flat", test_filtered_flat},
+        {"filtered hnsw", test_filtered_hnsw},
+        {"filtered lsh", test_filtered_lsh},
+        {"filtered external bm25", test_filtered_external},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;
     for (int i = 0; i < n; i++) {
         if (tests[i].fn() == 0) { passed++; }
+        else fprintf(stderr, "FAILED %s\n", tests[i].name);
     }
     return passed == n ? 0 : 1;
 }

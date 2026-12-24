@@ -2,6 +2,7 @@
 #define GIGAVECTOR_GV_FILTER_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "core/types.h"
 #include "core/id_bitmap.h"
@@ -60,6 +61,46 @@ GV_IdBitmap *filter_build_bitmap(const GV_Filter *filter, const struct GV_Metada
 
 /** @brief Return 1 and the key/value (owned by the filter) when the filter is a lone `key == "string"`. */
 int filter_single_equality(const GV_Filter *filter, const char **key, const char **value);
+
+/** One comparison of a compiled filter, for indexes that resolve filters value by value. */
+typedef struct GV_FilterNode GV_FilterLeaf;
+
+/** How the rows of a leaf follow from the rows whose value satisfies gv_filter_leaf_match(). */
+typedef enum {
+    GV_FILTER_LEAF_MATCH = 0,       /**< Exactly those rows. */
+    GV_FILTER_LEAF_NOT_EQUAL,       /**< Rows with a value, less those rows. */
+    GV_FILTER_LEAF_NOT_EQUAL_NUM,   /**< Rows with a value that starts with a number, less those rows. */
+    GV_FILTER_LEAF_PRESENT,         /**< Rows with a value, less those rows. */
+    GV_FILTER_LEAF_ABSENT           /**< Rows without a value, plus those rows. */
+} GV_FilterLeafKind;
+
+/** Closed bounds of a sorted block of values: numbers in [lo, hi], or strings from first to last cut to @c cut bytes. */
+typedef struct {
+    int numeric;
+    double lo;
+    double hi;
+    const char *first;
+    const char *last;
+    size_t cut;
+} GV_FilterSpan;
+
+/** @brief Receives a leaf; fills @p rows (NULL while only visiting) with its row bits. Nonzero aborts. */
+typedef int (*GV_FilterLeafFn)(void *ctx, const GV_FilterLeaf *leaf, uint64_t *rows);
+
+/** @brief Call @p fn once per comparison; 0, or -1 when it aborted. */
+int gv_filter_visit(const GV_Filter *filter, GV_FilterLeafFn fn, void *ctx);
+
+/** @brief Evaluate over row bitmaps of @p nwords words supplied by @p fn; bits past the last row are garbage. 0 or -1. */
+int gv_filter_rows(const GV_Filter *filter, size_t nwords, GV_FilterLeafFn fn, void *ctx, uint64_t *out);
+
+const char *gv_filter_leaf_key(const GV_FilterLeaf *leaf);
+GV_FilterLeafKind gv_filter_leaf_kind(const GV_FilterLeaf *leaf);
+
+/** @brief 1 when @p value belongs to the leaf's value set, see GV_FilterLeafKind. */
+int gv_filter_leaf_match(const GV_FilterLeaf *leaf, const char *value);
+
+/** @brief Whether values inside @p span can satisfy gv_filter_leaf_match(): 0 none, 1 some, 2 all. */
+int gv_filter_leaf_span(const GV_FilterLeaf *leaf, const GV_FilterSpan *span);
 
 /**
  * @brief Destroy a compiled filter expression and free all associated memory.

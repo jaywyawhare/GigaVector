@@ -3,6 +3,9 @@
 #include <string.h>
 
 #include "gigavector.h"
+#include "core/id_bitmap.h"
+#include "multimodal/metadata_index.h"
+#include "search/filter.h"
 
 #define ASSERT(cond, msg)         \
     do {                          \
@@ -283,8 +286,61 @@ static int test_filter_number_lexing(void) {
     return 0;
 }
 
+static const char *const g_odd_values[] = { "", "abc", "12abc", " 7", "7 ", "7.0", "7", "-3", "-0", "0", "1e2", "nan",
+                                            "inf", "-inf", "0x10", "+5", ".5", "100000000000000000000", "9007199254740993" };
+
+static uint32_t next_random(uint32_t *s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
+
+/** Every numeric filter answered from the index matches a row by row evaluation while values come and go. */
+static int test_numeric_bitmap_matches_rows(void) {
+    enum { ROWS = 4000 };
+    static char value[ROWS][32];
+    static const char *const exprs[] = {
+        "v >= 7", "v > 7", "v < 7", "v <= 7", "v == 7", "v > 200 AND v < 230", "v < -100000", "v BETWEEN 5 AND 100",
+        "v BETWEEN 100 AND 5", "v IN [7, 12, \"abc\", 1500]", "v == \"7\"", "v >= 0 OR v == \"abc\""
+    };
+    uint32_t rng = 9;
+    GV_MetadataIndex *mi = metadata_index_create();
+    ASSERT(mi != NULL, "metadata index");
+    for (int round = 0; round < 40; round++) {
+        for (int c = 0; c < (round == 0 ? 2 * ROWS : 400); c++) {
+            size_t row = next_random(&rng) % ROWS;
+            if (value[row][0] != '\0') {
+                ASSERT(metadata_index_remove(mi, "v", value[row], row) == 0, "remove");
+                value[row][0] = '\0';
+            }
+            if (next_random(&rng) % 4 == 0) continue;
+            if (next_random(&rng) % 10 == 0) {
+                snprintf(value[row], sizeof(value[row]), "%s", g_odd_values[next_random(&rng) % (sizeof(g_odd_values) / sizeof(*g_odd_values))]);
+            } else {
+                snprintf(value[row], sizeof(value[row]), "%u", next_random(&rng) % 3000);
+            }
+            if (value[row][0] != '\0') ASSERT(metadata_index_add(mi, "v", value[row], row) == 0, "add");
+        }
+        for (size_t e = 0; e < sizeof(exprs) / sizeof(exprs[0]); e++) {
+            GV_Filter *f = filter_parse(exprs[e]);
+            if (f == NULL) fprintf(stderr, "cannot parse %s\n", exprs[e]);
+            ASSERT(f != NULL, "parse");
+            int exact = 0;
+            GV_IdBitmap *bm = filter_build_bitmap(f, mi, &exact);
+            ASSERT(bm != NULL && exact == 1, "numeric filters are answered exactly");
+            for (size_t row = 0; row < ROWS; row++) {
+                GV_Metadata m = { .key = "v", .value = value[row], .next = NULL };
+                int want = value[row][0] != '\0' && filter_eval_metadata(f, &m) == 1;
+                if (want != gv_id_bitmap_contains(bm, row)) fprintf(stderr, "%s on '%s'\n", exprs[e], value[row]);
+                ASSERT(want == gv_id_bitmap_contains(bm, row), "index and row evaluation agree");
+            }
+            gv_id_bitmap_free(bm);
+            filter_destroy(f);
+        }
+    }
+    metadata_index_destroy(mi);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
+    rc |= test_numeric_bitmap_matches_rows();
     rc |= test_filter_number_lexing();
     rc |= test_filter_parse_simple();
     rc |= test_filter_parse_and();

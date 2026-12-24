@@ -84,7 +84,8 @@ typedef struct {
 
         /** Parameters for GV_PHASE_RERANK_EXPR. */
         struct {
-            const char *expression; /**< Ranking expression string (see ranking.h). */
+            const char *expression; /**< Ranking expression (see ranking.h); names other than _score read that
+                                         metadata field as a number, 0 when missing. */
         } expr;
 
         /** Parameters for GV_PHASE_RERANK_MMR. */
@@ -162,7 +163,7 @@ void pipeline_destroy(GV_Pipeline *pipe);
  *
  * @param pipe    Pipeline handle; must be non-NULL.
  * @param config  Phase configuration; must be non-NULL. The structure is copied.
- * @return Phase index (>= 0) on success, or -1 on error.
+ * @return Phase index (>= 0) on success, or -1 on error, an expression or filter that does not parse included.
  */
 int pipeline_add_phase(GV_Pipeline *pipe, const GV_PhaseConfig *config);
 

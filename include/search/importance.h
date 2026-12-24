@@ -11,27 +11,14 @@ extern "C" {
 
 /**
  * @file importance.h
- * @brief State-of-the-art importance scoring for memory systems.
- *
- * This module implements a multi-factor importance scoring algorithm inspired by:
- * - Cognitive science research on memory consolidation (Ebbinghaus forgetting curve)
- * - Spaced repetition systems (SM-2 algorithm concepts)
- * - Modern ML-based ranking (BM25, learning-to-rank principles)
- * - Semantic similarity and recency weighting
- *
- * The final importance score combines:
- * 1. Content-based features (informativeness, specificity, entity density)
- * 2. Temporal factors (recency, decay, periodic access patterns)
- * 3. Access patterns (retrieval frequency, retrieval recency)
- * 4. Contextual signals (emotional salience, personal relevance markers)
- * 5. Structural features (relationships to other memories)
+ * @brief Importance scoring for memories: a weighted sum of content, recency, access, salience and
+ *        relationship scores.
  */
 
 /**
  * @brief Weights for different scoring components.
  *
  * All weights should sum to 1.0 for normalized output.
- * Default weights are calibrated based on cognitive science research.
  */
 typedef struct {
     double content_weight;          /**< Weight for content-based score (default: 0.30) */
@@ -194,26 +181,11 @@ int importance_calculate(const GV_ImportanceConfig *config,
 double importance_score_content(const char *content, size_t len);
 
 /**
- * @brief Score extracted facts (optimized for short LLM-extracted content).
- *
- * Unlike importance_score_content(), this function is optimized for
- * short extracted facts like "Name is John" or "Works at Google".
- * It does NOT penalize short content since LLM extraction already
- * filtered for important facts.
- *
- * Scoring factors:
- * - Specificity (numbers, proper nouns, concrete details)
- * - Entity density (named entities, structured data)
- * - Information density (unique words / total words)
+ * @brief Score a short extracted fact by specificity, entity and information density, without a length penalty.
  *
  * @param content Extracted fact content.
  * @param len Content length.
  * @return Importance score (0.0-1.0).
- */
-/**
- * @brief Perform the operation.
- *
- * @return Result value.
  */
 double importance_score_extracted(const char *content, size_t len);
 
@@ -288,42 +260,20 @@ double importance_informativeness(const char *content, size_t len);
 double importance_specificity(const char *content, size_t len);
 
 /**
- * @brief Calculate salience indicators.
- *
- * Detects emotional and personal relevance markers:
- * - First person pronouns (I, my, me)
- * - Emotional keywords
- * - Preference indicators (like, love, hate, prefer)
- * - Important markers (important, remember, always, never)
+ * @brief Score emotional and personal relevance markers in the text.
  *
  * @param content Text content.
  * @param len Content length.
  * @return Salience score (0.0-1.0).
  */
-/**
- * @brief Perform the operation.
- *
- * @return Result value.
- */
 double importance_salience(const char *content, size_t len);
 
 /**
- * @brief Detect named entities in content.
- *
- * Simple pattern-based entity detection:
- * - Capitalized words (potential proper nouns)
- * - Email patterns
- * - URL patterns
- * - Number patterns (dates, amounts, etc.)
+ * @brief Score the density of entity-like tokens: capitalized words, emails, URLs, numbers.
  *
  * @param content Text content.
  * @param len Content length.
  * @return Entity density score (0.0-1.0).
- */
-/**
- * @brief Perform the operation.
- *
- * @return Result value.
  */
 double importance_entity_density(const char *content, size_t len);
 

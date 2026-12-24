@@ -676,6 +676,26 @@ static double eval_node(const GV_RankNode *n, float vector_score,
     return 0.0;
 }
 
+/** @brief Append the signals below @p n that are not in names[0..count); returns the new count. */
+static size_t collect_signals(const GV_RankNode *n, const char **names, size_t max, size_t count) {
+    if (!n || (int)n->op == GV_RANK_OP_CONST || (int)n->op == GV_RANK_OP_SCORE) return count;
+    if ((int)n->op == GV_RANK_OP_SIGNAL) {
+        for (size_t i = 0; i < count && i < max; i++) {
+            if (strcmp(names[i], n->operand.signal_name) == 0) return count;
+        }
+        if (count < max) names[count] = n->operand.signal_name;
+        return count + 1;
+    }
+    count = collect_signals(n->operand.children.left, names, max, count);
+    count = collect_signals(n->operand.children.right, names, max, count);
+    return collect_signals(n->operand.children.third, names, max, count);
+}
+
+size_t rank_expr_signals(const GV_RankExpr *expr, const char **names, size_t max) {
+    if (!expr || (max > 0 && !names)) return 0;
+    return collect_signals(expr->root, names, max, 0);
+}
+
 double rank_expr_eval(const GV_RankExpr *expr, float vector_score,
                          const GV_RankSignal *signals, size_t signal_count) {
     if (!expr || !expr->root) return 0.0;

@@ -2,16 +2,7 @@
  * @file sparse_dense_fusion.c
  * @brief Learned sparse + dense fusion implementation.
  *
- * Implements four fusion strategies for combining learned-sparse (SPLADE-style)
- * retrieval results with dense vector search results:
- *   - RRF (Reciprocal Rank Fusion)
- *   - Weighted RRF
- *   - Linear (normalised score combination)
- *   - Convex (alpha-weighted combination)
- *
- * Deduplication is performed by vector_id; when a document appears in both
- * result lists the entry with the higher individual source score is kept and
- * receives the fused score.
+ * A document in both result lists is returned once, with the fused score.
  */
 
 #include "search/sparse_dense_fusion.h"

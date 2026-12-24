@@ -43,10 +43,7 @@ void group_search_config_init(GV_GroupSearchConfig *config);
 int group_search(const GV_Database *db, const float *query, size_t dimension,
                      const GV_GroupSearchConfig *config, GV_GroupedResult *result);
 
-/**
- * @brief Perform the operation.
- *
- */
+/** @brief Free the memory owned by a result of group_search. */
 void group_search_free_result(GV_GroupedResult *result);
 
 #ifdef __cplusplus

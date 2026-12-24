@@ -152,6 +152,16 @@ double rank_expr_eval(const GV_RankExpr *expr, float vector_score,
                          const GV_RankSignal *signals, size_t signal_count);
 
 /**
+ * @brief List the distinct signals an expression reads, "_score" excluded.
+ *
+ * @param expr   Compiled expression.
+ * @param names  Receives up to @p max names, valid while @p expr is.
+ * @param max    Capacity of @p names.
+ * @return Number of distinct signals, which may exceed @p max.
+ */
+size_t rank_expr_signals(const GV_RankExpr *expr, const char **names, size_t max);
+
+/**
  * @brief Destroy a ranking expression and free all associated memory.
  *
  * Safe to call with NULL.
