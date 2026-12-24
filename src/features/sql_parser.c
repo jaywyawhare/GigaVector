@@ -72,7 +72,7 @@ void sql_stmt_free(GV_SQLStmt *s)
     gv_free(s);
 }
 
-static GV_SQLWhere *sql_parse_where_expr(GV_SQLTokenBuf *buf);
+static GV_SQLWhere *sql_parse_where_expr(GV_SQLTokenBuf *buf, int any);
 
 static int sql_parse_ann_params(GV_SQLTokenBuf *buf, GV_SQLAnn *ann, int require_k)
 {
@@ -281,7 +281,7 @@ static GV_SQLWhere *sql_parse_where_primary_body(GV_SQLTokenBuf *buf)
 
     if (tok->type == GV_SQL_TOK_LPAREN) {
         sql_advance(buf);
-        GV_SQLWhere *expr = sql_parse_where_expr(buf);
+        GV_SQLWhere *expr = sql_parse_where_expr(buf, 1);
         if (!expr) return NULL;
         if (!sql_expect(buf, GV_SQL_TOK_RPAREN)) {
             sql_where_free(expr);
@@ -348,37 +348,19 @@ static GV_SQLWhere *sql_parse_where_primary_body(GV_SQLTokenBuf *buf)
     return node;
 }
 
-static GV_SQLWhere *sql_parse_where_and(GV_SQLTokenBuf *buf)
+/** @brief Conditions joined by AND, or with @p any by OR, which binds weaker; NULL on error. */
+static GV_SQLWhere *sql_parse_where_expr(GV_SQLTokenBuf *buf, int any)
 {
-    GV_SQLWhere *left = sql_parse_where_primary(buf);
+    GV_SQLWhere *left = any ? sql_parse_where_expr(buf, 0) : sql_parse_where_primary(buf);
     if (!left) return NULL;
 
-    while (sql_peek(buf) && sql_peek(buf)->type == GV_SQL_TOK_AND) {
+    while (sql_peek(buf) && sql_peek(buf)->type == (any ? GV_SQL_TOK_OR : GV_SQL_TOK_AND)) {
         sql_advance(buf);
-        GV_SQLWhere *right = sql_parse_where_primary(buf);
+        GV_SQLWhere *right = any ? sql_parse_where_expr(buf, 0) : sql_parse_where_primary(buf);
         if (!right) { sql_where_free(left); return NULL; }
         GV_SQLWhere *node = (GV_SQLWhere *)gv_calloc(1, sizeof(GV_SQLWhere));
         if (!node) { sql_where_free(left); sql_where_free(right); return NULL; }
-        node->type = GV_SQL_WHERE_AND;
-        node->left = left;
-        node->right = right;
-        left = node;
-    }
-    return left;
-}
-
-static GV_SQLWhere *sql_parse_where_expr(GV_SQLTokenBuf *buf)
-{
-    GV_SQLWhere *left = sql_parse_where_and(buf);
-    if (!left) return NULL;
-
-    while (sql_peek(buf) && sql_peek(buf)->type == GV_SQL_TOK_OR) {
-        sql_advance(buf);
-        GV_SQLWhere *right = sql_parse_where_and(buf);
-        if (!right) { sql_where_free(left); return NULL; }
-        GV_SQLWhere *node = (GV_SQLWhere *)gv_calloc(1, sizeof(GV_SQLWhere));
-        if (!node) { sql_where_free(left); sql_where_free(right); return NULL; }
-        node->type = GV_SQL_WHERE_OR;
+        node->type = any ? GV_SQL_WHERE_OR : GV_SQL_WHERE_AND;
         node->left = left;
         node->right = right;
         left = node;
@@ -430,37 +412,36 @@ static int sql_parse_proj_item(GV_SQLTokenBuf *buf, GV_SQLProjItem *out)
     return 0;
 }
 
-static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
+/** @brief Read the table name of @p stmt; 0 or -1. */
+static int sql_parse_table(GV_SQLTokenBuf *buf, GV_SQLStmt *stmt)
 {
-    GV_SQLStmt *stmt = (GV_SQLStmt *)gv_calloc(1, sizeof(GV_SQLStmt));
-    if (!stmt) return NULL;
-    stmt->type = GV_SQL_STMT_SELECT;
-
     GV_SQLToken *tok = sql_peek(buf);
-    if (!tok) { sql_stmt_free(stmt); return NULL; }
+    if (!tok || tok->type != GV_SQL_TOK_IDENT) return -1;
+    stmt->table = gv_dup_cstr(tok->text);
+    sql_advance(buf);
+    return stmt->table ? 0 : -1;
+}
+
+static int sql_parse_select(GV_SQLTokenBuf *buf, GV_SQLStmt *stmt)
+{
+    GV_SQLToken *tok = sql_peek(buf);
+    if (!tok) return -1;
 
     if (tok->type == GV_SQL_TOK_DISTINCT) {
         stmt->distinct = 1;
         sql_advance(buf);
         tok = sql_peek(buf);
-        if (!tok) { sql_stmt_free(stmt); return NULL; }
+        if (!tok) return -1;
     }
 
     if (tok->type == GV_SQL_TOK_STAR) {
         sql_advance(buf);
         stmt->select_star = 1;
     } else {
-        size_t cap = 4;
-        stmt->proj = (GV_SQLProjItem *)gv_calloc(cap, sizeof(GV_SQLProjItem));
-        if (!stmt->proj) { sql_stmt_free(stmt); return NULL; }
+        size_t cap = 0;
         for (;;) {
-            if (stmt->proj_count >= cap) {
-                cap *= 2;
-                GV_SQLProjItem *tmp = (GV_SQLProjItem *)gv_realloc(stmt->proj, cap * sizeof(GV_SQLProjItem));
-                if (!tmp) { sql_stmt_free(stmt); return NULL; }
-                stmt->proj = tmp;
-            }
-            if (sql_parse_proj_item(buf, &stmt->proj[stmt->proj_count]) != 0) { sql_stmt_free(stmt); return NULL; }
+            if (gv_array_reserve(&stmt->proj, sizeof(*stmt->proj), stmt->proj_count, &cap) != 0 ||
+                sql_parse_proj_item(buf, &stmt->proj[stmt->proj_count]) != 0) return -1;
             stmt->proj_count++;
             tok = sql_peek(buf);
             if (tok && tok->type == GV_SQL_TOK_COMMA) { sql_advance(buf); continue; }
@@ -471,10 +452,10 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
             if (stmt->proj[i].agg != GV_SQL_AGG_NONE) { all_plain = 0; break; }
         if (all_plain) {
             stmt->select_columns = (char **)gv_calloc(stmt->proj_count, sizeof(char *));
-            if (!stmt->select_columns) { sql_stmt_free(stmt); return NULL; }
+            if (!stmt->select_columns) return -1;
             for (size_t i = 0; i < stmt->proj_count; i++) {
                 stmt->select_columns[i] = gv_dup_cstr(stmt->proj[i].column);
-                if (!stmt->select_columns[i]) { sql_stmt_free(stmt); return NULL; }
+                if (!stmt->select_columns[i]) return -1;
                 stmt->select_column_count++;
             }
         } else if (stmt->proj_count == 1) {
@@ -482,53 +463,38 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
             stmt->is_count = (stmt->proj[0].agg == GV_SQL_AGG_COUNT);
             if (stmt->proj[0].column) {
                 stmt->agg_column = gv_dup_cstr(stmt->proj[0].column);
-                if (!stmt->agg_column) { sql_stmt_free(stmt); return NULL; }
+                if (!stmt->agg_column) return -1;
             }
         }
     }
 
-    if (!sql_expect(buf, GV_SQL_TOK_FROM)) { sql_stmt_free(stmt); return NULL; }
-    tok = sql_peek(buf);
-    if (!tok || tok->type != GV_SQL_TOK_IDENT) { sql_stmt_free(stmt); return NULL; }
-    stmt->table = gv_dup_cstr(tok->text);
-    sql_advance(buf);
-    if (!stmt->table) { sql_stmt_free(stmt); return NULL; }
+    if (!sql_expect(buf, GV_SQL_TOK_FROM) || sql_parse_table(buf, stmt) != 0) return -1;
 
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_ANN) {
         sql_advance(buf);
-        if (sql_parse_ann(buf, &stmt->ann) != 0) {
-            sql_stmt_free(stmt);
-            return NULL;
-        }
+        if (sql_parse_ann(buf, &stmt->ann) != 0) return -1;
         stmt->has_ann = 1;
     }
 
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_WHERE) {
         sql_advance(buf);
-        stmt->where = sql_parse_where_expr(buf);
-        if (!stmt->where) { sql_stmt_free(stmt); return NULL; }
+        stmt->where = sql_parse_where_expr(buf, 1);
+        if (!stmt->where) return -1;
     }
 
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_GROUP) {
         sql_advance(buf);
-        if (!sql_expect(buf, GV_SQL_TOK_BY)) { sql_stmt_free(stmt); return NULL; }
-        size_t cap = 4;
-        stmt->group_by = (char **)gv_calloc(cap, sizeof(char *));
-        if (!stmt->group_by) { sql_stmt_free(stmt); return NULL; }
+        if (!sql_expect(buf, GV_SQL_TOK_BY)) return -1;
+        size_t cap = 0;
         for (;;) {
             tok = sql_peek(buf);
-            if (!tok || tok->type != GV_SQL_TOK_IDENT) { sql_stmt_free(stmt); return NULL; }
-            if (stmt->group_by_count >= cap) {
-                cap *= 2;
-                char **tmp = (char **)gv_realloc(stmt->group_by, cap * sizeof(char *));
-                if (!tmp) { sql_stmt_free(stmt); return NULL; }
-                stmt->group_by = tmp;
-            }
+            if (!tok || tok->type != GV_SQL_TOK_IDENT) return -1;
+            if (gv_array_reserve(&stmt->group_by, sizeof(*stmt->group_by), stmt->group_by_count, &cap) != 0) return -1;
             stmt->group_by[stmt->group_by_count] = gv_dup_cstr(tok->text);
-            if (!stmt->group_by[stmt->group_by_count]) { sql_stmt_free(stmt); return NULL; }
+            if (!stmt->group_by[stmt->group_by_count]) return -1;
             stmt->group_by_count++;
             sql_advance(buf);
             tok = sql_peek(buf);
@@ -539,11 +505,11 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
         if (tok && tok->type == GV_SQL_TOK_HAVING) {
             sql_advance(buf);
             GV_SQLProjItem hi;
-            if (sql_parse_proj_item(buf, &hi) != 0) { sql_stmt_free(stmt); return NULL; }
+            if (sql_parse_proj_item(buf, &hi) != 0) return -1;
             if (hi.agg == GV_SQL_AGG_NONE) {
                 gv_free(hi.column); gv_free(hi.alias);
                 snprintf(buf->error, GV_SQL_ERROR_SIZE, "HAVING requires an aggregate");
-                sql_stmt_free(stmt); return NULL;
+                return -1;
             }
             stmt->having_agg = hi.agg;
             stmt->having_column = hi.column; hi.column = NULL;
@@ -551,13 +517,11 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
             tok = sql_peek(buf);
             if (!tok || (tok->type != GV_SQL_TOK_EQ && tok->type != GV_SQL_TOK_NE &&
                          tok->type != GV_SQL_TOK_LT && tok->type != GV_SQL_TOK_LE &&
-                         tok->type != GV_SQL_TOK_GT && tok->type != GV_SQL_TOK_GE)) {
-                sql_stmt_free(stmt); return NULL;
-            }
+                         tok->type != GV_SQL_TOK_GT && tok->type != GV_SQL_TOK_GE)) return -1;
             stmt->having_op = tok->type;
             sql_advance(buf);
             tok = sql_peek(buf);
-            if (!tok || tok->type != GV_SQL_TOK_NUMBER) { sql_stmt_free(stmt); return NULL; }
+            if (!tok || tok->type != GV_SQL_TOK_NUMBER) return -1;
             stmt->having_value = tok->num_value;
             sql_advance(buf);
             stmt->has_having = 1;
@@ -567,30 +531,23 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_ORDER) {
         sql_advance(buf);
-        if (!sql_expect(buf, GV_SQL_TOK_BY)) { sql_stmt_free(stmt); return NULL; }
+        if (!sql_expect(buf, GV_SQL_TOK_BY)) return -1;
         tok = sql_peek(buf);
-        if (!tok || tok->type != GV_SQL_TOK_IDENT) { sql_stmt_free(stmt); return NULL; }
+        if (!tok || tok->type != GV_SQL_TOK_IDENT) return -1;
         stmt->order_field = gv_dup_cstr(tok->text);
         sql_advance(buf);
-        if (!stmt->order_field) { sql_stmt_free(stmt); return NULL; }
+        if (!stmt->order_field) return -1;
 
         tok = sql_peek(buf);
         if (tok && tok->type == GV_SQL_TOK_LPAREN) {
             if (sql_kw_match(stmt->order_field, strlen(stmt->order_field),
                              "vector_distance")) {
                 sql_advance(buf);
-                if (sql_parse_ann_params(buf, &stmt->order_ann, 0) != 0) {
-                    sql_stmt_free(stmt);
-                    return NULL;
-                }
-                if (!sql_expect(buf, GV_SQL_TOK_RPAREN)) {
-                    sql_stmt_free(stmt);
-                    return NULL;
-                }
+                if (sql_parse_ann_params(buf, &stmt->order_ann, 0) != 0) return -1;
+                if (!sql_expect(buf, GV_SQL_TOK_RPAREN)) return -1;
                 stmt->has_order_ann = 1;
             } else {
-                sql_stmt_free(stmt);
-                return NULL;
+                return -1;
             }
         }
 
@@ -608,10 +565,7 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
     if (tok && tok->type == GV_SQL_TOK_LIMIT) {
         sql_advance(buf);
         tok = sql_peek(buf);
-        if (!tok || tok->type != GV_SQL_TOK_NUMBER || sql_count_value(tok->num_value, &stmt->limit) != 0) {
-            sql_stmt_free(stmt);
-            return NULL;
-        }
+        if (!tok || tok->type != GV_SQL_TOK_NUMBER || sql_count_value(tok->num_value, &stmt->limit) != 0) return -1;
         stmt->has_limit = 1;
         sql_advance(buf);
     }
@@ -620,83 +574,51 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
     if (tok && tok->type == GV_SQL_TOK_OFFSET) {
         sql_advance(buf);
         tok = sql_peek(buf);
-        if (!tok || tok->type != GV_SQL_TOK_NUMBER || sql_count_value(tok->num_value, &stmt->offset) != 0) {
-            sql_stmt_free(stmt);
-            return NULL;
-        }
+        if (!tok || tok->type != GV_SQL_TOK_NUMBER || sql_count_value(tok->num_value, &stmt->offset) != 0) return -1;
         stmt->has_offset = 1;
         sql_advance(buf);
     }
 
-    return stmt;
+    return 0;
 }
 
-static GV_SQLStmt *sql_parse_delete(GV_SQLTokenBuf *buf)
+static int sql_parse_delete(GV_SQLTokenBuf *buf, GV_SQLStmt *stmt)
 {
-    GV_SQLStmt *stmt = (GV_SQLStmt *)gv_calloc(1, sizeof(GV_SQLStmt));
-    if (!stmt) return NULL;
-    stmt->type = GV_SQL_STMT_DELETE;
-
-    if (!sql_expect(buf, GV_SQL_TOK_FROM)) { sql_stmt_free(stmt); return NULL; }
-    GV_SQLToken *tok = sql_peek(buf);
-    if (!tok || tok->type != GV_SQL_TOK_IDENT) { sql_stmt_free(stmt); return NULL; }
-    stmt->table = gv_dup_cstr(tok->text);
-    sql_advance(buf);
-    if (!stmt->table) { sql_stmt_free(stmt); return NULL; }
-
-    if (!sql_expect(buf, GV_SQL_TOK_WHERE)) { sql_stmt_free(stmt); return NULL; }
-    stmt->where = sql_parse_where_expr(buf);
-    if (!stmt->where) { sql_stmt_free(stmt); return NULL; }
-
-    return stmt;
+    if (!sql_expect(buf, GV_SQL_TOK_FROM) || sql_parse_table(buf, stmt) != 0) return -1;
+    if (!sql_expect(buf, GV_SQL_TOK_WHERE)) return -1;
+    stmt->where = sql_parse_where_expr(buf, 1);
+    return stmt->where ? 0 : -1;
 }
 
-static GV_SQLStmt *sql_parse_update(GV_SQLTokenBuf *buf)
+static int sql_parse_update(GV_SQLTokenBuf *buf, GV_SQLStmt *stmt)
 {
-    GV_SQLStmt *stmt = (GV_SQLStmt *)gv_calloc(1, sizeof(GV_SQLStmt));
-    if (!stmt) return NULL;
-    stmt->type = GV_SQL_STMT_UPDATE;
+    if (sql_parse_table(buf, stmt) != 0 || !sql_expect(buf, GV_SQL_TOK_SET)) return -1;
 
-    GV_SQLToken *tok = sql_peek(buf);
-    if (!tok || tok->type != GV_SQL_TOK_IDENT) { sql_stmt_free(stmt); return NULL; }
-    stmt->table = gv_dup_cstr(tok->text);
-    sql_advance(buf);
-    if (!stmt->table) { sql_stmt_free(stmt); return NULL; }
-
-    if (!sql_expect(buf, GV_SQL_TOK_SET)) { sql_stmt_free(stmt); return NULL; }
-
-    size_t cap = 8;
-    stmt->set_clauses = (GV_SQLSetClause *)gv_calloc(cap, sizeof(GV_SQLSetClause));
-    if (!stmt->set_clauses) { sql_stmt_free(stmt); return NULL; }
-    stmt->set_count = 0;
-
+    size_t cap = 0;
     for (;;) {
-        tok = sql_peek(buf);
+        GV_SQLToken *tok = sql_peek(buf);
         if (!tok || tok->type != GV_SQL_TOK_IDENT) break;
         char *field = gv_dup_cstr(tok->text);
         sql_advance(buf);
-        if (!field) { sql_stmt_free(stmt); return NULL; }
+        if (!field) return -1;
 
-        if (!sql_expect(buf, GV_SQL_TOK_EQ)) { gv_free(field); sql_stmt_free(stmt); return NULL; }
+        if (!sql_expect(buf, GV_SQL_TOK_EQ)) { gv_free(field); return -1; }
 
         tok = sql_peek(buf);
         if (!tok || (tok->type != GV_SQL_TOK_STRING &&
                      tok->type != GV_SQL_TOK_NUMBER &&
                      tok->type != GV_SQL_TOK_IDENT)) {
             gv_free(field);
-            sql_stmt_free(stmt);
-            return NULL;
+            return -1;
         }
         char *value = gv_dup_cstr(tok->text ? tok->text : "");
         sql_advance(buf);
-        if (!value) { gv_free(field); sql_stmt_free(stmt); return NULL; }
+        if (!value) { gv_free(field); return -1; }
 
-        if (stmt->set_count >= cap) {
-            cap *= 2;
-            GV_SQLSetClause *tmp = (GV_SQLSetClause *)gv_realloc(
-                stmt->set_clauses, cap * sizeof(GV_SQLSetClause));
-            if (!tmp) { gv_free(field); gv_free(value); sql_stmt_free(stmt); return NULL; }
-            stmt->set_clauses = tmp;
+        if (gv_array_reserve(&stmt->set_clauses, sizeof(*stmt->set_clauses), stmt->set_count, &cap) != 0) {
+            gv_free(field);
+            gv_free(value);
+            return -1;
         }
         stmt->set_clauses[stmt->set_count].field = field;
         stmt->set_clauses[stmt->set_count].value = value;
@@ -708,115 +630,90 @@ static GV_SQLStmt *sql_parse_update(GV_SQLTokenBuf *buf)
             break;
     }
 
-    if (stmt->set_count == 0) { sql_stmt_free(stmt); return NULL; }
+    if (stmt->set_count == 0) return -1;
 
-    if (!sql_expect(buf, GV_SQL_TOK_WHERE)) { sql_stmt_free(stmt); return NULL; }
-    stmt->where = sql_parse_where_expr(buf);
-    if (!stmt->where) { sql_stmt_free(stmt); return NULL; }
-
-    return stmt;
+    if (!sql_expect(buf, GV_SQL_TOK_WHERE)) return -1;
+    stmt->where = sql_parse_where_expr(buf, 1);
+    return stmt->where ? 0 : -1;
 }
 
-static GV_SQLStmt *sql_parse_insert(GV_SQLTokenBuf *buf)
+static int sql_parse_insert(GV_SQLTokenBuf *buf, GV_SQLStmt *stmt)
 {
-    GV_SQLStmt *stmt = (GV_SQLStmt *)gv_calloc(1, sizeof(GV_SQLStmt));
-    if (!stmt) return NULL;
-    stmt->type = GV_SQL_STMT_INSERT;
+    if (!sql_expect(buf, GV_SQL_TOK_INTO) || sql_parse_table(buf, stmt) != 0) return -1;
 
-    if (!sql_expect(buf, GV_SQL_TOK_INTO)) { sql_stmt_free(stmt); return NULL; }
-    GV_SQLToken *tok = sql_peek(buf);
-    if (!tok || tok->type != GV_SQL_TOK_IDENT) { sql_stmt_free(stmt); return NULL; }
-    stmt->table = gv_dup_cstr(tok->text);
-    if (!stmt->table) { sql_stmt_free(stmt); return NULL; }
-    sql_advance(buf);
-
+    int rc = -1;
     char **cols = NULL;
     size_t col_count = 0, col_cap = 0, meta_cap = 0;
-    tok = sql_peek(buf);
+    GV_SQLToken *tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_LPAREN) {
         sql_advance(buf);
         for (;;) {
             tok = sql_peek(buf);
-            if (!tok || tok->type != GV_SQL_TOK_IDENT) goto fail;
-            if (col_count >= col_cap) {
-                size_t nc = col_cap ? col_cap * 2 : 4;
-                char **t = (char **)gv_realloc(cols, nc * sizeof(char *));
-                if (!t) goto fail;
-                cols = t; col_cap = nc;
-            }
+            if (!tok || tok->type != GV_SQL_TOK_IDENT) goto done;
+            if (gv_array_reserve(&cols, sizeof(*cols), col_count, &col_cap) != 0) goto done;
             cols[col_count] = gv_dup_cstr(tok->text);
-            if (!cols[col_count]) goto fail;
+            if (!cols[col_count]) goto done;
             col_count++;
             sql_advance(buf);
             tok = sql_peek(buf);
             if (tok && tok->type == GV_SQL_TOK_COMMA) { sql_advance(buf); continue; }
             break;
         }
-        if (!sql_expect(buf, GV_SQL_TOK_RPAREN)) goto fail;
+        if (!sql_expect(buf, GV_SQL_TOK_RPAREN)) goto done;
     }
 
-    if (!sql_expect(buf, GV_SQL_TOK_VALUES)) goto fail;
-    if (!sql_expect(buf, GV_SQL_TOK_LPAREN)) goto fail;
+    if (!sql_expect(buf, GV_SQL_TOK_VALUES)) goto done;
+    if (!sql_expect(buf, GV_SQL_TOK_LPAREN)) goto done;
 
     size_t vpos = 0;
     for (;;) {
         tok = sql_peek(buf);
-        if (!tok) goto fail;
+        if (!tok) goto done;
         if (tok->type == GV_SQL_TOK_LBRACKET) {
-            if (stmt->insert_vector) goto fail;
+            if (stmt->insert_vector) goto done;
             sql_advance(buf);
             float tmp[GV_SQL_MAX_QUERY_DIMS];
             size_t n = 0;
             while (sql_peek(buf) && sql_peek(buf)->type != GV_SQL_TOK_RBRACKET) {
                 GV_SQLToken *num = sql_peek(buf);
-                if (!num || num->type != GV_SQL_TOK_NUMBER || n >= GV_SQL_MAX_QUERY_DIMS) goto fail;
+                if (!num || num->type != GV_SQL_TOK_NUMBER || n >= GV_SQL_MAX_QUERY_DIMS) goto done;
                 tmp[n++] = (float)num->num_value;
                 sql_advance(buf);
                 if (sql_peek(buf) && sql_peek(buf)->type == GV_SQL_TOK_COMMA) sql_advance(buf);
             }
-            if (!sql_expect(buf, GV_SQL_TOK_RBRACKET) || n == 0) goto fail;
+            if (!sql_expect(buf, GV_SQL_TOK_RBRACKET) || n == 0) goto done;
             stmt->insert_vector = (float *)gv_alloc(n * sizeof(float));
-            if (!stmt->insert_vector) goto fail;
+            if (!stmt->insert_vector) goto done;
             memcpy(stmt->insert_vector, tmp, n * sizeof(float));
             stmt->insert_dim = n;
         } else if (tok->type == GV_SQL_TOK_STRING || tok->type == GV_SQL_TOK_NUMBER ||
                    tok->type == GV_SQL_TOK_IDENT) {
             const char *cname = (vpos < col_count) ? cols[vpos] : NULL;
-            if (!cname) goto fail;
-            if (stmt->set_count >= meta_cap) {
-                size_t nc = meta_cap ? meta_cap * 2 : 4;
-                GV_SQLSetClause *t = (GV_SQLSetClause *)gv_realloc(
-                    stmt->set_clauses, nc * sizeof(GV_SQLSetClause));
-                if (!t) goto fail;
-                stmt->set_clauses = t; meta_cap = nc;
-            }
+            if (!cname) goto done;
+            if (gv_array_reserve(&stmt->set_clauses, sizeof(*stmt->set_clauses), stmt->set_count, &meta_cap) != 0) goto done;
             stmt->set_clauses[stmt->set_count].field = gv_dup_cstr(cname);
             stmt->set_clauses[stmt->set_count].value = gv_dup_cstr(tok->text ? tok->text : "");
             if (!stmt->set_clauses[stmt->set_count].field ||
-                !stmt->set_clauses[stmt->set_count].value) goto fail;
+                !stmt->set_clauses[stmt->set_count].value) goto done;
             stmt->set_count++;
             sql_advance(buf);
         } else {
-            goto fail;
+            goto done;
         }
         vpos++;
         tok = sql_peek(buf);
         if (tok && tok->type == GV_SQL_TOK_COMMA) { sql_advance(buf); continue; }
         break;
     }
-    if (!sql_expect(buf, GV_SQL_TOK_RPAREN)) goto fail;
-    if (col_count && vpos != col_count) goto fail;
-    if (!stmt->insert_vector) goto fail;
+    if (!sql_expect(buf, GV_SQL_TOK_RPAREN)) goto done;
+    if (col_count && vpos != col_count) goto done;
+    if (!stmt->insert_vector) goto done;
 
+    rc = 0;
+done:
     for (size_t i = 0; i < col_count; i++) gv_free(cols[i]);
     gv_free(cols);
-    return stmt;
-
-fail:
-    for (size_t i = 0; i < col_count; i++) gv_free(cols[i]);
-    gv_free(cols);
-    sql_stmt_free(stmt);
-    return NULL;
+    return rc;
 }
 
 GV_SQLStmt *sql_parse(GV_SQLTokenBuf *buf)
@@ -824,24 +721,25 @@ GV_SQLStmt *sql_parse(GV_SQLTokenBuf *buf)
     GV_SQLToken *tok = sql_peek(buf);
     if (!tok) return NULL;
 
+    GV_SQLStmtType type;
+    int (*parse)(GV_SQLTokenBuf *buf, GV_SQLStmt *stmt);
     switch (tok->type) {
-    case GV_SQL_TOK_SELECT:
-        sql_advance(buf);
-        return sql_parse_select(buf);
-    case GV_SQL_TOK_DELETE:
-        sql_advance(buf);
-        return sql_parse_delete(buf);
-    case GV_SQL_TOK_UPDATE:
-        sql_advance(buf);
-        return sql_parse_update(buf);
-    case GV_SQL_TOK_INSERT:
-        sql_advance(buf);
-        return sql_parse_insert(buf);
+    case GV_SQL_TOK_SELECT: type = GV_SQL_STMT_SELECT; parse = sql_parse_select; break;
+    case GV_SQL_TOK_DELETE: type = GV_SQL_STMT_DELETE; parse = sql_parse_delete; break;
+    case GV_SQL_TOK_UPDATE: type = GV_SQL_STMT_UPDATE; parse = sql_parse_update; break;
+    case GV_SQL_TOK_INSERT: type = GV_SQL_STMT_INSERT; parse = sql_parse_insert; break;
     default:
         snprintf(buf->error, GV_SQL_ERROR_SIZE,
                  "Expected SELECT, INSERT, DELETE, or UPDATE; got '%s'",
                  tok->text ? tok->text : "(unknown)");
         return NULL;
     }
-}
+    sql_advance(buf);
 
+    GV_SQLStmt *stmt = (GV_SQLStmt *)gv_calloc(1, sizeof(GV_SQLStmt));
+    if (!stmt) return NULL;
+    stmt->type = type;
+    if (parse(buf, stmt) == 0) return stmt;
+    sql_stmt_free(stmt);
+    return NULL;
+}
