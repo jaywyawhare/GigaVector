@@ -52,22 +52,32 @@ long gv_alloc_fail_after = -1;
 long gv_alloc_fail_count = 0;
 
 void gv_alloc_set_fail_after(long n) {
-    gv_alloc_fail_after = n;
-    gv_alloc_fail_count = 0;
+    __atomic_store_n(&gv_alloc_fail_count, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gv_alloc_fail_after, n, __ATOMIC_RELAXED);
 }
 
 void gv_alloc_reset_fail(void) {
-    gv_alloc_fail_after = -1;
-    gv_alloc_fail_count = 0;
+    gv_alloc_set_fail_after(-1);
+}
+
+static _Thread_local uint64_t t_failures;
+
+uint64_t gv_alloc_failures(void) { return t_failures; }
+
+/** @brief Count a failed allocation of this thread; gives NULL. */
+static void *alloc_failed(void) {
+    t_failures++;
+    return NULL;
 }
 
 static int gv_alloc_should_fail(void) {
-    if (gv_alloc_fail_after < 0) {
+    long after = __atomic_load_n(&gv_alloc_fail_after, __ATOMIC_RELAXED);
+    if (after < 0) {
         return 0;
     }
-    long idx = gv_alloc_fail_count++;
-    if (idx == gv_alloc_fail_after) {
-        gv_alloc_fail_after = -1;
+    long idx = __atomic_fetch_add(&gv_alloc_fail_count, 1, __ATOMIC_RELAXED);
+    if (idx == after) {
+        __atomic_store_n(&gv_alloc_fail_after, -1, __ATOMIC_RELAXED);
         return 1;
     }
     return 0;
@@ -78,7 +88,7 @@ void *gv_alloc(size_t size) {
         return NULL;
     }
     if (gv_alloc_should_fail()) {
-        return NULL;
+        return alloc_failed();
     }
     void *p = gv_tc_malloc(size);
 #ifdef GV_PROFILE_ALLOC
@@ -87,7 +97,7 @@ void *gv_alloc(size_t size) {
         gv_acct_add(gv_block_size(p));
     }
 #endif
-    return p;
+    return p ? p : alloc_failed();
 }
 
 void *gv_calloc(size_t nmemb, size_t size) {
@@ -95,10 +105,10 @@ void *gv_calloc(size_t nmemb, size_t size) {
         return NULL;
     }
     if (nmemb > SIZE_MAX / size) {
-        return NULL;
+        return alloc_failed();
     }
     if (gv_alloc_should_fail()) {
-        return NULL;
+        return alloc_failed();
     }
     void *p = gv_tc_calloc(nmemb, size);
 #ifdef GV_PROFILE_ALLOC
@@ -107,7 +117,7 @@ void *gv_calloc(size_t nmemb, size_t size) {
         gv_acct_add(gv_block_size(p));
     }
 #endif
-    return p;
+    return p ? p : alloc_failed();
 }
 
 void *gv_realloc(void *ptr, size_t size) {
@@ -116,7 +126,7 @@ void *gv_realloc(void *ptr, size_t size) {
         return NULL;
     }
     if (gv_alloc_should_fail()) {
-        return NULL;
+        return alloc_failed();
     }
 #ifdef GV_PROFILE_ALLOC
     size_t old_sz = gv_block_size(ptr);
@@ -127,9 +137,10 @@ void *gv_realloc(void *ptr, size_t size) {
         if (new_sz >= old_sz) gv_acct_add(new_sz - old_sz);
         else                  gv_acct_sub(old_sz - new_sz);
     }
-    return p;
+    return p ? p : alloc_failed();
 #else
-    return gv_tc_realloc(ptr, size);
+    void *p = gv_tc_realloc(ptr, size);
+    return p ? p : alloc_failed();
 #endif
 }
 

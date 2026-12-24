@@ -2,6 +2,7 @@
 #define GV_MEMORY_H
 
 #include <stddef.h>
+#include <string.h>
 #include <stdint.h>
 #include <pthread.h>
 
@@ -23,6 +24,9 @@ void gv_memory_fini(GV_Memory *mem);
 
 void gv_alloc_set_fail_after(long n);
 void gv_alloc_reset_fail(void);
+
+/** @brief Allocations that failed on the calling thread so far, so a long computation can check once whether any did. */
+uint64_t gv_alloc_failures(void);
 
 typedef struct GV_AllocStats {
     size_t   live_bytes;   /**< currently-allocated bytes (usable size) */
@@ -50,6 +54,21 @@ void *gv_libc_realloc(void *ptr, size_t size);
  * RSS a churn-heavy burst left behind. No-op on the libc path. See gv_tc_release.
  */
 size_t gv_release(void);
+
+/** @brief Make the array whose pointer is at @p arr hold one more element; one with cap 0 is borrowed and gets copied. 0 or -1. */
+static inline int gv_array_reserve(void *arr, size_t size, size_t count, size_t *cap) {
+    if (count < *cap) return 0;
+    size_t new_cap = *cap ? *cap * 2 : 4;
+    while (new_cap <= count) new_cap *= 2;
+    void *old, *grown;
+    memcpy(&old, arr, sizeof(old));
+    grown = *cap ? gv_realloc(old, new_cap * size) : gv_alloc(new_cap * size);
+    if (!grown) return -1;
+    if (*cap == 0 && count > 0) memcpy(grown, old, count * size);
+    memcpy(arr, &grown, sizeof(grown));
+    *cap = new_cap;
+    return 0;
+}
 
 void *gv_aligned_alloc(size_t size, size_t alignment);
 void *gv_aligned_realloc(void *ptr, size_t size, size_t alignment);

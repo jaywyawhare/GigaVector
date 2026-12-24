@@ -60,6 +60,22 @@ static uint32_t crc32_clmul(uint32_t crc, const uint8_t *p, size_t len) {
 }
 #endif
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__CPROVER__)
+#include <arm_acle.h>
+#include <string.h>
+#define GV_CRC32_ARM 1
+
+/** @brief Fold whole 8-byte words of @p p into @p crc with the CRC32 instructions. */
+static uint32_t crc32_arm(uint32_t crc, const uint8_t *p, size_t len) {
+    for (; len >= 8; p += 8, len -= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        crc = __crc32d(crc, w);
+    }
+    return crc;
+}
+#endif
+
 uint32_t gv_crc32_update_bulk(uint32_t crc, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
 #ifdef GV_CRC32_CLMUL
@@ -69,6 +85,12 @@ uint32_t gv_crc32_update_bulk(uint32_t crc, const void *data, size_t len) {
         p += whole;
         len -= whole;
     }
+#endif
+#ifdef GV_CRC32_ARM
+    size_t words = len & ~(size_t)7;
+    crc = crc32_arm(crc, p, words);
+    p += words;
+    len -= words;
 #endif
     return gv_crc32_update(crc, p, len);
 }

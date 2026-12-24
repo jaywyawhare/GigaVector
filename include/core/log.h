@@ -3,22 +3,10 @@
 
 /**
  * @file log.h
- * @brief Pluggable failure-logging hook for the core database.
+ * @brief Failure logging hook, safe to use from any thread.
  *
- * The core database has historically had no failure logging: malloc/I/O/WAL/
- * corruption errors silently returned -1/NULL, making production debugging
- * impossible. This module provides a dependency-free, thread-safe logging seam
- * that hosts can wire into their own logging infrastructure.
- *
- * Design notes:
- *   - When no hook is installed, gv_log_emit() is a no-op. It NEVER prints to
- *     stderr by default, so test suites stay quiet.
- *   - A built-in stderr sink can be opted into at process start via the
- *     GV_LOG_STDERR environment variable (any value).
- *   - The default max level is GV_LOG_ERROR, overridable once at init via the
- *     GV_LOG_LEVEL environment variable (0-3).
- *   - Hook/level globals are guarded by a mutex so set/emit are safe under
- *     concurrency.
+ * Without a hook, gv_log_emit() only records errors for gv_last_error(); GV_LOG_STDERR (any value) also prints them.
+ * The level is GV_LOG_ERROR unless GV_LOG_LEVEL (0-3) says otherwise.
  */
 
 #include <stdarg.h>
@@ -60,8 +48,8 @@ void gv_log_set_hook(GV_LogHook hook, void *ctx);
 void gv_log_set_level(int max_level);
 
 /**
- * Format (printf-style) and emit a log record. No-op when no hook is installed
- * or the level is suppressed. Formats into a bounded stack buffer via vsnprintf;
+ * Format (printf-style) and emit a log record. Without a hook, or when the level is
+ * suppressed, only errors are kept (gv_last_error). Formats into a bounded stack buffer via vsnprintf;
  * callers need not worry about buffer management. Thread-safe.
  */
 void gv_log_emit(int level, const char *file, int line, const char *fmt, ...)
@@ -69,6 +57,17 @@ void gv_log_emit(int level, const char *file, int line, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)))
 #endif
     ;
+
+/**
+ * @brief Error messages this thread logged since gv_last_error_clear(), oldest first and joined by "; ".
+ *
+ * Kept whether or not a hook is installed, so a failed db_open() can say why. Never NULL; "" when
+ * there were none. Valid until the thread's next error or clear.
+ */
+const char *gv_last_error(void);
+
+/** @brief Forget this thread's error messages; db_open() and its variants start with this. */
+void gv_last_error_clear(void);
 
 /** Convenience macros capturing the call site automatically. */
 #define GV_LOG_ERROR(fmt, ...) \

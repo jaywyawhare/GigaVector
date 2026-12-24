@@ -4,28 +4,40 @@
 #include <stdlib.h>
 #include <string.h>
 
+/** @brief Free a thread's arena. */
+static void tls_arena_destroy(void *value) {
+    if (value != NULL) {
+        gv_arena_fini((GV_Arena *)value);
+        gv_free(value);
+    }
+}
+
+/** @brief New arena for a thread, NULL without memory. */
+static GV_Arena *tls_arena_create(void) {
+    GV_Arena *arena = (GV_Arena *)gv_alloc(sizeof(GV_Arena));
+    if (arena == NULL) {
+        return NULL;
+    }
+    if (gv_arena_init(arena, GV_TLS_ARENA_BYTES) != 0) {
+        gv_free(arena);
+        return NULL;
+    }
+    arena->flags |= GV_ARENA_STATIC;
+    return arena;
+}
+
 #ifndef _WIN32
 #include <pthread.h>
 #include "core/utils.h"
 
-static void gv_tls_arena_key_destroy(void *value) {
-    GV_Arena *arena = (GV_Arena *)value;
-    if (arena == NULL) {
-        return;
-    }
-    gv_arena_fini(arena);
-    gv_free(arena);
-}
-
-GV_TLS_KEY_DEFINE(gv_tls_arena_key, gv_tls_arena_once, gv_tls_arena_key_create, gv_tls_arena_key_destroy)
+GV_TLS_KEY_DEFINE(gv_tls_arena_key, gv_tls_arena_once, gv_tls_arena_key_create, tls_arena_destroy)
 
 static void gv_tls_scope_atexit(void) {
     GV_TLS_KEY_ENSURE(gv_tls_arena_once, gv_tls_arena_key_create);
     GV_Arena *arena = (GV_Arena *)pthread_getspecific(gv_tls_arena_key);
     if (arena != NULL) {
         pthread_setspecific(gv_tls_arena_key, NULL);
-        gv_arena_fini(arena);
-        gv_free(arena);
+        tls_arena_destroy(arena);
     }
 }
 
@@ -39,15 +51,10 @@ GV_Arena *gv_tls_arena(void) {
         return arena;
     }
 
-    arena = (GV_Arena *)gv_alloc(sizeof(GV_Arena));
+    arena = tls_arena_create();
     if (arena == NULL) {
         return NULL;
     }
-    if (gv_arena_init(arena, GV_TLS_ARENA_BYTES) != 0) {
-        gv_free(arena);
-        return NULL;
-    }
-    arena->flags |= GV_ARENA_STATIC;
     pthread_setspecific(gv_tls_arena_key, arena);
     pthread_once(&gv_tls_atexit_once, gv_tls_register_atexit);
     return arena;
@@ -60,58 +67,6 @@ void gv_tls_arena_reset(void) {
         gv_arena_reset(arena);
     }
 }
-
-void *gv_tls_alloc(size_t size, size_t alignment) {
-    GV_Arena *arena = gv_tls_arena();
-    if (arena == NULL) {
-        return NULL;
-    }
-    return gv_arena_alloc(arena, size, alignment);
-}
-
-void *gv_tls_calloc(size_t nmemb, size_t size) {
-    GV_Arena *arena = gv_tls_arena();
-    if (arena == NULL) {
-        return NULL;
-    }
-    return gv_arena_calloc(arena, nmemb, size);
-}
-
-void *gv_tls_alloc_or_heap(size_t size, size_t alignment, int *on_heap) {
-    void *ptr = gv_tls_alloc(size, alignment);
-    if (ptr != NULL) {
-        if (on_heap != NULL) {
-            *on_heap = 0;
-        }
-        return ptr;
-    }
-    ptr = gv_alloc(size);
-    if (on_heap != NULL) {
-        *on_heap = ptr != NULL ? 1 : 0;
-    }
-    return ptr;
-}
-
-void *gv_tls_calloc_or_heap(size_t nmemb, size_t size, int *on_heap) {
-    void *ptr = gv_tls_calloc(nmemb, size);
-    if (ptr != NULL) {
-        if (on_heap != NULL) {
-            *on_heap = 0;
-        }
-        return ptr;
-    }
-    ptr = gv_calloc(nmemb, size);
-    if (on_heap != NULL) {
-        *on_heap = ptr != NULL ? 1 : 0;
-    }
-    return ptr;
-}
-
-void gv_tls_free_or_heap(void *ptr, int on_heap) {
-    if (on_heap && ptr != NULL) {
-        gv_free(ptr);
-    }
-}
 #else
 #include <windows.h>
 
@@ -119,12 +74,7 @@ static DWORD gv_tls_arena_fls = FLS_OUT_OF_INDEXES;
 static INIT_ONCE gv_tls_arena_once = INIT_ONCE_STATIC_INIT;
 
 static VOID WINAPI gv_tls_arena_fls_destroy(PVOID value) {
-    GV_Arena *arena = (GV_Arena *)value;
-    if (arena == NULL) {
-        return;
-    }
-    gv_arena_fini(arena);
-    gv_free(arena);
+    tls_arena_destroy(value);
 }
 
 static BOOL CALLBACK gv_tls_arena_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -144,15 +94,10 @@ GV_Arena *gv_tls_arena(void) {
     if (arena != NULL) {
         return arena;
     }
-    arena = (GV_Arena *)gv_alloc(sizeof(GV_Arena));
+    arena = tls_arena_create();
     if (arena == NULL) {
         return NULL;
     }
-    if (gv_arena_init(arena, GV_TLS_ARENA_BYTES) != 0) {
-        gv_free(arena);
-        return NULL;
-    }
-    arena->flags |= GV_ARENA_STATIC;
     FlsSetValue(gv_tls_arena_fls, arena);
     return arena;
 }
@@ -167,6 +112,7 @@ void gv_tls_arena_reset(void) {
         gv_arena_reset(arena);
     }
 }
+#endif
 
 void *gv_tls_alloc(size_t size, size_t alignment) {
     GV_Arena *arena = gv_tls_arena();
@@ -219,8 +165,6 @@ void gv_tls_free_or_heap(void *ptr, int on_heap) {
         gv_free(ptr);
     }
 }
-
-#endif
 
 /** @brief Current TLS arena position, to hand to gv_tls_arena_rewind. */
 size_t gv_tls_arena_mark(void) {
@@ -295,6 +239,8 @@ GV_SearchOverride gv_search_override_set(GV_SearchOverride next) {
     return prev;
 }
 
+GV_SearchOverride gv_search_override_get(void) { return gv_tls_search_override; }
+
 void gv_search_override_restore(GV_SearchOverride prev) {
     gv_tls_search_override = prev;
 }
@@ -305,4 +251,17 @@ size_t gv_search_override_ef(void) {
 
 size_t gv_search_override_nprobe(void) {
     return gv_tls_search_override.nprobe;
+}
+
+static _Thread_local GV_SearchWork gv_tls_search_work;
+
+void gv_search_work_add(size_t exact, size_t coded) {
+    gv_tls_search_work.exact += exact;
+    gv_tls_search_work.coded += coded;
+}
+
+GV_SearchWork gv_search_work_take(void) {
+    GV_SearchWork w = gv_tls_search_work;
+    gv_tls_search_work = (GV_SearchWork){ 0, 0 };
+    return w;
 }

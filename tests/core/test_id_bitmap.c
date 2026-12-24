@@ -318,6 +318,42 @@ static int test_clear(void)
     return 0;
 }
 
+/** Bits gathered in any order, copied to a mask and sampled agree with the set they came from. */
+static int test_bits_and_sample(void)
+{
+    GV_IdBits s = {0};
+    GV_IdBitmap *odd = gv_id_bitmap_create();
+    ASSERT(odd != NULL, "create");
+    for (uint64_t i = 0; i < 20000; i++) ASSERT(gv_id_bitmap_add(odd, 70000 + 2 * i + 1) == 0, "add");
+    ASSERT(gv_id_bits_add(&s, 200001) == 0 && gv_id_bits_add(&s, 3) == 0, "add single ids");
+    ASSERT(gv_id_bits_or(&s, odd) == 0, "or");
+    GV_IdBitmap *b = gv_id_bits_finish(&s, 1);
+    ASSERT(b != NULL && s.bits == NULL, "finish releases the bits");
+    ASSERT(gv_id_bitmap_cardinality(b) == 20002, "every id kept once");
+    ASSERT(gv_id_bitmap_contains(b, 3) && gv_id_bitmap_contains(b, 200001) && gv_id_bitmap_contains(b, 70001), "members");
+
+    enum { NBITS = 100000 };
+    uint64_t *mask = calloc(NBITS / 64 + 1, sizeof(*mask));
+    ASSERT(mask != NULL, "mask");
+    gv_id_bitmap_to_bits(b, mask, NBITS);
+    for (uint64_t i = 0; i < NBITS / 64 * 64 + 64; i++)
+        ASSERT((int)(mask[i / 64] >> (i % 64) & 1) == (i < NBITS && gv_id_bitmap_contains(b, i)), "mask matches the set");
+    free(mask);
+
+    uint64_t out[32];
+    ASSERT(gv_id_bitmap_sample(b, 32, out) == 32, "full sample");
+    for (int i = 0; i < 32; i++)
+        ASSERT(gv_id_bitmap_contains(b, out[i]) && (i == 0 || out[i] > out[i - 1]), "distinct members, ascending");
+    ASSERT(out[31] > 100000, "the sample reaches the far end");
+    gv_id_bitmap_clear(odd);
+    ASSERT(gv_id_bitmap_sample(odd, 32, out) == 0, "nothing to sample");
+    ASSERT(gv_id_bitmap_add(odd, 9) == 0 && gv_id_bitmap_sample(odd, 32, out) == 1 && out[0] == 9, "small set");
+    ASSERT(gv_id_bits_add(&s, 5) == 0 && gv_id_bits_finish(&s, 0) == NULL && s.bits == NULL, "dropped without a result");
+    gv_id_bitmap_free(odd);
+    gv_id_bitmap_free(b);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -332,6 +368,7 @@ int main(void)
         {"Testing id_bitmap serialize round-trip...",     test_serialize_roundtrip},
         {"Testing id_bitmap clone independence...",       test_clone_independence},
         {"Testing id_bitmap clear/reuse...",              test_clear},
+        {"Testing id_bitmap bits/sample...",              test_bits_and_sample},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

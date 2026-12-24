@@ -27,6 +27,12 @@ int gv_vsnprintf_c(char *buf, size_t cap, const char *fmt, va_list ap);
 /** Format @p v with round-trip precision ("%.17g") in the C locale; returns snprintf's result. */
 int gv_fmt_double_c(char *buf, size_t cap, double v);
 
+/** Format @p v with the fewest significant digits (15 to 17) that read back unchanged; whole numbers end in ".0". */
+int gv_fmt_double_short(char *buf, size_t cap, double v);
+
+/** Format @p v with the fewest significant digits (6 to 9) that read back as the same float; whole numbers end in ".0". */
+int gv_fmt_float_short(char *buf, size_t cap, float v);
+
 #ifdef __cplusplus
 }
 #endif

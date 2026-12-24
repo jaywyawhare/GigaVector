@@ -20,6 +20,8 @@
 #include <io.h>
 #else
 #include <unistd.h>
+#include <fcntl.h>
+#include <limits.h>
 #endif
 
 #ifdef GV_HAVE_LIBURING
@@ -126,6 +128,18 @@ static int ring_round(struct io_uring *ring, GV_IoRead *reqs, size_t n) {
 
 #endif
 
+/** Tell the kernel about every request ahead of the blocking reads, so that the device can serve them side by side. */
+static void io_announce(const GV_IoRead *reqs, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+#if defined(__APPLE__)
+        struct radvisory ra = {.ra_offset = (off_t)reqs[i].off, .ra_count = (int)reqs[i].len};
+        if (reqs[i].len <= INT_MAX) (void)fcntl(reqs[i].fd, F_RDADVISE, &ra);
+#elif defined(POSIX_FADV_WILLNEED)
+        (void)posix_fadvise(reqs[i].fd, (off_t)reqs[i].off, (off_t)reqs[i].len, POSIX_FADV_WILLNEED);
+#endif
+    }
+}
+
 int gv_io_batch_async(void) {
 #ifdef GV_HAVE_LIBURING
     return thread_ring() != NULL;
@@ -150,6 +164,7 @@ int gv_io_read_batch(GV_IoRead *reqs, size_t n) {
         done += chunk;
     }
 #endif
+    if (n - done > 1) io_announce(reqs + done, n - done);
     int ok = 1;
     for (size_t i = 0; i < n; i++) {
         GV_IoRead *r = &reqs[i];

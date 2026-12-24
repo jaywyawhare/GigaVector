@@ -7,6 +7,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #if defined(_WIN32)
 
@@ -120,4 +121,29 @@ int gv_snprintf_c(char *buf, size_t cap, const char *fmt, ...) {
 
 int gv_fmt_double_c(char *buf, size_t cap, double v) {
     return gv_snprintf_c(buf, cap, "%.17g", v);
+}
+
+/** @brief Mark a whole number of @p n characters in @p buf as a float by adding ".0", as most languages print it. */
+static int fmt_mark_float(char *buf, size_t cap, int n) {
+    if (n <= 0 || (size_t)n + 2 >= cap || strspn(buf, "-0123456789") != (size_t)n) return n;
+    memcpy(buf + n, ".0", 3);
+    return n + 2;
+}
+
+int gv_fmt_double_short(char *buf, size_t cap, double v) {
+    int n = 0;
+    for (int digits = 15; digits <= 17; digits++) {
+        n = gv_snprintf_c(buf, cap, "%.*g", digits, v);
+        if (gv_strtod_c(buf, NULL) == v) break;
+    }
+    return fmt_mark_float(buf, cap, n);
+}
+
+int gv_fmt_float_short(char *buf, size_t cap, float v) {
+    int n = 0;
+    for (int digits = 6; digits <= 9; digits++) {
+        n = gv_snprintf_c(buf, cap, "%.*g", digits, (double)v);
+        if (gv_strtof_c(buf, NULL) == v) break;
+    }
+    return fmt_mark_float(buf, cap, n);
 }

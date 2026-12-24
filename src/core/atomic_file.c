@@ -3,23 +3,8 @@
 
 #include <stdatomic.h>
 #include <string.h>
-#ifndef _WIN32
-#include <unistd.h>
-#else
-#include <io.h>
-#include <process.h>
-#endif
 
 static atomic_uint g_atomic_seq;
-
-/** @brief fsync the stream's file descriptor. */
-static int atomic_sync(FILE *fp) {
-#ifndef _WIN32
-    return fsync(fileno(fp));
-#else
-    return _commit(_fileno(fp));
-#endif
-}
 
 FILE *gv_atomic_open(GV_AtomicFile *af, const char *path) {
     if (!af || !path || !*path) return NULL;
@@ -48,7 +33,7 @@ int gv_atomic_commit(GV_AtomicFile *af, int ok) {
     if (!af || !af->fp) return -1;
     int bad = !ok || ferror(af->fp);
     if (!bad) bad = fflush(af->fp) != 0;
-    if (!bad) bad = atomic_sync(af->fp) != 0;
+    if (!bad) bad = gv_fsync_file(af->fp) != 0;
     if (fclose(af->fp) != 0) bad = 1;
     af->fp = NULL;
     if (bad || gv_rename_replace(af->tmp_path, af->path) != 0) {

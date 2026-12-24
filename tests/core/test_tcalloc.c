@@ -1,5 +1,6 @@
 #include "core/tcalloc.h"
 #include "core/memory.h"
+#include "../test_tmp.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -23,14 +24,6 @@ static int g_fails;
             g_fails++;                                                          \
         }                                                                       \
     } while (0)
-
-static uint64_t xs(uint64_t *s) {
-    uint64_t x = *s;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    return (*s = x);
-}
 
 static void test_basic(void) {
     printf("== basic alloc/free/usable ==\n");
@@ -116,15 +109,15 @@ static void test_stress(void) {
     uint64_t s = 0xDEADBEEFCAFEull;
     int ok = 1;
     for (int it = 0; it < 400000 && ok; it++) {
-        uint32_t i = (uint32_t)(xs(&s) % SLOTS);
-        size_t sz = (xs(&s) % 100 < 97) ? (1 + xs(&s) % 3000)
-                                        : (70000 + xs(&s) % 100000);
+        uint32_t i = (uint32_t)(gv_test_xorshift64(&s) % SLOTS);
+        size_t sz = (gv_test_xorshift64(&s) % 100 < 97) ? (1 + gv_test_xorshift64(&s) % 3000)
+                                        : (70000 + gv_test_xorshift64(&s) % 100000);
         if (slot[i].p) {
             for (size_t j = 0; j < slot[i].n; j++)
                 if (slot[i].p[j] != (unsigned char)(slot[i].tag + j)) { ok = 0; break; }
             gv_tc_free(slot[i].p);
         }
-        uint64_t tag = xs(&s);
+        uint64_t tag = gv_test_xorshift64(&s);
         slot[i].p = (unsigned char *)gv_tc_malloc(sz);
         if (!slot[i].p) { ok = 0; break; }
         slot[i].n = sz;
@@ -194,7 +187,7 @@ static void test_release(void) {
     uint64_t s = 0x9E3779B97F4A7C15ull;
     void *keep[2000];
     for (int i = 0; i < 2000; i++) {
-        size_t sz = 16 + (xs(&s) % 1024);
+        size_t sz = 16 + (gv_test_xorshift64(&s) % 1024);
         keep[i] = gv_tc_malloc(sz);
         memset(keep[i], (int)(i & 0xFF), sz);
     }
@@ -213,9 +206,9 @@ static void *churn_worker(void *arg) {
     void *ring[256] = {0};
     while (!__atomic_load_n(&g_rel_stop, __ATOMIC_SEQ_CST)) {
         for (int i = 0; i < 4000; i++) {
-            uint32_t idx = (uint32_t)(xs(&s) % 256);
+            uint32_t idx = (uint32_t)(gv_test_xorshift64(&s) % 256);
             if (ring[idx]) gv_tc_free(ring[idx]);
-            size_t sz = 16 + (xs(&s) % 2048);
+            size_t sz = 16 + (gv_test_xorshift64(&s) % 2048);
             ring[idx] = gv_tc_malloc(sz);
             if (ring[idx]) *(unsigned char *)ring[idx] = (unsigned char)idx;
         }
@@ -291,9 +284,9 @@ static void *fork_churn(void *arg) {
     uint64_t s = 0xABCDEFull ^ (uint64_t)(uintptr_t)arg;
     void *ring[64] = {0};
     while (!__atomic_load_n(&g_fork_stop, __ATOMIC_SEQ_CST)) {
-        uint32_t i = (uint32_t)(xs(&s) % 64);
+        uint32_t i = (uint32_t)(gv_test_xorshift64(&s) % 64);
         gv_tc_free(ring[i]);
-        ring[i] = gv_tc_malloc(16 + xs(&s) % 70000);
+        ring[i] = gv_tc_malloc(16 + gv_test_xorshift64(&s) % 70000);
     }
     for (int i = 0; i < 64; i++) gv_tc_free(ring[i]);
     return NULL;
@@ -310,7 +303,7 @@ static void test_fork_safety(void) {
         if (pid == 0) {
             uint64_t s = 77;
             for (int i = 0; i < 20000; i++) {
-                void *p = gv_tc_malloc(16 + xs(&s) % 200000);
+                void *p = gv_tc_malloc(16 + gv_test_xorshift64(&s) % 200000);
                 if (!p) _exit(2);
                 gv_tc_free(p);
             }

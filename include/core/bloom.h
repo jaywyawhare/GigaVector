@@ -9,14 +9,7 @@
 extern "C" {
 #endif
 
-/**
- * @brief Opaque Bloom filter structure for skip-index membership testing.
- *
- * A Bloom filter is a space-efficient probabilistic data structure that
- * supports membership queries with no false negatives: if an item was added,
- * bloom_check will always return 1. False positives are possible at a
- * configurable rate.
- */
+/** @brief Bloom filter: an added item always tests positive, others do at a configurable rate. */
 typedef struct GV_BloomFilter GV_BloomFilter;
 
 /**

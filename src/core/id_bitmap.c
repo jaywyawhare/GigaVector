@@ -1,13 +1,6 @@
 /**
  * @file id_bitmap.c
- * @brief Roaring-lite 64-bit id set (see id_bitmap.h).
- *
- * A bitmap is a sorted (by @c key) dynamic array of chunks. Each chunk owns a
- * container over its low-16 values, in one of two representations:
- *   - ARRAY:  sorted uint16_t[] of the low-16 values (cardinality <= 4096).
- *   - BITMAP: dense 8192-byte bitmap covering all 65536 low values.
- * A chunk is promoted ARRAY->BITMAP when its cardinality exceeds 4096; it is
- * never demoted (simplicity), which does not affect correctness.
+ * @brief 64-bit id set: key-sorted chunks, each a sorted array of up to 4096 low values or a 65536-bit bitmap.
  */
 
 #include "core/id_bitmap.h"
@@ -28,7 +21,6 @@
 #define GV_IDBM_VERSION 1u
 
 #define GV_IDBM_MAX_CHUNKS   ((size_t)1u << 26)
-#define GV_IDBM_MAX_ARRAY    65536u
 
 typedef struct {
     uint64_t key;       /**< high 48 bits (id >> 16). */
@@ -213,7 +205,7 @@ void gv_id_bitmap_clear(GV_IdBitmap *b)
 void gv_id_bitmap_free(GV_IdBitmap *b)
 {
     if (!b) return;
-    for (size_t i = 0; i < b->nchunks; i++) chunk_fini(&b->chunks[i]);
+    gv_id_bitmap_clear(b);
     gv_free(b->chunks);
     gv_free(b);
 }
@@ -264,12 +256,180 @@ int gv_id_bitmap_contains(const GV_IdBitmap *b, uint64_t id)
     return f2;
 }
 
+unsigned gv_id_bitmap_window(const GV_IdBitmap *b, uint64_t base, uint64_t out[64])
+{
+    int found = 0;
+    size_t idx = b ? chunk_search(b, base >> 16, &found) : 0;
+    memset(out, 0, 64 * sizeof(uint64_t));
+    if (!found) return 0;
+    const GV_IdChunk *ch = &b->chunks[idx];
+    uint32_t lo = (uint32_t)(base & 0xF000u);
+    unsigned n = 0;
+    if (ch->type == GV_IDBM_CONT_BITMAP) {
+        memcpy(out, ch->c.bits + lo / 64u, 64 * sizeof(uint64_t));
+        for (unsigned i = 0; i < 64; i++) n += gv_popcount64(out[i]);
+        return n;
+    }
+    int hit = 0;
+    for (uint32_t i = array_search(ch->c.arr, ch->card, (uint16_t)lo, &hit); i < ch->card && ch->c.arr[i] < lo + 4096u; i++, n++) {
+        uint32_t l = ch->c.arr[i] - lo;
+        out[l >> 6] |= (uint64_t)1u << (l & 63u);
+    }
+    return n;
+}
+
+uint64_t gv_id_bitmap_next(const GV_IdBitmap *b, uint64_t id)
+{
+    int found = 0;
+    size_t idx = b ? chunk_search(b, id >> 16, &found) : 0;
+    for (uint32_t lo = found ? (uint32_t)(id & 0xFFFFu) : 0; b && idx < b->nchunks; idx++, lo = 0) {
+        const GV_IdChunk *ch = &b->chunks[idx];
+        if (ch->type == GV_IDBM_CONT_ARRAY) {
+            int hit = 0;
+            uint32_t at = array_search(ch->c.arr, ch->card, (uint16_t)lo, &hit);
+            if (at < ch->card) return (ch->key << 16) | ch->c.arr[at];
+            continue;
+        }
+        for (uint32_t w = lo / 64u; w < GV_IDBM_BITMAP_WORDS; w++) {
+            uint64_t bits = ch->c.bits[w] & (w == lo / 64u ? ~(uint64_t)0 << (lo & 63u) : ~(uint64_t)0);
+            if (bits) return (ch->key << 16) | (w * 64u + (uint32_t)__builtin_ctzll(bits));
+        }
+    }
+    return UINT64_MAX;
+}
+
 uint64_t gv_id_bitmap_cardinality(const GV_IdBitmap *b)
 {
     if (!b) return 0;
     uint64_t total = 0;
     for (size_t i = 0; i < b->nchunks; i++) total += b->chunks[i].card;
     return total;
+}
+
+void gv_id_bitmap_to_bits(const GV_IdBitmap *b, uint64_t *bits, size_t nbits)
+{
+    for (size_t i = 0; b && i < b->nchunks; i++) {
+        const GV_IdChunk *ch = &b->chunks[i];
+        if (ch->key > (nbits >> 16) || ((size_t)ch->key << 16) >= nbits) break;
+        size_t base = (size_t)ch->key << 16, room = nbits - base;
+        uint64_t *to = bits + base / 64;
+        if (ch->type == GV_IDBM_CONT_BITMAP) {
+            size_t full = room >= 65536u ? GV_IDBM_BITMAP_WORDS : room / 64;
+            memcpy(to, ch->c.bits, full * 8);
+            if (full < GV_IDBM_BITMAP_WORDS && room % 64) to[full] = ch->c.bits[full] & (((uint64_t)1 << (room % 64)) - 1);
+            continue;
+        }
+        for (uint32_t j = 0; j < ch->card && ch->c.arr[j] < room; j++) bitmap_set(to, ch->c.arr[j]);
+    }
+}
+
+/** @brief Write the set bits of @p bits to @p out in ascending order; returns the count. */
+static uint32_t bitmap_to_array(const uint64_t *bits, uint16_t *out)
+{
+    uint32_t n = 0;
+    for (uint32_t w = 0; w < GV_IDBM_BITMAP_WORDS; w++) {
+        uint64_t word = bits[w];
+        while (word) {
+            out[n++] = (uint16_t)(w * 64u + (uint32_t)__builtin_ctzll(word));
+            word &= word - 1;
+        }
+    }
+    return n;
+}
+
+/** @brief Grow @p s to cover @p id. */
+static int id_bits_cover(GV_IdBits *s, uint64_t id)
+{
+    if (id >> 6 < s->words) return 0;
+    if (id >= SIZE_MAX / 2) return -1;
+    size_t words = ((size_t)(id >> 16) + 1) * GV_IDBM_BITMAP_WORDS;
+    if (words < s->words * 2) words = s->words * 2;
+    uint64_t *nb = (uint64_t *)gv_realloc(s->bits, words * 8);
+    if (!nb) return -1;
+    memset(nb + s->words, 0, (words - s->words) * 8);
+    s->bits = nb;
+    s->words = words;
+    return 0;
+}
+
+int gv_id_bits_add(GV_IdBits *s, uint64_t id)
+{
+    if (id_bits_cover(s, id) != 0) return -1;
+    s->bits[id >> 6] |= (uint64_t)1 << (id & 63);
+    return 0;
+}
+
+int gv_id_bits_or(GV_IdBits *s, const GV_IdBitmap *b)
+{
+    if (!b || b->nchunks == 0) return 0;
+    if (id_bits_cover(s, b->chunks[b->nchunks - 1].key << 16 | 0xFFFFu) != 0) return -1;
+    for (size_t i = 0; i < b->nchunks; i++) {
+        const GV_IdChunk *ch = &b->chunks[i];
+        uint64_t *to = s->bits + (size_t)ch->key * GV_IDBM_BITMAP_WORDS;
+        if (ch->type == GV_IDBM_CONT_BITMAP) {
+            for (size_t w = 0; w < GV_IDBM_BITMAP_WORDS; w++) to[w] |= ch->c.bits[w];
+        } else {
+            for (uint32_t j = 0; j < ch->card; j++) bitmap_set(to, ch->c.arr[j]);
+        }
+    }
+    return 0;
+}
+
+GV_IdBitmap *gv_id_bits_finish(GV_IdBits *s, int keep)
+{
+    GV_IdBitmap *out = keep ? gv_id_bitmap_create() : NULL;
+    for (size_t at = 0; out && at < s->words; at += GV_IDBM_BITMAP_WORDS) {
+        const uint64_t *bits = s->bits + at;
+        uint32_t card = 0;
+        for (size_t w = 0; w < GV_IDBM_BITMAP_WORDS; w++) card += (uint32_t)gv_popcount64(bits[w]);
+        if (card == 0) continue;
+        int dense = card > GV_IDBM_ARRAY_MAX;
+        void *mem = gv_alloc(dense ? GV_IDBM_BITMAP_BYTES : card * sizeof(uint16_t));
+        if (!mem || bitmap_reserve_chunk(out) != 0) {
+            gv_free(mem);
+            gv_id_bitmap_free(out);
+            out = NULL;
+            break;
+        }
+        /* cppcheck-suppress nullPointerRedundantCheck */
+        GV_IdChunk *ch = &out->chunks[out->nchunks++];
+        *ch = (GV_IdChunk){ .key = at / GV_IDBM_BITMAP_WORDS, .card = card,
+                            .type = dense ? GV_IDBM_CONT_BITMAP : GV_IDBM_CONT_ARRAY, .cap = dense ? 0 : card };
+        if (dense) {
+            memcpy(mem, bits, GV_IDBM_BITMAP_BYTES);
+            ch->c.bits = (uint64_t *)mem;
+        } else {
+            bitmap_to_array(bits, (uint16_t *)mem);
+            ch->c.arr = (uint16_t *)mem;
+        }
+    }
+    gv_free(s->bits);
+    *s = (GV_IdBits){ 0 };
+    return out;
+}
+
+/** @brief The value of rank @p r in chunk @p ch. */
+static uint16_t chunk_select(const GV_IdChunk *ch, uint32_t r)
+{
+    if (ch->type == GV_IDBM_CONT_ARRAY) return ch->c.arr[r];
+    uint32_t w = 0;
+    for (uint32_t c; r >= (c = (uint32_t)gv_popcount64(ch->c.bits[w])); w++) r -= c;
+    uint64_t word = ch->c.bits[w];
+    while (r-- > 0) word &= word - 1;
+    return (uint16_t)(w * 64u + (uint32_t)__builtin_ctzll(word));
+}
+
+size_t gv_id_bitmap_sample(const GV_IdBitmap *b, size_t n, uint64_t *out)
+{
+    uint64_t card = gv_id_bitmap_cardinality(b), before = 0;
+    if (n > card) n = (size_t)card;
+    size_t c = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t rank = (uint64_t)(((double)i + 0.5) * (double)card / (double)n);
+        while (rank - before >= b->chunks[c].card) before += b->chunks[c++].card;
+        out[i] = b->chunks[c].key << 16 | chunk_select(&b->chunks[c], (uint32_t)(rank - before));
+    }
+    return n;
 }
 
 static int chunk_copy(GV_IdChunk *dst, const GV_IdChunk *src)
@@ -316,21 +476,7 @@ GV_IdBitmap *gv_id_bitmap_clone(const GV_IdBitmap *b)
     return out;
 }
 
-/** Write the set bits of @p bits to @p out in ascending order; returns the count. */
-static uint32_t bitmap_to_array(const uint64_t *bits, uint16_t *out)
-{
-    uint32_t n = 0;
-    for (uint32_t w = 0; w < GV_IDBM_BITMAP_WORDS; w++) {
-        uint64_t word = bits[w];
-        while (word) {
-            out[n++] = (uint16_t)(w * 64u + (uint32_t)__builtin_ctzll(word));
-            word &= word - 1;
-        }
-    }
-    return n;
-}
-
-/** Replace the container of @p ch with the @p n ascending values in @p vals (owned, @p cap slots), promoting past the array limit. */
+/** @brief Replace the container of @p ch with the @p n ascending values in @p vals (owned, @p cap slots), promoting past the array limit. */
 static int chunk_adopt_array(GV_IdChunk *ch, uint16_t *vals, uint32_t n, uint32_t cap)
 {
     GV_IdChunk t = *ch;
@@ -344,7 +490,7 @@ static int chunk_adopt_array(GV_IdChunk *ch, uint16_t *vals, uint32_t n, uint32_
     return 0;
 }
 
-/** Merge low values of @p src chunk into @p dst chunk (dst |= src); returns 0 or -1 on OOM. */
+/** @brief Merge low values of @p src chunk into @p dst chunk (dst |= src); returns 0 or -1 on OOM. */
 static int chunk_or_into(GV_IdChunk *dst, const GV_IdChunk *src)
 {
     if (dst->type == GV_IDBM_CONT_ARRAY && src->type == GV_IDBM_CONT_BITMAP) {
@@ -432,7 +578,7 @@ GV_IdBitmap *gv_id_bitmap_or(const GV_IdBitmap *a, const GV_IdBitmap *b)
     return out;
 }
 
-/** Intersect two chunks with the same key into empty chunk @p out; returns 0 or -1 on OOM. */
+/** @brief Intersect two chunks with the same key into empty chunk @p out; returns 0 or -1 on OOM. */
 static int chunk_and_into(GV_IdChunk *out, const GV_IdChunk *x, const GV_IdChunk *y)
 {
     if (x->type == GV_IDBM_CONT_BITMAP && y->type == GV_IDBM_CONT_BITMAP) {
@@ -602,28 +748,28 @@ GV_IdBitmap *gv_id_bitmap_deserialize(const uint8_t *data, size_t len)
     int have_prev = 0;
 
     for (uint64_t ci = 0; ci < nchunks; ci++) {
-        if (pos + 13 > body) { gv_id_bitmap_free(b); return NULL; }
+        if (pos + 13 > body) goto fail;
         uint64_t key = gv_get_u64(data + pos); pos += 8;
         uint8_t type = data[pos]; pos += 1;
         uint32_t card = gv_get_u32(data + pos); pos += 4;
 
-        if (key >= ((uint64_t)1u << 48)) { gv_id_bitmap_free(b); return NULL; }
-        if (have_prev && key <= prev_key) { gv_id_bitmap_free(b); return NULL; }
+        if (key >= ((uint64_t)1u << 48)) goto fail;
+        if (have_prev && key <= prev_key) goto fail;
         prev_key = key; have_prev = 1;
 
         if (type == GV_IDBM_CONT_ARRAY) {
-            if (card == 0 || card > GV_IDBM_ARRAY_MAX) { gv_id_bitmap_free(b); return NULL; }
+            if (card == 0 || card > GV_IDBM_ARRAY_MAX) goto fail;
             size_t need = (size_t)card * 2u;
-            if (pos + need > body) { gv_id_bitmap_free(b); return NULL; }
+            if (pos + need > body) goto fail;
 
-            if (bitmap_reserve_chunk(b) != 0) { gv_id_bitmap_free(b); return NULL; }
+            if (bitmap_reserve_chunk(b) != 0) goto fail;
             GV_IdChunk *ch = &b->chunks[b->nchunks];
             ch->key = key;
             ch->type = GV_IDBM_CONT_ARRAY;
             ch->card = card;
             ch->cap = card;
             ch->c.arr = (uint16_t *)gv_alloc(need);
-            if (!ch->c.arr) { gv_id_bitmap_free(b); return NULL; }
+            if (!ch->c.arr) goto fail;
 
             uint16_t prev_v = 0; int have_v = 0;
             for (uint32_t k = 0; k < card; k++) {
@@ -632,46 +778,45 @@ GV_IdBitmap *gv_id_bitmap_deserialize(const uint8_t *data, size_t len)
                 pos += 2;
                 if (have_v && v <= prev_v) {
                     gv_free(ch->c.arr);
-                    ch->c.arr = NULL;
-                    gv_id_bitmap_free(b);
-                    return NULL;
+                    goto fail;
                 }
                 ch->c.arr[k] = v;
                 prev_v = v; have_v = 1;
             }
             b->nchunks++;
         } else if (type == GV_IDBM_CONT_BITMAP) {
-            if (pos + GV_IDBM_BITMAP_BYTES > body) { gv_id_bitmap_free(b); return NULL; }
+            if (pos + GV_IDBM_BITMAP_BYTES > body) goto fail;
 
-            if (bitmap_reserve_chunk(b) != 0) { gv_id_bitmap_free(b); return NULL; }
+            if (bitmap_reserve_chunk(b) != 0) goto fail;
             GV_IdChunk *ch = &b->chunks[b->nchunks];
             ch->key = key;
             ch->type = GV_IDBM_CONT_BITMAP;
             ch->cap = 0;
             ch->c.bits = (uint64_t *)gv_alloc(GV_IDBM_BITMAP_BYTES);
-            if (!ch->c.bits) { gv_id_bitmap_free(b); return NULL; }
+            if (!ch->c.bits) goto fail;
 
             uint32_t popcount = 0;
             for (uint32_t w = 0; w < GV_IDBM_BITMAP_WORDS; w++) {
                 uint64_t word = gv_get_u64(data + pos); pos += 8;
                 ch->c.bits[w] = word;
-                popcount += (uint32_t)__builtin_popcountll(word);
+                popcount += (uint32_t)gv_popcount64(word);
             }
             if (popcount == 0 || popcount != card) {
                 gv_free(ch->c.bits);
-                ch->c.bits = NULL;
-                gv_id_bitmap_free(b);
-                return NULL;
+                goto fail;
             }
             ch->card = card;
             b->nchunks++;
         } else {
-            gv_id_bitmap_free(b);
-            return NULL;
+            goto fail;
         }
     }
 
-    if (pos != body) { gv_id_bitmap_free(b); return NULL; }
+    if (pos != body) goto fail;
 
     return b;
+
+fail:
+    gv_id_bitmap_free(b);
+    return NULL;
 }

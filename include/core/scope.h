@@ -2,6 +2,7 @@
 #define GV_SCOPE_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include "core/arena.h"
@@ -52,13 +53,6 @@ void      gv_tls_free_or_heap(void *ptr, int on_heap);
          _gv_scope_##arena;                                                    \
          _gv_scope_##arena = NULL)
 
-#define GV_WITH_ARENA_STATIC(arena, backing, cap)                              \
-    for (GV_Arena arena __attribute__((cleanup(gv_arena_reset))),              \
-             *_gv_scope_##arena =                                              \
-                 (GV_Arena *)((gv_arena_init_static(&(arena), (backing), (cap)),\
-                               (void *)1));                                    \
-         _gv_scope_##arena;                                                    \
-         _gv_scope_##arena = NULL)
 #else
 #define GV_WITH_ARENA(arena, cap)                                              \
     for (GV_Arena arena, *_gv_scope_##arena =                                   \
@@ -66,23 +60,14 @@ void      gv_tls_free_or_heap(void *ptr, int on_heap);
          _gv_scope_##arena;                                                    \
          gv_arena_fini(&(arena)), _gv_scope_##arena = NULL)
 
-#define GV_WITH_ARENA_STATIC(arena, backing, cap)                              \
-    for (GV_Arena arena, *_gv_scope_##arena =                                   \
-            (GV_Arena *)((gv_arena_init_static(&(arena), (backing), (cap)),     \
-                          (void *)1));                                         \
-         _gv_scope_##arena;                                                    \
-         gv_arena_reset(&(arena)), _gv_scope_##arena = NULL)
 #endif
-
-#define GV_WITH_FILE(fp, path, mode)                                           \
-    for (FILE *fp = fopen((path), (mode)), *_gv_file_done = (FILE *)1;         \
-         _gv_file_done;                                                        \
-         (fp != NULL ? (void)fclose(fp) : (void)0), fp = NULL,                \
-         _gv_file_done = NULL)
 
 typedef struct GV_SearchOverride {
     size_t ef_search;
     size_t nprobe;
+    const struct GV_Filter *filter;  /**< Expression an index tests on its own metadata (GV_IXCAP_EXPR). */
+    const char *filter_key;          /**< key == value test for indexes whose search takes no filter. */
+    const char *filter_value;
 } GV_SearchOverride;
 
 /** @brief Install @p next as this thread's override and return the previous one for gv_search_override_restore. */
@@ -93,6 +78,19 @@ void gv_search_override_restore(GV_SearchOverride prev);
 size_t gv_search_override_ef(void);
 /** @brief This thread's nprobe override, 0 when none. */
 size_t gv_search_override_nprobe(void);
+/** @brief This thread's whole override. */
+GV_SearchOverride gv_search_override_get(void);
+
+/** Distances computed by this thread's searches. */
+typedef struct GV_SearchWork {
+    uint64_t exact;   /**< On full vectors. */
+    uint64_t coded;   /**< On quantized codes. */
+} GV_SearchWork;
+
+/** @brief Add to this thread's distance counts. */
+void gv_search_work_add(size_t exact, size_t coded);
+/** @brief Return this thread's distance counts and reset them. */
+GV_SearchWork gv_search_work_take(void);
 
 #ifdef __cplusplus
 }

@@ -1,10 +1,6 @@
 /**
  * @file log.c
- * @brief Pluggable failure-logging hook implementation.
- *
- * Dependency-free (stdio/stdarg/pthread/stdlib only). Hook and level globals are
- * guarded by a single mutex; a pthread_once handles one-time init that reads the
- * GV_LOG_LEVEL / GV_LOG_STDERR environment variables.
+ * @brief Failure logging hook; one mutex guards the hook and the level.
  */
 
 #include "core/log.h"
@@ -12,6 +8,24 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+static _Thread_local char tl_error[512];
+
+const char *gv_last_error(void) {
+    return tl_error;
+}
+
+void gv_last_error_clear(void) {
+    tl_error[0] = '\0';
+}
+
+/** @brief Append @p msg to this thread's error text, whole or not at all once something is there. */
+static void last_error_add(const char *msg) {
+    size_t have = strlen(tl_error), room = sizeof(tl_error) - have;
+    if (have == 0) snprintf(tl_error, sizeof(tl_error), "%s", msg);
+    else if (strlen(msg) + 2 < room) snprintf(tl_error + have, room, "; %s", msg);
+}
 
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_log_once = PTHREAD_ONCE_INIT;
@@ -93,12 +107,8 @@ void gv_log_emit(int level, const char *file, int line, const char *fmt, ...) {
     int max_level = g_max_level;
     pthread_mutex_unlock(&g_log_mutex);
 
-    if (hook == NULL) {
-        return;
-    }
-    if (level > max_level) {
-        return;
-    }
+    int wanted = hook != NULL && level <= max_level;
+    if (!wanted && level != GV_LOG_ERROR) return;
 
     char buf[1024];
     va_list ap;
@@ -110,5 +120,6 @@ void gv_log_emit(int level, const char *file, int line, const char *fmt, ...) {
         buf[0] = '\0';
     }
 
-    hook(level, file, line, buf, ctx);
+    if (level == GV_LOG_ERROR) last_error_add(buf);
+    if (wanted) hook(level, file, line, buf, ctx);
 }

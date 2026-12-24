@@ -3,6 +3,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
 #include <process.h>
 #include <stdint.h>
 
@@ -145,6 +146,15 @@ static inline int gv_rename_replace(const char *src, const char *dst) {
 #include <string.h>
 #include <unistd.h>
 #endif
+
+/** fsync the file behind @p f, whose stdio buffer the caller has flushed; 0 on success. */
+static inline int gv_fsync_file(FILE *f) {
+#ifndef _WIN32
+    return fsync(fileno(f));
+#else
+    return _commit(_fileno(f));
+#endif
+}
 
 /** fsync the directory holding @p path so a rename into it is durable; 0 on success or on Windows. */
 static inline int gv_fsync_parent_dir(const char *path) {

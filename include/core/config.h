@@ -2,6 +2,7 @@
 #define GIGAVECTOR_GV_CONFIG_H
 
 #include <limits.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,7 +22,8 @@ typedef enum {
     GV_CPU_FEATURE_AVX2 = 1 << 6,
     GV_CPU_FEATURE_FMA = 1 << 7,
     GV_CPU_FEATURE_AVX512F = 1 << 8,   /**< Set only when AVX-512 F, BW, DQ and VL are all usable. */
-    GV_CPU_FEATURE_NEON = 1 << 9
+    GV_CPU_FEATURE_NEON = 1 << 9,
+    GV_CPU_FEATURE_AVX_VNNI = 1 << 10  /**< VEX-encoded (256-bit) dot products of 8-bit integers. */
 } GV_CPUFeature;
 
 /**
@@ -59,6 +61,9 @@ static inline int gv_cpu_has_avx2_fma(void) {
     const unsigned int need = GV_CPU_FEATURE_AVX2 | GV_CPU_FEATURE_FMA;
     return (gv_cpu_features() & need) == need;
 }
+
+/** @brief Bytes of memory new allocations can use without swapping, within a container's limit; 0 when unknown. */
+size_t gv_mem_available(void);
 
 #ifdef __cplusplus
 }

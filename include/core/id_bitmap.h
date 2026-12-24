@@ -10,17 +10,9 @@ extern "C" {
 
 /**
  * @file id_bitmap.h
- * @brief Compact "Roaring-lite" set of 64-bit ids.
+ * @brief Compact set of 64-bit ids: chunks by high 48 bits, each a sorted array or a bitmap of the low 16.
  *
- * Stores a set of uint64_t ids as a sorted array of chunks, each chunk keyed by
- * the high 48 bits (@c id>>16) and holding a container over the low 16 bits
- * (@c id&0xFFFF). Containers are either a sorted uint16_t array (small
- * cardinality) or a dense 8192-byte bitmap (65536 bits). This gives compact
- * storage plus fast union/intersect for representing posting-list membership so
- * IVF multi-probe can combine candidate sets without materializing every entry.
- *
- * The ADT holds no global/static mutable state and is not internally locked;
- * callers synchronize concurrent access.
+ * Not internally locked; callers synchronize concurrent access.
  */
 typedef struct GV_IdBitmap GV_IdBitmap;
 
@@ -38,6 +30,12 @@ int gv_id_bitmap_remove(GV_IdBitmap *b, uint64_t id);
 
 /** @brief Test membership. Returns 1 if present, else 0. */
 int gv_id_bitmap_contains(const GV_IdBitmap *b, uint64_t id);
+
+/** @brief Copy the membership of ids [@p base, @p base + 4096) into 64 words, @p base a multiple of 4096; returns how many are set. */
+unsigned gv_id_bitmap_window(const GV_IdBitmap *b, uint64_t base, uint64_t out[64]);
+
+/** @brief Smallest id >= @p id in the set, or UINT64_MAX. */
+uint64_t gv_id_bitmap_next(const GV_IdBitmap *b, uint64_t id);
 
 /** @brief Number of ids in the set. */
 uint64_t gv_id_bitmap_cardinality(const GV_IdBitmap *b);
@@ -65,6 +63,25 @@ GV_IdBitmap *gv_id_bitmap_or(const GV_IdBitmap *a, const GV_IdBitmap *b);
 int gv_id_bitmap_iterate(const GV_IdBitmap *b,
                          int (*fn)(uint64_t id, void *ctx), void *ctx);
 
+/** Ids gathered in any order, one bit each; start from {0} and end with gv_id_bits_finish. */
+typedef struct {
+    uint64_t *bits;
+    size_t words;
+} GV_IdBits;
+
+/** @brief Add @p id; 0, or -1 on OOM. */
+int gv_id_bits_add(GV_IdBits *s, uint64_t id);
+/** @brief Add every member of @p b; 0, or -1 on OOM. */
+int gv_id_bits_or(GV_IdBits *s, const GV_IdBitmap *b);
+/** @brief Release @p s and return its ids as a bitmap, NULL on OOM or when @p keep is 0. */
+GV_IdBitmap *gv_id_bits_finish(GV_IdBits *s, int keep);
+
+/** @brief Set bit @p id of the zeroed @p bits for every member below @p nbits. */
+void gv_id_bitmap_to_bits(const GV_IdBitmap *b, uint64_t *bits, size_t nbits);
+
+/** @brief Write up to @p n members spread evenly over the set to @p out, ascending; returns how many. */
+size_t gv_id_bitmap_sample(const GV_IdBitmap *b, size_t n, uint64_t *out);
+
 /**
  * @brief Serialize to a self-contained little-endian byte buffer.
  *
@@ -74,12 +91,9 @@ int gv_id_bitmap_iterate(const GV_IdBitmap *b,
 int gv_id_bitmap_serialize(const GV_IdBitmap *b, uint8_t **out, size_t *out_len);
 
 /**
- * @brief Deserialize a buffer produced by gv_id_bitmap_serialize().
+ * @brief New bitmap from a gv_id_bitmap_serialize() buffer, for the caller to free.
  *
- * Robust against truncated/corrupt input (may parse untrusted on-disk data):
- * every field and length is bounds-checked before use, allocations are capped,
- * and any malformed input yields NULL rather than a crash. Returns a new
- * bitmap the caller must free, or NULL.
+ * Every field is checked before use, so truncated or corrupt input gives NULL.
  */
 GV_IdBitmap *gv_id_bitmap_deserialize(const uint8_t *data, size_t len);
 

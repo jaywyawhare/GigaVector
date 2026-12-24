@@ -16,6 +16,9 @@
 #ifdef __linux__
 #include <sched.h>
 #endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #  define GV_ARCH_X86 1
@@ -85,6 +88,9 @@ unsigned int cpu_detect_features(void) {
     if (eax >= 7) {
         cpuid(7, 0, &eax, &ebx, &ecx, &edx);
         if ((ebx & (1u <<  5)) && avx_os) features |= GV_CPU_FEATURE_AVX2;
+        unsigned int sub = eax, eax1 = 0, b1 = 0, c1 = 0, d1 = 0;
+        if (sub >= 1) cpuid(7, 1, &eax1, &b1, &c1, &d1);
+        if ((eax1 & (1u << 4)) && avx_os) features |= GV_CPU_FEATURE_AVX_VNNI;
         const unsigned int avx512_bits = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
         if ((ebx & avx512_bits) == avx512_bits && osxsave && ((xcr0 & 0xe6u) == 0xe6u))
             features |= GV_CPU_FEATURE_AVX512F;
@@ -111,20 +117,27 @@ static long gv_quota_cpus(long long quota, long long period) {
     return n > 0 ? (long)n : 1;
 }
 
-/** Tightest cgroup v2 cpu.max limit along this process's cgroup path, 0 when none. */
-static long gv_cgroup_v2_cpus(void) {
+/** @brief This process's cgroup v2 path in @p rel, empty when it has none; 0, or -1 without cgroups. */
+static int gv_cgroup_v2_path(char *rel, size_t size) {
     FILE *f = fopen("/proc/self/cgroup", "r");
-    if (!f) return 0;
+    if (!f) return -1;
     char line[4096];
-    char rel[4096] = "";
+    rel[0] = '\0';
     while (fgets(line, sizeof(line), f)) {
         if (strncmp(line, "0::", 3) == 0) {
-            snprintf(rel, sizeof(rel), "%s", line + 3);
+            snprintf(rel, size, "%s", line + 3);
             rel[strcspn(rel, "\n")] = '\0';
             break;
         }
     }
     fclose(f);
+    return 0;
+}
+
+/** Tightest cgroup v2 cpu.max limit along this process's cgroup path, 0 when none. */
+static long gv_cgroup_v2_cpus(void) {
+    char rel[4096];
+    if (gv_cgroup_v2_path(rel, sizeof(rel)) != 0) return 0;
     long best = 0;
     char path[4200];
     for (;;) {
@@ -218,4 +231,65 @@ long gv_get_cpu_count(void) {
     if (n < 1) n = 1;
     __atomic_store_n(&s_cpu_count, n, __ATOMIC_RELAXED);
     return n;
+}
+
+#ifdef __linux__
+/** @brief Value after @p key in the "key value" file at @p path, 0 when absent. */
+static unsigned long long gv_read_key(const char *path, const char *key) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[256];
+    unsigned long long v = 0;
+    size_t n = strlen(key);
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, n) == 0) {
+            v = strtoull(line + n, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return v;
+}
+
+/** @brief Bytes left under the tightest cgroup v2 memory limit, or ULLONG_MAX without one; cached file pages count as free. */
+static unsigned long long gv_cgroup_v2_memory(void) {
+    char rel[4096], path[4200];
+    unsigned long long best = ULLONG_MAX;
+    if (gv_cgroup_v2_path(rel, sizeof(rel)) != 0) return best;
+    for (;;) {
+        long long max = 0, used = 0;
+        snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.max", rel);
+        int limited = gv_read_ll_file(path, &max) == 0;
+        snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.current", rel);
+        if (limited && gv_read_ll_file(path, &used) == 0) {
+            snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.stat", rel);
+            used -= (long long)(gv_read_key(path, "inactive_file ") + gv_read_key(path, "active_file "));
+            unsigned long long left = used < max ? (unsigned long long)(max - (used > 0 ? used : 0)) : 1;
+            if (left < best) best = left;
+        }
+        char *slash = strrchr(rel, '/');
+        if (!slash) break;
+        *slash = '\0';
+    }
+    return best;
+}
+#endif
+
+size_t gv_mem_available(void) {
+#if defined(__linux__)
+    unsigned long long kb = gv_read_key("/proc/meminfo", "MemAvailable:"), limit = gv_cgroup_v2_memory();
+    if (kb == 0) return limit == ULLONG_MAX ? 0 : (size_t)limit;
+    return (size_t)(kb * 1024 < limit ? kb * 1024 : limit);
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    return GlobalMemoryStatusEx(&st) ? (size_t)st.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &n) != KERN_SUCCESS) return 0;
+    return ((size_t)vm.free_count + vm.inactive_count + vm.purgeable_count) * (size_t)vm_page_size;
+#else
+    return 0;
+#endif
 }

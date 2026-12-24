@@ -152,7 +152,7 @@ char *gv_prop_to_string(GV_PropValue v)
         snprintf(buf, sizeof(buf), "%" PRId64, v.as.i);
         return gv_strdup(buf);
     case GV_PROP_FLOAT64:
-        gv_snprintf_c(buf, sizeof(buf), "%g", v.as.f);
+        gv_fmt_double_short(buf, sizeof(buf), v.as.f);
         return gv_strdup(buf);
     case GV_PROP_BOOL:
         return gv_strdup(v.as.b ? "true" : "false");
