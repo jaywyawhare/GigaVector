@@ -29,6 +29,7 @@
 #define GV_SCAN_BLOCK_FLOATS 12288u
 #define GV_SCAN_AHEAD 512
 #define GV_SCAN_TASK_ROWS 1024u
+#define GV_SCAN_HEAP_BYTES ((size_t)64 << 20)  /**< Most memory the heaps of one batch scan take. */
 #define GV_SCAN_GROUP 256u
 
 static GV_Vector db_query_view(const GV_Database *db, const float *q) {
@@ -638,9 +639,13 @@ int db_search_scan_locked(const GV_Database *db, const float *queries, size_t nq
         db_plan_free(&p);
         return 1;
     }
-    size_t lanes = (size_t)gv_get_cpu_count() * 4;
+    size_t depth = k < p.soa->count ? k : p.soa->count + 1;
+    size_t heaps = GV_SCAN_HEAP_BYTES / sizeof(DbScanItem) / depth, lanes = (size_t)gv_get_cpu_count() * 4;
+    if (heaps == 0) heaps = 1;
+    if (lanes > heaps) lanes = heaps;
+    size_t group = heaps / lanes < GV_SCAN_GROUP ? heaps / lanes : GV_SCAN_GROUP;
     for (size_t at = 0, n; at < nq && rc == 0; at += n) {
-        n = nq - at < GV_SCAN_GROUP ? nq - at : GV_SCAN_GROUP;
+        n = nq - at < group ? nq - at : group;
         rc = db_exact_scan(&p, queries + at * db->dimension, n, k, 0, 0.0f, lanes, out + at * k, counts + at);
         for (size_t i = at; i < at + n && rc == 0; i++) {
             if (db_materialize(&p, out + i * k, counts[i]) < 0) rc = -1;
