@@ -5,6 +5,7 @@
 #include "storage/database.h"
 #include "specialized/agent.h"
 #include "../test_tmp.h"
+#include "../../src/specialized/agent.c"
 
 #define ASSERT(cond, msg)         \
     do {                          \
@@ -157,6 +158,35 @@ static int test_agent_schema_hint_null(void) {
     return 0;
 }
 
+static int test_agent_schema_hint_keeps_override(void) {
+    GV_Database *db = create_test_db();
+    ASSERT(db != NULL, "database creation");
+
+    char override[] = "Answer only about ships.";
+    GV_AgentConfig config = {0};
+    config.agent_type = GV_AGENT_QUERY;
+    config.llm_provider = "openai";
+    config.api_key = "sk-test123456789012345678901234567890";
+    config.model = "test-model";
+    config.system_prompt_override = override;
+    GV_Agent *agent = agent_create(db, &config);
+    ASSERT(agent != NULL, "agent creation");
+    memset(override, 'x', sizeof(override) - 1);
+
+    const char *hints[] = {"{\"fields\": [\"hull\"]}", "{\"fields\": [\"mast\"]}"};
+    for (int i = 0; i < 2; i++) {
+        agent_set_schema_hint(agent, hints[i]);
+        ASSERT(strncmp(agent->system_prompt, "Answer only about ships.", 24) == 0, "override kept");
+        ASSERT(strstr(agent->system_prompt, hints[i]) != NULL, "schema described");
+    }
+    ASSERT(strstr(agent->system_prompt, hints[0]) == NULL, "old schema dropped");
+
+    agent_destroy(agent);
+    db_close(db);
+    gv_test_remove_db(test_db);
+    return 0;
+}
+
 static int test_agent_all_types_no_llm(void) {
     GV_Database *db = create_test_db();
     ASSERT(db != NULL, "database creation");
@@ -222,6 +252,7 @@ int main(void) {
         {"test_agent_result_structure",    test_agent_result_structure},
         {"test_agent_type_enums",          test_agent_type_enums},
         {"test_agent_schema_hint_null",    test_agent_schema_hint_null},
+        {"test_agent_schema_hint_keeps_override", test_agent_schema_hint_keeps_override},
         {"test_agent_all_types_no_llm",    test_agent_all_types_no_llm},
         {"test_agent_create_google_provider", test_agent_create_google_provider},
     };

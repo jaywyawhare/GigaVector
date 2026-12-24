@@ -46,6 +46,7 @@ struct GV_Agent {
     GV_EmbeddingService *embed_svc;
     char *schema_json;
     char *system_prompt;
+    char *prompt_override;
     float temperature;
     int max_retries;
     pthread_mutex_t mutex;
@@ -452,9 +453,16 @@ GV_Agent *agent_create(const void *db, const GV_AgentConfig *config) {
     agent->schema_json = NULL;
     agent->embed_svc = NULL;
 
-    agent->system_prompt = build_system_prompt(agent->type, config->system_prompt_override,
+    agent->prompt_override = gv_dup_cstr(config->system_prompt_override);
+    if (config->system_prompt_override != NULL && agent->prompt_override == NULL) {
+        llm_destroy(agent->llm);
+        gv_free(agent);
+        return NULL;
+    }
+    agent->system_prompt = build_system_prompt(agent->type, agent->prompt_override,
                                                NULL, agent->db);
     if (agent->system_prompt == NULL) {
+        gv_free(agent->prompt_override);
         llm_destroy(agent->llm);
         gv_free(agent);
         return NULL;
@@ -462,6 +470,7 @@ GV_Agent *agent_create(const void *db, const GV_AgentConfig *config) {
 
     if (pthread_mutex_init(&agent->mutex, NULL) != 0) {
         gv_free(agent->system_prompt);
+        gv_free(agent->prompt_override);
         llm_destroy(agent->llm);
         gv_free(agent);
         return NULL;
@@ -469,6 +478,7 @@ GV_Agent *agent_create(const void *db, const GV_AgentConfig *config) {
     if (pthread_mutex_init(&agent->llm_mutex, NULL) != 0) {
         pthread_mutex_destroy(&agent->mutex);
         gv_free(agent->system_prompt);
+        gv_free(agent->prompt_override);
         llm_destroy(agent->llm);
         gv_free(agent);
         return NULL;
@@ -484,6 +494,7 @@ void agent_destroy(GV_Agent *agent) {
     pthread_mutex_destroy(&agent->llm_mutex);
     llm_destroy(agent->llm);
     gv_free(agent->system_prompt);
+    gv_free(agent->prompt_override);
     gv_free(agent->schema_json);
     gv_free(agent);
 }
@@ -497,7 +508,7 @@ void agent_set_schema_hint(GV_Agent *agent, const char *schema_json) {
     agent->schema_json = gv_dup_cstr(schema_json);
 
     gv_free(agent->system_prompt);
-    agent->system_prompt = build_system_prompt(agent->type, NULL,
+    agent->system_prompt = build_system_prompt(agent->type, agent->prompt_override,
                                                agent->schema_json, agent->db);
 
     pthread_mutex_unlock(&agent->mutex);

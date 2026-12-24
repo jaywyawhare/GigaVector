@@ -152,7 +152,7 @@ void agent_free_result(GV_AgentResult *result);
 /**
  * @brief Describe the metadata fields (names, types, example values) in the system prompt.
  *
- * Rebuilds the prompt, dropping any system_prompt_override.
+ * Rebuilds the prompt, keeping any system_prompt_override.
  *
  * @param agent       Agent handle; must be non-NULL.
  * @param schema_json JSON text, for example {"fields": [{"name": "category", "type": "string"}]}; copied.
