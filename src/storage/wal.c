@@ -51,6 +51,8 @@
 #define GV_WAL_MAX_META 65536u
 #define GV_WAL_MAX_STR (1024u * 1024u)
 #define GV_WAL_MAX_RECORD ((uint64_t)1 << 31)
+#define GV_WAL_WINDOW ((size_t)1 << 20)
+#define GV_WAL_WINDOW_AHEAD ((size_t)1 << 16)
 
 struct GV_WAL {
     FILE *file;
@@ -564,24 +566,48 @@ static int wal_read_header(FILE *f, size_t expected_dimension, uint32_t expected
     return 0;
 }
 
-static int wal_record_extent(FILE *f, uint64_t start, uint64_t end, uint32_t expected_dim,
-                             int has_crc, uint64_t *len);
+/** The stretch of a log in RAM while its records up to @p end are walked. */
+typedef struct {
+    FILE *f;
+    uint64_t end;
+    uint64_t at;
+    size_t have;
+    size_t cap;
+    uint8_t *buf;
+    int failed;     /**< Bytes that should be there could not be read. */
+} WalWindow;
 
-/** @brief Read the record at @p pos into a fresh buffer and check its CRC; 0 when intact. */
-static int wal_record_intact(FILE *f, uint64_t pos, uint64_t end, uint32_t dim, int has_crc,
-                             uint64_t *len) {
-    if (wal_record_extent(f, pos, end, dim, has_crc, len) != 0) return -1;
+/** @brief The @p n bytes at offset @p pos, valid until the next call; NULL past the end or on a failed read. */
+static const uint8_t *wal_window(WalWindow *w, uint64_t pos, uint64_t n) {
+    if (pos >= w->at && pos - w->at <= w->have && n <= w->have - (pos - w->at)) return w->buf + (pos - w->at);
+    if (pos > w->end || n > w->end - pos) return NULL;
+    uint64_t want = n > GV_WAL_WINDOW ? n : GV_WAL_WINDOW;
+    if (want > w->end - pos) want = w->end - pos;
+    w->have = 0;
+    w->failed = 1;
+    if (want > w->cap) {
+        uint8_t *buf = (uint8_t *)gv_realloc(w->buf, (size_t)want);
+        if (buf == NULL) return NULL;
+        w->buf = buf;
+        w->cap = (size_t)want;
+    }
+    if (wal_fseek(w->f, (long long)pos, SEEK_SET) != 0 || fread(w->buf, 1, (size_t)want, w->f) != (size_t)want) return NULL;
+    w->failed = 0;
+    w->at = pos;
+    w->have = (size_t)want;
+    return w->buf;
+}
+
+static int wal_record_extent(WalWindow *w, uint64_t start, uint32_t expected_dim, int has_crc, uint64_t *len);
+
+/** @brief Measure the record at @p pos and check its CRC; 0 when intact. */
+static int wal_record_intact(WalWindow *w, uint64_t pos, uint32_t dim, int has_crc, uint64_t *len) {
+    if (wal_record_extent(w, pos, dim, has_crc, len) != 0) return -1;
     if (!has_crc) return 0;
     if (*len < 5 || *len > GV_WAL_MAX_RECORD) return -1;
-    uint8_t *buf = (uint8_t *)gv_alloc((size_t)*len);
-    if (buf == NULL) return -1;
-    int rc = (wal_fseek(f, (long long)pos, SEEK_SET) == 0 && fread(buf, 1, (size_t)*len, f) == (size_t)*len) ? 0 : -1;
-    if (rc == 0) {
-        size_t body = (size_t)*len - 4;
-        if (gv_crc32(buf, body) != gv_get_u32(buf + body)) rc = -1;
-    }
-    gv_free(buf);
-    return rc;
+    const uint8_t *rec = wal_window(w, pos, *len);
+    size_t body = (size_t)*len - 4;
+    return rec != NULL && gv_crc32(rec, body) == gv_get_u32(rec + body) ? 0 : -1;
 }
 
 /** @brief Cut a v6 log after its intact records; -1 when a bad record precedes the durable mark. */
@@ -590,9 +616,10 @@ static int wal_settle_tail(FILE *f, uint32_t version, size_t dimension, uint64_t
     long long fend = wal_ftell(f);
     if (fend < 0) return -1;
     uint64_t pos = wal_header_size(version), len = 0;
-    while (pos < (uint64_t)fend &&
-           wal_record_intact(f, pos, (uint64_t)fend, (uint32_t)dimension, 1, &len) == 0)
-        pos += len;
+    WalWindow w = { .f = f, .end = (uint64_t)fend };
+    while (pos < w.end && wal_record_intact(&w, pos, (uint32_t)dimension, 1, &len) == 0) pos += len;
+    gv_free(w.buf);
+    if (w.failed) return -1;
     if (pos < (uint64_t)fend && pos < durable) {
         GV_LOG_ERROR("WAL: bad record at offset %llu inside the durable prefix", (unsigned long long)pos);
         return -1;
@@ -985,26 +1012,28 @@ int wal_rollback(GV_WAL *wal, uint64_t mark) {
 }
 
 typedef struct {
-    FILE *f;
+    WalWindow *w;
     uint64_t pos;
-    uint64_t end;
 } WalCur;
 
 static int wc_u32(WalCur *c, uint32_t *v) {
-    if (c->end - c->pos < 4 || read_u32(c->f, v) != 0) return 1;
+    const uint8_t *at = wal_window(c->w, c->pos, 4);
+    if (at == NULL) return 1;
+    *v = gv_get_u32(at);
     c->pos += 4;
     return 0;
 }
 
 static int wc_u64(WalCur *c, uint64_t *v) {
-    if (c->end - c->pos < 8 || read_u64(c->f, v) != 0) return 1;
+    const uint8_t *at = wal_window(c->w, c->pos, 8);
+    if (at == NULL) return 1;
+    *v = gv_get_u64(at);
     c->pos += 8;
     return 0;
 }
 
 static int wc_skip(WalCur *c, uint64_t n) {
-    if (c->end - c->pos < n) return 1;
-    if (n > 0 && wal_fseek(c->f, (long long)(c->pos + n), SEEK_SET) != 0) return 1;
+    if (c->w->end - c->pos < n) return 1;
     c->pos += n;
     return 0;
 }
@@ -1047,19 +1076,17 @@ static int wc_sparse_body(WalCur *c, uint32_t expected_dim) {
 }
 
 /**
- * @brief Measure the record starting at the cursor without interpreting it.
+ * @brief Measure the record at @p start without interpreting it.
  * @return 0 with *len set; 1 when it runs past EOF (torn); -1 when invalid
  *         (*len = bytes examined so far).
  */
-static int wal_record_extent(FILE *f, uint64_t start, uint64_t end, uint32_t expected_dim,
-                             int has_crc, uint64_t *len) {
-    WalCur c = { f, start, end };
+static int wal_record_extent(WalWindow *w, uint64_t start, uint32_t expected_dim, int has_crc, uint64_t *len) {
+    WalCur c = { w, start + 1 };
     *len = 0;
-    if (wal_fseek(f, (long long)start, SEEK_SET) != 0) return -1;
-    if (end - start < 1) return 1;
-    uint8_t type = 0;
-    if (read_u8(f, &type) != 0) return 1;
-    c.pos++;
+    uint64_t left = w->end - start;
+    const uint8_t *head = wal_window(w, start, left < GV_WAL_WINDOW_AHEAD ? left : GV_WAL_WINDOW_AHEAD);
+    if (left < 1 || head == NULL) return 1;
+    uint8_t type = head[0];
     int rc = 0;
     uint64_t u64 = 0;
     uint32_t u32 = 0;
@@ -1402,11 +1429,17 @@ int wal_replay_segment(const char *path, size_t expected_dimension, const GV_WAL
     uint64_t end = (uint64_t)fend;
     uint64_t pos = wal_header_size(version);
 
+    WalWindow w = { .f = f, .end = end };
+
     int result = 0;
     while (pos < end) {
         uint64_t len = 0;
-        int ext = wal_record_extent(f, pos, end, (uint32_t)expected_dimension, has_crc, &len);
+        int ext = wal_record_extent(&w, pos, (uint32_t)expected_dimension, has_crc, &len);
         int past = version >= 6 && pos >= durable;
+        if (w.failed) {
+            result = -1;
+            break;
+        }
         if (ext == 1 || (ext < 0 && (pos + len >= end || past))) {
             wal_drop_tail(f, pos);
             break;
@@ -1416,17 +1449,14 @@ int wal_replay_segment(const char *path, size_t expected_dimension, const GV_WAL
             result = -1;
             break;
         }
-        uint8_t *buf = (uint8_t *)gv_alloc((size_t)len);
-        if (buf == NULL || wal_fseek(f, (long long)pos, SEEK_SET) != 0 ||
-            fread(buf, 1, (size_t)len, f) != (size_t)len) {
-            gv_free(buf);
+        const uint8_t *rec = wal_window(&w, pos, len);
+        if (rec == NULL) {
             result = -1;
             break;
         }
         size_t arena_mark = gv_tls_arena_mark();
-        int prc = wal_apply_record_ops(buf, (size_t)len, has_crc, expected_dimension, ops, ctx);
+        int prc = wal_apply_record_ops(rec, (size_t)len, has_crc, expected_dimension, ops, ctx);
         gv_tls_arena_rewind(arena_mark);
-        gv_free(buf);
         if (prc == -1) {
             if (pos + len == end || past) {
                 wal_drop_tail(f, pos);
@@ -1443,6 +1473,7 @@ int wal_replay_segment(const char *path, size_t expected_dimension, const GV_WAL
         }
         pos += len;
     }
+    gv_free(w.buf);
     fclose(f);
     if (end_out) *end_out = pos;
     return result;
@@ -1726,7 +1757,9 @@ static FILE *wal_open_records(const char *path, int *has_crc, uint64_t *start, u
 /** @brief Count the records from @p *pos, which moves behind the last good one. */
 static uint64_t wal_count_records(FILE *f, uint64_t *pos, uint64_t end, int has_crc) {
     uint64_t n = 0, len = 0;
-    for (; *pos < end && wal_record_extent(f, *pos, end, 0, has_crc, &len) == 0; *pos += len) n++;
+    WalWindow w = { .f = f, .end = end };
+    for (; *pos < end && wal_record_extent(&w, *pos, 0, has_crc, &len) == 0; *pos += len) n++;
+    gv_free(w.buf);
     return n;
 }
 
@@ -1973,12 +2006,14 @@ static void wal_index_build_locked(GV_WAL *wal) {
     if (!f) return;
     if (end > wal->bytes) end = wal->bytes;
     wal->index_built = 1;
+    WalWindow w = { .f = f, .end = end };
     while (wal->index_built && pos < end) {
         uint64_t len = 0;
-        if (wal_record_extent(f, pos, end, 0, has_crc, &len) != 0) break;
+        if (wal_record_extent(&w, pos, 0, has_crc, &len) != 0) break;
         wal_index_push_locked(wal, pos);
         pos += len;
     }
+    gv_free(w.buf);
     fclose(f);
 }
 
@@ -2055,19 +2090,18 @@ int wal_read_entry_at(const char *path, uint64_t entry_index, uint8_t *out_type,
     if (!f) return -1;
 
     if (!indexed) {
-        for (uint64_t idx = 0;; idx++) {
-            uint64_t rlen = 0;
-            if (pos >= end || wal_record_extent(f, pos, end, 0, has_crc, &rlen) != 0) {
-                fclose(f);
-                return -1;
-            }
-            if (idx == entry_index) {
-                offset = pos;
-                len = (size_t)rlen;
+        WalWindow w = { .f = f, .end = end };
+        uint64_t rlen = 0;
+        for (uint64_t idx = 0; idx <= entry_index; idx++) {
+            offset = pos;
+            if (pos >= end || wal_record_extent(&w, pos, 0, has_crc, &rlen) != 0) {
+                rlen = 0;
                 break;
             }
             pos += rlen;
         }
+        gv_free(w.buf);
+        len = (size_t)rlen;
     }
     if (len == 0 || wal_fseek(f, (long long)offset, SEEK_SET) != 0) {
         fclose(f);

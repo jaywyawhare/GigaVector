@@ -637,8 +637,51 @@ static int test_wal_prealloc_recovery(void) {
 }
 #endif
 
+/** @brief Sum each replayed row and the length of its first metadata value. */
+static int on_insert_sum_cb(void *ctx, const float *data, size_t dimension, const char *const *keys,
+                            const char *const *values, size_t count) {
+    double *sum = (double *)ctx;
+    (void)keys;
+    for (size_t i = 0; i < dimension; i++) *sum += data[i];
+    if (count > 0) *sum += (double)strlen(values[0]);
+    return 0;
+}
+
+/** @brief Records that straddle, fill and exceed the 1 MiB read window all replay, and the log still takes appends. */
+static int test_wal_replay_large(void) {
+    char p[256];
+    if (gv_test_make_temp_path(p, sizeof(p), "gv_wal_large", ".wal") != 0) return 0;
+    enum { DIM = 16, ROWS = 6000, LONG = 1000000 };
+    char *text = (char *)malloc(LONG + 1);
+    ASSERT(text != NULL, "alloc");
+    memset(text, 'x', LONG);
+    text[LONG] = '\0';
+    double want = 0.0, got = 0.0;
+    for (int part = 0; part < 2; part++) {
+        GV_WAL *wal = wal_open(p, DIM, GV_INDEX_TYPE_FLAT);
+        ASSERT(wal != NULL, "open");
+        for (int i = 0; i < ROWS; i++) {
+            float v[DIM];
+            for (int j = 0; j < DIM; j++) want += v[j] = (float)((i * 7 + j + part) % 101);
+            const char *keys[] = {"a", "b", "c"}, *values[] = {text, text, text};
+            size_t pairs = i % 2500 == 17 ? 3 : 0;
+            if (pairs > 0) want += LONG;
+            ASSERT(wal_append_insert_rich_deferred(wal, v, DIM, keys, values, pairs) >= 0, "append");
+        }
+        ASSERT(wal_fsync_deferred(wal) == 0, "sync");
+        wal_close(wal);
+    }
+    ASSERT(wal_count_entries(p) == 2 * ROWS, "every record is counted");
+    ASSERT(wal_replay_rich(p, DIM, on_insert_sum_cb, NULL, NULL, NULL, &got, GV_INDEX_TYPE_FLAT) == 0, "replay");
+    ASSERT(got == want, "every value comes back");
+    free(text);
+    remove(p);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
+    rc |= test_wal_replay_large();
     rc |= test_wal_open_close();
     rc |= test_wal_append_insert();
     rc |= test_wal_append_insert_rich();
