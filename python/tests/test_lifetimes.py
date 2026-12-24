@@ -377,5 +377,36 @@ class TestReplication(LifetimeCase):
         """))
 
 
+class TestBorrowedHandles(LifetimeCase):
+    def test_namespace_database(self) -> None:
+        self.survive("""
+            mgr = gv.NamespaceManager()
+            mgr.create(gv.NamespaceConfig(name="a", dimension=3, index_type=gv.NSIndexType.FLAT)).close()
+            db = mgr.get("a").database()
+            gc.collect()
+            mgr.delete("a")
+            db.add_vector([1.0, 0.0, 0.0])
+            assert db.count == 1
+            mgr.close()
+            refused(db.add_vector, [1.0, 0.0, 0.0])
+        """)
+
+    def test_cluster_shard_manager(self) -> None:
+        self.survive("""
+            shards = gv.Cluster(gv.ClusterConfig(node_id="a", listen_address="127.0.0.1:0")).get_shard_manager()
+            gc.collect()
+            shards.add_shard(0, "here")
+            assert [s.shard_id for s in shards.list_shards()] == [0]
+        """)
+
+    def test_cluster_closed(self) -> None:
+        self.survive("""
+            cluster = gv.Cluster(gv.ClusterConfig(node_id="a", listen_address="127.0.0.1:0"))
+            shards = cluster.get_shard_manager()
+            cluster.close()
+            refused(shards.list_shards)
+        """)
+
+
 if __name__ == "__main__":
     unittest.main()

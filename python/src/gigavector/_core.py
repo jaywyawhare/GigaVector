@@ -4470,6 +4470,7 @@ class Cluster(_Closeable):
 
     def close(self) -> None:
         if not self._closed and self._cluster != ffi.NULL:
+            _close_dependents(self)
             lib.gv_cluster_destroy(self._cluster)
             self._cluster = ffi.NULL
             self._closed = True
@@ -4547,6 +4548,7 @@ class Cluster(_Closeable):
         sm._mgr = mgr
         sm._closed = False
         sm._owned = False
+        _depend(sm, "cluster", self)
         return sm
 
     def __del__(self) -> None:
@@ -4607,6 +4609,7 @@ class Namespace(_Closeable):
         """Release the reference taken by NamespaceManager.get()/create()."""
         handle, self._ns = self._ns, ffi.NULL
         if handle != ffi.NULL:
+            _close_dependents(self)
             lib.gv_namespace_release(handle)
             if self._manager is not None:
                 self._manager._handles.discard(self)
@@ -4623,8 +4626,10 @@ class Namespace(_Closeable):
         return self._ns
 
     def database(self) -> Database:
-        """The namespace's database, with the full Database API. Use it only while this handle is open."""
-        return Database.borrow(lib.gv_namespace_get_db(self._handle()), self._dimension)
+        """The namespace's database, with the full Database API. Closing this handle closes it."""
+        db = Database.borrow(lib.gv_namespace_get_db(self._handle()), self._dimension)
+        _depend(db, "namespace", self)
+        return db
 
     def add_vector(self, data: Sequence[float], metadata: dict[str, str] | None = None) -> None:
         if len(data) != self._dimension:
