@@ -366,55 +366,11 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
 
     mgr->term = 1;
 
-    if (pthread_rwlock_init(&mgr->rwlock, NULL) != 0) {
-        gv_free(mgr->node_id);
-        gv_free((char *)mgr->config.secret);
-        gv_free(mgr->leader_id);
-        gv_free(mgr);
-        return NULL;
-    }
-
-    if (pthread_mutex_init(&mgr->election_mutex, NULL) != 0) {
-        pthread_rwlock_destroy(&mgr->rwlock);
-        gv_free(mgr->node_id);
-        gv_free((char *)mgr->config.secret);
-        gv_free(mgr->leader_id);
-        gv_free(mgr);
-        return NULL;
-    }
-
-    if (pthread_cond_init(&mgr->sync_cond, NULL) != 0) {
-        pthread_mutex_destroy(&mgr->election_mutex);
-        pthread_rwlock_destroy(&mgr->rwlock);
-        gv_free(mgr->node_id);
-        gv_free((char *)mgr->config.secret);
-        gv_free(mgr->leader_id);
-        gv_free(mgr);
-        return NULL;
-    }
-
-    if (pthread_mutex_init(&mgr->pin_mutex, NULL) != 0) {
-        pthread_cond_destroy(&mgr->sync_cond);
-        pthread_mutex_destroy(&mgr->election_mutex);
-        pthread_rwlock_destroy(&mgr->rwlock);
-        gv_free(mgr->node_id);
-        gv_free((char *)mgr->config.secret);
-        gv_free(mgr->leader_id);
-        gv_free(mgr);
-        return NULL;
-    }
-
-    if (pthread_cond_init(&mgr->pin_cond, NULL) != 0) {
-        pthread_mutex_destroy(&mgr->pin_mutex);
-        pthread_cond_destroy(&mgr->sync_cond);
-        pthread_mutex_destroy(&mgr->election_mutex);
-        pthread_rwlock_destroy(&mgr->rwlock);
-        gv_free(mgr->node_id);
-        gv_free((char *)mgr->config.secret);
-        gv_free(mgr->leader_id);
-        gv_free(mgr);
-        return NULL;
-    }
+    if (pthread_rwlock_init(&mgr->rwlock, NULL) != 0) goto fail;
+    if (pthread_mutex_init(&mgr->election_mutex, NULL) != 0) goto fail_rwlock;
+    if (pthread_cond_init(&mgr->sync_cond, NULL) != 0) goto fail_election;
+    if (pthread_mutex_init(&mgr->pin_mutex, NULL) != 0) goto fail_sync;
+    if (pthread_cond_init(&mgr->pin_cond, NULL) != 0) goto fail_pin;
 
     pthread_mutex_init(&mgr->raft_mutex, NULL);
     pthread_mutex_init(&mgr->raft_inbox_mutex, NULL);
@@ -424,6 +380,21 @@ GV_ReplicationManager *replication_create(GV_Database *db, const GV_ReplicationC
     if (mgr->role == GV_REPL_LEADER) repl_lead_from_own_log_locked(mgr);
 
     return mgr;
+
+fail_pin:
+    pthread_mutex_destroy(&mgr->pin_mutex);
+fail_sync:
+    pthread_cond_destroy(&mgr->sync_cond);
+fail_election:
+    pthread_mutex_destroy(&mgr->election_mutex);
+fail_rwlock:
+    pthread_rwlock_destroy(&mgr->rwlock);
+fail:
+    gv_free(mgr->node_id);
+    gv_free((char *)mgr->config.secret);
+    gv_free(mgr->leader_id);
+    gv_free(mgr);
+    return NULL;
 }
 
 void replication_destroy(GV_ReplicationManager *mgr) {
