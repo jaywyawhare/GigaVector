@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import gigavector as gv
+from gigavector import _core
 
 
 def setUpModule() -> None:
@@ -81,6 +82,28 @@ class TestTimeTravel(unittest.TestCase):
         self.assertIsNone(mgr.query_at_timestamp(when - 1, 7, 2))
         with self.assertRaises(RuntimeError):
             mgr.query_at_timestamp(when, 7, 0)
+
+
+class TestInferenceEngine(unittest.TestCase):
+    def test_add_after_first_row(self) -> None:
+        answers = [0, 1, -1]
+        real = _core.lib
+
+        class Lib:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def gv_inference_add(self, eng, text, metadata):
+                return answers.pop(0)
+
+        db = gv.Database.open(None, dimension=3, index=gv.IndexType.FLAT)
+        eng = gv.InferenceEngine(db, gv.InferenceConfig(api_key="test-key-1234567890", dimension=3))
+        with mock.patch.object(_core, "lib", Lib()):
+            eng.add("first")
+            eng.add("second")
+            with self.assertRaises(RuntimeError):
+                eng.add("refused")
+        db.close()
 
 
 class TestHybridSearch(unittest.TestCase):

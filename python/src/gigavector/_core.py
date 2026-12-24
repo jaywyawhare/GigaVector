@@ -8153,7 +8153,7 @@ class InferenceEngine(_AutoClose):
             self._eng = ffi.NULL
 
     def add(self, text: str, metadata_json: str = "{}") -> None:
-        if lib.gv_inference_add(self._eng, text.encode(), metadata_json.encode()) != 0:
+        if lib.gv_inference_add(self._eng, text.encode(), metadata_json.encode()) < 0:
             raise RuntimeError("Failed to add text")
 
     def search(self, query_text: str, k: int = 10) -> list[InferenceResult]:
