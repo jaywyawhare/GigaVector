@@ -252,16 +252,9 @@ int grpc_client_search_auth(const char *host, uint16_t port, const char *credent
                             const float *query, size_t dimension, size_t k,
                             int distance_type, GV_GrpcSearchResponse *out,
                             uint32_t timeout_ms) {
-    (void)credential;
-    return grpc_client_search(host, port, query, dimension, k, distance_type, out, timeout_ms);
-}
-
-int grpc_client_search(const char *host, uint16_t port,
-                         const float *query, size_t dimension, size_t k,
-                         int distance_type, GV_GrpcSearchResponse *out,
-                         uint32_t timeout_ms) {
     (void)host;
     (void)port;
+    (void)credential;
     (void)query;
     (void)dimension;
     (void)k;
@@ -1912,14 +1905,6 @@ int grpc_client_search_auth(const char *host, uint16_t port, const char *credent
     return (int)count;
 }
 
-int grpc_client_search(const char *host, uint16_t port,
-                         const float *query, size_t dimension, size_t k,
-                         int distance_type, GV_GrpcSearchResponse *out,
-                         uint32_t timeout_ms) {
-    return grpc_client_search_auth(host, port, NULL, query, dimension, k, distance_type,
-                                   out, timeout_ms);
-}
-
 int grpc_decode_frame(const uint8_t *data, size_t len, size_t max_bytes, GV_GrpcMessage *msg) {
     if (!data || !msg) return GV_GRPC_ERROR_NULL;
     gv_grpc_payload_on_heap = 0;
@@ -1959,3 +1944,11 @@ int grpc_fuzz_dispatch_message(GV_GrpcServer *server, int response_fd,
 }
 
 #endif
+
+int grpc_client_search(const char *host, uint16_t port,
+                         const float *query, size_t dimension, size_t k,
+                         int distance_type, GV_GrpcSearchResponse *out,
+                         uint32_t timeout_ms) {
+    return grpc_client_search_auth(host, port, NULL, query, dimension, k, distance_type,
+                                   out, timeout_ms);
+}
