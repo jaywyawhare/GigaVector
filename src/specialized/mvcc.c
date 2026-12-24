@@ -71,18 +71,6 @@ struct GV_Transaction {
 
 static void txn_free(GV_Transaction *txn);
 
-/**
- * @brief Check whether a given gv_txn_id is present in the active transaction list.
- *
- * Must be called while mgr->mutex is held.
- */
-/**
- * @brief Was @p id active when @p txn took its snapshot?
- *
- * This replaces the live-active-list test for visibility decisions. A NULL txn
- * (the non-transactional gv_mvcc_is_visible path) has no frozen set, and the
- * caller falls back to the live list.
- */
 /** @brief Binary search for @p id in a sorted array of @p n transaction ids. */
 static int mvcc_sorted_contains(const uint64_t *ids, size_t n, uint64_t id)
 {
@@ -103,12 +91,14 @@ static int mvcc_cmp_u64(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/** @brief 1 when @p id was active as @p txn took its snapshot; 0 for a NULL @p txn, which has no frozen set. */
 static int mvcc_in_snapshot(const GV_Transaction *txn, uint64_t id)
 {
     if (!txn || !txn->snapshot_active) return 0;
     return mvcc_sorted_contains(txn->snapshot_active, txn->snapshot_active_count, id);
 }
 
+/** @brief 1 when @p gv_txn_id is in the live active list; the caller holds mgr->mutex. */
 static int mvcc_is_active(const GV_MVCCManager *mgr, uint64_t gv_txn_id)
 {
     const GV_TxnEntry *e = mgr->active_txns;
@@ -139,19 +129,9 @@ static void mvcc_remove_active(GV_MVCCManager *mgr, uint64_t gv_txn_id)
     }
 }
 
-/**
- * @brief Determine the minimum snapshot_txn_id across all active transactions.
- *
- * This is the "low-water mark": any version deleted by a committed txn whose
- * gv_txn_id is below this value is invisible to every active transaction, and can
- * be garbage-collected.
- *
- * Must be called while mgr->mutex is held.
- * Returns UINT64_MAX if there are no active transactions.
- */
+/** @brief Smallest active transaction id, UINT64_MAX when none is active; the caller holds mgr->mutex. */
 static uint64_t mvcc_min_active_snapshot(const GV_MVCCManager *mgr)
 {
-    (void)mgr;
     uint64_t min_id = UINT64_MAX;
     const GV_TxnEntry *e = mgr->active_txns;
     while (e) {
@@ -223,25 +203,10 @@ static int idx_array_push(size_t **arr, size_t *count, size_t *capacity, size_t 
 }
 
 /**
- * @brief Internal visibility check (does not lock; caller must hold mutex or
- *        ensure consistency by other means).
+ * @brief 1 when @p ver is visible to transaction @p reader_txn at @p snapshot; the caller holds mgr->mutex.
  *
- * A version is visible to a reader whose snapshot is @p snapshot_id when:
- *   1. create_txn <= snapshot_id  (version was created at or before the snapshot)
- *   2. create_txn is committed    (not active, not aborted)
- *   3. delete_txn == 0            (never deleted)
- *      OR delete_txn > snapshot_id  (deleted after the snapshot)
- *      OR delete_txn is NOT committed (pending delete from another txn)
- *
- * Additionally, a transaction can always see its own uncommitted writes:
- *   - If create_txn == reader_txn_id, it is visible (own insert).
- *   - If delete_txn == reader_txn_id, it is NOT visible (own pending delete).
- *
- * @param mgr        The MVCC manager.
- * @param ver        The version to test.
- * @param reader_txn The transaction ID of the reader.
- * @param snapshot   The snapshot_txn_id of the reader.
- * @return 1 if visible, 0 otherwise.
+ * Own writes are visible and own deletes are not. Otherwise the create must be committed at or before
+ * the snapshot, and any delete must be uncommitted or later than it.
  */
 static int mvcc_version_visible(const GV_MVCCManager *mgr,
                                 const GV_MVCCVersion *ver,

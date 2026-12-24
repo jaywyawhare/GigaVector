@@ -43,11 +43,7 @@ GV_QueryOptimizer *optimizer_create(void);
  */
 void optimizer_destroy(GV_QueryOptimizer *opt);
 
-/**
- * @brief Perform the operation.
- *
- * @param stats Output statistics structure.
- */
+/** @brief Copy the collection statistics used for planning. */
 void optimizer_update_stats(GV_QueryOptimizer *opt, const GV_CollectionStats *stats);
 
 int optimizer_plan(const GV_QueryOptimizer *opt, size_t k,
@@ -57,17 +53,9 @@ int optimizer_plan(const GV_QueryOptimizer *opt, size_t k,
 void optimizer_record_result(GV_QueryOptimizer *opt, const GV_QueryPlan *plan,
                                  uint64_t actual_latency_us, double actual_recall);
 
-/**
- * @brief Perform the operation.
- *
- * @return Count value.
- */
+/** @brief Recommended HNSW ef_search for @p k results. */
 size_t optimizer_recommend_ef_search(const GV_QueryOptimizer *opt, size_t k);
-/**
- * @brief Perform the operation.
- *
- * @return Count value.
- */
+/** @brief Recommended number of IVF lists to probe. */
 size_t optimizer_recommend_nprobe(const GV_QueryOptimizer *opt, size_t k);
 
 #ifdef __cplusplus

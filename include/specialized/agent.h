@@ -150,30 +150,12 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
 void agent_free_result(GV_AgentResult *result);
 
 /**
- * @brief Provide a schema hint to the agent.
+ * @brief Describe the metadata fields (names, types, example values) in the system prompt.
  *
- * The schema JSON describes available metadata fields (names, types, example
- * values).  This information is included in the system prompt so the LLM can
- * generate correct filter expressions and understand the data layout.
- *
- * Example schema_json:
- * @code
- * {
- *   "fields": [
- *     {"name": "category", "type": "string", "examples": ["news", "sports"]},
- *     {"name": "score",    "type": "float",  "range": [0.0, 1.0]}
- *   ]
- * }
- * @endcode
+ * Rebuilds the prompt, dropping any system_prompt_override.
  *
  * @param agent       Agent handle; must be non-NULL.
- * @param schema_json JSON string describing metadata fields; must be non-NULL.
- *                    The string is copied internally.
- */
-/**
- * @brief Set a value.
- *
-
+ * @param schema_json JSON text, for example {"fields": [{"name": "category", "type": "string"}]}; copied.
  */
 void agent_set_schema_hint(GV_Agent *agent, const char *schema_json);
 

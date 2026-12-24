@@ -224,7 +224,6 @@ void optimizer_record_result(GV_QueryOptimizer *opt, const GV_QueryPlan *plan,
     if (!opt || !plan)
         return;
 
-    (void)plan;
 
     double alpha = opt->ema_alpha;
 

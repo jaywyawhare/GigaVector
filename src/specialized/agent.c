@@ -30,9 +30,7 @@
 #include "multimodal/embedding.h"
 #include "storage/soa_storage.h"
 
-#define AGENT_MAX_PROMPT_SIZE      (16 * 1024)
 #define AGENT_MAX_USER_MSG_SIZE    (8 * 1024)
-#define AGENT_MAX_FILTER_SIZE      1024
 #define AGENT_MAX_RESPONSE_TEXT    4096
 #define AGENT_DEFAULT_MODEL            "gpt-4o-mini"
 #define AGENT_DEFAULT_MODEL_GOOGLE     "gemini-2.5-flash"
@@ -312,6 +310,104 @@ static const char *json_get_string_or_null(const GV_JsonValue *obj, const char *
     return gv_json_get_string(val);
 }
 
+/** @brief Ask the LLM for a JSON object, keeping its text and filter on @p result; NULL with the error set on failure. */
+static GV_JsonValue *agent_ask(GV_Agent *agent, const char *user_msg, GV_AgentResult *result) {
+    char *llm_response = llm_call_with_retry(agent, user_msg);
+    if (llm_response == NULL) {
+        result_error(result, "LLM call failed after retries");
+        return NULL;
+    }
+    GV_JsonError json_err;
+    GV_JsonValue *root = gv_json_parse(llm_response, &json_err);
+    if (root == NULL) {
+        result_error(result, "failed to parse LLM JSON response: %s", gv_json_error_string(json_err));
+        gv_free(llm_response);
+        return NULL;
+    }
+    result->response_text = llm_response;
+    const char *filter_str = json_get_string_or_null(root, "filter");
+    if (filter_str != NULL) result->generated_filter = gv_dup_cstr(filter_str);
+    return root;
+}
+
+/** @brief Embed the reply's search_text or read its search_vector (caller frees); NULL with the error set on failure. */
+static float *agent_query_vector(GV_Agent *agent, const GV_JsonValue *root, GV_AgentResult *result) {
+    const size_t dimension = agent->db->dimension;
+    const char *search_text = json_get_string_or_null(root, "search_text");
+    float *query_vec = NULL;
+    size_t embed_dim = 0;
+
+    if (search_text != NULL && agent->embed_svc != NULL) {
+        if (agent_embed(agent, search_text, &embed_dim, &query_vec) != 0 || query_vec == NULL) {
+            result_error(result, "embedding generation failed for search text");
+            return NULL;
+        }
+    } else {
+        GV_JsonValue *vec_val = gv_json_object_get(root, "search_vector");
+        if (vec_val != NULL && gv_json_is_array(vec_val) && dimension > 0 &&
+            gv_json_array_length(vec_val) == dimension) {
+            query_vec = (float *)gv_alloc(dimension * sizeof(float));
+        }
+        if (query_vec != NULL) {
+            embed_dim = dimension;
+            for (size_t i = 0; i < dimension; i++) {
+                GV_JsonValue *elem = gv_json_array_get(vec_val, i);
+                double v = 0.0;
+                if (elem && gv_json_is_number(elem)) {
+                    gv_json_get_number(elem, &v);
+                }
+                query_vec[i] = (float)v;
+            }
+        }
+    }
+
+    if (query_vec == NULL || embed_dim != dimension) {
+        gv_free(query_vec);
+        result_error(result, "could not obtain a valid query vector from LLM response");
+        return NULL;
+    }
+    return query_vec;
+}
+
+/** @brief Top @p k of the database under the result's filter, @p query_vec is freed; -1 with the error set on failure. */
+static int agent_search(GV_Agent *agent, GV_AgentResult *result, float *query_vec, size_t k,
+                        GV_DistanceType dist_type, GV_SearchResult **out) {
+    GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(k, sizeof(GV_SearchResult));
+    if (sr == NULL) {
+        gv_free(query_vec);
+        result_error(result, "memory allocation failed for search results");
+        return -1;
+    }
+    int found = result->generated_filter != NULL
+                    ? db_search_ids_with_filter_expr(agent->db, query_vec, k, sr, dist_type,
+                                                     result->generated_filter)
+                    : db_search_ids(agent->db, query_vec, k, sr, dist_type);
+    gv_free(query_vec);
+    if (found < 0) {
+        gv_free(sr);
+        result_error(result, "database search failed");
+        return -1;
+    }
+    *out = sr;
+    return found;
+}
+
+/** @brief Allocate room for @p n result rows; -1 with the error set on failure. */
+static int agent_result_reserve(GV_AgentResult *result, size_t n) {
+    result->result_indices = (size_t *)gv_alloc(n * sizeof(size_t));
+    result->result_distances = (float *)gv_alloc(n * sizeof(float));
+    if (n > 0 && (result->result_indices == NULL || result->result_distances == NULL)) {
+        gv_free(result->result_indices);
+        result->result_indices = NULL;
+        gv_free(result->result_distances);
+        result->result_distances = NULL;
+        result_error(result, "memory allocation failed");
+        return -1;
+    }
+    result->result_count = n;
+    return 0;
+}
+
 GV_Agent *agent_create(const void *db, const GV_AgentConfig *config) {
     if (db == NULL || config == NULL) return NULL;
     if (config->api_key == NULL) return NULL;
@@ -422,119 +518,28 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
     snprintf(user_msg, sizeof(user_msg),
              "Query: \"%s\"\nReturn at most %zu results.", natural_language_query, k);
 
-    char *llm_response = llm_call_with_retry(agent, user_msg);
-    if (llm_response == NULL) {
-        return result_error(result, "LLM call failed after retries");
-    }
+    GV_JsonValue *root = agent_ask(agent, user_msg, result);
+    if (root == NULL) return result;
 
-    GV_JsonError json_err;
-    GV_JsonValue *root = gv_json_parse(llm_response, &json_err);
-    if (root == NULL) {
-        result_error(result, "failed to parse LLM JSON response: %s",
-                     gv_json_error_string(json_err));
-        gv_free(llm_response);
-        return result;
-    }
-
-    const char *search_text = json_get_string_or_null(root, "search_text");
-    const char *filter_str  = json_get_string_or_null(root, "filter");
-    double resp_k           = json_get_number_or(root, "k", (double)k);
-    const char *dist_str    = json_get_string_or_null(root, "distance");
-
+    double resp_k = json_get_number_or(root, "k", (double)k);
     size_t effective_k = (resp_k >= 1.0 && resp_k < (double)k) ? (size_t)resp_k : k;
-
-    GV_DistanceType dist_type = distance_from_string(dist_str);
-
-    result->response_text = gv_dup_cstr(llm_response);
-
-    if (filter_str != NULL) {
-        result->generated_filter = gv_dup_cstr(filter_str);
-    }
-
-    float *query_vec = NULL;
-    size_t embed_dim = 0;
-
-    if (search_text != NULL && agent->embed_svc != NULL) {
-        int embed_rc = agent_embed(agent, search_text, &embed_dim, &query_vec);
-        if (embed_rc != 0 || query_vec == NULL) {
-            gv_json_free(root);
-            gv_free(llm_response);
-            return result_error(result, "embedding generation failed for search text");
-        }
-    }
-
-    if (query_vec == NULL) {
-        GV_JsonValue *vec_val = gv_json_object_get(root, "search_vector");
-        if (vec_val != NULL && gv_json_is_array(vec_val)) {
-            size_t vec_len = gv_json_array_length(vec_val);
-            if (vec_len > 0 && vec_len == agent->db->dimension) {
-                query_vec = (float *)gv_alloc(vec_len * sizeof(float));
-                if (query_vec != NULL) {
-                    embed_dim = vec_len;
-                    for (size_t i = 0; i < vec_len; i++) {
-                        GV_JsonValue *elem = gv_json_array_get(vec_val, i);
-                        double v = 0.0;
-                        if (elem && gv_json_is_number(elem)) {
-                            gv_json_get_number(elem, &v);
-                        }
-                        query_vec[i] = (float)v;
-                    }
-                }
-            }
-        }
-    }
-
+    GV_DistanceType dist_type = distance_from_string(json_get_string_or_null(root, "distance"));
+    float *query_vec = agent_query_vector(agent, root, result);
     gv_json_free(root);
-    gv_free(llm_response);
+    if (query_vec == NULL) return result;
 
-    if (query_vec != NULL && embed_dim == agent->db->dimension) {
-        GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(effective_k, sizeof(GV_SearchResult));
-        if (sr == NULL) {
-            gv_free(query_vec);
-            return result_error(result, "memory allocation failed for search results");
-        }
+    GV_SearchResult *sr = NULL;
+    int found = agent_search(agent, result, query_vec, effective_k, dist_type, &sr);
+    if (found < 0) return result;
 
-        int found;
-        if (result->generated_filter != NULL) {
-            found = db_search_ids_with_filter_expr(agent->db, query_vec, effective_k,
-                                                   sr, dist_type, result->generated_filter);
-        } else {
-            found = db_search_ids(agent->db, query_vec, effective_k, sr, dist_type);
-        }
-
-        gv_free(query_vec);
-
-        if (found < 0) {
-            gv_free(sr);
-            return result_error(result, "database search failed");
-        }
-
-        result->result_count = (size_t)found;
-        result->result_indices = (size_t *)gv_alloc((size_t)found * sizeof(size_t));
-        result->result_distances = (float *)gv_alloc((size_t)found * sizeof(float));
-
-        if (found > 0 && (result->result_indices == NULL || result->result_distances == NULL)) {
-            gv_free(result->result_indices);
-            result->result_indices = NULL;
-            gv_free(result->result_distances);
-            result->result_distances = NULL;
-            result->result_count = 0;
-            gv_free(sr);
-            return result_error(result, "memory allocation failed");
-        }
-
+    if (agent_result_reserve(result, (size_t)found) == 0) {
         for (int i = 0; i < found; i++) {
             result->result_indices[i] = sr[i].id;
             result->result_distances[i] = sr[i].distance;
         }
-
-        gv_free(sr);
         result->success = 1;
-    } else {
-        gv_free(query_vec);
-        result_error(result, "could not obtain a valid query vector from LLM response");
     }
-
+    gv_free(sr);
     return result;
 }
 
@@ -578,29 +583,11 @@ GV_AgentResult *agent_transform(GV_Agent *agent, const char *natural_language_in
     char user_msg[AGENT_MAX_USER_MSG_SIZE];
     snprintf(user_msg, sizeof(user_msg), "Instruction: \"%s\"", natural_language_instruction);
 
-    char *llm_response = llm_call_with_retry(agent, user_msg);
-    if (llm_response == NULL) {
-        return result_error(result, "LLM call failed after retries");
-    }
-
-    GV_JsonError json_err;
-    GV_JsonValue *root = gv_json_parse(llm_response, &json_err);
-    if (root == NULL) {
-        result_error(result, "failed to parse LLM JSON response: %s",
-                     gv_json_error_string(json_err));
-        gv_free(llm_response);
-        return result;
-    }
+    GV_JsonValue *root = agent_ask(agent, user_msg, result);
+    if (root == NULL) return result;
 
     const char *operation = json_get_string_or_null(root, "operation");
     const char *filter_str = json_get_string_or_null(root, "filter");
-
-    result->response_text = gv_dup_cstr(llm_response);
-    if (filter_str != NULL) {
-        result->generated_filter = gv_dup_cstr(filter_str);
-    }
-
-    gv_free(llm_response);
 
     if (operation == NULL || filter_str == NULL) {
         gv_json_free(root);
@@ -609,8 +596,9 @@ GV_AgentResult *agent_transform(GV_Agent *agent, const char *natural_language_in
 
     GV_Filter *filter = filter_parse(filter_str);
     if (filter == NULL) {
+        result_error(result, "failed to parse filter expression: %s", filter_str);
         gv_json_free(root);
-        return result_error(result, "failed to parse filter expression: %s", filter_str);
+        return result;
     }
 
     if (strcmp(operation, "delete") == 0) {
@@ -675,9 +663,7 @@ GV_AgentResult *agent_transform(GV_Agent *agent, const char *natural_language_in
         result->success = 1;
 
     } else {
-        filter_destroy(filter);
-        gv_json_free(root);
-        return result_error(result, "unsupported operation: %s", operation);
+        result_error(result, "unsupported operation: %s", operation);
     }
 
     filter_destroy(filter);
@@ -685,15 +671,13 @@ GV_AgentResult *agent_transform(GV_Agent *agent, const char *natural_language_in
     return result;
 }
 
-/**
- * @brief Compare helper for qsort: sort by adjusted distance ascending.
- */
 typedef struct {
     size_t index;
     float  distance;
     float  adjusted_distance;
 } PersonalizedEntry;
 
+/** @brief qsort order: adjusted distance ascending. */
 static int personalized_cmp(const void *a, const void *b) {
     const PersonalizedEntry *ea = (const PersonalizedEntry *)a;
     const PersonalizedEntry *eb = (const PersonalizedEntry *)b;
@@ -723,96 +707,25 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
              "Query: \"%s\"\nUser profile:\n%s\nReturn at most %zu results.",
              query, user_profile_json, k);
 
-    char *llm_response = llm_call_with_retry(agent, user_msg);
+    GV_JsonValue *root = agent_ask(agent, user_msg, result);
     gv_free(user_msg);
-    if (llm_response == NULL) {
-        return result_error(result, "LLM call failed after retries");
-    }
+    if (root == NULL) return result;
 
-    GV_JsonError json_err;
-    GV_JsonValue *root = gv_json_parse(llm_response, &json_err);
-    if (root == NULL) {
-        result_error(result, "failed to parse LLM JSON response: %s",
-                     gv_json_error_string(json_err));
-        gv_free(llm_response);
-        return result;
-    }
-
-    const char *search_text = json_get_string_or_null(root, "search_text");
-    const char *filter_str  = json_get_string_or_null(root, "filter");
-    const char *dist_str    = json_get_string_or_null(root, "distance");
-
-    GV_DistanceType dist_type = distance_from_string(dist_str);
-
-    result->response_text = gv_dup_cstr(llm_response);
-    if (filter_str != NULL) {
-        result->generated_filter = gv_dup_cstr(filter_str);
-    }
-
-    gv_free(llm_response);
-
-    float *query_vec = NULL;
-    size_t embed_dim = 0;
-
-    if (search_text != NULL && agent->embed_svc != NULL) {
-        int embed_rc = agent_embed(agent, search_text, &embed_dim, &query_vec);
-        if (embed_rc != 0 || query_vec == NULL) {
-            gv_json_free(root);
-            return result_error(result, "embedding generation failed for search text");
-        }
-    }
-
+    GV_DistanceType dist_type = distance_from_string(json_get_string_or_null(root, "distance"));
+    float *query_vec = agent_query_vector(agent, root, result);
     if (query_vec == NULL) {
-        GV_JsonValue *vec_val = gv_json_object_get(root, "search_vector");
-        if (vec_val != NULL && gv_json_is_array(vec_val)) {
-            size_t vec_len = gv_json_array_length(vec_val);
-            if (vec_len > 0 && vec_len == agent->db->dimension) {
-                query_vec = (float *)gv_alloc(vec_len * sizeof(float));
-                if (query_vec != NULL) {
-                    embed_dim = vec_len;
-                    for (size_t i = 0; i < vec_len; i++) {
-                        GV_JsonValue *elem = gv_json_array_get(vec_val, i);
-                        double v = 0.0;
-                        if (elem && gv_json_is_number(elem)) {
-                            gv_json_get_number(elem, &v);
-                        }
-                        query_vec[i] = (float)v;
-                    }
-                }
-            }
-        }
-    }
-
-    if (query_vec == NULL || embed_dim != agent->db->dimension) {
-        gv_free(query_vec);
         gv_json_free(root);
-        return result_error(result, "could not obtain a valid query vector from LLM response");
+        return result;
     }
 
     size_t oversample_k = k * AGENT_OVERSAMPLE_FACTOR;
     if (oversample_k < k) oversample_k = k;
 
-    GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(oversample_k, sizeof(GV_SearchResult));
-    if (sr == NULL) {
-        gv_free(query_vec);
-        gv_json_free(root);
-        return result_error(result, "memory allocation failed for search results");
-    }
-
-    int found;
-    if (result->generated_filter != NULL) {
-        found = db_search_ids_with_filter_expr(agent->db, query_vec, oversample_k,
-                                               sr, dist_type, result->generated_filter);
-    } else {
-        found = db_search_ids(agent->db, query_vec, oversample_k, sr, dist_type);
-    }
-
-    gv_free(query_vec);
-
+    GV_SearchResult *sr = NULL;
+    int found = agent_search(agent, result, query_vec, oversample_k, dist_type, &sr);
     if (found < 0) {
-        gv_free(sr);
         gv_json_free(root);
-        return result_error(result, "database search failed");
+        return result;
     }
 
     GV_JsonValue *adjustments = gv_json_object_get(root, "adjustments");
@@ -863,28 +776,16 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
     gv_free(values);
     gv_json_free(root);
 
-    qsort(entries, (size_t)found, sizeof(PersonalizedEntry), personalized_cmp);
+    qsort(entries, nfound, sizeof(PersonalizedEntry), personalized_cmp);
 
-    size_t final_count = ((size_t)found < k) ? (size_t)found : k;
-    result->result_indices = (size_t *)gv_alloc(final_count * sizeof(size_t));
-    result->result_distances = (float *)gv_alloc(final_count * sizeof(float));
-
-    if (final_count > 0 && (result->result_indices == NULL || result->result_distances == NULL)) {
-        gv_free(result->result_indices);
-        result->result_indices = NULL;
-        gv_free(result->result_distances);
-        result->result_distances = NULL;
-        gv_free(entries);
-        return result_error(result, "memory allocation failed");
+    size_t final_count = nfound < k ? nfound : k;
+    if (agent_result_reserve(result, final_count) == 0) {
+        for (size_t i = 0; i < final_count; i++) {
+            result->result_indices[i] = entries[i].index;
+            result->result_distances[i] = entries[i].adjusted_distance;
+        }
+        result->success = 1;
     }
-
-    for (size_t i = 0; i < final_count; i++) {
-        result->result_indices[i] = entries[i].index;
-        result->result_distances[i] = entries[i].adjusted_distance;
-    }
-
-    result->result_count = final_count;
-    result->success = 1;
 
     gv_free(entries);
     return result;

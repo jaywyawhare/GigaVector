@@ -7,6 +7,7 @@
 #include "search/distance.h"
 #include "core/memory.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -274,6 +275,7 @@ static int gpu_db_snapshot(GV_Database *db, float **vectors_out, size_t **ids_ou
     if (dim == 0) return -1;
 
     pthread_rwlock_rdlock(&db->rwlock);
+    const GV_SoAStorage *rows = db_row_store(db);
     size_t total = db->count;
     *slots_out = total;
     size_t bytes = gpu_bytes(total, dim);
@@ -282,7 +284,7 @@ static int gpu_db_snapshot(GV_Database *db, float **vectors_out, size_t **ids_ou
     ids = gv_alloc(total * sizeof(size_t));
     if (!vectors || !ids) goto out;
     for (size_t i = 0; i < total; i++) {
-        if (database_is_deleted(db, i) != 0) continue;
+        if (rows == NULL || i >= rows->count || soa_storage_is_deleted(rows, i) != 0) continue;
         const float *v = database_get_vector(db, i);
         if (!v) continue;
         memcpy(vectors + count * dim, v, dim * sizeof(float));

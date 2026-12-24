@@ -42,12 +42,7 @@ void named_vectors_destroy(GV_NamedVectorStore *store);
  * @return 0 on success, -1 on error.
  */
 int named_vectors_add_field(GV_NamedVectorStore *store, const GV_VectorFieldConfig *config);
-/**
- * @brief Perform the operation.
- *
- * @param name Name string.
- * @return 0 on success, -1 on error.
- */
+/** @brief Remove a field and its vectors. Returns 0, or -1 for an unknown name. */
 int named_vectors_remove_field(GV_NamedVectorStore *store, const char *name);
 /**
  * @brief Return the number of stored items.
