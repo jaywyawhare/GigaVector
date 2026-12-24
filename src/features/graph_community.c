@@ -658,6 +658,7 @@ int graph_triangle_count(const GV_GraphDB *g, GV_GraphNodeScores *out, uint64_t 
         if (!job.workers[t].mark || !job.workers[t].partial) { ok = 0; break; }
     }
 
+    size_t launched = nthreads;
     if (ok) {
         for (size_t t = 0; t < nthreads; t++) {
             args[t].job = &job;
@@ -665,12 +666,12 @@ int graph_triangle_count(const GV_GraphDB *g, GV_GraphNodeScores *out, uint64_t 
             if (t == nthreads - 1) break;
             if (pthread_create(&threads[t], NULL, triangle_worker,
                                &args[t]) != 0) {
-                nthreads = t + 1;
+                launched = t + 1;
                 break;
             }
         }
-        triangle_worker(&args[nthreads - 1]);
-        for (size_t t = 0; t < nthreads - 1; t++)
+        triangle_worker(&args[launched - 1]);
+        for (size_t t = 0; t < launched - 1; t++)
             pthread_join(threads[t], NULL);
     }
 
