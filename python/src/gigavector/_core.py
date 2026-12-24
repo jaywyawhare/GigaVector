@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import os
 import re
+import struct
 import threading
 import warnings
 import weakref
@@ -396,6 +397,23 @@ class Vector:
     data: list[float]
     metadata: dict[str, str]
 
+    @classmethod
+    def _of(cls, raw: bytes, metadata: dict[str, str]) -> Vector:
+        """A vector over ``raw`` float32 values; the ``data`` list is built when it is first read."""
+        self = object.__new__(cls)
+        self.__dict__.update(_raw=raw, metadata=metadata)
+        return self
+
+    def __getattr__(self, name: str) -> Any:
+        held = self.__dict__
+        raw = held.get("_raw") if name == "data" else None
+        if raw is not None:
+            held.setdefault("data", ffi.unpack(ffi.from_buffer("float[]", raw), len(raw) // 4))
+            held.pop("_raw", None)
+        if name in held:
+            return held[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
 
 @dataclass(frozen=True)
 class SearchHit:
@@ -616,6 +634,8 @@ def _float_rows(rows: Sequence[Sequence[float]], dimension: int) -> CData:
     """C ``float[]`` of ``rows`` back to back; ValueError unless each holds ``dimension`` values."""
     for row in rows:
         _check_dim(row, dimension)
+    if _np is not None and len(rows) and isinstance(rows[0], _np.ndarray) and rows[0].ndim == 1:
+        return ffi.from_buffer("float[]", _np.array(rows, dtype=_np.float32, order="C"))
     return ffi.new("float[]", [v for row in rows for v in row])
 
 
@@ -710,11 +730,55 @@ def _copy_vector(vec_ptr: CData) -> Vector:
             raise ValueError(f"Invalid vector dimension: {dim}")
         if vec_ptr.data == ffi.NULL:
             return Vector(data=[], metadata={})
-        data = ffi.unpack(vec_ptr.data, dim)
-        metadata = _metadata_to_dict(vec_ptr.metadata)
-        return Vector(data=data, metadata=metadata)
+        return Vector._of(ffi.buffer(vec_ptr.data, dim * 4)[:], _metadata_to_dict(vec_ptr.metadata))
     except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
         return Vector(data=[], metadata={})
+
+
+_HIT = struct.Struct("@PPifN")     # GV_SearchResult
+_HIT_TEXT = 256                    # first guess at the metadata bytes of one hit
+_HIT_CHUNK = 1024                  # hits copied per C call
+_raw_new = ffi.new_allocator(should_clear_after_alloc=False)
+
+
+def _copy_hits(results: CData, n: int, dimension: int) -> list[SearchHit | None]:
+    """Copy ``GV_SearchResult[n]``; None in place of a hit without a dense vector."""
+    out: list[SearchHit | None] = []
+    for at in range(0, n, _HIT_CHUNK):
+        _copy_hit_chunk(results + at, min(_HIT_CHUNK, n - at), dimension, out)
+    return out
+
+
+def _copy_hit_chunk(results: CData, n: int, dimension: int, out: list[SearchHit | None]) -> None:
+    """Append ``GV_SearchResult[n]`` to ``out``, fetched in one C call."""
+    vectors, pairs, cap = _raw_new("float[]", n * dimension), _raw_new("int[]", n), n * _HIT_TEXT
+    text = _raw_new("char[]", cap)
+    used = lib.gv_search_results_pack(results, n, dimension, vectors, pairs, text, cap)
+    if used > cap:
+        text = _raw_new("char[]", used)
+        lib.gv_search_results_pack(results, n, dimension, vectors, pairs, text, used)
+    try:
+        words = ffi.buffer(text, used)[:].decode().split("\0")
+    except UnicodeDecodeError:
+        out.extend(_copy_hit(results[i]) for i in range(n))
+        return
+    data, width, at = ffi.buffer(vectors), dimension * 4, 0
+    rows = _HIT.iter_unpack(ffi.buffer(results, n * _HIT.size))
+    for i, (count, (_, _, _, distance, slot)) in enumerate(zip(ffi.unpack(pairs, n), rows)):
+        if count < 0:
+            out.append(_copy_hit(results[i]))
+            continue
+        end = at + 2 * count
+        vector = Vector._of(data[i * width:(i + 1) * width], dict(zip(words[at:end:2], words[at + 1:end:2])))
+        out.append(SearchHit(distance, vector, slot))
+        at = end
+
+
+def _copy_hit(res: CData) -> SearchHit | None:
+    """Copy one C GV_SearchResult; None when it holds no dense vector."""
+    if res.is_sparse or res.vector == ffi.NULL:
+        return None
+    return SearchHit(distance=float(res.distance), vector=_copy_vector(res.vector), id=int(res.id))
 
 
 def _copy_sparse_vector(sv_ptr: CData, dim: int) -> Vector:
@@ -958,15 +1022,12 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
         lib.gv_db_set_cosine_normalized(self._db, 1 if enabled else 0)
 
     def _train_index(self, data: Sequence[Sequence[float]], c_func: Any) -> None:
-        flat = [item for vec in data for item in vec]
         count = len(data)
         if count == 0:
             raise ValueError("training data empty")
-        if len(flat) % count != 0:
-            raise ValueError("inconsistent training data")
-        if (len(flat) // count) != self.dimension:
+        if any(len(vec) != self.dimension for vec in data):
             raise ValueError("training vectors must match db dimension")
-        buf = ffi.new("float[]", flat)
+        buf = _float_rows(data, self.dimension)
         rc = c_func(self._db, buf, count, self.dimension)
         if rc != 0:
             raise RuntimeError(f"{c_func.__name__} failed")
@@ -1615,18 +1676,14 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
 
     def _build_hits(self, results: CData, n: int) -> list[SearchHit]:
         """Copy a ``GV_SearchResult[n]`` into SearchHits, then free the results."""
-        out: list[SearchHit] = []
-        for i in range(n):
+        hits = _copy_hits(results, n, self.dimension)
+        for i, hit in enumerate(hits):
             res = results[i]
-            if res.is_sparse and res.sparse_vector != ffi.NULL:
-                vec = _copy_sparse_vector(res.sparse_vector, self.dimension)
-            elif not res.is_sparse and res.vector != ffi.NULL:
-                vec = _copy_vector(res.vector)
-            else:
-                continue
-            out.append(SearchHit(distance=float(res.distance), vector=vec, id=int(res.id)))
+            if hit is None and res.is_sparse and res.sparse_vector != ffi.NULL:
+                hits[i] = SearchHit(distance=float(res.distance), id=int(res.id),
+                                    vector=_copy_sparse_vector(res.sparse_vector, self.dimension))
         lib.gv_search_results_free(results, n)
-        return out
+        return [hit for hit in hits if hit is not None]
 
 
     def ab_test_start(self, name: str, index_b: "IndexType" = None, split: float = 0.5) -> None:
@@ -1652,7 +1709,7 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
         if distance is None:
             distance = DistanceType.EUCLIDEAN
         self._check_dimension(query)
-        qbuf = ffi.new("float[]", list(query))
+        qbuf = _as_float_buffer(query)
         results = ffi.new("GV_SearchResult[]", k)
         n = lib.gv_db_ab_test_search(self._db, qbuf, k, results, int(distance))
         if n < 0:
@@ -1747,7 +1804,7 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
         if filter_expr is None:
             raise ValueError("filter_expr must be provided")
         self._check_dimension(query)
-        qbuf = ffi.new("float[]", list(query))
+        qbuf = _as_float_buffer(query)
         results = ffi.new("GV_SearchResult[]", k)
         n = lib.gv_db_search_with_filter_expr(self._db, qbuf, k, results, int(distance), _filter_text(filter_expr))
         if n < 0:
@@ -1818,7 +1875,7 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
         if max_results <= 0:
             raise ValueError("max_results must be positive")
         
-        qbuf = ffi.new("float[]", list(query))
+        qbuf = _as_float_buffer(query)
         results = ffi.new("GV_SearchResult[]", max_results)
         if filter_metadata:
             key, value = filter_metadata
@@ -1835,33 +1892,20 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
         queries_list = list(queries)
         if not queries_list:
             return []
-        for q in queries_list:
-            self._check_dimension(q)
-        flat = [item for q in queries_list for item in q]
-        qbuf = ffi.new("float[]", flat)
+        qbuf = _float_rows(queries_list, self.dimension)
         results = ffi.new("GV_SearchResult[]", len(queries_list) * k)
         n = lib.gv_db_search_batch(self._db, qbuf, len(queries_list), k, results, int(distance))
         if n < 0:
             raise RuntimeError("gv_db_search_batch failed")
-        out: list[list[SearchHit]] = []
-        for qi in range(len(queries_list)):
-            hits = []
-            for hi in range(k):
-                idx = qi * k + hi
-                if idx >= n:
-                    break
-                res = results[idx]
-                if res.vector != ffi.NULL:
-                    hits.append(SearchHit(distance=float(res.distance), vector=_copy_vector(res.vector), id=int(res.id)))
-            out.append(hits)
+        hits = _copy_hits(results, n, self.dimension)
         lib.gv_search_results_free(results, n)
-        return out
+        return [[hit for hit in hits[at:at + k] if hit is not None] for at in range(0, len(queries_list) * k, k)]
 
     def search_ivfpq_opts(self, query: Sequence[float], k: int,
                           distance: DistanceType = DistanceType.EUCLIDEAN,
                           nprobe_override: int | None = None, rerank_top: int | None = None) -> list[SearchHit]:
         self._check_dimension(query)
-        qbuf = ffi.new("float[]", list(query))
+        qbuf = _as_float_buffer(query)
         results = ffi.new("GV_SearchResult[]", k)
         nprobe = nprobe_override if nprobe_override is not None else 4
         rerank = rerank_top if rerank_top is not None else 32
@@ -1919,7 +1963,7 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
         ptr = lib.gv_database_get_vector(self._db, index)
         if ptr == ffi.NULL:
             return None
-        return [ptr[i] for i in range(self.dimension)]
+        return ffi.unpack(ptr, self.dimension)
 
     def upsert(self, vector_index: int | str, vector: Sequence[float],
                metadata: dict[str, Any] | None = None) -> int:
@@ -1981,7 +2025,7 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
         out: list[ScrollEntry] = []
         for i in range(n):
             r = results[i]
-            data = [r.data[d] for d in range(r.dimension)] if r.data != ffi.NULL else []
+            data = ffi.unpack(r.data, r.dimension) if r.data != ffi.NULL else []
             meta = _metadata_to_dict(r.metadata)
             out.append(ScrollEntry(index=int(r.index), data=data, metadata=meta))
         return out
@@ -2001,7 +2045,7 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
             List of search hits.
         """
         self._check_dimension(query)
-        qbuf = ffi.new("float[]", list(query))
+        qbuf = _as_float_buffer(query)
         results = ffi.new("GV_SearchResult[]", k)
         if params is not None:
             p = ffi.new("GV_SearchParams *", {
@@ -3652,7 +3696,7 @@ class GPUIndex(_Closeable, handle="_index", free="gv_gpu_index_destroy"):
         })
         indices = ffi.new("size_t[]", params.k)
         distances = ffi.new("float[]", params.k)
-        query_buf = ffi.new("float[]", list(query))
+        query_buf = _as_float_buffer(query)
         n = lib.gv_gpu_index_search(self._index, query_buf, c_params, indices, distances)
         if n < 0:
             raise RuntimeError("GPU index search failed")
@@ -4584,12 +4628,12 @@ class Namespace(_Closeable, handle="_ns", free="gv_namespace_release"):
     def search(self, query: Sequence[float], k: int, distance: DistanceType = DistanceType.COSINE) -> list[SearchHit]:
         if len(query) != self._dimension:
             raise ValueError(f"Expected dimension {self._dimension}, got {len(query)}")
-        query_buf = ffi.new("float[]", list(query))
+        query_buf = _as_float_buffer(query)
         results = ffi.new("GV_SearchResult[]", k)
         n = lib.gv_namespace_search(self._ns, query_buf, k, results, int(distance))
         if n < 0:
             raise RuntimeError("Namespace search failed")
-        out = [SearchHit(distance=float(results[i].distance), vector=_copy_vector(results[i].vector), id=int(results[i].id)) for i in range(n)]
+        out = _copy_hits(results, n, self._dimension)
         lib.gv_search_results_free(results, n)
         return out
 
@@ -5279,7 +5323,7 @@ class SnapshotManager(_Closeable, handle="_mgr", free="gv_snapshot_manager_destr
             for i in range(count):
                 ptr = lib.gv_snapshot_get_vector(snap, i)
                 if ptr != ffi.NULL:
-                    vectors.append([ptr[j] for j in range(dim)])
+                    vectors.append(ffi.unpack(ptr, dim))
             return vectors
         finally:
             lib.gv_snapshot_close(snap)
@@ -5406,7 +5450,7 @@ class Transaction(_Closeable, handle="_txn", free="gv_txn_rollback"):
         out = ffi.new("float[]", dimension)
         if lib.gv_txn_get_vector(self._txn, index, out) != 0:
             raise RuntimeError("Vector not visible in this transaction")
-        return [out[i] for i in range(dimension)]
+        return ffi.unpack(out, dimension)
 
     @property
     def count(self) -> int:
@@ -7182,7 +7226,7 @@ def mmr_rerank(
     n = len(candidate_indices)
     if len(candidates) != n or len(candidate_distances) != n:
         raise ValueError("candidates, candidate_indices and candidate_distances must have the same length")
-    q = ffi.new("float[]", list(query))
+    q = _as_float_buffer(query)
     cands = _float_rows(candidates, dim)
     c_idx = ffi.new("size_t[]", list(candidate_indices))
     c_dist = ffi.new("float[]", list(candidate_distances))
@@ -7297,7 +7341,7 @@ class QuantCodebook(_Closeable, handle="_cb", free="gv_quant_codebook_destroy"):
         code_sz = lib.gv_quant_code_size(self._cb, dim)
         if len(codes) != code_sz:
             raise ValueError(f"expected {code_sz} code bytes for dim {dim}, got {len(codes)}")
-        c_q = ffi.new("float[]", list(query))
+        c_q = _as_float_buffer(query)
         c_codes = ffi.new("uint8_t[]", codes)
         return lib.gv_quant_distance(self._cb, c_q, dim, c_codes)
 

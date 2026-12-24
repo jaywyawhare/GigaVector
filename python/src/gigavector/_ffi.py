@@ -278,6 +278,8 @@ int gv_db_range_search_filtered(const GV_Database *db, const float *query_data, 
                                  GV_DistanceType distance_type,
                                  const char *filter_key, const char *filter_value);
 void gv_search_results_free(GV_SearchResult *results, size_t count);
+size_t gv_search_results_pack(const GV_SearchResult *results, size_t count, size_t dimension,
+                              float *vectors, int *pairs, char *text, size_t text_cap);
 
 // Vector creation and metadata management
 GV_Vector *gv_vector_create_from_data(size_t dimension, const float *data);

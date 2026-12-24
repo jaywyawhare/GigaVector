@@ -148,6 +148,32 @@ int gv_db_search_batch(const GV_Database *db, const float *queries,
   return db_search_batch(db, queries, qcount, k, results, distance_type);
 }
 
+/** @brief Copy hits: vectors back to back, metadata as NUL-terminated keys and values, pairs[i] = -1 without a dense vector; returns the text bytes needed. */
+size_t gv_search_results_pack(const GV_SearchResult *results, size_t count, size_t dimension,
+                              float *vectors, int *pairs, char *text, size_t text_cap) {
+  size_t used = 0;
+  for (size_t i = 0; i < count; i++) {
+    const GV_Vector *v = results[i].is_sparse ? NULL : results[i].vector;
+    if (!v || !v->data || v->dimension != dimension) {
+      pairs[i] = -1;
+      continue;
+    }
+    memcpy(vectors + i * dimension, v->data, dimension * sizeof(float));
+    pairs[i] = 0;
+    for (const GV_Metadata *m = v->metadata; m; m = m->next) {
+      if (!m->key || !m->key[0]) continue;
+      const char *parts[2] = {m->key, m->value ? m->value : ""};
+      for (int p = 0; p < 2; p++) {
+        size_t n = strlen(parts[p]) + 1;
+        if (used + n <= text_cap) memcpy(text + used, parts[p], n);
+        used += n;
+      }
+      pairs[i]++;
+    }
+  }
+  return used;
+}
+
 int gv_db_ivfpq_train(GV_Database *db, const float *data, size_t count,
                       size_t dimension) {
   return db_ivfpq_train(db, data, count, dimension);

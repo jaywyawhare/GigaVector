@@ -1,9 +1,15 @@
 import os
+import pickle
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 from gigavector import (
     Database,
@@ -11,6 +17,7 @@ from gigavector import (
     IndexType,
     ReplicationManager,
     ReplicationConfig,
+    Vector,
 )
 from gigavector.dashboard.backend.server import DashboardServer
 
@@ -124,6 +131,42 @@ class TestAPI(unittest.TestCase):
             self.assertEqual(len(results[0]), 1)
             self.assertAlmostEqual(results[0][0].distance, 0.1, places=3)
             self.assertAlmostEqual(results[1][0].distance, 0.1, places=3)
+
+    def test_hits_are_plain_values(self):
+        rows = [[float(i), 0.5, -1.25] for i in range(6)]
+        with Database.open(None, dimension=3, index=IndexType.FLAT) as db:
+            for i, row in enumerate(rows):
+                db.add_vector(row, metadata={"n": i, "text": "é" * 400 * i} if i != 2 else None, id=f"r{i}")
+            db.add_vector([90.0, 0.5, -1.25], metadata={"raw": b"\xff", "ok": "yes"})
+            self.assertEqual(db.search([90.0, 0.5, -1.25], 1)[0].vector.metadata, {"ok": "yes"})
+            single = [db.search(q, 3) for q in rows]
+            batch = db.search_batch(rows, 3)
+        self.assertEqual(batch, single)
+        for i, hits in enumerate(single):
+            self.assertEqual((len(hits), hits[0].id, hits[0].point_id, hits[0].distance), (3, i, f"r{i}", 0.0))
+        self.assertEqual(single[5][0].vector.metadata, {"n": "5", "text": "é" * 2000, "chunk_id": "r5"})
+        self.assertEqual(single[2][0].vector.metadata, {"chunk_id": "r2"})
+        copy = pickle.loads(pickle.dumps(batch[4][0]))
+        self.assertEqual(copy.vector, Vector(rows[4], dict(batch[4][0].vector.metadata)))
+        self.assertIsInstance(copy.vector.data, list)
+        self.assertIs(copy.vector.data, copy.vector.data)
+        self.assertFalse(hasattr(copy.vector, "nothing"))
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_numpy_queries_and_training(self):
+        rng = np.random.default_rng(3)
+        rows = rng.random((300, 8), dtype=np.float32)
+        with Database.open(None, dimension=8, index=IndexType.IVFFLAT) as db:
+            db.train_ivfflat(rows.astype(np.float64))
+            db.add_vectors(rows)
+            self.assertEqual(db.search_batch(rows[:20], 5), db.search_batch(rows[:20].tolist(), 5))
+            self.assertEqual(db.search_with_params(rows[3], 5), db.search_with_params(rows[3].tolist(), 5))
+            self.assertEqual(db.search_batch(rows[:0], 5), [])
+            for bad in (rows[:4, :7], [rows[0], rows[1][:5]]):
+                with self.assertRaises(ValueError):
+                    db.search_batch(bad, 5)
+            with self.assertRaises(ValueError):
+                db.train_ivfflat(rows[:, :7])
 
     def test_index_type_smoke(self):
         dim = 8
