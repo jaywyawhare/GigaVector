@@ -10,6 +10,7 @@
 #include "schema/vector.h"
 #include "schema/metadata.h"
 #include "storage/soa_storage.h"
+#include "storage/db_index_ops.h"
 #include "core/utils.h"
 #include "core/heap.h"
 
@@ -22,6 +23,45 @@ typedef struct {
 
 typedef struct { float dist; size_t idx; } GV_FlatHeapItem;
 GV_HEAP_DEFINE(flat_heap, GV_FlatHeapItem)
+
+#define FLAT_PAR_MIN_FLOATS  ((size_t)1 << 21)
+#define FLAT_PAR_TASK_FLOATS ((size_t)1 << 17)
+#define FLAT_PAR_MAX_TASKS   ((size_t)128)
+#define FLAT_PAR_ROWS_PER_HIT 256u
+#define FLAT_PAR_ALONE        16u
+
+typedef struct {
+    const GV_FlatIndex *idx;
+    const GV_Vector *query;
+    GV_DistanceType type;
+    const char *key;               /**< Metadata filter, NULL for none. */
+    const char *value;
+    const float *radius;           /**< NULL for a k-NN scan. */
+} GV_FlatScan;
+
+/** Hits of one row range. */
+typedef struct {
+    GV_FlatHeapItem *heap;
+    size_t size;
+    size_t cap;
+    int logged;                    /**< Keep every item the heap took, in row order. */
+    int failed;
+    GV_FlatHeapItem *log;
+    size_t log_size;
+    size_t log_cap;
+    size_t live;                   /**< Rows scored in fours. */
+    size_t last[4];                /**< The newest of them, at (n-th row) % 4. */
+} GV_FlatPart;
+
+typedef struct {
+    const GV_FlatScan *scan;
+    GV_FlatPart *parts;
+    size_t step;
+} GV_FlatJob;
+
+static size_t g_flat_scans;
+static unsigned g_flat_crowd;
+static size_t g_flat_refused;
 
 
 void *flat_create(size_t dimension, const GV_FlatConfig *config, GV_SoAStorage *soa_storage) {
@@ -94,90 +134,193 @@ static void flat_emit(const GV_FlatIndex *idx, GV_FlatHeapItem *heap, size_t hea
     }
 }
 
-static int flat_search_impl(void *index, const GV_Vector *query, size_t k,
-                   GV_SearchResult *results, GV_DistanceType distance_type,
-                   const char *filter_key, const char *filter_value,
-                   int copy_vectors) {
-    if (!index || !query || !results) return -1;
-    GV_FlatIndex *idx = (GV_FlatIndex *)index;
-
-    if (query->dimension != idx->dimension || (unsigned)distance_type > GV_DISTANCE_JACCARD) return -1;
-    if (k == 0) return 0;
-
-    size_t count = idx->storage->count;
-    if (count == 0) return 0;
-
-    GV_FlatHeapItem *heap = (GV_FlatHeapItem *)gv_alloc(k * sizeof(GV_FlatHeapItem));
-    if (!heap) return -1;
-    size_t heap_size = 0;
-
-    GV_Vector tmp_vec;
-    tmp_vec.dimension = idx->dimension;
-    tmp_vec.metadata = NULL;
-
-    if (idx->config.use_simd) {
-        const float *qd = query->data;
-        size_t bi = 0, bidx[4];
-        const float *bp[4];
-        size_t run = 0;
-        for (size_t i = 0; i < count; i += run) {
-            size_t off;
-            const GV_SoASegment *g = soa_storage_seg(idx->storage, i, &off);
-            if (soa_storage_run(idx->storage, i, &run) == NULL) break;
-            for (size_t r = 0; r < run; r++, off++) {
-                if (g->deleted[off]) continue;
-                if (filter_key && filter_value && !metadata_match(soa_storage_get_metadata(idx->storage, i + r), filter_key, filter_value)) {
-                    continue;
-                }
-                bidx[bi] = i + r;
-                bp[bi] = g->data + off * idx->dimension;
-                if (++bi == 4) {
-                    float d0, d1, d2, d3;
-                    gv_distance_batch4(qd, bp[0], bp[1], bp[2], bp[3],
-                                       idx->dimension, distance_type, &d0, &d1, &d2, &d3);
-                    flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d0, bidx[0]});
-                    flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d1, bidx[1]});
-                    flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d2, bidx[2]});
-                    flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){d3, bidx[3]});
-                    bi = 0;
-                }
+/** @brief Offer row @p row to the heap of @p part. */
+static void flat_offer(GV_FlatPart *part, float dist, size_t row) {
+    if (part->size == part->cap && !(dist < part->heap[0].dist)) return;
+    GV_FlatHeapItem item = { dist, row };
+    if (part->logged) {
+        if (part->log_size == part->log_cap) {
+            size_t cap = part->log_cap ? part->log_cap * 2 : 64;
+            GV_FlatHeapItem *log = (GV_FlatHeapItem *)gv_realloc(part->log, cap * sizeof(*log));
+            if (log == NULL) {
+                part->failed = 1;
+                return;
             }
+            part->log = log;
+            part->log_cap = cap;
         }
-        for (size_t r = 0; r < bi; r++) {
-            tmp_vec.data = (float *)bp[r];
-            float dist = distance(query, &tmp_vec, distance_type);
-            flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){dist, bidx[r]});
-        }
-    } else {
-        for (size_t i = 0; i < count; i++) {
-            if (soa_storage_is_deleted(idx->storage, i) == 1) continue;
-            if (filter_key && filter_value) {
-                GV_Metadata *meta = soa_storage_get_metadata(idx->storage, i);
-                if (!metadata_match(meta, filter_key, filter_value)) continue;
+        if (isnan(dist)) part->failed = 1;
+        part->log[part->log_size++] = item;
+    }
+    flat_heap_push(part->heap, &part->size, part->cap, item);
+}
+
+/** @brief Distance of one row, by the scalar kernel when the index asks for it. */
+static float flat_distance(const GV_FlatScan *sc, const float *row) {
+    GV_Vector v = { .dimension = sc->idx->dimension, .data = (float *)row };
+    return sc->idx->config.use_simd ? distance(sc->query, &v, sc->type) : distance_scalar(sc->query, &v, sc->type);
+}
+
+/** @brief Score @p n (1 to 4) rows with the four-row kernel. */
+static void flat_offer_four(const GV_FlatScan *sc, GV_FlatPart *part, const float *const *rows, const size_t *ids,
+                            size_t n) {
+    float d[4];
+    gv_distance_batch4(sc->query->data, rows[0], rows[n > 1 ? 1 : 0], rows[n > 2 ? 2 : 0], rows[n > 3 ? 3 : 0],
+                       sc->idx->dimension, sc->type, &d[0], &d[1], &d[2], &d[3]);
+    for (size_t r = 0; r < n; r++) flat_offer(part, d[r], ids[r]);
+}
+
+/** @brief Scan the live rows of [@p lo, @p hi) that pass the filter into @p part. */
+static void flat_scan_range(const GV_FlatScan *sc, size_t lo, size_t hi, GV_FlatPart *part) {
+    const GV_SoAStorage *st = sc->idx->storage;
+    size_t dim = sc->idx->dimension, run = 0, bi = 0, ids[4];
+    int fours = sc->idx->config.use_simd && sc->radius == NULL;
+    const float *rows[4];
+    for (size_t i = lo; i < hi; i += run) {
+        size_t off;
+        const GV_SoASegment *g = soa_storage_seg(st, i, &off);
+        if (soa_storage_run(st, i, &run) == NULL) break;
+        if (run > hi - i) run = hi - i;
+        for (size_t r = 0; r < run; r++, off++) {
+            if (g->deleted[off]) continue;
+            if (sc->key && !metadata_match(soa_storage_get_metadata(st, i + r), sc->key, sc->value)) continue;
+            const float *row = g->data + off * dim;
+            if (!fours) {
+                float d = flat_distance(sc, row);
+                if (sc->radius == NULL || d <= *sc->radius) flat_offer(part, d, i + r);
+                continue;
             }
-            tmp_vec.data = (float *)soa_storage_get_data(idx->storage, i);
-            float dist = distance_scalar(query, &tmp_vec, distance_type);
-            flat_heap_push(heap, &heap_size, k, (GV_FlatHeapItem){dist, i});
+            part->last[part->live++ % 4] = i + r;
+            ids[bi] = i + r;
+            rows[bi] = row;
+            if (++bi == 4) {
+                flat_offer_four(sc, part, rows, ids, 4);
+                bi = 0;
+            }
         }
     }
+    if (part->logged) {
+        if (bi > 0) flat_offer_four(sc, part, rows, ids, bi);
+        return;
+    }
+    for (size_t r = 0; r < bi; r++) flat_offer(part, flat_distance(sc, rows[r]), ids[r]);
+}
 
-    flat_emit(idx, heap, heap_size, results, copy_vectors);
-    gv_free(heap);
-    return (int)heap_size;
+/** @brief Pool task: scan one range into its own part. */
+static void flat_scan_task(void *ctx, size_t t) {
+    const GV_FlatJob *job = (const GV_FlatJob *)ctx;
+    GV_FlatPart *part = &job->parts[t];
+    size_t count = job->scan->idx->storage->count, lo = t * job->step;
+    size_t hi = count - lo < job->step ? count : lo + job->step;
+    if (part->cap > hi - lo) part->cap = hi - lo;
+    part->heap = (GV_FlatHeapItem *)gv_alloc(part->cap * sizeof(*part->heap));
+    if (part->heap == NULL) {
+        part->failed = 1;
+        return;
+    }
+    flat_scan_range(job->scan, lo, hi, part);
+    gv_free(part->heap);
+    part->heap = NULL;
+}
+
+/**
+ * @brief Push the logs of @p n parts to @p out in row order, which leaves it as one scan would. The last rows
+ *        of a scan that do not fill a group of four are scored one by one there, so they are here.
+ */
+static void flat_merge(const GV_FlatScan *sc, const GV_FlatPart *parts, size_t n, GV_FlatPart *out) {
+    size_t live = 0, tail[3], left, first = SIZE_MAX;
+    for (size_t t = 0; t < n; t++) live += parts[t].live;
+    left = live % 4;
+    for (size_t t = n, need = left; t-- > 0 && need > 0;) {
+        for (size_t j = parts[t].live, seen = 0; j > 0 && seen < 3 && need > 0; seen++) {
+            first = tail[--need] = parts[t].last[--j % 4];
+        }
+    }
+    for (size_t t = 0; t < n; t++) {
+        for (size_t j = 0; j < parts[t].log_size && parts[t].log[j].idx < first; j++) {
+            flat_offer(out, parts[t].log[j].dist, parts[t].log[j].idx);
+        }
+    }
+    for (size_t j = 0; j < left; j++) {
+        flat_offer(out, flat_distance(sc, soa_storage_row(sc->idx->storage, tail[j])), tail[j]);
+    }
+}
+
+/** @brief Scan on the worker pool into @p out, with the result of one scan; 0, or -1 with @p out untouched. */
+static int flat_scan_parallel(const GV_FlatScan *sc, GV_FlatPart *out) {
+    size_t count = sc->idx->storage->count, dim = sc->idx->dimension;
+    size_t step = dim < FLAT_PAR_TASK_FLOATS ? FLAT_PAR_TASK_FLOATS / dim : 1;
+    if (step < (count + FLAT_PAR_MAX_TASKS - 1) / FLAT_PAR_MAX_TASKS) {
+        step = (count + FLAT_PAR_MAX_TASKS - 1) / FLAT_PAR_MAX_TASKS;
+    }
+    size_t n = (count + step - 1) / step;
+    GV_FlatPart *parts = (GV_FlatPart *)gv_calloc(n, sizeof(*parts));
+    if (parts == NULL) return -1;
+    for (size_t t = 0; t < n; t++) {
+        parts[t].cap = out->cap;
+        parts[t].logged = 1;
+    }
+    GV_FlatJob job = { sc, parts, step };
+    gv_search_pool_run(n, flat_scan_task, &job);
+    int rc = 0;
+    for (size_t t = 0; t < n; t++) if (parts[t].failed) rc = -1;
+    if (rc == 0) flat_merge(sc, parts, n, out);
+    for (size_t t = 0; t < n; t++) gv_free(parts[t].log);
+    gv_free(parts);
+    return rc;
+}
+
+/** @brief 1 when none of the last FLAT_PAR_ALONE scans overlapped one of @p others or kept the pool from a job. */
+static int flat_scan_alone(size_t others) {
+    size_t refused = gv_search_pool_refused();
+    if (__atomic_exchange_n(&g_flat_refused, refused, __ATOMIC_RELAXED) != refused) others++;
+    unsigned left = __atomic_load_n(&g_flat_crowd, __ATOMIC_RELAXED);
+    if (others == 0 && left == 0) return 1;
+    __atomic_store_n(&g_flat_crowd, others != 0 ? FLAT_PAR_ALONE : left - 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/** @brief Scan every row into @p out, on several cores when it is large and scans are not running side by side. */
+static void flat_scan(const GV_FlatScan *sc, GV_FlatPart *out) {
+    const GV_SoAStorage *st = sc->idx->storage;
+    int alone = flat_scan_alone(__atomic_fetch_add(&g_flat_scans, 1, __ATOMIC_RELAXED));
+    if (!alone || st->count < FLAT_PAR_MIN_FLOATS / sc->idx->dimension ||
+        st->count / FLAT_PAR_ROWS_PER_HIT < out->cap || gv_pf_pending(st->pf) || flat_scan_parallel(sc, out) != 0) {
+        flat_scan_range(sc, 0, st->count, out);
+    }
+    __atomic_fetch_sub(&g_flat_scans, 1, __ATOMIC_RELAXED);
+}
+
+/** @brief Shared body of the searches: the @p cap nearest rows, within @p radius when it is given. */
+static int flat_run(const GV_FlatIndex *idx, const GV_Vector *query, size_t cap, const float *radius,
+                    GV_SearchResult *results, GV_DistanceType type, const char *key, const char *value,
+                    int copy_vectors) {
+    size_t count = idx->storage->count;
+    if (query->dimension != idx->dimension || (unsigned)type > GV_DISTANCE_JACCARD) return -1;
+    if (cap == 0 || count == 0) return 0;
+    if (cap > count) cap = count;
+    GV_FlatPart out = { .cap = cap };
+    out.heap = (GV_FlatHeapItem *)gv_alloc(cap * sizeof(*out.heap));
+    if (out.heap == NULL) return -1;
+    GV_FlatScan sc = { idx, query, type, value ? key : NULL, value, radius };
+    flat_scan(&sc, &out);
+    flat_emit(idx, out.heap, out.size, results, copy_vectors);
+    gv_free(out.heap);
+    return (int)out.size;
 }
 
 int flat_search(void *index, const GV_Vector *query, size_t k,
                    GV_SearchResult *results, GV_DistanceType distance_type,
                    const char *filter_key, const char *filter_value) {
-    return flat_search_impl(index, query, k, results, distance_type,
-                            filter_key, filter_value, 1);
+    if (!index || !query || !results) return -1;
+    return flat_run((const GV_FlatIndex *)index, query, k, NULL, results, distance_type, filter_key, filter_value, 1);
 }
 
 int flat_search_scored(void *index, const GV_Vector *query, size_t k,
                    GV_SearchResult *results, GV_DistanceType distance_type,
                    const char *filter_key, const char *filter_value) {
-    return flat_search_impl(index, query, k, results, distance_type,
-                            filter_key, filter_value, 0);
+    if (!index || !query || !results) return -1;
+    return flat_run((const GV_FlatIndex *)index, query, k, NULL, results, distance_type, filter_key, filter_value, 0);
 }
 
 int flat_range_search(void *index, const GV_Vector *query, float radius,
@@ -186,40 +329,8 @@ int flat_range_search(void *index, const GV_Vector *query, float radius,
                          const char *filter_key, const char *filter_value) {
     if (!index || !query || !results || isnan(radius) ||
         (radius < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT)) return -1;
-    GV_FlatIndex *idx = (GV_FlatIndex *)index;
-
-    if (query->dimension != idx->dimension || (unsigned)distance_type > GV_DISTANCE_JACCARD) return -1;
-    if (max_results == 0) return 0;
-
-    size_t count = idx->storage->count;
-    if (count == 0) return 0;
-    if (max_results > count) max_results = count;
-    GV_FlatHeapItem *heap = (GV_FlatHeapItem *)gv_alloc(max_results * sizeof(GV_FlatHeapItem));
-    if (!heap) return -1;
-    size_t found = 0;
-
-    GV_Vector tmp_vec;
-    tmp_vec.dimension = idx->dimension;
-    tmp_vec.metadata = NULL;
-
-    for (size_t i = 0; i < count; i++) {
-        if (soa_storage_is_deleted(idx->storage, i) == 1) continue;
-
-        if (filter_key && filter_value) {
-            GV_Metadata *meta = soa_storage_get_metadata(idx->storage, i);
-            if (!metadata_match(meta, filter_key, filter_value)) continue;
-        }
-
-        tmp_vec.data = (float *)soa_storage_get_data(idx->storage, i);
-        float dist = idx->config.use_simd
-                         ? distance(query, &tmp_vec, distance_type)
-                         : distance_scalar(query, &tmp_vec, distance_type);
-
-        if (dist <= radius) flat_heap_push(heap, &found, max_results, (GV_FlatHeapItem){dist, i});
-    }
-    flat_emit(idx, heap, found, results, 1);
-    gv_free(heap);
-    return (int)found;
+    return flat_run((const GV_FlatIndex *)index, query, max_results, &radius, results, distance_type, filter_key,
+                    filter_value, 1);
 }
 
 void flat_destroy(void *index) {

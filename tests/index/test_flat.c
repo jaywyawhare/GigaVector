@@ -3,8 +3,11 @@
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #include "gigavector.h"
+#include "core/heap.h"
+#include "storage/db_index_ops.h"
 #include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
@@ -330,6 +333,145 @@ static int test_flat_dot_product_negative(void) {
     return 0;
 }
 
+typedef struct { float dist; size_t idx; } SerialItem;
+GV_HEAP_DEFINE(serial_heap, SerialItem)
+
+/** @brief The one-thread scan written out: rows in fours, the rest one by one. */
+static size_t serial_scan(const GV_SoAStorage *st, const GV_Vector *q, size_t k, const float *radius, int simd,
+                          GV_DistanceType type, const char *key, const char *value, SerialItem *heap) {
+    size_t n = 0, bi = 0, ids[4];
+    const float *rows[4];
+    for (size_t i = 0; i < st->count; i++) {
+        if (soa_storage_is_deleted(st, i) == 1) continue;
+        if (key && !metadata_match(soa_storage_get_metadata(st, i), key, value)) continue;
+        ids[bi] = i;
+        rows[bi++] = soa_storage_get_data(st, i);
+        if (simd && !radius && bi < 4) continue;
+        float d[4];
+        if (bi == 4) {
+            gv_distance_batch4(q->data, rows[0], rows[1], rows[2], rows[3], q->dimension, type, &d[0], &d[1], &d[2], &d[3]);
+        } else {
+            GV_Vector v = { .dimension = q->dimension, .data = (float *)rows[0] };
+            d[0] = simd ? distance(q, &v, type) : distance_scalar(q, &v, type);
+        }
+        for (size_t j = 0; j < bi; j++) {
+            if (!radius || d[j] <= *radius) serial_heap_push(heap, &n, k, (SerialItem){ d[j], ids[j] });
+        }
+        bi = 0;
+    }
+    for (size_t j = 0; j < bi; j++) {
+        GV_Vector v = { .dimension = q->dimension, .data = (float *)rows[j] };
+        serial_heap_push(heap, &n, k, (SerialItem){ distance(q, &v, type), ids[j] });
+    }
+    for (size_t left = n; left > 1;) {
+        SerialItem top = heap[0];
+        heap[0] = heap[--left];
+        serial_heap_sift_down(heap, left, 0);
+        heap[left] = top;
+    }
+    return n;
+}
+
+typedef struct {
+    void *index;
+    const GV_SoAStorage *storage;
+    int simd;
+    int failed;
+} ParallelCase;
+
+/** @brief Compare one search with the serial scan, bit for bit; 0 when equal. */
+static int parallel_check(const ParallelCase *c, const GV_Vector *q, size_t k, const float *radius,
+                          GV_DistanceType type, const char *key) {
+    GV_SearchResult *res = (GV_SearchResult *)calloc(k, sizeof(*res));
+    SerialItem *want = (SerialItem *)malloc(k * sizeof(*want));
+    int bad = !res || !want;
+    if (!bad) {
+        size_t n = serial_scan(c->storage, q, k, radius, c->simd, type, key, "a", want);
+        int got = radius ? flat_range_search(c->index, q, *radius, res, k, type, key, "a")
+                         : flat_search_scored(c->index, q, k, res, type, key, "a");
+        bad = got < 0 || (size_t)got != n;
+        for (size_t i = 0; !bad && i < n; i++) {
+            bad = res[i].id != want[i].idx || memcmp(&res[i].distance, &want[i].dist, sizeof(float)) != 0;
+        }
+        if (got > 0) gv_search_results_free(res, (size_t)got);
+    }
+    free(res);
+    free(want);
+    return bad;
+}
+
+/** @brief Pool task and thread body: a few searches that must match the serial scan. */
+static void parallel_task(void *ctx, size_t t) {
+    ParallelCase *c = (ParallelCase *)ctx;
+    float data[37];
+    for (size_t d = 0; d < 37; d++) data[d] = (float)((t * 7 + d) % 3);
+    GV_Vector q = { .dimension = 37, .data = data };
+    for (int i = 0; i < 3; i++) {
+        if (parallel_check(c, &q, 10, NULL, GV_DISTANCE_EUCLIDEAN, NULL)) __atomic_store_n(&c->failed, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void *parallel_thread(void *arg) {
+    parallel_task(arg, 1);
+    return NULL;
+}
+
+/** @brief A scan split over cores returns what one core would: ties, filter, deleted rows, any metric. */
+static int test_flat_parallel_same_results(void) {
+    enum { DIM = 37, ROWS = 60013 };
+    static const GV_DistanceType types[] = { GV_DISTANCE_EUCLIDEAN, GV_DISTANCE_COSINE, GV_DISTANCE_DOT_PRODUCT,
+                                             GV_DISTANCE_MANHATTAN };
+    GV_SoAStorage *st = soa_storage_create(DIM, 0);
+    GV_FlatConfig scalar = { .use_simd = 0 };
+    void *simd = flat_create(DIM, NULL, st), *plain = flat_create(DIM, &scalar, st);
+    ASSERT(st && simd && plain, "create");
+    uint32_t seed = 7;
+    float row[DIM];
+    for (size_t i = 0; i < ROWS; i++) {
+        for (size_t d = 0; d < DIM; d++) {
+            seed = seed * 1664525u + 1013904223u;
+            row[d] = i % 2 ? (float)((seed >> 24) % 2) : (float)(seed >> 16) / 65536.0f;
+            if (i + 8 >= ROWS) row[d] *= 0.01f;
+        }
+        GV_Vector *v = vector_create_from_data(DIM, row);
+        ASSERT(v && vector_set_metadata(v, "tag", i % 3 ? "a" : "b") == 0 && flat_insert(simd, v) == 0, "insert");
+    }
+    ParallelCase cases[] = { { simd, st, 1, 0 }, { plain, st, 0, 0 } };
+    float zero[DIM] = { 0 }, ones[DIM];
+    for (size_t d = 0; d < DIM; d++) ones[d] = 1.0f;
+    const float *queries[] = { zero, ones, row };
+    size_t ks[] = { 1, 10, 200, ROWS };
+    for (size_t gone = 0; gone < 2; gone++) {
+        if (gone > 0) ASSERT(flat_delete(simd, ROWS - 1 - gone * 2) == 0 && flat_delete(simd, gone * 977) == 0, "delete");
+        for (size_t c = 0; c < 2; c++) {
+            for (size_t i = 0; i < 3 * 4 * 4; i++) {
+                GV_Vector q = { .dimension = DIM, .data = (float *)queries[i % 3] };
+                GV_DistanceType type = types[i / 3 % 4];
+                size_t k = ks[i / 12];
+                if (k == ROWS && (c == 1 || gone > 0)) continue;
+                float radius = type == GV_DISTANCE_COSINE ? 0.3f : type == GV_DISTANCE_DOT_PRODUCT ? -8.0f : 4.0f;
+                ASSERT(parallel_check(&cases[c], &q, k, NULL, type, NULL) == 0, "k-NN as serial");
+                ASSERT(parallel_check(&cases[c], &q, k, NULL, type, "tag") == 0, "filtered k-NN as serial");
+                ASSERT(parallel_check(&cases[c], &q, k, &radius, type, "tag") == 0, "range as serial");
+            }
+        }
+    }
+    for (size_t i = 0; i < 40; i++) {
+        for (size_t d = 0; d < DIM; d++) row[d] = (float)((i * 31 + d * 17) % 101) * 0.0001f;
+        GV_Vector q = { .dimension = DIM, .data = row };
+        ASSERT(parallel_check(&cases[0], &q, 10, NULL, GV_DISTANCE_EUCLIDEAN, NULL) == 0, "last rows as serial");
+    }
+    gv_search_pool_run(16, parallel_task, &cases[0]);
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) ASSERT(pthread_create(&th[i], NULL, parallel_thread, &cases[0]) == 0, "thread");
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    ASSERT(cases[0].failed == 0, "searches inside the pool and side by side");
+    flat_destroy(plain);
+    flat_destroy(simd);
+    soa_storage_destroy(st);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_flat_dot_product_negative();
@@ -341,5 +483,6 @@ int main(void) {
     rc |= test_flat_update();
     rc |= test_flat_save_load();
     rc |= test_flat_metadata_filter();
+    rc |= test_flat_parallel_same_results();
     return rc;
 }

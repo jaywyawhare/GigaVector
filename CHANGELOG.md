@@ -14,6 +14,7 @@ commit-level history before it, see `git log`.
 - The IVF indexes choose their number of lists at training when `nlist` is 0, which is now the default: 4 * sqrt(training
   rows), between 64 and 1024. It was always 64. `nprobe` 0 now means sqrt(nlist) / 2 instead of 4. Searches over large
   databases get faster and find more; training and inserts take longer. Set `nlist` and `nprobe` to keep the old values.
+- One search of a large Flat index uses all cores when no other search is running, with the same results as before.
 - DiskANN builds link each row once and skip repeated prune checks. Its node cache now covers graphs kept on disk.
 - Filters with ranges, SQL conditions, Cypher lookups and counts, and REST listing by metadata read the metadata index
   instead of every row.
