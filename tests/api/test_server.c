@@ -83,6 +83,26 @@ static void test_server_create_custom_config(void) {
     TEST_PASS();
 }
 
+static void test_server_confine_save_path(void) {
+    static const struct { const char *rel, *want; } paths[] = {
+        {"a.gvdb", "base/a.gvdb"}, {"./a.gvdb", "base/a.gvdb"}, {".//sub/./a.gvdb/", "base/sub/a.gvdb"},
+        {"..a/b..c", "base/..a/b..c"}, {NULL, "base/snapshot.gvdb"},
+        {"../a", NULL}, {"sub\\..\\a", NULL}, {"sub/..", NULL}, {"/a", NULL}, {"\\a", NULL}, {"C:a", NULL},
+        {"a\nb", NULL}, {".", NULL}, {".//.", NULL}, {"0123456789012345678901234567", NULL},
+#ifdef _WIN32
+        {"a.gvdb.ids ", NULL}, {"a.gvdb.ids.", NULL}, {"a.gvdb.ids::$DATA", NULL}, {"sub./a", NULL}, {".../a", NULL},
+#endif
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        char out[32];
+        int rc = server_confine_save_path("base", paths[i].rel, out, sizeof(out));
+        int ok = paths[i].want ? rc == 0 && strcmp(out, paths[i].want) == 0 : rc == -1;
+        if (!ok) printf("path '%s' gave %d\n", paths[i].rel ? paths[i].rel : "(null)", rc);
+        TEST_ASSERT(ok, "Paths are confined and cleaned");
+    }
+    TEST_PASS();
+}
+
 static void test_server_error_string(void) {
     const char *str;
 
@@ -263,6 +283,7 @@ int main(void) {
     test_server_config_init();
     test_server_create_destroy();
     test_server_create_custom_config();
+    test_server_confine_save_path();
     test_server_error_string();
     test_rest_response_json();
     test_rest_response_error();

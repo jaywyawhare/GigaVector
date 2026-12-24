@@ -105,9 +105,9 @@ static const GV_ServerConfig DEFAULT_CONFIG = {
 /**
  * @brief Deny-by-default save-path confinement helper.
  *
- * Rejects absolute paths, ".." components, and NUL/newline bytes; confines the
- * result under @p base_dir. Does not resolve symlinks (rejects rather than
- * canonicalizes). Shared with the gRPC handler via server.h.
+ * Rejects absolute paths, ".." components, and NUL/newline bytes, drops "." and
+ * empty components, and confines the result under @p base_dir. Does not resolve
+ * symlinks (rejects rather than canonicalizes). Shared with the gRPC handler via server.h.
  */
 int server_confine_save_path(const char *base_dir, const char *rel_path,
                              char *out, size_t out_size) {
@@ -117,43 +117,26 @@ int server_confine_save_path(const char *base_dir, const char *rel_path,
 
     const char *rel = (rel_path && rel_path[0] != '\0') ? rel_path : "snapshot.gvdb";
 
-    size_t rel_len = strlen(rel);
+    if (strpbrk(rel, "\r\n") || rel[0] == '/' || rel[0] == '\\' || rel[1] == ':') return -1;
+    if (GV_PATH_BACKSLASH && strchr(rel, ':')) return -1;
 
-    for (size_t i = 0; i < rel_len; i++) {
-        unsigned char c = (unsigned char)rel[i];
-        if (c == '\n' || c == '\r') {
-            return -1;
-        }
+    int base_len = snprintf(out, out_size, "%s", base_dir);
+    if (base_len < 0 || (size_t)base_len >= out_size) return -1;
+    size_t len = (size_t)base_len, n;
+    char sep = '/';
+    for (const char *p = rel; *p; p += n + (p[n] != '\0')) {
+        n = strcspn(p, "/\\");
+        if (n == 0 || (n == 1 && p[0] == '.')) continue;
+        if (n == 2 && p[0] == '.' && p[1] == '.') return -1;
+        if (GV_PATH_BACKSLASH && (p[n - 1] == '.' || p[n - 1] == ' ')) return -1;
+        if (n + 1 >= out_size - len) return -1;
+        out[len++] = sep;
+        memcpy(out + len, p, n);
+        len += n;
+        out[len] = '\0';
+        sep = p[n];
     }
-
-    if (rel[0] == '/' || rel[0] == '\\') {
-        return -1;
-    }
-    if (rel_len >= 2 && rel[1] == ':') {
-        return -1;
-    }
-
-    const char *p = rel;
-    while (*p) {
-        const char *seg = p;
-        while (*p && *p != '/' && *p != '\\') {
-            p++;
-        }
-        size_t seg_len = (size_t)(p - seg);
-        if (seg_len == 2 && seg[0] == '.' && seg[1] == '.') {
-            return -1;
-        }
-        if (*p) {
-            p++;
-        }
-    }
-
-    int n = snprintf(out, out_size, "%s/%s", base_dir, rel);
-    if (n < 0 || (size_t)n >= out_size) {
-        return -1;
-    }
-
-    return 0;
+    return len > (size_t)base_len ? 0 : -1;
 }
 
 /** @brief 1 when a component of @p rel names the directory of the collections. */

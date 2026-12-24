@@ -219,6 +219,13 @@ static inline int gv_rand_r(unsigned int *seed) {
 /** Usable logical CPU count (affinity and cgroup quota aware, cached), always >= 1. */
 long gv_get_cpu_count(void);
 
+/** 1 where a backslash separates path components and ':' starts a drive or a stream. */
+#ifdef _WIN32
+#define GV_PATH_BACKSLASH 1
+#else
+#define GV_PATH_BACKSLASH 0
+#endif
+
 #define GV_NODISCARD __attribute__((warn_unused_result))
 
 #endif /* GV_COMPAT_H */

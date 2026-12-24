@@ -196,4 +196,7 @@ void db_emit_change_seq(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
 int db_finish_change(GV_Database *db, int status, GV_CDCEventType cdc_type, GV_EventType event_type,
                      size_t index, const float *data, size_t dimension);
 
+/** @brief 1 when @p a and @p b name the same file (canonical paths when resolvable). */
+int db_same_file(const char *a, const char *b);
+
 #endif

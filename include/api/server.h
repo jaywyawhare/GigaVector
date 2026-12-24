@@ -117,8 +117,9 @@ typedef struct {
  *
  * Deny-by-default confinement helper; save handlers go through server_save_path().
  * Rejects absolute paths, any path containing a ".." component, and paths
- * containing NUL or newline bytes. On success writes the joined path
- * (base_dir + "/" + rel_path) into @p out.
+ * containing NUL or newline bytes; on Windows also ":" and components ending in
+ * a space or dot. On success writes the joined path (base_dir + "/" + rel_path
+ * without its "." and empty components) into @p out.
  *
  * @param base_dir Confinement base directory (must be non-NULL/non-empty).
  * @param rel_path Request-supplied relative path (NULL/empty means "use default").

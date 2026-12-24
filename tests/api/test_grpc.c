@@ -607,6 +607,8 @@ static int test_grpc_save_keeps_database_files(void) {
         "live.gvdb.wal", "./live.gvdb.wal", "live.gvdb.wal.ckptgen", "live.gvdb.text", "live.gvdb.ids",
         "live.gvdb.ids.g3", "live.gvdb.diskann", "live.gvdb.ivfdisk/x", "collections/x.gvdb",
         "Collections/x.gvdb", "sub/collections/x.gvdb", "../x.gvdb", "/x.gvdb",
+        "./live.gvdb.ids", ".//live.gvdb.text", "live.gvdb.diskann/", "././/live.gvdb.lock/.", "LIVE.gvdb.IDS",
+        "./Live.gvdb.ivfdisk//x", "live.gvdb.repl", ".", "./",
     };
     char dir[256], coll[300], live[300], wal[320], snap[300];
     ASSERT(gv_test_make_temp_path(dir, sizeof(dir), "gv_grpc_save", "") == 0, "temp path");
@@ -646,7 +648,7 @@ static int test_grpc_save_keeps_database_files(void) {
     free(was);
     free(now);
     if (save_over_grpc(server, "live.gvdb.bak") != 0 || !gv_test_file_exists(snap) ||
-        save_over_rest(db, dir, "live.gvdb.bak") != 200 || save_over_grpc(server, "live.gvdb") != 0) {
+        save_over_rest(db, dir, ".//live.gvdb.bak") != 200 || save_over_grpc(server, "live.gvdb") != 0) {
         fprintf(stderr, "FAIL: snapshots and the database file itself can be saved to\n");
         bad++;
     }

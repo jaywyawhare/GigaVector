@@ -43,8 +43,7 @@
 #include "core/scope.h"
 #include "specialized/point_id.h"
 
-/** @brief 1 when @p a and @p b name the same file (canonical paths when resolvable). */
-static int db_same_file(const char *a, const char *b) {
+int db_same_file(const char *a, const char *b) {
     if (strcmp(a, b) == 0) return 1;
 #ifdef _WIN32
     char ra[_MAX_PATH], rb[_MAX_PATH];

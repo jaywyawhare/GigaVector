@@ -3,6 +3,7 @@
  * @brief REST API endpoint handlers implementation.
  */
 
+#include "core/compat.h"
 #include "core/numfmt.h"
 #include "api/rest_internal.h"
 #include "features/knowledge_graph.h"
@@ -967,14 +968,32 @@ static void rest_mkdir(const char *path) {
 #endif
 }
 
-/** @brief 1 when @p a and @p b name the same file (inode match when both exist, else path match). */
-static int rest_same_file(const char *a, const char *b) {
-    if (!a || !b) return 0;
+/** @brief Compare the inodes of @p a and @p b: 1 when equal, 0 when not, -1 when one is missing or has none. */
+static int rest_same_inode(const char *a, const char *b) {
     struct stat sa, sb;
-    if (stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_ino != 0) {
-        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    if (stat(a, &sa) != 0 || stat(b, &sb) != 0 || sa.st_ino == 0) return -1;
+    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+/** @brief Copy the directory of @p path to @p dir ("." when it names none) and return its last component. */
+static const char *rest_split_path(const char *path, char *dir, size_t size) {
+    const char *name = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || (*p == '\\' && GV_PATH_BACKSLASH)) name = p + 1;
     }
-    return strcmp(a, b) == 0;
+    snprintf(dir, size, "%.*s", name > path ? (int)(name - path) : 1, name > path ? path : ".");
+    return name;
+}
+
+/** @brief 1 when @p a and @p b name the same file; one that does not exist yet goes by directory and caseless name. */
+static int rest_same_file(const char *a, const char *b) {
+    char dir_a[1100], dir_b[1100];
+    if (!a || !b) return 0;
+    int same = rest_same_inode(a, b);
+    if (same >= 0) return same;
+    if (strcasecmp(rest_split_path(a, dir_a, sizeof(dir_a)), rest_split_path(b, dir_b, sizeof(dir_b))) != 0) return 0;
+    same = rest_same_inode(dir_a, dir_b);
+    return same >= 0 ? same : db_same_file(dir_a, dir_b);
 }
 
 /** @brief 1 when @p path is @p own, or @p own with a further suffix or component. */
