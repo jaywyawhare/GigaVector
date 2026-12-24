@@ -6,6 +6,7 @@
 #include "storage/posting_list.h"
 #include "core/memory.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <float.h>
 #include <stdio.h>
@@ -1848,9 +1849,10 @@ static int posting_extents_attach(GV_PostingCatalog *cat)
     if (!d) return -1;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
-        unsigned long long id = 0;
-        int used = 0;
-        if (sscanf(ent->d_name, "ext_%16llx.gvx%n", &id, &used) != 1 || used == 0 || ent->d_name[used] != '\0') continue;
+        if (strncmp(ent->d_name, "ext_", 4) != 0 || !isxdigit((unsigned char)ent->d_name[4])) continue;
+        char *end;
+        uint64_t id = strtoull(ent->d_name + 4, &end, 16);
+        if (strcmp(end, ".gvx") != 0 || end - ent->d_name > 20) continue;
         if (posting_extent_find(cat, id)) continue;
         if (posting_extent_path(cat, id, path, sizeof(path)) == 0) (void)remove(path);
         if (id >= cat->next_extent) cat->next_extent = id + 1;

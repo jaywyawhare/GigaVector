@@ -5,6 +5,7 @@
 
 #include "storage/object_store.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,13 +182,24 @@ static int s3_build(const S3Ctx *s3, const S3Call *call, time_t now, S3Wire *w, 
     return 0;
 }
 
+/** @brief Read the decimal at @p p that @p end must follow into @p out; the text after @p end, or NULL. */
+static const char *s3_number(const char *p, char end, uint64_t *out) {
+    char *stop;
+    errno = 0;
+    *out = strtoull(p, &stop, 10);
+    return errno == 0 && *p >= '0' && *p <= '9' && *stop == end ? stop + (end != '\0') : NULL;
+}
+
 /** @brief 1 when a ranged response does not carry the bytes asked for. */
 static int s3_range_bad(const S3Call *c) {
     if (!c->ranged || c->rc != GV_HTTP_OK) return 0;
     if (c->resp.status == 200) return c->off != 0 || c->resp.body_len > c->len;
     if (c->resp.status != 206) return 0;
     uint64_t first = 0, last = 0, total = 0;
-    if (sscanf(c->resp.content_range, "bytes %" SCNu64 "-%" SCNu64 "/%" SCNu64, &first, &last, &total) != 3) return 1;
+    const char *p = c->resp.content_range;
+    if (strncmp(p, "bytes ", 6) != 0 || !(p = s3_number(p + 6, '-', &first)) || !(p = s3_number(p, '/', &last)) ||
+        !s3_number(p, '\0', &total))
+        return 1;
     if (first != c->off || last < first || last - first + 1 != c->resp.body_len || c->resp.body_len > c->len) return 1;
     return c->resp.body_len < c->len && last + 1 != total;
 }
