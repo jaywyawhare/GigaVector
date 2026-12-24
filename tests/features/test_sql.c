@@ -917,6 +917,10 @@ static int test_index_plans_match_scan(void) {
             for (int d = 0; d < 2; d++) {
                 float x[2] = { (float)i, 1.0f };
                 ASSERT(db_add_vector_with_rich_metadata(db[d], x, 2, keys, values, i % 4 == 0 ? 4 : 5) == 0, "add");
+                if (i % 40 == 0) {
+                    const char *twice[] = { "tag", "tag", "n" }, *last[] = { "t3", "t4", n };
+                    ASSERT(db_add_vector_with_rich_metadata(db[d], x, 2, twice, last, 3) == 0, "add a key twice");
+                }
             }
         }
         for (size_t q = 0; q < sizeof(queries) / sizeof(*queries); q++) ASSERT(same_answer(eng[0], eng[1], queries[q]), "same answer");

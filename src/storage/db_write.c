@@ -163,12 +163,14 @@ static int db_set_pairs(GV_Vector *v, const char *const *keys, const char *const
     return 0;
 }
 
-/** @brief Add the pairs of parallel key/value arrays to the metadata index, skipping NULL ones. */
+/** @brief Add the pairs of parallel key/value arrays to the metadata index, skipping NULL ones and those a later pair replaces. */
 static void db_index_pairs(GV_Database *db, const char *const *keys, const char *const *values, size_t count,
                            size_t slot) {
     for (size_t i = 0; db->metadata_index != NULL && i < count; i++) {
-        if (keys[i] != NULL && values[i] != NULL)
-            metadata_index_add(db->metadata_index, keys[i], values[i], slot);
+        if (keys[i] == NULL || values[i] == NULL) continue;
+        size_t j = i + 1;
+        while (j < count && (keys[j] == NULL || values[j] == NULL || strcmp(keys[j], keys[i]) != 0)) j++;
+        if (j == count) metadata_index_add(db->metadata_index, keys[i], values[i], slot);
     }
 }
 
