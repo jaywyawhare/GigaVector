@@ -57,6 +57,29 @@ static int test_snapshot_get_vector(void) {
     return 0;
 }
 
+static int test_vector_outlives_delete(void) {
+    GV_SnapshotManager *mgr = snapshot_manager_create(4);
+    ASSERT(mgr != NULL, "create manager");
+    float a[64], b[64];
+    for (int i = 0; i < 64; i++) {
+        a[i] = (float)i;
+        b[i] = -1.0f;
+    }
+    uint64_t sid = snapshot_create(mgr, 4, a, 16, "held");
+    GV_Snapshot *snap = snapshot_open(mgr, sid);
+    ASSERT(snap != NULL, "open snapshot");
+    const float *row = snapshot_get_vector(snap, 1);
+    ASSERT(row != NULL, "get vector");
+    ASSERT(snapshot_delete(mgr, sid) == 0, "delete while open");
+    ASSERT(snapshot_get_vector(snap, 1) == NULL, "deleted snapshot hands out nothing new");
+    for (int i = 0; i < 4; i++) ASSERT(snapshot_create(mgr, 4, b, 16, "next") > 0, "reuse the memory");
+    ASSERT(memcmp(row, a + 16, 16 * sizeof(float)) == 0, "vector intact until the snapshot is closed");
+    snapshot_manager_destroy(mgr);
+    ASSERT(memcmp(row, a + 16, 16 * sizeof(float)) == 0, "also after the manager is gone");
+    snapshot_close(snap);
+    return 0;
+}
+
 static int test_snapshot_list(void) {
     GV_SnapshotManager *mgr = snapshot_manager_create(10);
     ASSERT(mgr != NULL, "create manager");
@@ -202,6 +225,7 @@ int main(void) {
         {"Testing manager create/destroy...", test_manager_create_destroy},
         {"Testing create and open snapshot...", test_create_and_open_snapshot},
         {"Testing snapshot get vector...", test_snapshot_get_vector},
+        {"Testing vector held across a delete...", test_vector_outlives_delete},
         {"Testing snapshot list...", test_snapshot_list},
         {"Testing snapshot delete...", test_snapshot_delete},
         {"Testing snapshot delete reclaims slots...", test_snapshot_delete_reclaims},

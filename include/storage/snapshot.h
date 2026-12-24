@@ -31,10 +31,7 @@ uint64_t snapshot_create(GV_SnapshotManager *mgr, size_t vector_count,
                             const char *label);
 
 GV_Snapshot *snapshot_open(GV_SnapshotManager *mgr, uint64_t snapshot_id);
-/**
- * @brief Perform the operation.
- *
- */
+/** @brief Close @p snap; vectors obtained through it become invalid. */
 void snapshot_close(GV_Snapshot *snap);
 
 /**
@@ -43,6 +40,7 @@ void snapshot_close(GV_Snapshot *snap);
  * @return Count value.
  */
 size_t snapshot_count(const GV_Snapshot *snap);
+/** @brief Vector @p index, valid until @p snap is closed even if the snapshot is deleted meanwhile; NULL when absent. */
 const float *snapshot_get_vector(const GV_Snapshot *snap, size_t index);
 /**
  * @brief Perform the operation.

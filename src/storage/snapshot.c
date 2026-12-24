@@ -15,12 +15,18 @@
 #include <pthread.h>
 #include "core/compat.h"
 
+/** Vectors of one snapshot, shared by its entry and every open handle. */
+typedef struct {
+    size_t refs;
+    float  data[];
+} GV_SnapshotRows;
+
 typedef struct {
     uint64_t snapshot_id;
     uint64_t timestamp_us;
     size_t   vector_count;
     size_t   dimension;
-    float   *data;
+    GV_SnapshotRows *rows;
     char     label[64];
     int      active;
 } GV_SnapshotEntry;
@@ -37,6 +43,7 @@ struct GV_SnapshotManager {
 struct GV_Snapshot {
     const GV_SnapshotManager *mgr;
     uint64_t snapshot_id;
+    GV_SnapshotRows *rows;    /**< Keeps the vectors handed out valid after the snapshot is deleted. */
 };
 
 #define SNAPSHOT_MAGIC      "GVSNAP"
@@ -88,10 +95,24 @@ static size_t count_active(const GV_SnapshotManager *mgr)
     return n;
 }
 
+/** @brief Room for @p n floats, owned by the caller. */
+static GV_SnapshotRows *rows_alloc(size_t n)
+{
+    GV_SnapshotRows *rows = gv_alloc(sizeof(GV_SnapshotRows) + n * sizeof(float));
+    if (rows) rows->refs = 1;
+    return rows;
+}
+
+/** @brief Drop one reference, freeing the vectors with the last. */
+static void rows_release(GV_SnapshotRows *rows)
+{
+    if (rows && __atomic_sub_fetch(&rows->refs, 1, __ATOMIC_ACQ_REL) == 0) gv_free(rows);
+}
+
 /** @brief Floats in @p count vectors of @p dimension; 0, or -1 when their byte size overflows. */
 static int snapshot_floats(size_t count, size_t dimension, size_t *total)
 {
-    if (dimension != 0 && count > SIZE_MAX / sizeof(float) / dimension) {
+    if (dimension != 0 && count > (SIZE_MAX - sizeof(GV_SnapshotRows)) / sizeof(float) / dimension) {
         return -1;
     }
     *total = count * dimension;
@@ -119,7 +140,7 @@ void snapshot_manager_destroy(GV_SnapshotManager *mgr)
         return;
     }
     for (size_t i = 0; i < mgr->count; i++) {
-        gv_free(mgr->entries[i].data);
+        rows_release(mgr->entries[i].rows);
     }
     gv_free(mgr->entries);
     pthread_mutex_destroy(&mgr->lock);
@@ -142,15 +163,15 @@ uint64_t snapshot_create(GV_SnapshotManager *mgr, size_t vector_count,
         pthread_mutex_unlock(&mgr->lock);
         return 0;
     }
-    float *data_copy = NULL;
+    GV_SnapshotRows *rows = NULL;
 
     if (total_floats > 0) {
-        data_copy = gv_alloc(total_floats * sizeof(float));
-        if (!data_copy) {
+        rows = rows_alloc(total_floats);
+        if (!rows) {
             pthread_mutex_unlock(&mgr->lock);
             return 0;
         }
-        memcpy(data_copy, vector_data, total_floats * sizeof(float));
+        memcpy(rows->data, vector_data, total_floats * sizeof(float));
     }
 
     GV_SnapshotEntry *entry = &mgr->entries[mgr->count];
@@ -158,7 +179,7 @@ uint64_t snapshot_create(GV_SnapshotManager *mgr, size_t vector_count,
     entry->timestamp_us = now_microseconds();
     entry->vector_count = vector_count;
     entry->dimension    = dimension;
-    entry->data         = data_copy;
+    entry->rows         = rows;
     entry->active       = 1;
 
     memset(entry->label, 0, sizeof(entry->label));
@@ -178,24 +199,31 @@ GV_Snapshot *snapshot_open(GV_SnapshotManager *mgr, uint64_t snapshot_id)
         return NULL;
     }
 
-    pthread_mutex_lock(&mgr->lock);
-    GV_SnapshotEntry *entry = find_entry(mgr, snapshot_id);
-    pthread_mutex_unlock(&mgr->lock);
-    if (!entry) {
-        return NULL;
-    }
-
     GV_Snapshot *snap = gv_alloc(sizeof(GV_Snapshot));
     if (!snap) {
         return NULL;
     }
     snap->mgr = mgr;
     snap->snapshot_id = snapshot_id;
+
+    pthread_mutex_lock(&mgr->lock);
+    const GV_SnapshotEntry *entry = find_entry(mgr, snapshot_id);
+    if (entry) {
+        snap->rows = entry->rows;
+        if (snap->rows) __atomic_add_fetch(&snap->rows->refs, 1, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&mgr->lock);
+    if (!entry) {
+        gv_free(snap);
+        return NULL;
+    }
     return snap;
 }
 
 void snapshot_close(GV_Snapshot *snap)
 {
+    if (!snap) return;
+    rows_release(snap->rows);
     gv_free(snap);
 }
 
@@ -217,8 +245,8 @@ const float *snapshot_get_vector(const GV_Snapshot *snap, size_t index)
     pthread_mutex_lock(&mgr->lock);
     const GV_SnapshotEntry *entry = find_entry(mgr, snap->snapshot_id);
     const float *ptr = NULL;
-    if (entry && entry->data && index < entry->vector_count) {
-        ptr = entry->data + (index * entry->dimension);
+    if (entry && snap->rows && index < entry->vector_count) {
+        ptr = snap->rows->data + (index * entry->dimension);
     }
     pthread_mutex_unlock(&mgr->lock);
     return ptr;
@@ -274,7 +302,7 @@ int snapshot_delete(GV_SnapshotManager *mgr, uint64_t snapshot_id)
         return -1;
     }
 
-    gv_free(entry->data);
+    rows_release(entry->rows);
     size_t idx = (size_t)(entry - mgr->entries);
     memmove(&mgr->entries[idx], &mgr->entries[idx + 1],
             (mgr->count - idx - 1) * sizeof(GV_SnapshotEntry));
@@ -308,7 +336,7 @@ int snapshot_save(const GV_SnapshotManager *mgr, FILE *out)
         if (write_u64(out, e->snapshot_id) != 0 || write_u64(out, e->timestamp_us) != 0 ||
             write_size(out, e->vector_count) != 0 || write_size(out, e->dimension) != 0 ||
             fwrite(e->label, 1, sizeof(e->label), out) != sizeof(e->label) ||
-            (total_floats > 0 && write_floats(out, e->data, total_floats) != 0)) {
+            (total_floats > 0 && write_floats(out, e->rows->data, total_floats) != 0)) {
             goto done;
         }
     }
@@ -357,9 +385,9 @@ int snapshot_load(GV_SnapshotManager **mgr_ptr, FILE *in)
             goto fail;
         }
         if (total_floats > 0) {
-            e->data = gv_alloc(total_floats * sizeof(float));
-            if (!e->data || read_floats(in, e->data, total_floats) != 0) {
-                gv_free(e->data);
+            e->rows = rows_alloc(total_floats);
+            if (!e->rows || read_floats(in, e->rows->data, total_floats) != 0) {
+                rows_release(e->rows);
                 goto fail;
             }
         }

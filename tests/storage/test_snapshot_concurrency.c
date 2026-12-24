@@ -34,6 +34,7 @@ static void *reader_fn(void *arg)
 {
     (void)arg;
     GV_SnapshotInfo infos[64];
+    float sum = 0;
     for (int i = 0; i < N_ITERS; i++) {
         int n = snapshot_list(g_mgr, infos, 64);
         for (int j = 0; j < n; j++) {
@@ -41,11 +42,13 @@ static void *reader_fn(void *arg)
             if (s) {
                 (void)snapshot_count(s);
                 (void)snapshot_dimension(s);
-                (void)snapshot_get_vector(s, 0);
+                const float *v = snapshot_get_vector(s, 0);
+                for (int d = 0; v && d < DIM; d++) sum += v[d];
                 snapshot_close(s);
             }
         }
     }
+    assert(sum == 0);
     return NULL;
 }
 
