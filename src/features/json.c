@@ -779,75 +779,31 @@ static bool parse_numbers(ParserState *state, GV_JsonValue *array, size_t n) {
     return true;
 }
 
-static GV_JsonValue *parse_array(ParserState *state) {
-    if (*state->pos != '[') {
-        state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
-        return NULL;
-    }
-    state->pos++;
-
-    state->depth++;
-    if (state->depth > MAX_NESTING_DEPTH) {
-        state->error = GV_JSON_ERROR_NESTING_TOO_DEEP;
-        state->depth--;
-        return NULL;
-    }
-
-    GV_JsonValue *array = gv_json_array();
-    if (array == NULL) {
-        state->error = GV_JSON_ERROR_MEMORY;
-        state->depth--;
-        return NULL;
-    }
-
-    skip_whitespace(state);
-
-    if (*state->pos == ']') {
-        state->pos++;
-        state->depth--;
-        return array;
-    }
-
+/** @brief Parse elements up to and including the closing bracket; returns 0, or -1 with state->error set. */
+static int parse_array_elements(ParserState *state, GV_JsonValue *array) {
     size_t numbers = count_numbers(state->pos);
-    if (numbers > 0) {
-        bool ok = parse_numbers(state, array, numbers);
-        state->depth--;
-        if (ok) return array;
-        gv_json_free(array);
-        return NULL;
-    }
+    if (numbers > 0) return parse_numbers(state, array, numbers) ? 0 : -1;
 
     while (1) {
-        skip_whitespace(state);
-
         GV_JsonValue *element = parse_value(state);
-        if (element == NULL) {
-            gv_json_free(array);
-            state->depth--;
-            return NULL;
-        }
+        if (element == NULL) return -1;
 
         if (gv_json_array_push(array, element) != GV_JSON_OK) {
             gv_json_free(element);
-            gv_json_free(array);
             state->error = GV_JSON_ERROR_MEMORY;
-            state->depth--;
-            return NULL;
+            return -1;
         }
 
         skip_whitespace(state);
 
         if (*state->pos == ']') {
             state->pos++;
-            state->depth--;
-            return array;
+            return 0;
         }
 
         if (*state->pos != ',') {
-            gv_json_free(array);
             state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
-            state->depth--;
-            return NULL;
+            return -1;
         }
         state->pos++;
     }
@@ -949,45 +905,38 @@ static int parse_object_members(ParserState *state, GV_JsonValue *object, GV_Int
     }
 }
 
-static GV_JsonValue *parse_object(ParserState *state) {
-    if (*state->pos != '{') {
-        state->error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
-        return NULL;
-    }
-    state->pos++;
-
-    state->depth++;
-    if (state->depth > MAX_NESTING_DEPTH) {
+/** @brief Parse the array or object whose opening character is at state->pos; NULL with state->error set. */
+static GV_JsonValue *parse_container(ParserState *state) {
+    bool is_object = *state->pos++ == '{';
+    if (++state->depth > MAX_NESTING_DEPTH) {
         state->error = GV_JSON_ERROR_NESTING_TOO_DEEP;
-        state->depth--;
         return NULL;
     }
 
-    GV_JsonValue *object = gv_json_object();
-    if (object == NULL) {
+    GV_JsonValue *value = is_object ? gv_json_object() : gv_json_array();
+    if (value == NULL) {
         state->error = GV_JSON_ERROR_MEMORY;
-        state->depth--;
         return NULL;
     }
 
+    int rc = 0;
     skip_whitespace(state);
-
-    if (*state->pos == '}') {
+    if (*state->pos == (is_object ? '}' : ']')) {
         state->pos++;
-        state->depth--;
-        return object;
+    } else if (is_object) {
+        GV_InternSet keys;
+        memset(&keys, 0, sizeof(keys));
+        rc = parse_object_members(state, value, &keys);
+        gv_intern_free(&keys);
+    } else {
+        rc = parse_array_elements(state, value);
     }
-
-    GV_InternSet keys;
-    memset(&keys, 0, sizeof(keys));
-    int rc = parse_object_members(state, object, &keys);
-    gv_intern_free(&keys);
     state->depth--;
     if (rc != 0) {
-        gv_json_free(object);
+        gv_json_free(value);
         return NULL;
     }
-    return object;
+    return value;
 }
 
 static GV_JsonValue *parse_value(ParserState *state) {
@@ -1003,10 +952,8 @@ static GV_JsonValue *parse_value(ParserState *state) {
             return parse_string(state);
 
         case '{':
-            return parse_object(state);
-
         case '[':
-            return parse_array(state);
+            return parse_container(state);
 
         case 't':
             if (strncmp(state->pos, "true", 4) == 0) {
