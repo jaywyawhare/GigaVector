@@ -560,11 +560,13 @@ typedef struct {
     size_t count, dim, dsub, ksub, iters;
     float *out;
     int failed;
+    size_t first;    /**< Slice of task 0. */
 } IvfCodebookJob;
 
-/** @brief Train the codebook of slice @p j. */
-static void ivf_codebook_task(void *ctx, size_t j) {
+/** @brief Train the codebook of the slice of task @p t. */
+static void ivf_codebook_task(void *ctx, size_t t) {
     IvfCodebookJob *job = (IvfCodebookJob *)ctx;
+    size_t j = job->first + t;
     size_t dsub = job->dsub, k = job->ksub < job->count ? job->ksub : job->count;
     float *sub = (float *)gv_alloc(job->count * dsub * sizeof(float)), *cb = job->out + j * job->ksub * dsub;
     for (size_t i = 0; sub && i < job->count; ++i) {
@@ -578,13 +580,17 @@ static void ivf_codebook_task(void *ctx, size_t j) {
     gv_free(sub);
 }
 
+/** Trains one slice per core at a time, so searches that wait for the pool get it in between. */
 int ivf_train_codebooks(const float *data, size_t count, size_t dim, size_t m,
                         size_t ksub, size_t iters, float *out) {
     if (!data || !out || count == 0 || m == 0 || ksub == 0 || dim % m != 0) return -1;
     size_t bytes;
     if (ivf_mul3_size(count, dim / m, sizeof(float), &bytes) != 0) return -1;
-    IvfCodebookJob job = { data, count, dim, dim / m, ksub, iters, out, 0 };
-    gv_search_pool_run(m, ivf_codebook_task, &job);
+    IvfCodebookJob job = { data, count, dim, dim / m, ksub, iters, out, 0, 0 };
+    size_t step = (size_t)gv_get_cpu_count();
+    if (step == 0) step = 1;
+    for (; job.first < m && !job.failed; job.first += step)
+        gv_search_pool_run(m - job.first < step ? m - job.first : step, ivf_codebook_task, &job);
     return job.failed ? -1 : 0;
 }
 
