@@ -10,21 +10,18 @@
 int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t num_sources,
                          size_t k, int directed, GV_GraphNodeScores *out) {
     if (!g || !out || (num_sources > 0 && !sources)) return -1;
-    memset(out, 0, sizeof(*out));
-
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
+    GV_GAContext *ctx;
+    int rc = gdb_scores_begin(g, &ctx, out);
+    if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
-    if (N == 0) { gv_ga_free(ctx); return 0; }
 
     GV_CSR *M = gv_csr_build(g, ctx, directed ? GV_CSR_IN : GV_CSR_UNDIRECTED, 0);
     uint8_t *reached  = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
     uint8_t *frontier = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
     uint8_t *next     = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
-    if (!M || !reached || !frontier || !next || gdb_ga_scores(ctx, out) != 0) {
+    if (!M || !reached || !frontier || !next) {
         gv_csr_free(M); gv_free(reached); gv_free(frontier); gv_free(next);
-        gv_ga_free(ctx);
-        return -1;
+        return gdb_scores_end(ctx, out, -1);
     }
 
     for (size_t s = 0; s < num_sources; s++) {
@@ -54,22 +51,20 @@ int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t n
                             size_t iters, double decay, int directed, int weighted,
                             GV_GraphNodeScores *out) {
     if (!g || !out || (num_seeds > 0 && !seeds)) return -1;
-    memset(out, 0, sizeof(*out));
     if (iters == 0) iters = 3;
     if (decay <= 0.0) decay = 0.5;
 
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
+    GV_GAContext *ctx;
+    int rc = gdb_scores_begin(g, &ctx, out);
+    if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
-    if (N == 0) { gv_ga_free(ctx); return 0; }
 
     GV_CSR *M    = gv_csr_build(g, ctx, directed ? GV_CSR_IN : GV_CSR_UNDIRECTED, weighted);
     double *a    = (double *)gv_calloc(N, sizeof(double));
     double *delt = (double *)gv_calloc(N, sizeof(double));
-    if (!M || !a || !delt || gdb_ga_scores(ctx, out) != 0) {
+    if (!M || !a || !delt) {
         gv_csr_free(M); gv_free(a); gv_free(delt);
-        gv_ga_free(ctx);
-        return -1;
+        return gdb_scores_end(ctx, out, -1);
     }
     double *tot = out->scores;
 

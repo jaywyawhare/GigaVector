@@ -18,17 +18,10 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
                                       int weighted, int directed,
                                       GV_GraphNodeScores *out) {
     if (!g || !out) return -1;
-    out->node_ids = NULL; out->scores = NULL; out->count = 0;
-
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
+    GV_GAContext *ctx;
+    int rc = gdb_scores_begin(g, &ctx, out);
+    if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
-    if (N == 0) { gv_ga_free(ctx); return 0; }
-
-    if (gdb_ga_scores(ctx, out) != 0) {
-        gv_ga_free(ctx);
-        return -1;
-    }
     double *scores = out->scores;
     for (size_t i = 0; i < N; i++) scores[i] = INFINITY;
 
@@ -42,9 +35,7 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
     GV_CSR *adj = gv_csr_build_ex(g, ctx, directed ? GV_CSR_OUT : GV_CSR_UNDIRECTED,
                                   (weighted ? GV_CSR_WEIGHTED : 0u) | GV_CSR_KEEP_PARALLEL);
     if (!adj) {
-        graph_node_scores_free(out);
-        gv_ga_free(ctx);
-        return -1;
+        return gdb_scores_end(ctx, out, -1);
     }
     const size_t *rp = adj->row_ptr;
     const uint32_t *ci = adj->col_idx;
@@ -53,9 +44,7 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
         MinHeap heap;
         if (mh_init(&heap, N) != 0) {
             gv_csr_free(adj);
-            graph_node_scores_free(out);
-            gv_ga_free(ctx);
-            return -1;
+            return gdb_scores_end(ctx, out, -1);
         }
         mh_push(&heap, src, 0.0);
         size_t u;
@@ -73,9 +62,7 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
         size_t *queue = (size_t *)gv_alloc(N * sizeof(size_t));
         if (!queue) {
             gv_csr_free(adj);
-            graph_node_scores_free(out);
-            gv_ga_free(ctx);
-            return -1;
+            return gdb_scores_end(ctx, out, -1);
         }
         size_t head = 0, tail = 0;
         queue[tail++] = src;

@@ -76,15 +76,11 @@ static int any_scored(const GV_GAContext *ctx, const GV_GraphEdgeRef *refs, size
 }
 
 int graph_maximal_independent_set(const GV_GraphDB *g, GV_GraphNodeScores *out) {
-    if (!out) return -1;
-    memset(out, 0, sizeof(*out));
-
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
-
+    GV_GAContext *ctx;
+    int rc = gdb_scores_begin(g, &ctx, out);
+    if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
-    int rc = N == 0 ? 0 : gdb_ga_scores(ctx, out);
-    for (size_t i = 0; rc == 0 && i < N; i++) {
+    for (size_t i = 0; i < N; i++) {
         GV_GdbAdj adj;
         int blocked = gv_ga_adj(ctx, out->node_ids[i], &adj) &&
                       (any_scored(ctx, adj.out, adj.out_count, i, out->scores) ||
@@ -92,6 +88,5 @@ int graph_maximal_independent_set(const GV_GraphDB *g, GV_GraphNodeScores *out) 
         out->scores[i] = blocked ? 0.0 : 1.0;
     }
 
-    gv_ga_free(ctx);
-    return rc;
+    return gdb_scores_end(ctx, out, 0);
 }

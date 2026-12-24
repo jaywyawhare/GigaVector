@@ -390,6 +390,21 @@ static inline const GV_GdbAdj *gdb_adj_of(const GV_GraphDB *g, uint64_t id, GV_G
 }
 /** @brief Fill @p out with the node ids of the non-empty @p ctx and zeroed scores; 0, or -1 with @p out empty. */
 int gdb_ga_scores(const GV_GAContext *ctx, GV_GraphNodeScores *out);
+/** @brief Pin @p g in *@p ctx and zero one score per node in @p out: 1, 0 for an empty graph (nothing pinned), or -1. */
+static inline int gdb_scores_begin(const GV_GraphDB *g, GV_GAContext **ctx, GV_GraphNodeScores *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!g || !(*ctx = gv_ga_build(g))) return -1;
+    int rc = gv_ga_count(*ctx) == 0 ? 0 : gdb_ga_scores(*ctx, out) != 0 ? -1 : 1;
+    if (rc != 1) gv_ga_free(*ctx);
+    return rc;
+}
+/** @brief Release @p ctx, and the scores too when @p rc is not 0; returns @p rc. */
+static inline int gdb_scores_end(GV_GAContext *ctx, GV_GraphNodeScores *out, int rc) {
+    if (rc != 0) graph_node_scores_free(out);
+    gv_ga_free(ctx);
+    return rc;
+}
 /** @brief As gdb_ga_scores() with uninitialized labels. */
 int gdb_ga_labels(const GV_GAContext *ctx, GV_GraphNodeLabels *out);
 /** @brief Adjacency of a node of @p ctx without creating its entry: @p adj, or NULL when absent. */

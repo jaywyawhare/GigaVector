@@ -15,23 +15,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-/** @brief Pin @p g in *@p ctx and zero one score per node in @p out: 1, 0 for an empty graph (nothing pinned), or -1. */
-static int scores_begin(const GV_GraphDB *g, GV_GAContext **ctx, GV_GraphNodeScores *out) {
-    if (!out) return -1;
-    memset(out, 0, sizeof(*out));
-    if (!g || !(*ctx = gv_ga_build(g))) return -1;
-    int rc = gv_ga_count(*ctx) == 0 ? 0 : gdb_ga_scores(*ctx, out) != 0 ? -1 : 1;
-    if (rc != 1) gv_ga_free(*ctx);
-    return rc;
-}
-
-/** @brief Release @p ctx, and the scores too when @p rc is not 0; returns @p rc. */
-static int scores_end(GV_GAContext *ctx, GV_GraphNodeScores *out, int rc) {
-    if (rc != 0) graph_node_scores_free(out);
-    gv_ga_free(ctx);
-    return rc;
-}
-
 /** @brief Clamp a (possibly negative) edge weight to a non-negative double. */
 static double clamp_w(float w) {
     double d = (double)w;
@@ -112,57 +95,55 @@ static int sssp_scratch_init(SSSPScratch *s, const GV_GraphDB *g, const GV_GACon
     return 0;
 }
 
-int graph_closeness_centrality(const GV_GraphDB *g, int weighted, int directed,
-                               GV_GraphNodeScores *out) {
+/** @brief Score every node with @p score of the distances @p dist[N] from node @p i. */
+static int distance_centrality(const GV_GraphDB *g, int weighted, int directed, GV_GraphNodeScores *out,
+                               double (*score)(const double *dist, size_t N, size_t i)) {
     GV_GAContext *ctx;
-    int rc = scores_begin(g, &ctx, out);
+    int rc = gdb_scores_begin(g, &ctx, out);
     if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
 
     SSSPScratch sc;
-    if (sssp_scratch_init(&sc, g, ctx, N, weighted, directed) != 0) return scores_end(ctx, out, -1);
+    if (sssp_scratch_init(&sc, g, ctx, N, weighted, directed) != 0) return gdb_scores_end(ctx, out, -1);
 
     for (size_t i = 0; i < N; i++) {
         sssp(sc.A, N, i, weighted, sc.dist, sc.queue, &sc.heap);
-        double sum = 0.0;
-        size_t reachable = 0;
-        for (size_t j = 0; j < N; j++) {
-            if (sc.dist[j] != INFINITY) { sum += sc.dist[j]; reachable++; }
-        }
-        double score = 0.0;
-        if (reachable > 1 && sum > 0.0) {
-            score = (double)(reachable - 1) / sum;
-            if (N > 1) score *= (double)(reachable - 1) / (double)(N - 1);
-        }
-        out->scores[i] = score;
+        out->scores[i] = score(sc.dist, N, i);
     }
 
     sssp_scratch_free(&sc);
-    return scores_end(ctx, out, 0);
+    return gdb_scores_end(ctx, out, 0);
+}
+
+static double closeness_score(const double *dist, size_t N, size_t i) {
+    (void)i;
+    double sum = 0.0;
+    size_t reachable = 0;
+    for (size_t j = 0; j < N; j++) {
+        if (dist[j] != INFINITY) { sum += dist[j]; reachable++; }
+    }
+    if (reachable <= 1 || !(sum > 0.0)) return 0.0;
+    double score = (double)(reachable - 1) / sum;
+    return score * ((double)(reachable - 1) / (double)(N - 1));
+}
+
+static double harmonic_score(const double *dist, size_t N, size_t i) {
+    double h = 0.0;
+    for (size_t j = 0; j < N; j++) {
+        if (j == i) continue;
+        if (dist[j] != INFINITY && dist[j] > 0.0) h += 1.0 / dist[j];
+    }
+    return h;
+}
+
+int graph_closeness_centrality(const GV_GraphDB *g, int weighted, int directed,
+                               GV_GraphNodeScores *out) {
+    return distance_centrality(g, weighted, directed, out, closeness_score);
 }
 
 int graph_harmonic_centrality(const GV_GraphDB *g, int weighted, int directed,
                               GV_GraphNodeScores *out) {
-    GV_GAContext *ctx;
-    int rc = scores_begin(g, &ctx, out);
-    if (rc <= 0) return rc;
-    size_t N = gv_ga_count(ctx);
-
-    SSSPScratch sc;
-    if (sssp_scratch_init(&sc, g, ctx, N, weighted, directed) != 0) return scores_end(ctx, out, -1);
-
-    for (size_t i = 0; i < N; i++) {
-        sssp(sc.A, N, i, weighted, sc.dist, sc.queue, &sc.heap);
-        double h = 0.0;
-        for (size_t j = 0; j < N; j++) {
-            if (j == i) continue;
-            if (sc.dist[j] != INFINITY && sc.dist[j] > 0.0) h += 1.0 / sc.dist[j];
-        }
-        out->scores[i] = h;
-    }
-
-    sssp_scratch_free(&sc);
-    return scores_end(ctx, out, 0);
+    return distance_centrality(g, weighted, directed, out, harmonic_score);
 }
 
 typedef struct {
@@ -394,11 +375,11 @@ static int brandes_run(const GV_GraphDB *g, const GV_GAContext *ctx, size_t N,
 int graph_betweenness_centrality(const GV_GraphDB *g, int weighted, int directed,
                                  GV_GraphNodeScores *out) {
     GV_GAContext *ctx;
-    int rc = scores_begin(g, &ctx, out);
+    int rc = gdb_scores_begin(g, &ctx, out);
     if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
 
-    return scores_end(ctx, out, brandes_run(g, ctx, N, weighted, directed, 0, 1.0, out));
+    return gdb_scores_end(ctx, out, brandes_run(g, ctx, N, weighted, directed, 0, 1.0, out));
 }
 
 int graph_betweenness_centrality_approx(const GV_GraphDB *g, int weighted,
@@ -406,13 +387,13 @@ int graph_betweenness_centrality_approx(const GV_GraphDB *g, int weighted,
                                         GV_GraphNodeScores *out) {
     if (num_pivots == 0) return -1;
     GV_GAContext *ctx;
-    int rc = scores_begin(g, &ctx, out);
+    int rc = gdb_scores_begin(g, &ctx, out);
     if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
 
     if (num_pivots > N) num_pivots = N;
     double scale = (double)N / (double)num_pivots;
-    return scores_end(ctx, out, brandes_run(g, ctx, N, weighted, directed, num_pivots, scale, out));
+    return gdb_scores_end(ctx, out, brandes_run(g, ctx, N, weighted, directed, num_pivots, scale, out));
 }
 
 int graph_eigenvector_centrality(const GV_GraphDB *g, size_t max_iters, double tol,
@@ -421,18 +402,18 @@ int graph_eigenvector_centrality(const GV_GraphDB *g, size_t max_iters, double t
     if (tol <= 0.0) tol = 1e-6;
 
     GV_GAContext *ctx;
-    int rc = scores_begin(g, &ctx, out);
+    int rc = gdb_scores_begin(g, &ctx, out);
     if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
 
     GV_CSR *Out = gv_csr_build(g, ctx, GV_CSR_OUT, 1);
-    if (!Out) return scores_end(ctx, out, -1);
+    if (!Out) return gdb_scores_end(ctx, out, -1);
 
     double *x    = (double *)gv_alloc(N * sizeof(double));
     double *xnew = (double *)gv_alloc(N * sizeof(double));
     if (!x || !xnew) {
         gv_free(x); gv_free(xnew); gv_csr_free(Out);
-        return scores_end(ctx, out, -1);
+        return gdb_scores_end(ctx, out, -1);
     }
 
     double init = 1.0 / sqrt((double)N);
@@ -460,12 +441,12 @@ int graph_eigenvector_centrality(const GV_GraphDB *g, size_t max_iters, double t
     for (size_t i = 0; i < N; i++) out->scores[i] = x[i];
 
     gv_free(x); gv_free(xnew); gv_csr_free(Out);
-    return scores_end(ctx, out, 0);
+    return gdb_scores_end(ctx, out, 0);
 }
 
 int graph_degree_centrality(const GV_GraphDB *g, int mode, GV_GraphNodeScores *out) {
     GV_GAContext *ctx;
-    int rc = scores_begin(g, &ctx, out);
+    int rc = gdb_scores_begin(g, &ctx, out);
     if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
 
@@ -484,12 +465,14 @@ int graph_degree_centrality(const GV_GraphDB *g, int mode, GV_GraphNodeScores *o
         out->scores[i] = deg / denom;
     }
 
-    return scores_end(ctx, out, 0);
+    return gdb_scores_end(ctx, out, 0);
 }
 
 static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
                          size_t iters, double damping, const double *teleport,
                          int article_rank, GV_GraphNodeScores *out) {
+    if (iters == 0) iters = 100;
+    if (damping <= 0.0) damping = 0.85;
     GV_CSR *In = gv_csr_build_cached(g, ctx, GV_CSR_IN, 0);
     GV_CSR *Out = gv_csr_build_cached(g, ctx, GV_CSR_OUT, 0);
     if (!In || !Out) {
@@ -559,33 +542,31 @@ static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
     return 0;
 }
 
+/** @brief PageRank, or with @p article ArticleRank, of every node with a uniform teleport. */
+static int uniform_rank(const GV_GraphDB *g, size_t iters, double damping, int article,
+                        GV_GraphNodeScores *out) {
+    GV_GAContext *ctx;
+    int rc = gdb_scores_begin(g, &ctx, out);
+    if (rc <= 0) return rc;
+    return gdb_scores_end(ctx, out, pagerank_core(ctx, g, gv_ga_count(ctx), iters, damping, NULL, article, out));
+}
+
 int graph_pagerank_all(const GV_GraphDB *g, size_t iters, double damping,
                        GV_GraphNodeScores *out) {
-    if (iters == 0) iters = 100;
-    if (damping <= 0.0) damping = 0.85;
-
-    GV_GAContext *ctx;
-    int rc = scores_begin(g, &ctx, out);
-    if (rc <= 0) return rc;
-    size_t N = gv_ga_count(ctx);
-
-    return scores_end(ctx, out, pagerank_core(ctx, g, N, iters, damping, NULL, 0, out));
+    return uniform_rank(g, iters, damping, 0, out);
 }
 
 int graph_personalized_pagerank(const GV_GraphDB *g,
                                 const uint64_t *sources, size_t num_sources,
                                 size_t iters, double damping,
                                 GV_GraphNodeScores *out) {
-    if (iters == 0) iters = 100;
-    if (damping <= 0.0) damping = 0.85;
-
     GV_GAContext *ctx;
-    int rc = scores_begin(g, &ctx, out);
+    int rc = gdb_scores_begin(g, &ctx, out);
     if (rc <= 0) return rc;
     size_t N = gv_ga_count(ctx);
 
     double *teleport = (double *)gv_calloc(N, sizeof(double));
-    if (!teleport) return scores_end(ctx, out, -1);
+    if (!teleport) return gdb_scores_end(ctx, out, -1);
 
     size_t valid = 0;
     if (sources && num_sources > 0) {
@@ -604,20 +585,12 @@ int graph_personalized_pagerank(const GV_GraphDB *g,
 
     rc = pagerank_core(ctx, g, N, iters, damping, teleport, 0, out);
     gv_free(teleport);
-    return scores_end(ctx, out, rc);
+    return gdb_scores_end(ctx, out, rc);
 }
 
 int graph_article_rank(const GV_GraphDB *g, size_t iters, double damping,
                        GV_GraphNodeScores *out) {
-    if (iters == 0) iters = 100;
-    if (damping <= 0.0) damping = 0.85;
-
-    GV_GAContext *ctx;
-    int rc = scores_begin(g, &ctx, out);
-    if (rc <= 0) return rc;
-    size_t N = gv_ga_count(ctx);
-
-    return scores_end(ctx, out, pagerank_core(ctx, g, N, iters, damping, NULL, 1, out));
+    return uniform_rank(g, iters, damping, 1, out);
 }
 
 int graph_hits(const GV_GraphDB *g, size_t iters, double tol,
@@ -648,7 +621,7 @@ int graph_hits(const GV_GraphDB *g, size_t iters, double tol,
     if (!Out || !hub || !auth || !prev) {
         gv_csr_free(Out); gv_free(hub); gv_free(auth); gv_free(prev);
         graph_node_scores_free(hubs);
-        return scores_end(ctx, authorities, -1);
+        return gdb_scores_end(ctx, authorities, -1);
     }
 
     double init = 1.0 / sqrt((double)N);

@@ -56,6 +56,14 @@ static int uadj_build(const GV_GraphDB *g, GV_GAContext *ctx, GV_UAdj *a) {
     return 0;
 }
 
+/** @brief Pin @p g in *@p ctx and build its adjacency: 1, 0 for an empty graph, or -1; nothing is held unless 1. */
+static int uadj_begin(const GV_GraphDB *g, GV_GAContext **ctx, GV_UAdj *a) {
+    if (!(*ctx = gv_ga_build(g))) return -1;
+    int rc = gv_ga_count(*ctx) == 0 ? 0 : uadj_build(g, *ctx, a) != 0 ? -1 : 1;
+    if (rc != 1) gv_ga_free(*ctx);
+    return rc;
+}
+
 /** @brief Renumber @p labels in place to 0..K-1 by first appearance; K, or SIZE_MAX with them unchanged when out of memory. */
 static size_t compact_labels(int64_t *labels, size_t N) {
     size_t cap = N * 2 + 1, K = 0;
@@ -83,13 +91,11 @@ int graph_label_propagation(const GV_GraphDB *g, size_t max_iters,
     memset(out, 0, sizeof(*out));
     if (max_iters == 0) max_iters = 100;
 
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
-    size_t N = gv_ga_count(ctx);
-    if (N == 0) { gv_ga_free(ctx); return 0; }
-
+    GV_GAContext *ctx;
     GV_UAdj adj;
-    if (uadj_build(g, ctx, &adj) != 0) { gv_ga_free(ctx); return -1; }
+    int rc = uadj_begin(g, &ctx, &adj);
+    if (rc <= 0) return rc;
+    size_t N = adj.N;
 
     int64_t  *cand     = (int64_t *)gv_alloc(N * sizeof(int64_t));
     double   *votes    = (double *)gv_alloc(N * sizeof(double));
@@ -425,13 +431,11 @@ static int modularity_levels(const GV_GraphDB *g, size_t max_levels,
     memset(out, 0, sizeof(*out));
     if (max_levels == 0) max_levels = 10;
 
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
-    size_t N = gv_ga_count(ctx);
-    if (N == 0) { gv_ga_free(ctx); return 0; }
-
+    GV_GAContext *ctx;
     GV_UAdj ua;
-    if (uadj_build(g, ctx, &ua) != 0) { gv_ga_free(ctx); return -1; }
+    int rc = uadj_begin(g, &ctx, &ua);
+    if (rc <= 0) return rc;
+    size_t N = ua.N;
 
     uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
     if (!node_ids) { uadj_free(&ua); gv_ga_free(ctx); return -1; }
@@ -625,13 +629,11 @@ int graph_triangle_count(const GV_GraphDB *g, GV_GraphNodeScores *out, uint64_t 
     if (!g || !out) return -1;
     memset(out, 0, sizeof(*out));
 
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
-    size_t N = gv_ga_count(ctx);
-    if (N == 0) { gv_ga_free(ctx); return 0; }
-
+    GV_GAContext *ctx;
     GV_UAdj adj;
-    if (uadj_build(g, ctx, &adj) != 0) { gv_ga_free(ctx); return -1; }
+    int rc = uadj_begin(g, &ctx, &adj);
+    if (rc <= 0) return rc;
+    size_t N = adj.N;
 
     long ncpu_long = gv_get_cpu_count();
     size_t nthreads = (size_t)ncpu_long;
@@ -699,13 +701,11 @@ int graph_kcore(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
     if (!g || !out) return -1;
     memset(out, 0, sizeof(*out));
 
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
-    size_t N = gv_ga_count(ctx);
-    if (N == 0) { gv_ga_free(ctx); return 0; }
-
+    GV_GAContext *ctx;
     GV_UAdj adj;
-    if (uadj_build(g, ctx, &adj) != 0) { gv_ga_free(ctx); return -1; }
+    int rc = uadj_begin(g, &ctx, &adj);
+    if (rc <= 0) return rc;
+    size_t N = adj.N;
 
     size_t   *deg      = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t   *pos      = (size_t *)gv_alloc(N * sizeof(size_t));
