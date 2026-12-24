@@ -406,8 +406,11 @@ static void xs_time(time_t t, char *out, size_t n) {
     strftime(out, n, "%Y-%m-%dT%H:%M:%SZ", &tmv);
 }
 
+static const char SAML_USERS[] =
+    "<saml:Attribute Name=\"groups\"><saml:AttributeValue>users</saml:AttributeValue></saml:Attribute>";
+
 static void build_assertion(char *out, size_t n, const char *id, const char *user,
-                            const char *group, const char *sig) {
+                            const char *attrs, const char *sig) {
     char nb[64], na[64];
     time_t now = time(NULL);
     xs_time(now - 60, nb, sizeof(nb));
@@ -418,14 +421,25 @@ static void build_assertion(char *out, size_t n, const char *id, const char *use
         "<saml:Subject><saml:NameID>%s</saml:NameID></saml:Subject>"
         "<saml:Conditions NotBefore=\"%s\" NotOnOrAfter=\"%s\">"
         "<saml:AudienceRestriction><saml:Audience>urn:sp</saml:Audience></saml:AudienceRestriction>"
-        "</saml:Conditions><saml:AttributeStatement><saml:Attribute Name=\"groups\">"
-        "<saml:AttributeValue>%s</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>"
-        "</saml:Assertion>", id, sig, user, nb, na, group);
+        "</saml:Conditions><saml:AttributeStatement>%s</saml:AttributeStatement>"
+        "</saml:Assertion>", id, sig, user, nb, na, attrs);
 }
 
-static int sign_assertion(EVP_PKEY *key, char *out, size_t n) {
+/** @brief Replace every @p from in @p s, which holds @p n bytes, by @p to. */
+static void replace_all(char *s, size_t n, const char *from, const char *to) {
+    size_t lf = strlen(from), lt = strlen(to);
+    for (char *p = s; (p = strstr(p, from)) != NULL; p += lt) {
+        if (strlen(s) + lt - lf >= n) return;
+        memmove(p + lt, p + lf, strlen(p + lf) + 1);
+        memcpy(p, to, lt);
+    }
+}
+
+/** @brief Sign an assertion for alice carrying @p attrs, with its elements in namespace prefix @p prefix. */
+static int sign_assertion(EVP_PKEY *key, const char *attrs, const char *prefix, char *out, size_t n) {
     char bare[4096];
-    build_assertion(bare, sizeof(bare), "_a1", "alice", "users", "");
+    build_assertion(bare, sizeof(bare), "_a1", "alice", attrs, "");
+    replace_all(bare, sizeof(bare), "saml:", prefix);
     unsigned char dig[32];
     unsigned int dl = 0;
     EVP_Digest(bare, strlen(bare), dig, &dl, EVP_sha256(), NULL);
@@ -450,7 +464,8 @@ static int sign_assertion(EVP_PKEY *key, char *out, size_t n) {
     snprintf(sig, sizeof(sig),
         "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
         "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature>", si, sig_b64);
-    build_assertion(out, n, "_a1", "alice", "users", sig);
+    build_assertion(out, n, "_a1", "alice", attrs, sig);
+    replace_all(out, n, "saml:", prefix);
     return 0;
 }
 
@@ -464,9 +479,7 @@ static GV_SSOToken *saml_validate(GV_SSOManager *mgr, const char *xml) {
     return t;
 }
 
-static int test_saml_signature_wrapping(void) {
-    EVP_PKEY *key = EVP_RSA_gen(2048);
-    ASSERT(key != NULL, "rsa keygen");
+static GV_SSOManager *saml_manager(EVP_PKEY *key) {
     BIO *bio = BIO_new(BIO_s_mem());
     PEM_write_bio_PUBKEY(bio, key);
     char *pem_data = NULL;
@@ -483,10 +496,62 @@ static int test_saml_signature_wrapping(void) {
     cfg.admin_groups = "admins";
     GV_SSOManager *mgr = sso_create(&cfg);
     free(pem);
+    return mgr;
+}
+
+static int test_saml_attribute_prefixes(void) {
+    static const char attrs[] =
+        "<saml:Attribute Name=\"displayName\"><saml:AttributeValue>Name=\"groups\"</saml:AttributeValue></saml:Attribute>"
+        "<saml:Attribute Name=\"dept\" FriendlyName=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>"
+        "<saml:Attribute Name=\"email\"><saml:AttributeValue xsi:type=\"xs:string\">a@b.c</saml:AttributeValue></saml:Attribute>"
+        "<saml:Attribute Name=\"groups\"><saml:AttributeValue>users</saml:AttributeValue><saml:AttributeValue/>"
+        "<saml:AttributeValue>admins<!-- x -->2</saml:AttributeValue>"
+        "<saml:AttributeValue>r&amp;d</saml:AttributeValue></saml:Attribute>"
+        "<saml:Attribute Name=\"other\"><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>";
+    static const char *const prefixes[] = {"saml:", "saml2:", "ns0:", ""};
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    ASSERT(key != NULL, "rsa keygen");
+    GV_SSOManager *mgr = saml_manager(key);
+    ASSERT(mgr != NULL, "create saml");
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        static char doc[8192];
+        ASSERT(sign_assertion(key, attrs, prefixes[i], doc, sizeof(doc)) == 0, "sign");
+        GV_SSOToken *t = saml_validate(mgr, doc);
+        if (!t || !t->subject || strcmp(t->subject, "alice") != 0 || !t->email || strcmp(t->email, "a@b.c") != 0 ||
+            !t->name || strcmp(t->name, "Name=\"groups\"") != 0 || t->group_count != 2 ||
+            strcmp(t->groups[0], "users") != 0 || strcmp(t->groups[1], "r&d") != 0 || t->is_admin) {
+            fprintf(stderr, "FAIL: prefix '%s': token %d, %zu groups, name %s, admin %d\n", prefixes[i], t != NULL,
+                    t ? t->group_count : 0, t && t->name ? t->name : "(none)", t ? t->is_admin : 0);
+            bad++;
+        }
+        sso_free_token(t);
+        char *g = strstr(doc, ">users<");
+        ASSERT(g != NULL, "group present");
+        memcpy(g + 1, "admin", 5);
+        if (saml_validate(mgr, doc) != NULL) {
+            fprintf(stderr, "FAIL: prefix '%s': tampered group accepted\n", prefixes[i]);
+            bad++;
+        }
+        ASSERT(sign_assertion(key, "", prefixes[i], doc, sizeof(doc)) == 0, "sign without attributes");
+        char *aud = strstr(doc, ">urn:sp<");
+        ASSERT(aud != NULL, "audience present");
+        memcpy(aud + 1, "urn:xx", 6);
+        if (saml_validate(mgr, doc) != NULL) bad++;
+    }
+    sso_destroy(mgr);
+    EVP_PKEY_free(key);
+    return bad ? -1 : 0;
+}
+
+static int test_saml_signature_wrapping(void) {
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    ASSERT(key != NULL, "rsa keygen");
+    GV_SSOManager *mgr = saml_manager(key);
     ASSERT(mgr != NULL, "create saml");
 
     static char signed_a[8192], evil[4096], doc[16384];
-    ASSERT(sign_assertion(key, signed_a, sizeof(signed_a)) == 0, "sign");
+    ASSERT(sign_assertion(key, SAML_USERS, "saml:", signed_a, sizeof(signed_a)) == 0, "sign");
 
     GV_SSOToken *t = saml_validate(mgr, signed_a);
     ASSERT(t != NULL, "genuine signed assertion accepted");
@@ -494,7 +559,8 @@ static int test_saml_signature_wrapping(void) {
     ASSERT(t->is_admin == 0, "not admin");
     sso_free_token(t);
 
-    build_assertion(evil, sizeof(evil), "_evil", "root", "admins", "");
+    build_assertion(evil, sizeof(evil), "_evil", "root",
+        "<saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>", "");
     snprintf(doc, sizeof(doc),
         "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"_r\">%s%s</samlp:Response>",
         evil, signed_a);
@@ -553,6 +619,7 @@ int main(void) {
         {"Testing oidc_nonce...",             test_oidc_nonce},
 #ifdef GV_HAVE_OPENSSL
         {"Testing saml_signature_wrapping...", test_saml_signature_wrapping},
+        {"Testing saml_attribute_prefixes...", test_saml_attribute_prefixes},
 #endif
     };
     int n = sizeof(tests) / sizeof(tests[0]);

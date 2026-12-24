@@ -111,9 +111,6 @@ typedef struct {
 
 static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
                                          const char *b64_assertion);
-static int xml_extract_text(const char *xml, const char *tag,
-                            char *out, size_t out_size);
-
 static int http_get(const char *url, int verify_ssl,
                     char **response, size_t *response_len);
 static int http_post_form(const char *url, const char *post_fields,
@@ -960,74 +957,6 @@ static void xml_decode_entities(char *s) {
     *w = '\0';
 }
 
-static int xml_extract_text(const char *xml, const char *tag,
-                            char *out, size_t out_size) {
-    if (!xml || !tag || !out || out_size == 0) return -1;
-
-    char open_tag[256];
-    char close_tag[256];
-    snprintf(open_tag, sizeof(open_tag), "<%s", tag);
-    snprintf(close_tag, sizeof(close_tag), "</%s>", tag);
-
-    const char *start = strstr(xml, open_tag);
-    if (!start) return -1;
-
-    const char *after = start + strlen(open_tag);
-    if (*after != '>' && *after != '/' && *after != ' ' && *after != '\t' &&
-        *after != '\r' && *after != '\n') {
-        return -1;
-    }
-
-    const char *gt = strchr(start, '>');
-    if (!gt) return -1;
-    gt++;
-
-    const char *end = strstr(gt, close_tag);
-    if (!end) return -1;
-
-    size_t len = (size_t)(end - gt);
-    if (len >= out_size) len = out_size - 1;
-
-    memcpy(out, gt, len);
-    out[len] = '\0';
-    xml_decode_entities(out);
-
-    return 0;
-}
-
-static int xml_extract_attribute_value(const char *xml, const char *attr_name,
-                                       char *out, size_t out_size) {
-    if (!xml || !attr_name || !out || out_size == 0) return -1;
-
-    char needle[512];
-    snprintf(needle, sizeof(needle), "Name=\"%s\"", attr_name);
-    const char *attr_elem = strstr(xml, needle);
-    if (!attr_elem) return -1;
-
-    const char *attr_end = strstr(attr_elem, "</Attribute");
-    if (!attr_end) attr_end = strstr(attr_elem, "</saml:Attribute");
-    if (!attr_end) attr_end = xml + strlen(xml);
-
-    const char *val = strstr(attr_elem, "<AttributeValue");
-    if (!val || val >= attr_end)
-        val = strstr(attr_elem, "<saml:AttributeValue");
-    if (!val || val >= attr_end) return -1;
-
-    const char *gt = strchr(val, '>');
-    if (!gt || gt >= attr_end) return -1;
-    gt++;
-
-    const char *end = strchr(gt, '<');
-    if (!end || end >= attr_end) return -1;
-
-    size_t len = (size_t)(end - gt);
-    if (len >= out_size) len = out_size - 1;
-    memcpy(out, gt, len);
-    out[len] = '\0';
-    xml_decode_entities(out);
-    return 0;
-}
-
 #ifdef GV_HAVE_OPENSSL
 static int saml_b64_decode(const char *in, size_t in_len,
                            unsigned char *out, size_t *out_len) {
@@ -1073,8 +1002,6 @@ static const char *saml_find_open_tag(const char *from, const char *local) {
     }
     return NULL;
 }
-
-#ifdef GV_HAVE_OPENSSL
 
 static int saml_element_extent(const char *open_tag, const char *local,
                                const char **elem_end) {
@@ -1127,6 +1054,70 @@ static int saml_element_extent(const char *open_tag, const char *local,
     return -1;
 }
 
+/** @brief Content of the first <Attribute> whose Name is @p name, in any namespace prefix, up to *@p end; NULL when absent. */
+static const char *saml_find_attribute(const char *xml, const char *name, const char **end) {
+    char needle[512];
+    size_t len = (size_t)snprintf(needle, sizeof(needle), "Name=\"%s\"", name);
+    if (len >= sizeof(needle)) return NULL;
+    for (const char *p = xml; (p = saml_find_open_tag(p, "Attribute")) != NULL; p++) {
+        const char *gt = strchr(p, '>');
+        if (!gt) return NULL;
+        for (const char *at = p; (at = strstr(at, needle)) != NULL && at < gt; at += len) {
+            if (!isspace((unsigned char)at[-1])) continue;
+            return saml_element_extent(p, "Attribute", end) == 0 ? gt + 1 : NULL;
+        }
+    }
+    return NULL;
+}
+
+/** @brief Text of the next <@p local> in [@p from, @p end) holding nothing but text, with its length; NULL when there is none. */
+static const char *saml_next_text(const char *from, const char *end, const char *local, size_t *len) {
+    for (const char *p = from; (p = saml_find_open_tag(p, local)) != NULL && p < end; p++) {
+        const char *gt = strchr(p, '>');
+        const char *lt = gt ? strchr(gt, '<') : NULL;
+        if (!lt || lt >= end) return NULL;
+        if (gt[-1] == '/' || lt[1] != '/') continue;
+        *len = (size_t)(lt - gt) - 1;
+        return gt + 1;
+    }
+    return NULL;
+}
+
+/** @brief Copy @p len bytes of XML @p text to @p out, cut to fit, and decode its entities. */
+static void saml_copy_text(const char *text, size_t len, char *out, size_t out_size) {
+    if (len >= out_size) len = out_size - 1;
+    memcpy(out, text, len);
+    out[len] = '\0';
+    xml_decode_entities(out);
+}
+
+/** @brief Copy the first value of attribute @p name, cut to fit @p out; -1 when it has none. */
+static int saml_attribute(const char *xml, const char *name, char *out, size_t out_size) {
+    const char *end = NULL;
+    size_t len = 0;
+    const char *at = saml_find_attribute(xml, name, &end);
+    if (!at || !(at = saml_next_text(at, end, "AttributeValue", &len))) return -1;
+    saml_copy_text(at, len, out, out_size);
+    return 0;
+}
+
+/** @brief Add every value of attribute @p name to the groups of @p token, at most MAX_GROUPS. */
+static void saml_take_groups(GV_SSOToken *token, const char *xml, const char *name) {
+    const char *end = NULL;
+    size_t len = 0;
+    const char *at = saml_find_attribute(xml, name, &end);
+    if (!at || !(at = saml_next_text(at, end, "AttributeValue", &len))) return;
+    token->groups = gv_calloc(MAX_GROUPS, sizeof(char *));
+    for (; token->groups && at && token->group_count < MAX_GROUPS;
+         at = saml_next_text(at + len, end, "AttributeValue", &len)) {
+        char buf[512];
+        if (len >= sizeof(buf)) continue;
+        saml_copy_text(at, len, buf, sizeof(buf));
+        if ((token->groups[token->group_count] = gv_dup_cstr(buf)) != NULL) token->group_count++;
+    }
+}
+
+#ifdef GV_HAVE_OPENSSL
 static EVP_PKEY *saml_pkey_from_trust_pem(const char *pem) {
     if (!pem || !pem[0]) return NULL;
     BIO *bio = BIO_new_mem_buf(pem, -1);
@@ -1510,87 +1501,40 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
 
     char buf[512];
 
-    if (xml_extract_text(xml, "saml:NameID", buf, sizeof(buf)) == 0 ||
-        xml_extract_text(xml, "saml2:NameID", buf, sizeof(buf)) == 0 ||
-        xml_extract_text(xml, "NameID", buf, sizeof(buf)) == 0) {
+    size_t name_len = 0;
+    const char *name_id = saml_next_text(xml, xml + decoded_len, "NameID", &name_len);
+    if (name_id) {
+        saml_copy_text(name_id, name_len, buf, sizeof(buf));
         token->subject = gv_dup_cstr(buf);
     }
 
-    if (xml_extract_attribute_value(xml, "email", buf, sizeof(buf)) == 0 ||
-        xml_extract_attribute_value(xml,
+    if (saml_attribute(xml, "email", buf, sizeof(buf)) == 0 ||
+        saml_attribute(xml,
             "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
             buf, sizeof(buf)) == 0 ||
-        xml_extract_attribute_value(xml,
+        saml_attribute(xml,
             "urn:oid:0.9.2342.19200300.100.1.3", buf, sizeof(buf)) == 0) {
         token->email = gv_dup_cstr(buf);
     }
 
-    if (xml_extract_attribute_value(xml, "name", buf, sizeof(buf)) == 0 ||
-        xml_extract_attribute_value(xml, "displayName", buf, sizeof(buf)) == 0 ||
-        xml_extract_attribute_value(xml,
+    if (saml_attribute(xml, "name", buf, sizeof(buf)) == 0 ||
+        saml_attribute(xml, "displayName", buf, sizeof(buf)) == 0 ||
+        saml_attribute(xml,
             "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
             buf, sizeof(buf)) == 0 ||
-        xml_extract_attribute_value(xml,
+        saml_attribute(xml,
             "urn:oid:2.16.840.1.113730.3.1.241", buf, sizeof(buf)) == 0) {
         token->name = gv_dup_cstr(buf);
     }
 
-#define EXTRACT_MULTI(attr_name_str, dest_arr, dest_count) do { \
-    char needle_m[512]; \
-    snprintf(needle_m, sizeof(needle_m), "Name=\"%s\"", (attr_name_str)); \
-    const char *ae = strstr(xml, needle_m); \
-    if (ae) { \
-        const char *ae_end = strstr(ae, "</Attribute"); \
-        if (!ae_end) ae_end = strstr(ae, "</saml:Attribute"); \
-        if (!ae_end) ae_end = xml + decoded_len; \
-        size_t cnt = 0; \
-        const char *pp = ae; \
-        while (pp < ae_end) { \
-            const char *vs = strstr(pp, "<AttributeValue"); \
-            if (!vs || vs >= ae_end) { break; } cnt++; pp = vs + 1; \
-        } \
-        if (cnt > MAX_GROUPS) cnt = MAX_GROUPS; \
-        if (cnt > 0) { \
-            (dest_arr) = gv_calloc(cnt, sizeof(char *)); \
-            if ((dest_arr)) { \
-                pp = ae; size_t ix = 0; \
-                while (pp < ae_end && ix < cnt) { \
-                    const char *vs = strstr(pp, "<AttributeValue"); \
-                    if (!vs || vs >= ae_end) break; \
-                    const char *gtp = strchr(vs, '>'); \
-                    if (!gtp || gtp >= ae_end) { break; } gtp++; \
-                    const char *ep = strchr(gtp, '<'); \
-                    if (!ep || ep >= ae_end) break; \
-                    size_t vl = (size_t)(ep - gtp); \
-                    if (vl < sizeof(buf)) { \
-                        memcpy(buf, gtp, vl); buf[vl] = '\0'; \
-                        xml_decode_entities(buf); \
-                        (dest_arr)[ix++] = gv_dup_cstr(buf); \
-                    } \
-                    pp = ep; \
-                } \
-                (dest_count) = ix; \
-            } \
-        } \
-    } \
-} while (0)
-
-    if (!token->groups) {
-        EXTRACT_MULTI("groups", token->groups, token->group_count);
-    }
-    if (!token->groups) {
-        EXTRACT_MULTI("http://schemas.xmlsoap.org/claims/Group",
-                      token->groups, token->group_count);
-    }
-    if (!token->groups) {
-        EXTRACT_MULTI("urn:oid:1.3.6.1.4.1.5923.1.5.1.1",
-                      token->groups, token->group_count);
+    static const char *const group_attributes[] = {
+        "groups", "http://schemas.xmlsoap.org/claims/Group", "urn:oid:1.3.6.1.4.1.5923.1.5.1.1",
+    };
+    for (size_t i = 0; i < sizeof(group_attributes) / sizeof(group_attributes[0]) && !token->groups; i++) {
+        saml_take_groups(token, xml, group_attributes[i]);
     }
 
-#undef EXTRACT_MULTI
-
-    const char *conditions = strstr(xml, "<Conditions");
-    if (!conditions) conditions = strstr(xml, "<saml:Conditions");
+    const char *conditions = saml_find_open_tag(xml, "Conditions");
     if (conditions) {
         const char *not_before = strstr(conditions, "NotBefore=\"");
         if (not_before) {
@@ -1626,14 +1570,11 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
     }
 
     if (config && config->saml_entity_id && config->saml_entity_id[0]) {
-        const char *ar = strstr(xml, "<AudienceRestriction");
-        if (!ar) ar = strstr(xml, ":AudienceRestriction");
+        const char *ar = saml_find_open_tag(xml, "AudienceRestriction");
+        const char *ar_end = NULL;
         int audience_ok = 0;
-        if (ar) {
-            const char *ar_end = strstr(ar, "</AudienceRestriction");
-            if (!ar_end) ar_end = xml + decoded_len;
-            const char *aud = strstr(ar, "<Audience");
-            if (!aud) aud = strstr(ar, ":Audience");
+        if (ar && saml_element_extent(ar, "AudienceRestriction", &ar_end) == 0) {
+            const char *aud = saml_find_open_tag(ar, "Audience");
             while (aud && aud < ar_end) {
                 const char *gt = strchr(aud, '>');
                 if (!gt || gt >= ar_end) break;
@@ -1648,8 +1589,7 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
                     audience_ok = 1;
                     break;
                 }
-                aud = strstr(end, "<Audience");
-                if (!aud) aud = strstr(end, ":Audience");
+                aud = saml_find_open_tag(end, "Audience");
             }
         }
         if (!audience_ok) {
