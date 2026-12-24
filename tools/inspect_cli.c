@@ -42,6 +42,14 @@ static int ends_with(const char *str, const char *suffix) {
 static void inspect_backup(const char *path, int stats, int verify, int json) {
     if (verify) {
         GV_BackupResult *result = backup_verify(path, NULL);
+        if (!result) {
+            if (json) {
+                printf("{\"error\": \"Failed to verify backup\"}\n");
+            } else {
+                fprintf(stderr, "Error: Failed to verify backup\n");
+            }
+            return;
+        }
         if (json) {
             printf("{\"valid\": %s", result->success ? "true" : "false");
             if (result->error_message) {
