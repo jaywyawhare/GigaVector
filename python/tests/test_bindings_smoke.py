@@ -55,6 +55,34 @@ class TestSchema(unittest.TestCase):
         self.assertTrue(s.has_field("name"))
 
 
+class TestTimeTravel(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mgr = gv.TimeTravelManager()
+        self.addCleanup(self.mgr.close)
+        self.first = self.mgr.record_insert(7, [1.0, 2.0])
+        self.second = self.mgr.record_update(7, [1.0, 2.0], [3.0, 4.0])
+        self.third = self.mgr.record_delete(7, [3.0, 4.0])
+
+    def test_query_at_version(self) -> None:
+        self.assertEqual(self.mgr.query_at_version(self.first, 7, 2), [1.0, 2.0])
+        self.assertEqual(self.mgr.query_at_version(self.second, 7, 2), [3.0, 4.0])
+        self.assertIsNone(self.mgr.query_at_version(self.third, 7, 2))
+        self.assertIsNone(self.mgr.query_at_version(self.first, 8, 2))
+        with self.assertRaises(RuntimeError):
+            self.mgr.query_at_version(0, 7, 2)
+
+    def test_query_at_timestamp(self) -> None:
+        mgr = gv.TimeTravelManager()
+        self.addCleanup(mgr.close)
+        mgr.record_insert(7, [1.0, 2.0])
+        when = mgr.list_versions()[0].timestamp
+        self.assertEqual(mgr.query_at_timestamp(when, 7, 2), [1.0, 2.0])
+        self.assertIsNone(mgr.query_at_timestamp(when, 8, 2))
+        self.assertIsNone(mgr.query_at_timestamp(when - 1, 7, 2))
+        with self.assertRaises(RuntimeError):
+            mgr.query_at_timestamp(when, 7, 0)
+
+
 class TestHybridSearch(unittest.TestCase):
     def test_dense_sparse_fusion(self) -> None:
         db = gv.Database.open(None, dimension=3, index=gv.IndexType.FLAT)

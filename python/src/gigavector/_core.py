@@ -8534,17 +8534,21 @@ class TimeTravelManager(_AutoClose):
         c_vec = ffi.new("float[]", list(vector))
         return lib.gv_tt_record_delete(self._mgr, index, c_vec, len(vector))
 
-    def query_at_version(self, version_id: int, index: int, dimension: int) -> list[float]:
+    def query_at_version(self, version_id: int, index: int, dimension: int) -> list[float] | None:
+        """The vector as of ``version_id``; None when it did not exist then."""
         output = ffi.new("float[]", dimension)
-        if lib.gv_tt_query_at_version(self._mgr, version_id, index, output, dimension) != 0:
+        found = lib.gv_tt_query_at_version(self._mgr, version_id, index, output, dimension)
+        if found < 0:
             raise RuntimeError("Failed to query at version")
-        return [output[i] for i in range(dimension)]
+        return [output[i] for i in range(dimension)] if found else None
 
-    def query_at_timestamp(self, timestamp: int, index: int, dimension: int) -> list[float]:
+    def query_at_timestamp(self, timestamp: int, index: int, dimension: int) -> list[float] | None:
+        """The vector as of ``timestamp``; None when it did not exist then."""
         output = ffi.new("float[]", dimension)
-        if lib.gv_tt_query_at_timestamp(self._mgr, timestamp, index, output, dimension) != 0:
+        found = lib.gv_tt_query_at_timestamp(self._mgr, timestamp, index, output, dimension)
+        if found < 0:
             raise RuntimeError("Failed to query at timestamp")
-        return [output[i] for i in range(dimension)]
+        return [output[i] for i in range(dimension)] if found else None
 
     @property
     def current_version(self) -> int:
