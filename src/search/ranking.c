@@ -73,20 +73,14 @@ static GV_RankNode *node_signal(GV_Arena *arena, const char *name) {
     return n;
 }
 
-static GV_RankNode *node_binary(GV_Arena *arena, GV_RankOp op, GV_RankNode *left, GV_RankNode *right) {
+/** @brief Operation @p op on up to three children; the ones it does not take are NULL. */
+static GV_RankNode *node_op(GV_Arena *arena, GV_RankOp op, GV_RankNode *left, GV_RankNode *right, GV_RankNode *third) {
     GV_RankNode *n = node_alloc(arena);
     if (!n) return NULL;
     n->op = op;
     n->operand.children.left = left;
     n->operand.children.right = right;
-    return n;
-}
-
-static GV_RankNode *node_unary(GV_Arena *arena, GV_RankOp op, GV_RankNode *child) {
-    GV_RankNode *n = node_alloc(arena);
-    if (!n) return NULL;
-    n->op = op;
-    n->operand.children.left = child;
+    n->operand.children.third = third;
     return n;
 }
 
@@ -179,201 +173,60 @@ static void next_token(Parser *p) {
 }
 
 static GV_RankNode *parse_expr(Parser *p);
-static GV_RankNode *parse_term(Parser *p);
-static GV_RankNode *parse_factor(Parser *p);
 
-/**
- * @brief Parse a function call: func '(' arg (',' arg)* ')'
- *
- * Supported functions:
- *   decay_exp(signal, origin, scale)
- *   decay_gauss(signal, origin, scale)
- *   decay_linear(signal, origin, scale)
- *   log(expr)
- *   pow(base, exponent)
- *   clamp(expr, lo, hi)
- *   max(a, b)
- *   min(a, b)
- *   linear(expr, a, b)  -- computes a*expr + b
- */
+/** Functions a ranking expression may call, and how many arguments each takes. */
+static const struct {
+    const char *name;
+    GV_RankOp op;
+    int nargs;
+} RANK_FUNCS[] = {
+    {"decay_exp", GV_RANK_DECAY_EXP, 3}, {"decay_gauss", GV_RANK_DECAY_GAUSS, 3}, {"decay_linear", GV_RANK_DECAY_LINEAR, 3},
+    {"log", GV_RANK_LOG, 1}, {"pow", GV_RANK_POW, 2}, {"clamp", GV_RANK_CLAMP, 3},
+    {"max", GV_RANK_MAX, 2}, {"min", GV_RANK_MIN, 2}, {"linear", GV_RANK_LINEAR, 3},
+};
+
+/** @brief Parse the arguments of function @p name, whose '(' is the current token. */
 static GV_RankNode *parse_func(Parser *p, const char *name) {
-    if (p->cur.type != TOK_LPAREN) {
+    const size_t count = sizeof(RANK_FUNCS) / sizeof(RANK_FUNCS[0]);
+    size_t f = 0;
+    while (f < count && strcmp(RANK_FUNCS[f].name, name) != 0) f++;
+    if (f == count) {
         p->has_error = 1;
         return NULL;
+    }
+    GV_RankNode *arg[3] = {NULL, NULL, NULL};
+    for (int i = 0; i < RANK_FUNCS[f].nargs; i++) {
+        next_token(p);
+        arg[i] = parse_expr(p);
+        if (!arg[i] || p->has_error) return NULL;
+        if (p->cur.type != (i + 1 < RANK_FUNCS[f].nargs ? TOK_COMMA : TOK_RPAREN)) {
+            p->has_error = 1;
+            return NULL;
+        }
     }
     next_token(p);
-
-    if (strcmp(name, "decay_exp") == 0 ||
-        strcmp(name, "decay_gauss") == 0 ||
-        strcmp(name, "decay_linear") == 0) {
-
-        GV_RankOp op;
-        if (strcmp(name, "decay_exp") == 0)        op = GV_RANK_DECAY_EXP;
-        else if (strcmp(name, "decay_gauss") == 0)  op = GV_RANK_DECAY_GAUSS;
-        else                                        op = GV_RANK_DECAY_LINEAR;
-
-        GV_RankNode *val = parse_expr(p);
-        if (!val || p->has_error) { return NULL; }
-
-        if (p->cur.type != TOK_COMMA) { p->has_error = 1; return NULL; }
-        next_token(p);
-
-        GV_RankNode *origin_node = parse_expr(p);
-        if (!origin_node || p->has_error) {  return NULL; }
-
-        if (p->cur.type != TOK_COMMA) { p->has_error = 1;  return NULL; }
-        next_token(p);
-
-        GV_RankNode *scale_node = parse_expr(p);
-        if (!scale_node || p->has_error) {   return NULL; }
-
-        if (p->cur.type != TOK_RPAREN) { p->has_error = 1;   return NULL; }
-        next_token(p);
-
-        GV_RankNode *n = node_alloc(p->arena);
-        if (!n) {   return NULL; }
-        n->op = op;
-        n->operand.children.left  = val;
-        n->operand.children.right = origin_node;
-        n->operand.children.third = scale_node;
-
-        if (origin_node->op == GV_RANK_OP_CONST) n->decay_origin = origin_node->operand.constant;
-        if (scale_node->op == GV_RANK_OP_CONST)  n->decay_scale  = scale_node->operand.constant;
-
-        return n;
-    }
-
-    if (strcmp(name, "log") == 0) {
-        GV_RankNode *child = parse_expr(p);
-        if (!child || p->has_error) { return NULL; }
-        if (p->cur.type != TOK_RPAREN) { p->has_error = 1; return NULL; }
-        next_token(p);
-        return node_unary(p->arena, GV_RANK_LOG, child);
-    }
-
-    if (strcmp(name, "pow") == 0) {
-        GV_RankNode *base = parse_expr(p);
-        if (!base || p->has_error) { return NULL; }
-        if (p->cur.type != TOK_COMMA) { p->has_error = 1; return NULL; }
-        next_token(p);
-        GV_RankNode *exponent = parse_expr(p);
-        if (!exponent || p->has_error) {  return NULL; }
-        if (p->cur.type != TOK_RPAREN) { p->has_error = 1;  return NULL; }
-        next_token(p);
-        return node_binary(p->arena, GV_RANK_POW, base, exponent);
-    }
-
-    if (strcmp(name, "clamp") == 0) {
-        GV_RankNode *child = parse_expr(p);
-        if (!child || p->has_error) { return NULL; }
-        if (p->cur.type != TOK_COMMA) { p->has_error = 1; return NULL; }
-        next_token(p);
-        GV_RankNode *lo = parse_expr(p);
-        if (!lo || p->has_error) {  return NULL; }
-        if (p->cur.type != TOK_COMMA) { p->has_error = 1;  return NULL; }
-        next_token(p);
-        GV_RankNode *hi = parse_expr(p);
-        if (!hi || p->has_error) {   return NULL; }
-        if (p->cur.type != TOK_RPAREN) { p->has_error = 1;   return NULL; }
-        next_token(p);
-
-        GV_RankNode *n = node_alloc(p->arena);
-        if (!n) {   return NULL; }
-        n->op = GV_RANK_CLAMP;
-        n->operand.children.left  = child;
-        n->operand.children.right = lo;
-        n->operand.children.third = hi;
-        return n;
-    }
-
-    if (strcmp(name, "max") == 0) {
-        GV_RankNode *a = parse_expr(p);
-        if (!a || p->has_error) { return NULL; }
-        if (p->cur.type != TOK_COMMA) { p->has_error = 1; return NULL; }
-        next_token(p);
-        GV_RankNode *b = parse_expr(p);
-        if (!b || p->has_error) {  return NULL; }
-        if (p->cur.type != TOK_RPAREN) { p->has_error = 1;  return NULL; }
-        next_token(p);
-        return node_binary(p->arena, GV_RANK_MAX, a, b);
-    }
-
-    if (strcmp(name, "min") == 0) {
-        GV_RankNode *a = parse_expr(p);
-        if (!a || p->has_error) { return NULL; }
-        if (p->cur.type != TOK_COMMA) { p->has_error = 1; return NULL; }
-        next_token(p);
-        GV_RankNode *b = parse_expr(p);
-        if (!b || p->has_error) {  return NULL; }
-        if (p->cur.type != TOK_RPAREN) { p->has_error = 1;  return NULL; }
-        next_token(p);
-        return node_binary(p->arena, GV_RANK_MIN, a, b);
-    }
-
-    if (strcmp(name, "linear") == 0) {
-        GV_RankNode *child = parse_expr(p);
-        if (!child || p->has_error) { return NULL; }
-        if (p->cur.type != TOK_COMMA) { p->has_error = 1; return NULL; }
-        next_token(p);
-        GV_RankNode *a_node = parse_expr(p);
-        if (!a_node || p->has_error) {  return NULL; }
-        if (p->cur.type != TOK_COMMA) { p->has_error = 1;  return NULL; }
-        next_token(p);
-        GV_RankNode *b_node = parse_expr(p);
-        if (!b_node || p->has_error) {   return NULL; }
-        if (p->cur.type != TOK_RPAREN) { p->has_error = 1;   return NULL; }
-        next_token(p);
-
-        GV_RankNode *n = node_alloc(p->arena);
-        if (!n) {   return NULL; }
-        n->op = GV_RANK_LINEAR;
-        n->operand.children.left  = child;
-        n->operand.children.right = a_node;
-        n->operand.children.third = b_node;
-
-        if (a_node->op == GV_RANK_OP_CONST) n->scale  = a_node->operand.constant;
-        if (b_node->op == GV_RANK_OP_CONST) n->offset = b_node->operand.constant;
-
-        return n;
-    }
-
-    p->has_error = 1;
-    return NULL;
+    return node_op(p->arena, RANK_FUNCS[f].op, arg[0], arg[1], arg[2]);
 }
 
-/**
- * @brief Parse a factor (highest precedence).
- *
- * factor := NUMBER | IDENT | func '(' args ')' | '(' expr ')' | '-' factor
- */
-static GV_RankNode *parse_factor_inner(Parser *p);
+static GV_RankNode *parse_factor(Parser *p);
 
-/** @brief parse_factor_inner bounded to GV_RANK_MAX_DEPTH levels of nesting. */
-static GV_RankNode *parse_factor(Parser *p) {
-    if (p->has_error) return NULL;
-    if (++p->depth > GV_RANK_MAX_DEPTH) {
-        p->has_error = 1;
-        return NULL;
-    }
-    GV_RankNode *n = parse_factor_inner(p);
-    p->depth--;
-    return n;
-}
-
+/** @brief factor := NUMBER | IDENT | func '(' args ')' | '(' expr ')' | '-' factor */
 static GV_RankNode *parse_factor_inner(Parser *p) {
-
     if (p->cur.type == TOK_MINUS) {
         next_token(p);
         GV_RankNode *child = parse_factor(p);
         if (!child) return NULL;
-        return node_unary(p->arena, GV_RANK_NEG, child);
+        return node_op(p->arena, GV_RANK_NEG, child, NULL, NULL);
     }
 
     if (p->cur.type == TOK_LPAREN) {
         next_token(p);
         GV_RankNode *inner = parse_expr(p);
-        if (!inner || p->has_error) { return NULL; }
-        if (p->cur.type != TOK_RPAREN) { p->has_error = 1; return NULL; }
+        if (!inner || p->has_error) return NULL;
+        if (p->cur.type != TOK_RPAREN) {
+            p->has_error = 1;
+            return NULL;
+        }
         next_token(p);
         return inner;
     }
@@ -400,9 +253,19 @@ static GV_RankNode *parse_factor_inner(Parser *p) {
     return NULL;
 }
 
-/**
- * @brief Parse a term: factor (('*' | '/') factor)*
- */
+/** @brief parse_factor_inner bounded to GV_RANK_MAX_DEPTH levels of nesting. */
+static GV_RankNode *parse_factor(Parser *p) {
+    if (p->has_error) return NULL;
+    if (++p->depth > GV_RANK_MAX_DEPTH) {
+        p->has_error = 1;
+        return NULL;
+    }
+    GV_RankNode *n = parse_factor_inner(p);
+    p->depth--;
+    return n;
+}
+
+/** @brief term := factor (('*' | '/') factor)* */
 static GV_RankNode *parse_term(Parser *p) {
     GV_RankNode *left = parse_factor(p);
     if (!left || p->has_error) return left;
@@ -412,19 +275,16 @@ static GV_RankNode *parse_term(Parser *p) {
         next_token(p);
 
         GV_RankNode *right = parse_factor(p);
-        if (!right || p->has_error) {  return NULL;
-        }
+        if (!right || p->has_error) return NULL;
 
-        left = node_binary(p->arena, op_tok == TOK_STAR ? GV_RANK_MUL : GV_RANK_OP_DIV, left, right);
+        left = node_op(p->arena, op_tok == TOK_STAR ? GV_RANK_MUL : GV_RANK_OP_DIV, left, right, NULL);
         if (!left) return NULL;
     }
 
     return left;
 }
 
-/**
- * @brief Parse an expression: term (('+' | '-') term)*
- */
+/** @brief expr := term (('+' | '-') term)* */
 static GV_RankNode *parse_expr(Parser *p) {
     GV_RankNode *left = parse_term(p);
     if (!left || p->has_error) return left;
@@ -434,95 +294,60 @@ static GV_RankNode *parse_expr(Parser *p) {
         next_token(p);
 
         GV_RankNode *right = parse_term(p);
-        if (!right || p->has_error) {  return NULL;
-        }
+        if (!right || p->has_error) return NULL;
 
-        left = node_binary(p->arena, op_tok == TOK_PLUS ? GV_RANK_ADD : GV_RANK_OP_SUB, left, right);
+        left = node_op(p->arena, op_tok == TOK_PLUS ? GV_RANK_ADD : GV_RANK_OP_SUB, left, right, NULL);
         if (!left) return NULL;
     }
 
     return left;
 }
 
-GV_RankExpr *rank_expr_parse(const char *expression) {
-    if (!expression) return NULL;
-
+/** @brief Expression without a root yet; NULL on OOM. */
+static GV_RankExpr *rank_expr_new(void) {
     GV_RankExpr *expr = gv_calloc(1, sizeof(GV_RankExpr));
-    if (!expr) return NULL;
-    if (gv_arena_init(&expr->arena, GV_RANK_ARENA_BYTES) != 0) {
+    if (expr && gv_arena_init(&expr->arena, GV_RANK_ARENA_BYTES) != 0) {
         gv_free(expr);
         return NULL;
     }
+    return expr;
+}
+
+GV_RankExpr *rank_expr_parse(const char *expression) {
+    if (!expression) return NULL;
+    GV_RankExpr *expr = rank_expr_new();
+    if (!expr) return NULL;
 
     Parser parser;
     memset(&parser, 0, sizeof(parser));
     parser.src = expression;
-    parser.pos = 0;
-    parser.has_error = 0;
     parser.arena = &expr->arena;
-
     next_token(&parser);
-
-    GV_RankNode *root = parse_expr(&parser);
-
-    if (parser.has_error || !root || parser.cur.type != TOK_EOF) {
-        gv_arena_fini(&expr->arena);
-        gv_free(expr);
+    expr->root = parse_expr(&parser);
+    if (parser.has_error || !expr->root || parser.cur.type != TOK_EOF) {
+        rank_expr_destroy(expr);
         return NULL;
     }
-
-    expr->root = root;
     return expr;
 }
 
 GV_RankExpr *rank_expr_create_weighted(size_t n, const char **signal_names,
                                           const double *weights) {
     if (n == 0 || !signal_names || !weights) return NULL;
-
-    GV_RankExpr *expr = gv_calloc(1, sizeof(GV_RankExpr));
+    GV_RankExpr *expr = rank_expr_new();
     if (!expr) return NULL;
-    if (gv_arena_init(&expr->arena, GV_RANK_ARENA_BYTES) != 0) {
-        gv_free(expr);
-        return NULL;
-    }
-
-    GV_RankNode *sum = NULL;
 
     for (size_t i = 0; i < n; i++) {
-        if (!signal_names[i]) {
-            gv_arena_fini(&expr->arena);
-            gv_free(expr);
-            return NULL;
-        }
-
-        GV_RankNode *w = node_const(&expr->arena, weights[i]);
-        GV_RankNode *s = node_signal(&expr->arena, signal_names[i]);
-        if (!w || !s) {
-            gv_arena_fini(&expr->arena);
-            gv_free(expr);
-            return NULL;
-        }
-
-        GV_RankNode *term = node_binary(&expr->arena, GV_RANK_MUL, w, s);
+        GV_RankNode *w = signal_names[i] ? node_const(&expr->arena, weights[i]) : NULL;
+        GV_RankNode *s = w ? node_signal(&expr->arena, signal_names[i]) : NULL;
+        GV_RankNode *term = s ? node_op(&expr->arena, GV_RANK_MUL, w, s, NULL) : NULL;
+        if (term && i > 0) term = node_op(&expr->arena, GV_RANK_ADD, expr->root, term, NULL);
         if (!term) {
-            gv_arena_fini(&expr->arena);
-            gv_free(expr);
+            rank_expr_destroy(expr);
             return NULL;
         }
-
-        if (!sum) {
-            sum = term;
-        } else {
-            sum = node_binary(&expr->arena, GV_RANK_ADD, sum, term);
-            if (!sum) {
-                gv_arena_fini(&expr->arena);
-                gv_free(expr);
-                return NULL;
-            }
-        }
+        expr->root = term;
     }
-
-    expr->root = sum;
     return expr;
 }
 
@@ -544,132 +369,44 @@ static double lookup_signal(const char *name, const GV_RankSignal *signals, size
     return 0.0;
 }
 
-/**
- * @brief Exponential decay: exp(-|val - origin| / scale).
- */
-static double decay_exp(double val, double origin, double scale) {
-    if (scale <= 0.0) return 0.0;
-    return exp(-fabs(val - origin) / scale);
-}
-
-/**
- * @brief Gaussian decay: exp(-0.5 * ((val - origin) / scale)^2).
- */
-static double decay_gauss(double val, double origin, double scale) {
-    if (scale <= 0.0) return 0.0;
-    double z = (val - origin) / scale;
-    return exp(-0.5 * z * z);
-}
-
-/**
- * @brief Linear decay: max(0, 1 - |val - origin| / scale).
- */
-static double decay_linear(double val, double origin, double scale) {
-    if (scale <= 0.0) return 0.0;
-    double d = fabs(val - origin) / scale;
-    return d >= 1.0 ? 0.0 : 1.0 - d;
-}
-
 static double eval_node(const GV_RankNode *n, float vector_score,
                         const GV_RankSignal *signals, size_t signal_count) {
     if (!n) return 0.0;
-
     switch ((int)n->op) {
-
     case GV_RANK_OP_CONST:
         return n->operand.constant;
-
     case GV_RANK_OP_SCORE:
         return (double)vector_score;
-
     case GV_RANK_OP_SIGNAL:
         return lookup_signal(n->operand.signal_name, signals, signal_count);
-
-    case GV_RANK_ADD: {
-        double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
-        double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        return l + r;
-    }
-    case GV_RANK_OP_SUB: {
-        double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
-        double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        return l - r;
-    }
-    case GV_RANK_MUL: {
-        double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
-        double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        return l * r;
-    }
-    case GV_RANK_OP_DIV: {
-        double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
-        double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        return l / r;
-    }
-    case GV_RANK_MAX: {
-        double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
-        double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        return l > r ? l : r;
-    }
-    case GV_RANK_MIN: {
-        double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
-        double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        return l < r ? l : r;
-    }
-    case GV_RANK_POW: {
-        double l = eval_node(n->operand.children.left, vector_score, signals, signal_count);
-        double r = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        return pow(l, r);
-    }
-
-    case GV_RANK_LOG: {
-        double v = eval_node(n->operand.children.left, vector_score, signals, signal_count);
-        return v > 0.0 ? log(v) : 0.0;
-    }
-    case GV_RANK_NEG: {
-        double v = eval_node(n->operand.children.left, vector_score, signals, signal_count);
-        return -v;
-    }
-
-    case GV_RANK_CLAMP: {
-        double v  = eval_node(n->operand.children.left,  vector_score, signals, signal_count);
-        double lo = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        double hi = eval_node(n->operand.children.third, vector_score, signals, signal_count);
-        if (v < lo) return lo;
-        if (v > hi) return hi;
-        return v;
-    }
-
-    case GV_RANK_LINEAR: {
-        double v = eval_node(n->operand.children.left,  vector_score, signals, signal_count);
-        double a = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        double b = eval_node(n->operand.children.third, vector_score, signals, signal_count);
-        return a * v + b;
-    }
-
-    case GV_RANK_DECAY_EXP: {
-        double val    = eval_node(n->operand.children.left,  vector_score, signals, signal_count);
-        double origin = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        double sc     = eval_node(n->operand.children.third, vector_score, signals, signal_count);
-        return decay_exp(val, origin, sc);
-    }
-    case GV_RANK_DECAY_GAUSS: {
-        double val    = eval_node(n->operand.children.left,  vector_score, signals, signal_count);
-        double origin = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        double sc     = eval_node(n->operand.children.third, vector_score, signals, signal_count);
-        return decay_gauss(val, origin, sc);
-    }
-    case GV_RANK_DECAY_LINEAR: {
-        double val    = eval_node(n->operand.children.left,  vector_score, signals, signal_count);
-        double origin = eval_node(n->operand.children.right, vector_score, signals, signal_count);
-        double sc     = eval_node(n->operand.children.third, vector_score, signals, signal_count);
-        return decay_linear(val, origin, sc);
-    }
-
     default:
         break;
     }
 
-    return 0.0;
+    double a = eval_node(n->operand.children.left, vector_score, signals, signal_count);
+    double b = n->operand.children.right
+        ? eval_node(n->operand.children.right, vector_score, signals, signal_count) : 0.0;
+    double c = n->operand.children.third
+        ? eval_node(n->operand.children.third, vector_score, signals, signal_count) : 0.0;
+    switch ((int)n->op) {
+    case GV_RANK_ADD:          return a + b;
+    case GV_RANK_OP_SUB:       return a - b;
+    case GV_RANK_MUL:          return a * b;
+    case GV_RANK_OP_DIV:       return a / b;
+    case GV_RANK_MAX:          return a > b ? a : b;
+    case GV_RANK_MIN:          return a < b ? a : b;
+    case GV_RANK_POW:          return pow(a, b);
+    case GV_RANK_LOG:          return a > 0.0 ? log(a) : 0.0;
+    case GV_RANK_NEG:          return -a;
+    case GV_RANK_CLAMP:        return a < b ? b : a > c ? c : a;
+    case GV_RANK_LINEAR:       return b * a + c;
+    default:                   break;
+    }
+    if (c <= 0.0) return 0.0;
+    double z = (a - b) / c;
+    if (n->op == GV_RANK_DECAY_EXP) return exp(-fabs(z));
+    if (n->op == GV_RANK_DECAY_GAUSS) return exp(-0.5 * z * z);
+    return fabs(z) >= 1.0 ? 0.0 : 1.0 - fabs(z);
 }
 
 /** @brief Append the signals below @p n that are not in names[0..count); returns the new count. */

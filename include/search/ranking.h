@@ -55,15 +55,14 @@ struct GV_RankNode {
         struct {
             GV_RankNode *left;      /**< First child / value operand. */
             GV_RankNode *right;     /**< Second child (NULL for unary ops). */
-            GV_RankNode *third;     /**< Third child (only for clamp hi). */
+            GV_RankNode *third;     /**< Third child (NULL unless the op takes three). */
         } children;
     } operand;
 
-    /** Parameters used by linear transform and decay functions. */
-    double scale;           /**< Decay scale or linear coefficient 'a'. */
-    double offset;          /**< Linear offset 'b'. */
-    double decay_origin;    /**< Origin value for decay functions. */
-    double decay_scale;     /**< Scale (half-life width) for decay functions. */
+    double scale;           /**< Unused; linear and decay read their parameters from the children. */
+    double offset;          /**< Unused. */
+    double decay_origin;    /**< Unused. */
+    double decay_scale;     /**< Unused. */
 };
 
 /** @brief Compiled ranking expression, freed with rank_expr_destroy(). */
