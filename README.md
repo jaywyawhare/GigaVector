@@ -40,9 +40,17 @@ service for each.
 pip install gigavector
 ```
 
-To build from source with GCC or Clang, run `make lib` (or use CMake). The PyPI package
-does not include the C REST server; that needs a source build with libmicrohttpd. See the
-[build and test guide](docs/build_and_test.md) for details.
+Wheels exist for Linux on x86-64, macOS 11 or newer on Apple silicon, and Windows on x86-64. Other platforms
+build from source: run `make lib` with GCC or Clang, or use CMake. The wheels do not include the C REST server,
+which needs libmicrohttpd at build time. See the [build and test guide](docs/build_and_test.md).
+
+To run the REST server in Docker on port 8080 (clients send the key as `X-API-Key`):
+
+```bash
+GV_API_KEY=$(openssl rand -hex 32) docker compose up --build
+```
+
+[Deployment](docs/deployment.md#docker) covers the image and its settings.
 
 ## Quick start
 
@@ -50,17 +58,15 @@ does not include the C REST server; that needs a source build with libmicrohttpd
 from gigavector import Database, DistanceType, IndexType
 
 with Database.open("example.db", dimension=4, index=IndexType.HNSW) as db:
-    db.add_vector([0.1, 0.2, 0.3, 0.4], metadata={"category": "a"})
-    db.add_vector([0.9, 0.1, 0.0, 0.2], metadata={"category": "b"})
+    db.add_vector([0.1, 0.2, 0.3, 0.4], metadata={"category": "a"}, id="first")
+    db.add_vector([0.9, 0.1, 0.0, 0.2], metadata={"category": "b"}, id="second")
 
     for hit in db.search([0.1, 0.2, 0.3, 0.5], k=2, distance=DistanceType.COSINE):
-        print(hit.id, round(hit.distance, 4))
-
-    db.save()  # write a snapshot to example.db before the block closes the handle
+        print(hit.point_id, round(hit.distance, 4))
 ```
 
-The [usage guide](docs/usage.md) covers the rest of the Python API; the
-[C API guide](docs/c_api_guide.md) shows the same steps in C.
+Each write is in the write-ahead log when the call returns. The [Python guide](python/README.md) and the
+[usage guide](docs/usage.md) cover the rest; the [C API guide](docs/c_api_guide.md) shows the same steps in C.
 
 ## Features
 
@@ -71,14 +77,14 @@ The [usage guide](docs/usage.md) covers the rest of the Python API; the
 | Storage | Write-ahead log with replay · atomic snapshots · point-in-time snapshots · collection versioning · hot, warm and cold tier classification (no data movement) · value log |
 | Transactions | MVCC snapshot isolation · crash-atomic commit · transactions over REST · automatic tombstone cleanup |
 | Quantization | PQ and OPQ · scalar 8-bit · TurboQuant · binary · RaBitQ · 1.5 to 8 bit codes |
-| Distributed | REST and gRPC servers · TLS · Raft replication with failover · sharding and resharding · namespaces · per-tenant quotas · streaming ingestion |
+| Distributed | REST server · private binary protocol between nodes (not standard gRPC) · TLS · Raft replication with failover · sharding and resharding · namespaces · per-tenant quotas · ingestion from Kafka (C API, source build with librdkafka) |
 | Security | API keys and JWT · read-only and read-write scopes · read-only server mode · OIDC single sign-on · encrypted backups |
-| Graph | Property graph with traversal and analytics · knowledge graph with entity embeddings · Cypher subset · GraphRAG context expansion |
-| AI integration | OpenAI, Anthropic and Gemini clients · embedding services · semantic memory layer · ONNX model serving · Markdown, HTML and PDF ingestion |
+| Graph | Property graph with traversal and analytics · knowledge graph with entity embeddings · Cypher subset in Python and C · GraphRAG context expansion |
+| AI integration | OpenAI, Anthropic and Gemini clients · embedding services · semantic memory layer · ONNX model serving · Markdown, HTML and PDF text extraction (C API) |
 | Observability | Prometheus metrics · structured access logs · query tracing · health checks · latency histograms |
 | Acceleration | SIMD distance kernels · optional CUDA with multi-GPU batches · built-in slab allocator |
 
-The [feature specification](FEATURE_SPEC.md) describes each of these in detail.
+The [feature specification](FEATURE_SPEC.md) lists what is done, partial and missing.
 
 ## Indexes
 
@@ -103,7 +109,7 @@ AVX2, AVX-512, FMA and NEON kernels chosen at runtime.
 %%{init: {"flowchart": {"wrappingWidth": 600, "curve": "basis"}, "themeVariables": {"fontFamily": "ui-sans-serif, system-ui, sans-serif"}}}%%
 flowchart TB
     clients["<b>Clients</b><br/>Python and Go in process · JavaScript and Rust over HTTP"]
-    servers["<b>Servers</b><br/>REST · gRPC · dashboard"]
+    servers["<b>Servers</b><br/>REST · binary protocol · dashboard"]
     query["<b>Query layer</b><br/>vector search · SQL · Cypher · hybrid text and vector"]
     indexes["<b>Indexes</b><br/>HNSW · IVF family · DiskANN · IVFDisk · PQ · LSH · RaBitQ · Flat · KD-Tree · Sparse"]
     storage["<b>Storage</b><br/>write-ahead log · snapshots · tiering · value log"]
@@ -126,6 +132,7 @@ flowchart TB
 Needs a source build with libmicrohttpd. The server rejects everything but `/health`, `/livez` and `/readyz`
 until you set an API key.
 
+<!-- not run: wheels have no libmicrohttpd -->
 ```python
 from gigavector import Database, IndexType, Server, ServerConfig
 
@@ -151,7 +158,8 @@ For a web dashboard with the PyPI package, call `serve_with_dashboard(db)` and o
 
 | Language | Transport | Notes | Guide |
 |----------|-----------|-------|-------|
-| Python | In process (CFFI) | Full API over the C library | [Python guide](clients/python/README.md) |
+| Python | In process (CFFI) | The `gigavector` package on PyPI | [Python guide](python/README.md) |
+| Python | REST | Client without a native library, LangChain store | [REST client](clients/python/README.md) |
 | Go | In process (cgo) | Links the C library directly, no server | [Go guide](clients/go/README.md) |
 | JavaScript | REST | `fetch` client for the HTTP server | [JavaScript guide](clients/js/README.md) |
 | Rust | REST | Standard library only, pooled keep-alive connections | [Rust guide](clients/rust/README.md) |

@@ -14,13 +14,11 @@ pip install gigavector
 from gigavector import Database, DistanceType, IndexType
 
 with Database.open("example.db", dimension=128, index=IndexType.HNSW) as db:
-    db.add_vector([0.1] * 128, metadata={"category": "example"})
+    db.add_vector([0.1] * 128, metadata={"category": "example"}, id="first")
 
     results = db.search([0.1] * 128, k=10, distance=DistanceType.COSINE)
     for hit in results:
-        print(f"  distance={hit.distance:.4f}")
-
-    db.save("example.db")
+        print(hit.point_id, round(hit.distance, 4))
 ```
 
 ---
@@ -31,7 +29,7 @@ with Database.open("example.db", dimension=128, index=IndexType.HNSW) as db:
 |---|---|
 | **13** Index Types | HNSW, IVF-PQ, IVF-Flat, IVF-SQ8, IVF-TurboQuant, IVFDisk, DiskANN, Flat, KD-Tree, PQ, LSH, RaBitQ, Sparse |
 | **6** Distance Metrics | Euclidean, Cosine, Dot Product, Manhattan, Hamming, Jaccard |
-| **0** Dependencies | Pure C core, no external libraries |
+| **0** Dependencies | C core that needs no external library; libcurl, OpenSSL, zlib and libmicrohttpd add features |
 | **SIMD** Optimized | Portable SSE4.2 baseline with AVX2 / AVX-512F kernels chosen at runtime, optional CUDA GPU |
 
 ---
@@ -48,7 +46,7 @@ WAL with crash recovery, point-in-time snapshots, mmap I/O, incremental backup, 
 Rich metadata, payload indexing, schema evolution, upsert, TTL, named vectors, collection aliases, CDC streams, time-travel queries
 
 ### Distributed
-HTTP REST, gRPC, TLS 1.3, hash/range sharding, leader-follower replication, cluster management, multi-tenancy, streaming ingestion
+HTTP REST, a private binary protocol, TLS 1.3, hash/range sharding, leader-follower replication, cluster management, multi-tenancy, streaming ingestion
 
 ### Graph
 Property graph with BFS/DFS/Dijkstra, PageRank, knowledge graph with embeddings, entity resolution, link prediction
@@ -90,4 +88,3 @@ Use `suggest_index()` for automatic selection based on your data characteristics
 - **[Performance Tuning](/docs/performance)** Index selection & optimization
 - **[Deployment](/docs/deployment)** Production scaling
 - **[Security](/docs/security)** Auth, RBAC & best practices
-- **[Advanced Features](/docs/advanced_features)** Advanced patterns & examples

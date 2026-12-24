@@ -88,7 +88,7 @@ when the key table fills.
 ## Authorization (RBAC)
 
 RBAC rules (`include/security/rbac.h`) grant permissions on a resource: a namespace name, a `prefix*`
-pattern, or `*`. The REST and gRPC servers check each request against `rbac_namespace` in
+pattern, or `*`. The REST server and the binary protocol server (`GV_GrpcServer`) check each request against `rbac_namespace` in
 `GV_ServerConfig` / `GV_GrpcConfig` (`GV_RBAC_NAMESPACE` for `gvserver`). When it is NULL the resource
 is `"*"` and only wildcard rules match. `api_policy_authorize_ns` checks a principal against a
 specific namespace. `rbac_replace_rules` replaces all rules of a role atomically, and

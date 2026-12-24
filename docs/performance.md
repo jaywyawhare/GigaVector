@@ -496,7 +496,7 @@ GigaVector supports two deployment modes for vector search. Use `index_suggest_w
 | Mode | Index types | When to use | Query latency | Recall | RAM | Insert cost |
 |------|-------------|-------------|---------------|--------|-----|-------------|
 | **Fast (in-memory)** | HNSW, IVFPQ, IVFFlat, Flat, KD-Tree | Dataset fits in ~70% of RAM budget | Sub-ms to low-ms | High (tunable) | Holds full index + vectors | Low-medium |
-| **Large (on-disk)** | **IVFDisk** (Phase 2), **DiskANN** | Dataset exceeds RAM; mmap/static serve | Bounded by cache + list size | Good with nprobe/ef tuning | Head + page cache only | Append-first (posting lists) |
+| **Large (on-disk)** | **IVFDisk**, **DiskANN** | Dataset exceeds RAM; mmap/static serve | Bounded by cache + list size | Good with nprobe/ef tuning | Head + page cache only | Append-first (posting lists) |
 | **Read-only serve** | Any via `db_open_mmap()` | Static snapshots, edge replicas | Fast cold start | Same as snapshot index | OS page cache | N/A (read-only) |
 
 **Rules of thumb**
@@ -551,22 +551,45 @@ and search reads slots on demand. `diskann_save()`/`diskann_load()` persist the 
 
 | Knob | Default | Effect |
 |------|---------|--------|
-| `nlist` | 64-1024 | More lists -> smaller posting lists, more head RAM |
-| `nprobe` | 4-64 | Higher -> better recall, more disk reads per query |
-| `cache_size_mb` | 64-128 | LRU for posting segments; raise if p99 latency spikes |
-| `head_ratio` | 0.2 | Train rejects if centroid RAM exceeds ratio × cache budget |
-| `border_ratio` | 1.15 | Replicate border vectors to 2nd nearest list when d₂/d₁ ≤ ratio |
-| `max_list_bytes` | 64 MiB | Split trigger when a posting list exceeds cap (via `db_compact()` / background thread) |
-| `use_hnsw_head` | auto @ nlist≥256 | HNSW over centroids for fast head navigation |
-| `use_sq8` | off | SQ8 posting payloads save disk; lower recall vs float |
+| `nlist` | 0 (4 * sqrt(training rows), at most rows / 16) | More lists -> shorter lists, more centroid RAM |
+| `nprobe` | 0 (max(16, 2 * sqrt(lists))) | Higher -> better recall, more codes scanned per query |
+| `cache_size_mb` | 256 | Block cache for codes and reranked vectors; raise if p99 latency spikes |
+| `head_ratio` | 0.2 | Train rejects an explicit `nlist` whose centroids exceed ratio x cache budget; the automatic one is halved until it fits |
+| `border_ratio` | 1.15 | Replicate border vectors to 2nd nearest list when d2/d1 <= ratio; 0 turns it off, which about halves the disk use and needs about twice the probes for the same recall |
+| `max_list_bytes` | 2 MiB | Split trigger when a posting list exceeds cap (via `db_compact()` / background thread) |
+| `use_hnsw_head` | off | HNSW over the centroids; the default ranks them by their 1-bit codes |
+| `use_sq8` | off | Store the full vectors as SQ8: a quarter of the disk, reranking uses the dequantized values |
+
+A posting list stores a 1-bit RaBitQ code per row apart from the full vectors. A search scans the
+codes of the probed lists, bounds every distance, and reads full vectors in batches, nearest lower
+bound first, until no remaining bound can beat the k-th exact distance. RAM holds the centroids, 12
+bytes per vector of location data and the block cache. Searches run concurrently.
+
+Single-row writes each commit one small segment. When a list ends in eight or more segments of
+similar size, the next write folds them into one in the same commit, so searches stay fast between
+maintenance runs.
+
+A `GV_Database` of this type keeps no vectors on the heap. Rows loaded from the snapshot are mapped from it.
+Rows added or changed since the database was opened live in an unlinked scratch file under
+`{path}.ivfdisk/`, which vanishes with the process. The mapped pages count as file-backed RSS and the
+kernel can drop them. RAM holds 33 bytes per row for tombstones, timestamps and versions, 12 for its
+location, and the metadata that was used or added.
+
+`db_get_vector_copy`, export, backup and SQL read these files, so they return the exact vector with `use_sq8` too.
+The price is disk: a snapshot holds each vector once more next to the posting lists, and until the next
+open the scratch file holds one more copy of every row written since the last one. On Windows, and when the
+directory takes no scratch file, the vectors of new rows stay on the heap and a warning is logged.
+
+`GV_PROBE_ALL` as `nprobe`, and metrics other than L2, dot and cosine, rank every live vector exactly.
+With a filter the search probes past `nprobe` until enough allowed rows were seen.
 
 **Read-only mmap:** `db_open_mmap(path, dim, GV_INDEX_TYPE_IVFDISK)` loads the snapshot via mmap and posting data from `{path}.ivfdisk/`.
 
-**Maintenance (Phase 3):** `db_compact()` runs `ivfdisk_maintenance_run()` - split (k-means, dynamic head growth), lite reassign, merge (stale versions), defrag (multi-segment heads). Head mutations are logged to `{data_dir}/head_wal.bin` and checkpointed to `head_checkpoint.bin`.
+**Maintenance:** `db_compact()` runs `ivfdisk_maintenance_run()` - split (k-means, dynamic head growth), reassign, merge (stale versions), defrag (multi-segment heads), and reclaim of extent files that are less than half live. Work on many heads shares one commit. Head mutations are logged to `{data_dir}/head_wal.bin` and checkpointed to `head_checkpoint.bin`.
 
-**gRPC:** `GV_MSG_IVFDISK_TRAIN` (13) trains centroids on an IVFDisk database (payload: count, dimension, train vectors).
+**Binary protocol:** `GV_MSG_IVFDISK_TRAIN` (11) trains centroids on an IVFDisk database (payload: count, dimension, train vectors).
 
-**Benchmark:** `make bench-ivfdisk` (10k smoke, recall≥90%). Full 1M×128: `make bench-ivfdisk-full` (brute-force recall, 256MB cache; long runtime).
+**Benchmark:** `benchmarks/bench_disk_tier.c` (build, search, churn; reports anonymous RAM apart from file pages). `make bench-ivfdisk` (10k smoke, recall≥90%). Full 1M×128: `make bench-ivfdisk-full` (brute-force recall, 256MB cache; long runtime).
 
 ---
 
@@ -589,8 +612,7 @@ relative.
 | RaBitQ   | 0.968     | 6,539  | 0.56 s  |
 | DiskANN (in memory) | 0.9995 | 4,570 | 34.9 s |
 
-RaBitQ is IVF-RaBitQ (residual codes per coarse list, exact rerank with
-`rerank_factor` 10). DiskANN is built with exact distances in two alpha passes
+RaBitQ is IVF-RaBitQ (residual codes per coarse list, exact rerank). DiskANN is built with exact distances in two alpha passes
 and searched with the default `search_beam_width` of 64.
 
 Re-record with `make bench-gate BENCH_GATE_ARGS=--update`.

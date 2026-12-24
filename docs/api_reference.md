@@ -591,6 +591,19 @@ int graph_set_node_prop(GV_GraphDB *g, uint64_t node_id, const char *key, const 
 const char *graph_get_node_prop(const GV_GraphDB *g, uint64_t node_id, const char *key);
 ```
 
+#### `graph_copy_node_prop` / `graph_copy_node_label` / `graph_copy_edge` / `graph_copy_edge_prop`
+
+```c
+char *graph_copy_node_prop(const GV_GraphDB *g, uint64_t node_id, const char *key);
+char *graph_copy_node_label(const GV_GraphDB *g, uint64_t node_id);
+char *graph_copy_edge_prop(const GV_GraphDB *g, uint64_t edge_id, const char *key);
+int graph_copy_edge(const GV_GraphDB *g, uint64_t edge_id, uint64_t *source, uint64_t *target,
+                       float *weight, char **label);
+```
+
+Copies for programs that read while another thread writes; the `graph_get_*` pointers do not survive that. Free the
+text with `gv_free`.
+
 #### `graph_find_nodes_by_label`
 
 ```c
@@ -1079,10 +1092,11 @@ server_destroy(server);
 ### Web Dashboard
 
 ```python
-from gigavector import serve_with_dashboard
+from gigavector import Database, serve_with_dashboard
+db = Database.open(None, dimension=4)
 server = serve_with_dashboard(db, port=6969)
-# Dashboard at http://localhost:6969/dashboard
-server.wait()
+print(server.login_url)
+server.stop()              # or server.wait() to serve until Ctrl+C
 ```
 
 ---
@@ -1374,7 +1388,7 @@ authz_destroy(authz);
 ```
 
 `authz` is a thin layer over `rbac` (`security/rbac.h`). RBAC rules name a resource: a namespace, a
-`prefix*` pattern, or `*`. The REST and gRPC servers check rules against `rbac_namespace` in
+`prefix*` pattern, or `*`. The REST server and the binary protocol server check rules against `rbac_namespace` in
 `GV_ServerConfig` / `GV_GrpcConfig` (NULL means `"*"`, so only wildcard rules match), and
 `api_policy_authorize_ns` checks a specific namespace. `rbac_replace_rules` swaps all rules of a role
 atomically; `rbac_delete_role` also revokes the role from every user.
@@ -1644,7 +1658,7 @@ Read routing across replicas is set with `replication_set_read_policy` (`GV_READ
 - **Database**: each `GV_Database` has one `pthread_rwlock_t`. Searches and stats take it for reading and run concurrently; inserts, updates, deletes, compaction and vacuum take it for writing. On glibc the lock is writer-preferring, so a steady search load cannot starve writers. The lock is not recursive: do not re-enter the same database from code that already holds it, since a nested read lock deadlocks once a writer is queued.
 - **CDC / webhook sinks**: attach them (`db_set_cdc_stream`, `db_set_webhook_manager`) before concurrent mutations start.
 - **DiskANN**: the public API is thread-safe; `diskann_create`/`diskann_load` are constructors and `diskann_destroy` must not race with other calls on the index (`index/diskann.h`).
-- **Graph database**: node and edge pointers returned by `graph_get_node` and friends are valid only until another thread mutates the graph. Wrap multi-call reads in `graph_read_lock()`/`graph_read_unlock()` or use a `graph_read_txn_begin()` snapshot, and do not mutate while holding the read lock (`features/graph_db.h`).
+- **Graph database**: node and edge pointers returned by `graph_get_node` and friends are valid only until the next change to the graph, by any thread. Wrap multi-call reads in `graph_read_lock()`/`graph_read_unlock()` or use a `graph_read_txn_begin()` snapshot, and do not mutate while holding the read lock (`features/graph_db.h`).
 
 ---
 
@@ -1749,7 +1763,8 @@ db_close(db);
 int db_compact(GV_Database *db);
 ```
 
-Triggers immediate compaction: reclaims space from deleted vectors and compacts the WAL.
+Triggers immediate compaction: reclaims space from deleted vectors and checkpoints. Reads and writes go on meanwhile;
+only the final swap excludes them. Needs memory for a second copy of the remaining rows and their index while it runs.
 
 **Returns:** 0 on success, -1 on error
 
@@ -1832,7 +1847,8 @@ int db_save(const GV_Database *db, const char *filepath);
 
 Saves database snapshot. WAL is automatically replayed on next open.
 
-Current formats: snapshot v8 (adds the list of deletes staged by open transactions) and WAL v5 (the
+Current formats: snapshot v9 for HNSW and IVFDisk (mapped at open, a checksum per page; `db_verify_snapshot(db)`
+verifies all of it at once), snapshot v8 for the other index types, and WAL v8 (the
 checkpoint generation lives in the WAL header). Older snapshots and WALs still load; the
 `<wal>.ckptgen` sidecar is read only for pre-v5 WALs.
 

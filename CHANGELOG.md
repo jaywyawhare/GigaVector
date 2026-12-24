@@ -9,6 +9,144 @@ commit-level history before it, see `git log`.
 
 ## [Unreleased]
 
+### Maintenance beside traffic
+
+- `db_compact` copies the remaining rows and builds their index while reads and writes go on; only the final swap
+  excludes them. It needs memory for that second copy. It now returns -1 when a compaction fails.
+- `db_save` on HNSW and IVFDisk databases no longer holds writers back while it writes and syncs the snapshot. Other
+  index types still do while they serialize.
+- WAL format v8. A checkpoint seals the log as `<wal>.g<generation>` and removes it once the new snapshot is published,
+  so a crash at any point keeps every acknowledged write. Older logs still replay; older builds refuse the new one.
+- Compactions are logged, so recovery and replication followers repeat them. They used to leave a follower with other
+  row numbers than its leader, and a database without a file lost its earlier log records.
+- Replication followers no longer skip the rows written around a checkpoint of the leader. One that needs entries the
+  leader dropped stops and reports it through `replication_needs_reseed`; `replication_follower_set_position` continues
+  from a copy.
+- A compaction builds the new text index beside the live one, and a snapshot of an HNSW or IVFDisk database writes the
+  text of the rows it holds, so neither keeps writers out for it.
+- `db_compact_soa_storage_locked` is gone; call `db_compact_now` without holding the lock.
+- Replacing a row by id is one log record, so a crash leaves the old row or the new one, never both.
+- A batch that fails on an IVFDisk database is taken out of the log; its rows used to come back after a crash.
+- Restoring rows over a database while it compacted could delete the restored rows.
+- A replication follower that crashed right after a compaction could repeat it and move rows to other ids.
+
+### Index build
+
+- HNSW links a large backlog in one bulk pass over overlapping clusters. The pass needs about 1.35 GB more memory per
+  million rows; without that much free memory rows are linked one by one as before.
+- Cosine databases search on 8-bit codes, as L2 databases do.
+- A filter that passes few rows spread thinly over an HNSW database is answered by a scan of their 8-bit codes, since a
+  walk between such rows misses some of them.
+- Searches far less often miss a linked row while others are being linked beside it.
+
+### Server
+
+- REST has named collections, string ids, listing, filters on search and delete, batch, text and hybrid search,
+  SQL, training and backups. `clients/openapi.json` describes every route; the JS, Python and Rust clients cover them.
+- `GV_KEYS_FILE` gives each API key its own permissions and quotas per collection.
+- `gvserver` compacts and checkpoints in the background, and runs one worker per CPU (4 to 64) unless `GV_THREADS` is set.
+- `docker-compose.yml` requires an API key. `PUT /vectors/{index}` stores metadata. Many deleted rows no longer make
+  `/health` answer 503.
+- Lookups by string id are safe while compaction runs.
+
+### Graph
+
+- Graph snapshots (format v5) keep the label and weight of an edge beside each neighbour, so typed
+  hops and weighted paths no longer look edges up. Shortest paths search from both ends. v4 and
+  older files load; older builds refuse the new ones.
+- Records read from a snapshot are dropped again once more than 65536 are held
+  (`graph_set_record_limit`). Pointers from `graph_get_node` and `graph_get_edge` are therefore valid
+  only until the next change to the graph, also one made by the same thread.
+- Property scans, `graph_index_node_prop` and graph analytics read the snapshot in place instead of
+  loading every record.
+- Edges can carry the time they held and the time they were recorded: `graph_set_edge_interval`,
+  `graph_get_neighbors_as_of` and `graph_bfs_as_of`.
+- `kg_create_vector_index` and Cypher `CREATE VECTOR INDEX` index vectors held in an entity property.
+  `ORDER BY vector_distance(n.p, $q) LIMIT k` after any MATCH uses the index, and
+  `CALL db.index.vector.queryNodes(...)` starts a query from vector hits. The indexes are not saved.
+- Cypher: `WITH` takes ORDER BY, SKIP, LIMIT and `*`; `SKIP` and `LIMIT` take expressions and
+  parameters; `shortestPath`, `XOR`, `EXISTS { }`, pattern predicates, label tests, `*0..` and unbounded
+  `*` work; queries may start with WITH or RETURN, and updates may be followed by RETURN.
+- Cypher results that change: a relationship is used once per match; groups and DISTINCT go by node,
+  not by name; aggregates skip null and give one row for no input; missing values sort last in
+  ascending order; `DELETE r` removes the relationship; input after the end of a query is an error; a syntax
+  error anywhere in a query that writes is found before anything is written.
+- `graph_copy_node_prop`, `graph_copy_node_label`, `graph_copy_edge` and `graph_copy_edge_prop` return copies that
+  stay valid while other threads write. The Python getters use them.
+- Edges added before their target node are listed at the node once it exists, also when an older file lacks the entry.
+- Float properties are stored with every digit; they used to keep six.
+- Edges without an end time hold at `GV_GRAPH_TIME_MAX` too. `graph_astar` finds the cheapest path with any
+  heuristic that never overestimates.
+- Snapshots with records out of order or unknown edge labels are refused.
+- Cypher integers are exact 64-bit numbers and overflow is an error; `%` on fractions gives a fraction; computed
+  floats keep every digit. Conditions follow three-valued logic, so `NOT n.missing = 1` no longer matches.
+  An undirected pattern takes a self-loop once. Text sorts before numbers.
+- Cypher checks UNION column counts, vector index names and index statements to their end before it writes, and a
+  failed allocation gives an error instead of a stored empty value.
+
+### Text and hybrid search
+
+- Python: `Database.enable_text_search`, `search_text`, `search_hybrid` and `highlight` use the text index of the
+  database; `HybridSearcher` no longer needs a `BM25Index`.
+- `db_text_enable` gives a database a full-text index over one metadata field. It follows inserts,
+  metadata updates, deletes and compaction, is saved in `<database>.text` with every snapshot, and
+  is rebuilt from the rows when that file does not belong to the snapshot. Search it with `db_text_search`,
+  `db_text_search_phrase` and `db_text_highlight`.
+- `hybrid_create` accepts no BM25 index and then uses the one of the database. `hybrid_search_opts`
+  takes a metadata filter or a row bitmap for both sides; a query with a vector returns k rows
+  whenever k rows match.
+- BM25, full-text and sparse vector queries skip documents that cannot reach the top k. Answers are
+  the same as from scoring everything; ties now go to the lower id.
+- `bm25_search_opts`, `ft_search_opts` and `ft_search_phrase_opts` take a row bitmap, prefix terms
+  and typo tolerance; `bm25_highlight` and `ft_highlight` mark the matches in a text.
+- BM25 and full-text files have a new checksummed format that opens by mapping it. Files of earlier
+  versions load; older builds refuse the new ones.
+- Sparse vectors add up the values of a repeated dimension instead of counting it twice.
+
+### Python and packaging
+
+- String ids in Python: `add_vector(..., id=)`, `add_vectors(..., ids=)`, `upsert`, `get`, `delete` and
+  `SearchHit.point_id`. `add_vector` returns the row's slot. In C: `db_get_by_id`,
+  `db_update_by_id`, `db_add_vectors_by_id` and `db_replace_rows`.
+- `add_vectors` takes NumPy arrays and columns of metadata, and `add_table` takes Arrow tables, data frames and
+  dicts of columns (`db_add_arrow` in C), without a Python loop per row.
+- A failed open raises `DatabaseOpenError` with the reason. `gv_last_error()` returns it in C.
+- JSONL import keeps metadata on rows without an id, and keeps numbers, booleans and nested values. A row whose
+  id exists replaces the old one. Imports return a report.
+- Python has the cold index (`ColdIndex`, `ObjectStore`), Cypher (`KnowledgeGraph.cypher`) and the graph algorithms.
+- `Pipeline`, `NamedVectorStore` and `ConsistencyManager` are complete; before, they could not add a phase, a
+  vector or a write position. Ranking expressions in pipelines read metadata fields, a phase whose expression
+  or filter does not parse is refused, and MMR after a rescoring phase no longer prefers the worst rows.
+- Dashboard: snapshots hold every row with its id and metadata, survive a restart, and restoring one replaces the
+  rows. An unknown `X-Collection` is a 404 instead of a write to the main database. The RBAC and quota endpoints
+  are gone: they stored rules that nothing enforced.
+- Wheels for Linux and macOS include libcurl and OpenSSL, are tagged `py3-none`, and are refused by CI without
+  them. `build_features()` lists what a library was built with.
+- `Database.open_auto` works; it raised `NameError`. Garbage collection of a GigaVector object during a type
+  lookup no longer deadlocks the interpreter.
+- `tests/test_docs.py` runs every Python example of the documentation.
+
+### Larger-than-RAM search
+
+- IVFDisk stores 1-bit RaBitQ codes apart from the full vectors, scans the codes and
+  reads full vectors only while an error bound says they can still matter. Searches run
+  concurrently, honour an allow-list, and training and assignment use all cores.
+- New posting format in shared extent files, one sync per commit. Older catalogs and
+  segment files load and are rewritten by maintenance; older builds refuse the new files.
+- IVFDisk defaults: `nlist` and `nprobe` 0 (automatic), `train_iters` 10, `cache_size_mb`
+  256, `max_list_bytes` 2 MiB. `ivfdisk_search_filtered` is new; `ivfdisk_maint_is_current`,
+  `ivfdisk_maint_move` and `ivfdisk_maint_add_reassign` are gone.
+- RaBitQ index format 3 packs codes per list; `rerank_factor` 0 now follows the error
+  bound instead of meaning 10. Formats 1 and 2 load.
+- The disk page cache is sharded and lends pinned blocks instead of copying.
+- IVFDisk databases keep their vectors in files instead of on the heap. Their snapshots are
+  format v9, which older builds refuse; v8 and earlier load. The WAL no longer repeats each
+  vector for its posting lists.
+- IVFDisk databases recover fully after a crash at any point: training is saved at once, and
+  opening repairs postings that do not match the rows. Backups of them can be restored to a file.
+- IVFDisk indexes open after a crash that left an empty posting log, which was refused before, and
+  opening one with many segments no longer takes time quadratic in their number.
+
 ### Security
 
 - Arch-review round 2 (2026-12-17):
@@ -114,6 +252,19 @@ commit-level history before it, see `git log`.
 
 ### Added
 
+- Cold index (`include/index/cold_index.h`): vector search served in place from an
+  object store, with an optional bounded disk cache, exact search of unindexed
+  writes, tombstones and conditional manifest publishing.
+- Cold index: typed attributes and text per row, filter expressions, BM25 search and
+  hybrid ranking through `cold_index_query`. New writes use format version 3;
+  version 1 and 2 indexes still open.
+- Cold index: selective filters read codes stored a second time in value order
+  (`filter_copies`), every query reports the round trips it may take, queries share
+  reads under way within `memory_bytes`, `cold_index_compact` keeps at most
+  `max_segments`, and `cold_index_gc` spares what readers, leases and running builds use.
+- Object store: S3-compatible backend, plus optional ranged, batched, conditional
+  and listing operations for custom backends.
+
 - `make ci-local` runs every push-CI step that works on Linux, one at a time;
   `make cppcheck` and `make clang-tidy` hold the flags CI uses.
 - `make bench-gate` (`benchmarks/bench_regress.c` + `scripts/check_bench.py`)
@@ -178,6 +329,10 @@ commit-level history before it, see `git log`.
 
 ### Changed
 
+- Faster open (old files still load, new ones are not readable by older builds):
+  - Snapshot v9 for HNSW databases, BM25 v3 and graph snapshots are mapped at open and
+    loaded on first use, with a checksum per 4 KiB page that is verified before the page
+    is used. `db_verify_snapshot` checks a whole snapshot on demand.
 - HNSW draws node levels from a fixed seed, so the same inserts build the same graph
   and benchmark recall is reproducible.
 - Arch-review fix round (2026-12-17), formats (old files still load):

@@ -69,9 +69,13 @@ cd python && pip install .
 
 ### Database Open Failures
 
-- Check file permissions: `chmod 644 db.gvdb`
-- Check disk space: `df -h`
-- Verify dimension matches the existing database -- a mismatch silently fails
+`db_open` returns NULL and `gv_last_error()` (`core/log.h`) says why; Python raises `DatabaseOpenError` with the
+same text. Set `GV_LOG_STDERR=1` to print every logged error. Common reasons:
+
+- The file holds another dimension or index type than the one asked for
+- Another handle or process has the path open
+- The snapshot or the write-ahead log is damaged
+- The directory is not writable, or the disk is full
 
 ### Vector Insert Failures
 
@@ -149,7 +153,7 @@ rm db.gvdb.wal
 | Request timeout | Increase `config.timeout_seconds` (default 30) |
 | Retry on transient failure | Use exponential backoff: `sleep(1 << retry_count)` |
 | Response parse error | Request `"json_object"` format; verify model supports JSON mode |
-| SSL certificate error | `sudo apt-get install ca-certificates` |
-| Connection failure behind proxy | `curl_easy_setopt(curl, CURLOPT_PROXY, "http://proxy:port")` |
+| SSL certificate error | `sudo apt-get install ca-certificates`, or point `SSL_CERT_FILE` at a CA bundle |
+| Connection failure behind proxy | Set `https_proxy=http://proxy:port` in the environment |
 
 **Memory leak note:** Always call `llm_response_free(&response)` after using an LLM response, and `db_close(db)` when done with a database.

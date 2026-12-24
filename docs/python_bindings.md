@@ -1,178 +1,232 @@
 # Python Bindings
 
-## Overview
+The `gigavector` package calls the C library in process through [CFFI](https://cffi.readthedocs.io/), with no
+server in between. Start with the [package README](../python/README.md): it covers installing, rows and
+string ids, search, index types, the cold index, graphs and backups. This page covers the rest.
 
-GigaVector's Python bindings use **CFFI (C Foreign Function Interface)** to call the underlying C library. This provides:
+Every example on these pages runs as a test (`python/tests/test_docs.py`).
 
-- **High Performance:** Direct calls to optimized C code
-- **Type Safety:** Automatic type conversion between Python and C
-- **Memory Safety:** Automatic memory management for Python objects
-- **Easy Integration:** Pythonic API that hides C complexity
-
-> **FFI Note:** The bindings are defined in `_ffi.py` (CFFI declarations and library loading) and wrapped with Pythonic classes in `_core.py`. The C library manages vector data; Python objects are lightweight wrappers. See the source for details.
-
-## Basic Usage
+## Opening and closing
 
 ```python
-from gigavector import Database, IndexType, DistanceType
+from gigavector import Database, HNSWConfig, IndexType
 
-# Open database
-db = Database.open("example.db", dimension=128, index=IndexType.HNSW)
+with Database.open("bindings.db", dimension=8, index=IndexType.HNSW,
+                   hnsw_config=HNSWConfig(M=32, ef_construction=200, ef_search=100)) as db:
+    db.add_vector([0.1] * 8, id="first")
 
-# Add vector
-db.add_vector([0.1] * 128, metadata={"id": "1"})
+db = Database.open_auto(None, dimension=8, expected_count=100_000)   # picks the index type
+print(db.index_type.name)
+```
 
-# Search
-results = db.search([0.1] * 128, k=10, distance=DistanceType.EUCLIDEAN)
+- A path can be open in one handle at a time, in this process or any other. Share one `Database` between
+  threads: it is thread-safe, and C calls release the GIL.
+- `close()` waits for calls on other threads to finish. Later calls raise `RuntimeError`.
+- Writes to a database with a path are in its write-ahead log when they return. `save()` writes a snapshot.
 
-# Close
+## Errors
+
+| Exception | When |
+|-----------|------|
+| `DatabaseOpenError` | The file cannot be opened; the message gives the reason, such as another dimension, a held lock or a damaged snapshot |
+| `InvalidRowError`, `DuplicateIdError` | The database will never take this row: NaN, an empty id, an id in use |
+| `BatchError` | Some rows of a batch were refused; `indices` and `statuses` say which |
+| `TransactionConflict` | Another transaction committed a conflicting write first |
+| `GigaVectorError` | Any other refusal by the C library; the base class of all but `TransactionConflict` |
+| `ValueError`, `TypeError` | Arguments that cannot be right, such as a wrong dimension |
+
+All but the last row are `RuntimeError`s, and the row errors are `ValueError`s too. To also see what the
+C library logs, set `GV_LOG_STDERR=1` before importing.
+
+A `RetryPolicy` repeats operations that may succeed later. Errors that cannot change are not repeated:
+
+```python
+from gigavector import RetryPolicy
+
+patient = Database.open(None, dimension=8, retry_policy=RetryPolicy(max_retries=5, base_delay=0.05))
+patient.close()
+```
+
+## Transactions
+
+`Database.begin()` starts a snapshot-isolation transaction: reads see the database as it was at `begin()`
+plus the transaction's own writes, and `commit()` applies every write or none.
+
+```python
+from gigavector import TransactionConflict
+
+with db.begin() as txn:                    # commits here, or rolls back on an exception
+    txn.add_vector([0.2] * 8)
+    print(len(txn.search([0.2] * 8, k=5)))
+
+txn = db.begin()
+txn.delete(0)
+try:
+    txn.commit()
+except TransactionConflict:
+    pass                                   # start over with a new transaction
+```
+
+Transactions take plain vectors and slots, without metadata or string ids.
+
+## asyncio
+
+`AsyncDatabase` runs calls on a thread pool. `DatabasePool` limits how many tasks use one database at once.
+
+```python
+import asyncio
+
+from gigavector import AsyncDatabase
+
+async def main():
+    async with await AsyncDatabase.async_open(None, dimension=8, index=IndexType.HNSW) as adb:
+        await adb.add_vectors([[i * 0.1] * 8 for i in range(100)], ids=[f"a{i}" for i in range(100)])
+        hits = await adb.search([0.5] * 8, k=3)
+        print([hit.point_id for hit in hits], (await adb.get("a5")).vector)
+
+asyncio.run(main())
+```
+
+## SQL
+
+```python
+from gigavector import SQLEngine
+
+db.add_vector([0.3] * 8, metadata={"kind": "book"})
+sql = SQLEngine(db)
+result = sql.execute("SELECT * FROM vectors WHERE kind = 'book' LIMIT 5")
+print(result.row_count, result.metadata_jsons)
+sql.close()
+```
+
+## Text and hybrid search
+
+```python
+db.enable_text_search("body")           # index one metadata field, kept in step with the rows
+db.add_vector([0.4] * 8, {"body": "the white whale", "lang": "en"}, id="doc-1")
+
+db.search_text("whale", k=10, where={"lang": "en"})
+db.search_text("white whale", phrase=True)
+db.search_text("wha", prefix="last", fuzzy="auto")     # search as you type, with typing errors
+db.search_hybrid([0.4] * 8, "whale", k=10)             # both rankings merged
+print(db.highlight("doc-1", "whale"))                  # the white <em>whale</em>
+```
+
+Hits carry `id`, `index`, `score` and `metadata`. The setting is stored with the database, so it is only enabled once.
+
+## Namespaces
+
+Each namespace is a database of its own under one directory.
+
+```python
+from gigavector import NamespaceConfig, NamespaceManager
+
+with NamespaceManager("tenants") as manager:
+    tenant = manager.create(NamespaceConfig(name="tenant_a", dimension=8))
+    tenant.add_vector([0.1] * 8)
+    print(manager.list(), tenant.count)
+```
+
+## Several vectors per point
+
+`NamedVectorStore` holds points with one vector per named field, such as a title and an image. It searches
+one field at a time, exactly, and lives in memory with `save` and `load`.
+
+```python
+from gigavector import DistanceType, NamedVectorStore
+
+store = NamedVectorStore()
+store.add_field("title", 2)
+store.add_field("image", 3, DistanceType.COSINE)
+store.insert(0, {"title": [0.0, 1.0], "image": [1.0, 0.0, 0.0]})
+store.insert(1, {"title": [5.0, 1.0]})
+for hit in store.search("title", [0.0, 0.0], k=2):
+    print(hit.point_id, hit.distance)
+store.save("points.nv")
+store.close()
+```
+
+## Expiry
+
+```python
+from gigavector import TTLConfig, TTLManager
+
+slot = db.add_vector([0.4] * 8)
+with TTLManager(TTLConfig(default_ttl_seconds=3600)) as ttl:
+    ttl.set(slot, ttl_seconds=1800)
+    print(ttl.get_remaining(slot), ttl.cleanup_expired(db))
+```
+
+## API keys and tokens
+
+`AuthManager` makes and checks credentials for your own service. It does not guard a `Database`.
+
+```python
+from gigavector import AuthConfig, AuthManager, AuthResult, AuthType
+
+with AuthManager(AuthConfig(auth_type=AuthType.API_KEY)) as auth:
+    key, key_id = auth.generate_api_key("my application")
+    result, identity = auth.authenticate(key)
+    assert result == AuthResult.SUCCESS
+```
+
+`RBACManager` and `QuotaManager` are building blocks of the same kind: they answer whether a user may do
+something, and your code asks them. The dashboard has one token with full access, so it has no roles or quotas.
+
+`ConsistencyManager` is another: given a replica's lag and position, `allows()` says whether it is fresh
+enough for a read.
+
+## Dashboard
+
+```python
+from gigavector import serve_with_dashboard
+
+server = serve_with_dashboard(db, port=0, data_dir="dashboard-data")
+print(server.login_url)
+server.stop()
+```
+
+Snapshots taken in the dashboard are backups under `data_dir/snapshots`. They hold every row with its id and
+metadata, survive a restart, and restoring one replaces the rows of the database or collection. A request that
+names an unknown collection in `X-Collection` gets a 404.
+
+## REST server
+
+<!-- not run: wheels have no libmicrohttpd -->
+```python
+from gigavector import Server, ServerConfig
+
+with Server(db, ServerConfig(port=6969, api_key="change-me")) as server:
+    server.start()
+    input("Enter stops the server")
+```
+
+This is the C server, which needs a build with libmicrohttpd. Without an API key it answers only its health
+routes.
+
+## GPU
+
+GPU search needs a source build with CUDA. No wheel has it.
+
+<!-- not run: needs an NVIDIA GPU and a CUDA build -->
+```python
+from gigavector import GPUConfig, GPUContext, GPUIndex, GPUSearchParams, gpu_available
+
+if gpu_available():
+    with GPUContext(GPUConfig(device_id=0)) as context, GPUIndex(context, vectors=[[0.1] * 8] * 1000) as index:
+        indices, distances = index.search([0.1] * 8, GPUSearchParams(k=10))
+```
+
+## AI providers
+
+`LLM`, `EmbeddingService`, `AutoEmbedder`, `MemoryLayer` and `ContextGraph` call OpenAI, Anthropic or Google.
+See [API keys](api_keys_required.md).
+
+## Sharding, replication and clusters
+
+`ShardManager`, `ReplicationManager` and `Cluster` wrap the C modules described in the
+[architecture guide](architecture.md). They are for programs that run their own nodes.
+
+```python
 db.close()
 ```
-
-### Context Manager (Recommended)
-
-```python
-# Automatically closes database
-with Database.open("example.db", dimension=128) as db:
-    db.add_vector([0.1] * 128)
-    results = db.search([0.1] * 128, k=10)
-    # Database closed automatically on exit
-```
-
-### Working with Metadata
-
-```python
-# Add vector with metadata
-db.add_vector(
-    [0.1] * 128,
-    metadata={
-        "id": "12345",
-        "category": "electronics",
-        "price": "99.99"
-    }
-)
-
-# Search with filter
-results = db.search(
-    query, k=10,
-    filter_metadata=("category", "electronics")
-)
-```
-
-### Batch Operations
-
-```python
-# Batch insertion (more efficient)
-vectors = [[random.random() for _ in range(128)] for _ in range(1000)]
-db.add_vectors(vectors)
-
-# Batch search
-queries = [[random.random() for _ in range(128)] for _ in range(10)]
-all_results = db.search_batch(queries, k=5)
-```
-
-### Configuration
-
-```python
-from gigavector import HNSWConfig, IVFPQConfig
-
-# HNSW with custom parameters
-hnsw_config = HNSWConfig(
-    M=32,                    # More connections
-    ef_construction=200,     # Construction quality
-    ef_search=50,           # Search quality
-    use_binary_quant=True,   # Enable quantization
-    quant_rerank=20          # Rerank candidates
-)
-
-db = Database.open(
-    "db.db", dimension=128, index=IndexType.HNSW,
-    hnsw_config=hnsw_config
-)
-
-# IVFPQ configuration
-ivfpq_config = IVFPQConfig(
-    nlist=256,
-    m=16,
-    nprobe=16,
-    default_rerank=32
-)
-
-db = Database.open(
-    None, dimension=128, index=IndexType.IVFPQ,
-    ivfpq_config=ivfpq_config
-)
-
-# Must train before use
-training_data = [[random.random() for _ in range(128)] for _ in range(1000)]
-db.train_ivfpq(training_data)
-```
-
-## Best Practices
-
-1. **Use context managers** to avoid resource leaks.
-2. **Use batch operations** (`add_vectors`, `search_batch`) to minimize FFI overhead.
-3. **Handle errors** with `try`/`except` -- the library raises `RuntimeError` for database errors and `ValueError` for invalid input (e.g., wrong dimensions).
-4. **Monitor resources** -- call `db.get_memory_usage()` and `db.get_resource_limits()` for large datasets.
-5. **Use appropriate data types** -- vectors must be lists of floats; metadata values must be strings. NumPy arrays work after calling `.tolist()`.
-
-## Transactions (MVCC)
-
-`Database.begin()` returns a `DBTransaction`, a snapshot-isolation transaction. Reads see a
-consistent snapshot as of `begin()`; writes are staged and applied atomically at `commit()`.
-Concurrent write-write conflicts raise `TransactionConflict`. It is usable as a context manager
-(commits on clean exit, rolls back on exception).
-
-```python
-from gigavector import Database
-from gigavector._core import TransactionConflict  # not re-exported from gigavector
-
-with Database.open(None, dimension=128) as db:
-    txn = db.begin()
-    txn.add_vector([0.1] * 128)
-    txn.delete(0)
-    hits = txn.search([0.1] * 128, k=5)   # sees the txn's own staged writes
-    try:
-        txn.commit()
-    except TransactionConflict:
-        ...  # retry
-
-    # or as a context manager:
-    with db.begin() as t:
-        t.add_vector([0.2] * 128)          # commits automatically on clean exit
-
-    # Reclaim tombstones whose delete version is below safe_below. Pick a commit
-    # version that no live transaction snapshot is older than.
-    db.txn_gc(safe_below=safe_version)
-```
-
-`DBTransaction` methods: `add_vector(vector)`, `delete(vector_index)`,
-`search(query, k, distance=...)`, `commit()`, `rollback()`.
-
-## Available Modules
-
-The Python bindings expose the following module groups. See [usage.md](usage.md) and [c_api_guide.md](c_api_guide.md) for full examples.
-
-- **Async & Concurrency:** `AsyncDatabase`, `DatabasePool` -- asyncio-native API; `DatabasePool` caps concurrent users of one shared `Database` handle, since a path can be opened only once per process.
-- **Benchmarking:** `Benchmark`, `BenchmarkResult` -- latency and throughput measurement.
-- **Core:** `Database`, `Vector`, `SearchHit`, `IndexType`, `DistanceType` -- database operations and search.
-- **Transactions:** `DBTransaction`, `TransactionConflict` (import from `gigavector._core`; not re-exported) -- MVCC snapshot-isolation transactions from `Database.begin()`.
-- **Configuration:** `HNSWConfig`, `IVFPQConfig`, `ScalarQuantConfig` -- index tuning parameters.
-- **LLM Integration:** `LLM`, `LLMConfig`, `EmbeddingService` -- embedding generation and LLM helpers.
-- **Memory:** `MemoryLayer`, `ContextGraph` -- conversational memory and context tracking.
-- **GPU:** `GPUContext`, `GPUIndex`, `GPUConfig` -- GPU-accelerated indexing and search.
-- **Server:** `Server`, `ServerConfig`, `serve_with_dashboard` -- HTTP REST server and web dashboard.
-- **Search:** `BM25Index`, `HybridSearcher`, `HybridConfig`, `FusionType` -- full-text and hybrid search.
-- **Storage:** `NamespaceManager`, `TTLManager`, `ShardManager` -- multi-tenancy, expiration, and sharding.
-- **High Availability:** `ReplicationManager`, `Cluster`, `ClusterConfig` -- replication and cluster management.
-- **Security:** `AuthManager`, `AuthConfig` -- API key and JWT authentication.
-- **Backup:** `backup_create`, `backup_restore`, `backup_verify`, `BackupOptions` -- backup and restore.
-- **Graph:** `GraphDB`, `GraphDBConfig`, `GraphPath` -- property graph with traversal and analytics.
-- **Knowledge Graph:** `KnowledgeGraph`, `KGConfig`, `KGTriple` -- entity/relation store with semantic search and link prediction.
-
----
-
-For more information, see:
-- [Usage Guide](usage.md) for general usage patterns
-- [C API Guide](c_api_guide.md) for understanding the underlying C API
-- [Performance Tuning Guide](performance.md) for optimization tips

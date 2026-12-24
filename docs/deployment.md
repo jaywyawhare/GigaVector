@@ -9,9 +9,9 @@
 
 ### Software
 
-- **OS**: Linux (Ubuntu 20.04+, RHEL 8+, Debian 11+)
+- **OS**: Linux with glibc 2.28 or newer (Ubuntu 20.04+, RHEL 8+, Debian 11+), macOS, Windows through MinGW-w64
 - **Compiler**: GCC 9+ or Clang 10+ (C11)
-- **Libraries**: `pthread`, `m`. Optional, detected via pkg-config by `make` and CMake: `libcurl` (LLM/embedding HTTP calls), `libmicrohttpd` (REST server), OpenSSL (TLS, AES-GCM backups), zlib (zlib backup compression, PDF FlateDecode), librdkafka (Kafka ingestion)
+- **Libraries**: `pthread`, `m`. Optional, detected via pkg-config by `make` and CMake: `libcurl` 7.66+ (S3, LLM and embedding calls, webhooks), `libmicrohttpd` (REST server), OpenSSL 3 (TLS, AES-GCM backups, SSO), zlib (zlib backup compression, PDF FlateDecode), librdkafka (Kafka ingestion)
 
 ### SIMD Support
 
@@ -60,27 +60,20 @@ cd python && pip install .  # from source
 
 ### Docker
 
-The repository ships `gvserver` (`make gvserver`), a REST server daemon configured entirely by
-environment variables; see [gvserver environment](#gvserver-environment). A minimal image that embeds
-the library in your own application:
+The repository's `Dockerfile` builds `gvserver`, the REST server daemon, with TLS and outgoing HTTP:
 
-```dockerfile
-FROM ubuntu:22.04
-
-RUN apt-get update && apt-get install -y \
-    build-essential libcurl4-openssl-dev python3 python3-pip \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /app
-COPY . .
-
-RUN make lib && \
-    cp build/lib/libGigaVector.so /usr/local/lib/ && \
-    ldconfig
-
-RUN cd python && pip install .
-CMD ["python3", "app.py"]
+```bash
+docker build -t gigavector .
+docker run -d --name gigavector -p 8080:8080 -v gigavector-data:/data \
+    -e GV_DIMENSION=768 -e GV_API_KEY=change-me gigavector
+curl http://localhost:8080/health
+curl -H "Authorization: Bearer change-me" http://localhost:8080/stats
 ```
+
+`GV_API_KEY=... docker compose up --build` does the same with `docker-compose.yml`, which refuses to start without a
+key. There is no published image. `gvserver` is configured by environment variables; see
+[gvserver environment](#gvserver-environment). To use the Python package in your own image, `pip install
+gigavector` on any Debian, Ubuntu, Fedora or Alpine base for x86-64 is enough.
 
 ---
 
@@ -91,7 +84,7 @@ CMD ["python3", "app.py"]
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `GV_PORT` | `8080` | REST listen port |
-| `GV_BIND` | `0.0.0.0` | Bind address (also used for gRPC) |
+| `GV_BIND` | `0.0.0.0` | Bind address (also used for the binary protocol) |
 | `GV_DATA_DIR` | `/data` | Data directory; save/restore paths are confined to it |
 | `GV_DB_PATH` | `$GV_DATA_DIR/gigavector.db` | Database file |
 | `GV_DIMENSION` | `128` | Vector dimension |
@@ -99,7 +92,7 @@ CMD ["python3", "app.py"]
 | `GV_API_KEY` | none | API key; enables authentication |
 | `GV_ALLOW_UNAUTH` | `0` | `1` allows unauthenticated requests when no key is set |
 | `GV_READ_ONLY` | `0` | `1` rejects writes and admin calls (read replica) |
-| `GV_THREADS` | `4` | Worker threads |
+| `GV_THREADS` | one per CPU, from 4 to 64 | Worker threads |
 | `GV_TLS_CERT` / `GV_TLS_KEY` | none | PEM certificate chain and private key for HTTPS. Set both or neither: one without the other is an error, never a fallback to plain HTTP |
 | `GV_RATE_LIMIT_RPS` | `0` | Per-client requests per second (0 = unlimited) |
 | `GV_RATE_LIMIT_BURST` | `10` | Per-client burst |
@@ -107,7 +100,7 @@ CMD ["python3", "app.py"]
 | `GV_CORS_ORIGINS` | none | Allowed CORS origins; setting it enables CORS |
 | `GV_MAX_BODY_BYTES` | 10 MiB | Maximum request body size |
 | `GV_RBAC_NAMESPACE` | `*` | RBAC resource name of the served database |
-| `GV_GRPC_PORT` | off | Also serve the binary gRPC protocol on this port, with the same key, TLS, rate limit and RBAC namespace |
+| `GV_GRPC_PORT` | off | Also serve the private binary protocol on this port, for GigaVector shards and replicas (standard gRPC clients cannot connect), with the same key, TLS, rate limit and RBAC namespace |
 
 Numeric values are validated; a malformed or out-of-range value stops the server at start.
 

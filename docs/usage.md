@@ -34,12 +34,12 @@ from gigavector import Database, DistanceType, IndexType
 # Create a database
 with Database.open("my_db.db", dimension=128, index=IndexType.HNSW) as db:
     # Add a vector
-    db.add_vector([0.1] * 128, metadata={"id": "1", "category": "A"})
+    db.add_vector([0.1] * 128, metadata={"category": "A"}, id="doc-1")
 
     # Search
     results = db.search([0.1] * 128, k=5, distance=DistanceType.EUCLIDEAN)
     for hit in results:
-        print(f"Distance: {hit.distance}, Metadata: {hit.vector.metadata}")
+        print(hit.point_id, hit.distance, hit.vector.metadata)
 ```
 
 **C:**
@@ -107,14 +107,21 @@ from gigavector import Database, IndexType
 # In-memory database
 db = Database.open(None, dimension=128, index=IndexType.HNSW)
 
-# Persistent database
-db = Database.open("data.db", dimension=128, index=IndexType.HNSW)
+db.close()
 
 # Auto-select index type
-db = Database.open_auto("auto.db", dimension=128, expected_count=1000000)
+db = Database.open_auto(None, dimension=128, expected_count=1000000)
+db.close()
 
-# Memory-mapped read-only database
-db = Database.open_mmap("snapshot.db", dimension=128)
+# Memory-mapped read-only database: the snapshot written by save()
+with Database.open("snapshot.db", dimension=128, index=IndexType.HNSW) as writer:
+    writer.add_vector([0.1] * 128)
+    writer.save()
+with Database.open_mmap("snapshot.db", dimension=128, index=IndexType.HNSW) as reader:
+    reader.search([0.1] * 128, k=1)
+
+# Persistent database
+db = Database.open("data.db", dimension=128, index=IndexType.HNSW)
 ```
 
 A path can be open in only one handle at a time, in this process or any other; a second open of the
@@ -124,18 +131,17 @@ same path raises. Close the first handle before reopening, or share one `Databas
 ### Adding Vectors
 
 ```python
-# Simple vector
-db.add_vector([0.1, 0.2, 0.3, ...])
+import random
 
-# With metadata
-db.add_vector(
-    [0.1, 0.2, 0.3, ...],
-    metadata={"id": "123", "category": "electronics", "price": "99.99"}
-)
+# Simple vector; the slot it was stored at comes back
+slot = db.add_vector([0.1] * 128)
 
-# Batch insertion
+# With metadata and an id to find it by
+db.add_vector([0.2] * 128, metadata={"category": "electronics", "price": 99.99}, id="p-123")
+
+# Batch insertion, with metadata and ids if you have them
 vectors = [[random.random() for _ in range(128)] for _ in range(1000)]
-db.add_vectors(vectors)
+db.add_vectors(vectors, metadata=[{"price": i} for i in range(1000)], ids=[f"p{i}" for i in range(1000)])
 ```
 
 ### Searching
@@ -155,7 +161,7 @@ results = db.search(
 # Advanced filter expression
 results = db.search_with_filter_expr(
     [0.1] * 128, k=10,
-    filter_expr='category == "electronics" AND price >= "50"'
+    filter_expr='category == "electronics" AND price >= 50'
 )
 
 # Range search (find all within radius)
@@ -171,17 +177,21 @@ all_results = db.search_batch(queries, k=5)
 ### Managing Data
 
 ```python
-# Update a vector
-db.update_vector(0, [0.2, 0.3, 0.4, ...])
+# Read, replace, update and delete by id
+print(db.get("p-123").metadata)
+db.upsert("p-123", [0.3] * 128, metadata={"category": "electronics", "price": 89.99})
+db.update_vector("p-123", [0.2] * 128)
+db.update_metadata("p-123", {"price": 149.99, "updated": True})
+db.delete("p-123")
 
-# Update metadata
-db.update_metadata(0, {"price": "149.99", "updated": "true"})
+# The same calls take a slot instead of an id
+db.update_metadata(slot, {"note": "first"})
+db.delete(slot)
 
-# Delete a vector
-db.delete_vector(0)
-
-# Save database
-db.save("backup.db")
+# Write a snapshot to the database's own file, or a copy to another
+db.save()
+db.save("copy.db")
+db.close()
 ```
 
 ### Configuration
@@ -196,7 +206,7 @@ hnsw_config = HNSWConfig(
     ef_search=50,
     use_binary_quant=True
 )
-db = Database.open("db.db", 128, IndexType.HNSW, hnsw_config=hnsw_config)
+db = Database.open(None, 128, IndexType.HNSW, hnsw_config=hnsw_config)
 
 # IVFPQ with custom config
 ivfpq_config = IVFPQConfig(
@@ -206,7 +216,7 @@ ivfpq_config = IVFPQConfig(
     default_rerank=32
 )
 db = Database.open(None, 128, IndexType.IVFPQ, ivfpq_config=ivfpq_config)
-db.train_ivfpq(training_data)  # Must train before use
+db.train_ivfpq(vectors)  # Must train before use
 ```
 
 ### Resource Management
@@ -217,15 +227,8 @@ with Database.open("db.db", 128) as db:
     db.add_vector([0.1] * 128)
     # Automatically closed on exit
 
-# Manual management
-db = Database.open("db.db", 128)
-try:
-    # Use database
-    pass
-finally:
-    db.close()
-
 # Resource limits
+db = Database.open("db.db", 128)
 db.set_resource_limits(
     max_memory_bytes=1024 * 1024 * 1024,  # 1GB
     max_vectors=1000000,
@@ -316,8 +319,7 @@ int main() {
 ```c
 GV_Database *db = db_open("db.db", 128, GV_INDEX_TYPE_HNSW);
 if (!db) {
-    // Handle error - check errno or log message
-    perror("db_open");
+    fprintf(stderr, "db_open: %s\n", gv_last_error());   // core/log.h
     return 1;
 }
 
@@ -379,6 +381,9 @@ db_ivfpq_train(db_ivfpq, training_data, 1000, 128);
 
 ## HTTP REST Server
 
+With Docker, `GV_API_KEY=... docker compose up --build` builds the server and runs it on port 8080; see
+[Deployment](deployment.md#docker).
+
 Start GigaVector as an HTTP server for language-agnostic access.
 
 ### Starting the Server
@@ -410,13 +415,9 @@ from gigavector import Database, IndexType, serve_with_dashboard
 
 db = Database.open(None, dimension=128, index=IndexType.HNSW)
 server = serve_with_dashboard(db, port=6969)
-# Dashboard at http://localhost:6969/dashboard
-# Press Ctrl+C to stop
-try:
-    server.wait()
-finally:
-    server.stop()
-    db.close()
+print(server.login_url)   # http://127.0.0.1:6969/dashboard#token=...
+server.stop()              # or server.wait() to serve until Ctrl+C
+db.close()
 ```
 
 ### API Examples
@@ -544,7 +545,7 @@ GigaVector includes a property graph database and a knowledge graph layer that i
 ```python
 from gigavector import GraphDB
 
-g = GraphDB()
+g = GraphDB()          # held in memory; save() writes a file
 alice = g.add_node("Person")
 bob = g.add_node("Person")
 g.set_node_prop(alice, "name", "Alice")
@@ -555,7 +556,9 @@ g.add_edge(alice, bob, "KNOWS", weight=1.0)
 # Traverse and analyze
 visited = g.bfs(alice, max_depth=3)
 path = g.shortest_path(alice, bob)
-pr = g.pagerank(alice)
+ranks = g.pagerank_all()
+communities = g.louvain()
+similar = g.most_similar(alice, k=5)
 
 # Persist
 g.save("social.gvgr")
@@ -582,6 +585,13 @@ results = kg.search_similar([0.15] * 128, k=5)
 # Entity resolution and link prediction
 resolved = kg.resolve_entity("Alice Smith", "Person", embedding=[0.1] * 128)
 predictions = kg.predict_links(e1, k=5)
+
+# Cypher: entity types are labels, predicates are relationship types
+for row in kg.cypher("MATCH (p:Person)-[:works_at]->(c:Company) RETURN p.name AS person, c.name AS company"):
+    print(row["person"], row["company"])
+
+# Every GraphDB algorithm over the same graph
+centrality = kg.graph.betweenness_centrality()
 ```
 
 ```c
@@ -633,6 +643,7 @@ graph_write_txn_commit(t);                         /* or abort() */
 ### Multi-hop retrieval (GraphRAG-style)
 
 ```python
+entity_id = kg.add_entity("Alice", "Person")
 triples = kg.expand_context(seeds=[entity_id], radius=2)
 ```
 

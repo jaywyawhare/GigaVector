@@ -8,9 +8,19 @@ must follow this hierarchy from top (acquired first) to bottom (acquired last).
 
 ```
 Level 0 (outermost)
+  db->maint_mutex      (pthread_mutex_t) - held for a whole snapshot or compaction, so that
+                       only one runs, and while the text index is switched on or off; taken
+                       before every other lock and never by a write
+
   db->txn_mutex        (pthread_mutex_t) - serializes MVCC commits (commit_version
                        assignment + write-write conflict check); a commit holds it
                        across the Level-1 rwlock and Level-3 wal_mutex it then takes
+
+  db->save_mutex       (pthread_mutex_t) - held while a stream-format snapshot serializes under
+                       db->rwlock; writers pass through it first (db_write_lock) so that
+                       none queues on the rwlock and blocks readers meanwhile. Compactions and
+                       snapshots hold it while they wait for db->rwlock (db_maint_read_lock), or
+                       nonstop writers would keep them out
 
 Level 1
   db->rwlock           (pthread_rwlock_t) - guards all vector data, index, and count
@@ -31,7 +41,8 @@ Level 4 (innermost)
 0. `db->txn_mutex` (commit serialization) is outermost - acquire it before `db->rwlock`; a commit
    legitimately holds it across `db->rwlock` and `db->wal_mutex`. Never acquire it while holding
    any lower-level `db` lock.
-1. Always acquire `db->rwlock` before any other `db` mutex.
+1. Always acquire `db->rwlock` before any other `db` mutex except `db->txn_mutex` and
+   `db->save_mutex`. Never call `db_write_lock` or save while holding `db->rwlock`.
 2. Never acquire `db->wal_mutex` while holding `db->observability_mutex`, or vice versa
    (they are siblings at level 3 - do not hold both simultaneously).
 3. `db->resource_mutex` is always innermost; never acquire another lock while holding it.
@@ -48,7 +59,8 @@ Level 4 (innermost)
 | `db_add_vector`   | rwlock(W) -> wal_mutex -> resource_mutex |
 | `db_search`       | rwlock(R)                              |
 | `db_search_batch` | rwlock(R) [worker threads share rdlock] |
-| `db_compact`      | rwlock(W)                              |
+| `db_compact`      | maint_mutex -> rwlock(R) per megabyte of rows; rwlock(W) -> wal_mutex for the swap |
+| `db_save`         | maint_mutex -> rwlock(R) in short holds -> wal_mutex to seal the log |
 | `db_record_latency` | observability_mutex                  |
 | `db_get_memory_usage` | resource_mutex                     |
 | `db_get_detailed_stats` | rwlock(R) -> observability_mutex  |

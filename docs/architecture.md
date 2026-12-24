@@ -65,7 +65,15 @@ after about 4 threads. For Euclidean indexes with 64 or more dimensions, the ind
 8-bit code per vector (one byte per dimension, with a per-dimension origin and step fitted on a
 sample of up to 65,536 vectors) and walks the graph on those codes. Every candidate in the final list
 is then re-scored with the float vector, so reported distances stay exact. Construction does the
-same: candidate search uses codes, and neighbor selection uses exact distances.
+same: candidate search and neighbor selection use codes, falling back to exact distances for
+neighbors closer together than codes can tell apart. When the dimensions have similar ranges they
+share one step and codes use 7 bits, which lets integer kernels (AVX2, AVX-VNNI, NEON) compare two
+codes directly.
+
+Rows that are not linked yet are scanned directly. A tail of 512 or more unlinked rows also gets
+one-bit sketches, whose distance lower bounds let a query skip most of the scan. A background
+thread links the tail one node per read-lock hold. It also keeps `<wal>.links`, a cache of the graph
+links, so opening from the log alone only relinks rows that are newer than the cache.
 
 The codes cost one byte per dimension (768 MB at 1M x 768). Because the float vectors are then
 only read to re-score candidates, a snapshot's mapped vector section is left file-backed and
@@ -271,9 +279,9 @@ Defaults (NULL config): `nlist` 64, `nprobe` 4, `train_iters` 15, `default_reran
 
 **File**: `include/index/rabitq.h`, `src/index/rabitq.c`
 
-IVF-RaBitQ: k-means coarse lists plus 1-bit RaBitQ codes of each row's residual. A row stores the sign bits of `R((o - c) / ||o - c||)` for its list centroid `c` and a random orthogonal rotation `R` (sign flips and Walsh-Hadamard rounds), plus the residual norm, the vector norm and the code's projection. Search probes the lists nearest the query, ranks their rows with the unbiased RaBitQ distance estimator, and reranks the best `rerank_factor * k` with exact distance on the raw vectors kept in SoA storage. Centroids are trained once the index holds enough rows (a single zero centroid is used before that) and retrained as it grows.
+IVF-RaBitQ: k-means coarse lists plus 1-bit RaBitQ codes of each row's residual. A row stores the sign bits of `R((o - c) / ||o - c||)` for its list centroid `c` and a random orthogonal rotation `R` (sign flips and Walsh-Hadamard rounds), plus the residual norm, the vector norm and the code's projection. Search probes the lists nearest the query, scans their packed codes for an unbiased distance estimate with an error bound, and reranks with exact distance on the raw vectors kept in SoA storage until no remaining bound can beat the k-th result. A positive `rerank_factor` caps that at `rerank_factor * k` rows. Centroids are trained once the index holds enough rows (a single zero centroid is used before that) and retrained as it grows.
 
-Defaults: `seed` 42, `rerank_factor` 10 (0 means 10), `nlist` 0 (sqrt(n)), `nprobe` 0 (max(8, nlist / 8)). Saved indexes are format 2; the earlier format still loads.
+Defaults: `seed` 42, `rerank_factor` 0 (as many as the bound asks for), `nlist` 0 (sqrt(n)), `nprobe` 0 (max(8, nlist / 8)). Saved indexes are format 3; formats 1 and 2 still load and are re-encoded.
 
 ---
 
@@ -1055,7 +1063,7 @@ wal_truncate(wal);  // After checkpoint
 wal_close(wal);
 ```
 
-The current WAL format is v6. The header records the checkpoint generation the log was last truncated
+The current WAL format is v8. The header records the checkpoint generation the log was last truncated
 for (`wal_open_gen`, `wal_truncate_gen`, `wal_generation`), so replay can tell whether a snapshot
 already contains the log's records. Older WALs still replay; for v4 and earlier the generation comes
 from the legacy `<wal>.ckptgen` sidecar (`wal_read_ckpt_gen`).
@@ -1067,15 +1075,44 @@ ext4 with NVMe. Because a power loss can now leave a torn record followed by zer
 unacknowledged records, the header also carries a durable mark: the end of the records known to be on
 disk, stored one sync behind. On recovery, a bad record before the mark is corruption and the log is
 refused. A bad record after it is an unacknowledged tail, and it is cut along with everything after
-it. A v5 log keeps using plain appends until its next checkpoint rewrites it as v6.
+it. A v5 log keeps using plain appends until its next checkpoint starts a v8 one.
+
+**Snapshots run beside reads and writes.** `db_save` on the database's own file fixes one moment under a short read
+lock: it notes the tombstones, the ids and the graph size, starts recording the old value of every row that changes,
+and seals the log. Sealing renames `<wal>` to `<wal>.g<generation>` and continues in an empty log of the next
+generation. The file is then written with the lock taken only for about a megabyte of rows at a time, synced, and
+renamed over the old snapshot; only then are the sealed logs removed. A crash before the rename leaves the old
+snapshot, the sealed logs and the live log, which recovery replays in order. A crash after it leaves the new snapshot
+and the live log. The v8 header names the length of the log it continues, so recovery refuses a chain with a missing
+or damaged link once later writes were acknowledged. The first sync of the new log also syncs the sealed one and the
+directory before it acknowledges anything. This holds for HNSW and IVFDisk; other index types still exclude writers
+while they serialize, but not during the checksum, sync and rename. Extra memory: the old vector and metadata of each
+row changed meanwhile, a second metadata index, and about 40 bytes per string id.
+
+**Compactions run beside reads and writes too.** The rows that stay are copied a megabyte per hold of the read lock,
+and the new index is built from the copy without any lock on half the CPUs. Rows written meanwhile are applied in
+rounds until few are left; those, the renumbering of the string ids and the swap happen under one short write lock. The
+renumbering goes to the log as one `COMPACT` record, so recovery and followers repeat it, and an ordinary snapshot
+follows. Extra memory while it runs: one more copy of the rows that stay with their index and metadata, plus the rows
+written meanwhile. For 200k rows of 768 floats that is about 0.8 GB.
+
+Log entries are numbered over the whole life of a log (`wal_positions`, `wal_read_position`), so a replication follower
+asks for the same entry before and after a checkpoint. A leader keeps the last sealed log for followers that are
+slightly behind. A follower that needs an older entry applies nothing more, and `replication_needs_reseed` reports it;
+it continues from a copy of the leader after `replication_follower_set_position`.
 
 Writers that sync at the same moment share one `fdatasync`: one leads, and the others wait for it to
 cover their records. `wal_set_sync_period_ms` (`db_set_wal_sync_period_ms` on a database) moves the
 sync to a background timer for callers that accept losing the last few milliseconds of acknowledged
 writes on power loss. A process crash loses nothing either way.
 
-Database snapshots are format v8, which adds the deletes staged by open transactions; older snapshots
-still load. A path can be open by only one handle: `db_open` takes an OFD lock on `<path>.lock` and
+Snapshots of HNSW and IVFDisk databases are format v9: a page file (`include/storage/page_file.h`) with a CRC-32 per
+4 KiB page that is mapped at open. Links, deletes, the metadata index and the id map are verified before
+`db_open` returns. Vectors, codes and row metadata of a snapshot over 32 MiB are verified on first use, or by
+a background thread, whichever comes first. The first damaged page makes every later read and save on that
+handle fail, so no answer comes from a damaged page; `db_verify_snapshot` checks everything on demand. BM25
+v3 and graph `GVGR` v5 files use the same container; a graph is verified completely at open. Other index
+types write v8, which carries the deletes staged by open transactions. Older files still load. A path can be open by only one handle: `db_open` takes an OFD lock on `<path>.lock` and
 checks an in-process registry, so a second open of the same path, from this process or another, fails.
 
 ### Quantization
@@ -1255,7 +1292,11 @@ GigaVector distinguishes **fast in-memory** indexes from **large on-disk** index
 | Visibility | Insert -> index + WAL fsync -> searchable | Same invariant; posting append is append-only |
 | Selection API | `index_suggest()` | `index_suggest_with_budget(dim, count, ram_bytes, 0)` |
 
-**IVFDisk** (Phase 2) combines an in-memory IVF/HNSW head with Phase 1 posting lists per partition. **DiskANN** stores the Vamana graph and vectors on disk with a sharded LRU page cache (`src/index/diskann.c`). Search seeds its candidate list from the medoid plus up to 96 evenly strided entry nodes (`DISKANN_ENTRY_SEEDS`), since a single medoid can strand queries on clustered data.
+**IVFDisk** keeps centroids and vector locations in RAM and posting lists on disk. A list is a chain of coded segments (`src/storage/posting_list.c`): a hot region of ids, versions, RaBitQ factors and 1-bit codes, then a cold region of full vectors, each with its own checksums. Segments are appended to 256 MB extent files (`segments/ext_*.gvx`), and one commit is one extent sync plus one catalog log record, whatever the number of lists it touches. Catalogs and segment files of earlier versions still load; maintenance rewrites them in the coded format.
+
+In an IVFDisk database the rows of the snapshot and the WAL are the truth, and the postings follow them. `db_ivfdisk_train` saves a snapshot, so the heads survive from then on. An update reaches the synced WAL before the postings. At open, after the WAL is replayed into the rows, `db_ivfdisk_reconcile` deletes postings whose row does not exist or is deleted, writes postings for rows that have none, and rewrites those the WAL updated. A crash between the WAL, a posting commit and a snapshot therefore leaves no lost, stale or phantom row. Posting records in the WALs of earlier versions are skipped.
+
+**DiskANN** stores the Vamana graph and vectors on disk with a sharded LRU page cache (`src/index/diskann.c`). Search seeds its candidate list from the medoid plus up to 96 evenly strided entry nodes (`DISKANN_ENTRY_SEEDS`), since a single medoid can strand queries on clustered data.
 
 DiskANN builds with exact distances on the in-RAM data: the graph starts from a seeded random initialization, then two Vamana passes run over a random order (alpha 1 for a sparse, navigable base graph, then the configured alpha for long-range edges). PQ navigation codes default to `dim / 2` sub-quantizers, capped at 128. Deletes are tombstones; `diskann_consolidate` repairs the graph around them FreshDiskANN-style, pruning each live node over its live neighbours plus its deleted neighbours' live neighbours, so routes through deleted nodes survive.
 

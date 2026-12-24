@@ -31,6 +31,7 @@ Get a key from [Google AI Studio](https://aistudio.google.com).
 
 ### Python example
 
+<!-- not run: needs a Google API key -->
 ```python
 import os
 from gigavector import AutoEmbedConfig, AutoEmbedProvider, AutoEmbedder
