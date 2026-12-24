@@ -856,17 +856,6 @@ static int issuer_equal(const char *a, const char *b) {
     return la == lb && memcmp(a, b, la) == 0;
 }
 
-/** @brief Return 1 when the "aud" claim (string or array) contains @p client_id. */
-static int jwt_aud_contains(const GV_JsonValue *claims, const char *client_id) {
-    const GV_JsonValue *aud = gv_json_object_get(claims, "aud");
-    if (gv_json_is_string(aud)) return strcmp(gv_json_get_string(aud), client_id) == 0;
-    for (size_t i = 0; i < gv_json_array_length(aud); i++) {
-        const char *s = gv_json_get_string(gv_json_array_get(aud, i));
-        if (s && strcmp(s, client_id) == 0) return 1;
-    }
-    return 0;
-}
-
 /** @brief Check iss, aud, azp and nonce of decoded OIDC claims; 0 when all match. */
 static int jwt_check_binding(const GV_JsonValue *claims, const GV_SSOConfig *config,
                              const char *expected_nonce) {
@@ -876,7 +865,7 @@ static int jwt_check_binding(const GV_JsonValue *claims, const GV_SSOConfig *con
     }
     const char *iss = json_string(claims, "iss");
     if (!iss || !issuer_equal(iss, config->issuer_url)) return -1;
-    if (!jwt_aud_contains(claims, config->client_id)) return -1;
+    if (!auth_jwt_has_audience(claims, config->client_id)) return -1;
     if (gv_json_object_has(claims, "azp")) {
         const char *azp = json_string(claims, "azp");
         if (!azp || strcmp(azp, config->client_id) != 0) return -1;

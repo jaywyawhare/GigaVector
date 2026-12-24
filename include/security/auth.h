@@ -298,6 +298,9 @@ struct GV_JsonValue *auth_jwt_segment(const char *b64, size_t len);
 /** @brief Read the top-level time claim @p key: 1 when set, 0 when absent, -1 when it is no usable time. */
 int auth_jwt_time(const struct GV_JsonValue *claims, const char *key, uint64_t *out);
 
+/** @brief 1 when the "aud" claim is @p audience or an array with that string in it. */
+int auth_jwt_has_audience(const struct GV_JsonValue *claims, const char *audience);
+
 /** @brief auth_authenticate's decision without allocating an identity; *scope_out gets the credential scope. */
 GV_AuthResult auth_authenticate_scope(GV_AuthManager *auth, const char *credential,
                                       GV_AuthScope *scope_out);

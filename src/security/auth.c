@@ -587,6 +587,16 @@ int auth_jwt_time(const GV_JsonValue *claims, const char *key, uint64_t *out) {
     return 1;
 }
 
+int auth_jwt_has_audience(const GV_JsonValue *claims, const char *audience) {
+    const GV_JsonValue *aud = gv_json_object_get(claims, "aud");
+    if (gv_json_is_string(aud)) return strcmp(gv_json_get_string(aud), audience) == 0;
+    for (size_t i = 0; i < gv_json_array_length(aud); i++) {
+        const char *s = gv_json_get_string(gv_json_array_get(aud, i));
+        if (s && strcmp(s, audience) == 0) return 1;
+    }
+    return 0;
+}
+
 static int jwt_header_alg_is_hs256(const char *token, const char *dot1) {
     GV_JsonValue *header = auth_jwt_segment(token, (size_t)(dot1 - token));
     const char *alg = gv_json_get_string(gv_json_object_get(header, "alg"));
@@ -654,7 +664,7 @@ static GV_AuthResult jwt_check_claims(const GV_AuthManager *auth, const GV_JsonV
     if (nbf_time > now + skew) return GV_AUTH_EXPIRED;
 
     if ((auth->config.jwt.issuer && !jwt_claim_is(claims, "iss", auth->config.jwt.issuer)) ||
-        (auth->config.jwt.audience && !jwt_claim_is(claims, "aud", auth->config.jwt.audience))) {
+        (auth->config.jwt.audience && !auth_jwt_has_audience(claims, auth->config.jwt.audience))) {
         return GV_AUTH_INVALID_SIGNATURE;
     }
 

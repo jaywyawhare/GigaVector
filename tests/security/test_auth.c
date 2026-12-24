@@ -305,6 +305,10 @@ static int test_jwt_claims_are_top_level(void) {
         {"{\"x\":{\"iss\":\"good\"},\"iss\":\"bad\",\"exp\":4000000000,\"aud\":\"me\"}", GV_AUTH_INVALID_SIGNATURE},
         {"{\"x\":{\"aud\":\"me\"},\"iss\":\"good\",\"exp\":4000000000,\"aud\":\"you\"}", GV_AUTH_INVALID_SIGNATURE},
         {"{\"x\":{\"iss\":\"good\",\"aud\":\"me\"},\"exp\":4000000000}", GV_AUTH_INVALID_SIGNATURE},
+        {"{\"exp\":4000000000,\"iss\":\"good\",\"aud\":[\"you\",\"me\"]}", GV_AUTH_SUCCESS},
+        {"{\"exp\":4000000000,\"iss\":\"good\",\"aud\":[\"you\",\"mee\"]}", GV_AUTH_INVALID_SIGNATURE},
+        {"{\"exp\":4000000000,\"iss\":\"good\",\"aud\":[1,[\"me\"],{\"aud\":\"me\"}]}", GV_AUTH_INVALID_SIGNATURE},
+        {"{\"exp\":4000000000,\"iss\":\"good\",\"aud\":[]}", GV_AUTH_INVALID_SIGNATURE},
     };
     for (size_t i = 0; i < sizeof(bound) / sizeof(bound[0]); i++) {
         if (check_signed(mgr, hs256, bound[i].payload, strlen(bound[i].payload), &scope, &id) != bound[i].want) {
