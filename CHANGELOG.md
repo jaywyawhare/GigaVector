@@ -17,6 +17,8 @@ commit-level history before it, see `git log`.
 - DiskANN builds link each row once and skip repeated prune checks. Its node cache now covers graphs kept on disk.
 - Filters with ranges, SQL conditions, Cypher lookups and counts, and REST listing by metadata read the metadata index
   instead of every row.
+- K-d tree searches read the rows in order once the tree turns out not to rule many out, and always for other metrics
+  than Euclidean.
 - IVF-SQ8 and IVF-TurboQuant score packed codes with integer kernels and tables.
 - The server prints and parses number arrays itself, and uses epoll where the system has it.
 - The Python client copies search results in one call. `hit.vector.data` is built when it is first read. Wheels carry

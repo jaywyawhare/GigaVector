@@ -4,6 +4,7 @@
 
 #include "core/memory.h"
 #include "index/kdtree.h"
+#include "search/distance.h"
 #include "storage/soa_storage.h"
 #include "schema/vector.h"
 #include "schema/metadata.h"
@@ -256,6 +257,61 @@ static int test_kdtree_save_load_keeps_ids(void) {
     return 0;
 }
 
+/** @brief 1 when the k nearest live rows found through the tree have the distances an exhaustive check finds. */
+static int same_as_brute(const GV_KDNode *root, const GV_SoAStorage *st, const float *q, int metric, const char *key) {
+    enum { K = 7 };
+    float best[K];
+    size_t n = 0;
+    for (size_t i = 0; i < st->count; ++i) {
+        if (soa_storage_is_deleted(st, i) || (key && i % 5 != 2)) continue;
+        float d = gv_distance_raw(soa_storage_get_data(st, i), q, st->dimension, (GV_DistanceType)metric);
+        if (n == K && d >= best[K - 1]) continue;
+        size_t at = n < K ? n++ : K - 1;
+        for (; at > 0 && best[at - 1] > d; --at) best[at] = best[at - 1];
+        best[at] = d;
+    }
+    GV_Vector qv = { .dimension = st->dimension, .data = (float *)q, .metadata = NULL };
+    GV_SearchResult res[K];
+    int got = kdtree_knn_search_filtered(root, st, &qv, K, res, (GV_DistanceType)metric, key, key ? "2" : NULL);
+    int ok = got == (int)n;
+    for (int i = 0; i < got; ++i) {
+        ok = ok && res[i].distance == best[i] && !soa_storage_is_deleted(st, res[i].id) && (!key || res[i].id % 5 == 2);
+        vector_destroy((GV_Vector *)res[i].vector);
+    }
+    return ok;
+}
+
+static int test_kdtree_knn_matches_brute_force(void) {
+    enum { N = 700, DMAX = 24 };
+    static const size_t dims[] = { 1, 3, 9, DMAX };
+    srand(11);
+    for (size_t t = 0; t < sizeof(dims) / sizeof(dims[0]); ++t) {
+        GV_SoAStorage *st = soa_storage_create(dims[t], 0);
+        GV_KDNode *root = NULL;
+        float v[DMAX];
+        for (size_t i = 0; i < N; ++i) {
+            char tag[8];
+            snprintf(tag, sizeof(tag), "%zu", i % 5);
+            GV_Vector holder = { .dimension = dims[t], .data = v, .metadata = NULL };
+            for (size_t j = 0; j < dims[t]; ++j) v[j] = (float)rand() / (float)RAND_MAX - 0.5f;
+            ASSERT(vector_set_metadata(&holder, "g", tag) == 0, "metadata");
+            size_t row = soa_storage_add(st, v, holder.metadata);
+            ASSERT(row == i && kdtree_insert(&root, st, row, 0) == 0, "insert row");
+        }
+        for (size_t i = 0; i < N; i += 3) ASSERT(kdtree_delete(&root, st, i) >= 0, "delete row");
+        for (int m = GV_DISTANCE_EUCLIDEAN; m <= GV_DISTANCE_MANHATTAN; ++m) {
+            for (int r = 0; r < 20; ++r) {
+                for (size_t j = 0; j < dims[t]; ++j) v[j] = (float)rand() / (float)RAND_MAX - 0.5f;
+                ASSERT(same_as_brute(root, st, v, m, NULL), "nearest rows match");
+                ASSERT(same_as_brute(root, st, v, m, "g"), "filtered nearest rows match");
+            }
+        }
+        kdtree_destroy_recursive(root);
+        soa_storage_destroy(st);
+    }
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -271,6 +327,7 @@ int main(void) {
         {"kdtree_degenerate_chain_no_recursion", test_kdtree_degenerate_chain_no_recursion},
         {"kdtree_update_keeps_vector", test_kdtree_update_keeps_vector},
         {"kdtree_save_load_keeps_ids", test_kdtree_save_load_keeps_ids},
+        {"kdtree_knn_matches_brute_force", test_kdtree_knn_matches_brute_force},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

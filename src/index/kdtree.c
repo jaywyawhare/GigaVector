@@ -377,17 +377,70 @@ static float kd_row_distance(const GV_SoAStorage *storage, size_t vi, const GV_V
     return gv_distance_raw(node_data, query->data, storage->dimension, ctx->distance_type);
 }
 
-/** @brief Iterative k-NN walk over the tree. */
+/** A row and its distance to the query. */
+typedef struct {
+    float dist;
+    size_t id;
+} GV_KDHit;
+
+GV_HEAP_DEFINE(kd_hits, GV_KDHit)
+
+#define GV_KD_SCAN_SHARE 16
+#define GV_KD_SCAN_ROWS 64
+
+/** @brief Offer the @p m gathered rows to the heap @p hits. */
+static void kd_scan_flush(const GV_Vector *query, const GV_KNNContext *ctx, const float *const *rows, const size_t *ids,
+                          size_t m, GV_KDHit *hits, size_t *n, size_t cap) {
+    float d[GV_KD_SCAN_ROWS];
+    gv_distance_gather(query->data, rows, m, query->dimension, ctx->distance_type, d);
+    for (size_t i = 0; i < m; ++i)
+        if (!isnan(d[i])) kd_hits_push(hits, n, cap, (GV_KDHit){ d[i], ids[i] });
+}
+
+/** @brief k-NN by reading every live row in storage order. */
+static int knn_search_scan(const GV_SoAStorage *storage, const GV_Vector *query, GV_KNNContext *ctx) {
+    size_t cap = ctx->capacity < storage->count ? ctx->capacity : storage->count, n = 0, m = 0, run = 0;
+    const float *rows[GV_KD_SCAN_ROWS];
+    size_t ids[GV_KD_SCAN_ROWS];
+    GV_KDHit *hits = (GV_KDHit *)gv_alloc((cap ? cap : 1) * sizeof(GV_KDHit));
+    if (hits == NULL) return -1;
+    for (size_t i = 0; i < storage->count; i += run) {
+        const float *base = soa_storage_run(storage, i, &run);
+        for (size_t r = 0; r < run; ++r) {
+            if (soa_storage_is_deleted(storage, i + r) == 1) continue;
+            if (ctx->filter_key && !metadata_match(soa_storage_get_metadata(storage, i + r), ctx->filter_key, ctx->filter_value))
+                continue;
+            rows[m] = base + r * storage->dimension;
+            ids[m++] = i + r;
+            if (m < GV_KD_SCAN_ROWS) continue;
+            kd_scan_flush(query, ctx, rows, ids, m, hits, &n, cap);
+            m = 0;
+        }
+    }
+    if (m > 0) kd_scan_flush(query, ctx, rows, ids, m, hits, &n, cap);
+    ctx->count = 0;
+    ctx->worst_distance = FLT_MAX;
+    for (size_t i = 0; i < n; ++i)
+        knn_insert_result(ctx, hits[i].id, gv_distance_raw(soa_storage_row(storage, hits[i].id), query->data,
+                                                           storage->dimension, ctx->distance_type));
+    gv_free(hits);
+    return 0;
+}
+
+/** @brief k-NN walk over the tree; reads the rows in order instead once the tree turns out not to rule many out. */
 static int knn_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, const GV_Vector *query,
                            GV_KNNContext *ctx) {
+    if (ctx->distance_type != GV_DISTANCE_EUCLIDEAN) return knn_search_scan(storage, query, ctx);
     GV_KDStack st = { NULL, 0, 0 };
+    size_t left = storage->count / GV_KD_SCAN_SHARE + 1;
     int rc = kd_push(&st, root, 0.0f, 0);
     while (rc == 0 && st.n > 0) {
         GV_KDFrame f = st.items[--st.n];
         const GV_KDNode *node = f.node;
-        if (f.check && ctx->count >= ctx->capacity && ctx->distance_type == GV_DISTANCE_EUCLIDEAN &&
-            f.bound >= ctx->worst_distance * ctx->worst_distance) {
-            continue;
+        if (f.check && ctx->count >= ctx->capacity && f.bound >= ctx->worst_distance * ctx->worst_distance) continue;
+        if (left-- == 0) {
+            rc = knn_search_scan(storage, query, ctx);
+            break;
         }
 
         const float *node_data = soa_storage_get_data(storage, node->vector_index);
@@ -454,14 +507,6 @@ int kdtree_knn_search_filtered(const GV_KDNode *root, const GV_SoAStorage *stora
     memset(results, 0, k * sizeof(GV_SearchResult));
     return kd_finish(&ctx, storage, k, knn_search_iter(root, storage, query, &ctx));
 }
-
-/** A row inside the radius of a range search. */
-typedef struct {
-    float dist;
-    size_t id;
-} GV_KDHit;
-
-GV_HEAP_DEFINE(kd_hits, GV_KDHit)
 
 static int kd_hit_cmp(const void *a, const void *b) {
     float x = ((const GV_KDHit *)a)->dist, y = ((const GV_KDHit *)b)->dist;
