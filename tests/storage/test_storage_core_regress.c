@@ -20,19 +20,10 @@ static void mkvec(float *v, int seed) {
     for (int i = 0; i < DIM; i++) v[i] = (float)(seed + 1) * (float)(i + 1);
 }
 
-static void cleanup(const char *db_path) {
-    char p[600];
-    remove(db_path);
-    snprintf(p, sizeof(p), "%s.wal", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.wal.ckptgen", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.lock", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.ids", db_path); remove(p);
-}
-
 static void test_slot_gap_replay(void) {
     char db_path[512], wal_path[600];
     gv_test_make_temp_path(db_path, sizeof(db_path), "gv_core_gap", ".gv");
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
     snprintf(wal_path, sizeof(wal_path), "%s.wal", db_path);
 
     float a[DIM], b[DIM], c[DIM];
@@ -59,13 +50,13 @@ static void test_slot_gap_replay(void) {
         CHECK(got != NULL && memcmp(got, c, sizeof(c)) == 0, "txn insert landed at slot 3");
         db_close(db);
     }
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
 }
 
 static void test_invalid_delete_never_bricks(void) {
     char db_path[512], wal_path[600];
     gv_test_make_temp_path(db_path, sizeof(db_path), "gv_core_del", ".gv");
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
     snprintf(wal_path, sizeof(wal_path), "%s.wal", db_path);
 
     GV_Database *db = db_open(db_path, DIM, GV_INDEX_TYPE_HNSW);
@@ -91,15 +82,15 @@ static void test_invalid_delete_never_bricks(void) {
         CHECK(database_is_deleted(db, 1) == 1, "slot 1 still deleted");
         db_close(db);
     }
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
 }
 
 static void test_export_keeps_wal(void) {
     char db_path[512], out_path[512];
     gv_test_make_temp_path(db_path, sizeof(db_path), "gv_core_exp", ".gv");
     gv_test_make_temp_path(out_path, sizeof(out_path), "gv_core_exp_out", ".gv");
-    cleanup(db_path);
-    cleanup(out_path);
+    gv_test_remove_db(db_path);
+    gv_test_remove_db(out_path);
 
     GV_Database *db = db_open(db_path, DIM, GV_INDEX_TYPE_FLAT);
     CHECK(db != NULL, "open flat db");
@@ -115,14 +106,14 @@ static void test_export_keeps_wal(void) {
     GV_Database *exp = db_open(out_path, DIM, GV_INDEX_TYPE_FLAT);
     CHECK(exp != NULL && database_live_count(exp) == 3, "export holds all rows");
     if (exp != NULL) db_close(exp);
-    cleanup(db_path);
-    cleanup(out_path);
+    gv_test_remove_db(db_path);
+    gv_test_remove_db(out_path);
 }
 
 static void test_compaction_cosine_hnsw(void) {
     char db_path[512];
     gv_test_make_temp_path(db_path, sizeof(db_path), "gv_core_cmp", ".gv");
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
 
     GV_HNSWConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -155,7 +146,7 @@ static void test_compaction_cosine_hnsw(void) {
         if (n > 0) gv_search_results_free(r, (size_t)n);
         db_close(db);
     }
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
 }
 
 static void test_non_finite_rejected(void) {
@@ -200,10 +191,8 @@ static void test_update_metadata_high_slot_after_delete(void) {
 static void compact_and_check(GV_Database *db, const char *what) {
     float v[DIM];
     for (int i = 0; i < 20; i += 2) CHECK(db_delete_vector_by_index(db, (size_t)i) == 0, what);
-    pthread_rwlock_wrlock(&db->rwlock);
     CHECK(db_compact_supported(db) == 1, what);
-    CHECK(db_compact_soa_storage_locked(db) == 0, what);
-    pthread_rwlock_unlock(&db->rwlock);
+    CHECK(db_compact_now(db) == 0, what);
     CHECK(database_live_count(db) == 10, what);
     GV_SearchResult r[3];
     mkvec(v, 5);
@@ -230,7 +219,7 @@ static void test_compaction_flat_lsh_rabitq(void) {
 
         char db_path[512];
         gv_test_make_temp_path(db_path, sizeof(db_path), "gv_core_cmp2", ".gv");
-        cleanup(db_path);
+        gv_test_remove_db(db_path);
         db = db_open(db_path, DIM, types[t]);
         CHECK(db != NULL, "open file db");
         if (db == NULL) continue;
@@ -247,7 +236,7 @@ static void test_compaction_flat_lsh_rabitq(void) {
             CHECK(db != NULL && database_live_count(db) == 10, "compacted reload persisted");
             if (db != NULL) db_close(db);
         }
-        cleanup(db_path);
+        gv_test_remove_db(db_path);
     }
 }
 

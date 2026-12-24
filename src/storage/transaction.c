@@ -105,6 +105,21 @@ static void txn_free(GV_DBTxn *t) {
     gv_free(t);
 }
 
+/** @brief Insert a hit into the @p k nearest results so far, taking over @p vec; a hit too far away is freed. */
+static void txn_push(GV_SearchResult *results, size_t k, size_t *n, float dist, size_t id, GV_Vector *vec) {
+    if (*n == k) {
+        if (!(dist < results[k - 1].distance)) {
+            vector_destroy(vec);
+            return;
+        }
+        vector_destroy((GV_Vector *)results[k - 1].vector);
+        --*n;
+    }
+    size_t p = (*n)++;
+    for (; p > 0 && results[p - 1].distance > dist; p--) results[p] = results[p - 1];
+    results[p] = (GV_SearchResult){ .distance = dist, .id = id, .vector = vec };
+}
+
 int db_txn_search(GV_DBTxn *t, const float *query, size_t k,
                   GV_SearchResult *results, GV_DistanceType metric) {
     if (!t || !query || !results || k == 0 || t->state != GV_TXN_ACTIVE) return -1;
@@ -118,37 +133,20 @@ int db_txn_search(GV_DBTxn *t, const float *query, size_t k,
 
     GV_Vector q; q.dimension = dim; q.data = (float *)query; q.metadata = NULL;
     size_t out = 0;
-    #define PUSH(_dist, _id, _vec) do { \
-        float d_ = (_dist); \
-        if (out < k) { \
-            size_t p = out; \
-            while (p > 0 && results[p-1].distance > d_) { results[p] = results[p-1]; p--; } \
-            results[p].distance = d_; results[p].id = (_id); results[p].vector = (_vec); \
-            results[p].sparse_vector = NULL; results[p].is_sparse = 0; out++; \
-        } else if (d_ < results[k-1].distance) { \
-            if (results[k-1].vector) vector_destroy((GV_Vector *)results[k-1].vector); \
-            size_t p = k-1; \
-            while (p > 0 && results[p-1].distance > d_) { results[p] = results[p-1]; p--; } \
-            results[p].distance = d_; results[p].id = (_id); results[p].vector = (_vec); \
-            results[p].sparse_vector = NULL; results[p].is_sparse = 0; \
-        } else if (_vec) { vector_destroy((GV_Vector *)(_vec)); } \
-    } while (0)
-
     for (int i = 0; i < n; i++) {
         if (txn_is_deleted_locally(t, cand[i].id)) {
             if (cand[i].vector) vector_destroy((GV_Vector *)cand[i].vector);
             continue;
         }
-        PUSH(cand[i].distance, cand[i].id, (GV_Vector *)cand[i].vector);
+        txn_push(results, k, &out, cand[i].distance, cand[i].id, (GV_Vector *)cand[i].vector);
     }
     for (size_t j = 0; j < t->ins_n; j++) {
         GV_Vector v; v.dimension = dim; v.data = t->ins_data[j]; v.metadata = NULL;
         float d = distance(&v, &q, metric);
         if (isnan(d)) continue;
         GV_Vector *copy = vector_create_from_data(dim, t->ins_data[j]);
-        PUSH(d, (size_t)-1 - j, copy);
+        txn_push(results, k, &out, d, (size_t)-1 - j, copy);
     }
-    #undef PUSH
     gv_free(cand);
     return (int)out;
 }
@@ -201,13 +199,11 @@ int db_commit(GV_DBTxn *t) {
 
     uint64_t cv = __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST) + 1;
     uint64_t mark = db->wal != NULL ? wal_mark(db->wal) : 0;
-    GV_WAL *owed = NULL;
     size_t applied = 0, del_n = 0;
     int ok = 1;
     for (; applied < t->ins_n; applied++) {
         size_t slot = 0;
-        if (db_insert_locked(db, t->ins_data[applied], t->dimension, NULL, NULL, 0, 1, &owed,
-                             &slot) != 0) {
+        if (db_insert_locked(db, t->ins_data[applied], t->dimension, NULL, NULL, 0, &slot) != 0) {
             ok = 0;
             break;
         }
@@ -257,7 +253,6 @@ int db_commit(GV_DBTxn *t) {
     for (size_t i = 0; seqs && i < n_ev; i++) seqs[i] = db_cdc_reserve_locked(db);
     pthread_rwlock_unlock(&db->rwlock);
     pthread_mutex_unlock(&db->txn_mutex);
-    (void)db_wal_settle(owed);
     for (size_t i = 0; seqs && i < t->ins_n; i++) {
         db_emit_change_seq(db, seqs[i], GV_CDC_INSERT, GV_EVENT_INSERT, (size_t)slots[i],
                            t->ins_data[i], t->dimension);
@@ -283,29 +278,29 @@ int db_rollback(GV_DBTxn *t) {
     return 0;
 }
 
+/** @brief Oldest version an open transaction reads, or @p none without one; caller holds txn_mutex. */
+static uint64_t txn_min_active_locked(const GV_Database *db, uint64_t none) {
+    if (db->txn_active_count == 0) return none;
+    uint64_t min = db->txn_active_versions[0];
+    for (size_t i = 1; i < db->txn_active_count; i++) {
+        if (db->txn_active_versions[i] < min) min = db->txn_active_versions[i];
+    }
+    return min;
+}
+
 uint64_t db_txn_min_active_version(GV_Database *db) {
     if (!db) return 0;
     pthread_mutex_lock(&db->txn_mutex);
-    uint64_t min = 0; int have = 0;
-    for (size_t i = 0; i < db->txn_active_count; i++) {
-        uint64_t v = db->txn_active_versions[i];
-        if (!have || v < min) { min = v; have = 1; }
-    }
+    uint64_t min = txn_min_active_locked(db, 0);
     pthread_mutex_unlock(&db->txn_mutex);
-    return have ? min : 0;
+    return min;
 }
 
 size_t db_txn_gc_auto(GV_Database *db) {
     if (!db || !db_row_store(db)) return 0;
     pthread_mutex_lock(&db->txn_mutex);
-    uint64_t cv = __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST);
-    uint64_t min = 0; int have = 0;
-    for (size_t i = 0; i < db->txn_active_count; i++) {
-        uint64_t v = db->txn_active_versions[i];
-        if (!have || v < min) { min = v; have = 1; }
-    }
+    uint64_t safe_below = txn_min_active_locked(db, __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST)) + 1;
     pthread_mutex_unlock(&db->txn_mutex);
-    uint64_t safe_below = have ? (min + 1) : (cv + 1);
     return db_txn_gc(db, safe_below);
 }
 

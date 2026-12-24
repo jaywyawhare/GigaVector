@@ -21,12 +21,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <errno.h>
 #include <time.h>
 #include "core/compat.h"
 #include <sys/stat.h>
 #include <stdint.h>
-#include <limits.h>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -43,7 +41,6 @@
 #define BACKUP_INCR_EXT_SIZE (3 * sizeof(uint64_t) + BACKUP_CHECKSUM_LEN)
 
 #define BACKUP_FLAG_COMPRESSED 0x01
-#define BACKUP_FLAG_ENCRYPTED  0x02
 #define BACKUP_FLAG_INCREMENTAL 0x04
 
 #define BACKUP_ENC_MAGIC     "GVBKENC1"
@@ -335,7 +332,7 @@ static int bak_encrypt(const unsigned char *in, size_t n, const char *pw, BakBuf
     for (size_t off = 0; rc == 0; off += BACKUP_ENC_CHUNK, index++) {
         size_t chunk = n - off < BACKUP_ENC_CHUNK ? n - off : BACKUP_ENC_CHUNK;
         int final = off + chunk >= n;
-        for (int b = 0; b < 8; b++) plain[b] = (unsigned char)(index >> (8 * b));
+        gv_put_u64(plain, index);
         plain[8] = (unsigned char)final;
         if (chunk) memcpy(plain + BACKUP_ENC_HDR, in + off, chunk);
         size_t clen = 0;
@@ -370,13 +367,11 @@ static int bak_decrypt(const unsigned char *in, size_t n, const char *pw, BakBuf
         if (a[0] != GV_CRYPTO_AES_256_CBC && a[0] != GV_CRYPTO_AES_256_GCM) return -1;
         memcpy(salt, s, sizeof(salt));
         algo = (GV_CryptoAlgorithm)a[0];
-    } else if (memcmp(m, BACKUP_ENC_MAGIC_V3, BACKUP_ENC_MAGIC_LEN) == 0) {
+    } else if (memcmp(m, BACKUP_ENC_MAGIC_V3, BACKUP_ENC_MAGIC_LEN) == 0 ||
+               memcmp(m, BACKUP_ENC_MAGIC_V2, BACKUP_ENC_MAGIC_LEN) == 0) {
         if (rd_take(&r, sizeof(salt), &s) != 0) return -1;
         memcpy(salt, s, sizeof(salt));
-    } else if (memcmp(m, BACKUP_ENC_MAGIC_V2, BACKUP_ENC_MAGIC_LEN) == 0) {
-        if (rd_take(&r, sizeof(salt), &s) != 0) return -1;
-        memcpy(salt, s, sizeof(salt));
-        legacy_cbc = 1;
+        legacy_cbc = memcmp(m, BACKUP_ENC_MAGIC_V2, BACKUP_ENC_MAGIC_LEN) == 0;
     } else if (memcmp(m, BACKUP_ENC_MAGIC, BACKUP_ENC_MAGIC_LEN) == 0) {
         memset(salt, 0, sizeof(salt));
         legacy_cbc = 1;
@@ -410,9 +405,7 @@ static int bak_decrypt(const unsigned char *in, size_t n, const char *pw, BakBuf
             bb_put(out, plain, plen);
             continue;
         }
-        uint64_t got = 0;
-        for (int b = 0; b < 8 && plen >= BACKUP_ENC_HDR; b++) got |= (uint64_t)plain[b] << (8 * b);
-        if (plen < BACKUP_ENC_HDR || final_seen || got != index || plain[8] > 1) { rc = -1; break; }
+        if (plen < BACKUP_ENC_HDR || final_seen || gv_get_u64(plain) != index || plain[8] > 1) { rc = -1; break; }
         final_seen = plain[8];
         index++;
         bb_put(out, plain + BACKUP_ENC_HDR, plen - BACKUP_ENC_HDR);
@@ -796,6 +789,28 @@ static int bak_load(const char *path, const char *key, BakBuf *out, int *cmp_alg
     return 0;
 }
 
+/** @brief bak_load, then parse into @p img (which aliases @p buf) and, with @p verify, check the checksum. */
+static int bak_load_image(const char *path, const char *key, int verify, BakBuf *buf, BakImage *img,
+                          int *cmp_algo, const char **err) {
+    if (bak_load(path, key, buf, cmp_algo, err) != 0) return -1;
+    if (bak_parse(buf->data, buf->len, img, err) != 0 ||
+        (verify && bak_checksum_ok(buf->data, buf->len, img, err) != 0)) {
+        bb_free(buf);
+        return -1;
+    }
+    return 0;
+}
+
+/** @brief bak_load_image for a verified full backup that incrementals build on. */
+static int bak_load_base(const char *path, const char *key, BakBuf *buf, BakImage *img, int *cmp_algo,
+                         const char **err) {
+    if (bak_load_image(path, key, 1, buf, img, cmp_algo, err) != 0) return -1;
+    if (!img->incremental) return 0;
+    bb_free(buf);
+    *err = "Base backup must be a full backup";
+    return -1;
+}
+
 /** @brief Write the fixed header with zeroed size and checksum placeholders. */
 static void bak_write_header(BakBuf *b, uint32_t flags, uint64_t created, uint64_t count,
                              uint32_t dim, uint32_t index_type) {
@@ -986,12 +1001,17 @@ static int bak_train(GV_Database *db, uint32_t type, const float *data, size_t n
     }
 }
 
-/** @brief Build an in-memory database from a parsed full backup. */
-static int bak_build_db(const BakImage *img, GV_Database **out, int *meta_complete, const char **err) {
+/** @brief Build a database from a parsed full backup, in memory when @p path is NULL. */
+static int bak_build_db(const BakImage *img, const char *path, GV_Database **out, int *meta_complete,
+                        const char **err) {
     *out = NULL;
     *meta_complete = 1;
     if (img->incremental) {
         *err = "Incremental backups cannot be restored directly; merge them into a full backup first";
+        return -1;
+    }
+    if (path == NULL && img->h.index_type == GV_INDEX_TYPE_IVFDISK) {
+        *err = "An IVFDISK backup can only be restored to a database file";
         return -1;
     }
     size_t dim = img->h.dimension;
@@ -1011,7 +1031,7 @@ static int bak_build_db(const BakImage *img, GV_Database **out, int *meta_comple
     for (uint64_t i = 0; i < img->n_dead; i++) dead[gv_get_u64(img->dead + i * 8)] = 1;
     bak_get_floats(all, img->vecs, count * dim);
 
-    GV_Database *db = db_open(NULL, dim, (GV_IndexType)img->h.index_type);
+    GV_Database *db = db_open(path, dim, (GV_IndexType)img->h.index_type);
     int rc = 0;
     if (!db) {
         *err = "Failed to create database";
@@ -1041,7 +1061,12 @@ static int bak_build_db(const BakImage *img, GV_Database **out, int *meta_comple
         }
         gv_free(packed);
     }
-    for (size_t i = 0; rc == 0 && i < count; i++) {
+    int batched = path != NULL && count > 0;
+    if (rc == 0 && batched && db_add_vectors(db, all, count, dim) != 0) {
+        *err = "Failed to insert the backup vectors into the restored database";
+        rc = -1;
+    }
+    for (size_t i = 0; rc == 0 && !batched && i < count; i++) {
         if (db_add_vector(db, all + i * dim, dim) != 0) {
             *err = "Failed to insert a backup vector into the restored database";
             rc = -1;
@@ -1075,36 +1100,31 @@ static int bak_build_db(const BakImage *img, GV_Database **out, int *meta_comple
     return 0;
 }
 
-/** @brief Load, parse and optionally checksum a backup for restore. */
-static int bak_open_for_restore(const char *path, const GV_RestoreOptions *opts, BakBuf *buf,
-                                BakImage *img, const char **err) {
-    if (bak_load(path, opts->decryption_key, buf, NULL, err) != 0) return -1;
-    if (bak_parse(buf->data, buf->len, img, err) != 0 ||
-        (opts->verify_checksum && bak_checksum_ok(buf->data, buf->len, img, err) != 0)) {
-        bb_free(buf);
+/** @brief Restore an IVFDISK image: build it under a temporary name, then move the postings and last the snapshot. */
+static int bak_restore_disk(const BakImage *img, const char *db_path, int *meta_complete, const char **err) {
+    char tmp[1000], from[1100], to[1100], side[1100];
+    struct stat st;
+    if (snprintf(tmp, sizeof(tmp), "%s.restoring", db_path) >= (int)sizeof(tmp) ||
+        snprintf(from, sizeof(from), "%s.ivfdisk", tmp) >= (int)sizeof(from) ||
+        snprintf(to, sizeof(to), "%s.ivfdisk", db_path) >= (int)sizeof(to)) {
+        *err = "Destination path is too long";
+        return -1;
+    }
+    if (stat(to, &st) == 0 || stat(from, &st) == 0) {
+        *err = "The destination already has a posting directory; remove it first";
+        return -1;
+    }
+    GV_Database *db = NULL;
+    if (bak_build_db(img, tmp, &db, meta_complete, err) != 0) return -1;
+    int rc = db_save(db, NULL);
+    db_close(db);
+    if (snprintf(side, sizeof(side), "%s.lock", tmp) < (int)sizeof(side)) (void)remove(side);
+    if (rc != 0 || db_remove_sidecars(tmp) != 0 || db_remove_sidecars(db_path) != 0 || rename(from, to) != 0 ||
+        gv_rename_replace(tmp, db_path) != 0 || gv_fsync_parent_dir(db_path) != 0) {
+        *err = "Failed to move the restored database into place";
         return -1;
     }
     return 0;
-}
-
-/** @brief Remove the WAL, checkpoint-generation and id-map sidecars that belong to @p db_path. */
-static int bak_remove_db_sidecars(const char *db_path) {
-    char *wal = db_build_wal_path(db_path);
-    if (!wal) return -1;
-    char p[4096];
-    int rc = 0;
-    if (remove(wal) != 0 && errno != ENOENT) rc = -1;
-    if (snprintf(p, sizeof(p), "%s.ckptgen", wal) >= (int)sizeof(p) ||
-        (remove(p) != 0 && errno != ENOENT)) {
-        rc = -1;
-    }
-    if (snprintf(p, sizeof(p), "%s.ids", db_path) >= (int)sizeof(p) ||
-        (remove(p) != 0 && errno != ENOENT)) {
-        rc = -1;
-    }
-    if (gv_fsync_parent_dir(wal) != 0 || gv_fsync_parent_dir(db_path) != 0) rc = -1;
-    gv_free(wal);
-    return rc;
 }
 
 GV_BackupResult *backup_restore(const char *backup_path, const char *db_path,
@@ -1125,22 +1145,24 @@ GV_BackupResult *backup_restore(const char *backup_path, const char *db_path,
     BakBuf buf;
     BakImage img;
     const char *err = NULL;
-    if (bak_open_for_restore(backup_path, opts, &buf, &img, &err) != 0) {
+    if (bak_load_image(backup_path, opts->decryption_key, opts->verify_checksum, &buf, &img, NULL, &err) != 0) {
         return create_result(0, err);
     }
     if (progress) progress(0, (size_t)img.h.vector_count, user_data);
     GV_Database *db = NULL;
     int meta_complete = 1;
-    int rc = bak_build_db(&img, &db, &meta_complete, &err);
+    int disk = img.h.index_type == GV_INDEX_TYPE_IVFDISK && !img.incremental;
+    int rc = disk ? bak_restore_disk(&img, db_path, &meta_complete, &err)
+                  : bak_build_db(&img, NULL, &db, &meta_complete, &err);
     uint64_t vectors = img.h.vector_count, original = img.h.original_size;
     bb_free(&buf);
     if (rc != 0) return create_result(0, err);
 
-    if (bak_remove_db_sidecars(db_path) != 0) {
+    if (!disk && db_remove_sidecars(db_path) != 0) {
         db_close(db);
         return create_result(0, "Failed to remove the destination's stale WAL / id-map files");
     }
-    if (db_save(db, db_path) != 0) {
+    if (!disk && db_save(db, db_path) != 0) {
         db_close(db);
         return create_result(0, "Failed to save database");
     }
@@ -1168,11 +1190,11 @@ GV_BackupResult *backup_restore_to_db(const char *backup_path,
     BakBuf buf;
     BakImage img;
     const char *err = NULL;
-    if (bak_open_for_restore(backup_path, opts, &buf, &img, &err) != 0) {
+    if (bak_load_image(backup_path, opts->decryption_key, opts->verify_checksum, &buf, &img, NULL, &err) != 0) {
         return create_result(0, err);
     }
     int meta_complete = 1;
-    int rc = bak_build_db(&img, db, &meta_complete, &err);
+    int rc = bak_build_db(&img, NULL, db, &meta_complete, &err);
     uint64_t vectors = img.h.vector_count;
     bb_free(&buf);
     if (rc != 0) return create_result(0, err);
@@ -1216,13 +1238,11 @@ GV_BackupResult *backup_verify(const char *backup_path, const char *decryption_k
     BakBuf buf;
     BakImage img;
     const char *err = NULL;
-    if (bak_load(backup_path, decryption_key, &buf, NULL, &err) != 0) {
+    if (bak_load_image(backup_path, decryption_key, 1, &buf, &img, NULL, &err) != 0) {
         return create_result(0, err);
     }
-    int rc = bak_parse(buf.data, buf.len, &img, &err);
-    if (rc == 0) rc = bak_checksum_ok(buf.data, buf.len, &img, &err);
     bb_free(&buf);
-    return rc == 0 ? create_result(1, NULL) : create_result(0, err);
+    return create_result(1, NULL);
 }
 
 int backup_get_info(const char *backup_path, char *info_buf, size_t buf_size) {
@@ -1305,17 +1325,8 @@ GV_BackupResult *backup_create_incremental(GV_Database *db, const char *backup_p
     BakBuf base;
     BakImage bi;
     const char *err = NULL;
-    if (bak_load(base_backup_path, opts->encryption_key, &base, NULL, &err) != 0) {
+    if (bak_load_base(base_backup_path, opts->encryption_key, &base, &bi, NULL, &err) != 0) {
         return create_result(0, err);
-    }
-    if (bak_parse(base.data, base.len, &bi, &err) != 0 ||
-        bak_checksum_ok(base.data, base.len, &bi, &err) != 0) {
-        bb_free(&base);
-        return create_result(0, err);
-    }
-    if (bi.incremental) {
-        bb_free(&base);
-        return create_result(0, "Base backup must be a full backup");
     }
     size_t dim = bi.h.dimension;
     size_t base_count = (size_t)bi.h.vector_count;
@@ -1428,24 +1439,11 @@ GV_BackupResult *backup_merge_with_key(const char *base_backup_path,
     unsigned char *dead = NULL;
     BakBuf *incs = NULL;
     size_t pick = SIZE_MAX;
-    if (bak_load(base_backup_path, key, &base, &cmp_algo, &err) != 0) return create_result(0, err);
-    if (bak_parse(base.data, base.len, &bi, &err) != 0 ||
-        bak_checksum_ok(base.data, base.len, &bi, &err) != 0) {
-        bb_free(&base);
-        return create_result(0, err);
-    }
-    if (bi.incremental) {
-        bb_free(&base);
-        return create_result(0, "Base backup must be a full backup");
-    }
+    if (bak_load_base(base_backup_path, key, &base, &bi, &cmp_algo, &err) != 0) return create_result(0, err);
     incs = gv_calloc(incremental_count ? incremental_count : 1, sizeof(*incs));
     if (!incs) { err = "Memory allocation failed"; goto fail; }
     for (size_t i = 0; i < incremental_count; i++) {
-        if (bak_load(incremental_paths[i], key, &incs[i], NULL, &err) != 0) goto fail;
-        if (bak_parse(incs[i].data, incs[i].len, &ii, &err) != 0 ||
-            bak_checksum_ok(incs[i].data, incs[i].len, &ii, &err) != 0) {
-            goto fail;
-        }
+        if (bak_load_image(incremental_paths[i], key, 1, &incs[i], &ii, NULL, &err) != 0) goto fail;
         if (!ii.incremental || ii.h.dimension != bi.h.dimension) {
             err = "Incremental backup does not match the base (not incremental or dimension differs)";
             goto fail;
@@ -1587,8 +1585,7 @@ static int backup_tmp_path(char *buf, size_t n, const char *key) {
     if (!dir) dir = getenv("TMP");
 #endif
     if (!dir || !dir[0]) dir = "/tmp";
-    uint32_t h = 2166136261u;
-    for (const char *p = key; p && *p; p++) { h ^= (unsigned char)*p; h *= 16777619u; }
+    uint32_t h = gv_fnv1a(key, strlen(key));
     unsigned char rnd[8];
     if (gv_secure_random_bytes(rnd, sizeof(rnd)) != 0) return -1;
     char rhex[17];

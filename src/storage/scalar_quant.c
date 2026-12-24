@@ -48,49 +48,45 @@ static void find_min_max_per_dimension(const float *data, size_t count, size_t d
     }
 }
 
+/** @brief Allocate a quantizer for @p config, with zeroed codes when @p with_codes; NULL for bad bits or no memory. */
+static GV_ScalarQuantVector *sqv_create(size_t dimension, const GV_ScalarQuantConfig *config, int with_codes) {
+    if (config->bits != 4 && config->bits != 8 && config->bits != 16) {
+        return NULL;
+    }
+    GV_ScalarQuantVector *sqv = (GV_ScalarQuantVector *)gv_calloc(1, sizeof(GV_ScalarQuantVector));
+    if (sqv == NULL) {
+        return NULL;
+    }
+    sqv->dimension = dimension;
+    sqv->bits = config->bits;
+    sqv->per_dimension = config->per_dimension;
+    sqv->bytes_per_vector = scalar_quant_bytes_needed(dimension, config->bits);
+    size_t ranges = sqv->per_dimension ? dimension : 1;
+    sqv->min_vals = (float *)gv_alloc(ranges * sizeof(float));
+    sqv->max_vals = (float *)gv_alloc(ranges * sizeof(float));
+    if (with_codes) sqv->quantized = (uint8_t *)gv_calloc(sqv->bytes_per_vector, sizeof(uint8_t));
+    if (sqv->min_vals == NULL || sqv->max_vals == NULL || (with_codes && sqv->quantized == NULL)) {
+        scalar_quant_vector_destroy(sqv);
+        return NULL;
+    }
+    return sqv;
+}
+
 GV_ScalarQuantVector *scalar_quantize_train(const float *data, size_t count, size_t dimension,
                                                 const GV_ScalarQuantConfig *config) {
     if (data == NULL || count == 0 || dimension == 0 || config == NULL) {
         return NULL;
     }
     
-    if (config->bits != 4 && config->bits != 8 && config->bits != 16) {
-        return NULL;
-    }
-    
-    GV_ScalarQuantVector *sqv = (GV_ScalarQuantVector *)gv_alloc(sizeof(GV_ScalarQuantVector));
+    GV_ScalarQuantVector *sqv = sqv_create(dimension, config, 0);
     if (sqv == NULL) {
         return NULL;
     }
-    
-    sqv->dimension = dimension;
-    sqv->bits = config->bits;
-    sqv->per_dimension = config->per_dimension;
-    sqv->bytes_per_vector = scalar_quant_bytes_needed(dimension, config->bits);
-    
     if (sqv->per_dimension) {
-        sqv->min_vals = (float *)gv_alloc(dimension * sizeof(float));
-        sqv->max_vals = (float *)gv_alloc(dimension * sizeof(float));
-        if (sqv->min_vals == NULL || sqv->max_vals == NULL) {
-            gv_free(sqv->min_vals);
-            gv_free(sqv->max_vals);
-            gv_free(sqv);
-            return NULL;
-        }
         find_min_max_per_dimension(data, count, dimension, sqv->min_vals, sqv->max_vals);
     } else {
-        sqv->min_vals = (float *)gv_alloc(sizeof(float));
-        sqv->max_vals = (float *)gv_alloc(sizeof(float));
-        if (sqv->min_vals == NULL || sqv->max_vals == NULL) {
-            gv_free(sqv->min_vals);
-            gv_free(sqv->max_vals);
-            gv_free(sqv);
-            return NULL;
-        }
         find_min_max_global(data, count, dimension, sqv->min_vals, sqv->max_vals);
     }
-    
-    sqv->quantized = NULL;
     return sqv;
 }
 
@@ -100,52 +96,14 @@ GV_ScalarQuantVector *scalar_quantize(const float *data, size_t dimension,
         return NULL;
     }
     
-    if (config->bits != 4 && config->bits != 8 && config->bits != 16) {
-        return NULL;
-    }
-    
-    GV_ScalarQuantVector *sqv = (GV_ScalarQuantVector *)gv_alloc(sizeof(GV_ScalarQuantVector));
+    GV_ScalarQuantVector *sqv = sqv_create(dimension, config, 1);
     if (sqv == NULL) {
         return NULL;
     }
-    
-    sqv->dimension = dimension;
-    sqv->bits = config->bits;
-    sqv->per_dimension = config->per_dimension;
-    sqv->bytes_per_vector = scalar_quant_bytes_needed(dimension, config->bits);
-    
-    sqv->quantized = (uint8_t *)gv_calloc(sqv->bytes_per_vector, sizeof(uint8_t));
-    if (sqv->quantized == NULL) {
-        gv_free(sqv);
-        return NULL;
-    }
-    
     if (sqv->per_dimension) {
-        sqv->min_vals = (float *)gv_alloc(dimension * sizeof(float));
-        sqv->max_vals = (float *)gv_alloc(dimension * sizeof(float));
-        if (sqv->min_vals == NULL || sqv->max_vals == NULL) {
-            gv_free(sqv->quantized);
-            gv_free(sqv->min_vals);
-            gv_free(sqv->max_vals);
-            gv_free(sqv);
-            return NULL;
-        }
-        
-        for (size_t i = 0; i < dimension; ++i) {
-            sqv->min_vals[i] = data[i];
-            sqv->max_vals[i] = data[i];
-        }
+        memcpy(sqv->min_vals, data, dimension * sizeof(float));
+        memcpy(sqv->max_vals, data, dimension * sizeof(float));
     } else {
-        sqv->min_vals = (float *)gv_alloc(sizeof(float));
-        sqv->max_vals = (float *)gv_alloc(sizeof(float));
-        if (sqv->min_vals == NULL || sqv->max_vals == NULL) {
-            gv_free(sqv->quantized);
-            gv_free(sqv->min_vals);
-            gv_free(sqv->max_vals);
-            gv_free(sqv);
-            return NULL;
-        }
-        
         sqv->min_vals[0] = data[0];
         sqv->max_vals[0] = data[0];
         for (size_t i = 1; i < dimension; ++i) {
@@ -153,7 +111,7 @@ GV_ScalarQuantVector *scalar_quantize(const float *data, size_t dimension,
             if (data[i] > sqv->max_vals[0]) sqv->max_vals[0] = data[i];
         }
     }
-    
+
     size_t max_quant = (1ULL << config->bits) - 1;
     
     for (size_t i = 0; i < dimension; ++i) {
@@ -273,15 +231,9 @@ void scalar_quant_vector_destroy(GV_ScalarQuantVector *sqv) {
     if (sqv == NULL) {
         return;
     }
-    if (sqv->quantized != NULL) {
-        gv_free(sqv->quantized);
-    }
-    if (sqv->min_vals != NULL) {
-        gv_free(sqv->min_vals);
-    }
-    if (sqv->max_vals != NULL) {
-        gv_free(sqv->max_vals);
-    }
+    gv_free(sqv->quantized);
+    gv_free(sqv->min_vals);
+    gv_free(sqv->max_vals);
     gv_free(sqv);
 }
 

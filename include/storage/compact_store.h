@@ -11,13 +11,7 @@ extern "C" {
 
 /**
  * @file compact_store.h
- * @brief Low-precision (fp16 / int8) vector store with brute-force search.
- *
- * Stores vectors at half (fp16) or a quarter (int8) of float32 RAM, decoding on
- * the fly for distance computation. For fp16 the loss is negligible for
- * normalized embeddings; int8 uses a per-vector symmetric scale. Use this when
- * memory is the constraint and exact/brute-force search over a compact set is
- * acceptable (e.g. a cold tier, or a memory-budgeted collection).
+ * @brief Brute-force vector store at half (fp16) or a quarter (int8, one symmetric scale per vector) of float32 RAM.
  */
 
 typedef enum {

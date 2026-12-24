@@ -11,7 +11,6 @@
 #include <stdlib.h>
 
 #define GV_CHUNK_DEFAULT_TOKENS  512
-#define GV_CHUNK_DEFAULT_OVERLAP 128
 
 typedef struct { size_t start; size_t end; } WordSpan;
 

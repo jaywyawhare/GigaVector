@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include "core/types.h"
+#include "storage/page_file.h"
 
 struct GV_Database;
 
@@ -35,6 +36,8 @@ typedef struct {
     uint64_t *delete_version;      /**< MVCC: commit version that deleted the row (0 = live). */
     uint8_t *deleted;              /**< Per-row tombstone: 1 deleted, 0 live. */
     void *base;                    /**< Raw allocation backing all arrays above. */
+    size_t map_len;                /**< Bytes of the row file mapped at data, 0 when data is not in a row file. */
+    uint64_t file_off;             /**< Offset of data in the row file when map_len is nonzero. */
 } GV_SoASegment;
 
 /**
@@ -45,6 +48,7 @@ typedef struct {
     size_t count;                  /**< Current number of vectors stored. */
     size_t capacity;               /**< Rows backed by allocated segments. */
     size_t deleted_count;          /**< Number of slots in [0, count) whose deleted flag is set. */
+    size_t version_deleted;        /**< Rows a transaction deleted that are not yet marked deleted. */
     unsigned seg_shift;            /**< log2 of rows per full segment (S). */
     unsigned first_shift;          /**< log2 of rows in segment 0 (B <= S). */
     size_t ladder;                 /**< Segments covering rows [0, S): seg_shift - first_shift + 1. */
@@ -55,7 +59,35 @@ typedef struct {
     void *map_base;                /**< Private file mapping some segments' vectors live in, or NULL. */
     size_t map_len;                /**< Length of map_base, unmapped on destroy. */
     void *pinner;                  /**< Background thread copying map_base into private memory, or NULL. */
+    GV_PageFile *pf;               /**< Snapshot whose sections back the first pf_rows rows, or NULL. */
+    size_t pf_rows;                /**< Rows whose vectors came from pf and are verified on first use. */
+    uint64_t pf_off;               /**< File offset of row 0's vector in pf. */
+    GV_PfRegion pf_region;         /**< Private mapping of the vector section. */
+    float *pf_zero;                /**< Zero row returned in place of a row that failed verification. */
+    const uint8_t *pf_meta_off;    /**< pf_rows + 1 little-endian u64 offsets into pf_meta. */
+    const uint8_t *pf_meta;        /**< Serialized metadata of the first pf_rows rows. */
+    uint64_t pf_meta_off_at;       /**< File offset of pf_meta_off. */
+    uint64_t pf_meta_at;           /**< File offset of pf_meta. */
+    uint64_t pf_meta_len;          /**< Bytes in pf_meta. */
+    void *row_file;                /**< Unlinked scratch file that new and changed vectors live in, or NULL. */
+    struct GV_SoAWatch *watch;     /**< Told about every change to existing rows (soa_watch.h), or NULL. */
 } GV_SoAStorage;
+
+/** Marks a row whose metadata is still only in the snapshot. */
+#define GV_SOA_META_LAZY ((GV_Metadata *)(uintptr_t)1)
+
+/** @brief Verify the snapshot bytes behind row @p i's vector; 0, or -1 when the snapshot is damaged. */
+static inline int soa_storage_touch(const GV_SoAStorage *s, size_t i) {
+    if (!gv_pf_pending(s->pf) || i >= s->pf_rows) return 0;
+    return gv_pf_touch_slow(s->pf, s->pf_off + (uint64_t)i * s->dimension * sizeof(float),
+                            s->dimension * sizeof(float));
+}
+
+/** @brief Start reading row @p i's vector when its snapshot pages have not been read yet. */
+static inline void soa_storage_readahead(const GV_SoAStorage *s, size_t i) {
+    if (gv_pf_pending(s->pf) && i < s->pf_rows)
+        gv_pf_readahead(s->pf, s->pf_off + (uint64_t)i * s->dimension * sizeof(float), s->dimension * sizeof(float));
+}
 
 static inline unsigned soa__log2(size_t x) {
     return (unsigned)(63 - __builtin_clzll((unsigned long long)x));
@@ -87,17 +119,11 @@ static inline GV_SoASegment *soa_storage_seg(const GV_SoAStorage *s, size_t i, s
     return &s->segs[soa_storage_locate(s, i, off)];
 }
 
-/** @brief Vector of row @p i (< capacity); stable for the storage's lifetime. */
+/** @brief Vector of row @p i (< capacity), or zeros when its snapshot page is damaged; stable for the storage's lifetime. */
 static inline const float *soa_storage_row(const GV_SoAStorage *s, size_t i) {
     size_t off;
+    if (soa_storage_touch(s, i) != 0) return s->pf_zero;
     const GV_SoASegment *g = soa_storage_seg(s, i, &off);
-    return g->data + off * s->dimension;
-}
-
-/** @brief Mutable vector of row @p i (< capacity). */
-static inline float *soa_storage_row_mut(GV_SoAStorage *s, size_t i) {
-    size_t off;
-    GV_SoASegment *g = soa_storage_seg(s, i, &off);
     return g->data + off * s->dimension;
 }
 
@@ -124,7 +150,7 @@ static inline const GV_SoASegment *soa_storage_cursor(const GV_SoAStorage *s, GV
 
 /**
  * @brief Contiguous run of rows starting at row @p i.
- * @param n Receives the run length, 0 when @p i >= count.
+ * @param n Receives the run length, 0 when @p i >= count; a damaged snapshot yields zero rows one at a time.
  * @return Row @p i, or NULL when @p i >= count.
  */
 static inline const float *soa_storage_run(const GV_SoAStorage *s, size_t i, size_t *n) {
@@ -137,6 +163,14 @@ static inline const float *soa_storage_run(const GV_SoAStorage *s, size_t i, siz
     size_t left = soa_storage_segment_rows(s, j) - off;
     size_t rem = s->count - i;
     *n = left < rem ? left : rem;
+    if (gv_pf_pending(s->pf) && i < s->pf_rows) {
+        size_t rows = s->pf_rows - i < *n ? s->pf_rows - i : *n;
+        uint64_t row = s->dimension * sizeof(float);
+        if (gv_pf_touch_slow(s->pf, s->pf_off + i * row, rows * row) != 0) {
+            *n = 1;
+            return s->pf_zero;
+        }
+    }
     return s->segs[j].data + off * s->dimension;
 }
 
@@ -166,6 +200,41 @@ void soa_storage_destroy(GV_SoAStorage *storage);
  * @param map_base - private mapping covering @p src, owned by the storage when @p map_len is nonzero
  */
 int soa_storage_adopt_rows(GV_SoAStorage *storage, float *src, size_t rows, void *map_base, size_t map_len);
+
+/**
+ * @brief Fill an empty storage with @p rows rows kept in snapshot @p pf until they are used.
+ * @param vec_id - section of rows x dimension floats, aligned to GV_PF_MAP_ALIGN
+ * @param off_id - section of rows + 1 u64 offsets into section @p meta_id of serialized metadata lists
+ */
+int soa_storage_adopt_file(GV_SoAStorage *storage, GV_PageFile *pf, size_t rows, uint32_t vec_id,
+                           uint32_t off_id, uint32_t meta_id);
+
+/**
+ * @brief Keep the vectors of an empty storage in a file under @p dir instead of on the heap.
+ *
+ * The file is unlinked as soon as it exists and holds nothing that must survive a restart. Rows stay readable
+ * through the same stable pointers, but may be changed only by soa_storage_update_data().
+ * @return 0, or -1 when the platform or @p dir cannot provide it; the storage then keeps using the heap.
+ */
+int soa_storage_use_file(GV_SoAStorage *storage, const char *dir);
+
+/** @brief 1 when new vectors go to a row file. */
+int soa_storage_file_backed(const GV_SoAStorage *storage);
+
+/** @brief Read @p n consecutive vectors from row @p i on into @p out without mapping file-backed ones; 0 or -1. */
+int soa_storage_read_rows(const GV_SoAStorage *storage, size_t i, size_t n, float *out);
+
+/** @brief Copy the tombstone bytes of the first @p rows rows to @p out. */
+void soa_storage_copy_deleted(const GV_SoAStorage *storage, size_t rows, uint8_t *out);
+
+/** @brief Metadata of row @p index in @p out, NULL when it has none; -1 when it could not be read, by damage or memory. */
+int soa_storage_read_metadata(const GV_SoAStorage *storage, size_t index, const GV_Metadata **out);
+
+/** @brief 1 when row @p index still has its metadata only in the snapshot. */
+int soa_storage_metadata_lazy(const GV_SoAStorage *storage, size_t index);
+
+/** @brief Verified serialized metadata row @p index had in the snapshot it was loaded from; 0 or -1. */
+int soa_storage_snapshot_metadata(const GV_SoAStorage *storage, size_t index, const uint8_t **p, size_t *n);
 
 /** @brief Copy the adopted mapping into private memory on a background thread. */
 void soa_storage_pin(GV_SoAStorage *storage);
@@ -290,14 +359,8 @@ int soa_storage_update_metadata(GV_SoAStorage *storage, size_t index, GV_Metadat
  */
 int soa_storage_reserve(GV_SoAStorage *storage, size_t min_capacity);
 
-/**
- * @brief Build a new storage holding deep copies of the live rows of @p src, in order.
- * @param db Memory pool owner for the copy; may be NULL.
- * @param index_map src->count entries; receives each row's new index, or (size_t)-1 if deleted.
- * @return New storage, or NULL on allocation failure.
- */
-GV_SoAStorage *soa_storage_compact_copy(const GV_SoAStorage *src, struct GV_Database *db,
-                                        size_t *index_map);
+/** @brief Append deep copies of rows [@p from, @p to) of @p src whose @p drop byte is zero, live, to @p dst; 0 or -1. */
+int soa_storage_copy_kept(GV_SoAStorage *dst, const GV_SoAStorage *src, size_t from, size_t to, const uint8_t *drop);
 
 int soa_storage_save(const GV_SoAStorage *storage, FILE *out, uint32_t version);
 int soa_storage_load(GV_SoAStorage *storage, FILE *in, uint32_t version);

@@ -1,6 +1,6 @@
 /**
  * @file document_search.c
- * @brief Unified cross-layer search (Phase 2): fan out to embedding/graph/memory,
+ * @brief Unified cross-layer search: fan out to embedding/graph/memory,
  *        join on chunk_id, fuse ranks with RRF, return enriched results.
  */
 #include "storage/document_search.h"

@@ -122,15 +122,7 @@ int memory_find_similar(GV_MemoryLayer *layer, double threshold,
             continue;
         }
         
-        GV_Metadata *meta = soa_storage_get_metadata(layer->db->soa_storage, i);
-        const char *mem_id_1 = NULL;
-        if (meta != NULL) {
-            GV_Vector tmp_vec;
-            tmp_vec.dimension = 0;
-            tmp_vec.data = NULL;
-            tmp_vec.metadata = meta;
-            mem_id_1 = vector_get_metadata(&tmp_vec, "memory_id");
-        }
+        const char *mem_id_1 = metadata_find(soa_storage_get_metadata(layer->db->soa_storage, i), "memory_id");
         if (mem_id_1 == NULL) {
             continue;
         }
@@ -174,11 +166,7 @@ int memory_find_similar(GV_MemoryLayer *layer, double threshold,
             }
         }
 
-        for (int j = 0; j < count; j++) {
-            if (search_results[j].vector != NULL) {
-                vector_destroy((GV_Vector *)search_results[j].vector);
-            }
-        }
+        gv_search_results_free(search_results, (size_t)count);
     }
 
     gv_free(search_results);

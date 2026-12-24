@@ -38,14 +38,8 @@ GV_SparseVector *sparse_vector_create(size_t dimension,
 
 void sparse_vector_destroy(GV_SparseVector *sv) {
     if (!sv) return;
-    if (sv->entries != NULL) {
-        gv_free(sv->entries);
-    }
-    if (sv->metadata != NULL) {
-        GV_Vector meta_holder = { 0, NULL, sv->metadata };
-        vector_clear_metadata(&meta_holder);
-        sv->metadata = NULL;
-    }
+    gv_free(sv->entries);
+    metadata_free(sv->metadata);
     gv_free(sv);
 }
 

@@ -90,16 +90,9 @@ static int test_corrupt_snapshot(void) {
     ASSERT(db_save(db, snap_path) == 0, "db_save");
     db_close(db);
 
-    FILE *f = fopen(snap_path, "rb");
-    ASSERT(f != NULL, "reopen snapshot");
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    ASSERT(sz > 0, "snapshot non-empty");
-    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
-    ASSERT(buf != NULL, "malloc snapshot buffer");
-    ASSERT(fread(buf, 1, (size_t)sz, f) == (size_t)sz, "read snapshot");
-    fclose(f);
+    size_t sz;
+    unsigned char *buf = gv_test_read_file(snap_path, &sz);
+    ASSERT(buf && sz > 0, "read snapshot");
 
     unsigned char *bad = (unsigned char *)malloc((size_t)sz);
     ASSERT(bad != NULL, "malloc bad buffer");

@@ -18,15 +18,15 @@
 #include "schema/vector.h"
 #include "search/distance.h"
 #include "index/hnsw_filtered.h"
-#include "index/diskann.h"
 #include "multimodal/metadata_index.h"
-#include "storage/tiered_storage.h"
 
 #define GV_EXACT_SCAN_POSTING_MIN 4096u
 /** Allow-lists at or under 1/DIV of the rows scan exactly: filtered graph walks degrade below ~2%. */
 #define GV_EXACT_SCAN_SELECTIVITY_DIV 50u
+/** Floats an exact scan reads in the 0.2 ms an index probe takes. */
+#define GV_EXACT_SCAN_QUICK_FLOATS 1500000u
 #define GV_SCAN_BLOCK 64u
-#define GV_PROBE_ALL ((size_t)1 << 24)
+#define GV_SCAN_AHEAD 512
 
 static GV_Vector db_query_view(const GV_Database *db, const float *q) {
     GV_Vector v;
@@ -125,10 +125,21 @@ static int range_pq(const GV_Database *db, const GV_IndexQuery *q, float r, GV_S
                                                                      q->filter_value);
 }
 GV_KV_ADAPTER(lsh, lsh_search, lsh_range_search)
-GV_KV_ADAPTER(rabitq, rabitq_search, rabitq_range_search)
+
+static int knn_rabitq(const GV_Database *db, const GV_IndexQuery *q, size_t k, GV_SearchResult *out) {
+    if (q->allow) return rabitq_search_allowed(db->hnsw_index, q->query, k, out, q->metric, q->allow);
+    return rabitq_search(db->hnsw_index, q->query, k, out, q->metric, q->filter_key, q->filter_value);
+}
+static int range_rabitq(const GV_Database *db, const GV_IndexQuery *q, float r, GV_SearchResult *out, size_t m) {
+    if (q->allow) return rabitq_range_search_allowed(db->hnsw_index, q->query, r, out, m, q->metric, q->allow);
+    return rabitq_range_search(db->hnsw_index, q->query, r, out, m, q->metric, q->filter_key, q->filter_value);
+}
 
 static int knn_ivfdisk(const GV_Database *db, const GV_IndexQuery *q, size_t k, GV_SearchResult *out) {
-    return ivfdisk_search((GV_IVFDiskIndex *)db->hnsw_index, q->query->data, k, out, q->metric);
+    return ivfdisk_search_filtered((GV_IVFDiskIndex *)db->hnsw_index, q->query->data, k, out, q->metric, q->allow);
+}
+static int range_ivfdisk(const GV_Database *db, const GV_IndexQuery *q, float r, GV_SearchResult *out, size_t m) {
+    return ivfdisk_range_search((GV_IVFDiskIndex *)db->hnsw_index, q->query->data, r, out, m, q->metric, q->allow);
 }
 
 static int knn_diskann(const GV_Database *db, const GV_IndexQuery *q, size_t k, GV_SearchResult *out) {
@@ -138,22 +149,22 @@ static int range_diskann(const GV_Database *db, const GV_IndexQuery *q, float r,
     return db_diskann_range_search((GV_Database *)db, q->query->data, r, out, m, q->metric);
 }
 
-#define GV_IVF_CAPS GV_IXCAP_KV
+#define GV_IVF_CAPS (GV_IXCAP_KV | GV_IXCAP_EXPR)
 static const GV_IndexOps g_index_ops[] = {
     { GV_INDEX_TYPE_KDTREE, "kdtree", GV_IXCAP_SOA | GV_IXCAP_KV, ready_kdtree, knn_kdtree, range_kdtree },
     { GV_INDEX_TYPE_HNSW, "hnsw",
       GV_IXCAP_SOA | GV_IXCAP_KV | GV_IXCAP_ALLOW | GV_IXCAP_RANGE_ALLOW | GV_IXCAP_IDS_ONLY,
       ready_index, knn_hnsw, range_hnsw },
-    { GV_INDEX_TYPE_IVFPQ, "ivfpq", 0, ready_index, knn_ivfpq, range_ivfpq },
+    { GV_INDEX_TYPE_IVFPQ, "ivfpq", GV_IVF_CAPS, ready_index, knn_ivfpq, range_ivfpq },
     { GV_INDEX_TYPE_FLAT, "flat", GV_IXCAP_SOA | GV_IXCAP_KV | GV_IXCAP_IDS_ONLY, ready_index, knn_flat, range_flat },
     { GV_INDEX_TYPE_IVFFLAT, "ivfflat", GV_IVF_CAPS, ready_index, knn_ivfflat, range_ivfflat },
-    { GV_INDEX_TYPE_PQ, "pq", GV_IXCAP_KV, ready_index, knn_pq, range_pq },
+    { GV_INDEX_TYPE_PQ, "pq", GV_IVF_CAPS, ready_index, knn_pq, range_pq },
     { GV_INDEX_TYPE_LSH, "lsh", GV_IXCAP_SOA | GV_IXCAP_KV, ready_index, knn_lsh, range_lsh },
     { GV_INDEX_TYPE_IVFSQ8, "ivfsq8", GV_IVF_CAPS, ready_index, knn_ivfsq8, range_ivfsq8 },
     { GV_INDEX_TYPE_IVFTURBOQUANT, "ivfturboquant", GV_IVF_CAPS, ready_index, knn_ivfturbo, range_ivfturbo },
     { GV_INDEX_TYPE_DISKANN, "diskann", GV_IXCAP_SOA | GV_IXCAP_ALLOW, ready_index, knn_diskann, range_diskann },
-    { GV_INDEX_TYPE_IVFDISK, "ivfdisk", GV_IXCAP_SOA, ready_index, knn_ivfdisk, NULL },
-    { GV_INDEX_TYPE_RABITQ, "rabitq", GV_IXCAP_SOA | GV_IXCAP_KV, ready_index, knn_rabitq, range_rabitq },
+    { GV_INDEX_TYPE_IVFDISK, "ivfdisk", GV_IXCAP_SOA | GV_IXCAP_ALLOW | GV_IXCAP_RANGE_ALLOW, ready_index, knn_ivfdisk, range_ivfdisk },
+    { GV_INDEX_TYPE_RABITQ, "rabitq", GV_IXCAP_SOA | GV_IXCAP_KV | GV_IXCAP_ALLOW | GV_IXCAP_RANGE_ALLOW, ready_index, knn_rabitq, range_rabitq },
 };
 
 const GV_IndexOps *db_index_ops(const GV_Database *db) {
@@ -181,7 +192,8 @@ typedef struct {
     const GV_IndexOps *ops;
     const GV_DbSearchSpec *spec;
     const GV_SoAStorage *soa;
-    int mvcc;
+    int mvcc;            /**< Some row of the store is hidden from the snapshot. */
+    int past;            /**< The snapshot is older than the last commit. */
     const GV_IdBitmap *allow;
     GV_IdBitmap *allow_owned;
     uint64_t allow_card;
@@ -230,11 +242,19 @@ static int db_plan_init(DbPlan *p, const GV_Database *db, const GV_DbSearchSpec 
         p->soa = rows;
     }
     p->total = p->soa ? p->soa->count : db->count;
-    p->mvcc = p->soa != NULL && __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST) != 0;
+    uint64_t version = __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST);
+    p->past = spec->snapshot < version;
+    p->mvcc = p->soa != NULL && version != 0 && (p->past || p->soa->version_deleted > 0);
     p->exhaustive = spec->exhaustive || db->force_exact_search ||
                     (db->exact_search_threshold > 0 && db->count <= db->exact_search_threshold);
     p->residual = spec->filter;
 
+    if (spec->allow != NULL) {
+        p->residual = NULL;
+        p->allow = spec->allow;
+        p->allow_card = gv_id_bitmap_cardinality(p->allow);
+        return p->allow_card == 0;
+    }
     int have_kv = spec->filter_key != NULL && spec->filter_value != NULL;
     if ((p->ops->caps & GV_IXCAP_SOA) && db->metadata_index) {
         if (have_kv) {
@@ -265,34 +285,27 @@ static int db_plan_brute(const DbPlan *p, size_t k) {
     if (p->soa == NULL) return 0;
     if (p->exhaustive) return 1;
     if (p->allow == NULL) return 0;
+    if (p->ops->type == GV_INDEX_TYPE_FLAT || p->ops->type == GV_INDEX_TYPE_KDTREE) return 1;
+    if (p->ops->type == GV_INDEX_TYPE_HNSW) return gv_hnsw_scan_wins(p->db->hnsw_index, k, p->allow_card);
     uint64_t limit = GV_EXACT_SCAN_POSTING_MIN;
     if ((uint64_t)k * 16u > limit) limit = (uint64_t)k * 16u;
-    if (p->total / GV_EXACT_SCAN_SELECTIVITY_DIV > limit) limit = p->total / GV_EXACT_SCAN_SELECTIVITY_DIV;
+    uint64_t quick = GV_EXACT_SCAN_QUICK_FLOATS / p->db->dimension, share = p->total / GV_EXACT_SCAN_SELECTIVITY_DIV;
+    if (quick > limit) limit = quick;
+    if (share > limit) limit = share < 4 * quick ? share : 4 * quick > limit ? 4 * quick : limit;
     return p->allow_card <= limit;
 }
 
 /** @brief Per-row acceptance used by both the exact scan and ANN post-filtering. */
 static int db_plan_accept(const DbPlan *p, const GV_SearchResult *r, int allow_checked) {
-    const GV_Metadata *meta = NULL;
-    int have_meta = 0;
     if (p->soa) {
         if (r->id >= p->soa->count) return 0;
         if (p->mvcc && !db_row_visible(p->soa, r->id, p->spec->snapshot)) return 0;
-        if (p->allow && !allow_checked && !gv_id_bitmap_contains(p->allow, r->id)) return 0;
-        if (p->kv_post || p->residual) {
-            meta = soa_storage_get_metadata(p->soa, r->id);
-            have_meta = 1;
-        }
-    } else {
-        if (p->allow && !allow_checked && !gv_id_bitmap_contains(p->allow, r->id)) return 0;
-        if (p->kv_post || p->residual) {
-            meta = r->vector ? r->vector->metadata : NULL;
-            have_meta = 1;
-        }
     }
-    if (have_meta && p->kv_post && !db_meta_has(meta, p->spec->filter_key, p->spec->filter_value)) return 0;
-    if (have_meta && p->residual && filter_eval_metadata(p->residual, meta) != 1) return 0;
-    return 1;
+    if (p->allow && !allow_checked && !gv_id_bitmap_contains(p->allow, r->id)) return 0;
+    if (!p->kv_post && !p->residual) return 1;
+    const GV_Metadata *meta = p->soa ? soa_storage_get_metadata(p->soa, r->id) : r->vector ? r->vector->metadata : NULL;
+    if (p->kv_post && !db_meta_has(meta, p->spec->filter_key, p->spec->filter_value)) return 0;
+    return p->residual == NULL || filter_eval_metadata(p->residual, meta) == 1;
 }
 
 static void db_free_result_vectors(GV_SearchResult *r, size_t n) {
@@ -391,9 +404,13 @@ static int db_exact_scan(const DbPlan *p, const float *q, size_t cap, int use_ra
     const float *rows[GV_SCAN_BLOCK];
     size_t row_ids[GV_SCAN_BLOCK];
     float dists[GV_SCAN_BLOCK];
-    size_t nb = 0;
+    size_t nb = 0, scored = 0;
     GV_SoACursor cur = {0};
+    size_t ahead = 0;
     for (size_t c = 0; c <= ncand; c++) {
+        if (list.ids && gv_pf_pending(s->pf) && c + GV_SCAN_AHEAD / 2 >= ahead)
+            for (size_t stop = c + GV_SCAN_AHEAD; ahead < stop && ahead < ncand; ahead++)
+                soa_storage_readahead(s, list.ids[ahead]);
         if (c < ncand) {
             GV_SearchResult r;
             memset(&r, 0, sizeof(r));
@@ -403,12 +420,13 @@ static int db_exact_scan(const DbPlan *p, const float *q, size_t cap, int use_ra
             const GV_SoASegment *g = soa_storage_cursor(s, &cur, r.id, &off);
             if (g->deleted[off]) continue;
             if (!db_plan_accept(p, &r, 1)) continue;
-            rows[nb] = g->data + off * dim;
+            rows[nb] = soa_storage_row(s, r.id);
             row_ids[nb] = r.id;
             if (++nb < GV_SCAN_BLOCK) continue;
         }
         if (nb == 0) continue;
         gv_distance_gather(q, rows, nb, dim, kmetric, dists);
+        scored += nb;
         for (size_t j = 0; j < nb; j++) {
             dists[j] += bias;
             if (isnan(dists[j]) || (use_radius && dists[j] > radius)) continue;
@@ -416,6 +434,7 @@ static int db_exact_scan(const DbPlan *p, const float *q, size_t cap, int use_ra
         }
         nb = 0;
     }
+    gv_search_work_add(scored, 0);
     qsort(heap, hn, sizeof(DbScanItem), db_scan_item_cmp);
     for (size_t i = 0; i < hn; i++) {
         memset(&out[i], 0, sizeof(out[i]));
@@ -450,13 +469,18 @@ static void db_plan_query(const DbPlan *p, const GV_Vector *qv, int range, GV_In
     }
     int metadata_from_copy = p->soa == NULL && (p->kv_post || p->residual);
     iq->ids_only = !p->spec->materialize && !metadata_from_copy && (caps & GV_IXCAP_IDS_ONLY) && !iq->filter_key;
-    *needs_post = p->mvcc || p->residual || p->kv_post || (p->allow && !*native_allow);
+    iq->filter = p->residual && !p->soa && (caps & GV_IXCAP_EXPR) ? p->residual : NULL;
+    *needs_post = p->mvcc || (p->residual && !iq->filter) || p->kv_post || (p->allow && !*native_allow);
 }
 
-static size_t db_initial_fetch(const DbPlan *p, size_t want, int needs_post) {
+/** @brief Rows to ask the index for when it leaves the allow-list (@p allow_post) or a residual test to the caller. */
+static size_t db_initial_fetch(const DbPlan *p, size_t want, int needs_post, int allow_post, int residual_post) {
     if (!needs_post) return want;
     size_t fetch = want * 2 + 16;
-    if (p->allow && p->allow_card > 0 && p->total > 0) {
+    if (p->mvcc && !p->past && !allow_post && !residual_post && p->soa->version_deleted < fetch - want) {
+        return want + p->soa->version_deleted;
+    }
+    if (allow_post && p->allow_card > 0 && p->total > 0) {
         double sel = (double)p->allow_card / (double)p->total;
         double est = (double)want / (sel > 1e-6 ? sel : 1e-6) * 1.25 + 16.0;
         if (est > (double)fetch) fetch = est > (double)p->total ? p->total : (size_t)est;
@@ -465,20 +489,7 @@ static size_t db_initial_fetch(const DbPlan *p, size_t want, int needs_post) {
     return fetch < want ? want : fetch;
 }
 
-static int db_ann_collect_query(const DbPlan *p, const float *query, size_t want, int range,
-                                float radius, GV_SearchResult *out);
-
 /** @brief Run the adapter, widening the fetch until @p want accepted rows or exhaustion. */
-static int db_ann_collect(const DbPlan *p, const float *query, size_t want, int range, float radius,
-                          GV_SearchResult *out) {
-    float *unit = (float *)gv_alloc(p->db->dimension * sizeof(float));
-    if (db_unit_query(p, query, p->db->dimension, unit)) query = unit;
-    int rc = db_ann_collect_query(p, query, want, range, radius, out);
-    gv_free(unit);
-    return rc;
-}
-
-/** @brief db_ann_collect body for an already prepared query. */
 static int db_ann_collect_query(const DbPlan *p, const float *query, size_t want, int range,
                                 float radius, GV_SearchResult *out) {
     GV_Vector qv = db_query_view(p->db, query);
@@ -487,7 +498,8 @@ static int db_ann_collect_query(const DbPlan *p, const float *query, size_t want
     db_plan_query(p, &qv, range, &iq, &native_allow, &needs_post);
     if (range && p->ops->range == NULL) return -1;
 
-    size_t fetch = db_initial_fetch(p, want, needs_post);
+    size_t fetch = db_initial_fetch(p, want, needs_post, p->allow && !native_allow,
+                                    p->kv_post || (p->residual && !iq.filter));
     for (;;) {
         GV_SearchResult *tmp = (GV_SearchResult *)gv_calloc(fetch, sizeof(GV_SearchResult));
         if (tmp == NULL) return -1;
@@ -496,7 +508,9 @@ static int db_ann_collect_query(const DbPlan *p, const float *query, size_t want
         iq.ef = ef;
         GV_SearchOverride prev = gv_search_override_set(
             (GV_SearchOverride){ .ef_search = ef,
-                                 .nprobe = iq.exhaustive ? GV_PROBE_ALL : gv_search_override_nprobe() });
+                                 .nprobe = iq.exhaustive ? GV_PROBE_ALL : gv_search_override_nprobe(),
+                                 .filter = iq.filter, .filter_key = iq.filter_key,
+                                 .filter_value = iq.filter_value });
         int n = range ? p->ops->range(p->db, &iq, radius, tmp, fetch)
                       : p->ops->knn(p->db, &iq, fetch, tmp);
         gv_search_override_restore(prev);
@@ -520,39 +534,46 @@ static int db_ann_collect_query(const DbPlan *p, const float *query, size_t want
     }
 }
 
-int db_search_exec_locked(const GV_Database *db, const float *query, size_t k,
+/** @brief db_ann_collect_query with @p query normalised for the db. */
+static int db_ann_collect(const DbPlan *p, const float *query, size_t want, int range, float radius,
+                          GV_SearchResult *out) {
+    float *unit = (float *)gv_alloc(p->db->dimension * sizeof(float));
+    if (db_unit_query(p, query, p->db->dimension, unit)) query = unit;
+    int rc = db_ann_collect_query(p, query, want, range, radius, out);
+    gv_free(unit);
+    return rc;
+}
+
+/** @brief Plan and run one search: the @p cap nearest rows, with @p range only those within @p radius. */
+static int db_exec_locked(const GV_Database *db, const float *query, size_t cap, int range, float radius,
                           GV_SearchResult *out, const GV_DbSearchSpec *spec) {
-    if (db == NULL || query == NULL || out == NULL || k == 0 || spec == NULL) return -1;
-    memset(out, 0, k * sizeof(GV_SearchResult));
+    if (db == NULL || query == NULL || out == NULL || cap == 0 || spec == NULL) return -1;
+    memset(out, 0, cap * sizeof(GV_SearchResult));
     DbPlan p;
     int rc = db_plan_init(&p, db, spec);
     if (rc != 0) {
         db_plan_free(&p);
-        return rc > 0 ? 0 : -1;
+        return rc > 0 && !gv_pf_damaged(db->snapshot) ? 0 : -1;
     }
-    int n = db_plan_brute(&p, k) ? db_exact_scan(&p, query, k, 0, 0.0f, out)
-                                 : db_ann_collect(&p, query, k, 0, 0.0f, out);
+    int n = db_plan_brute(&p, cap) ? db_exact_scan(&p, query, cap, range, radius, out)
+                                   : db_ann_collect(&p, query, cap, range, radius, out);
     if (n > 0) n = db_materialize(&p, out, n);
     db_plan_free(&p);
+    if (n >= 0 && gv_pf_damaged(db->snapshot)) {
+        db_free_result_vectors(out, (size_t)n);
+        return -1;
+    }
     return n;
+}
+
+int db_search_exec_locked(const GV_Database *db, const float *query, size_t k,
+                          GV_SearchResult *out, const GV_DbSearchSpec *spec) {
+    return db_exec_locked(db, query, k, 0, 0.0f, out, spec);
 }
 
 int db_range_exec_locked(const GV_Database *db, const float *query, float radius,
                          GV_SearchResult *out, size_t max_results, const GV_DbSearchSpec *spec) {
-    if (db == NULL || query == NULL || out == NULL || max_results == 0 || spec == NULL || isnan(radius))
-        return -1;
-    memset(out, 0, max_results * sizeof(GV_SearchResult));
-    DbPlan p;
-    int rc = db_plan_init(&p, db, spec);
-    if (rc != 0) {
-        db_plan_free(&p);
-        return rc > 0 ? 0 : -1;
-    }
-    int n = db_plan_brute(&p, max_results) ? db_exact_scan(&p, query, max_results, 1, radius, out)
-                                           : db_ann_collect(&p, query, max_results, 1, radius, out);
-    if (n > 0) n = db_materialize(&p, out, n);
-    db_plan_free(&p);
-    return n;
+    return isnan(radius) ? -1 : db_exec_locked(db, query, max_results, 1, radius, out, spec);
 }
 
 int db_search_spec(const GV_Database *db, const float *query, size_t k,
@@ -566,9 +587,7 @@ int db_search_spec(const GV_Database *db, const float *query, size_t k,
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
     gv_tls_arena_rewind(mark);
     db_record_latency((GV_Database *)db, db_get_time_us() - start_us, 0);
-    if (n > 0 && db->tiering_enabled && db->tiered_storage) {
-        for (int i = 0; i < n; i++) gv_db_record_vector_access((GV_Database *)db, out[i].id);
-    }
+    db_note_accesses(db, out, n);
     return n;
 }
 
@@ -601,7 +620,7 @@ int db_copy_vectors(const GV_Database *db, const size_t *ids, size_t n, float *o
         }
     }
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
-    return s ? 0 : -1;
+    return s && !gv_pf_damaged(db->snapshot) ? 0 : -1;
 }
 
 int db_get_insert_timestamps(const GV_Database *db, const size_t *ids, size_t n, uint64_t *out) {
@@ -613,7 +632,7 @@ int db_get_insert_timestamps(const GV_Database *db, const size_t *ids, size_t n,
         out[i] = (s && ids[i] < s->count) ? soa_storage_seg(s, ids[i], &off)->insert_timestamps[off] : 0;
     }
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
-    return s ? 0 : -1;
+    return s && !gv_pf_damaged(db->snapshot) ? 0 : -1;
 }
 
 int db_filter_match_ids(const GV_Database *db, const GV_Filter *filter, const size_t *ids,
@@ -626,7 +645,7 @@ int db_filter_match_ids(const GV_Database *db, const GV_Filter *filter, const si
         match[i] = filter_eval_metadata(filter, m);
     }
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
-    return s ? 0 : -1;
+    return s && !gv_pf_damaged(db->snapshot) ? 0 : -1;
 }
 
 int db_metadata_values_copy(const GV_Database *db, const size_t *ids, size_t n,
@@ -646,6 +665,7 @@ int db_metadata_values_copy(const GV_Database *db, const size_t *ids, size_t n,
             }
         }
     }
+    if (gv_pf_damaged(db->snapshot)) rc = -1;
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
     return rc;
 }

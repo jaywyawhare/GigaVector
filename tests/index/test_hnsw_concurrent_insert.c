@@ -44,17 +44,10 @@ static float l2(const float *a, const float *b) {
 /** Recall@K of @p got against a brute-force scan of all TOTAL vectors. */
 static double recall_of(const float *q, const GV_SearchResult *res, int got) {
     float best[K];
-    for (int i = 0; i < K; ++i) best[i] = INFINITY;
-    for (size_t r = 0; r < TOTAL; ++r) {
-        float d = l2(q, g_vecs[r]);
-        if (d >= best[K - 1]) continue;
-        int j = K - 1;
-        while (j > 0 && best[j - 1] > d) { best[j] = best[j - 1]; --j; }
-        best[j] = d;
-    }
+    gv_test_nearest_l2(g_vecs[0], TOTAL, DIM, q, K, best, NULL);
     int hit = 0;
     for (int i = 0; i < got && i < K; ++i) {
-        if (res[i].distance <= best[K - 1] + 1e-4f) hit++;
+        if (res[i].distance <= sqrtf(best[K - 1]) + 1e-4f) hit++;
     }
     return (double)hit / K;
 }

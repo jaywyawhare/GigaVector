@@ -1,16 +1,9 @@
 /**
  * @file compression.c
- * @brief LZ4-style fast metadata/payload compression implementation.
+ * @brief LZ77-style block compression.
  *
- * Implements a simple LZ77-style compressor with no external dependencies.
- * Uses a hash table of 4-byte sequences for fast match finding and a
- * sliding window for back-references.
- *
- * Compressed block format:
- *   [literal_length (varint)] [literal_bytes]
- *   [match_offset (2 bytes, little-endian)] [match_length (varint)]
- *
- * A literal_length of 0 with match_offset of 0 signals end-of-stream.
+ * A stream is a run of [literal_length (varint)] [literals] [match_offset (u16 LE)]
+ * [match_length (varint)] blocks; literal_length 0 with match_offset 0 ends it.
  */
 
 #include "storage/compression.h"
@@ -22,7 +15,6 @@
 
 #define GV_HASH_BITS      14
 #define GV_HASH_SIZE      (1 << GV_HASH_BITS)
-#define GV_HASH_MASK      (GV_HASH_SIZE - 1)
 
 #define GV_MIN_MATCH      4
 #define GV_MAX_MATCH      271
@@ -46,11 +38,7 @@ struct GV_Compressor {
     _Atomic uint64_t bytes_out;
 };
 
-/**
- * @brief Fast 4-byte hash for match finding.
- *
- * Uses a multiplicative hash similar to the one used in LZ4.
- */
+/** @brief Multiplicative hash of 4 bytes. */
 static inline uint32_t hash4(const uint8_t *p)
 {
     uint32_t v;
@@ -58,14 +46,7 @@ static inline uint32_t hash4(const uint8_t *p)
     return (v * 2654435761U) >> (32 - GV_HASH_BITS);
 }
 
-/**
- * @brief Encode a length value using a variable-length scheme.
- *
- * If the value is < 255 it is stored as a single byte. Otherwise 255 is stored
- * repeatedly, and the remainder is stored as the final byte.
- *
- * @return Number of bytes written, or 0 if the buffer is too small.
- */
+/** @brief Store @p value as 255 bytes plus a remainder below 255; bytes written, or 0 when @p dst is too small. */
 static size_t encode_varint(uint8_t *dst, size_t dst_cap, size_t value)
 {
     size_t written = 0;
@@ -79,14 +60,7 @@ static size_t encode_varint(uint8_t *dst, size_t dst_cap, size_t value)
     return written;
 }
 
-/**
- * @brief Decode a variable-length integer.
- *
- * @param src       Input buffer.
- * @param src_len   Remaining bytes in input.
- * @param value_out Decoded value.
- * @return Number of bytes consumed, or 0 on error.
- */
+/** @brief Decode what encode_varint wrote; bytes consumed, or 0 on error. */
 static size_t decode_varint(const uint8_t *src, size_t src_len, size_t *value_out)
 {
     size_t value = 0;
@@ -102,9 +76,7 @@ static size_t decode_varint(const uint8_t *src, size_t src_len, size_t *value_ou
     return 0;
 }
 
-/**
- * @brief Find the length of the match between two positions.
- */
+/** @brief Length of the match between two positions, at most GV_MAX_MATCH. */
 static size_t match_length(const uint8_t *a, const uint8_t *b,
                            const uint8_t *a_end)
 {
@@ -120,17 +92,7 @@ static size_t match_length(const uint8_t *a, const uint8_t *b,
     return (size_t)(a - a_start);
 }
 
-/**
- * @brief Core LZ77-style compression.
- *
- * Algorithm:
- *   1. For each position, compute the 4-byte hash.
- *   2. Look up the hash table (and optionally the chain) for candidate matches.
- *   3. If a match of length >= GV_MIN_MATCH is found, emit any pending literals,
- *      then emit the match (offset + length).
- *   4. Otherwise, accumulate the byte as a literal.
- *   5. At end-of-input, emit remaining literals and a termination marker.
- */
+/** @brief Compress @p src into blocks; bytes written, or 0 when they do not fit @p dst_cap. */
 static size_t compress_core(GV_Compressor *comp,
                             const uint8_t *src, size_t src_len,
                             uint8_t *dst, size_t dst_cap)
@@ -251,12 +213,7 @@ static size_t compress_core(GV_Compressor *comp,
     return op;
 }
 
-/**
- * @brief Core decompression: sequential decode of compressed blocks.
- *
- * Reads blocks of [literal_length, literal_bytes, match_offset, match_length]
- * until the end-of-stream marker is encountered.
- */
+/** @brief Decode blocks up to the end marker; bytes written, or 0 on malformed input or a small buffer. */
 static size_t decompress_core(const uint8_t *src, size_t src_len,
                               uint8_t *dst, size_t dst_cap)
 {
@@ -345,6 +302,24 @@ void compression_destroy(GV_Compressor *comp)
     gv_free(comp);
 }
 
+/** @brief Count one finished call of @p calls that turned @p in bytes into @p out; returns @p out. */
+static size_t compression_count(GV_Compressor *comp, _Atomic uint64_t *calls, size_t in, size_t out)
+{
+    atomic_fetch_add(calls, 1);
+    atomic_fetch_add(&comp->bytes_in, in);
+    atomic_fetch_add(&comp->bytes_out, out);
+    return out;
+}
+
+/** @brief Store @p src uncompressed behind a 0x00 marker; bytes written, or 0 when it does not fit. */
+static size_t compress_stored(GV_Compressor *comp, const uint8_t *src, size_t len, uint8_t *dst, size_t cap)
+{
+    if (cap < 1 + len) return 0;
+    dst[0] = 0x00;
+    memcpy(dst + 1, src, len);
+    return compression_count(comp, &comp->total_compressed, len, 1 + len);
+}
+
 size_t gv_compress(GV_Compressor *comp, const void *input, size_t input_len,
                    void *output, size_t output_capacity)
 {
@@ -355,14 +330,7 @@ size_t gv_compress(GV_Compressor *comp, const void *input, size_t input_len,
     uint8_t *dst = (uint8_t *)output;
 
     if (comp->config.type == GV_COMPRESS_NONE || input_len < comp->config.min_size) {
-        if (output_capacity < 1 + input_len) return 0;
-        dst[0] = 0x00;
-        memcpy(dst + 1, src, input_len);
-
-        atomic_fetch_add(&comp->total_compressed, 1);
-        atomic_fetch_add(&comp->bytes_in, input_len);
-        atomic_fetch_add(&comp->bytes_out, 1 + input_len);
-        return 1 + input_len;
+        return compress_stored(comp, src, input_len, dst, output_capacity);
     }
 
     if (output_capacity < 1) return 0;
@@ -372,23 +340,10 @@ size_t gv_compress(GV_Compressor *comp, const void *input, size_t input_len,
                                            dst + 1, output_capacity - 1);
 
     if (compressed_size == 0 || compressed_size + 1 >= input_len + 1) {
-        if (output_capacity < 1 + input_len) return 0;
-        dst[0] = 0x00;
-        memcpy(dst + 1, src, input_len);
-
-        atomic_fetch_add(&comp->total_compressed, 1);
-        atomic_fetch_add(&comp->bytes_in, input_len);
-        atomic_fetch_add(&comp->bytes_out, 1 + input_len);
-        return 1 + input_len;
+        return compress_stored(comp, src, input_len, dst, output_capacity);
     }
 
-    size_t total = 1 + compressed_size;
-
-    atomic_fetch_add(&comp->total_compressed, 1);
-    atomic_fetch_add(&comp->bytes_in, input_len);
-    atomic_fetch_add(&comp->bytes_out, total);
-
-    return total;
+    return compression_count(comp, &comp->total_compressed, input_len, 1 + compressed_size);
 }
 
 size_t gv_decompress(GV_Compressor *comp, const void *input, size_t input_len,
@@ -406,22 +361,14 @@ size_t gv_decompress(GV_Compressor *comp, const void *input, size_t input_len,
         size_t raw_len = input_len - 1;
         if (raw_len > output_capacity) return 0;
         memcpy(dst, src + 1, raw_len);
-
-        atomic_fetch_add(&comp->total_decompressed, 1);
-        atomic_fetch_add(&comp->bytes_in, input_len);
-        atomic_fetch_add(&comp->bytes_out, raw_len);
-        return raw_len;
+        return compression_count(comp, &comp->total_decompressed, input_len, raw_len);
     }
 
     if (marker == 0x01) {
         size_t decompressed_size = decompress_core(src + 1, input_len - 1,
                                                     dst, output_capacity);
         if (decompressed_size == 0) return 0;
-
-        atomic_fetch_add(&comp->total_decompressed, 1);
-        atomic_fetch_add(&comp->bytes_in, input_len);
-        atomic_fetch_add(&comp->bytes_out, decompressed_size);
-        return decompressed_size;
+        return compression_count(comp, &comp->total_decompressed, input_len, decompressed_size);
     }
 
     return 0;

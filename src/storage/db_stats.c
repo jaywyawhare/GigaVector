@@ -19,15 +19,31 @@ void db_set_cosine_normalized(GV_Database *db, int enabled) {
     db->cosine_normalized = enabled ? 1 : 0;
 }
 
+/** @brief Load the operation counters of @p db. */
+static void db_fill_basic_stats(const GV_Database *db, GV_DBStats *out) {
+    out->total_inserts = __atomic_load_n(&db->total_inserts, __ATOMIC_RELAXED);
+    out->total_queries = __atomic_load_n(&db->total_queries, __ATOMIC_RELAXED);
+    out->total_range_queries = __atomic_load_n(&db->total_range_queries, __ATOMIC_RELAXED);
+    out->total_wal_records = __atomic_load_n(&db->total_wal_records, __ATOMIC_RELAXED);
+}
+
+/** @brief Share of the stored rows that are deleted, 0 without a row store. */
+static double db_deleted_ratio(const GV_Database *db) {
+    const GV_SoAStorage *s = db->soa_storage;
+    return s != NULL && s->count > 0 ? (double)s->deleted_count / (double)s->count : 0.0;
+}
+
+/** @brief Health the deleted share implies: 0 healthy, -1 degraded, -2 unhealthy. */
+static int db_deleted_health(double ratio) {
+    return ratio > 0.5 ? -2 : ratio > 0.2 ? -1 : 0;
+}
+
 void db_get_stats(const GV_Database *db, GV_DBStats *out) {
     if (db == NULL || out == NULL) {
         return;
     }
     pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
-    out->total_inserts = __atomic_load_n(&db->total_inserts, __ATOMIC_RELAXED);
-    out->total_queries = __atomic_load_n(&db->total_queries, __ATOMIC_RELAXED);
-    out->total_range_queries = __atomic_load_n(&db->total_range_queries, __ATOMIC_RELAXED);
-    out->total_wal_records = __atomic_load_n(&db->total_wal_records, __ATOMIC_RELAXED);
+    db_fill_basic_stats(db, out);
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
 }
 
@@ -239,12 +255,8 @@ int db_get_detailed_stats(const GV_Database *db, GV_DetailedStats *out) {
     pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
     pthread_mutex_lock((pthread_mutex_t *)&db->observability_mutex);
 
-    out->basic_stats.total_inserts = __atomic_load_n(&db->total_inserts, __ATOMIC_RELAXED);
-    out->basic_stats.total_queries = __atomic_load_n(&db->total_queries, __ATOMIC_RELAXED);
-    out->basic_stats.total_range_queries = __atomic_load_n(&db->total_range_queries, __ATOMIC_RELAXED);
-    out->basic_stats.total_wal_records = __atomic_load_n(&db->total_wal_records, __ATOMIC_RELAXED);
+    db_fill_basic_stats(db, &out->basic_stats);
 
-    GV_Database *db_nonconst = (GV_Database *)db;
     (void)db_latency_snapshot(db, 1, &out->insert_latency);
     (void)db_latency_snapshot(db, 0, &out->search_latency);
 
@@ -275,25 +287,13 @@ int db_get_detailed_stats(const GV_Database *db, GV_DetailedStats *out) {
 
     out->memory.wal_bytes = (size_t)wal_size(db->wal);
 
-    out->recall.total_queries = db_nonconst->recall_metrics.total_queries;
-    out->recall.avg_recall = db_nonconst->recall_metrics.avg_recall;
-    out->recall.min_recall = db_nonconst->recall_metrics.min_recall;
-    out->recall.max_recall = db_nonconst->recall_metrics.max_recall;
+    out->recall = db->recall_metrics;
 
     if (db->soa_storage != NULL) {
-        size_t deleted_count = db->soa_storage->deleted_count;
-        out->deleted_vector_count = deleted_count;
-        out->deleted_ratio = (db->soa_storage->count > 0) ?
-            (double)deleted_count / (double)db->soa_storage->count : 0.0;
+        out->deleted_vector_count = db->soa_storage->deleted_count;
     }
-
-    if (out->deleted_ratio > 0.5) {
-        out->health_status = -2;
-    } else if (out->deleted_ratio > 0.2) {
-        out->health_status = -1;
-    } else {
-        out->health_status = 0;
-    }
+    out->deleted_ratio = db_deleted_ratio(db);
+    out->health_status = db_deleted_health(out->deleted_ratio);
 
     pthread_mutex_unlock((pthread_mutex_t *)&db->observability_mutex);
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
@@ -306,22 +306,8 @@ void db_free_detailed_stats(GV_DetailedStats *stats) {
         return;
     }
 
-    if (stats->insert_latency.buckets != NULL) {
-        gv_free(stats->insert_latency.buckets);
-        stats->insert_latency.buckets = NULL;
-    }
-    if (stats->insert_latency.bucket_boundaries != NULL) {
-        gv_free(stats->insert_latency.bucket_boundaries);
-        stats->insert_latency.bucket_boundaries = NULL;
-    }
-    if (stats->search_latency.buckets != NULL) {
-        gv_free(stats->search_latency.buckets);
-        stats->search_latency.buckets = NULL;
-    }
-    if (stats->search_latency.bucket_boundaries != NULL) {
-        gv_free(stats->search_latency.bucket_boundaries);
-        stats->search_latency.bucket_boundaries = NULL;
-    }
+    db_free_latency_histogram(&stats->insert_latency);
+    db_free_latency_histogram(&stats->search_latency);
 }
 
 int db_health_check(const GV_Database *db) {
@@ -331,18 +317,7 @@ int db_health_check(const GV_Database *db) {
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
 
-    int health = 0;
-
-    if (db->soa_storage != NULL) {
-        double deleted_ratio = (db->soa_storage->count > 0) ?
-            (double)db->soa_storage->deleted_count / (double)db->soa_storage->count : 0.0;
-
-        if (deleted_ratio > 0.5) {
-            health = -2;
-        } else if (deleted_ratio > 0.2) {
-            health = -1;
-        }
-    }
+    int health = db_deleted_health(db_deleted_ratio(db));
 
     if (db->resource_limits.max_memory_bytes > 0) {
         db_update_memory_usage((GV_Database *)db);

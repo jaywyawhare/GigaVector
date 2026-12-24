@@ -11,14 +11,6 @@
 #include <time.h>
 #ifndef _WIN32
 #include <unistd.h>
-#include <fcntl.h>
-#endif
-#ifdef _WIN32
-#include <windows.h>
-#include <io.h>
-#ifndef ssize_t
-typedef SSIZE_T ssize_t;
-#endif
 #endif
 
 #include "core/types.h"
@@ -28,13 +20,14 @@ typedef SSIZE_T ssize_t;
 #include "core/compat.h"
 #include "storage/database.h"
 #include "storage/db_internal.h"
+#include "storage/db_text.h"
 #include "storage/tiered_storage.h"
 #include "storage/wal.h"
 #include "storage/soa_storage.h"
+#include "storage/soa_watch.h"
 #include "storage/value_store.h"
 #include "search/distance.h"
 #include "schema/metadata.h"
-#include "schema/vector.h"
 #include "multimodal/metadata_index.h"
 #include "index/hnsw.h"
 #include "index/ivfpq.h"
@@ -49,8 +42,6 @@ typedef SSIZE_T ssize_t;
 #include "index/pq.h"
 #include "index/lsh.h"
 #include "index/rabitq.h"
-#include "admin/cdc.h"
-#include "admin/webhook.h"
 #include "features/json.h"
 #include "specialized/point_id.h"
 #include "core/scope.h"
@@ -80,27 +71,32 @@ char *db_build_wal_path(const char *filepath) {
 }
 
 typedef struct {
-    uint64_t head_id;
-    uint64_t vector_id;
-    float   *data;
-} DbPendingAppend;
-
-typedef struct {
-    GV_Database     *db;
-    int              idempotent;
-    DbPendingAppend *pending;
-    size_t           pending_n;
-    size_t           pending_cap;
+    GV_Database *db;
+    int          idempotent;
+    size_t      *changed;
+    size_t       changed_n;
+    size_t       changed_cap;
+    int          changed_lost;
+    int          compacted;     /**< A COMPACT record renumbered the rows. */
 } DbReplayCtx;
 
-static void db_replay_drop_pending(DbReplayCtx *rc) {
-    for (size_t i = 0; i < rc->pending_n; i++) gv_free(rc->pending[i].data);
-    gv_free(rc->pending);
-    rc->pending = NULL;
-    rc->pending_n = rc->pending_cap = 0;
+/** @brief Remember that recovery rewrote the vector of row @p slot. */
+static void db_replay_note_change(DbReplayCtx *rc, size_t slot) {
+    if (rc->idempotent) return;
+    if (rc->changed_n == rc->changed_cap) {
+        size_t cap = rc->changed_cap ? rc->changed_cap * 2 : 64;
+        size_t *grown = (size_t *)gv_realloc(rc->changed, cap * sizeof(size_t));
+        if (grown == NULL) {
+            rc->changed_lost = 1;
+            return;
+        }
+        rc->changed = grown;
+        rc->changed_cap = cap;
+    }
+    rc->changed[rc->changed_n++] = slot;
 }
 
-/** @brief 1 when inserts into the active index can be applied (trained where training is required). */
+/** @brief 1 when the active index takes inserts; recovery restores IVFDISK heads trained after the snapshot. */
 static int db_replay_index_ready(const GV_Database *db) {
     switch (db->index_type) {
         case GV_INDEX_TYPE_IVFPQ:         return gv_ivfpq_is_trained(db->hnsw_index) != 0;
@@ -109,32 +105,10 @@ static int db_replay_index_ready(const GV_Database *db) {
         case GV_INDEX_TYPE_IVFTURBOQUANT: return ivfturboquant_is_trained(db->hnsw_index) != 0;
         case GV_INDEX_TYPE_PQ:            return pq_is_trained(db->hnsw_index) != 0;
         case GV_INDEX_TYPE_IVFDISK:
-            return ivfdisk_is_trained((GV_IVFDiskIndex *)db->hnsw_index) != 0;
+            return ivfdisk_is_trained((GV_IVFDiskIndex *)db->hnsw_index) != 0 ||
+                   (db->wal_replaying && ivfdisk_recover_training((GV_IVFDiskIndex *)db->hnsw_index) == 0);
         default:                          return 1;
     }
-}
-
-/** @brief Apply buffered IVFDISK head appends recorded for row @p vid during recovery. */
-static int db_replay_flush_pending(DbReplayCtx *rc, size_t vid) {
-    GV_Database *db = rc->db;
-    size_t keep = 0;
-    int status = 0;
-    for (size_t i = 0; i < rc->pending_n; i++) {
-        DbPendingAppend *p = &rc->pending[i];
-        if (p->vector_id == (uint64_t)vid && status == 0) {
-            if (ivfdisk_insert_to_head((GV_IVFDiskIndex *)db->hnsw_index, p->head_id, p->data,
-                                       db->dimension, vid) != 0) {
-                status = -1;
-            }
-            gv_free(p->data);
-        } else if (p->vector_id > (uint64_t)vid) {
-            rc->pending[keep++] = *p;
-        } else {
-            gv_free(p->data);
-        }
-    }
-    rc->pending_n = keep;
-    return status;
 }
 
 /** @brief Fill the slot gap [current, slot) with tombstones so the next insert lands on @p slot. */
@@ -147,7 +121,7 @@ static int db_replay_pad_locked(GV_Database *db, size_t slot) {
     int status = 0;
     while (status == 0 && cur < slot) {
         size_t placed = 0;
-        status = db_insert_locked(db, zero, db->dimension, NULL, NULL, 0, 0, NULL, &placed);
+        status = db_insert_locked(db, zero, db->dimension, NULL, NULL, 0, &placed);
         if (status == 0) {
             db->count += 1;
             status = db_delete_slot_locked(db, placed);
@@ -185,18 +159,13 @@ static int db_wal_apply_insert(void *ctx, uint64_t slot, const float *data, size
 
     size_t placed = 0;
     if (status == 0) {
-        status = db_insert_locked(db, data, dimension, keys, values, count, rc->idempotent,
-                                  &owed, &placed);
+        status = db_insert_locked(db, data, dimension, keys, values, count, &placed);
         if (status == 0 && slot != GV_WAL_SLOT_NONE && placed != (size_t)slot) {
             GV_LOG_ERROR("WAL replay: insert for slot %llu landed at %zu",
                          (unsigned long long)slot, placed);
             (void)db_delete_slot_locked(db, placed);
             status = -1;
         }
-    }
-    if (status == 0 && !rc->idempotent && db->index_type == GV_INDEX_TYPE_IVFDISK) {
-        status = db_replay_flush_pending(rc, placed);
-        if (status != 0) (void)db_delete_slot_locked(db, placed);
     }
     if (status == 0 && rc->idempotent && db->wal != NULL) {
         pthread_mutex_lock(&db->wal_mutex);
@@ -214,6 +183,9 @@ static int db_wal_apply_insert(void *ctx, uint64_t slot, const float *data, size
     if (status == 0) {
         db->count += 1;
         db->generation += 1;
+        for (size_t i = 0; i < count; i++)
+            if (keys[i] != NULL && values[i] != NULL && strcmp(keys[i], GV_ID_META_KEY) == 0)
+                (void)point_id_set(db->id_map, values[i], placed);
     }
     db->wal_replaying = saved_replaying;
     pthread_rwlock_unlock(&db->rwlock);
@@ -226,8 +198,44 @@ static int db_wal_apply_delete(void *ctx, size_t vector_index) {
     if (db_delete_vector_by_index(rc->db, vector_index) != 0) {
         GV_LOG_WARN("WAL replay: delete of slot %zu skipped (absent or already deleted)",
                     vector_index);
+        return 0;
     }
+    (void)point_id_remove_index(rc->db->id_map, vector_index);
     return 0;
+}
+
+/** @brief 1 when every row in @p drop is a tombstone, as it was when the compaction was logged; read lock held. */
+static int db_compact_matches(const GV_Database *db, const uint8_t *drop, size_t rows) {
+    const GV_SoAStorage *st = db_row_store(db);
+    for (size_t i = 0; st != NULL && i < rows && i < st->count; ++i)
+        if (drop[i] && soa_storage_is_deleted(st, i) == 0) return 0;
+    return st != NULL;
+}
+
+/** @brief Repeat a logged compaction; a follower that already did it skips the record. */
+static int db_wal_apply_compact(void *ctx, uint64_t rows, const uint8_t *runs, size_t len) {
+    DbReplayCtx *rc = (DbReplayCtx *)ctx;
+    GV_Database *db = rc->db;
+    if (rows > SIZE_MAX / sizeof(size_t)) return -1;
+    uint8_t *drop = (uint8_t *)gv_alloc(rows ? (size_t)rows : 1);
+    if (drop == NULL || wal_compact_runs(runs, len, (size_t)rows, drop) != 0) {
+        gv_free(drop);
+        return -1;
+    }
+    if (!db->wal_replaying) pthread_mutex_lock(&db->maint_mutex);
+    db_write_lock(db);
+    size_t have = db_slot_count(db);
+    int fits = have <= rows && db_compact_matches(db, drop, (size_t)rows);
+    int status = !fits ? -1 : db_replay_pad_locked(db, (size_t)rows);
+    pthread_rwlock_unlock(&db->rwlock);
+    if (fits && status == 0) status = db_compact_rows(db, drop);
+    if (!db->wal_replaying) pthread_mutex_unlock(&db->maint_mutex);
+    gv_free(drop);
+    rc->compacted = 1;
+    if (fits) return status;
+    if (rc->idempotent) return 0;
+    GV_LOG_ERROR("WAL replay: compaction of %llu slots does not fit the %zu held", (unsigned long long)rows, have);
+    return -1;
 }
 
 static int db_wal_apply_update(void *ctx, size_t vector_index, const float *data,
@@ -240,46 +248,21 @@ static int db_wal_apply_update(void *ctx, size_t vector_index, const float *data
         GV_LOG_WARN("WAL replay: update of slot %zu skipped (absent or deleted)", vector_index);
         return 0;
     }
+    db_replay_note_change(rc, vector_index);
     if (count > 0 && db_update_vector_metadata(db, vector_index, keys, values, count) != 0) {
         GV_LOG_WARN("WAL replay: metadata update of slot %zu skipped", vector_index);
     }
     return 0;
 }
 
+/** @brief Skip a posting record of an older log: recovery rebuilds missing postings from the rows. */
 static int db_wal_apply_ivfdisk_append(void *ctx, uint64_t head_id, uint64_t vector_id,
                                        const float *data, size_t dimension) {
-    DbReplayCtx *rc = (DbReplayCtx *)ctx;
-    GV_Database *db = rc->db;
-    if (rc->idempotent) return 0;
-    if (db->index_type != GV_INDEX_TYPE_IVFDISK || db->hnsw_index == NULL || data == NULL ||
-        dimension != db->dimension || !db_replay_index_ready(db)) {
-        return -1;
-    }
-    pthread_rwlock_wrlock(&db->rwlock);
-    size_t cur = db_slot_count(db);
-    int status = 0;
-    if (vector_id < (uint64_t)cur) {
-        if (!soa_storage_is_deleted(db->soa_storage, (size_t)vector_id)) {
-            status = ivfdisk_insert_to_head((GV_IVFDiskIndex *)db->hnsw_index, head_id, data,
-                                            dimension, (size_t)vector_id);
-        }
-        pthread_rwlock_unlock(&db->rwlock);
-        return status;
-    }
-    pthread_rwlock_unlock(&db->rwlock);
-
-    if (rc->pending_n == rc->pending_cap) {
-        size_t cap = rc->pending_cap ? rc->pending_cap * 2 : 8;
-        DbPendingAppend *grown = (DbPendingAppend *)gv_realloc(rc->pending, cap * sizeof(*grown));
-        if (grown == NULL) return -1;
-        rc->pending = grown;
-        rc->pending_cap = cap;
-    }
-    float *copy = (float *)gv_alloc(dimension * sizeof(float));
-    if (copy == NULL) return -1;
-    memcpy(copy, data, dimension * sizeof(float));
-    rc->pending[rc->pending_n++] = (DbPendingAppend){ head_id, vector_id, copy };
-    return 0;
+    (void)head_id;
+    (void)vector_id;
+    (void)data;
+    const DbReplayCtx *rc = (const DbReplayCtx *)ctx;
+    return rc->idempotent || (rc->db->index_type == GV_INDEX_TYPE_IVFDISK && dimension == rc->db->dimension) ? 0 : -1;
 }
 
 static int db_wal_apply_sparse_insert(void *ctx, uint64_t slot, const uint32_t *indices,
@@ -338,7 +321,7 @@ static int db_wal_apply_sparse_meta(void *ctx, uint64_t slot, const char *const 
 
 static const GV_WALReplayOps db_replay_ops = {
     db_wal_apply_insert, db_wal_apply_delete, db_wal_apply_update, db_wal_apply_ivfdisk_append,
-    db_wal_apply_sparse_insert, db_wal_apply_sparse_meta
+    db_wal_apply_sparse_insert, db_wal_apply_sparse_meta, db_wal_apply_compact
 };
 
 GV_IndexType index_suggest(size_t dimension, size_t expected_count) {
@@ -351,46 +334,219 @@ size_t index_suggest_bytes_per_vector(size_t dimension, size_t metadata_bytes_pe
     return dimension * sizeof(float) + meta;
 }
 
-int db_replay_wal(GV_Database *db) {
-    if (db == NULL || db->wal_path == NULL) {
-        return 0;
+#define DB_RECONCILE_ROWS 1024u
+
+typedef struct {
+    size_t ids[DB_RECONCILE_ROWS];
+    size_t n;
+    float *rows;
+} DbReconcile;
+
+/** @brief Commit the gathered rows to the postings: tombstones, or without @p drop their vectors; 0 or -1. */
+static int db_reconcile_flush(GV_Database *db, DbReconcile *r, int drop) {
+    GV_IVFDiskIndex *disk = (GV_IVFDiskIndex *)db->hnsw_index;
+    int rc = 0;
+    if (drop) rc = ivfdisk_delete_batch(disk, r->ids, r->n);
+    for (size_t i = 0; !drop && i < r->n && rc == 0; i++)
+        rc = soa_storage_read_rows(db->soa_storage, r->ids[i], 1, r->rows + i * db->dimension);
+    if (!drop && rc == 0) rc = ivfdisk_insert_batch(disk, r->rows, r->n, db->dimension, r->ids);
+    r->n = 0;
+    return rc;
+}
+
+/** @brief Gather posting work for row @p id, committing when the batch is full; 0 or -1. */
+static int db_reconcile_add(GV_Database *db, DbReconcile *r, size_t id, int drop) {
+    r->ids[r->n++] = id;
+    return r->n == DB_RECONCILE_ROWS ? db_reconcile_flush(db, r, drop) : 0;
+}
+
+static int db_cmp_slot(const void *a, const void *b) {
+    size_t x = *(const size_t *)a, y = *(const size_t *)b;
+    return (x > y) - (x < y);
+}
+
+int db_ivfdisk_reconcile(GV_Database *db, const size_t *changed, size_t n) {
+    const GV_SoAStorage *rows = db->soa_storage;
+    GV_IVFDiskIndex *disk = (GV_IVFDiskIndex *)db->hnsw_index;
+    if (db->index_type != GV_INDEX_TYPE_IVFDISK || !ivfdisk_is_trained(disk) || rows == NULL) return 0;
+    size_t dropped = 0, added = 0, at = 0;
+    DbReconcile *r = (DbReconcile *)gv_calloc(1, sizeof(*r));
+    size_t *redo = (size_t *)gv_alloc((n + 1) * sizeof(size_t));
+    if (r != NULL) r->rows = (float *)gv_alloc(DB_RECONCILE_ROWS * db->dimension * sizeof(float));
+    int rc = r != NULL && redo != NULL && r->rows != NULL ? 0 : -1;
+    if (rc == 0 && n > 0) {
+        memcpy(redo, changed, n * sizeof(size_t));
+        qsort(redo, n, sizeof(size_t), db_cmp_slot);
     }
-    if (access(db->wal_path, F_OK) != 0) {
-        return 0;
+    for (size_t id = 0, end = ivfdisk_id_limit(disk); id < end && rc == 0; id++) {
+        if (!ivfdisk_contains(disk, id) || soa_storage_is_deleted(rows, id) == 0) continue;
+        dropped++;
+        rc = db_reconcile_add(db, r, id, 1);
     }
-    if (db->wal != NULL) {
+    if (rc == 0) rc = db_reconcile_flush(db, r, 1);
+    for (size_t id = 0; id < rows->count && rc == 0; id++) {
+        int again = 0;
+        for (; at < n && redo[at] <= id; at++) again |= redo[at] == id;
+        if (soa_storage_is_deleted(rows, id) != 0 || (!again && ivfdisk_contains(disk, id))) continue;
+        added++;
+        rc = db_reconcile_add(db, r, id, 0);
+    }
+    if (rc == 0) rc = db_reconcile_flush(db, r, 0);
+    if (r != NULL) gv_free(r->rows);
+    gv_free(r);
+    gv_free(redo);
+    if (rc != 0) GV_LOG_ERROR("db_open: could not bring the postings of '%s' in line with its rows", db->filepath);
+    else if (dropped + added > 0)
+        GV_LOG_INFO("db_open: recovery wrote postings for %zu row(s) and dropped %zu", added, dropped);
+    return rc;
+}
+
+/** @brief Replay the log file at @p path, reporting where its intact records end; 0 or -1. */
+static int db_replay_file(DbReplayCtx *rc, const char *path, uint64_t *end) {
+    GV_Database *db = rc->db;
+    if (wal_replay_segment(path, db->dimension, &db_replay_ops, rc, (uint32_t)db->index_type, end) == 0) return 0;
+    GV_LOG_ERROR("db_open: replay of '%s' failed - recovery incomplete", path);
+    return -1;
+}
+
+/**
+ * @brief 1 when the log at @p path is the one that follows generation @p gen - 1, 0 when nothing in it was ever
+ *        acknowledged because the log before it is incomplete, -1 when it does not belong here.
+ */
+static int db_log_follows(const char *path, uint64_t gen, uint64_t prev_end) {
+    uint64_t have = 0, prev = 0, durable = 0;
+    if (access(path, F_OK) != 0) return 0;
+    if (wal_segment_info(path, &have, &prev, &durable, NULL) != 0) return -1;
+    if (have == gen && prev == prev_end) return 1;
+    return have == gen && durable <= GV_WAL_HEADER_MAX ? 0 : -1;
+}
+
+/** @brief Replay the sealed logs a snapshot that never finished left behind, then the live log; 0 or -1. */
+static int db_replay_chain(DbReplayCtx *rc) {
+    GV_Database *db = rc->db;
+    char seg[4200];
+    uint64_t gen = db->checkpoint_gen, end = 0;
+    for (; wal_segment_exists(db->wal_path, gen); gen++) {
+        if (wal_segment_path(db->wal_path, gen, seg, sizeof(seg)) != 0) return -1;
+        int follows = gen == db->checkpoint_gen ? 1 : db_log_follows(seg, gen, end);
+        if (follows < 0) {
+            GV_LOG_ERROR("db_open: '%s' does not continue the log before it", seg);
+            return -1;
+        }
+        if (follows == 0) break;
+        if (db_replay_file(rc, seg, &end) != 0) return -1;
+    }
+    if (gen > db->checkpoint_gen) {
+        int follows = wal_segment_exists(db->wal_path, gen) ? 0 : db_log_follows(db->wal_path, gen, end);
+        if (follows < 0) {
+            GV_LOG_ERROR("db_open: '%s' does not continue the sealed log before it", db->wal_path);
+            return -1;
+        }
+        if (follows == 0) {
+            GV_LOG_WARN("db_open: log generation %llu holds nothing that was acknowledged - starting it again",
+                        (unsigned long long)gen);
+            for (uint64_t g = gen; wal_segment_path(db->wal_path, g, seg, sizeof(seg)) == 0 && remove(seg) == 0; g++) {
+            }
+            return wal_start_after(db->wal_path, db->dimension, (uint32_t)db->index_type, gen, end);
+        }
+    }
+    return access(db->wal_path, F_OK) == 0 ? db_replay_file(rc, db->wal_path, NULL) : 0;
+}
+
+/** @brief Discard or refuse a live log that does not start at the loaded snapshot: 0 replay it, 1 nothing to replay, -1. */
+static int db_check_live_log(GV_Database *db) {
+    if (wal_segment_exists(db->wal_path, db->checkpoint_gen)) return 0;
+    db->wal = db_wal_open(db);
+    if (db->wal == NULL) {
+        GV_LOG_ERROR("db_open: wal_open failed for '%s' (errno=%d)", db->wal_path, errno);
+        return -1;
+    }
+    uint64_t gen = wal_generation(db->wal), before = 0, prev_end = 0;
+    int rc = 0;
+    if (gen > db->checkpoint_gen && (wal_segment_info(db->wal_path, NULL, &prev_end, NULL, &before) != 0 || before > 0 ||
+                                     prev_end > GV_WAL_HEADER_MAX)) {
+        GV_LOG_ERROR("db_open: the log between snapshot generation %llu and '%s' is missing",
+                     (unsigned long long)db->checkpoint_gen, db->wal_path);
+        rc = -1;
+    } else if (gen < db->checkpoint_gen) {
+        GV_LOG_WARN("db_open: stale WAL (gen %llu < snapshot gen %llu) discarded", (unsigned long long)gen,
+                    (unsigned long long)db->checkpoint_gen);
+        rc = wal_truncate_gen(db->wal, db->checkpoint_gen) == 0 ? 1 : -1;
+        if (rc < 0) GV_LOG_ERROR("db_open: could not reset stale WAL '%s'", db->wal_path);
+    }
+    if (rc != 1) {
         wal_close(db->wal);
         db->wal = NULL;
     }
+    return rc;
+}
 
-    DbReplayCtx rc = { db, 0, NULL, 0, 0 };
+/** @brief Remove the file named by the format arguments; 0 when it is gone. */
+static int db_remove_named(const char *path, const char *suffix, uint64_t gen, int numbered) {
+    char p[4200];
+    int n = numbered ? snprintf(p, sizeof(p), "%s%s%llu", path, suffix, (unsigned long long)gen)
+                     : snprintf(p, sizeof(p), "%s%s", path, suffix);
+    if (n <= 0 || (size_t)n >= sizeof(p)) return -1;
+    return remove(p) == 0 || errno == ENOENT ? 0 : -1;
+}
+
+int db_remove_sidecars(const char *filepath) {
+    static const char *const names[] = {".next", ".ckptgen", ".links", ""};
+    char *wal = db_build_wal_path(filepath);
+    char next[4200];
+    uint64_t live = 0, prepared = 0;
+    if (wal == NULL) return -1;
+    (void)wal_segment_info(wal, &live, NULL, NULL, NULL);
+    if (snprintf(next, sizeof(next), "%s.next", wal) < (int)sizeof(next))
+        (void)wal_segment_info(next, &prepared, NULL, NULL, NULL);
+    uint64_t gen = (live > prepared ? live : prepared) + 1;
+    int rc = db_remove_named(filepath, ".ids", 0, 0);
+    if (db_remove_named(filepath, ".text", 0, 0) != 0 || db_remove_named(filepath, ".text.copy", 0, 0) != 0) rc = -1;
+    do {
+        if (db_remove_named(wal, ".g", gen, 1) != 0 || db_remove_named(filepath, ".ids.g", gen, 1) != 0) rc = -1;
+    } while (gen-- > 0);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+        if (db_remove_named(wal, names[i], 0, 0) != 0) rc = -1;
+    if (gv_fsync_parent_dir(wal) != 0 || gv_fsync_parent_dir(filepath) != 0) rc = -1;
+    gv_free(wal);
+    return rc;
+}
+
+int db_recover_log(GV_Database *db) {
+    if (db == NULL || db->wal_path == NULL) return 0;
+    char next[4200];
+    if (snprintf(next, sizeof(next), "%s.next", db->wal_path) < (int)sizeof(next)) (void)remove(next);
+    wal_drop_segments(db->wal_path, db->checkpoint_gen);
+    int live = db_check_live_log(db);
+    if (live != 0) return live < 0 ? -1 : db_ivfdisk_reconcile(db, NULL, 0);
+
+    DbReplayCtx rc = { .db = db };
     int hnsw = db->index_type == GV_INDEX_TYPE_HNSW && db->hnsw_index != NULL;
     int prev_defer = db_set_hnsw_defer_link(hnsw);
+    size_t had = db_slot_count(db);
+    if (hnsw) gv_hnsw_bulk_begin(db->hnsw_index);
     db->wal_replaying = 1;
-    int status = wal_replay_ops(db->wal_path, db->dimension, &db_replay_ops, &rc,
-                                (uint32_t)db->index_type);
+    int status = db_replay_chain(&rc);
     db->wal_replaying = 0;
     (void)db_set_hnsw_defer_link(prev_defer);
-    if (hnsw && gv_hnsw_link_vectors(db->hnsw_index, NULL, 0, 0) != 0) {
-        GV_LOG_WARN("db_replay_wal: some replayed HNSW nodes stay pending for a later link");
+    if (hnsw) {
+        if (status == 0 && !rc.changed_lost && !rc.compacted) db_links_adopt(db, had, rc.changed, rc.changed_n);
+        gv_hnsw_bulk_end(db->hnsw_index);
     }
-    if (rc.pending_n > 0) {
-        GV_LOG_WARN("db_replay_wal: %zu IVFDISK head append(s) without a matching insert dropped",
-                    rc.pending_n);
-    }
-    db_replay_drop_pending(&rc);
+    if (status == 0) status = rc.changed_lost && !hnsw ? -1 : db_ivfdisk_reconcile(db, rc.changed, rc.changed_n);
+    gv_free(rc.changed);
     if (status != 0) {
-        GV_LOG_ERROR("db_replay_wal: WAL replay of '%s' failed - recovery incomplete",
-                     db->wal_path);
+        GV_LOG_ERROR("db_open: recovery from '%s' failed", db->wal_path);
         return -1;
     }
     db_refresh_count(db);
 
     db->wal = db_wal_open(db);
     if (db->wal == NULL) {
-        GV_LOG_ERROR("db_replay_wal: wal_open failed for '%s' (errno=%d)", db->wal_path, errno);
+        GV_LOG_ERROR("db_open: wal_open failed for '%s' (errno=%d)", db->wal_path, errno);
         return -1;
     }
+    if (hnsw) db_link_resume(db);
     return 0;
 }
 
@@ -406,6 +562,7 @@ int db_set_wal(GV_Database *db, const char *wal_path) {
         if (new_path == NULL) return -1;
     }
 
+    pthread_mutex_lock(&db->maint_mutex);
     pthread_rwlock_wrlock(&db->rwlock);
     pthread_mutex_lock(&db->wal_mutex);
     if (db->wal) {
@@ -426,6 +583,7 @@ int db_set_wal(GV_Database *db, const char *wal_path) {
     }
     pthread_mutex_unlock(&db->wal_mutex);
     pthread_rwlock_unlock(&db->rwlock);
+    pthread_mutex_unlock(&db->maint_mutex);
     return rc;
 }
 
@@ -448,42 +606,63 @@ const char *db_wal_path(const GV_Database *db) {
 int db_apply_wal_record(GV_Database *db, const uint8_t *record, size_t len) {
     if (!db || !record || len == 0) return -1;
 
-    DbReplayCtx rc = { db, 1, NULL, 0, 0 };
+    DbReplayCtx rc = { .db = db, .idempotent = 1 };
     db_wal_batch_begin();
     int status = wal_apply_record_ops(record, len, 1, db->dimension, &db_replay_ops, &rc);
     if (db_wal_batch_end() != 0 && status == 0) status = -1;
-    db_replay_drop_pending(&rc);
     return status;
 }
 
-struct db_compact_id_remap_ctx {
-    GV_PointIDMap *dst;
-    const size_t  *index_map;
-    size_t         old_count;
-    int            failed;
-};
+/** @brief Rows a COMPACT record is about and how many it keeps. */
+typedef struct { size_t rows, kept; } DbCompactSize;
 
-static int db_compact_remap_id_cb(const char *id, size_t old_index, void *vctx) {
-    struct db_compact_id_remap_ctx *ctx = (struct db_compact_id_remap_ctx *)vctx;
-    if (old_index < ctx->old_count) {
-        size_t new_index = ctx->index_map[old_index];
-        if (new_index != (size_t)-1 && point_id_set(ctx->dst, id, new_index) != 0) {
-            ctx->failed = 1;
-            return 1;
-        }
-    }
-    return 0;
+static int db_wal_measure_compact(void *ctx, uint64_t rows, const uint8_t *runs, size_t len) {
+    DbCompactSize *s = (DbCompactSize *)ctx;
+    uint8_t *drop = rows < SIZE_MAX ? (uint8_t *)gv_alloc((size_t)rows + 1) : NULL;
+    int rc = drop != NULL ? wal_compact_runs(runs, len, (size_t)rows, drop) : -1;
+    s->rows = (size_t)rows;
+    for (size_t i = 0; rc == 0 && i < s->rows; ++i) s->kept += drop[i] == 0;
+    gv_free(drop);
+    return rc;
 }
 
-/** @brief Worker count for the post-compaction HNSW rebuild. */
-static size_t db_compact_threads(void) {
+int db_compact_prepare(GV_Database *db, const uint8_t *record, size_t len, size_t *slots) {
+    static const GV_WALReplayOps ops = { .on_compact = db_wal_measure_compact };
+    DbCompactSize s = { 0, 0 };
+    if (wal_apply_record_ops(record, len, 1, db->dimension, &ops, &s) != 0) return -1;
+    float *blank = (float *)gv_calloc(db->dimension, sizeof(float));
+    if (blank == NULL) return -1;
+    blank[0] = 1.0f;
+    int rc = 0;
+    while (rc == 0 && (*slots = db_slot_count_shared(db)) < s.rows) {
+        size_t at = 0;
+        rc = db_add_vector_with_rich_metadata_at(db, blank, db->dimension, NULL, NULL, 0, &at);
+        if (rc == 0) rc = db_delete_vector_by_index(db, at);
+    }
+    gv_free(blank);
+    return rc == 0 ? db_wal_settle(db->wal) : -1;
+}
+
+int db_compact_repeated(GV_Database *db, const uint8_t *record, size_t len, size_t before) {
+    static const GV_WALReplayOps ops = { .on_compact = db_wal_measure_compact };
+    DbCompactSize s = { 0, 0 };
+    if (wal_apply_record_ops(record, len, 1, db->dimension, &ops, &s) != 0) return -1;
+    size_t now = db_slot_count_shared(db);
+    return now == s.kept && now != before;
+}
+
+/** @brief Worker count for the HNSW rebuild: every CPU during recovery, half of them while the database is in use. */
+static size_t db_compact_threads(const GV_Database *db) {
     long n = gv_get_cpu_count();
+    if (!db->wal_replaying) n /= 2;
     return n > 0 ? (size_t)n : 1;
 }
 
 /** @brief Build a fresh index of the database's type over the compacted @p soa (old index untouched). */
 static int db_compact_build_index(GV_Database *db, GV_SoAStorage *soa, void **out_index,
                                   GV_KDNode **out_root) {
+    void *idx = NULL;
+    int rc = -1;
     *out_index = NULL;
     *out_root = NULL;
     switch (db->index_type) {
@@ -499,60 +678,40 @@ static int db_compact_build_index(GV_Database *db, GV_SoAStorage *soa, void **ou
         case GV_INDEX_TYPE_HNSW: {
             GV_HNSWConfig cfg;
             if (db->hnsw_index == NULL || gv_hnsw_get_config(db->hnsw_index, &cfg) != 0) return -1;
-            void *idx = gv_hnsw_create(db->dimension, &cfg, soa);
-            if (idx == NULL) return -1;
-            if (gv_hnsw_build_parallel(idx, db_compact_threads()) != 0) {
-                gv_hnsw_destroy(idx);
-                return -1;
-            }
-            *out_index = idx;
-            return 0;
+            idx = gv_hnsw_create(db->dimension, &cfg, soa);
+            rc = idx != NULL ? gv_hnsw_build_parallel(idx, db_compact_threads(db)) : -1;
+            break;
         }
         case GV_INDEX_TYPE_FLAT: {
             GV_FlatConfig cfg;
             if (flat_get_config(db->hnsw_index, &cfg) != 0) return -1;
-            *out_index = flat_create(db->dimension, &cfg, soa);
-            return *out_index != NULL ? 0 : -1;
+            idx = flat_create(db->dimension, &cfg, soa);
+            rc = idx != NULL ? 0 : -1;
+            break;
         }
         case GV_INDEX_TYPE_LSH: {
             GV_LSHConfig cfg;
             if (lsh_get_config(db->hnsw_index, &cfg) != 0) return -1;
-            void *idx = lsh_create(db->dimension, &cfg, soa);
-            if (idx == NULL) return -1;
-            if (lsh_index_storage_rows(idx) != 0) {
-                lsh_destroy(idx);
-                return -1;
-            }
-            *out_index = idx;
-            return 0;
+            idx = lsh_create(db->dimension, &cfg, soa);
+            rc = idx != NULL ? lsh_index_storage_rows(idx) : -1;
+            break;
         }
         case GV_INDEX_TYPE_RABITQ: {
             GV_RaBitQConfig cfg;
             if (rabitq_get_config(db->hnsw_index, &cfg) != 0) return -1;
-            void *idx = rabitq_create(db->dimension, &cfg, soa);
-            if (idx == NULL) return -1;
-            if (rabitq_index_storage_rows(idx) != 0) {
-                rabitq_destroy(idx);
-                return -1;
-            }
-            *out_index = idx;
-            return 0;
+            idx = rabitq_create(db->dimension, &cfg, soa);
+            rc = idx != NULL ? rabitq_index_storage_rows(idx) : -1;
+            break;
         }
         default:
             return -1;
     }
-}
-
-/** @brief Destroy an index of the database's type (pointer-based types only). */
-static void db_compact_destroy_typed(GV_IndexType type, void *index) {
-    if (index == NULL) return;
-    switch (type) {
-        case GV_INDEX_TYPE_HNSW:   gv_hnsw_destroy(index); break;
-        case GV_INDEX_TYPE_FLAT:   flat_destroy(index); break;
-        case GV_INDEX_TYPE_LSH:    lsh_destroy(index); break;
-        case GV_INDEX_TYPE_RABITQ: rabitq_destroy(index); break;
-        default: break;
+    if (rc != 0) {
+        db_index_free(db->index_type, idx);
+        return -1;
     }
+    *out_index = idx;
+    return 0;
 }
 
 int db_compact_supported(const GV_Database *db) {
@@ -570,112 +729,385 @@ int db_compact_supported(const GV_Database *db) {
     }
 }
 
-/** @brief Destroy the database's current (pre-compaction) index. */
-static void db_compact_destroy_index(GV_Database *db) {
-    if (db->index_type == GV_INDEX_TYPE_KDTREE) {
-        kdtree_destroy_recursive(db->root);
-        db->root = NULL;
-        return;
+/** One running compaction. */
+typedef struct {
+    GV_Database *db;
+    GV_Database *side;    /**< Rows, index and metadata index being built; only fields the index code reads are set. */
+    GV_SoAStorage *old;
+    GV_SoAWatch watch;
+    int held;             /**< The write lock is held, so rows are read without taking the read lock. */
+    uint8_t *dead;        /**< Tombstones when the compaction began. */
+    uint8_t *drop;        /**< Nonzero for rows that leave. */
+    size_t *to;           /**< New number of each row; for a leaving row, that of the next one kept. */
+    size_t rows, cap;     /**< Old rows covered by the two maps, and room in them. */
+    GV_IndexType type;
+} DbCompact;
+
+/** A row of the old storage, copied out under the lock. */
+typedef struct {
+    GV_Metadata *metadata;
+    uint64_t created, deleted_at, stamp;
+    int dead;
+} DbCompactRow;
+
+#define DB_COMPACT_BYTES ((size_t)1 << 20)
+#define DB_COMPACT_ROWS 256u
+#define DB_COMPACT_LAST 24u
+#define DB_COMPACT_ROUNDS 64
+
+/** @brief Extend the row maps to @p rows old rows, numbering those that stay after the ones known; 0 or -1. */
+static int db_compact_number(DbCompact *c, size_t rows, const uint8_t *drop) {
+    if (rows > c->cap) {
+        size_t cap = rows + rows / 8 + 4096;
+        uint8_t *d = (uint8_t *)gv_realloc(c->drop, cap);
+        if (d != NULL) c->drop = d;
+        size_t *t = (size_t *)gv_realloc(c->to, cap * sizeof(size_t));
+        if (t != NULL) c->to = t;
+        if (d == NULL || t == NULL) return -1;
+        c->cap = cap;
     }
-    db_compact_destroy_typed(db->index_type, db->hnsw_index);
-    db->hnsw_index = NULL;
+    size_t next = c->rows > 0 ? c->to[c->rows - 1] + (c->drop[c->rows - 1] == 0) : 0;
+    for (size_t i = c->rows; i < rows; ++i) {
+        c->drop[i] = drop != NULL && drop[i] != 0;
+        c->to[i] = next;
+        next += c->drop[i] == 0;
+    }
+    c->rows = rows;
+    return 0;
 }
 
-int db_compact_soa_storage_locked(GV_Database *db) {
-    if (db == NULL || db_row_store(db) == NULL) {
+static void db_compact_enter(const DbCompact *c) {
+    if (!c->held) db_maint_read_lock(c->db);
+}
+
+static void db_compact_leave(const DbCompact *c) {
+    if (!c->held) pthread_rwlock_unlock(&c->db->rwlock);
+}
+
+/** @brief Copy the current state of old row @p row; writers excluded. 0 or -1. */
+static int db_compact_read(const DbCompact *c, size_t row, float *vec, DbCompactRow *out) {
+    size_t off;
+    memcpy(vec, soa_storage_row(c->old, row), c->old->dimension * sizeof(float));
+    out->stamp = soa_storage_seg(c->old, row, &off)->insert_timestamps[off];
+    out->created = soa_storage_create_version(c->old, row);
+    out->deleted_at = soa_storage_delete_version(c->old, row);
+    out->dead = soa_storage_is_deleted(c->old, row) != 0;
+    return soa_storage_copy_metadata(c->old, row, &out->metadata);
+}
+
+/** @brief Append a copied row to the new rows; its metadata moves there. 0 or -1. */
+static int db_compact_append(DbCompact *c, const float *vec, DbCompactRow *r, size_t at) {
+    const char *few[32] = { NULL };
+    const char **kv = few;
+    size_t n = 0, slot = 0;
+    for (const GV_Metadata *m = r->metadata; m != NULL; m = m->next) n++;
+    if (n > 16 && (kv = (const char **)gv_alloc(2 * n * sizeof(*kv))) == NULL) return -1;
+    size_t i = 0;
+    for (const GV_Metadata *m = r->metadata; m != NULL; m = m->next, ++i) {
+        kv[i] = m->key;
+        kv[n + i] = m->value;
+    }
+    int rc = db_insert_locked(c->side, vec, c->side->dimension, kv, kv + n, n, &slot);
+    if (kv != few) gv_free(kv);
+    return rc == 0 && slot == at ? 0 : -1;
+}
+
+/** @brief Give new row @p at the vector and metadata a copied row changed to; 0 or -1. */
+static int db_compact_change(DbCompact *c, const float *vec, DbCompactRow *r, size_t at, unsigned what) {
+    GV_Database *side = c->side;
+    GV_SoAStorage *rows = side->soa_storage;
+    if ((what & GV_SOA_CHANGED_VECTOR) && db_index_update(side, at, vec, side->dimension) != 0) return -1;
+    if (!(what & GV_SOA_CHANGED_META)) return 0;
+    if (side->metadata_index != NULL &&
+        metadata_index_update(side->metadata_index, at, soa_storage_get_metadata(rows, at), r->metadata) != 0)
         return -1;
-    }
-    GV_SoAStorage *old = db_row_store(db);
-    if (old->deleted_count == 0) {
-        return 0;
-    }
-    if (!db_compact_supported(db)) {
-        return -1;
-    }
+    if (soa_storage_update_metadata(rows, at, r->metadata) != 0) return -1;
+    r->metadata = NULL;
+    gv_db_text_touch(side, at, NULL, 0);
+    return 0;
+}
 
-    size_t old_count = old->count;
-    size_t *index_map = (size_t *)gv_alloc((old_count ? old_count : 1) * sizeof(size_t));
-    if (index_map == NULL) return -1;
-
-    GV_SoAStorage *fresh = soa_storage_compact_copy(old, db, index_map);
-    void *new_index = NULL;
-    GV_KDNode *new_root = NULL;
-    GV_MetadataIndex *new_meta = NULL;
-    GV_PointIDMap *new_ids = NULL;
-    int ok = fresh != NULL && db_compact_build_index(db, fresh, &new_index, &new_root) == 0;
-
-    if (ok && db->metadata_index != NULL) {
-        new_meta = metadata_index_create();
-        ok = new_meta != NULL;
-        for (size_t i = 0; ok && i < fresh->count; ++i) {
-            for (GV_Metadata *m = soa_storage_get_metadata(fresh, i); m != NULL; m = m->next) {
-                if (metadata_index_add(new_meta, m->key, m->value, i) != 0) {
-                    ok = 0;
-                    break;
+/** @brief Bring the new rows up to the old state of @p n rows: those in @p list, or the ones from @p first on. 0 or -1. */
+static int db_compact_sync(DbCompact *c, const GV_SoAChange *list, size_t first, size_t n) {
+    size_t dim = c->old->dimension, batch = DB_COMPACT_BYTES / (dim * sizeof(float));
+    batch = batch < 1 ? 1 : batch > DB_COMPACT_ROWS ? DB_COMPACT_ROWS : batch;
+    if (batch > n) batch = n;
+    if (n == 0) return 0;
+    float *vec = (float *)gv_alloc(batch * dim * sizeof(float));
+    DbCompactRow *got = (DbCompactRow *)gv_calloc(batch, sizeof(*got));
+    int rc = vec != NULL && got != NULL ? 0 : -1;
+    for (size_t i = 0; rc == 0 && i < n; i += batch) {
+        size_t k = n - i < batch ? n - i : batch;
+        memset(got, 0, k * sizeof(*got));
+        db_compact_enter(c);
+        for (size_t j = 0; rc == 0 && j < k; ++j) {
+            size_t row = list != NULL ? list[i + j].row : first + i + j;
+            if (!c->drop[row]) rc = db_compact_read(c, row, vec + j * dim, &got[j]);
+        }
+        db_compact_leave(c);
+        for (size_t j = 0; j < k; ++j) {
+            size_t row = list != NULL ? list[i + j].row : first + i + j;
+            GV_SoAStorage *rows = c->side->soa_storage;
+            size_t at = c->to[row];
+            if (rc == 0 && !c->drop[row]) {
+                if (list == NULL) rc = db_compact_append(c, vec + j * dim, &got[j], at);
+                else if (!got[j].dead) rc = db_compact_change(c, vec + j * dim, &got[j], at, list[i + j].what);
+                if (rc == 0 && got[j].dead && soa_storage_is_deleted(rows, at) == 0)
+                    rc = db_delete_slot_locked(c->side, at);
+                if (rc == 0) {
+                    soa_storage_set_create_version(rows, at, got[j].created);
+                    soa_storage_set_delete_version(rows, at, got[j].deleted_at);
+                    (void)soa_storage_set_timestamp(rows, at, got[j].stamp);
                 }
             }
+            metadata_free(got[j].metadata);
         }
     }
-    if (ok && db->id_map != NULL && point_id_count(db->id_map) > 0) {
-        new_ids = point_id_create(point_id_count(db->id_map));
-        struct db_compact_id_remap_ctx ctx = { new_ids, index_map, old_count, 0 };
-        if (new_ids != NULL) point_id_iterate(db->id_map, db_compact_remap_id_cb, &ctx);
-        ok = new_ids != NULL && !ctx.failed;
-    }
+    gv_free(vec);
+    gv_free(got);
+    return rc;
+}
 
-    if (!ok) {
-        if (new_ids != NULL) point_id_destroy(new_ids);
-        if (new_meta != NULL) metadata_index_destroy(new_meta);
-        if (new_root != NULL) kdtree_destroy_recursive(new_root);
-        db_compact_destroy_typed(db->index_type, new_index);
-        if (fresh != NULL) soa_storage_destroy(fresh);
-        gv_free(index_map);
-        return -1;
+/** @brief Copy the rows that stay, a megabyte per hold of the read lock; 0 or -1. */
+static int db_compact_copy_rows(DbCompact *c, size_t rows) {
+    size_t batch = DB_COMPACT_BYTES / (c->old->dimension * sizeof(float)) + 1;
+    int rc = 0;
+    for (size_t i = 0; rc == 0 && i < rows; i += batch) {
+        size_t end = rows - i < batch ? rows : i + batch;
+        db_compact_enter(c);
+        rc = soa_storage_copy_kept(c->side->soa_storage, c->old, i, end, c->drop);
+        db_compact_leave(c);
     }
+    return gv_pf_damaged(c->old->pf) ? -1 : rc;
+}
 
-    GV_SoAStorage *old_db_soa = db->soa_storage;
-    db_compact_destroy_index(db);
-    db->root = new_root;
-    if (db->index_type != GV_INDEX_TYPE_KDTREE) db->hnsw_index = new_index;
-    db->soa_storage = fresh;
-    if (old_db_soa != NULL) soa_storage_destroy(old_db_soa);
-    if (new_meta != NULL) {
-        metadata_index_destroy(db->metadata_index);
-        db->metadata_index = new_meta;
+/** @brief Build the index and the metadata index over the copied rows; no lock needed. 0 or -1. */
+static int db_compact_index_rows(DbCompact *c) {
+    GV_Database *side = c->side;
+    if (db_compact_build_index(c->db, side->soa_storage, &side->hnsw_index, &side->root) != 0) return -1;
+    if (gv_db_text_fork(side, c->db) != 0) return -1;
+    if (c->db->metadata_index == NULL) return 0;
+    side->metadata_index = metadata_index_create();
+    if (side->metadata_index == NULL) return -1;
+    for (size_t i = 0; i < side->soa_storage->count; ++i) {
+        if (metadata_index_update(side->metadata_index, i, NULL, soa_storage_get_metadata(side->soa_storage, i)) != 0)
+            return -1;
     }
-    if (new_ids != NULL) {
-        point_id_destroy(db->id_map);
-        db->id_map = new_ids;
+    return 0;
+}
+
+/** @brief Apply what writers did since the last round, returning how many rows that was in @p done; 0 or -1. */
+static int db_compact_round(DbCompact *c, size_t *done) {
+    GV_SoAChange *list = NULL;
+    size_t n = 0, from = c->rows, slots = c->side->soa_storage->count;
+    db_compact_enter(c);
+    size_t to = c->old->count;
+    int rc = soa_watch_take(c->old, &c->watch, &list, &n);
+    db_compact_leave(c);
+    if (rc == 0) rc = db_compact_number(c, to, NULL);
+    if (rc == 0) rc = db_compact_sync(c, list, 0, n);
+    if (rc == 0) rc = db_compact_sync(c, NULL, from, to - from);
+    gv_free(list);
+    size_t added = c->side->soa_storage->count - slots;
+    if (rc == 0 && !c->held && added > 0 && c->type == GV_INDEX_TYPE_HNSW) {
+        size_t *ids = (size_t *)gv_alloc(added * sizeof(size_t));
+        for (size_t i = 0; ids != NULL && i < added; ++i) ids[i] = slots + i;
+        if (ids != NULL) (void)gv_hnsw_link_vectors(c->side->hnsw_index, ids, added, db_compact_threads(c->db));
+        gv_free(ids);
+        if (gv_hnsw_reserve(c->side->hnsw_index, added + 1024) != 0) rc = -1;
     }
-    if (db->tiered_storage != NULL &&
-        tiered_storage_remap(db->tiered_storage, index_map, old_count, fresh->count) != 0) {
-        GV_LOG_WARN("db_compact: tier state remap failed - tier history reset");
-        tiered_storage_destroy(db->tiered_storage);
-        db->tiered_storage = tiered_storage_create(fresh->count);
-        if (db->tiered_storage == NULL) db->tiering_enabled = 0;
-    }
-    gv_free(index_map);
+    *done = n + (to - from);
+    return rc;
+}
+
+/** @brief Log the renumbering; write lock held. 0 or -1 with the log unchanged. */
+static int db_compact_log(DbCompact *c, GV_WAL **owed, uint64_t *mark) {
+    GV_Database *db = c->db;
+    if (db->wal == NULL || db->wal_replaying) return 0;
+    int deferred = 0;
+    pthread_mutex_lock(&db->wal_mutex);
+    *mark = wal_mark(db->wal);
+    int rc = wal_append_compact(db->wal, c->drop, c->rows, &deferred);
+    if (rc == 0) __atomic_add_fetch(&db->total_wal_records, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&db->wal_mutex);
+    if (rc == 0 && deferred) *owed = db->wal;
+    return rc;
+}
+
+/** @brief Carry the tier history over to the new numbering; write lock held. */
+static void db_compact_tiers(DbCompact *c) {
+    GV_Database *db = c->db;
+    if (db->tiered_storage == NULL) return;
+    size_t fresh = c->side->soa_storage->count;
+    for (size_t i = 0; i < c->rows; ++i)
+        if (c->drop[i]) c->to[i] = (size_t)-1;
+    if (tiered_storage_remap(db->tiered_storage, c->to, c->rows, fresh) == 0) return;
+    GV_LOG_WARN("db_compact: tier state remap failed - tier history reset");
+    tiered_storage_destroy(db->tiered_storage);
+    db->tiered_storage = tiered_storage_create(fresh);
+    if (db->tiered_storage == NULL) db->tiering_enabled = 0;
+}
+
+/** @brief Trade the live rows and indexes for the new ones, leaving the old ones in the side database; write lock held. */
+static void db_compact_swap(DbCompact *c) {
+    GV_Database *db = c->db, *side = c->side;
+    GV_SoAStorage *rows = db->soa_storage;
+    void *index = db->hnsw_index;
+    GV_KDNode *root = db->root;
+    GV_MetadataIndex *meta = db->metadata_index;
+    soa_watch_end(c->old, &c->watch);
+    db->soa_storage = side->soa_storage;
+    db->hnsw_index = side->hnsw_index;
+    db->root = side->root;
+    if (side->metadata_index != NULL) db->metadata_index = side->metadata_index;
+    side->soa_storage = rows;
+    side->hnsw_index = index;
+    side->root = root;
+    side->metadata_index = side->metadata_index != NULL ? meta : NULL;
+    side->snapshot = db->snapshot;
+    db->snapshot = NULL;
+    gv_db_text_swap(db, side);
+    db_compact_tiers(c);
     db->generation += 1;
     __atomic_add_fetch(&db->compaction_epoch, 1, __ATOMIC_SEQ_CST);
     db_refresh_count(db);
+}
 
-    if (db->filepath != NULL && db_save_locked(db, db->filepath) != 0) {
-        GV_LOG_ERROR("db_compact: checkpoint after compaction failed - WAL rejects writes until the next save");
-        pthread_mutex_lock(&db->wal_mutex);
-        wal_poison(db->wal);
-        pthread_mutex_unlock(&db->wal_mutex);
-        return -1;
+/** @brief Apply the last changes, log the renumbering and swap, all under the write lock; 0 or -1 with nothing changed. */
+static int db_compact_commit(DbCompact *c, GV_WAL **owed) {
+    GV_Database *db = c->db;
+    size_t done;
+    uint64_t mark = 0;
+    int defer = db_set_hnsw_defer_link(1);
+    db_write_lock(db);
+    c->held = 1;
+    int rc = db_compact_round(c, &done);
+    if (rc == 0) rc = db_compact_log(c, owed, &mark);
+    if (rc == 0 && point_id_remap(db->id_map, c->drop, c->to, c->rows) != 0) {
+        rc = -1;
+        if (!db->wal_replaying) db_wal_undo_locked(db, mark);
+        *owed = NULL;
     }
-    if (db->filepath == NULL && db->wal != NULL) {
-        pthread_mutex_lock(&db->wal_mutex);
-        int trc = wal_truncate(db->wal);
-        pthread_mutex_unlock(&db->wal_mutex);
-        if (trc != 0) {
-            GV_LOG_ERROR("db_compact: WAL truncate after compaction failed - WAL now rejects writes");
-            return -1;
+    if (rc == 0) db_compact_swap(c);
+    else soa_watch_end(c->old, &c->watch);
+    pthread_rwlock_unlock(&db->rwlock);
+    c->held = 0;
+    (void)db_set_hnsw_defer_link(defer);
+    return rc;
+}
+
+/** @brief Free the rows and indexes the side database holds and @p c itself. */
+static void db_compact_free(DbCompact *c) {
+    GV_Database *side = c->side;
+    if (side != NULL) {
+        db_free_rows(side);
+        gv_free(side);
+    }
+    gv_free(c->dead);
+    gv_free(c->drop);
+    gv_free(c->to);
+}
+
+/** @brief Number the rows and start watching for changes to them; without @p drop every tombstone leaves. 0 or -1. */
+static int db_compact_begin(DbCompact *c, const uint8_t *drop) {
+    GV_Database *db = c->db;
+    size_t cap = 0, rows = 0;
+    int rc = 1;
+    while (rc > 0) {
+        gv_free(c->dead);
+        c->dead = (uint8_t *)gv_calloc(cap + 1, 1);
+        if (c->dead == NULL) return -1;
+        db_maint_read_lock(db);
+        c->old = db_row_store(db);
+        rows = c->old->count;
+        if (rows <= cap) {
+            rc = soa_watch_begin(c->old, &c->watch, 0);
+            soa_storage_copy_deleted(c->old, rows, c->dead);
         }
+        pthread_rwlock_unlock(&db->rwlock);
+        cap = rows + rows / 16 + 1024;
     }
+    return rc == 0 ? db_compact_number(c, rows, drop != NULL ? drop : c->dead) : -1;
+}
+
+/** @brief Tombstone the kept rows that were tombstones already when the compaction began; 0 or -1. */
+static int db_compact_bury(DbCompact *c) {
+    for (size_t i = 0; i < c->rows; ++i)
+        if (c->dead[i] && !c->drop[i] && db_delete_slot_locked(c->side, c->to[i]) != 0) return -1;
     return 0;
+}
+
+int db_compact_rows(GV_Database *db, const uint8_t *drop) {
+    if (!db_compact_supported(db)) return -1;
+    DbCompact c = {.db = db, .type = db->index_type};
+    GV_WAL *owed = NULL;
+    c.side = (GV_Database *)gv_calloc(1, sizeof(*c.side));
+    int rc = c.side != NULL ? db_compact_begin(&c, drop) : -1;
+    db_maint_step("compact-begun");
+    if (rc == 0) {
+        GV_Database *side = c.side;
+        size_t kept = c.rows > 0 ? c.to[c.rows - 1] + (c.drop[c.rows - 1] == 0) : 0;
+        side->dimension = db->dimension;
+        side->index_type = db->index_type;
+        side->soa_storage = soa_storage_create(c.old->dimension, kept + kept / 64 + 256);
+        if (side->soa_storage != NULL) soa_storage_bind_database(side->soa_storage, db);
+        rc = side->soa_storage != NULL && side->soa_storage->owner_db != NULL &&
+             gv_pf_verify_all(c.old->pf) == 0 ? db_compact_copy_rows(&c, c.rows) : -1;
+        db_maint_step("compact-copied");
+    }
+    if (rc == 0) rc = db_compact_index_rows(&c);
+    if (rc == 0) rc = db_compact_bury(&c);
+    db_maint_step("compact-built");
+    int defer = db_set_hnsw_defer_link(1);
+    size_t done = SIZE_MAX;
+    for (int r = 0; rc == 0 && done > DB_COMPACT_LAST && r < DB_COMPACT_ROUNDS; ++r) rc = db_compact_round(&c, &done);
+    (void)db_set_hnsw_defer_link(defer);
+    if (rc == 0) rc = point_id_remap_reserve(db->id_map);
+    db_maint_step("compact-caught-up");
+    if (rc == 0) {
+        rc = db_compact_commit(&c, &owed);
+    } else if (c.old != NULL) {
+        db_maint_read_lock(db);
+        soa_watch_end(c.old, &c.watch);
+        pthread_rwlock_unlock(&db->rwlock);
+    }
+    db_maint_step("compact-swapped");
+    if (rc == 0) {
+        if (db->wal_replaying && c.type == GV_INDEX_TYPE_HNSW) gv_hnsw_bulk_begin(db->hnsw_index);
+        if (db_wal_settle(owed) != 0) {
+            GV_LOG_ERROR("db_compact: WAL fsync failed - the log rejects writes until the next save");
+            rc = -1;
+        } else if (db->wal != NULL && !db->wal_replaying) {
+            __atomic_add_fetch(&db->log_compactions, 1, __ATOMIC_RELEASE);
+        }
+        if (!db->wal_replaying) db_link_resume(db);
+    } else {
+        GV_LOG_ERROR("db_compact: compaction given up, the database is unchanged");
+    }
+    db_compact_free(&c);
+    return rc;
+}
+
+/** @brief Compact when at least @p ratio of the rows are tombstones, then checkpoint; caller holds maint_mutex. 0 or -1. */
+static int db_compact_held(GV_Database *db, double ratio) {
+    pthread_rwlock_rdlock(&db->rwlock);
+    const GV_SoAStorage *rows = db_row_store(db);
+    int due = rows != NULL && rows->deleted_count > 0 && (double)rows->deleted_count >= ratio * (double)rows->count;
+    pthread_rwlock_unlock(&db->rwlock);
+    if (!due) return 0;
+    if (db_compact_rows(db, NULL) != 0) return -1;
+    if (db->filepath == NULL) return 0;
+    if (db_save_held(db, db->filepath) == 0) return 0;
+    GV_LOG_ERROR("db_compact: checkpoint after compaction failed - the log still describes every row");
+    return -1;
+}
+
+int db_compact_now(GV_Database *db) {
+    if (db == NULL || !db_compact_supported(db)) return -1;
+    pthread_mutex_lock(&db->maint_mutex);
+    int rc = db_compact_held(db, 0.0);
+    pthread_mutex_unlock(&db->maint_mutex);
+    return rc;
 }
 
 uint64_t db_compaction_epoch(const GV_Database *db) {
@@ -688,16 +1120,6 @@ int db_wal_failed(GV_Database *db) {
     int failed = db->wal != NULL && wal_is_failed(db->wal);
     pthread_rwlock_unlock(&db->rwlock);
     return failed;
-}
-
-static int db_compact_wal(GV_Database *db) {
-    if (db == NULL || db->wal == NULL || db->filepath == NULL) {
-        return 0;
-    }
-    if (wal_size(db->wal) < (uint64_t)db->wal_compaction_threshold) {
-        return 0;
-    }
-    return db_save_locked(db, db->filepath);
 }
 
 int db_value_store_enable(GV_Database *db, const char *path) {
@@ -727,41 +1149,44 @@ int db_value_store_gc(GV_Database *db) {
     return value_store_gc(db->value_store);
 }
 
+#define DB_MAINT_JOBS 64
+
+/** @brief Run IVFDISK posting maintenance, one job per hold of the write lock so queries and writes get in between. */
+static void db_compact_postings(GV_Database *db) {
+    GV_IVFDiskMaintenanceConfig cfg;
+    ivfdisk_maintenance_config_init(&cfg);
+    cfg.max_jobs_per_run = 1;
+    for (int job = 0; job < DB_MAINT_JOBS; ++job) {
+        GV_IVFDiskMaintenanceStats did = {0};
+        db_write_lock(db);
+        if (job == 0) ivfdisk_head_checkpoint_if_needed((GV_IVFDiskIndex *)db->hnsw_index);
+        int rc = ivfdisk_maintenance_run((GV_IVFDiskIndex *)db->hnsw_index, &cfg, &did);
+        pthread_rwlock_unlock(&db->rwlock);
+        if (rc != 0 || did.jobs_run == 0) break;
+    }
+}
+
 int db_compact(GV_Database *db) {
     if (db == NULL) {
         return -1;
     }
 
     size_t arena_mark = gv_tls_arena_mark();
+    pthread_mutex_lock(&db->maint_mutex);
+    int rc = db_compact_supported(db) ? db_compact_held(db, db->deleted_ratio_threshold) : 0;
+    pthread_mutex_unlock(&db->maint_mutex);
+    (void)db_wal_checkpoint_if_needed(db, db->wal_compaction_threshold);
 
-    pthread_rwlock_wrlock(&db->rwlock);
-
-    GV_SoAStorage *rows = db_row_store(db);
-    if (rows != NULL && db_compact_supported(db)) {
-        double deleted_ratio = (rows->count > 0) ?
-            (double)rows->deleted_count / (double)rows->count : 0.0;
-
-        if (deleted_ratio >= db->deleted_ratio_threshold) {
-            (void)db_compact_soa_storage_locked(db);
-        }
-    }
-
-    db_compact_wal(db);
-
-    if (db->index_type == GV_INDEX_TYPE_IVFDISK && db->hnsw_index != NULL) {
-        ivfdisk_head_checkpoint_if_needed((GV_IVFDiskIndex *)db->hnsw_index);
-        GV_IVFDiskMaintenanceConfig mcfg;
-        ivfdisk_maintenance_config_init(&mcfg);
-        ivfdisk_maintenance_run((GV_IVFDiskIndex *)db->hnsw_index, &mcfg, NULL);
-    }
+    if (db->index_type == GV_INDEX_TYPE_IVFDISK && db->hnsw_index != NULL) db_compact_postings(db);
 
     if (db->index_type == GV_INDEX_TYPE_DISKANN && db->hnsw_index != NULL) {
+        db_write_lock(db);
         diskann_consolidate((GV_DiskANNIndex *)db->hnsw_index);
+        pthread_rwlock_unlock(&db->rwlock);
     }
 
-    pthread_rwlock_unlock(&db->rwlock);
     gv_tls_arena_rewind(arena_mark);
-    return 0;
+    return rc;
 }
 
 static void *db_compaction_thread(void *arg) {

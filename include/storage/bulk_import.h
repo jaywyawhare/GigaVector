@@ -25,7 +25,7 @@ typedef struct {
  *
  * Each data row holds exactly @p db's dimension numeric columns, in order. If
  * @p id_column >= 0, that column is treated as a string primary key (added via
- * db_add_vector_with_id) and excluded from the vector.
+ * db_upsert_by_id, so importing a file twice leaves one row per id) and excluded from the vector.
  *
  * @param db         Target database.
  * @param path       CSV file path.
@@ -42,10 +42,13 @@ int db_import_csv(GV_Database *db, const char *path, char delimiter,
 /**
  * @brief Import vectors from a JSONL file (one JSON object per line).
  *
- * Each object must have a "vector" array (length = db dimension); optional
- * "id" (string) and a flat "metadata" object of string values are honoured.
+ * Each object needs a "vector" array of the database's dimension. An "id" (string or integer)
+ * keys the row and replaces a row already stored under it; without one, a "chunk_id" metadata
+ * value is the id, as written by db_export_json(). Metadata values are stored as text: numbers
+ * in the shortest form that reads back unchanged, true/false, arrays and objects as JSON; null is
+ * left out. A row whose id or metadata cannot be stored counts as an error and is not added.
  *
- * @return 0 on success, -1 on open/argument error or when the batch WAL fsync fails.
+ * @return 0 on success, -1 on open/read/argument error or when the batch WAL fsync fails.
  */
 int db_import_jsonl(GV_Database *db, const char *path, GV_ImportReport *out);
 

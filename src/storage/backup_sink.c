@@ -1,8 +1,6 @@
 #define _GNU_SOURCE
 #include "storage/backup_sink.h"
-#include "core/memory.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>

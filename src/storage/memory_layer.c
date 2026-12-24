@@ -100,6 +100,15 @@ void memory_layer_free_context_entity_names(char **names, size_t count) {
     gv_free(names);
 }
 
+/** @brief Add the entities and relations of @p text to the context graph, if there is one. */
+static void memory_ingest_context(GV_MemoryLayer *layer, const char *text) {
+    char **names = NULL;
+    size_t count = 0;
+    if (memory_layer_extract_context_entities(layer, text, &names, &count) == 0) {
+        memory_layer_free_context_entity_names(names, count);
+    }
+}
+
 int memory_layer_extract_context_entities(GV_MemoryLayer *layer, const char *text,
                                           char ***out_names, size_t *out_count) {
     if (layer == NULL || text == NULL || out_names == NULL || out_count == NULL) {
@@ -375,9 +384,20 @@ static int serialize_links(const GV_MemoryLink *links, size_t count, char **out)
     return 0;
 }
 
-/**
- * @brief Deserialize memory links from JSON string.
- */
+/** @brief Copy the quoted string at @p p to @p out unless it is @p cap bytes or longer; the position behind it. */
+static const char *read_link_string(const char *p, char *out, size_t cap) {
+    if (*p != '"') return p;
+    const char *start = ++p;
+    while (*p && *p != '"') p++;
+    size_t len = (size_t)(p - start);
+    if (len < cap) {
+        memcpy(out, start, len);
+        out[len] = '\0';
+    }
+    return p + 1;
+}
+
+/** @brief Deserialize memory links from JSON string. */
 static int deserialize_links(const char *serialized, GV_MemoryLink **out, size_t *count) {
     if (serialized == NULL || strlen(serialized) == 0 || serialized[0] != '[') {
         *out = NULL;
@@ -430,17 +450,7 @@ static int deserialize_links(const char *serialized, GV_MemoryLink **out, size_t
                 while (*p && *p == ' ') p++;
 
                 if (strncmp(key_start, "target", key_len) == 0 && key_len == 6) {
-                    if (*p == '"') {
-                        p++;
-                        const char *val_start = p;
-                        while (*p && *p != '"') p++;
-                        size_t val_len = p - val_start;
-                        if (val_len < sizeof(target)) {
-                            memcpy(target, val_start, val_len);
-                            target[val_len] = '\0';
-                        }
-                        p++;
-                    }
+                    p = read_link_string(p, target, sizeof(target));
                 } else if (strncmp(key_start, "type", key_len) == 0 && key_len == 4) {
                     type = (int)strtol(p, (char **)&p, 10);
                 } else if (strncmp(key_start, "strength", key_len) == 0 && key_len == 8) {
@@ -448,17 +458,7 @@ static int deserialize_links(const char *serialized, GV_MemoryLink **out, size_t
                 } else if (strncmp(key_start, "created", key_len) == 0 && key_len == 7) {
                     created = strtol(p, (char **)&p, 10);
                 } else if (strncmp(key_start, "reason", key_len) == 0 && key_len == 6) {
-                    if (*p == '"') {
-                        p++;
-                        const char *val_start = p;
-                        while (*p && *p != '"') p++;
-                        size_t val_len = p - val_start;
-                        if (val_len < sizeof(reason)) {
-                            memcpy(reason, val_start, val_len);
-                            reason[val_len] = '\0';
-                        }
-                        p++;
-                    }
+                    p = read_link_string(p, reason, sizeof(reason));
                 } else {
                     if (*p == '"') {
                         p++;
@@ -486,175 +486,74 @@ static int deserialize_links(const char *serialized, GV_MemoryLink **out, size_t
     return 0;
 }
 
+/** @brief Append a pair at @p *tail, taking over the heap string @p value; 0, or -1 with it freed. */
+static int memory_append_owned(GV_Metadata ***tail, const char *key, char *value) {
+    GV_Metadata *m = (GV_Metadata *)gv_calloc(1, sizeof(GV_Metadata));
+    char *k = gv_dup_cstr(key);
+    if (m == NULL || k == NULL || value == NULL) {
+        gv_free(m);
+        gv_free(k);
+        gv_free(value);
+        return -1;
+    }
+    m->key = k;
+    m->value = value;
+    **tail = m;
+    *tail = &m->next;
+    return 0;
+}
+
+/** @brief Append a copy of the pair at @p *tail; 0 or -1. */
+static int memory_append_pair(GV_Metadata ***tail, const char *key, const char *value) {
+    return memory_append_owned(tail, key, gv_dup_cstr(value));
+}
+
+/** @brief Append the decimal text of @p value at @p *tail; 0 or -1. */
+static int memory_append_int(GV_Metadata ***tail, const char *key, long long value) {
+    char text[32];
+    snprintf(text, sizeof(text), "%lld", value);
+    return memory_append_pair(tail, key, text);
+}
+
 static GV_Metadata *create_memory_metadata(const GV_MemoryMetadata *meta) {
     if (meta == NULL) {
         return NULL;
     }
-    
-    GV_Metadata *head = NULL;
-    GV_Metadata *tail = NULL;
-    
-    if (meta->memory_id) {
-        GV_Metadata *m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-        if (m == NULL) goto error;
-        m->key = gv_dup_cstr("memory_id");
-        m->value = gv_dup_cstr(meta->memory_id);
-        m->next = NULL;
-        head = tail = m;
-    }
-    
-    char type_str[32];
-    snprintf(type_str, sizeof(type_str), "%d", (int)meta->memory_type);
-    GV_Metadata *m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-    if (m == NULL) goto error;
-    m->key = gv_dup_cstr("memory_type");
-    m->value = gv_dup_cstr(type_str);
-    m->next = NULL;
-    if (head == NULL) {
-        head = tail = m;
-    } else {
-        tail->next = m;
-        tail = m;
-    }
-    
-    if (meta->source) {
-        m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-        if (m == NULL) goto error;
-        m->key = gv_dup_cstr("source");
-        m->value = gv_dup_cstr(meta->source);
-        m->next = NULL;
-        tail->next = m;
-        tail = m;
-    }
-    
-    char timestamp_str[64];
-    snprintf(timestamp_str, sizeof(timestamp_str), "%ld", (long)meta->timestamp);
-    m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-    if (m == NULL) goto error;
-    m->key = gv_dup_cstr("timestamp");
-    m->value = gv_dup_cstr(timestamp_str);
-    m->next = NULL;
-    tail->next = m;
-    tail = m;
-    
-    char importance_str[32];
-    gv_snprintf_c(importance_str, sizeof(importance_str), "%.6f", meta->importance_score);
-    m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-    if (m == NULL) goto error;
-    m->key = gv_dup_cstr("importance_score");
-    m->value = gv_dup_cstr(importance_str);
-    m->next = NULL;
-    tail->next = m;
-    tail = m;
-    
-    if (meta->extraction_metadata) {
-        m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-        if (m == NULL) goto error;
-        m->key = gv_dup_cstr("extraction_metadata");
-        m->value = gv_dup_cstr(meta->extraction_metadata);
-        m->next = NULL;
-        tail->next = m;
-        tail = m;
-    }
-    
-    char consolidated_str[8];
-    snprintf(consolidated_str, sizeof(consolidated_str), "%d", meta->consolidated);
-    m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-    if (m == NULL) goto error;
-    m->key = gv_dup_cstr("consolidated");
-    m->value = gv_dup_cstr(consolidated_str);
-    m->next = NULL;
-    tail->next = m;
-    tail = m;
-    
-    if (meta->related_count > 0) {
-        char *related_str = NULL;
-        if (serialize_related_ids(meta->related_memory_ids, meta->related_count, &related_str) == 0 && related_str) {
-            m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-            if (m == NULL) {
-                gv_free(related_str);
-                goto error;
-            }
-            m->key = gv_dup_cstr("related_memories");
-            m->value = related_str;
-            m->next = NULL;
-            tail->next = m;
-            tail = m;
-        }
+
+    GV_Metadata *head = NULL, **tail = &head;
+    char importance[32];
+    gv_snprintf_c(importance, sizeof(importance), "%.6f", meta->importance_score);
+    if ((meta->memory_id && memory_append_pair(&tail, "memory_id", meta->memory_id) != 0) ||
+        memory_append_int(&tail, "memory_type", meta->memory_type) != 0 ||
+        (meta->source && memory_append_pair(&tail, "source", meta->source) != 0) ||
+        memory_append_int(&tail, "timestamp", (long)meta->timestamp) != 0 ||
+        memory_append_pair(&tail, "importance_score", importance) != 0 ||
+        (meta->extraction_metadata &&
+         memory_append_pair(&tail, "extraction_metadata", meta->extraction_metadata) != 0) ||
+        memory_append_int(&tail, "consolidated", meta->consolidated) != 0) {
+        goto error;
     }
 
-    {
-        char *links_str = NULL;
-        if (meta->link_count > 0 && meta->links != NULL) {
-            serialize_links(meta->links, meta->link_count, &links_str);
-        }
-        if (links_str == NULL) {
-            links_str = gv_dup_cstr("[]");
-        }
-        if (links_str != NULL) {
-            m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-            if (m == NULL) {
-                gv_free(links_str);
-                goto error;
-            }
-            m->key = gv_dup_cstr("memory_links");
-            m->value = links_str;
-            m->next = NULL;
-            tail->next = m;
-            tail = m;
-        }
+    char *related = NULL;
+    if (meta->related_count > 0 &&
+        serialize_related_ids(meta->related_memory_ids, meta->related_count, &related) == 0 && related != NULL &&
+        memory_append_owned(&tail, "related_memories", related) != 0) {
+        goto error;
     }
-
-    if (meta->valid_from > 0) {
-        char valid_from_str[64];
-        snprintf(valid_from_str, sizeof(valid_from_str), "%ld", (long)meta->valid_from);
-        m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-        if (m == NULL) goto error;
-        m->key = gv_dup_cstr("valid_from");
-        m->value = gv_dup_cstr(valid_from_str);
-        m->next = NULL;
-        tail->next = m;
-        tail = m;
+    char *links = NULL;
+    (void)serialize_links(meta->links, meta->link_count, &links);
+    if (links == NULL) {
+        links = gv_dup_cstr("[]");
     }
-
-    if (meta->valid_to > 0) {
-        char valid_to_str[64];
-        snprintf(valid_to_str, sizeof(valid_to_str), "%ld", (long)meta->valid_to);
-        m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-        if (m == NULL) goto error;
-        m->key = gv_dup_cstr("valid_to");
-        m->value = gv_dup_cstr(valid_to_str);
-        m->next = NULL;
-        tail->next = m;
-        tail = m;
+    if (memory_append_owned(&tail, "memory_links", links) != 0 ||
+        (meta->valid_from > 0 && memory_append_int(&tail, "valid_from", (long)meta->valid_from) != 0) ||
+        (meta->valid_to > 0 && memory_append_int(&tail, "valid_to", (long)meta->valid_to) != 0) ||
+        (meta->access_count > 0 && memory_append_int(&tail, "access_count", meta->access_count) != 0) ||
+        (meta->last_accessed > 0 && memory_append_int(&tail, "last_accessed", (long)meta->last_accessed) != 0)) {
+        goto error;
     }
-
-    if (meta->access_count > 0) {
-        char access_count_str[32];
-        snprintf(access_count_str, sizeof(access_count_str), "%u", meta->access_count);
-        m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-        if (m == NULL) goto error;
-        m->key = gv_dup_cstr("access_count");
-        m->value = gv_dup_cstr(access_count_str);
-        m->next = NULL;
-        tail->next = m;
-        tail = m;
-    }
-
-    if (meta->last_accessed > 0) {
-        char last_accessed_str[64];
-        snprintf(last_accessed_str, sizeof(last_accessed_str), "%ld", (long)meta->last_accessed);
-        m = (GV_Metadata *)gv_alloc(sizeof(GV_Metadata));
-        if (m == NULL) goto error;
-        m->key = gv_dup_cstr("last_accessed");
-        m->value = gv_dup_cstr(last_accessed_str);
-        m->next = NULL;
-        tail->next = m;
-        tail = m;
-    }
-
     return head;
-    
+
 error:
     metadata_free(head);
     return NULL;
@@ -700,6 +599,30 @@ static int parse_memory_metadata(const GV_Metadata *meta_list, GV_MemoryMetadata
     }
 
     return 0;
+}
+
+/** @brief Copy the content, id and parsed metadata of @p vec into @p out; fields it lacks stay as they are. */
+static void memory_fill_result(const GV_Vector *vec, GV_MemoryResult *out) {
+    const char *content = vector_get_metadata(vec, "content");
+    const char *memory_id = vector_get_metadata(vec, "memory_id");
+    if (content) out->content = gv_dup_cstr(content);
+    if (memory_id) out->memory_id = gv_dup_cstr(memory_id);
+    GV_MemoryMetadata *meta = (GV_MemoryMetadata *)gv_calloc(1, sizeof(GV_MemoryMetadata));
+    if (meta != NULL) {
+        parse_memory_metadata(vec->metadata, meta);
+        out->metadata = meta;
+    }
+}
+
+/** @brief Vector search limited to a memory type (>= 0) and source (non-NULL); as db_search. */
+static int memory_search_rows(GV_MemoryLayer *layer, const float *query, size_t k, GV_SearchResult *results,
+                              GV_DistanceType distance_type, int memory_type, const char *source) {
+    char by_type[48] = "", by_source[256] = "", filter_expr[512];
+    if (memory_type >= 0) snprintf(by_type, sizeof(by_type), "memory_type == \"%d\"", memory_type);
+    if (source != NULL) snprintf(by_source, sizeof(by_source), "source == \"%s\"", source);
+    snprintf(filter_expr, sizeof(filter_expr), "%s%s%s", by_type, by_type[0] && by_source[0] ? " AND " : "", by_source);
+    return filter_expr[0] ? db_search_with_filter_expr(layer->db, query, k, results, distance_type, filter_expr)
+                          : db_search(layer->db, query, k, results, distance_type);
 }
 
 GV_MemoryLayerConfig memory_layer_config_default(void) {
@@ -878,36 +801,10 @@ char *memory_add_opts(GV_MemoryLayer *layer, const char *content,
 
     metadata_free(meta_list);
 
-    if (ingest_context && layer->config.enable_context_graph && layer->context_graph != NULL) {
-        char **entity_names = NULL;
-        size_t entity_name_count = 0;
-        if (memory_layer_extract_context_entities(layer, content,
-                                                  &entity_names,
-                                                  &entity_name_count) == 0) {
-            memory_layer_free_context_entity_names(entity_names, entity_name_count);
-        }
-    }
+    if (ingest_context) memory_ingest_context(layer, content);
 
     pthread_mutex_unlock(&layer->mutex);
     return memory_id;
-}
-
-/**
- * @brief Free the owned result vectors returned by db_search.
- *
- * db_search fills each GV_SearchResult with a freshly heap-allocated vector
- * copy (via vector_create_from_data) that the caller must destroy. This does
- * NOT free the results array itself.
- */
-static void memory_free_result_vectors(GV_SearchResult *results, int count) {
-    if (results == NULL || count <= 0) {
-        return;
-    }
-    for (int i = 0; i < count; i++) {
-        if (results[i].vector != NULL) {
-            vector_destroy((GV_Vector *)results[i].vector);
-        }
-    }
 }
 
 int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
@@ -938,7 +835,7 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
     GV_MemoryResult *temp_results = (GV_MemoryResult *)gv_calloc(count, sizeof(GV_MemoryResult));
 
     if (contexts == NULL || importance_results == NULL || temp_results == NULL) {
-        memory_free_result_vectors(search_results, fetched);
+        gv_search_results_free(search_results, (size_t)fetched);
         gv_free(search_results);
         gv_free(contexts);
         gv_free(importance_results);
@@ -956,17 +853,12 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
 
         const GV_Vector *vec = search_results[i].vector;
         if (vec != NULL && vec->metadata != NULL) {
-            const char *content = vector_get_metadata(vec, "content");
-            const char *mem_id = vector_get_metadata(vec, "memory_id");
             const char *timestamp_str = vector_get_metadata(vec, "timestamp");
 
-            if (content) {
-                temp_results[i].content = gv_dup_cstr(content);
+            memory_fill_result(vec, &temp_results[i]);
+            if (temp_results[i].content) {
                 contexts[i].content = temp_results[i].content;
-                contexts[i].content_length = strlen(content);
-            }
-            if (mem_id) {
-                temp_results[i].memory_id = gv_dup_cstr(mem_id);
+                contexts[i].content_length = strlen(temp_results[i].content);
             }
 
             contexts[i].current_time = current_time;
@@ -974,12 +866,6 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
                 contexts[i].creation_time = (time_t)strtol(timestamp_str, NULL, 10);
             }
             contexts[i].semantic_similarity = similarity;
-
-            GV_MemoryMetadata *meta = (GV_MemoryMetadata *)gv_alloc(sizeof(GV_MemoryMetadata));
-            if (meta != NULL) {
-                parse_memory_metadata(vec->metadata, meta);
-                temp_results[i].metadata = meta;
-            }
         }
 
         temp_results[i].related = NULL;
@@ -1026,7 +912,7 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
         count = (int)out_count;
     }
 
-    memory_free_result_vectors(search_results, fetched);
+    gv_search_results_free(search_results, (size_t)fetched);
     gv_free(search_results);
     gv_free(contexts);
     gv_free(importance_results);
@@ -1052,17 +938,7 @@ int memory_get(GV_MemoryLayer *layer, const char *memory_id,
     result->distance = 0.0f;
     result->relevance_score = 1.0f;
 
-    const char *content = vector_get_metadata(&vec, "content");
-    if (content) {
-        result->content = gv_dup_cstr(content);
-    }
-    result->memory_id = gv_dup_cstr(memory_id);
-
-    GV_MemoryMetadata *meta = (GV_MemoryMetadata *)gv_alloc(sizeof(GV_MemoryMetadata));
-    if (meta != NULL) {
-        parse_memory_metadata(vec.metadata, meta);
-        result->metadata = meta;
-    }
+    memory_fill_result(&vec, result);
     pthread_rwlock_unlock(&db->rwlock);
 
     result->related = NULL;
@@ -1161,6 +1037,35 @@ void memory_metadata_free(GV_MemoryMetadata *metadata) {
     }
 }
 
+/** @brief Add @p count candidates from @p source and free them; their ids (NULL for a failed add), or NULL without memory. */
+static char **memory_store_candidates(GV_MemoryLayer *layer, GV_MemoryCandidate *candidates, size_t count,
+                                      const char *source, float **embeddings, size_t *memory_count) {
+    *memory_count = 0;
+    char **memory_ids = (char **)gv_alloc(count * sizeof(char *));
+    if (memory_ids == NULL) {
+        return NULL;
+    }
+    *embeddings = (float *)gv_alloc(count * layer->db->dimension * sizeof(float));
+    if (*embeddings == NULL) {
+        gv_free(memory_ids);
+        return NULL;
+    }
+    for (size_t i = 0; i < count; i++) {
+        GV_MemoryMetadata meta;
+        memset(&meta, 0, sizeof(meta));
+        meta.memory_type = candidates[i].memory_type;
+        meta.importance_score = candidates[i].importance_score;
+        meta.source = source ? gv_dup_cstr(source) : NULL;
+        meta.timestamp = time(NULL);
+        memory_ids[i] = memory_add(layer, candidates[i].content,
+                                   &(*embeddings)[i * layer->db->dimension], &meta, NULL);
+        memory_metadata_free(&meta);
+        memory_candidate_free(&candidates[i]);
+    }
+    *memory_count = count;
+    return memory_ids;
+}
+
 char **memory_extract_from_conversation(GV_MemoryLayer *layer,
                                              const char *conversation,
                                              const char *conversation_id,
@@ -1193,68 +1098,8 @@ char **memory_extract_from_conversation(GV_MemoryLayer *layer,
         return NULL;
     }
     
-    char **memory_ids = (char **)gv_alloc(actual_count * sizeof(char *));
-    if (memory_ids == NULL) {
-        *memory_count = 0;
-        return NULL;
-    }
-    
-    *embeddings = (float *)gv_alloc(actual_count * layer->db->dimension * sizeof(float));
-    if (*embeddings == NULL) {
-        gv_free(memory_ids);
-        *memory_count = 0;
-        return NULL;
-    }
-    
-    if (layer->config.enable_context_graph && layer->context_graph != NULL) {
-        GV_GraphEntity *entities = NULL;
-        size_t entity_count = 0;
-        GV_GraphRelationship *relationships = NULL;
-        size_t relationship_count = 0;
-        
-        if (context_graph_extract((GV_ContextGraph *)layer->context_graph, conversation,
-                                     NULL, NULL, NULL,
-                                     &entities, &entity_count,
-                                     &relationships, &relationship_count) == 0) {
-            if (entity_count > 0) {
-                context_graph_add_entities((GV_ContextGraph *)layer->context_graph,
-                                             entities, entity_count);
-            }
-            if (relationship_count > 0) {
-                context_graph_add_relationships((GV_ContextGraph *)layer->context_graph,
-                                                   relationships, relationship_count);
-            }
-            
-            for (size_t j = 0; j < entity_count; j++) {
-                graph_entity_free(&entities[j]);
-            }
-            gv_free(entities);
-            for (size_t j = 0; j < relationship_count; j++) {
-                graph_relationship_free(&relationships[j]);
-            }
-            gv_free(relationships);
-        }
-    }
-    
-    for (size_t i = 0; i < actual_count; i++) {
-        GV_MemoryMetadata meta;
-        memset(&meta, 0, sizeof(meta));
-        meta.memory_type = candidates[i].memory_type;
-        meta.importance_score = candidates[i].importance_score;
-        meta.source = conversation_id ? gv_dup_cstr(conversation_id) : NULL;
-        meta.timestamp = time(NULL);
-        meta.consolidated = 0;
-        
-        char *mem_id = memory_add(layer, candidates[i].content,
-                                      &(*embeddings)[i * layer->db->dimension], &meta, NULL);
-        memory_ids[i] = mem_id;
-        
-        memory_metadata_free(&meta);
-        memory_candidate_free(&candidates[i]);
-    }
-    
-    *memory_count = actual_count;
-    return memory_ids;
+    memory_ingest_context(layer, conversation);
+    return memory_store_candidates(layer, candidates, actual_count, conversation_id, embeddings, memory_count);
 }
 
 char **memory_extract_from_text(GV_MemoryLayer *layer,
@@ -1279,38 +1124,7 @@ char **memory_extract_from_text(GV_MemoryLayer *layer,
         return NULL;
     }
     
-    char **memory_ids = (char **)gv_alloc(actual_count * sizeof(char *));
-    if (memory_ids == NULL) {
-        *memory_count = 0;
-        return NULL;
-    }
-    
-    *embeddings = (float *)gv_alloc(actual_count * layer->db->dimension * sizeof(float));
-    if (*embeddings == NULL) {
-        gv_free(memory_ids);
-        *memory_count = 0;
-        return NULL;
-    }
-    
-    for (size_t i = 0; i < actual_count; i++) {
-        GV_MemoryMetadata meta;
-        memset(&meta, 0, sizeof(meta));
-        meta.memory_type = candidates[i].memory_type;
-        meta.importance_score = candidates[i].importance_score;
-        meta.source = source ? gv_dup_cstr(source) : NULL;
-        meta.timestamp = time(NULL);
-        meta.consolidated = 0;
-        
-        char *mem_id = memory_add(layer, candidates[i].content,
-                                      &(*embeddings)[i * layer->db->dimension], &meta, NULL);
-        memory_ids[i] = mem_id;
-        
-        memory_metadata_free(&meta);
-        memory_candidate_free(&candidates[i]);
-    }
-    
-    *memory_count = actual_count;
-    return memory_ids;
+    return memory_store_candidates(layer, candidates, actual_count, source, embeddings, memory_count);
 }
 
 int memory_consolidate(GV_MemoryLayer *layer, double threshold, int strategy) {
@@ -1353,39 +1167,12 @@ int memory_search_filtered(GV_MemoryLayer *layer, const float *query_embedding,
         return -1;
     }
     
-    char filter_expr[512] = {0};
-    int has_filter = 0;
-    
-    if (memory_type >= 0) {
-        snprintf(filter_expr, sizeof(filter_expr), "memory_type == \"%d\"", memory_type);
-        has_filter = 1;
-    }
-    
-    if (source != NULL) {
-        size_t used = strlen(filter_expr);
-        if (has_filter) {
-            strncat(filter_expr, " AND ", sizeof(filter_expr) - used - 1);
-            used += 5;
-        }
-        char source_filter[256];
-        snprintf(source_filter, sizeof(source_filter), "source == \"%s\"", source);
-        strncat(filter_expr, source_filter, sizeof(filter_expr) - used - 1);
-        has_filter = 1;
-    }
-
     GV_SearchResult *search_results = (GV_SearchResult *)gv_alloc(k * sizeof(GV_SearchResult));
     if (search_results == NULL) {
         return -1;
     }
     
-    int count;
-    if (has_filter) {
-        count = db_search_with_filter_expr(layer->db, query_embedding, k, search_results,
-                                               distance_type, filter_expr);
-    } else {
-        count = db_search(layer->db, query_embedding, k, search_results, distance_type);
-    }
-    
+    int count = memory_search_rows(layer, query_embedding, k, search_results, distance_type, memory_type, source);
     if (count < 0) {
         gv_free(search_results);
         return -1;
@@ -1413,29 +1200,14 @@ int memory_search_filtered(GV_MemoryLayer *layer, const float *query_embedding,
             results[valid_count].relevance_score = 0.0f;
         }
         
-        const char *content = vector_get_metadata(vec, "content");
-        const char *mem_id = vector_get_metadata(vec, "memory_id");
-        
-        if (content) {
-            results[valid_count].content = gv_dup_cstr(content);
-        }
-        if (mem_id) {
-            results[valid_count].memory_id = gv_dup_cstr(mem_id);
-        }
-        
-        GV_MemoryMetadata *meta = (GV_MemoryMetadata *)gv_alloc(sizeof(GV_MemoryMetadata));
-        if (meta != NULL) {
-            parse_memory_metadata(vec->metadata, meta);
-            results[valid_count].metadata = meta;
-        }
-        
+        memory_fill_result(vec, &results[valid_count]);
         results[valid_count].related = NULL;
         results[valid_count].related_count = 0;
 
         valid_count++;
     }
 
-    memory_free_result_vectors(search_results, count);
+    gv_search_results_free(search_results, (size_t)count);
     gv_free(search_results);
     return (int)valid_count;
 }
@@ -1564,34 +1336,8 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
         return -1;
     }
 
-    char filter_expr[512] = {0};
-    int has_filter = 0;
-
-    if (opts.memory_type >= 0) {
-        snprintf(filter_expr, sizeof(filter_expr), "memory_type == \"%d\"", opts.memory_type);
-        has_filter = 1;
-    }
-
-    if (opts.source != NULL) {
-        size_t used = strlen(filter_expr);
-        if (has_filter) {
-            strncat(filter_expr, " AND ", sizeof(filter_expr) - used - 1);
-            used += 5;
-        }
-        char source_filter[256];
-        snprintf(source_filter, sizeof(source_filter), "source == \"%s\"", opts.source);
-        strncat(filter_expr, source_filter, sizeof(filter_expr) - used - 1);
-        has_filter = 1;
-    }
-
-    int count;
-    if (has_filter) {
-        count = db_search_with_filter_expr(layer->db, query_embedding, fetch_k,
-                                               search_results, distance_type, filter_expr);
-    } else {
-        count = db_search(layer->db, query_embedding, fetch_k, search_results, distance_type);
-    }
-
+    int count = memory_search_rows(layer, query_embedding, fetch_k, search_results, distance_type,
+                                   opts.memory_type, opts.source);
     if (count < 0) {
         gv_free(search_results);
         return -1;
@@ -1603,7 +1349,7 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
     float *combined_scores = (float *)gv_calloc(count, sizeof(float));
 
     if (contexts == NULL || importance_results == NULL || temp_results == NULL || combined_scores == NULL) {
-        memory_free_result_vectors(search_results, count);
+        gv_search_results_free(search_results, (size_t)count);
         gv_free(search_results);
         gv_free(contexts);
         gv_free(importance_results);
@@ -1640,8 +1386,6 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
         if (valid_to_str) {
             time_t vt = (time_t)strtol(valid_to_str, NULL, 10);
             if (opts.min_timestamp > 0 && vt > 0 && vt < opts.min_timestamp) continue;
-            if (opts.max_timestamp > 0 && vt > 0 && vt < opts.max_timestamp) {
-            }
         }
 
         if (opts.min_timestamp > 0 && creation_time < opts.min_timestamp) continue;
@@ -1655,28 +1399,18 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
                                                     current_time, opts.temporal_weight);
         temp_results[valid_count].relevance_score = blended_score;
 
-        const char *content = vector_get_metadata(vec, "content");
-        const char *mem_id = vector_get_metadata(vec, "memory_id");
-
-        if (content) {
-            temp_results[valid_count].content = gv_dup_cstr(content);
+        memory_fill_result(vec, &temp_results[valid_count]);
+        if (temp_results[valid_count].content) {
             contexts[valid_count].content = temp_results[valid_count].content;
-            contexts[valid_count].content_length = strlen(content);
-        }
-        if (mem_id) {
-            temp_results[valid_count].memory_id = gv_dup_cstr(mem_id);
+            contexts[valid_count].content_length = strlen(temp_results[valid_count].content);
         }
 
         contexts[valid_count].current_time = current_time;
         contexts[valid_count].creation_time = creation_time;
         contexts[valid_count].semantic_similarity = semantic_score;
 
-        GV_MemoryMetadata *meta = (GV_MemoryMetadata *)gv_alloc(sizeof(GV_MemoryMetadata));
+        const GV_MemoryMetadata *meta = temp_results[valid_count].metadata;
         if (meta != NULL) {
-            memset(meta, 0, sizeof(GV_MemoryMetadata));
-            parse_memory_metadata(vec->metadata, meta);
-            temp_results[valid_count].metadata = meta;
-
             contexts[valid_count].relationship_count = meta->link_count;
             contexts[valid_count].incoming_links = meta->link_count / 2;
             contexts[valid_count].outgoing_links = meta->link_count - contexts[valid_count].incoming_links;
@@ -1688,7 +1422,7 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
         valid_count++;
     }
 
-    memory_free_result_vectors(search_results, count);
+    gv_search_results_free(search_results, (size_t)count);
     gv_free(search_results);
 
     if (valid_count == 0) {

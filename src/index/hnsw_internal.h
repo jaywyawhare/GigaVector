@@ -10,6 +10,7 @@
 #include "search/distance.h"
 #include "specialized/binary_quant.h"
 #include "storage/soa_storage.h"
+#include "hnsw_sketch.h"
 
 typedef struct {
     size_t vector_index;
@@ -18,7 +19,10 @@ typedef struct {
     size_t level;
     int deleted;
     uint8_t link_state;
+    uint8_t moved;         /**< 1 when the vector changed while pending, after a bulk job may have read it; GV_HNSW_LEFT_OUT when a job cannot link it. */
 } GV_HNSWNode;
+
+#define GV_HNSW_LEFT_OUT 2u
 
 enum {
     GV_HNSW_LINKED = 0,
@@ -52,6 +56,8 @@ typedef struct {
     size_t aux_cap;
     float *sqq;
     size_t sqq_cap;
+    uint64_t *pass;      /**< Bit per storage row a filtered query allows. */
+    size_t pass_cap;
 } GV_HNSWScratch;
 
 typedef struct {
@@ -83,6 +89,7 @@ typedef struct {
 
     size_t *node_of_vec;
     size_t node_of_vec_cap;
+    size_t in_order;       /**< Leading nodes seen to hold the storage row of their own number. */
 
     GV_HNSWStripe *link_mu;
     pthread_mutex_t ep_mu;
@@ -97,7 +104,43 @@ typedef struct {
     float *sq_inv;         /**< Per-dimension codes per unit (0 for a constant dimension). */
     float *sq_w;           /**< Per-dimension squared code step. */
     GV_SQ8Kernel sq_kernel;
+    float sq_step2;        /**< Squared code step shared by every dimension; 0 when steps differ. */
+    float sq_noise;        /**< Squared distances below this are too short for codes to order. */
+    GV_SQ8IntKernel sq_int; /**< Code-to-code kernel used when sq_step2 is set. */
+    GV_HNSWSketch *tail;   /**< One-bit sketches of the unlinked tail; NULL while the tail is short. */
+    int tail_busy;         /**< Set while a thread extends the sketches of @c tail. */
+    int bulk;              /**< Set between gv_hnsw_bulk_begin and _end: codes and sketches are left for the end. */
+    size_t bulk_from;      /**< Node count when the bulk began. */
+    GV_PageFile *pf;       /**< Snapshot backing nb_region, sq_region and the vectors, or NULL. */
+    GV_PfRegion nb_region; /**< Mapping neighbors points at, or empty. */
+    GV_PfRegion sq_region; /**< Mapping sq points at, or empty. */
+    size_t pf_sq_nodes;    /**< Nodes whose codes came from pf and are verified on first use. */
+    uint64_t pf_sq_off;    /**< File offset of node 0's code in pf. */
 } GV_HNSWIndex;
+
+/** @brief Make @p nb, holding @p slots links, the link array of @p ix and release the old one, mapped or not. */
+void gv_hnsw_replace_neighbors(GV_HNSWIndex *ix, int32_t *nb, size_t slots);
+
+/** @brief Re-select @p from's links at @p level out of its current ones and the @p n distinct nodes of @p cand; shared access. */
+void gv_hnsw_offer_links(GV_HNSWIndex *ix, size_t from, size_t level, const size_t *cand, size_t n);
+
+/** @brief Add from->to when present or more than @p keep slots are free; shared access. */
+void gv_hnsw_fill_link(GV_HNSWIndex *ix, size_t from, size_t to, size_t level, size_t keep);
+
+/** @brief Add from->to at @p level, in place of the last link when the list is full; shared access. */
+void gv_hnsw_force_link(GV_HNSWIndex *ix, size_t from, size_t to, size_t level);
+
+/** @brief Replace @p old (-1 for a free slot) in slot @p slot of @p from's level-0 list by @p to; 1 when it was still there. Shared access. */
+int gv_hnsw_swap_link(GV_HNSWIndex *ix, size_t from, size_t slot, int32_t old, size_t to);
+
+/** @brief Make live @p node the entry point if it is on a higher level than the current one; shared access. */
+void gv_hnsw_raise_entry(GV_HNSWIndex *ix, size_t node);
+
+/** @brief Mark pending @p node linked if it has links and its vector was not changed meanwhile; shared access. */
+void gv_hnsw_publish(GV_HNSWIndex *ix, size_t node);
+
+/** @brief Raise the link watermark past every linked node. */
+void gv_hnsw_floor_settle(GV_HNSWIndex *ix);
 
 static inline int32_t *gv_hnsw_nb_begin(const GV_HNSWIndex *index, size_t node_idx, size_t level) {
     return index->neighbors + index->offsets[node_idx] + index->cum_nb_per_level[level];
@@ -125,6 +168,18 @@ static inline size_t gv_hnsw_max_nb(const GV_HNSWIndex *index, size_t level) {
     return (level == 0) ? 2 * index->M : index->M;
 }
 
+/** @brief 1 once @p node is linked, with its links visible to this thread. */
+static inline int gv_hnsw_linked(const GV_HNSWIndex *index, size_t node) {
+    return __atomic_load_n(&index->nodes[node].link_state, __ATOMIC_ACQUIRE) == GV_HNSW_LINKED;
+}
+
+/** @brief Node holding storage row @p row, or SIZE_MAX. */
+static inline size_t gv_hnsw_node_of(const GV_HNSWIndex *index, uint64_t row) {
+    if (row >= index->node_of_vec_cap) return SIZE_MAX;
+    size_t node = index->node_of_vec[row];
+    return node < index->count && index->nodes[node].vector_index == row ? node : SIZE_MAX;
+}
+
 /** What gv_hnsw_knn_internal writes per result besides id and distance. */
 enum {
     GV_HNSW_OUT_IDS = 0,
@@ -142,5 +197,8 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
                          GV_DistanceType distance_type, const GV_IdBitmap *allowed,
                          const char *filter_key, const char *filter_value,
                          int out_mode, GV_SearchResult *results);
+
+/** @brief Keep the results within @p radius of @p n ascending ones and free the rest; the number kept, or @p n when negative. */
+int gv_hnsw_cut_radius(GV_SearchResult *results, int n, float radius);
 
 #endif

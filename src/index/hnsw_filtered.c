@@ -1,19 +1,7 @@
 #include <math.h>
-#include <float.h>
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdint.h>
 
 #include "index/hnsw_filtered.h"
-#include "core/scope.h"
-#include "index/hnsw.h"
 #include "hnsw_internal.h"
-#include "core/memory.h"
-#include "core/utils.h"
-#include "schema/metadata.h"
-#include "schema/vector.h"
-#include "storage/soa_storage.h"
 
 /** Metric a filtered query ranks with: the requested one, else the index's. */
 static GV_DistanceType filtered_metric(const GV_HNSWIndex *index, const GV_HNSWFilteredConfig *config) {
@@ -49,14 +37,7 @@ int gv_hnsw_range_search_filtered(void *index_ptr, const float *query, size_t di
               : (ef_default > 200 ? ef_default : 200);
     int n = gv_hnsw_knn_internal(index, query, max_results, ef, dtype, allowed_set,
                                  NULL, NULL, GV_HNSW_OUT_VECTOR, results);
-    if (n <= 0) return n;
-    size_t out = 0;
-    while (out < (size_t)n && results[out].distance <= radius) out++;
-    for (size_t i = out; i < (size_t)n; ++i) {
-        if (results[i].vector) vector_destroy((GV_Vector *)results[i].vector);
-        results[i].vector = NULL;
-    }
-    return (int)out;
+    return gv_hnsw_cut_radius(results, n, radius);
 }
 
 int gv_hnsw_search_ids(void *index_ptr, const float *query, size_t dimension, size_t k,

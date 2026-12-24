@@ -10,6 +10,8 @@
 #include "storage/soa_storage.h"
 #include "schema/metadata.h"
 #include "../test_tmp.h"
+#include "../../src/index/hnsw_internal.h"
+#include "search/distance.h"
 
 #define ASSERT(cond, msg)         \
     do {                          \
@@ -640,32 +642,15 @@ static int test_hnsw_format4_mapped_and_copied(void) {
     return 0;
 }
 
-/** @brief Exact top-@p k row ids of @p q over @p n rows. */
-static void brute_topk(const float *rows, size_t n, size_t dim, const float *q, size_t k, size_t *out) {
-    float best[16];
-    for (size_t j = 0; j < k; ++j) best[j] = INFINITY;
-    for (size_t i = 0; i < n; ++i) {
-        float d = 0.0f;
-        for (size_t j = 0; j < dim; ++j) d += (rows[i * dim + j] - q[j]) * (rows[i * dim + j] - q[j]);
-        if (d >= best[k - 1]) continue;
-        size_t at = k - 1;
-        while (at > 0 && best[at - 1] > d) {
-            best[at] = best[at - 1];
-            out[at] = out[at - 1];
-            at--;
-        }
-        best[at] = d;
-        out[at] = i;
-    }
-}
-
-/** 8-bit traversal: recall near the float graph, exact distances, stable across save/load, update and insert. */
-static int test_hnsw_sq8(void) {
+/** @brief Walk on 8-bit codes under @p metric: recall against floats, exact distances, reload, update and insert. */
+static int test_hnsw_sq8(GV_DistanceType metric) {
     enum { DIM = 96, N = 6000, NQ = 40, K = 10, CL = 20 };
     float *rows = (float *)malloc(sizeof(float) * N * DIM);
     float *cent = (float *)malloc(sizeof(float) * CL * DIM);
     float *qs = (float *)malloc(sizeof(float) * NQ * DIM);
-    ASSERT(rows && cent && qs, "sq8: alloc");
+    float *unit = (float *)malloc(sizeof(float) * (N + NQ) * DIM), *unit_qs = unit + N * DIM;
+    int cosine = metric == GV_DISTANCE_COSINE;
+    ASSERT(rows && cent && qs && unit, "sq8: alloc");
     unsigned int seed = 11;
     fill_random(cent, CL * DIM, &seed);
     for (size_t i = 0; i < N; ++i) {
@@ -675,6 +660,14 @@ static int test_hnsw_sq8(void) {
     for (size_t q = 0; q < NQ; ++q) {
         fill_random(qs + q * DIM, DIM, &seed);
         for (size_t j = 0; j < DIM; ++j) qs[q * DIM + j] = rows[(q * 131) * DIM + j] + 0.05f * qs[q * DIM + j];
+    }
+    for (size_t i = 0; i < N + NQ; ++i) {
+        float *v = i < N ? rows + i * DIM : qs + (i - N) * DIM, len2 = 0.0f;
+        for (size_t j = 0; j < DIM; ++j) len2 += v[j] * v[j];
+        for (size_t j = 0; j < DIM; ++j) {
+            unit[i * DIM + j] = cosine ? v[j] / sqrtf(len2) : v[j];
+            if (cosine) v[j] *= (float)(1 + i % 5);
+        }
     }
     double recall[2] = {0, 0};
     int modes[2] = {1, -1};
@@ -687,6 +680,7 @@ static int test_hnsw_sq8(void) {
         cfg.M = 16;
         cfg.efConstruction = 100;
         cfg.sq8 = modes[m];
+        cfg.distance_type = metric;
         void *idx = gv_hnsw_create(DIM, &cfg, st);
         ASSERT(idx != NULL && gv_hnsw_build_parallel(idx, 4) == 0, "sq8: build");
         GV_HNSWConfig got = {0};
@@ -695,19 +689,20 @@ static int test_hnsw_sq8(void) {
         for (size_t q = 0; q < NQ; ++q) {
             GV_SearchResult r[K];
             size_t truth[K];
-            int n = gv_hnsw_search_ids(idx, qs + q * DIM, DIM, K, 64, GV_DISTANCE_EUCLIDEAN, NULL, r);
+            int n = gv_hnsw_search_ids(idx, qs + q * DIM, DIM, K, 64, metric, NULL, r);
             ASSERT(n == K, "sq8: full result list");
-            brute_topk(rows, N, DIM, qs + q * DIM, K, truth);
+            float near[K];
+            gv_test_nearest_l2(unit, N, DIM, unit_qs + q * DIM, K, near, truth);
             for (int a = 0; a < n; ++a) {
                 ids[q][a] = r[a].id;
                 for (int b = 0; b < K; ++b) hits += r[a].id == truth[b];
             }
             float exact = 0.0f;
             for (size_t j = 0; j < DIM; ++j) {
-                float e = rows[r[0].id * DIM + j] - qs[q * DIM + j];
+                float e = unit[r[0].id * DIM + j] - unit_qs[q * DIM + j];
                 exact += e * e;
             }
-            ASSERT(fabsf(r[0].distance - sqrtf(exact)) < 1e-3f, "sq8: reported distances are exact");
+            ASSERT(fabsf(r[0].distance - (cosine ? 0.5f * exact : sqrtf(exact))) < 1e-3f, "sq8: reported distances are exact");
         }
         recall[m] = (double)hits / (NQ * K);
         if (m == 0) {
@@ -719,7 +714,7 @@ static int test_hnsw_sq8(void) {
             ASSERT(loaded != NULL, "sq8: load");
             for (size_t q = 0; q < NQ; ++q) {
                 GV_SearchResult r[K];
-                int n = gv_hnsw_search_ids(loaded, qs + q * DIM, DIM, K, 64, GV_DISTANCE_EUCLIDEAN, NULL, r);
+                int n = gv_hnsw_search_ids(loaded, qs + q * DIM, DIM, K, 64, metric, NULL, r);
                 ASSERT(n == K, "sq8: loaded result count");
                 for (int a = 0; a < n; ++a) ASSERT(r[a].id == ids[q][a], "sq8: same hits after reload");
             }
@@ -727,11 +722,11 @@ static int test_hnsw_sq8(void) {
             for (size_t j = 0; j < DIM; ++j) probe[j] = rows[4000 * DIM + j] + 0.01f;
             ASSERT(gv_hnsw_update_by_vector_index(loaded, 17, probe, DIM) == 0, "sq8: update");
             GV_SearchResult r[K];
-            ASSERT(gv_hnsw_search_ids(loaded, probe, DIM, 1, 64, GV_DISTANCE_EUCLIDEAN, NULL, r) == 1 &&
+            ASSERT(gv_hnsw_search_ids(loaded, probe, DIM, 1, 64, metric, NULL, r) == 1 &&
                    r[0].id == 17 && r[0].distance < 1e-4f, "sq8: updated row found by its new vector");
             for (size_t j = 0; j < DIM; ++j) probe[j] = rows[2500 * DIM + j] - 0.01f;
             ASSERT(gv_hnsw_insert_raw(loaded, probe, DIM) == 0, "sq8: insert after load");
-            ASSERT(gv_hnsw_search_ids(loaded, probe, DIM, 1, 64, GV_DISTANCE_EUCLIDEAN, NULL, r) == 1 &&
+            ASSERT(gv_hnsw_search_ids(loaded, probe, DIM, 1, 64, metric, NULL, r) == 1 &&
                    r[0].id == N && r[0].distance < 1e-4f, "sq8: inserted row found");
             gv_hnsw_destroy(loaded);
             soa_storage_destroy(st2);
@@ -744,6 +739,116 @@ static int test_hnsw_sq8(void) {
     free(rows);
     free(cent);
     free(qs);
+    free(unit);
+    return 0;
+}
+
+/** @brief The code-to-code kernel equals a plain loop at every tail length and at the largest differences. */
+static int test_hnsw_code_kernel(void) {
+    static const size_t dims[] = {1, 15, 16, 31, 32, 33, 64, 100, 768, 1537};
+    uint8_t *q = malloc(1537), *c = malloc(5 * 1537);
+    ASSERT(q && c, "code kernel: alloc");
+    for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); ++d) {
+        for (int extreme = 0; extreme < 2; ++extreme) {
+            const uint8_t *codes[5];
+            float out[5];
+            for (size_t j = 0; j < dims[d]; ++j) q[j] = extreme ? 127 : (uint8_t)(rand() & 127);
+            for (size_t j = 0; j < 5 * dims[d]; ++j) c[j] = extreme ? 0 : (uint8_t)(rand() & 127);
+            for (size_t k = 0; k < 5; ++k) codes[k] = c + k * dims[d];
+            gv_sq8_int_kernel()(q, 0.5f, codes, 5, dims[d], out);
+            for (size_t k = 0; k < 5; ++k) {
+                double want = 0.0;
+                for (size_t j = 0; j < dims[d]; ++j) want += 0.5 * (q[j] - codes[k][j]) * (q[j] - codes[k][j]);
+                ASSERT(fabs(out[k] - want) <= 1e-6 * want + 1e-6, "code kernel: matches the plain sum");
+            }
+        }
+    }
+    free(q);
+    free(c);
+    return 0;
+}
+
+/** @brief Recall holds when one dimension dwarfs the rest and when rows crowd closer together than a code step. */
+static int test_hnsw_code_shapes(void) {
+    enum { DIM = 96, N = 6000, K = 10, NQ = 40, CROWD = 60 };
+    float *rows = malloc(sizeof(float) * N * DIM);
+    ASSERT(rows, "code shapes: alloc");
+    for (int shape = 0; shape < 2; ++shape) {
+        for (size_t i = 0; i < N; ++i) {
+            const float *near = rows + (i - i % CROWD) * DIM;
+            for (size_t j = 0; j < DIM; ++j) {
+                float x = (float)rand() / (float)RAND_MAX - 0.5f;
+                if (shape == 0) x *= j == 3 ? 5000.0f : 1.0f;
+                else if (i % CROWD) x = near[j] + 1e-4f * x;
+                rows[i * DIM + j] = x;
+            }
+        }
+        GV_SoAStorage *st = soa_storage_create(DIM, N);
+        for (size_t i = 0; i < N; ++i) ASSERT(soa_storage_add(st, rows + i * DIM, NULL) == i, "code shapes: add row");
+        int found[2] = {0, 0};
+        for (int floats = 0; floats < 2; ++floats) {
+            GV_HNSWConfig cfg = {.M = 16, .efConstruction = 200, .efSearch = 50, .maxLevel = 16, .sq8 = floats ? -1 : 1};
+            void *idx = gv_hnsw_create(DIM, &cfg, st);
+            ASSERT(idx && gv_hnsw_build_parallel(idx, 1) == 0, "code shapes: build");
+            for (size_t q = 0; q < NQ; ++q) {
+                const float *x = rows + q * (N / NQ) * DIM;
+                GV_SearchResult r[K];
+                float best[K];
+                for (size_t k = 0; k < K; ++k) best[k] = INFINITY;
+                for (size_t i = 0; i < N; ++i) {
+                    float d = gv_distance_raw(x, rows + i * DIM, DIM, GV_DISTANCE_EUCLIDEAN);
+                    for (size_t k = 0; k < K; ++k) {
+                        if (d < best[k]) { float t = best[k]; best[k] = d; d = t; }
+                    }
+                }
+                int n = gv_hnsw_search_ids(idx, x, DIM, K, 200, GV_DISTANCE_EUCLIDEAN, NULL, r);
+                ASSERT(n == K, "code shapes: full result list");
+                for (int a = 0; a < n; ++a) found[floats] += r[a].distance <= best[K - 1] * 1.0001f + 1e-6f;
+            }
+            char path[512];
+            if (!floats && gv_test_make_temp_path(path, sizeof(path), "gv_hnsw_shapes", ".bin") == 0) {
+                GV_SearchResult r1[K], r2[K];
+                GV_SoAStorage *st2 = soa_storage_create(DIM, 0);
+                void *loaded = NULL;
+                FILE *f = fopen(path, "wb");
+                ASSERT(f && gv_hnsw_save(idx, f, 7) == 0 && fclose(f) == 0, "code shapes: save");
+                f = fopen(path, "rb");
+                ASSERT(f && gv_hnsw_load(&loaded, f, DIM, 7, st2) == 0, "code shapes: load");
+                fclose(f);
+                ASSERT(gv_hnsw_search_ids(idx, rows, DIM, K, 64, GV_DISTANCE_EUCLIDEAN, NULL, r1) == K &&
+                       gv_hnsw_search_ids(loaded, rows, DIM, K, 64, GV_DISTANCE_EUCLIDEAN, NULL, r2) == K, "code shapes: reload finds");
+                for (int a = 0; a < K; ++a) ASSERT(r1[a].id == r2[a].id, "code shapes: same hits after reload");
+                gv_hnsw_destroy(loaded);
+                soa_storage_destroy(st2);
+
+                GV_PfWriter w;
+                f = fopen(path, "wb");
+                ASSERT(f && gv_pfw_open(&w, f) == 0 && gv_hnsw_save_sections(idx, &w) == 0 && gv_pfw_finish(&w) == 0 &&
+                       fclose(f) == 0, "code shapes: save sections");
+                f = fopen(path, "rb");
+                GV_PageFile *pf = f ? gv_pf_open(f, path) : NULL;
+                st2 = soa_storage_create(DIM, 0);
+                ASSERT(pf && gv_hnsw_load_sections(&loaded, pf, DIM, st2) == 0, "code shapes: map sections");
+                gv_pf_opened(pf, 0);
+                fclose(f);
+                const GV_HNSWIndex *a0 = idx, *b0 = loaded;
+                ASSERT((a0->sq_step2 > 0.0f) == (shape == 1), "code shapes: only even ranges share a step");
+                ASSERT(b0->sq_ready && b0->sq_step2 == a0->sq_step2 && b0->sq_noise == a0->sq_noise,
+                       "code shapes: mapped codes keep their shape");
+                ASSERT(gv_hnsw_search_ids(loaded, rows, DIM, K, 64, GV_DISTANCE_EUCLIDEAN, NULL, r2) == K, "code shapes: mapped finds");
+                for (int a = 0; a < K; ++a) ASSERT(r1[a].id == r2[a].id, "code shapes: same hits after mapping");
+                gv_hnsw_destroy(loaded);
+                soa_storage_destroy(st2);
+                gv_pf_unref(pf);
+                remove(path);
+            }
+            gv_hnsw_destroy(idx);
+        }
+        printf("  code shape %d: hits %d, on floats %d of %d\n", shape, found[0], found[1], NQ * K);
+        ASSERT(found[0] >= found[1] - NQ * K / 7, "code shapes: recall");
+        soa_storage_destroy(st);
+    }
+    free(rows);
     return 0;
 }
 
@@ -768,7 +873,10 @@ int main(void) {
     rc |= test_hnsw_large_m_and_filtered_metric();
     rc |= test_hnsw_binary_quant_exact_distances();
     rc |= test_hnsw_save_load_keeps_ids();
-    rc |= test_hnsw_sq8();
+    rc |= test_hnsw_sq8(GV_DISTANCE_EUCLIDEAN);
+    rc |= test_hnsw_sq8(GV_DISTANCE_COSINE);
+    rc |= test_hnsw_code_kernel();
+    rc |= test_hnsw_code_shapes();
     return rc;
 }
 

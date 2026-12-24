@@ -10,8 +10,6 @@
 #define wal_fseek(f, off, whence) fseeko((f), (off_t)(off), (whence))
 #define wal_ftell(f) ((long long)ftello(f))
 #else
-#include <io.h>
-#define fsync(fd) _commit(fd)
 #define wal_fseek(f, off, whence) _fseeki64((f), (long long)(off), (whence))
 #define wal_ftell(f) ((long long)_ftelli64(f))
 #endif
@@ -27,14 +25,16 @@
 #include <time.h>
 
 #if defined(__linux__)
-#define wal_datasync(fd) fdatasync(fd)
+#define wal_datasync(f) fdatasync(fileno(f))
 #else
-#define wal_datasync(fd) fsync(fd)
+#define wal_datasync(f) gv_fsync_file(f)
 #endif
 
 #define GV_WAL_MAGIC "GVW1"
-#define GV_WAL_VERSION 6u
+/** 6: durable mark. 7: may hold COMPACT records. 8: also names the end of the log it continues and the number of its first entry. */
+#define GV_WAL_VERSION 8u
 #define GV_WAL_DURABLE_AT 24u
+#define GV_WAL_PREV_END_AT 32u
 #define GV_WAL_PREALLOC ((uint64_t)4 << 20)
 #define GV_WAL_TYPE_INSERT 1u
 #define GV_WAL_TYPE_DELETE 2u
@@ -45,6 +45,7 @@
 #define GV_WAL_TYPE_TXN_AT 7u
 #define GV_WAL_TYPE_SPARSE_INSERT_AT 8u
 #define GV_WAL_TYPE_SPARSE_META 9u
+#define GV_WAL_TYPE_REPLACE_AT 11u
 
 #define GV_WAL_MAX_DIM (1u << 20)
 #define GV_WAL_MAX_META 65536u
@@ -81,9 +82,17 @@ struct GV_WAL {
     pthread_t flusher;
     uint64_t dbytes;        /**< Byte offset known durable; guarded by gc_lock, stored lagging in the v6 header. */
     uint64_t alloc_end;     /**< End of the zero-filled region appends overwrite in place (v6). */
+    FILE *sealed;           /**< Log renamed away by the last rotation and not known durable yet; guarded by gc_lock. */
+    uint64_t sealed_end;    /**< Bytes of records and header in sealed. */
+    uint32_t sealed_version;
+    uint64_t rotations;     /**< Files started by wal_rotate(); guarded by gc_lock. */
+    uint64_t first_entry;   /**< Entries logged before this file; guarded by index_lock. */
+    uint64_t counted;       /**< Entries in the first counted_to bytes; both guarded by index_lock. */
+    uint64_t counted_to;
+    uint64_t cuts;          /**< Times the file was cut back; guarded by index_lock. */
 };
 
-static int wal_put_durable_end(GV_WAL *wal, uint64_t end);
+static int wal_put_header_u64(FILE *f, uint32_t version, uint64_t at, uint64_t v);
 
 static pthread_mutex_t g_wal_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static GV_WAL *g_wal_registry = NULL;
@@ -110,9 +119,7 @@ void wal_poison(GV_WAL *wal) {
 }
 
 static int wal_sync(FILE *f) {
-    if (fflush(f) != 0) return -1;
-    if (fsync(fileno(f)) != 0) return -1;
-    return 0;
+    return fflush(f) == 0 && gv_fsync_file(f) == 0 ? 0 : -1;
 }
 
 /** @brief Sequence number of the last appended record. */
@@ -129,17 +136,25 @@ static void wal_mark_durable(GV_WAL *wal) {
     uint64_t s = wal->wseq, b = wal->bytes;
     pthread_mutex_unlock(&wal->index_lock);
     pthread_mutex_lock(&wal->gc_lock);
-    if (s > wal->dseq) wal->dseq = s;
+    if (s > wal->dseq && wal->sealed == NULL) wal->dseq = s;
     wal->dbytes = b;
     pthread_cond_broadcast(&wal->gc_cond);
     pthread_mutex_unlock(&wal->gc_lock);
 }
 
-/** @brief Make records up to @p target durable; concurrent callers share one fdatasync. */
+/** @brief Make a sealed log and the renames of its rotation durable, then stamp its end; 0 or -1. */
+static int wal_settle_sealed(const GV_WAL *wal, FILE *f, uint64_t end) {
+    if (wal_datasync(f) != 0 || wal_put_header_u64(f, wal->sealed_version, GV_WAL_DURABLE_AT, end) != 0 ||
+        wal_datasync(f) != 0)
+        return -1;
+    return gv_fsync_parent_dir(wal->path);
+}
+
+/** @brief Make records up to @p target and any sealed log durable; concurrent callers share one fdatasync. */
 static int wal_sync_upto(GV_WAL *wal, uint64_t target) {
     int rc = 0;
     pthread_mutex_lock(&wal->gc_lock);
-    while (wal->dseq < target) {
+    while (wal->dseq < target || wal->sealed != NULL) {
         if (wal_writes_blocked(wal)) {
             rc = -1;
             break;
@@ -151,20 +166,27 @@ static int wal_sync_upto(GV_WAL *wal, uint64_t target) {
         wal->gc_busy = 1;
         pthread_mutex_unlock(&wal->gc_lock);
         pthread_rwlock_rdlock(&wal->sync_lock);
+        pthread_mutex_lock(&wal->gc_lock);
         pthread_mutex_lock(&wal->index_lock);
         uint64_t covered = wal->wseq, covered_bytes = wal->bytes;
         pthread_mutex_unlock(&wal->index_lock);
-        pthread_mutex_lock(&wal->gc_lock);
-        uint64_t prev = wal->dbytes;
+        uint64_t prev = wal->dbytes, rotations = wal->rotations, sealed_end = wal->sealed_end;
+        FILE *f = wal->file, *sealed = wal->sealed;
+        uint32_t version = wal->version;
         pthread_mutex_unlock(&wal->gc_lock);
-        int r = (wal->file != NULL && wal_put_durable_end(wal, prev) == 0 &&
-                 wal_datasync(fileno(wal->file)) == 0) ? 0 : -1;
+        int r = sealed == NULL || wal_settle_sealed(wal, sealed, sealed_end) == 0 ? 0 : -1;
+        if (r == 0) r = f != NULL && wal_put_header_u64(f, version, GV_WAL_DURABLE_AT, prev) == 0 &&
+                        wal_datasync(f) == 0 ? 0 : -1;
         if (r != 0) wal_mark_failed(wal);
         pthread_mutex_lock(&wal->gc_lock);
         pthread_rwlock_unlock(&wal->sync_lock);
         wal->gc_busy = 0;
         if (r == 0 && covered > wal->dseq) wal->dseq = covered;
-        if (r == 0) wal->dbytes = covered_bytes;
+        if (r == 0 && rotations == wal->rotations) wal->dbytes = covered_bytes;
+        if (r == 0 && sealed != NULL) {
+            fclose(sealed);
+            wal->sealed = NULL;
+        }
         pthread_cond_broadcast(&wal->gc_cond);
         if (r != 0) {
             rc = -1;
@@ -236,19 +258,21 @@ unsigned wal_get_sync_period_ms(const GV_WAL *wal) {
 }
 
 static uint32_t wal_header_size(uint32_t version) {
-    return version >= 6 ? 32u : version >= 5 ? 24u : (version >= 3 ? 16u : 12u);
+    return version >= 8 ? 48u : version >= 6 ? 32u : version >= 5 ? 24u : (version >= 3 ? 16u : 12u);
 }
 
-/** @brief Store @p end as the durable-prefix mark of a v6 header. */
-static int wal_put_durable_end(GV_WAL *wal, uint64_t end) {
+/** @brief Overwrite the header field at offset @p at of a v6 or newer log without moving its stream position. */
+static int wal_put_header_u64(FILE *f, uint32_t version, uint64_t at, uint64_t v) {
 #ifndef _WIN32
-    if (wal->version < 6) return 0;
+    if (version < 6) return 0;
     uint8_t le[8];
-    for (int i = 0; i < 8; i++) le[i] = (uint8_t)(end >> (8 * i));
-    return pwrite(fileno(wal->file), le, 8, GV_WAL_DURABLE_AT) == 8 ? 0 : -1;
+    gv_put_u64(le, v);
+    return pwrite(fileno(f), le, 8, (off_t)at) == 8 ? 0 : -1;
 #else
-    (void)wal;
-    (void)end;
+    (void)f;
+    (void)version;
+    (void)at;
+    (void)v;
     return 0;
 #endif
 }
@@ -313,12 +337,14 @@ static int wal_truncate_to(GV_WAL *wal, uint64_t offset) {
     wal->alloc_end = offset;
     pthread_mutex_lock(&wal->index_lock);
     wal->bytes = offset;
+    wal->counted = wal->counted_to = 0;
+    wal->cuts++;
     wal_index_drop_locked(wal);
     pthread_mutex_unlock(&wal->index_lock);
     pthread_mutex_lock(&wal->gc_lock);
     if (wal->dbytes > offset) {
         wal->dbytes = offset;
-        if (wal_put_durable_end(wal, offset) != 0) rc = -1;
+        if (wal_put_header_u64(wal->file, wal->version, GV_WAL_DURABLE_AT, offset) != 0) rc = -1;
     }
     pthread_mutex_unlock(&wal->gc_lock);
     return rc;
@@ -429,26 +455,20 @@ static int wb_vec_body(WalBuf *b, const float *data, size_t dimension,
 }
 
 /**
- * @brief Append a serialized record with CRC, flush and group commit.
- * @return 0 when durable or within the group-commit window, 1 when the caller owes
- *         a wal_fsync_deferred(), -1 on error.
+ * @brief Write one complete record, index it, and sync when the interval is reached.
+ * @return 0 when durable or within the group-commit window, 1 when @p defer is set and the
+ *         caller owes a wal_fsync_deferred(), -1 on error.
  */
-static int wal_emit(GV_WAL *wal, WalBuf *b, int defer) {
-    if (wal == NULL || wal->file == NULL || wal_writes_blocked(wal) || b->oom) return -1;
-    if (wal->version >= 2) {
-        uint32_t crc = gv_crc32_finish(gv_crc32_update(gv_crc32_init(), b->p, b->len));
-        wb_u32(b, crc);
-        if (b->oom) return -1;
-    }
+static int wal_write_record(GV_WAL *wal, const uint8_t *p, size_t len, int defer) {
     uint64_t start = wal->bytes;
-    if (wal_put(wal, b->p, b->len, start) != 0) {
+    if (wal_put(wal, p, len, start) != 0) {
         wal_mark_failed(wal);
         (void)wal_truncate_to(wal, start);
         return -1;
     }
     pthread_mutex_lock(&wal->index_lock);
     wal_index_push_locked(wal, start);
-    wal->bytes = start + b->len;
+    wal->bytes = start + len;
     uint64_t seq = ++wal->wseq;
     pthread_mutex_unlock(&wal->index_lock);
     if (__atomic_load_n(&wal->period_ms, __ATOMIC_SEQ_CST) != 0) return 0;
@@ -457,6 +477,16 @@ static int wal_emit(GV_WAL *wal, WalBuf *b, int defer) {
     wal->since_sync = 0;
     if (defer) return 1;
     return wal_sync_upto(wal, seq);
+}
+
+/** @brief Add the CRC to a serialized record and append it; returns as wal_write_record. */
+static int wal_emit(GV_WAL *wal, WalBuf *b, int defer) {
+    if (wal == NULL || wal->file == NULL || wal_writes_blocked(wal) || b->oom) return -1;
+    if (wal->version >= 2) {
+        wb_u32(b, gv_crc32(b->p, b->len));
+        if (b->oom) return -1;
+    }
+    return wal_write_record(wal, b->p, b->len, defer);
 }
 
 size_t wal_get_sync_interval(const GV_WAL *wal) {
@@ -471,6 +501,20 @@ void wal_set_sync_interval(GV_WAL *wal, size_t interval) {
     (void)wal_sync_upto(wal, wal_seq(wal));
 }
 
+/** Where a log continues the one before it. */
+typedef struct {
+    uint64_t prev_end;     /**< Bytes in that log; 0 = none. */
+    uint64_t first_entry;  /**< Entries logged before this file. */
+} WalLineage;
+
+/** @brief Stamp @p from into the header of a new v8 log; leaves the stream position behind it. 0 or -1. */
+static int wal_put_lineage(FILE *f, WalLineage from) {
+    uint8_t le[16];
+    gv_put_u64(le, from.prev_end);
+    gv_put_u64(le + 8, from.first_entry);
+    return wal_fseek(f, GV_WAL_PREV_END_AT, SEEK_SET) == 0 && fwrite(le, 1, 16, f) == 16 && fflush(f) == 0 ? 0 : -1;
+}
+
 /** @brief Write a fresh header for @p version into @p f. */
 static int wal_write_header(FILE *f, uint32_t version, size_t dimension, uint32_t index_type,
                             uint64_t gen) {
@@ -479,13 +523,14 @@ static int wal_write_header(FILE *f, uint32_t version, size_t dimension, uint32_
     if (version >= 3 && write_u32(f, index_type) != 0) return -1;
     if (version >= 5 && write_u64(f, gen) != 0) return -1;
     if (version >= 6 && write_u64(f, wal_header_size(version)) != 0) return -1;
+    if (version >= 8 && (write_u64(f, 0) != 0 || write_u64(f, 0) != 0)) return -1;
     return 0;
 }
 
 /** @brief Validate the header of an open WAL file; leaves @p f positioned after it. */
-static int wal_read_header_ex(FILE *f, size_t expected_dimension, uint32_t expected_index_type,
-                              uint32_t *version_out, uint32_t *index_out, uint64_t *gen_out,
-                              uint64_t *durable_out) {
+static int wal_read_header(FILE *f, size_t expected_dimension, uint32_t expected_index_type,
+                           uint32_t *version_out, uint32_t *index_out, uint64_t *gen_out,
+                           uint64_t *durable_out, WalLineage *lineage) {
     char magic[4] = {0};
     uint32_t version = 0, file_dim = 0, file_index = 0;
     uint64_t gen = 0;
@@ -509,18 +554,14 @@ static int wal_read_header_ex(FILE *f, size_t expected_dimension, uint32_t expec
     if (version >= 5 && read_u64(f, &gen) != 0) return -1;
     uint64_t durable = 0;
     if (version >= 6 && read_u64(f, &durable) != 0) return -1;
+    WalLineage from = {0};
+    if (version >= 8 && (read_u64(f, &from.prev_end) != 0 || read_u64(f, &from.first_entry) != 0)) return -1;
+    if (lineage) *lineage = from;
     if (durable_out) *durable_out = durable;
     if (version_out) *version_out = version;
     if (gen_out) *gen_out = gen;
     if (index_out) *index_out = file_index;
     return 0;
-}
-
-/** @brief Validate the header of an open WAL file; leaves @p f positioned after it. */
-static int wal_read_header(FILE *f, size_t expected_dimension, uint32_t expected_index_type,
-                           uint32_t *version_out, uint32_t *index_out, uint64_t *gen_out) {
-    return wal_read_header_ex(f, expected_dimension, expected_index_type, version_out, index_out,
-                              gen_out, NULL);
 }
 
 static int wal_record_extent(FILE *f, uint64_t start, uint64_t end, uint32_t expected_dim,
@@ -537,20 +578,18 @@ static int wal_record_intact(FILE *f, uint64_t pos, uint64_t end, uint32_t dim, 
     int rc = (wal_fseek(f, (long long)pos, SEEK_SET) == 0 && fread(buf, 1, (size_t)*len, f) == (size_t)*len) ? 0 : -1;
     if (rc == 0) {
         size_t body = (size_t)*len - 4;
-        uint32_t stored = (uint32_t)buf[body] | ((uint32_t)buf[body + 1] << 8) |
-                          ((uint32_t)buf[body + 2] << 16) | ((uint32_t)buf[body + 3] << 24);
-        if (gv_crc32_finish(gv_crc32_update(gv_crc32_init(), buf, body)) != stored) rc = -1;
+        if (gv_crc32(buf, body) != gv_get_u32(buf + body)) rc = -1;
     }
     gv_free(buf);
     return rc;
 }
 
 /** @brief Cut a v6 log after its intact records; -1 when a bad record precedes the durable mark. */
-static int wal_settle_tail(FILE *f, size_t dimension, uint64_t durable) {
+static int wal_settle_tail(FILE *f, uint32_t version, size_t dimension, uint64_t durable) {
     if (wal_fseek(f, 0, SEEK_END) != 0) return -1;
     long long fend = wal_ftell(f);
     if (fend < 0) return -1;
-    uint64_t pos = wal_header_size(6), len = 0;
+    uint64_t pos = wal_header_size(version), len = 0;
     while (pos < (uint64_t)fend &&
            wal_record_intact(f, pos, (uint64_t)fend, (uint32_t)dimension, 1, &len) == 0)
         pos += len;
@@ -573,35 +612,32 @@ GV_WAL *wal_open_gen(const char *path, size_t dimension, uint32_t index_type, ui
 
     uint32_t file_version = GV_WAL_VERSION;
     uint64_t file_gen = gen, durable = 0;
+    WalLineage lineage = {0};
     FILE *f = fopen(path, "rb+");
     if (f == NULL && errno == ENOENT) f = fopen(path, "wb+");
     if (f == NULL) {
         return NULL;
     }
-    if (wal_fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    GV_WAL *wal = NULL;
+    int err = 0;
+    if (wal_fseek(f, 0, SEEK_END) != 0) goto fail;
     long long size = wal_ftell(f);
-    if (wal_fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    if (wal_fseek(f, 0, SEEK_SET) != 0) goto fail;
 
     if (size < 4) {
-        if (size > 0 && ftruncate(fileno(f), 0) != 0) { fclose(f); return NULL; }
-        if (wal_write_header(f, GV_WAL_VERSION, dimension, index_type, gen) != 0) {
-            fclose(f);
-            return NULL;
-        }
-        if (wal_sync(f) != 0) { fclose(f); return NULL; }
+        if (size > 0 && ftruncate(fileno(f), 0) != 0) goto fail;
+        if (wal_write_header(f, GV_WAL_VERSION, dimension, index_type, gen) != 0 || wal_sync(f) != 0) goto fail;
     } else {
-        if (wal_read_header_ex(f, dimension, index_type, &file_version, NULL, &file_gen, &durable) != 0) {
-            fclose(f);
-            errno = EINVAL;
-            return NULL;
+        if (wal_read_header(f, dimension, index_type, &file_version, NULL, &file_gen, &durable, &lineage) != 0) {
+            err = EINVAL;
+            goto fail;
         }
         if (file_version < GV_WAL_VERSION && size == (long long)wal_header_size(file_version)) {
             file_gen = gen;
             if (ftruncate(fileno(f), 0) != 0 || wal_fseek(f, 0, SEEK_SET) != 0 ||
                 wal_write_header(f, GV_WAL_VERSION, dimension, index_type, gen) != 0 ||
                 wal_sync(f) != 0) {
-                fclose(f);
-                return NULL;
+                goto fail;
             }
             file_version = GV_WAL_VERSION;
         } else if (file_version < 5) {
@@ -610,54 +646,32 @@ GV_WAL *wal_open_gen(const char *path, size_t dimension, uint32_t index_type, ui
     }
 
     if (file_version >= 6) {
-        if (wal_settle_tail(f, dimension, durable) != 0) {
-            fclose(f);
-            errno = EINVAL;
-            return NULL;
+        if (wal_settle_tail(f, file_version, dimension, durable) != 0) {
+            err = EINVAL;
+            goto fail;
         }
     } else if (wal_fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return NULL;
+        goto fail;
     }
 
-    GV_WAL *wal = (GV_WAL *)gv_calloc(1, sizeof(GV_WAL));
-    if (wal == NULL) {
-        fclose(f);
-        return NULL;
-    }
+    wal = (GV_WAL *)gv_calloc(1, sizeof(GV_WAL));
+    if (wal == NULL || (wal->path = gv_dup_cstr(path)) == NULL) goto fail;
     wal->file = f;
     wal->dimension = dimension;
-    wal->path = gv_dup_cstr(path);
     wal->index_type = index_type;
     wal->version = file_version;
     wal->gen = file_gen;
+    wal->first_entry = lineage.first_entry;
     wal->sync_interval = 1;
-    wal->since_sync = 0;
-    if (wal->path == NULL) {
-        fclose(f);
-        gv_free(wal);
-        return NULL;
-    }
-    if (pthread_rwlock_init(&wal->sync_lock, NULL) != 0) {
-        fclose(f);
-        gv_free(wal->path);
-        gv_free(wal);
-        return NULL;
-    }
+    if (pthread_rwlock_init(&wal->sync_lock, NULL) != 0) goto fail;
     if (pthread_mutex_init(&wal->index_lock, NULL) != 0) {
         pthread_rwlock_destroy(&wal->sync_lock);
-        fclose(f);
-        gv_free(wal->path);
-        gv_free(wal);
-        return NULL;
+        goto fail;
     }
     if (pthread_mutex_init(&wal->gc_lock, NULL) != 0) {
         pthread_mutex_destroy(&wal->index_lock);
         pthread_rwlock_destroy(&wal->sync_lock);
-        fclose(f);
-        gv_free(wal->path);
-        gv_free(wal);
-        return NULL;
+        goto fail;
     }
     pthread_cond_init(&wal->gc_cond, NULL);
     pthread_cond_init(&wal->flush_cond, NULL);
@@ -671,6 +685,13 @@ GV_WAL *wal_open_gen(const char *path, size_t dimension, uint32_t index_type, ui
     __atomic_store_n(&g_wal_registry, wal, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_wal_registry_lock);
     return wal;
+
+fail:
+    fclose(f);
+    if (wal != NULL) gv_free(wal->path);
+    gv_free(wal);
+    if (err != 0) errno = err;
+    return NULL;
 }
 
 /** @brief Build and append an INSERT / INSERT_AT / UPDATE record. */
@@ -723,6 +744,21 @@ int wal_append_insert_at_deferred(GV_WAL *wal, uint64_t slot, const float *data,
                                   const char *const *metadata_values, size_t metadata_count) {
     return wal_append_vec(wal, GV_WAL_TYPE_INSERT_AT, slot, data, dimension, metadata_keys,
                           metadata_values, metadata_count, 1);
+}
+
+int wal_append_replace_at_deferred(GV_WAL *wal, uint64_t slot, uint64_t old_slot, const float *data,
+                                   size_t dimension, const char *const *metadata_keys,
+                                   const char *const *metadata_values, size_t metadata_count) {
+    if (wal == NULL || data == NULL || dimension == 0 || dimension != wal->dimension) return -1;
+    WalBuf b;
+    wb_init(&b);
+    wb_u8(&b, GV_WAL_TYPE_REPLACE_AT);
+    wb_u64(&b, old_slot);
+    wb_u64(&b, slot);
+    int rc = wb_vec_body(&b, data, dimension, metadata_keys, metadata_values, metadata_count) == 0
+                 ? wal_emit(wal, &b, 1) : -1;
+    wb_free(&b);
+    return rc;
 }
 
 int wal_append_insert_at(GV_WAL *wal, uint64_t slot, const float *data, size_t dimension,
@@ -862,6 +898,69 @@ int wal_append_txn(GV_WAL *wal, const float *const *inserts, size_t dimension,
     return wal_append_txn_at(wal, inserts, NULL, dimension, n_inserts, delete_indices, n_deletes);
 }
 
+int wal_has_records(const GV_WAL *wal) {
+    return wal != NULL && wal_mark(wal) > wal_header_size(wal->version);
+}
+
+int wal_settle_rotation(GV_WAL *wal) {
+    return wal != NULL ? wal_sync_upto(wal, 0) : 0;
+}
+
+/** @brief Append @p v as a little-endian base-128 varint. */
+static void wb_varint(WalBuf *b, uint64_t v) {
+    for (; v >= 0x80; v >>= 7) wb_u8(b, (uint8_t)(v | 0x80));
+    wb_u8(b, (uint8_t)v);
+}
+
+int wal_append_compact(GV_WAL *wal, const uint8_t *drop, size_t rows, int *deferred) {
+    if (wal == NULL || (drop == NULL && rows > 0)) return -1;
+#ifndef _WIN32
+    if (wal->version == 6) {
+        uint8_t v[4];
+        gv_put_u32(v, 7u);
+        if (pwrite(fileno(wal->file), v, 4, 4) != 4) return -1;
+        wal->version = 7;
+    }
+#endif
+    WalBuf b;
+    wb_init(&b);
+    wb_u8(&b, GV_WAL_TYPE_COMPACT);
+    wb_u64(&b, (uint64_t)rows);
+    size_t len_at = b.len;
+    wb_u32(&b, 0);
+    for (size_t i = 0; i < rows;) {
+        for (int dead = 0; dead < 2; dead++) {
+            size_t from = i;
+            while (i < rows && (drop[i] != 0) == dead) i++;
+            wb_varint(&b, (uint64_t)(i - from));
+        }
+    }
+    if (!b.oom) gv_put_u32(b.p + len_at, (uint32_t)(b.len - len_at - 4));
+    int rc = b.len <= UINT32_MAX ? wal_emit(wal, &b, 1) : -1;
+    wb_free(&b);
+    if (deferred) *deferred = rc > 0;
+    return rc < 0 ? -1 : 0;
+}
+
+int wal_compact_runs(const uint8_t *runs, size_t len, size_t rows, uint8_t *drop) {
+    size_t at = 0, row = 0;
+    for (uint8_t dead = 0; at < len; dead ^= 1) {
+        uint64_t v = 0;
+        unsigned shift = 0;
+        uint8_t byte;
+        do {
+            if (at == len || shift > 56) return -1;
+            byte = runs[at++];
+            v |= (uint64_t)(byte & 0x7F) << shift;
+            shift += 7;
+        } while (byte & 0x80);
+        if (v > rows - row) return -1;
+        memset(drop + row, dead, (size_t)v);
+        row += (size_t)v;
+    }
+    return row == rows ? 0 : -1;
+}
+
 uint64_t wal_mark(const GV_WAL *wal) {
     if (wal == NULL) return 0;
     GV_WAL *w = (GV_WAL *)wal;
@@ -875,9 +974,10 @@ int wal_rollback(GV_WAL *wal, uint64_t mark) {
     if (wal == NULL || wal->file == NULL) return -1;
     if (mark >= wal->bytes) return 0;
     if (mark < wal_header_size(wal->version)) return -1;
+    if (wal_settle_rotation(wal) != 0) return -1;
     pthread_rwlock_wrlock(&wal->sync_lock);
     int rc = wal_truncate_to(wal, mark);
-    if (rc == 0 && fsync(fileno(wal->file)) != 0) rc = -1;
+    if (rc == 0 && gv_fsync_file(wal->file) != 0) rc = -1;
     pthread_rwlock_unlock(&wal->sync_lock);
     if (rc != 0) wal_mark_failed(wal);
     else wal_mark_durable(wal);
@@ -923,13 +1023,18 @@ static int wc_meta(WalCur *c) {
     return 0;
 }
 
-/** @brief Skip a vector body. 0 ok, 1 runs past EOF, -1 structurally invalid. */
-static int wc_vec_body(WalCur *c, uint32_t expected_dim) {
+/** @brief Skip a dimension and that many floats. 0 ok, 1 runs past EOF, -1 structurally invalid. */
+static int wc_floats(WalCur *c, uint32_t expected_dim) {
     uint32_t dim = 0;
     if (wc_u32(c, &dim)) return 1;
     if (dim == 0 || dim > GV_WAL_MAX_DIM || (expected_dim != 0 && dim != expected_dim)) return -1;
-    if (wc_skip(c, (uint64_t)dim * 4u)) return 1;
-    return wc_meta(c);
+    return wc_skip(c, (uint64_t)dim * 4u);
+}
+
+/** @brief Skip a vector body. 0 ok, 1 runs past EOF, -1 structurally invalid. */
+static int wc_vec_body(WalCur *c, uint32_t expected_dim) {
+    int rc = wc_floats(c, expected_dim);
+    return rc != 0 ? rc : wc_meta(c);
 }
 
 /** @brief Skip a sparse body: dim, nnz, indices, values, metadata. */
@@ -965,9 +1070,11 @@ static int wal_record_extent(FILE *f, uint64_t start, uint64_t end, uint32_t exp
         case GV_WAL_TYPE_INSERT:
             rc = wc_vec_body(&c, expected_dim);
             break;
+        case GV_WAL_TYPE_REPLACE_AT:
         case GV_WAL_TYPE_UPDATE:
         case GV_WAL_TYPE_INSERT_AT:
-            rc = wc_u64(&c, &u64);
+            if (type == GV_WAL_TYPE_REPLACE_AT) rc = wc_skip(&c, 8);
+            if (rc == 0) rc = wc_u64(&c, &u64);
             if (rc == 0) rc = wc_vec_body(&c, expected_dim);
             break;
         case GV_WAL_TYPE_SPARSE_INSERT_AT:
@@ -978,12 +1085,14 @@ static int wal_record_extent(FILE *f, uint64_t start, uint64_t end, uint32_t exp
             rc = wc_u64(&c, &u64);
             if (rc == 0) rc = wc_meta(&c);
             break;
+        case GV_WAL_TYPE_COMPACT:
+            rc = wc_u64(&c, &u64);
+            if (rc == 0) rc = wc_u32(&c, &u32);
+            if (rc == 0) rc = wc_skip(&c, u32);
+            break;
         case GV_WAL_TYPE_IVFDISK_APPEND:
             rc = wc_skip(&c, 16);
-            if (rc == 0) rc = wc_u32(&c, &u32);
-            if (rc == 0 && (u32 == 0 || u32 > GV_WAL_MAX_DIM ||
-                            (expected_dim != 0 && u32 != expected_dim))) rc = -1;
-            if (rc == 0) rc = wc_skip(&c, (uint64_t)u32 * 4u);
+            if (rc == 0) rc = wc_floats(&c, expected_dim);
             break;
         case GV_WAL_TYPE_TXN:
         case GV_WAL_TYPE_TXN_AT: {
@@ -991,10 +1100,7 @@ static int wal_record_extent(FILE *f, uint64_t start, uint64_t end, uint32_t exp
             rc = wc_u32(&c, &ni);
             for (uint32_t i = 0; rc == 0 && i < ni; i++) {
                 if (type == GV_WAL_TYPE_TXN_AT) rc = wc_skip(&c, 8);
-                if (rc == 0) rc = wc_u32(&c, &u32);
-                if (rc == 0 && (u32 == 0 || u32 > GV_WAL_MAX_DIM ||
-                                (expected_dim != 0 && u32 != expected_dim))) rc = -1;
-                if (rc == 0) rc = wc_skip(&c, (uint64_t)u32 * 4u);
+                if (rc == 0) rc = wc_floats(&c, expected_dim);
             }
             if (rc == 0) rc = wc_u32(&c, &nd);
             if (rc == 0) rc = wc_skip(&c, (uint64_t)nd * 8u);
@@ -1197,7 +1303,7 @@ int wal_apply_record_ops(const uint8_t *record, size_t len, int has_crc,
         if (len <= sizeof(uint32_t)) return -1;
         body = len - sizeof(uint32_t);
         uint32_t stored = gv_get_u32(record + body);
-        if (gv_crc32_finish(gv_crc32_update(gv_crc32_init(), record, body)) != stored) return -1;
+        if (gv_crc32(record, body) != stored) return -1;
     }
 
     WalRd r = { record, body, 1 };
@@ -1207,6 +1313,11 @@ int wal_apply_record_ops(const uint8_t *record, size_t len, int has_crc,
         case GV_WAL_TYPE_DELETE:
             if (rd_u64(&r, &key) != 0 || r.pos != r.len) return -1;
             return (ops->on_delete && ops->on_delete(ctx, (size_t)key) != 0) ? -2 : 0;
+        case GV_WAL_TYPE_COMPACT: {
+            uint32_t runs = 0;
+            if (rd_u64(&r, &key) != 0 || rd_u32(&r, &runs) != 0 || r.len - r.pos != runs) return -1;
+            return (ops->on_compact && ops->on_compact(ctx, key, record + r.pos, runs) != 0) ? -2 : 0;
+        }
         case GV_WAL_TYPE_IVFDISK_APPEND: {
             uint64_t head = 0;
             uint32_t dim = 0;
@@ -1230,7 +1341,10 @@ int wal_apply_record_ops(const uint8_t *record, size_t len, int has_crc,
             return wal_apply_sparse(&r, type, expected_dimension, ops, ctx);
         case GV_WAL_TYPE_INSERT:
         case GV_WAL_TYPE_INSERT_AT:
+        case GV_WAL_TYPE_REPLACE_AT:
         case GV_WAL_TYPE_UPDATE: {
+            uint64_t old_slot = 0;
+            if (type == GV_WAL_TYPE_REPLACE_AT && rd_u64(&r, &old_slot) != 0) return -1;
             if (type != GV_WAL_TYPE_INSERT && rd_u64(&r, &key) != 0) return -1;
             WalVec v;
             if (rd_vec_body(&r, expected_dimension, &v) != 0) return -1;
@@ -1243,10 +1357,12 @@ int wal_apply_record_ops(const uint8_t *record, size_t len, int has_crc,
                 if (ops->on_update && ops->on_update(ctx, (size_t)key, v.data, expected_dimension,
                                                      v.keys, v.values, v.meta_count) != 0) rc = -2;
             } else if (ops->on_insert) {
-                uint64_t slot = type == GV_WAL_TYPE_INSERT_AT ? key : GV_WAL_SLOT_NONE;
+                uint64_t slot = type != GV_WAL_TYPE_INSERT ? key : GV_WAL_SLOT_NONE;
                 if (ops->on_insert(ctx, slot, v.data, expected_dimension, v.keys, v.values,
                                    v.meta_count) != 0) rc = -2;
             }
+            if (rc == 0 && type == GV_WAL_TYPE_REPLACE_AT && ops->on_delete &&
+                ops->on_delete(ctx, (size_t)old_slot) != 0) rc = -2;
             wal_vec_free(&v);
             return rc;
         }
@@ -1263,8 +1379,9 @@ static void wal_drop_tail(FILE *f, uint64_t start) {
     }
 }
 
-int wal_replay_ops(const char *path, size_t expected_dimension, const GV_WALReplayOps *ops,
-                   void *ctx, uint32_t expected_index_type) {
+int wal_replay_segment(const char *path, size_t expected_dimension, const GV_WALReplayOps *ops,
+                       void *ctx, uint32_t expected_index_type, uint64_t *end_out) {
+    if (end_out) *end_out = 0;
     if (path == NULL || expected_dimension == 0) return -1;
 
     FILE *f = fopen(path, "r+b");
@@ -1273,8 +1390,8 @@ int wal_replay_ops(const char *path, size_t expected_dimension, const GV_WALRepl
 
     uint32_t version = 0;
     uint64_t durable = 0;
-    if (wal_read_header_ex(f, expected_dimension, expected_index_type, &version, NULL, NULL,
-                           &durable) != 0) {
+    if (wal_read_header(f, expected_dimension, expected_index_type, &version, NULL, NULL,
+                        &durable, NULL) != 0) {
         fclose(f);
         return -1;
     }
@@ -1327,7 +1444,13 @@ int wal_replay_ops(const char *path, size_t expected_dimension, const GV_WALRepl
         pos += len;
     }
     fclose(f);
+    if (end_out) *end_out = pos;
     return result;
+}
+
+int wal_replay_ops(const char *path, size_t expected_dimension, const GV_WALReplayOps *ops,
+                   void *ctx, uint32_t expected_index_type) {
+    return wal_replay_segment(path, expected_dimension, ops, ctx, expected_index_type, NULL);
 }
 
 typedef struct {
@@ -1433,6 +1556,13 @@ typedef struct {
     size_t index;
 } WalDump;
 
+/** @brief Print metadata pairs and end the line. */
+static int dump_meta(const WalDump *d, const char *const *keys, const char *const *values, size_t count) {
+    for (size_t i = 0; i < count; i++) fprintf(d->out, " meta[%s]=%s", keys[i], values[i]);
+    fprintf(d->out, "\n");
+    return 0;
+}
+
 static int dump_insert(void *c, uint64_t slot, const float *data, size_t dimension,
                        const char *const *keys, const char *const *values, size_t count) {
     WalDump *d = (WalDump *)c;
@@ -1445,9 +1575,7 @@ static int dump_insert(void *c, uint64_t slot, const float *data, size_t dimensi
         gv_snprintf_c(fb, sizeof(fb), " second=%.6f", data[1]);
         fputs(fb, d->out);
     }
-    for (size_t i = 0; i < count; i++) fprintf(d->out, " meta[%s]=%s", keys[i], values[i]);
-    fprintf(d->out, "\n");
-    return 0;
+    return dump_meta(d, keys, values, count);
 }
 
 static int dump_delete(void *c, size_t idx) {
@@ -1463,9 +1591,7 @@ static int dump_update(void *c, size_t idx, const float *data, size_t dimension,
     gv_snprintf_c(fb, sizeof(fb), "#%zu UPDATE index=%zu dim=%zu first=%.6f", d->index++, idx,
                   dimension, data[0]);
     fputs(fb, d->out);
-    for (size_t i = 0; i < count; i++) fprintf(d->out, " meta[%s]=%s", keys[i], values[i]);
-    fprintf(d->out, "\n");
-    return 0;
+    return dump_meta(d, keys, values, count);
 }
 
 static int dump_ivfdisk(void *c, uint64_t head, uint64_t vid, const float *data, size_t dimension) {
@@ -1483,17 +1609,20 @@ static int dump_sparse_insert(void *c, uint64_t slot, const uint32_t *indices, c
     (void)indices;
     (void)values;
     fprintf(d->out, "#%zu SPARSE_INSERT slot=%llu nnz=%zu", d->index++, (unsigned long long)slot, nnz);
-    for (size_t i = 0; i < count; i++) fprintf(d->out, " meta[%s]=%s", keys[i], vals[i]);
-    fprintf(d->out, "\n");
-    return 0;
+    return dump_meta(d, keys, vals, count);
 }
 
 static int dump_sparse_meta(void *c, uint64_t slot, const char *const *keys,
                             const char *const *vals, size_t count) {
     WalDump *d = (WalDump *)c;
     fprintf(d->out, "#%zu SPARSE_META slot=%llu", d->index++, (unsigned long long)slot);
-    for (size_t i = 0; i < count; i++) fprintf(d->out, " meta[%s]=%s", keys[i], vals[i]);
-    fprintf(d->out, "\n");
+    return dump_meta(d, keys, vals, count);
+}
+
+static int dump_compact(void *c, uint64_t rows, const uint8_t *runs, size_t len) {
+    WalDump *d = (WalDump *)c;
+    (void)runs;
+    fprintf(d->out, "#%zu COMPACT rows=%llu bytes=%zu\n", d->index++, (unsigned long long)rows, len);
     return 0;
 }
 
@@ -1502,14 +1631,14 @@ int wal_dump(const char *path, size_t expected_dimension, uint32_t expected_inde
     FILE *f = fopen(path, "rb");
     if (f == NULL) return (errno == ENOENT) ? 0 : -1;
     uint32_t version = 0, file_index = 0;
-    int hdr = wal_read_header(f, expected_dimension, expected_index_type, &version, &file_index, NULL);
+    int hdr = wal_read_header(f, expected_dimension, expected_index_type, &version, &file_index, NULL, NULL, NULL);
     fclose(f);
     if (hdr != 0) return -1;
     fprintf(out, "WAL %s: version=%u dimension=%zu index_type=%u\n", path, version,
             expected_dimension, file_index);
     WalDump d = { out, 0 };
     GV_WALReplayOps ops = { dump_insert, dump_delete, dump_update, dump_ivfdisk,
-                            dump_sparse_insert, dump_sparse_meta };
+                            dump_sparse_insert, dump_sparse_meta, dump_compact };
     return wal_replay_ops(path, expected_dimension, &ops, &d, expected_index_type);
 }
 
@@ -1531,6 +1660,8 @@ void wal_close(GV_WAL *wal) {
     }
     pthread_mutex_unlock(&g_wal_registry_lock);
     wal_flusher_stop(wal);
+    (void)wal_settle_rotation(wal);
+    if (wal->sealed) fclose(wal->sealed);
     if (wal->file) {
         wal_sync(wal->file);
         fclose(wal->file);
@@ -1572,6 +1703,58 @@ int wal_reset(const char *path) {
     return 0;
 }
 
+/** @brief Open a WAL file read-only and report its header geometry. */
+static FILE *wal_open_records(const char *path, int *has_crc, uint64_t *start, uint64_t *end) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    uint32_t version = 0;
+    if (wal_read_header(f, 0, 0, &version, NULL, NULL, NULL, NULL) != 0 || wal_fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long long e = wal_ftell(f);
+    if (e < 0) {
+        fclose(f);
+        return NULL;
+    }
+    *has_crc = version >= 2;
+    *start = wal_header_size(version);
+    *end = (uint64_t)e;
+    return f;
+}
+
+/** @brief Count the records from @p *pos, which moves behind the last good one. */
+static uint64_t wal_count_records(FILE *f, uint64_t *pos, uint64_t end, int has_crc) {
+    uint64_t n = 0, len = 0;
+    for (; *pos < end && wal_record_extent(f, *pos, end, 0, has_crc, &len) == 0; *pos += len) n++;
+    return n;
+}
+
+/** @brief Entries in the live file, reading only the records appended since the last call. */
+static uint64_t wal_count_own(GV_WAL *wal) {
+    pthread_mutex_lock(&wal->index_lock);
+    uint64_t n = wal->index_built ? wal->offset_count : wal->counted, at = wal->counted_to, cuts = wal->cuts;
+    uint64_t upto = wal->index_built ? 0 : wal->bytes;
+    pthread_mutex_unlock(&wal->index_lock);
+    if (at >= upto) return n;
+    int has_crc = 0;
+    uint64_t pos = 0, end = 0;
+    if (wal->file != NULL) (void)fflush(wal->file);
+    FILE *f = wal_open_records(wal->path, &has_crc, &pos, &end);
+    if (f == NULL) return n;
+    if (end > upto) end = upto;
+    if (at > pos) pos = at;
+    n += wal_count_records(f, &pos, end, has_crc);
+    fclose(f);
+    pthread_mutex_lock(&wal->index_lock);
+    if (cuts == wal->cuts) {
+        wal->counted = n;
+        wal->counted_to = pos;
+    }
+    pthread_mutex_unlock(&wal->index_lock);
+    return n;
+}
+
 /** @brief Atomically replace the WAL with an empty header-only log for @p gen; caller holds sync_lock exclusively. */
 static int wal_truncate_locked(GV_WAL *wal, uint64_t gen) {
     GV_AtomicFile af;
@@ -1579,7 +1762,9 @@ static int wal_truncate_locked(GV_WAL *wal, uint64_t gen) {
     if (f == NULL) {
         return -1;
     }
-    int ok = wal_write_header(f, GV_WAL_VERSION, wal->dimension, wal->index_type, gen) == 0;
+    WalLineage from = {.first_entry = wal->first_entry + wal_count_own(wal)};
+    int ok = wal_write_header(f, GV_WAL_VERSION, wal->dimension, wal->index_type, gen) == 0 &&
+             wal_put_lineage(f, from) == 0;
     if (wal->file != NULL) {
         fclose(wal->file);
     }
@@ -1602,6 +1787,8 @@ static int wal_truncate_locked(GV_WAL *wal, uint64_t gen) {
     pthread_mutex_lock(&wal->index_lock);
     wal->bytes = end > 0 ? (uint64_t)end : 0;
     wal->offset_count = 0;
+    wal->first_entry = from.first_entry;
+    wal->counted = wal->counted_to = 0;
     pthread_mutex_unlock(&wal->index_lock);
     wal->alloc_end = wal->bytes;
 
@@ -1616,12 +1803,18 @@ int wal_truncate_gen(GV_WAL *wal, uint64_t gen) {
     if (wal == NULL || wal->path == NULL) {
         return -1;
     }
+    (void)wal_settle_rotation(wal);
     pthread_rwlock_wrlock(&wal->sync_lock);
     int rc = wal_truncate_locked(wal, gen);
     if (rc != 0) wal_mark_failed(wal);
     pthread_rwlock_unlock(&wal->sync_lock);
-    if (rc == 0) wal_mark_durable(wal);
-    return rc;
+    if (rc != 0) return rc;
+    pthread_mutex_lock(&wal->gc_lock);
+    if (wal->sealed != NULL) fclose(wal->sealed);
+    wal->sealed = NULL;
+    pthread_mutex_unlock(&wal->gc_lock);
+    wal_mark_durable(wal);
+    return 0;
 }
 
 int wal_truncate(GV_WAL *wal) {
@@ -1629,6 +1822,127 @@ int wal_truncate(GV_WAL *wal) {
         return -1;
     }
     return wal_truncate_gen(wal, wal->gen);
+}
+
+int wal_segment_path(const char *path, uint64_t gen, char *out, size_t size) {
+    int n = path != NULL ? snprintf(out, size, "%s.g%llu", path, (unsigned long long)gen) : -1;
+    return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+int wal_segment_exists(const char *path, uint64_t gen) {
+    char seg[4200];
+    return wal_segment_path(path, gen, seg, sizeof(seg)) == 0 && access(seg, F_OK) == 0;
+}
+
+void wal_drop_segments(const char *path, uint64_t gen) {
+    char seg[4200];
+    uint64_t from = gen;
+    while (from > 0 && wal_segment_exists(path, from - 1)) from--;
+    for (; from < gen; from++)
+        if (wal_segment_path(path, from, seg, sizeof(seg)) == 0) (void)remove(seg);
+}
+
+int wal_segment_info(const char *path, uint64_t *gen, uint64_t *prev_end, uint64_t *durable, uint64_t *first_entry) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return -1;
+    uint32_t version = 0;
+    WalLineage from;
+    int rc = wal_read_header(f, 0, 0, &version, NULL, gen, durable, &from);
+    if (rc == 0 && prev_end != NULL) *prev_end = from.prev_end;
+    if (rc == 0 && first_entry != NULL) *first_entry = from.first_entry;
+    fclose(f);
+    return rc;
+}
+
+int wal_start_after(const char *path, size_t dimension, uint32_t index_type, uint64_t gen, uint64_t prev_end) {
+    GV_AtomicFile af;
+    char seg[4200];
+    WalLineage from = {.prev_end = prev_end};
+    if (path == NULL) return -1;
+    if (gen > 0 && wal_segment_path(path, gen - 1, seg, sizeof(seg)) == 0 && access(seg, F_OK) == 0) {
+        if (wal_segment_info(seg, NULL, NULL, NULL, &from.first_entry) != 0) return -1;
+        from.first_entry += wal_count_entries(seg);
+    }
+    FILE *f = gv_atomic_open(&af, path);
+    if (f == NULL) return -1;
+    int ok = wal_write_header(f, GV_WAL_VERSION, dimension, index_type, gen) == 0 && wal_put_lineage(f, from) == 0;
+    return gv_atomic_commit(&af, ok);
+}
+
+int wal_rotate_prepare(GV_WAL *wal) {
+    char next[4200];
+    if (wal == NULL || wal_writes_blocked(wal) || snprintf(next, sizeof(next), "%s.next", wal->path) >= (int)sizeof(next)) return -1;
+    if (wal_settle_rotation(wal) != 0 || wal_sync_upto(wal, wal_seq(wal)) != 0) return -1;
+    FILE *f = fopen(next, "wb");
+    if (f == NULL) return -1;
+    int rc = wal_write_header(f, GV_WAL_VERSION, wal->dimension, wal->index_type, wal->gen + 1);
+    if (rc == 0) rc = wal_sync(f);
+    if (fclose(f) != 0) rc = -1;
+    if (rc != 0) (void)remove(next);
+    (void)wal_count_own(wal);
+    return rc;
+}
+
+int wal_rotate(GV_WAL *wal) {
+    char next[4200], seg[4200];
+    if (wal == NULL || wal_writes_blocked(wal) || wal->sealed != NULL || fflush(wal->file) != 0 ||
+        snprintf(next, sizeof(next), "%s.next", wal->path) >= (int)sizeof(next) ||
+        wal_segment_path(wal->path, wal->gen, seg, sizeof(seg)) != 0)
+        return -1;
+    uint64_t end = wal->bytes;
+    FILE *f = fopen(next, "rb+");
+    if (f == NULL) return -1;
+    WalLineage from = {.prev_end = end, .first_entry = wal->first_entry + wal_count_own(wal)};
+    if (wal_put_lineage(f, from) != 0 || wal_fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -1;
+    }
+#ifdef _WIN32
+    fclose(f);
+    pthread_rwlock_wrlock(&wal->sync_lock);
+    int bad = wal_sync(wal->file) != 0;
+    fclose(wal->file);
+    wal->file = NULL;
+    int moved = !bad && rename(wal->path, seg) == 0;
+    if (moved && rename(next, wal->path) != 0) {
+        (void)rename(seg, wal->path);
+        moved = 0;
+    }
+    f = wal->file = fopen(wal->path, "rb+");
+    if (f != NULL) (void)wal_fseek(f, moved ? 0 : (long long)end, moved ? SEEK_END : SEEK_SET);
+    pthread_rwlock_unlock(&wal->sync_lock);
+    if (f == NULL) wal_mark_failed(wal);
+    if (!moved || f == NULL) return -1;
+#else
+    if (rename(wal->path, seg) != 0) {
+        fclose(f);
+        return -1;
+    }
+    if (rename(next, wal->path) != 0) {
+        fclose(f);
+        if (rename(seg, wal->path) != 0) wal_mark_failed(wal);
+        return -1;
+    }
+#endif
+    pthread_mutex_lock(&wal->gc_lock);
+    pthread_mutex_lock(&wal->index_lock);
+#ifndef _WIN32
+    wal->sealed = wal->file;
+    wal->sealed_end = end;
+    wal->sealed_version = wal->version;
+    wal->file = f;
+#endif
+    wal->version = GV_WAL_VERSION;
+    wal->gen += 1;
+    wal->rotations += 1;
+    wal->since_sync = 0;
+    wal->bytes = wal->alloc_end = wal->dbytes = wal_header_size(GV_WAL_VERSION);
+    wal->offset_count = 0;
+    wal->first_entry = from.first_entry;
+    wal->counted = wal->counted_to = 0;
+    pthread_mutex_unlock(&wal->index_lock);
+    pthread_mutex_unlock(&wal->gc_lock);
+    return 0;
 }
 
 uint64_t wal_generation(const GV_WAL *wal) {
@@ -1640,26 +1954,6 @@ uint64_t wal_size(const GV_WAL *wal) {
         return 0;
     }
     return wal_mark(wal);
-}
-
-/** @brief Open a WAL file read-only and report its header geometry. */
-static FILE *wal_open_records(const char *path, int *has_crc, uint64_t *start, uint64_t *end) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    uint32_t version = 0;
-    if (wal_read_header(f, 0, 0, &version, NULL, NULL) != 0 || wal_fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    long long e = wal_ftell(f);
-    if (e < 0) {
-        fclose(f);
-        return NULL;
-    }
-    *has_crc = version >= 2;
-    *start = wal_header_size(version);
-    *end = (uint64_t)e;
-    return f;
 }
 
 /** @brief Build the record-offset index of an open WAL by scanning its file once. */
@@ -1679,6 +1973,13 @@ static void wal_index_build_locked(GV_WAL *wal) {
     fclose(f);
 }
 
+/** @brief The WAL open in this process at @p path, or NULL; caller holds g_wal_registry_lock. */
+static GV_WAL *wal_find_open_locked(const char *path) {
+    GV_WAL *w = __atomic_load_n(&g_wal_registry, __ATOMIC_ACQUIRE);
+    while (w != NULL && strcmp(w->path, path) != 0) w = w->next_open;
+    return w;
+}
+
 /**
  * @brief Resolve entry @p entry_index of the in-process WAL open at @p path via its offset index.
  * @return 1 when the WAL is open here (with *out_found set), 0 when it is not open in-process.
@@ -1688,9 +1989,8 @@ static int wal_index_lookup(const char *path, uint64_t entry_index, uint64_t *ou
     int open_here = 0;
     *out_found = 0;
     pthread_mutex_lock(&g_wal_registry_lock);
-    for (GV_WAL *w = __atomic_load_n(&g_wal_registry, __ATOMIC_ACQUIRE); w != NULL;
-         w = w->next_open) {
-        if (strcmp(w->path, path) != 0) continue;
+    GV_WAL *w = wal_find_open_locked(path);
+    if (w != NULL) {
         pthread_mutex_lock(&w->index_lock);
         if (!w->index_built) wal_index_build_locked(w);
         if (w->index_built) {
@@ -1705,7 +2005,6 @@ static int wal_index_lookup(const char *path, uint64_t entry_index, uint64_t *ou
             }
         }
         pthread_mutex_unlock(&w->index_lock);
-        break;
     }
     pthread_mutex_unlock(&g_wal_registry_lock);
     return open_here;
@@ -1723,12 +2022,7 @@ uint64_t wal_count_entries(const char *path) {
     uint64_t pos = 0, end = 0;
     FILE *f = wal_open_records(path, &has_crc, &pos, &end);
     if (!f) return 0;
-    while (pos < end) {
-        uint64_t rlen = 0;
-        if (wal_record_extent(f, pos, end, 0, has_crc, &rlen) != 0) break;
-        pos += rlen;
-        count++;
-    }
+    count = wal_count_records(f, &pos, end, has_crc);
     fclose(f);
     return count;
 }
@@ -1788,22 +2082,62 @@ int wal_read_entry_at(const char *path, uint64_t entry_index, uint8_t *out_type,
     return 0;
 }
 
+/** @brief Entries logged before the live log at @p path. */
+static uint64_t wal_first_entry(const char *path) {
+    uint64_t first = 0;
+    pthread_mutex_lock(&g_wal_registry_lock);
+    GV_WAL *w = wal_find_open_locked(path);
+    if (w != NULL) {
+        pthread_mutex_lock(&w->index_lock);
+        first = w->first_entry;
+        pthread_mutex_unlock(&w->index_lock);
+    }
+    pthread_mutex_unlock(&g_wal_registry_lock);
+    if (w == NULL) (void)wal_segment_info(path, NULL, NULL, NULL, &first);
+    return first;
+}
+
+/** @brief Name and first entry of the log sealed just before the live one at @p path; 0, or -1 when it is not kept. */
+static int wal_sealed_before(const char *path, char *seg, size_t size, uint64_t *first) {
+    uint64_t gen = 0;
+    return wal_segment_info(path, &gen, NULL, NULL, NULL) == 0 && gen > 0 && wal_segment_path(path, gen - 1, seg, size) == 0
+               ? wal_segment_info(seg, NULL, NULL, NULL, first) : -1;
+}
+
+void wal_positions(const char *path, uint64_t *first, uint64_t *end) {
+    char seg[4200];
+    uint64_t from = 0, n = 0;
+    if (path != NULL) {
+        do {
+            from = wal_first_entry(path);
+            n = wal_count_entries(path);
+        } while (from != wal_first_entry(path));
+    }
+    if (first != NULL && (path == NULL || wal_sealed_before(path, seg, sizeof(seg), first) != 0)) *first = from;
+    if (end != NULL) *end = from + n;
+}
+
+/** @brief Read entry @p pos from the log sealed just before the live one; 0, or 1 when that log is not kept. */
+static int wal_read_sealed(const char *path, uint64_t pos, uint8_t *out_type, uint8_t **out_buf, size_t *out_len) {
+    char seg[4200];
+    uint64_t first = 0;
+    if (wal_sealed_before(path, seg, sizeof(seg), &first) != 0 || pos < first) return 1;
+    return wal_read_entry_at(seg, pos - first, out_type, out_buf, out_len) == 0 ? 0 : 1;
+}
+
+int wal_read_position(const char *path, uint64_t pos, uint8_t *out_type, uint8_t **out_buf, size_t *out_len) {
+    if (path == NULL || out_buf == NULL || out_len == NULL) return -1;
+    for (;;) {
+        uint64_t first = wal_first_entry(path);
+        int rc = pos < first ? wal_read_sealed(path, pos, out_type, out_buf, out_len)
+                             : wal_read_entry_at(path, pos - first, out_type, out_buf, out_len);
+        if (first == wal_first_entry(path)) return rc;
+        gv_free(*out_buf);
+        *out_buf = NULL;
+    }
+}
+
 int wal_append_raw(GV_WAL *wal, const uint8_t *record, size_t len) {
     if (!wal || !wal->file || wal_writes_blocked(wal) || !record || len == 0) return -1;
-    uint64_t start = wal->bytes;
-    if (wal_put(wal, record, len, start) != 0) {
-        wal_mark_failed(wal);
-        (void)wal_truncate_to(wal, start);
-        return -1;
-    }
-    pthread_mutex_lock(&wal->index_lock);
-    wal_index_push_locked(wal, start);
-    wal->bytes = start + len;
-    uint64_t seq = ++wal->wseq;
-    pthread_mutex_unlock(&wal->index_lock);
-    if (__atomic_load_n(&wal->period_ms, __ATOMIC_SEQ_CST) != 0) return 0;
-    wal->since_sync++;
-    if (wal->sync_interval > 1 && wal->since_sync < wal->sync_interval) return 0;
-    wal->since_sync = 0;
-    return wal_sync_upto(wal, seq);
+    return wal_write_record(wal, record, len, 0);
 }

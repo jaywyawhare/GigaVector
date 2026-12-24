@@ -1,11 +1,9 @@
-#include <errno.h>
 #include <stdint.h>
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -23,8 +21,7 @@
 #include "storage/sparse_vector.h"
 #include "storage/tiered_storage.h"
 
-/** @brief Feed result ids to the tiering access tracker so the hot set drives promotion. */
-static void db_note_accesses(const GV_Database *db, const GV_SearchResult *r, int n) {
+void db_note_accesses(const GV_Database *db, const GV_SearchResult *r, int n) {
     if (n <= 0 || !db->tiering_enabled || !db->tiered_storage) return;
     for (int i = 0; i < n; i++) gv_db_record_vector_access((GV_Database *)db, r[i].id);
 }

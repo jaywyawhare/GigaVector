@@ -328,11 +328,7 @@ static int test_wal_fsync_truncate_ordering(void) {
            "clean replay ok");
     ASSERT(clean == N, "clean replay saw all records");
 
-    FILE *f = fopen(wal_path, "rb");
-    ASSERT(f != NULL, "open for size");
-    ASSERT(fseek(f, 0, SEEK_END) == 0, "seek end");
-    long sz = ftell(f);
-    fclose(f);
+    long sz = gv_test_file_size(wal_path);
     ASSERT(sz > 8, "wal non-trivial");
 
     ASSERT(truncate(wal_path, sz - 5) == 0, "truncate mid-record");
@@ -346,15 +342,6 @@ static int test_wal_fsync_truncate_ordering(void) {
 
     remove(wal_path);
     return 0;
-}
-
-static long gv_file_size(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
-    long s = ftell(f);
-    fclose(f);
-    return s;
 }
 
 static int test_wal_size(void) {
@@ -398,12 +385,12 @@ static int test_db_wal_checkpoint(void) {
         v[0] = (float)i; v[1] = (float)(i + 1);
         ASSERT(db_add_vector(db, v, 2) == 0, "add vector");
     }
-    long grown = gv_file_size(wal_path);
+    long grown = gv_test_file_size(wal_path);
     ASSERT(grown > 0, "wal grew on disk");
 
     int ck = db_wal_checkpoint_if_needed(db, 1);
     ASSERT(ck == 1, "checkpoint ran when over threshold");
-    long after = gv_file_size(wal_path);
+    long after = gv_test_file_size(wal_path);
     ASSERT(after >= 0 && after < grown, "wal shrank after checkpoint");
 
     ASSERT(db_wal_checkpoint_if_needed(db, (size_t)1 << 30) == 0, "no checkpoint below threshold");
@@ -581,16 +568,6 @@ static int test_db_wal_sync_period(void) {
 }
 
 #ifndef _WIN32
-/** @brief Flip one byte of @p path at @p off. */
-static int flip_byte(const char *path, long off) {
-    FILE *f = fopen(path, "r+b");
-    if (f == NULL) return -1;
-    int c = (fseek(f, off, SEEK_SET) == 0) ? fgetc(f) : EOF;
-    int rc = (c != EOF && fseek(f, off, SEEK_SET) == 0 && fputc(c ^ 0x5A, f) != EOF) ? 0 : -1;
-    fclose(f);
-    return rc;
-}
-
 /** @brief Set the durable-prefix mark of a v6 log header, as a power loss before later syncs would. */
 static int set_durable_mark(const char *path, uint64_t end) {
     FILE *f = fopen(path, "r+b");
@@ -637,11 +614,11 @@ static int test_wal_prealloc_recovery(void) {
     ASSERT(replay_count(p) == 4, "clean preallocated log replays every record");
 
     ASSERT(write_four(p, at) == 0, "rewrite");
-    ASSERT(flip_byte(p, (long)at[3] + 6) == 0, "tear the last record");
+    ASSERT(gv_test_flip_byte(p, (long)at[3] + 6, 0x5A) == 0, "tear the last record");
     ASSERT(replay_count(p) == 3, "torn record past the durable mark is dropped");
 
     ASSERT(write_four(p, at) == 0, "rewrite");
-    ASSERT(flip_byte(p, (long)at[2] + 6) == 0, "tear the third record, keep the fourth");
+    ASSERT(gv_test_flip_byte(p, (long)at[2] + 6, 0x5A) == 0, "tear the third record, keep the fourth");
     ASSERT(replay_count(p) == -1, "a tear the header marks durable is corruption");
     ASSERT(set_durable_mark(p, at[2]) == 0, "power loss before the third sync");
     GV_WAL *wal = wal_open(p, 2, GV_INDEX_TYPE_KDTREE);
@@ -652,7 +629,7 @@ static int test_wal_prealloc_recovery(void) {
     ASSERT(replay_count(p) == 3, "unacknowledged record after the tear never comes back");
 
     ASSERT(write_four(p, at) == 0, "rewrite");
-    ASSERT(flip_byte(p, (long)at[0] + 6) == 0, "corrupt the first record");
+    ASSERT(gv_test_flip_byte(p, (long)at[0] + 6, 0x5A) == 0, "corrupt the first record");
     ASSERT(replay_count(p) == -1, "corruption inside the durable prefix is refused");
     ASSERT(wal_open(p, 2, GV_INDEX_TYPE_KDTREE) == NULL, "open refuses it too");
     remove(p);

@@ -30,4 +30,10 @@ int repl_log_truncate(GV_ReplLog *log, uint64_t from);
 /** @brief Durably record that entries below @p applied are applied, compacting the log when idle. */
 int repl_log_commit(GV_ReplLog *log, uint64_t applied, int nothing_pending);
 
+/** @brief Durably record that the compaction at @p index is about to run on @p slots slots; the next commit ends it. */
+int repl_log_mark_compact(GV_ReplLog *log, uint64_t index, uint64_t slots);
+
+/** @brief 1 when a compaction was marked and no commit followed, with where it is and the slots it started from. */
+int repl_log_marked(const GV_ReplLog *log, uint64_t *index, uint64_t *slots);
+
 #endif

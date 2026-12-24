@@ -268,6 +268,61 @@ int wal_truncate_gen(GV_WAL *wal, uint64_t gen);
 /** @brief Checkpoint generation the open WAL was last truncated for (header for v5+, legacy .ckptgen sidecar before). */
 uint64_t wal_generation(const GV_WAL *wal);
 
+/**
+ * @brief Write the empty log wal_rotate() switches to and make everything appended so far durable; blocks nobody.
+ * @return 0, or -1 when no rotation can follow.
+ */
+int wal_rotate_prepare(GV_WAL *wal);
+
+/** First byte of a COMPACT record. */
+#define GV_WAL_TYPE_COMPACT 10u
+
+/** Largest log header of any version; a durable mark no higher covers no record. */
+#define GV_WAL_HEADER_MAX 48u
+
+/**
+ * @brief Seal the log as wal_segment_path(path, generation) and continue in an empty one of the next generation.
+ *
+ * No fsync happens here: the next group commit makes the sealed log and both renames durable before it
+ * acknowledges anything written to the new log. Appends must be excluded and wal_rotate_prepare() must have run.
+ * @return 0, or -1 with the old log still in use.
+ */
+int wal_rotate(GV_WAL *wal);
+
+/** @brief Wait until a finished wal_rotate() is durable; 0 or -1. */
+int wal_settle_rotation(GV_WAL *wal);
+
+/** @brief 1 when @p wal holds at least one record. */
+int wal_has_records(const GV_WAL *wal);
+
+/** @brief Name of the sealed log of generation @p gen of the log at @p path; 0 or -1. */
+int wal_segment_path(const char *path, uint64_t gen, char *out, size_t size);
+
+/** @brief 1 when the sealed log of generation @p gen exists. */
+int wal_segment_exists(const char *path, uint64_t gen);
+
+/** @brief Remove the sealed logs older than generation @p gen, oldest first. */
+void wal_drop_segments(const char *path, uint64_t gen);
+
+/**
+ * @brief Read the header of the log file at @p path; any output may be NULL.
+ * @param prev_end Bytes in the log it continues, 0 = none.
+ * @param durable The durable mark.
+ * @param first_entry Entries logged before this file.
+ * @return 0 or -1.
+ */
+int wal_segment_info(const char *path, uint64_t *gen, uint64_t *prev_end, uint64_t *durable, uint64_t *first_entry);
+
+/**
+ * @brief Append a COMPACT record: rows with a nonzero @p drop byte leave and the others close the gaps in order.
+ * @param deferred Set to 1 when the caller owes a wal_fsync_deferred().
+ * @return 0 or -1.
+ */
+int wal_append_compact(GV_WAL *wal, const uint8_t *drop, size_t rows, int *deferred);
+
+/** @brief Expand the run lengths of a COMPACT record into one byte per row; -1 when they do not cover @p rows rows. */
+int wal_compact_runs(const uint8_t *runs, size_t len, size_t rows, uint8_t *drop);
+
 /** @brief Read the legacy "<wal_path>.ckptgen" sidecar of a pre-v5 WAL; 0 if missing or corrupt. */
 uint64_t wal_read_ckpt_gen(const char *wal_path);
 
@@ -293,6 +348,21 @@ uint64_t wal_size(const GV_WAL *wal);
  */
 int wal_read_entry_at(const char *path, uint64_t entry_index, uint8_t *out_type,
                       uint8_t **out_buf, size_t *out_len);
+
+/**
+ * @brief Positions wal_read_position() can serve for the log at @p path, counted over every log since the first one.
+ *
+ * Unlike the index wal_read_entry_at() takes, a position stays the same when a checkpoint starts a new log.
+ * @param first Oldest position left; earlier entries were checkpointed away.
+ * @param end One past the position of the last entry.
+ */
+void wal_positions(const char *path, uint64_t *first, uint64_t *end);
+
+/**
+ * @brief Read the record at position @p pos (see wal_positions()) from the live log or the one sealed before it.
+ * @return 0, 1 when a checkpoint dropped that entry, -1 when it does not exist yet or cannot be read.
+ */
+int wal_read_position(const char *path, uint64_t pos, uint8_t *out_type, uint8_t **out_buf, size_t *out_len);
 
 /**
  * @brief Append a pre-serialized WAL record (type byte + payload + optional CRC).
@@ -338,6 +408,7 @@ typedef struct {
                             const char *const *metadata_values, size_t metadata_count);
     int (*on_sparse_meta)(void *ctx, uint64_t slot, const char *const *metadata_keys,
                           const char *const *metadata_values, size_t metadata_count);
+    int (*on_compact)(void *ctx, uint64_t rows, const uint8_t *runs, size_t runs_len);
 } GV_WALReplayOps;
 
 /** @brief Durable sparse row insert at @p slot (indices must be < the WAL dimension). */
@@ -349,6 +420,11 @@ int wal_append_sparse_insert_at(GV_WAL *wal, uint64_t slot, const uint32_t *indi
 /** @brief Durable merge of metadata pairs into the sparse row at @p slot. */
 int wal_append_sparse_meta(GV_WAL *wal, uint64_t slot, const char *const *metadata_keys,
                            const char *const *metadata_values, size_t metadata_count);
+
+/** @brief wal_append_insert_at_deferred() that also deletes the row at @p old_slot: recovery sees both changes or neither. */
+int wal_append_replace_at_deferred(GV_WAL *wal, uint64_t slot, uint64_t old_slot, const float *data,
+                                   size_t dimension, const char *const *metadata_keys,
+                                   const char *const *metadata_values, size_t metadata_count);
 
 /** @brief Deferred-fsync INSERT record that carries the slot the insert was assigned. */
 int wal_append_insert_at_deferred(GV_WAL *wal, uint64_t slot, const float *data, size_t dimension,
@@ -388,6 +464,13 @@ int wal_rollback(GV_WAL *wal, uint64_t mark);
  */
 int wal_replay_ops(const char *path, size_t expected_dimension, const GV_WALReplayOps *ops,
                    void *ctx, uint32_t expected_index_type);
+
+/** @brief wal_replay_ops() that also reports where the intact records of the log end. */
+int wal_replay_segment(const char *path, size_t expected_dimension, const GV_WALReplayOps *ops,
+                       void *ctx, uint32_t expected_index_type, uint64_t *end_out);
+
+/** @brief Create or replace the log at @p path with an empty one of generation @p gen continuing a log of @p prev_end bytes; 0 or -1. */
+int wal_start_after(const char *path, size_t dimension, uint32_t index_type, uint64_t gen, uint64_t prev_end);
 
 /**
  * @brief Validate one serialized WAL record in full, then apply it through @p ops.

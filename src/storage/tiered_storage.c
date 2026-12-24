@@ -1,7 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <time.h>
 #include <sys/time.h>
 
 #include "storage/tiered_storage.h"
@@ -12,7 +11,7 @@
 
 struct GV_TieredStorageManager {
     uint64_t      *insert_times_us; /**< Per-slot insertion timestamp (us since epoch). */
-    uint32_t      *access_counts;   /**< Per-slot access counter (Phase 4). */
+    uint32_t      *access_counts;   /**< Per-slot access counter. */
     uint64_t      *last_access_us;  /**< Per-slot last-access timestamp (us; 0 = never). */
     size_t         capacity;        /**< Allocated slots. */
     uint64_t       hot_cutoff_us;   /**< Age-HOT rows inserted before this are WARM (hot_max_vectors cap); 0 = no cap. */

@@ -1,6 +1,6 @@
 /**
  * @file document_ingest.c
- * @brief Document ingest coordinator (Phase 2). Chunk -> embed -> db, and
+ * @brief Document ingest coordinator. Chunk -> embed -> db, and
  *        optionally extract triples -> kg and facts -> memory, all sharing
  *        each chunk's chunk_id.
  */

@@ -14,24 +14,6 @@ static int is_sentence_end(char c) {
     return c == '.' || c == '!' || c == '?' || c == '\n';
 }
 
-/**
- * @brief Calculate importance score using the SOTA multi-factor algorithm.
- *
- * This replaces the old hardcoded heuristics with the comprehensive
- * importance scoring system that considers:
- * - Content informativeness and lexical diversity
- * - Specificity (numbers, proper nouns, concrete details)
- * - Salience (emotional markers, personal relevance)
- * - Entity density (named entities, structured data)
- */
-static double calculate_importance(const char *content, size_t len) {
-    if (content == NULL || len == 0) {
-        return 0.0;
-    }
-
-    return importance_score_content(content, len);
-}
-
 static GV_MemoryType detect_type_from_keywords(const char *content) {
     if (content == NULL) {
         return GV_MEMORY_TYPE_FACT;
@@ -111,7 +93,7 @@ int memory_extract_candidates_from_conversation(const char *conversation,
                     memcpy(sentence, sentence_start, sentence_len);
                     sentence[sentence_len] = '\0';
                     
-                    double importance = calculate_importance(sentence, sentence_len);
+                    double importance = importance_score_content(sentence, sentence_len);
                     
                     if (importance >= threshold) {
                         candidates[candidate_idx].content = sentence;

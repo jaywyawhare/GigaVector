@@ -12,9 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 #include <time.h>
 #include <errno.h>
 #include "core/compat.h"
@@ -48,14 +45,7 @@ static size_t vacuum_count_deleted(const GV_Database *db) {
     return rows != NULL ? rows->deleted_count : 0;
 }
 
-/**
- * @brief Compute fragmentation ratio.
- *
- * fragmentation = deleted / (deleted + active)
- * where (deleted + active) == storage->count.
- *
- * Caller must hold at least a read lock on db->rwlock.
- */
+/** @brief Deleted share of the stored rows (caller holds at least the read lock). */
 static double vacuum_compute_fragmentation(const GV_Database *db) {
     GV_SoAStorage *rows = db_row_store(db);
     if (rows == NULL || rows->count == 0) {
@@ -64,17 +54,15 @@ static double vacuum_compute_fragmentation(const GV_Database *db) {
     return (double)rows->deleted_count / (double)rows->count;
 }
 
-/**
- * @brief Perform a single vacuum pass with batch processing.
- *
- * Scans SoA storage, identifies deleted slots, compacts by moving active
- * vectors to fill gaps.  Processes batch_size vectors at a time and yields
- * between batches when priority == 0 (low).
- *
- * Caller must NOT hold db->rwlock -- the function acquires it internally.
- *
- * @return 0 on success, -1 on error.
- */
+/** @brief Record the end of a run that began at monotonic @p t_start; mgr->mutex held. */
+static void vacuum_finish_locked(GV_VacuumManager *mgr, GV_VacuumState state, uint64_t t_start) {
+    mgr->stats.state = state;
+    mgr->stats.completed_at = vacuum_get_epoch_ms();
+    mgr->stats.duration_ms = vacuum_get_time_ms() - t_start;
+    mgr->stats.total_runs++;
+}
+
+/** @brief Compact once when the thresholds are met; takes db->rwlock itself. 0 on success, -1 on error. */
 static int vacuum_run_internal(GV_VacuumManager *mgr) {
     GV_Database *db = mgr->db;
 
@@ -111,16 +99,13 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
 
     uint64_t t_start = vacuum_get_time_ms();
 
-    pthread_rwlock_wrlock(&db->rwlock);
+    pthread_rwlock_rdlock(&db->rwlock);
 
     GV_SoAStorage *storage = db_row_store(db);
     if (storage == NULL || storage->count == 0 || !db_compact_supported(db)) {
         pthread_rwlock_unlock(&db->rwlock);
         pthread_mutex_lock(&mgr->mutex);
-        mgr->stats.state = GV_VACUUM_COMPLETED;
-        mgr->stats.completed_at = vacuum_get_epoch_ms();
-        mgr->stats.duration_ms = vacuum_get_time_ms() - t_start;
-        mgr->stats.total_runs++;
+        vacuum_finish_locked(mgr, GV_VACUUM_COMPLETED, t_start);
         pthread_mutex_unlock(&mgr->mutex);
         return 0;
     }
@@ -131,11 +116,8 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
     if (deleted_count == 0) {
         pthread_rwlock_unlock(&db->rwlock);
         pthread_mutex_lock(&mgr->mutex);
-        mgr->stats.state = GV_VACUUM_COMPLETED;
-        mgr->stats.completed_at = vacuum_get_epoch_ms();
-        mgr->stats.duration_ms = vacuum_get_time_ms() - t_start;
+        vacuum_finish_locked(mgr, GV_VACUUM_COMPLETED, t_start);
         mgr->stats.fragmentation_after = 0.0;
-        mgr->stats.total_runs++;
         pthread_mutex_unlock(&mgr->mutex);
         return 0;
     }
@@ -145,32 +127,24 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
     size_t bytes_reclaimed = deleted_count * dim * sizeof(float);
     size_t vectors_compacted = new_count;
 
-    if (db_compact_soa_storage_locked(db) != 0) {
-        pthread_rwlock_unlock(&db->rwlock);
-
+    pthread_rwlock_unlock(&db->rwlock);
+    if (db_compact_now(db) != 0) {
         pthread_mutex_lock(&mgr->mutex);
-        mgr->stats.state = GV_VACUUM_FAILED;
-        mgr->stats.completed_at = vacuum_get_epoch_ms();
-        mgr->stats.duration_ms = vacuum_get_time_ms() - t_start;
-        mgr->stats.total_runs++;
+        vacuum_finish_locked(mgr, GV_VACUUM_FAILED, t_start);
         pthread_mutex_unlock(&mgr->mutex);
         return -1;
     }
 
+    pthread_rwlock_rdlock(&db->rwlock);
     double frag_after = vacuum_compute_fragmentation(db);
 
     pthread_rwlock_unlock(&db->rwlock);
 
-    uint64_t t_end = vacuum_get_time_ms();
-
     pthread_mutex_lock(&mgr->mutex);
-    mgr->stats.state = GV_VACUUM_COMPLETED;
+    vacuum_finish_locked(mgr, GV_VACUUM_COMPLETED, t_start);
     mgr->stats.vectors_compacted += vectors_compacted;
     mgr->stats.bytes_reclaimed += bytes_reclaimed;
     mgr->stats.fragmentation_after = frag_after;
-    mgr->stats.completed_at = vacuum_get_epoch_ms();
-    mgr->stats.duration_ms = t_end - t_start;
-    mgr->stats.total_runs++;
     pthread_mutex_unlock(&mgr->mutex);
 
     gv_release();

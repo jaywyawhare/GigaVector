@@ -47,7 +47,7 @@ typedef enum {
     GV_INDEX_TYPE_LSH     = 7,
     GV_INDEX_TYPE_IVFSQ8  = 8,
     GV_INDEX_TYPE_IVFTURBOQUANT = 9,
-    GV_INDEX_TYPE_DISKANN = 10,  /**< On-disk Vamana graph (standalone API; Phase 0 suggest). */
+    GV_INDEX_TYPE_DISKANN = 10,  /**< On-disk Vamana graph (standalone API). */
     GV_INDEX_TYPE_IVFDISK = 11,  /**< IVF head + on-disk posting lists per centroid. */
     GV_INDEX_TYPE_RABITQ  = 12   /**< 1-bit randomised binary quantisation with exact rerank. */
 } GV_IndexType;
@@ -125,6 +125,7 @@ typedef struct GV_Database {
     int link_started;              /**< 1 once the background linker thread exists. */
     int link_stop;                 /**< Set to ask the linker to exit. */
     int link_kicked;               /**< Set when new rows await linking. */
+    int link_bulk;                 /**< Set while one thread runs a bulk link job; others wait for it. */
     pthread_t link_thread;         /**< Background HNSW linker thread. */
     pthread_mutex_t link_mutex;    /**< Guards the linker fields above. */
     pthread_cond_t link_cond;      /**< Wakes the linker. */
@@ -162,8 +163,8 @@ typedef struct GV_Database {
     uint64_t hot_max_age_seconds;       /**< Age threshold (s) for HOT->WARM demotion (default 86400). */
     uint64_t warm_max_age_seconds;      /**< Age threshold (s) for WARM->COLD demotion (default 604800). */
     size_t hot_max_vectors;             /**< Maximum hot-tier vector count (0 = unlimited). */
-    uint64_t access_recency_window_seconds; /**< Phase 4: a vector accessed within this window is kept HOT regardless of age (0 = disabled). */
-    uint32_t hot_min_access_count;      /**< Phase 4: access count at/above which a vector is promoted at least one tier warmer (0 = disabled). */
+    uint64_t access_recency_window_seconds; /**< A vector accessed within this window is kept HOT regardless of age (0 = disabled). */
+    uint32_t hot_min_access_count;      /**< Access count at/above which a vector is promoted at least one tier warmer (0 = disabled). */
     GV_TieredStorageManager *tiered_storage; /**< Tiered storage manager; NULL if disabled. */
     struct GV_ValueStore *value_store;   /**< Opt-in WiscKey key-value separation store; NULL unless enabled. */
     GV_OtlpConfig otlp_config;          /**< OpenTelemetry OTLP exporter configuration. */
@@ -182,7 +183,13 @@ typedef struct GV_Database {
     int file_lock_held;                /**< 1 when file_lock_fd holds the "<filepath>.lock" lock. */
     int file_lock_fd;                  /**< Descriptor carrying the file lock. */
     char *file_lock_path;              /**< Path of the lock file. */
-    pthread_mutex_t save_mutex;        /**< Serializes snapshot writers and guards checkpoint_gen. */
+    pthread_mutex_t save_mutex;        /**< Held while a snapshot has to keep writers out; db_write_lock() waits here. */
+    struct GV_PageFile *snapshot;      /**< Open snapshot some rows are still served from, or NULL. */
+    pthread_mutex_t maint_mutex;       /**< Held for a whole snapshot or compaction; taken before every other database lock. */
+    uint64_t log_gen;                  /**< Highest generation a log of this database was started with. */
+    int log_keep;                      /**< Keep the last sealed log after a checkpoint, for followers still reading it. */
+    uint64_t log_compactions;          /**< Durable COMPACT records this process wrote; the leader announces them. */
+    struct GV_DbText *text;            /**< Full-text index over one metadata field, or NULL (see db_text.h). */
 } GV_Database;
 
 typedef struct {
@@ -314,13 +321,8 @@ void db_set_cosine_normalized(GV_Database *db, int enabled);
 /**
  * @brief Open a database from an in-memory snapshot.
  *
- * The snapshot must contain a full GVDB binary image as produced by
- * db_save(), including header, index data, and trailing checksum.
- * This function is read-only: WAL is disabled and modifications are
- * not persisted back to the snapshot.
- *
- * A common pattern is to memory map a snapshot file with mmap_open_readonly()
- * and then call this function with the mapped pointer and size.
+ * The bytes are a whole file written by db_save(). There is no WAL, and
+ * modifications are not written back.
  *
  * @param data Pointer to contiguous snapshot bytes.
  * @param size Size of the snapshot in bytes.
@@ -360,14 +362,21 @@ GV_Database *db_open_mmap(const char *filepath, size_t dimension, GV_IndexType i
 /**
  * @brief Warm the database's on-disk data into the OS page cache.
  *
- * Prefetches the backing data/snapshot file (and WAL) so the first queries after
- * open - especially for mmap-opened or on-disk indexes (DiskANN/IVFDISK) - don't
- * pay cold page-fault latency. In-memory databases are a no-op. Call after open,
- * before serving traffic.
+ * Prefetches the snapshot file and the WAL; a no-op for in-memory databases.
  *
  * @return 0 on success, -1 if @p db is NULL.
  */
 int db_warmup(GV_Database *db);
+
+/**
+ * @brief Verify every page of the open snapshot now instead of on first use.
+ *
+ * A large snapshot is opened without reading it: each page is checksummed before its first use and by a
+ * background thread. Once damage is found every read and save on @p db fails; see storage/page_file.h.
+ *
+ * @return 0 when the snapshot is intact or fully in memory, -1 when it is damaged.
+ */
+int db_verify_snapshot(const GV_Database *db);
 
 /**
  * @brief Release all resources held by the database, including its K-D tree.
@@ -680,6 +689,8 @@ int db_add_vector_with_id_meta(GV_Database *db, const char *string_id,
 
 /**
  * @brief Insert or replace the vector keyed by @p string_id, replacing its metadata.
+ *
+ * The old row goes only once the new one is in, under one lock hold and one WAL sync.
  * @return 0 on success, -1 on error.
  */
 int db_upsert_by_id(GV_Database *db, const char *string_id, const float *data, size_t dimension,
@@ -794,10 +805,7 @@ GV_NODISCARD int db_search(const GV_Database *db, const float *query_data, size_
 
 /**
  * @brief Like db_search but fills only id/distance; results[i].vector is always
- *        NULL and there is nothing to free. For internal consumers (e.g. hybrid
- *        dense fusion) that rank by id/distance and never read the vector. FLAT
- *        skips the per-result copy; other index types fall back to db_search and
- *        release the owned copies so the contract is uniform.
+ *        NULL and there is nothing to free.
  */
 GV_NODISCARD int db_search_scored(const GV_Database *db, const float *query_data,
                  size_t k, GV_SearchResult *results, GV_DistanceType distance_type);
@@ -806,9 +814,7 @@ GV_NODISCARD int db_search_scored(const GV_Database *db, const float *query_data
  * @brief MVCC snapshot search: return only vectors visible at commit version @p snapshot.
  *
  * A vector is visible when it was created at/before @p snapshot and not deleted
- * as of @p snapshot. Used by transactions for repeatable, non-blocking reads.
- * For a database that has never committed a transaction this is identical to
- * db_search (all version stamps are 0).
+ * as of @p snapshot. Same as db_search when no transaction ever committed.
  *
  * @return Number of visible neighbours (0 to k), or -1 on error.
  */
@@ -904,19 +910,14 @@ int db_search_ivfpq_opts(const GV_Database *db, const float *query_data, size_t 
 /**
  * @brief Batch-insert multiple vectors from a contiguous float buffer.
  *
- * Layout: data is count * dimension floats, contiguous. Each vector has no
- * metadata. Equivalent to calling db_add_vector repeatedly but with less
- * per-call overhead.
+ * The vectors get no metadata.
  *
  * @param db Target database; must be non-NULL.
  * @param data Pointer to contiguous floats of size count * dimension.
  * @param count Number of vectors.
  * @param dimension Vector dimensionality (must match db->dimension).
- * @return 0 if all `count` vectors were inserted. -1 on argument error or if a
- *         mid-batch insert failed. NOTE: on a mid-batch failure the vectors
- *         inserted before the failure are NOT rolled back and remain in the
- *         database; callers needing the committed count should insert one at a
- *         time (db_add_vector) to detect the exact failure point.
+ * @return 0 if all `count` vectors were inserted, -1 on argument error or a failed insert;
+ *         vectors inserted before the failure stay in the database.
  */
 int db_add_vectors(GV_Database *db, const float *data, size_t count, size_t dimension);
 
@@ -948,8 +949,16 @@ typedef enum {
     GV_BATCH_EINVAL      = -1,  /**< NULL data, dimension mismatch or NULL metadata arrays. */
     GV_BATCH_ENONFINITE  = -2,  /**< Vector holds NaN or Inf. */
     GV_BATCH_ELIMIT      = -3,  /**< Resource limit (max vectors / memory) reached. */
-    GV_BATCH_EINSERT     = -4   /**< Index insert or WAL append failed. */
+    GV_BATCH_EINSERT     = -4,  /**< Index insert or WAL append failed. */
+    GV_BATCH_EEXISTS     = -5   /**< The id already names a live row (GV_ID_INSERT). */
 } GV_BatchStatus;
+
+/** What db_add_vectors_by_id() does when an id already names a live row. */
+typedef enum {
+    GV_ID_ANY    = 0,   /**< Add the row; the id names the newest one, older rows stay. */
+    GV_ID_INSERT = 1,   /**< Leave the row alone and report GV_BATCH_EEXISTS. */
+    GV_ID_UPSERT = 2    /**< Replace the row, vector and metadata; it is kept when the new one is refused. */
+} GV_IdMode;
 
 /**
  * @brief Insert a batch of vectors with per-item metadata and per-item status.
@@ -962,6 +971,52 @@ typedef enum {
  */
 int db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
                       size_t *out_indices, int *out_status);
+
+/**
+ * @brief db_add_vectors_ex() for rows with string ids.
+ *
+ * Each id is stored in its row's metadata as "chunk_id"; a caller's own pair of that name is dropped.
+ * @param ids  @p count ids; a NULL entry adds its row without one.
+ * @param mode What to do with an id already in use, earlier in this batch included.
+ */
+int db_add_vectors_by_id(GV_Database *db, const GV_BatchItem *items, const char *const *ids, GV_IdMode mode,
+                         size_t count, size_t *out_indices, int *out_status);
+
+/**
+ * @brief Replace every row of @p db with the live rows of @p src: vectors, metadata and ids.
+ *
+ * The new rows go in before the old ones are deleted, so a failure leaves the old ones in place. Rows
+ * added by other threads meanwhile survive; compaction must not run on @p db until this returns.
+ * @return Rows copied, or -1 on error, on a dimension mismatch, or when an index type keeps no rows
+ *         to read (see db_get_by_id()).
+ */
+int64_t db_replace_rows(GV_Database *db, const GV_Database *src);
+
+/**
+ * @brief Change the row named by @p string_id in place: its vector unless @p data is NULL, and @p n metadata pairs merged in.
+ * @return 0 on success, -1 on error, when no live row has this id, or for metadata on an index type that
+ *         keeps no rows (see db_get_by_id()); nothing is changed then.
+ */
+int db_update_by_id(GV_Database *db, const char *string_id, const float *data, size_t dimension,
+                    const char *const *keys, const char *const *vals, size_t n);
+
+/**
+ * @brief db_update_by_id() for a row number: vector and metadata change together. The row's id stays.
+ * @return 0 on success, -1 on error, -2 when the row is not live.
+ */
+int db_update_row(GV_Database *db, size_t vector_index, const float *data, size_t dimension,
+                  const char *const *keys, const char *const *vals, size_t n);
+
+/**
+ * @brief Copy the row named by @p string_id under one lock hold.
+ * @param out          Receives @p dimension floats.
+ * @param metadata_out Optional; receives a copy to free with metadata_free().
+ * @param index_out    Optional; receives the row's current slot.
+ * @return 0 on success, -1 on error, -2 when no live row has this id, -3 if the metadata copy failed,
+ *         -4 when the index type keeps no rows to read back (IVFPQ, IVFFLAT, IVFSQ8, IVFTURBOQUANT, PQ, SPARSE).
+ */
+int db_get_by_id(const GV_Database *db, const char *string_id, float *out, size_t dimension,
+                 GV_Metadata **metadata_out, size_t *index_out);
 
 /**
  * @brief Batch search for multiple queries.
@@ -988,10 +1043,7 @@ int db_search_batch_ids(const GV_Database *db, const float *queries, size_t qcou
 /**
  * @brief Search with an advanced metadata filter expression.
  *
- * The filter expression is parsed and evaluated against vector metadata.
- * All index types are supported via the database abstraction. Internally,
- * the implementation may oversample and apply post-filtering to satisfy
- * the requested @p k matches.
+ * Works for every index type.
  *
  * @param db Database to search; must be non-NULL.
  * @param query_data Query vector data array.
@@ -1121,8 +1173,8 @@ void db_stop_background_compaction(GV_Database *db);
 /**
  * @brief Manually trigger compaction (runs synchronously).
  *
- * This function performs the same compaction operations as the background thread
- * but runs synchronously in the current thread.
+ * Reads and writes go on meanwhile and are excluded only for the final swap. It needs memory for one more copy of the
+ * rows that stay, with their index and metadata, plus the rows written meanwhile.
  *
  * @param db Database instance; must be non-NULL.
  * @return 0 on success, -1 on error.
@@ -1145,20 +1197,12 @@ void db_set_commit_stamp(uint64_t stamp);
 void db_set_wal_suppress(int on);
 
 /**
- * @brief Internal: compact SoA storage in place, removing deleted vectors and
- *        rebuilding all dependent structures (primary index and metadata_index)
- *        with the renumbered vector indices.
- *
- * The caller MUST hold db->rwlock as a write lock. This is not part of the
- * public API and is exposed only so the vacuum subsystem can share the single
- * correct renumber+rebuild implementation.
- *
- * @param db Database instance; must be non-NULL and have SoA storage.
- * @return 0 on success (including nothing-to-compact), -1 on error or refusal.
+ * @brief Compact and checkpoint now, whatever the share of deleted rows; takes the locks it needs itself.
+ * @return 0 on success (including nothing to compact), -1 on error or for an index type that cannot be compacted.
  */
-int db_compact_soa_storage_locked(GV_Database *db);
+int db_compact_now(GV_Database *db);
 
-/** @brief 1 when db_compact_soa_storage_locked can reclaim tombstones for this index type. */
+/** @brief 1 when db_compact_now can reclaim tombstones for this index type. */
 int db_compact_supported(const GV_Database *db);
 
 /**
@@ -1420,10 +1464,7 @@ int db_search_with_params(const GV_Database *db, const float *query_data, size_t
 int db_export_json(const GV_Database *db, const char *filepath);
 
 /**
- * @brief Import vectors and metadata from an NDJSON file.
- *
- * Each line must be a JSON object with "vector" array and optional "metadata" object.
- *
+ * @brief Import vectors, ids and metadata from an NDJSON file, as db_import_jsonl() does.
  * @param db Database to import into; must be non-NULL.
  * @param filepath Input NDJSON file path.
  * @return Number of vectors imported, or -1 on error.

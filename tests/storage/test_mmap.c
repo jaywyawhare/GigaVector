@@ -37,19 +37,11 @@ static void cleanup(void) {
     gv_test_remove_db(TMP_FILE_LARGE);
 }
 
-static int write_file(const char *path, const void *data, size_t len) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
-    size_t written = fwrite(data, 1, len, f);
-    fclose(f);
-    return written == len ? 0 : -1;
-}
-
 static int test_open_readonly(void) {
     cleanup();
     const char *payload = "Hello, mmap world!";
     size_t payload_len = strlen(payload);
-    ASSERT(write_file(TMP_FILE, payload, payload_len) == 0, "write test file");
+    ASSERT(gv_test_write_file(TMP_FILE, payload, payload_len) == 0, "write test file");
 
     GV_MMap *mm = mmap_open_readonly(TMP_FILE);
     ASSERT(mm != NULL, "mmap_open_readonly should succeed");
@@ -70,7 +62,7 @@ static int test_mmap_size(void) {
     cleanup();
     unsigned char buf[256];
     for (int i = 0; i < 256; i++) buf[i] = (unsigned char)i;
-    ASSERT(write_file(TMP_FILE, buf, sizeof(buf)) == 0, "write 256 bytes");
+    ASSERT(gv_test_write_file(TMP_FILE, buf, sizeof(buf)) == 0, "write 256 bytes");
 
     GV_MMap *mm = mmap_open_readonly(TMP_FILE);
     ASSERT(mm != NULL, "open");
@@ -85,7 +77,7 @@ static int test_mmap_data_contents(void) {
     cleanup();
     unsigned char buf[512];
     for (int i = 0; i < 512; i++) buf[i] = (unsigned char)(i & 0xFF);
-    ASSERT(write_file(TMP_FILE, buf, sizeof(buf)) == 0, "write pattern");
+    ASSERT(gv_test_write_file(TMP_FILE, buf, sizeof(buf)) == 0, "write pattern");
 
     GV_MMap *mm = mmap_open_readonly(TMP_FILE);
     ASSERT(mm != NULL, "open");
@@ -110,7 +102,7 @@ static int test_close_null(void) {
 static int test_double_close(void) {
     cleanup();
     const char *payload = "double close test";
-    ASSERT(write_file(TMP_FILE, payload, strlen(payload)) == 0, "write");
+    ASSERT(gv_test_write_file(TMP_FILE, payload, strlen(payload)) == 0, "write");
 
     GV_MMap *mm = mmap_open_readonly(TMP_FILE);
     ASSERT(mm != NULL, "open");
@@ -131,9 +123,7 @@ static int test_open_nonexistent(void) {
 
 static int test_open_empty_file(void) {
     cleanup();
-    FILE *f = fopen(TMP_FILE, "wb");
-    ASSERT(f != NULL, "create empty file");
-    fclose(f);
+    ASSERT(gv_test_write_file(TMP_FILE, NULL, 0) == 0, "create empty file");
 
     GV_MMap *mm = mmap_open_readonly(TMP_FILE);
     if (mm != NULL) {
@@ -155,7 +145,7 @@ static int test_mmap_large_file(void) {
         buf[i] = (unsigned char)(i % 251);
     }
 
-    ASSERT(write_file(TMP_FILE_LARGE, buf, file_size) == 0, "write 1MB file");
+    ASSERT(gv_test_write_file(TMP_FILE_LARGE, buf, file_size) == 0, "write 1MB file");
 
     GV_MMap *mm = mmap_open_readonly(TMP_FILE_LARGE);
     ASSERT(mm != NULL, "open large file");
@@ -189,7 +179,7 @@ static int test_binary_data(void) {
     cleanup();
     float floats[] = {1.0f, 2.5f, -3.14f, 0.0f, 100.0f};
     size_t len = sizeof(floats);
-    ASSERT(write_file(TMP_FILE2, floats, len) == 0, "write float data");
+    ASSERT(gv_test_write_file(TMP_FILE2, floats, len) == 0, "write float data");
 
     GV_MMap *mm = mmap_open_readonly(TMP_FILE2);
     ASSERT(mm != NULL, "open binary file");
@@ -211,8 +201,8 @@ static int test_multiple_mmaps(void) {
     cleanup();
     const char *data1 = "file one contents";
     const char *data2 = "file two data here";
-    ASSERT(write_file(TMP_FILE, data1, strlen(data1)) == 0, "write file 1");
-    ASSERT(write_file(TMP_FILE2, data2, strlen(data2)) == 0, "write file 2");
+    ASSERT(gv_test_write_file(TMP_FILE, data1, strlen(data1)) == 0, "write file 1");
+    ASSERT(gv_test_write_file(TMP_FILE2, data2, strlen(data2)) == 0, "write file 2");
 
     GV_MMap *mm1 = mmap_open_readonly(TMP_FILE);
     GV_MMap *mm2 = mmap_open_readonly(TMP_FILE2);

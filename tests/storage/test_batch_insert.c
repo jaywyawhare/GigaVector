@@ -16,15 +16,6 @@ static void mkvec(float *v, int seed) {
     for (int i = 0; i < DIM; i++) v[i] = (float)(seed + 1) * (float)(i + 1);
 }
 
-static void cleanup(const char *db_path) {
-    char p[600];
-    remove(db_path);
-    snprintf(p, sizeof(p), "%s.wal", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.wal.ckptgen", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.lock", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.ids", db_path); remove(p);
-}
-
 static int meta_is(const GV_Database *db, size_t idx, const char *key, const char *want) {
     const char *got = db_get_metadata_value(db, idx, key);
     return got != NULL && strcmp(got, want) == 0;
@@ -33,7 +24,7 @@ static int meta_is(const GV_Database *db, size_t idx, const char *key, const cha
 static void test_mixed_batch_and_replay(void) {
     char db_path[512];
     gv_test_make_temp_path(db_path, sizeof(db_path), "gv_batch_mixed", ".gv");
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
 
     GV_Database *db = db_open(db_path, DIM, GV_INDEX_TYPE_FLAT);
     CHECK(db != NULL, "open flat db");
@@ -81,7 +72,7 @@ static void test_mixed_batch_and_replay(void) {
         CHECK(meta_is(db, 2, "color", "blue"), "metadata of last item survives replay");
         db_close(db);
     }
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
 }
 
 static void test_limit_per_item(void) {

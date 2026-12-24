@@ -336,6 +336,26 @@ size_t turboquant_dimension(const GV_TurboQuantizer *quantizer) {
     return quantizer ? quantizer->dim : 0;
 }
 
+/** @brief Dot product of QJL projection row @p p and @p v. */
+static float tq_qjl_dot(const GV_TurboQuantizer *quantizer, size_t p, const float *v) {
+    const float *row = quantizer->qjl_matrix + p * quantizer->dim;
+    float dot = 0.0f;
+    for (size_t i = 0; i < quantizer->dim; i++) {
+        dot += row[i] * v[i];
+    }
+    return dot;
+}
+
+/** @brief Squared norm of the rotated query. */
+static float tq_query_norm_sq(const GV_TurboQuantizer *quantizer, const GV_TurboQuantQuery *query) {
+    float sum = 0.0f;
+    for (size_t i = 0; i < quantizer->dim; i++) {
+        float v = query->rotated_query[i];
+        sum += v * v;
+    }
+    return sum;
+}
+
 GV_TurboQuantCode *turboquant_encode(const GV_TurboQuantizer *quantizer, const float *vector) {
     if (!quantizer || !vector) {
         return NULL;
@@ -408,12 +428,7 @@ GV_TurboQuantCode *turboquant_encode(const GV_TurboQuantizer *quantizer, const f
         code->residual_norm = sqrtf(code->residual_norm);
 
         for (size_t p = 0; p < quantizer->projections; p++) {
-            const float *row = quantizer->qjl_matrix + p * dim;
-            float dot = 0.0f;
-            for (size_t i = 0; i < dim; i++) {
-                dot += row[i] * residual[i];
-            }
-            code->qjl_signs[p] = (dot >= 0.0f) ? 1 : -1;
+            code->qjl_signs[p] = (tq_qjl_dot(quantizer, p, residual) >= 0.0f) ? 1 : -1;
         }
 
         gv_free(recon);
@@ -455,12 +470,7 @@ int turboquant_prepare_query(const GV_TurboQuantizer *quantizer, const float *qu
             return -1;
         }
         for (size_t p = 0; p < quantizer->projections; p++) {
-            const float *row = quantizer->qjl_matrix + p * quantizer->dim;
-            float dot = 0.0f;
-            for (size_t i = 0; i < quantizer->dim; i++) {
-                dot += row[i] * query[i];
-            }
-            out->qjl_projected[p] = dot;
+            out->qjl_projected[p] = tq_qjl_dot(quantizer, p, query);
         }
     }
     return 0;
@@ -492,11 +502,7 @@ float turboquant_l2_squared(const GV_TurboQuantizer *quantizer, const GV_TurboQu
     if (!quantizer || !code || !query || !query->rotated_query) {
         return -1.0f;
     }
-    float query_norm_sq = 0.0f;
-    for (size_t i = 0; i < quantizer->dim; i++) {
-        float v = query->rotated_query[i];
-        query_norm_sq += v * v;
-    }
+    float query_norm_sq = tq_query_norm_sq(quantizer, query);
     float ip = turboquant_inner_product(quantizer, code, query);
     float dist = query_norm_sq + tq_code_norm_sq(code) - 2.0f * ip;
     return dist < 0.0f ? 0.0f : dist;
@@ -514,11 +520,7 @@ float turboquant_distance_prepared(const GV_TurboQuantizer *quantizer,
         return turboquant_l2_squared(quantizer, code, query);
     case GV_DISTANCE_COSINE: {
         float ip = turboquant_inner_product(quantizer, code, query);
-        float query_norm_sq = 0.0f;
-        for (size_t i = 0; i < quantizer->dim; i++) {
-            float v = query->rotated_query[i];
-            query_norm_sq += v * v;
-        }
+        float query_norm_sq = tq_query_norm_sq(quantizer, query);
         float code_norm_sq = tq_code_norm_sq(code);
         float denom = sqrtf(query_norm_sq * code_norm_sq);
         if (denom <= 0.0f) {

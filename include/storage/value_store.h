@@ -10,14 +10,9 @@ extern "C" {
 
 /**
  * @file value_store.h
- * @brief WiscKey key-value separation: a uint64 key -> value store where keys
- *        (and their compact vlog offsets) live in an in-memory hash index while
- *        the values live in an append-only value log (see vlog.h).
+ * @brief uint64 key to value store: keys in an in-memory hash index, values in an append-only log (vlog.h).
  *
- * Updates and deletes leave dead value-log records behind; value_store_gc()
- * reclaims that space by compacting the log and rewriting the key->offset map.
- * This is the storage pattern that keeps a key index dense and cheap to scan
- * while values are written sequentially and reclaimed in bulk.
+ * Updates and deletes leave dead log records behind until value_store_gc().
  */
 
 typedef struct GV_ValueStore GV_ValueStore;

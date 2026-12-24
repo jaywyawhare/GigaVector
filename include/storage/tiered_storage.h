@@ -73,14 +73,11 @@ int tiered_storage_set_insert_time(GV_TieredStorageManager *mgr,
                                     uint64_t insert_time_us);
 
 /**
- * @brief Phase 4: record an access (read/search hit) for a vector slot.
+ * @brief Record an access (read/search hit) for a vector slot.
  *
- * Increments the slot's access counter and updates its last-access timestamp.
- * These signals drive access-aware tier classification (recency + frequency),
- * so that a hot working set stays HOT even as its insertion age grows, and a
- * cold-but-old vector that is suddenly queried is promoted.
+ * The slot's access count and last access time feed the tier classification.
  *
- * @param mgr Manager; must be non-NULL. No-op returning 0 growth failure aside.
+ * @param mgr Manager; must be non-NULL.
  * @param vec_id Vector slot index in soa_storage.
  * @param access_time_us Access time in microseconds since epoch (0 = use now).
  * @return 0 on success, -1 on allocation failure.
@@ -90,7 +87,7 @@ int tiered_storage_record_access(GV_TieredStorageManager *mgr,
                                  uint64_t access_time_us);
 
 /**
- * @brief Phase 4: read a vector slot's access statistics.
+ * @brief Read a vector slot's access statistics.
  *
  * @param mgr Manager; must be non-NULL.
  * @param vec_id Vector slot index.
@@ -162,7 +159,7 @@ int gv_db_set_tiering_config(struct GV_Database *db,
                                size_t hot_max_vectors);
 
 /**
- * @brief Phase 4: configure access-intelligence tiering policy.
+ * @brief Set how accesses keep vectors in a warmer tier than their age alone.
  *
  * Layered on top of the age thresholds set by gv_db_set_tiering_config():
  *   - A vector accessed within @p access_recency_window_sec is kept HOT
@@ -180,7 +177,7 @@ int gv_db_set_access_tiering_policy(struct GV_Database *db,
                                     uint32_t hot_min_access_count);
 
 /**
- * @brief Phase 4: record an access for a vector in the database's tier manager.
+ * @brief Record an access for a vector in the database's tier manager.
  *
  * Called from the search/read path for each returned vector so that the hot
  * working set is tracked. Safe no-op when tiering is disabled.

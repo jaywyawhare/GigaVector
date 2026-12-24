@@ -79,6 +79,25 @@ static GV_SnapshotEntry *find_entry(const GV_SnapshotManager *mgr,
     return NULL;
 }
 
+static size_t count_active(const GV_SnapshotManager *mgr)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < mgr->count; i++) {
+        n += mgr->entries[i].active != 0;
+    }
+    return n;
+}
+
+/** @brief Floats in @p count vectors of @p dimension; 0, or -1 when their byte size overflows. */
+static int snapshot_floats(size_t count, size_t dimension, size_t *total)
+{
+    if (dimension != 0 && count > SIZE_MAX / sizeof(float) / dimension) {
+        return -1;
+    }
+    *total = count * dimension;
+    return 0;
+}
+
 GV_SnapshotManager *snapshot_manager_create(size_t max_snapshots)
 {
     GV_SnapshotManager *mgr = gv_calloc(1, sizeof(GV_SnapshotManager));
@@ -117,28 +136,12 @@ uint64_t snapshot_create(GV_SnapshotManager *mgr, size_t vector_count,
 
     pthread_mutex_lock(&mgr->lock);
 
-    size_t active_count = 0;
-    for (size_t i = 0; i < mgr->count; i++) {
-        if (mgr->entries[i].active) {
-            active_count++;
-        }
-    }
-    if (active_count >= mgr->max_snapshots) {
+    size_t total_floats = 0;
+    if (count_active(mgr) >= mgr->max_snapshots || ensure_capacity(mgr) != 0 ||
+        snapshot_floats(vector_count, dimension, &total_floats) != 0) {
         pthread_mutex_unlock(&mgr->lock);
         return 0;
     }
-
-    if (ensure_capacity(mgr) != 0) {
-        pthread_mutex_unlock(&mgr->lock);
-        return 0;
-    }
-
-    if ((dimension != 0 && vector_count > SIZE_MAX / dimension) ||
-        (vector_count * dimension) > SIZE_MAX / sizeof(float)) {
-        pthread_mutex_unlock(&mgr->lock);
-        return 0;
-    }
-    size_t total_floats = vector_count * dimension;
     float *data_copy = NULL;
 
     if (total_floats > 0) {
@@ -289,29 +292,10 @@ int snapshot_save(const GV_SnapshotManager *mgr, FILE *out)
     GV_SnapshotManager *m = (GV_SnapshotManager *)mgr;
     pthread_mutex_lock(&m->lock);
     int ret = -1;
-    uint32_t version = SNAPSHOT_VERSION;
-    size_t active_count = 0;
 
-    if (fwrite(SNAPSHOT_MAGIC, 1, SNAPSHOT_MAGIC_LEN, out) != SNAPSHOT_MAGIC_LEN) {
-        goto done;
-    }
-    if (write_u32(out, version) != 0) {
-        goto done;
-    }
-
-    for (size_t i = 0; i < m->count; i++) {
-        if (m->entries[i].active) {
-            active_count++;
-        }
-    }
-
-    if (write_size(out, active_count) != 0) {
-        goto done;
-    }
-    if (write_size(out, m->max_snapshots) != 0) {
-        goto done;
-    }
-    if (write_u64(out, m->next_id) != 0) {
+    if (fwrite(SNAPSHOT_MAGIC, 1, SNAPSHOT_MAGIC_LEN, out) != SNAPSHOT_MAGIC_LEN ||
+        write_u32(out, SNAPSHOT_VERSION) != 0 || write_size(out, count_active(m)) != 0 ||
+        write_size(out, m->max_snapshots) != 0 || write_u64(out, m->next_id) != 0) {
         goto done;
     }
 
@@ -320,28 +304,12 @@ int snapshot_save(const GV_SnapshotManager *mgr, FILE *out)
         if (!e->active) {
             continue;
         }
-
-        if (write_u64(out, e->snapshot_id) != 0) {
-            goto done;
-        }
-        if (write_u64(out, e->timestamp_us) != 0) {
-            goto done;
-        }
-        if (write_size(out, e->vector_count) != 0) {
-            goto done;
-        }
-        if (write_size(out, e->dimension) != 0) {
-            goto done;
-        }
-        if (fwrite(e->label, 1, sizeof(e->label), out) != sizeof(e->label)) {
-            goto done;
-        }
-
         size_t total_floats = e->vector_count * e->dimension;
-        if (total_floats > 0) {
-            if (write_floats(out, e->data, total_floats) != 0) {
-                goto done;
-            }
+        if (write_u64(out, e->snapshot_id) != 0 || write_u64(out, e->timestamp_us) != 0 ||
+            write_size(out, e->vector_count) != 0 || write_size(out, e->dimension) != 0 ||
+            fwrite(e->label, 1, sizeof(e->label), out) != sizeof(e->label) ||
+            (total_floats > 0 && write_floats(out, e->data, total_floats) != 0)) {
+            goto done;
         }
     }
 
@@ -358,32 +326,15 @@ int snapshot_load(GV_SnapshotManager **mgr_ptr, FILE *in)
     }
 
     char magic[SNAPSHOT_MAGIC_LEN];
-    if (fread(magic, 1, SNAPSHOT_MAGIC_LEN, in) != SNAPSHOT_MAGIC_LEN) {
-        return -1;
-    }
-    if (memcmp(magic, SNAPSHOT_MAGIC, SNAPSHOT_MAGIC_LEN) != 0) {
-        return -1;
-    }
-
     uint32_t version;
-    if (read_u32(in, &version) != 0) {
-        return -1;
-    }
-    if (version != SNAPSHOT_VERSION) {
-        return -1;
-    }
-
     size_t active_count;
     size_t max_snapshots;
     uint64_t next_id;
-
-    if (read_size(in, &active_count) != 0) {
-        return -1;
-    }
-    if (read_size(in, &max_snapshots) != 0) {
-        return -1;
-    }
-    if (read_u64(in, &next_id) != 0) {
+    if (fread(magic, 1, SNAPSHOT_MAGIC_LEN, in) != SNAPSHOT_MAGIC_LEN ||
+        memcmp(magic, SNAPSHOT_MAGIC, SNAPSHOT_MAGIC_LEN) != 0 ||
+        read_u32(in, &version) != 0 || version != SNAPSHOT_VERSION ||
+        read_size(in, &active_count) != 0 || read_size(in, &max_snapshots) != 0 ||
+        read_u64(in, &next_id) != 0) {
         return -1;
     }
 
@@ -394,55 +345,22 @@ int snapshot_load(GV_SnapshotManager **mgr_ptr, FILE *in)
     mgr->next_id = next_id;
 
     for (size_t i = 0; i < active_count; i++) {
-        if (ensure_capacity(mgr) != 0) {
-            snapshot_manager_destroy(mgr);
-            return -1;
-        }
-
+        if (ensure_capacity(mgr) != 0) goto fail;
         GV_SnapshotEntry *e = &mgr->entries[mgr->count];
         memset(e, 0, sizeof(*e));
-
-        if (read_u64(in, &e->snapshot_id) != 0) {
-            snapshot_manager_destroy(mgr);
-            return -1;
-        }
-        if (read_u64(in, &e->timestamp_us) != 0) {
-            snapshot_manager_destroy(mgr);
-            return -1;
-        }
-        if (read_size(in, &e->vector_count) != 0) {
-            snapshot_manager_destroy(mgr);
-            return -1;
-        }
-        if (read_size(in, &e->dimension) != 0) {
-            snapshot_manager_destroy(mgr);
-            return -1;
-        }
-        if (fread(e->label, 1, sizeof(e->label), in) != sizeof(e->label)) {
-            snapshot_manager_destroy(mgr);
-            return -1;
-        }
-
-        if ((e->dimension != 0 && e->vector_count > SIZE_MAX / e->dimension) ||
-            (e->vector_count * e->dimension) > SIZE_MAX / sizeof(float)) {
-            snapshot_manager_destroy(mgr);
-            return -1;
-        }
-        size_t total_floats = e->vector_count * e->dimension;
-        if (!gv_file_has_bytes(in, (uint64_t)total_floats * sizeof(float))) {
-            snapshot_manager_destroy(mgr);
-            return -1;
+        size_t total_floats = 0;
+        if (read_u64(in, &e->snapshot_id) != 0 || read_u64(in, &e->timestamp_us) != 0 ||
+            read_size(in, &e->vector_count) != 0 || read_size(in, &e->dimension) != 0 ||
+            fread(e->label, 1, sizeof(e->label), in) != sizeof(e->label) ||
+            snapshot_floats(e->vector_count, e->dimension, &total_floats) != 0 ||
+            !gv_file_has_bytes(in, (uint64_t)total_floats * sizeof(float))) {
+            goto fail;
         }
         if (total_floats > 0) {
             e->data = gv_alloc(total_floats * sizeof(float));
-            if (!e->data) {
-                snapshot_manager_destroy(mgr);
-                return -1;
-            }
-            if (read_floats(in, e->data, total_floats) != 0) {
+            if (!e->data || read_floats(in, e->data, total_floats) != 0) {
                 gv_free(e->data);
-                snapshot_manager_destroy(mgr);
-                return -1;
+                goto fail;
             }
         }
 
@@ -452,4 +370,8 @@ int snapshot_load(GV_SnapshotManager **mgr_ptr, FILE *in)
 
     *mgr_ptr = mgr;
     return 0;
+
+fail:
+    snapshot_manager_destroy(mgr);
+    return -1;
 }

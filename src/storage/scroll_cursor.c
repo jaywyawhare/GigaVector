@@ -1,16 +1,6 @@
 /**
  * @file scroll_cursor.c
- * @brief Streaming result cursor for keyset-based pagination over GigaVector databases.
- *
- * Implementation notes
- * --------------------
- * The cursor anchors on the raw soa_storage array index so that new inserts
- * appended after cursor creation fall *above* the snapshot_count horizon and
- * are therefore never returned.  Deleted slots are detected with
- * soa_storage_is_deleted() and silently skipped.  No copy of vector data is
- * made: GV_SearchResult.vector is set to NULL and the caller uses the id
- * field together with GV_ScrollResult-style direct data access when needed.
- * Distance is set to 0.0 because a scroll cursor is not a similarity search.
+ * @brief Pages over live rows by row index; rows added after the open lie above snapshot_count and are not returned.
  */
 
 #include <stddef.h>
@@ -21,10 +11,6 @@
 #include "storage/soa_storage.h"
 #include "storage/db_internal.h"
 #include "core/types.h"
-
-static uint64_t sc_now_us(void) {
-    return db_get_time_us();
-}
 
 int gv_db_cursor_open(GV_Database *db, const float *query,
                       size_t page_size, GV_ScrollCursor *out)
@@ -42,7 +28,7 @@ int gv_db_cursor_open(GV_Database *db, const float *query,
     pthread_rwlock_unlock(&db->rwlock);
 
     out->last_id        = 0;
-    out->created_at_us  = sc_now_us();
+    out->created_at_us  = db_get_time_us();
     out->page_size      = page_size;
     out->exhausted      = 0;
     out->snapshot_count = snap;

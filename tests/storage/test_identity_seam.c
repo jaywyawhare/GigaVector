@@ -15,6 +15,30 @@ static void fill(float *v, size_t d, float base) {
     for (size_t i = 0; i < d; ++i) v[i] = base + (float)i;
 }
 
+/** @brief Ids survive save and reopen: in a ".ids" sidecar for stream snapshots, inside the file for page snapshots. */
+static void round_trip(GV_IndexType type, int sidecar, const float *a, const float *b) {
+    const size_t D = 4;
+    char path[512], idspath[528];
+    gv_test_make_temp_path(path, sizeof(path), "test_identity_seam", ".db");
+    snprintf(idspath, sizeof(idspath), "%s.ids", path);
+    gv_test_remove_db(path);
+
+    GV_Database *db = db_open(path, D, type);
+    ASSERT(db != NULL, "file db_open");
+    db_add_vector_with_id(db, "docX:0000", a, D);
+    db_add_vector_with_id(db, "docX:0001", b, D);
+    ASSERT(db_save(db, path) == 0, "db_save");
+    db_close(db);
+    ASSERT((access(idspath, F_OK) == 0) == sidecar, ".ids sidecar only for stream snapshots");
+
+    db = db_open(path, D, type);
+    ASSERT(db != NULL, "reopen file db");
+    size_t at = 999;
+    ASSERT(db_get_index_by_id(db, "docX:0001", &at) == 0 && at == 1, "id map survived save/load (docX:0001 -> 1)");
+    db_close(db);
+    gv_test_remove_db(path);
+}
+
 int main(void) {
     const size_t D = 4;
     float a[4], b[4], c[4];
@@ -41,29 +65,8 @@ int main(void) {
 
     db_close(db);
 
-    char path_buf[512];
-    gv_test_make_temp_path(path_buf, sizeof(path_buf), "test_identity_seam", ".db");
-    const char *path = path_buf;
-    char idspath[528];
-    snprintf(idspath, sizeof(idspath), "%s.ids", path);
-    gv_test_remove_db(path);
-
-    GV_Database *fdb = db_open(path, D, GV_INDEX_TYPE_HNSW);
-    ASSERT(fdb != NULL, "file db_open");
-    db_add_vector_with_id(fdb, "docX:0000", a, D);
-    db_add_vector_with_id(fdb, "docX:0001", b, D);
-    ASSERT(db_save(fdb, path) == 0, "db_save writes sidecar");
-    db_close(fdb);
-
-    ASSERT(access(idspath, F_OK) == 0, ".ids sidecar file exists");
-
-    GV_Database *rdb = db_open(path, D, GV_INDEX_TYPE_HNSW);
-    ASSERT(rdb != NULL, "reopen file db");
-    size_t ri = 999;
-    ASSERT(db_get_index_by_id(rdb, "docX:0001", &ri) == 0 && ri == 1,
-           "id map survived save/load (docX:0001 -> 1)");
-    db_close(rdb);
-    gv_test_remove_db(path);
+    round_trip(GV_INDEX_TYPE_FLAT, 1, a, b);
+    round_trip(GV_INDEX_TYPE_HNSW, 0, a, b);
 
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL IDENTITY-SEAM TESTS PASSED\n", failures);
     return failures ? 1 : 0;

@@ -4,6 +4,7 @@
 #include "storage/database.h"
 #include "storage/backup.h"
 #include "storage/backup_sink.h"
+#include "../test_tmp.h"
 
 static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
@@ -13,9 +14,7 @@ static int captured = 0;
 static char cap_obj[256];
 static int my_put(void *ctx, const char *obj, const char *path) {
     (void)ctx; captured = 1; snprintf(cap_obj, sizeof cap_obj, "%s", obj);
-    FILE *f = fopen(path, "rb"); if (!f) return 1;
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fclose(f);
-    return sz > 0 ? 0 : 1;
+    return gv_test_file_size(path) > 0 ? 0 : 1;
 }
 
 int main(void) {

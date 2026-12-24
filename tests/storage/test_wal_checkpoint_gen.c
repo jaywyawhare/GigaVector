@@ -19,22 +19,6 @@ static void mkvec(float *v, int seed) {
     for (int i = 0; i < DIM; i++) v[i] = (float)(seed * 100 + i);
 }
 
-static int copy_file(const char *src, const char *dst) {
-    FILE *a = fopen(src, "rb");
-    if (!a) return -1;
-    FILE *b = fopen(dst, "wb");
-    if (!b) { fclose(a); return -1; }
-    char buf[4096];
-    size_t n;
-    int rc = 0;
-    while ((n = fread(buf, 1, sizeof(buf), a)) > 0) {
-        if (fwrite(buf, 1, n, b) != n) { rc = -1; break; }
-    }
-    fclose(a);
-    if (fclose(b) != 0) rc = -1;
-    return rc;
-}
-
 static int test_normal_roundtrip(void) {
     char db_path[256], wal_path[256];
     gv_test_make_temp_path(db_path, sizeof(db_path), "gv_ckpt_db", ".gv");
@@ -72,11 +56,11 @@ static int test_crash_before_truncate(void) {
     float v[DIM];
     for (int i = 0; i < 10; i++) { mkvec(v, i); ASSERT(db_add_vector(db, v, DIM) == 0, "add"); }
 
-    ASSERT(copy_file(wal_path, wal_bak) == 0, "backup WAL");
+    ASSERT(gv_test_copy_file(wal_path, wal_bak) == 0, "backup WAL");
     ASSERT(db_save(db, NULL) == 0, "checkpoint (snapshot + truncate + sidecar)");
     db_close(db);
 
-    ASSERT(copy_file(wal_bak, wal_path) == 0, "restore pre-truncate WAL");
+    ASSERT(gv_test_copy_file(wal_bak, wal_path) == 0, "restore pre-truncate WAL");
     remove(sidecar);
 
     GV_Database *db2 = db_open(db_path, DIM, GV_INDEX_TYPE_FLAT);

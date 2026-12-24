@@ -4,10 +4,6 @@
 #include <pthread.h>
 #ifndef _WIN32
 #include <unistd.h>
-#include <fcntl.h>
-#else
-#include <io.h>
-#define fsync(fd) _commit(fd)
 #endif
 
 #include "storage/repl_log.h"
@@ -29,6 +25,8 @@ struct GV_ReplLog {
     char *path;
     FILE *f;
     pthread_mutex_t lock;
+    uint64_t mark_at;    /**< Position of the compaction being applied. */
+    uint64_t mark_rows;  /**< Slots before that compaction plus one; 0 when none is being applied. */
 };
 
 /** @brief Frame header: magic, type, index, term, len, crc(type..payload). */
@@ -53,16 +51,16 @@ static int rl_sync_each(GV_ReplLog *log) {
 }
 
 static int rl_sync(FILE *f) {
-    return (fflush(f) == 0 && fsync(fileno(f)) == 0) ? 0 : -1;
+    return (fflush(f) == 0 && gv_fsync_file(f) == 0) ? 0 : -1;
 }
 
 /** @brief Append one frame and make it durable; on a failed write the tail is cut back. */
 static int rl_write_frame(GV_ReplLog *log, int type, uint64_t index, uint64_t term,
-                          const uint8_t *payload, size_t len) {
+                          const uint8_t *payload, size_t len, int sync) {
     if (len > REPL_LOG_MAX_RECORD) return -1;
     uint8_t hdr[REPL_LOG_HDR];
     rl_frame(hdr, type, index, term, payload, (uint32_t)len);
-    int sync_each = rl_sync_each(log);
+    int sync_each = sync || rl_sync_each(log);
     pthread_mutex_lock(&log->lock);
     int rc = -1;
     if (log->f != NULL && fseek(log->f, 0, SEEK_END) == 0) {
@@ -155,6 +153,8 @@ int repl_log_load(GV_ReplLog *log, uint64_t *applied_out, GV_ReplLogEntryFn fn, 
         uint64_t index = gv_get_u64(hdr + 5);
         if (type == REPL_FRAME_COMMIT) {
             applied = index;
+            log->mark_at = index;
+            log->mark_rows = gv_get_u64(hdr + 13);
             rl_drop(e, &n, index, 0);
         } else if (type == REPL_FRAME_TRUNCATE) {
             rl_drop(e, &n, index, 1);
@@ -194,12 +194,12 @@ int repl_log_load(GV_ReplLog *log, uint64_t *applied_out, GV_ReplLogEntryFn fn, 
 int repl_log_append(GV_ReplLog *log, uint64_t index, uint64_t term, const uint8_t *record,
                     size_t len) {
     if (log == NULL || record == NULL || len == 0) return -1;
-    return rl_write_frame(log, REPL_FRAME_ENTRY, index, term, record, len);
+    return rl_write_frame(log, REPL_FRAME_ENTRY, index, term, record, len, 0);
 }
 
 int repl_log_truncate(GV_ReplLog *log, uint64_t from) {
     if (log == NULL) return -1;
-    return rl_write_frame(log, REPL_FRAME_TRUNCATE, from, 0, NULL, 0);
+    return rl_write_frame(log, REPL_FRAME_TRUNCATE, from, 0, NULL, 0, 0);
 }
 
 /** @brief Replace the log with a single COMMIT marker via tmp + fsync + rename + reopen; caller holds log->lock. */
@@ -235,7 +235,26 @@ int repl_log_commit(GV_ReplLog *log, uint64_t applied, int nothing_pending) {
         int rc = -1;
         if (size >= REPL_LOG_COMPACT_BYTES) rc = rl_rewrite_committed_locked(log, applied);
         pthread_mutex_unlock(&log->lock);
-        if (rc == 0) return 0;
+        if (rc == 0) {
+            log->mark_rows = 0;
+            return 0;
+        }
     }
-    return rl_write_frame(log, REPL_FRAME_COMMIT, applied, 0, NULL, 0);
+    if (rl_write_frame(log, REPL_FRAME_COMMIT, applied, 0, NULL, 0, log->mark_rows != 0) != 0) return -1;
+    log->mark_rows = 0;
+    return 0;
+}
+
+int repl_log_mark_compact(GV_ReplLog *log, uint64_t index, uint64_t slots) {
+    if (log == NULL || rl_write_frame(log, REPL_FRAME_COMMIT, index, slots + 1, NULL, 0, 1) != 0) return -1;
+    log->mark_at = index;
+    log->mark_rows = slots + 1;
+    return 0;
+}
+
+int repl_log_marked(const GV_ReplLog *log, uint64_t *index, uint64_t *slots) {
+    if (log == NULL || log->mark_rows == 0) return 0;
+    *index = log->mark_at;
+    *slots = log->mark_rows - 1;
+    return 1;
 }

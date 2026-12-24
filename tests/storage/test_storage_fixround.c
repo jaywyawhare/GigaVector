@@ -17,22 +17,6 @@ static void vec(float *v, int seed) {
     for (int i = 0; i < D; i++) v[i] = (float)(seed * 10 + i + 1);
 }
 
-static int copy_file(const char *src, const char *dst) {
-    FILE *a = fopen(src, "rb");
-    if (!a) return -1;
-    FILE *b = fopen(dst, "wb");
-    if (!b) { fclose(a); return -1; }
-    char buf[4096];
-    size_t n;
-    int rc = 0;
-    while ((n = fread(buf, 1, sizeof(buf), a)) > 0) {
-        if (fwrite(buf, 1, n, b) != n) { rc = -1; break; }
-    }
-    fclose(a);
-    if (fclose(b) != 0) rc = -1;
-    return rc;
-}
-
 static int has_id(const GV_SearchResult *r, int n, size_t id) {
     for (int i = 0; i < n; i++) if (r[i].id == id) return 1;
     return 0;
@@ -55,7 +39,7 @@ static void test_wal_gen_in_header(void) {
     for (int i = 0; i < 10; i++) { vec(v, i); ASSERT(db_add_vector(db, v, D) == 0, "add"); }
     ASSERT(db_save(db, NULL) == 0, "gen: checkpoint");
     for (int i = 10; i < 15; i++) { vec(v, i); ASSERT(db_add_vector(db, v, D) == 0, "add"); }
-    ASSERT(copy_file(path, cp) == 0 && copy_file(wal, cpwal) == 0, "gen: copy snapshot + WAL (no sidecar)");
+    ASSERT(gv_test_copy_file(path, cp) == 0 && gv_test_copy_file(wal, cpwal) == 0, "gen: copy snapshot + WAL (no sidecar)");
     db_close(db);
 
     GV_Database *db2 = db_open(cp, D, GV_INDEX_TYPE_FLAT);

@@ -265,31 +265,6 @@ static int test_tombstones_survive_merge_restore(void) {
     return 0;
 }
 
-/** @brief Copy file @p src to @p dst; 0 on success. */
-static int copy_file(const char *src, const char *dst) {
-    FILE *in = fopen(src, "rb");
-    if (!in) return -1;
-    FILE *out = fopen(dst, "wb");
-    if (!out) { fclose(in); return -1; }
-    char buf[4096];
-    size_t n;
-    int rc = 0;
-    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
-        if (fwrite(buf, 1, n, out) != n) { rc = -1; break; }
-    }
-    fclose(in);
-    if (fclose(out) != 0) rc = -1;
-    return rc;
-}
-
-/** @brief True when @p path exists. */
-static int file_exists(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    fclose(f);
-    return 1;
-}
-
 static int test_restore_overwrite_drops_stale_sidecars(void) {
     char dbp[512], bak[512], wal[600], ids[600], walcopy[600];
     ASSERT(gv_test_make_temp_path(dbp, sizeof(dbp), "gv_rst_ow", ".db") == 0, "db path");
@@ -305,13 +280,10 @@ static int test_restore_overwrite_drops_stale_sidecars(void) {
         float v[4] = {100.0f + (float)i, 0, 0, 0};
         ASSERT(db_add_vector(old, v, 4) == 0, "add old");
     }
-    int had_wal = copy_file(wal, walcopy) == 0;
+    int had_wal = gv_test_copy_file(wal, walcopy) == 0;
     db_close(old);
-    if (had_wal) ASSERT(copy_file(walcopy, wal) == 0, "plant stale wal");
-    FILE *f = fopen(ids, "wb");
-    ASSERT(f != NULL, "plant ids");
-    fputs("stale", f);
-    fclose(f);
+    if (had_wal) ASSERT(gv_test_copy_file(walcopy, wal) == 0, "plant stale wal");
+    ASSERT(gv_test_write_file(ids, "stale", 5) == 0, "plant ids");
 
     GV_Database *src = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(src != NULL, "open src");
@@ -330,8 +302,8 @@ static int test_restore_overwrite_drops_stale_sidecars(void) {
     r = backup_restore(bak, dbp, &ro, NULL, NULL);
     ASSERT(r && r->success, "restore over existing db");
     backup_result_free(r);
-    ASSERT(!file_exists(wal), "stale wal removed");
-    ASSERT(!file_exists(ids), "stale id map removed");
+    ASSERT(!gv_test_file_exists(wal), "stale wal removed");
+    ASSERT(!gv_test_file_exists(ids), "stale id map removed");
 
     GV_Database *db = db_open(dbp, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "reopen restored");
@@ -361,16 +333,11 @@ static int test_restore_rejects_short_backup(void) {
     backup_result_free(r);
     db_close(db);
 
-    FILE *f = fopen(bak, "rb");
-    ASSERT(f != NULL, "open bak");
-    unsigned char buf[512];
-    size_t n = fread(buf, 1, sizeof(buf), f);
-    fclose(f);
-    ASSERT(n > 160, "backup has header and vectors");
-    f = fopen(bak, "wb");
-    ASSERT(f != NULL, "rewrite bak");
-    ASSERT(fwrite(buf, 1, 117 + 40, f) == 117 + 40, "truncate inside vectors");
-    fclose(f);
+    size_t n;
+    unsigned char *buf = gv_test_read_file(bak, &n);
+    ASSERT(buf && n > 160, "backup has header and vectors");
+    ASSERT(gv_test_write_file(bak, buf, 117 + 40) == 0, "truncate inside vectors");
+    free(buf);
 
     GV_RestoreOptions ro;
     restore_options_init(&ro);
@@ -551,11 +518,7 @@ static int test_compression_roundtrip_or_reject(void) {
     ASSERT(r && r->success, "lz backup");
     backup_result_free(r);
     db_close(db);
-    FILE *f = fopen(bak, "rb");
-    ASSERT(f != NULL, "open bak");
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fclose(f);
+    long sz = gv_test_file_size(bak);
     ASSERT(sz > 0 && sz < 200 * 16 * 4, "compressed backup is smaller than raw vectors");
     GV_BackupHeader h;
     ASSERT(backup_read_header(bak, &h) == 0 && h.vector_count == 200, "header readable through wrapper");
@@ -588,18 +551,12 @@ static int test_encrypted_backup_rejects_extra_chunk(void) {
     backup_result_free(r);
     db_close(db);
 
-    FILE *f = fopen(bak, "rb");
-    ASSERT(f != NULL, "open backup");
-    fseek(f, 0, SEEK_END);
-    long len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    ASSERT(len > 29, "backup has a chunk");
-    unsigned char *buf = malloc((size_t)len);
-    ASSERT(buf && fread(buf, 1, (size_t)len, f) == (size_t)len, "read backup");
-    fclose(f);
+    size_t len;
+    unsigned char *buf = gv_test_read_file(bak, &len);
+    ASSERT(buf && len > 29, "backup has a chunk");
     size_t first = 25 + 4 + ((size_t)buf[25] | (size_t)buf[26] << 8 | (size_t)buf[27] << 16 | (size_t)buf[28] << 24);
-    ASSERT(first <= (size_t)len, "first chunk fits");
-    f = fopen(bak, "ab");
+    ASSERT(first <= len, "first chunk fits");
+    FILE *f = fopen(bak, "ab");
     ASSERT(f != NULL, "append backup");
     ASSERT(fwrite(buf + 25, 1, first - 25, f) == first - 25, "duplicate first chunk");
     fclose(f);

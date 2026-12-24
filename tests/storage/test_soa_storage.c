@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../test_tmp.h"
 #include "storage/soa_storage.h"
 #include "schema/metadata.h"
 
@@ -198,23 +199,25 @@ static int test_soa_segment_compact_copy(void) {
     ASSERT(s != NULL, "build");
     for (size_t i = 0; i < SEG_ROWS; i += 3) ASSERT(soa_storage_mark_deleted(s, i) == 0, "delete");
     soa_storage_set_create_version(s, 1, 7);
-    size_t *map = (size_t *)malloc(SEG_ROWS * sizeof(size_t));
-    ASSERT(map != NULL, "map alloc");
-    GV_SoAStorage *c = soa_storage_compact_copy(s, NULL, map);
-    ASSERT(c != NULL, "compact_copy");
+    uint8_t *drop = (uint8_t *)malloc(SEG_ROWS);
+    GV_SoAStorage *c = soa_storage_create(SEG_DIM, 0);
+    ASSERT(drop != NULL && c != NULL, "alloc");
+    soa_storage_copy_deleted(s, SEG_ROWS, drop);
+    ASSERT(soa_storage_copy_kept(c, s, 0, 1001, drop) == 0 && soa_storage_copy_kept(c, s, 1001, SEG_ROWS, drop) == 0, "copy");
+    ASSERT(soa_storage_copy_kept(c, s, 0, SEG_ROWS + 1, drop) != 0, "no rows past the end");
     ASSERT(c->count == SEG_ROWS - (SEG_ROWS + 2) / 3, "live rows kept");
     ASSERT(c->deleted_count == 0, "no tombstones in copy");
     size_t next = 0;
     for (size_t i = 0; i < SEG_ROWS; i++) {
-        if (i % 3 == 0) { ASSERT(map[i] == (size_t)-1, "deleted row unmapped"); continue; }
-        ASSERT(map[i] == next, "live rows keep order");
+        ASSERT(drop[i] == (i % 3 == 0), "tombstones");
+        if (drop[i]) continue;
         ASSERT(seg_row_ok(soa_storage_get_data(c, next), i), "copied vector");
         ASSERT(seg_meta_ok(c, next, i), "copied metadata");
         next++;
     }
-    ASSERT(soa_storage_create_version(c, map[1]) == 7, "mvcc version carried");
+    ASSERT(soa_storage_create_version(c, 0) == 7, "mvcc version carried");
     ASSERT(seg_row_ok(soa_storage_get_data(s, 1), 1), "source untouched");
-    free(map);
+    free(drop);
     soa_storage_destroy(c);
     soa_storage_destroy(s);
     return 0;
@@ -264,6 +267,41 @@ static int test_soa_segment_save_load(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
+/** @brief Rows in a file read back through pointers, copies and a saved stream; without a directory the heap is used. */
+static int test_soa_row_file(void) {
+    char dir[512];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_soa_file") == 0, "dir");
+    GV_SoAStorage *s = soa_storage_create(8, 0), *t = soa_storage_create(8, 0);
+    ASSERT(s && t, "create");
+    ASSERT(soa_storage_use_file(s, "/nonexistent/gv") != 0 && !soa_storage_file_backed(s), "no directory, no file");
+#ifndef _WIN32
+    ASSERT(soa_storage_use_file(s, dir) == 0 && soa_storage_file_backed(s), "row file");
+    ASSERT(soa_storage_use_file(t, dir) == 0, "a second store in the same directory");
+#endif
+    float x[8], y[3 * 8];
+    for (size_t i = 0; i < 5000; ++i) {
+        for (size_t d = 0; d < 8; ++d) x[d] = (float)(i * 8 + d);
+        ASSERT(soa_storage_add(s, x, NULL) == i, "add");
+    }
+    const float *held = soa_storage_get_data(s, 1023);
+    ASSERT(held && held[0] == 1023.0f * 8, "mapped row");
+    for (size_t d = 0; d < 8; ++d) x[d] = -1.0f;
+    ASSERT(soa_storage_update_data(s, 1023, x) == 0 && held[7] == -1.0f, "update shows through a held pointer");
+    ASSERT(soa_storage_use_file(s, dir) != 0, "a filled store keeps its place");
+    ASSERT(soa_storage_read_rows(s, 1022, 3, y) == 0, "read across segments");
+    ASSERT(y[0] == 1022.0f * 8 && y[8] == -1.0f && y[16] == 1024.0f * 8, "rows in order");
+    ASSERT(soa_storage_read_rows(s, 4999, 2, y) != 0, "past the end");
+    FILE *f = tmpfile();
+    ASSERT(f && soa_storage_save(s, f, 8) == 0 && fseek(f, 0, SEEK_SET) == 0, "save");
+    ASSERT(soa_storage_load(t, f, 8) == 0 && t->count == 5000, "load");
+    fclose(f);
+    ASSERT(soa_storage_get_data(t, 1023)[3] == -1.0f && soa_storage_get_data(t, 4999)[1] == 4999.0f * 8 + 1, "same rows");
+    soa_storage_destroy(s);
+    soa_storage_destroy(t);
+    gv_test_rmrf(dir);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"soa_storage_create", test_soa_storage_create},
@@ -279,6 +317,7 @@ int main(void) {
         {"soa_segment_growth_and_stability", test_soa_segment_growth_and_stability},
         {"soa_segment_compact_copy", test_soa_segment_compact_copy},
         {"soa_segment_save_load", test_soa_segment_save_load},
+        {"soa_row_file", test_soa_row_file},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

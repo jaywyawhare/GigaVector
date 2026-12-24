@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "storage/database.h"
 #include "storage/bulk_import.h"
 #include "../test_tmp.h"
@@ -8,7 +9,61 @@ static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
                           else { printf("ok: %s\n", (m)); } } while (0)
 
+/** @brief 1 when row @p slot carries metadata @p key == @p want (NULL: absent). */
+static int meta_is(GV_Database *db, size_t slot, const char *key, const char *want) {
+    const char *got = db_get_metadata_value(db, slot, key);
+    if (want == NULL) return got == NULL;
+    if (got != NULL && strcmp(got, want) == 0) return 1;
+    printf("  %s: got %s, want %s\n", key, got ? got : "(null)", want);
+    return 0;
+}
+
+/** @brief Every metadata type survives, with and without an id, through both importers and a round trip. */
+static void test_jsonl_values(void) {
+    char in[512], out[512];
+    gv_test_make_temp_path(in, sizeof(in), "gv_imp_vals", ".jsonl");
+    gv_test_make_temp_path(out, sizeof(out), "gv_imp_out", ".jsonl");
+    FILE *f = fopen(in, "w");
+    fputs("{\"vector\":[1,0],\"metadata\":{\"s\":\"x\",\"i\":7,\"big\":9007199254740993,\"neg\":-3,\"f\":0.1,"
+          "\"t\":true,\"no\":false,\"gone\":null,\"a\":[1,\"b\"],\"o\":{\"k\":2}}}\n", f);
+    fputs("{\"id\":\"d\",\"vector\":[0,1],\"metadata\":{\"i\":7}}\n", f);
+    fputs("{\"id\":42,\"vector\":[1,1]}\n", f);
+    fputs("{\"id\":\"d\",\"vector\":[0,2],\"metadata\":{\"i\":8}}\n", f);
+    fputs("{\"id\":{\"x\":1},\"vector\":[1,1]}\n", f);
+    fputs("{\"vector\":[1,1],\"metadata\":[1]}\n", f);
+    fputs("[1,2]\n", f);
+    fclose(f);
+    for (int which = 0; which < 2; which++) {
+        GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+        if (which == 0) {
+            GV_ImportReport r;
+            ASSERT(db_import_jsonl(db, in, &r) == 0 && r.imported == 4 && r.errors == 3, "typed jsonl counts (4/3)");
+        } else {
+            ASSERT(db_import_json(db, in) == 4, "db_import_json counts the same rows");
+        }
+        ASSERT(meta_is(db, 0, "s", "x") && meta_is(db, 0, "i", "7") && meta_is(db, 0, "neg", "-3") &&
+               meta_is(db, 0, "f", "0.1") && meta_is(db, 0, "t", "true") && meta_is(db, 0, "no", "false") &&
+               meta_is(db, 0, "gone", NULL), "scalars kept on a row without an id");
+        ASSERT(meta_is(db, 0, "big", "9007199254740993"), "64-bit integer kept exactly");
+        ASSERT(meta_is(db, 0, "a", "[1,\"b\"]") && meta_is(db, 0, "o", "{\"k\":2}"), "nested values kept as JSON");
+        size_t at = 0;
+        float v[2];
+        ASSERT(db_get_by_id(db, "42", v, 2, NULL, NULL) == 0, "integer id resolvable");
+        ASSERT(db_get_by_id(db, "d", v, 2, NULL, &at) == 0 && v[1] == 2.0f && meta_is(db, at, "i", "8"),
+               "a repeated id replaces the row");
+        ASSERT(db_export_json(db, out) == 3, "export live rows");
+        GV_Database *back = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+        ASSERT(db_import_json(back, out) == 3 && db_get_by_id(back, "d", v, 2, NULL, NULL) == 0,
+               "ids survive export and import");
+        db_close(back);
+        db_close(db);
+    }
+    remove(in);
+    remove(out);
+}
+
 int main(void) {
+    test_jsonl_values();
     const size_t D = 4;
     GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_HNSW);
     ASSERT(db != NULL, "open db");

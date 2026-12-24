@@ -9,17 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <time.h>
 #ifndef _WIN32
 #include <unistd.h>
-#include <fcntl.h>
-#endif
-#ifdef _WIN32
-#include <windows.h>
-#include <io.h>
-#ifndef ssize_t
-typedef SSIZE_T ssize_t;
-#endif
 #endif
 
 #include "core/crc32.h"
@@ -29,13 +20,12 @@ typedef SSIZE_T ssize_t;
 #include "core/utils.h"
 #include "storage/database.h"
 #include "storage/db_internal.h"
+#include "storage/db_text.h"
 #include "storage/wal.h"
-#include "storage/transaction.h"
 #include "storage/soa_storage.h"
-#include "storage/value_store.h"
+#include "storage/soa_watch.h"
 #include "search/distance.h"
 #include "schema/metadata.h"
-#include "schema/vector.h"
 #include "multimodal/metadata_index.h"
 #include "index/hnsw.h"
 #include "index/ivfpq.h"
@@ -49,16 +39,9 @@ typedef SSIZE_T ssize_t;
 #include "index/pq.h"
 #include "index/lsh.h"
 #include "index/rabitq.h"
-#include "admin/cdc.h"
-#include "admin/webhook.h"
 #include "features/json.h"
 #include "core/scope.h"
 #include "specialized/point_id.h"
-
-static int write_uint32(FILE *out, uint32_t value) {
-    return write_u32(out, value);
-}
-
 
 /** @brief 1 when @p a and @p b name the same file (canonical paths when resolvable). */
 static int db_same_file(const char *a, const char *b) {
@@ -94,236 +77,414 @@ static FILE *db_open_temp(const char *out_path, char *tmp, size_t tmp_size) {
 #endif
 }
 
-static int db_save_locked_impl(const GV_Database *db, const char *filepath);
+void (*db_maint_step_hook)(const char *step) = NULL;
 
-/** @brief Write the v8 pending-delete list: live rows a committed transaction deleted but GC has not tombstoned. */
-static int db_write_pending_deletes(const GV_Database *db, FILE *out) {
-    GV_SoAStorage *rows = db_row_store(db);
-    uint64_t n = 0;
-    size_t total = rows != NULL ? rows->count : 0;
-    for (size_t i = 0; i < total; i++) {
-        if (soa_storage_is_deleted(rows, i) == 0 && soa_storage_delete_version(rows, i) != 0) n++;
-    }
-    if (write_u64(out, n) != 0) return -1;
-    for (size_t i = 0; i < total && n > 0; i++) {
-        if (soa_storage_is_deleted(rows, i) == 0 && soa_storage_delete_version(rows, i) != 0 &&
-            write_u64(out, (uint64_t)i) != 0) {
-            return -1;
+/** @brief Tell a test that the running snapshot or compaction reached @p step. */
+void db_maint_step(const char *step) {
+    if (db_maint_step_hook != NULL) db_maint_step_hook(step);
+}
+
+int db_ids_path(const char *filepath, uint64_t gen, char *out, size_t size) {
+    int n = gen > 0 ? snprintf(out, size, "%s.ids.g%llu", filepath, (unsigned long long)gen) : -1;
+    if (n > 0 && (size_t)n < size && access(out, F_OK) == 0) return 0;
+    n = snprintf(out, size, "%s.ids", filepath);
+    return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+/** One running snapshot. */
+typedef struct {
+    GV_Database *db;
+    const char *path;
+    char temp[1100];
+    FILE *out;
+    int paged;
+    int checkpoint;          /**< The target is the database's own file, so the log restarts with it. */
+    uint64_t gen;
+    int truncate;            /**< The log latched a write failure: restart it after publishing instead of sealing it now. */
+    GV_PfWriter w;
+    uint64_t synced;         /**< Bytes of the page file already forced to disk. */
+    GV_PointIDView *ids;
+    int ids_taken;
+    GV_SoAWatch watch;
+    int watching;
+    GV_HNSWSnapshot hnsw;
+    uint8_t *deleted;        /**< Tombstones when the snapshot was taken. */
+    size_t deleted_cap;
+    uint64_t *pending;       /**< Rows a committed transaction deleted but GC has not tombstoned. */
+    size_t n_pending;
+    GV_MetadataIndex *meta_index;
+    GV_DbTextSnapshot text;
+} DbSave;
+
+#define DB_SAVE_SYNC_BYTES ((uint64_t)8 << 20)
+#define DB_SAVE_ID_ROWS 4096u
+
+/** @brief Force the bytes written so far to disk so the log's group commits never queue behind them; 0 or -1. */
+static int db_save_trickle(DbSave *s) {
+    if (s->w.pos - s->synced < DB_SAVE_SYNC_BYTES) return 0;
+    s->synced = s->w.pos;
+#ifdef _WIN32
+    return 0;
+#else
+    return fflush(s->out) == 0 && gv_fsync_file(s->out) == 0 ? 0 : -1;
+#endif
+}
+
+/** @brief Exclude writers for one short read of the live rows. */
+static void db_save_enter(void *ctx) {
+    DbSave *s = (DbSave *)ctx;
+    if (db_save_trickle(s) != 0) s->w.err = 1;
+    db_maint_read_lock(s->db);
+}
+
+static void db_save_leave(void *ctx) { pthread_rwlock_unlock(&((DbSave *)ctx)->db->rwlock); }
+
+/** @brief Collect the rows deleted by a committed transaction but not tombstoned yet; read lock held. 0 or -1. */
+static int db_save_take_pending(DbSave *s, const GV_SoAStorage *rows) {
+    size_t cap = 0;
+    if (rows == NULL || __atomic_load_n(&s->db->commit_version, __ATOMIC_ACQUIRE) == 0) return 0;
+    for (size_t i = 0; i < rows->count; i++) {
+        if (soa_storage_is_deleted(rows, i) != 0 || soa_storage_delete_version(rows, i) == 0) continue;
+        if (s->n_pending == cap) {
+            cap = cap ? cap * 2 : 64;
+            uint64_t *grown = (uint64_t *)gv_realloc(s->pending, cap * sizeof(uint64_t));
+            if (grown == NULL) return -1;
+            s->pending = grown;
         }
+        s->pending[s->n_pending++] = i;
     }
     return 0;
 }
 
-int db_save_locked(const GV_Database *db, const char *filepath) {
-    if (db == NULL) {
-        return -1;
-    }
-    pthread_mutex_lock((pthread_mutex_t *)&db->save_mutex);
-    int status = db_save_locked_impl(db, filepath);
-    pthread_mutex_unlock((pthread_mutex_t *)&db->save_mutex);
-    return status;
+/** @brief Room for the tombstones of @p rows rows, backed by pages already; 0 or -1. */
+static int db_save_deleted_room(DbSave *s, size_t rows) {
+    if (rows <= s->deleted_cap) return 0;
+    gv_free(s->deleted);
+    s->deleted_cap = 0;
+    s->deleted = (uint8_t *)gv_alloc(rows);
+    if (s->deleted == NULL) return -1;
+    memset(s->deleted, 0, rows);
+    s->deleted_cap = rows;
+    return 0;
 }
 
-static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
-    const char *out_path = filepath != NULL ? filepath : db->filepath;
-    if (out_path == NULL) {
+/** @brief Seal the log at this moment and settle which generation the snapshot gets; writers excluded. 0 or -1. */
+static int db_save_seal_log(DbSave *s) {
+    GV_Database *db = s->db;
+    uint64_t last = __atomic_load_n(&db->checkpoint_gen, __ATOMIC_ACQUIRE);
+    if (!s->checkpoint) return 0;
+    if (db->wal == NULL) {
+        s->gen = (last > db->log_gen ? last : db->log_gen) + 1;
+        return 0;
+    }
+    pthread_mutex_lock(&db->wal_mutex);
+    int rc = 0;
+    if (wal_generation(db->wal) > last && !wal_has_records(db->wal) && !s->truncate) {
+        s->gen = wal_generation(db->wal);
+    } else {
+        s->gen = wal_generation(db->wal) + 1;
+        if (!s->truncate) rc = wal_rotate(db->wal);
+        if (rc == 0) db->log_gen = s->gen;
+    }
+    if (rc == 0) db->total_wal_records = 0;
+    pthread_mutex_unlock(&db->wal_mutex);
+    return rc;
+}
+
+/** @brief Fix the moment the page-file snapshot describes; read lock held, so this has to be quick. 0 or -1. */
+static int db_save_take_paged(DbSave *s, size_t recovered) {
+    GV_Database *db = s->db;
+    GV_SoAStorage *rows = db->soa_storage;
+    db_recover_id_rows(db, recovered, rows->count);
+    if (db_save_deleted_room(s, rows->count) != 0 || db_save_take_pending(s, rows) != 0 ||
+        point_id_view_take(s->ids, db->id_map) != 0)
         return -1;
-    }
-
-    if (db->dimension == 0 || db->dimension > UINT32_MAX) {
+    s->ids_taken = 1;
+    soa_storage_copy_deleted(rows, rows->count, s->deleted);
+    if (db->index_type == GV_INDEX_TYPE_HNSW && gv_hnsw_snapshot_take(db->hnsw_index, &s->hnsw) != 0) return -1;
+    if (db_save_seal_log(s) != 0) return -1;
+    gv_pfw_begin(&s->w, GV_DB_SEC_HEADER, 64);
+    gv_pfw_u32(&s->w, GV_DB_SNAPSHOT_MAGIC);
+    gv_pfw_u32(&s->w, GV_DB_SNAPSHOT_PAGED_VERSION);
+    gv_pfw_u32(&s->w, (uint32_t)db->dimension);
+    gv_pfw_u64(&s->w, (uint64_t)db->count);
+    gv_pfw_u64(&s->w, s->gen);
+    gv_pfw_u32(&s->w, (uint32_t)db->index_type);
+    if (db->index_type == GV_INDEX_TYPE_IVFDISK &&
+        ivfdisk_save_section((const GV_IVFDiskIndex *)db->hnsw_index, &s->w, GV_DB_SEC_IVFDISK) != 0)
         return -1;
-    }
+    s->watching = soa_watch_begin(rows, &s->watch, 1) == 0;
+    return s->watching ? 0 : -1;
+}
 
-    int checkpoint = db->filepath != NULL && db_same_file(out_path, db->filepath);
+/** @brief Read a length-prefixed string at @p *at into @p buf, growing it; 0 or -1. */
+static int db_save_str(const uint8_t *p, size_t len, size_t *at, char **buf, size_t *cap) {
+    if (len - *at < 4) return -1;
+    size_t n = gv_get_u32(p + *at);
+    *at += 4;
+    if (n > len - *at) return -1;
+    if (n + 1 > *cap) {
+        char *grown = (char *)gv_realloc(*buf, n + 1);
+        if (grown == NULL) return -1;
+        *buf = grown;
+        *cap = n + 1;
+    }
+    memcpy(*buf, p + *at, n);
+    (*buf)[n] = '\0';
+    *at += n;
+    return 0;
+}
 
-    char temp_path[1100];
-    FILE *out = db_open_temp(out_path, temp_path, sizeof(temp_path));
-    if (out == NULL) {
-        GV_LOG_ERROR("db_save: cannot create a temp file next to '%s' (errno=%d)", out_path, errno);
-        return -1;
+/** @brief Add one row's serialized metadata to the snapshot's own metadata index; 0 or -1. */
+static int db_save_index_meta(void *ctx, size_t row, const uint8_t *p, size_t len) {
+    DbSave *s = (DbSave *)ctx;
+    if (s->deleted[row]) return 0;
+    char *kv[2] = {NULL, NULL};
+    size_t cap[2] = {0, 0}, at = 4;
+    int rc = len >= 4 ? 0 : -1;
+    for (uint32_t i = 0, n = rc == 0 ? gv_get_u32(p) : 0; rc == 0 && i < n; i++) {
+        rc = db_save_str(p, len, &at, &kv[0], &cap[0]) == 0 && db_save_str(p, len, &at, &kv[1], &cap[1]) == 0 &&
+             metadata_index_add(s->meta_index, kv[0], kv[1], row) == 0 ? 0 : -1;
+        if (rc == 0) gv_db_text_snapshot_add(&s->text, row, kv[0], kv[1]);
     }
+    gv_free(kv[0]);
+    gv_free(kv[1]);
+    return rc;
+}
 
-    const uint32_t version = 8;
-    uint64_t new_gen = checkpoint ? __atomic_load_n(&db->checkpoint_gen, __ATOMIC_ACQUIRE) + 1 : 0;
-    int status = db_write_header(out, (uint32_t)db->dimension, db->count, version, new_gen);
-    if (status == 0) {
-        uint32_t index_type_u32 = (uint32_t)db->index_type;
-        if (write_uint32(out, index_type_u32) != 0) {
-            status = -1;
-        } else if (db->index_type == GV_INDEX_TYPE_KDTREE) {
-            if (db->soa_storage == NULL) {
-                status = -1;
-            } else {
-                status = kdtree_save_recursive(db->root, db->soa_storage, out, version);
-            }
-        } else if (db->index_type == GV_INDEX_TYPE_HNSW) {
-            status = gv_hnsw_save(db->hnsw_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_IVFPQ) {
-            status = gv_ivfpq_save(db->hnsw_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_SPARSE) {
-            status = sparse_index_save(db->sparse_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_FLAT) {
-            status = flat_save(db->hnsw_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_IVFFLAT) {
-            status = ivfflat_save(db->hnsw_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_IVFSQ8) {
-            status = ivfsq8_save(db->hnsw_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_IVFTURBOQUANT) {
-            status = ivfturboquant_save(db->hnsw_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_PQ) {
-            status = pq_save(db->hnsw_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_LSH) {
-            status = lsh_save(db->hnsw_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_RABITQ) {
-            status = rabitq_save(db->hnsw_index, out, version);
-        } else if (db->index_type == GV_INDEX_TYPE_IVFDISK) {
-            if (db->hnsw_index == NULL || db->soa_storage == NULL) {
-                status = -1;
-            } else {
-                status = ivfdisk_save((const GV_IVFDiskIndex *)db->hnsw_index, out, version);
-                if (status == 0) {
-                    status = soa_storage_save(db->soa_storage, out, version);
-                }
-            }
-        } else if (db->index_type == GV_INDEX_TYPE_DISKANN) {
-            status = (db->soa_storage == NULL) ? -1
-                     : soa_storage_save(db->soa_storage, out, version);
-        } else {
-            status = -1;
-        }
-    }
+/** @brief Take a page-file snapshot under a short read lock, then write it while the database is in use; 0 or -1. */
+static int db_save_paged(DbSave *s) {
+    GV_Database *db = s->db;
+    const GV_ReadGate gate = {db_save_enter, db_save_leave, s};
+    db_link_catch_up(db);
+    if (gv_pf_verify_all(db->snapshot) != 0 || gv_pfw_open(&s->w, s->out) != 0) return -1;
+    size_t recovered = 0, rows = 0;
+    do {
+        db_maint_read_lock(db);
+        rows = db->soa_storage->count;
+        size_t to = rows - recovered < DB_SAVE_ID_ROWS ? rows : recovered + DB_SAVE_ID_ROWS;
+        db_recover_id_rows(db, recovered, to);
+        recovered = to;
+        pthread_rwlock_unlock(&db->rwlock);
+    } while (recovered < rows);
+    s->ids = point_id_view_create(db->id_map);
+    s->meta_index = metadata_index_create();
+    if (s->ids == NULL || s->meta_index == NULL || db_save_deleted_room(s, rows + rows / 16 + 4096) != 0) return -1;
+    if (s->checkpoint && !s->truncate && db->wal != NULL && wal_rotate_prepare(db->wal) != 0) return -1;
+    db_maint_step("prepared");
 
-    if (status == 0) {
-        status = db_write_pending_deletes(db, out);
-    }
-    if (status != 0) {
-        GV_LOG_ERROR("db_save: serialization of index (type %d) to '%s' failed",
-                     (int)db->index_type, temp_path);
-    }
-    if (fclose(out) != 0) {
-        GV_LOG_ERROR("db_save: fclose of '%s' failed (errno=%d) - data may not be flushed",
-                     temp_path, errno);
-        status = -1;
-    }
+    db_maint_read_lock(db);
+    int rc = gv_db_text_snapshot_begin(&s->text, db) == 0 ? db_save_take_paged(s, recovered) : -1;
+    pthread_rwlock_unlock(&db->rwlock);
+    db_maint_step("taken");
+    if (rc != 0) return -1;
 
-    if (status == 0) {
-        FILE *rf = fopen(temp_path, "rb");
-        if (rf == NULL) {
-            status = -1;
-        } else {
-            uint32_t crc = gv_crc32_init();
-            char buf[65536];
-            size_t nread = 0;
-            while ((nread = fread(buf, 1, sizeof(buf), rf)) > 0) {
-                crc = gv_crc32_update_bulk(crc, buf, nread);
-            }
-            if (ferror(rf)) {
-                status = -1;
-            }
-            fclose(rf);
-            if (status == 0) {
-                crc = gv_crc32_finish(crc);
-                FILE *af = fopen(temp_path, "ab");
-                if (af == NULL || write_uint32(af, crc) != 0 || fclose(af) != 0) {
-                    status = -1;
-                }
-            }
-        }
+    if (db->index_type == GV_INDEX_TYPE_HNSW) {
+        db_link_until(db, s->hnsw.nodes);
+        rc = gv_hnsw_snapshot_write(&s->hnsw, &s->watch, s->deleted, &gate, &s->w, db_save_index_meta, s);
+    } else {
+        gv_pfw_begin(&s->w, GV_DB_SEC_ROW_DELETED, 64);
+        gv_pfw_write(&s->w, s->deleted, s->watch.rows);
+        rc = soa_watch_write_sections(db->soa_storage, &s->watch, &gate, &s->w, GV_DB_SEC_ROW_VECTORS,
+                                      GV_DB_SEC_ROW_META_OFF, GV_DB_SEC_ROW_META, db_save_index_meta, s);
     }
+    gv_pfw_begin(&s->w, GV_DB_SEC_PENDING, 64);
+    for (size_t i = 0; i < s->n_pending; i++) gv_pfw_u64(&s->w, s->pending[i]);
+    if (rc == 0) rc = metadata_index_write(s->meta_index, &s->w, GV_DB_SEC_META_INDEX);
+    if (rc == 0) rc = point_id_view_write(s->ids, &s->w, GV_DB_SEC_IDS);
+    if (gv_pfw_finish(&s->w) != 0) rc = -1;
+    return gv_pf_damaged(db->snapshot) ? -1 : rc;
+}
 
-    if (status == 0) {
-        FILE *sf = fopen(temp_path, "rb+");
-        if (sf == NULL) {
-            status = -1;
-        } else {
-            if (fflush(sf) != 0) {
-                status = -1;
-            } else {
-#ifndef _WIN32
-                if (fsync(fileno(sf)) != 0) {
-                    GV_LOG_ERROR("db_save: fsync of '%s' failed (errno=%d) - snapshot not durable",
-                                 temp_path, errno);
-                    status = -1;
-                }
-#else
-                if (_commit(_fileno(sf)) != 0) {
-                    status = -1;
-                }
-#endif
-            }
-            if (fclose(sf) != 0) {
-                status = -1;
-            }
-        }
+/** @brief Serialize the index of a type that has no page-file form. */
+static int db_save_index_stream(const GV_Database *db, FILE *out) {
+    const uint32_t version = GV_DB_SNAPSHOT_STREAM_VERSION;
+    switch (db->index_type) {
+        case GV_INDEX_TYPE_KDTREE:
+            return db->soa_storage != NULL ? kdtree_save_recursive(db->root, db->soa_storage, out, version) : -1;
+        case GV_INDEX_TYPE_HNSW:          return gv_hnsw_save(db->hnsw_index, out, version);
+        case GV_INDEX_TYPE_IVFPQ:         return gv_ivfpq_save(db->hnsw_index, out, version);
+        case GV_INDEX_TYPE_SPARSE:        return sparse_index_save(db->sparse_index, out, version);
+        case GV_INDEX_TYPE_FLAT:          return flat_save(db->hnsw_index, out, version);
+        case GV_INDEX_TYPE_IVFFLAT:       return ivfflat_save(db->hnsw_index, out, version);
+        case GV_INDEX_TYPE_IVFSQ8:        return ivfsq8_save(db->hnsw_index, out, version);
+        case GV_INDEX_TYPE_IVFTURBOQUANT: return ivfturboquant_save(db->hnsw_index, out, version);
+        case GV_INDEX_TYPE_PQ:            return pq_save(db->hnsw_index, out, version);
+        case GV_INDEX_TYPE_LSH:           return lsh_save(db->hnsw_index, out, version);
+        case GV_INDEX_TYPE_RABITQ:        return rabitq_save(db->hnsw_index, out, version);
+        case GV_INDEX_TYPE_IVFDISK:
+            if (db->hnsw_index == NULL || db->soa_storage == NULL ||
+                ivfdisk_save((const GV_IVFDiskIndex *)db->hnsw_index, out, version) != 0)
+                return -1;
+            return soa_storage_save(db->soa_storage, out, version);
+        case GV_INDEX_TYPE_DISKANN:
+            return db->soa_storage != NULL ? soa_storage_save(db->soa_storage, out, version) : -1;
+        default:
+            return -1;
     }
+}
 
-    if (status == 0) {
-        if (gv_rename_replace(temp_path, out_path) != 0) {
-            GV_LOG_ERROR("db_save: rename('%s' -> '%s') failed (errno=%d) - snapshot not published",
-                         temp_path, out_path, errno);
-            status = -1;
-        }
-    }
-    if (status != 0) {
-        unlink(temp_path);
-        return -1;
-    }
+/** @brief Serialize a snapshot of the checksummed stream format; writers wait until the last byte is handed over. 0 or -1. */
+static int db_save_stream(DbSave *s) {
+    GV_Database *db = s->db;
+    db_link_catch_up(db);
+    s->ids = point_id_view_create(db->id_map);
+    if (s->ids == NULL) return -1;
+    if (s->checkpoint && !s->truncate && db->wal != NULL && wal_rotate_prepare(db->wal) != 0) return -1;
+    db_maint_step("prepared");
+    pthread_mutex_lock(&db->save_mutex);
+    pthread_rwlock_rdlock(&db->rwlock);
+    int rc = db_save_take_pending(s, db_row_store(db));
+    s->ids_taken = rc == 0 && point_id_view_take(s->ids, db->id_map) == 0;
+    if (!s->ids_taken || db_save_seal_log(s) != 0) rc = -1;
+    if (rc == 0)
+        rc = db_write_header(s->out, (uint32_t)db->dimension, db->count, GV_DB_SNAPSHOT_STREAM_VERSION, s->gen);
+    if (rc == 0) rc = write_u32(s->out, (uint32_t)db->index_type);
+    if (rc == 0) rc = db_save_index_stream(db, s->out);
+    if (rc == 0) rc = gv_db_text_snapshot_begin(&s->text, db);
+    if (rc == 0) gv_db_text_snapshot_copy(&s->text, db, s->path);
+    pthread_rwlock_unlock(&db->rwlock);
+    pthread_mutex_unlock(&db->save_mutex);
+    db_maint_step("taken");
+    if (rc == 0) rc = write_u64(s->out, s->n_pending);
+    for (size_t i = 0; rc == 0 && i < s->n_pending; i++) rc = write_u64(s->out, s->pending[i]);
+    return rc;
+}
 
-    if (gv_fsync_parent_dir(out_path) != 0) {
-        GV_LOG_ERROR("db_save: fsync of the directory of '%s' failed (errno=%d); WAL retained",
-                     out_path, errno);
-        return -1;
-    }
+/** @brief Append the checksum of everything in the stream snapshot at @p path; 0 or -1. */
+static int db_save_append_crc(const char *path) {
+    FILE *f = fopen(path, "rb+");
+    if (f == NULL) return -1;
+    uint32_t crc = gv_crc32_init();
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) crc = gv_crc32_update_bulk(crc, buf, n);
+    int rc = ferror(f) == 0 && fseek(f, 0, SEEK_END) == 0 && write_u32(f, gv_crc32_finish(crc)) == 0 ? 0 : -1;
+    return fclose(f) == 0 ? rc : -1;
+}
 
-    if (checkpoint && db->wal != NULL) {
-        pthread_mutex_lock((pthread_mutex_t *)&db->wal_mutex);
-        if (wal_truncate_gen(db->wal, new_gen) == 0) {
-            ((GV_Database *)db)->total_wal_records = 0;
-            __atomic_store_n(&((GV_Database *)db)->checkpoint_gen, new_gen, __ATOMIC_RELEASE);
-        } else {
+/** @brief Force the file at @p path to disk; 0 or -1. */
+static int db_save_fsync(const char *path) {
+    FILE *f = fopen(path, "rb+");
+    if (f == NULL) return -1;
+    int rc = gv_fsync_file(f);
+    if (rc != 0) GV_LOG_ERROR("db_save: fsync of '%s' failed (errno=%d) - snapshot not durable", path, errno);
+    return fclose(f) == 0 && rc == 0 ? 0 : -1;
+}
+
+/** @brief Write the id sidecar of a stream snapshot to @p out; 0 or -1. Page files carry the ids themselves. */
+static int db_save_sidecar(const DbSave *s, const char *out) {
+    if (point_id_view_save(s->ids, out) == 0) return 0;
+    GV_LOG_ERROR("db_save: could not write the id map '%s'", out);
+    return -1;
+}
+
+/** @brief Restart or trim the log now that the snapshot of @p s is durable; 0 or -1. */
+static int db_save_finish_log(const DbSave *s) {
+    GV_Database *db = s->db;
+    int rc = 0;
+    if (db->wal != NULL && s->truncate) {
+        pthread_mutex_lock(&db->wal_mutex);
+        rc = wal_truncate_gen(db->wal, s->gen);
+        pthread_mutex_unlock(&db->wal_mutex);
+        if (rc != 0) {
             GV_LOG_ERROR("db_save: WAL truncate for checkpoint gen %llu failed; WAL now rejects writes",
-                         (unsigned long long)new_gen);
-            status = -1;
+                         (unsigned long long)s->gen);
+            return -1;
         }
-        pthread_mutex_unlock((pthread_mutex_t *)&db->wal_mutex);
-    } else if (checkpoint) {
-        if (db->wal_path != NULL && wal_reset(db->wal_path) != 0) {
-            GV_LOG_ERROR("db_save: could not reset WAL '%s' after checkpoint", db->wal_path);
-            status = -1;
-        }
-        if (db->wal_path != NULL) {
-            char sidecar[1100];
-            if (snprintf(sidecar, sizeof(sidecar), "%s.ckptgen", db->wal_path) < (int)sizeof(sidecar)) {
-                (void)remove(sidecar);
-            }
-        }
-        __atomic_store_n(&((GV_Database *)db)->checkpoint_gen, new_gen, __ATOMIC_RELEASE);
+    } else if (db->wal == NULL && db->wal_path != NULL) {
+        char sidecar[1100];
+        rc = wal_reset(db->wal_path);
+        if (rc != 0) GV_LOG_ERROR("db_save: could not reset WAL '%s' after checkpoint", db->wal_path);
+        if (snprintf(sidecar, sizeof(sidecar), "%s.ckptgen", db->wal_path) < (int)sizeof(sidecar)) (void)remove(sidecar);
     }
+    uint64_t kept = __atomic_load_n(&db->log_keep, __ATOMIC_RELAXED) && s->gen > 0 ? 1 : 0;
+    if (db->wal_path != NULL) wal_drop_segments(db->wal_path, s->gen - kept);
+    return rc;
+}
 
-    if (status == 0 && db->id_map != NULL && point_id_count(db->id_map) > 0) {
-        char ids_path[1024];
-        int w = snprintf(ids_path, sizeof(ids_path), "%s.ids", out_path);
-        if (w <= 0 || (size_t)w >= sizeof(ids_path)) {
-            status = -1;
-        } else if (point_id_save(db->id_map, ids_path) != 0) {
-            GV_LOG_ERROR("db_save: point_id_save to '%s' failed - chunk_id->index map not persisted",
-                         ids_path);
-            status = -1;
-        }
+/** @brief Make the finished temp file the snapshot at the target path; 0 or -1. */
+static int db_save_publish(DbSave *s) {
+    GV_Database *db = s->db;
+    char ids[1100] = "", final_ids[1100], old_ids[1100];
+    int sidecar = 0;
+    if (!s->paged) {
+        if (snprintf(final_ids, sizeof(final_ids), "%s.ids", s->path) >= (int)sizeof(final_ids) ||
+            snprintf(ids, sizeof(ids), "%s.ids.g%llu", s->path, (unsigned long long)s->gen) >= (int)sizeof(ids))
+            return -1;
+        sidecar = point_id_view_count(s->ids) > 0 || access(final_ids, F_OK) == 0;
+        if (sidecar && s->checkpoint && db_save_sidecar(s, ids) != 0) return -1;
     }
+    if (s->checkpoint && !s->truncate && db->wal != NULL && wal_settle_rotation(db->wal) != 0) return -1;
+    db_maint_step("written");
+    if (gv_rename_replace(s->temp, s->path) != 0) {
+        GV_LOG_ERROR("db_save: rename('%s' -> '%s') failed (errno=%d) - snapshot not published", s->temp, s->path, errno);
+        if (sidecar && s->checkpoint) (void)remove(ids);
+        return -1;
+    }
+    s->temp[0] = '\0';
+    db_maint_step("renamed");
+    if (gv_fsync_parent_dir(s->path) != 0) {
+        GV_LOG_ERROR("db_save: fsync of the directory of '%s' failed (errno=%d); WAL retained", s->path, errno);
+        return -1;
+    }
+    if (!s->checkpoint) return sidecar ? db_save_sidecar(s, final_ids) : 0;
 
-    return status;
+    int rc = sidecar && gv_rename_replace(ids, final_ids) != 0 ? -1 : 0;
+    uint64_t before = __atomic_load_n(&db->checkpoint_gen, __ATOMIC_ACQUIRE);
+    if (snprintf(old_ids, sizeof(old_ids), "%s.ids.g%llu", s->path, (unsigned long long)before) < (int)sizeof(old_ids) &&
+        before != s->gen)
+        (void)remove(old_ids);
+    db_maint_step("published");
+    __atomic_store_n(&db->checkpoint_gen, s->gen, __ATOMIC_RELEASE);
+    return db_save_finish_log(s) == 0 ? rc : -1;
+}
+
+int db_save_held(GV_Database *db, const char *filepath) {
+    DbSave s = {.db = db, .path = filepath != NULL ? filepath : db->filepath};
+    if (s.path == NULL || db->dimension == 0 || db->dimension > UINT32_MAX) return -1;
+    s.checkpoint = db->filepath != NULL && db_same_file(s.path, db->filepath);
+    s.truncate = db->wal != NULL && wal_is_failed(db->wal);
+    s.paged = GV_LITTLE_ENDIAN && db->soa_storage != NULL && db->metadata_index != NULL &&
+              (db->index_type == GV_INDEX_TYPE_HNSW ||
+               (db->index_type == GV_INDEX_TYPE_IVFDISK && db->hnsw_index != NULL));
+    s.out = db_open_temp(s.path, s.temp, sizeof(s.temp));
+    if (s.out == NULL) {
+        GV_LOG_ERROR("db_save: cannot create a temp file next to '%s' (errno=%d)", s.path, errno);
+        return -1;
+    }
+    int rc = s.paged ? db_save_paged(&s) : db_save_stream(&s);
+    if (rc != 0) GV_LOG_ERROR("db_save: writing '%s' failed (index type %d)", s.temp, (int)db->index_type);
+    if (fclose(s.out) != 0) rc = -1;
+    if (s.watching) {
+        db_maint_read_lock(db);
+        db->soa_storage->watch = NULL;
+        pthread_rwlock_unlock(&db->rwlock);
+        soa_watch_end(NULL, &s.watch);
+    }
+    if (rc == 0 && !s.paged) rc = db_save_append_crc(s.temp);
+    if (rc == 0) rc = db_save_fsync(s.temp);
+    if (rc == 0) rc = db_save_publish(&s);
+    if (rc == 0) rc = gv_db_text_snapshot_write(&s.text, s.path);
+    db_maint_step("text-saved");
+    gv_db_text_snapshot_free(&s.text);
+    if (s.temp[0] != '\0') unlink(s.temp);
+    point_id_view_free(s.ids, db->id_map, s.ids_taken);
+    metadata_index_destroy(s.meta_index);
+    gv_free(s.deleted);
+    gv_free(s.pending);
+    return rc;
 }
 
 int db_save(const GV_Database *db, const char *filepath) {
     if (db == NULL) {
         return -1;
     }
-
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
-    int status = db_save_locked(db, filepath);
-    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
-    return status;
+    GV_Database *live = (GV_Database *)(uintptr_t)db;
+    pthread_mutex_lock(&live->maint_mutex);
+    int rc = db_save_held(live, filepath);
+    pthread_mutex_unlock(&live->maint_mutex);
+    return rc;
 }
 
 int db_wal_checkpoint(GV_Database *db) {
@@ -410,130 +571,35 @@ int db_export_json(const GV_Database *db, const char *filepath) {
         }
     }
 
+    if (gv_pf_damaged(db->snapshot)) exported = -1;
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
     if (fclose(fp) != 0) exported = -1;
     return exported;
 }
 
-int db_import_json(GV_Database *db, const char *filepath) {
-    if (db == NULL || filepath == NULL) {
-        return -1;
-    }
-
-    FILE *fp = fopen(filepath, "r");
-    if (!fp) {
-        return -1;
-    }
-
-    int imported = 0;
-    char *line = NULL;
-    size_t line_cap = 0;
-    ssize_t line_len;
-
-    db_wal_batch_begin();
-    while ((line_len = getline(&line, &line_cap, fp)) != -1) {
-        if (line_len <= 1) continue;
-
-        GV_JsonError err;
-        GV_JsonValue *obj = gv_json_parse(line, &err);
-        if (!obj || obj->type != GV_JSON_OBJECT) {
-            gv_json_free(obj);
-            continue;
-        }
-
-        GV_JsonValue *vec_arr = gv_json_object_get(obj, "vector");
-        if (!vec_arr || vec_arr->type != GV_JSON_ARRAY) {
-            gv_json_free(obj);
-            continue;
-        }
-
-        size_t dim = gv_json_array_length(vec_arr);
-        if (dim != db->dimension) {
-            gv_json_free(obj);
-            continue;
-        }
-
-        int data_on_heap = 0;
-        float *data = (float *)gv_tls_alloc_or_heap(
-            dim * sizeof(float), sizeof(float), &data_on_heap);
-        if (!data) {
-            gv_json_free(obj);
-            continue;
-        }
-
-        int valid = 1;
-        for (size_t d = 0; d < dim; d++) {
-            GV_JsonValue *elem = gv_json_array_get(vec_arr, d);
-            double val;
-            if (!elem || gv_json_get_number(elem, &val) != GV_JSON_OK) {
-                valid = 0;
-                break;
-            }
-            data[d] = (float)val;
-        }
-
-        if (!valid) {
-            gv_tls_free_or_heap(data, data_on_heap);
-            gv_json_free(obj);
-            continue;
-        }
-
-        GV_JsonValue *meta_obj = gv_json_object_get(obj, "metadata");
-        int insert_ok = -1;
-
-        if (meta_obj && meta_obj->type == GV_JSON_OBJECT && gv_json_object_length(meta_obj) > 0) {
-            size_t meta_count = gv_json_object_length(meta_obj);
-            int keys_on_heap = 0;
-            int vals_on_heap = 0;
-            const char **keys = (const char **)gv_tls_alloc_or_heap(
-                meta_count * sizeof(const char *), sizeof(const char *), &keys_on_heap);
-            const char **vals = (const char **)gv_tls_alloc_or_heap(
-                meta_count * sizeof(const char *), sizeof(const char *), &vals_on_heap);
-
-            if (keys && vals) {
-                for (size_t m = 0; m < meta_count; m++) {
-                    keys[m] = meta_obj->data.object.entries[m].key;
-                    const char *sv = gv_json_get_string(meta_obj->data.object.entries[m].value);
-                    vals[m] = sv ? sv : "";
-                }
-                insert_ok = db_add_vector_with_rich_metadata(db, data, dim,
-                                                                 keys, vals, meta_count);
-            }
-            gv_tls_free_or_heap((void *)keys, keys_on_heap);
-            gv_tls_free_or_heap((void *)vals, vals_on_heap);
-        } else {
-            insert_ok = db_add_vector(db, data, dim);
-        }
-
-        gv_tls_free_or_heap(data, data_on_heap);
-        gv_json_free(obj);
-
-        if (insert_ok == 0) {
-            imported++;
-        }
-    }
-
-    gv_libc_free(line);
-    fclose(fp);
-    return db_wal_batch_end() == 0 ? imported : -1;
-}
-
 size_t database_count(const GV_Database *db) {
     if (!db) return 0;
-    return db->count;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
+    size_t n = db->count;
+    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
+    return n;
 }
 
 size_t database_live_count(const GV_Database *db) {
     if (!db) return 0;
-    GV_SoAStorage *rows = db_row_store(db);
-    size_t deleted = rows ? rows->deleted_count : 0;
-    return deleted < db->count ? db->count - deleted : 0;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
+    const GV_SoAStorage *rows = db_row_store(db);
+    size_t deleted = rows ? rows->deleted_count : 0, n = db->count;
+    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
+    return deleted < n ? n - deleted : 0;
 }
 
 int database_is_deleted(const GV_Database *db, size_t index) {
-    GV_SoAStorage *rows = db_row_store(db);
-    if (!rows || index >= rows->count) return -1;
-    int d = soa_storage_is_deleted(rows, index);
+    if (!db) return -1;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
+    const GV_SoAStorage *rows = db_row_store(db);
+    int d = rows && index < rows->count ? soa_storage_is_deleted(rows, index) : -1;
+    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
     return d < 0 ? -1 : (d != 0);
 }
 
@@ -542,17 +608,22 @@ size_t database_dimension(const GV_Database *db) {
     return db->dimension;
 }
 
+int db_verify_snapshot(const GV_Database *db) {
+    if (db == NULL) return -1;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
+    int rc = gv_pf_verify_all(db->snapshot);
+    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
+    return rc;
+}
+
 const float *database_get_vector(const GV_Database *db, size_t index) {
     GV_SoAStorage *rows = db_row_store(db);
     if (!rows || index >= rows->count) return NULL;
     return soa_storage_get_data(rows, index);
 }
 
-int db_get_vector_copy(const GV_Database *db, size_t index, float *out, size_t out_dim,
-                       GV_Metadata **metadata_out) {
-    if (metadata_out) *metadata_out = NULL;
-    if (!db || !out || out_dim != db->dimension) return -1;
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
+int db_copy_row_locked(const GV_Database *db, size_t index, float *out, GV_Metadata **metadata_out) {
+    size_t out_dim = db->dimension;
     int rc = 0;
     GV_SoAStorage *rows = db_row_store(db);
     if (!rows || index >= rows->count) {
@@ -566,12 +637,29 @@ int db_get_vector_copy(const GV_Database *db, size_t index, float *out, size_t o
         } else {
             memcpy(out, src, out_dim * sizeof(float));
             if (metadata_out) {
-                GV_Metadata *m = soa_storage_get_metadata(rows, index);
-                *metadata_out = metadata_copy(m);
-                if (m && !*metadata_out) rc = -3;
+                const GV_Metadata *m = NULL;
+                int read = soa_storage_read_metadata(rows, index, &m);
+                *metadata_out = metadata_copy((GV_Metadata *)(uintptr_t)m);
+                if (read != 0 || (m && !*metadata_out)) rc = -3;
             }
         }
     }
+    if (gv_pf_damaged(db->snapshot)) {
+        rc = -1;
+        if (metadata_out) {
+            metadata_free(*metadata_out);
+            *metadata_out = NULL;
+        }
+    }
+    return rc;
+}
+
+int db_get_vector_copy(const GV_Database *db, size_t index, float *out, size_t out_dim,
+                       GV_Metadata **metadata_out) {
+    if (metadata_out) *metadata_out = NULL;
+    if (!db || !out || out_dim != db->dimension) return -1;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
+    int rc = db_copy_row_locked(db, index, out, metadata_out);
     pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
     return rc;
 }

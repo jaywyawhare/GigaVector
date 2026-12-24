@@ -24,20 +24,10 @@ static int collect(void *ctx, uint64_t index, uint64_t term, const uint8_t *rec,
     return 0;
 }
 
-static void cleanup(const char *db_path) {
-    char p[600];
-    remove(db_path);
-    snprintf(p, sizeof(p), "%s.wal", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.wal.ckptgen", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.wal.repl", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.lock", db_path); remove(p);
-    snprintf(p, sizeof(p), "%s.ids", db_path); remove(p);
-}
-
 int main(void) {
     char db_path[512];
     gv_test_make_temp_path(db_path, sizeof(db_path), "gv_repl_log", ".gv");
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
     GV_Database *db = db_open(db_path, 4, GV_INDEX_TYPE_FLAT);
     CHECK(db != NULL, "open db with WAL");
     if (db == NULL) return 1;
@@ -104,9 +94,7 @@ int main(void) {
         free(payload);
         uint64_t last = idx - 1;
         CHECK(repl_log_commit(log, last + 1, 1) == 0, "commit compacts the log");
-        FILE *rf = fopen(repl_path, "rb");
-        long sz = -1;
-        if (rf != NULL) { fseek(rf, 0, SEEK_END); sz = ftell(rf); fclose(rf); }
+        long sz = gv_test_file_size(repl_path);
         CHECK(sz >= 0 && sz < 4096, "log rewritten to a single commit marker");
         uint8_t r1 = (uint8_t)(last + 1);
         CHECK(repl_log_append(log, last + 1, 3, &r1, 1) == 0, "append after compaction reaches the new file");
@@ -122,7 +110,7 @@ int main(void) {
     }
 
     db_close(db);
-    cleanup(db_path);
+    gv_test_remove_db(db_path);
     if (failures == 0) printf("test_repl_log: all passed\n");
     return failures ? 1 : 0;
 }

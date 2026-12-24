@@ -9,6 +9,7 @@
 #include "core/types.h"
 #include "specialized/binary_quant.h"
 #include "storage/soa_storage.h"
+#include "storage/soa_watch.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,7 +28,7 @@ typedef struct {
     int use_acorn;         /**< Filtered search also expands through filtered-out neighbours (default: 0) */
     size_t acorn_hops;     /**< ACORN ef multiplier is acorn_hops + 1 (1-2; default: 1) */
     GV_DistanceType distance_type; /**< Distance metric for construction (default: EUCLIDEAN) */
-    int sq8;               /**< Walk the graph on 8-bit codes and rerank exactly: 0 auto (Euclidean, dim >= 64), 1 on, -1 off */
+    int sq8;               /**< Walk the graph on 8-bit codes and rerank exactly: 0 auto (Euclidean or cosine, dim >= 64), 1 on, -1 off */
 } GV_HNSWConfig;
 
 /**
@@ -62,8 +63,6 @@ int gv_hnsw_reserve(void *index, size_t n);
 
 /**
  * @brief Set efConstruction at runtime (candidate list size during insert).
- * Lower = faster build, lower recall; higher = slower build, higher recall.
- * A common pattern is a low value for bulk load, raised before serving queries.
  */
 void gv_hnsw_set_ef_construction(void *index, size_t ef);
 
@@ -80,13 +79,10 @@ size_t gv_hnsw_get_ef_construction(const void *index);
 int gv_hnsw_get_config(const void *index, GV_HNSWConfig *out);
 
 /**
- * @brief Build the HNSW graph over already-added vectors using @p num_threads
- *        worker threads (0/1 = serial). Uses a batched "parallel search + serial
- *        link" strategy: candidate neighbours are found concurrently against the
- *        frozen graph (thread-local scratch, read-only), then links are applied
- *        serially - so the result is race-free and identical in structure to a
- *        serial build within rounding. Intended for bulk construction: add all
- *        vectors, then call this. Returns 0 on success, -1 on error.
+ * @brief Build the graph over the rows already in the index's SoA storage on @p num_threads threads (0 = 1).
+ *
+ * The index must hold no nodes yet.
+ * @return 0 on success, -1 on error.
  */
 int gv_hnsw_build_parallel(void *index, size_t num_threads);
 
@@ -128,10 +124,41 @@ int gv_hnsw_link_vectors(void *index, const size_t *vector_indices, size_t n, si
 size_t gv_hnsw_unlinked_count(const void *index);
 
 /**
- * @brief Link up to @p budget pending nodes, oldest first, on @p num_threads threads (0 = one per CPU).
- * @return Number of nodes attempted (0 once nothing is pending).
+ * @brief Claim and link the oldest pending node; shared access suffices and threads may call it concurrently.
+ * @return 1 when a node was linked, 0 when none is left to claim, -1 when linking it failed (it stays pending).
  */
-size_t gv_hnsw_link_some(void *index, size_t budget, size_t num_threads);
+int gv_hnsw_link_next(void *index);
+
+/** @brief Every node below this one is linked; 0 for NULL. */
+size_t gv_hnsw_link_floor(const void *index);
+
+/**
+ * @brief Give each linked node of [@p from, @p to) that lost its last in-edge a new one; shared access suffices.
+ *
+ * Linking a node can prune another's only in-edge, so this runs once the nodes linked with it are done.
+ */
+void gv_hnsw_rescue_range(void *index, size_t from, size_t to);
+
+/** @brief Start a run of gv_hnsw_insert_deferred calls whose codes are computed together at the end; exclusive access. */
+void gv_hnsw_bulk_begin(void *index);
+
+/** @brief End gv_hnsw_bulk_begin: compute the codes and tail sketches on several threads; exclusive access. */
+void gv_hnsw_bulk_end(void *index);
+
+/**
+ * @brief Sketch the next few unlinked nodes so searches can skip far ones; returns at once when none wait
+ * or another thread is doing it. Shared access is enough.
+ */
+void gv_hnsw_tail_extend(void *index);
+
+/** @brief 1 when the tail sketches hold much memory and no node is pending any more. */
+int gv_hnsw_tail_idle(const void *index);
+
+/** @brief Free the tail sketches; exclusive access. */
+void gv_hnsw_tail_release(void *index);
+
+/** @brief 1 once enough nodes are linked for several threads to link at the same time. */
+int gv_hnsw_seeded(const void *index);
 
 /**
  * @brief Search for k nearest neighbors in HNSW.
@@ -244,6 +271,39 @@ int gv_hnsw_save(const void *index, FILE *out, uint32_t version);
  */
 int gv_hnsw_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version,
                  GV_SoAStorage *soa_storage);
+
+/** @brief Write @p index as sections of @p w; 0 or -1. */
+int gv_hnsw_save_sections(const void *index, GV_PfWriter *w);
+
+/** What a snapshot of an index keeps from the moment it starts; the graph itself is read later. */
+typedef struct {
+    const void *index;
+    size_t nodes;        /**< Nodes that existed; later ones are left out. */
+    size_t entry_point;
+    int codes;           /**< Nonzero when every node had an 8-bit code. */
+} GV_HNSWSnapshot;
+
+/** @brief Start a snapshot of @p index while writers are excluded; its storage must be watched from the same moment. 0 or -1. */
+int gv_hnsw_snapshot_take(const void *index, GV_HNSWSnapshot *s);
+
+/**
+ * @brief Write the sections of @p s, entering @p gate for about a millisecond at a time.
+ *
+ * Vectors, metadata and codes are those of the moment @p s was taken. Links are read as they are now, without the
+ * ones to newer nodes. Every node of @p s has to be linked first.
+ * @param deleted One byte per row, 1 for rows deleted when @p s was taken.
+ * @param on_meta See soa_watch_write_sections().
+ * @return 0 or -1.
+ */
+int gv_hnsw_snapshot_write(const GV_HNSWSnapshot *s, const GV_SoAWatch *watch, const uint8_t *deleted,
+                           const GV_ReadGate *gate, GV_PfWriter *w,
+                           int (*on_meta)(void *ctx, size_t row, const uint8_t *p, size_t len), void *ctx);
+
+/** @brief Map an index written by gv_hnsw_save_sections() into the empty storage @p soa; 0 or -1. */
+int gv_hnsw_load_sections(void **index_ptr, GV_PageFile *pf, size_t dimension, GV_SoAStorage *soa);
+
+/** @brief 1 when measuring @p allowed rows answers sooner than any filtered walk for @p k results. */
+int gv_hnsw_scan_wins(const void *index, size_t k, uint64_t allowed);
 
 #ifdef __cplusplus
 }

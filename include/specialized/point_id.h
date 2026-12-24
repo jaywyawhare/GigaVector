@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "storage/page_file.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -154,6 +155,44 @@ int point_id_save(const GV_PointIDMap *map, const char *filepath);
  * @return A new GV_PointIDMap, or NULL on error.
  */
 GV_PointIDMap *point_id_load(const char *filepath);
+
+/** @brief Remove the id that reverse lookups return for @p internal_index; 0, or -1 when there is none. */
+int point_id_remove_index(GV_PointIDMap *map, size_t internal_index);
+
+/** @brief Allocate what point_id_remap() needs, so it can run under a short lock; 0 or -1. */
+int point_id_remap_reserve(GV_PointIDMap *map);
+
+/**
+ * @brief Renumber every id: rows with a nonzero @p drop byte lose their ids, the others move to @p to[row].
+ *
+ * @p to never decreases over @p rows and is at most the row itself. Needs point_id_remap_reserve() first.
+ * @return 0, or -1 with the map unchanged.
+ */
+int point_id_remap(GV_PointIDMap *map, const uint8_t *drop, const size_t *to, size_t rows);
+
+/** The ids of a map at one moment; the map may change while the view is written out. */
+typedef struct GV_PointIDView GV_PointIDView;
+
+/** @brief Allocate a view sized for @p map; NULL when out of memory. */
+GV_PointIDView *point_id_view_create(const GV_PointIDMap *map);
+
+/** @brief Record the entries @p map holds now, copying no names; 0 or -1. */
+int point_id_view_take(GV_PointIDView *view, GV_PointIDMap *map);
+
+/** @brief Entries in @p view. */
+size_t point_id_view_count(const GV_PointIDView *view);
+
+/** @brief Write @p view as sections @p first_id .. @p first_id + 2 of @p w; 0 or -1. */
+int point_id_view_write(GV_PointIDView *view, GV_PfWriter *w, uint32_t first_id);
+
+/** @brief point_id_save() for a view. */
+int point_id_view_save(const GV_PointIDView *view, const char *filepath);
+
+/** @brief Free @p view; @p taken tells whether point_id_view_take() succeeded on @p map. */
+void point_id_view_free(GV_PointIDView *view, GV_PointIDMap *map, int taken);
+
+/** @brief Open a map written by point_id_view_write() in place, with later changes kept in memory; NULL when invalid. */
+GV_PointIDMap *point_id_map_sections(GV_PageFile *pf, uint32_t first_id);
 
 #ifdef __cplusplus
 }
