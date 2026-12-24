@@ -442,41 +442,25 @@ GV_Agent *agent_create(const void *db, const GV_AgentConfig *config) {
 
     agent->temperature = (config->temperature >= 0.0f) ? config->temperature : AGENT_DEFAULT_TEMPERATURE;
     agent->max_retries = (config->max_retries > 0) ? config->max_retries : AGENT_DEFAULT_MAX_RETRIES;
-    agent->schema_json = NULL;
-    agent->embed_svc = NULL;
 
     agent->prompt_override = gv_dup_cstr(config->system_prompt_override);
-    if (config->system_prompt_override != NULL && agent->prompt_override == NULL) {
-        llm_destroy(agent->llm);
-        gv_free(agent);
-        return NULL;
-    }
+    if (config->system_prompt_override != NULL && agent->prompt_override == NULL) goto fail;
     agent->system_prompt = build_system_prompt(agent->type, agent->prompt_override,
                                                NULL, agent->db);
-    if (agent->system_prompt == NULL) {
-        gv_free(agent->prompt_override);
-        llm_destroy(agent->llm);
-        gv_free(agent);
-        return NULL;
-    }
-
-    if (pthread_mutex_init(&agent->mutex, NULL) != 0) {
-        gv_free(agent->system_prompt);
-        gv_free(agent->prompt_override);
-        llm_destroy(agent->llm);
-        gv_free(agent);
-        return NULL;
-    }
+    if (agent->system_prompt == NULL || pthread_mutex_init(&agent->mutex, NULL) != 0) goto fail;
     if (pthread_mutex_init(&agent->llm_mutex, NULL) != 0) {
         pthread_mutex_destroy(&agent->mutex);
-        gv_free(agent->system_prompt);
-        gv_free(agent->prompt_override);
-        llm_destroy(agent->llm);
-        gv_free(agent);
-        return NULL;
+        goto fail;
     }
 
     return agent;
+
+fail:
+    gv_free(agent->system_prompt);
+    gv_free(agent->prompt_override);
+    llm_destroy(agent->llm);
+    gv_free(agent);
+    return NULL;
 }
 
 void agent_destroy(GV_Agent *agent) {
