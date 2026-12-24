@@ -13,7 +13,6 @@
 #include <unistd.h>
 #endif
 
-#include "core/crc32.h"
 #include "core/types.h"
 #include "core/memory.h"
 #include "core/log.h"
@@ -357,11 +356,7 @@ static int db_save_stream(DbSave *s) {
 static int db_save_append_crc(const char *path) {
     FILE *f = fopen(path, "rb+");
     if (f == NULL) return -1;
-    uint32_t crc = gv_crc32_init();
-    char buf[65536];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) crc = gv_crc32_update_bulk(crc, buf, n);
-    int rc = ferror(f) == 0 && fseek(f, 0, SEEK_END) == 0 && write_u32(f, gv_crc32_finish(crc)) == 0 ? 0 : -1;
+    int rc = db_append_crc(f);
     return fclose(f) == 0 ? rc : -1;
 }
 

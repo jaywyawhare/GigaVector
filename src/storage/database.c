@@ -178,19 +178,14 @@ int db_diskann_range_search(GV_Database *db, const float *query, float radius,
 /** @brief Rebuild the DiskANN graph from the loaded rows, tombstones included so its ids stay the row numbers; 0 or -1. */
 static int db_diskann_rebuild_from_soa(GV_Database *db)
 {
-    if (!db || !db->hnsw_index || !db->soa_storage) return -1;
     size_t n = soa_storage_count(db->soa_storage);
     GV_DiskANNIndex *idx = (GV_DiskANNIndex *)db->hnsw_index;
     if (n == 0) return 0;
 
     float *batch = (float *)gv_alloc(n * db->dimension * sizeof(float));
     if (batch) {
-        for (size_t i = 0; i < n; i++) {
-            const float *v = soa_storage_get_data(db->soa_storage, i);
-            if (v == NULL) { gv_free(batch); return -1; }
-            memcpy(&batch[i * db->dimension], v, db->dimension * sizeof(float));
-        }
-        int rc = diskann_build_parallel(idx, batch, n, db->dimension, (size_t)gv_get_cpu_count());
+        int rc = soa_storage_read_rows(db->soa_storage, 0, n, batch);
+        if (rc == 0) rc = diskann_build_parallel(idx, batch, n, db->dimension, (size_t)gv_get_cpu_count());
         gv_free(batch);
         if (rc != 0) return -1;
         for (size_t i = 0; i < n; i++) {
@@ -266,25 +261,23 @@ int db_diskann_graph_begin(const GV_Database *db, uint64_t gen, GV_AtomicFile *a
     return -1;
 }
 
+int db_append_crc(FILE *f)
+{
+    uint32_t crc = gv_crc32_init();
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) crc = gv_crc32_update_bulk(crc, buf, n);
+    return ferror(f) == 0 && fseek(f, 0, SEEK_END) == 0 && write_u32(f, gv_crc32_finish(crc)) == 0 ? 0 : -1;
+}
+
 int db_diskann_graph_commit(GV_AtomicFile *af)
 {
-    if (af->fp == NULL) return -1;
-    FILE *f = af->fp;
-    af->fp = NULL;
-    if (fclose(f) != 0) {
-        (void)remove(af->tmp_path);
-        return -1;
-    }
-    char buf[65536];
-    uint32_t crc = gv_crc32_init();
-    size_t n;
-    af->fp = fopen(af->tmp_path, "rb+");
+    af->fp = fclose(af->fp) == 0 ? fopen(af->tmp_path, "rb+") : NULL;
     if (af->fp == NULL) {
         (void)remove(af->tmp_path);
         return -1;
     }
-    while ((n = fread(buf, 1, sizeof(buf), af->fp)) > 0) crc = gv_crc32_update_bulk(crc, buf, n);
-    return gv_atomic_commit(af, fseek(af->fp, 0, SEEK_END) == 0 && write_u32(af->fp, gv_crc32_finish(crc)) == 0);
+    return gv_atomic_commit(af, db_append_crc(af->fp) == 0);
 }
 
 /** @brief 1 when the saved graph at @p path is intact and was taken from exactly the loaded rows. */
@@ -836,45 +829,24 @@ int db_write_header(FILE *out, uint32_t dimension, uint64_t count, uint32_t vers
         GV_LOG_ERROR("db_write_header: failed to write magic (errno=%d)", errno);
         return -1;
     }
-    if (write_u32(out, version) != 0) {
-        return -1;
-    }
-    if (write_u32(out, dimension) != 0) {
-        return -1;
-    }
-    if (write_u64(out, count) != 0) {
-        return -1;
-    }
-    if (version >= 7 && write_u64(out, checkpoint_gen) != 0) {
-        return -1;
-    }
-    return 0;
+    return write_u32(out, version) != 0 || write_u32(out, dimension) != 0 || write_u64(out, count) != 0 ||
+                   (version >= 7 && write_u64(out, checkpoint_gen) != 0) ? -1 : 0;
 }
 
 static int db_read_header(FILE *in, uint32_t *dimension_out, uint64_t *count_out, uint32_t *version_out,
                           uint64_t *checkpoint_gen_out) {
     uint32_t magic = 0;
     uint32_t version = 0;
-    if (read_u32(in, &magic) != 0) {
-        return -1;
-    }
-    if (read_u32(in, &version) != 0) {
-        return -1;
-    }
+    if (read_u32(in, &magic) != 0 || read_u32(in, &version) != 0) return -1;
     if (magic != GV_DB_SNAPSHOT_MAGIC) {
         GV_LOG_ERROR("db_read_header: bad magic 0x%08x (expected 0x%08x) - not a GigaVector snapshot or corrupt file",
                      magic, GV_DB_SNAPSHOT_MAGIC);
         return -1;
     }
-    if (read_u32(in, dimension_out) != 0) {
-        return -1;
-    }
-    if (read_u64(in, count_out) != 0) {
-        return -1;
-    }
+    if (read_u32(in, dimension_out) != 0 || read_u64(in, count_out) != 0) return -1;
     uint64_t gen = 0;
     if (version >= 7 && read_u64(in, &gen) != 0) return -1;
-    if (checkpoint_gen_out) *checkpoint_gen_out = gen;
+    *checkpoint_gen_out = gen;
 
     size_t elems = 0, bytes = 0;
     if (__builtin_mul_overflow((size_t)*count_out, (size_t)*dimension_out, &elems) ||
@@ -888,7 +860,7 @@ static int db_read_header(FILE *in, uint32_t *dimension_out, uint64_t *count_out
                      (unsigned long long)*count_out);
         return -1;
     }
-    if (version_out != NULL) *version_out = version;
+    *version_out = version;
     return 0;
 }
 
@@ -921,9 +893,7 @@ GV_IndexType index_suggest_with_budget(size_t dimension, size_t expected_count,
 
 static void db_rebuild_metadata_index_from_soa(GV_Database *db) {
     GV_SoAStorage *rows = db_row_store(db);
-    if (db == NULL || rows == NULL) {
-        return;
-    }
+    if (rows == NULL) return;
 
     GV_MetadataIndex *fresh = metadata_index_create();
     if (fresh == NULL) {
@@ -1529,6 +1499,12 @@ static int db_load_index_payload(GV_Database *db, FILE *in, uint32_t version, ui
     return 0;
 }
 
+/** @brief Tombstone row @p slot of @p rows unless it is one already; 0, or -1 also when there is no such row. */
+static int db_drop_pending(GV_Database *db, const GV_SoAStorage *rows, uint64_t slot) {
+    if (rows == NULL || slot >= rows->count) return -1;
+    return soa_storage_is_deleted(rows, (size_t)slot) != 0 ? 0 : db_delete_slot_locked(db, (size_t)slot);
+}
+
 /** @brief Read the v8 pending-delete list and tombstone those rows (rows deleted by a committed txn not yet GC'd). */
 static int db_load_pending_deletes(GV_Database *db, FILE *in, uint32_t version) {
     if (version < 8) return 0;
@@ -1538,11 +1514,7 @@ static int db_load_pending_deletes(GV_Database *db, FILE *in, uint32_t version) 
     if (n > 0 && (rows == NULL || n > rows->count)) return -1;
     for (uint64_t i = 0; i < n; i++) {
         uint64_t slot = 0;
-        if (read_u64(in, &slot) != 0 || slot >= rows->count) return -1;
-        if (soa_storage_is_deleted(rows, (size_t)slot) == 0 &&
-            db_delete_slot_locked(db, (size_t)slot) != 0) {
-            return -1;
-        }
+        if (read_u64(in, &slot) != 0 || db_drop_pending(db, rows, slot) != 0) return -1;
     }
     return 0;
 }
@@ -1604,11 +1576,7 @@ static int db_load_paged(GV_Database *db, FILE *in, const char *what, uint64_t f
         return -1;
     gv_pf_opened(pf, 1);
     for (uint64_t i = 0; i < len / 8; i++) {
-        uint64_t slot = gv_get_u64((const uint8_t *)pending + i * 8);
-        if (slot >= db->soa_storage->count) return -1;
-        if (soa_storage_is_deleted(db->soa_storage, (size_t)slot) == 0 &&
-            db_delete_slot_locked(db, (size_t)slot) != 0)
-            return -1;
+        if (db_drop_pending(db, db->soa_storage, gv_get_u64((const uint8_t *)pending + i * 8)) != 0) return -1;
     }
     db_refresh_count(db);
     return gv_pf_damaged(pf) ? -1 : 0;
@@ -1838,58 +1806,42 @@ GV_Database *db_open_mmap(const char *filepath, size_t dimension, GV_IndexType i
 
 GV_Database *db_open_with_hnsw_config(const char *filepath, size_t dimension,
                                 GV_IndexType index_type, const GV_HNSWConfig *hnsw_config) {
-    DbIndexConfig cfg = { 0 };
-    cfg.hnsw = hnsw_config;
-    return db_open_locked(filepath, dimension, index_type, &cfg);
+    return db_open_locked(filepath, dimension, index_type, &(DbIndexConfig){ .hnsw = hnsw_config });
 }
 
 GV_Database *db_open_with_ivfpq_config(const char *filepath, size_t dimension,
                                 GV_IndexType index_type, const GV_IVFPQConfig *ivfpq_config) {
-    DbIndexConfig cfg = { 0 };
-    cfg.ivfpq = ivfpq_config;
-    return db_open_locked(filepath, dimension, index_type, &cfg);
+    return db_open_locked(filepath, dimension, index_type, &(DbIndexConfig){ .ivfpq = ivfpq_config });
 }
 
 GV_Database *db_open_with_ivfflat_config(const char *filepath, size_t dimension,
                                 GV_IndexType index_type, const GV_IVFFlatConfig *config) {
-    DbIndexConfig cfg = { 0 };
-    cfg.ivfflat = config;
-    return db_open_locked(filepath, dimension, index_type, &cfg);
+    return db_open_locked(filepath, dimension, index_type, &(DbIndexConfig){ .ivfflat = config });
 }
 
 GV_Database *db_open_with_ivfdisk_config(const char *filepath, size_t dimension,
                                 GV_IndexType index_type, const GV_IVFDiskConfig *config) {
-    DbIndexConfig cfg = { 0 };
-    cfg.ivfdisk = config;
-    return db_open_locked(filepath, dimension, index_type, &cfg);
+    return db_open_locked(filepath, dimension, index_type, &(DbIndexConfig){ .ivfdisk = config });
 }
 
 GV_Database *db_open_with_ivfsq8_config(const char *filepath, size_t dimension,
                                 GV_IndexType index_type, const GV_IVFSQ8Config *config) {
-    DbIndexConfig cfg = { 0 };
-    cfg.ivfsq8 = config;
-    return db_open_locked(filepath, dimension, index_type, &cfg);
+    return db_open_locked(filepath, dimension, index_type, &(DbIndexConfig){ .ivfsq8 = config });
 }
 
 GV_Database *db_open_with_ivfturboquant_config(const char *filepath, size_t dimension,
                                 GV_IndexType index_type, const GV_IVFTurboQuantConfig *config) {
-    DbIndexConfig cfg = { 0 };
-    cfg.ivfturboquant = config;
-    return db_open_locked(filepath, dimension, index_type, &cfg);
+    return db_open_locked(filepath, dimension, index_type, &(DbIndexConfig){ .ivfturboquant = config });
 }
 
 GV_Database *db_open_with_pq_config(const char *filepath, size_t dimension,
                                 GV_IndexType index_type, const GV_PQConfig *config) {
-    DbIndexConfig cfg = { 0 };
-    cfg.pq = config;
-    return db_open_locked(filepath, dimension, index_type, &cfg);
+    return db_open_locked(filepath, dimension, index_type, &(DbIndexConfig){ .pq = config });
 }
 
 GV_Database *db_open_with_lsh_config(const char *filepath, size_t dimension,
                                 GV_IndexType index_type, const GV_LSHConfig *config) {
-    DbIndexConfig cfg = { 0 };
-    cfg.lsh = config;
-    return db_open_locked(filepath, dimension, index_type, &cfg);
+    return db_open_locked(filepath, dimension, index_type, &(DbIndexConfig){ .lsh = config });
 }
 
 int db_search_with_params(const GV_Database *db, const float *query_data, size_t k,

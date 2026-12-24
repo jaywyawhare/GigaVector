@@ -71,6 +71,9 @@ int db_diskann_graph_begin(const GV_Database *db, uint64_t gen, GV_AtomicFile *a
 /** @brief Put a graph written by db_diskann_graph_begin() in place; 0 or -1. */
 int db_diskann_graph_commit(GV_AtomicFile *af);
 
+/** @brief Append the checksum of everything from the position of @p f on, which must be readable and writable; 0 or -1. */
+int db_append_crc(FILE *f);
+
 int db_write_header(FILE *out, uint32_t dimension, uint64_t count,
                     uint32_t version, uint64_t checkpoint_gen);
 #define GV_DB_SNAPSHOT_MAGIC 0x47564442u
