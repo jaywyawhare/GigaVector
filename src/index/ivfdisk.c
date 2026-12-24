@@ -233,14 +233,14 @@ static size_t ivfdisk_rank_heads(const GV_IVFDiskIndex *idx, const float *query,
 /** @brief The nearest head, plus the second nearest when it is within border_ratio of it. */
 static size_t ivfdisk_pick_insert_heads(const GV_IVFDiskIndex *idx, const float *vec, uint64_t heads[2])
 {
-    IVFDiskHeapItem near[2];
+    IVFDiskHeapItem nearby[2];
     float *rot = (float *)gv_alloc(gv_rbq_bits(idx->codec) * sizeof(float));
     if (!rot) return 0;
     gv_rbq_rotate(idx->codec, vec, rot);
-    size_t n = ivfdisk_rank_heads(idx, vec, rot, idx->config.border_ratio > 0.f ? 2 : 1, near);
+    size_t n = ivfdisk_rank_heads(idx, vec, rot, idx->config.border_ratio > 0.f ? 2 : 1, nearby);
     gv_free(rot);
-    for (size_t i = 0; i < n; ++i) heads[i] = near[i].id;
-    if (n == 2 && near[0].dist > 0.f && near[1].dist > near[0].dist * idx->config.border_ratio) n = 1;
+    for (size_t i = 0; i < n; ++i) heads[i] = nearby[i].id;
+    if (n == 2 && nearby[0].dist > 0.f && nearby[1].dist > nearby[0].dist * idx->config.border_ratio) n = 1;
     return n;
 }
 

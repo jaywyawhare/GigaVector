@@ -1114,7 +1114,7 @@ static int test_ivfdisk_range(void)
     static GV_SearchResult r[6000];
     for (size_t m = 0; m < 3; ++m) {
         for (int filtered = 0; filtered < 2; ++filtered) {
-            size_t found = 0, inside = 0, near = 0, capped = 0;
+            size_t found = 0, inside = 0, nearby = 0, capped = 0;
             for (size_t q = 0; q < 20; ++q) {
                 const float *qv = data + q * 37 * CLUSTER_DIM;
                 float radius = metrics[m] == GV_DISTANCE_EUCLIDEAN ? 0.9f : metrics[m] == GV_DISTANCE_COSINE ? 0.4f : -0.6f;
@@ -1133,13 +1133,13 @@ static int test_ivfdisk_range(void)
                 if (got > 3) {
                     GV_SearchResult top[3];
                     ASSERT(ivfdisk_range_search(idx, qv, radius, top, 3, metrics[m], filtered ? allow : NULL) == 3, "capped");
-                    for (int i = 0; i < 3; ++i) near += fabsf(top[i].distance - r[i].distance) < 1e-4f;
+                    for (int i = 0; i < 3; ++i) nearby += fabsf(top[i].distance - r[i].distance) < 1e-4f;
                     capped += 3;
                 }
             }
             fprintf(stderr, "  metric %zu filtered %d: %zu of %zu rows inside\n", m, filtered, found, inside);
             ASSERT(inside > 60 && (double)found >= 0.95 * (double)inside, "range recall");
-            ASSERT((double)near >= 0.9 * (double)capped, "a cap keeps the nearest");
+            ASSERT((double)nearby >= 0.9 * (double)capped, "a cap keeps the nearest");
         }
     }
     ASSERT(ivfdisk_range_search(idx, data, -1.0f, r, 5, GV_DISTANCE_EUCLIDEAN, NULL) == -1, "negative radius");

@@ -480,9 +480,9 @@ static void test_large(void) {
         }
         int did = cold_index_append_docs(ci, ids, v, docs, BIG_N) == 0 && cold_index_compact(ci, 0) == 0;
         int found = big_right(ci, by, v, NULL, 1) && big_right(ci, by, v, "t == %d", 10);
-        float far[DIM] = {1e19f};
+        float farthest[DIM] = {1e19f};
         GV_ColdHit h;
-        refused &= cold_index_append(ci, ids, far, 1) == GV_COLD_ERROR && cold_index_search(ci, far, 1, &h, NULL) == GV_COLD_ERROR;
+        refused &= cold_index_append(ci, ids, farthest, 1) == GV_COLD_ERROR && cold_index_search(ci, farthest, 1, &h, NULL) == GV_COLD_ERROR;
         did &= cold_index_append_docs(ci, ids, v, docs, 1) == 0 && cold_index_compact(ci, 1) == 0 && cold_index_gc(ci, 0) > 0;
         cold_index_close(ci);
         ci = cold_index_open(os, "b", &cfg, NULL);

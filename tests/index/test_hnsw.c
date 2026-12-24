@@ -691,8 +691,8 @@ static int test_hnsw_sq8(GV_DistanceType metric) {
             size_t truth[K];
             int n = gv_hnsw_search_ids(idx, qs + q * DIM, DIM, K, 64, metric, NULL, r);
             ASSERT(n == K, "sq8: full result list");
-            float near[K];
-            gv_test_nearest_l2(unit, N, DIM, unit_qs + q * DIM, K, near, truth);
+            float nearby[K];
+            gv_test_nearest_l2(unit, N, DIM, unit_qs + q * DIM, K, nearby, truth);
             for (int a = 0; a < n; ++a) {
                 ids[q][a] = r[a].id;
                 for (int b = 0; b < K; ++b) hits += r[a].id == truth[b];
@@ -775,11 +775,11 @@ static int test_hnsw_code_shapes(void) {
     ASSERT(rows, "code shapes: alloc");
     for (int shape = 0; shape < 2; ++shape) {
         for (size_t i = 0; i < N; ++i) {
-            const float *near = rows + (i - i % CROWD) * DIM;
+            const float *nearby = rows + (i - i % CROWD) * DIM;
             for (size_t j = 0; j < DIM; ++j) {
                 float x = (float)rand() / (float)RAND_MAX - 0.5f;
                 if (shape == 0) x *= j == 3 ? 5000.0f : 1.0f;
-                else if (i % CROWD) x = near[j] + 1e-4f * x;
+                else if (i % CROWD) x = nearby[j] + 1e-4f * x;
                 rows[i * DIM + j] = x;
             }
         }

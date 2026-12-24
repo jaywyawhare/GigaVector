@@ -78,8 +78,8 @@ static int test_dedup_check(void) {
     int idx = dedup_check(dedup, v1, 4);
     ASSERT(idx >= 0, "check finds existing duplicate of v1");
 
-    float far[4] = {100.0f, 100.0f, 100.0f, 100.0f};
-    idx = dedup_check(dedup, far, 4);
+    float farthest[4] = {100.0f, 100.0f, 100.0f, 100.0f};
+    idx = dedup_check(dedup, farthest, 4);
     ASSERT(idx == -1, "check returns -1 for unique distant vector");
 
     dedup_destroy(dedup);

@@ -987,7 +987,7 @@ static void slot_filter(char *out, size_t len, int kind, int x) {
 }
 
 static uint64_t check_slots(GV_ColdIndex *ci, GV_DistanceType metric, uint64_t dead, const char *what) {
-    static float near[SLOT_N];
+    static float nearby[SLOT_N];
     size_t good = 0, total = 0;
     uint64_t bytes = 0, lists = 0;
     int ok = 1;
@@ -1003,7 +1003,7 @@ static uint64_t check_slots(GV_ColdIndex *ci, GV_DistanceType metric, uint64_t d
         for (uint64_t id = dead; id < SLOT_N; id++) {
             if (!slot_match(id, kind, x)) continue;
             for (int j = 0; j < DIM; j++) v[j] = slot_val(id, j);
-            near[n++] = gv_distance_raw(q, v, DIM, metric);
+            nearby[n++] = gv_distance_raw(q, v, DIM, metric);
         }
         int got = cold_index_query(ci, &(GV_ColdQuery){.vector = q, .filter = expr, .k = K}, h, &st);
         ok &= got == (int)(n < K ? n : K) && st.round_trips <= GV_COLD_TRIPS_FILTER;
@@ -1014,7 +1014,7 @@ static uint64_t check_slots(GV_ColdIndex *ci, GV_DistanceType metric, uint64_t d
             size_t closer = 0;
             for (int d = 0; d < DIM; d++) v[d] = slot_val(h[j].id, d);
             float d = gv_distance_raw(q, v, DIM, metric);
-            for (size_t r = 0; r < n; r++) closer += near[r] < d - 1e-4f;
+            for (size_t r = 0; r < n; r++) closer += nearby[r] < d - 1e-4f;
             good += closer < K;
             ok &= h[j].id >= dead && slot_match(h[j].id, kind, x) && fabsf(d - h[j].distance) < 1e-3f && (j == 0 || h[j].id != h[j - 1].id);
         }

@@ -455,9 +455,9 @@ static int test_one_sided_file(void) {
             qsort(a, n > 0 ? (size_t)n : 0, 8, id_cmp);
             qsort(b, m > 0 ? (size_t)m : 0, 8, id_cmp);
             ASSERT(n == m && memcmp(a, b, (size_t)n * 8) == 0, "every edge is listed at its target");
-            int far = (i * 37 + 5) % N;
+            int farthest = (i * 37 + 5) % N;
             uint64_t p[64];
-            ASSERT(graph_shortest_path_hops(want, nid(i), nid(far), a, 64) == graph_shortest_path_hops(g, nid(i), nid(far), p, 64),
+            ASSERT(graph_shortest_path_hops(want, nid(i), nid(farthest), a, 64) == graph_shortest_path_hops(g, nid(i), nid(farthest), p, 64),
                    "path lengths");
         }
         ASSERT(round || graph_save(g, next) == 0, "save");

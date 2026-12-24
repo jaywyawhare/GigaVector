@@ -647,9 +647,9 @@ static size_t hnsw_select(const GV_HNSWIndex *ix, GV_HNSWScratch *s, const GV_HN
 /** @brief Sort @p p, measured on codes from @p q; pairs too close for codes to order are measured exactly first and drop @p s. */
 static GV_HNSWScratch *hnsw_sort_near(const GV_HNSWIndex *ix, GV_HNSWScratch *s, const float *q,
                                       GV_HNSWPair *p, size_t n) {
-    float near = INFINITY;
-    for (size_t i = 0; s && i < n; ++i) near = p[i].d < near ? p[i].d : near;
-    if (s && near < ix->sq_noise) {
+    float nearby = INFINITY;
+    for (size_t i = 0; s && i < n; ++i) nearby = p[i].d < nearby ? p[i].d : nearby;
+    if (s && nearby < ix->sq_noise) {
         hnsw_exact(ix, q, p, n);
         s = NULL;
     }
@@ -1741,7 +1741,7 @@ int gv_hnsw_seeded(const void *index_ptr) {
 
 /** Result heap of a tail scan plus the nearest few of it, whose worst distance is the pruning limit. */
 typedef struct {
-    GV_HNSWPair *res, *near;
+    GV_HNSWPair *res, *nearby;
     size_t *rn;
     size_t ef, near_n, near_cap;
 } TailHeaps;
@@ -1752,7 +1752,7 @@ static void hnsw_push_many(const HQuery *hq, TailHeaps *h, const size_t *ids, si
     hq_dist_many(hq, ids, m, ds);
     for (size_t j = 0; j < m; ++j) {
         res_push(h->res, h->rn, h->ef, ids[j], ds[j]);
-        res_push(h->near, &h->near_n, h->near_cap, ids[j], ds[j]);
+        res_push(h->nearby, &h->near_n, h->near_cap, ids[j], ds[j]);
     }
 }
 
@@ -1762,8 +1762,8 @@ static void hnsw_scan_unlinked(const HQuery *hq, GV_HNSWScratch *s, size_t from,
     const GV_HNSWSketch *sk = hq->qbin ? NULL : ix->tail;
     size_t ids[64], m = 0;
     float low[64];
-    TailHeaps h = {.res = s->res, .near = s->aux, .rn = rn, .ef = ef, .near_cap = k + k / 2 + 4 < ef ? k + k / 2 + 4 : ef};
-    for (size_t j = 0; j < *rn; ++j) res_push(h.near, &h.near_n, h.near_cap, s->res[j].id, s->res[j].d);
+    TailHeaps h = {.res = s->res, .nearby = s->aux, .rn = rn, .ef = ef, .near_cap = k + k / 2 + 4 < ef ? k + k / 2 + 4 : ef};
+    for (size_t j = 0; j < *rn; ++j) res_push(h.nearby, &h.near_n, h.near_cap, s->res[j].id, s->res[j].d);
     GV_HNSWSketchQuery sq;
     const size_t sketched = sk ? sk->base + __atomic_load_n(&sk->n, __ATOMIC_ACQUIRE) : 0;
     if (sk && (from < sk->base || from >= sketched ||
@@ -1774,7 +1774,7 @@ static void hnsw_scan_unlinked(const HQuery *hq, GV_HNSWScratch *s, size_t from,
         if (bound) gv_hnsw_sketch_bounds(&sq, at - sk->base, n, low);
         for (size_t j = 0; j < n; ++j) {
             size_t i = at + j;
-            if ((bound && low[j] > h.near[0].d) || s->visited[i] == s->epoch || !hq_eligible(hq, i)) continue;
+            if ((bound && low[j] > h.nearby[0].d) || s->visited[i] == s->epoch || !hq_eligible(hq, i)) continue;
             s->visited[i] = s->epoch;
             prefetch_L2(hq->sqq ? (const void *)hnsw_code(ix, i) : (const void *)hnsw_vec(ix, i));
             ids[m++] = i;

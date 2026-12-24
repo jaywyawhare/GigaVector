@@ -152,7 +152,7 @@ typedef struct {
     size_t nprobes;
     ColdProbe *slotted;    /**< Lists searched through their rows' slots; they follow the probes in the same array. */
     size_t nslotted;
-    ColdProbe *near;       /**< With a filter: the closest lists, read while the filter is still being resolved. */
+    ColdProbe *nearby;       /**< With a filter: the closest lists, read while the filter is still being resolved. */
     size_t nnear;
     ColdFetch *lists;      /**< Codes of the probed lists; cached ones come last and are read while scanning. */
     const ColdProbe **list_probe;
@@ -655,7 +655,7 @@ static int cmp_hits(const void *a, const void *b) {
 /** @brief 1 when the list was read ahead of the filter. */
 static int near_list(const ColdSearch *s, uint32_t seg, uint32_t group, uint32_t list) {
     for (size_t i = 0; i < s->nnear; i++) {
-        if (s->near[i].list == list && s->near[i].group == group && s->near[i].seg == seg) return 1;
+        if (s->nearby[i].list == list && s->nearby[i].group == group && s->nearby[i].seg == seg) return 1;
     }
     return 0;
 }
@@ -781,11 +781,11 @@ static int plan_matching(ColdSearch *s) {
     s->fine = slots && all * (codes + fine) <= FILTER_SLOT_BYTES;
     slots = s->fine || (slots && all * codes <= FILTER_ROW_BYTES + more && all * codes < lists / 2);
     for (size_t i = 0; i < s->nnear; i++) {
-        rows += s->near[i].matches;
-        direct &= !s->near[i].matches || s->units[s->near[i].seg].aux != NULL;
+        rows += s->nearby[i].matches;
+        direct &= !s->nearby[i].matches || s->units[s->nearby[i].seg].aux != NULL;
     }
-    int far = left > miss || rows < s->want_rows;
-    for (; m < n && far; m++) {
+    int farthest = left > miss || rows < s->want_rows;
+    for (; m < n && farthest; m++) {
         const ColdProbe *p = &s->probes[m];
         size_t list = probe_code_bytes(s, p), part = 2 * probe_slot_bytes(s, p);
         int enough = rows >= s->want_rows && (dense ? bytes >= budget + more : left <= miss);
@@ -803,14 +803,14 @@ static int plan_matching(ColdSearch *s) {
         if (!s->rows) return -1;
         s->ncand = s->nrows = 0;
         s->fine = 0;
-        add_rows(s, s->near, s->nnear);
+        add_rows(s, s->nearby, s->nnear);
         add_rows(s, s->probes, m);
         return 0;
     }
     s->rerank = s->fine ? s->slot_rerank : slots || found > stored / FILTER_DEEP_SHARE ? s->sign_rerank : s->far_rerank;
     if (s->fine) {
         s->ncand = 0;
-        for (size_t i = 0; i < s->nnear; i++) if (s->near[i].matches) s->probes[m++] = s->near[i];
+        for (size_t i = 0; i < s->nnear; i++) if (s->nearby[i].matches) s->probes[m++] = s->nearby[i];
     }
     s->nprobes = 0;
     for (size_t i = 0; i < m; i++) {
@@ -1194,7 +1194,7 @@ static int vec_finish(ColdSearch *s, ColdLoad *load) {
         return 0;
     case VEC_NEAR:
         rc = near_matches(s) == 0 ? scan_finish(s, load) : GV_COLD_ERROR;
-        s->near = s->probes;
+        s->nearby = s->probes;
         s->nnear = s->nprobes;
         s->probes = NULL;
         vec_reset(s);
@@ -1649,7 +1649,7 @@ static int search_results(ColdSearch *s, const GV_ColdQuery *q, GV_ColdMatch *ou
 
 static void search_free(ColdSearch *s) {
     vec_reset(s);
-    gv_free(s->near);
+    gv_free(s->nearby);
     for (size_t i = 0; s->units && i < s->nunits; i++) {
         gv_free(s->units[i].bits);
         gv_free(s->units[i].rank);
@@ -1690,9 +1690,9 @@ static int search_snap(GV_ColdIndex *ci, ColdSnap *snap, const GV_ColdQuery *q, 
     int given = s.rerank != 0;
     if (s.rerank == 0) s.rerank = COLD_AUTO_RERANK > 4 * s.depth ? COLD_AUTO_RERANK : 4 * s.depth;
     if (s.rerank < s.depth) s.rerank = s.depth;
-    size_t far = FILTER_FAR_RERANK + FILTER_SEG_RERANK * snap->nsegs;
-    if (far > FILTER_MAX_RERANK) far = FILTER_MAX_RERANK;
-    s.far_rerank = given || s.rerank > far ? s.rerank : far;
+    size_t farthest = FILTER_FAR_RERANK + FILTER_SEG_RERANK * snap->nsegs;
+    if (farthest > FILTER_MAX_RERANK) farthest = FILTER_MAX_RERANK;
+    s.far_rerank = given || s.rerank > farthest ? s.rerank : farthest;
     s.slot_rerank = given ? s.rerank : 2 * s.depth > FILTER_SLOT_RERANK ? 2 * s.depth : FILTER_SLOT_RERANK;
     s.sign_rerank = given || s.rerank > FILTER_SIGN_RERANK ? s.rerank : FILTER_SIGN_RERANK;
     if (q->vector) {

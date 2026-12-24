@@ -82,7 +82,7 @@ static int test_types(void) {
     uint8_t views[ROWS * 16];
     memset(views, 0, sizeof(views));
     const char *words[ROWS] = { "tiny", "a string of more than twelve", "", "another long enough string" };
-    char far[64];
+    char farthest[64];
     int32_t at = 0;
     for (int i = 0; i < ROWS; i++) {
         int32_t len = (int32_t)strlen(words[i]), zero = 0;
@@ -90,7 +90,7 @@ static int test_types(void) {
         if (len <= 12) {
             memcpy(views + i * 16 + 4, words[i], (size_t)len);
         } else {
-            memcpy(far + at, words[i], (size_t)len);
+            memcpy(farthest + at, words[i], (size_t)len);
             memcpy(views + i * 16 + 8, &zero, 4);
             memcpy(views + i * 16 + 12, &at, 4);
             at += len;
@@ -110,7 +110,7 @@ static int test_types(void) {
     b.dval.buffers = b.dbuf;
     b.kid[5].dictionary = &b.dict;
     cat->dictionary = &b.dval;
-    struct ArrowArray *view = col(&b, "w", "vu", NULL, views, far, 4);
+    struct ArrowArray *view = col(&b, "w", "vu", NULL, views, farthest, 4);
     b.bufs[6][3] = lens;
     CHECK(view->n_buffers == 4);
 

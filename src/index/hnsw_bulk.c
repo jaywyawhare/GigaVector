@@ -36,7 +36,7 @@ enum { BK_PREP, BK_LEAD, BK_ASSIGN, BK_CLUSTER, BK_PICK, BK_BACK, BK_DUPS, BK_RE
 
 /** Bounded candidate list of one point: at most one candidate per direction hash, the nearest ones when full. */
 typedef struct {
-    float far;      /**< Largest distance once full, infinity before. */
+    float farthest;      /**< Largest distance once full, infinity before. */
     uint16_t n;
     uint8_t lock;
 } BkPool;
@@ -88,7 +88,7 @@ struct GV_HNSWBulk {
     BkCoder lead_coder;
     uint8_t *lead_codes;
     BkView lead;
-    uint16_t *near;     /**< fan0 leaders of each point. */
+    uint16_t *nearby;     /**< fan0 leaders of each point. */
     size_t *cluster;    /**< clusters + 1 offsets into cluster_of. */
     size_t clusters;
     uint32_t *cluster_of;
@@ -230,7 +230,7 @@ BK_INLINE void bk_offer_body(BkPool *p, size_t slots, uint32_t id, float d, uint
     float *ds = (float *)(p + 1);
     uint32_t *ids = (uint32_t *)(void *)(ds + slots);
     uint16_t *hs = (uint16_t *)(ids + slots);
-    if (d >= p->far) return;
+    if (d >= p->farthest) return;
     unsigned hit = 0;
     size_t at = p->n;
     for (size_t i = 0; i < p->n; ++i) hit |= hs[i] == h;
@@ -239,7 +239,7 @@ BK_INLINE void bk_offer_body(BkPool *p, size_t slots, uint32_t id, float d, uint
         }
         if (ds[at] <= d) return;
     } else if (p->n == slots) {
-        for (at = 0; ds[at] != p->far; ++at) {
+        for (at = 0; ds[at] != p->farthest; ++at) {
         }
     } else {
         p->n++;
@@ -248,9 +248,9 @@ BK_INLINE void bk_offer_body(BkPool *p, size_t slots, uint32_t id, float d, uint
     ids[at] = id;
     hs[at] = h;
     if (p->n < slots) return;
-    float far = ds[0];
-    for (size_t i = 1; i < slots; ++i) far = far > ds[i] ? far : ds[i];
-    p->far = far;
+    float farthest = ds[0];
+    for (size_t i = 1; i < slots; ++i) farthest = farthest > ds[i] ? farthest : ds[i];
+    p->farthest = farthest;
 }
 
 /** @brief Direction hash of the step from projections @p from to @p to. */
@@ -431,12 +431,12 @@ static void bk_run_free(GV_HNSWBulk *b) {
     gv_free(b->lead_coder.lo);
     gv_free(b->lead_codes);
     gv_free(b->lead.base);
-    gv_free(b->near);
+    gv_free(b->nearby);
     gv_free(b->cluster);
     gv_free(b->cluster_of);
     b->lead_coder.lo = b->lead.base = NULL;
     b->lead_codes = NULL;
-    b->near = NULL;
+    b->nearby = NULL;
     b->cluster = NULL;
     b->cluster_of = NULL;
 }
@@ -646,14 +646,14 @@ static int bk_flat(const GV_HNSWBulk *b) {
                 for (size_t k = 0; k < GV_BULK_TILE_A; ++k) ask[k] = codes + (at + k) * b->stride;
                 b->dots(ask, codes, n, b->stride, dots);
             }
-            float near = INFINITY, sum = 0.0f;
+            float nearby = INFINITY, sum = 0.0f;
             for (size_t j = 0; j < n; ++j) {
                 if (j == at) continue;
                 float d = base[at] + base[j] - 2.0f * co.step2 * (float)dots[t * n + j];
-                near = d < near ? d : near;
+                nearby = d < nearby ? d : nearby;
                 sum += d;
             }
-            ratio += sum > 0.0f ? near * (float)(n - 1) / sum : 0.0f;
+            ratio += sum > 0.0f ? nearby * (float)(n - 1) / sum : 0.0f;
         }
         rc = ratio > BK_FLAT_RATIO * (float)BK_FLAT_ASK;
     }
@@ -671,9 +671,9 @@ static int bk_widen(GV_HNSWBulk *b) {
     if (flat <= 0) return flat;
     if (b->fan0 < BK_FLAT_FAN0) b->fan0 = BK_FLAT_FAN0;
     b->fan1 = BK_FLAT_FAN1;
-    gv_free(b->near);
-    b->near = (uint16_t *)gv_alloc(b->n * b->fan0 * sizeof(uint16_t));
-    return b->near ? 0 : -1;
+    gv_free(b->nearby);
+    b->nearby = (uint16_t *)gv_alloc(b->n * b->fan0 * sizeof(uint16_t));
+    return b->nearby ? 0 : -1;
 }
 
 /** @brief Pick the leaders of this level and encode them. */
@@ -776,14 +776,14 @@ static void bk_leaf(GV_HNSWBulkLane *l, const uint32_t *idx, size_t n) {
 }
 
 /** @brief Turn per-point leader lists into member lists; @p off gets @p leaders + 1 offsets. */
-static void bk_invert(const uint32_t *near, size_t n, size_t fan, size_t leaders, const uint32_t *idx, uint32_t *off,
+static void bk_invert(const uint32_t *nearby, size_t n, size_t fan, size_t leaders, const uint32_t *idx, uint32_t *off,
                       uint32_t *out) {
     memset(off, 0, (leaders + 2) * sizeof(*off));
     for (size_t i = 0; i < n * fan; ++i)
-        if (near[i] < leaders) off[near[i] + 2]++;
+        if (nearby[i] < leaders) off[nearby[i] + 2]++;
     for (size_t c = 2; c < leaders + 2; ++c) off[c] += off[c - 1];
     for (size_t i = 0; i < n * fan; ++i)
-        if (near[i] < leaders) out[off[near[i] + 1]++] = idx[i / fan];
+        if (nearby[i] < leaders) out[off[nearby[i] + 1]++] = idx[i / fan];
 }
 
 /** @brief Drop repeated rows from the @p n in @p idx; returns how many stay. */
@@ -861,12 +861,12 @@ static int bk_clusters(GV_HNSWBulk *b) {
     b->cluster_of = (uint32_t *)gv_alloc(total * sizeof(uint32_t));
     if (!b->cluster_of) return -1;
     for (size_t i = 0; i < total; ++i)
-        if (b->near[i] < b->leaders) off[b->near[i] + 2]++;
+        if (b->nearby[i] < b->leaders) off[b->nearby[i] + 2]++;
     for (size_t c = 2; c < b->leaders + 2; ++c) off[c] += off[c - 1];
     for (size_t i = 0; i < total; ++i)
-        if (b->near[i] < b->leaders) b->cluster_of[off[b->near[i] + 1]++] = (uint32_t)(i / b->fan0);
-    gv_free(b->near);
-    b->near = NULL;
+        if (b->nearby[i] < b->leaders) b->cluster_of[off[b->nearby[i] + 1]++] = (uint32_t)(i / b->fan0);
+    gv_free(b->nearby);
+    b->nearby = NULL;
     size_t *cut = (size_t *)gv_alloc((b->leaders + total / BK_CLUSTER_MAX + 2) * sizeof(size_t)), n = 0;
     if (!cut) return -1;
     for (size_t c = 0; c < b->leaders; ++c)
@@ -890,15 +890,15 @@ static int bk_level(GV_HNSWBulk *b, size_t level) {
     if (n < 2) return 1;
     for (size_t i = 0; i < n; ++i) {
         BkPool *p = bk_pool(b, i);
-        p->far = INFINITY;
+        p->farthest = INFINITY;
         p->n = 0;
         p->lock = 0;
     }
     b->leaders = n <= 2 * BK_CLUSTER_AIM ? 1 : n * b->fan0 / BK_CLUSTER_AIM;
     if (b->leaders > BK_LEADERS_MAX) b->leaders = BK_LEADERS_MAX;
     if (b->leaders < 2) return 0;
-    b->near = (uint16_t *)gv_alloc(n * b->fan0 * sizeof(uint16_t));
-    return b->near ? 0 : -1;
+    b->nearby = (uint16_t *)gv_alloc(n * b->fan0 * sizeof(uint16_t));
+    return b->nearby ? 0 : -1;
 }
 
 /** @brief Keep one member per distinct hash, the one on the highest level, in the set and pair the others with it. */
@@ -1230,7 +1230,7 @@ int gv_hnsw_bulk_crunch(GV_HNSWBulkLane *l) {
         bk_near_reset(l, l->n, b->fan0);
         bk_ops()->cross(l, &v, l->n, b->lead_codes, &b->lead, b->leaders, b->fan0, b->lead_coder.step2, b->dots, b->stride);
         for (size_t i = 0; i < l->n * b->fan0; ++i)
-            b->near[l->from * b->fan0 + i] = l->pair_i[i] < b->leaders ? (uint16_t)l->pair_i[i] : UINT16_MAX;
+            b->nearby[l->from * b->fan0 + i] = l->pair_i[i] < b->leaders ? (uint16_t)l->pair_i[i] : UINT16_MAX;
     } else if (l->phase == BK_CLUSTER) {
         uint32_t *idx = (uint32_t *)gv_alloc((l->n + 1) * sizeof(uint32_t));
         int rc = idx ? 0 : -1;

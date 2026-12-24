@@ -678,9 +678,9 @@ static int ivf_set_item_cmp(const void *a, const void *b) {
 /** @brief Sort the heap in place, nearest first. */
 static void ivf_set_heap_drain(IvfSetItem *heap, size_t n) {
     for (size_t i = n; i > 1; --i) {
-        IvfSetItem far = heap[0];
+        IvfSetItem farthest = heap[0];
         heap[0] = heap[i - 1];
-        heap[i - 1] = far;
+        heap[i - 1] = farthest;
         ivf_set_heap_sift_down(heap, i - 1, 0);
     }
 }

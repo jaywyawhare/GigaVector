@@ -347,11 +347,11 @@ static int assign_chunk(void *arg, size_t chunk) {
         if (b->assign[row + i] == UINT32_MAX) continue;
         float *x = v + i * b->dim;
         if (b->spec->metric == GV_DISTANCE_COSINE) ivf_normalize(x, b->dim);
-        size_t near[BUILD_ASSIGN_BEAM];
-        size_t m = ivf_select_probes(x, b->centers, b->ngroups, b->dim, BUILD_ASSIGN_BEAM, near);
+        size_t nearby[BUILD_ASSIGN_BEAM];
+        size_t m = ivf_select_probes(x, b->centers, b->ngroups, b->dim, BUILD_ASSIGN_BEAM, nearby);
         float best = INFINITY;
         for (size_t j = 0; j < m; j++) {
-            size_t f = b->group_first[near[j]], cnt = b->group_first[near[j] + 1] - f;
+            size_t f = b->group_first[nearby[j]], cnt = b->group_first[nearby[j] + 1] - f;
             size_t l = f + ivf_nearest_centroid(x, b->centroids + f * b->dim, cnt, b->dim);
             float d = gv_l2sq_raw(x, b->centroids + l * b->dim, b->dim);
             if (d < best) {

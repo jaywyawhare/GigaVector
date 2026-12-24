@@ -314,17 +314,17 @@ static int test_changed_entry(void) {
         CHECK(step > at && gv_hnsw_link_vectors(ix, NULL, 0, 4) == 0 && gv_hnsw_unlinked_count(ix) == 0, "entry: the rest");
         float d;
         const int32_t *nb = gv_hnsw_nb_begin(ix, top, 0);
-        size_t near = 0;
+        size_t nearby = 0;
         GV_SearchResult r[K];
         GV_Vector v = {DIM, g_rows[ROWS], NULL};
         int n = gv_hnsw_search(ix, &v, K, r, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
         CHECK(n == K, "entry: search");
         for (size_t j = 0; j < gv_hnsw_max_nb(ix, 0) && nb[j] >= 0; ++j) {
             gv_distance_rows(g_rows[ROWS], g_rows[nb[j]], 1, DIM, GV_DISTANCE_EUCLIDEAN, &d);
-            near += d <= r[K - 1].distance;
+            nearby += d <= r[K - 1].distance;
         }
         gv_search_results_free(r, (size_t)n);
-        CHECK(near > 0 && finds(ix, g_rows[ROWS], top) && well_formed(ix) && unreached(ix) == 0, "entry: linked to its new neighbours");
+        CHECK(nearby > 0 && finds(ix, g_rows[ROWS], top) && well_formed(ix) && unreached(ix) == 0, "entry: linked to its new neighbours");
         gv_hnsw_destroy(ix);
     }
     return 0;

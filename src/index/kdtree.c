@@ -404,10 +404,10 @@ static int knn_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, 
         float query_value = query->data[node->axis];
         float node_value = node_data[node->axis];
         float diff = query_value - node_value;
-        const GV_KDNode *near = (query_value < node_value) ? node->left : node->right;
-        const GV_KDNode *far = (query_value < node_value) ? node->right : node->left;
-        if ((far && kd_push(&st, far, diff * diff, 1) != 0) ||
-            (near && kd_push(&st, near, 0.0f, 0) != 0)) {
+        const GV_KDNode *nearby = (query_value < node_value) ? node->left : node->right;
+        const GV_KDNode *farthest = (query_value < node_value) ? node->right : node->left;
+        if ((farthest && kd_push(&st, farthest, diff * diff, 1) != 0) ||
+            (nearby && kd_push(&st, nearby, 0.0f, 0) != 0)) {
             rc = -1;
         }
     }
@@ -492,11 +492,11 @@ static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage
         float query_value = query->data[node->axis];
         float node_value = node_data[node->axis];
         float diff = query_value - node_value;
-        const GV_KDNode *near = (query_value < node_value) ? node->left : node->right;
-        const GV_KDNode *far = (query_value < node_value) ? node->right : node->left;
+        const GV_KDNode *nearby = (query_value < node_value) ? node->left : node->right;
+        const GV_KDNode *farthest = (query_value < node_value) ? node->right : node->left;
         int visit_far = ctx->distance_type != GV_DISTANCE_EUCLIDEAN || diff * diff <= ctx->radius * ctx->radius;
-        if ((visit_far && far && kd_push(&st, far, 0.0f, 0) != 0) ||
-            (near && kd_push(&st, near, 0.0f, 0) != 0)) {
+        if ((visit_far && farthest && kd_push(&st, farthest, 0.0f, 0) != 0) ||
+            (nearby && kd_push(&st, nearby, 0.0f, 0) != 0)) {
             rc = -1;
         }
     }

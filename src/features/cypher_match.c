@@ -302,7 +302,7 @@ static int trail_back(Trail *t, size_t k, uint64_t id, size_t d, size_t len) {
 }
 
 /** @brief Add ends nearer than the minimum length that a longer trail still reaches, e.g. both ways round a triangle. */
-static void reach_long(Run *m, size_t k, const Rel *r, int dir, Hops *hops, Reach *out, const GV_GdbSeen *far) {
+static void reach_long(Run *m, size_t k, const Rel *r, int dir, Hops *hops, Reach *out, const GV_GdbSeen *farthest) {
     size_t minh = (size_t)r->minh, maxh = (size_t)r->maxh < minh + CY_TRAIL_EXTRA ? (size_t)r->maxh : minh + CY_TRAIL_EXTRA;
     if (minh > CY_MAX_TOKENS) { snprintf(m->q->err, CY_ERR, "minimum path length too large"); m->stop = 1; return; }
     uint64_t limit = m->kg->g->next_node_id, start = out->step[0].id;
@@ -332,7 +332,7 @@ static void reach_long(Run *m, size_t k, const Rel *r, int dir, Hops *hops, Reac
         }
         for (size_t i = 0; ok && d >= minh && i < y->n; i++) {
             uint64_t id = y->id[i];
-            if (gdb_seen_has(far, id) || gdb_seen_has(&done, id) || !trail_back(&t, k, id, d, d)) continue;
+            if (gdb_seen_has(farthest, id) || gdb_seen_has(&done, id) || !trail_back(&t, k, id, d, d)) continue;
             ok = gdb_seen_add(&done, id) >= 0;
             size_t at = 0;
             for (size_t s = 1; s <= d && at != SIZE_MAX; s++) at = reach_add(out, t.id[s], t.rel[s - 1], t.pred[s - 1], at);
@@ -399,10 +399,10 @@ static void reach_cycle(Run *m, size_t k, const Rel *r, Hops *hops, Reach *out) 
  */
 static void reach_run(Run *m, size_t k, const Rel *r, int dir, uint64_t start, const uint64_t *goal, Hops *hops, Reach *out) {
     out->n = out->nend = 0;
-    GV_GdbSeen seen, far;
+    GV_GdbSeen seen, farthest;
     if (gdb_seen_init(&seen, m->kg->g->next_node_id, 0) != 0) { m->q->oom = 1; return; }
-    if (gdb_seen_init(&far, m->kg->g->next_node_id, 0) != 0) { gdb_seen_free(&seen); m->q->oom = 1; return; }
-    int closed = 0, near = r->minh <= 1, hit = 0;
+    if (gdb_seen_init(&farthest, m->kg->g->next_node_id, 0) != 0) { gdb_seen_free(&seen); m->q->oom = 1; return; }
+    int closed = 0, nearby = r->minh <= 1, hit = 0;
     size_t lo = 0;
     if (reach_add(out, start, 0, "", 0) == 0) (void)gdb_seen_add(&seen, start);
     if (r->minh == 0) { reach_end(out, 0); closed = 1; hit = goal && *goal == start; }
@@ -414,23 +414,23 @@ static void reach_run(Run *m, size_t k, const Rel *r, int dir, uint64_t start, c
             for (size_t j = 0; j < hops->n && !hit; j++) {
                 const Hop *h = &hops->v[j];
                 int back = h->id == start;
-                if (back ? closed || !near || (depth == 2 && h->rel == out->step[i].rel) : gdb_seen_has(&seen, h->id)) continue;
+                if (back ? closed || !nearby || (depth == 2 && h->rel == out->step[i].rel) : gdb_seen_has(&seen, h->id)) continue;
                 if (!rel_ok(m->kg, r, h->rel, h->pred) || rel_used(m, k, h->rel)) continue;
                 if (back) closed = 1;
                 else if (gdb_seen_add(&seen, h->id) < 0) m->q->oom = 1;
                 size_t at = reach_add(out, h->id, h->rel, h->pred, i);
                 if (depth < r->minh) continue;
                 reach_end(out, at);
-                if (!near && gdb_seen_add(&far, h->id) < 0) m->q->oom = 1;
+                if (!nearby && gdb_seen_add(&farthest, h->id) < 0) m->q->oom = 1;
                 hit = goal && *goal == h->id;
             }
         }
         lo = hi;
     }
-    if (near && dir == 0 && !closed && r->maxh > 2 && (!goal || *goal == start) && !m->q->oom) reach_cycle(m, k, r, hops, out);
-    if (!near && !hit && !m->q->oom) reach_long(m, k, r, dir, hops, out, &far);
+    if (nearby && dir == 0 && !closed && r->maxh > 2 && (!goal || *goal == start) && !m->q->oom) reach_cycle(m, k, r, hops, out);
+    if (!nearby && !hit && !m->q->oom) reach_long(m, k, r, dir, hops, out, &farthest);
     gdb_seen_free(&seen);
-    gdb_seen_free(&far);
+    gdb_seen_free(&farthest);
 }
 
 /** One side of a search from both ends: nodes with the slot each was entered from. */

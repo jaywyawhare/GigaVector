@@ -987,7 +987,7 @@ void cy_props_resolve(Props *p, const Row *row) {
 static int run_projection(Exec *x, int with, CyMatch *m) {
     CyProj p;
     CyProjRun *run = NULL;
-    RowSet near = {0};
+    RowSet nearby = {0};
     int rc = -1;
     if (cy_parse_projection(x->lx, &p, with) != 0 || cy_proj_expand_star(&p, x->scope, x->ns, x->lx->err) != 0 || cy_failed()) goto done;
     if (!(run = cy_proj_begin(&p))) goto done;
@@ -996,7 +996,7 @@ static int run_projection(Exec *x, int with, CyMatch *m) {
         int counting = cy_proj_counts_matches(&p, m);
         size_t k = 0;
         const Opd *by = cy_proj_smallest(run, &k);
-        const RowSet *in = by && cy_nearest(by, k, m, &x->rows, &near) ? &near : &x->rows;
+        const RowSet *in = by && cy_nearest(by, k, m, &x->rows, &nearby) ? &nearby : &x->rows;
         m->fn = cy_proj_push;
         m->ctx = run;
         m->count = counting ? &count : NULL;
@@ -1011,7 +1011,7 @@ static int run_projection(Exec *x, int with, CyMatch *m) {
         for (size_t i = 0; i < p.ni && rc == 0; i++) rc = scope_add(x, cy_proj_name(&p, i));
     }
 done:
-    cy_rs_free(&near);
+    cy_rs_free(&nearby);
     cy_proj_free(run);
     cy_proj_clear(&p);
     return rc;

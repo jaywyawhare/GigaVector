@@ -34,7 +34,7 @@ typedef struct {
 
 /** The index rows of the nodes a pattern binds. */
 typedef struct {
-    const Near *near;
+    const Near *nearby;
     GV_IdBits rows;
     size_t matches, stop_at;
     int missing, oom;
@@ -88,8 +88,8 @@ static int near_open(Near *n, const Opd *by, size_t k, const CyMatch *m, const R
 
 static int fits_add(void *ctx, const Row *row) {
     Fits *f = (Fits *)ctx;
-    const Bind *b = cy_row_find(row, f->near->var);
-    size_t at = b ? kg_vindex_row(f->near->ix, b->id) : SIZE_MAX;
+    const Bind *b = cy_row_find(row, f->nearby->var);
+    size_t at = b ? kg_vindex_row(f->nearby->ix, b->id) : SIZE_MAX;
     if (at == SIZE_MAX) f->missing = 1;
     else if (gv_id_bits_add(&f->rows, at) != 0) f->oom = 1;
     return ++f->matches == f->stop_at || f->oom;
@@ -98,7 +98,7 @@ static int fits_add(void *ctx, const Row *row) {
 /** @brief Match the pattern and gather the index rows of its nodes, up to @p stop_at matches (0 for all); NULL on error. */
 static GV_IdBitmap *near_fits(const Near *n, size_t stop_at, Fits *f) {
     CyMatch m = *n->m;
-    *f = (Fits){.near = n, .stop_at = stop_at};
+    *f = (Fits){.nearby = n, .stop_at = stop_at};
     m.fn = fits_add;
     m.ctx = f;
     m.count = NULL;
