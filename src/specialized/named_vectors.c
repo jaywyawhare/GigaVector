@@ -80,8 +80,12 @@ static GV_NVField *nv_find_field(const GV_NamedVectorStore *store, const char *n
     return NULL;
 }
 
-
-
+static void nv_field_free(GV_NVField *f) {
+    gv_free(f->name);
+    gv_free(f->vectors);
+    gv_free(f->occupied);
+    gv_free(f);
+}
 
 /**
  * @brief Ensure all per-field arrays and the global alive bitmap can hold
@@ -150,10 +154,7 @@ void named_vectors_destroy(GV_NamedVectorStore *store) {
         GV_NVField *f = store->buckets[b];
         while (f) {
             GV_NVField *next = f->hash_next;
-            gv_free(f->name);
-            gv_free(f->vectors);
-            gv_free(f->occupied);
-            gv_free(f);
+            nv_field_free(f);
             f = next;
         }
     }
@@ -168,12 +169,7 @@ int named_vectors_add_field(GV_NamedVectorStore *store, const GV_VectorFieldConf
 
     pthread_rwlock_wrlock(&store->rwlock);
 
-    if (store->field_count >= GV_NV_MAX_FIELDS) {
-        pthread_rwlock_unlock(&store->rwlock);
-        return -1;
-    }
-
-    if (nv_find_field(store, config->name) != NULL) {
+    if (store->field_count >= GV_NV_MAX_FIELDS || nv_find_field(store, config->name) != NULL) {
         pthread_rwlock_unlock(&store->rwlock);
         return -1;
     }
@@ -196,18 +192,14 @@ int named_vectors_add_field(GV_NamedVectorStore *store, const GV_VectorFieldConf
 
     if (store->point_capacity > 0) {
         if (f->dimension != 0 && store->point_capacity > SIZE_MAX / f->dimension) {
-            gv_free(f->name);
-            gv_free(f);
+            nv_field_free(f);
             pthread_rwlock_unlock(&store->rwlock);
             return -1;
         }
         f->vectors = (float *)gv_calloc(store->point_capacity * f->dimension, sizeof(float));
         f->occupied = (uint8_t *)gv_calloc(store->point_capacity, sizeof(uint8_t));
         if (!f->vectors || !f->occupied) {
-            gv_free(f->vectors);
-            gv_free(f->occupied);
-            gv_free(f->name);
-            gv_free(f);
+            nv_field_free(f);
             pthread_rwlock_unlock(&store->rwlock);
             return -1;
         }
@@ -239,10 +231,7 @@ int named_vectors_remove_field(GV_NamedVectorStore *store, const char *name) {
             } else {
                 store->buckets[bucket] = f->hash_next;
             }
-            gv_free(f->name);
-            gv_free(f->vectors);
-            gv_free(f->occupied);
-            gv_free(f);
+            nv_field_free(f);
             store->field_count--;
             pthread_rwlock_unlock(&store->rwlock);
             return 0;
@@ -285,58 +274,38 @@ int named_vectors_get_field(const GV_NamedVectorStore *store, const char *name,
     return 0;
 }
 
-int named_vectors_insert(GV_NamedVectorStore *store, size_t point_id,
-                             const GV_NamedVector *vectors, size_t vector_count) {
-    if (!store || !vectors || vector_count == 0) return -1;
-
-    pthread_rwlock_wrlock(&store->rwlock);
-
-    if (point_id == SIZE_MAX) {
-        pthread_rwlock_unlock(&store->rwlock);
-        return -1;
-    }
-
-    if (nv_ensure_capacity(store, point_id + 1) != 0) {
-        pthread_rwlock_unlock(&store->rwlock);
-        return -1;
-    }
-
-    if (point_id < store->point_count && store->point_alive[point_id]) {
-        pthread_rwlock_unlock(&store->rwlock);
-        return -1;
-    }
-
+/** @brief Copy @p vectors into the slots of @p point_id, or nothing when one does not fit its field; 0 or -1. Caller holds the write lock. */
+static int nv_store_point(GV_NamedVectorStore *store, size_t point_id,
+                          const GV_NamedVector *vectors, size_t vector_count) {
     for (size_t i = 0; i < vector_count; i++) {
-        if (!vectors[i].field_name || !vectors[i].data) {
-            pthread_rwlock_unlock(&store->rwlock);
-            return -1;
-        }
-        GV_NVField *f = nv_find_field(store, vectors[i].field_name);
-        if (!f) {
-            pthread_rwlock_unlock(&store->rwlock);
-            return -1;
-        }
-        if (vectors[i].dimension != f->dimension) {
-            pthread_rwlock_unlock(&store->rwlock);
-            return -1;
-        }
+        if (!vectors[i].field_name || !vectors[i].data) return -1;
+        const GV_NVField *f = nv_find_field(store, vectors[i].field_name);
+        if (!f || vectors[i].dimension != f->dimension) return -1;
     }
 
     for (size_t i = 0; i < vector_count; i++) {
         GV_NVField *f = nv_find_field(store, vectors[i].field_name);
-        memcpy(f->vectors + point_id * f->dimension,
-               vectors[i].data,
-               f->dimension * sizeof(float));
+        memcpy(f->vectors + point_id * f->dimension, vectors[i].data, f->dimension * sizeof(float));
         f->occupied[point_id] = 1;
     }
-
-    store->point_alive[point_id] = 1;
-    if (point_id >= store->point_count) {
-        store->point_count = point_id + 1;
-    }
-
-    pthread_rwlock_unlock(&store->rwlock);
     return 0;
+}
+
+int named_vectors_insert(GV_NamedVectorStore *store, size_t point_id,
+                             const GV_NamedVector *vectors, size_t vector_count) {
+    if (!store || !vectors || vector_count == 0 || point_id == SIZE_MAX) return -1;
+
+    pthread_rwlock_wrlock(&store->rwlock);
+    int rc = -1;
+    if (nv_ensure_capacity(store, point_id + 1) == 0 &&
+        !(point_id < store->point_count && store->point_alive[point_id]))
+        rc = nv_store_point(store, point_id, vectors, vector_count);
+    if (rc == 0) {
+        store->point_alive[point_id] = 1;
+        if (point_id >= store->point_count) store->point_count = point_id + 1;
+    }
+    pthread_rwlock_unlock(&store->rwlock);
+    return rc;
 }
 
 int named_vectors_update(GV_NamedVectorStore *store, size_t point_id,
@@ -344,38 +313,11 @@ int named_vectors_update(GV_NamedVectorStore *store, size_t point_id,
     if (!store || !vectors || vector_count == 0) return -1;
 
     pthread_rwlock_wrlock(&store->rwlock);
-
-    if (point_id >= store->point_count || !store->point_alive[point_id]) {
-        pthread_rwlock_unlock(&store->rwlock);
-        return -1;
-    }
-
-    for (size_t i = 0; i < vector_count; i++) {
-        if (!vectors[i].field_name || !vectors[i].data) {
-            pthread_rwlock_unlock(&store->rwlock);
-            return -1;
-        }
-        GV_NVField *f = nv_find_field(store, vectors[i].field_name);
-        if (!f) {
-            pthread_rwlock_unlock(&store->rwlock);
-            return -1;
-        }
-        if (vectors[i].dimension != f->dimension) {
-            pthread_rwlock_unlock(&store->rwlock);
-            return -1;
-        }
-    }
-
-    for (size_t i = 0; i < vector_count; i++) {
-        GV_NVField *f = nv_find_field(store, vectors[i].field_name);
-        memcpy(f->vectors + point_id * f->dimension,
-               vectors[i].data,
-               f->dimension * sizeof(float));
-        f->occupied[point_id] = 1;
-    }
-
+    int rc = -1;
+    if (point_id < store->point_count && store->point_alive[point_id])
+        rc = nv_store_point(store, point_id, vectors, vector_count);
     pthread_rwlock_unlock(&store->rwlock);
-    return 0;
+    return rc;
 }
 
 int named_vectors_delete(GV_NamedVectorStore *store, size_t point_id) {
@@ -570,6 +512,7 @@ GV_NamedVectorStore *named_vectors_load(const char *filepath) {
 
     FILE *fp = fopen(filepath, "rb");
     if (!fp) return NULL;
+    GV_NamedVectorStore *store = NULL;
 
     uint64_t file_size = 0;
     if (fseek(fp, 0, SEEK_END) != 0) goto fail;
@@ -590,46 +533,25 @@ GV_NamedVectorStore *named_vectors_load(const char *filepath) {
     if (point_count_u64 > file_size) goto fail;
     size_t point_count = (size_t)point_count_u64;
 
-    GV_NamedVectorStore *store = named_vectors_create();
+    store = named_vectors_create();
     if (!store) goto fail;
 
     if (point_count > 0) {
-        if (nv_ensure_capacity(store, point_count) != 0) {
-            named_vectors_destroy(store);
-            goto fail;
-        }
+        if (nv_ensure_capacity(store, point_count) != 0) goto fail;
         store->point_count = point_count;
 
-        if (fread(store->point_alive, sizeof(uint8_t), point_count, fp) != point_count) {
-            named_vectors_destroy(store);
-            goto fail;
-        }
+        if (fread(store->point_alive, sizeof(uint8_t), point_count, fp) != point_count) goto fail;
     }
 
     for (uint32_t fi = 0; fi < field_count; fi++) {
-        char *name = NULL;
         uint64_t dimension_u64 = 0;
         uint32_t dist_type = 0;
 
-        name = read_string(fp);
-        if (name == NULL) {
-            named_vectors_destroy(store);
-            goto fail;
-        }
-        if (read_u64(fp, &dimension_u64) != 0) {
+        char *name = read_string(fp);
+        if (name == NULL) goto fail;
+        if (read_u64(fp, &dimension_u64) != 0 || read_u32(fp, &dist_type) != 0 ||
+            dimension_u64 == 0 || dimension_u64 > file_size / sizeof(float)) {
             gv_free(name);
-            named_vectors_destroy(store);
-            goto fail;
-        }
-        if (read_u32(fp, &dist_type) != 0) {
-            gv_free(name);
-            named_vectors_destroy(store);
-            goto fail;
-        }
-
-        if (dimension_u64 == 0 || dimension_u64 > file_size / sizeof(float)) {
-            gv_free(name);
-            named_vectors_destroy(store);
             goto fail;
         }
 
@@ -640,31 +562,21 @@ GV_NamedVectorStore *named_vectors_load(const char *filepath) {
 
         if (named_vectors_add_field(store, &cfg) != 0) {
             gv_free(name);
-            named_vectors_destroy(store);
             goto fail;
         }
 
         GV_NVField *f = nv_find_field(store, name);
         gv_free(name);
 
-        if (!f) {
-            named_vectors_destroy(store);
-            goto fail;
-        }
+        if (!f) goto fail;
 
         if (point_count > 0) {
-            if (fread(f->occupied, sizeof(uint8_t), point_count, fp) != point_count) {
-                named_vectors_destroy(store);
-                goto fail;
-            }
+            if (fread(f->occupied, sizeof(uint8_t), point_count, fp) != point_count) goto fail;
 
             for (size_t p = 0; p < point_count; p++) {
                 if (!f->occupied[p]) continue;
                 if (fread(f->vectors + p * f->dimension, sizeof(float),
-                          f->dimension, fp) != f->dimension) {
-                    named_vectors_destroy(store);
-                    goto fail;
-                }
+                          f->dimension, fp) != f->dimension) goto fail;
             }
         }
     }
@@ -673,6 +585,7 @@ GV_NamedVectorStore *named_vectors_load(const char *filepath) {
     return store;
 
 fail:
+    named_vectors_destroy(store);
     fclose(fp);
     return NULL;
 }
