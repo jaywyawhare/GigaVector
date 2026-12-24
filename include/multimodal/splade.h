@@ -11,21 +11,10 @@ extern "C" {
 
 /**
  * @file splade.h
- * @brief SPLADE learned-sparse text encoder.
+ * @brief Text to the (token_id, weight) entries of learned_sparse.h.
  *
- * Turns raw text into the `(token_id, weight)` sparse entries consumed by the
- * learned-sparse index (@ref learned_sparse.h).
- *
- * Two back-ends, selected automatically:
- *
- *   - **Neural (SPLADE)** - when built with `GV_HAVE_ONNX` and given a SPLADE
- *     MLM model path, the text is run through the model and the classic SPLADE
- *     pooling `w_j = max_i log(1 + ReLU(logit_ij))` over the vocabulary yields a
- *     sparse term-weight vector.
- *
- *   - **Deterministic fallback** - otherwise, text is tokenised and each unique
- *     term is mapped to a stable vocabulary slot with a saturating
- *     `log(1 + tf)` weight.
+ * With GV_HAVE_ONNX and a model path, a SPLADE model gives w_j = max_i log(1 + ReLU(logit_ij)). Otherwise each
+ * distinct term gets a hashed vocabulary slot and the weight log(1 + tf).
  */
 
 typedef struct {
@@ -87,4 +76,4 @@ int splade_index_search(GV_SpladeEncoder *enc, const GV_LearnedSparseIndex *idx,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_SPLADE_H */
+#endif

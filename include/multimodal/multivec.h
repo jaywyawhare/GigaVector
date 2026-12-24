@@ -53,11 +53,7 @@ void *multivec_create(size_t dimension, const GV_MultiVecConfig *config);
 void multivec_destroy(void *index);
 
 /**
- * @brief Add a document with one or more chunk vectors.
- *
- * The chunk data is copied; the caller retains ownership of the input buffer.
- * The chunks array must contain num_chunks vectors of the given dimension,
- * laid out contiguously (chunk i starts at chunks[i * dimension]).
+ * @brief Add a document; its chunk vectors are copied.
  *
  * @param index Multi-vector index instance; must be non-NULL.
  * @param doc_id Unique document identifier.
@@ -82,10 +78,7 @@ int multivec_add_document(void *index, uint64_t doc_id,
 int multivec_delete_document(void *index, uint64_t doc_id);
 
 /**
- * @brief Search for the top-k most similar documents to a query vector.
- *
- * For each document, the query is compared against every chunk and the
- * per-chunk distances are aggregated according to the index configuration.
+ * @brief The k documents closest to a query, chunk distances aggregated as the index is configured.
  *
  * @param index Multi-vector index instance; must be non-NULL.
  * @param query Query vector (dimension floats).

@@ -10,15 +10,7 @@ extern "C" {
 
 /**
  * @file learned_sparse.h
- * @brief Learned sparse vector index (SPLADE, BGE-M3 sparse, etc.).
- *
- * Specialized inverted index for neural learned sparse representations.
- * Unlike traditional BM25 term frequencies, learned sparse vectors have
- * float weights per vocabulary token produced by neural models.  Scoring
- * is a dot product over the shared non-zero token dimensions.
- *
- * Supports optional WAND (Weighted AND) pruning for efficient top-k
- * retrieval.
+ * @brief Inverted index of learned sparse vectors (SPLADE, BGE-M3), scored by dot product.
  */
 
 typedef struct {
@@ -100,10 +92,7 @@ int ls_insert(GV_LearnedSparseIndex *idx, const GV_LSSparseEntry *entries,
 int ls_delete(GV_LearnedSparseIndex *idx, size_t doc_id);
 
 /**
- * @brief Search for top-k documents by dot-product score.
- *
- * Uses WAND optimization if enabled in the configuration, otherwise
- * falls back to simple score accumulation.
+ * @brief Top-k documents by dot product; use_wand changes the speed only.
  *
  * @param idx         Index instance; must be non-NULL.
  * @param query       Query sparse entries.
@@ -171,4 +160,4 @@ GV_LearnedSparseIndex *ls_load(const char *path);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_LEARNED_SPARSE_H */
+#endif

@@ -8,13 +8,7 @@
 extern "C" {
 #endif
 
-/**
- * @brief Configuration for the MUVERA encoder.
- *
- * MUVERA converts variable-length multi-vector embeddings (e.g., ColBERT
- * token embeddings) into fixed-size single vectors, dramatically reducing
- * memory and compute costs for late-interaction models.
- */
+/** @brief Configuration of the MUVERA encoder, which turns a set of token embeddings into one fixed-size vector. */
 typedef struct {
     size_t   token_dimension;   /**< Per-token embedding dimension (e.g., 128 for ColBERT). */
     size_t   num_projections;   /**< Number of random projections / hash functions (default: 64). */
@@ -32,21 +26,15 @@ typedef struct {
 typedef struct GV_MuveraEncoder GV_MuveraEncoder;
 
 /**
- * @brief Initialize a MUVERA configuration with sensible defaults.
- *
- * Sets token_dimension = 128, num_projections = 64,
- * output_dimension = 0 (auto-computed as num_projections * token_dimension / 4),
- * seed = 42, normalize = 1.
+ * @brief Set the defaults: token_dimension 128, num_projections 64, output_dimension 0 (num_projections *
+ * token_dimension / 4), seed 42, normalize 1.
  *
  * @param config Configuration struct to initialize; must be non-NULL.
  */
 void muvera_config_init(GV_MuveraConfig *config);
 
 /**
- * @brief Create a new MUVERA encoder from the given configuration.
- *
- * Generates the internal random projection matrix and hash functions
- * deterministically from the seed.  The encoder is immutable after creation.
+ * @brief Create an encoder; it depends on the configuration and seed only and never changes afterwards.
  *
  * @param config Encoder configuration; NULL uses defaults.
  * @return Allocated encoder, or NULL on error.
@@ -63,11 +51,7 @@ GV_MuveraEncoder *muvera_create(const GV_MuveraConfig *config);
 void muvera_destroy(GV_MuveraEncoder *enc);
 
 /**
- * @brief Encode a variable-length set of token embeddings into a fixed-size vector.
- *
- * For each projection, tokens are hashed into buckets, bucket means are
- * computed, and the results are concatenated to form the output vector.
- * Optionally L2-normalizes the result.
+ * @brief Encode a set of token embeddings into a fixed-size vector.
  *
  * @param enc        Encoder instance; must be non-NULL.
  * @param tokens     Flat array of num_tokens * token_dimension floats.
@@ -107,10 +91,7 @@ int muvera_encode_batch(const GV_MuveraEncoder *enc,
                            float *outputs);
 
 /**
- * @brief Serialize the encoder to a file path.
- *
- * Writes the configuration and all random projection data so the encoder
- * can be reconstructed without regenerating from the seed.
+ * @brief Save the configuration and the random projections to a file.
  *
  * @param enc  Encoder instance; must be non-NULL.
  * @param path Output file path.
@@ -130,4 +111,4 @@ GV_MuveraEncoder *muvera_load(const char *path);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_MUVERA_H */
+#endif

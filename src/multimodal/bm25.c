@@ -1,6 +1,6 @@
 /**
  * @file bm25.c
- * @brief BM25 full-text search implementation.
+ * @brief BM25 index over text_index.h.
  */
 
 #include "multimodal/bm25.h"

@@ -47,4 +47,4 @@ char *gv_provider_json_finish(GV_JsonValue *root, int ok);
 }
 #endif
 
-#endif /* GIGAVECTOR_MULTIMODAL_PROVIDER_HTTP_H */
+#endif

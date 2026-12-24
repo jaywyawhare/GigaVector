@@ -158,4 +158,4 @@ int tokenizer_analyze(const GV_TokenizerConfig *config, const char *text,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_TOKENIZER_H */
+#endif

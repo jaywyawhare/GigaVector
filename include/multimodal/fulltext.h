@@ -12,12 +12,7 @@ extern "C" {
 
 /**
  * @file fulltext.h
- * @brief Full-text search enhancements with Porter stemming, phrase matching,
- *        multilingual tokenization, and windowed top-k evaluation.
- *
- * Provides an advanced full-text search index built on BM25 scoring with
- * language-aware stemming, exact phrase matching via positional posting lists,
- * and pruned top-k evaluation.
+ * @brief Full-text index ranked by BM25, with stemming per language and exact phrases.
  */
 
 typedef enum {
@@ -77,11 +72,7 @@ GV_FTIndex *ft_create(const GV_FTConfig *config);
 void ft_destroy(GV_FTIndex *idx);
 
 /**
- * @brief Add a document to the full-text index.
- *
- * The text is tokenized, lowercased, stopword-filtered, and stemmed
- * according to the configured language. Positional information is stored
- * when phrase matching is enabled.
+ * @brief Add a document: lowercased, without stopwords, stemmed, and with positions when phrase matching is on.
  *
  * @param idx Full-text index.
  * @param doc_id Document ID.
@@ -114,10 +105,7 @@ int ft_search(const GV_FTIndex *idx, const char *query, size_t limit,
                  GV_FTResult *results);
 
 /**
- * @brief Search for an exact phrase in the index.
- *
- * Finds documents containing all phrase terms at consecutive positions.
- * Results are ranked by BM25 score. Requires enable_phrase_match in config.
+ * @brief Documents with all words of the phrase at consecutive positions, by BM25 score; needs enable_phrase_match.
  *
  * @param idx Full-text index.
  * @param phrase Phrase to search for.
@@ -152,10 +140,7 @@ char *ft_highlight(const GV_FTIndex *idx, const char *query, const char *text, c
                    const GV_TextHighlightOptions *opts);
 
 /**
- * @brief Stem a single word using the specified language rules.
- *
- * For English, applies the classic Porter stemming algorithm.
- * For other languages, applies simplified suffix stripping rules.
+ * @brief Stem one word: Porter for English, suffix stripping for other languages.
  *
  * @param word Input word to stem.
  * @param lang Language to use for stemming.
@@ -166,10 +151,7 @@ char *ft_highlight(const GV_FTIndex *idx, const char *query, const char *text, c
 int ft_stem(const char *word, GV_FTLanguage lang, char *output, size_t output_size);
 
 /**
- * @brief Free match_positions arrays in search results.
- *
- * Frees the dynamically allocated match_positions arrays within each result.
- * Does not free the results array itself (caller-managed).
+ * @brief Free the match_positions of each result, not the array.
  *
  * @param results Results array to clean up.
  * @param count Number of results.
@@ -205,4 +187,4 @@ GV_FTIndex *ft_load(const char *path);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_FULLTEXT_H */
+#endif

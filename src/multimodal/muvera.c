@@ -1,22 +1,10 @@
 /**
  * @file muvera.c
- * @brief MUVERA encoding: converts variable-length multi-vector embeddings
- *        into fixed-size single vectors.
+ * @brief MUVERA encoding of token embeddings into one fixed-size vector.
  *
- * Algorithm overview (MUVERA -- MUlti-Vector Encoding via Random Accumulation):
- *   1. Generate `num_projections` random sign vectors (+1/-1) of length
- *      token_dimension, seeded deterministically via xoshiro256**.
- *   2. Generate a random projection matrix to reduce token_dimension down to
- *      a reduced dimension (token_dimension / (num_buckets * some factor))
- *      so that the concatenated output stays within output_dimension.
- *   3. For each projection i, compute the dot product of the sign vector with
- *      each token.  Hash the token to bucket 0 (dot <= 0) or bucket 1 (dot > 0).
- *   4. Average the (reduced) tokens in each bucket.
- *   5. Concatenate all bucket averages across all projections.
- *   6. Optionally L2-normalize the output.
- *
- * Thread safety: the encoder is immutable after creation.  All encode
- * functions operate only on const state plus caller-owned buffers.
+ * Each random sign vector splits the tokens into two buckets by the sign of the dot product. The output is the mean
+ * of the randomly projected tokens of every bucket, one after the other. An encoder is immutable once created, so
+ * encoding needs no lock.
  */
 
 #include "multimodal/muvera.h"
@@ -99,19 +87,10 @@ struct GV_MuveraEncoder {
 
     size_t reduced_dim;   /**< Reduced per-token dimension after random projection. */
 
-    /**
-     * Sign vectors for hashing: num_projections x token_dimension floats.
-     * Each element is +1.0f or -1.0f.
-     * Layout: sign_vectors[i * token_dimension + d]
-     */
+    /** Sign vectors of +1 and -1: sign_vectors[i * token_dimension + d] for projection i. */
     float *sign_vectors;
 
-    /**
-     * Random projection matrix to reduce token_dimension -> reduced_dim.
-     * Layout: proj_matrix[r * token_dimension + d]
-     * where r in [0, reduced_dim), d in [0, token_dimension).
-     * Scaled by 1/sqrt(reduced_dim) for approximate norm preservation.
-     */
+    /** Projection to reduced_dim, scaled by 1/sqrt(reduced_dim): proj_matrix[r * token_dimension + d]. */
     float *proj_matrix;
 };
 

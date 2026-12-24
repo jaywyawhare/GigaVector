@@ -1,7 +1,6 @@
 /**
  * @file embedding.c
- * @brief Embedding service implementation with support for multiple providers,
- * batch processing, and caching.
+ * @brief Embedding service: providers, batching and cache.
  */
 
 #include <stdlib.h>

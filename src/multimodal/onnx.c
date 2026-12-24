@@ -918,7 +918,7 @@ int onnx_get_output_info(const GV_ONNXModel *model, size_t *output_count,
     return model ? copy_names(model->output_names, model->output_count, output_count, output_names) : -1;
 }
 
-#else /* !GV_HAVE_ONNX */
+#else
 
 int onnx_available(void) {
     return 0;
@@ -970,4 +970,4 @@ int onnx_get_output_info(const GV_ONNXModel *model, size_t *output_count,
     return -1;
 }
 
-#endif /* GV_HAVE_ONNX */
+#endif

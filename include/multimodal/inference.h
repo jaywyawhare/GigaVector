@@ -1,11 +1,8 @@
 /**
  * @file inference.h
- * @brief Integrated Inference API -- text in, search results out.
+ * @brief Text in, search results out: embeds text and stores or searches it in a GV_Database.
  *
- * Text is embedded by the configured provider and stored with its metadata and the original
- * text in a GV_Database, or searched there.
- *
- * Thread-safe: all public functions are serialized via an internal mutex.
+ * Thread-safe: a mutex serializes all public functions.
  */
 
 #ifndef GIGAVECTOR_GV_INFERENCE_H
@@ -17,13 +14,7 @@
 extern "C" {
 #endif
 
-/**
- * @brief Configuration for the inference engine.
- *
- * Pass to inference_create() after initializing with
- * inference_config_init().  All string pointers must remain valid
- * until inference_create() returns (they are copied internally).
- */
+/** @brief Configuration of the inference engine; inference_create() copies the strings. */
 typedef struct {
     const char *embed_provider;  /**< Embedding provider: "openai", "google", or "huggingface". */
     const char *api_key;         /**< API key for the embedding service. */
@@ -35,13 +26,7 @@ typedef struct {
 
 typedef struct GV_InferenceEngine GV_InferenceEngine;
 
-/**
- * @brief A single search result returned by the inference engine.
- *
- * The @c text and @c metadata_json fields are heap-allocated strings
- * owned by the result.  Free an array of results with
- * inference_free_results().
- */
+/** @brief A search result, which owns @c text and @c metadata_json; free with inference_free_results(). */
 typedef struct {
     size_t  index;          /**< Vector index in the underlying database. */
     float   distance;       /**< Distance / similarity score. */
@@ -50,7 +35,7 @@ typedef struct {
 } GV_InferenceResult;
 
 /**
- * @brief Initialize an inference configuration with sensible defaults.
+ * @brief Initialize an inference configuration with defaults.
  *
  * Defaults:
  *   - embed_provider: "openai"
@@ -64,12 +49,7 @@ typedef struct {
 void inference_config_init(GV_InferenceConfig *config);
 
 /**
- * @brief Create an inference engine backed by the given database.
- *
- * The database must already be open (via db_open or equivalent) and
- * its dimension must match the configured embedding dimension.  The
- * engine does NOT take ownership of the database -- the caller is
- * responsible for closing it after destroying the engine.
+ * @brief Create an inference engine over an open database of the same dimension, which it does not own.
  *
  * @param db     Open GV_Database handle (cast to void* for ABI flexibility).
  * @param config Inference configuration; must be non-NULL.
@@ -87,12 +67,7 @@ GV_InferenceEngine *inference_create(void *db, const GV_InferenceConfig *config)
 void inference_destroy(GV_InferenceEngine *eng);
 
 /**
- * @brief Embed a single text and add it to the database.
- *
- * The original text is stored alongside the vector as a special "_text"
- * metadata key so that it can be retrieved with search results.  Any
- * additional metadata is passed as a JSON string and stored under a
- * "_meta" key.
+ * @brief Embed a text and add it, with metadata "_text" for the text and "_meta" for the user's JSON.
  *
  * @param eng           Engine handle; must be non-NULL.
  * @param text          Input text to embed and store; must be non-NULL.
@@ -103,10 +78,7 @@ int inference_add(GV_InferenceEngine *eng, const char *text,
                      const char *metadata_json);
 
 /**
- * @brief Embed and insert multiple texts in a single batch.
- *
- * Uses batch embedding for efficiency.  Metadata strings in
- * @p metadata_jsons may be NULL for individual entries.
+ * @brief Embed and insert several texts as one batch.
  *
  * @param eng            Engine handle; must be non-NULL.
  * @param texts          Array of text strings to embed; must be non-NULL.
@@ -147,11 +119,7 @@ int inference_search_filtered(GV_InferenceEngine *eng,
                                  GV_InferenceResult *results);
 
 /**
- * @brief Upsert: embed new text and replace the vector at @p index.
- *
- * If @p index equals the current vector count, a new vector is appended
- * (equivalent to inference_add).  Otherwise the existing vector and
- * its metadata are replaced.
+ * @brief Replace the vector and metadata at @p index, or append when @p index is the vector count.
  *
  * @param eng           Engine handle; must be non-NULL.
  * @param index         Target vector index.
@@ -163,10 +131,7 @@ int inference_upsert(GV_InferenceEngine *eng, size_t index,
                         const char *text, const char *metadata_json);
 
 /**
- * @brief Free heap-allocated fields inside an array of inference results.
- *
- * Frees the @c text and @c metadata_json strings in each element.
- * Does NOT free the array itself (it may be stack-allocated).
+ * @brief Free the strings of each result, not the array.
  *
  * @param results Array of results to free; may be NULL.
  * @param count   Number of elements in the array.
@@ -177,4 +142,4 @@ void inference_free_results(GV_InferenceResult *results, size_t count);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_INFERENCE_H */
+#endif

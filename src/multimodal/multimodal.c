@@ -1,10 +1,6 @@
 /**
  * @file multimodal.c
- * @brief Multimodal media storage implementation.
- *
- * Content-addressable blob storage on disk with an in-memory hash table
- * mapping vector indices to media metadata entries.  Thread-safe via
- * pthread_rwlock_t.
+ * @brief Media blobs on disk named by their SHA-256, with a hash table from vector index to media metadata.
  */
 
 #include "multimodal/multimodal.h"

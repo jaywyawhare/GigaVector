@@ -70,12 +70,7 @@ int metadata_index_query(const GV_MetadataIndex *index, const char *key, const c
                             size_t *out_indices, size_t max_indices);
 
 /**
- * @brief Get the roaring posting bitmap of vector indices for a key=value pair.
- *
- * Returns a BORROWED, read-only pointer to the internal posting (valid until the
- * next mutation of this key=value entry), or NULL if the pair isn't indexed.
- * Enables multi-filter queries as bitmap intersections: AND several postings
- * with gv_id_bitmap_and(...) to get the candidate set directly.
+ * @brief Vector indices of a key=value pair as a borrowed bitmap, valid until that entry changes; NULL when not indexed.
  */
 const GV_IdBitmap *metadata_index_query_bitmap(const GV_MetadataIndex *index,
                                                const char *key, const char *value);
@@ -112,10 +107,7 @@ int metadata_index_update(GV_MetadataIndex *index, size_t vector_index,
                              const void *old_metadata, const void *new_metadata);
 
 /**
- * @brief Copy all inverted-index entries for one vector to another index/vector.
- *
- * Used when migrating a vector between databases so link-only entries
- * (e.g. entity_id from db_link_entity_vector) are preserved.
+ * @brief Copy all entries of one vector to a vector of another index, including those not in its metadata.
  *
  * @param from_index Source metadata index; must be non-NULL.
  * @param from_vector_index Source vector index.

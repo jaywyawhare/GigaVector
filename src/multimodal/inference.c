@@ -1,13 +1,8 @@
 /**
  * @file inference.c
- * @brief Integrated Inference API -- text in, search results out.
+ * @brief Text in, search results out: auto_embed.h over a database.
  *
- * Wraps the auto-embedding API (auto_embed.h) and the database API
- * (database.h) to provide a single-call interface: supply plain text,
- * get back search results with original text and metadata.
- *
- * Original text is stored in vector metadata under the reserved key
- * "_text".  User-supplied JSON metadata is stored under "_meta".
+ * The text is stored as vector metadata "_text", the user's JSON as "_meta".
  */
 
 #include <stdlib.h>
@@ -68,9 +63,7 @@ static size_t inf_default_dimension(const char *provider) {
 }
 
 /**
- * Build a metadata key/value array that stores the original text and
- * optional user JSON.  Fills @p keys and @p values (caller-owned pointers
- * into the provided strings -- no copies are made here).
+ * @brief Fill @p keys and @p values, which borrow the given strings, with the text and the optional user JSON.
  *
  * @return Number of metadata entries (1 or 2).
  */

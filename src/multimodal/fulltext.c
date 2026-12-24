@@ -1,7 +1,6 @@
 /**
  * @file fulltext.c
- * @brief Full-text search implementation with Porter stemming, phrase matching,
- *        multilingual tokenization, and windowed top-k evaluation.
+ * @brief Full-text search: tokenizing per language, Porter stemming, phrases and top-k by BM25.
  */
 
 #include "multimodal/fulltext.h"

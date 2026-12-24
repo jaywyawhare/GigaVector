@@ -1,14 +1,9 @@
 /**
  * @file late_interaction.c
- * @brief ColBERT-style late interaction / MaxSim scoring for sparse-dense
- *        hybrid search.
+ * @brief ColBERT-style MaxSim search over token embeddings kept in one contiguous pool.
  *
- * Each document is stored as a variable-length sequence of token embeddings.
- * A contiguous token pool avoids per-token allocations and is cache-friendly.
- * Search uses a two-stage pipeline:
- *   1. Rank all documents by dot(avg_query, avg_doc) to select a candidate pool.
- *   2. Compute full MaxSim on the top candidates and return the final top-k.
- * All public functions are protected by a pthread_rwlock_t.
+ * Documents are ranked by dot(average query token, average document token); the best candidates are scored again by
+ * full MaxSim.
  */
 
 #include "multimodal/late_interaction.h"

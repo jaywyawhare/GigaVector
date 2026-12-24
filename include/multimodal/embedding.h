@@ -1,9 +1,6 @@
 /**
  * @file embedding.h
- * @brief Embedding service API for generating vector embeddings from text.
- * 
- * Supports multiple providers (OpenAI, HuggingFace, Google, local models) with
- * batch processing and caching capabilities.
+ * @brief Text embeddings from OpenAI, HuggingFace, Google or an OpenAI-compatible API, with batching and a cache.
  */
 
 #ifndef GV_EMBEDDING_H
@@ -215,6 +212,6 @@ void embedding_cache_stats(GV_EmbeddingCache *cache,
 }
 #endif
 
-#endif /* GV_EMBEDDING_H */
+#endif
 
 

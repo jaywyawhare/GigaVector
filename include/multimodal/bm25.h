@@ -263,4 +263,4 @@ static inline double gv_bm25_term_score(double idf, size_t term_freq, size_t doc
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_BM25_H */
+#endif

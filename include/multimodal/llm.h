@@ -7,17 +7,7 @@
 extern "C" {
 #endif
 
-/**
- * @brief LLM provider enumeration.
- *
- * Supported providers:
- * - OPENAI: OpenAI GPT models (tested, recommended)
- * - GOOGLE: Google Gemini models (tested)
- * - CUSTOM: Custom OpenAI-compatible endpoints
- *
- * Internal/experimental (not exposed to end users):
- * - ANTHROPIC: Claude models (not yet tested due to API key unavailability)
- */
+/** @brief LLM provider; CUSTOM is any OpenAI-compatible endpoint, ANTHROPIC is experimental. */
 typedef enum {
     GV_LLM_PROVIDER_OPENAI = 0,
     GV_LLM_PROVIDER_ANTHROPIC = 1,

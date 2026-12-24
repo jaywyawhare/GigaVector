@@ -10,11 +10,7 @@ extern "C" {
 
 /**
  * @file multimodal.h
- * @brief Multimodal media storage for GigaVector.
- *
- * Provides native storage for raw media (images, audio, video, documents)
- * alongside vector embeddings. Stores blobs on disk with metadata and links
- * them to vector indices via content-addressable SHA-256 hashing.
+ * @brief Media blobs (images, audio, video, documents) on disk, named by SHA-256 and linked to vector indices.
  */
 
 /**
@@ -89,10 +85,7 @@ GV_MediaStore *media_create(const GV_MediaConfig *config);
 void media_destroy(GV_MediaStore *store);
 
 /**
- * @brief Store a media blob from memory.
- *
- * Computes the SHA-256 hash, writes the blob to storage_dir/{hash}.blob,
- * and records the metadata entry linked to vector_index.
+ * @brief Write a blob to storage_dir/{sha256}.blob and link it to @p vector_index.
  *
  * @param store     Media store.
  * @param vector_index Vector index to associate with this blob.
@@ -108,11 +101,7 @@ int media_store_blob(GV_MediaStore *store, size_t vector_index,
                          const char *filename, const char *mime_type);
 
 /**
- * @brief Store a media blob from a file on disk.
- *
- * Reads the file, computes its SHA-256 hash, and copies it into the
- * content-addressable store. The original filename and MIME type are
- * inferred from the file path.
+ * @brief Store a file as media_store_blob() does; its name and MIME type come from the path.
  *
  * @param store        Media store.
  * @param vector_index Vector index to associate with this blob.
@@ -163,10 +152,7 @@ int media_get_info(const GV_MediaStore *store, size_t vector_index,
                        GV_MediaEntry *entry);
 
 /**
- * @brief Delete a blob entry (removes metadata and on-disk file).
- *
- * If deduplication is active, the file is only removed when no other
- * entries reference the same hash.
+ * @brief Delete an entry, and its file unless deduplication is on and another entry has the same hash.
  *
  * @param store        Media store.
  * @param vector_index Vector index of the blob to delete.
@@ -239,4 +225,4 @@ int media_remap_indices(GV_MediaStore *store, const size_t *old_to_new,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_MULTIMODAL_H */
+#endif

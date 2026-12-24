@@ -1,12 +1,6 @@
 /**
  * @file learned_sparse.c
- * @brief Learned sparse vector index implementation (SPLADE, BGE-M3 sparse).
- *
- * Inverted index with float-weighted posting lists and optional WAND
- * (Weighted AND) optimization for efficient top-k retrieval.  Scoring is
- * a dot product over shared non-zero token dimensions.
- *
- * All public functions are protected by a pthread_rwlock_t.
+ * @brief Inverted index of learned sparse vectors, scored by dot product and searched with WAND unless disabled.
  */
 
 #include "multimodal/learned_sparse.h"

@@ -10,20 +10,10 @@ extern "C" {
 
 /**
  * @file onnx.h
- * @brief ONNX model serving for re-ranking and embedding.
- *
- * Load and run ONNX models inside the GigaVector search/indexing pipeline.
- * Supports cross-encoder re-ranking and bi-encoder embedding generation.
- * When compiled with GV_HAVE_ONNX the full ONNX Runtime C API is used;
- * otherwise every function degrades to a safe stub.
+ * @brief ONNX models for re-ranking and embedding; without GV_HAVE_ONNX every function is a stub that fails.
  */
 
-/**
- * @brief Opaque ONNX model handle.
- *
- * Wraps an ONNX Runtime session together with its environment, thread-pool
- * settings, and an optional vocabulary for text tokenization.
- */
+/** @brief ONNX Runtime session with its environment and optional vocabulary. */
 typedef struct GV_ONNXModel GV_ONNXModel;
 
 /**
@@ -58,10 +48,7 @@ typedef struct {
 int onnx_available(void);
 
 /**
- * @brief Load an ONNX model.
- *
- * Creates an OrtEnv and OrtSession (when GV_HAVE_ONNX is defined) or prints
- * a warning and returns NULL in the stub path.
+ * @brief Load an ONNX model; without GV_HAVE_ONNX it warns and returns NULL.
  *
  * @param config Model configuration (must not be NULL).
  * @return Model handle, or NULL on error.
@@ -95,10 +82,7 @@ int onnx_infer(GV_ONNXModel *model, const GV_ONNXTensor *inputs,
                    size_t output_count);
 
 /**
- * @brief Cross-encoder re-ranking.
- *
- * Tokenizes the query and each document, runs the cross-encoder model, and
- * writes a relevance score per document into @p scores.
+ * @brief Score each document against the query with a cross-encoder.
  *
  * @param model      Model handle (must be a cross-encoder).
  * @param query_text Query string.
@@ -111,10 +95,7 @@ int onnx_rerank(GV_ONNXModel *model, const char *query_text,
                     const char **doc_texts, size_t doc_count, float *scores);
 
 /**
- * @brief Bi-encoder embedding generation.
- *
- * Tokenizes each text, runs the encoder model, and writes the resulting
- * embeddings contiguously into @p embeddings (row-major, text_count x dimension).
+ * @brief Embed each text with a bi-encoder, one row of @p dimension floats per text.
  *
  * @param model      Model handle (must be a bi-encoder).
  * @param texts      Array of text strings.
@@ -206,4 +187,4 @@ size_t onnx_wordpiece_encode_pair(const GV_ONNXWordPiece *wp, const char *text_a
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_ONNX_H */
+#endif
