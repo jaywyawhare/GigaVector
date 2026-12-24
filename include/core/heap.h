@@ -8,15 +8,16 @@
 #include "core/memory.h"
 #include "core/utils.h"
 
-#define GV_HEAP_DEFINE(prefix, type)                                           \
+/** Bounded heap of @p type items ordered by their dist field: parents compare @p OVER (> or <) their children. */
+#define GV_HEAP_DEFINE_BY(prefix, type, OVER)                                  \
 static void prefix##_sift_down(type *heap, size_t size, size_t i) {            \
     while (1) {                                                                \
-        size_t l = 2 * i + 1, r = l + 1, largest = i;                         \
-        if (l < size && heap[l].dist > heap[largest].dist) largest = l;        \
-        if (r < size && heap[r].dist > heap[largest].dist) largest = r;        \
-        if (largest == i) break;                                               \
-        type tmp = heap[i]; heap[i] = heap[largest]; heap[largest] = tmp;      \
-        i = largest;                                                           \
+        size_t l = 2 * i + 1, r = l + 1, top = i;                              \
+        if (l < size && heap[l].dist OVER heap[top].dist) top = l;             \
+        if (r < size && heap[r].dist OVER heap[top].dist) top = r;             \
+        if (top == i) break;                                                   \
+        type tmp = heap[i]; heap[i] = heap[top]; heap[top] = tmp;              \
+        i = top;                                                               \
     }                                                                          \
 }                                                                              \
                                                                                \
@@ -27,46 +28,22 @@ static void prefix##_push(type *heap, size_t *size, size_t cap, type item) {   \
         size_t i = *size - 1;                                                  \
         while (i > 0) {                                                        \
             size_t parent = (i - 1) / 2;                                       \
-            if (heap[i].dist > heap[parent].dist) {                            \
+            if (heap[i].dist OVER heap[parent].dist) {                         \
                 type tmp = heap[i]; heap[i] = heap[parent];                    \
                 heap[parent] = tmp; i = parent;                                \
             } else break;                                                      \
         }                                                                      \
-    } else if (item.dist < heap[0].dist) {                                     \
+    } else if (heap[0].dist OVER item.dist) {                                  \
         heap[0] = item;                                                        \
         prefix##_sift_down(heap, *size, 0);                                    \
     }                                                                          \
 }
 
-#define GV_MIN_HEAP_DEFINE(prefix, type)                                       \
-static void prefix##_sift_down(type *heap, size_t size, size_t i) {            \
-    while (1) {                                                                \
-        size_t l = 2 * i + 1, r = l + 1, smallest = i;                        \
-        if (l < size && heap[l].dist < heap[smallest].dist) smallest = l;      \
-        if (r < size && heap[r].dist < heap[smallest].dist) smallest = r;      \
-        if (smallest == i) break;                                              \
-        type tmp = heap[i]; heap[i] = heap[smallest]; heap[smallest] = tmp;    \
-        i = smallest;                                                          \
-    }                                                                          \
-}                                                                              \
-                                                                               \
-static void prefix##_push(type *heap, size_t *size, size_t cap, type item) {   \
-    if (*size < cap) {                                                         \
-        heap[*size] = item;                                                    \
-        (*size)++;                                                             \
-        size_t i = *size - 1;                                                  \
-        while (i > 0) {                                                        \
-            size_t parent = (i - 1) / 2;                                       \
-            if (heap[i].dist < heap[parent].dist) {                            \
-                type tmp = heap[i]; heap[i] = heap[parent];                    \
-                heap[parent] = tmp; i = parent;                                \
-            } else break;                                                      \
-        }                                                                      \
-    } else if (item.dist > heap[0].dist) {                                     \
-        heap[0] = item;                                                        \
-        prefix##_sift_down(heap, *size, 0);                                    \
-    }                                                                          \
-}
+/** Keeps the smallest dists, the largest of them at the root. */
+#define GV_HEAP_DEFINE(prefix, type) GV_HEAP_DEFINE_BY(prefix, type, >)
+
+/** Keeps the largest dists, the smallest of them at the root. */
+#define GV_MIN_HEAP_DEFINE(prefix, type) GV_HEAP_DEFINE_BY(prefix, type, <)
 
 /** Swap two @p size byte elements in place. */
 static inline void gv_topk_swap(unsigned char *a, unsigned char *b, size_t size) {
