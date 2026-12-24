@@ -672,12 +672,56 @@ static int test_posting_catalog_log(void)
     return 0;
 }
 
+/** @brief A segment whose catalog record could not be written is not visible, and neither are its live counts. */
+static int test_posting_failed_persist(void)
+{
+    char dir[512], log[700], snap_tmp[700];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_posting_nopersist") == 0, "mkdtemp");
+    snprintf(log, sizeof(log), "%s/%s.log", dir, GV_POSTING_CATALOG_FILENAME);
+    snprintf(snap_tmp, sizeof(snap_tmp), "%s/%s.tmp", dir, GV_POSTING_CATALOG_FILENAME);
+    GV_PostingCatalog *cat = posting_catalog_open(dir, 4096);
+    ASSERT(cat != NULL, "open");
+    float vec[4] = {1.f, 2.f, 3.f, 4.f}, other[4] = {5.f, 6.f, 7.f, 8.f};
+    GV_PostingWriteEntry e = { .vector_id = 1, .version = 1, .data = vec };
+    ASSERT(posting_catalog_append_segment(cat, 5, &e, 1, 4) == 0, "first head");
+    ASSERT(posting_catalog_append_segment(cat, 3, &e, 1, 4) == 0, "second head");
+
+    GV_PostingWriteEntry e2 = { .vector_id = 1, .version = 2, .data = other };
+    remove(log);
+    ASSERT(gv_test_mkdir(log) == 0 && gv_test_mkdir(snap_tmp) == 0, "block the log and the snapshot");
+    for (int i = 0; i < 2; ++i) {
+        ASSERT(posting_catalog_append_segment(cat, 3, &e2, 1, 4) != 0, "append fails");
+        ASSERT(posting_catalog_segment_count(cat) == 2, "failed segment is not registered");
+        ASSERT(posting_catalog_segment_count_for_head(cat, 5) == 1, "other head intact");
+        ASSERT(posting_catalog_segment_live_count(cat, 3, 0) == 1, "live count of the old segment restored");
+    }
+    gv_test_rmrf(log);
+    gv_test_rmrf(snap_tmp);
+    e2.data = vec;
+    e2.vector_id = 2;
+    ASSERT(posting_catalog_append_segment(cat, 3, &e2, 1, 4) == 0, "append once writable again");
+    for (int pass = 0; pass < 2; ++pass) {
+        GV_PostingHeadView view;
+        ASSERT(posting_catalog_materialize_head(cat, 3, &view) == 0, "read the head");
+        ASSERT(view.count == 2 && view.entries[0].version == 1 && view.entries[1].vector_id == 2, "only what succeeded");
+        ASSERT(memcmp(view.entries[1].data, vec, sizeof(vec)) == 0, "with its own data");
+        posting_head_view_free(&view);
+        posting_catalog_close(cat);
+        cat = posting_catalog_open(dir, 4096);
+        ASSERT(cat != NULL, "reopen");
+    }
+    posting_catalog_close(cat);
+    gv_test_rmrf(dir);
+    return 0;
+}
+
 int main(void)
 {
     struct { const char *name; int (*fn)(void); } tests[] = {
         { "segment encode/parse", test_posting_segment_encode_parse },
         { "catalog append/load", test_posting_catalog_append_and_load },
         { "catalog append log", test_posting_catalog_log },
+        { "failed persist", test_posting_failed_persist },
         { "version skip", test_posting_version_skip },
         { "deleted tombstone", test_posting_deleted_tombstone },
         { "corrupt segment", test_posting_corrupt_segment },

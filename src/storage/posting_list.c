@@ -1360,19 +1360,29 @@ int posting_catalog_append_segment_ex(GV_PostingCatalog *cat, uint64_t head_id,
     }
 
     size_t n_new = cat->segment_count - batch_start;
-    PostingSegmentRef *added = n_new ? (PostingSegmentRef *)gv_alloc(n_new * sizeof(PostingSegmentRef)) : NULL;
-    if (n_new && !added) {
+    PostingSegmentRef *before = (PostingSegmentRef *)gv_alloc(cat->segment_count * sizeof(PostingSegmentRef));
+    if (!before) {
         posting_catalog_rollback_batch(cat, batch_start);
         return -1;
     }
-    if (n_new) memcpy(added, cat->segments + batch_start, n_new * sizeof(PostingSegmentRef));
+    memcpy(before, cat->segments, cat->segment_count * sizeof(PostingSegmentRef));
+    PostingSegmentRef *added = before + batch_start;
 
     qsort(cat->segments, cat->segment_count, sizeof(PostingSegmentRef), posting_segment_ref_cmp);
     if (cat->auto_live_count && cat->reconcile_depth == 0) {
         (void)posting_catalog_reconcile_head_live_counts(cat, head_id);
     }
     int rc = posting_catalog_persist(cat, NULL, 0, added, n_new, &head_id);
-    gv_free(added);
+    if (rc != 0) {
+        memcpy(cat->segments, before, batch_start * sizeof(PostingSegmentRef));
+        cat->segment_count = batch_start;
+        cat->force_snapshot = 1;
+        for (size_t i = 0; i < n_new; ++i) {
+            posting_segment_forget(cat, &added[i], 0);
+            gv_free(added[i].rel_path);
+        }
+    }
+    gv_free(before);
     return rc;
 }
 
