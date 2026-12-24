@@ -550,15 +550,9 @@ typedef struct {
 
 static int cg_hop_collect(const GV_KGHop *hop, void *ctx) {
     CG_Hops *h = (CG_Hops *)ctx;
-    if (h->count == h->cap) {
-        size_t nc = h->cap ? h->cap * 2 : 16;
-        GV_KGHop *t = (GV_KGHop *)gv_realloc(h->hops, nc * sizeof(GV_KGHop));
-        if (t == NULL) {
-            h->failed = 1;
-            return 1;
-        }
-        h->hops = t;
-        h->cap = nc;
+    if (gv_array_reserve(&h->hops, sizeof(*h->hops), h->count, &h->cap) != 0) {
+        h->failed = 1;
+        return 1;
     }
     h->hops[h->count++] = *hop;
     return 0;
