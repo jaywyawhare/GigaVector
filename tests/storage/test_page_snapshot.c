@@ -290,7 +290,10 @@ static int test_db_roundtrip(void) {
     return 0;
 }
 
-/** @brief Running out of memory over a mapped snapshot fails the call; it neither loses metadata nor counts as damage. */
+/**
+ * @brief Running out of memory over a mapped snapshot fails the call; it neither loses metadata nor counts as damage.
+ * The background check stays off: it allocates too and could take the failure meant for the call.
+ */
 static int test_db_out_of_memory(void) {
     char path[512];
     gv_test_make_temp_path(path, sizeof(path), "gv_v9o", ".gvdb");
@@ -299,8 +302,10 @@ static int test_db_out_of_memory(void) {
     GV_Database *db = build_db(path);
     ASSERT(db && db_save(db, NULL) == 0, "build");
     db_close(db);
+    gv_test_setenv("GV_SNAPSHOT_BACKGROUND", "0");
     db = db_open(path, DIM, GV_INDEX_TYPE_HNSW);
     ASSERT(db && db->snapshot, "mapped");
+    gv_test_setenv("GV_SNAPSHOT_BACKGROUND", "1");
     const char *keys[] = {"tag"}, *vals[] = {"t8"};
     for (long n = 0; n < 6; n++) {
         gv_alloc_set_fail_after(n);
