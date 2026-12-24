@@ -506,12 +506,12 @@ static int test_lookup_matches_scan(void) {
         "a.name IN ['n1', 7]", "NOT id(a) = 7", "id(a) = 7 AND id(a) = 8", "id(a) IN [1, 2, 3, 4] AND a.name IN ['n2', 'n3', 'n20']",
         "a.name = 'n1' OR b.name = 'n2'", "id(a) = 5 OR id(b) = 6", "id(a) = id(b)", "id(b) = 6", "id(r) = 6", "id(a) = '7'", "a.name = ['n1']",
         "a.age = 5", "a.age = 5.0", "a.age = '5'", "a.age = 5.5", "a.age = 0", "a.age = -0.0", "a.age IN [1, 2.0, '3']", "a.age = 4 OR a.name = 'n1'",
-        "a.age = $id", "a.age = b.age"
+        "a.age = $id", "a.age = b.age", "a.age = true", "true = a.age", "id(a) = true", "a.age = false OR a.name = 'n1'", "a.age IN [true, 3]"
     };
     static const char *const heads[] = { "MATCH (a)-[r]->(b)", "MATCH (a:P)-[r:X]-(b)", "MATCH (b), (a:Q)-[r]->(b)" };
     static const char *const counted[] = {
         "(a)", "(a:P)", "(a:Nope)", "()-[r]->()", "(a)<-[r]-(b)", "()-[r:X]->()", "()-[r:X|Y]->()", "()-[r:None]->()", "(a)-[r]->(a)", "(a)-[r]-(b)",
-        "(a:P)-[r]->()", "(a), (b:Q)", "(a), ()-[r]->()", "(a {name:'n1'}), (b)", "()-[r]->(), ()-[s]->()", "(a)-[r]->(b)-[s]->(c)"
+        "(a:P)-[r]->()", "(a), (b:Q)", "(a), ()-[r]->()", "(a {name:'n1'}), (b)", "()-[r]->(), ()-[s]->()", "(a)-[r]->(b)-[s]->(c)", "(a)-[a]->()", "(a)-[r]->(r)"
     };
     Ref ref;
     char q[512];

@@ -218,6 +218,7 @@ static int seed_ids(const Run *m, const Expr *e, const char **var, Ids *out) {
     *var = of;
     const Row none = {0};
     CyVal val = cy_eval_val(v, &none);
+    if (val.t == CT_BOOL) return 0;
     char *text = val.t == CT_NULL ? NULL : cy_val_render(&val);
     int ok = val.t == CT_NULL || (text && (e->op == C_IN || !cy_is_list(text)));
     if (ok && cy_is_list(text)) {
@@ -783,7 +784,8 @@ static int pattern_count(const Run *m, size_t k, const Row *in, size_t *n) {
         return 1;
     }
     if (k > 0 || a->label || b->label || b->props.np || r->props.np || r->varlen || r->dir == 0 || r->ntypes > 1 ||
-        cy_row_find(in, l->nvar[1]) || cy_row_find(in, l->rvar[0]) || (l->nvar[0] && l->nvar[0] == l->nvar[1])) return 0;
+        cy_row_find(in, l->nvar[1]) || cy_row_find(in, l->rvar[0]) || (l->nvar[0] && l->nvar[0] == l->nvar[1]) ||
+        (l->rvar[0] && (l->rvar[0] == l->nvar[0] || l->rvar[0] == l->nvar[1]))) return 0;
     *n = kg_predicate_count_locked(m->kg, r->ntypes ? r->type : NULL);
     return 1;
 }
