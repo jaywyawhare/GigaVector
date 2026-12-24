@@ -329,6 +329,17 @@ static int deserialize_related_ids(const char *serialized, char ***out, size_t *
     return 0;
 }
 
+/** @brief Write the pair of @p key and @p text to @p dst: raw, or JSON-escaped under "<key>_json" if it needs escapes; its length. */
+static size_t write_link_string(char *dst, size_t size, const char *key, const char *text) {
+    if (text == NULL) text = "";
+    size_t pos = (size_t)snprintf(dst, size, "\"%s_json\":\"", key);
+    size_t len = gv_json_escape(dst + pos, size - pos, text);
+    if (len == strlen(text)) return (size_t)snprintf(dst, size, "\"%s\":\"%s\"", key, text);
+    pos += len;
+    dst[pos++] = '"';
+    return pos;
+}
+
 /**
  * @brief Serialize memory links to JSON string.
  * Format: [{"target":"id","type":0,"strength":0.8,"created":123456,"reason":"text"},...]
@@ -358,9 +369,9 @@ static int serialize_links(const GV_MemoryLink *links, size_t count, char **out)
             result[pos++] = ',';
         }
 
-        pos += (size_t)snprintf(result + pos, buffer_size - pos, "{\"target\":\"");
-        pos += gv_json_escape(result + pos, buffer_size - pos, links[i].target_memory_id);
-        int written = gv_snprintf_c(result + pos, buffer_size - pos, "\",\"type\":%d,\"strength\":%.4f,\"created\":%ld",
+        result[pos++] = '{';
+        pos += write_link_string(result + pos, buffer_size - pos, "target", links[i].target_memory_id);
+        int written = gv_snprintf_c(result + pos, buffer_size - pos, ",\"type\":%d,\"strength\":%.4f,\"created\":%ld",
                                     (int)links[i].link_type, links[i].strength, (long)links[i].created_at);
         if (written < 0 || (size_t)written >= buffer_size - pos) {
             gv_free(result);
@@ -369,9 +380,8 @@ static int serialize_links(const GV_MemoryLink *links, size_t count, char **out)
         pos += (size_t)written;
 
         if (links[i].reason != NULL) {
-            pos += (size_t)snprintf(result + pos, buffer_size - pos, ",\"reason\":\"");
-            pos += gv_json_escape(result + pos, buffer_size - pos, links[i].reason);
-            result[pos++] = '"';
+            result[pos++] = ',';
+            pos += write_link_string(result + pos, buffer_size - pos, "reason", links[i].reason);
         }
 
         result[pos++] = '}';
@@ -384,11 +394,11 @@ static int serialize_links(const GV_MemoryLink *links, size_t count, char **out)
     return 0;
 }
 
-/** @brief Replace @p *out by the text of the quoted string at @p p (NULL if empty, raw if its escapes are not JSON); the position behind it. */
-static const char *read_link_string(const char *p, char **out) {
+/** @brief Replace @p *out by the text of the quoted string at @p p (NULL if empty), decoding JSON escapes if @p escaped; the position behind it. */
+static const char *read_link_string(const char *p, int escaped, char **out) {
     if (*p != '"') return p;
     const char *end = p + 1;
-    while (*end && *end != '"') end += *end == '\\' && end[1] ? 2 : 1;
+    while (*end && *end != '"') end += escaped && *end == '\\' && end[1] ? 2 : 1;
     if (*end == '\0') return end;
     end++;
     size_t len = (size_t)(end - p);
@@ -396,7 +406,7 @@ static const char *read_link_string(const char *p, char **out) {
     if (quoted == NULL) return end;
     memcpy(quoted, p, len);
     quoted[len] = '\0';
-    GV_JsonValue *value = gv_json_parse(quoted, NULL);
+    GV_JsonValue *value = escaped ? gv_json_parse(quoted, NULL) : NULL;
     if (value == NULL) quoted[len - 1] = '\0';
     const char *text = value != NULL ? gv_json_get_string(value) : quoted + 1;
     gv_free(*out);
@@ -459,7 +469,9 @@ static int deserialize_links(const char *serialized, GV_MemoryLink **out, size_t
                 while (*p && *p == ' ') p++;
 
                 if (strncmp(key_start, "target", key_len) == 0 && key_len == 6) {
-                    p = read_link_string(p, &target);
+                    p = read_link_string(p, 0, &target);
+                } else if (strncmp(key_start, "target_json", key_len) == 0 && key_len == 11) {
+                    p = read_link_string(p, 1, &target);
                 } else if (strncmp(key_start, "type", key_len) == 0 && key_len == 4) {
                     type = (int)strtol(p, (char **)&p, 10);
                 } else if (strncmp(key_start, "strength", key_len) == 0 && key_len == 8) {
@@ -467,7 +479,9 @@ static int deserialize_links(const char *serialized, GV_MemoryLink **out, size_t
                 } else if (strncmp(key_start, "created", key_len) == 0 && key_len == 7) {
                     created = strtol(p, (char **)&p, 10);
                 } else if (strncmp(key_start, "reason", key_len) == 0 && key_len == 6) {
-                    p = read_link_string(p, &reason);
+                    p = read_link_string(p, 0, &reason);
+                } else if (strncmp(key_start, "reason_json", key_len) == 0 && key_len == 11) {
+                    p = read_link_string(p, 1, &reason);
                 } else {
                     if (*p == '"') {
                         p++;

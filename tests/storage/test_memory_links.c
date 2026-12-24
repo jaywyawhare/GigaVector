@@ -244,6 +244,83 @@ static int test_memory_links_malformed(void) {
     return 0;
 }
 
+/** @brief 1 when @p link has this target, type and reason (NULL for none). */
+static int link_is(const GV_MemoryLink *link, const char *target, int type, const char *reason) {
+    return link->target_memory_id && strcmp(link->target_memory_id, target) == 0 && (int)link->link_type == type &&
+           (reason ? link->reason && strcmp(link->reason, reason) == 0 : link->reason == NULL);
+}
+
+static int test_memory_links_raw_rows(void) {
+    GV_Database *db = NULL;
+    GV_MemoryLayer *layer = make_layer(&db);
+    ASSERT(layer != NULL, "create layer");
+
+    static const char *const rows[] = {
+        "[{\"target\":\"mem_7\",\"type\":1,\"strength\":0.5000,\"created\":5,\"reason\":\"see C:\\dir\\\"},"
+        "{\"target\":\"mem_8\",\"type\":2,\"strength\":0.5000,\"created\":6,\"reason\":\"second\"},"
+        "{\"target\":\"mem_9\",\"type\":3,\"strength\":0.5000,\"created\":7}]",
+        "[{\"target\":\"mem_7\",\"type\":1,\"strength\":0.5000,\"created\":5,\"reason\":\"C:\\new\\table\"}]",
+        "[{\"target\":\"mem_7\",\"type\":1,\"strength\":0.5000,\"created\":5,\"reason\":\"C:\\dir\\\"}]",
+    };
+    static const char *const reasons[] = {"see C:\\dir\\", "C:\\new\\table", "C:\\dir\\"};
+    static const int counts[] = {3, 1, 1};
+    float *embedding = make_embedding(4);
+    ASSERT(embedding != NULL, "embedding");
+    for (int i = 0; i < 3; i++) {
+        char id[16];
+        snprintf(id, sizeof(id), "old_%d", i);
+        const char *keys[] = {"memory_id", "memory_links"};
+        const char *values[] = {id, rows[i]};
+        ASSERT(db_add_vector_with_rich_metadata(db, embedding, 8, keys, values, 2) == 0, "add row");
+        for (int rewrites = 0; rewrites < 3; rewrites++) {
+            GV_MemoryLink links[4];
+            ASSERT(memory_link_get(layer, id, links, 4) == counts[i], "every link of the old row");
+            ASSERT(link_is(&links[0], "mem_7", 1, reasons[i]), "first link");
+            ASSERT(links[0].created_at == 5 && links[0].strength == 0.5f, "time and strength");
+            ASSERT(counts[i] == 1 || link_is(&links[1], "mem_8", 2, "second"), "second link");
+            ASSERT(counts[i] == 1 || link_is(&links[2], "mem_9", 3, NULL), "third link");
+            for (int j = 0; j < counts[i]; j++) memory_link_free(&links[j]);
+            ASSERT(memory_record_access(layer, id, 1.0f) == 0, "rewrite the row");
+        }
+    }
+
+    gv_free(embedding);
+    memory_layer_destroy(layer);
+    db_close(db);
+    return 0;
+}
+
+static int test_memory_link_special_target(void) {
+    GV_Database *db = NULL;
+    GV_MemoryLayer *layer = make_layer(&db);
+    ASSERT(layer != NULL, "create layer");
+
+    float *embedding = make_embedding(5);
+    ASSERT(embedding != NULL, "embedding");
+    char *hub = memory_add(layer, "hub", embedding, NULL, NULL);
+    ASSERT(hub != NULL, "add hub");
+    static const char *const ids[] = {"C:\\new\\", "the \"best\" one"};
+    for (int i = 0; i < 2; i++) {
+        GV_MemoryMetadata meta = {.memory_id = (char *)ids[i]};
+        char *id = memory_add(layer, "spoke", embedding, &meta, NULL);
+        ASSERT(id != NULL, "add spoke");
+        gv_free(id);
+        ASSERT(memory_link_create(layer, hub, ids[i], GV_LINK_EXTENDS, 0.5f, "r") == 0, "create link");
+    }
+    GV_MemoryLink links[2];
+    ASSERT(memory_link_get(layer, hub, links, 2) == 2, "both links");
+    for (int i = 0; i < 2; i++) {
+        ASSERT(link_is(&links[i], ids[i], GV_LINK_EXTENDS, "r"), "target kept");
+        memory_link_free(&links[i]);
+    }
+
+    gv_free(embedding);
+    gv_free(hub);
+    memory_layer_destroy(layer);
+    db_close(db);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -255,6 +332,8 @@ int main(void) {
         {"memory_hnsw_delete", test_memory_hnsw_delete},
         {"memory_link_reason_round_trip", test_memory_link_reason_round_trip},
         {"memory_links_malformed", test_memory_links_malformed},
+        {"memory_link_special_target", test_memory_link_special_target},
+        {"memory_links_raw_rows", test_memory_links_raw_rows},
     };
     int n = (int)(sizeof(tests) / sizeof(tests[0]));
     int passed = 0;
