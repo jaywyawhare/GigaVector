@@ -532,13 +532,13 @@ void test_number_values(void) {
     static const char *formats[] = {"%.0f", "%.1f", "%.5f", "%.14f", "%.15f", "%.6g", "%.15g", "%.16g", "%.17g",
                                     "%.19g", "%.20f", "%.17e"};
     static const char *fixed[] = {"-0", "0.0", "-0.0", "0.000000000000001", "999999999999999", "9999999999999999",
-                                  "99999999999999.9", "9007199254740993", "0.1", "1e-7", "-1.5E+3", "123456789012345.5"};
-    int bad = 0;
+                                  "99999999999999.9", "9007199254740993", "0.1", "1e-7", "1e18446744073709551616", "1e-18446744073709551616", "1e0000000000000000000000002", "-1.5E+3", "123456789012345.5"};
+    int bad = 0, n = (int)(sizeof(fixed) / sizeof(fixed[0]));
     srand(7);
-    for (int i = 0; i < 200000 + 12; i++) {
+    for (int i = 0; i < 200000 + n; i++) {
         char text[400];
         double v = ((double)rand() / RAND_MAX - 0.5) * pow(10, rand() % 16);
-        if (i < 12) snprintf(text, sizeof(text), "%s", fixed[i]);
+        if (i < n) snprintf(text, sizeof(text), "%s", fixed[i]);
         else snprintf(text, sizeof(text), formats[i % 12], v);
         double want = strtod(text, NULL), got = 0;
         GV_JsonValue *val = gv_json_parse(text, NULL);

@@ -666,7 +666,7 @@ static size_t scan_digits(ParserState *state, uint64_t *w) {
 static bool read_number(ParserState *state, GV_JsonValue *value) {
     const char *start = state->pos;
     uint64_t w = 0, power = 0;
-    size_t whole = 1, frac = 0;
+    size_t whole = 1, frac = 0, exponent = 0;
     bool minus = *start == '-', down = false;
     state->pos += minus;
 
@@ -689,13 +689,13 @@ static bool read_number(ParserState *state, GV_JsonValue *value) {
         if (*state->pos == '+' || *state->pos == '-') {
             state->pos++;
         }
-        if (scan_digits(state, &power) == 0) return false;
+        if ((exponent = scan_digits(state, &power)) == 0) return false;
     }
 
     double num = 0.0;
     size_t digits = whole + frac;
     for (const char *p = start + minus; digits > JSON_EXACT_DIGITS && (*p == '0' || *p == '.'); p++) digits -= *p == '0';
-    bool simple = digits <= JSON_EXACT_DIGITS && frac <= 99 && power <= 99;
+    bool simple = digits <= JSON_EXACT_DIGITS && frac <= 99 && exponent <= JSON_EXACT_DIGITS && power <= 99;
     if (simple && gv_decimal(w, (int)frac + (down ? (int)power : -(int)power), &num) == 0) {
         value->data.number = minus ? -num : num;
     } else {
