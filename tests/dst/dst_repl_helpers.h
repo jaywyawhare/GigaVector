@@ -57,6 +57,14 @@ static inline int gv_dst_sim_enqueue_latest(GV_ReplSim *sim, const GV_Database *
     return rc;
 }
 
+/** @brief Number of hits, at most 8, @p db returns for @p query. */
+static inline int gv_dst_search_count(GV_Database *db, const float *query) {
+    GV_SearchResult out[8];
+    int n = db_search(db, query, 8, out, GV_DISTANCE_EUCLIDEAN);
+    if (n > 0) gv_search_results_free(out, (size_t)n);
+    return n;
+}
+
 static inline int gv_dst_catch_up_follower(GV_ReplicationManager *mgr,
                                             const GV_Database *leader,
                                             GV_Database *follower,

@@ -26,13 +26,6 @@
 #define DIM 4
 #define FOLLOWER_ID "dst-follower"
 
-static int leader_search_count(GV_Database *db, const float *query) {
-    GV_SearchResult out[8];
-    int n = db_search(db, query, 8, out, GV_DISTANCE_EUCLIDEAN);
-    if (n > 0) gv_search_results_free(out, (size_t)n);
-    return n;
-}
-
 static int test_repl_fault_seeded(void) {
     uint64_t seed = gv_dst_seed_from_env();
     size_t iters = gv_dst_iters_from_env(60);
@@ -106,8 +99,8 @@ static int test_repl_fault_seeded(void) {
             ASSERT(replication_sync_commit(mgr, 5000) == 0, "sync_commit after heal");
         }
 
-        int leader_hits = leader_search_count(leader, vec);
-        int follower_hits = leader_search_count(follower, vec);
+        int leader_hits = gv_dst_search_count(leader, vec);
+        int follower_hits = gv_dst_search_count(follower, vec);
         ASSERT(leader_hits > 0, "leader search");
         ASSERT(follower_hits == leader_hits, "follower matches leader");
     }

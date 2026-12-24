@@ -18,6 +18,7 @@
 #include "storage/wal.h"
 #include "../test_tmp.h"
 #include "dst_harness.h"
+#include "dst_repl_helpers.h"
 
 #define ASSERT(cond, msg) \
     do { \
@@ -28,13 +29,6 @@
     } while (0)
 
 #define DIM 4
-
-static int leader_search_count(GV_Database *db, const float *query) {
-    GV_SearchResult out[8];
-    int n = db_search(db, query, 8, out, GV_DISTANCE_EUCLIDEAN);
-    if (n > 0) gv_search_results_free(out, (size_t)n);
-    return n;
-}
 
 static int apply_latest_wal_to_follower(GV_Database *leader, GV_Database *follower) {
     const char *path = db_wal_path(leader);
@@ -102,8 +96,8 @@ static int test_repl_oracle_seeded(void) {
         ASSERT(apply_latest_wal_to_follower(leader, follower) == 0, "apply wal to follower");
         ASSERT(replication_sync_commit(mgr, 500) == 0, "sync_commit");
 
-        int leader_hits = leader_search_count(leader, vec);
-        int follower_hits = leader_search_count(follower, vec);
+        int leader_hits = gv_dst_search_count(leader, vec);
+        int follower_hits = gv_dst_search_count(follower, vec);
         ASSERT(leader_hits > 0, "leader search finds inserted vector");
         ASSERT(follower_hits == leader_hits, "follower matches leader search count");
     }

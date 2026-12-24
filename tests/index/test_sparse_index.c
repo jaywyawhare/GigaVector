@@ -3,6 +3,7 @@
 #include <string.h>
 #include <math.h>
 
+#include "core/utils.h"
 #include "index/sparse_index.h"
 #include "storage/sparse_vector.h"
 
@@ -157,6 +158,194 @@ static int test_sparse_index_dot_vs_cosine(void) {
     return 0;
 }
 
+#define RD 220
+#define RN 5200
+#define RNNZ 24
+#define RK 70
+
+/** One row of the plain model: repeated dimensions already added up. */
+typedef struct {
+    int live, n;
+    uint32_t dim[RNNZ];
+    float val[RNNZ];
+    double len, norm;
+} Row;
+
+typedef struct {
+    float dist;
+    size_t id;
+} Hit;
+
+static uint32_t g_rng = 4711;
+static uint32_t rnd(uint32_t n) { return gv_xorshift32(&g_rng) % n; }
+
+/** Values repeat a lot so that many scores tie; @p mode 1 adds negative ones, 2 shuffled and repeated dimensions. */
+static GV_SparseVector *make_row(Row *r, int mode) {
+    uint32_t dim[RNNZ + 1];
+    float val[RNNZ + 1];
+    int n = 0, want = (int)rnd(RNNZ);
+    memset(r, 0, sizeof(*r));
+    for (uint32_t d = rnd(4); d < RD && n < want; d += 1 + rnd(1 + d / 3)) {
+        dim[n] = d;
+        val[n] = (float)(1 + rnd(6)) * 0.37f;
+        if (mode == 1 && rnd(4) == 0) val[n] = -val[n];
+        n++;
+    }
+    for (int i = 0; i < n; i++) {
+        r->dim[i] = dim[i];
+        r->val[i] = val[i];
+    }
+    r->n = n;
+    if (mode == 2 && n > 1) {
+        dim[n] = dim[0];
+        val[n++] = 0.25f;
+        r->val[0] += 0.25f;
+        for (int i = n - 1; i > 0; i--) {
+            int j = (int)rnd((uint32_t)i + 1);
+            uint32_t d = dim[i];
+            float v = val[i];
+            dim[i] = dim[j], val[i] = val[j];
+            dim[j] = d, val[j] = v;
+        }
+    }
+    for (int i = 0; i < r->n; i++) {
+        r->len += (double)r->val[i];
+        r->norm += (double)r->val[i] * (double)r->val[i];
+    }
+    r->len = r->len > 0.0 ? r->len : 0.0;
+    r->norm = sqrt(r->norm);
+    r->live = 1;
+    return sparse_vector_create(RD, dim, val, (size_t)n);
+}
+
+static int hit_cmp(const void *a, const void *b) {
+    const Hit *x = a, *y = b;
+    return x->dist != y->dist ? (x->dist > y->dist ? 1 : -1) : (x->id > y->id) - (x->id < y->id);
+}
+
+/** @brief Score every row in query order, as the index did before it skipped anything. */
+static size_t model_search(const Row *rows, size_t n, const GV_SparseVector *q, int bm25, int cosine, Hit *out) {
+    double df[RD] = {0}, live = 0, total = 0, qnorm = 0;
+    size_t hits = 0;
+    for (size_t r = 0; r < n; r++) {
+        if (!rows[r].live) continue;
+        live++;
+        total += rows[r].len;
+        for (int i = 0; i < rows[r].n; i++) df[rows[r].dim[i]]++;
+    }
+    double avgdl = live > 0 && total / live > 0 ? total / live : 1.0;
+    for (size_t t = 0; t < q->nnz; t++) qnorm += (double)q->entries[t].value * (double)q->entries[t].value;
+    qnorm = sqrt(qnorm);
+    for (size_t r = 0; r < n; r++) {
+        float s = 0.0f;
+        int seen = 0;
+        for (size_t t = 0; rows[r].live && t < q->nnz; t++) {
+            uint32_t d = q->entries[t].index;
+            for (int i = 0; i < rows[r].n; i++) {
+                if (rows[r].dim[i] != d) continue;
+                if (bm25) {
+                    double tf = (double)rows[r].val[i], dl = rows[r].len > 0 ? rows[r].len : avgdl;
+                    double idf = log((live - df[d] + 0.5) / (df[d] + 0.5) + 1.0);
+                    double den = tf + 1.5 * (1.0 - 0.75 + 0.75 * dl / avgdl);
+                    if (den <= 0) continue;
+                    s += (float)((double)q->entries[t].value * idf * (tf * 2.5 / den));
+                } else {
+                    s += q->entries[t].value * rows[r].val[i];
+                }
+                seen = 1;
+            }
+        }
+        if (!seen) continue;
+        double den = qnorm * rows[r].norm;
+        out[hits].dist = !cosine ? -s : den > 0 ? (float)(1.0 - (double)s / den) : 1.0f;
+        out[hits++].id = r;
+    }
+    qsort(out, hits, sizeof(*out), hit_cmp);
+    return hits;
+}
+
+static int same_as_model(const GV_SparseIndex *idx, const Row *rows, size_t n, int bm25, int neg_query) {
+    static Hit want[RN];
+    static GV_SearchResult got[RK];
+    for (int t = 0; t < 40; t++) {
+        Row unused;
+        GV_SparseVector *q = make_row(&unused, neg_query && t % 3 == 0 ? 1 : 0);
+        int cosine = t % 4 == 3;
+        size_t k = t % 5 == 0 ? 1 : t % 5 == 1 ? RK : 10;
+        size_t w = model_search(rows, n, q, bm25 && !cosine, cosine, want);
+        int g = sparse_index_search(idx, q, k, got, cosine ? GV_DISTANCE_COSINE : GV_DISTANCE_DOT_PRODUCT);
+        if (w > k) w = k;
+        ASSERT(g == (int)w, "same number of hits as the model");
+        for (int i = 0; i < g; i++) {
+            if (got[i].id != want[i].id || got[i].distance != want[i].dist)
+                fprintf(stderr, "query %d hit %d: %zu %.9g, want %zu %.9g\n", t, i, got[i].id, (double)got[i].distance,
+                        want[i].id, (double)want[i].dist);
+            ASSERT(got[i].id == want[i].id && got[i].distance == want[i].dist, "same hits as the model");
+            sparse_vector_destroy((GV_SparseVector *)got[i].sparse_vector);
+        }
+        sparse_vector_destroy(q);
+    }
+    return 0;
+}
+
+/** @brief The pruned search returns exactly what scoring every row does, through writes and a reload. */
+static int random_model(int mode, int bm25) {
+    static Row rows[RN];
+    GV_SparseIndex *idx = sparse_index_create(RD);
+    ASSERT(idx != NULL, "create");
+    sparse_index_set_bm25(idx, bm25);
+    for (size_t i = 0; i < RN; i++) ASSERT(sparse_index_add(idx, make_row(&rows[i], mode)) == 0, "add");
+    ASSERT(same_as_model(idx, rows, RN, bm25, 1) == 0, "after adding");
+    for (int i = 0; i < 1500; i++) {
+        size_t r = rnd(RN);
+        if (!rows[r].live) {
+            ASSERT(sparse_index_delete(idx, r) == -1, "deleted once");
+        } else if (i % 3 == 0) {
+            rows[r].live = 0;
+            ASSERT(sparse_index_delete(idx, r) == 0, "delete");
+        } else {
+            ASSERT(sparse_index_update(idx, r, make_row(&rows[r], mode)) == 0, "update");
+        }
+    }
+    ASSERT(same_as_model(idx, rows, RN, bm25, 1) == 0, "after updates and deletes");
+    FILE *f = tmpfile();
+    GV_SparseIndex *back = NULL;
+    ASSERT(f && sparse_index_save(idx, f, 5) == 0 && fseek(f, 0, SEEK_SET) == 0 &&
+           sparse_index_load(&back, f, RD, sparse_index_slot_count(idx), 5) == 0, "save and load");
+    fclose(f);
+    sparse_index_set_bm25(back, bm25);
+    ASSERT(same_as_model(back, rows, RN, bm25, 1) == 0, "after loading");
+    for (size_t r = 0; r < RN; r++)
+        if (rows[r].live) ASSERT(sparse_index_delete(back, r) == 0, "empty it");
+    memset(rows, 0, sizeof(rows));
+    ASSERT(same_as_model(back, rows, RN, bm25, 1) == 0, "nothing left");
+    sparse_index_destroy(back);
+    sparse_index_destroy(idx);
+    return 0;
+}
+
+static int test_model_bm25(void) { return random_model(0, 1); }
+static int test_model_dot(void) { return random_model(0, 0); }
+static int test_model_negative_bm25(void) { return random_model(1, 1); }
+static int test_model_negative_dot(void) { return random_model(1, 0); }
+static int test_model_unordered(void) { return random_model(2, 1); }
+
+/** @brief Values that are not numbers must not crash the search or hide the other rows. */
+static int test_not_finite(void) {
+    GV_SparseIndex *idx = make_two_vector_index();
+    uint32_t d[2] = {1, 5};
+    float bad[2] = {NAN, INFINITY}, one[2] = {1.0f, 1.0f};
+    ASSERT(idx && sparse_index_add(idx, sparse_vector_create(10, d, bad, 2)) == 0, "add");
+    GV_SparseVector *q = sparse_vector_create(10, d, one, 2);
+    GV_SearchResult r[3];
+    int n = sparse_index_search(idx, q, 3, r, GV_DISTANCE_DOT_PRODUCT);
+    ASSERT(n == 3, "all rows");
+    for (int i = 0; i < n; i++) sparse_vector_destroy((GV_SparseVector *)r[i].sparse_vector);
+    sparse_vector_destroy(q);
+    sparse_index_destroy(idx);
+    return 0;
+}
+
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 int main(void) {
@@ -171,11 +360,18 @@ int main(void) {
         {"sparse_index_delete_oob", test_sparse_index_delete_oob},
         {"sparse_index_search_owned_copy", test_sparse_index_search_owned_copy},
         {"sparse_index_dot_vs_cosine", test_sparse_index_dot_vs_cosine},
+        {"model_bm25", test_model_bm25},
+        {"model_dot", test_model_dot},
+        {"model_negative_bm25", test_model_negative_bm25},
+        {"model_negative_dot", test_model_negative_dot},
+        {"model_unordered", test_model_unordered},
+        {"not_finite", test_not_finite},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;
     for (int i = 0; i < n; i++) {
         if (tests[i].fn() == 0) passed++;
+        else fprintf(stderr, "FAILED %s\n", tests[i].name);
     }
     printf("%d/%d tests passed\n", passed, n);
     return (passed == n) ? 0 : 1;
