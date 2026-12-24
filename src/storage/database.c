@@ -1175,8 +1175,7 @@ static int db_stored_shape(const char *filepath, size_t *dimension, GV_IndexType
     int saved = in != NULL && fgetc(in) != EOF;
     int rc = -1;
     if (saved) {
-        rewind(in);
-        rc = db_read_shape(in, filepath, &dim, &count, &version, &gen, &type);
+        if (fseek(in, 0, SEEK_SET) == 0) rc = db_read_shape(in, filepath, &dim, &count, &version, &gen, &type);
     } else {
         char sealed[4200];
         char *wal = db_build_wal_path(filepath);
