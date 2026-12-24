@@ -2681,6 +2681,32 @@ def _copy_memory_result(c_result_ptr: CData) -> Optional[MemoryResult]:
         return None
 
 
+def _take_memory_results(c_results: CData, count: int) -> list[MemoryResult]:
+    """Copy ``count`` results and free the C ones; a result that cannot be copied is left out."""
+    results = []
+    for i in range(count):
+        result = _copy_memory_result(c_results + i)
+        if result:
+            results.append(result)
+        lib.gv_memory_result_free(c_results + i)
+    return results
+
+
+def _take_memory_ids(ids: CData, count: int, embeddings: CData) -> list[str]:
+    """Copy the ids of an extraction and free what it returned."""
+    if ids == ffi.NULL:
+        return []
+    memory_ids = []
+    for i in range(count):
+        if ids[i] != ffi.NULL:
+            memory_ids.append(ffi.string(ids[i]).decode("utf-8"))
+            lib.gv_free(ids[i])
+    lib.gv_free(ids)
+    if embeddings != ffi.NULL:
+        lib.gv_free(embeddings)
+    return memory_ids
+
+
 @_guard_methods()
 class MemoryLayer(_Closeable, handle="_layer", free="gv_memory_layer_destroy"):
     """Memory layer for semantic memory storage and retrieval."""
@@ -2800,21 +2826,7 @@ class MemoryLayer(_Closeable, handle="_layer", free="gv_memory_layer_destroy"):
             self._layer, conversation.encode(), conv_id_bytes, embeddings_ptr, count_ptr
         )
         
-        if memory_ids_ptr == ffi.NULL:
-            return []
-        
-        count = int(count_ptr[0])
-        memory_ids = []
-        for i in range(count):
-            if memory_ids_ptr[i] != ffi.NULL:
-                memory_ids.append(ffi.string(memory_ids_ptr[i]).decode("utf-8"))
-                lib.gv_free(memory_ids_ptr[i])
-        
-        lib.gv_free(memory_ids_ptr)
-        if embeddings_ptr[0] != ffi.NULL:
-            lib.gv_free(embeddings_ptr[0])
-        
-        return memory_ids
+        return _take_memory_ids(memory_ids_ptr, count_ptr[0], embeddings_ptr[0])
     
     def extract_from_text(self, text: str, source: Optional[str] = None) -> list[str]:
         source_bytes = source.encode() if source else ffi.NULL
@@ -2825,21 +2837,7 @@ class MemoryLayer(_Closeable, handle="_layer", free="gv_memory_layer_destroy"):
             self._layer, text.encode(), source_bytes, embeddings_ptr, count_ptr
         )
         
-        if memory_ids_ptr == ffi.NULL:
-            return []
-        
-        count = int(count_ptr[0])
-        memory_ids = []
-        for i in range(count):
-            if memory_ids_ptr[i] != ffi.NULL:
-                memory_ids.append(ffi.string(memory_ids_ptr[i]).decode("utf-8"))
-                lib.gv_free(memory_ids_ptr[i])
-        
-        lib.gv_free(memory_ids_ptr)
-        if embeddings_ptr[0] != ffi.NULL:
-            lib.gv_free(embeddings_ptr[0])
-        
-        return memory_ids
+        return _take_memory_ids(memory_ids_ptr, count_ptr[0], embeddings_ptr[0])
     
     def consolidate(self, threshold: Optional[float] = None, strategy: Optional[ConsolidationStrategy] = None) -> int:
         actual_threshold = threshold if threshold is not None else -1.0
@@ -2862,14 +2860,7 @@ class MemoryLayer(_Closeable, handle="_layer", free="gv_memory_layer_destroy"):
         if count < 0:
             raise RuntimeError("Failed to search memories")
         
-        results = []
-        for i in range(count):
-            result = _copy_memory_result(c_results + i)
-            if result:
-                results.append(result)
-            lib.gv_memory_result_free(c_results + i)
-        
-        return results
+        return _take_memory_results(c_results, count)
 
     def search_advanced(
         self,
@@ -2915,13 +2906,7 @@ class MemoryLayer(_Closeable, handle="_layer", free="gv_memory_layer_destroy"):
         )
         if count < 0:
             raise RuntimeError("Failed to search memories (advanced)")
-        results: list[MemoryResult] = []
-        for i in range(count):
-            result = _copy_memory_result(c_results + i)
-            if result:
-                results.append(result)
-            lib.gv_memory_result_free(c_results + i)
-        return results
+        return _take_memory_results(c_results, count)
     
     def get(self, memory_id: str) -> Optional[MemoryResult]:
         c_result = ffi.new("GV_MemoryResult *")
@@ -3188,6 +3173,17 @@ class ContextGraphConfig:
         return c_config
 
 
+def _take_graph_results(c_results: CData, count: int) -> list[GraphQueryResult]:
+    """Copy ``count`` results and free the C ones."""
+    results = []
+    for i in range(count):
+        c = c_results[i]
+        results.append(GraphQueryResult(source_name=_str(c.source_name), relationship_type=_str(c.relationship_type),
+                                        destination_name=_str(c.destination_name), similarity=c.similarity))
+        lib.gv_graph_query_result_free(c_results + i)
+    return results
+
+
 class ContextGraph(_Closeable, handle="_graph", free="gv_context_graph_destroy"):
     """Context graph for entity and relationship extraction and querying."""
 
@@ -3440,18 +3436,7 @@ class ContextGraph(_Closeable, handle="_graph", free="gv_context_graph_destroy")
         if count < 0:
             raise RuntimeError("Failed to search graph")
         
-        results = []
-        for i in range(count):
-            result = GraphQueryResult(
-                source_name=_str(c_results[i].source_name),
-                relationship_type=_str(c_results[i].relationship_type),
-                destination_name=_str(c_results[i].destination_name),
-                similarity=c_results[i].similarity,
-            )
-            results.append(result)
-            lib.gv_graph_query_result_free(c_results + i)
-        
-        return results
+        return _take_graph_results(c_results, count)
 
     
     def get_related(self, entity_id: str, max_depth: int = 3, max_results: int = 10) -> list[GraphQueryResult]:
@@ -3474,18 +3459,7 @@ class ContextGraph(_Closeable, handle="_graph", free="gv_context_graph_destroy")
         if count < 0:
             raise RuntimeError("Failed to get related entities")
 
-        results = []
-        for i in range(count):
-            result = GraphQueryResult(
-                source_name=_str(c_results[i].source_name),
-                relationship_type=_str(c_results[i].relationship_type),
-                destination_name=_str(c_results[i].destination_name),
-                similarity=c_results[i].similarity,
-            )
-            results.append(result)
-            lib.gv_graph_query_result_free(c_results + i)
-
-        return results
+        return _take_graph_results(c_results, count)
 
 
 class GPUDistanceMetric(IntEnum):
@@ -8917,6 +8891,21 @@ class CypherResult:
         return len(self.rows)
 
 
+def _take_triples(out: CData, n: int) -> list[KGTriple]:
+    """Copy ``n`` triples and free the C ones."""
+    triples = [KGTriple(subject_id=t.subject_id, subject_name=_str(t.subject_name), predicate=_str(t.predicate),
+                        object_id=t.object_id, object_name=_str(t.object_name), score=t.score)
+               for t in out[0:n]]
+    lib.gv_kg_free_triples(out, n)
+    return triples
+
+
+def _copy_link_predictions(out: CData, n: int) -> list[KGLinkPrediction]:
+    return [KGLinkPrediction(entity_a=p.entity_a, entity_b=p.entity_b,
+                             predicted_predicate=_str(p.predicted_predicate), confidence=p.confidence)
+            for p in out[0:n]]
+
+
 def _take_kg_results(out: CData, n: int) -> List[KGSearchResult]:
     """Copy C search results and free them."""
     results = [KGSearchResult(entity_id=r.entity_id, name=_str(r.name), type=_str(r.type), similarity=r.similarity)
@@ -9080,19 +9069,7 @@ class KnowledgeGraph(_Closeable, handle="_kg", free="gv_kg_destroy"):
         n = lib.gv_kg_query_triples_by_chunk(self._kg, chunk_id.encode(), out, max_count)
         if n < 0:
             raise RuntimeError("Failed to query triples by chunk")
-        triples = [
-            KGTriple(
-                subject_id=out[i].subject_id,
-                subject_name=_str(out[i].subject_name),
-                predicate=_str(out[i].predicate),
-                object_id=out[i].object_id,
-                object_name=_str(out[i].object_name),
-                score=out[i].score,
-            )
-            for i in range(n)
-        ]
-        lib.gv_kg_free_triples(out, n)
-        return triples
+        return _take_triples(out, n)
 
     def remove_relations_by_chunk(self, chunk_id: str) -> int:
         n = lib.gv_kg_remove_relations_by_chunk(self._kg, chunk_id.encode())
@@ -9119,19 +9096,7 @@ class KnowledgeGraph(_Closeable, handle="_kg", free="gv_kg_destroy"):
                                      radius, out, max_count)
         if n < 0:
             raise RuntimeError("Failed to expand context")
-        triples = [
-            KGTriple(
-                subject_id=out[i].subject_id,
-                subject_name=_str(out[i].subject_name),
-                predicate=_str(out[i].predicate),
-                object_id=out[i].object_id,
-                object_name=_str(out[i].object_name),
-                score=out[i].score,
-            )
-            for i in range(n)
-        ]
-        lib.gv_kg_free_triples(out, n)
-        return triples
+        return _take_triples(out, n)
 
     def remove_entity_prop(self, entity_id: int, key: str) -> None:
         if lib.gv_kg_remove_entity_prop(self._kg, entity_id, key.encode()) != 0:
@@ -9169,19 +9134,7 @@ class KnowledgeGraph(_Closeable, handle="_kg", free="gv_kg_destroy"):
         n = lib.gv_kg_query_triples(self._kg, c_subj, c_pred, c_obj, out, max_count)
         if n < 0:
             raise RuntimeError("Failed to query triples")
-        results = []
-        for i in range(n):
-            t = out[i]
-            results.append(KGTriple(
-                subject_id=t.subject_id,
-                subject_name=_str(t.subject_name),
-                predicate=_str(t.predicate),
-                object_id=t.object_id,
-                object_name=_str(t.object_name),
-                score=t.score,
-            ))
-        lib.gv_kg_free_triples(out, n)
-        return results
+        return _take_triples(out, n)
 
     def search_similar(self, query_embedding: List[float], k: int = 10) -> List[KGSearchResult]:
         c_emb = ffi.new("float[]", query_embedding)
@@ -9232,15 +9185,7 @@ class KnowledgeGraph(_Closeable, handle="_kg", free="gv_kg_destroy"):
         n = lib.gv_kg_find_duplicates(self._kg, threshold, out, max_count)
         if n < 0:
             raise RuntimeError("Failed to find duplicates")
-        results = []
-        for i in range(n):
-            p = out[i]
-            results.append(KGLinkPrediction(
-                entity_a=p.entity_a, entity_b=p.entity_b,
-                predicted_predicate=_str(p.predicted_predicate),
-                confidence=p.confidence,
-            ))
-        return results
+        return _copy_link_predictions(out, n)
 
     def merge_entities(self, keep_id: int, merge_id: int) -> None:
         if lib.gv_kg_merge_entities(self._kg, keep_id, merge_id) != 0:
@@ -9251,15 +9196,7 @@ class KnowledgeGraph(_Closeable, handle="_kg", free="gv_kg_destroy"):
         n = lib.gv_kg_predict_links(self._kg, entity_id, k, out)
         if n < 0:
             raise RuntimeError("Failed to predict links")
-        results = []
-        for i in range(n):
-            p = out[i]
-            results.append(KGLinkPrediction(
-                entity_a=p.entity_a, entity_b=p.entity_b,
-                predicted_predicate=_str(p.predicted_predicate),
-                confidence=p.confidence,
-            ))
-        return results
+        return _copy_link_predictions(out, n)
 
     def get_neighbors(self, entity_id: int, max_count: int = 1024) -> List[int]:
         out = ffi.new("uint64_t[]", max_count)
