@@ -204,8 +204,8 @@ int diskann_save(const GV_DiskANNIndex *index, const char *filepath);
 /** @brief Write what diskann_save() stores, without syncing the vector file, to @p out; 0 or -1. */
 int diskann_write(const GV_DiskANNIndex *index, FILE *out);
 
-/** @brief Rewrite the stored vector of node @p id; -1 also when its delete flag is not @p deleted. */
-int diskann_restore_vector(GV_DiskANNIndex *index, size_t id, const float *data, int deleted);
+/** @brief Rewrite the stored vector of node @p id; -1 also when the dimension or its delete flag differs. */
+int diskann_restore_vector(GV_DiskANNIndex *index, size_t id, const float *data, size_t dimension, int deleted);
 
 /** @brief 1 when the index navigates by trained codes, as every built one with enough rows does. */
 int diskann_is_quantized(const GV_DiskANNIndex *index);

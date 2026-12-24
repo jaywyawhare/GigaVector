@@ -242,6 +242,22 @@ static int test_db_diskann_graph_kept(void) {
     db_close(db);
     ASSERT(opens(path, 0, 2 * ROWS + 40, 0) == 0, "a graph that more than doubled is built again");
     remove_db(path);
+
+    ASSERT(make_saved(path, 0, 10) == 0, "setup");
+    for (size_t part = 0; part < 2; part++) {
+        size_t from = part * 200, to = part == 0 ? 200 : ROWS + 10;
+        db = db_open(path, DIM, GV_INDEX_TYPE_DISKANN);
+        ASSERT(db != NULL && db->diskann_built == ROWS && db->diskann_moved == (part == 0 ? 0 : 199), "a few updates keep the graph");
+        for (size_t i = from; i < to; i++) {
+            float x[DIM];
+            row(x, i, 3);
+            ASSERT(i == 26 || db_update_vector(db, i, x, DIM) == 0, "update");
+        }
+        ASSERT(db_save(db, NULL) == 0, "save");
+        db_close(db);
+    }
+    ASSERT(opens(path, 3, ROWS + 10, 0) == 0, "a graph whose rows were rewritten is built again");
+    remove_db(path);
     return 0;
 }
 

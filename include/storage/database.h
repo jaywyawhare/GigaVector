@@ -104,6 +104,7 @@ typedef struct GV_Database {
     GV_KDNode *root;
     void *hnsw_index;
     size_t diskann_built;       /**< Rows the DiskANN graph was last built from in one go. */
+    size_t diskann_moved;       /**< Vectors rewritten since then. */
     char *filepath;
     char *wal_path;
     GV_WAL *wal;

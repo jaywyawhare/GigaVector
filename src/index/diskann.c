@@ -2722,10 +2722,10 @@ int diskann_write(const GV_DiskANNIndex *index, FILE *out) {
     return rc;
 }
 
-int diskann_restore_vector(GV_DiskANNIndex *index, size_t id, const float *data, int deleted) {
+int diskann_restore_vector(GV_DiskANNIndex *index, size_t id, const float *data, size_t dimension, int deleted) {
     if (!index || !data) return -1;
     diskann_lock(index);
-    int rc = id < index->count && index->nodes[id].deleted == (deleted != 0)
+    int rc = dimension == index->dimension && id < index->count && index->nodes[id].deleted == (deleted != 0)
                  ? diskann_disk_write_vector(index, id, data) : -1;
     diskann_unlock(index);
     return rc;

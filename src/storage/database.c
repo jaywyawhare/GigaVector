@@ -197,6 +197,7 @@ static int db_diskann_rebuild_from_soa(GV_Database *db)
             if (soa_storage_is_deleted(db->soa_storage, i) == 1) diskann_delete(idx, i);
         }
         db->diskann_built = n;
+        db->diskann_moved = 0;
         return 0;
     }
 
@@ -213,7 +214,7 @@ static int db_diskann_rebuild_from_soa(GV_Database *db)
 
 #define DB_GRAPH_MAGIC 0x47414447u    /**< "GDAG" */
 #define DB_GRAPH_VERSION 1u          /**< Bump when a new build makes better graphs than a stored one. */
-#define DB_GRAPH_TRAILER 44u
+#define DB_GRAPH_TRAILER 52u
 
 /** @brief Path of the saved graph of the DiskANN database at @p filepath; 0 or -1. */
 static int db_diskann_graph_path(const char *filepath, char *out, size_t cap)
@@ -221,10 +222,10 @@ static int db_diskann_graph_path(const char *filepath, char *out, size_t cap)
     return snprintf(out, cap, "%s.diskann.index", filepath) < (int)cap ? 0 : -1;
 }
 
-/** @brief 1 when the graph is close enough to a fresh build for the next open to keep it. */
-static int db_diskann_worth_keeping(const GV_Database *db, size_t rows)
+/** @brief 1 when at most a quarter of the @p built rows were added or @p moved since, so the graph is still a good one. */
+static int db_diskann_worth_keeping(size_t rows, uint64_t built, uint64_t moved)
 {
-    return diskann_is_quantized((const GV_DiskANNIndex *)db->hnsw_index) && rows / 2 <= db->diskann_built;
+    return rows >= built && moved <= built / 4 && rows - built <= built / 4 - moved;
 }
 
 /** @brief Checksum of every stored vector in row order; 0 or -1. */
@@ -248,7 +249,8 @@ int db_diskann_graph_begin(const GV_Database *db, uint64_t gen, GV_AtomicFile *a
     size_t rows = db->soa_storage != NULL ? soa_storage_count(db->soa_storage) : 0;
     af->fp = NULL;
     if (db->index_type != GV_INDEX_TYPE_DISKANN || db->filepath == NULL || db->hnsw_index == NULL || rows == 0 ||
-        !db_diskann_worth_keeping(db, rows) || db_diskann_rows_crc(db, &rows_crc) != 0 ||
+        !diskann_is_quantized((const GV_DiskANNIndex *)db->hnsw_index) ||
+        !db_diskann_worth_keeping(rows, db->diskann_built, db->diskann_moved) || db_diskann_rows_crc(db, &rows_crc) != 0 ||
         db_diskann_graph_path(db->filepath, path, sizeof(path)) != 0 || gv_atomic_open(af, path) == NULL)
         return -1;
     gv_put_u32(t, DB_GRAPH_MAGIC);
@@ -258,7 +260,8 @@ int db_diskann_graph_begin(const GV_Database *db, uint64_t gen, GV_AtomicFile *a
     gv_put_u64(t + 24, db->diskann_built);
     gv_put_u32(t + 32, (uint32_t)db->dimension);
     gv_put_u32(t + 36, rows_crc);
-    if (diskann_write((const GV_DiskANNIndex *)db->hnsw_index, af->fp) == 0 && fwrite(t, 1, 40, af->fp) == 40) return 0;
+    gv_put_u64(t + 40, db->diskann_moved);
+    if (diskann_write((const GV_DiskANNIndex *)db->hnsw_index, af->fp) == 0 && fwrite(t, 1, 48, af->fp) == 48) return 0;
     gv_atomic_abort(af);
     return -1;
 }
@@ -266,7 +269,9 @@ int db_diskann_graph_begin(const GV_Database *db, uint64_t gen, GV_AtomicFile *a
 int db_diskann_graph_commit(GV_AtomicFile *af)
 {
     if (af->fp == NULL) return -1;
-    if (fclose(af->fp) != 0) {
+    FILE *f = af->fp;
+    af->fp = NULL;
+    if (fclose(f) != 0) {
         (void)remove(af->tmp_path);
         return -1;
     }
@@ -283,7 +288,7 @@ int db_diskann_graph_commit(GV_AtomicFile *af)
 }
 
 /** @brief 1 when the saved graph at @p path is intact and was taken from exactly the loaded rows. */
-static int db_diskann_graph_matches(const GV_Database *db, const char *path, uint64_t *built)
+static int db_diskann_graph_matches(const GV_Database *db, const char *path, uint64_t *built, uint64_t *moved)
 {
     uint8_t buf[65536], t[DB_GRAPH_TRAILER];
     FILE *f = fopen(path, "rb");
@@ -302,8 +307,9 @@ static int db_diskann_graph_matches(const GV_Database *db, const char *path, uin
         left -= n;
     }
     fclose(f);
-    if (!ok || gv_crc32_finish(crc) != gv_get_u32(t + 40)) return 0;
+    if (!ok || gv_crc32_finish(crc) != gv_get_u32(t + 48)) return 0;
     *built = gv_get_u64(t + 24);
+    *moved = gv_get_u64(t + 40);
     return db_diskann_rows_crc(db, &crc) == 0 && crc == gv_get_u32(t + 36);
 }
 
@@ -312,18 +318,21 @@ static int db_diskann_load_graph(GV_Database *db)
 {
     char path[1100], data_path[1024];
     GV_DiskANNConfig cfg;
-    uint64_t built = 0;
+    uint64_t built = 0, moved = 0;
     size_t n = soa_storage_count(db->soa_storage);
     if (db->filepath == NULL || n == 0 || db_diskann_graph_path(db->filepath, path, sizeof(path)) != 0 ||
         db_diskann_config(&cfg, db->filepath, data_path, sizeof(data_path)) != 0 ||
-        !db_diskann_graph_matches(db, path, &built) || n / 2 > built)
+        !db_diskann_graph_matches(db, path, &built, &moved) || !db_diskann_worth_keeping(n, built, moved))
         return -1;
     GV_DiskANNIndex *idx = diskann_load(path, &cfg);
     int rc = idx != NULL ? 0 : -1;
+    size_t live = 0;
     for (size_t i = 0; rc == 0 && i < n; i++) {
-        rc = diskann_restore_vector(idx, i, soa_storage_get_data(db->soa_storage, i),
-                                    soa_storage_is_deleted(db->soa_storage, i) == 1);
+        int deleted = soa_storage_is_deleted(db->soa_storage, i) == 1;
+        live += !deleted;
+        rc = diskann_restore_vector(idx, i, soa_storage_get_data(db->soa_storage, i), db->dimension, deleted);
     }
+    if (rc == 0 && diskann_count(idx) != live) rc = -1;
     if (rc != 0) {
         GV_LOG_WARN("db_open: the graph in '%s' does not fit the rows - building it again", path);
         diskann_destroy(idx);
@@ -331,6 +340,7 @@ static int db_diskann_load_graph(GV_Database *db)
     }
     db->hnsw_index = idx;
     db->diskann_built = (size_t)built;
+    db->diskann_moved = (size_t)moved;
     return 0;
 }
 

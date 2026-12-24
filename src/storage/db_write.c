@@ -1042,6 +1042,7 @@ int db_index_update(GV_Database *db, size_t vector_index, const float *new_data,
         case GV_INDEX_TYPE_DISKANN: {
             int st = soa_storage_update_data(db->soa_storage, vector_index, new_data);
             if (st != 0) return st;
+            db->diskann_moved++;
             return diskann_update((GV_DiskANNIndex *)db->hnsw_index, vector_index,
                                   soa_storage_get_data(db->soa_storage, vector_index), dimension);
         }

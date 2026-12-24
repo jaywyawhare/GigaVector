@@ -230,7 +230,7 @@ static int write_manifest(const char *db_filepath, size_t dimension,
 /** @brief Remove the database, WAL, lock and manifest files of a namespace. */
 static void remove_namespace_files(const char *db_filepath) {
     if (!db_filepath) return;
-    static const char *const suffixes[] = {"", ".lock"};
+    static const char *const suffixes[] = {"", ".lock", ".diskann", ".diskann.graph", ".diskann.index"};
     (void)db_remove_sidecars(db_filepath);
     char path[4096];
     for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {

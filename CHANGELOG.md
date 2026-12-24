@@ -31,7 +31,8 @@ commit-level history before it, see `git log`.
 - A single write to an IVFDisk database syncs the log only. The postings are synced together at a save, at a close and
   after 512 writes; after a crash the log restores the rest.
 - A DiskANN database keeps its graph in `<file>.diskann.index` and opens with it. The graph is built again when the file
-  is missing, damaged or of other rows, and once the rows have more than doubled since the last build.
+  is missing, damaged or of other rows, and once more than a quarter of its rows were added or rewritten since the last
+  build.
 
 ### Maintenance beside traffic
 
