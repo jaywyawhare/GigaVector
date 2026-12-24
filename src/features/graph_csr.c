@@ -1,9 +1,5 @@
-/**
- * graph_csr.c - "GraphBLAS-lite" CSR adjacency matrix + sparse linear-algebra
- * kernels. Zero external dependencies; kernels use restrict + simple loops so
- * the compiler auto-vectorizes the inner accumulations at -O3 (and -mavx2 when
- * the build enables SIMD_FLAGS).
- */
+/** @file graph_csr.c
+ *  @brief CSR adjacency matrices over dense node indices and their sparse linear-algebra kernels. */
 #include "features/graph_csr.h"
 #include "features/graph_algos.h"
 #include "features/graph_db_internal.h"
@@ -53,37 +49,27 @@ void gv_csr_free(GV_CSR *m) {
 
 typedef void (*csr_nb_cb)(void *user, uint32_t j, float w);
 
-static int csr_visit(const GV_GraphDB *g, const GV_GAContext *ctx,
-                     uint64_t node_id, GV_CSRDir dir, int weighted,
-                     csr_nb_cb cb, void *user) {
-    (void)g;
-    const GV_GraphNode *n = gv_ga_node(ctx, node_id);
-    if (!n) return -1;
+static void csr_visit(const GV_GAContext *ctx, uint64_t node_id, GV_CSRDir dir, int weighted,
+                      csr_nb_cb cb, void *user) {
+    GV_GdbAdj n_adj;
+    const GV_GdbAdj *n = gv_ga_adj(ctx, node_id, &n_adj);
+    if (!n) return;
     if (dir == GV_CSR_OUT || dir == GV_CSR_UNDIRECTED) {
         for (size_t e = 0; e < n->out_count; e++) {
-            size_t j = gv_ga_index(ctx, n->out_edges[e].neighbor_id);
+            size_t j = gv_ga_index(ctx, n->out[e].neighbor_id);
             if (j == (size_t)-1) continue;
-            float w = 1.0f;
-            if (weighted) {
-                const GV_GraphEdge *ed = gv_ga_edge(ctx, n->out_edges[e].edge_id);
-                w = ed ? ed->weight : 1.0f;
-            }
+            float w = weighted ? (float)gv_ga_weight(ctx, n, 0, e) : 1.0f;
             cb(user, (uint32_t)j, w);
         }
     }
     if (dir == GV_CSR_IN || dir == GV_CSR_UNDIRECTED) {
         for (size_t e = 0; e < n->in_count; e++) {
-            size_t j = gv_ga_index(ctx, n->in_edges[e].neighbor_id);
+            size_t j = gv_ga_index(ctx, n->in[e].neighbor_id);
             if (j == (size_t)-1) continue;
-            float w = 1.0f;
-            if (weighted) {
-                const GV_GraphEdge *ed = gv_ga_edge(ctx, n->in_edges[e].edge_id);
-                w = ed ? ed->weight : 1.0f;
-            }
+            float w = weighted ? (float)gv_ga_weight(ctx, n, 1, e) : 1.0f;
             cb(user, (uint32_t)j, w);
         }
     }
-    return 0;
 }
 
 typedef struct {
@@ -133,15 +119,12 @@ GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
     size_t N = gv_ga_count(ctx);
     int weighted = (flags & GV_CSR_WEIGHTED) != 0;
 
-    int external = !gv_ga_pinned(ctx);
-    if (external) graph_read_lock(g);
-
     GV_CSR *m = (GV_CSR *)gv_calloc(1, sizeof(GV_CSR));
-    if (!m) { if (external) graph_read_unlock(g); return NULL; }
+    if (!m) return NULL;
     m->n = N;
     m->row_ptr = (size_t *)gv_calloc(N + 1, sizeof(size_t));
-    if (!m->row_ptr) { gv_csr_free(m); if (external) graph_read_unlock(g); return NULL; }
-    if (N == 0) { if (external) graph_read_unlock(g); return m; }
+    if (!m->row_ptr) { gv_csr_free(m); return NULL; }
+    if (N == 0) return m;
 
     uint64_t *stamp = (uint64_t *)gv_calloc(N, sizeof(uint64_t));
     size_t   *pos   = (size_t *)gv_alloc(N * sizeof(size_t));
@@ -149,7 +132,6 @@ GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
         gv_free(stamp);
         gv_free(pos);
         gv_csr_free(m);
-        if (external) graph_read_unlock(g);
         return NULL;
     }
 
@@ -163,29 +145,19 @@ GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
         st.gen = (uint64_t)i + 1;
         st.count = 0;
         st.row = (uint32_t)i;
-        csr_visit(g, ctx, gv_ga_id(ctx, i), dir, weighted, csr_count_cb, &st);
+        csr_visit(ctx, gv_ga_id(ctx, i), dir, weighted, csr_count_cb, &st);
         m->row_ptr[i + 1] = m->row_ptr[i] + st.count;
     }
     m->nnz = m->row_ptr[N];
 
     if (m->nnz > 0) {
         m->col_idx = (uint32_t *)gv_alloc(m->nnz * sizeof(uint32_t));
-        if (!m->col_idx) {
+        if (weighted) m->val = (float *)gv_alloc(m->nnz * sizeof(float));
+        if (!m->col_idx || (weighted && !m->val)) {
             gv_free(stamp);
             gv_free(pos);
             gv_csr_free(m);
-            if (external) graph_read_unlock(g);
             return NULL;
-        }
-        if (weighted) {
-            m->val = (float *)gv_alloc(m->nnz * sizeof(float));
-            if (!m->val) {
-                gv_free(stamp);
-                gv_free(pos);
-                gv_csr_free(m);
-                if (external) graph_read_unlock(g);
-                return NULL;
-            }
         }
         st.col_idx = m->col_idx;
         st.val = m->val;
@@ -194,13 +166,12 @@ GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
             st.count = 0;
             st.row = (uint32_t)i;
             st.base = m->row_ptr[i];
-            csr_visit(g, ctx, gv_ga_id(ctx, i), dir, weighted, csr_fill_cb, &st);
+            csr_visit(ctx, gv_ga_id(ctx, i), dir, weighted, csr_fill_cb, &st);
         }
     }
 
     gv_free(stamp);
     gv_free(pos);
-    if (external) graph_read_unlock(g);
     return m;
 }
 
@@ -302,13 +273,8 @@ void gv_csr_bool_spmv(const GV_CSR *A, const uint8_t *x, uint8_t *y) {
     }
 }
 
-
-typedef struct {
-    uint64_t *stamp;
-    size_t   *pos;
-} CsrPatchScratch;
-
-static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
+/** @brief Rebuild the touched rows of @p m from the graph and copy the others; 0, or -1 with @p m unchanged. */
+static int csr_patch_rows(const GV_GAContext *ctx,
                           GV_CSRDir dir, int weighted, GV_CSR *m,
                           const GV_GraphEdgeDelta *deltas, size_t nd,
                           const uint8_t *row_touched) {
@@ -321,38 +287,32 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
             return -1;
     }
 
-    CsrPatchScratch sc;
-    sc.stamp = (uint64_t *)gv_calloc(N, sizeof(uint64_t));
-    sc.pos   = (size_t *)gv_alloc(N * sizeof(size_t));
-
+    uint64_t *stamp = (uint64_t *)gv_calloc(N, sizeof(uint64_t));
+    size_t   *pos   = (size_t *)gv_alloc(N * sizeof(size_t));
     GV_CSR *out = (GV_CSR *)gv_calloc(1, sizeof(GV_CSR));
-    /* cppcheck-suppress nullPointerRedundantCheck */
-    out->n = N;
-    if (!sc.stamp || !sc.pos || !out) {
-        gv_free(sc.stamp); gv_free(sc.pos); gv_csr_free(out);
+    if (!stamp || !pos || !out) {
+        gv_free(stamp); gv_free(pos); gv_csr_free(out);
         return -1;
     }
+    out->n = N;
     out->row_ptr = (size_t *)gv_calloc(N + 1, sizeof(size_t));
     if (!out->row_ptr) {
         gv_csr_free(out);
-        gv_free(sc.stamp); gv_free(sc.pos);
+        gv_free(stamp); gv_free(pos);
         return -1;
     }
 
     CsrRowState st;
     memset(&st, 0, sizeof(st));
-    st.stamp = sc.stamp;
-    st.pos = sc.pos;
+    st.stamp = stamp;
+    st.pos = pos;
     st.weighted = weighted;
-
-    int external = !gv_ga_pinned(ctx);
-    if (external) graph_read_lock(g);
 
     for (size_t i = 0; i < N; i++) {
         if (!row_touched[i]) { out->row_ptr[i + 1] = m->row_ptr[i + 1] - m->row_ptr[i]; continue; }
         st.gen = (uint64_t)i + 1;
         st.count = 0;
-        csr_visit(g, ctx, gv_ga_id(ctx, i), dir, weighted, csr_count_cb, &st);
+        csr_visit(ctx, gv_ga_id(ctx, i), dir, weighted, csr_count_cb, &st);
         out->row_ptr[i + 1] = st.count;
     }
     for (size_t i = 0; i < N; i++) out->row_ptr[i + 1] += out->row_ptr[i];
@@ -363,8 +323,7 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
         if (weighted) out->val = (float *)gv_alloc(out->nnz * sizeof(float));
         if (!out->col_idx || (weighted && !out->val)) {
             gv_csr_free(out);
-            gv_free(sc.stamp); gv_free(sc.pos);
-            if (external) graph_read_unlock(g);
+            gv_free(stamp); gv_free(pos);
             return -1;
         }
         for (size_t i = 0; i < N; i++) {
@@ -383,10 +342,9 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
             st.base = s;
             st.col_idx = out->col_idx;
             st.val = out->val;
-            csr_visit(g, ctx, gv_ga_id(ctx, i), dir, weighted, csr_fill_cb, &st);
+            csr_visit(ctx, gv_ga_id(ctx, i), dir, weighted, csr_fill_cb, &st);
         }
     }
-    if (external) graph_read_unlock(g);
 
     gv_free(m->row_ptr); gv_free(m->col_idx); gv_free(m->val);
     m->row_ptr = out->row_ptr;
@@ -395,8 +353,8 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
     m->nnz     = out->nnz;
     gv_free(out);
 
-    gv_free(sc.stamp);
-    gv_free(sc.pos);
+    gv_free(stamp);
+    gv_free(pos);
     return 0;
 }
 
@@ -555,7 +513,7 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
                         touched[rv] = 1;
                 }
                 if (ok_rows &&
-                    csr_patch_rows(g, ctx, dir, weighted,
+                    csr_patch_rows(ctx, dir, weighted,
                                    base, dl, nd, touched) == 0 &&
                     graph_version(g) == ver) {
                     gv_free(touched);

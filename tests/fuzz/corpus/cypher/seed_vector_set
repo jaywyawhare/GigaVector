@@ -1,0 +1,1 @@
+MATCH (p:Person) SET p.v = '1,2' RETURN p.name

@@ -64,15 +64,6 @@ static int file_has_magic(const char *path, const char *magic) {
     return ok;
 }
 
-static long file_size(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fclose(f);
-    return n;
-}
-
 static int test_legacy_snapshot_and_wal_migrate(void) {
     char path[512], wal[600];
     ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_kg_legacy", ".gvkg") == 0, "temp path");
@@ -149,7 +140,7 @@ static int test_legacy_snapshot_and_wal_migrate(void) {
     ASSERT(kg_shortest_path(kg, 3, 2, path_ids, 4) == 3, "Bob-knows-Alice-works_at-ACME path");
 
     ASSERT(file_has_magic(path, "GVGR"), "snapshot rewritten in unified format");
-    ASSERT(file_size(wal) <= 0, "legacy WAL folded into the snapshot");
+    ASSERT(gv_test_file_size(wal) <= 0, "legacy WAL folded into the snapshot");
 
     uint64_t carol = kg_add_entity(kg, "Carol", "Person", NULL, 0);
     ASSERT(carol >= 4, "new ids continue past legacy ids");

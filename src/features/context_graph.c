@@ -269,6 +269,17 @@ static int parse_relationships_json(const char *json_response, GV_GraphRelations
     return 0;
 }
 
+/** @brief JSON reply of @p llm to @p prompt under the system message @p system; the caller frees it, NULL on failure. */
+static char *ask_llm(GV_LLM *llm, char *system, char *prompt) {
+    GV_LLMMessage messages[2];
+    messages[0].role = "system";
+    messages[0].content = system;
+    messages[1].role = "user";
+    messages[1].content = prompt;
+    GV_LLMResponse response;
+    return llm_generate_response(llm, messages, 2, "json_object", &response) == 0 ? response.content : NULL;
+}
+
 static int extract_entities_llm(GV_LLM *llm, const char *text, const char *user_id,
                                  GV_GraphEntity **entities, size_t *entity_count) {
     if (llm == NULL || text == NULL || entities == NULL || entity_count == NULL) {
@@ -287,23 +298,11 @@ static int extract_entities_llm(GV_LLM *llm, const char *text, const char *user_
         "{\"entities\": [{\"entity\": \"name\", \"entity_type\": \"type\"}, ...]}",
         user_id ? user_id : "user", text);
     
-    GV_LLMMessage messages[2];
-    messages[0].role = "system";
-    messages[0].content = "You are an expert at extracting entities from text. Return only valid JSON.";
-    messages[1].role = "user";
-    messages[1].content = prompt;
-    
-    GV_LLMResponse response;
-    int result = llm_generate_response(llm, messages, 2, "json_object", &response);
-    
-    if (result != 0 || response.content == NULL) {
-        return -1;
-    }
-    
-    int parse_result = parse_entities_json(response.content, entities, entity_count);
-    
-    gv_free(response.content);
-    return parse_result;
+    char *reply = ask_llm(llm, "You are an expert at extracting entities from text. Return only valid JSON.", prompt);
+    if (reply == NULL) return -1;
+    int rc = parse_entities_json(reply, entities, entity_count);
+    gv_free(reply);
+    return rc;
 }
 
 static int extract_relationships_llm(GV_LLM *llm, const char *text, const char *user_id,
@@ -332,23 +331,11 @@ static int extract_relationships_llm(GV_LLM *llm, const char *text, const char *
         "Relationship types should be concise and timeless (e.g., 'knows', 'works_with', 'located_in').",
         user_id ? user_id : "user", entity_list, text);
     
-    GV_LLMMessage messages[2];
-    messages[0].role = "system";
-    messages[0].content = "You are an expert at extracting relationships from text. Return only valid JSON.";
-    messages[1].role = "user";
-    messages[1].content = prompt;
-    
-    GV_LLMResponse response;
-    int result = llm_generate_response(llm, messages, 2, "json_object", &response);
-    
-    if (result != 0 || response.content == NULL) {
-        return -1;
-    }
-    
-    int parse_result = parse_relationships_json(response.content, relationships, relationship_count);
-    
-    gv_free(response.content);
-    return parse_result;
+    char *reply = ask_llm(llm, "You are an expert at extracting relationships from text. Return only valid JSON.", prompt);
+    if (reply == NULL) return -1;
+    int rc = parse_relationships_json(reply, relationships, relationship_count);
+    gv_free(reply);
+    return rc;
 }
 
 int context_graph_extract(GV_ContextGraph *graph,
@@ -909,38 +896,30 @@ done:
     return (int)count;
 }
 
-int context_graph_delete_entities(GV_ContextGraph *graph,
-                                      const char **entity_ids,
-                                      size_t entity_count) {
-    if (graph == NULL || entity_ids == NULL) {
-        return -1;
-    }
+/** @brief Remove every id of @p ids that carries @p prefix through @p remove_id, under the graph lock. */
+static int cg_delete_ids(GV_ContextGraph *graph, const char **ids, size_t count, const char *prefix,
+                         int (*remove_id)(GV_KnowledgeGraph *, uint64_t)) {
+    if (graph == NULL || ids == NULL) return -1;
     pthread_rwlock_wrlock(&graph->lock);
-    for (size_t i = 0; i < entity_count; i++) {
-        uint64_t id = cg_parse_id(entity_ids[i], ENTITY_ID_PREFIX);
-        if (id != 0) {
-            kg_remove_entity(graph->kg, id);
-        }
+    for (size_t i = 0; i < count; i++) {
+        uint64_t id = cg_parse_id(ids[i], prefix);
+        if (id != 0) remove_id(graph->kg, id);
     }
     pthread_rwlock_unlock(&graph->lock);
     return 0;
 }
 
+int context_graph_delete_entities(GV_ContextGraph *graph,
+                                      const char **entity_ids,
+                                      size_t entity_count) {
+    return cg_delete_ids(graph, entity_ids, entity_count, ENTITY_ID_PREFIX, kg_remove_entity);
+}
+
 int context_graph_delete_relationships(GV_ContextGraph *graph,
                                           const char **relationship_ids,
                                           size_t relationship_count) {
-    if (graph == NULL || relationship_ids == NULL) {
-        return -1;
-    }
-    pthread_rwlock_wrlock(&graph->lock);
-    for (size_t i = 0; i < relationship_count; i++) {
-        uint64_t id = cg_parse_id(relationship_ids[i], RELATIONSHIP_ID_PREFIX);
-        if (id != 0) {
-            kg_remove_relation(graph->kg, id);
-        }
-    }
-    pthread_rwlock_unlock(&graph->lock);
-    return 0;
+    return cg_delete_ids(graph, relationship_ids, relationship_count, RELATIONSHIP_ID_PREFIX,
+                         kg_remove_relation);
 }
 
 void graph_entity_free(GV_GraphEntity *entity) {

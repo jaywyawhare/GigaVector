@@ -101,13 +101,6 @@ static int test_wal_checkpoint_on_save(void) {
     return 0;
 }
 
-static void unlink_with_wal(const char *path) {
-    char wal_path[540];
-    unlink(path);
-    snprintf(wal_path, sizeof(wal_path), "%s.wal", path);
-    unlink(wal_path);
-}
-
 static int test_wal_large_record(void) {
     char path[512];
     ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graphwal_big", ".gvgr") == 0,
@@ -129,7 +122,7 @@ static int test_wal_large_record(void) {
     int ok = v && strlen(v) == big_len;
     free(big);
     if (r) graph_destroy(r);
-    unlink_with_wal(path);
+    gv_test_remove_db(path);
     ASSERT(ok, "64 KiB property survived WAL replay");
     return 0;
 }
@@ -160,7 +153,7 @@ static int test_wal_torn_tail(void) {
     GV_GraphDB *r2 = graph_load(path);
     int ok = r2 && graph_node_count(r2) == 2;
     if (r2) graph_destroy(r2);
-    unlink_with_wal(path);
+    gv_test_remove_db(path);
     ASSERT(ok, "post-recovery append replayed after the torn tail was cut");
     return 0;
 }
@@ -210,20 +203,11 @@ static int test_snapshot_atomic(void) {
     GV_GraphDB *r = graph_load(path);
     int ok = r && graph_node_count(r) == 1;
     if (r) graph_destroy(r);
-    unlink_with_wal(path);
+    gv_test_remove_db(path);
     rmdir(dir);
     ASSERT(ok || !blocked, "previous snapshot still loads after a failed save");
     ASSERT(ok, "snapshot round trip");
     return 0;
-}
-
-static long file_size(const char *p) {
-    FILE *f = fopen(p, "rb");
-    if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fclose(f);
-    return n;
 }
 
 static int shrink_file(const char *p, long n) {
@@ -248,14 +232,14 @@ static int test_wal_txn_all_or_nothing(void) {
     GV_GraphDB *g = graph_create(NULL);
     ASSERT(g && graph_save(g, path) == 0 && graph_wal_attach(g, path) == 0, "save + attach");
     ASSERT(graph_add_node(g, "Before") != 0, "single op");
-    long before = file_size(wal_path);
+    long before = gv_test_file_size(wal_path);
     GV_GraphWriteTxn *t = graph_write_txn_begin(g);
     uint64_t x = graph_write_txn_add_node(t, "T");
     uint64_t y = graph_write_txn_add_node(t, "T");
     ASSERT(x && y && graph_write_txn_add_edge(t, x, y, "E", 1.0f) != 0, "stage");
     ASSERT(graph_write_txn_commit(t) == 0, "commit");
     graph_destroy(g);
-    long after = file_size(wal_path);
+    long after = gv_test_file_size(wal_path);
     ASSERT(before > 0 && after > before + 20, "txn appended");
 
     ASSERT(shrink_file(wal_path, after - 3) == 0, "truncate");
@@ -265,7 +249,7 @@ static int test_wal_txn_all_or_nothing(void) {
     ASSERT(graph_node_count(r) == 1 && graph_find_nodes_by_label(r, "T", ids, 4) == 0,
            "partial txn frame is not applied");
     graph_destroy(r);
-    unlink_with_wal(path);
+    gv_test_remove_db(path);
     return 0;
 }
 
@@ -277,13 +261,13 @@ static int test_wal_crc_rejects_corruption(void) {
     GV_GraphDB *g = graph_create(NULL);
     ASSERT(g && graph_save(g, path) == 0 && graph_wal_attach(g, path) == 0, "save + attach");
     ASSERT(graph_add_node(g, "A") != 0, "add A");
-    long mid = file_size(wal_path);
+    long mid = gv_test_file_size(wal_path);
     ASSERT(graph_add_node(g, "BBBB") != 0, "add B");
     graph_destroy(g);
 
     FILE *f = fopen(wal_path, "r+b");
     ASSERT(f != NULL, "open wal");
-    long end = file_size(wal_path);
+    long end = gv_test_file_size(wal_path);
     ASSERT(end > mid + 2, "second frame present");
     fseek(f, end - 2, SEEK_SET);
     fputc('Z', f);
@@ -293,8 +277,8 @@ static int test_wal_crc_rejects_corruption(void) {
     uint64_t ids[2];
     int ok = r && graph_node_count(r) == 1 && graph_find_nodes_by_label(r, "A", ids, 2) == 1;
     if (r) graph_destroy(r);
-    int cut = file_size(wal_path) == mid;
-    unlink_with_wal(path);
+    int cut = gv_test_file_size(wal_path) == mid;
+    gv_test_remove_db(path);
     ASSERT(ok, "corrupt frame (bad CRC) is not applied");
     ASSERT(cut, "corrupt tail is cut on recovery");
     return 0;
@@ -309,10 +293,7 @@ static int test_wal_legacy_frames_replay(void) {
     ASSERT(g && graph_save(g, path) == 0, "save");
     graph_destroy(g);
     const unsigned char rec[] = {1, 13, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'L'};
-    FILE *f = fopen(wal_path, "wb");
-    ASSERT(f != NULL, "open wal");
-    fwrite(rec, 1, sizeof(rec), f);
-    fclose(f);
+    ASSERT(gv_test_write_file(wal_path, rec, sizeof(rec)) == 0, "write wal");
     GV_GraphDB *r = graph_load(path);
     int ok = r && graph_get_node(r, 7) != NULL;
     ok = ok && graph_add_node(r, "M") != 0;
@@ -320,12 +301,71 @@ static int test_wal_legacy_frames_replay(void) {
     GV_GraphDB *r2 = graph_load(path);
     ok = ok && r2 && graph_node_count(r2) == 2;
     if (r2) graph_destroy(r2);
-    unlink_with_wal(path);
+    gv_test_remove_db(path);
     ASSERT(ok, "legacy frames replay and mix with new frames");
     return 0;
 }
 
+static int check_values(const GV_GraphDB *g, uint64_t n, uint64_t m, uint64_t e) {
+    static const double want[] = {123456789.5, 1.0 / 7.0, -1.7976931348623157e308, 5e-324, 1e15, 2.0};
+    char key[8];
+    for (int i = 0; i < 6; i++) {
+        snprintf(key, sizeof(key), "f%d", i);
+        ASSERT(graph_get_node_prop_float64(g, n, key, -1) == want[i], "node float");
+        ASSERT(graph_get_edge_prop_float64(g, e, key, -1) == want[i], "edge float");
+    }
+    const GV_GraphNode *x = graph_get_node(g, n), *y = graph_get_node(g, m);
+    ASSERT(x && x->label_count == 1 && strcmp(x->label, "Second") == 0, "the primary label was removed");
+    ASSERT(y && y->label_count == 2 && strcmp(y->label, "First") == 0 && strcmp(y->labels[1], "Extra") == 0, "a label was added");
+    uint64_t id;
+    ASSERT(graph_find_nodes_by_label(g, "First", &id, 1) == 1 && id == m, "label index");
+    ASSERT(graph_find_nodes_by_label(g, "Second", &id, 1) == 1 && id == n, "label index");
+    const GV_GraphEdge *z = graph_get_edge(g, e);
+    ASSERT(z && z->label_count == 1 && strcmp(z->label, "NOW") == 0, "edge labels");
+    GV_GraphInterval iv;
+    ASSERT(graph_get_edge_interval(g, e, &iv) == 0 && iv.valid_from == -5 && iv.valid_to == 70 && iv.recorded_from == 3 &&
+           iv.recorded_to == GV_GRAPH_TIME_MAX, "interval");
+    uint64_t out[2];
+    ASSERT(graph_get_neighbors_as_of(g, n, 1, NULL, (GV_GraphAsOf){69, 3}, out, NULL, 2) == 1 && out[0] == m, "holds");
+    ASSERT(graph_get_neighbors_as_of(g, n, 1, NULL, (GV_GraphAsOf){70, 3}, out, NULL, 2) == 0, "ended");
+    return 0;
+}
+
+/** Floats, label changes and edge intervals come back unchanged from the log and from a snapshot. */
+static int test_values_survive(void) {
+    static const double vals[] = {123456789.5, 1.0 / 7.0, -1.7976931348623157e308, 5e-324, 1e15, 2.0};
+    char path[512], key[8];
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graphval", ".gvgr") == 0, "temp path");
+    GV_GraphDB *g = graph_create(NULL);
+    ASSERT(g && graph_save(g, path) == 0 && graph_wal_attach(g, path) == 0, "attach");
+    uint64_t n = graph_add_node(g, "First"), m = graph_add_node(g, "First"), e = graph_add_edge(g, n, m, "WAS", 1.0f);
+    for (int i = 0; i < 6; i++) {
+        snprintf(key, sizeof(key), "f%d", i);
+        ASSERT(graph_set_node_prop_float64(g, n, key, vals[i]) == 0 && graph_set_edge_prop_float64(g, e, key, vals[i]) == 0, "set");
+    }
+    ASSERT(graph_node_add_label(g, n, "Second") == 0 && graph_node_remove_label(g, n, "First") == 0 &&
+           graph_node_add_label(g, m, "Extra") == 0 && graph_edge_add_label(g, e, "NOW") == 0 &&
+           graph_edge_remove_label(g, e, "WAS") == 0, "labels");
+    GV_GraphInterval first = {0, 1, 0, 1}, iv = {-5, 70, 3, GV_GRAPH_TIME_MAX};
+    ASSERT(graph_set_edge_interval(g, e, &first) == 0, "interval");
+    GV_GraphWriteTxn *t = graph_write_txn_begin(g);
+    ASSERT(graph_write_txn_set_edge_interval(t, e, &iv) == 0 && graph_write_txn_commit(t) == 0, "interval in a transaction");
+    ASSERT(check_values(g, n, m, e) == 0, "in memory");
+    graph_destroy(g);
+    g = graph_load(path);
+    ASSERT(g && check_values(g, n, m, e) == 0, "replayed from the log");
+    ASSERT(graph_save(g, path) == 0, "save");
+    graph_destroy(g);
+    g = graph_load(path);
+    ASSERT(g && check_values(g, n, m, e) == 0, "loaded from the snapshot");
+    graph_destroy(g);
+    gv_test_remove_db(path);
+    return 0;
+}
+
 int main(void) {
+    if (test_values_survive() != 0) return 1;
+    printf("ok: values survive\n");
     if (test_wal_replay_after_crash() != 0) return 1;
     printf("ok: WAL replay after crash\n");
     if (test_wal_checkpoint_on_save() != 0) return 1;

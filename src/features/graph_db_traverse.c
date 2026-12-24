@@ -1,13 +1,13 @@
 /**
-  * @file graph_db_traverse.c
-  * @brief Graph traversal and analytics: BFS/DFS, Dijkstra, all-paths,
-  *        PageRank, degree, connected components, clustering (split from graph_db.c).
-  */
+ * @file graph_db_traverse.c
+ * @brief Depth-first search, all paths, cached PageRank, degrees, connected components and clustering.
+ */
 #define _POSIX_C_SOURCE 200112L
 
 #include "features/graph_db_internal.h"
 #include "features/graph_algos.h"
 #include "core/memory.h"
+#include "core/id_map.h"
 #include "core/utils.h"
 
 #include <stdlib.h>
@@ -15,29 +15,6 @@
 #include <stdio.h>
 #include <math.h>
 #include <pthread.h>
-
-int graph_bfs(const GV_GraphDB *g, uint64_t start, size_t max_depth,
-                 uint64_t *out_ids, size_t max_count)
-{
-    if (!g || !out_ids) return -1;
-
-    graph_read_lock(g);
-    if (!gdb_find_node_entry(g, start)) {
-        graph_read_unlock(g);
-        return -1;
-    }
-    GV_GdbBfs bfs;
-    if (gdb_bfs_init(&bfs, 64) != 0) {
-        graph_read_unlock(g);
-        return -1;
-    }
-    gdb_bfs_run(g, start, max_depth, 0, &bfs);
-    size_t n = bfs.count < max_count ? bfs.count : max_count;
-    memcpy(out_ids, bfs.ids, n * sizeof(uint64_t));
-    gdb_bfs_free(&bfs);
-    graph_read_unlock(g);
-    return (int)n;
-}
 
 typedef struct {
     uint64_t id;
@@ -51,42 +28,43 @@ int graph_dfs(const GV_GraphDB *g, uint64_t start, size_t max_depth,
     if (!g || !out_ids) return -1;
 
     graph_read_lock(g);
-    if (!gdb_find_node_entry(g, start)) {
+    GV_GdbAdj first;
+    if (gdb_node_adj(g, start, &first) != 0) {
         graph_read_unlock(g);
         return -1;
     }
 
-    VisitedSet visited;
+    GV_IdMap depths = {0};
     size_t cap = 64;
     DfsFrame *stack = (DfsFrame *)gv_alloc(cap * sizeof(DfsFrame));
-    if (!stack || gdb_visited_init(&visited, 64) != 0) {
+    if (!stack || gv_id_map_put(&depths, start, 0) != 0) {
         gv_free(stack);
         graph_read_unlock(g);
         return -1;
     }
 
     size_t count = 0, top = 0;
-    gdb_visited_relax(&visited, start, 0);
     if (count < max_count) out_ids[count] = start;
     count++;
     stack[top++] = (DfsFrame){ start, 0, 0 };
 
     while (top > 0 && count < max_count) {
         DfsFrame *fr = &stack[top - 1];
-        NodeEntry *ne = fr->depth < max_depth ? gdb_find_node_entry(g, fr->id) : NULL;
-        size_t deg = ne ? ne->node.out_count + ne->node.in_count : 0;
+        GV_GdbAdj ne;
+        int open = fr->depth < max_depth && gdb_node_adj(g, fr->id, &ne) == 0;
+        size_t deg = open ? ne.out_count + ne.in_count : 0;
         if (fr->next >= deg) {
             top--;
             continue;
         }
         size_t k = fr->next++;
-        uint64_t nid = k < ne->node.out_count ? ne->node.out_edges[k].neighbor_id
-                                              : ne->node.in_edges[k - ne->node.out_count].neighbor_id;
+        uint64_t nid = k < ne.out_count ? ne.out[k].neighbor_id
+                                              : ne.in[k - ne.out_count].neighbor_id;
         size_t d = fr->depth + 1;
-        int ins = gdb_visited_relax(&visited, nid, d);
-        if (ins < 0) break;
-        if (ins == 0) continue;
-        if (ins == 1) out_ids[count++] = nid;
+        size_t known = gv_id_map_get(&depths, nid);
+        if (known <= d && known != GV_ID_MAP_NONE) continue;
+        if (gv_id_map_put(&depths, nid, d) != 0) break;
+        if (known == GV_ID_MAP_NONE) out_ids[count++] = nid;
         if (top == cap) {
             DfsFrame *ns = (DfsFrame *)gv_realloc(stack, cap * 2 * sizeof(DfsFrame));
             if (!ns) break;
@@ -96,7 +74,7 @@ int graph_dfs(const GV_GraphDB *g, uint64_t start, size_t max_depth,
         stack[top++] = (DfsFrame){ nid, d, 0 };
     }
 
-    gdb_visited_free(&visited);
+    gv_id_map_free(&depths);
     gv_free(stack);
     graph_read_unlock(g);
     return (int)(count < max_count ? count : max_count);
@@ -106,8 +84,6 @@ int graph_dfs(const GV_GraphDB *g, uint64_t start, size_t max_depth,
 int graph_shortest_path(const GV_GraphDB *g, uint64_t from, uint64_t to,
                            GV_GraphPath *path)
 {
-    if (!path) return -1;
-    memset(path, 0, sizeof(GV_GraphPath));
     return graph_astar(g, from, to, NULL, NULL, path);
 }
 
@@ -115,14 +91,11 @@ static int build_path(const GV_GraphDB *g,
                       const uint64_t *node_stack, const uint64_t *edge_stack,
                       size_t depth, GV_GraphPath *out)
 {
-    (void)g;
     out->length = depth;
     out->node_ids = (uint64_t *)gv_alloc((depth + 1) * sizeof(uint64_t));
     out->edge_ids = depth > 0 ? (uint64_t *)gv_alloc(depth * sizeof(uint64_t)) : NULL;
     if (!out->node_ids || (depth > 0 && !out->edge_ids)) {
-        gv_free(out->node_ids);
-        gv_free(out->edge_ids);
-        memset(out, 0, sizeof(GV_GraphPath));
+        graph_free_path(out);
         return -1;
     }
     memcpy(out->node_ids, node_stack, (depth + 1) * sizeof(uint64_t));
@@ -132,8 +105,7 @@ static int build_path(const GV_GraphDB *g,
 
     out->total_weight = 0.0f;
     for (size_t i = 0; i < depth; i++) {
-        EdgeEntry *ee = gdb_find_edge_entry(g, edge_stack[i]);
-        if (ee) out->total_weight += ee->edge.weight;
+        out->total_weight += gdb_edge_tag(g, edge_stack[i]).weight;
     }
     return 0;
 }
@@ -153,7 +125,8 @@ int graph_all_paths(const GV_GraphDB *g, uint64_t from, uint64_t to,
 
     graph_read_lock(g);
 
-    if (!gdb_find_node_entry(g, from) || !gdb_find_node_entry(g, to)) {
+    GV_GdbAdj end;
+    if (gdb_node_adj(g, from, &end) != 0 || gdb_node_adj(g, to, &end) != 0) {
         graph_read_unlock(g);
         return -1;
     }
@@ -180,17 +153,18 @@ int graph_all_paths(const GV_GraphDB *g, uint64_t from, uint64_t to,
         next[0] = 0;
         for (;;) {
             if (path_count >= max_paths) break;
-            NodeEntry *ne = depth < max_depth ? gdb_find_node_entry(g, node_stack[depth]) : NULL;
-            if (!ne || next[depth] >= ne->node.out_count) {
+            GV_GdbAdj ne;
+            if (depth >= max_depth || gdb_node_adj(g, node_stack[depth], &ne) != 0 ||
+                next[depth] >= ne.out_count) {
                 if (depth == 0) break;
                 depth--;
                 continue;
             }
             size_t i = next[depth]++;
-            uint64_t nid = ne->node.out_edges[i].neighbor_id;
+            uint64_t nid = ne.out[i].neighbor_id;
             if (is_on_path(node_stack, depth, nid)) continue;
             node_stack[depth + 1] = nid;
-            edge_stack[depth] = ne->node.out_edges[i].edge_id;
+            edge_stack[depth] = ne.out[i].edge_id;
             if (nid == to) {
                 if (build_path(g, node_stack, edge_stack, depth + 1, &paths[path_count]) == 0)
                     path_count++;
@@ -298,34 +272,30 @@ float graph_pagerank(const GV_GraphDB *g, uint64_t node_id,
     return result;
 }
 
-size_t graph_degree(const GV_GraphDB *g, uint64_t node_id)
+/** @brief Number of edges of a node along @p dirs; 0 when there is no such node. */
+static size_t degree_along(const GV_GraphDB *g, uint64_t node_id, int dirs)
 {
     if (!g) return 0;
+    GV_GdbAdj e;
     graph_read_lock(g);
-    NodeEntry *e = gdb_find_node_entry(g, node_id);
-    size_t deg = e ? (e->node.in_count + e->node.out_count) : 0;
+    if (gdb_node_adj(g, node_id, &e) != 0) e = (GV_GdbAdj){0};
     graph_read_unlock(g);
-    return deg;
+    return (dirs & GV_GDB_OUT ? e.out_count : 0) + (dirs & GV_GDB_IN ? e.in_count : 0);
+}
+
+size_t graph_degree(const GV_GraphDB *g, uint64_t node_id)
+{
+    return degree_along(g, node_id, GV_GDB_OUT | GV_GDB_IN);
 }
 
 size_t graph_in_degree(const GV_GraphDB *g, uint64_t node_id)
 {
-    if (!g) return 0;
-    graph_read_lock(g);
-    NodeEntry *e = gdb_find_node_entry(g, node_id);
-    size_t deg = e ? e->node.in_count : 0;
-    graph_read_unlock(g);
-    return deg;
+    return degree_along(g, node_id, GV_GDB_IN);
 }
 
 size_t graph_out_degree(const GV_GraphDB *g, uint64_t node_id)
 {
-    if (!g) return 0;
-    graph_read_lock(g);
-    NodeEntry *e = gdb_find_node_entry(g, node_id);
-    size_t deg = e ? e->node.out_count : 0;
-    graph_read_unlock(g);
-    return deg;
+    return degree_along(g, node_id, GV_GDB_OUT);
 }
 
 int graph_connected_components(const GV_GraphDB *g,
@@ -356,33 +326,12 @@ int graph_connected_components(const GV_GraphDB *g,
         component_ids[i] = 0;
     }
 
-    size_t map_cap = id_count * 3;
-    uint64_t *map_keys = (uint64_t *)gv_alloc(map_cap * sizeof(uint64_t));
-    int *map_occ = (int *)gv_calloc(map_cap, sizeof(int));
-    size_t *map_idx = (size_t *)gv_alloc(map_cap * sizeof(size_t));
-
-    if (!map_keys || !map_occ || !map_idx) {
-        gv_free(all_ids); gv_free(map_keys); gv_free(map_occ); gv_free(map_idx);
-        graph_read_unlock(g);
-        return -1;
-    }
-
-    for (size_t i = 0; i < id_count; i++) {
-        size_t h = (size_t)(all_ids[i] * 2654435761ULL) % map_cap;
-        for (size_t j = 0; j < map_cap; j++) {
-            size_t p = (h + j) % map_cap;
-            if (!map_occ[p]) {
-                map_keys[p] = all_ids[i];
-                map_occ[p] = 1;
-                map_idx[p] = i;
-                break;
-            }
-        }
-    }
-
+    GV_IdMap index = {0};
     uint64_t *queue = (uint64_t *)gv_alloc(id_count * sizeof(uint64_t));
-    if (!queue) {
-        gv_free(all_ids); gv_free(map_keys); gv_free(map_occ); gv_free(map_idx);
+    int ok = queue && gv_id_map_reserve(&index, id_count) == 0;
+    for (size_t i = 0; ok && i < id_count; i++) ok = gv_id_map_put(&index, all_ids[i], i) == 0;
+    if (!ok) {
+        gv_free(all_ids); gv_free(queue); gv_id_map_free(&index);
         graph_read_unlock(g);
         return -1;
     }
@@ -399,34 +348,24 @@ int graph_connected_components(const GV_GraphDB *g,
 
         while (q_head < q_tail) {
             uint64_t cur = queue[q_head++];
-            NodeEntry *ne = gdb_find_node_entry(g, cur);
-            if (!ne) continue;
+            GV_GdbAdj ne;
+            if (gdb_node_adj(g, cur, &ne) != 0) continue;
 
-            for (size_t e = 0; e < ne->node.out_count; e++) {
-                uint64_t nid = ne->node.out_edges[e].neighbor_id;
-                size_t nidx = gdb_idmap_lookup(map_keys, map_occ, map_idx,
-                                           map_cap, nid);
-                if (nidx != (size_t)-1 && component_ids[nidx] == 0) {
-                    component_ids[nidx] = comp_id;
-                    queue[q_tail++] = nid;
-                }
-            }
-            for (size_t e = 0; e < ne->node.in_count; e++) {
-                uint64_t nid = ne->node.in_edges[e].neighbor_id;
-                size_t nidx = gdb_idmap_lookup(map_keys, map_occ, map_idx,
-                                           map_cap, nid);
-                if (nidx != (size_t)-1 && component_ids[nidx] == 0) {
-                    component_ids[nidx] = comp_id;
-                    queue[q_tail++] = nid;
+            for (int dir = 0; dir < 2; dir++) {
+                const GV_GraphEdgeRef *refs = dir == 0 ? ne.out : ne.in;
+                size_t n = dir == 0 ? ne.out_count : ne.in_count;
+                for (size_t e = 0; e < n; e++) {
+                    size_t at = gv_id_map_get(&index, refs[e].neighbor_id);
+                    if (at == GV_ID_MAP_NONE || component_ids[at] != 0) continue;
+                    component_ids[at] = comp_id;
+                    queue[q_tail++] = refs[e].neighbor_id;
                 }
             }
         }
     }
 
     gv_free(all_ids);
-    gv_free(map_keys);
-    gv_free(map_occ);
-    gv_free(map_idx);
+    gv_id_map_free(&index);
     gv_free(queue);
     graph_read_unlock(g);
     return (int)comp_id;
@@ -438,13 +377,13 @@ float graph_clustering_coefficient(const GV_GraphDB *g, uint64_t node_id)
 
     graph_read_lock(g);
 
-    NodeEntry *ne = gdb_find_node_entry(g, node_id);
-    if (!ne) {
+    GV_GdbAdj ne;
+    if (gdb_node_adj(g, node_id, &ne) != 0) {
         graph_read_unlock(g);
         return 0.0f;
     }
 
-    size_t total_refs = ne->node.out_count + ne->node.in_count;
+    size_t total_refs = ne.out_count + ne.in_count;
     if (total_refs < 2) {
         graph_read_unlock(g);
         return 0.0f;
@@ -456,62 +395,41 @@ float graph_clustering_coefficient(const GV_GraphDB *g, uint64_t node_id)
         return 0.0f;
     }
 
-    VisitedSet seen;
-    if (gdb_visited_init(&seen, total_refs * 2 + 16) != 0) {
+    GV_GdbSeen seen;
+    if (gdb_seen_init(&seen, g->next_node_id, total_refs) != 0) {
         gv_free(neighbors);
         graph_read_unlock(g);
         return 0.0f;
     }
 
-    size_t k = 0;
-    for (size_t i = 0; i < ne->node.out_count; i++) {
-        uint64_t nid = ne->node.out_edges[i].neighbor_id;
-        if (gdb_visited_insert(&seen, nid) == 1) {
-            neighbors[k++] = nid;
-        }
-    }
-    for (size_t i = 0; i < ne->node.in_count; i++) {
-        uint64_t nid = ne->node.in_edges[i].neighbor_id;
-        if (gdb_visited_insert(&seen, nid) == 1) {
-            neighbors[k++] = nid;
-        }
-    }
-    gdb_visited_free(&seen);
+    size_t k = gdb_seen_collect(&seen, ne.out, ne.out_count, neighbors, 0, total_refs);
+    k = gdb_seen_collect(&seen, ne.in, ne.in_count, neighbors, k, total_refs);
 
     if (k < 2) {
+        gdb_seen_free(&seen);
         gv_free(neighbors);
         graph_read_unlock(g);
         return 0.0f;
-    }
-
-    VisitedSet nbr_set;
-    if (gdb_visited_init(&nbr_set, k * 3 + 16) != 0) {
-        gv_free(neighbors);
-        graph_read_unlock(g);
-        return 0.0f;
-    }
-    for (size_t i = 0; i < k; i++) {
-        gdb_visited_insert(&nbr_set, neighbors[i]);
     }
 
     size_t edge_count_among = 0;
     for (size_t i = 0; i < k; i++) {
-        NodeEntry *nne = gdb_find_node_entry(g, neighbors[i]);
-        if (!nne) continue;
-        VisitedSet linked;
-        if (gdb_visited_init(&linked, (nne->node.out_count + nne->node.in_count) * 2 + 16) != 0)
+        GV_GdbAdj nne;
+        if (gdb_node_adj(g, neighbors[i], &nne) != 0) continue;
+        GV_GdbSeen linked;
+        if (gdb_seen_init(&linked, g->next_node_id, 0) != 0)
             continue;
         for (int dir = 0; dir < 2; dir++) {
-            size_t n = dir == 0 ? nne->node.out_count : nne->node.in_count;
-            const GV_GraphEdgeRef *refs = dir == 0 ? nne->node.out_edges : nne->node.in_edges;
+            size_t n = dir == 0 ? nne.out_count : nne.in_count;
+            const GV_GraphEdgeRef *refs = dir == 0 ? nne.out : nne.in;
             for (size_t e = 0; e < n; e++) {
                 uint64_t t = refs[e].neighbor_id;
-                if (t == node_id || t == neighbors[i] || !gdb_visited_contains(&nbr_set, t))
+                if (t == node_id || t == neighbors[i] || !gdb_seen_has(&seen, t))
                     continue;
-                if (gdb_visited_insert(&linked, t) == 1) edge_count_among++;
+                if (gdb_seen_add(&linked, t) == 1) edge_count_among++;
             }
         }
-        gdb_visited_free(&linked);
+        gdb_seen_free(&linked);
     }
     edge_count_among /= 2;
 
@@ -519,112 +437,8 @@ float graph_clustering_coefficient(const GV_GraphDB *g, uint64_t node_id)
     float cc = (possible > 0) ? (float)edge_count_among / (float)possible : 0.0f;
     if (cc > 1.0f) cc = 1.0f;
 
-    gdb_visited_free(&nbr_set);
+    gdb_seen_free(&seen);
     gv_free(neighbors);
     graph_read_unlock(g);
     return cc;
-}
-
-
-int gdb_bfs_init(GV_GdbBfs *b, size_t cap)
-{
-    if (cap == 0) cap = 1;
-    memset(b, 0, sizeof(*b));
-    b->ids    = (uint64_t *)gv_alloc(cap * sizeof(uint64_t));
-    b->depth  = (size_t *)gv_alloc(cap * sizeof(size_t));
-    b->parent = (size_t *)gv_alloc(cap * sizeof(size_t));
-    if (!b->ids || !b->depth || !b->parent ||
-        gdb_visited_init(&b->seen, cap * 2) != 0) {
-        gv_free(b->ids); gv_free(b->depth); gv_free(b->parent);
-        memset(b, 0, sizeof(*b));
-        return -1;
-    }
-    b->cap = cap;
-    return 0;
-}
-
-void gdb_bfs_free(GV_GdbBfs *b)
-{
-    gv_free(b->ids);
-    gv_free(b->depth);
-    gv_free(b->parent);
-    if (b->seen.slots) gdb_visited_free(&b->seen);
-    memset(b, 0, sizeof(*b));
-}
-
-/** @brief Record a newly discovered node with its depth and parent slot; 0 on success. */
-static int gdb_bfs_push(GV_GdbBfs *b, uint64_t id, size_t depth, size_t parent)
-{
-    if (b->count >= b->cap) {
-        size_t nc = b->cap * 2;
-        uint64_t *v = (uint64_t *)gv_realloc(b->ids, nc * sizeof(uint64_t));
-        if (v) b->ids = v;
-        size_t *d = (size_t *)gv_realloc(b->depth, nc * sizeof(size_t));
-        if (d) b->depth = d;
-        size_t *p = (size_t *)gv_realloc(b->parent, nc * sizeof(size_t));
-        if (p) b->parent = p;
-        if (!v || !d || !p) return -1;
-        b->cap = nc;
-    }
-    if (gdb_visited_insert(&b->seen, id) < 0) return -1;
-    b->ids[b->count] = id;
-    b->depth[b->count] = depth;
-    b->parent[b->count] = parent;
-    b->count++;
-    return 0;
-}
-
-int gdb_bfs_run(const GV_GraphDB *g, uint64_t start, size_t max_depth, uint64_t stop_at,
-                GV_GdbBfs *b)
-{
-    if (gdb_bfs_push(b, start, 0, 0) != 0) return 0;
-    for (size_t front = 0; front < b->count; front++) {
-        if (b->depth[front] >= max_depth) continue;
-        NodeEntry *ne = gdb_find_node_entry(g, b->ids[front]);
-        if (!ne) continue;
-        for (int dir = 0; dir < 2; dir++) {
-            size_t n = dir == 0 ? ne->node.out_count : ne->node.in_count;
-            const GV_GraphEdgeRef *refs = dir == 0 ? ne->node.out_edges : ne->node.in_edges;
-            for (size_t k = 0; k < n; k++) {
-                uint64_t nbr = refs[k].neighbor_id;
-                if (gdb_visited_contains(&b->seen, nbr)) continue;
-                if (gdb_bfs_push(b, nbr, b->depth[front] + 1, front) != 0) return 0;
-                if (nbr == stop_at) return 1;
-            }
-        }
-    }
-    return 0;
-}
-
-int graph_shortest_path_hops(const GV_GraphDB *g, uint64_t from, uint64_t to,
-                             uint64_t *path_ids, size_t max_len)
-{
-    if (!g || !path_ids || max_len == 0) return -1;
-    graph_read_lock(g);
-    if (!gdb_find_node_entry(g, from) || !gdb_find_node_entry(g, to)) {
-        graph_read_unlock(g);
-        return -1;
-    }
-    if (from == to) {
-        path_ids[0] = from;
-        graph_read_unlock(g);
-        return 1;
-    }
-    GV_GdbBfs bfs;
-    if (gdb_bfs_init(&bfs, g->node_count + 1) != 0) {
-        graph_read_unlock(g);
-        return -1;
-    }
-    int rc = -1;
-    if (gdb_bfs_run(g, from, max_len - 1, to, &bfs)) {
-        size_t path_len = bfs.depth[bfs.count - 1] + 1;
-        size_t out_len = path_len < max_len ? path_len : max_len;
-        size_t slot = bfs.count - 1;
-        for (size_t i = path_len; i-- > 0; slot = bfs.parent[slot])
-            if (i < out_len) path_ids[i] = bfs.ids[slot];
-        rc = (int)out_len;
-    }
-    gdb_bfs_free(&bfs);
-    graph_read_unlock(g);
-    return rc;
 }

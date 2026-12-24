@@ -1,0 +1,1 @@
+MATCH (p:Person)-[:KNOWS]->(q) RETURN p.name, vector_distance(p.v, '1,1') AS d ORDER BY d SKIP 0 LIMIT 2

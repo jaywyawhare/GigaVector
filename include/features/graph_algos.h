@@ -2,12 +2,9 @@
  * @file graph_algos.h
  * @brief Graph data-science algorithm library for the GigaVector property graph.
  *
- * A TigerGraph-GDS-comparable set of classic graph algorithms operating on a
- * GV_GraphDB (see graph_db.h). Grouped into: centrality, community detection,
- * path/traversal, topological similarity & link prediction, classification, and
- * node embeddings. All algorithms treat the graph as directed where meaningful
- * and undirected otherwise (documented per function), and honour edge weights
- * where the algorithm is weighted.
+ * Centrality, community detection, paths, similarity and link prediction, classification and
+ * node embeddings over a GV_GraphDB. Each function says whether it follows edge direction and
+ * uses edge weights.
  *
  * Node results are returned in parallel arrays keyed by node_id; the caller owns
  * the result and frees it with the matching *_free helper. Every algorithm is
@@ -28,22 +25,15 @@ extern "C" {
 
 typedef struct GV_GAContext GV_GAContext;
 
-/** Build an algorithm context (snapshots the node set + id/index map). NULL on error/empty. */
+/** Build an algorithm context (the node set and its id to index map); NULL on error or an empty graph.
+ *  It holds the graph read lock until gv_ga_free: writers wait, and a write from the same thread deadlocks. */
 GV_GAContext *gv_ga_build(const GV_GraphDB *g);
 
-/** NOTE: a context pins the graph read snapshot for its whole lifetime.
- *  Every algorithm running on it sees one consistent view and concurrent
- *  writers block until gv_ga_free. Do NOT mutate the graph while any
- *  context built from it is alive (same-thread mutation deadlocks the
- *  rwlock); free the context first and build a new one after mutating. */
-
-/** Node/edge lookup through a pinned context (no extra locking; the context
- *  holds the graph read snapshot). Falls back to locked lookup when the
- *  context is not pinned. */
+/** Node or edge by id under the lock the context holds; NULL when absent. */
 const GV_GraphNode *gv_ga_node(const GV_GAContext *ctx, uint64_t node_id);
 const GV_GraphEdge *gv_ga_edge(const GV_GAContext *ctx, uint64_t edge_id);
 
-/** Non-zero while the context pins the graph read snapshot. */
+/** Non-zero for a context, which always holds the graph read lock; 0 for NULL. */
 int gv_ga_pinned(const GV_GAContext *ctx);
 /** Number of nodes N in the context. */
 size_t   gv_ga_count(const GV_GAContext *ctx);
@@ -143,11 +133,10 @@ int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t nu
                          size_t k, int directed, GV_GraphNodeScores *out);
 
 /** Spreading activation via weighted SpMV: seeds start at activation 1.0 and
- *  propagate for `iters` rounds - each round adds decay·(A·a) to the accumulated
+ *  propagate for `iters` rounds - each round adds decay*(A*a) to the accumulated
  *  activation (A = in-adjacency so activation flows along edges toward targets).
  *  directed!=0 follows edges; weighted!=0 uses edge weights. out->scores = total
- *  accumulated activation per node. This is the linear-algebra form of a
- *  spreading-activation / personalized-diffusion query. */
+ *  accumulated activation per node. */
 int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t num_seeds,
                             size_t iters, double decay, int directed, int weighted,
                             GV_GraphNodeScores *out);

@@ -105,7 +105,7 @@ static int kg_ext_read(void *ctx, GV_GraphDB *g, uint32_t tag, FILE *f, uint64_t
             return -1;
         }
         NodeEntry *ne = gdb_find_node_entry(g, id);
-        KG_EntityExt *x = ne ? kg_entity_ext_ensure(kg, ne) : NULL;
+        KG_EntityExt *x = ne ? kg_entity_ext_ensure(ne) : NULL;
         if (x) {
             x->view.created_at = created;
             x->view.confidence = conf;
@@ -119,7 +119,7 @@ static int kg_ext_read(void *ctx, GV_GraphDB *g, uint32_t tag, FILE *f, uint64_t
         uint64_t id, created;
         if (read_u64(f, &id) != 0 || read_u64(f, &created) != 0) return -1;
         EdgeEntry *ee = gdb_find_edge_entry(g, id);
-        KG_RelationExt *x = ee ? kg_relation_ext_ensure(kg, ee) : NULL;
+        KG_RelationExt *x = ee ? kg_relation_ext_ensure(ee) : NULL;
         if (x) x->view.created_at = created;
     }
     return 0;
@@ -158,7 +158,7 @@ static void kg_wal_apply_cb(void *ctx, uint8_t op, const uint8_t *p, const uint8
     if ((p = gv_wal_get_u64(p, end, &id)) != NULL &&
         kg_wal_get_embedding(p, end, &emb, &dim) != NULL && emb) {
         NodeEntry *ne = gdb_find_node_entry(kg->g, id);
-        KG_EntityExt *x = ne ? kg_entity_ext_ensure(kg, ne) : NULL;
+        KG_EntityExt *x = ne ? kg_entity_ext_ensure(ne) : NULL;
         if (x) kg_embedding_set(kg, x, emb, dim);
     }
     gv_free(emb);

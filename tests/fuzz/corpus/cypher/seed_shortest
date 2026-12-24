@@ -1,0 +1,1 @@
+MATCH p = shortestPath((a:Person {name:'Alice'})-[*..4]->(b)) WHERE EXISTS { MATCH (b)<--(a) WHERE a:Person } RETURN length(p), nodes(p)

@@ -209,7 +209,6 @@ typedef struct {
 } GV_SQLStmt;
 
 
-char *sql_strndup(const char *s, size_t n);
 int sql_kw_match(const char *s, size_t len, const char *kw);
 int sql_tokenize(GV_SQLTokenBuf *buf, const char *query);
 void sql_tokenbuf_free(GV_SQLTokenBuf *buf);

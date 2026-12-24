@@ -1,21 +1,11 @@
-/**
- * graph_matrix.c - matrix-native graph traversal (GraphBLAS-lite): variable-
- * length reachability as repeated boolean SpMV, and spreading activation as
- * weighted SpMV, both over the CSR adjacency matrix (graph_csr.h). These are the
- * property-graph equivalents of FalkorDB's "traversal == matrix multiply".
- */
+/** @file graph_matrix.c
+ *  @brief K-hop reachability and spreading activation as sparse matrix-vector products (graph_csr.h). */
 #include "features/graph_algos.h"
 #include "features/graph_csr.h"
+#include "features/graph_db_internal.h"
 #include "core/memory.h"
 
 #include <string.h>
-
-static uint64_t *fill_node_ids(const GV_GAContext *ctx, size_t N) {
-    uint64_t *ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
-    if (!ids) return NULL;
-    for (size_t i = 0; i < N; i++) ids[i] = gv_ga_id(ctx, i);
-    return ids;
-}
 
 int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t num_sources,
                          size_t k, int directed, GV_GraphNodeScores *out) {
@@ -31,11 +21,9 @@ int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t nu
     uint8_t *reached  = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
     uint8_t *frontier = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
     uint8_t *next     = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
-    uint64_t *ids     = fill_node_ids(ctx, N);
-    double  *scores   = (double *)gv_calloc(N, sizeof(double));
-    if (!M || !reached || !frontier || !next || !ids || !scores) {
+    if (!M || !reached || !frontier || !next || gdb_ga_scores(ctx, out) != 0) {
         gv_csr_free(M); gv_free(reached); gv_free(frontier); gv_free(next);
-        gv_free(ids); gv_free(scores); gv_ga_free(ctx);
+        gv_ga_free(ctx);
         return -1;
     }
 
@@ -55,9 +43,8 @@ int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t nu
         if (!anynew) break;
     }
 
-    for (size_t i = 0; i < N; i++) scores[i] = reached[i] ? 1.0 : 0.0;
+    for (size_t i = 0; i < N; i++) out->scores[i] = reached[i] ? 1.0 : 0.0;
 
-    out->node_ids = ids; out->scores = scores; out->count = N;
     gv_csr_free(M); gv_free(reached); gv_free(frontier); gv_free(next);
     gv_ga_free(ctx);
     return 0;
@@ -78,14 +65,13 @@ int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t n
 
     GV_CSR *M    = gv_csr_build(g, ctx, directed ? GV_CSR_IN : GV_CSR_UNDIRECTED, weighted);
     double *a    = (double *)gv_calloc(N, sizeof(double));
-    double *tot  = (double *)gv_calloc(N, sizeof(double));
     double *delt = (double *)gv_calloc(N, sizeof(double));
-    uint64_t *ids = fill_node_ids(ctx, N);
-    if (!M || !a || !tot || !delt || !ids) {
-        gv_csr_free(M); gv_free(a); gv_free(tot); gv_free(delt); gv_free(ids);
+    if (!M || !a || !delt || gdb_ga_scores(ctx, out) != 0) {
+        gv_csr_free(M); gv_free(a); gv_free(delt);
         gv_ga_free(ctx);
         return -1;
     }
+    double *tot = out->scores;
 
     for (size_t s = 0; s < num_seeds; s++) {
         size_t idx = gv_ga_index(ctx, seeds[s]);
@@ -99,7 +85,6 @@ int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t n
         double *tmp = a; a = delt; delt = tmp;
     }
 
-    out->node_ids = ids; out->scores = tot; out->count = N;
     gv_csr_free(M); gv_free(a); gv_free(delt); gv_ga_free(ctx);
     return 0;
 }

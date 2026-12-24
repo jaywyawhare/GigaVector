@@ -1,17 +1,10 @@
 /**
  * @file graph_linkpred.c
- * @brief Topological similarity & link-prediction measures for the GigaVector
- *        property graph (graph_algos.h).
- *
- * All measures operate on UNDIRECTED neighborhoods: N(x) is the deduplicated set
- * of nodes adjacent to x via out_edges OR in_edges, excluding x itself. Each
- * neighborhood is materialized as a sorted, deduplicated array of node IDs so
- * that intersections and unions reduce to linear two-pointer merges.
- *
- * Read-only w.r.t. the graph; no leaks (ASAN/valgrind-clean); deterministic.
+ * @brief Similarity and link prediction over undirected neighbourhoods, held as sorted arrays of distinct node ids.
  */
 
 #include "features/graph_algos.h"
+#include "features/graph_db_internal.h"
 #include "core/memory.h"
 
 #include <math.h>
@@ -25,12 +18,6 @@ typedef struct {
     size_t    count;
 } GV_Nbhd;
 
-static int cmp_u64(const void *pa, const void *pb) {
-    uint64_t a = *(const uint64_t *)pa;
-    uint64_t b = *(const uint64_t *)pb;
-    return (a < b) ? -1 : (a > b) ? 1 : 0;
-}
-
 static void nbhd_free(GV_Nbhd *n) {
     if (!n) return;
     gv_free(n->ids);
@@ -38,12 +25,36 @@ static void nbhd_free(GV_Nbhd *n) {
     n->count = 0;
 }
 
-/**
- * Build the undirected neighborhood of node `self` into `out`.
- * Returns 0 on success (including an empty neighborhood), -1 on allocation error.
- * On error `out` is left zeroed.
- */
-static int nbhd_build(const GV_GraphNode *node, uint64_t self, GV_Nbhd *out) {
+/** @brief Append the neighbours of @p node other than @p skip to @p buf at @p n; returns the new count. */
+static size_t nbhd_append(const GV_GdbAdj *node, uint64_t skip, uint64_t *buf, size_t n) {
+    for (size_t i = 0; i < node->out_count; i++) {
+        uint64_t nid = node->out[i].neighbor_id;
+        if (nid != skip) buf[n++] = nid;
+    }
+    for (size_t i = 0; i < node->in_count; i++) {
+        uint64_t nid = node->in[i].neighbor_id;
+        if (nid != skip) buf[n++] = nid;
+    }
+    return n;
+}
+
+/** @brief Move @p buf with @p n ids into @p out, sorted and without duplicates. */
+static void nbhd_take(uint64_t *buf, size_t n, GV_Nbhd *out) {
+    if (n == 0) {
+        gv_free(buf);
+        return;
+    }
+    qsort(buf, n, sizeof(*buf), gdb_u64_cmp);
+    size_t uniq = 1;
+    for (size_t i = 1; i < n; i++) {
+        if (buf[i] != buf[uniq - 1]) buf[uniq++] = buf[i];
+    }
+    out->ids = buf;
+    out->count = uniq;
+}
+
+/** @brief Neighbourhood of node @p self in @p out, empty when @p node is NULL; 0 or -1. */
+static int nbhd_build(const GV_GdbAdj *node, uint64_t self, GV_Nbhd *out) {
     out->ids = NULL;
     out->count = 0;
     if (!node) return 0;
@@ -53,35 +64,11 @@ static int nbhd_build(const GV_GraphNode *node, uint64_t self, GV_Nbhd *out) {
 
     uint64_t *buf = gv_alloc(raw * sizeof(*buf));
     if (!buf) return -1;
-
-    size_t n = 0;
-    for (size_t i = 0; i < node->out_count; i++) {
-        uint64_t nid = node->out_edges[i].neighbor_id;
-        if (nid != self) buf[n++] = nid;
-    }
-    for (size_t i = 0; i < node->in_count; i++) {
-        uint64_t nid = node->in_edges[i].neighbor_id;
-        if (nid != self) buf[n++] = nid;
-    }
-
-    if (n == 0) {
-        gv_free(buf);
-        return 0;
-    }
-
-    qsort(buf, n, sizeof(*buf), cmp_u64);
-
-    size_t uniq = 1;
-    for (size_t i = 1; i < n; i++) {
-        if (buf[i] != buf[uniq - 1]) buf[uniq++] = buf[i];
-    }
-
-    out->ids = buf;
-    out->count = uniq;
+    nbhd_take(buf, nbhd_append(node, self, buf, 0), out);
     return 0;
 }
 
-/** |N(a) ∩ N(b)| over two sorted, deduplicated arrays. */
+/** @brief Number of ids two sorted, deduplicated neighborhoods share. */
 static size_t nbhd_intersection_size(const GV_Nbhd *a, const GV_Nbhd *b) {
     size_t i = 0, j = 0, c = 0;
     while (i < a->count && j < b->count) {
@@ -96,34 +83,31 @@ static size_t nbhd_intersection_size(const GV_Nbhd *a, const GV_Nbhd *b) {
     return c;
 }
 
-/** |N(a) ∪ N(b)| = |N(a)| + |N(b)| - |N(a) ∩ N(b)|. */
+/** @brief Size of the union of two neighborhoods that share @p inter ids. */
 static size_t nbhd_union_size(const GV_Nbhd *a, const GV_Nbhd *b, size_t inter) {
     return a->count + b->count - inter;
 }
 
 /** Undirected degree deg(c) = |N(c)|. */
 static size_t undirected_degree(const GV_GraphDB *g, uint64_t id) {
-    const GV_GraphNode *node = graph_get_node_unlocked(g, id);
-    if (!node) return 0;
+    GV_GdbAdj adj;
     GV_Nbhd n;
-    if (nbhd_build(node, id, &n) != 0) return 0;
+    if (nbhd_build(gdb_adj_of(g, id, &adj), id, &n) != 0) return 0;
     size_t deg = n.count;
     nbhd_free(&n);
     return deg;
 }
 
-/**
- * Common scaffold: fetch both nodes, build both neighborhoods.
- * Returns 0 on success (na/nb populated), -1 if a or b is absent (caller returns
- * -1.0), -2 on allocation failure (caller returns 0.0 - read-only best effort).
- */
+/** @brief Neighbourhoods of @p a and @p b: 0, -1 when a node is absent, -2 when out of memory. */
 static int prep_pair(const GV_GraphDB *g, uint64_t a, uint64_t b,
                      GV_Nbhd *na, GV_Nbhd *nb) {
     na->ids = NULL; na->count = 0;
     nb->ids = NULL; nb->count = 0;
 
-    const GV_GraphNode *pa = graph_get_node_unlocked(g, a);
-    const GV_GraphNode *pb = graph_get_node_unlocked(g, b);
+    GV_GdbAdj pa_adj;
+    const GV_GdbAdj *pa = gdb_adj_of(g, a, &pa_adj);
+    GV_GdbAdj pb_adj;
+    const GV_GdbAdj *pb = gdb_adj_of(g, b, &pb_adj);
     if (!pa || !pb) return -1;
 
     if (nbhd_build(pa, a, na) != 0) return -2;
@@ -131,98 +115,7 @@ static int prep_pair(const GV_GraphDB *g, uint64_t a, uint64_t b,
     return 0;
 }
 
-static double common_neighbors_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    GV_Nbhd na, nb;
-    int rc = prep_pair(g, a, b, &na, &nb);
-    if (rc == -1) return -1.0;
-    if (rc == -2) return 0.0;
-    double v = (double)nbhd_intersection_size(&na, &nb);
-    nbhd_free(&na); nbhd_free(&nb);
-    return v;
-}
-
-/** @brief Evaluate a pair measure under one graph read lock with direct node lookups. */
-static double locked_pair(const GV_GraphDB *g, uint64_t a, uint64_t b,
-                          double (*impl)(const GV_GraphDB *, uint64_t, uint64_t)) {
-    if (!g) return -1.0;
-    graph_read_lock(g);
-    double v = impl(g, a, b);
-    graph_read_unlock(g);
-    return v;
-}
-
-double graph_common_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    return locked_pair(g, a, b, common_neighbors_impl);
-}
-
-static double total_neighbors_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    GV_Nbhd na, nb;
-    int rc = prep_pair(g, a, b, &na, &nb);
-    if (rc == -1) return -1.0;
-    if (rc == -2) return 0.0;
-    size_t inter = nbhd_intersection_size(&na, &nb);
-    double v = (double)nbhd_union_size(&na, &nb, inter);
-    nbhd_free(&na); nbhd_free(&nb);
-    return v;
-}
-
-double graph_total_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    return locked_pair(g, a, b, total_neighbors_impl);
-}
-
-static double preferential_attachment_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    GV_Nbhd na, nb;
-    int rc = prep_pair(g, a, b, &na, &nb);
-    if (rc == -1) return -1.0;
-    if (rc == -2) return 0.0;
-    double v = (double)na.count * (double)nb.count;
-    nbhd_free(&na); nbhd_free(&nb);
-    return v;
-}
-
-double graph_preferential_attachment(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    return locked_pair(g, a, b, preferential_attachment_impl);
-}
-
-static double jaccard_similarity_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    GV_Nbhd na, nb;
-    int rc = prep_pair(g, a, b, &na, &nb);
-    if (rc == -1) return -1.0;
-    if (rc == -2) return 0.0;
-    size_t inter = nbhd_intersection_size(&na, &nb);
-    size_t uni = nbhd_union_size(&na, &nb, inter);
-    double v = (uni == 0) ? 0.0 : (double)inter / (double)uni;
-    nbhd_free(&na); nbhd_free(&nb);
-    return v;
-}
-
-double graph_jaccard_similarity(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    return locked_pair(g, a, b, jaccard_similarity_impl);
-}
-
-static double cosine_neighborhood_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    GV_Nbhd na, nb;
-    int rc = prep_pair(g, a, b, &na, &nb);
-    if (rc == -1) return -1.0;
-    if (rc == -2) return 0.0;
-    double v = 0.0;
-    if (na.count != 0 && nb.count != 0) {
-        size_t inter = nbhd_intersection_size(&na, &nb);
-        v = (double)inter / sqrt((double)na.count * (double)nb.count);
-    }
-    nbhd_free(&na); nbhd_free(&nb);
-    return v;
-}
-
-double graph_cosine_neighborhood(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    return locked_pair(g, a, b, cosine_neighborhood_impl);
-}
-
-/**
- * Walk the intersection of N(a) and N(b), invoking a weighting term for each
- * common neighbor c. `weight_for_deg` returns the contribution given deg(c);
- * a return of 0.0 (used for skipped nodes) simply adds nothing.
- */
+/** @brief Sum of @p weight_for_deg over the degrees of the common neighbours. */
 static double intersection_degree_sum(const GV_GraphDB *g,
                                       const GV_Nbhd *a, const GV_Nbhd *b,
                                       double (*weight_for_deg)(size_t deg)) {
@@ -254,58 +147,97 @@ static double resource_alloc_term(size_t deg) {
     return 1.0 / (double)deg;
 }
 
-static double adamic_adar_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
+typedef double (*NbhdMeasure)(const GV_GraphDB *g, const GV_Nbhd *a, const GV_Nbhd *b);
+
+static double common_neighbors(const GV_GraphDB *g, const GV_Nbhd *a, const GV_Nbhd *b) {
+    (void)g;
+    return (double)nbhd_intersection_size(a, b);
+}
+
+static double total_neighbors(const GV_GraphDB *g, const GV_Nbhd *a, const GV_Nbhd *b) {
+    (void)g;
+    return (double)nbhd_union_size(a, b, nbhd_intersection_size(a, b));
+}
+
+static double preferential_attachment(const GV_GraphDB *g, const GV_Nbhd *a, const GV_Nbhd *b) {
+    (void)g;
+    return (double)a->count * (double)b->count;
+}
+
+static double jaccard_similarity(const GV_GraphDB *g, const GV_Nbhd *a, const GV_Nbhd *b) {
+    (void)g;
+    size_t inter = nbhd_intersection_size(a, b);
+    size_t uni = nbhd_union_size(a, b, inter);
+    return (uni == 0) ? 0.0 : (double)inter / (double)uni;
+}
+
+static double cosine_neighborhood(const GV_GraphDB *g, const GV_Nbhd *a, const GV_Nbhd *b) {
+    (void)g;
+    if (a->count == 0 || b->count == 0) return 0.0;
+    return (double)nbhd_intersection_size(a, b) / sqrt((double)a->count * (double)b->count);
+}
+
+static double adamic_adar(const GV_GraphDB *g, const GV_Nbhd *a, const GV_Nbhd *b) {
+    return intersection_degree_sum(g, a, b, adamic_adar_term);
+}
+
+static double resource_allocation(const GV_GraphDB *g, const GV_Nbhd *a, const GV_Nbhd *b) {
+    return intersection_degree_sum(g, a, b, resource_alloc_term);
+}
+
+static NbhdMeasure measure_fn(GV_GraphSimMeasure measure) {
+    switch (measure) {
+        case GV_GSIM_COSINE:                  return cosine_neighborhood;
+        case GV_GSIM_COMMON_NEIGHBORS:        return common_neighbors;
+        case GV_GSIM_ADAMIC_ADAR:             return adamic_adar;
+        case GV_GSIM_RESOURCE_ALLOCATION:     return resource_allocation;
+        case GV_GSIM_PREFERENTIAL_ATTACHMENT: return preferential_attachment;
+        case GV_GSIM_JACCARD:
+        default:                              return jaccard_similarity;
+    }
+}
+
+/** @brief Measure of nodes @p a and @p b under one read lock; -1.0 when one is absent, 0.0 when out of memory. */
+static double pair_measure(const GV_GraphDB *g, uint64_t a, uint64_t b, NbhdMeasure measure) {
+    if (!g) return -1.0;
     GV_Nbhd na, nb;
+    graph_read_lock(g);
     int rc = prep_pair(g, a, b, &na, &nb);
-    if (rc == -1) return -1.0;
-    if (rc == -2) return 0.0;
-    double v = intersection_degree_sum(g, &na, &nb, adamic_adar_term);
-    nbhd_free(&na); nbhd_free(&nb);
+    double v = rc == 0 ? measure(g, &na, &nb) : rc == -1 ? -1.0 : 0.0;
+    graph_read_unlock(g);
+    if (rc == 0) {
+        nbhd_free(&na);
+        nbhd_free(&nb);
+    }
     return v;
+}
+
+double graph_common_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b) {
+    return pair_measure(g, a, b, common_neighbors);
+}
+
+double graph_total_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b) {
+    return pair_measure(g, a, b, total_neighbors);
+}
+
+double graph_preferential_attachment(const GV_GraphDB *g, uint64_t a, uint64_t b) {
+    return pair_measure(g, a, b, preferential_attachment);
+}
+
+double graph_jaccard_similarity(const GV_GraphDB *g, uint64_t a, uint64_t b) {
+    return pair_measure(g, a, b, jaccard_similarity);
+}
+
+double graph_cosine_neighborhood(const GV_GraphDB *g, uint64_t a, uint64_t b) {
+    return pair_measure(g, a, b, cosine_neighborhood);
 }
 
 double graph_adamic_adar(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    return locked_pair(g, a, b, adamic_adar_impl);
-}
-
-static double resource_allocation_impl(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    GV_Nbhd na, nb;
-    int rc = prep_pair(g, a, b, &na, &nb);
-    if (rc == -1) return -1.0;
-    if (rc == -2) return 0.0;
-    double v = intersection_degree_sum(g, &na, &nb, resource_alloc_term);
-    nbhd_free(&na); nbhd_free(&nb);
-    return v;
+    return pair_measure(g, a, b, adamic_adar);
 }
 
 double graph_resource_allocation(const GV_GraphDB *g, uint64_t a, uint64_t b) {
-    return locked_pair(g, a, b, resource_allocation_impl);
-}
-
-/** @brief Evaluate @p measure from two prebuilt neighbourhoods. */
-static double measure_nbhd(const GV_GraphDB *g, const GV_Nbhd *na, const GV_Nbhd *nb,
-                           GV_GraphSimMeasure measure) {
-    switch (measure) {
-        case GV_GSIM_COSINE: {
-            if (na->count == 0 || nb->count == 0) return 0.0;
-            size_t inter = nbhd_intersection_size(na, nb);
-            return (double)inter / sqrt((double)na->count * (double)nb->count);
-        }
-        case GV_GSIM_COMMON_NEIGHBORS:
-            return (double)nbhd_intersection_size(na, nb);
-        case GV_GSIM_ADAMIC_ADAR:
-            return intersection_degree_sum(g, na, nb, adamic_adar_term);
-        case GV_GSIM_RESOURCE_ALLOCATION:
-            return intersection_degree_sum(g, na, nb, resource_alloc_term);
-        case GV_GSIM_PREFERENTIAL_ATTACHMENT:
-            return (double)na->count * (double)nb->count;
-        case GV_GSIM_JACCARD:
-        default: {
-            size_t inter = nbhd_intersection_size(na, nb);
-            size_t uni = nbhd_union_size(na, nb, inter);
-            return (uni == 0) ? 0.0 : (double)inter / (double)uni;
-        }
-    }
+    return pair_measure(g, a, b, resource_allocation);
 }
 
 typedef struct {
@@ -355,55 +287,24 @@ static void topk_offer(GV_ScoredNode *h, size_t *n, size_t k, GV_ScoredNode x) {
     h[i] = x;
 }
 
-/**
- * Build the 2-hop candidate set: all distinct nodes reachable via one of `node`'s
- * neighbors, excluding `node` itself. Returns a sorted, deduplicated array in
- * `*out_ids`/`*out_count`. Returns 0 on success (possibly empty), -1 on alloc
- * failure.
- */
-static int build_candidates(const GV_GraphDB *g, uint64_t node,
-                            const GV_Nbhd *nself,
-                            uint64_t **out_ids, size_t *out_count) {
-    *out_ids = NULL;
-    *out_count = 0;
+/** @brief Distinct nodes adjacent to a neighbour of @p node, without @p node itself; 0 or -1. */
+static int build_candidates(const GV_GraphDB *g, uint64_t node, const GV_Nbhd *nself, GV_Nbhd *out) {
+    out->ids = NULL;
+    out->count = 0;
 
+    GV_GdbAdj nb;
     size_t cap = 0;
-    for (size_t i = 0; i < nself->count; i++) {
-        const GV_GraphNode *nb = graph_get_node_unlocked(g, nself->ids[i]);
-        if (nb) cap += nb->out_count + nb->in_count;
-    }
+    for (size_t i = 0; i < nself->count; i++)
+        if (gdb_adj_of(g, nself->ids[i], &nb)) cap += nb.out_count + nb.in_count;
     if (cap == 0) return 0;
 
     uint64_t *buf = gv_alloc(cap * sizeof(*buf));
     if (!buf) return -1;
 
     size_t n = 0;
-    for (size_t i = 0; i < nself->count; i++) {
-        const GV_GraphNode *nb = graph_get_node_unlocked(g, nself->ids[i]);
-        if (!nb) continue;
-        for (size_t k = 0; k < nb->out_count; k++) {
-            uint64_t cid = nb->out_edges[k].neighbor_id;
-            if (cid != node) buf[n++] = cid;
-        }
-        for (size_t k = 0; k < nb->in_count; k++) {
-            uint64_t cid = nb->in_edges[k].neighbor_id;
-            if (cid != node) buf[n++] = cid;
-        }
-    }
-
-    if (n == 0) {
-        gv_free(buf);
-        return 0;
-    }
-
-    qsort(buf, n, sizeof(*buf), cmp_u64);
-    size_t uniq = 1;
-    for (size_t i = 1; i < n; i++) {
-        if (buf[i] != buf[uniq - 1]) buf[uniq++] = buf[i];
-    }
-
-    *out_ids = buf;
-    *out_count = uniq;
+    for (size_t i = 0; i < nself->count; i++)
+        if (gdb_adj_of(g, nself->ids[i], &nb)) n = nbhd_append(&nb, node, buf, n);
+    nbhd_take(buf, n, out);
     return 0;
 }
 
@@ -417,73 +318,42 @@ int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure me
 
     graph_read_lock(g);
 
-    const GV_GraphNode *self = graph_get_node_unlocked(g, node);
-    if (!self) { graph_read_unlock(g); return 0; }
-
-    GV_Nbhd nself;
-    if (nbhd_build(self, node, &nself) != 0) { graph_read_unlock(g); return -1; }
-    if (nself.count == 0) {
-        nbhd_free(&nself);
-        graph_read_unlock(g);
-        return 0;
-    }
-
-    uint64_t *cands = NULL;
-    size_t ncands = 0;
-    int rc = build_candidates(g, node, &nself, &cands, &ncands);
-    if (rc != 0) { nbhd_free(&nself); graph_read_unlock(g); return -1; }
-    if (ncands == 0) { nbhd_free(&nself); graph_read_unlock(g); return 0; }
-
-    size_t take_cap = k < ncands ? k : ncands;
-    if (take_cap == 0) { gv_free(cands); nbhd_free(&nself); graph_read_unlock(g); return 0; }
-    GV_ScoredNode *scored = gv_alloc(take_cap * sizeof(*scored));
-    if (!scored) { gv_free(cands); nbhd_free(&nself); graph_read_unlock(g); return -1; }
-
+    GV_GdbAdj adj;
+    GV_Nbhd nself = {0}, cands = {0};
+    GV_ScoredNode *scored = NULL;
     size_t found = 0;
-    for (size_t i = 0; i < ncands; i++) {
-        const GV_GraphNode *cn = graph_get_node_unlocked(g, cands[i]);
-        if (!cn) continue;
+    int rc = nbhd_build(gdb_adj_of(g, node, &adj), node, &nself);
+    if (rc == 0) rc = build_candidates(g, node, &nself, &cands);
+    size_t cap = k < cands.count ? k : cands.count;
+    if (rc == 0 && cap > 0 && !(scored = gv_alloc(cap * sizeof(*scored)))) rc = -1;
+
+    NbhdMeasure score = measure_fn(measure);
+    for (size_t i = 0; rc == 0 && scored && i < cands.count; i++) {
         GV_Nbhd nc;
-        if (nbhd_build(cn, cands[i], &nc) != 0) {
-            gv_free(scored); gv_free(cands); nbhd_free(&nself);
-            graph_read_unlock(g);
-            return -1;
-        }
-        GV_ScoredNode x = { cands[i], measure_nbhd(g, &nself, &nc, measure) };
+        if (!gdb_adj_of(g, cands.ids[i], &adj)) continue;
+        rc = nbhd_build(&adj, cands.ids[i], &nc);
+        if (rc != 0) break;
+        topk_offer(scored, &found, cap, (GV_ScoredNode){ cands.ids[i], score(g, &nself, &nc) });
         nbhd_free(&nc);
-        topk_offer(scored, &found, take_cap, x);
     }
-    gv_free(cands);
+    graph_read_unlock(g);
+    nbhd_free(&cands);
     nbhd_free(&nself);
 
-    if (found == 0) {
-        gv_free(scored);
-        graph_read_unlock(g);
-        return 0;
+    if (rc == 0 && found > 0) {
+        qsort(scored, found, sizeof(*scored), cmp_scored_desc);
+        out->node_ids = gv_alloc(found * sizeof(*out->node_ids));
+        out->scores = gv_alloc(found * sizeof(*out->scores));
+        if (!out->node_ids || !out->scores) {
+            graph_node_scores_free(out);
+            rc = -1;
+        }
     }
-
-    qsort(scored, found, sizeof(*scored), cmp_scored_desc);
-    size_t take = found;
-
-    uint64_t *ids = gv_alloc(take * sizeof(*ids));
-    double   *scr = gv_alloc(take * sizeof(*scr));
-    if (!ids || !scr) {
-        gv_free(ids);
-        gv_free(scr);
-        gv_free(scored);
-        graph_read_unlock(g);
-        return -1;
+    for (size_t i = 0; rc == 0 && i < found; i++) {
+        out->node_ids[i] = scored[i].node_id;
+        out->scores[i] = scored[i].score;
     }
-
-    for (size_t i = 0; i < take; i++) {
-        ids[i] = scored[i].node_id;
-        scr[i] = scored[i].score;
-    }
+    if (rc == 0) out->count = found;
     gv_free(scored);
-    graph_read_unlock(g);
-
-    out->node_ids = ids;
-    out->scores = scr;
-    out->count = take;
-    return 0;
+    return rc;
 }

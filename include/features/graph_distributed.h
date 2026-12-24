@@ -2,12 +2,8 @@
  * @file graph_distributed.h
  * @brief Cross-partition graph traversal.
  *
- * A large graph is partitioned across several GV_GraphDB instances (one per
- * node/shard); each node's adjacency lives on the partition that owns it, so an
- * edge may cross a partition boundary. graph_dist_khop() runs a breadth-first
- * k-hop expansion that routes every node's neighbour lookup to its owning
- * partition and deduplicates the visited set globally - the distributed
- * traversal primitive underneath multi-hop graph queries.
+ * Each node's adjacency lives on the partition (a GV_GraphDB) that owns the node, so an edge
+ * may cross partitions. Expansions send every neighbour lookup to the owning partition.
  */
 
 #ifndef GIGAVECTOR_GV_GRAPH_DISTRIBUTED_H

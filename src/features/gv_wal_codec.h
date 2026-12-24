@@ -78,13 +78,15 @@ static inline void gv_wal_put_u8(GV_WalBuf *b, uint8_t v)
 static inline void gv_wal_put_u32(GV_WalBuf *b, uint32_t v)
 {
     if (!gv_wal_reserve(b, 4)) return;
-    for (int i = 0; i < 4; i++) b->buf[b->len++] = (uint8_t)(v >> (8 * i));
+    gv_put_u32(b->buf + b->len, v);
+    b->len += 4;
 }
 
 static inline void gv_wal_put_u64(GV_WalBuf *b, uint64_t v)
 {
     if (!gv_wal_reserve(b, 8)) return;
-    for (int i = 0; i < 8; i++) b->buf[b->len++] = (uint8_t)(v >> (8 * i));
+    gv_put_u64(b->buf + b->len, v);
+    b->len += 8;
 }
 
 static inline void gv_wal_put_f32(GV_WalBuf *b, float v)
@@ -94,18 +96,6 @@ static inline void gv_wal_put_f32(GV_WalBuf *b, float v)
     gv_wal_put_u32(b, bits);
 }
 
-static inline void gv_wal_put_str(GV_WalBuf *b, const char *s)
-{
-    size_t n = s ? strlen(s) : 0;
-    if (!gv_wal_reserve(b, 4)) return;
-    if (n > UINT32_MAX || !gv_wal_reserve(b, n)) return;
-    gv_wal_put_u32(b, (uint32_t)n);
-    if (n) {
-        memcpy(b->buf + b->len, s, n);
-        b->len += n;
-    }
-}
-
 static inline void gv_wal_put_bytes(GV_WalBuf *b, const void *p, size_t n)
 {
     if (!gv_wal_reserve(b, n)) return;
@@ -113,6 +103,14 @@ static inline void gv_wal_put_bytes(GV_WalBuf *b, const void *p, size_t n)
         memcpy(b->buf + b->len, p, n);
         b->len += n;
     }
+}
+
+static inline void gv_wal_put_str(GV_WalBuf *b, const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    if (n > UINT32_MAX) return;
+    gv_wal_put_u32(b, (uint32_t)n);
+    gv_wal_put_bytes(b, s, n);
 }
 
 static inline const uint8_t *gv_wal_get_u8(const uint8_t *p, const uint8_t *end,
@@ -127,8 +125,7 @@ static inline const uint8_t *gv_wal_get_u32(const uint8_t *p, const uint8_t *end
                                             uint32_t *v)
 {
     if (end - p < 4) return NULL;
-    *v = 0;
-    for (int i = 0; i < 4; i++) *v |= (uint32_t)p[i] << (8 * i);
+    *v = gv_get_u32(p);
     return p + 4;
 }
 
@@ -136,8 +133,7 @@ static inline const uint8_t *gv_wal_get_u64(const uint8_t *p, const uint8_t *end
                                             uint64_t *v)
 {
     if (end - p < 8) return NULL;
-    *v = 0;
-    for (int i = 0; i < 8; i++) *v |= (uint64_t)p[i] << (8 * i);
+    *v = gv_get_u64(p);
     return p + 8;
 }
 

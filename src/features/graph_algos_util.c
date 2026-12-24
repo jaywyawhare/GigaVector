@@ -3,6 +3,7 @@
  * a dense node id<->index context and the result-container free functions.
  */
 #include "features/graph_algos.h"
+#include "features/graph_db_internal.h"
 #include "core/memory.h"
 
 #include <string.h>
@@ -10,12 +11,13 @@
 struct GV_GAContext {
     uint64_t *ids;
     size_t    N;
+    uint32_t *dense;
+    uint64_t  dense_max;
     uint64_t *key;
     size_t   *val;
     uint8_t  *occ;
     size_t    cap;
     GV_GraphDB *g;
-    int        pinned;
 };
 
 static size_t ga_hash(uint64_t id, size_t cap) {
@@ -30,8 +32,6 @@ GV_GAContext *gv_ga_build(const GV_GraphDB *g) {
     graph_read_lock(g);
     size_t N = graph_node_count(g);
     ctx->g = (GV_GraphDB *)g;
-    ctx->pinned = 1;
-
     ctx->N = N;
     if (N == 0) return ctx;
 
@@ -39,6 +39,16 @@ GV_GAContext *gv_ga_build(const GV_GraphDB *g) {
     if (!ctx->ids) { gv_ga_free(ctx); return NULL; }
     int wrote = graph_get_all_node_ids_unlocked(g, ctx->ids, N);
     if (wrote < 0 || (size_t)wrote != N) { gv_ga_free(ctx); return NULL; }
+
+    uint64_t max = 0;
+    for (size_t i = 0; i < N; i++) if (ctx->ids[i] > max) max = ctx->ids[i];
+    if (max / 8 < N && N < UINT32_MAX) {
+        ctx->dense = (uint32_t *)gv_calloc((size_t)max + 1, sizeof(uint32_t));
+        if (!ctx->dense) { gv_ga_free(ctx); return NULL; }
+        ctx->dense_max = max;
+        for (size_t i = 0; i < N; i++) ctx->dense[ctx->ids[i]] = (uint32_t)i + 1;
+        return ctx;
+    }
 
     ctx->cap = N * 2 + 1;
     ctx->key = (uint64_t *)gv_alloc(ctx->cap * sizeof(uint64_t));
@@ -69,6 +79,8 @@ uint64_t gv_ga_id(const GV_GAContext *ctx, size_t idx) {
 }
 
 size_t gv_ga_index(const GV_GAContext *ctx, uint64_t node_id) {
+    if (ctx && ctx->dense)
+        return node_id <= ctx->dense_max ? (size_t)ctx->dense[node_id] - 1 : (size_t)-1;
     if (!ctx || ctx->cap == 0) return (size_t)-1;
     size_t h = ga_hash(node_id, ctx->cap);
     for (size_t j = 0; j < ctx->cap; j++) {
@@ -80,25 +92,59 @@ size_t gv_ga_index(const GV_GAContext *ctx, uint64_t node_id) {
 }
 
 const GV_GraphNode *gv_ga_node(const GV_GAContext *ctx, uint64_t node_id) {
-    if (!ctx || !ctx->pinned) return graph_get_node(ctx ? ctx->g : NULL, node_id);
-    return graph_get_node_unlocked(ctx->g, node_id);
+    return ctx ? graph_get_node_unlocked(ctx->g, node_id) : NULL;
 }
 
 const GV_GraphEdge *gv_ga_edge(const GV_GAContext *ctx, uint64_t edge_id) {
-    if (!ctx || !ctx->pinned) return graph_get_edge(ctx ? ctx->g : NULL, edge_id);
-    return graph_get_edge_unlocked(ctx->g, edge_id);
+    return ctx ? graph_get_edge_unlocked(ctx->g, edge_id) : NULL;
 }
 
-int gv_ga_pinned(const GV_GAContext *ctx) { return ctx ? ctx->pinned : 0; }
+const GV_GdbAdj *gv_ga_adj(const GV_GAContext *ctx, uint64_t node_id, GV_GdbAdj *adj) {
+    return ctx ? gdb_adj_of(ctx->g, node_id, adj) : NULL;
+}
+
+double gv_ga_weight(const GV_GAContext *ctx, const GV_GdbAdj *adj, int in, size_t i) {
+    const GV_GdbEdgeTag *tags = in ? adj->in_tag : adj->out_tag;
+    return (double)(tags ? tags[i] : gdb_edge_tag(ctx->g, (in ? adj->in : adj->out)[i].edge_id)).weight;
+}
+
+int gv_ga_pinned(const GV_GAContext *ctx) { return ctx != NULL; }
 
 void gv_ga_free(GV_GAContext *ctx) {
     if (!ctx) return;
-    if (ctx->pinned && ctx->g) graph_read_unlock(ctx->g);
+    graph_read_unlock(ctx->g);
     gv_free(ctx->ids);
+    gv_free(ctx->dense);
     gv_free(ctx->key);
     gv_free(ctx->val);
     gv_free(ctx->occ);
     gv_free(ctx);
+}
+
+/** @brief New array of the node ids of @p ctx, or NULL. */
+static uint64_t *ga_ids(const GV_GAContext *ctx) {
+    uint64_t *ids = (uint64_t *)gv_alloc(ctx->N * sizeof(uint64_t));
+    if (ids) memcpy(ids, ctx->ids, ctx->N * sizeof(uint64_t));
+    return ids;
+}
+
+int gdb_ga_scores(const GV_GAContext *ctx, GV_GraphNodeScores *out) {
+    out->node_ids = ga_ids(ctx);
+    out->scores = (double *)gv_calloc(ctx->N, sizeof(double));
+    out->count = ctx->N;
+    if (out->node_ids && out->scores) return 0;
+    graph_node_scores_free(out);
+    return -1;
+}
+
+int gdb_ga_labels(const GV_GAContext *ctx, GV_GraphNodeLabels *out) {
+    out->node_ids = ga_ids(ctx);
+    out->labels = (int64_t *)gv_alloc(ctx->N * sizeof(int64_t));
+    out->count = ctx->N;
+    out->num_labels = 0;
+    if (out->node_ids && out->labels) return 0;
+    graph_node_labels_free(out);
+    return -1;
 }
 
 void graph_node_scores_free(GV_GraphNodeScores *s) {

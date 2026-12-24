@@ -22,7 +22,6 @@
 #define KG_LEGACY_MAGIC_LEN 4
 #define KG_LEGACY_VERSION   1
 #define KG_EXT_TAG          0x3158474Bu
-#define KG_INITIAL_IDX      64
 
 typedef struct {
     uint64_t *ids;
@@ -44,6 +43,16 @@ typedef struct KG_IndexEntry {
     KG_IdList              list;
     struct KG_IndexEntry  *next;
 } KG_IndexEntry;
+
+typedef struct KG_VecIndex KG_VecIndex;
+
+/** What a vector index covers; the texts belong to the index. */
+typedef struct {
+    const char *name, *label, *prop;
+    GV_DistanceType metric;
+    size_t dim, count;
+    int stale;      /**< its last rebuild failed: it must not be searched */
+} KG_VecIndexInfo;
 
 struct GV_KnowledgeGraph {
     GV_KGConfig config;
@@ -68,6 +77,7 @@ struct GV_KnowledgeGraph {
     GV_GraphPropIndex *prop_index;
     char             **prop_index_keys;
     size_t             prop_index_nkeys;
+    KG_VecIndex       *vec_index;
 
     char *legacy_path;
 };
@@ -95,8 +105,8 @@ struct GV_KnowledgeGraph {
 uint64_t kg_hash_string(const char *str);
 KG_EntityExt *kg_entity_ext(const GV_KnowledgeGraph *kg, uint64_t entity_id);
 KG_RelationExt *kg_relation_ext(const GV_KnowledgeGraph *kg, uint64_t relation_id);
-KG_EntityExt *kg_entity_ext_ensure(GV_KnowledgeGraph *kg, NodeEntry *ne);
-KG_RelationExt *kg_relation_ext_ensure(GV_KnowledgeGraph *kg, EdgeEntry *ee);
+KG_EntityExt *kg_entity_ext_ensure(NodeEntry *ne);
+KG_RelationExt *kg_relation_ext_ensure(EdgeEntry *ee);
 KG_IndexEntry *kg_index_find(KG_IndexEntry **table, size_t buckets, uint64_t key);
 int kg_embedding_set(GV_KnowledgeGraph *kg, KG_EntityExt *x, const float *emb, size_t dim);
 const float *kg_embedding_get(const GV_KnowledgeGraph *kg, uint64_t entity_id);
@@ -104,19 +114,35 @@ int kg_insert_entity_with_id(GV_KnowledgeGraph *kg, uint64_t eid, const char *na
                              const char *type, const float *embedding, size_t dimension);
 int kg_insert_relation_with_id(GV_KnowledgeGraph *kg, uint64_t rid, uint64_t subject,
                                const char *predicate, uint64_t object, float weight);
-int kg_entity_prop_apply(GV_KnowledgeGraph *kg, uint64_t entity_id, const char *key,
-                         GV_PropValue *v);
-int kg_relation_prop_apply(GV_KnowledgeGraph *kg, uint64_t relation_id, const char *key,
-                           GV_PropValue *v);
 int kg_merge_entities_internal(GV_KnowledgeGraph *kg, uint64_t keep_id, uint64_t merge_id);
 void kg_rebuild_indexes(GV_KnowledgeGraph *kg);
 void kg_install_hooks(GV_KnowledgeGraph *kg, GV_GraphDB *g);
 void kg_on_node_free(void *ctx, GV_GraphNode *node, void *ext);
 void kg_on_edge_free(void *ctx, GV_GraphEdge *edge, void *ext);
 GV_KnowledgeGraph *kg_alloc_shell(const GV_KGConfig *config);
-void kg_vdb_queue_delete(GV_KnowledgeGraph *kg, uint64_t entity_id);
-void kg_vdb_flush(GV_KnowledgeGraph *kg);
 void kg_fill_triple(const GV_KnowledgeGraph *kg, const GV_GraphEdge *e, GV_KGTriple *t);
+
+/** Bring the indexes on property @p key (NULL for all) of @p n up to date with its text, NULL when it is gone. */
+void kg_vindex_update(GV_KnowledgeGraph *kg, const GV_GraphNode *n, const char *key, const char *text);
+void kg_vindex_rebuild(GV_KnowledgeGraph *kg);
+void kg_vindex_free_all(GV_KnowledgeGraph *kg);
+int kg_create_vector_index_locked(GV_KnowledgeGraph *kg, const char *name, const char *label, const char *prop,
+                                  GV_DistanceType metric, size_t dimension);
+int kg_drop_vector_index_locked(GV_KnowledgeGraph *kg, const char *name);
+KG_VecIndex *kg_vindex_named_locked(const GV_KnowledgeGraph *kg, const char *name);
+KG_VecIndex *kg_vindex_find_locked(const GV_KnowledgeGraph *kg, const char *label, const char *prop, GV_DistanceType metric);
+/** The index after @p ix, or the first for NULL. */
+KG_VecIndex *kg_vindex_next_locked(const GV_KnowledgeGraph *kg, const KG_VecIndex *ix);
+void kg_vindex_info(const KG_VecIndex *ix, KG_VecIndexInfo *out);
+/** Storage row of an entity's vector, or SIZE_MAX when it has none in the index. */
+size_t kg_vindex_row(const KG_VecIndex *ix, uint64_t entity_id);
+/** Whether measuring @p rows vectors beats walking the index for @p k of them. */
+int kg_vindex_scan_wins(const KG_VecIndex *ix, size_t k, uint64_t rows);
+/** Up to @p n indexed entities spread evenly over the index; returns how many. */
+size_t kg_vindex_spread(const KG_VecIndex *ix, uint64_t *ids, size_t n);
+/** Nearest @p k entities among the storage rows @p rows (NULL for all), closest first; the count, or -1. */
+int kg_vindex_search_locked(const KG_VecIndex *ix, const float *query, size_t dim, size_t k, size_t ef,
+                            const GV_IdBitmap *rows, uint64_t *ids, float *dists);
 
 void kg_lock_read(const GV_KnowledgeGraph *kg);
 void kg_lock_write(GV_KnowledgeGraph *kg);
@@ -148,6 +174,7 @@ uint64_t kg_add_entity_locked(GV_KnowledgeGraph *kg, const char *name, const cha
 uint64_t kg_add_relation_locked(GV_KnowledgeGraph *kg, uint64_t subject, const char *predicate,
                                 uint64_t object, float weight);
 int kg_remove_entity_locked(GV_KnowledgeGraph *kg, uint64_t entity_id);
+int kg_remove_relation_locked(GV_KnowledgeGraph *kg, uint64_t relation_id);
 int kg_set_entity_prop_locked(GV_KnowledgeGraph *kg, uint64_t entity_id, const char *key,
                               const char *value);
 int kg_set_relation_prop_locked(GV_KnowledgeGraph *kg, uint64_t relation_id, const char *key,

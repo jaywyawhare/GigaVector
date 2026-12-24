@@ -1,0 +1,1 @@
+CREATE VECTOR INDEX i IF NOT EXISTS FOR (p:Person) ON (p.v) OPTIONS {indexConfig: {`vector.dimensions`: 2, `vector.similarity_function`: 'l2'}}

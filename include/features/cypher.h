@@ -12,12 +12,13 @@
  *
  * Supported:
  *  - Patterns: multi-hop (a)-[:X]->(b)-[:Y]->(c), all directions & rel types,
- *    and variable-length paths (a)-[:X*1..3]->(b) (also *, *n, *n.., *..m).
+ *    and variable-length paths (a)-[:X*1..3]->(b) (also *, *n, *n.., *..m) giving one
+ *    row per end node; shortestPath((a)-[:X*]->(b)). A relationship is used once per MATCH.
  *  - Node patterns: variable, :Label, {prop:'val', ...} maps.
  *  - Clauses: MATCH / OPTIONAL MATCH (multiple), UNWIND, WITH (pipelining +
  *    WHERE), CREATE, MERGE (+ ON CREATE SET / ON MATCH SET), SET, REMOVE,
  *    DELETE / DETACH DELETE, RETURN.
- *  - WHERE: AND/OR/NOT/parentheses; = <> < > <= >= ; CONTAINS / STARTS WITH /
+ *  - WHERE: AND/OR/XOR/NOT/parentheses; n:Label; (a)-[:X]->(b) and EXISTS { MATCH ... } as conditions; = <> < > <= >= ; CONTAINS / STARTS WITH /
  *    ENDS WITH; IN [list]; IS NULL / IS NOT NULL; numeric-aware comparisons.
  *  - Expressions (in RETURN/WHERE/WITH/ORDER): arithmetic + - * / % with
  *    precedence and string concat; CASE (simple + generic); scalar functions
@@ -26,7 +27,8 @@
  *  - RETURN / WITH: variables, `var.property`, `type(relVar)`, expressions;
  *    AS aliases; DISTINCT; RETURN *; aggregations count(*), count(x),
  *    collect(x), sum/avg/min/max(x) with grouping (incl. across a WITH
- *    boundary); ORDER BY ... [ASC|DESC]; SKIP n; LIMIT n.
+ *    boundary); ORDER BY ... [ASC|DESC] (missing values last when
+ *    ascending); SKIP and LIMIT with any constant expression or parameter.
  *  - First-class lists: literals [a,b,c], range(a,b[,step]), indexing l[i],
  *    size/head/last, IN over a list, UNWIND over any list expression, and
  *    list comprehensions [x IN list WHERE c | expr].
@@ -36,8 +38,23 @@
  *  - FOREACH (x IN list | CREATE ... | SET ...), CALL db.labels() /
  *    db.relationshipTypes(), and query parameters ($name via cypher_set_parameter).
  *
- * (REMOVE clears a property; the KG has no property-delete primitive. FOREACH
- * bodies support CREATE/SET. Values are string-typed internally.)
+ *  - Vector search: CREATE VECTOR INDEX [name] FOR (n:Label) ON (n.prop) [OPTIONS {...}],
+ *    DROP VECTOR INDEX name; MATCH ... ORDER BY vector_distance(n.prop, $q) LIMIT k gives the
+ *    nearest matches of the pattern through the index, or by measuring each without one;
+ *    CALL db.index.vector.queryNodes(name, k, $q) YIELD node, score, distance starts from hits.
+ *
+ * Conditions use three-valued logic: a comparison with a missing value is null, NOT null is null, and WHERE keeps a
+ * row only when its condition is true. Whole numbers are 64-bit integers; a result that does not fit is an error, and
+ * dividing by zero gives 0. ORDER BY puts text before numbers and missing values last, all reversed by DESC.
+ *
+ * One relationship is used once per MATCH, also beside a variable-length hop: the hop takes another trail to the same
+ * node when a later single hop needs one of its relationships. It keeps its shortest trail when the hop or path has a
+ * variable, or when the later hop is of variable length too, so such a query can miss rows that need the longer trail.
+ *
+ * A query that writes is read to its end before anything runs. Syntax, UNION column counts, index names, constant
+ * LIMIT, SKIP and queryNodes arguments are checked then, so those mistakes change nothing. There is no rollback for
+ * what only shows while rows are processed: running out of memory, an integer overflow, a bad value in one row or a
+ * failed log write stop the query with an error and keep what it wrote before.
  */
 #ifndef GIGAVECTOR_GV_CYPHER_H
 #define GIGAVECTOR_GV_CYPHER_H
@@ -81,7 +98,7 @@ int cypher_set_parameter(GV_CypherEngine *eng, const char *name, const char *val
  * @brief Execute a Cypher statement.
  *
  * On success the caller owns @p result and frees it with cypher_free_result().
- * On error, -1 is returned and cypher_last_error() describes the problem.
+ * On error, -1 is returned, @p result is zeroed and cypher_last_error() describes the problem.
  *
  * @return 0 on success, -1 on error.
  */

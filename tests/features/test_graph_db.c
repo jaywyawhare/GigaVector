@@ -650,14 +650,6 @@ static int test_dfs_depth_relax_and_hop_limit(void) {
     return 0;
 }
 
-/** @brief Write @p n bytes of @p data to @p path. */
-static int write_bytes(const char *path, const unsigned char *data, size_t n) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
-    int ok = fwrite(data, 1, n, f) == n;
-    return fclose(f) == 0 && ok ? 0 : -1;
-}
-
 static int test_snapshot_truncated_and_corrupt(void) {
     char path[512], bad[540];
     ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graph_corrupt", ".gvgr") == 0, "temp path");
@@ -679,14 +671,9 @@ static int test_snapshot_truncated_and_corrupt(void) {
     ASSERT(graph_save(g, path) == 0, "save");
     graph_destroy(g);
 
-    FILE *f = fopen(path, "rb");
-    ASSERT(f != NULL, "reopen");
-    fseek(f, 0, SEEK_END);
-    size_t n = (size_t)ftell(f);
-    rewind(f);
-    unsigned char *data = (unsigned char *)malloc(n);
-    ASSERT(data && fread(data, 1, n, f) == n, "slurp");
-    fclose(f);
+    size_t n;
+    unsigned char *data = gv_test_read_file(path, &n);
+    ASSERT(data && n > 0, "slurp");
 
     GV_GraphDB *full = graph_load(path);
     ASSERT(full && graph_node_count(full) == 40 && graph_edge_count(full) == 39, "intact snapshot loads");
@@ -695,7 +682,7 @@ static int test_snapshot_truncated_and_corrupt(void) {
     graph_destroy(full);
 
     for (size_t cut = 0; cut < n; cut++) {
-        ASSERT(write_bytes(bad, data, cut) == 0, "write prefix");
+        ASSERT(gv_test_write_file(bad, data, cut) == 0, "write prefix");
         GV_GraphDB *r = graph_load(bad);
         ASSERT(r == NULL, "truncated snapshot is rejected");
     }
@@ -707,7 +694,7 @@ static int test_snapshot_truncated_and_corrupt(void) {
             seed = seed * 1103515245u + 12345u;
             mut[(seed >> 8) % n] ^= (unsigned char)(1u << ((seed >> 4) & 7));
         }
-        ASSERT(write_bytes(bad, mut, n) == 0, "write mutant");
+        ASSERT(gv_test_write_file(bad, mut, n) == 0, "write mutant");
         GV_GraphDB *r = graph_load(bad);
         if (r) graph_destroy(r);
         free(mut);

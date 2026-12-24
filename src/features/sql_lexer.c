@@ -47,7 +47,7 @@ int sql_kw_match(const char *s, size_t len, const char *kw)
     return 1;
 }
 
-char *sql_strndup(const char *s, size_t n)
+static char *sql_strndup(const char *s, size_t n)
 {
     char *p = (char *)gv_alloc(n + 1);
     if (!p) return NULL;

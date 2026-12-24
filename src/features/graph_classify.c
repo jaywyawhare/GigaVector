@@ -1,17 +1,24 @@
 /**
- * graph_classify.c - graph classification algorithms for the graph-algorithms
- * layer: greedy graph coloring and greedy maximal independent set.
- *
- * Both treat the graph as UNDIRECTED (a node's neighbors are the union of its
- * out-edge and in-edge endpoints), process nodes in dense-index order for
- * determinism, are read-only w.r.t. the graph, and own their results (freed
- * with the matching graph_node_*_free helper).
+ * @file graph_classify.c
+ * @brief Greedy graph coloring and greedy maximal independent set, both over undirected neighbours in dense-index order.
  */
 #include "features/graph_algos.h"
+#include "features/graph_db_internal.h"
 #include "core/memory.h"
 
 #include <string.h>
 #include <stdint.h>
+
+/** @brief Set used[c] to @p value for every color c among the @p n neighbours @p refs of node @p self. */
+static void mark_colors(const GV_GAContext *ctx, const GV_GraphEdgeRef *refs, size_t n, size_t self,
+                        const GV_GraphNodeLabels *colors, uint8_t *used, uint8_t value) {
+    for (size_t e = 0; e < n; e++) {
+        size_t ni = gv_ga_index(ctx, refs[e].neighbor_id);
+        if (ni == (size_t)-1 || ni == self) continue;
+        int64_t nc = colors->labels[ni];
+        if (nc >= 0 && (size_t)nc < colors->count) used[nc] = value;
+    }
+}
 
 int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
     if (!out) return -1;
@@ -26,70 +33,45 @@ int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
         return 0;
     }
 
-    uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
-    int64_t  *labels   = (int64_t *)gv_alloc(N * sizeof(int64_t));
-    uint8_t  *used     = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
-    if (!node_ids || !labels || !used) {
-        gv_free(node_ids);
-        gv_free(labels);
+    uint8_t *used = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
+    if (!used || gdb_ga_labels(ctx, out) != 0) {
         gv_free(used);
         gv_ga_free(ctx);
         return -1;
     }
+    for (size_t i = 0; i < N; i++) out->labels[i] = -1;
 
     for (size_t i = 0; i < N; i++) {
-        node_ids[i] = gv_ga_id(ctx, i);
-        labels[i]   = -1;
-    }
+        GV_GdbAdj adj;
+        int found = gv_ga_adj(ctx, out->node_ids[i], &adj) != NULL;
 
-    size_t num_colors = 0;
-
-    for (size_t i = 0; i < N; i++) {
-        const GV_GraphNode *node = gv_ga_node(ctx, node_ids[i]);
-
-        if (node) {
-            for (size_t e = 0; e < node->out_count; e++) {
-                size_t ni = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                int64_t nc = labels[ni];
-                if (nc >= 0 && (size_t)nc < N) used[nc] = 1;
-            }
-            for (size_t e = 0; e < node->in_count; e++) {
-                size_t ni = gv_ga_index(ctx, node->in_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                int64_t nc = labels[ni];
-                if (nc >= 0 && (size_t)nc < N) used[nc] = 1;
-            }
+        if (found) {
+            mark_colors(ctx, adj.out, adj.out_count, i, out, used, 1);
+            mark_colors(ctx, adj.in, adj.in_count, i, out, used, 1);
         }
 
         size_t c = 0;
         while (c < N && used[c]) c++;
-        labels[i] = (int64_t)c;
-        if (c + 1 > num_colors) num_colors = c + 1;
+        out->labels[i] = (int64_t)c;
+        if (c + 1 > out->num_labels) out->num_labels = c + 1;
 
-        if (node) {
-            for (size_t e = 0; e < node->out_count; e++) {
-                size_t ni = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                int64_t nc = labels[ni];
-                if (nc >= 0 && (size_t)nc < N) used[nc] = 0;
-            }
-            for (size_t e = 0; e < node->in_count; e++) {
-                size_t ni = gv_ga_index(ctx, node->in_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                int64_t nc = labels[ni];
-                if (nc >= 0 && (size_t)nc < N) used[nc] = 0;
-            }
+        if (found) {
+            mark_colors(ctx, adj.out, adj.out_count, i, out, used, 0);
+            mark_colors(ctx, adj.in, adj.in_count, i, out, used, 0);
         }
     }
 
     gv_free(used);
     gv_ga_free(ctx);
+    return 0;
+}
 
-    out->node_ids   = node_ids;
-    out->labels     = labels;
-    out->count      = N;
-    out->num_labels = num_colors;
+/** @brief 1 when one of the @p n neighbours @p refs of node @p self has a nonzero score. */
+static int any_scored(const GV_GAContext *ctx, const GV_GraphEdgeRef *refs, size_t n, size_t self, const double *scores) {
+    for (size_t e = 0; e < n; e++) {
+        size_t ni = gv_ga_index(ctx, refs[e].neighbor_id);
+        if (ni != (size_t)-1 && ni != self && scores[ni] != 0.0) return 1;
+    }
     return 0;
 }
 
@@ -101,52 +83,15 @@ int graph_maximal_independent_set(const GV_GraphDB *g, GV_GraphNodeScores *out) 
     if (!ctx) return -1;
 
     size_t N = gv_ga_count(ctx);
-    if (N == 0) {
-        gv_ga_free(ctx);
-        return 0;
+    int rc = N == 0 ? 0 : gdb_ga_scores(ctx, out);
+    for (size_t i = 0; rc == 0 && i < N; i++) {
+        GV_GdbAdj adj;
+        int blocked = gv_ga_adj(ctx, out->node_ids[i], &adj) &&
+                      (any_scored(ctx, adj.out, adj.out_count, i, out->scores) ||
+                       any_scored(ctx, adj.in, adj.in_count, i, out->scores));
+        out->scores[i] = blocked ? 0.0 : 1.0;
     }
 
-    uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
-    double   *scores   = (double *)gv_alloc(N * sizeof(double));
-    uint8_t  *in_set   = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
-    if (!node_ids || !scores || !in_set) {
-        gv_free(node_ids);
-        gv_free(scores);
-        gv_free(in_set);
-        gv_ga_free(ctx);
-        return -1;
-    }
-
-    for (size_t i = 0; i < N; i++) {
-        node_ids[i] = gv_ga_id(ctx, i);
-    }
-
-    for (size_t i = 0; i < N; i++) {
-        const GV_GraphNode *node = gv_ga_node(ctx, node_ids[i]);
-        int has_set_neighbor = 0;
-
-        if (node) {
-            for (size_t e = 0; e < node->out_count && !has_set_neighbor; e++) {
-                size_t ni = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                if (in_set[ni]) has_set_neighbor = 1;
-            }
-            for (size_t e = 0; e < node->in_count && !has_set_neighbor; e++) {
-                size_t ni = gv_ga_index(ctx, node->in_edges[e].neighbor_id);
-                if (ni == (size_t)-1 || ni == i) continue;
-                if (in_set[ni]) has_set_neighbor = 1;
-            }
-        }
-
-        in_set[i] = has_set_neighbor ? 0 : 1;
-        scores[i] = in_set[i] ? 1.0 : 0.0;
-    }
-
-    gv_free(in_set);
     gv_ga_free(ctx);
-
-    out->node_ids = node_ids;
-    out->scores   = scores;
-    out->count    = N;
-    return 0;
+    return rc;
 }

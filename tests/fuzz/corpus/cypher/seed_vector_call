@@ -1,0 +1,1 @@
+CALL db.index.vector.queryNodes('i', 2, [1, 0]) YIELD node AS n, score WHERE score > 0 MATCH (n)--(m) RETURN n, m, score

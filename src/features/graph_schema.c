@@ -1,4 +1,4 @@
-#include "features/graph_schema.h"
+#include "features/graph_db_internal.h"
 #include "core/memory.h"
 
 #include <stdlib.h>
@@ -10,9 +10,6 @@
 #define INITIAL_UNIQUE_CAP     64
 #define UNIQUE_LOAD_NUMER      4
 #define UNIQUE_LOAD_DENOM      3
-
-#define FNV_OFFSET_BASIS UINT64_C(14695981039346656037)
-#define FNV_PRIME        UINT64_C(1099511628211)
 
 typedef struct UniqueEntry {
     char *label;
@@ -33,33 +30,23 @@ struct GV_GraphSchema {
     size_t unique_count;
 };
 
-static uint64_t fnv1a_hash(const void *data, size_t len) {
-    const uint8_t *bytes = (const uint8_t *)data;
-    uint64_t h = FNV_OFFSET_BASIS;
-    for (size_t i = 0; i < len; i++) {
-        h ^= bytes[i];
-        h *= FNV_PRIME;
-    }
-    return h;
-}
-
 static uint64_t hash_prop_value(GV_PropValue v) {
     switch (v.type) {
     case GV_PROP_STRING:
-        return fnv1a_hash(v.as.s, strlen(v.as.s));
+        return gv_hash_bytes(v.as.s, strlen(v.as.s));
     case GV_PROP_INT64:
-        return fnv1a_hash(&v.as.i, sizeof(v.as.i));
+        return gv_hash_bytes(&v.as.i, sizeof(v.as.i));
     case GV_PROP_FLOAT64: {
         double f = v.as.f == 0.0 ? 0.0 : v.as.f;
-        return fnv1a_hash(&f, sizeof(f));
+        return gv_hash_bytes(&f, sizeof(f));
     }
     case GV_PROP_BOOL:
-        return fnv1a_hash(&v.as.b, sizeof(v.as.b));
+        return gv_hash_bytes(&v.as.b, sizeof(v.as.b));
     case GV_PROP_BLOB:
-        return fnv1a_hash(v.as.blob.data, v.as.blob.len);
+        return gv_hash_bytes(v.as.blob.data, v.as.blob.len);
     default: {
         uint64_t seed = 0;
-        return fnv1a_hash(&seed, sizeof(seed));
+        return gv_hash_bytes(&seed, sizeof(seed));
     }
     }
 }
@@ -71,9 +58,9 @@ static uint64_t combine_hash(uint64_t a, uint64_t b) {
 
 static uint64_t compute_unique_hash(const char *label, const char *prop_key,
                                     int is_node, GV_PropValue value) {
-    uint64_t h = fnv1a_hash(label, strlen(label));
-    h = combine_hash(h, fnv1a_hash(prop_key, strlen(prop_key)));
-    h = combine_hash(h, fnv1a_hash(&is_node, sizeof(is_node)));
+    uint64_t h = gv_hash_bytes(label, strlen(label));
+    h = combine_hash(h, gv_hash_bytes(prop_key, strlen(prop_key)));
+    h = combine_hash(h, gv_hash_bytes(&is_node, sizeof(is_node)));
     h = combine_hash(h, hash_prop_value(value));
     return h;
 }
@@ -375,42 +362,32 @@ static int unique_resize(GV_GraphSchema *schema) {
     return 0;
 }
 
-static int unique_find_slot(const GV_GraphSchema *schema, uint64_t hash,
-                            const char *label, const char *prop_key,
-                            int is_node, GV_PropValue value) {
-    uint64_t idx = hash & (schema->unique_cap - 1);
+/** @brief Slot of the matching entry, or the free slot where it belongs; NULL when the table is full. */
+static UniqueEntry *unique_find_slot(const GV_GraphSchema *schema, uint64_t hash,
+                                     const char *label, const char *prop_key,
+                                     int is_node, GV_PropValue value) {
+    size_t idx = (size_t)hash & (schema->unique_cap - 1);
     for (size_t probe = 0; probe < schema->unique_cap; probe++) {
-        const UniqueEntry *e = &schema->unique_set[idx];
-        if (!e->occupied) return (int)idx;
+        UniqueEntry *e = &schema->unique_set[idx];
+        if (!e->occupied) return e;
         if (e->hash == hash && e->is_node == is_node &&
             strcmp(e->label, label) == 0 &&
             strcmp(e->prop_key, prop_key) == 0 &&
             values_equal(e->value, value)) {
-            return (int)idx;
+            return e;
         }
         idx = (idx + 1) & (schema->unique_cap - 1);
     }
-    return -1;
+    return NULL;
 }
 
-static int unique_find_for_value(const GV_GraphSchema *schema, uint64_t hash,
-                                 const char *label, const char *prop_key,
-                                 int is_node, GV_PropValue value,
-                                 size_t *out_idx) {
-    uint64_t idx = hash & (schema->unique_cap - 1);
-    for (size_t probe = 0; probe < schema->unique_cap; probe++) {
-        const UniqueEntry *e = &schema->unique_set[idx];
-        if (!e->occupied) return -1;
-        if (e->hash == hash && e->is_node == is_node &&
-            strcmp(e->label, label) == 0 &&
-            strcmp(e->prop_key, prop_key) == 0 &&
-            values_equal(e->value, value)) {
-            *out_idx = idx;
-            return 0;
-        }
-        idx = (idx + 1) & (schema->unique_cap - 1);
-    }
-    return -1;
+/** @brief Registered entry of a value, or NULL. */
+static UniqueEntry *unique_find(const GV_GraphSchema *schema, const char *label, const char *prop_key,
+                                int is_node, GV_PropValue value) {
+    if (!schema || !label || !prop_key) return NULL;
+    UniqueEntry *e = unique_find_slot(schema, compute_unique_hash(label, prop_key, is_node, value),
+                                      label, prop_key, is_node, value);
+    return e && e->occupied ? e : NULL;
 }
 
 int graph_schema_register_unique(GV_GraphSchema *schema, const char *label,
@@ -423,10 +400,9 @@ int graph_schema_register_unique(GV_GraphSchema *schema, const char *label,
     }
 
     uint64_t h = compute_unique_hash(label, prop_key, is_node, value);
-    int slot = unique_find_slot(schema, h, label, prop_key, is_node, value);
-    if (slot < 0) return -1;
+    UniqueEntry *e = unique_find_slot(schema, h, label, prop_key, is_node, value);
+    if (!e) return -1;
 
-    UniqueEntry *e = &schema->unique_set[slot];
     if (e->occupied) {
         if (e->entity_id != entity_id) return -1;
         return 0;
@@ -453,13 +429,9 @@ int graph_schema_register_unique(GV_GraphSchema *schema, const char *label,
 int graph_schema_unregister_unique(GV_GraphSchema *schema, const char *label,
                                    const char *prop_key, int is_node,
                                    GV_PropValue value) {
-    if (!schema || !label || !prop_key) return -1;
-    uint64_t h = compute_unique_hash(label, prop_key, is_node, value);
-    size_t idx;
-    if (unique_find_for_value(schema, h, label, prop_key, is_node, value, &idx) != 0) {
-        return -1;
-    }
-    UniqueEntry *e = &schema->unique_set[idx];
+    UniqueEntry *e = unique_find(schema, label, prop_key, is_node, value);
+    if (!e) return -1;
+    size_t idx = (size_t)(e - schema->unique_set);
     gv_free(e->label);
     gv_free(e->prop_key);
     gv_prop_free(&e->value);
@@ -481,21 +453,16 @@ int graph_schema_unregister_unique(GV_GraphSchema *schema, const char *label,
 int graph_schema_unique_owner(const GV_GraphSchema *schema, const char *label,
                               const char *prop_key, int is_node, GV_PropValue value,
                               uint64_t *owner) {
-    if (!schema || !label || !prop_key) return -1;
-    uint64_t h = compute_unique_hash(label, prop_key, is_node, value);
-    size_t idx;
-    if (unique_find_for_value(schema, h, label, prop_key, is_node, value, &idx) != 0) return -1;
-    if (owner) *owner = schema->unique_set[idx].entity_id;
+    const UniqueEntry *e = unique_find(schema, label, prop_key, is_node, value);
+    if (!e) return -1;
+    if (owner) *owner = e->entity_id;
     return 0;
 }
 
 int graph_schema_check_unique(const GV_GraphSchema *schema, const char *label,
                               const char *prop_key, int is_node,
                               GV_PropValue value) {
-    if (!schema || !label || !prop_key) return 1;
-    uint64_t h = compute_unique_hash(label, prop_key, is_node, value);
-    size_t idx;
-    return unique_find_for_value(schema, h, label, prop_key, is_node, value, &idx) == 0 ? 0 : 1;
+    return unique_find(schema, label, prop_key, is_node, value) == NULL;
 }
 
 int graph_schema_get_constraints(const GV_GraphSchema *schema,
@@ -517,27 +484,18 @@ int graph_schema_get_constraints(const GV_GraphSchema *schema,
     return (int)count;
 }
 
-static int write_string(FILE *f, const char *s) {
+static int write_text(FILE *f, const char *s) {
     size_t len = s ? strlen(s) : 0;
     if (fwrite(&len, sizeof(len), 1, f) != 1) return -1;
     if (len > 0 && fwrite(s, 1, len, f) != len) return -1;
     return 0;
 }
 
-/** @brief Bytes left in @p f after the current position, or -1 when unknown. */
-static long remaining_bytes(FILE *f) {
-    long cur = ftell(f);
-    if (cur < 0 || fseek(f, 0, SEEK_END) != 0) return -1;
-    long end = ftell(f);
-    if (end < 0 || fseek(f, cur, SEEK_SET) != 0) return -1;
-    return end - cur;
-}
-
-static char *read_string(FILE *f) {
+static char *read_text(FILE *f) {
     size_t len;
     if (fread(&len, sizeof(len), 1, f) != 1) return NULL;
     if (len == 0) return gv_strdup("");
-    long left = remaining_bytes(f);
+    long left = gdb_file_left(f);
     if (left < 0 || len > (size_t)left) return NULL;
     char *buf = gv_alloc(len + 1);
     if (!buf) return NULL;
@@ -560,8 +518,8 @@ int graph_schema_save(const GV_GraphSchema *schema, FILE *out) {
         const GV_SchemaConstraint *c = &schema->constraints[i];
         uint32_t type_u = (uint32_t)c->type;
         if (fwrite(&type_u, sizeof(type_u), 1, out) != 1) return -1;
-        if (write_string(out, c->label) != 0) return -1;
-        if (write_string(out, c->property_key) != 0) return -1;
+        if (write_text(out, c->label) != 0) return -1;
+        if (write_text(out, c->property_key) != 0) return -1;
         int32_t is_node_i = c->is_node;
         if (fwrite(&is_node_i, sizeof(is_node_i), 1, out) != 1) return -1;
         uint32_t etype = (uint32_t)c->expected_type;
@@ -586,14 +544,14 @@ int graph_schema_load(GV_GraphSchema **schema, FILE *in) {
 
     size_t count;
     if (fread(&count, sizeof(count), 1, in) != 1) { graph_schema_destroy(s); return -1; }
-    long left = remaining_bytes(in);
+    long left = gdb_file_left(in);
     if (left < 0 || count > (size_t)left / 4) { graph_schema_destroy(s); return -1; }
 
     for (size_t i = 0; i < count; i++) {
         uint32_t type_u;
         if (fread(&type_u, sizeof(type_u), 1, in) != 1) { graph_schema_destroy(s); return -1; }
-        char *label = read_string(in);
-        char *pkey = read_string(in);
+        char *label = read_text(in);
+        char *pkey = read_text(in);
         if (!label || !pkey) { gv_free(label); gv_free(pkey); graph_schema_destroy(s); return -1; }
 
         int32_t is_node_i;

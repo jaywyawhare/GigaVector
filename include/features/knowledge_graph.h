@@ -24,6 +24,7 @@
 #include "core/id_bitmap.h"
 #include "core/prop_value.h"
 #include "features/graph_db.h"
+#include "search/distance.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -501,11 +502,7 @@ uint64_t kg_resolve_entity_id(GV_KnowledgeGraph *kg, const char *name,
 /**
  * @brief Resolve an entity, returning the id narrowed to int (legacy API).
  *
- * Kept for backwards-compatible callers that expect an int return. Because
- * entity IDs are 64-bit, a full id may not fit in an int; rather than
- * silently truncating (which could corrupt the id or alias a different
- * entity), this clamps any id that does not fit in a non-negative int to
- * INT_MAX. New code should call kg_resolve_entity_id() instead.
+ * An id that does not fit becomes INT_MAX; new code should call kg_resolve_entity_id().
  *
  * @param kg         Knowledge graph handle.
  * @param name       Entity name.
@@ -603,11 +600,6 @@ typedef int (*GV_KGHopVisitor)(const GV_KGHop *hop, void *ctx);
 
 /**
  * @brief Visit an entity's adjacency in O(degree) with zero allocation.
- *
- * Each hop is produced by dereferencing pre-linked edge pointers - no hashing,
- * no id->node resolution, no triple materialisation, no string copies. This is
- * the constant-time-per-hop primitive the Cypher engine uses to expand pattern
- * edges; a k-hop path is k pointer walks rather than k index probes.
  *
  * The graph read-lock is held for the duration of the call, so the visitor MUST
  * NOT re-enter the graph or mutate it; collect what you need and process after.
@@ -775,6 +767,34 @@ int kg_create_prop_index(GV_KnowledgeGraph *kg, const char *key);
 int kg_drop_prop_index(GV_KnowledgeGraph *kg, const char *key);
 
 /**
+ * @brief Index the vectors held as text ("[0.1, 0.2]") in property @p prop of entities of type @p label.
+ *
+ * The index follows later changes and is not saved with the graph. Vectors of another
+ * dimension, or with values that are not finite, are left out of it.
+ *
+ * @param name      Index name, or NULL for "<label>_<prop>_<l2|cosine|dot>".
+ * @param metric    GV_DISTANCE_EUCLIDEAN, GV_DISTANCE_COSINE or GV_DISTANCE_DOT_PRODUCT.
+ * @param dimension Vector dimension, or 0 to take it from the first vector met.
+ * @return 0 when the index exists afterwards, -1 on error or when the name is taken by another index.
+ */
+int kg_create_vector_index(GV_KnowledgeGraph *kg, const char *name, const char *label, const char *prop,
+                           GV_DistanceType metric, size_t dimension);
+
+/** @brief Drop the vector index @p name; 0, or -1 when there is none. */
+int kg_drop_vector_index(GV_KnowledgeGraph *kg, const char *name);
+
+/**
+ * @brief Entities nearest to @p query by a vector index, closest first.
+ *
+ * @param within        Entities to choose from, or NULL for all; small sets are measured exactly.
+ * @param out_ids       Room for @p k entity ids.
+ * @param out_distances Room for @p k distances, or NULL; a dot product is negated.
+ * @return Number of entities written, or -1 on error.
+ */
+int kg_vector_search(const GV_KnowledgeGraph *kg, const char *name, const float *query, size_t dimension, size_t k,
+                     const uint64_t *within, size_t within_count, uint64_t *out_ids, float *out_distances);
+
+/**
  * @brief Add a relation carrying a chunk_id facet (provenance for the shared join).
  *
  * Convenience over kg_add_relation + kg_set_relation_prop(rel, "chunk_id", ...).
@@ -829,10 +849,7 @@ int kg_remove_relations_by_chunk(GV_KnowledgeGraph *kg, const char *chunk_id);
  * @brief Multi-hop graph expansion (GraphRAG-style context retrieval).
  *
  * Starting from seed entity ids, collect every triple whose subject or object
- * is within @p radius hops of any seed. This is the query-time counterpart of
- * chunk provenance: instead of "which facts came from this chunk", it answers
- * "what does the graph know around these entities" - the missing multi-hop
- * expansion for retrieval-augmented generation.
+ * is within @p radius hops of any seed.
  *
  * Seeds may reference unknown entities; unknown ids are skipped. Expansion
  * follows both outgoing and incoming edges per hop.

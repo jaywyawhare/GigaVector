@@ -1,8 +1,7 @@
 /**
-  * @file graph_db_persist.c
-  * @brief Graph WAL attach/checkpoint/replay and binary snapshot save/load
-  *        (split from graph_db.c).
-  */
+ * @file graph_db_persist.c
+ * @brief Graph WAL attach, checkpoint and replay, and binary snapshot save and load.
+ */
 #define _POSIX_C_SOURCE 200112L
 
 #include "features/graph_db_internal.h"
@@ -50,8 +49,7 @@ int graph_wal_checkpoint(GV_GraphDB *g)
 size_t gdb_gwal_parse_record(GV_GraphDB *g, const uint8_t *buf, size_t len)
 {
     if (len < 5) return 0;
-    uint32_t plen = 0;
-    for (int i = 0; i < 4; i++) plen |= (uint32_t)buf[1 + i] << (8 * i);
+    uint32_t plen = gv_get_u32(buf + 1);
     if (len < 5u + (size_t)plen) return 0;
     gdb_gwal_apply_record(g, buf[0], buf + 5, buf + 5 + plen);
     return 5u + (size_t)plen;
@@ -154,9 +152,11 @@ static int read_extra_labels(GV_BufReader *r, char ***labels, size_t *count, siz
     return 0;
 }
 
-/** @brief Serialize @p g (GVGR v3) into @p f. Caller holds a lock. Returns 0 on success. */
+/** @brief Serialize @p g into @p f: GVGR v5, or v3 with an extension section. Caller holds a lock. Returns 0 on success. */
 static int graph_write_snapshot(const GV_GraphDB *g, FILE *f, const GV_GdbExtWriter *ext)
 {
+    if (!ext && gdb_paged_supported()) return gdb_paged_write(g, f);
+    if (gdb_base_load_all(g, GV_GDB_NODES | GV_GDB_EDGES) != 0) return -1;
     if (fwrite(GV_GRAPH_MAGIC, 1, GV_GRAPH_MAGIC_LEN, f) != GV_GRAPH_MAGIC_LEN)
         return -1;
     if (write_u32(f, GV_GRAPH_VERSION) != 0) return -1;
@@ -283,8 +283,8 @@ static int adjacency_fill(GV_GraphDB *g, EdgeEntry **order, size_t n)
             GV_GraphNode *nd = &e->node;
             nd->out_cap = nd->out_count;
             nd->in_cap = nd->in_count;
-            nd->out_edges = nd->out_cap ? (GV_GraphEdgeRef *)gv_alloc(nd->out_cap * sizeof(GV_GraphEdgeRef)) : NULL;
-            nd->in_edges = nd->in_cap ? (GV_GraphEdgeRef *)gv_alloc(nd->in_cap * sizeof(GV_GraphEdgeRef)) : NULL;
+            nd->out_edges = nd->out_cap ? (GV_GraphEdgeRef *)gv_alloc(nd->out_cap * GV_GDB_ADJ_SLOT) : NULL;
+            nd->in_edges = nd->in_cap ? (GV_GraphEdgeRef *)gv_alloc(nd->in_cap * GV_GDB_ADJ_SLOT) : NULL;
             if ((nd->out_cap && !nd->out_edges) || (nd->in_cap && !nd->in_edges)) rc = -1;
             nd->out_count = 0;
             nd->in_count = 0;
@@ -299,12 +299,11 @@ static int adjacency_fill(GV_GraphDB *g, EdgeEntry **order, size_t n)
         const GV_GraphEdge *ed = &order[i]->edge;
         NodeEntry *src = gdb_find_node_entry(g, ed->source_id);
         NodeEntry *tgt = gdb_find_node_entry(g, ed->target_id);
-        if (src && gdb_adj_add(&src->node.out_edges, &src->node.out_count, &src->node.out_cap,
-                               ed->edge_id, ed->target_id) != 0)
-            return -1;
-        if (tgt && gdb_adj_add(&tgt->node.in_edges, &tgt->node.in_count, &tgt->node.in_cap,
-                               ed->edge_id, ed->source_id) != 0)
-            return -1;
+        GV_GdbEdgeTag tag = {gdb_intern_number(ed->label), ed->weight};
+        if ((src ? gdb_adj_add(g, &src->node, 0, ed->edge_id, ed->target_id, tag)
+                 : gdb_loose_add(g, ed->source_id, ed->edge_id)) != 0) return -1;
+        if (tgt ? gdb_adj_add(g, &tgt->node, 1, ed->edge_id, ed->source_id, tag) != 0
+                : ed->source_id != ed->target_id && gdb_loose_add(g, ed->target_id, ed->edge_id) != 0) return -1;
     }
     return 0;
 }
@@ -312,8 +311,9 @@ static int adjacency_fill(GV_GraphDB *g, EdgeEntry **order, size_t n)
 GV_GraphDB *gdb_snapshot_read(FILE *f, const GV_GdbLoadOps *ops)
 {
     uint32_t version;
-    if (read_u32(f, &version) != 0 ||
-        (version != GV_GRAPH_VERSION && version != GV_GRAPH_VERSION_V2 &&
+    if (read_u32(f, &version) != 0) return NULL;
+    if (version == GV_GRAPH_VERSION_PAGED || version == GV_GRAPH_VERSION_V4) return gdb_paged_read(f, ops);
+    if ((version != GV_GRAPH_VERSION && version != GV_GRAPH_VERSION_V2 &&
          version != GV_GRAPH_VERSION_V1))
         return NULL;
 
@@ -486,20 +486,9 @@ GV_GraphDB *graph_load(const char *path)
 int graph_get_all_node_ids(const GV_GraphDB *g, uint64_t *out_ids, size_t max_count) {
     if (!g || !out_ids) return -1;
     graph_read_lock(g);
-    if (g->node_count > max_count) {
-        graph_read_unlock(g);
-        return -1;
-    }
-    size_t n = 0;
-    uint64_t *ids = gdb_collect_all_node_ids(g, &n);
-    if (!ids && n > 0) {
-        graph_read_unlock(g);
-        return -1;
-    }
-    for (size_t i = 0; i < n; i++) out_ids[i] = ids[i];
-    gv_free(ids);
+    int n = graph_get_all_node_ids_unlocked(g, out_ids, max_count);
     graph_read_unlock(g);
-    return (int)n;
+    return n;
 }
 
 int graph_get_all_node_ids_unlocked(const GV_GraphDB *g, uint64_t *out_ids,
@@ -509,8 +498,7 @@ int graph_get_all_node_ids_unlocked(const GV_GraphDB *g, uint64_t *out_ids,
     if (g->node_count > max_count) return -1;
     size_t n = 0;
     uint64_t *ids = gdb_collect_all_node_ids(g, &n);
-    if (!ids && n > 0) return -1;
-    for (size_t i = 0; i < n; i++) out_ids[i] = ids[i];
+    if (n > 0) memcpy(out_ids, ids, n * sizeof(*ids));
     gv_free(ids);
     return (int)n;
 }

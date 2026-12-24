@@ -24,6 +24,8 @@ int cypher_vector_distance(const float *stored, size_t stored_dim,
 
 GV_CypherVecDistType cypher_parse_vecdist_type(const char *s);
 
+size_t cypher_parse_vector(const char *s, float **out);
+
 #ifdef __cplusplus
 }
 #endif

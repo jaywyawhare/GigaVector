@@ -4,6 +4,7 @@
  */
 
 #include "features/recommend.h"
+#include "features/query_rows.h"
 #include "core/memory.h"
 #include "storage/database.h"
 #include "core/types.h"
@@ -44,12 +45,6 @@ static void l2_normalize(float *vec, size_t dim) {
     }
 }
 
-/** @brief Ascending size_t comparator for qsort/bsearch. */
-static int cmp_size(const void *a, const void *b) {
-    size_t x = *(const size_t *)a, y = *(const size_t *)b;
-    return (x > y) - (x < y);
-}
-
 /**
  * @brief Search with @p query and write up to @p k results, skipping ids in the sorted @p exclude set.
  * @return Number of results written, or -1 on error.
@@ -75,7 +70,7 @@ static int recommend_search(const GV_Database *db, const float *query, size_t k,
     size_t written = 0;
     for (int i = 0; i < found && written < k; i++) {
         size_t idx = res[i].id;
-        if (exclude_count && bsearch(&idx, exclude, exclude_count, sizeof(size_t), cmp_size)) continue;
+        if (exclude_count && bsearch(&idx, exclude, exclude_count, sizeof(size_t), gv_size_cmp)) continue;
         out[written].index = idx;
         out[written].score = res[i].distance;
         written++;
@@ -165,7 +160,7 @@ int recommend_by_id(const GV_Database *db,
     if (exclude_count) {
         memcpy(exclude, positive_ids, positive_count * sizeof(size_t));
         if (negative_count) memcpy(exclude + positive_count, negative_ids, negative_count * sizeof(size_t));
-        qsort(exclude, exclude_count, sizeof(size_t), cmp_size);
+        qsort(exclude, exclude_count, sizeof(size_t), gv_size_cmp);
     }
     query = recommend_centroid_query(pos_buf, positive_count, neg_buf, negative_count, dim, &cfg);
     if (query) n = recommend_search(db, query, k, &cfg, exclude, exclude_count, results);

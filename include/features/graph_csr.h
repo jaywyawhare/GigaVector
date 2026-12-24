@@ -1,19 +1,9 @@
 /**
  * @file graph_csr.h
- * @brief "GraphBLAS-lite" - a zero-dependency sparse adjacency-matrix layer for
- *        the GigaVector property graph, plus the sparse linear-algebra kernels
- *        (SpMV, dense SpMM, boolean reachability SpMV) that the analytics and
- *        embedding algorithms are expressed in.
+ * @brief Compressed sparse row adjacency matrices of the property graph and the kernels on them
+ *        (sparse matrix times vector, times dense matrix, boolean reachability).
  *
- * Rationale: graph traversal and iterative analytics (PageRank, eigenvector,
- * HITS, FastRP, k-hop reachability) are naturally sparse linear algebra - the
- * same insight FalkorDB gets from SuiteSparse:GraphBLAS. Rather than take on a
- * heavyweight external dependency (GigaVector's core is dependency-free), this
- * provides a compact CSR matrix + a handful of semiring kernels tuned to
- * auto-vectorize, reused across the graph-algorithm library.
- *
- * Matrices are indexed by DENSE node index [0, N) via a GV_GAContext
- * (graph_algos.h). Row i of the OUT matrix holds i's out-neighbors, etc.
+ * Matrices are indexed by the dense node index [0, N) of a GV_GAContext (graph_algos.h).
  */
 
 #ifndef GIGAVECTOR_GV_GRAPH_CSR_H
@@ -93,16 +83,15 @@ void gv_csr_free(GV_CSR *m);
 size_t gv_csr_nrows(const GV_CSR *m);
 
 /**
- * Sparse matrix-vector product y = A·x over the (+,*) semiring.
+ * Sparse matrix-vector product y = A*x over the (+,*) semiring.
  * Boolean matrices (val==NULL) use implicit weight 1. x and y have length n; y
- * must not alias x. Auto-vectorizes on the inner accumulation.
+ * must not alias x.
  */
 void gv_csr_spmv(const GV_CSR *A, const double *x, double *y);
 
 /**
- * Transpose-free "column push" SpMV: y[j] += (val or 1)·x[i] for every edge
- * i->j in A (i.e. y = Aᵀ·x). Useful for PageRank-style rank distribution without
- * materializing the transpose. y must be zeroed by the caller; y != x.
+ * Product with the transpose of A: y[j] += (val or 1)*x[i] for every edge i->j in A.
+ * y must be zeroed by the caller; y != x.
  */
 void gv_csr_spmv_transpose(const GV_CSR *A, const double *x, double *y);
 
@@ -110,15 +99,14 @@ void gv_csr_spmv_transpose(const GV_CSR *A, const double *x, double *y);
 void gv_csr_row_sums(const GV_CSR *A, double *out);
 
 /**
- * Dense sparse matrix-matrix product C = A·B where B is a dense n×k row-major
- * matrix and C is dense n×k row-major (C must not alias B). Used by FastRP.
+ * Product C = A*B of the sparse A with a dense n by k row-major matrix B; C has the
+ * same shape and must not alias B.
  */
 void gv_csr_spmm_dense(const GV_CSR *A, const double *B, size_t k, double *C);
 
 /**
  * Boolean reachability SpMV (frontier expansion over the OR-AND semiring):
- * y[i] = 1 if any neighbor j in row i has x[j] != 0, else 0. Used for k-hop
- * reachability / variable-length path expansion. y != x, both length n.
+ * y[i] = 1 if any neighbor j in row i has x[j] != 0, else 0. y != x, both length n.
  */
 void gv_csr_bool_spmv(const GV_CSR *A, const uint8_t *x, uint8_t *y);
 

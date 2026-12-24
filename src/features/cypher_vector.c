@@ -24,7 +24,7 @@ int cypher_vector_distance(const float *stored, size_t stored_dim,
         default: return -1;
     }
     float d = gv_distance_raw(stored, query, stored_dim, dt);
-    if (isnan(d)) return -1;
+    if (!isfinite(d)) return -1;
     if (dt == GV_DISTANCE_COSINE) {
         if (d < 0.0f) d = 0.0f;
         else if (d > 2.0f) d = 2.0f;
@@ -46,7 +46,7 @@ GV_CypherVecDistType cypher_parse_vecdist_type(const char *s) {
     return GV_VECDIST_L2;
 }
 
-static size_t parse_float_vector(const char *s, float **out) {
+size_t cypher_parse_vector(const char *s, float **out) {
     *out = NULL;
     if (!s || !*s) return 0;
     size_t cap = 64, n = 0;
@@ -77,8 +77,8 @@ char *cypher_eval_vector_distance(const char *stored_str, const char *query_str,
                                   const char *metric) {
     if (!stored_str || !query_str) return gv_dup_cstr("");
     float *stored_vec = NULL, *query_vec = NULL;
-    size_t sd = parse_float_vector(stored_str, &stored_vec);
-    size_t qd = parse_float_vector(query_str, &query_vec);
+    size_t sd = cypher_parse_vector(stored_str, &stored_vec);
+    size_t qd = cypher_parse_vector(query_str, &query_vec);
     if (sd == 0 || qd == 0) {
         gv_free(stored_vec); gv_free(query_vec);
         return gv_dup_cstr("");

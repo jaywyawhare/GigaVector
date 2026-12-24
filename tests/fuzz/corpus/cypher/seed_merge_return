@@ -1,0 +1,1 @@
+UNWIND [1,2,1] AS n MERGE (x:N {v: n}) ON CREATE SET x.c = n ON MATCH SET x.c = n + 1 RETURN x.c, n % 2 = 1

@@ -1,4 +1,4 @@
-#include "features/graph_prop_index.h"
+#include "features/graph_db_internal.h"
 #include "core/memory.h"
 #include "core/utils.h"
 
@@ -29,16 +29,6 @@ struct GV_GraphPropIndex {
     size_t     count;
 };
 
-static uint32_t fnv1a_hash(const char *data, size_t len)
-{
-    uint32_t h = 2166136261u;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint8_t)data[i];
-        h *= 16777619u;
-    }
-    return h;
-}
-
 static uint32_t hash_prop_value(GV_PropValue v)
 {
     union {
@@ -52,19 +42,19 @@ static uint32_t hash_prop_value(GV_PropValue v)
     case GV_PROP_NULL:
         return 0;
     case GV_PROP_STRING:
-        return v.as.s ? fnv1a_hash(v.as.s, strlen(v.as.s)) : 0;
+        return v.as.s ? gv_fnv1a(v.as.s, strlen(v.as.s)) : 0;
     case GV_PROP_INT64:
         conv.i = v.as.i;
-        return fnv1a_hash((const char *)&conv.u, sizeof(conv.u));
+        return gv_fnv1a(&conv.u, sizeof(conv.u));
     case GV_PROP_FLOAT64:
         conv.f = v.as.f == 0.0 ? 0.0 : v.as.f;
-        return fnv1a_hash((const char *)&conv.u, sizeof(conv.u));
+        return gv_fnv1a(&conv.u, sizeof(conv.u));
     case GV_PROP_BOOL:
         conv.b = v.as.b;
-        return fnv1a_hash((const char *)&conv.u, sizeof(conv.u));
+        return gv_fnv1a(&conv.u, sizeof(conv.u));
     case GV_PROP_BLOB:
         return v.as.blob.data && v.as.blob.len > 0
-                   ? fnv1a_hash((const char *)v.as.blob.data, v.as.blob.len)
+                   ? gv_fnv1a(v.as.blob.data, v.as.blob.len)
                    : 0;
     default:
         return 0;
@@ -73,7 +63,7 @@ static uint32_t hash_prop_value(GV_PropValue v)
 
 static uint32_t compute_hash(const char *key, GV_PropValue value)
 {
-    uint32_t h = fnv1a_hash(key, strlen(key));
+    uint32_t h = gv_fnv1a(key, strlen(key));
     h ^= hash_prop_value(value) * 0x01000193u;
     return h;
 }
@@ -127,6 +117,7 @@ static void grow(GV_GraphPropIndex *idx)
     gv_free(old);
 }
 
+/** @brief Entry of @p key and @p value, or the free slot where it belongs; NULL when the table is full. */
 static PropEntry *find_slot(const GV_GraphPropIndex *idx, uint32_t hash,
                             const char *key, GV_PropValue value)
 {
@@ -147,31 +138,8 @@ static PropEntry *find_slot(const GV_GraphPropIndex *idx, uint32_t hash,
 static PropEntry *find_existing(const GV_GraphPropIndex *idx, uint32_t hash,
                                 const char *key, GV_PropValue value)
 {
-    if (idx->capacity == 0) return NULL;
-    size_t pos = hash % idx->capacity;
-    for (size_t i = 0; i < idx->capacity; i++) {
-        PropEntry *e = &idx->entries[pos];
-        if (!e->occupied) return NULL;
-        if (e->hash == hash && strcmp(e->key, key) == 0 &&
-            gv_prop_compare(e->value, value) == 0) {
-            return e;
-        }
-        pos = (pos + 1) % idx->capacity;
-    }
-    return NULL;
-}
-
-static int add_id(uint64_t **ids, size_t *count, size_t *cap, uint64_t id)
-{
-    if (*count >= *cap) {
-        size_t new_cap = *cap == 0 ? 8 : *cap * 2;
-        uint64_t *tmp = (uint64_t *)gv_realloc(*ids, new_cap * sizeof(uint64_t));
-        if (!tmp) return -1;
-        *ids = tmp;
-        *cap = new_cap;
-    }
-    (*ids)[(*count)++] = id;
-    return 0;
+    PropEntry *e = find_slot(idx, hash, key, value);
+    return e && e->occupied ? e : NULL;
 }
 
 static int remove_id(uint64_t *ids, size_t *count, uint64_t id)
@@ -220,26 +188,20 @@ static int add_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue value
 
     if (!e) return -1;
 
-    if (e->occupied) {
-        if (is_edge) {
-            return add_id(&e->edge_ids, &e->edge_count, &e->edge_cap, id);
-        } else {
-            return add_id(&e->node_ids, &e->node_count, &e->node_cap, id);
-        }
+    if (!e->occupied) {
+        e->key = gv_strdup(key);
+        if (!e->key) return -1;
+        e->value = gv_prop_clone(value);
+        e->hash = h;
+        e->occupied = 1;
+        idx->count++;
     }
 
-    e->key = gv_strdup(key);
-    if (!e->key) return -1;
-    e->value = gv_prop_clone(value);
-    e->hash = h;
-    e->occupied = 1;
-    idx->count++;
-
-    if (is_edge) {
-        return add_id(&e->edge_ids, &e->edge_count, &e->edge_cap, id);
-    } else {
-        return add_id(&e->node_ids, &e->node_count, &e->node_cap, id);
-    }
+    uint64_t **ids = is_edge ? &e->edge_ids : &e->node_ids;
+    size_t *count = is_edge ? &e->edge_count : &e->node_count;
+    if (gv_array_reserve(ids, sizeof(**ids), *count, is_edge ? &e->edge_cap : &e->node_cap) != 0) return -1;
+    (*ids)[(*count)++] = id;
+    return 0;
 }
 
 int graph_prop_index_add_node(GV_GraphPropIndex *idx, const char *key,
@@ -263,12 +225,7 @@ static int remove_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue va
     PropEntry *e = find_existing(idx, h, key, value);
     if (!e) return -1;
 
-    int rc;
-    if (is_edge) {
-        rc = remove_id(e->edge_ids, &e->edge_count, id);
-    } else {
-        rc = remove_id(e->node_ids, &e->node_count, id);
-    }
+    int rc = is_edge ? remove_id(e->edge_ids, &e->edge_count, id) : remove_id(e->node_ids, &e->node_count, id);
     if (rc != 0) return rc;
 
     if (e->node_count == 0 && e->edge_count == 0) {
@@ -413,28 +370,24 @@ int graph_prop_index_find_edges_range(const GV_GraphPropIndex *idx, const char *
     return find_range_impl(idx, key, min_val, max_val, out_ids, max_count, 1);
 }
 
-size_t graph_prop_index_node_count(const GV_GraphPropIndex *idx)
+static size_t count_ids(const GV_GraphPropIndex *idx, int is_edge)
 {
-    if (!idx) return 0;
     size_t total = 0;
-    for (size_t i = 0; i < idx->capacity; i++) {
-        if (idx->entries[i].occupied) {
-            total += idx->entries[i].node_count;
-        }
+    for (size_t i = 0; idx && i < idx->capacity; i++) {
+        const PropEntry *e = &idx->entries[i];
+        if (e->occupied) total += is_edge ? e->edge_count : e->node_count;
     }
     return total;
 }
 
+size_t graph_prop_index_node_count(const GV_GraphPropIndex *idx)
+{
+    return count_ids(idx, 0);
+}
+
 size_t graph_prop_index_edge_count(const GV_GraphPropIndex *idx)
 {
-    if (!idx) return 0;
-    size_t total = 0;
-    for (size_t i = 0; i < idx->capacity; i++) {
-        if (idx->entries[i].occupied) {
-            total += idx->entries[i].edge_count;
-        }
-    }
-    return total;
+    return count_ids(idx, 1);
 }
 
 static int write_prop_value(FILE *out, GV_PropValue v)
@@ -469,20 +422,10 @@ static int write_prop_value(FILE *out, GV_PropValue v)
     return 0;
 }
 
-/** @brief Bytes left in @p f after the current position, or -1 when unknown. */
-static long remaining_bytes(FILE *f)
-{
-    long cur = ftell(f);
-    if (cur < 0 || fseek(f, 0, SEEK_END) != 0) return -1;
-    long end = ftell(f);
-    if (end < 0 || fseek(f, cur, SEEK_SET) != 0) return -1;
-    return end - cur;
-}
-
 /** @brief Read @p len payload bytes, bounded by what is left in the file; NULL on failure. */
 static uint8_t *read_payload(FILE *in, uint32_t len, int nul)
 {
-    long left = remaining_bytes(in);
+    long left = gdb_file_left(in);
     if (left < 0 || (uint64_t)len > (uint64_t)left) return NULL;
     uint8_t *buf = (uint8_t *)gv_alloc((size_t)len + (nul ? 1 : 0));
     if (!buf) return NULL;
@@ -574,7 +517,7 @@ static int read_ids(FILE *in, uint64_t **ids, size_t *count, size_t *cap)
     uint64_t n;
     if (fread(&n, sizeof(n), 1, in) != 1) return -1;
     if (n == 0) return 0;
-    long left = remaining_bytes(in);
+    long left = gdb_file_left(in);
     if (left < 0 || n > (uint64_t)left / sizeof(uint64_t)) return -1;
     *ids = (uint64_t *)gv_alloc((size_t)n * sizeof(uint64_t));
     if (!*ids) return -1;
@@ -595,7 +538,7 @@ int graph_prop_index_load(GV_GraphPropIndex **out, FILE *in)
     uint64_t cap, cnt;
     if (fread(&cap, sizeof(cap), 1, in) != 1) goto fail;
     if (fread(&cnt, sizeof(cnt), 1, in) != 1) goto fail;
-    long left = remaining_bytes(in);
+    long left = gdb_file_left(in);
     if (left < 0 || cap > (uint64_t)left / sizeof(int) || cnt > cap ||
         (cnt > 0 && cap == 0))
         goto fail;

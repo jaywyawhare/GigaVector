@@ -12,29 +12,30 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
-#include <math.h>
-
-
 
 int cy_agg_has_pct(Agg a) { return a == AG_PCTCONT || a == AG_PCTDISC; }
 
-static char *sdup(const char *s, size_t n) {
+int cy_is_list_pred(const char *fn) {
+    return strcasecmp(fn, "any") == 0 || strcasecmp(fn, "all") == 0 || strcasecmp(fn, "none") == 0 || strcasecmp(fn, "single") == 0;
+}
+
+char *cy_dupn(const char *s, size_t n) {
     char *r = (char *)gv_alloc(n + 1);
     if (r) { memcpy(r, s, n); r[n] = 0; }
     return r;
 }
-int cy_push(Lex *lx, Tk t, const char *s, size_t n) {
+
+int cy_lex_fail(Lex *lx, const char *what) {
+    snprintf(lx->err, CY_ERR, "%s", what);
+    return -1;
+}
+
+static int cy_push(Lex *lx, Tk t, const char *s, size_t n) {
     if (lx->n >= CY_MAX_TOKENS) {
-        snprintf(lx->err, CY_ERR, "query too large (token limit exceeded)");
-        return -1;
+        return cy_lex_fail(lx, "query too large (token limit exceeded)");
     }
-    if (lx->n == lx->cap) {
-        size_t nc = lx->cap ? lx->cap * 2 : 64;
-        Tok *nv = (Tok *)gv_realloc(lx->v, nc * sizeof(Tok));
-        if (!nv) return -1;
-        lx->v = nv; lx->cap = nc;
-    }
-    char *dup = s ? sdup(s, n) : NULL;
+    if (gv_array_reserve(&lx->v, sizeof(Tok), lx->n, &lx->cap) != 0) return -1;
+    char *dup = s ? cy_dupn(s, n) : NULL;
     if (s && !dup) return -1;
     lx->v[lx->n].t = t;
     lx->v[lx->n].s = dup;
@@ -49,14 +50,13 @@ int cy_tokenize(Lex *lx, const char *q) {
     size_t i = 0;
     #define PUSH(...) do { \
         if (cy_push(lx, __VA_ARGS__) != 0) { \
-            if (lx->err[0] == 0) snprintf(lx->err, CY_ERR, "out of memory tokenizing query"); \
+            if (lx->err[0] == 0) (void)cy_lex_fail(lx, "out of memory tokenizing query"); \
             return -1; \
         } \
     } while (0)
     while (q[i]) {
         char c = q[i];
         if (isspace((unsigned char)c)) { i++; continue; }
-        if (lx->n >= CY_MAX_TOKENS) { snprintf(lx->err, CY_ERR, "query too large (token limit exceeded)"); return -1; }
         switch (c) {
             case '(': PUSH(T_LP, 0, 0); i++; continue;
             case ')': PUSH(T_RP, 0, 0); i++; continue;
@@ -90,8 +90,14 @@ int cy_tokenize(Lex *lx, const char *q) {
             case '\'': case '"': {
                 char qt = c; size_t s = i + 1, j = s;
                 while (q[j] && q[j] != qt) j++;
-                if (!q[j]) { snprintf(lx->err, CY_ERR, "unterminated string"); return -1; }
+                if (!q[j]) return cy_lex_fail(lx, "unterminated string");
                 PUSH(T_STRING, q + s, j - s); i = j + 1; continue;
+            }
+            case '`': {
+                size_t s = i + 1, j = s;
+                while (q[j] && q[j] != '`') j++;
+                if (!q[j] || j == s) return cy_lex_fail(lx, "unterminated or empty quoted name");
+                PUSH(T_IDENT, q + s, j - s); i = j + 1; continue;
             }
             default: break;
         }
@@ -119,62 +125,100 @@ int cy_tokenize(Lex *lx, const char *q) {
 Tok *cy_pk(Lex *lx) { return &lx->v[lx->pos]; }
 Tok *cy_adv(Lex *lx) { return &lx->v[lx->pos < lx->n - 1 ? lx->pos++ : lx->pos]; }
 int cy_kw(const Tok *t, const char *k) { return t->t == T_IDENT && t->s && strcasecmp(t->s, k) == 0; }
+int cy_skip(Lex *lx, Tk t) {
+    if (cy_pk(lx)->t != t) return 0;
+    cy_adv(lx);
+    return 1;
+}
+int cy_skip_kw(Lex *lx, const char *k) {
+    if (!cy_kw(cy_pk(lx), k)) return 0;
+    cy_adv(lx);
+    return 1;
+}
+int cy_eat_word(Lex *lx, const char *word) {
+    if (cy_skip_kw(lx, word)) return 0;
+    snprintf(lx->err, CY_ERR, "expected %s", word);
+    return -1;
+}
+const char *cy_eat_name(Lex *lx, const char *what) {
+    if (cy_pk(lx)->t == T_IDENT) return cy_adv(lx)->s;
+    snprintf(lx->err, CY_ERR, "expected %s", what);
+    return NULL;
+}
 int cy_eat(Lex *lx, Tk t, const char *w) {
     if (cy_pk(lx)->t != t) { snprintf(lx->err, CY_ERR, "expected %s", w); return -1; }
     cy_adv(lx); return 0;
 }
 
+/** @brief Free an operand from the parser; NULL is allowed. */
+static void opd_drop(Opd *o) {
+    cy_opd_clear(o);
+    gv_free(o);
+}
+static void props_clear(Props *p) {
+    for (size_t i = 0; i < p->np; i++) {
+        gv_free(p->pk[i]);
+        gv_free(p->pv[i]);
+        opd_drop(p->pe[i]);
+    }
+}
 static void node_clear(Node *n) {
     gv_free(n->var); gv_free(n->label);
     for (size_t i = 0; i < n->nlabels; i++) gv_free(n->labels[i]);
-    for (size_t i = 0; i < n->np; i++) { gv_free(n->pk[i]); gv_free(n->pv[i]); }
+    props_clear(&n->props);
     memset(n, 0, sizeof(*n));
 }
-void cy_expr_free(Expr *e);
 void cy_opd_clear(Opd *o) {
     if (!o) return;
     gv_free(o->var); gv_free(o->prop); gv_free(o->lit); gv_free(o->fname);
-    for (size_t i = 0; i < o->nargs; i++) { cy_opd_clear(o->args[i]); gv_free(o->args[i]); }
+    for (size_t i = 0; i < o->nargs; i++) opd_drop(o->args[i]);
     gv_free(o->args);
-    if (o->l) { cy_opd_clear(o->l); gv_free(o->l); }
-    if (o->r) { cy_opd_clear(o->r); gv_free(o->r); }
+    opd_drop(o->l);
+    opd_drop(o->r);
     for (size_t i = 0; i < o->ncase; i++) {
         cy_expr_free(o->cw[i]);
-        cy_opd_clear(o->ct[i]); gv_free(o->ct[i]);
+        opd_drop(o->ct[i]);
     }
     gv_free(o->cw); gv_free(o->ct);
-    if (o->celse) { cy_opd_clear(o->celse); gv_free(o->celse); }
+    opd_drop(o->celse);
     gv_free(o->lcvar);
-    if (o->lclist) { cy_opd_clear(o->lclist); gv_free(o->lclist); }
-    if (o->lcwhere) cy_expr_free(o->lcwhere);
-    if (o->lcproj) { cy_opd_clear(o->lcproj); gv_free(o->lcproj); }
+    opd_drop(o->lclist);
+    cy_expr_free(o->lcwhere);
+    opd_drop(o->lcproj);
     if (o->pcpat) { cy_pattern_clear(o->pcpat); gv_free(o->pcpat); }
-    if (o->pcwhere) cy_expr_free(o->pcwhere);
-    if (o->pcproj) { cy_opd_clear(o->pcproj); gv_free(o->pcproj); }
+    cy_expr_free(o->pcwhere);
+    opd_drop(o->pcproj);
     for (size_t i = 0; i < o->nmk; i++) gv_free(o->mk[i]);
     gv_free(o->mk);
     memset(o, 0, sizeof(*o));
 }
 void cy_setitem_free(SetItem *s) {
     gv_free(s->var); gv_free(s->prop);
-    if (s->valexpr) { cy_opd_clear(s->valexpr); gv_free(s->valexpr); }
+    opd_drop(s->valexpr);
     s->var = s->prop = NULL; s->valexpr = NULL;
 }
 static Opd opd_copy(const Opd *s);
 static Expr *expr_copy(const Expr *s);
 
-/** Duplicate @p s, or return NULL for NULL. */
-static char *dup_or_null(const char *s) { return s ? gv_dup_cstr(s) : NULL; }
-
-/** Deep-copy @p s into a fresh heap operand (NULL on OOM). */
+/** Deep-copy @p s into a fresh heap operand; NULL for NULL or on OOM. */
 static Opd *opd_alloc_copy(const Opd *s) {
+    if (!s) return NULL;
     Opd *d = (Opd *)gv_alloc(sizeof(Opd));
     if (d) *d = opd_copy(s);
     return d;
 }
 
+/** Deep-copy inline properties, unresolved. */
+static void props_copy(Props *d, const Props *s) {
+    for (size_t j = 0; j < s->np; j++) {
+        d->pk[j] = gv_dup_cstr(s->pk[j]);
+        d->pv[j] = s->pe[j] ? NULL : gv_dup_cstr(s->pv[j]);
+        d->pe[j] = opd_alloc_copy(s->pe[j]);
+    }
+}
+
 /** Deep-copy a pattern (every node and relationship string). */
-static Pattern *pattern_copy(const Pattern *s) {
+static Pattern *cy_pattern_copy(const Pattern *s) {
     Pattern *d = (Pattern *)gv_calloc(1, sizeof(Pattern));
     if (!d) return NULL;
     d->nn = s->nn;
@@ -182,18 +226,18 @@ static Pattern *pattern_copy(const Pattern *s) {
         Node *dn = &d->node[i];
         const Node *sn = &s->node[i];
         *dn = *sn;
-        dn->var = dup_or_null(sn->var);
-        dn->label = dup_or_null(sn->label);
-        for (size_t j = 0; j < sn->nlabels; j++) dn->labels[j] = dup_or_null(sn->labels[j]);
-        for (size_t j = 0; j < sn->np; j++) { dn->pk[j] = dup_or_null(sn->pk[j]); dn->pv[j] = dup_or_null(sn->pv[j]); }
+        dn->var = gv_dup_cstr(sn->var);
+        dn->label = gv_dup_cstr(sn->label);
+        for (size_t j = 0; j < sn->nlabels; j++) dn->labels[j] = gv_dup_cstr(sn->labels[j]);
+        props_copy(&dn->props, &sn->props);
         if (i + 1 < s->nn) {
             Rel *dr = &d->rel[i];
             const Rel *sr = &s->rel[i];
             *dr = *sr;
-            dr->var = dup_or_null(sr->var);
-            dr->type = dup_or_null(sr->type);
-            for (size_t j = 0; j < sr->ntypes; j++) dr->types[j] = dup_or_null(sr->types[j]);
-            for (size_t j = 0; j < sr->np; j++) { dr->pk[j] = dup_or_null(sr->pk[j]); dr->pv[j] = dup_or_null(sr->pv[j]); }
+            dr->var = gv_dup_cstr(sr->var);
+            dr->type = gv_dup_cstr(sr->type);
+            for (size_t j = 0; j < sr->ntypes; j++) dr->types[j] = gv_dup_cstr(sr->types[j]);
+            props_copy(&dr->props, &sr->props);
         }
     }
     return d;
@@ -210,14 +254,7 @@ static Expr *expr_copy(const Expr *s) {
     d->r = expr_copy(s->r);
     d->a = opd_copy(&s->a);
     d->b = opd_copy(&s->b);
-    if (s->nin) {
-        d->inlist = (char **)gv_alloc(s->nin * sizeof(char *));
-        if (d->inlist) {
-            d->nin = s->nin;
-            for (size_t i = 0; i < s->nin; i++) d->inlist[i] = dup_or_null(s->inlist[i]);
-        }
-    }
-    if (s->pat) d->pat = pattern_copy(s->pat);
+    if (s->pat) d->pat = cy_pattern_copy(s->pat);
     return d;
 }
 
@@ -225,10 +262,10 @@ static Expr *expr_copy(const Expr *s) {
 static Opd opd_copy(const Opd *s) {
     Opd d; memset(&d, 0, sizeof(d));
     d.k = s->k; d.binop = s->binop; d.littype = s->littype;
-    d.var = dup_or_null(s->var);
-    d.prop = dup_or_null(s->prop);
-    d.lit = dup_or_null(s->lit);
-    d.fname = dup_or_null(s->fname);
+    d.var = gv_dup_cstr(s->var);
+    d.prop = gv_dup_cstr(s->prop);
+    d.lit = gv_dup_cstr(s->lit);
+    d.fname = gv_dup_cstr(s->fname);
     if (s->nargs) {
         d.args = (Opd **)gv_alloc(s->nargs * sizeof(Opd *));
         if (d.args) {
@@ -240,11 +277,11 @@ static Opd opd_copy(const Opd *s) {
         d.mk = (char **)gv_alloc(s->nmk * sizeof(char *));
         if (d.mk) {
             d.nmk = s->nmk;
-            for (size_t i = 0; i < s->nmk; i++) d.mk[i] = dup_or_null(s->mk[i]);
+            for (size_t i = 0; i < s->nmk; i++) d.mk[i] = gv_dup_cstr(s->mk[i]);
         }
     }
-    if (s->l) d.l = opd_alloc_copy(s->l);
-    if (s->r) d.r = opd_alloc_copy(s->r);
+    d.l = opd_alloc_copy(s->l);
+    d.r = opd_alloc_copy(s->r);
     if (s->ncase) {
         d.cw = (Expr **)gv_alloc(s->ncase * sizeof(Expr *));
         d.ct = (Opd **)gv_alloc(s->ncase * sizeof(Opd *));
@@ -259,74 +296,77 @@ static Opd opd_copy(const Opd *s) {
             d.cw = NULL; d.ct = NULL;
         }
     }
-    if (s->celse) d.celse = opd_alloc_copy(s->celse);
-    d.lcvar = dup_or_null(s->lcvar);
-    if (s->lclist) d.lclist = opd_alloc_copy(s->lclist);
-    if (s->lcwhere) d.lcwhere = expr_copy(s->lcwhere);
-    if (s->lcproj) d.lcproj = opd_alloc_copy(s->lcproj);
-    if (s->pcpat) d.pcpat = pattern_copy(s->pcpat);
-    if (s->pcwhere) d.pcwhere = expr_copy(s->pcwhere);
-    if (s->pcproj) d.pcproj = opd_alloc_copy(s->pcproj);
+    d.celse = opd_alloc_copy(s->celse);
+    d.lcvar = gv_dup_cstr(s->lcvar);
+    d.lclist = opd_alloc_copy(s->lclist);
+    d.lcwhere = expr_copy(s->lcwhere);
+    d.lcproj = opd_alloc_copy(s->lcproj);
+    if (s->pcpat) d.pcpat = cy_pattern_copy(s->pcpat);
+    d.pcwhere = expr_copy(s->pcwhere);
+    d.pcproj = opd_alloc_copy(s->pcproj);
     return d;
 }
 void cy_expr_free(Expr *e) {
     if (!e) return;
     cy_expr_free(e->l); cy_expr_free(e->r);
     cy_opd_clear(&e->a); cy_opd_clear(&e->b);
-    for (size_t i = 0; i < e->nin; i++) gv_free(e->inlist[i]);
-    gv_free(e->inlist);
     if (e->pat) { cy_pattern_clear(e->pat); gv_free(e->pat); }
     gv_free(e);
 }
 
-static int parse_kv_props(Lex *lx, char **keys, char **vals, size_t *np, size_t cap) {
-    if (cy_pk(lx)->t != T_LC) return 0;
-    cy_adv(lx);
+/**
+ * Parse a `{ key: value, ... }` map of a node or relationship pattern. A lone
+ * literal or $param is stored as text; anything else is an expression that is
+ * evaluated for every input row.
+ */
+static int parse_props(Lex *lx, Props *p) {
+    if (!cy_skip(lx, T_LC)) return 0;
     while (cy_pk(lx)->t != T_RC) {
-        if (*np >= cap) { snprintf(lx->err, CY_ERR, "too many properties"); return -1; }
-        if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected property key"); return -1; }
-        char *key = gv_dup_cstr(cy_adv(lx)->s);
-        if (!key) { snprintf(lx->err, CY_ERR, "out of memory"); return -1; }
+        if (p->np >= CY_MAXPROP) return cy_lex_fail(lx, "too many properties");
+        const char *name = cy_eat_name(lx, "property key");
+        if (!name) return -1;
+        char *key = gv_dup_cstr(name);
+        if (!key) return cy_lex_fail(lx, "out of memory");
         if (cy_eat(lx, T_COLON, "':'")) { gv_free(key); return -1; }
         Tok *v = cy_pk(lx);
+        Tk after = lx->pos + 1 < lx->n ? lx->v[lx->pos + 1].t : T_EOF;
         char *val = NULL;
-        if (v->t == T_STRING || v->t == T_NUMBER) val = gv_dup_cstr(cy_adv(lx)->s);
-        else if (v->t == T_PARAM) { const char *pv = cy_param_lookup(v->s); val = gv_dup_cstr(pv ? pv : ""); cy_adv(lx); }
-        else if (v->t == T_IDENT) {
-            char *nm = cy_adv(lx)->s; size_t l = strlen(nm);
-            val = (char *)gv_alloc(l + 2);
-            if (val) { val[0] = '\x04'; memcpy(val + 1, nm, l + 1); }
+        Opd *expr = NULL;
+        if ((after == T_COMMA || after == T_RC) && (v->t == T_STRING || v->t == T_NUMBER || v->t == T_PARAM)) {
+            const char *text = v->t == T_PARAM ? cy_param_lookup(v->s) : v->s;
+            val = gv_dup_cstr(text ? text : "");
+            cy_adv(lx);
+        } else if (!(expr = cy_parse_add(lx))) {
+            gv_free(key);
+            return lx->err[0] ? -1 : cy_lex_fail(lx, "expected property value");
         }
-        else { gv_free(key); snprintf(lx->err, CY_ERR, "expected property value"); return -1; }
-        if (!val) { gv_free(key); snprintf(lx->err, CY_ERR, "out of memory"); return -1; }
-        keys[*np] = key;
-        vals[*np] = val;
-        (*np)++;
-        if (cy_pk(lx)->t == T_COMMA) cy_adv(lx); else break;
+        if (!val && !expr) { gv_free(key); return cy_lex_fail(lx, "out of memory"); }
+        p->pk[p->np] = key;
+        p->pv[p->np] = val;
+        p->pe[p->np] = expr;
+        p->np++;
+        if (!cy_skip(lx, T_COMMA)) break;
     }
     return cy_eat(lx, T_RC, "'}'");
-}
-static int parse_props(Lex *lx, Node *n) {
-    return parse_kv_props(lx, n->pk, n->pv, &n->np, CY_MAXPROP);
 }
 static int parse_node(Lex *lx, Node *n) {
     memset(n, 0, sizeof(*n));
     if (cy_eat(lx, T_LP, "'('")) return -1;
     if (cy_pk(lx)->t == T_IDENT) n->var = gv_dup_cstr(cy_adv(lx)->s);
-    while (cy_pk(lx)->t == T_COLON) { cy_adv(lx);
-        if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected label"); node_clear(n); return -1; }
-        char *lab = gv_dup_cstr(cy_adv(lx)->s);
+    while (cy_skip(lx, T_COLON)) {
+        const char *name = cy_eat_name(lx, "label");
+        if (!name) { node_clear(n); return -1; }
+        char *lab = gv_dup_cstr(name);
         if (!n->label) n->label = gv_dup_cstr(lab);
         if (n->nlabels < CY_MAXLABEL) n->labels[n->nlabels++] = lab; else gv_free(lab);
     }
-    if (parse_props(lx, n)) { node_clear(n); return -1; }
-    if (cy_eat(lx, T_RP, "')'")) { node_clear(n); return -1; }
+    if (parse_props(lx, &n->props) || cy_eat(lx, T_RP, "')'")) { node_clear(n); return -1; }
     return 0;
 }
 static void rel_clear(Rel *r) {
     gv_free(r->var); gv_free(r->type);
     for (size_t i = 0; i < r->ntypes; i++) gv_free(r->types[i]);
-    for (size_t i = 0; i < r->np; i++) { gv_free(r->pk[i]); gv_free(r->pv[i]); }
+    props_clear(&r->props);
     memset(r, 0, sizeof(*r));
 }
 static int rel_fail(Rel *r) { rel_clear(r); return -1; }
@@ -334,20 +374,26 @@ static int parse_rel(Lex *lx, Rel *r) {
     memset(r, 0, sizeof(*r));
     Tk t = cy_pk(lx)->t;
     if (t != T_DASH && t != T_ARROW_L) return 0;
-    if (t == T_ARROW_L) { r->dir = -1; cy_adv(lx); } else cy_adv(lx);
+    if (t == T_ARROW_L) r->dir = -1;
+    cy_adv(lx);
+    if (cy_pk(lx)->t == T_DASH || (t == T_DASH && cy_pk(lx)->t == T_ARROW_R)) {
+        if (cy_pk(lx)->t == T_ARROW_R) r->dir = 1;
+        cy_adv(lx);
+        return 1;
+    }
     if (cy_eat(lx, T_LB, "'['")) return rel_fail(r);
     if (cy_pk(lx)->t == T_IDENT) r->var = gv_dup_cstr(cy_adv(lx)->s);
-    if (cy_pk(lx)->t == T_COLON) { cy_adv(lx);
-        if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected relationship type"); return rel_fail(r); }
-        r->type = gv_dup_cstr(cy_adv(lx)->s);
-        r->types[r->ntypes++] = gv_dup_cstr(r->type);
-        while (cy_pk(lx)->t == T_PIPE) { cy_adv(lx);
-            if (cy_pk(lx)->t == T_COLON) cy_adv(lx);
+    if (cy_skip(lx, T_COLON)) {
+        const char *type = cy_eat_name(lx, "relationship type");
+        if (!type) return rel_fail(r);
+        r->type = gv_dup_cstr(type);
+        r->types[r->ntypes++] = gv_dup_cstr(type);
+        while (cy_skip(lx, T_PIPE)) {
+            (void)cy_skip(lx, T_COLON);
             if (cy_pk(lx)->t == T_IDENT) { char *tt = gv_dup_cstr(cy_adv(lx)->s); if (r->ntypes < 8) r->types[r->ntypes++] = tt; else gv_free(tt); }
         }
     }
-    if (cy_pk(lx)->t == T_STAR) {
-        cy_adv(lx);
+    if (cy_skip(lx, T_STAR)) {
         r->varlen = 1; r->minh = 1; r->maxh = CY_VARLEN_MAX;
         if (cy_pk(lx)->t == T_NUMBER) { r->minh = (int)strtol(cy_adv(lx)->s, NULL, 10); r->maxh = r->minh; }
         if (cy_pk(lx)->t == T_DOT && lx->pos + 1 < lx->n && lx->v[lx->pos + 1].t == T_DOT) {
@@ -356,21 +402,24 @@ static int parse_rel(Lex *lx, Rel *r) {
             if (cy_pk(lx)->t == T_NUMBER) r->maxh = (int)strtol(cy_adv(lx)->s, NULL, 10);
         }
         if (r->maxh > CY_VARLEN_MAX) r->maxh = CY_VARLEN_MAX;
-        if (r->minh < 1) r->minh = 1;
+        if (r->minh < 0) r->minh = 0;
     }
-    if (parse_kv_props(lx, r->pk, r->pv, &r->np, CY_MAXPROP)) return rel_fail(r);
-    if (cy_eat(lx, T_RB, "']'")) return rel_fail(r);
+    if (parse_props(lx, &r->props) || cy_eat(lx, T_RB, "']'")) return rel_fail(r);
     if (r->dir == -1) { if (cy_eat(lx, T_DASH, "'-'")) return rel_fail(r); }
-    else if (cy_pk(lx)->t == T_ARROW_R) { r->dir = 1; cy_adv(lx); }
-    else if (cy_pk(lx)->t == T_DASH) { r->dir = 0; cy_adv(lx); }
-    else { snprintf(lx->err, CY_ERR, "expected '->' or '-'"); return rel_fail(r); }
+    else if (cy_skip(lx, T_ARROW_R)) r->dir = 1;
+    else if (!cy_skip(lx, T_DASH)) { (void)cy_lex_fail(lx, "expected '->' or '-'"); return rel_fail(r); }
     return 1;
+}
+/** @brief Go one level deeper; 0, or -1 with the error @p what. */
+static int enter(Lex *lx, const char *what) {
+    if (lx->depth >= CY_MAX_RECURSION_DEPTH) return cy_lex_fail(lx, what);
+    lx->depth++;
+    return 0;
 }
 static int parse_pattern_body(Lex *lx, Pattern *p);
 int cy_parse_pattern(Lex *lx, Pattern *p) {
     memset(p, 0, sizeof(*p));
-    if (lx->depth >= CY_MAX_RECURSION_DEPTH) { snprintf(lx->err, CY_ERR, "pattern nesting too deep"); return -1; }
-    lx->depth++;
+    if (enter(lx, "pattern nesting too deep")) return -1;
     int rc = parse_pattern_body(lx, p);
     lx->depth--;
     return rc;
@@ -383,9 +432,9 @@ static int parse_pattern_body(Lex *lx, Pattern *p) {
         int hr = parse_rel(lx, &r);
         if (hr < 0) return -1;
         if (hr == 0) break;
-        if (p->nn >= CY_MAXNODE) { snprintf(lx->err, CY_ERR, "pattern too long"); rel_clear(&r); return -1; }
+        if (p->nn >= CY_MAXNODE) { (void)cy_lex_fail(lx, "pattern too long"); rel_clear(&r); return -1; }
         p->rel[p->nn - 1] = r;
-        if (parse_node(lx, &p->node[p->nn])) return -1;
+        if (parse_node(lx, &p->node[p->nn])) { rel_clear(&p->rel[p->nn - 1]); return -1; }
         p->nn++;
     }
     return 0;
@@ -398,209 +447,242 @@ void cy_pattern_clear(Pattern *p) {
     memset(p, 0, sizeof(*p));
 }
 
-Expr *cy_parse_or(Lex *lx);
-Opd *cy_parse_add(Lex *lx);
+static int no_memory(Lex *lx) {
+    return lx->err[0] ? -1 : cy_lex_fail(lx, "out of memory");
+}
+
+/** @brief A new operand of kind @p k over @p l and @p r, which it owns; on failure they are freed and NULL is returned. */
+static Opd *opd_new(Lex *lx, OpdK k, Opd *l, Opd *r) {
+    Opd *o = (Opd *)gv_calloc(1, sizeof(Opd));
+    if (o) { o->k = k; o->l = l; o->r = r; return o; }
+    (void)no_memory(lx);
+    opd_drop(l);
+    opd_drop(r);
+    return NULL;
+}
+
+/** @brief A new condition of kind @p k over @p l and @p r, like opd_new(). */
+static Expr *expr_new(Lex *lx, ExK k, Expr *l, Expr *r) {
+    Expr *e = (Expr *)gv_calloc(1, sizeof(Expr));
+    if (e) { e->k = k; e->l = l; e->r = r; return e; }
+    (void)no_memory(lx);
+    cy_expr_free(l);
+    cy_expr_free(r);
+    return NULL;
+}
+
+/** @brief Append @p a, which may be NULL after an error, to the arguments of @p o; 0, or -1 with @p a freed. */
+static int opd_add_arg(Lex *lx, Opd *o, Opd *a) {
+    Opd **t = a ? (Opd **)gv_realloc(o->args, (o->nargs + 1) * sizeof(Opd *)) : NULL;
+    if (!t) { if (a) (void)no_memory(lx); opd_drop(a); return -1; }
+    o->args = t;
+    o->args[o->nargs++] = a;
+    return 0;
+}
+
 static Opd *parse_atom(Lex *lx);
 static Opd *parse_unary(Lex *lx);
 static Expr *parse_cmp(Lex *lx);
 static Opd *parse_primary(Lex *lx) {
     Opd *o = parse_atom(lx);
-    while (o && cy_pk(lx)->t == T_LB) {
-        cy_adv(lx);
+    while (o && cy_skip(lx, T_LB)) {
         Opd *idx = cy_parse_add(lx);
-        if (!idx || cy_eat(lx, T_RB, "']'")) { cy_opd_clear(o); gv_free(o); if (idx) { cy_opd_clear(idx); gv_free(idx); } return NULL; }
-        /* cppcheck-suppress nullPointerRedundantCheck */
-        Opd *w = (Opd *)gv_calloc(1, sizeof(Opd));
-        w->k = OPD_INDEX; w->l = o; w->r = idx; o = w;
+        if (!idx || cy_eat(lx, T_RB, "']'")) { opd_drop(o); opd_drop(idx); return NULL; }
+        o = opd_new(lx, OPD_INDEX, o, idx);
     }
     return o;
 }
 
+int cy_parse_where(Lex *lx, Expr **out) {
+    if (!cy_skip_kw(lx, "where")) return 0;
+    *out = cy_parse_or(lx);
+    return *out ? 0 : -1;
+}
+
+/** @brief Parse `a, b, ...` up to @p close into the arguments of @p o; 0 or -1. */
+static int parse_args(Lex *lx, Opd *o, Tk close, const char *what) {
+    while (cy_pk(lx)->t != close && cy_pk(lx)->t != T_EOF) {
+        if (opd_add_arg(lx, o, cy_parse_add(lx))) return -1;
+        if (!cy_skip(lx, T_COMMA)) break;
+    }
+    return cy_eat(lx, close, what);
+}
+
+/** @brief Whether `name IN` comes next. */
+static int at_loop_var(const Lex *lx) {
+    return lx->v[lx->pos].t == T_IDENT && lx->pos + 1 < lx->n && cy_kw(&lx->v[lx->pos + 1], "in");
+}
+
+/** @brief Parse `var IN list [WHERE condition]` into @p o; 0 or -1. */
+static int parse_loop(Lex *lx, Opd *o) {
+    o->lcvar = gv_dup_cstr(cy_adv(lx)->s);
+    cy_adv(lx);
+    o->lclist = cy_parse_add(lx);
+    return o->lclist ? cy_parse_where(lx, &o->lcwhere) : -1;
+}
+
+/** @brief Parse what follows '[': a list, or a list or pattern comprehension; 0 or -1. */
+static int parse_bracket(Lex *lx, Opd *o) {
+    if (cy_pk(lx)->t == T_LP) {
+        o->k = OPD_PATCOMP;
+        o->pcpat = (Pattern *)gv_calloc(1, sizeof(Pattern));
+        if (!o->pcpat || cy_parse_pattern(lx, o->pcpat) || cy_parse_where(lx, &o->pcwhere) || cy_eat(lx, T_PIPE, "'|'")) return -1;
+        o->pcproj = cy_parse_add(lx);
+        return o->pcproj ? cy_eat(lx, T_RB, "']'") : -1;
+    }
+    if (at_loop_var(lx)) {
+        o->k = OPD_LISTCOMP;
+        if (parse_loop(lx, o) || cy_eat(lx, T_PIPE, "'|'")) return -1;
+        o->lcproj = cy_parse_add(lx);
+        return o->lcproj ? cy_eat(lx, T_RB, "']'") : -1;
+    }
+    o->k = OPD_LIST;
+    return parse_args(lx, o, T_RB, "']'");
+}
+
+/** @brief Parse the entries of a map after '{'; 0 or -1. */
+static int parse_map(Lex *lx, Opd *o) {
+    o->k = OPD_MAP;
+    while (cy_pk(lx)->t != T_RC && cy_pk(lx)->t != T_EOF) {
+        if (cy_pk(lx)->t != T_IDENT && cy_pk(lx)->t != T_STRING) return cy_lex_fail(lx, "expected map key");
+        char **mk = (char **)gv_realloc(o->mk, (o->nmk + 1) * sizeof(char *));
+        if (!mk) return no_memory(lx);
+        o->mk = mk;
+        o->mk[o->nmk++] = gv_dup_cstr(cy_adv(lx)->s);
+        if (cy_eat(lx, T_COLON, "':'") || opd_add_arg(lx, o, cy_parse_add(lx))) return -1;
+        if (!cy_skip(lx, T_COMMA)) break;
+    }
+    return cy_eat(lx, T_RC, "'}'");
+}
+
+/** @brief Parse the rest of CASE [subject] WHEN ... THEN ... [ELSE ...] END; 0 or -1. */
+static int parse_case(Lex *lx, Opd *o) {
+    Opd *subject = NULL, *then = NULL;
+    Expr *cond = NULL;
+    o->k = OPD_CASE;
+    if (!cy_kw(cy_pk(lx), "when") && !(subject = cy_parse_add(lx))) return -1;
+    while (cy_skip_kw(lx, "when")) {
+        if (subject) {
+            Opd *val = cy_parse_add(lx);
+            cond = val ? expr_new(lx, EX_CMP, NULL, NULL) : NULL;
+            if (cond) {
+                cond->op = C_EQ;
+                cond->a = opd_copy(subject);
+                cond->b = *val;
+                gv_free(val);
+            } else opd_drop(val);
+        } else cond = cy_parse_or(lx);
+        if (!cond || cy_eat_word(lx, "THEN") || !(then = cy_parse_add(lx))) goto fail;
+        Expr **cw = (Expr **)gv_realloc(o->cw, (o->ncase + 1) * sizeof(Expr *));
+        if (cw) o->cw = cw;
+        Opd **ct = (Opd **)gv_realloc(o->ct, (o->ncase + 1) * sizeof(Opd *));
+        if (ct) o->ct = ct;
+        if (!cw || !ct) { (void)no_memory(lx); goto fail; }
+        o->cw[o->ncase] = cond;
+        o->ct[o->ncase++] = then;
+        cond = NULL;
+        then = NULL;
+    }
+    if (cy_skip_kw(lx, "else") && !(o->celse = cy_parse_add(lx))) goto fail;
+    opd_drop(subject);
+    return cy_eat_word(lx, "END");
+fail:
+    cy_expr_free(cond);
+    opd_drop(then);
+    opd_drop(subject);
+    return -1;
+}
+
+/** @brief Parse a function call at its name; 0 or -1. */
+static int parse_call(Lex *lx, Opd *o) {
+    char *fn = gv_dup_cstr(cy_adv(lx)->s);
+    cy_adv(lx);
+    if (!fn) return no_memory(lx);
+    o->k = OPD_FUNC;
+    o->fname = fn;
+    if (cy_pk(lx)->t == T_IDENT) {
+        if (strcasecmp(fn, "type") == 0 && lx->v[lx->pos + 1].t == T_RP) {
+            o->k = OPD_TYPE;
+            o->fname = NULL;
+            gv_free(fn);
+            o->var = gv_dup_cstr(cy_adv(lx)->s);
+            cy_adv(lx);
+            return 0;
+        }
+        if (strcasecmp(fn, "reduce") == 0) {
+            o->var = gv_dup_cstr(cy_adv(lx)->s);
+            if (cy_eat(lx, T_EQ, "'=' in reduce") || !(o->l = cy_parse_add(lx)) || cy_eat(lx, T_COMMA, "',' in reduce")) return -1;
+            const char *loop = cy_eat_name(lx, "loop var in reduce");
+            if (!loop) return -1;
+            o->lcvar = gv_dup_cstr(loop);
+            if (!cy_skip_kw(lx, "in")) return cy_lex_fail(lx, "expected IN in reduce");
+            if (!(o->lclist = cy_parse_add(lx)) || cy_eat(lx, T_PIPE, "'|' in reduce") || !(o->lcproj = cy_parse_add(lx))) return -1;
+            return cy_eat(lx, T_RP, "')'");
+        }
+        if (cy_is_list_pred(fn) && at_loop_var(lx)) return parse_loop(lx, o) ? -1 : cy_eat(lx, T_RP, "')'");
+    }
+    (void)cy_skip(lx, T_STAR);
+    return parse_args(lx, o, T_RP, "')'");
+}
+
+/** @brief Parse `var` or `var.property`; 0 or -1. */
+static int parse_var(Lex *lx, Opd *o) {
+    const char *name = cy_eat_name(lx, "operand");
+    if (!name) return -1;
+    if (!(o->var = gv_dup_cstr(name))) return no_memory(lx);
+    if (!cy_skip(lx, T_DOT)) return 0;
+    if (!(name = cy_eat_name(lx, "property"))) return -1;
+    o->k = OPD_PROP;
+    return (o->prop = gv_dup_cstr(name)) ? 0 : no_memory(lx);
+}
+
 static Opd *parse_atom_impl(Lex *lx) {
-    Opd *o = (Opd *)gv_calloc(1, sizeof(Opd));
-    Tok *t = cy_pk(lx);
+    const Tok *t = cy_pk(lx);
+    if (cy_skip(lx, T_LP)) {
+        Opd *inner = cy_parse_add(lx);
+        if (inner && cy_eat(lx, T_RP, "')'") == 0) return inner;
+        opd_drop(inner);
+        return NULL;
+    }
+    Opd *o = opd_new(lx, OPD_VAR, NULL, NULL);
+    if (!o) return NULL;
+    int rc = 0;
     if (t->t == T_STRING || t->t == T_NUMBER) {
         o->k = OPD_LIT;
-        if (t->t == T_NUMBER) o->littype = strchr(t->s, '.') ? 2 : 1;
-        else o->littype = 0;
+        o->littype = t->t == T_STRING ? 0 : strchr(t->s, '.') ? 2 : 1;
         o->lit = gv_dup_cstr(cy_adv(lx)->s);
-        return o;
-    }
-    if (t->t == T_IDENT && (cy_kw(t, "true") || cy_kw(t, "false") || cy_kw(t, "null"))) {
+    } else if (cy_kw(t, "true") || cy_kw(t, "false") || cy_kw(t, "null")) {
         o->k = OPD_LIT;
-        if (cy_kw(t, "null")) { o->littype = 4; o->lit = gv_dup_cstr(""); }
-        else { o->littype = 3; o->lit = gv_dup_cstr(cy_kw(t, "true") ? "1" : "0"); }
+        o->littype = cy_kw(t, "null") ? 4 : 3;
+        o->lit = gv_dup_cstr(o->littype == 4 ? "" : cy_kw(t, "true") ? "1" : "0");
         cy_adv(lx);
-        return o;
-    }
-    if (t->t == T_PARAM) { o->k = OPD_PARAM; o->var = gv_dup_cstr(cy_adv(lx)->s); return o; }
-    if (t->t == T_LB) {
-        cy_adv(lx);
-        if (cy_pk(lx)->t == T_LP) {
-            o->k = OPD_PATCOMP;
-            o->pcpat = (Pattern *)gv_calloc(1, sizeof(Pattern));
-            if (cy_parse_pattern(lx, o->pcpat)) { cy_opd_clear(o); gv_free(o); return NULL; }
-            if (cy_kw(cy_pk(lx), "where")) { cy_adv(lx); o->pcwhere = cy_parse_or(lx); if (!o->pcwhere) { cy_opd_clear(o); gv_free(o); return NULL; } }
-            if (cy_eat(lx, T_PIPE, "'|'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            o->pcproj = cy_parse_add(lx);
-            if (!o->pcproj || cy_eat(lx, T_RB, "']'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            return o;
-        }
-        if (cy_pk(lx)->t == T_IDENT && lx->pos + 1 < lx->n && cy_kw(&lx->v[lx->pos + 1], "in")) {
-            o->k = OPD_LISTCOMP;
-            o->lcvar = gv_dup_cstr(cy_adv(lx)->s);
-            cy_adv(lx);
-            o->lclist = cy_parse_add(lx);
-            if (!o->lclist) { cy_opd_clear(o); gv_free(o); return NULL; }
-            if (cy_kw(cy_pk(lx), "where")) { cy_adv(lx); o->lcwhere = cy_parse_or(lx); if (!o->lcwhere) { cy_opd_clear(o); gv_free(o); return NULL; } }
-            if (cy_eat(lx, T_PIPE, "'|'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            o->lcproj = cy_parse_add(lx);
-            if (!o->lcproj || cy_eat(lx, T_RB, "']'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            return o;
-        }
-        o->k = OPD_LIST;
-        while (cy_pk(lx)->t != T_RB && cy_pk(lx)->t != T_EOF) {
-            Opd *el = cy_parse_add(lx);
-            if (!el) { cy_opd_clear(o); gv_free(o); return NULL; }
-            o->args = (Opd **)gv_realloc(o->args, (o->nargs + 1) * sizeof(Opd *));
-            o->args[o->nargs++] = el;
-            if (cy_pk(lx)->t == T_COMMA) cy_adv(lx); else break;
-        }
-        if (cy_eat(lx, T_RB, "']'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-        return o;
-    }
-    if (t->t == T_LC) {
-        cy_adv(lx);
-        o->k = OPD_MAP;
-        while (cy_pk(lx)->t != T_RC && cy_pk(lx)->t != T_EOF) {
-            if (cy_pk(lx)->t != T_IDENT && cy_pk(lx)->t != T_STRING) { snprintf(lx->err, CY_ERR, "expected map key"); cy_opd_clear(o); gv_free(o); return NULL; }
-            o->mk = (char **)gv_realloc(o->mk, (o->nmk + 1) * sizeof(char *));
-            o->mk[o->nmk++] = gv_dup_cstr(cy_adv(lx)->s);
-            if (cy_eat(lx, T_COLON, "':'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            Opd *v = cy_parse_add(lx);
-            if (!v) { cy_opd_clear(o); gv_free(o); return NULL; }
-            o->args = (Opd **)gv_realloc(o->args, (o->nargs + 1) * sizeof(Opd *));
-            o->args[o->nargs++] = v;
-            if (cy_pk(lx)->t == T_COMMA) cy_adv(lx); else break;
-        }
-        if (cy_eat(lx, T_RC, "'}'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-        return o;
-    }
-    if (t->t == T_LP) {
-        cy_adv(lx);
-        Opd *inner = cy_parse_add(lx);
-        if (!inner || cy_eat(lx, T_RP, "')'")) { cy_opd_clear(o); gv_free(o); if (inner) { cy_opd_clear(inner); gv_free(inner); } return NULL; }
-        cy_opd_clear(o); gv_free(o); return inner;
-    }
-    if (cy_kw(t, "case")) {
-        cy_adv(lx);
-        o->k = OPD_CASE;
-        Opd *subject = NULL;
-        if (!cy_kw(cy_pk(lx), "when")) { subject = cy_parse_add(lx); if (!subject) { cy_opd_clear(o); gv_free(o); return NULL; } }
-        while (cy_kw(cy_pk(lx), "when")) {
-            cy_adv(lx);
-            Expr *cond;
-            if (subject) {
-                Opd *val = cy_parse_add(lx);
-                if (!val) { if (subject){cy_opd_clear(subject);gv_free(subject);} cy_opd_clear(o); gv_free(o); return NULL; }
-                cond = (Expr *)gv_calloc(1, sizeof(Expr));
-                cond->k = EX_CMP; cond->op = C_EQ;
-                cond->a = opd_copy(subject);
-                cond->b = *val; gv_free(val);
-            } else {
-                cond = cy_parse_or(lx);
-                if (!cond) { cy_opd_clear(o); gv_free(o); return NULL; }
-            }
-            if (!cy_kw(cy_pk(lx), "then")) { snprintf(lx->err, CY_ERR, "expected THEN"); cy_expr_free(cond); if(subject){cy_opd_clear(subject);gv_free(subject);} cy_opd_clear(o); gv_free(o); return NULL; }
-            cy_adv(lx);
-            Opd *thenv = cy_parse_add(lx);
-            if (!thenv) { cy_expr_free(cond); if(subject){cy_opd_clear(subject);gv_free(subject);} cy_opd_clear(o); gv_free(o); return NULL; }
-            o->cw = (Expr **)gv_realloc(o->cw, (o->ncase + 1) * sizeof(Expr *));
-            o->ct = (Opd **)gv_realloc(o->ct, (o->ncase + 1) * sizeof(Opd *));
-            o->cw[o->ncase] = cond; o->ct[o->ncase] = thenv; o->ncase++;
-        }
-        if (cy_kw(cy_pk(lx), "else")) { cy_adv(lx); o->celse = cy_parse_add(lx); if (!o->celse) { if(subject){cy_opd_clear(subject);gv_free(subject);} cy_opd_clear(o); gv_free(o); return NULL; } }
-        if (subject) { cy_opd_clear(subject); gv_free(subject); }
-        if (!cy_kw(cy_pk(lx), "end")) { snprintf(lx->err, CY_ERR, "expected END"); cy_opd_clear(o); gv_free(o); return NULL; }
-        cy_adv(lx);
-        return o;
-    }
-    if (t->t == T_IDENT && lx->pos + 1 < lx->n && lx->v[lx->pos + 1].t == T_LP) {
-        char *fn = gv_dup_cstr(cy_adv(lx)->s);
-        cy_adv(lx);
-        if (strcasecmp(fn, "type") == 0 && cy_pk(lx)->t == T_IDENT && lx->v[lx->pos + 1].t == T_RP) {
-            o->k = OPD_TYPE; o->var = gv_dup_cstr(cy_adv(lx)->s); cy_adv(lx); gv_free(fn); return o;
-        }
-        o->k = OPD_FUNC; o->fname = fn;
-        if (strcasecmp(fn, "reduce") == 0 && cy_pk(lx)->t == T_IDENT) {
-            o->var = gv_dup_cstr(cy_adv(lx)->s);
-            if (cy_eat(lx, T_EQ, "'=' in reduce")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            o->l = cy_parse_add(lx);
-            if (!o->l) { cy_opd_clear(o); gv_free(o); return NULL; }
-            if (cy_eat(lx, T_COMMA, "',' in reduce")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected loop var in reduce"); cy_opd_clear(o); gv_free(o); return NULL; }
-            o->lcvar = gv_dup_cstr(cy_adv(lx)->s);
-            if (!cy_kw(cy_pk(lx), "in")) { snprintf(lx->err, CY_ERR, "expected IN in reduce"); cy_opd_clear(o); gv_free(o); return NULL; }
-            cy_adv(lx);
-            o->lclist = cy_parse_add(lx);
-            if (!o->lclist) { cy_opd_clear(o); gv_free(o); return NULL; }
-            if (cy_eat(lx, T_PIPE, "'|' in reduce")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            o->lcproj = cy_parse_add(lx);
-            if (!o->lcproj || cy_eat(lx, T_RP, "')'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            return o;
-        }
-        if ((strcasecmp(fn, "any") == 0 || strcasecmp(fn, "all") == 0 ||
-             strcasecmp(fn, "none") == 0 || strcasecmp(fn, "single") == 0) &&
-            cy_pk(lx)->t == T_IDENT && lx->pos + 1 < lx->n && cy_kw(&lx->v[lx->pos + 1], "in")) {
-            o->lcvar = gv_dup_cstr(cy_adv(lx)->s);
-            cy_adv(lx);
-            o->lclist = cy_parse_add(lx);
-            if (!o->lclist) { cy_opd_clear(o); gv_free(o); return NULL; }
-            if (cy_kw(cy_pk(lx), "where")) { cy_adv(lx); o->lcwhere = cy_parse_or(lx); if (!o->lcwhere) { cy_opd_clear(o); gv_free(o); return NULL; } }
-            if (cy_eat(lx, T_RP, "')'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-            return o;
-        }
-        if (cy_pk(lx)->t == T_STAR) cy_adv(lx);
-        while (cy_pk(lx)->t != T_RP && cy_pk(lx)->t != T_EOF) {
-            Opd *a = cy_parse_add(lx);
-            if (!a) { cy_opd_clear(o); gv_free(o); return NULL; }
-            o->args = (Opd **)gv_realloc(o->args, (o->nargs + 1) * sizeof(Opd *));
-            o->args[o->nargs++] = a;
-            if (cy_pk(lx)->t == T_COMMA) cy_adv(lx); else break;
-        }
-        if (cy_eat(lx, T_RP, "')'")) { cy_opd_clear(o); gv_free(o); return NULL; }
-        return o;
-    }
-    if (t->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected operand"); cy_opd_clear(o); gv_free(o); return NULL; }
-    o->var = gv_dup_cstr(cy_adv(lx)->s);
-    if (!o->var) { snprintf(lx->err, CY_ERR, "out of memory"); cy_opd_clear(o); gv_free(o); return NULL; }
-    if (cy_pk(lx)->t == T_DOT) { cy_adv(lx);
-        if (cy_pk(lx)->t != T_IDENT) { snprintf(lx->err, CY_ERR, "expected property"); cy_opd_clear(o); gv_free(o); return NULL; }
-        o->k = OPD_PROP; o->prop = gv_dup_cstr(cy_adv(lx)->s);
-        if (!o->prop) { snprintf(lx->err, CY_ERR, "out of memory"); cy_opd_clear(o); gv_free(o); return NULL; }
-    } else o->k = OPD_VAR;
-    return o;
+    } else if (t->t == T_PARAM) {
+        o->k = OPD_PARAM;
+        o->var = gv_dup_cstr(cy_adv(lx)->s);
+    } else if (cy_skip(lx, T_LB)) rc = parse_bracket(lx, o);
+    else if (cy_skip(lx, T_LC)) rc = parse_map(lx, o);
+    else if (cy_skip_kw(lx, "case")) rc = parse_case(lx, o);
+    else if (t->t == T_IDENT && lx->pos + 1 < lx->n && lx->v[lx->pos + 1].t == T_LP) rc = parse_call(lx, o);
+    else rc = parse_var(lx, o);
+    if (rc == 0) return o;
+    opd_drop(o);
+    return NULL;
 }
 static Opd *parse_atom(Lex *lx) {
-    if (lx->depth >= CY_MAX_RECURSION_DEPTH) { snprintf(lx->err, CY_ERR, "expression nesting too deep"); return NULL; }
-    lx->depth++;
+    if (enter(lx, "expression nesting too deep")) return NULL;
     Opd *o = parse_atom_impl(lx);
     lx->depth--;
     return o;
 }
 static Opd *parse_unary_impl(Lex *lx) {
-    if (cy_pk(lx)->t == T_DASH) {
-        cy_adv(lx);
+    if (cy_skip(lx, T_DASH)) {
         Opd *inner = parse_unary(lx);
-        if (!inner) return NULL;
-        Opd *o = (Opd *)gv_calloc(1, sizeof(Opd));
-        o->k = OPD_NEG; o->l = inner; return o;
+        return inner ? opd_new(lx, OPD_NEG, inner, NULL) : NULL;
     }
     return parse_primary(lx);
 }
 static Opd *parse_unary(Lex *lx) {
-    if (lx->depth >= CY_MAX_RECURSION_DEPTH) { snprintf(lx->err, CY_ERR, "expression nesting too deep"); return NULL; }
-    lx->depth++;
+    if (enter(lx, "expression nesting too deep")) return NULL;
     Opd *o = parse_unary_impl(lx);
     lx->depth--;
     return o;
@@ -611,10 +693,9 @@ static Opd *parse_mul(Lex *lx) {
         char op = cy_pk(lx)->t == T_STAR ? '*' : cy_pk(lx)->t == T_SLASH ? '/' : '%';
         cy_adv(lx);
         Opd *r = parse_unary(lx);
-        if (!r) { cy_opd_clear(l); gv_free(l); return NULL; }
-        /* cppcheck-suppress nullPointerRedundantCheck */
-        Opd *o = (Opd *)gv_calloc(1, sizeof(Opd));
-        o->k = OPD_BIN; o->binop = op; o->l = l; o->r = r; l = o;
+        if (!r) { opd_drop(l); return NULL; }
+        l = opd_new(lx, OPD_BIN, l, r);
+        if (l) l->binop = op;
     }
     return l;
 }
@@ -624,10 +705,9 @@ Opd *cy_parse_add(Lex *lx) {
         char op = cy_pk(lx)->t == T_PLUS ? '+' : '-';
         cy_adv(lx);
         Opd *r = parse_mul(lx);
-        if (!r) { cy_opd_clear(l); gv_free(l); return NULL; }
-        /* cppcheck-suppress nullPointerRedundantCheck */
-        Opd *o = (Opd *)gv_calloc(1, sizeof(Opd));
-        o->k = OPD_BIN; o->binop = op; o->l = l; o->r = r; l = o;
+        if (!r) { opd_drop(l); return NULL; }
+        l = opd_new(lx, OPD_BIN, l, r);
+        if (l) l->binop = op;
     }
     return l;
 }
@@ -639,90 +719,152 @@ int cy_parse_operand(Lex *lx, Opd *o) {
     return 0;
 }
 
-static Expr *parse_cmp_impl(Lex *lx) {
-    if (cy_pk(lx)->t == T_LP) {
-        cy_adv(lx);
-        Expr *e = cy_parse_or(lx);
-        if (!e || cy_eat(lx, T_RP, "')'")) { cy_expr_free(e); return NULL; }
-        return e;
+/** Whether a relationship pattern, not arithmetic, follows the parenthesis that opens at the current token. */
+static int starts_pattern(const Lex *lx) {
+    size_t i = lx->pos, depth = 0;
+    do {
+        if (lx->v[i].t == T_LP) depth++;
+        else if (lx->v[i].t == T_RP) depth--;
+        else if (lx->v[i].t == T_EOF) return 0;
+        i++;
+    } while (depth > 0);
+    Tk a = lx->v[i].t, b = a == T_EOF ? T_EOF : lx->v[i + 1].t;
+    return (a == T_DASH || a == T_ARROW_L) && (b == T_LB || b == T_DASH || (a == T_DASH && b == T_ARROW_R));
+}
+
+/** Whether token @p t continues a value expression or comparison after a closing parenthesis. */
+static int continues_value(const Tok *t) {
+    switch (t->t) {
+        case T_PLUS: case T_DASH: case T_STAR: case T_SLASH: case T_PERCENT: case T_LB:
+        case T_EQ: case T_NE: case T_LT: case T_GT: case T_LE: case T_GE: return 1;
+        default: return cy_kw(t, "in") || cy_kw(t, "is") || cy_kw(t, "contains") || cy_kw(t, "starts") || cy_kw(t, "ends");
     }
-    if (cy_kw(cy_pk(lx), "not")) {
-        cy_adv(lx);
-        Expr *c = parse_cmp(lx);
-        if (!c) return NULL;
-        Expr *e = (Expr *)gv_calloc(1, sizeof(Expr));
-        e->k = EX_NOT; e->l = c; return e;
-    }
-    if (cy_kw(cy_pk(lx), "exists")) {
-        cy_adv(lx);
-        if (cy_eat(lx, T_LP, "'('")) return NULL;
-        Pattern *p = (Pattern *)gv_calloc(1, sizeof(Pattern));
-        if (cy_parse_pattern(lx, p)) { cy_pattern_clear(p); gv_free(p); return NULL; }
-        if (cy_eat(lx, T_RP, "')'")) { cy_pattern_clear(p); gv_free(p); return NULL; }
-        Expr *e = (Expr *)gv_calloc(1, sizeof(Expr));
-        e->k = EX_EXISTS; e->pat = p; return e;
-    }
-    Expr *e = (Expr *)gv_calloc(1, sizeof(Expr));
-    e->k = EX_CMP;
-    if (cy_parse_operand(lx, &e->a)) { cy_expr_free(e); return NULL; }
-    Tok *op = cy_pk(lx);
-    if (cy_kw(op, "is")) {
-        cy_adv(lx);
-        int notnull = 0;
-        if (cy_kw(cy_pk(lx), "not")) { notnull = 1; cy_adv(lx); }
-        if (!cy_kw(cy_pk(lx), "null")) { snprintf(lx->err, CY_ERR, "expected NULL"); cy_expr_free(e); return NULL; }
-        cy_adv(lx);
-        e->op = notnull ? C_ISNOTNULL : C_ISNULL;
-        return e;
-    }
-    if (cy_kw(op, "in")) {
-        cy_adv(lx);
-        e->op = C_IN;
-        if (cy_parse_operand(lx, &e->b)) { cy_expr_free(e); return NULL; }
-        return e;
-    }
-    if      (op->t == T_EQ) { e->op = C_EQ; cy_adv(lx); }
-    else if (op->t == T_NE) { e->op = C_NE; cy_adv(lx); }
-    else if (op->t == T_LT) { e->op = C_LT; cy_adv(lx); }
-    else if (op->t == T_GT) { e->op = C_GT; cy_adv(lx); }
-    else if (op->t == T_LE) { e->op = C_LE; cy_adv(lx); }
-    else if (op->t == T_GE) { e->op = C_GE; cy_adv(lx); }
-    else if (cy_kw(op, "contains")) { e->op = C_CONTAINS; cy_adv(lx); }
-    else if (cy_kw(op, "starts")) { cy_adv(lx); if (!cy_kw(cy_pk(lx), "with")) { snprintf(lx->err, CY_ERR, "expected WITH"); cy_expr_free(e); return NULL; } cy_adv(lx); e->op = C_STARTS; }
-    else if (cy_kw(op, "ends")) { cy_adv(lx); if (!cy_kw(cy_pk(lx), "with")) { snprintf(lx->err, CY_ERR, "expected WITH"); cy_expr_free(e); return NULL; } cy_adv(lx); e->op = C_ENDS; }
-    else { e->op = C_TRUTHY; return e; }
-    if (cy_parse_operand(lx, &e->b)) { cy_expr_free(e); return NULL; }
+}
+
+/** EXISTS over the pattern at the current token, which @p close ends unless it is T_EOF. */
+static Expr *parse_exists(Lex *lx, Tk close) {
+    Expr *e = expr_new(lx, EX_EXISTS, NULL, NULL);
+    if (!e) return NULL;
+    e->pat = (Pattern *)gv_calloc(1, sizeof(Pattern));
+    if (!e->pat || cy_parse_pattern(lx, e->pat) || (close == T_RC && cy_parse_where(lx, &e->r)) || (close != T_EOF && cy_eat(lx, close, "end of EXISTS"))) { cy_expr_free(e); return NULL; }
     return e;
 }
+
+static Expr *parse_cmp_impl(Lex *lx) {
+    if (cy_pk(lx)->t == T_LP) {
+        if (starts_pattern(lx)) return parse_exists(lx, T_EOF);
+        size_t from = lx->pos;
+        cy_adv(lx);
+        Expr *e = cy_parse_or(lx);
+        if (e && cy_pk(lx)->t == T_RP && !continues_value(&lx->v[lx->pos + 1])) { cy_adv(lx); return e; }
+        cy_expr_free(e);
+        if (++lx->retries > CY_MAX_RETRIES) {
+            if (!lx->err[0]) (void)cy_lex_fail(lx, "too many parenthesised values");
+            return NULL;
+        }
+        lx->pos = from;
+        lx->err[0] = 0;
+    }
+    if (cy_skip_kw(lx, "not")) {
+        Expr *c = parse_cmp(lx);
+        return c ? expr_new(lx, EX_NOT, c, NULL) : NULL;
+    }
+    if (cy_kw(cy_pk(lx), "exists") && (lx->v[lx->pos + 1].t == T_LC || lx->v[lx->pos + 1].t == T_LP)) {
+        Tk close = lx->v[lx->pos + 1].t == T_LC ? T_RC : T_RP;
+        cy_adv(lx);
+        cy_adv(lx);
+        if (close == T_RP && cy_pk(lx)->t != T_LP) {
+            Expr *has = expr_new(lx, EX_CMP, NULL, NULL);
+            if (!has) return NULL;
+            has->op = C_ISNOTNULL;
+            if (cy_parse_operand(lx, &has->a) || cy_eat(lx, T_RP, "')'")) { cy_expr_free(has); return NULL; }
+            return has;
+        }
+        if (close == T_RC) (void)cy_skip_kw(lx, "match");
+        return parse_exists(lx, close);
+    }
+    Expr *e = expr_new(lx, EX_CMP, NULL, NULL);
+    if (!e) return NULL;
+    if (cy_parse_operand(lx, &e->a)) goto fail;
+    const Tok *op = cy_pk(lx);
+    if (op->t == T_COLON && e->a.k == OPD_VAR) {
+        cy_adv(lx);
+        const char *label = cy_eat_name(lx, "label");
+        if (!label) goto fail;
+        Opd *var = (Opd *)gv_alloc(sizeof(Opd));
+        Opd **args = (Opd **)gv_alloc(sizeof(Opd *));
+        if (!var || !args) { gv_free(var); gv_free(args); goto fail; }
+        *var = e->a;
+        args[0] = var;
+        e->a = (Opd){.k = OPD_FUNC, .fname = gv_dup_cstr("labels"), .args = args, .nargs = 1};
+        e->b = (Opd){.k = OPD_LIT, .lit = gv_dup_cstr(label)};
+        e->op = C_EQ;
+        if (!e->a.fname || !e->b.lit) goto fail;
+        return e;
+    }
+    if (cy_skip_kw(lx, "is")) {
+        e->op = cy_skip_kw(lx, "not") ? C_ISNOTNULL : C_ISNULL;
+        if (cy_eat_word(lx, "NULL")) goto fail;
+        return e;
+    }
+    if      (cy_skip(lx, T_EQ)) e->op = C_EQ;
+    else if (cy_skip(lx, T_NE)) e->op = C_NE;
+    else if (cy_skip(lx, T_LT)) e->op = C_LT;
+    else if (cy_skip(lx, T_GT)) e->op = C_GT;
+    else if (cy_skip(lx, T_LE)) e->op = C_LE;
+    else if (cy_skip(lx, T_GE)) e->op = C_GE;
+    else if (cy_skip_kw(lx, "in")) e->op = C_IN;
+    else if (cy_skip_kw(lx, "contains")) e->op = C_CONTAINS;
+    else if (cy_kw(op, "starts") || cy_kw(op, "ends")) {
+        e->op = cy_kw(op, "starts") ? C_STARTS : C_ENDS;
+        cy_adv(lx);
+        if (cy_eat_word(lx, "WITH")) goto fail;
+    } else { e->op = C_TRUTHY; return e; }
+    if (cy_parse_operand(lx, &e->b)) goto fail;
+    return e;
+fail:
+    cy_expr_free(e);
+    return NULL;
+}
 static Expr *parse_cmp(Lex *lx) {
-    if (lx->depth >= CY_MAX_RECURSION_DEPTH) { snprintf(lx->err, CY_ERR, "expression nesting too deep"); return NULL; }
-    lx->depth++;
+    if (enter(lx, "expression nesting too deep")) return NULL;
     Expr *e = parse_cmp_impl(lx);
     lx->depth--;
     return e;
 }
-static Expr *parse_and(Lex *lx) {
-    Expr *l = parse_cmp(lx);
-    while (l && cy_kw(cy_pk(lx), "and")) {
-        cy_adv(lx);
-        Expr *r = parse_cmp(lx);
+/** Left-associative chain of @p next joined by keyword @p word into nodes of kind @p k. */
+static Expr *parse_chain(Lex *lx, const char *word, ExK k, Expr *(*next)(Lex *)) {
+    Expr *l = next(lx);
+    while (l && cy_skip_kw(lx, word)) {
+        Expr *r = next(lx);
         if (!r) { cy_expr_free(l); return NULL; }
-        /* cppcheck-suppress nullPointerRedundantCheck */
-        Expr *e = (Expr *)gv_calloc(1, sizeof(Expr));
-        e->k = EX_AND; e->l = l; e->r = r; l = e;
+        l = expr_new(lx, k, l, r);
     }
     return l;
 }
-Expr *cy_parse_or(Lex *lx) {
-    Expr *l = parse_and(lx);
-    while (l && cy_kw(cy_pk(lx), "or")) {
-        cy_adv(lx);
-        Expr *r = parse_and(lx);
-        if (!r) { cy_expr_free(l); return NULL; }
-        /* cppcheck-suppress nullPointerRedundantCheck */
-        Expr *e = (Expr *)gv_calloc(1, sizeof(Expr));
-        e->k = EX_OR; e->l = l; e->r = r; l = e;
-    }
-    return l;
-}
+static Expr *parse_and(Lex *lx) { return parse_chain(lx, "and", EX_AND, parse_cmp); }
+static Expr *parse_xor(Lex *lx) { return parse_chain(lx, "xor", EX_XOR, parse_and); }
+Expr *cy_parse_or(Lex *lx) { return parse_chain(lx, "or", EX_OR, parse_xor); }
 
+/** Fill @p o from a value or a boolean expression such as `a.age > 5`. */
+int cy_parse_value(Lex *lx, Opd *o) {
+    size_t from = lx->pos;
+    if (!cy_kw(cy_pk(lx), "not") && cy_parse_operand(lx, o) == 0) {
+        const Tok *t = cy_pk(lx);
+        if (!continues_value(t) && t->t != T_COLON && !cy_kw(t, "and") && !cy_kw(t, "or") && !cy_kw(t, "xor") &&
+            t->t != T_ARROW_L && t->t != T_ARROW_R) return 0;
+        cy_opd_clear(o);
+    }
+    char err[CY_ERR];
+    memcpy(err, lx->err, CY_ERR);
+    size_t reached = lx->pos;
+    lx->pos = from;
+    lx->err[0] = 0;
+    Expr *e = cy_parse_or(lx);
+    if (!e) {
+        if (err[0] && reached >= lx->pos) memcpy(lx->err, err, CY_ERR);
+        return -1;
+    }
+    *o = (Opd){.k = OPD_PRED, .lcwhere = e};
+    return 0;
+}

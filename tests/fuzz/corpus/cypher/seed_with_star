@@ -1,0 +1,1 @@
+MATCH (a:Person)-[r:KNOWS*0..3]-(b) WITH *, a.name AS x ORDER BY x DESC LIMIT 3 WHERE NOT (a)-->(:None) XOR x = 'Bob' RETURN DISTINCT x, count(*) AS c, collect(b.name)

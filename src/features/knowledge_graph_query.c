@@ -93,30 +93,27 @@ static int kg_score_cmp_desc(const void *a, const void *b) {
 /** @brief Append a scored id, growing the buffer; returns 0 on success. */
 static int kg_pairs_push(KG_ScorePair **pairs, size_t *count, size_t *cap,
                          uint64_t id, float score) {
-    if (*count >= *cap) {
-        size_t nc = *cap ? *cap * 2 : 256;
-        KG_ScorePair *t = (KG_ScorePair *)gv_realloc(*pairs, nc * sizeof(KG_ScorePair));
-        if (!t) return -1;
-        *pairs = t;
-        *cap = nc;
-    }
+    if (gv_array_reserve(pairs, sizeof(**pairs), *count, cap) != 0) return -1;
     (*pairs)[*count].id = id;
     (*pairs)[*count].score = score;
     (*count)++;
     return 0;
 }
 
+/** @brief Fill @p out with owned copies of entity @p id's name and type. */
+static void kg_fill_result(const GV_KnowledgeGraph *kg, uint64_t id, float similarity, GV_KGSearchResult *out) {
+    const KG_EntityExt *x = kg_entity_ext(kg, id);
+    out->entity_id  = id;
+    out->name       = x ? gv_dup_cstr(x->view.name) : NULL;
+    out->type       = x ? gv_dup_cstr(x->view.type) : NULL;
+    out->similarity = similarity;
+}
+
 /** @brief Write the top @p k of @p pairs as search results; returns the count. */
 static int kg_emit_results(const GV_KnowledgeGraph *kg, KG_ScorePair *pairs, size_t n,
                            size_t k, GV_KGSearchResult *results) {
     size_t rc = gv_topk_select(pairs, n, sizeof(KG_ScorePair), k, kg_score_cmp_desc);
-    for (size_t i = 0; i < rc; i++) {
-        KG_EntityExt *x = kg_entity_ext(kg, pairs[i].id);
-        results[i].entity_id  = pairs[i].id;
-        results[i].name       = x && x->view.name ? gv_dup_cstr(x->view.name) : NULL;
-        results[i].type       = x && x->view.type ? gv_dup_cstr(x->view.type) : NULL;
-        results[i].similarity = pairs[i].score;
-    }
+    for (size_t i = 0; i < rc; i++) kg_fill_result(kg, pairs[i].id, pairs[i].score, &results[i]);
     return (int)rc;
 }
 
@@ -163,12 +160,7 @@ int kg_expand_context(const GV_KnowledgeGraph *kg,
                     kg_fill_triple(kg, e, &out[total_found++]);
                     uint64_t nb = refs[k].neighbor_id;
                     if (gv_id_bitmap_contains(vset, nb)) continue;
-                    if (nf_len >= nf_cap) {
-                        uint64_t *tmp = (uint64_t *)gv_realloc(next_f, nf_cap * 2 * sizeof(uint64_t));
-                        if (!tmp) continue;
-                        next_f = tmp;
-                        nf_cap *= 2;
-                    }
+                    if (gv_array_reserve(&next_f, sizeof(uint64_t), nf_len, &nf_cap) != 0) continue;
                     if (gv_id_bitmap_add(vset, nb) != 0) continue;
                     next_f[nf_len++] = nb;
                 }
@@ -226,12 +218,7 @@ static size_t kg_collect_vdb_hits(const GV_KnowledgeGraph *kg, GV_Database *vdb,
         uint64_t eid = kg_vdb_hit_entity(kg, vdb, &sr[i]);
         KG_EntityExt *x = eid ? kg_entity_ext(kg, eid) : NULL;
         if (!x || !kg_hit_filter_ok(kg, x, f)) continue;
-        if (fill) {
-            results[out].entity_id  = eid;
-            results[out].name       = gv_dup_cstr(x->view.name);
-            results[out].type       = gv_dup_cstr(x->view.type);
-            results[out].similarity = 1.0f - sr[i].distance;
-        }
+        if (fill) kg_fill_result(kg, eid, 1.0f - sr[i].distance, &results[out]);
         out++;
     }
     return out;
@@ -267,15 +254,15 @@ static GV_Database *kg_vdb_get(const GV_KnowledgeGraph *kg) {
     return vdb;
 }
 
-int kg_search_similar(const GV_KnowledgeGraph *kg,
-                      const float *query_embedding, size_t dimension,
-                      size_t k, GV_KGSearchResult *results) {
+/** @brief Top-@p k entities by cosine similarity among those passing @p f (NULL for all). */
+static int kg_search_embedded(const GV_KnowledgeGraph *kg, const float *query_embedding, size_t dimension,
+                              size_t k, const KG_HitFilter *f, GV_KGSearchResult *results) {
     if (!kg || !query_embedding || !results || k == 0) return -1;
     if (kg->config.embedding_dimension == 0) return 0;
     if (dimension != kg->config.embedding_dimension) return -1;
 
     GV_Database *vdb = kg_vdb_get(kg);
-    if (vdb != NULL) return kg_vdb_search(kg, vdb, query_embedding, k, NULL, results);
+    if (vdb != NULL) return kg_vdb_search(kg, vdb, query_embedding, k, f, results);
 
     KG_RDLOCK(kg);
     size_t n = kg->embedding_count;
@@ -289,14 +276,23 @@ int kg_search_similar(const GV_KnowledgeGraph *kg,
         return -1;
     }
     size_t dim = kg->config.embedding_dimension;
+    size_t kept = 0;
     for (size_t i = 0; i < n; i++) {
-        pairs[i].id = kg->emb_nodes[i]->view.entity_id;
-        pairs[i].score = cosine_similarity(query_embedding, kg->emb_nodes[i]->view.embedding, dim);
+        const KG_EntityExt *x = kg->emb_nodes[i];
+        if (!kg_hit_filter_ok(kg, x, f)) continue;
+        pairs[kept].id = x->view.entity_id;
+        pairs[kept++].score = cosine_similarity(query_embedding, x->view.embedding, dim);
     }
-    int rc = kg_emit_results(kg, pairs, n, k, results);
+    int rc = kg_emit_results(kg, pairs, kept, k, results);
     gv_free(pairs);
     KG_RDUNLOCK(kg);
     return rc;
+}
+
+int kg_search_similar(const GV_KnowledgeGraph *kg,
+                      const float *query_embedding, size_t dimension,
+                      size_t k, GV_KGSearchResult *results) {
+    return kg_search_embedded(kg, query_embedding, dimension, k, NULL, results);
 }
 
 int kg_search_by_text(const GV_KnowledgeGraph *kg, const char *text,
@@ -521,23 +517,22 @@ int kg_for_each_hop_locked(const GV_KnowledgeGraph *kg, uint64_t entity_id,
                            int dir, const char *predicate,
                            GV_KGHopVisitor visit, void *ctx) {
     if (!kg || !visit) return -1;
-    NodeEntry *ne = gdb_find_node_entry(kg->g, entity_id);
-    if (!ne) return 0;
+    GV_GdbAdj adj;
+    if (gdb_node_adj(kg->g, entity_id, &adj) != 0) return 0;
+    uint32_t want = predicate ? gdb_label_number(kg->g, predicate) : 0;
+    if (want == GV_GDB_NO_LABEL) return 0;
 
     int count = 0;
-    GV_KGHop hop;
     for (int side = 0; side < 2; side++) {
         if ((side == 0 && dir < 0) || (side == 1 && dir > 0)) continue;
-        size_t ecnt = side == 0 ? ne->node.out_count : ne->node.in_count;
-        const GV_GraphEdgeRef *refs = side == 0 ? ne->node.out_edges : ne->node.in_edges;
-        for (size_t i = 0; i < ecnt; i++) {
-            const GV_GraphEdge *e = kg_ref_edge(kg, &refs[i]);
-            if (!e || (predicate && strcmp(e->label, predicate) != 0)) continue;
-            hop.relation_id = e->edge_id;
-            hop.neighbor_id = refs[i].neighbor_id;
-            hop.predicate = e->label;
-            hop.weight = e->weight;
-            hop.outgoing = side == 0;
+        const GV_GraphEdgeRef *refs = side ? adj.in : adj.out;
+        const GV_GdbEdgeTag *tags = side ? adj.in_tag : adj.out_tag;
+        size_t n = side ? adj.in_count : adj.out_count;
+        for (size_t i = 0; i < n; i++) {
+            GV_GdbEdgeTag t = tags ? tags[i] : gdb_edge_tag(kg->g, refs[i].edge_id);
+            if (t.label == GV_GDB_NO_LABEL || (predicate && t.label != want)) continue;
+            GV_KGHop hop = {.relation_id = refs[i].edge_id, .neighbor_id = refs[i].neighbor_id,
+                            .predicate = kg->g->strtab_names[t.label], .weight = t.weight, .outgoing = side == 0};
             count++;
             if (visit(&hop, ctx)) return count;
         }
@@ -615,13 +610,7 @@ static int kg_act_offer(KG_ActState *st, uint64_t id, float act, size_t depth) {
         }
         if (depth < nd->depth) nd->depth = depth;
     } else {
-        if (st->n_nodes == st->nodes_cap) {
-            size_t nc = st->nodes_cap ? st->nodes_cap * 2 : 64;
-            KG_ActNode *t = (KG_ActNode *)gv_realloc(st->nodes, nc * sizeof(KG_ActNode));
-            if (!t) return -1;
-            st->nodes = t;
-            st->nodes_cap = nc;
-        }
+        if (gv_array_reserve(&st->nodes, sizeof(*st->nodes), st->n_nodes, &st->nodes_cap) != 0) return -1;
         if (gv_id_map_put(&st->map, id, st->n_nodes) != 0) return -1;
         KG_ActNode *nd = &st->nodes[st->n_nodes++];
         nd->act = act;
@@ -634,21 +623,12 @@ static int kg_act_offer(KG_ActState *st, uint64_t id, float act, size_t depth) {
             st->out_count++;
         }
     }
-    if (st->q_tail == st->q_cap) {
-        if (st->q_head > 0) {
-            memmove(st->queue, st->queue + st->q_head,
-                    (st->q_tail - st->q_head) * sizeof(KG_ActItem));
-            st->q_tail -= st->q_head;
-            st->q_head = 0;
-        }
-        if (st->q_tail == st->q_cap) {
-            size_t nc = st->q_cap ? st->q_cap * 2 : 64;
-            KG_ActItem *t = (KG_ActItem *)gv_realloc(st->queue, nc * sizeof(KG_ActItem));
-            if (!t) return -1;
-            st->queue = t;
-            st->q_cap = nc;
-        }
+    if (st->q_tail == st->q_cap && st->q_head > 0) {
+        memmove(st->queue, st->queue + st->q_head, (st->q_tail - st->q_head) * sizeof(KG_ActItem));
+        st->q_tail -= st->q_head;
+        st->q_head = 0;
     }
+    if (gv_array_reserve(&st->queue, sizeof(*st->queue), st->q_tail, &st->q_cap) != 0) return -1;
     st->queue[st->q_tail].id = id;
     st->queue[st->q_tail].act = act;
     st->queue[st->q_tail].depth = depth;
@@ -711,12 +691,16 @@ int kg_extract_subgraph(const GV_KnowledgeGraph *kg, uint64_t center,
 
     KG_RDLOCK(kg);
     const GV_GraphDB *g = kg->g;
-    GV_GdbBfs bfs;
-    if (!gdb_find_node_entry(g, center) || gdb_bfs_init(&bfs, g->node_count + 1) != 0) {
+    GV_GdbReach bfs;
+    if (!gdb_find_node_entry(g, center) || gdb_reach_init(&bfs, g, center, NULL, 0, 0) != 0) {
         KG_RDUNLOCK(kg);
         return -1;
     }
-    gdb_bfs_run(g, center, radius, 0, &bfs);
+    if (gdb_reach_run(g, &bfs, GV_GDB_OUT | GV_GDB_IN, radius) != 0) {
+        gdb_reach_free(&bfs);
+        KG_RDUNLOCK(kg);
+        return -1;
+    }
 
     uint64_t *ents = (uint64_t *)gv_alloc(bfs.count * sizeof(uint64_t));
     size_t rel_cap = 256, rel_count = 0;
@@ -724,7 +708,7 @@ int kg_extract_subgraph(const GV_KnowledgeGraph *kg, uint64_t center,
     if (!ents || !rels) {
         gv_free(ents);
         gv_free(rels);
-        gdb_bfs_free(&bfs);
+        gdb_reach_free(&bfs);
         KG_RDUNLOCK(kg);
         return -1;
     }
@@ -732,13 +716,8 @@ int kg_extract_subgraph(const GV_KnowledgeGraph *kg, uint64_t center,
     for (size_t i = 0; i < bfs.count; i++) {
         NodeEntry *ne = gdb_find_node_entry(g, bfs.ids[i]);
         for (size_t k = 0; ne && k < ne->node.out_count; k++) {
-            if (!gdb_visited_contains(&bfs.seen, ne->node.out_edges[k].neighbor_id)) continue;
-            if (rel_count >= rel_cap) {
-                uint64_t *tmp = (uint64_t *)gv_realloc(rels, rel_cap * 2 * sizeof(uint64_t));
-                if (!tmp) break;
-                rels = tmp;
-                rel_cap *= 2;
-            }
+            if (!gdb_seen_has(&bfs.seen, ne->node.out_edges[k].neighbor_id)) continue;
+            if (gv_array_reserve(&rels, sizeof(uint64_t), rel_count, &rel_cap) != 0) break;
             rels[rel_count++] = ne->node.out_edges[k].edge_id;
         }
     }
@@ -746,7 +725,7 @@ int kg_extract_subgraph(const GV_KnowledgeGraph *kg, uint64_t center,
     subgraph->entity_count = bfs.count;
     subgraph->relation_ids = rels;
     subgraph->relation_count = rel_count;
-    gdb_bfs_free(&bfs);
+    gdb_reach_free(&bfs);
     KG_RDUNLOCK(kg);
     return 0;
 }
@@ -765,28 +744,8 @@ int kg_hybrid_search(const GV_KnowledgeGraph *kg,
                      const float *query_embedding, size_t dimension,
                      const char *entity_type, const char *predicate_filter,
                      size_t k, GV_KGSearchResult *results) {
-    if (!kg || !query_embedding || !results || k == 0) return -1;
-    if (kg->config.embedding_dimension == 0) return 0;
-    if (dimension != kg->config.embedding_dimension) return -1;
-
     KG_HitFilter filter = { entity_type, predicate_filter };
-    GV_Database *vdb = kg_vdb_get(kg);
-    if (vdb != NULL) return kg_vdb_search(kg, vdb, query_embedding, k, &filter, results);
-
-    KG_RDLOCK(kg);
-    size_t dim = kg->config.embedding_dimension;
-    KG_ScorePair *pairs = NULL;
-    size_t pair_count = 0, cap = 0;
-    for (size_t i = 0; i < kg->embedding_count; i++) {
-        KG_EntityExt *x = kg->emb_nodes[i];
-        if (!kg_hit_filter_ok(kg, x, &filter)) continue;
-        float sim = cosine_similarity(query_embedding, x->view.embedding, dim);
-        if (kg_pairs_push(&pairs, &pair_count, &cap, x->view.entity_id, sim) != 0) break;
-    }
-    int rc = kg_emit_results(kg, pairs, pair_count, k, results);
-    gv_free(pairs);
-    KG_RDUNLOCK(kg);
-    return rc;
+    return kg_search_embedded(kg, query_embedding, dimension, k, &filter, results);
 }
 
 /** @brief Visit every distinct predicate (via the predicate index) until @p fn returns non-zero. */

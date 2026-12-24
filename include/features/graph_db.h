@@ -140,6 +140,17 @@ uint64_t graph_read_txn_version(const GV_GraphReadTxn *txn);
  */
 uint64_t graph_version(const GV_GraphDB *g);
 
+/**
+ * @brief Bound the memory of a graph opened from a snapshot (default limit: 65536 records).
+ *
+ * graph_get_node() and graph_get_edge() keep a copy of each record they read. Once more
+ * than @p limit are held, the next change to the graph, or this call, drops the copies
+ * that equal the snapshot. Records changed since the open are always kept.
+ *
+ * @return 0, or -1 when @p g is NULL.
+ */
+int graph_set_record_limit(GV_GraphDB *g, size_t limit);
+
 /** @brief graph_get_node() within the transaction's snapshot. */
 const GV_GraphNode *graph_read_txn_get_node(GV_GraphReadTxn *txn,
                                             uint64_t node_id);
@@ -191,6 +202,56 @@ int graph_write_txn_set_node_prop(GV_GraphWriteTxn *txn, uint64_t node_id,
 /** @brief Stage an edge property set. */
 int graph_write_txn_set_edge_prop(GV_GraphWriteTxn *txn, uint64_t edge_id,
                                   const char *key, const char *value);
+
+/** No bound on that side of a ::GV_GraphInterval. */
+#define GV_GRAPH_TIME_MIN INT64_MIN
+#define GV_GRAPH_TIME_MAX INT64_MAX
+
+/**
+ * @brief When the fact an edge states held, and when the graph held it to be so.
+ *
+ * Both ranges include their start and exclude their end, in whatever unit the caller uses.
+ * They are kept as the int64 edge properties valid_from, valid_to, recorded_from and
+ * recorded_to; a side without a bound has no property, so a plain edge always holds.
+ */
+typedef struct {
+    int64_t valid_from, valid_to;
+    int64_t recorded_from, recorded_to;
+} GV_GraphInterval;
+
+/** @brief A question about the past: what held at @c valid, as the graph stood at @c recorded. */
+typedef struct {
+    int64_t valid;
+    int64_t recorded;
+} GV_GraphAsOf;
+
+/** Edge directions to follow; both may be combined. */
+#define GV_GRAPH_OUT 1
+#define GV_GRAPH_IN  2
+
+/** @brief Set all four bounds of an edge at once; 0, or -1 when a range is empty, there is no such edge or the log fails. */
+int graph_set_edge_interval(GV_GraphDB *g, uint64_t edge_id, const GV_GraphInterval *interval);
+
+/** @brief graph_set_edge_interval() within a transaction; the edge may have been added by it. */
+int graph_write_txn_set_edge_interval(GV_GraphWriteTxn *txn, uint64_t edge_id, const GV_GraphInterval *interval);
+
+/** @brief Read the bounds of an edge; 0, or -1 when there is no such edge. */
+int graph_get_edge_interval(const GV_GraphDB *g, uint64_t edge_id, GV_GraphInterval *out);
+
+/**
+ * @brief Neighbours over the edges that hold at @p at, one entry per edge.
+ *
+ * @param dirs      GV_GRAPH_OUT, GV_GRAPH_IN or both; a self-loop followed both ways is listed twice.
+ * @param label     Edge label to match, or NULL for any.
+ * @param out_edges Edge behind each neighbour, or NULL.
+ * @return Number written (at most @p max_count), or -1 on error.
+ */
+int graph_get_neighbors_as_of(const GV_GraphDB *g, uint64_t node_id, int dirs, const char *label, GV_GraphAsOf at,
+                              uint64_t *out_ids, uint64_t *out_edges, size_t max_count);
+
+/** @brief Nodes within @p max_depth edges that hold at @p at, nearest first and starting with @p start; the count, or -1. */
+int graph_bfs_as_of(const GV_GraphDB *g, uint64_t start, int dirs, const char *label, size_t max_depth, GV_GraphAsOf at,
+                    uint64_t *out_ids, size_t max_count);
 
 /**
  * @brief Commit atomically: one WAL batch + fsync, then apply under the lock.
@@ -294,9 +355,9 @@ int graph_remove_node(GV_GraphDB *g, uint64_t node_id);
  *
  * @param g Graph database; must be non-NULL.
  * @param node_id Node identifier.
- * @return Pointer to the node (valid only while no other thread mutates the
- *         graph - a concurrent remove_node frees it; wrap use in
- *         graph_read_lock()/graph_read_unlock() for safety), or NULL if not found.
+ * @return Pointer to the node, valid until the next change to the graph by any
+ *         thread (wrap use in graph_read_lock()/graph_read_unlock() for safety),
+ *         or NULL if not found.
  */
 const GV_GraphNode *graph_get_node(const GV_GraphDB *g, uint64_t node_id);
 
@@ -322,6 +383,26 @@ int graph_set_node_prop(GV_GraphDB *g, uint64_t node_id,
  */
 const char *graph_get_node_prop(const GV_GraphDB *g, uint64_t node_id,
                                    const char *key);
+
+/**
+ * @brief Copy a text property of a node while no other thread can change it.
+ * @return Owned text, freed with gv_free(), or NULL when absent, not text or out of memory.
+ */
+char *graph_copy_node_prop(const GV_GraphDB *g, uint64_t node_id, const char *key);
+
+/** @brief Like graph_copy_node_prop(), for an edge. */
+char *graph_copy_edge_prop(const GV_GraphDB *g, uint64_t edge_id, const char *key);
+
+/** @brief Copy the primary label of a node; owned text freed with gv_free(), or NULL when there is no such node. */
+char *graph_copy_node_label(const GV_GraphDB *g, uint64_t node_id);
+
+/**
+ * @brief Copy the ends, weight and primary label of an edge while no other thread can change them.
+ *
+ * Any output may be NULL. @p label receives owned text freed with gv_free().
+ * @return 0, or -1 when there is no such edge or no memory for the label.
+ */
+int graph_copy_edge(const GV_GraphDB *g, uint64_t edge_id, uint64_t *source, uint64_t *target, float *weight, char **label);
 
 /**
  * @brief Find all nodes with a given label.
@@ -389,9 +470,9 @@ int graph_edge_deltas_since(const GV_GraphDB *g, uint64_t since_version,
  *
  * @param g Graph database; must be non-NULL.
  * @param edge_id Edge identifier.
- * @return Pointer to the edge (valid only while no other thread mutates the
- *         graph - a concurrent remove_edge frees it; wrap use in
- *         graph_read_lock()/graph_read_unlock() for safety), or NULL if not found.
+ * @return Pointer to the edge, valid until the next change to the graph by any
+ *         thread (wrap use in graph_read_lock()/graph_read_unlock() for safety),
+ *         or NULL if not found.
  */
 const GV_GraphEdge *graph_get_edge(const GV_GraphDB *g, uint64_t edge_id);
 
@@ -835,8 +916,8 @@ int graph_validate_node(const GV_GraphDB *g, uint64_t node_id, char *error_buf,
 /**
  * @brief Save the graph to a binary file.
  *
- * Format uses magic bytes "GVGR" followed by version (3), counts, serialized
- * nodes/edges with their typed properties and labels, and optional extension sections.
+ * The file starts with the magic bytes "GVGR" and version 4 and carries a checksum per page. graph_load maps it
+ * and also still reads versions 1 to 3.
  *
  * If @p path is the snapshot this graph's WAL is attached to (see
  * graph_wal_attach), a successful save also truncates the WAL - it acts as a
@@ -853,6 +934,9 @@ int graph_save(const GV_GraphDB *g, const char *path);
  *
  * If "<path>.wal" exists, it is replayed on top of the snapshot (crash
  * recovery) and stays attached for future appends.
+ *
+ * A version 4 file is verified completely before this returns, so a damaged file is always refused here. Its nodes
+ * and edges stay in the mapped file until they are first used; calls on the graph remain safe from many threads.
  *
  * @param path File path to read; must be non-NULL.
  * @return Loaded graph database, or NULL on error.

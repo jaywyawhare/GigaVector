@@ -178,12 +178,15 @@ static int geo_unlink_locked(GV_GeoIndex *index, size_t point_index)
     return 0;
 }
 
+/** @brief True when the coordinates are in range (NaN is not). */
+static int geo_coords_ok(double lat, double lng)
+{
+    return lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0;
+}
+
 int geo_insert(GV_GeoIndex *index, size_t point_index, double lat, double lng)
 {
-    if (index == NULL) {
-        return -1;
-    }
-    if (!(lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0)) {
+    if (index == NULL || !geo_coords_ok(lat, lng)) {
         return -1;
     }
 
@@ -195,10 +198,7 @@ int geo_insert(GV_GeoIndex *index, size_t point_index, double lat, double lng)
 
 int geo_update(GV_GeoIndex *index, size_t point_index, double lat, double lng)
 {
-    if (index == NULL) {
-        return -1;
-    }
-    if (!(lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0)) {
+    if (index == NULL || !geo_coords_ok(lat, lng)) {
         return -1;
     }
 
@@ -418,11 +418,12 @@ static int geo_scan(const GV_GeoIndex *index, const GV_GeoQuery *q,
     return (int)n;
 }
 
-int geo_radius_search(const GV_GeoIndex *index, double lat, double lng,
-                          double radius_km, GV_GeoResult *results, size_t max_results)
+/** @brief Points within @p radius_km, into @p results or @p out_indices (the other one is NULL). */
+static int geo_radius_scan(const GV_GeoIndex *index, double lat, double lng, double radius_km,
+                           GV_GeoResult *results, size_t *out_indices, size_t max_count)
 {
-    if (index == NULL || results == NULL || max_results == 0 || !(radius_km >= 0.0) ||
-        !isfinite(lat) || !isfinite(lng)) {
+    if (index == NULL || (results == NULL && out_indices == NULL) || max_count == 0 ||
+        !(radius_km >= 0.0) || !isfinite(lat) || !isfinite(lng)) {
         return -1;
     }
     GV_GeoQuery q = { 0 };
@@ -430,9 +431,15 @@ int geo_radius_search(const GV_GeoIndex *index, double lat, double lng,
     radius_to_query(&q, lat, lng, radius_km);
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&index->rwlock);
-    int n = geo_scan(index, &q, results, NULL, max_results);
+    int n = geo_scan(index, &q, results, out_indices, max_count);
     pthread_rwlock_unlock((pthread_rwlock_t *)&index->rwlock);
     return n;
+}
+
+int geo_radius_search(const GV_GeoIndex *index, double lat, double lng,
+                          double radius_km, GV_GeoResult *results, size_t max_results)
+{
+    return geo_radius_scan(index, lat, lng, radius_km, results, NULL, max_results);
 }
 
 int geo_bbox_search(const GV_GeoIndex *index, const GV_GeoBBox *bbox,
@@ -465,18 +472,7 @@ int geo_bbox_search(const GV_GeoIndex *index, const GV_GeoBBox *bbox,
 int geo_get_candidates(const GV_GeoIndex *index, double lat, double lng,
                            double radius_km, size_t *out_indices, size_t max_count)
 {
-    if (index == NULL || out_indices == NULL || max_count == 0 || !(radius_km >= 0.0) ||
-        !isfinite(lat) || !isfinite(lng)) {
-        return -1;
-    }
-    GV_GeoQuery q = { 0 };
-    q.lat = lat; q.lng = lng; q.radius_km = radius_km;
-    radius_to_query(&q, lat, lng, radius_km);
-
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&index->rwlock);
-    int n = geo_scan(index, &q, NULL, out_indices, max_count);
-    pthread_rwlock_unlock((pthread_rwlock_t *)&index->rwlock);
-    return n;
+    return geo_radius_scan(index, lat, lng, radius_km, NULL, out_indices, max_count);
 }
 
 size_t geo_count(const GV_GeoIndex *index)

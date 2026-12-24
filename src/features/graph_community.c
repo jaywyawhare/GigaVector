@@ -1,24 +1,11 @@
 /**
- * graph_community.c - community detection / clustering algorithms for the
- * graph-algorithms layer (graph_algos.h):
+ * @file graph_community.c
+ * @brief Community detection of graph_algos.h: label propagation, Louvain, Leiden, triangles, k-core, SCC.
  *
- *   - graph_label_propagation      Label Propagation (LPA), undirected
- *   - graph_louvain                multi-level Louvain modularity maximization
- *   - graph_leiden                 Leiden (Louvain + connectivity refinement)
- *   - graph_triangle_count         per-node & total undirected triangle counts
- *   - graph_kcore                  k-core decomposition (core numbers), undirected
- *   - graph_strongly_connected_components  Tarjan SCC (directed, iterative)
- *
- * Conventions (see graph_algos.h / graph_algos_util.c):
- *   - Work over a dense node index [0, N) via GV_GAContext.
- *   - Undirected neighbors = deduplicated union of a node's out_edges and
- *     in_edges neighbor_ids, mapped to dense indices (skip absent / self-loops).
- *   - Results memset to 0, node_ids[i]=gv_ga_id(ctx,i), count=N, num_labels=K.
- *   - N==0 -> zeroed struct + return 0. Alloc failure -> free all + return -1.
- *   - Deterministic (dense-index order, no rand/time). All loops are capped.
- *   - Read-only w.r.t. the graph; no leaks on any path.
+ * Results are deterministic. Unless noted, neighbors are undirected, deduplicated and without self-loops.
  */
 #include "features/graph_algos.h"
+#include "features/graph_db_internal.h"
 #include "features/graph_csr.h"
 #include "core/memory.h"
 #include "core/compat.h"
@@ -69,29 +56,24 @@ static int uadj_build(const GV_GraphDB *g, GV_GAContext *ctx, GV_UAdj *a) {
     return 0;
 }
 
-static size_t compact_labels(int64_t *labels, size_t N,
-                             int64_t *map_key, size_t *map_val, uint8_t *occ,
-                             size_t cap) {
-    size_t K = 0;
-    for (size_t i = 0; i < N; i++) {
-        int64_t raw = labels[i];
-        uint64_t h = (uint64_t)raw * 11400714819323198485ULL;
-        size_t start = (size_t)(h % cap);
-        size_t found = (size_t)-1;
-        for (size_t j = 0; j < cap; j++) {
-            size_t p = (start + j) % cap;
-            if (!occ[p]) {
-                occ[p] = 1;
-                map_key[p] = raw;
-                map_val[p] = K;
-                found = K;
-                K++;
-                break;
-            }
-            if (map_key[p] == raw) { found = map_val[p]; break; }
+/** @brief Renumber @p labels in place to 0..K-1 by first appearance; K, or SIZE_MAX with them unchanged when out of memory. */
+static size_t compact_labels(int64_t *labels, size_t N) {
+    size_t cap = N * 2 + 1, K = 0;
+    int64_t *map_key = (int64_t *)gv_alloc(cap * sizeof(int64_t));
+    size_t  *map_val = (size_t *)gv_alloc(cap * sizeof(size_t));
+    uint8_t *occ     = (uint8_t *)gv_calloc(cap, sizeof(uint8_t));
+    if (!map_key || !map_val || !occ) K = SIZE_MAX;
+    for (size_t i = 0; K != SIZE_MAX && i < N; i++) {
+        size_t p = (size_t)((uint64_t)labels[i] * 11400714819323198485ULL % cap);
+        while (occ[p] && map_key[p] != labels[i]) p = (p + 1) % cap;
+        if (!occ[p]) {
+            occ[p] = 1;
+            map_key[p] = labels[i];
+            map_val[p] = K++;
         }
-        labels[i] = (int64_t)found;
+        labels[i] = (int64_t)map_val[p];
     }
+    gv_free(map_key); gv_free(map_val); gv_free(occ);
     return K;
 }
 
@@ -109,23 +91,19 @@ int graph_label_propagation(const GV_GraphDB *g, size_t max_iters,
     GV_UAdj adj;
     if (uadj_build(g, ctx, &adj) != 0) { gv_ga_free(ctx); return -1; }
 
-    uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
-    int64_t  *labels   = (int64_t *)gv_alloc(N * sizeof(int64_t));
-    int64_t  *cand     = (int64_t *)gv_alloc((N ? N : 1) * sizeof(int64_t));
-    double   *votes    = (double *)gv_alloc((N ? N : 1) * sizeof(double));
+    int64_t  *cand     = (int64_t *)gv_alloc(N * sizeof(int64_t));
+    double   *votes    = (double *)gv_alloc(N * sizeof(double));
     size_t   *vpos     = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t   *vstamp   = (size_t *)gv_calloc(N, sizeof(size_t));
-    if (!node_ids || !labels || !cand || !votes || !vpos || !vstamp) {
-        gv_free(node_ids); gv_free(labels); gv_free(cand);
+    if (!cand || !votes || !vpos || !vstamp || gdb_ga_labels(ctx, out) != 0) {
+        gv_free(cand);
         gv_free(votes); gv_free(vpos); gv_free(vstamp);
         uadj_free(&adj); gv_ga_free(ctx);
         return -1;
     }
 
-    for (size_t i = 0; i < N; i++) {
-        node_ids[i] = gv_ga_id(ctx, i);
-        labels[i]   = (int64_t)i;
-    }
+    int64_t *labels = out->labels;
+    for (size_t i = 0; i < N; i++) labels[i] = (int64_t)i;
 
     for (size_t iter = 0; iter < max_iters; iter++) {
         int changed = 0;
@@ -167,25 +145,11 @@ int graph_label_propagation(const GV_GraphDB *g, size_t max_iters,
     gv_free(cand); gv_free(votes); gv_free(vpos); gv_free(vstamp);
     uadj_free(&adj);
 
-    size_t cap = N * 2 + 1;
-    int64_t *map_key = (int64_t *)gv_alloc(cap * sizeof(int64_t));
-    size_t  *map_val = (size_t *)gv_alloc(cap * sizeof(size_t));
-    uint8_t *occ     = (uint8_t *)gv_calloc(cap, sizeof(uint8_t));
-    if (!map_key || !map_val || !occ) {
-        gv_free(map_key); gv_free(map_val); gv_free(occ);
-        gv_free(node_ids); gv_free(labels);
-        gv_ga_free(ctx);
-        return -1;
-    }
-    size_t K = compact_labels(labels, N, map_key, map_val, occ, cap);
-    gv_free(map_key); gv_free(map_val); gv_free(occ);
     gv_ga_free(ctx);
-
-    out->node_ids   = node_ids;
-    out->labels     = labels;
-    out->count      = N;
-    out->num_labels = K;
-    return 0;
+    out->num_labels = compact_labels(labels, N);
+    if (out->num_labels != SIZE_MAX) return 0;
+    graph_node_labels_free(out);
+    return -1;
 }
 
 typedef struct {
@@ -291,14 +255,7 @@ static void refine_partitions(const GV_LGraph *lg, const int64_t *comm,
                               size_t *bfs_stamp) {
     const size_t N = lg->N;
     double two_m = 0.0;
-    for (size_t i = 0; i < N; i++) {
-        double ki = lg->selfw[i];
-        for (size_t e = lg->off[i]; e < lg->off[i + 1]; e++) ki += lg->wt[e];
-        k[i] = ki;
-        sigma[i] = ki;
-        sub[i] = (int64_t)i;
-        two_m += ki;
-    }
+    lgraph_init_singletons(lg, sub, k, sigma, &two_m);
     if (two_m <= 0.0) return;
     memset(bfs_stamp, 0, N * sizeof(size_t));
 
@@ -391,13 +348,7 @@ static void refine_partitions(const GV_LGraph *lg, const int64_t *comm,
         if (!moved) break;
     }
 
-    size_t cap = N * 2 + 1;
-    int64_t *map_key = (int64_t *)gv_alloc(cap * sizeof(int64_t));
-    size_t  *map_val = (size_t *)gv_alloc(cap * sizeof(size_t));
-    uint8_t *occ     = (uint8_t *)gv_calloc(cap, sizeof(uint8_t));
-    if (map_key && map_val && occ)
-        compact_labels(sub, N, map_key, map_val, occ, cap);
-    gv_free(map_key); gv_free(map_val); gv_free(occ);
+    compact_labels(sub, N);
 }
 
 static int lgraph_aggregate(const GV_LGraph *lg, const int64_t *part,
@@ -595,17 +546,11 @@ static int modularity_levels(const GV_GraphDB *g, size_t max_levels,
     for (size_t l = 0; l < max_levels + 1; l++) gv_free(parts[l]);
     gv_free(parts);
 
-    size_t cap = N * 2 + 1;
-    int64_t *map_key = (int64_t *)gv_alloc(cap * sizeof(int64_t));
-    size_t  *map_val = (size_t *)gv_alloc(cap * sizeof(size_t));
-    uint8_t *occ     = (uint8_t *)gv_calloc(cap, sizeof(uint8_t));
-    if (!map_key || !map_val || !occ) {
-        gv_free(map_key); gv_free(map_val); gv_free(occ);
+    size_t K = compact_labels(fold, N);
+    if (K == SIZE_MAX) {
         gv_free(fold); gv_free(node_ids);
         return -1;
     }
-    size_t K = compact_labels(fold, N, map_key, map_val, occ, cap);
-    gv_free(map_key); gv_free(map_val); gv_free(occ);
 
     out->node_ids   = node_ids;
     out->labels     = fold;
@@ -635,13 +580,10 @@ typedef struct {
 } TriWorker;
 
 typedef struct {
-    const GV_GraphDB *g;
-    const GV_GAContext *ctx;
     size_t N;
     GV_UAdj *adj;
     TriWorker *workers;
     size_t next_node;
-    int    ok;
 } TriJob;
 
 static void triangle_run_node(TriJob *job, size_t u, size_t t) {
@@ -677,7 +619,7 @@ static void *triangle_worker(void *arg) {
     size_t t = sa->slot;
     for (;;) {
         size_t u = __atomic_fetch_add(&job->next_node, 1, __ATOMIC_RELAXED);
-        if (u >= job->N || !job->ok) break;
+        if (u >= job->N) break;
         triangle_run_node(job, u, t);
     }
     return NULL;
@@ -702,7 +644,7 @@ int graph_triangle_count(const GV_GraphDB *g, GV_GraphNodeScores *out, uint64_t 
 
     TriJob job;
     memset(&job, 0, sizeof(job));
-    job.g = g; job.ctx = ctx; job.N = N; job.adj = &adj; job.ok = 1;
+    job.N = N; job.adj = &adj;
 
     int ok = 1;
     job.workers = (TriWorker *)gv_calloc(nthreads, sizeof(TriWorker));
@@ -732,16 +674,13 @@ int graph_triangle_count(const GV_GraphDB *g, GV_GraphNodeScores *out, uint64_t 
             pthread_join(threads[t], NULL);
     }
 
-    uint64_t *node_ids = (uint64_t *)gv_alloc((N ? N : 1) * sizeof(uint64_t));
-    double   *scores   = (double *)gv_calloc(N ? N : 1, sizeof(double));
-    if (!node_ids || !scores) ok = 0;
+    if (ok) ok = gdb_ga_scores(ctx, out) == 0;
 
     uint64_t tri_total = 0;
-    if (ok && node_ids && scores) {
-        for (size_t i = 0; i < N; i++) node_ids[i] = gv_ga_id(ctx, i);
+    if (ok) {
         for (size_t t = 0; t < nthreads; t++) {
             tri_total += job.workers[t].triangles;
-            for (size_t i = 0; i < N; i++) scores[i] += job.workers[t].partial[i];
+            for (size_t i = 0; i < N; i++) out->scores[i] += job.workers[t].partial[i];
         }
     }
 
@@ -755,14 +694,7 @@ int graph_triangle_count(const GV_GraphDB *g, GV_GraphNodeScores *out, uint64_t 
     uadj_free(&adj);
     gv_ga_free(ctx);
 
-    if (!ok) {
-        gv_free(node_ids); gv_free(scores);
-        return -1;
-    }
-
-    out->node_ids = node_ids;
-    out->scores   = scores;
-    out->count    = N;
+    if (!ok) return -1;
     if (total) *total = tri_total;
     return 0;
 }
@@ -779,33 +711,30 @@ int graph_kcore(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
     GV_UAdj adj;
     if (uadj_build(g, ctx, &adj) != 0) { gv_ga_free(ctx); return -1; }
 
-    uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
-    int64_t  *labels   = (int64_t *)gv_alloc(N * sizeof(int64_t));
     size_t   *deg      = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t   *pos      = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t   *vert     = (size_t *)gv_alloc(N * sizeof(size_t));
-    if (!node_ids || !labels || !deg || !pos || !vert) {
-        gv_free(node_ids); gv_free(labels); gv_free(deg);
-        gv_free(pos); gv_free(vert);
+    if (!deg || !pos || !vert || gdb_ga_labels(ctx, out) != 0) {
+        gv_free(deg); gv_free(pos); gv_free(vert);
         uadj_free(&adj); gv_ga_free(ctx);
         return -1;
     }
 
     size_t maxdeg = 0;
     for (size_t u = 0; u < N; u++) {
-        node_ids[u] = gv_ga_id(ctx, u);
         deg[u] = adj.off[u + 1] - adj.off[u];
         if (deg[u] > maxdeg) maxdeg = deg[u];
     }
 
     size_t *bin = (size_t *)gv_calloc(maxdeg + 1, sizeof(size_t));
     if (!bin) {
-        gv_free(node_ids); gv_free(labels); gv_free(deg);
-        gv_free(pos); gv_free(vert);
+        graph_node_labels_free(out);
+        gv_free(deg); gv_free(pos); gv_free(vert);
         uadj_free(&adj); gv_ga_free(ctx);
         return -1;
     }
 
+    int64_t *labels = out->labels;
     for (size_t u = 0; u < N; u++) bin[deg[u]]++;
     size_t start = 0;
     for (size_t d = 0; d <= maxdeg; d++) {
@@ -841,20 +770,14 @@ int graph_kcore(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
         }
     }
 
-    size_t K = (size_t)0;
     for (size_t u = 0; u < N; u++) {
-        if ((size_t)labels[u] + 1 > K) K = (size_t)labels[u] + 1;
+        if ((size_t)labels[u] + 1 > out->num_labels) out->num_labels = (size_t)labels[u] + 1;
     }
 
     gv_free(bin);
     gv_free(deg); gv_free(pos); gv_free(vert);
     uadj_free(&adj);
     gv_ga_free(ctx);
-
-    out->node_ids   = node_ids;
-    out->labels     = labels;
-    out->count      = N;
-    out->num_labels = K;
     return 0;
 }
 
@@ -870,11 +793,12 @@ int graph_strongly_connected_components(const GV_GraphDB *g, GV_GraphNodeLabels 
     size_t *doff = (size_t *)gv_calloc(N + 1, sizeof(size_t));
     if (!doff) { gv_ga_free(ctx); return -1; }
     for (size_t u = 0; u < N; u++) {
-        const GV_GraphNode *node = gv_ga_node(ctx, gv_ga_id(ctx, u));
+        GV_GdbAdj node_adj;
+        const GV_GdbAdj *node = gv_ga_adj(ctx, gv_ga_id(ctx, u), &node_adj);
         size_t cnt = 0;
         if (node) {
             for (size_t e = 0; e < node->out_count; e++) {
-                size_t v = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
+                size_t v = gv_ga_index(ctx, node->out[e].neighbor_id);
                 if (v == (size_t)-1 || v == u) continue;
                 cnt++;
             }
@@ -887,19 +811,18 @@ int graph_strongly_connected_components(const GV_GraphDB *g, GV_GraphNodeLabels 
     size_t *dadj = (size_t *)gv_alloc((M ? M : 1) * sizeof(size_t));
     if (!dadj) { gv_free(doff); gv_ga_free(ctx); return -1; }
     for (size_t u = 0; u < N; u++) {
-        const GV_GraphNode *node = gv_ga_node(ctx, gv_ga_id(ctx, u));
+        GV_GdbAdj node_adj;
+        const GV_GdbAdj *node = gv_ga_adj(ctx, gv_ga_id(ctx, u), &node_adj);
         size_t w = doff[u];
         if (node) {
             for (size_t e = 0; e < node->out_count; e++) {
-                size_t v = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
+                size_t v = gv_ga_index(ctx, node->out[e].neighbor_id);
                 if (v == (size_t)-1 || v == u) continue;
                 dadj[w++] = v;
             }
         }
     }
 
-    uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
-    int64_t  *labels   = (int64_t *)gv_alloc(N * sizeof(int64_t));
     size_t   *index    = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t   *lowlink  = (size_t *)gv_alloc(N * sizeof(size_t));
     uint8_t  *onstack  = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
@@ -907,15 +830,15 @@ int graph_strongly_connected_components(const GV_GraphDB *g, GV_GraphNodeLabels 
     size_t   *tstack   = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t   *wnode    = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t   *wedge    = (size_t *)gv_alloc(N * sizeof(size_t));
-    if (!node_ids || !labels || !index || !lowlink || !onstack ||
-        !visited || !tstack || !wnode || !wedge) {
-        gv_free(node_ids); gv_free(labels); gv_free(index); gv_free(lowlink);
+    if (!index || !lowlink || !onstack || !visited || !tstack || !wnode || !wedge ||
+        gdb_ga_labels(ctx, out) != 0) {
+        gv_free(index); gv_free(lowlink);
         gv_free(onstack); gv_free(visited); gv_free(tstack);
         gv_free(wnode); gv_free(wedge);
         gv_free(doff); gv_free(dadj); gv_ga_free(ctx);
         return -1;
     }
-    for (size_t i = 0; i < N; i++) { node_ids[i] = gv_ga_id(ctx, i); labels[i] = -1; }
+    int64_t *labels = out->labels;
 
     size_t next_index = 0;
     size_t tsp = 0;
@@ -968,16 +891,11 @@ int graph_strongly_connected_components(const GV_GraphDB *g, GV_GraphNodeLabels 
         }
     }
 
-    size_t K = comp;
-
     gv_free(index); gv_free(lowlink); gv_free(onstack); gv_free(visited);
     gv_free(tstack); gv_free(wnode); gv_free(wedge);
     gv_free(doff); gv_free(dadj);
     gv_ga_free(ctx);
 
-    out->node_ids   = node_ids;
-    out->labels     = labels;
-    out->count      = N;
-    out->num_labels = K;
+    out->num_labels = comp;
     return 0;
 }

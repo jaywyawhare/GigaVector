@@ -1,20 +1,11 @@
-/**
- * graph_path.c - path / flow algorithms for the GigaVector property graph.
- *
- * Implements the path & traversal portion of graph_algos.h:
- *   - graph_single_source_shortest_path (Dijkstra / BFS)
- *   - graph_astar                       (A* with an admissible heuristic)
- *   - graph_detect_cycle                (iterative white/gray/black DFS)
- *   - graph_minimum_spanning_forest     (Kruskal + union-find)
- *   - graph_max_flow                    (Edmonds-Karp over sparse residual arcs)
- *
- * All algorithms are read-only w.r.t. the graph, use the shared dense node
- * index context (gv_ga_*), and allocate their results with gv_alloc/gv_calloc
- * so callers can free them with the matching *_free helpers.
- */
+/** @file graph_path.c
+ *  @brief Shortest paths, cycle detection, minimum spanning forest and maximum flow. */
 #include "features/graph_minheap.h"
 #include "features/graph_algos.h"
 #include "features/graph_csr.h"
+#include "features/graph_db_internal.h"
+#include "core/heap.h"
+#include "core/id_map.h"
 #include "core/memory.h"
 
 #include <math.h>
@@ -34,21 +25,15 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
     size_t N = gv_ga_count(ctx);
     if (N == 0) { gv_ga_free(ctx); return 0; }
 
-    uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
-    double   *scores   = (double *)gv_alloc(N * sizeof(double));
-    if (!node_ids || !scores) {
-        gv_free(node_ids); gv_free(scores);
+    if (gdb_ga_scores(ctx, out) != 0) {
         gv_ga_free(ctx);
         return -1;
     }
-    for (size_t i = 0; i < N; i++) {
-        node_ids[i] = gv_ga_id(ctx, i);
-        scores[i] = INFINITY;
-    }
+    double *scores = out->scores;
+    for (size_t i = 0; i < N; i++) scores[i] = INFINITY;
 
     size_t src = gv_ga_index(ctx, source);
     if (src == (size_t)-1) {
-        out->node_ids = node_ids; out->scores = scores; out->count = N;
         gv_ga_free(ctx);
         return 0;
     }
@@ -57,7 +42,7 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
     GV_CSR *adj = gv_csr_build_ex(g, ctx, directed ? GV_CSR_OUT : GV_CSR_UNDIRECTED,
                                   (weighted ? GV_CSR_WEIGHTED : 0u) | GV_CSR_KEEP_PARALLEL);
     if (!adj) {
-        gv_free(node_ids); gv_free(scores);
+        graph_node_scores_free(out);
         gv_ga_free(ctx);
         return -1;
     }
@@ -68,7 +53,7 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
         MinHeap heap;
         if (mh_init(&heap, N) != 0) {
             gv_csr_free(adj);
-            gv_free(node_ids); gv_free(scores);
+            graph_node_scores_free(out);
             gv_ga_free(ctx);
             return -1;
         }
@@ -88,7 +73,7 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
         size_t *queue = (size_t *)gv_alloc(N * sizeof(size_t));
         if (!queue) {
             gv_csr_free(adj);
-            gv_free(node_ids); gv_free(scores);
+            graph_node_scores_free(out);
             gv_ga_free(ctx);
             return -1;
         }
@@ -106,123 +91,145 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
     }
     gv_csr_free(adj);
 
-    out->node_ids = node_ids;
-    out->scores = scores;
-    out->count = N;
     gv_ga_free(ctx);
     return 0;
 }
 
+typedef struct {
+    uint64_t id;
+    uint64_t pred_edge;
+    double dist;
+    size_t pred;
+    int closed;
+} PathNode;
+
+typedef struct {
+    double dist;
+    size_t slot;
+} PathItem;
+
+GV_MIN_HEAP_DEFINE(path_heap, PathItem)
+
+/** Nodes reached by a weighted search from one end, stored in order of discovery. */
+typedef struct {
+    GV_IdMap slot;
+    PathNode *nodes;
+    size_t count, cap;
+    PathItem *heap;
+    size_t heap_n, heap_cap;
+} PathSide;
+
+/** @brief Offer node @p id at distance @p d (queued under @p key); its slot, or SIZE_MAX when out of memory. */
+static size_t path_offer(PathSide *s, uint64_t id, double d, double key, size_t pred, uint64_t edge) {
+    size_t v = gv_id_map_get(&s->slot, id);
+    if (v == GV_ID_MAP_NONE) {
+        v = s->count;
+        if (gv_array_reserve((void **)&s->nodes, sizeof(PathNode), v, &s->cap) != 0 || gv_id_map_put(&s->slot, id, v) != 0)
+            return SIZE_MAX;
+        s->count++;
+    }
+    s->nodes[v] = (PathNode){.id = id, .pred_edge = edge, .dist = d, .pred = pred};
+    if (gv_array_reserve((void **)&s->heap, sizeof(PathItem), s->heap_n, &s->heap_cap) != 0) return SIZE_MAX;
+    path_heap_push(s->heap, &s->heap_n, s->heap_cap, (PathItem){key, v});
+    return v;
+}
+
+/** @brief Drop queue items of settled nodes; 1 while an open node is on top. */
+static int path_open(PathSide *s) {
+    while (s->heap_n > 0 && s->nodes[s->heap[0].slot].closed) {
+        s->heap[0] = s->heap[--s->heap_n];
+        path_heap_sift_down(s->heap, s->heap_n, 0);
+    }
+    return s->heap_n > 0;
+}
+
+static void path_side_free(PathSide *s) {
+    gv_id_map_free(&s->slot);
+    gv_free(s->nodes);
+    gv_free(s->heap);
+}
+
+/** @brief Copy the path source..@p f of @p fwd joined to @p b..target of @p bwd into @p path; 0 or -1. */
+static int path_emit(const PathSide *fwd, size_t f, const PathSide *bwd, size_t b, GV_GraphPath *path) {
+    size_t hops = 0, head = 0;
+    for (size_t s = f; s != 0; s = fwd->nodes[s].pred) head++;
+    hops = head;
+    for (size_t s = b; s != 0; s = bwd->nodes[s].pred) hops++;
+    path->node_ids = (uint64_t *)gv_alloc((hops + 1) * sizeof(uint64_t));
+    path->edge_ids = hops ? (uint64_t *)gv_alloc(hops * sizeof(uint64_t)) : NULL;
+    if (!path->node_ids || (hops && !path->edge_ids)) {
+        graph_free_path(path);
+        return -1;
+    }
+    size_t s = f;
+    for (size_t i = head; i > 0; i--, s = fwd->nodes[s].pred) {
+        path->node_ids[i] = fwd->nodes[s].id;
+        path->edge_ids[i - 1] = fwd->nodes[s].pred_edge;
+    }
+    path->node_ids[0] = fwd->nodes[0].id;
+    s = b;
+    for (size_t i = head; i < hops; i++) {
+        path->edge_ids[i] = bwd->nodes[s].pred_edge;
+        s = bwd->nodes[s].pred;
+        path->node_ids[i + 1] = bwd->nodes[s].id;
+    }
+    path->length = hops;
+    path->total_weight = (float)(fwd->nodes[f].dist + bwd->nodes[b].dist);
+    return 0;
+}
+
+/**
+ * @brief Cheapest path over out edges: from both ends without a heuristic, else A* from the source, which opens a
+ * settled node again when a cheaper way to it turns up. Negative weights count as 0.
+ */
 int graph_astar(const GV_GraphDB *g, uint64_t from, uint64_t to,
                 GV_GraphHeuristic heuristic, void *user, GV_GraphPath *path) {
-    if (path) {
-        path->node_ids = NULL; path->edge_ids = NULL;
-        path->length = 0; path->total_weight = 0.0f;
-    }
+    if (path) memset(path, 0, sizeof(*path));
     if (!g || !path) return -1;
-
-    GV_GAContext *ctx = gv_ga_build(g);
-    if (!ctx) return -1;
-    size_t N = gv_ga_count(ctx);
-    if (N == 0) { gv_ga_free(ctx); return -1; }
-
-    size_t sidx = gv_ga_index(ctx, from);
-    size_t tidx = gv_ga_index(ctx, to);
-    if (sidx == (size_t)-1 || tidx == (size_t)-1) { gv_ga_free(ctx); return -1; }
-
-    double   *gscore  = (double *)gv_alloc(N * sizeof(double));
-    size_t   *pred    = (size_t *)gv_alloc(N * sizeof(size_t));
-    uint64_t *predE   = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
-    uint8_t  *closed  = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
-    if (!gscore || !pred || !predE || !closed) {
-        gv_free(gscore); gv_free(pred); gv_free(predE); gv_free(closed);
-        gv_ga_free(ctx);
-        return -1;
-    }
-    for (size_t i = 0; i < N; i++) { gscore[i] = INFINITY; pred[i] = (size_t)-1; predE[i] = 0; }
-
-    MinHeap heap;
-    if (mh_init(&heap, N) != 0) {
-        gv_free(gscore); gv_free(pred); gv_free(predE); gv_free(closed);
-        gv_ga_free(ctx);
-        return -1;
-    }
-
-    gscore[sidx] = 0.0;
-    double h0 = heuristic ? heuristic(from, to, user) : 0.0;
-    if (!(h0 >= 0.0)) h0 = 0.0;
-    mh_push(&heap, sidx, gscore[sidx] + h0);
-
-    int found = 0;
-    size_t u;
-    while ((u = mh_pop(&heap)) != (size_t)-1) {
-        if (u == tidx) { found = 1; break; }
-        if (closed[u]) continue;
-        closed[u] = 1;
-        double du = gscore[u];
-        const GV_GraphNode *nu = gv_ga_node(ctx, gv_ga_id(ctx, u));
-        if (!nu) continue;
-        for (size_t e = 0; e < nu->out_count; e++) {
-            size_t v = gv_ga_index(ctx, nu->out_edges[e].neighbor_id);
-            if (v == (size_t)-1 || closed[v]) continue;
-            const GV_GraphEdge *edge = gv_ga_edge(ctx, nu->out_edges[e].edge_id);
-            double w = edge ? (double)edge->weight : 1.0;
-            if (w < 0.0) w = 0.0;
-            double tentative = du + w;
-            if (tentative < gscore[v]) {
-                gscore[v] = tentative;
-                pred[v] = u;
-                predE[v] = nu->out_edges[e].edge_id;
-                double hv = heuristic ? heuristic(nu->out_edges[e].neighbor_id, to, user) : 0.0;
-                if (!(hv >= 0.0)) hv = 0.0;
-                mh_push(&heap, v, tentative + hv);
+    graph_read_lock(g);
+    PathSide side[2] = {{{0}, NULL, 0, 0, NULL, 0, 0}, {{0}, NULL, 0, 0, NULL, 0, 0}};
+    GV_GdbAdj adj;
+    double best = from == to ? 0.0 : INFINITY;
+    size_t meet[2] = {0, 0};
+    int rc = gdb_node_adj(g, from, &adj) != 0 || gdb_node_adj(g, to, &adj) != 0 ? -1 : 0;
+    if (rc == 0 && (path_offer(&side[0], from, 0.0, 0.0, 0, 0) != 0 || path_offer(&side[1], to, 0.0, 0.0, 0, 0) != 0)) rc = -1;
+    while (rc == 0 && from != to && path_open(&side[0]) && path_open(&side[1])) {
+        if (heuristic ? side[0].heap[0].slot == meet[0] && meet[0] != 0
+                      : side[0].heap[0].dist + side[1].heap[0].dist >= best) break;
+        int back = !heuristic && side[1].heap_n < side[0].heap_n;
+        PathSide *s = &side[back], *o = &side[!back];
+        size_t u = s->heap[0].slot;
+        s->nodes[u].closed = 1;
+        double du = s->nodes[u].dist;
+        if (gdb_node_adj(g, s->nodes[u].id, &adj) != 0) continue;
+        const GV_GraphEdgeRef *refs = back ? adj.in : adj.out;
+        const GV_GdbEdgeTag *tags = back ? adj.in_tag : adj.out_tag;
+        size_t n = back ? adj.in_count : adj.out_count;
+        for (size_t e = 0; e < n; e++) {
+            double w = (double)(tags ? tags[e] : gdb_edge_tag(g, refs[e].edge_id)).weight;
+            double d = du + (w < 0.0 ? 0.0 : w);
+            if (!heuristic && !(d < best)) continue;
+            size_t v = gv_id_map_get(&s->slot, refs[e].neighbor_id);
+            if (v == GV_ID_MAP_NONE ? !(d < INFINITY) : !(d < s->nodes[v].dist)) continue;
+            double h = heuristic ? heuristic(refs[e].neighbor_id, to, user) : 0.0;
+            v = path_offer(s, refs[e].neighbor_id, d, d + (h >= 0.0 ? h : 0.0), u, refs[e].edge_id);
+            if (v == SIZE_MAX) {
+                rc = -1;
+                break;
             }
+            size_t ov = gv_id_map_get(&o->slot, refs[e].neighbor_id);
+            GV_GdbAdj joint;
+            if (ov == GV_ID_MAP_NONE || !(d + o->nodes[ov].dist < best) || !gdb_adj_of(g, o->nodes[ov].id, &joint)) continue;
+            best = d + o->nodes[ov].dist;
+            meet[back] = v;
+            meet[!back] = ov;
         }
     }
-    mh_free(&heap);
-
-    if (!found) {
-        gv_free(gscore); gv_free(pred); gv_free(predE); gv_free(closed);
-        gv_ga_free(ctx);
-        return -1;
-    }
-
-    size_t hops = 0;
-    for (size_t cur = tidx; cur != sidx; cur = pred[cur]) {
-        hops++;
-        if (pred[cur] == (size_t)-1) {
-            gv_free(gscore); gv_free(pred); gv_free(predE); gv_free(closed);
-            gv_ga_free(ctx);
-            return -1;
-        }
-    }
-
-    uint64_t *node_ids = (uint64_t *)gv_alloc((hops + 1) * sizeof(uint64_t));
-    uint64_t *edge_ids = hops ? (uint64_t *)gv_alloc(hops * sizeof(uint64_t)) : NULL;
-    if (!node_ids || (hops && !edge_ids)) {
-        gv_free(node_ids); gv_free(edge_ids);
-        gv_free(gscore); gv_free(pred); gv_free(predE); gv_free(closed);
-        gv_ga_free(ctx);
-        return -1;
-    }
-
-    size_t cur = tidx;
-    size_t ni = hops;
-    node_ids[ni] = gv_ga_id(ctx, cur);
-    for (size_t k = hops; k > 0; k--) {
-        edge_ids[k - 1] = predE[cur];
-        cur = pred[cur];
-        node_ids[k - 1] = gv_ga_id(ctx, cur);
-    }
-
-    path->node_ids = node_ids;
-    path->edge_ids = edge_ids;
-    path->length = hops;
-    path->total_weight = (float)gscore[tidx];
-
-    gv_free(gscore); gv_free(pred); gv_free(predE); gv_free(closed);
-    gv_ga_free(ctx);
-    return 0;
+    if (rc == 0) rc = best < INFINITY ? path_emit(&side[0], meet[0], &side[1], meet[1], path) : -1;
+    path_side_free(&side[0]);
+    path_side_free(&side[1]);
+    graph_read_unlock(g);
+    return rc;
 }
 
 int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out) {
@@ -261,12 +268,13 @@ int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out
 
         while (sp > 0 && acyclic) {
             size_t u = st_node[sp - 1];
-            const GV_GraphNode *nu = gv_ga_node(ctx, gv_ga_id(ctx, u));
+            GV_GdbAdj nu_adj;
+            const GV_GdbAdj *nu = gv_ga_adj(ctx, gv_ga_id(ctx, u), &nu_adj);
             size_t oc = nu ? nu->out_count : 0;
 
             if (st_iter[sp - 1] < oc) {
                 size_t ei = st_iter[sp - 1]++;
-                size_t v = gv_ga_index(ctx, nu->out_edges[ei].neighbor_id);
+                size_t v = gv_ga_index(ctx, nu->out[ei].neighbor_id);
                 if (v == (size_t)-1) continue;
                 if (color[v] == 0) {
                     color[v] = 1;
@@ -352,7 +360,8 @@ int graph_minimum_spanning_forest(const GV_GraphDB *g, GV_GraphEdgeSet *out) {
 
     size_t total_edges = 0;
     for (size_t i = 0; i < N; i++) {
-        const GV_GraphNode *ni = gv_ga_node(ctx, gv_ga_id(ctx, i));
+        GV_GdbAdj ni_adj;
+        const GV_GdbAdj *ni = gv_ga_adj(ctx, gv_ga_id(ctx, i), &ni_adj);
         if (ni) total_edges += ni->out_count;
     }
 
@@ -364,14 +373,14 @@ int graph_minimum_spanning_forest(const GV_GraphDB *g, GV_GraphEdgeSet *out) {
 
     size_t ecount = 0;
     for (size_t i = 0; i < N; i++) {
-        const GV_GraphNode *ni = gv_ga_node(ctx, gv_ga_id(ctx, i));
+        GV_GdbAdj ni_adj;
+        const GV_GdbAdj *ni = gv_ga_adj(ctx, gv_ga_id(ctx, i), &ni_adj);
         if (!ni) continue;
         for (size_t e = 0; e < ni->out_count; e++) {
-            size_t v = gv_ga_index(ctx, ni->out_edges[e].neighbor_id);
+            size_t v = gv_ga_index(ctx, ni->out[e].neighbor_id);
             if (v == (size_t)-1) continue;
-            const GV_GraphEdge *edge = gv_ga_edge(ctx, ni->out_edges[e].edge_id);
-            double w = edge ? (double)edge->weight : 1.0;
-            edges[ecount].edge_id = ni->out_edges[e].edge_id;
+            double w = gv_ga_weight(ctx, ni, 0, e);
+            edges[ecount].edge_id = ni->out[e].edge_id;
             edges[ecount].weight = w;
             edges[ecount].u = i;
             edges[ecount].v = v;
