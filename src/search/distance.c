@@ -903,6 +903,108 @@ GV_SQ8Kernel gv_sq8_kernel(void) {
     return sq8_scalar;
 }
 
+/** @brief Sum of squared code differences over [@p from, @p dim). */
+static inline uint64_t sq8_int_tail(const uint8_t *q, const uint8_t *c, size_t from, size_t dim) {
+    uint64_t acc = 0;
+    for (size_t j = from; j < dim; ++j) {
+        int d = (int)q[j] - (int)c[j];
+        acc += (uint64_t)(d * d);
+    }
+    return acc;
+}
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+/** @brief NEON ::GV_SQ8IntKernel. */
+static void sq8_int_neon(const uint8_t *q, float step2, const uint8_t *const *codes, size_t n,
+                         size_t dim, float *out) {
+    size_t d16 = dim & ~(size_t)15;
+    for (size_t k = 0; k < n; ++k) {
+        uint32x4_t acc = vdupq_n_u32(0);
+        for (size_t j = 0; j < d16; j += 16) {
+            uint8x16_t e = vabdq_u8(vld1q_u8(q + j), vld1q_u8(codes[k] + j));
+#ifdef __ARM_FEATURE_DOTPROD
+            acc = vdotq_u32(acc, e, e);
+#else
+            acc = vpadalq_u16(acc, vmull_u8(vget_low_u8(e), vget_low_u8(e)));
+            acc = vpadalq_u16(acc, vmull_u8(vget_high_u8(e), vget_high_u8(e)));
+#endif
+        }
+        uint64x2_t w = vpaddlq_u32(acc);
+        uint64_t sum = vgetq_lane_u64(w, 0) + vgetq_lane_u64(w, 1) + sq8_int_tail(q, codes[k], d16, dim);
+        out[k] = step2 * (float)sum;
+    }
+}
+#else
+/** @brief Portable ::GV_SQ8IntKernel. */
+static void sq8_int_scalar(const uint8_t *q, float step2, const uint8_t *const *codes, size_t n,
+                           size_t dim, float *out) {
+    for (size_t k = 0; k < n; ++k) out[k] = step2 * (float)sq8_int_tail(q, codes[k], 0, dim);
+}
+#endif
+
+#if GV_HAVE_TARGET_AVX2
+/** @brief Sum of the eight unsigned lanes of @p v. */
+GV_TARGET_AVX2 static inline uint64_t hsum256_u32(__m256i v) {
+    uint32_t s[8];
+    uint64_t sum = 0;
+    _mm256_storeu_si256((__m256i *)s, v);
+    for (int i = 0; i < 8; ++i) sum += s[i];
+    return sum;
+}
+
+/** @brief Absolute differences of the 32 codes at @p q and @p c. */
+GV_TARGET_AVX2 static inline __m256i absdiff_codes(const uint8_t *q, const uint8_t *c) {
+    return _mm256_abs_epi8(_mm256_sub_epi8(_mm256_loadu_si256((const __m256i *)q),
+                                           _mm256_loadu_si256((const __m256i *)c)));
+}
+
+/** @brief AVX2 ::GV_SQ8IntKernel. */
+GV_TARGET_AVX2 static void sq8_int_avx2(const uint8_t *q, float step2, const uint8_t *const *codes,
+                                        size_t n, size_t dim, float *out) {
+    const __m256i one = _mm256_set1_epi16(1);
+    size_t d32 = dim & ~(size_t)31;
+    for (size_t k = 0; k < n; ++k) {
+        __m256i a = _mm256_setzero_si256();
+        for (size_t j = 0; j < d32; j += 32) {
+            __m256i e = absdiff_codes(q + j, codes[k] + j);
+            a = _mm256_add_epi32(a, _mm256_madd_epi16(_mm256_maddubs_epi16(e, e), one));
+        }
+        out[k] = step2 * (float)(hsum256_u32(a) + sq8_int_tail(q, codes[k], d32, dim));
+    }
+}
+
+#if GV_HAVE_TARGET_AVX_VNNI
+/** @brief AVX-VNNI ::GV_SQ8IntKernel. */
+GV_TARGET_AVX_VNNI static void sq8_int_vnni(const uint8_t *q, float step2, const uint8_t *const *codes,
+                                            size_t n, size_t dim, float *out) {
+    size_t d64 = dim & ~(size_t)63;
+    for (size_t k = 0; k < n; ++k) {
+        __m256i a = _mm256_setzero_si256(), b = a;
+        for (size_t j = 0; j < d64; j += 64) {
+            __m256i e = absdiff_codes(q + j, codes[k] + j), f = absdiff_codes(q + j + 32, codes[k] + j + 32);
+            a = _mm256_dpbusd_avx_epi32(a, e, e);
+            b = _mm256_dpbusd_avx_epi32(b, f, f);
+        }
+        out[k] = step2 * (float)(hsum256_u32(_mm256_add_epi32(a, b)) + sq8_int_tail(q, codes[k], d64, dim));
+    }
+}
+#endif
+#endif
+
+GV_SQ8IntKernel gv_sq8_int_kernel(void) {
+#if GV_HAVE_TARGET_AVX2
+#if GV_HAVE_TARGET_AVX_VNNI
+    if (gv_cpu_features() & GV_CPU_FEATURE_AVX_VNNI) return sq8_int_vnni;
+#endif
+    if (gv_cpu_features() & GV_CPU_FEATURE_AVX2) return sq8_int_avx2;
+#endif
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    return sq8_int_neon;
+#else
+    return sq8_int_scalar;
+#endif
+}
+
 /** @brief ::distance over two raw @p dim float arrays. */
 float gv_distance_raw(const float *a, const float *b, size_t dim, GV_DistanceType type) {
     GV_Vector va = {0}, vb = {0};

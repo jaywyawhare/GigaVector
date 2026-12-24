@@ -165,6 +165,13 @@ typedef void (*GV_SQ8Kernel)(const float *qn, const float *w, const uint8_t *con
 /** @brief The ::GV_SQ8Kernel this CPU uses, resolved once. */
 GV_SQ8Kernel gv_sq8_kernel(void);
 
+/** Squared distances step2 * sum_j (q[j] - c[j])^2 between codes of 0 to 127 that share one step. */
+typedef void (*GV_SQ8IntKernel)(const uint8_t *q, float step2, const uint8_t *const *codes, size_t n,
+                                size_t dim, float *out);
+
+/** @brief The ::GV_SQ8IntKernel this CPU uses, resolved once. */
+GV_SQ8IntKernel gv_sq8_int_kernel(void);
+
 /** @brief Squared L2 distances from @p q to @p n contiguous row-major @p dim vectors at @p rows into @p out. */
 void gv_l2sq_rows(const float *q, const float *rows, size_t n, size_t dim, float *out);
 
