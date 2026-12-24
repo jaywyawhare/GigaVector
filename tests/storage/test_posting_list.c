@@ -6,6 +6,7 @@
 
 #include "storage/posting_list.h"
 #include "core/id_bitmap.h"
+#include "index/rabitq_code.h"
 #include "core/utils.h"
 #include "../test_tmp.h"
 
@@ -695,6 +696,8 @@ static int test_posting_failed_persist(void)
         ASSERT(posting_catalog_segment_count_for_head(cat, 5) == 1, "other head intact");
         ASSERT(posting_catalog_segment_live_count(cat, 3, 0) == 1, "live count of the old segment restored");
     }
+    ASSERT(gv_test_mkdir(snap_tmp) == 0, "block the snapshot again");
+    ASSERT(posting_catalog_flush(cat) != 0, "a flush does not pass over what the files may still hold");
     gv_test_rmrf(log);
     gv_test_rmrf(snap_tmp);
     e2.data = vec;
@@ -715,6 +718,38 @@ static int test_posting_failed_persist(void)
     return 0;
 }
 
+/** @brief A segment written under the name of one that waits to be deleted stays. */
+static int test_posting_name_reused(void)
+{
+    char dir[512];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_posting_reuse") == 0, "mkdtemp");
+    GV_PostingCatalog *cat = posting_catalog_open(dir, 4096);
+    ASSERT(cat != NULL, "open");
+    float vec[4] = {1.f, 2.f, 3.f, 4.f};
+    GV_RbqCodec *codec = gv_rbq_codec_create(4, 7);
+    ASSERT(codec != NULL, "codec");
+    GV_PostingWriteEntry e = { .vector_id = 1, .version = 1, .data = vec };
+    ASSERT(posting_catalog_append_segment(cat, 4, &e, 1, 4) == 0, "keep the log going");
+    ASSERT(posting_catalog_append_segment(cat, 5, &e, 1, 4) == 0, "append");
+    ASSERT(posting_catalog_set_deferred(cat, 1) == 0, "defer");
+    GV_PostingHeadWrite w = { .head_id = 5, .centroid = vec, .rot_centroid = vec, .replace = 1 };
+    ASSERT(posting_catalog_commit(cat, &w, 1, 4, codec, 0) == 0, "empty the head");
+    ASSERT(posting_catalog_segment_count_for_head(cat, 5) == 0, "no segments");
+    e.version = 2;
+    ASSERT(posting_catalog_append_segment(cat, 5, &e, 1, 4) == 0, "append again");
+    ASSERT(posting_catalog_flush(cat) == 0, "flush");
+    posting_catalog_close(cat);
+    cat = posting_catalog_open(dir, 4096);
+    ASSERT(cat != NULL, "reopen");
+    GV_PostingHeadView view;
+    ASSERT(posting_catalog_materialize_head(cat, 5, &view) == 0 && view.count == 1, "the new segment is there");
+    posting_head_view_free(&view);
+    posting_catalog_close(cat);
+    gv_rbq_codec_destroy(codec);
+    gv_test_rmrf(dir);
+    return 0;
+}
+
 int main(void)
 {
     struct { const char *name; int (*fn)(void); } tests[] = {
@@ -722,6 +757,7 @@ int main(void)
         { "catalog append/load", test_posting_catalog_append_and_load },
         { "catalog append log", test_posting_catalog_log },
         { "failed persist", test_posting_failed_persist },
+        { "name reused", test_posting_name_reused },
         { "version skip", test_posting_version_skip },
         { "deleted tombstone", test_posting_deleted_tombstone },
         { "corrupt segment", test_posting_corrupt_segment },

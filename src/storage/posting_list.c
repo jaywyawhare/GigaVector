@@ -102,7 +102,7 @@ struct GV_PostingCatalog {
     uint64_t log_gen;          /**< Generation stamped on catalog log records; the snapshot covers lower ones. */
     uint64_t log_bytes;        /**< Current size of the catalog append log. */
     uint64_t snapshot_bytes;   /**< Size of the last full catalog snapshot. */
-    int force_snapshot;        /**< The log cannot take the next record; write a snapshot instead. */
+    int force_snapshot;        /**< 1: the next record becomes a snapshot. 2: so does the next flush, the files may hold a failed commit. */
     pthread_mutex_t extent_mu; /**< Guards the open handles, pins and last_use of extents. */
     PostingExtent **extents;   /**< Sorted by id. */
     size_t extent_count;
@@ -780,7 +780,7 @@ int posting_catalog_save(GV_PostingCatalog *cat)
     }
     if (gv_rename_replace(tmp_path, final_path) != 0) { remove(tmp_path); return -1; }
     if (gv_fsync_parent_dir(final_path) != 0) {
-        cat->force_snapshot = 1;
+        cat->force_snapshot = 2;
         return -1;
     }
     cat->log_gen++;
@@ -862,7 +862,7 @@ static int posting_catalog_log_write(GV_PostingCatalog *cat)
     if (fclose(f) != 0) ok = 0;
     if (ok && fresh && gv_fsync_parent_dir(path) != 0) ok = 0;
     if (!ok) {
-        if (posting_truncate(path, cat->log_bytes) != 0) cat->force_snapshot = 1;
+        if (posting_truncate(path, cat->log_bytes) != 0) cat->force_snapshot = 2;
         return -1;
     }
     cat->log_bytes += cat->pending_len;
@@ -873,7 +873,7 @@ static int posting_catalog_log_write(GV_PostingCatalog *cat)
 int posting_catalog_flush(GV_PostingCatalog *cat)
 {
     if (!cat || cat->broken) return -1;
-    if (cat->pending_len > 0) {
+    if (cat->pending_len > 0 || cat->force_snapshot == 2) {
         uint64_t compact_at = cat->snapshot_bytes > GV_POSTING_CAT_LOG_MIN_COMPACT
                                   ? cat->snapshot_bytes : GV_POSTING_CAT_LOG_MIN_COMPACT;
         if (cat->log_gen == 0 || cat->force_snapshot || cat->log_bytes >= compact_at) return posting_catalog_save(cat);
@@ -1388,6 +1388,7 @@ int posting_catalog_append_segment_ex(GV_PostingCatalog *cat, uint64_t head_id,
                                       size_t dimension, const GV_PostingSegmentParams *params)
 {
     if (!cat || dimension == 0 || (entry_count > 0 && !entries)) return -1;
+    if (cat->doomed_count > 0 && posting_catalog_flush(cat) != 0) return -1;
 
     GV_PostingSegmentParams local = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
     if (params) local = *params;
@@ -1434,7 +1435,7 @@ int posting_catalog_append_segment_ex(GV_PostingCatalog *cat, uint64_t head_id,
     if (rc != 0) {
         memcpy(cat->segments, before, batch_start * sizeof(PostingSegmentRef));
         cat->segment_count = batch_start;
-        cat->force_snapshot = 1;
+        cat->force_snapshot = 2;
         for (size_t i = 0; i < n_new; ++i) {
             posting_segment_forget(cat, &added[i], 0);
             gv_free(added[i].rel_path);
@@ -2401,7 +2402,7 @@ static int posting_catalog_swap(GV_PostingCatalog *cat, const PostingSegmentRef 
         cat->segments = old;
         cat->segment_count = old_count;
         cat->segment_cap = old_cap;
-        cat->force_snapshot = 1;
+        cat->force_snapshot = 2;
         gv_free(next);
         return -1;
     }
