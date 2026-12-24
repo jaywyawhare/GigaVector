@@ -188,6 +188,7 @@ struct GV_DiskANNIndex {
 
     DiskANN_Cache cache;
     GV_DiskPageCache *shared_page_cache;
+    unsigned long long shared_cache_id;   /**< Prefix of this index's keys in the shared cache, new at each attach. */
 
     _Atomic uint64_t disk_reads;
     _Atomic uint64_t total_search_latency_ns;
@@ -709,7 +710,7 @@ static int diskann_page_cache_lookup(GV_DiskANNIndex *index, size_t page_id, voi
 {
     if (index->shared_page_cache) {
         char key[128];
-        snprintf(key, sizeof(key), "dann:%p:%zu", (void *)index, page_id);
+        snprintf(key, sizeof(key), "dann:%llu:%zu", index->shared_cache_id, page_id);
         size_t cached = 0;
         const uint8_t *data = gv_disk_page_cache_lookup(index->shared_page_cache, key, &cached);
         if (data && cached >= len) {
@@ -726,7 +727,7 @@ static void diskann_page_cache_store(GV_DiskANNIndex *index, size_t page_id, con
 {
     if (index->shared_page_cache) {
         char key[128];
-        snprintf(key, sizeof(key), "dann:%p:%zu", (void *)index, page_id);
+        snprintf(key, sizeof(key), "dann:%llu:%zu", index->shared_cache_id, page_id);
         gv_disk_page_cache_insert(index->shared_page_cache, key, (const uint8_t *)data, len);
         return;
     }
@@ -754,9 +755,8 @@ static size_t diskann_cache_bytes(DiskANN_Cache *root) {
 static void diskann_page_cache_invalidate(GV_DiskANNIndex *index, size_t page_id) {
     if (index->shared_page_cache) {
         char key[128];
-        snprintf(key, sizeof(key), "dann:%p:%zu", (void *)index, page_id);
+        snprintf(key, sizeof(key), "dann:%llu:%zu", index->shared_cache_id, page_id);
         gv_disk_page_cache_remove(index->shared_page_cache, key);
-        return;
     }
     diskann_cache_remove(&index->cache, page_id);
 }
@@ -2618,9 +2618,11 @@ static int diskann_consolidate_locked(GV_DiskANNIndex *index) {
 
 void diskann_attach_page_cache(GV_DiskANNIndex *index, GV_DiskPageCache *cache)
 {
+    static atomic_ullong last_id;
     if (!index) return;
     diskann_lock(index);
     index->shared_page_cache = cache;
+    index->shared_cache_id = atomic_fetch_add_explicit(&last_id, 1, memory_order_relaxed);
     diskann_unlock(index);
 }
 
