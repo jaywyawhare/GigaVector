@@ -209,26 +209,8 @@ size_t repl_sim_pending_count(GV_ReplSim *sim, const char *follower_id) {
     return n;
 }
 
-static int repl_sim_filter_outbound(void *ctx, uint8_t msg_type,
-                                    const uint8_t *payload, size_t payload_len) {
-    GV_ReplSim *sim = (GV_ReplSim *)ctx;
-    if (!sim || msg_type != 2 ) return 0;
-    (void)payload;
-    (void)payload_len;
-    pthread_mutex_lock(&sim->lock);
-    int rc = 0;
-    if (sim->faults.partitioned) {
-        rc = -1;
-    } else if (sim->faults.drop_permille > 0 &&
-               (repl_sim_rng_next(sim) % 1000U) < sim->faults.drop_permille) {
-        rc = -1;
-    }
-    pthread_mutex_unlock(&sim->lock);
-    return rc;
-}
-
-static int repl_sim_filter_inbound(void *ctx, uint8_t msg_type,
-                                   const uint8_t *payload, size_t payload_len) {
+static int repl_sim_filter(void *ctx, uint8_t msg_type,
+                           const uint8_t *payload, size_t payload_len) {
     GV_ReplSim *sim = (GV_ReplSim *)ctx;
     if (!sim || msg_type != 2) return 0;
     (void)payload;
@@ -248,7 +230,7 @@ static int repl_sim_filter_inbound(void *ctx, uint8_t msg_type,
 GV_ReplTransportHooks repl_sim_transport_hooks(GV_ReplSim *sim) {
     GV_ReplTransportHooks hooks;
     hooks.ctx = sim;
-    hooks.filter_outbound = repl_sim_filter_outbound;
-    hooks.filter_inbound = repl_sim_filter_inbound;
+    hooks.filter_outbound = repl_sim_filter;
+    hooks.filter_inbound = repl_sim_filter;
     return hooks;
 }
