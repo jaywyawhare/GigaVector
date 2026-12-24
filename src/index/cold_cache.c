@@ -42,6 +42,7 @@ typedef struct {
 
 typedef struct {
     FILE *data;
+    FILE *reader;            /**< @ref data opened again: on Windows a positional read moves the file position. */
     FILE *index;
     uint64_t seq;
     uint64_t used;
@@ -224,9 +225,10 @@ ColdCache *gv_cold_cache_open(const char *dir, uint64_t max_bytes) {
         char name[32];
         snprintf(name, sizeof(name), "region-%02u.data", (unsigned)r);
         c->region[r].data = cache_open_file(dir, name);
+        c->region[r].reader = cache_open_file(dir, name);
         snprintf(name, sizeof(name), "region-%02u.index", (unsigned)r);
         c->region[r].index = cache_open_file(dir, name);
-        if (!c->region[r].data || !c->region[r].index) {
+        if (!c->region[r].data || !c->region[r].reader || !c->region[r].index) {
             gv_cold_cache_close(c);
             return NULL;
         }
@@ -248,6 +250,7 @@ void gv_cold_cache_close(ColdCache *c) {
     if (!c) return;
     for (size_t r = 0; r < CACHE_REGIONS; r++) {
         if (c->region[r].data) fclose(c->region[r].data);
+        if (c->region[r].reader) fclose(c->region[r].reader);
         if (c->region[r].index) fclose(c->region[r].index);
     }
     if (c->lock_fd >= 0) gv_file_unlock(c->lock_fd);
@@ -264,7 +267,7 @@ int gv_cold_cache_find(ColdCache *c, const ColdCacheKey *key, ColdCacheHit *hit)
     uint32_t i = cache_lookup(c, key);
     if (i != CACHE_NONE) {
         const CacheEntry *e = &c->entries[i];
-        *hit = (ColdCacheHit){fileno(c->region[e->region].data), e->pos, e->len};
+        *hit = (ColdCacheHit){fileno(c->region[e->region].reader), e->pos, e->len};
     }
     pthread_mutex_unlock(&c->mu);
     return i != CACHE_NONE;

@@ -125,16 +125,24 @@ static inline int gv_win32_errno(DWORD err) {
         return EIO;
     }
 }
+
+/** Wait a moment and return 1 when attempt @p attempt failed with an error another process's open handle can cause. */
+static inline int gv_win32_file_busy(int err, int attempt) {
+    if (err != EACCES || attempt >= 20) return 0;
+    Sleep(5);
+    return 1;
+}
 #endif
 
 /** Atomically replace @p dst with @p src (MoveFileEx on Windows); -1 with errno set on failure. */
 static inline int gv_rename_replace(const char *src, const char *dst) {
 #ifdef _WIN32
-    if (MoveFileExA(src, dst,
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        return 0;
-    }
-    errno = gv_win32_errno(GetLastError());
+    int err = 0, attempt = 0;
+    do {
+        if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+        err = gv_win32_errno(GetLastError());
+    } while (gv_win32_file_busy(err, attempt++));
+    errno = err;
     return -1;
 #else
     return rename(src, dst);

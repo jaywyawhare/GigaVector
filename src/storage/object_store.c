@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <dirent.h>
 
+#include "core/compat.h"
 #include "core/memory.h"
 #include "core/atomic_file.h"
 #include "core/file_lock.h"
@@ -208,6 +209,9 @@ static int fs_get(void *ctx, const char *key, void **data_out, size_t *len_out) 
     if (!path) return -1;
     int rc = -1;
     FILE *f = fopen(path, "rb");
+#ifdef _WIN32
+    for (int i = 0; !f && gv_win32_file_busy(errno, i); i++) f = fopen(path, "rb");
+#endif
     if (f) {
         if (fseek(f, 0, SEEK_END) == 0) {
             long sz = ftell(f);
@@ -301,6 +305,7 @@ static int fs_open_read(const FsCtx *fs, const char *key) {
     if (!path) return GV_OBJECT_ERROR;
 #ifdef _WIN32
     int fd = _open(path, _O_RDONLY | _O_BINARY);
+    for (int i = 0; fd < 0 && gv_win32_file_busy(errno, i); i++) fd = _open(path, _O_RDONLY | _O_BINARY);
 #else
     int fd = open(path, O_RDONLY | O_CLOEXEC);
 #endif
