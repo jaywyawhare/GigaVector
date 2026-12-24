@@ -40,6 +40,10 @@ typedef struct {
 
 GV_HEAP_DEFINE(lsh_heap, GV_LSHCandidate)
 
+#define LSH_SCORE_BLOCK 64u
+/** Above 1/DIV of the rows, candidates are scored in row order instead of bucket order. */
+#define LSH_ORDER_DIV 2u
+
 static _Thread_local uint32_t *lsh_ts_visited = NULL;
 static _Thread_local size_t    lsh_ts_visited_cap = 0;
 static _Thread_local uint32_t  lsh_ts_epoch = 0;
@@ -332,6 +336,12 @@ static int lsh_collect_candidates(GV_LSHIndex *lsh, const float *q, size_t stora
         }
     }
     gv_free(buckets);
+    if (n > storage_count / LSH_ORDER_DIV) {
+        n = 0;
+        for (size_t i = 0; i < storage_count; ++i) {
+            if (lsh_ts_visited[i] == lsh_ts_epoch && soa_storage_is_deleted(lsh->storage, i) == 0) cands[n++] = i;
+        }
+    }
     *out = cands;
     *out_count = n;
     return 0;
@@ -374,25 +384,23 @@ static int lsh_query(void *index, const GV_Vector *query, size_t k, float radius
     }
     size_t heap_size = 0;
 
+    const float *rows[LSH_SCORE_BLOCK];
+    float dists[LSH_SCORE_BLOCK];
+    size_t ids[LSH_SCORE_BLOCK], pending = 0;
     for (size_t i = 0; i < candidate_count; ++i) {
-        size_t vec_idx = candidates[i];
-        const float *data = soa_storage_get_data(lsh->storage, vec_idx);
-        GV_Metadata *metadata = soa_storage_get_metadata(lsh->storage, vec_idx);
-
-        if (data == NULL) continue;
-
-        if (!metadata_match(metadata, filter_key, filter_value)) continue;
-
-        GV_Vector temp_vec = {
-            .data = (float *)data,
-            .dimension = lsh->dimension,
-            .metadata = NULL
-        };
-
-        float dist = distance(&temp_vec, query, distance_type);
-        if (dist > radius || (isnan(dist) && isfinite(radius))) continue;
-
-        lsh_heap_push(heap, &heap_size, k, (GV_LSHCandidate){ .dist = dist, .vec_idx = vec_idx });
+        const float *data = soa_storage_get_data(lsh->storage, candidates[i]);
+        if (data != NULL &&
+            metadata_match(soa_storage_get_metadata(lsh->storage, candidates[i]), filter_key, filter_value)) {
+            rows[pending] = data;
+            ids[pending++] = candidates[i];
+        }
+        if (pending == 0 || (pending < LSH_SCORE_BLOCK && i + 1 < candidate_count)) continue;
+        gv_distance_gather(query->data, rows, pending, lsh->dimension, distance_type, dists);
+        for (size_t j = 0; j < pending; ++j) {
+            if (dists[j] > radius || (isnan(dists[j]) && isfinite(radius))) continue;
+            lsh_heap_push(heap, &heap_size, k, (GV_LSHCandidate){ .dist = dists[j], .vec_idx = ids[j] });
+        }
+        pending = 0;
     }
 
     gv_free(candidates);
