@@ -21,29 +21,25 @@
 #include <stdatomic.h>
 
 #define GV_HASH_BITS      14
-#define GV_HASH_SIZE      (1 << GV_HASH_BITS)   /* 16384 entries */
+#define GV_HASH_SIZE      (1 << GV_HASH_BITS)
 #define GV_HASH_MASK      (GV_HASH_SIZE - 1)
 
-#define GV_MIN_MATCH      4      /* Minimum match length (hash is over 4 bytes) */
-#define GV_MAX_MATCH      271    /* 15 + 256: max encodable in token + 1 extra byte */
-#define GV_WINDOW_SIZE    65535  /* Max back-reference offset (fits in 2 bytes) */
+#define GV_MIN_MATCH      4
+#define GV_MAX_MATCH      271
+#define GV_WINDOW_SIZE    65535
 
-#define GV_SEARCH_DEPTH_LOW   4   /* Levels 1-3 */
-#define GV_SEARCH_DEPTH_HIGH  16  /* Levels 4-9 */
+#define GV_SEARCH_DEPTH_LOW   4
+#define GV_SEARCH_DEPTH_HIGH  16
 
-#define GV_END_MARGIN     5      /* Stop searching this many bytes before end */
+#define GV_END_MARGIN     5
 
 struct GV_Compressor {
     GV_CompressionConfig config;
 
-    /* Hash table for match finding (reused across calls) */
     uint32_t hash_table[GV_HASH_SIZE];
 
-    /* Chain table for deeper search at higher compression levels.
-     * Each entry points to the previous position with the same hash. */
     uint32_t chain[GV_WINDOW_SIZE + 1];
 
-    /* Thread-safe statistics */
     _Atomic uint64_t total_compressed;
     _Atomic uint64_t total_decompressed;
     _Atomic uint64_t bytes_in;
@@ -103,7 +99,6 @@ static size_t decode_varint(const uint8_t *src, size_t src_len, size_t *value_ou
             return consumed;
         }
     }
-    /* Ran out of input without a terminating byte < 255. */
     return 0;
 }
 
@@ -141,11 +136,10 @@ static size_t compress_core(GV_Compressor *comp,
                             uint8_t *dst, size_t dst_cap)
 {
     if (src_len == 0) {
-        /* Emit end marker: literal_len=0, offset=0 */
         if (dst_cap < 3) return 0;
-        dst[0] = 0;  /* literal length 0 */
-        dst[1] = 0;  /* offset low */
-        dst[2] = 0;  /* offset high */
+        dst[0] = 0;
+        dst[1] = 0;
+        dst[2] = 0;
         return 3;
     }
 
@@ -153,30 +147,26 @@ static size_t compress_core(GV_Compressor *comp,
                        ? GV_SEARCH_DEPTH_LOW
                        : GV_SEARCH_DEPTH_HIGH;
 
-    /* Reset hash and chain tables */
     memset(comp->hash_table, 0, sizeof(comp->hash_table));
 
     const uint8_t *src_end = src + src_len;
     const uint8_t *match_limit = src_end - GV_END_MARGIN;
     if (src_len <= GV_END_MARGIN) {
-        match_limit = src; /* No matches possible for very short input */
+        match_limit = src;
     }
 
-    size_t ip = 0;       /* Current input position */
-    size_t anchor = 0;    /* Start of un-emitted literals */
-    size_t op = 0;        /* Current output position */
+    size_t ip = 0;
+    size_t anchor = 0;
+    size_t op = 0;
 
     while (ip < src_len) {
         size_t best_len = 0;
         size_t best_off = 0;
 
-        /* Only attempt match finding if we have at least 4 bytes left
-         * and we are within the match limit. */
         if (ip + GV_MIN_MATCH <= src_len && src + ip < match_limit) {
             uint32_t h = hash4(src + ip);
             uint32_t candidate = comp->hash_table[h];
 
-            /* Walk the chain for candidate matches */
             uint32_t cur_candidate = candidate;
             for (int d = 0; d < search_depth; d++) {
                 if (cur_candidate == 0 && d > 0) break;
@@ -198,37 +188,30 @@ static size_t compress_core(GV_Compressor *comp,
                 }
             }
 
-            /* Update hash table and chain */
             comp->chain[ip % (GV_WINDOW_SIZE + 1)] = comp->hash_table[h];
             comp->hash_table[h] = (uint32_t)ip;
         }
 
         if (best_len >= GV_MIN_MATCH) {
-            /* Emit literals from anchor to ip */
             size_t lit_len = ip - anchor;
 
-            /* Encode literal length */
             size_t n = encode_varint(dst + op, dst_cap - op, lit_len);
             if (n == 0) return 0;
             op += n;
 
-            /* Copy literal bytes */
             if (op + lit_len > dst_cap) return 0;
             memcpy(dst + op, src + anchor, lit_len);
             op += lit_len;
 
-            /* Encode match offset (2 bytes, little-endian) */
             if (op + 2 > dst_cap) return 0;
             dst[op++] = (uint8_t)(best_off & 0xFF);
             dst[op++] = (uint8_t)((best_off >> 8) & 0xFF);
 
-            /* Encode match length (subtract GV_MIN_MATCH to save space) */
             size_t encoded_ml = best_len - GV_MIN_MATCH;
             n = encode_varint(dst + op, dst_cap - op, encoded_ml);
             if (n == 0) return 0;
             op += n;
 
-            /* Update hash for all positions in the match for better future matching */
             for (size_t j = 1; j < best_len && ip + j + GV_MIN_MATCH <= src_len; j++) {
                 uint32_t mh = hash4(src + ip + j);
                 comp->chain[(ip + j) % (GV_WINDOW_SIZE + 1)] = comp->hash_table[mh];
@@ -242,7 +225,6 @@ static size_t compress_core(GV_Compressor *comp,
         }
     }
 
-    /* Emit remaining literals */
     size_t lit_len = src_len - anchor;
     if (lit_len > 0) {
         size_t n = encode_varint(dst + op, dst_cap - op, lit_len);
@@ -253,13 +235,11 @@ static size_t compress_core(GV_Compressor *comp,
         memcpy(dst + op, src + anchor, lit_len);
         op += lit_len;
 
-        /* Write zero offset to indicate no match follows these literals */
         if (op + 2 > dst_cap) return 0;
         dst[op++] = 0;
         dst[op++] = 0;
     }
 
-    /* Emit end-of-stream marker: literal_len=0, offset=0 */
     size_t n = encode_varint(dst + op, dst_cap - op, 0);
     if (n == 0) return 0;
     op += n;
@@ -280,17 +260,15 @@ static size_t compress_core(GV_Compressor *comp,
 static size_t decompress_core(const uint8_t *src, size_t src_len,
                               uint8_t *dst, size_t dst_cap)
 {
-    size_t ip = 0;  /* Input position */
-    size_t op = 0;  /* Output position */
+    size_t ip = 0;
+    size_t op = 0;
 
     while (ip < src_len) {
-        /* Decode literal length */
         size_t lit_len = 0;
         size_t n = decode_varint(src + ip, src_len - ip, &lit_len);
         if (n == 0) return 0;
         ip += n;
 
-        /* Copy literal bytes */
         if (lit_len > 0) {
             if (ip + lit_len > src_len) return 0;
             if (op + lit_len > dst_cap) return 0;
@@ -299,22 +277,18 @@ static size_t decompress_core(const uint8_t *src, size_t src_len,
             op += lit_len;
         }
 
-        /* Read match offset (2 bytes, little-endian) */
         if (ip + 2 > src_len) return 0;
         size_t offset = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
         ip += 2;
 
-        /* End-of-stream check: literal_len == 0 && offset == 0 */
         if (lit_len == 0 && offset == 0) {
             break;
         }
 
         if (offset == 0) {
-            /* Literals followed by no match -- continue to next block */
             continue;
         }
 
-        /* Decode match length */
         size_t match_len_encoded = 0;
         n = decode_varint(src + ip, src_len - ip, &match_len_encoded);
         if (n == 0) return 0;
@@ -322,12 +296,9 @@ static size_t decompress_core(const uint8_t *src, size_t src_len,
 
         size_t ml = match_len_encoded + GV_MIN_MATCH;
 
-        /* Validate offset and copy match */
-        if (offset > op) return 0;  /* Invalid back-reference */
+        if (offset > op) return 0;
         if (op + ml > dst_cap) return 0;
 
-        /* Copy match bytes. Use byte-by-byte copy to handle overlapping
-         * references (e.g., run-length encoding patterns). */
         size_t match_pos = op - offset;
         for (size_t i = 0; i < ml; i++) {
             dst[op + i] = dst[match_pos + i];
@@ -357,7 +328,6 @@ GV_Compressor *compression_create(const GV_CompressionConfig *config)
 
     comp->config = config ? *config : DEFAULT_CONFIG;
 
-    /* Clamp compression level to valid range */
     if (comp->config.level < 1) comp->config.level = 1;
     if (comp->config.level > 9) comp->config.level = 9;
 
@@ -384,12 +354,9 @@ size_t gv_compress(GV_Compressor *comp, const void *input, size_t input_len,
     const uint8_t *src = (const uint8_t *)input;
     uint8_t *dst = (uint8_t *)output;
 
-    /* If compression type is NONE, or the input is below the minimum size
-     * threshold, store uncompressed with a 1-byte header. */
     if (comp->config.type == GV_COMPRESS_NONE || input_len < comp->config.min_size) {
-        /* Uncompressed format: [0x00] [raw data] */
         if (output_capacity < 1 + input_len) return 0;
-        dst[0] = 0x00;  /* marker: uncompressed */
+        dst[0] = 0x00;
         memcpy(dst + 1, src, input_len);
 
         atomic_fetch_add(&comp->total_compressed, 1);
@@ -398,15 +365,13 @@ size_t gv_compress(GV_Compressor *comp, const void *input, size_t input_len,
         return 1 + input_len;
     }
 
-    /* Compressed format: [0x01] [compressed data] */
     if (output_capacity < 1) return 0;
-    dst[0] = 0x01;  /* marker: compressed */
+    dst[0] = 0x01;
 
     size_t compressed_size = compress_core(comp, src, input_len,
                                            dst + 1, output_capacity - 1);
 
     if (compressed_size == 0 || compressed_size + 1 >= input_len + 1) {
-        /* Compression did not help -- fall back to uncompressed. */
         if (output_capacity < 1 + input_len) return 0;
         dst[0] = 0x00;
         memcpy(dst + 1, src, input_len);
@@ -438,7 +403,6 @@ size_t gv_decompress(GV_Compressor *comp, const void *input, size_t input_len,
     uint8_t marker = src[0];
 
     if (marker == 0x00) {
-        /* Uncompressed: copy raw data after the marker byte */
         size_t raw_len = input_len - 1;
         if (raw_len > output_capacity) return 0;
         memcpy(dst, src + 1, raw_len);
@@ -450,7 +414,6 @@ size_t gv_decompress(GV_Compressor *comp, const void *input, size_t input_len,
     }
 
     if (marker == 0x01) {
-        /* Compressed data follows */
         size_t decompressed_size = decompress_core(src + 1, input_len - 1,
                                                     dst, output_capacity);
         if (decompressed_size == 0) return 0;
@@ -461,15 +424,12 @@ size_t gv_decompress(GV_Compressor *comp, const void *input, size_t input_len,
         return decompressed_size;
     }
 
-    /* Unknown marker byte */
     return 0;
 }
 
 size_t gv_compress_bound(const GV_Compressor *comp, size_t input_len)
 {
     (void)comp;
-    /* Worst case: 1-byte marker + input + overhead for varint lengths.
-     * Formula: input_len + input_len/255 + 16 (per specification). */
     return input_len + input_len / 255 + 16;
 }
 
@@ -483,7 +443,6 @@ int compression_get_stats(const GV_Compressor *comp, GV_CompressionStats *stats)
     stats->bytes_out          = atomic_load(&((GV_Compressor *)comp)->bytes_out);
 
     if (stats->bytes_in > 0 && stats->total_compressed > 0) {
-        /* Average ratio = total bytes out from compression / total bytes in */
         stats->avg_ratio = (double)stats->bytes_out / (double)stats->bytes_in;
     } else {
         stats->avg_ratio = 1.0;

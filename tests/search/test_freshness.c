@@ -24,15 +24,6 @@
         } \
     } while (0)
 
-/* ---------------------------------------------------------------------------
- * Helpers
- * ------------------------------------------------------------------------ */
-
-
-/* ---------------------------------------------------------------------------
- * Test: freshness_score() - basic decay math
- * ------------------------------------------------------------------------ */
-
 static int test_freshness_score_exp(void)
 {
     double half_life_ms = 1000.0;
@@ -72,42 +63,36 @@ static int test_freshness_score_linear(void)
 static int test_freshness_blend(void)
 {
     float blended = freshness_blend(0.8f, 0.6f, 0.7f, 0.3f);
-    /* 0.7*0.8 + 0.3*0.6 = 0.56 + 0.18 = 0.74 */
     ASSERT(fabsf(blended - 0.74f) < 0.001f, "blend calculation should be correct");
     return 0;
 }
 
 static int test_newer_vectors_rank_higher(void)
 {
-    /* Use simulated time for deterministic results. */
     gv_sim_time_set_mode(GV_TIME_SIM);
     gv_sim_time_reset(1700000000ULL);
 
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
 
-    /* Insert 5 "old" vectors at t=0 (same direction as query). */
     for (int i = 0; i < 5; ++i) {
         float v[4] = {1.0f, (float)i * 0.01f, 0.0f, 0.0f};
         ASSERT(db_add_vector(db, v, 4) == 0, "inserting old vector should succeed");
     }
 
-    /* Advance clock by 1 day (86400 seconds). */
     gv_sim_time_advance_sec(86400ULL);
 
-    /* Insert 5 "new" vectors at t=1day (same direction as query). */
     for (int i = 0; i < 5; ++i) {
         float v[4] = {1.0f, (float)i * 0.01f, 0.0f, 0.0f};
         ASSERT(db_add_vector(db, v, 4) == 0, "inserting new vector should succeed");
     }
 
-    /* Advance a tiny bit so now > insert time. */
     gv_sim_time_advance_ms(1);
 
     GV_FreshnessParams params = {
         .score_weight     = 0.3,
         .freshness_weight = 0.7,
-        .half_life_sec    = 43200.0, /* 12 hours */
+        .half_life_sec    = 43200.0,
         .decay_type       = GV_RANK_DECAY_EXP
     };
 
@@ -116,8 +101,6 @@ static int test_newer_vectors_rank_higher(void)
     int n = db_search_with_freshness(db, query, 10, &params, results);
     ASSERT(n == 10, "should return 10 results");
 
-    /* New vectors (index >= 5) should rank before old vectors (index < 5)
-       because freshness_weight is high. */
     int first_new_pos = -1;
     int first_old_pos = -1;
     for (int i = 0; i < n; ++i) {
@@ -129,7 +112,6 @@ static int test_newer_vectors_rank_higher(void)
     ASSERT(first_new_pos < first_old_pos,
            "new vectors should rank higher than old vectors with freshness_weight=0.7");
 
-    /* Verify scores are in descending order. */
     for (int i = 1; i < n; ++i) {
         ASSERT(results[i].final_score <= results[i-1].final_score,
                "results should be sorted by final_score descending");
@@ -140,7 +122,6 @@ static int test_newer_vectors_rank_higher(void)
     return 0;
 }
 
-/* freshness_weight=0 should behave like normal search */
 static int test_zero_freshness_weight(void)
 {
     gv_sim_time_set_mode(GV_TIME_SIM);
@@ -179,7 +160,6 @@ static int test_filtered_freshness(void)
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
 
-    /* Insert vectors with "type=A" and "type=B". */
     for (int i = 0; i < 3; ++i) {
         float v[4] = {1.0f, 0.0f, 0.0f, 0.0f};
         ASSERT(db_add_vector_with_metadata(db, v, 4, "type", "A") == 0,
@@ -212,7 +192,6 @@ static int test_filtered_freshness(void)
     return 0;
 }
 
-/* timestamp is refreshed on update */
 static int test_timestamp_refresh_on_update(void)
 {
     gv_sim_time_set_mode(GV_TIME_SIM);
@@ -227,12 +206,10 @@ static int test_timestamp_refresh_on_update(void)
     size_t off;
     uint64_t ts_before = soa_storage_seg(db->soa_storage, 0, &off)->insert_timestamps[off];
 
-    /* Advance time and update the vector. */
     gv_sim_time_advance_sec(3600ULL);
     float v2[4] = {0.9f, 0.1f, 0.0f, 0.0f};
     ASSERT(db_update_vector(db, 0, v2, 4) == 0, "update should succeed");
 
-    /* The timestamp should be newer now. */
     uint64_t ts_after = soa_storage_seg(db->soa_storage, 0, &off)->insert_timestamps[off];
     ASSERT(ts_after > ts_before, "timestamp should be refreshed after update");
 

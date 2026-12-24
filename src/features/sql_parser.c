@@ -13,9 +13,6 @@
 #include "core/memory.h"
 #include "core/utils.h"
 
-/* AST cleanup */
-
-
 /** @brief A LIMIT/OFFSET/k literal: a non-negative integer below 2^53; -1 otherwise. */
 static int sql_count_value(double v, size_t *out) {
     if (!(v >= 0.0 && v < 9007199254740992.0) || v != (double)(uint64_t)v) return -1;
@@ -75,12 +72,8 @@ void sql_stmt_free(GV_SQLStmt *s)
     gv_free(s);
 }
 
-/* Recursive descent parser */
-
-/* Forward declarations */
 static GV_SQLWhere *sql_parse_where_expr(GV_SQLTokenBuf *buf);
 
-/* parse_ann_params: query=[...], k=N, metric=cosine|euclidean|dot inside parens */
 static int sql_parse_ann_params(GV_SQLTokenBuf *buf, GV_SQLAnn *ann, int require_k)
 {
     ann->query_vector = NULL;
@@ -147,7 +140,6 @@ static int sql_parse_ann_params(GV_SQLTokenBuf *buf, GV_SQLAnn *ann, int require
     return 0;
 }
 
-/* parse_ann: ANN(query=[...], k=N, metric=cosine|euclidean|dot) */
 static int sql_parse_ann(GV_SQLTokenBuf *buf, GV_SQLAnn *ann)
 {
     if (!sql_expect(buf, GV_SQL_TOK_LPAREN)) return -1;
@@ -156,8 +148,6 @@ static int sql_parse_ann(GV_SQLTokenBuf *buf, GV_SQLAnn *ann)
     return 0;
 }
 
-/* parse_where primary: field CMP value | NOT expr | ( expr ) */
-/* Whether a token can serve as a scalar literal in a predicate value slot. */
 static int sql_tok_is_value(const GV_SQLToken *t)
 {
     return t && (t->type == GV_SQL_TOK_STRING ||
@@ -165,10 +155,9 @@ static int sql_tok_is_value(const GV_SQLToken *t)
                  t->type == GV_SQL_TOK_IDENT);
 }
 
-/* field IN (v1, v2, ...) - takes ownership of `field`. */
 static GV_SQLWhere *sql_parse_in_list(GV_SQLTokenBuf *buf, char *field)
 {
-    sql_advance(buf); /* consume IN */
+    sql_advance(buf);
     if (!sql_expect(buf, GV_SQL_TOK_LPAREN)) { gv_free(field); return NULL; }
 
     GV_SQLWhere *node = (GV_SQLWhere *)gv_calloc(1, sizeof(GV_SQLWhere));
@@ -214,10 +203,9 @@ static GV_SQLWhere *sql_parse_in_list(GV_SQLTokenBuf *buf, char *field)
     return node;
 }
 
-/* field BETWEEN low AND high - takes ownership of `field`. */
 static GV_SQLWhere *sql_parse_between(GV_SQLTokenBuf *buf, char *field)
 {
-    sql_advance(buf); /* consume BETWEEN */
+    sql_advance(buf);
     GV_SQLWhere *node = (GV_SQLWhere *)gv_calloc(1, sizeof(GV_SQLWhere));
     if (!node) { gv_free(field); return NULL; }
     node->type = GV_SQL_WHERE_CMP;
@@ -244,10 +232,9 @@ static GV_SQLWhere *sql_parse_between(GV_SQLTokenBuf *buf, char *field)
     return node;
 }
 
-/* field IS [NOT] NULL - takes ownership of `field`. */
 static GV_SQLWhere *sql_parse_is_null(GV_SQLTokenBuf *buf, char *field)
 {
-    sql_advance(buf); /* consume IS */
+    sql_advance(buf);
     int negate = 0;
     GV_SQLToken *t = sql_peek(buf);
     if (t && t->type == GV_SQL_TOK_NOT) { negate = 1; sql_advance(buf); }
@@ -263,9 +250,6 @@ static GV_SQLWhere *sql_parse_is_null(GV_SQLTokenBuf *buf, char *field)
 
 static GV_SQLWhere *sql_parse_where_primary_body(GV_SQLTokenBuf *buf);
 
-/* Recursion-depth-guarded wrapper: all WHERE recursion funnels through
- * sql_parse_where_primary (expr->and->primary, primary->NOT->primary,
- * primary->'('->expr), so guarding here bounds total stack depth. */
 static GV_SQLWhere *sql_parse_where_primary(GV_SQLTokenBuf *buf)
 {
     if (buf->depth >= GV_SQL_MAX_RECURSION_DEPTH) {
@@ -284,7 +268,6 @@ static GV_SQLWhere *sql_parse_where_primary_body(GV_SQLTokenBuf *buf)
     GV_SQLToken *tok = sql_peek(buf);
     if (!tok) return NULL;
 
-    /* NOT */
     if (tok->type == GV_SQL_TOK_NOT) {
         sql_advance(buf);
         GV_SQLWhere *child = sql_parse_where_primary(buf);
@@ -296,7 +279,6 @@ static GV_SQLWhere *sql_parse_where_primary_body(GV_SQLTokenBuf *buf)
         return node;
     }
 
-    /* Parenthesized expression */
     if (tok->type == GV_SQL_TOK_LPAREN) {
         sql_advance(buf);
         GV_SQLWhere *expr = sql_parse_where_expr(buf);
@@ -308,7 +290,6 @@ static GV_SQLWhere *sql_parse_where_primary_body(GV_SQLTokenBuf *buf)
         return expr;
     }
 
-    /* field CMP value */
     if (tok->type != GV_SQL_TOK_IDENT) return NULL;
     char *field = gv_dup_cstr(tok->text);
     if (!field) return NULL;
@@ -317,7 +298,6 @@ static GV_SQLWhere *sql_parse_where_primary_body(GV_SQLTokenBuf *buf)
     tok = sql_peek(buf);
     if (!tok) { gv_free(field); return NULL; }
 
-    /* Extended predicates: field IN (...) | field BETWEEN a AND b | field IS [NOT] NULL */
     if (tok->type == GV_SQL_TOK_IN)      return sql_parse_in_list(buf, field);
     if (tok->type == GV_SQL_TOK_BETWEEN) return sql_parse_between(buf, field);
     if (tok->type == GV_SQL_TOK_IS)      return sql_parse_is_null(buf, field);
@@ -368,7 +348,6 @@ static GV_SQLWhere *sql_parse_where_primary_body(GV_SQLTokenBuf *buf)
     return node;
 }
 
-/* parse_where AND: primary (AND primary)* */
 static GV_SQLWhere *sql_parse_where_and(GV_SQLTokenBuf *buf)
 {
     GV_SQLWhere *left = sql_parse_where_primary(buf);
@@ -388,7 +367,6 @@ static GV_SQLWhere *sql_parse_where_and(GV_SQLTokenBuf *buf)
     return left;
 }
 
-/* parse_where OR: and_expr (OR and_expr)* */
 static GV_SQLWhere *sql_parse_where_expr(GV_SQLTokenBuf *buf)
 {
     GV_SQLWhere *left = sql_parse_where_and(buf);
@@ -408,8 +386,6 @@ static GV_SQLWhere *sql_parse_where_expr(GV_SQLTokenBuf *buf)
     return left;
 }
 
-/* Parse one projection item: COUNT(*) | SUM|MIN|MAX|AVG(col) | column, with an
- * optional `AS alias`. Returns 0 on success (filling *out), -1 on syntax error. */
 static int sql_parse_proj_item(GV_SQLTokenBuf *buf, GV_SQLProjItem *out)
 {
     memset(out, 0, sizeof(*out));
@@ -454,11 +430,8 @@ static int sql_parse_proj_item(GV_SQLTokenBuf *buf, GV_SQLProjItem *out)
     return 0;
 }
 
-/* parse_select: SELECT [DISTINCT] (* | items) FROM table [ANN] [WHERE]
- * [GROUP BY cols [HAVING agg op n]] [ORDER BY ...] [LIMIT n] [OFFSET n] */
 static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
 {
-    /* SELECT already consumed */
     GV_SQLStmt *stmt = (GV_SQLStmt *)gv_calloc(1, sizeof(GV_SQLStmt));
     if (!stmt) return NULL;
     stmt->type = GV_SQL_STMT_SELECT;
@@ -466,7 +439,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
     GV_SQLToken *tok = sql_peek(buf);
     if (!tok) { sql_stmt_free(stmt); return NULL; }
 
-    /* Optional DISTINCT */
     if (tok->type == GV_SQL_TOK_DISTINCT) {
         stmt->distinct = 1;
         sql_advance(buf);
@@ -474,7 +446,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
         if (!tok) { sql_stmt_free(stmt); return NULL; }
     }
 
-    /* SELECT * | item[, item...] where item = COUNT(*)|AGG(col)|column [AS alias] */
     if (tok->type == GV_SQL_TOK_STAR) {
         sql_advance(buf);
         stmt->select_star = 1;
@@ -495,10 +466,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
             if (tok && tok->type == GV_SQL_TOK_COMMA) { sql_advance(buf); continue; }
             break;
         }
-        /* Derive back-compat fields so the existing (non-grouped) executors work:
-         *  - all plain columns  -> select_columns[]  (projection scan)
-         *  - single aggregate   -> agg_kind/agg_column (scalar-aggregate path)
-         *  - anything mixed     -> only valid with GROUP BY (grouped executor). */
         int all_plain = 1;
         for (size_t i = 0; i < stmt->proj_count; i++)
             if (stmt->proj[i].agg != GV_SQL_AGG_NONE) { all_plain = 0; break; }
@@ -520,7 +487,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
         }
     }
 
-    /* FROM table */
     if (!sql_expect(buf, GV_SQL_TOK_FROM)) { sql_stmt_free(stmt); return NULL; }
     tok = sql_peek(buf);
     if (!tok || tok->type != GV_SQL_TOK_IDENT) { sql_stmt_free(stmt); return NULL; }
@@ -528,7 +494,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
     sql_advance(buf);
     if (!stmt->table) { sql_stmt_free(stmt); return NULL; }
 
-    /* Optional ANN(...) */
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_ANN) {
         sql_advance(buf);
@@ -539,7 +504,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
         stmt->has_ann = 1;
     }
 
-    /* Optional WHERE */
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_WHERE) {
         sql_advance(buf);
@@ -547,7 +511,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
         if (!stmt->where) { sql_stmt_free(stmt); return NULL; }
     }
 
-    /* Optional GROUP BY col[, col...] [HAVING agg op number] */
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_GROUP) {
         sql_advance(buf);
@@ -572,7 +535,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
             if (tok && tok->type == GV_SQL_TOK_COMMA) { sql_advance(buf); continue; }
             break;
         }
-        /* Optional HAVING <aggregate> <cmp> <number> */
         tok = sql_peek(buf);
         if (tok && tok->type == GV_SQL_TOK_HAVING) {
             sql_advance(buf);
@@ -602,7 +564,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
         }
     }
 
-    /* Optional ORDER BY field [ASC|DESC] */
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_ORDER) {
         sql_advance(buf);
@@ -643,7 +604,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
         }
     }
 
-    /* Optional LIMIT n */
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_LIMIT) {
         sql_advance(buf);
@@ -656,7 +616,6 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
         sql_advance(buf);
     }
 
-    /* Optional OFFSET n (pagination; may appear with or without LIMIT) */
     tok = sql_peek(buf);
     if (tok && tok->type == GV_SQL_TOK_OFFSET) {
         sql_advance(buf);
@@ -672,10 +631,8 @@ static GV_SQLStmt *sql_parse_select(GV_SQLTokenBuf *buf)
     return stmt;
 }
 
-/* parse_delete: DELETE FROM table WHERE ... */
 static GV_SQLStmt *sql_parse_delete(GV_SQLTokenBuf *buf)
 {
-    /* DELETE already consumed */
     GV_SQLStmt *stmt = (GV_SQLStmt *)gv_calloc(1, sizeof(GV_SQLStmt));
     if (!stmt) return NULL;
     stmt->type = GV_SQL_STMT_DELETE;
@@ -694,10 +651,8 @@ static GV_SQLStmt *sql_parse_delete(GV_SQLTokenBuf *buf)
     return stmt;
 }
 
-/* parse_update: UPDATE table SET field=val, ... WHERE ... */
 static GV_SQLStmt *sql_parse_update(GV_SQLTokenBuf *buf)
 {
-    /* UPDATE already consumed */
     GV_SQLStmt *stmt = (GV_SQLStmt *)gv_calloc(1, sizeof(GV_SQLStmt));
     if (!stmt) return NULL;
     stmt->type = GV_SQL_STMT_UPDATE;
@@ -710,7 +665,6 @@ static GV_SQLStmt *sql_parse_update(GV_SQLTokenBuf *buf)
 
     if (!sql_expect(buf, GV_SQL_TOK_SET)) { sql_stmt_free(stmt); return NULL; }
 
-    /* Parse SET clauses: field = value [, field = value ...] */
     size_t cap = 8;
     stmt->set_clauses = (GV_SQLSetClause *)gv_calloc(cap, sizeof(GV_SQLSetClause));
     if (!stmt->set_clauses) { sql_stmt_free(stmt); return NULL; }
@@ -748,7 +702,6 @@ static GV_SQLStmt *sql_parse_update(GV_SQLTokenBuf *buf)
         stmt->set_clauses[stmt->set_count].value = value;
         stmt->set_count++;
 
-        /* Optional comma */
         if (sql_peek(buf) && sql_peek(buf)->type == GV_SQL_TOK_COMMA)
             sql_advance(buf);
         else
@@ -757,7 +710,6 @@ static GV_SQLStmt *sql_parse_update(GV_SQLTokenBuf *buf)
 
     if (stmt->set_count == 0) { sql_stmt_free(stmt); return NULL; }
 
-    /* WHERE clause (required for UPDATE) */
     if (!sql_expect(buf, GV_SQL_TOK_WHERE)) { sql_stmt_free(stmt); return NULL; }
     stmt->where = sql_parse_where_expr(buf);
     if (!stmt->where) { sql_stmt_free(stmt); return NULL; }
@@ -765,13 +717,8 @@ static GV_SQLStmt *sql_parse_update(GV_SQLTokenBuf *buf)
     return stmt;
 }
 
-/* parse_insert: INSERT INTO table [(col, ...)] VALUES (value, ...)
- * Exactly one value must be a [f,f,...] vector literal (the embedding); any
- * other positions are stored as string metadata using their column names
- * (so scalar values require a preceding column list). */
 static GV_SQLStmt *sql_parse_insert(GV_SQLTokenBuf *buf)
 {
-    /* INSERT already consumed */
     GV_SQLStmt *stmt = (GV_SQLStmt *)gv_calloc(1, sizeof(GV_SQLStmt));
     if (!stmt) return NULL;
     stmt->type = GV_SQL_STMT_INSERT;
@@ -783,7 +730,6 @@ static GV_SQLStmt *sql_parse_insert(GV_SQLTokenBuf *buf)
     if (!stmt->table) { sql_stmt_free(stmt); return NULL; }
     sql_advance(buf);
 
-    /* Optional column list */
     char **cols = NULL;
     size_t col_count = 0, col_cap = 0, meta_cap = 0;
     tok = sql_peek(buf);
@@ -817,7 +763,7 @@ static GV_SQLStmt *sql_parse_insert(GV_SQLTokenBuf *buf)
         tok = sql_peek(buf);
         if (!tok) goto fail;
         if (tok->type == GV_SQL_TOK_LBRACKET) {
-            if (stmt->insert_vector) goto fail; /* only one vector literal permitted */
+            if (stmt->insert_vector) goto fail;
             sql_advance(buf);
             float tmp[GV_SQL_MAX_QUERY_DIMS];
             size_t n = 0;
@@ -836,7 +782,7 @@ static GV_SQLStmt *sql_parse_insert(GV_SQLTokenBuf *buf)
         } else if (tok->type == GV_SQL_TOK_STRING || tok->type == GV_SQL_TOK_NUMBER ||
                    tok->type == GV_SQL_TOK_IDENT) {
             const char *cname = (vpos < col_count) ? cols[vpos] : NULL;
-            if (!cname) goto fail; /* scalar value with no column name to bind to */
+            if (!cname) goto fail;
             if (stmt->set_count >= meta_cap) {
                 size_t nc = meta_cap ? meta_cap * 2 : 4;
                 GV_SQLSetClause *t = (GV_SQLSetClause *)gv_realloc(
@@ -859,8 +805,8 @@ static GV_SQLStmt *sql_parse_insert(GV_SQLTokenBuf *buf)
         break;
     }
     if (!sql_expect(buf, GV_SQL_TOK_RPAREN)) goto fail;
-    if (col_count && vpos != col_count) goto fail; /* column/value arity mismatch */
-    if (!stmt->insert_vector) goto fail;            /* a vector literal is required */
+    if (col_count && vpos != col_count) goto fail;
+    if (!stmt->insert_vector) goto fail;
 
     for (size_t i = 0; i < col_count; i++) gv_free(cols[i]);
     gv_free(cols);
@@ -873,7 +819,6 @@ fail:
     return NULL;
 }
 
-/* Top-level parser */
 GV_SQLStmt *sql_parse(GV_SQLTokenBuf *buf)
 {
     GV_SQLToken *tok = sql_peek(buf);
@@ -899,6 +844,4 @@ GV_SQLStmt *sql_parse(GV_SQLTokenBuf *buf)
         return NULL;
     }
 }
-
-/* WHERE clause evaluator (against vector metadata) */
 

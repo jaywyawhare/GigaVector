@@ -22,7 +22,7 @@
 #include "core/scope.h"
 #include "core/utils.h"
 #include "core/numfmt.h"
-#include "core/compat.h"   /* ftruncate (Windows _chsize_s shim) */
+#include "core/compat.h"
 #include <pthread.h>
 #include <time.h>
 
@@ -58,12 +58,8 @@ struct GV_WAL {
     uint32_t index_type;
     uint32_t version;
     uint64_t gen;           /**< Checkpoint generation this log was last truncated for. */
-    size_t sync_interval;   /* fsync every N appended records (1 = every record) */
-    size_t since_sync;      /* records appended since the last fsync */
-    /* Coordinates a deferred fsync (held SHARED) against wal_truncate's
-     * fclose/reopen of `file` (held EXCLUSIVE), so a fsync that runs after its
-     * writer released the DB write lock can never touch a file pointer that a
-     * concurrent checkpoint is swapping out. */
+    size_t sync_interval;
+    size_t since_sync;
     pthread_rwlock_t sync_lock;
     pthread_mutex_t index_lock;
     uint64_t bytes;

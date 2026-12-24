@@ -4,15 +4,10 @@
 #include <stddef.h>
 #include "core/memory.h"
 
-/*
- * Indexed binary min-heap over dense node indices, ordered by a double key,
- * with O(log n) decrease-key via the pos[] back-index. Shared by the graph
- * shortest-path and centrality algorithms.
- */
 typedef struct {
-    size_t *idx;    /* heap array of dense node indices */
-    double *key;    /* key[node] = current priority of that node */
-    size_t *pos;    /* pos[node] = position in idx[], or (size_t)-1 if absent */
+    size_t *idx;
+    double *key;
+    size_t *pos;
     size_t  size;
     size_t  cap;
 } MinHeap;
@@ -85,7 +80,6 @@ static inline void mh_push(MinHeap *h, size_t node, double key) {
     mh_sift_up(h, h->size - 1);
 }
 
-/* Remove and return the min-key node index; returns (size_t)-1 when empty. */
 static inline size_t mh_pop(MinHeap *h) {
     if (h->size == 0) return (size_t)-1;
     size_t top = h->idx[0];

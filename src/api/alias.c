@@ -169,7 +169,6 @@ int alias_delete(GV_AliasManager *mgr, const char *alias_name) {
         return -1;
     }
 
-    /* Open-addressing deletion: mark empty, then rehash the cluster to fix displaced probes. */
     mgr->entries[idx].occupied = 0;
     mgr->count--;
 
@@ -199,8 +198,6 @@ int alias_exists(const GV_AliasManager *mgr, const char *alias_name) {
 
     return exists;
 }
-
-/* Atomic Swap */
 
 int alias_swap(GV_AliasManager *mgr, const char *alias_a, const char *alias_b) {
     if (!mgr || !alias_a || !alias_b) return -1;
@@ -440,7 +437,6 @@ GV_AliasManager *alias_load(const char *filepath) {
         if (read_u64(fp, &created_at) != 0) goto fail;
         if (read_u64(fp, &updated_at) != 0) goto fail;
 
-        /* Insert directly, preserving loaded timestamps rather than regenerating. */
         size_t idx = find_empty_slot(mgr, alias_buf);
         if (idx == (size_t)-1) goto fail;
 

@@ -11,8 +11,8 @@ struct GV_CompactStore {
     size_t count;
     size_t capacity;
     GV_CompactPrecision precision;
-    void   *codes;   /* uint16_t[cap*dim] (F16) or int8_t[cap*dim] (I8) */
-    float  *scales;  /* per-vector scale (I8 only; NULL for F16) */
+    void   *codes;
+    float  *scales;
 };
 
 static size_t elem_bytes(GV_CompactPrecision p) { return p == GV_COMPACT_F16 ? 2 : 1; }

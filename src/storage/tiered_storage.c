@@ -1,15 +1,3 @@
-/*
- * tiered_storage.c - Tiered hot/warm/cold storage management for GigaVector.
- *
- * Strategy:
- *   HOT:  age < hot_max_age_seconds
- *   WARM: hot_max_age_seconds <= age < warm_max_age_seconds
- *   COLD: age >= warm_max_age_seconds
- *
- * The manager keeps a per-slot insertion timestamp (microseconds since epoch).
- * Classification is performed on-demand from the current wall-clock time.
- */
-
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -215,14 +203,11 @@ GV_StorageTier tiered_storage_classify(const GV_Database *db, size_t vec_id) {
 
     uint64_t now_us = ts_now_us();
 
-    /* Phase 4 recency promotion: a vector accessed within the recency window is
-     * part of the hot working set and stays HOT regardless of insertion age. */
     if (db->access_recency_window_seconds > 0 && last_acc > 0) {
         uint64_t since_sec = (now_us > last_acc) ? (now_us - last_acc) / 1000000ULL : 0;
         if (since_sec < db->access_recency_window_seconds) return GV_TIER_HOT;
     }
 
-    /* A zero timestamp means we have no record - treat as HOT. */
     if (insert_us == 0) return GV_TIER_HOT;
 
     uint64_t age_sec = (now_us > insert_us) ? (now_us - insert_us) / 1000000ULL : 0;
@@ -237,8 +222,6 @@ GV_StorageTier tiered_storage_classify(const GV_Database *db, size_t vec_id) {
     else
         base = GV_TIER_HOT;
 
-    /* Phase 4 frequency promotion: a frequently-accessed vector is moved one
-     * tier warmer than its age alone would place it (COLD->WARM, WARM->HOT). */
     if (db->hot_min_access_count > 0 && acc_count >= db->hot_min_access_count && base != GV_TIER_HOT)
         base = (GV_StorageTier)(base - 1);
 
@@ -362,7 +345,7 @@ int gv_db_set_access_tiering_policy(GV_Database *db,
 }
 
 int gv_db_record_vector_access(GV_Database *db, size_t vec_id) {
-    if (!db || !db->tiering_enabled || !db->tiered_storage) return 0; /* no-op when disabled */
+    if (!db || !db->tiering_enabled || !db->tiered_storage) return 0;
     return tiered_storage_record_access(db->tiered_storage, vec_id, 0);
 }
 

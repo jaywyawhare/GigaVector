@@ -39,11 +39,9 @@ struct GV_ShardManager {
     size_t shard_count;
     size_t shard_cap;
 
-    /* Consistent hashing ring */
     VirtualNode *ring;
     size_t ring_size;
 
-    /* Rebalancing state */
     int rebalancing;
     double rebalance_progress;
     _Atomic uint64_t cancel_gen;
@@ -107,7 +105,6 @@ static void rebuild_ring(GV_ShardManager *mgr) {
 static uint32_t find_shard_in_ring(GV_ShardManager *mgr, uint32_t hash) {
     if (mgr->ring_size == 0) return 0;
 
-    /* Binary search for first node >= hash */
     size_t lo = 0, hi = mgr->ring_size;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
@@ -118,7 +115,6 @@ static uint32_t find_shard_in_ring(GV_ShardManager *mgr, uint32_t hash) {
         }
     }
 
-    /* Wrap around if past end */
     if (lo >= mgr->ring_size) lo = 0;
 
     return mgr->ring[lo].shard_id;
@@ -129,8 +125,6 @@ GV_ShardManager *shard_manager_create(const GV_ShardConfig *config) {
     if (!mgr) return NULL;
 
     mgr->config = config ? *config : DEFAULT_CONFIG;
-    /* Guard against a caller-supplied shard_count of 0, which would make the
-     * GV_SHARD_HASH modulo (vector_id % shard_count) a division by zero. */
     if (mgr->config.shard_count == 0) mgr->config.shard_count = 1;
 
     if (pthread_rwlock_init(&mgr->rwlock, NULL) != 0) {
@@ -233,10 +227,8 @@ int shard_for_vector(GV_ShardManager *mgr, uint64_t vector_id) {
 
     int shard_id;
     if (mgr->config.strategy == GV_SHARD_HASH) {
-        /* Simple modulo */
         shard_id = vector_id % mgr->config.shard_count;
     } else {
-        /* Consistent hashing */
         uint32_t hash = gv_fnv1a(&vector_id, sizeof(vector_id));
         shard_id = find_shard_in_ring(mgr, hash);
     }
@@ -330,7 +322,6 @@ int shard_set_state(GV_ShardManager *mgr, uint32_t shard_id, GV_ShardState state
         if (mgr->shards[i].shard_id == shard_id) {
             mgr->shards[i].state = state;
 
-            /* Rebuild ring if state changed to/from offline */
             rebuild_ring(mgr);
 
             pthread_rwlock_unlock(&mgr->rwlock);
@@ -510,14 +501,13 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
     if (active_shards == 0) {
         mgr->rebalancing = 0;
         pthread_rwlock_unlock(&mgr->rwlock);
-        return 0;  /* Nothing to rebalance */
+        return 0;
     }
 
     uint64_t target_per_shard = total_vectors / active_shards;
-    uint64_t tolerance = target_per_shard / 10;  /* 10% tolerance */
+    uint64_t tolerance = target_per_shard / 10;
     if (tolerance < 10) tolerance = 10;
 
-    /* Identify overloaded and underloaded shards */
     size_t *overloaded = gv_calloc(mgr->shard_count, sizeof(size_t));
     size_t *underloaded = gv_calloc(mgr->shard_count, sizeof(size_t));
     int64_t *excess = gv_calloc(mgr->shard_count, sizeof(int64_t));
@@ -552,7 +542,6 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
     size_t total_moves = 0;
     size_t completed_moves = 0;
 
-    /* Calculate total moves needed */
     for (size_t i = 0; i < over_count; i++) {
         if (excess[overloaded[i]] > (int64_t)tolerance) {
             total_moves += (size_t)(excess[overloaded[i]] - (int64_t)tolerance);
@@ -561,7 +550,6 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
 
     pthread_rwlock_unlock(&mgr->rwlock);
 
-    /* Perform actual migrations (outside lock for long operations) */
     int cancelled = 0;
     for (size_t o = 0; o < over_count && under_count > 0 && !cancelled; o++) {
         size_t over_idx = overloaded[o];
@@ -584,7 +572,6 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
                 to_move -= migrated;
                 completed_moves += migrated;
 
-                /* Update progress */
                 pthread_rwlock_wrlock(&mgr->rwlock);
                 if (total_moves > 0) {
                     mgr->rebalance_progress = (double)completed_moves / (double)total_moves;
@@ -594,7 +581,6 @@ int shard_rebalance_start(GV_ShardManager *mgr) {
         }
     }
 
-    /* Mark rebalancing complete */
     pthread_rwlock_wrlock(&mgr->rwlock);
     mgr->rebalancing = 0;
     if (!cancelled) mgr->rebalance_progress = 1.0;
@@ -707,8 +693,6 @@ size_t shard_merge_topk(GV_SearchResult *all, size_t total, size_t k,
         shard_topk_sift_down(all, kept, 0);
     }
     qsort(all, kept, sizeof(GV_SearchResult), shard_result_cmp);
-    /* Shallow copy transfers each kept result's owned .vector to the caller; the
-     * discarded tail is released so no candidate result leaks. */
     memcpy(out, all, kept * sizeof(GV_SearchResult));
     if (total > kept) gv_search_results_free(all + kept, total - kept);
     return kept;
@@ -730,7 +714,6 @@ int shard_search(GV_ShardManager *mgr, const float *query_data, size_t k,
         return 0;
     }
 
-    /* Each online shard can contribute up to k candidates before the merge. */
     GV_SearchResult *all =
         (GV_SearchResult *)gv_alloc(online * k * sizeof(GV_SearchResult));
     if (!all) {

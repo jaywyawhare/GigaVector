@@ -61,18 +61,12 @@ int flat_insert(void *index, GV_Vector *vector) {
     size_t vi = soa_storage_add(idx->storage, vector->data, vector->metadata);
     if (vi == (size_t)-1) return -1;
 
-    /* Storage took ownership of metadata, clear from vector to prevent double gv_free */
     vector->metadata = NULL;
     vector_destroy(vector);
     return 0;
 }
 
 
-/* Shared scan+top-k. copy_vectors=1 materialises an owned GV_Vector per result
- * (the db_search contract: caller frees via gv_search_results_free). scored
- * callers that only read id/distance (e.g. hybrid_search's dense branch) pass 0
- * to skip the per-result vector + metadata copy entirely - ~5 allocations per
- * hit saved - leaving results[i].vector = NULL. */
 static int flat_search_impl(void *index, const GV_Vector *query, size_t k,
                    GV_SearchResult *results, GV_DistanceType distance_type,
                    const char *filter_key, const char *filter_value,
@@ -95,10 +89,6 @@ static int flat_search_impl(void *index, const GV_Vector *query, size_t k,
     tmp_vec.metadata = NULL;
 
     if (idx->config.use_simd) {
-        /* Batch four candidates per distance call so the SIMD kernel runs four
-         * independent accumulators (hides FMA latency). The 4-slot buffer
-         * collects only live, filter-passing vectors, so deletions and filters
-         * are handled transparently; the tail (<4) falls back to distance(). */
         const float *qd = query->data;
         size_t bi = 0, bidx[4];
         const float *bp[4];

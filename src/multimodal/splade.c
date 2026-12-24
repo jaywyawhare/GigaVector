@@ -1,11 +1,3 @@
-/*
- * SPLADE learned-sparse text encoder.
- *
- * Bridges raw text to the (token_id, weight) entries consumed by the
- * learned-sparse index. See include/multimodal/splade.h for the two back-ends
- * (neural ONNX SPLADE, and a deterministic log(1+tf) fallback).
- */
-
 #include "multimodal/splade.h"
 
 #include <math.h>
@@ -83,7 +75,6 @@ int splade_is_neural(const GV_SpladeEncoder *enc) {
     return enc ? enc->neural : 0;
 }
 
-/* Sort entries by descending weight (then ascending token for stability). */
 static int entry_cmp_desc(const void *a, const void *b) {
     const GV_LSSparseEntry *x = (const GV_LSSparseEntry *)a;
     const GV_LSSparseEntry *y = (const GV_LSSparseEntry *)b;
@@ -94,14 +85,11 @@ static int entry_cmp_desc(const void *a, const void *b) {
     return 0;
 }
 
-/* Keep only the top_k highest-weighted entries (entries is sorted in place). */
 static void truncate_top_k(GV_LSSparseEntry *entries, size_t *count, size_t top_k) {
     if (*count <= top_k) return;
     qsort(entries, *count, sizeof(*entries), entry_cmp_desc);
     *count = top_k;
 }
-
-/* ---- deterministic fallback: log(1 + tf) over hashed vocabulary slots ---- */
 
 typedef struct { uint32_t token; float tf; int used; } FallbackSlot;
 
@@ -111,7 +99,6 @@ static int encode_fallback(GV_SpladeEncoder *enc, const char *text,
     memset(&toks, 0, sizeof(toks));
     if (tokenizer_tokenize(enc->tok, text, 0, &toks) != 0) return -1;
 
-    /* Open-addressing map token_id -> accumulated term frequency. */
     size_t cap = 1;
     while (cap < toks.count * 2 + 8) cap <<= 1;
     FallbackSlot *map = (FallbackSlot *)gv_calloc(cap, sizeof(*map));
@@ -133,7 +120,7 @@ static int encode_fallback(GV_SpladeEncoder *enc, const char *text,
     for (size_t h = 0; h < cap; h++) {
         if (!map[h].used) continue;
         entries[n].token_id = map[h].token;
-        entries[n].weight = log1pf(map[h].tf); /* SPLADE-like saturation */
+        entries[n].weight = log1pf(map[h].tf);
         n++;
     }
     gv_free(map);
@@ -144,8 +131,6 @@ static int encode_fallback(GV_SpladeEncoder *enc, const char *text,
     return 0;
 }
 
-/* ---- neural path: SPLADE term weights from an ONNX model ---- */
-
 #ifdef GV_HAVE_ONNX
 static int encode_neural(GV_SpladeEncoder *enc, const char *text,
                          GV_LSSparseEntry **out, size_t *out_count) {
@@ -153,8 +138,6 @@ static int encode_neural(GV_SpladeEncoder *enc, const char *text,
     float *weights = (float *)gv_calloc(vocab, sizeof(float));
     if (!weights) return -1;
 
-    /* A SPLADE MLM export maps a text to one vocab-sized term-weight vector
-     * (the log(1+ReLU(.)) max-pool is baked into the graph). */
     const char *texts[1] = { text };
     if (onnx_embed(enc->model, texts, 1, weights, vocab) != 0) {
         gv_free(weights);
@@ -166,7 +149,7 @@ static int encode_neural(GV_SpladeEncoder *enc, const char *text,
     size_t n = 0;
     for (size_t j = 0; j < vocab; j++) {
         float w = weights[j];
-        if (w > 0.0f) { /* ReLU: keep positive term weights only */
+        if (w > 0.0f) {
             entries[n].token_id = (uint32_t)j;
             entries[n].weight = w;
             n++;

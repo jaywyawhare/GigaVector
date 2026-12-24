@@ -4,17 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/*
- * Shared libcurl HTTP client. Replaces the per-module curl-handle, write-
- * callback and response-buffer boilerplate that previously lived in webhook,
- * sso, otlp, llm, embedding and auto_embed. Callers still build their own
- * URLs, bodies, auth headers and response parsers; only the transport is here.
- *
- * Compiled with -DHAVE_CURL the request is performed with libcurl; otherwise
- * every request fails with GV_HTTP_ERR_NO_CURL (the stub path). All response
- * memory is gv_alloc'd and must be released with gv_free.
- */
-
 #ifdef __cplusplus
 extern "C" {
 #endif

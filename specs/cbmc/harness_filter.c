@@ -1,15 +1,3 @@
-/*
- * CBMC harness: filter expression parsing and evaluation
- * (src/search/filter.c, src/search/filter_ops.c).
- *
- * `filter_parse` takes attacker-controlled text; `filter_eval` then runs it
- * against a vector. Two properties: parsing arbitrary text is memory-safe, and
- * evaluation is TOTAL -- it returns a definite yes/no for every parsed filter
- * rather than reading past the metadata list.
-  *
- * CBMC-SOURCES: src/search/filter.c src/search/filter_ops.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 8
-*/
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -49,12 +37,12 @@ int main(void) {
     char expr[EXPR_BOUND];
     for (size_t i = 0; i < EXPR_BOUND - 1; i++) {
         expr[i] = (char)nondet_uchar();
-        ASSUME(expr[i] != 0);            /* keep the string at full length */
+        ASSUME(expr[i] != 0);
     }
     expr[len] = '\0';
 
     GV_Filter *f = filter_parse(expr);
-    if (!f) return 0;                    /* rejecting malformed input is correct */
+    if (!f) return 0;
 
     float data[DIM];
     for (unsigned i = 0; i < DIM; i++) data[i] = nondet_float();
@@ -63,13 +51,11 @@ int main(void) {
     memset(&v, 0, sizeof(v));
     v.data = data;
     v.dimension = DIM;
-    v.metadata = NULL;                   /* the empty-metadata edge case */
+    v.metadata = NULL;
 
-    /* Evaluation is total: a definite decision, never an out-of-range value. */
     int r = filter_eval(f, &v);
     assert(r == 0 || r == 1 || r == -1);
 
-    /* Evaluation is deterministic -- same filter, same vector, same answer. */
     assert(filter_eval(f, &v) == r);
 
     filter_destroy(f);

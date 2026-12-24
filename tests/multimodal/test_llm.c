@@ -150,7 +150,7 @@ void test_llm_api_call_openai(void) {
 void test_llm_create_invalid_api_key(void) {
     GV_LLMConfig config = {
         .provider = GV_LLM_PROVIDER_OPENAI,
-        .api_key = "invalid-key",  // Too short and wrong format
+        .api_key = "invalid-key",
         .model = "gpt-4o-mini",
         .base_url = NULL,
         .temperature = 0.7,
@@ -172,7 +172,7 @@ void test_llm_create_invalid_url(void) {
         .provider = GV_LLM_PROVIDER_OPENAI,
         .api_key = "sk-test123456789012345678901234567890",
         .model = "gpt-4o-mini",
-        .base_url = "not-a-valid-url",  // Invalid URL
+        .base_url = "not-a-valid-url",
         .temperature = 0.7,
         .max_tokens = 2000,
         .timeout_seconds = 30,
@@ -190,9 +190,9 @@ void test_llm_create_invalid_url(void) {
 void test_custom_requires_base_url(void) {
     GV_LLMConfig config = {
         .provider = GV_LLM_PROVIDER_CUSTOM,
-        .api_key = "test123456789012345678901234567890123456",  // 32+ chars
+        .api_key = "test123456789012345678901234567890123456",
         .model = "gpt-4",
-        .base_url = NULL,  // Missing - should fail
+        .base_url = NULL,
         .temperature = 0.7,
         .max_tokens = 2000,
         .timeout_seconds = 30,
@@ -216,7 +216,7 @@ void test_error_strings(void) {
         llm_error_string(GV_LLM_ERROR_NETWORK),
         llm_error_string(GV_LLM_ERROR_TIMEOUT),
         llm_error_string(GV_LLM_ERROR_PARSE_FAILED),
-        llm_error_string(999)  // Unknown error
+        llm_error_string(999)
     };
     
     for (int i = 0; i < 8; i++) {
@@ -251,7 +251,7 @@ void test_anthropic_api_key(void) {
         llm_destroy(llm);
     }
     
-    config.api_key = "sk-test123";  // Wrong prefix
+    config.api_key = "sk-test123";
     llm = llm_create(&config);
     if (llm == NULL) {
     } else {
@@ -268,7 +268,7 @@ void test_llm_api_call_anthropic(void) {
     GV_LLMConfig config = {
         .provider = GV_LLM_PROVIDER_ANTHROPIC,
         .api_key = (char *)api_key,
-        .model = "claude-3-haiku-20240307",  // Valid Anthropic model
+        .model = "claude-3-haiku-20240307",
         .base_url = NULL,
         .temperature = 0.7,
         .max_tokens = 100,
@@ -311,8 +311,8 @@ void test_llm_api_call_gemini(void) {
     GV_LLMConfig config = {
         .provider = GV_LLM_PROVIDER_GOOGLE,
         .api_key = (char *)api_key,
-        .model = "gemini-2.5-flash",  // Available model that supports generateContent
-        .base_url = NULL,  // Will use default Gemini endpoint
+        .model = "gemini-2.5-flash",
+        .base_url = NULL,
         .temperature = 0.7,
         .max_tokens = 100,
         .timeout_seconds = 30,

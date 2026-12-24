@@ -13,7 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* Guards g_hook, g_ctx, and g_max_level. */
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_log_once = PTHREAD_ONCE_INIT;
 
@@ -21,7 +20,6 @@ static GV_LogHook g_hook = NULL;
 static void *g_ctx = NULL;
 static int g_max_level = GV_LOG_ERROR;
 
-/* Built-in stderr sink, installed only when GV_LOG_STDERR is set. */
 static const char *level_name(int level) {
     switch (level) {
         case GV_LOG_ERROR: return "ERROR";
@@ -40,10 +38,6 @@ static void gv_log_stderr_sink(int level, const char *file, int line,
     fflush(stderr);
 }
 
-/* One-time initialization: honor GV_LOG_LEVEL and GV_LOG_STDERR. Runs under
- * pthread_once, so it executes exactly once regardless of concurrent callers.
- * We take the mutex here too so the visibility of the writes is consistent with
- * the rest of the accessors. */
 static void gv_log_init_once(void) {
     int level = GV_LOG_ERROR;
     const char *lvl_env = getenv("GV_LOG_LEVEL");
@@ -93,8 +87,6 @@ void gv_log_set_level(int max_level) {
 void gv_log_emit(int level, const char *file, int line, const char *fmt, ...) {
     pthread_once(&g_log_once, gv_log_init_once);
 
-    /* Snapshot the hook/level under the lock, then release before formatting
-     * and invoking the hook so we never hold the lock across user code. */
     pthread_mutex_lock(&g_log_mutex);
     GV_LogHook hook = g_hook;
     void *ctx = g_ctx;
@@ -102,7 +94,7 @@ void gv_log_emit(int level, const char *file, int line, const char *fmt, ...) {
     pthread_mutex_unlock(&g_log_mutex);
 
     if (hook == NULL) {
-        return; /* No sink installed: stay silent (tests must stay quiet). */
+        return;
     }
     if (level > max_level) {
         return;
@@ -111,13 +103,11 @@ void gv_log_emit(int level, const char *file, int line, const char *fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    /* Assign through a variable so a NULL fmt doesn't pass the string literal
-     * "" directly to vsnprintf (which trips -Wformat-zero-length). */
     const char *safe_fmt = fmt != NULL ? fmt : "";
     int n = vsnprintf(buf, sizeof(buf), safe_fmt, ap);
     va_end(ap);
     if (n < 0) {
-        buf[0] = '\0'; /* Encoding error: emit an empty message rather than junk. */
+        buf[0] = '\0';
     }
 
     hook(level, file, line, buf, ctx);

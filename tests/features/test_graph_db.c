@@ -114,7 +114,6 @@ static int test_remove_node(void) {
     ASSERT(graph_node_count(g) == 2, "2 nodes before remove");
     ASSERT(graph_edge_count(g) == 1, "1 edge before remove");
 
-    /* Remove node should cascade-delete edges */
     ASSERT(graph_remove_node(g, n1) == 0, "remove node");
     ASSERT(graph_node_count(g) == 1, "1 node after remove");
     ASSERT(graph_edge_count(g) == 0, "0 edges after cascade remove");
@@ -207,10 +206,6 @@ static int test_remove_edge(void) {
 }
 
 static int test_bfs_dfs(void) {
-    /*  1 -> 2 -> 3 -> 4
-     *  |         ^
-     *  +-> 5 ----+
-     */
     GV_GraphDB *g = graph_create(NULL);
     uint64_t n1 = graph_add_node(g, "N");
     uint64_t n2 = graph_add_node(g, "N");
@@ -240,10 +235,6 @@ static int test_bfs_dfs(void) {
 }
 
 static int test_shortest_path(void) {
-    /*  1 --1.0--> 2 --1.0--> 4
-     *  |                      ^
-     *  +--5.0--> 3 --1.0-----+
-     */
     GV_GraphDB *g = graph_create(NULL);
     uint64_t n1 = graph_add_node(g, "N");
     uint64_t n2 = graph_add_node(g, "N");
@@ -292,7 +283,6 @@ static int test_degree(void) {
 }
 
 static int test_pagerank(void) {
-    /* Simple 3-node graph: 1 -> 2 -> 3, 3 -> 1 */
     GV_GraphDB *g = graph_create(NULL);
     uint64_t n1 = graph_add_node(g, "N");
     uint64_t n2 = graph_add_node(g, "N");
@@ -306,7 +296,6 @@ static int test_pagerank(void) {
     float pr2 = graph_pagerank(g, n2, 50, 0.85f);
     float pr3 = graph_pagerank(g, n3, 50, 0.85f);
 
-    /* Symmetric cycle: all should have equal PageRank ~0.333 */
     ASSERT(pr1 > 0.3f && pr1 < 0.4f, "pr1 ~0.333");
     ASSERT(pr2 > 0.3f && pr2 < 0.4f, "pr2 ~0.333");
     float sum = pr1 + pr2 + pr3;
@@ -325,7 +314,6 @@ static int test_connected_components(void) {
 
     graph_add_edge(g, a, b, "R", 1.0f);
     graph_add_edge(g, c, d, "R", 1.0f);
-    /* Two disconnected components: {a,b} and {c,d} */
 
     uint64_t comps[4];
     int n = graph_connected_components(g, comps, 4);
@@ -336,7 +324,6 @@ static int test_connected_components(void) {
 }
 
 static int test_clustering_coefficient(void) {
-    /* Triangle: a-b, b-c, a-c => cc = 1.0 */
     GV_GraphDB *g = graph_create(NULL);
     uint64_t a = graph_add_node(g, "A");
     uint64_t b = graph_add_node(g, "B");
@@ -349,10 +336,8 @@ static int test_clustering_coefficient(void) {
     float cc = graph_clustering_coefficient(g, a);
     ASSERT(cc > 0.95f, "full triangle clustering = 1.0");
 
-    /* Star: a->b, a->c, a->d (no edges among b,c,d) => cc = 0 */
     uint64_t d = graph_add_node(g, "D");
     graph_add_edge(g, a, d, "R", 1.0f);
-    /* b,c,d have one edge among them (b->c), 3 possible => 1/3 */
 
     graph_destroy(g);
     return 0;

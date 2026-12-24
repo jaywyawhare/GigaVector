@@ -96,7 +96,6 @@ int gv_db_save(const GV_Database *db, const char *filepath) {
   return db_save(db, filepath);
 }
 
-/* ---- transactions (MVCC) ---- */
 GV_DBTxn *gv_db_begin(GV_Database *db) { return db_begin(db); }
 int gv_db_txn_add_vector(GV_DBTxn *txn, const float *data, size_t dimension) {
   return db_txn_add_vector(txn, data, dimension);
@@ -110,14 +109,12 @@ int gv_db_commit(GV_DBTxn *txn) { return db_commit(txn); }
 int gv_db_rollback(GV_DBTxn *txn) { return db_rollback(txn); }
 uint64_t gv_db_txn_gc(GV_Database *db, uint64_t safe_below) { return db_txn_gc(db, safe_below); }
 
-/* ---- WiscKey value store (db-level opt-in KV separation) ---- */
 int gv_db_value_store_enable(GV_Database *db, const char *path) { return db_value_store_enable(db, path); }
 int gv_db_value_store_put(GV_Database *db, uint64_t key, const void *value, size_t len) { return db_value_store_put(db, key, value, len); }
 int gv_db_value_store_get(GV_Database *db, uint64_t key, void **value_out, size_t *len_out) { return db_value_store_get(db, key, value_out, len_out); }
 int gv_db_value_store_delete(GV_Database *db, uint64_t key) { return db_value_store_delete(db, key); }
 int gv_db_value_store_gc(GV_Database *db) { return db_value_store_gc(db); }
 
-/* ---- warm-up + recall eval + bulk import ---- */
 int gv_db_warmup(GV_Database *db) { return db_warmup(db); }
 double gv_db_evaluate_recall(const GV_Database *db, const float *queries, size_t nq,
                              size_t dim, size_t k, GV_DistanceType metric) {
@@ -2044,11 +2041,6 @@ int gv_graph_save(const GV_GraphDB *g, const char *path) {
   return graph_save(g, path);
 }
 
-/* =========================================================================
- * Python-ABI forwarder wrappers (audit section B): thin gv_* shims for
- * feature modules whose _ffi.py declarations previously had no C symbol.
- * ========================================================================= */
-
 GV_GeoIndex *gv_geo_create(void) { return geo_create(); }
 void gv_geo_destroy(GV_GeoIndex *index) { geo_destroy(index); }
 int gv_geo_insert(GV_GeoIndex *index, size_t point_index, double lat, double lng) { return geo_insert(index, point_index, lat, lng); }
@@ -2091,8 +2083,6 @@ void gv_dedup_clear(GV_DedupIndex *dedup) { dedup_clear(dedup); }
 GV_CondManager *gv_cond_create(void *db) { return cond_create(db); }
 void gv_cond_destroy(GV_CondManager *mgr) { cond_destroy(mgr); }
 uint64_t gv_cond_get_version(const GV_CondManager *mgr, size_t index) { return cond_get_version(mgr, index); }
-/* Forwarders for the conditional-write API. cond_* return the GV_ConditionalResult
- * enum; the Python layer treats it as int (the enum's underlying type). */
 int gv_cond_update_vector(GV_CondManager *mgr, size_t index, const float *new_data, size_t dimension,
                           const GV_Condition *conditions, size_t condition_count) {
     return (int)cond_update_vector(mgr, index, new_data, dimension, conditions, condition_count);
@@ -2232,9 +2222,6 @@ int gv_cypher_execute(GV_CypherEngine *eng, const char *query, GV_CypherResult *
 void gv_cypher_free_result(GV_CypherResult *result) { cypher_free_result(result); }
 const char *gv_cypher_last_error(const GV_CypherEngine *eng) { return cypher_last_error(eng); }
 
-/* DiskANN forwarders - the Python DiskANNIndex binding calls these gv_-prefixed
- * symbols (declared in _ffi.py) but only the unprefixed diskann_* functions
- * existed, so every DiskANNIndex construction failed with an undefined symbol. */
 void gv_diskann_config_init(GV_DiskANNConfig *config) { diskann_config_init(config); }
 GV_DiskANNIndex *gv_diskann_create(size_t dimension, const GV_DiskANNConfig *config) { return diskann_create(dimension, config); }
 void gv_diskann_destroy(GV_DiskANNIndex *index) { diskann_destroy(index); }
@@ -2247,7 +2234,6 @@ int gv_diskann_save(const GV_DiskANNIndex *index, const char *filepath) { return
 GV_DiskANNIndex *gv_diskann_load(const char *filepath, const GV_DiskANNConfig *config) { return diskann_load(filepath, config); }
 size_t gv_diskann_count(const GV_DiskANNIndex *index) { return diskann_count(index); }
 
-/* --- Collection aliases: gv_-prefixed wrappers the CFFI layer resolves. --- */
 GV_AliasManager *gv_alias_manager_create(void) { return alias_manager_create(); }
 void gv_alias_manager_destroy(GV_AliasManager *mgr) { alias_manager_destroy(mgr); }
 int gv_alias_create(GV_AliasManager *mgr, const char *alias_name, const char *collection_name) { return alias_create(mgr, alias_name, collection_name); }
@@ -2263,11 +2249,6 @@ size_t gv_alias_count(const GV_AliasManager *mgr) { return alias_count(mgr); }
 int gv_alias_save(const GV_AliasManager *mgr, const char *filepath) { return alias_save(mgr, filepath); }
 GV_AliasManager *gv_alias_load(const char *filepath) { return alias_load(filepath); }
 
-/* ===== Auto-generated gv_* CFFI forwarding wrappers =====
- * The high-level Python layer (CFFI) resolves gv_-prefixed symbols, but many
- * subsystems only exported their unprefixed C names, so those Python classes
- * failed at call time with undefined-symbol errors. These one-line forwarders
- * expose the gv_ names the bindings expect. */
 #include "admin/cache.h"
 #include "admin/sso.h"
 #include "api/schema.h"

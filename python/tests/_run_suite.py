@@ -15,9 +15,6 @@ import sys
 import threading
 import unittest
 
-# Dump all thread stacks and exit non-zero if the suite runs longer than this.
-# Kept under the CI step's own timeout so we capture the stack before the job is
-# killed. Override with GV_TEST_WATCHDOG_SECONDS.
 _WATCHDOG = int(os.environ.get("GV_TEST_WATCHDOG_SECONDS", "480"))
 _SHUTDOWN_WATCHDOG = 60
 
@@ -33,8 +30,6 @@ def main() -> int:
         result = runner.run(suite)
         return 0 if result.wasSuccessful() else 1
     finally:
-        # Disarm the watchdog so its pending timer does not perturb interpreter
-        # shutdown (on Windows an armed exit=True timer leaves a non-zero code).
         faulthandler.cancel_dump_traceback_later()
 
 

@@ -72,7 +72,6 @@ static int test_quant_encode_decode_roundtrip(void) {
     rc = quant_decode(cb, codes, DIM, decoded);
     ASSERT(rc == 0, "quant_decode failed");
 
-    /* 8-bit should be within ~5% accuracy per dimension */
     for (size_t i = 0; i < DIM; i++) {
         float diff = fabsf(data[i] - decoded[i]);
         ASSERT(diff < 0.5f, "decoded value deviates too much from original");
@@ -155,7 +154,6 @@ static int test_quant_binary_mode(void) {
     ASSERT(cb != NULL, "training failed for binary mode");
 
     size_t code_sz = quant_code_size(cb, DIM);
-    /* Binary: 1 bit per dim -> 2 bytes for 16 dims */
     ASSERT(code_sz > 0, "binary code size should be > 0");
 
     uint8_t *codes = (uint8_t *)gv_alloc(code_sz);
@@ -181,7 +179,6 @@ static int test_quant_memory_ratio(void) {
     ASSERT(cb != NULL, "training failed");
 
     float ratio = quant_memory_ratio(cb, DIM);
-    /* 8-bit quantization of float32 -> ratio should be ~4.0 */
     ASSERT(ratio >= 1.0f, "memory ratio should be >= 1.0");
 
     quant_codebook_destroy(cb);

@@ -122,7 +122,6 @@ GV_HttpResult gv_http_perform(const GV_HttpRequest *request, GV_HttpResponse *re
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     }
 
-    /* Secure default: verify certificates unless the caller opts out. */
     if (request->verify_tls) {
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
@@ -131,7 +130,6 @@ GV_HttpResult gv_http_perform(const GV_HttpRequest *request, GV_HttpResponse *re
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     }
 
-    /* NOSIGNAL keeps timeouts thread-safe; webhook delivers from a thread pool. */
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
     long retry_after_ms = -1;
@@ -175,8 +173,6 @@ GV_HttpResult gv_http_perform(const GV_HttpRequest *request, GV_HttpResponse *re
     response->status = http_code;
     response->retry_after_ms = retry_after_ms;
     if (!request->discard_body) {
-        /* Guarantee a valid NUL-terminated buffer even for an empty body so
-         * callers can strstr/parse the result without a NULL check. */
         if (!accum.data) {
             accum.data = (char *)gv_alloc(1);
             if (!accum.data) return GV_HTTP_ERR_MEMORY;

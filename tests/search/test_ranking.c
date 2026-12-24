@@ -25,7 +25,6 @@ static int test_parse_weighted_expression(void) {
         {"popularity", 100.0}
     };
     double result = rank_expr_eval(expr, 0.5f, signals, 1);
-    /* 0.7 * 0.5 + 0.3 * 100.0 = 0.35 + 30.0 = 30.35 */
     ASSERT(fabs(result - 30.35) < 0.1, "weighted expression should compute correctly");
 
     rank_expr_destroy(expr);
@@ -47,11 +46,10 @@ static int test_create_weighted(void) {
     ASSERT(expr != NULL, "create_weighted should succeed");
 
     GV_RankSignal signals[] = {
-        {"_score", 0.0},      /* will be overridden by vector_score */
+        {"_score", 0.0},
         {"freshness", 0.8},
     };
     double result = rank_expr_eval(expr, 1.0f, signals, 2);
-    /* 0.6 * 1.0 + 0.4 * 0.8 = 0.6 + 0.32 = 0.92 */
     ASSERT(fabs(result - 0.92) < 0.1, "weighted sum should be approximately correct");
 
     rank_expr_destroy(expr);
@@ -81,7 +79,6 @@ static int test_eval_multiple_signals(void) {
         {"rating", 4.5},
     };
     double result = rank_expr_eval(expr, 0.5f, signals, 2);
-    /* 0.5 + 10.0 + 4.5 = 15.0 */
     ASSERT(fabs(result - 15.0) < 0.1, "sum of signals should be correct");
 
     rank_expr_destroy(expr);

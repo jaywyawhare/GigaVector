@@ -160,13 +160,11 @@ static int test_webhook_event_mask_filter(void) {
     GV_Event event;
     memset(&event, 0, sizeof(event));
 
-    /* Fire a DELETE event -- should not trigger callback */
     event.event_type = GV_EVENT_DELETE;
     event.vector_index = 10;
     event.timestamp = 3000;
     webhook_fire(mgr, &event);
 
-    /* Fire an INSERT event -- should trigger callback */
     event.event_type = GV_EVENT_INSERT;
     event.vector_index = 20;
     event.timestamp = 3001;

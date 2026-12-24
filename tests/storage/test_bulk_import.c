@@ -1,4 +1,3 @@
-/* Bulk import from CSV and JSONL, including malformed-row accounting. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "storage/database.h"
@@ -25,7 +24,7 @@ int main(void) {
     fputs("b,0,1,0,0\n", f);
     fputs("c,0,0,1,0\n", f);
     fputs("# comment line\n", f);
-    fputs("bad,1,2\n", f);            /* wrong dimension -> error */
+    fputs("bad,1,2\n", f);
     fclose(f);
 
     GV_ImportReport r;
@@ -37,9 +36,9 @@ int main(void) {
     FILE *j = fopen(jsonl_path, "w");
     fputs("{\"id\":\"d\",\"vector\":[0,0,0,1],\"metadata\":{\"cat\":\"x\"}}\n", j);
     fputs("{\"vector\":[1,1,0,0]}\n", j);
-    fputs("\n", j);                    /* blank -> skipped */
-    fputs("{\"vector\":[1,2]}\n", j);  /* wrong dim -> error */
-    fputs("not json\n", j);            /* parse error */
+    fputs("\n", j);
+    fputs("{\"vector\":[1,2]}\n", j);
+    fputs("not json\n", j);
     fclose(j);
 
     GV_ImportReport r2;
@@ -47,7 +46,6 @@ int main(void) {
     ASSERT(r2.imported == 2 && r2.skipped == 1 && r2.errors == 2, "jsonl counts (2/1/2)");
     ASSERT(db_get_index_by_id(db, "d", &idx) == 0, "jsonl id 'd' resolvable");
 
-    /* bad args */
     ASSERT(db_import_csv(NULL, csv_path, ',', 1, 0, &r) == -1, "null db -> -1");
     ASSERT(db_import_csv(db, nope_path, ',', 1, 0, &r) == -1, "missing file -> -1");
 

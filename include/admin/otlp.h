@@ -18,7 +18,6 @@ extern "C" {
  * HTTP delivery requires libcurl (compiled in when HAVE_CURL is defined).
  */
 
-/* Forward declaration for GV_Database to avoid circular include. */
 struct GV_Database;
 
 /**

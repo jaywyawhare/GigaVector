@@ -68,7 +68,7 @@ typedef struct {
 struct GV_CDCStream {
     CDCRingEntry *ring;
     size_t ring_size;
-    size_t head;                    /* next write position */
+    size_t head;
     uint64_t next_sequence;         /**< Next sequence to become visible. */
     uint64_t next_reserve;          /**< Next sequence handed out by cdc_reserve. */
     CDCEventList pending;           /**< Reserved events waiting for earlier sequences, sorted. */
@@ -123,7 +123,7 @@ GV_CDCStream *cdc_create(const GV_CDCConfig *config) {
 
     stream->ring_size           = cfg.ring_buffer_size;
     stream->head                = 0;
-    stream->next_sequence       = 1; /* sequences start at 1 */
+    stream->next_sequence       = 1;
     stream->next_reserve        = 1;
     stream->persist_to_file     = cfg.persist_to_file;
     stream->include_vector_data = cfg.include_vector_data;
@@ -380,7 +380,7 @@ int cdc_subscribe(GV_CDCStream *stream, uint32_t event_mask,
     sub->in_use     = 1;
 
     pthread_mutex_unlock(&stream->mutex);
-    return slot; /* subscriber_id */
+    return slot;
 }
 
 int cdc_unsubscribe(GV_CDCStream *stream, int subscriber_id) {
@@ -408,19 +408,8 @@ int cdc_poll(GV_CDCStream *stream, GV_CDCCursor *cursor,
 
     int count = 0;
 
-    /*
-     * Walk the ring buffer looking for entries whose sequence number is
-     * >= cursor->sequence_number.  Because the buffer is circular and
-     * entries are written in order, we scan all slots and collect those
-     * in range.  We cap the result at max_events.
-     *
-     * The oldest reachable sequence in the ring is:
-     *   next_sequence - min(next_sequence - 1, ring_size)
-     * If the cursor is behind that, we clamp it forward.
-     */
-    uint64_t newest_seq = stream->next_sequence - 1; /* last written */
+    uint64_t newest_seq = stream->next_sequence - 1;
     if (newest_seq == 0) {
-        /* Nothing published yet */
         pthread_mutex_unlock(&stream->mutex);
         return 0;
     }
@@ -431,20 +420,13 @@ int cdc_poll(GV_CDCStream *stream, GV_CDCCursor *cursor,
                          : stream->ring_size;
     uint64_t oldest_seq = total_written - available + 1;
 
-    /* Clamp cursor to oldest available */
     if (cursor->sequence_number < oldest_seq) {
         cursor->sequence_number = oldest_seq;
     }
 
-    /* Iterate from cursor forward */
     for (uint64_t seq = cursor->sequence_number;
          seq <= newest_seq && (size_t)count < max_events;
          seq++) {
-        /*
-         * Map sequence number to ring index.  Sequences start at 1 and
-         * advance with each publish; the ring slot for a given sequence
-         * is (seq - 1) % ring_size.
-         */
         size_t idx = (size_t)((seq - 1) % stream->ring_size);
         CDCRingEntry *entry = &stream->ring[idx];
 
@@ -459,17 +441,6 @@ int cdc_poll(GV_CDCStream *stream, GV_CDCCursor *cursor,
         out->vector_data     = NULL;
         out->metadata_json   = NULL;
 
-        /*
-         * Deep-copy the vector data and metadata out of the ring slot so the
-         * caller owns them. The ring slot's buffers may be freed/overwritten
-         * by a later cdc_publish() once we release the lock; returning the
-         * borrowed pointers would be a use-after-free for the consumer.
-         * The caller must release these with cdc_free_events().
-         *
-         * On allocation failure we stop copying and return the events
-         * gathered so far (leaving the cursor advanced only past those),
-         * rather than handing back a torn/borrowed event.
-         */
         if (entry->vector_data && entry->dimension > 0) {
             size_t nbytes = entry->dimension * sizeof(float);
             float *vcopy = gv_alloc(nbytes);
@@ -480,7 +451,6 @@ int cdc_poll(GV_CDCStream *stream, GV_CDCCursor *cursor,
         if (entry->metadata_json) {
             char *mcopy = gv_dup_cstr(entry->metadata_json);
             if (!mcopy) {
-                /* Roll back the partial vector_data copy for this event. */
                 gv_free((void *)out->vector_data);
                 out->vector_data = NULL;
                 break;
@@ -490,7 +460,6 @@ int cdc_poll(GV_CDCStream *stream, GV_CDCCursor *cursor,
         count++;
     }
 
-    /* Advance cursor past the last returned event */
     if (count > 0) {
         cursor->sequence_number = events[count - 1].sequence_number + 1;
     }
@@ -502,12 +471,6 @@ int cdc_poll(GV_CDCStream *stream, GV_CDCCursor *cursor,
 void cdc_free_events(GV_CDCEvent *events, size_t count) {
     if (!events) return;
     for (size_t i = 0; i < count; i++) {
-        /*
-         * cdc_poll() deep-copies these buffers with gv_alloc/gv_dup_cstr and
-         * hands ownership to the caller. Free them and clear the pointers so
-         * a double free via a second call is harmless. The fields are const
-         * in the public struct, so cast away const to free.
-         */
         gv_free((void *)events[i].vector_data);
         gv_free((void *)events[i].metadata_json);
         events[i].vector_data   = NULL;
@@ -622,34 +585,26 @@ static int store_event(CDCRingEntry *dst, const GV_CDCEvent *src,
  */
 static void persist_event(GV_CDCStream *stream, const GV_CDCEvent *entry) {
     if (!stream->log_fp || !entry) return;
-    /* Respect maximum log size */
     if (stream->log_bytes_written >= stream->max_log_size_bytes) return;
 
     FILE *fp = stream->log_fp;
     size_t written = 0;
 
-    /* seq_number: 8 */
     if (write_u64(fp, entry->sequence_number) == 0) written += 8;
 
-    /* type: 4 */
     if (write_u32(fp, (uint32_t)entry->type) == 0) written += 4;
 
-    /* index: 8 */
     if (write_u64(fp, (uint64_t)entry->vector_index) == 0) written += 8;
 
-    /* timestamp: 8 */
     if (write_u64(fp, entry->timestamp) == 0) written += 8;
 
-    /* dim: 8 */
     if (write_u64(fp, (uint64_t)entry->dimension) == 0) written += 8;
 
-    /* vector_data: dim * 4 */
     if (entry->vector_data && entry->dimension > 0) {
         if (write_floats(fp, entry->vector_data, entry->dimension) == 0)
             written += entry->dimension * sizeof(float);
     }
 
-    /* metadata_len: 4, metadata: N */
     uint32_t meta_len = 0;
     if (entry->metadata_json) {
         meta_len = (uint32_t)strlen(entry->metadata_json);

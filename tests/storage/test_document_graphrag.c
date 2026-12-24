@@ -1,6 +1,3 @@
-/* GraphRAG entity-neighbour expansion: a chunk with NO lexical overlap with
- * the query must still surface (and outrank an unrelated chunk) when its
- * entities are KG-adjacent to the entities of the top-matching chunk. */
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -30,14 +27,12 @@ static int embed_fn(void *ctx, const char **texts, size_t n, size_t dim, float *
     return 0;
 }
 
-/* Three documents, three disjoint keyword sets, one connected entity graph. */
 static int triples_fn(void *ctx, const char *chunk, GV_ExtractedTriple *out, size_t max) {
     (void)ctx; (void)max;
     int n = 0;
     if (strcasestr(chunk, "invent"))
         out[n++] = (GV_ExtractedTriple){"Alan Turing","Person","invented","Turing Machine","Concept"};
     if (strcasestr(chunk, "codebreak")) {
-        /* links docB's entities to the seed entity - no shared keywords */
         out[n++] = (GV_ExtractedTriple){"Alan Turing","Person","worked_at","Bletchley Park","Place"};
     }
     if (strcasestr(chunk, "weather"))
@@ -49,9 +44,9 @@ static int facts_fn(void *ctx, const char *chunk, char **out, size_t max) {
     return 0;
 }
 
-static const char *DOC_A = "Alan Turing did invent the machine";   /* matches query   */
-static const char *DOC_B = "codebreaking at bletchley park ww2";   /* KG-connected    */
-static const char *DOC_C = "sunny weather helps the harvest";      /* unrelated       */
+static const char *DOC_A = "Alan Turing did invent the machine";
+static const char *DOC_B = "codebreaking at bletchley park ww2";
+static const char *DOC_C = "sunny weather helps the harvest";
 
 int main(void) {
     const size_t D = 8;
@@ -78,14 +73,11 @@ int main(void) {
     int rc = gv_search_document(db, kg, NULL, "turing invent", q, 3, &res, &nres);
     ASSERT(rc == 0 && nres >= 2, "search returns results");
 
-    /* sanity: A is the direct match and carries its triple */
-    /* chunk_id is a fixed char[64], never NULL, so only the content check matters. */
     ASSERT(strstr(res[0].chunk_id, "docA") != NULL,
            "docA ranks first (direct match)");
     ASSERT(res[0].graph_neighbor_hits > 0 || res[0].triplet_hit_count > 0,
            "docA has graph signal");
 
-    /* the point of the test: B must outrank C purely on KG adjacency */
     const GV_EnrichedResult *eb = NULL, *ec = NULL;
     for (size_t i = 0; i < nres; i++) {
         if (strstr(res[i].chunk_id, "docB")) eb = &res[i];

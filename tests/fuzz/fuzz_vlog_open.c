@@ -34,8 +34,6 @@ static int write_file(const char *path, const uint8_t *data, size_t size) {
     return 0;
 }
 
-/* Walk every record; return 0 so the scan runs the parser over the whole file.
- * The value buffer is owned by vlog_scan (temporary), so nothing to free here. */
 static int scan_cb(uint64_t offset, const void *value, size_t len, void *ctx) {
     (void)offset; (void)value; (void)len; (void)ctx;
     return 0;
@@ -49,7 +47,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         return 0;
     }
 
-    /* ── raw value-log reopen + record walk ── */
     if (write_file(path, data, size) == 0) {
         GV_VLog *vl = vlog_open(path);
         if (vl) {
@@ -60,7 +57,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
     }
 
-    /* ── value-store reopen (rebuilds the key index from the same bytes) ── */
     if (write_file(path, data, size) == 0) {
         GV_ValueStore *vs = value_store_open(path);
         if (vs) {

@@ -375,11 +375,6 @@ uint64_t kg_resolve_entity_id(GV_KnowledgeGraph *kg, const char *name,
     return found ? found : kg_add_entity(kg, name, type, embedding, dimension);
 }
 
-/*
- * Legacy int-returning wrapper. Entity IDs are 64-bit and may not fit in an
- * int; clamp any value that does not fit a non-negative int to INT_MAX.
- * 0 remains the error/not-found sentinel (entity IDs start at 1).
- */
 int kg_resolve_entity(GV_KnowledgeGraph *kg, const char *name,
                       const char *type, const float *embedding,
                       size_t dimension) {

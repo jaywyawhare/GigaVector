@@ -1,15 +1,3 @@
-/*
- * CBMC harness: sparse vector representation invariants
- * (src/storage/sparse_vector.c, src/index/sparse_index.c).
- *
- * A sparse vector is (indices, values) pairs. Every consumer -- dot products,
- * merges, inverted-index intersection -- assumes indices are sorted, unique,
- * and inside the declared dimension. Violate any of those and the merge walks
- * off the end of an array.
-  *
- * CBMC-SOURCES: src/storage/sparse_vector.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 6
-*/
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -17,8 +5,6 @@
 
 #include "storage/sparse_vector.h"
 
-/* Dual-mode nondeterminism: symbolic under CBMC, concrete otherwise so the
- * harness still compiles and runs as an ordinary test (`make cbmc-smoke`). */
 #if defined(__CPROVER__) || defined(__CPROVER)
 uint64_t nondet_u64(void);
 float    nondet_float(void);
@@ -46,7 +32,6 @@ int main(void) {
     uint32_t idx[NNZ];
     float    val[NNZ];
 
-    /* Build a strictly increasing index list, as the constructor requires. */
     uint32_t prev = 0;
     for (unsigned i = 0; i < NNZ; i++) {
         uint32_t step = (uint32_t)(nondet_u64() % 8) + 1;
@@ -60,11 +45,10 @@ int main(void) {
     GV_SparseVector *sv = sparse_vector_create(DIM, idx, val, NNZ);
     if (!sv) return 0;
 
-    /* The three invariants every consumer relies on. */
     for (unsigned i = 0; i < NNZ; i++)
-        assert(idx[i] < DIM);                  /* in range */
+        assert(idx[i] < DIM);
     for (unsigned i = 1; i < NNZ; i++)
-        assert(idx[i - 1] < idx[i]);           /* sorted and unique */
+        assert(idx[i - 1] < idx[i]);
 
     sparse_vector_destroy(sv);
     return 0;

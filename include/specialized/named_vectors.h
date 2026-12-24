@@ -11,9 +11,9 @@ extern "C" {
 typedef struct GV_NamedVectorStore GV_NamedVectorStore;
 
 typedef struct {
-    const char *name;       /* Field name (e.g., "title", "content") */
-    size_t dimension;       /* Dimension for this field */
-    int distance_type;      /* Default distance metric for this field */
+    const char *name;
+    size_t dimension;
+    int distance_type;
 } GV_VectorFieldConfig;
 
 typedef struct {
@@ -23,9 +23,9 @@ typedef struct {
 } GV_NamedVector;
 
 typedef struct {
-    size_t point_index;     /* Internal index of the point */
-    float distance;         /* Distance from query */
-    const char *field_name; /* Which field matched */
+    size_t point_index;
+    float distance;
+    const char *field_name;
 } GV_NamedSearchResult;
 
 GV_NamedVectorStore *named_vectors_create(void);

@@ -61,7 +61,6 @@ static int txn_del_cb(void *ctx, size_t idx) {
     return 0;
 }
 
-/* A single atomic TXN record replays as all its inserts + deletes. */
 static int test_wal_txn_replay(void) {
     char wal_path[256];
     if (gv_test_make_temp_path(wal_path, sizeof(wal_path), "gv_wal_txn", ".wal") != 0) return 0;
@@ -83,8 +82,6 @@ static int test_wal_txn_replay(void) {
     return 0;
 }
 
-/* Crash mid-commit: a partially-written TXN record must be discarded WHOLE on
- * replay, leaving everything committed before it intact (crash-atomicity). */
 static int test_wal_txn_crash_atomic(void) {
     char wal_path[256];
     if (gv_test_make_temp_path(wal_path, sizeof(wal_path), "gv_wal_txncrash", ".wal") != 0) return 0;
@@ -105,7 +102,6 @@ static int test_wal_txn_crash_atomic(void) {
     wal_close(wal);
     ASSERT(size_after_b > size_after_a, "txn B grew the log");
 
-    /* Simulate a crash partway through txn B's record. */
     long torn = (long)size_after_a + (long)((size_after_b - size_after_a) / 2);
     ASSERT(truncate(wal_path, torn) == 0, "truncate to a partial txn B");
 
@@ -311,11 +307,6 @@ static int test_wal_replay_rich(void) {
     return 0;
 }
 
-/*
- * WAL fsync-before-truncate ordering: a crash can only leave a torn trailing
- * record, never a hole in a durable prefix. Truncating mid-last-record, replay
- * must recover the durable prefix and drop only the torn tail (not fail the log).
- */
 static int test_wal_fsync_truncate_ordering(void) {
     char wal_path[256];
     if (gv_test_make_temp_path(wal_path, sizeof(wal_path), "gv_wal_ordering", ".wal") != 0) return 0;
@@ -324,7 +315,6 @@ static int test_wal_fsync_truncate_ordering(void) {
     GV_WAL *wal = wal_open(wal_path, 2, GV_INDEX_TYPE_KDTREE);
     ASSERT(wal != NULL, "wal open");
 
-    /* Write several complete, durable records. */
     const int N = 6;
     for (int i = 0; i < N; i++) {
         float v[2] = {(float)i, (float)(i + 1)};
@@ -332,16 +322,12 @@ static int test_wal_fsync_truncate_ordering(void) {
     }
     wal_close(wal);
 
-    /* Sanity: a clean replay sees every durable record. */
     int clean = 0;
     ReplayCtx cctx = { .count = &clean };
     ASSERT(wal_replay(wal_path, 2, on_insert_basic_cb, &cctx, GV_INDEX_TYPE_KDTREE) == 0,
            "clean replay ok");
     ASSERT(clean == N, "clean replay saw all records");
 
-    /* Measure file size, then truncate MID-record: drop the last few bytes so
-     * the trailing record is structurally incomplete (a torn tail, exactly the
-     * state the fsync-then-ftruncate ordering bounds a crash to). */
     FILE *f = fopen(wal_path, "rb");
     ASSERT(f != NULL, "open for size");
     ASSERT(fseek(f, 0, SEEK_END) == 0, "seek end");
@@ -349,12 +335,8 @@ static int test_wal_fsync_truncate_ordering(void) {
     fclose(f);
     ASSERT(sz > 8, "wal non-trivial");
 
-    /* Cut off a handful of bytes from the end - inside the final record's
-     * payload/CRC region rather than on a clean record boundary. */
     ASSERT(truncate(wal_path, sz - 5) == 0, "truncate mid-record");
 
-    /* Replay must RECOVER: succeed (defined result, no crash) and drop the
-     * torn trailing record. The durable prefix survives; the torn tail does not. */
     int torn = 0;
     ReplayCtx tctx = { .count = &torn };
     int rc = wal_replay(wal_path, 2, on_insert_basic_cb, &tctx, GV_INDEX_TYPE_KDTREE);
@@ -419,16 +401,13 @@ static int test_db_wal_checkpoint(void) {
     long grown = gv_file_size(wal_path);
     ASSERT(grown > 0, "wal grew on disk");
 
-    /* Threshold 1 byte -> a checkpoint runs and truncates the WAL. */
     int ck = db_wal_checkpoint_if_needed(db, 1);
     ASSERT(ck == 1, "checkpoint ran when over threshold");
     long after = gv_file_size(wal_path);
     ASSERT(after >= 0 && after < grown, "wal shrank after checkpoint");
 
-    /* Below threshold -> no-op. */
     ASSERT(db_wal_checkpoint_if_needed(db, (size_t)1 << 30) == 0, "no checkpoint below threshold");
 
-    /* Data survives the checkpoint. */
     GV_SearchResult res[1];
     int n = db_search(db, v, 1, res, GV_DISTANCE_EUCLIDEAN);
     ASSERT(n == 1, "data survives checkpoint");
@@ -439,7 +418,6 @@ static int test_db_wal_checkpoint(void) {
     gv_test_remove_db(db_path);
     remove(wal_path);
 
-    /* In-memory database: nothing to checkpoint. */
     GV_Database *mem = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
     ASSERT(mem != NULL, "open in-memory db");
     ASSERT(db_wal_checkpoint(mem) == -1, "in-memory checkpoint is a no-op failure");
@@ -467,8 +445,6 @@ static int test_wal_in_database(void) {
     if (dump_result != 0) {
         db_disable_wal(db);
         db_close(db);
-        /* gv_test_remove_db also removes the "<db_path>.wal" sidecar that
-         * db_open() creates, which plain remove(db_path) would leak in /tmp. */
         gv_test_remove_db(db_path);
         remove(wal_path);
         return 0;

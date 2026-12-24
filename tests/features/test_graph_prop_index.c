@@ -157,7 +157,6 @@ static int test_range_int64(void)
     ASSERT(ids[0] == 3, "range [3,7] first");
     ASSERT(ids[4] == 7, "range [3,7] last");
 
-    /* Open-ended ranges with unbounded min/max */
     GV_PropValue null = gv_prop_null();
     min = gv_prop_int64(8);
     n = graph_prop_index_find_range(idx, "val", min, null, ids, 16);
@@ -221,10 +220,8 @@ static int test_remove_node(void)
     ASSERT(graph_prop_index_remove_node(idx, "key", v1, 2) == 0, "remove node 2");
     ASSERT(graph_prop_index_find_exact(idx, "key", v1, ids, 16) == 0, "all gone");
 
-    /* Entry should be fully deleted when both node and edge counts are 0 */
     ASSERT(graph_prop_index_find_exact(idx, "key", v2, ids, 16) == 1, "other key intact");
 
-    /* Removing nonexistent */
     ASSERT(graph_prop_index_remove_node(idx, "key", v1, 99) != 0, "remove missing id");
     ASSERT(graph_prop_index_remove_node(idx, "missing", v1, 1) != 0, "remove missing key");
 
@@ -259,7 +256,6 @@ static int test_edge_index(void)
     n = graph_prop_index_find_edges_exact(idx, "type", vk, ids, 16);
     ASSERT(n == 1, "after remove edge");
 
-    /* Range on edges */
     GV_PropValue v100 = gv_prop_int64(100);
     GV_PropValue v300 = gv_prop_int64(300);
     GV_PropValue ve1 = gv_prop_int64(10);
@@ -369,7 +365,6 @@ static int test_stress(void)
         graph_prop_index_add_node(idx, "rand", v, (uint64_t)i);
     }
 
-    /* Verify each node's value is findable */
     seed = 42;
     for (int i = 1; i <= 1000; i++) {
         seed = seed * 1103515245u + 12345u;
@@ -380,14 +375,12 @@ static int test_stress(void)
         ASSERT(n >= 1, "stress: each value has at least 1 hit");
     }
 
-    /* Range query */
     GV_PropValue min = gv_prop_int64(100);
     GV_PropValue max = gv_prop_int64(200);
     uint64_t ids[2048];
     int n = graph_prop_index_find_range(idx, "rand", min, max, ids, 2048);
     ASSERT(n > 0, "stress: range has results");
 
-    /* Verify all results are in range */
     for (int i = 0; i < n; i++) {
         ASSERT(ids[i] >= 1 && ids[i] <= 1000, "stress: id in valid range");
     }
@@ -411,7 +404,6 @@ static int test_range_no_match(void)
     int n = graph_prop_index_find_range(idx, "val", min, max, ids, 16);
     ASSERT(n == 0, "range no match");
 
-    /* Single-element range */
     n = graph_prop_index_find_range(idx, "val", v1, v1, ids, 16);
     ASSERT(n == 1, "range exact match");
 

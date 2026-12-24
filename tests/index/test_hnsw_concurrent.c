@@ -24,8 +24,8 @@ typedef struct {
     GV_Database *db;
     int thread_id;
     int result;
-    int searches_with_results;  /* number of searches that returned >= 1 result */
-    int invalid_result;         /* set if any returned result was malformed */
+    int searches_with_results;
+    int invalid_result;
 } ThreadArg;
 
 static void *insert_worker(void *arg) {
@@ -52,7 +52,6 @@ static void *search_worker(void *arg) {
         if (n > 0) {
             a->searches_with_results++;
             for (int j = 0; j < n && j < 3; j++) {
-                /* A valid result must have a finite, non-negative distance. */
                 if (!(res[j].distance >= 0.0f) || res[j].distance != res[j].distance) {
                     a->invalid_result = 1;
                 }
@@ -68,7 +67,6 @@ static int test_concurrent_insert_search(void) {
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_HNSW);
     if (db == NULL) return 0;
 
-    /* Seed with some initial data so searches have something to find */
     for (int i = 0; i < N_SEED; i++) {
         float v[4] = {(float)i * 0.01f, (float)i * 0.02f,
                       (float)i * 0.03f, (float)i * 0.04f};
@@ -103,14 +101,11 @@ static int test_concurrent_insert_search(void) {
     for (int i = 0; i < N_INSERT_THREADS; i++)
         ASSERT(insert_args[i].result == 0, "insert thread succeeded");
 
-    /* Correctness: every vector inserted must be accounted for. */
     size_t expected = (size_t)N_SEED +
                       (size_t)N_INSERT_THREADS * (size_t)INSERTS_PER_THREAD;
     size_t actual = database_count(db);
     ASSERT(actual == expected, "final vector count equals seed + all inserts");
 
-    /* Correctness: searches must return valid, non-empty results. The seed
-       data alone (present before any thread starts) guarantees matches. */
     int total_hits = 0;
     for (int i = 0; i < N_SEARCH_THREADS; i++) {
         ASSERT(search_args[i].invalid_result == 0,

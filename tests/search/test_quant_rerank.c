@@ -82,7 +82,7 @@ static uint8_t *build_codes(const GV_Database *db,
 
 static int test_config_init(void) {
     GV_QuantRerankConfig cfg;
-    memset(&cfg, 0xFF, sizeof(cfg)); /* poison */
+    memset(&cfg, 0xFF, sizeof(cfg));
     quant_rerank_config_init(&cfg);
 
     ASSERT(cfg.oversample_factor == 4, "default oversample_factor should be 4");
@@ -127,7 +127,6 @@ static int test_basic_search(void) {
 
     size_t dim = DIM;
 
-    /* Train a codebook on the stored vectors. */
     float *training = malloc(NVECS * dim * sizeof(float));
     ASSERT(training != NULL, "alloc training buf");
     for (int i = 0; i < NVECS; i++) {
@@ -170,7 +169,6 @@ static int test_basic_search(void) {
         ASSERT(results[i].rerank_score >= 0.0f, "rerank_score should be non-negative");
     }
 
-    /* Results should be sorted ascending by rerank_score. */
     for (int i = 1; i < n; i++) {
         ASSERT(results[i].rerank_score >= results[i-1].rerank_score,
                "results should be sorted ascending by rerank_score");
@@ -217,7 +215,6 @@ static int test_result_count_le_k(void) {
 
     float q[DIM] = {0.5f, -0.3f, 0.1f, 0.8f, -0.6f, 0.2f, -0.9f, 0.4f};
 
-    /* Request more results than in the DB to test clamping. */
     GV_QuantRerankResult results[300];
     int n = quant_rerank_search(db, q, 300, &cfg, results);
     ASSERT(n >= 0, "search ok");
@@ -238,7 +235,6 @@ static int test_recall_improvement(void) {
     float query[DIM];
     fill_vector(query, DIM, 99u);
 
-    /* Brute-force ground truth: find the closest vector. */
     size_t true_nn = 0;
     float  best_dist = 1e30f;
     for (size_t i = 0; i < NVECS; i++) {
@@ -252,9 +248,7 @@ static int test_recall_improvement(void) {
         if (d < best_dist) { best_dist = d; true_nn = i; }
     }
 
-    /* Rerank search with generous oversample - should find the true NN. */
     int n = gv_db_search_with_rerank(db, query, 1, 8, NULL);
-    /* We can't pass NULL for out here; allocate a result */
     GV_SearchResult out[1];
     memset(out, 0, sizeof(out));
     n = gv_db_search_with_rerank(db, query, 1, 8, out);
@@ -263,11 +257,7 @@ static int test_recall_improvement(void) {
     ASSERT(out[0].id == true_nn,
            "reranked top-1 should match brute-force nearest neighbour");
 
-    /* Free any allocated vector in result. */
     if (out[0].vector) {
-        /* The vector pointer is owned by the SoA storage reference;
-         * gv_db_search_with_rerank may or may not allocate a copy.
-         * Use gv_search_results_free if available, else just set to NULL. */
         gv_search_results_free(out, 1);
     }
 
@@ -288,7 +278,6 @@ static int test_simple_rerank(void) {
     ASSERT(n >= 0, "gv_db_search_with_rerank should succeed");
     ASSERT(n <= 10, "should not exceed k");
 
-    /* Distances should be sorted ascending. */
     for (int i = 1; i < n; i++) {
         ASSERT(out[i].distance >= out[i-1].distance,
                "results should be sorted by ascending distance");
@@ -305,7 +294,6 @@ static int test_phased_pipeline_quant(void) {
 
     size_t dim = DIM;
 
-    /* Train codebook. */
     float *training = malloc(NVECS * dim * sizeof(float));
     ASSERT(training != NULL, "alloc training buf");
     for (int i = 0; i < NVECS; i++) {
@@ -327,7 +315,6 @@ static int test_phased_pipeline_quant(void) {
     uint8_t *codes = build_codes(db, cb, &stride);
     ASSERT(codes != NULL, "build_codes ok");
 
-    /* Build pipeline: ANN -> RERANK_QUANT. */
     GV_Pipeline *pipe = pipeline_create(db);
     ASSERT(pipe != NULL, "pipeline_create ok");
 

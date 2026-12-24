@@ -116,7 +116,6 @@ static int test_backup_create_nonexistent(void) {
 
     GV_BackupResult *result = backup_create_from_file(
         tmp_missing_db_path, tmp_backup_path, &opts, NULL, NULL);
-    /* With a non-existent source, we expect either NULL or result->success == 0 */
     if (result != NULL) {
         ASSERT(result->success == 0, "backup of non-existent file should fail");
         backup_result_free(result);
@@ -164,7 +163,6 @@ static int test_header_struct(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
-/* Encrypted backup: V2 header, per-backup random salt, and a key round-trip. */
 static int test_encrypted_backup_salt(void) {
     char srcdb[512], bakA[512], bakB[512], restored[512];
     ASSERT(gv_test_make_temp_path(srcdb, sizeof(srcdb), "gv_enc_src", ".db") == 0, "src path");
@@ -190,9 +188,6 @@ static int test_encrypted_backup_salt(void) {
     backup_result_free(rb);
     db_close(db);
 
-    /* Both backups carry the V4 magic (random salt + self-describing AEAD tag)
-     * and a 16-byte salt that MUST differ, even though the passphrase is
-     * identical. The byte after the salt is the AEAD tag (CBC=1 or GCM=2). */
     unsigned char ha[25], hb[25];
     FILE *fa = fopen(bakA, "rb"); ASSERT(fa != NULL, "open bakA");
     ASSERT(fread(ha, 1, 25, fa) == 25, "read bakA header"); fclose(fa);
@@ -200,12 +195,9 @@ static int test_encrypted_backup_salt(void) {
     ASSERT(fread(hb, 1, 25, fb) == 25, "read bakB header"); fclose(fb);
     ASSERT(memcmp(ha, "GVBKENC5", 8) == 0, "backup uses V5 (chunk-bound AEAD) magic");
     ASSERT(memcmp(ha + 8, hb + 8, 16) != 0, "per-backup salts differ for same passphrase");
-    /* The on-disk AEAD tag must equal this build's preferred AEAD: GCM when
-     * OpenSSL is present, else CBC encrypt-then-MAC. Both restore below. */
     ASSERT(ha[24] == (unsigned char)crypto_preferred_aead(),
            "V4 AEAD tag matches crypto_preferred_aead()");
 
-    /* Restore with the correct key round-trips the data. */
     GV_RestoreOptions ropts;
     restore_options_init(&ropts);
     ropts.decryption_key = "correct horse battery staple";

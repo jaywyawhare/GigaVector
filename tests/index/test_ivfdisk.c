@@ -20,11 +20,6 @@
     } \
 } while (0)
 
-/*
- * Recursively remove every gv_ivfdisk_* temp dir this process created, so we
- * stop leaking them in /tmp. Matches on the "gv_ivfdisk" stem + this pid,
- * which gv_test_mkdtemp bakes into every dir name. Best-effort.
- */
 #ifndef _WIN32
 #include <dirent.h>
 static void gv_ivfdisk_cleanup_tmp(void)
@@ -152,7 +147,7 @@ static int test_db_ivfdisk_save_load(void)
     char db_path[512];
     int db_fd = gv_test_mkstemp(db_path, sizeof(db_path), "gv_db_ivfdisk");
     ASSERT(db_fd >= 0, "mkstemp db");
-    close(db_fd); /* Windows: unlink is denied while the fd is open. */
+    close(db_fd);
     unlink(db_path);
 
     const size_t dim = 4;
@@ -197,7 +192,6 @@ static int test_db_ivfdisk_save_load(void)
     unlink(db_path);
     char data_dir[544];
     snprintf(data_dir, sizeof(data_dir), "%s.ivfdisk", db_path);
-    /* posting catalog persists under data_dir; leave for /tmp cleanup */
     (void)data_dir;
     return 0;
 }
@@ -430,7 +424,7 @@ static int test_db_ivfdisk_wal_replay(void)
     char db_path[512];
     int db_fd = gv_test_mkstemp(db_path, sizeof(db_path), "gv_ivfdisk_wal");
     ASSERT(db_fd >= 0, "mkstemp db");
-    close(db_fd); /* Windows: unlink is denied while the fd is open. */
+    close(db_fd);
     unlink(db_path);
 
     char wal_path[544];
@@ -486,7 +480,7 @@ static int test_db_ivfdisk_mmap_open(void)
     char db_path[512];
     int db_fd = gv_test_mkstemp(db_path, sizeof(db_path), "gv_ivfdisk_mmap");
     ASSERT(db_fd >= 0, "mkstemp db");
-    close(db_fd); /* Windows: unlink is denied while the fd is open. */
+    close(db_fd);
     unlink(db_path);
 
     const size_t dim = 4;
@@ -1039,7 +1033,7 @@ int main(void)
         fprintf(stderr, "Running %s...\n", tests[i].name);
         if (tests[i].fn() != 0) failed++;
     }
-    gv_ivfdisk_cleanup_tmp(); /* stop leaking gv_ivfdisk_* dirs in /tmp */
+    gv_ivfdisk_cleanup_tmp();
     if (failed) {
         fprintf(stderr, "%d test(s) failed\n", failed);
         return 1;

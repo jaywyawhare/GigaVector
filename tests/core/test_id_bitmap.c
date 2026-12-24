@@ -12,7 +12,7 @@ typedef struct {
     uint64_t *ids;
     size_t    n;
     size_t    cap;
-    int       ordered; /* set to 0 if a non-ascending step is seen */
+    int       ordered;
     uint64_t  last;
     int       have_last;
 } Collect;
@@ -26,7 +26,7 @@ static int collect_cb(uint64_t id, void *ctx)
     if (c->n == c->cap) {
         size_t ncap = c->cap ? c->cap * 2 : 16;
         uint64_t *ni = (uint64_t *)realloc(c->ids, ncap * sizeof(uint64_t));
-        if (!ni) return 1; /* stop */
+        if (!ni) return 1;
         c->ids = ni; c->cap = ncap;
     }
     c->ids[c->n++] = id;
@@ -46,7 +46,6 @@ static int test_add_contains_card(void)
     for (size_t i = 0; i < n; i++)
         ASSERT(gv_id_bitmap_add(b, ids[i]) == 0, "add");
 
-    /* Idempotent re-add. */
     for (size_t i = 0; i < n; i++)
         ASSERT(gv_id_bitmap_add(b, ids[i]) == 0, "re-add");
 
@@ -60,7 +59,7 @@ static int test_add_contains_card(void)
     ASSERT(gv_id_bitmap_contains(b, UINT64_MAX - 1) == 0, "absent max-1");
 
     gv_id_bitmap_free(b);
-    gv_id_bitmap_free(NULL); /* safe */
+    gv_id_bitmap_free(NULL);
     return 0;
 }
 
@@ -69,9 +68,8 @@ static int test_array_to_bitmap_promotion(void)
     GV_IdBitmap *b = gv_id_bitmap_create();
     ASSERT(b != NULL, "create");
 
-    /* All within one high-bit chunk (key = 3): base = 3 << 16. */
     const uint64_t base = (uint64_t)3 << 16;
-    const uint32_t count = 5000; /* > 4096 forces array->bitmap */
+    const uint32_t count = 5000;
     for (uint32_t i = 0; i < count; i++)
         ASSERT(gv_id_bitmap_add(b, base + i) == 0, "add promotion");
 
@@ -80,7 +78,6 @@ static int test_array_to_bitmap_promotion(void)
         ASSERT(gv_id_bitmap_contains(b, base + i) == 1, "contains after promotion");
     ASSERT(gv_id_bitmap_contains(b, base + count) == 0, "absent past range");
 
-    /* Re-add is still idempotent post-promotion. */
     ASSERT(gv_id_bitmap_add(b, base + 100) == 0, "re-add promoted");
     ASSERT(gv_id_bitmap_cardinality(b) == count, "cardinality stable");
 
@@ -97,17 +94,15 @@ static int test_remove(void)
         ASSERT(gv_id_bitmap_add(b, i * 700) == 0, "add");
     ASSERT(gv_id_bitmap_cardinality(b) == 100, "card 100");
 
-    /* Remove present. */
     ASSERT(gv_id_bitmap_remove(b, 0) == 0, "remove present 0");
     ASSERT(gv_id_bitmap_contains(b, 0) == 0, "0 gone");
     ASSERT(gv_id_bitmap_remove(b, 50 * 700) == 0, "remove present mid");
     ASSERT(gv_id_bitmap_contains(b, 50 * 700) == 0, "mid gone");
     ASSERT(gv_id_bitmap_cardinality(b) == 98, "card 98");
 
-    /* Remove absent is a no-op. */
     ASSERT(gv_id_bitmap_remove(b, 123456789) == 0, "remove absent");
     ASSERT(gv_id_bitmap_cardinality(b) == 98, "card unchanged");
-    gv_id_bitmap_remove(NULL, 5); /* safe */
+    gv_id_bitmap_remove(NULL, 5);
 
     gv_id_bitmap_free(b);
     return 0;
@@ -125,12 +120,11 @@ static int test_union_intersect(void)
     GV_IdBitmap *b = gv_id_bitmap_create();
     ASSERT(a && b, "create a,b");
 
-    /* Deterministic pseudo-random ids spread across chunks. */
     uint64_t seed = 0x1234567u;
     uint64_t setA[300], setB[300];
     for (int i = 0; i < 300; i++) {
         seed = seed * 6364136223846793005ull + 1442695040888963407ull;
-        uint64_t v = seed % 200000ull; /* dense enough for overlap */
+        uint64_t v = seed % 200000ull;
         setA[i] = v;
         ASSERT(gv_id_bitmap_add(a, v) == 0, "add a");
     }
@@ -141,7 +135,6 @@ static int test_union_intersect(void)
         ASSERT(gv_id_bitmap_add(b, v) == 0, "add b");
     }
 
-    /* Reference union / intersect via sorted arrays + membership scan. */
     qsort(setA, 300, sizeof(uint64_t), u64_cmp);
     qsort(setB, 300, sizeof(uint64_t), u64_cmp);
 
@@ -149,15 +142,13 @@ static int test_union_intersect(void)
     GV_IdBitmap *in = gv_id_bitmap_and(a, b);
     ASSERT(u && in, "or/and results");
 
-    /* Every element of A and B is in union. */
     for (int i = 0; i < 300; i++) {
         ASSERT(gv_id_bitmap_contains(u, setA[i]) == 1, "union has A");
         ASSERT(gv_id_bitmap_contains(u, setB[i]) == 1, "union has B");
     }
-    /* Intersection: id present iff in both. */
     for (int i = 0; i < 300; i++) {
         int inA = gv_id_bitmap_contains(a, setB[i]);
-        int inB = 1; /* setB[i] is in b by construction */
+        int inB = 1;
         int expect = inA && inB;
         ASSERT(gv_id_bitmap_contains(in, setB[i]) == expect, "intersect member match");
     }
@@ -166,14 +157,11 @@ static int test_union_intersect(void)
         ASSERT(gv_id_bitmap_contains(in, setA[i]) == expect, "intersect A match");
     }
 
-    /* Cardinality of intersection must not exceed either input. */
     ASSERT(gv_id_bitmap_cardinality(in) <= gv_id_bitmap_cardinality(a), "and <= a");
     ASSERT(gv_id_bitmap_cardinality(in) <= gv_id_bitmap_cardinality(b), "and <= b");
-    /* union >= both inputs. */
     ASSERT(gv_id_bitmap_cardinality(u) >= gv_id_bitmap_cardinality(a), "or >= a");
     ASSERT(gv_id_bitmap_cardinality(u) >= gv_id_bitmap_cardinality(b), "or >= b");
 
-    /* or_into equivalence. */
     GV_IdBitmap *u2 = gv_id_bitmap_clone(a);
     ASSERT(u2 != NULL, "clone a");
     ASSERT(gv_id_bitmap_or_into(u2, b) == 0, "or_into");
@@ -208,7 +196,6 @@ static int test_iterate_ascending(void)
     ASSERT(c.n == n, "iterate visits all members exactly once");
     ASSERT(c.ordered == 1, "iterate ascending");
 
-    /* Sorted copy of ids matches visited order. */
     uint64_t sorted[7];
     memcpy(sorted, ids, sizeof(ids));
     qsort(sorted, n, sizeof(uint64_t), u64_cmp);
@@ -225,7 +212,6 @@ static int test_serialize_roundtrip(void)
     GV_IdBitmap *b = gv_id_bitmap_create();
     ASSERT(b != NULL, "create");
 
-    /* Mixed: a dense chunk (bitmap) + sparse ids across chunks. */
     const uint64_t base = (uint64_t)7 << 16;
     for (uint32_t i = 0; i < 5000; i++)
         ASSERT(gv_id_bitmap_add(b, base + i) == 0, "add dense");
@@ -247,30 +233,25 @@ static int test_serialize_roundtrip(void)
         ASSERT(gv_id_bitmap_contains(r, sparse[i]) == 1, "sparse round-trip");
     ASSERT(gv_id_bitmap_contains(r, base + 5000) == 0, "absent round-trip");
 
-    /* Truncated buffer => NULL. */
     ASSERT(gv_id_bitmap_deserialize(buf, len - 1) == NULL, "truncated tail");
     ASSERT(gv_id_bitmap_deserialize(buf, 10) == NULL, "truncated header");
     ASSERT(gv_id_bitmap_deserialize(buf, 0) == NULL, "zero length");
     ASSERT(gv_id_bitmap_deserialize(NULL, 100) == NULL, "null data");
 
-    /* Corrupt magic. */
     uint8_t *bad = (uint8_t *)malloc(len);
     ASSERT(bad != NULL, "alloc bad");
     memcpy(bad, buf, len);
     bad[0] ^= 0xFFu;
     ASSERT(gv_id_bitmap_deserialize(bad, len) == NULL, "bad magic");
 
-    /* Corrupt a payload byte => CRC mismatch => NULL. */
     memcpy(bad, buf, len);
     bad[len / 2] ^= 0xFFu;
     ASSERT(gv_id_bitmap_deserialize(bad, len) == NULL, "crc mismatch");
 
-    /* Pure garbage of a plausible length. */
     uint8_t garbage[64];
     for (size_t i = 0; i < sizeof(garbage); i++) garbage[i] = (uint8_t)(i * 37 + 3);
     ASSERT(gv_id_bitmap_deserialize(garbage, sizeof(garbage)) == NULL, "garbage");
 
-    /* Empty bitmap round-trips too. */
     GV_IdBitmap *e = gv_id_bitmap_create();
     ASSERT(e != NULL, "create empty");
     uint8_t *ebuf = NULL; size_t elen = 0;
@@ -300,7 +281,6 @@ static int test_clone_independence(void)
     ASSERT(c != NULL, "clone");
     ASSERT(gv_id_bitmap_cardinality(c) == gv_id_bitmap_cardinality(b), "clone card");
 
-    /* Mutate clone; original unchanged. */
     ASSERT(gv_id_bitmap_add(c, 999999999ull) == 0, "add to clone");
     ASSERT(gv_id_bitmap_remove(c, 0) == 0, "remove from clone");
     ASSERT(gv_id_bitmap_contains(c, 999999999ull) == 1, "clone has new");
@@ -308,7 +288,6 @@ static int test_clone_independence(void)
     ASSERT(gv_id_bitmap_contains(c, 0) == 0, "clone lacks removed");
     ASSERT(gv_id_bitmap_contains(b, 0) == 1, "orig keeps removed");
 
-    /* Mutate original; clone unchanged. */
     ASSERT(gv_id_bitmap_add(b, 77) == 0, "add to orig");
     ASSERT(gv_id_bitmap_contains(c, 77) == 0, "clone lacks orig's new");
 
@@ -330,12 +309,11 @@ static int test_clear(void)
     ASSERT(gv_id_bitmap_cardinality(b) == 0, "card 0 after clear");
     ASSERT(gv_id_bitmap_contains(b, 5) == 0, "empty after clear");
 
-    /* Reusable after clear. */
     ASSERT(gv_id_bitmap_add(b, 42) == 0, "add after clear");
     ASSERT(gv_id_bitmap_contains(b, 42) == 1, "contains after reuse");
     ASSERT(gv_id_bitmap_cardinality(b) == 1, "card 1 after reuse");
 
-    gv_id_bitmap_clear(NULL); /* safe */
+    gv_id_bitmap_clear(NULL);
     gv_id_bitmap_free(b);
     return 0;
 }

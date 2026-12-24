@@ -14,8 +14,6 @@
 #include <stdlib.h>
 
 #include "storage/database.h"
-/* db_increment_concurrent_ops / db_decrement_concurrent_ops are internal
- * cross-module helpers declared here (exported symbols, not in the public API). */
 #include "storage/db_internal.h"
 
 #define ASSERT(cond, msg) do { \
@@ -24,8 +22,6 @@
 
 #define DIM 4
 
-/* max_vectors limit: a request that would exceed it is rejected; one that fits
- * is accepted; adding real vectors up to the cap then rejects the next add. */
 static int test_max_vectors_limit(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");
@@ -38,11 +34,9 @@ static int test_max_vectors_limit(void) {
     db_get_resource_limits(db, &got);
     ASSERT(got.max_vectors == 3, "limit read back");
 
-    /* With 0 vectors, adding 3 fits, adding 4 does not. */
     ASSERT(db_check_resource_limits(db, 3, 0) == 0, "3 fits under cap");
     ASSERT(db_check_resource_limits(db, 4, 0) == -1, "4 rejected over cap");
 
-    /* Fill to the cap with real vectors, then the next add-check must reject. */
     for (int i = 0; i < 3; i++) {
         float v[DIM] = {(float)i, 1.0f, 2.0f, 3.0f};
         ASSERT(db_add_vector(db, v, DIM) == 0, "add within cap");
@@ -54,7 +48,6 @@ static int test_max_vectors_limit(void) {
     return 0;
 }
 
-/* max_memory_bytes limit: an additional_memory request over budget is rejected. */
 static int test_max_memory_limit(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");
@@ -62,7 +55,6 @@ static int test_max_memory_limit(void) {
     size_t base = db_get_memory_usage(db);
 
     GV_ResourceLimits lim = {0};
-    /* Budget just above current usage so a large add trips it. */
     lim.max_memory_bytes = base + 1024;
     ASSERT(db_set_resource_limits(db, &lim) == 0, "set mem limit");
 
@@ -73,8 +65,6 @@ static int test_max_memory_limit(void) {
     return 0;
 }
 
-/* max_concurrent_operations: increment tracks; check rejects at the cap;
- * decrement releases; counter never underflows. */
 static int test_concurrent_ops(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");
@@ -92,14 +82,12 @@ static int test_concurrent_ops(void) {
 
     db_increment_concurrent_ops(db);
     ASSERT(db_get_concurrent_operations(db) == 2, "counter == 2");
-    /* At cap: current >= max -> rejected. */
     ASSERT(db_check_resource_limits(db, 0, 0) == -1, "at cap rejected");
 
     db_decrement_concurrent_ops(db);
     ASSERT(db_get_concurrent_operations(db) == 1, "counter back to 1");
     ASSERT(db_check_resource_limits(db, 0, 0) == 0, "below cap ok again");
 
-    /* Underflow guard: extra decrements must not wrap below 0. */
     db_decrement_concurrent_ops(db);
     db_decrement_concurrent_ops(db);
     ASSERT(db_get_concurrent_operations(db) == 0, "no underflow past 0");
@@ -108,12 +96,11 @@ static int test_concurrent_ops(void) {
     return 0;
 }
 
-/* Zero limits mean "unlimited": nothing is rejected. */
 static int test_unlimited(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");
 
-    GV_ResourceLimits lim = {0}; /* all zero == unlimited */
+    GV_ResourceLimits lim = {0};
     ASSERT(db_set_resource_limits(db, &lim) == 0, "set unlimited");
     ASSERT(db_check_resource_limits(db, 1000000, 1000000000) == 0, "unlimited accepts anything");
 
@@ -121,14 +108,12 @@ static int test_unlimited(void) {
     return 0;
 }
 
-/* NULL-arg guards. */
 static int test_null_guards(void) {
     ASSERT(db_check_resource_limits(NULL, 1, 1) == -1, "NULL db check rejected");
     GV_ResourceLimits lim = {0};
     ASSERT(db_set_resource_limits(NULL, &lim) == -1, "NULL db set rejected");
     ASSERT(db_get_concurrent_operations(NULL) == 0, "NULL db conc ops 0");
     ASSERT(db_get_memory_usage(NULL) == 0, "NULL db mem 0");
-    /* These are void; just ensure they do not crash. */
     db_increment_concurrent_ops(NULL);
     db_decrement_concurrent_ops(NULL);
     return 0;

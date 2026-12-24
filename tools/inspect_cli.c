@@ -102,7 +102,6 @@ static void inspect_backup(const char *path, int stats, int verify, int json) {
 }
 
 static void inspect_database(const char *path, int stats, int verify, int json) {
-    /* Try to open database */
     GV_Database *db = db_open(path, 0, GV_INDEX_TYPE_HNSW);
     if (!db) {
         if (json) {
@@ -198,13 +197,11 @@ int main(int argc, char *argv[]) {
 
     const char *path = argv[optind];
 
-    /* Detect file type */
     if (ends_with(path, ".gvb")) {
         inspect_backup(path, stats, verify, json);
     } else if (ends_with(path, ".gvdb") || ends_with(path, ".db")) {
         inspect_database(path, stats, verify, json);
     } else {
-        /* Try to detect by magic */
         FILE *fp = fopen(path, "rb");
         if (!fp) {
             fprintf(stderr, "Error: Cannot open file: %s\n", path);

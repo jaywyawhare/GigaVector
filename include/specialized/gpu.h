@@ -316,8 +316,6 @@ int gpu_batch_search_ex(GV_GPUContext *ctx, GV_Database *db,
                         GV_GPUDistanceMetric metric,
                         size_t *indices, float *distances);
 
-/* ---- Multi-device (multi-GPU) search ---- */
-
 /**
  * @brief A fan-out over several GPU devices (one GV_GPUContext each).
  *

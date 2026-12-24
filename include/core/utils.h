@@ -38,9 +38,6 @@ static inline int gv_localtime(const time_t *t, struct tm *out) {
 #endif
 }
 
-/* Escape src into a JSON string body (no surrounding quotes) in dst. Named
- * escapes for " \ \n \r \t; \uXXXX for other control chars; passthrough else.
- * Bounds-safe (always NUL-terminates, never overruns dst_size). Returns bytes written. */
 static inline size_t gv_json_escape(char *dst, size_t dst_size, const char *src) {
     size_t w = 0;
     if (!dst || dst_size == 0) return 0;
@@ -66,10 +63,6 @@ static inline size_t gv_json_escape(char *dst, size_t dst_size, const char *src)
     return w;
 }
 
-/* Extract the string value of "key" from a FLAT JSON object into out, unescaping
- * \" \\ \/ \n \t \r. For flat claim objects (JWT/OIDC/SAML) - not nested JSON.
- * Fails closed: -1 if the key, opening, or closing quote is missing (e.g. a value
- * truncated by out_size). Returns 0 on success. */
 static inline int gv_json_extract_string(const char *json, const char *key,
                                          char *out, size_t out_size) {
     if (!json || !key || !out || out_size == 0) return -1;
@@ -106,7 +99,6 @@ static inline int gv_json_extract_string(const char *json, const char *key,
     return (*pos == '"') ? 0 : -1;
 }
 
-/* FNV-1a 32-bit hash. String keys pass strlen(s) as len. */
 static inline uint32_t gv_fnv1a(const void *data, size_t len) {
     const unsigned char *p = (const unsigned char *)data;
     uint32_t h = 2166136261u;
@@ -114,7 +106,6 @@ static inline uint32_t gv_fnv1a(const void *data, size_t len) {
     return h;
 }
 
-/* splitmix64 finalizer: decorrelates small-integer seeds and hashes uint64 keys. */
 static inline uint64_t gv_mix64(uint64_t z) {
     z += 0x9E3779B97F4A7C15ULL;
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -122,7 +113,6 @@ static inline uint64_t gv_mix64(uint64_t z) {
     return z ^ (z >> 31);
 }
 
-/* Little-endian fixed-width packing into byte buffers (on-disk/wire formats). */
 static inline void gv_put_u32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v;         p[1] = (uint8_t)(v >> 8);
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
@@ -140,7 +130,6 @@ static inline uint64_t gv_get_u64(const uint8_t *p) {
     return v;
 }
 
-/* Big-endian (network byte order) u32 packing, for the wire protocols. */
 static inline void gv_put_u32_be(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
     p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
@@ -150,7 +139,6 @@ static inline uint32_t gv_get_u32_be(const uint8_t *p) {
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
 
-/* CRC-32 (polynomial 0xEDB88320) */
 static inline uint32_t gv_crc32_init(void) { return 0xFFFFFFFFu; }
 
 static const uint32_t gv_crc32_table[8][256] = {
@@ -567,11 +555,9 @@ static inline void gv_secure_zero(void *ptr, size_t len) {
     while (len--) *p++ = 0;
 }
 
-/* DJB2 string hash */
 static inline uint32_t hash_str(const char *s) {
     uint32_t h = 5381;
     unsigned char c;
-    /* Read through unsigned char so a high-bit byte is not sign-extended. */
     while ((c = (unsigned char)*s++))
         h = ((h << 5) + h) + c;
     return h;
@@ -584,14 +570,10 @@ static inline size_t hash_u64(uint64_t id, size_t bucket_count) {
     return (size_t)(h % bucket_count);
 }
 
-/* Portable serialization primitives: multi-byte scalars in little-endian,
- * floats/doubles via IEEE-754 bit-cast, size_t normalized to 8 bytes - files are
- * interchangeable across endianness and 32/64-bit builds. On LE hosts the bytes
- * match the old native fwrite(&v) layout, so existing on-disk files stay readable. */
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
 #  define GV_LITTLE_ENDIAN (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #else
-#  define GV_LITTLE_ENDIAN 1  /* assume LE; the byte-wise scalar helpers are correct either way */
+#  define GV_LITTLE_ENDIAN 1
 #endif
 
 #if defined(_WIN32) && !defined(__CPROVER__)
@@ -738,7 +720,6 @@ static inline int read_bytes(FILE *f, void *data, size_t count) {
     return (data && fread(data, 1, count, f) == count) ? 0 : -1;
 }
 
-/* size_t is normalized to a fixed 8-byte on-disk value for 32/64-bit portability. */
 static inline int write_size(FILE *f, size_t v) {
     return write_u64(f, (uint64_t)v);
 }
@@ -746,12 +727,11 @@ static inline int write_size(FILE *f, size_t v) {
 static inline int read_size(FILE *f, size_t *v) {
     uint64_t u;
     if (read_u64(f, &u) != 0) return -1;
-    if (u > (uint64_t)SIZE_MAX) return -1;  /* value exceeds this platform's size_t */
+    if (u > (uint64_t)SIZE_MAX) return -1;
     if (v) *v = (size_t)u;
     return 0;
 }
 
-/* Write a string with automatic strlen. */
 static inline int write_string(FILE *f, const char *s) {
     uint32_t len = s ? (uint32_t)strlen(s) : 0;
     if (write_u32(f, len) != 0) return -1;
@@ -768,7 +748,6 @@ static inline int gv_file_has_bytes(FILE *f, uint64_t need) {
     return (uint64_t)(end - here) >= need;
 }
 
-/* Read a length-prefixed string, allocating the buffer. Caller must free. */
 static inline char *read_string(FILE *f) {
     uint32_t len;
     if (read_u32(f, &len) != 0) return NULL;
@@ -802,7 +781,6 @@ static inline char *read_string(FILE *f) {
     return s;
 }
 
-/* Write a GV_Metadata linked list (count + key/value pairs). */
 static inline int write_metadata(FILE *f, const GV_Metadata *meta) {
     uint32_t count = 0;
     for (const GV_Metadata *c = meta; c; c = c->next) count++;
@@ -859,16 +837,6 @@ static inline GV_Metadata *metadata_copy(GV_Metadata *src) {
     return head;
 }
 
-/*
- * Declares the pthread_key_t/pthread_once_t plumbing for a per-thread key
- * whose sole purpose is running `destructor_fn` when a thread that touched it
- * exits. pthread_once's init callback takes no arguments, so each key still
- * needs its own file-scope create-trampoline; this macro is what keeps that
- * trampoline's shape (and any future fix to it) in exactly one place instead
- * of hand-copied per module. Requires <pthread.h> to already be included by
- * the caller. Expands to `key_var`/`once_var`/`create_fn` at file scope -
- * follow with GV_TLS_KEY_ENSURE(once_var, create_fn) before first use.
- */
 #define GV_TLS_KEY_DEFINE(key_var, once_var, create_fn, destructor_fn)   \
     static pthread_key_t  key_var;                                       \
     static pthread_once_t once_var = PTHREAD_ONCE_INIT;                  \

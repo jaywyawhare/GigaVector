@@ -51,9 +51,9 @@ typedef struct {
 
 /** A single delivery work item placed on the queue. */
 typedef struct {
-    char *url;                /* Destination URL (owned, must gv_free) */
-    char *json_body;          /* JSON payload  (owned, must gv_free) */
-    char *secret;             /* HMAC secret   (owned, may be NULL) */
+    char *url;
+    char *json_body;
+    char *secret;
     int max_retries;
     int timeout_ms;
     int attempt;
@@ -61,18 +61,14 @@ typedef struct {
 } DeliveryWork;
 
 struct GV_WebhookManager {
-    /* Registered webhooks */
     WebhookEntry webhooks[MAX_WEBHOOKS];
     size_t webhook_count;
 
-    /* Change stream subscribers */
     SubscriberEntry subscribers[MAX_SUBSCRIBERS];
     size_t subscriber_count;
 
-    /* Statistics */
     GV_WebhookStats stats;
 
-    /* Work queue for background delivery */
     DeliveryWork queue[WORK_QUEUE_SIZE];
     size_t queue_head;
     size_t queue_tail;
@@ -81,12 +77,10 @@ struct GV_WebhookManager {
     DeliveryWork retry[WORK_QUEUE_SIZE];
     size_t retry_count;
 
-    /* Thread pool */
     pthread_t workers[DELIVERY_THREADS];
     int workers_running;
     int stop_requested;
 
-    /* Synchronization */
     pthread_mutex_t mutex;
     pthread_cond_t queue_cond;
 };
@@ -114,12 +108,10 @@ GV_WebhookManager *webhook_create(void) {
         return NULL;
     }
 
-    /* Start background delivery threads */
     mgr->stop_requested = 0;
     mgr->workers_running = 1;
     for (int i = 0; i < DELIVERY_THREADS; i++) {
         if (pthread_create(&mgr->workers[i], NULL, delivery_thread_func, mgr) != 0) {
-            /* If we can't start all threads, stop those already started */
             mgr->stop_requested = 1;
             pthread_cond_broadcast(&mgr->queue_cond);
             for (int j = 0; j < i; j++) {
@@ -139,13 +131,11 @@ GV_WebhookManager *webhook_create(void) {
 void webhook_destroy(GV_WebhookManager *mgr) {
     if (!mgr) return;
 
-    /* Signal workers to stop */
     pthread_mutex_lock(&mgr->mutex);
     mgr->stop_requested = 1;
     pthread_cond_broadcast(&mgr->queue_cond);
     pthread_mutex_unlock(&mgr->mutex);
 
-    /* Join worker threads */
     if (mgr->workers_running) {
         for (int i = 0; i < DELIVERY_THREADS; i++) {
             pthread_join(mgr->workers[i], NULL);
@@ -153,7 +143,6 @@ void webhook_destroy(GV_WebhookManager *mgr) {
         mgr->workers_running = 0;
     }
 
-    /* Drain remaining work items */
     while (mgr->queue_size > 0) {
         DeliveryWork *w = &mgr->queue[mgr->queue_head];
         free_delivery_work(w);
@@ -166,7 +155,6 @@ void webhook_destroy(GV_WebhookManager *mgr) {
     }
     mgr->retry_count = 0;
 
-    /* Free webhook entries */
     for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
         if (mgr->webhooks[i].in_use) {
             gv_free(mgr->webhooks[i].id);
@@ -186,16 +174,14 @@ int webhook_register(GV_WebhookManager *mgr, const char *webhook_id,
 
     pthread_mutex_lock(&mgr->mutex);
 
-    /* Check for duplicate id */
     for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
         if (mgr->webhooks[i].in_use &&
             strcmp(mgr->webhooks[i].id, webhook_id) == 0) {
             pthread_mutex_unlock(&mgr->mutex);
-            return -1; /* already exists */
+            return -1;
         }
     }
 
-    /* Find gv_free slot */
     int slot = -1;
     for (size_t i = 0; i < MAX_WEBHOOKS; i++) {
         if (!mgr->webhooks[i].in_use) {
@@ -206,7 +192,7 @@ int webhook_register(GV_WebhookManager *mgr, const char *webhook_id,
 
     if (slot < 0) {
         pthread_mutex_unlock(&mgr->mutex);
-        return -1; /* full */
+        return -1;
     }
 
     WebhookEntry *entry = &mgr->webhooks[slot];
@@ -255,7 +241,7 @@ int webhook_unregister(GV_WebhookManager *mgr, const char *webhook_id) {
     }
 
     pthread_mutex_unlock(&mgr->mutex);
-    return -1; /* not found */
+    return -1;
 }
 
 int webhook_pause(GV_WebhookManager *mgr, const char *webhook_id) {
@@ -297,7 +283,6 @@ int webhook_resume(GV_WebhookManager *mgr, const char *webhook_id) {
 int webhook_list(const GV_WebhookManager *mgr, char ***out_ids, size_t *out_count) {
     if (!mgr || !out_ids || !out_count) return -1;
 
-    /* We cast away const to lock; the logical state is not modified. */
     GV_WebhookManager *m = (GV_WebhookManager *)mgr;
 
     pthread_mutex_lock(&m->mutex);
@@ -321,7 +306,6 @@ int webhook_list(const GV_WebhookManager *mgr, char ***out_ids, size_t *out_coun
         if (m->webhooks[i].in_use) {
             ids[idx] = gv_dup_cstr(m->webhooks[i].id);
             if (!ids[idx]) {
-                /* Roll back */
                 for (size_t j = 0; j < idx; j++) gv_free(ids[j]);
                 gv_free(ids);
                 pthread_mutex_unlock(&m->mutex);
@@ -362,7 +346,7 @@ int webhook_subscribe(GV_WebhookManager *mgr, GV_EventType mask,
 
     if (slot < 0) {
         pthread_mutex_unlock(&mgr->mutex);
-        return -1; /* full */
+        return -1;
     }
 
     SubscriberEntry *entry = &mgr->subscribers[slot];
@@ -391,7 +375,7 @@ int webhook_unsubscribe(GV_WebhookManager *mgr, GV_ChangeCallback cb) {
     }
 
     pthread_mutex_unlock(&mgr->mutex);
-    return -1; /* not found */
+    return -1;
 }
 
 int webhook_fire(GV_WebhookManager *mgr, const GV_Event *event) {
@@ -479,7 +463,6 @@ static char *build_json_payload(const GV_Event *event) {
     const char *collection = event->collection ? event->collection : "default";
     const char *type_str = event_type_string(event->event_type);
 
-    /* Conservative upper bound for the formatted string */
     size_t needed = strlen(type_str) + strlen(collection) + 128;
     char *buf = gv_alloc(needed);
     if (!buf) return NULL;
@@ -506,7 +489,6 @@ static int compute_signature(const char *secret, const char *body,
 
     if (rc != 0) return -1;
 
-    /* Convert to hex string */
     static const char hex_digits[] = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
         out_hex[i * 2]     = hex_digits[(hmac[i] >> 4) & 0x0f];
@@ -525,7 +507,6 @@ static int deliver_webhook(const DeliveryWork *work) {
     size_t num_hdrs = 0;
     hdrs[num_hdrs++] = "Content-Type: application/json";
 
-    /* Compute HMAC signature if a secret is configured */
     char sig_header[128];
     char sig_hex[65];
     if (work->secret && work->secret[0]) {
@@ -576,9 +557,9 @@ static void webhook_timed_wait(GV_WebhookManager *mgr, uint64_t ms) {
  * Ownership of work's heap pointers transfers to the queue on success.
  */
 static int enqueue_delivery(GV_WebhookManager *mgr, DeliveryWork *work) {
-    if (mgr->queue_size >= WORK_QUEUE_SIZE) return -1; /* queue full */
+    if (mgr->queue_size >= WORK_QUEUE_SIZE) return -1;
 
-    mgr->queue[mgr->queue_tail] = *work; /* shallow copy */
+    mgr->queue[mgr->queue_tail] = *work;
     mgr->queue_tail = (mgr->queue_tail + 1) % WORK_QUEUE_SIZE;
     mgr->queue_size++;
 

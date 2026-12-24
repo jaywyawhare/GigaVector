@@ -34,14 +34,12 @@
 #define N_INIT  500
 #define PAGE_SZ  50
 
-/* Build a trivial distinct vector: vec[i] = (float)id for all dims. */
 static void make_vec(float *buf, size_t id) {
     for (int d = 0; d < DIM; d++) {
         buf[d] = (float)id;
     }
 }
 
-/* basic scroll exhausts all N_INIT vectors with no duplicates */
 static int test_full_scroll(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");
@@ -59,7 +57,6 @@ static int test_full_scroll(void) {
     ASSERT(cursor.page_size == PAGE_SZ, "page_size stored");
     ASSERT(cursor.snapshot_count == N_INIT, "snapshot_count == N_INIT");
 
-    /* Track seen IDs to detect duplicates. */
     int seen[N_INIT];
     memset(seen, 0, sizeof(seen));
 
@@ -84,14 +81,12 @@ static int test_full_scroll(void) {
         total += n;
         pages++;
 
-        /* Safety: prevent infinite loop in buggy implementations. */
         ASSERT(pages <= N_INIT + 1, "too many pages");
     }
 
     ASSERT(total == N_INIT, "total == N_INIT");
     ASSERT(pages == N_INIT / PAGE_SZ, "correct page count");
 
-    /* Calling cursor_next after exhaustion should return 0 results safely. */
     size_t n_after = 0;
     ASSERT(gv_db_cursor_next(db, &cursor, page, &n_after) == 0, "cursor_next after exhaustion");
     ASSERT(n_after == 0, "zero results after exhaustion");
@@ -104,7 +99,6 @@ static int test_full_scroll(void) {
     return 0;
 }
 
-/* inserts after cursor_open do not appear in pages (snapshot isolation) */
 static int test_snapshot_isolation(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");
@@ -118,13 +112,11 @@ static int test_snapshot_isolation(void) {
     GV_ScrollCursor cursor;
     ASSERT(gv_db_cursor_open(db, NULL, PAGE_SZ, &cursor) == 0, "cursor_open");
 
-    /* Insert extra vectors AFTER cursor is opened. */
     for (size_t i = N_INIT; i < N_INIT + 100; i++) {
         make_vec(vec, i);
         ASSERT(db_add_vector(db, vec, DIM) == 0, "insert post-cursor");
     }
 
-    /* Drain the cursor; ids must all be < N_INIT (pre-snapshot). */
     GV_SearchResult *page = (GV_SearchResult *)malloc(PAGE_SZ * sizeof(GV_SearchResult));
     ASSERT(page != NULL, "alloc page buffer");
 
@@ -137,7 +129,6 @@ static int test_snapshot_isolation(void) {
         ASSERT(gv_db_cursor_next(db, &cursor, page, &n) == 0, "cursor_next");
         for (size_t j = 0; j < n; j++) {
             size_t id = page[j].id;
-            /* Must be within the original snapshot. */
             ASSERT(id < N_INIT, "snapshot isolation: id < N_INIT");
             ASSERT(seen[id] == 0, "no duplicate id");
             seen[id] = 1;
@@ -153,7 +144,6 @@ static int test_snapshot_isolation(void) {
     return 0;
 }
 
-/* invalid argument handling */
 static int test_invalid_args(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");
@@ -173,14 +163,13 @@ static int test_invalid_args(void) {
     ASSERT(gv_db_cursor_next(db, &cursor, NULL, &n) == -1, "NULL out");
     ASSERT(gv_db_cursor_next(db, &cursor, &res, NULL) == -1, "NULL n");
 
-    gv_db_cursor_close(NULL); /* must not crash */
+    gv_db_cursor_close(NULL);
     gv_db_cursor_close(&cursor);
 
     db_close(db);
     return 0;
 }
 
-/* empty database returns zero results on first cursor_next */
 static int test_empty_db(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");
@@ -199,7 +188,6 @@ static int test_empty_db(void) {
     return 0;
 }
 
-/* generation counter increments on mutations */
 static int test_generation_counter(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");

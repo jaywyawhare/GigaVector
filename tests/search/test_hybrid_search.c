@@ -59,18 +59,15 @@ static int test_create_destroy(void) {
 
 static int test_linear_fusion_util(void) {
     double score = hybrid_linear_fusion(0.8, 0.6, 0.7, 0.3);
-    /* 0.7*0.8 + 0.3*0.6 = 0.56 + 0.18 = 0.74 */
     ASSERT(fabs(score - 0.74) < 0.001, "linear fusion should compute correctly");
     return 0;
 }
 
 static int test_rrf_fusion_util(void) {
-    /* RRF: 1/(k+rank_v) + 1/(k+rank_t) */
     double score = hybrid_rrf_fusion(1, 2, 60.0);
     double expected = 1.0 / (60.0 + 1.0) + 1.0 / (60.0 + 2.0);
     ASSERT(fabs(score - expected) < 0.0001, "RRF fusion should compute correctly");
 
-    /* rank 0 means not found -- only one term contributes */
     double score2 = hybrid_rrf_fusion(3, 0, 60.0);
     double expected2 = 1.0 / (60.0 + 3.0);
     ASSERT(fabs(score2 - expected2) < 0.0001, "RRF with one missing rank should work");
@@ -79,7 +76,6 @@ static int test_rrf_fusion_util(void) {
 
 static int test_normalize_score(void) {
     double n = hybrid_normalize_score(5.0, 2.0, 10.0);
-    /* (5-2)/(10-2) = 3/8 = 0.375 */
     ASSERT(fabs(n - 0.375) < 0.001, "normalize should map to [0,1]");
 
     double n2 = hybrid_normalize_score(5.0, 5.0, 5.0);

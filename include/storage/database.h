@@ -33,10 +33,6 @@
 extern "C" {
 #endif
 
-/* Optional change-notification sinks (see admin/cdc.h, admin/webhook.h).
- * Forward-declared here so a database can hold them without a hard include;
- * the typedefs match the canonical ones in those headers (C11 permits the
- * identical redefinition). */
 typedef struct GV_CDCStream GV_CDCStream;
 typedef struct GV_WebhookManager GV_WebhookManager;
 
@@ -152,7 +148,6 @@ typedef struct GV_Database {
     pthread_mutex_t observability_mutex; /**< Mutex for observability data. */
     GV_Memory memory_pool;             /**< Tracked long-lived allocations (gv_db_alloc). */
 
-    /* IVF incremental retraining */
     int retrain_enabled;               /**< Non-zero to enable automatic drift-triggered retrain. */
     float retrain_drift_threshold;     /**< Drift ratio above which retrain is triggered (default 0.15). */
     size_t retrain_min_new_vectors;    /**< Min inserts before drift is checked (default 50000). */
@@ -163,7 +158,6 @@ typedef struct GV_Database {
     int retrain_thread_joinable;       /**< 1 when retrain_thread holds a live (unjoined) handle. */
     pthread_t retrain_thread;          /**< Background retrain thread handle. */
     pthread_mutex_t retrain_mutex;     /**< Mutex protecting retrain state fields. */
-    /* Tiered storage */
     int tiering_enabled;                /**< Non-zero when tiered storage is active. */
     uint64_t hot_max_age_seconds;       /**< Age threshold (s) for HOT->WARM demotion (default 86400). */
     uint64_t warm_max_age_seconds;      /**< Age threshold (s) for WARM->COLD demotion (default 604800). */
@@ -178,7 +172,6 @@ typedef struct GV_Database {
     GV_CDCStream *cdc_stream;          /**< Optional CDC sink; NULL unless attached. Notified on insert/update/delete. */
     GV_WebhookManager *webhook_mgr;    /**< Optional webhook/change-stream sink; NULL unless attached. */
     GV_PointIDMap *id_map;             /**< String primary-key (chunk_id) -> internal index. Persisted to a "{filepath}.ids" sidecar. */
-    /* MVCC transactions */
     uint64_t commit_version;           /**< Monotonic version stamped by each committed write txn (0 = no txns yet). */
     uint64_t checkpoint_gen;           /**< Monotonic checkpoint generation (snapshot<->WAL handoff); 0 = never checkpointed. */
     uint64_t compaction_epoch;         /**< Bumped by every slot-renumbering compaction (see db_compaction_epoch). */
@@ -664,8 +657,6 @@ void db_set_webhook_manager(GV_Database *db, GV_WebhookManager *mgr);
 /** @brief Return the attached webhook manager, or NULL. */
 GV_WebhookManager *db_get_webhook_manager(const GV_Database *db);
 
-/* Identity seam: string primary key (chunk_id) support */
-
 /**
  * @brief Add a vector keyed by a string id (e.g. a chunk_id).
  *
@@ -1138,12 +1129,6 @@ void db_stop_background_compaction(GV_Database *db);
  */
 int db_compact(GV_Database *db);
 
-/* ---- WiscKey key-value separation (opt-in blob store) ----
- * A durable, GC-capable value store (see storage/value_store.h) attached to the
- * database. Keys are uint64; values live in an append-only log while the key
- * index stays in memory (rebuilt from the log on reopen). Useful for offloading
- * large auxiliary payloads (documents, blobs) away from the dense vector store. */
-
 /** @brief Enable the value store, backing it with a log at @p path. @return 0 on success, -1 on error. */
 int db_value_store_enable(GV_Database *db, const char *path);
 /** @brief Put/replace a value for @p key. @return 0 on success, -1 on error or if not enabled. */
@@ -1155,13 +1140,8 @@ int db_value_store_delete(GV_Database *db, uint64_t key);
 /** @brief Garbage-collect the value store's log. @return 0 on success, -1 otherwise. */
 int db_value_store_gc(GV_Database *db);
 
-/* Internal (transaction commit path): set a thread-local MVCC create_version
- * stamp applied by the next db_add_vector call(s) on this thread. 0 clears it. */
 void db_set_commit_stamp(uint64_t stamp);
 
-/* Internal (transaction commit path): when set non-zero on this thread,
- * db_add_vector applies to the index but suppresses its own per-insert WAL
- * record so the commit can write a single atomic TXN record instead. 0 clears. */
 void db_set_wal_suppress(int on);
 
 /**

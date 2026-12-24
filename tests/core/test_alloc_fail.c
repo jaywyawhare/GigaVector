@@ -23,7 +23,6 @@
 
 #define ASSERT(cond) do { if (!(cond)) { fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); return -1; } } while (0)
 
-/* Deterministic dim=4 embedder for ingest. */
 static int embed_fn(void *ctx, const char **texts, size_t n, size_t dim, float *out) {
     (void)ctx;
     for (size_t j = 0; j < n; j++) {
@@ -35,8 +34,6 @@ static int embed_fn(void *ctx, const char **texts, size_t n, size_t dim, float *
     return 0;
 }
 
-/* Drive the chunker under a failure injected at each of the first N
- * allocations. It must never crash and must return 0 or -1. */
 static int test_chunker_oom(void) {
     const char *text = "the quick brown fox jumps over the lazy dog again and again";
     for (long fail = 0; fail < 24; fail++) {
@@ -44,10 +41,9 @@ static int test_chunker_oom(void) {
         GV_Chunk *chunks = NULL;
         size_t count = 0;
         int rc = gv_chunk_document(text, 4, 1, "docX", &chunks, &count);
-        gv_alloc_reset_fail(); /* disarm before any cleanup allocation */
+        gv_alloc_reset_fail();
         ASSERT(rc == 0 || rc == -1);
         if (rc == 0) {
-            /* Success path: chunks must be consistent. */
             for (size_t i = 0; i < count; i++)
                 ASSERT(chunks[i].chunk_index == i);
         }
@@ -57,7 +53,6 @@ static int test_chunker_oom(void) {
     return 0;
 }
 
-/* Drive the SQL parser/executor under injected failures. */
 static int test_sql_oom(void) {
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL);
@@ -90,7 +85,6 @@ static int test_sql_oom(void) {
     return 0;
 }
 
-/* Drive the Cypher parser/executor under injected failures. */
 static int test_cypher_oom(void) {
     GV_KGConfig cfg;
     kg_config_init(&cfg);
@@ -109,10 +103,6 @@ static int test_cypher_oom(void) {
         "MATCH (a:Person)-[r:KNOWS]->(b) RETURN a.name, type(r), b.name",
         "CREATE (c:Person {name:'Carol'})",
     };
-    /* NOTE: the Cypher engine is not yet comprehensively OOM-safe (tokenizer ignores
-     * push() failures, some parser/executor allocations unchecked), so per-allocation
-     * injection can crash it - full coverage is a follow-up. Here we only sanity-check
-     * that queries execute and free cleanly with no injection. */
     for (size_t q = 0; q < sizeof(queries) / sizeof(queries[0]); q++) {
         GV_CypherResult result;
         memset(&result, 0, sizeof(result));
@@ -126,7 +116,6 @@ static int test_cypher_oom(void) {
     return 0;
 }
 
-/* Drive the document ingest coordinator under injected failures. */
 static int test_ingest_oom(void) {
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL);
@@ -150,22 +139,20 @@ static int test_ingest_oom(void) {
     return 0;
 }
 
-/* Sanity: with injection disabled the happy path still works, and the hook
- * fires exactly once when armed. */
 static int test_hook_semantics(void) {
     gv_alloc_reset_fail();
     void *p = gv_alloc(16);
-    ASSERT(p != NULL); /* disabled -> normal allocation */
+    ASSERT(p != NULL);
     gv_free(p);
 
-    gv_alloc_set_fail_after(0);      /* next allocation fails */
+    gv_alloc_set_fail_after(0);
     void *q = gv_alloc(16);
     ASSERT(q == NULL);
-    void *r = gv_alloc(16);          /* fires once then disarms */
+    void *r = gv_alloc(16);
     ASSERT(r != NULL);
     gv_free(r);
 
-    gv_alloc_set_fail_after(2);      /* third subsequent allocation fails */
+    gv_alloc_set_fail_after(2);
     void *a0 = gv_alloc(8);
     void *a1 = gv_alloc(8);
     void *a2 = gv_alloc(8);

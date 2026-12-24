@@ -34,7 +34,7 @@
 
 struct GV_TLSContext {
     SSL_CTX    *ssl_ctx;
-    char       *cert_path;   /* kept for cert_days_remaining */
+    char       *cert_path;
 };
 
 static void tls_log_errors(const char *prefix) {
@@ -64,7 +64,6 @@ GV_TLSContext *tls_create(const GV_TLSConfig *config) {
         return NULL;
     }
 
-    /* One-time library init (safe to call more than once in OpenSSL >= 1.1) */
     SSL_library_init();
     SSL_load_error_strings();
     OpenSSL_add_all_algorithms();
@@ -147,9 +146,6 @@ void tls_destroy(GV_TLSContext *ctx) {
 
 const char *tls_version_string(const GV_TLSContext *ctx) {
     if (!ctx || !ctx->ssl_ctx) return "unknown";
-    /* Create a temporary SSL object to query the negotiated protocol.
-     * Before any connection is made we report the highest version the
-     * context supports. */
     SSL *tmp = SSL_new(ctx->ssl_ctx);
     if (!tmp) return "unknown";
     const char *ver = SSL_get_version(tmp);
@@ -190,7 +186,7 @@ int tls_accept(GV_TLSContext *ctx, int client_fd, void **tls_conn) {
 
 int tls_read(void *tls_conn, void *buf, size_t len) {
     if (!tls_conn || !buf || len == 0) return -1;
-    if (len > INT_MAX) len = INT_MAX;  /* (int)len must not truncate/go negative */
+    if (len > INT_MAX) len = INT_MAX;
     int n = SSL_read((SSL *)tls_conn, buf, (int)len);
     if (n <= 0) {
         int err = SSL_get_error((SSL *)tls_conn, n);
@@ -228,7 +224,7 @@ static int tls_ssl_write_nosigpipe(SSL *ssl, const void *buf, int len) {
 
 int tls_write(void *tls_conn, const void *buf, size_t len) {
     if (!tls_conn || !buf || len == 0) return -1;
-    if (len > INT_MAX) len = INT_MAX;  /* (int)len must not truncate/go negative */
+    if (len > INT_MAX) len = INT_MAX;
     int n = tls_ssl_write_nosigpipe((SSL *)tls_conn, buf, (int)len);
     if (n <= 0) return -1;
     return n;
@@ -308,23 +304,16 @@ int tls_get_peer_cn(void *tls_conn, char *buf, size_t buf_size) {
     if (!tls_conn || !buf || buf_size == 0) return -1;
 
     SSL *ssl = (SSL *)tls_conn;
-    /* Only return a CN from a cert that actually verified against the trust store.
-     * With verify_client=0 a self-signed client cert is accepted at the SSL layer,
-     * so returning its (attacker-chosen) CN as an identity would be unsafe. */
     if (SSL_get_verify_result(ssl) != X509_V_OK) return -1;
     X509 *cert = SSL_get_peer_certificate(ssl);
     if (!cert) return -1;
 
-    /* LibreSSL returns a const X509_NAME*; the cast keeps this portable to the
-     * OpenSSL prototype (non-const) without discarding-qualifiers warnings. */
     X509_NAME *subject = (X509_NAME *)X509_get_subject_name(cert);
     if (!subject) {
         X509_free(cert);
         return -1;
     }
 
-    /* X509_NAME_get_text_by_NID is deprecated on LibreSSL but still the portable
-     * way to read a single CN; silence only that note, not the whole build. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     int idx = X509_NAME_get_text_by_NID(subject, NID_commonName,
@@ -358,9 +347,6 @@ int tls_cert_days_remaining(const GV_TLSContext *ctx) {
 
     X509_free(cert);
 
-    /* If sec_diff is negative the cert is already expired by a partial day,
-     * but day_diff may still be >= 0.  Be conservative: count only full
-     * positive days. */
     if (day_diff < 0) return 0;
     return day_diff;
 }
@@ -368,7 +354,7 @@ int tls_cert_days_remaining(const GV_TLSContext *ctx) {
 #else /* !GV_HAVE_OPENSSL */
 
 struct GV_TLSContext {
-    int dummy;  /* unused - structure must not be zero-sized */
+    int dummy;
 };
 
 int tls_is_available(void) {

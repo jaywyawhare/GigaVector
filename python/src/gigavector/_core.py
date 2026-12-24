@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable, List, Optional, Sequence
 from ._ffi import ffi, lib
 from .retry import GRAPH_RETRY, NETWORK_RETRY, RetryPolicy, VECTOR_RETRY, call_with_retry
 
-CData = Any  # CFFI pointer type alias
+CData = Any
 
 
 def _cstr(s: str | bytes | None, keepalive: list) -> CData:
@@ -1172,7 +1172,6 @@ class Database:
         lib.gv_search_results_free(results, n)
         return out
 
-    # ---- A/B testing (shadow index + traffic split) ----
 
     def ab_test_start(self, name: str, index_b: "IndexType" = None, split: float = 0.5) -> None:
         """Start an A/B test: shadow a second index type behind a traffic split.
@@ -1214,7 +1213,6 @@ class Database:
         """Stop the active A/B test and free its shadow index (no-op if none)."""
         lib.gv_db_ab_test_stop(self._db)
 
-    # ---- warm-up / recall / bulk import / transactions ----
 
     def warmup(self) -> None:
         """Prefetch the backing data/WAL into the OS page cache to avoid cold-start latency."""
@@ -1673,7 +1671,6 @@ class LLMConfig:
 
     def _to_c_config(self) -> CData:
         c_config = ffi.new("GV_LLMConfig *")
-        # Keep references to prevent GC of char[] buffers
         _refs: list = []
         c_config.provider = int(self.provider)
         _api_key = ffi.new("char[]", self.api_key.encode()); _refs.append(_api_key)
@@ -1693,7 +1690,7 @@ class LLMConfig:
             c_config.custom_prompt = _prompt
         else:
             c_config.custom_prompt = ffi.NULL
-        return c_config, _refs  # Caller must keep _refs alive until C call completes
+        return c_config, _refs
 
 
 @dataclass
@@ -1702,10 +1699,6 @@ class LLMMessage:
     content: str
 
     def _to_c_message(self) -> tuple[CData, CData, CData]:
-        # Return the char[] cdata buffers (not the source bytes): assigning a
-        # cdata into a struct field does NOT keep it alive in CFFI, so the
-        # caller must hold these references for the duration of the C call or
-        # c_msg.role/content dangle (use-after-free).
         c_role = ffi.new("char[]", self.role.encode())
         c_content = ffi.new("char[]", self.content.encode())
         c_msg = ffi.new("GV_LLMMessage *")
@@ -1784,13 +1777,11 @@ class LLM:
             raise ValueError("LLM instance is closed")
 
         c_messages = ffi.new("GV_LLMMessage[]", len(messages))
-        message_refs = []  # Keep references alive
+        message_refs = []
         
         for i, msg in enumerate(messages):
             c_msg, c_role, c_content = msg._to_c_message()
             c_messages[i] = c_msg[0]
-            # Pin the char[] buffers AND the struct so c_messages[i].role/content
-            # stay valid until gv_llm_generate_response returns below.
             message_refs.append((c_msg, c_role, c_content))
 
         response_format_bytes = response_format.encode() if response_format else ffi.NULL
@@ -1800,11 +1791,6 @@ class LLM:
             self._llm, c_messages, len(messages), response_format_bytes, c_response
         )
 
-        # The message role/content buffers are CFFI-owned (allocated via ffi.new
-        # in _to_c_message and pinned by message_refs through the call above).
-        # We must NOT pass them to gv_llm_message_free (that would free() a
-        # CFFI-owned pointer on the library heap - a cross-heap free that
-        # crashes on Windows); CFFI reclaims them when message_refs is dropped.
         del message_refs
 
         if result != 0:
@@ -2006,8 +1992,6 @@ class EmbeddingService:
         if result < 0:
             return [None] * len(texts)
 
-        # Success but NULL output array: return one None per input so callers can
-        # index the result positionally against `texts` (never a truncated list).
         if embeddings_ptr[0] == ffi.NULL:
             return [None] * len(texts)
 
@@ -2577,9 +2561,6 @@ class MemoryLayer:
         opts[0].min_timestamp = min_timestamp
         opts[0].max_timestamp = max_timestamp
         opts[0].memory_type = memory_type
-        # Keep the encoded source buffer alive across the C call (assigning a
-        # bare `bytes` to a `char *` field raises TypeError, and a temporary
-        # would dangle even if it didn't).
         c_source = ffi.new("char[]", source.encode()) if source else ffi.NULL
         opts[0].source = c_source
         c_idx = None
@@ -3481,7 +3462,6 @@ class Server:
         self._db = db
         c_config = ffi.new("GV_ServerConfig *")
         lib.gv_server_config_init(c_config)
-        # Keep references to char[] to prevent GC
         self._bind_address = None
         self._cors_origins = None
         self._api_key = None
@@ -3656,8 +3636,6 @@ def backup_create(db: Database, backup_path: str, options: BackupOptions | None 
         c_options.include_wal = 1 if options.include_wal else 0
         c_options.include_metadata = 1 if options.include_metadata else 0
         c_options.verify_after = 1 if options.verify_after else 0
-        # Keep the encoded key buffer alive across the C call; a bare bytes
-        # cannot be assigned to a `char *` field and a temporary would dangle.
         if options.encryption_key:
             _enc_key = ffi.new("char[]", options.encryption_key.encode())
             c_options.encryption_key = _enc_key
@@ -3989,7 +3967,6 @@ class ReplicationManager:
     def __init__(self, db: Database, config: ReplicationConfig) -> None:
         c_config = ffi.new("GV_ReplicationConfig *")
         lib.gv_replication_config_init(c_config)
-        # Keep references to char[] to prevent GC
         self._node_id = ffi.new("char[]", config.node_id.encode())
         self._listen_address = ffi.new("char[]", config.listen_address.encode())
         self._leader_address = None
@@ -4227,7 +4204,6 @@ class Cluster:
     def __init__(self, config: ClusterConfig) -> None:
         c_config = ffi.new("GV_ClusterConfig *")
         lib.gv_cluster_config_init(c_config)
-        # Keep references to char[] to prevent GC
         self._node_id = ffi.new("char[]", config.node_id.encode())
         self._listen_address = ffi.new("char[]", config.listen_address.encode())
         self._seed_nodes = ffi.new("char[]", config.seed_nodes.encode())
@@ -4998,7 +4974,6 @@ class AuthManager:
     def __init__(self, config: AuthConfig | None = None) -> None:
         c_config = ffi.new("GV_AuthConfig *")
         lib.gv_auth_config_init(c_config)
-        # Keep references to char[] to prevent GC
         self._jwt_secret = None
         self._jwt_issuer = None
         self._jwt_audience = None
@@ -5310,7 +5285,7 @@ class DBTransaction:
         """Apply the transaction. Raises ``TransactionConflict`` on a write-write conflict."""
         if self._done:
             return
-        rc = lib.gv_db_commit(self._txn)   # 0 = ok, 1 = conflict
+        rc = lib.gv_db_commit(self._txn)
         self._done = True
         if rc == 1:
             raise TransactionConflict("transaction aborted: write-write conflict")
@@ -6546,8 +6521,6 @@ class DiskANNIndex:
             c_cfg.build_beam_width = config.build_beam_width
             c_cfg.search_beam_width = config.search_beam_width
             if config.data_path:
-                # Keep the encoded path alive; a bare bytes can't be assigned to
-                # a `char *` cdata field (raises TypeError).
                 self._data_path = ffi.new("char[]", config.data_path.encode())
                 c_cfg.data_path = self._data_path
             c_cfg.cache_size_mb = config.cache_size_mb
@@ -6755,7 +6728,7 @@ class LateInteractionIndex:
 class RecommendConfig:
     positive_weight: float = 1.0
     negative_weight: float = 0.5
-    distance_type: int = 1  # COSINE
+    distance_type: int = 1
     oversample: int = 2
     exclude_input: bool = True
 
@@ -7087,7 +7060,7 @@ class EventType(IntEnum):
 @dataclass
 class WebhookConfig:
     url: str = ""
-    event_mask: int = 7  # ALL
+    event_mask: int = 7
     secret: str = ""
     max_retries: int = 3
     timeout_ms: int = 5000
@@ -9654,7 +9627,7 @@ class ScrollIterator:
 class DiscoveryConfig:
     positive_weight: float = 1.0
     negative_weight: float = 0.5
-    distance_type: int = 1  # COSINE
+    distance_type: int = 1
     oversample: int = 2
 
 
@@ -10204,7 +10177,6 @@ class MemoryStore:
         cfg = self._config
         rrf_k = cfg.rrf_k
 
-        # Content stream
         content_hits = self._db.search(query_vector, k=k * 3, distance=cfg.distance_type)
         content_ranks: dict[int, int] = {}
         content_scores: dict[int, float] = {}
@@ -10215,7 +10187,6 @@ class MemoryStore:
                 content_ranks[mid] = rank + 1
                 content_scores[mid] = hit.distance
 
-        # Context stream (cosine over stored context vectors)
         context_ranks: dict[int, int] = {}
         context_scores: dict[int, float] = {}
         if self._context_vectors:
@@ -10232,7 +10203,6 @@ class MemoryStore:
                 context_ranks[mid] = rank + 1
                 context_scores[mid] = dist
 
-        # Sparse stream
         sparse_ranks: dict[int, int] = {}
         sparse_scores: dict[int, float] = {}
         if query_text and self._bm25:
@@ -10240,7 +10210,6 @@ class MemoryStore:
                 sparse_ranks[hit.doc_id] = rank + 1
                 sparse_scores[hit.doc_id] = hit.score
 
-        # RRF fusion
         all_ids = set(content_ranks) | set(context_ranks) | set(sparse_ranks)
         fused: list[MemorySearchHit] = []
         for mid in all_ids:
@@ -10496,9 +10465,6 @@ class PostingCatalog:
         pq_m: int = 0,
         pq_codebook: Sequence[float] | None = None,
     ) -> None:
-        # Per-call keepalive: these buffers only need to outlive the synchronous
-        # append C call (which copies the data), so scope them locally instead of
-        # growing self._keepalive unboundedly across every append().
         _ka: list = []
         dim = len(data)
         arr = ffi.new("float[]", list(data))

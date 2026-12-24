@@ -126,7 +126,7 @@ static int test_ivfflat_range_search(void) {
 
     GV_IVFFlatConfig config = {
         .nlist      = 4,
-        .nprobe     = 4, /* probe all lists for thorough range search */
+        .nprobe     = 4,
         .train_iters = 10,
         .use_cosine = 0
     };

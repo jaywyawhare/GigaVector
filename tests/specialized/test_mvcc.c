@@ -133,7 +133,6 @@ static int test_gc(void) {
 }
 
 static int test_null_safety(void) {
-    /* gv_mvcc_create with 0 dimension may return NULL or handle gracefully */
     GV_MVCCManager *mgr = gv_mvcc_create(0);
     if (mgr != NULL) {
         gv_mvcc_destroy(mgr);

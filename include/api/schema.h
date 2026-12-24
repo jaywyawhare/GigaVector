@@ -19,7 +19,7 @@ typedef struct {
     char name[64];
     GV_SchemaFieldType type;
     int required;
-    char default_value[256];  /* string representation of default */
+    char default_value[256];
 } GV_SchemaField;
 
 typedef struct {
@@ -70,9 +70,9 @@ int schema_validate(const GV_Schema *schema, const char *const *keys,
 
 typedef struct {
     char name[64];
-    int added;      /* 1 if field was added in new schema */
-    int removed;    /* 1 if field was removed in new schema */
-    int type_changed; /* 1 if field type changed */
+    int added;
+    int removed;
+    int type_changed;
     GV_SchemaFieldType old_type;
     GV_SchemaFieldType new_type;
 } GV_SchemaDiff;

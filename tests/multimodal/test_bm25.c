@@ -37,7 +37,6 @@ static int test_add_and_search(void) {
     GV_BM25Result results[3];
     int n = bm25_search(idx, "brown fox", 3, results);
     ASSERT(n >= 1, "search for 'brown fox' should find at least 1 result");
-    /* The top result should be doc 0 or 1 (both contain "brown fox") */
     ASSERT(results[0].doc_id == 0 || results[0].doc_id == 1,
            "top result should be doc 0 or 1");
     ASSERT(results[0].score > 0.0, "top result score should be positive");

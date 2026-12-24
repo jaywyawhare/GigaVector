@@ -90,17 +90,17 @@ struct GV_Cluster {
     GV_ClusterConfig config;
     char *local_node_id;
     GV_ShardManager *shard_mgr;
-    GV_ShardRpcServer *rpc_server;   /* serves distributed search to peers */
+    GV_ShardRpcServer *rpc_server;
 
     GV_Raft         *raft;
     pthread_mutex_t  raft_lock;
     pthread_t        raft_thread;
     _Atomic int      raft_running;
-    char           **raft_addrs;     /* index -> "host:port" */
+    char           **raft_addrs;
     size_t           raft_n;
     int              raft_my_index;
     RaftPeer        *raft_peers;
-    GV_RaftLog      *raft_log;       /* durable log+vote when config.raft_data_dir is set (else NULL) */
+    GV_RaftLog      *raft_log;
     unsigned char   *secret;
     size_t           secret_len;
     ClusterProposal *pending_head, *pending_tail;
@@ -324,7 +324,6 @@ uint16_t cluster_rpc_port(const GV_Cluster *cluster) {
         ? shard_rpc_server_port(cluster->rpc_server) : 0;
 }
 
-/* This node's advertised address: listen host + the actual bound RPC port. */
 static void cluster_self_addr(GV_Cluster *c, char *out, size_t sz) {
     char host[256];
     uint16_t port;
@@ -335,7 +334,6 @@ static void cluster_self_addr(GV_Cluster *c, char *out, size_t sz) {
     snprintf(out, sz, "%s:%u", host, (unsigned)(rp ? rp : port));
 }
 
-/* Membership provider: newline-separated addresses of self + live peers. */
 static int cluster_members_cb(char *out, size_t sz, void *ctx) {
     GV_Cluster *c = (GV_Cluster *)ctx;
     char self[288];
@@ -600,8 +598,6 @@ static void raft_send_cb(void *ctx, int to, const GV_RaftMsg *msg) {
     pthread_mutex_unlock(&p->mu);
 }
 
-/* Durable-state callbacks (used only when config.raft_data_dir is set). Each
- * returns 0/-1 so a failed fsync rolls back the append and is never acked. */
 static int cluster_raft_persist_vote(void *ctx, uint64_t term, int voted_for) {
     GV_Cluster *c = (GV_Cluster *)ctx;
     return c->raft_log ? raft_log_set_meta(c->raft_log, term, voted_for) : 0;
@@ -1194,7 +1190,6 @@ int cluster_start(GV_Cluster *cluster) {
 
     pthread_rwlock_unlock(&cluster->rwlock);
 
-    /* Auto-start the search RPC listener so peers can query this node's shards. */
     if (cluster->config.listen_address && !cluster->rpc_server) {
         char host[256];
         uint16_t port;

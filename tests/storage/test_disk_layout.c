@@ -15,14 +15,12 @@ static int test_default_sector_size(void) {
 }
 
 static int test_normalize_zero(void) {
-    /* 0 normalizes to the default sector size. */
     ASSERT(gv_disk_normalize_sector_size(0) == GV_DISK_SECTOR_SIZE_DEFAULT,
            "zero should normalize to default");
     return 0;
 }
 
 static int test_normalize_nonzero_passthrough(void) {
-    /* Any non-zero value is returned unchanged. */
     ASSERT(gv_disk_normalize_sector_size(512) == 512,
            "512 should pass through unchanged");
     ASSERT(gv_disk_normalize_sector_size(4096) == 4096,
@@ -33,14 +31,13 @@ static int test_normalize_nonzero_passthrough(void) {
 }
 
 static int test_normalize_large(void) {
-    size_t big = (size_t)1 << 20; /* 1 MiB */
+    size_t big = (size_t)1 << 20;
     ASSERT(gv_disk_normalize_sector_size(big) == big,
            "large non-zero value should pass through unchanged");
     return 0;
 }
 
 static int test_deprecated_alias(void) {
-    /* The deprecated alias must still resolve to the default. */
     ASSERT(GV_POSTING_DEFAULT_SECTOR_SIZE == GV_DISK_SECTOR_SIZE_DEFAULT,
            "deprecated alias should equal default");
     return 0;

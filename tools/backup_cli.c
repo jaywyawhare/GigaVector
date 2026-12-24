@@ -103,14 +103,12 @@ int main(int argc, char *argv[]) {
         printf("\n");
     }
 
-    /* Configure backup options */
     GV_BackupOptions options;
     backup_options_init(&options);
     options.compression = compress ? GV_BACKUP_COMPRESS_ZLIB : GV_BACKUP_COMPRESS_NONE;
     options.encryption_key = encrypt_key;
     options.verify_after = !no_verify;
 
-    /* Create backup */
     GV_BackupResult *result = backup_create_from_file(
         source, dest, &options,
         verbose ? progress_callback : NULL,

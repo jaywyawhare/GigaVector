@@ -60,12 +60,11 @@ static int test_check_strong(void) {
     ASSERT(mgr != NULL, "create manager");
 
     GV_ConsistencyConfig config = consistency_strong();
-    /* For STRONG, only leader (lag=0) should pass */
     int ok = consistency_check(mgr, &config, 0, 100);
     ASSERT(ok == 1 || ok == 0, "check with lag=0 should return valid result");
 
     int fail = consistency_check(mgr, &config, 5000, 95);
-    (void)fail; /* Result depends on implementation - just ensure no crash */
+    (void)fail;
 
     consistency_destroy(mgr);
     return 0;
@@ -138,7 +137,6 @@ static int test_check_session_consistency(void) {
 
     GV_ConsistencyConfig config = consistency_session(token);
 
-    /* Replica at position 60 >= 50 should satisfy read-your-writes */
     int ok = consistency_check(mgr, &config, 0, 60);
     ASSERT(ok == 1, "replica ahead of session should pass");
 

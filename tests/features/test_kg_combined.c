@@ -1,4 +1,3 @@
-/* Phase 1 - KG combined-DB integration: chunk facet, reverse edges, db-delegated similarity. */
 #include <stdio.h>
 #include <string.h>
 #include "features/knowledge_graph.h"
@@ -178,7 +177,6 @@ int main(void) {
     uint64_t bletchley = kg_add_entity(kg, "Bletchley Park", "Place", NULL, 0);
     ASSERT(turing && machine && bletchley, "add 3 entities");
 
-    /* 1.3 chunk facet */
     uint64_t r1 = kg_add_relation_with_chunk(kg, turing, "invented", machine, 1.0f, "doc1:0001");
     kg_add_relation_with_chunk(kg, turing, "worked_at", bletchley, 1.0f, "doc1:0000");
     ASSERT(r1 != 0, "add_relation_with_chunk");
@@ -193,7 +191,6 @@ int main(void) {
     ASSERT(n == 1 && strcmp(tr[0].predicate, "worked_at") == 0, "chunk doc1:0000 -> worked_at");
     kg_free_triples(tr, n);
 
-    /* 1.2 reverse edges: who "invented" the machine? */
     GV_KGTriple rv[8];
     int rn = kg_query_reverse(kg, machine, "invented", rv, 8);
     ASSERT(rn == 1 && rv[0].subject_id == turing, "reverse: machine <-invented- Turing");
@@ -201,7 +198,6 @@ int main(void) {
 
     kg_destroy(kg);
 
-    /* 1.1 db-delegated similarity: entities mirrored into an attached DB */
     GV_KGConfig cfg2; kg_config_init(&cfg2); cfg2.embedding_dimension = 4;
     GV_KnowledgeGraph *kg2 = kg_create(&cfg2);
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_HNSW);
@@ -214,7 +210,7 @@ int main(void) {
     ASSERT(a && b, "add 2 entities with embeddings (mirrored to db)");
 
     GV_KGSearchResult res[4];
-    float q[4] = {0.9f, 0.1f, 0, 0}; /* closest to A */
+    float q[4] = {0.9f, 0.1f, 0, 0};
     int sn = kg_search_similar(kg2, q, 4, 2, res);
     ASSERT(sn >= 1, "kg_search_similar via db returns results");
     ASSERT(res[0].entity_id == a, "top entity is A (db-delegated cosine)");

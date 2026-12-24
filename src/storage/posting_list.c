@@ -37,14 +37,10 @@
 #define GV_POSTING_CAT_LOG_MIN_COMPACT (1u << 20)
 #define GV_POSTING_SEG_FMT_V1      1u
 #define GV_POSTING_SEG_FMT_V2      2u
-#define GV_POSTING_SEG_FMT_V3      3u   /* 24-byte entry hdr: id + flags + u32 version + u64 commit_ts */
+#define GV_POSTING_SEG_FMT_V3      3u
 #define GV_POSTING_SEG_HDR_SIZE    64u
-/* Per-entry header size: V1/V2 = 16 (id8, ver1, flags1, dim4), V3 = 24
- * (id8, flags1, pad3, version-u32, commit_ts-u64). */
 #define GV_POSTING_ENTRY_HDR_V12   16u
 #define GV_POSTING_ENTRY_HDR_V3    24u
-/* Soft cap on encoded segment payload bytes before append splits into multiple
- * segments (Dgraph-style bounded posting-list parts). */
 #define GV_POSTING_MAX_SEGMENT_BYTES (2u * 1024u * 1024u)
 #define GV_POSTING_CAT_HDR_SIZE    16u
 #define GV_POSTING_HDR_PAYLOAD_OFF 40u
@@ -145,10 +141,6 @@ static GV_DiskPageCache *posting_active_cache(const GV_PostingCatalog *cat)
     return cat->shared_cache ? cat->shared_cache : cat->page_cache;
 }
 
-/* Build the page-cache key "post:<path>" into key[0..keylen).  Returns 0 on
- * success, -1 if the result was truncated.  A truncated key is dangerous
- * because two distinct long paths could collapse to the same key and alias
- * each other's cached bytes, so callers must treat truncation as "no cache". */
 static int posting_cache_make_key(char *key, size_t keylen, const char *path)
 {
     int n = snprintf(key, keylen, "post:%s", path);
@@ -367,12 +359,10 @@ static int posting_visit_entry(PostingParseCtx *pc, size_t off)
     memcpy(&entry.vector_id, data + off, 8);
 
     if (pc->info.format_version >= GV_POSTING_SEG_FMT_V3) {
-        /* V3: id8 | flags1 | pad3 | version-u32 @12 | commit_ts-u64 @16 | payload @24 */
         entry.flags = data[off + 8];
         memcpy(&entry.version, data + off + 12, 4);
         memcpy(&entry.commit_ts, data + off + 16, 8);
     } else {
-        /* V1/V2: id8 | version-u8 @8 | flags1 @9 | dim-u32 @12 | payload @16 */
         entry.version = data[off + 8];
         entry.flags = data[off + 9];
         entry.commit_ts = 0;
@@ -519,7 +509,6 @@ int posting_segment_encode_ex(uint64_t head_id, uint64_t sequence,
 
     size_t off = entries_offset;
     for (size_t i = 0; i < entry_count; ++i) {
-        /* V3 entry: id8 | flags1 | pad3 | version-u32 @12 | commit_ts-u64 @16 | payload @24 */
         memcpy(buf + off, &entries[i].vector_id, 8);
         buf[off + 8] = entries[i].flags;
         memcpy(buf + off + 12, &entries[i].version, 4);
@@ -610,8 +599,6 @@ static int posting_segment_read_file_cached(GV_PostingCatalog *cat, const char *
             uint8_t *buf = NULL;
             if (posting_read_file_bytes(path, &buf, &len) != 0) return -1;
             int rc = posting_segment_parse_buffer_impl(buf, len, cat->sector_size, 0, fn, ctx);
-            /* The cache stores its own copy of the bytes, so we always own and
-             * must free `buf` regardless of whether the insert succeeded. */
             (void)gv_disk_page_cache_insert(cache, key, buf, len);
             gv_free(buf);
             return rc;
@@ -1097,9 +1084,6 @@ int posting_catalog_append_segment(GV_PostingCatalog *cat, uint64_t head_id,
     return posting_catalog_append_segment_ex(cat, head_id, entries, entry_count, dimension, &params);
 }
 
-/* Encode + durably write one segment for `head_id`, stamped with `commit_ts`,
- * and register it in the catalog.  Does NOT persist the catalog index (the
- * caller saves once after all segments of a batch are written). */
 static int posting_catalog_write_segment(GV_PostingCatalog *cat, uint64_t head_id,
                                          const GV_PostingWriteEntry *entries, size_t entry_count,
                                          size_t dimension, const GV_PostingSegmentParams *local,
@@ -1160,10 +1144,6 @@ static int posting_catalog_write_segment(GV_PostingCatalog *cat, uint64_t head_i
     return 0;
 }
 
-/* Undo the segments registered by this append batch (indices [from, count)):
- * delete their on-disk files and drop their catalog refs, restoring
- * segment_count so the catalog is left as if the batch never ran (all-or-nothing).
- * The catalog is NOT saved here, so no partial state is persisted. */
 static void posting_catalog_rollback_batch(GV_PostingCatalog *cat, size_t from)
 {
     for (size_t i = from; i < cat->segment_count; ++i) {
@@ -1187,20 +1167,14 @@ int posting_catalog_append_segment_ex(GV_PostingCatalog *cat, uint64_t head_id,
     GV_PostingSegmentParams local = { .payload_type = GV_POSTING_PAYLOAD_FLOAT };
     if (params) local = *params;
 
-    /* One append() is one logical commit -> one MVCC timestamp shared by all of
-     * this batch's (possibly split) segments. */
     uint64_t commit_ts = ++cat->commit_counter;
 
-    /* Bound each segment's size (Dgraph-style split into parts): cap the number
-     * of entries so the encoded payload stays under GV_POSTING_MAX_SEGMENT_BYTES. */
     size_t stride = posting_entry_stride_fmt(GV_POSTING_SEG_FMT_V3, (uint8_t)local.payload_type,
                                              dimension, local.pq_m);
     size_t max_per_seg = (stride && GV_POSTING_MAX_SEGMENT_BYTES > stride)
                              ? (GV_POSTING_MAX_SEGMENT_BYTES / stride) : 1;
     if (max_per_seg == 0) max_per_seg = 1;
 
-    /* Remember where this batch's segments start so a mid-batch failure can roll
-     * back every segment durably written + registered so far (all-or-nothing). */
     size_t batch_start = cat->segment_count;
 
     if (entry_count == 0) {
@@ -1343,13 +1317,6 @@ static void posting_collect_free(CollectState *st)
     st->cap = 0;
 }
 
-/* Total order for dedup: primary sort is by vector_id (ascending) so equal-id
- * entries are grouped.  Within a group the WINNER must sort LAST because the
- * dedup keeps the last entry of each id run.  Winner precedence (most recent
- * write wins, delete-wins on ties): higher version, then higher commit_ts, then
- * a tombstone beats a live copy (delete-wins), then higher flags, and finally a
- * stable ordering by data pointer so the result is fully deterministic even for
- * otherwise-identical records. */
 static int posting_collected_cmp(const void *a, const void *b)
 {
     const CollectedEntry *ea = (const CollectedEntry *)a;
@@ -1357,8 +1324,6 @@ static int posting_collected_cmp(const void *a, const void *b)
     if (ea->vector_id != eb->vector_id) return (ea->vector_id < eb->vector_id) ? -1 : 1;
     if (ea->version != eb->version) return (ea->version < eb->version) ? -1 : 1;
     if (ea->commit_ts != eb->commit_ts) return (ea->commit_ts < eb->commit_ts) ? -1 : 1;
-    /* delete-wins: on an exact (id, version, commit_ts) tie the tombstone wins,
-     * so it must sort last (larger). */
     uint8_t da = (uint8_t)(ea->flags & GV_POSTING_FLAG_DELETED);
     uint8_t db = (uint8_t)(eb->flags & GV_POSTING_FLAG_DELETED);
     if (da != db) return (da < db) ? -1 : 1;
@@ -1483,10 +1448,6 @@ static int posting_tagged_visit_wrapper(void *ctx, const GV_PostingEntry *entry)
     return 0;
 }
 
-/* Same total order as posting_collected_cmp so the tagged view agrees with the
- * materialize/dedup view on which record wins for each vector_id.  The winner of
- * an id group is the LAST element after sort; segment_index provides the final
- * stable tiebreak (higher segment_index wins) so attribution is deterministic. */
 static int tagged_entry_cmp(const void *a, const void *b)
 {
     const TaggedEntry *ea = (const TaggedEntry *)a;
@@ -1562,13 +1523,6 @@ static int posting_catalog_reconcile_head_live_counts(GV_PostingCatalog *cat,
         }
         if (collected.items[i].flags & GV_POSTING_FLAG_DELETED) continue;
 
-        /* Attribute the live count to the segment that actually holds the
-         * WINNING record for this vector_id, so per-segment live counts match
-         * what materialize considers live.  The winning record has the same
-         * (version, commit_ts, flags) as the deduped survivor; when the same
-         * (id, version, commit_ts) exists in multiple segments, tagged is sorted
-         * with the winner last, so we take the LAST matching tagged entry
-         * (highest segment_index) - mirroring the dedup tie-break. */
         int found = 0;
         size_t win_seg = 0;
         for (size_t t = 0; t < tagged.count; ++t) {
@@ -1640,11 +1594,6 @@ int posting_catalog_head_stats(GV_PostingCatalog *cat, uint64_t head_id,
     return 0;
 }
 
-/* Drop this head's segments (below `seq_below`, i.e. sequence < seq_below; pass
- * UINT64_MAX to drop them all) from the catalog, returning their absolute file
- * paths so the caller can unlink them *after* the catalog is persisted.  This
- * mutates only the in-memory catalog; the caller must posting_catalog_save() to
- * make the removal durable and only then unlink the returned paths. */
 static int posting_catalog_drop_head_segments_below(GV_PostingCatalog *cat, uint64_t head_id,
                                                     uint64_t seq_below,
                                                     char ***out_paths, size_t *out_count)
@@ -1670,9 +1619,6 @@ static int posting_catalog_drop_head_segments_below(GV_PostingCatalog *cat, uint
                                   cat->segments[i].rel_path) != 0) {
                 for (size_t j = 0; j < path_n; ++j) gv_free(paths[j]);
                 gv_free(paths);
-                /* kept[] shallow-copies rel_path pointers still owned by
-                 * cat->segments (freed once at catalog close); free only the
-                 * kept array, not those aliased strings, and not twice. */
                 gv_free(kept);
                 return -1;
             }
@@ -1693,15 +1639,12 @@ static int posting_catalog_drop_head_segments_below(GV_PostingCatalog *cat, uint
             if (!paths[path_n]) {
                 for (size_t j = 0; j < path_n; ++j) gv_free(paths[j]);
                 gv_free(paths);
-                /* kept[] shallow-copies rel_path pointers still owned by
-                 * cat->segments (freed once at catalog close); free only the
-                 * kept array, not those aliased strings, and not twice. */
                 gv_free(kept);
                 return -1;
             }
             path_n++;
             gv_free(cat->segments[i].rel_path);
-            cat->segments[i].rel_path = NULL;  /* prevent double-free at close if a later iteration errors out */
+            cat->segments[i].rel_path = NULL;
             GV_DiskPageCache *cache = posting_active_cache(cat);
             if (cache) {
                 char key[1024];
@@ -1722,9 +1665,6 @@ static int posting_catalog_drop_head_segments_below(GV_PostingCatalog *cat, uint
     if (out_paths) {
         *out_paths = paths;
     } else {
-        /* No caller wants the paths back: this is only safe once the catalog is
-         * persisted, which the caller of this branch guarantees.  Retained for
-         * completeness; the durable compaction/rewrite paths pass out_paths. */
         for (size_t i = 0; i < path_n; ++i) {
             remove(paths[i]);
             gv_free(paths[i]);
@@ -1736,12 +1676,6 @@ static int posting_catalog_drop_head_segments_below(GV_PostingCatalog *cat, uint
     return 0;
 }
 
-/* Durably supersede this head's old segments after a new consolidated segment
- * has been appended and made durable.  `keep_seq` is the sequence of the newly
- * written segment (all strictly-lower sequences are old and get dropped).  Order
- * is: drop old refs from the in-memory catalog -> posting_catalog_save() so the
- * catalog on disk no longer references them -> only then unlink the old files.
- * At every crash point the on-disk catalog references only durable files. */
 static int posting_catalog_supersede_old_head_segments(GV_PostingCatalog *cat,
                                                         uint64_t head_id, uint64_t keep_seq)
 {
@@ -1752,13 +1686,10 @@ static int posting_catalog_supersede_old_head_segments(GV_PostingCatalog *cat,
         return -1;
     }
     if (posting_catalog_save(cat) != 0) {
-        /* Catalog still references the old segments on disk; leave the files in
-         * place so the next attempt can retry.  No data is lost. */
         for (size_t i = 0; i < old_count; ++i) gv_free(old_paths[i]);
         gv_free(old_paths);
         return -1;
     }
-    /* Catalog no longer references the old files: safe to unlink now. */
     for (size_t i = 0; i < old_count; ++i) {
         remove(old_paths[i]);
         gv_free(old_paths[i]);
@@ -1772,10 +1703,6 @@ int posting_catalog_compact_head(GV_PostingCatalog *cat, uint64_t head_id,
 {
     if (!cat || dimension == 0) return -1;
 
-    /* Incremental rollup: a head already condensed to a single segment has no
-     * delta segments to merge, so skip the O(head) materialize + rewrite
-     * entirely.  Any tombstones inside remain filtered at read time, so this is
-     * safe and makes repeated maintenance passes over clean heads O(1). */
     if (posting_catalog_segment_count_for_head(cat, head_id) <= 1) {
         return 0;
     }
@@ -1784,22 +1711,6 @@ int posting_catalog_compact_head(GV_PostingCatalog *cat, uint64_t head_id,
     memset(&view, 0, sizeof(view));
     if (posting_catalog_materialize_head(cat, head_id, &view) != 0) return -1;
 
-    /* Durability: write-new-then-delete-old.  We must NOT remove the old
-     * segment files until the consolidated segment + updated catalog are durable
-     * on disk.  Otherwise a crash after the remove() but before the new segment
-     * and catalog are persisted leaves a CRC-valid catalog referencing deleted
-     * files -> head data lost.
-     *
-     * Note the old segments are still registered in the catalog while we append,
-     * so posting_next_sequence() derives a strictly higher sequence for the new
-     * consolidated segment(s): their filenames can never collide with an old one.
-     * `keep_seq` = next_sequence captured now is the lowest sequence any appended
-     * segment can receive; every old segment has a strictly lower sequence.  After
-     * the append (which durably writes the new segment and saves a catalog
-     * referencing both old + new), we drop the old refs and unlink the old files.
-     * If a crash happens in that window, the catalog references the old + new
-     * segments; reads merge them and the new segment's higher commit_ts wins, so
-     * no data is lost - the stale files are simply reclaimed on the next pass. */
     uint64_t keep_seq = posting_next_sequence(cat, head_id);
     int rc = 0;
     if (view.count > 0) {
@@ -1833,12 +1744,6 @@ int posting_catalog_compact_head(GV_PostingCatalog *cat, uint64_t head_id,
     posting_head_view_free(&view);
     if (rc != 0) return rc;
 
-    /* New segment (if any) is now durable and referenced by the saved catalog.
-     * Only now is it safe to drop the superseded old segments: every old segment
-     * has sequence < keep_seq, while any just-appended segment has sequence >=
-     * keep_seq and is preserved.  When view.count == 0 nothing was appended, so
-     * this simply drops (and persists, then unlinks) all of the head's old
-     * segments. */
     return posting_catalog_supersede_old_head_segments(cat, head_id, keep_seq);
 }
 
@@ -1847,14 +1752,9 @@ int posting_catalog_maybe_rollup_head(GV_PostingCatalog *cat, uint64_t head_id,
 {
     if (!cat) return -1;
     if (min_segments < 2) min_segments = 2;
-    /* Incremental trigger: only pay the rollup cost once enough delta segments
-     * have accumulated for this head. */
     if (posting_catalog_segment_count_for_head(cat, head_id) < min_segments) return 0;
     return posting_catalog_compact_head(cat, head_id, dimension, use_sq8);
 }
-
-/* Live-id bitmap: a compact set of a head's live vector ids, built without
- * materializing payloads.  Enables IVF multi-probe set intersect/union. */
 
 typedef struct {
     uint64_t vector_id;
@@ -1887,9 +1787,6 @@ static int posting_idver_visit(void *ctx, const GV_PostingEntry *entry)
     return 0;
 }
 
-/* Same deterministic total order as posting_collected_cmp: within an id group
- * the winner (highest version, then commit_ts, then delete-wins) sorts LAST,
- * since head_live_ids keeps the last entry of each id run. */
 static int posting_idver_cmp(const void *a, const void *b)
 {
     const PostingIdVer *ea = (const PostingIdVer *)a;
@@ -1920,11 +1817,10 @@ int posting_catalog_head_live_ids(GV_PostingCatalog *cat, uint64_t head_id, GV_I
     if (!bm) { gv_free(c.items); return -1; }
     if (c.count == 0) { gv_free(c.items); *out = bm; return 0; }
 
-    /* Sort by (vector_id, version); the last occurrence of each id wins. */
     qsort(c.items, c.count, sizeof(PostingIdVer), posting_idver_cmp);
     for (size_t i = 0; i < c.count; ++i) {
         if (i + 1 < c.count && c.items[i].vector_id == c.items[i + 1].vector_id) continue;
-        if (c.items[i].flags & GV_POSTING_FLAG_DELETED) continue; /* tombstoned */
+        if (c.items[i].flags & GV_POSTING_FLAG_DELETED) continue;
         if (gv_id_bitmap_add(bm, c.items[i].vector_id) != 0) {
             gv_id_bitmap_free(bm);
             gv_free(c.items);
@@ -1943,13 +1839,6 @@ int posting_catalog_rewrite_head(GV_PostingCatalog *cat, uint64_t head_id,
     if (!cat || dimension == 0) return -1;
     if (entry_count > 0 && !entries) return -1;
 
-    /* Durability: write-new-then-delete-old (see posting_catalog_compact_head).
-     * `entries` are caller-owned and independent of the old segment files, so we
-     * append the replacement segment(s) first - while the old segments are still
-     * registered, so their sequences stay below the new ones and filenames can't
-     * collide - then, only after the new segment(s) and catalog are durable, drop
-     * and unlink the superseded files.  A crash mid-way leaves a CRC-valid catalog
-     * that still references durable files (old and/or new); no data is lost. */
     uint64_t keep_seq = posting_next_sequence(cat, head_id);
 
     int rc = 0;
@@ -1967,9 +1856,6 @@ int posting_catalog_rewrite_head(GV_PostingCatalog *cat, uint64_t head_id,
     }
     if (rc != 0) return rc;
 
-    /* New segment(s) (if any) durable and in the saved catalog: now supersede the
-     * old ones.  When entry_count == 0 nothing was appended and this drops,
-     * persists, then unlinks all of the head's old segments. */
     return posting_catalog_supersede_old_head_segments(cat, head_id, keep_seq);
 }
 

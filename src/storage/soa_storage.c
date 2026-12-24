@@ -15,7 +15,7 @@
 #include "storage/database.h"
 #include "core/sim_time.h"
 
-#define GV_SOA_SAVE_MAGIC 0x534F4153u /* "SOAS" */
+#define GV_SOA_SAVE_MAGIC 0x534F4153u
 #define GV_SOA_PIN_CHUNK ((size_t)64 << 20)
 
 #if !defined(_WIN32) && defined(MADV_POPULATE_WRITE)
@@ -574,10 +574,6 @@ int soa_storage_load(GV_SoAStorage *storage, FILE *in, uint32_t version)
         }
     }
 
-    /* Advance count as each record is fully read, NOT up front: a truncated
-     * file would otherwise leave slots [i, count) with uninitialized data but
-     * deleted==0 (segments do not zero the float block), i.e. live garbage
-     * vectors. On a mid-record failure, count reflects only what loaded. */
     storage->count = 0;
     storage->deleted_count = 0;
     for (size_t i = 0; i < (size_t)count; ++i) {
@@ -597,7 +593,6 @@ int soa_storage_load(GV_SoAStorage *storage, FILE *in, uint32_t version)
             if (deleted != 0) storage->deleted_count--;
             return -1;
         }
-        /* Timestamps are not persisted; initialize to 0 (oldest). */
         g->insert_timestamps[off] = 0;
         g->create_version[off] = 0;
         g->delete_version[off] = 0;

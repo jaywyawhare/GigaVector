@@ -10,17 +10,15 @@
 struct GV_QueryOptimizer {
     GV_CollectionStats stats;
 
-    /* Running averages updated via exponential moving average */
     double avg_latency_us;
     double avg_recall;
     size_t sample_count;
 
-    /* Heuristic thresholds */
-    size_t exact_scan_threshold;       /* Use exact scan below this count */
-    double selective_filter_threshold;  /* Selectivity below this -> oversample */
-    double ema_alpha;                  /* Exponential moving average alpha */
-    size_t ef_search_cap;              /* Hard cap on ef_search */
-    size_t nprobe_cap;                 /* Hard cap on nprobe */
+    size_t exact_scan_threshold;
+    double selective_filter_threshold;
+    double ema_alpha;
+    size_t ef_search_cap;
+    size_t nprobe_cap;
 };
 
 static double log2_safe(double x)
@@ -40,7 +38,6 @@ static size_t size_min(size_t a, size_t b)
     return a < b ? a : b;
 }
 
-/* IVFDisk on-disk index (GV_INDEX_TYPE_IVFDISK == 11) */
 #define GV_OPTIMIZER_IVFDISK 11
 
 static int is_ivf_disk_index(int index_type)
@@ -48,12 +45,10 @@ static int is_ivf_disk_index(int index_type)
     return index_type == GV_OPTIMIZER_IVFDISK;
 }
 
-/* ef_search recommendation (used internally and in public API) */
 static size_t compute_ef_search(const GV_QueryOptimizer *opt, size_t k)
 {
     size_t ef = size_max(k * 2, 50);
 
-    /* High-dimensional boost */
     if (opt->stats.dimension > 256) {
         ef = (size_t)((double)ef * 1.5);
     }
@@ -62,13 +57,11 @@ static size_t compute_ef_search(const GV_QueryOptimizer *opt, size_t k)
         ef = size_max(size_min(ef, 200), k);
     }
 
-    /* Hard cap */
     ef = size_min(ef, opt->ef_search_cap);
 
     return ef;
 }
 
-/* nprobe recommendation (used internally and in public API) */
 static size_t compute_nprobe(const GV_QueryOptimizer *opt)
 {
     size_t n = opt->stats.total_vectors;
@@ -89,7 +82,6 @@ static size_t compute_nprobe(const GV_QueryOptimizer *opt)
         }
     }
 
-    /* Hard cap */
     nprobe = size_min(nprobe, opt->nprobe_cap);
 
     return nprobe;
@@ -151,7 +143,6 @@ int optimizer_plan(const GV_QueryOptimizer *opt, size_t k,
 
     memset(plan, 0, sizeof(GV_QueryPlan));
 
-    /* Rule 1: small collection -> exact scan */
     if (opt->stats.total_vectors <= opt->exact_scan_threshold) {
         plan->strategy         = GV_PLAN_EXACT_SCAN;
         plan->estimated_recall = 1.0;
@@ -168,12 +159,10 @@ int optimizer_plan(const GV_QueryOptimizer *opt, size_t k,
         return 0;
     }
 
-    /* Rule 2: very selective filter -> oversample + post-filter */
     if (has_filter && filter_selectivity > 0.0 &&
         filter_selectivity < opt->selective_filter_threshold) {
 
         size_t oversample = (size_t)((double)k / filter_selectivity * 1.5);
-        /* Clamp oversample so it never exceeds total vectors */
         oversample = size_min(oversample, opt->stats.total_vectors);
 
         plan->strategy           = GV_PLAN_OVERSAMPLE_FILTER;
@@ -182,9 +171,8 @@ int optimizer_plan(const GV_QueryOptimizer *opt, size_t k,
         plan->nprobe             = compute_nprobe(opt);
         plan->rerank_top         = oversample;
         plan->use_metadata_index = 1;
-        plan->estimated_recall   = 0.95; /* typically high with oversample */
+        plan->estimated_recall   = 0.95;
 
-        /* Cost: index search for oversample_k, then linear filter */
         plan->estimated_cost = estimate_index_cost(&opt->stats, oversample,
                                                    plan->ef_search) +
                                (double)oversample * (double)opt->stats.dimension;
@@ -197,7 +185,6 @@ int optimizer_plan(const GV_QueryOptimizer *opt, size_t k,
         return 0;
     }
 
-    /* Rule 3: default index search */
     {
         size_t ef     = compute_ef_search(opt, k);
         size_t nprobe = compute_nprobe(opt);
@@ -213,7 +200,6 @@ int optimizer_plan(const GV_QueryOptimizer *opt, size_t k,
                                      ? estimate_ivfdisk_cost(&opt->stats, k, nprobe)
                                      : estimate_index_cost(&opt->stats, k, ef);
 
-        /* Recall estimate: higher ef -> better recall, rough heuristic */
         {
             double ef_ratio = (double)ef / (double)size_max(k, 1);
             plan->estimated_recall = 1.0 - 1.0 / (1.0 + ef_ratio);
@@ -238,16 +224,14 @@ void optimizer_record_result(GV_QueryOptimizer *opt, const GV_QueryPlan *plan,
     if (!opt || !plan)
         return;
 
-    (void)plan; /* plan info can be used for per-strategy tracking in future */
+    (void)plan;
 
     double alpha = opt->ema_alpha;
 
     if (opt->sample_count == 0) {
-        /* First sample: initialise directly */
         opt->avg_latency_us = (double)actual_latency_us;
         opt->avg_recall     = actual_recall;
     } else {
-        /* Exponential moving average */
         opt->avg_latency_us = alpha * (double)actual_latency_us +
                               (1.0 - alpha) * opt->avg_latency_us;
         opt->avg_recall     = alpha * actual_recall +
@@ -266,7 +250,7 @@ size_t optimizer_recommend_ef_search(const GV_QueryOptimizer *opt, size_t k)
 
 size_t optimizer_recommend_nprobe(const GV_QueryOptimizer *opt, size_t k)
 {
-    (void)k; /* nprobe is independent of k in current heuristic */
+    (void)k;
     if (!opt)
         return 8;
     return compute_nprobe(opt);

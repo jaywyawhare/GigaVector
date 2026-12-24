@@ -15,8 +15,6 @@
         }                         \
     } while (0)
 
-/* Build a small graph, save the snapshot, then mutate with the WAL attached
- * and never save again - simulating a crash after the mutations. */
 static int test_wal_replay_after_crash(void) {
     char path[512];
     ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graphwal", ".gvgr") == 0,
@@ -37,16 +35,13 @@ static int test_wal_replay_after_crash(void) {
     ASSERT(graph_set_node_prop(g, a, "name", "Alice") == 0, "node prop");
     ASSERT(graph_set_edge_prop(g, e1, "since", "2020") == 0, "edge prop");
 
-    /* Mutations that must also survive replay. */
     uint64_t d = graph_add_node(g, "Person");
     ASSERT(d, "add node d");
-    ASSERT(graph_remove_node(g, b) == 0, "remove b");   /* cascades e1 */
+    ASSERT(graph_remove_node(g, b) == 0, "remove b");
     ASSERT(graph_remove_edge(g, e2) == 0, "remove edge e2");
 
-    /* Crash: destroy without saving. The WAL file survives on disk. */
     graph_destroy(g);
 
-    /* Recovery: load snapshot + replay WAL. */
     GV_GraphDB *r = graph_load(path);
     ASSERT(r != NULL, "load + replay");
 
@@ -61,12 +56,10 @@ static int test_wal_replay_after_crash(void) {
            "removed edges stayed removed");
     ASSERT(graph_edge_count(r) == 0, "all edges gone via cascade + removal");
 
-    /* The recovered WAL stays attached: further mutations keep logging. */
     uint64_t f = graph_add_node(r, "Person");
     ASSERT(f > 0, "post-recovery mutation");
     graph_destroy(r);
 
-    /* Reload once more: snapshot + grown WAL must include post-recovery op. */
     GV_GraphDB *r2 = graph_load(path);
     ASSERT(r2 != NULL, "second reload");
     ASSERT(graph_node_count(r2) == 4, "second reload includes new node");
@@ -79,7 +72,6 @@ static int test_wal_replay_after_crash(void) {
     return 0;
 }
 
-/* A save to the attached snapshot path truncates the WAL (checkpoint). */
 static int test_wal_checkpoint_on_save(void) {
     char path[512];
     ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_graphwal_ckpt", ".gvgr") == 0,
@@ -93,13 +85,10 @@ static int test_wal_checkpoint_on_save(void) {
     uint64_t a = graph_add_node(g, "X");
     ASSERT(a, "add node");
 
-    /* Saving to the attached path checkpoints the WAL away. */
     ASSERT(graph_save(g, path) == 0, "checkpointing save");
 
     graph_destroy(g);
 
-    /* No crash happened; the log was truncated at save time, so loading must
-     * produce exactly the saved state either way. */
     GV_GraphDB *r = graph_load(path);
     ASSERT(r != NULL, "reload after checkpoint");
     ASSERT(graph_node_count(r) == 1, "state intact after checkpoint");

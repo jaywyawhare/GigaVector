@@ -40,7 +40,6 @@ static int test_kg_wal_replay_after_crash(void) {
     ASSERT(kg_set_relation_prop(kg, r1, "chunk_id", "doc:0001") == 0,
            "relation chunk prop");
 
-    /* Mutations that must also survive replay. */
     uint64_t e5 = kg_add_entity(kg, "Temp", "Person", NULL, 0);
     ASSERT(e5, "add temp entity");
     uint64_t r3 = kg_add_relation(kg, e5, "likes", e1, 1.0f);
@@ -48,13 +47,11 @@ static int test_kg_wal_replay_after_crash(void) {
     ASSERT(kg_remove_relation(kg, r2) == 0, "remove relation r2");
     ASSERT(kg_remove_entity(kg, e5) == 0, "remove entity e5 (cascades r3)");
 
-    /* Crash: destroy without saving. */
     kg_destroy(kg);
 
     GV_KnowledgeGraph *r = kg_load(path);
     ASSERT(r != NULL, "load + replay");
 
-    /* Survivors: Alice, ACME, Bob, Embed (Temp removed). */
     uint64_t by_name[8];
     int n = kg_find_entities_by_name(r, "Alice", by_name, 8);
     ASSERT(n == 1 && by_name[0] == e1, "Alice survived with same id");
@@ -63,7 +60,6 @@ static int test_kg_wal_replay_after_crash(void) {
     n = kg_find_entities_by_type(r, "Company", by_name, 8);
     ASSERT(n == 1 && by_name[0] == e2, "type index intact after replay");
 
-    /* r2 was explicitly removed; r3 cascaded away with e5. */
     GV_KGTriple tr[8];
     int nt = kg_query_triples(r, &e3, NULL, NULL, tr, 8);
     ASSERT(nt == 0, "removed relation stayed removed");
@@ -77,13 +73,11 @@ static int test_kg_wal_replay_after_crash(void) {
     ASSERT(kg_remove_relations_by_chunk(r, "doc:0001") == 1,
            "chunk index rebuilt on replayed prop");
 
-    /* Replayed embedding is queryable. */
     const GV_KGEntity *ent = kg_get_entity(r, e4);
     ASSERT(ent != NULL && ent->dimension == 4 &&
            ent->embedding && ent->embedding[0] == 1.0f,
            "replayed embedding intact");
 
-    /* WAL stays attached post-recovery. */
     uint64_t e6 = kg_add_entity(r, "PostRecovery", "Person", NULL, 0);
     ASSERT(e6 > 0, "post-recovery mutation");
     kg_destroy(r);

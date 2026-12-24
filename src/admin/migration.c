@@ -26,7 +26,6 @@
 #include "storage/database.h"
 
 
-/* Batch size for progress updates and cancel checks */
 #define MIGRATION_BATCH_SIZE 100
 
 struct GV_Migration {
@@ -38,16 +37,15 @@ struct GV_Migration {
     uint64_t start_time_us;
     size_t dimension;
     int new_index_type;
-    const float *source_data;       /* not owned */
-    const void *new_index_config;   /* not owned */
-    void *new_index;                /* the built index, owned until taken */
+    const float *source_data;
+    const void *new_index_config;
+    void *new_index;
     int cancel_requested;
     int thread_joined;
     pthread_mutex_t mutex;
     char error_message[256];
 };
 
-/* helper: monotonic time in microseconds */
 static uint64_t now_us(void)
 {
     struct timespec ts;
@@ -55,7 +53,6 @@ static uint64_t now_us(void)
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
-/* helper: set error message under lock */
 static void migration_set_error(GV_Migration *mig, const char *msg)
 {
     pthread_mutex_lock(&mig->mutex);
@@ -64,7 +61,6 @@ static void migration_set_error(GV_Migration *mig, const char *msg)
     pthread_mutex_unlock(&mig->mutex);
 }
 
-/* helper: check cancel under lock */
 static int migration_is_cancelled(GV_Migration *mig)
 {
     int cancelled;
@@ -74,7 +70,6 @@ static int migration_is_cancelled(GV_Migration *mig)
     return cancelled;
 }
 
-/* helper: update progress under lock */
 static void migration_update_progress(GV_Migration *mig, size_t migrated)
 {
     pthread_mutex_lock(&mig->mutex);
@@ -85,8 +80,6 @@ static void migration_update_progress(GV_Migration *mig, size_t migrated)
     pthread_mutex_unlock(&mig->mutex);
 }
 
-/* Generic vector insertion loop shared by all index types except KDTREE.
-   Returns index on success, NULL on failure (error already set). */
 typedef int  (*mig_insert_fn)(void *index, GV_Vector *vec);
 typedef void (*mig_destroy_fn)(void *index);
 
@@ -129,7 +122,6 @@ static void *populate_index(GV_Migration *mig, void *index,
 
 static void *create_kdtree_index(GV_Migration *mig)
 {
-    /* KDTREE uses SoA storage directly; the caller builds the tree afterwards. */
     GV_SoAStorage *storage = soa_storage_create(mig->dimension, mig->total_vectors);
     if (!storage) {
         migration_set_error(mig, "Failed to create SoA storage for KDTREE migration");
@@ -244,7 +236,6 @@ static void *create_lsh_index(GV_Migration *mig)
 
 static void *create_ivfpq_index(GV_Migration *mig)
 {
-    /* Mirror database.c default IVF-PQ config. */
     GV_IVFPQConfig cfg = {.nlist = 64, .m = 8, .nbits = 8, .nprobe = 4, .train_iters = 15};
     const GV_IVFPQConfig *use_cfg =
         mig->new_index_config ? (const GV_IVFPQConfig *)mig->new_index_config : &cfg;
@@ -272,7 +263,6 @@ static void *create_ivfpq_index(GV_Migration *mig)
 
 static void *create_ivfsq8_index(GV_Migration *mig)
 {
-    /* Mirror database.c default IVF-SQ8 config. */
     GV_IVFSQ8Config cfg = {
         .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
         .per_dimension = 0, .default_rerank = 200
@@ -303,7 +293,6 @@ static void *create_ivfsq8_index(GV_Migration *mig)
 
 static void *create_ivfturboquant_index(GV_Migration *mig)
 {
-    /* Mirror database.c default IVF-TurboQuant config. */
     GV_IVFTurboQuantConfig cfg = {
         .nlist = 64, .nprobe = 4, .train_iters = 15, .use_cosine = 0,
         .default_rerank = 200,
@@ -337,13 +326,10 @@ static void *create_ivfturboquant_index(GV_Migration *mig)
 
 static void *create_rabitq_index(GV_Migration *mig)
 {
-    /* Mirror database.c default RaBitQ config. Passing NULL soa_storage lets
-       RaBitQ create and own its internal storage, which its destroy frees. */
     GV_RaBitQConfig cfg = {.seed = 42, .rerank_factor = 0};
     const GV_RaBitQConfig *use_cfg =
         mig->new_index_config ? (const GV_RaBitQConfig *)mig->new_index_config : &cfg;
 
-    /* RaBitQ needs no separate training step; codes are built on insert. */
     void *index = rabitq_create(mig->dimension, use_cfg, NULL);
     if (!index) {
         migration_set_error(mig, "Failed to create RaBitQ index");
@@ -355,8 +341,6 @@ static void *create_rabitq_index(GV_Migration *mig)
 
 static void *create_diskann_index(GV_Migration *mig)
 {
-    /* DiskANN builds its Vamana graph in one shot from the raw source vectors
-       and uses a default on-disk data path when data_path is NULL. */
     GV_DiskANNConfig cfg;
     diskann_config_init(&cfg);
     const GV_DiskANNConfig *use_cfg =
@@ -383,9 +367,6 @@ static void *create_diskann_index(GV_Migration *mig)
     return index;
 }
 
-/* Build a sparse inverted index from dense source vectors by keeping each
-   vector's non-zero components as (index, value) pairs - the natural dense->
-   sparse projection. Zero-only vectors become empty sparse vectors. */
 static void *create_sparse_index(GV_Migration *mig)
 {
     GV_SparseIndex *index = sparse_index_create(mig->dimension);
@@ -427,7 +408,6 @@ static void *create_sparse_index(GV_Migration *mig)
             migration_set_error(mig, "Failed to create sparse vector during SPARSE migration");
             return NULL;
         }
-        /* ownership of sv transfers to the index on success */
         if (sparse_index_add(index, sv) != 0) {
             sparse_vector_destroy(sv);
             gv_free(idxbuf); gv_free(valbuf);
@@ -445,10 +425,6 @@ static void *create_sparse_index(GV_Migration *mig)
     return index;
 }
 
-/* Pick a writable data directory for an IVFDisk migration: honour the
-   caller's config.data_dir when supplied, otherwise synthesize a unique path
-   under $TMPDIR/$TEMP/$TMP (or "." as a last resort). The index itself creates
-   the directory tree on open. */
 static void ivfdisk_pick_data_dir(const GV_Migration *mig, char *out, size_t out_size)
 {
     const char *base = getenv("TMPDIR");
@@ -511,7 +487,6 @@ static void *create_ivfdisk_index(GV_Migration *mig)
     return index;
 }
 
-/* migration thread entry point */
 static void *migration_thread_func(void *arg)
 {
     GV_Migration *mig = (GV_Migration *)arg;
@@ -574,7 +549,6 @@ static void *migration_thread_func(void *arg)
     pthread_mutex_lock(&mig->mutex);
 
     if (mig->cancel_requested) {
-        /* The create_*_index helper already cleaned up the index on cancel */
         mig->status = GV_MIGRATION_CANCELLED;
         mig->error_message[0] = '\0';
     } else if (new_index != NULL) {
@@ -583,8 +557,6 @@ static void *migration_thread_func(void *arg)
         mig->progress = 1.0;
         mig->vectors_migrated = mig->total_vectors;
     }
-    /* If new_index is NULL and not cancelled, status was already set to FAILED
-       by the create helper via migration_set_error. */
 
     pthread_mutex_unlock(&mig->mutex);
     return NULL;
@@ -629,7 +601,6 @@ int migration_get_info(const GV_Migration *mig, GV_MigrationInfo *info)
         return -1;
     }
 
-    /* Cast away const for mutex lock -- the mutex is logically mutable */
     GV_Migration *m = (GV_Migration *)(uintptr_t)mig;
 
     pthread_mutex_lock(&m->mutex);
@@ -677,7 +648,6 @@ int migration_cancel(GV_Migration *mig)
     pthread_mutex_lock(&mig->mutex);
 
     if (mig->status != GV_MIGRATION_PENDING && mig->status != GV_MIGRATION_RUNNING) {
-        /* Migration already finished; cannot cancel */
         pthread_mutex_unlock(&mig->mutex);
         return -1;
     }
@@ -713,8 +683,6 @@ void migration_destroy(GV_Migration *mig)
         return;
     }
 
-    /* Ensure the thread has finished before destroying.
-       If the caller did not call wait or cancel, request cancel and join. */
     pthread_mutex_lock(&mig->mutex);
     int still_running = (mig->status == GV_MIGRATION_PENDING ||
                          mig->status == GV_MIGRATION_RUNNING);
@@ -728,7 +696,6 @@ void migration_destroy(GV_Migration *mig)
         mig->thread_joined = 1;
     }
 
-    /* If the index was built but never taken, destroy it based on type */
     if (mig->new_index != NULL) {
         switch ((GV_IndexType)mig->new_index_type) {
         case GV_INDEX_TYPE_KDTREE:
@@ -771,7 +738,6 @@ void migration_destroy(GV_Migration *mig)
             ivfdisk_destroy((GV_IVFDiskIndex *)mig->new_index);
             break;
         default:
-            /* Unknown type -- best effort: do nothing to avoid double gv_free */
             break;
         }
         mig->new_index = NULL;

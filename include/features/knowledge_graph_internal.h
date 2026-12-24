@@ -157,7 +157,6 @@ int kg_remove_relation_prop_locked(GV_KnowledgeGraph *kg, uint64_t relation_id, 
 int kg_create_prop_index_locked(GV_KnowledgeGraph *kg, const char *key);
 int kg_drop_prop_index_locked(GV_KnowledgeGraph *kg, const char *key);
 
-/* Already external-linkage set helpers. */
 GV_IdBitmap *kg_predicate_relation_set(const GV_KnowledgeGraph *kg, const char *predicate);
 GV_IdBitmap *kg_entity_neighbor_set(const GV_KnowledgeGraph *kg, uint64_t entity_id,
                                     int direction);

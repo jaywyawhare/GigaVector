@@ -33,7 +33,7 @@
 #define GV_MUVERA_MAGIC       "GV_MUVR"
 #define GV_MUVERA_MAGIC_LEN   7
 #define GV_MUVERA_VERSION     1
-#define GV_MUVERA_NUM_BUCKETS 2   /* Binary hashing: bucket 0 and bucket 1. */
+#define GV_MUVERA_NUM_BUCKETS 2
 
 /**
  * @brief xoshiro256** state: 4 x uint64_t.
@@ -91,9 +91,6 @@ static float xoshiro_random_sign(GV_Xoshiro256 *rng) {
  */
 static float xoshiro_uniform(GV_Xoshiro256 *rng) {
     uint64_t v = xoshiro_next(rng);
-    /* [0,1) -> (-1,1): scale by 2 before subtracting 1. The previous form only
-     * subtracted 1, yielding [-1,0) - an all-non-positive projection matrix that
-     * destroys the zero-mean Johnson-Lindenstrauss property. */
     return ((float)(v >> 40) / (float)(1ULL << 24)) * 2.0f - 1.0f;
 }
 
@@ -142,7 +139,6 @@ static int muvera_encode_single(const GV_MuveraEncoder *enc,
         return 0;
     }
 
-    /* reduced_tokens: num_tokens x reduced_dim */
     float *reduced_tokens = (float *)gv_alloc(num_tokens * rd * sizeof(float));
     if (!reduced_tokens) return -1;
 
@@ -150,9 +146,6 @@ static int muvera_encode_single(const GV_MuveraEncoder *enc,
         muvera_project_token(enc, tokens + t * td, reduced_tokens + t * rd);
     }
 
-    /* Output layout: for projection i, bucket b:
-     *   output[(i * NUM_BUCKETS + b) * reduced_dim ... + reduced_dim - 1]
-     */
     size_t *bucket_counts = (size_t *)gv_calloc(np * GV_MUVERA_NUM_BUCKETS, sizeof(size_t));
     float *neg_dots = (float *)gv_alloc(np * sizeof(float));
     if (!bucket_counts || !neg_dots) {
@@ -211,7 +204,7 @@ static int muvera_encode_single(const GV_MuveraEncoder *enc,
 static const GV_MuveraConfig DEFAULT_CONFIG = {
     .token_dimension  = 128,
     .num_projections  = 64,
-    .output_dimension = 0,    /* 0 = auto-compute */
+    .output_dimension = 0,
     .seed             = 42,
     .normalize        = 1
 };
@@ -228,7 +221,6 @@ GV_MuveraEncoder *muvera_create(const GV_MuveraConfig *config) {
     if (cfg.num_projections == 0) cfg.num_projections = 64;
     if (cfg.seed == 0)            cfg.seed = 42;
 
-    /* output_dim = np * NUM_BUCKETS * rd; when unset, default output_dim = np * td / 4. */
     size_t np = cfg.num_projections;
     size_t td = cfg.token_dimension;
 
@@ -390,19 +382,13 @@ GV_MuveraEncoder *muvera_load(const char *path) {
         return NULL;
     }
 
-    /* Sanity-bound the individual fields before doing any allocation sized
-     * from them, and reject corrupt files whose declared output_dimension is
-     * inconsistent with num_projections * NUM_BUCKETS * reduced_dim.  Without
-     * this check a corrupt header could make muvera_encode write past the
-     * caller-supplied output buffer (which is sized to output_dimension). */
     {
-        const uint64_t GV_MUVERA_MAX_FIELD = (uint64_t)1 << 24; /* 16M cap */
+        const uint64_t GV_MUVERA_MAX_FIELD = (uint64_t)1 << 24;
         if (td > GV_MUVERA_MAX_FIELD || np > GV_MUVERA_MAX_FIELD ||
             od > GV_MUVERA_MAX_FIELD || rd > GV_MUVERA_MAX_FIELD) {
             fclose(fp);
             return NULL;
         }
-        /* np * NUM_BUCKETS * rd cannot overflow given the caps above. */
         if (od != np * (uint64_t)GV_MUVERA_NUM_BUCKETS * rd) {
             fclose(fp);
             return NULL;

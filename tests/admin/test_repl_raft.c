@@ -1,10 +1,3 @@
-/*
- * test_repl_raft.c - the Raft consensus core driving the replication layer.
- *
- * Three replication managers each own a raft node; messages are delivered
- * in-process and applied on replication_raft_tick(). Verifies a single leader
- * is elected and a submitted command commits across the cluster.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,7 +48,6 @@ int main(void) {
         for (int j = 0; j < N; j++)
             if (j != i) replication_register_raft_peer(mgr[i], j, mgr[j]);
 
-    /* Election. */
     run(mgr, 60, 10);
     ASSERT(count_leaders(mgr) == 1, "exactly one raft leader elected");
 
@@ -64,7 +56,6 @@ int main(void) {
         if (replication_get_role(mgr[i]) == GV_REPL_LEADER) leader = i;
     ASSERT(leader >= 0, "leader found");
 
-    /* Replicate a command and let it commit across the cluster. */
     uint64_t payload = 0x1234;
     ASSERT(replication_raft_submit(mgr[leader], &payload, sizeof(payload)) == 0, "submit on leader");
     ASSERT(replication_raft_submit(mgr[(leader + 1) % N], &payload, sizeof(payload)) == -1,

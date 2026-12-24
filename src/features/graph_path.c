@@ -32,7 +32,7 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
     GV_GAContext *ctx = gv_ga_build(g);
     if (!ctx) return -1;
     size_t N = gv_ga_count(ctx);
-    if (N == 0) { gv_ga_free(ctx); return 0; }  /* empty graph: empty result */
+    if (N == 0) { gv_ga_free(ctx); return 0; }
 
     uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
     double   *scores   = (double *)gv_alloc(N * sizeof(double));
@@ -48,7 +48,6 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
 
     size_t src = gv_ga_index(ctx, source);
     if (src == (size_t)-1) {
-        /* source not present: everything unreachable (all INFINITY) */
         out->node_ids = node_ids; out->scores = scores; out->count = N;
         gv_ga_free(ctx);
         return 0;
@@ -114,7 +113,6 @@ int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
     return 0;
 }
 
-/* A* (Dijkstra when heuristic == NULL) over out_edges. */
 int graph_astar(const GV_GraphDB *g, uint64_t from, uint64_t to,
                 GV_GraphHeuristic heuristic, void *user, GV_GraphPath *path) {
     if (path) {
@@ -189,18 +187,16 @@ int graph_astar(const GV_GraphDB *g, uint64_t from, uint64_t to,
         return -1;
     }
 
-    /* Reconstruct path by walking predecessors backwards from target. */
     size_t hops = 0;
     for (size_t cur = tidx; cur != sidx; cur = pred[cur]) {
         hops++;
-        if (pred[cur] == (size_t)-1) { /* shouldn't happen when found, guard anyway */
+        if (pred[cur] == (size_t)-1) {
             gv_free(gscore); gv_free(pred); gv_free(predE); gv_free(closed);
             gv_ga_free(ctx);
             return -1;
         }
     }
 
-    /* node_ids has hops+1 entries; edge_ids has hops entries. */
     uint64_t *node_ids = (uint64_t *)gv_alloc((hops + 1) * sizeof(uint64_t));
     uint64_t *edge_ids = hops ? (uint64_t *)gv_alloc(hops * sizeof(uint64_t)) : NULL;
     if (!node_ids || (hops && !edge_ids)) {
@@ -210,9 +206,8 @@ int graph_astar(const GV_GraphDB *g, uint64_t from, uint64_t to,
         return -1;
     }
 
-    /* fill back-to-front */
     size_t cur = tidx;
-    size_t ni = hops;         /* node write index */
+    size_t ni = hops;
     node_ids[ni] = gv_ga_id(ctx, cur);
     for (size_t k = hops; k > 0; k--) {
         edge_ids[k - 1] = predE[cur];
@@ -230,7 +225,6 @@ int graph_astar(const GV_GraphDB *g, uint64_t from, uint64_t to,
     return 0;
 }
 
-/* colors: 0 = white (unvisited), 1 = gray (on stack), 2 = black (done) */
 int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out) {
     if (cycle_out) {
         cycle_out->node_ids = NULL; cycle_out->edge_ids = NULL;
@@ -244,8 +238,7 @@ int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out
     if (N == 0) { if (is_dag) *is_dag = 1; gv_ga_free(ctx); return 0; }
 
     uint8_t *color = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
-    size_t  *parent = (size_t *)gv_alloc(N * sizeof(size_t));  /* dfs-tree parent */
-    /* explicit DFS stack: node + iteration cursor over its out_edges */
+    size_t  *parent = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t  *st_node = (size_t *)gv_alloc(N * sizeof(size_t));
     size_t  *st_iter = (size_t *)gv_alloc(N * sizeof(size_t));
     if (!color || !parent || !st_node || !st_iter) {
@@ -256,14 +249,14 @@ int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out
     for (size_t i = 0; i < N; i++) parent[i] = (size_t)-1;
 
     int acyclic = 1;
-    size_t cyc_from = (size_t)-1, cyc_to = (size_t)-1;  /* back-edge from -> to */
+    size_t cyc_from = (size_t)-1, cyc_to = (size_t)-1;
 
     for (size_t start = 0; start < N && acyclic; start++) {
         if (color[start] != 0) continue;
-        size_t sp = 0;                 /* stack pointer */
+        size_t sp = 0;
         st_node[sp] = start;
         st_iter[sp] = 0;
-        color[start] = 1;              /* gray */
+        color[start] = 1;
         sp++;
 
         while (sp > 0 && acyclic) {
@@ -276,20 +269,18 @@ int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out
                 size_t v = gv_ga_index(ctx, nu->out_edges[ei].neighbor_id);
                 if (v == (size_t)-1) continue;
                 if (color[v] == 0) {
-                    color[v] = 1;      /* gray */
+                    color[v] = 1;
                     parent[v] = u;
                     st_node[sp] = v;
                     st_iter[sp] = 0;
                     sp++;
                 } else if (color[v] == 1) {
-                    /* back edge to a gray node -> directed cycle u -> v */
                     acyclic = 0;
                     cyc_from = u;
                     cyc_to = v;
                 }
-                /* color[v]==2 (black): cross/forward edge, ignore */
             } else {
-                color[u] = 2;          /* black: fully explored */
+                color[u] = 2;
                 sp--;
             }
         }
@@ -299,23 +290,17 @@ int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out
 
     int rc = 0;
     if (!acyclic && cycle_out) {
-        /* Reconstruct the cycle: v = cyc_to ... up parents ... to cyc_from, then close.
-         * The cycle node list is: cyc_to, then the chain from cyc_from up to cyc_to
-         * following parent pointers, reversed. We collect cyc_from's ancestor chain
-         * until we reach cyc_to, giving the nodes of the cycle in path order. */
         size_t maxlen = N;
         size_t *chain = (size_t *)gv_alloc(maxlen * sizeof(size_t));
         if (!chain) { rc = -1; }
         else {
             size_t len = 0;
             size_t w = cyc_from;
-            chain[len++] = w;                 /* start from the tail of the back edge */
+            chain[len++] = w;
             while (w != cyc_to && parent[w] != (size_t)-1 && len < maxlen) {
                 w = parent[w];
                 chain[len++] = w;
             }
-            /* chain now holds cyc_from ... cyc_to (inclusive), from deepest up.
-             * Reverse it so it reads cyc_to -> ... -> cyc_from (edge direction). */
             uint64_t *node_ids = (uint64_t *)gv_alloc(len * sizeof(uint64_t));
             if (!node_ids) { rc = -1; }
             else {
@@ -323,7 +308,7 @@ int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out
                     node_ids[i] = gv_ga_id(ctx, chain[len - 1 - i]);
                 cycle_out->node_ids = node_ids;
                 cycle_out->edge_ids = NULL;
-                cycle_out->length = len;      /* number of nodes in the cycle */
+                cycle_out->length = len;
                 cycle_out->total_weight = 0.0f;
             }
             gv_free(chain);
@@ -335,11 +320,10 @@ int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out
     return rc;
 }
 
-/* Minimum spanning forest (Kruskal + union-find over undirected edges). */
 typedef struct {
     uint64_t edge_id;
     double   weight;
-    size_t   u, v;   /* dense endpoint indices */
+    size_t   u, v;
 } MSFEdge;
 
 static int msf_cmp(const void *a, const void *b) {
@@ -366,8 +350,6 @@ int graph_minimum_spanning_forest(const GV_GraphDB *g, GV_GraphEdgeSet *out) {
     size_t N = gv_ga_count(ctx);
     if (N == 0) { gv_ga_free(ctx); return 0; }
 
-    /* Collect unique undirected edges. Each edge appears once in its source
-     * node's out_edges; iterate all nodes' out_edges to enumerate every edge. */
     size_t total_edges = 0;
     for (size_t i = 0; i < N; i++) {
         const GV_GraphNode *ni = gv_ga_node(ctx, gv_ga_id(ctx, i));
@@ -414,8 +396,7 @@ int graph_minimum_spanning_forest(const GV_GraphDB *g, GV_GraphEdgeSet *out) {
     for (size_t k = 0; k < ecount; k++) {
         size_t ru = uf_find(par, edges[k].u);
         size_t rv = uf_find(par, edges[k].v);
-        if (ru == rv) continue;         /* would form a cycle */
-        /* union by rank */
+        if (ru == rv) continue;
         if (rank[ru] < rank[rv]) { size_t t = ru; ru = rv; rv = t; }
         par[rv] = ru;
         if (rank[ru] == rank[rv]) rank[ru]++;

@@ -8,21 +8,21 @@ extern "C" {
 #endif
 
 typedef enum {
-    GV_PLAN_EXACT_SCAN = 0,       /* Brute-force exact search */
-    GV_PLAN_INDEX_SEARCH = 1,     /* Use configured index */
-    GV_PLAN_OVERSAMPLE_FILTER = 2 /* Oversample then post-filter */
+    GV_PLAN_EXACT_SCAN = 0,
+    GV_PLAN_INDEX_SEARCH = 1,
+    GV_PLAN_OVERSAMPLE_FILTER = 2
 } GV_PlanStrategy;
 
 typedef struct {
     GV_PlanStrategy strategy;
-    size_t ef_search;              /* Recommended ef_search for HNSW */
-    size_t nprobe;                 /* Recommended nprobe for IVF */
-    size_t rerank_top;             /* Recommended rerank for PQ */
-    double estimated_cost;         /* Estimated relative cost (lower = faster) */
-    double estimated_recall;       /* Estimated recall (0.0 to 1.0) */
-    int use_metadata_index;        /* 1 if should use metadata index pre-filter */
-    size_t oversample_k;           /* If oversampling, how many to fetch before filter */
-    char explanation[256];         /* Human-readable plan explanation */
+    size_t ef_search;
+    size_t nprobe;
+    size_t rerank_top;
+    double estimated_cost;
+    double estimated_recall;
+    int use_metadata_index;
+    size_t oversample_k;
+    char explanation[256];
 } GV_QueryPlan;
 
 typedef struct {
@@ -30,7 +30,7 @@ typedef struct {
     size_t dimension;
     int index_type;
     double deleted_ratio;
-    double avg_vectors_per_filter_match; /* estimated filter selectivity */
+    double avg_vectors_per_filter_match;
     size_t last_search_latency_us;
 } GV_CollectionStats;
 

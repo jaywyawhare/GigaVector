@@ -10,7 +10,7 @@ extern "C" {
 
 typedef struct {
     char *resource;           /**< Namespace name, "prefix*" prefix match, or "*" for all. */
-    uint32_t permissions;     /* Bitmask of GV_Permission */
+    uint32_t permissions;
 } GV_RBACRule;
 
 typedef struct GV_RBACManager GV_RBACManager;
@@ -104,7 +104,7 @@ void rbac_free_string_list(char **list, size_t count);
  * @param mgr Manager instance.
  * @return 0 on success, -1 on error.
  */
-int rbac_init_defaults(GV_RBACManager *mgr);  /* Creates admin, writer, reader roles */
+int rbac_init_defaults(GV_RBACManager *mgr);
 
 /**
  * @brief Save state to a file.

@@ -549,7 +549,7 @@ static char *read_string(FILE *f) {
 int graph_schema_save(const GV_GraphSchema *schema, FILE *out) {
     if (!schema || !out) return -1;
 
-    uint32_t magic = 0x47534348; /* GSCH */
+    uint32_t magic = 0x47534348;
     uint32_t version = 1;
     if (fwrite(&magic, sizeof(magic), 1, out) != 1) return -1;
     if (fwrite(&version, sizeof(version), 1, out) != 1) return -1;

@@ -83,7 +83,6 @@ static int test_mmap_size(void) {
 
 static int test_mmap_data_contents(void) {
     cleanup();
-    /* Write a pattern: 0x00, 0x01, ..., 0xFF repeated */
     unsigned char buf[512];
     for (int i = 0; i < 512; i++) buf[i] = (unsigned char)(i & 0xFF);
     ASSERT(write_file(TMP_FILE, buf, sizeof(buf)) == 0, "write pattern");
@@ -153,7 +152,7 @@ static int test_mmap_large_file(void) {
     ASSERT(buf != NULL, "allocate 1MB buffer");
 
     for (size_t i = 0; i < file_size; i++) {
-        buf[i] = (unsigned char)(i % 251); /* prime modulus for varied pattern */
+        buf[i] = (unsigned char)(i % 251);
     }
 
     ASSERT(write_file(TMP_FILE_LARGE, buf, file_size) == 0, "write 1MB file");

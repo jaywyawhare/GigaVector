@@ -5,7 +5,6 @@
 
 #include "core/tcalloc.h"
 
-/* ---- Allocation accounting (see include/core/memory.h) ------------------- */
 #ifdef GV_PROFILE_ALLOC
 
 static size_t   s_live_bytes;
@@ -15,8 +14,6 @@ static uint64_t s_alloc_count;
 static uint64_t s_free_count;
 static uint64_t s_realloc_count;
 
-/* usable block size, or 0 for NULL — the real cost the allocator reserved
- * (size class / large payload for gv_tcalloc, malloc_usable_size under libc). */
 static inline size_t gv_block_size(void *p) {
     return gv_tc_usable_size(p);
 }
@@ -28,7 +25,6 @@ static inline void gv_acct_add(size_t bytes) {
     while (live > peak &&
            !__atomic_compare_exchange_n(&s_peak_bytes, &peak, live, 0,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-        /* peak reloaded into `peak`; retry until we win or someone set higher */
     }
 }
 static inline void gv_acct_sub(size_t bytes) {
@@ -52,11 +48,6 @@ void gv_alloc_stats(GV_AllocStats *out) {
 int gv_alloc_stats_enabled(void) { return 0; }
 #endif /* GV_PROFILE_ALLOC */
 
-/* Test-only allocation-failure injection (see include/core/memory.h contract).
- * Disabled by default (fail_after < 0), so normal builds pay one predictable
- * compare per allocation. fail_after = index of the allocation to fail (0 = the
- * next one), < 0 when disarmed. Not thread-synchronised - tests drive it single-
- * threaded. */
 long gv_alloc_fail_after = -1;
 long gv_alloc_fail_count = 0;
 
@@ -70,14 +61,13 @@ void gv_alloc_reset_fail(void) {
     gv_alloc_fail_count = 0;
 }
 
-/* Returns 1 if this allocation should be failed (and disarms injection). */
 static int gv_alloc_should_fail(void) {
     if (gv_alloc_fail_after < 0) {
-        return 0; /* disabled: single predictable branch, zero behaviour change */
+        return 0;
     }
     long idx = gv_alloc_fail_count++;
     if (idx == gv_alloc_fail_after) {
-        gv_alloc_fail_after = -1; /* fire exactly once, then disarm */
+        gv_alloc_fail_after = -1;
         return 1;
     }
     return 0;
@@ -180,9 +170,6 @@ void *gv_libc_realloc(void *ptr, size_t size) {
     return realloc(ptr, size);
 }
 
-/* Aligned allocations carry a 16-byte prefix just before the returned pointer:
- * the base gv_alloc block to free, and the requested size (for aligned realloc).
- * 16 bytes keeps the prefix itself aligned for any alignment >= 16. */
 void *gv_aligned_alloc(size_t size, size_t alignment) {
     if (size == 0) {
         return NULL;
@@ -191,7 +178,7 @@ void *gv_aligned_alloc(size_t size, size_t alignment) {
         alignment = 16;
     }
     if ((alignment & (alignment - 1)) != 0) {
-        return NULL; /* alignment must be a power of two */
+        return NULL;
     }
     size_t slack = alignment > 16 ? alignment : 16;
     if (size > SIZE_MAX - slack - 16) {
@@ -217,7 +204,7 @@ void *gv_aligned_realloc(void *ptr, size_t size, size_t alignment) {
     }
     size_t old = ((size_t *)ptr)[-2];
     if (size <= old) {
-        return ptr; /* already large enough and still aligned */
+        return ptr;
     }
     void *next = gv_aligned_alloc(size, alignment);
     if (next == NULL) {

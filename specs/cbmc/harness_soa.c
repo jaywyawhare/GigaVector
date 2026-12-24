@@ -1,16 +1,3 @@
-/*
- * CBMC harness: struct-of-arrays slot bookkeeping
- * (storage/soa_storage.c, compact_store.c, disk_layout.c, mmap.c).
- *
- * SoA storage hands out stable indices and marks deletes with tombstones
- * rather than compacting -- which is precisely why TTL cleanup and scroll
- * cursors are safe (see specs/quint/ttl.qnt, scroll_cursor.qnt). This harness
- * pins that behaviour down: indices stay valid, tombstones do not renumber, and
- * out-of-range access is rejected rather than read.
-  *
- * CBMC-SOURCES: src/storage/soa_storage.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 5
-*/
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -53,25 +40,20 @@ int main(void) {
         idx[i] = soa_storage_add(s, v, NULL);
     }
 
-    /* Indices are handed out densely and in order. */
     for (unsigned i = 1; i < N; i++)
         assert(idx[i] > idx[i - 1]);
     assert(soa_storage_count(s) == N);
 
-    /* Deleting is a TOMBSTONE: the count of slots does not shrink and the
-     * surviving indices keep pointing at the same rows. This is the property
-     * TTL cleanup and pagination depend on. */
     size_t before = soa_storage_count(s);
     if (soa_storage_mark_deleted(s, idx[0]) == 0) {
         assert(soa_storage_is_deleted(s, idx[0]) == 1);
-        assert(soa_storage_count(s) == before);        /* no renumbering */
+        assert(soa_storage_count(s) == before);
         for (unsigned i = 1; i < N; i++) {
             assert(soa_storage_is_deleted(s, idx[i]) == 0);
             assert(soa_storage_get_data(s, idx[i]) != NULL);
         }
     }
 
-    /* Out-of-range access is rejected, not read. */
     assert(soa_storage_get_data(s, before + 100) == NULL);
     assert(soa_storage_mark_deleted(s, before + 100) != 0);
 

@@ -13,14 +13,12 @@
 #define GV_CHUNK_DEFAULT_TOKENS  512
 #define GV_CHUNK_DEFAULT_OVERLAP 128
 
-/* A word span within the source text. */
 typedef struct { size_t start; size_t end; } WordSpan;
 
 static int is_space(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
-/* Tokenize into word spans (whitespace-delimited). Returns count, fills *out. */
 static size_t tokenize(const char *text, WordSpan **out) {
     size_t cap = 64, n = 0;
     WordSpan *w = (WordSpan *)gv_alloc(cap * sizeof(WordSpan));
@@ -57,7 +55,6 @@ int gv_chunk_document(const char *text, size_t chunk_tokens, size_t overlap_toke
     if (chunk_tokens == 0)   chunk_tokens = GV_CHUNK_DEFAULT_TOKENS;
     if (overlap_tokens >= chunk_tokens) overlap_tokens = chunk_tokens / 4;
 
-    /* Resolve doc_id (generate a uuid-derived one if not supplied). */
     char doc[32];
     if (doc_id && doc_id[0]) {
         snprintf(doc, sizeof(doc), "%s", doc_id);
@@ -66,7 +63,6 @@ int gv_chunk_document(const char *text, size_t chunk_tokens, size_t overlap_toke
         if (point_id_generate_uuid(uuid, sizeof(uuid)) != 0) {
             snprintf(doc, sizeof(doc), "doc");
         } else {
-            /* strip dashes, take up to 16 hex chars */
             size_t j = 0;
             for (size_t i = 0; uuid[i] && j < 16; i++) {
                 if (uuid[i] != '-') doc[j++] = uuid[i];
@@ -115,7 +111,7 @@ int gv_chunk_document(const char *text, size_t chunk_tokens, size_t overlap_toke
         ck->char_end = ce;
         nc++;
 
-        if (end_w == nwords) break; /* last chunk reached */
+        if (end_w == nwords) break;
     }
 
     gv_free(words);

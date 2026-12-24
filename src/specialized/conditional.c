@@ -291,7 +291,6 @@ uint64_t cond_get_version(const GV_CondManager *mgr, size_t index)
 {
     if (!mgr) return 0;
 
-    /* Read lock is sufficient for a version query */
     pthread_rwlock_rdlock(&mgr->db->rwlock);
 
     uint64_t ver = 0;

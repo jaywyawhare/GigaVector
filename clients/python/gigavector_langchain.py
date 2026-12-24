@@ -45,7 +45,6 @@ class GigaVectorStore(VectorStore):
         for i, (text, vec) in enumerate(zip(texts, vectors)):
             md = dict(metadatas[i]) if metadatas else {}
             md[self._text_key] = text
-            # The server stores string metadata values.
             md = {k: str(v) for k, v in md.items()}
             resp = self._client.add_vector(vec, md)
             indices = resp.get("indices") or []

@@ -44,12 +44,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         return 0;
     }
 
-    /* Header parser: fixed-size struct output, no allocation to leak. */
     GV_BackupHeader header;
     (void)backup_read_header(path, &header);
 
-    /* Full-file integrity parser: walks the body and checksums it. Returns an
-     * owned result that must be freed regardless of success/failure. */
     GV_BackupResult *res = backup_verify(path, NULL);
     if (res) {
         backup_result_free(res);

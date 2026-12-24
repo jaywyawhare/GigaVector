@@ -15,7 +15,7 @@ typedef struct {
 
 static inline GV_DstRng gv_dst_rng_seed(uint64_t seed) {
     GV_DstRng rng;
-    rng.state = seed ? seed : 0x475656454354ULL; /* "GVVECT" */
+    rng.state = seed ? seed : 0x475656454354ULL;
     return rng;
 }
 
@@ -39,7 +39,7 @@ static inline float gv_dst_rng_float(GV_DstRng *rng) {
 
 static inline uint64_t gv_dst_seed_from_env(void) {
     const char *env = getenv("GV_DST_SEED");
-    if (!env || !*env) return 0x4756473235ULL; /* "GVGV25" default */
+    if (!env || !*env) return 0x4756473235ULL;
     return (uint64_t)strtoull(env, NULL, 0);
 }
 

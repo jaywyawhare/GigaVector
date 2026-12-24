@@ -374,7 +374,6 @@ static int test_order_by_vector_distance_desc(void) {
     return 0;
 }
 
-/* DB with a numeric "score" metadata field for aggregate/range tests. */
 static GV_Database *create_scored_db(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     if (!db) return NULL;
@@ -459,7 +458,6 @@ static int test_where_between(void) {
 
 static int test_where_is_null(void) {
     GV_Database *db = create_test_db();
-    /* add one vector with no category metadata */
     float vn[DIM] = {9.0f, 9.0f, 9.0f, 9.0f};
     { int _r = db_add_vector(db, vn, DIM); (void)_r; }
     GV_SQLEngine *eng = sql_create(db);
@@ -502,7 +500,6 @@ static int test_aggregates(void) {
         sql_free_result(&r);
     }
 
-    /* aggregate with WHERE filter */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT SUM(score) FROM vectors WHERE score >= 30", &r) == 0, "filtered SUM should succeed");
     ASSERT(r.column_values && atof(r.column_values[0]) == 70.0, "SUM(score) where score>=30 == 70");
@@ -518,7 +515,6 @@ static int test_insert(void) {
     ASSERT(db && eng, "setup");
     GV_SQLResult r;
 
-    /* INSERT with metadata column */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng,
         "INSERT INTO vectors (vector, category) VALUES ([1.0,0.0,0.0,0.0], 'science')", &r) == 0,
@@ -526,13 +522,11 @@ static int test_insert(void) {
     ASSERT(r.indices && r.indices[0] == 1, "one row inserted");
     sql_free_result(&r);
 
-    /* bare vector INSERT (no metadata) */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "INSERT INTO vectors VALUES ([0.0,1.0,0.0,0.0])", &r) == 0,
         "bare INSERT should succeed");
     sql_free_result(&r);
 
-    /* verify count and that the metadata was stored */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT COUNT(*) FROM vectors", &r) == 0, "count should succeed");
     ASSERT(r.indices && r.indices[0] == 2, "two rows after two inserts");
@@ -543,7 +537,6 @@ static int test_insert(void) {
     ASSERT(r.indices && r.indices[0] == 1, "inserted metadata is queryable");
     sql_free_result(&r);
 
-    /* dimension mismatch is rejected */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "INSERT INTO vectors VALUES ([1.0,2.0])", &r) != 0,
         "wrong-dimension INSERT should fail");
@@ -552,7 +545,6 @@ static int test_insert(void) {
     return 0;
 }
 
-/* Dataset with two metadata columns (category, score) for GROUP BY / DISTINCT. */
 static GV_Database *create_grouped_db(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     if (!db) return NULL;
@@ -568,7 +560,6 @@ static GV_Database *create_grouped_db(void) {
     return db;
 }
 
-/* find the result row whose column `col` equals `v`; -1 if absent */
 static int sql_row_with(const GV_SQLResult *r, size_t col, const char *v) {
     for (size_t i = 0; i < r->row_count; i++)
         if (strcmp(r->column_values[i * r->column_count + col], v) == 0) return (int)i;
@@ -581,7 +572,6 @@ static int test_group_by(void) {
     ASSERT(db && eng, "setup");
     GV_SQLResult r;
 
-    /* GROUP BY category, COUNT(*) */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT category, COUNT(*) FROM vectors GROUP BY category ORDER BY category", &r) == 0,
            "GROUP BY COUNT should succeed");
@@ -592,7 +582,6 @@ static int test_group_by(void) {
     ASSERT(strcmp(r.column_values[ti*2+1], "2") == 0, "tech count 2");
     sql_free_result(&r);
 
-    /* GROUP BY category, SUM(score) */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT category, SUM(score) FROM vectors GROUP BY category", &r) == 0, "GROUP BY SUM");
     si = sql_row_with(&r, 0, "science"); ti = sql_row_with(&r, 0, "tech");
@@ -600,7 +589,6 @@ static int test_group_by(void) {
     ASSERT(atof(r.column_values[ti*2+1]) == 60.0, "tech SUM 60");
     sql_free_result(&r);
 
-    /* GROUP BY category, AVG(score) */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT category, AVG(score) FROM vectors GROUP BY category", &r) == 0, "GROUP BY AVG");
     si = sql_row_with(&r, 0, "science"); ti = sql_row_with(&r, 0, "tech");
@@ -608,7 +596,6 @@ static int test_group_by(void) {
     ASSERT(atof(r.column_values[ti*2+1]) == 30.0, "tech AVG 30");
     sql_free_result(&r);
 
-    /* multiple aggregates + AS alias */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT category, MIN(score) AS lo, MAX(score) AS hi FROM vectors GROUP BY category", &r) == 0,
            "GROUP BY MIN/MAX");
@@ -619,7 +606,6 @@ static int test_group_by(void) {
     ASSERT(atof(r.column_values[ti*3+1]) == 20.0 && atof(r.column_values[ti*3+2]) == 40.0, "tech min20 max40");
     sql_free_result(&r);
 
-    /* HAVING */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT category, COUNT(*) FROM vectors GROUP BY category HAVING COUNT(*) > 2", &r) == 0,
            "HAVING should succeed");
@@ -642,7 +628,6 @@ static int test_multi_aggregate_no_group(void) {
     ASSERT(db && eng, "setup");
     GV_SQLResult r;
 
-    /* multiple aggregates over the whole table -> one row, one column each */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT COUNT(*), SUM(score), MIN(score), MAX(score), AVG(score) FROM vectors", &r) == 0,
            "multi-aggregate without GROUP BY should succeed");
@@ -654,7 +639,6 @@ static int test_multi_aggregate_no_group(void) {
     ASSERT(strcmp(r.column_values[4], "21") == 0, "AVG = 21");
     sql_free_result(&r);
 
-    /* aliases are honoured for multi-aggregate projections */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT SUM(score) AS total, COUNT(*) AS n FROM vectors", &r) == 0,
            "aliased multi-aggregate should succeed");
@@ -662,14 +646,12 @@ static int test_multi_aggregate_no_group(void) {
            "aliases applied to aggregate columns");
     sql_free_result(&r);
 
-    /* WHERE is respected across all aggregates */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT COUNT(*), SUM(score) FROM vectors WHERE category = 'tech'", &r) == 0,
            "filtered multi-aggregate should succeed");
     ASSERT(strcmp(r.column_values[0], "2") == 0 && strcmp(r.column_values[1], "60") == 0, "tech: count 2, sum 60");
     sql_free_result(&r);
 
-    /* mixing aggregate and plain columns without GROUP BY is still rejected */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT category, COUNT(*) FROM vectors", &r) != 0,
            "mixed agg/plain without GROUP BY should fail");
@@ -690,7 +672,6 @@ static int test_distinct(void) {
     ASSERT(sql_row_with(&r, 0, "science") >= 0 && sql_row_with(&r, 0, "tech") >= 0, "both categories present");
     sql_free_result(&r);
 
-    /* non-distinct baseline returns all 5 */
     memset(&r, 0, sizeof(r));
     ASSERT(sql_execute(eng, "SELECT category FROM vectors", &r) == 0, "non-distinct should succeed");
     ASSERT(r.row_count == 5, "all five rows without DISTINCT");

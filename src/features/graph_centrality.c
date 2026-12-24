@@ -29,10 +29,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-/* ── Result allocation helper ───────────────────────────────────────────────
- * Allocate node_ids[N] + scores[N] into `out`, filling node_ids from ctx and
- * zeroing scores. Returns 0 on success, -1 on alloc failure (out left zeroed,
- * partial allocations freed). Assumes out already memset to 0 and N > 0. */
 static int scores_alloc(const GV_GAContext *ctx, size_t N, GV_GraphNodeScores *out) {
     out->node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
     out->scores   = (double *)gv_calloc(N, sizeof(double));
@@ -199,15 +195,14 @@ int graph_harmonic_centrality(const GV_GraphDB *g, int weighted, int directed,
     return 0;
 }
 
-/* Per-source accumulation state, reused across sources to avoid re-allocation. */
 typedef struct {
-    double *dist;    /* shortest distance from source */
-    double *sigma;   /* number of shortest paths from source */
-    double *delta;   /* dependency accumulation */
-    size_t *order;   /* nodes in order of finalization (for reverse pass) */
+    double *dist;
+    double *sigma;
+    double *delta;
+    size_t *order;
     size_t  order_n;
-    size_t **preds;  /* predecessor lists on shortest paths */
-    size_t  *pred_n; /* predecessor count per node */
+    size_t **preds;
+    size_t  *pred_n;
     size_t  *pred_cap;
     size_t  *queue;  /**< BFS queue (unweighted). */
     uint8_t *done;   /**< Settled flags (weighted). */
@@ -225,19 +220,16 @@ static int bc_push_pred(BrandesCtx *b, size_t v, size_t u) {
     return 0;
 }
 
-/* One Brandes source iteration over caller-owned buffers. Thread-safe as long
- * as each worker owns its own BrandesCtx/heap/partial array and only writes
- * its partial[] - the adjacency is read-only during the computation. */
 typedef struct {
     const GV_CSR *adj;
     size_t N;
     int weighted;
-    size_t next_pivot;           /* shared work counter (pivot index) */
-    size_t pivot_stride;         /* dense-source step between pivots */
-    size_t n_pivots;             /* number of pivots (0 = every source) */
-    double **partials;           /* per-worker score accumulators */
-    BrandesCtx *worker_ctx;      /* per-worker reusable buffers */
-    MinHeap   *heaps;            /* per-worker heaps (weighted mode) */
+    size_t next_pivot;
+    size_t pivot_stride;
+    size_t n_pivots;
+    double **partials;
+    BrandesCtx *worker_ctx;
+    MinHeap   *heaps;
     int        ok;
 } BrandesJob;
 
@@ -321,7 +313,6 @@ static void brandes_run_source(BrandesJob *job, size_t s, size_t t) {
     }
 }
 
-/* Argument bundle pairing a job with a fixed worker slot. */
 typedef struct {
     BrandesJob *job;
     size_t      slot;
@@ -335,8 +326,6 @@ static void *brandes_slot_worker(void *arg) {
     for (;;) {
         size_t p = __atomic_fetch_add(&job->next_pivot, 1, __ATOMIC_RELAXED);
         if (p >= total || !job->ok) break;
-        /* exact mode (n_pivots==0): pivot p IS source p; landmark mode:
-         * dense sources spaced pivot_stride apart cover [0, N) uniformly */
         size_t s = job->n_pivots ? p * job->pivot_stride : p;
         brandes_run_source(job, s, t);
     }
@@ -458,8 +447,6 @@ int graph_betweenness_centrality(const GV_GraphDB *g, int weighted, int directed
     return 0;
 }
 
-/* Approximate (landmark) betweenness: run exact Brandes from K uniformly
- * spaced pivot sources and scale by N/K (Brandes' standard estimator). */
 int graph_betweenness_centrality_approx(const GV_GraphDB *g, int weighted,
                                         int directed, size_t num_pivots,
                                         GV_GraphNodeScores *out) {
@@ -506,8 +493,6 @@ int graph_eigenvector_centrality(const GV_GraphDB *g, size_t max_iters, double t
 
     if (scores_alloc(ctx, N, out) != 0) { gv_ga_free(ctx); memset(out, 0, sizeof(*out)); return -1; }
 
-    /* Build the weighted OUT adjacency. The existing semantics scatter x[u] to
-     * u's out-neighbors, i.e. x_new = Outᵀ·x (column push over out-edges). */
     GV_CSR *Out = gv_csr_build(g, ctx, GV_CSR_OUT, 1);
     if (!Out) { graph_node_scores_free(out); memset(out, 0, sizeof(*out)); gv_ga_free(ctx); return -1; }
 
@@ -522,14 +507,12 @@ int graph_eigenvector_centrality(const GV_GraphDB *g, size_t max_iters, double t
     for (size_t i = 0; i < N; i++) x[i] = init;
 
     for (size_t it = 0; it < max_iters; it++) {
-        /* xnew = Outᵀ·x: for every edge u->w add weight*x[u] into xnew[w]. */
         for (size_t i = 0; i < N; i++) xnew[i] = 0.0;
         gv_csr_spmv_transpose(Out, x, xnew);
         double norm = 0.0;
         for (size_t i = 0; i < N; i++) norm += xnew[i] * xnew[i];
         norm = sqrt(norm);
         if (norm == 0.0) {
-            /* No incoming influence anywhere: keep the uniform vector. */
             break;
         }
         double diff = 0.0;
@@ -579,20 +562,10 @@ int graph_degree_centrality(const GV_GraphDB *g, int mode, GV_GraphNodeScores *o
     return 0;
 }
 
-/* Shared PageRank-style power iteration.
- *   teleport[i]      - per-node teleport (restart) probability distribution,
- *                      must sum to 1. NULL => uniform 1/N.
- *   article_rank     - when non-zero, divide each node's outgoing contribution
- *                      by (out_degree + average_out_degree) instead of out_degree.
- * Writes the stationary distribution into out->scores. */
 static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
                          size_t iters, double damping, const double *teleport,
                          int article_rank, GV_GraphNodeScores *out) {
-    /* IN adjacency (boolean): row j holds j's in-neighbors, so In·contrib pulls
-     * each node's incoming rank contributions in one SpMV. Cached per graph
-     * version so back-to-back algorithms skip the rebuild. */
     GV_CSR *In = gv_csr_build_cached(g, ctx, GV_CSR_IN, 0);
-    /* OUT adjacency (boolean): row_ptr gives per-node out-degree (edge count). */
     GV_CSR *Out = gv_csr_build_cached(g, ctx, GV_CSR_OUT, 0);
     if (!In || !Out) {
         gv_csr_release_cached(In);
@@ -604,7 +577,7 @@ static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
     double *next    = (double *)gv_alloc(N * sizeof(double));
     double *contrib = (double *)gv_alloc(N * sizeof(double));
     double *tmpvec  = (double *)gv_alloc(N * sizeof(double));
-    double *divisor = (double *)gv_alloc(N * sizeof(double)); /* per-node contrib divisor */
+    double *divisor = (double *)gv_alloc(N * sizeof(double));
     if (!rank || !next || !contrib || !tmpvec || !divisor) {
         gv_free(rank); gv_free(next); gv_free(contrib); gv_free(tmpvec); gv_free(divisor);
         gv_csr_release_cached(In);
@@ -612,7 +585,6 @@ static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
         return -1;
     }
 
-    /* Per-node out-degree from the OUT matrix's row_ptr, and the total. */
     double total_out = 0.0;
     for (size_t i = 0; i < N; i++) {
         double odeg = (double)(Out->row_ptr[i + 1] - Out->row_ptr[i]);
@@ -620,14 +592,11 @@ static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
         total_out += odeg;
     }
 
-    /* Average out-degree over ALL nodes (ArticleRank definition). */
     double avg_out = total_out / (double)N;
 
-    /* Final divisor: article-rank shifts by the average out-degree. A zero
-     * out-degree still marks a dangling node (divisor stays 0). */
     for (size_t i = 0; i < N; i++) {
         if (Out->row_ptr[i + 1] - Out->row_ptr[i] == 0) {
-            divisor[i] = 0.0; /* dangling */
+            divisor[i] = 0.0;
         } else if (article_rank) {
             divisor[i] = divisor[i] + avg_out;
         }
@@ -636,7 +605,6 @@ static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
     for (size_t i = 0; i < N; i++) rank[i] = teleport ? teleport[i] : 1.0 / (double)N;
 
     for (size_t it = 0; it < iters; it++) {
-        /* contrib[i] = rank[i]/divisor[i] (0 if dangling); dangling mass D. */
         double dangling = 0.0;
         for (size_t i = 0; i < N; i++) {
             if (divisor[i] > 0.0) {
@@ -647,7 +615,6 @@ static int pagerank_core(const GV_GAContext *ctx, const GV_GraphDB *g, size_t N,
             }
         }
 
-        /* tmpvec = In · contrib: each node's incoming rank contribution. */
         gv_csr_spmv(In, contrib, tmpvec);
 
         for (size_t j = 0; j < N; j++) {
@@ -711,14 +678,13 @@ int graph_personalized_pagerank(const GV_GraphDB *g,
     double *teleport = (double *)gv_calloc(N, sizeof(double));
     if (!teleport) { graph_node_scores_free(out); memset(out, 0, sizeof(*out)); gv_ga_free(ctx); return -1; }
 
-    /* Build the teleport distribution: uniform over valid `sources`, else uniform-all. */
     size_t valid = 0;
     if (sources && num_sources > 0) {
         for (size_t i = 0; i < num_sources; i++) {
             size_t idx = gv_ga_index(ctx, sources[i]);
             if (idx == (size_t)-1) continue;
             if (teleport[idx] == 0.0) valid++;
-            teleport[idx] = 1.0; /* mark; normalized below */
+            teleport[idx] = 1.0;
         }
     }
     if (valid == 0) {
@@ -781,12 +747,10 @@ int graph_hits(const GV_GraphDB *g, size_t iters, double tol,
         gv_ga_free(ctx); memset(authorities, 0, sizeof(*authorities)); return -1;
     }
 
-    /* OUT adjacency (boolean): edge u->v. Authorities are pulled from hubs that
-     * point to them (auth = Outᵀ·hub); hubs collect their authorities (hub = Out·auth). */
     GV_CSR *Out  = gv_csr_build(g, ctx, GV_CSR_OUT, 0);
     double *hub  = (double *)gv_alloc(N * sizeof(double));
     double *auth = (double *)gv_alloc(N * sizeof(double));
-    double *prev = (double *)gv_alloc(N * sizeof(double)); /* previous hub vector */
+    double *prev = (double *)gv_alloc(N * sizeof(double));
     if (!Out || !hub || !auth || !prev) {
         gv_csr_free(Out); gv_free(hub); gv_free(auth); gv_free(prev);
         if (hubs) { graph_node_scores_free(hubs); memset(hubs, 0, sizeof(*hubs)); }
@@ -800,7 +764,6 @@ int graph_hits(const GV_GraphDB *g, size_t iters, double tol,
     for (size_t it = 0; it < iters; it++) {
         for (size_t i = 0; i < N; i++) prev[i] = hub[i];
 
-        /* auth = Outᵀ·hub: a node's authority is the sum of hub scores pointing in. */
         for (size_t i = 0; i < N; i++) auth[i] = 0.0;
         gv_csr_spmv_transpose(Out, hub, auth);
         double anorm = 0.0;
@@ -808,15 +771,12 @@ int graph_hits(const GV_GraphDB *g, size_t iters, double tol,
         anorm = sqrt(anorm);
         if (anorm > 0.0) for (size_t i = 0; i < N; i++) auth[i] /= anorm;
 
-        /* hub = Out·auth: a node's hub score is the sum of authorities it points to. */
         gv_csr_spmv(Out, auth, hub);
         double hnorm = 0.0;
         for (size_t i = 0; i < N; i++) hnorm += hub[i] * hub[i];
         hnorm = sqrt(hnorm);
         if (hnorm > 0.0) for (size_t i = 0; i < N; i++) hub[i] /= hnorm;
 
-        /* Converged when neither vector carries any mass (empty edge set) or the
-         * hub vector stops moving. */
         if (anorm == 0.0 && hnorm == 0.0) break;
         double diff = 0.0;
         for (size_t i = 0; i < N; i++) {

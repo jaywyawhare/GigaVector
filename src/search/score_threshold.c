@@ -8,20 +8,8 @@
 #include "storage/database.h"
 #include "storage/db_index_ops.h"
 
-/*
- * All distance metrics in GigaVector are stored so that lower values indicate
- * higher similarity:
- *   - Euclidean (0): actual L2 distance, lower = closer
- *   - Cosine (1):    1 - cosine_similarity, lower = more similar
- *   - Dot product (2): negative dot product, lower = more similar
- *   - Manhattan (3): L1 distance, lower = closer
- *   - Hamming (4):   bit difference count, lower = more similar
- *
- * Therefore the threshold check is uniformly: distance <= threshold.
- */
-
 int threshold_passes(float distance, float threshold, int distance_type) {
-    (void)distance_type; /* all metrics: lower distance = more similar */
+    (void)distance_type;
     return distance <= threshold;
 }
 

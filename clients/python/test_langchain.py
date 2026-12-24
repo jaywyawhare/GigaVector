@@ -18,7 +18,7 @@ except Exception:
     HAVE_LC = False
 
 
-class FakeEmbeddings:  # duck-typed Embeddings
+class FakeEmbeddings:
     def embed_documents(self, texts):
         return [[float(len(t)), 1.0, 0.0, 0.0] for t in texts]
 
@@ -77,7 +77,6 @@ class LangChainStoreTest(unittest.TestCase):
         ids = store.add_texts(["hello world", "foo"], [{"src": "a"}, {"src": "b"}])
         self.assertEqual(len(ids), 2)
         self.assertEqual(len(self.state["stored"]), 2)
-        # text was stored under the text metadata key
         self.assertEqual(self.state["stored"][0]["text"], "hello world")
 
         docs = store.similarity_search("hello world", k=2)
@@ -85,7 +84,7 @@ class LangChainStoreTest(unittest.TestCase):
         self.assertIsInstance(docs[0], Document)
         self.assertEqual(docs[0].page_content, "hello world")
         self.assertEqual(docs[0].metadata.get("src"), "a")
-        self.assertNotIn("text", docs[0].metadata)  # promoted to page_content
+        self.assertNotIn("text", docs[0].metadata)
 
     def test_from_texts(self):
         store = GigaVectorStore.from_texts(

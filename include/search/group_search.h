@@ -14,23 +14,23 @@ typedef struct {
 } GV_GroupHit;
 
 typedef struct {
-    char *group_value;         /* The metadata value this group represents */
-    GV_GroupHit *hits;         /* Top hits within this group */
+    char *group_value;
+    GV_GroupHit *hits;
     size_t hit_count;
 } GV_SearchGroup;
 
 typedef struct {
     GV_SearchGroup *groups;
     size_t group_count;
-    size_t total_hits;         /* Total hits before grouping */
+    size_t total_hits;
 } GV_GroupedResult;
 
 typedef struct {
-    const char *group_by;      /* Metadata field to group by */
-    size_t group_limit;        /* Max number of groups to return (default: 10) */
-    size_t hits_per_group;     /* Max hits per group (default: 3) */
-    int distance_type;         /* Distance metric */
-    size_t oversample;         /* How many total candidates to fetch (default: group_limit * hits_per_group * 4) */
+    const char *group_by;
+    size_t group_limit;
+    size_t hits_per_group;
+    int distance_type;
+    size_t oversample;
 } GV_GroupSearchConfig;
 
 /**

@@ -149,7 +149,6 @@ static int test_filter_in_database(void) {
     int n = db_search_with_filter_expr(db, q, 3, res, GV_DISTANCE_EUCLIDEAN, "color == \"red\"");
     ASSERT(n > 0, "filtered search with expression");
 
-    /* db_search_with_filter_expr transfers ownership of each result's vector copy to the caller. */
     gv_search_results_free(res, (size_t)n);
 
     db_close(db);
@@ -172,7 +171,6 @@ static int test_filter_in_operator(void) {
     ASSERT(filter_eval(filter, v) == 0, "IN should not match non-member");
     vector_destroy(v);
     filter_destroy(filter);
-    /* numeric IN */
     filter = filter_parse("level IN [1, 2, 3]");
     ASSERT(filter != NULL, "parse numeric IN");
     GV_Vector *v2 = vector_create_from_data(2, d);
@@ -202,18 +200,14 @@ static int test_filter_between_operator(void) {
 }
 
 static int test_filter_georadius_operator(void) {
-    /* San Francisco (37.7749, -122.4194) center, 50 km radius. */
     GV_Filter *filter = filter_parse("loc GEORADIUS 37.7749, -122.4194, 50000");
     ASSERT(filter != NULL, "parse GEORADIUS filter");
     float d[2] = {1.0f, 2.0f};
     GV_Vector *v = vector_create_from_data(2, d);
-    /* Oakland (~13 km away) -> inside */
     ASSERT(vector_set_metadata(v, "loc", "37.8044,-122.2712") == 0, "set near loc");
     ASSERT(filter_eval(filter, v) == 1, "GEORADIUS matches nearby point");
-    /* Los Angeles (~560 km away) -> outside */
     ASSERT(vector_set_metadata(v, "loc", "34.0522,-118.2437") == 0, "set far loc");
     ASSERT(filter_eval(filter, v) == 0, "GEORADIUS excludes far point");
-    /* malformed metadata -> no match (not a crash) */
     ASSERT(vector_set_metadata(v, "loc", "not-a-coord") == 0, "set bad loc");
     ASSERT(filter_eval(filter, v) == 0, "GEORADIUS rejects malformed coord");
     vector_destroy(v);
@@ -222,7 +216,6 @@ static int test_filter_georadius_operator(void) {
 }
 
 static int test_filter_geobbox_operator(void) {
-    /* Box roughly covering the SF Bay Area. */
     GV_Filter *filter = filter_parse("loc GEOBBOX 37.0, -123.0, 38.5, -121.5");
     ASSERT(filter != NULL, "parse GEOBBOX filter");
     float d[2] = {1.0f, 2.0f};
@@ -233,7 +226,6 @@ static int test_filter_geobbox_operator(void) {
     ASSERT(filter_eval(filter, v) == 0, "GEOBBOX excludes point outside box");
     vector_destroy(v);
     filter_destroy(filter);
-    /* reversed bounds are rejected at parse time */
     GV_Filter *bad = filter_parse("loc GEOBBOX 38.5, -121.5, 37.0, -123.0");
     ASSERT(bad == NULL, "GEOBBOX rejects min > max");
     return 0;
@@ -247,10 +239,8 @@ static int test_filter_is_null_operator(void) {
     float d[2] = {1.0f, 2.0f};
     GV_Vector *v = vector_create_from_data(2, d);
     ASSERT(vector_set_metadata(v, "name", "Alice") == 0, "set name");
-    /* "optional" absent -> IS NULL true, IS NOT NULL (on name) true */
     ASSERT(filter_eval(fnull, v) == 1, "absent key IS NULL");
     ASSERT(filter_eval(fnn, v) == 1, "present key IS NOT NULL");
-    /* now give optional a value -> IS NULL false */
     ASSERT(vector_set_metadata(v, "optional", "x") == 0, "set optional");
     ASSERT(filter_eval(fnull, v) == 0, "present key not IS NULL");
     vector_destroy(v);

@@ -1,4 +1,3 @@
-/* Object store (filesystem backend) + native backup to/from an object store. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +22,6 @@ static int test_object_store_fs(void) {
 
     const char *payload = "hello object store";
     size_t plen = strlen(payload);
-    /* keys with '/' must stay inside the root (encoded, not path-traversal) */
     ASSERT(object_store_put(os, "a/b/c.bin", payload, plen) == 0, "put key with slashes");
     ASSERT(object_store_exists(os, "a/b/c.bin") == 1, "exists after put");
     ASSERT(object_store_exists(os, "missing") == 0, "absent key not present");

@@ -1,17 +1,3 @@
-/*
- * CBMC harness: metadata key/value list operations
- * (schema/metadata.c, schema/vector.c, api/schema.c, api/typed_metadata.c,
- *  specialized/named_vectors.c).
- *
- * Metadata is an intrusive linked list threaded through every vector, copied on
- * migration and rebuilt on WAL replay. The contract is small and entirely
- * provable: set-then-get round-trips, keys are unique (a second set REPLACES),
- * remove actually removes, and a missing key returns NULL rather than reading
- * off the end of the list.
-  *
- * CBMC-SOURCES: src/schema/metadata.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 6
-*/
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -49,18 +35,14 @@ int main(void) {
     memset(&v, 0, sizeof(v));
     v.data = data; v.dimension = DIM; v.metadata = NULL;
 
-    /* A key that is absent must read back as NULL, not as garbage. */
     assert(vector_get_metadata(&v, "absent") == NULL);
 
     if (vector_set_metadata(&v, "k1", "v1") != 0) return 0;
 
-    /* ROUND-TRIP: what was set is what is read back. */
     const char *got = vector_get_metadata(&v, "k1");
     assert(got != NULL);
     assert(strcmp(got, "v1") == 0);
 
-    /* KEY UNIQUENESS: setting the same key replaces rather than appending a
-     * shadowing duplicate -- a duplicate would make get/remove order-dependent. */
     if (vector_set_metadata(&v, "k1", "v2") == 0) {
         const char *g2 = vector_get_metadata(&v, "k1");
         assert(g2 != NULL);
@@ -72,10 +54,6 @@ int main(void) {
         assert(count == 1);
     }
 
-    /* A second, distinct key coexists. The set can fail on allocation, so
-     * everything downstream that depends on k2 must be guarded by whether it
-     * actually landed -- CBMC explores the allocation-failure path, and an
-     * unconditional assertion here is simply wrong. */
     int have_k2 = (vector_set_metadata(&v, "k2", "v3") == 0);
     if (have_k2) {
         assert(vector_get_metadata(&v, "k1") != NULL);
@@ -83,13 +61,11 @@ int main(void) {
         assert(g3 != NULL && strcmp(g3, "v3") == 0);
     }
 
-    /* REMOVE actually removes, and leaves the other key intact. */
     if (vector_remove_metadata(&v, "k1") == 0) {
         assert(vector_get_metadata(&v, "k1") == NULL);
         if (have_k2) assert(vector_get_metadata(&v, "k2") != NULL);
     }
 
-    /* Removing an absent key is a no-op, not a corruption. */
     (void)vector_remove_metadata(&v, "never-present");
     if (have_k2) assert(vector_get_metadata(&v, "k2") != NULL);
 

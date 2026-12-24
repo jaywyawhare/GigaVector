@@ -80,7 +80,7 @@ static inline int gv_test_rmrf(const char *path) {
     if (path == NULL || !*path) return 0;
 
     DWORD attr = GetFileAttributesA(path);
-    if (attr == INVALID_FILE_ATTRIBUTES) return 0; /* already gone */
+    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
         return DeleteFileA(path) ? 0 : -1;
     }
@@ -109,7 +109,7 @@ static inline int gv_test_rmrf(const char *path) {
     if (path == NULL || !*path) return 0;
 
     struct stat st;
-    if (lstat(path, &st) != 0) return 0; /* already gone */
+    if (lstat(path, &st) != 0) return 0;
     if (!S_ISDIR(st.st_mode)) {
         return unlink(path);
     }

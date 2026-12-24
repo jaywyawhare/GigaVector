@@ -9,7 +9,7 @@
 #include "security/crypto.h"
 #include "core/memory.h"
 #include "core/utils.h"
-#include "security/auth.h"  /* For SHA-256 */
+#include "security/auth.h"
 #include "core/atomic_file.h"
 #include <stdlib.h>
 #include <string.h>
@@ -27,40 +27,16 @@
 #include <openssl/evp.h>
 #endif
 
-/* AES-256-GCM authenticated tag length (bytes). */
 #define GCM_TAG_LEN 16
-/* Per-message GCM nonce (96-bit) and CBC IV lengths. A FRESH random value is
- * generated for every crypto_encrypt() call and prepended to the output, so the
- * (key, nonce) pair is never reused - the old code took the nonce from the fixed
- * key->iv, which is catastrophic for GCM across multiple messages. */
 #define GCM_NONCE_LEN 12
 #define CBC_IV_LEN    16
-/* CBC is now authenticated via encrypt-then-MAC: an HMAC-SHA256 over
- * IV||ciphertext is appended and verified (constant-time) BEFORE decryption,
- * so a tampered/probed ciphertext is rejected without ever reaching the PKCS7
- * unpadding - this closes the padding oracle (not just the timing side the
- * constant-time check already covered). */
 #define CBC_MAC_LEN 32
-/* Max bytes crypto_encrypt adds over the plaintext: IV/nonce prefix + tag/pad
- * (+ CBC MAC). GCM: 12 nonce + 16 tag = 28; CBC: 16 IV + up-to-16 pad + 32 MAC
- * = 64. */
 #define CRYPTO_MAX_OVERHEAD 64
 
 struct GV_CryptoContext {
     GV_CryptoConfig config;
 };
 
-/* Software AES-256 (table-based) used ONLY on the AES-256-CBC path, and ONLY in
- * builds WITHOUT OpenSSL (GV_HAVE_OPENSSL undefined). SECURITY CAVEAT: these
- * S-box table lookups are indexed by key/data-dependent bytes, so this software
- * block cipher is NOT constant-time and is exposed to cache-timing key recovery.
- * It exists purely as a portability fallback for environments that lack OpenSSL.
- *   - Preferred: build with OpenSSL (CMake auto-detects it; Makefile: pass
- *     OPENSSL_FLAGS=-DGV_HAVE_OPENSSL). Then AES-256-GCM via OpenSSL's
- *     constant-time (AES-NI) implementation is selected automatically.
- *   - Do NOT use this software CBC fallback for attacker-reachable ciphertext.
- *     GCM already fails closed without OpenSSL (crypto_encrypt/decrypt).
- * AES S-box */
 static const unsigned char sbox[256] = {
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
     0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
@@ -80,7 +56,6 @@ static const unsigned char sbox[256] = {
     0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16
 };
 
-/* Inverse S-box */
 static const unsigned char rsbox[256] = {
     0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
     0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
@@ -100,7 +75,6 @@ static const unsigned char rsbox[256] = {
     0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d
 };
 
-/* Rcon */
 static const unsigned char Rcon[11] = {
     0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36
 };
@@ -110,12 +84,10 @@ static unsigned char xtime(unsigned char a) {
     return (unsigned char)((a << 1) ^ ((a >> 7) * 0x1b));
 }
 
-/* Key expansion for AES-256 */
 static void aes256_key_expansion(const unsigned char *key, unsigned char *roundkeys) {
     unsigned char temp[4];
     int i = 0;
 
-    /* First 32 bytes are the key */
     memcpy(roundkeys, key, 32);
     i = 8;
 
@@ -126,14 +98,12 @@ static void aes256_key_expansion(const unsigned char *key, unsigned char *roundk
         temp[3] = roundkeys[(i - 1) * 4 + 3];
 
         if (i % 8 == 0) {
-            /* RotWord + SubWord + Rcon */
             unsigned char t = temp[0];
             temp[0] = sbox[temp[1]] ^ Rcon[i / 8];
             temp[1] = sbox[temp[2]];
             temp[2] = sbox[temp[3]];
             temp[3] = sbox[t];
         } else if (i % 8 == 4) {
-            /* SubWord only */
             temp[0] = sbox[temp[0]];
             temp[1] = sbox[temp[1]];
             temp[2] = sbox[temp[2]];
@@ -148,14 +118,12 @@ static void aes256_key_expansion(const unsigned char *key, unsigned char *roundk
     }
 }
 
-/* AES add round key */
 static void add_round_key(unsigned char state[16], const unsigned char *roundkey) {
     for (int i = 0; i < 16; i++) {
         state[i] ^= roundkey[i];
     }
 }
 
-/* AES sub bytes */
 static void sub_bytes(unsigned char state[16]) {
     for (int i = 0; i < 16; i++) {
         state[i] = sbox[state[i]];
@@ -168,30 +136,22 @@ static void inv_sub_bytes(unsigned char state[16]) {
     }
 }
 
-/* AES shift rows */
 static void shift_rows(unsigned char state[16]) {
     unsigned char temp;
-    /* Row 1: shift left 1 */
     temp = state[1]; state[1] = state[5]; state[5] = state[9]; state[9] = state[13]; state[13] = temp;
-    /* Row 2: shift left 2 */
     temp = state[2]; state[2] = state[10]; state[10] = temp;
     temp = state[6]; state[6] = state[14]; state[14] = temp;
-    /* Row 3: shift left 3 (= right 1) */
     temp = state[15]; state[15] = state[11]; state[11] = state[7]; state[7] = state[3]; state[3] = temp;
 }
 
 static void inv_shift_rows(unsigned char state[16]) {
     unsigned char temp;
-    /* Row 1: shift right 1 */
     temp = state[13]; state[13] = state[9]; state[9] = state[5]; state[5] = state[1]; state[1] = temp;
-    /* Row 2: shift right 2 */
     temp = state[2]; state[2] = state[10]; state[10] = temp;
     temp = state[6]; state[6] = state[14]; state[14] = temp;
-    /* Row 3: shift right 3 (= left 1) */
     temp = state[3]; state[3] = state[7]; state[7] = state[11]; state[11] = state[15]; state[15] = temp;
 }
 
-/* AES mix columns */
 static void mix_columns(unsigned char state[16]) {
     for (int i = 0; i < 4; i++) {
         unsigned char *col = state + i * 4;
@@ -217,7 +177,6 @@ static void inv_mix_columns(unsigned char state[16]) {
     mix_columns(state);
 }
 
-/* AES-256 encrypt one block */
 static void aes256_encrypt_block(const unsigned char in[16], unsigned char out[16],
                                   const unsigned char *roundkeys) {
     unsigned char state[16];
@@ -239,7 +198,6 @@ static void aes256_encrypt_block(const unsigned char in[16], unsigned char out[1
     memcpy(out, state, 16);
 }
 
-/* AES-256 decrypt one block */
 static void aes256_decrypt_block(const unsigned char in[16], unsigned char out[16],
                                   const unsigned char *roundkeys) {
     unsigned char state[16];
@@ -293,11 +251,6 @@ void crypto_config_init(GV_CryptoConfig *config) {
 }
 
 GV_CryptoAlgorithm crypto_preferred_aead(void) {
-    /* AES-256-GCM is the preferred AEAD: it is authenticated in a single pass by
-     * a dedicated cipher. It needs an OpenSSL provider, so when none is compiled
-     * in we fall back to the (also authenticated) portable CBC encrypt-then-MAC.
-     * Callers that persist ciphertext must record which one they used so a blob
-     * stays decryptable regardless of the restoring build's provider. */
 #ifdef GV_HAVE_OPENSSL
     return GV_CRYPTO_AES_256_GCM;
 #else
@@ -379,24 +332,10 @@ int crypto_generate_salt(unsigned char *salt, size_t salt_len) {
 
 void crypto_wipe_key(GV_CryptoKey *key) {
     if (!key) return;
-    /*
-     * Secure wipe.  Rely SOLELY on the volatile write: a plain memset() to a
-     * buffer that is not read again afterwards is dead-store-eliminable and
-     * may be optimized away by the compiler.  Writing through a volatile
-     * pointer forces the store to actually happen.
-     */
     gv_secure_zero(key, sizeof(*key));
 }
 
 #ifdef GV_HAVE_OPENSSL
-/*
- * AES-256-GCM authenticated encryption using OpenSSL.
- *
- * Output layout (self-contained, since the public API has no separate nonce/tag
- * parameters): [12-byte nonce][ciphertext bytes ...][16-byte GCM tag].
- * A fresh random 96-bit nonce is generated per call (never key->iv), so the
- * (key, nonce) pair is never reused. Returns 0 on success, -1 on failure.
- */
 static int gcm_encrypt_openssl(const GV_CryptoKey *key,
                                const unsigned char *plaintext, size_t plaintext_len,
                                unsigned char *ciphertext, size_t *ciphertext_len) {
@@ -413,7 +352,6 @@ static int gcm_encrypt_openssl(const GV_CryptoKey *key,
     if (EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_IVLEN, GCM_NONCE_LEN, NULL) != 1) goto done;
     if (EVP_EncryptInit_ex(c, NULL, NULL, key->key, nonce) != 1) goto done;
 
-    /* Prepend the nonce so the decryptor can recover it. */
     memcpy(ciphertext, nonce, GCM_NONCE_LEN);
     total = GCM_NONCE_LEN;
 
@@ -439,7 +377,6 @@ done:
 static int gcm_decrypt_openssl(const GV_CryptoKey *key,
                                const unsigned char *ciphertext, size_t ciphertext_len,
                                unsigned char *plaintext, size_t *plaintext_len) {
-    /* Layout: [12 nonce][ct][16 tag]. */
     if (ciphertext_len < GCM_NONCE_LEN + GCM_TAG_LEN) return -1;
     const unsigned char *nonce = ciphertext;
     const unsigned char *ct    = ciphertext + GCM_NONCE_LEN;
@@ -461,7 +398,6 @@ static int gcm_decrypt_openssl(const GV_CryptoKey *key,
                               (int)ct_len) != 1) goto done;
         total += (size_t)outl;
     }
-    /* Set expected tag, then finalize: fails if authentication is invalid. */
     if (EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, GCM_TAG_LEN,
                             (void *)tag) != 1) goto done;
     if (EVP_DecryptFinal_ex(c, plaintext + total, &outl) != 1) goto done;
@@ -480,40 +416,29 @@ int crypto_encrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                        unsigned char *ciphertext, size_t *ciphertext_len) {
     if (!ctx || !key || !plaintext || !ciphertext || !ciphertext_len) return -1;
 
-    /*
-     * Dispatch on the configured algorithm.  GCM is authenticated; CBC in this
-     * portable build is unauthenticated (no MAC).  We must never silently do
-     * unauthenticated CBC when the caller asked for authenticated GCM.
-     */
     if (ctx->config.algorithm == GV_CRYPTO_AES_256_GCM) {
 #ifdef GV_HAVE_OPENSSL
         return gcm_encrypt_openssl(key, plaintext, plaintext_len,
                                    ciphertext, ciphertext_len);
 #else
-        /* Authenticated GCM is unavailable without OpenSSL: fail closed
-         * rather than fall back to unauthenticated CBC. */
         (void)plaintext_len;
         return -1;
 #endif
     }
     if (ctx->config.algorithm != GV_CRYPTO_AES_256_CBC) {
-        return -1;  /* unknown/unsupported algorithm */
+        return -1;
     }
 
-    /* Fresh random IV per message, prepended to the output; the old code used the
-     * fixed key->iv, which leaks first-block equality across messages. */
     unsigned char iv[CBC_IV_LEN];
     if (gv_secure_random_bytes(iv, CBC_IV_LEN) != 0) return -1;
 
     unsigned char roundkeys[240];
     aes256_key_expansion(key->key, roundkeys);
 
-    /* Calculate padded length (PKCS7) */
     size_t pad_len = 16 - (plaintext_len % 16);
     size_t total_len = plaintext_len + pad_len;
-    *ciphertext_len = CBC_IV_LEN + total_len;   /* IV prefix + ciphertext */
+    *ciphertext_len = CBC_IV_LEN + total_len;
 
-    /* Prepend the IV; ciphertext blocks are written after it. */
     memcpy(ciphertext, iv, CBC_IV_LEN);
     unsigned char prev_block[16];
     memcpy(prev_block, iv, CBC_IV_LEN);
@@ -526,12 +451,10 @@ int crypto_encrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
 
         if (block_len > 0) memcpy(block, plaintext + pos, block_len);
 
-        /* PKCS7 padding fills the remainder of the block (or an entire block) */
         for (size_t i = block_len; i < 16; i++) {
             block[i] = (unsigned char)pad_len;
         }
 
-        /* XOR with previous ciphertext block */
         for (int i = 0; i < 16; i++) {
             block[i] ^= prev_block[i];
         }
@@ -542,8 +465,6 @@ int crypto_encrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
         pos += 16;
     }
 
-    /* Encrypt-then-MAC: append HMAC-SHA256(mac_key, IV||ciphertext). The MAC key
-     * is derived from the encryption key so the two are independent. */
     unsigned char mac_key[32];
     crypto_hmac_sha256(key->key, 32, (const unsigned char *)"GV-CBC-EtM-v1", 13, mac_key);
     crypto_hmac_sha256(mac_key, 32, ciphertext, CBC_IV_LEN + total_len,
@@ -559,24 +480,18 @@ int crypto_decrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
 
     if (ctx->config.algorithm == GV_CRYPTO_AES_256_GCM) {
 #ifdef GV_HAVE_OPENSSL
-        /* Authenticated: fails if the tag does not verify. */
         return gcm_decrypt_openssl(key, ciphertext, ciphertext_len,
                                    plaintext, plaintext_len);
 #else
-        return -1;  /* GCM unsupported without OpenSSL: fail closed */
+        return -1;
 #endif
     }
     if (ctx->config.algorithm != GV_CRYPTO_AES_256_CBC) {
-        return -1;  /* unknown/unsupported algorithm */
+        return -1;
     }
 
-    /* Layout: [16 IV][ciphertext][32 MAC]. */
     if (ciphertext_len < CBC_IV_LEN + CBC_MAC_LEN) return -1;
 
-    /* Encrypt-then-MAC verify FIRST: recompute HMAC over IV||ciphertext and
-     * constant-time compare the trailing tag. A mismatch rejects here, before
-     * any block decryption or PKCS7 unpadding - so an attacker who tampers with
-     * or probes the ciphertext learns nothing (no padding oracle). */
     size_t maced_len = ciphertext_len - CBC_MAC_LEN;
     unsigned char mac_key[32], expect_mac[32];
     crypto_hmac_sha256(key->key, 32, (const unsigned char *)"GV-CBC-EtM-v1", 13, mac_key);
@@ -593,7 +508,6 @@ int crypto_decrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
     unsigned char roundkeys[240];
     aes256_key_expansion(key->key, roundkeys);
 
-    /* CBC mode decryption, seeded with the prepended IV. */
     unsigned char prev_block[16];
     memcpy(prev_block, iv, CBC_IV_LEN);
 
@@ -601,7 +515,6 @@ int crypto_decrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
         unsigned char block[16];
         aes256_decrypt_block(ct + pos, block, roundkeys);
 
-        /* XOR with previous ciphertext block */
         for (int i = 0; i < 16; i++) {
             block[i] ^= prev_block[i];
         }
@@ -610,12 +523,6 @@ int crypto_decrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
         memcpy(prev_block, ct + pos, 16);
     }
 
-    /* Remove and validate PKCS7 padding in CONSTANT TIME: the old early-exit
-     * loop leaked, via timing, how many trailing bytes matched - a classic
-     * CBC padding-oracle lever. Check all 16 trailing bytes unconditionally and
-     * fold the result into one flag. (This closes the timing channel; CBC here
-     * is still unauthenticated, so the GCM/AEAD path remains the recommended
-     * one for attacker-reachable ciphertext.) */
     unsigned char pad = plaintext[ct_len - 1];
     unsigned int bad = (pad == 0) | (pad > 16);
     unsigned int eff = (pad >= 1 && pad <= 16) ? pad : 1;
@@ -632,12 +539,6 @@ int crypto_decrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
     return 0;
 }
 
-/* Legacy unauthenticated AES-256-CBC decrypt ([16 IV][ciphertext], NO MAC) for
- * restoring backups written before the encrypt-then-MAC upgrade. Kept separate
- * from crypto_decrypt (which now mandates a MAC) and used ONLY on trusted local
- * backup files during restore - never on attacker-supplied ciphertext, so the
- * padding-oracle concern that motivated EtM does not apply here. The PKCS7
- * check is still constant-time. */
 int crypto_decrypt_cbc_legacy(const GV_CryptoKey *key,
                               const unsigned char *ciphertext, size_t ciphertext_len,
                               unsigned char *plaintext, size_t *plaintext_len) {
@@ -854,19 +755,6 @@ int crypto_hmac_sha256(const unsigned char *key, size_t key_len,
     return 0;
 }
 
-/*
- * Constant-time byte comparison.
- *
- * Compares exactly `len` bytes of `a` and `b` in time independent of WHERE
- * they first differ (no early exit), to avoid leaking secret contents via a
- * timing side channel - important when comparing MACs/tags/tokens.
- *
- * Return semantics (unchanged): 0 iff the two buffers are equal over `len`
- * bytes; non-zero otherwise.  Note this is the OPPOSITE polarity of memcmp's
- * "0 == equal but non-zero conveys ordering"; here non-zero only means
- * "differ".  Callers must treat only 0 as a match.  Note also that `len`
- * itself is not secret: this does not hide the length being compared.
- */
 int crypto_constant_time_compare(const unsigned char *a,
                                      const unsigned char *b, size_t len) {
     unsigned char result = 0;

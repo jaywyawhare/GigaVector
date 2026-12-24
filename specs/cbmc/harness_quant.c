@@ -1,16 +1,3 @@
-/*
- * CBMC harness: quantisation bounds
- * (storage/scalar_quant.c, specialized/quantization.c, binary_quant.c,
- *  storage/turboquant.c, index/codebook.c, pq.c, opq.c, multimodal/muvera.c).
- *
- * Quantisers are pure numeric transforms whose failure mode is an out-of-range
- * codebook index -- which indexes an array. The properties: dequantise stays
- * within the trained range, the round-trip error is bounded by the step size,
- * and byte-size accounting matches what the encoder actually writes.
-  *
- * CBMC-SOURCES: src/storage/scalar_quant.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 10
-*/
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -19,8 +6,6 @@
 
 #include "storage/scalar_quant.h"
 
-/* Dual-mode nondeterminism: symbolic under CBMC, concrete otherwise so the
- * harness still compiles and runs as an ordinary test (`make cbmc-smoke`). */
 #if defined(__CPROVER__) || defined(__CPROVER)
 uint64_t nondet_u64(void);
 float    nondet_float(void);
@@ -47,7 +32,7 @@ int main(void) {
     float in[DIM];
     for (unsigned i = 0; i < DIM; i++) {
         in[i] = nondet_float();
-        ASSUME(in[i] == in[i]);                 /* finite */
+        ASSUME(in[i] == in[i]);
         ASSUME(in[i] >= -100.0f && in[i] <= 100.0f);
     }
 
@@ -55,7 +40,6 @@ int main(void) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.bits = 8;
 
-    /* The declared byte size must cover what the encoder writes. */
     size_t need = scalar_quant_bytes_needed(DIM, cfg.bits);
     assert(need >= DIM * cfg.bits / 8);
 
@@ -65,9 +49,7 @@ int main(void) {
     float out[DIM];
     if (scalar_dequantize(q, out) == 0) {
         for (unsigned i = 0; i < DIM; i++) {
-            assert(out[i] == out[i]);           /* never produces NaN */
-            /* Dequantised values stay inside the input range: a quantiser that
-             * escapes its own range means the scale/offset arithmetic wrapped. */
+            assert(out[i] == out[i]);
             assert(out[i] >= -101.0f && out[i] <= 101.0f);
         }
     }

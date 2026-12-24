@@ -8,18 +8,13 @@
  */
 
 #include "api/grpc.h"
-#include "api/server.h"   /* server_confine_save_path() shared confinement helper */
+#include "api/server.h"
 #include "core/memory.h"
 #include "core/utils.h"
 #include "storage/database.h"
 #include "storage/db_index_ops.h"
-#include <stdint.h>          /* SIZE_MAX for overflow-safe wire-length checks */
+#include <stdint.h>
 
-/* Overflow-safe base + n*elem, for validating wire payload lengths against
- * attacker-controlled counts/dimensions. Returns SIZE_MAX on overflow so the
- * subsequent `payload_len < expected` check fails closed (SIZE_MAX is never a
- * legitimate payload length, so the request is rejected rather than
- * under-allocating and over-reading). Matters on ILP32 where u32*4 can wrap. */
 static inline size_t gv_wire_span(size_t base, size_t n, size_t elem) {
     size_t prod, total;
     if (__builtin_mul_overflow(n, elem, &prod)) return SIZE_MAX;
@@ -28,10 +23,6 @@ static inline size_t gv_wire_span(size_t base, size_t n, size_t elem) {
 }
 
 #ifdef _WIN32
-/* The gRPC-style socket server relies on POSIX socket headers that are not
- * available in the MinGW/Windows build environment.  The Python wheel uses
- * the library directly (in-process) and never starts this network server, so
- * provide an in-process fallback that preserves the API contract for tests. */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,9 +87,6 @@ GV_GrpcServer *grpc_create(GV_Database *db, const GV_GrpcConfig *config) {
 int grpc_start(GV_GrpcServer *server) {
     if (!server) return GV_GRPC_ERROR_NULL;
     if (server->running) return GV_GRPC_ERROR_RUNNING;
-    /* The gRPC server needs POSIX sockets, which this MinGW/Windows build does
-     * not provide. Fail honestly instead of reporting a running server that is
-     * not listening (grpc_is_running would otherwise lie). */
     return GV_GRPC_ERROR_BIND;
 }
 
@@ -476,7 +464,7 @@ static const GV_GrpcConfig DEFAULT_GRPC_CONFIG = {
     .port = 50051,
     .bind_address = "0.0.0.0",
     .max_connections = 256,
-    .max_message_bytes = 16777216,  /* 16MB */
+    .max_message_bytes = 16777216,
     .thread_pool_size = 4,
     .enable_compression = 0,
     .auth_token = NULL,
@@ -488,11 +476,8 @@ static const GV_GrpcConfig DEFAULT_GRPC_CONFIG = {
     .max_preauth_message_bytes = GV_GRPC_DEFAULT_PREAUTH_BYTES
 };
 
-/* Bound attacker-controlled batch dimensions to sane maxima (mirrors the
- * search-side GV_GRPC_MAX_SEARCH_K guards) so that count*dimension*4 cannot
- * overflow size_t on the batch-add path. */
-#define GV_GRPC_MAX_BATCH_COUNT     16777216u   /* 16M vectors per batch */
-#define GV_GRPC_MAX_DIMENSION       65536u      /* 64K dimensions */
+#define GV_GRPC_MAX_BATCH_COUNT     16777216u
+#define GV_GRPC_MAX_DIMENSION       65536u
 
 void grpc_config_init(GV_GrpcConfig *config) {
     if (!config) return;

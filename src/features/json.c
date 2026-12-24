@@ -474,7 +474,7 @@ static char *parse_string_content(ParserState *state) {
         state->error = GV_JSON_ERROR_INVALID_STRING;
         return NULL;
     }
-    state->pos++;  // Skip opening quote
+    state->pos++;
 
     size_t capacity = STRING_BUFFER_INITIAL;
     size_t length = 0;
@@ -485,7 +485,7 @@ static char *parse_string_content(ParserState *state) {
     }
 
     while (*state->pos && *state->pos != '"') {
-        if (length + 6 >= capacity) {  // Room for UTF-8 + null
+        if (length + 6 >= capacity) {
             capacity *= 2;
             char *new_buffer = (char *)gv_realloc(buffer, capacity);
             if (new_buffer == NULL) {
@@ -515,16 +515,11 @@ static char *parse_string_content(ParserState *state) {
                         state->error = GV_JSON_ERROR_INVALID_STRING;
                         return NULL;
                     }
-                    state->pos += 3;  // Will be incremented by 1 at end of loop
+                    state->pos += 3;
 
-                    // Handle surrogate pairs. pos is at the high surrogate's last
-                    // hex digit here; PEEK for a following "\uXXXX" without
-                    // advancing first, so a lone high surrogate at end-of-input
-                    // doesn't push pos past the NUL (which the loop's trailing
-                    // pos++ would then step over, reading out of bounds).
                     if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
                         if (state->pos[1] == '\\' && state->pos[2] == 'u') {
-                            state->pos += 3;   // -> low surrogate's first hex digit
+                            state->pos += 3;
                             unsigned int low;
                             if (parse_hex4(state->pos, &low) != 0 ||
                                 low < 0xDC00 || low > 0xDFFF) {
@@ -532,14 +527,11 @@ static char *parse_string_content(ParserState *state) {
                                 state->error = GV_JSON_ERROR_INVALID_STRING;
                                 return NULL;
                             }
-                            state->pos += 3;   // -> low surrogate's last hex digit
+                            state->pos += 3;
                             codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00);
                         }
-                        /* else: lone high surrogate - leave pos at its last hex
-                         * digit; the loop's pos++ advances normally. */
                     }
 
-                    // Encode as UTF-8
                     if (codepoint < 0x80) {
                         buffer[length++] = (char)codepoint;
                     } else if (codepoint < 0x800) {
@@ -563,7 +555,6 @@ static char *parse_string_content(ParserState *state) {
                     return NULL;
             }
         } else if ((unsigned char)*state->pos < 0x20) {
-            // Control characters not allowed in strings
             gv_free(buffer);
             state->error = GV_JSON_ERROR_INVALID_STRING;
             return NULL;
@@ -578,7 +569,7 @@ static char *parse_string_content(ParserState *state) {
         state->error = GV_JSON_ERROR_UNEXPECTED_END;
         return NULL;
     }
-    state->pos++;  // Skip closing quote
+    state->pos++;
 
     buffer[length] = '\0';
     return buffer;
@@ -609,7 +600,6 @@ static GV_JsonValue *parse_number(ParserState *state) {
         state->pos++;
     }
 
-    // Integer part
     if (*state->pos == '0') {
         state->pos++;
     } else if (*state->pos >= '1' && *state->pos <= '9') {
@@ -621,7 +611,6 @@ static GV_JsonValue *parse_number(ParserState *state) {
         return NULL;
     }
 
-    // Fractional part
     if (*state->pos == '.') {
         state->pos++;
         if (*state->pos < '0' || *state->pos > '9') {
@@ -633,7 +622,6 @@ static GV_JsonValue *parse_number(ParserState *state) {
         }
     }
 
-    // Exponent part
     if (*state->pos == 'e' || *state->pos == 'E') {
         state->pos++;
         if (*state->pos == '+' || *state->pos == '-') {
@@ -939,7 +927,6 @@ GV_JsonValue *gv_json_parse(const char *json_str, GV_JsonError *error) {
     if (result != NULL) {
         skip_whitespace(&state);
         if (*state.pos != '\0') {
-            // Extra content after valid JSON
             gv_json_free(result);
             result = NULL;
             state.error = GV_JSON_ERROR_UNEXPECTED_TOKEN;
@@ -1165,7 +1152,6 @@ static int stringify_value(StringifyState *state, const GV_JsonValue *value) {
                 return stringify_append(state, "null");
             }
 
-            // Check if it's an integer
             if (num == floor(num) && fabs(num) < 9007199254740992.0) {
                 gv_snprintf_c(num_buf, sizeof(num_buf), "%.0f", num);
             } else {

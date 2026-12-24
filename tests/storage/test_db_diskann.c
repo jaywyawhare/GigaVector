@@ -14,8 +14,6 @@ static void fill(float *v, size_t dim, float seed) {
     for (size_t i = 0; i < dim; i++) v[i] = sinf(seed + (float)i * 0.3f);
 }
 
-/* End-to-end DiskANN collection: create, add, search, delete, then persist and
- * reopen (the graph is rebuilt from the restored vectors). */
 static int test_db_diskann_lifecycle(void) {
     char path[512];
     gv_test_make_temp_path(path, sizeof(path), "gv_db_diskann", ".db");
@@ -29,7 +27,6 @@ static int test_db_diskann_lifecycle(void) {
         ASSERT(db_add_vector(db, &data[i * DIM], DIM) == 0, "db_add_vector failed");
     }
 
-    /* Search with a stored vector: it should be its own nearest neighbour. */
     GV_SearchResult res[5];
     memset(res, 0, sizeof(res));
     int found = db_search(db, &data[10 * DIM], 5, res, GV_DISTANCE_EUCLIDEAN);
@@ -37,7 +34,6 @@ static int test_db_diskann_lifecycle(void) {
     ASSERT(res[0].id == 10, "self-query returns its own id");
     gv_search_results_free(res, (size_t)found);
 
-    /* Delete it; it must no longer be the top hit. */
     ASSERT(db_delete_vector_by_index(db, 10) == 0, "delete failed");
     memset(res, 0, sizeof(res));
     found = db_search(db, &data[10 * DIM], 5, res, GV_DISTANCE_EUCLIDEAN);
@@ -48,8 +44,6 @@ static int test_db_diskann_lifecycle(void) {
     ASSERT(db_save(db, path) == 0, "db_save failed");
     db_close(db);
 
-    /* Reopen: the graph is rebuilt from persisted vectors; search still works
-     * and the deleted id stays deleted. */
     GV_Database *db2 = db_open(path, DIM, GV_INDEX_TYPE_DISKANN);
     ASSERT(db2 != NULL, "reopen DISKANN failed");
     memset(res, 0, sizeof(res));
@@ -71,9 +65,6 @@ static int test_db_diskann_lifecycle(void) {
     return 0;
 }
 
-/* Metadata-filtered search, filter-expression search, range search, and update
- * all routed through the DiskANN db integration. Even ids carry category "a",
- * odd ids category "b". */
 static int test_db_diskann_features(void) {
     char path[512];
     gv_test_make_temp_path(path, sizeof(path), "gv_db_diskann_feat", ".db");
@@ -89,7 +80,6 @@ static int test_db_diskann_features(void) {
                "metadata add failed");
     }
 
-    /* Filtered search: every hit must be an even id (category "a"). */
     GV_SearchResult res[8];
     int found = db_search_filtered(db, &data[12 * DIM], 5, res, GV_DISTANCE_EUCLIDEAN,
                                    "category", "a");
@@ -97,14 +87,12 @@ static int test_db_diskann_features(void) {
     for (int i = 0; i < found; i++) ASSERT(res[i].id % 2 == 0, "filtered hit is category a");
     gv_search_results_free(res, (size_t)found);
 
-    /* Filter-expression search: same constraint via an expression. */
     found = db_search_with_filter_expr(db, &data[12 * DIM], 5, res, GV_DISTANCE_EUCLIDEAN,
                                        "category == \"a\"");
     ASSERT(found > 0, "filter-expr search returned results");
     for (int i = 0; i < found; i++) ASSERT(res[i].id % 2 == 0, "filter-expr hit is category a");
     gv_search_results_free(res, (size_t)found);
 
-    /* Range search: the query is a stored vector, so it is within any radius. */
     found = db_range_search(db, &data[20 * DIM], 10.0f, res, 8, GV_DISTANCE_EUCLIDEAN);
     ASSERT(found > 0, "range search returned results");
     int saw_self = 0;
@@ -112,8 +100,6 @@ static int test_db_diskann_features(void) {
     ASSERT(saw_self, "range search includes the query vector");
     gv_search_results_free(res, (size_t)found);
 
-    /* Update: replace id 30 with id 5's vector; a self-query on the new data
-     * must return id 30 as its own nearest neighbour. */
     ASSERT(db_update_vector(db, 30, &data[5 * DIM], DIM) == 0, "update failed");
     found = db_search(db, &data[5 * DIM], 3, res, GV_DISTANCE_EUCLIDEAN);
     ASSERT(found > 0, "search after update");

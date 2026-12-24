@@ -183,8 +183,6 @@ static int test_flat_delete(void) {
     GV_SearchResult results[3];
     int n = flat_search(index, qv, 3, results, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
 
-    /* The deleted vector should not be returned, so the exact match (distance ~0)
-     * should not appear in results */
     int found_deleted = 0;
     for (int i = 0; i < n; i++) {
         if (results[i].distance < 1e-5f) {
@@ -296,8 +294,6 @@ static int test_flat_metadata_filter(void) {
     int n = db_search_filtered(db, query, 4, results, GV_DISTANCE_EUCLIDEAN, "category", "A");
     ASSERT(n > 0, "filtered search returned results");
 
-    /* All returned results should belong to category A; since flat is exact,
-     * the count should be at most 2 (only vectors with category A) */
     ASSERT(n <= 2, "filtered search returned at most 2 category-A results");
 
     gv_search_results_free(results, (size_t)n);

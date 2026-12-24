@@ -71,7 +71,6 @@ static int nbhd_build(const GV_GraphNode *node, uint64_t self, GV_Nbhd *out) {
 
     qsort(buf, n, sizeof(*buf), cmp_u64);
 
-    /* Deduplicate in place. */
     size_t uniq = 1;
     for (size_t i = 1; i < n; i++) {
         if (buf[i] != buf[uniq - 1]) buf[uniq++] = buf[i];
@@ -107,7 +106,7 @@ static size_t undirected_degree(const GV_GraphDB *g, uint64_t id) {
     const GV_GraphNode *node = graph_get_node_unlocked(g, id);
     if (!node) return 0;
     GV_Nbhd n;
-    if (nbhd_build(node, id, &n) != 0) return 0; /* alloc failure -> treat as 0 */
+    if (nbhd_build(node, id, &n) != 0) return 0;
     size_t deg = n.count;
     nbhd_free(&n);
     return deg;
@@ -244,14 +243,14 @@ static double intersection_degree_sum(const GV_GraphDB *g,
 }
 
 static double adamic_adar_term(size_t deg) {
-    if (deg <= 1) return 0.0;      /* log(deg) <= 0 -> skip */
+    if (deg <= 1) return 0.0;
     double l = log((double)deg);
     if (l <= 0.0) return 0.0;
     return 1.0 / l;
 }
 
 static double resource_alloc_term(size_t deg) {
-    if (deg == 0) return 0.0;      /* skip deg==0 */
+    if (deg == 0) return 0.0;
     return 1.0 / (double)deg;
 }
 
@@ -314,7 +313,6 @@ typedef struct {
     double   score;
 } GV_ScoredNode;
 
-/* Sort by score descending; ties broken by smaller node_id (ascending). */
 static int cmp_scored_desc(const void *pa, const void *pb) {
     const GV_ScoredNode *a = pa;
     const GV_ScoredNode *b = pb;
@@ -369,7 +367,6 @@ static int build_candidates(const GV_GraphDB *g, uint64_t node,
     *out_ids = NULL;
     *out_count = 0;
 
-    /* Upper bound on raw candidate count = sum of neighbor degrees (out+in). */
     size_t cap = 0;
     for (size_t i = 0; i < nself->count; i++) {
         const GV_GraphNode *nb = graph_get_node_unlocked(g, nself->ids[i]);
@@ -423,13 +420,12 @@ int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure me
     const GV_GraphNode *self = graph_get_node_unlocked(g, node);
     if (!self) { graph_read_unlock(g); return 0; }
 
-    /* Self neighborhood drives 2-hop candidate generation. */
     GV_Nbhd nself;
     if (nbhd_build(self, node, &nself) != 0) { graph_read_unlock(g); return -1; }
     if (nself.count == 0) {
         nbhd_free(&nself);
         graph_read_unlock(g);
-        return 0; /* no neighbors -> no candidates */
+        return 0;
     }
 
     uint64_t *cands = NULL;

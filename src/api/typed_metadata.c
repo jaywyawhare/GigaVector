@@ -448,20 +448,6 @@ void typed_metadata_free_all(GV_TypedMetadata *head) {
     }
 }
 
-/* Serialization (Binary Format)
- *
- * Format:
- *   [type: 1 byte]
- *   [data: variable]
- *
- * String: [length: 4 bytes][chars: length bytes]
- * Int64: [value: 8 bytes]
- * Float64: [value: 8 bytes]
- * Bool: [value: 1 byte]
- * Array: [count: 4 bytes][element_type: 1 byte][items...]
- * Object: [count: 4 bytes][{key_length: 4, key: key_length, value}...]
- */
-
 static int serialize_value(const GV_TypedValue *value, uint8_t **buf, size_t *len, size_t *cap);
 
 static int ensure_capacity(uint8_t **buf, size_t *cap, size_t needed, size_t current) {
@@ -562,8 +548,6 @@ int typed_value_serialize(const GV_TypedValue *value, uint8_t **buf, size_t *len
     return 0;
 }
 
-/* Cap recursion so a crafted deeply-nested ARRAY/OBJECT blob can't overflow the
- * C stack (each level costs only a few bytes on the wire but a stack frame here). */
 #define TYPED_META_MAX_DEPTH 64
 
 static int deserialize_value(const uint8_t *buf, size_t len, size_t *pos, GV_TypedValue *out, size_t depth);
@@ -585,8 +569,6 @@ static int deserialize_value_impl(const uint8_t *buf, size_t len, size_t *pos, G
             if (*pos + 4 > len) return -1;
             uint32_t str_len;
             memcpy(&str_len, buf + *pos, 4); *pos += 4;
-            /* Subtractive form avoids a 32-bit size_t wrap: *pos <= len here, so
-             * len - *pos can't underflow, and str_len (uint32) can't overflow it. */
             if (str_len > len - *pos) return -1;
             out->data.string_val = gv_alloc(str_len + 1);
             if (!out->data.string_val) return -1;
@@ -616,9 +598,6 @@ static int deserialize_value_impl(const uint8_t *buf, size_t len, size_t *pos, G
             uint32_t count;
             memcpy(&count, buf + *pos, 4); *pos += 4;
             out->data.array_val.element_type = (GV_MetaType)buf[(*pos)++];
-            /* Each element consumes >=1 byte, so a count exceeding the bytes
-             * left is corrupt - reject before count*sizeof overflows (32-bit)
-             * or forces a multi-GB allocation. */
             if (count > (uint32_t)(len - *pos)) return -1;
             out->data.array_val.count = 0;
             out->data.array_val.capacity = count;
@@ -639,8 +618,6 @@ static int deserialize_value_impl(const uint8_t *buf, size_t len, size_t *pos, G
             if (*pos + 4 > len) return -1;
             uint32_t count;
             memcpy(&count, buf + *pos, 4); *pos += 4;
-            /* Each entry consumes >=4 bytes (key_len); a count beyond the bytes
-             * left is corrupt - reject before count*sizeof overflows/over-allocs. */
             if (count > (uint32_t)(len - *pos)) return -1;
             out->data.object_val.count = 0;
             out->data.object_val.capacity = count;
@@ -652,7 +629,7 @@ static int deserialize_value_impl(const uint8_t *buf, size_t len, size_t *pos, G
                     if (*pos + 4 > len) return -1;
                     uint32_t key_len;
                     memcpy(&key_len, buf + *pos, 4); *pos += 4;
-                    if (key_len > len - *pos) return -1;  /* subtractive: avoid 32-bit wrap */
+                    if (key_len > len - *pos) return -1;
                     out->data.object_val.keys[i] = gv_alloc(key_len + 1);
                     if (!out->data.object_val.keys[i]) return -1;
                     memcpy(out->data.object_val.keys[i], buf + *pos, key_len);

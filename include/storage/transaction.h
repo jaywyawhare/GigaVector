@@ -29,9 +29,8 @@ typedef enum {
     GV_TXN_ABORTED = 2
 } GV_TxnState;
 
-/* db_commit return codes. */
 #define GV_TXN_OK        0
-#define GV_TXN_CONFLICT  1   /* write-write conflict; the transaction is aborted */
+#define GV_TXN_CONFLICT  1
 
 typedef struct GV_DBTxn GV_DBTxn;
 

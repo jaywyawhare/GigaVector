@@ -1,4 +1,3 @@
-/* Durable Raft log: persistence across a simulated restart. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +15,6 @@ int main(void) {
     gv_test_make_temp_path(path, sizeof(path), "raftlog", ".bin");
     remove(path);
 
-    /* Session 1: write vote + three entries. */
     GV_RaftLog *log = raft_log_open(path);
     ASSERT(log != NULL, "open fresh log");
     ASSERT(raft_log_count(log) == 0, "fresh log empty");
@@ -26,9 +24,8 @@ int main(void) {
     ASSERT(raft_log_append(log, 2, 7, &b, sizeof(b)) == 0, "append entry 2");
     ASSERT(raft_log_append(log, 3, 7, &c, sizeof(c)) == 0, "append entry 3");
     ASSERT(raft_log_count(log) == 3, "three entries live");
-    raft_log_close(log); /* simulate crash/restart */
+    raft_log_close(log);
 
-    /* Session 2: reopen and verify everything recovered. */
     log = raft_log_open(path);
     ASSERT(log != NULL, "reopen log");
     ASSERT(raft_log_term(log) == 7, "term recovered");
@@ -38,14 +35,12 @@ int main(void) {
     ASSERT(e && e[2].len == sizeof(c) && memcmp(e[2].data, &c, sizeof(c)) == 0,
            "entry 3 payload intact");
 
-    /* Conflict truncation then re-append (follower overwrite path). */
     ASSERT(raft_log_truncate(log, 2) == 0, "truncate to index 2");
     ASSERT(raft_log_count(log) == 2, "two entries after truncate");
     uint64_t d = 0xDD;
     ASSERT(raft_log_append(log, 3, 9, &d, sizeof(d)) == 0, "re-append new entry 3");
     raft_log_close(log);
 
-    /* Session 3: the overwrite survived and compacted. */
     log = raft_log_open(path);
     ASSERT(raft_log_count(log) == 3, "count 3 after truncate+reappend restart");
     e = raft_log_entries(log);

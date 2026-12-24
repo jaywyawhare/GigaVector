@@ -131,7 +131,6 @@ class _Handler(BaseHTTPRequestHandler):
 
     server: "_DashboardHTTPServer"
 
-    # Silence default stderr logging
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
 
@@ -388,7 +387,6 @@ class _Handler(BaseHTTPRequestHandler):
             fd, tmp_path = tempfile.mkstemp(suffix=".gvprof")
             os.close(fd)
             os.remove(tmp_path)
-            # Disk graphs insert one-at-a-time; keep the harness quick.
             n = min(n, 1500)
 
         try:
@@ -410,7 +408,7 @@ class _Handler(BaseHTTPRequestHandler):
                 for i in range(count):
                     try:
                         fn(i)
-                    except Exception as e:  # unsupported op for this index type
+                    except Exception as e:
                         errors[name] = str(e)
                         break
 
@@ -574,7 +572,7 @@ class _Handler(BaseHTTPRequestHandler):
                         self._send_json(resp)
                         return
                 except Exception:
-                    pass  # Fall through to normal search
+                    pass
 
             kwargs: dict[str, Any] = {"k": k, "distance": distance}
             if filter_meta:
@@ -1450,7 +1448,6 @@ class _Handler(BaseHTTPRequestHandler):
 
         filepath = os.path.realpath(os.path.join(static_dir, rel_norm))
 
-        # Final path-traversal safety net.
         if not filepath.startswith(static_dir + os.sep) and filepath != static_dir:
             return self._send_error_json(403, "forbidden", "Path traversal not allowed")
 

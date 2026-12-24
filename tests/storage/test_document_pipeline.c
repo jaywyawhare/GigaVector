@@ -1,9 +1,8 @@
-/* Phase 2 - vertical slice: one document in -> chunk_id-joined enriched result out. */
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
-#include "core/compat.h"   /* strcasestr shim on MinGW/MSVC */
+#include "core/compat.h"
 #include "storage/database.h"
 #include "features/knowledge_graph.h"
 #include "storage/memory_layer.h"
@@ -14,7 +13,6 @@ static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
                           else { printf("ok: %s\n", (m)); } } while (0)
 
-/* Deterministic keyword embedding: dim=8 bag-of-keywords. */
 static const char *KW[8] = {"turing","invent","machine","bletchley","ww2","park","work","the"};
 static void embed_text(const char *t, float *v) {
     for (int i = 0; i < 8; i++) v[i] = 0.0f;
@@ -75,8 +73,6 @@ int main(void) {
     ASSERT(st.triples == 2, "2 triples added to graph");
     ASSERT(st.facts == 1, "1 fact added to memory");
 
-    /* Query: "what did Turing invent?" -> should rank the 'invented' chunk top,
-       enriched with its triplet + fact via the chunk_id join. */
     float q[8]; embed_text("what did turing invent", q);
     GV_EnrichedResult *res = NULL; size_t nres = 0;
     rc = gv_search_document(db, kg, mem, "what did turing invent", q, 3, &res, &nres);
@@ -94,7 +90,6 @@ int main(void) {
 
     gv_enriched_results_free(res, nres);
 
-    /* Cascading delete across the embedding layer. */
     int deleted = db_delete_by_doc(db, "docT");
     ASSERT(deleted == 2, "delete_by_doc removes both chunk vectors");
     size_t idx;

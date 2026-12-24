@@ -18,7 +18,7 @@ int db_backup_to_sink(GV_Database *db, const char *object_name,
     int fd = mkstemp(tmpl);
     if (fd < 0) return -1;
     close(fd);
-    unlink(tmpl);   /* reserve a unique name; backup_create creates the file itself */
+    unlink(tmpl);
 
     GV_BackupResult *res = backup_create(db, tmpl, options, NULL, NULL);
     int ok = res && res->success;
@@ -30,8 +30,6 @@ int db_backup_to_sink(GV_Database *db, const char *object_name,
     return up == 0 ? 0 : -1;
 }
 
-/* Reject object names that could break out of the command template. Operators
- * supply trusted keys, but this is a cheap guard against accidental injection. */
 static int name_is_safe(const char *s) {
     if (!s || !*s) return 0;
     for (const char *p = s; *p; p++) {
@@ -44,7 +42,6 @@ static int name_is_safe(const char *s) {
     return 1;
 }
 
-/* Expand a "%f"/"%o" template into out; returns 0 on success, -1 if it overflows. */
 static int expand_template(const char *tmpl, const char *file, const char *object,
                            char *out, size_t out_size) {
     size_t o = 0;
@@ -68,8 +65,6 @@ static int expand_template(const char *tmpl, const char *file, const char *objec
 int gv_backup_command_put(void *ctx, const char *object_name, const char *local_path) {
     const char *tmpl = (const char *)ctx;
     if (!tmpl || !object_name || !local_path) return -1;
-    /* Validate BOTH substitutions: %o (object_name) and %f (local_path) land
-     * unquoted in the shell command, so each must be injection-safe. */
     if (!name_is_safe(object_name)) return -1;
     if (!name_is_safe(local_path)) return -1;
 

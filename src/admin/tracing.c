@@ -140,7 +140,7 @@ void trace_span_start(GV_QueryTrace *trace, const char *name) {
     span->open = 1;
 
     if (!span->name) {
-        return; /* allocation failed, do not increment count */
+        return;
     }
 
     trace->span_count++;
@@ -194,7 +194,6 @@ void trace_set_metadata(GV_QueryTrace *trace, const char *metadata) {
         return;
     }
 
-    /* Free any previously set metadata. */
     gv_free((void *)span->metadata);
     span->metadata = metadata ? gv_dup_cstr(metadata) : NULL;
 }
@@ -205,11 +204,6 @@ char *trace_to_json(const GV_QueryTrace *trace) {
         return NULL;
     }
 
-    /*
-     * Estimate required buffer size.
-     * Base: {"trace_id":...,"total_us":...,"spans":[]}  ~80 bytes
-     * Per span: {"name":"...","start_us":...,"duration_us":...,"metadata":...}  ~200 bytes + name/metadata
-     */
     size_t estimate = 128 + trace->span_count * 512;
     char *buf = gv_alloc(estimate);
     if (!buf) {
@@ -264,7 +258,6 @@ char *trace_to_json(const GV_QueryTrace *trace) {
         offset += (size_t)ret;
     }
 
-    /* Headroom for the closing "]}" (and NUL). */
     if (offset + 4 > estimate) {
         estimate += 8;
         char *new_buf = gv_realloc(buf, estimate);
@@ -279,7 +272,6 @@ char *trace_to_json(const GV_QueryTrace *trace) {
     }
     offset += (size_t)ret;
 
-    /* Shrink to fit. */
     char *result = gv_realloc(buf, offset + 1);
     return result ? result : buf;
 }

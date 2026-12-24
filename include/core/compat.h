@@ -24,8 +24,6 @@
 #define strtok_r(s,d,p) strtok_s((s),(d),(p))
 #endif
 
-/* strcasestr is a GNU/BSD extension absent on MinGW/MSVC; provide a portable
- * case-insensitive substring search. POSIX platforms use the system version. */
 #include <ctype.h>
 #include <string.h>
 static inline char *strcasestr(const char *haystack, const char *needle) {
@@ -47,10 +45,6 @@ static inline char *strcasestr(const char *haystack, const char *needle) {
 typedef SSIZE_T ssize_t;
 #endif
 
-/* getline() is POSIX and absent on MinGW/MSVC even with _GNU_SOURCE. Provide a
- * portable shim: reads a line via fgetc, growing *lineptr with realloc. Returns
- * the length (excluding the NUL), or -1 at EOF with nothing read. ssize_t is
- * typedef'd just above for Windows. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "core/memory.h"
@@ -182,8 +176,6 @@ static inline int gv_fsync_parent_dir(const char *path) {
 #endif
 }
 
-/* Portable reentrant PRNG (POSIX rand_r is unavailable on MinGW/MSVC). Returns
- * a value in [0, 0x7FFF]; use in place of rand_r across the codebase. */
 static inline int gv_rand_r(unsigned int *seed) {
     *seed = *seed * 1103515245u + 12345u;
     return (int)((*seed >> 16) & 0x7FFF);

@@ -21,9 +21,9 @@
 
 typedef struct {
     char   chunk_id[64];
-    int    vrank;        /* -1 = not surfaced by vector layer */
+    int    vrank;
     float  vscore;
-    int    mrank;        /* -1 = not surfaced by memory layer */
+    int    mrank;
     char **facts;
     size_t fact_count;
     size_t fact_cap;
@@ -88,7 +88,6 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
     if (!cands) return -1;
     size_t ncand = 0;
 
-    /* Embedding layer */
     if (query_embedding) {
         GV_SearchResult *sr = (GV_SearchResult *)gv_alloc(fan * sizeof(GV_SearchResult));
         if (sr) {
@@ -105,7 +104,6 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
         }
     }
 
-    /* Memory layer */
     if (mem && query_embedding) {
         GV_MemoryResult *mr = (GV_MemoryResult *)gv_alloc(fan * sizeof(GV_MemoryResult));
         if (mr) {
@@ -129,7 +127,6 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
 
     if (ncand == 0) { gv_free(cands); return 0; }
 
-    /* Build enriched results: attach triplets, fuse scores */
     GV_EnrichedResult *res = (GV_EnrichedResult *)gv_alloc(ncand * sizeof(GV_EnrichedResult));
     if (!res) {
         for (size_t i = 0; i < ncand; i++)
@@ -146,14 +143,12 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
         snprintf(e->chunk_id, sizeof(e->chunk_id), "%s", c->chunk_id);
         e->vector_score = c->vscore;
 
-        /* chunk text from the embedding metadata */
         size_t vidx = 0;
         if (db_get_index_by_id(db, c->chunk_id, &vidx) == 0) {
             const char *txt = db_get_metadata_value(db, vidx, "text");
             if (txt) e->chunk_text = gv_dup_cstr(txt);
         }
 
-        /* graph enrichment: triplets sharing this chunk_id */
         int triplet_hits = 0;
         if (kg) {
             GV_KGTriple *tr = (GV_KGTriple *)gv_alloc(MAX_TRIPLETS_PER_CHUNK * sizeof(GV_KGTriple));
@@ -170,36 +165,20 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
         }
         e->triplet_hit_count = triplet_hits;
 
-        /* memory facts (moved from the candidate) */
         e->facts = c->facts;
         e->fact_count = c->fact_count;
         e->memory_hit_count = (int)c->fact_count;
-        c->facts = NULL; /* ownership transferred */
+        c->facts = NULL;
 
-        /* RRF fusion across the three layers. The graph baseline for merely
-         * having triples is deliberately small (rrf(4)); the strong,
-         * query-dependent graph signal is added by the neighbour-expansion
-         * pass below. */
         double graph_rank = triplet_hits > 0 ? rrf(4) : 0.0;
         e->score = (float)(rrf(c->vrank) + rrf(c->mrank) + graph_rank);
         e->graph_neighbor_hits = 0;
     }
 
-    /* ── GraphRAG entity-neighbour expansion ─────────────────────────────
-     * Seed from the entities of the top-scoring chunks, build the union of
-     * those entities plus their 1-hop KG neighbourhoods, and boost every
-     * chunk whose own entities fall inside that union. This makes the graph
-     * contribution query-dependent: a chunk is promoted when it discusses
-     * entities directly connected to (or identical with) the best-matching
-     * context - even if it shares no literal triple with them. */
     if (kg && ncand > 1) {
         enum { MAX_SEED_ENTITIES = 32 };
         uint64_t seeds[MAX_SEED_ENTITIES];
         size_t nseeds = 0;
-        /* Seed strictly from the best provisional match: expansion should
-         * reflect what the query actually retrieved, not the whole pool
-         * (seeding from every candidate would make the boost universal and
-         * therefore meaningless). */
         for (size_t t = 0; t < res[0].triplet_count &&
                            nseeds < MAX_SEED_ENTITIES; t++) {
             uint64_t sid = res[0].triplets[t].subject_id;
@@ -220,7 +199,7 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
                 for (size_t s3 = 0; s3 < nseeds; s3++) {
                     gv_id_bitmap_add(ctx_set, seeds[s3]);
                     GV_IdBitmap *nb =
-                        kg_entity_neighbor_set(kg, seeds[s3], 2 /* both */);
+                        kg_entity_neighbor_set(kg, seeds[s3], 2 );
                     if (!nb) continue;
                     gv_id_bitmap_or_into(ctx_set, nb);
                     gv_id_bitmap_free(nb);
@@ -248,7 +227,6 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
         }
     }
 
-    /* sort by fused score desc (simple insertion sort; ncand is small) */
     for (size_t i = 1; i < ncand; i++) {
         GV_EnrichedResult tmp = res[i];
         size_t j = i;
@@ -259,7 +237,6 @@ int gv_search_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
     gv_free(cands);
 
     size_t keep = ncand < k ? ncand : k;
-    /* free the tail we won't return */
     for (size_t i = keep; i < ncand; i++) {
         gv_free(res[i].chunk_text);
         if (res[i].triplets) kg_free_triples(res[i].triplets, res[i].triplet_count);

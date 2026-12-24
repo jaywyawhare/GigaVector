@@ -10,9 +10,9 @@ extern "C" {
 
 typedef struct {
     uint64_t snapshot_id;
-    uint64_t timestamp_us;      /* creation time */
-    size_t vector_count;        /* count at snapshot time */
-    char label[64];             /* user label */
+    uint64_t timestamp_us;
+    size_t vector_count;
+    char label[64];
 } GV_SnapshotInfo;
 
 typedef struct GV_SnapshotManager GV_SnapshotManager;

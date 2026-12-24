@@ -51,8 +51,8 @@ typedef struct {
 
 #define GV_IVFDISK_NO_SECONDARY_HEAD UINT64_MAX
 
-#define GV_HEAD_WAL_MAGIC     0x47564857u /* "GVHW" */
-#define GV_HEAD_CKPT_MAGIC    0x47564843u /* "GVHC" */
+#define GV_HEAD_WAL_MAGIC     0x47564857u
+#define GV_HEAD_CKPT_MAGIC    0x47564843u
 #define GV_HEAD_WAL_ADD       1u
 #define GV_HEAD_WAL_UPDATE    2u
 #define GV_HEAD_WAL_SPLIT     3u

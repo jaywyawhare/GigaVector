@@ -1,18 +1,3 @@
-/*
- * CBMC harness: algebraic laws for the roaring-style id bitmap
- * (src/core/id_bitmap.c).
- *
- * Fuzzing shows "no crash on the inputs we tried". CBMC shows "no undefined
- * behaviour and these laws hold for EVERY input up to the bound" -- which is
- * what you want for a container that now backs the metadata inverted index and
- * the KG typed-relation sets, where multi-filter search is a bitmap AND.
- *
- *   cbmc --bounds-check --pointer-check --conversion-check --unwind 8 \
- *        -I include specs/cbmc/harness_id_bitmap.c src/core/id_bitmap.c ...
-  *
- * CBMC-SOURCES: src/core/id_bitmap.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 6
-*/
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -25,8 +10,6 @@ uint64_t nondet_u64(void);
 #  define NONDET_U64() nondet_u64()
 #  define ASSUME(c)    __CPROVER_assume(c)
 #else
-/* Concrete smoke mode so the harness stays compilable (and runnable) without
- * CBMC installed; CI builds this with plain cc as a syntax + sanity gate. */
 static uint64_t g_seed = 0x9E3779B97F4A7C15ULL;
 static uint64_t NONDET_U64(void) {
     g_seed ^= g_seed << 13; g_seed ^= g_seed >> 7; g_seed ^= g_seed << 17;
@@ -35,7 +18,7 @@ static uint64_t NONDET_U64(void) {
 #  define ASSUME(c) do { if (!(c)) return 0; } while (0)
 #endif
 
-#define ID_BOUND 4u   /* keep the state space tractable for the solver */
+#define ID_BOUND 4u
 
 static void add_nondet_ids(GV_IdBitmap *b, unsigned n) {
     for (unsigned i = 0; i < n; i++) {
@@ -44,8 +27,6 @@ static void add_nondet_ids(GV_IdBitmap *b, unsigned n) {
     }
 }
 
-/* AND is commutative and idempotent; membership in (a AND b) is exactly
- * membership in a AND membership in b. */
 static void check_and_laws(void) {
     GV_IdBitmap *a = gv_id_bitmap_create();
     GV_IdBitmap *b = gv_id_bitmap_create();
@@ -61,15 +42,14 @@ static void check_and_laws(void) {
             int in_b  = gv_id_bitmap_contains(b, id);
             int in_ab = gv_id_bitmap_contains(ab, id);
             int in_ba = gv_id_bitmap_contains(ba, id);
-            assert(in_ab == (in_a && in_b));   /* definition of intersection */
-            assert(in_ab == in_ba);            /* commutativity */
+            assert(in_ab == (in_a && in_b));
+            assert(in_ab == in_ba);
         }
     }
     gv_id_bitmap_free(ab); gv_id_bitmap_free(ba);
     gv_id_bitmap_free(a);  gv_id_bitmap_free(b);
 }
 
-/* OR is commutative; membership in (a OR b) is membership in either. */
 static void check_or_laws(void) {
     GV_IdBitmap *a = gv_id_bitmap_create();
     GV_IdBitmap *b = gv_id_bitmap_create();
@@ -91,8 +71,6 @@ static void check_or_laws(void) {
     gv_id_bitmap_free(a);  gv_id_bitmap_free(b);
 }
 
-/* add/remove/contains agree, including across the container promotion that
- * happens as a bitmap grows from an array to a dense representation. */
 static void check_add_remove(void) {
     GV_IdBitmap *b = gv_id_bitmap_create();
     if (!b) return;
@@ -100,17 +78,16 @@ static void check_add_remove(void) {
 
     gv_id_bitmap_add(b, id);
     assert(gv_id_bitmap_contains(b, id) == 1);
-    gv_id_bitmap_add(b, id);                       /* idempotent */
+    gv_id_bitmap_add(b, id);
     assert(gv_id_bitmap_contains(b, id) == 1);
     gv_id_bitmap_remove(b, id);
     assert(gv_id_bitmap_contains(b, id) == 0);
-    gv_id_bitmap_remove(b, id);                    /* removing twice is safe */
+    gv_id_bitmap_remove(b, id);
     assert(gv_id_bitmap_contains(b, id) == 0);
 
     gv_id_bitmap_free(b);
 }
 
-/* clone preserves membership exactly. */
 static void check_clone(void) {
     GV_IdBitmap *a = gv_id_bitmap_create();
     if (!a) return;
@@ -124,7 +101,6 @@ static void check_clone(void) {
     gv_id_bitmap_free(a);
 }
 
-/* serialize -> deserialize is the identity on membership. */
 static void check_serialize_roundtrip(void) {
     GV_IdBitmap *a = gv_id_bitmap_create();
     if (!a) return;
@@ -138,7 +114,7 @@ static void check_serialize_roundtrip(void) {
                 assert(gv_id_bitmap_contains(a, id) == gv_id_bitmap_contains(b, id));
             gv_id_bitmap_free(b);
         }
-        gv_free(buf); /* serialize allocates via gv_alloc */
+        gv_free(buf);
     }
     gv_id_bitmap_free(a);
 }

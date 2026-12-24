@@ -323,14 +323,7 @@ static int test_replication_register_follower_db(void) {
     return 0;
 }
 
-/*
- * Raft election restriction: a candidate whose log is behind a registered
- * follower must NOT win leadership (the follower withholds its vote), whereas an
- * up-to-date candidate with the same follower does win. Guards against electing
- * a stale leader that would truncate already-replicated entries.
- */
 static int test_replication_election_restriction(void) {
-    /* --- stale candidate is denied --- */
     GV_Database *ldb = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     GV_Database *fdb = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(ldb && fdb, "create databases");
@@ -345,8 +338,7 @@ static int test_replication_election_restriction(void) {
     ASSERT(replication_add_follower(mgr, "f1", "192.168.1.40:9000") == 0, "add follower");
     ASSERT(replication_register_follower_db(mgr, "f1", fdb) == 0, "register follower db");
 
-    /* Follower has replicated up to index 10; the candidate's log is empty (0). */
-    replication_replica_ack(mgr, "f1", 9); /* sets last_wal_position = 10 */
+    replication_replica_ack(mgr, "f1", 9);
     int rc = replication_request_leadership(mgr);
     ASSERT(rc == -1, "stale candidate (log behind follower) is denied leadership");
     ASSERT(replication_get_role(mgr) != GV_REPL_LEADER, "stale candidate did not become leader");
@@ -355,7 +347,6 @@ static int test_replication_election_restriction(void) {
     db_close(ldb);
     db_close(fdb);
 
-    /* --- up-to-date candidate wins with the same follower set --- */
     ldb = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     fdb = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(ldb && fdb, "create databases 2");
@@ -366,7 +357,6 @@ static int test_replication_election_restriction(void) {
     ASSERT(replication_add_follower(mgr, "f1", "192.168.1.41:9000") == 0, "add follower 2");
     ASSERT(replication_register_follower_db(mgr, "f1", fdb) == 0, "register follower db 2");
 
-    /* Follower is not ahead (position 0); candidate log (0) is up-to-date. */
     rc = replication_request_leadership(mgr);
     ASSERT(rc == 0, "up-to-date candidate wins leadership");
     ASSERT(replication_get_role(mgr) == GV_REPL_LEADER, "up-to-date candidate became leader");
@@ -377,13 +367,6 @@ static int test_replication_election_restriction(void) {
     return 0;
 }
 
-/*
- * Split-brain guard: a node configured as a remote follower (leader_address
- * set) with no registered in-process voting followers must NOT auto-promote
- * itself to leader via the ad-hoc (non-Raft) election - that was a self-vote
- * "quorum" of 1 and produced split-brain with the real leader. Safe failover
- * for this topology requires replication_enable_raft.
- */
 static int test_replication_follower_no_split_brain(void) {
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "create database");
@@ -392,12 +375,11 @@ static int test_replication_follower_no_split_brain(void) {
     replication_config_init(&config);
     config.node_id = "backup-1";
     config.listen_address = "127.0.0.1:9120";
-    config.leader_address = "127.0.0.1:9121"; /* this node follows a remote leader */
+    config.leader_address = "127.0.0.1:9121";
 
     GV_ReplicationManager *mgr = replication_create(db, &config);
     ASSERT(mgr != NULL, "create manager");
 
-    /* No registered follower DBs: a lone remote follower must not seize leadership. */
     int rc = replication_request_leadership(mgr);
     ASSERT(rc != 0, "remote follower with no voting peers is denied ad-hoc leadership");
     ASSERT(replication_get_role(mgr) != GV_REPL_LEADER,

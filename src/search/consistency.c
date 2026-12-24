@@ -27,8 +27,8 @@
  * A token value of 0 indicates an unused slot.
  */
 typedef struct {
-    uint64_t token;             /* Session token (0 = unused) */
-    uint64_t write_position;    /* Last write position seen in this session */
+    uint64_t token;
+    uint64_t write_position;
 } GV_SessionEntry;
 
 /**
@@ -37,14 +37,11 @@ typedef struct {
 struct GV_ConsistencyManager {
     GV_ConsistencyLevel default_level;
 
-    /* Session table (fixed-size array) */
     GV_SessionEntry sessions[GV_MAX_SESSIONS];
     size_t session_count;
 
-    /* Atomic counter for generating unique session tokens */
     _Atomic uint64_t next_token;
 
-    /* Mutex protecting all shared state */
     pthread_mutex_t mutex;
 };
 
@@ -57,7 +54,7 @@ GV_ConsistencyManager *consistency_create(GV_ConsistencyLevel default_level)
 
     mgr->default_level = default_level;
     mgr->session_count = 0;
-    atomic_store(&mgr->next_token, 1); /* Tokens start at 1; 0 means unused */
+    atomic_store(&mgr->next_token, 1);
 
     if (pthread_mutex_init(&mgr->mutex, NULL) != 0) {
         gv_free(mgr);
@@ -111,16 +108,6 @@ GV_ConsistencyLevel consistency_get_default(const GV_ConsistencyManager *mgr)
  *
  * @return The write position, or 0 if the token is not found.
  */
-/*
- * Look up a session's required read position.
- *
- * @param found_out set to 1 if the token is known, 0 if it is not. This is the
- *        distinction the return value alone cannot express: a known session
- *        that has performed no writes also has position 0, and conflating the
- *        two made an UNKNOWN token look like a session with nothing to catch
- *        up on -- so the read was admitted anywhere. An evicted, restarted, or
- *        foreign-node token silently downgraded SESSION to EVENTUAL.
- */
 static uint64_t session_lookup_locked(const GV_ConsistencyManager *mgr,
                                       uint64_t session_token,
                                       int *found_out)
@@ -148,33 +135,15 @@ int consistency_check(const GV_ConsistencyManager *mgr,
 
     switch (level) {
     case GV_CONSISTENCY_STRONG:
-        /*
-         * STRONG consistency: the caller must read from the leader.
-         * Return 0 to indicate that this replica does NOT satisfy the
-         * requirement (the caller should redirect to the leader).
-         */
         return 0;
 
     case GV_CONSISTENCY_EVENTUAL:
-        /*
-         * EVENTUAL consistency: any replica is acceptable regardless of
-         * its current lag.
-         */
         return 1;
 
     case GV_CONSISTENCY_BOUNDED_STALENESS:
-        /*
-         * BOUNDED_STALENESS: the replica is acceptable only if its
-         * replication lag is within the configured bound.
-         */
         return (replica_lag_ms <= config->max_staleness_ms) ? 1 : 0;
 
     case GV_CONSISTENCY_SESSION: {
-        /*
-         * SESSION consistency: the replica is acceptable only if its
-         * position has caught up to the last write position recorded for
-         * this session.  We need the lock to read the session table.
-         */
         GV_ConsistencyManager *mutable_mgr = (GV_ConsistencyManager *)mgr;
         pthread_mutex_lock(&mutable_mgr->mutex);
         int found = 0;
@@ -183,17 +152,9 @@ int consistency_check(const GV_ConsistencyManager *mgr,
         pthread_mutex_unlock(&mutable_mgr->mutex);
 
         if (!found) {
-            /* FAIL CLOSED. We cannot know what this session has written, so we
-             * cannot certify that this replica has caught up to it. Refusing
-             * sends the caller to the leader, which trivially satisfies
-             * read-your-writes. Admitting instead -- as this did previously --
-             * silently degrades SESSION to EVENTUAL for any token that was
-             * evicted, minted on another node, or survived a restart. */
             return 0;
         }
         if (required_pos == 0) {
-            /* Known session that has not written yet: nothing to catch up on,
-             * so any replica satisfies it. */
             return 1;
         }
         return (replica_position >= required_pos) ? 1 : 0;
@@ -219,15 +180,10 @@ uint64_t consistency_new_session(GV_ConsistencyManager *mgr)
         mgr->sessions[mgr->session_count].write_position = 0;
         mgr->session_count++;
     } else {
-        /*
-         * Session table is full.  Evict the oldest session (index 0) by
-         * shifting the array and reusing the last slot.
-         */
         memmove(&mgr->sessions[0], &mgr->sessions[1],
                 (GV_MAX_SESSIONS - 1) * sizeof(GV_SessionEntry));
         mgr->sessions[GV_MAX_SESSIONS - 1].token = token;
         mgr->sessions[GV_MAX_SESSIONS - 1].write_position = 0;
-        /* session_count stays at GV_MAX_SESSIONS */
     }
 
     pthread_mutex_unlock(&mgr->mutex);
@@ -247,7 +203,6 @@ int consistency_update_session(GV_ConsistencyManager *mgr,
 
     for (size_t i = 0; i < mgr->session_count; i++) {
         if (mgr->sessions[i].token == session_token) {
-            /* Only advance the position forward (monotonic) */
             if (write_position > mgr->sessions[i].write_position) {
                 mgr->sessions[i].write_position = write_position;
             }
@@ -257,7 +212,7 @@ int consistency_update_session(GV_ConsistencyManager *mgr,
     }
 
     pthread_mutex_unlock(&mgr->mutex);
-    return -1; /* Session not found */
+    return -1;
 }
 
 uint64_t consistency_get_session_position(const GV_ConsistencyManager *mgr,

@@ -106,7 +106,6 @@ static int test_binary_vector_wrap(void) {
     ASSERT(bv->bytes_per_vector == nbytes, "bytes_per_vector mismatch after wrap");
 
     binary_vector_destroy(bv);
-    /* bits is owned by bv after wrap - do NOT gv_free(bits) */
     return 0;
 }
 
@@ -116,19 +115,16 @@ static int test_binary_destroy_null(void) {
 }
 
 static int test_binary_quantize_sign_threshold(void) {
-    /* Sign threshold is exactly 0: values >= 0 map to 1, values < 0 map to 0 */
     float data[8] = { 0.0f, -0.0001f, 0.0001f, -1.0f, 1.0f, 0.5f, -0.5f, 0.0f };
 
     GV_BinaryVector *bv = binary_quantize(data, 8);
     ASSERT(bv != NULL, "quantization failed");
 
-    /* Hamming distance vs an all-positive vector counts the negatives, independent of bit order */
     float all_pos[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
     GV_BinaryVector *bv_pos = binary_quantize(all_pos, 8);
     ASSERT(bv_pos != NULL, "quantization of all-positive failed");
 
     size_t dist = binary_hamming_distance(bv, bv_pos);
-    /* data has 3 negative values: -0.0001, -1.0, -0.5 */
     ASSERT(dist == 3, "expected 3 differing bits for 3 negative values");
 
     binary_vector_destroy(bv);

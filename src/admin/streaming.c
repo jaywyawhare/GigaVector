@@ -26,16 +26,13 @@ struct GV_StreamConsumer {
     GV_Database *db;
     GV_StreamState state;
 
-    /* Callbacks */
     GV_VectorExtractor extractor;
     void *extractor_user_data;
     GV_StreamMessageHandler handler;
     void *handler_user_data;
 
-    /* Statistics */
     GV_StreamStats stats;
 
-    /* Offset tracking */
     int64_t committed_offset;
 
 #ifdef HAVE_RDKAFKA
@@ -43,11 +40,8 @@ struct GV_StreamConsumer {
     rd_kafka_topic_partition_list_t *rk_topics;
 #endif
 
-    /* Threading */
     pthread_t consumer_thread;
     int thread_running;
-    /* The consumer loop polls these between batches without holding the mutex, so
-     * every access goes through __atomic_* to stay race-free with stop/pause. */
     int stop_requested;
     int pause_requested;
 
@@ -63,7 +57,6 @@ static int default_extractor(const GV_StreamMessage *msg, float *vector,
 
     if (!msg || !msg->value || !vector) return -1;
 
-    /* Assume value is raw float array */
     size_t expected_size = dimension * sizeof(float);
     if (msg->value_len < expected_size) return -1;
 

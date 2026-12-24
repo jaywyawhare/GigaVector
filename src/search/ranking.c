@@ -140,7 +140,6 @@ static void next_token(Parser *p) {
         return;
     }
 
-    /* Single-character tokens. */
     switch (c) {
         case '+': p->cur.type = TOK_PLUS;   p->pos++; return;
         case '-': p->cur.type = TOK_MINUS;  p->pos++; return;
@@ -152,7 +151,6 @@ static void next_token(Parser *p) {
         default: break;
     }
 
-    /* Numeric literal. */
     if (isdigit((unsigned char)c) || c == '.') {
         char *end = NULL;
         double val = gv_strtod_c(p->src + p->pos, &end);
@@ -167,7 +165,6 @@ static void next_token(Parser *p) {
         return;
     }
 
-    /* Identifier: [a-zA-Z_][a-zA-Z0-9_]* */
     if (isalpha((unsigned char)c) || c == '_') {
         size_t start = p->pos;
         while (isalnum((unsigned char)p->src[p->pos]) || p->src[p->pos] == '_') {
@@ -185,7 +182,6 @@ static void next_token(Parser *p) {
     p->has_error = 1;
 }
 
-/* Forward declarations for mutual recursion. */
 static GV_RankNode *parse_expr(Parser *p);
 static GV_RankNode *parse_term(Parser *p);
 static GV_RankNode *parse_factor(Parser *p);
@@ -205,14 +201,12 @@ static GV_RankNode *parse_factor(Parser *p);
  *   linear(expr, a, b)  -- computes a*expr + b
  */
 static GV_RankNode *parse_func(Parser *p, const char *name) {
-    /* Consume '(' */
     if (p->cur.type != TOK_LPAREN) {
         p->has_error = 1;
         return NULL;
     }
     next_token(p);
 
-    /* decay functions */
     if (strcmp(name, "decay_exp") == 0 ||
         strcmp(name, "decay_gauss") == 0 ||
         strcmp(name, "decay_linear") == 0) {
@@ -222,28 +216,24 @@ static GV_RankNode *parse_func(Parser *p, const char *name) {
         else if (strcmp(name, "decay_gauss") == 0)  op = GV_RANK_DECAY_GAUSS;
         else                                        op = GV_RANK_DECAY_LINEAR;
 
-        /* First arg: value expression (typically a signal). */
         GV_RankNode *val = parse_expr(p);
         if (!val || p->has_error) { return NULL; }
 
         if (p->cur.type != TOK_COMMA) { p->has_error = 1; return NULL; }
         next_token(p);
 
-        /* Second arg: origin. */
         GV_RankNode *origin_node = parse_expr(p);
         if (!origin_node || p->has_error) {  return NULL; }
 
         if (p->cur.type != TOK_COMMA) { p->has_error = 1;  return NULL; }
         next_token(p);
 
-        /* Third arg: scale. */
         GV_RankNode *scale_node = parse_expr(p);
         if (!scale_node || p->has_error) {   return NULL; }
 
         if (p->cur.type != TOK_RPAREN) { p->has_error = 1;   return NULL; }
         next_token(p);
 
-        /* Build decay node.  Store origin and scale as constants when possible. */
         GV_RankNode *n = node_alloc(p->arena);
         if (!n) {   return NULL; }
         n->op = op;
@@ -251,14 +241,12 @@ static GV_RankNode *parse_func(Parser *p, const char *name) {
         n->operand.children.right = origin_node;
         n->operand.children.third = scale_node;
 
-        /* Cache numeric constants into the parameter fields for fast eval. */
         if (origin_node->op == GV_RANK_OP_CONST) n->decay_origin = origin_node->operand.constant;
         if (scale_node->op == GV_RANK_OP_CONST)  n->decay_scale  = scale_node->operand.constant;
 
         return n;
     }
 
-    /* log(expr) */
     if (strcmp(name, "log") == 0) {
         GV_RankNode *child = parse_expr(p);
         if (!child || p->has_error) { return NULL; }
@@ -267,7 +255,6 @@ static GV_RankNode *parse_func(Parser *p, const char *name) {
         return node_unary(p->arena, GV_RANK_LOG, child);
     }
 
-    /* pow(base, exp) */
     if (strcmp(name, "pow") == 0) {
         GV_RankNode *base = parse_expr(p);
         if (!base || p->has_error) { return NULL; }
@@ -280,7 +267,6 @@ static GV_RankNode *parse_func(Parser *p, const char *name) {
         return node_binary(p->arena, GV_RANK_POW, base, exponent);
     }
 
-    /* clamp(expr, lo, hi) */
     if (strcmp(name, "clamp") == 0) {
         GV_RankNode *child = parse_expr(p);
         if (!child || p->has_error) { return NULL; }
@@ -304,7 +290,6 @@ static GV_RankNode *parse_func(Parser *p, const char *name) {
         return n;
     }
 
-    /* max(a, b) */
     if (strcmp(name, "max") == 0) {
         GV_RankNode *a = parse_expr(p);
         if (!a || p->has_error) { return NULL; }
@@ -317,7 +302,6 @@ static GV_RankNode *parse_func(Parser *p, const char *name) {
         return node_binary(p->arena, GV_RANK_MAX, a, b);
     }
 
-    /* min(a, b) */
     if (strcmp(name, "min") == 0) {
         GV_RankNode *a = parse_expr(p);
         if (!a || p->has_error) { return NULL; }
@@ -330,7 +314,6 @@ static GV_RankNode *parse_func(Parser *p, const char *name) {
         return node_binary(p->arena, GV_RANK_MIN, a, b);
     }
 
-    /* linear(expr, a, b) -> a*expr + b */
     if (strcmp(name, "linear") == 0) {
         GV_RankNode *child = parse_expr(p);
         if (!child || p->has_error) { return NULL; }
@@ -352,14 +335,12 @@ static GV_RankNode *parse_func(Parser *p, const char *name) {
         n->operand.children.right = a_node;
         n->operand.children.third = b_node;
 
-        /* Cache coefficients when they are constants. */
         if (a_node->op == GV_RANK_OP_CONST) n->scale  = a_node->operand.constant;
         if (b_node->op == GV_RANK_OP_CONST) n->offset = b_node->operand.constant;
 
         return n;
     }
 
-    /* Unknown function. */
     p->has_error = 1;
     return NULL;
 }
@@ -385,7 +366,6 @@ static GV_RankNode *parse_factor(Parser *p) {
 
 static GV_RankNode *parse_factor_inner(Parser *p) {
 
-    /* Unary minus. */
     if (p->cur.type == TOK_MINUS) {
         next_token(p);
         GV_RankNode *child = parse_factor(p);
@@ -393,7 +373,6 @@ static GV_RankNode *parse_factor_inner(Parser *p) {
         return node_unary(p->arena, GV_RANK_NEG, child);
     }
 
-    /* Parenthesized sub-expression. */
     if (p->cur.type == TOK_LPAREN) {
         next_token(p);
         GV_RankNode *inner = parse_expr(p);
@@ -403,29 +382,24 @@ static GV_RankNode *parse_factor_inner(Parser *p) {
         return inner;
     }
 
-    /* Numeric literal. */
     if (p->cur.type == TOK_NUM) {
         GV_RankNode *n = node_const(p->arena, p->cur.num_val);
         next_token(p);
         return n;
     }
 
-    /* Identifier: either a function call or a signal reference. */
     if (p->cur.type == TOK_IDENT) {
         char name[GV_RANK_MAX_IDENT];
         memcpy(name, p->cur.ident, GV_RANK_MAX_IDENT);
         next_token(p);
 
-        /* Function call? */
         if (p->cur.type == TOK_LPAREN) {
             return parse_func(p, name);
         }
 
-        /* Signal reference (includes the built-in _score). */
         return node_signal(p->arena, name);
     }
 
-    /* Unexpected token. */
     p->has_error = 1;
     return NULL;
 }
@@ -660,7 +634,6 @@ static double eval_node(const GV_RankNode *n, float vector_score,
         return -v;
     }
 
-    /* Clamp(child, lo, hi) */
     case GV_RANK_CLAMP: {
         double v  = eval_node(n->operand.children.left,  vector_score, signals, signal_count);
         double lo = eval_node(n->operand.children.right, vector_score, signals, signal_count);
@@ -670,7 +643,6 @@ static double eval_node(const GV_RankNode *n, float vector_score,
         return v;
     }
 
-    /* Linear: a * child + b */
     case GV_RANK_LINEAR: {
         double v = eval_node(n->operand.children.left,  vector_score, signals, signal_count);
         double a = eval_node(n->operand.children.right, vector_score, signals, signal_count);
@@ -734,9 +706,8 @@ int rank_search(const void *db, const float *query, size_t dimension,
     if (!db || !query || k == 0 || !results || !expr) return -1;
 
     const GV_Database *database = (const GV_Database *)db;
-    (void)dimension; /* dimension is carried by the database internally. */
+    (void)dimension;
 
-    /* Determine oversample count. */
     size_t fetch_k = oversample > 0 ? oversample : k * GV_RANK_DEFAULT_OVERSAMPLE_FACTOR;
     if (fetch_k < k) fetch_k = k;
 
@@ -744,7 +715,6 @@ int rank_search(const void *db, const float *query, size_t dimension,
         (GV_SearchResult *)gv_calloc(fetch_k, sizeof(GV_SearchResult));
     if (!search_results) return -1;
 
-    /* Step 1: Oversample with db_search. */
     int found = db_search_scored(database, query, fetch_k, search_results,
                                  (GV_DistanceType)distance_type);
     if (found <= 0) {
@@ -752,7 +722,6 @@ int rank_search(const void *db, const float *query, size_t dimension,
         return found < 0 ? -1 : 0;
     }
 
-    /* Step 2: Score each candidate. */
     size_t arena_mark = gv_tls_arena_mark();
     int candidates_on_heap = 0;
     RankCandidate *candidates = (RankCandidate *)gv_tls_alloc_or_heap(

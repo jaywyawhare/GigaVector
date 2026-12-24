@@ -23,7 +23,6 @@
 extern "C" {
 #endif
 
-/* Forward declaration */
 typedef struct GV_Database GV_Database;
 
 /**

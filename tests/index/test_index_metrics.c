@@ -1,15 +1,3 @@
-/*
- * Cross-index non-euclidean metric coverage.
- *
- * The HNSW cosine/dot stack-overflow (fixed in the hnsw_dist_batch4 work)
- * shipped because no test ever built a non-euclidean index at a scale where
- * nodes accumulate many neighbours. This sweeps every in-memory index type
- * that supports an unkeyed build (no explicit train step) under COSINE and
- * DOT_PRODUCT at 400 vectors, so a future metric-specific memory bug in any of
- * them is caught by the ASan CI job instead of in production. IVF/PQ types are
- * excluded here: they require an explicit train() before search (db_search
- * returns -1 otherwise), which the e2e profiler and their own tests cover.
- */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -31,7 +19,7 @@ static int sweep_one(const char *name, GV_IndexType type) {
     for (int mi = 0; mi < 2; ++mi) {
         GV_Database *db = db_open(NULL, dim, type);
         if (db == NULL) {
-            return 0; /* type unavailable in this build - skip, not a failure */
+            return 0;
         }
 
         float v[48];
@@ -48,7 +36,7 @@ static int sweep_one(const char *name, GV_IndexType type) {
             int g = db_search(db, v, 10, res, metrics[mi]);
             if (g > 0) { got += g; gv_search_results_free(res, (size_t)g); }
         }
-        ASSERT(got > 0, name); /* every swept type must return results */
+        ASSERT(got > 0, name);
 
         db_close(db);
     }

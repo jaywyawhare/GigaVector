@@ -390,7 +390,6 @@ int auth_generate_api_key_scoped(GV_AuthManager *auth, const char *description,
     } while (find_key_index(auth, key_id_out) >= 0);
     auth_to_hex(key_bytes, KEY_LEN, key_out);
 
-    /* Hash the key for storage */
     unsigned char hash[HASH_LEN];
     auth_sha256(key_bytes, KEY_LEN, hash);
 
@@ -448,7 +447,7 @@ int auth_add_api_key(GV_AuthManager *auth, const char *key_id,
     entry->created_at = (uint64_t)time(NULL);
     entry->expires_at = expires_at;
     entry->enabled = 1;
-    entry->scope = GV_SCOPE_READ_WRITE;  /* pre-hashed keys default to full access */
+    entry->scope = GV_SCOPE_READ_WRITE;
 
     auth->key_count++;
 
@@ -569,8 +568,6 @@ GV_AuthResult auth_verify_api_key(GV_AuthManager *auth, const char *api_key,
     return api_key_verify(auth, api_key, identity, NULL);
 }
 
-/* Minimal JSON string extraction for JWT claims */
-
 static int jwt_extract_uint64(const char *json, const char *key, uint64_t *out) {
     char pattern[128];
     snprintf(pattern, sizeof(pattern), "\"%s\"", key);
@@ -583,17 +580,6 @@ static int jwt_extract_uint64(const char *json, const char *key, uint64_t *out) 
     return 0;
 }
 
-/*
- * Parse the JWT header segment and verify that its "alg" claim is exactly
- * the algorithm we are able to verify.  This verifier only implements HS256,
- * so any other value (including "none", "RS256", "ES256", etc.) MUST be
- * rejected.  Accepting a JWT whose header advertises a different algorithm
- * than the one we actually check enables classic algorithm-confusion attacks
- * (e.g. alg:none forgery, or RS256->HS256 downgrade where the public key is
- * used as an HMAC secret).  Fail closed on any parse failure.
- *
- * Returns 0 if the header alg == "HS256", -1 otherwise.
- */
 static int jwt_header_alg_is_hs256(const char *token, const char *dot1) {
     unsigned char decoded[512];
     size_t decoded_len = sizeof(decoded);
@@ -607,7 +593,6 @@ static int jwt_header_alg_is_hs256(const char *token, const char *dot1) {
 
     char alg[64] = {0};
     if (gv_json_extract_string((const char *)decoded, "alg", alg, sizeof(alg)) != 0) {
-        /* No alg present -> reject. */
         return -1;
     }
     if (strcmp(alg, "HS256") != 0) {
@@ -663,7 +648,6 @@ static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
                                 GV_Identity *identity, GV_AuthScope *scope_out) {
     if (!auth || !token) return GV_AUTH_MISSING;
 
-    /* JWT has three dot-separated segments: header.payload.signature */
     const char *dot1 = strchr(token, '.');
     if (!dot1) return GV_AUTH_INVALID_FORMAT;
 
@@ -673,19 +657,12 @@ static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
     if (auth->config.jwt.secret == NULL) {
         return GV_AUTH_INVALID_SIGNATURE;
     }
-    /* Reject an empty secret: with key length 0 the HMAC key degenerates to the
-     * fixed ipad/opad constants, so anyone could forge a valid HS256 token. */
     {
         size_t slen = auth->config.jwt.secret_len;
         if (slen == 0) slen = strlen(auth->config.jwt.secret);
         if (slen == 0) return GV_AUTH_INVALID_SIGNATURE;
     }
 
-    /*
-     * Pin the algorithm to HS256 (the only alg this verifier checks) BEFORE
-     * doing any signature work.  Rejects alg:none and any asymmetric alg to
-     * prevent algorithm-confusion / downgrade attacks.
-     */
     if (jwt_header_alg_is_hs256(token, dot1) != 0) {
         return GV_AUTH_INVALID_SIGNATURE;
     }
@@ -731,8 +708,6 @@ static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
 
     const char *payload_json = (const char *)decoded;
 
-    /* Check expiration.  A MISSING exp is treated as invalid (fail closed):
-     * a token with no expiry must not be accepted as never-expiring. */
     uint64_t now = (uint64_t)time(NULL);
     uint64_t skew = auth->config.jwt.clock_skew_seconds > 0
                     ? auth->config.jwt.clock_skew_seconds : 60;
@@ -744,7 +719,6 @@ static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
         return GV_AUTH_EXPIRED;
     }
 
-    /* Reject tokens that are not yet valid (nbf in the future). */
     uint64_t nbf_time = 0;
     if (jwt_extract_uint64(payload_json, "nbf", &nbf_time) == 0) {
         if (nbf_time > now + skew) {
@@ -752,9 +726,6 @@ static GV_AuthResult jwt_verify(GV_AuthManager *auth, const char *token,
         }
     }
 
-    /* Fail CLOSED: when an issuer is configured, a token that omits "iss" (or
-     * carries a non-matching one) must be rejected - otherwise dropping the claim
-     * bypasses issuer scoping entirely. */
     if (auth->config.jwt.issuer) {
         char iss[256] = {0};
         if (gv_json_extract_string(payload_json, "iss", iss, sizeof(iss)) != 0 ||
@@ -896,7 +867,7 @@ static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expi
                         const char *scope_claim, char *token_out, size_t token_size) {
     if (!auth || !subject || !token_out || token_size < 256) return -1;
     if (!auth->config.jwt.secret) return -1;
-    {   /* Refuse to sign with an empty secret (forgeable - see auth_verify_jwt). */
+    {
         size_t slen = auth->config.jwt.secret_len;
         if (slen == 0) slen = strlen(auth->config.jwt.secret);
         if (slen == 0) return -1;
@@ -906,7 +877,6 @@ static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expi
     char header_b64[128];
     base64url_encode(header, strlen(header), header_b64);
 
-    /* Build payload - escape subject to prevent JSON injection */
     uint64_t now = (uint64_t)time(NULL);
     uint64_t exp = now + expires_in;
 
@@ -926,7 +896,7 @@ static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expi
                                    scope_claim ? ",\"scope\":\"" : "", scope_claim ? scope_claim : "",
                                    scope_claim ? "\"" : "");
     if (payload_written < 0 || (size_t)payload_written >= sizeof(payload)) {
-        return -1;  /* payload truncated */
+        return -1;
     }
 
     char payload_b64[1400];
@@ -936,7 +906,7 @@ static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expi
     int sig_written = snprintf(sig_input, sizeof(sig_input), "%s.%s",
                                header_b64, payload_b64);
     if (sig_written < 0 || (size_t)sig_written >= sizeof(sig_input)) {
-        return -1;  /* signing input truncated */
+        return -1;
     }
 
     size_t sign_key_len = auth->config.jwt.secret_len;
@@ -951,12 +921,11 @@ static int jwt_generate(GV_AuthManager *auth, const char *subject, uint64_t expi
     char sig_b64[64];
     base64url_encode(signature, 32, sig_b64);
 
-    /* Combine - fail on truncation rather than emitting a malformed token. */
     int written = snprintf(token_out, token_size, "%s.%s.%s",
                            header_b64, payload_b64, sig_b64);
     if (written < 0 || (size_t)written >= token_size) {
         if (token_size > 0) token_out[0] = '\0';
-        return -1;  /* assembled token truncated */
+        return -1;
     }
 
     return 0;

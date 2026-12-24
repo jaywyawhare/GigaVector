@@ -3348,8 +3348,6 @@ def _register_windows_dll_dirs(lib_path: Path, here: Path) -> None:
         return
 
     seen: set[str] = set()
-    # Include the .libs subdir: delvewheel places renamed bundled DLLs there
-    # for .pyd extensions; for plain DLLs it uses the same dir, but check both.
     candidates = [here, here / ".libs", lib_path.parent]
 
     path_env = os.environ.get("PATH", "")

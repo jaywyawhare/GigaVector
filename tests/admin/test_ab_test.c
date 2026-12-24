@@ -11,7 +11,7 @@
 
 #include "admin/ab_test.h"
 #include "storage/database.h"
-#include "core/compat.h"   /* gv_rand_r (portable PRNG) */
+#include "core/compat.h"
 
 #define ASSERT(cond, msg) \
     do { \
@@ -40,7 +40,6 @@ static int test_ab_test_start_stop(void) {
     ASSERT(rc == 0, "gv_db_ab_test_start should succeed");
     ASSERT(db->ab_test != NULL, "ab_test should be set after start");
 
-    /* Starting a second test while one is active should fail. */
     int rc2 = gv_db_ab_test_start(db, "test2", GV_INDEX_TYPE_FLAT, 0.5f);
     ASSERT(rc2 == -1, "starting second test should fail");
 
@@ -87,17 +86,14 @@ static int test_ab_test_routing(void) {
         { int _r = db_add_vector(db, vec, DIM); (void)_r; }
     }
 
-    /* Use 50% split. */
     int rc = gv_db_ab_test_start(db, "routing_test", GV_INDEX_TYPE_FLAT, 0.5f);
     ASSERT(rc == 0, "ab test start should succeed");
 
-    /* Issue N_SEARCH searches and check the traffic split is approximate. */
     float query[DIM];
     GV_SearchResult results[5];
     for (int i = 0; i < N_SEARCH; i++) {
         make_random_vec(query, DIM, &seed);
         gv_db_ab_test_search(db, query, 5, results, GV_DISTANCE_EUCLIDEAN);
-        /* Free result vectors. */
         gv_search_results_free(results, 5);
     }
 
@@ -111,7 +107,6 @@ static int test_ab_test_routing(void) {
     uint64_t total = test->queries_a + test->queries_b;
     ASSERT(total == N_SEARCH, "total routed queries should equal search count");
 
-    /* With 50% split and 100 queries, expect between 30 and 70 each side. */
     ASSERT(test->queries_b >= 30 && test->queries_b <= 70,
            "shadow queries should be roughly 50% (30-70 range for 100 searches)");
 
@@ -146,7 +141,6 @@ static int test_ab_test_report_fields(void) {
     int r = gv_db_ab_test_report(db, buf, sizeof(buf));
     ASSERT(r == 0, "report should succeed");
 
-    /* Verify required JSON fields are present. */
     ASSERT(strstr(buf, "\"name\"") != NULL, "report should contain name");
     ASSERT(strstr(buf, "mytest") != NULL, "report should contain test name value");
     ASSERT(strstr(buf, "\"queries_a\"") != NULL, "report should contain queries_a");
@@ -164,12 +158,10 @@ static int test_ab_test_no_active_test(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
 
-    /* report with no active test should fail. */
     char buf[256];
     int rc = gv_db_ab_test_report(db, buf, sizeof(buf));
     ASSERT(rc == -1, "report with no active test should return -1");
 
-    /* stop with no active test should be a no-op. */
     gv_db_ab_test_stop(db);
 
     db_close(db);
@@ -187,7 +179,6 @@ static int test_ab_test_zero_split(void) {
         { int _r = db_add_vector(db, vec, DIM); (void)_r; }
     }
 
-    /* 0% split: all traffic goes to A. */
     int rc = gv_db_ab_test_start(db, "zero_split", GV_INDEX_TYPE_FLAT, 0.0f);
     ASSERT(rc == 0, "start should succeed");
 
@@ -219,7 +210,6 @@ static int test_ab_test_full_split(void) {
         { int _r = db_add_vector(db, vec, DIM); (void)_r; }
     }
 
-    /* 100% split: all traffic goes to B. */
     int rc = gv_db_ab_test_start(db, "full_split", GV_INDEX_TYPE_FLAT, 1.0f);
     ASSERT(rc == 0, "start should succeed");
 
@@ -240,8 +230,6 @@ static int test_ab_test_full_split(void) {
     return 0;
 }
 
-/* A=FLAT (exact), B=HNSW (approximate): both variants must serve queries and
- * return the requested k over a populated corpus. */
 static int test_ab_test_heterogeneous(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
@@ -278,7 +266,6 @@ static int test_ab_test_heterogeneous(void) {
     return 0;
 }
 
-/* The routing hash should track the configured split closely over a batch. */
 static int test_ab_test_split_distribution(void) {
     const float splits[] = {0.25f, 0.5f, 0.75f};
     for (size_t s = 0; s < sizeof(splits) / sizeof(splits[0]); s++) {
@@ -309,7 +296,6 @@ static int test_ab_test_split_distribution(void) {
     return 0;
 }
 
-/* Latency sums accumulate and the report's averages are finite and non-negative. */
 static int test_ab_test_latency_recorded(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
@@ -339,7 +325,6 @@ static int test_ab_test_latency_recorded(void) {
     return 0;
 }
 
-/* A stopped test can be restarted; a too-small report buffer fails cleanly. */
 static int test_ab_test_restart_and_small_buffer(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
@@ -363,7 +348,6 @@ static int test_ab_test_restart_and_small_buffer(void) {
     return 0;
 }
 
-/* Names longer than the fixed buffer are truncated, not overflowed. */
 static int test_ab_test_name_truncation(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
@@ -379,7 +363,6 @@ static int test_ab_test_name_truncation(void) {
     return 0;
 }
 
-/* With no active test, the routed search transparently falls back to primary. */
 static int test_ab_test_search_fallback(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
@@ -402,7 +385,6 @@ static int test_ab_test_search_fallback(void) {
     return 0;
 }
 
-/* Starting a test on an empty collection is safe; searches return nothing. */
 static int test_ab_test_empty_db(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
@@ -420,8 +402,6 @@ static int test_ab_test_empty_db(void) {
     return 0;
 }
 
-/* Routing depends only on the counter and split, so two independent tests with
- * the same split produce an identical routing sequence (deterministic). */
 static int test_ab_test_routing_deterministic(void) {
     GV_Database *d1 = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     GV_Database *d2 = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
@@ -443,7 +423,7 @@ static int test_ab_test_routing_deterministic(void) {
 typedef struct {
     GV_Database *db;
     int iters;
-    int *stop; /* read/written atomically: main stops the workers concurrently */
+    int *stop;
 } ABWorker;
 
 static void *ab_search_worker(void *arg) {
@@ -459,8 +439,6 @@ static void *ab_search_worker(void *arg) {
     return NULL;
 }
 
-/* Concurrent searches while the test is stopped must drain in-flight work before
- * the shadow is freed (the UAF guard) - clean under TSAN/ASan. */
 static int test_ab_test_concurrent_stop(void) {
     GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open should succeed");
@@ -480,13 +458,11 @@ static int test_ab_test_concurrent_stop(void) {
         w[i] = (ABWorker){db, 100000, &stop};
         ASSERT(pthread_create(&th[i], NULL, ab_search_worker, &w[i]) == 0, "spawn worker");
     }
-    /* Let searches get in flight, then stop concurrently. */
     gv_db_ab_test_stop(db);
     __atomic_store_n(&stop, 1, __ATOMIC_SEQ_CST);
     for (int i = 0; i < NT; i++) pthread_join(th[i], NULL);
     ASSERT(db->ab_test == NULL, "test detached after stop");
 
-    /* Searches after stop fall back to primary without crashing. */
     float query[DIM];
     make_random_vec(query, DIM, &seed);
     GV_SearchResult results[5];

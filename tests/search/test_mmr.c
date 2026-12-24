@@ -41,7 +41,6 @@ static int test_rerank_basic(void) {
 }
 
 static int test_rerank_diversity(void) {
-    /* With lambda=0 (full diversity), the results should be maximally spread out */
     float query[DIM] = {1.0f, 0.0f, 0.0f, 0.0f};
 
     float candidates[4 * DIM] = {
@@ -55,15 +54,13 @@ static int test_rerank_diversity(void) {
 
     GV_MMRConfig cfg;
     mmr_config_init(&cfg);
-    cfg.lambda = 0.0f; /* full diversity */
+    cfg.lambda = 0.0f;
 
     GV_MMRResult results[3];
     int n = mmr_rerank(query, DIM, candidates, indices, distances,
                           4, 3, &cfg, results);
     ASSERT(n == 3, "should get 3 results");
 
-    /* With full diversity, after picking first (most relevant), next should be
-       maximally different, not the near-duplicate */
     int has_diverse = 0;
     for (int i = 0; i < n; i++) {
         if (results[i].index == 12 || results[i].index == 13)

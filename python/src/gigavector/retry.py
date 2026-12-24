@@ -35,7 +35,6 @@ class RetryPolicy:
         return cls(max_retries=3, base_delay=0.5, max_delay=8.0)
 
 
-# Defaults used when callers do not pass an explicit policy.
 VECTOR_RETRY = RetryPolicy.for_vector()
 GRAPH_RETRY = RetryPolicy.for_graph()
 NETWORK_RETRY = RetryPolicy.for_network()

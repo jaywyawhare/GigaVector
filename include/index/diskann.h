@@ -12,45 +12,19 @@ extern "C" {
 #endif
 
 typedef struct {
-    GV_DistanceType metric;   /* Distance metric (default: GV_DISTANCE_EUCLIDEAN).
-                               * Full-vector comparisons and the exact rerank use
-                               * it via the shared SIMD kernels; PQ navigation is
-                               * an L2 approximation refined by the exact rerank. */
-    size_t max_degree;        /* Max graph degree R (default: 64) */
-    float alpha;              /* Pruning parameter alpha (default: 1.2) */
-    size_t build_beam_width;  /* Beam width during build (default: 128) */
-    size_t search_beam_width; /* Beam width during search (default: 64) */
+    GV_DistanceType metric;
+    size_t max_degree;
+    float alpha;
+    size_t build_beam_width;
+    size_t search_beam_width;
     size_t pq_dim;            /**< PQ sub-quantizers for in-memory nav (0 = auto: dim/2, max 128) */
-    const char *data_path;    /* Path for on-disk vector storage */
-    size_t cache_size_mb;     /* Memory cache size in MB (default: 256) */
-    size_t sector_size;       /* Disk sector alignment (default: 4096) */
-    int graph_on_disk;        /* Out-of-core graph (default 0): flush adjacency to
-                               * data_path after build/load and free it from RAM.
-                               * The flush happens in build/load, so an index only
-                               * ever grown by insert (never built/loaded) keeps
-                               * its adjacency in RAM until the first flush. */
-    int disable_slot_reuse;   /* If set (default 0), insert never recycles a freed
-                               * slot and always appends, keeping positional ids
-                               * stable and contiguous. Used when an outer layer
-                               * (the db) maps ids 1:1 to its own storage. */
-    int force_in_memory;      /* On load (default 0): keep the reconstructed graph
-                               * in RAM even if the saved index used graph_on_disk.
-                               * Overrides the stored flag and graph_on_disk. Lets
-                               * an out-of-core-saved index be served from RAM.
-                               * Ignored by create/build. */
+    const char *data_path;
+    size_t cache_size_mb;
+    size_t sector_size;
+    int graph_on_disk;
+    int disable_slot_reuse;
+    int force_in_memory;
 } GV_DiskANNConfig;
-
-/*
- * Concurrency: the public API is thread-safe. diskann_create/diskann_load are
- * constructors and diskann_destroy must not race with other calls on the index.
- *
- * Deletion is lazy (tombstone): diskann_delete flags the node and records its
- * slot; search skips tombstones. A later diskann_insert reuses a freed slot
- * before appending, so space is reclaimed without renumbering live positional
- * ids (result.index / diskann_delete(vector_index) stay stable). A reused slot
- * may keep stale incoming edges, which only cost a few extra candidates since
- * search re-ranks by exact distance. diskann_build fully rebuilds and reclaims.
- */
 
 typedef struct GV_DiskANNIndex GV_DiskANNIndex;
 
@@ -62,8 +36,8 @@ typedef struct {
 typedef struct {
     size_t total_vectors;
     size_t graph_edges;
-    size_t deleted_vectors;   /* Tombstoned nodes (reclaimable via consolidate/reuse). */
-    size_t free_slots;        /* Freed slots awaiting reuse by a later insert. */
+    size_t deleted_vectors;
+    size_t free_slots;
     size_t cache_hits;
     size_t cache_misses;
     size_t disk_reads;

@@ -33,7 +33,6 @@ static int schema_find_field_index(const GV_Schema *schema, const char *name) {
     return -1;
 }
 
-/* Append src to a dynamically growing buffer; returns -1 on allocation failure. */
 static int buf_append(char **buf, size_t *len, size_t *cap, const char *src) {
     size_t src_len = strlen(src);
     while (*len + src_len + 1 > *cap) {
@@ -49,7 +48,6 @@ static int buf_append(char **buf, size_t *len, size_t *cap, const char *src) {
     return 0;
 }
 
-/* Escape a string for JSON output.  Handles \, ", and control characters. */
 static int buf_append_json_string(char **buf, size_t *len, size_t *cap, const char *s) {
     if (buf_append(buf, len, cap, "\"") != 0) return -1;
     for (const char *p = s; *p; p++) {
@@ -221,7 +219,6 @@ int schema_validate(const GV_Schema *schema, const char *const *keys,
                         const char *const *values, size_t count) {
     if (!schema) return -1;
 
-    /* Every required field must be present in keys[]. */
     for (size_t i = 0; i < schema->field_count; i++) {
         if (!schema->fields[i].required) continue;
 
@@ -237,7 +234,6 @@ int schema_validate(const GV_Schema *schema, const char *const *keys,
         }
     }
 
-    /* For each provided key that is in the schema, validate its type. */
     for (size_t k = 0; k < count; k++) {
         if (!keys[k]) continue;
 
@@ -261,7 +257,6 @@ int schema_diff(const GV_Schema *old_schema, const GV_Schema *new_schema,
 
     size_t diff_count = 0;
 
-    /* new-only fields => added; fields in both with differing types => type_changed. */
     for (size_t i = 0; i < new_schema->field_count && diff_count < max_diffs; i++) {
         const char *name = new_schema->fields[i].name;
         int old_idx = schema_find_field_index(old_schema, name);
@@ -286,7 +281,6 @@ int schema_diff(const GV_Schema *old_schema, const GV_Schema *new_schema,
         }
     }
 
-    /* old-only fields => removed. */
     for (size_t i = 0; i < old_schema->field_count && diff_count < max_diffs; i++) {
         const char *name = old_schema->fields[i].name;
         if (schema_find_field_index(new_schema, name) < 0) {
@@ -304,7 +298,6 @@ int schema_diff(const GV_Schema *old_schema, const GV_Schema *new_schema,
 int schema_is_compatible(const GV_Schema *old_schema, const GV_Schema *new_schema) {
     if (!old_schema || !new_schema) return -1;
 
-    /* Rule 1: No required field in old_schema may be removed in new_schema. */
     for (size_t i = 0; i < old_schema->field_count; i++) {
         if (!old_schema->fields[i].required) continue;
         if (schema_find_field_index(new_schema, old_schema->fields[i].name) < 0) {
@@ -312,10 +305,9 @@ int schema_is_compatible(const GV_Schema *old_schema, const GV_Schema *new_schem
         }
     }
 
-    /* Rule 2: No type change on existing fields. */
     for (size_t i = 0; i < old_schema->field_count; i++) {
         int new_idx = schema_find_field_index(new_schema, old_schema->fields[i].name);
-        if (new_idx < 0) continue;  /* Removal handled by Rule 1 for required fields. */
+        if (new_idx < 0) continue;
         if (old_schema->fields[i].type != new_schema->fields[new_idx].type) {
             return -1;
         }

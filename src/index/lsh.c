@@ -24,11 +24,11 @@ typedef struct GV_LSHBucket {
 typedef struct GV_LSHIndex {
     size_t dimension;
     GV_LSHConfig config;
-    float effective_bucket_width; /* bucket_width * sqrt(dim) for dimension-aware scaling */
+    float effective_bucket_width;
     GV_SoAStorage *storage;
     int owns_storage;
     float **hyperplanes;
-    float *offsets;        /* E2LSH random offsets b_i, one per hash function */
+    float *offsets;
     GV_LSHBucket **tables;
     size_t num_buckets;
 } GV_LSHIndex;
@@ -107,7 +107,6 @@ static uint32_t hash_vector(const float *data, size_t dimension, float **hyperpl
             dot += data[d] * plane[d];
         }
 
-        /* E2LSH: h(v) = floor((a·v + b) / w) */
         int32_t h = (int32_t)floorf((dot + offsets[base_idx + b]) / effective_bucket_width);
         hash = hash * 2654435761U + (uint32_t)h;
     }
@@ -161,7 +160,6 @@ void *lsh_create(size_t dimension, const GV_LSHConfig *config, GV_SoAStorage *so
     index->config.bucket_width = (config && config->bucket_width > 0.0f) ? config->bucket_width : 4.0f;
     index->effective_bucket_width = index->config.bucket_width * sqrtf((float)dimension);
 
-    /* E2LSH uses modular hashing, not power-of-2 buckets */
     size_t num_buckets = 65536;
     index->num_buckets = num_buckets;
 
@@ -501,7 +499,6 @@ int lsh_range_search(void *index, const GV_Vector *query, float radius,
 
     gv_free(candidates);
 
-    /* Sort GV_SearchResult by distance(not using compare_candidates which is for GV_LSHCandidate) */
     for (size_t i = 0; i + 1 < (size_t)result_count; ++i) {
         size_t minj = i;
         for (size_t j = i + 1; j < (size_t)result_count; ++j) {
@@ -731,7 +728,6 @@ int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version, GV_
         return -1;
     }
 
-    /* Read saved effective_bucket_width and override the computed one */
     if (read_floats(in, &lsh->effective_bucket_width, 1) != 0 ||
         !(lsh->effective_bucket_width > 0.0f) || !isfinite(lsh->effective_bucket_width)) {
         lsh_destroy(lsh);
@@ -740,7 +736,6 @@ int lsh_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version, GV_
 
     size_t total_planes = config.num_tables * config.num_hash_bits;
 
-    /* Read offsets (overwrite generated ones) */
     if (read_floats(in, lsh->offsets, total_planes) != 0) {
         lsh_destroy(lsh);
         return -1;

@@ -20,13 +20,13 @@ typedef enum {
 typedef struct {
     GV_AutoEmbedProvider provider;
     const char *api_key;
-    const char *model_name;          /* e.g., "text-embedding-3-small" */
-    const char *base_url;            /* Custom endpoint URL (for CUSTOM provider) */
-    size_t dimension;                /* Expected output dimension */
-    int cache_embeddings;            /* Cache computed embeddings (default: 1) */
-    size_t max_cache_entries;        /* Max cached embeddings (default: 10000) */
-    size_t max_text_length;          /* Max input text length in chars (default: 8192) */
-    int batch_size;                  /* Batch size for bulk operations (default: 32) */
+    const char *model_name;
+    const char *base_url;
+    size_t dimension;
+    int cache_embeddings;
+    size_t max_cache_entries;
+    size_t max_text_length;
+    int batch_size;
 } GV_AutoEmbedConfig;
 
 typedef struct GV_AutoEmbedder GV_AutoEmbedder;
@@ -64,7 +64,6 @@ int auto_embed_add_texts(GV_AutoEmbedder *embedder, GV_Database *db,
                              const char *const *texts, size_t count,
                              const char *const *metadata_keys, const char *const *metadata_values);
 
-/* Returns float array, caller must free */
 float *auto_embed_text(GV_AutoEmbedder *embedder, const char *text, size_t *out_dimension);
 
 /**

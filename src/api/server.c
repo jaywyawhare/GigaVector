@@ -41,7 +41,7 @@ typedef struct {
     char *data;
     size_t size;
     size_t capacity;
-    char *query_string;   /* rebuilt from MHD GET args; freed with state */
+    char *query_string;
     int body_too_large;
     int rejected;
     int discard_body;     /**< Probe/OPTIONS routes: never buffer an upload. */
@@ -83,14 +83,14 @@ static const GV_ServerConfig DEFAULT_CONFIG = {
     .thread_pool_size = 4,
     .max_connections = 100,
     .request_timeout_ms = 30000,
-    .max_request_body_bytes = 10485760,  /* 10MB */
+    .max_request_body_bytes = 10485760,
     .enable_cors = 0,
     .cors_origins = "*",
     .enable_logging = 1,
     .api_key = NULL,
-    .max_requests_per_second = 0,  /* unlimited */
+    .max_requests_per_second = 0,
     .rate_limit_burst = 10,
-    .data_dir = "./data",          /* /save output confined here */
+    .data_dir = "./data",
     .allow_unauthenticated = 0,
     .per_ip_connection_limit = 32
 };
@@ -108,12 +108,10 @@ int server_confine_save_path(const char *base_dir, const char *rel_path,
         return -1;
     }
 
-    /* Empty/NULL request path -> confine the base directory's default name. */
     const char *rel = (rel_path && rel_path[0] != '\0') ? rel_path : "snapshot.gvdb";
 
     size_t rel_len = strlen(rel);
 
-    /* Reject NUL (implicit via strlen) and newline/control smuggling. */
     for (size_t i = 0; i < rel_len; i++) {
         unsigned char c = (unsigned char)rel[i];
         if (c == '\n' || c == '\r') {
@@ -121,15 +119,13 @@ int server_confine_save_path(const char *base_dir, const char *rel_path,
         }
     }
 
-    /* Reject absolute paths (POSIX '/' and Windows drive/backslash roots). */
     if (rel[0] == '/' || rel[0] == '\\') {
         return -1;
     }
     if (rel_len >= 2 && rel[1] == ':') {
-        return -1;  /* e.g. C:\... */
+        return -1;
     }
 
-    /* Reject any ".." path component (handles both '/' and '\\' separators). */
     const char *p = rel;
     while (*p) {
         const char *seg = p;
@@ -141,14 +137,13 @@ int server_confine_save_path(const char *base_dir, const char *rel_path,
             return -1;
         }
         if (*p) {
-            p++;  /* skip separator */
+            p++;
         }
     }
 
-    /* Join base_dir + "/" + rel, bounded by out_size. */
     int n = snprintf(out, out_size, "%s/%s", base_dir, rel);
     if (n < 0 || (size_t)n >= out_size) {
-        return -1;  /* truncation -> reject */
+        return -1;
     }
 
     return 0;
@@ -264,9 +259,6 @@ static void add_cors_headers(struct MHD_Response *response, const GV_Server *ser
     MHD_add_response_header(response, "Access-Control-Max-Age", "86400");
 }
 
-/* Copy `src` into `dst` (NUL-terminated, bounded) escaping characters that
- * would break a JSON string: quote, backslash and control bytes. Used for the
- * structured access log so an odd request path cannot corrupt a log line. */
 static void json_escape_field(const char *src, char *dst, size_t dst_size) {
     size_t o = 0;
     if (dst_size == 0) return;
@@ -289,8 +281,6 @@ static void json_escape_field(const char *src, char *dst, size_t dst_size) {
     dst[o] = '\0';
 }
 
-/* Extract the presented credential: X-API-Key, else a Bearer Authorization
- * token. Returns NULL when neither is present. */
 static const char *extract_credential(struct MHD_Connection *connection) {
     const char *auth = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "X-API-Key");
     if (!auth) {
@@ -298,7 +288,7 @@ static const char *extract_credential(struct MHD_Connection *connection) {
         if (auth && strncmp(auth, "Bearer ", 7) == 0) {
             auth += 7;
         } else {
-            auth = NULL;  /* Only Bearer-scheme Authorization headers carry a token. */
+            auth = NULL;
         }
     }
     return auth;
@@ -520,7 +510,7 @@ static enum MHD_Result answer_to_connection(void *cls,
         return MHD_YES;
     }
 
-    if (strcmp(method, "OPTIONS") == 0) {  /* CORS preflight */
+    if (strcmp(method, "OPTIONS") == 0) {
         struct MHD_Response *response = MHD_create_response_from_buffer(0, "", MHD_RESPMEM_PERSISTENT);
         add_cors_headers(response, server, connection);
         enum MHD_Result ret = MHD_queue_response(connection, MHD_HTTP_NO_CONTENT, response);
@@ -579,8 +569,6 @@ static enum MHD_Result answer_to_connection(void *cls,
                             (double)(req_end.tv_nsec - req_start.tv_nsec) / 1e6;
         int log_status = http_response ? (int)http_response->status : 500;
         size_t log_bytes = (http_response && http_response->body) ? http_response->body_length : 0;
-        /* Structured single-line JSON access log: timestamp, method, path,
-         * status, latency and response size - parseable by log shippers. */
         char esc_url[1024];
         json_escape_field(url ? url : "", esc_url, sizeof(esc_url));
         fprintf(stderr,
@@ -685,8 +673,6 @@ GV_Server *server_create(GV_Database *db, const GV_ServerConfig *config) {
     server->handler_ctx.kg = NULL;
     server->handler_ctx.graph = NULL;
     server->handler_ctx.policy = server->policy;
-    /* Enable stateful client transactions (BEGIN/COMMIT/ROLLBACK over REST). A
-     * NULL registry (allocation failure) simply disables the /txn endpoints. */
     server->handler_ctx.txn_registry = txn_registry_create();
 
     return server;
@@ -732,18 +718,11 @@ int server_start(GV_Server *server) {
     }
 
 #ifdef HAVE_MICROHTTPD
-    /* Older libmicrohttpd spells the TLS flag MHD_USE_SSL. */
 #ifndef MHD_USE_TLS
 #define MHD_USE_TLS MHD_USE_SSL
 #endif
-    /* Use internal select with thread pool for handling connections.
-     * Note: MHD_USE_THREAD_PER_CONNECTION and MHD_OPTION_THREAD_POOL_SIZE
-     * are mutually exclusive - we use thread pool for better resource control. */
     unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
 
-    /* HTTPS when a cert+key pair is configured (both required). Refuse to start
-     * on a half-configured pair rather than silently falling back to plaintext,
-     * which would transmit credentials in the clear against the operator's intent. */
     if ((server->config.tls_cert_pem != NULL) != (server->config.tls_key_pem != NULL)) {
         fprintf(stderr, "[GV_Server] Error: both tls_cert_pem and tls_key_pem are required for HTTPS\n");
         return GV_SERVER_ERROR_START_FAILED;
@@ -858,7 +837,6 @@ void server_destroy(GV_Server *server) {
         server_stop(server);
     }
 
-    /* Rolls back any transactions the client left open. */
     txn_registry_destroy(server->handler_ctx.txn_registry);
     api_policy_destroy(server->policy);
 

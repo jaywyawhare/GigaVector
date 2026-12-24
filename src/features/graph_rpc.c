@@ -4,11 +4,6 @@
  */
 
 #ifdef _WIN32
-/* This TCP transport relies on POSIX socket headers that are not available in
- * the MinGW/Windows build environment.  The Python wheel uses the library
- * directly (in-process) and never starts this network server, so provide an
- * in-process stub that preserves the API contract so the library still links
- * on Windows (the networked RPC features are never exercised there). */
 #include "features/graph_rpc.h"
 #include "core/memory.h"
 #include <stdlib.h>
@@ -659,9 +654,6 @@ int cypher_dist_path(const GV_GraphPartition *parts, size_t nparts,
     return (int)kept;
 }
 
-/* Parse one or more chained `-[:REL*MIN..MAX]->` segments plus `id(a)=N`.
- * ":REL" and the min bound are optional. Fills @p segs (rel_type points into
- * @p reltbl). Returns 0 and sets @p n_segs and @p start, or -1 on failure. */
 static int cypher_parse_segments(const char *q, GV_CypherSegment *segs,
                                  char reltbl[][128], size_t max_segs,
                                  size_t *n_segs, uint64_t *start) {
@@ -678,7 +670,6 @@ static int cypher_parse_segments(const char *q, GV_CypherSegment *segs,
         const char *star = strchr(p, '*');
         if (!star) break;
 
-        /* Nearest '[' before the star delimits this relationship segment. */
         const char *lb = star;
         while (lb > q && *lb != '[') lb--;
         if (*lb != '[') { p = star + 1; continue; }

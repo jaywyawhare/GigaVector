@@ -44,7 +44,7 @@ static _Thread_local int ts_scratch_registered = 0;
 static void ts_scratch_register(void) {
     if (ts_scratch_registered) return;
     GV_TLS_KEY_ENSURE(ts_scratch_once, ts_scratch_key_make);
-    pthread_setspecific(ts_scratch_key, (void *)1); /* non-NULL -> destructor fires */
+    pthread_setspecific(ts_scratch_key, (void *)1);
     ts_scratch_registered = 1;
 }
 
@@ -1430,7 +1430,7 @@ int gv_hnsw_build_parallel(void *index_ptr, size_t num_threads) {
     GV_HNSWIndex *index = (GV_HNSWIndex *)index_ptr;
     if (!index || !index->soa_storage) return -1;
     size_t N = index->soa_storage->count;
-    if (index->count != 0) return -1;  /* only builds an empty graph */
+    if (index->count != 0) return -1;
     if (N == 0) return 0;
     if (N > (size_t)INT32_MAX) return -1;
     if (num_threads == 0) num_threads = 1;

@@ -496,9 +496,6 @@ float distance_dot_product(const GV_Vector *a, const GV_Vector *b) {
 }
 
 #if GV_HAVE_TARGET_AVX2
-/* Binarize (>0) eight lanes at a time, XOR the sign masks, popcount the
- * differing lanes. Replaces a per-element data-dependent branch that mispredicts
- * ~50% of the time on real (sign-balanced) data - the dominant cost. */
 GV_TARGET_AVX2 static float distance_hamming_avx2(const float *a, const float *b, size_t dimension) {
     const __m256 zero = _mm256_setzero_ps();
     int diff = 0;

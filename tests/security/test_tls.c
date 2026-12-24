@@ -39,7 +39,6 @@ static int test_tls_is_available(void) {
 }
 
 static int test_tls_create_empty_config(void) {
-    /* Creating TLS context with no cert/key files should fail gracefully */
     GV_TLSConfig config;
     tls_config_init(&config);
     GV_TLSContext *ctx = tls_create(&config);
@@ -78,7 +77,6 @@ static int test_tls_destroy_null(void) {
 
 static int test_tls_version_string_null(void) {
     const char *ver = tls_version_string(NULL);
-    /* Should either return NULL or a safe default string, but not crash */
     (void)ver;
     return 0;
 }

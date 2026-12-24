@@ -24,8 +24,6 @@ int main(void) {
     ASSERT(graph_set_node_prop(g, a, "name", "Alice") == 0, "set prop");
     ASSERT(graph_version(g) > v0 + 1, "prop set bumps too");
 
-    /* Open a snapshot; mutations from other threads cannot commit under it,
-     * and reads inside see a stable version. */
     GV_GraphReadTxn *txn = graph_read_txn_begin(g);
     ASSERT(txn != NULL, "begin txn");
     ASSERT(graph_read_txn_get_node(txn, a) != NULL, "txn get node");
@@ -35,9 +33,6 @@ int main(void) {
     ASSERT(graph_read_txn_find_nodes_by_label(txn, "Person", ids, 4) == 1,
            "txn label search");
 
-    /* Same-thread writes are not prevented by rwlock semantics; the txn
-     * guarantees a consistent view only for threads that respect the lock
-     * (all library mutations do). */
     ASSERT(graph_node_count(g) == 1, "nested locking accessor inside a read txn");
     graph_read_txn_end(txn);
 

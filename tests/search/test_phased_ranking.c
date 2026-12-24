@@ -227,7 +227,6 @@ static int test_stats(void) {
 static int test_free_stats_null(void) {
     GV_PipelineStats stats;
     memset(&stats, 0, sizeof(stats));
-    /* Should be safe with NULL internal arrays */
     pipeline_free_stats(&stats);
     return 0;
 }

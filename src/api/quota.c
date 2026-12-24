@@ -45,9 +45,9 @@ static void token_bucket_init(TokenBucket *tb, double max_rate) {
         return;
     }
     tb->max_tokens   = max_rate * 2.0;
-    tb->tokens       = tb->max_tokens;   /* Start full */
+    tb->tokens       = tb->max_tokens;
     tb->refill_rate  = max_rate;
-    tb->last_refill  = 0.0;              /* Set on first use */
+    tb->last_refill  = 0.0;
 }
 
 /**
@@ -66,7 +66,7 @@ static double monotonic_seconds(void) {
  */
 static int token_bucket_try_consume(TokenBucket *tb, double count) {
     if (tb->refill_rate <= 0.0) {
-        return 1;  /* Rate limiting disabled (unlimited) */
+        return 1;
     }
 
     double now = monotonic_seconds();
@@ -114,10 +114,6 @@ typedef struct {
     GV_QuotaConfig config;
     GV_QuotaUsage  usage;
 
-    /* Capacity claimed by in-flight requests that have been admitted but have
-     * not yet recorded their insert. Counted against the cap alongside
-     * usage.current_vectors so that two concurrent admissions cannot both fit
-     * where only one does. */
     size_t reserved_vectors;
 
     TokenBucket qps_bucket;              /**< Query rate limiter. */
@@ -167,7 +163,6 @@ static int find_free_slot(const GV_QuotaManager *mgr, const char *tenant_id) {
 void gv_quota_config_init(GV_QuotaConfig *config) {
     if (!config) return;
     memset(config, 0, sizeof(*config));
-    /* All zeros means "unlimited" for every field */
 }
 
 GV_QuotaManager *gv_quota_create(void) {
@@ -207,7 +202,7 @@ int gv_quota_set(GV_QuotaManager *mgr, const char *tenant_id,
     idx = find_free_slot(mgr, tenant_id);
     if (idx < 0) {
         pthread_mutex_unlock(&mgr->mutex);
-        return -1;  /* Table full */
+        return -1;
     }
 
     QuotaTenantEntry *entry = &mgr->tenants[idx];
@@ -279,8 +274,6 @@ GV_QuotaResult gv_quota_check_insert(GV_QuotaManager *mgr, const char *tenant_id
     QuotaTenantEntry *entry = &mgr->tenants[idx];
     const GV_QuotaConfig *cfg = &entry->config;
 
-    /* Count in-flight reservations: ignoring them is what let two callers be
-     * admitted against the same snapshot. */
     if (cfg->max_vectors > 0 &&
         entry->usage.current_vectors + entry->reserved_vectors + vector_count
             > cfg->max_vectors) {
@@ -289,7 +282,6 @@ GV_QuotaResult gv_quota_check_insert(GV_QuotaManager *mgr, const char *tenant_id
         return GV_QUOTA_EXCEEDED;
     }
 
-    /* Cannot predict exact bytes here; if already at the cap, reject further inserts. */
     if (cfg->max_memory_bytes > 0 &&
         entry->usage.current_memory_bytes >= cfg->max_memory_bytes) {
         entry->usage.total_rejected++;
@@ -405,7 +397,6 @@ int gv_quota_record_delete(GV_QuotaManager *mgr, const char *tenant_id,
 
     GV_QuotaUsage *u = &mgr->tenants[idx].usage;
 
-    /* Saturating subtraction to avoid unsigned underflow. */
     if (u->current_vectors >= count) {
         u->current_vectors -= count;
     } else {
@@ -471,13 +462,6 @@ int gv_quota_reset_usage(GV_QuotaManager *mgr, const char *tenant_id) {
 }
 
 
-/* ---- atomic reserve / commit / release ---------------------------------- *
- *
- * gv_quota_check_insert asks "would this fit?" and answers from a snapshot the
- * caller then races against. These three keep the check and the claim under a
- * single lock acquisition, which is what makes the answer binding.
- */
-
 GV_QuotaResult gv_quota_reserve_insert(GV_QuotaManager *mgr, const char *tenant_id,
                                        size_t vector_count) {
     if (!mgr || !tenant_id) return GV_QUOTA_ERROR;
@@ -493,7 +477,6 @@ GV_QuotaResult gv_quota_reserve_insert(GV_QuotaManager *mgr, const char *tenant_
     QuotaTenantEntry *entry = &mgr->tenants[idx];
     const GV_QuotaConfig *cfg = &entry->config;
 
-    /* Reserved capacity counts against the cap exactly like recorded usage. */
     if (cfg->max_vectors > 0 &&
         entry->usage.current_vectors + entry->reserved_vectors + vector_count
             > cfg->max_vectors) {
@@ -520,7 +503,6 @@ GV_QuotaResult gv_quota_reserve_insert(GV_QuotaManager *mgr, const char *tenant_
         return GV_QUOTA_THROTTLED;
     }
 
-    /* Claim it under the same lock that admitted it. */
     entry->reserved_vectors += vector_count;
 
     pthread_mutex_unlock(&mgr->mutex);
@@ -539,7 +521,6 @@ int gv_quota_commit_insert(GV_QuotaManager *mgr, const char *tenant_id,
     }
     QuotaTenantEntry *entry = &mgr->tenants[idx];
 
-    /* Saturate rather than wrap if a caller commits more than it reserved. */
     entry->reserved_vectors -= (count <= entry->reserved_vectors)
                                  ? count : entry->reserved_vectors;
 

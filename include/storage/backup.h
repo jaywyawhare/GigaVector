@@ -145,8 +145,6 @@ GV_BackupResult *backup_restore_to_db(const char *backup_path,
                                           const GV_RestoreOptions *options,
                                           GV_Database **db);
 
-/* Native object-store backup (no shelling out). GV_ObjectStore is from
- * storage/object_store.h; a filesystem or S3/GCS backend both work. */
 struct GV_ObjectStore;
 
 /**

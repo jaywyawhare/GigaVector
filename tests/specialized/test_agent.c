@@ -40,7 +40,6 @@ static int test_agent_create_no_llm(void) {
     config.temperature = 0.5f;
     config.max_retries = 3;
 
-    /* Without a real LLM endpoint, creation may return NULL. That's OK. */
     GV_Agent *agent = agent_create(db, &config);
     if (agent != NULL) {
         agent_destroy(agent);

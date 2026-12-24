@@ -44,13 +44,13 @@ typedef enum {
  */
 typedef struct {
     uint64_t     version_id;
-    uint64_t     timestamp;     /* microseconds since epoch */
+    uint64_t     timestamp;
     TT_ChangeType type;
-    size_t       index;         /* affected vector index */
+    size_t       index;
     size_t       dimension;
-    float       *old_data;      /* NULL for inserts */
-    float       *new_data;      /* NULL for deletes */
-    size_t       vector_count;  /* live vector count after this mutation */
+    float       *old_data;
+    float       *new_data;
+    size_t       vector_count;
 } TT_ChangeRecord;
 
 /**
@@ -59,12 +59,11 @@ typedef struct {
 struct GV_TimeTravelManager {
     GV_TimeTravelConfig config;
 
-    /* Change log (dynamic array, append-only) */
     TT_ChangeRecord *log;
     size_t           log_count;
     size_t           log_capacity;
 
-    uint64_t         next_version;   /* next version to assign */
+    uint64_t         next_version;
 
     size_t           current_vector_count;
     size_t           storage_bytes;
@@ -154,7 +153,6 @@ static uint64_t append_change(GV_TimeTravelManager *mgr, TT_ChangeType type,
     if (mgr->log_count > 0 && ts < mgr->log[mgr->log_count - 1].timestamp)
         ts = mgr->log[mgr->log_count - 1].timestamp;
 
-    /* Update live vector count */
     if (type == TT_CHANGE_INSERT)
         mgr->current_vector_count++;
     else if (type == TT_CHANGE_DELETE && mgr->current_vector_count > 0)
@@ -170,13 +168,11 @@ static uint64_t append_change(GV_TimeTravelManager *mgr, TT_ChangeType type,
     rec->new_data      = float_dup(new_data, dimension);
     rec->vector_count  = mgr->current_vector_count;
 
-    /* Verify copies succeeded where expected */
     if ((old_data && !rec->old_data) || (new_data && !rec->new_data)) {
         gv_free(rec->old_data);
         gv_free(rec->new_data);
         rec->old_data = NULL;
         rec->new_data = NULL;
-        /* Revert vector count change */
         if (type == TT_CHANGE_INSERT && mgr->current_vector_count > 0)
             mgr->current_vector_count--;
         else if (type == TT_CHANGE_DELETE)
@@ -202,11 +198,9 @@ static int gc_internal(GV_TimeTravelManager *mgr)
 
     int need_gc = 0;
 
-    /* Check version count limit */
     if (mgr->config.max_versions > 0 && mgr->log_count > mgr->config.max_versions)
         need_gc = 1;
 
-    /* Check storage limit */
     if (mgr->config.max_storage_mb > 0) {
         size_t limit = mgr->config.max_storage_mb * 1024ULL * 1024ULL;
         if (mgr->storage_bytes > limit)
@@ -216,21 +210,16 @@ static int gc_internal(GV_TimeTravelManager *mgr)
     if (!need_gc)
         return 0;
 
-    /* Determine how many records to remove. Keep at least gc_keep_count. */
     size_t keep = mgr->config.gc_keep_count;
     if (keep > mgr->log_count)
         keep = mgr->log_count;
 
     size_t remove_count = mgr->log_count - keep;
 
-    /* Also honour max_versions: if after keeping gc_keep_count we are still
-     * over max_versions, only remove enough to reach max_versions. But we
-     * must remove at least enough to get under the limit. */
     if (mgr->config.max_versions > 0 && mgr->log_count > mgr->config.max_versions) {
         size_t needed = mgr->log_count - mgr->config.max_versions;
         if (needed > remove_count)
             remove_count = needed;
-        /* But never remove so many that fewer than gc_keep_count remain */
         if (mgr->log_count - remove_count < keep)
             remove_count = mgr->log_count - keep;
     }
@@ -238,13 +227,11 @@ static int gc_internal(GV_TimeTravelManager *mgr)
     if (remove_count == 0)
         return 0;
 
-    /* Free the oldest records */
     for (size_t i = 0; i < remove_count; i++) {
         mgr->storage_bytes -= record_bytes(&mgr->log[i]);
         free_change_record(&mgr->log[i]);
     }
 
-    /* Shift remaining records to the front */
     size_t remaining = mgr->log_count - remove_count;
     if (remaining > 0) {
         memmove(mgr->log, mgr->log + remove_count,
@@ -349,7 +336,6 @@ uint64_t tt_record_insert(GV_TimeTravelManager *mgr, size_t index,
     uint64_t ver = append_change(mgr, TT_CHANGE_INSERT, index,
                                   NULL, vector, dimension);
 
-    /* Auto-GC if configured */
     if (ver != 0 && mgr->config.auto_gc)
         gc_internal(mgr);
 
@@ -407,19 +393,6 @@ int tt_query_at_version(const GV_TimeTravelManager *mgr, uint64_t version_id,
         return -1;
     }
 
-    /* Strategy: walk the log backwards from the most recent record.
-     *
-     * 1. First, determine the current state of the vector at the latest
-     *    version by scanning the entire log forward for the most recent
-     *    change affecting this index.
-     * 2. Then, undo changes in reverse order for records whose version_id
-     *    is > the target version.
-     *
-     * State tracking:
-     *   - exists: whether the vector is considered to exist
-     *   - state[]: the current vector data
-     */
-
     float *state = gv_alloc(dimension * sizeof(float));
     if (!state) {
         pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
@@ -428,7 +401,6 @@ int tt_query_at_version(const GV_TimeTravelManager *mgr, uint64_t version_id,
 
     int exists = 0;
 
-    /* Pass 1: build the current (latest) state by scanning forward. */
     for (size_t i = 0; i < mgr->log_count; i++) {
         const TT_ChangeRecord *rec = &mgr->log[i];
         if (rec->index != index)
@@ -449,28 +421,23 @@ int tt_query_at_version(const GV_TimeTravelManager *mgr, uint64_t version_id,
         }
     }
 
-    /* Pass 2: undo changes with version_id > target, walking backwards. */
     for (size_t i = mgr->log_count; i > 0; i--) {
         const TT_ChangeRecord *rec = &mgr->log[i - 1];
 
         if (rec->version_id <= version_id)
-            break; /* all remaining records are at or before the target */
+            break;
 
         if (rec->index != index)
             continue;
 
-        /* Undo this change */
         if (rec->type == TT_CHANGE_INSERT) {
-            /* Undo insert: the vector did not exist before this record */
             exists = 0;
         } else if (rec->type == TT_CHANGE_UPDATE) {
-            /* Undo update: revert to old_data */
             if (rec->old_data && rec->dimension == dimension) {
                 memcpy(state, rec->old_data, dimension * sizeof(float));
                 exists = 1;
             }
         } else if (rec->type == TT_CHANGE_DELETE) {
-            /* Undo delete: the vector existed before with old_data */
             if (rec->old_data && rec->dimension == dimension) {
                 memcpy(state, rec->old_data, dimension * sizeof(float));
                 exists = 1;
@@ -502,12 +469,11 @@ int tt_query_at_timestamp(const GV_TimeTravelManager *mgr, uint64_t timestamp,
     uint64_t ver = version_at_timestamp(mgr, timestamp);
     if (ver == 0) {
         pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
-        return 0; /* no version at or before this timestamp */
+        return 0;
     }
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
 
-    /* Delegate to version-based query (it acquires its own read lock) */
     return tt_query_at_version(mgr, ver, index, output, dimension);
 }
 
@@ -556,7 +522,6 @@ int tt_list_versions(const GV_TimeTravelManager *mgr, GV_VersionEntry *out,
         out[i].timestamp     = rec->timestamp;
         out[i].vector_count  = rec->vector_count;
 
-        /* Build a human-readable description */
         const char *type_str;
         switch (rec->type) {
             case TT_CHANGE_INSERT: type_str = "insert"; break;
@@ -585,7 +550,6 @@ int tt_gc(GV_TimeTravelManager *mgr)
     return removed;
 }
 
-/* Signed int is serialized through the same-width unsigned LE helper. */
 static int write_int(FILE *f, int v)
 {
     return write_u32(f, (uint32_t)(int32_t)v);
@@ -612,27 +576,22 @@ int tt_save(const GV_TimeTravelManager *mgr, const char *path)
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&mgr->rwlock);
 
-    /* Magic */
     if (fwrite(TT_MAGIC, 1, TT_MAGIC_LEN, f) != TT_MAGIC_LEN)
         goto fail;
 
-    /* File version */
     uint32_t file_ver = TT_FILE_VERSION;
     if (write_u32(f, file_ver) != 0)
         goto fail;
 
-    /* Config */
     if (write_size(f, mgr->config.max_versions)   != 0) goto fail;
     if (write_size(f, mgr->config.max_storage_mb)  != 0) goto fail;
     if (write_int(f, mgr->config.auto_gc)          != 0) goto fail;
     if (write_size(f, mgr->config.gc_keep_count)   != 0) goto fail;
 
-    /* State */
     if (write_u64(f, mgr->next_version)            != 0) goto fail;
     if (write_size(f, mgr->current_vector_count)   != 0) goto fail;
     if (write_size(f, mgr->log_count)              != 0) goto fail;
 
-    /* Change records */
     for (size_t i = 0; i < mgr->log_count; i++) {
         const TT_ChangeRecord *rec = &mgr->log[i];
 
@@ -643,7 +602,6 @@ int tt_save(const GV_TimeTravelManager *mgr, const char *path)
         if (write_size(f, rec->dimension)    != 0) goto fail;
         if (write_size(f, rec->vector_count) != 0) goto fail;
 
-        /* Flags indicating presence of old_data and new_data */
         uint8_t has_old = rec->old_data ? 1 : 0;
         uint8_t has_new = rec->new_data ? 1 : 0;
         if (write_u8(f, has_old) != 0) goto fail;
@@ -675,40 +633,34 @@ GV_TimeTravelManager *tt_load(const char *path)
     if (!f)
         return NULL;
 
-    /* Read and verify magic */
     char magic[TT_MAGIC_LEN];
     if (fread(magic, 1, TT_MAGIC_LEN, f) != TT_MAGIC_LEN)
         goto fail_early;
     if (memcmp(magic, TT_MAGIC, TT_MAGIC_LEN) != 0)
         goto fail_early;
 
-    /* Read file version */
     uint32_t file_ver;
     if (read_u32(f, &file_ver) != 0)
         goto fail_early;
     if (file_ver != TT_FILE_VERSION)
         goto fail_early;
 
-    /* Read config */
     GV_TimeTravelConfig config;
     if (read_size(f, &config.max_versions)   != 0) goto fail_early;
     if (read_size(f, &config.max_storage_mb)  != 0) goto fail_early;
     if (read_int(f, &config.auto_gc)          != 0) goto fail_early;
     if (read_size(f, &config.gc_keep_count)   != 0) goto fail_early;
 
-    /* Create the manager */
     GV_TimeTravelManager *mgr = tt_create(&config);
     if (!mgr)
         goto fail_early;
 
-    /* Read state */
     if (read_u64(f, &mgr->next_version)          != 0) goto fail;
     if (read_size(f, &mgr->current_vector_count)  != 0) goto fail;
 
     size_t record_count;
     if (read_size(f, &record_count)                != 0) goto fail;
 
-    /* Read change records */
     for (size_t i = 0; i < record_count; i++) {
         if (ensure_log_capacity(mgr) != 0)
             goto fail;
@@ -733,9 +685,6 @@ GV_TimeTravelManager *tt_load(const char *path)
         if (read_u8(f, &has_old) != 0) goto fail;
         if (read_u8(f, &has_new) != 0) goto fail;
 
-        /* dimension is file-controlled; guard dimension*sizeof(float) so a
-         * corrupt/malicious snapshot can't wrap to a tiny allocation that
-         * read_floats then overruns (heap overflow). */
         if (rec->dimension > SIZE_MAX / sizeof(float)) goto fail;
         if (has_old) {
             size_t bytes = rec->dimension * sizeof(float);

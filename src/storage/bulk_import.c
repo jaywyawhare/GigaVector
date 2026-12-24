@@ -3,7 +3,7 @@
 #include "storage/db_internal.h"
 #include "features/json.h"
 #include "core/memory.h"
-#include "core/compat.h"   /* getline() shim on Windows/MinGW */
+#include "core/compat.h"
 #include "core/numfmt.h"
 
 #include <stdio.h>
@@ -29,11 +29,9 @@ int db_import_csv(GV_Database *db, const char *path, char delimiter,
     while ((len = getline(&line, &cap, fp)) != -1) {
         if (first && has_header) { first = 0; continue; }
         first = 0;
-        /* strip trailing newline/cr */
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
         if (len == 0 || line[0] == '#') { rep.skipped++; continue; }
 
-        /* Split into fields; extract id, parse the rest as floats. */
         size_t vi = 0; int col = 0; int ok = 1;
         char *id = NULL;
         char *p = line;
@@ -41,9 +39,9 @@ int db_import_csv(GV_Database *db, const char *path, char delimiter,
             char *sep = strchr(p, delimiter);
             if (sep) *sep = '\0';
             if (col == id_column) {
-                id = p;                                  /* string id column */
+                id = p;
             } else {
-                if (vi >= dim) { ok = 0; break; }        /* too many numeric fields */
+                if (vi >= dim) { ok = 0; break; }
                 char *end = NULL;
                 float f = gv_strtof_c(p, &end);
                 while (*end == ' ' || *end == '\t') end++;
@@ -102,7 +100,6 @@ int db_import_jsonl(GV_Database *db, const char *path, GV_ImportReport *out) {
         GV_JsonValue *idv = gv_json_object_get(root, "id");
         if (idv) id = gv_json_get_string(idv);
 
-        /* Optional flat string metadata. */
         const char **keys = NULL, **vals = NULL; size_t nmeta = 0;
         GV_JsonValue *meta = gv_json_object_get(root, "metadata");
         if (meta) {

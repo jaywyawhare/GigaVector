@@ -84,7 +84,6 @@ int test_specificity_proper_nouns(void) {
 }
 
 int test_specificity_vague_words(void) {
-    /* Statistical specificity: pronoun-heavy = less specific; numbers/dates/proper nouns = more specific */
     const char *vague = "It happened there and they did that with it.";
     const char *specific = "A database crash occurred in the production server at 3:45 PM.";
 
@@ -92,7 +91,6 @@ int test_specificity_vague_words(void) {
     double score_specific = importance_specificity(specific, strlen(specific));
 
     ASSERT_GT(score_specific, score_vague, "specific vs vague");
-    /* Vague text with many pronouns should score lower */
     ASSERT_RANGE(score_vague, 0.0, 0.55, "vague content");
 
     TEST_PASS();
@@ -100,7 +98,6 @@ int test_specificity_vague_words(void) {
 }
 
 int test_salience_emotional(void) {
-    /* Salience is structural (!, ?, ALL CAPS), not keyword-based */
     const char *emotional = "I absolutely LOVE this new feature! It makes me SO happy!";
     const char *neutral = "The feature has been implemented according to specifications.";
 
@@ -108,7 +105,6 @@ int test_salience_emotional(void) {
     double score_neutral = importance_salience(neutral, strlen(neutral));
 
     ASSERT_GT(score_emotional, score_neutral, "emotional vs neutral");
-    /* Lower threshold since we use structural features, not keyword matching */
     ASSERT_RANGE(score_emotional, 0.15, 1.0, "emotional content");
 
     TEST_PASS();
@@ -116,7 +112,6 @@ int test_salience_emotional(void) {
 }
 
 int test_salience_sentence_emphasis(void) {
-    /* Salience from structural emphasis (punctuation, ALL CAPS) is language-agnostic */
     const char *emphasized = "This is URGENT! Please respond IMMEDIATELY! Is this clear?";
     const char *plain = "This is urgent. Please respond immediately. Is this clear.";
 
@@ -130,7 +125,6 @@ int test_salience_sentence_emphasis(void) {
 }
 
 int test_salience_important_markers(void) {
-    /* Salience markers: emphasis (!, ?, ALL CAPS), future tense, superlatives */
     const char *important = "This is CRITICAL! You MUST back up the database before deployment!";
     const char *normal = "Back up the database before deployment.";
 
@@ -184,7 +178,7 @@ int test_temporal_decay_immediate(void) {
 }
 
 int test_temporal_decay_one_hour(void) {
-    double decay = importance_temporal_decay(NULL, 3600);  /* 1 hour in seconds */
+    double decay = importance_temporal_decay(NULL, 3600);
     ASSERT_RANGE(decay, 0.9, 1.0, "one hour");
 
     TEST_PASS();
@@ -192,7 +186,7 @@ int test_temporal_decay_one_hour(void) {
 }
 
 int test_temporal_decay_one_day(void) {
-    double decay = importance_temporal_decay(NULL, 86400);  /* 24 hours */
+    double decay = importance_temporal_decay(NULL, 86400);
     ASSERT_RANGE(decay, 0.7, 0.95, "one day");
 
     TEST_PASS();
@@ -200,8 +194,7 @@ int test_temporal_decay_one_day(void) {
 }
 
 int test_temporal_decay_one_week(void) {
-    double decay = importance_temporal_decay(NULL, 604800);  /* 7 days */
-    /* Default half-life is 168 hours (1 week), so decay should be ~0.5 */
+    double decay = importance_temporal_decay(NULL, 604800);
     ASSERT_RANGE(decay, 0.4, 0.6, "one week (half-life)");
 
     TEST_PASS();
@@ -209,8 +202,7 @@ int test_temporal_decay_one_week(void) {
 }
 
 int test_temporal_decay_one_month(void) {
-    double decay = importance_temporal_decay(NULL, 2592000);  /* 30 days */
-    /* Should be decayed but above minimum */
+    double decay = importance_temporal_decay(NULL, 2592000);
     ASSERT_RANGE(decay, 0.1, 0.3, "one month");
 
     TEST_PASS();
@@ -218,8 +210,7 @@ int test_temporal_decay_one_month(void) {
 }
 
 int test_temporal_decay_minimum(void) {
-    double decay = importance_temporal_decay(NULL, 31536000);  /* 1 year */
-    /* Should hit minimum floor */
+    double decay = importance_temporal_decay(NULL, 31536000);
     ASSERT_RANGE(decay, 0.1, 0.15, "one year (minimum floor)");
 
     TEST_PASS();
@@ -227,15 +218,11 @@ int test_temporal_decay_minimum(void) {
 }
 
 int test_temporal_recency_boost(void) {
-    /* Memories within recency window should score higher than those outside */
-    /* Default recency boost window is 24 hours */
-    double decay_12hours = importance_temporal_decay(NULL, 43200);  /* 12 hours - within window */
-    double decay_48hours = importance_temporal_decay(NULL, 172800); /* 48 hours - outside window */
+    double decay_12hours = importance_temporal_decay(NULL, 43200);
+    double decay_48hours = importance_temporal_decay(NULL, 172800);
 
-    /* 12 hours (within recency window) should score higher than 48 hours (outside) */
     ASSERT_GT(decay_12hours, decay_48hours, "recency boost");
 
-    /* Also verify 12 hours gets some recency boost (should be > base decay) */
     ASSERT_RANGE(decay_12hours, 0.85, 1.0, "12 hour decay with recency");
 
     TEST_PASS();
@@ -244,13 +231,13 @@ int test_temporal_recency_boost(void) {
 
 int test_temporal_custom_config(void) {
     GV_TemporalDecayConfig config = {
-        .half_life_hours = 24.0,      /* 1 day half-life */
+        .half_life_hours = 24.0,
         .min_decay_factor = 0.2,
         .recency_boost_hours = 1.0,
         .recency_boost_factor = 2.0
     };
 
-    double decay = importance_temporal_decay(&config, 86400);  /* 1 day */
+    double decay = importance_temporal_decay(&config, 86400);
     ASSERT_RANGE(decay, 0.45, 0.55, "custom config at half-life");
 
     TEST_PASS();
@@ -300,7 +287,6 @@ int test_access_multiple_records(void) {
     if (history.total_accesses != 3) TEST_FAIL("wrong total");
     if (history.event_count != 3) TEST_FAIL("wrong event count");
 
-    /* Average of 0.6, 0.8, 1.0 = 0.8 */
     if (fabs(history.avg_relevance - 0.8) > 0.01) TEST_FAIL("wrong avg_relevance");
 
     access_history_free(&history);
@@ -321,10 +307,9 @@ int test_access_score_with_history(void) {
     access_history_init(&history, 16);
 
     time_t now = time(NULL);
-    /* Multiple accesses at good intervals */
-    importance_record_access(&history, now - 172800, 0.7, 0);  /* 2 days ago */
-    importance_record_access(&history, now - 86400, 0.8, 0);   /* 1 day ago */
-    importance_record_access(&history, now, 0.9, 0);           /* now */
+    importance_record_access(&history, now - 172800, 0.7, 0);
+    importance_record_access(&history, now - 86400, 0.8, 0);
+    importance_record_access(&history, now, 0.9, 0);
 
     double score = importance_access_score(NULL, &history, now);
     ASSERT_RANGE(score, 0.3, 0.9, "with history");
@@ -399,7 +384,7 @@ int test_importance_calculate_basic(void) {
     GV_ImportanceContext ctx = {
         .content = "My favorite restaurant is Giovanni's in Seattle.",
         .content_length = strlen("My favorite restaurant is Giovanni's in Seattle."),
-        .creation_time = time(NULL) - 3600,  /* 1 hour ago */
+        .creation_time = time(NULL) - 3600,
         .current_time = time(NULL),
         .access_history = NULL,
         .relationship_count = 0,
@@ -435,7 +420,7 @@ int test_importance_calculate_with_access(void) {
     GV_ImportanceContext ctx = {
         .content = "Important deadline for the project is next Friday.",
         .content_length = strlen("Important deadline for the project is next Friday."),
-        .creation_time = now - 172800,  /* 2 days ago */
+        .creation_time = now - 172800,
         .current_time = now,
         .access_history = &history,
         .relationship_count = 2,
@@ -495,7 +480,7 @@ int test_importance_old_vs_new(void) {
     GV_ImportanceContext ctx_new = {
         .content = "Meeting scheduled for tomorrow at 2pm.",
         .content_length = strlen("Meeting scheduled for tomorrow at 2pm."),
-        .creation_time = now - 60,  /* 1 minute ago */
+        .creation_time = now - 60,
         .current_time = now,
         .access_history = NULL,
         .relationship_count = 0,
@@ -508,7 +493,7 @@ int test_importance_old_vs_new(void) {
     GV_ImportanceContext ctx_old = {
         .content = "Meeting scheduled for tomorrow at 2pm.",
         .content_length = strlen("Meeting scheduled for tomorrow at 2pm."),
-        .creation_time = now - 2592000,  /* 30 days ago */
+        .creation_time = now - 2592000,
         .current_time = now,
         .access_history = NULL,
         .relationship_count = 0,
@@ -569,35 +554,34 @@ int test_importance_batch(void) {
 int test_importance_rerank(void) {
     time_t now = time(NULL);
 
-    /* Create contexts with varying similarity but different importance */
     GV_ImportanceContext contexts[4] = {
         {
-            .content = "stuff.",  /* Low quality */
+            .content = "stuff.",
             .content_length = strlen("stuff."),
             .creation_time = now - 86400,
             .current_time = now,
-            .semantic_similarity = 0.95  /* High similarity */
+            .semantic_similarity = 0.95
         },
         {
-            .content = "My birthday is March 15th and I always celebrate at home.",  /* High quality */
+            .content = "My birthday is March 15th and I always celebrate at home.",
             .content_length = strlen("My birthday is March 15th and I always celebrate at home."),
             .creation_time = now - 3600,
             .current_time = now,
-            .semantic_similarity = 0.75  /* Medium similarity */
+            .semantic_similarity = 0.75
         },
         {
-            .content = "I love Italian food, especially pasta carbonara!",  /* Medium quality, emotional */
+            .content = "I love Italian food, especially pasta carbonara!",
             .content_length = strlen("I love Italian food, especially pasta carbonara!"),
             .creation_time = now - 60,
             .current_time = now,
-            .semantic_similarity = 0.80  /* Medium similarity */
+            .semantic_similarity = 0.80
         },
         {
-            .content = "random",  /* Very low quality */
+            .content = "random",
             .content_length = strlen("random"),
             .creation_time = now - 604800,
             .current_time = now,
-            .semantic_similarity = 0.90  /* High similarity */
+            .semantic_similarity = 0.90
         }
     };
 
@@ -618,7 +602,6 @@ int test_importance_rerank(void) {
 int test_config_default(void) {
     GV_ImportanceConfig config = importance_config_default();
 
-    /* Weights must sum to 1.0 */
     double weight_sum = config.weights.content_weight +
                         config.weights.temporal_weight +
                         config.weights.access_weight +
@@ -648,15 +631,13 @@ int test_config_custom_weights(void) {
     GV_ImportanceContext ctx = {
         .content = "High quality informative content with specific details.",
         .content_length = strlen("High quality informative content with specific details."),
-        .creation_time = time(NULL) - 2592000,  /* 30 days ago - would normally decay */
+        .creation_time = time(NULL) - 2592000,
         .current_time = time(NULL),
     };
 
     GV_ImportanceResult result;
     importance_calculate(&config, &ctx, &result);
 
-    /* With only content weight, temporal decay shouldn't affect final score much */
-    /* (it will still be computed but not weighted) */
     ASSERT_RANGE(result.content_score, 0.3, 0.8, "content-only score");
 
     TEST_PASS();

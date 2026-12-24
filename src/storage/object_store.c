@@ -1,7 +1,3 @@
-/*
- * Object store abstraction + filesystem backend (see object_store.h).
- */
-
 #include "storage/object_store.h"
 
 #include <stdio.h>
@@ -63,8 +59,6 @@ int object_store_exists(GV_ObjectStore *os, const char *key) {
 
 typedef struct { char *root; } FsCtx;
 
-/* Encode a key into a single safe flat filename: keep [A-Za-z0-9._-], percent-
- * encode everything else (so '/', spaces, etc. cannot escape the root dir). */
 static char *fs_encode_key(const char *root, const char *key) {
     size_t rl = strlen(root), kl = strlen(key);
     char *path = (char *)gv_alloc(rl + 1 + kl * 3 + 1);
@@ -149,7 +143,7 @@ static void fs_destroy(void *ctx) {
 
 GV_ObjectStore *object_store_open_fs(const char *root_dir) {
     if (!root_dir) return NULL;
-    gv_mkdir(root_dir); /* ok if it already exists */
+    gv_mkdir(root_dir);
     struct stat st;
     if (stat(root_dir, &st) != 0) return NULL;
     FsCtx *fs = (FsCtx *)gv_calloc(1, sizeof(*fs));

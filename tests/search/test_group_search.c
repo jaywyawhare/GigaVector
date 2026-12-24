@@ -73,7 +73,6 @@ static int test_group_search_basic(void) {
 }
 
 static int test_group_search_free_result(void) {
-    /* Freeing a zeroed result should not crash */
     GV_GroupedResult result;
     memset(&result, 0, sizeof(result));
     group_search_free_result(&result);
@@ -161,7 +160,6 @@ static int test_group_search_hits_sorted(void) {
     int rc = group_search(db, query, DIM, &cfg, &result);
     ASSERT(rc == 0, "group_search should succeed");
 
-    /* Within each group, hits should be sorted by distance ascending */
     for (size_t g = 0; g < result.group_count; g++) {
         for (size_t h = 1; h < result.groups[g].hit_count; h++) {
             ASSERT(result.groups[g].hits[h].distance >= result.groups[g].hits[h - 1].distance,

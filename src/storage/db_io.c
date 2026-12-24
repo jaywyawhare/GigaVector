@@ -1,6 +1,6 @@
 #include <errno.h>
 #include <stdint.h>
-#include "core/compat.h"   /* gv_rename_replace (Windows-safe atomic publish) */
+#include "core/compat.h"
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -20,7 +20,6 @@
 #ifndef ssize_t
 typedef SSIZE_T ssize_t;
 #endif
-/* getline() shim provided by core/compat.h (included above) on Windows/MinGW. */
 #endif
 
 #include "core/crc32.h"
@@ -187,8 +186,6 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
                 }
             }
         } else if (db->index_type == GV_INDEX_TYPE_DISKANN) {
-            /* The Vamana graph is a derived index rebuilt from the vectors on
-             * load, so only the SoA vectors are persisted here. */
             status = (db->soa_storage == NULL) ? -1
                      : soa_storage_save(db->soa_storage, out, version);
         } else {
@@ -234,10 +231,6 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
         }
     }
 
-    /* Durably flush the temp file's data to disk BEFORE the rename so that a
-     * crash after the rename cannot leave a renamed-but-empty file while the
-     * WAL (the only other copy) has already been truncated. We must re-open
-     * the temp file because the CRC append above already closed it. */
     if (status == 0) {
         FILE *sf = fopen(temp_path, "rb+");
         if (sf == NULL) {
@@ -264,8 +257,6 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
         }
     }
 
-    /* Atomically publish the new snapshot; on any error leave the original
-     * file untouched and remove the temp file. */
     if (status == 0) {
         if (gv_rename_replace(temp_path, out_path) != 0) {
             GV_LOG_ERROR("db_save: rename('%s' -> '%s') failed (errno=%d) - snapshot not published",
@@ -309,11 +300,6 @@ static int db_save_locked_impl(const GV_Database *db, const char *filepath) {
         __atomic_store_n(&((GV_Database *)db)->checkpoint_gen, new_gen, __ATOMIC_RELEASE);
     }
 
-    /* Persist the chunk_id -> index map to a "{filepath}.ids" sidecar.
-     * point_id_save is crash-atomic (temp + fsync + rename), so a failure here
-     * means the sidecar wasn't durably written at all (not torn) - and a missing/
-     * stale sidecar corrupts chunk_id -> index lookups on reload, so we must
-     * surface it. The main snapshot is already durable above, so ordering is safe. */
     if (status == 0 && db->id_map != NULL && point_id_count(db->id_map) > 0) {
         char ids_path[1024];
         int w = snprintf(ids_path, sizeof(ids_path), "%s.ids", out_path);
@@ -342,15 +328,14 @@ int db_save(const GV_Database *db, const char *filepath) {
 
 int db_wal_checkpoint(GV_Database *db) {
     if (db == NULL || db->wal == NULL || db->filepath == NULL) {
-        return -1;  /* nothing to checkpoint (in-memory or no WAL) */
+        return -1;
     }
-    /* db_save snapshots to the backing file and truncates the WAL (see above). */
     return db_save(db, db->filepath);
 }
 
 int db_wal_checkpoint_if_needed(GV_Database *db, size_t threshold_bytes) {
     if (db == NULL || db->wal == NULL || db->filepath == NULL) {
-        return 0;  /* nothing to do */
+        return 0;
     }
     pthread_mutex_lock(&db->wal_mutex);
     uint64_t sz = wal_size(db->wal);

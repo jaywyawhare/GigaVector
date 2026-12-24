@@ -24,7 +24,7 @@
 #  endif
 #endif
 
-static unsigned int s_features = (unsigned int)-1; /* sentinel: not yet detected */
+static unsigned int s_features = (unsigned int)-1;
 
 #ifdef GV_ARCH_X86
 static void cpuid(unsigned int leaf, unsigned int subleaf,
@@ -48,9 +48,6 @@ static void cpuid(unsigned int leaf, unsigned int subleaf,
 #endif /* GV_ARCH_X86 */
 
 unsigned int cpu_detect_features(void) {
-    /* Lazily detected once and cached. Accessed atomically so concurrent
-     * first-time callers (e.g. parallel searches) don't data-race the cache;
-     * detection is idempotent, so a rare concurrent recompute is harmless. */
     unsigned int cached = __atomic_load_n(&s_features, __ATOMIC_ACQUIRE);
     if (cached != (unsigned int)-1) {
         return cached;
@@ -61,7 +58,7 @@ unsigned int cpu_detect_features(void) {
 #ifdef GV_ARCH_X86
     unsigned int eax, ebx, ecx, edx;
 
-    cpuid(1, 0, &eax, &ebx, &ecx, &edx); /* leaf 1 */
+    cpuid(1, 0, &eax, &ebx, &ecx, &edx);
 
     if (edx & (1u << 25)) features |= GV_CPU_FEATURE_SSE;
     if (edx & (1u << 26)) features |= GV_CPU_FEATURE_SSE2;
@@ -69,10 +66,6 @@ unsigned int cpu_detect_features(void) {
     if (ecx & (1u << 19)) features |= GV_CPU_FEATURE_SSE4_1;
     if (ecx & (1u << 20)) features |= GV_CPU_FEATURE_SSE4_2;
 
-    /* AVX/AVX-512 need OS XSAVE state (XCR0), not just CPUID bits: in WSL2/Hyper-V
-     * the CPU may advertise AVX while YMM/ZMM save-restore is not enabled, so
-     * executing AVX would SIGILL. Check OSXSAVE, read XCR0 via xgetbv, and only
-     * enable a feature if the OS allocated the required extended register state. */
     int osxsave = (ecx & (1u << 27)) != 0;
     uint64_t xcr0 = 0;
     if (osxsave) {
@@ -84,12 +77,11 @@ unsigned int cpu_detect_features(void) {
         xcr0 = ((uint64_t)xcr0_hi << 32) | (uint64_t)xcr0_lo;
 #endif
     }
-    /* XMM (bit 1) + YMM (bit 2) state must both be enabled for AVX/FMA/AVX2. */
     int avx_os = osxsave && ((xcr0 & 0x6u) == 0x6u);
     if ((ecx & (1u << 28)) && avx_os) features |= GV_CPU_FEATURE_AVX;
     if ((ecx & (1u << 12)) && avx_os) features |= GV_CPU_FEATURE_FMA;
 
-    cpuid(0, 0, &eax, &ebx, &ecx, &edx); /* get max leaf */
+    cpuid(0, 0, &eax, &ebx, &ecx, &edx);
     if (eax >= 7) {
         cpuid(7, 0, &eax, &ebx, &ecx, &edx);
         if ((ebx & (1u <<  5)) && avx_os) features |= GV_CPU_FEATURE_AVX2;

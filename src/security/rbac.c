@@ -36,7 +36,7 @@ typedef struct {
     char *name;
     RuleEntry rules[MAX_RULES_PER_ROLE];
     size_t rule_count;
-    int parent_index;           /* Index into roles[], -1 for none */
+    int parent_index;
 } RoleEntry;
 
 /**
@@ -127,7 +127,6 @@ static int role_grants(const GV_RBACManager *mgr, int role_idx,
 
     const RoleEntry *role = &mgr->roles[role_idx];
 
-    /* Check own rules */
     for (size_t i = 0; i < role->rule_count; i++) {
         if (resource_matches(role->rules[i].resource, resource)) {
             if ((role->rules[i].permissions & required) == required) {
@@ -136,7 +135,6 @@ static int role_grants(const GV_RBACManager *mgr, int role_idx,
         }
     }
 
-    /* Check parent role */
     if (role->parent_index >= 0) {
         return role_grants(mgr, role->parent_index, resource, required, depth + 1);
     }
@@ -199,9 +197,6 @@ static char *parse_string(const char **pp) {
         char c = **pp;
         if (c == '\\') {
             (*pp)++;
-            /* A backslash immediately before the terminating NUL is a truncated
-             * escape; without this guard we'd consume the NUL as a literal and
-             * then step *past* it (line below), reading out of bounds. */
             if (**pp == '\0') { gv_free(buf); return NULL; }
             switch (**pp) {
                 case '"':  c = '"';  break;
@@ -236,7 +231,6 @@ static int parse_int(const char **pp) {
     skip_ws(pp);
     if (**pp == '-') {
         (*pp)++;
-        /* Only accept -1 for parent_index sentinel */
         if (**pp >= '0' && **pp <= '9') {
             int val = 0;
             while (**pp >= '0' && **pp <= '9') {
@@ -361,9 +355,6 @@ int rbac_delete_role(GV_RBACManager *mgr, const char *role_name) {
         gv_free(mgr->roles[idx].rules[j].resource);
     }
 
-    /* Update parent references: any role that inherits from the deleted role
-       gets its inheritance cleared. Any role that inherits from a role after
-       the deleted one needs its index decremented. */
     for (size_t i = 0; i < mgr->role_count; i++) {
         if ((int)i == idx) continue;
         if (mgr->roles[i].parent_index == idx) {
@@ -378,7 +369,6 @@ int rbac_delete_role(GV_RBACManager *mgr, const char *role_name) {
     }
     mgr->role_count--;
 
-    /* Zero the now-unused slot to prevent stale pointers */
     memset(&mgr->roles[mgr->role_count], 0, sizeof(RoleEntry));
 
     pthread_rwlock_unlock(&mgr->rwlock);
@@ -399,7 +389,6 @@ int rbac_add_rule(GV_RBACManager *mgr, const char *role_name,
 
     RoleEntry *role = &mgr->roles[idx];
 
-    /* Check if a rule for this resource already exists; if so, update */
     for (size_t i = 0; i < role->rule_count; i++) {
         if (strcmp(role->rules[i].resource, resource) == 0) {
             role->rules[i].permissions = permissions;
@@ -468,7 +457,6 @@ int rbac_set_inheritance(GV_RBACManager *mgr, const char *role_name,
         return -1;
     }
 
-    /* NULL parent_role clears inheritance */
     if (!parent_role) {
         mgr->roles[child_idx].parent_index = -1;
         pthread_rwlock_unlock(&mgr->rwlock);
@@ -481,14 +469,11 @@ int rbac_set_inheritance(GV_RBACManager *mgr, const char *role_name,
         return -1;
     }
 
-    /* Prevent self-inheritance */
     if (child_idx == parent_idx) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return -1;
     }
 
-    /* Detect cycles: walk parent chain from proposed parent and ensure we
-       never reach child_idx */
     int cur = parent_idx;
     int depth = 0;
     while (cur >= 0 && depth < MAX_INHERITANCE_DEPTH) {
@@ -537,7 +522,7 @@ int rbac_assign_role(GV_RBACManager *mgr, const char *user_id,
     for (size_t i = 0; i < user->role_count; i++) {
         if (strcmp(user->role_names[i], role_name) == 0) {
             pthread_rwlock_unlock(&mgr->rwlock);
-            return 0;  /* Already assigned, treat as success */
+            return 0;
         }
     }
 
@@ -715,7 +700,6 @@ int rbac_save(const GV_RBACManager *mgr, const char *filepath) {
         write_json_string(fp, role->name);
         fprintf(fp, ",\n");
 
-        /* Parent role name (resolve index to name, or "none") */
         fprintf(fp, "      \"inherits\": ");
         if (role->parent_index >= 0 && role->parent_index < (int)mgr->role_count) {
             write_json_string(fp, mgr->roles[role->parent_index].name);
@@ -792,8 +776,6 @@ GV_RBACManager *rbac_load(const char *filepath) {
 
     const char *p = data;
 
-    /* We need to keep track of inheritance names and resolve after all roles
-       are parsed, since parent roles may appear after child roles. */
     char *inherit_names[MAX_ROLES];
     memset(inherit_names, 0, sizeof(inherit_names));
 
@@ -841,11 +823,11 @@ GV_RBACManager *rbac_load(const char *filepath) {
 
                     if (strcmp(rkey, "name") == 0) {
                         gv_free(rkey);
-                        gv_free(role_name);  /* free prior value if "name" is duplicated */
+                        gv_free(role_name);
                         role_name = parse_string(&p);
                     } else if (strcmp(rkey, "inherits") == 0) {
                         gv_free(rkey);
-                        gv_free(inherits);   /* free prior value if "inherits" is duplicated */
+                        gv_free(inherits);
                         inherits = parse_string(&p);
                     } else if (strcmp(rkey, "rules") == 0) {
                         gv_free(rkey);
@@ -887,7 +869,7 @@ GV_RBACManager *rbac_load(const char *filepath) {
 
                                 if (strcmp(rrkey, "resource") == 0) {
                                     gv_free(rrkey);
-                                    gv_free(res);  /* free prior value if "resource" is duplicated */
+                                    gv_free(res);
                                     res = parse_string(&p);
                                 } else if (strcmp(rrkey, "permissions") == 0) {
                                     gv_free(rrkey);
@@ -895,7 +877,7 @@ GV_RBACManager *rbac_load(const char *filepath) {
                                     perms = (v >= 0) ? (uint32_t)v : 0;
                                 } else {
                                     gv_free(rrkey);
-                                    gv_free(parse_string(&p));  /* skip + free unknown value (was leaked) */
+                                    gv_free(parse_string(&p));
                                 }
                             }
 
@@ -927,7 +909,6 @@ GV_RBACManager *rbac_load(const char *filepath) {
                     }
                 }
 
-                /* Add role to manager (without lock, we own it exclusively) */
                 if (role_name && mgr->role_count < MAX_ROLES) {
                     size_t ri = mgr->role_count;
                     mgr->roles[ri].name = role_name;
@@ -940,7 +921,6 @@ GV_RBACManager *rbac_load(const char *filepath) {
                     }
                     mgr->roles[ri].rule_count = rule_count;
 
-                    /* Store inheritance name for later resolution */
                     if (inherits && strcmp(inherits, "none") != 0) {
                         inherit_names[ri] = inherits;
                     } else {
@@ -1067,7 +1047,6 @@ GV_RBACManager *rbac_load(const char *filepath) {
         }
     }
 
-    /* Resolve inheritance names to indices */
     for (size_t i = 0; i < mgr->role_count; i++) {
         if (inherit_names[i]) {
             int pidx = find_role_index(mgr, inherit_names[i]);
@@ -1081,7 +1060,6 @@ GV_RBACManager *rbac_load(const char *filepath) {
     return mgr;
 
 fail:
-    /* Clean up inheritance names on failure */
     for (size_t i = 0; i < MAX_ROLES; i++) {
         gv_free(inherit_names[i]);
     }

@@ -59,39 +59,27 @@ struct GV_ReplicationManager {
     GV_Database *db;
     char *node_id;
 
-    /* Role and election */
     GV_ReplicationRole role;
     uint64_t term;
     char *leader_id;
     char *voted_for;
-    uint64_t last_leader_contact;   /* last time a leader heartbeat/WAL was received (sec) */
+    uint64_t last_leader_contact;
 
-    /* Replicas */
     ReplicaEntry replicas[MAX_REPLICAS];
     size_t replica_count;
 
-    /* WAL positions */
     uint64_t wal_position;
     uint64_t commit_position;
     uint64_t bytes_replicated;
 
-    /* Read replica load balancing */
     GV_ReadPolicy read_policy;
     uint64_t max_read_lag;
     GV_Database *follower_dbs[MAX_REPLICAS];
     GV_MemoryLayer *follower_memories[MAX_REPLICAS];
     _Atomic size_t round_robin_next;
 
-    /*
-     * Per-follower in-flight read pin count. Incremented under rwlock by
-     * replication_route_read_locked() just before a follower's GV_Database* is
-     * handed out; decremented by replication_release_read() when the caller is
-     * done. replication_remove_follower() blocks (on pin_cond) until the target
-     * slot's pin reaches 0 before freeing/reusing it, preventing use-after-free.
-     */
     _Atomic int follower_pin[MAX_REPLICAS];
 
-    /* Threads */
     pthread_t replication_thread;
     int running;
     _Atomic int stop_requested;
@@ -101,17 +89,12 @@ struct GV_ReplicationManager {
     pthread_cond_t sync_cond;
     pthread_mutex_t sync_mutex;
 
-    /* Guards follower_pin[] transitions to zero and wakes remove_follower(). */
     pthread_mutex_t pin_mutex;
     pthread_cond_t pin_cond;
 
     GV_ReplTransport *transport;
     int dst_simulation_mode;
 
-    /* Optional Raft consensus driver (opt-in via replication_enable_raft). When
-     * set, leadership/term follow the raft core rather than the ad-hoc election.
-     * Messages between peers are delivered through per-manager inboxes drained on
-     * replication_raft_tick, so a send never re-enters a peer's raft under lock. */
     GV_Raft *raft;
     int raft_self_id;
     GV_ReplicationManager *raft_peers[MAX_REPLICAS];
@@ -119,8 +102,8 @@ struct GV_ReplicationManager {
     size_t raft_peer_count;
     struct RaftInboxMsg *raft_inbox_head;
     struct RaftInboxMsg *raft_inbox_tail;
-    pthread_mutex_t raft_mutex;   /* guards the raft core */
-    pthread_mutex_t raft_inbox_mutex;  /* leaf lock guarding the inbox queue only */
+    pthread_mutex_t raft_mutex;
+    pthread_mutex_t raft_inbox_mutex;
     uint64_t raft_applied_cmds;
 
     LeaderEpoch epochs[REPL_MAX_EPOCHS];
@@ -133,11 +116,10 @@ struct GV_ReplicationManager {
     GV_ReplLog *repl_log;
 };
 
-/* A raft message queued for in-process delivery to a peer manager. */
 typedef struct RaftInboxMsg {
     int from;
     GV_RaftMsg msg;
-    GV_RaftEntry *entries;   /* owned deep copy for AppendEntries */
+    GV_RaftEntry *entries;
     struct RaftInboxMsg *next;
 } RaftInboxMsg;
 
@@ -186,7 +168,6 @@ static void replication_embedded_followers_catch_up_locked(GV_ReplicationManager
     if (mgr->role != GV_REPL_LEADER) return;
     for (size_t i = 0; i < mgr->replica_count; i++) {
         if (!mgr->replicas[i].connected) continue;
-        /* In-process followers with registered DBs catch up instantly. */
         if (mgr->follower_dbs[i] != NULL) {
             mgr->replicas[i].last_wal_position = mgr->wal_position;
             if (mgr->replicas[i].state == GV_REPL_SYNCING) {
@@ -196,35 +177,15 @@ static void replication_embedded_followers_catch_up_locked(GV_ReplicationManager
     }
 }
 
-/*
- * Raft election restriction (safety §5.4.1): a voter grants its vote to a
- * candidate only if the candidate's log is at least as up-to-date as the
- * voter's own. Here the candidate's position is mgr->wal_position and each
- * in-process follower's replicated position is replicas[i].last_wal_position;
- * a follower whose log is ahead of the candidate withholds its vote, which
- * prevents electing a leader that would truncate already-replicated entries.
- * Remote-only replicas (no registered DB) cannot be polled in-process and are
- * not counted. Returns 1 if a quorum of the cluster has granted the vote.
- * Caller must hold mgr->rwlock.
- */
 static int replication_candidate_has_quorum_locked(const GV_ReplicationManager *mgr) {
-    /* A node configured as a remote follower (leader_address set) with no
-     * registered in-process voting followers cannot solicit real votes over
-     * this ad-hoc path - the "quorum" would be a lone self-vote, so it would
-     * promote itself to leader while the real leader is still up, producing
-     * split-brain and divergent WALs. Refuse: safe automatic failover for a
-     * networked topology requires the real consensus path
-     * (replication_enable_raft), which solicits and persists real votes. A
-     * standalone node (no leader_address) and an in-process leader with
-     * registered follower DBs (replica_count > 0) are unaffected. */
     if (mgr->config.leader_address != NULL && mgr->replica_count == 0 && mgr->raft == NULL) {
         return 0;
     }
-    size_t votes = 1; /* self-vote */
+    size_t votes = 1;
     for (size_t i = 0; i < mgr->replica_count; i++) {
         if (mgr->follower_dbs[i] == NULL) continue;
         if (mgr->wal_position >= mgr->replicas[i].last_wal_position) {
-            votes++; /* follower's log is not ahead - it grants the vote */
+            votes++;
         }
     }
     size_t quorum = (mgr->replica_count + 1) / 2 + 1;
@@ -248,8 +209,6 @@ static void *replication_thread_func(void *arg) {
             }
             for (size_t i = 0; i < mgr->replica_count; i++) {
                 if (mgr->replicas[i].connected) {
-                    /* Without a wire protocol, heartbeats only advance time;
-                     * WAL catch-up for connected replicas is done above. */
                     mgr->replicas[i].last_heartbeat = now;
                 }
             }
@@ -409,7 +368,6 @@ void replication_destroy(GV_ReplicationManager *mgr) {
         gv_free(mgr->replicas[i].address);
     }
 
-    /* Tear down the raft driver and drain any undelivered inbox messages. */
     if (mgr->raft) { raft_destroy(mgr->raft); mgr->raft = NULL; }
     {
         RaftInboxMsg *p = mgr->raft_inbox_head;
@@ -469,13 +427,6 @@ int replication_start(GV_ReplicationManager *mgr) {
         return -1;
     }
 
-    /*
-     * Create the worker thread and publish `running` while still holding the
-     * wrlock. This guarantees any thread that observes running==1 also
-     * observes a fully-initialized replication_thread handle, so a concurrent
-     * replication_stop() can never pthread_join() a garbage handle. On create
-     * failure we leave running==0 and bail out.
-     */
     if (pthread_create(&mgr->replication_thread, NULL, replication_thread_func, mgr) != 0) {
         pthread_rwlock_unlock(&mgr->rwlock);
         return -1;
@@ -617,21 +568,6 @@ int replication_add_follower(GV_ReplicationManager *mgr, const char *node_id,
 int replication_remove_follower(GV_ReplicationManager *mgr, const char *node_id) {
     if (!mgr || !node_id) return -1;
 
-    /*
-     * Removal must not free/reuse a slot while a route_read() caller still holds
-     * a borrowed follower handle. We do this in two phases so we never block on
-     * the pin-drain condvar while holding the rwlock (which would deadlock the
-     * readers that need the rwlock to route/finish):
-     *
-     *   Phase 1 (rwlock): locate the slot and mark it disconnected so
-     *       replica_eligible_for_read() rejects it -> no NEW pins can be taken.
-     *   Phase 2 (pin_mutex): wait until the slot's in-flight pin count drains to
-     *       0, signalled by replication_release_read(). Then re-take the rwlock
-     *       to compact the arrays.
-     *
-     * We re-locate the node by id after the wait because the arrays could have
-     * been compacted by a concurrent removal in the interim.
-     */
     for (;;) {
         pthread_rwlock_wrlock(&mgr->rwlock);
 
@@ -649,15 +585,9 @@ int replication_remove_follower(GV_ReplicationManager *mgr, const char *node_id)
             return -1;
         }
 
-        /* Prevent any new pins from being taken on this slot. */
         mgr->replicas[idx].connected = 0;
 
         if (mgr->follower_pin[idx] > 0) {
-            /*
-             * In-flight readers exist. Drop the rwlock (so release_read can run)
-             * and wait for the drain. release_read signals pin_cond under
-             * pin_mutex; we take pin_mutex, re-check under it, then wait.
-             */
             pthread_rwlock_unlock(&mgr->rwlock);
 
             pthread_mutex_lock(&mgr->pin_mutex);
@@ -689,11 +619,9 @@ int replication_remove_follower(GV_ReplicationManager *mgr, const char *node_id)
             }
             pthread_mutex_unlock(&mgr->pin_mutex);
 
-            /* Pins drained; loop to re-acquire the rwlock and re-locate/free. */
             continue;
         }
 
-        /* Pin count is 0 and no new pins possible: safe to free and compact. */
         gv_free(mgr->replicas[idx].node_id);
         gv_free(mgr->replicas[idx].address);
 
@@ -801,10 +729,6 @@ int replication_sync_commit(GV_ReplicationManager *mgr, uint32_t timeout_ms) {
         return 0;
     }
 
-    /* Cluster-majority durability. Cluster size is replica_count + 1 (the leader
-     * already holds the write), so the follower acks needed are majority(N+1) - 1
-     * = (replica_count + 1) / 2 - not a majority of followers alone (which would
-     * require ALL of 2 followers and hang if one is down). */
     size_t required_acks = (mgr->replica_count + 1) / 2;
     if (required_acks == 0) required_acks = 1;
     if (required_acks > mgr->replica_count) {
@@ -846,7 +770,7 @@ int replication_sync_commit(GV_ReplicationManager *mgr, uint32_t timeout_ms) {
     }
     pthread_mutex_unlock(&mgr->sync_mutex);
 
-    return -1;  /* Timeout */
+    return -1;
 }
 
 int64_t replication_get_lag(GV_ReplicationManager *mgr) {
@@ -906,7 +830,7 @@ int replication_wait_sync(GV_ReplicationManager *mgr, size_t max_lag, uint32_t t
     }
     pthread_mutex_unlock(&mgr->sync_mutex);
 
-    return -1;  /* Timeout - not all replicas synced */
+    return -1;
 }
 
 int replication_get_stats(GV_ReplicationManager *mgr, GV_ReplicationStats *stats) {
@@ -1005,7 +929,7 @@ int replication_register_follower_db(GV_ReplicationManager *mgr,
     }
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return -1;  /* Replica not found */
+    return -1;
 }
 
 int replication_register_follower_memory(GV_ReplicationManager *mgr,
@@ -1027,7 +951,6 @@ int replication_register_follower_memory(GV_ReplicationManager *mgr,
     return -1;
 }
 
-/* Check if a replica is eligible for reads (connected, streaming, within lag) */
 static int replica_eligible_for_read(const GV_ReplicationManager *mgr, size_t idx) {
     if (!mgr->replicas[idx].connected) return 0;
     if (mgr->replicas[idx].state != GV_REPL_STREAMING) return 0;
@@ -1047,16 +970,9 @@ static int replica_eligible_for_read(const GV_ReplicationManager *mgr, size_t id
 typedef struct {
     GV_Database *db;
     GV_MemoryLayer *memory;
-    int pinned_slot;   /* Follower slot pinned for this route, or -1 (leader/none). */
+    int pinned_slot;
 } GV_ReadRouteTarget;
 
-/*
- * Select a target under mgr->rwlock (read lock; the counters are atomic). If a follower slot is chosen,
- * its in-flight pin count is incremented before returning; the caller
- * (replication_route_read) is then responsible for pairing that with
- * replication_release_read() once done with the returned handle. When the leader
- * is selected, no pin is taken (pinned_slot == -1).
- */
 static void replication_route_read_locked(GV_ReplicationManager *mgr,
                                               GV_ReadRouteTarget *target) {
     target->db = mgr->db;
@@ -1118,26 +1034,10 @@ static void replication_route_read_locked(GV_ReplicationManager *mgr,
     size_t slot = eligible[chosen];
     target->db = mgr->follower_dbs[slot];
     target->memory = mgr->follower_memories[slot];
-    /* Pin the follower so remove_follower() cannot free it out from under the
-     * caller until replication_release_read() decrements this. */
     atomic_fetch_add(&mgr->follower_pin[slot], 1);
     target->pinned_slot = (int)slot;
 }
 
-/*
- * LIFETIME CONTRACT:
- *
- * When a follower slot is selected, this function PINS it (follower_pin[slot]++
- * under mgr->rwlock) before returning, and the pin is deliberately held past the
- * unlock so the follower stays alive for the caller. The caller MUST balance a
- * non-NULL follower return with replication_release_read(mgr, returned_db) when
- * done; replication_remove_follower() blocks on pin_cond until all pins drain,
- * so it cannot free a follower with a read in flight. Leader targets are not
- * pinned and need no release. (replication_remove_follower() does not itself
- * db_close the follower - the ultimate free is owned externally - but it will
- * not return while pinned, so the drain ordering is enforced here, not by the
- * caller.)
- */
 GV_Database *replication_route_read(GV_ReplicationManager *mgr) {
     if (!mgr) return NULL;
 
@@ -1145,19 +1045,12 @@ GV_Database *replication_route_read(GV_ReplicationManager *mgr) {
     pthread_rwlock_rdlock(&mgr->rwlock);
     replication_route_read_locked(mgr, &target);
     pthread_rwlock_unlock(&mgr->rwlock);
-    /*
-     * If a follower slot was pinned, the pin is intentionally held past the
-     * unlock: it keeps that follower alive for the caller, who MUST call
-     * replication_release_read(mgr, returned_db) when done. Leader targets take
-     * no pin and require no release.
-     */
     return target.db;
 }
 
 int replication_release_read(GV_ReplicationManager *mgr, GV_Database *db) {
     if (!mgr || !db) return -1;
 
-    /* The leader DB is never pinned by route_read; releasing it is a no-op. */
     if (db == mgr->db) return 0;
 
     pthread_rwlock_rdlock(&mgr->rwlock);
@@ -1177,12 +1070,6 @@ int replication_release_read(GV_ReplicationManager *mgr, GV_Database *db) {
     if (now <= 0) return -1;
     now--;
 
-    /*
-     * If this was the last in-flight pin, wake any remove_follower() waiting for
-     * the slot to drain. We take pin_mutex (never while holding the rwlock) so a
-     * concurrent waiter that is between its pin re-check and pthread_cond_wait()
-     * cannot miss this signal. Signalling on every zero-transition is sufficient.
-     */
     if (now == 0) {
         pthread_mutex_lock(&mgr->pin_mutex);
         pthread_cond_broadcast(&mgr->pin_cond);
@@ -1197,16 +1084,6 @@ GV_MemoryLayer *replication_route_read_memory(GV_ReplicationManager *mgr) {
     GV_ReadRouteTarget target;
     pthread_rwlock_rdlock(&mgr->rwlock);
     replication_route_read_locked(mgr, &target);
-    /*
-     * This entry point returns a borrowed memory-layer pointer and has no
-     * paired release in its contract, so we must not leak the pin taken by
-     * route_read_locked(). Drop it here while still holding the rwlock: no
-     * remove_follower() drain can be in progress observing this slot (removal
-     * marks the slot disconnected under the rwlock, which makes it ineligible
-     * for selection above), so undoing the increment under the same lock leaves
-     * the pin count exactly as it was. (The pre-existing lifetime caveat for the
-     * returned memory pointer is unchanged by this fix.)
-     */
     if (target.pinned_slot >= 0) {
         atomic_fetch_sub(&mgr->follower_pin[target.pinned_slot], 1);
     }
@@ -1525,17 +1402,12 @@ void replication_get_positions(const GV_ReplicationManager *mgr,
     pthread_rwlock_unlock((pthread_rwlock_t *)&mgr->rwlock);
 }
 
-/* ---- Raft consensus integration (opt-in) ---------------------------------- */
-
 static GV_ReplicationManager *repl_raft_find_peer(GV_ReplicationManager *mgr, int id) {
     for (size_t i = 0; i < mgr->raft_peer_count; i++)
         if (mgr->raft_peer_ids[i] == id) return mgr->raft_peers[i];
     return NULL;
 }
 
-/* raft send callback (ctx = sending manager): enqueue a deep copy to the peer's
- * inbox under the peer's leaf inbox lock - never the peer's raft lock - so a
- * send can't re-enter or deadlock a peer that is mid-tick. */
 static void repl_raft_send(void *ctx, int to, const GV_RaftMsg *msg) {
     GV_ReplicationManager *mgr = (GV_ReplicationManager *)ctx;
     GV_ReplicationManager *peer = repl_raft_find_peer(mgr, to);
@@ -1556,9 +1428,7 @@ static void repl_raft_send(void *ctx, int to, const GV_RaftMsg *msg) {
             if (msg->entries[i].len) {
                 qm->entries[i].data = gv_alloc(msg->entries[i].len);
                 if (!qm->entries[i].data) {
-                    /* Drop the whole message on OOM rather than enqueue an entry
-                     * with len>0 and data==NULL (which raft_step would memcpy from). */
-                    qm->msg.n_entries = i;   /* only [0,i) were fully copied */
+                    qm->msg.n_entries = i;
                     repl_raft_free_inbox_msg(qm);
                     return;
                 }
@@ -1591,7 +1461,6 @@ static void repl_raft_free_inbox_msg(RaftInboxMsg *qm) {
     gv_free(qm);
 }
 
-/* Reflect raft leadership/term into the replication role. Caller holds raft_mutex. */
 static void repl_raft_sync_role(GV_ReplicationManager *mgr) {
     GV_RaftRole rr = raft_role(mgr->raft);
     uint64_t rterm = raft_current_term(mgr->raft);
@@ -1615,10 +1484,6 @@ int replication_enable_raft(GV_ReplicationManager *mgr, int self_id,
     GV_RaftCallbacks cb; memset(&cb, 0, sizeof(cb));
     cb.send = repl_raft_send; cb.apply = repl_raft_apply; cb.ctx = mgr;
     GV_Raft *r = raft_create(self_id, peer_ids, n_peers, &cfg, &cb);
-    /* Publish mgr->raft under rwlock: the replication worker reads it (the
-     * !mgr->raft election gating) under rwlock, so writing it under raft_mutex
-     * alone would be a torn/racy read. Order raft_mutex -> rwlock matches the
-     * global lock hierarchy. */
     pthread_rwlock_wrlock(&mgr->rwlock);
     mgr->raft = r;
     mgr->raft_self_id = self_id;
@@ -1631,9 +1496,6 @@ int replication_enable_raft(GV_ReplicationManager *mgr, int self_id,
 int replication_register_raft_peer(GV_ReplicationManager *mgr, int peer_id,
                                    GV_ReplicationManager *peer) {
     if (!mgr || !peer) return -1;
-    /* The send callback reads the peer arrays while holding raft_mutex (during a
-     * tick/step); take the same lock here so a late registration can't race a
-     * concurrent send. Registration is still expected to be setup-only. */
     pthread_mutex_lock(&mgr->raft_mutex);
     if (mgr->raft_peer_count >= MAX_REPLICAS) { pthread_mutex_unlock(&mgr->raft_mutex); return -1; }
     mgr->raft_peer_ids[mgr->raft_peer_count] = peer_id;
@@ -1648,7 +1510,6 @@ int replication_raft_tick(GV_ReplicationManager *mgr, uint32_t ms) {
     pthread_mutex_lock(&mgr->raft_mutex);
     if (!mgr->raft) { pthread_mutex_unlock(&mgr->raft_mutex); return -1; }
     raft_tick(mgr->raft, ms);
-    /* Drain the inbox (snapshot under the leaf lock) then step each message. */
     pthread_mutex_lock(&mgr->raft_inbox_mutex);
     RaftInboxMsg *head = mgr->raft_inbox_head;
     mgr->raft_inbox_head = NULL;
@@ -1678,12 +1539,7 @@ void replication_note_leader_heartbeat(GV_ReplicationManager *mgr) {
     if (!mgr) return;
     pthread_rwlock_wrlock(&mgr->rwlock);
     mgr->role = GV_REPL_FOLLOWER;
-    mgr->last_leader_contact = gv_time_now_sec();  /* drives TCP-follower failure detection */
-    /* Refresh the leader replica's heartbeat so the follower election-timeout path
-     * (which keys off leader_id -> replica.last_heartbeat) sees the node as alive.
-     * NOTE: a node started as a follower has leader_id == NULL until a handshake
-     * establishes it; full TCP-follower failure detection additionally needs the
-     * leader's node id carried in the heartbeat (or the Raft core wired in). */
+    mgr->last_leader_contact = gv_time_now_sec();
     if (mgr->leader_id) {
         uint64_t now = gv_time_now_sec();
         for (size_t i = 0; i < mgr->replica_count; i++) {

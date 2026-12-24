@@ -1,11 +1,3 @@
-/*
- * Unit tests for the custom slab allocator (gv_tcalloc). The DB defaults to libc,
- * so these tests force the slab allocator on with gv_tc_set_enabled(1) to exercise
- * the real path in CI: size-class rounding, large (mmap) allocations, realloc
- * growth/shrink with content preservation, calloc zeroing, usable-size reporting,
- * and - critically - that a raw libc pointer handed to gv_tc_free is routed back
- * to libc rather than mishandled (the codebase mixes allocators).
- */
 #include "core/tcalloc.h"
 #include "core/memory.h"
 
@@ -51,13 +43,13 @@ static void test_basic(void) {
 
     CHECK(gv_tc_malloc(0) == NULL, "malloc(0) is NULL");
     CHECK(gv_tc_usable_size(NULL) == 0, "usable_size(NULL) == 0");
-    gv_tc_free(NULL); /* no-op, must not crash */
+    gv_tc_free(NULL);
     CHECK(1, "free(NULL) survives");
 }
 
 static void test_large(void) {
     printf("== large (mmap) allocations ==\n");
-    size_t n = 2 * 1024 * 1024; /* above the small cap -> direct mmap */
+    size_t n = 2 * 1024 * 1024;
     unsigned char *p = (unsigned char *)gv_tc_malloc(n);
     CHECK(p != NULL, "2MB malloc non-NULL");
     CHECK(((uintptr_t)p & 15u) == 0, "2MB 16-byte aligned");
@@ -89,7 +81,6 @@ static void test_realloc(void) {
     size_t n = 50;
     unsigned char *p = (unsigned char *)gv_tc_malloc(n);
     for (size_t i = 0; i < n; i++) p[i] = (unsigned char)(i * 7 + 1);
-    /* Grow across many size classes, then down; verify the prefix each time. */
     int ok = 1;
     for (size_t grow = 64; grow <= 200000; grow = grow * 3 / 2 + 1) {
         unsigned char *np = (unsigned char *)gv_tc_realloc(p, grow);
@@ -103,17 +94,15 @@ static void test_realloc(void) {
     gv_tc_free(p);
 }
 
-/* A raw libc malloc handed to gv_tc_free must go back to libc, not be masked to a
- * bogus slab header. This is the mixed-allocator case the registry guards. */
 static void test_foreign_pointer(void) {
     printf("== foreign (libc) pointer passthrough ==\n");
     void *p = malloc(123);
     CHECK(p != NULL, "libc malloc non-NULL");
-    gv_tc_free(p); /* must route to libc free without crashing */
+    gv_tc_free(p);
     CHECK(1, "gv_tc_free(libc ptr) survives");
 
     void *q = malloc(64);
-    void *r = gv_tc_realloc(q, 4096); /* foreign realloc stays with libc */
+    void *r = gv_tc_realloc(q, 4096);
     CHECK(r != NULL, "gv_tc_realloc(libc ptr) non-NULL");
     free(r);
     CHECK(1, "libc free of realloc result survives");
@@ -146,9 +135,6 @@ static void test_stress(void) {
     CHECK(ok, "400k-op checksum stress clean");
 }
 
-/* gv_aligned_alloc must honour the requested alignment, preserve content across
- * aligned realloc, and survive free; it layers on gv_alloc so it works under both
- * the custom allocator and libc. */
 static void test_aligned(void) {
     printf("== 64-byte aligned alloc/realloc/free ==\n");
     size_t aligns[] = {16, 32, 64, 128, 256, 4096};
@@ -173,14 +159,11 @@ static void test_aligned(void) {
     gv_aligned_free(p);
 
     CHECK(gv_aligned_alloc(16, 24) == NULL, "non-power-of-two alignment -> NULL");
-    gv_aligned_free(NULL); /* no-op */
+    gv_aligned_free(NULL);
     CHECK(1, "aligned_free(NULL) survives");
 }
 
-/* Allocate many same-size objects (several slabs' worth) then free them all, so
- * on thread exit the destructor flushes every object to central and the slabs
- * become fully idle. */
-#define REL_N 70000      /* > 4 slabs of the 64-byte class (~16383 objs/slab) */
+#define REL_N 70000
 static void *release_worker(void *arg) {
     (void)arg;
     void **ptrs = (void **)malloc(REL_N * sizeof(void *));
@@ -197,12 +180,10 @@ static void test_release(void) {
     printf("== slab reclamation (gv_tc_release) ==\n");
     pthread_t th;
     pthread_create(&th, NULL, release_worker, NULL);
-    pthread_join(th, NULL); /* join: destructor flushes the worker's cache to central */
+    pthread_join(th, NULL);
 
     size_t freed = gv_tc_release();
     size_t again = gv_tc_release();
-    /* Reclamation only happens with the slab allocator on; under GV_ALLOC=libc
-     * and the sanitizer/Windows forwarders gv_tc_release is a no-op by design. */
     if (gv_tc_active()) {
         CHECK(freed >= 3u * (1u << 20), "release reclaimed multiple idle slabs");
         CHECK(again == 0, "second release is a no-op (nothing idle)");
@@ -210,8 +191,6 @@ static void test_release(void) {
         CHECK(freed == 0 && again == 0, "release is a no-op on the libc path");
     }
 
-    /* Allocator still correct after reclamation: reuse the address space and
-     * verify content integrity (catches a corrupted central list or stale memo). */
     uint64_t s = 0x9E3779B97F4A7C15ull;
     void *keep[2000];
     for (int i = 0; i < 2000; i++) {
@@ -228,9 +207,7 @@ static void test_release(void) {
     CHECK(ok, "allocations after release are intact");
 }
 
-/* Churn worker that races gv_tc_release: holds a rotating live set so some slabs
- * stay pinned while others go idle, exercising the lock between free and release. */
-static int g_rel_stop; /* read/written atomically: main stops the churn workers */
+static int g_rel_stop;
 static void *churn_worker(void *arg) {
     uint64_t s = 0x1234567u ^ (uint64_t)(uintptr_t)arg;
     void *ring[256] = {0};

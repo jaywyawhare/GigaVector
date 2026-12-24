@@ -170,7 +170,6 @@ class DashboardEndpointTests(unittest.TestCase):
             idle.close()
 
 
-
 class DashboardRestoreTests(unittest.TestCase):
     def test_sql_after_repeated_restores_uses_live_db(self) -> None:
         import os
@@ -201,7 +200,6 @@ class DashboardRestoreTests(unittest.TestCase):
         finally:
             server.stop()
             httpd.db.close()
-
 
 
 class DashboardDefaultsTests(unittest.TestCase):

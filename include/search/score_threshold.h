@@ -8,7 +8,6 @@ extern "C" {
 
 typedef struct GV_Database GV_Database;
 
-/* Search result (matches GV_SearchResult from types.h) */
 typedef struct {
     size_t index;
     float distance;

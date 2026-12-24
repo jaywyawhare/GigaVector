@@ -55,7 +55,7 @@ static int sql_like_match(const char *s, const char *pat)
 
 static int sql_eval_where(const GV_SQLWhere *w, const GV_Vector *vec)
 {
-    if (!w) return 1; /* no WHERE => match all */
+    if (!w) return 1;
 
     switch (w->type) {
     case GV_SQL_WHERE_AND: {
@@ -77,11 +77,10 @@ static int sql_eval_where(const GV_SQLWhere *w, const GV_Vector *vec)
     case GV_SQL_WHERE_CMP: {
         const char *meta_val = vector_get_metadata(vec, w->field);
 
-        /* Presence predicates define their own behaviour when the field is absent. */
         if (w->op == GV_SQL_CMP_IS_NULL)     return meta_val ? 0 : 1;
         if (w->op == GV_SQL_CMP_IS_NOT_NULL) return meta_val ? 1 : 0;
 
-        if (!meta_val) return 0; /* every other predicate fails on an absent field */
+        if (!meta_val) return 0;
 
         if (w->op == GV_SQL_CMP_IN) {
             for (size_t i = 0; i < w->list_count; i++) {
@@ -461,10 +460,6 @@ static int sql_collect_matches(GV_Database *db, const GV_SQLWhere *w, size_t sto
     return rc;
 }
 
-/* Metadata-to-JSON serialiser (lightweight, no dependency on json.h) */
-
-/* Ensure *buf has room for `extra` more bytes; grows via realloc.
- * Returns 1 on success, 0 on OOM (buf is freed on failure by caller). */
 static int sql_json_reserve(char **buf, size_t *cap, size_t len, size_t extra)
 {
     size_t needed = len + extra;
@@ -478,14 +473,11 @@ static int sql_json_reserve(char **buf, size_t *cap, size_t len, size_t extra)
     return 1;
 }
 
-/* Append `s` to the JSON buffer, escaping ", \, and control chars per RFC 8259.
- * Returns 1 on success, 0 on OOM. */
 static int sql_json_append_escaped(char **buf, size_t *cap, size_t *len, const char *s)
 {
     if (!s) return 1;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
         unsigned char c = *p;
-        /* Worst case one input byte expands to 6 output bytes (\u00XX). */
         if (!sql_json_reserve(buf, cap, *len, 6)) return 0;
         switch (c) {
         case '"':  (*buf)[(*len)++] = '\\'; (*buf)[(*len)++] = '"';  break;
@@ -519,7 +511,6 @@ static char *sql_metadata_to_json(const GV_Metadata *meta)
         return s;
     }
 
-    /* Build JSON string incrementally */
     size_t cap = 256;
     size_t len = 0;
     char *buf = (char *)gv_alloc(cap);
@@ -534,7 +525,6 @@ static char *sql_metadata_to_json(const GV_Metadata *meta)
         }
         first = 0;
 
-        /* "key":"value" - key and value escaped for valid JSON. */
         if (!sql_json_reserve(&buf, &cap, len, 1)) { gv_free(buf); return NULL; }
         buf[len++] = '"';
         if (!sql_json_append_escaped(&buf, &cap, &len, m->key)) { gv_free(buf); return NULL; }
@@ -552,8 +542,6 @@ static char *sql_metadata_to_json(const GV_Metadata *meta)
     buf[len] = '\0';
     return buf;
 }
-
-/* Engine internals */
 
 struct GV_SQLEngine {
     GV_Database *db;
@@ -746,14 +734,12 @@ static void sql_apply_row_limit(GV_SQLRow *rows, size_t *count,
                                 const GV_SQLStmt *stmt)
 {
     if (stmt->distinct) return;
-    /* OFFSET: drop the first `offset` rows (GV_SQLRow is POD, so shifting is safe). */
     if (stmt->has_offset && stmt->offset > 0) {
         if (stmt->offset >= *count) { *count = 0; return; }
         size_t remaining = *count - stmt->offset;
         memmove(rows, rows + stmt->offset, remaining * sizeof(GV_SQLRow));
         *count = remaining;
     }
-    /* LIMIT: cap the row count. */
     if (stmt->has_limit && *count > stmt->limit) {
         *count = stmt->limit;
     }
@@ -927,8 +913,6 @@ static int sql_build_select_result(SqlCtx *eng, const GV_SQLStmt *stmt,
     return 0;
 }
 
-/* Executor: SELECT with ANN */
-
 static int sql_dist_row_cmp(const void *a, const void *b)
 {
     const GV_SQLRow *x = (const GV_SQLRow *)a, *y = (const GV_SQLRow *)b;
@@ -1048,8 +1032,6 @@ static int sql_exec_ann(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *resul
     }
 }
 
-/* Executor: SELECT with WHERE (metadata scan, no ANN) */
-
 static int sql_exec_where_scan(SqlCtx *eng, const GV_SQLStmt *stmt,
                                GV_SQLResult *result)
 {
@@ -1080,12 +1062,6 @@ static int sql_exec_where_scan(SqlCtx *eng, const GV_SQLStmt *stmt,
     return rc;
 }
 
-/* Executor: SELECT COUNT(*) */
-
-/* Executor: aggregate projection - COUNT(*) / SUM / MIN / MAX / AVG(column).
- * Produces a single-row, single-column result.  COUNT keeps its historical
- * contract (result->indices[0] holds the count); every aggregate also exposes
- * a formatted value in result->column_values[0]. */
 static int sql_exec_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
@@ -1097,10 +1073,10 @@ static int sql_exec_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult 
         sql_set_error(eng, "Out of memory");
         return -1;
     }
-    size_t matched = 0;     /* rows passing WHERE */
-    size_t numeric_n = 0;   /* rows with a numeric agg_column value */
-    double acc = 0.0;       /* SUM / AVG accumulator */
-    double best = 0.0;      /* MIN / MAX running value */
+    size_t matched = 0;
+    size_t numeric_n = 0;
+    double acc = 0.0;
+    double best = 0.0;
     int have_best = 0;
     int numeric_agg = (stmt->agg_kind != GV_SQL_AGG_COUNT && stmt->agg_kind != GV_SQL_AGG_NONE);
 
@@ -1113,7 +1089,7 @@ static int sql_exec_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult 
             if (sql_get_metadata_value(db, i, stmt->agg_column, vbuf, sizeof(vbuf)) != 0) continue;
             char *endp = NULL;
             double v = gv_strtod_c(vbuf, &endp);
-            if (endp == vbuf) continue; /* non-numeric value: skipped like SQL NULLs */
+            if (endp == vbuf) continue;
             numeric_n++;
             acc += v;
             if (!have_best || (stmt->agg_kind == GV_SQL_AGG_MIN && v < best) ||
@@ -1160,7 +1136,7 @@ static int sql_exec_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult 
         gv_snprintf_c(valbuf, sizeof(valbuf), "%g", dval);
         result->column_values[0] = gv_dup_cstr(valbuf);
     }
-    result->indices[0] = matched; /* COUNT value; row count for other aggregates */
+    result->indices[0] = matched;
     if (!result->column_names[0] || !result->column_values[0]) {
         sql_free_result(result);
         sql_set_error(eng, "Out of memory");
@@ -1169,19 +1145,14 @@ static int sql_exec_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult 
     return 0;
 }
 
-/* Executor: SELECT ... GROUP BY [HAVING].  Scans rows (respecting WHERE),
- * buckets by the concatenated group-key, accumulates each projected aggregate
- * per bucket, then emits one row per surviving group. Plain projected columns
- * take their group's representative-row value. */
 typedef struct {
-    char *key;           /* concatenated group-key */
-    size_t rep;          /* representative (first) row index */
-    size_t count;        /* rows in group (COUNT(*)) */
-    double *acc;         /* per-proj SUM/AVG accumulator */
-    double *best;        /* per-proj MIN/MAX */
-    size_t *numn;        /* per-proj numeric-sample count */
-    int    *have;        /* per-proj MIN/MAX-seen flag */
-    /* HAVING accumulators (independent of projection) */
+    char *key;
+    size_t rep;
+    size_t count;
+    double *acc;
+    double *best;
+    size_t *numn;
+    int    *have;
     double h_acc, h_best; size_t h_numn; int h_have;
 } SqlGroup;
 
@@ -1197,7 +1168,6 @@ static const char *sql_agg_label(GV_SQLAggKind a)
     }
 }
 
-/* Fold one numeric sample into an aggregate accumulator group. */
 static void sql_agg_fold(GV_SQLAggKind a, double v, double *acc, double *best,
                          size_t *numn, int *have)
 {
@@ -1208,7 +1178,6 @@ static void sql_agg_fold(GV_SQLAggKind a, double v, double *acc, double *best,
     }
 }
 
-/* Final scalar value of an aggregate over a group; has_value=0 => SQL NULL. */
 static double sql_agg_finalize(GV_SQLAggKind a, size_t count, double acc, double best,
                                size_t numn, int have, int *has_value)
 {
@@ -1229,7 +1198,7 @@ static int sql_having_pass(const GV_SQLStmt *stmt, const SqlGroup *g)
     int hv = 1;
     double v = sql_agg_finalize(stmt->having_agg, g->count, g->h_acc, g->h_best,
                                 g->h_numn, g->h_have, &hv);
-    if (!hv) return 0;   /* NULL never satisfies a comparison */
+    if (!hv) return 0;
     double t = stmt->having_value;
     switch (stmt->having_op) {
     case GV_SQL_TOK_EQ: return v == t;
@@ -1242,10 +1211,6 @@ static int sql_having_pass(const GV_SQLStmt *stmt, const SqlGroup *g)
     }
 }
 
-/* Executor: SELECT agg1(...), agg2(...), ... with no GROUP BY. Produces a
- * single row holding one column per projected aggregate, computed over all
- * rows passing WHERE. Mixed aggregate/plain projections are rejected by the
- * dispatcher before reaching here, so every projection has agg != NONE. */
 static int sql_exec_multi_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt,
                                     GV_SQLResult *result)
 {
@@ -1283,7 +1248,7 @@ static int sql_exec_multi_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt,
                 continue;
             char *endp = NULL;
             double v = gv_strtod_c(vbuf, &endp);
-            if (endp == vbuf) continue; /* non-numeric: treated as SQL NULL */
+            if (endp == vbuf) continue;
             sql_agg_fold(a, v, &acc[p], &best[p], &numn[p], &have[p]);
         }
     }
@@ -1427,7 +1392,6 @@ static int sql_exec_group_by(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *
         }
         g->count++;
 
-        /* Fold this row into each projected aggregate. */
         for (size_t p = 0; p < pc; p++) {
             if (stmt->proj[p].agg == GV_SQL_AGG_NONE || stmt->proj[p].agg == GV_SQL_AGG_COUNT) continue;
             char vb[512];
@@ -1436,7 +1400,6 @@ static int sql_exec_group_by(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *
             if (ep == vb) continue;
             sql_agg_fold(stmt->proj[p].agg, v, &g->acc[p], &g->best[p], &g->numn[p], &g->have[p]);
         }
-        /* Fold into the HAVING aggregate (if it needs a column). */
         if (stmt->has_having && stmt->having_agg != GV_SQL_AGG_COUNT && stmt->having_column) {
             char vb[512];
             if (sql_get_metadata_value(db, i, stmt->having_column, vb, sizeof(vb)) == 0) {
@@ -1467,13 +1430,11 @@ static int sql_exec_group_by(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *
     }
     gv_free(perm);
     gv_free(reps);
-    /* OFFSET/LIMIT on groups */
     size_t start = 0;
     if (stmt->has_offset && stmt->offset > 0) start = stmt->offset > on ? on : stmt->offset;
     size_t emit = on - start;
     if (stmt->has_limit && emit > stmt->limit) emit = stmt->limit;
 
-    /* Build the result set. */
     memset(result, 0, sizeof(*result));
     result->row_count = emit;
     result->column_count = pc;
@@ -1651,8 +1612,6 @@ static int sql_exec_update(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *re
     return sql_count_result(eng, "updated_count", updated, result);
 }
 
-/* Executor: INSERT */
-
 static int sql_exec_insert(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *result)
 {
     GV_Database *db = eng->db;
@@ -1711,8 +1670,6 @@ static int sql_exec_insert(SqlCtx *eng, const GV_SQLStmt *stmt, GV_SQLResult *re
     return 0;
 }
 
-/* Public API */
-
 GV_SQLEngine *sql_create(void *db)
 {
     if (!db) return NULL;
@@ -1747,7 +1704,6 @@ int sql_execute(GV_SQLEngine *engine, const char *query, GV_SQLResult *result)
     ctx.last_error[0] = '\0';
     SqlCtx *eng = &ctx;
 
-    /* Tokenize */
     GV_SQLTokenBuf tbuf;
     memset(&tbuf, 0, sizeof(tbuf));
     if (sql_tokenize(&tbuf, query) != 0) {
@@ -1757,7 +1713,6 @@ int sql_execute(GV_SQLEngine *engine, const char *query, GV_SQLResult *result)
         return -1;
     }
 
-    /* Parse */
     GV_SQLStmt *stmt = sql_parse(&tbuf);
     if (!stmt) {
         if (tbuf.error[0])
@@ -1769,7 +1724,6 @@ int sql_execute(GV_SQLEngine *engine, const char *query, GV_SQLResult *result)
         return -1;
     }
 
-    /* Check for trailing tokens */
     if (sql_consume_trailing_semicolons(&tbuf) != 0) {
         sql_set_error(eng, "Parse error: unexpected tokens after statement");
         sql_stmt_free(stmt);
@@ -1778,23 +1732,14 @@ int sql_execute(GV_SQLEngine *engine, const char *query, GV_SQLResult *result)
         return -1;
     }
 
-    /* Execute */
     int rc = -1;
     switch (stmt->type) {
     case GV_SQL_STMT_SELECT: {
-        /* A projection mixing aggregate and plain columns is only meaningful with
-         * GROUP BY. Without it, the parser populated neither select_columns nor
-         * agg_kind, so the where-scan path below would silently return raw rows.
-         * Reject it instead of producing a wrong result. */
         int sel_has_agg = 0, sel_has_plain = 0;
         for (size_t i = 0; i < stmt->proj_count; i++) {
             if (stmt->proj[i].agg != GV_SQL_AGG_NONE) sel_has_agg = 1;
             else sel_has_plain = 1;
         }
-        /* Without GROUP BY a multi-column projection sets neither select_columns
-         * nor agg_kind. Mixing aggregate and plain columns is ill-defined and
-         * rejected; multiple aggregates over the whole table are computed by the
-         * dedicated multi-aggregate executor (one row, one column per aggregate). */
         if (stmt->group_by_count == 0 && sel_has_agg && sel_has_plain && stmt->proj_count > 1) {
             sql_set_error(eng, "aggregate and non-aggregate columns cannot be mixed without GROUP BY");
             rc = -1;
@@ -1905,7 +1850,6 @@ int sql_explain(GV_SQLEngine *engine, const char *query, char *plan, size_t plan
     SqlCtx *eng = &ctx;
     plan[0] = '\0';
 
-    /* Tokenize */
     GV_SQLTokenBuf tbuf;
     memset(&tbuf, 0, sizeof(tbuf));
     if (sql_tokenize(&tbuf, query) != 0) {
@@ -1915,7 +1859,6 @@ int sql_explain(GV_SQLEngine *engine, const char *query, char *plan, size_t plan
         return -1;
     }
 
-    /* Parse */
     GV_SQLStmt *stmt = sql_parse(&tbuf);
     if (!stmt) {
         if (tbuf.error[0])
@@ -1951,7 +1894,6 @@ int sql_explain(GV_SQLEngine *engine, const char *query, char *plan, size_t plan
     const char *scan_strategy = where_indexed == 1 ? "METADATA_INDEX" : "FULL_SCAN";
     size_t scan_rows = where_indexed == 1 ? indexed_rows : total_vectors;
 
-    /* Determine index type name */
     const char *index_name;
     switch (index_type) {
     case GV_INDEX_TYPE_KDTREE:  index_name = "KDTREE";  break;

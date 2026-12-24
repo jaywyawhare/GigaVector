@@ -19,22 +19,16 @@ typedef struct {
     size_t num_buckets;
 } GV_DedupHashTable;
 
-/* Internal (full) definition of the opaque GV_DedupIndex */
 struct GV_DedupIndex {
     size_t dimension;              /**< Dimensionality of stored vectors. */
     GV_DedupConfig config;         /**< Copy of the caller's configuration. */
 
-    /* Vector storage (flat, contiguous array) */
     float *vectors;                /**< Flat array: count * dimension floats. */
     size_t count;                  /**< Number of vectors currently stored. */
     size_t capacity;               /**< Number of vectors that can be stored without gv_realloc. */
 
-    /* LSH hyperplanes - single flat allocation:
-     *   hyperplanes[t * hash_bits * dimension + b * dimension + d]
-     * gives the d-th component of the b-th hyperplane for table t. */
     float *hyperplanes;
 
-    /* Per-table hash structures */
     GV_DedupHashTable *tables;     /**< Array of num_hash_tables tables. */
 
     uint32_t *bucket_scratch;
@@ -173,7 +167,6 @@ GV_DedupIndex *dedup_create(size_t dimension, const GV_DedupConfig *config) {
         dedup->config.seed = 42;
     }
 
-    /* Clamp hash_bits to avoid absurd bucket counts (max 24 -> 16M buckets) */
     if (dedup->config.hash_bits > 24) {
         dedup->config.hash_bits = 24;
     }

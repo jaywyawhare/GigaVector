@@ -1,19 +1,3 @@
-/*
- * CBMC harness: exact k-NN is actually exact (src/index/exact_search.c,
- * src/index/flat.c).
- *
- * ANN recall is statistical and not model-checkable -- but EXACT search is
- * different: it has a ground truth, so it can be verified outright. This is
- * also the differential oracle every approximate index is measured against, so
- * a bug here silently corrupts every recall number in the project.
- *
- * Properties: results are sorted by distance ascending, contain no duplicate
- * indices, respect the k bound, and every returned distance really is among the
- * k smallest over the whole candidate set.
-  *
- * CBMC-SOURCES: src/index/exact_search.c src/search/distance.c src/schema/vector.c src/schema/metadata.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 10
-*/
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -54,16 +38,12 @@ int main(void) {
     for (unsigned i = 0; i < N; i++) {
         for (unsigned j = 0; j < DIM; j++) {
             storage[i][j] = nondet_float();
-            /* FINITE, not merely non-NaN. A nondeterministic float ranges over
-             * +/-Infinity too, and inf - inf = NaN -- which makes the
-             * sortedness comparison below vacuously false for reasons that say
-             * nothing about the search. Same trap as harness_distance.c. */
             ASSUME(storage[i][j] > -1.0e18f && storage[i][j] < 1.0e18f);
         }
         memset(&vecs[i], 0, sizeof(vecs[i]));
         vecs[i].data = storage[i];
         vecs[i].dimension = DIM;
-        ptrs[i] = &vecs[i];   /* GV_Vector carries no id; the result does */
+        ptrs[i] = &vecs[i];
     }
 
     float qd[DIM];
@@ -80,38 +60,19 @@ int main(void) {
     int n = exact_knn_search_vectors(ptrs, N, &q, K, res, GV_DISTANCE_EUCLIDEAN);
 
     if (n <= 0) return 0;
-    assert(n <= K);                                       /* respects k */
-    assert((size_t)n <= N);                               /* cannot invent rows */
+    assert(n <= K);
+    assert((size_t)n <= N);
 
-    /* Result ids address real candidates. GV_SearchResult.id is the row id --
-     * GV_Vector itself has no id field, a distinction this project has been
-     * bitten by before. */
     for (int i = 0; i < n; i++)
         assert(res[i].id < N);
 
-    /* Sorted ascending by distance. */
     for (int i = 1; i < n; i++)
         assert(res[i - 1].distance <= res[i].distance);
 
-    /* No duplicate result rows. */
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++)
             assert(res[i].id != res[j].id);
 
-    /* EXACTNESS: no unreturned candidate is closer than the worst returned one.
-     * This is the property that makes exact search usable as a ground-truth
-     * oracle for measuring approximate index recall.
-     *
-     * NOT discharged symbolically. distance_euclidean returns sqrtf(sum), and
-     * CBMC ships no body for sqrtf -- so the implementation's distances are
-     * unconstrained nondeterministic floats while this check recomputes them
-     * with real arithmetic. The two cannot agree, and the resulting failure
-     * says nothing about the implementation.
-     *
-     * The STRUCTURAL properties above (k bound, id range, sortedness, no
-     * duplicates) ARE discharged: they hold whatever values the distance
-     * function returns, because the implementation sorts what it computed.
-     * Exactness is covered concretely by cbmc-smoke and by the index tests. */
 #if !defined(__CPROVER__) && !defined(__CPROVER)
     float worst = res[n - 1].distance;
     for (unsigned c = 0; c < N; c++) {
@@ -124,7 +85,6 @@ int main(void) {
                 float t = storage[c][j] - qd[j];
                 d2 += t * t;
             }
-            /* Compare in the same space the implementation reports. */
             assert(d2 >= worst * worst - 1e-2f);
         }
     }

@@ -120,8 +120,6 @@ class RaftCluster:
         cfg = ffi.new("GV_RaftConfig *")
         lib.raft_config_init(cfg)
         cfg.pre_vote = 0
-        # The model drives message delivery explicitly, so the C send/apply
-        # callbacks are sinks -- we never consume what the implementation emits.
         self._send = ffi.callback("void(void *, int, const GV_RaftMsg *)", lambda c, t, m: None)
         self._apply = ffi.callback("void(void *, uint64_t, const void *, size_t)",
                                    lambda c, i, d, l: None)
@@ -157,7 +155,7 @@ def build_msg(ffi, m):
     msg = ffi.new("GV_RaftMsg *")
     msg.type = MSG_TYPE[m["kind"]]
     msg.term = m["term"]
-    msg.from_ = m["from"] if False else m["from"]  # field is literally `from`
+    msg.from_ = m["from"] if False else m["from"]
     return msg
 
 
@@ -169,7 +167,6 @@ def apply_action(ffi, cluster, action, picks):
         n = unwrap(picks.get("n"))
         if n is None:
             return False
-        # Any tick past election_timeout_max_ms forces become_candidate.
         cluster.lib.raft_tick(cluster.nodes[n], 100000)
         return True
     if action == "heartbeat":

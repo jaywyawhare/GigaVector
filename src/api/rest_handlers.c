@@ -722,7 +722,6 @@ GV_HttpResponse *rest_handle_metrics(const GV_HandlerContext *ctx,
     return response;
 }
 
-/* Extract "txn_id" from a JSON body; sets *body_out (caller frees) or NULL. */
 static const char *txn_id_from_body(const GV_HttpRequest *request, GV_JsonValue **body_out) {
     *body_out = NULL;
     if (request->body && request->body_length > 0) {
@@ -1386,11 +1385,6 @@ GV_HttpResponse *rest_handle_search(const GV_HandlerContext *ctx,
     }
 
     GV_WITH_ARENA(scratch, GV_REST_ARENA_SEED_BYTES) {
-        /* Parse k first, then reserve the arena for BOTH the query and the
-         * result buffer up front. Reserving before any gv_arena_alloc means no
-         * later allocation grows (reallocs) the arena, which would dangle the
-         * `query` pointer we hold across the `results` allocation (CVE-class
-         * use-after-free, reachable via a large k). */
         GV_JsonValue *k_val = gv_json_object_get(body, "k");
         double k_num;
         size_t k = 10;
@@ -1554,9 +1548,6 @@ GV_HttpResponse *rest_handle_search_range(const GV_HandlerContext *ctx,
     }
 
     GV_WITH_ARENA(scratch, GV_REST_ARENA_SEED_BYTES) {
-        /* Parse max_results, then reserve the arena for query+results up front
-         * so the results allocation never reallocs (which would dangle query).
-         * See rest_handle_search for the use-after-free this prevents. */
         GV_JsonValue *max_val = gv_json_object_get(body, "max_results");
         double max_num;
         size_t max_results = 100;
@@ -1695,9 +1686,6 @@ GV_HttpResponse *rest_handle_search_batch(const GV_HandlerContext *ctx,
     GV_WITH_ARENA(scratch, GV_REST_ARENA_SEED_BYTES) {
         size_t total_floats = qcount * database_dimension(ctx->db);
 
-        /* Validate the result count and reserve query+result space up front, so
-         * neither allocation reallocs the arena and dangles the other (the
-         * use-after-free documented in rest_handle_search). */
         size_t total_results;
         if (__builtin_mul_overflow(qcount, k, &total_results) ||
             total_results > (size_t)GV_REST_MAX_K) {
@@ -1856,7 +1844,6 @@ static void rest_job_train_free(void *arg) {
     gv_free(job);
 }
 
-/* POST /ivfdisk/train  body: {"vectors": [[...], [...], ...]} (each of db dimension). */
 GV_HttpResponse *rest_handle_ivfdisk_train(const GV_HandlerContext *ctx,
                                            const GV_HttpRequest *request) {
     if (!ctx || !ctx->db) {
@@ -1941,8 +1928,6 @@ GV_HttpResponse *rest_handle_save(const GV_HandlerContext *ctx,
         req_path = gv_json_get_string_path(body, "filepath");
     }
 
-    /* Path traversal / arbitrary write defense: confine the request-supplied
-     * path under the configured data directory. Deny by default. */
     const char *base_dir = (ctx->config && ctx->config->data_dir)
                                ? ctx->config->data_dir : "./data";
     RestSaveJob *job = (RestSaveJob *)gv_calloc(1, sizeof(*job));
@@ -2050,7 +2035,6 @@ GV_HttpResponse *rest_route(const GV_HandlerContext *ctx,
         url = url_path;
     }
 
-    /* Read-only mode: reject any state-mutating endpoint before dispatch. */
     if (ctx->config && ctx->config->read_only &&
         rest_request_is_mutation(url, request->method)) {
         return rest_response_error(GV_HTTP_403_FORBIDDEN, "read_only",
@@ -2129,8 +2113,6 @@ GV_HttpResponse *rest_route(const GV_HandlerContext *ctx,
                                    "Endpoint not found");
 }
 
-
-/* ── Graph & knowledge-graph endpoints ─────────────────────────────────── */
 
 GV_HttpResponse *rest_handle_graph_stats(const GV_HandlerContext *ctx,
                                          const GV_HttpRequest *request) {

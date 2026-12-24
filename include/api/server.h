@@ -276,22 +276,6 @@ const char *server_error_string(int error);
  */
 void server_config_init(GV_ServerConfig *config);
 
-/* REST API Endpoints (handled internally):
- * GET    /health              - Health check
- * GET    /health/details      - Health with counts
- * GET    /livez, /readyz      - Liveness/readiness probes
- * GET    /jobs/{id}           - Admin job status
- * GET    /stats               - Database statistics
- * POST   /vectors             - Add vector(s)
- * GET    /vectors/{id}        - Get vector by index
- * PUT    /vectors/{id}        - Update vector
- * DELETE /vectors/{id}        - Delete vector
- * POST   /search              - k-NN search
- * POST   /search/range        - Range search
- * POST   /search/batch        - Batch search
- * POST   /compact             - Trigger compaction
- * POST   /save                - Save database to disk */
-
 #ifdef __cplusplus
 }
 #endif

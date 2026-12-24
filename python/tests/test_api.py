@@ -90,14 +90,12 @@ class TestAPI(unittest.TestCase):
     def test_multi_metadata_and_wal_persistence(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "db.bin")
-            # WAL will be auto-created alongside the db file
             with Database.open(db_path, dimension=2, index=IndexType.KDTREE) as db:
                 db.add_vector(
                     [0.1, 0.2], metadata={"tag": "a", "owner": "b", "source": "demo"}
                 )
                 db.save(db_path)
 
-            # Reopen to ensure snapshot + WAL restore
             with Database.open(db_path, dimension=2, index=IndexType.KDTREE) as db:
                 hits = db.search([0.1, 0.2], k=1, distance=DistanceType.EUCLIDEAN)
                 self.assertEqual(len(hits), 1)
@@ -126,10 +124,8 @@ class TestAPI(unittest.TestCase):
             self.assertAlmostEqual(results[1][0].distance, 0.1, places=3)
 
     def test_index_type_smoke(self):
-        # Use dimension 8 so IVFPQ (default m=8) can initialize.
         dim = 8
         vec = [0.5] * dim
-        # For IVFPQ we need a modest dataset; feed a few vectors.
         dataset = [
             [0.5] * dim,
             [0.6] * dim,
@@ -140,13 +136,11 @@ class TestAPI(unittest.TestCase):
             try:
                 db = Database.open(None, dimension=dim, index=index)
             except RuntimeError:
-                # Some builds may omit optional index implementations; skip in that case.
                 self.skipTest(f"{index} not available")
                 continue
             with db:
                 try:
                     if index == IndexType.IVFPQ:
-                        # Train with enough vectors (>= codebook size, default 256).
                         train = [
                             [(i % 10) / 10.0 for _ in range(dim)] for i in range(256)
                         ]
@@ -158,7 +152,6 @@ class TestAPI(unittest.TestCase):
                     continue
                 hits = db.search(vec, k=1, distance=DistanceType.EUCLIDEAN)
                 self.assertEqual(len(hits), 1)
-                # Allow non-zero distance for approximate indexes (IVFPQ).
                 self.assertLess(hits[0].distance, 0.25)
 
     def test_replication_leader_append_wal(self):

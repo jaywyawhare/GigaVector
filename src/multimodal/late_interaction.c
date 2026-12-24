@@ -30,7 +30,7 @@
 #define GV_LI_VERSION      1
 #define GV_LI_INITIAL_DOC_CAPACITY   64
 #define GV_LI_MAX_TOKEN_DIM ((size_t)1 << 16)
-#define GV_LI_INITIAL_POOL_CAPACITY  (64 * 128)  /* tokens */
+#define GV_LI_INITIAL_POOL_CAPACITY  (64 * 128)
 
 /**
  * @brief Per-document metadata stored in a dense array.
@@ -61,13 +61,6 @@ struct GV_LateInteractionIndex {
 
     pthread_rwlock_t rwlock;
 };
-
-/* Max-heap helpers for top-k selection (max-heap on dist, keeps lowest k)
- *
- * For MaxSim scoring, higher is better.  The macro-generated heap keeps the
- * largest dist at the root; when a new candidate's dist is smaller than the
- * root it replaces it, maintaining the top-k highest-scoring entries.
- */
 
 typedef struct {
     float  dist;
@@ -312,8 +305,6 @@ int late_interaction_search(const GV_LateInteractionIndex *index,
         return -1;
     }
 
-    /* Determine candidate pool size.  If the index has fewer active docs
-     * than the configured pool, or k >= pool, skip the first stage. */
     size_t pool_size = index->config.candidate_pool;
     int skip_first_stage = (index->active_docs <= pool_size) || (k >= pool_size);
 
@@ -333,8 +324,6 @@ int late_interaction_search(const GV_LateInteractionIndex *index,
             }
         }
     } else {
-        /* Use a min-heap of size pool_size to keep the top-scoring candidates
-         * by average-embedding dot product. */
         GV_LIHeapItem *stage1_heap = (GV_LIHeapItem *)gv_alloc(
             pool_size * sizeof(GV_LIHeapItem));
         if (!stage1_heap) {
@@ -565,9 +554,6 @@ GV_LateInteractionIndex *late_interaction_load(const char *filepath) {
             }
         }
 
-        /* late_interaction_add_doc acquires wrlock internally.
-         * Since we are the sole owner at this point (just created the index),
-         * this is safe. */
         int rc = late_interaction_add_doc(idx, tokens, (size_t)num_tokens);
         gv_free(tokens);
 

@@ -29,7 +29,7 @@ static uint64_t sc_now_us(void) {
 int gv_db_cursor_open(GV_Database *db, const float *query,
                       size_t page_size, GV_ScrollCursor *out)
 {
-    (void)query; /* reserved for future search-guided cursors */
+    (void)query;
 
     if (db == NULL || out == NULL || page_size == 0) {
         return -1;
@@ -77,9 +77,6 @@ int gv_db_cursor_next(GV_Database *db, GV_ScrollCursor *cursor,
         return 0;
     }
 
-    /* Honour the snapshot horizon captured at open time so that inserts
-     * after cursor creation are not visible.  The current live count may
-     * exceed snapshot_count; we stop at the lower of the two. */
     size_t total = soa->count;
     if (cursor->snapshot_count < (uint64_t)total) {
         total = (size_t)cursor->snapshot_count;
@@ -94,12 +91,11 @@ int gv_db_cursor_next(GV_Database *db, GV_ScrollCursor *cursor,
             continue;
         }
 
-        /* Fill a lightweight result: no heap allocation, caller owns array. */
         out[found].id            = i;
         out[found].distance      = 0.0f;
         out[found].is_sparse     = 0;
         out[found].sparse_vector = NULL;
-        out[found].vector        = NULL; /* Caller may use id to look up data. */
+        out[found].vector        = NULL;
 
         found++;
         i++;

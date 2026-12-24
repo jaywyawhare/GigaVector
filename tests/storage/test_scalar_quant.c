@@ -63,7 +63,6 @@ static int test_scalar_dequantize_roundtrip(void) {
     int rc = scalar_dequantize(sqv, output);
     ASSERT(rc == 0, "dequantize failed");
 
-    /* 8-bit quantization should be reasonably accurate (within ~1% of range) */
     for (size_t i = 0; i < DIM; i++) {
         float diff = fabsf(data[i] - output[i]);
         ASSERT(diff < 0.1f, "dequantized value too far from original");
@@ -74,15 +73,12 @@ static int test_scalar_dequantize_roundtrip(void) {
 }
 
 static int test_scalar_quant_bytes_needed(void) {
-    /* 8-bit: 16 dims -> 16 bytes */
     size_t bytes_8 = scalar_quant_bytes_needed(DIM, 8);
     ASSERT(bytes_8 == DIM, "8-bit 16-dim should need 16 bytes");
 
-    /* 4-bit: 16 dims -> 8 bytes (2 dims per byte) */
     size_t bytes_4 = scalar_quant_bytes_needed(DIM, 4);
     ASSERT(bytes_4 == DIM / 2, "4-bit 16-dim should need 8 bytes");
 
-    /* 16-bit: 16 dims -> 32 bytes */
     size_t bytes_16 = scalar_quant_bytes_needed(DIM, 16);
     ASSERT(bytes_16 == DIM * 2, "16-bit 16-dim should need 32 bytes");
 

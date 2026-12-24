@@ -1,9 +1,3 @@
-/*
- * vlog.c - WiscKey-style append-only value log with garbage collection.
- *
- * See include/storage/vlog.h for the on-disk layout and API contract.
- */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,7 +7,7 @@
 #include "storage/vlog.h"
 #include "core/memory.h"
 #include "core/utils.h"
-#include "core/compat.h"   /* gv_rename_replace (Windows-safe atomic publish) */
+#include "core/compat.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -27,8 +21,7 @@
 #define VLOG_MAGIC       "GVVL"
 #define VLOG_VERSION     1u
 #define VLOG_HEADER_SIZE 16u
-#define VLOG_RECHDR_SIZE 8u   /* [u32 length][u32 crc] */
-/* Sanity cap on a single value to reject corrupt length fields (256 MiB). */
+#define VLOG_RECHDR_SIZE 8u
 #define VLOG_MAX_VALUE   (256u * 1024u * 1024u)
 
 struct GV_VLog {
@@ -98,7 +91,6 @@ static uint32_t vlog_crc(const void *data, size_t len) {
     return gv_crc32_finish(c);
 }
 
-/* Write the 16-byte header at the start of a freshly created file. */
 static int vlog_write_header(FILE *fp) {
     unsigned char hdr[VLOG_HEADER_SIZE];
     memset(hdr, 0, sizeof(hdr));
@@ -109,7 +101,6 @@ static int vlog_write_header(FILE *fp) {
     return fflush(fp) == 0 ? 0 : -1;
 }
 
-/* Validate an existing file's header; returns 0 if valid. */
 static int vlog_check_header(FILE *fp) {
     unsigned char hdr[VLOG_HEADER_SIZE];
     if (vlog_pread_full(fp, hdr, VLOG_HEADER_SIZE, 0) != 0) return -1;
@@ -324,7 +315,6 @@ int vlog_gc(GV_VLog *vl, GV_VLogLiveFn live, void *ctx,
         if (len > VLOG_MAX_VALUE || pos + VLOG_RECHDR_SIZE + len > end) break;
 
         if (live(pos, ctx)) {
-            /* Copy the whole record (header + payload) verbatim to the new log. */
             unsigned char *buf = (unsigned char *)gv_alloc(VLOG_RECHDR_SIZE + len);
             if (!buf) { err = 1; break; }
             memcpy(buf, rh, VLOG_RECHDR_SIZE);
@@ -358,15 +348,11 @@ int vlog_gc(GV_VLog *vl, GV_VLogLiveFn live, void *ctx,
         return -1;
     }
 
-    /* Atomically swap the compacted file in for the old one. fsync the new file's
-     * data before the rename so a crash can't leave a renamed-but-unflushed log
-     * with zero/garbage records where preserved values should be. */
     if (fflush(out) != 0 || vlog_fsync(out) != 0) { fclose(out); remove(tmp_path); gv_free(tmp_path); gv_free(old_arr); gv_free(new_arr); pthread_rwlock_unlock(&vl->lock); return -1; }
     fclose(out);
     fclose(vl->fp);
     if (gv_rename_replace(tmp_path, vl->path) != 0) {
         remove(tmp_path); gv_free(tmp_path);
-        /* Best effort: reopen the original so the handle stays usable. */
         vl->fp = fopen(vl->path, "r+b");
         gv_free(old_arr); gv_free(new_arr);
         pthread_rwlock_unlock(&vl->lock);

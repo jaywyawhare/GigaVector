@@ -1,6 +1,3 @@
-/*
- * test_vlog.c - WiscKey-style value log: append/read, durability, GC, CRC.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +13,6 @@ static int failures = 0;
 
 static char PATH[512];
 
-/* Liveness callback: live if the offset is present in a caller-supplied set. */
 typedef struct { const uint64_t *live; size_t n; } LiveSet;
 static int live_in_set(uint64_t off, void *ctx) {
     LiveSet *s = (LiveSet *)ctx;
@@ -28,7 +24,6 @@ int main(void) {
     gv_test_make_temp_path(PATH, sizeof(PATH), "gv_test_vlog", ".bin");
     remove(PATH);
 
-    /* ---- append + read round-trip (incl. zero-length and large values) ---- */
     GV_VLog *vl = vlog_open(PATH);
     ASSERT(vl != NULL, "vlog_open creates file");
 
@@ -48,7 +43,6 @@ int main(void) {
         ASSERT(len == 0 || memcmp(buf, vals[i], len) == 0, "content matches");
         gv_free(buf);
     }
-    /* A large value to exercise multi-KB records. */
     size_t big = 100000; char *bigbuf = (char *)malloc(big);
     for (size_t i = 0; i < big; i++) bigbuf[i] = (char)(i * 31 + 7);
     uint64_t big_off;
@@ -57,7 +51,6 @@ int main(void) {
     ASSERT(vlog_sync(vl) == 0, "vlog_sync");
     vlog_close(vl);
 
-    /* ---- reopen durability: values survive close/reopen ---- */
     vl = vlog_open(PATH);
     ASSERT(vl != NULL, "reopen existing log");
     ASSERT(vlog_record_count(vl) == 5, "reopened record count == 5 (scan)");
@@ -68,7 +61,6 @@ int main(void) {
         gv_free(buf);
     }
 
-    /* ---- GC compaction: keep only offs[0] and offs[2]; drop the rest ---- */
     uint64_t keep[] = { offs[0], offs[2], big_off };
     LiveSet set = { keep, 3 };
     uint64_t *old_off = NULL, *new_off = NULL; size_t nrem = 0;
@@ -78,11 +70,9 @@ int main(void) {
     ASSERT(vlog_size(vl) < size_before, "log shrank after GC");
     ASSERT(vlog_record_count(vl) == 3, "record count == 3 after GC");
 
-    /* Every surviving record is readable at its NEW offset with identical content. */
     for (size_t i = 0; i < nrem; i++) {
         void *buf = NULL; size_t len = 0;
         ASSERT(vlog_read(vl, new_off[i], &buf, &len) == 0, "read at remapped offset");
-        /* Match old content by comparing against what we appended at old_off[i]. */
         const char *expect = NULL; size_t elen = 0;
         if (old_off[i] == offs[0]) { expect = vals[0]; elen = lens[0]; }
         else if (old_off[i] == offs[2]) { expect = vals[2]; elen = lens[2]; }
@@ -93,16 +83,12 @@ int main(void) {
     gv_free(old_off); gv_free(new_off);
     vlog_close(vl);
 
-    /* ---- reopen after GC still valid ---- */
     vl = vlog_open(PATH);
     ASSERT(vl != NULL && vlog_record_count(vl) == 3, "reopen after GC, 3 records");
     vlog_close(vl);
 
-    /* ---- CRC corruption detection ---- */
     {
-        /* Flip a byte inside the first value's payload region and expect read failure. */
         FILE *f = fopen(PATH, "r+b");
-        /* First record after header: offset 16, header 8 bytes, payload starts at 24. */
         fseek(f, 24, SEEK_SET);
         int c = fgetc(f);
         fseek(f, 24, SEEK_SET);

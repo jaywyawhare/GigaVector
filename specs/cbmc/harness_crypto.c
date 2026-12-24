@@ -1,17 +1,3 @@
-/*
- * CBMC harness: the self-describing ciphertext framing (src/security/crypto.c).
- *
- * MEMORY.md records that the format is self-describing -- a nonce/IV prefix
- * followed by length-framed chunks -- and that crypto_stream was reimplemented
- * around an IV prefix with PKCS7 hold-back. Any parser reading a length field
- * out of attacker-supplied bytes is a CBMC target.
- *
- * Two properties: encrypt->decrypt is the identity, and decrypting arbitrary
- * bytes is memory-safe (it must reject, not overrun).
-  *
- * CBMC-SOURCES: src/security/crypto.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 64
-*/
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -62,19 +48,17 @@ int main(void) {
     unsigned char ct[CT_MAX];
     size_t clen = CT_MAX;
     if (crypto_encrypt(ctx, &key, pt, plen, ct, &clen) == 0) {
-        assert(clen <= CT_MAX);                 /* never writes past the buffer */
+        assert(clen <= CT_MAX);
 
         unsigned char out[CT_MAX];
         size_t olen = CT_MAX;
         if (crypto_decrypt(ctx, &key, ct, clen, out, &olen) == 0) {
-            assert(olen == plen);               /* round-trip length */
+            assert(olen == plen);
             for (size_t i = 0; i < plen; i++)
-                assert(out[i] == pt[i]);        /* ... and content */
+                assert(out[i] == pt[i]);
         }
     }
 
-    /* Decrypting arbitrary bytes must fail safely rather than overrun: the
-     * length prefix is attacker-controlled. */
     unsigned char garbage[PT_MAX];
     for (size_t i = 0; i < PT_MAX; i++) garbage[i] = nondet_uchar();
     unsigned char sink[CT_MAX];

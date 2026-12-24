@@ -359,8 +359,6 @@ GV_KnowledgeGraph *kg_load(const char *path) {
     fclose(fp);
     if (!kg) return NULL;
 
-    /* Crash recovery: replay any WAL left over from mutations after the last
-     * save, then keep it attached for future appends. */
     int had_log = 0;
     if (gdb_wal_replay_attach(kg->g, path, legacy ? kg_legacy_apply_cb : kg_wal_apply_cb,
                               kg, &had_log) != 0) {

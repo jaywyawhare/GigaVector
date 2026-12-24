@@ -174,9 +174,6 @@ int memory_find_similar(GV_MemoryLayer *layer, double threshold,
             }
         }
 
-        /* db_search returns owned result vectors; free them before the
-         * buffer is reused on the next iteration (the inner loop may break
-         * early, so free the full result set unconditionally). */
         for (int j = 0; j < count; j++) {
             if (search_results[j].vector != NULL) {
                 vector_destroy((GV_Vector *)search_results[j].vector);
@@ -225,7 +222,7 @@ char *memory_merge(GV_MemoryLayer *layer, const char *memory_id_1,
         return NULL;
     }
     if (memory_get(layer, memory_id_2, &mem2) != 0) {
-        memory_result_free(&mem1);  /* don't leak the first result on second failure */
+        memory_result_free(&mem1);
         return NULL;
     }
     
@@ -341,7 +338,7 @@ int memory_update_from_new(GV_MemoryLayer *layer,
         return -1;
     }
     if (memory_get(layer, new_memory_id, &new_mem) != 0) {
-        memory_result_free(&existing);  /* don't leak the first result on second failure */
+        memory_result_free(&existing);
         return -1;
     }
     

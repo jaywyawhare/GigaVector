@@ -1,29 +1,3 @@
-/*
- * profile_e2e - granular end-to-end profiler for the GigaVector stack.
- *
- * Walks the same four subsystems as tests/test_e2e.c (vector DB, graph+Cypher,
- * SPLADE learned-sparse, hybrid dense+sparse) but at a configurable scale, and
- * times every sub-operation with a nestable scope profiler that reports, per
- * named scope:
- *
- *   calls | total(ms) | self(ms) | avg(ms) | max(ms) | self% | allocs | net(KB)
- *
- * "self" excludes nested scopes, so the report ranks the true hot spots rather
- * than the outer phase that contains them. Allocation columns come from the
- * gv_alloc choke point (gv_alloc_stats): build the library with
- * -DGV_PROFILE_ALLOC to populate them (the `make profile-e2e` target does).
- *
- * Set GV_PROF_TRACE=path to also emit a chrome://tracing / Perfetto JSON of
- * every scope span.
- *
- * Covers: the vector-DB lifecycle (FLAT), graph+Cypher, SPLADE, hybrid fusion,
- * the full dense index matrix (FLAT/HNSW/KDTREE/LSH/RABITQ + trained
- * IVFFLAT/IVFSQ8/IVFTURBOQUANT/PQ/IVFPQ: train+build+search), every distance
- * metric, persistence (save+reopen), and transactions (commit+rollback).
- *
- * Usage: profile_e2e [N_vectors] [dim] [queries] [N_docs] [text_queries] [idx_N]
- *   defaults: 20000 128 500 3000 500 (idx_N auto = min(N/4, 5000))
- */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,8 +35,6 @@
 #include "storage/database.h"
 #include "storage/transaction.h"
 
-/* ------------------------------------------------------------- scope profiler */
-
 #define PROF_MAX_SCOPES 256
 #define PROF_MAX_DEPTH  32
 #define PROF_MAX_SPANS  (1 << 20)
@@ -70,19 +42,19 @@
 typedef struct {
     const char *name;
     uint64_t    calls;
-    double      total_ms;  /* inclusive */
-    double      self_ms;   /* inclusive minus direct children */
+    double      total_ms;
+    double      self_ms;
     double      min_ms, max_ms;
-    uint64_t    allocs;    /* gv_alloc/calloc calls charged to this scope */
-    long long   net_bytes; /* live-byte delta charged to this scope */
+    uint64_t    allocs;
+    long long   net_bytes;
 } ProfStat;
 
 typedef struct {
-    int      stat;       /* index into g_stats */
+    int      stat;
     double   start_ms;
-    double   child_ms;   /* inclusive time of direct children */
-    GV_AllocStats a0;    /* alloc snapshot at scope entry */
-    double   span_t0;    /* for the chrome trace */
+    double   child_ms;
+    GV_AllocStats a0;
+    double   span_t0;
 } ProfFrame;
 
 typedef struct {
@@ -97,7 +69,7 @@ static ProfFrame g_stack[PROF_MAX_DEPTH];
 static int       g_depth;
 static ProfSpan *g_spans;
 static size_t    g_span_count;
-static double    g_t0_ms; /* program start, so trace timestamps begin near 0 */
+static double    g_t0_ms;
 
 static double now_ms(void) {
     struct timespec ts;
@@ -112,7 +84,7 @@ static int prof_stat_for(const char *name) {
     if (g_stat_count >= PROF_MAX_SCOPES) {
         fprintf(stderr, "profiler: scope table full (%d); raise PROF_MAX_SCOPES\n",
                 PROF_MAX_SCOPES);
-        return PROF_MAX_SCOPES - 1; /* fold extras into the last slot, never OOB */
+        return PROF_MAX_SCOPES - 1;
     }
     int i = g_stat_count++;
     g_stats[i].name = name;
@@ -127,11 +99,11 @@ static void prof_begin(const char *name) {
     f->child_ms = 0.0;
     gv_alloc_stats(&f->a0);
     f->span_t0 = now_ms();
-    f->start_ms = f->span_t0; /* read clock last so setup above is not timed */
+    f->start_ms = f->span_t0;
 }
 
 static void prof_end(void) {
-    double end_ms = now_ms(); /* read clock first */
+    double end_ms = now_ms();
     if (g_depth <= 0) return;
     ProfFrame *f = &g_stack[--g_depth];
     double incl = end_ms - f->start_ms;
@@ -161,8 +133,6 @@ static void prof_end(void) {
     }
 }
 
-/* cleanup attribute closes the scope even on an early return/break inside the
- * body, so prof_end() always pairs with prof_begin(). */
 static inline void prof_scope_end_(int *unused) { (void)unused; prof_end(); }
 #define PROF_SCOPE(name) \
     for (int _p __attribute__((cleanup(prof_scope_end_))) = (prof_begin(name), 0); \
@@ -215,8 +185,6 @@ static void prof_write_trace(const char *path) {
     fclose(f);
     printf("wrote chrome trace: %s (%zu spans)\n", path, g_span_count);
 }
-
-/* ------------------------------------------------------------------ workload */
 
 static uint64_t rng = 0x9E3779B97F4A7C15ULL;
 static uint64_t next_u64(void) {
@@ -297,9 +265,6 @@ static void phase_vector_db(size_t n, size_t dim, size_t queries) {
     }
 }
 
-/* The db CRUD + maintenance surface the search phase doesn't touch (update,
- * delete, metadata-filtered, range-filtered, compact) on an in-memory index, so
- * these paths carry per-scope timing + alloc accounting too. */
 static void phase_db_crud(size_t n, size_t dim, size_t queries) {
     PROF_SCOPE("1c.db_crud") {
         GV_Database *db = db_open(NULL, dim, GV_INDEX_TYPE_FLAT);
@@ -451,12 +416,8 @@ static void phase_hybrid(size_t ndocs, size_t queries) {
     }
 }
 
-/* ---- index matrix: build + search for every reachable dense index --------- */
-
 typedef int (*train_fn)(void *index, const float *data, size_t count);
 
-/* One scoped build+search per index type. Trained types (IVF and PQ) are
- * trained on the first train_n vectors first; incremental types pass NULL. */
 static void profile_one_index(const char *name, int index_type, train_fn train,
                               size_t n, size_t dim, size_t queries, size_t train_n) {
     char sb[64], ss[64], st[64];
@@ -471,7 +432,6 @@ static void profile_one_index(const char *name, int index_type, train_fn train,
     for (size_t i = 0; i < n * dim; i++) data[i] = next_unit();
 
     if (train) {
-        /* interned scope name: the table keys by string identity or value */
         prof_begin(strdup(st));
         if (train(db->hnsw_index, data, train_n < n ? train_n : n) != 0)
             fprintf(stderr, "  %s: train failed\n", name);
@@ -517,12 +477,6 @@ static void phase_index_matrix(size_t n, size_t dim, size_t queries) {
     }
 }
 
-/* ---- HNSW build+search under non-euclidean metrics -----------------------
- * The index matrix builds HNSW under the default (EUCLIDEAN) metric, which
- * takes a different distance-batch path than COSINE/DOT_PRODUCT. Cosine is the
- * dominant embedding metric, so profile its build+search too (and dot) to keep
- * the batched non-euclidean kernels on the measured hot path, not just in unit
- * tests. */
 static void phase_hnsw_metrics(size_t n, size_t dim, size_t queries) {
     PROF_SCOPE("5b.hnsw_metrics") {
         const GV_DistanceType metrics[2] = { GV_DISTANCE_COSINE, GV_DISTANCE_DOT_PRODUCT };
@@ -557,12 +511,6 @@ static void phase_hnsw_metrics(size_t n, size_t dim, size_t queries) {
     }
 }
 
-/* ---- recall quality: ANN indexes vs exact (FLAT) ground truth ------------
- * Speed numbers are meaningless without recall: an index that returns garbage
- * fast is not faster. For each ANN index this builds it alongside an exact
- * FLAT index on the same corpus, runs the same queries through both, and
- * reports recall@k = |ANN top-k ∩ exact top-k| / k averaged over queries.
- * Printed (not a PROF_SCOPE) since it is a quality metric, not a timing. */
 static double recall_vs_flat(GV_Database *flat, GV_Database *ann,
                              const float *queries, size_t nq, size_t dim, size_t k,
                              GV_DistanceType metric) {
@@ -613,8 +561,6 @@ static void phase_recall(size_t n, size_t dim, size_t queries) {
             printf("    %-8s %.3f\n", anns[ai].name, r);
             db_close(ann);
         }
-        /* Cosine HNSW vs exact cosine: validates the batched cosine path finds
-         * the right neighbours, not just that it runs without crashing. */
         if (flat) {
             GV_HNSWConfig cfg = {0};
             cfg.M = 16; cfg.efConstruction = 200; cfg.efSearch = 50;
@@ -632,8 +578,6 @@ static void phase_recall(size_t n, size_t dim, size_t queries) {
         free(qs);
     }
 }
-
-/* ---- distance metrics: same FLAT corpus, each metric ---------------------- */
 
 static void phase_metrics(size_t n, size_t dim, size_t queries) {
     PROF_SCOPE("6.metrics") {
@@ -665,8 +609,6 @@ static void phase_metrics(size_t n, size_t dim, size_t queries) {
     }
 }
 
-/* ---- persistence: save + reopen ------------------------------------------- */
-
 static void phase_persistence(size_t n, size_t dim, size_t queries) {
     PROF_SCOPE("7.persist") {
         char path[512];
@@ -696,8 +638,6 @@ static void phase_persistence(size_t n, size_t dim, size_t queries) {
         remove(path);
     }
 }
-
-/* ---- transactions: commit + rollback -------------------------------------- */
 
 static void phase_transactions(size_t ops, size_t dim) {
     PROF_SCOPE("8.txn") {
@@ -729,8 +669,6 @@ static void phase_transactions(size_t ops, size_t dim) {
         db_close(db);
     }
 }
-
-/* ---- sparse index (raw API: not reachable via dense db_add_vector) -------- */
 
 static void phase_sparse(size_t n, size_t dim, size_t nnz, size_t queries) {
     PROF_SCOPE("9.sparse") {
@@ -769,15 +707,13 @@ static void phase_sparse(size_t n, size_t dim, size_t nnz, size_t queries) {
     }
 }
 
-/* ---- disk-backed indexes (raw API, own on-disk storage) ------------------- */
-
 static void phase_diskann(size_t n, size_t dim, size_t queries) {
     PROF_SCOPE("10.diskann") {
         char path[256];
         snprintf(path, sizeof(path), "/tmp/gv_prof_diskann_%d.dat", (int)getpid());
         GV_DiskANNConfig cfg;
         diskann_config_init(&cfg);
-        cfg.data_path = path; /* DiskANN wants a file path, not a directory */
+        cfg.data_path = path;
         GV_DiskANNIndex *idx = diskann_create(dim, &cfg);
         if (!idx) return;
 
@@ -799,10 +735,6 @@ static void phase_diskann(size_t n, size_t dim, size_t queries) {
     }
 }
 
-/* Full db-layer DiskANN integration (GV_INDEX_TYPE_DISKANN collection): the
- * metric-aware, metadata-filtered, filter-expression, range, update, delete,
- * consolidate, and save + parallel-rebuild-on-reopen paths, each with its own
- * alloc/timing scope. Capped corpus: db adds insert one-at-a-time into the graph. */
 static void phase_diskann_db(size_t n, size_t dim, size_t queries) {
     PROF_SCOPE("10b.diskann_db") {
         size_t dn = n < 1500 ? n : 1500;
@@ -927,9 +859,6 @@ static void phase_ivfdisk(size_t n, size_t dim, size_t queries) {
     }
 }
 
-/* ---- REST server (end-to-end HTTP: parse -> dispatch -> engine -> JSON) --- */
-
-/* Minimal blocking HTTP POST to localhost; reads and discards the response. */
 static int http_post(uint16_t port, const char *path, const char *body) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -947,7 +876,7 @@ static int http_post(uint16_t port, const char *path, const char *body) {
                      path, blen, body);
     if (write(fd, req, (size_t)n) != n) { close(fd); return -1; }
     char buf[4096];
-    while (read(fd, buf, sizeof(buf)) > 0) { /* drain response */ }
+    while (read(fd, buf, sizeof(buf)) > 0) { }
     close(fd);
     return 0;
 }
@@ -970,7 +899,6 @@ static void phase_server(size_t n, size_t dim, size_t queries) {
         if (srv && server_start(srv) == 0) {
             uint16_t port = server_get_port(srv);
 
-            /* Build a JSON search body for this dimension. */
             char body[8192];
             size_t off = (size_t)snprintf(body, sizeof(body), "{\"query\":[");
             for (size_t d = 0; d < dim && off + 24 < sizeof(body); d++)
@@ -995,14 +923,11 @@ static void phase_server(size_t n, size_t dim, size_t queries) {
     }
 }
 
-/* ---- replication: durable Raft log + in-process WAL transport ------------- */
-
 static void phase_replication(size_t ops, size_t rec_len) {
     PROF_SCOPE("13.replication") {
         uint8_t *rec = (uint8_t *)malloc(rec_len);
         memset(rec, 0xAB, rec_len);
 
-        /* Durable Raft log append (the replication durability hot path). */
         char path[256];
         snprintf(path, sizeof(path), "/tmp/gv_prof_raft_%d.log", (int)getpid());
         GV_RaftLog *log = raft_log_open(path);
@@ -1015,8 +940,6 @@ static void phase_replication(size_t ops, size_t rec_len) {
             remove(path);
         }
 
-        /* In-process WAL replication transport (no network): enqueue to a
-         * follower, then deliver each message. */
         GV_ReplSim *sim = repl_sim_create(42);
         if (sim) {
             const char *follower = "follower-1";
@@ -1029,7 +952,7 @@ static void phase_replication(size_t ops, size_t rec_len) {
                 uint8_t *out;
                 size_t olen;
                 while (repl_sim_deliver_wal(sim, follower, &idx, &out, &olen) == 0)
-                    gv_free(out); /* deliver transfers record ownership */
+                    gv_free(out);
             }
             repl_sim_destroy(sim);
         }
@@ -1037,14 +960,6 @@ static void phase_replication(size_t ops, size_t rec_len) {
     }
 }
 
-/* ---- gRPC: in-process request dispatch (no HTTP/2 socket transport) -------
- *
- * grpc_fuzz_dispatch_message drives the full server-side request path -
- * dispatch -> protobuf-style payload decode -> engine op -> response encode ->
- * send_message framing to a real fd - bypassing only the TCP/recv_message
- * ingress (which is the kernel's job, not ours). The response fd is one end of
- * a socketpair, drained after each call so send_message never blocks. This is
- * the same harness the grpc fuzzer uses, so it exercises the real code path. */
 static void phase_grpc(size_t n, size_t dim, size_t queries) {
     PROF_SCOPE("14.grpc") {
         GV_Database *db = db_open(NULL, dim, GV_INDEX_TYPE_FLAT);
@@ -1060,8 +975,6 @@ static void phase_grpc(size_t n, size_t dim, size_t queries) {
         GV_GrpcServer *srv = grpc_create(db, &cfg);
         int fds[2] = {-1, -1};
         if (srv && socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0) {
-            /* Encode a SEARCH request payload once (same wire layout a client
-             * sends): [dim u32][k u32][distance u32][dim * float32]. */
             size_t pbuf_sz = 12 + dim * sizeof(float);
             uint8_t *pbuf = (uint8_t *)malloc(pbuf_sz);
             uint8_t drain[4096];
@@ -1085,8 +998,6 @@ static void phase_grpc(size_t n, size_t dim, size_t queries) {
                 }
             }
 
-            /* Cheap framing-only ops (health/stats): isolate the dispatch +
-             * encode + send cost from the engine search cost above. */
             PROF_SCOPE("grpc/health_dispatch") {
                 for (size_t q = 0; q < queries; q++) {
                     GV_GrpcMessage msg;
@@ -1108,8 +1019,6 @@ static void phase_grpc(size_t n, size_t dim, size_t queries) {
     }
 }
 
-/* A/B testing: shadow a second index type behind a traffic split and route
- * searches through it, timing populate/start/routed-search/report/stop. */
 static void phase_ab_test(size_t n, size_t dim, size_t queries) {
     PROF_SCOPE("15.ab_test") {
         GV_Database *db = db_open(NULL, dim, GV_INDEX_TYPE_FLAT);
@@ -1159,8 +1068,6 @@ int main(int argc, char **argv) {
            n_vec, dim, queries, n_docs, q_text);
     printf("  alloc tracking: %s\n", gv_alloc_stats_enabled() ? "on" : "off");
 
-    /* The index matrix builds 10 indexes (HNSW build is superlinear), so scale
-     * it down from the search corpus unless overridden. */
     size_t idx_n = argc > 6 ? strtoul(argv[6], NULL, 10) : (n_vec / 4 < 5000 ? n_vec / 4 : 5000);
     if (idx_n < 512) idx_n = 512;
 
@@ -1188,8 +1095,6 @@ int main(int argc, char **argv) {
 
     prof_report();
 
-    /* Process-wide allocator totals from the gv_alloc choke point: the whole-run
-     * view behind the per-scope alloc/net-KB columns. */
     GV_AllocStats atot;
     gv_alloc_stats(&atot);
     if (gv_alloc_stats_enabled()) {

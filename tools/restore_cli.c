@@ -102,14 +102,12 @@ int main(int argc, char *argv[]) {
         printf("\n");
     }
 
-    /* Configure restore options */
     GV_RestoreOptions options;
     restore_options_init(&options);
     options.overwrite = force;
     options.verify_checksum = !no_verify;
     options.decryption_key = decrypt_key;
 
-    /* Restore backup */
     GV_BackupResult *result = backup_restore(
         source, dest, &options,
         verbose ? progress_callback : NULL,

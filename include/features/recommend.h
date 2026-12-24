@@ -9,11 +9,11 @@ extern "C" {
 typedef struct GV_Database GV_Database;
 
 typedef struct {
-    float positive_weight;     /* Weight for positive examples (default: 1.0) */
-    float negative_weight;     /* Weight for negative examples (default: 0.5) */
-    int distance_type;         /* Distance metric (default: GV_DISTANCE_COSINE) */
-    size_t oversample;         /* Oversample factor for filtering (default: 2) */
-    int exclude_input;         /* Exclude input vectors from results (default: 1) */
+    float positive_weight;
+    float negative_weight;
+    int distance_type;
+    size_t oversample;
+    int exclude_input;
 } GV_RecommendConfig;
 
 typedef struct {

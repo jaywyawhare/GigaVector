@@ -702,7 +702,7 @@ static int db_compact_wal(GV_Database *db) {
 
 int db_value_store_enable(GV_Database *db, const char *path) {
     if (!db || !path) return -1;
-    if (db->value_store) return 0; /* already enabled */
+    if (db->value_store) return 0;
     db->value_store = value_store_open(path);
     return db->value_store ? 0 : -1;
 }
@@ -755,7 +755,6 @@ int db_compact(GV_Database *db) {
         ivfdisk_maintenance_run((GV_IVFDiskIndex *)db->hnsw_index, &mcfg, NULL);
     }
 
-    /* Scrub tombstoned ids from the Vamana adjacency lists under churn. */
     if (db->index_type == GV_INDEX_TYPE_DISKANN && db->hnsw_index != NULL) {
         diskann_consolidate((GV_DiskANNIndex *)db->hnsw_index);
     }
@@ -800,7 +799,7 @@ int db_start_background_compaction(GV_Database *db) {
 
     if (db->compaction_running) {
         pthread_mutex_unlock(&db->compaction_mutex);
-        return 0; /* Already running */
+        return 0;
     }
 
     db->compaction_running = 1;
@@ -842,7 +841,7 @@ void db_set_compaction_interval(GV_Database *db, size_t interval_sec) {
     }
     pthread_mutex_lock(&db->compaction_mutex);
     db->compaction_interval_sec = interval_sec;
-    pthread_cond_signal(&db->compaction_cond); /* Wake up thread to check new interval */
+    pthread_cond_signal(&db->compaction_cond);
     pthread_mutex_unlock(&db->compaction_mutex);
 }
 

@@ -1,4 +1,3 @@
-/* OPQ rotation: orthonormality, PQ distortion reduction, and save/load. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -12,7 +11,6 @@ static int failures = 0;
 #define ASSERT(c, m) do { if (!(c)) { printf("FAIL: %s\n", (m)); failures++; } \
                           else { printf("ok: %s\n", (m)); } } while (0)
 
-/* Anisotropic + correlated data: variance concentrated in a few latent directions. */
 static float *make_data(size_t N, size_t D) {
     float *data = (float *)malloc(N * D * sizeof(float));
     for (size_t i = 0; i < N; i++) {
@@ -31,7 +29,6 @@ int main(void) {
     const size_t N = 4000, D = 32, M = 8;
     float *data = make_data(N, D);
 
-    /* rotation is orthonormal -> distance preserving */
     GV_OPQ *o = opq_train(D, M, data, N);
     ASSERT(o != NULL, "opq_train");
     float x[32], y[32];
@@ -41,7 +38,6 @@ int main(void) {
     ASSERT(fabs(ny / nx - 1.0) < 1e-3, "rotation preserves norm (orthonormal)");
     opq_free(o);
 
-    /* OPQ lowers PQ reconstruction error vs plain PQ */
     GV_PQConfig base = {.m = M, .nbits = 8, .train_iters = 15, .use_opq = 0};
     GV_PQConfig withopq = base; withopq.use_opq = 1;
     void *pb = pq_create(D, &base), *po = pq_create(D, &withopq);
@@ -54,7 +50,6 @@ int main(void) {
     printf("PQ reconstruction error: base=%.5f OPQ=%.5f\n", eb, eo);
     ASSERT(eo < eb, "OPQ reduces PQ distortion");
 
-    /* save/load round-trips the rotation (reconstruction error unchanged) */
     char opq_path[512];
     gv_test_make_temp_path(opq_path, sizeof(opq_path), "gv_opq", ".bin");
     FILE *f = fopen(opq_path, "wb"); ASSERT(pq_save(po, f, 1) == 0, "save"); fclose(f);

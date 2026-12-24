@@ -67,8 +67,6 @@ class WalRig:
         self.wal = None
         self.header_len = None
         self.record_len = None
-        # Fixed payload: every insert record is byte-identical, so file offsets
-        # are header_len + k * record_len.
         self.payload = [0.25, -0.5, 2.0, 0.0]
 
     def _open(self, may_refuse=False):
@@ -120,7 +118,6 @@ class WalRig:
     def sync_now(self):
         if self.wal is None:
             return
-        # Forces fflush+fsync of everything pending (wal.c:55).
         self.lib.wal_set_sync_interval(self.wal, 1)
 
     def process_crash(self):
@@ -139,7 +136,6 @@ class WalRig:
         self._open()
 
     def tear_tail(self, n_durable):
-        # Model keeps the torn record in `durable`; replay drops exactly it.
         target = self.header_len + max(n_durable - 1, 0) * self.record_len \
             + self.record_len // 2
         refused = self.wal is None
@@ -202,7 +198,7 @@ def apply_action(rig, action, pre, picks):
         rig.corrupt_middle()
         return True
     if action == "replay":
-        return True  # compared by the caller, nothing to drive
+        return True
     return False
 
 
@@ -251,8 +247,6 @@ def replay(path, strict=True):
                 post = strip_module_prefix(trace[i])
                 action = actions[i] or "?"
                 if i == 1:
-                    # Probe file layout, then open the real WAL, before
-                    # driving anything.
                     rig._measure_header_and_record()
                     rig._open()
                 if not apply_action(rig, action, pre, {}):

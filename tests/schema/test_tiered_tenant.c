@@ -93,7 +93,7 @@ static int test_promote(void) {
 static int test_record_usage_and_auto_promote(void) {
     GV_TieredTenantConfig cfg;
     tiered_config_init(&cfg);
-    cfg.thresholds.shared_max_vectors = 5; /* low threshold for testing */
+    cfg.thresholds.shared_max_vectors = 5;
     cfg.auto_promote = 1;
 
     GV_TieredManager *mgr = tiered_create(&cfg);
@@ -108,7 +108,6 @@ static int test_record_usage_and_auto_promote(void) {
     GV_TenantInfo info;
     memset(&info, 0, sizeof(info));
     ASSERT(tiered_get_info(mgr, "burst", &info) == 0, "get_info");
-    /* With 10 vectors exceeding shared_max_vectors=5, expect promotion */
     ASSERT(info.tier >= GV_TIER_DEDICATED,
            "tenant exceeding shared threshold should be promoted");
 

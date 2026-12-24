@@ -10,7 +10,6 @@
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
-/* MIG_INDEX_* type tags (mirrors the GV_IndexType enum values). */
 #define T_SPARSE  3
 #define T_IVFDISK 11
 
@@ -71,19 +70,15 @@ static int test_migration_take_index(void) {
     void *idx = migration_take_index(mig);
     ASSERT(idx != NULL, "take_index should return non-NULL after completion");
 
-    /* Taking again should return NULL (ownership transferred) */
     void *idx2 = migration_take_index(mig);
     ASSERT(idx2 == NULL, "second take_index should return NULL");
 
-    /* type 0 == MIG_INDEX_KDTREE: the taken index is a GV_SoAStorage that owns
-     * internal arrays, so it must be released with soa_storage_destroy(). */
     soa_storage_destroy((GV_SoAStorage *)idx);
     migration_destroy(mig);
     return 0;
 }
 
 static int test_migration_cancel(void) {
-    /* Create larger data set to give cancel a chance */
     size_t count = 100;
     float *data = (float *)gv_alloc(count * 4 * sizeof(float));
     ASSERT(data != NULL, "gv_alloc data");
@@ -95,13 +90,10 @@ static int test_migration_cancel(void) {
     ASSERT(mig != NULL, "start migration");
 
     int rc = migration_cancel(mig);
-    /* Cancel may succeed or fail if migration already completed */
     (void)rc;
 
     GV_MigrationInfo info;
     migration_get_info(mig, &info);
-    /* After cancel, status could be CANCELLED, COMPLETED (finished before cancel),
-       RUNNING (cancel not yet processed), or PENDING. All are valid. */
     ASSERT(info.status >= GV_MIGRATION_PENDING && info.status <= GV_MIGRATION_CANCELLED,
            "status should be a valid migration state");
 
@@ -130,8 +122,6 @@ static int test_migration_progress(void) {
     return 0;
 }
 
-/* Migration to a SPARSE index: dense vectors convert to their non-zero
- * (index, value) components and the taken index is a GV_SparseIndex. */
 static int test_migration_to_sparse(void) {
     const size_t dim = 4, n = 6;
     float data[24] = {
@@ -140,7 +130,7 @@ static int test_migration_to_sparse(void) {
         0.0f, 0.0f, 3.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 4.0f,
         0.0f, 5.0f, 6.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 0.0f, /* all-zero -> empty sparse vector */
+        0.0f, 0.0f, 0.0f, 0.0f,
     };
     GV_Migration *mig = migration_start(data, n, dim, T_SPARSE, NULL);
     ASSERT(mig != NULL, "start SPARSE migration");
@@ -158,8 +148,6 @@ static int test_migration_to_sparse(void) {
     return 0;
 }
 
-/* Migration to an IVFDISK index: on-disk index built under a temp data_dir
- * passed via the config. The taken index is a GV_IVFDiskIndex. */
 static int test_migration_to_ivfdisk(void) {
     const size_t dim = 4, n = 16;
     float data[64];

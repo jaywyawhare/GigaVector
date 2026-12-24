@@ -46,9 +46,6 @@ GV_CypherVecDistType cypher_parse_vecdist_type(const char *s) {
     return GV_VECDIST_L2;
 }
 
-/* Parse a comma-separated float vector string into a float array.
- * Returns the number of floats parsed, or 0 on error.
- * Caller must free *out with gv_free(). */
 static size_t parse_float_vector(const char *s, float **out) {
     *out = NULL;
     if (!s || !*s) return 0;
@@ -57,8 +54,6 @@ static size_t parse_float_vector(const char *s, float **out) {
     if (!v) return 0;
     const char *p = s;
     while (*p) {
-        /* Skip any separators (whitespace, commas, and [] / () brackets) up to
-         * the start of the next number so "[1, 0, 0]" parses like "1 0 0". */
         while (*p && !((*p >= '0' && *p <= '9') || *p == '-' || *p == '+' || *p == '.')) p++;
         if (!*p) break;
         char *end;
@@ -78,11 +73,6 @@ static size_t parse_float_vector(const char *s, float **out) {
     return n;
 }
 
-/* Internal function called by cypher.c OPD_FUNC handler for vector_distance.
- * `stored_str` is the comma-separated stored vector property value.
- * `query_str` is the comma-separated query vector (from $param or literal).
- * `metric` is the distance metric string (NULL or empty for L2 default).
- * Returns a heap-allocated string representation of the distance float. */
 char *cypher_eval_vector_distance(const char *stored_str, const char *query_str,
                                   const char *metric) {
     if (!stored_str || !query_str) return gv_dup_cstr("");
@@ -98,7 +88,6 @@ char *cypher_eval_vector_distance(const char *stored_str, const char *query_str,
     int rc = cypher_vector_distance(stored_vec, sd, query_vec, qd, type, &dist);
     gv_free(stored_vec); gv_free(query_vec);
     if (rc != 0) return gv_dup_cstr("");
-    /* Use %g for compact representation (matches cypher.c fmt_num style) */
     char buf[48];
     if (dist < 1e15f && dist > -1e15f && dist == (float)(long long)dist)
         snprintf(buf, sizeof(buf), "%lld", (long long)dist);

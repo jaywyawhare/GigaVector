@@ -1,8 +1,3 @@
-/*
- * Allocator model for CBMC harnesses. List this file in CBMC-SOURCES instead of
- * src/core/memory.c, whose gv_tcalloc slab internals make harnesses intractable.
- * CBMC models malloc/free precisely, including the NULL path.
- */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

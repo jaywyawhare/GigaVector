@@ -26,7 +26,7 @@
 #define INF_DEFAULT_DIMENSION     1536
 #define INF_GOOGLE_DIMENSION      768
 #define INF_DEFAULT_CACHE_SIZE    10000
-#define INF_DEFAULT_DISTANCE_TYPE 1       /* GV_DISTANCE_COSINE */
+#define INF_DEFAULT_DISTANCE_TYPE 1
 
 /** Reserved metadata key for the original text. */
 #define INF_META_KEY_TEXT          "_text"

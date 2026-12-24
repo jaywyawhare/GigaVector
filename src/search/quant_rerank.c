@@ -39,7 +39,7 @@ void quant_rerank_config_init(GV_QuantRerankConfig *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
     cfg->oversample_factor = GV_QUANT_RERANK_DEFAULT_OVERSAMPLE;
-    cfg->distance_type     = GV_DISTANCE_EUCLIDEAN; /* 0 */
+    cfg->distance_type     = GV_DISTANCE_EUCLIDEAN;
 }
 
 /** @brief Stage-1 candidate count: oversample * k with an overflow guard. */

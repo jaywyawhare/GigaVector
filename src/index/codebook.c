@@ -84,8 +84,6 @@ int codebook_decode(const GV_Codebook *cb, const uint8_t *codes,
     if (!cb->trained) return -1;
 
     for (size_t mi = 0; mi < cb->m; mi++) {
-        /* Guard against an out-of-range code (nbits<8 with corrupt/external
-         * input) that would index past the sub-codebook. */
         size_t code = codes[mi] < cb->ksub ? codes[mi] : 0;
         const float *centroid =
             &cb->centroids[mi * cb->ksub * cb->dsub + code * cb->dsub];

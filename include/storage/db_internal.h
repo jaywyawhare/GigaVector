@@ -1,16 +1,12 @@
 #ifndef GIGAVECTOR_STORAGE_DB_INTERNAL_H
 #define GIGAVECTOR_STORAGE_DB_INTERNAL_H
 
-/* Internal cross-module helpers shared between db_*.c translation units.
-   Not part of the public API. */
-
 #include "storage/database.h"
 #include <stdint.h>
 #include "admin/cdc.h"
 #include "admin/webhook.h"
 #include "core/id_bitmap.h"
 
-/* db_stats.c */
 size_t db_estimate_vector_memory(size_t dimension);
 void   db_update_memory_usage(GV_Database *db);
 uint64_t db_get_time_us(void);
@@ -23,7 +19,6 @@ void db_stats_init(GV_Database *db);
 /** Free the latency histograms (db close / open failure). */
 void db_stats_fini(GV_Database *db);
 
-/* db_resource.c */
 int  db_check_resource_limits(GV_Database *db, size_t additional_vectors,
                                size_t additional_memory);
 void db_increment_concurrent_ops(GV_Database *db);
@@ -33,7 +28,6 @@ int  db_try_begin_op(GV_Database *db);
 /** Check max_vectors/max_memory for @p additional_vectors; caller holds the write lock. */
 int  db_check_capacity_locked(GV_Database *db, size_t additional_vectors);
 
-/* db_core (database.c) <-> db_io.c / db_maintenance.c */
 void db_refresh_count(GV_Database *db);
 int  db_save_locked(const GV_Database *db, const char *filepath);
 

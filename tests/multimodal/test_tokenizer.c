@@ -72,7 +72,6 @@ static int test_standard_tokenizer_stopwords(void) {
     GV_TokenList list = {0};
     int rc = tokenizer_tokenize(tok, text, strlen(text), &list);
     ASSERT(rc == 0, "tokenize should succeed");
-    /* "the", "is", "on" are stopwords - should be removed */
     for (size_t i = 0; i < list.count; i++) {
         ASSERT(strcmp(list.tokens[i].text, "the") != 0, "stopword 'the' removed");
         ASSERT(strcmp(list.tokens[i].text, "is") != 0, "stopword 'is' removed");
@@ -126,7 +125,6 @@ static int test_token_length_filter(void) {
     GV_TokenList list = {0};
     tokenizer_tokenize(tok, text, strlen(text), &list);
 
-    /* Only "dddd" (4) and "eeeee" (5) should survive */
     ASSERT(list.count == 2, "should have 2 tokens within [4,5] length");
     ASSERT(strcmp(list.tokens[0].text, "dddd") == 0, "first survivor");
     ASSERT(strcmp(list.tokens[1].text, "eeeee") == 0, "second survivor");

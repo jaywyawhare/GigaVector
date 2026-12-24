@@ -374,7 +374,7 @@ int tiered_check_promote(GV_TieredManager *mgr) {
                         e->tier = GV_TIER_DEDICATED;
                         e->last_active = now;
                         promoted++;
-                        continue;  /* Skip demotion check for just-promoted */
+                        continue;
                     }
                 }
                 if (e->tier == GV_TIER_DEDICATED) {
@@ -393,8 +393,6 @@ int tiered_check_promote(GV_TieredManager *mgr) {
                                              ? (now - e->last_active) : 0;
 
                 if (e->tier == GV_TIER_DEDICATED) {
-                    /* Demote to shared if below 50% of shared thresholds
-                       for DEMOTE_DAYS. */
                     size_t vec_thresh = (size_t)((double)th->shared_max_vectors * DEMOTE_RATIO);
                     size_t mem_thresh = (size_t)((double)shared_max_mem_bytes * DEMOTE_RATIO);
 
@@ -406,8 +404,6 @@ int tiered_check_promote(GV_TieredManager *mgr) {
                         promoted++;
                     }
                 } else if (e->tier == GV_TIER_PREMIUM) {
-                    /* Demote to dedicated if below 50% of dedicated thresholds
-                       for DEMOTE_DAYS. */
                     size_t vec_thresh = (size_t)((double)th->dedicated_max_vectors * DEMOTE_RATIO);
                     size_t mem_thresh = (size_t)((double)dedicated_max_mem_bytes * DEMOTE_RATIO);
 
@@ -471,7 +467,6 @@ typedef struct {
     char     magic[TIERED_MAGIC_LEN];
     uint32_t version;
     uint32_t tenant_count;
-    /* Followed by GV_TieredTenantConfig, then tenant_count TenantRecords */
 } TieredFileHeader;
 
 /**
@@ -486,20 +481,11 @@ typedef struct {
     uint64_t last_active;
 } TenantRecord;
 
-/*
- * Struct serialization is done field-by-field with the portable little-endian
- * helpers in core/utils.h. The original code used raw fwrite(&struct) which
- * embedded compiler padding bytes; to keep the on-disk layout byte-identical to
- * the previous native x86-64 format, the padding bytes (always zero, since the
- * structs were memset to 0 before writing) are reproduced explicitly via
- * zero-filled write_bytes/read_bytes calls at the same offsets.
- */
 static const uint8_t TIERED_ZERO_PAD[8] = {0};
 
-/* TieredFileHeader on disk: magic[6], pad[2], version u32, tenant_count u32. */
 static int write_tiered_header(FILE *fp, uint32_t version, uint32_t tenant_count) {
     if (write_bytes(fp, TIERED_MAGIC, TIERED_MAGIC_LEN) != 0) return -1;
-    if (write_bytes(fp, TIERED_ZERO_PAD, 2) != 0) return -1;  /* alignment padding */
+    if (write_bytes(fp, TIERED_ZERO_PAD, 2) != 0) return -1;
     if (write_u32(fp, version) != 0) return -1;
     if (write_u32(fp, tenant_count) != 0) return -1;
     return 0;
@@ -509,13 +495,12 @@ static int read_tiered_header(FILE *fp, char magic_out[TIERED_MAGIC_LEN],
                               uint32_t *version, uint32_t *tenant_count) {
     uint8_t pad[2];
     if (read_bytes(fp, magic_out, TIERED_MAGIC_LEN) != 0) return -1;
-    if (read_bytes(fp, pad, 2) != 0) return -1;  /* alignment padding */
+    if (read_bytes(fp, pad, 2) != 0) return -1;
     if (read_u32(fp, version) != 0) return -1;
     if (read_u32(fp, tenant_count) != 0) return -1;
     return 0;
 }
 
-/* GV_TieredTenantConfig on disk: 4x size_t thresholds, 2x int, 2x size_t. */
 static int write_tiered_config(FILE *fp, const GV_TieredTenantConfig *cfg) {
     if (write_size(fp, cfg->thresholds.shared_max_vectors)      != 0) return -1;
     if (write_size(fp, cfg->thresholds.dedicated_max_vectors)   != 0) return -1;
@@ -543,11 +528,10 @@ static int read_tiered_config(FILE *fp, GV_TieredTenantConfig *cfg) {
     return 0;
 }
 
-/* TenantRecord on disk: tenant_id[128], tier u32, pad[4], 4x uint64. */
 static int write_tenant_record(FILE *fp, const TenantEntry *e) {
     if (write_bytes(fp, e->tenant_id, TENANT_ID_MAX_LEN) != 0) return -1;
     if (write_u32(fp, (uint32_t)e->tier) != 0) return -1;
-    if (write_bytes(fp, TIERED_ZERO_PAD, 4) != 0) return -1;  /* alignment padding */
+    if (write_bytes(fp, TIERED_ZERO_PAD, 4) != 0) return -1;
     if (write_u64(fp, (uint64_t)e->vector_count) != 0) return -1;
     if (write_u64(fp, (uint64_t)e->memory_bytes) != 0) return -1;
     if (write_u64(fp, e->created_at) != 0) return -1;
@@ -561,7 +545,7 @@ static int read_tenant_record(FILE *fp, TenantEntry *e) {
     uint64_t vector_count, memory_bytes, created_at, last_active;
     if (read_bytes(fp, e->tenant_id, TENANT_ID_MAX_LEN) != 0) return -1;
     if (read_u32(fp, &tier) != 0) return -1;
-    if (read_bytes(fp, pad, 4) != 0) return -1;  /* alignment padding */
+    if (read_bytes(fp, pad, 4) != 0) return -1;
     if (read_u64(fp, &vector_count) != 0) return -1;
     if (read_u64(fp, &memory_bytes) != 0) return -1;
     if (read_u64(fp, &created_at) != 0) return -1;

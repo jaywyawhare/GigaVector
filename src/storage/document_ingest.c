@@ -13,7 +13,6 @@
 #include <string.h>
 #include <stdlib.h>
 
-/* Compute the embedding of one text into out[dim]. Returns 0 on success. */
 static int embed_one(const GV_IngestConfig *cfg, const char *textv, size_t dim,
                      float *out) {
     if (cfg->embed != NULL) {
@@ -29,10 +28,9 @@ static int embed_one(const GV_IngestConfig *cfg, const char *textv, size_t dim,
         gv_free(e);
         return 0;
     }
-    return -1; /* no embedder configured */
+    return -1;
 }
 
-/* Resolve an entity by name (first match) or create it. Returns id, or 0. */
 static uint64_t resolve_entity(GV_KnowledgeGraph *kg, const char *name,
                                const char *type) {
     uint64_t ids[1];
@@ -63,8 +61,6 @@ int gv_ingest_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
     float *emb = (float *)gv_alloc(dim * sizeof(float));
     if (!emb) { gv_chunks_free(chunks, nchunks); return -1; }
 
-    /* Chunk ids already written to the lower layers; used to compensate
-     * (delete vectors/triples) when a later chunk fails mid-document. */
     size_t done_cap = nchunks > 16 ? nchunks : 16;
     const char **done = (const char **)gv_calloc(done_cap, sizeof(char *));
     if (!done) { gv_free(emb); gv_chunks_free(chunks, nchunks); return -1; }
@@ -74,7 +70,6 @@ int gv_ingest_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
     for (size_t i = 0; i < nchunks; i++) {
         GV_Chunk *ck = &chunks[i];
 
-        /* Embedding layer (store the chunk text as metadata "text") */
         if (embed_one(cfg, ck->text, dim, emb) != 0) { rc = -1; break; }
         {
             const char *mk[1] = { "text" };
@@ -85,7 +80,6 @@ int gv_ingest_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
         }
         if (out) { out->chunks++; out->vectors++; }
 
-        /* Graph layer (optional) */
         if (kg && cfg->extract_triples) {
             GV_ExtractedTriple tr[32];
             size_t cap = max_tr > 32 ? 32 : max_tr;
@@ -102,8 +96,6 @@ int gv_ingest_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
             }
         }
 
-        /* Memory layer (optional). Facts are rolled back via
-         * memory_delete_by_source on later-chunk failure. */
         if (mem && cfg->extract_facts) {
             char *facts[16];
             size_t cap = max_fa > 16 ? 16 : max_fa;
@@ -116,12 +108,10 @@ int gv_ingest_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
                         (GV_MemoryMetadata *)gv_calloc(1, sizeof(GV_MemoryMetadata));
                     if (md) {
                         md->memory_type = GV_MEMORY_TYPE_FACT;
-                        md->source = gv_dup_cstr(ck->chunk_id); /* chunk_id join key */
+                        md->source = gv_dup_cstr(ck->chunk_id);
                         md->importance_score = 0.5;
                         char *mid = memory_add(mem, facts[f], emb, md, NULL);
                         if (mid) { gv_free(mid); if (out) out->facts++; }
-                        /* memory_add copies the metadata by value; we still own md.
-                         * memory_metadata_free frees the fields; free the struct too. */
                         memory_metadata_free(md);
                         gv_free(md);
                     }
@@ -142,8 +132,6 @@ int gv_ingest_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
     }
 
     if (rc != 0) {
-        /* Compensating rollback: remove this document's vectors, triples and
-         * memory facts so a partial ingest never leaves orphaned records. */
         for (size_t i = 0; i < done_count; i++) {
             db_delete_by_id(db, done[i]);
             if (kg) kg_remove_relations_by_chunk(kg, done[i]);
@@ -160,12 +148,12 @@ int gv_ingest_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
 int gv_ingest_document_bytes(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *mem,
                              int fmt, const void *data, size_t len, const char *doc_id,
                              const GV_IngestConfig *cfg, GV_IngestStats *out) {
-    if (out) memset(out, 0, sizeof(*out));   /* zero stats even on the early returns below */
+    if (out) memset(out, 0, sizeof(*out));
     if (!data) return -1;
 
     char *text = gv_document_extract_text((GV_DocFormat)fmt, data, len);
     if (!text) return -1;
-    if (text[0] == '\0') { gv_free(text); return -1; } /* nothing extractable */
+    if (text[0] == '\0') { gv_free(text); return -1; }
 
     int rc = gv_ingest_document(db, kg, mem, text, doc_id, cfg, out);
     gv_free(text);

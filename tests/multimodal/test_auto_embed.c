@@ -169,9 +169,7 @@ static int test_embed_text_no_api(void) {
     size_t out_dim = 0;
     float *embedding = auto_embed_text(embedder, "Hello world", &out_dim);
 
-    /* Without a real API, this should return NULL */
     if (embedding != NULL) {
-        /* Some implementations may generate a dummy embedding */
         ASSERT(out_dim > 0, "if embedding returned, dimension should be > 0");
         gv_free(embedding);
     }
@@ -198,7 +196,6 @@ static int test_add_text_no_api(void) {
 
     int ret = auto_embed_add_text(embedder, db, "Test document about cats",
                                       "category", "animals");
-    /* ret == -1 is expected, ret == 0 would mean it has a fallback */
     (void)ret;
 
     auto_embed_destroy(embedder);

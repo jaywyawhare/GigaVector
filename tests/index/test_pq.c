@@ -51,7 +51,6 @@ static int test_pq_train_insert_search(void) {
         GV_Vector *vec = vector_create_from_data(DIM, &train_data[i * DIM]);
         ASSERT(vec != NULL);
         ASSERT(pq_insert(index, vec) == 0);
-        /* Note: pq_insert takes ownership of the vector */
     }
     ASSERT(pq_count(index) == INSERT_COUNT);
 
@@ -111,7 +110,6 @@ static int test_pq_range_search(void) {
         GV_Vector *vec = vector_create_from_data(DIM, &train_data[i * DIM]);
         ASSERT(vec != NULL);
         ASSERT(pq_insert(index, vec) == 0);
-        /* pq_insert takes ownership of vec */
     }
 
     float query[DIM];
@@ -154,7 +152,6 @@ static int test_pq_delete_update(void) {
         GV_Vector *vec = vector_create_from_data(DIM, &train_data[i * DIM]);
         ASSERT(vec != NULL);
         ASSERT(pq_insert(index, vec) == 0);
-        /* pq_insert takes ownership of vec */
     }
     ASSERT(pq_count(index) == INSERT_COUNT);
 

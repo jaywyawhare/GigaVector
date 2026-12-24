@@ -48,8 +48,6 @@ typedef struct {
     size_t        count;
     size_t        capacity;
 
-    /* WAND block-level max weights.  block_maxw[i] is the maximum weight
-     * among postings in the range [i * block_size, (i+1) * block_size). */
     float  *block_maxw;
     size_t  block_maxw_count;
     size_t  block_maxw_capacity;
@@ -210,9 +208,6 @@ static void ls_cursor_advance_to(GV_LSWandCursor *c, size_t target,
     }
 }
 
-/* Keep cursors sorted by current doc_id (ascending). WAND re-sorts every
- * iteration, but num_cursors == query terms (small) and only a few cursors move
- * each step, so insertion sort beats a full qsort and avoids its call overhead. */
 static void ls_cursor_sort(GV_LSWandCursor *c, size_t n) {
     for (size_t i = 1; i < n; i++) {
         GV_LSWandCursor key = c[i];
@@ -281,8 +276,6 @@ static int ls_search_wand(const GV_LearnedSparseIndex *idx,
             threshold = heap[0].dist;
         }
 
-        /* Find the pivot: the smallest prefix of sorted cursors whose
-         * cumulative max_contribution exceeds the threshold. */
         float upper_bound = 0.0f;
         size_t pivot = 0;
         for (pivot = 0; pivot < num_cursors; pivot++) {

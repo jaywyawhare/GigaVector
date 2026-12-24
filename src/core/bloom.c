@@ -10,8 +10,8 @@
 
 struct GV_BloomFilter {
     uint8_t *bits;
-    size_t   num_bits;       /* m */
-    size_t   num_hashes;     /* k */
+    size_t   num_bits;
+    size_t   num_hashes;
     size_t   count;
     double   target_fp_rate;
 };
@@ -175,7 +175,7 @@ int bloom_check(const GV_BloomFilter *bf, const void *data, size_t len)
         }
     }
 
-    return 1; /* possibly present (may be false positive) */
+    return 1;
 }
 
 int bloom_check_string(const GV_BloomFilter *bf, const char *str)
@@ -202,7 +202,6 @@ double bloom_fp_rate(const GV_BloomFilter *bf)
     if (bf->count == 0) {
         return 0.0;
     }
-    /* (1 - e^(-k * n / m))^k */
     double k = (double)bf->num_hashes;
     double n = (double)bf->count;
     double m = (double)bf->num_bits;
@@ -219,12 +218,6 @@ void bloom_clear(GV_BloomFilter *bf)
     bf->count = 0;
 }
 
-/*
- * Persistence uses the portable little-endian helpers in core/utils.h for the
- * multi-byte scalar header fields (num_bits, num_hashes, count, target_fp_rate).
- * The bit array itself is a raw byte buffer and is already byte-portable, so it
- * is written/read verbatim via write_bytes/read_bytes.
- */
 int bloom_save(const GV_BloomFilter *bf, FILE *out)
 {
     if (bf == NULL || out == NULL) {
@@ -281,10 +274,6 @@ int bloom_load(GV_BloomFilter **bf_ptr, FILE *in)
     if (num_bits == 0 || num_hashes == 0) {
         return -1;
     }
-    /* num_bits comes from the serialized blob; guard the (num_bits + 7) / 8
-     * byte-count math against integer wrap, which would under-allocate `bits`
-     * while num_bits stays huge -> every later bit_set/get indexes out of
-     * bounds. (A merely-large value fails the gv_alloc below gracefully.) */
     if (num_bits > SIZE_MAX - 7) {
         return -1;
     }

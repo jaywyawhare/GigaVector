@@ -24,7 +24,6 @@ struct GV_VacuumManager {
     GV_VacuumConfig config;
     GV_VacuumStats stats;
 
-    /* Background thread */
     pthread_t thread;
     int thread_running;
     pthread_mutex_t mutex;
@@ -79,17 +78,14 @@ static double vacuum_compute_fragmentation(const GV_Database *db) {
 static int vacuum_run_internal(GV_VacuumManager *mgr) {
     GV_Database *db = mgr->db;
 
-    /* pre-check under read lock */
     pthread_rwlock_rdlock(&db->rwlock);
     double frag_before = vacuum_compute_fragmentation(db);
     size_t deleted_count = vacuum_count_deleted(db);
     int supported = db_compact_supported(db);
     pthread_rwlock_unlock(&db->rwlock);
 
-    /* Check thresholds */
     if (deleted_count < mgr->config.min_deleted_count &&
         frag_before < mgr->config.min_fragmentation_ratio) {
-        /* Nothing to do -- still counts as success */
         return 0;
     }
 
@@ -107,7 +103,6 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
         return 0;
     }
 
-    /* update state */
     pthread_mutex_lock(&mgr->mutex);
     mgr->stats.state = GV_VACUUM_RUNNING;
     mgr->stats.started_at = vacuum_get_epoch_ms();
@@ -116,7 +111,6 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
 
     uint64_t t_start = vacuum_get_time_ms();
 
-    /* acquire write lock and compact */
     pthread_rwlock_wrlock(&db->rwlock);
 
     GV_SoAStorage *storage = db_row_store(db);
@@ -151,10 +145,6 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
     size_t bytes_reclaimed = deleted_count * dim * sizeof(float);
     size_t vectors_compacted = new_count;
 
-    /* Delegate renumber + full index/metadata rebuild to db_compact_soa_storage_locked()
-     * (the single correct impl); partial per-index-type logic here previously left
-     * HNSW/IVF/FLAT/metadata_index stale. We already hold the write lock its contract
-     * requires, so do NOT double-lock. */
     if (db_compact_soa_storage_locked(db) != 0) {
         pthread_rwlock_unlock(&db->rwlock);
 
@@ -171,7 +161,6 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
 
     pthread_rwlock_unlock(&db->rwlock);
 
-    /* update stats */
     uint64_t t_end = vacuum_get_time_ms();
 
     pthread_mutex_lock(&mgr->mutex);
@@ -184,8 +173,6 @@ static int vacuum_run_internal(GV_VacuumManager *mgr) {
     mgr->stats.total_runs++;
     pthread_mutex_unlock(&mgr->mutex);
 
-    /* Compaction freed the old SoA buffer and whatever churned during the pass;
-     * hand fully-idle allocator slabs back to the OS now that we are at rest. */
     gv_release();
 
     return 0;
@@ -209,7 +196,6 @@ static void *vacuum_thread_func(void *arg) {
         }
 
         if (wait_result == ETIMEDOUT || wait_result == 0) {
-            /* Check fragmentation before running */
             pthread_mutex_unlock(&mgr->mutex);
 
             pthread_rwlock_rdlock(&mgr->db->rwlock);
@@ -260,7 +246,6 @@ GV_VacuumManager *vacuum_create(GV_Database *db, const GV_VacuumConfig *config) 
         vacuum_config_init(&mgr->config);
     }
 
-    /* Clamp batch_size to a reasonable minimum */
     if (mgr->config.batch_size == 0) {
         mgr->config.batch_size = 1000;
     }
@@ -289,7 +274,6 @@ void vacuum_destroy(GV_VacuumManager *mgr) {
         return;
     }
 
-    /* Stop auto-vacuum if running */
     vacuum_stop_auto(mgr);
 
     pthread_cond_destroy(&mgr->cond);
@@ -314,7 +298,7 @@ int vacuum_start_auto(GV_VacuumManager *mgr) {
 
     if (mgr->thread_running) {
         pthread_mutex_unlock(&mgr->mutex);
-        return 0; /* Already running */
+        return 0;
     }
 
     mgr->thread_running = 1;
@@ -339,14 +323,13 @@ int vacuum_stop_auto(GV_VacuumManager *mgr) {
 
     if (!mgr->thread_running) {
         pthread_mutex_unlock(&mgr->mutex);
-        return 0; /* Not running */
+        return 0;
     }
 
     mgr->thread_running = 0;
     pthread_cond_signal(&mgr->cond);
     pthread_mutex_unlock(&mgr->mutex);
 
-    /* Wait for the thread to finish */
     pthread_join(mgr->thread, NULL);
     return 0;
 }
@@ -356,7 +339,6 @@ double vacuum_get_fragmentation(const GV_VacuumManager *mgr) {
         return 0.0;
     }
 
-    /* Acquire read lock to compute fragmentation safely */
     pthread_rwlock_rdlock(&mgr->db->rwlock);
     double frag = vacuum_compute_fragmentation(mgr->db);
     pthread_rwlock_unlock(&mgr->db->rwlock);

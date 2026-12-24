@@ -54,10 +54,10 @@ static void kg_idlist_remove(KG_IdList *list, uint64_t id) {
 }
 
 uint64_t kg_hash_string(const char *str) {
-    uint64_t h = 14695981039346656037ULL; /* FNV-1a offset basis */
+    uint64_t h = 14695981039346656037ULL;
     while (*str) {
         h ^= (uint64_t)(unsigned char)(*str++);
-        h *= 1099511628211ULL; /* FNV-1a prime */
+        h *= 1099511628211ULL;
     }
     return h;
 }

@@ -1,7 +1,3 @@
-/*
- * test_value_store_db.c - DB-level WiscKey value store integration:
- * enable, put/get/delete/gc via the GV_Database API, and clean teardown.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +19,6 @@ int main(void) {
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL, "db_open");
 
-    /* Not enabled yet: ops fail cleanly. */
     ASSERT(db_value_store_put(db, 1, "x", 1) == -1, "put fails before enable");
 
     ASSERT(db_value_store_enable(db, PATH) == 0, "enable value store");
@@ -34,7 +29,6 @@ int main(void) {
     ASSERT(db_value_store_get(db, 1, &buf, &len) == 0 && len == 5 && memcmp(buf, "hello", 5) == 0, "get key 1");
     gv_free(buf);
 
-    /* update + delete + gc */
     ASSERT(db_value_store_put(db, 1, "HELLO-2", 7) == 0, "update key 1");
     ASSERT(db_value_store_delete(db, 2) == 0, "delete key 2");
     ASSERT(db_value_store_gc(db) == 0, "gc");
@@ -44,7 +38,7 @@ int main(void) {
     gv_free(buf);
     { void *b=NULL; size_t l=0; ASSERT(db_value_store_get(db, 2, &b, &l) == -1, "key 2 gone post-gc"); gv_free(b); }
 
-    db_close(db);   /* must free the value store without leaks */
+    db_close(db);
     remove(PATH);
     printf(failures ? "\nSOME VS-DB TESTS FAILED (%d)\n" : "\nALL VS-DB TESTS PASSED\n", failures);
     return failures ? 1 : 0;

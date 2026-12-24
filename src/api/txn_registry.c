@@ -50,7 +50,6 @@ static uint64_t txn_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-/* Lower-case hex encode. */
 static void to_hex(const unsigned char *in, size_t n, char *out) {
     static const char h[] = "0123456789abcdef";
     for (size_t i = 0; i < n; i++) {

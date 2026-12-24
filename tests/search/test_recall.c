@@ -1,4 +1,3 @@
-/* Recall@k evaluation: FLAT (exact) must score 1.0; HNSW must be high. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "storage/database.h"
@@ -25,7 +24,6 @@ int main(void) {
     ASSERT(rf.recall > 0.999, "FLAT is exact -> recall == 1.0");
     ASSERT(rh.recall > 0.70 && rh.recall <= 1.0001, "HNSW recall in a sane range");
 
-    /* invalid args */
     ASSERT(db_evaluate_recall(NULL, v, Q, D, K, GV_DISTANCE_EUCLIDEAN, &rf) == -1, "null db -> -1");
     ASSERT(db_evaluate_recall(flat, v, 0, D, K, GV_DISTANCE_EUCLIDEAN, &rf) == -1, "0 queries -> -1");
 

@@ -1,11 +1,3 @@
-/*
- * Regression test for the checkpoint-generation fix: a crash between the
- * snapshot publish and the WAL truncate must NOT duplicate the snapshotted
- * vectors on recovery. Pre-fix, db_open loaded the snapshot (N) and then
- * replayed the still-intact WAL (the same N inserts) -> 2N. The checkpoint
- * generation (snapshot header v7 + WAL .ckptgen sidecar) lets recovery detect a
- * WAL that predates the snapshot and skip it.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,7 +35,6 @@ static int copy_file(const char *src, const char *dst) {
     return rc;
 }
 
-/* Normal checkpoint round-trip + inserts after the checkpoint. */
 static int test_normal_roundtrip(void) {
     char db_path[256], wal_path[256];
     gv_test_make_temp_path(db_path, sizeof(db_path), "gv_ckpt_db", ".gv");
@@ -58,8 +49,6 @@ static int test_normal_roundtrip(void) {
     ASSERT(db_save(db, NULL) == 0, "checkpoint");
     db_close(db);
 
-    /* Clean checkpoint round-trip: snapshot(10) + a WAL truncated for the same
-     * generation => exactly 10 on reopen (no loss, no duplication). */
     GV_Database *db2 = db_open(db_path, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db2 != NULL, "reopen");
     ASSERT(database_count(db2) == 10, "clean checkpoint round-trips to exactly 10 (no duplication)");
@@ -69,9 +58,6 @@ static int test_normal_roundtrip(void) {
     return 0;
 }
 
-/* Crash between snapshot publish and WAL truncate: reconstruct that on-disk
- * state (snapshot present, WAL still full, sidecar absent) and confirm recovery
- * does NOT duplicate. */
 static int test_crash_before_truncate(void) {
     char db_path[256], wal_path[256], wal_bak[300], sidecar[300];
     gv_test_make_temp_path(db_path, sizeof(db_path), "gv_ckpt2_db", ".gv");
@@ -86,15 +72,10 @@ static int test_crash_before_truncate(void) {
     float v[DIM];
     for (int i = 0; i < 10; i++) { mkvec(v, i); ASSERT(db_add_vector(db, v, DIM) == 0, "add"); }
 
-    /* The WAL now holds the 10 inserts. Snapshot the file so we can restore it
-     * to its pre-checkpoint (still-full) state after db_save truncates it. */
     ASSERT(copy_file(wal_path, wal_bak) == 0, "backup WAL");
     ASSERT(db_save(db, NULL) == 0, "checkpoint (snapshot + truncate + sidecar)");
     db_close(db);
 
-    /* Simulate the crash window: snapshot is durable (gen 1), but the WAL was
-     * NOT truncated (restore the full copy) and the sidecar was NOT written
-     * (remove it -> generation reads as 0). */
     ASSERT(copy_file(wal_bak, wal_path) == 0, "restore pre-truncate WAL");
     remove(sidecar);
 

@@ -11,7 +11,6 @@ static int test_config_init(void) {
     memset(&cfg, 0xFF, sizeof(cfg));
     cluster_config_init(&cfg);
 
-    /* Verify defaults are set (non-garbage) */
     ASSERT(cfg.heartbeat_interval_ms > 0, "heartbeat_interval_ms should be positive");
     ASSERT(cfg.failure_timeout_ms > 0, "failure_timeout_ms should be positive");
     ASSERT(cfg.role == GV_NODE_DATA || cfg.role == GV_NODE_COORDINATOR || cfg.role == GV_NODE_QUERY,

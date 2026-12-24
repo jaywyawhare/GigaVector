@@ -16,7 +16,6 @@
 #include <string.h>
 #include <stdint.h>
 
-/* Deterministic xorshift64 PRNG. */
 static inline uint64_t xs64(uint64_t *s) {
     uint64_t x = *s;
     x ^= x << 13;
@@ -26,18 +25,15 @@ static inline uint64_t xs64(uint64_t *s) {
     return x;
 }
 
-/* Uniform double in [0,1) from the top 53 bits of an xorshift64 draw. */
 static inline double xs64_unit(uint64_t *s) {
     return (double)(xs64(s) >> 11) * (1.0 / 9007199254740992.0);
 }
 
-/* Seed mixing via gv_mix64, but never hand the xorshift PRNG a zero state. */
 static inline uint64_t mix64(uint64_t z) {
     uint64_t m = gv_mix64(z);
     return m ? m : 0x9E3779B97F4A7C15ULL;
 }
 
-/* L2-normalize a row of `dim` floats in place (no-op on zero/degenerate norm). */
 static void l2_normalize_row(float *row, size_t dim) {
     double ss = 0.0;
     for (size_t d = 0; d < dim; d++) ss += (double)row[d] * (double)row[d];
@@ -58,7 +54,6 @@ int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters,
     if (!ctx) return -1;
     size_t N = gv_ga_count(ctx);
 
-    /* Empty graph: valid empty embeddings. */
     if (N == 0) {
         out->node_ids = NULL;
         out->vectors = NULL;
@@ -68,19 +63,15 @@ int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters,
         return 0;
     }
 
-    /* Undirected weighted CSR: symmetric adjacency A used for propagation. */
     GV_CSR *A = gv_csr_build(g, ctx, GV_CSR_UNDIRECTED, 1);
     if (!A) { gv_ga_free(ctx); return -1; }
 
-    /* Working matrices: cur = embed at hop t-1, nxt = embed at hop t (both dense
-     * n×dim, double for the SpMM), result = accumulated weighted sum,
-     * plus a normalized snapshot buffer. deg = weighted degree per node. */
     float  *result = (float *)gv_calloc(N * dim, sizeof(float));
     double *cur    = (double *)gv_alloc(N * dim * sizeof(double));
     double *nxt    = (double *)gv_alloc(N * dim * sizeof(double));
     double *scaled = (double *)gv_alloc(N * dim * sizeof(double));
     float  *norm   = (float *)gv_alloc(N * dim * sizeof(float));
-    double *invsd  = (double *)gv_alloc(N * sizeof(double)); /* 1/sqrt(deg) per row */
+    double *invsd  = (double *)gv_alloc(N * sizeof(double));
     uint64_t *ids  = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
     if (!result || !cur || !nxt || !scaled || !norm || !invsd || !ids) {
         gv_free(result); gv_free(cur); gv_free(nxt); gv_free(scaled);
@@ -89,24 +80,18 @@ int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters,
         return -1;
     }
 
-    /* Weighted degree per node; invsd[i] = 1/sqrt(deg(i)), 0 for isolated nodes.
-     * Folding this scaling into cur before the SpMM and into nxt after it yields
-     * the symmetric normalization D^{-1/2} A D^{-1/2}. */
     gv_csr_row_sums(A, invsd);
     for (size_t i = 0; i < N; i++) {
         double deg = invsd[i];
         invsd[i] = (deg > 0.0) ? 1.0 / sqrt(deg) : 0.0;
     }
 
-    /* Base embedding: very sparse random projection (s = 3).
-     * Each entry is +sqrt(s) w.p. 1/(2s), -sqrt(s) w.p. 1/(2s), else 0. */
     const double s = 3.0;
-    const double scale = sqrt(s);       /* magnitude of nonzero entries */
+    const double scale = sqrt(s);
     const double p_pos = 1.0 / (2.0 * s);
-    const double p_neg = 2.0 / (2.0 * s); /* cumulative threshold for negative */
+    const double p_neg = 2.0 / (2.0 * s);
     for (size_t i = 0; i < N; i++) {
         ids[i] = gv_ga_id(ctx, i);
-        /* Per-node deterministic stream mixed from seed and the (stable) id. */
         uint64_t st = mix64(seed ^ (mix64(ids[i]) * 0x100000001B3ULL));
         double *row = &cur[i * dim];
         for (size_t d = 0; d < dim; d++) {
@@ -118,11 +103,6 @@ int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters,
     }
 
     for (size_t t = 0; t < iters; t++) {
-        /* Symmetric normalization D^{-1/2} A D^{-1/2} · cur, folded as:
-         *   scaled = D^{-1/2} · cur   (pre-scale rows)
-         *   nxt    = A · scaled       (SpMM)
-         *   nxt    = D^{-1/2} · nxt   (post-scale rows)
-         * Isolated nodes (deg 0 => invsd 0) get a zero row. */
         for (size_t i = 0; i < N; i++) {
             double si = invsd[i];
             const double *crow = &cur[i * dim];
@@ -136,8 +116,7 @@ int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters,
             for (size_t d = 0; d < dim; d++) nrow[d] *= si;
         }
 
-        /* L2-normalize this hop into `norm`, accumulate weighted into result. */
-        double w = 1.0; /* default weight: uniform (mild, no decay). */
+        double w = 1.0;
         if (weights) w = weights[t];
         for (size_t i = 0; i < N; i++) {
             double *nrow = &nxt[i * dim];
@@ -149,11 +128,9 @@ int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters,
                 rrow[d] += (float)(w * (double)snap[d]);
         }
 
-        /* Swap cur <- nxt for the next hop (propagate the un-normalized embed). */
         double *tmp = cur; cur = nxt; nxt = tmp;
     }
 
-    /* Final L2-normalize each result row (guard zero norm). */
     for (size_t i = 0; i < N; i++)
         l2_normalize_row(&result[i * dim], dim);
 
@@ -177,7 +154,7 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
                          uint64_t **out_walks, size_t *out_num_walks, size_t *out_walk_len) {
     if (!g || !out_walks || !out_num_walks || !out_walk_len) return -1;
     if (num_walks == 0 || walk_len == 0) return -1;
-    if (!(p > 0.0) || !(q > 0.0)) return -1; /* transition weights need finite 1/p,1/q */
+    if (!(p > 0.0) || !(q > 0.0)) return -1;
 
     *out_walks = NULL;
     *out_num_walks = 0;
@@ -188,7 +165,6 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
     size_t N = gv_ga_count(ctx);
 
     if (N == 0) {
-        /* No nodes: empty walk set. */
         *out_walks = NULL;
         *out_num_walks = 0;
         *out_walk_len = walk_len;
@@ -199,7 +175,6 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
     GV_CSR *ua = gv_csr_build_ex(g, ctx, GV_CSR_UNDIRECTED, GV_CSR_NO_SELF_LOOPS);
     if (!ua) { gv_ga_free(ctx); return -1; }
 
-    /* Overflow-guarded row count and buffer size. */
     if (num_walks > SIZE_MAX / N) { gv_csr_free(ua); gv_ga_free(ctx); return -1; }
     size_t rows = N * num_walks;
     if (walk_len > SIZE_MAX / rows) { gv_csr_free(ua); gv_ga_free(ctx); return -1; }
@@ -208,7 +183,6 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
     uint64_t *walks = (uint64_t *)gv_calloc(cells, sizeof(uint64_t));
     if (!walks) { gv_csr_free(ua); gv_ga_free(ctx); return -1; }
 
-    /* Scratch weights buffer for weighted neighbor sampling (sized to max deg). */
     size_t max_deg = 0;
     for (size_t i = 0; i < N; i++) {
         size_t deg = ua->row_ptr[i + 1] - ua->row_ptr[i];
@@ -229,18 +203,16 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
     for (size_t start = 0; start < N; start++) {
         for (size_t wk = 0; wk < num_walks; wk++) {
             uint64_t *row = &walks[(start * num_walks + wk) * walk_len];
-            /* Walk already zero-filled (calloc); set the start node. */
             row[0] = gv_ga_id(ctx, start);
 
             size_t cur = start;
-            size_t prev = (size_t)-1; /* no predecessor for the first step */
+            size_t prev = (size_t)-1;
 
             for (size_t step = 1; step < walk_len; step++) {
                 size_t begin = ua->row_ptr[cur], end = ua->row_ptr[cur + 1];
                 size_t deg = end - begin;
-                if (deg == 0) break; /* dead end: leave remaining slots as 0 */
+                if (deg == 0) break;
 
-                /* Deterministic per-(start,walk,step) PRNG stream. */
                 uint64_t st = mix64(seed
                                     ^ (mix64(gv_ga_id(ctx, start)) * 0x100000001B3ULL)
                                     ^ (mix64(wk + 1) * 0x27D4EB2F165667C5ULL)
@@ -248,14 +220,9 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
 
                 size_t chosen;
                 if (prev == (size_t)-1) {
-                    /* First step: uniform over neighbors. */
                     size_t r = (size_t)(xs64(&st) % (uint64_t)deg);
                     chosen = ua->col_idx[begin + r];
                 } else {
-                    /* Biased: weight each candidate x by
-                     *   1/p  if x == prev            (return),
-                     *   1    if x is a neighbor of prev (BFS dist 1),
-                     *   1/q  otherwise                (BFS dist 2). */
                     gen++;
                     for (size_t k = ua->row_ptr[prev]; k < ua->row_ptr[prev + 1]; k++)
                         mark[ua->col_idx[k]] = gen;
@@ -267,9 +234,8 @@ int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len,
                         else if (mark[x] == gen)  wt = 1.0;
                         else                      wt = inv_q;
                         sum += wt;
-                        w[k] = sum; /* store running CDF */
+                        w[k] = sum;
                     }
-                    /* Sample by inverse-CDF; sum > 0 since every weight > 0. */
                     double target = xs64_unit(&st) * sum;
                     size_t k = 0;
                     while (k + 1 < deg && target >= w[k]) k++;

@@ -135,7 +135,6 @@ static int test_recommend_k_larger(void) {
     size_t positive_ids[] = {0};
     GV_RecommendResult results[100];
     int n = recommend_by_id(db, positive_ids, 1, NULL, 0, 100, &config, results);
-    /* Should return at most the number of vectors in DB (minus excluded input) */
     ASSERT(n >= 0, "recommend with large k should not error");
     ASSERT((size_t)n <= 5, "should not return more results than vectors in DB");
 

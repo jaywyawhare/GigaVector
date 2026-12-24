@@ -153,7 +153,6 @@ typedef struct {
     int factors_used;               /**< Bitmask of factors that contributed */
 } GV_ImportanceResult;
 
-/* Factor bitmask for factors_used field. */
 #define GV_FACTOR_CONTENT     (1 << 0)
 #define GV_FACTOR_TEMPORAL    (1 << 1)
 #define GV_FACTOR_ACCESS      (1 << 2)

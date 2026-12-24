@@ -30,16 +30,16 @@ typedef struct {
 GV_HEAP_DEFINE(ivfpq_heap, GV_IVFPQHeapItem)
 
 typedef struct GV_IVFPQEntry {
-    uint8_t *codes;        /* length m */
-    GV_Vector *vector;     /* original vector for output */
-    GV_ScalarQuantVector *scalar_quant; /* scalar quantized version if enabled */
-    int deleted;           /* Deletion flag: 1 if deleted, 0 if active */
-    size_t vector_index;   /* insertion-order index */
+    uint8_t *codes;
+    GV_Vector *vector;
+    GV_ScalarQuantVector *scalar_quant;
+    int deleted;
+    size_t vector_index;
 } GV_IVFPQEntry;
 
 typedef struct {
-    GV_IVFPQEntry *entries; /* AoS for metadata + vector */
-    uint8_t *codes_soa;     /* SoA codes: layout m blocks, each block length capacity */
+    GV_IVFPQEntry *entries;
+    uint8_t *codes_soa;
     size_t count;
     size_t capacity;
 } GV_IVFPQList;
@@ -50,7 +50,7 @@ typedef struct {
     size_t m;
     size_t subdim;
     uint8_t nbits;
-    size_t codebook_size; /* 1 << nbits */
+    size_t codebook_size;
     size_t nprobe;
     size_t train_iters;
     int trained;
@@ -58,12 +58,12 @@ typedef struct {
     int use_cosine;
     int use_scalar_quant;
     GV_ScalarQuantConfig scalar_quant_config;
-    GV_ScalarQuantVector *scalar_quant_template; /* template with min/max from training */
-    float oversampling_factor; /* Factor to oversample candidates before reranking */
-    float *coarse;   /* nlist * dimension */
-    float *pq;       /* m * codebook_size * subdim */
-    int use_opq;     /* rotate residuals through opq before PQ */
-    GV_OPQ *opq;     /* residual rotation (NULL unless use_opq && trained) */
+    GV_ScalarQuantVector *scalar_quant_template;
+    float oversampling_factor;
+    float *coarse;
+    float *pq;
+    int use_opq;
+    GV_OPQ *opq;
     GV_IVFPQList *lists;
     pthread_rwlock_t rwlock;
     pthread_mutex_t *list_mutex;
@@ -144,8 +144,6 @@ void *gv_ivfpq_create(size_t dimension, const GV_IVFPQConfig *config) {
     idx->use_cosine = (config ? config->use_cosine : 0);
     idx->use_scalar_quant = (config && config->use_scalar_quant) ? 1 : 0;
     idx->oversampling_factor = (config && config->oversampling_factor > 0.0f) ? config->oversampling_factor : 3.0f;
-    /* OPQ rotates residuals before PQ; incompatible with the cosine (non-residual
-     * IP) and scalar-quant rerank paths, so it is only enabled without them. */
     idx->use_opq = (config && config->use_opq && !idx->use_cosine && !idx->use_scalar_quant) ? 1 : 0;
     if (idx->use_scalar_quant && config) {
         idx->scalar_quant_config = config->scalar_quant_config;

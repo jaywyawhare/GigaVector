@@ -1,20 +1,3 @@
-/* bench_scale - reproducible scale harness for the "vector db killer" claim.
- *
- * Measures, for a configurable corpus size N (default 100k; pass 10000000 for
- * the 10M run):
- *   - indexed build throughput (vecs/sec), using the bulk path:
- *     gv_hnsw_insert_raw + db_hnsw_build_parallel (multi-threaded linking)
- *   - peak RSS after build
- *   - search latency p50/p95 and QPS at k=10
- *   - recall@k against exact brute-force ground truth (sampled queries)
- *
- * Metadata/WAL overhead is deliberately excluded: these are index-level
- * scale numbers. Deterministic PRNG so runs are comparable across versions.
- * NOTE: uniform random vectors are the hardest case for ANN graphs (no
- * manifold structure) - treat recall here as a floor, not a headline.
- *
- * Usage: bench_scale [N] [dim] [queries] [k]
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +15,6 @@ static double now_ms(void) {
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
-/* xorshift64* - fast deterministic fills without rand() range limits. */
 static uint64_t rng = 0x9E3779B97F4A7C15ULL;
 static uint64_t next_u64(void) {
     rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
@@ -75,7 +57,6 @@ int main(int argc, char **argv) {
     GV_Database *db = db_open(NULL, dim, GV_INDEX_TYPE_HNSW);
     if (!db) { fprintf(stderr, "db open failed\n"); return 1; }
 
-    /* ---- build: staged SoA load + multi-threaded graph construction ---- */
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1) ncpu = 1;
     double t0 = now_ms();
@@ -87,8 +68,7 @@ int main(int argc, char **argv) {
     printf("build: %.1fs (%.0f vec/s, %ld threads), RSS=%zuMB\n",
            total_s, n / total_s, ncpu, rss_kb() / 1024);
 
-    /* ---- ground truth on a sample (exact scan over stored vectors) ---- */
-    size_t gt_sample = qn < 20 ? qn : 20;   /* exact scan is O(N); keep bounded */
+    size_t gt_sample = qn < 20 ? qn : 20;
     size_t *gt = (size_t *)gv_alloc(gt_sample * sizeof(size_t));
     if (!gt) return 1;
     t0 = now_ms();
@@ -105,7 +85,6 @@ int main(int argc, char **argv) {
     printf("ground truth: %.1fs (%zu exact scans)\n",
            (now_ms() - t0) / 1000.0, gt_sample);
 
-    /* ---- latency + recall@k ---- */
     GV_SearchResult *res =
         (GV_SearchResult *)gv_alloc(k * sizeof(GV_SearchResult));
     double *lat = (double *)gv_alloc(qn * sizeof(double));
@@ -119,7 +98,6 @@ int main(int argc, char **argv) {
         if (found < 0) continue;
         if (qi < gt_sample) {
             scored++;
-            /* internal ids follow insertion order */
             for (int j = 0; j < found; j++) {
                 if ((size_t)res[j].id == gt[qi]) { hits++; break; }
             }

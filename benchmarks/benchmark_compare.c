@@ -98,7 +98,6 @@ int main(void) {
            simd_time, (ITERATIONS / simd_time) * 1000.0);
     printf("Speedup:   %.2fx\n\n", scalar_time / simd_time);
 
-    /* Consume the accumulator so the benchmarked loops aren't optimized away. */
     printf("Checksum:  %.6f\n\n", total);
 
     gv_free(a_data);

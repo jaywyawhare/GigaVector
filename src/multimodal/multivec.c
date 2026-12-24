@@ -154,7 +154,7 @@ static float multivec_aggregate(const float *query,
                                    size_t *best_chunk_out) {
     GV_Vector q_vec;
     q_vec.dimension = dimension;
-    q_vec.data      = (float *)query;   /* const-cast safe: distance only reads */
+    q_vec.data      = (float *)query;
     q_vec.metadata  = NULL;
 
     GV_Vector c_vec;
@@ -325,10 +325,6 @@ int multivec_load(void **index_ptr, FILE *in, size_t dimension) {
             return -1;
         }
 
-        /* Guard the num_chunks*file_dim product itself (it wraps before the
-         * float-size check below on 32-bit size_t, under-sizing the buffer vs.
-         * the subsequent fread), then guard floats*sizeof(float). Both factors
-         * come from the file and are otherwise unbounded. */
         if (file_dim != 0 && (size_t)num_chunks > SIZE_MAX / (size_t)file_dim) {
             multivec_destroy(index);
             return -1;

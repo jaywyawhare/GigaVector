@@ -748,8 +748,6 @@ int kg_get_predicates(const GV_KnowledgeGraph *kg, char **out_predicates,
  */
 int kg_all_entity_ids(const GV_KnowledgeGraph *kg, uint64_t *out_ids, size_t max_count);
 
-/* Combined-DB integration (Phase 1) */
-
 /**
  * @brief Attach a vector database so entity similarity resolves via db_search
  *        instead of the KG's private embedding store ("vectors as a predicate").

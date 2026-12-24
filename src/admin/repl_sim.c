@@ -21,9 +21,6 @@ typedef struct {
 } ReplSimMsg;
 
 struct GV_ReplSim {
-    /* Guards rng_state, faults, and the msgs queue against concurrent access
-     * from multiple transport threads (filter hooks run on worker threads).
-     * Without it the xorshift rng_state races, corrupting DST determinism. */
     pthread_mutex_t lock;
     uint64_t rng_state;
     GV_ReplSimFaultConfig faults;
@@ -215,7 +212,7 @@ size_t repl_sim_pending_count(GV_ReplSim *sim, const char *follower_id) {
 static int repl_sim_filter_outbound(void *ctx, uint8_t msg_type,
                                     const uint8_t *payload, size_t payload_len) {
     GV_ReplSim *sim = (GV_ReplSim *)ctx;
-    if (!sim || msg_type != 2 /* REPL_MSG_WAL */) return 0;
+    if (!sim || msg_type != 2 ) return 0;
     (void)payload;
     (void)payload_len;
     pthread_mutex_lock(&sim->lock);

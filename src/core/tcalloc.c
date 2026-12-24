@@ -8,9 +8,6 @@
 #include <stdint.h>
 #include <pthread.h>
 
-/* The system allocator's usable-size query is spelled differently per platform:
- * malloc_usable_size on glibc, malloc_size on macOS, _msize on Windows. Both the
- * real allocator and the libc forwarder route through GV_TC_USABLE. */
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
 #define GV_TC_USABLE(p) malloc_size(p)
@@ -22,9 +19,6 @@
 #define GV_TC_USABLE(p) malloc_usable_size(p)
 #endif
 
-/* AddressSanitizer / ThreadSanitizer instrument libc malloc to catch bugs; a
- * custom allocator hides those allocations from them. Compile to libc forwarders
- * so the sanitizer gates keep their coverage. */
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define GV_TC_FORCE_LIBC 1
 #elif defined(__has_feature)
@@ -34,18 +28,15 @@
 #endif
 #endif
 
-/* The slab path is built on mmap/munmap; Windows has no POSIX memory mapping, so
- * fall back to libc there rather than porting the slab layer to VirtualAlloc. */
 #if defined(_WIN32) && !defined(GV_TC_FORCE_LIBC)
 #define GV_TC_FORCE_LIBC 1
 #endif
 
 #ifdef GV_TC_FORCE_LIBC
 
-/* Sanitizer builds: stay on libc so the tools keep intercepting allocations. */
 void  *gv_tc_malloc(size_t size) { return size ? malloc(size) : NULL; }
 void  *gv_tc_calloc(size_t n, size_t s) {
-    if (!n || !s || n > SIZE_MAX / s) return NULL; /* match the slab path's overflow guard */
+    if (!n || !s || n > SIZE_MAX / s) return NULL;
     return calloc(n, s);
 }
 void  *gv_tc_realloc(void *p, size_t s) { return realloc(p, s); }
@@ -61,27 +52,21 @@ size_t gv_tc_release(void) { return 0; }
 #include <unistd.h>
 #include <stdio.h>
 
-/* Slab geometry. 1 MiB slabs keep large small-classes at >=15 objects per slab
- * and let free() find a slab header by masking the pointer to this boundary. */
-#define GV_TC_SLAB_SIZE   (1u << 20) /* 1 MiB, also the slab alignment */
+#define GV_TC_SLAB_SIZE   (1u << 20)
 #define GV_TC_SLAB_SHIFT  20
 #define GV_TC_SLAB_MASK   ((uintptr_t)(GV_TC_SLAB_SIZE - 1))
-#define GV_TC_MAX_SMALL   (64u * 1024u) /* above this -> direct mmap */
-#define GV_TC_MAX_CLASSES 80            /* ladder is 65 classes; leaves headroom */
-#define GV_TC_ALIGN       16u           /* matches malloc's min alignment */
+#define GV_TC_MAX_SMALL   (64u * 1024u)
+#define GV_TC_MAX_CLASSES 80
+#define GV_TC_ALIGN       16u
 
 #define GV_TC_LCACHE_SLOTS    8
 #define GV_TC_LCACHE_MAX_SPAN (32u << 20)
 #define GV_TC_LCACHE_MAX_SUM  (64u << 20)
 
-/* Slab header at every slab base (GV_TC_SLAB_SIZE-aligned). The size class lives
- * in the ownership registry, not here, so the only field anyone reads back is the
- * mapped length of a large allocation, needed to munmap the exact region. */
 typedef struct GV_Slab {
-    size_t map_len; /* total mmap length (large allocations) */
+    size_t map_len;
 } GV_Slab;
 
-/* First object sits 16-byte aligned after the header. */
 #define GV_TC_HDR_BYTES   ((sizeof(GV_Slab) + (GV_TC_ALIGN - 1)) & ~(size_t)(GV_TC_ALIGN - 1))
 
 typedef struct GV_Central {
@@ -93,9 +78,6 @@ typedef struct GV_Central {
     uint32_t        batch;
 } GV_Central;
 
-/* Per-thread cache: a singly linked free list per class (next pointer lives in
- * the first 8 bytes of each free object). Alloc pops and free pushes with no
- * lock; the list is bounded by cap[] and spills a batch back to central. */
 typedef struct GV_TCache {
     void    *list[GV_TC_MAX_CLASSES];
     uint32_t count[GV_TC_MAX_CLASSES];
@@ -106,17 +88,17 @@ typedef struct GV_LargeSpan {
     size_t len;
 } GV_LargeSpan;
 
-static uint32_t       g_class_size[GV_TC_MAX_CLASSES]; /* object size per class */
-static uint32_t       g_class_count;                   /* number of active classes */
+static uint32_t       g_class_size[GV_TC_MAX_CLASSES];
+static uint32_t       g_class_count;
 static uint8_t        g_size_to_class[GV_TC_MAX_SMALL / GV_TC_ALIGN + 1];
 static GV_Central     g_central[GV_TC_MAX_CLASSES];
-static int            g_inited; /* 0 until gv_tc_init runs; guarded by g_init_lock */
+static int            g_inited;
 static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t  g_tcache_key;
 static int            g_use_libc;
 /** @brief 1 while new allocations go to libc; frees always resolve ownership by registry tag. */
 static inline int gv_tc_libc(void) { return __atomic_load_n(&g_use_libc, __ATOMIC_RELAXED); }
-static int            g_check;    /* GV_TC_CHECK=1: poison + verify freed objects */
+static int            g_check;
 static size_t         g_page;
 static uint32_t       g_epoch;
 
@@ -137,8 +119,6 @@ static inline uintptr_t gv_tc_slab_idx(const void *p) {
     return (uintptr_t)p >> GV_TC_SLAB_SHIFT;
 }
 
-/* Registry tag for @p p: 0 foreign, GV_TC_TAG_LARGE large, else class+1. Safe on
- * any pointer. */
 static inline uint8_t gv_tc_tag(const void *p) {
     uintptr_t idx = gv_tc_slab_idx(p);
     if (idx >> GV_TC_IDX_BITS) return 0;
@@ -166,38 +146,30 @@ static int gv_tc_mark(const void *p, uint8_t tag) {
     return 0;
 }
 
-/* Round @p v up to the next multiple of @p a (a is a power of two). */
 static inline size_t gv_tc_align_up(size_t v, size_t a) {
     return (v + (a - 1)) & ~(a - 1);
 }
 
-/* Explicit size-class ladder (ported from C-ML's cml_allocator): 16-byte
- * granularity for tiny sizes, widening in stages up to GV_TC_MAX_SMALL. Every
- * value is a multiple of 16 so objects stay 16-byte aligned, and the fine low end
- * keeps internal fragmentation small for the many small allocations a vector DB
- * makes (graph adjacency, metadata, candidate heaps). */
 static const uint32_t GV_TC_SIZE_CLASSES[] = {
     16,   32,   48,   64,   80,   96,   112,  128,  144,  160, 176,  192,
-    208,  224,  240,  256,  /* 16B steps */
-    288,  320,  352,  384,  416,  448,  480,  512,  /* 32B steps */
-    576,  640,  704,  768,  832,  896,              /* 64B steps */
-    1024, 1152, 1280, 1408,                         /* 128B steps */
-    1536, 1792, 2048, 2304,                         /* 256B steps */
-    2560, 3072, 3584, 4096,                         /* 512B steps */
+    208,  224,  240,  256,
+    288,  320,  352,  384,  416,  448,  480,  512,
+    576,  640,  704,  768,  832,  896,
+    1024, 1152, 1280, 1408,
+    1536, 1792, 2048, 2304,
+    2560, 3072, 3584, 4096,
     4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192,
-    9216, 10240, 11264, 12288,                      /* 1KiB steps */
-    14336, 16384, 18432, 20480, 22528, 24576,       /* 2KiB steps */
-    28672, 32768, 40960,                            /* medium */
-    49152, 65536};                                  /* up to GV_TC_MAX_SMALL */
+    9216, 10240, 11264, 12288,
+    14336, 16384, 18432, 20480, 22528, 24576,
+    28672, 32768, 40960,
+    49152, 65536};
 
-/* Install the ladder into g_class_size and build the request->class lookup. */
 static void gv_tc_build_classes(void) {
     uint32_t n = sizeof(GV_TC_SIZE_CLASSES) / sizeof(GV_TC_SIZE_CLASSES[0]);
     if (n > GV_TC_MAX_CLASSES) n = GV_TC_MAX_CLASSES;
     for (uint32_t i = 0; i < n; ++i) g_class_size[i] = GV_TC_SIZE_CLASSES[i];
     g_class_count = n;
 
-    /* size_to_class[k] maps a request of k*16 bytes to its class index. */
     uint32_t cls = 0;
     for (uint32_t k = 0; k <= GV_TC_MAX_SMALL / GV_TC_ALIGN; ++k) {
         uint32_t bytes = k * GV_TC_ALIGN;
@@ -236,9 +208,6 @@ static void gv_tc_atfork_child(void) {
 }
 
 static void gv_tc_init(void) {
-    /* Default build routes the gv_alloc choke point through the slab cache
-     * (-DGV_TCALLOC_DEFAULT_ON, set by the Makefile). GV_ALLOC=libc opts out at
-     * runtime; GV_ALLOC=tc/gv/custom forces it on when compiled without the flag. */
 #ifdef GV_TCALLOC_DEFAULT_ON
     int use_libc = 0;
 #else
@@ -258,7 +227,6 @@ static void gv_tc_init(void) {
     gv_tc_build_classes();
     for (uint32_t i = 0; i < g_class_count; ++i) {
         pthread_mutex_init(&g_central[i].lock, NULL);
-        /* Move ~16 KiB worth of objects per batch, clamped to [8, 1024]. */
         uint32_t b = (16u * 1024u) / g_class_size[i];
         if (b < 8) b = 8;
         if (b > 1024) b = 1024;
@@ -268,8 +236,6 @@ static void gv_tc_init(void) {
     pthread_atfork(gv_tc_atfork_prepare, gv_tc_atfork_parent, gv_tc_atfork_child);
 }
 
-/* One-time init behind an inlined acquire-load guard, so the hot path pays a
- * single predicted-taken branch instead of a cross-library pthread_once call. */
 static inline void gv_tc_ensure(void) {
     if (__atomic_load_n(&g_inited, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&g_init_lock);
@@ -280,11 +246,8 @@ static inline void gv_tc_ensure(void) {
     pthread_mutex_unlock(&g_init_lock);
 }
 
-/* Initialise at load so the hot-path guard above is always already satisfied. */
 __attribute__((constructor)) static void gv_tc_ctor(void) { gv_tc_ensure(); }
 
-/* mmap @p len bytes aligned to GV_TC_SLAB_SIZE by over-mapping and trimming the
- * unaligned head/tail. Returns NULL on failure. */
 static void *gv_tc_map_aligned(size_t len) {
     if (len > SIZE_MAX - GV_TC_SLAB_SIZE) return NULL;
     size_t over = len + GV_TC_SLAB_SIZE;
@@ -316,9 +279,6 @@ static void gv_tc_unmap_tagged(void *base, size_t len) {
     munmap(base, len);
 }
 
-/* GV_TC_CHECK integrity poison: every free object past its next-pointer is held
- * at 0xEF, so a write-after-free or an overflow from the neighbouring object is
- * caught the moment the object is handed back out, with its address. */
 #define GV_TC_POISON 0xEF
 static void gv_tc_poison(void *p, uint32_t obj) {
     if (obj > 8) memset((char *)p + 8, GV_TC_POISON, obj - 8);
@@ -354,7 +314,6 @@ static inline GV_TCache *gv_tc_get_cache(void) {
     return &t_cache;
 }
 
-/* Return a whole free list (len objects) to the class's central store. */
 static void gv_tc_flush_list(uint32_t class_idx, void *head, void *tail) {
     pthread_mutex_lock(&g_central[class_idx].lock);
     *(void **)tail = g_central[class_idx].free_list;
@@ -362,8 +321,6 @@ static void gv_tc_flush_list(uint32_t class_idx, void *head, void *tail) {
     pthread_mutex_unlock(&g_central[class_idx].lock);
 }
 
-/* On thread exit, hand every cached object back to central so it stays usable.
- * Runs in the exiting thread's context, so t_cache (its TLS) is still live. */
 static void gv_tc_tcache_destroy(void *arg) {
     (void)arg;
     for (uint32_t i = 0; i < g_class_count; ++i) {
@@ -525,9 +482,6 @@ size_t gv_tc_usable_size(void *ptr) {
 void gv_tc_free(void *ptr) {
     if (!ptr) return;
     gv_tc_ensure();
-    /* Foreign (raw libc) pointers reach gv_free too: the registry tag forwards
-     * them to libc rather than masking to a header on a possibly unmapped page.
-     * The tag also carries the size class, so the small path reads no slab header. */
     uint8_t tag;
     uintptr_t base = (uintptr_t)ptr & ~GV_TC_SLAB_MASK;
     uint32_t epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
@@ -547,7 +501,6 @@ void gv_tc_free(void *ptr) {
         gv_tc_lcache_put(slab, slab->map_len);
         return;
     }
-    /* Small: push back onto the thread cache; spill a batch to central if full. */
     uint32_t ci = tag - 1;
     GV_TCache *c = gv_tc_get_cache();
     *(void **)ptr = c->list[ci];
@@ -557,13 +510,12 @@ void gv_tc_free(void *ptr) {
 
     uint32_t cap = g_central[ci].batch * 2;
     if (c->count[ci] > cap) {
-        /* Detach the oldest batch (tail of the list) and return it to central. */
         uint32_t keep = g_central[ci].batch;
         void *p = c->list[ci];
         for (uint32_t i = 1; i < keep; ++i) p = *(void **)p;
         void *spill_head = *(void **)p;
-        *(void **)p = NULL; /* new tail of the kept portion */
-        void *tail = spill_head; /* count > batch*2 >= keep+1, so spill_head is non-NULL */
+        *(void **)p = NULL;
+        void *tail = spill_head;
         /* cppcheck-suppress nullPointer */
         while (*(void **)tail) tail = *(void **)tail;
         gv_tc_flush_list(ci, spill_head, tail);
@@ -611,7 +563,6 @@ void *gv_tc_realloc(void *ptr, size_t size) {
     if (!ptr) return gv_tc_malloc(size);
     if (size == 0) { gv_tc_free(ptr); return NULL; }
     gv_tc_ensure();
-    /* A foreign pointer stays with libc so its allocator pairing is preserved. */
     uint8_t tag = gv_tc_tag(ptr);
     if (tag == 0) return realloc(ptr, size);
 

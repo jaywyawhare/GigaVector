@@ -1,17 +1,3 @@
-/*
- * CBMC harness: K-D tree structural invariants (src/index/kdtree.c).
- *
- * A k-d tree is only a correct search structure if the split invariant holds:
- * everything in the left subtree is <= the node on its axis, everything right
- * is >=. Break it and search silently prunes the wrong branch -- which shows up
- * as "recall regression", not as a crash, so it can hide for a long time.
- *
- * Also pins the axis-cycling and index-range invariants that
- * exact_knn_search_kdtree relies on.
-  *
- * CBMC-SOURCES: src/index/kdtree.c src/storage/soa_storage.c src/search/distance.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 5
-*/
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -45,12 +31,11 @@ static unsigned char nondet_uchar(void) { return (unsigned char)(nondet_u64() & 
 #define DIM 2
 #define N   2
 
-/* Recursively check the split invariant and that every node index is in range. */
 static void check_node(const GV_KDNode *node, const GV_SoAStorage *st,
                        size_t count, unsigned depth) {
     if (!node || depth > N) return;
-    assert(node->vector_index < count);      /* index in range */
-    assert(node->axis < DIM);                /* axis cycles within the dimension */
+    assert(node->vector_index < count);
+    assert(node->axis < DIM);
 
     const float *here = soa_storage_get_data(st, node->vector_index);
     assert(here != NULL);
@@ -58,7 +43,7 @@ static void check_node(const GV_KDNode *node, const GV_SoAStorage *st,
     if (node->left) {
         assert(node->left->vector_index < count);
         const float *l = soa_storage_get_data(st, node->left->vector_index);
-        if (l) assert(l[node->axis] <= here[node->axis]);   /* split invariant */
+        if (l) assert(l[node->axis] <= here[node->axis]);
         check_node(node->left, st, count, depth + 1);
     }
     if (node->right) {

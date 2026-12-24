@@ -59,7 +59,6 @@ static int test_dedup_insert_duplicate(void) {
 
     float v1_near[4] = {1.01f, 2.01f, 3.01f, 4.01f};
     result = dedup_insert(dedup, v1_near, 4);
-    /* Should be detected as duplicate since L2 distance is very small */
     ASSERT(result == 0 || result == 1, "near-duplicate detected or inserted");
 
     dedup_destroy(dedup);
@@ -98,7 +97,6 @@ static int test_dedup_scan(void) {
 
     dedup_insert(dedup, v1, 4);
     dedup_insert(dedup, v2, 4);
-    /* v3 might be rejected as dup or inserted depending on LSH hashing */
     dedup_insert(dedup, v3, 4);
 
     GV_DedupResult results[10];
@@ -144,7 +142,6 @@ static int test_dedup_clear(void) {
     dedup_clear(dedup);
     ASSERT(dedup_count(dedup) == 0, "count is 0 after clear");
 
-    /* After clearing, previously duplicate vectors should be insertable again */
     ASSERT(dedup_insert(dedup, v1, 4) == 0, "insert v1 after clear succeeds");
     ASSERT(dedup_count(dedup) == 1, "count is 1 after re-insert");
 

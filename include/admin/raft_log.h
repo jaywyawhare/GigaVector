@@ -54,7 +54,6 @@ int raft_log_set_commit(GV_RaftLog *log, uint64_t commit_index);
 int raft_log_install_snapshot(GV_RaftLog *log, uint64_t index, uint64_t term,
                               const void *data, size_t len);
 
-/* Read-back for raft_restore() after raft_log_open(). */
 uint64_t raft_log_term(const GV_RaftLog *log);
 int      raft_log_voted_for(const GV_RaftLog *log);
 uint64_t raft_log_commit(const GV_RaftLog *log);

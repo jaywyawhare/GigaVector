@@ -32,7 +32,6 @@ static int test_encode_fallback(void) {
     for (size_t i = 0; i < n; i++) ASSERT(e[i].weight > 0.0f, "positive weights");
     splade_free_entries(e);
 
-    /* Repeated term saturates (log(1+tf)) and still yields one entry. */
     ASSERT(splade_encode(enc, "alpha alpha alpha", &e, &n) == 0, "encode repeat");
     ASSERT(n == 1, "one unique term");
     ASSERT(e[0].weight > log1pf(1.0f) - 1e-6f, "tf=3 weight exceeds tf=1 weight");
@@ -65,7 +64,7 @@ static int test_end_to_end_search(void) {
 
     GV_LearnedSparseConfig icfg;
     ls_config_init(&icfg);
-    icfg.vocab_size = cfg.vocab_size; /* token ids are hashed into this space */
+    icfg.vocab_size = cfg.vocab_size;
     GV_LearnedSparseIndex *idx = ls_create(&icfg);
     ASSERT(idx != NULL, "create index");
 
@@ -77,9 +76,7 @@ static int test_end_to_end_search(void) {
     GV_LearnedSparseResult res[3];
     int n = splade_index_search(enc, idx, "deep neural networks learning", 3, res);
     ASSERT(n >= 1, "at least one hit");
-    /* The networks/neural/deep doc must rank first. */
     ASSERT(res[0].doc_index == (size_t)d1, "neural-networks doc ranks first");
-    /* The unrelated cooking doc must not appear. */
     for (int i = 0; i < n; i++) ASSERT(res[i].doc_index != (size_t)d2, "cooking doc excluded");
 
     ls_destroy(idx);

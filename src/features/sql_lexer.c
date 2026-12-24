@@ -69,7 +69,6 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
         return tok;
     }
 
-    /* Single-character tokens */
     if (c == '*') { lx->pos++; tok.type = GV_SQL_TOK_STAR;     return tok; }
     if (c == ',') { lx->pos++; tok.type = GV_SQL_TOK_COMMA;    return tok; }
     if (c == '(') { lx->pos++; tok.type = GV_SQL_TOK_LPAREN;   return tok; }
@@ -78,7 +77,6 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
     if (c == ']') { lx->pos++; tok.type = GV_SQL_TOK_RBRACKET; return tok; }
     if (c == ';') { lx->pos++; tok.type = GV_SQL_TOK_SEMICOLON; return tok; }
 
-    /* Two-character operators */
     if (c == '!' && lx->input[lx->pos + 1] == '=') {
         lx->pos += 2; tok.type = GV_SQL_TOK_NE; return tok;
     }
@@ -146,7 +144,6 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
         return tok;
     }
 
-    /* Number (including negative and decimal) */
     if (isdigit((unsigned char)c) || (c == '-' && isdigit((unsigned char)lx->input[lx->pos + 1]))) {
         size_t start = lx->pos;
         if (c == '-') lx->pos++;
@@ -155,7 +152,6 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
             lx->pos++;
             while (isdigit((unsigned char)lx->input[lx->pos])) lx->pos++;
         }
-        /* Scientific notation */
         if (lx->input[lx->pos] == 'e' || lx->input[lx->pos] == 'E') {
             lx->pos++;
             if (lx->input[lx->pos] == '+' || lx->input[lx->pos] == '-') lx->pos++;
@@ -169,7 +165,6 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
         return tok;
     }
 
-    /* Identifier or keyword */
     if (isalpha((unsigned char)c) || c == '_') {
         size_t start = lx->pos;
         lx->pos++;
@@ -179,7 +174,6 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
         }
         size_t len = lx->pos - start;
 
-        /* Check keywords */
         if (sql_kw_match(lx->input + start, len, "SELECT"))  { tok.type = GV_SQL_TOK_SELECT;  return tok; }
         if (sql_kw_match(lx->input + start, len, "FROM"))    { tok.type = GV_SQL_TOK_FROM;    return tok; }
         if (sql_kw_match(lx->input + start, len, "WHERE"))   { tok.type = GV_SQL_TOK_WHERE;   return tok; }
@@ -224,10 +218,6 @@ static GV_SQLToken sql_lexer_next(GV_SQLLexer *lx)
     tok.type = GV_SQL_TOK_ERROR;
     return tok;
 }
-
-/* Token buffer (pre-tokenise the full query) */
-
-/* Cap on nested WHERE-expression productions (recursion-depth DoS guard). */
 
 int sql_tokenize(GV_SQLTokenBuf *buf, const char *query)
 {

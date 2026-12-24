@@ -1,6 +1,3 @@
-/* Standalone HNSW build-time benchmark.
- * Builds an index of N random vectors and reports insert throughput.
- * Deterministic vector data (fixed PRNG seed) so timings are comparable. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -47,7 +44,6 @@ int main(int argc, char **argv) {
     printf("build: n=%zu dim=%zu  %.3f s  %.0f ins/s  %.1f us/ins\n",
            n, dim, secs, (double)n / secs, secs / (double)n * 1e6);
 
-    /* Recall@10 vs brute force over a fixed query subset. */
     size_t nq = n < 200 ? n : 200;
     size_t k = 10;
     size_t hit = 0, tot = 0;
@@ -55,13 +51,12 @@ int main(int argc, char **argv) {
     size_t *bf = malloc(n * sizeof(size_t));
     float  *bd = malloc(n * sizeof(float));
     for (size_t q = 0; q < nq; ++q) {
-        const float *qv = data + q * dim; /* query = an inserted point */
+        const float *qv = data + q * dim;
         for (size_t i = 0; i < n; ++i) {
             float s = 0; const float *v = data + i * dim;
             for (size_t d = 0; d < dim; ++d) { float e = qv[d]-v[d]; s += e*e; }
             bd[i] = s; bf[i] = i;
         }
-        /* partial selection of k smallest brute-force ids */
         for (size_t a = 0; a < k; ++a) {
             size_t m = a;
             for (size_t b = a+1; b < n; ++b) if (bd[b] < bd[m]) m = b;

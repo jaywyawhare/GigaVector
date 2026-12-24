@@ -17,16 +17,16 @@ typedef struct {
     GV_EventType event_type;
     size_t vector_index;
     uint64_t timestamp;
-    const char *collection;   /* NULL for default collection */
+    const char *collection;
 } GV_Event;
 
 typedef struct {
-    char *url;                /* Webhook URL to POST to */
-    GV_EventType event_mask;  /* Which events to trigger on */
-    char *secret;             /* Optional HMAC secret for signing */
-    int max_retries;          /* Max retry attempts (default: 3) */
-    int timeout_ms;           /* HTTP timeout (default: 5000) */
-    int active;               /* 1 = active, 0 = paused */
+    char *url;
+    GV_EventType event_mask;
+    char *secret;
+    int max_retries;
+    int timeout_ms;
+    int active;
 } GV_WebhookConfig;
 
 typedef void (*GV_ChangeCallback)(const GV_Event *event, void *user_data);

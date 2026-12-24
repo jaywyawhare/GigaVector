@@ -13,10 +13,6 @@
 #include <string.h>
 #include <stdint.h>
 
-/* ── Greedy graph coloring (undirected) ─────────────────────────────────────
- * Process nodes in dense-index order; assign each node the smallest color
- * index not used by any already-colored neighbor. labels[i] = color of node i;
- * num_labels = number of distinct colors used. */
 int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
@@ -27,15 +23,12 @@ int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
     size_t N = gv_ga_count(ctx);
     if (N == 0) {
         gv_ga_free(ctx);
-        return 0;  /* out already zeroed */
+        return 0;
     }
 
     uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
     int64_t  *labels   = (int64_t *)gv_alloc(N * sizeof(int64_t));
-    /* Scratch: "is color c forbidden by a neighbor of the current node".
-     * A node can need at most (degree) distinct neighbor colors, and colors
-     * are dense in [0, N), so N slots always suffice. */
-    uint8_t  *used     = (uint8_t *)gv_calloc(N, sizeof(uint8_t));  /* must start all-zero */
+    uint8_t  *used     = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
     if (!node_ids || !labels || !used) {
         gv_free(node_ids);
         gv_free(labels);
@@ -46,7 +39,7 @@ int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
 
     for (size_t i = 0; i < N; i++) {
         node_ids[i] = gv_ga_id(ctx, i);
-        labels[i]   = -1;  /* uncolored sentinel */
+        labels[i]   = -1;
     }
 
     size_t num_colors = 0;
@@ -54,9 +47,6 @@ int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
     for (size_t i = 0; i < N; i++) {
         const GV_GraphNode *node = gv_ga_node(ctx, node_ids[i]);
 
-        /* Mark colors of already-colored neighbors as forbidden, then reset
-         * only those slots afterward by rescanning the same neighbors (avoids
-         * an O(N) clear of `used` per node). */
         if (node) {
             for (size_t e = 0; e < node->out_count; e++) {
                 size_t ni = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
@@ -72,13 +62,11 @@ int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
             }
         }
 
-        /* Smallest color index not forbidden. */
         size_t c = 0;
         while (c < N && used[c]) c++;
         labels[i] = (int64_t)c;
         if (c + 1 > num_colors) num_colors = c + 1;
 
-        /* Reset the forbidden markers we set (walk the same neighbors). */
         if (node) {
             for (size_t e = 0; e < node->out_count; e++) {
                 size_t ni = gv_ga_index(ctx, node->out_edges[e].neighbor_id);
@@ -105,10 +93,6 @@ int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out) {
     return 0;
 }
 
-/* ── Greedy maximal independent set (undirected) ────────────────────────────
- * Process nodes in dense-index order; add a node to the set if none of its
- * neighbors are already in the set. scores[i] = 1.0 if node i is in the set,
- * else 0.0; node_ids[i] = gv_ga_id(ctx, i); count = N. */
 int graph_maximal_independent_set(const GV_GraphDB *g, GV_GraphNodeScores *out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
@@ -119,7 +103,7 @@ int graph_maximal_independent_set(const GV_GraphDB *g, GV_GraphNodeScores *out) 
     size_t N = gv_ga_count(ctx);
     if (N == 0) {
         gv_ga_free(ctx);
-        return 0;  /* out already zeroed */
+        return 0;
     }
 
     uint64_t *node_ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));

@@ -59,7 +59,6 @@ static int test_find_by_filter(void) {
     size_t indices[10];
     int n = db_find_by_filter(db, "color == \"red\"", indices, 10);
     ASSERT(n == 2, "should find 2 red vectors");
-    /* Indices 0 and 2 are red */
     int found0 = 0, found2 = 0;
     for (int i = 0; i < n; i++) {
         if (indices[i] == 0) found0 = 1;

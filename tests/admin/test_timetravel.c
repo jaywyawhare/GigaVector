@@ -135,7 +135,7 @@ static int test_gc(void) {
     tt_config_init(&cfg);
     cfg.max_versions = 5;
     cfg.gc_keep_count = 2;
-    cfg.auto_gc = 0; /* manual GC for test control */
+    cfg.auto_gc = 0;
 
     GV_TimeTravelManager *mgr = tt_create(&cfg);
     ASSERT(mgr != NULL, "create");
@@ -149,7 +149,6 @@ static int test_gc(void) {
     int removed = tt_gc(mgr);
     ASSERT(removed >= 0, "gc should not error");
 
-    /* After GC, at most max_versions entries remain (but at least gc_keep_count) */
     GV_VersionEntry entries[20];
     int remaining = tt_list_versions(mgr, entries, 20);
     ASSERT(remaining >= 0, "list_versions after gc");

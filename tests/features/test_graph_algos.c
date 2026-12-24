@@ -21,7 +21,6 @@ static int failures = 0;
     if (!(c)) { printf("FAIL: %s:%d: %s\n", __FILE__, __LINE__, (m)); failures++; } \
     else { printf("ok: %s\n", (m)); } } while (0)
 
-/* find the score for a given node_id in a scores result */
 static double score_of(const GV_GraphNodeScores *s, uint64_t id) {
     for (size_t i = 0; i < s->count; i++) if (s->node_ids[i] == id) return s->scores[i];
     return NAN;
@@ -76,18 +75,15 @@ int main(void) {
     ASSERT(graph_node_count(g) == 7, "7 nodes");
     ASSERT(graph_edge_count(g) == 8, "8 edges");
 
-    /* node enumeration */
     uint64_t ids[7];
     ASSERT(graph_get_all_node_ids(g, ids, 7) == 7, "enumerate all node ids");
 
     GV_GraphNodeScores sc; GV_GraphNodeLabels lb;
 
-    /* ---- centrality ---- */
     ASSERT(graph_degree_centrality(g, 0, &sc) == 0 && sc.count == 7, "degree centrality runs");
     graph_node_scores_free(&sc);
 
     ASSERT(graph_betweenness_centrality(g, 0, 1, &sc) == 0, "betweenness runs");
-    /* node 3 is the only bridge from the triangle into 4/5 -> highest betweenness */
     double b3 = score_of(&sc, id[3]), b1 = score_of(&sc, id[1]);
     ASSERT(b3 >= b1, "node 3 (bridge) betweenness >= node 1");
     graph_node_scores_free(&sc);
@@ -102,12 +98,9 @@ int main(void) {
     ASSERT(graph_pagerank_all(g, 100, 0.85, &sc) == 0 && sc.count == 7, "pagerank runs");
     double psum = 0; for (size_t i = 0; i < sc.count; i++) psum += sc.scores[i];
     ASSERT(fabs(psum - 1.0) < 1e-3, "pagerank sums to ~1");
-    /* node 4 receives rank from the triangle (via 3->4) but 6/7 are an isolated
-     * 2-cycle -> CSR-backed PageRank must rank node 4 above node 6 */
     ASSERT(score_of(&sc, id[4]) > score_of(&sc, id[6]), "CSR pagerank: node 4 > node 6");
     graph_node_scores_free(&sc);
 
-    /* HITS (CSR-backed) - hubs & authorities */
     GV_GraphNodeScores hubs, auth;
     ASSERT(graph_hits(g, 100, 1e-8, &hubs, &auth) == 0, "HITS runs");
     ASSERT(hubs.count == 7 && auth.count == 7, "HITS shapes 7");
@@ -115,7 +108,6 @@ int main(void) {
     ASSERT(fabs(hsum - 1.0) < 1e-2, "HITS authority vector ~L2-normalized");
     graph_node_scores_free(&hubs);
     graph_node_scores_free(&auth);
-    /* HITS with one output skipped (NULL) must not crash/leak */
     ASSERT(graph_hits(g, 50, 1e-8, NULL, &auth) == 0, "HITS with NULL hubs");
     graph_node_scores_free(&auth);
 
@@ -125,7 +117,6 @@ int main(void) {
     ASSERT(graph_article_rank(g, 100, 0.85, &sc) == 0, "article rank runs");
     graph_node_scores_free(&sc);
 
-    /* ---- community ---- */
     uint64_t tris = 0;
     ASSERT(graph_triangle_count(g, &sc, &tris) == 0, "triangle count runs");
     ASSERT(tris == 1, "exactly 1 undirected triangle {1,2,3}");
@@ -143,7 +134,6 @@ int main(void) {
     ASSERT(graph_label_propagation(g, 100, &lb) == 0 && lb.count == 7, "label propagation runs");
     graph_node_labels_free(&lb);
     ASSERT(graph_louvain(g, 10, &lb) == 0 && lb.count == 7, "louvain runs");
-    /* disconnected pair {6,7} must stay one community, distinct from the rest */
     ASSERT(label_of(&lb, id[6]) == label_of(&lb, id[7]), "louvain keeps {6,7}");
     ASSERT(label_of(&lb, id[1]) != label_of(&lb, id[6]),
            "louvain: triangle != isolated pair");
@@ -161,11 +151,9 @@ int main(void) {
            "leiden separates the three groups");
     graph_node_labels_free(&lb);
     ASSERT(graph_kcore(g, &lb) == 0 && lb.count == 7, "k-core runs");
-    /* triangle nodes have core number >= 2 */
     ASSERT(label_of(&lb, id[1]) >= 2, "triangle node core >= 2");
     graph_node_labels_free(&lb);
 
-    /* ---- paths ---- */
     ASSERT(graph_single_source_shortest_path(g, id[1], 0, 1, &sc) == 0, "SSSP runs");
     ASSERT((int)(score_of(&sc, id[2]) + 0.5) == 1, "dist 1->2 == 1");
     ASSERT((int)(score_of(&sc, id[3]) + 0.5) == 2, "dist 1->3 == 2");
@@ -185,13 +173,10 @@ int main(void) {
     ASSERT(graph_minimum_spanning_forest(g, &mst) == 0, "MST forest runs");
     graph_edge_set_free(&mst);
 
-    /* max flow 1->4: single augmenting path through the 3->4 bridge, capacity 1 */
     double flow = graph_max_flow(g, id[1], id[4]);
     ASSERT(flow >= 0.99 && flow <= 1.01, "max flow 1->4 == 1");
 
-    /* ---- matrix-native traversal (GraphBLAS-lite) ---- */
     uint64_t seed1[1] = { id[1] };
-    /* 1->2->3->4->5 is 4 hops; at k=3 node 4 is reached but node 5 is not yet */
     ASSERT(graph_khop_reachable(g, seed1, 1, 3, 1, &sc) == 0, "k-hop reachable runs");
     ASSERT(score_of(&sc, id[1]) == 1.0 && score_of(&sc, id[4]) == 1.0,
            "nodes 1 and 4 reachable from 1 within 3 hops (directed)");
@@ -212,8 +197,6 @@ int main(void) {
     ASSERT(score_of(&sc, id[6]) == 0.0, "node 6 gets no activation from seed 1");
     graph_node_scores_free(&sc);
 
-    /* ---- link prediction ---- */
-    /* nodes 1 and 3 both neighbor node 2 (undirected) -> common neighbor >= 1 */
     ASSERT(graph_common_neighbors(g, id[1], id[3]) >= 1.0, "common neighbors 1,3 >= 1");
     ASSERT(graph_jaccard_similarity(g, id[1], id[3]) > 0.0, "jaccard 1,3 > 0");
     ASSERT(graph_cosine_neighborhood(g, id[1], id[3]) > 0.0, "cosine 1,3 > 0");
@@ -225,9 +208,7 @@ int main(void) {
     ASSERT(graph_topk_similar(g, id[1], GV_GSIM_JACCARD, 3, &sc) == 0, "top-k similar runs");
     graph_node_scores_free(&sc);
 
-    /* ---- classification ---- */
     ASSERT(graph_coloring(g, &lb) == 0 && lb.count == 7, "coloring runs");
-    /* proper coloring: adjacent nodes differ. check the triangle edge 1-2 */
     ASSERT(label_of(&lb, id[1]) != label_of(&lb, id[2]), "adjacent nodes differ in color");
     ASSERT(lb.num_labels >= 3, "triangle needs >= 3 colors");
     graph_node_labels_free(&lb);
@@ -235,7 +216,6 @@ int main(void) {
     ASSERT(graph_maximal_independent_set(g, &sc) == 0 && sc.count == 7, "MIS runs");
     graph_node_scores_free(&sc);
 
-    /* ---- embeddings ---- */
     GV_GraphEmbeddings emb; memset(&emb, 0, sizeof(emb));
     ASSERT(graph_fastrp(g, 32, 3, NULL, 42, &emb) == 0, "FastRP runs");
     ASSERT(emb.count == 7 && emb.dim == 32, "FastRP shape 7x32");

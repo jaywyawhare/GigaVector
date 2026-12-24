@@ -58,7 +58,7 @@ static int test_manual_vacuum(void) {
 
     GV_VacuumConfig config;
     vacuum_config_init(&config);
-    config.min_deleted_count = 1; /* lower threshold for test */
+    config.min_deleted_count = 1;
 
     GV_VacuumManager *mgr = vacuum_create(db, &config);
     ASSERT(mgr != NULL, "create vacuum manager");
@@ -127,7 +127,7 @@ static int test_auto_vacuum_start_stop(void) {
 
     GV_VacuumConfig config;
     vacuum_config_init(&config);
-    config.interval_sec = 3600; /* long interval so it does not run during test */
+    config.interval_sec = 3600;
 
     GV_VacuumManager *mgr = vacuum_create(db, &config);
     ASSERT(mgr != NULL, "create vacuum manager");

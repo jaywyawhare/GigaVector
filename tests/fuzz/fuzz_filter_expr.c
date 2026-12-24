@@ -19,7 +19,6 @@
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size > FUZZ_MAX_INPUT) return 0;
 
-    /* filter_parse expects a NUL-terminated expression; copy and terminate. */
     char *expr = (char *)gv_alloc(size + 1);
     if (!expr) return 0;
     if (size) memcpy(expr, data, size);

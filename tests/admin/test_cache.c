@@ -36,7 +36,7 @@ static int test_cache_create_destroy(void) {
 static int test_cache_store_and_lookup(void) {
     GV_CacheConfig config;
     cache_config_init(&config);
-    config.ttl_seconds = 0; /* No expiry for testing */
+    config.ttl_seconds = 0;
     GV_Cache *cache = cache_create(&config);
     ASSERT(cache != NULL, "cache creation");
 
@@ -127,7 +127,6 @@ static int test_cache_mutation_invalidation(void) {
     GV_CachedResult result;
     memset(&result, 0, sizeof(result));
     int hit = cache_lookup(cache, query, 4, 1, 0, &result);
-    /* Might still be a hit (threshold not yet reached) */
     if (hit == 1) cache_free_result(&result);
 
     cache_notify_mutation(cache);

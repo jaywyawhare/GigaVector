@@ -32,26 +32,26 @@ typedef enum {
     GV_FILTER_OP_GE,
     GV_FILTER_OP_CONTAINS,
     GV_FILTER_OP_PREFIX,
-    GV_FILTER_OP_IN,       /* field IN [v1, v2, ...] - set membership */
-    GV_FILTER_OP_BETWEEN,  /* field BETWEEN lo AND hi - inclusive numeric range */
-    GV_FILTER_OP_GEORADIUS, /* field GEORADIUS lat, lon, meters - great-circle radius */
-    GV_FILTER_OP_GEOBBOX,   /* field GEOBBOX minLat, minLon, maxLat, maxLon - box */
-    GV_FILTER_OP_ISNULL,    /* field IS NULL - payload key absent */
-    GV_FILTER_OP_ISNOTNULL  /* field IS NOT NULL - payload key present */
+    GV_FILTER_OP_IN,
+    GV_FILTER_OP_BETWEEN,
+    GV_FILTER_OP_GEORADIUS,
+    GV_FILTER_OP_GEOBBOX,
+    GV_FILTER_OP_ISNULL,
+    GV_FILTER_OP_ISNOTNULL
 } GV_FilterOp;
 
 typedef struct GV_FilterNode {
     GV_FilterNodeType type;
     struct GV_FilterNode *left;
     struct GV_FilterNode *right;
-    struct GV_FilterNode *child; /* for NOT */
+    struct GV_FilterNode *child;
     char *key;
     char *value;
     double numeric_value;
-    double numeric_value2;        /* upper bound for BETWEEN; center lon for GEORADIUS */
-    double numeric_value3;        /* radius for GEORADIUS; max lat for GEOBBOX */
+    double numeric_value2;
+    double numeric_value3;
     double numeric_value4;
-    char **values;               /* arena-allocated list for IN */
+    char **values;
     double *num_values;
     size_t n_values;
     int is_numeric;
@@ -394,7 +394,6 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
     p->current.text = NULL;
     filter_parser_advance(p);
 
-    /* field IN [v1, v2, ...] - set membership (string or numeric). */
     if (p->current.type == TOK_IN) {
         filter_parser_advance(p);
         if (p->current.type != TOK_LBRACK) return NULL;
@@ -411,7 +410,7 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
             if (p->current.type == TOK_COMMA) { filter_parser_advance(p); continue; }
             if (p->current.type != TOK_RBRACK) return NULL;
         }
-        filter_parser_advance(p); /* consume ] */
+        filter_parser_advance(p);
         GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) return NULL;
         node->key = key;
@@ -431,7 +430,6 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         return node;
     }
 
-    /* field BETWEEN lo AND hi - inclusive numeric range. */
     if (p->current.type == TOK_BETWEEN) {
         filter_parser_advance(p);
         double lo, hi;
@@ -451,8 +449,6 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
         return node;
     }
 
-    /* field GEORADIUS lat, lon, meters - the field stores "lat,lon" and matches
-     * when within `meters` great-circle distance of the given center. */
     if (p->current.type == TOK_GEORADIUS) {
         filter_parser_advance(p);
         double nums[3];
@@ -464,21 +460,19 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
                 filter_parser_advance(p);
             }
         }
-        if (nums[2] < 0) return NULL; /* radius must be non-negative */
+        if (nums[2] < 0) return NULL;
         GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) return NULL;
         node->key = key;
         node->op = GV_FILTER_OP_GEORADIUS;
-        node->numeric_value = nums[0];   /* center lat  */
-        node->numeric_value2 = nums[1];  /* center lon  */
-        node->numeric_value3 = nums[2];  /* radius (m)  */
+        node->numeric_value = nums[0];
+        node->numeric_value2 = nums[1];
+        node->numeric_value3 = nums[2];
         node->numeric_value4 = cos(nums[0] * (3.14159265358979323846 / 180.0));
         node->is_numeric = 1;
         return node;
     }
 
-    /* field GEOBBOX minLat, minLon, maxLat, maxLon - the field stores "lat,lon"
-     * and matches when the point falls inside the axis-aligned box. */
     if (p->current.type == TOK_GEOBBOX) {
         filter_parser_advance(p);
         double nums[4];
@@ -490,20 +484,19 @@ static GV_FilterNode *filter_parse_primary(GV_FilterParser *p) {
                 filter_parser_advance(p);
             }
         }
-        if (nums[0] > nums[2] || nums[1] > nums[3]) return NULL; /* min must be <= max */
+        if (nums[0] > nums[2] || nums[1] > nums[3]) return NULL;
         GV_FilterNode *node = filter_node_new(p, GV_FILTER_NODE_COMPARISON);
         if (!node) return NULL;
         node->key = key;
         node->op = GV_FILTER_OP_GEOBBOX;
-        node->numeric_value = nums[0];   /* min lat */
-        node->numeric_value2 = nums[1];  /* min lon */
-        node->numeric_value3 = nums[2];  /* max lat */
-        node->numeric_value4 = nums[3];  /* max lon */
+        node->numeric_value = nums[0];
+        node->numeric_value2 = nums[1];
+        node->numeric_value3 = nums[2];
+        node->numeric_value4 = nums[3];
         node->is_numeric = 1;
         return node;
     }
 
-    /* field IS NULL / field IS NOT NULL - payload key presence test. */
     if (p->current.type == TOK_IS) {
         filter_parser_advance(p);
         int negate = 0;

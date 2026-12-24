@@ -13,9 +13,6 @@
 
 #define GV_DISK_PAGE_CACHE_BUCKETS 64u
 
-/* Per-thread scratch buffer for lookup()'s private page copy: a copy keeps the
- * borrowed-pointer signature safe against concurrent eviction/free, but the
- * returned pointer is only valid until the next lookup on the same thread. */
 typedef struct DiskPageLookupScratch {
     uint8_t *data;
     size_t cap;
@@ -31,7 +28,6 @@ static void disk_page_scratch_destroy(void *p)
 
 GV_TLS_KEY_DEFINE(g_scratch_key, g_scratch_once, disk_page_scratch_key_create, disk_page_scratch_destroy)
 
-/* Return this thread's scratch buffer sized to at least @p len, or NULL on OOM. */
 static uint8_t *disk_page_scratch_get(size_t len)
 {
     GV_TLS_KEY_ENSURE(g_scratch_once, disk_page_scratch_key_create);
@@ -85,7 +81,6 @@ static void disk_page_cache_unlink(GV_DiskPageCache *cache, DiskPageCacheNode *n
     node->lru_prev = node->lru_next = NULL;
 }
 
-/* Link a node that is NOT currently in the LRU list at the head (most-recent). */
 static void disk_page_cache_push_front(GV_DiskPageCache *cache, DiskPageCacheNode *node)
 {
     node->lru_prev = NULL;
@@ -95,8 +90,6 @@ static void disk_page_cache_push_front(GV_DiskPageCache *cache, DiskPageCacheNod
     if (!cache->lru_tail) cache->lru_tail = node;
 }
 
-/* Move an existing (already-linked) node to the head. Must not be called on a
- * node that is not in the list - unlink() would corrupt head/tail otherwise. */
 static void disk_page_cache_touch(GV_DiskPageCache *cache, DiskPageCacheNode *node)
 {
     disk_page_cache_unlink(cache, node);
@@ -141,8 +134,6 @@ GV_DiskPageCache *gv_disk_page_cache_create(size_t max_bytes)
 void gv_disk_page_cache_destroy(GV_DiskPageCache *cache)
 {
     if (!cache) return;
-    /* Free the bucket chains first, then destroy the mutex LAST so we never
-     * tear down the lock while its protected data is still being walked. */
     for (size_t i = 0; i < GV_DISK_PAGE_CACHE_BUCKETS; ++i) {
         DiskPageCacheNode *node = cache->buckets[i];
         while (node) {
@@ -160,15 +151,13 @@ void gv_disk_page_cache_set_max_bytes(GV_DiskPageCache *cache, size_t max_bytes)
     if (!cache) return;
     pthread_mutex_lock(&cache->lock);
     cache->max_bytes = max_bytes;
-    disk_page_cache_evict(cache); /* lock-free helper; called with lock held */
+    disk_page_cache_evict(cache);
     pthread_mutex_unlock(&cache->lock);
 }
 
 void gv_disk_page_cache_get_stats(const GV_DiskPageCache *cache, GV_DiskPageCacheStats *out)
 {
     if (!cache || !out) return;
-    /* The lock is a mutable implementation detail; take it even on the const
-     * handle so stats are read as a consistent snapshot w.r.t. writers. */
     pthread_mutex_t *lock = (pthread_mutex_t *)&cache->lock;
     pthread_mutex_lock(lock);
     memset(out, 0, sizeof(*out));
@@ -188,14 +177,8 @@ const uint8_t *gv_disk_page_cache_lookup(GV_DiskPageCache *cache, const char *ke
     for (DiskPageCacheNode *node = cache->buckets[hash % GV_DISK_PAGE_CACHE_BUCKETS];
          node; node = node->hash_next) {
         if (node->hash == hash && strcmp(node->key, key) == 0) {
-            /* Copy the entry's bytes into this thread's private scratch buffer
-             * WHILE HOLDING THE LOCK. The returned pointer aliases the scratch
-             * copy, not node->data, so it stays valid even if another thread
-             * evicts and frees this node immediately after we unlock. */
             uint8_t *scratch = disk_page_scratch_get(node->len);
             if (!scratch) {
-                /* Out of memory for the copy: treat as a miss rather than
-                 * returning a borrowed (unsafe) pointer. */
                 cache->misses++;
                 pthread_mutex_unlock(&cache->lock);
                 return NULL;
@@ -261,7 +244,7 @@ int gv_disk_page_cache_insert(GV_DiskPageCache *cache, const char *key,
     node->hash = hash;
     node->hash_next = cache->buckets[bucket];
     cache->buckets[bucket] = node;
-    disk_page_cache_push_front(cache, node);  /* new node: link without unlink */
+    disk_page_cache_push_front(cache, node);
     cache->count++;
     cache->used_bytes += len;
     disk_page_cache_evict(cache);

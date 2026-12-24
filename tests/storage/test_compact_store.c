@@ -1,4 +1,3 @@
-/* Low-precision (fp16/int8) compact vector store: codec fidelity, memory, search. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -10,7 +9,6 @@ static int failures = 0;
                           else { printf("ok: %s\n", (m)); } } while (0)
 
 int main(void) {
-    /* fp16 codec fidelity over a typical embedding range */
     float maxerr = 0.0f;
     srand(7);
     for (int i = 0; i < 20000; i++) {
@@ -35,14 +33,12 @@ int main(void) {
     ASSERT(compact_store_memory_bytes(f16) * 2 == f32b, "fp16 = half the RAM of float32");
     ASSERT(compact_store_memory_bytes(i8) < f32b / 3, "int8 < a third the RAM of float32");
 
-    /* nearest neighbour of a stored vector must be itself */
     size_t ids[16]; float ds[16];
     int n = compact_store_search(f16, v, K, GV_DISTANCE_EUCLIDEAN, ids, ds);
     ASSERT(n == (int)K && ids[0] == 0, "fp16 search returns self as nearest");
     n = compact_store_search(i8, v, K, GV_DISTANCE_EUCLIDEAN, ids, ds);
     ASSERT(n == (int)K && ids[0] == 0, "int8 search returns self as nearest");
 
-    /* decode round-trips a stored vector within tolerance */
     float out[48];
     ASSERT(compact_store_get(f16, 5, out) == 0, "decode ok");
     float re = 0; for (size_t d = 0; d < D; d++) re += fabsf(out[d] - v[5 * D + d]);

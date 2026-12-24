@@ -8,8 +8,6 @@
 extern "C" {
 #endif
 
-/* Prefixed to avoid colliding with storage/transaction.h's GV_TXN_* macros when
- * both headers are visible in one translation unit (e.g. via gigavector.h). */
 typedef enum {
     GV_MVCC_TXN_ACTIVE = 0,
     GV_MVCC_TXN_COMMITTED = 1,
@@ -21,9 +19,9 @@ typedef struct GV_Transaction GV_Transaction;
 
 typedef struct {
     size_t vector_index;
-    uint64_t create_txn;    /* txn that created this version */
-    uint64_t delete_txn;    /* txn that deleted it (0 = alive) */
-    float *data;            /* vector data copy */
+    uint64_t create_txn;
+    uint64_t delete_txn;
+    float *data;
     size_t dimension;
 } GV_MVCCVersion;
 

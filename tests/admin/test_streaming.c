@@ -224,7 +224,6 @@ static int test_start_stop(void) {
            "state after start should be RUNNING, STOPPED, or ERROR");
 
     rc = stream_stop(consumer);
-    /* Stop may return 0 (success) or already stopped */
 
     stream_destroy(consumer);
     db_close(db);
@@ -248,14 +247,13 @@ static int test_pause_resume(void) {
     ASSERT(rc == 0, "start");
 
     rc = stream_pause(consumer);
-    /* rc == 0 means paused, non-zero means already stopped - both OK */
 
     int waited = 0;
     GV_StreamState state;
     do {
         state = stream_get_state(consumer);
         if (state != GV_STREAM_RUNNING) break;
-        usleep(10000); /* 10ms */
+        usleep(10000);
         waited += 10;
     } while (waited < 5000);
 
@@ -263,7 +261,6 @@ static int test_pause_resume(void) {
            "state after pause should be PAUSED, STOPPED, or ERROR");
 
     rc = stream_resume(consumer);
-    /* Similarly, resume may fail if already stopped */
 
     state = stream_get_state(consumer);
     ASSERT(state == GV_STREAM_RUNNING || state == GV_STREAM_PAUSED ||
@@ -289,7 +286,6 @@ static int test_commit(void) {
     GV_StreamConsumer *consumer = stream_create(db, &cfg);
     ASSERT(consumer != NULL, "create");
 
-    /* Commit should work even when stopped (commits current state) */
     int rc = stream_commit(consumer);
     ASSERT(rc == 0, "stream_commit should succeed");
 
@@ -415,14 +411,13 @@ static int test_actual_ingestion(void) {
     rc = stream_stop(consumer);
     ASSERT(rc == 0, "stream_stop should succeed");
 
-    /* wait up to 200ms for stop to take effect */
     {
         int stop_waited = 0;
         GV_StreamState stop_state;
         do {
             stop_state = stream_get_state(consumer);
             if (stop_state != GV_STREAM_RUNNING) break;
-            usleep(10000); /* 10ms */
+            usleep(10000);
             stop_waited += 10;
         } while (stop_waited < 200);
     }

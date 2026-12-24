@@ -25,7 +25,7 @@
 
 static const GV_MMRConfig DEFAULT_CONFIG = {
     .lambda        = 0.7f,
-    .distance_type = 1       /* GV_DISTANCE_COSINE */
+    .distance_type = 1
 };
 
 void mmr_config_init(GV_MMRConfig *config) {
@@ -50,7 +50,6 @@ static void normalize_scores(float *scores, size_t count) {
 
     float range = max_val - min_val;
     if (range < 1e-12f) {
-        /* All scores are effectively equal */
         for (size_t i = 0; i < count; i++) {
             scores[i] = 1.0f;
         }
@@ -67,7 +66,6 @@ static int mmr_rerank_impl(const float *query, size_t dimension,
                            const float *candidate_distances, size_t candidate_count,
                            size_t k, const GV_MMRConfig *config,
                            GV_MMRResult *results) {
-    /* Argument validation */
     if (!query || !candidates || !candidate_indices || !candidate_distances || !results) {
         return -1;
     }
@@ -82,16 +80,13 @@ static int mmr_rerank_impl(const float *query, size_t dimension,
         cfg = DEFAULT_CONFIG;
     }
 
-    /* Clamp lambda to [0, 1] */
     if (cfg.lambda < 0.0f) cfg.lambda = 0.0f;
     if (cfg.lambda > 1.0f) cfg.lambda = 1.0f;
 
     GV_DistanceType dist_type = (GV_DistanceType)cfg.distance_type;
 
-    /* Limit k to candidate_count */
     if (k > candidate_count) k = candidate_count;
 
-    /* Compute and normalise relevance scores */
     int relevance_on_heap = 0;
     float *relevance = (float *)gv_tls_alloc_or_heap(
         candidate_count * sizeof(float), sizeof(float), &relevance_on_heap);
@@ -180,7 +175,6 @@ int mmr_rerank(const float *query, size_t dimension,
 static int mmr_search_impl(const void *db_ptr, const float *query, size_t dimension,
                            size_t k, size_t oversample, const GV_MMRConfig *config,
                            GV_MMRResult *results) {
-    /* Argument validation */
     const GV_Database *db = (const GV_Database *)db_ptr;
     if (!db || !query || !results) return -1;
     if (dimension == 0 || k == 0) return -1;
@@ -193,7 +187,6 @@ static int mmr_search_impl(const void *db_ptr, const float *query, size_t dimens
         cfg = DEFAULT_CONFIG;
     }
 
-    /* Ensure a sane oversample factor */
     if (oversample < 1) oversample = 1;
 
     size_t fetch_k = k * oversample;
@@ -255,7 +248,6 @@ static int mmr_search_impl(const void *db_ptr, const float *query, size_t dimens
         return rc;
     }
 
-    /* Apply MMR reranking */
     int result_count = mmr_rerank_impl(query, dimension,
                                      cand_vectors, cand_indices,
                                      cand_distances, valid,

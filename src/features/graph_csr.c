@@ -13,7 +13,6 @@
 #include <string.h>
 #include <pthread.h>
 
-/* Row-parallel SpMV worker: rows [start,end) of A x -> y. */
 typedef struct {
     const GV_CSR *A;
     const double *x;
@@ -52,8 +51,6 @@ void gv_csr_free(GV_CSR *m) {
     gv_free(m);
 }
 
-/* Visit the neighbors (dense index + weight) of node index i for the chosen
- * orientation, invoking cb(user, j, w). Returns -1 if the node vanished. */
 typedef void (*csr_nb_cb)(void *user, uint32_t j, float w);
 
 static int csr_visit(const GV_GraphDB *g, const GV_GAContext *ctx,
@@ -89,17 +86,14 @@ static int csr_visit(const GV_GraphDB *g, const GV_GAContext *ctx,
     return 0;
 }
 
-/* Dedup state for one row: `stamp[j]==gen` means column j is already present in
- * the current row at nnz slot `pos[j]`. */
 typedef struct {
     uint64_t *stamp;
     size_t   *pos;
     uint64_t  gen;
-    /* pass-1: count; pass-2: fill */
-    size_t    count;      /* deduped entries in current row */
-    uint32_t *col_idx;    /* pass-2 target (or NULL in pass-1) */
-    float    *val;        /* pass-2 target (weighted) or NULL */
-    size_t    base;       /* row start offset in pass-2 */
+    size_t    count;
+    uint32_t *col_idx;
+    float    *val;
+    size_t    base;
     int       weighted;
     int       keep_parallel;
     int       drop_self;
@@ -124,7 +118,7 @@ static void csr_fill_cb(void *user, uint32_t j, float w) {
         if (s->weighted) s->val[slot] = w;
         s->count++;
     } else if (s->weighted) {
-        s->val[s->pos[j]] += w;   /* accumulate parallel edges */
+        s->val[s->pos[j]] += w;
     }
 }
 
@@ -139,9 +133,6 @@ GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
     size_t N = gv_ga_count(ctx);
     int weighted = (flags & GV_CSR_WEIGHTED) != 0;
 
-    /* Snapshot consistency: a pinned context already holds the graph read
-     * lock for its whole lifetime; an external context needs us to take it
-     * around the build so concurrent mutations can't tear the snapshot. */
     int external = !gv_ga_pinned(ctx);
     if (external) graph_read_lock(g);
 
@@ -150,7 +141,7 @@ GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
     m->n = N;
     m->row_ptr = (size_t *)gv_calloc(N + 1, sizeof(size_t));
     if (!m->row_ptr) { gv_csr_free(m); if (external) graph_read_unlock(g); return NULL; }
-    if (N == 0) { if (external) graph_read_unlock(g); return m; }  /* valid empty matrix */
+    if (N == 0) { if (external) graph_read_unlock(g); return m; }
 
     uint64_t *stamp = (uint64_t *)gv_calloc(N, sizeof(uint64_t));
     size_t   *pos   = (size_t *)gv_alloc(N * sizeof(size_t));
@@ -168,7 +159,6 @@ GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
     st.keep_parallel = (flags & GV_CSR_KEEP_PARALLEL) != 0;
     st.drop_self = (flags & GV_CSR_NO_SELF_LOOPS) != 0;
 
-    /* Pass 1: count deduped nnz per row -> row_ptr. */
     for (size_t i = 0; i < N; i++) {
         st.gen = (uint64_t)i + 1;
         st.count = 0;
@@ -199,9 +189,8 @@ GV_CSR *gv_csr_build_ex(const GV_GraphDB *g, const GV_GAContext *ctx,
         }
         st.col_idx = m->col_idx;
         st.val = m->val;
-        /* Pass 2: fill (reuse stamp with a fresh generation range). */
         for (size_t i = 0; i < N; i++) {
-            st.gen = (uint64_t)N + i + 2;  /* disjoint from pass-1 gens */
+            st.gen = (uint64_t)N + i + 2;
             st.count = 0;
             st.row = (uint32_t)i;
             st.base = m->row_ptr[i];
@@ -296,7 +285,7 @@ void gv_csr_spmm_dense(const GV_CSR *A, const double *B, size_t k, double *C) {
         for (size_t p = s; p < e; p++) {
             const double * restrict brow = B + (size_t)ci[p] * k;
             double w = v ? (double)v[p] : 1.0;
-            for (size_t c = 0; c < k; c++) crow[c] += w * brow[c];  /* axpy, auto-vectorized */
+            for (size_t c = 0; c < k; c++) crow[c] += w * brow[c];
         }
     }
 }
@@ -314,16 +303,9 @@ void gv_csr_bool_spmv(const GV_CSR *A, const uint8_t *x, uint8_t *y) {
 }
 
 
-/* ── Incremental patching ──────────────────────────────────────────────────
- * Rebuild only the rows touched by a batch of edge add/remove deltas,
- * copying untouched rows verbatim. For small mutation batches this avoids
- * re-enumerating every node's adjacency (the dominant cost of a full
- * build: per-node hash lookups + pointer chasing). Returns 0 on success,
- * -1 if any delta endpoint is absent from ctx (caller must fall back to a
- * full rebuild). */
 typedef struct {
-    uint64_t *stamp;    /* dedup stamps, length N */
-    size_t   *pos;      /* nnz slot per column, length N */
+    uint64_t *stamp;
+    size_t   *pos;
 } CsrPatchScratch;
 
 static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
@@ -333,7 +315,6 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
     size_t N = m->n;
     if (N == 0) return 0;
 
-    /* Resolve endpoints to dense indices up front; unknown node -> rebuild. */
     for (size_t d = 0; d < nd; d++) {
         if (gv_ga_index(ctx, deltas[d].source) == (size_t)-1 ||
             gv_ga_index(ctx, deltas[d].target) == (size_t)-1)
@@ -367,7 +348,6 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
     int external = !gv_ga_pinned(ctx);
     if (external) graph_read_lock(g);
 
-    /* count pass over touched rows only */
     for (size_t i = 0; i < N; i++) {
         if (!row_touched[i]) { out->row_ptr[i + 1] = m->row_ptr[i + 1] - m->row_ptr[i]; continue; }
         st.gen = (uint64_t)i + 1;
@@ -387,7 +367,6 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
             if (external) graph_read_unlock(g);
             return -1;
         }
-        /* fill pass: touched rows from live graph, rest copied verbatim */
         for (size_t i = 0; i < N; i++) {
             size_t s = out->row_ptr[i], e = out->row_ptr[i + 1];
             size_t len = e - s;
@@ -409,13 +388,12 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
     }
     if (external) graph_read_unlock(g);
 
-    /* Swap arrays into m so cache identity survives. */
     gv_free(m->row_ptr); gv_free(m->col_idx); gv_free(m->val);
     m->row_ptr = out->row_ptr;
     m->col_idx = out->col_idx;
     m->val     = out->val;
     m->nnz     = out->nnz;
-    gv_free(out);   /* struct shell only; arrays now owned by m */
+    gv_free(out);
 
     gv_free(sc.stamp);
     gv_free(sc.pos);
@@ -424,12 +402,6 @@ static int csr_patch_rows(const GV_GraphDB *g, const GV_GAContext *ctx,
 
 #define GV_CSR_PATCH_MAX_DELTAS 1024
 
-/* ── Memoized builds ───────────────────────────────────────────────────────
- * Analytics repeatedly rebuild the same CSR while the graph is unchanged;
- * key the cache by the graph's process-unique id (gdb_graph_uid, never reused)
- * plus its mutation version, and drop stale entries on change. graph_destroy
- * forgets a graph's entries; other graphs' entries are only evicted when no
- * slot is free. */
 #define GV_CSR_CACHE_SLOTS 6
 
 typedef struct {
@@ -531,7 +503,7 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
     uint64_t ver = graph_version(g);
     size_t n_ctx = gv_ga_count(ctx);
 
-    GV_CSR *base = NULL;      /* freshest stale matrix of this combo */
+    GV_CSR *base = NULL;
     uint64_t base_ver = 0;
 
     pthread_mutex_lock(&g_csr_cache_mu);
@@ -541,9 +513,6 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
         if (!s->m || s->gid != gid) continue;
         int match_combo = s->dir == dir && s->weighted == (weighted ? 1 : 0);
         if (s->version == ver) {
-            /* current-version entry: serve any matching combo, and NEVER
-             * expire other combos of this snapshot - callers may still hold
-             * those pointers (e.g. PageRank keeps IN while building OUT). */
             if (match_combo && s->m->n == n_ctx) {
                 s->pins++;
                 GV_CSR *hit = s->m;
@@ -563,8 +532,6 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
     }
     pthread_mutex_unlock(&g_csr_cache_mu);
 
-    /* Incremental fast path: small edge-only delta -> patch touched rows.
-     * Falls back to a full rebuild whenever coverage or endpoints are off. */
     if (base && base->n == n_ctx) {
         size_t nd = 0;
         if (graph_edge_deltas_since(g, base_ver, NULL, 0, &nd) == 0 &&
@@ -593,7 +560,6 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
                     graph_version(g) == ver) {
                     gv_free(touched);
                     gv_free(dl);
-                    /* patched matrix is current: install and serve it */
                     return csr_cache_install(gid, ver, dir, weighted, base);
                 }
                 gv_free(touched);
@@ -604,11 +570,9 @@ GV_CSR *gv_csr_build_cached(const GV_GraphDB *g, const GV_GAContext *ctx,
 
     if (base) { gv_csr_free(base); base = NULL; }
 
-    /* Build outside the mutex: gv_csr_build takes the graph read lock and
-     * may be slow. Concurrent duplicate builds are possible but harmless. */
     GV_CSR *m = gv_csr_build(g, ctx, dir, weighted);
     if (!m) return NULL;
 
-    if (graph_version(g) != ver) return m;  /* raced: caller-owned fallback */
+    if (graph_version(g) != ver) return m;
     return csr_cache_install(gid, ver, dir, weighted, m);
 }

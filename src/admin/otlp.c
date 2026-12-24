@@ -29,7 +29,6 @@
  * represented as hex - the minimum trace-id width for OTLP).
  */
 static void u64_to_hex32(uint64_t val, char out[33]) {
-    /* Pad to 32 hex chars (16 bytes) by zero-prefixing the 16-char form. */
     snprintf(out, 33, "%016" PRIx64 "%016" PRIx64, (uint64_t)0, val);
 }
 
@@ -74,7 +73,6 @@ static int buf_appendf(char **buf, size_t *len, size_t *capacity,
     int n = gv_vsnprintf_c(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
     if (n < 0 || (size_t)n >= sizeof(tmp)) {
-        /* Fall back to a large stack buffer. */
         char *big = gv_alloc((size_t)n + 1);
         if (!big) return -1;
         va_start(ap, fmt);
@@ -96,7 +94,6 @@ char *otlp_build_trace_json(const GV_QueryTrace *trace) {
     if (!buf) return NULL;
     buf[0] = '\0';
 
-    /* OTLP ExportTraceServiceRequest (JSON mapping) */
     if (buf_append(&buf, &len, &cap,
                    "{\"resourceSpans\":[{\"resource\":{\"attributes\":["
                    "{\"key\":\"service.name\","
@@ -123,7 +120,6 @@ char *otlp_build_trace_json(const GV_QueryTrace *trace) {
             if (buf_append(&buf, &len, &cap, ",") != 0) goto oom;
         }
 
-        /* Escape span name */
         const char *name = span->name ? span->name : "";
         char escaped[512];
         size_t eo = 0;
@@ -177,7 +173,6 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
     if (!buf) goto oom;
     buf[0] = '\0';
 
-    /* OTLP ExportMetricsServiceRequest (JSON mapping) */
     if (buf_append(&buf, &len, &cap,
                    "{\"resourceMetrics\":[{\"resource\":{\"attributes\":["
                    "{\"key\":\"service.name\","
@@ -186,7 +181,6 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
                    "\"metrics\":[") != 0)
         goto oom;
 
-    /* total_inserts gauge */
     if (buf_appendf(&buf, &len, &cap,
                     "{\"name\":\"gigavector.total_inserts\","
                     "\"description\":\"Total vectors inserted\","
@@ -195,7 +189,6 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
                     snap_total_inserts) != 0)
         goto oom;
 
-    /* total_queries gauge */
     if (buf_appendf(&buf, &len, &cap,
                     ",{\"name\":\"gigavector.total_queries\","
                     "\"description\":\"Total search queries\","
@@ -204,7 +197,6 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
                     snap_total_queries) != 0)
         goto oom;
 
-    /* current_qps gauge */
     if (buf_appendf(&buf, &len, &cap,
                     ",{\"name\":\"gigavector.current_qps\","
                     "\"description\":\"Current queries per second\","
@@ -213,7 +205,6 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
                     snap_current_qps) != 0)
         goto oom;
 
-    /* current_ips gauge */
     if (buf_appendf(&buf, &len, &cap,
                     ",{\"name\":\"gigavector.current_ips\","
                     "\"description\":\"Current inserts per second\","
@@ -222,19 +213,6 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
                     snap_current_ips) != 0)
         goto oom;
 
-    /*
-     * search latency histogram
-     *
-     * OTLP requires len(bucketCounts) == len(explicitBounds) + 1, where the
-     * final bucketCounts entry is the implicit (+Inf) overflow bucket. Our
-     * histogram has `hist_bucket_count` non-cumulative bucket counts, where
-     * buckets[i] counts samples in (boundaries[i-1], boundaries[i]] and the
-     * last bucket also absorbs anything above boundaries[count-2]. We
-     * therefore export the first (count-1) boundaries as explicitBounds and
-     * all `count` bucket counts as bucketCounts, so the last count serves as
-     * the +Inf overflow bucket. This satisfies the length invariant and the
-     * non-cumulative bucketCounts semantics OTLP expects.
-     */
     if (hist_buckets && hist_boundaries && hist_bucket_count > 0) {
 
         if (buf_append(&buf, &len, &cap,
@@ -250,7 +228,6 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
                         (double)hist_sum_latency_us) != 0)
             goto oom;
 
-        /* bucketCounts: all `hist_bucket_count` counts (last == +Inf bucket) */
         for (size_t i = 0; i < hist_bucket_count; i++) {
             if (i > 0) {
                 if (buf_append(&buf, &len, &cap, ",") != 0) goto oom;
@@ -261,7 +238,6 @@ char *otlp_build_metrics_json(const struct GV_Database *db) {
                 goto oom;
         }
 
-        /* explicitBounds: first (hist_bucket_count - 1) boundaries */
         if (buf_append(&buf, &len, &cap, "],\"explicitBounds\":[") != 0)
             goto oom;
 
@@ -324,7 +300,6 @@ int otlp_export_trace(const GV_OtlpConfig *config, const GV_QueryTrace *trace) {
 
 int otlp_export_metrics(const GV_OtlpConfig *config, const struct GV_Database *db) {
     if (!config || !config->enabled) return -1;
-    /* Use metrics_endpoint if set, fall back to traces endpoint */
     const char *url = config->metrics_endpoint[0] ? config->metrics_endpoint
                                                    : config->endpoint;
     if (!url || !url[0]) return -1;

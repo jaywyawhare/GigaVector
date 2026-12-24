@@ -17,31 +17,31 @@
 #include "core/utils.h"
 #include "features/json.h"
 
-#define MAX_RESPONSE_SIZE (10 * 1024 * 1024)  // 10MB for batch responses
+#define MAX_RESPONSE_SIZE (10 * 1024 * 1024)
 #define DEFAULT_BATCH_SIZE 100
 #define DEFAULT_TIMEOUT 30
 
 typedef struct CacheEntry {
-    char *key;                    /* Text key */
-    float *embedding;             /* Embedding vector */
-    size_t embedding_dim;         /* Dimension */
-    time_t timestamp;             /* Creation time */
-    uint64_t access_count;        /* Access count for LRU */
-    struct CacheEntry *next;      /* Hash table chain */
-    struct CacheEntry *prev_lru;  /* LRU list */
-    struct CacheEntry *next_lru;  /* LRU list */
+    char *key;
+    float *embedding;
+    size_t embedding_dim;
+    time_t timestamp;
+    uint64_t access_count;
+    struct CacheEntry *next;
+    struct CacheEntry *prev_lru;
+    struct CacheEntry *next_lru;
 } CacheEntry;
 
 struct GV_EmbeddingCache {
-    CacheEntry **buckets;         /* Hash table buckets */
-    size_t bucket_count;          /* Number of buckets */
-    size_t max_size;              /* Maximum entries (0 = unlimited) */
-    size_t current_size;          /* Current number of entries */
-    uint64_t hits;                /* Cache hits */
-    uint64_t misses;              /* Cache misses */
-    CacheEntry *lru_head;         /* LRU head (most recently used) */
-    CacheEntry *lru_tail;         /* LRU tail (least recently used) */
-    pthread_mutex_t mutex;        /* Thread safety */
+    CacheEntry **buckets;
+    size_t bucket_count;
+    size_t max_size;
+    size_t current_size;
+    uint64_t hits;
+    uint64_t misses;
+    CacheEntry *lru_head;
+    CacheEntry *lru_tail;
+    pthread_mutex_t mutex;
 };
 
 struct GV_EmbeddingService {

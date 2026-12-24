@@ -42,7 +42,6 @@ GV_ABTest *ab_test_create(GV_Database *db, const char *name, int type_b, float s
         return NULL;
     }
 
-    /* Populate fields. */
     strncpy(test->name, name, sizeof(test->name) - 1);
     test->name[sizeof(test->name) - 1] = '\0';
     test->index_type_a   = (int)db->index_type;
@@ -57,18 +56,12 @@ GV_ABTest *ab_test_create(GV_Database *db, const char *name, int type_b, float s
     test->inflight       = 0;
     test->cv_inited      = 0;
 
-    /*
-     * Condition variable used to let gv_db_ab_test_stop() wait for in-flight
-     * searches to drain before the shadow_db is freed (guards against UAF).
-     * Paired with db->ab_mutex at use sites.
-     */
     if (pthread_cond_init(&test->inflight_cv, NULL) != 0) {
         gv_free(test);
         return NULL;
     }
     test->cv_inited = 1;
 
-    /* Create the shadow database with the same dimension but different type. */
     size_t dim = database_dimension(db);
     GV_Database *shadow = db_open(NULL, dim, (GV_IndexType)type_b);
     if (!shadow) {
@@ -96,25 +89,13 @@ GV_ABTest *ab_test_create(GV_Database *db, const char *name, int type_b, float s
     return test;
 }
 
-/* ab_test_route - must be called with db->ab_mutex held. */
 int ab_test_route(GV_Database *db) {
     if (!db || !db->ab_test) {
-        return 0; /* default to A */
+        return 0;
     }
     GV_ABTest *test = (GV_ABTest *)db->ab_test;
     uint64_t counter = test->route_counter++;
 
-    /*
-     * Mix the counter with a multiplicative hash to spread consecutive
-     * query numbers evenly across the [0, 1000) space. This ensures that
-     * even small batches (e.g. 100 queries) observe a traffic_split close
-     * to the configured fraction rather than routing all traffic to one
-     * variant until the first 'period' boundary is crossed.
-     *
-     * Knuth's multiplicative hash constant for 64-bit integers:
-     *   h = counter * 2654435761
-     *   h = h ^ (h >> 16)   (additional mixing)
-     */
     uint64_t h = counter * 2654435761ULL;
     h ^= (h >> 16);
     uint64_t slot = h % 1000ULL;
@@ -122,7 +103,6 @@ int ab_test_route(GV_Database *db) {
     return slot < threshold ? 1 : 0;
 }
 
-/* ab_test_record - must be called with db->ab_mutex held. */
 void ab_test_record(GV_Database *db, int which, double latency_us) {
     if (!db || !db->ab_test) {
         return;
@@ -137,7 +117,6 @@ void ab_test_record(GV_Database *db, int which, double latency_us) {
     }
 }
 
-/* ab_test_report - reads ab_test under caller's lock. */
 int ab_test_report(const GV_Database *db, char *buf, size_t len) {
     if (!db || !db->ab_test || !buf || len == 0) {
         return -1;
@@ -180,12 +159,6 @@ void ab_test_destroy(GV_ABTest *test) {
     if (!test) {
         return;
     }
-    /*
-     * Callers must ensure no searches are in flight before destroying:
-     * either the test was never published to db->ab_test (error paths in
-     * gv_db_ab_test_start), or gv_db_ab_test_stop has already drained
-     * inflight to 0 under db->ab_mutex.
-     */
     if (test->shadow_db) {
         db_close(test->shadow_db);
         test->shadow_db = NULL;
@@ -203,13 +176,11 @@ int gv_db_ab_test_start(GV_Database *db, const char *name, int type_b, float spl
     }
     pthread_mutex_lock(&db->ab_mutex);
     if (db->ab_test != NULL) {
-        /* A test is already running. */
         pthread_mutex_unlock(&db->ab_mutex);
         return -1;
     }
     pthread_mutex_unlock(&db->ab_mutex);
 
-    /* Create the test outside the lock (may do DB I/O). */
     GV_ABTest *test = ab_test_create(db, name, type_b, split);
     if (!test) {
         return -1;
@@ -217,7 +188,6 @@ int gv_db_ab_test_start(GV_Database *db, const char *name, int type_b, float spl
 
     pthread_mutex_lock(&db->ab_mutex);
     if (db->ab_test != NULL) {
-        /* Race: another thread started a test between our checks. */
         pthread_mutex_unlock(&db->ab_mutex);
         ab_test_destroy(test);
         return -1;
@@ -236,17 +206,9 @@ int gv_db_ab_test_search(GV_Database *db, const float *query, size_t k,
     pthread_mutex_lock(&db->ab_mutex);
     if (!db->ab_test) {
         pthread_mutex_unlock(&db->ab_mutex);
-        /* Fall back to primary search. */
         return db_search(db, query, k, results, distance_type);
     }
 
-    /*
-     * Capture the test and its shadow_db into locals WHILE holding ab_mutex,
-     * and register this search as in-flight (inflight++). gv_db_ab_test_stop
-     * detaches db->ab_test and then blocks until inflight drains to 0 before
-     * calling ab_test_destroy, so `test` and `test->shadow_db` captured here
-     * remain valid for the duration of the search below (no use-after-free).
-     */
     GV_ABTest *test    = (GV_ABTest *)db->ab_test;
     int which          = ab_test_route(db);
     GV_Database *target = (which == 1) ? test->shadow_db : db;
@@ -258,11 +220,6 @@ int gv_db_ab_test_search(GV_Database *db, const float *query, size_t k,
     uint64_t t1 = ab_now_us();
     double latency_us = (double)(t1 - t0);
 
-    /*
-     * Record stats and release the in-flight reference on the SAME test we
-     * captured (db->ab_test may already be NULL if a stop is racing). Signal
-     * the waiter so a pending stop can proceed once inflight hits 0.
-     */
     pthread_mutex_lock(&db->ab_mutex);
     if (which == 1) {
         test->queries_b++;
@@ -297,13 +254,6 @@ void gv_db_ab_test_stop(GV_Database *db) {
     pthread_mutex_lock(&db->ab_mutex);
     GV_ABTest *test = (GV_ABTest *)db->ab_test;
 
-    /*
-     * Detach the test first so no NEW search can start on it (new searches
-     * observe db->ab_test == NULL and fall back to the primary index). Then
-     * wait for any searches that already incremented inflight to complete,
-     * so we never free shadow_db out from under a running search (UAF fix).
-     * inflight and inflight_cv are both protected by db->ab_mutex.
-     */
     db->ab_test = NULL;
 
     if (test) {
@@ -313,6 +263,5 @@ void gv_db_ab_test_stop(GV_Database *db) {
     }
     pthread_mutex_unlock(&db->ab_mutex);
 
-    /* Safe to destroy: detached and drained. */
     ab_test_destroy(test);
 }

@@ -1,6 +1,3 @@
-/* Tests for incremental IVF retraining: drift detection, manual retrain
- * trigger, status API, and post-retrain search correctness. */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +13,6 @@
         } \
     } while (0)
 
-/* Generate a pseudo-random float in [0, 1) */
 static float rand_float(unsigned int *state) {
     *state = *state * 1664525u + 1013904223u;
     return (float)(*state >> 8) / (float)(1u << 24);
@@ -25,13 +21,13 @@ static float rand_float(unsigned int *state) {
 static int test_retrain_basic(void) {
     const size_t dim = 16;
     const size_t nlist = 4;
-    const size_t ntrain = 200;   /* training vectors */
-    const size_t ninsert = 1000; /* first batch */
-    const size_t nmore = 500;    /* second batch */
+    const size_t ntrain = 200;
+    const size_t ninsert = 1000;
+    const size_t nmore = 500;
 
     GV_IVFFlatConfig cfg = {
         .nlist       = nlist,
-        .nprobe      = nlist,  /* probe all lists for exact recall */
+        .nprobe      = nlist,
         .train_iters = 10,
         .use_cosine  = 0,
     };
@@ -60,14 +56,12 @@ static int test_retrain_basic(void) {
     }
     ASSERT(db->count == ninsert);
 
-    /* Low threshold so the test triggers retrain quickly. */
-    gv_db_set_retrain_config(db, 0.15f, 100 /* low min_new_vectors for test */);
+    gv_db_set_retrain_config(db, 0.15f, 100 );
     ASSERT(db->retrain_enabled == 1);
 
     for (size_t i = 0; i < nmore; i++) {
         float vec[16];
         for (size_t d = 0; d < dim; d++) {
-            /* Shift distribution to create drift */
             vec[d] = rand_float(&seed) + 2.0f;
         }
         rc = db_add_vector(db, vec, dim);
@@ -87,7 +81,6 @@ static int test_retrain_basic(void) {
     gv_db_retrain_status(db, &is_running, &last_drift);
     ASSERT(is_running == 0);
 
-    /* The insert counter should have been reset to 0 by the retrain */
     ASSERT(db->inserts_since_retrain == 0);
 
     float query[16];
@@ -127,12 +120,11 @@ static int test_retrain_status_api(void) {
                                                    GV_INDEX_TYPE_IVFFLAT, &cfg);
     ASSERT(db != NULL);
 
-    /* Before any configuration: default values */
     int is_running = -1;
     float last_drift = -1.0f;
     gv_db_retrain_status(db, &is_running, &last_drift);
     ASSERT(is_running == 0);
-    ASSERT(last_drift >= 0.0f); /* default 1.0 */
+    ASSERT(last_drift >= 0.0f);
 
     unsigned int seed = 12345;
     float train_data[20 * 8];
@@ -158,12 +150,11 @@ static int test_retrain_status_api(void) {
 }
 
 static int test_retrain_non_ivf_type(void) {
-    /* For non-IVF types, drift check should return -1.0 (no-op) */
     GV_Database *db = db_open(NULL, 8, GV_INDEX_TYPE_FLAT);
     ASSERT(db != NULL);
 
     float drift = ivf_retrain_check_drift(db);
-    ASSERT(drift < 0.0f); /* -1.0f expected */
+    ASSERT(drift < 0.0f);
 
     /* trigger should fail gracefully: for non-IVF index types the retrain
      * switch falls through to the default case which returns -1 (no-op). */

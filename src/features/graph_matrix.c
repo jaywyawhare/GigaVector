@@ -10,7 +10,6 @@
 
 #include <string.h>
 
-/* Allocate node_ids[N] filled from ctx; caller owns. Returns NULL on failure. */
 static uint64_t *fill_node_ids(const GV_GAContext *ctx, size_t N) {
     uint64_t *ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
     if (!ids) return NULL;
@@ -28,9 +27,6 @@ int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t nu
     size_t N = gv_ga_count(ctx);
     if (N == 0) { gv_ga_free(ctx); return 0; }
 
-    /* Forward reachability = successors: y = bool(In)·frontier lights up nodes
-     * that have an in-neighbor in the frontier. Undirected uses the symmetric
-     * matrix directly. */
     GV_CSR *M = gv_csr_build(g, ctx, directed ? GV_CSR_IN : GV_CSR_UNDIRECTED, 0);
     uint8_t *reached  = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
     uint8_t *frontier = (uint8_t *)gv_calloc(N, sizeof(uint8_t));
@@ -53,7 +49,7 @@ int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t nu
         int anynew = 0;
         for (size_t i = 0; i < N; i++) {
             if (next[i] && !reached[i]) { reached[i] = 1; next[i] = 1; anynew = 1; }
-            else next[i] = 0;   /* only newly-reached nodes form the next frontier */
+            else next[i] = 0;
         }
         uint8_t *tmp = frontier; frontier = next; next = tmp;
         if (!anynew) break;
@@ -80,8 +76,6 @@ int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t n
     size_t N = gv_ga_count(ctx);
     if (N == 0) { gv_ga_free(ctx); return 0; }
 
-    /* Activation flows along edges toward their targets: a_new[j] = decay ·
-     * sum over in-neighbors i of w·a[i] = decay·(In·a)[j]. */
     GV_CSR *M    = gv_csr_build(g, ctx, directed ? GV_CSR_IN : GV_CSR_UNDIRECTED, weighted);
     double *a    = (double *)gv_calloc(N, sizeof(double));
     double *tot  = (double *)gv_calloc(N, sizeof(double));
@@ -102,7 +96,7 @@ int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t n
         gv_csr_spmv(M, a, delt);
         for (size_t i = 0; i < N; i++) delt[i] *= decay;
         for (size_t i = 0; i < N; i++) tot[i] += delt[i];
-        double *tmp = a; a = delt; delt = tmp;   /* a <- new activation */
+        double *tmp = a; a = delt; delt = tmp;
     }
 
     out->node_ids = ids; out->scores = tot; out->count = N;

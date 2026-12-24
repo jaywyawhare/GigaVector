@@ -7,7 +7,6 @@
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
-/* Helper: build a byte buffer of length len filled with a marker byte. */
 static void fill_buf(uint8_t *buf, size_t len, uint8_t marker) {
     for (size_t i = 0; i < len; i++) buf[i] = marker;
 }
@@ -23,7 +22,7 @@ static int test_create_destroy(void) {
     ASSERT(st.used_bytes == 0, "empty cache uses no bytes");
 
     gv_disk_page_cache_destroy(cache);
-    gv_disk_page_cache_destroy(NULL); /* must be safe */
+    gv_disk_page_cache_destroy(NULL);
     return 0;
 }
 
@@ -43,7 +42,6 @@ static int test_insert_lookup(void) {
     ASSERT(len == sizeof(data), "lookup length should match");
     ASSERT(memcmp(got, data, sizeof(data)) == 0, "lookup data should match");
 
-    /* Miss on unknown key. */
     ASSERT(gv_disk_page_cache_lookup(cache, "missing", &len) == NULL,
            "lookup of missing key should return NULL");
 
@@ -72,7 +70,6 @@ static int test_zero_len_and_null_reject(void) {
     ASSERT(gv_disk_page_cache_insert(NULL, "k", data, 8) == -1,
            "NULL cache insert must be rejected");
 
-    /* max_bytes == 0 cache rejects all inserts. */
     GV_DiskPageCache *zero = gv_disk_page_cache_create(0);
     ASSERT(zero != NULL, "create with 0 max_bytes should succeed");
     ASSERT(gv_disk_page_cache_insert(zero, "k", data, 8) == -1,
@@ -84,7 +81,6 @@ static int test_zero_len_and_null_reject(void) {
 }
 
 static int test_eviction_lru(void) {
-    /* Capacity for exactly two 64-byte entries. */
     GV_DiskPageCache *cache = gv_disk_page_cache_create(128);
     ASSERT(cache != NULL, "create should succeed");
 
@@ -96,11 +92,9 @@ static int test_eviction_lru(void) {
     ASSERT(gv_disk_page_cache_insert(cache, "a", a, 64) == 0, "insert a");
     ASSERT(gv_disk_page_cache_insert(cache, "b", b, 64) == 0, "insert b");
 
-    /* Touch "a" so "b" becomes the LRU victim. */
     size_t len = 0;
     ASSERT(gv_disk_page_cache_lookup(cache, "a", &len) != NULL, "a should be present");
 
-    /* Inserting "c" pushes over the bound; LRU ("b") must be evicted. */
     ASSERT(gv_disk_page_cache_insert(cache, "c", c, 64) == 0, "insert c");
 
     GV_DiskPageCacheStats st;
@@ -162,11 +156,9 @@ static int test_remove_and_reinsert(void) {
     ASSERT(st.cached_entries == 1, "one entry after removal");
     ASSERT(st.used_bytes == 64, "used bytes updated after removal");
 
-    /* Reinsert previously removed key. */
     ASSERT(gv_disk_page_cache_insert(cache, "a", a, 64) == 0, "reinsert a");
     ASSERT(gv_disk_page_cache_lookup(cache, "a", &len) != NULL, "a present after reinsert");
 
-    /* Removing a missing key is a no-op and safe. */
     gv_disk_page_cache_remove(cache, "does-not-exist");
     gv_disk_page_cache_remove(NULL, "a");
 
@@ -186,7 +178,6 @@ static int test_set_max_bytes_shrinks(void) {
     ASSERT(gv_disk_page_cache_insert(cache, "b", b, 64) == 0, "insert b");
     ASSERT(gv_disk_page_cache_insert(cache, "c", c, 64) == 0, "insert c");
 
-    /* Shrinking the bound must evict LRU entries until within budget. */
     gv_disk_page_cache_set_max_bytes(cache, 64);
 
     GV_DiskPageCacheStats st;

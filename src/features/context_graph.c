@@ -360,7 +360,6 @@ int context_graph_extract(GV_ContextGraph *graph,
                              size_t *entity_count,
                              GV_GraphRelationship **relationships,
                              size_t *relationship_count) {
-    /* Note: agent_id and run_id available for future metadata/filtering use */
     (void)agent_id;
     (void)run_id;
     if (graph == NULL || text == NULL || entities == NULL || entity_count == NULL ||

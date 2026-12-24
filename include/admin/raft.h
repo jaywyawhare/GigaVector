@@ -62,21 +62,17 @@ typedef struct {
     uint64_t term;            /**< Sender's currentTerm. */
     int      from;            /**< Sender node id. */
 
-    /* RequestVote */
     uint64_t last_log_index;  /**< Candidate's last log index. */
     uint64_t last_log_term;   /**< Candidate's last log term. */
 
-    /* RequestVoteResp */
     int      vote_granted;
 
-    /* AppendEntries */
     uint64_t prev_log_index;
     uint64_t prev_log_term;
     uint64_t leader_commit;
     const GV_RaftEntry *entries;
     size_t   n_entries;
 
-    /* AppendEntriesResp */
     int      success;
     uint64_t match_index;     /**< Follower's last replicated index, or a match hint on rejection. */
 } GV_RaftMsg;

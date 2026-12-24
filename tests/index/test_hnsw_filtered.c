@@ -33,7 +33,6 @@ static int test_filtered_search_basic(void) {
     for (int i = 0; i < N; ++i)
         ASSERT(gv_hnsw_insert_raw(index, vectors[i], dim) == 0, "insert");
 
-    /* Build allowed set: IDs 0..49 */
     GV_IdBitmap *allowed = gv_id_bitmap_create();
     ASSERT(allowed != NULL, "create bitmap");
     for (int i = 0; i < 50; ++i)
@@ -72,12 +71,10 @@ static int test_filtered_search_vs_unfiltered(void) {
     float query[32];
     for (int j = 0; j < dim; ++j) query[j] = vectors[50][j];
 
-    /* Unfiltered search */
     GV_SearchResult unfiltered[10];
     GV_Vector qv = { .data = query, .dimension = dim, .metadata = NULL };
     int n_all = gv_hnsw_search(index, &qv, 10, unfiltered, GV_DISTANCE_EUCLIDEAN, NULL, NULL);
 
-    /* Filtered search: only IDs 60..99 */
     GV_IdBitmap *allowed = gv_id_bitmap_create();
     for (int i = 60; i < 100; ++i)
         gv_id_bitmap_add(allowed, (uint64_t)i);
@@ -93,7 +90,6 @@ static int test_filtered_search_vs_unfiltered(void) {
         if (filtered[i].vector) vector_destroy((GV_Vector *)filtered[i].vector);
     }
 
-    /* The unfiltered results may differ because they can include IDs outside the allowed set */
     for (int i = 0; i < n_all; ++i) {
         if (unfiltered[i].vector) vector_destroy((GV_Vector *)unfiltered[i].vector);
     }
@@ -149,7 +145,6 @@ static int test_no_allowed_nodes(void) {
     for (int i = 0; i < N; ++i)
         ASSERT(gv_hnsw_insert_raw(index, vectors[i], dim) == 0, "insert");
 
-    /* Empty bitmap: no nodes allowed */
     GV_IdBitmap *allowed = gv_id_bitmap_create();
     float query[8] = {0};
     GV_HNSWFilteredConfig fc = { .k = 5, .distance_type = GV_DISTANCE_EUCLIDEAN, .ef_search = 16, .max_candidates = 0 };
@@ -177,7 +172,6 @@ static int test_null_bitmap_no_filter(void) {
     float query[8] = {0};
     GV_HNSWFilteredConfig fc = { .k = 5, .distance_type = GV_DISTANCE_EUCLIDEAN, .ef_search = 32, .max_candidates = 0 };
     GV_SearchResult results[5];
-    /* NULL bitmap = no filter, equivalent to unfiltered search */
     int n = gv_hnsw_search_filtered(index, query, dim, 5, NULL, results, &fc);
     ASSERT(n == 5, "null bitmap should return k results");
 

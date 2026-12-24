@@ -159,19 +159,17 @@ static int test_relation_with_props(void) {
     GV_KGPropKV props[] = {
         {"chunk_id", "doc_abc:0042"},
         {"source",   "wiki"},
-        {NULL,       "skipped"},        /* NULL key -> skipped */
+        {NULL,       "skipped"},
     };
     uint64_t rid = kg_add_relation_with_props(kg, alice, "works_at", company,
                                               1.0f, props, 3);
     ASSERT(rid > 0, "add relation with props");
 
-    /* chunk_id must be indexed exactly as via kg_set_relation_prop */
     GV_KGTriple tri[4];
     int n = kg_query_triples_by_chunk(kg, "doc_abc:0042", tri, 4);
     ASSERT(n >= 1, "relation findable by chunk_id facet");
     kg_free_triples(tri, (size_t)n);
 
-    /* Both real props present on the relation; NULL-key entry skipped */
     const GV_KGRelation *rel = kg_get_relation(kg, rid);
     ASSERT(rel != NULL, "get relation");
     int seen_chunk = 0, seen_source = 0, count = 0;
@@ -191,7 +189,6 @@ static int test_relation_with_props(void) {
     ASSERT(seen_source, "source prop stored");
     ASSERT(count == 2, "NULL-key prop was skipped");
 
-    /* NULL props array with n_props 0 still creates the relation */
     uint64_t rid2 = kg_add_relation_with_props(kg, alice, "knows", company,
                                                0.5f, NULL, 0);
     ASSERT(rid2 > 0, "add relation with no props");

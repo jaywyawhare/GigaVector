@@ -24,11 +24,10 @@
 static int on_insert(void *ctx, const float *data, size_t dim,
                      const char *mk, const char *mv) {
     (void)data; (void)dim; (void)mk; (void)mv;
-    if (ctx) (*(int *)ctx)++;   /* count replayed records */
+    if (ctx) (*(int *)ctx)++;
     return 0;
 }
 
-/* Flip the last `n` bytes of a file (typically the CRC / tail). */
 static int corrupt_tail(const char *path, size_t n) {
     FILE *f = fopen(path, "r+b");
     if (!f) return -1;
@@ -41,13 +40,12 @@ static int corrupt_tail(const char *path, size_t n) {
     return 0;
 }
 
-/* A corrupted WAL tail must make wal_replay fail (return < 0), not crash. */
 static int test_corrupt_wal(void) {
     char wal_path[512];
     int fd = gv_test_mkstemp(wal_path, sizeof(wal_path), "gv_corrupt_wal");
     ASSERT(fd >= 0, "mkstemp wal");
     close(fd);
-    unlink(wal_path); /* wal_open wants to create it fresh */
+    unlink(wal_path);
 
     GV_WAL *wal = wal_open(wal_path, DIM, 0);
     ASSERT(wal != NULL, "wal_open");
@@ -57,25 +55,18 @@ static int test_corrupt_wal(void) {
     }
     wal_close(wal);
 
-    /* Sanity: a clean replay succeeds and sees all 8 records. */
     int cnt = 0;
     ASSERT(wal_replay(wal_path, DIM, on_insert, &cnt, 0) == 0, "clean replay ok");
     ASSERT(cnt == 8, "clean replay saw all records");
 
-    /* Corrupt the trailing record's CRC.  A torn TAIL (as from a crash partway
-     * through the last append) must be RECOVERED, not fail the whole log: replay
-     * drops the torn trailing record and succeeds. */
     ASSERT(corrupt_tail(wal_path, 4) == 0, "corrupt wal tail");
     cnt = 0;
     int rc = wal_replay(wal_path, DIM, on_insert, &cnt, 0);
     ASSERT(rc == 0, "torn-tail replay recovers (defined result, no crash)");
     ASSERT(cnt < 8, "torn trailing record dropped on recovery");
 
-    /* A wrong expected dimension must be rejected (mid-log validation failure),
-     * not crash. */
     ASSERT(wal_replay(wal_path, DIM + 1, on_insert, NULL, 0) != 0, "dimension mismatch rejected");
 
-    /* Corrupt the header magic - a structurally invalid WAL is rejected. */
     { FILE *f = fopen(wal_path, "r+b"); ASSERT(f != NULL, "reopen wal");
       fputc(0xFF, f); fputc(0xFF, f); fputc(0xFF, f); fputc(0xFF, f); fclose(f); }
     ASSERT(wal_replay(wal_path, DIM, on_insert, NULL, 0) != 0, "corrupt header rejected");
@@ -84,8 +75,6 @@ static int test_corrupt_wal(void) {
     return 0;
 }
 
-/* Truncated / garbage snapshot bytes must make db_open_from_memory return NULL,
- * not crash. */
 static int test_corrupt_snapshot(void) {
     char snap_path[512];
     int fd = gv_test_mkstemp(snap_path, sizeof(snap_path), "gv_corrupt_snap");
@@ -101,7 +90,6 @@ static int test_corrupt_snapshot(void) {
     ASSERT(db_save(db, snap_path) == 0, "db_save");
     db_close(db);
 
-    /* Read the snapshot bytes back. */
     FILE *f = fopen(snap_path, "rb");
     ASSERT(f != NULL, "reopen snapshot");
     fseek(f, 0, SEEK_END);
@@ -113,7 +101,6 @@ static int test_corrupt_snapshot(void) {
     ASSERT(fread(buf, 1, (size_t)sz, f) == (size_t)sz, "read snapshot");
     fclose(f);
 
-    /* 1) Corrupt the header/magic - loader must reject. */
     unsigned char *bad = (unsigned char *)malloc((size_t)sz);
     ASSERT(bad != NULL, "malloc bad buffer");
     memcpy(bad, buf, (size_t)sz);
@@ -123,13 +110,11 @@ static int test_corrupt_snapshot(void) {
     ASSERT(d1 == NULL, "corrupted-magic snapshot rejected");
     free(bad);
 
-    /* 2) Truncated snapshot - loader must not read past the buffer. */
     size_t half = (size_t)sz / 2;
     GV_Database *d2 = db_open_from_memory(buf, half, DIM, GV_INDEX_TYPE_FLAT);
     if (d2) db_close(d2);
     ASSERT(d2 == NULL, "truncated snapshot rejected");
 
-    /* 3) Zero-length - must be rejected, not crash. */
     GV_Database *d3 = db_open_from_memory(buf, 0, DIM, GV_INDEX_TYPE_FLAT);
     if (d3) db_close(d3);
     ASSERT(d3 == NULL, "zero-length snapshot rejected");

@@ -16,11 +16,11 @@ typedef enum {
 } GV_VacuumState;
 
 typedef struct {
-    size_t min_deleted_count;        /* Min deleted vectors to trigger vacuum (default: 100) */
-    double min_fragmentation_ratio;  /* Min fragmentation ratio to trigger (default: 0.1) */
-    size_t batch_size;               /* Vectors to process per batch (default: 1000) */
-    int priority;                    /* 0=low (yield often), 1=normal, 2=high (default: 0) */
-    size_t interval_sec;             /* Auto-vacuum interval seconds (default: 600) */
+    size_t min_deleted_count;
+    double min_fragmentation_ratio;
+    size_t batch_size;
+    int priority;
+    size_t interval_sec;
 } GV_VacuumConfig;
 
 typedef struct {

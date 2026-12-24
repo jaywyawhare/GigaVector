@@ -38,7 +38,6 @@ static int test_diskann_disk_roundtrip(void) {
     char dir[512];
     ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_diskann_disk") == 0, "mkdtemp");
 
-    /* On-disk vector storage lives at dir/vectors.bin. */
     char data_path[640];
     int n = snprintf(data_path, sizeof(data_path), "%s/vectors.bin", dir);
     ASSERT(n > 0 && (size_t)n < sizeof(data_path), "data_path fits");
@@ -47,7 +46,7 @@ static int test_diskann_disk_roundtrip(void) {
     int fd = gv_test_mkstemp(snap_path, sizeof(snap_path), "gv_diskann_snap");
     ASSERT(fd >= 0, "mkstemp snap");
     close(fd);
-    unlink(snap_path); /* diskann_save creates it fresh */
+    unlink(snap_path);
 
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -62,7 +61,6 @@ static int test_diskann_disk_roundtrip(void) {
     ASSERT(diskann_build(idx, data, BUILD_COUNT, DIM) == 0, "build");
     ASSERT(diskann_count(idx) == BUILD_COUNT, "count after build");
 
-    /* Baseline search on the freshly built (disk-backed) index. */
     float query[DIM];
     fill_vector(query, DIM, 3.0f);
     GV_DiskANNResult before[5];
@@ -70,11 +68,9 @@ static int test_diskann_disk_roundtrip(void) {
     int nbefore = diskann_search(idx, query, DIM, 5, before);
     ASSERT(nbefore > 0, "search before save");
 
-    /* Save to snapshot and destroy. */
     ASSERT(diskann_save(idx, snap_path) == 0, "save");
     diskann_destroy(idx);
 
-    /* Reload from the snapshot with the same on-disk config. */
     GV_DiskANNConfig lconfig;
     diskann_config_init(&lconfig);
     lconfig.data_path = data_path;
@@ -83,8 +79,6 @@ static int test_diskann_disk_roundtrip(void) {
     ASSERT(loaded != NULL, "load");
     ASSERT(diskann_count(loaded) == BUILD_COUNT, "count after reload");
 
-    /* Search the reloaded index - must return results and be consistent with
-     * the pre-save top-1 (deterministic build/search). */
     GV_DiskANNResult after[5];
     memset(after, 0, sizeof(after));
     int nafter = diskann_search(loaded, query, DIM, 5, after);
@@ -94,7 +88,6 @@ static int test_diskann_disk_roundtrip(void) {
 
     diskann_destroy(loaded);
 
-    /* Cleanup: snapshot + on-disk data dir. */
     unlink(snap_path);
     gv_test_rmrf(dir);
     return 0;

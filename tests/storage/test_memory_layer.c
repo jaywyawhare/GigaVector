@@ -40,14 +40,12 @@ typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 static int test_memory_link_reciprocal(void) {
-    /* Directional links invert; symmetric links map to themselves. */
     ASSERT(memory_link_reciprocal(GV_LINK_CAUSAL) == GV_LINK_CAUSES, "CAUSAL -> CAUSES");
     ASSERT(memory_link_reciprocal(GV_LINK_CAUSES) == GV_LINK_CAUSAL, "CAUSES -> CAUSAL");
     ASSERT(memory_link_reciprocal(GV_LINK_PREREQUISITE) == GV_LINK_DEPENDENT, "PREREQUISITE -> DEPENDENT");
     ASSERT(memory_link_reciprocal(GV_LINK_DEPENDENT) == GV_LINK_PREREQUISITE, "DEPENDENT -> PREREQUISITE");
     ASSERT(memory_link_reciprocal(GV_LINK_CONTRADICTS) == GV_LINK_CONTRADICTS, "CONTRADICTS symmetric");
     ASSERT(memory_link_reciprocal(GV_LINK_SIMILAR) == GV_LINK_SIMILAR, "SIMILAR symmetric");
-    /* Reciprocal of reciprocal returns the original for directional pairs. */
     ASSERT(memory_link_reciprocal(memory_link_reciprocal(GV_LINK_CAUSAL)) == GV_LINK_CAUSAL,
            "CAUSAL round-trips");
     ASSERT(memory_link_reciprocal(memory_link_reciprocal(GV_LINK_PREREQUISITE)) == GV_LINK_PREREQUISITE,

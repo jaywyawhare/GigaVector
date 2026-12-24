@@ -57,7 +57,7 @@ static int test_set_absolute(void) {
     GV_TTLManager *mgr = ttl_create(NULL);
     ASSERT(mgr != NULL, "create");
 
-    uint64_t future = 9999999999ULL; /* far in the future */
+    uint64_t future = 9999999999ULL;
     ASSERT(ttl_set_absolute(mgr, 0, future) == 0, "set_absolute");
 
     uint64_t expire_at = 0;
@@ -91,12 +91,10 @@ static int test_is_expired(void) {
     GV_TTLManager *mgr = ttl_create(NULL);
     ASSERT(mgr != NULL, "create");
 
-    /* Set expiration in the past */
     ASSERT(ttl_set_absolute(mgr, 1, 1) == 0, "set to past timestamp");
     int expired = ttl_is_expired(mgr, 1);
     ASSERT(expired == 1, "vector with past timestamp should be expired");
 
-    /* Set expiration far in the future */
     ASSERT(ttl_set_absolute(mgr, 2, 9999999999ULL) == 0, "set to future timestamp");
     expired = ttl_is_expired(mgr, 2);
     ASSERT(expired == 0, "vector with future timestamp should not be expired");
@@ -112,13 +110,11 @@ static int test_get_remaining(void) {
     GV_TTLManager *mgr = ttl_create(NULL);
     ASSERT(mgr != NULL, "create");
 
-    /* Set TTL far in the future => remaining should be positive */
     ASSERT(ttl_set(mgr, 0, 7200) == 0, "set 2h ttl");
     uint64_t rem = 0;
     ASSERT(ttl_get_remaining(mgr, 0, &rem) == 0, "get_remaining");
     ASSERT(rem > 0, "remaining should be positive for future TTL");
 
-    /* Set TTL in the past */
     ASSERT(ttl_set_absolute(mgr, 1, 1) == 0, "set past");
     ASSERT(ttl_get_remaining(mgr, 1, &rem) == 0, "get_remaining past");
     ASSERT(rem == 0, "remaining should be 0 for expired");

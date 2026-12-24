@@ -608,7 +608,6 @@ static int query_int(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
         }
         case GV_PAYLOAD_OP_CONTAINS:
         case GV_PAYLOAD_OP_PREFIX:
-            /* Not applicable for int fields */
             return -1;
     }
     return (int)n;
@@ -623,7 +622,6 @@ static int query_float(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
 
     switch (q->op) {
         case GV_PAYLOAD_OP_EQ: {
-            /* Exact float comparison: scan the range around the target */
             size_t lo = float_lower_bound(entries, count, val);
             for (size_t i = lo; i < count && entries[i].value == val && n < max_results; i++) {
                 result_ids[n++] = entries[i].vector_id;
@@ -699,9 +697,7 @@ static int query_string(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
             break;
         }
         case GV_PAYLOAD_OP_GT: {
-            /* Find first entry strictly greater than val */
             size_t lo = string_lower_bound(entries, count, val);
-            /* Skip entries equal to val */
             while (lo < count && strcmp(entries[lo].value, val) == 0) {
                 lo++;
             }
@@ -726,7 +722,6 @@ static int query_string(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
         }
         case GV_PAYLOAD_OP_LE: {
             size_t hi = string_lower_bound(entries, count, val);
-            /* Include entries equal to val */
             while (hi < count && strcmp(entries[hi].value, val) == 0) {
                 hi++;
             }
@@ -736,7 +731,6 @@ static int query_string(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
             break;
         }
         case GV_PAYLOAD_OP_CONTAINS: {
-            /* Linear scan for substring match */
             for (size_t i = 0; i < count && n < max_results; i++) {
                 if (strstr(entries[i].value, val) != NULL) {
                     result_ids[n++] = entries[i].vector_id;
@@ -745,14 +739,12 @@ static int query_string(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
             break;
         }
         case GV_PAYLOAD_OP_PREFIX: {
-            /* Binary search to lower bound of prefix, then scan forward */
             size_t prefix_len = strlen(val);
             size_t lo = string_lower_bound(entries, count, val);
             for (size_t i = lo; i < count && n < max_results; i++) {
                 if (strncmp(entries[i].value, val, prefix_len) == 0) {
                     result_ids[n++] = entries[i].vector_id;
                 } else {
-                    /* Since sorted, once prefix no longer matches we are done */
                     break;
                 }
             }
@@ -787,7 +779,6 @@ static int query_bool(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
             break;
         }
         default:
-            /* GT, GE, LT, LE, CONTAINS, PREFIX not meaningful for bool */
             return -1;
     }
     return (int)n;

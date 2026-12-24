@@ -43,11 +43,11 @@
 
 struct GV_Agent {
     GV_AgentType type;
-    GV_Database *db;                    /* Non-owning reference. */
-    GV_LLM *llm;                       /* Owning handle to LLM instance. */
-    GV_EmbeddingService *embed_svc;     /* Embedding service for text-to-vector; may be NULL. */
-    char *schema_json;                  /* Optional schema hint (owned copy). */
-    char *system_prompt;                /* Resolved system prompt (owned). */
+    GV_Database *db;
+    GV_LLM *llm;
+    GV_EmbeddingService *embed_svc;
+    char *schema_json;
+    char *system_prompt;
     float temperature;
     int max_retries;
     pthread_mutex_t mutex;
@@ -320,7 +320,7 @@ GV_Agent *agent_create(const void *db, const GV_AgentConfig *config) {
     if (agent == NULL) return NULL;
 
     agent->type = (GV_AgentType)config->agent_type;
-    agent->db = (GV_Database *)db;  /* Cast away const; mutations only in transform agent. */
+    agent->db = (GV_Database *)db;
 
     GV_LLMConfig llm_cfg;
     memset(&llm_cfg, 0, sizeof(llm_cfg));
@@ -389,7 +389,6 @@ void agent_destroy(GV_Agent *agent) {
     llm_destroy(agent->llm);
     gv_free(agent->system_prompt);
     gv_free(agent->schema_json);
-    /* embed_svc is not owned; caller manages its lifecycle. */
     gv_free(agent);
 }
 
@@ -464,7 +463,6 @@ GV_AgentResult *agent_query(GV_Agent *agent, const char *natural_language_query,
         }
     }
 
-    /* If no embedding service, try to parse a vector array from the JSON response */
     if (query_vec == NULL) {
         GV_JsonValue *vec_val = gv_json_object_get(root, "search_vector");
         if (vec_val != NULL && gv_json_is_array(vec_val)) {
@@ -609,7 +607,6 @@ GV_AgentResult *agent_transform(GV_Agent *agent, const char *natural_language_in
         return result_error(result, "LLM response missing 'operation' or 'filter' field");
     }
 
-    /* Parse the filter expression to validate it */
     GV_Filter *filter = filter_parse(filter_str);
     if (filter == NULL) {
         gv_json_free(root);
@@ -765,7 +762,6 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
         }
     }
 
-    /* Fallback: try to parse a vector array */
     if (query_vec == NULL) {
         GV_JsonValue *vec_val = gv_json_object_get(root, "search_vector");
         if (vec_val != NULL && gv_json_is_array(vec_val)) {
@@ -793,9 +789,8 @@ GV_AgentResult *agent_personalize(GV_Agent *agent, const char *query,
         return result_error(result, "could not obtain a valid query vector from LLM response");
     }
 
-    /* Oversample: fetch more results to allow re-ranking */
     size_t oversample_k = k * AGENT_OVERSAMPLE_FACTOR;
-    if (oversample_k < k) oversample_k = k;  /* Overflow guard. */
+    if (oversample_k < k) oversample_k = k;
 
     GV_SearchResult *sr = (GV_SearchResult *)gv_calloc(oversample_k, sizeof(GV_SearchResult));
     if (sr == NULL) {

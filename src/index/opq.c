@@ -6,7 +6,7 @@
 
 struct GV_OPQ {
     size_t dim;
-    float *R;   /* dim x dim, row-major: rotated[i] = dot(R + i*dim, in) */
+    float *R;
 };
 
 size_t opq_dimension(const GV_OPQ *o) { return o ? o->dim : 0; }
@@ -42,8 +42,6 @@ GV_OPQ *opq_from_matrix(size_t dim, const float *matrix) {
     return o;
 }
 
-/* Cyclic Jacobi eigen-decomposition of a symmetric dim×dim matrix A (in place).
- * On return A's diagonal holds eigenvalues and V holds eigenvectors as columns. */
 static void jacobi_eigen(double *A, double *V, size_t n) {
     for (size_t i = 0; i < n; i++)
         for (size_t j = 0; j < n; j++) V[i * n + j] = (i == j) ? 1.0 : 0.0;
@@ -100,7 +98,6 @@ GV_OPQ *opq_train(size_t dim, size_t m, const float *data, size_t count) {
         for (size_t d = 0; d < dim; d++) mean[d] += data[i * dim + d];
     for (size_t d = 0; d < dim; d++) mean[d] /= (double)count;
 
-    /* Centered covariance (symmetric). */
     for (size_t i = 0; i < count; i++) {
         const float *x = data + i * dim;
         for (size_t a = 0; a < dim; a++) {
@@ -114,9 +111,8 @@ GV_OPQ *opq_train(size_t dim, size_t m, const float *data, size_t count) {
             cov[b * dim + a] = cov[a * dim + b];
         }
 
-    jacobi_eigen(cov, V, dim);   /* eigenvalues -> cov diagonal; eigenvectors -> V columns */
+    jacobi_eigen(cov, V, dim);
 
-    /* Sort axes by eigenvalue descending. */
     size_t *order = (size_t *)gv_alloc(dim * sizeof(size_t));
     if (!order) { gv_free(cov); gv_free(mean); gv_free(V); gv_free(o->R); gv_free(o); return NULL; }
     for (size_t i = 0; i < dim; i++) order[i] = i;
@@ -126,11 +122,8 @@ GV_OPQ *opq_train(size_t dim, size_t m, const float *data, size_t count) {
                 size_t t = order[i]; order[i] = order[j]; order[j] = t;
             }
 
-    /* Balanced allocation: greedily assign each axis (high variance first) to the
-     * sub-quantizer with the smallest running log-variance sum, filling each to
-     * exactly dim/m axes. This is the parametric-OPQ variance-balancing step. */
     size_t per = dim / m;
-    if (per == 0) per = dim;                 /* m > dim: degenerate, one bucket */
+    if (per == 0) per = dim;
     size_t nbucket = per ? dim / per : 1;
     if (nbucket == 0) nbucket = 1;
     double *blog = (double *)gv_calloc(nbucket, sizeof(double));
@@ -146,7 +139,6 @@ GV_OPQ *opq_train(size_t dim, size_t m, const float *data, size_t count) {
         size_t ax = order[i];
         double var = cov[ax * dim + ax];
         double lv = log(var > 1e-12 ? var : 1e-12);
-        /* pick the least-loaded non-full bucket */
         long best = -1;
         for (size_t b = 0; b < nbucket; b++) {
             if (bcnt[b] >= per) continue;
@@ -159,7 +151,6 @@ GV_OPQ *opq_train(size_t dim, size_t m, const float *data, size_t count) {
         bcnt[best]++;
     }
 
-    /* R row i = the eigenvector for the axis placed in slot i (V column axis). */
     for (size_t i = 0; i < dim; i++) {
         size_t ax = axis_of_slot[i];
         for (size_t j = 0; j < dim; j++) o->R[i * dim + j] = (float)V[j * dim + ax];

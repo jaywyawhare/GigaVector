@@ -26,20 +26,18 @@ typedef struct NodeEntry {
     GV_GraphNode node;
     void *ext;
     struct NodeEntry *next;
-    struct NodeEntry *next_free;  /* slab freelist link */
-    uint8_t in_use;               /* slab bookkeeping for destroy */
+    struct NodeEntry *next_free;
+    uint8_t in_use;
 } NodeEntry;
 
 typedef struct EdgeEntry {
     GV_GraphEdge edge;
     void *ext;
     struct EdgeEntry *next;
-    struct EdgeEntry *next_free;  /* slab freelist link */
-    uint8_t in_use;               /* slab bookkeeping for destroy */
+    struct EdgeEntry *next_free;
+    uint8_t in_use;
 } EdgeEntry;
 
-/* label -> node id list, so graph_find_nodes_by_label is O(matching) not O(nodes) */
-/* Opaque handle for multi-call repeatable-read transactions (graph_db.h). */
 struct GV_GraphReadTxn {
     GV_GraphDB *g;
     uint64_t    version_at_begin;
@@ -77,21 +75,16 @@ struct GV_GraphDB {
 
     int enforce_referential_integrity;
 
-    /* Write-ahead log: mutations are appended + fsync'd before the mutating
-     * call returns; graph_load replays the log over the last snapshot. */
     FILE *wal_file;
     char *wal_path;
-    int   wal_replaying;            /* suppress logging during replay */
+    int   wal_replaying;
 
-    uint64_t mutation_count;        /* bumped on every successful mutation */
+    uint64_t mutation_count;
 
-    /* Edge-change journal for incremental CSR maintenance: records endpoint
-     * pairs of edge add/remove since `journal_base_version`. Structural
-     * mutations (node add/remove, txn commit, WAL replay) invalidate it. */
     GV_GraphEdgeDelta *edge_journal;
     size_t   edge_journal_len;
     size_t   edge_journal_cap;
-    uint64_t journal_base_version;  /* journal covers versions > this */
+    uint64_t journal_base_version;
 
     pthread_rwlock_t rwlock;        /**< Reader-writer lock for thread safety. */
 
@@ -121,7 +114,6 @@ struct GV_GraphDB {
     size_t    pr_count;
 };
 
-/* Linear-probe hash set for traversal visited tracking */
 typedef struct {
     uint64_t *slots;
     int *occupied;
@@ -168,9 +160,6 @@ typedef struct {
 #define GV_GWAL_OP_EXT_BASE            32
 #define GV_EDGE_JOURNAL_MAX 4096
 
-/* --- Cross-file prototypes (split from graph_db.c) --- */
-/* Shared hash-table / pool / WAL / visited-set helpers (graph_db.c) used by the
- * traversal (graph_db_traverse.c) and persistence (graph_db_persist.c) splits. */
 NodeEntry *gdb_find_node_entry(const GV_GraphDB *g, uint64_t node_id);
 /** @brief Shared copy of @p s owned by @p g (entries may point at it; never free it directly); NULL on OOM. */
 char *gdb_intern(GV_GraphDB *g, const char *s);

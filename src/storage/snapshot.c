@@ -31,18 +31,10 @@ struct GV_SnapshotManager {
     size_t            capacity;
     size_t            max_snapshots;
     uint64_t          next_id;
-    /* Serializes all access to entries[]/count: the snapshot API is exposed via
-     * the Python FFI with no external lock, so a concurrent snapshot_create
-     * (which gv_realloc-grows entries[]) could otherwise race a snapshot_open/
-     * _get/_delete reading it. (The data pointer a get returns must still be
-     * used before a concurrent delete of that snapshot - an API contract.) */
     pthread_mutex_t   lock;
 };
 
 struct GV_Snapshot {
-    /* Store the manager + id, NOT a raw pointer into mgr->entries: that array
-     * is gv_realloc-grown (moving it) and entries can be deleted, so a cached
-     * pointer becomes a use-after-free. Re-resolve on every access instead. */
     const GV_SnapshotManager *mgr;
     uint64_t snapshot_id;
 };
@@ -144,7 +136,7 @@ uint64_t snapshot_create(GV_SnapshotManager *mgr, size_t vector_count,
     if ((dimension != 0 && vector_count > SIZE_MAX / dimension) ||
         (vector_count * dimension) > SIZE_MAX / sizeof(float)) {
         pthread_mutex_unlock(&mgr->lock);
-        return 0;   /* size would overflow */
+        return 0;
     }
     size_t total_floats = vector_count * dimension;
     float *data_copy = NULL;
@@ -226,8 +218,6 @@ const float *snapshot_get_vector(const GV_Snapshot *snap, size_t index)
         ptr = entry->data + (index * entry->dimension);
     }
     pthread_mutex_unlock(&mgr->lock);
-    /* NOTE: caller must use ptr before any concurrent delete of this snapshot
-     * (API contract); the lock only protects the entries[] lookup itself. */
     return ptr;
 }
 
@@ -433,7 +423,6 @@ int snapshot_load(GV_SnapshotManager **mgr_ptr, FILE *in)
             return -1;
         }
 
-        /* Overflow-guard the size (counts are read from the file, i.e. untrusted). */
         if ((e->dimension != 0 && e->vector_count > SIZE_MAX / e->dimension) ||
             (e->vector_count * e->dimension) > SIZE_MAX / sizeof(float)) {
             snapshot_manager_destroy(mgr);

@@ -4,11 +4,6 @@
  */
 
 #ifdef _WIN32
-/* This TCP transport relies on POSIX socket headers that are not available in
- * the MinGW/Windows build environment.  The Python wheel uses the library
- * directly (in-process) and never starts this network server, so provide an
- * in-process stub that preserves the API contract so the library still links
- * on Windows (the networked RPC features are never exercised there). */
 #include "admin/shard_rpc.h"
 #include "core/memory.h"
 #include <stdlib.h>
@@ -142,7 +137,7 @@ int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_
 #include "admin/shard_rpc.h"
 #include "admin/shard.h"
 #include "schema/vector.h"
-#include "storage/database.h"  /* gv_search_results_free */
+#include "storage/database.h"
 #include "core/memory.h"
 #include "core/net_io.h"
 #include "security/auth.h"
@@ -164,9 +159,9 @@ int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_
 #define io_write_all gv_net_write_all
 #define io_read_all  gv_net_read_all
 
-#define SHARD_RPC_REQ_MAGIC  0x47565351u  /* "GVSQ" search request  */
-#define SHARD_RPC_RESP_MAGIC 0x47565352u  /* "GVSR" search response */
-#define SHARD_RPC_MEM_MAGIC  0x47564D45u  /* "GVME" members request/response */
+#define SHARD_RPC_REQ_MAGIC  0x47565351u
+#define SHARD_RPC_RESP_MAGIC 0x47565352u
+#define SHARD_RPC_MEM_MAGIC  0x47564D45u
 #define SHARD_RPC_RAFT_MAGIC 0x47565254u
 #define SHARD_RPC_AUTH_MAGIC 0x47565341u  /**< "GVSA" challenge-response request. */
 #define SHARD_RPC_MAX_DIM    (1u << 20)
@@ -174,8 +169,8 @@ int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_
 #define SHARD_RPC_CONNECT_TIMEOUT_MS 3000u
 #define SHARD_RPC_IO_TIMEOUT_MS 10000u
 #define SHARD_RPC_LANE_IDLE_MS 60000u
-#define SHARD_RPC_MAX_MEM    (1u << 16)   /* max serialized member-list bytes */
-#define SHARD_RPC_MAX_RAFT   (1u << 20)   /* max serialized raft-message bytes */
+#define SHARD_RPC_MAX_MEM    (1u << 16)
+#define SHARD_RPC_MAX_RAFT   (1u << 20)
 #define SHARD_RPC_WORKERS    4
 #define SHARD_RPC_QUEUE_CAP  128
 #define SHARD_RPC_MAX_LANES  64
@@ -297,8 +292,6 @@ static void cb_exit(GV_ShardRpcServer *s) {
 static void drain_locked(GV_ShardRpcServer *s) {
     while (s->inflight > 0) pthread_cond_wait(&s->idle_cond, &s->lock);
 }
-
-/* ── server ───────────────────────────────────────────────────────────── */
 
 static void shard_rpc_handle_search(GV_ShardManager *mgr, RpcConn *c) {
     uint32_t hdr[3];
@@ -713,7 +706,7 @@ int shard_rpc_send_raft(const char *host, uint16_t port,
 void shard_rpc_server_stop(GV_ShardRpcServer *server) {
     if (!server) return;
     atomic_store(&server->running, 0);
-    shutdown(server->listen_fd, SHUT_RDWR); /* unblock accept() */
+    shutdown(server->listen_fd, SHUT_RDWR);
     pthread_join(server->accept_thread, NULL);
     close(server->listen_fd);
 
@@ -747,8 +740,6 @@ void shard_rpc_server_stop(GV_ShardRpcServer *server) {
     memset(&server->hk, 0, sizeof(server->hk));
     gv_free(server);
 }
-
-/* ── client ───────────────────────────────────────────────────────────── */
 
 /**
  * @brief Connect and send @p op, or the challenge-response preamble when keyed.

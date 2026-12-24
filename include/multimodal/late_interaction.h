@@ -9,15 +9,15 @@ extern "C" {
 typedef struct GV_LateInteractionIndex GV_LateInteractionIndex;
 
 typedef struct {
-    size_t token_dimension;    /* Per-token embedding dimension (e.g., 128) */
-    size_t max_doc_tokens;     /* Max tokens per document (default: 512) */
-    size_t max_query_tokens;   /* Max tokens per query (default: 32) */
-    size_t candidate_pool;     /* Candidate pool size for two-stage retrieval (default: 1000) */
+    size_t token_dimension;
+    size_t max_doc_tokens;
+    size_t max_query_tokens;
+    size_t candidate_pool;
 } GV_LateInteractionConfig;
 
 typedef struct {
     size_t doc_index;
-    float score;               /* MaxSim score */
+    float score;
 } GV_LateInteractionResult;
 
 typedef struct {
@@ -43,7 +43,6 @@ void late_interaction_destroy(GV_LateInteractionIndex *index);
 int late_interaction_add_doc(GV_LateInteractionIndex *index,
                                  const float *token_embeddings, size_t num_tokens);
 
-/* MaxSim search: for each query token, find max similarity with any doc token, then sum across query tokens. */
 int late_interaction_search(const GV_LateInteractionIndex *index,
                                 const float *query_tokens, size_t num_query_tokens,
                                 size_t k, GV_LateInteractionResult *results);

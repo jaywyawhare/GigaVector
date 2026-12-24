@@ -104,7 +104,6 @@ static GV_JsonValue *jpi_resolve_path(const GV_JsonValue *root, const char *path
     strncpy(buf, path, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
 
-    /* Skip leading "$." JSONPath prefix */
     char *start = buf;
     if (start[0] == '$' && start[1] == '.') start += 2;
     else if (start[0] == '$' && start[1] == '\0') return (GV_JsonValue *)root;
@@ -114,19 +113,15 @@ static GV_JsonValue *jpi_resolve_path(const GV_JsonValue *root, const char *path
     char *token = strtok_r(start, ".", &saveptr);
 
     while (token && current) {
-        /* Check for bracket array access: "key[N]" or just "[N]" */
         char *bracket = strchr(token, '[');
         if (bracket) {
-            /* There may be a key part before the bracket */
             if (bracket != token) {
-                /* Extract the key portion */
                 *bracket = '\0';
                 current = gv_json_object_get(current, token);
                 if (!current) return NULL;
             }
 
-            /* Process one or more bracket indices: [0][1]... */
-            char *p = bracket + 1; /* points into buf, after the '[' */
+            char *p = bracket + 1;
             while (*p) {
                 char *end_bracket = strchr(p, ']');
                 if (!end_bracket) return NULL;
@@ -141,13 +136,12 @@ static GV_JsonValue *jpi_resolve_path(const GV_JsonValue *root, const char *path
 
                 p = end_bracket + 1;
                 if (*p == '[') {
-                    p++; /* skip next '[' */
+                    p++;
                 } else {
                     break;
                 }
             }
         } else {
-            /* Plain object key */
             if (current->type == GV_JSON_OBJECT) {
                 current = gv_json_object_get(current, token);
             } else if (current->type == GV_JSON_ARRAY) {
@@ -166,7 +160,6 @@ static GV_JsonValue *jpi_resolve_path(const GV_JsonValue *root, const char *path
     return (GV_JsonValue *)current;
 }
 
-/* strings are kept sorted by strcmp */
 static size_t jpi_str_lower_bound(const GV_JPStringEntry *entries, size_t count,
                                   const char *value) {
     size_t lo = 0, hi = count;
@@ -559,13 +552,11 @@ int json_index_add_path(GV_JSONPathIndex *idx, const GV_JSONPathConfig *config) 
 
     pthread_rwlock_wrlock(&idx->rwlock);
 
-    /* Check limits */
     if (idx->path_count >= GV_JSON_INDEX_MAX_PATHS) {
         pthread_rwlock_unlock(&idx->rwlock);
         return -1;
     }
 
-    /* Reject duplicates */
     if (jpi_find_path(idx, config->path) != NULL) {
         pthread_rwlock_unlock(&idx->rwlock);
         return -1;
@@ -596,7 +587,6 @@ int json_index_remove_path(GV_JSONPathIndex *idx, const char *path) {
         if (strcmp(idx->paths[i].path, path) == 0) {
             jpi_free_path_entries(&idx->paths[i]);
 
-            /* Shift remaining paths down */
             if (i < idx->path_count - 1) {
                 memmove(&idx->paths[i], &idx->paths[i + 1],
                         (idx->path_count - i - 1) * sizeof(GV_JPPathIndex));
@@ -608,13 +598,12 @@ int json_index_remove_path(GV_JSONPathIndex *idx, const char *path) {
     }
 
     pthread_rwlock_unlock(&idx->rwlock);
-    return -1; /* Path not found */
+    return -1;
 }
 
 int json_index_insert(GV_JSONPathIndex *idx, size_t vector_index, const char *json_str) {
     if (!idx || !json_str) return -1;
 
-    /* Parse JSON outside the lock to minimise hold time */
     GV_JsonError err;
     GV_JsonValue *root = gv_json_parse(json_str, &err);
     if (!root) return -1;

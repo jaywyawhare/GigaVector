@@ -38,14 +38,7 @@
 
 #define REPL_MAX_MSG_BYTES (16 * 1024 * 1024)
 #define REPL_MAX_CONNECTIONS 32
-/* Cap the per-connection pending-WAL queue so a stalled/slow follower can't
- * grow the leader's memory without bound. On overflow the queue is discarded
- * and the connection re-sends the missing range from the WAL. */
 #define REPL_MAX_PENDING_WAL 4096
-/* Generous headroom over REPL_MAX_CONNECTIONS: a connection is tracked here
- * from the instant accept() returns (before it has done any handshake I/O and
- * long before it might win a connections[] slot), so more of these can be
- * transiently in flight than there are registered connections at once. */
 #define REPL_MAX_HANDLER_THREADS (REPL_MAX_CONNECTIONS * 2)
 
 #define REPL_NONCE_LEN 16
@@ -63,7 +56,6 @@ typedef struct {
     uint8_t data[];
 } SharedFrame;
 
-/* One queued WAL frame awaiting delivery to a follower. */
 typedef struct PendingWal {
     SharedFrame *frame;
     uint64_t entry;
@@ -78,38 +70,20 @@ typedef struct {
     uint64_t send_seq, recv_seq;
 } ReplSession;
 
-/*
- * Tracks one repl_client_handler_thread from the moment it is created (see
- * repl_accept_thread_func) until it exits, independent of whether/when it
- * ever registers into transport->connections[]. Without this, a thread still
- * mid-handshake (blocked in recv() for HELLO/CATCHUP, or streaming a WAL
- * catchup) is invisible to repl_transport_stop() - it can then outlive
- * repl_transport_stop()/repl_transport_destroy() and touch conn_mutex/
- * transport after both have been destroyed/freed. All fields guarded by
- * conn_mutex.
- */
 typedef struct {
     pthread_t thread;
-    int fd;          /* the raw accepted fd this thread owns; -1 once closed */
-    int in_use;      /* slot holds a tracked thread, from creation to reaping */
-    int stop_owns;   /* repl_transport_stop() claimed this thread to join it;
-                       * the thread must stay joinable (not self-detach) */
+    int fd;
+    int in_use;
+    int stop_owns;
 } ReplHandlerSlot;
 
 typedef struct {
-    /* Atomic so repl_transport_stop() can safely read it (to shutdown()) while
-     * the owning handler thread may concurrently close it in its own cleanup;
-     * only the handler thread ever clears it (via atomic_exchange), and only
-     * while holding conn_mutex, so it can never race a slot being reused. */
     _Atomic int fd;
     char *node_id;
     int active;
-    /* FIFO of pending WAL frames. A batch (or rapid appends) enqueues one frame
-     * per entry; a single-slot buffer would drop all but the last and leave the
-     * follower with a silent, permanent gap. */
     PendingWal *wal_head;
     PendingWal *wal_tail;
-    size_t wal_pending;         /* queue length; bounded by REPL_MAX_PENDING_WAL */
+    size_t wal_pending;
     int resync;
     int pending_heartbeat_ready;
     int wake_rd, wake_wr;
@@ -129,19 +103,10 @@ struct GV_ReplTransport {
     int accept_thread_started;
     pthread_t follower_thread;
     int follower_thread_started;
-    /* Written by the follower thread (on connect/reconnect) and read/closed by
-     * the stop path. Atomic so the cross-thread int access is race-free; the fd
-     * is only close()d after the follower thread is joined (a close() while the
-     * follower is mid-recv() on it is a use-after-close / TSAN fd race). */
     _Atomic int leader_fd;
     ReplConnection connections[REPL_MAX_CONNECTIONS];
     ReplHandlerSlot handler_threads[REPL_MAX_HANDLER_THREADS];
     pthread_mutex_t conn_mutex;
-    /* Separate from conn_mutex: repl_transport_send()/repl_transport_recv()
-     * (which read `hooks`) are called from places that already hold
-     * conn_mutex (e.g. repl_flush_connection_pending under repl_handle_client's
-     * poll loop) - reusing conn_mutex here would self-deadlock on relock of a
-     * non-recursive mutex. hooks_mutex guards only the `hooks` field. */
     pthread_mutex_t hooks_mutex;
 #endif
 };
@@ -240,13 +205,6 @@ static int repl_recv_message(int fd, uint8_t *msg_type, uint32_t *request_id,
     return 0;
 }
 
-/* transport->hooks can be set/cleared (by test/DST code) from a thread other
- * than the one calling send/recv, concurrently with the accept/follower/
- * handler threads reading it here - copy it out under hooks_mutex rather than
- * reading the live struct field, and invoke the callback on the copy outside
- * the lock (so a hook that itself touches the transport can't deadlock).
- * hooks_mutex (not conn_mutex) because callers of repl_transport_send/recv can
- * already hold conn_mutex (see repl_flush_connection_pending). */
 static GV_ReplTransportHooks repl_transport_hooks_snapshot(GV_ReplTransport *transport) {
     GV_ReplTransportHooks hooks;
     memset(&hooks, 0, sizeof(hooks));
@@ -494,15 +452,6 @@ static int repl_send_catchup(GV_ReplTransport *transport, ReplSession *sess, int
     return 0;
 }
 
-/*
- * Releases a connection's fd from its owning handler thread. `tslot` (may be
- * -1 if the tracking table was full at accept time) is cleared under
- * conn_mutex *before* the fd is physically closed, so repl_transport_stop()
- * can never observe a stale fd number through handler_threads[tslot].fd and
- * shutdown() an unrelated descriptor that number was recycled into after
- * close(). shutdown() before close() is a no-op if the peer already dropped
- * the connection and otherwise unblocks any last poll()/recv() cleanly.
- */
 static void repl_release_fd(GV_ReplTransport *transport, int tslot, int fd) {
     if (fd < 0) return;
     if (tslot >= 0) {
@@ -514,11 +463,6 @@ static void repl_release_fd(GV_ReplTransport *transport, int tslot, int fd) {
     close(fd);
 }
 
-/* Handles one accepted connection to completion. `tslot` identifies this
- * thread's entry in transport->handler_threads[] (see repl_accept_thread_func
- * and ReplHandlerSlot) so every fd-release point can keep that tracking
- * current; the join-vs-detach decision itself is made by the caller
- * (repl_client_handler_thread) after this function returns. */
 static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
     GV_ReplicationManager *mgr = transport->mgr;
     GV_Database *db = replication_get_db(mgr);
@@ -696,8 +640,6 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
     pthread_mutex_lock(&transport->conn_mutex);
     if (slot >= 0 && slot < REPL_MAX_CONNECTIONS) {
         repl_clear_connection_pending(&transport->connections[slot]);
-        /* Capture-and-clear the fd before dropping `active`: once active is 0
-         * this slot is eligible for reuse by a new connection. */
         own_fd = atomic_exchange(&transport->connections[slot].fd, -1);
         transport->connections[slot].active = 0;
         transport->connections[slot].wake_rd = -1;
@@ -719,8 +661,7 @@ static void repl_handle_client(GV_ReplTransport *transport, int fd, int tslot) {
 typedef struct {
     GV_ReplTransport *transport;
     int fd;
-    int tslot;   /* index into transport->handler_threads[], or -1 if the
-                  * tracking table was full at accept time (see below) */
+    int tslot;
 } ReplClientArg;
 
 static void *repl_client_handler_thread(void *arg) {
@@ -728,9 +669,6 @@ static void *repl_client_handler_thread(void *arg) {
     GV_ReplTransport *transport = client->transport;
     int tslot = client->tslot;
     if (tslot < 0) {
-        /* handler_threads[] was full at accept time: this thread is invisible
-         * to repl_transport_stop(), so it must detach itself now rather than
-         * leak (never joined, never detached) until process exit. */
         pthread_detach(pthread_self());
     }
     repl_handle_client(transport, client->fd, tslot);
@@ -738,11 +676,6 @@ static void *repl_client_handler_thread(void *arg) {
         int self_detach = 0;
         pthread_mutex_lock(&transport->conn_mutex);
         if (!transport->handler_threads[tslot].stop_owns) {
-            /* No stop is in progress, so nobody will ever join this thread;
-             * detach it now to release its resources. If stop already claimed
-             * it (stop_owns), stay joinable - joining an already-detached
-             * thread is undefined behavior; repl_transport_stop() clears
-             * in_use once its pthread_join() returns. */
             transport->handler_threads[tslot].in_use = 0;
             self_detach = 1;
         }
@@ -774,15 +707,6 @@ static void *repl_accept_thread_func(void *arg) {
         client->transport = transport;
         client->fd = client_fd;
 
-        /*
-         * Reserve a handler_threads[] slot (recording its fd) and spawn the
-         * thread in one critical section, so there is no window where the
-         * thread is running but not yet visible to repl_transport_stop() -
-         * that window is what let a still-handshaking connection outlive
-         * stop()/destroy() and touch a freed transport. Holding conn_mutex
-         * across pthread_create() is safe: it does not call back into any of
-         * our locking code.
-         */
         pthread_mutex_lock(&transport->conn_mutex);
         int tslot = -1;
         for (int i = 0; i < REPL_MAX_HANDLER_THREADS; i++) {
@@ -810,8 +734,6 @@ static void *repl_accept_thread_func(void *arg) {
             close(client_fd);
             continue;
         }
-        /* Not detached here: repl_client_handler_thread decides for itself
-         * whether to stay joinable or detach, based on handler_threads[tslot]. */
     }
     return NULL;
 }
@@ -836,16 +758,6 @@ static void *repl_follower_thread_func(void *arg) {
         }
         pthread_mutex_lock(&transport->conn_mutex);
         if (atomic_load(&transport->stop_requested)) {
-            /*
-             * A stop was already requested. repl_transport_stop() takes this
-             * same lock to read+shutdown() leader_fd exactly once before
-             * joining this thread; if it already ran that step (or runs it
-             * concurrently and loses this lock race), publishing this
-             * brand-new fd now would leave it un-shut-down, and this thread
-             * would then block in the recv loop below until its 10s
-             * SO_RCVTIMEO fires - stalling repl_transport_stop()'s join for
-             * that long. Discard the fd here instead of entering the loop.
-             */
             pthread_mutex_unlock(&transport->conn_mutex);
             close(fd);
             break;
@@ -980,12 +892,6 @@ static void *repl_follower_thread_func(void *arg) {
             }
         }
 
-        /*
-         * Close the leader fd exactly once. The stop path may concurrently
-         * capture-and-close leader_fd; whoever clears the sentinel first owns
-         * the close. atomic_exchange alone (no mutex needed) makes this a
-         * single-variable race-free handoff between the two possible closers.
-         */
         int own_fd = atomic_exchange(&transport->leader_fd, -1);
         if (own_fd >= 0) {
             close(own_fd);
@@ -1132,30 +1038,9 @@ int repl_transport_stop(GV_ReplTransport *transport) {
     atomic_store(&transport->stop_requested, 1);
 
 #ifndef _WIN32
-    /* Only shut the listener down here to unblock a blocked accept(); do NOT
-     * close/clear listen_fd yet - the accept thread still reads it each loop
-     * (repl_accept_thread_func), so mutating it before the join is a data race.
-     * The close+clear happens after the join below. */
     if (transport->listen_fd >= 0) {
         shutdown(transport->listen_fd, SHUT_RDWR);
     }
-    /*
-     * Only shutdown() handler fds here (never close()) to unblock each
-     * handler thread's blocking recv()/send()/poll() without invalidating the
-     * fd it may still be using - this covers a connection at any stage, from
-     * still mid-handshake (not yet in connections[]) through fully registered,
-     * since handler_threads[] tracks every accepted connection from the
-     * instant its thread is created (see repl_accept_thread_func). Claim
-     * (stop_owns) every still-tracked thread while holding the lock so that
-     * when it wakes on the shutdown and reaches its own cleanup, it sees the
-     * claim and stays joinable instead of self-detaching - then join each of
-     * them below so repl_transport_stop() never returns (and
-     * repl_transport_destroy() never frees/destroys transport/conn_mutex)
-     * while a handler thread might still be touching either. The handler
-     * thread itself performs the actual close() as part of that same cleanup
-     * (repl_release_fd / repl_handle_client's tail), so there is nothing left
-     * for stop() to close here.
-     */
     int join_slots[REPL_MAX_HANDLER_THREADS];
     int join_count = 0;
     pthread_mutex_lock(&transport->conn_mutex);
@@ -1172,7 +1057,6 @@ int repl_transport_stop(GV_ReplTransport *transport) {
         pthread_join(transport->accept_thread, NULL);
         transport->accept_thread_started = 0;
     }
-    /* Accept thread has exited; now no one else touches listen_fd. */
     if (transport->listen_fd >= 0) {
         close(transport->listen_fd);
         transport->listen_fd = -1;
@@ -1181,8 +1065,6 @@ int repl_transport_stop(GV_ReplTransport *transport) {
         pthread_join(transport->handler_threads[join_slots[i]].thread, NULL);
     }
     if (join_count > 0) {
-        /* Recycle the claimed slots so a later repl_transport_start() on this
-         * same transport doesn't find handler_threads[] permanently exhausted. */
         pthread_mutex_lock(&transport->conn_mutex);
         for (int i = 0; i < join_count; i++) {
             transport->handler_threads[join_slots[i]].in_use = 0;
@@ -1191,20 +1073,6 @@ int repl_transport_stop(GV_ReplTransport *transport) {
         pthread_mutex_unlock(&transport->conn_mutex);
     }
     if (transport->follower_thread_started) {
-        /*
-         * shutdown() (not close()) to unblock the follower's recv() without
-         * invalidating the fd it is still using - closing it here while the
-         * follower reads it is a use-after-close / TSAN fd race. Read
-         * leader_fd under conn_mutex - the same lock the follower takes
-         * before publishing a freshly-connected fd (see repl_follower_thread_func)
-         * - so the two can't race: either this runs first and shuts down
-         * whatever the follower already published, or the follower's publish
-         * step runs first, sees stop_requested (already set above) under this
-         * same lock, and discards its new fd itself instead of publishing it.
-         * Join first; only then capture-and-close, so exactly one of
-         * {follower, stop} closes (atomic_exchange on the -1 sentinel) with no
-         * thread still using the fd.
-         */
         pthread_mutex_lock(&transport->conn_mutex);
         int lf = atomic_load(&transport->leader_fd);
         if (lf >= 0) shutdown(lf, SHUT_RDWR);
@@ -1222,9 +1090,6 @@ int repl_transport_stop(GV_ReplTransport *transport) {
 
 void repl_transport_set_hooks(GV_ReplTransport *transport, const GV_ReplTransportHooks *hooks) {
     if (!transport) return;
-    /* hooks_mutex (non-Windows only) also guards reads of transport->hooks in
-     * repl_transport_send/recv, which run concurrently with this from the
-     * accept/follower/handler threads - see repl_transport_hooks_snapshot(). */
 #ifndef _WIN32
     pthread_mutex_lock(&transport->hooks_mutex);
 #endif

@@ -27,7 +27,6 @@ static void generate_batch(float *data, size_t count, size_t dim) {
     }
 }
 
-/* Deterministic PRNG so tests are reproducible. */
 static unsigned int rng_state = 42;
 static float rand_float(void) {
     rng_state = rng_state * 1103515245 + 12345;
@@ -40,7 +39,6 @@ static void generate_random_batch(float *data, size_t count, size_t dim) {
     }
 }
 
-/* Brute-force L2 distance between two vectors. */
 static float brute_force_l2(const float *a, const float *b, size_t dim) {
     float sum = 0.0f;
     for (size_t i = 0; i < dim; i++) {
@@ -49,8 +47,6 @@ static float brute_force_l2(const float *a, const float *b, size_t dim) {
     }
     return sqrtf(sum);
 }
-
-/* ---------- original tests ---------- */
 
 static int test_diskann_config_init(void) {
     GV_DiskANNConfig config;
@@ -121,7 +117,6 @@ static int test_diskann_search(void) {
     int found = diskann_search(idx, query, DIM, 5, results);
     ASSERT(found > 0, "search returned no results");
 
-    /* DiskANN is approximate - just verify we got valid results */
     ASSERT(results[0].distance >= 0.0f, "distance should be non-negative");
 
     diskann_destroy(idx);
@@ -223,11 +218,6 @@ static int test_diskann_stats(void) {
     return 0;
 }
 
-/* ---------- new tests: recall, delete+rebuild, save/load ---------- */
-
-/* Recall test: build 200 random 32-dim vectors, search with k=10,
- * compare against brute-force exact NN. Recall = |found_in_topk| / k.
- * For a small dataset the graph should achieve >80% recall. */
 static int test_diskann_recall(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -246,18 +236,15 @@ static int test_diskann_recall(void) {
 
     for (size_t q = 0; q < num_queries; q++) {
         float query[LARGE_DIM];
-        /* Use a stored vector as query (known neighbor exists) */
         size_t qi = (q * 7) % LARGE_COUNT;
         memcpy(query, &data[qi * LARGE_DIM], LARGE_DIM * sizeof(float));
 
-        /* Brute-force exact top-k: compute all distances and find smallest k */
         size_t exact_idx[LARGE_COUNT];
         float exact_dist[LARGE_COUNT];
         for (size_t i = 0; i < LARGE_COUNT; i++) {
             exact_idx[i] = i;
             exact_dist[i] = brute_force_l2(query, &data[i * LARGE_DIM], LARGE_DIM);
         }
-        /* Simple selection sort for top-k (small dataset, fine) */
         for (size_t i = 0; i < k && i < LARGE_COUNT; i++) {
             size_t min_j = i;
             for (size_t j = i + 1; j < LARGE_COUNT; j++) {
@@ -267,13 +254,11 @@ static int test_diskann_recall(void) {
             float td = exact_dist[i]; exact_dist[i] = exact_dist[min_j]; exact_dist[min_j] = td;
         }
 
-        /* DiskANN search */
         GV_DiskANNResult results[16];
         memset(results, 0, sizeof(results));
         int found = diskann_search(idx, query, LARGE_DIM, k, results);
         ASSERT(found > 0, "search returned results");
 
-        /* Compute recall: how many DiskANN results are in the exact top-k */
         for (int r = 0; r < found && r < (int)k; r++) {
             for (size_t e = 0; e < k; e++) {
                 if (results[r].index == exact_idx[e]) { total_found++; break; }
@@ -289,8 +274,6 @@ static int test_diskann_recall(void) {
     return 0;
 }
 
-/* Delete + rebuild: delete vector index 0, rebuild, verify it does not
- * appear in search results (or at least is no longer a top-1 result). */
 static int test_diskann_delete_rebuild(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -303,10 +286,8 @@ static int test_diskann_delete_rebuild(void) {
     generate_batch(data, BUILD_COUNT, DIM);
     ASSERT(diskann_build(idx, data, BUILD_COUNT, DIM) == 0, "build failed");
 
-    /* Delete vector 0 */
     ASSERT(diskann_delete(idx, 0) == 0, "delete failed");
 
-    /* Search for a vector very close to vector 0: use vector 1 which is close */
     float query[DIM];
     fill_vector(query, DIM, 0.0f);
     GV_DiskANNResult results[BUILD_COUNT];
@@ -314,15 +295,10 @@ static int test_diskann_delete_rebuild(void) {
     int found = diskann_search(idx, query, DIM, BUILD_COUNT, results);
     ASSERT(found > 0, "search after delete returned results");
 
-    /* Vector 0 should NOT be the top-1 result (it's deleted).
-     * The top-1 should be a different vector. */
     ASSERT(results[0].index != 0, "deleted vector 0 is not top-1 result");
 
-    /* If vector 0 appears at all, it should be later than position 0 */
     for (int i = 0; i < found; i++) {
         if (results[i].index == 0) {
-            /* Found it at some position - that's acceptable as a tombstone
-             * that wasn't pruned, but it shouldn't be at position 0 */
             ASSERT(i > 0, "deleted vector not at top-1");
             break;
         }
@@ -332,12 +308,10 @@ static int test_diskann_delete_rebuild(void) {
     return 0;
 }
 
-/* Save/load round-trip: build, save, load, search both, verify results match. */
 static int test_diskann_save_load(void) {
     char path[512];
     gv_test_make_temp_path(path, sizeof(path), "gv_diskann_test_save", ".bin");
 
-    /* Build original index */
     GV_DiskANNConfig config;
     diskann_config_init(&config);
     config.data_path = NULL;
@@ -349,10 +323,8 @@ static int test_diskann_save_load(void) {
     generate_batch(data, BUILD_COUNT, DIM);
     ASSERT(diskann_build(idx, data, BUILD_COUNT, DIM) == 0, "build failed");
 
-    /* Save */
     ASSERT(diskann_save(idx, path) == 0, "save failed");
 
-    /* Load into a new index */
     GV_DiskANNConfig config2;
     diskann_config_init(&config2);
     config2.data_path = NULL;
@@ -362,7 +334,6 @@ static int test_diskann_save_load(void) {
     ASSERT(diskann_count(loaded) == diskann_count(idx),
            "loaded count matches original");
 
-    /* Search both with same query */
     float query[DIM];
     fill_vector(query, DIM, 5.0f);
 
@@ -375,7 +346,6 @@ static int test_diskann_save_load(void) {
     ASSERT(f1 > 0 && f2 > 0, "both searches return results");
     ASSERT(f1 == f2, "same number of results");
 
-    /* Results should be identical (same graph structure after load) */
     for (int i = 0; i < f1; i++) {
         ASSERT(r1[i].index == r2[i].index,
                "loaded result index matches original");
@@ -387,11 +357,6 @@ static int test_diskann_save_load(void) {
     return 0;
 }
 
-/* ---------- out-of-core (graph_on_disk) tests ---------- */
-
-/* Recall parity + on-disk adjacency: an out-of-core index must flush its
- * adjacency to disk (freeing it from RAM) yet still read it back during search
- * well enough to match the in-RAM recall bar. */
 static int test_diskann_ooc_recall(void) {
     char data_path[512];
     gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_ooc_data", ".bin");
@@ -455,7 +420,6 @@ static int test_diskann_ooc_recall(void) {
     fprintf(stderr, "  ooc recall@%zu = %.2f%%\n", k, recall * 100.0);
     ASSERT(recall > 0.80, "ooc recall@10 should be > 80%");
 
-    /* Deletes still work out-of-core (tombstone in the retained node array). */
     ASSERT(diskann_delete(idx, 0) == 0, "ooc delete failed");
 
     diskann_destroy(idx);
@@ -464,9 +428,6 @@ static int test_diskann_ooc_recall(void) {
     return 0;
 }
 
-/* OOC save/load: an out-of-core index round-trips, and a saved index can be
- * loaded either out-of-core (stored flag) or forced back into RAM, producing
- * identical results. */
 static int test_diskann_ooc_save_load(void) {
     char data_path[512], save_path[512];
     gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_ooc_sl_data", ".bin");
@@ -492,15 +453,11 @@ static int test_diskann_ooc_save_load(void) {
     int f0 = diskann_search(idx, query, DIM, 5, r0);
     ASSERT(f0 > 0, "ooc base search returned results");
 
-    /* diskann_save() persists graph + PQ + metadata, not the vectors: those live
-     * in the data_path file, which must persist alongside the save. Close the
-     * base index first, then load sharing the same data_path. The out-of-core
-     * flag is recovered from the saved v2 header (no config override needed). */
     diskann_destroy(idx);
 
     GV_DiskANNConfig cfg_ooc;
     diskann_config_init(&cfg_ooc);
-    cfg_ooc.data_path = data_path; /* same vector file */
+    cfg_ooc.data_path = data_path;
     GV_DiskANNIndex *loaded_ooc = diskann_load(save_path, &cfg_ooc);
     ASSERT(loaded_ooc != NULL, "ooc load returned NULL");
     ASSERT(diskann_count(loaded_ooc) == BUILD_COUNT, "ooc loaded count matches");
@@ -520,8 +477,6 @@ static int test_diskann_ooc_save_load(void) {
     return 0;
 }
 
-/* A RAM-built index (graph_on_disk=0) can be served out-of-core by force-enabling
- * the flag on load: the reconstructed adjacency is flushed to disk and freed. */
 static int test_diskann_ooc_load_from_ram_save(void) {
     char data_path[512], save_path[512];
     gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_ram2ooc_data", ".bin");
@@ -530,7 +485,7 @@ static int test_diskann_ooc_load_from_ram_save(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
     config.data_path = data_path;
-    config.graph_on_disk = 0; /* built in RAM */
+    config.graph_on_disk = 0;
 
     GV_DiskANNIndex *idx = diskann_create(DIM, &config);
     ASSERT(idx != NULL, "ram create failed");
@@ -549,8 +504,8 @@ static int test_diskann_ooc_load_from_ram_save(void) {
 
     GV_DiskANNConfig cfg;
     diskann_config_init(&cfg);
-    cfg.data_path = data_path;  /* same vector file */
-    cfg.graph_on_disk = 1;      /* force out-of-core serving */
+    cfg.data_path = data_path;
+    cfg.graph_on_disk = 1;
     GV_DiskANNIndex *loaded = diskann_load(save_path, &cfg);
     ASSERT(loaded != NULL, "ram->ooc load returned NULL");
 
@@ -573,8 +528,6 @@ static int test_diskann_ooc_load_from_ram_save(void) {
     return 0;
 }
 
-/* Rebuilding an already-flushed out-of-core index must reconstruct the graph in
- * RAM and still search correctly (no stale neighbor_count with NULL neighbors). */
 static int test_diskann_ooc_rebuild(void) {
     char data_path[512];
     gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_ooc_rebuild", ".bin");
@@ -591,7 +544,6 @@ static int test_diskann_ooc_rebuild(void) {
     generate_batch(data, BUILD_COUNT, DIM);
     ASSERT(diskann_build(idx, data, BUILD_COUNT, DIM) == 0, "first ooc build failed");
 
-    /* Rebuild the same (flushed) index with fresh data. */
     generate_random_batch(data, BUILD_COUNT, DIM);
     ASSERT(diskann_build(idx, data, BUILD_COUNT, DIM) == 0, "ooc rebuild failed");
 
@@ -609,9 +561,6 @@ static int test_diskann_ooc_rebuild(void) {
     return 0;
 }
 
-/* Incremental insert after an out-of-core flush: the new node's adjacency and
- * its neighbours' back-edges are patched on disk (no RAM graph). The inserted
- * vector must then be findable as the nearest neighbour of itself. */
 static int test_diskann_ooc_insert(void) {
     char data_path[512];
     gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_ooc_ins", ".bin");
@@ -628,7 +577,6 @@ static int test_diskann_ooc_insert(void) {
     generate_random_batch(data, LARGE_COUNT, LARGE_DIM);
     ASSERT(diskann_build(idx, data, LARGE_COUNT, LARGE_DIM) == 0, "ooc ins build failed");
 
-    /* Insert a fresh vector into the already-flushed index. */
     float extra[LARGE_DIM];
     generate_random_batch(extra, 1, LARGE_DIM);
     ASSERT(diskann_insert(idx, extra, LARGE_DIM) == 0, "ooc insert after flush failed");
@@ -640,7 +588,6 @@ static int test_diskann_ooc_insert(void) {
     ASSERT((size_t)st.st_size >= (size_t)(LARGE_COUNT + 1) * node_bytes,
            "data file holds the inserted node's record");
 
-    /* Query with the inserted vector itself: it should come back top-1. */
     GV_DiskANNResult results[5];
     memset(results, 0, sizeof(results));
     int found = diskann_search(idx, extra, LARGE_DIM, 5, results);
@@ -648,14 +595,10 @@ static int test_diskann_ooc_insert(void) {
     ASSERT(results[0].index == (size_t)LARGE_COUNT, "inserted vector is its own NN");
     ASSERT(results[0].distance < 1e-4f, "inserted vector distance ~0");
 
-    /* A second insert must keep working too. */
     generate_random_batch(extra, 1, LARGE_DIM);
     ASSERT(diskann_insert(idx, extra, LARGE_DIM) == 0, "second ooc insert failed");
     ASSERT(diskann_count(idx) == LARGE_COUNT + 2, "ooc count grows after 2nd insert");
 
-    /* The live edge count must match a fresh reload's, which rebuilds each
-     * node's count from its on-disk slot. This fails if a post-flush insert's
-     * back-edges were written to disk but not reflected in the RAM count. */
     GV_DiskANNStats s_live;
     ASSERT(diskann_get_stats(idx, &s_live) == 0, "live stats");
     char save_path[640];
@@ -758,9 +701,6 @@ static int test_diskann_legacy_layout_separate_graph(void) {
     return 0;
 }
 
-/* force_in_memory: an out-of-core-saved index can be loaded back into RAM
- * serving. Results match the out-of-core load, and the RAM load keeps the
- * adjacency resident (higher memory, no reliance on the .graph file). */
 static int test_diskann_force_in_memory_load(void) {
     char data_path[512], save_path[512];
     gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_fim_data", ".bin");
@@ -786,7 +726,6 @@ static int test_diskann_force_in_memory_load(void) {
     ASSERT(f0 > 0, "fim base search returned results");
     diskann_destroy(idx);
 
-    /* Out-of-core load (stored flag): adjacency freed from RAM. */
     GV_DiskANNConfig cfg_ooc;
     diskann_config_init(&cfg_ooc);
     cfg_ooc.data_path = data_path;
@@ -795,7 +734,6 @@ static int test_diskann_force_in_memory_load(void) {
     GV_DiskANNStats s_ooc;
     ASSERT(diskann_get_stats(ooc, &s_ooc) == 0, "ooc stats");
 
-    /* Forced RAM load: adjacency reconstructed and kept resident. */
     GV_DiskANNConfig cfg_ram;
     diskann_config_init(&cfg_ram);
     cfg_ram.data_path = data_path;
@@ -805,7 +743,6 @@ static int test_diskann_force_in_memory_load(void) {
     GV_DiskANNStats s_ram;
     ASSERT(diskann_get_stats(ram, &s_ram) == 0, "ram stats");
 
-    /* Resident adjacency makes the RAM load use strictly more memory. */
     ASSERT(s_ram.memory_usage_bytes > s_ooc.memory_usage_bytes,
            "force_in_memory keeps the graph resident");
 
@@ -825,8 +762,6 @@ static int test_diskann_force_in_memory_load(void) {
     return 0;
 }
 
-/* Inserting into an index whose nodes were all deleted must re-seed the entry
- * point so the fresh vector is searchable rather than orphaned. */
 static int test_diskann_insert_into_all_deleted(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -851,8 +786,6 @@ static int test_diskann_insert_into_all_deleted(void) {
     memset(r, 0, sizeof(r));
     int found = diskann_search(idx, nv, DIM, 3, r);
     ASSERT(found == 1, "search finds the re-seeded node");
-    /* The slot is recycled from the free list, so the id is a reused one, not a
-     * fresh append; what matters is the self-query returns it at distance ~0. */
     ASSERT(r[0].index < BUILD_COUNT, "re-seeded node reused a freed slot");
     ASSERT(r[0].distance < 1e-4f, "self-query distance ~0");
 
@@ -860,9 +793,6 @@ static int test_diskann_insert_into_all_deleted(void) {
     return 0;
 }
 
-/* Deleted slots must be reclaimed by later inserts: deleting then re-inserting
- * the same number of vectors leaves the total slot count (disk usage) unchanged
- * rather than growing the index. */
 static int test_diskann_slot_reclaim(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -898,9 +828,6 @@ static int test_diskann_slot_reclaim(void) {
     return 0;
 }
 
-/* Concurrency: the index serializes its public API with an internal lock, so
- * concurrent searches and inserts must not corrupt it or trip the race detector
- * (run this suite under TSAN). */
 #define CONC_ITERS 60
 #define CONC_INSERTERS 2
 
@@ -951,7 +878,6 @@ static int test_diskann_concurrent(void) {
     for (int i = 0; i < 4; i++) pthread_join(searchers[i], NULL);
     for (int i = 0; i < CONC_INSERTERS; i++) pthread_join(inserters[i], NULL);
 
-    /* Serialized inserts are deterministic: every one committed. */
     ASSERT(diskann_count(idx) == LARGE_COUNT + CONC_INSERTERS * CONC_ITERS,
            "all concurrent inserts committed exactly once");
 
@@ -966,8 +892,6 @@ static int test_diskann_concurrent(void) {
     return 0;
 }
 
-/* Parallel build: multi-threaded construction must reach the same recall bar as
- * the serial build (run under TSAN to prove the search phase is race-free). */
 #define OOC_SEARCHERS 8
 #define OOC_QUERIES 40
 
@@ -1116,7 +1040,6 @@ static int test_diskann_consolidate(void) {
     }
     ASSERT(self_hits * 10 >= live * 9, "live nodes stay reachable after consolidate");
 
-    /* Search still returns only live nodes. */
     float query[DIM];
     fill_vector(query, DIM, 7.0f);
     GV_DiskANNResult r[10];
@@ -1129,8 +1052,6 @@ static int test_diskann_consolidate(void) {
     return 0;
 }
 
-/* Filtered search: every returned id must be in the allow-set, and the best
- * allowed vector (the query is a copy of an allowed vector) comes back top-1. */
 static int test_diskann_filtered_search(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -1142,11 +1063,10 @@ static int test_diskann_filtered_search(void) {
     generate_random_batch(data, LARGE_COUNT, LARGE_DIM);
     ASSERT(diskann_build(idx, data, LARGE_COUNT, LARGE_DIM) == 0, "filtered build failed");
 
-    /* Allow every 5th id; make the query an exact copy of an allowed vector. */
     GV_IdBitmap *allowed = gv_id_bitmap_create();
     ASSERT(allowed != NULL, "bitmap create");
     for (size_t i = 0; i < LARGE_COUNT; i += 5) gv_id_bitmap_add(allowed, (uint64_t)i);
-    size_t target = 25; /* in the allow-set */
+    size_t target = 25;
 
     float query[LARGE_DIM];
     memcpy(query, &data[target * LARGE_DIM], LARGE_DIM * sizeof(float));
@@ -1166,9 +1086,6 @@ static int test_diskann_filtered_search(void) {
     return 0;
 }
 
-/* Cosine metric: the index must rank by cosine distance (1 - cossim), not L2.
- * A self-query returns the vector itself (cosine distance ~0), and recall
- * against a brute-force cosine ranking stays high. */
 static float brute_force_cosine(const float *a, const float *b, size_t dim) {
     float dot = 0.0f, na = 0.0f, nb = 0.0f;
     for (size_t i = 0; i < dim; i++) { dot += a[i]*b[i]; na += a[i]*a[i]; nb += b[i]*b[i]; }
@@ -1212,7 +1129,6 @@ static int test_diskann_cosine_metric(void) {
         memset(results, 0, sizeof(results));
         int found = diskann_search(idx, query, LARGE_DIM, k, results);
         ASSERT(found > 0, "cosine search returned results");
-        /* Self-query: top-1 is the query vector at cosine distance ~0. */
         if (q == 0) {
             ASSERT(results[0].index == qi, "cosine self-query returns itself");
             ASSERT(results[0].distance < 1e-4f, "cosine self distance ~0");
@@ -1229,8 +1145,6 @@ static int test_diskann_cosine_metric(void) {
     return 0;
 }
 
-/* Radius search: every hit is within the radius and distance-sorted, and the
- * query vector (a stored copy) is present at distance ~0. */
 static int test_diskann_range_search(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -1263,8 +1177,6 @@ static int test_diskann_range_search(void) {
     return 0;
 }
 
-/* In-place update: the moved vector keeps its id and is retrievable at its new
- * location via a self-query, while the id stays stable. */
 static int test_diskann_update(void) {
     GV_DiskANNConfig config;
     diskann_config_init(&config);
@@ -1407,8 +1319,6 @@ static int test_diskann_load_rejects_bad_neighbor(void) {
     remove(data_path);
     return 0;
 }
-
-/* ---------- runner ---------- */
 
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;

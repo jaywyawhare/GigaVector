@@ -29,7 +29,6 @@ typedef enum {
  */
 typedef struct GV_TieredStorageManager GV_TieredStorageManager;
 
-/* Forward declaration to avoid circular includes */
 struct GV_Database;
 
 /**
@@ -143,8 +142,6 @@ void tiered_storage_promote(const struct GV_Database *db,
                              size_t *hot_count,
                              size_t *warm_count,
                              size_t *cold_count);
-
-/* Public API (exposed in gigavector.h) */
 
 /**
  * @brief Configure tiered storage thresholds for a database.

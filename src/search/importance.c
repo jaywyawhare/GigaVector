@@ -32,8 +32,8 @@
 
 #include "search/importance.h"
 
-#define BM25_K1 1.5    /* Term frequency saturation parameter */
-#define BM25_B  0.75   /* Length normalization parameter */
+#define BM25_K1 1.5
+#define BM25_B  0.75
 
 typedef struct {
     uint32_t h;
@@ -240,34 +240,29 @@ static double clamp(double value, double min_val, double max_val) {
 GV_ImportanceConfig importance_config_default(void) {
     GV_ImportanceConfig config;
 
-    /* Component weights (sum to 1.0) */
     config.weights.content_weight = 0.30;
     config.weights.temporal_weight = 0.25;
     config.weights.access_weight = 0.20;
     config.weights.salience_weight = 0.15;
     config.weights.structural_weight = 0.10;
 
-    /* Temporal decay - based on Ebbinghaus curve research */
-    config.temporal.half_life_hours = 168.0;        /* 1 week */
+    config.temporal.half_life_hours = 168.0;
     config.temporal.min_decay_factor = 0.1;
-    config.temporal.recency_boost_hours = 24.0;     /* 1 day */
+    config.temporal.recency_boost_hours = 24.0;
     config.temporal.recency_boost_factor = 1.3;
 
-    /* Access patterns - spaced repetition inspired */
     config.access.retrieval_boost_base = 0.05;
     config.access.retrieval_boost_decay = 0.95;
-    config.access.optimal_interval_hours = 48.0;    /* 2 days */
+    config.access.optimal_interval_hours = 48.0;
     config.access.interval_tolerance = 0.5;
     config.access.max_tracked_accesses = 100;
 
-    /* Content analysis */
     config.content.min_word_count = 5.0;
     config.content.optimal_word_count = 20.0;
     config.content.max_word_count = 100.0;
     config.content.enable_entity_detection = 1;
     config.content.enable_specificity_scoring = 1;
 
-    /* General */
     config.enable_adaptive_weights = 0;
     config.base_score = 0.5;
 
@@ -424,15 +419,11 @@ double importance_temporal_decay(const GV_TemporalDecayConfig *config,
 
     double age_hours = age_seconds / 3600.0;
 
-    /* Ebbinghaus forgetting curve: R = e^(-t/S) where S is stability */
-    /* We use half-life to compute stability: S = half_life / ln(2) */
-    double stability = config->half_life_hours / 0.693147;  /* ln(2) */
+    double stability = config->half_life_hours / 0.693147;
     double decay = exp(-age_hours / stability);
 
-    /* Apply minimum decay floor */
     decay = fmax(decay, config->min_decay_factor);
 
-    /* Apply recency boost for very recent memories */
     if (age_hours < config->recency_boost_hours) {
         double recency_factor = 1.0 - (age_hours / config->recency_boost_hours);
         double boost = 1.0 + (config->recency_boost_factor - 1.0) * recency_factor;
@@ -465,18 +456,14 @@ double importance_access_score(const GV_AccessPatternConfig *config,
 
     double score = 0.0;
 
-    /* Factor 1: Total retrieval count (log scale for diminishing returns) */
     double retrieval_score = log(1.0 + history->total_accesses) / log(1.0 + 100.0);
     retrieval_score = clamp(retrieval_score, 0.0, 1.0);
 
-    /* Factor 2: Recency of last access */
     double last_access_age = difftime(current_time, history->last_access);
     double recency_score = importance_temporal_decay(NULL, last_access_age);
 
-    /* Factor 3: Average relevance when accessed */
     double relevance_score = history->avg_relevance;
 
-    /* Factor 4: Access interval quality (spaced repetition inspired) */
     double interval_score = 0.5;
     if (history->event_count >= 2) {
         double total_interval = 0.0;
@@ -491,12 +478,10 @@ double importance_access_score(const GV_AccessPatternConfig *config,
         if (interval_count > 0) {
             double avg_interval = total_interval / interval_count;
             double interval_ratio = avg_interval / config->optimal_interval_hours;
-            /* Best score when interval_ratio is around 1.0 */
             interval_score = exp(-pow(log(interval_ratio + 0.1), 2) / 2.0);
         }
     }
 
-    /* Combine factors */
     score = 0.3 * retrieval_score +
             0.3 * recency_score +
             0.2 * relevance_score +
@@ -514,7 +499,6 @@ int importance_record_access(GV_AccessHistory *history,
     }
     relevance = clamp(relevance, 0.0, 1.0);
 
-    /* Expand capacity if needed */
     if (history->event_count >= history->event_capacity) {
         size_t new_capacity = history->event_capacity == 0 ? 16 : history->event_capacity * 2;
         if (new_capacity > 100) new_capacity = 100;
@@ -528,24 +512,20 @@ int importance_record_access(GV_AccessHistory *history,
         history->event_capacity = new_capacity;
     }
 
-    /* If at capacity, remove oldest event */
     if (history->event_count >= 100) {
         memmove(history->events, history->events + 1,
                 (history->event_count - 1) * sizeof(GV_AccessEvent));
         history->event_count--;
     }
 
-    /* Add new event */
     GV_AccessEvent *event = &history->events[history->event_count++];
     event->timestamp = timestamp;
     event->relevance_at_access = relevance;
     event->access_type = access_type;
 
-    /* Update summary stats */
     history->last_access = timestamp;
     history->total_accesses++;
 
-    /* Update running average relevance */
     double n = (double)history->total_accesses;
     history->avg_relevance = ((n - 1) * history->avg_relevance + relevance) / n;
 
@@ -724,7 +704,6 @@ int importance_calculate(const GV_ImportanceConfig *config,
 
     memset(result, 0, sizeof(GV_ImportanceResult));
 
-    /* Calculate content-based score */
     if (context->content != NULL && context->content_length > 0) {
         TextStats st;
         text_stats(context->content, context->content_length, 1, &st);
@@ -743,7 +722,6 @@ int importance_calculate(const GV_ImportanceConfig *config,
         result->content_score = config->base_score;
     }
 
-    /* Calculate temporal score */
     if (context->creation_time > 0 && context->current_time > 0) {
         double age_seconds = difftime(context->current_time, context->creation_time);
         result->decay_factor = importance_temporal_decay(&config->temporal, age_seconds);
@@ -761,7 +739,6 @@ int importance_calculate(const GV_ImportanceConfig *config,
         result->decay_factor = 1.0;
     }
 
-    /* Calculate access pattern score */
     if (context->access_history != NULL && context->access_history->total_accesses > 0) {
         result->access_score = importance_access_score(&config->access,
                                                            context->access_history,
@@ -772,10 +749,8 @@ int importance_calculate(const GV_ImportanceConfig *config,
         result->access_score = 0.0;
     }
 
-    /* Salience already computed in content analysis */
     result->factors_used |= GV_FACTOR_SALIENCE;
 
-    /* Calculate structural score */
     if (context->relationship_count > 0 ||
         context->incoming_links > 0 ||
         context->outgoing_links > 0) {
@@ -790,14 +765,12 @@ int importance_calculate(const GV_ImportanceConfig *config,
         result->structural_score = 0.0;
     }
 
-    /* Query context boost */
     double query_boost = 0.0;
     if (context->query_context != NULL && context->semantic_similarity > 0.0) {
         query_boost = context->semantic_similarity;
         result->factors_used |= GV_FACTOR_QUERY;
     }
 
-    /* Combine all factors with weights */
     double weighted_sum = 0.0;
     double total_weight = 0.0;
 
@@ -826,19 +799,16 @@ int importance_calculate(const GV_ImportanceConfig *config,
         total_weight += config->weights.structural_weight;
     }
 
-    /* Normalize if not all factors present */
     if (total_weight > 0) {
         result->final_score = weighted_sum / total_weight;
     } else {
         result->final_score = config->base_score;
     }
 
-    /* Apply query context boost if present */
     if (query_boost > 0.0) {
         result->final_score = 0.5 * result->final_score + 0.5 * query_boost;
     }
 
-    /* Confidence based on how many factors were available */
     int factor_count = __builtin_popcount(result->factors_used);
     result->confidence = (double)factor_count / 6.0;
 
@@ -888,7 +858,6 @@ static int importance_rerank_impl(const GV_ImportanceConfig *config,
         return -1;
     }
 
-    /* Calculate importance for all */
     importance_calculate_batch(config, contexts, results, count);
 
     double importance_weight = 1.0 - similarity_weight;

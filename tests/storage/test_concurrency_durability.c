@@ -1,16 +1,9 @@
-/* Concurrency + durability: many writer threads (plain inserts AND multi-op
- * transactions) racing with reader threads against a WAL-backed database, then
- * a reopen that must replay every committed write exactly. Exercises the global
- * lock, the atomic TXN WAL record, and crash-free durability together. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
 
-/* Include the specific storage headers (not gigavector.h): the umbrella header
- * pulls in specialized/mvcc.h, whose GV_TXN_* enum collides with the identical
- * names in storage/transaction.h, so the two cannot share a translation unit. */
 #include "storage/database.h"
 #include "storage/transaction.h"
 #include "../test_tmp.h"
@@ -21,7 +14,7 @@
 #define N_PLAIN_THREADS 4
 #define PLAIN_PER_THREAD 50
 #define N_TXN_THREADS 2
-#define TXN_PER_THREAD 10      /* each transaction stages 2 inserts */
+#define TXN_PER_THREAD 10
 #define N_READ_THREADS 4
 #define READS_PER_THREAD 64
 #define N_SEED 4
@@ -113,14 +106,11 @@ static int test_concurrent_durability(void) {
                     + (size_t)N_TXN_THREADS * TXN_PER_THREAD * 2;
     ASSERT(database_count(db) == expected, "all concurrent writes accounted for");
 
-    /* No db_save: a reopen MUST replay the WAL (plain INSERT + atomic TXN
-     * records written concurrently) and reconstruct the exact same state. */
     db_close(db);
     GV_Database *db2 = db_open(db_path, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db2 != NULL, "reopen db");
     ASSERT(database_count(db2) == expected, "WAL replay reconstructs every committed write");
 
-    /* Spot-check that a specific committed vector is findable after recovery. */
     float probe[DIM]; mkvec(probe, 0, 0);
     GV_SearchResult r[1];
     int n = db_search(db2, probe, 1, r, GV_DISTANCE_EUCLIDEAN);
@@ -132,19 +122,15 @@ static int test_concurrent_durability(void) {
     return 0;
 }
 
-/* ---- checkpoints racing deferred-fsync inserts ----
- * Inserts defer their WAL fsync until after the write lock is dropped; a
- * concurrent checkpoint (db_save + WAL truncate) must coordinate with those
- * in-flight fsyncs without losing any acked write. */
 static int g_ckpt_stop = 0;
 
 static void *checkpoint_thread(void *p) {
     Arg *a = (Arg *)p;
     a->ok = 0;
     while (!__atomic_load_n(&g_ckpt_stop, __ATOMIC_SEQ_CST)) {
-        int rc = db_wal_checkpoint(a->db);   /* db_save + WAL truncate */
+        int rc = db_wal_checkpoint(a->db);
         if (rc != 0) { a->ok = -1; return NULL; }
-        struct timespec ts = {0, 2 * 1000 * 1000}; /* 2ms */
+        struct timespec ts = {0, 2 * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
     return NULL;
@@ -176,8 +162,6 @@ static int test_checkpoint_races_writes(void) {
     size_t expected = (size_t)N_PLAIN_THREADS * PLAIN_PER_THREAD;
     ASSERT(database_count(db) == expected, "all inserts present with checkpoints racing");
 
-    /* Every acked insert must survive recovery: snapshot (from a checkpoint) +
-     * replay of the residual WAL must reconstruct the full set. */
     db_close(db);
     GV_Database *db2 = db_open(db_path, DIM, GV_INDEX_TYPE_FLAT);
     ASSERT(db2 != NULL, "reopen db");

@@ -44,14 +44,6 @@ void     *gv_tls_alloc_or_heap(size_t size, size_t alignment, int *on_heap);
 void     *gv_tls_calloc_or_heap(size_t nmemb, size_t size, int *on_heap);
 void      gv_tls_free_or_heap(void *ptr, int on_heap);
 
-/*
- * On GCC/Clang the arena carries __attribute__((cleanup)), so it is finalized
- * even when the block is left early via return/break/goto (see
- * test_early_return_unwinds). The control pointer drives a single iteration; the
- * cleanup - not the loop increment - performs finalization to avoid double-fini.
- * MSVC lacks cleanup attributes and falls back to the loop-increment form, which
- * only finalizes on normal block exit.
- */
 #if defined(__GNUC__) || defined(__clang__)
 #define GV_WITH_ARENA(arena, cap)                                              \
     for (GV_Arena arena __attribute__((cleanup(gv_arena_fini))),               \

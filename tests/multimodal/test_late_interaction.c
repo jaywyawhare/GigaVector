@@ -9,7 +9,7 @@
 
 static int test_config_init(void) {
     GV_LateInteractionConfig config;
-    memset(&config, 0xFF, sizeof(config));  /* dirty memory */
+    memset(&config, 0xFF, sizeof(config));
     late_interaction_config_init(&config);
 
     ASSERT(config.token_dimension > 0, "token_dimension should be set to a positive default");

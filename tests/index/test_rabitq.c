@@ -14,7 +14,6 @@
 
 #define ASSERT(cond) do { if (!(cond)) { fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); return -1; } } while (0)
 
-/* Deterministic pseudo-random float in [0, 1). */
 static float rf(unsigned int *s) {
     *s = *s * 1664525u + 1013904223u;
     return (float)(*s >> 8) / (float)(1u << 24);
@@ -53,12 +52,9 @@ static int test_rabitq_insert_search_roundtrip(void) {
         GV_Vector *vec = vector_create_from_data(dim, data);
         ASSERT(vec != NULL);
         ASSERT(rabitq_insert(index, vec) == 0);
-        /* rabitq_insert takes ownership of vec */
     }
     ASSERT(rabitq_count(index) == (size_t)n);
 
-    /* Query with an exact copy of the first inserted vector: it should be
-     * findable in the top results (encode/decode/rerank round-trip). */
     GV_Vector *query = vector_create_from_data(dim, first);
     ASSERT(query != NULL);
     GV_SearchResult results[10];
@@ -70,7 +66,7 @@ static int test_rabitq_insert_search_roundtrip(void) {
     for (int i = 0; i < count; i++) {
         if (results[i].id == 0) found = 1;
     }
-    ASSERT(found); /* the exact self-match must appear in the top-k */
+    ASSERT(found);
 
     for (int i = 0; i < count; i++) vector_destroy((GV_Vector *)results[i].vector);
     vector_destroy(query);
@@ -88,7 +84,6 @@ static int test_rabitq_recall(void) {
     void *index = rabitq_create(dim, &cfg, storage);
     ASSERT(index != NULL);
 
-    /* Keep copies of the inserted vectors so we can self-query each. */
     float (*vecs)[32] = malloc((size_t)n * sizeof(*vecs));
     ASSERT(vecs != NULL);
 
@@ -100,8 +95,6 @@ static int test_rabitq_recall(void) {
         ASSERT(rabitq_insert(index, vec) == 0);
     }
 
-    /* Self-query recall@10: querying an inserted vector should return itself
-     * in the top-10 for the large majority of points. */
     int hits = 0, trials = 40;
     for (int t = 0; t < trials; t++) {
         int target = (t * 5) % n;
@@ -117,8 +110,7 @@ static int test_rabitq_recall(void) {
         vector_destroy(q);
     }
 
-    /* RaBitQ with exact rerank should recall self-matches very reliably. */
-    ASSERT(hits >= (trials * 8) / 10); /* >= 80% recall@10 */
+    ASSERT(hits >= (trials * 8) / 10);
 
     free(vecs);
     rabitq_destroy(index);
@@ -158,7 +150,7 @@ static int test_rabitq_delete_update(void) {
 static int test_rabitq_db_integration(void) {
     const size_t dim = 16;
     GV_Database *db = db_open(NULL, dim, GV_INDEX_TYPE_RABITQ);
-    if (db == NULL) return 0; /* type may be unavailable in some builds */
+    if (db == NULL) return 0;
 
     unsigned int s = 55u;
     for (int i = 0; i < 32; i++) {

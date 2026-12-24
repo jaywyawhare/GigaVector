@@ -21,7 +21,6 @@
 #include <windows.h>
 #include <direct.h>
 #define mkdir(path, mode) _mkdir(path)
-/* Minimal dirent shim for MSVC - MinGW ships its own <dirent.h> */
 #ifndef _DIRENT_DEFINED
 #define _DIRENT_DEFINED
 struct dirent { char d_name[MAX_PATH]; };
@@ -192,11 +191,10 @@ static int ns_index_type_valid(int t) {
  */
 static char *build_manifest_path(const char *db_filepath) {
     if (!db_filepath) return NULL;
-    size_t len = strlen(db_filepath) + 20;  /* Extra space for .manifest.json */
+    size_t len = strlen(db_filepath) + 20;
     char *path = gv_alloc(len);
     if (!path) return NULL;
 
-    /* Replace .gvdb with .manifest.json */
     const char *ext = strrchr(db_filepath, '.');
     if (ext) {
         size_t base_len = ext - db_filepath;
@@ -261,13 +259,10 @@ static int read_manifest(const char *db_filepath, size_t *dimension,
         return -1;
     }
 
-    /* Read entire file */
     (void)fseek(fp, 0, SEEK_END);
     long fsize = ftell(fp);
     (void)fseek(fp, 0, SEEK_SET);
     if (fsize < 0) {
-        /* ftell failure: without this guard fsize == -1 makes gv_alloc(0) and
-         * fread(...,(size_t)-1,...) / content[-1] run wild. */
         fclose(fp);
         gv_free(manifest_path);
         return -1;
@@ -290,8 +285,7 @@ static int read_manifest(const char *db_filepath, size_t *dimension,
     fclose(fp);
     gv_free(manifest_path);
 
-    /* Simple JSON parsing */
-    *dimension = 128;  /* Default */
+    *dimension = 128;
     *index_type = GV_NS_INDEX_HNSW;
     *max_vectors = 0;
     *max_memory_bytes = 0;
@@ -650,13 +644,11 @@ int namespace_manager_load_all(GV_NamespaceManager *mgr) {
     struct dirent *entry;
 
     while ((entry = readdir(dir)) != NULL) {
-        /* Check for .gvdb files */
         const char *ext = strrchr(entry->d_name, '.');
         if (!ext || strcmp(ext, ".gvdb") != 0) {
             continue;
         }
 
-        /* Extract namespace name */
         char name[MAX_NAMESPACE_NAME];
         size_t name_len = ext - entry->d_name;
         if (name_len >= MAX_NAMESPACE_NAME) continue;
@@ -664,13 +656,11 @@ int namespace_manager_load_all(GV_NamespaceManager *mgr) {
         strncpy(name, entry->d_name, name_len);
         name[name_len] = '\0';
 
-        /* Build full path */
         char filepath[4096];
         if (snprintf(filepath, sizeof(filepath), "%s/%s", mgr->base_path, entry->d_name) >= (int)sizeof(filepath)) {
             continue;
         }
 
-        /* Read namespace config from manifest file */
         GV_NamespaceConfig config;
         namespace_config_init(&config);
         config.name = name;
@@ -680,18 +670,15 @@ int namespace_manager_load_all(GV_NamespaceManager *mgr) {
         size_t max_vectors = 0;
         size_t max_memory_bytes = 0;
 
-        /* Try to read from manifest file */
         if (read_manifest(filepath, &dimension, &index_type, &max_vectors, &max_memory_bytes) == 0) {
             config.dimension = dimension;
             config.index_type = index_type;
             config.max_vectors = max_vectors;
             config.max_memory_bytes = max_memory_bytes;
         } else {
-            /* Fallback: try to read dimension from database file header */
             FILE *db_fp = fopen(filepath, "rb");
             if (db_fp) {
-                /* Skip magic bytes and version, read dimension */
-                (void)fseek(db_fp, 8, SEEK_SET);  /* After magic(4) + version(4) */
+                (void)fseek(db_fp, 8, SEEK_SET);
                 uint32_t dim_from_file = 0;
                 if (read_u32(db_fp, &dim_from_file) == 0) {
                     if (dim_from_file > 0 && dim_from_file <= 65536) {

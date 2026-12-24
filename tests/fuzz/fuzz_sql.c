@@ -28,7 +28,6 @@ static void fuzz_setup_once(void) {
     g_db = db_open(NULL, FUZZ_DIM, GV_INDEX_TYPE_FLAT);
     if (!g_db) return;
 
-    /* Seed a few rows so SELECT/UPDATE/DELETE paths have data to touch. */
     for (int i = 0; i < 8; i++) {
         float v[FUZZ_DIM] = {(float)i, 1.0f, 2.0f, 3.0f};
         db_add_vector_with_metadata(g_db, v, FUZZ_DIM, "color",
@@ -44,7 +43,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     fuzz_setup_once();
     if (!g_eng) return 0;
 
-    /* sql_execute expects a NUL-terminated query string; copy and terminate. */
     char *query = (char *)gv_alloc(size + 1);
     if (!query) return 0;
     memcpy(query, data, size);

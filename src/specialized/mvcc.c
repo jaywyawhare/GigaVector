@@ -17,7 +17,7 @@
  */
 typedef struct GV_TxnEntry {
     uint64_t gv_txn_id;
-    struct GV_Transaction *txn;   /* so GC can remap this txn's version indices */
+    struct GV_Transaction *txn;
     struct GV_TxnEntry *next;
 } GV_TxnEntry;
 
@@ -32,7 +32,6 @@ typedef struct GV_TxnEntry {
 struct GV_MVCCManager {
     size_t dimension;
 
-    /* Version store (dynamic array) */
     GV_MVCCVersion *versions;
     size_t ver_count;
     size_t ver_capacity;
@@ -41,13 +40,10 @@ struct GV_MVCCManager {
     size_t *vec_pos;
     size_t vec_pos_capacity;
 
-    /* Transaction ID generator (monotonically increasing) */
     uint64_t next_txn_id;
 
-    /* Linked list of active transaction IDs */
     GV_TxnEntry *active_txns;
 
-    /* Mutex protecting all shared state */
     pthread_mutex_t mutex;
 };
 
@@ -59,36 +55,21 @@ struct GV_Transaction {
     uint64_t gv_txn_id;
     GV_TxnStatus status;
 
-    /* Indices into mgr->versions[] that this txn created */
     size_t *added_indices;
     size_t added_count;
     size_t added_capacity;
 
-    /* Indices into mgr->versions[] that this txn marked for deletion */
     size_t *deleted_indices;
     size_t deleted_count;
     size_t deleted_capacity;
 
-    /* Snapshot: highest gv_txn_id that was committed when this txn began.
-     * Used for visibility decisions. */
     uint64_t snapshot_txn_id;
 
-    /* Transactions that were ACTIVE at begin time (PostgreSQL's xip_list).
-     *
-     * snapshot_txn_id alone is only a numeric watermark: it covers every lower
-     * id whether or not that transaction had committed. Visibility used to
-     * compensate by testing the LIVE active list, which meant the instant a
-     * concurrent transaction committed, its writes became retroactively
-     * visible to a reader that began earlier -- a non-repeatable read, and not
-     * the snapshot isolation this layer is documented to provide.
-     *
-     * Freezing the set here makes the snapshot stable for the reader's whole
-     * lifetime, which is what "snapshot" has to mean. */
     uint64_t *snapshot_active;
     size_t    snapshot_active_count;
 };
 
-static void txn_free(GV_Transaction *txn);  /* defined below; used by destroy above it */
+static void txn_free(GV_Transaction *txn);
 
 /**
  * @brief Check whether a given gv_txn_id is present in the active transaction list.
@@ -171,12 +152,6 @@ static void mvcc_remove_active(GV_MVCCManager *mgr, uint64_t gv_txn_id)
 static uint64_t mvcc_min_active_snapshot(const GV_MVCCManager *mgr)
 {
     (void)mgr;
-    /* We don't store snapshot_txn_id in the active list directly; however the
-     * snapshot_txn_id for a given txn is always gv_txn_id - 1.  So the minimum
-     * snapshot across active txns equals (min_active_txn_id - 1).  To keep
-     * the GC logic straightforward we return the minimum active gv_txn_id itself
-     * and let the caller treat versions deleted by txns < this value as
-     * reclaimable. */
     uint64_t min_id = UINT64_MAX;
     const GV_TxnEntry *e = mgr->active_txns;
     while (e) {
@@ -274,43 +249,32 @@ static int mvcc_version_visible(const GV_MVCCManager *mgr,
                                 uint64_t snapshot,
                                 const GV_Transaction *reader)
 {
-    /* creation visibility */
     if (ver->create_txn == reader_txn) {
-        /* Own write -- visible unless we also deleted it */
         if (ver->delete_txn == reader_txn)
             return 0;
         return 1;
     }
 
-    /* Created after the snapshot -- not visible */
     if (ver->create_txn > snapshot)
         return 0;
 
-    /* Created by a txn that was in flight when we took our snapshot -- not
-     * visible, and it stays invisible even after that txn commits. Falling back
-     * to the live list only for the non-transactional path, which has no
-     * frozen set. */
     if (reader ? mvcc_in_snapshot(reader, ver->create_txn)
                : mvcc_is_active(mgr, ver->create_txn))
         return 0;
 
-    /* deletion visibility */
     if (ver->delete_txn == 0)
-        return 1; /* not deleted */
+        return 1;
 
     if (ver->delete_txn == reader_txn)
-        return 0; /* we deleted it ourselves */
+        return 0;
 
     if (ver->delete_txn > snapshot)
-        return 1; /* deleted after our snapshot */
+        return 1;
 
-    /* Deleted by a txn that was in flight at snapshot time -- still alive to
-     * us, and it stays alive even once that deleter commits. */
     if (reader ? mvcc_in_snapshot(reader, ver->delete_txn)
                : mvcc_is_active(mgr, ver->delete_txn))
         return 1;
 
-    /* Deleted by a committed txn within our snapshot range -- not visible */
     return 0;
 }
 
@@ -349,7 +313,7 @@ void gv_mvcc_destroy(GV_MVCCManager *mgr)
     GV_TxnEntry *e = mgr->active_txns;
     while (e) {
         GV_TxnEntry *next = e->next;
-        txn_free(e->txn);   /* free transactions abandoned without commit/rollback */
+        txn_free(e->txn);
         gv_free(e);
         e = next;
     }
@@ -358,10 +322,6 @@ void gv_mvcc_destroy(GV_MVCCManager *mgr)
     gv_free(mgr);
 }
 
-/* Free a transaction and its index-tracking arrays. Transactions are single-use:
- * gv_txn_commit/gv_txn_rollback are terminal and free the handle, so it must not
- * be used afterwards. Without this every begun transaction leaked (there was no
- * free path except the begin-time OOM cleanup). */
 static void txn_free(GV_Transaction *txn)
 {
     if (!txn) return;
@@ -434,15 +394,11 @@ int gv_txn_commit(GV_Transaction *txn)
 
     pthread_mutex_lock(&mgr->mutex);
 
-    /* Pending deletes are already recorded in the version store (delete_txn
-     * set to our gv_txn_id).  When we commit, those become permanent -- no
-     * further action needed on the versions themselves. */
-
     txn->status = GV_MVCC_TXN_COMMITTED;
     mvcc_remove_active(mgr, txn->gv_txn_id);
 
     pthread_mutex_unlock(&mgr->mutex);
-    txn_free(txn);   /* terminal: the handle is invalid after commit */
+    txn_free(txn);
     return 0;
 }
 
@@ -457,8 +413,6 @@ int gv_txn_rollback(GV_Transaction *txn)
 
     pthread_mutex_lock(&mgr->mutex);
 
-    /* Undo inserts: mark every version we created as immediately deleted so
-     * that no future transaction will ever see them. */
     for (size_t i = 0; i < txn->added_count; i++) {
         size_t idx = txn->added_indices[i];
         if (idx < mgr->ver_count) {
@@ -466,11 +420,9 @@ int gv_txn_rollback(GV_Transaction *txn)
         }
     }
 
-    /* Undo pending deletes: clear the delete_txn we stamped */
     for (size_t i = 0; i < txn->deleted_count; i++) {
         size_t idx = txn->deleted_indices[i];
         if (idx < mgr->ver_count) {
-            /* Only undo if we are still the one who marked it */
             if (mgr->versions[idx].delete_txn == txn->gv_txn_id)
                 mgr->versions[idx].delete_txn = 0;
         }
@@ -480,7 +432,7 @@ int gv_txn_rollback(GV_Transaction *txn)
     mvcc_remove_active(mgr, txn->gv_txn_id);
 
     pthread_mutex_unlock(&mgr->mutex);
-    txn_free(txn);   /* terminal: the handle is invalid after rollback */
+    txn_free(txn);
     return 0;
 }
 
@@ -537,14 +489,8 @@ int gv_txn_add_vector(GV_Transaction *txn, const float *data, size_t dimension)
     ver->dimension = dimension;
     mgr->ver_count++;
 
-    /* Push the tracker WHILE still holding the mutex. Doing it after unlock let a
-     * concurrent gv_mvcc_gc compact versions[] and invalidate ver_idx, so the
-     * undo below would stamp the wrong version (and a stored pre-compaction index
-     * could survive the GC remap). */
     if (idx_array_push(&txn->added_indices, &txn->added_count,
                        &txn->added_capacity, ver_idx) != 0) {
-        /* ver_idx is still valid (no GC could have run under the held lock):
-         * mark the just-staged version deleted so it never becomes visible. */
         mgr->versions[ver_idx].delete_txn = txn->gv_txn_id;
         pthread_mutex_unlock(&mgr->mutex);
         return -1;
@@ -573,21 +519,15 @@ int gv_txn_delete_vector(GV_Transaction *txn, size_t vector_index)
             return -1;
         }
 
-        /* Check for write-write conflict: if another active txn already
-         * stamped a pending delete on this version, we must not overwrite it. */
         if (ver->delete_txn != 0 && ver->delete_txn != txn->gv_txn_id) {
             pthread_mutex_unlock(&mgr->mutex);
-            return -1; /* conflict */
+            return -1;
         }
 
         ver->delete_txn = txn->gv_txn_id;
 
-        /* Push the tracker under the held lock: after unlock, a concurrent
-         * gv_mvcc_gc could realloc/compact versions[], leaving `ver` dangling
-         * (undo would UAF) and `i` a stale position. */
         if (idx_array_push(&txn->deleted_indices, &txn->deleted_count,
                            &txn->deleted_capacity, i) != 0) {
-            /* Undo the stamp; `ver` is still valid under the held lock. */
             ver->delete_txn = 0;
             pthread_mutex_unlock(&mgr->mutex);
             return -1;
@@ -649,14 +589,9 @@ int gv_mvcc_is_visible(const GV_MVCCManager *mgr, const GV_MVCCVersion *ver,
     if (!mgr || !ver)
         return 0;
 
-    /* The public API takes only a gv_txn_id.  We derive the snapshot as
-     * gv_txn_id - 1, which matches the convention in gv_txn_begin. */
     uint64_t snapshot = (gv_txn_id > 0) ? gv_txn_id - 1 : 0;
 
     pthread_mutex_lock((pthread_mutex_t *)&((GV_MVCCManager *)mgr)->mutex);
-    /* Public API: only a txn id, so there is no frozen snapshot to consult and
-     * this necessarily falls back to the live active list. Transactional reads
-     * (gv_txn_get_vector) get the stable snapshot. */
     int result = mvcc_version_visible(mgr, ver, gv_txn_id, snapshot, NULL);
     pthread_mutex_unlock((pthread_mutex_t *)&((GV_MVCCManager *)mgr)->mutex);
 
@@ -672,24 +607,6 @@ int gv_mvcc_gc(GV_MVCCManager *mgr)
 
     uint64_t min_active = mvcc_min_active_snapshot(mgr);
 
-    /* A version can be reclaimed if:
-     *   - It has been deleted (delete_txn != 0)
-     *   - The deleting txn is committed (not in the active list)
-     *   - The deleting gv_txn_id < min_active (all active txns started after
-     *     the delete was committed, so none can ever see this version)
-     *
-     * Additionally, aborted inserts (create_txn is not active AND
-     * delete_txn == create_txn, meaning rollback) can also be reclaimed
-     * when create_txn < min_active.
-     */
-
-    /* Compaction moves surviving versions to lower positions, but active
-     * transactions store ARRAY POSITIONS (into mgr->versions[]) in their
-     * added_indices/deleted_indices. Build an old->new position map so we can
-     * rewrite those trackers; without it a post-GC rollback stamps the wrong
-     * version (or misses its own insert), silently resurrecting rolled-back data.
-     * (A remap of SIZE_MAX marks a reclaimed slot - an active txn never tracks a
-     * reclaimable version, since its own creates/deletes keep those versions live.) */
     size_t *remap = NULL;
     if (mgr->ver_count > 0) {
         remap = (size_t *)gv_alloc(mgr->ver_count * sizeof(size_t));
@@ -724,16 +641,6 @@ int gv_mvcc_gc(GV_MVCCManager *mgr)
         GV_MVCCVersion *ver = &mgr->versions[src];
         int reclaimable = 0;
 
-        /* Reclaimable only if the deleting txn is committed, below the active
-         * low-water mark, AND not frozen into any live reader's snapshot.
-         *
-         * That last clause is required by the snapshot-isolation fix. Since
-         * visibility now consults each reader's FROZEN active set rather than
-         * the live list, a version deleted by D stays visible to any reader
-         * that had D in flight at begin time -- even after D commits. Without
-         * this check the two rules disagree and GC reclaims a version an open
-         * transaction can still read, which is precisely the corruption
-         * gcSafety exists to prevent. */
         if (ver->delete_txn != 0 &&
             ver->delete_txn < min_active &&
             !mvcc_sorted_contains(active_ids, n_active, ver->delete_txn) &&
@@ -757,7 +664,6 @@ int gv_mvcc_gc(GV_MVCCManager *mgr)
 
     size_t removed = mgr->ver_count - dst;
 
-    /* Rewrite every active transaction's tracked positions through the map. */
     if (remap) {
         for (GV_TxnEntry *e = mgr->active_txns; e; e = e->next) {
             GV_Transaction *t = e->txn;

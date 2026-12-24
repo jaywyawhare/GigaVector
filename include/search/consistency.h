@@ -7,16 +7,16 @@ extern "C" {
 #endif
 
 typedef enum {
-    GV_CONSISTENCY_STRONG = 0,           /* Read from leader only */
-    GV_CONSISTENCY_EVENTUAL = 1,         /* Read from any replica */
-    GV_CONSISTENCY_BOUNDED_STALENESS = 2,/* Read from replica within max lag */
-    GV_CONSISTENCY_SESSION = 3           /* Read-your-writes within session */
+    GV_CONSISTENCY_STRONG = 0,
+    GV_CONSISTENCY_EVENTUAL = 1,
+    GV_CONSISTENCY_BOUNDED_STALENESS = 2,
+    GV_CONSISTENCY_SESSION = 3
 } GV_ConsistencyLevel;
 
 typedef struct {
     GV_ConsistencyLevel level;
-    uint64_t max_staleness_ms;    /* For BOUNDED_STALENESS: max acceptable lag */
-    uint64_t session_token;       /* For SESSION: monotonic token */
+    uint64_t max_staleness_ms;
+    uint64_t session_token;
 } GV_ConsistencyConfig;
 
 typedef struct GV_ConsistencyManager GV_ConsistencyManager;

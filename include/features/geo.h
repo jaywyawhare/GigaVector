@@ -12,10 +12,10 @@ typedef struct { GV_GeoPoint min; GV_GeoPoint max; } GV_GeoBBox;
 typedef struct GV_GeoIndex GV_GeoIndex;
 
 typedef struct {
-    size_t point_index;    /* Index of the vector point */
+    size_t point_index;
     double lat;
     double lng;
-    double distance_km;    /* Distance from query point */
+    double distance_km;
 } GV_GeoResult;
 
 GV_GeoIndex *geo_create(void);
@@ -57,11 +57,9 @@ int geo_radius_search(const GV_GeoIndex *index, double lat, double lng,
 int geo_bbox_search(const GV_GeoIndex *index, const GV_GeoBBox *bbox,
                         GV_GeoResult *results, size_t max_results);
 
-/* Returns candidate indices for use as a pre-filter in vector search. */
 int geo_get_candidates(const GV_GeoIndex *index, double lat, double lng,
                            double radius_km, size_t *out_indices, size_t max_count);
 
-/* Haversine distance between two points in km. */
 /**
  * @brief Perform the operation.
  *

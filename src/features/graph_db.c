@@ -238,7 +238,7 @@ int gdb_set_prop(GV_GraphProp **head, size_t *count,
                     const char *key, const char *value)
 {
     GV_PropValue v = gv_prop_string(value);
-    if (v.type == GV_PROP_STRING && !v.as.s) return -1; /* strdup failed */
+    if (v.type == GV_PROP_STRING && !v.as.s) return -1;
     return set_prop_typed(head, count, key, v);
 }
 
@@ -346,13 +346,12 @@ void gdb_set_ext_hooks(GV_GraphDB *g, GV_GdbNodeFreeFn nf, GV_GdbEdgeFreeFn ef, 
     g->hook_ctx = ctx;
 }
 
-/* Double a chained table once load factor exceeds 1.0 so lookups stay O(1). */
 static int grow_node_table(GV_GraphDB *g)
 {
     if (g->node_count <= g->node_bucket_count) return 0;
     size_t new_count = g->node_bucket_count * 2;
     NodeEntry **nb = (NodeEntry **)gv_calloc(new_count, sizeof(NodeEntry *));
-    if (!nb) return 0; /* keep serving from the old table on OOM */
+    if (!nb) return 0;
     for (size_t b = 0; b < g->node_bucket_count; b++) {
         NodeEntry *e = g->node_buckets[b];
         while (e) {
@@ -528,15 +527,6 @@ static void schema_label_removed(GV_GraphDB *g, int is_edge, uint64_t id,
         schema_unique_swap(g, is_edge, id, label, p->key, &p->value, NULL);
 }
 
-/* ── Slab record pools (step 1 of the page-store migration) ─────────────
- * Nodes/edges live in fixed-size slabs instead of one heap allocation per
- * record: allocation/free is O(1) with immediate slot reuse, memory is
- * contiguous per slab (locality for bucket chains), and the per-object
- * allocator traffic disappears. Slab addresses are stable forever, so the
- * interior-pointer contract of graph_get_node/graph_get_edge is unchanged.
- * A `in_use` byte per record lets destroy free internals only for live
- * records. Step 2 (page IDs + mmap paging) can replace the slab storage
- * without touching any caller. */
 #define GV_SLAB_SLOTS 512
 
 typedef struct NodeSlab {
@@ -551,8 +541,6 @@ typedef struct EdgeSlab {
     EdgeEntry slots[GV_SLAB_SLOTS];
 } EdgeSlab;
 
-/* Freelist links through the entry's own storage (records are far larger
- * than a pointer). */
 NodeEntry *gdb_node_pool_alloc(GV_GraphDB *g)
 {
     if (g->node_free) {
@@ -643,7 +631,6 @@ static int insert_node_with_id(GV_GraphDB *g, uint64_t id, const char *label)
     if (gdb_label_index_add(g, entry->node.label, id) != 0) {
         label_index_remove(g, entry->node.label, id);
         g->node_count--;
-        /* unlink from bucket */
         idx = hash_u64(id, g->node_bucket_count);
         NodeEntry *prev = NULL, *cur = g->node_buckets[idx];
         while (cur && cur->node.node_id != id) { prev = cur; cur = cur->next; }
@@ -692,10 +679,6 @@ static int insert_edge_with_id(GV_GraphDB *g, uint64_t id, uint64_t source,
                  gdb_adj_add(&tgt_node->node.in_edges, &tgt_node->node.in_count,
                          &tgt_node->node.in_cap, id, source) == 0);
     if (!in_ok) {
-        /* Undo the out-edge if it was added (the old code decremented the
-         * target's in_count even though the failed in-edge add never
-         * incremented it, corrupting a legitimate in-edge and leaving a
-         * dangling out-edge ref to the about-to-be-freed entry). */
         if (out_ok && src_node)
             adj_remove(src_node->node.out_edges, &src_node->node.out_count, id);
         g->edge_buckets[idx] = entry->next;
@@ -1111,7 +1094,6 @@ int gdb_visited_contains(const VisitedSet *vs, uint64_t id)
 
 int gdb_visited_insert(VisitedSet *vs, uint64_t id)
 {
-    /* Rehash if load factor > 0.7 */
     if (vs->count * 10 > vs->capacity * 7) {
         size_t new_cap = vs->capacity * 2;
         uint64_t *new_slots = (uint64_t *)gv_alloc(new_cap * sizeof(uint64_t));
@@ -1149,11 +1131,11 @@ int gdb_visited_insert(VisitedSet *vs, uint64_t id)
             vs->slots[pos] = id;
             vs->occupied[pos] = 1;
             vs->count++;
-            return 1; /* inserted */
+            return 1;
         }
-        if (vs->slots[pos] == id) return 0; /* already present */
+        if (vs->slots[pos] == id) return 0;
     }
-    return -1; /* should not happen */
+    return -1;
 }
 
 /** @brief Record id at depth; returns 1 new, 2 reached shallower, 0 not shallower, -1 on OOM. */
@@ -1232,7 +1214,7 @@ int graph_edge_deltas_since(const GV_GraphDB *g, uint64_t since_version,
     graph_read_lock(g);
     if (g->journal_base_version > since_version) {
         graph_read_unlock(g);
-        return -1;   /* coverage broken: full rebuild required */
+        return -1;
     }
     size_t avail = 0;
     for (size_t i = 0; i < g->edge_journal_len; i++)
@@ -1314,14 +1296,12 @@ int graph_read_txn_find_nodes_by_label(GV_GraphReadTxn *txn, const char *label,
 }
 
 
-/* ── Write transactions: staged mutations, atomic commit ──────────────── */
-
 struct GV_GraphWriteTxn {
     GV_GraphDB *g;
-    uint8_t *buf;          /* concatenated [op][len][payload] frames */
+    uint8_t *buf;
     size_t   len;
     size_t   cap;
-    uint64_t *staged_nodes;/* ids of nodes created inside this txn */
+    uint64_t *staged_nodes;
     char    **staged_labels;/**< Labels parallel to staged_nodes. */
     size_t   n_staged;
     size_t   cap_staged;
@@ -1391,7 +1371,7 @@ GV_GraphWriteTxn *graph_write_txn_begin(GV_GraphDB *g)
     GV_GraphWriteTxn *t =
         (GV_GraphWriteTxn *)gv_calloc(1, sizeof(GV_GraphWriteTxn));
     if (!t) return NULL;
-    pthread_rwlock_wrlock(&g->rwlock);   /* held for the txn's lifetime */
+    pthread_rwlock_wrlock(&g->rwlock);
     t->g = g;
     return t;
 }
@@ -1438,8 +1418,6 @@ uint64_t graph_write_txn_add_node(GV_GraphWriteTxn *t, const char *label)
 int graph_write_txn_remove_node(GV_GraphWriteTxn *t, uint64_t node_id)
 {
     if (!t || !t->g || t->finished) return -1;
-    /* Validate against committed state or nodes staged earlier in this txn;
-     * staged removes of missing nodes are no-ops at apply time. */
     if (!gdb_find_node_entry(t->g, node_id) && !gtxn_has_staged_node(t, node_id))
         return -1;
     GV_WalBuf b;
@@ -1453,7 +1431,6 @@ uint64_t graph_write_txn_add_edge(GV_GraphWriteTxn *t, uint64_t source,
 {
     if (!t || !t->g || t->finished || !label) return 0;
     GV_GraphDB *g = t->g;
-    /* Endpoints may be nodes staged earlier in this transaction. */
     if ((!gdb_find_node_entry(g, source) && !gtxn_has_staged_node(t, source)) ||
         (!gdb_find_node_entry(g, target) && !gtxn_has_staged_node(t, target)))
         return 0;
@@ -1470,8 +1447,6 @@ uint64_t graph_write_txn_add_edge(GV_GraphWriteTxn *t, uint64_t source,
 int graph_write_txn_remove_edge(GV_GraphWriteTxn *t, uint64_t edge_id)
 {
     if (!t || !t->g || t->finished) return -1;
-    /* No existence check: the edge may have been staged earlier in this
-     * transaction; removing a missing edge applies as a no-op anyway. */
     GV_WalBuf b;
     gdb_wal_enc_id(&b, GV_GWAL_OP_REMOVE_EDGE, edge_id);
     return gtxn_stage(t, &b);
@@ -1513,13 +1488,11 @@ int graph_write_txn_commit(GV_GraphWriteTxn *t)
         }
     }
 
-    /* 2. Apply in order under the lock we already hold; suppress per-op
-     *    logging since the batch was just written ahead. */
     g->wal_replaying = 1;
     size_t off = 0;
     while (off < t->len) {
         size_t used = gdb_gwal_parse_record(g, t->buf + off, t->len - off);
-        if (used == 0) break;   /* cannot happen with well-formed staging */
+        if (used == 0) break;
         off += used;
     }
     g->wal_replaying = 0;
@@ -1534,25 +1507,10 @@ int graph_write_txn_commit(GV_GraphWriteTxn *t)
 void graph_write_txn_abort(GV_GraphWriteTxn *t)
 {
     if (!t || t->finished) { gtxn_finish(t); return; }
-    /* IDs consumed by staged adds leave gaps - same semantics as failed
-     * non-transactional inserts. Nothing else to undo: nothing was applied. */
     t->finished = 1;
     gtxn_finish(t);
 }
 
-/* Per-thread recursion counting for the read lock.
- *
- * The pinned-snapshot analytics layer (gv_ga_build) holds the read lock for the
- * duration of a computation, and some algorithms nest another gv_ga_build (or a
- * locking accessor like graph_node_count) inside that span. A plain recursive
- * pthread_rwlock_rdlock() deadlocks on a writer-preferring implementation
- * (notably macOS/ARM): the second rdlock blocks behind a queued writer that is
- * itself waiting for this thread's first rdlock. Counting recursion per thread
- * so only the outermost acquire touches the OS lock avoids that entirely, and
- * keeps concurrent readers on other threads working as before.
- *
- * Single-graph recursion is tracked (the common case); a thread that nests read
- * locks across two different graphs falls back to a direct acquire. */
 static _Thread_local const GV_GraphDB *gv_rd_held_g = NULL;
 static _Thread_local unsigned         gv_rd_depth   = 0;
 
@@ -1574,9 +1532,6 @@ void graph_read_unlock(const GV_GraphDB *g)
     pthread_rwlock_unlock((pthread_rwlock_t *)&g->rwlock);
 }
 
-/* Unlocked accessors for callers that already hold the read lock - the
- * pinned-snapshot analytics layer (GV_GAContext) uses these so a whole
- * algorithm run sees one consistent snapshot without recursive locking. */
 const GV_GraphNode *graph_get_node_unlocked(const GV_GraphDB *g, uint64_t node_id)
 {
     if (!g) return NULL;
@@ -1989,8 +1944,6 @@ const char *graph_get_edge_prop(const GV_GraphDB *g, uint64_t edge_id,
     return result;
 }
 
-/* ── Multi-label support ─────────────────────────────────────────────── */
-
 void gdb_labels_borrow(char **legacy, char ***labels, size_t *count, size_t *cap)
 {
     *labels = legacy;
@@ -2167,8 +2120,6 @@ int graph_edge_remove_label(GV_GraphDB *g, uint64_t edge_id, const char *label)
 {
     return label_mutate(g, 1, 0, edge_id, label);
 }
-
-/* ── Typed property setters/getters ──────────────────────────────────── */
 
 static int node_set_prop_typed(GV_GraphDB *g, uint64_t node_id,
                                const char *key, GV_PropValue v)

@@ -33,8 +33,6 @@ def decode(node: Any) -> Any:
     if isinstance(node, list):
         return [decode(x) for x in node]
     if not isinstance(node, dict):
-        # bool / str / None pass through. Bare numbers are illegal in ITF, but
-        # tolerate them rather than failing a replay over a producer quirk.
         return node
     if "#bigint" in node:
         return int(node["#bigint"])

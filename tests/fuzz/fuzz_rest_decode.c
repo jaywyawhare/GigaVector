@@ -65,8 +65,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     fuzz_setup_once();
     if (!g_ready) return 0;
 
-    /* Byte 0 selects the HTTP method; the remainder splits on the first '\n'
-     * into a NUL-terminated URL (path + optional ?query) and the body. */
     GV_HttpMethod methods[6] = {
         GV_HTTP_GET, GV_HTTP_POST, GV_HTTP_PUT,
         GV_HTTP_DELETE, GV_HTTP_OPTIONS, GV_HTTP_HEAD
@@ -93,8 +91,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         body[body_len] = '\0';
     }
 
-    /* Split a query string off the URL path at the first '?' so query-param
-     * parsing is exercised the way the real server populates the request. */
     char *qmark = strchr(url, '?');
     const char *query_string = NULL;
     if (qmark) {

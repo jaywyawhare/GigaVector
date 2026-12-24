@@ -237,7 +237,6 @@ static void test_context_graph_dedup_traversal_delete(void) {
 }
 
 static void test_json_parsing(void) {
-    /* parse_entities_json/parse_relationships_json are static; exercised via full extraction when LLM is available */
 }
 
 int main(void) {

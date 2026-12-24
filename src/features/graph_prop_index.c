@@ -351,7 +351,6 @@ static int find_range_impl(const GV_GraphPropIndex *idx, const char *key,
 {
     if (!idx || !key || idx->capacity == 0) return 0;
 
-    /* If both bounds are NULL, no range is valid */
     int has_min = (min_val.type != GV_PROP_NULL);
     int has_max = (max_val.type != GV_PROP_NULL);
     if (!has_min && !has_max) return 0;
@@ -389,7 +388,6 @@ static int find_range_impl(const GV_GraphPropIndex *idx, const char *key,
         }
     }
 
-    /* Sort by value for deterministic output */
     qsort(collected, collected_count, sizeof(RangeEntry), range_entry_cmp);
 
     size_t n = collected_count < max_count ? collected_count : max_count;
@@ -438,18 +436,6 @@ size_t graph_prop_index_edge_count(const GV_GraphPropIndex *idx)
     }
     return total;
 }
-
-/* Persistence: write format per entry:
- *   uint32_t hash
- *   GV_PropType type
- *   (value payload varies by type)
- *   uint64_t node_count
- *   uint64_t[] node_ids
- *   uint64_t edge_count
- *   uint64_t[] edge_ids
- *   uint32_t key_len
- *   char[] key
- */
 
 static int write_prop_value(FILE *out, GV_PropValue v)
 {
@@ -553,7 +539,6 @@ int graph_prop_index_save(const GV_GraphPropIndex *idx, FILE *out)
 {
     if (!idx || !out) return -1;
 
-    /* Write slot count and occupied count */
     uint64_t cap = idx->capacity;
     uint64_t cnt = idx->count;
     if (fwrite(&cap, sizeof(cap), 1, out) != 1) return -1;

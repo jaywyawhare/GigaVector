@@ -47,9 +47,6 @@ int graph_wal_checkpoint(GV_GraphDB *g)
     return rc;
 }
 
-/* Decode one record from buf[0..len): [1B op][4B plen][payload].
- * Applies it to @p g and returns bytes consumed, or 0 if more data is needed
- * (incomplete tail after a crash mid-append). */
 size_t gdb_gwal_parse_record(GV_GraphDB *g, const uint8_t *buf, size_t len)
 {
     if (len < 5) return 0;
@@ -479,8 +476,6 @@ GV_GraphDB *graph_load(const char *path)
     fclose(f);
     if (!g) return NULL;
 
-    /* Crash recovery: replay any WAL left over from mutations after the last
-     * save, and keep it attached for future appends. */
     if (gdb_wal_replay_attach(g, path, NULL, NULL, NULL) != 0) {
         graph_destroy(g);
         return NULL;

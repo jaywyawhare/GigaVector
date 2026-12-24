@@ -14,8 +14,6 @@ static const char *cell(const GV_CypherResult *r, size_t row, size_t col) {
     return r->column_values[row * r->column_count + col];
 }
 
-/* ---------- cypher_vector.h standalone tests ---------- */
-
 static void test_vector_distance_l2(void) {
     float a[] = {1.0f, 0.0f, 0.0f};
     float b[] = {0.0f, 1.0f, 0.0f};
@@ -94,25 +92,20 @@ static void test_vector_distance_dot_positive(void) {
     ASSERT(fabsf(d + 285.0f) < 1e-3f, "Negated dot = -285");
 }
 
-/* ---------- Cypher integration tests ---------- */
-
 static void test_cypher_vector_distance_l2(void) {
     GV_KnowledgeGraph *kg = kg_create(NULL);
     GV_CypherEngine *cy = cypher_create(kg);
     GV_CypherResult r;
 
-    /* Create a node with an embedding property (comma-separated floats) */
     ASSERT(cypher_execute(cy,
         "CREATE (a:Item {embedding:'1.0,0.0,0.0'})", &r) == 0, "create Item");
     cypher_free_result(&r);
 
-    /* vector_distance_l2 with $q parameter */
     cypher_set_parameter(cy, "q", "0.0,1.0,0.0");
     ASSERT(cypher_execute(cy,
         "MATCH (a:Item) RETURN vector_distance_l2(a.embedding, $q)", &r) == 0,
         "vector_distance_l2 query");
     ASSERT(r.row_count == 1, "one row");
-    /* L2: sqrt((1-0)^2 + (0-1)^2 + 0) = sqrt(2) ≈ 1.41421 */
     double dist = strtod(cell(&r, 0, 0), NULL);
     ASSERT(fabs(dist - 1.41421) < 0.01, "L2 distance sqrt(2)");
     cypher_free_result(&r);
@@ -131,7 +124,6 @@ static void test_cypher_vector_distance_generic(void) {
     cypher_free_result(&r);
 
     cypher_set_parameter(cy, "q", "0.0,1.0");
-    /* vector_distance with explicit 'cosine' metric */
     ASSERT(cypher_execute(cy,
         "MATCH (a:Vec) RETURN vector_distance(a.embedding, $q, 'cosine')", &r) == 0,
         "vector_distance cosine");
@@ -139,7 +131,6 @@ static void test_cypher_vector_distance_generic(void) {
     ASSERT(fabs(dist - 1.0) < 0.01, "Cosine distance orthogonal = 1.0");
     cypher_free_result(&r);
 
-    /* vector_distance with explicit 'dot' metric */
     ASSERT(cypher_execute(cy,
         "MATCH (a:Vec) RETURN vector_distance(a.embedding, $q, 'dot')", &r) == 0,
         "vector_distance dot");
@@ -156,7 +147,6 @@ static void test_cypher_vector_distance_in_where(void) {
     GV_CypherEngine *cy = cypher_create(kg);
     GV_CypherResult r;
 
-    /* Create two nodes with different embeddings */
     ASSERT(cypher_execute(cy,
         "CREATE (a:Point {name:'A', emb:'1.0,0.0,0.0'})", &r) == 0, "create A");
     cypher_free_result(&r);
@@ -166,7 +156,6 @@ static void test_cypher_vector_distance_in_where(void) {
 
     cypher_set_parameter(cy, "q", "1.0,0.0,0.0");
 
-    /* WHERE clause: only A should match (distance 0) */
     ASSERT(cypher_execute(cy,
         "MATCH (p:Point) WHERE vector_distance_l2(p.emb, $q) < 0.5 RETURN p.name", &r) == 0,
         "WHERE vector_distance");
@@ -198,7 +187,6 @@ static void test_cypher_vector_distance_order_by(void) {
         "MATCH (p:P) RETURN p.name, vector_distance_l2(p.v, $q) AS dist ORDER BY dist",
         &r) == 0, "ORDER BY vector_distance");
     ASSERT(r.row_count == 3, "3 results");
-    /* X closest (dist=0), then Y (dist≈0.707), then Z (dist=1) */
     ASSERT(strcmp(cell(&r, 0, 0), "X") == 0, "X is closest");
     ASSERT(strcmp(cell(&r, 1, 0), "Y") == 0, "Y is second");
     ASSERT(strcmp(cell(&r, 2, 0), "Z") == 0, "Z is farthest");
@@ -222,7 +210,6 @@ static void test_cypher_vector_distance_as_alias(void) {
         "MATCH (n:Rec) RETURN vector_distance_l2(n.emb, $q) AS distance", &r) == 0,
         "AS alias");
     double dist = strtod(cell(&r, 0, 0), NULL);
-    /* L2: sqrt(9+16) = 5 */
     ASSERT(fabs(dist - 5.0) < 0.01, "distance = 5.0 via AS alias");
     cypher_free_result(&r);
 
@@ -298,14 +285,11 @@ static void test_cypher_empty_string_literal(void) {
     kg_destroy(kg);
 }
 
-/* ---------- test runner ---------- */
-
 typedef void (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
 int main(void) {
     TestCase tests[] = {
-        /* Standalone cypher_vector.h tests */
         {"vector_distance_l2",                  test_vector_distance_l2},
         {"vector_distance_l2_identical",        test_vector_distance_l2_identical},
         {"vector_distance_cosine",              test_vector_distance_cosine},
@@ -315,7 +299,6 @@ int main(void) {
         {"parse_vecdist_type",                  test_parse_vecdist_type},
         {"vector_distance_mismatched_dims",     test_vector_distance_mismatched_dims},
         {"vector_distance_dot_positive",        test_vector_distance_dot_positive},
-        /* Cypher integration tests */
         {"cypher_vector_distance_l2",           test_cypher_vector_distance_l2},
         {"cypher_vector_distance_generic",      test_cypher_vector_distance_generic},
         {"cypher_vector_distance_in_where",     test_cypher_vector_distance_in_where},

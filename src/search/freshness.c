@@ -23,7 +23,6 @@
 /** Default oversample multiplier: retrieve this many candidates before re-ranking. */
 #define GV_FRESHNESS_OVERSAMPLE_FACTOR 4
 
-/* M_LN2 may not be available on all platforms. */
 #ifndef M_LN2
 #define M_LN2 0.6931471805599453
 #endif
@@ -49,18 +48,15 @@ float freshness_score(uint64_t insert_time_ms, uint64_t now_ms,
 
     switch (decay_type) {
         case GV_RANK_DECAY_GAUSS: {
-            /* exp(-0.5 * t^2 * ln2) - equals 0.5 at t=1 */
             double v = exp(-0.5 * t * t * M_LN2);
             return (float)(v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v));
         }
         case GV_RANK_DECAY_LINEAR: {
-            /* max(0, 1 - t * ln2) - equals 0 before t = 1/ln2 */
             double v = 1.0 - t * M_LN2;
             return (float)(v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v));
         }
         case GV_RANK_DECAY_EXP:
         default: {
-            /* exp(-ln2 * t) - equals 0.5 at t=1 */
             double v = exp(-M_LN2 * t);
             return (float)(v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v));
         }

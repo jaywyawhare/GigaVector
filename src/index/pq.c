@@ -16,8 +16,8 @@
 #include "core/heap.h"
 
 typedef struct {
-    uint8_t *codes;        /* m bytes for nbits=8 */
-    float *raw_data;       /* dimension floats for exact reranking */
+    uint8_t *codes;
+    float *raw_data;
     GV_Metadata *metadata;
     int deleted;
     size_t id;
@@ -25,19 +25,19 @@ typedef struct {
 
 typedef struct {
     size_t dimension;
-    size_t m;              /* Number of sub-quantizers */
-    uint8_t nbits;         /* Bits per sub-quantizer code */
-    size_t ksub;           /* 2^nbits = codes per sub-quantizer */
-    size_t dsub;           /* dimension / m */
-    float *codebooks;      /* m * ksub * dsub floats */
-    GV_PQEntry *entries;   /* Dynamic array of entries */
+    size_t m;
+    uint8_t nbits;
+    size_t ksub;
+    size_t dsub;
+    float *codebooks;
+    GV_PQEntry *entries;
     size_t entry_count;
     size_t entry_capacity;
     int trained;
     size_t train_iters;
-    int use_opq;           /* learn/apply an OPQ rotation before PQ */
-    GV_OPQ *opq;           /* rotation (NULL until trained with use_opq) */
-    float *rot_scratch;    /* dimension floats: reused rotation output */
+    int use_opq;
+    GV_OPQ *opq;
+    float *rot_scratch;
 } GV_PQIndex;
 
 typedef struct { float dist; size_t idx; } GV_PQHeapItem;
@@ -98,7 +98,7 @@ void *pq_create(size_t dimension, const GV_PQConfig *config) {
         return NULL;
     }
 
-    idx->ksub = 1 << idx->nbits; /* 2^nbits */
+    idx->ksub = 1 << idx->nbits;
     idx->dsub = dimension / idx->m;
     idx->trained = 0;
 
@@ -456,7 +456,6 @@ int pq_save(const void *index, FILE *out, uint32_t version) {
     if (write_u32(out, (uint32_t)idx->train_iters) != 0) return -1;
     if (write_u32(out, (uint32_t)idx->trained) != 0) return -1;
 
-    /* OPQ rotation: flag + dim×dim matrix so a reloaded index rotates identically. */
     uint32_t has_opq = (idx->opq != NULL) ? 1u : 0u;
     if (write_u32(out, has_opq) != 0) return -1;
     if (has_opq) {
@@ -525,7 +524,6 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
 
     GV_PQIndex *idx = (GV_PQIndex *)index;
 
-    /* OPQ rotation (must precede codebooks, matching pq_save). */
     uint32_t has_opq = 0;
     if (read_u32(in, &has_opq) != 0) { pq_destroy(index); return -1; }
     if (has_opq) {
@@ -576,9 +574,6 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
 
     for (uint32_t i = 0; i < entry_count; i++) {
         GV_PQEntry *entry = &idx->entries[i];
-        /* Account for this entry NOW (the slot is zeroed, so its codes/raw_data/
-         * metadata are NULL until set) so a mid-entry error path's pq_destroy
-         * frees whatever was already allocated instead of leaking it. */
         idx->entry_count = i + 1;
 
         uint32_t deleted = 0, id = 0;
@@ -595,9 +590,6 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
             pq_destroy(index);
             return -1;
         }
-        /* Validate each code against the codebook size (ksub). For nbits<8 a
-         * corrupt/truncated file could hold a byte >= ksub, which later indexes
-         * distance_table[m*ksub + code] / centroids out of bounds. */
         for (size_t c = 0; c < idx->m; c++) {
             if (entry->codes[c] >= idx->ksub) { pq_destroy(index); return -1; }
         }
@@ -629,7 +621,6 @@ int pq_load(void **index_ptr, FILE *in, size_t dimension, uint32_t version) {
             entry->metadata = node;
         }
 
-        /* entry_count already advanced to i+1 at the top of the loop. */
     }
 
     *index_ptr = index;

@@ -26,7 +26,7 @@
 #define GV_NV_MAX_FIELDS         32
 #define GV_NV_FIELD_HASH_BUCKETS 64
 #define GV_NV_INITIAL_POINT_CAP  64
-#define GV_NV_MAGIC              0x47564E56U  /* "GVNV" */
+#define GV_NV_MAGIC              0x47564E56U
 #define GV_NV_VERSION            1U
 
 /**
@@ -102,8 +102,6 @@ static int nv_ensure_capacity(GV_NamedVectorStore *store, size_t required) {
     size_t new_cap = store->point_capacity;
     if (new_cap == 0) new_cap = GV_NV_INITIAL_POINT_CAP;
     while (new_cap < required) {
-        /* Clamp the doubling: past SIZE_MAX/2 it wraps to 0 and the loop spins
-         * forever (0 < required) on a crafted file-supplied `required`. */
         if (new_cap > SIZE_MAX / 2) { new_cap = required; break; }
         new_cap *= 2;
     }
@@ -116,8 +114,6 @@ static int nv_ensure_capacity(GV_NamedVectorStore *store, size_t required) {
     for (size_t b = 0; b < GV_NV_FIELD_HASH_BUCKETS; b++) {
         GV_NVField *f = store->buckets[b];
         while (f) {
-            /* Guard new_cap * dimension * sizeof(float) against overflow (new_cap
-             * can be a large file-supplied point count on the load path). */
             if (f->dimension != 0 &&
                 (new_cap > SIZE_MAX / f->dimension ||
                  new_cap * f->dimension > SIZE_MAX / sizeof(float))) {
@@ -208,10 +204,6 @@ int named_vectors_add_field(GV_NamedVectorStore *store, const GV_VectorFieldConf
     f->distance_type = config->distance_type;
 
     if (store->point_capacity > 0) {
-        /* Guard point_capacity * dimension (dimension is file-controlled on the
-         * load path): the product is computed here before gv_calloc, so a wrap
-         * would slip past gv_calloc's own overflow check and the per-point fread
-         * would then overrun the undersized buffer. */
         if (f->dimension != 0 && store->point_capacity > SIZE_MAX / f->dimension) {
             gv_free(f->name);
             gv_free(f);
@@ -269,7 +261,7 @@ int named_vectors_remove_field(GV_NamedVectorStore *store, const char *name) {
     }
 
     pthread_rwlock_unlock(&store->rwlock);
-    return -1; /* not found */
+    return -1;
 }
 
 size_t named_vectors_field_count(const GV_NamedVectorStore *store) {
@@ -308,8 +300,6 @@ int named_vectors_insert(GV_NamedVectorStore *store, size_t point_id,
 
     pthread_rwlock_wrlock(&store->rwlock);
 
-    /* point_id + 1 would wrap to 0 at SIZE_MAX, making nv_ensure_capacity a no-op
-     * and the subsequent vectors[point_id*dimension] write go wildly OOB. */
     if (point_id == SIZE_MAX) {
         pthread_rwlock_unlock(&store->rwlock);
         return -1;

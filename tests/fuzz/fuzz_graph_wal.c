@@ -31,7 +31,6 @@ static void write_file(const char *path, const uint8_t *data, size_t size) {
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size > FUZZ_MAX_INPUT) return 0;
 
-    /* ── Property-graph recovery ── */
     unlink(SNAP_G); unlink(WAL_G);
     GV_GraphDB *seed = graph_create(NULL);
     if (seed) {
@@ -42,7 +41,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     GV_GraphDB *g = graph_load(SNAP_G);
     if (g) {
-        /* Invariants that must hold after any byte soup. */
         if (graph_edge_count(g) > graph_node_count(g) *
                 (graph_node_count(g) ? graph_node_count(g) : 1)) {
             graph_destroy(g);
@@ -52,7 +50,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         graph_destroy(g);
     }
 
-    /* ── Knowledge-graph recovery ── */
     unlink(SNAP_K); unlink(WAL_K);
     GV_KnowledgeGraph *kseed = kg_create(NULL);
     if (kseed) {
@@ -64,7 +61,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     GV_KnowledgeGraph *kg = kg_load(SNAP_K);
     if (kg) {
         uint64_t ids[4];
-        /* Index consistency after replay of garbage. */
         (void)kg_find_entities_by_name(kg, "A", ids, 4);
         (void)kg_find_entities_by_type(kg, "T", ids, 4);
         kg_destroy(kg);

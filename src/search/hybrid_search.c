@@ -274,7 +274,6 @@ int hybrid_set_weights(GV_HybridSearcher *searcher, double vector_weight,
     if (!searcher) return -1;
     if (vector_weight < 0.0 || text_weight < 0.0) return -1;
 
-    /* Normalize weights */
     double sum = vector_weight + text_weight;
     if (sum <= 0.0) return -1;
 

@@ -51,7 +51,6 @@ static void *reader_fn(void *arg)
 
 int main(void)
 {
-    /* Generous cap so writers keep growing entries[] during the run. */
     g_mgr = snapshot_manager_create(100000);
     assert(g_mgr);
 

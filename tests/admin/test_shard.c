@@ -148,7 +148,7 @@ static int test_shard_get_info(void) {
     ASSERT(info.shard_id == 5, "shard_id should match");
     ASSERT(info.state == GV_SHARD_ACTIVE, "new shard should be ACTIVE");
 
-    gv_free(info.node_address);  /* shard_get_info dups node_address; caller frees */
+    gv_free(info.node_address);
 
     rc = shard_get_info(mgr, 999, &info);
     ASSERT(rc == -1, "get_info for non-existent shard should return -1");
@@ -447,7 +447,7 @@ static int test_shard_strategies(void) {
 
         int s = shard_for_vector(mgr, 42);
         ASSERT(s >= 0, "shard_for_vector with strategy should return valid shard");
-        (void)names[i]; /* suppress unused warning */
+        (void)names[i];
 
         shard_manager_destroy(mgr);
     }
@@ -493,9 +493,6 @@ static int test_shard_free_list_null(void) {
     return 0;
 }
 
-/* Distributed k-NN: the global top-k must span shards, not just one shard's
- * local best. Six vectors are spread over three shards so the true nearest
- * neighbours live on different shards; shard_search must merge them correctly. */
 static int test_shard_search_topk(void) {
     GV_ShardManager *mgr = shard_manager_create(NULL);
     ASSERT(mgr != NULL, "create shard manager");
@@ -510,14 +507,12 @@ static int test_shard_search_topk(void) {
         ASSERT(shard_attach_local(mgr, (uint32_t)i, db[i]) == 0, "attach shard");
     }
 
-    /* All distances are to the origin; smallest three are 0.25, 1, 4 and each
-     * lives on a different shard. */
-    float v0a[4] = {1.0f, 0, 0, 0};      /* shard 0: dist 1   */
-    float v0b[4] = {5.0f, 0, 0, 0};      /* shard 0: dist 25  */
-    float v1a[4] = {0, 2.0f, 0, 0};      /* shard 1: dist 4   */
-    float v1b[4] = {0, 6.0f, 0, 0};      /* shard 1: dist 36  */
-    float v2a[4] = {0, 0, 3.0f, 0};      /* shard 2: dist 9   */
-    float v2b[4] = {0, 0, 0, 0.5f};      /* shard 2: dist 0.25 -> global nearest */
+    float v0a[4] = {1.0f, 0, 0, 0};
+    float v0b[4] = {5.0f, 0, 0, 0};
+    float v1a[4] = {0, 2.0f, 0, 0};
+    float v1b[4] = {0, 6.0f, 0, 0};
+    float v2a[4] = {0, 0, 3.0f, 0};
+    float v2b[4] = {0, 0, 0, 0.5f};
     ASSERT(db_add_vector(db[0], v0a, 4) == 0, "add v0a");
     ASSERT(db_add_vector(db[0], v0b, 4) == 0, "add v0b");
     ASSERT(db_add_vector(db[1], v1a, 4) == 0, "add v1a");
@@ -532,13 +527,10 @@ static int test_shard_search_topk(void) {
     ASSERT(res[0].distance <= res[1].distance &&
            res[1].distance <= res[2].distance, "results globally distance-ordered");
     ASSERT(res[0].vector != NULL, "nearest result has a vector");
-    /* Nearest overall is v2b on shard 2 (dist 0.25) - a single-shard search of
-     * shards 0 or 1 could never surface it. */
     ASSERT(res[0].distance < res[1].distance, "distinct nearest is strictly closest");
     ASSERT(fabsf(res[0].vector->data[3] - 0.5f) < 1e-6f, "nearest is v2b (from shard 2)");
     gv_search_results_free(res, (size_t)n);
 
-    /* Requesting more than available returns only what exists, no error. */
     GV_SearchResult all[16];
     int m = shard_search(mgr, q, 16, all, GV_DISTANCE_EUCLIDEAN);
     ASSERT(m == 6, "k > total returns all six vectors");

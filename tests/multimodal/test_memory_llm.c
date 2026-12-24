@@ -160,7 +160,6 @@ void test_input_validation(void) {
         api_key = "sk-test123456789012345678901234567890";
     }
 
-    /* Should fail due to input length limit */
     GV_LLMConfig llm_config = {
         .provider = GV_LLM_PROVIDER_OPENAI,
         .api_key = (char *)api_key,

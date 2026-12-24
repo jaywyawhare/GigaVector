@@ -17,7 +17,6 @@
     if (!(cond)) { fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, msg); return -1; } \
 } while (0)
 
-/* Read the whole tmpfile back into buf; returns byte count. */
 static long slurp(FILE *f, uint8_t *buf, size_t cap) {
     fflush(f);
     if (fseek(f, 0, SEEK_END) != 0) return -1;
@@ -28,7 +27,6 @@ static long slurp(FILE *f, uint8_t *buf, size_t cap) {
     return n;
 }
 
-/* Assert the exact little-endian byte pattern of each scalar width. */
 static int test_le_byte_layout(void) {
     uint8_t buf[64];
 
@@ -57,7 +55,7 @@ static int test_le_byte_layout(void) {
             ASSERT(buf[i] == (uint8_t)(8 - i), "u64 little-endian bytes");
         fclose(f);
     }
-    { /* size_t is normalized to a fixed 8 bytes on disk */
+    {
         FILE *f = tmpfile(); ASSERT(f, "tmpfile size");
         ASSERT(write_size(f, (size_t)0xABCD) == 0, "write_size");
         long n = slurp(f, buf, sizeof(buf));
@@ -65,7 +63,7 @@ static int test_le_byte_layout(void) {
         ASSERT(buf[0]==0xCD && buf[1]==0xAB && buf[2]==0 && buf[7]==0, "size little-endian 8-byte");
         fclose(f);
     }
-    { /* float via IEEE-754 bit pattern: 1.0f == 0x3F800000 */
+    {
         FILE *f = tmpfile(); ASSERT(f, "tmpfile f32");
         ASSERT(write_f32(f, 1.0f) == 0, "write_f32");
         long n = slurp(f, buf, sizeof(buf));
@@ -73,7 +71,7 @@ static int test_le_byte_layout(void) {
         ASSERT(buf[0]==0x00 && buf[1]==0x00 && buf[2]==0x80 && buf[3]==0x3F, "f32 IEEE-754 LE bytes");
         fclose(f);
     }
-    { /* double: 1.0 == 0x3FF0000000000000 */
+    {
         FILE *f = tmpfile(); ASSERT(f, "tmpfile f64");
         ASSERT(write_f64(f, 1.0) == 0, "write_f64");
         long n = slurp(f, buf, sizeof(buf));
@@ -84,7 +82,6 @@ static int test_le_byte_layout(void) {
     return 0;
 }
 
-/* Round-trip identity for every scalar/bulk helper. */
 static int test_roundtrip(void) {
     FILE *f = tmpfile(); ASSERT(f, "tmpfile rt");
 
@@ -120,12 +117,8 @@ static int test_roundtrip(void) {
     return 0;
 }
 
-/* read_size must reject an on-disk value that overflows this platform's size_t
- * only on 32-bit; on 64-bit any u64 fits. Verify a normal value round-trips and
- * that a truncated stream fails cleanly. */
 static int test_edge(void) {
     FILE *f = tmpfile(); ASSERT(f, "tmpfile edge");
-    /* Truncated read: write 3 bytes, then read_u32 must fail (needs 4). */
     uint8_t partial[3] = { 1, 2, 3 };
     ASSERT(fwrite(partial, 1, 3, f) == 3, "write partial");
     ASSERT(fseek(f, 0, SEEK_SET) == 0, "rewind edge");

@@ -7,24 +7,6 @@
 extern "C" {
 #endif
 
-/*
- * gv_tcalloc: a thread-caching slab allocator used behind gv_alloc/gv_free.
- *
- * Small requests (<= GV_TC_MAX_SMALL) are served from per-thread free lists of
- * fixed-size objects carved out of slabs, so the hot path is a lock-free pop/push
- * with no libc malloc call. Each thread refills/flushes in batches from a
- * per-size-class central list (one sharded mutex), so a parallel HNSW build does
- * not serialize on a single global heap lock the way glibc's main arena can.
- * Larger requests go to mmap with a slab-aligned header and a small reuse cache.
- * Every slab is aligned to GV_TC_SLAB_SIZE and registered in a radix table, so
- * free() recovers an object's size class without per-pointer bookkeeping.
- *
- * Under AddressSanitizer / ThreadSanitizer this layer compiles to thin libc
- * forwarders (see GV_TC_FORCE_LIBC) so those tools keep intercepting allocations.
- * At runtime, GV_ALLOC=libc forces the libc path for the whole process (used by
- * the valgrind gates so leak tracking stays per-object).
- */
-
 /** Allocate @p size bytes (16-byte aligned); returns NULL on size 0 or OOM. */
 void *gv_tc_malloc(size_t size);
 

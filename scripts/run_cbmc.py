@@ -79,9 +79,6 @@ def parse_directives(path: Path):
     m = re.search(r"CBMC-DROP-FLAGS:\s*(.+)", head)
     if m:
         drop = m.group(1).split()
-    # A harness may require a specific external SMT solver (e.g. z3 for
-    # --smt2 --fpa). Missing solver => SKIP, mirroring the graceful skip for
-    # a missing cbmc itself; it must NOT surface as ERROR and fail the run.
     m = re.search(r"CBMC-SOLVER:\s*(\S+)", head)
     if m:
         solver = m.group(1)
@@ -102,9 +99,6 @@ def run_one(cbmc: str, harness: Path, timeout: int, memory_mb: int):
     if solver and shutil.which(solver) is None:
         return "SKIP", f"requires {solver!r} on PATH (see harness header)", 0
 
-    # A harness may drop a default check when that check flags a deliberate,
-    # documented idiom rather than a defect. The reason must be stated in the
-    # harness -- dropping a check silently would defeat the point.
     flags = [f for f in DEFAULT_FLAGS if f not in drop]
     cmd = [cbmc, *flags, "--unwind", str(unwind), *extra,
            "-I", str(ROOT / "include"), str(harness)]
@@ -132,9 +126,6 @@ def run_one(cbmc: str, harness: Path, timeout: int, memory_mb: int):
         return "FAILED", detail, total
     if "out of memory" in out.lower() or "bad_alloc" in out or p.returncode < 0:
         return "INTRACTABLE", f"hit the {memory_mb} MiB memory bound", 0
-    # Killed after it reached the solver: that is intractability, not a build
-    # failure. Distinguishing them matters -- ERROR implies something is wrong
-    # with the harness, INTRACTABLE means the problem is simply too big.
     if "Running propositional reduction" in out or "converting SSA" in out:
         return "INTRACTABLE", "killed during propositional reduction", 0
     if "Invariant check failed" in out:
@@ -234,9 +225,6 @@ def main() -> int:
             total_checks += n
             tally.setdefault(status, []).append(name)
 
-    # Persist outcomes. scripts/check_coverage.py reads this so the `cbmc`
-    # tier can be backed by harnesses that actually PROVED, rather than by
-    # harnesses that merely exist.
     results = {h: st for st, names in tally.items() for h in names}
     if args.only:
         try:

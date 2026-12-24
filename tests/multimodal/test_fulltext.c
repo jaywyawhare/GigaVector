@@ -124,7 +124,6 @@ static int test_stem(void) {
 
     int rc = ft_stem("running", GV_LANG_ENGLISH, output, sizeof(output));
     ASSERT(rc == 0, "stem 'running' should succeed");
-    /* Porter stemmer: "running" -> "run" */
     ASSERT(strlen(output) > 0, "stemmed word should not be empty");
 
     rc = ft_stem("jumps", GV_LANG_ENGLISH, output, sizeof(output));

@@ -53,7 +53,6 @@ static inline void gv_wal_free(GV_WalBuf *b)
     b->cap = 0;
 }
 
-/* Returns 0 and flags the record unloggable if allocation fails. */
 static inline int gv_wal_reserve(GV_WalBuf *b, size_t n)
 {
     if (b->overflow) return 0;

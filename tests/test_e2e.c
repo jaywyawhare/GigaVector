@@ -1,19 +1,3 @@
-/*
- * End-to-end integration test.
- *
- * Unlike the per-subsystem unit tests, this walks one realistic multi-model
- * workflow end to end and checks the subsystems work together:
- *
- *   1. Vector DB   - add/search/filter/range/update/delete/persist (save+reopen)
- *   2. Graph+Cypher- CREATE, MATCH, aggregation, variable-length path + vector
- *                    distance predicate (the multi-model join)
- *   3. SPLADE      - text -> learned-sparse -> relevance search
- *   4. Hybrid      - dense (vector) + sparse (BM25) fusion over one corpus
- *
- * Any failure returns non-zero and names the phase, so this doubles as a smoke
- * test that the whole stack is wired correctly.
- */
-
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,8 +28,6 @@ static int g_fail = 0;
 
 #define PHASE(name) printf("\n== %s ==\n", name)
 
-/* ---------------------------------------------------------------- phase 1 */
-
 static void phase_vector_db(void) {
     PHASE("1. Vector DB lifecycle (add/search/filter/range/update/delete/persist)");
 
@@ -56,7 +38,6 @@ static void phase_vector_db(void) {
     CHECK(db != NULL, "open FLAT database");
     if (!db) return;
 
-    /* Four labelled vectors. */
     const float v_red[4]   = {1.0f, 0.0f, 0.0f, 0.0f};
     const float v_blue[4]  = {0.0f, 1.0f, 0.0f, 0.0f};
     const float v_green[4] = {0.0f, 0.0f, 1.0f, 0.0f};
@@ -66,7 +47,6 @@ static void phase_vector_db(void) {
     CHECK(db_add_vector_with_metadata(db, v_green, 4, "color", "green") == 0, "add green");
     CHECK(db_add_vector_with_metadata(db, v_red2, 4, "color", "red") == 0, "add red2");
 
-    /* kNN: query near red -> red (id 0) is the exact nearest. */
     GV_SearchResult res[4];
     int n = db_search(db, v_red, 3, res, GV_DISTANCE_EUCLIDEAN);
     CHECK(n == 3, "search returns k=3");
@@ -74,7 +54,6 @@ static void phase_vector_db(void) {
     CHECK(n > 0 && res[0].distance <= res[1].distance, "results ordered by distance");
     gv_search_results_free(res, (size_t)n);
 
-    /* Payload filter: only the two reds. */
     int nf = db_search_with_filter_expr(db, v_red, 4, res, GV_DISTANCE_EUCLIDEAN, "color == \"red\"");
     CHECK(nf == 2, "filtered search (color==red) -> 2 hits");
     int reds_ok = 1;
@@ -85,18 +64,15 @@ static void phase_vector_db(void) {
     CHECK(reds_ok, "every filtered hit has color=red");
     gv_search_results_free(res, (size_t)nf);
 
-    /* Range search: within 0.5 of red -> red (0) and red2 (~0.141). */
     int nr = db_range_search(db, v_red, 0.5f, res, 4, GV_DISTANCE_EUCLIDEAN);
     CHECK(nr == 2, "range search radius 0.5 -> 2 in-radius");
     gv_search_results_free(res, (size_t)nr);
 
-    /* Update id 1 (blue) to near-red, then it should match the red filter query top-2. */
     CHECK(db_update_vector(db, 1, v_red, 4) == 0, "update id 1 to red vector");
     int nu = db_search(db, v_red, 1, res, GV_DISTANCE_EUCLIDEAN);
     CHECK(nu == 1 && (res[0].id == 0 || res[0].id == 1), "post-update nearest is a red-valued id");
     gv_search_results_free(res, (size_t)nu);
 
-    /* Delete id 2 (green); a search for green should no longer return id 2 first with dist 0. */
     CHECK(db_delete_vector_by_index(db, 2) == 0, "delete id 2 (green)");
     int ng = db_search(db, v_green, 3, res, GV_DISTANCE_EUCLIDEAN);
     int found_green = 0;
@@ -104,7 +80,6 @@ static void phase_vector_db(void) {
     CHECK(!found_green, "deleted id 2 absent from results");
     gv_search_results_free(res, (size_t)ng);
 
-    /* Persist and reopen. */
     CHECK(db_save(db, path) == 0, "save database");
     db_close(db);
 
@@ -123,8 +98,6 @@ static void phase_vector_db(void) {
     remove(path);
 }
 
-/* ---------------------------------------------------------------- phase 2 */
-
 static const char *cell(const GV_CypherResult *r, size_t row, size_t col) {
     return r->column_values[row * r->column_count + col];
 }
@@ -140,7 +113,6 @@ static void phase_graph_cypher(void) {
     if (!cy) { kg_destroy(kg); return; }
 
     GV_CypherResult r;
-    /* A chain of documents carrying embedding properties. */
     int rc = cypher_execute(cy,
         "CREATE (a:Doc {name:'a', emb:'[1,0,0]'})-[:CITES]->(b:Doc {name:'b', emb:'[0,1,0]'})"
         "-[:CITES]->(c:Doc {name:'c', emb:'[0.95,0.05,0]'})", &r);
@@ -159,7 +131,6 @@ static void phase_graph_cypher(void) {
           "variable-length path a-[*1..2]->{b,c}");
     cypher_free_result(&r);
 
-    /* The multi-model join: follow citations, then rank by vector distance. */
     rc = cypher_execute(cy,
         "MATCH (a:Doc {name:'a'})-[:CITES*1..2]->(x) "
         "WHERE vector_distance(x.emb, '[1,0,0]') < 0.5 RETURN x.name ORDER BY x.name", &r);
@@ -170,8 +141,6 @@ static void phase_graph_cypher(void) {
     cypher_destroy(cy);
     kg_destroy(kg);
 }
-
-/* ---------------------------------------------------------------- phase 3 */
 
 static void phase_splade(void) {
     PHASE("3. SPLADE learned-sparse (text -> encode -> index -> relevance search)");
@@ -203,8 +172,6 @@ static void phase_splade(void) {
     splade_destroy(enc);
 }
 
-/* ---------------------------------------------------------------- phase 4 */
-
 static void phase_hybrid(void) {
     PHASE("4. Hybrid dense+sparse fusion (vector DB + BM25 -> combined ranking)");
 
@@ -217,7 +184,6 @@ static void phase_hybrid(void) {
     CHECK(bm != NULL, "create BM25 index");
     if (!db || !bm) { if (db) db_close(db); if (bm) bm25_destroy(bm); return; }
 
-    /* Doc i's vector and text are aligned by insertion order. */
     const float vecs[3][3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.9f, 0.1f, 0.0f}};
     const char *texts[3] = {
         "quick brown fox jumps",
@@ -238,7 +204,6 @@ static void phase_hybrid(void) {
         GV_HybridResult res[3];
         int n = hybrid_search(hs, q, "quick fox", 3, res);
         CHECK(n >= 1, "hybrid search returns hits");
-        /* Doc 0 matches both the query vector (==[1,0,0]) and the text best. */
         CHECK(n >= 1 && res[0].vector_index == 0, "doc 0 (best dense+sparse) ranks first");
         CHECK(n >= 2 && res[0].combined_score >= res[1].combined_score, "fusion scores ordered");
         hybrid_destroy(hs);
@@ -247,8 +212,6 @@ static void phase_hybrid(void) {
     bm25_destroy(bm);
     db_close(db);
 }
-
-/* ---------------------------------------------------------------- phase 5 */
 
 static void phase_ab_test(void) {
     PHASE("5. A/B testing (shadow index, traffic split, routed search, report)");
@@ -265,7 +228,6 @@ static void phase_ab_test(void) {
     }
     CHECK(add_ok, "populate primary with 60 vectors");
 
-    /* Shadow a different index type (HNSW) behind a 50/50 split. */
     CHECK(gv_db_ab_test_start(db, "e2e_ab", GV_INDEX_TYPE_HNSW, 0.5f) == 0,
           "start A/B test (FLAT primary vs HNSW shadow)");
 
@@ -297,8 +259,6 @@ static void phase_ab_test(void) {
     db_close(db);
 }
 
-/* ---------------------------------------------------------------- phase 6 */
-
 static void phase_diskann(void) {
     PHASE("6. DiskANN collection (add/metadata/search/filter/range/update/delete/persist)");
 
@@ -319,14 +279,13 @@ static void phase_diskann(void) {
     CHECK(add_ok, "add 120 vectors with metadata");
 
     float q[8];
-    for (int d = 0; d < 8; d++) q[d] = sinf((float)(10 + d) * 0.3f); /* == vector 10 */
+    for (int d = 0; d < 8; d++) q[d] = sinf((float)(10 + d) * 0.3f);
 
     GV_SearchResult res[8];
     int n = db_search(db, q, 5, res, GV_DISTANCE_EUCLIDEAN);
     CHECK(n > 0 && res[0].id == 10, "self-query returns its own id (10)");
     gv_search_results_free(res, (size_t)n);
 
-    /* Metadata-filtered search: every hit is an even id (parity "even"). */
     int nf = db_search_filtered(db, q, 5, res, GV_DISTANCE_EUCLIDEAN, "parity", "even");
     int all_even = nf > 0;
     for (int i = 0; i < nf; i++) if (res[i].id % 2 != 0) all_even = 0;
@@ -337,7 +296,6 @@ static void phase_diskann(void) {
     CHECK(nr > 0, "range search returns in-radius hits");
     gv_search_results_free(res, (size_t)nr);
 
-    /* Update id 0 onto the query point, then delete id 10. */
     CHECK(db_update_vector(db, 0, q, 8) == 0, "update id 0 to the query vector");
     CHECK(db_delete_vector_by_index(db, 10) == 0, "delete id 10");
     int nd = db_search(db, q, 5, res, GV_DISTANCE_EUCLIDEAN);
@@ -350,7 +308,6 @@ static void phase_diskann(void) {
     CHECK(found0, "updated id 0 now matches the query");
     gv_search_results_free(res, (size_t)nd);
 
-    /* Persist and reopen: the Vamana graph is rebuilt from the stored vectors. */
     CHECK(db_save(db, path) == 0, "save DISKANN collection");
     db_close(db);
 

@@ -33,7 +33,7 @@ void db_get_stats(const GV_Database *db, GV_DBStats *out) {
 
 size_t db_estimate_vector_memory(size_t dimension) {
     size_t data_size = dimension * sizeof(float);
-    size_t metadata_overhead = 64; /* average metadata bytes per vector */
+    size_t metadata_overhead = 64;
     size_t storage_overhead = sizeof(int) + sizeof(void *);
     return data_size + metadata_overhead + storage_overhead;
 }
@@ -58,13 +58,13 @@ void db_update_memory_usage(GV_Database *db) {
     if (db->index_type == GV_INDEX_TYPE_KDTREE) {
         total_memory += db->count * (sizeof(GV_KDNode) + sizeof(size_t));
     } else if (db->index_type == GV_INDEX_TYPE_HNSW) {
-        total_memory += db->count * (sizeof(void *) * 2); /* rough estimate */
+        total_memory += db->count * (sizeof(void *) * 2);
     } else if (db->index_type == GV_INDEX_TYPE_IVFPQ) {
-        total_memory += db->count * (sizeof(void *) * 2); /* rough estimate */
+        total_memory += db->count * (sizeof(void *) * 2);
     }
 
     if (db->metadata_index != NULL) {
-        total_memory += db->count * 100; /* rough estimate: 100 bytes per entry */
+        total_memory += db->count * 100;
     }
 
     __atomic_store_n(&db->current_memory_bytes, total_memory, __ATOMIC_RELAXED);
@@ -264,13 +264,13 @@ int db_get_detailed_stats(const GV_Database *db, GV_DetailedStats *out) {
     }
 
     if (db->index_type == GV_INDEX_TYPE_KDTREE) {
-        out->memory.index_bytes = db->count * (sizeof(void *) * 3); /* rough estimate */
+        out->memory.index_bytes = db->count * (sizeof(void *) * 3);
     } else if (db->index_type == GV_INDEX_TYPE_HNSW || db->index_type == GV_INDEX_TYPE_IVFPQ) {
-        out->memory.index_bytes = db->count * (sizeof(void *) * 2); /* rough estimate */
+        out->memory.index_bytes = db->count * (sizeof(void *) * 2);
     }
 
     if (db->metadata_index != NULL) {
-        out->memory.metadata_index_bytes = db->count * 100; /* rough estimate */
+        out->memory.metadata_index_bytes = db->count * 100;
     }
 
     out->memory.wal_bytes = (size_t)wal_size(db->wal);
@@ -288,11 +288,11 @@ int db_get_detailed_stats(const GV_Database *db, GV_DetailedStats *out) {
     }
 
     if (out->deleted_ratio > 0.5) {
-        out->health_status = -2; /* Unhealthy */
+        out->health_status = -2;
     } else if (out->deleted_ratio > 0.2) {
-        out->health_status = -1; /* Degraded */
+        out->health_status = -1;
     } else {
-        out->health_status = 0; /* Healthy */
+        out->health_status = 0;
     }
 
     pthread_mutex_unlock((pthread_mutex_t *)&db->observability_mutex);
@@ -326,34 +326,34 @@ void db_free_detailed_stats(GV_DetailedStats *stats) {
 
 int db_health_check(const GV_Database *db) {
     if (db == NULL) {
-        return -2; /* Unhealthy */
+        return -2;
     }
 
     pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
 
-    int health = 0; /* Healthy by default */
+    int health = 0;
 
     if (db->soa_storage != NULL) {
         double deleted_ratio = (db->soa_storage->count > 0) ?
             (double)db->soa_storage->deleted_count / (double)db->soa_storage->count : 0.0;
 
         if (deleted_ratio > 0.5) {
-            health = -2; /* Unhealthy */
+            health = -2;
         } else if (deleted_ratio > 0.2) {
-            health = -1; /* Degraded */
+            health = -1;
         }
     }
 
     if (db->resource_limits.max_memory_bytes > 0) {
         db_update_memory_usage((GV_Database *)db);
         if (db->current_memory_bytes > db->resource_limits.max_memory_bytes) {
-            health = -1; /* Degraded */
+            health = -1;
         }
     }
 
     if (db->resource_limits.max_vectors > 0) {
         if (db->count > db->resource_limits.max_vectors) {
-            health = -1; /* Degraded */
+            health = -1;
         }
     }
 

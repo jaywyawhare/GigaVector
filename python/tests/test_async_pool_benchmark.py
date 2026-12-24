@@ -208,7 +208,6 @@ class TestBenchmark(unittest.TestCase):
             bench = Benchmark(db)
             queries = data[:10]
             k = 5
-            # Ground truth from the exact FLAT index itself -> recall must be 1.0.
             gt = [[h.id for h in db.search(q, k)] for q in queries]
             res = bench.run_recall(queries, gt, k=k)
             self.assertIsInstance(res, RecallResult)
@@ -216,8 +215,6 @@ class TestBenchmark(unittest.TestCase):
             self.assertEqual(res.count, 10)
             self.assertAlmostEqual(res.recall_at_k, 1.0, places=6)
             self.assertGreater(res.qps, 0)
-            # Replacing one true id per query with a distinct bogus id drops recall
-            # to exactly (k-1)/k.
             gt_partial = [[g[0] * 0 + 10_000_000 + i] + g[1:] for i, g in enumerate(gt)]
             res2 = bench.run_recall(queries, gt_partial, k=k)
             self.assertAlmostEqual(res2.recall_at_k, (k - 1) / k, places=6)

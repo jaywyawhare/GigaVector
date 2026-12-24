@@ -29,7 +29,6 @@ static double calculate_importance(const char *content, size_t len) {
         return 0.0;
     }
 
-    /* Use the new SOTA importance scoring algorithm */
     return importance_score_content(content, len);
 }
 
@@ -263,7 +262,7 @@ static int parse_facts_json(const char *json_response, GV_MemoryCandidate *candi
     GV_JsonError err;
     GV_JsonValue *root = gv_json_parse(json_response, &err);
     if (root == NULL) {
-        return 0;  // Return 0 (no facts) on parse failure, not error
+        return 0;
     }
 
     GV_JsonValue *facts_array = gv_json_object_get(root, "facts");
@@ -290,9 +289,6 @@ static int parse_facts_json(const char *json_response, GV_MemoryCandidate *candi
         }
 
         candidates[*actual_count].content = fact;
-        /* Use SOTA scoring for LLM-extracted facts.
-         * LLM extraction already filtered for important facts, so we use
-         * importance_score_extracted() which is optimized for short facts. */
         candidates[*actual_count].importance_score = importance_score_extracted(fact, strlen(fact));
         candidates[*actual_count].memory_type = detect_type_from_keywords(fact);
         candidates[*actual_count].extraction_context = NULL;
@@ -315,9 +311,8 @@ int memory_extract_candidates_from_conversation_llm(GV_LLM *llm,
         return -1;
     }
     
-    // Input validation: limit conversation length to prevent excessive memory usage
     size_t conv_len = strlen(conversation);
-    if (conv_len > 100000) {  // 100KB limit
+    if (conv_len > 100000) {
         return -1;
     }
     
@@ -349,7 +344,7 @@ int memory_extract_candidates_from_conversation_llm(GV_LLM *llm,
     }
     
     messages[0].role = gv_dup_cstr("user");
-    messages[0].content = gv_dup_cstr(full_prompt);  // Make a copy, don't share pointer
+    messages[0].content = gv_dup_cstr(full_prompt);
     if (messages[0].content == NULL) {
         gv_free(messages[0].role);
         gv_free(messages);
@@ -364,9 +359,7 @@ int memory_extract_candidates_from_conversation_llm(GV_LLM *llm,
     gv_free(messages);
     gv_free(full_prompt);
     
-    // Check for LLM success (GV_LLM_SUCCESS == 0)
     if (result != 0) {
-        // LLM error occurred - fallback will be handled by caller
         llm_response_free(&response);
         return -1;
     }

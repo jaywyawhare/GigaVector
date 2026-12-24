@@ -23,15 +23,15 @@ struct GV_SparseIndex {
     size_t count;
     size_t capacity;
     GV_SparseVector **vectors;
-    GV_SparsePosting **postings; /* array of length dimension */
-    double *df;                  /* document frequency per dimension */
-    double *doc_len;             /* document length per vector (sum of values) */
+    GV_SparsePosting **postings;
+    double *df;
+    double *doc_len;
     double *doc_norm;  /**< L2 norm per vector, cached for cosine scoring */
     double avg_doc_len;
-    int use_bm25;                /* non-zero to use BM25 scoring */
-    int *deleted;                /* Deletion flags: 1 if deleted, 0 if active */
-    size_t live_count;           /* Number of non-deleted vectors (effective N) */
-    double total_doc_len;        /* Sum of doc_len over live vectors */
+    int use_bm25;
+    int *deleted;
+    size_t live_count;
+    double total_doc_len;
 };
 
 typedef struct {
@@ -228,13 +228,6 @@ int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
         size_t oldcap = index->capacity;
         size_t newcap = index->capacity * 2;
 
-        /* Grow each array, committing every successful realloc back into the
-         * struct IMMEDIATELY so the struct never points at a freed block.
-         * gv_realloc returns a valid pointer on success and leaves the old
-         * block intact on failure, so we never free a buffer we intend to
-         * keep. On partial failure the arrays we did grow stay committed
-         * (they simply have spare capacity) and we return -1 without touching
-         * index->capacity so the effective capacity stays at oldcap. */
         GV_SparseVector **tmp_vec =
             (GV_SparseVector **)gv_realloc(index->vectors, newcap * sizeof(GV_SparseVector *));
         if (!tmp_vec) {
@@ -259,7 +252,6 @@ int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
         }
         index->deleted = tmp_deleted;
 
-        /* zero-init new doc_len and deleted regions */
         memset(index->doc_len + oldcap, 0, (newcap - oldcap) * sizeof(double));
         memset(index->deleted + oldcap, 0, (newcap - oldcap) * sizeof(int));
         index->capacity = newcap;
@@ -268,7 +260,6 @@ int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
     size_t vid = index->count;
     index->vectors[vid] = vector;
 
-    /* compute document length (sum of values) and update postings/df */
     double dl = 0.0;
     for (size_t i = 0; i < vector->nnz; ++i) {
         uint32_t dim = vector->entries[i].index;
@@ -280,10 +271,6 @@ int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
 
         GV_SparsePosting *p = (GV_SparsePosting *)gv_alloc(sizeof(GV_SparsePosting));
         if (!p) {
-            /* Roll back every posting/df we already added for THIS vector so
-             * shared BM25 state stays consistent. Each posting we added is the
-             * current head of postings[dim] (we prepend), so pop the head for
-             * dim == entries[j].index and undo the matching df increment. */
             for (size_t j = 0; j < i; ++j) {
                 uint32_t rdim = vector->entries[j].index;
                 if (rdim >= index->dimension) {
@@ -296,8 +283,6 @@ int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
                     index->df[rdim] -= 1.0;
                 }
             }
-            /* vid was never committed (count not yet incremented); clear the
-             * speculative slot so it is not treated as a live vector. */
             index->vectors[vid] = NULL;
             return -1;
         }
@@ -314,9 +299,6 @@ int sparse_index_add(GV_SparseIndex *index, GV_SparseVector *vector) {
 
     index->count++;
 
-    /* Maintain BM25 aggregates over LIVE documents only. live_count is the
-     * effective N used by search; avg_doc_len is derived from the running
-     * total_doc_len so deletes can adjust it consistently. */
     index->live_count++;
     index->total_doc_len += index->doc_len[vid];
     index->avg_doc_len = index->live_count > 0
@@ -334,9 +316,6 @@ int sparse_index_search(const GV_SparseIndex *index, const GV_SparseVector *quer
     if (query->dimension != index->dimension) {
         return -1;
     }
-    /* Sparse scoring is defined only for dot-product / cosine. Reject other
-     * metrics up front instead of silently skipping every candidate and
-     * returning an empty (but "successful") result. */
     if (distance_type != GV_DISTANCE_DOT_PRODUCT && distance_type != GV_DISTANCE_COSINE) {
         return -1;
     }
@@ -476,7 +455,6 @@ int sparse_index_save(const GV_SparseIndex *index, FILE *out, uint32_t version) 
             return -1;
         }
 
-        /* v5+: persist the soft-delete flag so deletes survive save/load. */
         if (version >= 5) {
             if (write_u32(out, (uint32_t)(index->deleted[vid] != 0)) != 0) {
                 return -1;
@@ -549,7 +527,6 @@ int sparse_index_load(GV_SparseIndex **index_out, FILE *in,
             return -1;
         }
 
-        /* v5+: restore the soft-delete flag (written after metadata). */
         uint32_t was_deleted = 0;
         if (version >= 5) {
             if (read_u32(in, &was_deleted) != 0) {
@@ -564,7 +541,6 @@ int sparse_index_load(GV_SparseIndex **index_out, FILE *in,
             sparse_index_destroy(idx);
             return -1;
         }
-        /* sparse_index_add appended at slot (idx->count - 1). */
         if (was_deleted > 1) {
             sparse_index_destroy(idx);
             return -1;
@@ -589,10 +565,6 @@ int sparse_index_delete(GV_SparseIndex *index, size_t vector_index) {
 
     index->deleted[vector_index] = 1;
 
-    /* Subtract this document's contribution from the BM25 aggregates so
-     * scoring stays consistent (df, effective N, and avg_doc_len). The
-     * postings themselves are left in place but are skipped at search time via
-     * the deleted[] flag. Guard against underflow. */
     GV_SparseVector *sv = index->vectors[vector_index];
     if (sv != NULL) {
         for (size_t i = 0; i < sv->nnz; ++i) {
@@ -631,9 +603,6 @@ int sparse_index_set_metadata(GV_SparseIndex *index, size_t vector_index,
     if (sv == NULL) {
         return -1;
     }
-    /* Attach onto the real GV_SparseVector::metadata field via a scratch
-     * GV_Vector (see sparse_read_metadata) to avoid the type-pun that would
-     * corrupt the ::entries slot. */
     GV_Vector meta_holder = { 0, NULL, sv->metadata };
     if (vector_set_metadata(&meta_holder, key, value) != 0) {
         return -1;
@@ -660,7 +629,6 @@ int sparse_index_update(GV_SparseIndex *index, size_t vector_index, GV_SparseVec
         return -1;
     }
 
-    /* Remove old vector from postings and update document frequency */
     for (size_t i = 0; i < old_vector->nnz; ++i) {
         uint32_t dim = old_vector->entries[i].index;
         if (dim >= index->dimension) continue;
@@ -678,7 +646,6 @@ int sparse_index_update(GV_SparseIndex *index, size_t vector_index, GV_SparseVec
         index->df[dim] -= 1.0;
     }
 
-    /* Update document length */
     double old_dl = index->doc_len[vector_index];
     double new_dl = 0.0;
     for (size_t i = 0; i < new_vector->nnz; ++i) {
@@ -687,9 +654,6 @@ int sparse_index_update(GV_SparseIndex *index, size_t vector_index, GV_SparseVec
     index->doc_len[vector_index] = new_dl > 0.0 ? new_dl : 0.0;
     index->doc_norm[vector_index] = sparse_l2_norm(new_vector);
 
-    /* Update the running total over live documents and recompute avg_doc_len.
-     * The document being updated is live (deleted was checked above), so its
-     * old length is part of total_doc_len. */
     index->total_doc_len += index->doc_len[vector_index] - old_dl;
     if (index->total_doc_len < 0.0) {
         index->total_doc_len = 0.0;
@@ -698,7 +662,6 @@ int sparse_index_update(GV_SparseIndex *index, size_t vector_index, GV_SparseVec
                              ? index->total_doc_len / (double)index->live_count
                              : 0.0;
 
-    /* Add new vector to postings and update document frequency */
     for (size_t i = 0; i < new_vector->nnz; ++i) {
         uint32_t dim = new_vector->entries[i].index;
         if (dim >= index->dimension) continue;
@@ -714,7 +677,6 @@ int sparse_index_update(GV_SparseIndex *index, size_t vector_index, GV_SparseVec
         index->df[dim] += 1.0;
     }
 
-    /* Replace the vector */
     sparse_vector_destroy(old_vector);
     index->vectors[vector_index] = new_vector;
 

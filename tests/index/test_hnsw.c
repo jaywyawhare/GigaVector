@@ -85,12 +85,10 @@ static int test_hnsw_large_dataset(void) {
         ASSERT(db_add_vector(db, v, 8) == 0, "add vector in large dataset");
     }
 
-    /* Query with the exact first vector; it must be the nearest neighbor */
     float q[8] = {0.0f, 0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f, 0.07f};
     GV_SearchResult res[5];
     int n = db_search(db, q, 5, res, GV_DISTANCE_EUCLIDEAN);
     ASSERT(n == 5, "search in large dataset");
-    /* Nearest neighbor must have distance 0 (exact match) */
     if (n >= 1) {
         ASSERT(res[0].distance < 1e-5f, "nearest neighbor is correct");
     }
@@ -203,7 +201,6 @@ static int test_hnsw_persistence(void) {
     GV_SearchResult res[1];
     int n = db_search(db2, q, 1, res, GV_DISTANCE_EUCLIDEAN);
     ASSERT(n == 1, "search after reload");
-    /* The only inserted vector should be the nearest neighbor */
     if (n == 1 && res[0].vector != NULL) {
         ASSERT(res[0].distance < 1e-5f, "nearest neighbor is exact match after reload");
     }
@@ -242,19 +239,13 @@ static int test_hnsw_all_distances(void) {
     return 0;
 }
 
-/* Regression: the construction/search distance batch once reset its 4-slot
- * accumulator only for EUCLIDEAN, so a COSINE/DOT index whose nodes have >4
- * neighbours at a level (level 0 has ~2*M) overflowed the stack buffer on the
- * 5th neighbour - in both hnsw_insert_impl (build) and gv_hnsw_search. This
- * builds at M=16 with 300 vectors so nodes exceed 4 neighbours, exercising both
- * paths for each metric; under ASan it caught the overflow every time. */
 static int test_hnsw_non_euclidean_batch_metrics(void) {
     const GV_DistanceType metrics[3] = { GV_DISTANCE_COSINE, GV_DISTANCE_DOT_PRODUCT, GV_DISTANCE_MANHATTAN };
     const size_t dim = 32, n = 300;
 
     for (size_t mi = 0; mi < 3; ++mi) {
         GV_HNSWConfig config = {0};
-        config.M = 16;             /* level 0 holds up to ~2*M = 32 neighbours */
+        config.M = 16;
         config.efConstruction = 100;
         config.efSearch = 50;
         config.distance_type = metrics[mi];

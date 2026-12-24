@@ -11,38 +11,29 @@
 #include "core/utils.h"
 #include "core/atomic_file.h"
 
-/* File format constants */
 #define GV_QUANT_MAGIC_0 'G'
 #define GV_QUANT_MAGIC_1 'V'
 #define GV_QUANT_MAGIC_2 'Q'
 #define GV_QUANT_MAGIC_3 'T'
 #define GV_QUANT_FILE_VERSION 1
 
-/* Internal codebook structure */
 struct GV_QuantCodebook {
     GV_QuantType type;
     GV_QuantMode mode;
     size_t       dimension;
 
-    /* Per-dimension statistics used for scalar quantization.
-     * Asymmetric mode: min_vals / max_vals  (range mapping).
-     * Symmetric mode:  mean_vals / std_vals (zero-centred mapping).       */
     float *min_vals;
     float *max_vals;
     float *mean_vals;
     float *std_vals;
 
-    /* Ternary threshold (fraction of standard deviation). */
     float ternary_threshold;
 
-    /* RaBitQ rotation matrix (dimension * dimension floats), stored
-     * row-major.  NULL when use_rabitq == 0. */
     float *rotation;
     int    use_rabitq;
     uint64_t rabitq_seed;
 };
 
-/* Simple xorshift64 PRNG (deterministic, no global state) */
 static uint64_t xorshift64(uint64_t *state) {
     uint64_t x = *state;
     x ^= x << 13;
@@ -52,13 +43,10 @@ static uint64_t xorshift64(uint64_t *state) {
     return x;
 }
 
-/* RaBitQ: generate a random orthogonal matrix via Householder */
-/* reflections.  Produces a dimension x dimension rotation matrix. */
 static float *rabitq_generate_rotation(size_t dimension, uint64_t seed) {
     float *R = (float *)gv_alloc(dimension * dimension * sizeof(float));
     if (!R) return NULL;
 
-    /* Start with identity. */
     memset(R, 0, dimension * dimension * sizeof(float));
     for (size_t i = 0; i < dimension; i++) {
         R[i * dimension + i] = 1.0f;
@@ -75,15 +63,9 @@ static float *rabitq_generate_rotation(size_t dimension, uint64_t seed) {
         return NULL;
     }
 
-    /* Apply (dimension - 1) random Householder reflections.
-     * Each reflection H_k = I - 2 v v^T is applied to the current matrix
-     * from the left:  R <- H_k R.  The resulting product is a uniformly
-     * random orthogonal matrix (Stewart's algorithm). */
     for (size_t k = 0; k < dimension - 1; k++) {
-        /* Generate a random vector of length (dimension - k) and normalise. */
         float norm_sq = 0.0f;
         for (size_t i = k; i < dimension; i++) {
-            /* Map PRNG output to a float in roughly [-1, 1]. */
             uint64_t r = xorshift64(&rng);
             float f = (float)((int64_t)(r & 0x7FFFFFFFULL) - 0x3FFFFFFFLL)
                       / (float)0x3FFFFFFFLL;
@@ -101,8 +83,6 @@ static float *rabitq_generate_rotation(size_t dimension, uint64_t seed) {
             v[i] *= inv_norm;
         }
 
-        /* Apply H = I - 2 v v^T to R from the left.
-         * For each column j of R:  R[:,j] -= 2 v (v^T R[:,j])  */
         for (size_t j = 0; j < dimension; j++) {
             float dot = 0.0f;
             for (size_t i = k; i < dimension; i++) {
@@ -120,7 +100,6 @@ static float *rabitq_generate_rotation(size_t dimension, uint64_t seed) {
     return R;
 }
 
-/* Helper: apply rotation matrix to a vector (out = R * in). */
 static void apply_rotation(const float *R, const float *in, float *out,
                            size_t dimension) {
     for (size_t i = 0; i < dimension; i++) {
@@ -132,7 +111,6 @@ static void apply_rotation(const float *R, const float *in, float *out,
     }
 }
 
-/* Helper: apply transpose of rotation matrix (out = R^T * in). */
 static void apply_rotation_transpose(const float *R, const float *in,
                                      float *out, size_t dimension) {
     for (size_t i = 0; i < dimension; i++) {
@@ -144,11 +122,10 @@ static void apply_rotation_transpose(const float *R, const float *in,
     }
 }
 
-/* Bits-per-value for each quantization type */
 static size_t bits_per_value(GV_QuantType type) {
     switch (type) {
         case GV_QUANT_BINARY:  return 1;
-        case GV_QUANT_TERNARY: return 2; /* stored as 2 bits */
+        case GV_QUANT_TERNARY: return 2;
         case GV_QUANT_2BIT:    return 2;
         case GV_QUANT_4BIT:    return 4;
         case GV_QUANT_8BIT:    return 8;
@@ -156,7 +133,6 @@ static size_t bits_per_value(GV_QuantType type) {
     return 0;
 }
 
-/* Number of quantization levels for scalar types */
 static size_t quant_levels(GV_QuantType type) {
     switch (type) {
         case GV_QUANT_BINARY:  return 2;
@@ -205,7 +181,7 @@ GV_QuantCodebook *quant_train(const float *vectors, size_t count,
     cb->type      = config->type;
     cb->mode      = config->mode;
     cb->dimension = dimension;
-    cb->ternary_threshold = 0.5f; /* default: half a std-dev */
+    cb->ternary_threshold = 0.5f;
 
     cb->min_vals  = (float *)gv_alloc(dimension * sizeof(float));
     cb->max_vals  = (float *)gv_alloc(dimension * sizeof(float));
@@ -222,7 +198,6 @@ GV_QuantCodebook *quant_train(const float *vectors, size_t count,
         cb->mean_vals[d] = 0.0f;
     }
 
-    /* First pass: min, max, mean. */
     for (size_t i = 0; i < count; i++) {
         const float *v = &vectors[i * dimension];
         for (size_t d = 0; d < dimension; d++) {
@@ -238,7 +213,6 @@ GV_QuantCodebook *quant_train(const float *vectors, size_t count,
         cb->mean_vals[d] *= inv_count;
     }
 
-    /* Second pass: standard deviation. */
     for (size_t d = 0; d < dimension; d++) {
         cb->std_vals[d] = 0.0f;
     }
@@ -256,7 +230,6 @@ GV_QuantCodebook *quant_train(const float *vectors, size_t count,
         }
     }
 
-    /* RaBitQ rotation (binary mode only) */
     cb->use_rabitq  = 0;
     cb->rabitq_seed = 0;
     cb->rotation    = NULL;
@@ -307,7 +280,6 @@ static void get_quant_range(const GV_QuantCodebook *cb, size_t d,
         *lo = cb->min_vals[d];
         *hi = cb->max_vals[d];
     } else {
-        /* Symmetric: centre on mean, span +/- 3 standard deviations. */
         float half = 3.0f * cb->std_vals[d];
         *lo = cb->mean_vals[d] - half;
         *hi = cb->mean_vals[d] + half;
@@ -322,7 +294,6 @@ int quant_encode(const GV_QuantCodebook *cb, const float *vector,
     size_t code_bytes = quant_code_size(cb, dimension);
     memset(codes, 0, code_bytes);
 
-    /* Optional scratch buffer for rotated vector (RaBitQ). */
     float *rotated = NULL;
     const float *src = vector;
 
@@ -336,7 +307,6 @@ int quant_encode(const GV_QuantCodebook *cb, const float *vector,
     switch (cb->type) {
 
     case GV_QUANT_BINARY: {
-        /* 1-bit: sign of each component, packed MSB-first. */
         for (size_t d = 0; d < dimension; d++) {
             if (src[d] >= 0.0f) {
                 codes[d / 8] |= (uint8_t)(1U << (7 - (d % 8)));
@@ -346,18 +316,16 @@ int quant_encode(const GV_QuantCodebook *cb, const float *vector,
     }
 
     case GV_QUANT_TERNARY: {
-        /* 1.5-bit stored as 2 bits per value.
-         * Encoding:  00 = -1,  01 = 0,  10 = +1. */
         for (size_t d = 0; d < dimension; d++) {
             float thresh = cb->ternary_threshold * cb->std_vals[d];
             float centred = vector[d] - cb->mean_vals[d];
             uint8_t code;
             if (centred > thresh) {
-                code = 2; /* +1 */
+                code = 2;
             } else if (centred < -thresh) {
-                code = 0; /* -1 */
+                code = 0;
             } else {
-                code = 1; /*  0 */
+                code = 1;
             }
             size_t bit_pos = d * 2;
             size_t byte_idx = bit_pos / 8;
@@ -368,7 +336,6 @@ int quant_encode(const GV_QuantCodebook *cb, const float *vector,
     }
 
     case GV_QUANT_2BIT: {
-        /* 4 levels, 4 values per byte, packed MSB-first (2 bits each). */
         size_t levels = quant_levels(GV_QUANT_2BIT);
         for (size_t d = 0; d < dimension; d++) {
             float lo, hi;
@@ -383,7 +350,6 @@ int quant_encode(const GV_QuantCodebook *cb, const float *vector,
     }
 
     case GV_QUANT_4BIT: {
-        /* 16 levels, 2 values per byte, high nibble first. */
         size_t levels = quant_levels(GV_QUANT_4BIT);
         for (size_t d = 0; d < dimension; d++) {
             float lo, hi;
@@ -400,7 +366,6 @@ int quant_encode(const GV_QuantCodebook *cb, const float *vector,
     }
 
     case GV_QUANT_8BIT: {
-        /* 256 levels, one byte per dimension. */
         size_t levels = quant_levels(GV_QUANT_8BIT);
         for (size_t d = 0; d < dimension; d++) {
             float lo, hi;
@@ -449,12 +414,10 @@ int quant_decode(const GV_QuantCodebook *cb, const uint8_t *codes,
     switch (cb->type) {
 
     case GV_QUANT_BINARY: {
-        /* Decode to +1 / -1. */
         for (size_t d = 0; d < dimension; d++) {
             int bit = (codes[d / 8] >> (7 - (d % 8))) & 1;
             output[d] = bit ? 1.0f : -1.0f;
         }
-        /* If RaBitQ was used, apply the inverse (transpose) rotation. */
         if (cb->use_rabitq && cb->rotation) {
             float *tmp = (float *)gv_alloc(dimension * sizeof(float));
             if (!tmp) return -1;
@@ -651,8 +614,6 @@ float quant_distance(const GV_QuantCodebook *cb, const float *query,
     return isnan(d) ? -1.0f : d;
 }
 
-/* Symmetric distance(both quantized) */
-
 float quant_distance_qq(const GV_QuantCodebook *cb,
                            const uint8_t *codes_a, const uint8_t *codes_b,
                            size_t dimension) {
@@ -774,8 +735,6 @@ GV_QuantCodebook *quant_codebook_load(const char *path) {
 
     cb->rotation = NULL;
     if (cb->use_rabitq) {
-        /* Guard dim*dim and *sizeof(float) against overflow (dim is file-read):
-         * an undersized alloc would be overrun by the fread below. */
         if (dim != 0 && dim > SIZE_MAX / dim) { quant_codebook_destroy(cb); goto fail; }
         size_t n = dim * dim;
         if (n > SIZE_MAX / sizeof(float)) { quant_codebook_destroy(cb); goto fail; }

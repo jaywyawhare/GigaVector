@@ -1,15 +1,3 @@
-/*
- * bench_alloc: correctness stress + throughput benchmark for gv_tcalloc.
- *
- * The correctness pass drives a random malloc/realloc/free mix with content
- * checksums so any relocation that loses data, any overlap between live blocks,
- * or any free-list corruption shows up as a mismatch rather than a late crash.
- * The throughput pass times the hot patterns a vector DB actually hits (small
- * churn, realloc growth, multi-thread fan-out) against libc malloc so the
- * speedup is measured, not assumed.
- *
- *   Usage: bench_alloc [seconds] [threads]
- */
 #include "core/tcalloc.h"
 
 #include <pthread.h>
@@ -25,7 +13,6 @@ static double now_s(void) {
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-/* Deterministic xorshift so a failure reproduces from the same seed. */
 static uint64_t xs(uint64_t *s) {
     uint64_t x = *s;
     x ^= x << 13;
@@ -34,7 +21,6 @@ static uint64_t xs(uint64_t *s) {
     return (*s = x);
 }
 
-/* Byte pattern keyed by (tag,size) so a block's contents are self-describing. */
 static void fill(unsigned char *p, size_t n, uint64_t tag) {
     for (size_t i = 0; i < n; i++) p[i] = (unsigned char)(tag + i * 131u);
 }
@@ -46,7 +32,6 @@ static int check(const unsigned char *p, size_t n, uint64_t tag) {
 
 #define SLOTS 4096
 
-/* Random malloc/realloc/free churn with per-slot checksums. Returns 0 on OK. */
 static int stress(uint64_t seed, int iters) {
     struct { unsigned char *p; size_t n; uint64_t tag; } slot[SLOTS];
     memset(slot, 0, sizeof(slot));
@@ -55,7 +40,6 @@ static int stress(uint64_t seed, int iters) {
     for (int it = 0; it < iters; it++) {
         uint32_t i = (uint32_t)(xs(&s) % SLOTS);
         uint32_t op = (uint32_t)(xs(&s) % 10);
-        /* Bias sizes small (DB reality) but include large (mmap) occasionally. */
         size_t sz = (xs(&s) % 100 < 98) ? (1 + xs(&s) % 4096)
                                         : (65536 + xs(&s) % (128 * 1024));
 
@@ -64,14 +48,14 @@ static int stress(uint64_t seed, int iters) {
             return 1;
         }
 
-        if (op < 4) { /* alloc / replace */
+        if (op < 4) {
             gv_tc_free(slot[i].p);
             uint64_t tag = xs(&s);
             unsigned char *p = (unsigned char *)gv_tc_malloc(sz);
             if (!p) { fprintf(stderr, "stress: malloc(%zu) failed\n", sz); return 1; }
             fill(p, sz, tag);
             slot[i] = (typeof(slot[i])){p, sz, tag};
-        } else if (op < 7) { /* realloc (grow or shrink), preserving overlap */
+        } else if (op < 7) {
             unsigned char *p = (unsigned char *)gv_tc_realloc(slot[i].p, sz);
             if (!p) { fprintf(stderr, "stress: realloc(%zu) failed\n", sz); return 1; }
             size_t keep = slot[i].p ? (slot[i].n < sz ? slot[i].n : sz) : 0;
@@ -82,7 +66,7 @@ static int stress(uint64_t seed, int iters) {
             uint64_t tag = xs(&s);
             fill(p, sz, tag);
             slot[i] = (typeof(slot[i])){p, sz, tag};
-        } else { /* free */
+        } else {
             gv_tc_free(slot[i].p);
             slot[i] = (typeof(slot[i])){0, 0, 0};
         }
@@ -104,14 +88,11 @@ static void *stress_thread(void *a) {
     return NULL;
 }
 
-/* ---- throughput ---------------------------------------------------------- */
-
 struct bench_arg { int use_libc; double secs; uint64_t ops; };
 
 #define RING_SMALL 256
 #define RING_WIDE  8192
 
-/* Small live set: fits inside glibc's per-bin tcache, so both stay lock-free. */
 static void *churn_small(void *a) {
     struct bench_arg *b = (struct bench_arg *)a;
     void *ring[RING_SMALL];
@@ -134,9 +115,6 @@ static void *churn_small(void *a) {
     return NULL;
 }
 
-/* Wide live set (DB-like: many live same-size objects churned under load). This
- * overflows glibc's small per-bin tcache into the locked arena, which is the
- * regime the slab cache's deep per-thread free lists are built for. */
 static void *churn_wide(void *a) {
     struct bench_arg *b = (struct bench_arg *)a;
     void **ring = (void **)calloc(RING_WIDE, sizeof(void *));
@@ -170,12 +148,10 @@ static double run_pool(int use_libc, double secs, int threads, void *(*fn)(void 
     uint64_t total = 0;
     for (int i = 0; i < threads; i++) { pthread_join(th[i], NULL); total += args[i].ops; }
     double dt = now_s() - t0;
-    return (double)total / dt / 1e6; /* Mops/s */
+    return (double)total / dt / 1e6;
 }
 
 int main(int argc, char **argv) {
-    /* Force the slab allocator on for this process so the benchmark always
-     * exercises the custom path regardless of the compiled-in default. */
     gv_tc_set_enabled(1);
 
     double secs = argc > 1 ? atof(argv[1]) : 1.0;

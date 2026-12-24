@@ -16,7 +16,7 @@
 #define GV_GEO_EARTH_RADIUS_KM  6371.0
 #define GV_GEO_DEG_TO_RAD       (M_PI / 180.0)
 #define GV_GEO_HASH_BUCKETS     65536
-#define GV_GEO_GRID_SCALE       100   /* ~1 km granularity at equator */
+#define GV_GEO_GRID_SCALE       100
 
 typedef struct GV_GeoEntry {
     size_t              point_index;
@@ -210,7 +210,7 @@ int geo_update(GV_GeoIndex *index, size_t point_index, double lat, double lng)
     if (rc != 0) {
         return -1;
     }
-    return found ? 0 : 1; /* 1 = was a fresh insert, not an update */
+    return found ? 0 : 1;
 }
 
 int geo_remove(GV_GeoIndex *index, size_t point_index)

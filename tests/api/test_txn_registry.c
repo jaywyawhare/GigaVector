@@ -1,4 +1,3 @@
-/* Server-side transaction registry: token lifecycle, staging, commit/rollback. */
 #include <stdio.h>
 #include <string.h>
 
@@ -20,7 +19,6 @@ int main(void) {
     ASSERT(reg != NULL, "create registry");
     ASSERT(txn_registry_count(reg) == 0, "registry starts empty");
 
-    /* Begin -> token maps to a live txn we can stage into. */
     char tok1[GV_TXN_TOKEN_SIZE];
     ASSERT(txn_registry_begin(reg, db, tok1, sizeof(tok1)) == 0, "begin txn 1");
     ASSERT(strlen(tok1) == 32, "token is 32 hex chars");
@@ -32,12 +30,10 @@ int main(void) {
     ASSERT(db_txn_add_vector(t1, v, D) == 0, "stage an insert into the txn");
     txn_registry_put(reg, tok1);
 
-    /* Unknown token lookups/ops. */
     ASSERT(txn_registry_get(reg, "deadbeef") == NULL, "unknown token -> NULL");
     ASSERT(txn_registry_commit(reg, "deadbeef") == -2, "commit unknown -> -2");
     ASSERT(txn_registry_rollback(reg, "deadbeef") == -2, "rollback unknown -> -2");
 
-    /* Commit removes the entry and makes the data visible. */
     ASSERT(txn_registry_commit(reg, tok1) == GV_TXN_OK, "commit txn 1");
     ASSERT(txn_registry_count(reg) == 0, "entry removed after commit");
     ASSERT(txn_registry_get(reg, tok1) == NULL, "token invalid after commit");
@@ -48,7 +44,6 @@ int main(void) {
         gv_search_results_free(r, (size_t)(n > 0 ? n : 0));
     }
 
-    /* Rollback discards staged work. */
     char tok2[GV_TXN_TOKEN_SIZE];
     ASSERT(txn_registry_begin(reg, db, tok2, sizeof(tok2)) == 0, "begin txn 2");
     GV_DBTxn *t2 = txn_registry_get(reg, tok2);
@@ -60,19 +55,16 @@ int main(void) {
     {
         GV_SearchResult r[4];
         int n = db_search(db, v2, 4, r, GV_DISTANCE_EUCLIDEAN);
-        /* only the committed vector exists; rolled-back insert is absent */
         ASSERT(n == 1, "rolled-back insert not visible");
         gv_search_results_free(r, (size_t)(n > 0 ? n : 0));
     }
 
-    /* Tokens are distinct across begins. */
     char ta[GV_TXN_TOKEN_SIZE], tb[GV_TXN_TOKEN_SIZE];
     ASSERT(txn_registry_begin(reg, db, ta, sizeof(ta)) == 0, "begin a");
     ASSERT(txn_registry_begin(reg, db, tb, sizeof(tb)) == 0, "begin b");
     ASSERT(strcmp(ta, tb) != 0, "distinct tokens");
     ASSERT(txn_registry_count(reg) == 2, "two open txns");
 
-    /* Destroy rolls back the two still-open transactions (no leak/crash). */
     txn_registry_destroy(reg);
 
     {

@@ -48,7 +48,6 @@ static void test_html(void) {
     ASSERT(contains(out, "Price < 100 & rising A"), "lt/numeric entities decoded");
     ASSERT(!contains(out, "color:red"), "style content removed");
     ASSERT(!contains(out, "var a"), "script content removed");
-    /* note: a literal '<' legitimately appears via the decoded &lt; entity */
     ASSERT(!contains(out, "<b>") && !contains(out, "</") && !contains(out, "<p>"),
            "no residual markup tags");
     gv_free(out);
@@ -74,7 +73,6 @@ static void test_markdown(void) {
 }
 
 static void test_pdf_uncompressed(void) {
-    /* Minimal PDF with an uncompressed content stream using Tj and TJ. */
     const char *pdf =
         "%PDF-1.4\n"
         "4 0 obj\n<< /Length 60 >>\nstream\n"

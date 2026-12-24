@@ -4,8 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "core/types.h"       /* GV_SearchResult */
-#include "search/distance.h"  /* GV_DistanceType */
+#include "core/types.h"
+#include "search/distance.h"
 
 #ifdef __cplusplus
 extern "C" {

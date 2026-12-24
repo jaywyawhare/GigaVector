@@ -8,16 +8,12 @@
 #include <string.h>
 
 struct GV_GAContext {
-    uint64_t *ids;      /* N node ids, ids[i] at dense index i */
+    uint64_t *ids;
     size_t    N;
-    /* open-addressing id -> index map */
     uint64_t *key;
     size_t   *val;
     uint8_t  *occ;
     size_t    cap;
-    /* Pinned snapshot: the graph read lock is held from build until free, so
-     * every algorithm running on this context sees one consistent snapshot
-     * and cannot race concurrent writers (they block until gv_ga_free). */
     GV_GraphDB *g;
     int        pinned;
 };
@@ -33,11 +29,11 @@ GV_GAContext *gv_ga_build(const GV_GraphDB *g) {
 
     graph_read_lock(g);
     size_t N = graph_node_count(g);
-    ctx->g = (GV_GraphDB *)g; /* pinned read-only view; cast documents lock-only use */
+    ctx->g = (GV_GraphDB *)g;
     ctx->pinned = 1;
 
     ctx->N = N;
-    if (N == 0) return ctx;  /* valid empty context (lock still released at free) */
+    if (N == 0) return ctx;
 
     ctx->ids = (uint64_t *)gv_alloc(N * sizeof(uint64_t));
     if (!ctx->ids) { gv_ga_free(ctx); return NULL; }

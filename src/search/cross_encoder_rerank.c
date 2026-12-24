@@ -59,8 +59,6 @@ static int find_term(const CETerm *terms, size_t count, const char *token, size_
     return -1;
 }
 
-/* ── Public API ────────────────────────────────────────────────────────── */
-
 GV_CrossEncoder *cross_encoder_create(const char *model_path, size_t max_seq_len) {
     GV_CrossEncoder *ce = (GV_CrossEncoder *)gv_calloc(1, sizeof(GV_CrossEncoder));
     if (!ce) return NULL;
@@ -81,7 +79,6 @@ GV_CrossEncoder *cross_encoder_create(const char *model_path, size_t max_seq_len
         }
     }
 
-    /* Fallback mode: no ONNX model available */
     ce->model = NULL;
     ce->using_fallback = 1;
     return ce;

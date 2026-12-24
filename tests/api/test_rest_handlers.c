@@ -34,7 +34,7 @@ static int init_test_db_path(void) {
 static GV_HandlerContext create_test_ctx(GV_Database *db, GV_ServerConfig *scfg) {
     server_config_init(scfg);
     GV_HandlerContext ctx;
-    memset(&ctx, 0, sizeof(ctx));   /* kg/graph/txn_registry default to NULL */
+    memset(&ctx, 0, sizeof(ctx));
     ctx.db = db;
     ctx.config = scfg;
     return ctx;
@@ -275,7 +275,6 @@ static int test_handle_metrics(void) {
     ASSERT(resp->body != NULL, "metrics body should not be NULL");
     ASSERT(resp->content_type != NULL && strstr(resp->content_type, "text/plain") != NULL,
            "metrics content-type is Prometheus text");
-    /* Prometheus exposition: HELP/TYPE lines + sample values present. */
     ASSERT(strstr(resp->body, "# TYPE gigavector_vectors gauge") != NULL, "vectors TYPE line");
     ASSERT(strstr(resp->body, "gigavector_vectors 2") != NULL, "vectors gauge value");
     ASSERT(strstr(resp->body, "gigavector_dimension 4") != NULL, "dimension gauge value");
@@ -400,13 +399,11 @@ static int test_route_get_metrics(void) {
 }
 
 static int test_request_is_mutation(void) {
-    /* Reads */
     ASSERT(rest_request_is_mutation("/stats", GV_HTTP_GET) == 0, "GET is read");
     ASSERT(rest_request_is_mutation("/vectors/1", GV_HTTP_GET) == 0, "GET vector is read");
     ASSERT(rest_request_is_mutation("/search", GV_HTTP_POST) == 0, "POST /search is read");
     ASSERT(rest_request_is_mutation("/search/range", GV_HTTP_POST) == 0, "POST /search/range is read");
     ASSERT(rest_request_is_mutation("/search/batch", GV_HTTP_POST) == 0, "POST /search/batch is read");
-    /* Mutations */
     ASSERT(rest_request_is_mutation("/vectors", GV_HTTP_POST) == 1, "POST /vectors is mutation");
     ASSERT(rest_request_is_mutation("/vectors/1", GV_HTTP_PUT) == 1, "PUT is mutation");
     ASSERT(rest_request_is_mutation("/vectors/1", GV_HTTP_DELETE) == 1, "DELETE is mutation");
@@ -426,7 +423,6 @@ static int test_read_only_mode(void) {
     GV_HandlerContext ctx = create_test_ctx(db, &scfg);
     scfg.read_only = 1;
 
-    /* A read still works. */
     GV_HttpRequest read_req = {
         .method = GV_HTTP_GET, .url = "/stats", .query_string = NULL,
         .body = NULL, .body_length = 0, .content_type = NULL, .authorization = NULL
@@ -435,7 +431,6 @@ static int test_read_only_mode(void) {
     ASSERT(rr != NULL && rr->status == GV_HTTP_200_OK, "read allowed in read-only mode");
     rest_response_free(rr);
 
-    /* A write is rejected with 403. */
     GV_HttpRequest write_req = {
         .method = GV_HTTP_POST, .url = "/vectors", .query_string = NULL,
         .body = "{\"data\":[1,0,0,0]}", .body_length = 18,
@@ -446,7 +441,6 @@ static int test_read_only_mode(void) {
     ASSERT(strstr(wr->body, "read_only") != NULL, "403 body names read_only");
     rest_response_free(wr);
 
-    /* POST /search is a read and still allowed. */
     GV_HttpRequest search_req = {
         .method = GV_HTTP_POST, .url = "/search", .query_string = NULL,
         .body = "{\"query\":[1,0,0,0],\"k\":1}", .body_length = 25,
@@ -461,7 +455,6 @@ static int test_read_only_mode(void) {
     return 0;
 }
 
-/* Extract the 32-hex txn_id value from a {"txn_id":"..."} JSON body. */
 static int extract_txn_id(const char *body, char *out, size_t out_sz) {
     const char *p = strstr(body, "\"txn_id\"");
     if (!p) return -1;
@@ -469,7 +462,7 @@ static int extract_txn_id(const char *body, char *out, size_t out_sz) {
     if (!p) return -1;
     p = strchr(p, '"');
     if (!p) return -1;
-    p++;                                  /* first char of value */
+    p++;
     const char *e = strchr(p, '"');
     if (!e || (size_t)(e - p) >= out_sz) return -1;
     memcpy(out, p, (size_t)(e - p));
@@ -488,7 +481,6 @@ static int test_txn_endpoints(void) {
     ASSERT(reg != NULL, "create registry");
     ctx.txn_registry = reg;
 
-    /* BEGIN -> 200 + txn_id */
     GV_HttpRequest begin_req = {
         .method = GV_HTTP_POST, .url = "/txn/begin", .query_string = NULL,
         .body = NULL, .body_length = 0, .content_type = NULL, .authorization = NULL
@@ -500,7 +492,6 @@ static int test_txn_endpoints(void) {
     rest_response_free(br);
     ASSERT(txn_registry_count(reg) == 1, "one open txn after begin");
 
-    /* COMMIT with that id -> 200 */
     char cbody[128];
     snprintf(cbody, sizeof(cbody), "{\"txn_id\":\"%s\"}", tid);
     GV_HttpRequest commit_req = {
@@ -514,7 +505,6 @@ static int test_txn_endpoints(void) {
     rest_response_free(cr);
     ASSERT(txn_registry_count(reg) == 0, "no open txns after commit");
 
-    /* COMMIT unknown id -> 404 */
     const char *unknown = "{\"txn_id\":\"00000000000000000000000000000000\"}";
     GV_HttpRequest unk_req = {
         .method = GV_HTTP_POST, .url = "/txn/commit", .query_string = NULL,
@@ -525,7 +515,6 @@ static int test_txn_endpoints(void) {
     ASSERT(ur != NULL && ur->status == GV_HTTP_404_NOT_FOUND, "commit unknown -> 404");
     rest_response_free(ur);
 
-    /* COMMIT with no body -> 400 */
     GV_HttpRequest nobody = {
         .method = GV_HTTP_POST, .url = "/txn/commit", .query_string = NULL,
         .body = NULL, .body_length = 0, .content_type = NULL, .authorization = NULL
@@ -534,7 +523,6 @@ static int test_txn_endpoints(void) {
     ASSERT(nr != NULL && nr->status == GV_HTTP_400_BAD_REQUEST, "commit without txn_id -> 400");
     rest_response_free(nr);
 
-    /* ROLLBACK a fresh txn -> 200 */
     GV_HttpResponse *br2 = rest_route(&ctx, &begin_req);
     char tid2[64] = {0};
     ASSERT(extract_txn_id(br2->body, tid2, sizeof(tid2)) == 0, "second begin txn_id");
@@ -551,8 +539,7 @@ static int test_txn_endpoints(void) {
     rest_response_free(rbr);
     ASSERT(txn_registry_count(reg) == 0, "no open txns after rollback");
 
-    /* With no registry wired, txn endpoints report 503. */
-    GV_HandlerContext ctx_no = create_test_ctx(db, &scfg);  /* txn_registry defaults to NULL */
+    GV_HandlerContext ctx_no = create_test_ctx(db, &scfg);
     ctx_no.txn_registry = NULL;
     GV_HttpResponse *sr = rest_route(&ctx_no, &begin_req);
     ASSERT(sr != NULL && sr->status == GV_HTTP_503_SERVICE_UNAVAILABLE, "no registry -> 503");
@@ -715,7 +702,6 @@ static int test_route_method_mismatch(void) {
 
     GV_HttpResponse *resp = rest_route(&ctx, &request);
     ASSERT(resp != NULL, "route method mismatch response");
-    /* Should return 404 or 405 depending on router implementation */
     ASSERT(resp->status == GV_HTTP_404_NOT_FOUND ||
            resp->status == GV_HTTP_405_METHOD_NOT_ALLOWED,
            "POST /health should return 404 or 405");

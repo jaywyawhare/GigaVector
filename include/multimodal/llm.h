@@ -20,9 +20,8 @@ extern "C" {
  */
 typedef enum {
     GV_LLM_PROVIDER_OPENAI = 0,
-    GV_LLM_PROVIDER_ANTHROPIC = 1,      /* Internal: not yet tested, API keys unavailable */
+    GV_LLM_PROVIDER_ANTHROPIC = 1,
     GV_LLM_PROVIDER_GOOGLE = 2,
-    /* GV_LLM_PROVIDER_AZURE_OPENAI removed - use CUSTOM with Azure endpoint instead */
     GV_LLM_PROVIDER_CUSTOM = 3
 } GV_LLMProvider;
 

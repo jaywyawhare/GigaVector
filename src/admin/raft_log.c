@@ -1,22 +1,7 @@
-/*
- * Crash-safe on-disk Raft log (see raft_log.h).
- *
- * File format: a sequence of records, each a 1-byte tag followed by a payload,
- * little-endian. Current records end with a CRC32 over tag + payload:
- *   META   tag=0x10 : term(u64) voted_for(i32)                     crc(u32)
- *   ENTRY  tag=0x11 : index(u64) term(u64) len(u64) data[len]      crc(u32)
- *   TRUNC  tag=0x12 : keep_upto(u64)                               crc(u32)
- *   COMMIT tag=0x13 : commit_index(u64)                            crc(u32)
- *   SNAP   tag=0x14 : index(u64) term(u64) len(u64) data[len]      crc(u32)
- * Legacy CRC-less records (META=0, ENTRY=1, TRUNC=2) are still read.
- * open() replays records to rebuild the in-memory state, then rewrites the file
- * compacted (META + SNAP + COMMIT + live entries) so it does not grow without bound.
- */
-
 #include "admin/raft_log.h"
 #include "core/memory.h"
 #include "core/utils.h"
-#include "core/compat.h"   /* gv_rename_replace (Windows-safe atomic replace) */
+#include "core/compat.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +16,7 @@
 
 struct GV_RaftLog {
     char         *path;
-    FILE         *fp;         /* append handle */
+    FILE         *fp;
     uint64_t      term;
     int           voted_for;
     uint64_t      commit;
@@ -42,7 +27,7 @@ struct GV_RaftLog {
     GV_RaftEntry *entries;
     size_t        count;
     size_t        cap;
-    int           failed;     /* a durable write failed; reject further writes */
+    int           failed;
     int           released;
 };
 
@@ -51,8 +36,6 @@ enum {
     REC_META = 0x10, REC_ENTRY = 0x11, REC_TRUNC = 0x12, REC_COMMIT = 0x13, REC_SNAP = 0x14
 };
 
-/* Reject an absurd entry length read from a (possibly corrupt) log file before
- * allocating for it. */
 #define RAFT_LOG_MAX_ENTRY (64u * 1024u * 1024u)
 
 static void put_u64(uint8_t *b, uint64_t v) { for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (8 * i)); }
@@ -304,10 +287,6 @@ GV_RaftLog *raft_log_open(const char *path) {
 
 void raft_log_close(GV_RaftLog *log) { free_log(log); }
 
-/* Durability ordering: persist the record (write + fsync) BEFORE mutating the
- * in-memory state, so a failed write never leaves memory and disk disagreeing.
- * Any write failure latches `failed`, after which every write is rejected (the
- * on-disk tail may be torn and must not be appended past). */
 int raft_log_set_meta(GV_RaftLog *log, uint64_t term, int voted_for) {
     if (!log || log->failed) return -1;
     if (write_meta(log->fp, term, voted_for) != 0 || sync_file(log->fp) != 0) {

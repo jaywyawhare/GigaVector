@@ -1,15 +1,3 @@
-/*
- * CBMC harness: posting-segment decoding
- * (src/storage/posting_list.c, multimodal/metadata_index.c, payload_index.c).
- *
- * `posting_segment_parse_buffer` reads length-prefixed on-disk segments. It is
- * already driven by tests/fuzz/fuzz_posting_segment.c over a corpus; this feeds
- * it a fully nondeterministic buffer so the bound covers EVERY input, not the
- * ones the fuzzer happened to reach. Same entry point, stronger quantifier.
-  *
- * CBMC-SOURCES: src/storage/posting_list.c specs/cbmc/cbmc_alloc_stub.c
- * CBMC-UNWIND: 10
-*/
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -52,9 +40,6 @@ int main(void) {
     uint8_t buf[BUF_BOUND];
     for (size_t i = 0; i < BUF_BOUND; i++) buf[i] = nondet_uchar();
 
-    /* Contract: for ANY byte string the parser either reports an error or
-     * consumes it safely. There is no functional postcondition -- the assertion
-     * is CBMC's own --bounds-check / --pointer-check over the whole call. */
     (void)posting_segment_parse_buffer(buf, len, MAX_DIM, noop_visit, NULL);
     (void)posting_segment_parse_buffer(buf, len, 0, noop_visit, NULL);
     return 0;

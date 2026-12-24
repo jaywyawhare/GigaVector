@@ -15,7 +15,7 @@
 #include "multimodal/llm.h"
 #include "features/json.h"
 
-#define MAX_RESPONSE_SIZE (1024 * 1024)  // 1MB max response
+#define MAX_RESPONSE_SIZE (1024 * 1024)
 #define DEFAULT_TIMEOUT 30
 #define MAX_ERROR_MESSAGE 512
 
@@ -54,24 +54,19 @@ static int validate_api_key(const char *api_key, GV_LLMProvider provider) {
     
     switch (provider) {
         case GV_LLM_PROVIDER_OPENAI:
-            // OpenAI keys start with "sk-"
             return (strncmp(api_key, "sk-", 3) == 0);
         case GV_LLM_PROVIDER_ANTHROPIC:
-            // Anthropic keys start with "sk-ant-"
             return (strncmp(api_key, "sk-ant-", 7) == 0);
         case GV_LLM_PROVIDER_GOOGLE:
-            // Google API keys are typically 39+ characters and may start with AIza
             return (strlen(api_key) >= 20);
         case GV_LLM_PROVIDER_CUSTOM:
         default:
-            // For custom providers, just check minimum length
             return (strlen(api_key) >= 10);
     }
 }
 
 static int validate_url(const char *url) {
     if (url == NULL) return 0;
-    // Basic URL validation: must start with http:// or https://
     return (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0);
 }
 
@@ -270,8 +265,6 @@ static int parse_openai_response(const char *response_json, GV_LLMResponse *out)
         return -1;
     }
 
-    // OpenAI format: {"choices": [{"message": {"content": "..."}}]}
-    // Navigate to choices[0].message.content
     const char *content = gv_json_get_string_path(root, "choices.0.message.content");
     if (content == NULL) {
         gv_json_free(root);
@@ -345,8 +338,6 @@ static int parse_gemini_response(const char *response_json, GV_LLMResponse *out)
         return -1;
     }
 
-    // Gemini format: {"candidates": [{"content": {"parts": [{"text": "..."}]}}]}
-    // Navigate to candidates[0].content.parts[0].text
     const char *content = gv_json_get_string_path(root, "candidates.0.content.parts.0.text");
     if (content == NULL) {
         gv_json_free(root);
@@ -417,15 +408,12 @@ static int parse_anthropic_response(const char *response_json, GV_LLMResponse *o
         return -1;
     }
 
-    // Anthropic format: {"content": [{"type": "text", "text": "..."}]}
-    // Navigate to content[0].text
     GV_JsonValue *content_array = gv_json_object_get(root, "content");
     if (content_array == NULL || !gv_json_is_array(content_array)) {
         gv_json_free(root);
         return -1;
     }
 
-    // Find first text block in the content array
     const char *text_content = NULL;
     size_t array_len = gv_json_array_length(content_array);
     for (size_t i = 0; i < array_len; i++) {
@@ -543,7 +531,6 @@ GV_LLM *llm_create(const GV_LLMConfig *config) {
         return NULL;
     }
 
-    // Custom provider requires base_url
     if (config->provider == GV_LLM_PROVIDER_CUSTOM && config->base_url == NULL) {
         return NULL;
     }
@@ -570,7 +557,6 @@ GV_LLM *llm_create(const GV_LLMConfig *config) {
     if (config->custom_prompt)
         ok &= (llm->config.custom_prompt = gv_dup_cstr(config->custom_prompt)) != NULL;
 
-    /* No HTTP transport means the service can never issue a request. */
     if (!ok || !gv_http_available()) {
         llm_destroy(llm);
         return NULL;
@@ -611,7 +597,6 @@ char *llm_build_request_json(const GV_LLMConfig *config, const GV_LLMMessage *me
 
 int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t message_count,
                               const char *response_format, GV_LLMResponse *response) {
-    /* response_format: "json_object" for JSON mode (supported by all providers) */
     if (llm == NULL) {
         return GV_LLM_ERROR_NULL_POINTER;
     }
@@ -668,8 +653,6 @@ int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t mes
         }
             
         case GV_LLM_PROVIDER_CUSTOM:
-            // Custom providers default to OpenAI-compatible endpoint
-            // For custom, try OpenAI format first (most common)
             request_json = build_openai_request(&llm->config, messages, message_count, response_format);
             url = llm->config.base_url ? llm->config.base_url : "http://localhost:8000/v1/chat/completions";
             auth_header = "Authorization: Bearer ";
@@ -691,7 +674,7 @@ int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t mes
         return GV_LLM_ERROR_INVALID_API_KEY;
     }
 
-    char auth_buf[1024];  // Increased size for longer API keys
+    char auth_buf[1024];
     snprintf(auth_buf, sizeof(auth_buf), "%s%s", auth_header, llm->config.api_key);
 
     const char *headers[3];
@@ -756,7 +739,6 @@ int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t mes
     switch (llm->config.provider) {
         case GV_LLM_PROVIDER_OPENAI:
         case GV_LLM_PROVIDER_CUSTOM:
-            // OpenAI and custom providers use OpenAI-compatible format
             parse_result = parse_openai_response(resp.body, response);
             break;
         case GV_LLM_PROVIDER_ANTHROPIC:

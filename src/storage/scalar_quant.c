@@ -215,11 +215,6 @@ int scalar_dequantize(const GV_ScalarQuantVector *sqv, float *output) {
     return 0;
 }
 
-/* Reusable per-thread dequantization scratch. scalar_quant_distance runs once
- * per candidate during IVFSQ8 search (hundreds per query); a malloc/free pair
- * each time was ~400 allocations per query. A pthread key frees the buffer on
- * thread exit, so it stays leak-clean under ASan/valgrind including worker
- * threads. */
 typedef struct { float *buf; size_t cap; } SQScratch;
 static pthread_key_t sq_scratch_key;
 static pthread_once_t sq_scratch_once = PTHREAD_ONCE_INIT;

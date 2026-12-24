@@ -1,7 +1,3 @@
-/* Multi-device (multi-GPU) context: query fan-out across N contexts must
- * return results identical to a single-context batch search. On a CPU-only
- * build the contexts fall back to CPU but the batch is still partitioned and
- * run in parallel, so the correctness contract is the same. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,13 +21,12 @@ static int test_multi_create_destroy(void) {
     ASSERT(gpu_multi_device_count(m) == 3, "device count should equal requested 3");
     gpu_multi_destroy(m);
 
-    /* 0 clamps up to 1; NULL base_config uses defaults. */
     m = gpu_multi_create(NULL, 0);
     ASSERT(m != NULL, "gpu_multi_create(NULL, 0) should succeed");
     ASSERT(gpu_multi_device_count(m) == 1, "0 devices clamps to 1");
     gpu_multi_destroy(m);
 
-    gpu_multi_destroy(NULL); /* must not crash */
+    gpu_multi_destroy(NULL);
     ASSERT(gpu_multi_device_count(NULL) == 0, "device count of NULL is 0");
     return 0;
 }
@@ -54,7 +49,6 @@ static int test_multi_matches_single(void) {
     GV_GPUConfig cfg;
     gpu_config_init(&cfg);
 
-    /* Reference: single context over the whole batch. */
     GV_GPUContext *single = gpu_create(&cfg);
     ASSERT(single != NULL, "create single context");
     size_t s_idx[NQ * K];
@@ -63,8 +57,6 @@ static int test_multi_matches_single(void) {
            "single-context batch search");
     gpu_destroy(single);
 
-    /* Multi-context fan-out (more devices than some shards exercise the
-     * uneven-split path: 7 queries over 4 contexts -> 2,2,2,1). */
     GV_GPUMultiContext *m = gpu_multi_create(&cfg, 4);
     ASSERT(m != NULL, "create multi context");
     size_t m_idx[NQ * K];
@@ -77,7 +69,6 @@ static int test_multi_matches_single(void) {
         ASSERT(m_idx[i] == s_idx[i], "multi indices match single");
     }
 
-    /* Invalid-argument contract. */
     GV_GPUMultiContext *m2 = gpu_multi_create(&cfg, 2);
     ASSERT(m2 != NULL, "create multi context for arg checks");
     ASSERT(gpu_multi_batch_search(NULL, db, &queries[0][0], NQ, K, m_idx, m_dist) == -1,

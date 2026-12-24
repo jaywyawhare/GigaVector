@@ -41,7 +41,6 @@ static int test_typed_int(void) {
     ASSERT(rc == 0, "get_int should succeed");
     ASSERT(out == 42, "int value should be 42");
 
-    /* get_float on int may coerce (implementation-defined) */
     double fout = 0.0;
     rc = typed_get_float(&val, &fout);
     ASSERT(rc == 0 || rc == -1, "get_float on int type should return 0 (coerce) or -1 (strict)");

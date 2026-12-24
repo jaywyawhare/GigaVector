@@ -1,7 +1,3 @@
-/* Pinned-snapshot analytics: an algorithm running on a GV_GAContext must see
- * one consistent snapshot while another thread mutates the graph - no data
- * races (TSAN), no torn traversals. Writers simply block until the context is
- * released. Run this test under -fsanitize=thread to verify. */
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
@@ -15,11 +11,11 @@ static int failures = 0;
                           else printf("ok: %s\n", m); } while (0)
 
 static GV_GraphDB *g;
-static int stop_writers = 0;  /* accessed with __atomic builtins */
+static int stop_writers = 0;
 
 static void *writer(void *arg) {
     (void)arg;
-    uint64_t prev = 0; /* anchor */
+    uint64_t prev = 0;
     uint64_t ids[4];
     while (!__atomic_load_n(&stop_writers, __ATOMIC_ACQUIRE)) {
         for (int i = 0; i < 4; i++) ids[i] = graph_add_node(g, "W");
@@ -47,7 +43,6 @@ static void *analyst(void *arg) {
 int main(void) {
     g = graph_create(NULL);
     ASSERT(g, "create");
-    /* seed: two dense groups so algorithms have real work */
     uint64_t a[6], b[6];
     for (int i = 0; i < 6; i++) a[i] = graph_add_node(g, "A");
     for (int i = 0; i < 6; i++) b[i] = graph_add_node(g, "B");

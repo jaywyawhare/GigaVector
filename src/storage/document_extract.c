@@ -44,8 +44,6 @@ static void tb_put(TextBuf *t, const char *s, size_t n) {
     t->len += n;
 }
 
-/* Append a space unless the buffer already ends with whitespace (collapses
-   runs of inter-token whitespace that formatting would otherwise introduce). */
 static void tb_sep(TextBuf *t) {
     if (t->len == 0) return;
     char last = t->buf[t->len - 1];
@@ -56,7 +54,7 @@ static void tb_sep(TextBuf *t) {
 static char *tb_finish(TextBuf *t) {
     if (t->oom) { gv_free(t->buf); return NULL; }
     if (tb_reserve(t, 0) != 0) { gv_free(t->buf); return NULL; }
-    if (!t->buf) { /* empty document -> empty string */
+    if (!t->buf) {
         t->buf = (char *)gv_alloc(1);
         if (!t->buf) return NULL;
     }
@@ -85,7 +83,6 @@ GV_DocFormat gv_doc_format_from_extension(const char *path) {
 
 static GV_DocFormat sniff_format(const char *data, size_t len) {
     if (len >= 5 && memcmp(data, "%PDF-", 5) == 0) return GV_DOC_FORMAT_PDF;
-    /* A leading '<' that opens an html/doctype tag -> HTML. */
     for (size_t i = 0; i < len && i < 256; i++) {
         unsigned char c = (unsigned char)data[i];
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
@@ -110,8 +107,6 @@ static char *extract_text(const char *data, size_t len) {
 }
 
 
-/* Decode a single entity starting at s[*i] == '&'. Writes decoded bytes to t,
-   advances *i past the entity (including ';'). Falls back to emitting '&'. */
 static void decode_entity(TextBuf *t, const char *s, size_t len, size_t *i) {
     size_t start = *i + 1;
     size_t j = start;
@@ -155,7 +150,6 @@ static void decode_entity(TextBuf *t, const char *s, size_t len, size_t *i) {
     *i = j + 1;
 }
 
-/* Case-insensitive match of s[i..] against a lowercase literal. */
 static int ci_match(const char *s, size_t len, size_t i, const char *lit) {
     size_t n = strlen(lit);
     if (i + n > len) return 0;
@@ -175,7 +169,6 @@ static char *extract_html(const char *s, size_t len) {
                 i = (i + 3 <= len) ? i + 3 : len;
                 continue;
             }
-            /* script/style: skip through the matching close tag. */
             const char *skip_close = NULL;
             if (ci_match(s, len, i, "<script")) skip_close = "</script";
             else if (ci_match(s, len, i, "<style")) skip_close = "</style";
@@ -187,7 +180,6 @@ static char *extract_html(const char *s, size_t len) {
                 tb_sep(&t);
                 continue;
             }
-            /* Block-level tags act as separators (word boundaries / newlines). */
             int is_break = ci_match(s, len, i, "<p") || ci_match(s, len, i, "</p") ||
                            ci_match(s, len, i, "<br") || ci_match(s, len, i, "<div") ||
                            ci_match(s, len, i, "</div") || ci_match(s, len, i, "<li") ||
@@ -218,7 +210,6 @@ static char *extract_markdown(const char *s, size_t len) {
         while (le < len && s[le] != '\n') le++;
         size_t line_len = le - ls;
 
-        /* fenced code block toggles on ``` or ~~~ */
         size_t p = ls;
         while (p < le && (s[p] == ' ' || s[p] == '\t')) p++;
         if (line_len - (p - ls) >= 3 &&
@@ -235,27 +226,23 @@ static char *extract_markdown(const char *s, size_t len) {
             continue;
         }
 
-        /* strip leading blockquote '>' , list markers and ATX heading '#' */
         while (p < le && (s[p] == '>' || s[p] == ' ' || s[p] == '\t')) p++;
         while (p < le && s[p] == '#') p++;
         if (p < le && (s[p] == ' ')) p++;
         if (p + 1 < le && (s[p] == '-' || s[p] == '*' || s[p] == '+') && s[p+1] == ' ') p += 2;
         else {
-            /* ordered list "1. " */
             size_t q = p;
             while (q < le && isdigit((unsigned char)s[q])) q++;
             if (q > p && q + 1 < le && s[q] == '.' && s[q+1] == ' ') p = q + 2;
         }
 
-        /* inline pass: drop emphasis/backticks, unwrap links/images */
         size_t k = p;
         while (k < le) {
             char c = s[k];
             if (c == '\\' && k + 1 < le) { tb_putc(&t, s[k+1]); k += 2; continue; }
             if (c == '*' || c == '_' || c == '`') { k++; continue; }
-            if (c == '!' && k + 1 < le && s[k+1] == '[') { k++; continue; } /* image -> keep alt */
+            if (c == '!' && k + 1 < le && s[k+1] == '[') { k++; continue; }
             if (c == '[') {
-                /* [text](url) or [text][ref] -> text */
                 size_t tstart = k + 1;
                 size_t tend = tstart;
                 while (tend < le && s[tend] != ']') tend++;
@@ -277,8 +264,6 @@ static char *extract_markdown(const char *s, size_t len) {
 }
 
 
-/* Emit a PDF literal string (already inside the parentheses) with escape
-   handling into t. Returns index just past the closing ')'. */
 static size_t pdf_emit_literal(TextBuf *t, const char *s, size_t len, size_t i) {
     int depth = 1;
     while (i < len && depth > 0) {

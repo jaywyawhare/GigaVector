@@ -23,7 +23,6 @@ ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "lock_ordering.md"
 SRC = ROOT / "src"
 
-# pthread_mutex_lock(&db->wal_mutex) / pthread_rwlock_rdlock(&db->rwlock) / ...
 ACQUIRE = re.compile(
     r"\bpthread_(?:mutex_lock|mutex_trylock|rwlock_rdlock|rwlock_wrlock|rwlock_tryrdlock|rwlock_trywrlock)"
     r"\s*\(\s*&?\s*(?:\(\s*pthread_\w+_t\s*\*\s*\)\s*&?)?"
@@ -36,7 +35,6 @@ RELEASE = re.compile(
     r"(?:\(\s*\w+\s*\*\s*\)\s*)?"
     r"[\w\[\]\.\-\>\(\) ]*?(\w+)\s*\)"
 )
-# A function definition at column 0: `type name(args) {`
 FUNC_START = re.compile(r"^[A-Za-z_][\w \*]*\b(\w+)\s*\([^;]*\)\s*\{?\s*$")
 
 
@@ -54,7 +52,6 @@ def parse_hierarchy(doc_path):
         if lv:
             current = int(lv.group(1))
             continue
-        # e.g. "  db->txn_mutex        (pthread_mutex_t) - serializes ..."
         name = re.match(r"\s+(?:\w+\s*->\s*)?(\w+)\s+\(", line)
         if name and current is not None:
             levels[name.group(1)] = current
@@ -70,7 +67,6 @@ def iter_functions(path):
         if not m:
             i += 1
             continue
-        # find the opening brace (same line or the next)
         j = i
         if "{" not in lines[i]:
             if i + 1 < n and lines[i + 1].strip() == "{":
@@ -96,7 +92,7 @@ def strip_comments(line):
 def check_file(path, levels):
     violations = []
     for fname, fline, body in iter_functions(path):
-        held = []  # [(lockname, level, lineno)]
+        held = []
         for off, raw in enumerate(body):
             line = strip_comments(raw)
             for m in RELEASE.finditer(line):
@@ -105,7 +101,7 @@ def check_file(path, levels):
             for m in ACQUIRE.finditer(line):
                 name = m.group(1)
                 if name not in levels:
-                    continue  # module-local lock, outside the db hierarchy
+                    continue
                 lvl = levels[name]
                 worse = [h for h in held if h[1] >= lvl]
                 if worse:

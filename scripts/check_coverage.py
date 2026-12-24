@@ -80,14 +80,10 @@ def main() -> int:
             return 2
         for group in groups or []:
             ref = group.get("ref", "-")
-            # A tier reference must resolve to a real artifact.
             if tier == "quint" and not (QUINT_DIR / ref).exists():
                 bad_refs.append(f"quint ref {ref!r} does not exist in specs/quint/")
             if tier.startswith("cbmc") and not (CBMC_DIR / ref).exists():
                 bad_refs.append(f"cbmc ref {ref!r} does not exist in specs/cbmc/")
-            # A cbmc entry may only claim files the harness genuinely executes.
-            # Without this, one harness "covers" a whole family by association
-            # and the coverage number silently inflates.
             if tier.startswith("cbmc") and (CBMC_DIR / ref).exists():
                 exercised = harness_sources(CBMC_DIR / ref)
                 if exercised:
@@ -127,10 +123,6 @@ def main() -> int:
     print(f"\n    {'FORMAL':<9} {formal:>4}  ({100.0*formal/total:5.1f}%)"
           f"   [quint + cbmc]")
 
-    # A harness that exists is not a harness that proved. If the last
-    # `make cbmc` run left results behind, report how much of the cbmc tier is
-    # actually backed by a PROVED outcome -- that is the number that means
-    # "verified", and it is normally lower than the tier size.
     results_path = CBMC_DIR / "results.json"
     if results_path.exists():
         try:

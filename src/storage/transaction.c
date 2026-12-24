@@ -16,8 +16,8 @@ struct GV_DBTxn {
     uint64_t compaction_epoch;  /**< Slot numbering the staged deletes refer to. */
     GV_TxnState state;
     size_t dimension;
-    float **ins_data;  size_t ins_n, ins_cap;   /* staged inserts (owned copies) */
-    size_t *del_idx;   size_t del_n, del_cap;    /* staged deletes (committed SoA indices) */
+    float **ins_data;  size_t ins_n, ins_cap;
+    size_t *del_idx;   size_t del_n, del_cap;
 };
 
 GV_DBTxn *db_begin(GV_Database *db) {
@@ -27,9 +27,6 @@ GV_DBTxn *db_begin(GV_Database *db) {
     t->db = db;
     t->dimension = db->dimension;
     t->state = GV_TXN_ACTIVE;
-    /* Snapshot under the commit lock so we pair cleanly with in-flight commits,
-     * and register this snapshot's read_version so GC never reclaims a version
-     * still visible to us. */
     pthread_mutex_lock(&db->txn_mutex);
     t->read_version = __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST);
     t->compaction_epoch = db_compaction_epoch(db);
@@ -86,9 +83,6 @@ static int txn_is_deleted_locally(const GV_DBTxn *t, size_t idx) {
     return 0;
 }
 
-/* Remove one occurrence of this txn's read_version from the active set. Called
- * from txn_free on every terminal path (commit/rollback/conflict/abort), always
- * without txn_mutex held. */
 static void txn_deregister(GV_DBTxn *t) {
     GV_Database *db = t->db;
     if (!db) return;
@@ -116,18 +110,14 @@ int db_txn_search(GV_DBTxn *t, const float *query, size_t k,
     if (!t || !query || !results || k == 0 || t->state != GV_TXN_ACTIVE) return -1;
     size_t dim = t->dimension;
 
-    /* Committed candidates visible at our snapshot, over-fetched to survive the
-     * local-delete filter. */
     size_t fetch = k + t->del_n + t->ins_n + 8;
     GV_SearchResult *cand = (GV_SearchResult *)gv_calloc(fetch, sizeof(GV_SearchResult));
     if (!cand) return -1;
     int n = db_search_at_version(t->db, query, fetch, cand, metric, t->read_version);
     if (n < 0) { gv_free(cand); return -1; }
 
-    /* Merge: committed (minus our staged deletes) + our staged inserts, by distance. */
     GV_Vector q; q.dimension = dim; q.data = (float *)query; q.metadata = NULL;
     size_t out = 0;
-    /* Simple insertion into results[] kept ascending by distance. */
     #define PUSH(_dist, _id, _vec) do { \
         float d_ = (_dist); \
         if (out < k) { \
@@ -151,7 +141,6 @@ int db_txn_search(GV_DBTxn *t, const float *query, size_t k,
         }
         PUSH(cand[i].distance, cand[i].id, (GV_Vector *)cand[i].vector);
     }
-    /* Staged inserts get a synthetic id (top of the range) so callers can spot them. */
     for (size_t j = 0; j < t->ins_n; j++) {
         GV_Vector v; v.dimension = dim; v.data = t->ins_data[j]; v.metadata = NULL;
         float d = distance(&v, &q, metric);
@@ -303,14 +292,11 @@ uint64_t db_txn_min_active_version(GV_Database *db) {
         if (!have || v < min) { min = v; have = 1; }
     }
     pthread_mutex_unlock(&db->txn_mutex);
-    return have ? min : 0;   /* 0 = no active transactions */
+    return have ? min : 0;
 }
 
 size_t db_txn_gc_auto(GV_Database *db) {
     if (!db || !db_row_store(db)) return 0;
-    /* Compute the safe point atomically: the smallest read_version any live
-     * snapshot holds (so tombstones deleted at <= that version are invisible to
-     * all of them), or commit_version+1 when no transaction is active. */
     pthread_mutex_lock(&db->txn_mutex);
     uint64_t cv = __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST);
     uint64_t min = 0; int have = 0;

@@ -14,12 +14,12 @@ typedef enum {
 } GV_TLSVersion;
 
 typedef struct {
-    const char *cert_file;        /* Path to PEM certificate file */
-    const char *key_file;         /* Path to PEM private key file */
-    const char *ca_file;          /* Optional CA bundle for client verification */
-    GV_TLSVersion min_version;    /* Minimum TLS version (default: TLS 1.2) */
-    const char *cipher_list;      /* Optional cipher suite list (NULL for defaults) */
-    int verify_client;            /* Enable mutual TLS (default: 0) */
+    const char *cert_file;
+    const char *key_file;
+    const char *ca_file;
+    GV_TLSVersion min_version;
+    const char *cipher_list;
+    int verify_client;
 } GV_TLSConfig;
 
 typedef struct GV_TLSContext GV_TLSContext;

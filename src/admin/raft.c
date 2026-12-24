@@ -1,16 +1,3 @@
-/*
- * raft.c - Raft consensus core (leader election + log replication).
- *
- * Transport-agnostic: driven by raft_tick() and raft_step(), emits messages via
- * the send callback. Implements the Raft safety rules - up-to-date vote check,
- * AppendEntries log-consistency check with conflict truncation, commit
- * advancement restricted to current-term entries replicated on a quorum, a
- * leader no-op at the start of every term, per-peer nextIndex/matchIndex
- * pipelining, and log compaction behind a snapshot (InstallSnapshot).
- *
- * See include/admin/raft.h for the API contract.
- */
-
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,13 +10,10 @@ struct GV_Raft {
     int      id;
     int     *peers;
     size_t   n_peers;
-    size_t   majority;      /* votes needed = floor(cluster/2) + 1 */
+    size_t   majority;
 
-    /* Persistent state: current_term/voted_for are flushed via cb.persist, and
-     * each log entry via cb.persist_log (truncations via cb.truncate_log), so a
-     * durable host can reload it all with raft_restore() after a restart. */
     uint64_t current_term;
-    int      voted_for;     /* -1 = none */
+    int      voted_for;
     GV_RaftEntry *log;
     size_t   log_len;
     size_t   log_cap;
@@ -45,7 +29,6 @@ struct GV_Raft {
     size_t   rx_len;
     uint8_t *rx_buf;
 
-    /* Volatile state. */
     GV_RaftRole role;
     int      leader_id;
     uint64_t commit_index;
@@ -61,7 +44,6 @@ struct GV_Raft {
     uint8_t *voted_by;
     int      pre_voting;    /**< Follower probing for term+1 before campaigning. */
 
-    /* Timers (ms). */
     uint32_t election_elapsed;
     uint32_t election_timeout;
     uint32_t heartbeat_elapsed;
@@ -330,11 +312,11 @@ static void become_candidate(GV_Raft *r) {
     r->pre_voting = 0;
     if (persist_state(r, r->current_term + 1, r->id) != 0) return;
     r->role = GV_RAFT_CANDIDATE;
-    r->votes_granted = 1;   /* vote for self */
+    r->votes_granted = 1;
     if (r->voted_by && r->n_peers) memset(r->voted_by, 0, r->n_peers);
     r->leader_id = -1;
     for (size_t i = 0; i < r->n_peers; i++) send_request_vote(r, r->peers[i]);
-    maybe_become_leader(r); /* single-node cluster elects immediately */
+    maybe_become_leader(r);
 }
 
 /** @brief Ask peers whether they would vote for us in term+1 without touching any durable state. */
@@ -758,7 +740,7 @@ int raft_submit_batch(GV_Raft *r, const GV_RaftEntry *cmds, size_t n,
     if (log_sync(r, durable_len) != 0) return -1;
     if (first_index_out) *first_index_out = durable_len + 1;
     for (size_t i = 0; i < r->n_peers; i++) replicate_to(r, (int)i, 0);
-    advance_commit(r); /* single-node clusters commit right away */
+    advance_commit(r);
     return 0;
 }
 

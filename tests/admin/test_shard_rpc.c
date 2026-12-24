@@ -14,15 +14,13 @@
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
-/* Build a 3-shard manager with six vectors so the true nearest neighbours are
- * spread across shards, exactly as in the in-process shard_search test. */
 static GV_ShardManager *make_cluster(GV_Database *db[3]) {
     GV_ShardManager *mgr = shard_manager_create(NULL);
     if (!mgr) return NULL;
     float v[6][4] = {
-        {1, 0, 0, 0}, {5, 0, 0, 0},      /* shard 0 */
-        {0, 2, 0, 0}, {0, 6, 0, 0},      /* shard 1 */
-        {0, 0, 3, 0}, {0, 0, 0, 0.5f},   /* shard 2, last is global nearest */
+        {1, 0, 0, 0}, {5, 0, 0, 0},
+        {0, 2, 0, 0}, {0, 6, 0, 0},
+        {0, 0, 3, 0}, {0, 0, 0, 0.5f},
     };
     for (int i = 0; i < 3; i++) {
         shard_add(mgr, (uint32_t)i, "node:6000");
@@ -35,8 +33,6 @@ static GV_ShardManager *make_cluster(GV_Database *db[3]) {
     return mgr;
 }
 
-/* A remote search over TCP must return the same global top-k as an in-process
- * shard_search against the same shards. */
 static int test_rpc_matches_local(void) {
     GV_Database *db[3];
     GV_ShardManager *mgr = make_cluster(db);
@@ -63,13 +59,11 @@ static int test_rpc_matches_local(void) {
                "remote distance matches local");
         ASSERT(remote[i].vector != NULL, "remote result carries a vector");
     }
-    /* Global nearest is v2b (component 3 == 0.5) - proves cross-shard merge. */
     ASSERT(fabsf(remote[0].vector->data[3] - 0.5f) < 1e-6f, "remote nearest is v2b");
 
     gv_search_results_free(local, (size_t)ln);
     gv_search_results_free(remote, (size_t)rn);
 
-    /* k larger than available returns all six. */
     GV_SearchResult all[16];
     int an = shard_rpc_search("127.0.0.1", port, q, 4, 16, GV_DISTANCE_EUCLIDEAN, all);
     ASSERT(an == 6, "remote k>total returns all six");
@@ -94,18 +88,14 @@ static int test_rpc_errors(void) {
     return 0;
 }
 
-/* End-to-end distributed query: a coordinator with one local shard plus one
- * remote shard (a second node reached over TCP) must merge both sides, with the
- * global nearest coming from the remote node - proving the fan-out contributes. */
 static int test_distributed_local_plus_remote(void) {
-    /* Remote node: holds the global nearest (component 3 == 0.5, dist 0.25). */
     GV_Database *rdb = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     GV_ShardManager *remote = shard_manager_create(NULL);
     ASSERT(rdb && remote, "remote setup");
     shard_add(remote, 0, "local:0");
     shard_attach_local(remote, 0, rdb);
-    float rn0[4] = {0, 0, 0, 0.5f};   /* dist 0.25 -> global nearest */
-    float rn1[4] = {0, 2, 0, 0};      /* dist 4 */
+    float rn0[4] = {0, 0, 0, 0.5f};
+    float rn1[4] = {0, 2, 0, 0};
     ASSERT(db_add_vector(rdb, rn0, 4) == 0 && db_add_vector(rdb, rn1, 4) == 0, "remote adds");
 
     GV_ShardRpcServer *srv = shard_rpc_serve(remote, "127.0.0.1", 0);
@@ -113,15 +103,14 @@ static int test_distributed_local_plus_remote(void) {
     char addr[64];
     snprintf(addr, sizeof(addr), "127.0.0.1:%u", shard_rpc_server_port(srv));
 
-    /* Coordinator: one local shard + one remote shard pointing at the node above. */
     GV_Database *ldb = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     GV_ShardManager *coord = shard_manager_create(NULL);
     ASSERT(ldb && coord, "coord setup");
     shard_add(coord, 0, "local:0");
-    shard_attach_local(coord, 0, ldb);          /* local shard */
-    shard_add(coord, 1, addr);                  /* remote shard (no local db) */
-    float ln0[4] = {1, 0, 0, 0};      /* dist 1 */
-    float ln1[4] = {3, 0, 0, 0};      /* dist 9 */
+    shard_attach_local(coord, 0, ldb);
+    shard_add(coord, 1, addr);
+    float ln0[4] = {1, 0, 0, 0};
+    float ln1[4] = {3, 0, 0, 0};
     ASSERT(db_add_vector(ldb, ln0, 4) == 0 && db_add_vector(ldb, ln1, 4) == 0, "local adds");
 
     float q[4] = {0, 0, 0, 0};
@@ -130,14 +119,12 @@ static int test_distributed_local_plus_remote(void) {
     ASSERT(n == 3, "distributed returns global top-3 (local + remote)");
     ASSERT(res[0].distance <= res[1].distance && res[1].distance <= res[2].distance,
            "globally ordered");
-    /* Nearest is the remote 0.5 vector; second is the local {1,0,0,0}. */
     ASSERT(res[0].vector && fabsf(res[0].vector->data[3] - 0.5f) < 1e-6f,
            "global nearest came from the remote node");
     ASSERT(res[1].vector && fabsf(res[1].vector->data[0] - 1.0f) < 1e-6f,
            "second nearest came from the local shard");
     gv_search_results_free(res, (size_t)n);
 
-    /* Coordinator with the remote node down still returns local results. */
     shard_rpc_server_stop(srv);
     GV_SearchResult res2[3];
     int n2 = shard_rpc_search_distributed(coord, q, 4, 3, GV_DISTANCE_EUCLIDEAN, res2);

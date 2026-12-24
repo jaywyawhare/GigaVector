@@ -27,7 +27,6 @@ static int test_bloom_add_and_check(void) {
     ASSERT(bloom_check(bf, &val, sizeof(val)) == 1, "check raw data present");
 
     int other = 9999;
-    /* Note: false positives possible, but with low fp_rate and few items it should be 0 */
     int result = bloom_check(bf, &other, sizeof(other));
     ASSERT(result == 0 || result == 1, "check returns 0 or 1 for unknown item");
 

@@ -6,7 +6,6 @@
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
-/* Generate repeatable test data with some redundancy for compression. */
 static void fill_test_data(char *buf, size_t len) {
     for (size_t i = 0; i < len; i++) {
         buf[i] = (char)('A' + (i % 26));
@@ -111,7 +110,6 @@ static int test_compress_bound(void) {
     GV_Compressor *comp = compression_create(&config);
     ASSERT(comp != NULL, "create failed");
 
-    /* Bound must be at least the input size (worst case no compression) */
     size_t bound = gv_compress_bound(comp, 1024);
     ASSERT(bound >= 1024, "compress bound should be >= input size");
 

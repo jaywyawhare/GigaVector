@@ -389,8 +389,6 @@ GV_HttpResponse *rest_handle_job_status(const GV_HandlerContext *ctx,
 #endif /* GIGAVECTOR_GV_REST_HANDLERS_H */
 
 
-/* ── Graph & knowledge-graph endpoints (require server_set_graphs) ────── */
-
 /** GET /graph/stats - node/edge counts and mutation version. */
 GV_HttpResponse *rest_handle_graph_stats(const GV_HandlerContext *ctx,
                                          const GV_HttpRequest *request);

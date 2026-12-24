@@ -186,7 +186,7 @@ static int test_grpc_encode_search_request_large_k(void) {
 
 static int test_grpc_encode_search_request_small_buf(void) {
     float query[4] = {1.0f, 2.0f, 3.0f, 4.0f};
-    uint8_t buf[4]; /* Too small: needs 12 + 4*4 = 28 bytes */
+    uint8_t buf[4];
     size_t out_len = 0;
 
     int rc = grpc_encode_search_request(query, 4, 10, 0, buf, sizeof(buf), &out_len);
@@ -199,24 +199,20 @@ static int test_grpc_decode_search_request_invalid(void) {
     size_t dim = 0, k = 0;
     int dist_type = 0;
 
-    /* Too-short buffer (needs at least 12 bytes for the header) */
     uint8_t short_buf[4] = {0x00, 0x00, 0x00, 0x04};
     int rc = grpc_decode_search_request(short_buf, sizeof(short_buf),
                                             &query, &dim, &k, &dist_type);
     ASSERT(rc != 0, "decode of too-short data should fail");
 
-    /* Zero length */
     uint8_t dummy[1] = {0};
     rc = grpc_decode_search_request(dummy, 0, &query, &dim, &k, &dist_type);
     ASSERT(rc != 0, "decode with zero length should fail");
 
-    /* NULL buffer */
     rc = grpc_decode_search_request(NULL, 10, &query, &dim, &k, &dist_type);
     ASSERT(rc != 0, "decode with NULL buffer should fail");
 
-    /* Header claims large dimension but buffer is too small */
     uint8_t trunc_buf[12] = {0};
-    trunc_buf[3] = 100; /* dimension = 100, but no float data follows */
+    trunc_buf[3] = 100;
     rc = grpc_decode_search_request(trunc_buf, sizeof(trunc_buf),
                                         &query, &dim, &k, &dist_type);
     ASSERT(rc != 0, "decode with truncated payload should fail");
@@ -236,7 +232,7 @@ static int test_grpc_encode_add_request(void) {
 
 static int test_grpc_encode_add_request_small_buf(void) {
     float data[4] = {1.0f, 2.0f, 3.0f, 4.0f};
-    uint8_t buf[2]; /* Too small: needs 4 + 4*4 = 20 bytes */
+    uint8_t buf[2];
     size_t out_len = 0;
 
     int rc = grpc_encode_add_request(data, 4, buf, sizeof(buf), &out_len);

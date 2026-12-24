@@ -14,7 +14,7 @@ struct GV_PostingCatalog;
 extern "C" {
 #endif
 
-#define GV_IVFDISK_SAVE_MAGIC 0x49464644u /* "IFDD" little-endian */
+#define GV_IVFDISK_SAVE_MAGIC 0x49464644u
 
 typedef struct {
     size_t nlist;

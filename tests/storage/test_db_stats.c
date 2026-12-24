@@ -14,19 +14,15 @@ static GV_Database *make_db(void) {
     return db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
 }
 
-/* Latency histogram uses logarithmic buckets with boundaries pow(10, i+1):
-   bucket 0 <= 10us, bucket 1 <= 100us, bucket 2 <= 1000us, ... (8 buckets). */
 static int test_record_latency_buckets(void) {
     GV_Database *db = make_db();
     ASSERT(db != NULL, "make_db should succeed");
 
-    /* Insert-path samples. */
-    db_record_latency(db, 5, 1);     /* -> bucket 0 (<= 10us) */
-    db_record_latency(db, 5, 1);     /* -> bucket 0 */
-    db_record_latency(db, 50, 1);    /* -> bucket 1 (<= 100us) */
+    db_record_latency(db, 5, 1);
+    db_record_latency(db, 5, 1);
+    db_record_latency(db, 50, 1);
 
-    /* Search-path samples. */
-    db_record_latency(db, 500, 0);   /* -> bucket 2 (<= 1000us) */
+    db_record_latency(db, 500, 0);
 
     GV_DetailedStats stats;
     ASSERT(db_get_detailed_stats(db, &stats) == 0, "detailed stats should succeed");
@@ -44,7 +40,6 @@ static int test_record_latency_buckets(void) {
     ASSERT(stats.search_latency.buckets[2] == 1, "one search sample in bucket 2");
 
     db_free_detailed_stats(&stats);
-    /* Freeing twice must be safe (idempotent). */
     db_free_detailed_stats(&stats);
     db_free_detailed_stats(NULL);
 
@@ -65,7 +60,6 @@ static int test_detailed_stats_null_args(void) {
 }
 
 static int test_detailed_stats_no_latency(void) {
-    /* With no recorded latency, histograms are absent but the call still works. */
     GV_Database *db = make_db();
     ASSERT(db != NULL, "make_db should succeed");
 
@@ -82,16 +76,13 @@ static int test_detailed_stats_no_latency(void) {
 }
 
 static int test_health_check(void) {
-    /* NULL db is unhealthy. */
     ASSERT(db_health_check(NULL) == -2, "NULL db is unhealthy");
 
     GV_Database *db = make_db();
     ASSERT(db != NULL, "make_db should succeed");
 
-    /* Fresh db with no deletions is healthy. */
     ASSERT(db_health_check(db) == 0, "fresh db is healthy");
 
-    /* Add vectors; still healthy (no deletions). */
     for (int i = 0; i < 10; i++) {
         float v[DIM] = {(float)i, 0.0f, 0.0f, 0.0f};
         { int _r = db_add_vector(db, v, DIM); (void)_r; }

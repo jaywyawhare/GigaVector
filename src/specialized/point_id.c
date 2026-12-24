@@ -23,10 +23,9 @@
 
 #define GV_POINTID_DEFAULT_CAPACITY 64
 #define GV_POINTID_LOAD_FACTOR      0.7
-#define GV_POINTID_UUID_LEN         36   /* "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx" */
-#define GV_POINTID_UUID_BUF_MIN     37   /* UUID + NUL */
+#define GV_POINTID_UUID_LEN         36
+#define GV_POINTID_UUID_BUF_MIN     37
 
-/* FNV-1a 64-bit hash */
 #define FNV_OFFSET_BASIS UINT64_C(14695981039346656037)
 #define FNV_PRIME        UINT64_C(1099511628211)
 
@@ -42,23 +41,23 @@ static uint64_t fnv1a_hash(const char *str)
 }
 
 typedef struct {
-    char    *string_id;      /* Owned copy of the user string.  NULL if empty. */
-    size_t   internal_index; /* Associated internal vector index. */
-    uint64_t hash;           /* Cached FNV-1a hash of string_id. */
-    int      occupied;       /* 1 = live entry, 0 = empty / tombstone. */
+    char    *string_id;
+    size_t   internal_index;
+    uint64_t hash;
+    int      occupied;
 } GV_PointIDEntry;
 
 typedef struct {
-    char  **ids;       /* Array of pointers into forward-table string_id's. */
-    size_t  capacity;  /* Allocated slots. */
+    char  **ids;
+    size_t  capacity;
 } GV_ReverseMap;
 
 struct GV_PointIDMap {
-    GV_PointIDEntry *buckets;       /* Open-addressing hash table. */
-    size_t           capacity;      /* Number of buckets (always power of 2). */
-    size_t           count;         /* Number of live entries. */
-    GV_ReverseMap    reverse;       /* index -> string_id pointer. */
-    pthread_rwlock_t rwlock;        /* Reader-writer lock. */
+    GV_PointIDEntry *buckets;
+    size_t           capacity;
+    size_t           count;
+    GV_ReverseMap    reverse;
+    pthread_rwlock_t rwlock;
 };
 
 static size_t next_pow2(size_t n)
@@ -98,15 +97,14 @@ static int find_bucket(const GV_PointIDEntry *buckets, size_t capacity,
 
         if (!e->occupied) {
             *out_idx = probe;
-            return 0; /* Empty slot. */
+            return 0;
         }
         if (e->hash == hash && strcmp(e->string_id, key) == 0) {
             *out_idx = probe;
-            return 1; /* Found. */
+            return 1;
         }
     }
 
-    /* Should never happen when load factor < 1.0 */
     *out_idx = 0;
     return 0;
 }
@@ -117,12 +115,9 @@ static int reverse_ensure(GV_ReverseMap *rev, size_t needed_index)
         return 0;
     }
 
-    /* needed_index == SIZE_MAX can't be represented as a capacity (needs +1). */
     if (needed_index == SIZE_MAX) return -1;
     size_t new_cap = rev->capacity == 0 ? 64 : rev->capacity;
     while (new_cap <= needed_index) {
-        /* Guard the doubling: past SIZE_MAX/2 it wraps to 0 and the loop spins
-         * forever (0 <= needed_index). Clamp to exactly what's needed instead. */
         if (new_cap > SIZE_MAX / 2) { new_cap = needed_index + 1; break; }
         new_cap *= 2;
     }
@@ -132,7 +127,6 @@ static int reverse_ensure(GV_ReverseMap *rev, size_t needed_index)
         return -1;
     }
 
-    /* Zero-fill the new portion. */
     memset(new_ids + rev->capacity, 0, (new_cap - rev->capacity) * sizeof(char *));
 
     rev->ids      = new_ids;
@@ -150,7 +144,6 @@ static int map_resize(GV_PointIDMap *map, size_t new_capacity)
         return -1;
     }
 
-    /* Re-insert every live entry. */
     for (size_t i = 0; i < map->capacity; i++) {
         GV_PointIDEntry *old = &map->buckets[i];
         if (!old->occupied) {
@@ -160,7 +153,7 @@ static int map_resize(GV_PointIDMap *map, size_t new_capacity)
         size_t new_idx;
         find_bucket(new_buckets, new_capacity, old->string_id, old->hash, &new_idx);
 
-        new_buckets[new_idx] = *old; /* Shallow copy; we keep the same string_id pointer. */
+        new_buckets[new_idx] = *old;
     }
 
     gv_free(map->buckets);
@@ -227,7 +220,6 @@ int point_id_set(GV_PointIDMap *map, const char *string_id, size_t internal_inde
 
     pthread_rwlock_wrlock(&map->rwlock);
 
-    /* Resize if load factor would exceed threshold. */
     if ((double)(map->count + 1) / (double)map->capacity > GV_POINTID_LOAD_FACTOR) {
         if (map_resize(map, map->capacity * 2) != 0) {
             pthread_rwlock_unlock(&map->rwlock);
@@ -242,7 +234,6 @@ int point_id_set(GV_PointIDMap *map, const char *string_id, size_t internal_inde
     if (found) {
         size_t old_index = map->buckets[idx].internal_index;
 
-        /* Clear old reverse pointer if it pointed to this string. */
         if (old_index < map->reverse.capacity && map->reverse.ids[old_index] == map->buckets[idx].string_id) {
             map->reverse.ids[old_index] = NULL;
         }
@@ -283,7 +274,6 @@ int point_id_get(const GV_PointIDMap *map, const char *string_id, size_t *out_in
         return -1;
     }
 
-    /* Cast away const for the lock -- the rwlock is logically mutable. */
     pthread_rwlock_rdlock((pthread_rwlock_t *)&map->rwlock);
 
     uint64_t hash = fnv1a_hash(string_id);
@@ -324,8 +314,6 @@ int point_id_remove(GV_PointIDMap *map, const char *string_id)
 
     gv_free(map->buckets[idx].string_id);
 
-    /* Mark as empty.  To maintain linear-probing correctness we must
-     * rehash subsequent entries in the same cluster. */
     map->buckets[idx].string_id = NULL;
     map->buckets[idx].occupied  = 0;
     map->count--;
@@ -419,12 +407,11 @@ int point_id_generate_uuid(char *buf, size_t buf_size)
     uint8_t bytes[16];
     int have_random = gv_secure_random_bytes(bytes, sizeof(bytes)) == 0;
 
-    /* Fallback: time-based seeding with a simple LCG. */
     if (!have_random) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         uint64_t seed = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-        seed ^= (uint64_t)(uintptr_t)buf; /* Mix in an address for extra entropy. */
+        seed ^= (uint64_t)(uintptr_t)buf;
 
         for (int i = 0; i < 16; i++) {
             seed = seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
@@ -432,9 +419,8 @@ int point_id_generate_uuid(char *buf, size_t buf_size)
         }
     }
 
-    /* RFC 4122 v4: set version (4) and variant (10xx). */
-    bytes[6] = (bytes[6] & 0x0F) | 0x40;  /* Version 4. */
-    bytes[8] = (bytes[8] & 0x3F) | 0x80;  /* Variant 10xx. */
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
 
     snprintf(buf, buf_size,
              "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
@@ -535,7 +521,6 @@ GV_PointIDMap *point_id_load(const char *filepath)
         return NULL;
     }
 
-    /* Pick a capacity that keeps the load factor healthy. */
     size_t needed = (size_t)((double)count / GV_POINTID_LOAD_FACTOR) + 1;
 
     GV_PointIDMap *map = point_id_create(needed);
@@ -550,7 +535,6 @@ GV_PointIDMap *point_id_load(const char *filepath)
             goto fail;
         }
 
-        /* Sanity check: reject absurdly large strings. */
         if (slen > (size_t)100 * 1024 * 1024) {
             goto fail;
         }
@@ -572,7 +556,6 @@ GV_PointIDMap *point_id_load(const char *filepath)
             goto fail;
         }
 
-        /* point_id_set will gv_strdup the key internally, so we can gv_free ours. */
         if (point_id_set(map, id_buf, internal_index) != 0) {
             gv_free(id_buf);
             goto fail;

@@ -9,7 +9,7 @@
 
 #include "multimodal/multimodal.h"
 #include "core/memory.h"
-#include "security/auth.h"     /* For auth_sha256, auth_to_hex */
+#include "security/auth.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -23,7 +23,6 @@
 #include <unistd.h>
 #endif
 
-/* Windows: mkdir(path) only; wrap to match POSIX mkdir(path, mode). */
 #ifdef _WIN32
 #include <direct.h>
 #include "core/compat.h"
@@ -58,7 +57,6 @@ struct GV_MediaStore {
     GV_MediaConfig config;          /**< Copy of caller configuration. */
     char *storage_dir;              /**< Owned copy of storage directory path. */
 
-    /* Hash table: vector_index -> GV_MediaNode */
     GV_MediaNode **buckets;         /**< Array of bucket head pointers. */
     size_t num_buckets;             /**< Number of buckets. */
     size_t count;                   /**< Number of entries. */
@@ -524,7 +522,6 @@ int media_get_info(const GV_MediaStore *store, size_t vector_index,
         return -1;
     }
 
-    /* Allocate fresh strings for the caller to own. */
     entry->vector_index = node->entry.vector_index;
     entry->type = node->entry.type;
     entry->filename = node->entry.filename ? gv_dup_cstr(node->entry.filename) : NULL;
@@ -653,7 +650,6 @@ int media_save_index(const GV_MediaStore *store, const char *path) {
             uint32_t t = (uint32_t)e->type;
             write_u32(fp, t);
 
-            /* hash (64 bytes, no null) */
             (void)fwrite(e->hash, 1, 64, fp);
 
             uint32_t fn_len = e->filename ? (uint32_t)strlen(e->filename) : 0;

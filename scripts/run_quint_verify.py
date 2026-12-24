@@ -31,14 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# (file, module, invariant, max_steps). Bounds are tuned to what actually
-# terminates: specs carrying sets of records are far more expensive per step
-# than specs over plain scalars.
 CHECKS = [
-    # These six also have UNBOUNDED inductive proofs (`make quint-induct`),
-    # which strictly subsume any bounded result. The bounded run is kept as a
-    # cheap smoke check only, so the bound is deliberately small -- spending
-    # minutes re-deriving a weaker statement would be waste, not rigour.
     ("specs/quint/lock_order.qnt",      "lock_order",      "safety", 3),
     ("specs/quint/auth.qnt",            "auth",            "safety", 4),
     ("specs/quint/versioning.qnt",      "versioning",      "safety", 4),
@@ -64,22 +57,12 @@ CHECKS = [
     ("specs/quint/consistency.qnt",     "consistency",     "safety", 4),
     ("specs/quint/mvcc.qnt",            "mvcc",            "safety", 4),
     ("specs/quint/raft.qnt",            "raft3",           "safety", 6),
-    # Re-enabled after the fix: gv_quota_reserve_insert makes check-and-claim
-    # atomic, so `safety` (which includes quotaNeverExceeded) now holds. Keeping
-    # it gated means the fix cannot silently regress.
     ("specs/quint/quota.qnt",           "quota",           "safety", 6),
-    # Cross-subsystem composition: replication x WAL durability. The
-    # noAckedLoss invariant needs BOTH the fsync gate and the election
-    # restriction, so this is the one check that catches interaction bugs
-    # between the two subsystems.
     ("specs/quint/repl_wal_crash.qnt",  "repl_wal_crash",  "safety", 6),
-    # Also have UNBOUNDED inductive proofs (`make quint-induct`); the bounded
-    # run is a cheap smoke check kept small.
     ("specs/quint/quiesce_resize.qnt",  "quiesce_resize",  "safety", 6),
     ("specs/quint/stream_lifecycle.qnt","stream_lifecycle","safety", 6),
     ("specs/quint/ttl.qnt",             "ttl",             "safety", 6),
 ]
-
 
 
 def run_one(quint: str, spec: str, module: str, inv: str, steps: int, timeout: int):
@@ -96,9 +79,6 @@ def run_one(quint: str, spec: str, module: str, inv: str, steps: int, timeout: i
         ms = int(m.group(1)) if m else 0
         return "PROVED", f"max-steps={steps}, {ms // 1000}s"
     if "reached a deadlock" in out:
-        # Not a safety failure: the model simply has no enabled action. For a
-        # terminating process that is expected, and conflating it with a
-        # counterexample would report a bug that does not exist.
         return "DEADLOCK", (f"no enabled action at max-steps={steps}; add an "
                             f"explicit stutter step if termination is intended")
     if "[violation]" in out or "Found an issue" in out:

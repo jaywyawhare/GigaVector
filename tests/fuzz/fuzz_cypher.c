@@ -26,11 +26,10 @@ static void fuzz_setup_once(void) {
 
     GV_KGConfig cfg;
     kg_config_init(&cfg);
-    cfg.embedding_dimension = 0; /* no embeddings needed for parsing */
+    cfg.embedding_dimension = 0;
     g_kg = kg_create(&cfg);
     if (!g_kg) return;
 
-    /* Seed a few nodes/edges so MATCH/RETURN paths have data to touch. */
     uint64_t a = kg_add_entity(g_kg, "Alice", "Person", NULL, 0);
     uint64_t b = kg_add_entity(g_kg, "Bob", "Person", NULL, 0);
     if (a && b) {
@@ -46,7 +45,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     fuzz_setup_once();
     if (!g_eng) return 0;
 
-    /* cypher_execute expects a NUL-terminated query string; copy and terminate. */
     char *query = (char *)gv_alloc(size + 1);
     if (!query) return 0;
     memcpy(query, data, size);

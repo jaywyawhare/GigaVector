@@ -26,9 +26,6 @@
 extern "C" {
 #endif
 
-/* ── Shared node-index context ───────────────────────────────────────────────
- * Enumerates the graph's nodes once and builds a dense id <-> index map so
- * algorithms can work over compact arrays [0, N). Build once, reuse, free. */
 typedef struct GV_GAContext GV_GAContext;
 
 /** Build an algorithm context (snapshots the node set + id/index map). NULL on error/empty. */
@@ -56,8 +53,6 @@ uint64_t gv_ga_id(const GV_GAContext *ctx, size_t idx);
 size_t   gv_ga_index(const GV_GAContext *ctx, uint64_t node_id);
 /** Free the context. */
 void     gv_ga_free(GV_GAContext *ctx);
-
-/* ── Result containers ──────────────────────────────────────────────────────*/
 
 /** Per-node real-valued scores (centrality, similarity, triangles, etc.). */
 typedef struct {
@@ -92,8 +87,6 @@ typedef struct {
     double    total_weight;
 } GV_GraphEdgeSet;
 void graph_edge_set_free(GV_GraphEdgeSet *s);
-
-/* ── Centrality ─────────────────────────────────────────────────────────────*/
 
 /** Betweenness centrality (Brandes). weighted!=0 uses edge weights (Dijkstra),
  *  else unweighted BFS. directed!=0 respects edge direction. O(V*E) / O(V*E+V^2 log V). */
@@ -142,11 +135,6 @@ int graph_article_rank(const GV_GraphDB *g, size_t iters, double damping,
 int graph_hits(const GV_GraphDB *g, size_t iters, double tol,
                GV_GraphNodeScores *hubs, GV_GraphNodeScores *authorities);
 
-/* ── Matrix-native traversal (GraphBLAS-lite) ───────────────────────────────
- * Reachability and activation expressed as sparse linear algebra over the CSR
- * adjacency matrix (see graph_csr.h) - repeated boolean SpMV for variable-length
- * reachability, weighted SpMV for spreading activation. */
-
 /** k-hop reachability from a seed set, via repeated boolean SpMV (matrix-based
  *  variable-length path expansion). out->scores[i] = 1.0 if node i is reachable
  *  from any of `sources` within `k` hops, else 0.0. directed!=0 follows edge
@@ -163,8 +151,6 @@ int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t nu
 int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t num_seeds,
                             size_t iters, double decay, int directed, int weighted,
                             GV_GraphNodeScores *out);
-
-/* ── Community detection / clustering ───────────────────────────────────────*/
 
 /** Label Propagation community detection (synchronous-ish, deterministic seed). */
 int graph_label_propagation(const GV_GraphDB *g, size_t max_iters,
@@ -193,8 +179,6 @@ int graph_kcore(const GV_GraphDB *g, GV_GraphNodeLabels *out);
 /** Strongly connected components (Tarjan). labels[i] = component id. */
 int graph_strongly_connected_components(const GV_GraphDB *g, GV_GraphNodeLabels *out);
 
-/* ── Path / traversal ───────────────────────────────────────────────────────*/
-
 /** Single-source shortest-path distances (Dijkstra if weighted, BFS otherwise).
  *  out->scores[i] = distance from `source` to node i, or INFINITY if unreachable. */
 int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source,
@@ -218,8 +202,6 @@ int graph_minimum_spanning_forest(const GV_GraphDB *g, GV_GraphEdgeSet *out);
 /** Maximum flow from source to sink (Edmonds-Karp; edge weight = capacity,
  *  directed). Returns the max-flow value (>=0), or -1.0 on error. */
 double graph_max_flow(const GV_GraphDB *g, uint64_t source, uint64_t sink);
-
-/* ── Topological similarity & link prediction (pairwise) ────────────────────*/
 
 /** Neighbor-set measures between two nodes (undirected neighborhoods). */
 double graph_common_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b);
@@ -245,16 +227,12 @@ typedef enum {
 int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure measure,
                        size_t k, GV_GraphNodeScores *out);
 
-/* ── Classification ─────────────────────────────────────────────────────────*/
-
 /** Greedy graph coloring (undirected). labels[i] = color index; num_labels = colors used. */
 int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out);
 
 /** Greedy maximal independent set (undirected). Fills out->scores with 1.0 for
  *  nodes in the set, 0.0 otherwise (scores container reused as a 0/1 mask). */
 int graph_maximal_independent_set(const GV_GraphDB *g, GV_GraphNodeScores *out);
-
-/* ── Node embeddings ────────────────────────────────────────────────────────*/
 
 /** FastRP structural embeddings. `dim` = embedding dimension; `iters` = number of
  *  neighborhood-propagation hops; `weights[iters]` scale each hop's contribution

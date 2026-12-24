@@ -7,12 +7,12 @@ extern "C" {
 #endif
 
 typedef struct {
-    size_t max_vectors;          /* Max vectors per tenant (0 = unlimited) */
-    size_t max_memory_bytes;     /* Max memory per tenant (0 = unlimited) */
-    double max_qps;              /* Max queries per second (0 = unlimited) */
-    double max_ips;              /* Max inserts per second (0 = unlimited) */
-    size_t max_storage_bytes;    /* Max disk storage (0 = unlimited) */
-    size_t max_collections;      /* Max collections/namespaces (0 = unlimited) */
+    size_t max_vectors;
+    size_t max_memory_bytes;
+    double max_qps;
+    double max_ips;
+    size_t max_storage_bytes;
+    size_t max_collections;
 } GV_QuotaConfig;
 
 typedef struct {
@@ -22,14 +22,14 @@ typedef struct {
     double current_ips;
     size_t current_storage_bytes;
     size_t current_collections;
-    uint64_t total_throttled;     /* Total throttled requests */
-    uint64_t total_rejected;      /* Total rejected (over hard limit) */
+    uint64_t total_throttled;
+    uint64_t total_rejected;
 } GV_QuotaUsage;
 
 typedef enum {
     GV_QUOTA_OK = 0,
-    GV_QUOTA_THROTTLED = 1,       /* Soft limit hit, request delayed */
-    GV_QUOTA_EXCEEDED = 2,        /* Hard limit hit, request rejected */
+    GV_QUOTA_THROTTLED = 1,
+    GV_QUOTA_EXCEEDED = 2,
     GV_QUOTA_ERROR = -1
 } GV_QuotaResult;
 

@@ -1,4 +1,3 @@
-/* Distance metrics - focus on Jaccard/Tanimoto (binary + continuous). */
 #include <stdio.h>
 #include <math.h>
 #include "search/distance.h"
@@ -14,7 +13,6 @@ int main(void) {
     float a[] = {1, 1, 1, 0}, b[] = {0, 1, 1, 1};
     GV_Vector va = V(a, 4), vb = V(b, 4);
 
-    /* binary Jaccard: |A∩B|=2, |A∪B|=4 -> 0.5 */
     ASSERT(fabsf(distance(&va, &vb, GV_DISTANCE_JACCARD) - 0.5f) < 1e-5f, "binary jaccard = 0.5");
     ASSERT(fabsf(distance(&va, &va, GV_DISTANCE_JACCARD)) < 1e-6f, "identical -> 0");
     ASSERT(fabsf(distance_scalar(&va, &vb, GV_DISTANCE_JACCARD) - 0.5f) < 1e-5f, "scalar path matches");
@@ -25,12 +23,9 @@ int main(void) {
     float c[] = {0, 0, 0, 1}, e[] = {1, 0, 0, 0}; GV_Vector vc = V(c, 4), ve = V(e, 4);
     ASSERT(fabsf(distance(&vc, &ve, GV_DISTANCE_JACCARD) - 1.0f) < 1e-5f, "disjoint -> 1");
 
-    /* continuous Tanimoto: dot/(|a|^2+|b|^2-dot) with real values */
     float p[] = {1.0f, 2.0f}, q[] = {2.0f, 1.0f}; GV_Vector vp = V(p, 2), vq = V(q, 2);
-    /* dot=4, |p|^2=5, |q|^2=5 -> 4/(10-4)=0.6667 -> dist 0.3333 */
     ASSERT(fabsf(distance(&vp, &vq, GV_DISTANCE_JACCARD) - (1.0f - 4.0f / 6.0f)) < 1e-5f, "continuous tanimoto");
 
-    /* invalid args */
     ASSERT(isnan(distance_jaccard(NULL, &vb)), "null -> NAN");
     ASSERT(isnan(distance(&va, &vb, (GV_DistanceType)99)), "unknown metric -> NAN");
     ASSERT(isnan(distance(NULL, &vb, GV_DISTANCE_DOT_PRODUCT)), "dot error is NAN, not a valid -1");
@@ -89,7 +84,6 @@ int main(void) {
         ASSERT(same, "8-bit code kernel matches the weighted reference for 1-7 codes");
     }
 
-    /* sanity: other metrics still route */
     ASSERT(distance(&va, &vb, GV_DISTANCE_EUCLIDEAN) >= 0.0f, "euclidean routes");
     ASSERT(distance(&va, &vb, GV_DISTANCE_HAMMING) == 2.0f, "hamming = 2");
 

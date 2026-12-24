@@ -13,44 +13,6 @@ struct GV_DiskPageCache;
 extern "C" {
 #endif
 
-/*
- * On-disk posting list format (RFC)
- * =================================
- *
- * Layout: append-only segments per (head_id, sequence) under @c segments/,
- * catalog file @c posting_catalog.bin tracks segment refs.
- *
- * Segment file (.seg), magic @c "GVPS":
- *   [0..3]   magic "GVPS"
- *   [4..7]   format_version (1 = float-only, 2 = typed payloads)
- *   [8..15]  head_id (uint64 LE)
- *   [16..23] sequence (uint64 LE)
- *   [24..27] entry_count (uint32 LE)
- *   [28..31] dimension (uint32 LE)
- *   [32..35] entries_crc32 (CRC of entry bytes only)
- *   [36..39] header_crc32 (CRC of bytes [0..35])
- *   v2 only:
- *   [40]     payload_type (0=float, 1=sq8, 2=pq)
- *   [44..47] pq_m (uint32 LE; PQ only)
- *   [64..]   extension (SQ8: min[d]+max[d] floats; PQ: codebook floats)
- *   entries  sector-aligned; stride 16+dimension (float/sq8) or 16+pq_m (pq)
- *
- * Entry record (per vector in segment):
- *   [0..7]   vector_id (uint64 LE)
- *   [8]      version (uint8)
- *   [9]      flags (bit0 = deleted tombstone)
- *   [10..15] reserved
- *   [16..]   payload (floats, sq8 codes, or pq codes)
- *
- * Catalog (@c "GVPC"), version 1:
- *   magic, version, segment_count, repeated (head_id, sequence, byte_len,
- *   live_count, path_len, rel_path), trailing file_crc32.
- *
- * Merge semantics: same vector_id across segments - highest version wins;
- * @c GV_POSTING_FLAG_DELETED suppresses the id. @c live_count in catalog is
- * reconciled automatically after visit/materialize when enabled (default on).
- */
-
 #define GV_POSTING_CATALOG_FILENAME  "posting_catalog.bin"
 #define GV_POSTING_SEGMENTS_SUBDIR   "segments"
 
@@ -195,7 +157,6 @@ int posting_segment_read_file(const char *path, GV_PostingVisitFn fn, void *ctx)
 int posting_segment_parse_buffer(const uint8_t *data, size_t len, size_t max_dimension,
                                  GV_PostingVisitFn fn, void *ctx);
 
-/* On success @p out_buf receives a gv_alloc'd buffer; release it with gv_free. */
 int posting_segment_encode(uint64_t head_id, uint64_t sequence,
                            const GV_PostingWriteEntry *entries, size_t entry_count,
                            size_t dimension, size_t sector_size,

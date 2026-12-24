@@ -8,7 +8,6 @@
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
 static int test_codebook_create_destroy(void) {
-    /* dimension=4, m=2 subspaces, nbits=8 (256 centroids per subspace) */
     GV_Codebook *cb = codebook_create(4, 2, 8);
     ASSERT(cb != NULL, "codebook creation dim=4 m=2 nbits=8");
     ASSERT(cb->dimension == 4, "dimension is 4");
@@ -25,15 +24,12 @@ static int test_codebook_create_destroy(void) {
 }
 
 static int test_codebook_create_invalid(void) {
-    /* dimension not divisible by m should fail */
     GV_Codebook *cb = codebook_create(5, 2, 8);
     ASSERT(cb == NULL, "create with dim=5 m=2 should fail (5 not divisible by 2)");
 
-    /* nbits > 8 should fail */
     cb = codebook_create(4, 2, 9);
     ASSERT(cb == NULL, "create with nbits=9 should fail");
 
-    /* m=0 should fail */
     cb = codebook_create(4, 0, 8);
     ASSERT(cb == NULL, "create with m=0 should fail");
 
@@ -41,7 +37,7 @@ static int test_codebook_create_invalid(void) {
 }
 
 static int test_codebook_train(void) {
-    GV_Codebook *cb = codebook_create(4, 2, 4); /* 16 centroids per subspace */
+    GV_Codebook *cb = codebook_create(4, 2, 4);
     ASSERT(cb != NULL, "codebook creation");
 
     float data[64 * 4];

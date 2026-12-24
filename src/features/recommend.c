@@ -17,7 +17,7 @@
 static const GV_RecommendConfig DEFAULT_CONFIG = {
     .positive_weight = 1.0f,
     .negative_weight = 0.5f,
-    .distance_type   = 1,      /* GV_DISTANCE_COSINE */
+    .distance_type   = 1,
     .oversample      = 2,
     .exclude_input   = 1
 };

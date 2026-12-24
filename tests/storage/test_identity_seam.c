@@ -1,4 +1,3 @@
-/* Phase 0 - identity seam: chunk_id <-> internal index, cascade delete, sidecar persist. */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -21,7 +20,6 @@ int main(void) {
     float a[4], b[4], c[4];
     fill(a, D, 1.0f); fill(b, D, 2.0f); fill(c, D, 3.0f);
 
-    /* in-memory: add-with-id, resolve, delete-by-id */
     GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_HNSW);
     ASSERT(db != NULL, "db_open");
 
@@ -33,19 +31,16 @@ int main(void) {
     ASSERT(db_get_index_by_id(db, "docA:0001", &idx) == 0 && idx == 1, "resolve docA:0001 -> 1");
     ASSERT(db_get_index_by_id(db, "nope", &idx) != 0, "resolve missing id fails");
 
-    /* cascading delete by doc: removes both docA chunks, keeps docB */
     int deleted = db_delete_by_doc(db, "docA");
     ASSERT(deleted == 2, "delete_by_doc(docA) removes 2");
     ASSERT(db_get_index_by_id(db, "docA:0000", &idx) != 0, "docA:0000 gone from map");
     ASSERT(db_get_index_by_id(db, "docB:0000", &idx) == 0, "docB:0000 still present");
 
-    /* delete_by_id on the survivor */
     ASSERT(db_delete_by_id(db, "docB:0000") == 0, "delete_by_id(docB:0000)");
     ASSERT(db_get_index_by_id(db, "docB:0000", &idx) != 0, "docB:0000 gone after delete_by_id");
 
     db_close(db);
 
-    /* file-backed: sidecar round-trip */
     char path_buf[512];
     gv_test_make_temp_path(path_buf, sizeof(path_buf), "test_identity_seam", ".db");
     const char *path = path_buf;

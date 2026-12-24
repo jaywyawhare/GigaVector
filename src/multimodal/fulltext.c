@@ -348,7 +348,6 @@ static void porter_step4(char *w, int *k) {
         if (porter_ends_with(w, *k, suffixes[i])) {
             int base = *k + 1 - (int)strlen(suffixes[i]);
             if (strcmp(suffixes[i], "ion") == 0) {
-                /* Special case: -ion requires s or t before it */
                 if (base >= 1 && (w[base - 1] == 's' || w[base - 1] == 't')) {
                     if (porter_measure(w, base - 1) > 1) {
                         *k = base - 1;
@@ -536,7 +535,7 @@ int ft_stem(const char *word, GV_FTLanguage lang, char *output, size_t output_si
  */
 typedef struct {
     char text[FT_MAX_WORD_LEN];
-    size_t position;                /* Ordinal position in document. */
+    size_t position;
 } FT_Token;
 
 typedef struct {

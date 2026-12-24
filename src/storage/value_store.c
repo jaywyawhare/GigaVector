@@ -1,10 +1,3 @@
-/*
- * value_store.c - WiscKey key-value separation over the append-only value log.
- *
- * An open-addressing hash map holds key -> current vlog offset. Values live in
- * the vlog; updates/deletes orphan old records, which value_store_gc() reclaims.
- */
-
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -14,35 +7,27 @@
 #include "storage/vlog.h"
 #include "core/utils.h"
 
-/* A map slot. state: 0=empty, 1=occupied, 2=tombstone (deleted, may probe past). */
 typedef struct {
     uint64_t key;
-    uint64_t offset;   /* vlog offset of the current value */
+    uint64_t offset;
     uint8_t  state;
 } VSSlot;
 
 struct GV_ValueStore {
     GV_VLog  *vlog;
     VSSlot   *slots;
-    size_t    cap;      /* power of two */
-    size_t    count;    /* live (occupied) entries */
+    size_t    cap;
+    size_t    count;
     size_t    tombstones;
     pthread_mutex_t mutex;
 };
 
-/* Each vlog record wraps the value with a self-describing prefix so the in-memory
- * key->offset map can be rebuilt by scanning the log after a reopen:
- *   [u64 key little-endian][u8 type: 0=put 1=delete][value bytes] */
 #define VS_PREFIX 9
 #define VS_TYPE_PUT 0
 #define VS_TYPE_DEL 1
 
-/* Append a wrapped record to the log; returns its offset via @p off_out. */
 static int vs_write_record(GV_ValueStore *vs, uint64_t key, uint8_t type,
                            const void *value, size_t len, uint64_t *off_out) {
-    /* Reject a length that would overflow VS_PREFIX + len (a tiny allocation the
-     * following memcpy would then overrun). vlog_append enforces its own upper
-     * bound; this only guards the size arithmetic here. */
     if (len > SIZE_MAX - VS_PREFIX) return -1;
     unsigned char *rec = (unsigned char *)gv_alloc(VS_PREFIX + len);
     if (!rec) return -1;
@@ -70,8 +55,6 @@ static int vs_resize(GV_ValueStore *vs, size_t new_cap) {
     return 0;
 }
 
-/* Find the slot for @p key. Returns index of the occupied slot, or SIZE_MAX.
- * If @p insert_at is non-NULL, stores the index where the key could be inserted. */
 static size_t vs_find(const GV_ValueStore *vs, uint64_t key, size_t *insert_at) {
     size_t mask = vs->cap - 1;
     size_t h = gv_mix64(key) & mask;
@@ -94,7 +77,6 @@ static size_t vs_find(const GV_ValueStore *vs, uint64_t key, size_t *insert_at) 
     return SIZE_MAX;
 }
 
-/* Map upsert/erase (caller holds the mutex, or is single-threaded during open). */
 static int vs_map_upsert(GV_ValueStore *vs, uint64_t key, uint64_t off) {
     if ((vs->count + vs->tombstones + 1) * 10 >= vs->cap * 7)
         if (vs_resize(vs, vs->cap * 2) != 0) return -1;
@@ -114,10 +96,9 @@ static void vs_map_erase(GV_ValueStore *vs, uint64_t key) {
     vs->count--; vs->tombstones++;
 }
 
-/* Rebuild the key->offset map by replaying the log in append order (last wins). */
 static int vs_rebuild_cb(uint64_t offset, const void *value, size_t len, void *ctx) {
     GV_ValueStore *vs = (GV_ValueStore *)ctx;
-    if (len < VS_PREFIX) return 0;   /* skip malformed record */
+    if (len < VS_PREFIX) return 0;
     const unsigned char *p = (const unsigned char *)value;
     uint64_t key = gv_get_u64(p);
     if (p[8] == VS_TYPE_DEL) vs_map_erase(vs, key);
@@ -135,20 +116,13 @@ GV_ValueStore *value_store_open(const char *path) {
     vs->vlog = vlog_open(path);
     if (!vs->vlog) { gv_free(vs->slots); gv_free(vs); return NULL; }
     pthread_mutex_init(&vs->mutex, NULL);
-    /* Reconstruct the index from the durable log (empty for a new file). */
     if (vlog_scan(vs->vlog, vs_rebuild_cb, vs) < 0) { value_store_close(vs); return NULL; }
     return vs;
 }
 
 int value_store_put(GV_ValueStore *vs, uint64_t key, const void *value, size_t len) {
     if (!vs) return -1;
-    /* Append + map-upsert under one lock so concurrent puts to the same key can't
-     * interleave (which would leave the map pointing at an older record than the
-     * log's last write). Lock order vs->mutex -> vlog mutex matches value_store_gc. */
     pthread_mutex_lock(&vs->mutex);
-    /* Reserve map capacity before the durable append so an OOM can't leave a
-     * record in the log that we then report as a failed put. After this the
-     * post-append vs_map_upsert cannot need to resize, so it cannot fail. */
     if ((vs->count + vs->tombstones + 1) * 10 >= vs->cap * 7) {
         if (vs_resize(vs, vs->cap * 2) != 0) { pthread_mutex_unlock(&vs->mutex); return -1; }
     }
@@ -161,9 +135,6 @@ int value_store_put(GV_ValueStore *vs, uint64_t key, const void *value, size_t l
 
 int value_store_get(GV_ValueStore *vs, uint64_t key, void **value_out, size_t *len_out) {
     if (!vs || !len_out) return -1;
-    /* Hold the map lock across the vlog read: otherwise a concurrent GC could
-     * compact the log and remap offsets, making the captured offset point at a
-     * different record (wrong value or spurious CRC failure). */
     pthread_mutex_lock(&vs->mutex);
     size_t idx = vs_find(vs, key, NULL);
     if (idx == SIZE_MAX) { pthread_mutex_unlock(&vs->mutex); return -1; }
@@ -192,15 +163,12 @@ int value_store_delete(GV_ValueStore *vs, uint64_t key) {
     pthread_mutex_lock(&vs->mutex);
     size_t idx = vs_find(vs, key, NULL);
     if (idx == SIZE_MAX) { pthread_mutex_unlock(&vs->mutex); return -1; }
-    /* Append the durable delete marker FIRST. If it fails, leave the map intact
-     * (both in-memory and log still hold the key) rather than tombstone only in
-     * memory - which would resurrect the key on the next reopen/rebuild. */
     uint64_t off;
     if (vs_write_record(vs, key, VS_TYPE_DEL, NULL, 0, &off) != 0) {
         pthread_mutex_unlock(&vs->mutex);
         return -1;
     }
-    vs->slots[idx].state = 2;   /* tombstone; value orphaned in vlog */
+    vs->slots[idx].state = 2;
     vs->count--;
     vs->tombstones++;
     pthread_mutex_unlock(&vs->mutex);
@@ -211,8 +179,6 @@ size_t   value_store_count(const GV_ValueStore *vs)     { return vs ? vs->count 
 uint64_t value_store_disk_size(const GV_ValueStore *vs) { return vs ? vlog_size(vs->vlog) : 0; }
 int      value_store_sync(GV_ValueStore *vs)            { return vs ? vlog_sync(vs->vlog) : -1; }
 
-/* GC liveness: an offset is live if some occupied slot points at it. Built as a
- * sorted array of live offsets for O(log n) lookup during the vlog walk. */
 typedef struct { uint64_t *offs; size_t n; } LiveOffs;
 static int off_cmp(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
@@ -233,7 +199,6 @@ int value_store_gc(GV_ValueStore *vs) {
     if (!vs) return -1;
     pthread_mutex_lock(&vs->mutex);
 
-    /* Snapshot live offsets from the map. */
     LiveOffs lo; lo.n = 0; lo.offs = NULL;
     if (vs->count > 0) {
         lo.offs = (uint64_t *)gv_alloc(vs->count * sizeof(uint64_t));

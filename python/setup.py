@@ -10,7 +10,6 @@ from setuptools.command.build_py import build_py
 from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
 from setuptools.command.sdist import sdist as _sdist
 
-# Directory inside the python/ tree where C sources are bundled for sdist builds.
 _CSRC_DIR = Path(__file__).resolve().parent / "_csrc"
 
 
@@ -43,16 +42,13 @@ def _cmake_generator(env: dict) -> str:
     if forced:
         return forced
 
-    # If MSVC cl.exe is on PATH (or a VS dev-prompt set VCINSTALLDIR /
-    # VCToolsInstallDir), let CMake auto-select the Visual Studio generator.
     if shutil.which("cl") or env.get("VCINSTALLDIR") or env.get("VCToolsInstallDir"):
-        return ""  # CMake will pick the VS generator automatically
+        return ""
 
-    # No MSVC found - fall back to MinGW Makefiles if gcc is available.
     if shutil.which("gcc") or shutil.which("mingw32-make"):
         return "MinGW Makefiles"
 
-    return ""  # let CMake figure it out
+    return ""
 
 
 def _simd_level(env: dict) -> str:
@@ -187,13 +183,10 @@ class sdist(_sdist):
 class bdist_wheel(_bdist_wheel):
     def initialize_options(self):
         super().initialize_options()
-        # Force a platform wheel; we bundle native binaries.
         self.root_is_pure = False
 
     def finalize_options(self):
         super().finalize_options()
-        # This wheel bundles a native ELF shared library (libGigaVector.so),
-        # so it must not be tagged as "py3-none-any".
         self.root_is_pure = False
 
 

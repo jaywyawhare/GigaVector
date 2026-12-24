@@ -128,19 +128,14 @@ int ivf_retrain_trigger(GV_Database *db) {
     pthread_mutex_lock(&db->retrain_mutex);
     if (db->retrain_running) {
         pthread_mutex_unlock(&db->retrain_mutex);
-        return 0; /* already in progress */
+        return 0;
     }
-    /* Reap a previously-completed worker (finished, retrain_running cleared, but
-     * never joined) before reusing the handle - otherwise pthread_create would
-     * overwrite retrain_thread and leak the old thread's resources. Join outside
-     * the lock (the worker's completion path also takes retrain_mutex). */
     if (db->retrain_thread_joinable) {
         pthread_t prev = db->retrain_thread;
         db->retrain_thread_joinable = 0;
         pthread_mutex_unlock(&db->retrain_mutex);
         pthread_join(prev, NULL);
         pthread_mutex_lock(&db->retrain_mutex);
-        /* Another trigger may have raced in during the join window. */
         if (db->retrain_running) { pthread_mutex_unlock(&db->retrain_mutex); return 0; }
     }
     db->retrain_running = 1;
@@ -159,13 +154,7 @@ int ivf_retrain_trigger(GV_Database *db) {
 void ivf_retrain_stop(GV_Database *db) {
     if (!db) return;
 
-    /* Atomically claim the join under the mutex: capture the thread handle and
-     * clear retrain_running so a concurrent caller sees "not running" and does
-     * not attempt to join the same pthread_t (which is undefined behaviour).
-     * Only the caller that observed running != 0 performs the join, outside
-     * the lock, using the captured handle. */
     pthread_mutex_lock(&db->retrain_mutex);
-    /* Join if a worker is still running OR finished but not yet reaped. */
     int should_join = db->retrain_running || db->retrain_thread_joinable;
     pthread_t thread = db->retrain_thread;
     db->retrain_running = 0;
@@ -190,8 +179,6 @@ void gv_db_set_retrain_config(GV_Database *db, float drift_threshold,
 int gv_db_trigger_retrain(GV_Database *db) {
     if (!db) return -1;
 
-    /* Await and reap any outstanding async worker (running or finished-unjoined),
-     * then run synchronously on the calling thread. */
     ivf_retrain_stop(db);
 
     return db_do_ivf_retrain(db);
@@ -201,7 +188,6 @@ void gv_db_retrain_status(const GV_Database *db, int *is_running,
                            float *last_drift) {
     if (!db) return;
 
-    /* Cast away const for mutex - the mutex is logically const here */
     GV_Database *mdb = (GV_Database *)(uintptr_t)db;
     pthread_mutex_lock(&mdb->retrain_mutex);
     if (is_running) *is_running = db->retrain_running;

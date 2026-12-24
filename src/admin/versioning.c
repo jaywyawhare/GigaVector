@@ -107,7 +107,6 @@ uint64_t version_create(GV_VersionManager *mgr, const float *data,
 {
     if (!mgr || !data || count == 0 || dimension == 0) return 0;
 
-    /* Reject if we have already reached the maximum number of active versions */
     if ((size_t)active_count(mgr) >= mgr->max_versions) return 0;
 
     if (ensure_capacity(mgr) != 0) return 0;
@@ -205,7 +204,6 @@ int version_compare(const GV_VersionManager *mgr, uint64_t v1, uint64_t v2,
     const GV_VersionEntry *e2 = find_entry(mgr, v2);
     if (!e1 || !e2) return -1;
 
-    /* Dimensions must match for a meaningful comparison */
     if (e1->dimension != e2->dimension) return -1;
 
     size_t dim        = e1->dimension;
@@ -213,7 +211,6 @@ int version_compare(const GV_VersionManager *mgr, uint64_t v1, uint64_t v2,
     size_t mod_count  = 0;
     int    total_diff = 0;
 
-    /* Compare overlapping vectors element-wise */
     for (size_t i = 0; i < min_count; i++) {
         const float *vec1 = e1->data + i * dim;
         const float *vec2 = e2->data + i * dim;
@@ -227,9 +224,7 @@ int version_compare(const GV_VersionManager *mgr, uint64_t v1, uint64_t v2,
         if (differs) mod_count++;
     }
 
-    /* Vectors present in v2 but beyond v1's count are "added" */
     *added    = (e2->count > e1->count) ? (e2->count - e1->count) : 0;
-    /* Vectors present in v1 but beyond v2's count are "removed" */
     *removed  = (e1->count > e2->count) ? (e1->count - e2->count) : 0;
     *modified = mod_count;
 
@@ -237,13 +232,10 @@ int version_compare(const GV_VersionManager *mgr, uint64_t v1, uint64_t v2,
     return total_diff;
 }
 
-/* Persistence helpers: portable little-endian scalars via core/utils.h. */
-
 int version_save(const GV_VersionManager *mgr, FILE *out)
 {
     if (!mgr || !out) return -1;
 
-    /* Header: active entry count, max_versions, next_id */
     size_t act = (size_t)active_count(mgr);
     if (write_size(out, act)              != 0) return -1;
     if (write_size(out, mgr->max_versions) != 0) return -1;
@@ -300,9 +292,6 @@ int version_load(GV_VersionManager **mgr_ptr, FILE *in)
 
         if (read_bytes(in, e->label, sizeof(e->label)) != 0) goto fail;
 
-        /* count and dimension are read straight from the file; guard the
-         * multiplications so a crafted/corrupt file can't wrap the size to a
-         * tiny allocation that read_floats then overruns (heap overflow). */
         if (e->dimension != 0 && e->count > SIZE_MAX / e->dimension) goto fail;
         size_t total_floats = e->count * e->dimension;
         if (total_floats > SIZE_MAX / sizeof(float)) goto fail;

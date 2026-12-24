@@ -39,7 +39,6 @@ static FILE *fmemopen(void *buf, size_t size, const char *mode) {
     rewind(tmp);
     return tmp;
 }
-/* getline() shim provided by core/compat.h (included below) on Windows/MinGW. */
 #endif
 
 #include "core/types.h"
@@ -92,8 +91,6 @@ static FILE *fmemopen(void *buf, size_t size, const char *mode) {
 #include <sys/time.h>
 #endif
 #include "core/compat.h"
-
-/* helpers now defined in db_stats.c and db_resource.c */
 
 void db_fill_ivfdisk_search_vectors(GV_Database *db, GV_SearchResult *results, int n)
 {
@@ -148,7 +145,7 @@ static int db_diskann_create_index(GV_Database *db, size_t dimension, const char
     GV_DiskANNConfig cfg;
     diskann_config_init(&cfg);
     cfg.data_path = data_path;
-    cfg.disable_slot_reuse = 1; /* keep ids aligned with soa_storage */
+    cfg.disable_slot_reuse = 1;
     db->hnsw_index = diskann_create(dimension, &cfg);
     return db->hnsw_index ? 0 : -1;
 }
@@ -230,10 +227,6 @@ static int db_diskann_rebuild_from_soa(GV_Database *db)
     GV_DiskANNIndex *idx = (GV_DiskANNIndex *)db->hnsw_index;
     if (n == 0) return 0;
 
-    /* Build the whole graph in one parallel pass instead of n serial inserts:
-     * ids stay 0..n-1 (aligned with soa_storage), then tombstoned slots are
-     * re-deleted. Falls back to incremental insert if the batch buffer can't be
-     * allocated. */
     float *batch = (float *)gv_alloc(n * db->dimension * sizeof(float));
     if (batch) {
         for (size_t i = 0; i < n; i++) {
@@ -275,12 +268,12 @@ static void db_init_common_fields(GV_Database *db) {
     pthread_mutex_init(&db->link_mutex, NULL);
     pthread_cond_init(&db->link_cond, NULL);
     db->async_indexing = 1;
-    db->compaction_interval_sec = 300;  /* Default: 5 minutes */
-    db->wal_compaction_threshold = 10 * 1024 * 1024;  /* Default: 10MB */
-    db->deleted_ratio_threshold = 0.1;  /* Default: 10% */
-    db->resource_limits.max_memory_bytes = 0;  /* Unlimited by default */
-    db->resource_limits.max_vectors = 0;  /* Unlimited by default */
-    db->resource_limits.max_concurrent_operations = 0;  /* Unlimited by default */
+    db->compaction_interval_sec = 300;
+    db->wal_compaction_threshold = 10 * 1024 * 1024;
+    db->deleted_ratio_threshold = 0.1;
+    db->resource_limits.max_memory_bytes = 0;
+    db->resource_limits.max_vectors = 0;
+    db->resource_limits.max_concurrent_operations = 0;
     db->current_memory_bytes = 0;
     db->current_concurrent_ops = 0;
     __atomic_store_n(&db->commit_version, 0, __ATOMIC_SEQ_CST);
@@ -292,7 +285,6 @@ static void db_init_common_fields(GV_Database *db) {
     pthread_mutex_init(&db->observability_mutex, NULL);
     gv_memory_init(&db->memory_pool);
 
-    /* IVF incremental retraining defaults */
     db->retrain_enabled = 0;
     db->retrain_drift_threshold = 0.15f;
     db->retrain_min_new_vectors = 50000;
@@ -302,10 +294,9 @@ static void db_init_common_fields(GV_Database *db) {
     db->retrain_running = 0;
     db->retrain_thread_joinable = 0;
     pthread_mutex_init(&db->retrain_mutex, NULL);
-    /* Tiered storage - disabled by default */
     db->tiering_enabled      = 0;
-    db->hot_max_age_seconds  = 86400;    /* 1 day */
-    db->warm_max_age_seconds = 604800;   /* 7 days */
+    db->hot_max_age_seconds  = 86400;
+    db->warm_max_age_seconds = 604800;
     db->hot_max_vectors      = 100000;
     db->tiered_storage       = NULL;
     db->value_store          = NULL;
@@ -313,16 +304,9 @@ static void db_init_common_fields(GV_Database *db) {
     pthread_mutex_init(&db->ab_mutex, NULL);
     db->cdc_stream = NULL;
     db->webhook_mgr = NULL;
-    db->id_map = point_id_create(1024);  /* NULL-safe: all id-map ops tolerate NULL */
+    db->id_map = point_id_create(1024);
 }
 
-/*
- * Emit an insert/update/delete change notification to the optionally-attached
- * CDC stream and/or webhook manager. No-op during WAL replay or when no sink is
- * attached. Must be called AFTER releasing db->rwlock: cdc_publish/webhook_fire
- * notify subscriber callbacks synchronously, which may re-enter the database.
- * vector_data is NULL for deletes; it is deep-copied by cdc_publish.
- */
 uint64_t db_cdc_reserve_locked(GV_Database *db) {
     if (db == NULL || db->wal_replaying || db->cdc_stream == NULL) return 0;
     return cdc_reserve(db->cdc_stream);
@@ -529,9 +513,6 @@ int db_add_vectors_parallel(GV_Database *db, const float *data, size_t count,
 
 void db_set_bulk_load(GV_Database *db, int on) {
     if (db == NULL || db->wal == NULL) return;
-    /* Group-commit the WAL during bulk load: fsync every 8192 records instead of
-     * every insert. Turning it off forces a durable flush and restores per-record
-     * fsync. db_save/db_close also flush durably, so a clean shutdown loses nothing. */
     wal_set_sync_interval(db->wal, on ? 8192 : 1);
 }
 
@@ -563,10 +544,6 @@ GV_WebhookManager *db_get_webhook_manager(const GV_Database *db) {
     return db != NULL ? db->webhook_mgr : NULL;
 }
 
-/* Identity seam (Phase 0): string primary key (chunk_id) -> internal index.
- * The chunk_id string is stored both in the vector's metadata (key "chunk_id")
- * and in db->id_map, which is persisted to a "{filepath}.ids" sidecar. */
-
 int db_add_vector_with_id_meta(GV_Database *db, const char *string_id,
                                const float *data, size_t dimension,
                                const char *const *keys, const char *const *vals,
@@ -574,7 +551,6 @@ int db_add_vector_with_id_meta(GV_Database *db, const char *string_id,
     if (db == NULL || string_id == NULL || data == NULL) {
         return -1;
     }
-    /* Prepend {chunk_id: string_id} to the caller's metadata pairs. */
     size_t total = n + 1;
     const char **k = (const char **)gv_alloc(total * sizeof(char *));
     const char **v = (const char **)gv_alloc(total * sizeof(char *));
@@ -741,7 +717,6 @@ int db_delete_by_doc(GV_Database *db, const char *doc_id) {
     if (pn < 0 || (size_t)pn >= (int)sizeof(prefix)) {
         return -1;
     }
-    /* Collect matching ids first (can't mutate the map mid-iteration). */
     DbDocScanCtx ctx = { prefix, (size_t)pn, NULL, 0, 0 };
     point_id_iterate(db->id_map, db_doc_scan_cb, &ctx);
     int deleted = 0;
@@ -757,7 +732,7 @@ int db_delete_by_doc(GV_Database *db, const char *doc_id) {
 
 int db_write_header(FILE *out, uint32_t dimension, uint64_t count, uint32_t version,
                     uint64_t checkpoint_gen) {
-    const uint32_t magic = 0x47564442; /* "GVDB" in hex */
+    const uint32_t magic = 0x47564442;
     if (write_u32(out, magic) != 0) {
         GV_LOG_ERROR("db_write_header: failed to write magic (errno=%d)", errno);
         return -1;
@@ -771,9 +746,6 @@ int db_write_header(FILE *out, uint32_t dimension, uint64_t count, uint32_t vers
     if (write_u64(out, count) != 0) {
         return -1;
     }
-    /* v7+: checkpoint generation, used to detect a WAL that predates this
-     * snapshot (crash between snapshot publish and WAL truncate) so recovery
-     * skips already-checkpointed records instead of double-applying them. */
     if (version >= 7 && write_u64(out, checkpoint_gen) != 0) {
         return -1;
     }
@@ -790,7 +762,7 @@ static int db_read_header(FILE *in, uint32_t *dimension_out, uint64_t *count_out
     if (read_u32(in, &version) != 0) {
         return -1;
     }
-    if (magic != 0x47564442 /* "GVDB" */) {
+    if (magic != 0x47564442 ) {
         GV_LOG_ERROR("db_read_header: bad magic 0x%08x (expected 0x47564442) - not a GigaVector snapshot or corrupt file",
                      magic);
         return -1;
@@ -801,9 +773,6 @@ static int db_read_header(FILE *in, uint32_t *dimension_out, uint64_t *count_out
     if (read_u64(in, count_out) != 0) {
         return -1;
     }
-    /* v7+ carries a checkpoint generation right after count. Older snapshots
-     * have none -> generation 0 (which makes recovery behave exactly as before:
-     * a WAL whose generation (0) is not < the snapshot's (0) is still replayed). */
     {
         uint64_t gen = 0;
         if (version >= 7 && read_u64(in, &gen) != 0) {
@@ -812,17 +781,10 @@ static int db_read_header(FILE *in, uint32_t *dimension_out, uint64_t *count_out
         if (checkpoint_gen_out) *checkpoint_gen_out = gen;
     }
 
-    /* Corrupt-snapshot allocation guard. The 64-bit count is attacker/
-     * corruption-controlled and is later used to size allocations of the form
-     * count * dimension * sizeof(float). Validate it here, at the single
-     * header-read site, so every loader benefits. */
     {
         uint32_t dim = *dimension_out;
         uint64_t count = *count_out;
 
-        /* (a) Reject if count * dimension * sizeof(float) would overflow a
-         * size_t. Do the multiply in the widest available integer and check
-         * each step with __builtin_mul_overflow. */
         size_t elems = 0;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, (size_t)dim, &elems)) {
@@ -836,18 +798,10 @@ static int db_read_header(FILE *in, uint32_t *dimension_out, uint64_t *count_out
             return -1;
         }
 
-        /* (b) Sanity-check the count against the actual remaining file size
-         * when the stream is seekable. A count implying far more data than the
-         * file physically contains is corrupt. We use a conservative lower
-         * bound of one byte per vector (quantized/sparse formats store fewer
-         * than dimension*sizeof(float) bytes each, so a tighter bound would
-         * risk false rejections). This still catches the pathological case of
-         * a multi-billion count in a tiny file. */
         long cur = ftell(in);
         if (cur >= 0) {
             if (fseek(in, 0, SEEK_END) == 0) {
                 long end = ftell(in);
-                /* Restore the stream position for the caller regardless. */
                 (void)fseek(in, cur, SEEK_SET);
                 if (end >= 0 && (uint64_t)end >= (uint64_t)cur) {
                     uint64_t remaining = (uint64_t)end - (uint64_t)cur;
@@ -858,8 +812,6 @@ static int db_read_header(FILE *in, uint32_t *dimension_out, uint64_t *count_out
                     }
                 }
             } else {
-                /* Best-effort: try to restore position if the SEEK_END failed
-                 * after moving; harmless if it did not move. */
                 (void)fseek(in, cur, SEEK_SET);
             }
         }
@@ -1603,11 +1555,6 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
         return NULL;
     }
 
-    /* Reject an out-of-range index type up front. An unrecognised value would
-     * otherwise be stored verbatim and silently no-op through every dispatch
-     * chain (create/save/load/search), leaving a hollow, unusable database.
-     * GV_INDEX_TYPE_KDTREE (0) is the minimum and GV_INDEX_TYPE_RABITQ the
-     * maximum valid enumerator. */
     if ((int)index_type < (int)GV_INDEX_TYPE_KDTREE ||
         (int)index_type > (int)GV_INDEX_TYPE_RABITQ) {
         GV_LOG_ERROR("db_open: index_type %d out of valid range [%d,%d]",
@@ -1615,8 +1562,6 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
         return NULL;
     }
 
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
     GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
     if (db == NULL) {
         GV_LOG_ERROR("db_open: allocation of GV_Database (%zu bytes) failed for '%s'",
@@ -1687,9 +1632,6 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
 
     if (filepath == NULL) {
         if (index_type == GV_INDEX_TYPE_IVFDISK) {
-            /* IVFDISK has no in-memory (filepath==NULL) form. db->hnsw_index is
-             * still NULL here (never created for IVFDISK in the chain above), so
-             * db_free_open_failure's db_destroy_indexes is a no-op. */
             db_free_open_failure(db);
             return NULL;
         }
@@ -1702,9 +1644,6 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
     FILE *in = fopen(filepath, "rb");
     if (in == NULL) {
         if (errno == ENOENT) return db_open_without_snapshot(db, filepath, cfg);
-        /* fopen failed with errno != ENOENT. db->hnsw_index is NULL here; route
-         * through the helper so soa_storage (created above for some index
-         * types) is not leaked. */
         GV_LOG_ERROR("db_open: fopen('%s', \"rb\") failed (errno=%d)", filepath, errno);
         db_free_open_failure(db);
         return NULL;
@@ -1760,11 +1699,6 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
 
         uint64_t wal_gen = wal_generation(db->wal);
         if (wal_gen < db->checkpoint_gen) {
-            /* The WAL predates this snapshot (crash between snapshot publish and
-             * WAL truncate): its records are already folded into the snapshot.
-             * Skip replay so they are not silently duplicated. (wal_gen and
-             * checkpoint_gen are both 0 for pre-v7 snapshots / un-checkpointed
-             * WALs, so this never triggers there - behaviour is unchanged.) */
             GV_LOG_WARN("db_open: stale WAL (gen %llu < snapshot gen %llu) discarded",
                         (unsigned long long)wal_gen, (unsigned long long)db->checkpoint_gen);
             if (wal_truncate_gen(db->wal, db->checkpoint_gen) != 0) {
@@ -1782,7 +1716,6 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
         }
     }
 
-    /* Load the chunk_id -> index map sidecar if present ("{filepath}.ids"). */
     if (filepath != NULL) {
         char ids_path[1024];
         int w = snprintf(ids_path, sizeof(ids_path), "%s.ids", filepath);
@@ -1809,9 +1742,6 @@ load_fail:
 
 int db_warmup(GV_Database *db) {
     if (db == NULL) return -1;
-    /* Prefetch the backing data/snapshot file (and WAL) into the page cache so the
-     * first queries against a freshly-opened or mmap'd/disk index don't pay cold
-     * page-fault latency. In-memory databases (no filepath) are a no-op. */
     if (db->filepath) gv_file_warmup(db->filepath);
     if (db->wal_path)  gv_file_warmup(db->wal_path);
     return 0;
@@ -1822,19 +1752,11 @@ void db_close(GV_Database *db) {
         return;
     }
 
-    /* Stop background threads FIRST: both the compaction and IVF-retrain workers
-     * take db->rwlock and dereference the index/SoA storage, so they must be
-     * joined before any of that state (or the locks) is torn down below. */
     db_linker_stop(db);
     if (db->compaction_running) {
         db_stop_background_compaction(db);
     }
     ivf_retrain_stop(db);
-    /* Tear down any running A/B test BEFORE the rwlock/index are destroyed below:
-     * the A/B worker mirrors/compares against the PRIMARY db and takes db->rwlock,
-     * so an in-flight A/B search would otherwise touch a destroyed lock/index.
-     * gv_db_ab_test_stop detaches, drains in-flight searches, and destroys the
-     * shadow db; it locks ab_mutex itself and is a no-op when no test is active. */
     gv_db_ab_test_stop(db);
 
     if (db->wal) {
@@ -1879,7 +1801,6 @@ void db_close(GV_Database *db) {
     if (db->id_map != NULL) {
         point_id_destroy(db->id_map);
     }
-    /* Background threads were already joined at the top of db_close. */
     pthread_mutex_destroy(&db->compaction_mutex);
     pthread_cond_destroy(&db->compaction_cond);
     pthread_mutex_destroy(&db->link_mutex);
@@ -1899,8 +1820,6 @@ void db_close(GV_Database *db) {
         value_store_close(db->value_store);
         db->value_store = NULL;
     }
-    /* The A/B test was already stopped/drained at the top of db_close (before the
-     * rwlock/index teardown it depends on); nothing left to detach here. */
     pthread_mutex_destroy(&db->ab_mutex);
     gv_memory_fini(&db->memory_pool);
     if (db->file_lock_held) {
@@ -1913,12 +1832,6 @@ void db_close(GV_Database *db) {
     gv_free(db);
 }
 
-/* Fully tear down a partially-constructed db from db_open_from_memory_impl's
- * error paths. Must be called only AFTER db_init_common_fields(db) has run (so
- * the compaction/resource/observability mutexes and memory pool exist). Frees
- * everything that may have been allocated so far - soa_storage (bound via
- * gv_db_alloc), metadata_index, id_map, any loaded index - without touching the
- * success path. */
 static GV_Database *db_open_from_memory_impl(const void *data, size_t size,
                                                 size_t dimension, GV_IndexType index_type,
                                                 const char *ivfdisk_data_dir, const char *ids_path) {
@@ -1928,7 +1841,6 @@ static GV_Database *db_open_from_memory_impl(const void *data, size_t size,
     if (dimension == 0) {
         return NULL;
     }
-    /* Reject an out-of-range index type (see db_open for rationale). */
     if ((int)index_type < (int)GV_INDEX_TYPE_KDTREE ||
         (int)index_type > (int)GV_INDEX_TYPE_RABITQ) {
         return NULL;
@@ -1938,8 +1850,6 @@ static GV_Database *db_open_from_memory_impl(const void *data, size_t size,
         return NULL;
     }
 
-    /* Zero-initialize so every field (e.g. otlp_config) has a defined default;
-     * db_init_common_fields sets the non-zero ones afterward. */
     GV_Database *db = (GV_Database *)gv_calloc(1, sizeof(GV_Database));
     if (db == NULL) {
         return NULL;
@@ -2019,7 +1929,6 @@ static GV_Database *db_open_from_memory_impl(const void *data, size_t size,
     }
     db_recover_id_map(db);
 
-    /* WAL is intentionally disabled for memory-backed snapshots. */
     return db;
 }
 

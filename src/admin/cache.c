@@ -13,8 +13,8 @@
 #include <time.h>
 
 typedef struct CacheEntry {
-    uint64_t key_hash;          /* Hash of query vector + params */
-    float *query_data;          /* Cached query vector (for collision check) */
+    uint64_t key_hash;
+    float *query_data;
     size_t dimension;
     size_t k;
     int distance_type;
@@ -23,14 +23,14 @@ typedef struct CacheEntry {
     float *distances;
     size_t count;
 
-    uint64_t created_at;        /* seconds */
+    uint64_t created_at;
     uint64_t last_access;
-    uint64_t access_count;      /* for LFU */
+    uint64_t access_count;
     uint64_t generation;
 
     size_t memory_size;
 
-    struct CacheEntry *lru_prev;  /* Doubly-linked list for LRU ordering */
+    struct CacheEntry *lru_prev;
     struct CacheEntry *lru_next;
     struct CacheEntry *hash_next;
 
@@ -52,7 +52,6 @@ struct GV_Cache {
 
     CacheEntry *buckets[CACHE_BUCKETS];
 
-    /* LRU doubly-linked list (head = most recently used) */
     CacheEntry *lru_head;
     CacheEntry *lru_tail;
 
@@ -124,7 +123,6 @@ static void lru_remove(GV_Cache *cache, CacheEntry *entry) {
     entry->lru_next = NULL;
 }
 
-/* Move entry to front (most recently used) of LRU list */
 static void lru_touch(GV_Cache *cache, CacheEntry *entry) {
     lru_remove(cache, entry);
 
@@ -260,7 +258,7 @@ static int is_expired(const GV_Cache *cache, const CacheEntry *entry) {
 
 static const GV_CacheConfig DEFAULT_CONFIG = {
     .max_entries = 1024,
-    .max_memory_bytes = 64 * 1024 * 1024,  /* 64MB */
+    .max_memory_bytes = 64 * 1024 * 1024,
     .ttl_seconds = 60,
     .invalidate_after_mutations = 0,
     .policy = GV_CACHE_LRU
@@ -437,7 +435,6 @@ int cache_store(GV_Cache *cache, uint64_t generation,
         return -1;
     }
 
-    /* Replace any existing entry with the same key */
     size_t bi = bucket_idx(entry->key_hash);
     for (CacheEntry *cur = cache->buckets[bi]; cur; cur = cur->hash_next) {
         if (cur->key_hash == entry->key_hash &&
@@ -450,7 +447,6 @@ int cache_store(GV_Cache *cache, uint64_t generation,
     entry->hash_next = cache->buckets[bi];
     cache->buckets[bi] = entry;
 
-    /* Add to LRU front */
     entry->lru_prev = NULL;
     entry->lru_next = cache->lru_head;
     if (cache->lru_head) cache->lru_head->lru_prev = entry;
@@ -516,7 +512,6 @@ void cache_free_result(GV_CachedResult *result) {
 int cache_get_stats(const GV_Cache *cache, GV_CacheStats *stats) {
     if (!cache || !stats) return -1;
 
-    /* Cast away const for mutex lock */
     pthread_mutex_lock(&((GV_Cache *)cache)->lock);
 
     stats->hits = cache->hits;

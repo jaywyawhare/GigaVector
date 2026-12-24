@@ -19,15 +19,15 @@ static int test_insert_count(void) {
     GV_GeoIndex *idx = geo_create();
     ASSERT(idx != NULL, "geo_create should return non-NULL");
 
-    int rc = geo_insert(idx, 0, 40.7128, -74.0060);   /* New York */
+    int rc = geo_insert(idx, 0, 40.7128, -74.0060);
     ASSERT(rc == 0, "insert point 0 should succeed");
     ASSERT(geo_count(idx) == 1, "count should be 1 after one insert");
 
-    rc = geo_insert(idx, 1, 34.0522, -118.2437);       /* Los Angeles */
+    rc = geo_insert(idx, 1, 34.0522, -118.2437);
     ASSERT(rc == 0, "insert point 1 should succeed");
     ASSERT(geo_count(idx) == 2, "count should be 2 after two inserts");
 
-    rc = geo_insert(idx, 2, 51.5074, -0.1278);         /* London */
+    rc = geo_insert(idx, 2, 51.5074, -0.1278);
     ASSERT(rc == 0, "insert point 2 should succeed");
     ASSERT(geo_count(idx) == 3, "count should be 3 after three inserts");
 
@@ -40,7 +40,7 @@ static int test_update(void) {
     ASSERT(idx != NULL, "geo_create should return non-NULL");
 
     geo_insert(idx, 0, 40.7128, -74.0060);
-    int rc = geo_update(idx, 0, 48.8566, 2.3522);      /* Move to Paris */
+    int rc = geo_update(idx, 0, 48.8566, 2.3522);
     ASSERT(rc == 0, "update should succeed");
     ASSERT(geo_count(idx) == 1, "count should remain 1 after update");
 
@@ -68,13 +68,12 @@ static int test_radius_search(void) {
     GV_GeoIndex *idx = geo_create();
     ASSERT(idx != NULL, "geo_create should return non-NULL");
 
-    geo_insert(idx, 0, 40.7128, -74.0060);   /* New York */
-    geo_insert(idx, 1, 40.7580, -73.9855);   /* Midtown Manhattan (~5km from NYC center) */
-    geo_insert(idx, 2, 34.0522, -118.2437);  /* Los Angeles (~3940km away) */
+    geo_insert(idx, 0, 40.7128, -74.0060);
+    geo_insert(idx, 1, 40.7580, -73.9855);
+    geo_insert(idx, 2, 34.0522, -118.2437);
 
     GV_GeoResult results[10];
     int n = geo_radius_search(idx, 40.7128, -74.0060, 50.0, results, 10);
-    /* Should find NYC center and Midtown within 50km, not LA */
     ASSERT(n >= 1, "radius search should find at least 1 point within 50km");
     ASSERT(n <= 2, "radius search should find at most 2 points within 50km");
 
@@ -86,9 +85,9 @@ static int test_bbox_search(void) {
     GV_GeoIndex *idx = geo_create();
     ASSERT(idx != NULL, "geo_create should return non-NULL");
 
-    geo_insert(idx, 0, 40.7128, -74.0060);   /* New York */
-    geo_insert(idx, 1, 34.0522, -118.2437);  /* Los Angeles */
-    geo_insert(idx, 2, 51.5074, -0.1278);    /* London */
+    geo_insert(idx, 0, 40.7128, -74.0060);
+    geo_insert(idx, 1, 34.0522, -118.2437);
+    geo_insert(idx, 2, 51.5074, -0.1278);
 
     GV_GeoBBox bbox = {
         .min = { .lat = 39.0, .lng = -76.0 },
@@ -104,7 +103,6 @@ static int test_bbox_search(void) {
 }
 
 static int test_haversine_distance(void) {
-    /* Distance from NYC to London is approximately 5570 km */
     double dist = geo_distance_km(40.7128, -74.0060, 51.5074, -0.1278);
     ASSERT(dist > 5000.0, "NYC-London distance should be > 5000 km");
     ASSERT(dist < 6000.0, "NYC-London distance should be < 6000 km");

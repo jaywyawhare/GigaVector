@@ -51,7 +51,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "db open failed\n");
         return 1;
     }
-    /* train */
     if (gv_ivfpq_train(db->hnsw_index, data, train) != 0) {
         fprintf(stderr, "train failed\n");
         return 1;

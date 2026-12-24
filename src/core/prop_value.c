@@ -157,7 +157,6 @@ char *gv_prop_to_string(GV_PropValue v)
     case GV_PROP_BOOL:
         return gv_strdup(v.as.b ? "true" : "false");
     case GV_PROP_BLOB: {
-        /* Return hex-encoded representation */
         size_t hex_len = v.as.blob.len * 2 + 1;
         char *hex = (char *)gv_alloc(hex_len);
         if (!hex) return NULL;
@@ -181,7 +180,7 @@ GV_PropValue gv_prop_parse(const char *raw, GV_PropType hint)
     case GV_PROP_INT64: {
         char *end = NULL;
         int64_t val = (int64_t)strtoll(raw, &end, 10);
-        if (end == raw) return gv_prop_string(raw); /* parse failed, store as string */
+        if (end == raw) return gv_prop_string(raw);
         return gv_prop_int64(val);
     }
     case GV_PROP_FLOAT64: {
@@ -202,7 +201,6 @@ GV_PropValue gv_prop_parse(const char *raw, GV_PropType hint)
         return gv_prop_string(raw);
     }
     case GV_PROP_BLOB: {
-        /* Hex-encoded input */
         size_t len = strlen(raw);
         if (len % 2 != 0) return gv_prop_null();
         size_t byte_count = len / 2;

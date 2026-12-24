@@ -65,7 +65,7 @@ static int test_publish_and_poll(void) {
     ASSERT(polled[0].type == GV_CDC_INSERT, "polled event type should be INSERT");
     ASSERT(polled[0].vector_index == 42, "polled event vector_index should be 42");
 
-    cdc_free_events(polled, (size_t)n);  /* release heap buffers poll() copied */
+    cdc_free_events(polled, (size_t)n);
     cdc_destroy(stream);
     return 0;
 }
