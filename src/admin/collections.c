@@ -169,6 +169,9 @@ static int coll_manifest_num(const GV_JsonValue *obj, const char *key, double ma
 static GV_JsonValue *coll_load_json(const char *path, int *absent) {
     errno = 0;
     FILE *f = fopen(path, "rb");
+#ifdef _WIN32
+    for (int i = 0; !f && gv_win32_file_busy(errno, i); i++) f = fopen(path, "rb");
+#endif
     *absent = !f && errno == ENOENT;
     char *buf = f ? (char *)gv_alloc(COLL_MANIFEST_MAX + 1) : NULL;
     GV_JsonValue *obj = NULL;
