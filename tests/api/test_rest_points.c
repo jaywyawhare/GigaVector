@@ -155,6 +155,46 @@ static void page(const GV_HandlerContext *c, const char *body, char *cursor, siz
     rest_response_free(r);
 }
 
+/** @brief A filtered listing long enough to use the metadata index finds the rows a scan finds, page by page. */
+static void test_long_listing(void) {
+    static const char *const filters[] = {"{\"m\":\"3\"}", "\"m == \\\"3\\\" AND n >= 100\"", "\"n > 4900\"", "\"NOT m == \\\"3\\\"\"",
+                                          "{\"m\":\"none\"}"};
+    enum { ROWS = 5000 };
+    GV_HandlerContext c = fresh(GV_INDEX_TYPE_FLAT);
+    char body[900], cursor[700];
+    size_t want[5] = {0}, rows;
+    for (int i = 0; i < ROWS; i++) {
+        char m[16], n[16];
+        const char *keys[] = {"m", "n"}, *values[] = {m, n};
+        float x[2] = {(float)i, 0};
+        snprintf(m, sizeof(m), "%d", i % 700);
+        snprintf(n, sizeof(n), "%d", i);
+        CHECK(db_add_vector_with_rich_metadata(c.db, x, 2, keys, values, 2) == 0);
+    }
+    for (int i = 0; i < ROWS; i += 9) CHECK(db_delete_vector_by_index(c.db, (size_t)i) == 0);
+    for (int i = 0; i < ROWS; i++) {
+        if (i % 9 == 0) continue;
+        want[0] += i % 700 == 3;
+        want[1] += i % 700 == 3 && i >= 100;
+        want[2] += i > 4900;
+        want[3] += i % 700 != 3;
+    }
+    for (size_t f = 0; f < 5; f++) {
+        size_t total = 0;
+        int status = 0, pages = 0;
+        cursor[0] = 0;
+        do {
+            snprintf(body, sizeof(body), "{\"limit\":%d,\"filter\":%s%s%s%s}", f == 3 ? 1000 : 2, filters[f], cursor[0] ? ",\"cursor\":\"" : "",
+                     cursor, cursor[0] ? "\"" : "");
+            page(&c, body, cursor, &rows, &status);
+            CHECK(status == 200);
+            total += rows;
+        } while (cursor[0] && status == 200 && ++pages < ROWS);
+        CHECK(total == want[f]);
+    }
+    done(&c);
+}
+
 static void test_listing(void) {
     GV_HandlerContext c = fresh(GV_INDEX_TYPE_HNSW);
     char body[900], cursor[700] = "", first[700];
@@ -409,6 +449,7 @@ int main(void) {
     RUN(test_hostile_ids);
     RUN(test_ids_survive_compaction);
     RUN(test_listing);
+    RUN(test_long_listing);
     RUN(test_filters_everywhere);
     RUN(test_search_tuning);
     RUN(test_text_and_hybrid);

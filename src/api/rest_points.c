@@ -12,9 +12,12 @@
 #include <time.h>
 
 #include "api/api_policy.h"
+#include "core/id_bitmap.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "multimodal/metadata_index.h"
 #include "schema/metadata.h"
+#include "search/filter.h"
 #include "search/filter_ops.h"
 #include "security/crypto.h"
 #include "storage/db_index_ops.h"
@@ -23,6 +26,7 @@
 #define REST_LIST_MAX 1000u
 #define REST_LIST_DEFAULT 100u
 #define REST_LIST_SCAN_MAX 200000u
+#define REST_LIST_HEAD 128u
 
 static const char REST_ID_RULE[] = "'id' must be a string of 1 to 255 bytes without control characters";
 static const char REST_ID_TAKEN[] = "id already exists";
@@ -683,13 +687,35 @@ static GV_HttpResponse *rest_list_resume(const GV_Database *db, const RestList *
                                "Rows were renumbered since this page; start the listing again");
 }
 
+/** @brief Rows that may match @p f by the metadata index; NULL when it cannot tell or reading @p left rows is quicker. The caller frees it. */
+static GV_IdBitmap *rest_filter_rows(const GV_Database *db, const RestFilter *f, size_t left) {
+    GV_IdBitmap *rows = NULL;
+    int exact;
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
+    if (db->metadata_index && f->expr && gv_filter_index_values(f->expr, db->metadata_index) / GV_FILTER_VALUES_PER_ROW < left) {
+        rows = gv_filter_build_bitmap_rows(f->expr, db->metadata_index, db->soa_storage, &exact);
+    } else if (db->metadata_index && !f->expr && f->key) {
+        const GV_IdBitmap *ids = metadata_index_query_bitmap(db->metadata_index, f->key, f->value);
+        rows = ids ? gv_id_bitmap_clone(ids) : gv_id_bitmap_create();
+    }
+    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
+    return rows;
+}
+
 /** @brief Append rows from @p at until the page, scan or byte budget is used up; advances @p at. 1 when rows may remain. */
 static int rest_list_page(const GV_Database *db, const RestList *l, size_t dim, float *vec,
                           RestCursor *at, RestSb *sb, size_t *emitted) {
     size_t total = database_count(db), scanned = 0;
     size_t row_max = rest_max_vectors(dim);
     size_t limit = l->shape.include_vectors && l->limit > row_max ? (row_max ? row_max : 1) : l->limit;
+    GV_IdBitmap *rows = NULL;
     while (at->slot < total && *emitted < limit && scanned < REST_LIST_SCAN_MAX) {
+        if (!rows && scanned > 0 && scanned % REST_LIST_HEAD == 0 && rest_filter_active(&l->filter)) {
+            size_t need = (limit - *emitted) * scanned / (*emitted ? *emitted : 1), rest = total - (size_t)at->slot;
+            rows = rest_filter_rows(db, &l->filter, need < rest ? need : rest);
+        }
+        if (rows) at->slot = gv_id_bitmap_next(rows, at->slot);
+        if (at->slot >= total) break;
         size_t slot = (size_t)at->slot++;
         scanned++;
         GV_Metadata *meta = NULL;
@@ -705,6 +731,7 @@ static int rest_list_page(const GV_Database *db, const RestList *l, size_t dim, 
         }
         metadata_free(meta);
     }
+    gv_id_bitmap_free(rows);
     return at->slot < total;
 }
 
