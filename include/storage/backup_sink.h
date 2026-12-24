@@ -27,12 +27,10 @@ typedef struct {
 } GV_BackupSink;
 
 /**
- * @brief Back up a database and hand the artifact to an object-storage sink.
+ * @brief Back up @p db and upload the artifact as @p object_name through @p sink.
  *
- * Writes a normal backup under a unique file name into a new temporary directory, invokes @p sink
- * to upload it under @p object_name, then removes both. Only this user can enter the directory,
- * except on Windows, where it inherits the access rules of its parent. This keeps the (SDK-specific,
- * network) upload out of the core while still letting backups reach the cloud.
+ * The backup is staged in a new temporary directory only this user can enter (on Windows it inherits the access
+ * rules of its parent) and removed afterwards.
  *
  * @param db          Database to back up.
  * @param object_name Destination object key (e.g. "snapshots/2026-07-25.gvbak").
@@ -46,11 +44,8 @@ int db_backup_to_sink(GV_Database *db, const char *object_name,
 /**
  * @brief Built-in command-template sink for @ref GV_BackupSink.
  *
- * @p ctx is a command-template string where "%f" expands to the local file path
- * and "%o" to the object name, e.g. "aws s3 cp %f s3://bucket/%o" or
- * "gsutil cp %f gs://bucket/%o". Runs via the shell. For safety the object name
- * is rejected if it contains shell metacharacters - operators supply trusted
- * templates and keys, not end-user input.
+ * @p ctx is a trusted shell command where "%f" expands to the local file path and "%o" to the object name, e.g.
+ * "aws s3 cp %f s3://bucket/%o". An object name with shell metacharacters is rejected.
  *
  * @return 0 if the command exits 0, non-zero otherwise.
  */

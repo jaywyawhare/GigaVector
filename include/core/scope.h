@@ -96,4 +96,4 @@ GV_SearchWork gv_search_work_take(void);
 }
 #endif
 
-#endif /* GV_SCOPE_H */
+#endif

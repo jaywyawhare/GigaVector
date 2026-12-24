@@ -40,11 +40,7 @@ int wal_append_insert(GV_WAL *wal, const float *data, size_t dimension,
                          const char *metadata_key, const char *metadata_value);
 
 /**
- * @brief Append an insert operation to the WAL with multiple metadata entries.
- *
- * The vector payload and optional metadata key/value pairs are persisted.
- * This function supports rich metadata (multiple key-value pairs per vector).
- *
+ * @brief Append an insert record with any number of metadata pairs.
  * @param wal WAL handle; must be non-NULL.
  * @param data Vector data array.
  * @param dimension Number of elements in @p data.
@@ -94,12 +90,10 @@ int wal_append_ivfdisk_append(GV_WAL *wal, uint64_t head_id, uint64_t vector_id,
                               const float *data, size_t dimension);
 
 /**
- * @brief Append a plain insert record WITHOUT the fsync durability barrier.
+ * @brief Append and flush a plain insert record WITHOUT the fsync durability barrier.
  *
- * Writes and fflush'es the record (so bytes reach the OS in order under the
- * caller's lock) but does not fsync. Returns 1 when the caller must invoke
- * wal_fsync_deferred() before reporting success, 0 when the record falls inside
- * the wal_set_sync_interval() window, and -1 on error.
+ * Returns 1 when the caller must invoke wal_fsync_deferred() before reporting success, 0 when the record falls inside
+ * the wal_set_sync_interval() window, and -1 on error. The caller serialises appends (db->wal_mutex).
  */
 int wal_append_insert_deferred(GV_WAL *wal, const float *data, size_t dimension,
                                    const char *metadata_key, const char *metadata_value);
@@ -118,10 +112,9 @@ int wal_append_update_deferred(GV_WAL *wal, size_t vector_index, const float *da
                                const char *const *metadata_values, size_t metadata_count);
 
 /**
- * @brief Complete a deferred append by fsync'ing the WAL to disk.
+ * @brief Complete a deferred append by fsync'ing the WAL; returns 0 on success.
  *
- * Safe to call off the DB write lock; it is serialized against wal_truncate so a
- * concurrent checkpoint cannot swap the file out mid-fsync. Returns 0 on success.
+ * Safe to call off the DB write lock: it is serialized against wal_truncate().
  */
 int wal_fsync_deferred(GV_WAL *wal);
 
@@ -136,13 +129,9 @@ int wal_is_failed(const GV_WAL *wal);
 void wal_poison(GV_WAL *wal);
 
 /**
- * @brief Append a whole transaction as ONE atomic record.
+ * @brief Append a whole transaction, dense inserts without metadata and deletes by index, as ONE atomic record.
  *
- * Writes @p n_inserts dense vectors (each of @p dimension floats, no metadata)
- * and @p n_deletes committed-vector indices under a single trailing CRC. On
- * replay the record is applied all-or-nothing: a torn or CRC-mismatched record
- * at the tail is discarded in full, so a crash mid-commit never leaves a
- * partially-applied transaction.
+ * Replay applies it all or not at all: a torn or CRC-mismatched record at the tail is discarded in full.
  *
  * @return 0 on success, -1 on error.
  */
@@ -170,12 +159,7 @@ int wal_replay(const char *path, size_t expected_dimension,
                   void *ctx, uint32_t expected_index_type);
 
 /**
- * @brief Replay a WAL file and deliver all metadata entries for each record.
- *
- * Newer API that passes arrays of metadata key/value pairs to the callback.
- * All operation types (INSERT, DELETE, UPDATE) are delivered to the caller.
- * Pass NULL for on_delete or on_update to skip those record types.
- *
+ * @brief Replay a WAL file, handing each record with all its metadata pairs to the callback of its type.
  * @param path WAL file path.
  * @param expected_dimension Dimension the WAL must match.
  * @param expected_index_type Index type; validated when nonzero (skipped for old WALs).
@@ -221,10 +205,9 @@ int wal_dump(const char *path, size_t expected_dimension, uint32_t expected_inde
 void wal_close(GV_WAL *wal);
 
 /**
- * @brief Set the fsync interval in records (group commit).
- * 1 (default) fsyncs every record (crash-durable). A larger interval fsyncs only
- * every N records - much faster for bulk loads at the cost of power-loss durability
- * for the last <N records. Forces a durable flush of anything currently pending.
+ * @brief Set the fsync interval in records (group commit), after flushing what is pending.
+ *
+ * 1 (default) fsyncs every record; N risks losing up to the last N - 1 records on power loss.
  */
 void wal_set_sync_interval(GV_WAL *wal, size_t interval);
 
@@ -249,11 +232,7 @@ size_t wal_get_sync_interval(const GV_WAL *wal);
 int wal_reset(const char *path);
 
 /**
- * @brief Truncate an open WAL file, resetting it to a fresh state.
- *
- * This function closes the current file handle, truncates the file,
- * and reopens it for future writes. The WAL header is rewritten.
- *
+ * @brief Reset an open WAL file to an empty log with a fresh header.
  * @param wal WAL handle; must be non-NULL.
  * @return 0 on success, -1 on error.
  */

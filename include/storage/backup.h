@@ -242,4 +242,4 @@ const char *backup_compression_string(GV_BackupCompression compression);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_BACKUP_H */
+#endif

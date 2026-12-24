@@ -41,4 +41,4 @@ char *gv_document_extract_text(GV_DocFormat fmt, const void *data, size_t len);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_DOCUMENT_EXTRACT_H */
+#endif

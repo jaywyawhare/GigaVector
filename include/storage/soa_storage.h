@@ -270,12 +270,7 @@ const float *soa_storage_get_data(const GV_SoAStorage *storage, size_t index);
 GV_Metadata *soa_storage_get_metadata(const GV_SoAStorage *storage, size_t index);
 
 /**
- * @brief Create a GV_Vector view of a vector in SoA storage (for compatibility).
- *
- * This creates a lightweight view that points into the SoA storage.
- * The returned vector should NOT be destroyed with vector_destroy.
- * It is only valid while the storage exists.
- *
+ * @brief View of a stored vector; valid while the storage exists and not to be passed to vector_destroy().
  * @param storage Storage to query; must be non-NULL.
  * @param index Vector index; must be < storage->count.
  * @param out_vector Output pointer to fill; must be non-NULL.

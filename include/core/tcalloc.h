@@ -29,9 +29,8 @@ int gv_tc_active(void);
 size_t gv_tc_release(void);
 
 /**
- * Enable (@p on != 0) or disable the custom allocator at runtime, overriding the
- * GV_ALLOC default. Safe to flip after allocations: foreign pointers are routed
- * back to libc by the ownership registry. No-op under sanitizer builds.
+ * Enable (@p on != 0) or disable the custom allocator, overriding GV_ALLOC; safe after allocations, since each
+ * pointer is freed by the allocator that made it. No-op under sanitizer builds.
  */
 void gv_tc_set_enabled(int on);
 
@@ -39,4 +38,4 @@ void gv_tc_set_enabled(int on);
 }
 #endif
 
-#endif /* GV_TCALLOC_H */
+#endif

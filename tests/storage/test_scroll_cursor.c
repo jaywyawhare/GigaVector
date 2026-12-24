@@ -1,17 +1,6 @@
 /**
  * @file test_scroll_cursor.c
- * @brief Tests for the GV_ScrollCursor keyset-based pagination API.
- *
- * Test plan
- * ---------
- * 1. Insert 500 vectors, open a cursor with page_size=50.
- * 2. Call cursor_next() 10 times; verify each page returns exactly 50
- *    unique vectors and the combined total equals 500.
- * 3. Insert 100 more vectors mid-iteration and confirm no duplicates
- *    appear in subsequent pages (snapshot isolation).
- * 4. Verify the cursor reports exhausted after all 500 original vectors.
- * 5. Verify cursor_close() resets the state safely.
- * 6. Verify cursor_open() with invalid args returns -1.
+ * @brief Scroll cursor paging: full pages, rows inserted meanwhile, exhaustion, close and bad arguments.
  */
 
 #include <stdio.h>

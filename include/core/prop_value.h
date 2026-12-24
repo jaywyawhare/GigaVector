@@ -54,4 +54,4 @@ GV_PropValue gv_prop_parse(const char *raw, GV_PropType hint);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_PROP_VALUE_H */
+#endif

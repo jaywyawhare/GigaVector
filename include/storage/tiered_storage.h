@@ -141,12 +141,7 @@ void tiered_storage_promote(const struct GV_Database *db,
                              size_t *cold_count);
 
 /**
- * @brief Configure tiered storage thresholds for a database.
- *
- * Enables tiering if not already enabled. Vectors older than
- * @p hot_max_age_sec are classified as WARM; those older than
- * @p warm_max_age_sec are classified as COLD.
- *
+ * @brief Set the age thresholds of the tiers, enabling tiering if needed.
  * @param db Database; must be non-NULL.
  * @param hot_max_age_sec   Age threshold (seconds) for HOT->WARM demotion.
  * @param warm_max_age_sec  Age threshold (seconds) for WARM->COLD demotion.
@@ -159,13 +154,10 @@ int gv_db_set_tiering_config(struct GV_Database *db,
                                size_t hot_max_vectors);
 
 /**
- * @brief Set how accesses keep vectors in a warmer tier than their age alone.
+ * @brief Set how accesses keep vectors in a warmer tier than their age alone, enabling tiering if needed.
  *
- * Layered on top of the age thresholds set by gv_db_set_tiering_config():
- *   - A vector accessed within @p access_recency_window_sec is kept HOT
- *     regardless of its insertion age (recency promotion).
- *   - A vector whose access count reaches @p hot_min_access_count is promoted
- *     one tier warmer than its age would place it (frequency promotion).
+ * A vector accessed within @p access_recency_window_sec stays HOT; one with @p hot_min_access_count accesses is placed
+ * one tier warmer than its age says.
  *
  * @param db Database; must be non-NULL. Enables tiering if not already enabled.
  * @param access_recency_window_sec Recency window in seconds (0 = disable recency promotion).
@@ -177,11 +169,7 @@ int gv_db_set_access_tiering_policy(struct GV_Database *db,
                                     uint32_t hot_min_access_count);
 
 /**
- * @brief Record an access for a vector in the database's tier manager.
- *
- * Called from the search/read path for each returned vector so that the hot
- * working set is tracked. Safe no-op when tiering is disabled.
- *
+ * @brief Record an access for a vector in the database's tier manager; no-op when tiering is disabled.
  * @param db Database; may be NULL (no-op).
  * @param vec_id Vector slot index.
  * @return 0 on success (or no-op), -1 on allocation failure.
@@ -217,4 +205,4 @@ int gv_db_tiering_stats(const struct GV_Database *db,
 }
 #endif
 
-#endif /* GIGAVECTOR_TIERED_STORAGE_H */
+#endif

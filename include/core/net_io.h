@@ -143,4 +143,4 @@ static inline int gv_net_connect(const char *host, uint16_t port,
     return fd;
 }
 
-#endif /* GIGAVECTOR_GV_NET_IO_H */
+#endif

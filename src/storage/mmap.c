@@ -69,7 +69,7 @@ void mmap_close(GV_MMap *mm) {
     gv_free(mm);
 }
 
-#else  /* POSIX */
+#else
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -115,7 +115,7 @@ void mmap_close(GV_MMap *mm) {
     gv_free(mm);
 }
 
-#endif /* _WIN32 */
+#endif
 
 void mmap_warmup(const GV_MMap *mm) {
     if (!mm || !mm->addr || mm->size == 0) return;

@@ -110,4 +110,4 @@ int gv_http_available(void);
 }
 #endif
 
-#endif /* GIGAVECTOR_CORE_HTTP_CLIENT_H */
+#endif

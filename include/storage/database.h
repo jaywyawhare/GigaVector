@@ -221,11 +221,7 @@ typedef struct {
 } GV_DetailedStats;
 
 /**
- * @brief Open an in-memory database, optionally loading from a file.
- *
- * If @p filepath points to an existing file, the database is loaded from it.
- * If the file does not exist, a new empty database is created.
- *
+ * @brief Open a database, loading @p filepath when it exists; without one it lives in memory only.
  * @param filepath Optional file path string to associate with the database.
  * @param dimension Expected dimensionality; if loading, it must match the file. 0 takes the dimension and
  *                  index type from the file or its log, and fails when there is neither.
@@ -265,13 +261,9 @@ GV_Database *db_open_with_ivfpq_config(const char *filepath, size_t dimension,
                                            GV_IndexType index_type, const GV_IVFPQConfig *ivfpq_config);
 
 /**
- * @brief Suggest an index type based on dimension and expected collection size.
+ * @brief Suggest an index type from dimension and expected collection size.
  *
- * Heuristic (when no RAM budget is supplied):
- *  - Small datasets (<= 500): FLAT.
- *  - Medium datasets (<= 20k) and low dimensions (<= 64): KDTREE.
- *  - Very large datasets (>= 500k) and high dimensions (>= 128): IVFPQ.
- *  - Otherwise: HNSW.
+ * <= 500 rows: FLAT; <= 20k rows and <= 64 dimensions: KDTREE; >= 500k rows and >= 128 dimensions: IVFPQ; else HNSW.
  *
  * @param dimension Vector dimensionality.
  * @param expected_count Estimated number of vectors to be stored.
@@ -289,12 +281,8 @@ GV_IndexType index_suggest(size_t dimension, size_t expected_count);
 size_t index_suggest_bytes_per_vector(size_t dimension, size_t metadata_bytes_per_vector);
 
 /**
- * @brief Suggest index type with an optional RAM budget.
- *
- * When @p max_memory_bytes is non-zero and estimated dataset size exceeds
- * @ref GV_INDEX_SUGGEST_RAM_THRESHOLD_RATIO of the budget, returns
- * @c GV_INDEX_TYPE_IVFDISK instead of an in-memory type.
- *
+ * @brief Suggest an index type; GV_INDEX_TYPE_IVFDISK when the estimated dataset exceeds
+ *        @ref GV_INDEX_SUGGEST_RAM_THRESHOLD_RATIO of the budget.
  * @param max_memory_bytes RAM budget in bytes; 0 disables RAM-aware selection.
  * @param bytes_per_vector Bytes per vector estimate; 0 derives from @p dimension.
  */
@@ -310,12 +298,7 @@ GV_IndexType index_suggest_with_budget(size_t dimension, size_t expected_count,
 void db_get_stats(const GV_Database *db, GV_DBStats *out);
 
 /**
- * @brief Enable or disable cosine pre-normalization for dense vectors.
- *
- * When enabled, all subsequently inserted dense vectors are L2-normalized
- * to unit length. For cosine distance, callers may safely treat it as
- * negative dot product on these normalized vectors.
- *
+ * @brief Enable or disable L2-normalizing dense vectors inserted from now on, so cosine distance can run as a dot product.
  * @param db Database handle; must be non-NULL.
  * @param enabled Non-zero to enable normalization, zero to disable.
  */
@@ -349,12 +332,7 @@ GV_Database *db_open_from_memory_ivfdisk(const void *data, size_t size,
                                             const char *ivfdisk_data_dir);
 
 /**
- * @brief Open a database by memory-mapping an existing snapshot file.
- *
- * This is a convenience wrapper around mmap_open_readonly() and
- * db_open_from_memory(). The mapping is released before this returns and the
- * resulting database has no WAL.
- *
+ * @brief Open a snapshot file through a temporary memory mapping; the resulting database has no WAL.
  * @param filepath Path to a GVDB snapshot file produced by db_save().
  * @param dimension Expected dimensionality; if non-zero, must match snapshot.
  * @param index_type Expected index type stored in the snapshot.
@@ -603,10 +581,10 @@ uint64_t db_compaction_epoch(const GV_Database *db);
 int db_wal_failed(GV_Database *db);
 
 /**
- * @brief Toggle bulk-load mode: WAL group-commit (fsync every ~8192 records) instead
- *        of fsync-per-insert. Dramatically speeds up building a persistent index.
- *        Turning it off (or db_save/db_close) restores durable per-record fsync.
- *        No-op for in-memory databases (no WAL).
+ * @brief Toggle bulk-load mode: one WAL fsync per ~8192 records instead of per insert. No-op without a WAL.
+ *
+ * Turning it off, db_save() and db_close() restore durable per-record fsync.
+ *
  * @param db Database.
  * @param on 1 to enable bulk load, 0 to restore per-record durability.
  */
@@ -642,11 +620,9 @@ int db_add_vectors_parallel(GV_Database *db, const float *data, size_t count,
                             size_t dimension, size_t num_threads);
 
 /**
- * @brief Attach (or detach) a CDC stream that receives insert/update/delete events.
+ * @brief Attach (or detach) a CDC stream that receives insert/update/delete events, except those of WAL replay.
  *
- * The database does not own the stream; the caller keeps it alive and destroys
- * it. Pass NULL to detach. Events are not emitted during WAL replay. Thread
- * safety: set this before concurrent mutations (e.g. right after db_open).
+ * The caller owns the stream and keeps it alive. Set this before concurrent mutations.
  *
  * @param db     Database.
  * @param stream CDC stream to attach, or NULL to detach.
@@ -670,10 +646,7 @@ void db_set_webhook_manager(GV_Database *db, GV_WebhookManager *mgr);
 GV_WebhookManager *db_get_webhook_manager(const GV_Database *db);
 
 /**
- * @brief Add a vector keyed by a string id (e.g. a chunk_id).
- *
- * Inserts the vector and records string_id -> internal index in the database's
- * id map. The id is also stored in the vector's metadata under key "chunk_id".
+ * @brief Add a vector keyed by a string id, which is also stored in its metadata under "chunk_id".
  * @return 0 on success, -1 on error.
  */
 int db_add_vector_with_id(GV_Database *db, const char *string_id,
@@ -771,12 +744,7 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
 GV_NODISCARD int db_save(const GV_Database *db, const char *filepath);
 
 /**
- * @brief Checkpoint the WAL: snapshot the database to its backing file and
- *        truncate the write-ahead log, bounding its growth.
- *
- * Equivalent to db_save(db, db->filepath) for a file-backed database. A
- * no-op-failure (returns -1) for in-memory databases (no filepath/WAL).
- *
+ * @brief Checkpoint: save to the backing file and truncate the WAL.
  * @return 0 on success, -1 on error or when there is nothing to checkpoint.
  */
 int db_wal_checkpoint(GV_Database *db);
@@ -844,12 +812,7 @@ int db_search_filtered(const GV_Database *db, const float *query_data, size_t k,
                           const char *filter_key, const char *filter_value);
 
 /**
- * @brief Free search results returned by any db_search* function.
- *
- * Releases the GV_Vector (including its data and metadata) pointed to by each
- * result entry. Safe to call when results[i].vector is NULL. The caller is
- * still responsible for freeing the results array itself.
- *
+ * @brief Free the vectors of search results returned by any db_search* function; the array itself stays the caller's.
  * @param results Array of search results; may be NULL.
  * @param count   Number of entries in the array.
  */
@@ -1061,24 +1024,14 @@ int db_search_with_filter_expr(const GV_Database *db, const float *query_data, s
                                   const char *filter_expr);
 
 /**
- * @brief Configure the exact search threshold for a database.
- *
- * When the number of stored vectors is less than or equal to this threshold,
- * the database may choose a brute-force exact search path instead of using
- * the index. A threshold of 0 disables automatic exact search fallback.
- *
+ * @brief Set the row count up to which searches may scan every vector instead of using the index; 0 disables that.
  * @param db Database handle; must be non-NULL.
  * @param threshold New threshold value.
  */
 void db_set_exact_search_threshold(GV_Database *db, size_t threshold);
 
 /**
- * @brief Force or disable exact search regardless of collection size.
- *
- * When enabled, the database prefers brute-force exact search over indexed
- * search for supported index types. This is primarily intended for testing
- * and benchmarking exact-search behavior.
- *
+ * @brief Force brute-force exact search for supported index types regardless of collection size.
  * @param db Database handle; must be non-NULL.
  * @param enabled Non-zero to force exact search, zero to use automatic logic.
  */

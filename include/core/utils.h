@@ -809,4 +809,4 @@ static inline GV_Metadata *metadata_copy(GV_Metadata *src) {
     }
 #define GV_TLS_KEY_ENSURE(once_var, create_fn) pthread_once(&(once_var), (create_fn))
 
-#endif /* GV_UTILS_H */
+#endif

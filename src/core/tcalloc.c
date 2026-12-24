@@ -46,7 +46,7 @@ int    gv_tc_active(void) { return 0; }
 void   gv_tc_set_enabled(int on) { (void)on; }
 size_t gv_tc_release(void) { return 0; }
 
-#else /* real allocator */
+#else
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -678,4 +678,4 @@ void gv_tc_set_enabled(int on) {
     __atomic_store_n(&g_use_libc, on ? 0 : 1, __ATOMIC_RELAXED);
 }
 
-#endif /* GV_TC_FORCE_LIBC */
+#endif

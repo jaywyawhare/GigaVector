@@ -1,11 +1,4 @@
-/**
- * test_corrupt_resilience.c - corrupt-WAL / corrupt-snapshot recovery.
- *
- * Feeds deliberately corrupted WAL and snapshot bytes to the loaders and
- * asserts they return a *defined error* (not a crash / not silent success).
- * Run under the CI ASAN/UBSAN job this also proves corruption handling does
- * not read out of bounds. A crash here fails the build (real exit code).
- */
+/** Corrupted WAL and snapshot bytes make the loaders return an error, not crash or succeed. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

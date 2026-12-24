@@ -1,12 +1,4 @@
-/**
- * test_document_errors.c - error/edge cases for the document ingest pipeline
- * (src/storage/document_ingest.c):
- *   - NULL config / NULL db / NULL text are rejected.
- *   - No embedder configured (embed == NULL and default_embedder == NULL) fails.
- *   - An embedder callback that reports an error (-1) aborts the ingest.
- *   - An empty document produces zero chunks / zero vectors (rc 0).
- *   - Deleting a non-existent document deletes nothing (returns 0).
- */
+/** Error and edge cases of the document ingest pipeline. */
 #include <stdio.h>
 #include <string.h>
 #include "storage/database.h"

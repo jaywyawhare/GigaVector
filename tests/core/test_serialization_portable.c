@@ -1,10 +1,5 @@
 /**
- * test_serialization_portable.c - verifies the core/utils.h serialization
- * helpers emit a DETERMINISTIC little-endian, fixed-width, IEEE-754 on-disk
- * format. This guards endianness/width portability: the assertions on the raw
- * emitted bytes hold identically on little- and big-endian hosts (the helpers
- * byte-serialize explicitly), so a file written on one architecture is readable
- * on another. Also checks round-trip identity for every scalar/bulk helper.
+ * The core/utils.h serialization helpers write the same little-endian, fixed-width IEEE-754 bytes on every host.
  */
 #include <stdio.h>
 #include <string.h>

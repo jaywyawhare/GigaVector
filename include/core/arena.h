@@ -39,4 +39,4 @@ size_t gv_arena_capacity(const GV_Arena *arena);
 }
 #endif
 
-#endif /* GV_ARENA_H */
+#endif

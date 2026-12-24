@@ -49,9 +49,7 @@ void  gv_libc_free(void *ptr);
 void *gv_libc_realloc(void *ptr, size_t size);
 
 /**
- * Return fully-idle allocator slabs to the OS; returns the bytes released.
- * Call at an idle checkpoint (e.g. after vacuum/compaction) to shed the peak
- * RSS a churn-heavy burst left behind. No-op on the libc path. See gv_tc_release.
+ * Return idle allocator slabs to the OS, e.g. after a compaction; returns the bytes released. No-op on the libc path.
  */
 size_t gv_release(void);
 
@@ -90,4 +88,4 @@ void  gv_db_free(struct GV_Database *db, void *ptr);
 }
 #endif
 
-#endif /* GV_MEMORY_H */
+#endif

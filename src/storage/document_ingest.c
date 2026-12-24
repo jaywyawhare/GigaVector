@@ -1,8 +1,6 @@
 /**
  * @file document_ingest.c
- * @brief Document ingest coordinator. Chunk -> embed -> db, and
- *        optionally extract triples -> kg and facts -> memory, all sharing
- *        each chunk's chunk_id.
+ * @brief Document ingest: chunk, embed, store, and optionally extract graph triples and memories under each chunk_id.
  */
 #include "storage/document_ingest.h"
 #include "storage/document_extract.h"

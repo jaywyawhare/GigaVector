@@ -1,15 +1,4 @@
-/**
- * test_db_resource.c - src/storage/db_resource.c limit + accounting checks.
- *
- * Exercises the public resource-limit API (storage/database.h):
- *   db_set_resource_limits / db_get_resource_limits
- *   db_check_resource_limits
- *   db_increment_concurrent_ops / db_decrement_concurrent_ops
- *   db_get_concurrent_operations / db_get_memory_usage
- *
- * Asserts a configured limit rejects an over-limit op and that counters track
- * correctly.
- */
+/** Resource limits reject operations over them, and the usage counters add up. */
 #include <stdio.h>
 #include <stdlib.h>
 

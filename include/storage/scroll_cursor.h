@@ -12,12 +12,7 @@ extern "C" {
 #endif
 
 /**
- * @brief Stateful scroll cursor for keyset-based pagination over the database.
- *
- * The cursor anchors on the internal insertion index (last_id) to provide
- * stable iteration: new inserts appended after cursor creation do not disturb
- * pages already yielded.  Deletes within the already-visited range are
- * silently skipped.
+ * @brief Cursor over the live rows by row index; rows added after the open are not returned, deleted ones are skipped.
  */
 typedef struct {
     uint64_t last_id;        /**< Keyset anchor: soa_storage index to resume from. */
@@ -29,11 +24,7 @@ typedef struct {
 } GV_ScrollCursor;
 
 /**
- * @brief Open a scroll cursor positioned at the beginning of the database.
- *
- * The @p query parameter is reserved for future search-guided cursors; pass
- * NULL to scroll all live vectors in insertion order.
- *
+ * @brief Open a scroll cursor positioned at the first row.
  * @param db         Database to scroll; must be non-NULL.
  * @param query      Optional query vector (currently unused, pass NULL).
  * @param page_size  Number of results to return per cursor_next() call; must be > 0.
@@ -44,12 +35,7 @@ int gv_db_cursor_open(GV_Database *db, const float *query,
                       size_t page_size, GV_ScrollCursor *out);
 
 /**
- * @brief Advance the cursor and fill the next page of results.
- *
- * Callers must pre-allocate @p out with at least cursor->page_size elements.
- * On return, @p *n is set to the number of results written (0 means
- * cursor is exhausted).
- *
+ * @brief Fill the next page of results; none are left when @p *n is 0.
  * @param db     Database; must be non-NULL.
  * @param cursor Cursor state; must be non-NULL and previously opened.
  * @param out    Output array of GV_SearchResult; must hold >= cursor->page_size.
@@ -73,4 +59,4 @@ void gv_db_cursor_close(GV_ScrollCursor *cursor);
 }
 #endif
 
-#endif /* GIGAVECTOR_SCROLL_CURSOR_H */
+#endif

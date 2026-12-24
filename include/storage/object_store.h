@@ -113,4 +113,4 @@ int object_store_list(GV_ObjectStore *os, const char *prefix, GV_ObjectListFn fn
 }
 #endif
 
-#endif /* GIGAVECTOR_OBJECT_STORE_H */
+#endif

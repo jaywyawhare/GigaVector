@@ -48,7 +48,7 @@ static void cpuid(unsigned int leaf, unsigned int subleaf,
     );
 #endif
 }
-#endif /* GV_ARCH_X86 */
+#endif
 
 unsigned int cpu_detect_features(void) {
     unsigned int cached = __atomic_load_n(&s_features, __ATOMIC_ACQUIRE);
@@ -95,7 +95,7 @@ unsigned int cpu_detect_features(void) {
         if ((ebx & avx512_bits) == avx512_bits && osxsave && ((xcr0 & 0xe6u) == 0xe6u))
             features |= GV_CPU_FEATURE_AVX512F;
     }
-#endif /* GV_ARCH_X86 */
+#endif
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
     features |= GV_CPU_FEATURE_NEON;

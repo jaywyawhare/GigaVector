@@ -56,4 +56,4 @@ void gv_enriched_results_free(GV_EnrichedResult *r, size_t n);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_DOCUMENT_SEARCH_H */
+#endif

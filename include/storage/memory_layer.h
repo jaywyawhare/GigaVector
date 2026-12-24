@@ -48,11 +48,7 @@ typedef enum {
 } GV_MemoryLinkType;
 
 /**
- * @brief Memory link structure.
- *
- * Represents a directed, typed connection between two memories.
- * Links are bidirectional - when A->B is created, B->A is also created
- * with reciprocal type and slightly reduced strength (0.9x).
+ * @brief One direction of a typed connection between two memories; memory_link_create() also stores the reverse.
  */
 typedef struct {
     char *target_memory_id;         /**< ID of the linked memory. */
@@ -236,13 +232,7 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
                       GV_DistanceType distance_type);
 
 /**
- * @brief Search for memories with advanced options.
- *
- * Provides fine-grained control over search behavior including:
- * - temporal_weight: Blend semantic similarity with recency
- * - importance_weight: How much importance score affects ranking
- * - link_boost: Boost for memories connected to top results
- *
+ * @brief Search for memories, blending similarity with recency, importance and links as @p options says.
  * @param layer Memory layer; must be non-NULL.
  * @param query_embedding Query vector embedding; must match db dimension.
  * @param k Number of results to return.
@@ -379,12 +369,9 @@ void memory_metadata_free(GV_MemoryMetadata *metadata);
 GV_MemoryLayerConfig memory_layer_config_default(void);
 
 /**
- * @brief Create a link between two memories.
+ * @brief Link two memories in both directions.
  *
- * Creates a directed link from source to target memory. Automatically
- * creates a reciprocal link (target->source) with:
- * - Reciprocal link type (supports <-> supported_by, etc.)
- * - Reduced strength (0.9x of original)
+ * The reverse link has the type memory_link_reciprocal() gives and 0.9 times the strength.
  *
  * @param layer Memory layer; must be non-NULL.
  * @param source_id Source memory ID; must be non-NULL.
@@ -430,16 +417,7 @@ int memory_link_get(GV_MemoryLayer *layer,
                         size_t max_links);
 
 /**
- * @brief Get the reciprocal link type.
- *
- * Returns the inverse relationship type:
- * - SUPPORTS <-> SUPPORTED_BY (returns SUPPORTS for bidirectional)
- * - CONTRADICTS <-> CONTRADICTS (symmetric)
- * - EXTENDS <-> EXTENDED_BY (returns EXTENDS for bidirectional)
- * - CAUSAL <-> EFFECT_OF (returns CAUSAL)
- * - EXAMPLE <-> EXEMPLIFIED_BY (returns EXAMPLE)
- * - PREREQUISITE <-> DEPENDS_ON (returns PREREQUISITE)
- *
+ * @brief Type of the reverse link: CAUSAL and CAUSES swap, as do PREREQUISITE and DEPENDENT; other types are symmetric.
  * @param link_type Original link type.
  * @return Reciprocal link type.
  */

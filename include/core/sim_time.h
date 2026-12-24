@@ -36,4 +36,4 @@ void gv_time_sleep_ms(uint32_t ms);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_SIM_TIME_H */
+#endif

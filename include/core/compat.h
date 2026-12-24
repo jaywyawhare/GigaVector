@@ -84,7 +84,7 @@ static inline ssize_t getline(char **lineptr, size_t *n, FILE *stream) {
 #define S_ISREG(m)  (((m) & _S_IFMT) == _S_IFREG)
 #endif
 
-#endif /* _WIN32 */
+#endif
 
 #include <stdio.h>
 #include <errno.h>
@@ -228,4 +228,4 @@ long gv_get_cpu_count(void);
 
 #define GV_NODISCARD __attribute__((warn_unused_result))
 
-#endif /* GV_COMPAT_H */
+#endif

@@ -14,13 +14,11 @@ extern "C" {
 
 /**
  * @file db_text.h
- * @brief A full-text index that belongs to a database and follows its rows.
+ * @brief A full-text index over one metadata field that follows the rows of a database; result ids are row numbers.
  *
- * It covers one metadata field. Inserts, metadata updates, deletes and compaction keep it current, and result ids
- * are the row numbers of vector search. The setting and the index live in "<database>.text", written with every
- * snapshot; when that file does not belong to the snapshot next to it (a crash in between, an older copy) or is
- * damaged, the index is built again from the rows. Works for index types that keep their rows: KDTREE, HNSW, FLAT,
- * LSH, RABITQ, IVFDISK and DISKANN.
+ * The setting and the index live in "<database>.text", written with every snapshot. When that file is damaged or does
+ * not belong to the snapshot next to it, the index is built again from the rows. Works for index types that keep their
+ * rows: KDTREE, HNSW, FLAT, LSH, RABITQ, IVFDISK and DISKANN.
  */
 
 #define GV_DB_TEXT_FIELD_MAX 4096u  /**< Longest indexed field name, with its terminator. */

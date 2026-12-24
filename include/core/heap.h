@@ -106,4 +106,4 @@ static inline size_t gv_topk_select(void *base, size_t n, size_t size, size_t k,
     return k;
 }
 
-#endif /* GV_HEAP_H */
+#endif

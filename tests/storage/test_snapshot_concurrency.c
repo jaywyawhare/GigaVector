@@ -1,8 +1,6 @@
 /**
  * @file test_snapshot_concurrency.c
- * @brief TSAN regression: the snapshot manager is FFI-exposed with no external
- *        lock, so concurrent snapshot_create (which gv_realloc-grows entries[])
- *        must not race snapshot_open/_get/_count/_list/_delete reading it.
+ * @brief TSAN: creating snapshots, which grows the entry array, must not race the calls that read it.
  */
 
 #include "storage/snapshot.h"

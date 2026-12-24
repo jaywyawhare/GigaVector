@@ -75,8 +75,7 @@ size_t db_txn_gc(GV_Database *db, uint64_t safe_below);
 /**
  * @brief Minimum read version among live transactions, or 0 if none are active.
  *
- * This is the GC safe-point: a tombstone with delete version <= this value is
- * invisible to every live snapshot and can be reclaimed.
+ * No live snapshot sees a tombstone with a delete version at or below it.
  */
 uint64_t db_txn_min_active_version(GV_Database *db);
 

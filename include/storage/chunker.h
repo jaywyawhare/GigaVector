@@ -43,4 +43,4 @@ void gv_chunks_free(GV_Chunk *chunks, size_t count);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CHUNKER_H */
+#endif

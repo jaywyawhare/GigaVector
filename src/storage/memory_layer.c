@@ -1346,12 +1346,7 @@ GV_MemorySearchOptions memory_search_options_default(void) {
     return options;
 }
 
-/**
- * @brief Apply exponential temporal weighting to scores.
- *
- * Formula: combined = semantic * (1 - temporal_weight) + recency * temporal_weight
- * Recency uses exponential decay: e^(-days/7) with ~5-day half-life
- */
+/** @brief Blend similarity with recency: semantic * (1 - temporal_weight) + e^(-days / 7) * temporal_weight. */
 static float apply_temporal_blend(float semantic_score, time_t creation_time,
                                    time_t current_time, float temporal_weight) {
     if (temporal_weight <= 0.0f || creation_time == 0) {

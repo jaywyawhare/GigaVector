@@ -56,7 +56,7 @@ void gv_alloc_stats(GV_AllocStats *out) {
     if (out) memset(out, 0, sizeof(*out));
 }
 int gv_alloc_stats_enabled(void) { return 0; }
-#endif /* GV_PROFILE_ALLOC */
+#endif
 
 long gv_alloc_fail_after = -1;
 long gv_alloc_fail_count = 0;

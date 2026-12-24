@@ -26,4 +26,4 @@ void gv_buf_clear(GV_Buffer *buf);
 }
 #endif
 
-#endif /* GV_BUFFER_H */
+#endif

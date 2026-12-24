@@ -376,7 +376,7 @@ int gv_http_available(void) {
     return 1;
 }
 
-#else /* !HAVE_CURL -- stub path */
+#else
 
 GV_HttpResult gv_http_perform(const GV_HttpRequest *request, GV_HttpResponse *response) {
     if (response) {
@@ -410,7 +410,7 @@ int gv_http_available(void) {
     return 0;
 }
 
-#endif /* HAVE_CURL */
+#endif
 
 /** Parse a decimal int at *@p p that ends at @p stop (any char when '\0'); advances past it. */
 static int http_take_int(const char **p, char stop, int *out) {

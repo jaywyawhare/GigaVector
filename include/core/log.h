@@ -48,9 +48,8 @@ void gv_log_set_hook(GV_LogHook hook, void *ctx);
 void gv_log_set_level(int max_level);
 
 /**
- * Format (printf-style) and emit a log record. Without a hook, or when the level is
- * suppressed, only errors are kept (gv_last_error). Formats into a bounded stack buffer via vsnprintf;
- * callers need not worry about buffer management. Thread-safe.
+ * Format (printf-style) and emit a log record, cut to a fixed length. Thread-safe. Without a hook, or when the level is
+ * suppressed, only errors are kept (gv_last_error).
  */
 void gv_log_emit(int level, const char *file, int line, const char *fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)
@@ -83,4 +82,4 @@ void gv_last_error_clear(void);
 }
 #endif
 
-#endif /* GIGAVECTOR_CORE_LOG_H */
+#endif

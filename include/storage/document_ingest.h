@@ -87,12 +87,7 @@ int gv_ingest_document(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLayer *m
                        const GV_IngestConfig *cfg, GV_IngestStats *out);
 
 /**
- * @brief Ingest a document supplied as raw bytes in a given format.
- *
- * Extracts plain text from @p data according to @p fmt (see
- * gv_document_extract_text) and forwards it to gv_ingest_document. Use
- * GV_DOC_FORMAT_AUTO (0) to sniff the format from the content.
- *
+ * @brief Extract the text of a document in a given format and ingest it like gv_ingest_document().
  * @param fmt  Document format (int-compatible with GV_DocFormat).
  * @param data Document bytes.
  * @param len  Byte length of @p data.
@@ -106,4 +101,4 @@ int gv_ingest_document_bytes(GV_Database *db, GV_KnowledgeGraph *kg, GV_MemoryLa
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_DOCUMENT_INGEST_H */
+#endif

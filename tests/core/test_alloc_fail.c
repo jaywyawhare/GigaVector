@@ -1,14 +1,4 @@
-/**
- * test_alloc_fail.c - allocation-failure (OOM) injection harness.
- *
- * Uses the test-only gv_alloc_set_fail_after()/gv_alloc_reset_fail() hook in
- * src/core/memory.c to force the n-th subsequent gv_alloc/gv_calloc/gv_realloc
- * to return NULL, then drives several subsystems and asserts they fail
- * gracefully (no crash, no UB, defined error return). Under the CI ASAN job
- * this also catches any allocations leaked on the error paths.
- *
- * Injection is reset between every case so cases stay independent.
- */
+/** Fail the n-th allocation with gv_alloc_set_fail_after() and check that every subsystem reports the error. */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>

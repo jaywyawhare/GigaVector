@@ -83,10 +83,7 @@ void gv_id_bitmap_to_bits(const GV_IdBitmap *b, uint64_t *bits, size_t nbits);
 size_t gv_id_bitmap_sample(const GV_IdBitmap *b, size_t n, uint64_t *out);
 
 /**
- * @brief Serialize to a self-contained little-endian byte buffer.
- *
- * Allocates @p *out via gv_alloc and sets @p *out_len; caller frees with
- * gv_free. Returns 0 on success, -1 on error (bad args or OOM).
+ * @brief Serialize to a little-endian byte buffer of @p *out_len bytes that the caller frees with gv_free; 0 or -1.
  */
 int gv_id_bitmap_serialize(const GV_IdBitmap *b, uint8_t **out, size_t *out_len);
 
@@ -101,4 +98,4 @@ GV_IdBitmap *gv_id_bitmap_deserialize(const uint8_t *data, size_t len);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_ID_BITMAP_H */
+#endif

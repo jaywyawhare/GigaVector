@@ -62,11 +62,7 @@ int vlog_sync(GV_VLog *vl);
 typedef int (*GV_VLogScanFn)(uint64_t offset, const void *value, size_t len, void *ctx);
 
 /**
- * @brief Walk every record in offset order, invoking @p cb for each.
- *
- * Used to rebuild an external key index after reopening the log (the log is the
- * durable source of truth; the in-memory index is derived from it).
- *
+ * @brief Walk every record in offset order, invoking @p cb for each, e.g. to rebuild a key index after reopening.
  * @return 0 if the whole log was scanned, 1 if @p cb requested early stop, -1 on error.
  */
 int vlog_scan(GV_VLog *vl, GV_VLogScanFn cb, void *ctx);
@@ -78,12 +74,7 @@ uint64_t vlog_size(const GV_VLog *vl);
 size_t vlog_record_count(const GV_VLog *vl);
 
 /**
- * @brief Garbage-collect: rewrite only live records into a fresh log.
- *
- * Walks every record, calls @p live(offset, ctx), and copies the live ones into
- * a compacted replacement that atomically supersedes the current file. The
- * old->new offset remap is returned so the caller can update its index.
- *
+ * @brief Rewrite the records @p live(offset, ctx) accepts into a new log that atomically replaces the current file.
  * @param vl Log handle (updated in place to point at the compacted file).
  * @param live Liveness predicate; must be non-NULL.
  * @param ctx Opaque context passed to @p live.
@@ -103,4 +94,4 @@ void vlog_close(GV_VLog *vl);
 }
 #endif
 
-#endif /* GIGAVECTOR_VLOG_H */
+#endif

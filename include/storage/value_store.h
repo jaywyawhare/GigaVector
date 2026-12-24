@@ -60,4 +60,4 @@ void value_store_close(GV_ValueStore *vs);
 }
 #endif
 
-#endif /* GIGAVECTOR_VALUE_STORE_H */
+#endif

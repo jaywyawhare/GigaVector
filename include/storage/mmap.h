@@ -10,12 +10,7 @@ extern "C" {
 typedef struct GV_MMap GV_MMap;
 
 /**
- * @brief Open a file as a read-only memory mapping.
- *
- * The returned mapping can be used to access the entire file contents via
- * mmap_data() / mmap_size(). The file descriptor is owned by the
- * mapping and closed on mmap_close().
- *
+ * @brief Open a file as a read-only memory mapping, released by mmap_close().
  * @param path Filesystem path to map.
  * @return New mapping handle on success, or NULL on error.
  */

@@ -119,11 +119,7 @@ int bloom_save(const GV_BloomFilter *bf, FILE *out);
 int bloom_load(GV_BloomFilter **bf_ptr, FILE *in);
 
 /**
- * @brief Merge two Bloom filters by OR-ing their bit arrays.
- *
- * Both filters must have the same num_bits and num_hashes.  The returned
- * filter's count is the sum of the two input counts (an upper bound).
- *
+ * @brief Merge two Bloom filters with the same num_bits and num_hashes; the count is the sum, an upper bound.
  * @param a  First Bloom filter (const).
  * @param b  Second Bloom filter (const).
  * @return A new merged GV_BloomFilter, or NULL on error / incompatibility.
@@ -134,4 +130,4 @@ GV_BloomFilter *bloom_merge(const GV_BloomFilter *a, const GV_BloomFilter *b);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_BLOOM_H */
+#endif
