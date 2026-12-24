@@ -32,8 +32,7 @@ static GV_KDNode *kdtree_create_node(size_t vector_index, size_t axis) {
 
 typedef struct {
     const GV_KDNode *node;
-    float bound;
-    int check;
+    float bound; /**< Least squared distance of the subtree; -1 to always visit it. */
 } GV_KDFrame;
 
 typedef struct {
@@ -42,19 +41,35 @@ typedef struct {
     size_t cap;
 } GV_KDStack;
 
-static int kd_push(GV_KDStack *st, const GV_KDNode *node, float bound, int check) {
+/** @brief Push @p node unless it is NULL; -1 on OOM. */
+static int kd_push(GV_KDStack *st, const GV_KDNode *node, float bound) {
+    if (node == NULL) {
+        return 0;
+    }
     if (st->n == st->cap) {
         size_t nc = st->cap ? st->cap * 2 : 64;
-        GV_KDFrame *g = st->items ? (GV_KDFrame *)gv_realloc(st->items, nc * sizeof(GV_KDFrame))
-                                  : (GV_KDFrame *)gv_alloc(nc * sizeof(GV_KDFrame));
+        GV_KDFrame *g = (GV_KDFrame *)gv_realloc(st->items, nc * sizeof(GV_KDFrame));
         if (g == NULL) {
             return -1;
         }
         st->items = g;
         st->cap = nc;
     }
-    st->items[st->n++] = (GV_KDFrame){ node, bound, check };
+    st->items[st->n++] = (GV_KDFrame){ node, bound };
     return 0;
+}
+
+/** @brief Push both children so the query's side pops first; the left one, both unbounded, when @p row is NULL. */
+static int kd_push_children(GV_KDStack *st, const GV_KDNode *node, const float *row, const float *query) {
+    int left = 1;
+    float bound = -1.0f;
+    if (row != NULL) {
+        float diff = query[node->axis] - row[node->axis];
+        left = query[node->axis] < row[node->axis];
+        bound = diff * diff;
+    }
+    return kd_push(st, left ? node->right : node->left, bound) != 0 ||
+           kd_push(st, left ? node->left : node->right, -1.0f) != 0 ? -1 : 0;
 }
 
 /** @brief Link the detached @p node (row already in @p storage) into the tree, setting its axis. */
@@ -448,36 +463,22 @@ static int knn_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage, 
     if (ctx->distance_type != GV_DISTANCE_EUCLIDEAN) return knn_search_scan(storage, query, ctx);
     GV_KDStack st = { NULL, 0, 0 };
     size_t left = storage->count / GV_KD_SCAN_SHARE + 1;
-    int rc = kd_push(&st, root, 0.0f, 0);
+    int rc = kd_push(&st, root, -1.0f);
     while (rc == 0 && st.n > 0) {
         GV_KDFrame f = st.items[--st.n];
         const GV_KDNode *node = f.node;
-        if (f.check && ctx->count >= ctx->capacity && f.bound >= ctx->worst_distance * ctx->worst_distance) continue;
+        if (ctx->count >= ctx->capacity && f.bound >= ctx->worst_distance * ctx->worst_distance) continue;
         if (left-- == 0) {
             rc = knn_search_scan(storage, query, ctx);
             break;
         }
 
         const float *node_data = soa_storage_get_data(storage, node->vector_index);
-        if (node_data == NULL) {
-            if ((node->right && kd_push(&st, node->right, 0.0f, 0) != 0) ||
-                (node->left && kd_push(&st, node->left, 0.0f, 0) != 0)) {
-                rc = -1;
-            }
-            continue;
+        if (node_data != NULL) {
+            float d = kd_row_distance(storage, node->vector_index, query, ctx, node_data);
+            if (!isnan(d)) knn_insert_result(ctx, node->vector_index, d);
         }
-        float d = kd_row_distance(storage, node->vector_index, query, ctx, node_data);
-        if (!isnan(d)) knn_insert_result(ctx, node->vector_index, d);
-
-        float query_value = query->data[node->axis];
-        float node_value = node_data[node->axis];
-        float diff = query_value - node_value;
-        const GV_KDNode *nearby = (query_value < node_value) ? node->left : node->right;
-        const GV_KDNode *farthest = (query_value < node_value) ? node->right : node->left;
-        if ((farthest && kd_push(&st, farthest, diff * diff, 1) != 0) ||
-            (nearby && kd_push(&st, nearby, 0.0f, 0) != 0)) {
-            rc = -1;
-        }
+        rc = kd_push_children(&st, node, node_data, query->data);
     }
     gv_free(st.items);
     return rc;
@@ -529,31 +530,18 @@ static int range_search_iter(const GV_KDNode *root, const GV_SoAStorage *storage
     GV_KDStack st = { NULL, 0, 0 };
     size_t cap = ctx->capacity < storage->count ? ctx->capacity : storage->count;
     GV_KDHit *hits = (GV_KDHit *)gv_alloc((cap ? cap : 1) * sizeof(GV_KDHit));
-    int rc = hits ? kd_push(&st, root, 0.0f, 0) : -1;
+    int rc = hits ? kd_push(&st, root, -1.0f) : -1;
     while (rc == 0 && st.n > 0) {
-        const GV_KDNode *node = st.items[--st.n].node;
+        GV_KDFrame f = st.items[--st.n];
+        const GV_KDNode *node = f.node;
+        if (ctx->distance_type == GV_DISTANCE_EUCLIDEAN && !(f.bound <= ctx->radius * ctx->radius)) continue;
+
         const float *node_data = soa_storage_get_data(storage, node->vector_index);
-        if (node_data == NULL) {
-            if ((node->right && kd_push(&st, node->right, 0.0f, 0) != 0) ||
-                (node->left && kd_push(&st, node->left, 0.0f, 0) != 0)) {
-                rc = -1;
-            }
-            continue;
+        if (node_data != NULL) {
+            float dist = kd_row_distance(storage, node->vector_index, query, ctx, node_data);
+            if (dist <= ctx->radius) kd_hits_push(hits, &ctx->count, cap, (GV_KDHit){ dist, node->vector_index });
         }
-
-        float dist = kd_row_distance(storage, node->vector_index, query, ctx, node_data);
-        if (dist <= ctx->radius) kd_hits_push(hits, &ctx->count, cap, (GV_KDHit){ dist, node->vector_index });
-
-        float query_value = query->data[node->axis];
-        float node_value = node_data[node->axis];
-        float diff = query_value - node_value;
-        const GV_KDNode *nearby = (query_value < node_value) ? node->left : node->right;
-        const GV_KDNode *farthest = (query_value < node_value) ? node->right : node->left;
-        int visit_far = ctx->distance_type != GV_DISTANCE_EUCLIDEAN || diff * diff <= ctx->radius * ctx->radius;
-        if ((visit_far && farthest && kd_push(&st, farthest, 0.0f, 0) != 0) ||
-            (nearby && kd_push(&st, nearby, 0.0f, 0) != 0)) {
-            rc = -1;
-        }
+        rc = kd_push_children(&st, node, node_data, query->data);
     }
     gv_free(st.items);
     if (rc == 0) kd_store_hits(ctx, hits, ctx->count);
@@ -589,27 +577,20 @@ static GV_KDNode *kdtree_find_min(GV_KDNode *node, size_t target_axis, const GV_
     GV_KDNode *best = NULL;
     float best_value = 0.0f;
     GV_KDStack st = { NULL, 0, 0 };
-    if (node == NULL || kd_push(&st, node, 0.0f, 0) != 0) {
+    if (kd_push(&st, node, -1.0f) != 0) {
         return NULL;
     }
     while (st.n > 0) {
         GV_KDNode *cur = (GV_KDNode *)st.items[--st.n].node;
-        int consider = 1;
         if (cur->axis == target_axis && cur->left != NULL) {
-            consider = 0;
-            if (kd_push(&st, cur->left, 0.0f, 0) != 0) break;
-        } else if (cur->axis != target_axis) {
-            if ((cur->right && kd_push(&st, cur->right, 0.0f, 0) != 0) ||
-                (cur->left && kd_push(&st, cur->left, 0.0f, 0) != 0)) {
-                break;
-            }
+            if (kd_push(&st, cur->left, -1.0f) != 0) break;
+            continue;
         }
-        if (consider) {
-            const float *d = soa_storage_get_data(storage, cur->vector_index);
-            if (d != NULL && (best == NULL || d[target_axis] < best_value)) {
-                best = cur;
-                best_value = d[target_axis];
-            }
+        if (cur->axis != target_axis && kd_push_children(&st, cur, NULL, NULL) != 0) break;
+        const float *d = soa_storage_get_data(storage, cur->vector_index);
+        if (d != NULL && (best == NULL || d[target_axis] < best_value)) {
+            best = cur;
+            best_value = d[target_axis];
         }
     }
     int oom = st.n > 0;
