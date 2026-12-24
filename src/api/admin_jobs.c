@@ -122,11 +122,6 @@ void admin_jobs_destroy(GV_AdminJobs *jobs) {
     gv_free(jobs);
 }
 
-int admin_jobs_submit(GV_AdminJobs *jobs, const char *kind, GV_JobFn fn, void *arg,
-                      GV_JobFreeFn free_fn, uint64_t *id_out) {
-    return admin_jobs_submit_scoped(jobs, NULL, kind, fn, arg, free_fn, id_out);
-}
-
 int admin_jobs_in_scope(GV_AdminJobs *jobs, uint64_t id, const char *scope) {
     if (!jobs || id == 0) return 0;
     pthread_mutex_lock(&jobs->mutex);

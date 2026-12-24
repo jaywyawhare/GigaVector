@@ -42,10 +42,6 @@ int repl_transport_set_auth(GV_ReplTransport *transport, const char *secret,
 int repl_transport_start(GV_ReplTransport *transport);
 int repl_transport_stop(GV_ReplTransport *transport);
 
-/** Push the WAL record at @p entry_index (0-based) to connected remote followers. */
-int repl_transport_broadcast_entry(GV_ReplTransport *transport, GV_Database *db,
-                                   uint64_t entry_index);
-
 /** Push WAL records [@p first, @p first + @p count) to remote followers. */
 int repl_transport_broadcast_range(GV_ReplTransport *transport, GV_Database *db,
                                    uint64_t first, uint64_t count);

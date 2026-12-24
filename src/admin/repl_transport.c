@@ -1153,11 +1153,6 @@ int repl_parse_frame_buffer(const uint8_t *data, size_t len, size_t max_bytes,
     return 0;
 }
 
-int repl_transport_broadcast_entry(GV_ReplTransport *transport, GV_Database *db,
-                                   uint64_t entry_index) {
-    return repl_transport_broadcast_range(transport, db, entry_index, 1);
-}
-
 int repl_transport_broadcast_range(GV_ReplTransport *transport, GV_Database *db,
                                    uint64_t first, uint64_t count) {
     if (!transport || !db) return -1;

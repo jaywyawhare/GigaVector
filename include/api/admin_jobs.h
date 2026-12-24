@@ -31,14 +31,10 @@ GV_AdminJobs *admin_jobs_create(size_t max_pending);
 void admin_jobs_destroy(GV_AdminJobs *jobs);
 
 /**
- * @brief Queue a job.
+ * @brief Queue a job that belongs to @p scope (NULL = none), copied.
  * @param kind short label, copied
  * @return 0 with *id_out set; -1 when the queue is full or on allocation failure.
  */
-int admin_jobs_submit(GV_AdminJobs *jobs, const char *kind, GV_JobFn fn, void *arg,
-                      GV_JobFreeFn free_fn, uint64_t *id_out);
-
-/** @brief admin_jobs_submit for a job that belongs to @p scope (NULL = none), copied. */
 int admin_jobs_submit_scoped(GV_AdminJobs *jobs, const char *scope, const char *kind, GV_JobFn fn,
                              void *arg, GV_JobFreeFn free_fn, uint64_t *id_out);
 
