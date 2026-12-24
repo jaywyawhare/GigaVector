@@ -10,7 +10,7 @@ import unittest
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from gigavector import GigaVector, GigaVectorError
+from gigavector import _pack, GigaVector, GigaVectorError
 
 
 @unittest.skipUnless(os.environ.get("GV_URL"), "GV_URL not set")
@@ -55,6 +55,9 @@ class ClientTest(unittest.TestCase):
             with self.assertRaises(GigaVectorError) as e:
                 packed.search(bad, 1)
             self.assertEqual(e.exception.status, 400)
+        self.assertEqual(_pack(b"\1\2"), _pack([1, 2]))
+        with self.assertRaises(ValueError):
+            _pack(memoryview(bytes(4)).cast("B", (2, 2)))
 
     def test_searches(self):
         hits = self.docs.search([1, 0, 0, 0], 3, filter='n == "2"')

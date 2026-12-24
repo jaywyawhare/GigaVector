@@ -151,9 +151,11 @@ def _collection_path(name: str) -> str:
 
 def _pack(vector: Any) -> str:
     """Base64 of the little-endian float32 values of a numpy array or any iterable of numbers."""
-    if hasattr(vector, "astype"):
+    if getattr(vector, "ndim", 1) != 1:
+        raise ValueError("a vector must have one dimension")
+    if hasattr(vector, "astype") and hasattr(vector, "tobytes"):
         return base64.b64encode(vector.astype("<f4").tobytes()).decode()
-    values = array.array("f", vector)
+    values = array.array("f", list(vector))
     if sys.byteorder == "big":
         values.byteswap()
     return base64.b64encode(values.tobytes()).decode()
