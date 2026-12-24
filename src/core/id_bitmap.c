@@ -68,6 +68,14 @@ static size_t chunk_search(const GV_IdBitmap *b, uint64_t key, int *found)
     return lo;
 }
 
+/** @brief The chunk of @p b that would hold @p id, or NULL. */
+static GV_IdChunk *chunk_of(const GV_IdBitmap *b, uint64_t id)
+{
+    int found = 0;
+    size_t idx = b ? chunk_search(b, id >> 16, &found) : 0;
+    return found ? &b->chunks[idx] : NULL;
+}
+
 static uint32_t array_search(const uint16_t *arr, uint32_t n, uint16_t v, int *found)
 {
     uint32_t lo = 0, hi = n;
@@ -191,8 +199,7 @@ static int chunk_remove(GV_IdChunk *ch, uint16_t v)
 
 GV_IdBitmap *gv_id_bitmap_create(void)
 {
-    GV_IdBitmap *b = (GV_IdBitmap *)gv_calloc(1, sizeof(*b));
-    return b;
+    return (GV_IdBitmap *)gv_calloc(1, sizeof(GV_IdBitmap));
 }
 
 void gv_id_bitmap_clear(GV_IdBitmap *b)
@@ -230,26 +237,18 @@ int gv_id_bitmap_add(GV_IdBitmap *b, uint64_t id)
 
 int gv_id_bitmap_remove(GV_IdBitmap *b, uint64_t id)
 {
-    if (!b) return 0;
-    uint64_t key = id >> 16;
-    uint16_t lo = (uint16_t)(id & 0xFFFFu);
-    int found = 0;
-    size_t idx = chunk_search(b, key, &found);
-    if (!found) return 0;
-    chunk_remove(&b->chunks[idx], lo);
-    if (b->chunks[idx].card == 0) chunk_remove_at(b, idx);
+    GV_IdChunk *ch = chunk_of(b, id);
+    if (!ch) return 0;
+    chunk_remove(ch, (uint16_t)(id & 0xFFFFu));
+    if (ch->card == 0) chunk_remove_at(b, (size_t)(ch - b->chunks));
     return 0;
 }
 
 int gv_id_bitmap_contains(const GV_IdBitmap *b, uint64_t id)
 {
-    if (!b) return 0;
-    uint64_t key = id >> 16;
+    const GV_IdChunk *ch = chunk_of(b, id);
+    if (!ch) return 0;
     uint16_t lo = (uint16_t)(id & 0xFFFFu);
-    int found = 0;
-    size_t idx = chunk_search(b, key, &found);
-    if (!found) return 0;
-    const GV_IdChunk *ch = &b->chunks[idx];
     if (ch->type == GV_IDBM_CONT_BITMAP) return bitmap_test(ch->c.bits, lo);
     int f2 = 0;
     (void)array_search(ch->c.arr, ch->card, lo, &f2);
@@ -258,11 +257,9 @@ int gv_id_bitmap_contains(const GV_IdBitmap *b, uint64_t id)
 
 unsigned gv_id_bitmap_window(const GV_IdBitmap *b, uint64_t base, uint64_t out[64])
 {
-    int found = 0;
-    size_t idx = b ? chunk_search(b, base >> 16, &found) : 0;
+    const GV_IdChunk *ch = chunk_of(b, base);
     memset(out, 0, 64 * sizeof(uint64_t));
-    if (!found) return 0;
-    const GV_IdChunk *ch = &b->chunks[idx];
+    if (!ch) return 0;
     uint32_t lo = (uint32_t)(base & 0xF000u);
     unsigned n = 0;
     if (ch->type == GV_IDBM_CONT_BITMAP) {
