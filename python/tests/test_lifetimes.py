@@ -408,5 +408,51 @@ class TestBorrowedHandles(LifetimeCase):
         """)
 
 
+class TestClosedParts(LifetimeCase):
+    """Closing an index, context or client closes what still uses it."""
+
+    def test_bm25(self) -> None:
+        self.survive("""
+            bm25 = gv.BM25Index()
+            bm25.add_document(0, "some words")
+            hybrid = gv.HybridSearcher(database(), bm25)
+            bm25.close()
+            refused(hybrid.search_text_only, "words", 1)
+        """)
+
+    def test_gpu_context(self) -> None:
+        self.survive("""
+            with gv.GPUContext() as ctx:
+                index = gv.GPUIndex(ctx, [[1.0, 2.0]])
+            refused(index.search, [1.0, 2.0], gv.GPUSearchParams(k=1))
+            index.close()
+        """)
+
+    def test_llm_and_embeddings(self) -> None:
+        if "curl" not in gv.build_features():
+            self.skipTest("needs libcurl")
+        self.survive("""
+            llm = gv.LLM(gv.LLMConfig(gv.LLMProvider.CUSTOM, "k" * 40, "m", base_url="http://127.0.0.1:9/v1"))
+            graph = gv.ContextGraph(gv.ContextGraphConfig(llm=llm))
+            llm.close()
+            refused(graph.extract, "Ann knows Bob.")
+
+            def service():
+                return gv.EmbeddingService(gv.EmbeddingConfig(gv.EmbeddingProvider.CUSTOM, "k" * 40, "m",
+                                                              "http://127.0.0.1:9/v1", 3))
+            made = service()
+            graph = gv.ContextGraph(gv.ContextGraphConfig(embedding_service=made, embedding_dimension=3))
+            made.close()
+            refused(graph.add_entities, [gv.GraphEntity(name="Ann")])
+
+            made = service()
+            layer = gv.MemoryLayer(database(), gv.MemoryLayerConfig(
+                enable_context_graph=True,
+                context_graph_config=gv.ContextGraphConfig(embedding_service=made, embedding_dimension=3)))
+            made.close()
+            refused(layer.add, "Ann knows Bob.", [1.0, 0.0, 0.0])
+        """)
+
+
 if __name__ == "__main__":
     unittest.main()

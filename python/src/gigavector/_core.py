@@ -2063,6 +2063,7 @@ class LLM(_Closeable):
     def close(self) -> None:
         """Close the LLM client and release resources."""
         if not self._closed and self._llm != ffi.NULL:
+            _close_dependents(self)
             lib.gv_llm_destroy(self._llm)
             self._llm = ffi.NULL
             self._closed = True
@@ -2219,6 +2220,7 @@ class EmbeddingService(_Closeable):
     def close(self) -> None:
         """Close the embedding service and release resources."""
         if not self._closed and self._service != ffi.NULL:
+            _close_dependents(self)
             lib.gv_embedding_service_destroy(self._service)
             self._service = ffi.NULL
             self._closed = True
@@ -2650,6 +2652,8 @@ class MemoryLayer(_Closeable):
         
         self._db = db
         _depend(self, "db", db)
+        if config.enable_context_graph:
+            _depend(self, "embedding_service", cg_cfg.embedding_service)
         self._closed = False
         self._owned = True
 
@@ -3179,6 +3183,8 @@ class ContextGraph(_Closeable):
         self._graph = lib.gv_context_graph_create(c_config)
         if self._graph == ffi.NULL:
             raise RuntimeError("Failed to create context graph")
+        _depend(self, "llm", config.llm)
+        _depend(self, "embedding_service", config.embedding_service)
         self._config = config
         self._closed = False
 
@@ -3579,6 +3585,7 @@ class GPUContext(_Closeable):
 
     def close(self) -> None:
         if not self._closed and self._ctx != ffi.NULL:
+            _close_dependents(self)
             lib.gv_gpu_destroy(self._ctx)
             self._ctx = ffi.NULL
             self._closed = True
@@ -3636,6 +3643,7 @@ class GPUIndex(_Closeable):
             raise ValueError("Either vectors or db must be provided")
         if self._index == ffi.NULL:
             raise RuntimeError("Failed to create GPU index")
+        _depend(self, "ctx", ctx)
         self._closed = False
 
     def close(self) -> None:
@@ -4932,6 +4940,7 @@ class BM25Index(_Closeable):
 
     def close(self) -> None:
         if not self._closed and self._index != ffi.NULL:
+            _close_dependents(self)
             lib.gv_bm25_destroy(self._index)
             self._index = ffi.NULL
             self._closed = True
@@ -5066,11 +5075,11 @@ class HybridSearcher(_Closeable):
     def __init__(self, db: Database, bm25: BM25Index | None = None, config: HybridConfig | None = None) -> None:
         """Without ``bm25`` the text side is the index of :meth:`Database.enable_text_search`."""
         self._db = db
-        self._bm25 = bm25
         self._searcher = lib.gv_hybrid_create(db._db, bm25._index if bm25 else ffi.NULL, _hybrid_config(config))
         if self._searcher == ffi.NULL:
             raise RuntimeError("Failed to create hybrid searcher")
         _depend(self, "db", db)
+        _depend(self, "bm25", bm25)
         self._closed = False
 
     def close(self) -> None:
