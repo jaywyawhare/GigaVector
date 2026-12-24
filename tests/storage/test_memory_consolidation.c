@@ -3,6 +3,8 @@
  * @brief Unit tests for memory consolidation (memory_consolidation.h).
  */
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include "core/memory.h"
 #include <stdlib.h>
@@ -252,26 +254,54 @@ static int test_consolidate_pair(void) {
     return 0;
 }
 
-static int test_memory_update_from_new(void) {
+/** @brief Update one memory from another while allocation @p fail_at fails (never when negative); @p fired tells whether it did. */
+static int update_from_new(long fail_at, int *fired) {
     GV_Database *db;
     GV_MemoryLayer *layer = create_test_layer(&db);
     ASSERT(layer != NULL, "memory layer creation");
 
     float emb1[DIM] = {1.0f, 0.0f, 0.0f, 0.0f};
     float emb2[DIM] = {0.8f, 0.2f, 0.0f, 0.0f};
+    GV_MemoryMetadata better = {.memory_type = GV_MEMORY_TYPE_PREFERENCE, .importance_score = 0.75};
 
     char *id1 = memory_add(layer, "User works at Company A", emb1, NULL, NULL);
     ASSERT(id1 != NULL, "add memory 1");
 
-    char *id2 = memory_add(layer, "User now works at Company B", emb2, NULL, NULL);
+    char *id2 = memory_add(layer, "User now works at Company B", emb2, &better, NULL);
     ASSERT(id2 != NULL, "add memory 2");
 
-    int ret = memory_update_from_new(layer, id1, id2);
-    (void)ret;
+    uint64_t failures = gv_alloc_failures();
+    if (fail_at >= 0) gv_alloc_set_fail_after(fail_at);
+    int rc = memory_update_from_new(layer, id1, id2);
+    gv_alloc_reset_fail();
+    *fired = gv_alloc_failures() != failures;
+
+    GV_MemoryResult got;
+    int kept = memory_get(layer, id2, &got) == 0;
+    if (kept) memory_result_free(&got);
+    ASSERT(rc == 0 || kept, "a failed update keeps the new memory");
+    int found = memory_get(layer, id1, &got) == 0;
+    int taken = found && got.metadata != NULL && got.metadata->memory_type == GV_MEMORY_TYPE_PREFERENCE;
+    int same_id = found && got.memory_id != NULL && strcmp(got.memory_id, id1) == 0;
+    if (found) memory_result_free(&got);
+    ASSERT(!found || (same_id && (kept || taken)), "the new memory goes only once the old one has its metadata");
+    ASSERT(*fired || (rc == 0 && !kept && taken), "the update succeeds and keeps the id of the old memory");
 
     gv_free(id1);
     gv_free(id2);
     cleanup(layer, db);
+    return 0;
+}
+
+static int test_memory_update_from_new(void) {
+    int fired = 0;
+    if (update_from_new(-1, &fired) != 0) return -1;
+    fired = 1;
+    for (long f = 0; fired; f++) {
+        if (update_from_new(f, &fired) == 0) continue;
+        fprintf(stderr, "  allocation %ld failed\n", f);
+        return -1;
+    }
     return 0;
 }
 
@@ -331,6 +361,42 @@ static int test_merge_rows_without_content(void) {
     return 0;
 }
 
+typedef struct {
+    GV_MemoryLayer *layer;
+    atomic_int done;
+} Finder;
+
+static void *find_all(void *arg) {
+    Finder *f = (Finder *)arg;
+    GV_MemoryPair pairs[4];
+    size_t n = 0;
+    (void)memory_find_similar(f->layer, 0.5, pairs, 4, &n);
+    memory_pairs_free(pairs, n);
+    atomic_store(&f->done, 1);
+    return NULL;
+}
+
+static int test_find_similar_waits_for_writers(void) {
+    GV_Database *db;
+    GV_MemoryLayer *layer = create_test_layer(&db);
+    ASSERT(layer != NULL, "memory layer creation");
+    const float vec[DIM] = {1.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 3; i++) ASSERT(db_add_vector(db, vec, DIM) == 0, "add a row that is no memory");
+
+    Finder f = {.layer = layer};
+    pthread_t t;
+    pthread_rwlock_wrlock(&db->rwlock);
+    ASSERT(pthread_create(&t, NULL, find_all, &f) == 0, "thread");
+    struct timespec pause = {0, 100 * 1000 * 1000};
+    nanosleep(&pause, NULL);
+    int early = atomic_load(&f.done);
+    pthread_rwlock_unlock(&db->rwlock);
+    pthread_join(t, NULL);
+    cleanup(layer, db);
+    ASSERT(!early, "rows are not read while a writer holds the lock");
+    return 0;
+}
+
 int main(void) {
     int failed = 0;
     int passed = 0;
@@ -350,6 +416,7 @@ int main(void) {
         {"test_memory_update_from_new",      test_memory_update_from_new},
         {"test_find_similar_high_threshold", test_find_similar_high_threshold},
         {"test_merge_rows_without_content",  test_merge_rows_without_content},
+        {"test_find_similar_waits_for_writers", test_find_similar_waits_for_writers},
     };
 
     int num_tests = (int)(sizeof(tests) / sizeof(tests[0]));

@@ -11,7 +11,7 @@
 #include "storage/database.h"
 #include "schema/metadata.h"
 #include "schema/vector.h"
-#include "storage/soa_storage.h"
+#include "storage/db_internal.h"
 
 static void l2_normalize(float *vector, size_t dimension) {
     if (vector == NULL || dimension == 0) {
@@ -100,35 +100,29 @@ int memory_find_similar(GV_MemoryLayer *layer, double threshold,
     
     *actual_count = 0;
     
-    size_t row_count = layer->db->count;
-    if (row_count < 2 || layer->db->soa_storage == NULL) {
+    size_t row_count = db_slot_count_shared(layer->db);
+    if (row_count < 2) {
         return 0;
     }
     
+    size_t dimension = layer->db->dimension;
+    float *vec_data = (float *)gv_alloc(dimension * sizeof(float));
     GV_SearchResult *search_results = (GV_SearchResult *)gv_alloc(100 * sizeof(GV_SearchResult));
-    if (search_results == NULL) {
+    if (vec_data == NULL || search_results == NULL) {
+        gv_free(vec_data);
+        gv_free(search_results);
         return -1;
     }
     
     size_t pair_idx = 0;
     
     for (size_t i = 0; i < row_count && pair_idx < max_pairs; i++) {
-        if (soa_storage_is_deleted(layer->db->soa_storage, i) != 0) {
-            continue;
-        }
-        
-        const float *vec_data = soa_storage_get_data(layer->db->soa_storage, i);
-        if (vec_data == NULL) {
-            continue;
-        }
-        
-        const char *mem_id_1 = metadata_find(soa_storage_get_metadata(layer->db->soa_storage, i), "memory_id");
-        if (mem_id_1 == NULL) {
-            continue;
-        }
-        
-        int count = db_search(layer->db, vec_data, 10, search_results, GV_DISTANCE_COSINE);
+        GV_Metadata *metadata = NULL;
+        int copied = db_get_vector_copy(layer->db, i, vec_data, dimension, &metadata) == 0;
+        const char *mem_id_1 = copied ? metadata_find(metadata, "memory_id") : NULL;
+        int count = mem_id_1 == NULL ? -1 : db_search(layer->db, vec_data, 10, search_results, GV_DISTANCE_COSINE);
         if (count < 0) {
+            metadata_free(metadata);
             continue;
         }
         
@@ -167,8 +161,10 @@ int memory_find_similar(GV_MemoryLayer *layer, double threshold,
         }
 
         gv_search_results_free(search_results, (size_t)count);
+        metadata_free(metadata);
     }
 
+    gv_free(vec_data);
     gv_free(search_results);
     *actual_count = pair_idx;
     return 0;
@@ -330,17 +326,21 @@ int memory_update_from_new(GV_MemoryLayer *layer,
         return -1;
     }
     
+    int rc = -1;
     if (new_mem.metadata) {
         new_mem.metadata->timestamp = time(NULL);
-        memory_update(layer, existing_memory_id, NULL, new_mem.metadata);
+        gv_free(new_mem.metadata->memory_id);
+        new_mem.metadata->memory_id = NULL;
+        rc = memory_update(layer, existing_memory_id, NULL, new_mem.metadata);
     }
-    
-    memory_delete(layer, new_memory_id);
+    if (rc == 0) {
+        memory_delete(layer, new_memory_id);
+    }
     
     memory_result_free(&existing);
     memory_result_free(&new_mem);
     
-    return 0;
+    return rc;
 }
 
 int memory_link(GV_MemoryLayer *layer, const char *memory_id_1,

@@ -930,9 +930,7 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
         }
 
         for (int i = 0; i < count; i++) {
-            if (temp_results[i].content != NULL || temp_results[i].memory_id != NULL) {
-                memory_result_free(&temp_results[i]);
-            }
+            memory_result_free(&temp_results[i]);
         }
 
         count = (int)out_count;
@@ -1547,9 +1545,7 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
     }
 
     for (int i = 0; i < valid_count; i++) {
-        if (temp_results[i].content != NULL || temp_results[i].memory_id != NULL) {
-            memory_result_free(&temp_results[i]);
-        }
+        memory_result_free(&temp_results[i]);
     }
 
     gv_free(indices);

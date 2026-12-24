@@ -126,6 +126,28 @@ static int test_memory_source_filter(void) {
     return 0;
 }
 
+/** @brief Rows that are no memories have metadata too; a leak checker sees when the ones left out are not freed. */
+static int test_memory_search_foreign_rows(void) {
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    GV_MemoryLayer *layer = memory_layer_create(db, NULL);
+    ASSERT(layer != NULL, "create memory layer");
+    for (int i = 0; i < 6; i++) {
+        const float v[4] = {1.0f, (float)i, 0.0f, 0.0f};
+        ASSERT(db_add_vector_with_metadata(db, v, 4, "source", "elsewhere") == 0, "add row");
+    }
+    const float query[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    GV_MemoryResult results[2];
+    int n = memory_search(layer, query, 2, results, GV_DISTANCE_EUCLIDEAN);
+    ASSERT(n == 2, "two rows");
+    for (int i = 0; i < n; i++) memory_result_free(&results[i]);
+    n = memory_search_advanced(layer, query, 2, results, GV_DISTANCE_EUCLIDEAN, NULL);
+    ASSERT(n == 2, "two rows from the advanced search");
+    for (int i = 0; i < n; i++) memory_result_free(&results[i]);
+    memory_layer_destroy(layer);
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"memory_layer_config_default", test_memory_layer_config_default},
@@ -135,6 +157,7 @@ int main(void) {
         {"memory_link_reciprocal", test_memory_link_reciprocal},
         {"memory_extract_embeddings_zeroed", test_memory_extract_embeddings_zeroed},
         {"memory_source_filter", test_memory_source_filter},
+        {"memory_search_foreign_rows", test_memory_search_foreign_rows},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;
