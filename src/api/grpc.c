@@ -376,9 +376,10 @@ typedef struct {
     struct GV_GrpcServer *server;
     int fd;
     void *tls;
-    uint64_t deadline_us;
+    uint64_t deadline_us;   /**< End of the write under way; set by send_message(). */
     const GV_ApiPrincipal *principal;
     int wide;
+    int broken;             /**< A frame was not written whole, so the stream has lost its framing. */
 } GV_GrpcIo;
 
 struct GV_GrpcServer {
@@ -546,10 +547,13 @@ static int io_write_all(GV_GrpcIo *io, const uint8_t *buf, size_t len) {
     return 0;
 }
 
-/** @brief Send a complete framed message: [len][type][request_id][payload]. */
+/** @brief Send a complete framed message within the request timeout: [len][type][request_id][payload]. */
 static int send_message(GV_GrpcIo *io, uint8_t msg_type, uint32_t request_id,
                         const uint8_t *payload, size_t payload_len) {
+    if (io->broken) return -1;
+    io->broken = 1;
     if (payload_len > UINT32_MAX - 5) return -1;
+    if (io->server) io->deadline_us = trace_get_time_us() + 1000ULL * io->server->config.request_timeout_ms;
     uint32_t length = (uint32_t)(5 + payload_len);
     uint8_t header[9];
     gv_put_u32_be(header, length);
@@ -560,6 +564,7 @@ static int send_message(GV_GrpcIo *io, uint8_t msg_type, uint32_t request_id,
     if (payload_len > 0 && payload) {
         if (io_write_all(io, payload, payload_len) != 0) return -1;
     }
+    io->broken = 0;
     return 0;
 }
 
@@ -1277,10 +1282,7 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
     msg.payload = c->payload;
     msg.payload_len = c->payload_len;
 
-    uint32_t timeout_ms = server->config.request_timeout_ms ? server->config.request_timeout_ms
-                                                            : GV_GRPC_DEFAULT_REQUEST_TIMEOUT_MS;
-    GV_GrpcIo io = {server, c->fd, c->tls, trace_get_time_us() + 1000ULL * timeout_ms,
-                    c->authenticated ? &c->principal : NULL, 0};
+    GV_GrpcIo io = {server, c->fd, c->tls, 0, c->authenticated ? &c->principal : NULL, 0, 0};
     uint64_t start_us = trace_get_time_us();
     GV_ATOMIC_INC(&server->total_requests);
     GV_ATOMIC_ADD(&server->bytes_received, 4 + msg.length);
@@ -1320,6 +1322,7 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
     } else {
         dispatch_message(&io, &msg);
     }
+    if (io.broken) c->close_after = 1;
 
     GV_ATOMIC_ADD(&server->total_latency_us, trace_get_time_us() - start_us);
     GV_ATOMIC_INC(&server->latency_samples);
@@ -1851,7 +1854,7 @@ int grpc_get_stats(const GV_GrpcServer *server, GV_GrpcStats *stats) {
 static int client_roundtrip(int fd, uint8_t type, uint32_t request_id,
                             const uint8_t *payload, size_t len, GV_GrpcMessage *msg) {
     memset(msg, 0, sizeof(*msg));
-    GV_GrpcIo io = {NULL, fd, NULL, 0, NULL, 0};
+    GV_GrpcIo io = {NULL, fd, NULL, 0, NULL, 0, 0};
     if (send_message(&io, type, request_id, payload, len) != 0) return -1;
     if (recv_message(fd, msg, 16 * 1024 * 1024) != 0) return -1;
     if (msg->msg_type != GV_MSG_RESPONSE || !msg->payload || msg->payload_len < 4) {
@@ -2008,7 +2011,7 @@ int grpc_fuzz_dispatch_message(GV_GrpcServer *server, int response_fd,
 
     GV_ATOMIC_INC(&server->total_requests);
     GV_ATOMIC_ADD(&server->bytes_received, 4 + msg->length);
-    GV_GrpcIo io = {server, response_fd, NULL, 0, NULL, 0};
+    GV_GrpcIo io = {server, response_fd, NULL, 0, NULL, 0, 0};
     dispatch_message(&io, msg);
     return GV_GRPC_OK;
 }

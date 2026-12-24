@@ -68,7 +68,7 @@ typedef struct {
     struct GV_QuotaManager *quota;  /**< Optional per-principal quotas */
     double max_requests_per_second; /**< Per-client rate limit (0 = unlimited) */
     size_t rate_limit_burst;        /**< Rate-limit burst (default: 10) */
-    uint32_t request_timeout_ms;    /**< Per-message deadline (default: 30000) */
+    uint32_t request_timeout_ms;    /**< Time to receive a request, and again to send its answer (default: 30000) */
     size_t max_preauth_message_bytes; /**< Frame cap before auth (default: 4096) */
     size_t max_queued_requests;     /**< Worker queue bound (default: 4 * thread_pool_size) */
     const char *tls_cert_file;      /**< PEM certificate chain */

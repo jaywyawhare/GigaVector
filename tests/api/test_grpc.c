@@ -9,7 +9,12 @@
 #include <math.h>
 #include <stdint.h>
 #ifndef _WIN32
+#include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include "api/rest_handlers.h"
 #include "core/utils.h"
@@ -653,6 +658,130 @@ static int test_grpc_save_keeps_database_files(void) {
     rmdir(dir);
     return bad ? -1 : 0;
 }
+
+#define SLOW_QUERIES 64u
+#define SLOW_ROWS 1024u
+#define SLOW_REPLY (9 + 4 + SLOW_QUERIES * 4 + (size_t)SLOW_QUERIES * SLOW_ROWS * 12)
+
+/** @brief A server on @p port whose batch search answers SLOW_REPLY bytes, or NULL. */
+static GV_GrpcServer *slow_reader_server(GV_Database **db, uint16_t port, uint32_t timeout_ms) {
+    *db = db_open(NULL, 1, GV_INDEX_TYPE_FLAT);
+    for (unsigned i = 0; *db && i < SLOW_ROWS; i++) {
+        float v = (float)i;
+        if (db_add_vector(*db, &v, 1) != 0) return NULL;
+    }
+    GV_GrpcConfig config;
+    grpc_config_init(&config);
+    config.port = port;
+    config.bind_address = "127.0.0.1";
+    config.allow_unauthenticated = 1;
+    config.request_timeout_ms = timeout_ms;
+    config.thread_pool_size = 1;
+    GV_GrpcServer *server = *db ? grpc_create(*db, &config) : NULL;
+    if (server && grpc_start(server) != 0) {
+        grpc_destroy(server);
+        return NULL;
+    }
+    return server;
+}
+
+/** @brief Connect with a small receive window and send @p n batch searches without reading an answer. */
+static int slow_reader_connect(uint16_t port, int n) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int small = 4096;
+    struct timeval tv = {5, 0};
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof(to));
+    to.sin_family = AF_INET;
+    to.sin_port = htons(port);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr *)&to, sizeof(to)) != 0) {
+        close(fd);
+        return -1;
+    }
+    uint8_t req[9 + 16 + SLOW_QUERIES * 4];
+    memset(req, 0, sizeof(req));
+    gv_put_u32_be(req, sizeof(req) - 4);
+    req[4] = GV_MSG_BATCH_SEARCH | GV_MSG_FLAG_WIDE_IDS;
+    gv_put_u32_be(req + 9, SLOW_QUERIES);
+    gv_put_u32_be(req + 13, 1);
+    gv_put_u32_be(req + 17, SLOW_ROWS);
+    for (int i = 0; i < n; i++) {
+        gv_put_u32_be(req + 5, (uint32_t)i);
+        if (write(fd, req, sizeof(req)) != (ssize_t)sizeof(req)) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+/** @brief Read until @p want bytes, the end of the stream or a timeout; *@p ended is 1 when the peer closed. */
+static size_t slow_reader_drain(int fd, size_t want, uint8_t head[9], int *ended) {
+    static uint8_t buf[65536];
+    size_t got = 0;
+    *ended = 0;
+    while (got < want) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            *ended = n == 0 || errno == ECONNRESET;
+            break;
+        }
+        for (size_t i = got; i < 9 && i - got < (size_t)n; i++) head[i] = buf[i - got];
+        got += (size_t)n;
+    }
+    return got;
+}
+
+static int test_grpc_cut_reply_closes_connection(void) {
+    GV_Database *db = NULL;
+    GV_GrpcServer *server = slow_reader_server(&db, 50181, 300);
+    if (!server) {
+        printf("(SKIPPED - port binding may be restricted in this environment)\n");
+        db_close(db);
+        return 0;
+    }
+    const int requests = 32;
+    int fd = slow_reader_connect(50181, requests);
+    ASSERT(fd >= 0, "connect and send");
+    usleep(1500000);
+    uint8_t head[9];
+    int ended = 0;
+    size_t got = slow_reader_drain(fd, SIZE_MAX, head, &ended);
+    close(fd);
+    grpc_destroy(server);
+    db_close(db);
+    ASSERT(got > 0 && got < (size_t)requests * SLOW_REPLY, "the reader was too slow for every answer");
+    ASSERT(ended, "a connection with a cut answer is closed");
+    return 0;
+}
+
+static int test_grpc_write_deadline_starts_with_the_reply(void) {
+    GV_Database *db = NULL;
+    GV_GrpcServer *server = slow_reader_server(&db, 50182, 400);
+    if (!server) {
+        printf("(SKIPPED - port binding may be restricted in this environment)\n");
+        db_close(db);
+        return 0;
+    }
+    pthread_rwlock_wrlock(&db->rwlock);
+    int fd = slow_reader_connect(50182, 1);
+    usleep(700000);
+    pthread_rwlock_unlock(&db->rwlock);
+    ASSERT(fd >= 0, "connect and send");
+    usleep(100000);
+    uint8_t head[9] = {0};
+    int ended = 0;
+    size_t got = slow_reader_drain(fd, SLOW_REPLY, head, &ended);
+    close(fd);
+    grpc_destroy(server);
+    db_close(db);
+    ASSERT(got == SLOW_REPLY && gv_get_u32_be(head) + 4 == SLOW_REPLY, "a request that ran long still gets its whole answer");
+    return 0;
+}
 #endif
 
 typedef int (*test_fn)(void);
@@ -686,6 +815,8 @@ int main(void) {
         {"Testing grpc_wide_ids_and_nan_dispatch...", test_grpc_wide_ids_and_nan_dispatch},
         {"Testing grpc_fail_closed_and_token...", test_grpc_fail_closed_and_token},
         {"Testing grpc_save_keeps_database_files...", test_grpc_save_keeps_database_files},
+        {"Testing grpc_cut_reply_closes_connection...", test_grpc_cut_reply_closes_connection},
+        {"Testing grpc_write_deadline_starts_with_the_reply...", test_grpc_write_deadline_starts_with_the_reply},
 #endif
     };
     int n = sizeof(tests) / sizeof(tests[0]);
