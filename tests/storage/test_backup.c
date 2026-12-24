@@ -12,6 +12,10 @@
 #include "core/utils.h"
 #include "../test_tmp.h"
 
+#define main gvinspect_main
+#include "../../tools/inspect_cli.c"
+#undef main
+
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
 static char tmp_backup_path[512];
@@ -573,6 +577,40 @@ static int test_encrypted_backup_rejects_extra_chunk(void) {
     return 0;
 }
 
+/** @brief Exit code of "gvinspect <path> --verify [--json]". */
+static int verify_exit(char *path, int json) {
+    char *argv[] = {(char *)"gvinspect", path, (char *)"--verify", (char *)"--json", NULL};
+    optind = 1;
+    return gvinspect_main(json ? 4 : 3, argv);
+}
+
+static int test_inspect_verify_exit_code(void) {
+    char bak[512], dbp[512], missing[512];
+    ASSERT(gv_test_make_temp_path(bak, sizeof(bak), "gv_inspect", ".gvb") == 0 &&
+           gv_test_make_temp_path(dbp, sizeof(dbp), "gv_inspect", ".gvdb") == 0 &&
+           gv_test_make_temp_path(missing, sizeof(missing), "gv_inspect_missing", ".gvb") == 0, "temp paths");
+    remove(missing);
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    float v[4] = {1, 2, 3, 4};
+    ASSERT(db && db_add_vector(db, v, 4) == 0, "database");
+    GV_BackupResult *r = backup_create(db, bak, NULL, NULL, NULL);
+    ASSERT(r && r->success, "backup");
+    backup_result_free(r);
+    db_close(db);
+    for (int json = 0; json < 2; ++json) {
+        ASSERT(verify_exit(bak, json) == 0, "a good backup exits 0");
+        ASSERT(verify_exit(missing, json) != 0, "a missing backup does not");
+    }
+    ASSERT(gv_test_flip_byte(bak, -1, 0x40) == 0 && gv_test_write_file(dbp, "junk", 4) == 0, "damage the backup");
+    for (int json = 0; json < 2; ++json) {
+        ASSERT(verify_exit(bak, json) != 0, "a damaged backup does not exit 0");
+        ASSERT(verify_exit(dbp, json) != 0, "nor does a database that cannot be opened");
+    }
+    remove(bak);
+    gv_test_remove_db(dbp);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing encrypted backup salt...",        test_encrypted_backup_salt},
@@ -592,6 +630,7 @@ int main(void) {
         {"Testing read header non-existent...",     test_read_header_nonexistent},
         {"Testing verify non-existent...",          test_verify_nonexistent},
         {"Testing header struct...",                test_header_struct},
+        {"Testing gvinspect exit code...",          test_inspect_verify_exit_code},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

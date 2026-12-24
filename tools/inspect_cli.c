@@ -39,7 +39,8 @@ static int ends_with(const char *str, const char *suffix) {
     return strcmp(str + str_len - suffix_len, suffix) == 0;
 }
 
-static void inspect_backup(const char *path, int stats, int verify, int json) {
+/** @brief Print or verify a backup; returns the exit code, non-zero when it is damaged or unreadable. */
+static int inspect_backup(const char *path, int stats, int verify, int json) {
     if (verify) {
         GV_BackupResult *result = backup_verify(path, NULL);
         if (!result) {
@@ -48,8 +49,9 @@ static void inspect_backup(const char *path, int stats, int verify, int json) {
             } else {
                 fprintf(stderr, "Error: Failed to verify backup\n");
             }
-            return;
+            return 1;
         }
+        int rc = result->success ? 0 : 1;
         if (json) {
             printf("{\"valid\": %s", result->success ? "true" : "false");
             if (result->error_message) {
@@ -67,7 +69,7 @@ static void inspect_backup(const char *path, int stats, int verify, int json) {
             }
         }
         backup_result_free(result);
-        return;
+        return rc;
     }
 
     GV_BackupHeader header;
@@ -77,7 +79,7 @@ static void inspect_backup(const char *path, int stats, int verify, int json) {
         } else {
             fprintf(stderr, "Error: Failed to read backup header\n");
         }
-        return;
+        return 1;
     }
 
     if (json) {
@@ -107,9 +109,11 @@ static void inspect_backup(const char *path, int stats, int verify, int json) {
             }
         }
     }
+    return 0;
 }
 
-static void inspect_database(const char *path, int stats, int verify, int json) {
+/** @brief Print or verify a database; returns the exit code, non-zero when it is unhealthy or cannot be opened. */
+static int inspect_database(const char *path, int stats, int verify, int json) {
     GV_Database *db = db_open(path, 0, GV_INDEX_TYPE_HNSW);
     if (!db) {
         if (json) {
@@ -117,7 +121,7 @@ static void inspect_database(const char *path, int stats, int verify, int json) 
         } else {
             fprintf(stderr, "Error: Failed to open database\n");
         }
-        return;
+        return 1;
     }
 
     if (verify) {
@@ -133,7 +137,7 @@ static void inspect_database(const char *path, int stats, int verify, int json) 
             printf("Database verification (db_health_check): %s (%d)\n", label, h);
         }
         db_close(db);
-        return;
+        return h == 0 || h == -1 ? 0 : 1;
     }
 
     if (json) {
@@ -167,6 +171,7 @@ static void inspect_database(const char *path, int stats, int verify, int json) 
     }
 
     db_close(db);
+    return 0;
 }
 
 int main(int argc, char *argv[]) {
@@ -206,9 +211,9 @@ int main(int argc, char *argv[]) {
     const char *path = argv[optind];
 
     if (ends_with(path, ".gvb")) {
-        inspect_backup(path, stats, verify, json);
+        return inspect_backup(path, stats, verify, json);
     } else if (ends_with(path, ".gvdb") || ends_with(path, ".db")) {
-        inspect_database(path, stats, verify, json);
+        return inspect_database(path, stats, verify, json);
     } else {
         FILE *fp = fopen(path, "rb");
         if (!fp) {
@@ -219,12 +224,10 @@ int main(int argc, char *argv[]) {
         char magic[5];
         if (fread(magic, 1, 5, fp) == 5 && memcmp(magic, "GVBAK", 5) == 0) {
             fclose(fp);
-            inspect_backup(path, stats, verify, json);
+            return inspect_backup(path, stats, verify, json);
         } else {
             fclose(fp);
-            inspect_database(path, stats, verify, json);
+            return inspect_database(path, stats, verify, json);
         }
     }
-
-    return 0;
 }
