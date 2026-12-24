@@ -454,23 +454,8 @@ int media_store_file(GV_MediaStore *store, size_t vector_index,
 
 int media_retrieve(const GV_MediaStore *store, size_t vector_index,
                        void *buffer, size_t buffer_size, size_t *actual_size) {
-    if (!store || !actual_size) return -1;
-
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&store->lock);
-
-    GV_MediaNode *node = find_node(store, vector_index);
-    if (!node) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&store->lock);
-        return -1;
-    }
-
     char blob_path[1024];
-    if (build_blob_path(store, node->entry.hash, blob_path, sizeof(blob_path)) != 0) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&store->lock);
-        return -1;
-    }
-
-    pthread_rwlock_unlock((pthread_rwlock_t *)&store->lock);
+    if (!actual_size || media_get_path(store, vector_index, blob_path, sizeof(blob_path)) != 0) return -1;
 
     size_t file_size = 0;
     void *data = read_entire_file(blob_path, &file_size);
