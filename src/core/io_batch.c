@@ -6,6 +6,7 @@
 #include "core/io_batch.h"
 
 #include <errno.h>
+#include <time.h>
 
 #if defined(__SANITIZE_THREAD__)
 #undef GV_HAVE_LIBURING
@@ -31,6 +32,16 @@
 
 #define GV_IO_RING_DEPTH 256u
 #endif
+
+#define GV_IO_DEVICE_NS 40000
+
+static _Thread_local int tl_device; /**< The last blocking batch of this thread waited for the device. */
+
+static int64_t io_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
 
 /** Read len bytes at off with blocking positional reads; returns bytes read or -errno. */
 static long long io_read_sync(int fd, void *buf, size_t len, uint64_t off) {
@@ -140,6 +151,20 @@ static void io_announce(const GV_IoRead *reqs, size_t n) {
     }
 }
 
+/** Blocking reads of reqs[0..n); those after the first one the page cache cannot serve are announced. */
+static void io_read_each(GV_IoRead *reqs, size_t n) {
+    int slow = 0;
+    if (n > 1 && tl_device) io_announce(reqs, n);
+    for (size_t i = 0; i < n; i++) {
+        int64_t start = n > 1 && !slow ? io_now_ns() : 0;
+        reqs[i].res = io_read_sync(reqs[i].fd, reqs[i].buf, reqs[i].len, reqs[i].off);
+        if (n < 2 || slow || io_now_ns() - start < GV_IO_DEVICE_NS) continue;
+        slow = 1;
+        if (!tl_device && n - i > 2) io_announce(reqs + i + 1, n - i - 1);
+    }
+    if (n > 1) tl_device = slow;
+}
+
 int gv_io_batch_async(void) {
 #ifdef GV_HAVE_LIBURING
     return thread_ring() != NULL;
@@ -164,12 +189,12 @@ int gv_io_read_batch(GV_IoRead *reqs, size_t n) {
         done += chunk;
     }
 #endif
-    if (n - done > 1) io_announce(reqs + done, n - done);
+    if (done < n) io_read_each(reqs + done, n - done);
     int ok = 1;
     for (size_t i = 0; i < n; i++) {
         GV_IoRead *r = &reqs[i];
         if (i >= done) {
-            r->res = io_read_sync(r->fd, r->buf, r->len, r->off);
+            ok &= r->res >= 0;
         } else if (r->res == -EAGAIN || r->res == -EINTR) {
             r->res = io_read_sync(r->fd, r->buf, r->len, r->off);
         } else if (r->res > 0 && (size_t)r->res < r->len) {
