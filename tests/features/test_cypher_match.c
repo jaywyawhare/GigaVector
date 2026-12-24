@@ -504,7 +504,9 @@ static int test_lookup_matches_scan(void) {
         "id(a) IN $ids", "id(a) = 3 OR id(a) = 4", "id(a) = 3 OR a.age = '4'", "a.name IN ['n1', 'n4', 'nope', 'n1']", "a.name = 'n1' OR a.name = 'n9'",
         "a.name = 'n1' OR (a.grp = 'g1' AND id(a) IN [2, 6, 8])", "a.grp IN ['g0', 'g2']", "a.grp = 'g0' OR a.name IN ['n3', '7']",
         "a.name IN ['n1', 7]", "NOT id(a) = 7", "id(a) = 7 AND id(a) = 8", "id(a) IN [1, 2, 3, 4] AND a.name IN ['n2', 'n3', 'n20']",
-        "a.name = 'n1' OR b.name = 'n2'", "id(a) = 5 OR id(b) = 6", "id(a) = id(b)", "id(b) = 6", "id(r) = 6", "id(a) = '7'", "a.name = ['n1']"
+        "a.name = 'n1' OR b.name = 'n2'", "id(a) = 5 OR id(b) = 6", "id(a) = id(b)", "id(b) = 6", "id(r) = 6", "id(a) = '7'", "a.name = ['n1']",
+        "a.age = 5", "a.age = 5.0", "a.age = '5'", "a.age = 5.5", "a.age = 0", "a.age = -0.0", "a.age IN [1, 2.0, '3']", "a.age = 4 OR a.name = 'n1'",
+        "a.age = $id", "a.age = b.age"
     };
     static const char *const heads[] = { "MATCH (a)-[r]->(b)", "MATCH (a:P)-[r:X]-(b)", "MATCH (b), (a:Q)-[r]->(b)" };
     static const char *const counted[] = {
@@ -517,7 +519,7 @@ static int test_lookup_matches_scan(void) {
     ASSERT(kg != NULL, "graph");
     GV_CypherEngine *cy = cypher_create(kg);
     ASSERT(cy && cypher_set_parameter(cy, "id", "11") == 0 && cypher_set_parameter(cy, "ids", "\x02" "2\x1f" "12\x1f" "x") == 0, "engine");
-    for (int round = 0; round < 3; round++) {
+    for (int round = 0; round < 4; round++) {
         for (size_t h = 0; h < sizeof(heads) / sizeof(*heads); h++)
             for (size_t c = 0; c < sizeof(conds) / sizeof(*conds); c++) {
                 snprintf(q, sizeof(q), "%s WHERE (%s) OR 1 = 2 RETURN a.name, r.w, b.name", heads[h], conds[c]);
@@ -535,6 +537,7 @@ static int test_lookup_matches_scan(void) {
                "count of a relationship");
         if (round == 0) ASSERT(kg_create_prop_index(kg, "grp") == 0 && kg_create_prop_index(kg, "age") == 0, "index");
         if (round == 1) ASSERT(kg_remove_entity(kg, 4) == 0 && kg_remove_entity(kg, 7) == 0, "remove");
+        if (round == 2) ASSERT(kg_set_entity_prop(kg, 9, "age", "5.0") == 0 && kg_set_entity_prop(kg, 10, "age", " 5") == 0, "odd numbers");
     }
     cypher_destroy(cy);
     kg_destroy(kg);

@@ -77,6 +77,7 @@ struct GV_KnowledgeGraph {
 
     GV_GraphPropIndex *prop_index;
     char             **prop_index_keys;
+    unsigned char     *prop_index_odd;    /**< per key: a number was indexed that is no plain whole one */
     size_t             prop_index_nkeys;
     KG_VecIndex       *vec_index;
 
@@ -164,6 +165,8 @@ size_t kg_name_count_locked(const GV_KnowledgeGraph *kg, const char *name);
 size_t kg_type_count_locked(const GV_KnowledgeGraph *kg, const char *type);
 /** Relations with predicate @p pred; all when it is NULL. */
 size_t kg_predicate_count_locked(const GV_KnowledgeGraph *kg, const char *pred);
+/** Whether @p key is indexed and every number under it is written the way "%lld" prints it, in at most 15 digits. */
+int kg_prop_index_plain_locked(const GV_KnowledgeGraph *kg, const char *key);
 /** Candidate count for an indexed key=value, or -1 when @p key is not indexed. */
 long kg_prop_index_count_locked(const GV_KnowledgeGraph *kg, const char *key, const char *value);
 size_t kg_find_entities_by_name_locked(const GV_KnowledgeGraph *kg, const char *name,

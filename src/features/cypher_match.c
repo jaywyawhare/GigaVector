@@ -118,7 +118,15 @@ static int expr_bound(const Expr *e, const Row *row) {
     return l < 0 || r < 0 ? -1 : l && r;
 }
 
-/** @brief Note `var.prop = 'text'` conditions as index probes; numeric text is left out because 1 equals 1.0. */
+/** @brief The one text under @p prop that equals the number @p d, or NULL when the index may hold several, as 1 and 1.0. */
+static const char *number_text(const Run *m, const char *prop, double d) {
+    char buf[24];
+    if (!(d > -1e15 && d < 1e15) || d != (double)(long long)d || !kg_prop_index_plain_locked(m->kg, prop)) return NULL;
+    snprintf(buf, sizeof(buf), "%lld", (long long)d);
+    return cy_intern(buf);
+}
+
+/** @brief Note `var.prop = constant` conditions as index probes. */
 static void find_seeds(Run *m) {
     for (size_t c = 0; c < m->ncond; c++) {
         const Expr *e = m->cond[c];
@@ -126,9 +134,10 @@ static void find_seeds(Run *m) {
         for (int side = 0; side < 2; side++) {
             const Opd *p = side ? &e->b : &e->a, *v = side ? &e->a : &e->b;
             if (p->k != OPD_PROP || !p->prop) continue;
-            const char *text = v->k == OPD_PARAM ? cy_param_lookup(v->var) : v->k == OPD_LIT && v->littype == 0 ? v->lit : NULL;
+            const char *text = v->k == OPD_PARAM ? cy_param_lookup(v->var) : v->k == OPD_LIT && v->littype < 3 ? v->lit : NULL;
             double d;
-            if (!text || !text[0] || cy_is_num(text, &d)) continue;
+            if (!text || !text[0]) continue;
+            if (cy_is_num(text, &d) && !(text = number_text(m, p->prop, d))) continue;
             if (strcmp(p->prop, KG_NAME_KEY) != 0 && kg_prop_index_count_locked(m->kg, p->prop, text) < 0) continue;
             for (size_t k = 0; k < m->req->npat; k++) {
                 Level *l = &m->lv[k];
@@ -166,7 +175,8 @@ static int seed_add(const Run *m, const char *prop, const char *text, Ids *out) 
     if (!prop && (!num || d < 0 || d >= 9e15 || d != (double)(uint64_t)d)) return 1;
     if (prop) {
         Source s;
-        if (!text[0] || num) return 0;
+        if (num) text = number_text(m, prop, d);
+        if (!text || !text[0]) return 0;
         n = probe_count(m->kg, prop, text, &s);
         if (n > kg_entity_count_locked(m->kg)) return 0;
     }

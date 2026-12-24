@@ -17,6 +17,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <time.h>
 #include <pthread.h>
@@ -285,11 +286,27 @@ const float *kg_embedding_get(const GV_KnowledgeGraph *kg, uint64_t entity_id) {
     return x && x->emb_slot_plus1 ? x->view.embedding : NULL;
 }
 
-static int kg_pidx_key_indexed(const GV_KnowledgeGraph *kg, const char *key) {
+/** @brief Position of @p key among the indexed keys plus one, or 0. */
+static size_t kg_pidx_key_indexed(const GV_KnowledgeGraph *kg, const char *key) {
     if (!kg->prop_index || !key) return 0;
     for (size_t i = 0; i < kg->prop_index_nkeys; i++)
-        if (strcmp(kg->prop_index_keys[i], key) == 0) return 1;
+        if (strcmp(kg->prop_index_keys[i], key) == 0) return i + 1;
     return 0;
+}
+
+/** @brief Whether @p s may be a number but is not a whole one of at most 15 digits without padding. */
+static int kg_number_is_odd(const char *s) {
+    const char *p = s;
+    while (isspace((unsigned char)*p)) p++;
+    if (!isdigit((unsigned char)*p) && *p != '-' && *p != '+' && *p != '.') return 0;
+    p = s + (*s == '-');
+    size_t n = strspn(p, "0123456789");
+    return n == 0 || n > 15 || p[n] != 0 || (*p == '0' && (n > 1 || p != s));
+}
+
+int kg_prop_index_plain_locked(const GV_KnowledgeGraph *kg, const char *key) {
+    size_t slot = kg ? kg_pidx_key_indexed(kg, key) : 0;
+    return slot && !kg->prop_index_odd[slot - 1];
 }
 
 /** @brief Non-owning string view of @p s as a property value (index keying). */
@@ -304,9 +321,14 @@ static GV_PropValue kg_pidx_view(const char *s) {
 /** @brief Add/remove (@p add) the index posting for entity @p id under key=@p val. */
 static void kg_pidx_update(GV_KnowledgeGraph *kg, uint64_t id, const char *key,
                            GV_PropValue val, int add) {
-    if (!kg_pidx_key_indexed(kg, key)) return;
+    size_t slot = kg_pidx_key_indexed(kg, key);
+    if (!slot) return;
     char *str = gv_prop_to_string(val);
-    if (!str) return;
+    if (!str) {
+        kg->prop_index_odd[slot - 1] = 1;
+        return;
+    }
+    if (add && kg_number_is_odd(str)) kg->prop_index_odd[slot - 1] = 1;
     if (add) graph_prop_index_add_node(kg->prop_index, key, kg_pidx_view(str), id);
     else graph_prop_index_remove_node(kg->prop_index, key, kg_pidx_view(str), id);
     gv_free(str);
@@ -327,6 +349,10 @@ int kg_create_prop_index_locked(GV_KnowledgeGraph *kg, const char *key) {
                                     (kg->prop_index_nkeys + 1) * sizeof(char *));
     if (!nk) return -1;
     kg->prop_index_keys = nk;
+    unsigned char *odd = (unsigned char *)gv_realloc(kg->prop_index_odd, kg->prop_index_nkeys + 1);
+    if (!odd) return -1;
+    kg->prop_index_odd = odd;
+    odd[kg->prop_index_nkeys] = 0;
     if (!(nk[kg->prop_index_nkeys] = gv_dup_cstr(key))) return -1;
     kg->prop_index_nkeys++;
     GV_GraphDB *g = kg->g;
@@ -351,6 +377,7 @@ int kg_drop_prop_index_locked(GV_KnowledgeGraph *kg, const char *key) {
         }
     gv_free(kg->prop_index_keys[i]);
     kg->prop_index_keys[i] = kg->prop_index_keys[--kg->prop_index_nkeys];
+    kg->prop_index_odd[i] = kg->prop_index_odd[kg->prop_index_nkeys];
     if (kg->prop_index_nkeys == 0) {
         graph_prop_index_destroy(kg->prop_index);
         kg->prop_index = NULL;
@@ -507,6 +534,7 @@ void kg_destroy(GV_KnowledgeGraph *kg) {
     graph_prop_index_destroy(kg->prop_index);
     for (size_t i = 0; i < kg->prop_index_nkeys; i++) gv_free(kg->prop_index_keys[i]);
     gv_free(kg->prop_index_keys);
+    gv_free(kg->prop_index_odd);
     gv_free(kg->legacy_path);
     gv_free(kg);
 }
