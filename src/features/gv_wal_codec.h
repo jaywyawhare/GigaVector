@@ -155,15 +155,6 @@ static inline const uint8_t *gv_wal_get_str(const uint8_t *p, const uint8_t *end
     return p + n;
 }
 
-static inline const uint8_t *gv_wal_get_bytes(const uint8_t *p, const uint8_t *end,
-                                              const void **out, uint32_t *n)
-{
-    if ((p = gv_wal_get_u32(p, end, n)) == NULL || (size_t)(end - p) < *n)
-        return NULL;
-    *out = p;
-    return p + *n;
-}
-
 /** @brief Open the log at @p path for appending; unbuffered, so a failed write leaves nothing to be written later. */
 static inline FILE *gv_wal_open_append(const char *path)
 {
