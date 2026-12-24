@@ -1,31 +1,42 @@
 #define _GNU_SOURCE
 #include "storage/backup_sink.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#else
 #include <sys/wait.h>
 #endif
+
+/** @brief Create a directory only this user can enter; @p tmpl ends in XXXXXX and receives its name. 0 or -1. */
+static int make_private_dir(char *tmpl) {
+#ifdef _WIN32
+    return _mktemp_s(tmpl, strlen(tmpl) + 1) == 0 && _mkdir(tmpl) == 0 ? 0 : -1;
+#else
+    return mkdtemp(tmpl) != NULL ? 0 : -1;
+#endif
+}
 
 int db_backup_to_sink(GV_Database *db, const char *object_name,
                       const GV_BackupOptions *options, const GV_BackupSink *sink) {
     if (!db || !object_name || !sink || !sink->put) return -1;
 
-    char tmpl[] = "/tmp/gv_backup_XXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd < 0) return -1;
-    close(fd);
-    unlink(tmpl);
+    char dir[] = "/tmp/gv_backup_XXXXXX";
+    if (make_private_dir(dir) != 0) return -1;
+    char path[sizeof(dir) + sizeof("/backup")];
+    snprintf(path, sizeof(path), "%s/backup", dir);
 
-    GV_BackupResult *res = backup_create(db, tmpl, options, NULL, NULL);
+    GV_BackupResult *res = backup_create(db, path, options, NULL, NULL);
     int ok = res && res->success;
     if (res) backup_result_free(res);
-    if (!ok) { unlink(tmpl); return -1; }
-
-    int up = sink->put(sink->ctx, object_name, tmpl);
-    unlink(tmpl);
-    return up == 0 ? 0 : -1;
+    if (ok) ok = sink->put(sink->ctx, object_name, path) == 0;
+    unlink(path);
+    rmdir(dir);
+    return ok ? 0 : -1;
 }
 
 static int name_is_safe(const char *s) {

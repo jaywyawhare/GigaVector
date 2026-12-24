@@ -17,6 +17,23 @@ static int my_put(void *ctx, const char *obj, const char *path) {
     return gv_test_file_size(path) > 0 ? 0 : 1;
 }
 
+#ifndef _WIN32
+/** @brief Succeeds when no other user can reach, or swap, the file at @p path. */
+static int private_put(void *ctx, const char *obj, const char *path) {
+    (void)obj;
+    char *dir = (char *)ctx;
+    struct stat st;
+    snprintf(dir, 256, "%s", path);
+    *strrchr(dir, '/') = '\0';
+    return stat(dir, &st) == 0 && st.st_uid == geteuid() && (st.st_mode & 077) == 0 ? 0 : 1;
+}
+
+static int failing_put(void *ctx, const char *obj, const char *path) {
+    (void)private_put(ctx, obj, path);
+    return 1;
+}
+#endif
+
 int main(void) {
     GV_Database *db = db_open(NULL, 8, GV_INDEX_TYPE_HNSW);
     float v[8] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -32,6 +49,16 @@ int main(void) {
 
     GV_BackupSink csink = { gv_backup_command_put, (void *)"cp %f /tmp/gv_out_%o" };
     ASSERT(db_backup_to_sink(db, "cloud.bak", NULL, &csink) == 0, "command sink uploads");
+
+#ifndef _WIN32
+    char dir[256];
+    GV_BackupSink psink = { private_put, dir };
+    ASSERT(db_backup_to_sink(db, "o", NULL, &psink) == 0, "the local copy is in a directory of our own");
+    ASSERT(access(dir, F_OK) != 0, "which is gone afterwards");
+    GV_BackupSink fsink = { failing_put, dir };
+    ASSERT(db_backup_to_sink(db, "o", NULL, &fsink) == -1, "failed upload is reported");
+    ASSERT(access(dir, F_OK) != 0, "and leaves nothing behind");
+#endif
 
     ASSERT(gv_backup_command_put((void *)"echo %o", "a;rm -rf x", "/tmp/x") != 0, "injection rejected");
 
