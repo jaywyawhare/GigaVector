@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
 """Run Apalache over the Quint specs and report the REAL result per check.
 
-Same discipline as scripts/run_cbmc.py: a check that never terminates is not a
-check. Each spec declares its own bound, every run has a timeout, and the
-outcome is reported honestly:
+Each spec has its own bound, small enough to finish, and every run has a timeout:
 
   PROVED      - no counterexample within --max-steps (BOUNDED, not a proof)
   VIOLATED    - Apalache produced a counterexample
   INTRACTABLE - timed out at this bound; nothing is established
   ERROR       - Apalache could not build the model
 
-The distinction matters because a uniform `--max-steps` across specs of very
-different state size means the expensive ones silently never finish, while the
-summary still reads green. Bounds are therefore tuned per spec and recorded
-here rather than assumed.
-
-For UNBOUNDED results see `make quint-induct`, which establishes inductive
-invariants -- those hold for all reachable states with no bound at all.
+`make quint-induct` establishes invariants without a bound.
 
 Exit status: 0 if nothing VIOLATED or ERRORed, 1 otherwise.
 """

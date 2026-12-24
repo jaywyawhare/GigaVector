@@ -2,22 +2,8 @@
 """Enforce specs/coverage.yml: every C source file has a verification tier, and
 every tier reference points at something that actually exists.
 
-Two failure modes this exists to prevent:
-
-  1. New code silently escaping verification. A file added to src/ without a
-     manifest entry fails the build.
-  2. The manifest lying. A `quint` entry naming a spec that was never written,
-     or a `cbmc` entry naming a missing harness, fails the build -- otherwise
-     the coverage table becomes aspirational documentation.
-
-`property` and `exempt` are legitimate classifications, not verification. They
-are counted separately and reported, so the real formal-coverage number is
-always visible rather than hidden behind a green check.
-
-A third failure mode this guards: a `cbmc` entry claiming a whole family of
-files when the harness only exercises one representative. Claims are checked
-against each harness's `CBMC-SOURCES:` directive -- the mechanical record of
-what CBMC actually builds -- so coverage cannot inflate by association.
+A `cbmc` entry may only claim the files in its harness's `CBMC-SOURCES:` directive.
+`property` and `exempt` are not verification and are counted separately.
 
 Exit status: 0 consistent, 1 inconsistent, 2 manifest unreadable.
 """

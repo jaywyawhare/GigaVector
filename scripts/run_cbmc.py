@@ -1,25 +1,14 @@
 #!/usr/bin/env python3
 """Run CBMC over every harness in specs/cbmc/ and report the REAL result.
 
-This exists because a harness that merely compiles and runs once under gcc is
-not verification -- it is a single concrete execution. `make cbmc-smoke` does
-that (cheap, keeps harnesses from bit-rotting); this does the actual bounded
-proof.
+Each harness declares its sources and unwind bound in `CBMC-SOURCES:` / `CBMC-UNWIND:` comments.
 
-Each harness declares the sources it needs and its unwind bound in a
-`CBMC-SOURCES:` / `CBMC-UNWIND:` comment near the top, so the harness and its
-proof configuration stay in one place.
-
-Outcomes are reported honestly and separately:
+Outcomes:
   PROVED      - VERIFICATION SUCCESSFUL: no counterexample within the bound
   FAILED      - CBMC found a counterexample (a real finding, or a harness bug)
   INTRACTABLE - hit its time or memory bound; the harness is NOT a proof
   ERROR       - CBMC could not build the model at all
   CRASH       - CBMC itself aborted (internal invariant failure); NOT a proof
-
-INTRACTABLE is the honest answer for harnesses whose dependency closure is too
-large to symbolically execute. Reporting those as proved would be exactly the
-kind of shallow claim this script is meant to prevent.
 
 A full run records every outcome, and the CBMC version that produced them, in
 specs/cbmc/results.json; an --only run updates just its harnesses when the

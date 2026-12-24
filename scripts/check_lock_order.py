@@ -1,16 +1,9 @@
 #!/usr/bin/env python3
 """Static check that the code respects docs/lock_ordering.md.
 
-Deadlock freedom for a fixed lock hierarchy is exactly: never acquire a lock at
-level N while already holding one at level >= N. This script reads the
-hierarchy out of docs/lock_ordering.md (the single source of truth) and walks
-every function body in src/ checking that rule.
-
-The analysis is intraprocedural and syntactic -- it tracks lock/unlock calls in
-source order within a function. That is deliberate: it cannot prove deadlock
-freedom across call boundaries, but it catches the drift that code review
-misses, at zero toolchain cost. Cross-function ordering is the job of
-specs/quint/lock_order.qnt.
+No function in src/ may acquire a lock at level N while it holds one at level >= N.
+The check follows lock and unlock calls in source order within one function;
+specs/quint/lock_order.qnt covers ordering across calls.
 
 Exit status: 0 clean, 1 violations found, 2 could not parse the hierarchy.
 """
