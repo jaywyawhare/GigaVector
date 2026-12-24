@@ -145,39 +145,20 @@ int memory_layer_extract_context_entities(GV_MemoryLayer *layer, const char *tex
                                         relationships, relationship_count);
     }
 
-    if (entity_count == 0) {
-        memory_layer_free_extracted_entities(entities, entity_count,
-                                             relationships, relationship_count);
-        return 0;
-    }
-
-    char **names = (char **)gv_calloc(entity_count, sizeof(char *));
-    if (names == NULL) {
-        memory_layer_free_extracted_entities(entities, entity_count,
-                                             relationships, relationship_count);
-        return -1;
-    }
-
+    int rc = 0;
     size_t name_count = 0;
-    for (size_t i = 0; i < entity_count; i++) {
-        if (entities[i].name != NULL && entities[i].name[0] != '\0') {
-            names[name_count] = gv_dup_cstr(entities[i].name);
-            if (names[name_count] == NULL) {
-                memory_layer_free_context_entity_names(names, name_count);
-                memory_layer_free_extracted_entities(entities, entity_count,
-                                                     relationships, relationship_count);
-                return -1;
-            }
-            name_count++;
-        }
+    char **names = (char **)gv_calloc(entity_count, sizeof(char *));
+    if (names == NULL && entity_count > 0) rc = -1;
+    for (size_t i = 0; rc == 0 && i < entity_count; i++) {
+        if (entities[i].name == NULL || entities[i].name[0] == '\0') continue;
+        names[name_count] = gv_dup_cstr(entities[i].name);
+        if (names[name_count] == NULL) rc = -1;
+        else name_count++;
     }
-
-    memory_layer_free_extracted_entities(entities, entity_count,
-                                         relationships, relationship_count);
-
-    if (name_count == 0) {
-        gv_free(names);
-        return 0;
+    memory_layer_free_extracted_entities(entities, entity_count, relationships, relationship_count);
+    if (rc != 0 || name_count == 0) {
+        memory_layer_free_context_entity_names(names, name_count);
+        return rc;
     }
 
     *out_names = names;
@@ -233,7 +214,7 @@ static int memory_metadata_list_to_arrays(GV_Metadata *list, const char ***out_k
 
 static int memory_vector_index_allowed(size_t vector_index,
                                        const GV_MemorySearchOptions *opts) {
-    if (opts == NULL || opts->candidate_count == 0 ||
+    if (opts->candidate_count == 0 ||
         opts->candidate_vector_indices == NULL) {
         return 1;
     }
@@ -711,12 +692,12 @@ GV_MemoryLayer *memory_layer_create(GV_Database *db, const GV_MemoryLayerConfig 
         return NULL;
     }
     
-    layer->db = db;
-    if (config != NULL) {
-        layer->config = *config;
-    } else {
-        layer->config = memory_layer_config_default();
+    if (pthread_mutex_init(&layer->mutex, NULL) != 0) {
+        gv_free(layer);
+        return NULL;
     }
+    layer->db = db;
+    layer->config = config != NULL ? *config : memory_layer_config_default();
     layer->next_memory_id = 1;
     layer->llm = NULL;
     layer->context_graph = NULL;
@@ -736,17 +717,6 @@ GV_MemoryLayer *memory_layer_create(GV_Database *db, const GV_MemoryLayerConfig 
         }
         graph_config->llm = layer->llm;
         layer->context_graph = context_graph_create(graph_config);
-    }
-    
-    if (pthread_mutex_init(&layer->mutex, NULL) != 0) {
-        if (layer->llm) {
-            llm_destroy((GV_LLM *)layer->llm);
-        }
-        if (layer->context_graph) {
-            context_graph_destroy((GV_ContextGraph *)layer->context_graph);
-        }
-        gv_free(layer);
-        return NULL;
     }
     
     return layer;
@@ -796,55 +766,29 @@ char *memory_add_opts(GV_MemoryLayer *layer, const char *content,
     } else {
         memset(&meta, 0, sizeof(meta));
         meta.memory_type = GV_MEMORY_TYPE_FACT;
-        meta.timestamp = time(NULL);
         meta.importance_score = 0.5;
-        meta.consolidated = 0;
     }
-    
-    char *transient_memory_id = NULL;
-    if (meta.memory_id == NULL) {
-        meta.memory_id = gv_dup_cstr(memory_id);
-        transient_memory_id = meta.memory_id;
-    }
-    if (meta.timestamp == 0) {
-        meta.timestamp = time(NULL);
-    }
-
-    GV_Metadata *meta_list = create_memory_metadata(&meta);
-    gv_free(transient_memory_id);
-    if (meta_list == NULL) {
-        gv_free(memory_id);
-        pthread_mutex_unlock(&layer->mutex);
-        return NULL;
-    }
-
-    meta_list = memory_prepend_metadata(meta_list, "content", content);
-    if (meta_list == NULL || meta_list->key == NULL) {
-        metadata_free(meta_list);
-        gv_free(memory_id);
-        pthread_mutex_unlock(&layer->mutex);
-        return NULL;
-    }
+    if (meta.memory_id == NULL) meta.memory_id = memory_id;
+    if (meta.timestamp == 0) meta.timestamp = time(NULL);
 
     const char **keys = NULL;
     const char **values = NULL;
     size_t meta_count = 0;
-    if (memory_metadata_list_to_arrays(meta_list, &keys, &values, &meta_count) != 0) {
-        metadata_free(meta_list);
-        gv_free(memory_id);
-        pthread_mutex_unlock(&layer->mutex);
-        return NULL;
+    size_t before_count = 0;
+    int rc = -1;
+    GV_Metadata *meta_list = create_memory_metadata(&meta);
+    if (meta_list != NULL) {
+        meta_list = memory_prepend_metadata(meta_list, "content", content);
+        rc = memory_metadata_list_to_arrays(meta_list, &keys, &values, &meta_count);
     }
-
-    size_t before_count = database_count(layer->db);
-    int result = db_add_vector_with_rich_metadata(
-        layer->db, embedding, layer->db->dimension,
-        keys, values, meta_count);
+    if (rc == 0) {
+        before_count = database_count(layer->db);
+        rc = db_add_vector_with_rich_metadata(layer->db, embedding, layer->db->dimension, keys, values, meta_count);
+    }
     gv_free(keys);
     gv_free(values);
-    
-    if (result != 0) {
-        metadata_free(meta_list);
+    metadata_free(meta_list);
+    if (rc != 0) {
         gv_free(memory_id);
         pthread_mutex_unlock(&layer->mutex);
         return NULL;
@@ -852,19 +796,24 @@ char *memory_add_opts(GV_MemoryLayer *layer, const char *content,
 
     if (out_vector_index != NULL) {
         size_t after_count = database_count(layer->db);
-        if (after_count > before_count) {
-            *out_vector_index = after_count - 1;
-        } else {
-            *out_vector_index = before_count;
-        }
+        *out_vector_index = after_count > before_count ? after_count - 1 : before_count;
     }
-
-    metadata_free(meta_list);
-
     if (ingest_context) memory_ingest_context(layer, content);
 
     pthread_mutex_unlock(&layer->mutex);
     return memory_id;
+}
+
+/** @brief Rows to fetch for a top-@p k that is ranked again afterwards. */
+static size_t memory_fetch_count(size_t k) {
+    size_t n = k * 3;
+    return n < 10 ? 10 : n > 100 ? 100 : n;
+}
+
+/** @brief Similarity in [0, 1] of a row at @p distance. */
+static float memory_similarity(float distance) {
+    float similarity = 1.0f - (distance / 2.0f);
+    return similarity < 0.0f ? 0.0f : similarity;
 }
 
 int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
@@ -874,9 +823,7 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
         return -1;
     }
 
-    size_t fetch_k = k * 3;
-    if (fetch_k < 10) fetch_k = 10;
-    if (fetch_k > 100) fetch_k = 100;
+    size_t fetch_k = memory_fetch_count(k);
 
     GV_SearchResult *search_results = (GV_SearchResult *)gv_alloc(fetch_k * sizeof(GV_SearchResult));
     if (search_results == NULL) {
@@ -888,14 +835,13 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
         gv_free(search_results);
         return -1;
     }
-    int fetched = count;
 
     GV_ImportanceContext *contexts = (GV_ImportanceContext *)gv_calloc(count, sizeof(GV_ImportanceContext));
     GV_ImportanceResult *importance_results = (GV_ImportanceResult *)gv_calloc(count, sizeof(GV_ImportanceResult));
     GV_MemoryResult *temp_results = (GV_MemoryResult *)gv_calloc(count, sizeof(GV_MemoryResult));
 
     if (contexts == NULL || importance_results == NULL || temp_results == NULL) {
-        gv_search_results_free(search_results, (size_t)fetched);
+        gv_search_results_free(search_results, (size_t)count);
         gv_free(search_results);
         gv_free(contexts);
         gv_free(importance_results);
@@ -907,8 +853,7 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
 
     for (int i = 0; i < count; i++) {
         temp_results[i].distance = search_results[i].distance;
-        float similarity = 1.0f - (search_results[i].distance / 2.0f);
-        if (similarity < 0.0f) similarity = 0.0f;
+        float similarity = memory_similarity(search_results[i].distance);
         temp_results[i].relevance_score = similarity;
 
         const GV_Vector *vec = search_results[i].vector;
@@ -927,9 +872,6 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
             }
             contexts[i].semantic_similarity = similarity;
         }
-
-        temp_results[i].related = NULL;
-        temp_results[i].related_count = 0;
     }
 
     size_t *indices = (size_t *)gv_alloc(count * sizeof(size_t));
@@ -941,42 +883,31 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
         }
 
         importance_rerank(&config, contexts, importance_results, indices, count, 0.6);
-
-        size_t out_count = (size_t)count < k ? (size_t)count : k;
-        for (size_t i = 0; i < out_count; i++) {
-            size_t src_idx = indices[i];
-            results[i] = temp_results[src_idx];
-
-            results[i].relevance_score = 0.6f * temp_results[src_idx].relevance_score +
-                                         0.4f * (float)importance_results[src_idx].final_score;
-
-            memset(&temp_results[src_idx], 0, sizeof(GV_MemoryResult));
-        }
-
-        for (int i = 0; i < count; i++) {
-            memory_result_free(&temp_results[i]);
-        }
-
-        count = (int)out_count;
-        gv_free(indices);
-    } else {
-        size_t out_count = (size_t)count < k ? (size_t)count : k;
-        for (size_t i = 0; i < out_count; i++) {
-            results[i] = temp_results[i];
-        }
-        for (size_t i = out_count; i < (size_t)count; i++) {
-            memory_result_free(&temp_results[i]);
-        }
-        count = (int)out_count;
     }
 
-    gv_search_results_free(search_results, (size_t)fetched);
+    size_t out_count = (size_t)count < k ? (size_t)count : k;
+    for (size_t i = 0; i < out_count; i++) {
+        size_t src_idx = indices != NULL ? indices[i] : i;
+        results[i] = temp_results[src_idx];
+        if (indices != NULL) {
+            results[i].relevance_score = 0.6f * temp_results[src_idx].relevance_score +
+                                         0.4f * (float)importance_results[src_idx].final_score;
+        }
+        memset(&temp_results[src_idx], 0, sizeof(GV_MemoryResult));
+    }
+
+    for (int i = 0; i < count; i++) {
+        memory_result_free(&temp_results[i]);
+    }
+
+    gv_free(indices);
+    gv_search_results_free(search_results, (size_t)count);
     gv_free(search_results);
     gv_free(contexts);
     gv_free(importance_results);
     gv_free(temp_results);
 
-    return count;
+    return (int)out_count;
 }
 
 int memory_get(GV_MemoryLayer *layer, const char *memory_id,
@@ -1248,11 +1179,7 @@ int memory_search_filtered(GV_MemoryLayer *layer, const float *query_embedding,
         }
         
         results[valid_count].distance = search_results[i].distance;
-        results[valid_count].relevance_score = 1.0f - (search_results[i].distance / 2.0f);
-        if (results[valid_count].relevance_score < 0.0f) {
-            results[valid_count].relevance_score = 0.0f;
-        }
-        
+        results[valid_count].relevance_score = memory_similarity(search_results[i].distance);
         memory_fill_result(vec, &results[valid_count]);
         results[valid_count].related = NULL;
         results[valid_count].related_count = 0;
@@ -1374,16 +1301,9 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
         return -1;
     }
 
-    GV_MemorySearchOptions opts;
-    if (options != NULL) {
-        opts = *options;
-    } else {
-        opts = memory_search_options_default();
-    }
+    GV_MemorySearchOptions opts = options != NULL ? *options : memory_search_options_default();
 
-    size_t fetch_k = k * 3;
-    if (fetch_k < 10) fetch_k = 10;
-    if (fetch_k > 100) fetch_k = 100;
+    size_t fetch_k = memory_fetch_count(k);
 
     GV_SearchResult *search_results = (GV_SearchResult *)gv_alloc(fetch_k * sizeof(GV_SearchResult));
     if (search_results == NULL) {
@@ -1446,12 +1366,9 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
         if (opts.max_timestamp > 0 && creation_time > opts.max_timestamp) continue;
 
         temp_results[valid_count].distance = search_results[i].distance;
-        float semantic_score = 1.0f - (search_results[i].distance / 2.0f);
-        if (semantic_score < 0.0f) semantic_score = 0.0f;
-
-        float blended_score = apply_temporal_blend(semantic_score, creation_time,
-                                                    current_time, opts.temporal_weight);
-        temp_results[valid_count].relevance_score = blended_score;
+        float semantic_score = memory_similarity(search_results[i].distance);
+        temp_results[valid_count].relevance_score = apply_temporal_blend(semantic_score, creation_time,
+                                                                         current_time, opts.temporal_weight);
 
         memory_fill_result(vec, &temp_results[valid_count]);
         if (temp_results[valid_count].content) {
@@ -1470,22 +1387,11 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
             contexts[valid_count].outgoing_links = meta->link_count - contexts[valid_count].incoming_links;
         }
 
-        temp_results[valid_count].related = NULL;
-        temp_results[valid_count].related_count = 0;
-
         valid_count++;
     }
 
     gv_search_results_free(search_results, (size_t)count);
     gv_free(search_results);
-
-    if (valid_count == 0) {
-        gv_free(contexts);
-        gv_free(importance_results);
-        gv_free(temp_results);
-        gv_free(combined_scores);
-        return 0;
-    }
 
     GV_ImportanceConfig importance_config = importance_config_default();
     if (!layer->config.enable_temporal_weighting) {
@@ -1501,27 +1407,11 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
     }
 
     size_t *indices = (size_t *)gv_alloc(valid_count * sizeof(size_t));
-    if (indices == NULL) {
-        size_t out_count = (size_t)valid_count < k ? (size_t)valid_count : k;
-        for (size_t i = 0; i < out_count; i++) {
-            results[i] = temp_results[i];
-            results[i].relevance_score = combined_scores[i];
-        }
-        for (size_t i = out_count; i < (size_t)valid_count; i++) {
-            memory_result_free(&temp_results[i]);
-        }
-        gv_free(contexts);
-        gv_free(importance_results);
-        gv_free(temp_results);
-        gv_free(combined_scores);
-        return (int)out_count;
-    }
-
-    for (int i = 0; i < valid_count; i++) {
+    for (int i = 0; indices != NULL && i < valid_count; i++) {
         indices[i] = i;
     }
 
-    for (int i = 0; i < valid_count - 1; i++) {
+    for (int i = 0; indices != NULL && i < valid_count - 1; i++) {
         for (int j = i + 1; j < valid_count; j++) {
             if (combined_scores[indices[j]] > combined_scores[indices[i]]) {
                 size_t tmp = indices[i];
@@ -1533,13 +1423,13 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
 
     size_t out_count = (size_t)valid_count < k ? (size_t)valid_count : k;
     for (size_t i = 0; i < out_count; i++) {
-        size_t src_idx = indices[i];
+        size_t src_idx = indices != NULL ? indices[i] : i;
         results[i] = temp_results[src_idx];
         results[i].relevance_score = combined_scores[src_idx];
         memset(&temp_results[src_idx], 0, sizeof(GV_MemoryResult));
     }
 
-    if (opts.include_linked && out_count < k) {
+    if (opts.include_linked && indices != NULL) {
         for (size_t i = 0; i < out_count && out_count < k; i++) {
             if (results[i].memory_id == NULL) continue;
             GV_MemoryResult linked[8];
@@ -1623,9 +1513,16 @@ void memory_link_free(GV_MemoryLink *link) {
     memset(link, 0, sizeof(GV_MemoryLink));
 }
 
-/**
- * @brief Helper to add a link to a memory's metadata.
- */
+/** @brief The link of @p meta to @p target_id, or NULL. */
+static GV_MemoryLink *memory_find_link(const GV_MemoryMetadata *meta, const char *target_id) {
+    for (size_t i = 0; i < meta->link_count; i++) {
+        const char *target = meta->links[i].target_memory_id;
+        if (target != NULL && strcmp(target, target_id) == 0) return &meta->links[i];
+    }
+    return NULL;
+}
+
+/** @brief Store a link in the metadata of @p memory_id, replacing one to the same target; 0 or -1. */
 static int add_link_to_memory(GV_MemoryLayer *layer, const char *memory_id,
                                const char *target_id, GV_MemoryLinkType link_type,
                                float strength, const char *reason) {
@@ -1640,38 +1537,25 @@ static int add_link_to_memory(GV_MemoryLayer *layer, const char *memory_id,
         return -1;
     }
 
-    for (size_t i = 0; i < result.metadata->link_count; i++) {
-        if (result.metadata->links[i].target_memory_id &&
-            strcmp(result.metadata->links[i].target_memory_id, target_id) == 0) {
-            result.metadata->links[i].link_type = link_type;
-            result.metadata->links[i].strength = strength;
-            if (result.metadata->links[i].reason) {
-                gv_free(result.metadata->links[i].reason);
-            }
-            result.metadata->links[i].reason = reason ? gv_dup_cstr(reason) : NULL;
-
-            ret = memory_update(layer, memory_id, NULL, result.metadata);
+    GV_MemoryLink *link = memory_find_link(result.metadata, target_id);
+    if (link == NULL) {
+        size_t count = result.metadata->link_count;
+        GV_MemoryLink *links = (GV_MemoryLink *)gv_realloc(result.metadata->links, (count + 1) * sizeof(GV_MemoryLink));
+        if (links == NULL) {
             memory_result_free(&result);
-            return ret;
+            return -1;
         }
+        link = &links[count];
+        memset(link, 0, sizeof(*link));
+        link->target_memory_id = gv_dup_cstr(target_id);
+        link->created_at = time(NULL);
+        result.metadata->links = links;
+        result.metadata->link_count = count + 1;
     }
-
-    size_t new_count = result.metadata->link_count + 1;
-    GV_MemoryLink *new_links = (GV_MemoryLink *)gv_realloc(
-        result.metadata->links, new_count * sizeof(GV_MemoryLink));
-    if (new_links == NULL) {
-        memory_result_free(&result);
-        return -1;
-    }
-
-    result.metadata->links = new_links;
-    GV_MemoryLink *new_link = &result.metadata->links[result.metadata->link_count];
-    new_link->target_memory_id = gv_dup_cstr(target_id);
-    new_link->link_type = link_type;
-    new_link->strength = strength;
-    new_link->created_at = time(NULL);
-    new_link->reason = reason ? gv_dup_cstr(reason) : NULL;
-    result.metadata->link_count = new_count;
+    link->link_type = link_type;
+    link->strength = strength;
+    gv_free(link->reason);
+    link->reason = reason ? gv_dup_cstr(reason) : NULL;
 
     ret = memory_update(layer, memory_id, NULL, result.metadata);
     memory_result_free(&result);
@@ -1712,9 +1596,7 @@ int memory_link_create(GV_MemoryLayer *layer,
     return ret;
 }
 
-/**
- * @brief Helper to remove a link from a memory's metadata.
- */
+/** @brief Remove the link to @p target_id from the metadata of @p memory_id; 0, also when there is none, or -1. */
 static int remove_link_from_memory(GV_MemoryLayer *layer, const char *memory_id,
                                     const char *target_id) {
     GV_MemoryResult result = {0};
@@ -1723,29 +1605,13 @@ static int remove_link_from_memory(GV_MemoryLayer *layer, const char *memory_id,
         return -1;
     }
 
-    if (result.metadata == NULL || result.metadata->link_count == 0) {
-        memory_result_free(&result);
-        return 0;
-    }
-
-    int found = 0;
-    for (size_t i = 0; i < result.metadata->link_count; i++) {
-        if (result.metadata->links[i].target_memory_id &&
-            strcmp(result.metadata->links[i].target_memory_id, target_id) == 0) {
-            gv_free(result.metadata->links[i].target_memory_id);
-            gv_free(result.metadata->links[i].reason);
-
-            for (size_t j = i; j < result.metadata->link_count - 1; j++) {
-                result.metadata->links[j] = result.metadata->links[j + 1];
-            }
-            result.metadata->link_count--;
-            found = 1;
-            break;
-        }
-    }
-
-    if (found) {
-        ret = memory_update(layer, memory_id, NULL, result.metadata);
+    GV_MemoryMetadata *meta = result.metadata;
+    GV_MemoryLink *link = meta != NULL ? memory_find_link(meta, target_id) : NULL;
+    if (link != NULL) {
+        memory_link_free(link);
+        memmove(link, link + 1, (size_t)(meta->links + meta->link_count - (link + 1)) * sizeof(*link));
+        meta->link_count--;
+        ret = memory_update(layer, memory_id, NULL, meta);
     }
 
     memory_result_free(&result);
@@ -1761,14 +1627,8 @@ int memory_link_remove(GV_MemoryLayer *layer,
 
     pthread_mutex_lock(&layer->mutex);
 
-    int ret = remove_link_from_memory(layer, source_id, target_id);
-    if (ret != 0) {
-        pthread_mutex_unlock(&layer->mutex);
-        return -1;
-    }
-
-    ret = remove_link_from_memory(layer, target_id, source_id);
-
+    int ret = remove_link_from_memory(layer, source_id, target_id) == 0
+                  ? remove_link_from_memory(layer, target_id, source_id) : -1;
     pthread_mutex_unlock(&layer->mutex);
     return ret;
 }
