@@ -1,6 +1,7 @@
 #ifndef GIGAVECTOR_GV_DISKANN_H
 #define GIGAVECTOR_GV_DISKANN_H
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include "search/distance.h"
 #include "core/id_bitmap.h"
@@ -199,6 +200,15 @@ int diskann_get_stats(const GV_DiskANNIndex *index, GV_DiskANNStats *stats);
  * @return 0 on success, -1 on error.
  */
 int diskann_save(const GV_DiskANNIndex *index, const char *filepath);
+
+/** @brief Write what diskann_save() stores, without syncing the vector file, to @p out; 0 or -1. */
+int diskann_write(const GV_DiskANNIndex *index, FILE *out);
+
+/** @brief Rewrite the stored vector of node @p id; -1 also when its delete flag is not @p deleted. */
+int diskann_restore_vector(GV_DiskANNIndex *index, size_t id, const float *data, int deleted);
+
+/** @brief 1 when the index navigates by trained codes, as every built one with enough rows does. */
+int diskann_is_quantized(const GV_DiskANNIndex *index);
 
 /** @brief Load an index saved by diskann_save; rejects out-of-range neighbour ids, medoid or PQ shape. */
 GV_DiskANNIndex *diskann_load(const char *filepath, const GV_DiskANNConfig *config);

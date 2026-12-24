@@ -114,6 +114,7 @@ typedef struct {
     size_t n_pending;
     GV_MetadataIndex *meta_index;
     GV_DbTextSnapshot text;
+    GV_AtomicFile graph;     /**< DiskANN graph of the snapshot's rows, while its stream is open. */
 } DbSave;
 
 #define DB_SAVE_SYNC_BYTES ((uint64_t)8 << 20)
@@ -341,6 +342,7 @@ static int db_save_stream(DbSave *s) {
         rc = db_write_header(s->out, (uint32_t)db->dimension, db->count, GV_DB_SNAPSHOT_STREAM_VERSION, s->gen);
     if (rc == 0) rc = write_u32(s->out, (uint32_t)db->index_type);
     if (rc == 0) rc = db_save_index_stream(db, s->out);
+    if (rc == 0 && s->checkpoint) (void)db_diskann_graph_begin(db, s->gen, &s->graph);
     if (rc == 0) rc = gv_db_text_snapshot_begin(&s->text, db);
     if (rc == 0) gv_db_text_snapshot_copy(&s->text, db, s->path);
     pthread_rwlock_unlock(&db->rwlock);
@@ -440,6 +442,8 @@ static int db_save_publish(DbSave *s) {
         return -1;
     }
     if (!s->checkpoint) return sidecar ? db_save_sidecar(s, final_ids) : 0;
+    if (s->graph.fp != NULL && db_diskann_graph_commit(&s->graph) != 0)
+        GV_LOG_WARN("db_save: could not save the graph of '%s' - the next open builds it again", s->path);
 
     int rc = sidecar && gv_rename_replace(ids, final_ids) != 0 ? -1 : 0;
     uint64_t before = __atomic_load_n(&db->checkpoint_gen, __ATOMIC_ACQUIRE);
@@ -480,6 +484,7 @@ int db_save_held(GV_Database *db, const char *filepath) {
     db_maint_step("text-saved");
     gv_db_text_snapshot_free(&s.text);
     if (s.temp[0] != '\0') unlink(s.temp);
+    if (s.graph.fp != NULL) gv_atomic_abort(&s.graph);
     point_id_view_free(s.ids, db->id_map, s.ids_taken);
     metadata_index_destroy(s.meta_index);
     gv_free(s.deleted);

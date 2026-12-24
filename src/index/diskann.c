@@ -2714,6 +2714,27 @@ static int diskann_save_locked(const GV_DiskANNIndex *index, const char *filepat
     return gv_atomic_commit(&af, diskann_write_index(index, f) == 0);
 }
 
+int diskann_write(const GV_DiskANNIndex *index, FILE *out) {
+    if (!index || !out) return -1;
+    diskann_rdlock(index);
+    int rc = diskann_write_index(index, out);
+    diskann_unlock(index);
+    return rc;
+}
+
+int diskann_restore_vector(GV_DiskANNIndex *index, size_t id, const float *data, int deleted) {
+    if (!index || !data) return -1;
+    diskann_lock(index);
+    int rc = id < index->count && index->nodes[id].deleted == (deleted != 0)
+                 ? diskann_disk_write_vector(index, id, data) : -1;
+    diskann_unlock(index);
+    return rc;
+}
+
+int diskann_is_quantized(const GV_DiskANNIndex *index) {
+    return index && index->pq.trained;
+}
+
 GV_DiskANNIndex *diskann_load(const char *filepath, const GV_DiskANNConfig *config) {
     if (!filepath) return NULL;
 

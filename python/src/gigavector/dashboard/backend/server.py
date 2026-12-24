@@ -474,7 +474,7 @@ class _Handler(BaseHTTPRequestHandler):
                 db.close()
             except Exception:
                 pass
-            for suffix in ("", ".diskann", ".diskann.graph", ".wal"):
+            for suffix in ("", ".diskann", ".diskann.graph", ".diskann.index", ".wal"):
                 if tmp_path:
                     try:
                         os.remove(tmp_path + suffix)

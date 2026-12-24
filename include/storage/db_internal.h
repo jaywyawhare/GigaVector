@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "admin/cdc.h"
 #include "admin/webhook.h"
+#include "core/atomic_file.h"
 #include "core/id_bitmap.h"
 
 /** Metadata key that stores a row's string id. */
@@ -61,6 +62,14 @@ int   db_compact_prepare(GV_Database *db, const uint8_t *record, size_t len, siz
 int   db_compact_repeated(GV_Database *db, const uint8_t *record, size_t len, size_t before);
 /** Make the IVFDISK postings match the rows after recovery, rewriting the @p n rows in @p changed; 0 or -1. */
 int   db_ivfdisk_reconcile(GV_Database *db, const size_t *changed, size_t n);
+
+/**
+ * @brief Write the DiskANN graph of the rows as they are now to a temp file, as the graph of snapshot @p gen.
+ * @return 0, or -1 with nothing to commit when the graph cannot or need not be kept
+ */
+int db_diskann_graph_begin(const GV_Database *db, uint64_t gen, GV_AtomicFile *af);
+/** @brief Put a graph written by db_diskann_graph_begin() in place; 0 or -1. */
+int db_diskann_graph_commit(GV_AtomicFile *af);
 
 int db_write_header(FILE *out, uint32_t dimension, uint64_t count,
                     uint32_t version, uint64_t checkpoint_gen);

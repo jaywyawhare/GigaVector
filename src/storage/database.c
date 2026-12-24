@@ -121,18 +121,23 @@ static int db_ivfdisk_create_index(GV_Database *db, size_t dimension, const char
     return 0;
 }
 
+/** @brief Fill @p cfg for the DiskANN index of the database at @p filepath, whose vector file goes to @p data_path; 0 or -1. */
+static int db_diskann_config(GV_DiskANNConfig *cfg, const char *filepath, char *data_path, size_t cap)
+{
+    const char *base = (filepath && *filepath) ? filepath : "gigavector_mem";
+    if (snprintf(data_path, cap, "%s.diskann", base) >= (int)cap) return -1;
+    diskann_config_init(cfg);
+    cfg->data_path = data_path;
+    cfg->disable_slot_reuse = 1;
+    return 0;
+}
+
 /** @brief Create a DiskANN index at {filepath}.diskann with slot reuse off, so its ids equal the row numbers; 0 or -1. */
 static int db_diskann_create_index(GV_Database *db, size_t dimension, const char *filepath)
 {
     char data_path[1024];
-    const char *base = (filepath && *filepath) ? filepath : "gigavector_mem";
-    if (snprintf(data_path, sizeof(data_path), "%s.diskann", base) >= (int)sizeof(data_path)) {
-        return -1;
-    }
     GV_DiskANNConfig cfg;
-    diskann_config_init(&cfg);
-    cfg.data_path = data_path;
-    cfg.disable_slot_reuse = 1;
+    if (db_diskann_config(&cfg, filepath, data_path, sizeof(data_path)) != 0) return -1;
     db->hnsw_index = diskann_create(dimension, &cfg);
     return db->hnsw_index ? 0 : -1;
 }
@@ -191,6 +196,7 @@ static int db_diskann_rebuild_from_soa(GV_Database *db)
         for (size_t i = 0; i < n; i++) {
             if (soa_storage_is_deleted(db->soa_storage, i) == 1) diskann_delete(idx, i);
         }
+        db->diskann_built = n;
         return 0;
     }
 
@@ -201,6 +207,141 @@ static int db_diskann_rebuild_from_soa(GV_Database *db)
         if (soa_storage_is_deleted(db->soa_storage, i) == 1) {
             diskann_delete(idx, i);
         }
+    }
+    return 0;
+}
+
+#define DB_GRAPH_MAGIC 0x47414447u    /**< "GDAG" */
+#define DB_GRAPH_VERSION 1u          /**< Bump when a new build makes better graphs than a stored one. */
+#define DB_GRAPH_TRAILER 44u
+
+/** @brief Path of the saved graph of the DiskANN database at @p filepath; 0 or -1. */
+static int db_diskann_graph_path(const char *filepath, char *out, size_t cap)
+{
+    return snprintf(out, cap, "%s.diskann.index", filepath) < (int)cap ? 0 : -1;
+}
+
+/** @brief 1 when the graph is close enough to a fresh build for the next open to keep it. */
+static int db_diskann_worth_keeping(const GV_Database *db, size_t rows)
+{
+    return diskann_is_quantized((const GV_DiskANNIndex *)db->hnsw_index) && rows / 2 <= db->diskann_built;
+}
+
+/** @brief Checksum of every stored vector in row order; 0 or -1. */
+static int db_diskann_rows_crc(const GV_Database *db, uint32_t *out)
+{
+    uint32_t crc = gv_crc32_init();
+    for (size_t i = 0, n = soa_storage_count(db->soa_storage); i < n; i++) {
+        const float *v = soa_storage_get_data(db->soa_storage, i);
+        if (v == NULL) return -1;
+        crc = gv_crc32_update_bulk(crc, v, db->dimension * sizeof(float));
+    }
+    *out = gv_crc32_finish(crc);
+    return 0;
+}
+
+int db_diskann_graph_begin(const GV_Database *db, uint64_t gen, GV_AtomicFile *af)
+{
+    char path[1100];
+    uint8_t t[DB_GRAPH_TRAILER];
+    uint32_t rows_crc = 0;
+    size_t rows = db->soa_storage != NULL ? soa_storage_count(db->soa_storage) : 0;
+    af->fp = NULL;
+    if (db->index_type != GV_INDEX_TYPE_DISKANN || db->filepath == NULL || db->hnsw_index == NULL || rows == 0 ||
+        !db_diskann_worth_keeping(db, rows) || db_diskann_rows_crc(db, &rows_crc) != 0 ||
+        db_diskann_graph_path(db->filepath, path, sizeof(path)) != 0 || gv_atomic_open(af, path) == NULL)
+        return -1;
+    gv_put_u32(t, DB_GRAPH_MAGIC);
+    gv_put_u32(t + 4, DB_GRAPH_VERSION);
+    gv_put_u64(t + 8, gen);
+    gv_put_u64(t + 16, rows);
+    gv_put_u64(t + 24, db->diskann_built);
+    gv_put_u32(t + 32, (uint32_t)db->dimension);
+    gv_put_u32(t + 36, rows_crc);
+    if (diskann_write((const GV_DiskANNIndex *)db->hnsw_index, af->fp) == 0 && fwrite(t, 1, 40, af->fp) == 40) return 0;
+    gv_atomic_abort(af);
+    return -1;
+}
+
+int db_diskann_graph_commit(GV_AtomicFile *af)
+{
+    if (af->fp == NULL) return -1;
+    if (fclose(af->fp) != 0) {
+        (void)remove(af->tmp_path);
+        return -1;
+    }
+    char buf[65536];
+    uint32_t crc = gv_crc32_init();
+    size_t n;
+    af->fp = fopen(af->tmp_path, "rb+");
+    if (af->fp == NULL) {
+        (void)remove(af->tmp_path);
+        return -1;
+    }
+    while ((n = fread(buf, 1, sizeof(buf), af->fp)) > 0) crc = gv_crc32_update_bulk(crc, buf, n);
+    return gv_atomic_commit(af, fseek(af->fp, 0, SEEK_END) == 0 && write_u32(af->fp, gv_crc32_finish(crc)) == 0);
+}
+
+/** @brief 1 when the saved graph at @p path is intact and was taken from exactly the loaded rows. */
+static int db_diskann_graph_matches(const GV_Database *db, const char *path, uint64_t *built)
+{
+    uint8_t buf[65536], t[DB_GRAPH_TRAILER];
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return 0;
+    long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    int ok = size > (long)sizeof(t) && fseek(f, size - (long)sizeof(t), SEEK_SET) == 0 &&
+             fread(t, 1, sizeof(t), f) == sizeof(t) && gv_get_u32(t) == DB_GRAPH_MAGIC &&
+             gv_get_u32(t + 4) == DB_GRAPH_VERSION && gv_get_u64(t + 8) == db->checkpoint_gen &&
+             gv_get_u64(t + 16) == soa_storage_count(db->soa_storage) && gv_get_u32(t + 32) == db->dimension &&
+             fseek(f, 0, SEEK_SET) == 0;
+    uint32_t crc = gv_crc32_init();
+    for (size_t left = ok ? (size_t)size - 4 : 0; ok && left > 0;) {
+        size_t n = fread(buf, 1, left < sizeof(buf) ? left : sizeof(buf), f);
+        if (n == 0) ok = 0;
+        crc = gv_crc32_update_bulk(crc, buf, n);
+        left -= n;
+    }
+    fclose(f);
+    if (!ok || gv_crc32_finish(crc) != gv_get_u32(t + 40)) return 0;
+    *built = gv_get_u64(t + 24);
+    return db_diskann_rows_crc(db, &crc) == 0 && crc == gv_get_u32(t + 36);
+}
+
+/** @brief Take over the graph saved with the snapshot whose rows were just loaded; 0, or -1 when it has to be rebuilt. */
+static int db_diskann_load_graph(GV_Database *db)
+{
+    char path[1100], data_path[1024];
+    GV_DiskANNConfig cfg;
+    uint64_t built = 0;
+    size_t n = soa_storage_count(db->soa_storage);
+    if (db->filepath == NULL || n == 0 || db_diskann_graph_path(db->filepath, path, sizeof(path)) != 0 ||
+        db_diskann_config(&cfg, db->filepath, data_path, sizeof(data_path)) != 0 ||
+        !db_diskann_graph_matches(db, path, &built) || n / 2 > built)
+        return -1;
+    GV_DiskANNIndex *idx = diskann_load(path, &cfg);
+    int rc = idx != NULL ? 0 : -1;
+    for (size_t i = 0; rc == 0 && i < n; i++) {
+        rc = diskann_restore_vector(idx, i, soa_storage_get_data(db->soa_storage, i),
+                                    soa_storage_is_deleted(db->soa_storage, i) == 1);
+    }
+    if (rc != 0) {
+        GV_LOG_WARN("db_open: the graph in '%s' does not fit the rows - building it again", path);
+        diskann_destroy(idx);
+        return -1;
+    }
+    db->hnsw_index = idx;
+    db->diskann_built = (size_t)built;
+    return 0;
+}
+
+/** @brief Give the loaded rows their graph: the saved one, or a new one that is saved for the next open; 0 or -1. */
+static int db_diskann_open_graph(GV_Database *db)
+{
+    GV_AtomicFile af;
+    if (db_diskann_load_graph(db) == 0) return 0;
+    if (db_diskann_create_index(db, db->dimension, db->filepath) != 0 || db_diskann_rebuild_from_soa(db) != 0) return -1;
+    if (db_diskann_graph_begin(db, db->checkpoint_gen, &af) == 0 && db_diskann_graph_commit(&af) != 0) {
+        GV_LOG_WARN("db_open: could not save the graph of '%s' - the next open builds it again", db->filepath);
     }
     return 0;
 }
@@ -1363,8 +1504,7 @@ static int db_load_index_payload(GV_Database *db, FILE *in, uint32_t version, ui
         }
         case GV_INDEX_TYPE_DISKANN:
             if (db->soa_storage == NULL || soa_storage_load(db->soa_storage, in, version) != 0 ||
-                db_diskann_create_index(db, db->dimension, db->filepath) != 0 ||
-                db_diskann_rebuild_from_soa(db) != 0) {
+                db_diskann_open_graph(db) != 0) {
                 return -1;
             }
             return 0;
