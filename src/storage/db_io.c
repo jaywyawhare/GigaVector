@@ -34,6 +34,7 @@
 #include "index/flat.h"
 #include "index/ivfflat.h"
 #include "index/ivfdisk.h"
+#include "storage/posting_list.h"
 #include "index/ivfsq8.h"
 #include "index/ivfturboquant.h"
 #include "index/pq.h"
@@ -402,11 +403,22 @@ static int db_save_finish_log(const DbSave *s) {
     return rc;
 }
 
+/** @brief Make the postings durable before the log that could rebuild them goes; 0 or -1. */
+static int db_save_postings(GV_Database *db) {
+    if (db->index_type != GV_INDEX_TYPE_IVFDISK || db->hnsw_index == NULL) return 0;
+    db_maint_read_lock(db);
+    int rc = posting_catalog_flush(ivfdisk_catalog((GV_IVFDiskIndex *)db->hnsw_index));
+    pthread_rwlock_unlock(&db->rwlock);
+    if (rc != 0) GV_LOG_ERROR("db_save: the postings of '%s' could not be made durable; WAL retained", db->filepath);
+    return rc;
+}
+
 /** @brief Make the finished temp file the snapshot at the target path; 0 or -1. */
 static int db_save_publish(DbSave *s) {
     GV_Database *db = s->db;
     char ids[1100] = "", final_ids[1100], old_ids[1100];
     int sidecar = 0;
+    if (db_save_postings(db) != 0) return -1;
     if (!s->paged) {
         if (snprintf(final_ids, sizeof(final_ids), "%s.ids", s->path) >= (int)sizeof(final_ids) ||
             snprintf(ids, sizeof(ids), "%s.ids.g%llu", s->path, (unsigned long long)s->gen) >= (int)sizeof(ids))

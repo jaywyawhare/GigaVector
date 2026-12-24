@@ -63,6 +63,7 @@ static FILE *fmemopen(void *buf, size_t size, const char *mode) {
 #include "index/ivf_base.h"
 #include "index/ivfflat.h"
 #include "index/ivfdisk.h"
+#include "storage/posting_list.h"
 #include "index/diskann.h"
 #include "index/ivfsq8.h"
 #include "index/ivfturboquant.h"
@@ -88,9 +89,13 @@ static FILE *fmemopen(void *buf, size_t size, const char *mode) {
 #endif
 #include "core/compat.h"
 
-/** @brief Move the empty row store of an IVFDISK database into a file next to its postings, or keep the heap. */
-static void db_ivfdisk_use_row_file(GV_Database *db, const char *data_dir)
+/**
+ * @brief Tie a new posting index to @p db: its commits may wait, since the rows can restore them, and the empty row
+ * store moves into a file next to the postings, or stays on the heap.
+ */
+static void db_ivfdisk_attach(GV_Database *db, const char *data_dir)
 {
+    (void)posting_catalog_set_deferred(ivfdisk_catalog((GV_IVFDiskIndex *)db->hnsw_index), 1);
     if (soa_storage_use_file(db->soa_storage, data_dir) != 0) {
         GV_LOG_WARN("db_open: no row file in '%s' - vectors of new rows stay on the heap", data_dir);
     }
@@ -112,7 +117,7 @@ static int db_ivfdisk_create_index(GV_Database *db, size_t dimension, const char
     }
     db->hnsw_index = ivfdisk_create(dimension, &cfg);
     if (!db->hnsw_index) return -1;
-    db_ivfdisk_use_row_file(db, cfg.data_dir);
+    db_ivfdisk_attach(db, cfg.data_dir);
     return 0;
 }
 
@@ -1353,7 +1358,7 @@ static int db_load_index_payload(GV_Database *db, FILE *in, uint32_t version, ui
             GV_IVFDiskIndex *idx = NULL;
             if (ivfdisk_load(&idx, in, db->dimension, ivfdisk_data_dir, version) != 0) return -1;
             db->hnsw_index = idx;
-            db_ivfdisk_use_row_file(db, ivfdisk_data_dir);
+            db_ivfdisk_attach(db, ivfdisk_data_dir);
             return soa_storage_load(db->soa_storage, in, version);
         }
         case GV_INDEX_TYPE_DISKANN:
@@ -1405,7 +1410,7 @@ static int db_load_ivfdisk_sections(GV_Database *db, FILE *in, GV_PageFile *pf, 
         return -1;
     db->hnsw_index = idx;
     if (ftell(in) != (long)(off + len) || gv_pf_load(pf, GV_DB_SEC_ROW_DELETED, count, &deleted) != 0) return -1;
-    db_ivfdisk_use_row_file(db, data_dir);
+    db_ivfdisk_attach(db, data_dir);
     if (soa_storage_adopt_file(rows, pf, (size_t)count, GV_DB_SEC_ROW_VECTORS, GV_DB_SEC_ROW_META_OFF,
                                GV_DB_SEC_ROW_META) != 0)
         return -1;

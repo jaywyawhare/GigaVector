@@ -22,6 +22,7 @@
 #include "storage/database.h"
 #include "storage/db_internal.h"
 #include "storage/page_file.h"
+#include "storage/posting_list.h"
 #include "storage/soa_storage.h"
 #include "storage/transaction.h"
 #include "storage/wal.h"
@@ -454,6 +455,7 @@ static int g_kill_at;
 static int g_calls;
 
 #ifdef __linux__
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -488,18 +490,97 @@ static int refused(int fd)
     return 1;
 }
 
+static int g_syncs;
+static char g_disk[512];   /**< Directory standing in for the disk: what each file held when it was last synced. */
+static int g_gone;
+static int g_log_stuck;     /**< Syncs of the log no longer reach the disk. */
+
+/** @brief Write the @p n bytes at @p p to the new file @p path, unseen by the fault points. */
+static int put_file(const char *path, const void *p, size_t n)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int ok = fd >= 0 && syscall(SYS_write, fd, p, n) == (long)n;
+    if (fd >= 0) close(fd);
+    return ok ? 0 : -1;
+}
+
+/** @brief Whole contents of the file at @p path, or NULL. */
+static char *get_file(const char *path, size_t *n)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    char *p = fd >= 0 && fstat(fd, &st) == 0 ? (char *)malloc((size_t)st.st_size + 1) : NULL;
+    if (p && read(fd, p, (size_t)st.st_size) != (ssize_t)st.st_size) {
+        free(p);
+        p = NULL;
+    }
+    if (fd >= 0) close(fd);
+    if (p) p[*n = (size_t)st.st_size] = '\0';
+    return p;
+}
+
+/** @brief Keep what @p fd holds as the durable contents of its file, and the name it has. */
+static void keep_synced(int fd, const struct stat *st)
+{
+    char link[64], name[900], to[700];
+    if (!g_disk[0] || !S_ISREG(st->st_mode)) return;
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t len = readlink(link, name, sizeof(name) - 1);
+    size_t n = 0;
+    if (g_log_stuck && len > 4 && memcmp(name + len - 4, ".wal", 4) == 0) return;
+    char *p = len > 0 ? get_file(link, &n) : NULL;
+    snprintf(to, sizeof(to), "%s/%llu", g_disk, (unsigned long long)st->st_ino);
+    if (!p || put_file(to, p, n) != 0) _exit(9);
+    free(p);
+}
+
+/** @brief The file at @p path goes: set its durable contents aside, since the removal may not reach the disk. */
+static void set_aside(const char *path, int may_return)
+{
+    struct stat st;
+    char from[700], to[700];
+    if (!g_disk[0] || stat(path, &st) != 0) return;
+    snprintf(from, sizeof(from), "%s/%llu", g_disk, (unsigned long long)st.st_ino);
+    if (!may_return) {
+        (void)syscall(SYS_unlink, from);
+        return;
+    }
+    snprintf(to, sizeof(to), "%s/gone%d", g_disk, g_gone);
+    if (renameat(AT_FDCWD, from, AT_FDCWD, to) != 0) return;
+    snprintf(to, sizeof(to), "%s/name%d", g_disk, g_gone++);
+    if (put_file(to, path, strlen(path)) != 0) _exit(9);
+}
+
 static int note_sync(int fd)
 {
     struct stat st;
     crash_point();
+    g_syncs++;
     if (refused(fd)) return -1;
+    if (g_disk[0] && fstat(fd, &st) == 0) keep_synced(fd, &st);
     if (g_tail && fstat(fd, &st) == 0 && st.st_ino == g_tail->ino) g_tail->synced = st.st_size;
     return 0;
 }
 
 int fsync(int fd) { return note_sync(fd); }
 int fdatasync(int fd) { return note_sync(fd); }
-int rename(const char *a, const char *b) { crash_point(); return renameat(AT_FDCWD, a, AT_FDCWD, b); }
+int rename(const char *a, const char *b)
+{
+    crash_point();
+    set_aside(b, 0);
+    return renameat(AT_FDCWD, a, AT_FDCWD, b);
+}
+int remove(const char *path)
+{
+    crash_point();
+    set_aside(path, 1);
+    return unlinkat(AT_FDCWD, path, 0) == 0 ? 0 : errno == EISDIR ? unlinkat(AT_FDCWD, path, AT_REMOVEDIR) : -1;
+}
+ssize_t write(int fd, const void *p, size_t n)
+{
+    crash_point();
+    return refused(fd) ? -1 : syscall(SYS_write, fd, p, n);
+}
 int ftruncate(int fd, off_t n) { crash_point(); return (int)syscall(SYS_ftruncate, fd, n); }
 ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { crash_point(); return syscall(SYS_pwrite64, fd, p, n, at); }
 int fflush(FILE *f)
@@ -646,6 +727,199 @@ static int test_group_commit_power_loss(void)
     gv_test_rmrf(g_dir);
     return 0;
 }
+
+/** What a power loss leaves of bytes that were written but not synced, and of removals. */
+enum { LOSE_ALL, KEEP_HALF, KEEP_ZEROES, UNDO_REMOVALS, LOSSES };
+
+/** @brief Give the files under @p dir the contents a power loss leaves them; 0 or -1. */
+static int lose_power(const char *dir, int how)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    int rc = d ? 0 : -1;
+    while (rc == 0 && (e = readdir(d)) != NULL) {
+        char path[1200], kept[1200];
+        struct stat st;
+        if (e->d_name[0] == '.' || strcmp(e->d_name, "rows.tmp") == 0) continue;
+        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        if (lstat(path, &st) != 0) rc = -1;
+        else if (S_ISDIR(st.st_mode)) rc = lose_power(path, how);
+        else if (S_ISREG(st.st_mode)) {
+            size_t live = 0, n = 0;
+            snprintf(kept, sizeof(kept), "%s/%llu", g_disk, (unsigned long long)st.st_ino);
+            char *now = get_file(path, &live), *old = get_file(kept, &n);
+            size_t from = old ? n : 0, to = from;
+            if (now && live > from && how == KEEP_HALF) to = from + (live - from) / 2;
+            if (now && live > from && how == KEEP_ZEROES) memset(now + from, 0, (to = live) - from);
+            if (!now) rc = -1;
+            else if (old) memcpy(now, old, n < live ? n : live);
+            if (rc == 0) rc = put_file(path, n > live ? old : now, to);
+            free(now);
+            free(old);
+        }
+    }
+    if (d) closedir(d);
+    return rc;
+}
+
+/** @brief Bring back files whose removal was not synced, unless something else has the name by now. */
+static int undo_removals(void)
+{
+    for (int i = 0;; ++i) {
+        char from[700];
+        size_t n = 0, len = 0;
+        snprintf(from, sizeof(from), "%s/name%d", g_disk, i);
+        char *name = get_file(from, &len);
+        if (!name) return 0;
+        snprintf(from, sizeof(from), "%s/gone%d", g_disk, i);
+        char *p = get_file(from, &n);
+        int rc = p ? 0 : -1;
+        if (rc == 0 && access(name, F_OK) != 0 && strstr(name, ".gvx") != NULL) rc = put_file(name, p, n);
+        free(name);
+        free(p);
+        if (rc != 0) return rc;
+    }
+}
+
+/** @brief A fresh database directory with a stand-in disk next to it. */
+static int fresh_disk(void)
+{
+    return fresh("gv_ivfrec_loss") == 0 && gv_test_mkdtemp(g_disk, sizeof(g_disk), "gv_ivfrec_disk") == 0 ? 0 : -1;
+}
+
+static void drop_disk(void)
+{
+    gv_test_rmrf(g_dir);
+    gv_test_rmrf(g_disk);
+    g_disk[0] = '\0';
+}
+
+/** @brief Cut the power in front of file calls spread over the workload; every acknowledged step survives. */
+static int test_power_loss_anywhere(void)
+{
+    Shared *sh = (Shared *)mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    ASSERT(sh != MAP_FAILED, "shared page");
+    int cuts = 0;
+    for (int at = 1, rc = 1; rc > 0; at += 11) {
+        ASSERT(fresh_disk() == 0, "dirs");
+        rc = run_child(sh, at, 0);
+        ASSERT(rc >= 0, "workload runs until the power goes");
+        if (rc == 0) break;
+        int how = cuts++ % LOSSES;
+        ASSERT(lose_power(g_dir, how) == 0 && (how != UNDO_REMOVALS || undo_removals() == 0), "power loss");
+        char disk[512];
+        memcpy(disk, g_disk, sizeof(disk));
+        g_disk[0] = '\0';
+        int bad = check_after_kill(sh);
+        memcpy(g_disk, disk, sizeof(disk));
+        if (bad) {
+            fprintf(stderr, "power lost in front of file call %d, loss %d, %d steps acknowledged\n", at, how, sh->done);
+            return -1;
+        }
+        drop_disk();
+    }
+    drop_disk();
+    munmap(sh, sizeof(*sh));
+    fprintf(stderr, "  power lost in front of %d file calls\n", cuts);
+    ASSERT(cuts > 20, "the fault points were reached");
+    return 0;
+}
+
+/** @brief Run @p work on the open database in a child and cut the power when it returns; 0 or -1. */
+static int run_and_lose(int (*work)(GV_Database *db), int how)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        GV_Database *db = open_db();
+        _exit(db && work(db) == 0 ? 0 : 3);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? lose_power(g_dir, how) : -1;
+}
+
+#define LOST 1500   /**< More rows than recovery drops in one commit. */
+
+/** @brief Add LOST rows of version @p v in one batch; 0 or -1. */
+static int add_many(GV_Database *db, unsigned v)
+{
+    float *x = (float *)malloc((size_t)LOST * DIM * sizeof(float));
+    size_t from = database_count(db);
+    for (size_t i = 0; x && i < LOST; ++i) fill(x + i * DIM, from + i, v);
+    int rc = x ? db_add_vectors(db, x, LOST, DIM) : -1;
+    free(x);
+    return rc;
+}
+
+static int work_lost_rows(GV_Database *db)
+{
+    Model m = {0};
+    if (train_db(db) != 0 || add_rows(db, &m, 10) != 0 || db_save(db, NULL) != 0) return -1;
+    g_log_stuck = 1;
+    if (add_many(db, 0) != 0) return -1;
+    return posting_catalog_flush(ivfdisk_catalog((GV_IVFDiskIndex *)db->hnsw_index));
+}
+
+static int work_reuse_slots(GV_Database *db)
+{
+    return database_count(db) == 10 ? add_many(db, 5) : -1;
+}
+
+/** @brief Postings of rows the log lost must not come back as the postings of later rows in the same slots. */
+static int test_lost_slots_reused(void)
+{
+    for (int how = 0; how < UNDO_REMOVALS; ++how) {
+        ASSERT(fresh_disk() == 0, "dirs");
+        ASSERT(run_and_lose(work_lost_rows, LOSE_ALL) == 0, "rows whose log is lost");
+        ASSERT(run_and_lose(work_reuse_slots, how) == 0, "new rows in their slots");
+        GV_Database *db = open_db();
+        ASSERT(db != NULL && database_count(db) == 10 + LOST && index_matches_rows(db) == 0, "the new rows, at their distances");
+        db_close(db);
+        drop_disk();
+    }
+    return 0;
+}
+
+static int work_empty_extent(GV_Database *db)
+{
+    Model m = { .n = 30 };
+    for (int i = 0; i < 300; ++i) if (update_row(db, &m, (size_t)i % 30) != 0) return -1;
+    return 0;
+}
+
+/** @brief A posting file the last durable catalog names stays until a newer catalog is durable. */
+static int test_emptied_extent_kept(void)
+{
+    ASSERT(fresh_disk() == 0, "dirs");
+    Model m = {0};
+    GV_Database *db = open_db();
+    ASSERT(db != NULL && train_db(db) == 0 && add_rows(db, &m, 30) == 0 && db_save(db, NULL) == 0, "setup");
+    db_close(db);
+    ASSERT(run_and_lose(work_empty_extent, LOSE_ALL) == 0, "rewrite every row, then lose power");
+    db = open_db();
+    for (int i = 0; i < 300; ++i) (void)update_row(NULL, &m, (size_t)i % 30);
+    ASSERT(db != NULL && check_state(db, &m, &m) == 0, "opens with every update");
+    db_close(db);
+    drop_disk();
+    return 0;
+}
+
+/** @brief A single write syncs the log and nothing else. */
+static int test_one_sync_per_write(void)
+{
+    ASSERT(fresh("gv_ivfrec_syncs") == 0, "dir");
+    Model m = {0};
+    GV_Database *db = open_db();
+    ASSERT(db != NULL && train_db(db) == 0 && add_rows(db, &m, 8) == 0, "setup");
+    int before = g_syncs;
+    for (int i = 0; i < 100; ++i) ASSERT(add_rows(db, &m, 1) == 0, "insert");
+    int syncs = g_syncs - before;
+    if (syncs != 100) fprintf(stderr, "  %d syncs for 100 inserts\n", syncs);
+    ASSERT(syncs == 100 && index_matches_rows(db) == 0, "one sync per insert");
+    db_close(db);
+    gv_test_rmrf(g_dir);
+    return 0;
+}
 #endif
 
 /** @brief Kill the process in front of every flush, write, sync, truncate and rename of a mixed workload (Linux), and at moments spread over it. */
@@ -750,6 +1024,10 @@ int main(void)
 #ifdef __linux__
         { "failed batch stays failed", test_failed_batch_stays_failed },
         { "group commit power loss", test_group_commit_power_loss },
+        { "power loss anywhere", test_power_loss_anywhere },
+        { "lost slots reused", test_lost_slots_reused },
+        { "emptied extent kept", test_emptied_extent_kept },
+        { "one sync per write", test_one_sync_per_write },
 #endif
         { "old snapshot and log", test_old_snapshot_and_log },
         { "trained but never saved", test_trained_never_saved },

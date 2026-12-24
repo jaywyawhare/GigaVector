@@ -257,12 +257,17 @@ int ivfdisk_maintenance_run(GV_IVFDiskIndex *index,
     struct GV_PostingCatalog *cat = ivfdisk_catalog(index);
     const GV_IVFDiskConfig *cfg = ivfdisk_get_config(index);
     if (!cat || !cfg) return -1;
+    int deferred = posting_catalog_deferred(cat);
+    if (posting_catalog_set_deferred(cat, 0) != 0) return -1;
 
     size_t nheads = ivfdisk_nlist(index), job_n = 0, nsplit = 0;
     GV_IVFDiskMaintenanceStats done;
     memset(&done, 0, sizeof(done));
     MaintJob *jobs = (MaintJob *)gv_alloc((nheads ? nheads : 1) * sizeof(MaintJob));
-    if (!jobs) return -1;
+    if (!jobs) {
+        (void)posting_catalog_set_deferred(cat, deferred);
+        return -1;
+    }
     for (size_t h = 0; h < nheads; ++h) job_n += (size_t)maint_head_job(index, &local, cat, h, &jobs[job_n]);
     qsort(jobs, job_n, sizeof(MaintJob), maint_job_cmp);
     if (job_n > local.max_jobs_per_run) job_n = local.max_jobs_per_run;
@@ -291,6 +296,7 @@ int ivfdisk_maintenance_run(GV_IVFDiskIndex *index,
     gv_free(jobs);
     if (rc == 0) rc = posting_catalog_reclaim(cat, MAINT_RECLAIM_BYTES, NULL);
     (void)ivfdisk_head_checkpoint_if_needed(index);
+    (void)posting_catalog_set_deferred(cat, deferred);
     if (stats) *stats = done;
     return rc;
 }

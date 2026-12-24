@@ -77,6 +77,19 @@ void posting_catalog_close(GV_PostingCatalog *cat);
 int posting_catalog_load(GV_PostingCatalog *cat);
 int posting_catalog_save(GV_PostingCatalog *cat);
 
+/**
+ * @brief Choose whether commits wait for posting_catalog_flush() instead of being durable when they return.
+ *
+ * For callers that can rebuild lost commits from a log of their own: a crash takes the catalog back to the last
+ * flush. A flush also happens when enough is waiting and when the catalog is closed.
+ * @return 0, or -1 when turning it off could not make the waiting commits durable
+ */
+int posting_catalog_set_deferred(GV_PostingCatalog *cat, int deferred);
+/** @brief 1 when commits wait for a flush. */
+int posting_catalog_deferred(const GV_PostingCatalog *cat);
+/** @brief Make every commit so far durable; 0 or -1. Lookups may run meanwhile, writes may not. */
+int posting_catalog_flush(GV_PostingCatalog *cat);
+
 void posting_catalog_set_cache_mb(GV_PostingCatalog *cat, size_t cache_size_mb);
 void posting_catalog_get_cache_stats(const GV_PostingCatalog *cat, GV_PostingCacheStats *out);
 
@@ -154,8 +167,8 @@ typedef struct {
 } GV_PostingHeadWrite;
 
 /**
- * @brief Write coded segments for any number of distinct heads as one atomic, durable step.
- * @return 0 when all of it is durable, -1 when none of it took effect.
+ * @brief Write coded segments for any number of distinct heads as one atomic step, durable unless commits are deferred.
+ * @return 0 when all of it is in place, -1 when none of it took effect.
  */
 int posting_catalog_commit(GV_PostingCatalog *cat, const GV_PostingHeadWrite *writes, size_t n, size_t dimension,
                            const GV_RbqCodec *codec, int use_sq8);

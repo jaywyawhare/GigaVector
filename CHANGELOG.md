@@ -28,6 +28,8 @@ commit-level history before it, see `git log`.
 - The server prints and parses number arrays itself, and uses epoll where the system has it.
 - The Python client copies search results in one call. `hit.vector.data` is built when it is first read. Wheels carry
   compiled declarations, so importing the package is faster.
+- A single write to an IVFDisk database syncs the log only. The postings are synced together at a save, at a close and
+  after 512 writes; after a crash the log restores the rest.
 
 ### Maintenance beside traffic
 

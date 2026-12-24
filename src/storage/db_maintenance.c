@@ -36,6 +36,7 @@
 #include "index/flat.h"
 #include "index/ivfflat.h"
 #include "index/ivfdisk.h"
+#include "storage/posting_list.h"
 #include "index/diskann.h"
 #include "index/ivfsq8.h"
 #include "index/ivfturboquant.h"
@@ -392,6 +393,7 @@ int db_ivfdisk_reconcile(GV_Database *db, const size_t *changed, size_t n) {
         rc = db_reconcile_add(db, r, id, 0);
     }
     if (rc == 0) rc = db_reconcile_flush(db, r, 0);
+    if (rc == 0) rc = posting_catalog_flush(ivfdisk_catalog(disk));
     if (r != NULL) gv_free(r->rows);
     gv_free(r);
     gv_free(redo);

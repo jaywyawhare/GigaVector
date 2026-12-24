@@ -23,6 +23,7 @@
 #include "core/crc32.h"
 #include "core/utils.h"
 #include "core/id_bitmap.h"
+#include "core/log.h"
 #include "core/io_batch.h"
 #include "storage/db_index_ops.h"
 #include "storage/disk_page_cache.h"
@@ -56,6 +57,8 @@
 #define GV_POSTING_ENCODE_WINDOW   (32u * 1024u * 1024u)
 #define GV_POSTING_MAX_OPEN_EXTENTS 96u
 #define GV_POSTING_FOLD_RUN        8u
+#define GV_POSTING_DEFER_COMMITS   512u
+#define GV_POSTING_DEFER_BYTES     (32u * 1024u * 1024u)
 #define GV_POSTING_ENTRY_HDR_V12   16u
 #define GV_POSTING_ENTRY_HDR_V3    24u
 #define GV_POSTING_MAX_SEGMENT_BYTES (2u * 1024u * 1024u)
@@ -108,6 +111,17 @@ struct GV_PostingCatalog {
     uint64_t extent_clock;
     uint64_t next_extent;
     PostingExtent *write_extent;
+    int deferred;              /**< Commits become durable at the next flush instead of at once. */
+    int broken;                /**< Segments already committed may never have reached the disk; nothing more is accepted. */
+    int fresh_extent;          /**< No durable catalog names the write extent yet. */
+    uint8_t *pending;          /**< Log records of the commits waiting for a flush. */
+    size_t pending_len;
+    size_t pending_cap;
+    size_t pending_commits;
+    uint64_t unsynced;         /**< Extent bytes written since the last flush. */
+    char **doomed;             /**< Files the durable catalog may still name; the next flush deletes them. */
+    size_t doomed_count;
+    size_t doomed_cap;
 };
 
 typedef struct {
@@ -140,6 +154,8 @@ static int posting_coded_visit(GV_PostingCatalog *cat, const PostingSegmentRef *
 static int posting_extents_attach(GV_PostingCatalog *cat);
 static void posting_extents_close(GV_PostingCatalog *cat);
 static void posting_segment_forget(GV_PostingCatalog *cat, const PostingSegmentRef *ref, int unlink_file);
+static int posting_extents_sync(GV_PostingCatalog *cat);
+static void posting_delete_doomed(GV_PostingCatalog *cat);
 
 static const float *posting_bytes_as_floats(const uint8_t *bytes)
 {
@@ -751,7 +767,7 @@ static int posting_catalog_log_path(const GV_PostingCatalog *cat, char *buf, siz
 
 int posting_catalog_save(GV_PostingCatalog *cat)
 {
-    if (!cat || !cat->base_dir) return -1;
+    if (!cat || !cat->base_dir || posting_extents_sync(cat) != 0) return -1;
     char tmp_path[1024], final_path[1024];
     if (posting_join_path(final_path, sizeof(final_path), cat->base_dir,
                           GV_POSTING_CATALOG_FILENAME) != 0) {
@@ -772,6 +788,8 @@ int posting_catalog_save(GV_PostingCatalog *cat)
     cat->force_snapshot = 0;
     char log_path[1100];
     if (posting_catalog_log_path(cat, log_path, sizeof(log_path)) == 0) (void)remove(log_path);
+    cat->pending_len = cat->pending_commits = 0;
+    posting_delete_doomed(cat);
     return 0;
 }
 
@@ -789,15 +807,13 @@ static int posting_truncate(const char *path, uint64_t size)
 }
 
 /**
- * @brief Durably append one log record: @p dropped and @p added refs, plus the live counts of the
- * segments of @p live_head unless it is NULL.
+ * @brief Queue one log record: @p dropped and @p added refs, plus the live counts of the segments of
+ * @p live_head unless it is NULL.
  */
-static int posting_catalog_log_append(GV_PostingCatalog *cat, const PostingSegmentRef *dropped, size_t n_drop,
-                                      const PostingSegmentRef *added, size_t n_add, const uint64_t *live_head)
+static int posting_catalog_log_queue(GV_PostingCatalog *cat, const PostingSegmentRef *dropped, size_t n_drop,
+                                     const PostingSegmentRef *added, size_t n_add, const uint64_t *live_head)
 {
-    size_t cap = 256, len = 0;
-    uint8_t *buf = (uint8_t *)gv_alloc(cap);
-    if (!buf) return -1;
+    size_t start = cat->pending_len, len = start;
     uint32_t nl = 0;
     for (size_t i = 0; live_head && i < cat->segment_count; ++i) nl += cat->segments[i].head_id == *live_head;
     uint8_t head[36];
@@ -809,55 +825,91 @@ static int posting_catalog_log_append(GV_PostingCatalog *cat, const PostingSegme
     gv_put_u32(head + 28, (uint32_t)n_add);
     gv_put_u32(head + 32, nl);
     int ok = n_drop <= UINT32_MAX && n_add <= UINT32_MAX &&
-             posting_buf_append(&buf, &len, &cap, head, sizeof(head)) == 0;
+             posting_buf_append(&cat->pending, &len, &cat->pending_cap, head, sizeof(head)) == 0;
     for (size_t i = 0; ok && i < n_drop; ++i) {
         gv_put_u64(head, dropped[i].head_id);
         gv_put_u64(head + 8, dropped[i].sequence);
-        ok = posting_buf_append(&buf, &len, &cap, head, 16) == 0;
+        ok = posting_buf_append(&cat->pending, &len, &cat->pending_cap, head, 16) == 0;
     }
-    for (size_t i = 0; ok && i < n_add; ++i) ok = posting_ref_append(&buf, &len, &cap, &added[i]) == 0;
+    for (size_t i = 0; ok && i < n_add; ++i) ok = posting_ref_append(&cat->pending, &len, &cat->pending_cap, &added[i]) == 0;
     for (size_t i = 0; ok && live_head && i < cat->segment_count; ++i) {
         const PostingSegmentRef *r = &cat->segments[i];
         if (r->head_id != *live_head) continue;
         gv_put_u64(head, r->head_id);
         gv_put_u64(head + 8, r->sequence);
         gv_put_u32(head + 16, r->live_count);
-        ok = posting_buf_append(&buf, &len, &cap, head, 20) == 0;
+        ok = posting_buf_append(&cat->pending, &len, &cat->pending_cap, head, 20) == 0;
     }
-    ok = ok && len - 8 <= UINT32_MAX;
-    if (ok) {
-        gv_put_u32(buf + 4, (uint32_t)(len - 8));
-        gv_put_u32(head, gv_crc32(buf + 8, len - 8));
-        ok = posting_buf_append(&buf, &len, &cap, head, 4) == 0;
-    }
-    char path[1100];
-    if (ok && posting_catalog_log_path(cat, path, sizeof(path)) == 0) {
-        int fresh = cat->log_bytes == 0;
-        FILE *f = fopen(path, fresh ? "wb" : "ab");
-        ok = f != NULL;
-        if (f) {
-            ok = fwrite(buf, 1, len, f) == len && posting_file_sync(f) == 0;
-            if (fclose(f) != 0) ok = 0;
-            if (ok && fresh && gv_fsync_parent_dir(path) != 0) ok = 0;
-            if (!ok && posting_truncate(path, cat->log_bytes) != 0) cat->force_snapshot = 1;
-        }
-    } else {
-        ok = 0;
-    }
-    gv_free(buf);
-    if (!ok) return -1;
-    cat->log_bytes += len;
+    size_t body = len - start - 8;
+    if (!ok || body > UINT32_MAX) return -1;
+    gv_put_u32(cat->pending + start + 4, (uint32_t)body);
+    gv_put_u32(head, gv_crc32(cat->pending + start + 8, body));
+    if (posting_buf_append(&cat->pending, &len, &cat->pending_cap, head, 4) != 0) return -1;
+    cat->pending_len = len;
+    cat->pending_commits++;
     return 0;
 }
 
-/** @brief Make a change to the segment list durable: as a log record, or as a snapshot when the log cannot take it. */
+/** @brief Durably append the queued records to the log; on failure the log is cut back to what it held. */
+static int posting_catalog_log_write(GV_PostingCatalog *cat)
+{
+    char path[1100];
+    if (posting_catalog_log_path(cat, path, sizeof(path)) != 0) return -1;
+    int fresh = cat->log_bytes == 0;
+    FILE *f = fopen(path, fresh ? "wb" : "ab");
+    if (!f) return -1;
+    int ok = fwrite(cat->pending, 1, cat->pending_len, f) == cat->pending_len && posting_file_sync(f) == 0;
+    if (fclose(f) != 0) ok = 0;
+    if (ok && fresh && gv_fsync_parent_dir(path) != 0) ok = 0;
+    if (!ok) {
+        if (posting_truncate(path, cat->log_bytes) != 0) cat->force_snapshot = 1;
+        return -1;
+    }
+    cat->log_bytes += cat->pending_len;
+    cat->pending_len = cat->pending_commits = 0;
+    return 0;
+}
+
+int posting_catalog_flush(GV_PostingCatalog *cat)
+{
+    if (!cat || cat->broken) return -1;
+    if (cat->pending_len > 0) {
+        uint64_t compact_at = cat->snapshot_bytes > GV_POSTING_CAT_LOG_MIN_COMPACT
+                                  ? cat->snapshot_bytes : GV_POSTING_CAT_LOG_MIN_COMPACT;
+        if (cat->log_gen == 0 || cat->force_snapshot || cat->log_bytes >= compact_at) return posting_catalog_save(cat);
+        if (posting_extents_sync(cat) != 0 || posting_catalog_log_write(cat) != 0) return -1;
+    }
+    posting_delete_doomed(cat);
+    return 0;
+}
+
+int posting_catalog_set_deferred(GV_PostingCatalog *cat, int deferred)
+{
+    if (!cat) return -1;
+    if (!deferred && posting_catalog_flush(cat) != 0) return -1;
+    cat->deferred = deferred != 0;
+    return 0;
+}
+
+int posting_catalog_deferred(const GV_PostingCatalog *cat)
+{
+    return cat ? cat->deferred : 0;
+}
+
+/** @brief Record a change to the segment list, durably unless commits are deferred; on failure nothing of it is kept. */
 static int posting_catalog_persist(GV_PostingCatalog *cat, const PostingSegmentRef *dropped, size_t n_drop,
                                    const PostingSegmentRef *added, size_t n_add, const uint64_t *live_head)
 {
-    uint64_t compact_at = cat->snapshot_bytes > GV_POSTING_CAT_LOG_MIN_COMPACT
-                              ? cat->snapshot_bytes : GV_POSTING_CAT_LOG_MIN_COMPACT;
-    if (cat->log_gen == 0 || cat->force_snapshot || cat->log_bytes >= compact_at) return posting_catalog_save(cat);
-    return posting_catalog_log_append(cat, dropped, n_drop, added, n_add, live_head);
+    size_t before = cat->pending_len, commits = cat->pending_commits;
+    if (cat->broken || posting_catalog_log_queue(cat, dropped, n_drop, added, n_add, live_head) != 0) return -1;
+    if (cat->deferred && !cat->fresh_extent && cat->log_gen > 0 && !cat->force_snapshot &&
+        cat->pending_commits < GV_POSTING_DEFER_COMMITS && cat->unsynced < GV_POSTING_DEFER_BYTES) {
+        return 0;
+    }
+    if (posting_catalog_flush(cat) == 0) return 0;
+    cat->pending_len = before;
+    cat->pending_commits = commits;
+    return -1;
 }
 
 /** @brief First segment at or after (head, seq) in the sorted catalog. */
@@ -1169,6 +1221,12 @@ GV_PostingCatalog *posting_catalog_open(const char *base_dir, size_t sector_size
 void posting_catalog_close(GV_PostingCatalog *cat)
 {
     if (!cat) return;
+    if (posting_catalog_flush(cat) != 0) {
+        GV_LOG_ERROR("posting catalog '%s': the last commits could not be made durable", cat->base_dir);
+    }
+    for (size_t i = 0; i < cat->doomed_count; ++i) gv_free(cat->doomed[i]);
+    gv_free(cat->doomed);
+    gv_free(cat->pending);
     posting_extents_close(cat);
     pthread_mutex_destroy(&cat->extent_mu);
     gv_disk_page_cache_destroy(cat->page_cache);
@@ -1811,6 +1869,34 @@ static void posting_extent_unpin(GV_PostingCatalog *cat, PostingExtent *e)
     pthread_mutex_unlock(&cat->extent_mu);
 }
 
+/** @brief Delete @p path once no durable catalog names it: at once, or at the next flush while commits are pending. */
+static void posting_delete_later(GV_PostingCatalog *cat, const char *path)
+{
+    if (cat->pending_len == 0 && !cat->broken) {
+        (void)remove(path);
+        return;
+    }
+    if (cat->doomed_count == cat->doomed_cap) {
+        size_t cap = cat->doomed_cap ? cat->doomed_cap * 2 : 16;
+        char **grown = (char **)gv_realloc(cat->doomed, cap * sizeof(*grown));
+        if (!grown) return;
+        cat->doomed = grown;
+        cat->doomed_cap = cap;
+    }
+    char *copy = gv_dup_cstr(path);
+    if (copy) cat->doomed[cat->doomed_count++] = copy;
+}
+
+/** @brief Delete the files that waited for the durable catalog to stop naming them. */
+static void posting_delete_doomed(GV_PostingCatalog *cat)
+{
+    for (size_t i = 0; i < cat->doomed_count; ++i) {
+        (void)remove(cat->doomed[i]);
+        gv_free(cat->doomed[i]);
+    }
+    cat->doomed_count = 0;
+}
+
 /** @brief Close an extent and drop it from the table. */
 static void posting_extent_remove(GV_PostingCatalog *cat, PostingExtent *e, int unlink_file)
 {
@@ -1820,7 +1906,7 @@ static void posting_extent_remove(GV_PostingCatalog *cat, PostingExtent *e, int 
         close(e->fd);
         cat->extent_open--;
     }
-    if (unlink_file && posting_extent_path(cat, e->id, path, sizeof(path)) == 0) (void)remove(path);
+    if (unlink_file && posting_extent_path(cat, e->id, path, sizeof(path)) == 0) posting_delete_later(cat, path);
     cat->extent_count--;
     memmove(cat->extents + at, cat->extents + at + 1, (cat->extent_count - at) * sizeof(*cat->extents));
     if (cat->write_extent == e) cat->write_extent = NULL;
@@ -1876,9 +1962,23 @@ static int posting_extent_seal(GV_PostingCatalog *cat)
     PostingExtent *e = cat->write_extent;
     if (!e) return 0;
     int rc = gv_fsync_fd(e->fd) == 0 ? 0 : -1;
+    if (rc != 0 && cat->pending_len > 0) cat->broken = 1;
     cat->write_extent = NULL;
     posting_extent_unpin(cat, e);
     return rc;
+}
+
+/** @brief Make every extent byte written so far durable. A sync that failed must not be retried: the kernel forgets the pages. */
+static int posting_extents_sync(GV_PostingCatalog *cat)
+{
+    if (cat->broken) return -1;
+    if (cat->unsynced > 0 && cat->write_extent && gv_fsync_fd(cat->write_extent->fd) != 0) {
+        if (cat->pending_commits > (cat->deferred ? 0u : 1u)) cat->broken = 1;
+        return -1;
+    }
+    cat->unsynced = 0;
+    cat->fresh_extent = 0;
+    return 0;
 }
 
 /** @brief Extent that takes the next segment, starting a new file when the current one is full. */
@@ -1909,6 +2009,7 @@ static PostingExtent *posting_extent_for_write(GV_PostingCatalog *cat)
     e->last_use = ++cat->extent_clock;
     cat->extent_open++;
     pthread_mutex_unlock(&cat->extent_mu);
+    cat->fresh_extent = 1;
     cat->write_extent = e;
     return e;
 }
@@ -1928,6 +2029,7 @@ static int posting_extent_write(GV_PostingCatalog *cat, const uint8_t *data, siz
     *id = e->id;
     *off = e->size;
     e->size += len;
+    cat->unsynced += len;
     return 0;
 }
 
@@ -1959,7 +2061,7 @@ static void posting_segment_forget(GV_PostingCatalog *cat, const PostingSegmentR
     char abs_path[1024], key[1024];
     if (posting_join_path(abs_path, sizeof(abs_path), cat->base_dir, ref->rel_path) != 0) return;
     if (posting_cache_make_key(key, sizeof(key), abs_path) == 0) gv_disk_page_cache_remove(cache, key);
-    if (unlink_file) (void)remove(abs_path);
+    if (unlink_file) posting_delete_later(cat, abs_path);
 }
 
 /** Byte offsets of the parts of a coded segment, all relative to its start. */
@@ -2243,7 +2345,7 @@ static void posting_encode_task(void *ctx, size_t t)
     p->buf = buf;
 }
 
-/** @brief Encode and append every piece, a bounded amount in memory at a time, then make the data durable. */
+/** @brief Encode and append every piece, a bounded amount in memory at a time. Not yet durable. */
 static int posting_write_pieces(GV_PostingCatalog *cat, PostingEncodeJob *job, size_t n)
 {
     int rc = 0;
@@ -2266,12 +2368,11 @@ static int posting_write_pieces(GV_PostingCatalog *cat, PostingEncodeJob *job, s
         at = end;
     }
     job->pieces = all;
-    if (rc == 0 && n > 0 && gv_fsync_fd(cat->write_extent->fd) != 0) rc = -1;
     return rc;
 }
 
 /**
- * @brief Swap in a catalog without @p dropped and with @p added, durably; -1 leaves the old one in place.
+ * @brief Swap in a catalog without @p dropped and with @p added; -1 leaves the old one in place.
  *
  * Both lists are sorted by (head, sequence).
  */
@@ -2442,7 +2543,6 @@ int posting_catalog_reclaim(GV_PostingCatalog *cat, size_t max_bytes, size_t *ou
             gv_free(buf);
             n++;
         }
-        if (rc == 0 && n > 0 && gv_fsync_fd(cat->write_extent->fd) != 0) rc = -1;
         if (rc == 0) rc = posting_catalog_swap(cat, from, n, to, n);
         for (size_t i = 0; i < n && rc == 0; ++i) {
             posting_extent_find(cat, to[i].extent)->live += to[i].byte_len;
