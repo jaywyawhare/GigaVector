@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
 #include "core/memory.h"
 #include "core/numfmt.h"
@@ -45,6 +46,7 @@ typedef struct GV_MetadataKeyGroup {
     char *key;
     uint32_t hash;
     size_t count;
+    size_t rows;               /**< Ids over all built entries. */
     GV_MetadataKVEntry *head;
     GV_MetadataNum *nums;      /**< NULL until a range asks for the key; sorted below nsorted, newest last. */
     size_t nnums, nsorted, num_cap, num_gone;
@@ -410,6 +412,7 @@ static GV_MetadataKVEntry *metadata_index_insert(GV_MetadataIndex *index, const 
     }
     g->head = entry;
     g->count++;
+    g->rows += (size_t)gv_id_bitmap_cardinality(ids);
     index->total_entries++;
     metadata_num_append(entry);
     return entry;
@@ -533,14 +536,28 @@ int metadata_index_add(GV_MetadataIndex *index, const char *key, const char *val
     if (entry == NULL) {
         return -1;
     }
+    if (gv_id_bitmap_contains(entry->ids, (uint64_t)vector_index)) return 0;
     if (gv_id_bitmap_add(entry->ids, (uint64_t)vector_index) != 0) {
         if (gv_id_bitmap_cardinality(entry->ids) == 0) {
             metadata_index_drop_entry(index, entry);
         }
         return -1;
     }
+    entry->group->rows++;
     metadata_num_refresh(entry);
     return 0;
+}
+
+/** @brief Drop @p vector_index from @p entry, and the entry when it was its last id. */
+static void metadata_index_entry_remove(GV_MetadataIndex *index, GV_MetadataKVEntry *entry, size_t vector_index) {
+    if (gv_id_bitmap_contains(entry->ids, (uint64_t)vector_index) &&
+        gv_id_bitmap_remove(entry->ids, (uint64_t)vector_index) == 0)
+        entry->group->rows--;
+    if (gv_id_bitmap_cardinality(entry->ids) == 0) {
+        metadata_index_drop_entry(index, entry);
+    } else {
+        metadata_num_refresh(entry);
+    }
 }
 
 int metadata_index_remove(GV_MetadataIndex *index, const char *key, const char *value, size_t vector_index) {
@@ -551,12 +568,7 @@ int metadata_index_remove(GV_MetadataIndex *index, const char *key, const char *
     if (entry == NULL) {
         return 0;
     }
-    gv_id_bitmap_remove(entry->ids, (uint64_t)vector_index);
-    if (gv_id_bitmap_cardinality(entry->ids) == 0) {
-        metadata_index_drop_entry(index, entry);
-    } else {
-        metadata_num_refresh(entry);
-    }
+    metadata_index_entry_remove(index, entry, vector_index);
     return 0;
 }
 
@@ -610,11 +622,7 @@ int metadata_index_remove_vector(GV_MetadataIndex *index, size_t vector_index) {
             GV_MetadataKVEntry *e = g->head;
             while (e != NULL) {
                 GV_MetadataKVEntry *enext = e->key_next;
-                if (gv_id_bitmap_contains(e->ids, (uint64_t)vector_index) &&
-                    gv_id_bitmap_remove(e->ids, (uint64_t)vector_index) == 0) {
-                    if (gv_id_bitmap_cardinality(e->ids) == 0) metadata_index_drop_entry(index, e);
-                    else metadata_num_refresh(e);
-                }
+                if (gv_id_bitmap_contains(e->ids, (uint64_t)vector_index)) metadata_index_entry_remove(index, e, vector_index);
                 e = enext;
             }
             g = gnext;
@@ -737,6 +745,51 @@ size_t metadata_index_range_values(const GV_MetadataIndex *index, const char *ke
     int rc;
     const GV_MetadataKeyGroup *g = metadata_num_span(index, key, lo, hi, open, &from, &to, &rc);
     return g == NULL ? 0 : (to > from ? to - from : 0) + (g->nnums - g->nsorted);
+}
+
+typedef struct {
+    const GV_IdBitmap *in;
+    GV_IdBits *out;
+    size_t n;
+} GV_MetadataPick;
+
+/** @brief Take @p id when it is wanted. */
+static int metadata_pick_id(uint64_t id, void *ctx) {
+    GV_MetadataPick *p = (GV_MetadataPick *)ctx;
+    if (p->in != NULL && !gv_id_bitmap_contains(p->in, id)) return 0;
+    p->n++;
+    return gv_id_bits_add(p->out, id);
+}
+
+/** @brief Take the wanted ids of record @p n; 0 or -1. */
+static int metadata_pick_num(const GV_MetadataNum *n, GV_MetadataPick *p) {
+    if (n->entry == NULL) return 0;
+    return n->only != UINT64_MAX ? metadata_pick_id(n->only, p) : gv_id_bitmap_iterate(n->entry->ids, metadata_pick_id, p);
+}
+
+int metadata_index_extreme(const GV_MetadataIndex *index, const char *key, int greatest, size_t k, const GV_IdBitmap *in,
+                           size_t budget, GV_IdBits *out, size_t *rows) {
+    if (index == NULL || key == NULL || out == NULL || k == 0) return -1;
+    size_t from, to;
+    int rc;
+    const GV_MetadataKeyGroup *g = metadata_num_span(index, key, -INFINITY, INFINITY, 0, &from, &to, &rc);
+    if (g == NULL) return rc;
+    if (g->nnums - g->num_gone != g->count) return 0;
+    *rows = g->rows;
+    GV_MetadataPick p = { in, out, 0 };
+    double last = greatest ? -INFINITY : INFINITY;
+    size_t left = to - from;
+    for (; left > 0 && rc == 0; --left, --budget) {
+        const GV_MetadataNum *n = &g->nums[greatest ? from + left - 1 : to - left];
+        if (p.n >= k && n->num != last) break;
+        if (budget == 0) return 0;
+        last = n->num;
+        rc = metadata_pick_num(n, &p);
+    }
+    if (p.n < k) last = greatest ? -INFINITY : INFINITY;
+    for (size_t i = g->nsorted; i < g->nnums && rc == 0; ++i)
+        if (greatest ? g->nums[i].num >= last : g->nums[i].num <= last) rc = metadata_pick_num(&g->nums[i], &p);
+    return rc != 0 ? -1 : p.n >= k;
 }
 
 size_t metadata_index_key_values(const GV_MetadataIndex *index, const char *key) {

@@ -13,8 +13,6 @@
 #include "storage/soa_storage.h"
 
 #define GV_FILTER_MAX_CONJ 16
-/** Index values worth reading to save evaluating one row. */
-#define GV_FILTER_VALUES_PER_ROW 8u
 
 #define GV_FILTER_ARENA_BYTES (2u * 1024u)
 #define GV_FILTER_MAX_DEPTH 64
@@ -1069,6 +1067,10 @@ GV_IdBitmap *gv_filter_build_bitmap_rows(const GV_Filter *filter, const struct G
     GV_IdBitmap *b = (filter && filter->root && index) ? filter_node_bitmap(filter->root, &src, &ex) : NULL;
     if (exact) *exact = b ? ex : 0;
     return b;
+}
+
+size_t gv_filter_index_values(const GV_Filter *filter, const struct GV_MetadataIndex *index) {
+    return filter && filter->root && index ? filter_node_work(filter->root, index) : SIZE_MAX;
 }
 
 GV_IdBitmap *filter_build_bitmap(const GV_Filter *filter, const struct GV_MetadataIndex *index,

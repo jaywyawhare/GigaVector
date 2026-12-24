@@ -2,7 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "features/sql.h"
+#include "multimodal/metadata_index.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -850,6 +852,84 @@ static int test_where_index_pushdown(void) {
     return 0;
 }
 
+/** @brief Run @p query and compare rows and cells with @p want, the answer of the same query over an unindexed database. */
+static int same_answer(GV_SQLEngine *indexed, GV_SQLEngine *plain, const char *query)
+{
+    GV_SQLResult a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    int ok = sql_execute(indexed, query, &a) == 0 && sql_execute(plain, query, &b) == 0 && a.row_count == b.row_count &&
+             a.column_count == b.column_count;
+    for (size_t i = 0; ok && i < a.row_count; i++) {
+        ok = a.indices[i] == b.indices[i];
+        if (ok && a.metadata_jsons) ok = strcmp(a.metadata_jsons[i], b.metadata_jsons[i]) == 0;
+        for (size_t c = 0; ok && a.column_values && c < a.column_count; c++)
+            ok = strcmp(a.column_values[i * a.column_count + c], b.column_values[i * a.column_count + c]) == 0;
+    }
+    if (!ok) fprintf(stderr, "answers differ: %s (%zu and %zu rows) %s\n", query, a.row_count, b.row_count, sql_last_error(indexed));
+    sql_free_result(&a);
+    sql_free_result(&b);
+    return ok;
+}
+
+/** Every plan that uses the metadata index answers like a scan of all rows, before and after rows change. */
+static int test_index_plans_match_scan(void) {
+    static const char *const queries[] = {
+        "SELECT COUNT(*) FROM v", "SELECT COUNT(*) FROM v WHERE n = 40", "SELECT * FROM v WHERE n = 40",
+        "SELECT n FROM v WHERE n BETWEEN 10 AND 20", "SELECT n FROM v WHERE n > 10 AND n <= 20 AND tag = 't3'",
+        "SELECT COUNT(*) FROM v WHERE tag != 't3'", "SELECT COUNT(*) FROM v WHERE NOT tag = 't3'",
+        "SELECT n FROM v WHERE tag = 't3' AND NOT n < 100", "SELECT COUNT(*) FROM v WHERE tag LIKE 't1%'",
+        "SELECT COUNT(*) FROM v WHERE tag LIKE '%2'", "SELECT COUNT(*) FROM v WHERE opt IS NULL",
+        "SELECT COUNT(*) FROM v WHERE opt IS NOT NULL AND n < 50", "SELECT n FROM v WHERE n IN (1, 2, 3) OR tag IN ('t1', 't2')",
+        "SELECT n FROM v WHERE n > 5 LIMIT 7", "SELECT n FROM v WHERE n = 41 LIMIT 7 OFFSET 3", "SELECT n FROM v WHERE tag > 't5' LIMIT 4",
+        "SELECT tag, COUNT(*) FROM v GROUP BY tag", "SELECT opt, COUNT(*) FROM v GROUP BY opt", "SELECT opt, COUNT(*) FROM v WHERE n < 60 GROUP BY opt",
+        "SELECT tag, COUNT(*) FROM v GROUP BY tag HAVING COUNT(*) > 95 ORDER BY tag DESC LIMIT 3", "SELECT tag, AVG(n) FROM v GROUP BY tag",
+        "SELECT none, COUNT(*) FROM v GROUP BY none", "SELECT tag, opt, COUNT(*) FROM v GROUP BY tag, opt",
+        "SELECT DISTINCT tag FROM v", "SELECT DISTINCT opt FROM v", "SELECT DISTINCT tag FROM v ORDER BY tag DESC LIMIT 2",
+        "SELECT DISTINCT tag FROM v ORDER BY n", "SELECT DISTINCT tag FROM v WHERE n < 30 LIMIT 5 OFFSET 2", "SELECT DISTINCT tag, opt FROM v",
+        "SELECT n FROM v ORDER BY n LIMIT 5", "SELECT n FROM v ORDER BY n DESC LIMIT 5", "SELECT opt FROM v ORDER BY opt LIMIT 5",
+        "SELECT opt FROM v ORDER BY opt DESC LIMIT 40", "SELECT u FROM v ORDER BY u DESC LIMIT 5 OFFSET 2", "SELECT u FROM v ORDER BY u LIMIT 5",
+        "SELECT mixed FROM v ORDER BY mixed DESC LIMIT 5", "SELECT u FROM v WHERE tag = 't3' ORDER BY u DESC LIMIT 5",
+        "SELECT u FROM v WHERE n < 100 ORDER BY u LIMIT 5", "SELECT MAX(u) FROM v", "SELECT MIN(u), MAX(n), COUNT(*) FROM v", "SELECT MAX(mixed) FROM v",
+        "SELECT MAX(opt), SUM(n) FROM v", "SELECT MIN(none) FROM v", "SELECT MAX(u) FROM v WHERE tag = 't3'"
+    };
+    enum { ROWS = 2000 };
+    GV_Database *db[2];
+    GV_SQLEngine *eng[2];
+    uint32_t rng = 11;
+    for (int d = 0; d < 2; d++) {
+        db[d] = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+        eng[d] = sql_create(db[d]);
+        ASSERT(db[d] != NULL && eng[d] != NULL, "open");
+    }
+    metadata_index_destroy(db[1]->metadata_index);
+    db[1]->metadata_index = NULL;
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < (round == 0 ? ROWS : 50); i++) {
+            char tag[16], n[16], u[16], mixed[16], opt[16];
+            const char *keys[] = { "tag", "n", "u", "mixed", "opt" }, *values[] = { tag, n, u, mixed, opt };
+            rng = rng * 1664525u + 1013904223u;
+            snprintf(tag, sizeof(tag), "t%u", (rng >> 8) % 20);
+            snprintf(n, sizeof(n), "%u", (rng >> 12) % 200);
+            snprintf(u, sizeof(u), "%u.5", (rng >> 7) % 1000000);
+            snprintf(mixed, sizeof(mixed), i % 50 == 0 ? "x%d" : "%d", i);
+            snprintf(opt, sizeof(opt), "%s", i % 3 == 0 ? "" : i % 3 == 1 ? "7" : "-8");
+            for (int d = 0; d < 2; d++) {
+                float x[2] = { (float)i, 1.0f };
+                ASSERT(db_add_vector_with_rich_metadata(db[d], x, 2, keys, values, i % 4 == 0 ? 4 : 5) == 0, "add");
+            }
+        }
+        for (size_t q = 0; q < sizeof(queries) / sizeof(*queries); q++) ASSERT(same_answer(eng[0], eng[1], queries[q]), "same answer");
+        ASSERT(same_answer(eng[0], eng[1], round ? "DELETE FROM v WHERE n BETWEEN 30 AND 45" : "DELETE FROM v WHERE n = 40"), "delete");
+        ASSERT(same_answer(eng[0], eng[1], "UPDATE v SET n = '41' WHERE n > 190"), "update");
+    }
+    for (int d = 0; d < 2; d++) {
+        sql_destroy(eng[d]);
+        db_close(db[d]);
+    }
+    return 0;
+}
+
 static int test_delete_counts(void) {
     GV_Database *db = create_skewed_db();
     ASSERT(db != NULL, "skewed db should build");
@@ -932,6 +1012,7 @@ int main(void) {
         {"Testing sql INSERT...", test_insert},
         {"Testing sql ANN + WHERE returns k...", test_ann_where_returns_k},
         {"Testing sql WHERE metadata-index pushdown...", test_where_index_pushdown},
+        {"Testing sql index plans against a scan...", test_index_plans_match_scan},
         {"Testing sql DELETE/UPDATE counts...", test_delete_counts},
     };
     int n = sizeof(tests) / sizeof(tests[0]);

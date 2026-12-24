@@ -157,6 +157,16 @@ int metadata_index_range(const GV_MetadataIndex *index, const char *key, double 
 /** @brief Number of values metadata_index_range() reads for the same interval. */
 size_t metadata_index_range_values(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open);
 
+/**
+ * @brief Add to @p out at least @p k ids, each a member of @p in unless that is NULL, that hold the greatest or least
+ *        numbers of @p key, and every id that ties with the last of them.
+ * @param budget Values to read at most.
+ * @param rows Set to the number of ids that have @p key.
+ * @return 1 when done, 0 when there are fewer than @p k, a value is no number or the budget is used up, -1 on OOM.
+ */
+int metadata_index_extreme(const GV_MetadataIndex *index, const char *key, int greatest, size_t k, const GV_IdBitmap *in,
+                           size_t budget, GV_IdBits *out, size_t *rows);
+
 /** @brief Number of distinct values of @p key. */
 size_t metadata_index_key_values(const GV_MetadataIndex *index, const char *key);
 

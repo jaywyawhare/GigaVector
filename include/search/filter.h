@@ -64,6 +64,12 @@ GV_IdBitmap *filter_build_bitmap(const GV_Filter *filter, const struct GV_Metada
 GV_IdBitmap *gv_filter_build_bitmap_rows(const GV_Filter *filter, const struct GV_MetadataIndex *index,
                                          const GV_SoAStorage *rows, int *exact);
 
+/** Index values that take as long to read as one row takes to evaluate. */
+#define GV_FILTER_VALUES_PER_ROW 8u
+
+/** @brief Number of index values that building a bitmap for @p filter reads, SIZE_MAX when the index cannot bound it. */
+size_t gv_filter_index_values(const GV_Filter *filter, const struct GV_MetadataIndex *index);
+
 /** @brief Return 1 and the key/value (owned by the filter) when the filter is a lone `key == "string"`. */
 int filter_single_equality(const GV_Filter *filter, const char **key, const char **value);
 
