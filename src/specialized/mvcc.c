@@ -350,9 +350,7 @@ GV_Transaction *gv_txn_begin(GV_MVCCManager *mgr)
 
 int gv_txn_commit(GV_Transaction *txn)
 {
-    if (!txn || !txn->mgr)
-        return -1;
-    if (txn->status != GV_MVCC_TXN_ACTIVE)
+    if (!txn || !txn->mgr || txn->status != GV_MVCC_TXN_ACTIVE)
         return -1;
 
     GV_MVCCManager *mgr = txn->mgr;
@@ -369,9 +367,7 @@ int gv_txn_commit(GV_Transaction *txn)
 
 int gv_txn_rollback(GV_Transaction *txn)
 {
-    if (!txn || !txn->mgr)
-        return -1;
-    if (txn->status != GV_MVCC_TXN_ACTIVE)
+    if (!txn || !txn->mgr || txn->status != GV_MVCC_TXN_ACTIVE)
         return -1;
 
     GV_MVCCManager *mgr = txn->mgr;
@@ -417,11 +413,7 @@ GV_TxnStatus gv_txn_status(const GV_Transaction *txn)
 
 int gv_txn_add_vector(GV_Transaction *txn, const float *data, size_t dimension)
 {
-    if (!txn || !txn->mgr || !data)
-        return -1;
-    if (txn->status != GV_MVCC_TXN_ACTIVE)
-        return -1;
-    if (dimension == 0)
+    if (!txn || !txn->mgr || txn->status != GV_MVCC_TXN_ACTIVE || !data || dimension == 0)
         return -1;
 
     GV_MVCCManager *mgr = txn->mgr;
@@ -467,42 +459,25 @@ int gv_txn_add_vector(GV_Transaction *txn, const float *data, size_t dimension)
 
 int gv_txn_delete_vector(GV_Transaction *txn, size_t vector_index)
 {
-    if (!txn || !txn->mgr)
-        return -1;
-    if (txn->status != GV_MVCC_TXN_ACTIVE)
+    if (!txn || !txn->mgr || txn->status != GV_MVCC_TXN_ACTIVE)
         return -1;
 
     GV_MVCCManager *mgr = txn->mgr;
 
     pthread_mutex_lock(&mgr->mutex);
 
+    int rc = -1;
     size_t i = mvcc_version_pos(mgr, vector_index);
-    if (i != SIZE_MAX) {
-        GV_MVCCVersion *ver = &mgr->versions[i];
-        if (!mvcc_version_visible(mgr, ver, txn->gv_txn_id, txn->snapshot_txn_id, txn)) {
-            pthread_mutex_unlock(&mgr->mutex);
-            return -1;
-        }
-
-        if (ver->delete_txn != 0 && ver->delete_txn != txn->gv_txn_id) {
-            pthread_mutex_unlock(&mgr->mutex);
-            return -1;
-        }
-
+    GV_MVCCVersion *ver = i != SIZE_MAX ? &mgr->versions[i] : NULL;
+    if (ver && mvcc_version_visible(mgr, ver, txn->gv_txn_id, txn->snapshot_txn_id, txn) &&
+        (ver->delete_txn == 0 || ver->delete_txn == txn->gv_txn_id)) {
         ver->delete_txn = txn->gv_txn_id;
-
-        if (idx_array_push(&txn->deleted_indices, &txn->deleted_count,
-                           &txn->deleted_capacity, i) != 0) {
-            ver->delete_txn = 0;
-            pthread_mutex_unlock(&mgr->mutex);
-            return -1;
-        }
-        pthread_mutex_unlock(&mgr->mutex);
-        return 0;
+        rc = idx_array_push(&txn->deleted_indices, &txn->deleted_count, &txn->deleted_capacity, i);
+        if (rc != 0) ver->delete_txn = 0;
     }
 
     pthread_mutex_unlock(&mgr->mutex);
-    return -1;
+    return rc;
 }
 
 int gv_txn_get_vector(const GV_Transaction *txn, size_t vector_index, float *out)
