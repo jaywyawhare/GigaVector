@@ -10,6 +10,7 @@
 
 #include "admin/versioning.h"
 #include "core/utils.h"
+#include "storage/db_internal.h"
 
 typedef struct {
     uint64_t version_id;
@@ -28,13 +29,6 @@ struct GV_VersionManager {
     size_t           max_versions;
     uint64_t         next_id;
 };
-
-static uint64_t now_microseconds(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
-}
 
 static GV_VersionEntry *find_entry(const GV_VersionManager *mgr, uint64_t version_id)
 {
@@ -118,7 +112,7 @@ uint64_t version_create(GV_VersionManager *mgr, const float *data,
 
     GV_VersionEntry *e = &mgr->entries[mgr->entry_count];
     e->version_id   = mgr->next_id++;
-    e->timestamp_us = now_microseconds();
+    e->timestamp_us = db_get_time_us();
     e->count        = count;
     e->dimension    = dimension;
     e->data         = copy;

@@ -9,6 +9,7 @@
 #include "core/memory.h"
 #include "core/utils.h"
 #include "core/atomic_file.h"
+#include "storage/db_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,16 +61,6 @@ struct GV_TimeTravelManager {
 
     pthread_rwlock_t rwlock;
 };
-
-/**
- * @brief Get current time in microseconds since epoch.
- */
-static uint64_t now_microseconds(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
-}
 
 /**
  * @brief Duplicate a float array. Returns NULL if src is NULL.
@@ -139,7 +130,7 @@ static uint64_t append_change(GV_TimeTravelManager *mgr, TT_ChangeType type,
         return 0;
 
     uint64_t ver = mgr->next_version++;
-    uint64_t ts = now_microseconds();
+    uint64_t ts = db_get_time_us();
     if (mgr->log_count > 0 && ts < mgr->log[mgr->log_count - 1].timestamp)
         ts = mgr->log[mgr->log_count - 1].timestamp;
 
