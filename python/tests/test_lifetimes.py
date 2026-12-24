@@ -59,5 +59,14 @@ class TestMigration(LifetimeCase):
         mig.close()
 
 
+class TestStructStrings(LifetimeCase):
+    def test_group_by(self) -> None:
+        self.survive("""
+            db = database()
+            groups = gv.GroupedSearch.search(db._db, [1.0, 0.0, 0.0], gv.GroupSearchConfig("color_name_of_row"))
+            assert sorted(g.group_value for g in groups) == ["blue", "red"], groups
+        """)
+
+
 if __name__ == "__main__":
     unittest.main()

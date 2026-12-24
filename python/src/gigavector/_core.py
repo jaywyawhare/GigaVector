@@ -6748,8 +6748,8 @@ class GroupedSearch:
     def search(db_ptr: CData, query: list[float], config: GroupSearchConfig) -> list[SearchGroup]:
         c_cfg = ffi.new("GV_GroupSearchConfig *")
         lib.gv_group_search_config_init(c_cfg)
-        group_by_bytes = config.group_by.encode()
-        c_cfg.group_by = ffi.new("char[]", group_by_bytes)
+        keep: list = []
+        c_cfg.group_by = _cstr(config.group_by, keep)
         c_cfg.group_limit = config.group_limit
         c_cfg.hits_per_group = config.hits_per_group
         c_cfg.distance_type = config.distance_type
