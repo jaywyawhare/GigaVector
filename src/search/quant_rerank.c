@@ -1,13 +1,6 @@
 /**
  * @file quant_rerank.c
- * @brief Quantization-aware two-stage reranking pipeline implementation.
- *
- * Stage 1: id-only ANN retrieval of oversample_factor*k candidates.
- * Stage 2: asymmetric quantized distance under the same metric as stage 1
- *          (quant_prepare_query_metric); sort by rerank_score ascending.
- *
- * gv_db_search_with_rerank() reranks with exact float32 distances under the
- * database's default metric, without requiring a codebook.
+ * @brief Quantization-aware two-stage reranking; both stages use the same metric.
  */
 
 #include "search/quant_rerank.h"

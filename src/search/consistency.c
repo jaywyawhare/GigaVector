@@ -1,11 +1,6 @@
 /**
  * @file consistency.c
- * @brief Per-query configurable consistency levels implementation.
- *
- * Supports STRONG, EVENTUAL, BOUNDED_STALENESS, and SESSION consistency
- * levels.  The manager maintains a default level and a session table that
- * maps session tokens to the last observed write position so that SESSION
- * consistency can guarantee read-your-writes semantics.
+ * @brief Per-query consistency levels; a session table maps tokens to the last write position they saw.
  */
 
 #include "search/consistency.h"

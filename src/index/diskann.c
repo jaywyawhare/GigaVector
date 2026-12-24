@@ -1,15 +1,6 @@
 /**
  * @file diskann.c
- * @brief DiskANN: SSD-backed Vamana graph index for datasets exceeding RAM.
- *
- * Implements the Vamana graph algorithm with:
- *   - Greedy search + robust pruning (alpha-controlled)
- *   - Beam search starting from the medoid entry point
- *   - PQ-compressed vectors for in-memory neighbor distance estimates
- *   - Full vectors stored in sector-aligned disk pages, read via pread()
- *   - LRU cache for frequently accessed disk pages
- *   - Lazy deletion with tombstone flags
- *   - Persistence: graph adjacency lists + PQ codebooks + metadata header
+ * @brief DiskANN: Vamana graph index with PQ codes in RAM and full vectors, optionally the graph too, on disk.
  */
 
 #include <stdio.h>

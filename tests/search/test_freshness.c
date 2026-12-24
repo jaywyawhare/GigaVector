@@ -1,9 +1,6 @@
 /**
  * @file test_freshness.c
  * @brief Tests for Vector Freshness Scoring.
- *
- * Inserts "old" and "new" vectors with the same embedding, then verifies that
- * a freshness-weighted search ranks the newer vectors higher.
  */
 
 #include <stdio.h>

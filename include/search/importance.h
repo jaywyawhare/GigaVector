@@ -28,12 +28,7 @@ typedef struct {
     double structural_weight;       /**< Weight for relationship/graph score (default: 0.10) */
 } GV_ImportanceWeights;
 
-/**
- * @brief Temporal decay configuration.
- *
- * Based on Ebbinghaus forgetting curve: R = e^(-t/S)
- * where R is retention, t is time, S is stability.
- */
+/** @brief Temporal decay configuration: retention = e^(-t/S), t the age and S the stability. */
 typedef struct {
     double half_life_hours;         /**< Time for score to decay to 50% (default: 168 = 1 week) */
     double min_decay_factor;        /**< Minimum decay multiplier (default: 0.1) */
@@ -41,12 +36,7 @@ typedef struct {
     double recency_boost_factor;    /**< Boost factor for recent memories (default: 1.5) */
 } GV_TemporalDecayConfig;
 
-/**
- * @brief Access pattern tracking configuration.
- *
- * Inspired by spaced repetition: memories accessed more frequently
- * and at optimal intervals are considered more important.
- */
+/** @brief Access pattern tracking configuration. */
 typedef struct {
     double retrieval_boost_base;    /**< Base boost per retrieval (default: 0.05) */
     double retrieval_boost_decay;   /**< Decay factor for old retrievals (default: 0.95) */
@@ -169,11 +159,7 @@ int importance_calculate(const GV_ImportanceConfig *config,
                             GV_ImportanceResult *result);
 
 /**
- * @brief Quick importance score from content only.
- *
- * Simplified scoring when only content is available.
- * Uses content analysis + default temporal assumptions.
- *
+ * @brief Importance score from content alone, with default temporal assumptions.
  * @param content Memory content text.
  * @param len Content length.
  * @return Importance score (0.0-1.0).
@@ -232,13 +218,7 @@ int importance_record_access(GV_AccessHistory *history,
                                  int access_type);
 
 /**
- * @brief Calculate content informativeness score.
- *
- * Measures information density using:
- * - Lexical diversity (unique words / total words)
- * - Average word length (proxy for vocabulary sophistication)
- * - Punctuation patterns (indicates structure)
- *
+ * @brief Information density: lexical diversity, average word length and punctuation.
  * @param content Text content.
  * @param len Content length.
  * @return Informativeness score (0.0-1.0).
@@ -246,13 +226,7 @@ int importance_record_access(GV_AccessHistory *history,
 double importance_informativeness(const char *content, size_t len);
 
 /**
- * @brief Calculate content specificity score.
- *
- * Detects specific vs. generic content using:
- * - Presence of numbers, dates, proper nouns
- * - Quantifiers and specific details
- * - Absence of vague language patterns
- *
+ * @brief How specific the content is: numbers, dates and proper nouns raise it, vague words lower it.
  * @param content Text content.
  * @param len Content length.
  * @return Specificity score (0.0-1.0).
@@ -350,4 +324,4 @@ int importance_rerank(const GV_ImportanceConfig *config,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_IMPORTANCE_H */
+#endif

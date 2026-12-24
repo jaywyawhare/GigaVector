@@ -111,10 +111,6 @@ int diskann_search_ex(const GV_DiskANNIndex *index, const float *query, size_t d
                       size_t k, GV_DiskANNResult *results, size_t beam_width);
 /**
  * @brief Pre-filtered search: only ids in @p allowed are returned.
- *
- * The graph walk still traverses non-matching nodes for connectivity but
- * collects only allowed ids, so it keeps searching until k matches are found.
- *
  * @param index Index instance.
  * @param query Query vector.
  * @param dimension Vector dimensionality.
@@ -128,12 +124,7 @@ int diskann_search_filtered(const GV_DiskANNIndex *index, const float *query, si
                             size_t k, GV_DiskANNResult *results,
                             const GV_IdBitmap *allowed, size_t beam_width);
 /**
- * @brief Search honouring a caller-supplied metric for the exact rerank.
- *
- * The general entry point behind diskann_search/_ex/_filtered: graph navigation
- * uses the index's PQ/L2 approximation while the final rerank scores candidates
- * under @p metric, so the top-k ordering matches the requested distance.
- *
+ * @brief Filtered search that reranks exactly under @p metric; the graph is walked in the index's own metric.
  * @param index Index instance.
  * @param query Query vector.
  * @param dimension Vector dimensionality.
@@ -163,12 +154,7 @@ int diskann_range_search(const GV_DiskANNIndex *index, const float *query, size_
                          float radius, GV_DiskANNResult *results, size_t max_results,
                          GV_DistanceType metric);
 /**
- * @brief Replace a live node's vector in place, keeping its id stable.
- *
- * Rewrites the stored vector and PQ code, then re-links the node's graph edges
- * (RAM graph). Out-of-core graphs keep their existing edges (search still
- * re-ranks exactly), updating only the vector and PQ code.
- *
+ * @brief Replace a live node's vector in place, keeping its id; an out-of-core graph keeps the node's old edges.
  * @param index Index instance.
  * @param id Positional id to update.
  * @param data New vector data.

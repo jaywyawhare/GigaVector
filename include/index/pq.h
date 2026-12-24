@@ -68,14 +68,7 @@ int pq_range_search_exact(void *index, const GV_Vector *query, float radius,
  */
 int pq_is_trained(const void *index);
 
-/**
- * @brief Mean per-vector PQ reconstruction error over stored entries.
- *
- * The sum of squared distances between each (rotated, if OPQ) sub-vector and its
- * chosen codebook centroid, averaged over vectors. This is the quantity OPQ
- * minimises - a lower value means higher-fidelity codes (and thus recall) at the
- * same bit budget. Returns -1.0 if the index is untrained or empty.
- */
+/** @brief Mean per-vector squared PQ reconstruction error over stored entries; -1.0 if untrained or empty. */
 double pq_avg_quantization_error(const void *index);
 /**
  * @brief Destroy an instance and free associated resources.

@@ -17,13 +17,7 @@ typedef struct {
 } GV_RecallReport;
 
 /**
- * @brief Measure recall@k of the database's ANN search against exact ground truth.
- *
- * For each query, computes the exact top-k by brute force over the database's own
- * stored vectors (skipping deletes), runs @ref db_search for the ANN top-k, and
- * reports the mean overlap fraction. This is the standard quality metric for tuning
- * index parameters (ef / nprobe) against measured recall.
- *
+ * @brief Mean recall@k of db_search against a brute-force scan of the live vectors.
  * @param db      Database to evaluate; must be non-NULL and non-empty.
  * @param queries Row-major query matrix of @p nq × @p dim floats.
  * @param nq      Number of queries (> 0).

@@ -10,17 +10,8 @@ extern "C" {
 
 /**
  * @file ranking.h
- * @brief Custom ranking expressions for combining vector similarity with
- *        business-logic signals.
- *
- * Allows users to build configurable ranking formulas that blend the raw
- * vector distance score (_score) with arbitrary per-document signals such
- * as timestamps, popularity counts, prices, or geo-distances.
- *
- * Example expression:
- * @code
- *   "0.7 * _score + 0.3 * decay_exp(timestamp, 1700000000, 86400)"
- * @endcode
+ * @brief Ranking expressions over the vector score and per-document signals, such as
+ * "0.7 * _score + 0.3 * decay_exp(timestamp, 1700000000, 86400)".
  */
 
 /**
@@ -41,24 +32,13 @@ typedef enum {
     GV_RANK_DECAY_LINEAR = 11   /**< Linear decay:      max(0, 1 - |val-origin|/scale). */
 } GV_RankOp;
 
-/**
- * @brief A named signal value supplied per-document at scoring time.
- *
- * Callers build an array of these to pass business-logic data (timestamp,
- * popularity, price, geo-distance, ...) into the ranking expression.
- */
+/** @brief A named signal value (timestamp, popularity, price, ...) supplied per document at scoring time. */
 typedef struct {
     const char *name;   /**< Signal name (e.g. "timestamp", "popularity"). */
     double      value;  /**< Numeric value for this document. */
 } GV_RankSignal;
 
-/**
- * @brief A single node in the ranking expression tree.
- *
- * Internal recursive structure representing parsed expressions.  Leaf nodes
- * reference either a named signal or a numeric constant; interior nodes
- * combine their children with the operation stored in @c op.
- */
+/** @brief A node of the ranking expression tree: a signal, a constant, or an operation on its children. */
 typedef struct GV_RankNode GV_RankNode;
 struct GV_RankNode {
     GV_RankOp op;   /**< Operation this node performs. */
@@ -86,12 +66,7 @@ struct GV_RankNode {
     double decay_scale;     /**< Scale (half-life width) for decay functions. */
 };
 
-/**
- * @brief Opaque compiled ranking expression.
- *
- * Created by rank_expr_parse() or rank_expr_create_weighted() and
- * freed with rank_expr_destroy().
- */
+/** @brief Compiled ranking expression, freed with rank_expr_destroy(). */
 typedef struct GV_RankExpr GV_RankExpr;
 
 /**
@@ -125,10 +100,7 @@ typedef struct {
 GV_RankExpr *rank_expr_parse(const char *expression);
 
 /**
- * @brief Create a simple weighted-sum ranking expression.
- *
- * Equivalent to: w0*signal0 + w1*signal1 + ...
- *
+ * @brief Weighted sum: w0*signal0 + w1*signal1 + ...
  * @param n             Number of signals.
  * @param signal_names  Array of @p n signal name strings (copied internally).
  * @param weights       Array of @p n weights.
@@ -171,13 +143,7 @@ size_t rank_expr_signals(const GV_RankExpr *expr, const char **names, size_t max
 void rank_expr_destroy(GV_RankExpr *expr);
 
 /**
- * @brief Perform a vector search and re-rank results with a custom expression.
- *
- * 1. Oversample: retrieve @p oversample candidates via db_search().
- * 2. Score each candidate by evaluating @p expr with the raw vector distance
- *    and the per-vector signals.
- * 3. Sort by final_score descending and return the top @p k results.
- *
+ * @brief Fetch @p oversample candidates, score them with @p expr and return the top @p k, final_score descending.
  * @param db                  Database handle (cast to GV_Database* internally).
  * @param query               Query vector.
  * @param dimension           Query vector dimension.
@@ -202,4 +168,4 @@ int rank_search(const void *db, const float *query, size_t dimension,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_RANKING_H */
+#endif

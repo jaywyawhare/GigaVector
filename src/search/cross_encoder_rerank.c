@@ -1,11 +1,6 @@
 /**
  * @file cross_encoder_rerank.c
- * @brief Cross-encoder reranking with ONNX and fallback implementations.
- *
- * When an ONNX model is loaded, delegates to onnx_rerank() for true
- * neural cross-encoder scoring. When no model is available (NULL path or
- * ONNX Runtime not compiled in), falls back to a fast TF-IDF-like term
- * overlap score that approximates relevance.
+ * @brief Cross-encoder reranking with ONNX, or by term overlap when no model is available.
  */
 
 #include "search/cross_encoder_rerank.h"

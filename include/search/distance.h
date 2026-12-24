@@ -39,12 +39,7 @@ float distance_euclidean(const GV_Vector *a, const GV_Vector *b);
 float distance_cosine(const GV_Vector *a, const GV_Vector *b);
 
 /**
- * @brief Calculate dot product between two vectors.
- *
- * Returns negative dot product as distance (higher dot product = lower distance).
- * This allows dot product to be used in similarity search where lower distance
- * indicates higher similarity.
- *
+ * @brief Negative dot product of two vectors, so that lower means more similar.
  * @param a First vector; must be non-NULL with matching dimension.
  * @param b Second vector; must be non-NULL with matching dimension.
  * @return Negative dot product (distance), or NAN on invalid arguments.
@@ -61,11 +56,7 @@ float distance_dot_product(const GV_Vector *a, const GV_Vector *b);
 float distance_manhattan(const GV_Vector *a, const GV_Vector *b);
 
 /**
- * @brief Calculate Hamming distance between two vectors.
- *
- * Treats each float component as a binary value (> 0.0 = 1, <= 0.0 = 0)
- * and counts the number of positions where the binary values differ.
- *
+ * @brief Hamming distance over the signs of the components (> 0.0 is 1, else 0).
  * @param a First vector; must be non-NULL with matching dimension.
  * @param b Second vector; must be non-NULL with matching dimension.
  * @return Hamming distance (non-negative integer as float), or NAN on invalid arguments.
@@ -73,12 +64,7 @@ float distance_manhattan(const GV_Vector *a, const GV_Vector *b);
 float distance_hamming(const GV_Vector *a, const GV_Vector *b);
 
 /**
- * @brief Jaccard/Tanimoto distance: 1 - dot(a,b) / (|a|^2 + |b|^2 - dot(a,b)).
- *
- * The continuous Tanimoto coefficient generalises the Jaccard index; for binary
- * {0,1} vectors it is exactly 1 - |A∩B|/|A∪B|. Two all-zero vectors are treated
- * as identical (distance 0). Used for fingerprints, one-hot, and sparse-set vectors.
- *
+ * @brief Jaccard/Tanimoto distance: 1 - dot(a,b) / (|a|^2 + |b|^2 - dot(a,b)); two all-zero vectors are identical.
  * @return Distance in [0, 1] (0 = identical), or NAN on invalid arguments.
  */
 float distance_jaccard(const GV_Vector *a, const GV_Vector *b);
@@ -94,12 +80,7 @@ float distance_jaccard(const GV_Vector *a, const GV_Vector *b);
 float distance(const GV_Vector *a, const GV_Vector *b, GV_DistanceType type);
 
 /**
- * @brief Calculate distance using the scalar (non-SIMD) implementation.
- *
- * Same result as ::distance but forces the portable scalar code path,
- * bypassing SIMD dispatch. Used when an index is configured with SIMD
- * disabled (e.g. GV_FlatConfig.use_simd == 0) for deterministic math.
- *
+ * @brief ::distance without SIMD.
  * @param a First vector; must be non-NULL.
  * @param b Second vector; must be non-NULL.
  * @param type Distance metric to use.
@@ -123,16 +104,7 @@ static inline float gv_distance_to_similarity(float dist, GV_DistanceType type) 
 void gv_dot_norms(const float *a, const float *b, size_t dim,
                   float *dot, float *na, float *nb);
 
-/**
- * @brief Compute one query's distance to four candidate vectors at once.
- *
- * Results are identical to four ::distance calls (same metric, same values),
- * but EUCLIDEAN/COSINE/DOT_PRODUCT/MANHATTAN use four independent SIMD
- * accumulators so FMA latency is hidden across the four candidates - a
- * throughput win over four sequential calls. Metrics without a batched kernel
- * (HAMMING/JACCARD) fall back to four ::distance calls, so the result is always
- * correct. All pointers are raw contiguous float arrays of length @p dim.
- */
+/** @brief One query's distances to four contiguous @p dim-float vectors, equal to four ::distance calls. */
 void gv_distance_batch4(const float *q,
                         const float *v0, const float *v1,
                         const float *v2, const float *v3,

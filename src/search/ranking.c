@@ -1,10 +1,6 @@
 /**
  * @file ranking.c
- * @brief Custom ranking expressions implementation.
- *
- * Provides a recursive-descent parser for ranking expression strings, an
- * expression-tree evaluator, decay scoring functions, and the top-level
- * rank_search() that oversamples with db_search and re-ranks.
+ * @brief Ranking expression parser, evaluator, decay functions and rank_search().
  */
 
 #include "search/ranking.h"

@@ -111,7 +111,7 @@ static void dot_norms_neon(const float *a, const float *b, size_t dimension,
     }
     *out_dot = dot; *out_na = na; *out_nb = nb;
 }
-#endif /* GV_HAVE_NEON */
+#endif
 
 #if GV_HAVE_TARGET_AVX512
 /** Dot product of two float arrays using AVX-512 with two accumulators. */
@@ -620,11 +620,7 @@ static void dist_batch4_fallback(const float *q,
 }
 
 #if GV_HAVE_TARGET_AVX2 || defined(GV_HAVE_NEON)
-/**
- * @brief Fold the [i, dim) scalar remainder of the four candidates into the
- *        sums the SIMD body accumulated; COSINE also folds the query and
- *        candidate norms. Shared by the AVX2 and NEON batch bodies.
- */
+/** @brief Fold the [i, dim) scalar remainder of the four candidates into the sums the SIMD body accumulated. */
 static void batch4_scalar_tail(const float *q,
                                const float *v0, const float *v1,
                                const float *v2, const float *v3,
@@ -681,7 +677,7 @@ static void batch4_finalize(GV_DistanceType type, int squared,
         return;
     }
 }
-#endif /* GV_HAVE_TARGET_AVX2 || GV_HAVE_NEON */
+#endif
 
 #if GV_HAVE_TARGET_AVX2
 /** @brief AVX2/FMA four-candidate batch (dim >= 8); a non-negative @p qn2 is a precomputed COSINE |q|^2. */

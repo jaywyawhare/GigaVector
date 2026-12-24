@@ -9,13 +9,7 @@
 extern "C" {
 #endif
 
-/**
- * @brief Shareable product quantization codebook.
- *
- * Contains the trained centroids that can be saved, loaded, copied, and
- * shared across multiple indices.  The struct is fully defined (not opaque)
- * so that callers may inspect its fields directly.
- */
+/** @brief Trained product quantization centroids, shareable between indexes; fields may be read directly. */
 typedef struct {
     size_t   dimension;   /**< Original vector dimension.                        */
     size_t   m;           /**< Number of subspaces.                              */
@@ -76,12 +70,7 @@ int codebook_decode(const GV_Codebook *cb, const uint8_t *codes,
                        float *output);
 
 /**
- * @brief Compute asymmetric distance between a raw query and PQ codes.
- *
- * Builds a per-subspace distance lookup table from @p query, then sums the
- * looked-up squared distances for each code.  Returns the Euclidean distance
- * (i.e. the square root of the sum).
- *
+ * @brief Asymmetric Euclidean distance (not squared) between a raw query and PQ codes.
  * @param cb    Trained codebook.
  * @param query Raw query vector (dimension floats).
  * @param codes Encoded database vector (m bytes).
@@ -129,4 +118,4 @@ GV_Codebook *codebook_copy(const GV_Codebook *cb);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CODEBOOK_H */
+#endif

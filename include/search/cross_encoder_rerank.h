@@ -29,4 +29,4 @@ int cross_encoder_rerank_batch(GV_CrossEncoder *ce, const char *query,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CROSS_ENCODER_RERANK_H */
+#endif

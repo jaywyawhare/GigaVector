@@ -382,13 +382,7 @@ double importance_score_extracted(const char *content, size_t len) {
     return clamp(floor + (1.0 - floor) * base_score, floor, 1.0);
 }
 
-/**
- * @brief Calculate temporal decay using Ebbinghaus forgetting curve.
- *
- * Formula: R = e^(-t/S) where S = half_life / ln(2)
- *
- * Based on research from MemoryBank (Zhong et al., 2024).
- */
+/** @brief Ebbinghaus temporal decay: e^(-t/S) where S = half_life / ln(2). */
 double importance_temporal_decay(const GV_TemporalDecayConfig *config,
                                      double age_seconds) {
     GV_TemporalDecayConfig default_config;
@@ -417,14 +411,7 @@ double importance_temporal_decay(const GV_TemporalDecayConfig *config,
     return decay;
 }
 
-/**
- * @brief Calculate access pattern score based on retrieval history.
- *
- * Inspired by spaced repetition (SM-2 algorithm):
- * - More accesses = more important
- * - Recent access = more important
- * - Optimal spacing = more important
- */
+/** @brief Access score from retrieval count, recency and spacing. */
 double importance_access_score(const GV_AccessPatternConfig *config,
                                    const GV_AccessHistory *history,
                                    time_t current_time) {

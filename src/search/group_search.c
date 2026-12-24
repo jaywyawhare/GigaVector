@@ -1,10 +1,6 @@
 /**
  * @file group_search.c
- * @brief Search result grouping by metadata field.
- *
- * Oversamples candidates (id + distance only), buckets them into groups
- * keyed by a caller-specified metadata field, and returns the top groups
- * with the top hits per group, both sorted by ascending distance.
+ * @brief Search results grouped by a metadata field, groups and hits sorted by ascending distance.
  */
 
 #include "search/group_search.h"

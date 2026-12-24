@@ -9,46 +9,28 @@ extern "C" {
 #endif
 
 /**
- * @brief Compute the current drift of the IVF index relative to its training inertia.
- *
- * Returns the mean squared distance of live vectors to their assigned centroids
- * divided by the stored initial_inertia.  A value > 1.0 + retrain_drift_threshold
- * indicates significant drift.  Returns -1.0f if the database has no IVF index or
- * is not yet trained.  Takes db->rwlock for reading, so the caller must not hold it.
- *
+ * @brief Drift of the IVF index: mean squared distance of live vectors to their centroids over that at training.
+ * Takes db->rwlock for reading, so the caller must not hold it.
  * @param db Database instance; must be non-NULL.
  * @return Drift ratio, or -1.0f on error.
  */
 float ivf_retrain_check_drift(GV_Database *db);
 
 /**
- * @brief Spawn a background thread to retrain the IVF index.
- *
- * No-op if a retrain is already in progress or if the database has no
- * trainable IVF index.  Sets db->retrain_running = 1 before returning.
- *
+ * @brief Retrain the IVF index on a background thread; a no-op while a retrain is in progress.
  * @param db Database instance; must be non-NULL.
  * @return 0 on success (thread spawned), -1 on error.
  */
 int ivf_retrain_trigger(GV_Database *db);
 
 /**
- * @brief Join the background retrain thread (called from db_close).
- *
- * Waits for the background thread to finish and resets retrain_running to 0.
- * Safe to call when no retrain is running.
- *
+ * @brief Join the background retrain thread, if any (called from db_close).
  * @param db Database instance; must be non-NULL.
  */
 void ivf_retrain_stop(GV_Database *db);
 
 /**
- * @brief Configure automatic IVF retraining for a database.
- *
- * Retraining is triggered automatically after each insert once
- * inserts_since_retrain >= min_new_vectors AND
- * computed_drift > drift_threshold.
- *
+ * @brief Configure automatic IVF retraining, checked after each insert.
  * @param db                Database instance; must be non-NULL.
  * @param drift_threshold   Fractional drift above initial inertia that
  *                          triggers retrain (e.g. 0.15 = 15 %).
@@ -59,9 +41,7 @@ void gv_db_set_retrain_config(GV_Database *db, float drift_threshold,
                                size_t min_new_vectors);
 
 /**
- * @brief Manually trigger IVF retraining (runs synchronously on the
- *        calling thread if no background retrain is in progress).
- *
+ * @brief Retrain the IVF index on the calling thread, after joining any background retrain.
  * @param db Database instance; must be non-NULL.
  * @return 0 on success, -1 on error.
  */
@@ -83,4 +63,4 @@ void gv_db_retrain_status(const GV_Database *db, int *is_running,
 }
 #endif
 
-#endif /* GIGAVECTOR_INDEX_IVF_RETRAIN_H */
+#endif

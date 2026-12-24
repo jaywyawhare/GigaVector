@@ -9,14 +9,8 @@ extern "C" {
 
 /**
  * @file opq.h
- * @brief Optimized Product Quantization rotation (parametric OPQ).
- *
- * Learns an orthonormal rotation R from training data that (1) aligns axes with
- * the data's principal components and (2) permutes them so each of @p m
- * sub-quantizers receives a balanced share of the variance. Applying R before PQ
- * lowers quantization error - and thus raises recall - at the same bit budget.
- * Because R is orthonormal, Euclidean distances are preserved, so PQ's ADC
- * distance tables stay valid on the rotated space.
+ * @brief Optimized Product Quantization: a learned orthonormal rotation that balances variance across sub-quantizers.
+ * Euclidean distances are preserved, so ADC tables stay valid on the rotated space.
  */
 
 typedef struct GV_OPQ GV_OPQ;

@@ -1,15 +1,6 @@
 /**
  * @file test_quant_rerank.c
  * @brief Tests for the quantization-aware reranking pipeline.
- *
- * Tests:
- *  1. quant_rerank_config_init sets correct defaults.
- *  2. quant_rerank_search rejects NULL inputs gracefully.
- *  3. quant_rerank_search returns results for a simple dataset.
- *  4. quant_rerank_search result count is at most k.
- *  5. Higher recall with reranking vs ANN-only (top-1 comparison).
- *  6. gv_db_search_with_rerank returns valid results.
- *  7. GV_PHASE_RERANK_QUANT integrates into the phased pipeline.
  */
 
 #include <stdio.h>

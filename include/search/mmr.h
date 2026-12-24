@@ -2,11 +2,7 @@
  * @file mmr.h
  * @brief Maximal Marginal Relevance (MMR) reranking for diversity-aware search.
  *
- * MMR iteratively selects results that balance relevance to the query against
- * diversity (dissimilarity to already-selected items).  The trade-off is
- * controlled by the lambda parameter:
- *   score = lambda * relevance(d, q) - (1 - lambda) * max_similarity(d, S)
- * where S is the set of already-selected documents.
+ * score = lambda * relevance(d, q) - (1 - lambda) * max_similarity(d, S), where S is the set already selected.
  */
 
 #ifndef GIGAVECTOR_GV_MMR_H
@@ -42,15 +38,7 @@ typedef struct {
 void mmr_config_init(GV_MMRConfig *config);
 
 /**
- * @brief Rerank a pre-fetched set of candidate vectors using MMR.
- *
- * Given an initial set of search results (candidate vectors with their
- * distances to the query), this function iteratively selects up to @p k
- * results that maximise the MMR objective.
- *
- * Distances are normalised to [0, 1] internally so that the lambda
- * weighting is consistent regardless of the distance metric scale.
- *
+ * @brief Pick up to @p k candidates by MMR; distances are normalised to [0, 1] first.
  * @param query               Query vector data (dimension floats).
  * @param dimension           Number of components in each vector.
  * @param candidates          Contiguous candidate vector data
@@ -70,11 +58,7 @@ int mmr_rerank(const float *query, size_t dimension,
                   GV_MMRResult *results);
 
 /**
- * @brief Convenience: search a database and apply MMR reranking in one call.
- *
- * Performs a standard k-NN search with oversampling (k * oversample candidates),
- * then applies MMR reranking to select the final @p k diverse results.
- *
+ * @brief k-NN search for @p k * @p oversample candidates followed by mmr_rerank().
  * @param db        Database to search; must be non-NULL.
  * @param query     Query vector data (dimension floats).
  * @param dimension Number of components in the query; must match db dimension.
@@ -92,4 +76,4 @@ int mmr_search(const void *db, const float *query, size_t dimension,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_MMR_H */
+#endif

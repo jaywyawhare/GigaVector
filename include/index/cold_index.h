@@ -16,32 +16,16 @@ extern "C" {
  * @file cold_index.h
  * @brief Vector, attribute and full-text index that lives in an object store and is queried in place.
  *
- * Nothing is downloaded up front. Opening reads one small manifest; a cold query
- * then takes three batches of concurrent ranged reads: second-level centroids
- * (plus recent writes), 1-bit codes of the probed lists, and the full vectors of
- * the best candidates. A filtered, text or hybrid query takes one batch more: it
- * first reads the segment's attribute and term directory. Fetched blocks go to an
- * optional bounded disk cache.
+ * Every state change is one new manifest installed with a conditional put, so a publish is atomic and concurrent
+ * writers never overwrite each other. Row ids are unique; appending an existing id replaces the row. The store must
+ * implement get_tagged and put_if (the fs and S3 backends do) and must outlive the index. Handles are thread safe.
  *
- * Every state change is one new manifest installed with a conditional put, so a
- * publish is atomic and concurrent writers never overwrite each other. Recent
- * appends and deletes are searched exactly until cold_index_compact() folds them
- * into a segment. Row ids are unique; appending an existing id replaces the row.
+ * Attributes compare as the in-memory database compares their text: integers in decimal, floats in their shortest
+ * exact form, booleans as true and false. A comparison on a string array holds when any element satisfies it, and
+ * != when no element equals the operand. Null and empty arrays count as missing.
  *
- * Attributes compare as the in-memory database would compare their text: integers
- * in decimal, floats in their shortest exact form, booleans as true and false. A
- * comparison on a string array holds when any element satisfies it, and != holds
- * when no element equals the operand. Null and empty arrays count as missing.
- *
- * Text is tokenized and scored with bm25_config_init()'s defaults. The document
- * count, document frequencies and average length cover every stored version of a
- * row that has text, in segments and pending writes alike; deleted and replaced
- * versions keep counting until a compaction drops them (any compaction for those
- * among the pending writes, a full one for those in segments). Dead rows are
- * never returned. After a full compaction scores equal bm25_search()'s.
- *
- * The store must implement get_tagged and put_if (the fs and S3 backends do) and
- * must outlive the index. Handles are safe to use from several threads.
+ * Text is scored with bm25_config_init()'s defaults. Deleted and replaced versions are never returned, but count in
+ * the text statistics until a compaction drops them: any one for pending writes, a full one for segments.
  */
 
 #define GV_COLD_ERROR     (-1) /**< I/O, argument or corruption error. */
@@ -193,14 +177,13 @@ void cold_index_set_search(GV_ColdIndex *index, size_t nprobe, size_t rerank);
  */
 int cold_index_warm(GV_ColdIndex *index, uint64_t max_bytes);
 
-/** Delete objects that left the manifest, or were written and never published, at least @p min_age_sec ago. What this
- *  handle's queries, leased handles and running builds use stays. @p min_age_sec must exceed the time an append takes and
- *  the difference between the machines' clocks; an unleased handle not refreshed for longer rereads the manifest when it
- *  misses an object. Returns the number deleted or GV_COLD_*. */
+/** Delete objects that left the manifest, or were never published, at least @p min_age_sec ago; what this handle's
+ *  queries, leased handles and running builds use stays. @p min_age_sec must exceed the time an append takes and the
+ *  difference between the machines' clocks. Returns the number deleted or GV_COLD_*. */
 long cold_index_gc(GV_ColdIndex *index, uint64_t min_age_sec);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* GIGAVECTOR_COLD_INDEX_H */
+#endif

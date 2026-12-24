@@ -5,8 +5,7 @@
 
 /**
  * @file hnsw_bulk_link.h
- * @brief Links a large set of pending HNSW nodes at once: overlapping clusters, all-pairs distances, then selection.
- *
+ * @brief Links a large set of pending HNSW nodes at once.
  * Several threads share one job, each with its own lane. A lane alternates gv_hnsw_bulk_fetch, which needs shared
  * access to the index, with gv_hnsw_bulk_crunch, which needs none, so writers get in between.
  */

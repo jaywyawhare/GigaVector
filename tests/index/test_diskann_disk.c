@@ -1,12 +1,4 @@
-/**
- * test_diskann_disk.c - disk-backed DiskANN build/save/reload/search.
- *
- * Unlike test_diskann.c (which only uses in-memory data_path=NULL), this test
- * sets config.data_path to a real on-disk file so the on-disk vector storage
- * path is exercised, then saves the index, reloads it from the snapshot, and
- * searches the reloaded index. Uses tests/test_tmp.h for all temp paths and
- * cleans up fully.
- */
+/** test_diskann_disk.c - disk-backed DiskANN build/save/reload/search. */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>

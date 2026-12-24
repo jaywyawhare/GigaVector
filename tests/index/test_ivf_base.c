@@ -1,12 +1,4 @@
-/**
- * test_ivf_base.c - direct tests for src/index/ivf_base.c kmeans/assignment.
- *
- * Covers ivf_train_centroids and ivf_assign_to_list:
- *   - empty input / invalid args
- *   - count < nlist (rejected)
- *   - degenerate / duplicate points
- *   - a normal assignment sanity check (well-separated clusters).
- */
+/** test_ivf_base.c - direct tests for src/index/ivf_base.c kmeans/assignment. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

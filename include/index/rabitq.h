@@ -69,4 +69,4 @@ int rabitq_index_storage_rows(void *index);
 }
 #endif
 
-#endif /* GIGAVECTOR_RABITQ_H */
+#endif

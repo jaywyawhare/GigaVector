@@ -1,9 +1,6 @@
 /**
  * @file freshness.c
- * @brief Vector Freshness Scoring implementation.
- *
- * Blends vector similarity scores with time-decay freshness signals so that
- * recently inserted (or updated) vectors rank higher when freshness_weight > 0.
+ * @brief Vector freshness scoring implementation.
  */
 
 #include <stdlib.h>

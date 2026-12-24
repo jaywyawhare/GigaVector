@@ -11,10 +11,7 @@ extern "C" {
 
 /**
  * @file sparse_dense_fusion.h
- * @brief Learned sparse + dense vector fusion for hybrid retrieval.
- *
- * Combines results from a learned sparse index (SPLADE-style) with a dense
- * vector index (HNSW, flat, etc.) using configurable fusion strategies.
+ * @brief Fuse the results of a learned sparse index with those of a dense vector index.
  */
 
 typedef enum {
@@ -90,4 +87,4 @@ int sparse_dense_search(void *sparse_index, void *dense_index,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_SPARSE_DENSE_FUSION_H */
+#endif

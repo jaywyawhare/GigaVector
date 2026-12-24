@@ -1,13 +1,6 @@
 /**
  * @file mmr.c
  * @brief Maximal Marginal Relevance (MMR) reranking implementation.
- *
- * MMR iteratively selects results that balance relevance to the query against
- * diversity (dissimilarity to already-selected items):
- *
- *   score = lambda * relevance(d, q) - (1 - lambda) * max_similarity(d, S)
- *
- * where S is the set of documents already selected.
  */
 
 #include "search/mmr.h"

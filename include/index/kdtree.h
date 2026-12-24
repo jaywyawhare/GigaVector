@@ -48,11 +48,7 @@ int kdtree_save_recursive(const GV_KDNode *node, const GV_SoAStorage *storage, F
 int kdtree_load_recursive(GV_KDNode **root, GV_SoAStorage *storage, FILE *in, size_t dimension, uint32_t version);
 
 /**
- * @brief Recursively destroy a K-D tree and all its nodes.
- *
- * Frees all nodes. Vectors are stored in SoA storage and not freed here.
- * Safe to call with NULL.
- *
+ * @brief Free a K-D tree's nodes; the vectors stay in the SoA storage.
  * @param node Root of the subtree to destroy; may be NULL.
  */
 void kdtree_destroy_recursive(GV_KDNode *node);

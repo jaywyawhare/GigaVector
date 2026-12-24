@@ -15,9 +15,6 @@ extern "C" {
 /**
  * @file hybrid_search.h
  * @brief Hybrid search combining vector similarity and BM25 text relevance.
- *
- * Provides fusion algorithms to combine dense vector search with sparse
- * text search for improved retrieval quality.
  */
 
 struct GV_Database;
@@ -179,11 +176,7 @@ int hybrid_set_config(GV_HybridSearcher *searcher, const GV_HybridConfig *config
 int hybrid_get_config(const GV_HybridSearcher *searcher, GV_HybridConfig *config);
 
 /**
- * @brief Set fusion weights.
- *
- * Convenience function to update weights without full config.
- * Weights will be normalized to sum to 1.0.
- *
+ * @brief Set fusion weights, normalized to sum to 1.0.
  * @param searcher Hybrid searcher.
  * @param vector_weight Weight for vector scores.
  * @param text_weight Weight for text scores.
@@ -228,4 +221,4 @@ double hybrid_normalize_score(double score, double min_score, double max_score);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_HYBRID_SEARCH_H */
+#endif

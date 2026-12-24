@@ -14,10 +14,7 @@ typedef struct {
 } GV_ThresholdResult;
 
 /**
- * Search with score threshold: only return results with distance <= threshold.
- * For similarity metrics (dot product, cosine), threshold is minimum similarity.
- * For distance metrics (euclidean, manhattan), threshold is maximum distance.
- *
+ * @brief k-NN search that returns only results with distance <= @p score_threshold, whatever the metric.
  * @param db Database to search.
  * @param query_data Query vector.
  * @param k Maximum results to return.
@@ -43,12 +40,7 @@ size_t threshold_filter(GV_ThresholdResult *results, size_t count,
  */
 size_t gv_autocut(const float *distances, size_t count, int jumps);
 
-/**
- * Check if a distance value passes the threshold for a given metric.
- * For euclidean/manhattan: distance <= threshold
- * For cosine/dot_product: distance >= threshold (higher = more similar, but these
- * are stored as 1-cosine or -dot, so distance <= threshold still applies)
- */
+/** @brief 1 when distance <= threshold; cosine and dot product distances are already "lower is closer". */
 int threshold_passes(float distance, float threshold, int distance_type);
 
 #ifdef __cplusplus

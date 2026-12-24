@@ -1,34 +1,6 @@
 /**
  * @file phased_ranking.h
- * @brief Multi-stage phased ranking pipeline for progressive candidate refinement.
- *
- * Provides a configurable pipeline of ranking stages: fast ANN retrieval
- * first, then progressively more expensive scoring phases such as
- * expression-based reranking, MMR diversity reranking, user-supplied
- * callbacks, and metadata filtering.
- *
- * Typical usage:
- * @code
- *   GV_Pipeline *pipe = pipeline_create(db);
- *
- *   GV_PhaseConfig ann = { .type = GV_PHASE_ANN, .output_k = 100 };
- *   ann.params.ann.distance_type = GV_DISTANCE_COSINE;
- *   ann.params.ann.ef_search = 200;
- *   pipeline_add_phase(pipe, &ann);
- *
- *   GV_PhaseConfig rerank = { .type = GV_PHASE_RERANK_EXPR, .output_k = 20 };
- *   rerank.params.expr.expression = "0.7 * _score + 0.3 * popularity";
- *   pipeline_add_phase(pipe, &rerank);
- *
- *   GV_PhasedResult results[10];
- *   int n = pipeline_execute(pipe, query, dim, 10, results);
- *
- *   GV_PipelineStats stats;
- *   pipeline_get_stats(pipe, &stats);
- *   pipeline_free_stats(&stats);
- *
- *   pipeline_destroy(pipe);
- * @endcode
+ * @brief Ranking pipeline: ANN retrieval first, then expression, MMR, callback, quantized or filter phases.
  */
 
 #ifndef GIGAVECTOR_GV_PHASED_RANKING_H
@@ -183,12 +155,7 @@ void pipeline_clear_phases(GV_Pipeline *pipe);
 size_t pipeline_phase_count(const GV_Pipeline *pipe);
 
 /**
- * @brief Execute the full ranking pipeline against a query vector.
- *
- * The ANN phase is executed first; each subsequent phase refines the
- * candidates produced by its predecessor. The final output is truncated
- * to @p final_k results.
- *
+ * @brief Run the phases in order, the ANN phase first, and keep the best @p final_k results.
  * @param pipe      Pipeline handle; must be non-NULL and have at least one ANN phase.
  * @param query     Query vector data.
  * @param dimension Query vector dimension; must match the database dimension.
@@ -201,11 +168,7 @@ int pipeline_execute(GV_Pipeline *pipe, const float *query,
                         GV_PhasedResult *results);
 
 /**
- * @brief Retrieve statistics from the most recent pipeline execution.
- *
- * The arrays inside @p stats are heap-allocated and must be released
- * with pipeline_free_stats().
- *
+ * @brief Statistics of the most recent execution; release them with pipeline_free_stats().
  * @param pipe   Pipeline handle; must be non-NULL.
  * @param stats  Output structure; must be non-NULL.
  * @return 0 on success, -1 on error.
@@ -225,4 +188,4 @@ void pipeline_free_stats(GV_PipelineStats *stats);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_PHASED_RANKING_H */
+#endif

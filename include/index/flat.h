@@ -53,10 +53,7 @@ int flat_search(void *index, const GV_Vector *query, size_t k,
                    const char *filter_key, const char *filter_value);
 
 /**
- * @brief Like flat_search but fills only results[i].id / .distance and leaves
- *        results[i].vector = NULL, skipping the per-result vector + metadata
- *        copy. For callers (e.g. hybrid dense fusion) that read id/distance
- *        only; there is nothing to free afterwards.
+ * @brief flat_search without the vector copies: results[i].vector is NULL and there is nothing to free.
  * @return Number of neighbors found (0 to k), or -1 on error.
  */
 int flat_search_scored(void *index, const GV_Vector *query, size_t k,

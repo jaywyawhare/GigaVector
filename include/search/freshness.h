@@ -11,11 +11,7 @@ extern "C" {
 
 /**
  * @file freshness.h
- * @brief Vector Freshness Scoring - blend vector similarity with time-decay signals.
- *
- * Enables ranking search results by a combination of vector similarity and
- * how recently a vector was inserted (or last updated). Newer vectors receive
- * a higher freshness score, which can be blended with the vector score.
+ * @brief Vector freshness scoring: blend vector similarity with time decay.
  */
 
 /**
@@ -41,12 +37,7 @@ typedef struct {
 } GV_FreshnessResult;
 
 /**
- * @brief Compute the freshness score for a vector.
- *
- * Uses the selected decay function to compute a score in [0, 1] that
- * decreases with age. A vector inserted right now scores 1.0; after
- * one half-life it scores 0.5.
- *
+ * @brief Freshness of a vector: 1.0 when just inserted, falling with age at the pace @p half_life_ms sets.
  * @param insert_time_ms Insertion timestamp in milliseconds.
  * @param now_ms         Current time in milliseconds.
  * @param half_life_ms   Half-life in milliseconds.
@@ -69,11 +60,7 @@ float freshness_blend(float vector_score, float freshness,
                       float score_weight, float freshness_weight);
 
 /**
- * @brief Search with freshness re-ranking.
- *
- * Oversamples candidates via db_search(), computes freshness for each, blends
- * scores, and returns the top-k results sorted by final_score descending.
- *
+ * @brief Search with freshness re-ranking, sorted by final_score descending.
  * @param db     Database handle; must be non-NULL.
  * @param query  Query vector of dimension db->dimension.
  * @param k      Number of results to return.
@@ -86,11 +73,7 @@ int db_search_with_freshness(const void *db, const float *query, size_t k,
                               GV_FreshnessResult *out);
 
 /**
- * @brief Filtered search with freshness re-ranking.
- *
- * Same as db_search_with_freshness() but only considers vectors matching
- * the given metadata key/value filter.
- *
+ * @brief db_search_with_freshness() over the vectors matching a metadata key/value pair.
  * @param db           Database handle; must be non-NULL.
  * @param query        Query vector.
  * @param k            Number of results.
@@ -109,4 +92,4 @@ int db_search_filtered_with_freshness(const void *db, const float *query, size_t
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_FRESHNESS_H */
+#endif

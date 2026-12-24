@@ -1,10 +1,6 @@
 /**
  * @file phased_ranking.c
- * @brief Multi-stage phased ranking pipeline implementation.
- *
- * Each phase reorders or drops the previous phase's candidates and passes on at most output_k.
- * Phases are guarded by a rwlock held shared for a whole execution; the
- * per-phase statistics are published under a separate mutex.
+ * @brief Multi-stage ranking pipeline; a rwlock guards the phases for a whole execution, a mutex the statistics.
  */
 
 #include "search/phased_ranking.h"
@@ -448,12 +444,7 @@ static int mmr_phase_run(const GV_Database *db, const GV_PhaseConfig *config,
     return 0;
 }
 
-/**
- * @brief Execute user-callback reranking phase.
- *
- * Calls the user function on each candidate to produce a new score, then
- * sorts descending and keeps top output_k.
- */
+/** @brief Rescore every candidate with the user callback and keep the top output_k. */
 static int execute_rerank_callback_phase(const GV_PhaseConfig *config,
                                          int phase_id,
                                          Candidate *candidates, size_t count,
@@ -474,12 +465,7 @@ static int execute_rerank_callback_phase(const GV_PhaseConfig *config,
     return 0;
 }
 
-/**
- * @brief Execute metadata filter phase.
- *
- * Evaluates a filter expression against each candidate's metadata and
- * removes non-matching candidates.
- */
+/** @brief Drop the candidates whose metadata fails the filter. */
 static int execute_filter_phase(const GV_Database *db,
                                 const GV_Filter *filter,
                                 int phase_id,
@@ -513,16 +499,7 @@ static int execute_filter_phase(const GV_Database *db,
     return 0;
 }
 
-/**
- * @brief Execute quantization-aware reranking phase.
- *
- * For each surviving candidate, computes an asymmetric quantized distance
- * (raw float query vs stored code) via quant_distance(), then sorts
- * ascending by the refined score and keeps top output_k.
- *
- * The candidates array is updated in-place: score is replaced with the
- * refined rerank_score.
- */
+/** @brief Replace scores with asymmetric quantized distances and keep the output_k smallest. */
 static int execute_rerank_quant_phase(const GV_Database *db,
                                       const GV_PhaseConfig *config,
                                       const float *query,
