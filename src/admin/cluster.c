@@ -1428,30 +1428,9 @@ int cluster_search_ex(GV_Cluster *cluster, const float *query_data, size_t dim,
                                       distance_type, result_nodes);
     if (rc != -2) return rc;
 
-    GV_ShardInfo *shards = NULL;
-    size_t nshards = 0;
-    if (shard_list(mgr, &shards, &nshards) != 0) return -1;
-    GV_ShardRpcTarget *targets =
-        (GV_ShardRpcTarget *)gv_calloc(nshards ? nshards : 1, sizeof(GV_ShardRpcTarget));
-    if (!targets) { shard_free_list(shards, nshards); return -1; }
-    size_t nt = 0;
-    for (size_t i = 0; i < nshards; i++) {
-        if (shards[i].state == GV_SHARD_OFFLINE || !shards[i].node_address) continue;
-        if (shard_get_local_db(mgr, shards[i].shard_id) != NULL) continue;
-        int seen = 0;
-        for (size_t j = 0; j < nt && !seen; j++)
-            seen = strcmp(targets[j].address, shards[i].node_address) == 0;
-        if (seen) continue;
-        targets[nt].address = shards[i].node_address;
-        targets[nt].node_id = (int)shards[i].shard_id;
-        nt++;
-    }
     GV_ShardRpcAuth auth = { cluster->secret, cluster->secret_len };
-    rc = shard_rpc_search_targets_auth(mgr, &auth, 1, 0, targets, nt, query_data, dim, k,
-                                       distance_type, results, result_nodes);
-    gv_free(targets);
-    shard_free_list(shards, nshards);
-    return rc;
+    return shard_rpc_search_distributed_auth(mgr, &auth, 0, query_data, dim, k, distance_type,
+                                             results, result_nodes);
 }
 
 int cluster_search(GV_Cluster *cluster, const float *query_data, size_t dim,

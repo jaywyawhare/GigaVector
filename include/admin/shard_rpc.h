@@ -77,11 +77,7 @@ void shard_rpc_set_members_provider(GV_ShardRpcServer *server,
 int shard_rpc_fetch_members(const char *host, uint16_t port,
                             char *out, size_t out_sz);
 
-/** @brief shard_rpc_fetch_members() with an explicit connect/IO timeout in milliseconds. */
-int shard_rpc_fetch_members_timeout(const char *host, uint16_t port,
-                                    char *out, size_t out_sz, uint32_t timeout_ms);
-
-/** @brief shard_rpc_fetch_members_timeout() with explicit credentials (@p auth may be NULL). */
+/** @brief shard_rpc_fetch_members() with credentials (@p auth may be NULL) and a connect/IO timeout. */
 int shard_rpc_fetch_members_auth(const char *host, uint16_t port, const GV_ShardRpcAuth *auth,
                                  char *out, size_t out_sz, uint32_t timeout_ms);
 
@@ -169,7 +165,17 @@ int shard_rpc_search_distributed(GV_ShardManager *mgr, const float *query,
                                  GV_DistanceType distance_type,
                                  GV_SearchResult *results);
 
-/** @brief One remote node to query in shard_rpc_search_targets(). */
+/**
+ * @brief shard_rpc_search_distributed() with explicit credentials (@p auth may be NULL).
+ * @param local_node_id Node id reported for local hits; a remote hit reports its shard id.
+ * @param result_nodes  Optional output of @p k node ids.
+ */
+int shard_rpc_search_distributed_auth(GV_ShardManager *mgr, const GV_ShardRpcAuth *auth,
+                                      int local_node_id, const float *query, size_t dim, size_t k,
+                                      GV_DistanceType distance_type,
+                                      GV_SearchResult *results, int *result_nodes);
+
+/** @brief One remote node to query in shard_rpc_search_targets_auth(). */
 typedef struct {
     const char *address;   /**< "host:port" of the node's shard_rpc listener. */
     int         node_id;   /**< Id echoed into result_nodes. */
@@ -177,18 +183,12 @@ typedef struct {
 
 /**
  * @brief k-NN over @p targets (and optionally local shards), merged into a global top-k.
+ * @param auth           Credentials, may be NULL.
  * @param include_local  Non-zero to also search @p mgr's local shards.
  * @param local_node_id  Node id reported for local hits.
  * @param result_nodes   Optional output of @p k node ids.
  * @return Number of neighbours written (0..k), or -1 on error.
  */
-int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_node_id,
-                             const GV_ShardRpcTarget *targets, size_t n_targets,
-                             const float *query, size_t dim, size_t k,
-                             GV_DistanceType distance_type,
-                             GV_SearchResult *results, int *result_nodes);
-
-/** @brief shard_rpc_search_targets() with explicit credentials (@p auth may be NULL). */
 int shard_rpc_search_targets_auth(GV_ShardManager *mgr, const GV_ShardRpcAuth *auth,
                                   int include_local, int local_node_id,
                                   const GV_ShardRpcTarget *targets, size_t n_targets,

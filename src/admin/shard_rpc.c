@@ -3,12 +3,14 @@
  * @brief TCP transport for distributed k-NN search (see shard_rpc.h).
  */
 
-#ifdef _WIN32
 #include "admin/shard_rpc.h"
+#include "admin/shard.h"
 #include "core/memory.h"
+
 #include <stdlib.h>
 #include <string.h>
-#include <stdint.h>
+
+#ifdef _WIN32
 
 struct GV_ShardRpcServer { int _unused; };
 
@@ -69,12 +71,6 @@ int shard_rpc_fetch_members(const char *host, uint16_t port,
     return -1;
 }
 
-int shard_rpc_fetch_members_timeout(const char *host, uint16_t port,
-                                    char *out, size_t out_sz, uint32_t timeout_ms) {
-    (void)host; (void)port; (void)out; (void)out_sz; (void)timeout_ms;
-    return -1;
-}
-
 void shard_rpc_set_raft_handler(GV_ShardRpcServer *server,
                                 GV_RaftMsgHandler fn, void *ctx) {
     (void)server; (void)fn; (void)ctx;
@@ -98,14 +94,6 @@ int shard_rpc_search(const char *host, uint16_t port,
     return -1;
 }
 
-int shard_rpc_search_distributed(GV_ShardManager *mgr, const float *query,
-                                 size_t dim, size_t k,
-                                 GV_DistanceType distance_type,
-                                 GV_SearchResult *results) {
-    (void)mgr; (void)query; (void)dim; (void)k; (void)distance_type; (void)results;
-    return -1;
-}
-
 void shard_rpc_set_raft_handler_ex(GV_ShardRpcServer *server,
                                    GV_RaftMsgHandlerEx fn, void *ctx) {
     (void)server; (void)fn; (void)ctx;
@@ -122,30 +110,15 @@ int shard_rpc_raft_write(int fd, const void *bytes, size_t len) {
     return -1;
 }
 
-int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_node_id,
-                             const GV_ShardRpcTarget *targets, size_t n_targets,
-                             const float *query, size_t dim, size_t k,
-                             GV_DistanceType distance_type,
-                             GV_SearchResult *results, int *result_nodes) {
-    (void)mgr; (void)include_local; (void)local_node_id; (void)targets; (void)n_targets;
-    (void)query; (void)dim; (void)k; (void)distance_type; (void)results; (void)result_nodes;
-    return -1;
-}
-
 #else
 
-#include "admin/shard_rpc.h"
-#include "admin/shard.h"
 #include "schema/vector.h"
 #include "storage/database.h"
-#include "core/memory.h"
 #include "core/net_io.h"
 #include "security/auth.h"
 #include "security/crypto.h"
 
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <stdatomic.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -854,11 +827,6 @@ int shard_rpc_fetch_members(const char *host, uint16_t port,
     return shard_rpc_fetch_members_auth(host, port, NULL, out, out_sz, SHARD_RPC_CONNECT_TIMEOUT_MS);
 }
 
-int shard_rpc_fetch_members_timeout(const char *host, uint16_t port,
-                                    char *out, size_t out_sz, uint32_t timeout_ms) {
-    return shard_rpc_fetch_members_auth(host, port, NULL, out, out_sz, timeout_ms);
-}
-
 int shard_rpc_fetch_members_auth(const char *host, uint16_t port, const GV_ShardRpcAuth *auth,
                                  char *out, size_t out_sz, uint32_t timeout_ms) {
     if (!host || !out || out_sz == 0) return -1;
@@ -919,16 +887,6 @@ typedef struct { float d; size_t i; } ShardRpcRank;
 static int shard_rpc_rank_cmp(const void *a, const void *b) {
     float da = ((const ShardRpcRank *)a)->d, db = ((const ShardRpcRank *)b)->d;
     return (da > db) - (da < db);
-}
-
-int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_node_id,
-                             const GV_ShardRpcTarget *targets, size_t n_targets,
-                             const float *query, size_t dim, size_t k,
-                             GV_DistanceType distance_type,
-                             GV_SearchResult *results, int *result_nodes) {
-    return shard_rpc_search_targets_auth(mgr, NULL, include_local, local_node_id, targets,
-                                         n_targets, query, dim, k, distance_type, results,
-                                         result_nodes);
 }
 
 int shard_rpc_search_targets_auth(GV_ShardManager *mgr, const GV_ShardRpcAuth *auth,
@@ -1001,10 +959,12 @@ int shard_rpc_search_targets_auth(GV_ShardManager *mgr, const GV_ShardRpcAuth *a
     return (int)kept;
 }
 
-int shard_rpc_search_distributed(GV_ShardManager *mgr, const float *query,
-                                 size_t dim, size_t k,
-                                 GV_DistanceType distance_type,
-                                 GV_SearchResult *results) {
+#endif
+
+int shard_rpc_search_distributed_auth(GV_ShardManager *mgr, const GV_ShardRpcAuth *auth,
+                                      int local_node_id, const float *query, size_t dim, size_t k,
+                                      GV_DistanceType distance_type,
+                                      GV_SearchResult *results, int *result_nodes) {
     if (!mgr || !query || !results || dim == 0 || k == 0) return -1;
 
     GV_ShardInfo *shards = NULL;
@@ -1029,14 +989,19 @@ int shard_rpc_search_distributed(GV_ShardManager *mgr, const float *query,
         targets[nt].node_id = (int)shards[i].shard_id;
         nt++;
     }
-    int rc = shard_rpc_search_targets(mgr, 1, -1, targets, nt, query, dim, k,
-                                      distance_type, results, NULL);
+    int rc = shard_rpc_search_targets_auth(mgr, auth, 1, local_node_id, targets, nt, query, dim, k,
+                                           distance_type, results, result_nodes);
     gv_free(targets);
     shard_free_list(shards, nshards);
     return rc;
 }
 
-#endif
+int shard_rpc_search_distributed(GV_ShardManager *mgr, const float *query,
+                                 size_t dim, size_t k,
+                                 GV_DistanceType distance_type,
+                                 GV_SearchResult *results) {
+    return shard_rpc_search_distributed_auth(mgr, NULL, -1, query, dim, k, distance_type, results, NULL);
+}
 
 int shard_rpc_split_addr(const char *addr, char *host, size_t hostsz, uint16_t *port) {
     if (!addr || !host || !port) return -1;
