@@ -117,7 +117,7 @@ INTERNAL_LINK = -L$(LIB_DIR) -l$(LIB_NAME)Internal -Wl,-rpath,$(abspath $(LIB_DI
 
 SRC_FILES   := $(shell find $(SRC_DIR) -name "*.c")
 MAIN_FILE   := main.c
-BENCH_FILES := benchmarks/benchmark_simd.c benchmarks/benchmark_compare.c benchmarks/benchmark_ivfpq.c benchmarks/benchmark_ivfpq_recall.c benchmarks/bench_ivfdisk.c benchmarks/bench_diskann.c benchmarks/bench_hnsw_build.c benchmarks/bench_scale.c benchmarks/bench_regress.c
+BENCH_FILES := benchmarks/benchmark_simd.c benchmarks/benchmark_compare.c benchmarks/benchmark_ivfpq.c benchmarks/benchmark_ivfpq_recall.c benchmarks/bench_ivfdisk.c benchmarks/bench_diskann.c benchmarks/bench_disk_tier.c benchmarks/bench_hnsw_build.c benchmarks/bench_scale.c benchmarks/bench_regress.c benchmarks/bench_open.c benchmarks/bench_filter.c benchmarks/bench_text.c benchmarks/bench_graph.c benchmarks/bench_cypher.c benchmarks/bench_graph_vector.c
 TEST_DIR    := tests
 
 PYTHON_DIR  := python
@@ -336,7 +336,7 @@ TEST_BINS := $(patsubst $(TEST_DIR)/%.c,$(BUILD_DIR)/%$(EXE_EXT),$(TEST_SRCS))
 # Linux and already skipped on Windows (stubbed sockets); skip on macOS too.
 # Matched by basename in the c-test loop below.
 ifeq ($(UNAME_S),Darwin)
-CTEST_SKIP := test_repl_tcp test_repl_tcp_fault test_shard_rpc test_graph_rpc \
+CTEST_SKIP := test_repl_tcp test_repl_tcp_fault test_repl_checkpoint test_shard_rpc test_graph_rpc \
               test_cluster_membership test_repl_raft test_graph_distributed test_grpc
 else
 CTEST_SKIP :=
@@ -619,8 +619,10 @@ endif
 	$(FUZZ_CC) $(FUZZ_CFLAGS) tests/fuzz/fuzz_compression.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_compression
 	$(FUZZ_CC) $(FUZZ_CFLAGS) -D_GNU_SOURCE tests/fuzz/fuzz_backup_restore.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_backup_restore
 	$(FUZZ_CC) $(FUZZ_CFLAGS) tests/fuzz/fuzz_rest_decode.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_rest_decode
+	$(FUZZ_CC) $(FUZZ_CFLAGS) tests/fuzz/fuzz_api_keys.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_api_keys
 	$(FUZZ_CC) $(FUZZ_CFLAGS) -D_GNU_SOURCE tests/fuzz/fuzz_vlog_open.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_vlog_open
 	$(FUZZ_CC) $(FUZZ_CFLAGS) tests/fuzz/fuzz_xs_datetime.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_xs_datetime
+	$(FUZZ_CC) $(FUZZ_CFLAGS) tests/fuzz/fuzz_cold_aux.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_cold_aux
 	@echo "Built fuzzers in $(FUZZ_DIR)"
 
 # Crash / leak / oom / timeout reproducers land under build/ (via
@@ -632,7 +634,8 @@ CORPUS_CACHE ?= .fuzz-corpus
 FUZZ_TIME ?= 30
 
 FUZZ_TARGETS := wal_apply grpc_decode grpc_frame grpc_dispatch repl_frame posting_segment wal_replay \
-	json filter_expr sql graph_wal cypher compression backup_restore rest_decode vlog_open xs_datetime
+	json filter_expr sql graph_wal cypher compression backup_restore rest_decode vlog_open xs_datetime cold_aux \
+	api_keys
 FUZZ_SEED_wal_apply := wal
 FUZZ_SEED_grpc_decode := grpc
 FUZZ_SEED_grpc_frame := grpc
@@ -649,6 +652,8 @@ FUZZ_SEED_backup_restore := backup
 FUZZ_SEED_rest_decode := rest
 FUZZ_SEED_vlog_open := vlog
 FUZZ_SEED_xs_datetime := xs_datetime
+FUZZ_SEED_cold_aux := cold
+FUZZ_SEED_api_keys := api_keys
 FUZZ_OPTS_wal_replay := -runs=5000 -max_len=8192
 
 fuzz-run: $(addprefix fuzz-run-,$(FUZZ_TARGETS))
@@ -746,7 +751,10 @@ clang-tidy:
 	  xargs -0 -n 8 -P $(CLANG_TIDY_JOBS) sh -c \
 	    '$(CLANG_TIDY) --quiet --warnings-as-errors="*" "$$@" -- -I$(INCLUDE_DIR) -std=c11 -D_GNU_SOURCE' _
 
-.PHONY: clients-test
+.PHONY: clients-test server-test
+server-test: gvserver
+	python3 scripts/test_gvserver.py $(BIN_DIR)/gvserver
+
 clients-test: gvserver
 	@bash scripts/run_client_tests.sh $(BIN_DIR)/gvserver
 
@@ -780,6 +788,7 @@ formal-coverage:
 .PHONY: src-lint
 src-lint:
 	@python3 scripts/check_src_rules.py
+	@python3 scripts/gen_openapi.py --check
 
 .PHONY: quint-typecheck
 quint-typecheck:

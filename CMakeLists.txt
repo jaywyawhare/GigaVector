@@ -340,7 +340,7 @@ add_executable(gvinspect tools/inspect_cli.c)
 target_link_libraries(gvinspect PRIVATE GigaVector)
 
 add_executable(gvserver tools/gvserver.c)
-target_link_libraries(gvserver PRIVATE GigaVector)
+target_link_libraries(gvserver PRIVATE GigaVector_internal)
 
 # Install CLI tools
 install(TARGETS gvbackup gvrestore gvinspect
@@ -392,7 +392,7 @@ if(BUILD_TESTS)
         # TCP server/RPC tests: in-process stubs on Windows (no POSIX sockets),
         # and on macOS their server stop-path hangs because BSD shutdown() does
         # not unblock a blocked accept(). Covered on Linux; skip on both.
-        if((WIN32 OR APPLE) AND (TEST_NAME STREQUAL "repl_tcp" OR TEST_NAME STREQUAL "repl_tcp_fault"
+        if((WIN32 OR APPLE) AND (TEST_NAME STREQUAL "repl_tcp" OR TEST_NAME STREQUAL "repl_tcp_fault" OR TEST_NAME STREQUAL "repl_checkpoint"
                       OR TEST_NAME STREQUAL "shard_rpc" OR TEST_NAME STREQUAL "graph_rpc"
                       OR TEST_NAME STREQUAL "cluster_membership" OR TEST_NAME STREQUAL "repl_raft"
                       OR TEST_NAME STREQUAL "graph_distributed" OR TEST_NAME STREQUAL "grpc"))
@@ -427,7 +427,7 @@ if(BUILD_TESTS)
     # repl_tcp/repl_tcp_fault are excluded on WIN32 and APPLE (see socket-test
     # skip above), so only reference them for the resource lock where they exist.
     if(NOT WIN32 AND NOT APPLE)
-        set_tests_properties(repl_tcp repl_tcp_fault PROPERTIES RESOURCE_LOCK gv_tcp_repl)
+        set_tests_properties(repl_tcp repl_tcp_fault repl_checkpoint PROPERTIES RESOURCE_LOCK gv_tcp_repl)
     endif()
     if(NOT WIN32)
         set_tests_properties(cluster PROPERTIES RESOURCE_LOCK gv_cluster_ports)

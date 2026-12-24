@@ -47,8 +47,14 @@ jobs:
           CIBW_ARCHS_LINUX:   "x86_64"
           CIBW_ARCHS_MACOS:   "${{ matrix.cibw_archs_macos }}"
           CIBW_ARCHS_WINDOWS: "AMD64"
-          CIBW_ENVIRONMENT_LINUX: "GV_SIMD=portable"
-          CIBW_ENVIRONMENT_MACOS: "GV_SIMD=portable"
+          CIBW_BUILD: "cp311-*"
+          CIBW_ENVIRONMENT_LINUX: "GV_SIMD=portable PKG_CONFIG_PATH=/opt/gv-deps/lib/pkgconfig"
+          CIBW_ENVIRONMENT_MACOS: "GV_SIMD=portable MACOSX_DEPLOYMENT_TARGET=11.0 PKG_CONFIG_PATH=/tmp/gv-deps/lib/pkgconfig"
+          CIBW_BEFORE_ALL_LINUX: >-
+            { if command -v apk; then apk add perl linux-headers zlib-dev; else dnf install -y perl-core zlib-devel; fi; } &&
+            bash /project/python/tools/build_wheel_deps.sh /opt/gv-deps
+          CIBW_BEFORE_ALL_MACOS: "bash python/tools/build_wheel_deps.sh /tmp/gv-deps"
+          CIBW_TEST_COMMAND: "python {project}/python/tools/check_wheel.py"
           CIBW_ENVIRONMENT_WINDOWS: >-
             PATH="C:\\msys64\\ucrt64\\bin;$PATH"
             CMAKE_GENERATOR="MinGW Makefiles"
