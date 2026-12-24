@@ -282,10 +282,14 @@ static int update_from_new(long fail_at, int *fired) {
     ASSERT(rc == 0 || kept, "a failed update keeps the new memory");
     int found = memory_get(layer, id1, &got) == 0;
     int taken = found && got.metadata != NULL && got.metadata->memory_type == GV_MEMORY_TYPE_PREFERENCE;
+    int moved = found && got.content != NULL && strcmp(got.content, "User now works at Company B") == 0;
+    float vec[DIM] = {0};
+    moved = moved && memory_get_embedding(layer, id1, vec, DIM) == 0 && memcmp(vec, emb2, sizeof(vec)) == 0;
     int same_id = found && got.memory_id != NULL && strcmp(got.memory_id, id1) == 0;
     if (found) memory_result_free(&got);
-    ASSERT(!found || (same_id && (kept || taken)), "the new memory goes only once the old one has its metadata");
-    ASSERT(*fired || (rc == 0 && !kept && taken), "the update succeeds and keeps the id of the old memory");
+    ASSERT(!found || (same_id && (kept || (taken && moved))),
+           "the new memory goes only once the old one has its text, embedding and metadata");
+    ASSERT(*fired || (rc == 0 && !kept && taken && moved), "the update succeeds and keeps the id of the old memory");
 
     gv_free(id1);
     gv_free(id2);
@@ -302,6 +306,30 @@ static int test_memory_update_from_new(void) {
         fprintf(stderr, "  allocation %ld failed\n", f);
         return -1;
     }
+    return 0;
+}
+
+static int test_update_from_new_without_content(void) {
+    GV_Database *db;
+    GV_MemoryLayer *layer = create_test_layer(&db);
+    ASSERT(layer != NULL, "memory layer creation");
+
+    const float vec[DIM] = {1.0f, 0.0f, 0.0f, 0.0f};
+    char *id = memory_add(layer, "User enjoys hiking", vec, NULL, NULL);
+    ASSERT(id != NULL, "add memory");
+    const char *key = "memory_id", *bare = "bare";
+    ASSERT(db_add_vector_with_rich_metadata(db, vec, DIM, &key, &bare, 1) == 0, "add a row without content");
+
+    ASSERT(memory_update_from_new(layer, id, bare) != 0, "a memory without text updates nothing");
+    GV_MemoryResult got;
+    ASSERT(memory_get(layer, bare, &got) == 0, "the new memory stays");
+    memory_result_free(&got);
+    ASSERT(memory_get(layer, id, &got) == 0, "the old memory stays");
+    ASSERT(got.content != NULL && strcmp(got.content, "User enjoys hiking") == 0, "with its text");
+    memory_result_free(&got);
+
+    gv_free(id);
+    cleanup(layer, db);
     return 0;
 }
 
@@ -414,6 +442,7 @@ int main(void) {
         {"test_memory_pairs_free_empty",     test_memory_pairs_free_empty},
         {"test_consolidate_pair",            test_consolidate_pair},
         {"test_memory_update_from_new",      test_memory_update_from_new},
+        {"test_update_from_new_without_content", test_update_from_new_without_content},
         {"test_find_similar_high_threshold", test_find_similar_high_threshold},
         {"test_merge_rows_without_content",  test_merge_rows_without_content},
         {"test_find_similar_waits_for_writers", test_find_similar_waits_for_writers},

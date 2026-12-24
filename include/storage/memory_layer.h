@@ -312,16 +312,29 @@ int memory_get_embedding(GV_MemoryLayer *layer, const char *memory_id,
                              float *out_embedding, size_t dimension);
 
 /**
- * @brief Update a memory's content and metadata.
+ * @brief Update a memory's embedding and metadata.
  *
  * @param layer Memory layer; must be non-NULL.
  * @param memory_id Memory identifier; must be non-NULL.
  * @param new_embedding Updated vector embedding; NULL to keep existing.
- * @param new_metadata Updated metadata; NULL to keep existing.
+ * @param new_metadata Updated metadata; must be non-NULL.
  * @return 0 on success, -1 on error.
  */
 int memory_update(GV_MemoryLayer *layer, const char *memory_id,
                       const float *new_embedding, GV_MemoryMetadata *new_metadata);
+
+/**
+ * @brief memory_update() that also replaces the memory's text, all under one lock.
+ *
+ * @param layer Memory layer; must be non-NULL.
+ * @param memory_id Memory identifier; must be non-NULL.
+ * @param new_content Updated text; NULL to keep existing.
+ * @param new_embedding Updated vector embedding; NULL to keep existing.
+ * @param new_metadata Updated metadata; must be non-NULL.
+ * @return 0 on success, -1 on error.
+ */
+int memory_update_content(GV_MemoryLayer *layer, const char *memory_id, const char *new_content,
+                          const float *new_embedding, const GV_MemoryMetadata *new_metadata);
 
 /**
  * @brief Delete a memory by ID.

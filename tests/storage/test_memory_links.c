@@ -64,6 +64,12 @@ static int test_memory_get_update_delete(void) {
     ASSERT(got.metadata->importance_score > 0.94, "importance updated");
     memory_result_free(&got);
 
+    float stored[8];
+    embedding[0] = 0.5f;
+    ASSERT(memory_update(layer, memory_id, embedding, &meta) == 0, "update embedding");
+    ASSERT(memory_get_embedding(layer, memory_id, stored, 8) == 0, "embedding after update");
+    ASSERT(memcmp(stored, embedding, sizeof(stored)) == 0, "embedding updated");
+
     ASSERT(memory_delete(layer, memory_id) == 0, "delete memory");
     ASSERT(memory_get(layer, memory_id, &got) != 0, "get after delete fails");
 

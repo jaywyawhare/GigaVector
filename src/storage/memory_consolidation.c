@@ -327,12 +327,16 @@ int memory_update_from_new(GV_MemoryLayer *layer,
     }
     
     int rc = -1;
-    if (new_mem.metadata) {
+    size_t dimension = layer->db->dimension;
+    float *embedding = (float *)gv_alloc(dimension * sizeof(float));
+    if (embedding != NULL && new_mem.metadata != NULL && new_mem.content != NULL &&
+        memory_get_embedding(layer, new_memory_id, embedding, dimension) == 0) {
         new_mem.metadata->timestamp = time(NULL);
         gv_free(new_mem.metadata->memory_id);
         new_mem.metadata->memory_id = NULL;
-        rc = memory_update(layer, existing_memory_id, NULL, new_mem.metadata);
+        rc = memory_update_content(layer, existing_memory_id, new_mem.content, embedding, new_mem.metadata);
     }
+    gv_free(embedding);
     if (rc == 0) {
         memory_delete(layer, new_memory_id);
     }

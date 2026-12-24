@@ -132,9 +132,9 @@ typedef int (*GV_DbSlotResolver)(GV_Database *db, void *ctx, size_t *slot);
 /** Resolve and delete one row under a single write lock, so no compaction renumbers it between. */
 int db_delete_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx);
 
-/** Resolve and merge metadata into one row under a single write lock. */
-int db_update_metadata_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx,
-                                const char *const *keys, const char *const *values, size_t n);
+/** Resolve one row, replace its vector unless @p data is NULL and merge metadata into it, under a single write lock. */
+int db_update_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx, const float *data,
+                       const char *const *keys, const char *const *values, size_t n);
 
 /** Insert one vector and map @p point_id to its slot under the same write lock. */
 int db_add_vector_with_rich_metadata_id(GV_Database *db, const char *point_id, const float *data,

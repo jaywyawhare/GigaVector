@@ -599,15 +599,16 @@ int db_delete_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx) {
     return db_finish_change(db, rc, GV_CDC_DELETE, GV_EVENT_DELETE, idx, NULL, 0);
 }
 
-int db_update_metadata_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx,
-                                const char *const *keys, const char *const *values, size_t n) {
+int db_update_resolved(GV_Database *db, GV_DbSlotResolver resolve, void *ctx, const float *data,
+                       const char *const *keys, const char *const *values, size_t n) {
     if (db == NULL || resolve == NULL) return -1;
     size_t idx = 0;
     db_wal_batch_begin();
     pthread_rwlock_wrlock(&db->rwlock);
     int rc = resolve(db, ctx, &idx);
+    if (rc == 0 && data != NULL) rc = db_update_vector_locked(db, idx, data, db->dimension);
     if (rc == 0) rc = db_update_vector_metadata_locked(db, idx, keys, values, n);
-    return db_finish_change(db, rc, GV_CDC_UPDATE, GV_EVENT_UPDATE, idx, NULL, 0);
+    return db_finish_change(db, rc, GV_CDC_UPDATE, GV_EVENT_UPDATE, idx, data, data != NULL ? db->dimension : 0);
 }
 
 /** @brief Resolve a point id and drop its mapping (write lock held). */

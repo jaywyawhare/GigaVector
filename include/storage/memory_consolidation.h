@@ -62,6 +62,9 @@ char *memory_merge(GV_MemoryLayer *layer, const char *memory_id_1,
 /**
  * @brief Update existing memory with new information.
  *
+ * The existing memory keeps its ID and takes the text, embedding and metadata of the new one, which is then deleted.
+ * On error the new memory stays; one without text is an error.
+ *
  * @param layer Memory layer; must be non-NULL.
  * @param existing_memory_id Existing memory ID; must be non-NULL.
  * @param new_memory_id New memory ID to merge in; must be non-NULL.

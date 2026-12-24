@@ -1286,16 +1286,22 @@ int memory_get_related(GV_MemoryLayer *layer, const char *memory_id,
 
 int memory_update(GV_MemoryLayer *layer, const char *memory_id,
                       const float *new_embedding, GV_MemoryMetadata *new_metadata) {
+    return memory_update_content(layer, memory_id, NULL, new_embedding, new_metadata);
+}
+
+int memory_update_content(GV_MemoryLayer *layer, const char *memory_id, const char *new_content,
+                          const float *new_embedding, const GV_MemoryMetadata *new_metadata) {
     if (layer == NULL || memory_id == NULL || new_metadata == NULL) {
         return -1;
     }
 
-    if (new_embedding != NULL) {
+    GV_Metadata *meta_list = create_memory_metadata(new_metadata), **tail = &meta_list;
+    if (meta_list == NULL) {
         return -1;
     }
-
-    GV_Metadata *meta_list = create_memory_metadata(new_metadata);
-    if (meta_list == NULL) {
+    while (*tail != NULL) tail = &(*tail)->next;
+    if (new_content != NULL && memory_append_pair(&tail, "content", new_content) != 0) {
+        metadata_free(meta_list);
         return -1;
     }
 
@@ -1307,8 +1313,8 @@ int memory_update(GV_MemoryLayer *layer, const char *memory_id,
         return -1;
     }
 
-    int result = db_update_metadata_resolved(layer->db, memory_resolve_slot, (void *)memory_id,
-                                             keys, values, meta_count);
+    int result = db_update_resolved(layer->db, memory_resolve_slot, (void *)memory_id, new_embedding,
+                                    keys, values, meta_count);
     gv_free(keys);
     gv_free(values);
     metadata_free(meta_list);
