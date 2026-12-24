@@ -738,6 +738,16 @@ static size_t slow_reader_drain(int fd, size_t want, uint8_t head[9], int *ended
     return got;
 }
 
+/** @brief Wait until @p server took a request and closed every connection; -1 after a minute. */
+static int wait_until_closed(const GV_GrpcServer *server) {
+    GV_GrpcStats stats;
+    for (int i = 0; i < 6000; i++) {
+        if (grpc_get_stats(server, &stats) == 0 && stats.total_requests > 0 && stats.active_connections == 0) return 0;
+        usleep(10000);
+    }
+    return -1;
+}
+
 static int test_grpc_cut_reply_closes_connection(void) {
     GV_Database *db = NULL;
     GV_GrpcServer *server = slow_reader_server(&db, 50181, 300);
@@ -749,7 +759,7 @@ static int test_grpc_cut_reply_closes_connection(void) {
     const int requests = 32;
     int fd = slow_reader_connect(50181, requests);
     ASSERT(fd >= 0, "connect and send");
-    usleep(1500000);
+    ASSERT(wait_until_closed(server) == 0, "the server gives up on the reader");
     uint8_t head[9];
     int ended = 0;
     size_t got = slow_reader_drain(fd, SIZE_MAX, head, &ended);
@@ -763,7 +773,7 @@ static int test_grpc_cut_reply_closes_connection(void) {
 
 static int test_grpc_write_deadline_starts_with_the_reply(void) {
     GV_Database *db = NULL;
-    GV_GrpcServer *server = slow_reader_server(&db, 50182, 400);
+    GV_GrpcServer *server = slow_reader_server(&db, 50182, 5000);
     if (!server) {
         printf("(SKIPPED - port binding may be restricted in this environment)\n");
         db_close(db);
@@ -771,7 +781,7 @@ static int test_grpc_write_deadline_starts_with_the_reply(void) {
     }
     pthread_rwlock_wrlock(&db->rwlock);
     int fd = slow_reader_connect(50182, 1);
-    usleep(700000);
+    usleep(5500000);
     pthread_rwlock_unlock(&db->rwlock);
     ASSERT(fd >= 0, "connect and send");
     usleep(100000);
