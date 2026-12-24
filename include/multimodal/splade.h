@@ -14,8 +14,7 @@ extern "C" {
  * @brief SPLADE learned-sparse text encoder.
  *
  * Turns raw text into the `(token_id, weight)` sparse entries consumed by the
- * learned-sparse index (@ref learned_sparse.h), bridging the gap between text
- * and the term-weight representation that SPLADE models produce.
+ * learned-sparse index (@ref learned_sparse.h).
  *
  * Two back-ends, selected automatically:
  *
@@ -26,9 +25,7 @@ extern "C" {
  *
  *   - **Deterministic fallback** - otherwise, text is tokenised and each unique
  *     term is mapped to a stable vocabulary slot with a saturating
- *     `log(1 + tf)` weight. This keeps the whole text -> encode -> index ->
- *     search pipeline working (and testable) without a model; shared terms
- *     between a query and a document still produce a dot-product overlap.
+ *     `log(1 + tf)` weight.
  */
 
 typedef struct {

@@ -6,78 +6,18 @@
 #include "multimodal/llm.h"
 #include "features/json.h"
 #include "core/memory.h"
-
-#define MAX_ENV_VALUE_LEN 1024
-static char env_buffer[MAX_ENV_VALUE_LEN];
-
-static const char *read_env_file(const char *env_var) {
-    FILE *file = fopen(".env", "r");
-    if (file == NULL) {
-        return NULL;
-    }
-    
-    char line[2048];
-    size_t key_len = strlen(env_var);
-    
-    while (fgets(line, sizeof(line), file)) {
-        size_t len = strlen(line);
-        if (len > 0 && line[len - 1] == '\n') {
-            line[len - 1] = '\0';
-            len--;
-        }
-
-        if (len == 0 || line[0] == '#') {
-            continue;
-        }
-
-        if (strncmp(line, env_var, key_len) == 0 && line[key_len] == '=') {
-            const char *value = line + key_len + 1;
-
-            size_t value_len = strlen(value);
-            if (value_len >= 2 &&
-                ((value[0] == '"' && value[value_len - 1] == '"') ||
-                 (value[0] == '\'' && value[value_len - 1] == '\''))) {
-                size_t val_len = value_len - 2;
-                if (val_len < MAX_ENV_VALUE_LEN - 1) {
-                    memcpy(env_buffer, value + 1, val_len);
-                    env_buffer[val_len] = '\0';
-                    fclose(file);
-                    return env_buffer;
-                }
-            }
-
-            if (value_len < MAX_ENV_VALUE_LEN - 1) {
-                memcpy(env_buffer, value, value_len);
-                env_buffer[value_len] = '\0';
-                fclose(file);
-                return env_buffer;
-            }
-        }
-    }
-    
-    fclose(file);
-    return NULL;
-}
-
-static const char *get_env_api_key(const char *env_var) {
-    const char *key = read_env_file(env_var);
-    if (key && strlen(key) > 0) {
-        return key;
-    }
-    key = getenv(env_var);
-    return key && strlen(key) > 0 ? key : NULL;
-}
+#include "../test_tmp.h"
 
 static const char *get_google_api_key(void) {
-    const char *key = get_env_api_key("GOOGLE_API_KEY");
+    const char *key = gv_test_env_key("GOOGLE_API_KEY");
     if (key) {
         return key;
     }
-    return get_env_api_key("GEMINI_API_KEY");
+    return gv_test_env_key("GEMINI_API_KEY");
 }
 
 void test_llm_create_valid(void) {
-    const char *api_key = get_env_api_key("OPENAI_API_KEY");
+    const char *api_key = gv_test_env_key("OPENAI_API_KEY");
     if (!api_key) {
         api_key = "sk-test123456789012345678901234567890";
     }
@@ -105,7 +45,7 @@ void test_llm_create_valid(void) {
 }
 
 void test_llm_api_call_openai(void) {
-    const char *api_key = get_env_api_key("OPENAI_API_KEY");
+    const char *api_key = gv_test_env_key("OPENAI_API_KEY");
     if (!api_key) {
         return;
     }
@@ -228,7 +168,7 @@ void test_error_strings(void) {
 }
 
 void test_anthropic_api_key(void) {
-    const char *api_key = get_env_api_key("ANTHROPIC_API_KEY");
+    const char *api_key = gv_test_env_key("ANTHROPIC_API_KEY");
     if (!api_key) {
         api_key = "sk-ant-test123456789012345678901234567890";
     }
@@ -260,7 +200,7 @@ void test_anthropic_api_key(void) {
 }
 
 void test_llm_api_call_anthropic(void) {
-    const char *api_key = get_env_api_key("ANTHROPIC_API_KEY");
+    const char *api_key = gv_test_env_key("ANTHROPIC_API_KEY");
     if (!api_key) {
         return;
     }

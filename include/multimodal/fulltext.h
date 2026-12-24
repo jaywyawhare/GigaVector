@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "multimodal/bm25.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -11,11 +13,11 @@ extern "C" {
 /**
  * @file fulltext.h
  * @brief Full-text search enhancements with Porter stemming, phrase matching,
- *        multilingual tokenization, and BlockMax WAND optimization.
+ *        multilingual tokenization, and windowed top-k evaluation.
  *
  * Provides an advanced full-text search index built on BM25 scoring with
  * language-aware stemming, exact phrase matching via positional posting lists,
- * and BlockMax WAND query evaluation for efficient top-k retrieval.
+ * and pruned top-k evaluation.
  */
 
 typedef enum {
@@ -32,8 +34,8 @@ typedef struct {
     GV_FTLanguage language;         /**< Language for stemming/stopwords (default: ENGLISH). */
     int enable_stemming;            /**< Enable stemming during indexing and search (default: 1). */
     int enable_phrase_match;        /**< Enable positional indexing for phrase queries (default: 1). */
-    int use_blockmax_wand;          /**< Use BlockMax WAND optimization for scoring (default: 1). */
-    size_t block_size;              /**< Posting list block size for BlockMax WAND (default: 128). */
+    int use_blockmax_wand;          /**< Skip documents that cannot reach the results (default: 1); 0 scores every match. */
+    size_t block_size;              /**< Kept for older callers and files; postings use blocks of 256 (default: 128). */
 } GV_FTConfig;
 
 typedef struct GV_FTIndex GV_FTIndex;
@@ -100,8 +102,7 @@ int ft_remove_document(GV_FTIndex *idx, size_t doc_id);
 /**
  * @brief Search the index with a text query using BM25 scoring.
  *
- * When BlockMax WAND is enabled, the query is evaluated using block-level
- * upper-bound pruning for efficient top-k retrieval.
+ * Unless use_blockmax_wand is 0, documents that cannot reach the results are skipped; the results are the same.
  *
  * @param idx Full-text index.
  * @param query Query text (tokenized and stemmed like documents).
@@ -126,6 +127,29 @@ int ft_search(const GV_FTIndex *idx, const char *query, size_t limit,
  */
 int ft_search_phrase(const GV_FTIndex *idx, const char *phrase, size_t limit,
                         GV_FTResult *results);
+
+/**
+ * @brief ft_search() with a document filter, prefix matching and typo tolerance.
+ * A prefix is compared with the indexed (stemmed) terms and also matches the stem of the word itself.
+ * @param opts Options (NULL for defaults).
+ * @return Number of results found (>= 0), or -1 on error.
+ */
+int ft_search_opts(const GV_FTIndex *idx, const char *query, size_t limit, const GV_TextSearchOptions *opts,
+                   GV_FTResult *results);
+
+/**
+ * @brief ft_search_phrase() among the documents @p opts allows; its other fields are not used.
+ * @return Number of results found (>= 0), or -1 on error.
+ */
+int ft_search_phrase_opts(const GV_FTIndex *idx, const char *phrase, size_t limit, const GV_TextSearchOptions *opts,
+                          GV_FTResult *results);
+
+/**
+ * @brief Mark the words of @p text that match @p query, like bm25_highlight(), comparing stems when stemming is on.
+ * @return New string to release with text_highlight_free(), or NULL on error.
+ */
+char *ft_highlight(const GV_FTIndex *idx, const char *query, const char *text, const GV_TextSearchOptions *search,
+                   const GV_TextHighlightOptions *opts);
 
 /**
  * @brief Stem a single word using the specified language rules.

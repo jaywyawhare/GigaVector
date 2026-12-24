@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #include "core/id_bitmap.h"
+#include "storage/page_file.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -144,8 +145,23 @@ int metadata_index_foreach_key_parsed(const GV_MetadataIndex *index, const char 
                                                 const GV_IdBitmap *ids, void *ctx),
                                       void *ctx);
 
+/**
+ * @brief Add to @p out the ids whose value of @p key parses to a number in [@p lo, @p hi], through a sorted
+ *        array of the values that is built on the first call for the key and kept up to date afterwards.
+ * @param open Bit 0 excludes @p lo, bit 1 excludes @p hi, bit 2 skips values with text after the number.
+ * @return 0, or -1 on OOM or invalid arguments.
+ */
+int metadata_index_range(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open,
+                         GV_IdBits *out);
+
 /** @brief Number of distinct key=value entries currently indexed. */
 size_t metadata_index_entry_count(const GV_MetadataIndex *index);
+
+/** @brief Write @p index as sections @p first_id .. @p first_id + 3 of @p w; 0 or -1. */
+int metadata_index_write(const GV_MetadataIndex *index, GV_PfWriter *w, uint32_t first_id);
+
+/** @brief Open an index written by metadata_index_write() in place; entries are built on first use. NULL when invalid. */
+GV_MetadataIndex *metadata_index_map(GV_PageFile *pf, uint32_t first_id);
 
 #ifdef __cplusplus
 }

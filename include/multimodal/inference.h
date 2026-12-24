@@ -2,11 +2,8 @@
  * @file inference.h
  * @brief Integrated Inference API -- text in, search results out.
  *
- * Combines embedding, indexing, and search in a single high-level call,
- * similar to Pinecone's Integrated Inference.  Users supply plain text;
- * the engine embeds it via the configured provider, stores the vector
- * (with metadata and the original text), and searches the underlying
- * GV_Database transparently.
+ * Text is embedded by the configured provider and stored with its metadata and the original
+ * text in a GV_Database, or searched there.
  *
  * Thread-safe: all public functions are serialized via an internal mutex.
  */

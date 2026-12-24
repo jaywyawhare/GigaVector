@@ -1,9 +1,11 @@
 #ifndef GIGAVECTOR_GV_BM25_H
 #define GIGAVECTOR_GV_BM25_H
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
+#include "core/id_bitmap.h"
 #include "multimodal/tokenizer.h"
 
 #ifdef __cplusplus
@@ -37,6 +39,39 @@ typedef struct {
 } GV_BM25Stats;
 
 typedef struct GV_BM25Index GV_BM25Index;
+
+typedef enum {
+    GV_TEXT_PREFIX_OFF = 0,         /**< Words match whole terms only. */
+    GV_TEXT_PREFIX_LAST = 1,        /**< The last word also matches the terms it begins, for search as you type. */
+    GV_TEXT_PREFIX_STAR = 2         /**< Words directly followed by a star match the terms they begin. */
+} GV_TextPrefixMode;
+
+#define GV_TEXT_FUZZY_AUTO (-1)     /**< No edits below 3 characters, one up to 5, two above. */
+
+/** How the words of a query match, shared by bm25.h, fulltext.h and hybrid search. */
+typedef struct {
+    const GV_IdBitmap *allow;       /**< Only these document ids are scored and returned; NULL for all (default). */
+    GV_TextPrefixMode prefix;       /**< Default: GV_TEXT_PREFIX_OFF. */
+    int fuzzy;                      /**< Edits (insert, delete, replace, swap neighbours) a word may be off by: 0 (default), 1, 2 or GV_TEXT_FUZZY_AUTO. */
+    size_t max_expansions;          /**< Terms one prefix or misspelled word may stand for (default: 64); the most frequent win. */
+} GV_TextSearchOptions;
+
+/** Layout of a highlighted text. */
+typedef struct {
+    const char *pre_tag;            /**< Put before a matching word (default: "<em>"). */
+    const char *post_tag;           /**< Put after a matching word (default: "</em>"). */
+    size_t max_length;              /**< Bytes of source text in the returned passage, 0 for all of it (default: 160). */
+    int escape_html;                /**< Escape &, <, >, " and ' of the source text (default: 0). */
+} GV_TextHighlightOptions;
+
+/** @brief Fill @p opts with the defaults. */
+void text_search_options_init(GV_TextSearchOptions *opts);
+
+/** @brief Fill @p opts with the defaults. */
+void text_highlight_options_init(GV_TextHighlightOptions *opts);
+
+/** @brief Free a string returned by bm25_highlight() or ft_highlight(); safe on NULL. */
+void text_highlight_free(char *s);
 
 /**
  * @brief Initialize BM25 configuration with defaults.
@@ -121,6 +156,27 @@ int bm25_search(GV_BM25Index *index, const char *query, size_t k,
                    GV_BM25Result *results);
 
 /**
+ * @brief bm25_search() with a document filter, prefix matching and typo tolerance.
+ * A word that stands for several terms scores each of them with the rarity of the most frequent one, and
+ * misspelled terms less the more edits they need.
+ * @param opts Options (NULL for defaults).
+ * @return Number of results found, or -1 on error.
+ */
+int bm25_search_opts(GV_BM25Index *index, const char *query, size_t k, const GV_TextSearchOptions *opts,
+                     GV_BM25Result *results);
+
+/**
+ * @brief Mark the words of @p text that match @p query.
+ * With a maximum length the passage with the most distinct query words is returned; without any match, the beginning
+ * of the text. Passages never cut a word or a UTF-8 character.
+ * @param search How words match, as in bm25_search_opts() (NULL for defaults; the filter is not used).
+ * @param opts Layout (NULL for defaults).
+ * @return New string to release with text_highlight_free(), or NULL on error.
+ */
+char *bm25_highlight(const GV_BM25Index *index, const char *query, const char *text,
+                     const GV_TextSearchOptions *search, const GV_TextHighlightOptions *opts);
+
+/**
  * @brief Search with pre-tokenized query terms.
  *
  * @param index BM25 index.
@@ -188,6 +244,20 @@ int bm25_save(const GV_BM25Index *index, const char *filepath);
  * @return BM25 index, or NULL on error.
  */
 GV_BM25Index *bm25_load(const char *filepath);
+
+/** @brief BM25 inverse document frequency of a term found in @p doc_freq of @p n documents. */
+static inline double gv_bm25_idf(double n, size_t doc_freq) {
+    double df = (double)doc_freq;
+    return log((n - df + 0.5) / (df + 0.5) + 1.0);
+}
+
+/** @brief BM25 contribution of one posting given the term's precomputed @p idf. */
+static inline double gv_bm25_term_score(double idf, size_t term_freq, size_t doc_length,
+                                        double k1, double b, double avgdl) {
+    double tf = (double)term_freq;
+    double dl = (double)doc_length;
+    return idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avgdl))));
+}
 
 #ifdef __cplusplus
 }

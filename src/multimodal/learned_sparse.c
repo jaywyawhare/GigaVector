@@ -81,12 +81,7 @@ struct GV_LearnedSparseIndex {
     pthread_rwlock_t rwlock;
 };
 
-/**
- * @brief Append a posting to a posting list, maintaining doc_id sort order.
- *
- * New documents are always appended with ascending doc_ids during insertion,
- * so we append at the end.
- */
+/** @brief Append a posting; doc ids must arrive in ascending order. */
 static int ls_posting_append(GV_LSPostingList *pl, size_t doc_id, float weight,
                                 size_t block_size) {
     if (pl->count > 0 && pl->postings[pl->count - 1].doc_id == doc_id) {
@@ -161,6 +156,18 @@ typedef struct {
 } GV_LSHeapItem;
 
 GV_MIN_HEAP_DEFINE(ls_heap, GV_LSHeapItem)
+
+/** @brief Empty the min-heap into @p results, best score first; returns the count. */
+static int ls_heap_drain(GV_LSHeapItem *heap, size_t n, GV_LearnedSparseResult *results) {
+    for (size_t left = n; left > 0;) {
+        GV_LSHeapItem worst = heap[0];
+        heap[0] = heap[--left];
+        if (left > 0) ls_heap_sift_down(heap, left, 0);
+        results[left].doc_index = worst.idx;
+        results[left].score = worst.dist;
+    }
+    return (int)n;
+}
 
 typedef struct {
     uint32_t token_id;
@@ -317,17 +324,7 @@ static int ls_search_wand(const GV_LearnedSparseIndex *idx,
         }
     }
 
-    int n = (int)heap_size;
-    for (int i = n - 1; i >= 0; i--) {
-        results[i].doc_index = heap[0].idx;
-        results[i].score     = heap[0].dist;
-
-        heap[0] = heap[heap_size - 1];
-        heap_size--;
-        if (heap_size > 0) {
-            ls_heap_sift_down(heap, heap_size, 0);
-        }
-    }
+    int n = ls_heap_drain(heap, heap_size, results);
 
     gv_free(heap);
     gv_free(cursors);
@@ -391,17 +388,7 @@ static int ls_search_accumulate(const GV_LearnedSparseIndex *idx,
         }
     }
 
-    int n = (int)heap_size;
-    for (int i = n - 1; i >= 0; i--) {
-        results[i].doc_index = heap[0].idx;
-        results[i].score     = heap[0].dist;
-
-        heap[0] = heap[heap_size - 1];
-        heap_size--;
-        if (heap_size > 0) {
-            ls_heap_sift_down(heap, heap_size, 0);
-        }
-    }
+    int n = ls_heap_drain(heap, heap_size, results);
 
     gv_free(heap);
     gv_free(tab);
@@ -556,24 +543,7 @@ int ls_delete(GV_LearnedSparseIndex *idx, size_t doc_id) {
 
 int ls_search(const GV_LearnedSparseIndex *idx, const GV_LSSparseEntry *query,
                  size_t query_count, size_t k, GV_LearnedSparseResult *results) {
-    if (!idx || !query || query_count == 0 || k == 0 || !results) return -1;
-
-    pthread_rwlock_rdlock((pthread_rwlock_t *)&idx->rwlock);
-
-    if (idx->active_docs == 0) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
-        return 0;
-    }
-
-    int n;
-    if (idx->config.use_wand) {
-        n = ls_search_wand(idx, query, query_count, 0.0f, k, results);
-    } else {
-        n = ls_search_accumulate(idx, query, query_count, 0.0f, k, results);
-    }
-
-    pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
-    return n;
+    return ls_search_with_threshold(idx, query, query_count, 0.0f, k, results);
 }
 
 int ls_search_with_threshold(const GV_LearnedSparseIndex *idx,
@@ -589,13 +559,9 @@ int ls_search_with_threshold(const GV_LearnedSparseIndex *idx,
         return 0;
     }
 
-    int n;
-    if (idx->config.use_wand) {
-        n = ls_search_wand(idx, query, query_count, min_score, k, results);
-    } else {
-        n = ls_search_accumulate(idx, query, query_count, min_score, k,
-                                     results);
-    }
+    int n = idx->config.use_wand
+                ? ls_search_wand(idx, query, query_count, min_score, k, results)
+                : ls_search_accumulate(idx, query, query_count, min_score, k, results);
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&idx->rwlock);
     return n;

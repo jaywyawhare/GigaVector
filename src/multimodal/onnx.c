@@ -898,32 +898,24 @@ int onnx_embed(GV_ONNXModel *model, const char **texts,
     return rc;
 }
 
+/** @brief Copy @p count tensor names into a new array at @p out_names (name NULL when absent or out of memory). */
+static int copy_names(char *const *names, size_t count, size_t *out_count, char ***out_names) {
+    if (!out_count || !out_names) return -1;
+    *out_count = count;
+    *out_names = gv_calloc(count, sizeof(char *));
+    if (!*out_names) return -1;
+    for (size_t i = 0; i < count; i++) (*out_names)[i] = names[i] ? gv_dup_cstr(names[i]) : NULL;
+    return 0;
+}
+
 int onnx_get_input_info(const GV_ONNXModel *model, size_t *input_count,
                         char ***input_names) {
-    if (!model || !input_count || !input_names) return -1;
-
-    *input_count = model->input_count;
-    *input_names = gv_calloc(model->input_count, sizeof(char *));
-    if (!*input_names) return -1;
-
-    for (size_t i = 0; i < model->input_count; i++) {
-        (*input_names)[i] = model->input_names[i] ? gv_dup_cstr(model->input_names[i]) : NULL;
-    }
-    return 0;
+    return model ? copy_names(model->input_names, model->input_count, input_count, input_names) : -1;
 }
 
 int onnx_get_output_info(const GV_ONNXModel *model, size_t *output_count,
                          char ***output_names) {
-    if (!model || !output_count || !output_names) return -1;
-
-    *output_count = model->output_count;
-    *output_names = gv_calloc(model->output_count, sizeof(char *));
-    if (!*output_names) return -1;
-
-    for (size_t i = 0; i < model->output_count; i++) {
-        (*output_names)[i] = model->output_names[i] ? gv_dup_cstr(model->output_names[i]) : NULL;
-    }
-    return 0;
+    return model ? copy_names(model->output_names, model->output_count, output_count, output_names) : -1;
 }
 
 #else /* !GV_HAVE_ONNX */

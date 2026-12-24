@@ -9,6 +9,7 @@
 
 #include "multimodal/multimodal.h"
 #include "core/memory.h"
+#include "features/query_rows.h"
 #include "security/auth.h"
 #include <stdlib.h>
 #include <string.h>
@@ -212,6 +213,19 @@ static int insert_node(GV_MediaStore *store, GV_MediaNode *node) {
 
 static atomic_uint g_media_tmp_seq;
 
+/** @brief Fsync and close @p fp, a temp file at @p tmp_path; removes it and returns -1 on failure or when @p bad. */
+static int close_temp_file(FILE *fp, const char *tmp_path, int bad) {
+    if (!bad) bad = fflush(fp) != 0;
+#ifndef _WIN32
+    if (!bad) bad = fsync(fileno(fp)) != 0;
+#else
+    if (!bad) bad = _commit(_fileno(fp)) != 0;
+#endif
+    if (fclose(fp) != 0) bad = 1;
+    if (bad) remove(tmp_path);
+    return bad ? -1 : 0;
+}
+
 /**
  * @brief Write and fsync @p data to a unique temp file next to @p final_path, named in @p tmp_out.
  */
@@ -223,19 +237,7 @@ static int write_temp_file(const char *final_path, const void *data, size_t size
     if (n < 0 || (size_t)n >= tmp_size) return -1;
     FILE *fp = fopen(tmp_out, "wb");
     if (!fp) return -1;
-    int bad = size && fwrite(data, 1, size, fp) != size;
-    if (!bad) bad = fflush(fp) != 0;
-#ifndef _WIN32
-    if (!bad) bad = fsync(fileno(fp)) != 0;
-#else
-    if (!bad) bad = _commit(_fileno(fp)) != 0;
-#endif
-    if (fclose(fp) != 0) bad = 1;
-    if (bad) {
-        remove(tmp_out);
-        return -1;
-    }
-    return 0;
+    return close_temp_file(fp, tmp_out, size && fwrite(data, 1, size, fp) != size);
 }
 
 /** @brief Atomically publish a fsynced temp file at @p final_path. */
@@ -675,17 +677,7 @@ int media_save_index(const GV_MediaStore *store, const char *path) {
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&store->lock);
 
-    int bad = ferror(fp) || fflush(fp) != 0;
-#ifndef _WIN32
-    if (!bad) bad = fsync(fileno(fp)) != 0;
-#else
-    if (!bad) bad = _commit(_fileno(fp)) != 0;
-#endif
-    if (fclose(fp) != 0) bad = 1;
-    if (bad) {
-        remove(tmp_path);
-        return -1;
-    }
+    if (close_temp_file(fp, tmp_path, ferror(fp)) != 0) return -1;
     return publish_temp_file(tmp_path, path);
 }
 
@@ -789,11 +781,6 @@ GV_MediaStore *media_load_index(const char *index_path,
     return store;
 }
 
-static int cmp_size(const void *a, const void *b) {
-    size_t x = *(const size_t *)a, y = *(const size_t *)b;
-    return (x > y) - (x < y);
-}
-
 /** @brief New key for @p vi under a remap table. */
 static size_t remap_key(size_t vi, const size_t *old_to_new, size_t mapping_len) {
     return vi < mapping_len ? old_to_new[vi] : vi;
@@ -820,7 +807,7 @@ int media_remap_indices(GV_MediaStore *store, const size_t *old_to_new,
             size_t nv = remap_key(n->entry.vector_index, old_to_new, mapping_len);
             if (nv != GV_MEDIA_INDEX_DROPPED) keys[nk++] = nv;
         }
-    if (nk > 1) qsort(keys, nk, sizeof(size_t), cmp_size);
+    if (nk > 1) qsort(keys, nk, sizeof(size_t), gv_size_cmp);
     for (size_t i = 1; i < nk; i++) {
         if (keys[i] == keys[i - 1]) {
             gv_free(keys);

@@ -208,13 +208,6 @@ static int test_media_get_path(void) {
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
-static int file_present(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    fclose(f);
-    return 1;
-}
-
 static int test_media_dedup_refcount(void) {
     GV_MediaConfig config;
     media_config_init(&config);
@@ -231,9 +224,9 @@ static int test_media_dedup_refcount(void) {
     char path[1024];
     ASSERT(media_get_path(store, 10, path, sizeof(path)) == 0, "path");
     ASSERT(media_delete(store, 10) == 0, "delete a");
-    ASSERT(file_present(path), "blob kept while still referenced");
+    ASSERT(gv_test_file_exists(path), "blob kept while still referenced");
     ASSERT(media_delete(store, 11) == 0, "delete b");
-    ASSERT(!file_present(path), "blob removed after last reference");
+    ASSERT(!gv_test_file_exists(path), "blob removed after last reference");
 
     media_destroy(store);
     return 0;
@@ -261,7 +254,7 @@ static int test_media_remap_indices(void) {
     size_t map[3] = {GV_MEDIA_INDEX_DROPPED, GV_MEDIA_INDEX_DROPPED, 0};
     ASSERT(media_remap_indices(store, map, 3) == 0, "remap");
     ASSERT(media_count(store) == 2, "dropped entry removed");
-    ASSERT(!file_present(path0), "dropped blob removed");
+    ASSERT(!gv_test_file_exists(path0), "dropped blob removed");
     ASSERT(media_exists(store, 0) == 1, "2 -> 0");
     ASSERT(media_exists(store, 2) == 0, "old key gone");
     ASSERT(media_exists(store, 5) == 1, "unmapped index kept");
@@ -300,9 +293,9 @@ static int test_media_index_roundtrip_refcounts(void) {
     char path[1024];
     ASSERT(media_get_path(store, 1, path, sizeof(path)) == 0, "path");
     ASSERT(media_delete(store, 1) == 0, "delete 1");
-    ASSERT(file_present(path), "loaded refcount keeps shared blob");
+    ASSERT(gv_test_file_exists(path), "loaded refcount keeps shared blob");
     ASSERT(media_delete(store, 2) == 0, "delete 2");
-    ASSERT(!file_present(path), "blob removed after last loaded reference");
+    ASSERT(!gv_test_file_exists(path), "blob removed after last loaded reference");
     media_destroy(store);
     remove(idx);
     return 0;

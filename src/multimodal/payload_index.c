@@ -8,44 +8,29 @@
 #include <pthread.h>
 #include "core/utils.h"
 
+#include "features/query_rows.h"
 #include "multimodal/payload_index.h"
 
 #define GV_PAYLOAD_INITIAL_CAP 16
 
+/** A value of the type of its field; bools are 0 or 1 in @c i. */
+typedef union {
+    int64_t i;
+    double f;
+    char *s;
+} GV_PayloadKey;
+
+typedef struct {
+    size_t vector_id;
+    GV_PayloadKey value;
+} GV_PayloadEntry;
+
 typedef struct {
     char name[64];
     GV_FieldType type;
-} GV_FieldSchema;
-
-typedef struct {
-    size_t vector_id;
-    int64_t value;
-} GV_IntEntry;
-
-typedef struct {
-    size_t vector_id;
-    double value;
-} GV_FloatEntry;
-
-typedef struct {
-    size_t vector_id;
-    char *value;
-} GV_StringEntry;
-
-typedef struct {
-    size_t vector_id;
-    int value;
-} GV_BoolEntry;
-
-typedef struct {
-    GV_FieldSchema schema;
-    size_t sorted;
-    union {
-        struct { GV_IntEntry    *entries; size_t count; size_t capacity; } int_data;
-        struct { GV_FloatEntry  *entries; size_t count; size_t capacity; } float_data;
-        struct { GV_StringEntry *entries; size_t count; size_t capacity; } string_data;
-        struct { GV_BoolEntry   *entries; size_t count; size_t capacity; } bool_data;
-    } data;
+    GV_PayloadEntry *entries;
+    size_t count, capacity;
+    size_t sorted;             /**< Entries in (value, vector_id) order; the rest were appended since. */
 } GV_FieldIndex;
 
 struct GV_PayloadIndex {
@@ -57,91 +42,29 @@ struct GV_PayloadIndex {
 
 static GV_FieldIndex *find_field(const GV_PayloadIndex *idx, const char *name) {
     for (size_t i = 0; i < idx->field_count; i++) {
-        if (strcmp(idx->fields[i].schema.name, name) == 0) {
+        if (strcmp(idx->fields[i].name, name) == 0) {
             return &idx->fields[i];
         }
     }
     return NULL;
 }
 
-/**
- * @brief Binary search for the insertion position in a sorted int array.
- *        Returns the index where `value` should be inserted to keep order.
- */
-static size_t int_lower_bound(const GV_IntEntry *entries, size_t count, int64_t value) {
-    size_t lo = 0, hi = count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (entries[mid].value < value) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
+/** @brief Order of value @p a against @p b; a NaN @p b sorts below every number. */
+static int key_cmp(GV_FieldType type, GV_PayloadKey a, GV_PayloadKey b) {
+    if (type == GV_FIELD_STRING) return strcmp(a.s, b.s);
+    if (type == GV_FIELD_FLOAT) return a.f < b.f ? -1 : a.f != b.f;
+    return (a.i > b.i) - (a.i < b.i);
 }
 
-/**
- * @brief Upper bound: first position where entry.value > value.
- */
-static size_t int_upper_bound(const GV_IntEntry *entries, size_t count, int64_t value) {
-    size_t lo = 0, hi = count;
+/** @brief First entry whose value is not below @p v, or with @p after the first above it. */
+static size_t value_bound(const GV_FieldIndex *fi, GV_PayloadKey v, int after) {
+    size_t lo = 0, hi = fi->count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (entries[mid].value <= value) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+        if (key_cmp(fi->type, fi->entries[mid].value, v) < after) lo = mid + 1;
+        else hi = mid;
     }
     return lo;
-}
-
-static size_t float_lower_bound(const GV_FloatEntry *entries, size_t count, double value) {
-    size_t lo = 0, hi = count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (entries[mid].value < value) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
-
-static size_t float_upper_bound(const GV_FloatEntry *entries, size_t count, double value) {
-    size_t lo = 0, hi = count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (entries[mid].value <= value) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
-
-static size_t string_lower_bound(const GV_StringEntry *entries, size_t count, const char *value) {
-    size_t lo = 0, hi = count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (strcmp(entries[mid].value, value) < 0) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
-
-static int compare_size_t(const void *a, const void *b) {
-    size_t va = *(const size_t *)a;
-    size_t vb = *(const size_t *)b;
-    if (va < vb) return -1;
-    if (va > vb) return 1;
-    return 0;
 }
 
 /**
@@ -186,30 +109,17 @@ GV_PayloadIndex *payload_index_create(void) {
     return idx;
 }
 
+/** @brief Free the entries of @p fi. */
+static void free_entries(GV_FieldIndex *fi) {
+    for (size_t j = 0; fi->type == GV_FIELD_STRING && j < fi->count; j++) gv_free(fi->entries[j].value.s);
+    gv_free(fi->entries);
+}
+
 void payload_index_destroy(GV_PayloadIndex *idx) {
     if (idx == NULL) {
         return;
     }
-    for (size_t i = 0; i < idx->field_count; i++) {
-        GV_FieldIndex *fi = &idx->fields[i];
-        switch (fi->schema.type) {
-            case GV_FIELD_INT:
-                gv_free(fi->data.int_data.entries);
-                break;
-            case GV_FIELD_FLOAT:
-                gv_free(fi->data.float_data.entries);
-                break;
-            case GV_FIELD_STRING:
-                for (size_t j = 0; j < fi->data.string_data.count; j++) {
-                    gv_free(fi->data.string_data.entries[j].value);
-                }
-                gv_free(fi->data.string_data.entries);
-                break;
-            case GV_FIELD_BOOL:
-                gv_free(fi->data.bool_data.entries);
-                break;
-        }
-    }
+    for (size_t i = 0; i < idx->field_count; i++) free_entries(&idx->fields[i]);
     gv_free(idx->fields);
     pthread_mutex_destroy(&idx->sort_lock);
     gv_free(idx);
@@ -222,51 +132,11 @@ int payload_index_add_field(GV_PayloadIndex *idx, const char *name, GV_FieldType
     if (find_field(idx, name) != NULL) {
         return -1;
     }
-    if (idx->field_count >= idx->field_capacity) {
-        size_t new_cap = idx->field_capacity * 2;
-        GV_FieldIndex *tmp = (GV_FieldIndex *)gv_realloc(idx->fields, new_cap * sizeof(GV_FieldIndex));
-        if (tmp == NULL) {
-            return -1;
-        }
-        memset(tmp + idx->field_capacity, 0, (new_cap - idx->field_capacity) * sizeof(GV_FieldIndex));
-        idx->fields = tmp;
-        idx->field_capacity = new_cap;
-    }
-
-    GV_FieldIndex *fi = &idx->fields[idx->field_count];
+    if (gv_array_reserve(&idx->fields, sizeof(*idx->fields), idx->field_count, &idx->field_capacity) != 0) return -1;
+    GV_FieldIndex *fi = &idx->fields[idx->field_count++];
     memset(fi, 0, sizeof(GV_FieldIndex));
-    strncpy(fi->schema.name, name, sizeof(fi->schema.name) - 1);
-    fi->schema.name[sizeof(fi->schema.name) - 1] = '\0';
-    fi->schema.type = type;
-
-    switch (type) {
-        case GV_FIELD_INT:
-            fi->data.int_data.entries = (GV_IntEntry *)gv_alloc(GV_PAYLOAD_INITIAL_CAP * sizeof(GV_IntEntry));
-            if (fi->data.int_data.entries == NULL) return -1;
-            fi->data.int_data.count = 0;
-            fi->data.int_data.capacity = GV_PAYLOAD_INITIAL_CAP;
-            break;
-        case GV_FIELD_FLOAT:
-            fi->data.float_data.entries = (GV_FloatEntry *)gv_alloc(GV_PAYLOAD_INITIAL_CAP * sizeof(GV_FloatEntry));
-            if (fi->data.float_data.entries == NULL) return -1;
-            fi->data.float_data.count = 0;
-            fi->data.float_data.capacity = GV_PAYLOAD_INITIAL_CAP;
-            break;
-        case GV_FIELD_STRING:
-            fi->data.string_data.entries = (GV_StringEntry *)gv_alloc(GV_PAYLOAD_INITIAL_CAP * sizeof(GV_StringEntry));
-            if (fi->data.string_data.entries == NULL) return -1;
-            fi->data.string_data.count = 0;
-            fi->data.string_data.capacity = GV_PAYLOAD_INITIAL_CAP;
-            break;
-        case GV_FIELD_BOOL:
-            fi->data.bool_data.entries = (GV_BoolEntry *)gv_alloc(GV_PAYLOAD_INITIAL_CAP * sizeof(GV_BoolEntry));
-            if (fi->data.bool_data.entries == NULL) return -1;
-            fi->data.bool_data.count = 0;
-            fi->data.bool_data.capacity = GV_PAYLOAD_INITIAL_CAP;
-            break;
-    }
-
-    idx->field_count++;
+    strncpy(fi->name, name, sizeof(fi->name) - 1);
+    fi->type = type;
     return 0;
 }
 
@@ -274,35 +144,12 @@ int payload_index_remove_field(GV_PayloadIndex *idx, const char *name) {
     if (idx == NULL || name == NULL) {
         return -1;
     }
-    for (size_t i = 0; i < idx->field_count; i++) {
-        if (strcmp(idx->fields[i].schema.name, name) == 0) {
-            GV_FieldIndex *fi = &idx->fields[i];
-            switch (fi->schema.type) {
-                case GV_FIELD_INT:
-                    gv_free(fi->data.int_data.entries);
-                    break;
-                case GV_FIELD_FLOAT:
-                    gv_free(fi->data.float_data.entries);
-                    break;
-                case GV_FIELD_STRING:
-                    for (size_t j = 0; j < fi->data.string_data.count; j++) {
-                        gv_free(fi->data.string_data.entries[j].value);
-                    }
-                    gv_free(fi->data.string_data.entries);
-                    break;
-                case GV_FIELD_BOOL:
-                    gv_free(fi->data.bool_data.entries);
-                    break;
-            }
-            if (i < idx->field_count - 1) {
-                memmove(&idx->fields[i], &idx->fields[i + 1],
-                        (idx->field_count - i - 1) * sizeof(GV_FieldIndex));
-            }
-            idx->field_count--;
-            return 0;
-        }
-    }
-    return -1;
+    GV_FieldIndex *fi = find_field(idx, name);
+    if (fi == NULL) return -1;
+    free_entries(fi);
+    memmove(fi, fi + 1, (size_t)(&idx->fields[idx->field_count] - (fi + 1)) * sizeof(*fi));
+    idx->field_count--;
+    return 0;
 }
 
 int payload_index_field_count(const GV_PayloadIndex *idx) {
@@ -312,130 +159,37 @@ int payload_index_field_count(const GV_PayloadIndex *idx) {
     return (int)idx->field_count;
 }
 
+/** @brief Append an entry to the field called @p field, which must hold @p type; 0, or -1 with @p value not taken. */
+static int insert_entry(GV_PayloadIndex *idx, size_t vector_id, const char *field, GV_FieldType type, GV_PayloadKey value) {
+    GV_FieldIndex *fi = idx != NULL && field != NULL ? find_field(idx, field) : NULL;
+    if (fi == NULL || fi->type != type ||
+        gv_array_reserve(&fi->entries, sizeof(*fi->entries), fi->count, &fi->capacity) != 0)
+        return -1;
+    fi->entries[fi->count++] = (GV_PayloadEntry){vector_id, value};
+    return 0;
+}
+
 int payload_index_insert_int(GV_PayloadIndex *idx, size_t vector_id,
                                  const char *field, int64_t value) {
-    if (idx == NULL || field == NULL) {
-        return -1;
-    }
-    GV_FieldIndex *fi = find_field(idx, field);
-    if (fi == NULL || fi->schema.type != GV_FIELD_INT) {
-        return -1;
-    }
-    if (fi->data.int_data.count >= fi->data.int_data.capacity) {
-        size_t new_cap = fi->data.int_data.capacity * 2;
-        GV_IntEntry *tmp = (GV_IntEntry *)gv_realloc(fi->data.int_data.entries,
-                                                    new_cap * sizeof(GV_IntEntry));
-        if (tmp == NULL) return -1;
-        fi->data.int_data.entries = tmp;
-        fi->data.int_data.capacity = new_cap;
-    }
-    size_t pos = fi->data.int_data.count;
-    fi->data.int_data.entries[pos].vector_id = vector_id;
-    fi->data.int_data.entries[pos].value = value;
-    fi->data.int_data.count++;
-    return 0;
+    return insert_entry(idx, vector_id, field, GV_FIELD_INT, (GV_PayloadKey){.i = value});
 }
 
 int payload_index_insert_float(GV_PayloadIndex *idx, size_t vector_id,
                                    const char *field, double value) {
-    if (idx == NULL || field == NULL || value != value) {
-        return -1;
-    }
-    GV_FieldIndex *fi = find_field(idx, field);
-    if (fi == NULL || fi->schema.type != GV_FIELD_FLOAT) {
-        return -1;
-    }
-    if (fi->data.float_data.count >= fi->data.float_data.capacity) {
-        size_t new_cap = fi->data.float_data.capacity * 2;
-        GV_FloatEntry *tmp = (GV_FloatEntry *)gv_realloc(fi->data.float_data.entries,
-                                                        new_cap * sizeof(GV_FloatEntry));
-        if (tmp == NULL) return -1;
-        fi->data.float_data.entries = tmp;
-        fi->data.float_data.capacity = new_cap;
-    }
-    size_t pos = fi->data.float_data.count;
-    fi->data.float_data.entries[pos].vector_id = vector_id;
-    fi->data.float_data.entries[pos].value = value;
-    fi->data.float_data.count++;
-    return 0;
+    return value == value ? insert_entry(idx, vector_id, field, GV_FIELD_FLOAT, (GV_PayloadKey){.f = value}) : -1;
 }
 
 int payload_index_insert_string(GV_PayloadIndex *idx, size_t vector_id,
                                     const char *field, const char *value) {
-    if (idx == NULL || field == NULL || value == NULL) {
-        return -1;
-    }
-    GV_FieldIndex *fi = find_field(idx, field);
-    if (fi == NULL || fi->schema.type != GV_FIELD_STRING) {
-        return -1;
-    }
-    if (fi->data.string_data.count >= fi->data.string_data.capacity) {
-        size_t new_cap = fi->data.string_data.capacity * 2;
-        GV_StringEntry *tmp = (GV_StringEntry *)gv_realloc(fi->data.string_data.entries,
-                                                          new_cap * sizeof(GV_StringEntry));
-        if (tmp == NULL) return -1;
-        fi->data.string_data.entries = tmp;
-        fi->data.string_data.capacity = new_cap;
-    }
-    char *dup = gv_dup_cstr(value);
-    if (dup == NULL) return -1;
-
-    size_t pos = fi->data.string_data.count;
-    fi->data.string_data.entries[pos].vector_id = vector_id;
-    fi->data.string_data.entries[pos].value = dup;
-    fi->data.string_data.count++;
-    return 0;
+    char *dup = value ? gv_dup_cstr(value) : NULL;
+    if (dup != NULL && insert_entry(idx, vector_id, field, GV_FIELD_STRING, (GV_PayloadKey){.s = dup}) == 0) return 0;
+    gv_free(dup);
+    return -1;
 }
 
 int payload_index_insert_bool(GV_PayloadIndex *idx, size_t vector_id,
                                   const char *field, int value) {
-    if (idx == NULL || field == NULL) {
-        return -1;
-    }
-    GV_FieldIndex *fi = find_field(idx, field);
-    if (fi == NULL || fi->schema.type != GV_FIELD_BOOL) {
-        return -1;
-    }
-    if (fi->data.bool_data.count >= fi->data.bool_data.capacity) {
-        size_t new_cap = fi->data.bool_data.capacity * 2;
-        GV_BoolEntry *tmp = (GV_BoolEntry *)gv_realloc(fi->data.bool_data.entries,
-                                                      new_cap * sizeof(GV_BoolEntry));
-        if (tmp == NULL) return -1;
-        fi->data.bool_data.entries = tmp;
-        fi->data.bool_data.capacity = new_cap;
-    }
-    size_t insert_pos = fi->data.bool_data.count;
-    int normalized = value ? 1 : 0;
-    fi->data.bool_data.entries[insert_pos].vector_id = vector_id;
-    fi->data.bool_data.entries[insert_pos].value = normalized;
-    fi->data.bool_data.count++;
-    return 0;
-}
-
-/** @brief Compact out entries whose leading vector_id is @p vector_id, keeping order and the sorted-prefix length. */
-static size_t remove_entries(void *entries, size_t count, size_t esz, size_t vector_id,
-                             size_t *sorted, void (*drop)(void *)) {
-    char *base = (char *)entries;
-    size_t write = 0, kept_sorted = 0;
-    for (size_t i = 0; i < count; i++) {
-        char *e = base + i * esz;
-        size_t id;
-        memcpy(&id, e, sizeof(id));
-        if (id == vector_id) {
-            if (drop) drop(e);
-            continue;
-        }
-        if (write != i) memcpy(base + write * esz, e, esz);
-        if (i < *sorted) kept_sorted++;
-        write++;
-    }
-    *sorted = kept_sorted;
-    return write;
-}
-
-/** @brief Free the owned string of a GV_StringEntry being removed. */
-static void drop_string_entry(void *entry) {
-    gv_free(((GV_StringEntry *)entry)->value);
+    return insert_entry(idx, vector_id, field, GV_FIELD_BOOL, (GV_PayloadKey){.i = value != 0});
 }
 
 int payload_index_remove(GV_PayloadIndex *idx, size_t vector_id) {
@@ -444,342 +198,109 @@ int payload_index_remove(GV_PayloadIndex *idx, size_t vector_id) {
     }
     for (size_t f = 0; f < idx->field_count; f++) {
         GV_FieldIndex *fi = &idx->fields[f];
-        switch (fi->schema.type) {
-            case GV_FIELD_INT:
-                fi->data.int_data.count = remove_entries(fi->data.int_data.entries, fi->data.int_data.count,
-                                                         sizeof(GV_IntEntry), vector_id, &fi->sorted, NULL);
-                break;
-            case GV_FIELD_FLOAT:
-                fi->data.float_data.count = remove_entries(fi->data.float_data.entries, fi->data.float_data.count,
-                                                           sizeof(GV_FloatEntry), vector_id, &fi->sorted, NULL);
-                break;
-            case GV_FIELD_STRING:
-                fi->data.string_data.count = remove_entries(fi->data.string_data.entries, fi->data.string_data.count,
-                                                            sizeof(GV_StringEntry), vector_id, &fi->sorted,
-                                                            drop_string_entry);
-                break;
-            case GV_FIELD_BOOL:
-                fi->data.bool_data.count = remove_entries(fi->data.bool_data.entries, fi->data.bool_data.count,
-                                                          sizeof(GV_BoolEntry), vector_id, &fi->sorted, NULL);
-                break;
+        size_t kept = 0, kept_sorted = 0;
+        for (size_t i = 0; i < fi->count; i++) {
+            if (fi->entries[i].vector_id == vector_id) {
+                if (fi->type == GV_FIELD_STRING) gv_free(fi->entries[i].value.s);
+                continue;
+            }
+            fi->entries[kept++] = fi->entries[i];
+            if (i < fi->sorted) kept_sorted = kept;
         }
+        fi->count = kept;
+        fi->sorted = kept_sorted;
     }
     return 0;
 }
 
-/** @brief Order int entries by (value, vector_id). */
-static int cmp_int_entry(const void *a, const void *b) {
-    const GV_IntEntry *x = a, *y = b;
-    if (x->value != y->value) return x->value < y->value ? -1 : 1;
-    return (x->vector_id > y->vector_id) - (x->vector_id < y->vector_id);
+#define ENTRY_CMP(name, type)                                                          \
+static int name(const void *a, const void *b) {                                        \
+    const GV_PayloadEntry *x = a, *y = b;                                              \
+    int c = key_cmp(type, x->value, y->value);                                         \
+    return c ? c : (x->vector_id > y->vector_id) - (x->vector_id < y->vector_id);      \
 }
+ENTRY_CMP(cmp_number_entry, GV_FIELD_INT)
+ENTRY_CMP(cmp_float_entry, GV_FIELD_FLOAT)
+ENTRY_CMP(cmp_string_entry, GV_FIELD_STRING)
 
-/** @brief Order float entries by (value, vector_id). */
-static int cmp_float_entry(const void *a, const void *b) {
-    const GV_FloatEntry *x = a, *y = b;
-    if (x->value != y->value) return x->value < y->value ? -1 : 1;
-    return (x->vector_id > y->vector_id) - (x->vector_id < y->vector_id);
-}
+/** @brief Sort the appended tail of @p fi and merge it into the sorted prefix. */
+static void merge_tail(GV_FieldIndex *fi) {
+    int (*cmp)(const void *, const void *) = fi->type == GV_FIELD_STRING ? cmp_string_entry
+                                           : fi->type == GV_FIELD_FLOAT ? cmp_float_entry : cmp_number_entry;
+    GV_PayloadEntry *e = fi->entries;
+    size_t sorted = fi->sorted, count = fi->count;
+    qsort(e + sorted, count - sorted, sizeof(*e), cmp);
+    if (sorted == 0 || cmp(&e[sorted - 1], &e[sorted]) <= 0) return;
 
-/** @brief Order string entries by (value, vector_id). */
-static int cmp_string_entry(const void *a, const void *b) {
-    const GV_StringEntry *x = a, *y = b;
-    int c = strcmp(x->value, y->value);
-    if (c != 0) return c;
-    return (x->vector_id > y->vector_id) - (x->vector_id < y->vector_id);
-}
-
-/** @brief Order bool entries by (value, vector_id). */
-static int cmp_bool_entry(const void *a, const void *b) {
-    const GV_BoolEntry *x = a, *y = b;
-    if (x->value != y->value) return x->value < y->value ? -1 : 1;
-    return (x->vector_id > y->vector_id) - (x->vector_id < y->vector_id);
-}
-
-/** @brief Sort the appended tail of @p entries and merge it into the sorted prefix of @p sorted entries. */
-static void merge_tail(void *entries, size_t count, size_t sorted, size_t esz,
-                       int (*cmp)(const void *, const void *)) {
-    char *base = (char *)entries;
-    qsort(base + sorted * esz, count - sorted, esz, cmp);
-    if (sorted == 0 || cmp(base + (sorted - 1) * esz, base + sorted * esz) <= 0) return;
-
-    char *tmp = (char *)gv_alloc(count * esz);
+    GV_PayloadEntry *tmp = (GV_PayloadEntry *)gv_alloc(count * sizeof(*e));
     if (tmp == NULL) {
-        qsort(base, count, esz, cmp);
+        qsort(e, count, sizeof(*e), cmp);
         return;
     }
     size_t i = 0, j = sorted, k = 0;
-    while (i < sorted && j < count) {
-        if (cmp(base + i * esz, base + j * esz) <= 0) memcpy(tmp + esz * k++, base + esz * i++, esz);
-        else memcpy(tmp + esz * k++, base + esz * j++, esz);
-    }
-    memcpy(tmp + k * esz, base + i * esz, (sorted - i) * esz);
-    k += sorted - i;
-    memcpy(tmp + k * esz, base + j * esz, (count - j) * esz);
-    memcpy(base, tmp, count * esz);
+    while (i < sorted && j < count) tmp[k++] = cmp(&e[i], &e[j]) <= 0 ? e[i++] : e[j++];
+    while (i < sorted) tmp[k++] = e[i++];
+    while (j < count) tmp[k++] = e[j++];
+    memcpy(e, tmp, count * sizeof(*e));
     gv_free(tmp);
 }
 
-/** @brief Make @p fi's entries fully sorted before a query; safe for concurrent readers. */
+/** @brief Make @p cfi's entries fully sorted before a query; safe for concurrent readers. */
 static void settle_field(const GV_PayloadIndex *idx, const GV_FieldIndex *cfi) {
     GV_FieldIndex *fi = (GV_FieldIndex *)cfi;
-    void *entries = NULL;
-    size_t count = 0, esz = 0;
-    int (*cmp)(const void *, const void *) = NULL;
-    switch (fi->schema.type) {
-        case GV_FIELD_INT:
-            entries = fi->data.int_data.entries; count = fi->data.int_data.count;
-            esz = sizeof(GV_IntEntry); cmp = cmp_int_entry;
-            break;
-        case GV_FIELD_FLOAT:
-            entries = fi->data.float_data.entries; count = fi->data.float_data.count;
-            esz = sizeof(GV_FloatEntry); cmp = cmp_float_entry;
-            break;
-        case GV_FIELD_STRING:
-            entries = fi->data.string_data.entries; count = fi->data.string_data.count;
-            esz = sizeof(GV_StringEntry); cmp = cmp_string_entry;
-            break;
-        case GV_FIELD_BOOL:
-            entries = fi->data.bool_data.entries; count = fi->data.bool_data.count;
-            esz = sizeof(GV_BoolEntry); cmp = cmp_bool_entry;
-            break;
-    }
-    if (__atomic_load_n(&fi->sorted, __ATOMIC_ACQUIRE) == count) return;
+    if (__atomic_load_n(&fi->sorted, __ATOMIC_ACQUIRE) == fi->count) return;
 
     pthread_mutex_t *lock = (pthread_mutex_t *)&idx->sort_lock;
     pthread_mutex_lock(lock);
-    if (fi->sorted != count) {
-        merge_tail(entries, count, fi->sorted, esz, cmp);
-        __atomic_store_n(&fi->sorted, count, __ATOMIC_RELEASE);
+    if (fi->sorted != fi->count) {
+        merge_tail(fi);
+        __atomic_store_n(&fi->sorted, fi->count, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(lock);
 }
 
-static int query_int(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
-                         size_t *result_ids, size_t max_results) {
-    const GV_IntEntry *entries = fi->data.int_data.entries;
-    size_t count = fi->data.int_data.count;
-    int64_t val = q->value.int_val;
-    size_t n = 0;
-
-    switch (q->op) {
-        case GV_PAYLOAD_OP_EQ: {
-            size_t lo = int_lower_bound(entries, count, val);
-            for (size_t i = lo; i < count && entries[i].value == val && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_NE: {
-            for (size_t i = 0; i < count && n < max_results; i++) {
-                if (entries[i].value != val) {
-                    result_ids[n++] = entries[i].vector_id;
-                }
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_GT: {
-            size_t lo = int_upper_bound(entries, count, val);
-            for (size_t i = lo; i < count && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_GE: {
-            size_t lo = int_lower_bound(entries, count, val);
-            for (size_t i = lo; i < count && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_LT: {
-            size_t hi = int_lower_bound(entries, count, val);
-            for (size_t i = 0; i < hi && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_LE: {
-            size_t hi = int_upper_bound(entries, count, val);
-            for (size_t i = 0; i < hi && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_CONTAINS:
-        case GV_PAYLOAD_OP_PREFIX:
-            return -1;
-    }
-    return (int)n;
+/** @brief Append the ids of entries [@p lo, @p hi) to the @p n in @p out, at most @p max; returns the new number. */
+static size_t take_range(const GV_FieldIndex *fi, size_t lo, size_t hi, size_t *out, size_t n, size_t max) {
+    for (; lo < hi && n < max; lo++) out[n++] = fi->entries[lo].vector_id;
+    return n;
 }
 
-static int query_float(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
-                           size_t *result_ids, size_t max_results) {
-    const GV_FloatEntry *entries = fi->data.float_data.entries;
-    size_t count = fi->data.float_data.count;
-    double val = q->value.float_val;
-    size_t n = 0;
-
-    switch (q->op) {
-        case GV_PAYLOAD_OP_EQ: {
-            size_t lo = float_lower_bound(entries, count, val);
-            for (size_t i = lo; i < count && entries[i].value == val && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_NE: {
-            for (size_t i = 0; i < count && n < max_results; i++) {
-                if (entries[i].value != val) {
-                    result_ids[n++] = entries[i].vector_id;
-                }
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_GT: {
-            size_t lo = float_upper_bound(entries, count, val);
-            for (size_t i = lo; i < count && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_GE: {
-            size_t lo = float_lower_bound(entries, count, val);
-            for (size_t i = lo; i < count && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_LT: {
-            size_t hi = float_lower_bound(entries, count, val);
-            for (size_t i = 0; i < hi && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_LE: {
-            size_t hi = float_upper_bound(entries, count, val);
-            for (size_t i = 0; i < hi && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_CONTAINS:
-        case GV_PAYLOAD_OP_PREFIX:
-            return -1;
+/** @brief Ids matching @p q in the sorted field @p fi, by value then id; count or -1. */
+static int query_field(const GV_FieldIndex *fi, const GV_PayloadQuery *q, size_t *out, size_t max) {
+    const char *text = fi->type == GV_FIELD_STRING ? q->value.string_val : NULL;
+    size_t count = fi->count, n = 0;
+    GV_PayloadKey v;
+    switch (fi->type) {
+        case GV_FIELD_FLOAT:  v.f = q->value.float_val; break;
+        case GV_FIELD_STRING: v.s = (char *)(uintptr_t)text; break;
+        case GV_FIELD_BOOL:   v.i = q->value.bool_val != 0; break;
+        default:              v.i = q->value.int_val; break;
     }
-    return (int)n;
-}
-
-static int query_string(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
-                            size_t *result_ids, size_t max_results) {
-    const GV_StringEntry *entries = fi->data.string_data.entries;
-    size_t count = fi->data.string_data.count;
-    const char *val = q->value.string_val;
-    size_t n = 0;
-
-    if (val == NULL) return -1;
+    if (fi->type == GV_FIELD_STRING && text == NULL) return -1;
+    if (fi->type == GV_FIELD_BOOL && q->op != GV_PAYLOAD_OP_EQ && q->op != GV_PAYLOAD_OP_NE) return -1;
 
     switch (q->op) {
-        case GV_PAYLOAD_OP_EQ: {
-            size_t lo = string_lower_bound(entries, count, val);
-            for (size_t i = lo; i < count && strcmp(entries[i].value, val) == 0 && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
+        case GV_PAYLOAD_OP_EQ: n = take_range(fi, value_bound(fi, v, 0), value_bound(fi, v, 1), out, 0, max); break;
+        case GV_PAYLOAD_OP_NE:
+            n = take_range(fi, 0, value_bound(fi, v, 0), out, 0, max);
+            n = take_range(fi, value_bound(fi, v, 1), count, out, n, max);
             break;
-        }
-        case GV_PAYLOAD_OP_NE: {
-            for (size_t i = 0; i < count && n < max_results; i++) {
-                if (strcmp(entries[i].value, val) != 0) {
-                    result_ids[n++] = entries[i].vector_id;
-                }
-            }
+        case GV_PAYLOAD_OP_GT: n = take_range(fi, value_bound(fi, v, 1), count, out, 0, max); break;
+        case GV_PAYLOAD_OP_GE: n = take_range(fi, value_bound(fi, v, 0), count, out, 0, max); break;
+        case GV_PAYLOAD_OP_LT: n = take_range(fi, 0, value_bound(fi, v, 0), out, 0, max); break;
+        case GV_PAYLOAD_OP_LE: n = take_range(fi, 0, value_bound(fi, v, 1), out, 0, max); break;
+        case GV_PAYLOAD_OP_CONTAINS:
+            if (text == NULL) return -1;
+            for (size_t i = 0; i < count && n < max; i++)
+                if (strstr(fi->entries[i].value.s, text) != NULL) out[n++] = fi->entries[i].vector_id;
             break;
-        }
-        case GV_PAYLOAD_OP_GT: {
-            size_t lo = string_lower_bound(entries, count, val);
-            while (lo < count && strcmp(entries[lo].value, val) == 0) {
-                lo++;
-            }
-            for (size_t i = lo; i < count && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_GE: {
-            size_t lo = string_lower_bound(entries, count, val);
-            for (size_t i = lo; i < count && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_LT: {
-            size_t hi = string_lower_bound(entries, count, val);
-            for (size_t i = 0; i < hi && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_LE: {
-            size_t hi = string_lower_bound(entries, count, val);
-            while (hi < count && strcmp(entries[hi].value, val) == 0) {
-                hi++;
-            }
-            for (size_t i = 0; i < hi && n < max_results; i++) {
-                result_ids[n++] = entries[i].vector_id;
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_CONTAINS: {
-            for (size_t i = 0; i < count && n < max_results; i++) {
-                if (strstr(entries[i].value, val) != NULL) {
-                    result_ids[n++] = entries[i].vector_id;
-                }
-            }
-            break;
-        }
         case GV_PAYLOAD_OP_PREFIX: {
-            size_t prefix_len = strlen(val);
-            size_t lo = string_lower_bound(entries, count, val);
-            for (size_t i = lo; i < count && n < max_results; i++) {
-                if (strncmp(entries[i].value, val, prefix_len) == 0) {
-                    result_ids[n++] = entries[i].vector_id;
-                } else {
-                    break;
-                }
-            }
+            if (text == NULL) return -1;
+            size_t len = strlen(text);
+            for (size_t i = value_bound(fi, v, 0); i < count && n < max && strncmp(fi->entries[i].value.s, text, len) == 0; i++)
+                out[n++] = fi->entries[i].vector_id;
             break;
         }
-    }
-    return (int)n;
-}
-
-static int query_bool(const GV_FieldIndex *fi, const GV_PayloadQuery *q,
-                          size_t *result_ids, size_t max_results) {
-    const GV_BoolEntry *entries = fi->data.bool_data.entries;
-    size_t count = fi->data.bool_data.count;
-    int val = q->value.bool_val ? 1 : 0;
-    size_t n = 0;
-
-    switch (q->op) {
-        case GV_PAYLOAD_OP_EQ: {
-            for (size_t i = 0; i < count && n < max_results; i++) {
-                if (entries[i].value == val) {
-                    result_ids[n++] = entries[i].vector_id;
-                }
-            }
-            break;
-        }
-        case GV_PAYLOAD_OP_NE: {
-            for (size_t i = 0; i < count && n < max_results; i++) {
-                if (entries[i].value != val) {
-                    result_ids[n++] = entries[i].vector_id;
-                }
-            }
-            break;
-        }
-        default:
-            return -1;
     }
     return (int)n;
 }
@@ -796,22 +317,11 @@ int payload_index_query(const GV_PayloadIndex *idx, const GV_PayloadQuery *query
     if (fi == NULL) {
         return -1;
     }
-    if (fi->schema.type != query->field_type) {
+    if (fi->type != query->field_type) {
         return -1;
     }
     settle_field(idx, fi);
-
-    switch (fi->schema.type) {
-        case GV_FIELD_INT:
-            return query_int(fi, query, result_ids, max_results);
-        case GV_FIELD_FLOAT:
-            return query_float(fi, query, result_ids, max_results);
-        case GV_FIELD_STRING:
-            return query_string(fi, query, result_ids, max_results);
-        case GV_FIELD_BOOL:
-            return query_bool(fi, query, result_ids, max_results);
-    }
-    return -1;
+    return query_field(fi, query, result_ids, max_results);
 }
 
 /** @brief Run @p q uncapped into a new sorted id array; returns the match count or -1. */
@@ -820,13 +330,7 @@ static int query_all_sorted(const GV_PayloadIndex *idx, const GV_PayloadQuery *q
     if (q->field_name == NULL) return -1;
     const GV_FieldIndex *fi = find_field(idx, q->field_name);
     if (fi == NULL) return -1;
-    size_t cap = 1;
-    switch (fi->schema.type) {
-        case GV_FIELD_INT:    cap += fi->data.int_data.count; break;
-        case GV_FIELD_FLOAT:  cap += fi->data.float_data.count; break;
-        case GV_FIELD_STRING: cap += fi->data.string_data.count; break;
-        case GV_FIELD_BOOL:   cap += fi->data.bool_data.count; break;
-    }
+    size_t cap = fi->count + 1;
     size_t *ids = (size_t *)gv_alloc(cap * sizeof(size_t));
     if (ids == NULL) return -1;
     int n = payload_index_query(idx, q, ids, cap);
@@ -834,7 +338,7 @@ static int query_all_sorted(const GV_PayloadIndex *idx, const GV_PayloadQuery *q
         gv_free(ids);
         return -1;
     }
-    qsort(ids, (size_t)n, sizeof(size_t), compare_size_t);
+    qsort(ids, (size_t)n, sizeof(size_t), gv_size_cmp);
     *out = ids;
     return n;
 }
@@ -875,22 +379,6 @@ size_t payload_index_total_entries(const GV_PayloadIndex *idx) {
         return 0;
     }
     size_t total = 0;
-    for (size_t i = 0; i < idx->field_count; i++) {
-        const GV_FieldIndex *fi = &idx->fields[i];
-        switch (fi->schema.type) {
-            case GV_FIELD_INT:
-                total += fi->data.int_data.count;
-                break;
-            case GV_FIELD_FLOAT:
-                total += fi->data.float_data.count;
-                break;
-            case GV_FIELD_STRING:
-                total += fi->data.string_data.count;
-                break;
-            case GV_FIELD_BOOL:
-                total += fi->data.bool_data.count;
-                break;
-        }
-    }
+    for (size_t i = 0; i < idx->field_count; i++) total += idx->fields[i].count;
     return total;
 }
