@@ -39,7 +39,6 @@
 #define MAX_ENDPOINT_LEN    1024
 #define MAX_RESPONSE_SIZE   (256 * 1024)
 #define MAX_GROUPS          64
-#define MAX_JWT_SEGMENTS    3
 #define JWKS_MAX_KEYS       16
 #define JWKS_TTL_SEC        300
 #define JWKS_MIN_REFETCH_SEC 10
@@ -77,8 +76,6 @@ struct GV_SSOManager {
 #endif
 };
 
-static GV_SSOToken *alloc_token(void);
-static char **split_csv(const char *csv, size_t *count);
 static int check_group_in_list(const char *csv_list, const char *group);
 static void populate_admin_flag(GV_SSOToken *token, const char *admin_groups);
 
@@ -473,80 +470,18 @@ int sso_has_group(const GV_SSOToken *token, const char *group) {
     return 0;
 }
 
-static GV_SSOToken *alloc_token(void) {
-    GV_SSOToken *token = gv_calloc(1, sizeof(GV_SSOToken));
-    return token;
-}
-
-/**
- * Split a comma-separated string into an array of trimmed strings.
- * Caller must gv_free each element and the array itself.
- */
-static char **split_csv(const char *csv, size_t *count) {
-    *count = 0;
-    if (!csv || !csv[0]) return NULL;
-
-    size_t capacity = 1;
-    for (const char *p = csv; *p; p++) {
-        if (*p == ',') capacity++;
-    }
-
-    char **result = gv_calloc(capacity, sizeof(char *));
-    if (!result) return NULL;
-
-    const char *start = csv;
-    size_t idx = 0;
-
-    while (*start) {
-        while (*start == ' ' || *start == '\t') start++;
-
-        const char *end = start;
-        while (*end && *end != ',') end++;
-
-        const char *trim = end - 1;
-        while (trim >= start && (*trim == ' ' || *trim == '\t')) trim--;
-
-        size_t len = (size_t)(trim - start + 1);
-        if (len > 0 && trim >= start) {
-            result[idx] = gv_alloc(len + 1);
-            if (result[idx]) {
-                memcpy(result[idx], start, len);
-                result[idx][len] = '\0';
-                idx++;
-            }
-        }
-
-        if (*end == ',') {
-            start = end + 1;
-        } else {
-            break;
-        }
-    }
-
-    *count = idx;
-    return result;
-}
-
-/**
- * Check whether a group name appears in a comma-separated list.
- */
+/** @brief 1 when @p group is an entry of the comma-separated @p csv_list, spaces and tabs around entries ignored. */
 static int check_group_in_list(const char *csv_list, const char *group) {
-    if (!csv_list || !group) return 0;
-
-    size_t count = 0;
-    char **groups = split_csv(csv_list, &count);
-    if (!groups) return 0;
-
-    int found = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (groups[i] && strcmp(groups[i], group) == 0) {
-            found = 1;
-        }
-        gv_free(groups[i]);
+    if (!csv_list || !group || !group[0]) return 0;
+    size_t want = strlen(group);
+    for (const char *p = csv_list;; p++) {
+        p += strspn(p, " \t");
+        size_t entry = strcspn(p, ","), len = entry;
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len == want && memcmp(p, group, want) == 0) return 1;
+        p += entry;
+        if (!*p) return 0;
     }
-    gv_free(groups);
-
-    return found;
 }
 
 /**
@@ -609,16 +544,16 @@ static int verify_jwt_signature_hs256(const char *jwt, size_t signed_len,
 }
 
 #ifdef GV_HAVE_OPENSSL
-static int rs256_verify_with_pkey(EVP_PKEY *pkey,
-                                   const unsigned char *signed_input,
-                                   size_t signed_len,
-                                   const unsigned char *sig, size_t sig_len) {
+/** @brief Verify @p sig over @p signed_input with @p pkey and digest @p md; 0 when valid, else -1. */
+static int signature_verify(EVP_PKEY *pkey, const EVP_MD *md,
+                            const unsigned char *signed_input, size_t signed_len,
+                            const unsigned char *sig, size_t sig_len) {
     if (!pkey) return -1;
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) return -1;
 
     int ok = -1;
-    if (EVP_DigestVerifyInit(ctx, NULL, EVP_sha256(), NULL, pkey) == 1 &&
+    if (EVP_DigestVerifyInit(ctx, NULL, md, NULL, pkey) == 1 &&
         EVP_DigestVerify(ctx, sig, sig_len, signed_input, signed_len) == 1) {
         ok = 0;
     }
@@ -757,16 +692,16 @@ static int verify_jwt_signature_rs256(const GV_SSOManager *mgr,
     int result = -1;
 
     if (mgr->pem_pkey) {
-        result = rs256_verify_with_pkey(mgr->pem_pkey, (const unsigned char *)jwt,
-                                        signed_len, decoded_sig, decoded_sig_len);
+        result = signature_verify(mgr->pem_pkey, EVP_sha256(), (const unsigned char *)jwt,
+                                  signed_len, decoded_sig, decoded_sig_len);
         if (result == 0) return 0;
     }
 
 #ifdef HAVE_CURL
     EVP_PKEY *pkey = jwks_resolve((GV_SSOManager *)mgr, kid);
     if (pkey) {
-        result = rs256_verify_with_pkey(pkey, (const unsigned char *)jwt,
-                                        signed_len, decoded_sig, decoded_sig_len);
+        result = signature_verify(pkey, EVP_sha256(), (const unsigned char *)jwt,
+                                  signed_len, decoded_sig, decoded_sig_len);
         EVP_PKEY_free(pkey);
     }
 #else
@@ -882,7 +817,7 @@ static GV_SSOToken *token_from_claims(const GV_JsonValue *claims, const GV_SSOCo
     if (auth_jwt_time(claims, "nbf", &nbf) < 0 || nbf > now + skew) return NULL;
     (void)auth_jwt_time(claims, "iat", &iat);
 
-    GV_SSOToken *token = alloc_token();
+    GV_SSOToken *token = gv_calloc(1, sizeof(GV_SSOToken));
     if (!token) return NULL;
     token->subject = gv_dup_cstr(json_string(claims, "sub"));
     token->email = gv_dup_cstr(json_string(claims, "email"));
@@ -947,25 +882,28 @@ static int saml_b64_decode(const char *in, size_t in_len,
 
 #endif
 
+/** @brief The end of the XML name characters at @p p, a prefix's ':' excluded. */
+static const char *saml_name_end(const char *p) {
+    while (*p && (isalnum((unsigned char)*p) || *p == '_' || *p == '-' || *p == '.')) p++;
+    return p;
+}
+
+/** @brief The local part of the tag name at @p name, past any "prefix:". */
+static const char *saml_local_name(const char *name) {
+    const char *end = saml_name_end(name);
+    return *end == ':' ? end + 1 : name;
+}
+
+/** @brief 1 when the tag name at @p name is @p local in any prefix, followed by one of @p ends. */
+static int saml_name_is(const char *name, const char *local, const char *ends) {
+    size_t len = strlen(local);
+    name = saml_local_name(name);
+    return strncmp(name, local, len) == 0 && name[len] && strchr(ends, name[len]);
+}
+
 static const char *saml_find_open_tag(const char *from, const char *local) {
-    size_t ln = strlen(local);
-    const char *p = from;
-    while ((p = strchr(p, '<')) != NULL) {
-        const char *q = p + 1;
-        const char *colon = NULL;
-        const char *r = q;
-        while (*r && (isalnum((unsigned char)*r) || *r == '_' || *r == '-' ||
-                      *r == '.')) r++;
-        if (*r == ':') { colon = r; r = colon + 1; }
-        const char *name = colon ? colon + 1 : q;
-        if (strncmp(name, local, ln) == 0) {
-            char after = name[ln];
-            if (after == ' ' || after == '\t' || after == '\n' ||
-                after == '\r' || after == '>' || after == '/') {
-                return p;
-            }
-        }
-        p++;
+    for (const char *p = from; (p = strchr(p, '<')) != NULL; p++) {
+        if (saml_name_is(p + 1, local, " \t\n\r>/")) return p;
     }
     return NULL;
 }
@@ -997,27 +935,10 @@ static int saml_element_extent(const char *open_tag, const char *local,
     const char *p = gt + 1;
     while (depth > 0) {
         const char *nxt = saml_find_open_tag(p, local);
-        const char *close = p;
-        const char *found_close = NULL;
-        while ((close = strchr(close, '<')) != NULL) {
-            if (close[1] == '/') {
-                const char *q = close + 2;
-                const char *colon = NULL;
-                const char *r = q;
-                while (*r && (isalnum((unsigned char)*r) || *r == '_' ||
-                              *r == '-' || *r == '.')) r++;
-                if (*r == ':') { colon = r; }
-                const char *name = colon ? colon + 1 : q;
-                if (strncmp(name, local, strlen(local)) == 0) {
-                    char after = name[strlen(local)];
-                    if (after == ' ' || after == '\t' || after == '\n' ||
-                        after == '\r' || after == '>') {
-                        found_close = close;
-                        break;
-                    }
-                }
-            }
-            close++;
+        const char *found_close = p;
+        while ((found_close = strstr(found_close, "</")) != NULL &&
+               !saml_name_is(found_close + 2, local, " \t\n\r>")) {
+            found_close++;
         }
         if (!found_close) return -1;
         if (nxt && nxt < found_close) {
@@ -1134,21 +1055,33 @@ static EVP_PKEY *saml_pkey_from_trust_pem(const char *pem) {
     return rsa_pkey_from_pem(pem);
 }
 
+/** @brief Decode the base64 text of the element opened at @p open, which must end before @p end; 0 or -1. */
+static int saml_decode_text(const char *open, const char *end, unsigned char *out, size_t *out_len) {
+    if (!open || open >= end) return -1;
+    const char *gt = strchr(open, '>');
+    if (!gt || gt >= end) return -1;
+    gt++;
+    const char *close = strchr(gt, '<');
+    if (!close || close >= end) return -1;
+    return saml_b64_decode(gt, (size_t)(close - gt), out, out_len);
+}
+
+/** @brief The Algorithm attribute of the @p local element in [@p from, @p end); NULL when absent. */
+static const char *saml_algorithm(const char *from, const char *end, const char *local) {
+    const char *tag = saml_find_open_tag(from, local);
+    if (!tag || tag >= end) return NULL;
+    const char *alg = strstr(tag, "Algorithm=");
+    return alg && alg < end ? alg : NULL;
+}
+
 static int saml_embedded_cert_ok(const char *sig_block, const char *sig_end,
                                  const char *trusted_pem) {
     const char *b = saml_find_open_tag(sig_block, "X509Certificate");
     if (!b || b >= sig_end) return 0;
 
-    const char *gt = strchr(b, '>');
-    if (!gt || gt >= sig_end) return -1;
-    gt++;
-    const char *close = strstr(gt, "<");
-    if (!close || close >= sig_end) return -1;
-
-    size_t b64_len = (size_t)(close - gt);
     unsigned char der[8192];
     size_t der_len = sizeof(der);
-    if (saml_b64_decode(gt, b64_len, der, &der_len) != 0) return -1;
+    if (saml_decode_text(b, sig_end, der, &der_len) != 0) return -1;
 
     const unsigned char *dp = der;
     X509 *embedded = d2i_X509(NULL, &dp, (long)der_len);
@@ -1248,22 +1181,13 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
     if (si_end > sig_end) return 0;
     size_t si_len = (size_t)(si_end - si_open);
 
-    const char *sv_open = saml_find_open_tag(sig_open, "SignatureValue");
-    if (!sv_open || sv_open >= sig_end) return 0;
-    const char *sv_gt = strchr(sv_open, '>');
-    if (!sv_gt || sv_gt >= sig_end) return 0;
-    sv_gt++;
-    const char *sv_close = strstr(sv_gt, "<");
-    if (!sv_close || sv_close >= sig_end) return 0;
     unsigned char sigval[1024];
     size_t sigval_len = sizeof(sigval);
-    if (saml_b64_decode(sv_gt, (size_t)(sv_close - sv_gt),
-                        sigval, &sigval_len) != 0) return 0;
+    if (saml_decode_text(saml_find_open_tag(sig_open, "SignatureValue"), sig_end,
+                         sigval, &sigval_len) != 0) return 0;
 
-    const char *sm = saml_find_open_tag(si_open, "SignatureMethod");
-    if (!sm || sm >= si_end) return 0;
-    const char *sm_alg = strstr(sm, "Algorithm=");
-    if (!sm_alg || sm_alg >= si_end) return 0;
+    const char *sm_alg = saml_algorithm(si_open, si_end, "SignatureMethod");
+    if (!sm_alg) return 0;
     const EVP_MD *sig_md = NULL;
     if (strstr(sm_alg, "rsa-sha256")) {
         sig_md = EVP_sha256();
@@ -1273,26 +1197,17 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
         return 0;
     }
 
-    const char *dm = saml_find_open_tag(si_open, "DigestMethod");
-    if (!dm || dm >= si_end) return 0;
-    const char *dm_alg = strstr(dm, "Algorithm=");
-    if (!dm_alg || dm_alg >= si_end) return 0;
+    const char *dm_alg = saml_algorithm(si_open, si_end, "DigestMethod");
+    if (!dm_alg) return 0;
     const EVP_MD *dig_md = NULL;
     if (strstr(dm_alg, "sha256")) dig_md = EVP_sha256();
     else if (strstr(dm_alg, "sha1")) dig_md = EVP_sha1();
     else return 0;
 
-    const char *dv = saml_find_open_tag(si_open, "DigestValue");
-    if (!dv || dv >= si_end) return 0;
-    const char *dv_gt = strchr(dv, '>');
-    if (!dv_gt || dv_gt >= si_end) return 0;
-    dv_gt++;
-    const char *dv_close = strstr(dv_gt, "<");
-    if (!dv_close || dv_close >= si_end) return 0;
     unsigned char want_digest[EVP_MAX_MD_SIZE];
     size_t want_digest_len = sizeof(want_digest);
-    if (saml_b64_decode(dv_gt, (size_t)(dv_close - dv_gt),
-                        want_digest, &want_digest_len) != 0) return 0;
+    if (saml_decode_text(saml_find_open_tag(si_open, "DigestValue"), si_end,
+                         want_digest, &want_digest_len) != 0) return 0;
 
     const char *ref = saml_find_open_tag(si_open, "Reference");
     if (!ref || ref >= si_end) return 0;
@@ -1315,29 +1230,17 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
         }
     }
 
-    const char *signed_elem = NULL;
-    const char *signed_local = NULL;
-    char lname[64];
+    char signed_local[64];
     if (!ref_id[0]) return 0;
-    signed_elem = saml_find_id_element(xml, ref_id);
+    const char *signed_elem = saml_find_id_element(xml, ref_id);
     if (!signed_elem) return 0;
 
     {
-        const char *q = signed_elem + 1;
-        const char *colon = NULL;
-        const char *r = q;
-        while (*r && (isalnum((unsigned char)*r) || *r == '_' || *r == '-' ||
-                      *r == '.')) r++;
-        if (*r == ':') colon = r;
-        const char *name = colon ? colon + 1 : q;
-        const char *nend = name;
-        while (*nend && (isalnum((unsigned char)*nend) || *nend == '_' ||
-                         *nend == '-' || *nend == '.')) nend++;
-        size_t nl = (size_t)(nend - name);
-        if (nl == 0 || nl >= sizeof(lname)) return 0;
-        memcpy(lname, name, nl);
-        lname[nl] = '\0';
-        signed_local = lname;
+        const char *name = saml_local_name(signed_elem + 1);
+        size_t nl = (size_t)(saml_name_end(name) - name);
+        if (nl == 0 || nl >= sizeof(signed_local)) return 0;
+        memcpy(signed_local, name, nl);
+        signed_local[nl] = '\0';
     }
     if (strcmp(signed_local, "Assertion") != 0 && strcmp(signed_local, "Response") != 0)
         return 0;
@@ -1368,21 +1271,9 @@ static int saml_verify_xmldsig(const char *xml, size_t xml_len,
     }
 
     EVP_PKEY *pkey = saml_pkey_from_trust_pem(trusted);
-    if (!pkey) return 0;
-
-    int sig_ok = 0;
-    EVP_MD_CTX *vctx = EVP_MD_CTX_new();
-    if (vctx) {
-        if (EVP_DigestVerifyInit(vctx, NULL, sig_md, NULL, pkey) == 1 &&
-            EVP_DigestVerify(vctx, sigval, sigval_len,
-                             (const unsigned char *)si_open, si_len) == 1) {
-            sig_ok = 1;
-        }
-        EVP_MD_CTX_free(vctx);
-    }
+    int sig_rc = signature_verify(pkey, sig_md, (const unsigned char *)si_open, si_len, sigval, sigval_len);
     EVP_PKEY_free(pkey);
-
-    if (!sig_ok) return 0;
+    if (sig_rc != 0) return 0;
     ext->signed_start = signed_elem;
     ext->signed_end = signed_end;
     ext->sig_start = sig_open;
@@ -1473,7 +1364,7 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
     memmove(decoded, as_open, decoded_len);
     decoded[decoded_len] = '\0';
 
-    GV_SSOToken *token = alloc_token();
+    GV_SSOToken *token = gv_calloc(1, sizeof(GV_SSOToken));
     if (!token) {
         gv_free(decoded);
         return NULL;
@@ -1528,21 +1419,9 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
         const uint64_t skew = 60;
         uint64_t now = (uint64_t)time(NULL);
 
-        if (token->issued_at == 0 || token->expires_at == 0) {
-            gv_free(decoded);
-            sso_free_token(token);
-            return NULL;
-        }
-        if (now + skew < token->issued_at) {
-            gv_free(decoded);
-            sso_free_token(token);
-            return NULL;
-        }
-        if (now >= token->expires_at + skew) {
-            gv_free(decoded);
-            sso_free_token(token);
-            return NULL;
-        }
+        if (token->issued_at == 0 || token->expires_at == 0) goto reject;
+        if (now + skew < token->issued_at) goto reject;
+        if (now >= token->expires_at + skew) goto reject;
     }
 
     if (config && config->saml_entity_id && config->saml_entity_id[0]) {
@@ -1568,15 +1447,16 @@ static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
                 aud = saml_find_open_tag(end, "Audience");
             }
         }
-        if (!audience_ok) {
-            gv_free(decoded);
-            sso_free_token(token);
-            return NULL;
-        }
+        if (!audience_ok) goto reject;
     }
 
     gv_free(decoded);
     return token;
+
+reject:
+    gv_free(decoded);
+    sso_free_token(token);
+    return NULL;
 }
 
 /** @brief Perform @p req and hand out the 2xx body (caller gv_free); -1 on any other outcome. */
