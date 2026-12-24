@@ -1614,13 +1614,12 @@ static int ivfdisk_head_wal_append(GV_IVFDiskIndex *index, uint8_t type,
         write_u32(f, (uint32_t)payload_len) != 0 ||
         (payload_len > 0 && write_bytes(f, payload, payload_len) != 0) ||
         write_u32(f, gv_crc32(payload, payload_len)) != 0 ||
-        ivfdisk_fsync_stream(f) != 0) {
+        ivfdisk_fsync_stream(f) != 0 ||
+        (start == 0 && gv_fsync_parent_dir(path) != 0)) {
         rc = -1;
         (void)ivfdisk_truncate_stream(f, start);
     }
-    if (fclose(f) != 0) rc = -1;
-    if (rc == 0 && start == 0 && gv_fsync_parent_dir(path) != 0) rc = -1;
-    if (rc == 0) (void)ivfdisk_head_checkpoint_if_needed(index);
+    (void)fclose(f);
     return rc;
 }
 
@@ -1638,13 +1637,14 @@ static int ivfdisk_log_centroid(GV_IVFDiskIndex *index, uint8_t type, uint64_t h
     return rc;
 }
 
-/** @brief Store a logged centroid; ranking scans the centroids exactly until the next maintenance rebuild. */
+/** @brief Store a logged centroid, then checkpoint if due; ranking scans exactly until the next maintenance rebuild. */
 static void ivfdisk_put_centroid(GV_IVFDiskIndex *index, uint64_t head_id, const float *centroid)
 {
     memcpy(index->centroids + head_id * index->dimension, centroid, index->dimension * sizeof(float));
     ivfdisk_head_derive(index, (size_t)head_id);
     ivfdisk_head_codes_drop(index);
     ivfdisk_drop_head_hnsw(index);
+    (void)ivfdisk_head_checkpoint_if_needed(index);
 }
 
 /** @brief Add a head; the centroid graph is dropped and rebuilt by maintenance. */
@@ -1653,7 +1653,6 @@ int ivfdisk_add_centroid(GV_IVFDiskIndex *index, const float *centroid, uint64_t
     if (!index || !centroid || !index->trained) return -1;
     size_t new_id = index->config.nlist;
     if (ivfdisk_grow_centroids(index, new_id + 1) != 0) return -1;
-    memcpy(index->centroids + new_id * index->dimension, centroid, index->dimension * sizeof(float));
     if (ivfdisk_log_centroid(index, GV_HEAD_WAL_ADD, (uint64_t)new_id, centroid) != 0) {
         index->config.nlist = new_id;
         return -1;

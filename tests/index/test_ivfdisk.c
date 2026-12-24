@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "gigavector.h"
@@ -967,6 +968,73 @@ static int test_ivfdisk_head_wal_torn_tail(void)
     return 0;
 }
 
+static GV_IVFDiskIndex *trained_index(const char *dir, size_t dim, size_t wal_checkpoint_bytes)
+{
+    GV_IVFDiskConfig cfg;
+    ivfdisk_config_init(&cfg);
+    cfg.nlist = 4;
+    cfg.data_dir = dir;
+    cfg.head_wal_checkpoint_bytes = wal_checkpoint_bytes;
+    float train[16 * 4];
+    for (size_t i = 0; i < 16 * dim; ++i) train[i] = (float)(i / dim) * 0.1f + (float)(i % dim);
+    GV_IVFDiskIndex *idx = ivfdisk_create(dim, &cfg);
+    if (idx && ivfdisk_train(idx, train, 16) != 0) {
+        ivfdisk_destroy(idx);
+        idx = NULL;
+    }
+    return idx;
+}
+
+/** @brief A moved centroid survives a reopen when logging it also triggers a checkpoint. */
+static int test_ivfdisk_moved_head_checkpoint(void)
+{
+    char dir[512], snap[512];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_ivfdisk_moved") == 0, "mkdtemp");
+    GV_IVFDiskIndex *idx = trained_index(dir, 4, 1);
+    ASSERT(idx != NULL && ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "train and save");
+    const float moved[4] = {9.f, 9.1f, 9.2f, 9.3f}, added[4] = {-5.f, -5.1f, -5.2f, -5.3f};
+    uint64_t head = 0;
+    ASSERT(ivfdisk_add_centroid(idx, added, &head) == 0 && head == 4, "add a centroid");
+    ASSERT(ivfdisk_set_centroid(idx, 2, moved) == 0, "move a centroid");
+    ivfdisk_destroy(idx);
+
+    idx = ivfdisk_reload(snap, 4, dir);
+    unlink(snap);
+    ASSERT(idx != NULL && ivfdisk_nlist(idx) == 5, "reload");
+    ASSERT(memcmp(ivfdisk_centroid(idx, 2), moved, sizeof(moved)) == 0, "moved centroid survives");
+    ASSERT(memcmp(ivfdisk_centroid(idx, 4), added, sizeof(added)) == 0, "added centroid survives");
+    ivfdisk_destroy(idx);
+    return 0;
+}
+
+/** @brief A move that failed because the new log could not be made durable is not replayed later. */
+static int test_ivfdisk_failed_move_not_replayed(void)
+{
+#ifndef _WIN32
+    if (geteuid() == 0) return 0;
+    char dir[512], snap[512];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_ivfdisk_nomove") == 0, "mkdtemp");
+    GV_IVFDiskIndex *idx = trained_index(dir, 4, 1u << 20);
+    ASSERT(idx != NULL && ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "train and save");
+    float before[4];
+    const float moved[4] = {9.f, 9.1f, 9.2f, 9.3f};
+    memcpy(before, ivfdisk_centroid(idx, 2), sizeof(before));
+    ASSERT(chmod(dir, 0300) == 0, "make the directory unreadable");
+    int rc = ivfdisk_set_centroid(idx, 2, moved);
+    ASSERT(chmod(dir, 0700) == 0, "restore the directory");
+    ASSERT(rc != 0, "the move fails");
+    ASSERT(memcmp(ivfdisk_centroid(idx, 2), before, sizeof(before)) == 0, "and is not applied");
+    ivfdisk_destroy(idx);
+
+    idx = ivfdisk_reload(snap, 4, dir);
+    unlink(snap);
+    ASSERT(idx != NULL, "reload");
+    ASSERT(memcmp(ivfdisk_centroid(idx, 2), before, sizeof(before)) == 0, "nor replayed");
+    ivfdisk_destroy(idx);
+#endif
+    return 0;
+}
+
 static int test_ivfdisk_update_reopen_latest_wins(void)
 {
     char dir[512];
@@ -1416,6 +1484,8 @@ int main(void)
         { "head checkpoint timer", test_ivfdisk_head_checkpoint_timer },
         { "split reopen reachable", test_ivfdisk_split_reopen_reachable },
         { "head wal torn tail", test_ivfdisk_head_wal_torn_tail },
+        { "moved head checkpoint", test_ivfdisk_moved_head_checkpoint },
+        { "failed move not replayed", test_ivfdisk_failed_move_not_replayed },
         { "update reopen latest wins", test_ivfdisk_update_reopen_latest_wins },
         { "coded recall", test_ivfdisk_coded_recall },
         { "filtered search", test_ivfdisk_filtered },
