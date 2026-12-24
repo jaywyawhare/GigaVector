@@ -28,7 +28,7 @@ class Server:
         self.proc = None
         self.start()
 
-    def start(self, **env):
+    def start(self, tries=5, **env):
         self.env.update(env)
         self.port = free_port()
         full = {"PATH": os.environ.get("PATH", ""), "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
@@ -39,6 +39,8 @@ class Server:
         self.proc = subprocess.Popen([self.binary], env=full, stdout=self.log, stderr=self.log)
         for _ in range(200):
             if self.proc.poll() is not None:
+                if tries > 1 and f"failed to start on 127.0.0.1:{self.port}" in self.logs():
+                    return self.start(tries - 1)
                 raise AssertionError("gvserver exited: " + self.logs())
             try:
                 if self.call("GET", "/livez")[0] == 200:
