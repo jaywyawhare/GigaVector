@@ -431,16 +431,17 @@ static char *build_json_payload(const GV_Event *event) {
     const char *collection = event->collection ? event->collection : "default";
     const char *type_str = event_type_string(event->event_type);
 
-    size_t needed = strlen(type_str) + strlen(collection) + 128;
+    size_t needed = strlen(type_str) + 6 * strlen(collection) + 128;
     char *buf = gv_alloc(needed);
     if (!buf) return NULL;
 
-    snprintf(buf, needed,
-             "{\"event\":\"%s\",\"index\":%zu,\"timestamp\":%llu,\"collection\":\"%s\"}",
+    size_t len = (size_t)snprintf(buf, needed,
+             "{\"event\":\"%s\",\"index\":%zu,\"timestamp\":%llu,\"collection\":\"",
              type_str,
              event->vector_index,
-             (unsigned long long)event->timestamp,
-             collection);
+             (unsigned long long)event->timestamp);
+    len += gv_json_escape(buf + len, needed - len, collection);
+    snprintf(buf + len, needed - len, "\"}");
 
     return buf;
 }

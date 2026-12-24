@@ -2,6 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "admin/webhook.h"
+#include "core/http_client.h"
+#ifndef _WIN32
+#include "core/net_io.h"
+#endif
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -190,6 +194,66 @@ static int test_webhook_stats(void) {
     return 0;
 }
 
+#ifndef _WIN32
+/** @brief Accept one request on @p listen_fd, answer 200 and copy its body to @p body; 0 or -1. */
+static int receive_body(int listen_fd, char *body, size_t cap) {
+    int fd = gv_net_accept_wait(listen_fd, 10000, NULL, NULL);
+    if (fd < 0) return -1;
+    gv_net_set_io_timeout(fd, 10000);
+    char req[4096];
+    size_t len = 0;
+    int rc = -1;
+    while (len < sizeof(req) - 1) {
+        ssize_t n = read(fd, req + len, sizeof(req) - 1 - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+        req[len] = '\0';
+        const char *head = strstr(req, "\r\n\r\n"), *length = strstr(req, "Content-Length: ");
+        if (!head || !length || strlen(head + 4) < strtoul(length + 16, NULL, 10)) continue;
+        snprintf(body, cap, "%s", head + 4);
+        const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        rc = gv_net_write_all(fd, ok, strlen(ok));
+        break;
+    }
+    close(fd);
+    return rc;
+}
+
+static int test_webhook_payload_escaped(void) {
+    if (!gv_http_available()) return 0;
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t addr_len = sizeof(addr);
+    ASSERT(bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(listen_fd, 4) == 0 &&
+           getsockname(listen_fd, (struct sockaddr *)&addr, &addr_len) == 0, "listen on loopback");
+
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)ntohs(addr.sin_port));
+    GV_WebhookConfig config;
+    memset(&config, 0, sizeof(config));
+    config.url = url;
+    config.event_mask = GV_EVENT_INSERT;
+    config.timeout_ms = 10000;
+    config.active = 1;
+    GV_WebhookManager *mgr = webhook_create();
+    ASSERT(mgr != NULL && webhook_register(mgr, "hook", &config) == 0, "webhook registration");
+
+    char body[512] = "";
+    GV_Event event = {.event_type = GV_EVENT_INSERT, .vector_index = 7, .timestamp = 9,
+                      .collection = "a\",\"index\":1,\"x\\\n\x01"};
+    int fired = webhook_fire(mgr, &event), received = receive_body(listen_fd, body, sizeof(body));
+    webhook_destroy(mgr);
+    close(listen_fd);
+    ASSERT(fired == 0 && received == 0, "webhook delivery");
+    ASSERT(strcmp(body, "{\"event\":\"insert\",\"index\":7,\"timestamp\":9,\"collection\":"
+                        "\"a\\\",\\\"index\\\":1,\\\"x\\\\\\n\\u0001\"}") == 0, "collection name escaped");
+    return 0;
+}
+#endif
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -203,6 +267,9 @@ int main(void) {
         {"Testing webhook unsubscribe...", test_webhook_unsubscribe},
         {"Testing webhook event mask filter...", test_webhook_event_mask_filter},
         {"Testing webhook stats...", test_webhook_stats},
+#ifndef _WIN32
+        {"Testing webhook payload escaping...", test_webhook_payload_escaped},
+#endif
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;
