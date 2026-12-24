@@ -21,9 +21,7 @@ class BenchmarkResult:
 
 @dataclass
 class RecallResult:
-    """Recall@k measured against ground-truth, alongside query throughput/latency
-    so the accuracy-vs-speed trade-off (the ann-benchmarks metric) is captured in
-    one run."""
+    """Recall@k against ground truth, with query throughput and latency."""
 
     count: int
     k: int
@@ -45,6 +43,18 @@ def _percentile(sorted_data: list[float], p: float) -> float:
         return sorted_data[lo]
     frac = idx - lo
     return sorted_data[lo] * (1 - frac) + sorted_data[hi] * frac
+
+
+def _summary(latencies: list[float], count: int, total_s: float) -> dict[str, float]:
+    """The throughput and latency fields both result types share."""
+    ordered = sorted(latencies)
+    return {
+        "qps": count / total_s if total_s > 0 else 0.0,
+        "p50_ms": _percentile(ordered, 50),
+        "p95_ms": _percentile(ordered, 95),
+        "p99_ms": _percentile(ordered, 99),
+        "mean_ms": sum(ordered) / len(ordered) if ordered else 0.0,
+    }
 
 
 class Benchmark:
@@ -69,16 +79,11 @@ class Benchmark:
         total = time.perf_counter() - t_start
 
         count = len(latencies)
-        latencies.sort()
         return BenchmarkResult(
             operation="insert",
             count=count,
             total_time_s=total,
-            qps=count / total if total > 0 else 0.0,
-            p50_ms=_percentile(latencies, 50),
-            p95_ms=_percentile(latencies, 95),
-            p99_ms=_percentile(latencies, 99),
-            mean_ms=sum(latencies) / count if count > 0 else 0.0,
+            **_summary(latencies, count, total),
         )
 
     def run_search(
@@ -100,16 +105,11 @@ class Benchmark:
         total = time.perf_counter() - t_start
 
         count = len(latencies)
-        latencies.sort()
         return BenchmarkResult(
             operation="search",
             count=count,
             total_time_s=total,
-            qps=count / total if total > 0 else 0.0,
-            p50_ms=_percentile(latencies, 50),
-            p95_ms=_percentile(latencies, 95),
-            p99_ms=_percentile(latencies, 99),
-            mean_ms=sum(latencies) / count if count > 0 else 0.0,
+            **_summary(latencies, count, total),
         )
 
     def run_batch_search(
@@ -130,16 +130,11 @@ class Benchmark:
         total = time.perf_counter() - t_start
 
         count = len(queries)
-        latencies.sort()
         return BenchmarkResult(
             operation="batch_search",
             count=count,
             total_time_s=total,
-            qps=count / total if total > 0 else 0.0,
-            p50_ms=_percentile(latencies, 50),
-            p95_ms=_percentile(latencies, 95),
-            p99_ms=_percentile(latencies, 99),
-            mean_ms=sum(latencies) / len(latencies) if latencies else 0.0,
+            **_summary(latencies, count, total),
         )
 
     def run_recall(
@@ -151,8 +146,7 @@ class Benchmark:
     ) -> RecallResult:
         """Measure recall@k against caller-supplied ground truth (e.g. computed
         with an exact FLAT index). recall@k = mean over queries of
-        |returned_ids ∩ true_ids| / k. Also records query latency/QPS so the
-        accuracy-vs-throughput trade-off is visible in a single run.
+        |returned_ids ∩ true_ids| / k. Also records query latency and QPS.
         """
         if len(queries) != len(ground_truth):
             raise ValueError("queries and ground_truth must be the same length")
@@ -172,16 +166,11 @@ class Benchmark:
         total = time.perf_counter() - t_start
 
         count = len(queries)
-        latencies.sort()
         return RecallResult(
             count=count,
             k=k,
             recall_at_k=hits / denom if denom > 0 else 0.0,
-            qps=count / total if total > 0 else 0.0,
-            p50_ms=_percentile(latencies, 50),
-            p95_ms=_percentile(latencies, 95),
-            p99_ms=_percentile(latencies, 99),
-            mean_ms=sum(latencies) / count if count > 0 else 0.0,
+            **_summary(latencies, count, total),
         )
 
     def report_recall(self, result: RecallResult) -> str:

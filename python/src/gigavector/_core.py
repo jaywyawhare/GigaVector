@@ -5,15 +5,117 @@ import re
 import threading
 import warnings
 import weakref
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 from enum import IntEnum
-from types import TracebackType
-from typing import Any, Callable, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, TypeVar
 
+from . import _columns
+from ._errors import GigaVectorError, _reason
 from ._ffi import ffi, lib
+from ._graph import GraphAlgorithms, GraphPath, GraphView, _take_path
 from .retry import GRAPH_RETRY, NETWORK_RETRY, RetryPolicy, VECTOR_RETRY, call_with_retry
 
 CData = Any
+_Self = TypeVar("_Self")
+
+_ID_KEY = "chunk_id"
+_BATCH_REASONS = {
+    -1: "malformed (missing or wrong-sized vector, empty id, or text holding a NUL character)",
+    -2: "the vector holds NaN or infinity",
+    -3: "a resource limit (max vectors or memory) is reached",
+    -4: "the index or the write-ahead log refused the row",
+    -5: "the id is already in use",
+}
+
+
+class DatabaseOpenError(GigaVectorError):
+    """A database could not be opened."""
+
+
+class InvalidRowError(GigaVectorError, ValueError):
+    """A row the database will never accept, such as one holding NaN."""
+
+    retryable = False
+
+
+class DuplicateIdError(InvalidRowError):
+    """An insert named an id that is already in use; ``upsert`` replaces the row instead."""
+
+
+class BatchError(GigaVectorError):
+    """Some rows of a batch were refused; the others were added.
+
+    Attributes:
+        indices: Slot of each row, or None where it was refused.
+        statuses: 0 for each added row, else the negative code of its refusal.
+    """
+
+    retryable = False
+
+    def __init__(self, indices: list[int | None], statuses: list[int]) -> None:
+        self.indices = indices
+        self.statuses = statuses
+        bad = [i for i, s in enumerate(statuses) if s != 0]
+        super().__init__(f"{len(bad)} of {len(statuses)} rows were refused; "
+                         f"row {bad[0]}: {_BATCH_REASONS.get(statuses[bad[0]], 'unknown reason')}")
+
+
+class ImportReport(int):
+    """Outcome of a file import; compares equal to 0, the value earlier versions returned."""
+
+    imported: int
+    skipped: int
+    errors: int
+
+    @classmethod
+    def _of(cls, report: CData) -> "ImportReport":
+        self = cls(0)
+        self.imported, self.skipped, self.errors = int(report.imported), int(report.skipped), int(report.errors)
+        return self
+
+    def __repr__(self) -> str:
+        return f"ImportReport(imported={self.imported}, skipped={self.skipped}, errors={self.errors})"
+
+
+def _row_error(status: int) -> GigaVectorError:
+    """The exception for one row refused with ``status``."""
+    kind = {-1: InvalidRowError, -2: InvalidRowError, -5: DuplicateIdError}.get(status, GigaVectorError)
+    text = _BATCH_REASONS.get(status, "insert failed")
+    return kind(_reason(text) if status in (-3, -4) else text)
+
+
+class _Closeable:
+    """Context manager that calls ``close`` on exit."""
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+    def __enter__(self: _Self) -> _Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+class _AutoClose:
+    """Calls ``close`` when the object is collected."""
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def _pairs(metadata: Any, keepalive: list) -> tuple[CData, CData, int]:
+    """Metadata as parallel C key and value arrays."""
+    if not metadata:
+        return ffi.NULL, ffi.NULL, 0
+    keys = ffi.new("const char *[]", [_cstr(str(k), keepalive) for k in metadata])
+    values = ffi.new("const char *[]", [_cstr(_metadata_value(v), keepalive) for v in metadata.values()])
+    keepalive.extend((keys, values))
+    return keys, values, len(metadata)
 
 
 def _cstr(s: str | bytes | None, keepalive: list) -> CData:
@@ -28,6 +130,20 @@ def _cstr(s: str | bytes | None, keepalive: list) -> CData:
     p = ffi.new("char[]", b)
     keepalive.append(p)
     return p
+
+
+def _str(ptr: CData, default: Any = "") -> Any:
+    """Decode a C string, or return ``default`` for NULL."""
+    return ffi.string(ptr).decode() if ptr != ffi.NULL else default
+
+
+def build_features() -> frozenset[str]:
+    """Optional parts compiled into the loaded library.
+
+    ``curl`` serves S3, LLM and embedding providers, webhooks and SSO; ``openssl`` serves TLS, encrypted
+    backups and token checks; ``microhttpd`` serves the REST ``Server``; also ``zlib`` and ``rdkafka``.
+    """
+    return frozenset(ffi.string(lib.gv_build_features()).decode().split())
 
 
 def allocator_stats() -> dict:
@@ -105,6 +221,36 @@ class SearchHit:
     vector: Vector
     id: int = -1
 
+    @property
+    def point_id(self) -> str | None:
+        """The row's string id, or None when it was added without one (``id`` is its slot)."""
+        return self.vector.metadata.get(_ID_KEY)
+
+
+@dataclass(frozen=True)
+class Record:
+    """One stored row. ``metadata`` includes the id under ``"chunk_id"``, where it is kept."""
+
+    id: str | None
+    vector: list[float]
+    metadata: dict[str, str]
+    index: int
+
+
+@dataclass(frozen=True)
+class TextHit:
+    """One row found by text or hybrid search; higher scores are better.
+
+    Hybrid search also sets ``vector_score`` and ``text_score`` for the sides that found the row.
+    """
+
+    index: int
+    id: str | None
+    score: float
+    metadata: dict[str, str]
+    vector_score: float | None = None
+    text_score: float | None = None
+
 
 @dataclass(frozen=True)
 class DBStats:
@@ -162,12 +308,12 @@ class IVFFlatConfig:
 
 @dataclass
 class IVFDiskConfig:
-    nlist: int = 64
-    nprobe: int = 4
-    train_iters: int = 15
-    cache_size_mb: int = 64
+    nlist: int = 0
+    nprobe: int = 0
+    train_iters: int = 10
+    cache_size_mb: int = 256
     sector_size: int = 4096
-    max_list_bytes: int = 64 * 1024 * 1024
+    max_list_bytes: int = 2 * 1024 * 1024
     head_wal_checkpoint_bytes: int = 10 * 1024 * 1024
     head_checkpoint_interval_sec: int = 300
     head_ratio: float = 0.2
@@ -252,8 +398,8 @@ def _metadata_to_dict(meta_ptr: CData) -> dict[str, str]:
     cur = meta_ptr
     while cur != ffi.NULL:
         try:
-            key = ffi.string(cur.key).decode("utf-8") if cur.key != ffi.NULL else ""
-            value = ffi.string(cur.value).decode("utf-8") if cur.value != ffi.NULL else ""
+            key = _str(cur.key)
+            value = _str(cur.value)
             if key:
                 out[key] = value
         except (UnicodeDecodeError, AttributeError):
@@ -384,11 +530,38 @@ def _copy_sparse_vector(sv_ptr: CData, dim: int) -> Vector:
     return Vector(data=data, metadata=metadata)
 
 
-class Database:
+def _struct(ctype: str, config: Any, names: Mapping[str, str] | None = None, **replaced: Any) -> CData:
+    """A C config from the dataclass ``config``; ``names`` maps fields the C struct spells differently."""
+    values = {f.name: bool(getattr(config, f.name)) if f.type == "bool" else getattr(config, f.name)
+              for f in fields(config)}
+    values.update(replaced)
+    return ffi.new(ctype, {(names or {}).get(name, name): value for name, value in values.items()})
+
+
+_ROWLESS = frozenset({IndexType.IVFPQ, IndexType.IVFFLAT, IndexType.IVFSQ8, IndexType.IVFTURBOQUANT,
+                      IndexType.PQ, IndexType.SPARSE})
+
+
+def _text_options(prefix: str, fuzzy: int | str) -> CData:
+    """GV_TextSearchOptions for the ``prefix`` and ``fuzzy`` arguments of a text search."""
+    modes = ("off", "last", "star")
+    if prefix not in modes:
+        raise ValueError("prefix must be 'off', 'last' or 'star'")
+    if fuzzy not in (0, 1, 2, "auto"):
+        raise ValueError("fuzzy must be 0, 1, 2 or 'auto'")
+    opts = ffi.new("GV_TextSearchOptions *")
+    lib.text_search_options_init(opts)
+    opts.prefix = modes.index(prefix)
+    opts.fuzzy = -1 if fuzzy == "auto" else fuzzy
+    return opts
+
+
+class Database(_Closeable):
     """GigaVector database for storing and querying high-dimensional vectors."""
 
     _db: CData
     dimension: int
+    path: str | None = None
     _closed: bool
     _owned: bool
     _retry_policy: RetryPolicy
@@ -407,6 +580,7 @@ class Database:
         self._owned = owned
         self._use_cv = threading.Condition()
         self._in_flight = 0
+        self._dependents: weakref.WeakSet[Any] = weakref.WeakSet()
         self._tls = threading.local()
         self._retry_policy = retry_policy if retry_policy is not None else VECTOR_RETRY
 
@@ -437,125 +611,59 @@ class Database:
             ivfturboquant_config: Optional IVF-TurboQuant configuration. Only used when index is IVFTURBOQUANT.
             pq_config: Optional PQ configuration. Only used when index is PQ.
             lsh_config: Optional LSH configuration. Only used when index is LSH.
+            retry_policy: Retries for inserts that fail for a passing reason. Defaults to two.
 
         Returns:
             Database instance
+
+        Raises:
+            DatabaseOpenError: With the reason, such as a dimension mismatch, a damaged file, or a
+                database that is already open.
         """
         c_path = path.encode("utf-8") if path is not None else ffi.NULL
 
         if hnsw_config is not None and index == IndexType.HNSW:
-            config = ffi.new("GV_HNSWConfig *", {
-                "M": hnsw_config.M,
-                "efConstruction": hnsw_config.ef_construction,
-                "efSearch": hnsw_config.ef_search,
-                "maxLevel": hnsw_config.max_level,
-                "use_binary_quant": 1 if hnsw_config.use_binary_quant else 0,
-                "quant_rerank": hnsw_config.quant_rerank,
-                "use_acorn": 1 if hnsw_config.use_acorn else 0,
-                "acorn_hops": hnsw_config.acorn_hops,
-                "distance_type": int(hnsw_config.distance_type),
-            })
+            config = _struct("GV_HNSWConfig *", hnsw_config, {
+                "ef_construction": "efConstruction", "ef_search": "efSearch", "max_level": "maxLevel"})
             db = lib.gv_db_open_with_hnsw_config(c_path, dimension, int(index), config)
         elif ivfpq_config is not None and index == IndexType.IVFPQ:
-            sq_cfg = ivfpq_config.scalar_quant_config or ScalarQuantConfig()
-            sq_config = ffi.new("GV_ScalarQuantConfig *", {
-                "bits": sq_cfg.bits,
-                "per_dimension": 1 if sq_cfg.per_dimension else 0
-            })
-            config = ffi.new("GV_IVFPQConfig *", {
-                "nlist": ivfpq_config.nlist,
-                "m": ivfpq_config.m,
-                "nbits": ivfpq_config.nbits,
-                "nprobe": ivfpq_config.nprobe,
-                "train_iters": ivfpq_config.train_iters,
-                "default_rerank": ivfpq_config.default_rerank,
-                "use_cosine": 1 if ivfpq_config.use_cosine else 0,
-                "use_scalar_quant": 1 if ivfpq_config.use_scalar_quant else 0,
-                "scalar_quant_config": sq_config[0],
-                "oversampling_factor": ivfpq_config.oversampling_factor,
-                "use_opq": 1 if ivfpq_config.use_opq else 0,
-            })
+            sq_config = _struct("GV_ScalarQuantConfig *", ivfpq_config.scalar_quant_config or ScalarQuantConfig())
+            config = _struct("GV_IVFPQConfig *", ivfpq_config, scalar_quant_config=sq_config[0])
             db = lib.gv_db_open_with_ivfpq_config(c_path, dimension, int(index), config)
         elif ivfflat_config is not None and index == IndexType.IVFFLAT:
-            config = ffi.new("GV_IVFFlatConfig *", {
-                "nlist": ivfflat_config.nlist,
-                "nprobe": ivfflat_config.nprobe,
-                "train_iters": ivfflat_config.train_iters,
-                "use_cosine": 1 if ivfflat_config.use_cosine else 0,
-            })
+            config = _struct("GV_IVFFlatConfig *", ivfflat_config)
             db = lib.gv_db_open_with_ivfflat_config(c_path, dimension, int(index), config)
         elif ivfdisk_config is not None and index == IndexType.IVFDISK:
             if path is None:
                 raise ValueError("IVFDisk requires a filesystem path")
             data_dir = ffi.new("char[]", (path + ".ivfdisk").encode("utf-8"))
-            config = ffi.new("GV_IVFDiskConfig *", {
-                "nlist": ivfdisk_config.nlist,
-                "nprobe": ivfdisk_config.nprobe,
-                "train_iters": ivfdisk_config.train_iters,
-                "cache_size_mb": ivfdisk_config.cache_size_mb,
-                "sector_size": ivfdisk_config.sector_size,
-                "max_list_bytes": ivfdisk_config.max_list_bytes,
-                "head_wal_checkpoint_bytes": ivfdisk_config.head_wal_checkpoint_bytes,
-                "head_checkpoint_interval_sec": ivfdisk_config.head_checkpoint_interval_sec,
-                "head_ratio": ivfdisk_config.head_ratio,
-                "border_ratio": ivfdisk_config.border_ratio,
-                "use_hnsw_head": 1 if ivfdisk_config.use_hnsw_head else 0,
-                "use_sq8": 1 if ivfdisk_config.use_sq8 else 0,
-                "data_dir": data_dir,
-            })
+            config = _struct("GV_IVFDiskConfig *", ivfdisk_config, data_dir=data_dir)
             db = lib.gv_db_open_with_ivfdisk_config(c_path, dimension, int(index), config)
         elif index == IndexType.IVFDISK and path is not None:
             db = lib.gv_db_open(c_path, dimension, int(index))
         elif ivfsq8_config is not None and index == IndexType.IVFSQ8:
-            config = ffi.new("GV_IVFSQ8Config *", {
-                "nlist": ivfsq8_config.nlist,
-                "nprobe": ivfsq8_config.nprobe,
-                "train_iters": ivfsq8_config.train_iters,
-                "use_cosine": 1 if ivfsq8_config.use_cosine else 0,
-                "per_dimension": 1 if ivfsq8_config.per_dimension else 0,
-                "default_rerank": ivfsq8_config.default_rerank,
-            })
+            config = _struct("GV_IVFSQ8Config *", ivfsq8_config)
             db = lib.gv_db_open_with_ivfsq8_config(c_path, dimension, int(index), config)
         elif ivfturboquant_config is not None and index == IndexType.IVFTURBOQUANT:
             turbo = ivfturboquant_config.turbo or TurboQuantConfig()
             projections = turbo.projections if turbo.projections > 0 else max(dimension // 4, 2)
-            turbo_cfg = ffi.new("GV_TurboQuantConfig *", {
-                "bits": turbo.bits,
-                "projections": projections,
-                "seed": turbo.seed,
-                "use_qjl": 1 if turbo.use_qjl else 0,
-                "rotation": int(turbo.rotation),
-            })
-            config = ffi.new("GV_IVFTurboQuantConfig *", {
-                "nlist": ivfturboquant_config.nlist,
-                "nprobe": ivfturboquant_config.nprobe,
-                "train_iters": ivfturboquant_config.train_iters,
-                "use_cosine": 1 if ivfturboquant_config.use_cosine else 0,
-                "default_rerank": ivfturboquant_config.default_rerank,
-                "turbo": turbo_cfg[0],
-            })
+            turbo_cfg = _struct("GV_TurboQuantConfig *", turbo, projections=projections)
+            config = _struct("GV_IVFTurboQuantConfig *", ivfturboquant_config, turbo=turbo_cfg[0])
             db = lib.gv_db_open_with_ivfturboquant_config(c_path, dimension, int(index), config)
         elif pq_config is not None and index == IndexType.PQ:
-            config = ffi.new("GV_PQConfig *", {
-                "m": pq_config.m,
-                "nbits": pq_config.nbits,
-                "train_iters": pq_config.train_iters,
-            })
+            config = _struct("GV_PQConfig *", pq_config)
             db = lib.gv_db_open_with_pq_config(c_path, dimension, int(index), config)
         elif lsh_config is not None and index == IndexType.LSH:
-            config = ffi.new("GV_LSHConfig *", {
-                "num_tables": lsh_config.num_tables,
-                "num_hash_bits": lsh_config.num_hash_bits,
-                "seed": lsh_config.seed,
-                "bucket_width": lsh_config.bucket_width,
-            })
+            config = _struct("GV_LSHConfig *", lsh_config)
             db = lib.gv_db_open_with_lsh_config(c_path, dimension, int(index), config)
         else:
             db = lib.gv_db_open(c_path, dimension, int(index))
         
         if db == ffi.NULL:
-            raise RuntimeError("gv_db_open failed")
-        return cls(db, int(lib.gv_database_dimension(db)) or dimension)
+            raise DatabaseOpenError(_reason(f"cannot open {path or 'an in-memory database'}"))
+        self = cls(db, int(lib.gv_database_dimension(db)) or dimension, retry_policy)
+        self.path = path
+        return self
 
     @classmethod
     def open_auto(cls, path: str | None, dimension: int,
@@ -574,7 +682,7 @@ class Database:
         Returns:
             Database instance with automatically selected index type.
         """
-        index = _choose_index_type(dimension, expected_count)
+        index = suggest_index(dimension, expected_count or 0)
         return cls.open(path, dimension, index=index,
                         hnsw_config=hnsw_config, ivfpq_config=ivfpq_config)
 
@@ -598,7 +706,7 @@ class Database:
         c_path = path.encode("utf-8")
         db = lib.gv_db_open_mmap(c_path, dimension, int(index))
         if db == ffi.NULL:
-            raise RuntimeError("gv_db_open_mmap failed")
+            raise DatabaseOpenError(_reason(f"cannot map {path}"))
         return cls(db, int(lib.gv_database_dimension(db)) or dimension)
 
     def close(self) -> None:
@@ -613,6 +721,8 @@ class Database:
             self._closed = True
             while self._in_flight > own:
                 cv.wait()
+            for dependent in list(self._dependents):
+                dependent.close()
             handle, self._db = self._db, ffi.NULL
         if self._owned and handle is not None and handle != ffi.NULL:
             lib.gv_db_close(handle)
@@ -885,30 +995,15 @@ class Database:
             "deleted_ratio": stats.deleted_ratio,
         }
 
-        if stats.insert_latency.buckets != ffi.NULL and stats.insert_latency.bucket_count > 0:
-            buckets = []
-            for i in range(stats.insert_latency.bucket_count):
-                buckets.append({
-                    "count": stats.insert_latency.buckets[i],
-                    "boundary_us": stats.insert_latency.bucket_boundaries[i],
-                })
-            result["insert_latency"] = {
-                "buckets": buckets,
-                "total_samples": stats.insert_latency.total_samples,
-                "sum_latency_us": stats.insert_latency.sum_latency_us,
-            }
-
-        if stats.search_latency.buckets != ffi.NULL and stats.search_latency.bucket_count > 0:
-            buckets = []
-            for i in range(stats.search_latency.bucket_count):
-                buckets.append({
-                    "count": stats.search_latency.buckets[i],
-                    "boundary_us": stats.search_latency.bucket_boundaries[i],
-                })
-            result["search_latency"] = {
-                "buckets": buckets,
-                "total_samples": stats.search_latency.total_samples,
-                "sum_latency_us": stats.search_latency.sum_latency_us,
+        for name in ("insert_latency", "search_latency"):
+            hist = getattr(stats, name)
+            if hist.buckets == ffi.NULL or hist.bucket_count == 0:
+                continue
+            result[name] = {
+                "buckets": [{"count": hist.buckets[i], "boundary_us": hist.bucket_boundaries[i]}
+                            for i in range(hist.bucket_count)],
+                "total_samples": hist.total_samples,
+                "sum_latency_us": hist.sum_latency_us,
             }
 
         lib.gv_db_free_detailed_stats(stats)
@@ -934,104 +1029,152 @@ class Database:
             raise ValueError("recall must be between 0.0 and 1.0")
         lib.gv_db_record_recall(self._db, float(recall))
 
-    def __enter__(self) -> Database:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        self.close()
-
     def _check_dimension(self, vec: Sequence[float]) -> None:
         if len(vec) != self.dimension:
             raise ValueError(f"expected vector of dim {self.dimension}, got {len(vec)}")
 
-    def add_vector(self, vector: Sequence[float], metadata: dict[str, str] | None = None) -> None:
-        """Add a vector to the database with optional metadata.
+    def add_vector(self, vector: Sequence[float], metadata: dict[str, Any] | None = None,
+                   id: str | None = None) -> int:
+        """Add a vector and return its slot.
 
         Args:
             vector: Vector data as a sequence of floats.
-            metadata: Optional dictionary of key-value metadata pairs.
-                Supports multiple entries; all entries are persisted via WAL when enabled.
+            metadata: Optional key-value pairs. Values are stored as text.
+            id: Optional string id. Use it with ``get``, ``upsert`` and ``delete``; search hits
+                carry it as ``point_id``. Unlike a slot, it survives compaction.
 
         Raises:
-            ValueError: If vector dimension doesn't match database dimension.
-            RuntimeError: If insertion fails after retries.
+            ValueError: If the dimension is wrong or the vector holds NaN or infinity.
+            DuplicateIdError: If the id is already in use.
+            GigaVectorError: If insertion fails after retries.
         """
-        call_with_retry(
-            lambda: self._add_vector_once(vector, metadata),
-            self._retry_policy,
-            operation="add_vector",
-        )
+        return self._put(vector, metadata, id, lib.GV_ID_INSERT, "add_vector")
 
-    def _add_vector_once(self, vector: Sequence[float], metadata: dict[str, str] | None) -> None:
+    def _put(self, vector: Sequence[float], metadata: dict[str, Any] | None, id: str | None, mode: int,
+             operation: str) -> int:
+        """Insert or replace one row, retrying passing failures; returns its slot."""
         self._check_dimension(vector)
+        if id is not None and not isinstance(id, str):
+            raise TypeError("id must be a string")
+        keep: list[Any] = []
         buf = _as_float_buffer(vector)
-        
-        if not metadata:
-            rc = lib.gv_db_add_vector(self._db, buf, self.dimension)
-            if rc != 0:
-                raise RuntimeError("gv_db_add_vector failed")
-            return
-        
-        metadata_items = list(metadata.items())
-        if len(metadata_items) == 1:
-            k, v = metadata_items[0]
-            rc = lib.gv_db_add_vector_with_metadata(self._db, buf, self.dimension, k.encode(), _metadata_value(v))
-            if rc != 0:
-                raise RuntimeError("gv_db_add_vector_with_metadata failed")
-            return
-        
-        key_cdatas = [ffi.new("char[]", k.encode()) for k, _ in metadata_items]
-        val_cdatas = [ffi.new("char[]", _metadata_value(v)) for _, v in metadata_items]
-        keys_c = ffi.new("const char * []", key_cdatas)
-        vals_c = ffi.new("const char * []", val_cdatas)
-        rc = lib.gv_db_add_vector_with_rich_metadata(
-            self._db, buf, self.dimension, keys_c, vals_c, len(metadata_items)
-        )
-        if rc != 0:
-            raise RuntimeError("gv_db_add_vector_with_rich_metadata failed")
+        keys, values, count = _pairs(metadata, keep)
+        item = ffi.new("GV_BatchItem *", {
+            "data": buf, "dimension": self.dimension, "keys": keys, "values": values, "n_meta": count})
+        ids = ffi.new("const char *[]", [_cstr(id, keep)])
+        slot, status = ffi.new("size_t *"), ffi.new("int *")
 
-    def add_vectors(self, vectors: Iterable[Sequence[float]]) -> None:
-        """Add multiple vectors to the database in batch.
+        def once() -> int:
+            lib.gv_last_error_clear()
+            if lib.db_add_vectors_by_id(self._db, item, ids, mode, 1, slot, status) == 1:
+                return int(slot[0])
+            if status[0] != 0:
+                raise _row_error(status[0])
+            error = GigaVectorError(_reason("the write could not be made durable"))
+            error.retryable = False
+            raise error
+
+        return call_with_retry(once, self._retry_policy, operation=operation)
+
+    def add_vectors(self, vectors: Iterable[Sequence[float]], metadata: Any = None,
+                    ids: Sequence[str | None] | None = None) -> list[int]:
+        """Add many vectors in one call and return their slots.
 
         Args:
-            vectors: Iterable of vectors, each must match the database dimension.
+            vectors: A 2-D numpy array, or an iterable of vectors.
+            metadata: One dict per vector, or a dict of columns, each with one value per vector.
+                Columns are the fast form: numpy arrays and lists are read without a Python loop per row.
+                None, and NaN in a float column, leave the pair out.
+            ids: Optional string ids, one per vector; None adds that row without one.
 
         Raises:
-            ValueError: If any vector has incorrect dimension.
-            RuntimeError: If insertion fails after retries.
+            ValueError: If a vector has the wrong dimension or holds NaN or infinity (nothing is added).
+            BatchError: If rows were refused for another reason, such as an id in use; the rest are added.
         """
-        call_with_retry(
-            lambda: self._add_vectors_once(vectors),
-            self._retry_policy,
-            operation="add_vectors",
-        )
+        return self._put_many(vectors, metadata, ids, lib.GV_ID_INSERT)
 
-    def _add_vectors_once(self, vectors: Iterable[Sequence[float]]) -> None:
-        if _np is not None and hasattr(vectors, "shape"):
-            arr = _np.ascontiguousarray(vectors, dtype=_np.float32)
-            if arr.ndim != 2 or arr.shape[1] != self.dimension:
-                raise ValueError("all vectors must have the configured dimension")
-            count = int(arr.shape[0])
-            buf = ffi.from_buffer("float[]", arr)
-        else:
-            data = [item for vec in vectors for item in vec]
-            count = len(data) // self.dimension if self.dimension else 0
-            if count * self.dimension != len(data):
-                raise ValueError("all vectors must have the configured dimension")
-            buf = ffi.new("float[]", data)
-        rc = lib.gv_db_add_vectors(self._db, buf, count, self.dimension)
-        if rc != 0:
-            raise RuntimeError("gv_db_add_vectors failed")
+    def upsert_vectors(self, ids: Sequence[str], vectors: Iterable[Sequence[float]],
+                       metadata: Any = None) -> list[int]:
+        """Insert or replace many rows by id; arguments as for ``add_vectors``."""
+        return self._put_many(vectors, metadata, ids, lib.GV_ID_UPSERT)
+
+    def _put_many(self, vectors: Iterable[Sequence[float]], metadata: Any, ids: Any, mode: int) -> list[int]:
+        """Columnar insert behind add_vectors and upsert_vectors."""
+        columns = metadata or {}
+        if metadata is not None and not isinstance(metadata, Mapping):
+            rows = [m or {} for m in metadata]
+            columns = {k: [m.get(k) for m in rows] for k in dict.fromkeys(k for m in rows for k in m)}
+            for name in columns:
+                columns[name] = [None if v is None else _metadata_value(v) for v in columns[name]]
+            if rows and not columns:
+                columns = {}
+        keep, schema, batch, count = _columns.batch(vectors, self.dimension, ids, columns)
+        if metadata is not None and not isinstance(metadata, Mapping) and len(rows) != count:
+            raise ValueError("metadata must have one entry per vector")
+        if count == 0:
+            return []
+        if not _columns.finite(keep.matrix):
+            raise InvalidRowError("vectors must not hold NaN or infinity; nothing was added")
+        return self._add_batch(schema, batch, b"", _columns.ID_COLUMN if ids is not None else None, mode)
+
+    def _add_batch(self, schema: CData, batch: CData, vector_column: bytes, id_column: bytes | None,
+                   mode: int) -> list[int]:
+        """Hand one record batch to C; raises BatchError unless every row was added."""
+        count = int(batch.length)
+        slots, statuses = ffi.new("size_t[]", count or 1), ffi.new("int[]", count or 1)
+        lib.gv_last_error_clear()
+        added = lib.db_add_arrow(self._db, schema, batch, vector_column,
+                                 ffi.NULL if id_column is None else id_column, mode, slots, statuses)
+        if added < 0:
+            raise GigaVectorError(_reason("adding the batch failed"))
+        out = ffi.unpack(slots, count) if count else []
+        if added != count:
+            codes = ffi.unpack(statuses, count)
+            raise BatchError([s if c == 0 else None for s, c in zip(out, codes)], codes)
+        return out
+
+    def add_table(self, table: Any, vector_column: str = "vector", id_column: str | None = None,
+                  upsert: bool = False) -> int:
+        """Add every row of a table, thousands per call, without a Python loop per row.
+
+        Args:
+            table: An object that exports Arrow data (a pyarrow or polars table, a duckdb result, a
+                pandas DataFrame with pyarrow installed), or a dict of columns.
+            vector_column: Column of vectors: lists of float32 or float64, or a 2-D numpy array in a dict.
+            id_column: Column of ids. Defaults to ``"id"`` when there is one.
+            upsert: Replace rows whose id is in use instead of refusing the new ones.
+
+        Every other column becomes metadata under its own name; nulls are left out.
+
+        Returns:
+            Number of rows added.
+
+        Raises:
+            GigaVectorError: If a column has a type that cannot be stored; it is named in the message.
+            BatchError: If rows of a record batch were refused; the rest of that batch and the
+                batches before it are added.
+        """
+        mode = lib.GV_ID_UPSERT if upsert else lib.GV_ID_INSERT
+        if isinstance(table, Mapping):
+            columns = dict(table)
+            if vector_column not in columns:
+                raise ValueError(f"no column {vector_column!r}")
+            vectors = columns.pop(vector_column)
+            ids = columns.pop(id_column if id_column is not None else "id", None)
+            if id_column is not None and ids is None:
+                raise ValueError(f"no column {id_column!r}")
+            return len(self._put_many(vectors, columns, ids, mode))
+        total = 0
+        for schema, batch in _columns.arrow_batches(table):
+            ids = id_column if id_column is not None or "id" not in _columns.column_names(schema) else "id"
+            total += len(self._add_batch(schema, batch, vector_column.encode(), ids.encode() if ids else None, mode))
+        return total
 
     def add_vectors_batch(
         self,
         vectors: Sequence[Sequence[float]],
         metadata: Sequence[dict[str, str] | None] | None = None,
+        ids: Sequence[str | None] | None = None,
     ) -> list[tuple[int | None, int]]:
         """Insert vectors with per-item metadata, reporting each item's outcome.
 
@@ -1041,20 +1184,23 @@ class Database:
         Args:
             vectors: Vectors to insert.
             metadata: Optional per-vector metadata dicts, parallel to ``vectors``.
+            ids: Optional string ids, parallel to ``vectors``.
 
         Returns:
             One ``(index, status)`` per vector: ``index`` is the assigned slot, or
             None when ``status`` is non-zero (-1 invalid, -2 non-finite,
-            -3 resource limit, -4 insert or WAL failure).
+            -3 resource limit, -4 insert or WAL failure, -5 id in use).
 
         Raises:
-            ValueError: If ``metadata`` is not parallel to ``vectors``.
-            RuntimeError: On a fatal error (e.g. the batch WAL fsync failed).
+            ValueError: If ``metadata`` or ``ids`` is not parallel to ``vectors``.
+            GigaVectorError: On a fatal error (e.g. the batch WAL fsync failed).
         """
         vectors = list(vectors)
         n = len(vectors)
         if metadata is not None and len(metadata) != n:
             raise ValueError("metadata must have one entry per vector")
+        if ids is not None and len(ids) != n:
+            raise ValueError("ids must have one entry per vector")
         if n == 0:
             return []
         items = ffi.new("GV_BatchItem[]", n)
@@ -1064,80 +1210,115 @@ class Database:
             keep.append(buf)
             items[i].data = buf
             items[i].dimension = len(buf)
-            meta = metadata[i] if metadata is not None else None
-            if meta:
-                pairs = list(meta.items())
-                key_cdatas = [ffi.new("char[]", str(k).encode()) for k, _ in pairs]
-                val_cdatas = [ffi.new("char[]", _metadata_value(v)) for _, v in pairs]
-                keys_c = ffi.new("const char * []", key_cdatas)
-                vals_c = ffi.new("const char * []", val_cdatas)
-                keep.extend((key_cdatas, val_cdatas, keys_c, vals_c))
-                items[i].keys = keys_c
-                items[i].values = vals_c
-                items[i].n_meta = len(pairs)
+            items[i].keys, items[i].values, items[i].n_meta = _pairs(metadata[i] if metadata else None, keep)
+        c_ids = ffi.new("const char *[]", [_cstr(i, keep) for i in ids] if ids is not None else n)
         out_indices = ffi.new("size_t[]", n)
         out_status = ffi.new("int[]", n)
-        rc = lib.gv_db_add_vectors_ex(self._db, items, n, out_indices, out_status)
+        lib.gv_last_error_clear()
+        rc = lib.db_add_vectors_by_id(self._db, items, c_ids, lib.GV_ID_INSERT, n, out_indices, out_status)
         if rc < 0:
-            raise RuntimeError("gv_db_add_vectors_ex failed")
+            raise GigaVectorError(_reason("adding the batch failed"))
         return [
             (int(out_indices[i]) if out_status[i] == 0 else None, int(out_status[i]))
             for i in range(n)
         ]
 
-    def delete_vector(self, vector_index: int) -> None:
-        """Delete a vector from the database by its index (insertion order).
-
-        Args:
-            vector_index: Index of the vector to delete (0-based insertion order).
+    def get(self, key: str | int) -> Record | None:
+        """Read one row by string id or slot; None when there is no such live row.
 
         Raises:
-            RuntimeError: If deletion fails.
+            GigaVectorError: If the index type keeps no rows to read back (IVFPQ, IVFFLAT, IVFSQ8,
+                IVFTURBOQUANT, PQ and SPARSE).
         """
-        rc = lib.gv_db_delete_vector_by_index(self._db, vector_index)
+        out = ffi.new("float[]", self.dimension)
+        meta = ffi.new("GV_Metadata **")
+        slot = ffi.new("size_t *", key if isinstance(key, int) else 0)
+        if isinstance(key, int):
+            rc = lib.db_get_vector_copy(self._db, key, out, self.dimension, meta)
+            if rc == -1 and key < self.count:
+                rc = -4
+        else:
+            rc = lib.db_get_by_id(self._db, key.encode(), out, self.dimension, meta, slot)
+        if rc == -4:
+            raise GigaVectorError("this index type keeps no rows to read back; use HNSW, FLAT, IVFDISK, "
+                                  "DISKANN, RABITQ, LSH or KDTREE")
+        if rc == -3:
+            raise GigaVectorError("out of memory")
         if rc != 0:
-            raise RuntimeError(f"gv_db_delete_vector_by_index failed for index {vector_index}")
+            return None
+        try:
+            metadata = _metadata_to_dict(meta[0])
+        finally:
+            lib.metadata_free(meta[0])
+        return Record(id=metadata.get(_ID_KEY), vector=ffi.unpack(out, self.dimension), metadata=metadata,
+                      index=int(slot[0]))
 
-    def update_vector(self, vector_index: int, new_data: Sequence[float]) -> None:
-        """Update a vector in the database by its index (insertion order).
+    def replace_rows(self, source: Database) -> int:
+        """Replace every row with the live rows of ``source``: vectors, ids and metadata.
 
-        Args:
-            vector_index: Index of the vector to update (0-based insertion order).
-            new_data: New vector data as a sequence of floats.
+        The new rows go in before the old ones are deleted, so a failure keeps the old ones. Slots
+        change. Both index types must keep rows to read back (see ``get``).
+
+        Returns:
+            Number of rows copied.
+        """
+        lib.gv_last_error_clear()
+        n = lib.db_replace_rows(self._db, source._db)
+        if n < 0:
+            raise GigaVectorError(_reason("replacing the rows failed"))
+        return int(n)
+
+    def delete(self, key: str | int) -> bool:
+        """Delete one row by string id or slot; False when there is no such live row."""
+        if isinstance(key, str):
+            return lib.db_delete_by_id(self._db, key.encode()) == 0
+        return lib.gv_db_delete_vector_by_index(self._db, key) == 0
+
+    def delete_vector(self, vector_index: int | str) -> None:
+        """Delete a vector by its slot (0-based insertion order) or string id.
+
+        Raises:
+            RuntimeError: If there is no such row or deletion fails.
+        """
+        lib.gv_last_error_clear()
+        if not self.delete(vector_index):
+            raise GigaVectorError(_reason(f"no row {vector_index!r} was deleted"))
+
+    def _update(self, key: int | str, vector: Sequence[float] | None, metadata: dict[str, Any] | None) -> None:
+        """Change the vector and merge the metadata of one existing row."""
+        keep: list[Any] = []
+        keys, values, count = _pairs(metadata, keep)
+        buf = ffi.NULL
+        if vector is not None:
+            self._check_dimension(vector)
+            buf = _as_float_buffer(vector)
+        lib.gv_last_error_clear()
+        if isinstance(key, str):
+            rc = lib.db_update_by_id(self._db, key.encode(), buf, self.dimension, keys, values, count)
+        elif vector is None:
+            rc = lib.gv_db_update_vector_metadata(self._db, key, keys, values, count)
+        else:
+            rc = lib.gv_db_update_vector(self._db, key, buf, self.dimension)
+        if rc != 0:
+            raise GigaVectorError(_reason(f"row {key!r} was not updated (absent, or the new values were refused)"))
+
+    def update_vector(self, vector_index: int | str, new_data: Sequence[float]) -> None:
+        """Replace the vector of the row at a slot or with a string id, keeping its metadata.
 
         Raises:
             ValueError: If vector dimension doesn't match database dimension.
             RuntimeError: If update fails.
         """
-        self._check_dimension(new_data)
-        buf = _as_float_buffer(new_data)
-        rc = lib.gv_db_update_vector(self._db, vector_index, buf, self.dimension)
-        if rc != 0:
-            raise RuntimeError(f"gv_db_update_vector failed for index {vector_index}")
+        self._update(vector_index, new_data, None)
 
-    def update_metadata(self, vector_index: int, metadata: dict[str, str]) -> None:
-        """Update metadata for a vector in the database by its index.
-
-        Args:
-            vector_index: Index of the vector to update (0-based insertion order).
-            metadata: Dictionary of key-value metadata pairs to set.
+    def update_metadata(self, vector_index: int | str, metadata: dict[str, Any]) -> None:
+        """Merge metadata pairs into the row at a slot or with a string id.
 
         Raises:
             RuntimeError: If update fails.
         """
-        if not metadata:
-            return
-        
-        metadata_items = list(metadata.items())
-        key_cdatas = [ffi.new("char[]", k.encode()) for k, _ in metadata_items]
-        val_cdatas = [ffi.new("char[]", _metadata_value(v)) for _, v in metadata_items]
-        keys_c = ffi.new("const char * []", key_cdatas)
-        vals_c = ffi.new("const char * []", val_cdatas)
-        rc = lib.gv_db_update_vector_metadata(
-            self._db, vector_index, keys_c, vals_c, len(metadata_items)
-        )
-        if rc != 0:
-            raise RuntimeError(f"gv_db_update_vector_metadata failed for index {vector_index}")
+        if metadata:
+            self._update(vector_index, None, metadata)
 
     def search(self, query: Sequence[float], k: int, distance: DistanceType = DistanceType.EUCLIDEAN,
                filter_metadata: tuple[str, str] | None = None) -> list[SearchHit]:
@@ -1153,22 +1334,120 @@ class Database:
             raise RuntimeError("gv_db_search failed")
         return self._build_hits(results, n)
 
+    def enable_text_search(self, field: str, config: FTConfig | None = None) -> None:
+        """Index metadata ``field`` of every present and future row for :meth:`search_text`.
+
+        The index follows inserts, updates, deletes and compaction and is stored next to the database.
+        One field per database; enabling another replaces it.
+        """
+        lib.gv_last_error_clear()
+        if lib.db_text_enable(self._db, field.encode(), _ft_config(config)) != 0:
+            raise GigaVectorError(_reason(f"text search on {field!r} could not be enabled"))
+
+    def disable_text_search(self) -> None:
+        """Drop the text index; raises GigaVectorError when there is none."""
+        lib.gv_last_error_clear()
+        if lib.db_text_disable(self._db) != 0:
+            raise GigaVectorError(_reason("the text index could not be dropped"))
+
+    @property
+    def text_field(self) -> str | None:
+        """The metadata field :meth:`search_text` looks at, or None when text search is off."""
+        out = ffi.new("char[]", 4096)
+        return ffi.string(out).decode() if lib.db_text_field(self._db, out, 4096) >= 0 else None
+
+    def search_text(self, query: str, k: int = 10, *, phrase: bool = False, prefix: str = "off",
+                    fuzzy: int | str = 0, where: str | dict | None = None) -> list[TextHit]:
+        """Best rows for ``query`` by BM25 score.
+
+        Args:
+            phrase: Only rows that hold the words next to each other, in order.
+            prefix: ``"last"`` also matches words the last one begins, ``"star"`` those of words ending in ``*``.
+            fuzzy: Typing errors a word may have: 0, 1, 2 or ``"auto"``.
+            where: Filter expression or dict; only rows that match it are ranked.
+        """
+        opts, expr = _text_options(prefix, fuzzy), _filter_text(where) if where else ffi.NULL
+        run = lib.db_text_search_phrase if phrase else lib.db_text_search
+        found = ffi.new("GV_FTResult[]", k)
+
+        def search() -> list[tuple]:
+            n = run(self._db, query.encode(), k, opts, expr, found)
+            if n < 0:
+                raise GigaVectorError(_reason("text search failed"))
+            rows = [(int(found[i].doc_id), float(found[i].score), None, None) for i in range(n)]
+            lib.gv_ft_free_results(found, n)
+            return rows
+
+        return self._text_hits(search)
+
+    def search_hybrid(self, vector: Sequence[float], text: str, k: int = 10, *, config: HybridConfig | None = None,
+                      prefix: str = "off", fuzzy: int | str = 0, where: str | dict | None = None) -> list[TextHit]:
+        """Best rows by vector and text together; needs :meth:`enable_text_search`.
+
+        Without ``config`` the two rankings are merged by weighted reciprocal rank with Euclidean distance. The
+        other arguments are those of :meth:`search_text`; ``where`` applies to both sides.
+        """
+        self._check_dimension(vector)
+        config = config or HybridConfig(FusionType.WEIGHTED_RRF, 1.0, 1.0, distance_type=DistanceType.EUCLIDEAN)
+        opts, expr = _text_options(prefix, fuzzy), _filter_text(where) if where else ffi.NULL
+        lib.gv_last_error_clear()
+        searcher = lib.gv_hybrid_create(self._db, ffi.NULL, _hybrid_config(config))
+        if searcher == ffi.NULL:
+            raise GigaVectorError(_reason("hybrid search needs enable_text_search() first"))
+        found, qbuf = ffi.new("GV_HybridResult[]", k), _as_float_buffer(vector)
+
+        def search() -> list[tuple]:
+            n = lib.hybrid_search_opts(searcher, qbuf, text.encode(), k, opts, expr, found, ffi.NULL)
+            if n < 0:
+                raise GigaVectorError(_reason("hybrid search failed"))
+            return [(int(r.vector_index), float(r.combined_score), float(r.vector_score) if r.vector_rank else None,
+                     float(r.text_score) if r.text_rank else None) for r in (found[i] for i in range(n))]
+
+        try:
+            return self._text_hits(search)
+        finally:
+            lib.gv_hybrid_destroy(searcher)
+
+    def _text_hits(self, search: Callable[[], list[tuple]]) -> list[TextHit]:
+        """Run ``search`` and read its rows, again when a compaction renumbered them in between."""
+        lib.gv_last_error_clear()
+        for _ in range(8):
+            epoch = lib.db_compaction_epoch(self._db)
+            rows = [(self.get(hit[0]), hit) for hit in search()]
+            if lib.db_compaction_epoch(self._db) == epoch:
+                break
+        return [TextHit(hit[0], row.id, hit[1], row.metadata, hit[2], hit[3]) for row, hit in rows if row is not None]
+
+    def highlight(self, key: str | int, query: str, *, pre_tag: str = "<em>", post_tag: str = "</em>",
+                  max_length: int = 160, escape_html: bool = False, prefix: str = "off",
+                  fuzzy: int | str = 0) -> str | None:
+        """The passage of row ``key`` that matches ``query`` best, with its words marked; None without text."""
+        row = self.get(key)
+        if row is None:
+            return None
+        pre, post = ffi.new("char[]", pre_tag.encode()), ffi.new("char[]", post_tag.encode())
+        marks = ffi.new("GV_TextHighlightOptions *", {"pre_tag": pre, "post_tag": post, "max_length": max_length,
+                                                      "escape_html": int(escape_html)})
+        text = lib.db_text_highlight(self._db, row.index, query.encode(), _text_options(prefix, fuzzy), marks)
+        if text == ffi.NULL:
+            return None
+        try:
+            return ffi.string(text).decode("utf-8", "replace")
+        finally:
+            lib.text_highlight_free(text)
+
     def _build_hits(self, results: CData, n: int) -> list[SearchHit]:
         """Copy a ``GV_SearchResult[n]`` into SearchHits, then free the results."""
         out: list[SearchHit] = []
         for i in range(n):
             res = results[i]
-            try:
-                if res.is_sparse:
-                    if res.sparse_vector != ffi.NULL:
-                        vec = _copy_sparse_vector(res.sparse_vector, self.dimension)
-                        out.append(SearchHit(distance=float(res.distance), vector=vec, id=int(res.id)))
-                else:
-                    if res.vector != ffi.NULL:
-                        vec = _copy_vector(res.vector)
-                        out.append(SearchHit(distance=float(res.distance), vector=vec, id=int(res.id)))
-            except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
+            if res.is_sparse and res.sparse_vector != ffi.NULL:
+                vec = _copy_sparse_vector(res.sparse_vector, self.dimension)
+            elif not res.is_sparse and res.vector != ffi.NULL:
+                vec = _copy_vector(res.vector)
+            else:
                 continue
+            out.append(SearchHit(distance=float(res.distance), vector=vec, id=int(res.id)))
         lib.gv_search_results_free(results, n)
         return out
 
@@ -1229,14 +1508,36 @@ class Database:
         return float(lib.gv_db_evaluate_recall(self._db, buf, nq, self.dimension, k, int(distance)))
 
     def import_csv(self, path: str, delimiter: str = ",", has_header: bool = False,
-                   id_column: int = -1) -> int:
-        """Bulk-load vectors from a CSV file. Returns 0 on success, -1 on error."""
-        return int(lib.gv_db_import_csv(self._db, path.encode(), delimiter.encode()[0:1] or b",",
-                                        1 if has_header else 0, id_column))
+                   id_column: int = -1) -> ImportReport:
+        """Add the rows of a CSV file; ``id_column`` holds string ids, and a repeated id replaces its row.
 
-    def import_jsonl(self, path: str) -> int:
-        """Bulk-load vectors from a JSONL file (one {"vector":[...], "id":..., "metadata":{}} per line)."""
-        return int(lib.gv_db_import_jsonl(self._db, path.encode()))
+        Raises GigaVectorError if the file cannot be read, and warns when rows were malformed.
+        """
+        report = ffi.new("GV_ImportReport *")
+        lib.gv_last_error_clear()
+        rc = lib.gv_db_import_csv(self._db, path.encode(), delimiter.encode()[0:1] or b",",
+                                  1 if has_header else 0, id_column, report)
+        return self._import_report(path, rc, report)
+
+    def _import_report(self, path: str, rc: int, report: CData) -> ImportReport:
+        """Turn a C import result into a report, an exception or a warning."""
+        if rc != 0:
+            raise GigaVectorError(_reason(f"importing {path!r} failed"))
+        out = ImportReport._of(report)
+        if out.errors:
+            warnings.warn(f"{out.errors} rows of {path!r} were malformed or refused, {out.imported} were imported",
+                          RuntimeWarning, stacklevel=4)
+        return out
+
+    def import_jsonl(self, path: str) -> ImportReport:
+        """Add the rows of a JSONL file, one ``{"vector": [...], "id": ..., "metadata": {...}}`` per line.
+
+        A repeated id replaces its row. Metadata numbers, booleans and nested values are kept as text;
+        null is left out. Raises GigaVectorError if the file cannot be read, and warns when rows were malformed.
+        """
+        report = ffi.new("GV_ImportReport *")
+        lib.gv_last_error_clear()
+        return self._import_report(path, lib.gv_db_import_jsonl(self._db, path.encode(), report), report)
 
     def begin(self) -> "DBTransaction":
         """Begin an MVCC transaction (snapshot isolation) over this database."""
@@ -1275,16 +1576,7 @@ class Database:
         n = lib.gv_db_search_with_filter_expr(self._db, qbuf, k, results, int(distance), _filter_text(filter_expr))
         if n < 0:
             raise RuntimeError("gv_db_search_with_filter_expr failed")
-        out: list[SearchHit] = []
-        for i in range(n):
-            res = results[i]
-            if res.is_sparse and res.sparse_vector != ffi.NULL:
-                out.append(SearchHit(distance=float(res.distance),
-                                     vector=_copy_sparse_vector(res.sparse_vector, self.dimension), id=int(res.id)))
-            elif not res.is_sparse and res.vector != ffi.NULL:
-                out.append(SearchHit(distance=float(res.distance), vector=_copy_vector(res.vector), id=int(res.id)))
-        lib.gv_search_results_free(results, n)
-        return out
+        return self._build_hits(results, n)
 
     def add_sparse_vector(self, indices: Sequence[int], values: Sequence[float],
                           metadata: dict[str, str] | None = None) -> None:
@@ -1362,16 +1654,7 @@ class Database:
             n = lib.gv_db_range_search(self._db, qbuf, radius, results, max_results, int(distance))
         if n < 0:
             raise RuntimeError("gv_db_range_search failed")
-        out: list[SearchHit] = []
-        for i in range(n):
-            res = results[i]
-            if res.is_sparse and res.sparse_vector != ffi.NULL:
-                out.append(SearchHit(distance=float(res.distance),
-                                     vector=_copy_sparse_vector(res.sparse_vector, self.dimension), id=int(res.id)))
-            elif not res.is_sparse and res.vector != ffi.NULL:
-                out.append(SearchHit(distance=float(res.distance), vector=_copy_vector(res.vector), id=int(res.id)))
-        lib.gv_search_results_free(results, n)
-        return out
+        return self._build_hits(results, n)
 
     def search_batch(self, queries: Iterable[Sequence[float]], k: int,
                      distance: DistanceType = DistanceType.EUCLIDEAN) -> list[list[SearchHit]]:
@@ -1411,14 +1694,7 @@ class Database:
         n = lib.gv_db_search_ivfpq_opts(self._db, qbuf, k, results, int(distance), nprobe, rerank)
         if n < 0:
             raise RuntimeError("gv_db_search_ivfpq_opts failed")
-        out: list[SearchHit] = []
-        for i in range(n):
-            res = results[i]
-            if res.vector != ffi.NULL:
-                vec = _copy_vector(res.vector)
-                out.append(SearchHit(distance=float(res.distance), vector=vec, id=int(res.id)))
-        lib.gv_search_results_free(results, n)
-        return out
+        return self._build_hits(results, n)
 
     def record_latency(self, latency_us: int, is_insert: bool) -> None:
         """Record operation latency for monitoring.
@@ -1433,6 +1709,16 @@ class Database:
     def count(self) -> int:
         """Number of storage slots, including deleted vectors (valid indexes are below this)."""
         return int(lib.gv_database_count(self._db))
+
+    @property
+    def index_type(self) -> IndexType:
+        """Index type of the database."""
+        return IndexType(int(lib.gv_database_index_type(self._db)))
+
+    @property
+    def keeps_rows(self) -> bool:
+        """True when rows can be read back with ``get``; IVFPQ, IVFFLAT, IVFSQ8, IVFTURBOQUANT, PQ and SPARSE cannot."""
+        return self.index_type not in _ROWLESS
 
     @property
     def live_count(self) -> int:
@@ -1461,30 +1747,31 @@ class Database:
             return None
         return [ptr[i] for i in range(self.dimension)]
 
-    def upsert(self, vector_index: int, vector: Sequence[float],
-               metadata: dict[str, str] | None = None) -> None:
-        """Upsert a vector: update if index exists, insert if index == count.
+    def upsert(self, vector_index: int | str, vector: Sequence[float],
+               metadata: dict[str, Any] | None = None) -> int:
+        """Insert or replace a row and return its slot.
 
         Args:
-            vector_index: Index to upsert at.
+            vector_index: A string id: the row is added, or replaced as a whole (vector and metadata)
+                when the id is in use; if the new row is refused the old one stays. Or a slot: updated
+                in place with the metadata merged in, or added when it equals ``count``.
             vector: Vector data.
             metadata: Optional metadata dictionary.
         """
+        if isinstance(vector_index, str):
+            return self._put(vector, metadata, vector_index, lib.GV_ID_UPSERT, "upsert")
         self._check_dimension(vector)
+        keep: list[Any] = []
         buf = _as_float_buffer(vector)
-        if metadata:
-            items = list(metadata.items())
-            key_cdatas = [ffi.new("char[]", k.encode()) for k, _ in items]
-            val_cdatas = [ffi.new("char[]", _metadata_value(v)) for _, v in items]
-            keys_c = ffi.new("const char * []", key_cdatas)
-            vals_c = ffi.new("const char * []", val_cdatas)
-            rc = lib.gv_db_upsert_with_metadata(
-                self._db, vector_index, buf, self.dimension,
-                keys_c, vals_c, len(items))
+        keys, values, count = _pairs(metadata, keep)
+        lib.gv_last_error_clear()
+        if count:
+            rc = lib.gv_db_upsert_with_metadata(self._db, vector_index, buf, self.dimension, keys, values, count)
         else:
             rc = lib.gv_db_upsert(self._db, vector_index, buf, self.dimension)
         if rc != 0:
-            raise RuntimeError(f"gv_db_upsert failed for index {vector_index}")
+            raise GigaVectorError(_reason(f"upsert at slot {vector_index} failed"))
+        return vector_index
 
     def delete_vectors(self, indices: Sequence[int]) -> int:
         """Delete multiple vectors by their indices.
@@ -1553,13 +1840,7 @@ class Database:
             n = lib.gv_db_search_with_params(self._db, qbuf, k, results, int(distance), ffi.NULL)
         if n < 0:
             raise RuntimeError("gv_db_search_with_params failed")
-        out: list[SearchHit] = []
-        for i in range(n):
-            res = results[i]
-            if res.vector != ffi.NULL:
-                out.append(SearchHit(distance=float(res.distance), vector=_copy_vector(res.vector), id=int(res.id)))
-        lib.gv_search_results_free(results, n)
-        return out
+        return self._build_hits(results, n)
 
     def export_json(self, filepath: str) -> int:
         """Export database to NDJSON file.
@@ -1621,9 +1902,17 @@ def _db_guarded(fn: Callable) -> Callable:
     return wrapper
 
 
+def _with_db(fn: Callable) -> Callable:
+    """Wrap a method of an object bound to ``self._db`` so the database stays open while it runs."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        return self._db._hold(fn, self, *args, **kwargs)
+    return wrapper
+
+
 def _guard_database_methods(cls: type) -> None:
     for name, attr in list(vars(cls).items()):
-        if name in _DB_UNGUARDED or (name.startswith("__") and name.endswith("__")):
+        if name in _DB_UNGUARDED or name.startswith("_"):
             continue
         if isinstance(attr, property) and attr.fget is not None:
             setattr(cls, name, property(_db_guarded(attr.fget), attr.fset, attr.fdel, attr.__doc__))
@@ -1632,6 +1921,7 @@ def _guard_database_methods(cls: type) -> None:
 
 
 _guard_database_methods(Database)
+Database._hold = _db_guarded(lambda _self, fn, *args, **kwargs: fn(*args, **kwargs))
 
 
 class LLMError(IntEnum):
@@ -1720,7 +2010,7 @@ class LLMResponse:
     cache_write_1h_tokens: int = 0
 
 
-class LLM:
+class LLM(_Closeable):
     """LLM client for generating responses using various providers."""
 
     _llm: CData
@@ -1738,17 +2028,6 @@ class LLM:
             base_delay=0.5,
             max_delay=8.0,
         )
-
-    def __enter__(self) -> LLM:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def close(self) -> None:
         """Close the LLM client and release resources."""
@@ -1800,7 +2079,7 @@ class LLM:
             error_detail = ffi.string(error_msg).decode("utf-8") if error_msg != ffi.NULL else error_str.decode("utf-8") if error_str != ffi.NULL else "Unknown error"
             raise RuntimeError(f"Failed to generate LLM response: {error_detail} (code: {result})")
 
-        content = ffi.string(c_response.content).decode("utf-8") if c_response.content != ffi.NULL else ""
+        content = _str(c_response.content)
         response = LLMResponse(
             content=content,
             finish_reason=int(c_response.finish_reason),
@@ -1892,7 +2171,7 @@ class EmbeddingConfig:
         return c_config, _refs
 
 
-class EmbeddingService:
+class EmbeddingService(_Closeable):
     """Embedding service for generating vector embeddings from text."""
 
     _service: CData
@@ -1905,17 +2184,6 @@ class EmbeddingService:
             raise RuntimeError("Failed to create embedding service")
         self._closed = False
         self._retry_policy = retry_policy if retry_policy is not None else NETWORK_RETRY
-
-    def __enter__(self) -> EmbeddingService:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def close(self) -> None:
         """Close the embedding service and release resources."""
@@ -2009,7 +2277,7 @@ class EmbeddingService:
         return embeddings
 
 
-class EmbeddingCache:
+class EmbeddingCache(_Closeable):
     """Embedding cache for storing and retrieving embeddings."""
 
     _cache: CData
@@ -2020,17 +2288,6 @@ class EmbeddingCache:
         if self._cache == ffi.NULL:
             raise RuntimeError("Failed to create embedding cache")
         self._closed = False
-
-    def __enter__(self) -> EmbeddingCache:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def close(self) -> None:
         """Close the cache and release resources."""
@@ -2238,9 +2495,9 @@ def _copy_memory_metadata(c_meta_ptr: CData) -> Optional[MemoryMetadata]:
         return None
 
     try:
-        memory_id = ffi.string(c_meta_ptr.memory_id).decode("utf-8") if c_meta_ptr.memory_id != ffi.NULL else None
-        source = ffi.string(c_meta_ptr.source).decode("utf-8") if c_meta_ptr.source != ffi.NULL else None
-        extraction_metadata = ffi.string(c_meta_ptr.extraction_metadata).decode("utf-8") if c_meta_ptr.extraction_metadata != ffi.NULL else None
+        memory_id = _str(c_meta_ptr.memory_id, None)
+        source = _str(c_meta_ptr.source, None)
+        extraction_metadata = _str(c_meta_ptr.extraction_metadata, None)
 
         related_ids = []
         if c_meta_ptr.related_memory_ids != ffi.NULL and c_meta_ptr.related_count > 0:
@@ -2279,8 +2536,8 @@ def _copy_memory_result(c_result_ptr: CData) -> Optional[MemoryResult]:
         return None
 
     try:
-        memory_id = ffi.string(c_result_ptr.memory_id).decode("utf-8") if c_result_ptr.memory_id != ffi.NULL else ""
-        content = ffi.string(c_result_ptr.content).decode("utf-8") if c_result_ptr.content != ffi.NULL else ""
+        memory_id = _str(c_result_ptr.memory_id)
+        content = _str(c_result_ptr.content)
         
         metadata = _copy_memory_metadata(c_result_ptr.metadata) if c_result_ptr.metadata != ffi.NULL else None
         
@@ -2304,7 +2561,7 @@ def _copy_memory_result(c_result_ptr: CData) -> Optional[MemoryResult]:
         return None
 
 
-class MemoryLayer:
+class MemoryLayer(_Closeable):
     """Memory layer for semantic memory storage and retrieval."""
 
     _layer: CData
@@ -2371,17 +2628,6 @@ class MemoryLayer:
         obj._owned = False
         obj._retry_policy = db._retry_policy
         return obj
-
-    def __enter__(self) -> MemoryLayer:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def close(self) -> None:
         """Close the memory layer and release resources."""
@@ -2871,7 +3117,7 @@ class ContextGraphConfig:
         return c_config
 
 
-class ContextGraph:
+class ContextGraph(_Closeable):
     """Context graph for entity and relationship extraction and querying."""
 
     _graph: CData
@@ -2888,17 +3134,6 @@ class ContextGraph:
             raise RuntimeError("Failed to create context graph")
         self._config = config
         self._closed = False
-
-    def __enter__(self) -> ContextGraph:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def close(self) -> None:
         """Close the context graph and release resources."""
@@ -2954,7 +3189,7 @@ class ContextGraph:
             entity_indices = []
             for i in range(entity_count_ptr[0]):
                 c_entity = entities_ptr[0] + i
-                name = ffi.string(c_entity.name).decode("utf-8") if c_entity.name else ""
+                name = _str(c_entity.name)
                 if name:
                     entity_names.append(name)
                     entity_indices.append(i)
@@ -2969,7 +3204,7 @@ class ContextGraph:
 
             for i in range(entity_count_ptr[0]):
                 c_entity = entities_ptr[0] + i
-                name = ffi.string(c_entity.name).decode("utf-8") if c_entity.name else ""
+                name = _str(c_entity.name)
 
                 embedding: Optional[Sequence[float]] = None
                 embedding_dim = 0
@@ -2997,7 +3232,7 @@ class ContextGraph:
                         pass
                 
                 entity = GraphEntity(
-                    entity_id=ffi.string(c_entity.entity_id).decode("utf-8") if c_entity.entity_id else None,
+                    entity_id=_str(c_entity.entity_id, None),
                     name=name,
                     entity_type=EntityType(c_entity.entity_type),
                     embedding=embedding,
@@ -3005,9 +3240,9 @@ class ContextGraph:
                     created=c_entity.created,
                     updated=c_entity.updated,
                     mentions=c_entity.mentions,
-                    user_id=ffi.string(c_entity.user_id).decode("utf-8") if c_entity.user_id else None,
-                    agent_id=ffi.string(c_entity.agent_id).decode("utf-8") if c_entity.agent_id else None,
-                    run_id=ffi.string(c_entity.run_id).decode("utf-8") if c_entity.run_id else None,
+                    user_id=_str(c_entity.user_id, None),
+                    agent_id=_str(c_entity.agent_id, None),
+                    run_id=_str(c_entity.run_id, None),
                 )
                 entities.append(entity)
                 lib.gv_graph_entity_free(c_entity)
@@ -3018,10 +3253,10 @@ class ContextGraph:
             for i in range(relationship_count_ptr[0]):
                 c_rel = relationships_ptr[0] + i
                 rel = GraphRelationship(
-                    relationship_id=ffi.string(c_rel.relationship_id).decode("utf-8") if c_rel.relationship_id else None,
-                    source_entity_id=ffi.string(c_rel.source_entity_id).decode("utf-8") if c_rel.source_entity_id else "",
-                    destination_entity_id=ffi.string(c_rel.destination_entity_id).decode("utf-8") if c_rel.destination_entity_id else "",
-                    relationship_type=ffi.string(c_rel.relationship_type).decode("utf-8") if c_rel.relationship_type else "",
+                    relationship_id=_str(c_rel.relationship_id, None),
+                    source_entity_id=_str(c_rel.source_entity_id),
+                    destination_entity_id=_str(c_rel.destination_entity_id),
+                    relationship_type=_str(c_rel.relationship_type),
                     created=c_rel.created,
                     updated=c_rel.updated,
                     mentions=c_rel.mentions,
@@ -3143,9 +3378,9 @@ class ContextGraph:
         results = []
         for i in range(count):
             result = GraphQueryResult(
-                source_name=ffi.string(c_results[i].source_name).decode("utf-8") if c_results[i].source_name else "",
-                relationship_type=ffi.string(c_results[i].relationship_type).decode("utf-8") if c_results[i].relationship_type else "",
-                destination_name=ffi.string(c_results[i].destination_name).decode("utf-8") if c_results[i].destination_name else "",
+                source_name=_str(c_results[i].source_name),
+                relationship_type=_str(c_results[i].relationship_type),
+                destination_name=_str(c_results[i].destination_name),
                 similarity=c_results[i].similarity,
             )
             results.append(result)
@@ -3177,9 +3412,9 @@ class ContextGraph:
         results = []
         for i in range(count):
             result = GraphQueryResult(
-                source_name=ffi.string(c_results[i].source_name).decode("utf-8") if c_results[i].source_name else "",
-                relationship_type=ffi.string(c_results[i].relationship_type).decode("utf-8") if c_results[i].relationship_type else "",
-                destination_name=ffi.string(c_results[i].destination_name).decode("utf-8") if c_results[i].destination_name else "",
+                source_name=_str(c_results[i].source_name),
+                relationship_type=_str(c_results[i].relationship_type),
+                destination_name=_str(c_results[i].destination_name),
                 similarity=c_results[i].similarity,
             )
             results.append(result)
@@ -3269,7 +3504,7 @@ def gpu_get_device_info(device_id: int) -> GPUDeviceInfo | None:
     )
 
 
-class GPUContext:
+class GPUContext(_Closeable):
     """GPU context for CUDA-accelerated operations."""
 
     _ctx: CData
@@ -3292,12 +3527,6 @@ class GPUContext:
         if self._ctx == ffi.NULL:
             raise RuntimeError("Failed to create GPU context")
         self._closed = False
-
-    def __enter__(self) -> "GPUContext":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._ctx != ffi.NULL:
@@ -3335,7 +3564,7 @@ class GPUContext:
         return ffi.string(err).decode("utf-8")
 
 
-class GPUIndex:
+class GPUIndex(_Closeable):
     """GPU index for accelerated k-NN search."""
 
     _index: CData
@@ -3358,12 +3587,6 @@ class GPUIndex:
         if self._index == ffi.NULL:
             raise RuntimeError("Failed to create GPU index")
         self._closed = False
-
-    def __enter__(self) -> "GPUIndex":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._index != ffi.NULL:
@@ -3451,7 +3674,7 @@ class ServerConfig:
     rbac_namespace: str | None = None
 
 
-class Server:
+class Server(_Closeable):
     """HTTP REST API server for GigaVector."""
 
     _server: CData
@@ -3509,12 +3732,6 @@ class Server:
         if self._server == ffi.NULL:
             raise RuntimeError("Failed to create server")
         self._closed = False
-
-    def __enter__(self) -> "Server":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._server != ffi.NULL:
@@ -3627,6 +3844,32 @@ class RestoreOptions:
     decryption_key: str | None = None
 
 
+def _take_backup_result(result: CData, failure: str) -> BackupResult:
+    """Copy a C backup result and free it."""
+    if result == ffi.NULL:
+        raise RuntimeError(failure)
+    out = BackupResult(
+        success=bool(result.success),
+        error_message=_str(result.error_message, None),
+        bytes_processed=result.bytes_processed,
+        vectors_processed=result.vectors_processed,
+        elapsed_seconds=result.elapsed_seconds,
+    )
+    lib.gv_backup_result_free(result)
+    return out
+
+
+def _restore_options(options: RestoreOptions | None, keep: list) -> CData:
+    c_options = ffi.new("GV_RestoreOptions *")
+    lib.gv_restore_options_init(c_options)
+    if options:
+        c_options.overwrite = 1 if options.overwrite else 0
+        c_options.verify_checksum = 1 if options.verify_checksum else 0
+        if options.decryption_key:
+            c_options.decryption_key = _cstr(options.decryption_key, keep)
+    return c_options
+
+
 def backup_create(db: Database, backup_path: str, options: BackupOptions | None = None) -> BackupResult:
     """Create a backup of a database."""
     c_options = ffi.new("GV_BackupOptions *")
@@ -3640,53 +3883,21 @@ def backup_create(db: Database, backup_path: str, options: BackupOptions | None 
             _enc_key = ffi.new("char[]", options.encryption_key.encode())
             c_options.encryption_key = _enc_key
     result = lib.gv_backup_create(db._db, backup_path.encode(), c_options, ffi.NULL, ffi.NULL)
-    if result == ffi.NULL:
-        raise RuntimeError("Backup creation failed")
-    br = BackupResult(
-        success=bool(result.success),
-        error_message=ffi.string(result.error_message).decode("utf-8") if result.error_message != ffi.NULL else None,
-        bytes_processed=result.bytes_processed,
-        vectors_processed=result.vectors_processed,
-        elapsed_seconds=result.elapsed_seconds,
-    )
-    lib.gv_backup_result_free(result)
-    return br
+    return _take_backup_result(result, "Backup creation failed")
 
 
 def backup_restore(backup_path: str, db_path: str, options: RestoreOptions | None = None) -> BackupResult:
     """Restore a database from backup."""
-    c_options = ffi.new("GV_RestoreOptions *")
-    lib.gv_restore_options_init(c_options)
-    if options:
-        c_options.overwrite = 1 if options.overwrite else 0
-        c_options.verify_checksum = 1 if options.verify_checksum else 0
-        if options.decryption_key:
-            _dec_key = ffi.new("char[]", options.decryption_key.encode())
-            c_options.decryption_key = _dec_key
+    keep: list = []
+    c_options = _restore_options(options, keep)
     result = lib.gv_backup_restore(backup_path.encode(), db_path.encode(), c_options, ffi.NULL, ffi.NULL)
-    if result == ffi.NULL:
-        raise RuntimeError("Restore failed")
-    br = BackupResult(
-        success=bool(result.success),
-        error_message=ffi.string(result.error_message).decode("utf-8") if result.error_message != ffi.NULL else None,
-        bytes_processed=result.bytes_processed,
-        vectors_processed=result.vectors_processed,
-        elapsed_seconds=result.elapsed_seconds,
-    )
-    lib.gv_backup_result_free(result)
-    return br
+    return _take_backup_result(result, "Restore failed")
 
 
 def backup_restore_to_db(backup_path: str, options: RestoreOptions | None = None) -> Database:
     """Restore backup directly to an in-memory database."""
-    c_options = ffi.new("GV_RestoreOptions *")
-    lib.gv_restore_options_init(c_options)
-    if options:
-        c_options.overwrite = 1 if options.overwrite else 0
-        c_options.verify_checksum = 1 if options.verify_checksum else 0
-        if options.decryption_key:
-            _dec_key = ffi.new("char[]", options.decryption_key.encode())
-            c_options.decryption_key = _dec_key
+    keep: list = []
+    c_options = _restore_options(options, keep)
     db_ptr = ffi.new("GV_Database **")
     result = lib.gv_backup_restore_to_db(backup_path.encode(), c_options, db_ptr)
     if result == ffi.NULL or not result.success:
@@ -3723,17 +3934,7 @@ def backup_verify(backup_path: str, decryption_key: str | None = None) -> Backup
     """Verify backup integrity."""
     key = decryption_key.encode() if decryption_key else ffi.NULL
     result = lib.gv_backup_verify(backup_path.encode(), key)
-    if result == ffi.NULL:
-        raise RuntimeError("Backup verification failed")
-    br = BackupResult(
-        success=bool(result.success),
-        error_message=ffi.string(result.error_message).decode("utf-8") if result.error_message != ffi.NULL else None,
-        bytes_processed=result.bytes_processed,
-        vectors_processed=result.vectors_processed,
-        elapsed_seconds=result.elapsed_seconds,
-    )
-    lib.gv_backup_result_free(result)
-    return br
+    return _take_backup_result(result, "Backup verification failed")
 
 
 class ShardState(IntEnum):
@@ -3768,7 +3969,7 @@ class ShardConfig:
     replication_factor: int = 3
 
 
-class ShardManager:
+class ShardManager(_Closeable):
     """Shard manager for distributed GigaVector."""
 
     _mgr: CData
@@ -3787,12 +3988,6 @@ class ShardManager:
             raise RuntimeError("Failed to create shard manager")
         self._closed = False
         self._owned = True
-
-    def __enter__(self) -> "ShardManager":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._mgr != ffi.NULL:
@@ -3828,7 +4023,7 @@ class ShardManager:
             raise RuntimeError("Failed to get shard info")
         return ShardInfo(
             shard_id=info.shard_id,
-            node_address=ffi.string(info.node_address).decode("utf-8") if info.node_address else "",
+            node_address=_str(info.node_address),
             state=ShardState(info.state),
             vector_count=info.vector_count,
             capacity=info.capacity,
@@ -3846,7 +4041,7 @@ class ShardManager:
             s = shards_ptr[0][i]
             result.append(ShardInfo(
                 shard_id=s.shard_id,
-                node_address=ffi.string(s.node_address).decode("utf-8") if s.node_address else "",
+                node_address=_str(s.node_address),
                 state=ShardState(s.state),
                 vector_count=s.vector_count,
                 capacity=s.capacity,
@@ -3958,7 +4153,7 @@ class ReplicationConfig:
     allow_unauthenticated: bool = False
 
 
-class ReplicationManager:
+class ReplicationManager(_Closeable):
     """Replication manager for high availability."""
 
     _mgr: CData
@@ -3989,12 +4184,6 @@ class ReplicationManager:
             raise RuntimeError("Failed to create replication manager")
         self._closed = False
         self._leader_db = db
-
-    def __enter__(self) -> "ReplicationManager":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._mgr != ffi.NULL:
@@ -4038,8 +4227,8 @@ class ReplicationManager:
         for i in range(count_ptr[0]):
             r = replicas_ptr[0][i]
             result.append(ReplicaInfo(
-                node_id=ffi.string(r.node_id).decode("utf-8") if r.node_id else "",
-                address=ffi.string(r.address).decode("utf-8") if r.address else "",
+                node_id=_str(r.node_id),
+                address=_str(r.address),
                 role=ReplicationRole(r.role),
                 state=ReplicationState(r.state),
                 last_wal_position=r.last_wal_position,
@@ -4048,15 +4237,6 @@ class ReplicationManager:
             ))
         lib.gv_replication_free_replicas(replicas_ptr[0], count_ptr[0])
         return result
-
-    def leader_append_wal(self, entry_delta: int, byte_delta: int = 0) -> None:
-        """Advance leader WAL position after durable writes (embedded coordinator)."""
-        if entry_delta < 0 or byte_delta < 0:
-            raise ValueError("entry_delta and byte_delta must be non-negative")
-        if lib.gv_replication_leader_append_wal(
-            self._mgr, int(entry_delta), int(byte_delta)
-        ) != 0:
-            raise RuntimeError("leader_append_wal failed (not leader or invalid manager)")
 
     def leader_append_wal(self, entry_delta: int, byte_delta: int = 0) -> None:
         """Advance leader WAL position after durable writes (embedded coordinator)."""
@@ -4085,7 +4265,7 @@ class ReplicationManager:
         result = ReplicationStats(
             role=ReplicationRole(stats.role),
             term=stats.term,
-            leader_id=ffi.string(stats.leader_id).decode("utf-8") if stats.leader_id else None,
+            leader_id=_str(stats.leader_id, None),
             follower_count=stats.follower_count,
             wal_position=stats.wal_position,
             commit_position=stats.commit_position,
@@ -4195,7 +4375,7 @@ class ClusterConfig:
     allow_unauthenticated: bool = False
 
 
-class Cluster:
+class Cluster(_Closeable):
     """Cluster manager for distributed GigaVector."""
 
     _cluster: CData
@@ -4222,12 +4402,6 @@ class Cluster:
             self.close()
             raise RuntimeError("Failed to set cluster secret")
 
-    def __enter__(self) -> "Cluster":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
-
     def close(self) -> None:
         if not self._closed and self._cluster != ffi.NULL:
             lib.gv_cluster_destroy(self._cluster)
@@ -4248,8 +4422,8 @@ class Cluster:
             raise RuntimeError("Failed to get local node info")
         shard_ids = [int(info.shard_ids[i]) for i in range(info.shard_count)] if info.shard_ids else []
         result = NodeInfo(
-            node_id=ffi.string(info.node_id).decode("utf-8") if info.node_id else "",
-            address=ffi.string(info.address).decode("utf-8") if info.address else "",
+            node_id=_str(info.node_id),
+            address=_str(info.address),
             role=NodeRole(info.role),
             state=NodeState(info.state),
             shard_ids=shard_ids,
@@ -4269,8 +4443,8 @@ class Cluster:
             n = nodes_ptr[0][i]
             shard_ids = [int(n.shard_ids[j]) for j in range(n.shard_count)] if n.shard_ids else []
             result.append(NodeInfo(
-                node_id=ffi.string(n.node_id).decode("utf-8") if n.node_id else "",
-                address=ffi.string(n.address).decode("utf-8") if n.address else "",
+                node_id=_str(n.node_id),
+                address=_str(n.address),
                 role=NodeRole(n.role),
                 state=NodeState(n.state),
                 shard_ids=shard_ids,
@@ -4352,7 +4526,7 @@ class NamespaceConfig:
     max_memory_bytes: int = 0
 
 
-class Namespace:
+class Namespace(_Closeable):
     """A single namespace within the namespace manager."""
 
     _ns: CData
@@ -4377,16 +4551,14 @@ class Namespace:
         except Exception:
             pass
 
-    def __enter__(self) -> "Namespace":
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close()
-
     def _handle(self) -> CData:
         if self._ns == ffi.NULL:
             raise RuntimeError("namespace handle is closed")
         return self._ns
+
+    def database(self) -> Database:
+        """The namespace's database, with the full Database API. Use it only while this handle is open."""
+        return Database.borrow(lib.gv_namespace_get_db(self._handle()), self._dimension)
 
     def add_vector(self, data: Sequence[float], metadata: dict[str, str] | None = None) -> None:
         if len(data) != self._dimension:
@@ -4435,7 +4607,7 @@ class Namespace:
         if lib.gv_namespace_get_info(self._handle(), info) != 0:
             raise RuntimeError("Failed to get namespace info")
         result = NamespaceInfo(
-            name=ffi.string(info.name).decode("utf-8") if info.name else "",
+            name=_str(info.name),
             dimension=info.dimension,
             index_type=NSIndexType(info.index_type),
             vector_count=info.vector_count,
@@ -4447,7 +4619,7 @@ class Namespace:
         return result
 
 
-class NamespaceManager:
+class NamespaceManager(_Closeable):
     """Manager for multiple namespaces."""
 
     _mgr: CData
@@ -4460,12 +4632,6 @@ class NamespaceManager:
             raise RuntimeError("Failed to create namespace manager")
         self._closed = False
         self._handles: weakref.WeakSet[Namespace] = weakref.WeakSet()
-
-    def __enter__(self) -> "NamespaceManager":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._mgr != ffi.NULL:
@@ -4553,7 +4719,7 @@ class TTLConfig:
     max_expired_per_cleanup: int = 1000
 
 
-class TTLManager:
+class TTLManager(_Closeable):
     """TTL manager for automatic data expiration."""
 
     _mgr: CData
@@ -4571,12 +4737,6 @@ class TTLManager:
         if self._mgr == ffi.NULL:
             raise RuntimeError("Failed to create TTL manager")
         self._closed = False
-
-    def __enter__(self) -> "TTLManager":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._mgr != ffi.NULL:
@@ -4675,7 +4835,7 @@ class BM25Config:
     b: float = 0.75
 
 
-class BM25Index:
+class BM25Index(_Closeable):
     """BM25 full-text search index."""
 
     _index: CData
@@ -4691,12 +4851,6 @@ class BM25Index:
         if self._index == ffi.NULL:
             raise RuntimeError("Failed to create BM25 index")
         self._closed = False
-
-    def __enter__(self) -> "BM25Index":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._index != ffi.NULL:
@@ -4800,34 +4954,45 @@ class HybridConfig:
     prefetch_k: int = 0
 
 
-class HybridSearcher:
+def _hybrid_config(config: HybridConfig | None) -> CData:
+    """GV_HybridConfig for ``config``, or the defaults."""
+    c_config = ffi.new("GV_HybridConfig *")
+    lib.gv_hybrid_config_init(c_config)
+    if config:
+        c_config.fusion_type = int(config.fusion_type)
+        c_config.vector_weight = config.vector_weight
+        c_config.text_weight = config.text_weight
+        c_config.rrf_k = config.rrf_k
+        c_config.distance_type = int(config.distance_type)
+        c_config.prefetch_k = config.prefetch_k
+    return c_config
+
+
+def _hybrid_results(results: CData, n: int) -> list[HybridResult]:
+    return [HybridResult(
+        vector_index=int(r.vector_index),
+        combined_score=float(r.combined_score),
+        vector_score=float(r.vector_score),
+        text_score=float(r.text_score),
+        vector_rank=int(r.vector_rank),
+        text_rank=int(r.text_rank),
+    ) for r in (results[i] for i in range(n))]
+
+
+class HybridSearcher(_Closeable):
     """Hybrid searcher combining vector and text search."""
 
     _searcher: CData
     _closed: bool
 
-    def __init__(self, db: Database, bm25: BM25Index, config: HybridConfig | None = None) -> None:
-        c_config = ffi.new("GV_HybridConfig *")
-        lib.gv_hybrid_config_init(c_config)
-        if config:
-            c_config.fusion_type = int(config.fusion_type)
-            c_config.vector_weight = config.vector_weight
-            c_config.text_weight = config.text_weight
-            c_config.rrf_k = config.rrf_k
-            c_config.distance_type = int(config.distance_type)
-            c_config.prefetch_k = config.prefetch_k
+    def __init__(self, db: Database, bm25: BM25Index | None = None, config: HybridConfig | None = None) -> None:
+        """Without ``bm25`` the text side is the index of :meth:`Database.enable_text_search`."""
         self._db = db
         self._bm25 = bm25
-        self._searcher = lib.gv_hybrid_create(db._db, bm25._index, c_config)
+        self._searcher = lib.gv_hybrid_create(db._db, bm25._index if bm25 else ffi.NULL, _hybrid_config(config))
         if self._searcher == ffi.NULL:
             raise RuntimeError("Failed to create hybrid searcher")
         self._closed = False
-
-    def __enter__(self) -> "HybridSearcher":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._searcher != ffi.NULL:
@@ -4842,14 +5007,7 @@ class HybridSearcher:
         n = lib.gv_hybrid_search(self._searcher, vec_buf, text_buf, k, results)
         if n < 0:
             raise RuntimeError("Hybrid search failed")
-        return [HybridResult(
-            vector_index=int(results[i].vector_index),
-            combined_score=float(results[i].combined_score),
-            vector_score=float(results[i].vector_score),
-            text_score=float(results[i].text_score),
-            vector_rank=int(results[i].vector_rank),
-            text_rank=int(results[i].text_rank),
-        ) for i in range(n)]
+        return _hybrid_results(results, n)
 
     def search_with_stats(self, query_vector: Sequence[float] | None, query_text: str | None, k: int) -> tuple[list[HybridResult], HybridStats]:
         vec_buf = ffi.new("float[]", list(query_vector)) if query_vector else ffi.NULL
@@ -4859,14 +5017,7 @@ class HybridSearcher:
         n = lib.gv_hybrid_search_with_stats(self._searcher, vec_buf, text_buf, k, results, stats)
         if n < 0:
             raise RuntimeError("Hybrid search failed")
-        result_list = [HybridResult(
-            vector_index=int(results[i].vector_index),
-            combined_score=float(results[i].combined_score),
-            vector_score=float(results[i].vector_score),
-            text_score=float(results[i].text_score),
-            vector_rank=int(results[i].vector_rank),
-            text_rank=int(results[i].text_rank),
-        ) for i in range(n)]
+        result_list = _hybrid_results(results, n)
         stats_obj = HybridStats(
             vector_candidates=stats.vector_candidates,
             text_candidates=stats.text_candidates,
@@ -4884,28 +5035,14 @@ class HybridSearcher:
         n = lib.gv_hybrid_search_vector_only(self._searcher, vec_buf, k, results)
         if n < 0:
             raise RuntimeError("Hybrid vector search failed")
-        return [HybridResult(
-            vector_index=int(results[i].vector_index),
-            combined_score=float(results[i].combined_score),
-            vector_score=float(results[i].vector_score),
-            text_score=float(results[i].text_score),
-            vector_rank=int(results[i].vector_rank),
-            text_rank=int(results[i].text_rank),
-        ) for i in range(n)]
+        return _hybrid_results(results, n)
 
     def search_text_only(self, query_text: str, k: int) -> list[HybridResult]:
         results = ffi.new("GV_HybridResult[]", k)
         n = lib.gv_hybrid_search_text_only(self._searcher, query_text.encode(), k, results)
         if n < 0:
             raise RuntimeError("Hybrid text search failed")
-        return [HybridResult(
-            vector_index=int(results[i].vector_index),
-            combined_score=float(results[i].combined_score),
-            vector_score=float(results[i].vector_score),
-            text_score=float(results[i].text_score),
-            vector_rank=int(results[i].vector_rank),
-            text_rank=int(results[i].text_rank),
-        ) for i in range(n)]
+        return _hybrid_results(results, n)
 
     def set_weights(self, vector_weight: float, text_weight: float) -> None:
         if lib.gv_hybrid_set_weights(self._searcher, vector_weight, text_weight) != 0:
@@ -4965,7 +5102,7 @@ class AuthConfig:
     jwt_config: JWTConfig | None = None
 
 
-class AuthManager:
+class AuthManager(_Closeable):
     """Authentication manager for API key and JWT authentication."""
 
     _auth: CData
@@ -4998,12 +5135,6 @@ class AuthManager:
         if self._auth == ffi.NULL:
             raise RuntimeError("Failed to create auth manager")
         self._closed = False
-
-    def __enter__(self) -> "AuthManager":
-        return self
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         if not self._closed and self._auth != ffi.NULL:
@@ -5041,9 +5172,9 @@ class AuthManager:
         for i in range(count_ptr[0]):
             k = keys_ptr[0][i]
             result.append(APIKey(
-                key_id=ffi.string(k.key_id).decode("utf-8") if k.key_id else "",
-                key_hash=ffi.string(k.key_hash).decode("utf-8") if k.key_hash else "",
-                description=ffi.string(k.description).decode("utf-8") if k.description else "",
+                key_id=_str(k.key_id),
+                key_hash=_str(k.key_hash),
+                description=_str(k.description),
                 created_at=k.created_at,
                 expires_at=k.expires_at,
                 enabled=bool(k.enabled),
@@ -5051,47 +5182,28 @@ class AuthManager:
         lib.gv_auth_free_api_keys(keys_ptr[0], count_ptr[0])
         return result
 
-    def verify_api_key(self, api_key: str) -> tuple[AuthResult, Identity | None]:
+    def _identify(self, check: Callable, credential: str) -> tuple[AuthResult, Identity | None]:
         identity = ffi.new("GV_Identity *")
-        result = lib.gv_auth_verify_api_key(self._auth, api_key.encode(), identity)
+        result = check(self._auth, credential.encode(), identity)
         if result != 0:
             return (AuthResult(result), None)
-        ident = Identity(
-            subject=ffi.string(identity.subject).decode("utf-8") if identity.subject else "",
-            key_id=ffi.string(identity.key_id).decode("utf-8") if identity.key_id else None,
+        out = Identity(
+            subject=_str(identity.subject),
+            key_id=_str(identity.key_id, None),
             auth_time=identity.auth_time,
             expires_at=identity.expires_at,
         )
         lib.gv_auth_free_identity(identity)
-        return (AuthResult.SUCCESS, ident)
+        return (AuthResult.SUCCESS, out)
+
+    def verify_api_key(self, api_key: str) -> tuple[AuthResult, Identity | None]:
+        return self._identify(lib.gv_auth_verify_api_key, api_key)
 
     def verify_jwt(self, token: str) -> tuple[AuthResult, Identity | None]:
-        identity = ffi.new("GV_Identity *")
-        result = lib.gv_auth_verify_jwt(self._auth, token.encode(), identity)
-        if result != 0:
-            return (AuthResult(result), None)
-        ident = Identity(
-            subject=ffi.string(identity.subject).decode("utf-8") if identity.subject else "",
-            key_id=ffi.string(identity.key_id).decode("utf-8") if identity.key_id else None,
-            auth_time=identity.auth_time,
-            expires_at=identity.expires_at,
-        )
-        lib.gv_auth_free_identity(identity)
-        return (AuthResult.SUCCESS, ident)
+        return self._identify(lib.gv_auth_verify_jwt, token)
 
     def authenticate(self, credential: str) -> tuple[AuthResult, Identity | None]:
-        identity = ffi.new("GV_Identity *")
-        result = lib.gv_auth_authenticate(self._auth, credential.encode(), identity)
-        if result != 0:
-            return (AuthResult(result), None)
-        ident = Identity(
-            subject=ffi.string(identity.subject).decode("utf-8") if identity.subject else "",
-            key_id=ffi.string(identity.key_id).decode("utf-8") if identity.key_id else None,
-            auth_time=identity.auth_time,
-            expires_at=identity.expires_at,
-        )
-        lib.gv_auth_free_identity(identity)
-        return (AuthResult.SUCCESS, ident)
+        return self._identify(lib.gv_auth_authenticate, credential)
 
     def generate_jwt(self, subject: str, expires_in: int) -> str:
         token_out = ffi.new("char[2048]")
@@ -5127,7 +5239,7 @@ class DocSearchResult:
     best_chunk_index: int
 
 
-class MultiVecIndex:
+class MultiVecIndex(_AutoClose):
     def __init__(self, dimension: int, config: MultiVecConfig | None = None):
         cfg = ffi.new("GV_MultiVecConfig *")
         if config:
@@ -5145,9 +5257,6 @@ class MultiVecIndex:
         if self._index != ffi.NULL:
             lib.gv_multivec_destroy(self._index)
             self._index = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def add_document(self, doc_id: int, chunks: list[list[float]]) -> None:
         flat = []
@@ -5185,7 +5294,7 @@ class SnapshotInfo:
     label: str
 
 
-class SnapshotManager:
+class SnapshotManager(_AutoClose):
     def __init__(self, max_snapshots: int = 64):
         self._mgr = lib.gv_snapshot_manager_create(max_snapshots)
         if self._mgr == ffi.NULL:
@@ -5195,9 +5304,6 @@ class SnapshotManager:
         if self._mgr != ffi.NULL:
             lib.gv_snapshot_manager_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def create_snapshot(self, vectors: list[list[float]], dimension: int, label: str = "") -> int:
         flat = []
@@ -5364,7 +5470,7 @@ class Transaction:
         return False
 
 
-class MVCCManager:
+class MVCCManager(_AutoClose):
     def __init__(self, dimension: int):
         self._mgr = lib.gv_mvcc_create(dimension)
         if self._mgr == ffi.NULL:
@@ -5374,9 +5480,6 @@ class MVCCManager:
         if self._mgr != ffi.NULL:
             lib.gv_mvcc_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def begin(self) -> Transaction:
         txn = lib.gv_txn_begin(self._mgr)
@@ -5425,7 +5528,7 @@ class CollectionStats:
     last_search_latency_us: int = 0
 
 
-class QueryOptimizer:
+class QueryOptimizer(_AutoClose):
     def __init__(self):
         self._opt = lib.gv_optimizer_create()
         if self._opt == ffi.NULL:
@@ -5435,9 +5538,6 @@ class QueryOptimizer:
         if self._opt != ffi.NULL:
             lib.gv_optimizer_destroy(self._opt)
             self._opt = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def update_stats(self, stats: CollectionStats) -> None:
         cs = ffi.new("GV_CollectionStats *")
@@ -5487,7 +5587,7 @@ class PayloadOp(IntEnum):
     PREFIX = 7
 
 
-class PayloadIndex:
+class PayloadIndex(_AutoClose):
     def __init__(self):
         self._idx = lib.gv_payload_index_create()
         if self._idx == ffi.NULL:
@@ -5497,9 +5597,6 @@ class PayloadIndex:
         if self._idx != ffi.NULL:
             lib.gv_payload_index_destroy(self._idx)
             self._idx = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def add_field(self, name: str, field_type: FieldType) -> None:
         if lib.gv_payload_index_add_field(self._idx, name.encode(), int(field_type)) != 0:
@@ -5544,7 +5641,7 @@ class DedupResult:
     distance: float
 
 
-class DedupIndex:
+class DedupIndex(_AutoClose):
     def __init__(self, dimension: int, config: DedupConfig | None = None):
         cfg = ffi.new("GV_DedupConfig *")
         c = config or DedupConfig()
@@ -5560,9 +5657,6 @@ class DedupIndex:
         if self._dedup != ffi.NULL:
             lib.gv_dedup_destroy(self._dedup)
             self._dedup = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def check(self, data: list[float]) -> bool:
         arr = ffi.new("float[]", data)
@@ -5606,7 +5700,7 @@ class MigrationInfo:
     error_message: str
 
 
-class Migration:
+class Migration(_AutoClose):
     def __init__(self, source_data: list[list[float]], dimension: int,
                  new_index_type: IndexType, config=None):
         flat = []
@@ -5641,9 +5735,6 @@ class Migration:
             lib.gv_migration_destroy(self._mig)
             self._mig = ffi.NULL
 
-    def __del__(self) -> None:
-        self.close()
-
 
 @dataclass(frozen=True)
 class VersionInfo:
@@ -5655,7 +5746,7 @@ class VersionInfo:
     data_size_bytes: int
 
 
-class VersionManager:
+class VersionManager(_AutoClose):
     def __init__(self, max_versions: int = 64):
         self._mgr = lib.gv_version_manager_create(max_versions)
         if self._mgr == ffi.NULL:
@@ -5665,9 +5756,6 @@ class VersionManager:
         if self._mgr != ffi.NULL:
             lib.gv_version_manager_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def create_version(self, vectors: list[list[float]], dimension: int, label: str = "") -> int:
         flat = []
@@ -5704,7 +5792,7 @@ class ReadPolicy(IntEnum):
     RANDOM = 3
 
 
-class BloomFilter:
+class BloomFilter(_AutoClose):
     def __init__(self, expected_items: int = 1000, fp_rate: float = 0.01):
         self._bf = lib.gv_bloom_create(expected_items, fp_rate)
         if self._bf == ffi.NULL:
@@ -5714,9 +5802,6 @@ class BloomFilter:
         if self._bf != ffi.NULL:
             lib.gv_bloom_destroy(self._bf)
             self._bf = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def add(self, data: bytes) -> None:
         lib.gv_bloom_add(self._bf, data, len(data))
@@ -5755,7 +5840,7 @@ class TraceSpan:
     metadata: str | None
 
 
-class QueryTrace:
+class QueryTrace(_AutoClose):
     def __init__(self):
         self._trace = lib.gv_trace_begin()
         if self._trace == ffi.NULL:
@@ -5768,9 +5853,6 @@ class QueryTrace:
         if self._trace != ffi.NULL:
             lib.gv_trace_destroy(self._trace)
             self._trace = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def span_start(self, name: str) -> None:
         lib.gv_trace_span_start(self._trace, name.encode())
@@ -5820,7 +5902,7 @@ class CacheStats:
     hit_rate: float
 
 
-class Cache:
+class Cache(_AutoClose):
     def __init__(self, config: CacheConfig | None = None):
         cfg = ffi.new("GV_CacheConfig *")
         lib.gv_cache_config_init(cfg)
@@ -5838,9 +5920,6 @@ class Cache:
         if self._cache != ffi.NULL:
             lib.gv_cache_destroy(self._cache)
             self._cache = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def generation(self) -> int:
         """Generation to pass to store(); capture it before running the search."""
@@ -5921,7 +6000,7 @@ class SchemaDiff:
     new_type: SchemaFieldType | None
 
 
-class Schema:
+class Schema(_AutoClose):
     def __init__(self, version: int = 1):
         self._schema = lib.gv_schema_create(version)
         if self._schema == ffi.NULL:
@@ -5931,9 +6010,6 @@ class Schema:
         if self._schema != ffi.NULL:
             lib.gv_schema_destroy(self._schema)
             self._schema = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def add_field(self, name: str, field_type: SchemaFieldType,
                   required: bool = False, default_value: str = "") -> None:
@@ -5977,7 +6053,7 @@ class Schema:
         return lib.gv_schema_is_compatible(self._schema, other._schema) == 0
 
 
-class Codebook:
+class Codebook(_AutoClose):
     def __init__(self, dimension: int = 0, m: int = 0, nbits: int = 8, *, _ptr=None):
         if _ptr:
             self._cb = _ptr
@@ -5990,9 +6066,6 @@ class Codebook:
         if self._cb != ffi.NULL:
             lib.gv_codebook_destroy(self._cb)
             self._cb = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def train(self, data: list[list[float]], train_iters: int = 25) -> None:
         flat = []
@@ -6036,7 +6109,7 @@ class Codebook:
         return Codebook(_ptr=cb)
 
 
-class PointIDMap:
+class PointIDMap(_AutoClose):
     def __init__(self, initial_capacity: int = 1024):
         self._map = lib.gv_point_id_create(initial_capacity)
         if self._map == ffi.NULL:
@@ -6046,9 +6119,6 @@ class PointIDMap:
         if self._map != ffi.NULL:
             lib.gv_point_id_destroy(self._map)
             self._map = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def set(self, string_id: str, index: int) -> None:
         if lib.gv_point_id_set(self._map, string_id.encode(), index) != 0:
@@ -6111,7 +6181,7 @@ class TLSConfig:
     verify_client: bool = False
 
 
-class TLSContext:
+class TLSContext(_AutoClose):
     def __init__(self, config: TLSConfig):
         _ka: list = []
         c_cfg = ffi.new("GV_TLSConfig *")
@@ -6126,9 +6196,6 @@ class TLSContext:
         if self._ctx != ffi.NULL:
             lib.gv_tls_destroy(self._ctx)
             self._ctx = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     @staticmethod
     def is_available() -> bool:
@@ -6146,7 +6213,6 @@ class ThresholdResult:
 
 def search_with_threshold(db: 'Database', query: list[float], k: int,
                            distance_type: int, threshold: float) -> list[ThresholdResult]:
-    dim = len(query)
     c_query = ffi.new("float[]", query)
     c_results = ffi.new("GV_ThresholdResult[]", k)
     count = lib.gv_db_search_with_threshold(db._db, c_query, k, distance_type, threshold, c_results)
@@ -6162,8 +6228,21 @@ class VectorFieldConfig:
     distance_type: int = 0
 
 
-class NamedVectorStore:
-    def __init__(self):
+@dataclass(frozen=True)
+class NamedVectorHit:
+    """A point found by one of its vectors; a smaller distance is closer."""
+
+    point_id: int
+    distance: float
+
+
+class NamedVectorStore(_Closeable):
+    """Points that each hold several vectors, one per named field, searched exactly field by field.
+
+    Point ids are small integers: memory grows with the largest id in use.
+    """
+
+    def __init__(self) -> None:
         self._store = lib.gv_named_vectors_create()
         if self._store == ffi.NULL:
             raise MemoryError("Failed to create NamedVectorStore")
@@ -6174,16 +6253,90 @@ class NamedVectorStore:
             self._store = ffi.NULL
 
     def __del__(self) -> None:
-        self.close()
+        if hasattr(self, "_store"):
+            self.close()
 
-    def add_field(self, name: str, dimension: int, distance_type: int = 0) -> None:
-        c_cfg = ffi.new("GV_VectorFieldConfig *")
-        c_name = name.encode()
-        c_cfg.name = ffi.new("char[]", c_name)
-        c_cfg.dimension = dimension
-        c_cfg.distance_type = distance_type
-        if lib.gv_named_vectors_add_field(self._store, c_cfg) != 0:
-            raise RuntimeError(f"Failed to add field: {name}")
+    def add_field(self, name: str, dimension: int, distance_type: int = DistanceType.EUCLIDEAN) -> None:
+        """Add a field; points already stored have no vector in it."""
+        keep: list[Any] = []
+        config = ffi.new("GV_VectorFieldConfig *", {
+            "name": _cstr(name, keep), "dimension": dimension, "distance_type": int(distance_type)})
+        if lib.gv_named_vectors_add_field(self._store, config) != 0:
+            raise GigaVectorError(f"Failed to add field: {name}")
+
+    def remove_field(self, name: str) -> None:
+        """Drop a field and its vectors."""
+        if lib.gv_named_vectors_remove_field(self._store, name.encode()) != 0:
+            raise KeyError(name)
+
+    def field(self, name: str) -> VectorFieldConfig:
+        """Configuration of a field."""
+        config = ffi.new("GV_VectorFieldConfig *")
+        if lib.gv_named_vectors_get_field(self._store, name.encode(), config) != 0:
+            raise KeyError(name)
+        return VectorFieldConfig(name, config.dimension, config.distance_type)
+
+    def _write(self, call: Callable, point_id: int, vectors: Mapping[str, Sequence[float]], problem: str) -> None:
+        if not vectors:
+            raise ValueError("a point needs at least one vector")
+        keep: list[Any] = []
+        rows = ffi.new("GV_NamedVector[]", len(vectors))
+        for row, (name, vector) in zip(rows, vectors.items()):
+            want = self.field(name).dimension
+            if len(vector) != want:
+                raise ValueError(f"field {name!r} holds {want} dimensions, not {len(vector)}")
+            data = _as_float_buffer(vector)
+            keep.append(data)
+            row.field_name, row.data, row.dimension = _cstr(name, keep), data, want
+        if call(self._store, point_id, rows, len(vectors)) != 0:
+            raise GigaVectorError(f"{problem}: {point_id}")
+
+    def insert(self, point_id: int, vectors: Mapping[str, Sequence[float]]) -> None:
+        """Add a point with a vector for each named field given."""
+        self._write(lib.gv_named_vectors_insert, point_id, vectors, "the point exists already or memory ran out")
+
+    def update(self, point_id: int, vectors: Mapping[str, Sequence[float]]) -> None:
+        """Replace the vectors given; the point keeps its others."""
+        self._write(lib.gv_named_vectors_update, point_id, vectors, "there is no such point")
+
+    def delete(self, point_id: int) -> bool:
+        """Delete a point; False when there is none."""
+        return lib.gv_named_vectors_delete(self._store, point_id) == 0
+
+    def get(self, point_id: int, field: str) -> Optional[list[float]]:
+        """A point's vector in ``field``, or None."""
+        dimension = self.field(field).dimension
+        out = ffi.new("float[]", dimension)
+        if lib.gv_named_vectors_get_copy(self._store, point_id, field.encode(), out, dimension) < 0:
+            return None
+        return ffi.unpack(out, dimension)
+
+    def search(self, field: str, query: Sequence[float], k: int = 10) -> list[NamedVectorHit]:
+        """The ``k`` points whose vector in ``field`` is closest to ``query``."""
+        want = self.field(field).dimension
+        if len(query) != want:
+            raise ValueError(f"field {field!r} holds {want} dimensions, not {len(query)}")
+        if k <= 0:
+            raise ValueError("k must be positive")
+        k = min(k, max(1, self.count()))
+        hits = ffi.new("GV_NamedSearchResult[]", k)
+        n = lib.gv_named_vectors_search(self._store, field.encode(), _as_float_buffer(query), k, hits)
+        if n < 0:
+            raise GigaVectorError("named vector search failed")
+        return [NamedVectorHit(hits[i].point_index, hits[i].distance) for i in range(n)]
+
+    def save(self, path: str) -> None:
+        if lib.gv_named_vectors_save(self._store, path.encode()) != 0:
+            raise GigaVectorError(f"Failed to save named vectors to {path}")
+
+    @classmethod
+    def load(cls, path: str) -> "NamedVectorStore":
+        store = lib.gv_named_vectors_load(path.encode())
+        if store == ffi.NULL:
+            raise GigaVectorError(f"Failed to load named vectors from {path}")
+        self = cls.__new__(cls)
+        self._store = store
+        return self
 
     def field_count(self) -> int:
         return lib.gv_named_vectors_field_count(self._store)
@@ -6326,7 +6479,7 @@ class RemoteShardClient:
             )
 
 
-class GrpcServer:
+class GrpcServer(_AutoClose):
     def __init__(self, db: "Database | CData", config: Optional[GrpcConfig] = None):
         self._db = db
         db_ptr = db._db if isinstance(db, Database) else db
@@ -6368,9 +6521,6 @@ class GrpcServer:
         if self._server != ffi.NULL:
             lib.gv_grpc_destroy(self._server)
             self._server = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def is_running(self) -> bool:
         return lib.gv_grpc_is_running(self._server) == 1
@@ -6437,7 +6587,7 @@ class AutoEmbedStats:
     avg_latency_ms: float
 
 
-class AutoEmbedder:
+class AutoEmbedder(_AutoClose):
     def __init__(self, config: AutoEmbedConfig):
         c_cfg = ffi.new("GV_AutoEmbedConfig *")
         lib.gv_auto_embed_config_init(c_cfg)
@@ -6467,9 +6617,6 @@ class AutoEmbedder:
         if self._embedder != ffi.NULL:
             lib.gv_auto_embed_destroy(self._embedder)
             self._embedder = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def embed_text(self, text: str) -> list[float]:
         out_dim = ffi.new("size_t *")
@@ -6511,7 +6658,7 @@ class DiskANNStats:
     disk_usage_bytes: int
 
 
-class DiskANNIndex:
+class DiskANNIndex(_AutoClose):
     def __init__(self, dimension: int, config: Optional[DiskANNConfig] = None):
         c_cfg = ffi.new("GV_DiskANNConfig *")
         lib.gv_diskann_config_init(c_cfg)
@@ -6533,9 +6680,6 @@ class DiskANNIndex:
         if self._index != ffi.NULL:
             lib.gv_diskann_destroy(self._index)
             self._index = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def build(self, data: list[list[float]]) -> None:
         flat = [v for vec in data for v in vec]
@@ -6611,7 +6755,7 @@ class GroupedSearch:
         groups = []
         for i in range(c_result.group_count):
             g = c_result.groups[i]
-            group_val = ffi.string(g.group_value).decode() if g.group_value != ffi.NULL else ""
+            group_val = _str(g.group_value)
             hits = [GroupHit(index=g.hits[j].index, distance=g.hits[j].distance)
                     for j in range(g.hit_count)]
             groups.append(SearchGroup(group_value=group_val, hits=hits))
@@ -6634,7 +6778,7 @@ class GeoResult:
     distance_km: float
 
 
-class GeoIndex:
+class GeoIndex(_AutoClose):
     def __init__(self):
         self._index = lib.gv_geo_create()
         if self._index == ffi.NULL:
@@ -6644,9 +6788,6 @@ class GeoIndex:
         if self._index != ffi.NULL:
             lib.gv_geo_destroy(self._index)
             self._index = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def insert(self, point_index: int, lat: float, lng: float) -> None:
         if lib.gv_geo_insert(self._index, point_index, lat, lng) != 0:
@@ -6683,7 +6824,7 @@ class LateInteractionResult:
     score: float
 
 
-class LateInteractionIndex:
+class LateInteractionIndex(_AutoClose):
     def __init__(self, config: Optional[LateInteractionConfig] = None):
         c_cfg = ffi.new("GV_LateInteractionConfig *")
         lib.gv_late_interaction_config_init(c_cfg)
@@ -6700,9 +6841,6 @@ class LateInteractionIndex:
         if self._index != ffi.NULL:
             lib.gv_late_interaction_destroy(self._index)
             self._index = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def add_doc(self, token_embeddings: list[list[float]]) -> None:
         flat = [v for tok in token_embeddings for v in tok]
@@ -6773,7 +6911,7 @@ class AliasInfo:
     updated_at: int
 
 
-class AliasManager:
+class AliasManager(_AutoClose):
     def __init__(self):
         self._mgr = lib.gv_alias_manager_create()
         if self._mgr == ffi.NULL:
@@ -6783,9 +6921,6 @@ class AliasManager:
         if self._mgr != ffi.NULL:
             lib.gv_alias_manager_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def create(self, alias_name: str, collection_name: str) -> None:
         if lib.gv_alias_create(self._mgr, alias_name.encode(), collection_name.encode()) != 0:
@@ -6842,7 +6977,7 @@ class VacuumStats:
     total_runs: int
 
 
-class VacuumManager:
+class VacuumManager(_AutoClose):
     def __init__(self, db_ptr: CData, config: Optional[VacuumConfig] = None):
         c_cfg = ffi.new("GV_VacuumConfig *")
         lib.gv_vacuum_config_init(c_cfg)
@@ -6860,9 +6995,6 @@ class VacuumManager:
         if self._mgr != ffi.NULL:
             lib.gv_vacuum_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def run(self) -> None:
         if lib.gv_vacuum_run(self._mgr) != 0:
@@ -6894,8 +7026,14 @@ class ConsistencyLevel(IntEnum):
 
 
 class ConsistencyManager:
+    """Decides whether a replica is fresh enough for a read.
+
+    It reads nothing itself: ask :meth:`allows` with the replica's lag and position, and send the read to
+    the leader when it says no. Positions are any growing number, such as a write-ahead log offset.
+    """
+
     def __init__(self, default_level: ConsistencyLevel = ConsistencyLevel.STRONG):
-        self._mgr = lib.gv_consistency_create(default_level.value)
+        self._mgr = lib.gv_consistency_create(int(default_level))
         if self._mgr == ffi.NULL:
             raise MemoryError("Failed to create ConsistencyManager")
 
@@ -6905,16 +7043,43 @@ class ConsistencyManager:
             self._mgr = ffi.NULL
 
     def __del__(self) -> None:
-        self.close()
+        if hasattr(self, "_mgr"):
+            self.close()
 
     def set_default(self, level: ConsistencyLevel) -> None:
-        lib.gv_consistency_set_default(self._mgr, level.value)
+        if lib.gv_consistency_set_default(self._mgr, int(level)) != 0:
+            raise GigaVectorError("Failed to set the default consistency level")
 
     def get_default(self) -> ConsistencyLevel:
         return ConsistencyLevel(lib.gv_consistency_get_default(self._mgr))
 
     def new_session(self) -> int:
+        """A token for reads that must see the session's own writes."""
         return lib.gv_consistency_new_session(self._mgr)
+
+    def record_write(self, session: int, position: int) -> None:
+        """Note that ``session`` wrote up to ``position``."""
+        if lib.gv_consistency_update_session(self._mgr, session, position) != 0:
+            raise KeyError(session)
+
+    def session_position(self, session: int) -> int:
+        """Last position ``session`` wrote, 0 when it wrote nothing or is unknown."""
+        return lib.gv_consistency_get_session_position(self._mgr, session)
+
+    def allows(self, *, lag_ms: int = 0, position: int = 0, level: Optional[ConsistencyLevel] = None,
+               max_staleness_ms: int = 0, session: int = 0) -> bool:
+        """Whether a replica ``lag_ms`` behind and caught up to ``position`` may serve the read.
+
+        ``level`` defaults to :meth:`get_default`. STRONG always answers no, and so does SESSION for a token
+        this manager does not know.
+        """
+        config = ffi.new("GV_ConsistencyConfig *", {
+            "level": int(self.get_default() if level is None else level),
+            "max_staleness_ms": max_staleness_ms, "session_token": session})
+        answer = lib.gv_consistency_check(self._mgr, config, lag_ms, position)
+        if answer < 0:
+            raise GigaVectorError("consistency check failed")
+        return answer == 1
 
 
 @dataclass
@@ -6943,7 +7108,7 @@ class QuotaResult(IntEnum):
     EXCEEDED = 2
 
 
-class QuotaManager:
+class QuotaManager(_AutoClose):
     def __init__(self):
         self._mgr = lib.gv_quota_create()
         if self._mgr == ffi.NULL:
@@ -6953,9 +7118,6 @@ class QuotaManager:
         if self._mgr != ffi.NULL:
             lib.gv_quota_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def set_quota(self, tenant_id: str, config: QuotaConfig) -> None:
         c_cfg = ffi.new("GV_QuotaConfig *")
@@ -7006,7 +7168,7 @@ class CompressionStats:
     avg_ratio: float
 
 
-class Compressor:
+class Compressor(_AutoClose):
     def __init__(self, config: Optional[CompressionConfig] = None):
         c_cfg = ffi.new("GV_CompressionConfig *")
         lib.gv_compression_config_init(c_cfg)
@@ -7022,9 +7184,6 @@ class Compressor:
         if self._comp != ffi.NULL:
             lib.gv_compression_destroy(self._comp)
             self._comp = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def compress(self, data: bytes) -> bytes:
         bound = lib.gv_compress_bound(self._comp, len(data))
@@ -7074,7 +7233,7 @@ class WebhookStats:
     callbacks_invoked: int
 
 
-class WebhookManager:
+class WebhookManager(_AutoClose):
     def __init__(self):
         self._mgr = lib.gv_webhook_create()
         if self._mgr == ffi.NULL:
@@ -7084,9 +7243,6 @@ class WebhookManager:
         if self._mgr != ffi.NULL:
             lib.gv_webhook_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def register(self, webhook_id: str, config: WebhookConfig) -> None:
         c_cfg = ffi.new("GV_WebhookConfig *")
@@ -7128,7 +7284,7 @@ class Permission(IntEnum):
     ALL = 15
 
 
-class RBACManager:
+class RBACManager(_AutoClose):
     def __init__(self):
         self._mgr = lib.gv_rbac_create()
         if self._mgr == ffi.NULL:
@@ -7138,9 +7294,6 @@ class RBACManager:
         if self._mgr != ffi.NULL:
             lib.gv_rbac_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def create_role(self, name: str) -> None:
         if lib.gv_rbac_create_role(self._mgr, name.encode()) != 0:
@@ -7237,7 +7390,7 @@ class RankedResult:
     vector_score: float
 
 
-class RankExpr:
+class RankExpr(_AutoClose):
     def __init__(self, expression: str):
         self._expr = lib.gv_rank_expr_parse(expression.encode())
         if self._expr == ffi.NULL:
@@ -7271,9 +7424,6 @@ class RankExpr:
             lib.gv_rank_expr_destroy(self._expr)
             self._expr = ffi.NULL
 
-    def __del__(self) -> None:
-        self.close()
-
 
 class QuantType(IntEnum):
     BINARY = 0
@@ -7296,7 +7446,7 @@ class QuantConfig:
     rabitq_seed: int = 42
 
 
-class QuantCodebook:
+class QuantCodebook(_AutoClose):
     def __init__(self, _ptr: CData):
         self._cb = _ptr
 
@@ -7354,9 +7504,6 @@ class QuantCodebook:
             lib.gv_quant_codebook_destroy(self._cb)
             self._cb = ffi.NULL
 
-    def __del__(self) -> None:
-        self.close()
-
 
 class FTLanguage(IntEnum):
     ENGLISH = 0
@@ -7384,18 +7531,23 @@ class FTResult:
     match_count: int
 
 
-class FTIndex:
+def _ft_config(config: Optional[FTConfig]) -> CData:
+    """GV_FTConfig for ``config``, or the defaults."""
+    c_cfg = ffi.new("GV_FTConfig *")
+    lib.gv_ft_config_init(c_cfg)
+    if config:
+        c_cfg.language = config.language.value
+        c_cfg.enable_stemming = 1 if config.enable_stemming else 0
+        c_cfg.enable_phrase_match = 1 if config.enable_phrase_match else 0
+        c_cfg.use_blockmax_wand = 1 if config.use_blockmax_wand else 0
+        c_cfg.block_size = config.block_size
+    return c_cfg
+
+
+class FTIndex(_AutoClose):
     def __init__(self, config: Optional[FTConfig] = None):
         self._idx = None
-        c_cfg = ffi.new("GV_FTConfig *")
-        lib.gv_ft_config_init(c_cfg)
-        if config:
-            c_cfg.language = config.language.value
-            c_cfg.enable_stemming = 1 if config.enable_stemming else 0
-            c_cfg.enable_phrase_match = 1 if config.enable_phrase_match else 0
-            c_cfg.use_blockmax_wand = 1 if config.use_blockmax_wand else 0
-            c_cfg.block_size = config.block_size
-        self._idx = lib.gv_ft_create(c_cfg)
+        self._idx = lib.gv_ft_create(_ft_config(config))
         if self._idx == ffi.NULL:
             raise RuntimeError("Failed to create full-text index")
 
@@ -7403,9 +7555,6 @@ class FTIndex:
         if self._idx != ffi.NULL:
             lib.gv_ft_destroy(self._idx)
             self._idx = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def add_document(self, doc_id: int, text: str) -> None:
         if lib.gv_ft_add_document(self._idx, doc_id, text.encode()) != 0:
@@ -7466,7 +7615,7 @@ class ONNXConfig:
     optimization_level: int = 1
 
 
-class ONNXModel:
+class ONNXModel(_AutoClose):
     def __init__(self, config: ONNXConfig):
         _ka: list = []
         c_cfg = ffi.new("GV_ONNXConfig *")
@@ -7483,9 +7632,6 @@ class ONNXModel:
         if self._model != ffi.NULL:
             lib.gv_onnx_destroy(self._model)
             self._model = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
         c_docs = [ffi.new("char[]", d.encode()) for d in documents]
@@ -7535,7 +7681,7 @@ class AgentResult:
     error_message: str
 
 
-class Agent:
+class Agent(_AutoClose):
     def __init__(self, db: "Database", config: AgentConfig):
         _ka: list = []
         c_cfg = ffi.new("GV_AgentConfig *")
@@ -7555,9 +7701,6 @@ class Agent:
         if self._agent != ffi.NULL:
             lib.gv_agent_destroy(self._agent)
             self._agent = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def query(self, natural_language_query: str, k: int = 10) -> AgentResult:
         r = lib.gv_agent_query(self._agent, natural_language_query.encode(), k)
@@ -7579,11 +7722,11 @@ class Agent:
             return AgentResult(False, "", [], [], "", "Null result")
         res = AgentResult(
             success=bool(r.success),
-            response_text=ffi.string(r.response_text).decode() if r.response_text != ffi.NULL else "",
+            response_text=_str(r.response_text),
             result_indices=[r.result_indices[i] for i in range(r.result_count)] if r.result_indices != ffi.NULL else [],
             result_distances=[r.result_distances[i] for i in range(r.result_count)] if r.result_distances != ffi.NULL else [],
-            generated_filter=ffi.string(r.generated_filter).decode() if r.generated_filter != ffi.NULL else "",
-            error_message=ffi.string(r.error_message).decode() if r.error_message != ffi.NULL else "",
+            generated_filter=_str(r.generated_filter),
+            error_message=_str(r.error_message),
         )
         lib.gv_agent_free_result(r)
         return res
@@ -7598,7 +7741,7 @@ class MuveraConfig:
     normalize: bool = True
 
 
-class MuveraEncoder:
+class MuveraEncoder(_AutoClose):
     def __init__(self, config: Optional[MuveraConfig] = None):
         c_cfg = ffi.new("GV_MuveraConfig *")
         lib.gv_muvera_config_init(c_cfg)
@@ -7616,9 +7759,6 @@ class MuveraEncoder:
         if self._enc != ffi.NULL:
             lib.gv_muvera_destroy(self._enc)
             self._enc = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def encode(self, tokens: Sequence[Sequence[float]]) -> list[float]:
         num = len(tokens)
@@ -7684,7 +7824,7 @@ class SSOToken:
     is_admin: bool
 
 
-class SSOManager:
+class SSOManager(_AutoClose):
     def __init__(self, config: SSOConfig):
         if config.provider == SSOProvider.OIDC and (not config.issuer_url or not config.client_id):
             raise ValueError("OIDC SSO requires issuer_url and client_id")
@@ -7718,9 +7858,6 @@ class SSOManager:
         if mgr != ffi.NULL:
             lib.gv_sso_destroy(mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def discover(self) -> None:
         if lib.gv_sso_discover(self._mgr) != 0:
@@ -7763,9 +7900,9 @@ class SSOManager:
         for i in range(tok.group_count):
             groups.append(ffi.string(tok.groups[i]).decode())
         result = SSOToken(
-            subject=ffi.string(tok.subject).decode() if tok.subject != ffi.NULL else "",
-            email=ffi.string(tok.email).decode() if tok.email != ffi.NULL else "",
-            name=ffi.string(tok.name).decode() if tok.name != ffi.NULL else "",
+            subject=_str(tok.subject),
+            email=_str(tok.email),
+            name=_str(tok.name),
             groups=groups,
             issued_at=tok.issued_at,
             expires_at=tok.expires_at,
@@ -7809,7 +7946,7 @@ class TenantInfo:
     qps_avg: float
 
 
-class TieredManager:
+class TieredManager(_AutoClose):
     def __init__(self, config: Optional[TieredTenantConfig] = None):
         c_cfg = ffi.new("GV_TieredTenantConfig *")
         lib.gv_tiered_config_init(c_cfg)
@@ -7830,9 +7967,6 @@ class TieredManager:
         if self._mgr != ffi.NULL:
             lib.gv_tiered_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def add_tenant(self, tenant_id: str, tier: TenantTier = TenantTier.SHARED) -> None:
         if lib.gv_tiered_add_tenant(self._mgr, tenant_id.encode(), tier.value) != 0:
@@ -7898,7 +8032,7 @@ class InferenceResult:
     metadata_json: str
 
 
-class InferenceEngine:
+class InferenceEngine(_AutoClose):
     def __init__(self, db: "Database", config: Optional[InferenceConfig] = None):
         _ka: list = []
         c_cfg = ffi.new("GV_InferenceConfig *")
@@ -7921,9 +8055,6 @@ class InferenceEngine:
             lib.gv_inference_destroy(self._eng)
             self._eng = ffi.NULL
 
-    def __del__(self) -> None:
-        self.close()
-
     def add(self, text: str, metadata_json: str = "{}") -> None:
         if lib.gv_inference_add(self._eng, text.encode(), metadata_json.encode()) != 0:
             raise RuntimeError("Failed to add text")
@@ -7937,8 +8068,8 @@ class InferenceEngine:
         for i in range(rc):
             out.append(InferenceResult(
                 results[i].index, results[i].distance,
-                ffi.string(results[i].text).decode() if results[i].text != ffi.NULL else "",
-                ffi.string(results[i].metadata_json).decode() if results[i].metadata_json != ffi.NULL else "",
+                _str(results[i].text),
+                _str(results[i].metadata_json),
             ))
         lib.gv_inference_free_results(results, rc)
         return out
@@ -7955,7 +8086,7 @@ class JSONPathConfig:
     type: JSONPathType = JSONPathType.STRING
 
 
-class JSONPathIndex:
+class JSONPathIndex(_AutoClose):
     def __init__(self) -> None:
         self._idx = lib.gv_json_index_create()
         if self._idx == ffi.NULL:
@@ -7965,9 +8096,6 @@ class JSONPathIndex:
         if self._idx != ffi.NULL:
             lib.gv_json_index_destroy(self._idx)
             self._idx = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def add_path(self, config: JSONPathConfig) -> None:
         _ka: list = []
@@ -8054,7 +8182,7 @@ class CDCCursor:
     sequence_number: int
 
 
-class CDCStream:
+class CDCStream(_AutoClose):
     def __init__(self, config: Optional[CDCConfig] = None):
         c_cfg = ffi.new("GV_CDCConfig *")
         lib.gv_cdc_config_init(c_cfg)
@@ -8074,9 +8202,6 @@ class CDCStream:
             lib.gv_cdc_destroy(self._stream)
             self._stream = ffi.NULL
 
-    def __del__(self) -> None:
-        self.close()
-
     def get_cursor(self) -> CDCCursor:
         c = lib.gv_cdc_get_cursor(self._stream)
         return CDCCursor(c.sequence_number)
@@ -8093,7 +8218,7 @@ class CDCStream:
             out.append(CDCEvent(
                 events[i].sequence_number, CDCEventType(events[i].type),
                 events[i].vector_index, events[i].timestamp, events[i].dimension,
-                ffi.string(events[i].metadata_json).decode() if events[i].metadata_json != ffi.NULL else "",
+                _str(events[i].metadata_json),
             ))
         return out, CDCCursor(c_cursor.sequence_number)
 
@@ -8126,7 +8251,7 @@ class EmbeddedResult:
     distance: float
 
 
-class EmbeddedDB:
+class EmbeddedDB(_AutoClose):
     def __init__(self, config: Optional[EmbeddedConfig] = None):
         self._db = None
         _ka: list = []
@@ -8148,9 +8273,6 @@ class EmbeddedDB:
         if self._db != ffi.NULL:
             lib.gv_embedded_close(self._db)
             self._db = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def add(self, vector: Sequence[float]) -> int:
         c_vec = ffi.new("float[]", list(vector))
@@ -8219,7 +8341,16 @@ class Condition:
     version: int = 0
 
 
-class CondManager:
+def _conditions(conditions: Sequence[Condition], keep: list) -> CData:
+    return ffi.new("GV_Condition[]", [{
+        "type": cond.type.value,
+        "field_name": _cstr(cond.field_name, keep),
+        "field_value": _cstr(cond.field_value, keep),
+        "version": cond.version,
+    } for cond in conditions])
+
+
+class CondManager(_AutoClose):
     def __init__(self, db: "Database"):
         self._db = db
         self._mgr = lib.gv_cond_create(db._db)
@@ -8231,47 +8362,20 @@ class CondManager:
             lib.gv_cond_destroy(self._mgr)
             self._mgr = ffi.NULL
 
-    def __del__(self) -> None:
-        self.close()
-
     def update_vector(self, index: int, new_data: Sequence[float], conditions: Sequence[Condition]) -> ConditionalResult:
         c_data = ffi.new("float[]", list(new_data))
-        c_conds = ffi.new("GV_Condition[]", len(conditions))
-        keepalive = []
-        for i, cond in enumerate(conditions):
-            c_conds[i].type = cond.type.value
-            fn = ffi.new("char[]", cond.field_name.encode())
-            fv = ffi.new("char[]", cond.field_value.encode())
-            keepalive.extend([fn, fv])
-            c_conds[i].field_name = fn
-            c_conds[i].field_value = fv
-            c_conds[i].version = cond.version
+        keep: list = []
+        c_conds = _conditions(conditions, keep)
         return ConditionalResult(lib.gv_cond_update_vector(self._mgr, index, c_data, len(new_data), c_conds, len(conditions)))
 
     def update_metadata(self, index: int, key: str, value: str, conditions: Sequence[Condition]) -> ConditionalResult:
-        c_conds = ffi.new("GV_Condition[]", len(conditions))
-        keepalive = []
-        for i, cond in enumerate(conditions):
-            c_conds[i].type = cond.type.value
-            fn = ffi.new("char[]", cond.field_name.encode())
-            fv = ffi.new("char[]", cond.field_value.encode())
-            keepalive.extend([fn, fv])
-            c_conds[i].field_name = fn
-            c_conds[i].field_value = fv
-            c_conds[i].version = cond.version
+        keep: list = []
+        c_conds = _conditions(conditions, keep)
         return ConditionalResult(lib.gv_cond_update_metadata(self._mgr, index, key.encode(), value.encode(), c_conds, len(conditions)))
 
     def delete(self, index: int, conditions: Sequence[Condition]) -> ConditionalResult:
-        c_conds = ffi.new("GV_Condition[]", len(conditions))
-        keepalive = []
-        for i, cond in enumerate(conditions):
-            c_conds[i].type = cond.type.value
-            fn = ffi.new("char[]", cond.field_name.encode())
-            fv = ffi.new("char[]", cond.field_value.encode())
-            keepalive.extend([fn, fv])
-            c_conds[i].field_name = fn
-            c_conds[i].field_value = fv
-            c_conds[i].version = cond.version
+        keep: list = []
+        c_conds = _conditions(conditions, keep)
         return ConditionalResult(lib.gv_cond_delete(self._mgr, index, c_conds, len(conditions)))
 
     def get_version(self, index: int) -> int:
@@ -8298,7 +8402,7 @@ class TTVersionEntry:
     description: str
 
 
-class TimeTravelManager:
+class TimeTravelManager(_AutoClose):
     def __init__(self, config: Optional[TimeTravelConfig] = None):
         c_cfg = ffi.new("GV_TimeTravelConfig *")
         lib.gv_tt_config_init(c_cfg)
@@ -8315,9 +8419,6 @@ class TimeTravelManager:
         if self._mgr != ffi.NULL:
             lib.gv_tt_destroy(self._mgr)
             self._mgr = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def record_insert(self, index: int, vector: Sequence[float]) -> int:
         c_vec = ffi.new("float[]", list(vector))
@@ -8400,7 +8501,7 @@ class MediaEntry:
     mime_type: str
 
 
-class MediaStore:
+class MediaStore(_AutoClose):
     def __init__(self, config: Optional[MediaConfig] = None):
         _ka: list = []
         if config is None:
@@ -8419,9 +8520,6 @@ class MediaStore:
         if self._store != ffi.NULL:
             lib.gv_media_destroy(self._store)
             self._store = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def store_blob(self, vector_index: int, media_type: MediaType, data: bytes, filename: str = "", mime_type: str = "") -> None:
         if lib.gv_media_store_blob(self._store, vector_index, media_type.value, data, len(data),
@@ -8446,11 +8544,11 @@ class MediaStore:
             raise RuntimeError("Media entry not found")
         return MediaEntry(
             entry.vector_index, MediaType(entry.type),
-            ffi.string(entry.filename).decode() if entry.filename != ffi.NULL else "",
+            _str(entry.filename),
             entry.file_size,
-            ffi.string(entry.hash).decode() if entry.hash != ffi.NULL else "",
+            _str(entry.hash),
             entry.created_at,
-            ffi.string(entry.mime_type).decode() if entry.mime_type != ffi.NULL else "",
+            _str(entry.mime_type),
         )
 
     def delete(self, vector_index: int) -> None:
@@ -8491,7 +8589,7 @@ class SQLResult:
     column_values: list[list[str]]
 
 
-class SQLEngine:
+class SQLEngine(_AutoClose):
     def __init__(self, db: "Database"):
         self._db = db
         self._eng = lib.gv_sql_create(db._db)
@@ -8502,9 +8600,6 @@ class SQLEngine:
         if self._eng != ffi.NULL:
             lib.gv_sql_destroy(self._eng)
             self._eng = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def execute(self, query: str) -> SQLResult:
         result = ffi.new("GV_SQLResult *")
@@ -8532,7 +8627,7 @@ class SQLEngine:
                 row_vals = []
                 for j in range(result.column_count):
                     ptr = result.column_values[i * result.column_count + j]
-                    row_vals.append(ffi.string(ptr).decode() if ptr != ffi.NULL else "")
+                    row_vals.append(_str(ptr))
                 cell_values.append(row_vals)
         out = SQLResult(indices, distances, metadata, result.row_count, columns, cell_values)
         lib.gv_sql_free_result(result)
@@ -8547,7 +8642,7 @@ class SQLEngine:
     @property
     def last_error(self) -> str:
         err = lib.gv_sql_last_error(self._eng)
-        return ffi.string(err).decode() if err != ffi.NULL else ""
+        return _str(err)
 
 
 class PhaseType(IntEnum):
@@ -8569,14 +8664,31 @@ class PhasedResult:
 class PipelineStats:
     phase_count: int
     total_latency_ms: float
+    input_counts: List[int] = field(default_factory=list)
+    output_counts: List[int] = field(default_factory=list)
+    latencies_ms: List[float] = field(default_factory=list)
 
 
-class Pipeline:
+class Pipeline(_Closeable):
+    """Search in stages: a wide vector search, then phases that filter or rescore what is left.
+
+    Start with :meth:`add_ann`; every phase returns the pipeline, so calls can be chained. Scores are
+    distances (smaller is better) until a rescoring phase turns them into scores (larger is better).
+    Closing the database closes the pipeline.
+    """
+
     def __init__(self, db: "Database"):
         self._db = db
-        self._pipe = lib.gv_pipeline_create(db._db)
+        self._keep: list[Any] = []
+        self._failure: list[BaseException] = []
+        self._bind()
+
+    @_with_db
+    def _bind(self) -> None:
+        self._pipe = lib.gv_pipeline_create(self._db._db)
         if self._pipe == ffi.NULL:
             raise RuntimeError("Failed to create pipeline")
+        self._db._dependents.add(self)
 
     def close(self) -> None:
         if self._pipe != ffi.NULL:
@@ -8584,32 +8696,98 @@ class Pipeline:
             self._pipe = ffi.NULL
 
     def __del__(self) -> None:
-        self.close()
+        if hasattr(self, "_pipe"):
+            self.close()
 
+    @_with_db
+    def _add(self, kind: int, output_k: int, problem: str, **params: Any) -> "Pipeline":
+        config = ffi.new("GV_PhaseConfig *", {"type": kind, "output_k": output_k, "params": params})
+        count = self.phase_count
+        if lib.gv_pipeline_add_phase(self._pipe, config) < 0:
+            if count == 0 and kind != lib.GV_PHASE_ANN:
+                problem = "the first phase must be add_ann"
+            elif count >= 8:
+                problem = "a pipeline holds at most 8 phases"
+            raise ValueError(problem)
+        return self
+
+    def add_ann(self, k: int = 100, distance: DistanceType = DistanceType.EUCLIDEAN) -> "Pipeline":
+        """Fetch the ``k`` nearest rows; the first phase."""
+        return self._add(lib.GV_PHASE_ANN, k, "cannot add the phase", ann={"distance_type": int(distance)})
+
+    def add_filter(self, filter_expr: str | dict[str, Any]) -> "Pipeline":
+        """Keep the rows whose metadata matches a filter expression or ``where`` dict."""
+        text = ffi.new("char[]", _filter_text(filter_expr))
+        return self._add(lib.GV_PHASE_FILTER, 0, f"invalid filter {filter_expr!r}", filter={"filter_expr": text})
+
+    def add_expression(self, expression: str, k: int = 0) -> "Pipeline":
+        """Rescore with an expression such as ``"0.7 * _score + 0.3 * popularity"`` and keep the best ``k``.
+
+        ``_score`` is the similarity or score so far; any other name reads that metadata field as a number,
+        0 when missing. ``k`` 0 keeps every row.
+        """
+        text = ffi.new("char[]", expression.encode())
+        return self._add(lib.GV_PHASE_RERANK_EXPR, k, f"invalid expression {expression!r}",
+                         expr={"expression": text})
+
+    def add_mmr(self, k: int = 0, relevance: float = 0.7) -> "Pipeline":
+        """Reorder for variety and keep ``k``: ``relevance`` 1 ignores variety, 0 ignores relevance."""
+        return self._add(lib.GV_PHASE_RERANK_MMR, k, "cannot add the phase", mmr={"lambda": relevance})
+
+    def add_callback(self, score: Callable[[int, float], float], k: int = 0) -> "Pipeline":
+        """Rescore with ``score(index, score_so_far)`` and keep the best ``k``."""
+        def rescore(index: int, current: float, _data: CData) -> float:
+            try:
+                return current if self._failure else float(score(index, current))
+            except BaseException as e:
+                self._failure.append(e)
+                return current
+
+        callback = ffi.callback("GV_RerankCallback", rescore)
+        self._add(lib.GV_PHASE_RERANK_CALLBACK, k, "cannot add the phase", callback={"fn": callback})
+        self._keep.append(callback)
+        return self
+
+    @_with_db
     def clear_phases(self) -> None:
         lib.gv_pipeline_clear_phases(self._pipe)
+        self._keep.clear()
 
     @property
     def phase_count(self) -> int:
         return lib.gv_pipeline_phase_count(self._pipe)
 
+    @_with_db
     def execute(self, query: Sequence[float], final_k: int = 10) -> list[PhasedResult]:
+        """Run every phase and return at most ``final_k`` rows, best first."""
+        if final_k <= 0:
+            raise ValueError("final_k must be positive")
         if self.phase_count == 0:
-            return []
-        c_q = ffi.new("float[]", list(query))
+            raise ValueError("the pipeline has no phases; start with add_ann")
+        if len(query) != self._db.dimension:
+            raise ValueError(f"expected {self._db.dimension} dimensions, got {len(query)}")
         results = ffi.new("GV_PhasedResult[]", final_k)
-        rc = lib.gv_pipeline_execute(self._pipe, c_q, len(query), final_k, results)
-        if rc < 0:
-            raise RuntimeError("Pipeline execution failed")
-        return [PhasedResult(results[i].index, results[i].score, results[i].phase_reached) for i in range(rc)]
+        self._failure.clear()
+        lib.gv_last_error_clear()
+        n = lib.gv_pipeline_execute(self._pipe, _as_float_buffer(query), len(query), final_k, results)
+        if self._failure:
+            raise self._failure[0]
+        if n < 0:
+            raise GigaVectorError(_reason("Pipeline execution failed"))
+        return [PhasedResult(results[i].index, results[i].score, results[i].phase_reached) for i in range(n)]
 
     def get_stats(self) -> PipelineStats:
+        """Counts and latency of the last execution."""
         stats = ffi.new("GV_PipelineStats *")
         if lib.gv_pipeline_get_stats(self._pipe, stats) != 0:
             return PipelineStats(0, 0.0)
-        result = PipelineStats(stats.phase_count, stats.total_latency_ms)
-        lib.gv_pipeline_free_stats(stats)
-        return result
+        try:
+            n = stats.phase_count
+            return PipelineStats(n, stats.total_latency_ms, *(ffi.unpack(p, n) if n and p != ffi.NULL else []
+                                 for p in (stats.phase_input_counts, stats.phase_output_counts,
+                                           stats.phase_latencies_ms)))
+        finally:
+            lib.gv_pipeline_free_stats(stats)
 
 
 @dataclass(frozen=True)
@@ -8640,7 +8818,7 @@ class LearnedSparseStats:
     vocab_used: int
 
 
-class LearnedSparseIndex:
+class LearnedSparseIndex(_AutoClose):
     def __init__(self, config: Optional[LearnedSparseConfig] = None):
         c_cfg = ffi.new("GV_LearnedSparseConfig *")
         lib.gv_ls_config_init(c_cfg)
@@ -8657,9 +8835,6 @@ class LearnedSparseIndex:
         if self._idx != ffi.NULL:
             lib.gv_ls_destroy(self._idx)
             self._idx = ffi.NULL
-
-    def __del__(self) -> None:
-        self.close()
 
     def insert(self, entries: Sequence[LearnedSparseEntry]) -> int:
         c_entries = ffi.new("GV_SparseEntry[]", len(entries))
@@ -8724,14 +8899,7 @@ class GraphDBConfig:
     enforce_referential_integrity: bool = True
 
 
-@dataclass
-class GraphPath:
-    node_ids: List[int]
-    edge_ids: List[int]
-    total_weight: float
-
-
-class GraphDB:
+class GraphDB(GraphAlgorithms):
     """Property graph database with traversal and analytics."""
 
     def __init__(self, config: Optional[GraphDBConfig] = None):
@@ -8749,6 +8917,16 @@ class GraphDB:
         if hasattr(self, "_g") and self._g != ffi.NULL:
             lib.gv_graph_destroy(self._g)
 
+    @staticmethod
+    def _take_text(ptr) -> Optional[str]:
+        """Decode and free a string the library allocated for us; None for NULL."""
+        if ptr == ffi.NULL:
+            return None
+        try:
+            return ffi.string(ptr).decode()
+        finally:
+            lib.gv_free(ptr)
+
     def add_node(self, label: str) -> int:
         nid = lib.gv_graph_add_node(self._g, label.encode())
         if nid == 0:
@@ -8760,20 +8938,14 @@ class GraphDB:
             raise RuntimeError(f"Failed to remove node {node_id}")
 
     def get_node_label(self, node_id: int) -> Optional[str]:
-        node = lib.gv_graph_get_node(self._g, node_id)
-        if node == ffi.NULL:
-            return None
-        return ffi.string(node.label).decode() if node.label != ffi.NULL else None
+        return self._take_text(lib.gv_graph_copy_node_label(self._g, node_id))
 
     def set_node_prop(self, node_id: int, key: str, value: str) -> None:
         if lib.gv_graph_set_node_prop(self._g, node_id, key.encode(), value.encode()) != 0:
             raise RuntimeError(f"Failed to set node property {key}")
 
     def get_node_prop(self, node_id: int, key: str) -> Optional[str]:
-        val = lib.gv_graph_get_node_prop(self._g, node_id, key.encode())
-        if val == ffi.NULL:
-            return None
-        return ffi.string(val).decode()
+        return self._take_text(lib.gv_graph_copy_node_prop(self._g, node_id, key.encode()))
 
     def find_nodes_by_label(self, label: str, max_count: int = 1024) -> List[int]:
         out = ffi.new("uint64_t[]", max_count)
@@ -8793,15 +8965,17 @@ class GraphDB:
             raise RuntimeError(f"Failed to remove edge {edge_id}")
 
     def get_edge(self, edge_id: int):
-        edge = lib.gv_graph_get_edge(self._g, edge_id)
-        if edge == ffi.NULL:
+        ends = ffi.new("uint64_t[2]")
+        weight = ffi.new("float *")
+        label = ffi.new("char **")
+        if lib.gv_graph_copy_edge(self._g, edge_id, ends, ends + 1, weight, label) != 0:
             return None
         return {
-            "edge_id": edge.edge_id,
-            "source_id": edge.source_id,
-            "target_id": edge.target_id,
-            "label": ffi.string(edge.label).decode() if edge.label != ffi.NULL else None,
-            "weight": edge.weight,
+            "edge_id": edge_id,
+            "source_id": ends[0],
+            "target_id": ends[1],
+            "label": self._take_text(label[0]),
+            "weight": weight[0],
         }
 
     def set_edge_prop(self, edge_id: int, key: str, value: str) -> None:
@@ -8809,10 +8983,7 @@ class GraphDB:
             raise RuntimeError(f"Failed to set edge property {key}")
 
     def get_edge_prop(self, edge_id: int, key: str) -> Optional[str]:
-        val = lib.gv_graph_get_edge_prop(self._g, edge_id, key.encode())
-        if val == ffi.NULL:
-            return None
-        return ffi.string(val).decode()
+        return self._take_text(lib.gv_graph_copy_edge_prop(self._g, edge_id, key.encode()))
 
     def get_edges_out(self, node_id: int, max_count: int = 1024) -> List[int]:
         out = ffi.new("uint64_t[]", max_count)
@@ -8862,13 +9033,7 @@ class GraphDB:
         rc = lib.gv_graph_shortest_path(self._g, from_id, to_id, path)
         if rc != 0:
             return None
-        result = GraphPath(
-            node_ids=[path.node_ids[i] for i in range(path.length + 1)],
-            edge_ids=[path.edge_ids[i] for i in range(path.length)],
-            total_weight=path.total_weight,
-        )
-        lib.gv_graph_free_path(path)
-        return result
+        return _take_path(path)
 
     def all_paths(self, from_id: int, to_id: int, max_depth: int = 10,
                   max_paths: int = 64) -> List[GraphPath]:
@@ -8876,16 +9041,7 @@ class GraphDB:
         n = lib.gv_graph_all_paths(self._g, from_id, to_id, max_depth, paths, max_paths)
         if n < 0:
             raise RuntimeError("all_paths failed")
-        results = []
-        for i in range(n):
-            p = paths[i]
-            results.append(GraphPath(
-                node_ids=[p.node_ids[j] for j in range(p.length + 1)],
-                edge_ids=[p.edge_ids[j] for j in range(p.length)],
-                total_weight=p.total_weight,
-            ))
-            lib.gv_graph_free_path(paths + i)
-        return results
+        return [_take_path(paths + i) for i in range(n)]
 
     def pagerank(self, node_id: int, iterations: int = 20, damping: float = 0.85) -> float:
         return lib.gv_graph_pagerank(self._g, node_id, iterations, damping)
@@ -9001,6 +9157,36 @@ class KGStats:
     embedding_count: int
 
 
+class CypherError(GigaVectorError):
+    """A Cypher statement that does not parse or cannot run."""
+
+    retryable = False
+
+
+@dataclass(frozen=True)
+class CypherResult:
+    """Rows of a Cypher statement, every value as text or None; iterate for one dict per row."""
+
+    columns: list[str]
+    rows: list[tuple[Optional[str], ...]]
+    nodes_created: int
+    relationships_created: int
+
+    def __iter__(self) -> Iterator[dict[str, Optional[str]]]:
+        return (dict(zip(self.columns, row)) for row in self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+
+def _take_kg_results(out: CData, n: int) -> List[KGSearchResult]:
+    """Copy C search results and free them."""
+    results = [KGSearchResult(entity_id=r.entity_id, name=_str(r.name), type=_str(r.type), similarity=r.similarity)
+               for r in (out[i] for i in range(n))]
+    lib.gv_kg_free_search_results(out, n)
+    return results
+
+
 class KnowledgeGraph:
     """Knowledge graph with entities, relations, triples, embeddings, and analytics."""
 
@@ -9014,6 +9200,7 @@ class KnowledgeGraph:
             c_cfg.similarity_threshold = config.similarity_threshold
             c_cfg.link_prediction_threshold = config.link_prediction_threshold
             c_cfg.max_entities = config.max_entities
+        self._closed = True
         self._kg = lib.gv_kg_create(c_cfg)
         if self._kg == ffi.NULL:
             raise RuntimeError("Failed to create knowledge graph")
@@ -9040,6 +9227,50 @@ class KnowledgeGraph:
             operation="kg_add_entity",
         )
 
+    @property
+    def graph(self) -> GraphView:
+        """Graph algorithms over this knowledge graph: entity ids are node ids, relation ids edge ids."""
+        return GraphView(self)
+
+    def cypher(self, query: str, **parameters: Any) -> CypherResult:
+        """Run a Cypher statement.
+
+        Args:
+            query: Entities are nodes labelled by their type; relations are edges typed by their predicate.
+            parameters: Values for ``$name`` in the query, passed as text and compared as numbers where both
+                sides are numeric.
+
+        Raises:
+            CypherError: The statement does not parse or cannot run.
+        """
+        if self._closed:
+            raise RuntimeError("knowledge graph is closed")
+        engine = lib.gv_cypher_create(self._kg)
+        if engine == ffi.NULL:
+            raise MemoryError("Failed to create the Cypher engine")
+        try:
+            keep: list[Any] = []
+            for name, value in parameters.items():
+                if value is None:
+                    raise TypeError(f"parameter {name!r} is None; use IS NULL in the query")
+                if lib.gv_cypher_set_parameter(engine, _cstr(name, keep), _cstr(_metadata_value(value), keep)) != 0:
+                    raise MemoryError("Failed to set a Cypher parameter")
+            out = ffi.new("GV_CypherResult *")
+            if lib.gv_cypher_execute(engine, _cstr(query, keep), out) != 0:
+                raise CypherError(ffi.string(lib.gv_cypher_last_error(engine)).decode("utf-8", "replace"))
+            try:
+                width = out.column_count
+                cells = [None if c == ffi.NULL else ffi.string(c).decode("utf-8", "replace")
+                         for c in out.column_values[0:out.row_count * width]] if out.row_count and width else []
+                return CypherResult(
+                    columns=[ffi.string(out.column_names[i]).decode() for i in range(width)],
+                    rows=[tuple(cells[i:i + width]) for i in range(0, len(cells), width)] if width else [],
+                    nodes_created=out.nodes_created, relationships_created=out.relationships_created)
+            finally:
+                lib.gv_cypher_free_result(out)
+        finally:
+            lib.gv_cypher_destroy(engine)
+
     def _add_entity_once(self, name: str, type_: str, embedding: Optional[List[float]] = None) -> int:
         if embedding:
             c_emb = ffi.new("float[]", embedding)
@@ -9061,8 +9292,8 @@ class KnowledgeGraph:
         try:
             return {
                 "entity_id": e.entity_id,
-                "name": ffi.string(e.name).decode() if e.name != ffi.NULL else "",
-                "type": ffi.string(e.type).decode() if e.type != ffi.NULL else "",
+                "name": _str(e.name),
+                "type": _str(e.type),
                 "dimension": e.dimension,
                 "confidence": e.confidence,
             }
@@ -9129,10 +9360,10 @@ class KnowledgeGraph:
         triples = [
             KGTriple(
                 subject_id=out[i].subject_id,
-                subject_name=ffi.string(out[i].subject_name).decode() if out[i].subject_name != ffi.NULL else "",
-                predicate=ffi.string(out[i].predicate).decode() if out[i].predicate != ffi.NULL else "",
+                subject_name=_str(out[i].subject_name),
+                predicate=_str(out[i].predicate),
                 object_id=out[i].object_id,
-                object_name=ffi.string(out[i].object_name).decode() if out[i].object_name != ffi.NULL else "",
+                object_name=_str(out[i].object_name),
                 score=out[i].score,
             )
             for i in range(n)
@@ -9168,10 +9399,10 @@ class KnowledgeGraph:
         triples = [
             KGTriple(
                 subject_id=out[i].subject_id,
-                subject_name=ffi.string(out[i].subject_name).decode() if out[i].subject_name != ffi.NULL else "",
-                predicate=ffi.string(out[i].predicate).decode() if out[i].predicate != ffi.NULL else "",
+                subject_name=_str(out[i].subject_name),
+                predicate=_str(out[i].predicate),
                 object_id=out[i].object_id,
-                object_name=ffi.string(out[i].object_name).decode() if out[i].object_name != ffi.NULL else "",
+                object_name=_str(out[i].object_name),
                 score=out[i].score,
             )
             for i in range(n)
@@ -9196,7 +9427,7 @@ class KnowledgeGraph:
                 "relation_id": r.relation_id,
                 "subject_id": r.subject_id,
                 "object_id": r.object_id,
-                "predicate": ffi.string(r.predicate).decode() if r.predicate != ffi.NULL else "",
+                "predicate": _str(r.predicate),
                 "weight": r.weight,
             }
         finally:
@@ -9220,10 +9451,10 @@ class KnowledgeGraph:
             t = out[i]
             results.append(KGTriple(
                 subject_id=t.subject_id,
-                subject_name=ffi.string(t.subject_name).decode() if t.subject_name != ffi.NULL else "",
-                predicate=ffi.string(t.predicate).decode() if t.predicate != ffi.NULL else "",
+                subject_name=_str(t.subject_name),
+                predicate=_str(t.predicate),
                 object_id=t.object_id,
-                object_name=ffi.string(t.object_name).decode() if t.object_name != ffi.NULL else "",
+                object_name=_str(t.object_name),
                 score=t.score,
             ))
         lib.gv_kg_free_triples(out, n)
@@ -9235,17 +9466,7 @@ class KnowledgeGraph:
         n = lib.gv_kg_search_similar(self._kg, c_emb, len(query_embedding), k, out)
         if n < 0:
             raise RuntimeError("Failed to search similar entities")
-        results = []
-        for i in range(n):
-            r = out[i]
-            results.append(KGSearchResult(
-                entity_id=r.entity_id,
-                name=ffi.string(r.name).decode() if r.name != ffi.NULL else "",
-                type=ffi.string(r.type).decode() if r.type != ffi.NULL else "",
-                similarity=r.similarity,
-            ))
-        lib.gv_kg_free_search_results(out, n)
-        return results
+        return _take_kg_results(out, n)
 
     def search_by_text(self, text: str, query_embedding: Optional[List[float]] = None,
                        k: int = 10) -> List[KGSearchResult]:
@@ -9260,17 +9481,7 @@ class KnowledgeGraph:
         n = lib.gv_kg_search_by_text(self._kg, text.encode(), emb_ptr, dim, k, out)
         if n < 0:
             raise RuntimeError("Failed to search by text")
-        results = []
-        for i in range(n):
-            r = out[i]
-            results.append(KGSearchResult(
-                entity_id=r.entity_id,
-                name=ffi.string(r.name).decode() if r.name != ffi.NULL else "",
-                type=ffi.string(r.type).decode() if r.type != ffi.NULL else "",
-                similarity=r.similarity,
-            ))
-        lib.gv_kg_free_search_results(out, n)
-        return results
+        return _take_kg_results(out, n)
 
     def hybrid_search(self, query_embedding: List[float], entity_type: Optional[str] = None,
                       predicate_filter: Optional[str] = None, k: int = 10) -> List[KGSearchResult]:
@@ -9281,17 +9492,7 @@ class KnowledgeGraph:
         n = lib.gv_kg_hybrid_search(self._kg, c_emb, len(query_embedding), c_type, c_pred, k, out)
         if n < 0:
             raise RuntimeError("Failed to perform hybrid search")
-        results = []
-        for i in range(n):
-            r = out[i]
-            results.append(KGSearchResult(
-                entity_id=r.entity_id,
-                name=ffi.string(r.name).decode() if r.name != ffi.NULL else "",
-                type=ffi.string(r.type).decode() if r.type != ffi.NULL else "",
-                similarity=r.similarity,
-            ))
-        lib.gv_kg_free_search_results(out, n)
-        return results
+        return _take_kg_results(out, n)
 
     def resolve_entity(self, name: str, type_: str, embedding: Optional[List[float]] = None) -> int:
         if embedding:
@@ -9313,7 +9514,7 @@ class KnowledgeGraph:
             p = out[i]
             results.append(KGLinkPrediction(
                 entity_a=p.entity_a, entity_b=p.entity_b,
-                predicted_predicate=ffi.string(p.predicted_predicate).decode() if p.predicted_predicate != ffi.NULL else "",
+                predicted_predicate=_str(p.predicted_predicate),
                 confidence=p.confidence,
             ))
         return results
@@ -9332,7 +9533,7 @@ class KnowledgeGraph:
             p = out[i]
             results.append(KGLinkPrediction(
                 entity_a=p.entity_a, entity_b=p.entity_b,
-                predicted_predicate=ffi.string(p.predicted_predicate).decode() if p.predicted_predicate != ffi.NULL else "",
+                predicted_predicate=_str(p.predicted_predicate),
                 confidence=p.confidence,
             ))
         return results
@@ -10394,7 +10595,7 @@ class PostingVector:
     data: list[float]
 
 
-class PostingCatalog:
+class PostingCatalog(_Closeable):
     """On-disk append-only posting list catalog for larger-than-RAM partitions."""
 
     def __init__(self, base_dir: str, sector_size: int = 4096) -> None:
@@ -10409,17 +10610,6 @@ class PostingCatalog:
         if self._cat != ffi.NULL:
             lib.gv_posting_catalog_close(self._cat)
             self._cat = ffi.NULL
-
-    def __enter__(self) -> "PostingCatalog":
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def set_cache_mb(self, cache_size_mb: int) -> None:
         lib.gv_posting_catalog_set_cache_mb(self._cat, cache_size_mb)

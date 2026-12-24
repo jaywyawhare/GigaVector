@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -155,8 +157,6 @@ class TestAPI(unittest.TestCase):
                 self.assertLess(hits[0].distance, 0.25)
 
     def test_replication_leader_append_wal(self):
-        from gigavector import ReplicationManager, ReplicationConfig
-
         with Database.open(None, dimension=4, index=IndexType.FLAT) as db:
             with Database.open(None, dimension=4, index=IndexType.FLAT) as follower_db:
                 config = ReplicationConfig(node_id="test-node")
@@ -166,6 +166,22 @@ class TestAPI(unittest.TestCase):
                     mgr.register_follower_db("follower-1", follower_db)
                     mgr.leader_append_wal(5, 100)
                     mgr.sync_commit(2000)
+
+    def test_open_auto_picks_an_index(self):
+        with Database.open_auto(None, dimension=4) as db:
+            db.add_vector([1.0, 0.0, 0.0, 0.0])
+            self.assertEqual(db.search([1.0, 0.0, 0.0, 0.0], k=1)[0].distance, 0.0)
+
+    def test_finalizer_inside_the_cffi_lock_does_not_deadlock(self):
+        """The garbage collector may finalize an object while cffi holds its lock to parse a type."""
+        code = (
+            "from gigavector import GraphDB\n"
+            "from gigavector._ffi import ffi\n"
+            "g = GraphDB()\n"
+            "with ffi._lock:\n"
+            "    del g\n"
+        )
+        subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
 
 
 if __name__ == "__main__":

@@ -44,7 +44,7 @@ def is_retryable(exc: BaseException) -> bool:
     """Return False for validation errors; retry most runtime/I/O failures."""
     if isinstance(exc, (ValueError, TypeError, KeyError, AttributeError)):
         return False
-    return True
+    return getattr(exc, "retryable", True)
 
 
 def call_with_retry(

@@ -232,8 +232,9 @@ int gv_db_set_access_tiering_policy(GV_Database *db, uint64_t access_recency_win
 int gv_db_record_vector_access(GV_Database *db, size_t vec_id);
 int gv_db_warmup(GV_Database *db);
 double gv_db_evaluate_recall(const GV_Database *db, const float *queries, size_t nq, size_t dim, size_t k, GV_DistanceType metric);
-int gv_db_import_csv(GV_Database *db, const char *path, char delimiter, int has_header, int id_column);
-int gv_db_import_jsonl(GV_Database *db, const char *path);
+typedef struct { size_t imported; size_t skipped; size_t errors; } GV_ImportReport;
+int gv_db_import_csv(GV_Database *db, const char *path, char delimiter, int has_header, int id_column, GV_ImportReport *out);
+int gv_db_import_jsonl(GV_Database *db, const char *path, GV_ImportReport *out);
 int gv_db_ivfpq_train(GV_Database *db, const float *data, size_t count, size_t dimension);
 int gv_db_ivfflat_train(GV_Database *db, const float *data, size_t count, size_t dimension);
 int gv_db_ivfdisk_train(GV_Database *db, const float *data, size_t count, size_t dimension);
@@ -2551,6 +2552,34 @@ size_t gv_ft_doc_count(const GV_FTIndex *idx);
 int gv_ft_save(const GV_FTIndex *idx, const char *path);
 GV_FTIndex *gv_ft_load(const char *path);
 
+typedef enum { GV_TEXT_PREFIX_OFF = 0, GV_TEXT_PREFIX_LAST = 1, GV_TEXT_PREFIX_STAR = 2 } GV_TextPrefixMode;
+
+typedef struct {
+    const void *allow;
+    GV_TextPrefixMode prefix;
+    int fuzzy;
+    size_t max_expansions;
+} GV_TextSearchOptions;
+
+typedef struct {
+    const char *pre_tag;
+    const char *post_tag;
+    size_t max_length;
+    int escape_html;
+} GV_TextHighlightOptions;
+
+void text_search_options_init(GV_TextSearchOptions *opts);
+void text_highlight_options_init(GV_TextHighlightOptions *opts);
+void text_highlight_free(char *s);
+int db_text_enable(GV_Database *db, const char *field, const GV_FTConfig *config);
+int db_text_disable(GV_Database *db);
+int db_text_field(const GV_Database *db, char *out, size_t out_size);
+int db_text_search(const GV_Database *db, const char *query, size_t k, const GV_TextSearchOptions *opts, const char *filter_expr, GV_FTResult *results);
+int db_text_search_phrase(const GV_Database *db, const char *phrase, size_t k, const GV_TextSearchOptions *opts, const char *filter_expr, GV_FTResult *results);
+char *db_text_highlight(const GV_Database *db, size_t id, const char *query, const GV_TextSearchOptions *search, const GV_TextHighlightOptions *opts);
+int hybrid_search_opts(GV_HybridSearcher *searcher, const float *query_vector, const char *query_text, size_t k, const GV_TextSearchOptions *opts, const char *filter_expr, GV_HybridResult *results, void *stats);
+uint64_t db_compaction_epoch(const GV_Database *db);
+
 /* ONNX Model Serving */
 
 typedef struct {
@@ -3001,11 +3030,29 @@ typedef struct {
     double total_latency_ms;
 } GV_PipelineStats;
 
+typedef struct GV_Filter GV_Filter;
+GV_Filter *filter_parse(const char *expr);
+void filter_destroy(GV_Filter *filter);
+
+typedef float (*GV_RerankCallback)(size_t index, float current_score, const void *user_data);
+typedef struct {
+    GV_PhaseType type;
+    size_t output_k;
+    union {
+        struct { int distance_type; size_t ef_search; } ann;
+        struct { const char *expression; } expr;
+        struct { float lambda; } mmr;
+        struct { GV_RerankCallback fn; void *data; } callback;
+        struct { const char *filter_expr; } filter;
+        struct { void *codebook; const uint8_t *codes; size_t code_stride; size_t codes_count; } quant;
+    } params;
+} GV_PhaseConfig;
+
 typedef struct GV_Pipeline GV_Pipeline;
 
 GV_Pipeline *gv_pipeline_create(const void *db);
 void gv_pipeline_destroy(GV_Pipeline *pipe);
-int gv_pipeline_add_phase(GV_Pipeline *pipe, const void *config);
+int gv_pipeline_add_phase(GV_Pipeline *pipe, const GV_PhaseConfig *config);
 void gv_pipeline_clear_phases(GV_Pipeline *pipe);
 size_t gv_pipeline_phase_count(const GV_Pipeline *pipe);
 int gv_pipeline_execute(GV_Pipeline *pipe, const float *query, size_t dimension, size_t final_k, GV_PhasedResult *results);
@@ -3124,6 +3171,10 @@ uint64_t gv_graph_add_node(GV_GraphDB *g, const char *label);
 int gv_graph_remove_node(GV_GraphDB *g, uint64_t node_id);
 const GV_GraphNode *gv_graph_get_node(const GV_GraphDB *g, uint64_t node_id);
 int gv_graph_set_node_prop(GV_GraphDB *g, uint64_t node_id, const char *key, const char *value);
+char *gv_graph_copy_node_label(const GV_GraphDB *g, uint64_t node_id);
+char *gv_graph_copy_node_prop(const GV_GraphDB *g, uint64_t node_id, const char *key);
+int gv_graph_copy_edge(const GV_GraphDB *g, uint64_t edge_id, uint64_t *source, uint64_t *target, float *weight, char **label);
+char *gv_graph_copy_edge_prop(const GV_GraphDB *g, uint64_t edge_id, const char *key);
 const char *gv_graph_get_node_prop(const GV_GraphDB *g, uint64_t node_id, const char *key);
 int gv_graph_find_nodes_by_label(const GV_GraphDB *g, const char *label, uint64_t *out_ids, size_t max_count);
 
@@ -3261,6 +3312,210 @@ int gv_cypher_execute(GV_CypherEngine *eng, const char *query, GV_CypherResult *
 void gv_cypher_free_result(GV_CypherResult *result);
 const char *gv_cypher_last_error(const GV_CypherEngine *eng);
 
+const GV_GraphDB *kg_graph(const GV_KnowledgeGraph *kg);
+
+/* ---- graph algorithms ---- */
+typedef struct {
+    uint64_t *node_ids;
+    double   *scores;
+    size_t    count;
+} GV_GraphNodeScores;
+void graph_node_scores_free(GV_GraphNodeScores *s);
+typedef struct {
+    uint64_t *node_ids;
+    int64_t  *labels;
+    size_t    count;
+    size_t    num_labels;
+} GV_GraphNodeLabels;
+void graph_node_labels_free(GV_GraphNodeLabels *l);
+typedef struct {
+    uint64_t *node_ids;
+    float    *vectors;
+    size_t    count;
+    size_t    dim;
+} GV_GraphEmbeddings;
+void graph_embeddings_free(GV_GraphEmbeddings *e);
+typedef struct {
+    uint64_t *edge_ids;
+    size_t    count;
+    double    total_weight;
+} GV_GraphEdgeSet;
+void graph_edge_set_free(GV_GraphEdgeSet *s);
+int graph_betweenness_centrality(const GV_GraphDB *g, int weighted, int directed, GV_GraphNodeScores *out);
+int graph_betweenness_centrality_approx(const GV_GraphDB *g, int weighted, int directed, size_t num_pivots, GV_GraphNodeScores *out);
+int graph_closeness_centrality(const GV_GraphDB *g, int weighted, int directed, GV_GraphNodeScores *out);
+int graph_harmonic_centrality(const GV_GraphDB *g, int weighted, int directed, GV_GraphNodeScores *out);
+int graph_eigenvector_centrality(const GV_GraphDB *g, size_t max_iters, double tol, GV_GraphNodeScores *out);
+int graph_degree_centrality(const GV_GraphDB *g, int mode, GV_GraphNodeScores *out);
+int graph_pagerank_all(const GV_GraphDB *g, size_t iters, double damping, GV_GraphNodeScores *out);
+int graph_personalized_pagerank(const GV_GraphDB *g, const uint64_t *sources, size_t num_sources, size_t iters, double damping, GV_GraphNodeScores *out);
+int graph_article_rank(const GV_GraphDB *g, size_t iters, double damping, GV_GraphNodeScores *out);
+int graph_hits(const GV_GraphDB *g, size_t iters, double tol, GV_GraphNodeScores *hubs, GV_GraphNodeScores *authorities);
+int graph_khop_reachable(const GV_GraphDB *g, const uint64_t *sources, size_t num_sources, size_t k, int directed, GV_GraphNodeScores *out);
+int graph_spread_activation(const GV_GraphDB *g, const uint64_t *seeds, size_t num_seeds, size_t iters, double decay, int directed, int weighted, GV_GraphNodeScores *out);
+int graph_label_propagation(const GV_GraphDB *g, size_t max_iters, GV_GraphNodeLabels *out);
+int graph_louvain(const GV_GraphDB *g, size_t max_passes, GV_GraphNodeLabels *out);
+int graph_leiden(const GV_GraphDB *g, size_t max_levels, GV_GraphNodeLabels *out);
+int graph_triangle_count(const GV_GraphDB *g, GV_GraphNodeScores *out, uint64_t *total);
+int graph_kcore(const GV_GraphDB *g, GV_GraphNodeLabels *out);
+int graph_strongly_connected_components(const GV_GraphDB *g, GV_GraphNodeLabels *out);
+int graph_single_source_shortest_path(const GV_GraphDB *g, uint64_t source, int weighted, int directed, GV_GraphNodeScores *out);
+typedef double (*GV_GraphHeuristic)(uint64_t node_id, uint64_t goal_id, void *user);
+int graph_astar(const GV_GraphDB *g, uint64_t from, uint64_t to, GV_GraphHeuristic heuristic, void *user, GV_GraphPath *path);
+int graph_detect_cycle(const GV_GraphDB *g, int *is_dag, GV_GraphPath *cycle_out);
+int graph_minimum_spanning_forest(const GV_GraphDB *g, GV_GraphEdgeSet *out);
+double graph_max_flow(const GV_GraphDB *g, uint64_t source, uint64_t sink);
+double graph_common_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b);
+double graph_total_neighbors(const GV_GraphDB *g, uint64_t a, uint64_t b);
+double graph_preferential_attachment(const GV_GraphDB *g, uint64_t a, uint64_t b);
+double graph_jaccard_similarity(const GV_GraphDB *g, uint64_t a, uint64_t b);
+double graph_cosine_neighborhood(const GV_GraphDB *g, uint64_t a, uint64_t b);
+double graph_adamic_adar(const GV_GraphDB *g, uint64_t a, uint64_t b);
+double graph_resource_allocation(const GV_GraphDB *g, uint64_t a, uint64_t b);
+typedef enum {
+    GV_GSIM_JACCARD = 0, GV_GSIM_COSINE, GV_GSIM_COMMON_NEIGHBORS, GV_GSIM_ADAMIC_ADAR, GV_GSIM_RESOURCE_ALLOCATION, GV_GSIM_PREFERENTIAL_ATTACHMENT
+} GV_GraphSimMeasure;
+int graph_topk_similar(const GV_GraphDB *g, uint64_t node, GV_GraphSimMeasure measure, size_t k, GV_GraphNodeScores *out);
+int graph_coloring(const GV_GraphDB *g, GV_GraphNodeLabels *out);
+int graph_maximal_independent_set(const GV_GraphDB *g, GV_GraphNodeScores *out);
+int graph_fastrp(const GV_GraphDB *g, size_t dim, size_t iters, const double *weights, uint64_t seed, GV_GraphEmbeddings *out);
+int graph_node2vec_walks(const GV_GraphDB *g, size_t num_walks, size_t walk_len, double p, double q, uint64_t seed, uint64_t **out_walks, size_t *out_num_walks, size_t *out_walk_len);
+
+/* ---- object stores and the cold index ---- */
+typedef struct GV_ObjectStore GV_ObjectStore;
+typedef struct {
+    const char *endpoint;
+    const char *region;
+    const char *bucket;
+    const char *prefix;
+    const char *access_key_id;
+    const char *secret_access_key;
+    const char *session_token;
+    int         path_style;
+    int         insecure_tls;
+    long        timeout_ms;
+    size_t      max_connections;
+    int         max_attempts;
+    long        retry_base_ms;
+} GV_S3Config;
+GV_ObjectStore *object_store_open_fs(const char *root_dir);
+GV_ObjectStore *object_store_open_s3(const GV_S3Config *config);
+void object_store_destroy(GV_ObjectStore *os);
+typedef enum {
+    GV_META_TYPE_NULL = 0, GV_META_TYPE_STRING = 1, GV_META_TYPE_INT64 = 2, GV_META_TYPE_FLOAT64 = 3, GV_META_TYPE_BOOL = 4, GV_META_TYPE_ARRAY = 5, GV_META_TYPE_OBJECT = 6
+} GV_MetaType;
+typedef struct GV_TypedValue GV_TypedValue;
+struct GV_TypedValue {
+    GV_MetaType type;
+    union {
+        char *string_val;
+        int64_t int_val;
+        double float_val;
+        bool bool_val;
+        struct {
+            GV_TypedValue *items;
+            size_t count;
+            size_t capacity;
+            GV_MetaType element_type;
+        } array_val;
+        struct {
+            char **keys;
+            GV_TypedValue *values;
+            size_t count;
+            size_t capacity;
+        } object_val;
+    } data;
+};
+typedef struct GV_TypedMetadata {
+    char *key;
+    GV_TypedValue value;
+    struct GV_TypedMetadata *next;
+} GV_TypedMetadata;
+typedef struct GV_ColdIndex GV_ColdIndex;
+typedef struct {
+    const char *cache_dir;
+    uint64_t    cache_bytes;
+    const char *tmp_dir;
+    size_t      nprobe;
+    size_t      rerank;
+    size_t      rows_per_list;
+    size_t      build_threads;
+    size_t      filter_copies;
+    uint64_t    memory_bytes;
+    size_t      max_segments;
+    uint32_t    lease_sec;
+} GV_ColdConfig;
+typedef struct {
+    uint64_t id;
+    float    distance;
+} GV_ColdHit;
+typedef struct {
+    uint32_t round_trips;
+    uint32_t round_trip_limit;
+    uint32_t waves;
+    uint32_t gets;
+    uint64_t bytes_fetched;
+    uint64_t bytes_cached;
+    uint64_t bytes_shared;
+    uint32_t lists;
+    uint64_t rows_scanned;
+    uint32_t reranked;
+    uint64_t rows_exact;
+    uint64_t rows_matched;
+    uint64_t postings;
+} GV_ColdStats;
+typedef struct {
+    size_t   dimension;
+    GV_DistanceType metric;
+    uint64_t version;
+    size_t   segments;
+    uint64_t segment_rows;
+    uint64_t dead_rows;
+    uint64_t pending_rows;
+    uint64_t pending_deletes;
+    uint64_t memory_peak;
+} GV_ColdInfo;
+typedef long (*GV_ColdRowFn)(void *arg, size_t max, uint64_t *ids, float *vectors);
+typedef struct {
+    const GV_TypedMetadata *attributes;
+    const char *text;
+} GV_ColdDoc;
+typedef long (*GV_ColdDocFn)(void *arg, size_t max, uint64_t *ids, float *vectors, GV_ColdDoc *docs);
+typedef struct {
+    const float *vector;
+    const char  *text;
+    const char  *filter;
+    size_t       k;
+    size_t       nprobe;
+    size_t       rerank;
+    size_t       depth;
+    double       rrf_k;
+    double       vector_weight;
+    double       text_weight;
+} GV_ColdQuery;
+typedef struct {
+    uint64_t id;
+    double   score;
+    double   text_score;
+    float    distance;
+} GV_ColdMatch;
+int cold_index_create(GV_ObjectStore *store, const char *prefix, size_t dimension, GV_DistanceType metric);
+GV_ColdIndex *cold_index_open(GV_ObjectStore *store, const char *prefix, const GV_ColdConfig *config, int *error);
+void cold_index_close(GV_ColdIndex *index);
+int cold_index_refresh(GV_ColdIndex *index);
+int cold_index_info(GV_ColdIndex *index, GV_ColdInfo *out);
+int cold_index_append(GV_ColdIndex *index, const uint64_t *ids, const float *vectors, size_t n);
+int cold_index_append_docs(GV_ColdIndex *index, const uint64_t *ids, const float *vectors, const GV_ColdDoc *docs, size_t n);
+int cold_index_delete(GV_ColdIndex *index, const uint64_t *ids, size_t n);
+int cold_index_build(GV_ColdIndex *index, GV_ColdRowFn next, void *arg);
+int cold_index_build_docs(GV_ColdIndex *index, GV_ColdDocFn next, void *arg);
+int cold_index_compact(GV_ColdIndex *index, int full);
+int cold_index_search(GV_ColdIndex *index, const float *query, size_t k, GV_ColdHit *hits, GV_ColdStats *stats);
+int cold_index_query(GV_ColdIndex *index, const GV_ColdQuery *query, GV_ColdMatch *hits, GV_ColdStats *stats);
+void cold_index_set_search(GV_ColdIndex *index, size_t nprobe, size_t rerank);
+int cold_index_warm(GV_ColdIndex *index, uint64_t max_bytes);
+long cold_index_gc(GV_ColdIndex *index, uint64_t min_age_sec);
+
 uint64_t gv_kg_add_entity(GV_KnowledgeGraph *kg, const char *name, const char *type, const float *embedding, size_t dimension);
 int gv_kg_remove_entity(GV_KnowledgeGraph *kg, uint64_t entity_id);
 int gv_kg_get_entity_copy(GV_KnowledgeGraph *kg, uint64_t entity_id, GV_KGEntity *out);
@@ -3334,6 +3589,55 @@ typedef struct {
 } GV_BatchItem;
 int gv_db_add_vectors_ex(GV_Database *db, const GV_BatchItem *items, size_t count,
                          size_t *out_indices, int *out_status);
+typedef enum { GV_ID_ANY = 0, GV_ID_INSERT = 1, GV_ID_UPSERT = 2 } GV_IdMode;
+int db_add_vectors_by_id(GV_Database *db, const GV_BatchItem *items, const char *const *ids, GV_IdMode mode,
+                         size_t count, size_t *out_indices, int *out_status);
+int db_update_by_id(GV_Database *db, const char *string_id, const float *data, size_t dimension,
+                    const char *const *keys, const char *const *vals, size_t n);
+int db_get_by_id(const GV_Database *db, const char *string_id, float *out, size_t dimension,
+                 GV_Metadata **metadata_out, size_t *index_out);
+int db_delete_by_id(GV_Database *db, const char *string_id);
+int64_t db_replace_rows(GV_Database *db, const GV_Database *src);
+int db_get_vector_copy(const GV_Database *db, size_t index, float *out, size_t out_dim, GV_Metadata **metadata_out);
+void metadata_free(GV_Metadata *meta);
+
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+struct ArrowArrayStream {
+    int (*get_schema)(struct ArrowArrayStream *, struct ArrowSchema *out);
+    int (*get_next)(struct ArrowArrayStream *, struct ArrowArray *out);
+    const char *(*get_last_error)(struct ArrowArrayStream *);
+    void (*release)(struct ArrowArrayStream *);
+    void *private_data;
+};
+int64_t db_add_arrow(GV_Database *db, const struct ArrowSchema *schema, const struct ArrowArray *batch,
+                     const char *vector_column, const char *id_column, GV_IdMode mode,
+                     size_t *out_indices, int *out_status);
+
+const char *gv_last_error(void);
+void gv_last_error_clear(void);
+const char *gv_build_features(void);
 
 void gv_free(void *ptr);
 """
@@ -3456,4 +3760,12 @@ def _load_lib() -> "FFIType.CData":
     raise FileNotFoundError(f"GigaVector shared library not found in {candidate_paths}")
 
 
+def _bind_destructors(library: "FFIType.CData") -> None:
+    """Look up every destructor now: cffi's first lookup takes a lock the garbage collector can already be inside."""
+    for name in dir(library):
+        if name.endswith(("_destroy", "_close", "_release", "_free")):
+            getattr(library, name, None)
+
+
 lib: "FFIType.CData" = _load_lib()
+_bind_destructors(lib)

@@ -181,6 +181,11 @@ class sdist(_sdist):
 
 
 class bdist_wheel(_bdist_wheel):
+    """Tag the wheel for its platform but any Python 3: the library is loaded through cffi, not linked to Python."""
+
+    def get_tag(self):
+        return "py3", "none", super().get_tag()[2]
+
     def initialize_options(self):
         super().initialize_options()
         self.root_is_pure = False

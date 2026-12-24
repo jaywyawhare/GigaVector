@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 from urllib.parse import parse_qs, urlparse
 
 if TYPE_CHECKING:
-    from gigavector._core import Database
+    from gigavector._core import Database, DistanceType
 
 _GET_ROUTES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^/health$"), "_handle_health"),
@@ -37,7 +37,6 @@ _GET_ROUTES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^/api/namespaces/([^/]+)/info$"), "_handle_namespace_info"),
     (re.compile(r"^/api/tenants$"), "_handle_tenants_list"),
     (re.compile(r"^/api/tenants/([^/]+)/info$"), "_handle_tenant_info"),
-    (re.compile(r"^/api/quotas/([^/]+)$"), "_handle_quota_get"),
     (re.compile(r"^/api/graph/stats$"), "_handle_graph_stats"),
     (re.compile(r"^/api/graph/node/(\d+)$"), "_handle_graph_node_get"),
     (re.compile(r"^/api/graph/edges/(\d+)$"), "_handle_graph_edges_get"),
@@ -72,10 +71,6 @@ _POST_ROUTES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^/api/namespaces$"), "_handle_namespace_create"),
     (re.compile(r"^/api/tenants$"), "_handle_tenant_create"),
     (re.compile(r"^/api/tenants/([^/]+)/promote$"), "_handle_tenant_promote"),
-    (re.compile(r"^/api/rbac/roles$"), "_handle_rbac_role_create"),
-    (re.compile(r"^/api/rbac/rules$"), "_handle_rbac_rule_add"),
-    (re.compile(r"^/api/rbac/assign$"), "_handle_rbac_assign"),
-    (re.compile(r"^/api/quotas$"), "_handle_quota_set"),
     (re.compile(r"^/api/graph/node$"), "_handle_graph_node_add"),
     (re.compile(r"^/api/graph/edge$"), "_handle_graph_edge_add"),
     (re.compile(r"^/api/collections$"), "_handle_collection_create"),
@@ -88,7 +83,6 @@ _DELETE_ROUTES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^/vectors/(\d+)$"), "_handle_vector_delete"),
     (re.compile(r"^/api/namespaces/([^/]+)$"), "_handle_namespace_delete"),
     (re.compile(r"^/api/tenants/([^/]+)$"), "_handle_tenant_delete"),
-    (re.compile(r"^/api/rbac/roles/([^/]+)$"), "_handle_rbac_role_delete"),
     (re.compile(r"^/api/graph/node/(\d+)$"), "_handle_graph_node_remove"),
     (re.compile(r"^/api/graph/edge/(\d+)$"), "_handle_graph_edge_remove"),
     (re.compile(r"^/api/collections/([^/]+)$"), "_handle_collection_delete"),
@@ -96,6 +90,9 @@ _DELETE_ROUTES: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+_COLLECTION_FREE = re.compile(r"^/(health|docs|openapi\.json|api/(collections|namespaces|tenants|graph|cluster|profiler|"
+                              r"schema|backups/header)(/.*)?)$")
+_MAIN_DB_ONLY = re.compile(r"^/api/(sql/.*|backups/restore)$")
 _PUBLIC_GET_PATHS = frozenset({"/health", "/openapi.json", "/docs"})
 _DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -119,17 +116,39 @@ def _hit_json(hit: Any) -> dict[str, Any]:
     """JSON form of a search hit; ``index`` is None when the index type does not report one."""
     idx = getattr(hit, "id", -1)
     r: dict[str, Any] = {"distance": hit.distance,
-                         "index": idx if isinstance(idx, int) and idx >= 0 else None}
+                         "index": idx if isinstance(idx, int) and idx >= 0 else None, "id": hit.point_id}
     if hit.vector:
         r["data"] = hit.vector.data
         r["metadata"] = hit.vector.metadata
     return r
 
 
+def _version() -> str:
+    from gigavector import __version__
+    return __version__
+
+
+def _status_text(status: int) -> str:
+    from gigavector._core import _BATCH_REASONS
+    return _BATCH_REASONS.get(status, "refused")
+
+
+def _namespace_json(info: Any, *more: str) -> dict[str, Any]:
+    """JSON form of a namespace's info, with the fields named in ``more`` added."""
+    return {name: getattr(info, name)
+            for name in ("name", "dimension", "index_type", "vector_count", "memory_bytes", *more)}
+
+
+def _row_json(row: Any) -> dict[str, Any]:
+    """JSON form of a stored row."""
+    return {"index": row.index, "id": row.id, "data": row.vector, "metadata": row.metadata}
+
+
 class _Handler(BaseHTTPRequestHandler):
     """Request handler - dispatches to the Database held by the server."""
 
     server: "_DashboardHTTPServer"
+    _collection_db: "Database | None" = None
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
@@ -166,11 +185,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(401)
         self.send_header("Content-Type", "application/json")
         self.send_header("WWW-Authenticate", 'Bearer realm="gigavector-dashboard"')
-        for k, v in self._cors_headers().items():
-            self.send_header(k, v)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._finish_response(body)
         return False
 
     def _check_body_size(self) -> bool:
@@ -208,16 +223,20 @@ class _Handler(BaseHTTPRequestHandler):
     def _send_forbidden_path(self, exc: Exception) -> None:
         self._send_error_json(403, "forbidden_path", str(exc))
 
-    def _send_json(self, data: Any, status: int = 200) -> None:
-        body = json.dumps(data).encode()
-        self.server.record_traffic(sent_bytes=len(body))
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+    def _finish_response(self, body: bytes) -> None:
+        """Send the CORS headers, the length and @p body."""
         for k, v in self._cors_headers().items():
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        body = json.dumps(data).encode()
+        self.server.record_traffic(sent_bytes=len(body))
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self._finish_response(body)
 
     def _send_exception(self, error: str, exc: Exception) -> None:
         """Report @p exc: 400 for bad input (ValueError/TypeError/KeyError), 500 otherwise."""
@@ -252,13 +271,33 @@ class _Handler(BaseHTTPRequestHandler):
         return self._get_active_db()
 
     def _get_active_db(self) -> "Database":
-        collection = self.headers.get("X-Collection")
-        if collection:
-            mgr = self.server.get_collection_mgr()
-            ns = mgr.get(collection)
-            if ns is not None:
-                return ns  # type: ignore[return-value]
-        return self.server.db
+        """The collection the X-Collection header names, else the main database."""
+        return self._collection_db if self._collection_db is not None else self.server.db
+
+    @contextmanager
+    def _collection_scope(self, path: str) -> Iterator[bool]:
+        """Hold the collection named by X-Collection for one request; yields False once a 404 or 400 was sent."""
+        name = self.headers.get("X-Collection")
+        self._collection_db = None
+        if not name or _COLLECTION_FREE.match(path):
+            yield True
+            return
+        if _MAIN_DB_ONLY.match(path):
+            self._send_error_json(400, "main_database_only",
+                                  f"{path} works on the main database; send it without X-Collection")
+            yield False
+            return
+        ns = self.server.get_collection_mgr().get(name)
+        if ns is None:
+            self._send_error_json(404, "collection_not_found", f"Collection '{name}' not found")
+            yield False
+            return
+        with ns:
+            self._collection_db = ns.database()
+            try:
+                yield True
+            finally:
+                self._collection_db = None
 
     def _qs(self) -> dict[str, list[str]]:
         return parse_qs(urlparse(self.path).query)
@@ -269,8 +308,9 @@ class _Handler(BaseHTTPRequestHandler):
             m = pattern.match(path)
             if m:
                 handler = getattr(self, method_name)
-                with self.server.in_flight():
-                    handler(*m.groups())
+                with self.server.in_flight(), self._collection_scope(path) as found:
+                    if found:
+                        handler(*m.groups())
                 return True
         return False
 
@@ -335,15 +375,9 @@ class _Handler(BaseHTTPRequestHandler):
         })
 
     def _handle_dashboard_info(self) -> None:
-        from gigavector._core import IndexType
-        idx_type = self._db._db.index_type
-        try:
-            idx_name = IndexType(idx_type).name
-        except ValueError:
-            idx_name = "UNKNOWN"
         self._send_json({
-            "version": "0.8.6",
-            "index_type": idx_name,
+            "version": _version(),
+            "index_type": self._db.index_type.name,
             "dimension": self._db.dimension,
             "vector_count": self._db.live_count,
         })
@@ -464,33 +498,28 @@ class _Handler(BaseHTTPRequestHandler):
         limit = int(qs.get("limit", ["200"])[0])
         limit = min(limit, 500)
 
-        total = self._db.count
-        end = min(offset + limit, total)
         db = self._db
+        total = db.count
         vectors = []
-        for i in range(offset, end):
-            if db.is_deleted(i):
-                continue
-            try:
-                vec = db.get_vector(i)
-            except Exception:
-                continue
-            if vec is not None:
-                vectors.append({"index": i, "data": vec})
+        readable = db.keeps_rows
+        for i in range(offset, min(offset + limit, total)) if readable else ():
+            row = db.get(i)
+            if row is not None:
+                vectors.append(_row_json(row))
         self._send_json({
             "vectors": vectors,
             "total": total,
             "live": db.live_count,
             "offset": offset,
             "limit": limit,
+            "readable": readable,
         })
 
     def _handle_vector_get(self, vid: str) -> None:
-        vid_int = int(vid)
-        vec = None if self._db.is_deleted(vid_int) else self._db.get_vector(vid_int)
-        if vec is None:
+        row = self._db.get(int(vid))
+        if row is None:
             return self._send_error_json(404, "not_found", "Vector not found")
-        self._send_json({"index": vid_int, "data": vec})
+        self._send_json(_row_json(row))
 
     def _handle_vector_delete(self, vid: str) -> None:
         vid_int = int(vid)
@@ -523,31 +552,38 @@ class _Handler(BaseHTTPRequestHandler):
         shard_info = self._compute_shard_routing(body.get("shard_key"))
 
         try:
-            self._get_active_db().add_vector(data, metadata=metadata)
-            resp: dict[str, Any] = {"success": True, "inserted": 1}
+            db, row_id = self._get_active_db(), body.get("id")
+            if body.get("upsert") and row_id is not None:
+                slot = db.upsert(str(row_id), data, metadata)
+            else:
+                slot = db.add_vector(data, metadata, id=None if row_id is None else str(row_id))
+            resp: dict[str, Any] = {"success": True, "inserted": 1, "index": slot}
             if shard_info:
                 resp["shard_routing"] = shard_info
             self._send_json(resp, status=201)
         except Exception as e:
             self._send_exception("insert_failed", e)
 
-    def _handle_search(self) -> None:
+    def _parse_search_body(self) -> "tuple[dict[str, Any], list[Any], DistanceType] | None":
+        """The request body, its query vector and its distance; None once a 400 was sent."""
+        from gigavector._core import DistanceType
         body = self._parse_json_body()
         if body is None:
             return self._send_error_json(400, "invalid_json", "Invalid or missing JSON body")
-
         query = body.get("query")
         if not isinstance(query, list):
             return self._send_error_json(400, "invalid_request", "Missing 'query' array")
+        return body, query, DistanceType.__members__.get(body.get("distance", "euclidean").upper(),
+                                                         DistanceType.EUCLIDEAN)
 
+    def _handle_search(self) -> None:
+        parsed = self._parse_search_body()
+        if parsed is None:
+            return
+        body, query, distance = parsed
         k = int(body.get("k", 10))
 
-        from gigavector._core import DistanceType, IndexType
-        dist_name = body.get("distance", "euclidean").upper()
-        try:
-            distance = DistanceType[dist_name]
-        except KeyError:
-            distance = DistanceType.EUCLIDEAN
+        from gigavector._core import IndexType
 
         filter_meta = None
         filt = body.get("filter")
@@ -558,26 +594,12 @@ class _Handler(BaseHTTPRequestHandler):
         shard_info = self._compute_shard_routing(body.get("shard_key"))
 
         try:
-            db = self.server.db
-            if oversampling_factor is not None and hasattr(db, '_db'):
-                try:
-                    idx_type = db._db.index_type
-                    if idx_type == int(IndexType.IVFPQ):
-                        rerank_top = int(k * float(oversampling_factor))
-                        hits = db.search_ivfpq_opts(query, k, distance=distance, rerank_top=rerank_top)
-                        results = [_hit_json(h) for h in hits]
-                        resp: dict[str, Any] = {"results": results, "count": len(results)}
-                        if shard_info:
-                            resp["shard_routing"] = shard_info
-                        self._send_json(resp)
-                        return
-                except Exception:
-                    pass
-
-            kwargs: dict[str, Any] = {"k": k, "distance": distance}
-            if filter_meta:
-                kwargs["filter_metadata"] = filter_meta
-            hits = self._get_active_db().search(query, **kwargs)
+            db = self._get_active_db()
+            if oversampling_factor is not None and filter_meta is None and db.index_type == IndexType.IVFPQ:
+                hits = db.search_ivfpq_opts(query, k, distance=distance,
+                                            rerank_top=int(k * float(oversampling_factor)))
+            else:
+                hits = db.search(query, k, distance, filter_meta)
             results = [_hit_json(h) for h in hits]
             resp2: dict[str, Any] = {"results": results, "count": len(results)}
             if shard_info:
@@ -587,22 +609,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_exception("search_failed", e)
 
     def _handle_search_range(self) -> None:
-        body = self._parse_json_body()
-        if body is None:
-            return self._send_error_json(400, "invalid_json", "Invalid or missing JSON body")
-
-        query = body.get("query")
-        if not isinstance(query, list):
-            return self._send_error_json(400, "invalid_request", "Missing 'query' array")
-
+        parsed = self._parse_search_body()
+        if parsed is None:
+            return
+        body, query, distance = parsed
         radius = float(body.get("radius", 1.0))
         max_results = int(body.get("max_results", 100))
-        from gigavector._core import DistanceType
-        dist_name = body.get("distance", "euclidean").upper()
-        try:
-            distance = DistanceType[dist_name]
-        except KeyError:
-            distance = DistanceType.EUCLIDEAN
 
         try:
             hits = self._db.range_search(query, radius=radius, max_results=max_results, distance=distance)
@@ -613,7 +625,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _handle_compact(self) -> None:
         try:
-            self._db.compact()
+            with self.server.snapshots.lock:
+                self._db.compact()
             self._send_json({"success": True, "message": "Compaction completed"})
         except Exception as e:
             self._send_exception("compact_failed", e)
@@ -770,8 +783,19 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_error_json(404, "not_found", f"No backup file at {path}")
         try:
             new_db = backup_restore_to_db(path)
-            self.server.swap_db(new_db)
-            self._send_json({"success": True, "vector_count": new_db.live_count, "dimension": new_db.dimension})
+            db = self.server.db
+            if new_db.dimension == db.dimension and new_db.keeps_rows and db.keeps_rows:
+                with new_db, self.server.snapshots.lock:
+                    db.replace_rows(new_db)
+            elif db.path is not None:
+                new_db.close()
+                return self._send_error_json(
+                    409, "restore_refused", f"The backup does not fit the open database {db.path}; restore it to a "
+                    "new file with gigavector.backup_restore and open that")
+            else:
+                self.server.swap_db(new_db)
+            live = self.server.db
+            self._send_json({"success": True, "vector_count": live.live_count, "dimension": live.dimension})
         except Exception as e:
             self._send_exception("restore_failed", e)
 
@@ -782,28 +806,30 @@ class _Handler(BaseHTTPRequestHandler):
         vectors = body["vectors"]
         if not isinstance(vectors, list):
             return self._send_error_json(400, "invalid_request", "'vectors' must be an array")
-        batch_data: list[list[float]] = []
-        errors = 0
-        db = self._db
-        for v in vectors:
-            data = v.get("data") if isinstance(v, dict) else v
-            if not isinstance(data, list):
-                errors += 1
+        rows: list[tuple[int, list[float], Any, Any]] = []
+        errors: list[dict[str, Any]] = []
+        for i, v in enumerate(vectors):
+            row = v if isinstance(v, dict) else {"data": v}
+            data, metadata, row_id = row.get("data", row.get("vector")), row.get("metadata"), row.get("id")
+            if not isinstance(data, list) or not isinstance(metadata, (dict, type(None))):
+                errors.append({"row": i, "reason": "expected a 'data' array and an optional 'metadata' object"})
                 continue
-            batch_data.append(data)
-        inserted = 0
-        if batch_data:
+            rows.append((i, data, metadata, None if row_id is None else str(row_id)))
+        db, inserted = self._db, 0
+        for at in range(0, len(rows), 1000):
+            part = rows[at:at + 1000]
             try:
-                db.add_vectors(batch_data)
-                inserted = len(batch_data)
-            except Exception:
-                for data in batch_data:
-                    try:
-                        db.add_vector(data)
-                        inserted += 1
-                    except Exception:
-                        errors += 1
-        self._send_json({"inserted": inserted, "errors": errors, "total": len(vectors)})
+                outcome = db.add_vectors_batch([r[1] for r in part], [r[2] for r in part], [r[3] for r in part])
+            except (TypeError, ValueError, RuntimeError) as e:
+                errors.extend({"row": r[0], "reason": str(e)} for r in part)
+                continue
+            for r, (_, status) in zip(part, outcome):
+                if status == 0:
+                    inserted += 1
+                else:
+                    errors.append({"row": r[0], "reason": _status_text(status)})
+        self._send_json({"inserted": inserted, "errors": len(errors), "total": len(vectors),
+                         "rejected": errors[:100]})
 
     def _handle_semantic_search(self) -> None:
         body = self._parse_json_body()
@@ -901,15 +927,7 @@ class _Handler(BaseHTTPRequestHandler):
             if ns is None:
                 return self._send_error_json(404, "not_found", f"Namespace '{name}' not found")
             info = ns.get_info()
-            self._send_json({
-                "name": info.name,
-                "dimension": info.dimension,
-                "index_type": info.index_type,
-                "vector_count": info.vector_count,
-                "memory_bytes": info.memory_bytes,
-                "created_at": info.created_at,
-                "last_modified": info.last_modified,
-            })
+            self._send_json(_namespace_json(info, "created_at", "last_modified"))
         except Exception as e:
             self._send_exception("namespace_error", e)
 
@@ -975,79 +993,6 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "tenant_id": tenant_id, "new_tier": tier.name})
         except Exception as e:
             self._send_error_json(400, "tenant_error", str(e))
-
-    def _handle_rbac_role_create(self) -> None:
-        body = self._parse_json_body()
-        if not body or "name" not in body:
-            return self._send_error_json(400, "invalid_request", "Missing 'name'")
-        mgr = self.server.get_rbac_mgr()
-        try:
-            mgr.create_role(body["name"])
-            self._send_json({"success": True, "role": body["name"]}, status=201)
-        except Exception as e:
-            self._send_error_json(400, "rbac_error", str(e))
-
-    def _handle_rbac_role_delete(self, name: str) -> None:
-        mgr = self.server.get_rbac_mgr()
-        try:
-            mgr.delete_role(name)
-            self._send_json({"success": True, "deleted": name})
-        except Exception as e:
-            self._send_error_json(400, "rbac_error", str(e))
-
-    def _handle_rbac_rule_add(self) -> None:
-        body = self._parse_json_body()
-        if not body or "role" not in body or "resource" not in body or "permissions" not in body:
-            return self._send_error_json(400, "invalid_request", "Missing 'role', 'resource', or 'permissions'")
-        mgr = self.server.get_rbac_mgr()
-        try:
-            mgr.add_rule(body["role"], body["resource"], int(body["permissions"]))
-            self._send_json({"success": True})
-        except Exception as e:
-            self._send_error_json(400, "rbac_error", str(e))
-
-    def _handle_rbac_assign(self) -> None:
-        body = self._parse_json_body()
-        if not body or "user_id" not in body or "role" not in body:
-            return self._send_error_json(400, "invalid_request", "Missing 'user_id' or 'role'")
-        mgr = self.server.get_rbac_mgr()
-        try:
-            mgr.assign_role(body["user_id"], body["role"])
-            self._send_json({"success": True})
-        except Exception as e:
-            self._send_error_json(400, "rbac_error", str(e))
-
-    def _handle_quota_set(self) -> None:
-        body = self._parse_json_body()
-        if not body or "tenant_id" not in body:
-            return self._send_error_json(400, "invalid_request", "Missing 'tenant_id'")
-        from gigavector._core import QuotaConfig
-        mgr = self.server.get_quota_mgr()
-        try:
-            config = QuotaConfig(
-                max_vectors=int(body.get("max_vectors", 0)),
-                max_memory_bytes=int(body.get("max_memory_bytes", 0)),
-                max_qps=float(body.get("max_qps", 0.0)),
-                max_ips=float(body.get("max_ips", 0.0)),
-                max_storage_bytes=int(body.get("max_storage_bytes", 0)),
-                max_collections=int(body.get("max_collections", 0)),
-            )
-            mgr.set_quota(body["tenant_id"], config)
-            self._send_json({"success": True})
-        except Exception as e:
-            self._send_error_json(400, "quota_error", str(e))
-
-    def _handle_quota_get(self, tenant_id: str) -> None:
-        mgr = self.server.get_quota_mgr()
-        try:
-            usage = mgr.get_usage(tenant_id)
-            self._send_json({
-                "tenant_id": tenant_id,
-                "vectors_used": usage.vectors_used if hasattr(usage, "vectors_used") else 0,
-                "memory_used": usage.memory_used if hasattr(usage, "memory_used") else 0,
-            })
-        except Exception as e:
-            self._send_error_json(400, "quota_error", str(e))
 
     def _handle_graph_stats(self) -> None:
         gdb = self.server.get_graph_db()
@@ -1204,13 +1149,7 @@ class _Handler(BaseHTTPRequestHandler):
             for name in names:
                 info = mgr.get_info(name)
                 if info:
-                    collections.append({
-                        "name": info.name,
-                        "dimension": info.dimension,
-                        "index_type": info.index_type,
-                        "vector_count": info.vector_count,
-                        "memory_bytes": info.memory_bytes,
-                    })
+                    collections.append(_namespace_json(info))
             self._send_json({"collections": collections, "count": len(collections)})
         except Exception as e:
             self._send_exception("collection_error", e)
@@ -1221,15 +1160,7 @@ class _Handler(BaseHTTPRequestHandler):
             info = mgr.get_info(name)
             if info is None:
                 return self._send_error_json(404, "not_found", f"Collection '{name}' not found")
-            self._send_json({
-                "name": info.name,
-                "dimension": info.dimension,
-                "index_type": info.index_type,
-                "vector_count": info.vector_count,
-                "memory_bytes": info.memory_bytes,
-                "created_at": info.created_at,
-                "last_modified": info.last_modified,
-            })
+            self._send_json(_namespace_json(info, "created_at", "last_modified"))
         except Exception as e:
             self._send_exception("collection_error", e)
 
@@ -1247,6 +1178,9 @@ class _Handler(BaseHTTPRequestHandler):
                 max_vectors=int(body.get("max_vectors", 0)),
             )
             mgr.create(config)
+            if config.max_vectors > 0:
+                with mgr.get(config.name) as ns:
+                    ns.database().set_resource_limits(max_vectors=config.max_vectors)
             self._send_json({"success": True, "name": body["name"]}, status=201)
         except Exception as e:
             self._send_error_json(400, "collection_error", str(e))
@@ -1272,9 +1206,9 @@ class _Handler(BaseHTTPRequestHandler):
         points = []
         for vid in ids:
             try:
-                vid_int = int(vid)
-                vec = db.get_vector(vid_int)
-                points.append({"id": vid_int, "vector": vec})
+                row = db.get(vid if isinstance(vid, str) else int(vid))
+                points.append({"id": vid, "vector": row.vector if row else None,
+                               "metadata": row.metadata if row else None})
             except Exception:
                 points.append({"id": vid, "vector": None})
         self._send_json({"points": points, "count": len(points)})
@@ -1335,60 +1269,38 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _handle_snapshots_list(self) -> None:
         try:
-            mgr = self.server.get_snapshot_mgr()
-            snapshots = mgr.list_snapshots()
-            result = []
-            for s in snapshots:
-                result.append({
-                    "snapshot_id": s.snapshot_id,
-                    "timestamp_us": s.timestamp_us,
-                    "vector_count": s.vector_count,
-                    "label": s.label,
-                })
+            result = self.server.snapshots.list(self._snapshot_scope())
             self._send_json({"snapshots": result, "count": len(result)})
         except Exception as e:
             self._send_exception("snapshot_error", e)
 
+    def _snapshot_scope(self) -> dict[str, str]:
+        """What a snapshot belongs to: the main database's file and the collection, if any."""
+        return {"database": self.server.db.path or "", "collection": self.headers.get("X-Collection") or ""}
+
     def _handle_snapshot_create(self) -> None:
         body = self._parse_json_body() or {}
-        label = body.get("label", "")
         try:
-            mgr = self.server.get_snapshot_mgr()
-            db = self.server.db
-            total = db.count
-            dim = db.dimension
-            vectors = []
-            for i in range(min(total, 10000)):
-                vec = db.get_vector(i)
-                if vec is not None:
-                    vectors.append(vec)
-            sid = mgr.create_snapshot(vectors, dim, label=label)
-            self._send_json({"success": True, "snapshot_id": sid, "vector_count": len(vectors)}, status=201)
+            info = self.server.snapshots.create(self._db, self._snapshot_scope(), str(body.get("label", "")))
+            self._send_json({"success": True, **info}, status=201)
         except Exception as e:
             self._send_exception("snapshot_error", e)
 
     def _handle_snapshot_restore(self, snapshot_id: str) -> None:
         try:
-            mgr = self.server.get_snapshot_mgr()
-            vectors = mgr.open_snapshot(int(snapshot_id))
-            db = self.server.db
-            inserted = 0
-            for vec in vectors:
-                try:
-                    db.add_vector(vec)
-                    inserted += 1
-                except Exception:
-                    pass
-            self._send_json({"success": True, "snapshot_id": int(snapshot_id),
-                             "vectors_restored": inserted})
+            restored = self.server.snapshots.restore(self._db, self._snapshot_scope(), int(snapshot_id))
+            self._send_json({"success": True, "snapshot_id": int(snapshot_id), "vectors_restored": restored})
+        except FileNotFoundError as e:
+            self._send_error_json(404, "not_found", str(e))
         except Exception as e:
             self._send_exception("snapshot_error", e)
 
     def _handle_snapshot_delete(self, snapshot_id: str) -> None:
         try:
-            mgr = self.server.get_snapshot_mgr()
-            mgr.delete_snapshot(int(snapshot_id))
+            self.server.snapshots.delete(self._snapshot_scope(), int(snapshot_id))
             self._send_json({"success": True, "deleted": int(snapshot_id)})
+        except FileNotFoundError as e:
+            self._send_error_json(404, "not_found", str(e))
         except Exception as e:
             self._send_error_json(400, "snapshot_error", str(e))
 
@@ -1425,11 +1337,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.record_traffic(sent_bytes=len(body))
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        for k, v in self._cors_headers().items():
-            self.send_header(k, v)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._finish_response(body)
 
     _static_cache: dict[str, tuple[int, str, bytes]] = {}
 
@@ -1470,11 +1378,7 @@ class _Handler(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.send_header("Content-Type", mime)
-        for k, v in self._cors_headers().items():
-            self.send_header(k, v)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._finish_response(data)
         self.server.record_traffic(sent_bytes=len(data))
 
 
@@ -1578,16 +1482,16 @@ _ROUTE_METADATA: dict[str, dict[str, Any]] = {
         "responses": {"200": {"description": "Snapshot list"}},
     },
     "POST /api/snapshots": {
-        "summary": "Create a snapshot",
+        "summary": "Write every vector, id and metadata pair of the database to a snapshot file",
         "tags": ["Snapshots"],
         "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"label": {"type": "string"}}}}}},
         "responses": {"201": {"description": "Snapshot created"}},
     },
     "POST /api/snapshots/{id}/restore": {
-        "summary": "Restore a snapshot",
+        "summary": "Replace the rows of the database with those of a snapshot",
         "tags": ["Snapshots"],
         "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
-        "responses": {"200": {"description": "Restore initiated"}},
+        "responses": {"200": {"description": "Rows restored"}},
     },
     "DELETE /api/snapshots/{id}": {
         "summary": "Delete a snapshot",
@@ -1662,7 +1566,7 @@ def _build_openapi_spec() -> dict[str, Any]:
         "openapi": "3.0.3",
         "info": {
             "title": "GigaVector API",
-            "version": "0.8.6",
+            "version": _version(),
             "description": "High-performance vector database with LLM integration",
         },
         "servers": [{"url": "/", "description": "Local server"}],
@@ -1695,6 +1599,76 @@ SwaggerUIBundle({
 """
 
 
+class SnapshotStore:
+    """Whole-database snapshots: one backup file and one description each, under ``data_dir``/snapshots."""
+
+    def __init__(self, server: "_DashboardHTTPServer") -> None:
+        self._server = server
+        self.lock = threading.Lock()
+
+    def _path(self, snapshot_id: int, suffix: str) -> str:
+        return os.path.join(self._server.data_dir, "snapshots", f"{snapshot_id}{suffix}")
+
+    def list(self, scope: dict[str, str]) -> list[dict[str, Any]]:
+        """Descriptions of the snapshots of ``scope``, oldest first."""
+        try:
+            names = os.listdir(os.path.join(self._server.data_dir, "snapshots"))
+        except FileNotFoundError:
+            return []
+        found = []
+        for snapshot_id in sorted(int(n[:-5]) for n in names if re.fullmatch(r"\d+\.json", n)):
+            info = self._read(snapshot_id)
+            if info is not None and all(info.get(k) == v for k, v in scope.items()):
+                found.append({k: v for k, v in info.items() if k not in scope})
+        return found
+
+    def _read(self, snapshot_id: int) -> dict[str, Any] | None:
+        try:
+            with open(self._path(snapshot_id, ".json"), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def _find(self, scope: dict[str, str], snapshot_id: int) -> dict[str, Any]:
+        info = self._read(snapshot_id)
+        if info is None or any(info.get(k) != v for k, v in scope.items()):
+            raise FileNotFoundError(f"Snapshot {snapshot_id} not found")
+        return info
+
+    def create(self, db: "Database", scope: dict[str, str], label: str) -> dict[str, Any]:
+        """Write every vector, id and metadata pair of ``db`` to a new snapshot."""
+        from gigavector._core import backup_create
+        with self.lock:
+            os.makedirs(os.path.join(self._server.data_dir, "snapshots"), mode=0o700, exist_ok=True)
+            snapshot_id = time.time_ns() // 1000
+            while os.path.exists(self._path(snapshot_id, ".json")):
+                snapshot_id += 1
+            result = backup_create(db, self._path(snapshot_id, ".gvb"))
+            if not result.success:
+                raise RuntimeError(result.error_message or "writing the snapshot failed")
+            info = {"snapshot_id": snapshot_id, "timestamp_us": time.time_ns() // 1000,
+                    "vector_count": result.vectors_processed, "label": label}
+            temp = self._path(snapshot_id, ".tmp")
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump({**info, **scope}, f)
+            os.replace(temp, self._path(snapshot_id, ".json"))
+            return info
+
+    def restore(self, db: "Database", scope: dict[str, str], snapshot_id: int) -> int:
+        """Replace the rows of ``db`` with those of a snapshot; returns how many it holds now."""
+        from gigavector._core import backup_restore_to_db
+        with self.lock:
+            self._find(scope, snapshot_id)
+            with backup_restore_to_db(self._path(snapshot_id, ".gvb")) as saved:
+                return db.replace_rows(saved)
+
+    def delete(self, scope: dict[str, str], snapshot_id: int) -> None:
+        with self.lock:
+            self._find(scope, snapshot_id)
+            for suffix in (".json", ".gvb"):
+                os.remove(self._path(snapshot_id, suffix))
+
+
 class _DashboardHTTPServer(ThreadingHTTPServer):
     """Threaded HTTP server that carries a Database reference and lazy managers."""
 
@@ -1713,12 +1687,10 @@ class _DashboardHTTPServer(ThreadingHTTPServer):
         self._graph_db: Any = None
         self._namespace_mgr: Any = None
         self._tiered_mgr: Any = None
-        self._rbac_mgr: Any = None
-        self._quota_mgr: Any = None
         self._collection_mgr: Any = None
         self._shard_mgr: Any = None
         self._cluster: Any = None
-        self._snapshot_mgr: Any = None
+        self.snapshots = SnapshotStore(self)
         self._schema: Any = None
         self._lock = threading.Lock()
         self._stats_lock = threading.Lock()
@@ -1832,22 +1804,6 @@ class _DashboardHTTPServer(ThreadingHTTPServer):
                     self._tiered_mgr = TieredManager()
         return self._tiered_mgr
 
-    def get_rbac_mgr(self) -> Any:
-        if self._rbac_mgr is None:
-            with self._lock:
-                if self._rbac_mgr is None:
-                    from gigavector._core import RBACManager
-                    self._rbac_mgr = RBACManager()
-        return self._rbac_mgr
-
-    def get_quota_mgr(self) -> Any:
-        if self._quota_mgr is None:
-            with self._lock:
-                if self._quota_mgr is None:
-                    from gigavector._core import QuotaManager
-                    self._quota_mgr = QuotaManager()
-        return self._quota_mgr
-
     def get_collection_mgr(self) -> Any:
         if self._collection_mgr is None:
             with self._lock:
@@ -1877,14 +1833,6 @@ class _DashboardHTTPServer(ThreadingHTTPServer):
                     self._cluster = Cluster(cfg)
         return self._cluster
 
-    def get_snapshot_mgr(self) -> Any:
-        if self._snapshot_mgr is None:
-            with self._lock:
-                if self._snapshot_mgr is None:
-                    from gigavector._core import SnapshotManager
-                    self._snapshot_mgr = SnapshotManager()
-        return self._snapshot_mgr
-
     def get_schema(self) -> Any:
         if self._schema is None:
             with self._lock:
@@ -1895,9 +1843,9 @@ class _DashboardHTTPServer(ThreadingHTTPServer):
 
     def close_managers(self) -> None:
         for mgr in (self._sql_engine, self._graph_db, self._namespace_mgr,
-                     self._tiered_mgr, self._rbac_mgr, self._quota_mgr,
+                     self._tiered_mgr,
                      self._collection_mgr, self._shard_mgr, self._cluster,
-                     self._snapshot_mgr, self._schema):
+                     self._schema):
             if mgr is not None and hasattr(mgr, "close"):
                 try:
                     mgr.close()

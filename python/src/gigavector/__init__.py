@@ -18,11 +18,23 @@ Example:
     >>> results = db.search([0.1] * 128, k=10, distance=DistanceType.COSINE)
     >>> db.close()
 """
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError, version as _package_version
+
 from ._core import (
     Database,
+    BatchError,
+    DatabaseOpenError,
+    DuplicateIdError,
+    GigaVectorError,
+    ImportReport,
+    InvalidRowError,
+    Record,
+    TransactionConflict,
+    DBTransaction,
     DBStats,
     DistanceType,
     IndexType,
+    build_features,
     suggest_index,
     SearchHit,
     Vector,
@@ -120,6 +132,7 @@ from ._core import (
     FusionType,
     HybridConfig,
     HybridResult,
+    TextHit,
     HybridSearcher,
     HybridStats,
     APIKey,
@@ -295,6 +308,9 @@ from ._core import (
     LearnedSparseStats,
     GraphDBConfig,
     GraphPath,
+    CypherError,
+    CypherResult,
+    NamedVectorHit,
     GraphDB,
     KGConfig,
     KGSearchResult,
@@ -349,6 +365,24 @@ from .pool import DatabasePool
 from .benchmark import Benchmark, BenchmarkResult, RecallResult
 
 
+try:
+    __version__ = _package_version("gigavector")
+except _PackageNotFoundError:
+    __version__ = "0+source"
+
+from ._cold import (
+    ColdIndex,
+    ColdIndexConflict,
+    ColdIndexError,
+    ColdIndexNotFound,
+    ColdInfo,
+    ColdMatch,
+    ColdMatches,
+    ColdStats,
+    ObjectStore,
+)
+from ._graph import GraphView, NodeSimilarity
+
 __all__ = [
     "AsyncDatabase",
     "DatabasePool",
@@ -356,9 +390,19 @@ __all__ = [
     "BenchmarkResult",
     "RecallResult",
     "Database",
+    "BatchError",
+    "DatabaseOpenError",
+    "DuplicateIdError",
+    "GigaVectorError",
+    "ImportReport",
+    "InvalidRowError",
+    "Record",
+    "TransactionConflict",
+    "DBTransaction",
     "DBStats",
     "DistanceType",
     "IndexType",
+    "build_features",
     "suggest_index",
     "SearchHit",
     "Vector",
@@ -458,6 +502,7 @@ __all__ = [
     "FusionType",
     "HybridConfig",
     "HybridResult",
+    "TextHit",
     "HybridSearcher",
     "HybridStats",
     "APIKey",
@@ -633,6 +678,20 @@ __all__ = [
     "LearnedSparseStats",
     "GraphDBConfig",
     "GraphPath",
+    "CypherError",
+    "CypherResult",
+    "NamedVectorHit",
+    "ColdIndex",
+    "ColdIndexConflict",
+    "ColdIndexError",
+    "ColdIndexNotFound",
+    "ColdInfo",
+    "ColdMatch",
+    "ColdMatches",
+    "ColdStats",
+    "ObjectStore",
+    "GraphView",
+    "NodeSimilarity",
     "GraphDB",
     "KGConfig",
     "KGSearchResult",

@@ -5,7 +5,7 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from ._core import Database, DistanceType, IndexType, ScrollEntry, SearchHit
+from ._core import Database, DistanceType, IndexType, Record, ScrollEntry, SearchHit
 
 
 class AsyncDatabase:
@@ -45,12 +45,26 @@ class AsyncDatabase:
         await self.aclose()
 
     async def add_vector(
-        self, vector: Sequence[float], metadata: dict[str, str] | None = None
-    ) -> None:
-        await self._run(self._db.add_vector, vector, metadata)
+        self, vector: Sequence[float], metadata: dict[str, Any] | None = None, id: str | None = None
+    ) -> int:
+        return await self._run(self._db.add_vector, vector, metadata, id)
 
-    async def add_vectors(self, vectors: Iterable[Sequence[float]]) -> None:
-        await self._run(self._db.add_vectors, vectors)
+    async def add_vectors(self, vectors: Iterable[Sequence[float]], metadata: Any = None,
+                          ids: Sequence[str | None] | None = None) -> list[int]:
+        return await self._run(self._db.add_vectors, vectors, metadata, ids)
+
+    async def upsert_vectors(self, ids: Sequence[str], vectors: Iterable[Sequence[float]],
+                             metadata: Any = None) -> list[int]:
+        return await self._run(self._db.upsert_vectors, ids, vectors, metadata)
+
+    async def add_table(self, table: Any, **kwargs) -> int:
+        return await self._run(self._db.add_table, table, **kwargs)
+
+    async def get(self, key: str | int) -> Record | None:
+        return await self._run(self._db.get, key)
+
+    async def delete(self, key: str | int) -> bool:
+        return await self._run(self._db.delete, key)
 
     async def search(
         self,
@@ -61,13 +75,13 @@ class AsyncDatabase:
     ) -> list[SearchHit]:
         return await self._run(self._db.search, query, k, distance, **kwargs)
 
-    async def delete_vector(self, vector_index: int) -> None:
+    async def delete_vector(self, vector_index: int | str) -> None:
         await self._run(self._db.delete_vector, vector_index)
 
-    async def update_vector(self, vector_index: int, new_data: Sequence[float]) -> None:
+    async def update_vector(self, vector_index: int | str, new_data: Sequence[float]) -> None:
         await self._run(self._db.update_vector, vector_index, new_data)
 
-    async def update_metadata(self, vector_index: int, metadata: dict[str, str]) -> None:
+    async def update_metadata(self, vector_index: int | str, metadata: dict[str, str]) -> None:
         await self._run(self._db.update_metadata, vector_index, metadata)
 
     async def search_with_filter_expr(
@@ -97,8 +111,7 @@ class AsyncDatabase:
         return await self._run(self._db.search_batch, queries, k, **kwargs)
 
     async def count(self) -> int:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, lambda: self._db.count)
+        return await self._run(lambda: self._db.count)
 
     async def get_stats(self) -> Any:
         return await self._run(self._db.get_stats)
@@ -111,11 +124,11 @@ class AsyncDatabase:
 
     async def upsert(
         self,
-        vector_index: int,
+        vector_index: int | str,
         vector: Sequence[float],
-        metadata: dict[str, str] | None = None,
-    ) -> None:
-        await self._run(self._db.upsert, vector_index, vector, metadata)
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        return await self._run(self._db.upsert, vector_index, vector, metadata)
 
     async def scroll(self, offset: int = 0, limit: int = 100) -> list[ScrollEntry]:
         return await self._run(self._db.scroll, offset, limit)
