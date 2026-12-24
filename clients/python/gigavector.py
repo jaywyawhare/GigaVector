@@ -171,7 +171,7 @@ class GigaVector:
             status, raw = self._pool.exchange(method, path, data, headers, self.timeout)
         if status < 400 and not 200 <= status < 300:
             status, raw = self._open(method, path, data, headers)
-        if status < 400:
+        if 200 <= status < 300:
             return json.loads(raw) if raw else None
         try:
             obj = json.loads(raw)

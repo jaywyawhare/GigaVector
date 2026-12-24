@@ -75,6 +75,10 @@ class _Echo(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "/health")
             body = b""
+        elif self.path == "/moved/vectors":
+            self.send_response(307)
+            self.send_header("Location", "/vectors")
+            body = b""
         elif self.path == "/health":
             self.send_response(200)
             body = json.dumps({"key": self.headers.get("X-API-Key")}).encode()
@@ -132,6 +136,9 @@ class ConnectionTest(unittest.TestCase):
 
     def test_redirects_and_failures(self):
         self.assertEqual(GigaVector(self.url + "/old", "k").health(), {"key": "k"})
+        with self.assertRaises(GigaVectorError) as e:
+            GigaVector(self.url + "/moved", "k").add_vector([1.0])
+        self.assertEqual(e.exception.status, 307)
         with self.assertRaises(ConnectionError):
             self.client.stats()
         with socket.socket() as s:
