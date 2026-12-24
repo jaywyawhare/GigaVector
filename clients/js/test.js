@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { GigaVector, GigaVectorError, Distance } from "./index.js";
 
-// Spin up a mock HTTP server; no C server required.
 function mockServer(handler) {
   return new Promise((resolve) => {
     const srv = http.createServer(handler);
@@ -72,5 +71,18 @@ test("error responses throw GigaVectorError", async () => {
       return true;
     },
   );
+  srv.close();
+});
+
+test("a collection's requests go below its path, ids percent-encoded", async () => {
+  const urls = [];
+  const srv = await mockServer((req, res) => {
+    urls.push(`${req.method} ${req.url}`);
+    res.end("{}");
+  });
+  const docs = new GigaVector(urlOf(srv)).collection("docs");
+  await docs.get("a/b c");
+  await docs.delete({ ids: ["x"] });
+  assert.deepEqual(urls, ["GET /collections/docs/vectors/id/a%2Fb%20c", "POST /collections/docs/vectors/delete"]);
   srv.close();
 });

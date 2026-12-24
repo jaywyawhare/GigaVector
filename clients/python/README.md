@@ -7,13 +7,22 @@ Standalone stdlib-only client for talking to a remote `gvserver` over HTTP.
 from gigavector import GigaVector, Distance
 
 c = GigaVector("http://localhost:6969", api_key="secret")
-c.add_vector([1, 0, 0, 0], {"tag": "a"})
-for hit in c.search([1, 0, 0, 0], k=5, distance=Distance.COSINE):
+c.upsert([{"id": "doc-1", "data": [1, 0, 0, 0], "metadata": {"tag": "a"}}])
+for hit in c.search([1, 0, 0, 0], k=5, distance=Distance.COSINE, filter='tag == "a"'):
     print(hit["id"], hit["distance"])
+
+c.create_collection("docs", 4, text_field="body")
+docs = c.collection("docs")  # the same methods, inside one collection
+docs.search_hybrid([1, 0, 0, 0], "red fox", k=5)
+for row in docs.scroll():
+    print(row["id"])
 ```
 
-Run tests: `python3 -m unittest` (mock server, no C server needed). End-to-end:
-`GIGAVECTOR_TEST_ADDR=http://localhost:6969 python3 -m unittest -k Integration`.
+Keep `id`, not `index`: the server renumbers rows when it reclaims deleted
+ones. [`clients/openapi.json`](../openapi.json) describes every route.
+
+Run tests: `python3 -m unittest`. `test_client.py` needs a server (`GV_URL`,
+`GV_API_KEY`) and is skipped without one; `make clients-test` starts it.
 
 ## LangChain
 
@@ -28,9 +37,11 @@ from gigavector_langchain import GigaVectorStore
 
 store = GigaVectorStore.from_texts(
     ["hello", "world"], OpenAIEmbeddings(),
-    base_url="http://localhost:6969", api_key="secret",
+    ids=["greeting", "planet"],
+    base_url="http://localhost:6969", api_key="secret", collection="docs",
 )
 docs = store.similarity_search("hello", k=3)
+store.delete(["planet"])
 ```
 
 Requires `langchain-core` (`pip install langchain-core`). The LangChain tests

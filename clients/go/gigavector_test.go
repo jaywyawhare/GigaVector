@@ -27,7 +27,6 @@ func TestOpenAddSearch(t *testing.T) {
 	if len(hits) != 2 {
 		t.Fatalf("expected 2 hits, got %d", len(hits))
 	}
-	// The exact match (vector 0) must be the nearest neighbour.
 	if hits[0].ID != 0 {
 		t.Errorf("expected nearest id 0, got %d", hits[0].ID)
 	}
@@ -80,7 +79,6 @@ func TestRangeSearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RangeSearch: %v", err)
 	}
-	// {0,0} and {0,1} are within radius 2; {10,10} is not.
 	if len(hits) != 2 {
 		t.Errorf("expected 2 in-radius hits, got %d", len(hits))
 	}

@@ -6,17 +6,21 @@ distinct from the in-process cffi bindings under ``python/src/gigavector``.
     from gigavector import GigaVector, Distance
 
     c = GigaVector("http://localhost:8080", api_key="secret")
-    c.add_vector([1, 0, 0, 0], {"tag": "a"})
-    for hit in c.search([1, 0, 0, 0], k=5, distance=Distance.COSINE):
+    c.upsert([{"id": "doc-1", "data": [1, 0, 0, 0], "metadata": {"tag": "a"}}])
+    for hit in c.search([1, 0, 0, 0], k=5, distance=Distance.COSINE, filter='tag == "a"'):
         print(hit["id"], hit["distance"])
+
+    c.create_collection("docs", 4)
+    docs = c.collection("docs")          # the same methods, inside one collection
 """
 
 from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Iterator
 
 
 class Distance:
@@ -36,9 +40,25 @@ class GigaVectorError(Exception):
         self.code = code
 
 
+def _quote(part: str) -> str:
+    return urllib.parse.quote(part, safe="")
+
+
+def _collection_path(name: str) -> str:
+    return "/collections/" + _quote(name)
+
+
+def _given(**fields: Any) -> dict:
+    return {k: v for k, v in fields.items() if v is not None}
+
+
 class GigaVector:
-    def __init__(self, base_url: str, api_key: str | None = None, timeout: float = 30.0):
+    """A server's main database, or one collection of it: see :meth:`collection`."""
+
+    def __init__(self, base_url: str, api_key: str | None = None, timeout: float = 30.0,
+                 collection: str | None = None):
         self.base_url = base_url.rstrip("/")
+        self._scope = _collection_path(collection) if collection is not None else ""
         self.api_key = api_key
         self.timeout = timeout
 
@@ -67,16 +87,96 @@ class GigaVector:
     def health(self) -> dict:
         return self._request("GET", "/health")
 
-    def add_vector(self, data, metadata: dict | None = None) -> dict:
+    def collection(self, name: str) -> "GigaVector":
+        """The same client working inside collection ``name``."""
+        return GigaVector(self.base_url, self.api_key, self.timeout, name)
+
+    def create_collection(self, name: str, dimension: int, **options: Any) -> dict:
+        """Create a collection; options: index, text_field, max_vectors, max_memory_bytes."""
+        return self._request("PUT", _collection_path(name), {"dimension": dimension, **options})
+
+    def list_collections(self) -> list:
+        return self._request("GET", "/collections")["collections"]
+
+    def describe_collection(self, name: str) -> dict:
+        return self._request("GET", _collection_path(name))
+
+    def drop_collection(self, name: str) -> dict:
+        return self._request("DELETE", _collection_path(name))
+
+    def _data(self, method: str, path: str, body: Any = None) -> Any:
+        return self._request(method, self._scope + path, body)
+
+    def add_vector(self, data, metadata: dict | None = None, id: str | None = None) -> dict:
         body: dict[str, Any] = {"data": list(data)}
         if metadata:
             body["metadata"] = metadata
-        return self._request("POST", "/vectors", body)
+        if id is not None:
+            body["id"] = id
+        return self._data("POST", "/vectors", body)
 
-    def search(self, query, k: int, distance: str = Distance.EUCLIDEAN) -> list:
-        res = self._request("POST", "/search",
-                            {"query": list(query), "k": k, "distance": distance})
+    def add(self, items) -> dict:
+        """Insert ``[{"id"?, "data", "metadata"?}, ...]``; an id that exists fails that item."""
+        return self._data("POST", "/vectors", {"vectors": list(items)})
+
+    def upsert(self, items) -> dict:
+        """Insert items, replacing the rows that already have their ids."""
+        return self._data("POST", "/vectors/upsert", {"vectors": list(items)})
+
+    def get(self, id: str) -> dict:
+        return self._data("GET", "/vectors/id/" + _quote(id))
+
+    def fetch(self, ids, include_vectors: bool = True) -> dict:
+        """Read many ids at once: ``{"vectors": [...], "missing": [...]}``."""
+        return self._data("POST", "/vectors/get", {"ids": list(ids), "include_vectors": include_vectors})
+
+    def update(self, id: str, data=None, metadata: dict | None = None) -> dict:
+        body: dict[str, Any] = {}
+        if data is not None:
+            body["data"] = list(data)
+        if metadata is not None:
+            body["metadata"] = metadata
+        return self._data("PUT", "/vectors/id/" + _quote(id), body)
+
+    def delete(self, ids=None, filter: str | dict | None = None) -> dict:
+        """Delete the rows with these ids, or those matching ``filter``."""
+        return self._data("POST", "/vectors/delete",
+                          _given(ids=list(ids) if ids is not None else None, filter=filter))
+
+    def list(self, limit: int = 100, cursor: str | None = None, **options: Any) -> dict:
+        """One page of rows; pass its ``next_cursor`` to get the next one."""
+        return self._data("POST", "/vectors/list", _given(limit=limit, cursor=cursor, **options))
+
+    def scroll(self, limit: int = 100, **options: Any) -> Iterator[dict]:
+        """Every row, page by page."""
+        cursor = None
+        while True:
+            page = self.list(limit, cursor, **options)
+            yield from page["vectors"]
+            cursor = page["next_cursor"]
+            if not cursor:
+                return
+
+    def search(self, query, k: int, distance: str = Distance.EUCLIDEAN, **options: Any) -> list:
+        """Nearest rows; options: filter, ef_search, nprobe, include_vectors, include_metadata, autocut."""
+        res = self._data("POST", "/search", _given(query=list(query), k=k, distance=distance, **options))
         return (res or {}).get("results", [])
 
+    def search_batch(self, queries, k: int, distance: str = Distance.EUCLIDEAN, **options: Any) -> list:
+        """One list of hits per query."""
+        return self._data("POST", "/search/batch", _given(queries=[list(q) for q in queries], k=k,
+                                                          distance=distance, **options))["results"]
+
+    def search_text(self, query: str, k: int = 10, **options: Any) -> list:
+        """BM25 search over the text field of the database; options: filter, prefix, fuzzy, phrase, highlight."""
+        return self._data("POST", "/search/text", _given(query=query, k=k, **options))["results"]
+
+    def search_hybrid(self, query, text: str, k: int = 10, **options: Any) -> list:
+        """Both searches fused; options: fusion, *_weight, rrf_k, candidates, and those of search_text but phrase."""
+        return self._data("POST", "/search/hybrid", _given(query=list(query), text=text, k=k, **options))["results"]
+
+    def sql(self, query: str) -> dict:
+        return self._data("POST", "/sql", {"query": query})
+
     def stats(self) -> dict:
-        return self._request("GET", "/stats")
+        return self._data("GET", "/stats")

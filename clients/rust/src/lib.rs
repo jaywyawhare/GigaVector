@@ -7,14 +7,18 @@
 //! protocol level.
 //!
 //! ```no_run
-//! use gigavector::{Client, Distance};
+//! use gigavector::{Client, Distance, Item};
 //!
 //! let client = Client::new("http://localhost:8080").unwrap();
-//! client.add_vector(&[0.1, 0.2, 0.3, 0.4], &[("tag", "red")]).unwrap();
+//! client.upsert(&[Item::new("doc-1", &[0.1, 0.2, 0.3, 0.4]).metadata("tag", "red")]).unwrap();
 //! let hits = client.search(&[0.1, 0.2, 0.3, 0.4], 5, Distance::Euclidean).unwrap();
 //! for h in hits {
-//!     println!("distance={} metadata={:?}", h.distance, h.metadata);
+//!     println!("id={:?} distance={} metadata={:?}", h.id, h.distance, h.metadata);
 //! }
+//!
+//! client.create_collection("docs", 4, &[]).unwrap();
+//! let docs = client.collection("docs"); // the same methods, inside one collection
+//! docs.delete(&["doc-1"]).unwrap();
 //! ```
 
 mod http;
@@ -24,6 +28,7 @@ pub use json::Json;
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::ConnectionPool;
@@ -80,8 +85,14 @@ impl Distance {
 /// One search hit.
 #[derive(Debug, Clone)]
 pub struct SearchResult {
+    /// Row number; the server changes it when it reclaims deleted rows, so keep `id`.
     pub index: u64,
+    pub id: Option<String>,
     pub distance: f32,
+    /// Fused or BM25 score of a text or hybrid hit.
+    pub score: Option<f32>,
+    /// Matching part of the text, when the search asked for `highlight`.
+    pub highlight: Option<String>,
     pub data: Option<Vec<f32>>,
     pub metadata: BTreeMap<String, String>,
 }
@@ -93,12 +104,49 @@ pub struct Stats {
     pub dimension: u64,
 }
 
-/// A pooled GigaVector REST client.
+/// A row to write under a string id.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub id: String,
+    pub data: Vec<f32>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl Item {
+    pub fn new(id: &str, data: &[f32]) -> Item {
+        Item { id: id.to_string(), data: data.to_vec(), metadata: BTreeMap::new() }
+    }
+    pub fn metadata(mut self, key: &str, value: &str) -> Item {
+        self.metadata.insert(key.to_string(), value.to_string());
+        self
+    }
+}
+
+/// A row read by id or from a listing.
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub index: u64,
+    pub id: Option<String>,
+    pub data: Option<Vec<f32>>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// One page of a listing; `next` continues it and is `None` after the last row.
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub rows: Vec<Row>,
+    pub next: Option<String>,
+}
+
+/// A pooled GigaVector REST client for a server's main database, or for one
+/// collection of it (see [`Client::collection`]).
+#[derive(Clone)]
 pub struct Client {
+    scope: String,
     host: String,
     port: u16,
     api_key: Option<String>,
-    pool: ConnectionPool,
+    pool: Arc<ConnectionPool>,
 }
 
 impl Client {
@@ -181,12 +229,130 @@ impl Client {
         self.request("GET", "/health", None)
     }
 
+    /// The same client working inside collection `name`; it shares the connection pool.
+    pub fn collection(&self, name: &str) -> Client {
+        Client { scope: collection_path(name), ..self.clone() }
+    }
+
+    /// `PUT /collections/{name}`; `options` such as `("text_field", Json::Str("body".into()))`.
+    pub fn create_collection(&self, name: &str, dimension: usize, options: &[(&str, Json)]) -> Result<Json, Error> {
+        let body = object(&[("dimension", Json::Num(dimension as f64))], options);
+        self.request("PUT", &collection_path(name), Some(body))
+    }
+
+    /// `GET /collections` - the names of the collections this key may read.
+    pub fn list_collections(&self) -> Result<Vec<String>, Error> {
+        let v = self.request("GET", "/collections", None)?;
+        let all = v.get("collections").and_then(|a| a.as_array()).unwrap_or(&[]);
+        Ok(all.iter().filter_map(|c| text_of(c, "name")).collect())
+    }
+
+    /// `DELETE /collections/{name}`.
+    pub fn drop_collection(&self, name: &str) -> Result<(), Error> {
+        self.request("DELETE", &collection_path(name), None).map(|_| ())
+    }
+
+    fn data(&self, method: &str, path: &str, body: Option<Json>) -> Result<Json, Error> {
+        self.request(method, &format!("{}{}", self.scope, path), body)
+    }
+
+    /// `POST /vectors/upsert` - insert items, replacing the rows that already have their ids.
+    /// Returns how many rows were new; an item the server refuses is an error.
+    pub fn upsert(&self, items: &[Item]) -> Result<u64, Error> {
+        let rows = items
+            .iter()
+            .map(|it| {
+                let md = it.metadata.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect();
+                object(
+                    &[("id", Json::Str(it.id.clone())), ("data", floats_to_json(&it.data)), ("metadata", Json::Obj(md))],
+                    &[],
+                )
+            })
+            .collect();
+        let v = self.data("POST", "/vectors/upsert", Some(object(&[("vectors", Json::Arr(rows))], &[])))?;
+        if let Some(e) = v.get("errors").and_then(|a| a.as_array()).and_then(|a| a.first()) {
+            return Err(Error::Protocol(text_of(e, "error").unwrap_or_default()));
+        }
+        Ok(number_of(&v, "created"))
+    }
+
+    /// `GET /vectors/id/{id}`; `None` when no row has the id.
+    pub fn get(&self, id: &str) -> Result<Option<Row>, Error> {
+        match self.data("GET", &format!("/vectors/id/{}", quote(id)), None) {
+            Ok(v) => Ok(Some(parse_row(&v))),
+            Err(Error::Http(404, msg)) if msg == "Vector not found" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `POST /vectors/delete` by id; returns how many rows were deleted.
+    pub fn delete(&self, ids: &[&str]) -> Result<u64, Error> {
+        let ids = ids.iter().map(|s| Json::Str(s.to_string())).collect();
+        self.data("POST", "/vectors/delete", Some(object(&[("ids", Json::Arr(ids))], &[])))
+            .map(|v| number_of(&v, "deleted"))
+    }
+
+    /// `POST /vectors/delete` by filter expression; returns how many rows were deleted.
+    pub fn delete_where(&self, filter: &str) -> Result<u64, Error> {
+        self.data("POST", "/vectors/delete", Some(object(&[("filter", Json::Str(filter.into()))], &[])))
+            .map(|v| number_of(&v, "deleted"))
+    }
+
+    /// `POST /vectors/list` - one page of rows; pass the last page's `next` as `cursor`.
+    pub fn list(&self, limit: usize, cursor: Option<&str>) -> Result<Page, Error> {
+        let mut body = vec![("limit", Json::Num(limit as f64))];
+        if let Some(c) = cursor {
+            body.push(("cursor", Json::Str(c.to_string())));
+        }
+        let v = self.data("POST", "/vectors/list", Some(object(&body, &[])))?;
+        let rows = v.get("vectors").and_then(|a| a.as_array()).unwrap_or(&[]).iter().map(parse_row).collect();
+        Ok(Page { rows, next: text_of(&v, "next_cursor") })
+    }
+
+    /// `POST /search` with more fields, such as `("filter", Json::Str(..))` or `("ef_search", Json::Num(..))`.
+    pub fn search_with(
+        &self,
+        query: &[f32],
+        k: usize,
+        distance: Distance,
+        options: &[(&str, Json)],
+    ) -> Result<Vec<SearchResult>, Error> {
+        let fixed = [
+            ("query", floats_to_json(query)),
+            ("k", Json::Num(k as f64)),
+            ("distance", Json::Str(distance.as_str().to_string())),
+        ];
+        parse_results(&self.data("POST", "/search", Some(object(&fixed, options)))?)
+    }
+
+    /// `POST /search/text` - BM25 search over the configured text field.
+    pub fn search_text(&self, query: &str, k: usize, options: &[(&str, Json)]) -> Result<Vec<SearchResult>, Error> {
+        let fixed = [("query", Json::Str(query.to_string())), ("k", Json::Num(k as f64))];
+        parse_results(&self.data("POST", "/search/text", Some(object(&fixed, options)))?)
+    }
+
+    /// `POST /search/hybrid` - vector and text search fused.
+    pub fn search_hybrid(
+        &self,
+        query: &[f32],
+        text: &str,
+        k: usize,
+        options: &[(&str, Json)],
+    ) -> Result<Vec<SearchResult>, Error> {
+        let fixed = [
+            ("query", floats_to_json(query)),
+            ("text", Json::Str(text.to_string())),
+            ("k", Json::Num(k as f64)),
+        ];
+        parse_results(&self.data("POST", "/search/hybrid", Some(object(&fixed, options)))?)
+    }
+
     /// `GET /stats`.
     pub fn stats(&self) -> Result<Stats, Error> {
-        let v = self.request("GET", "/stats", None)?;
+        let v = self.data("GET", "/stats", None)?;
         Ok(Stats {
-            vector_count: v.get("total_vectors").and_then(|n| n.as_f64()).unwrap_or(0.0) as u64,
-            dimension: v.get("dimension").and_then(|n| n.as_f64()).unwrap_or(0.0) as u64,
+            vector_count: number_of(&v, "total_vectors"),
+            dimension: number_of(&v, "dimension"),
         })
     }
 
@@ -202,7 +368,7 @@ impl Client {
             }
             obj.insert("metadata".to_string(), Json::Obj(m));
         }
-        let resp = self.request("POST", "/vectors", Some(Json::Obj(obj)))?;
+        let resp = self.data("POST", "/vectors", Some(Json::Obj(obj)))?;
         resp.get("indices")
             .and_then(|a| a.as_array())
             .and_then(|a| a.first())
@@ -213,12 +379,7 @@ impl Client {
 
     /// `POST /search` - k-NN search.
     pub fn search(&self, query: &[f32], k: usize, distance: Distance) -> Result<Vec<SearchResult>, Error> {
-        let mut obj = BTreeMap::new();
-        obj.insert("query".to_string(), floats_to_json(query));
-        obj.insert("k".to_string(), Json::Num(k as f64));
-        obj.insert("distance".to_string(), Json::Str(distance.as_str().to_string()));
-        let resp = self.request("POST", "/search", Some(Json::Obj(obj)))?;
-        parse_results(&resp)
+        self.search_with(query, k, distance, &[])
     }
 
     /// `POST /search/range` - all vectors within `radius`.
@@ -229,21 +390,18 @@ impl Client {
         max_results: usize,
         distance: Distance,
     ) -> Result<Vec<SearchResult>, Error> {
-        let mut obj = BTreeMap::new();
-        obj.insert("query".to_string(), floats_to_json(query));
-        obj.insert("radius".to_string(), Json::Num(radius as f64));
-        obj.insert("max_results".to_string(), Json::Num(max_results as f64));
-        obj.insert("distance".to_string(), Json::Str(distance.as_str().to_string()));
-        let resp = self.request("POST", "/search/range", Some(Json::Obj(obj)))?;
-        parse_results(&resp)
+        let fixed = [
+            ("query", floats_to_json(query)),
+            ("radius", Json::Num(radius as f64)),
+            ("max_results", Json::Num(max_results as f64)),
+            ("distance", Json::Str(distance.as_str().to_string())),
+        ];
+        parse_results(&self.data("POST", "/search/range", Some(object(&fixed, &[])))?)
     }
 
-    /// `POST /save` - persist the database to `path` on the server.
+    /// `POST /save` - queue a snapshot to `path` below the server's data directory.
     pub fn save(&self, path: &str) -> Result<(), Error> {
-        let mut obj = BTreeMap::new();
-        obj.insert("path".to_string(), Json::Str(path.to_string()));
-        self.request("POST", "/save", Some(Json::Obj(obj)))?;
-        Ok(())
+        self.request("POST", "/save", Some(object(&[("filepath", Json::Str(path.to_string()))], &[]))).map(|_| ())
     }
 }
 
@@ -275,7 +433,8 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client, Error> {
         let (host, port) = parse_base_url(&self.base_url)?;
         Ok(Client {
-            pool: ConnectionPool::new(host.clone(), port, self.max_idle, self.timeout),
+            scope: String::new(),
+            pool: Arc::new(ConnectionPool::new(host.clone(), port, self.max_idle, self.timeout)),
             host,
             port,
             api_key: self.api_key,
@@ -294,22 +453,58 @@ fn parse_results(resp: &Json) -> Result<Vec<SearchResult>, Error> {
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let index = item.get("index").and_then(|d| d.as_f64()).unwrap_or(0.0) as u64;
+        let Row { index, id, data, metadata } = parse_row(item);
+        let score = item.get("score").and_then(|d| d.as_f64()).map(|d| d as f32);
         let distance = item.get("distance").and_then(|d| d.as_f64()).unwrap_or(0.0) as f32;
-        let data = item.get("data").and_then(|d| d.as_array()).map(|a| {
-            a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect::<Vec<f32>>()
-        });
-        let mut metadata = BTreeMap::new();
-        if let Some(Json::Obj(m)) = item.get("metadata") {
-            for (k, v) in m {
-                if let Some(s) = v.as_str() {
-                    metadata.insert(k.clone(), s.to_string());
-                }
-            }
-        }
-        out.push(SearchResult { index, distance, data, metadata });
+        out.push(SearchResult { index, id, distance, score, highlight: text_of(item, "highlight"), data, metadata });
     }
     Ok(out)
+}
+
+fn parse_row(item: &Json) -> Row {
+    let data = item
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect::<Vec<f32>>());
+    let mut metadata = BTreeMap::new();
+    if let Some(Json::Obj(m)) = item.get("metadata") {
+        for (k, v) in m {
+            if let Some(s) = v.as_str() {
+                metadata.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    Row { index: number_of(item, "index"), id: text_of(item, "id"), data, metadata }
+}
+
+fn text_of(v: &Json, key: &str) -> Option<String> {
+    v.get(key).and_then(|s| s.as_str()).map(str::to_string)
+}
+
+fn number_of(v: &Json, key: &str) -> u64 {
+    v.get(key).and_then(|n| n.as_f64()).unwrap_or(0.0) as u64
+}
+
+/// An object of `options` and `fixed` fields; `fixed` wins.
+fn object(fixed: &[(&str, Json)], options: &[(&str, Json)]) -> Json {
+    Json::Obj(options.iter().chain(fixed).map(|(k, v)| (k.to_string(), v.clone())).collect())
+}
+
+fn collection_path(name: &str) -> String {
+    format!("/collections/{}", quote(name))
+}
+
+/// Percent-encode one path segment.
+fn quote(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for b in part.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
 }
 
 /// Parse `http://host:port` (or `host:port`, `host`) into (host, port).
@@ -318,7 +513,6 @@ fn parse_base_url(url: &str) -> Result<(String, u16), Error> {
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
         .unwrap_or(url);
-    // Drop any trailing path.
     let authority = rest.split('/').next().unwrap_or(rest);
     if authority.is_empty() {
         return Err(Error::BadUrl(url.to_string()));
@@ -354,7 +548,6 @@ mod tests {
 
     #[test]
     fn builds_add_vector_payload() {
-        // Verify the JSON body we would send for add_vector.
         let mut obj = BTreeMap::new();
         obj.insert("data".to_string(), floats_to_json(&[1.0, 2.5]));
         let mut m = BTreeMap::new();
@@ -376,6 +569,13 @@ mod tests {
         assert_eq!(hits[0].data.as_ref().unwrap(), &vec![1.0, 0.0]);
         assert_eq!(hits[0].metadata.get("tag").unwrap(), "red");
         assert!(hits[1].metadata.is_empty());
+    }
+
+    #[test]
+    fn path_segments_are_encoded() {
+        assert_eq!(quote("a/b c?\u{e9}"), "a%2Fb%20c%3F%C3%A9");
+        let c = Client::new("http://localhost:1").unwrap().collection("../x");
+        assert_eq!(c.scope, "/collections/..%2Fx");
     }
 
     #[test]

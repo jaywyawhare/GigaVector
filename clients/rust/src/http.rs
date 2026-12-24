@@ -50,7 +50,6 @@ pub fn read_response(stream: &mut impl Read) -> Result<HttpResponse, Error> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut tmp = [0u8; 4096];
 
-    // Read until we have the full header block.
     let header_end = loop {
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             break pos + 4;
@@ -69,7 +68,7 @@ pub fn read_response(stream: &mut impl Read) -> Result<HttpResponse, Error> {
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
-    let mut keep_alive = true; // HTTP/1.1 default
+    let mut keep_alive = true;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -140,7 +139,6 @@ pub fn read_response(stream: &mut impl Read) -> Result<HttpResponse, Error> {
 }
 
 fn parse_status(line: &str) -> Result<u16, Error> {
-    // "HTTP/1.1 200 OK"
     let mut parts = line.split_whitespace();
     let _version = parts.next();
     let code = parts
@@ -151,7 +149,6 @@ fn parse_status(line: &str) -> Result<u16, Error> {
 }
 
 fn read_chunked(stream: &mut impl Read, body: &mut Vec<u8>) -> Result<(), Error> {
-    // Read until we see the terminating "0\r\n\r\n".
     let mut tmp = [0u8; 4096];
     while find_subslice(body, b"0\r\n\r\n").is_none() {
         let n = stream.read(&mut tmp).map_err(|e| Error::Io(e.to_string()))?;
@@ -182,7 +179,7 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, Error> {
             return Err(Error::Protocol("truncated chunk".into()));
         }
         out.extend_from_slice(&data[i..i + size]);
-        i += size + 2; // skip chunk + trailing CRLF
+        i += size + 2;
     }
     Ok(out)
 }
@@ -239,7 +236,6 @@ impl ConnectionPool {
         if idle.len() < self.max_idle {
             idle.push_back(stream);
         }
-        // else: dropped here, closing the socket.
     }
 
     /// Number of currently pooled idle connections (for diagnostics/tests).
@@ -327,7 +323,6 @@ mod tests {
 
     #[test]
     fn pool_reuses_and_bounds() {
-        // Use loopback listener to mint real TcpStreams.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let pool = ConnectionPool::new(addr.ip().to_string(), addr.port(), 1, None);
@@ -338,7 +333,6 @@ mod tests {
         pool.checkin(c1);
         assert_eq!(pool.idle_count(), 1);
 
-        // Second checkin exceeds max_idle(1) and is dropped.
         let (c2, reused) = pool.checkout_reused().unwrap();
         assert!(reused);
         assert_eq!(pool.idle_count(), 0);

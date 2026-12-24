@@ -40,14 +40,21 @@ def _make_handler(state):
         def do_POST(self):
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n)) if n else {}
-            if self.path == "/vectors":
-                idx = len(state["stored"])
-                state["stored"].append(body.get("metadata", {}))
-                self._send({"success": True, "inserted": 1, "indices": [idx]})
+            if self.path == "/vectors/upsert":
+                state["stored"].update({v["id"]: v["metadata"] for v in body["vectors"]})
+                self._send({"success": True, "upserted": len(body["vectors"]), "failed": 0, "errors": []})
+            elif self.path == "/vectors/get":
+                self._send({"vectors": [{"index": 0, "id": i, "metadata": state["stored"][i]}
+                                        for i in body["ids"] if i in state["stored"]], "missing": []})
+            elif self.path == "/vectors/delete":
+                missing = [i for i in body["ids"] if state["stored"].pop(i, None) is None]
+                self._send({"deleted": len(body["ids"]) - len(missing), "missing": missing})
             elif self.path == "/search":
                 k = body.get("k", 4)
-                results = [{"id": i, "distance": 0.1 * i, "data": [], "metadata": md}
-                           for i, md in enumerate(state["stored"])][:k]
+                results = [{"id": i, "data": [], "metadata": md}
+                           for i, md in state["stored"].items()][:k]
+                for n, r in enumerate(results):
+                    r["distance"] = 0.1 * n
                 self._send({"results": results, "count": len(results)})
             else:
                 self.send_response(404)
@@ -59,7 +66,7 @@ def _make_handler(state):
 @unittest.skipUnless(HAVE_LC, "langchain-core not installed")
 class LangChainStoreTest(unittest.TestCase):
     def setUp(self):
-        self.state = {"stored": []}
+        self.state = {"stored": {}}
         self.srv = HTTPServer(("127.0.0.1", 0), _make_handler(self.state))
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
@@ -77,7 +84,7 @@ class LangChainStoreTest(unittest.TestCase):
         ids = store.add_texts(["hello world", "foo"], [{"src": "a"}, {"src": "b"}])
         self.assertEqual(len(ids), 2)
         self.assertEqual(len(self.state["stored"]), 2)
-        self.assertEqual(self.state["stored"][0]["text"], "hello world")
+        self.assertEqual(self.state["stored"][ids[0]]["text"], "hello world")
 
         docs = store.similarity_search("hello world", k=2)
         self.assertEqual(len(docs), 2)
@@ -91,6 +98,16 @@ class LangChainStoreTest(unittest.TestCase):
             ["a", "bb"], FakeEmbeddings(), base_url=self.url)
         docs = store.similarity_search("a", k=2)
         self.assertEqual({d.page_content for d in docs}, {"a", "bb"})
+
+    def test_ids(self):
+        store = GigaVectorStore(GigaVector(self.url), FakeEmbeddings())
+        self.assertEqual(store.add_texts(["a", "bb"], ids=["x", "y"]), ["x", "y"])
+        store.add_texts(["ccc"], ids=["x"])
+        self.assertEqual([(d.id, d.page_content) for d in store.get_by_ids(["x"])], [("x", "ccc")])
+        self.assertTrue(store.delete(["x"]))
+        self.assertFalse(store.delete(["x"]))
+        with self.assertRaises(ValueError):
+            store.add_texts(["a"], ids=["x", "y"])
 
 
 if __name__ == "__main__":

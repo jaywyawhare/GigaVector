@@ -47,7 +47,6 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Json::Num(n) => {
-                // Emit integers without a trailing ".0"; reject non-finite.
                 if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
                     let _ = write!(out, "{}", *n as i64);
                 } else {
@@ -254,7 +253,6 @@ impl<'a> Parser<'a> {
                     }
                 }
                 _ => {
-                    // Copy a (possibly multi-byte UTF-8) character verbatim.
                     let start = self.i - 1;
                     let mut end = self.i;
                     while end < self.b.len() && (self.b[end] & 0xC0) == 0x80 {
