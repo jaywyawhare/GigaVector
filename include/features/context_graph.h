@@ -98,7 +98,7 @@ void context_graph_destroy(GV_ContextGraph *graph);
  * @brief Extract entities and relationships from text.
  *
  * @param graph Context graph; must be non-NULL.
- * @param text Text to extract from; must be non-NULL.
+ * @param text Text to extract from; must be non-NULL. Only its first 64 KiB are used; a warning is logged when it is cut.
  * @param user_id User ID filter; can be NULL.
  * @param agent_id Agent ID filter; can be NULL.
  * @param run_id Run ID filter; can be NULL.

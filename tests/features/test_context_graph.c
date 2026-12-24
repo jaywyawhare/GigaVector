@@ -9,6 +9,7 @@
 #include "features/context_graph.h"
 #include "features/knowledge_graph.h"
 #include "multimodal/llm.h"
+#include "core/log.h"
 #include "../../src/features/context_graph.c"
 
 static char *g_prompts[2];
@@ -295,6 +296,75 @@ static void test_context_graph_prompt_full_length(void) {
     context_graph_destroy(graph);
 }
 
+static int g_warnings;
+
+/** @brief Counts the warnings. */
+static void count_warnings(int level, const char *file, int line, const char *msg, void *ctx) {
+    (void)ctx;
+    (void)file;
+    (void)line;
+    (void)msg;
+    if (level == GV_LOG_WARN) g_warnings++;
+}
+
+static void test_context_graph_prompt_bounded(void) {
+    GV_ContextGraphConfig config = context_graph_config_default();
+    int llm;
+    config.llm = &llm;
+    GV_ContextGraph *graph = context_graph_create(&config);
+    assert(graph != NULL);
+    gv_log_set_level(GV_LOG_WARN);
+    gv_log_set_hook(count_warnings, NULL);
+
+    size_t len = CG_PROMPT_TEXT_MAX * 4;
+    char *text = (char *)gv_alloc(len + 1);
+    assert(text != NULL);
+    for (size_t i = 0; i < len; i++) text[i] = "\xe2\x82\xac"[i % 3];
+    text[len] = '\0';
+
+    GV_GraphEntity *entities;
+    GV_GraphRelationship *relationships;
+    size_t entity_count, relationship_count;
+    g_prompt_count = 0;
+    assert(context_graph_extract(graph, text, "u1", NULL, NULL, &entities, &entity_count, &relationships,
+                                 &relationship_count) == 0);
+    assert(g_prompt_count == 2 && g_warnings == 1);
+    size_t whole = CG_PROMPT_TEXT_MAX / 3 * 3;
+    for (int i = 0; i < 2; i++) {
+        const char *at = strstr(g_prompts[i], "\n\nText: ");
+        assert(at != NULL && strncmp(at + 8, text, whole) == 0 && strncmp(at + 8 + whole, "\n\n", 2) == 0);
+        gv_free(g_prompts[i]);
+    }
+    for (size_t i = 0; i < entity_count; i++) graph_entity_free(&entities[i]);
+    gv_free(entities);
+
+    text[CG_PROMPT_TEXT_MAX] = '\0';
+    assert(cg_prompt_text_len(text) == CG_PROMPT_TEXT_MAX && g_warnings == 1);
+
+    enum { NAMES = CG_PROMPT_ENTITIES_MAX / 100 * 2 };
+    GV_GraphEntity *many = (GV_GraphEntity *)gv_calloc(NAMES, sizeof(*many));
+    char *huge = (char *)gv_alloc(CG_PROMPT_ENTITIES_MAX + 2);
+    assert(many != NULL && huge != NULL);
+    memset(huge, 'h', CG_PROMPT_ENTITIES_MAX + 1);
+    huge[CG_PROMPT_ENTITIES_MAX + 1] = '\0';
+    char name[101];
+    snprintf(name, sizeof(name), "%0100d", 7);
+    many[0].name = huge;
+    for (size_t i = 1; i < NAMES; i++) many[i].name = name;
+    char *names = cg_entity_names(many, NAMES);
+    assert(names != NULL && g_warnings == 2);
+    size_t listed = strlen(names);
+    assert(listed <= CG_PROMPT_ENTITIES_MAX && listed > CG_PROMPT_ENTITIES_MAX - 102 && (listed + 2) % 102 == 0);
+    assert(strncmp(names, name, 100) == 0 && strcmp(names + listed - 100, name) == 0);
+    gv_free(names);
+    gv_free(huge);
+    gv_free(many);
+    gv_log_set_hook(NULL, NULL);
+    gv_log_set_level(GV_LOG_ERROR);
+    gv_free(text);
+    context_graph_destroy(graph);
+}
+
 static void test_json_parsing(void) {
 }
 
@@ -305,6 +375,7 @@ int main(void) {
     test_context_graph_search();
     test_context_graph_dedup_traversal_delete();
     test_context_graph_prompt_full_length();
+    test_context_graph_prompt_bounded();
     test_json_parsing();
     return 0;
 }

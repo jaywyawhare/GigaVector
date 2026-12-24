@@ -12,6 +12,7 @@
 #include "features/knowledge_graph_internal.h"
 #include "multimodal/llm.h"
 #include "core/utils.h"
+#include "core/log.h"
 #include "core/id_bitmap.h"
 #include "search/distance.h"
 #include "multimodal/embedding.h"
@@ -20,6 +21,8 @@
 #define ENTITY_ID_PREFIX "ent_"
 #define ENTITY_NAME_PREFIX "name:"
 #define RELATIONSHIP_ID_PREFIX "rel_"
+#define CG_PROMPT_TEXT_MAX 65536
+#define CG_PROMPT_ENTITIES_MAX 16384
 #define CG_DEFAULT_PREDICATE "related_to"
 #define CG_PROP_USER "user_id"
 #define CG_PROP_AGENT "agent_id"
@@ -285,16 +288,33 @@ __attribute__((format(printf, 1, 2))) static char *cg_format(const char *fmt, ..
     return out;
 }
 
-/** @brief Names of @p entities joined by ", "; the caller frees it, NULL without memory. */
+/** @brief Bytes of @p text that go into a prompt: at most CG_PROMPT_TEXT_MAX, ending between UTF-8 characters. */
+static int cg_prompt_text_len(const char *text) {
+    size_t len = strlen(text);
+    if (len <= CG_PROMPT_TEXT_MAX) return (int)len;
+    size_t cut = CG_PROMPT_TEXT_MAX;
+    while (cut > CG_PROMPT_TEXT_MAX - 3 && ((unsigned char)text[cut] & 0xC0) == 0x80) cut--;
+    GV_LOG_WARN("context graph: extracting from the first %zu of %zu bytes of the text", cut, len);
+    return (int)cut;
+}
+
+/** @brief Names of @p entities joined by ", ", without those that do not fit in CG_PROMPT_ENTITIES_MAX bytes; the caller frees it, NULL without memory. */
 static char *cg_entity_names(const GV_GraphEntity *entities, size_t count) {
-    size_t size = 1, pos = 0;
+    size_t size = 1, pos = 0, left_out = 0;
     for (size_t i = 0; i < count; i++) size += strlen(entities[i].name) + 2;
+    if (size > CG_PROMPT_ENTITIES_MAX + 1) size = CG_PROMPT_ENTITIES_MAX + 1;
     char *names = (char *)gv_alloc(size);
     if (names == NULL) return NULL;
     names[0] = '\0';
     for (size_t i = 0; i < count; i++) {
-        pos += (size_t)snprintf(names + pos, size - pos, "%s%s", i > 0 ? ", " : "", entities[i].name);
+        const char *sep = pos > 0 ? ", " : "";
+        if (strlen(sep) + strlen(entities[i].name) >= size - pos) {
+            left_out++;
+            continue;
+        }
+        pos += (size_t)snprintf(names + pos, size - pos, "%s%s", sep, entities[i].name);
     }
+    if (left_out > 0) GV_LOG_WARN("context graph: %zu of %zu entities left out of the prompt", left_out, count);
     return names;
 }
 
@@ -309,7 +329,7 @@ static char *ask_llm(GV_LLM *llm, char *system, char *prompt) {
     return llm_generate_response(llm, messages, 2, "json_object", &response) == 0 ? response.content : NULL;
 }
 
-static int extract_entities_llm(GV_LLM *llm, const char *text, const char *user_id,
+static int extract_entities_llm(GV_LLM *llm, const char *text, int text_len, const char *user_id,
                                  GV_GraphEntity **entities, size_t *entity_count) {
     if (llm == NULL || text == NULL || entities == NULL || entity_count == NULL) {
         return -1;
@@ -321,10 +341,10 @@ static int extract_entities_llm(GV_LLM *llm, const char *text, const char *user_
         "For each entity, provide:\n"
         "- entity: the entity name\n"
         "- entity_type: one of (person, organization, location, event, object, concept, user)\n\n"
-        "Text: %s\n\n"
+        "Text: %.*s\n\n"
         "Return a JSON object in this format:\n"
         "{\"entities\": [{\"entity\": \"name\", \"entity_type\": \"type\"}, ...]}",
-        user_id ? user_id : "user", text);
+        user_id ? user_id : "user", text_len, text);
     if (prompt == NULL) return -1;
 
     char *reply = ask_llm(llm, "You are an expert at extracting entities from text. Return only valid JSON.", prompt);
@@ -335,7 +355,7 @@ static int extract_entities_llm(GV_LLM *llm, const char *text, const char *user_
     return rc;
 }
 
-static int extract_relationships_llm(GV_LLM *llm, const char *text, const char *user_id,
+static int extract_relationships_llm(GV_LLM *llm, const char *text, int text_len, const char *user_id,
                                      const GV_GraphEntity *entities, size_t entity_count,
                                      GV_GraphRelationship **relationships, size_t *relationship_count) {
     if (llm == NULL || text == NULL || relationships == NULL || relationship_count == NULL) {
@@ -349,11 +369,11 @@ static int extract_relationships_llm(GV_LLM *llm, const char *text, const char *
         "You are an expert at extracting relationships between entities from text.\n\n"
         "If the text contains self-references like 'I', 'me', 'my', use '%s' as the source entity.\n\n"
         "Entities mentioned: %s\n\n"
-        "Text: %s\n\n"
+        "Text: %.*s\n\n"
         "Extract relationships between entities. Return a JSON object in this format:\n"
         "{\"relationships\": [{\"source\": \"entity1\", \"relationship\": \"relationship_type\", \"destination\": \"entity2\"}, ...]}\n\n"
         "Relationship types should be concise and timeless (e.g., 'knows', 'works_with', 'located_in').",
-        user_id ? user_id : "user", entity_list, text);
+        user_id ? user_id : "user", entity_list, text_len, text);
     gv_free(entity_list);
     if (prompt == NULL) return -1;
 
@@ -395,8 +415,9 @@ int context_graph_extract(GV_ContextGraph *graph,
         return -1;
     }
     
+    int text_len = cg_prompt_text_len(text);
     if (graph->config.enable_entity_extraction) {
-        if (extract_entities_llm(llm, text, user_id, entities, entity_count) != 0) {
+        if (extract_entities_llm(llm, text, text_len, user_id, entities, entity_count) != 0) {
             return -1;
         }
         
@@ -455,7 +476,7 @@ int context_graph_extract(GV_ContextGraph *graph,
     }
     
     if (graph->config.enable_relationship_extraction && *entity_count > 0) {
-        if (extract_relationships_llm(llm, text, user_id, *entities, *entity_count,
+        if (extract_relationships_llm(llm, text, text_len, user_id, *entities, *entity_count,
                                       relationships, relationship_count) != 0) {
             for (size_t i = 0; i < *entity_count; i++) {
                 graph_entity_free(&(*entities)[i]);
