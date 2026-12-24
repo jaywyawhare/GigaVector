@@ -9,6 +9,7 @@
 #include "core/compat.h"
 #include "core/atomic_file.h"
 
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -105,6 +106,7 @@ struct GV_IVFDiskIndex {
     size_t maint_defrags;
     size_t maint_reassigns;
     uint64_t head_last_checkpoint_sec;
+    int head_wal_torn;      /**< The head log may end in part of a failed record; a checkpoint must replace it. */
 };
 
 /** @brief Flush @p f and force its contents to stable storage. */
@@ -1585,6 +1587,16 @@ static int ivfdisk_head_wal_file_size(GV_IVFDiskIndex *index, size_t *out_bytes)
     return 0;
 }
 
+/** @brief Cut the head log at @p path back to @p len bytes; in a new stream, a failed one may still hold unwritten bytes. */
+static int ivfdisk_head_wal_cut(const char *path, long len)
+{
+    FILE *f = fopen(path, "r+b");
+    if (!f) return -1;
+    int rc = ivfdisk_truncate_stream(f, len);
+    if (fclose(f) != 0) rc = -1;
+    return rc;
+}
+
 /** @brief Durably append one head-log record: [magic][ver][dim][type u8][len][payload][crc]. */
 static int ivfdisk_head_wal_append(GV_IVFDiskIndex *index, uint8_t type,
                                    const void *payload, size_t payload_len)
@@ -1592,6 +1604,7 @@ static int ivfdisk_head_wal_append(GV_IVFDiskIndex *index, uint8_t type,
     if (!index || !index->data_dir || payload_len > UINT32_MAX) return -1;
     char path[1024];
     if (ivfdisk_path(index, "head_wal.bin", path, sizeof(path)) != 0) return -1;
+    if (index->head_wal_torn && ivfdisk_head_checkpoint(index) != 0) return -1;
 
     FILE *f = fopen(path, "ab");
     if (!f) return -1;
@@ -1617,9 +1630,9 @@ static int ivfdisk_head_wal_append(GV_IVFDiskIndex *index, uint8_t type,
         ivfdisk_fsync_stream(f) != 0 ||
         (start == 0 && gv_fsync_parent_dir(path) != 0)) {
         rc = -1;
-        (void)ivfdisk_truncate_stream(f, start);
     }
     (void)fclose(f);
+    if (rc != 0 && ivfdisk_head_wal_cut(path, start) != 0) index->head_wal_torn = 1;
     return rc;
 }
 
@@ -1652,11 +1665,11 @@ int ivfdisk_add_centroid(GV_IVFDiskIndex *index, const float *centroid, uint64_t
 {
     if (!index || !centroid || !index->trained) return -1;
     size_t new_id = index->config.nlist;
-    if (ivfdisk_grow_centroids(index, new_id + 1) != 0) return -1;
-    if (ivfdisk_log_centroid(index, GV_HEAD_WAL_ADD, (uint64_t)new_id, centroid) != 0) {
-        index->config.nlist = new_id;
+    if (ivfdisk_reserve_heads(index, new_id + 1) != 0 ||
+        ivfdisk_log_centroid(index, GV_HEAD_WAL_ADD, (uint64_t)new_id, centroid) != 0) {
         return -1;
     }
+    index->config.nlist = new_id + 1;
     ivfdisk_put_centroid(index, new_id, centroid);
     if (out_head_id) *out_head_id = (uint64_t)new_id;
     return 0;
@@ -1716,7 +1729,8 @@ int ivfdisk_head_checkpoint(GV_IVFDiskIndex *index)
              write_u32(f, gv_crc32(index->centroids, nfloats * sizeof(float))) == 0;
     if (gv_atomic_commit(&af, ok) != 0) return -1;
 
-    if (remove(wal_path) == 0 && gv_fsync_parent_dir(wal_path) != 0) return -1;
+    if (remove(wal_path) != 0 ? errno != ENOENT : gv_fsync_parent_dir(wal_path) != 0) return -1;
+    index->head_wal_torn = 0;
     index->head_last_checkpoint_sec = gv_time_now_sec();
     return 0;
 }

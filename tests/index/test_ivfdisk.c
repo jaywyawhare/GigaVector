@@ -975,7 +975,7 @@ static GV_IVFDiskIndex *trained_index(const char *dir, size_t dim, size_t wal_ch
     cfg.nlist = 4;
     cfg.data_dir = dir;
     cfg.head_wal_checkpoint_bytes = wal_checkpoint_bytes;
-    float train[16 * 4];
+    float train[16 * 64];
     for (size_t i = 0; i < 16 * dim; ++i) train[i] = (float)(i / dim) * 0.1f + (float)(i % dim);
     GV_IVFDiskIndex *idx = ivfdisk_create(dim, &cfg);
     if (idx && ivfdisk_train(idx, train, 16) != 0) {
@@ -1030,6 +1030,65 @@ static int test_ivfdisk_failed_move_not_replayed(void)
     unlink(snap);
     ASSERT(idx != NULL, "reload");
     ASSERT(memcmp(ivfdisk_centroid(idx, 2), before, sizeof(before)) == 0, "nor replayed");
+    ivfdisk_destroy(idx);
+#endif
+    return 0;
+}
+
+/** @brief Centroid changes logged after one that hit a full disk survive a reopen. */
+static int test_ivfdisk_head_wal_full_disk(void)
+{
+#ifndef _WIN32
+    char dir[512], snap[512], wal[600];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_ivfdisk_full") == 0, "mkdtemp");
+    snprintf(wal, sizeof(wal), "%s/head_wal.bin", dir);
+    GV_IVFDiskIndex *idx = trained_index(dir, 64, 1u << 20);
+    ASSERT(idx != NULL && ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "train and save");
+    float moved[64];
+    for (size_t d = 0; d < 64; ++d) moved[d] = 9.f + (float)d * 0.1f;
+    ASSERT(ivfdisk_set_centroid(idx, 1, moved) == 0, "first move");
+    long whole = gv_test_file_size(wal);
+    ASSERT(gv_test_cap_file_size(whole + 100) == 0, "fill the disk");
+    int rc = ivfdisk_set_centroid(idx, 2, moved);
+    ASSERT(gv_test_cap_file_size(-1) == 0, "make room");
+    ASSERT(rc != 0, "a move on a full disk fails");
+    ASSERT(gv_test_file_size(wal) == whole, "and leaves no part of its record");
+    uint64_t head = 0;
+    ASSERT(ivfdisk_set_centroid(idx, 3, moved) == 0, "move once there is room");
+    ASSERT(ivfdisk_add_centroid(idx, moved, &head) == 0 && head == 4, "add once there is room");
+    ivfdisk_destroy(idx);
+
+    idx = ivfdisk_reload(snap, 64, dir);
+    unlink(snap);
+    ASSERT(idx != NULL && ivfdisk_nlist(idx) == 5, "the added head is replayed");
+    ASSERT(memcmp(ivfdisk_centroid(idx, 3), moved, sizeof(moved)) == 0, "and so is the move");
+    ASSERT(memcmp(ivfdisk_centroid(idx, 2), moved, sizeof(moved)) != 0, "but not the failed one");
+    ivfdisk_destroy(idx);
+#endif
+    return 0;
+}
+
+/** @brief A head log that cannot be cut back after a failed append is replaced by a checkpoint. */
+static int test_ivfdisk_head_wal_uncuttable(void)
+{
+#ifdef __linux__
+    if (access("/dev/full", W_OK) != 0) return 0;
+    char dir[512], snap[512], wal[600];
+    ASSERT(gv_test_mkdtemp(dir, sizeof(dir), "gv_ivfdisk_uncut") == 0, "mkdtemp");
+    snprintf(wal, sizeof(wal), "%s/head_wal.bin", dir);
+    GV_IVFDiskIndex *idx = trained_index(dir, 4, 1u << 20);
+    ASSERT(idx != NULL && ivfdisk_save_snapshot(idx, snap, sizeof(snap)) == 0, "train and save");
+    const float added[4] = {9.f, 9.1f, 9.2f, 9.3f};
+    uint64_t head = 0;
+    ASSERT(symlink("/dev/full", wal) == 0, "a log that can be neither written nor truncated");
+    ASSERT(ivfdisk_add_centroid(idx, added, &head) != 0 && ivfdisk_nlist(idx) == 4, "the append fails");
+    ASSERT(ivfdisk_add_centroid(idx, added, &head) == 0 && head == 4, "the next one starts a new log");
+    ivfdisk_destroy(idx);
+
+    idx = ivfdisk_reload(snap, 4, dir);
+    unlink(snap);
+    ASSERT(idx != NULL && ivfdisk_nlist(idx) == 5, "which is replayed");
+    ASSERT(memcmp(ivfdisk_centroid(idx, 4), added, sizeof(added)) == 0, "with the added head");
     ivfdisk_destroy(idx);
 #endif
     return 0;
@@ -1486,6 +1545,8 @@ int main(void)
         { "head wal torn tail", test_ivfdisk_head_wal_torn_tail },
         { "moved head checkpoint", test_ivfdisk_moved_head_checkpoint },
         { "failed move not replayed", test_ivfdisk_failed_move_not_replayed },
+        { "head wal on a full disk", test_ivfdisk_head_wal_full_disk },
+        { "head wal that cannot be cut", test_ivfdisk_head_wal_uncuttable },
         { "update reopen latest wins", test_ivfdisk_update_reopen_latest_wins },
         { "coded recall", test_ivfdisk_coded_recall },
         { "filtered search", test_ivfdisk_filtered },

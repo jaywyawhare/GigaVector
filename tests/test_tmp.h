@@ -18,6 +18,8 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -290,6 +292,14 @@ static inline void gv_test_nearest_l2(const float *rows, size_t n, size_t dim, c
 }
 
 #ifndef _WIN32
+/** @brief Make writes past @p max bytes of any file fail, as on a full disk; a negative @p max lifts the limit. 0 on success. */
+static inline int gv_test_cap_file_size(long max) {
+    struct rlimit rl;
+    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || getrlimit(RLIMIT_FSIZE, &rl) != 0) return -1;
+    rl.rlim_cur = max < 0 ? rl.rlim_max : (rlim_t)max;
+    return setrlimit(RLIMIT_FSIZE, &rl);
+}
+
 /** @brief A loopback TCP port that was free a moment ago, -1 on failure. */
 static inline int gv_test_pick_port(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
