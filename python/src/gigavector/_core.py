@@ -2465,11 +2465,12 @@ class MemoryLayerConfig:
     retry: Optional[RetryPolicy] = None
 
 
-def _create_c_metadata(meta: Optional[MemoryMetadata]) -> CData:
+def _create_c_metadata(meta: Optional[MemoryMetadata], keep: list) -> CData:
     """Convert Python MemoryMetadata to C structure.
 
     Args:
         meta: Python memory metadata object, or None.
+        keep: Receives the buffers the structure points into.
 
     Returns:
         CFFI pointer to GV_MemoryMetadata, or ffi.NULL if meta is None.
@@ -2478,14 +2479,14 @@ def _create_c_metadata(meta: Optional[MemoryMetadata]) -> CData:
         return ffi.NULL
 
     c_meta = ffi.new("GV_MemoryMetadata *")
-    c_meta.memory_id = ffi.new("char[]", meta.memory_id.encode()) if meta.memory_id else ffi.NULL
+    c_meta.memory_id = _cstr(meta.memory_id, keep) if meta.memory_id else ffi.NULL
     c_meta.memory_type = int(meta.memory_type)
-    c_meta.source = ffi.new("char[]", meta.source.encode()) if meta.source else ffi.NULL
+    c_meta.source = _cstr(meta.source, keep) if meta.source else ffi.NULL
     c_meta.timestamp = meta.timestamp if meta.timestamp else 0
     c_meta.last_accessed = meta.last_accessed if meta.last_accessed else 0
     c_meta.access_count = meta.access_count
     c_meta.importance_score = meta.importance_score
-    c_meta.extraction_metadata = ffi.new("char[]", meta.extraction_metadata.encode()) if meta.extraction_metadata else ffi.NULL
+    c_meta.extraction_metadata = _cstr(meta.extraction_metadata, keep) if meta.extraction_metadata else ffi.NULL
     c_meta.related_count = len(meta.related_memory_ids) if meta.related_memory_ids else 0
     c_meta.links = ffi.NULL
     c_meta.link_count = 0
@@ -2494,7 +2495,9 @@ def _create_c_metadata(meta: Optional[MemoryMetadata]) -> CData:
     c_meta.valid_to = meta.valid_to if meta.valid_to else 0
 
     if meta.related_memory_ids:
-        c_meta.related_memory_ids = ffi.new("char*[]", [ffi.new("char[]", id.encode()) for id in meta.related_memory_ids])
+        related = ffi.new("char*[]", [_cstr(id, keep) for id in meta.related_memory_ids])
+        keep.append(related)
+        c_meta.related_memory_ids = related
     else:
         c_meta.related_memory_ids = ffi.NULL
 
@@ -2685,7 +2688,8 @@ class MemoryLayer(_Closeable):
             raise ValueError(f"Embedding dimension {len(embedding)} does not match database dimension {self._db.dimension}")
         
         c_embedding = ffi.new("float[]", embedding)
-        c_meta = _create_c_metadata(metadata) if metadata else ffi.NULL
+        keep: list = []
+        c_meta = _create_c_metadata(metadata, keep) if metadata else ffi.NULL
         
         memory_id_ptr = lib.gv_memory_add_opts(
             self._layer,
@@ -2886,7 +2890,8 @@ class MemoryLayer(_Closeable):
                     f"database dimension {self._db.dimension}"
                 )
             c_embedding = ffi.new("float[]", list(embedding))
-        c_meta = _create_c_metadata(metadata) if metadata else ffi.NULL
+        keep: list = []
+        c_meta = _create_c_metadata(metadata, keep) if metadata else ffi.NULL
         result = lib.gv_memory_update(
             self._layer, memory_id.encode(), c_embedding, c_meta,
         )

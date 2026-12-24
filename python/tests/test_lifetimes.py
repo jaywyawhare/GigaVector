@@ -78,6 +78,19 @@ class TestStructStrings(LifetimeCase):
                 == [("alice", "likes", "bobby")], found
         """)
 
+    def test_memory_metadata(self) -> None:
+        self.survive("""
+            layer = gv.MemoryLayer(database(0))
+            meta = gv.MemoryMetadata(source="chat_42", extraction_metadata="extract",
+                                     related_memory_ids=("rel_one", "rel_two"))
+            memory = layer.add("text", [1.0, 0.0, 0.0], meta)
+            for _ in range(2):
+                got = layer.get(memory).metadata
+                assert (got.source, got.extraction_metadata, got.related_memory_ids) \\
+                    == ("chat_42", "extract", ("rel_one", "rel_two")), got
+                assert layer.update(memory, metadata=meta)
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()
