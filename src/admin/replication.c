@@ -985,10 +985,12 @@ int replication_register_follower_db(GV_ReplicationManager *mgr,
     pthread_rwlock_wrlock(&mgr->rwlock);
 
     const ReplicaEntry *entry = find_replica(mgr, node_id);
-    if (entry) mgr->follower_dbs[entry - mgr->replicas] = db;
+    size_t slot = entry ? (size_t)(entry - mgr->replicas) : 0;
+    int rc = entry && (mgr->follower_dbs[slot] == db || mgr->follower_pin[slot] <= 0) ? 0 : -1;
+    if (rc == 0) mgr->follower_dbs[slot] = db;
 
     pthread_rwlock_unlock(&mgr->rwlock);
-    return entry ? 0 : -1;
+    return rc;
 }
 
 int replication_register_follower_memory(GV_ReplicationManager *mgr,
@@ -1109,16 +1111,12 @@ int replication_release_read(GV_ReplicationManager *mgr, GV_Database *db) {
 
     pthread_rwlock_rdlock(&mgr->rwlock);
 
-    int slot = -1;
-    for (size_t i = 0; i < mgr->replica_count; i++) {
-        if (mgr->follower_dbs[i] == db) {
-            slot = (int)i;
-            break;
+    int now = 0;
+    for (size_t i = 0; i < mgr->replica_count && now <= 0; i++) {
+        if (mgr->follower_dbs[i] != db) continue;
+        now = atomic_load(&mgr->follower_pin[i]);
+        while (now > 0 && !atomic_compare_exchange_weak(&mgr->follower_pin[i], &now, now - 1)) {
         }
-    }
-
-    int now = slot < 0 ? 0 : atomic_load(&mgr->follower_pin[slot]);
-    while (now > 0 && !atomic_compare_exchange_weak(&mgr->follower_pin[slot], &now, now - 1)) {
     }
     pthread_rwlock_unlock(&mgr->rwlock);
     if (now <= 0) return -1;

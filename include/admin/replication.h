@@ -323,7 +323,7 @@ int replication_set_max_read_lag(GV_ReplicationManager *mgr, uint64_t max_lag);
  * @param mgr Replication manager.
  * @param node_id Follower node ID.
  * @param db Follower's database instance.
- * @return 0 on success, -1 on error.
+ * @return 0 on success, -1 on error, or while a read routed to another database of this follower is not released.
  */
 int replication_register_follower_db(GV_ReplicationManager *mgr,
                                          const char *node_id, GV_Database *db);

@@ -323,6 +323,65 @@ static int test_replication_register_follower_db(void) {
     return 0;
 }
 
+static int test_replication_swap_follower_db_while_pinned(void) {
+    GV_Database *leader = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    GV_Database *old_db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    GV_Database *new_db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(leader && old_db && new_db, "create databases");
+    GV_ReplicationConfig config;
+    replication_config_init(&config);
+    config.node_id = "swap-leader";
+    config.listen_address = "127.0.0.1:9013";
+    GV_ReplicationManager *mgr = replication_create(leader, &config);
+    ASSERT(mgr != NULL, "replication_create should succeed");
+    ASSERT(replication_add_follower(mgr, "f1", "127.0.0.1:9102") == 0, "add follower");
+    ASSERT(replication_register_follower_db(mgr, "f1", old_db) == 0, "register follower db");
+    replication_set_read_policy(mgr, GV_READ_ROUND_ROBIN);
+
+    ASSERT(replication_route_read(mgr) == old_db, "read is routed to the follower");
+    ASSERT(replication_register_follower_db(mgr, "f1", new_db) == -1, "a pinned database is not replaced");
+    ASSERT(replication_register_follower_db(mgr, "f1", old_db) == 0, "registering it again changes nothing");
+    ASSERT(replication_release_read(mgr, old_db) == 0, "the pin is released");
+    ASSERT(replication_register_follower_db(mgr, "f1", new_db) == 0, "then it can be replaced");
+    ASSERT(replication_route_read(mgr) == new_db, "reads go to the new database");
+    ASSERT(replication_release_read(mgr, new_db) == 0, "release the new database");
+    ASSERT(replication_release_read(mgr, new_db) == -1, "no pin is left");
+    ASSERT(replication_remove_follower(mgr, "f1") == 0, "remove does not wait");
+
+    replication_destroy(mgr);
+    db_close(leader);
+    db_close(old_db);
+    db_close(new_db);
+    return 0;
+}
+
+static int test_replication_release_shared_follower_db(void) {
+    GV_Database *leader = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    GV_Database *shared = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    ASSERT(leader && shared, "create databases");
+    GV_ReplicationConfig config;
+    replication_config_init(&config);
+    config.node_id = "shared-leader";
+    config.listen_address = "127.0.0.1:9014";
+    GV_ReplicationManager *mgr = replication_create(leader, &config);
+    ASSERT(mgr != NULL, "replication_create should succeed");
+    ASSERT(replication_add_follower(mgr, "f1", "127.0.0.1:9103") == 0 &&
+           replication_add_follower(mgr, "f2", "127.0.0.1:9104") == 0, "add followers");
+    ASSERT(replication_register_follower_db(mgr, "f1", shared) == 0 &&
+           replication_register_follower_db(mgr, "f2", shared) == 0, "register one database for both");
+    replication_set_read_policy(mgr, GV_READ_ROUND_ROBIN);
+    for (int i = 0; i < 4; i++) {
+        ASSERT(replication_route_read(mgr) == shared, "read is routed to a follower");
+        ASSERT(replication_release_read(mgr, shared) == 0, "the pin of either follower is released");
+    }
+    ASSERT(replication_remove_follower(mgr, "f2") == 0 && replication_remove_follower(mgr, "f1") == 0,
+           "remove does not wait");
+    replication_destroy(mgr);
+    db_close(leader);
+    db_close(shared);
+    return 0;
+}
+
 static int test_replication_election_restriction(void) {
     GV_Database *ldb = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
     GV_Database *fdb = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
@@ -562,6 +621,8 @@ int main(void) {
         {"Testing replication_get_lag...", test_replication_get_lag},
         {"Testing replication_step_down_and_request...", test_replication_step_down_and_request},
         {"Testing replication_register_follower_db...", test_replication_register_follower_db},
+        {"Testing swap of a pinned follower db...", test_replication_swap_follower_db_while_pinned},
+        {"Testing release of a shared follower db...", test_replication_release_shared_follower_db},
         {"Testing replication_election_restriction...", test_replication_election_restriction},
         {"Testing replication_follower_no_split_brain...", test_replication_follower_no_split_brain},
         {"Testing replication_route_read_memory...", test_replication_route_read_memory},
