@@ -1,7 +1,6 @@
 /**
  * @file collections.h
  * @brief Named, isolated databases of one directory, opened on demand with a limit on open ones.
- *
  * Files follow the namespace layout: <name>.manifest.json describes a collection and
  * <name>.gvdb holds it, so a namespace manager can load the same directory.
  */

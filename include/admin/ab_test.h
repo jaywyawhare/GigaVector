@@ -14,21 +14,12 @@ extern "C" {
 
 /**
  * @file ab_test.h
- * @brief Index-level A/B testing for GigaVector.
- *
- * Enables running a shadow index alongside the primary index, routing a
- * configurable fraction of queries to each, and collecting per-variant
- * latency and query-count statistics.
+ * @brief Run a shadow index beside the primary one and compare their latency on split traffic.
  */
 
 typedef struct GV_Database GV_Database;
 
-/**
- * @brief A/B test state embedded in a GV_Database instance.
- *
- * Tracks a shadow index (type_b) alongside the primary index (type_a).
- * The route_counter is used to deterministically split traffic.
- */
+/** @brief A/B test state of a database: the primary index (a) and the shadow index (b). */
 typedef struct GV_ABTest {
     char     name[64];          /**< Human-readable test name. */
     int      index_type_a;      /**< Primary index type (mirrors db->index_type). */
@@ -48,12 +39,7 @@ typedef struct GV_ABTest {
 } GV_ABTest;
 
 /**
- * @brief Allocate and initialise a GV_ABTest, building the shadow index.
- *
- * Copies all existing vectors from @p db into the new shadow database of
- * type @p type_b.  The caller (usually gv_db_ab_test_start) stores the
- * returned pointer in db->ab_test.
- *
+ * @brief Create a test and build its shadow index from every vector of @p db.
  * @param db     Primary database (must be non-NULL).
  * @param name   Test name (truncated to 63 characters).
  * @param type_b Shadow index type.
@@ -63,12 +49,8 @@ typedef struct GV_ABTest {
 GV_ABTest *ab_test_create(GV_Database *db, const char *name, int type_b, float split);
 
 /**
- * @brief Decide which variant (0=A, 1=B) should serve the next query.
- *
- * Increments the internal route_counter and routes to B when
- * (counter % 1000) < traffic_split * 1000.
+ * @brief Decide which variant (0=A, 1=B) serves the next query, and advance the route counter.
  * Must be called with db->ab_mutex held.
- *
  * @param db Database whose ab_test is consulted (must be non-NULL).
  * @return 0 to route to primary (A), 1 to route to shadow (B).
  */
@@ -103,12 +85,7 @@ int ab_test_report(const GV_Database *db, char *buf, size_t len);
 void ab_test_destroy(GV_ABTest *test);
 
 /**
- * @brief Start an A/B test on @p db.
- *
- * Creates a shadow index of type @p type_b populated with all currently
- * stored vectors.  Subsequent calls to gv_db_ab_test_search() will route
- * queries between the primary and shadow indexes according to @p split.
- *
+ * @brief Start an A/B test on @p db with a shadow index holding all stored vectors.
  * @param db     Primary database (must be non-NULL).
  * @param name   Descriptive test name (max 63 chars).
  * @param type_b Shadow index type (e.g. GV_INDEX_TYPE_FLAT).
@@ -118,11 +95,7 @@ void ab_test_destroy(GV_ABTest *test);
 int gv_db_ab_test_start(GV_Database *db, const char *name, int type_b, float split);
 
 /**
- * @brief Execute a search routed through the active A/B test.
- *
- * Routes the query to either the primary or shadow index according to the
- * configured traffic_split, times the search, and records latency.
- *
+ * @brief Search the variant the active test picks, and record its latency.
  * @param db            Database with an active A/B test.
  * @param query         Query vector (dimension must match db->dimension).
  * @param k             Number of nearest neighbors.
@@ -135,11 +108,6 @@ int gv_db_ab_test_search(GV_Database *db, const float *query, size_t k,
 
 /**
  * @brief Write a JSON summary of the active A/B test into @p buf.
- *
- * The JSON object contains: name, index_type_a, index_type_b,
- * traffic_split, queries_a, queries_b, avg_latency_a_us,
- * avg_latency_b_us, creation_time_us.
- *
  * @param db  Database (must have an active test).
  * @param buf Output buffer.
  * @param len Buffer capacity in bytes.
@@ -160,4 +128,4 @@ void gv_db_ab_test_stop(GV_Database *db);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_AB_TEST_H */
+#endif

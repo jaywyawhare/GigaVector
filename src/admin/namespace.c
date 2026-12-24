@@ -56,7 +56,7 @@ static inline int closedir(DIR *d) {
     gv_free(d);
     return 0;
 }
-#endif /* _DIRENT_DEFINED */
+#endif
 #else
 #include <dirent.h>
 #endif

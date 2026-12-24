@@ -1,8 +1,6 @@
 /**
  * @file server.c
  * @brief HTTP REST API server implementation for GigaVector.
- *
- * Uses libmicrohttpd for HTTP handling.
  */
 
 #include "api/server.h"
@@ -102,13 +100,7 @@ static const GV_ServerConfig DEFAULT_CONFIG = {
     .per_ip_connection_limit = 32
 };
 
-/**
- * @brief Deny-by-default save-path confinement helper.
- *
- * Rejects absolute paths, ".." components, and NUL/newline bytes, drops "." and
- * empty components, and confines the result under @p base_dir. Does not resolve
- * symlinks (rejects rather than canonicalizes). Shared with the gRPC handler via server.h.
- */
+/** @brief Reject or confine a request-supplied save path; symlinks are not resolved. See server.h. */
 int server_confine_save_path(const char *base_dir, const char *rel_path,
                              char *out, size_t out_size) {
     if (!base_dir || base_dir[0] == '\0' || !out || out_size == 0) {
@@ -651,7 +643,7 @@ static enum MHD_Result answer_to_connection(void *cls,
     return ret;
 }
 
-#endif /* HAVE_MICROHTTPD */
+#endif
 
 int server_set_graphs(GV_Server *server, struct GV_KnowledgeGraph *kg,
                       struct GV_GraphDB *graph) {

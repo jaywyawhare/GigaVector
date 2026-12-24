@@ -340,7 +340,7 @@ int tls_cert_days_remaining(const GV_TLSContext *ctx) {
     return day_diff;
 }
 
-#else /* !GV_HAVE_OPENSSL */
+#else
 
 struct GV_TLSContext {
     int dummy;
@@ -435,4 +435,4 @@ int tls_cert_days_remaining(const GV_TLSContext *ctx) {
     return -1;
 }
 
-#endif /* GV_HAVE_OPENSSL */
+#endif

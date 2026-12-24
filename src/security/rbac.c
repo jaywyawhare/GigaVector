@@ -116,9 +116,8 @@ static int resource_matches(const char *rule_resource, const char *target) {
 }
 
 /**
- * @brief Recursively check if a role (by index) grants the required permission
- *        on the given resource. Follows the inheritance chain up to
- *        MAX_INHERITANCE_DEPTH levels to prevent cycles.
+ * @brief 1 when the role grants @p required on the resource, itself or through at most
+ * MAX_INHERITANCE_DEPTH parents.
  */
 static int role_grants(const GV_RBACManager *mgr, int role_idx,
                        const char *resource, uint32_t required, int depth) {

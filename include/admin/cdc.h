@@ -10,11 +10,7 @@ extern "C" {
 
 /**
  * @file cdc.h
- * @brief Change Data Capture (CDC) stream for GigaVector.
- *
- * Streams database mutations (insert, update, delete) to external consumers
- * via callbacks or a ring buffer.  Enables cross-instance replication,
- * event-driven architectures, and audit logging.
+ * @brief Change Data Capture: database mutations delivered by callback or read from a ring buffer.
  */
 
 /**
@@ -83,12 +79,7 @@ GV_CDCStream *cdc_create(const GV_CDCConfig *config);
 void cdc_destroy(GV_CDCStream *stream);
 
 /**
- * @brief Publish an event to the CDC stream.
- *
- * Deep-copies vector data and metadata into the ring buffer.  Notifies
- * all matching subscribers.  If the ring buffer is full the oldest event
- * is overwritten.
- *
+ * @brief Copy an event into the ring and notify matching subscribers; a full ring drops its oldest event.
  * @param stream CDC stream.
  * @param event  Event to publish.
  * @return 0 on success, -1 on error.
@@ -125,12 +116,8 @@ int cdc_subscribe(GV_CDCStream *stream, uint32_t event_mask,
 int cdc_unsubscribe(GV_CDCStream *stream, int subscriber_id);
 
 /**
- * @brief Poll for events starting from a cursor position.
- *
- * Copies up to @p max_events events and advances @p cursor past them. The
- * events' vector_data and metadata_json are deep copies owned by the caller;
- * release each batch with cdc_free_events().
- *
+ * @brief Copy up to @p max_events events from @p cursor on and advance it.
+ * The caller owns their buffers: release each batch with cdc_free_events().
  * @param stream     CDC stream.
  * @param cursor     In/out cursor (advanced on return).
  * @param events     Output array of events.
@@ -141,23 +128,14 @@ int cdc_poll(GV_CDCStream *stream, GV_CDCCursor *cursor,
                 GV_CDCEvent *events, size_t max_events);
 
 /**
- * @brief Free the deep-copied buffers in events returned by cdc_poll().
- *
- * Frees the vector_data and metadata_json owned by each event and clears
- * the pointers (so a repeated call is a no-op). Does not free the @p events
- * array itself (which is caller-supplied storage).
- *
+ * @brief Free the buffers of events returned by cdc_poll(), not the @p events array; safe to repeat.
  * @param events Array of events previously filled by cdc_poll().
  * @param count  Number of events returned by cdc_poll().
  */
 void cdc_free_events(GV_CDCEvent *events, size_t count);
 
 /**
- * @brief Get a cursor pointing to the latest position in the stream.
- *
- * A subsequent cdc_poll() with this cursor will return only events
- * published after this call.
- *
+ * @brief Get a cursor after which only events published later are returned.
  * @param stream CDC stream.
  * @return Cursor at the current head.
  */
@@ -184,4 +162,4 @@ size_t cdc_pending_count(const GV_CDCStream *stream, const GV_CDCCursor *cursor)
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CDC_H */
+#endif

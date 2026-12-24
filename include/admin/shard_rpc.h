@@ -1,14 +1,7 @@
 /**
  * @file shard_rpc.h
- * @brief Minimal TCP transport for distributed k-NN search across shard nodes.
- *
- * Turns the in-process shard_search() into a networked one: a node runs
- * shard_rpc_serve() to answer search requests against its local shards, and a
- * coordinator calls shard_rpc_search() to query a remote node and merge the
- * results with its own (via the same distance-ordered top-k merge).
- *
- * Wire format is a fixed binary frame; a cluster is assumed homogeneous
- * (matching float/size endianness), as is typical for internal DB RPC.
+ * @brief TCP transport for k-NN search and raft messages between shard nodes.
+ * Frames are binary in host byte order: every node must have the same endianness.
  */
 
 #ifndef GIGAVECTOR_GV_SHARD_RPC_H
@@ -53,12 +46,9 @@ void shard_rpc_config_init(GV_ShardRpcConfig *cfg);
 GV_ShardRpcServer *shard_rpc_serve_ex(GV_ShardManager *mgr, const GV_ShardRpcConfig *cfg);
 
 /**
- * @brief Start a search-serving listener bound to a shard manager.
- *
- * A worker pool answers requests with shard_search() over @p mgr's local shards;
- * raft links get a dedicated thread each. Pass port 0 to bind an ephemeral port
- * (retrieve it with shard_rpc_server_port()). Requires GV_CLUSTER_SECRET.
- *
+ * @brief Start a listener answering searches over @p mgr's local shards from a worker pool.
+ * Each raft link gets its own thread. Port 0 binds an ephemeral port: see shard_rpc_server_port().
+ * Requires GV_CLUSTER_SECRET.
  * @return Server handle, or NULL on error.
  */
 GV_ShardRpcServer *shard_rpc_serve(GV_ShardManager *mgr,
@@ -163,15 +153,8 @@ int shard_rpc_search_auth(const char *host, uint16_t port, const GV_ShardRpcAuth
                           GV_DistanceType distance_type, GV_SearchResult *results);
 
 /**
- * @brief Distributed k-NN across a shard manager's local AND remote shards.
- *
- * Runs shard_search() over the manager's local shards, then fans out once to
- * each distinct remote node (a shard with no attached local DB, its
- * node_address being that node's shard_rpc endpoint "host:port") via
- * shard_rpc_search(), and merges everything into a global top-k. A remote node
- * that is unreachable is skipped, yielding partial (best-effort) results rather
- * than failing the whole query.
- *
+ * @brief k-NN over the local shards and, once each, the remote nodes owning the other shards.
+ * An unreachable node is skipped, so the results can be partial.
  * @param mgr           Shard manager (mix of local and remote shards).
  * @param query         Query vector.
  * @param dim           Query dimension (needed to serialize remote requests).
@@ -217,4 +200,4 @@ int shard_rpc_search_targets_auth(GV_ShardManager *mgr, const GV_ShardRpcAuth *a
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_SHARD_RPC_H */
+#endif

@@ -1,11 +1,9 @@
 /**
  * @file api_keys.h
  * @brief API keys, their permissions per collection and their quotas, read from one JSON file.
- *
  * {"keys": [{"id": "search", "sha256": "<64 hex>", "expires_at": 0,
  *            "permissions": {"docs": "read", "logs-*": "write", "*": "admin"},
  *            "quota": {"max_vectors": 0, "max_memory_bytes": 0, "max_qps": 0, "max_ips": 0}}]}
- *
  * The file holds hashes, never keys. "write" includes reading and deleting rows;
  * "admin" includes everything.
  */

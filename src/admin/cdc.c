@@ -3,10 +3,6 @@
 /**
  * @file cdc.c
  * @brief Change Data Capture (CDC) stream implementation.
- *
- * Provides a lock-protected ring buffer of CDC events with both push
- * (callback subscription) and pull (cursor-based polling) interfaces.
- * Optionally persists events to a binary log file for durable replay.
  */
 
 #include "admin/cdc.h"
@@ -25,12 +21,7 @@
 #define DEFAULT_RING_SIZE       65536
 #define DEFAULT_MAX_LOG_SIZE_MB 256
 
-/**
- * @brief Deep-copied event stored in the ring buffer.
- *
- * The ring buffer owns the heap allocations pointed to by @c vector_data
- * and @c metadata_json.  They are freed when the slot is overwritten.
- */
+/** @brief A buffered event; the ring owns vector_data and metadata_json until the slot is overwritten. */
 typedef struct {
     uint64_t sequence_number;
     GV_CDCEventType type;
@@ -573,15 +564,8 @@ static int store_event(CDCRingEntry *dst, const GV_CDCEvent *src,
 }
 
 /**
- * Binary record format (all fields little-endian / native):
- *   [seq_number  : 8 bytes]
- *   [type        : 4 bytes]
- *   [index       : 8 bytes]
- *   [timestamp   : 8 bytes]
- *   [dim         : 8 bytes]
- *   [vector_data : dim * 4 bytes]  (omitted when dim == 0)
- *   [metadata_len: 4 bytes]
- *   [metadata    : metadata_len bytes]
+ * Record on disk, native byte order: seq_number u64, type u32, index u64, timestamp u64, dim u64,
+ * dim floats, metadata_len u32, metadata bytes.
  */
 static void persist_event(GV_CDCStream *stream, const GV_CDCEvent *entry) {
     if (!stream->log_fp || !entry) return;

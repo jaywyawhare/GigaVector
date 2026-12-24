@@ -12,9 +12,7 @@ extern "C" {
 
 /**
  * @file cluster.h
- * @brief Cluster management for distributed GigaVector.
- *
- * Provides cluster coordination, node discovery, and health monitoring.
+ * @brief Cluster coordination, node discovery, health monitoring and shard placement.
  */
 
 typedef enum {
@@ -48,10 +46,7 @@ typedef struct {
     GV_NodeRole role;               /**< This node's role. */
     uint32_t heartbeat_interval_ms; /**< Heartbeat interval. */
     uint32_t failure_timeout_ms;    /**< Node failure timeout. */
-    const char *raft_data_dir;      /**< If set, the Raft log/vote are persisted
-                                         under this directory (one file per node)
-                                         and reloaded on restart for durable HA.
-                                         NULL keeps the older in-memory behaviour. */
+    const char *raft_data_dir;      /**< Directory for this node's Raft log and vote; NULL keeps them in memory, lost at restart. */
     int allow_unauthenticated;      /**< INSECURE opt-in: run RPC and raft without a cluster secret. */
 } GV_ClusterConfig;
 
@@ -165,12 +160,8 @@ int cluster_get_stats(GV_Cluster *cluster, GV_ClusterStats *stats);
 GV_ShardManager *cluster_get_shard_manager(GV_Cluster *cluster);
 
 /**
- * @brief Distributed k-NN search across the cluster's local and remote shards.
- *
- * Fans out to local shards (shard_search) and each distinct remote node
- * (shard_rpc_search) via shard_rpc_search_distributed(), then merges a global
- * top-k. Results are owned by the caller (free with gv_search_results_free()).
- *
+ * @brief k-NN search over the local shards and every distinct remote node, merged into one top-k.
+ * The caller frees the results with gv_search_results_free().
  * @param cluster       Cluster instance.
  * @param query_data    Query vector.
  * @param dim           Query dimension (required to reach remote nodes).
@@ -198,31 +189,18 @@ int cluster_search_ex(GV_Cluster *cluster, const float *query_data, size_t dim,
 int cluster_set_secret(GV_Cluster *cluster, const char *secret);
 
 /**
- * @brief Attach this node's local database as shard 0 (the node's own data).
- *
- * Call before cluster_start(). The database is served to peers over the RPC
- * listener and searched locally by cluster_search().
- *
+ * @brief Attach this node's database as shard 0, searched locally and served to peers.
+ * Call before cluster_start().
  * @return 0 on success, -1 on error.
  */
 int cluster_attach_local_db(GV_Cluster *cluster, GV_Database *db);
 
-/**
- * @brief Port the node's search RPC listener is bound to (0 if not started).
- *
- * Useful after binding an ephemeral port (listen_address host:0) to tell peers
- * where to reach this node.
- */
+/** @brief Port the RPC listener is bound to (0 if not started), also when an ephemeral one was asked for. */
 uint16_t cluster_rpc_port(const GV_Cluster *cluster);
 
 /**
- * @brief Enable raft leader election over the cluster's RPC transport.
- *
- * Call after cluster_start(). @p addrs is the ordered set of participating node
- * RPC endpoints ("host:port"); every node passes the same @p addrs and its own
- * position as @p my_index. Nodes exchange raft messages over the shared listener
- * and elect a single leader.
- *
+ * @brief Enable raft leader election over the cluster's RPC listener; call after cluster_start().
+ * Every node passes the same ordered @p addrs ("host:port") and its own position as @p my_index.
  * @return 0 on success, -1 on error.
  */
 int cluster_enable_raft(GV_Cluster *cluster, const char *const *addrs,
@@ -235,11 +213,7 @@ int cluster_raft_leader(GV_Cluster *cluster);
 int cluster_is_raft_leader(GV_Cluster *cluster);
 
 /**
- * @brief Replicate a shard-placement assignment through the raft log.
- *
- * Leader-only: proposes "shard @p shard_id is owned by node @p node_index" and
- * waits up to 5 s for it to commit.
- *
+ * @brief Leader only: propose that @p shard_id is owned by @p node_index and wait up to 5 s for the commit.
  * @return 0 once committed, 1 if the wait expired, -1 if rejected.
  */
 int cluster_assign_shard(GV_Cluster *cluster, uint64_t shard_id, int node_index);
@@ -258,14 +232,8 @@ int cluster_shard_owner(GV_Cluster *cluster, uint64_t shard_id);
 int cluster_shard_route(GV_Cluster *cluster, uint64_t shard_id, char *addr, size_t addr_sz);
 
 /**
- * @brief Online resharding: (leader-only) assign shards 0..num_shards-1 evenly
- *        across the current raft node set, replicating each placement through
- *        the raft log so every node converges on the new map.
- *
- * Shards are distributed round-robin over the participating nodes, so the
- * assignment is balanced and deterministic. Safe to call repeatedly as the
- * desired shard count changes; existing placements are upserted.
- *
+ * @brief Leader only: place shards 0..num_shards-1 round-robin over the raft nodes through the raft log.
+ * Safe to repeat: existing placements are replaced.
  * @param cluster    Cluster instance with raft enabled.
  * @param num_shards Number of shards to place (must be > 0).
  * @return 0 once every assignment committed, 1 if the wait expired, -1 otherwise.
@@ -293,4 +261,4 @@ int cluster_wait_ready(GV_Cluster *cluster, uint32_t timeout_ms);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CLUSTER_H */
+#endif

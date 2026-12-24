@@ -127,4 +127,4 @@ const char *api_policy_decision_string(GV_ApiDecision decision);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_API_POLICY_H */
+#endif

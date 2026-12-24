@@ -13,10 +13,7 @@ extern "C" {
 
 /**
  * @file namespace.h
- * @brief Namespace/Collection support for multi-tenancy.
- *
- * This module provides namespace isolation, allowing multiple logical
- * vector collections within a single database instance.
+ * @brief Namespaces: isolated, named vector collections.
  */
 
 struct GV_Database;
@@ -264,26 +261,14 @@ int namespace_manager_save_all(GV_NamespaceManager *mgr);
 int namespace_manager_load_all(GV_NamespaceManager *mgr);
 
 /**
- * @brief Get the underlying database handle for a namespace.
- *
- * This allows using the full GV_Database API on a namespace.
- * Use with caution as modifications bypass namespace tracking.
- *
+ * @brief Get the database handle of a namespace; changes made through it bypass namespace tracking.
  * @param ns Namespace handle.
  * @return Database handle, or NULL on error.
  */
 GV_Database *namespace_get_db(GV_Namespace *ns);
 
 /**
- * @brief Initialize namespace configuration with defaults.
- *
- * Default values:
- * - name: NULL (must be set)
- * - dimension: 0 (must be set)
- * - index_type: GV_NS_INDEX_HNSW
- * - max_vectors: 0 (unlimited)
- * - max_memory_bytes: 0 (unlimited)
- *
+ * @brief Fill @p config with the defaults: HNSW and no limits; name and dimension are left to set.
  * @param config Configuration to initialize.
  */
 void namespace_config_init(GV_NamespaceConfig *config);
@@ -292,4 +277,4 @@ void namespace_config_init(GV_NamespaceConfig *config);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_NAMESPACE_H */
+#endif

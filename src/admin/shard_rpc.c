@@ -132,7 +132,7 @@ int shard_rpc_search_targets(GV_ShardManager *mgr, int include_local, int local_
     return -1;
 }
 
-#else  /* POSIX implementation below */
+#else
 
 #include "admin/shard_rpc.h"
 #include "admin/shard.h"
@@ -1036,7 +1036,7 @@ int shard_rpc_search_distributed(GV_ShardManager *mgr, const float *query,
     return rc;
 }
 
-#endif /* _WIN32 */
+#endif
 
 int shard_rpc_split_addr(const char *addr, char *host, size_t hostsz, uint16_t *port) {
     if (!addr || !host || !port) return -1;

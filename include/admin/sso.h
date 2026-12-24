@@ -10,10 +10,7 @@ extern "C" {
 
 /**
  * @file sso.h
- * @brief Enterprise SSO / OIDC / SAML authentication for GigaVector.
- *
- * Provides single sign-on support with OIDC discovery, JWT validation
- * against OIDC JWKS endpoints, and SAML assertion parsing.
+ * @brief Single sign-on: OIDC discovery, JWT validation against JWKS, and SAML assertions.
  */
 
 /**
@@ -32,31 +29,13 @@ typedef struct {
     const char *issuer_url;         /**< OIDC issuer URL. */
     const char *client_id;          /**< OIDC client identifier. */
     const char *client_secret;      /**< OIDC client secret (HS256 HMAC key). */
-    const char *oidc_rsa_public_key_pem; /**< Optional RS256 verification key:
-                                          *   a PEM-encoded RSA public key.  Used
-                                          *   when the id_token is signed with
-                                          *   RS256 and no JWKS is available (or
-                                          *   as an override).  May be NULL. */
+    const char *oidc_rsa_public_key_pem; /**< RSA public key (PEM) for RS256 id_tokens, instead of JWKS or when it is unavailable. May be NULL. */
     const char *redirect_uri;       /**< OAuth2 redirect URI. */
     const char *saml_metadata_url;  /**< SAML IdP metadata URL. */
-    const char *saml_entity_id;     /**< SAML service provider entity ID.  When
-                                     *   set, it is enforced as the required
-                                     *   <Audience> of the signed assertion. */
-    const char *saml_idp_cert_pem;  /**< Trusted IdP signing certificate/key for
-                                     *   SAML XML-DSig verification: a PEM-encoded
-                                     *   X.509 certificate (-----BEGIN
-                                     *   CERTIFICATE-----) OR a PEM-encoded public
-                                     *   key.  This is the ONLY trust anchor: an
-                                     *   <X509Certificate> embedded in the
-                                     *   assertion's signature is honored only if
-                                     *   it equals this configured cert.  When
-                                     *   NULL/empty, SAML assertions are rejected
-                                     *   (fail closed).  May be NULL. */
-    int disable_tls_verify;         /**< Set non-zero to DISABLE TLS certificate
-                                     *   verification (insecure; local testing
-                                     *   only). Default 0 means verify, so a
-                                     *   zero-initialized config is secure by
-                                     *   default. */
+    const char *saml_entity_id;     /**< SAML service provider entity ID; when set, the signed assertion's <Audience> must match it. */
+    const char *saml_idp_cert_pem;  /**< The IdP's signing certificate or public key (PEM), the ONLY SAML trust anchor: an embedded
+                                     * <X509Certificate> counts only if it equals this one. NULL or empty rejects every assertion. */
+    int disable_tls_verify;         /**< Non-zero DISABLES TLS certificate verification; insecure, for local testing only (default: 0). */
     size_t token_ttl;               /**< Token time-to-live in seconds (default: 3600). */
     const char *allowed_groups;     /**< Comma-separated list of allowed groups. */
     const char *admin_groups;       /**< Comma-separated list of admin groups. */
@@ -97,22 +76,14 @@ GV_SSOManager *sso_create(const GV_SSOConfig *config);
 void sso_destroy(GV_SSOManager *mgr);
 
 /**
- * @brief Perform OIDC discovery.
- *
- * Fetches {issuer_url}/.well-known/openid-configuration and extracts
- * authorization_endpoint, token_endpoint, jwks_uri, and userinfo_endpoint.
- *
+ * @brief Fetch {issuer_url}/.well-known/openid-configuration and store its endpoints.
  * @param mgr SSO manager.
  * @return 0 on success, -1 on error.
  */
 int sso_discover(GV_SSOManager *mgr);
 
 /**
- * @brief Build the authorization URL for OIDC login redirect.
- *
- * Constructs {auth_endpoint}?client_id=...&redirect_uri=...&response_type=code
- * &scope=openid+profile+email+groups&state=...
- *
+ * @brief Build the authorization URL for the OIDC login redirect.
  * @param mgr SSO manager.
  * @param state Opaque state parameter for CSRF protection.
  * @param url Output buffer for the authorization URL.
@@ -130,11 +101,7 @@ int sso_get_auth_url_nonce(const GV_SSOManager *mgr, const char *state,
                            const char *nonce, char *url, size_t url_size);
 
 /**
- * @brief Exchange an authorization code for tokens.
- *
- * POSTs to the token_endpoint with the authorization code and returns
- * the validated identity from the id_token.
- *
+ * @brief Exchange an authorization code at the token endpoint and validate the returned id_token.
  * @param mgr SSO manager.
  * @param auth_code Authorization code from the IdP callback.
  * @return SSO token with claims, or NULL on error.  Caller must free
@@ -150,10 +117,7 @@ GV_SSOToken *sso_exchange_code_nonce(GV_SSOManager *mgr, const char *auth_code,
                                      const char *expected_nonce);
 
 /**
- * @brief Validate an existing token string (JWT or SAML assertion).
- *
- * OIDC checks signature, exp/nbf, iss, aud and azp; SAML checks the XML-DSig signature.
- *
+ * @brief Validate a JWT (signature, exp/nbf, iss, aud, azp) or a SAML assertion (XML-DSig signature).
  * @param mgr SSO manager.
  * @param token_string Raw token / assertion string.
  * @return SSO token with claims, or NULL on error.  Caller must free
@@ -198,4 +162,4 @@ int sso_has_group(const GV_SSOToken *token, const char *group);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_SSO_H */
+#endif

@@ -1,8 +1,8 @@
 /**
  * @file grpc.c
  * @brief Binary RPC server and client over POSIX sockets.
- *
- * Wire format: [4-byte big-endian length][1-byte type][4-byte request_id][payload]
+ * Frame, big-endian: [u32 length][u8 type][u32 request_id][payload]. Below, "id" is u32, or u64 with
+ * GV_MSG_FLAG_WIDE_IDS, and "status" is a u32 that is 0 on success.
  */
 
 #include "api/grpc.h"
@@ -307,7 +307,7 @@ int grpc_fuzz_dispatch_message(GV_GrpcServer *server, int response_fd,
     return GV_GRPC_ERROR_NOT_RUNNING;
 }
 
-#else  /* POSIX implementation below */
+#else
 
 #include <stdio.h>
 #include <errno.h>
@@ -453,9 +453,7 @@ static int grpc_validate_batch_result_count(uint32_t qcount, uint32_t k, size_t 
 #define GV_GRPC_MAX_DIMENSION       65536u
 
 /**
- * @brief Read a complete framed message from a blocking client socket.
- *
- * Wire format: [4-byte big-endian length][1-byte type][4-byte request_id][payload]
+ * @brief Read one complete frame from a blocking client socket.
  * @return 0 on success, -1 on error. Release payload via grpc_wire_message_release().
  */
 static int recv_message(int fd, GV_GrpcMessage *msg, size_t max_bytes) {
@@ -645,12 +643,7 @@ static int grpc_encode_hits(const GV_GrpcIo *io, uint8_t *resp, const GV_SearchR
     return 0;
 }
 
-/**
- * @brief Handle GV_MSG_ADD_VECTOR.
- *
- * Request payload: [4-byte dimension][dimension * 4-byte floats]
- * Response payload: [4-byte status (0 = ok)]
- */
+/** @brief GV_MSG_ADD_VECTOR: [u32 dimension][floats] -> [status]. */
 static void handle_add_vector(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
     if (msg->payload_len < 4) {
@@ -689,11 +682,8 @@ static void handle_add_vector(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
 }
 
 /**
- * @brief Handle GV_MSG_SEARCH, or GV_MSG_RANGE_SEARCH when @p range.
- *
- * Request payload: [4-byte dimension][4-byte k][4-byte distance_type][dimension * 4-byte floats]
- *                  and for a range search [4-byte float radius]
- * Response payload: [4-byte count][for each: id (u32, or u64 with GV_MSG_FLAG_WIDE_IDS), 4-byte float distance]
+ * @brief GV_MSG_SEARCH, or GV_MSG_RANGE_SEARCH when @p range:
+ * [u32 dimension][u32 k][u32 distance_type][floats], then [float radius] for a range -> [u32 count]{[id][float distance]}.
  */
 static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg, int range) {
     GV_GrpcServer *server = io->server;
@@ -767,12 +757,7 @@ static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg, int range) {
     }
 }
 
-/**
- * @brief Handle GV_MSG_DELETE.
- *
- * Request payload: [vector_index (u32, or u64 with GV_MSG_FLAG_WIDE_IDS)]
- * Response payload: [4-byte status (0 = ok)]
- */
+/** @brief GV_MSG_DELETE: [id] -> [status]. */
 static void handle_delete(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
     if (msg->payload_len < grpc_id_width(io)) {
@@ -792,12 +777,7 @@ static void handle_delete(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     grpc_send_status(io, msg->request_id, rc);
 }
 
-/**
- * @brief Handle GV_MSG_UPDATE.
- *
- * Request payload: [vector_index (u32|u64)][4-byte dimension][dimension * 4-byte floats]
- * Response payload: [4-byte status (0 = ok)]
- */
+/** @brief GV_MSG_UPDATE: [id][u32 dimension][floats] -> [status]. */
 static void handle_update(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
     size_t w = grpc_id_width(io);
@@ -830,12 +810,7 @@ static void handle_update(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     }
 }
 
-/**
- * @brief Handle GV_MSG_GET.
- *
- * Request payload: [vector_index (u32|u64)]
- * Response payload: [4-byte dimension][dimension * 4-byte floats] or error
- */
+/** @brief GV_MSG_GET: [id] -> [u32 dimension][floats]. */
 static void handle_get(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
     if (msg->payload_len < grpc_id_width(io)) {
@@ -870,12 +845,7 @@ static void handle_get(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     }
 }
 
-/**
- * @brief Handle GV_MSG_BATCH_ADD.
- *
- * Request payload: [4-byte count][4-byte dimension][count * dimension * 4-byte floats]
- * Response payload: [4-byte status (0 = ok)]
- */
+/** @brief GV_MSG_BATCH_ADD: [u32 count][u32 dimension][count * dimension floats] -> [status]. */
 static void handle_batch_add(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
     if (msg->payload_len < 8) {
@@ -928,12 +898,8 @@ static void handle_batch_add(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
 }
 
 /**
- * @brief Handle GV_MSG_BATCH_SEARCH through the database's parallel batch search.
- *
- * Request payload: [4-byte qcount][4-byte dimension][4-byte k][4-byte distance_type]
- *                  [qcount * dimension * 4-byte floats]
- * Response payload: [4-byte qcount][for each query: 4-byte found_count,
- *                    for each result: id (u32|u64), 4-byte distance]
+ * @brief GV_MSG_BATCH_SEARCH, through the database's parallel batch search:
+ * [u32 qcount][u32 dimension][u32 k][u32 distance_type][floats] -> [u32 qcount]{[u32 found]{[id][float distance]}}.
  */
 static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
@@ -1020,13 +986,7 @@ static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     gv_free(resp);
 }
 
-/**
- * @brief Handle GV_MSG_STATS.
- *
- * Request payload: (empty)
- * Response payload: [8-byte total_inserts][8-byte total_queries]
- *                   [8-byte count][8-byte dimension]
- */
+/** @brief GV_MSG_STATS: () -> [u64 total_inserts][u64 total_queries][u64 count][u64 dimension]. */
 static void handle_stats(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
     GV_DBStats db_stats;
@@ -1048,32 +1008,19 @@ static void handle_stats(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     send_message(io, GV_MSG_RESPONSE, msg->request_id, resp, 32);
 }
 
-/**
- * @brief Handle GV_MSG_HEALTH.
- *
- * Request payload: (empty)
- * Response payload: [4-byte health_status]
- */
+/** @brief GV_MSG_HEALTH: () -> [u32 health_status]. */
 static void handle_health(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     uint8_t resp[4];
     gv_put_u32_be(resp, (uint32_t)db_health_check(io->server->db));
     send_message(io, GV_MSG_RESPONSE, msg->request_id, resp, 4);
 }
 
-/**
- * @brief Handle GV_MSG_COMPACT - compact SoA storage (reclaim deleted slots).
- * Request payload: (empty). Response payload: [4-byte status (0 = ok)].
- */
+/** @brief GV_MSG_COMPACT, reclaim deleted slots: () -> [status]. */
 static void handle_compact(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     grpc_send_status(io, msg->request_id, db_compact(io->server->db));
 }
 
-/**
- * @brief Handle GV_MSG_SAVE.
- *
- * Request payload: (empty, or N-byte filepath string, confined to data_dir)
- * Response payload: [4-byte status (0 = ok)]
- */
+/** @brief GV_MSG_SAVE: (empty, or a path confined to data_dir) -> [status]. */
 static void handle_save(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
     char req_path[1024];
@@ -1099,12 +1046,7 @@ static void handle_save(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     grpc_send_status(io, msg->request_id, db_save(server->db, confined));
 }
 
-/**
- * @brief Handle GV_MSG_IVFDISK_TRAIN.
- *
- * Request payload: [4-byte count][4-byte dimension][count * dimension * 4-byte floats]
- * Response payload: [4-byte status (0 = ok)]
- */
+/** @brief GV_MSG_IVFDISK_TRAIN: [u32 count][u32 dimension][count * dimension floats] -> [status]. */
 static void handle_ivfdisk_train(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
     if (server->db->index_type != GV_INDEX_TYPE_IVFDISK) {
@@ -2016,4 +1958,4 @@ int grpc_fuzz_dispatch_message(GV_GrpcServer *server, int response_fd,
     return GV_GRPC_OK;
 }
 
-#endif /* _WIN32 */
+#endif

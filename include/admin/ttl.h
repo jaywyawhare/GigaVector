@@ -10,10 +10,7 @@ extern "C" {
 
 /**
  * @file ttl.h
- * @brief Time-to-Live (TTL) support for automatic data expiration.
- *
- * This module provides TTL management for vectors, allowing automatic
- * expiration and cleanup of stale data.
+ * @brief Time-to-live: expiration and cleanup of rows.
  */
 
 struct GV_Database;
@@ -59,14 +56,7 @@ GV_TTLManager *ttl_create(const GV_TTLConfig *config);
 void ttl_destroy(GV_TTLManager *mgr);
 
 /**
- * @brief Initialize TTL configuration with default values.
- *
- * Default values:
- * - default_ttl_seconds: 0 (no expiration)
- * - cleanup_interval_seconds: 60
- * - lazy_expiration: 1
- * - max_expired_per_cleanup: 1000
- *
+ * @brief Fill @p config with the defaults: no expiration, others as listed in GV_TTLConfig.
  * @param config Configuration structure to initialize.
  */
 void ttl_config_init(GV_TTLConfig *config);
@@ -220,4 +210,4 @@ int ttl_get_expiring_before(const GV_TTLManager *mgr, uint64_t before_unix,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_TTL_H */
+#endif

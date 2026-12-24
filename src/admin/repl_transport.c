@@ -965,7 +965,7 @@ static int repl_start_leader_listener(GV_ReplTransport *transport) {
     return 0;
 }
 
-#endif /* !_WIN32 */
+#endif
 
 GV_ReplTransport *repl_transport_create(GV_ReplicationManager *mgr) {
     GV_ReplTransport *t = (GV_ReplTransport *)gv_calloc(1, sizeof(*t));

@@ -11,10 +11,7 @@ extern "C" {
 
 /**
  * @file rest_handlers.h
- * @brief REST API endpoint handlers for GigaVector HTTP server.
- *
- * This module provides the implementation of REST endpoints
- * for vector database operations.
+ * @brief REST endpoint handlers; clients/openapi.json describes the bodies and responses.
  */
 
 /**
@@ -112,11 +109,7 @@ int rest_parse_query_param_nth(const char *query_string, const char *key, size_t
  */
 GV_JsonValue *rest_parse_body(const GV_HttpRequest *request, GV_JsonError *error);
 
-/**
- * @brief Handle GET /health endpoint.
- *
- * Response: {"status": "healthy"|"degraded"|"unhealthy"}, 503 when unhealthy.
- */
+/** @brief Handle GET /health: 503 when unhealthy. */
 GV_HttpResponse *rest_handle_health(const GV_HandlerContext *ctx,
                                         const GV_HttpRequest *request);
 
@@ -130,21 +123,7 @@ GV_HttpResponse *rest_handle_livez(const GV_HandlerContext *ctx, const GV_HttpRe
 /** @brief Handle GET /readyz: 200 when the database accepts writes, else 503. */
 GV_HttpResponse *rest_handle_readyz(const GV_HandlerContext *ctx, const GV_HttpRequest *request);
 
-/**
- * @brief Handle GET /stats endpoint.
- *
- * Returns database statistics.
- *
- * Response:
- * {
- *   "total_vectors": <count>,
- *   "total_inserts": <count>,
- *   "total_queries": <count>,
- *   "total_range_queries": <count>,
- *   "memory_bytes": <bytes>,
- *   "dimension": <dim>
- * }
- */
+/** @brief Handle GET /stats. */
 GV_HttpResponse *rest_handle_stats(const GV_HandlerContext *ctx,
                                        const GV_HttpRequest *request);
 
@@ -173,183 +152,42 @@ GV_HttpResponse *rest_handle_txn_delete(const GV_HandlerContext *ctx,
 GV_HttpResponse *rest_handle_txn_search(const GV_HandlerContext *ctx,
                                         const GV_HttpRequest *request);
 
-/**
- * @brief Handle POST /vectors endpoint.
- *
- * Add one or more vectors to the database.
- *
- * Request body:
- * {
- *   "vectors": [
- *     {
- *       "data": [0.1, 0.2, ...],
- *       "metadata": {"key": "value", ...}
- *     },
- *     ...
- *   ]
- * }
- *
- * Or single vector:
- * {
- *   "data": [0.1, 0.2, ...],
- *   "metadata": {"key": "value", ...}
- * }
- *
- * Response:
- * {
- *   "success": true,
- *   "inserted": <count>,
- *   "indices": [<index>, ...]
- * }
- */
+/** @brief Handle POST /vectors: insert one row or many. */
 GV_HttpResponse *rest_handle_vectors_post(const GV_HandlerContext *ctx,
                                               const GV_HttpRequest *request);
 
-/**
- * @brief Handle GET /vectors/{id} endpoint.
- *
- * Get a vector by its index.
- *
- * Response:
- * {
- *   "index": <index>,
- *   "data": [0.1, 0.2, ...],
- *   "metadata": {"key": "value", ...}
- * }
- */
+/** @brief Handle GET /vectors/{index}. */
 GV_HttpResponse *rest_handle_vectors_get(const GV_HandlerContext *ctx,
                                              const GV_HttpRequest *request,
                                              size_t vector_index);
 
-/**
- * @brief Handle PUT /vectors/{id} endpoint.
- *
- * Update a vector by its index.
- *
- * Request body:
- * {
- *   "data": [0.1, 0.2, ...],
- *   "metadata": {"key": "value", ...}
- * }
- */
+/** @brief Handle PUT /vectors/{index}. */
 GV_HttpResponse *rest_handle_vectors_put(const GV_HandlerContext *ctx,
                                              const GV_HttpRequest *request,
                                              size_t vector_index);
 
-/**
- * @brief Handle DELETE /vectors/{id} endpoint.
- *
- * Delete a vector by its index.
- *
- * Response:
- * {
- *   "success": true,
- *   "deleted_index": <index>
- * }
- */
+/** @brief Handle DELETE /vectors/{index}. */
 GV_HttpResponse *rest_handle_vectors_delete(const GV_HandlerContext *ctx,
                                                 const GV_HttpRequest *request,
                                                 size_t vector_index);
 
-/**
- * @brief Handle POST /search endpoint.
- *
- * Perform k-NN search.
- *
- * Request body:
- * {
- *   "query": [0.1, 0.2, ...],
- *   "k": 10,
- *   "distance": "euclidean"|"cosine"|"dot_product"|"manhattan",
- *   "filter": {
- *     "key": "value"
- *   },
- *   "include_vectors": false,    (default false: "data" is omitted)
- *   "include_metadata": true     (default true)
- * }
- *
- * Response:
- * {
- *   "results": [
- *     {
- *       "index": <index>,
- *       "distance": <distance>,
- *       "data": [0.1, 0.2, ...],              (only with include_vectors)
- *       "metadata": {"key": "value", ...}     (unless include_metadata is false)
- *     },
- *     ...
- *   ],
- *   "count": <count>,
- *   "latency_ms": <ms>
- * }
- */
+/** @brief Handle POST /search: k-NN. */
 GV_HttpResponse *rest_handle_search(const GV_HandlerContext *ctx,
                                         const GV_HttpRequest *request);
 
-/**
- * @brief Handle POST /search/range endpoint.
- *
- * Perform range search.
- *
- * Request body:
- * {
- *   "query": [0.1, 0.2, ...],
- *   "radius": 0.5,
- *   "max_results": 100,
- *   "distance": "euclidean"|"cosine"|"dot_product"|"manhattan",
- *   "filter": {
- *     "key": "value"
- *   }
- * }
- */
+/** @brief Handle POST /search/range. */
 GV_HttpResponse *rest_handle_search_range(const GV_HandlerContext *ctx,
                                               const GV_HttpRequest *request);
 
-/**
- * @brief Handle POST /search/batch endpoint.
- *
- * Perform batch search.
- *
- * Request body:
- * {
- *   "queries": [[0.1, 0.2, ...], [0.3, 0.4, ...], ...],
- *   "k": 10,
- *   "distance": "euclidean"|"cosine"|"dot_product"|"manhattan"
- * }
- */
+/** @brief Handle POST /search/batch. */
 GV_HttpResponse *rest_handle_search_batch(const GV_HandlerContext *ctx,
                                               const GV_HttpRequest *request);
 
-/**
- * @brief Handle POST /compact endpoint.
- *
- * Trigger database compaction.
- *
- * Response:
- * {
- *   "success": true,
- *   "message": "Compaction completed"
- * }
- */
+/** @brief Handle POST /compact. */
 GV_HttpResponse *rest_handle_compact(const GV_HandlerContext *ctx,
                                          const GV_HttpRequest *request);
 
-/**
- * @brief Handle POST /save endpoint.
- *
- * Save database to disk.
- *
- * Request body (optional):
- * {
- *   "filepath": "/path/to/save"
- * }
- *
- * Response:
- * {
- *   "success": true,
- *   "filepath": "/path/saved"
- * }
- */
+/** @brief Handle POST /save: a snapshot below the data directory. */
 GV_HttpResponse *rest_handle_save(const GV_HandlerContext *ctx,
                                       const GV_HttpRequest *request);
 
@@ -364,11 +202,7 @@ GV_HttpResponse *rest_route(const GV_HandlerContext *ctx,
                                 const GV_HttpRequest *request);
 
 /**
- * @brief Classify a request as a mutation (write/admin) vs a read.
- *
- * GET, HEAD and OPTIONS are reads; any other method is a mutation when
- * rest_required_permission() asks for write, delete or admin rights.
- *
+ * @brief 1 when the request needs write, delete or admin rights; GET, HEAD and OPTIONS never do.
  * @param url Request path (query string already stripped).
  * @param method HTTP method.
  * @return 1 if the request mutates state, 0 otherwise.
@@ -413,4 +247,4 @@ GV_HttpResponse *rest_handle_kg_wal_checkpoint(const GV_HandlerContext *ctx,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_REST_HANDLERS_H */
+#endif

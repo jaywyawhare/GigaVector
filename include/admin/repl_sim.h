@@ -49,4 +49,4 @@ size_t repl_sim_pending_count(GV_ReplSim *sim, const char *follower_id);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_REPL_SIM_H */
+#endif

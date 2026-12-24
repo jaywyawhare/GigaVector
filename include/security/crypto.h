@@ -10,19 +10,13 @@ extern "C" {
 
 /**
  * @file crypto.h
- * @brief Encryption for GigaVector data at rest.
- *
- * Provides AES-256 encryption for database files and sensitive data.
+ * @brief AES-256 encryption at rest, hashing and secure randomness.
  */
 
 typedef enum {
     GV_CRYPTO_NONE = 0,             /**< No encryption. */
-    GV_CRYPTO_AES_256_CBC = 1,      /**< AES-256 CBC (encrypt-then-MAC). In builds
-                                     *   WITHOUT OpenSSL this uses a portable
-                                     *   software block cipher that is NOT
-                                     *   constant-time (cache-timing side channel);
-                                     *   prefer GCM for attacker-reachable data and
-                                     *   build with OpenSSL. */
+    GV_CRYPTO_AES_256_CBC = 1,      /**< AES-256 CBC, encrypt-then-MAC. Without OpenSSL the cipher is NOT constant-time:
+                                     * prefer GCM for data an attacker can reach. */
     GV_CRYPTO_AES_256_GCM = 2       /**< AES-256 GCM (authenticated AEAD, preferred).
                                      *   Requires OpenSSL; fails closed otherwise. */
 } GV_CryptoAlgorithm;
@@ -47,13 +41,7 @@ typedef struct {
 typedef struct GV_CryptoContext GV_CryptoContext;
 
 /**
- * @brief Initialize crypto configuration with defaults.
- *
- * Default values:
- * - algorithm: GV_CRYPTO_AES_256_CBC
- * - kdf: GV_KDF_PBKDF2
- * - kdf_iterations: 100000
- *
+ * @brief Fill @p config with the defaults: CBC, and PBKDF2 with 100000 iterations.
  * @param config Configuration to initialize.
  */
 void crypto_config_init(GV_CryptoConfig *config);
@@ -67,12 +55,8 @@ void crypto_config_init(GV_CryptoConfig *config);
 GV_CryptoContext *crypto_create(const GV_CryptoConfig *config);
 
 /**
- * @brief The preferred authenticated algorithm for NEW ciphertext in this build.
- *
- * Returns GV_CRYPTO_AES_256_GCM when an OpenSSL provider is compiled in (the
- * preferred AEAD), otherwise GV_CRYPTO_AES_256_CBC (portable encrypt-then-MAC).
- * A caller that persists ciphertext should record the returned algorithm so the
- * blob remains decryptable on a build whose provider differs.
+ * @brief The algorithm to use for new ciphertext: GCM with OpenSSL, else CBC.
+ * Store it with the ciphertext, which may be read by a build whose provider differs.
  */
 GV_CryptoAlgorithm crypto_preferred_aead(void);
 
@@ -126,11 +110,7 @@ int crypto_generate_iv(unsigned char *iv);
 int crypto_generate_salt(unsigned char *salt, size_t salt_len);
 
 /**
- * @brief Fill @p buf with @p len cryptographically-secure random bytes.
- *
- * Uses the platform CSPRNG (BCryptGenRandom / getrandom / /dev/urandom). The
- * single source of secure randomness for the security modules.
- *
+ * @brief Fill @p buf with @p len bytes from the platform's secure random source.
  * @return 0 on success, -1 if no source of randomness was available.
  */
 int gv_secure_random_bytes(unsigned char *buf, size_t len);
@@ -175,9 +155,8 @@ int crypto_decrypt(GV_CryptoContext *ctx, const GV_CryptoKey *key,
                        unsigned char *plaintext, size_t *plaintext_len);
 
 /**
- * @brief Legacy unauthenticated AES-256-CBC decrypt (no MAC), for restoring
- *        backups written before the encrypt-then-MAC upgrade. Use ONLY on
- *        trusted local files, never on attacker-supplied ciphertext.
+ * @brief Unauthenticated AES-256-CBC decrypt, for backups written before ciphertext carried a MAC.
+ * Use ONLY on trusted local files.
  */
 int crypto_decrypt_cbc_legacy(const GV_CryptoKey *key,
                               const unsigned char *ciphertext, size_t ciphertext_len,
@@ -240,13 +219,8 @@ int crypto_constant_time_compare(const unsigned char *a,
 const char *crypto_algorithm_string(GV_CryptoAlgorithm algorithm);
 
 /**
- * @brief Decode a base64url string (RFC 4648 §5; '=' padding optional).
- *
- * Rejects any non-alphabet character. On success writes the decoded bytes to
- * @p out and sets @p *out_len to the number written. If @p out is too small,
- * sets @p *out_len to the required capacity and returns -1 (size query).
- * Shared by JWT/SAML decoding in auth and sso.
- *
+ * @brief Decode a base64url string (RFC 4648 section 5; '=' padding optional); any other byte is an error.
+ * @p *out_len gets the bytes written, or the capacity needed when @p out is too small.
  * @return 0 on success, -1 on bad input or insufficient buffer.
  */
 int crypto_base64url_decode(const char *in, size_t in_len,
@@ -256,4 +230,4 @@ int crypto_base64url_decode(const char *in, size_t in_len,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CRYPTO_H */
+#endif

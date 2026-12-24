@@ -10,11 +10,7 @@ extern "C" {
 
 /**
  * @file cache.h
- * @brief Client-side query result caching for GigaVector.
- *
- * Provides an LRU cache for search results. Cache keys are derived
- * from query vector content + search parameters. Entries automatically
- * expire based on configurable TTL or database mutation count.
+ * @brief LRU cache of search results, expired by TTL or by database mutations.
  */
 
 typedef enum {
@@ -154,4 +150,4 @@ void cache_reset_stats(GV_Cache *cache);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_CACHE_H */
+#endif

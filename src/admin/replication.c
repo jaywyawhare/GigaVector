@@ -1,11 +1,6 @@
 /**
  * @file replication.c
  * @brief Replication and high availability implementation.
- *
- * Provides an in-process leader/follower coordinator: registered followers are
- * treated as connected and caught up to the leader WAL head until a wire
- * protocol is added. Use replication_leader_append_wal() after local WAL
- * writes to advance the logical replication position.
  */
 
 #include "admin/replication.h"
@@ -168,11 +163,7 @@ static ReplicaEntry *find_replica(GV_ReplicationManager *mgr, const char *node_i
     return NULL;
 }
 
-/**
- * Embedded coordinator: registered followers are modelled as fully caught up to
- * the leader WAL head (no network transport). Keeps sync_commit, wait_sync,
- * read routing, and is_healthy consistent in-process.
- */
+/** Mark every connected follower with a registered database as caught up to the leader's WAL head. */
 static void replication_embedded_followers_catch_up_locked(GV_ReplicationManager *mgr) {
     if (mgr->role != GV_REPL_LEADER) return;
     for (size_t i = 0; i < mgr->replica_count; i++) {

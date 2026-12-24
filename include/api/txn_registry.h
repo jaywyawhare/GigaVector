@@ -1,9 +1,6 @@
 /**
  * @file txn_registry.h
- * @brief Server-side registry of in-flight client transactions.
- *
- * Maps an opaque token to a live GV_DBTxn so a stateful transaction can span
- * multiple REST requests (BEGIN -> stage -> COMMIT/ROLLBACK). Thread-safe.
+ * @brief Thread-safe registry mapping tokens to live transactions that span REST requests.
  */
 #ifndef GIGAVECTOR_GV_TXN_REGISTRY_H
 #define GIGAVECTOR_GV_TXN_REGISTRY_H
@@ -112,4 +109,4 @@ size_t txn_registry_count(GV_TxnRegistry *reg);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_TXN_REGISTRY_H */
+#endif

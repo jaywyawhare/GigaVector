@@ -340,15 +340,8 @@ size_t alias_count(const GV_AliasManager *mgr) {
 }
 
 /**
- * Binary format:
- *   uint32_t  count
- *   For each alias:
- *     uint32_t  alias_name_len   (excluding NUL)
- *     char[]    alias_name
- *     uint32_t  collection_name_len (excluding NUL)
- *     char[]    collection_name
- *     uint64_t  created_at
- *     uint64_t  updated_at
+ * On disk: u32 count, then per alias: u32 name length and name, u32 collection length and collection,
+ * u64 created_at, u64 updated_at. Lengths exclude the NUL.
  */
 
 int alias_save(const GV_AliasManager *mgr, const char *filepath) {

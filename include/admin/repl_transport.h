@@ -81,4 +81,4 @@ int repl_parse_frame_buffer(const uint8_t *data, size_t len, size_t max_bytes,
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_REPL_TRANSPORT_H */
+#endif

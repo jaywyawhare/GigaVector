@@ -1,10 +1,6 @@
 /**
  * @file timetravel.c
  * @brief Time-Travel / Auto-Versioning implementation for GigaVector.
- *
- * Every mutation appends a change record to an append-only log. Point-in-time
- * queries reconstruct vector state by replaying changes backwards from the
- * latest known state. Thread safety is provided via pthread_rwlock_t.
  */
 
 #define _POSIX_C_SOURCE 200112L
@@ -35,13 +31,7 @@ typedef enum {
     TT_CHANGE_DELETE = 2
 } TT_ChangeType;
 
-/**
- * @brief A single entry in the append-only change log.
- *
- * For INSERT: old_data is NULL, new_data holds the inserted vector.
- * For UPDATE: old_data holds the previous vector, new_data holds the new one.
- * For DELETE: old_data holds the deleted vector, new_data is NULL.
- */
+/** @brief One change record: old_data is NULL for an INSERT, new_data is NULL for a DELETE. */
 typedef struct {
     uint64_t     version_id;
     uint64_t     timestamp;

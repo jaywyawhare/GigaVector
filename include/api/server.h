@@ -12,10 +12,7 @@ extern "C" {
 
 /**
  * @file server.h
- * @brief HTTP REST API server for GigaVector.
- *
- * This module provides an embedded HTTP server using libmicrohttpd
- * for exposing GigaVector database operations via a REST API.
+ * @brief HTTP REST API server for GigaVector, on libmicrohttpd.
  */
 
 /**
@@ -85,26 +82,15 @@ typedef struct {
     const char *data_dir;              /**< Base directory that /save output is confined to (default: "./data"). */
     int allow_unauthenticated;         /**< INSECURE opt-in: when non-zero, allow mutating/admin endpoints
                                         *   without an api_key. Default 0 (fail closed). */
-    /**
-     * Optional authentication manager (see security/auth.h). When set, it takes
-     * precedence over @ref api_key and enables multiple API keys (with per-key
-     * expiry/revocation) and JWT bearer tokens: every request credential is
-     * validated via auth_authenticate(). NULL (default) keeps the single
-     * shared-secret @ref api_key behaviour.
-     */
+    /** API keys and JWT bearer tokens (security/auth.h). Takes precedence over @ref api_key; NULL (default) keeps that one key. */
     struct GV_AuthManager *auth_manager;
     /**
-     * TLS (HTTPS) - set BOTH to a PEM certificate chain and its private key to
-     * serve over HTTPS instead of plain HTTP. NULL (default) = plaintext HTTP.
-     * Requires libmicrohttpd built with TLS support; server_start fails if the
-     * handshake backend is unavailable.
+     * Set both PEM fields to serve HTTPS; NULL (default) is plain HTTP. server_start() fails when
+     * libmicrohttpd has no TLS support.
      */
     const char *tls_cert_pem;          /**< PEM-encoded certificate chain. */
     const char *tls_key_pem;           /**< PEM-encoded private key. */
-    int read_only;                     /**< When non-zero, reject all mutating endpoints
-                                        *   (writes/admin) with 403 - for read replicas or
-                                        *   a safe maintenance mode. Reads/search still serve.
-                                        *   Default 0. */
+    int read_only;                     /**< Answer every write or admin request with 403; reads still work (default: 0). */
     struct GV_RBACManager *rbac;       /**< Optional RBAC engine (may be NULL). */
     struct GV_QuotaManager *quota;     /**< Optional per-principal quotas (may be NULL). */
     const char *trusted_proxies;       /**< Comma-separated proxy IPs trusted for X-Forwarded-For. */
@@ -113,14 +99,9 @@ typedef struct {
 } GV_ServerConfig;
 
 /**
- * @brief Validate and confine a request-supplied save path under a base directory.
- *
- * Deny-by-default confinement helper; save handlers go through server_save_path().
- * Rejects absolute paths, any path containing a ".." component, and paths
- * containing NUL or newline bytes; on Windows also ":" and components ending in
- * a space or dot. On success writes the joined path (base_dir + "/" + rel_path
- * without its "." and empty components) into @p out.
- *
+ * @brief Validate a request-supplied save path and join it under a base directory.
+ * Rejects absolute paths, any ".." component, and NUL or newline bytes; on Windows also ":" and components
+ * ending in a space or dot. "." and empty components are dropped.
  * @param base_dir Confinement base directory (must be non-NULL/non-empty).
  * @param rel_path Request-supplied relative path (NULL/empty means "use default").
  * @param out Output buffer for the confined path.
@@ -179,11 +160,7 @@ typedef struct {
 typedef struct GV_Server GV_Server;
 
 /**
- * @brief Create a new HTTP server instance.
- *
- * The server is created but not started. Call server_start() to begin
- * accepting connections.
- *
+ * @brief Create an HTTP server; server_start() begins accepting connections.
  * @param db Database instance to serve (must remain valid while server runs).
  * @param config Server configuration; NULL to use defaults.
  * @return Server instance, or NULL on error.
@@ -194,20 +171,15 @@ struct GV_KnowledgeGraph;
 struct GV_GraphDB;
 
 /**
- * @brief Attach optional graph handles served under /graph/ and /kg/ routes.
- *
- * Both handles are optional (pass NULL to leave unexposed). Must be called
- * before server_start(). The server does not own either handle.
+ * @brief Serve graphs under /graph/ and /kg/; NULL leaves one out. The server owns neither.
+ * Call before server_start().
  */
 int server_set_graphs(GV_Server *server, struct GV_KnowledgeGraph *kg,
                       struct GV_GraphDB *graph);
 
 /**
- * @brief Compact and checkpoint the served databases from a background thread.
- *
- * Every pass runs db_compact(), which works only past the database's deleted-row
- * and log-size thresholds. Must be called before server_start().
- *
+ * @brief Compact and checkpoint the served databases from a background thread; call before server_start().
+ * Each pass runs db_compact(), which works only past the database's deleted-row and log-size thresholds.
  * @param interval_sec Seconds between passes; 0 (the default) starts no thread.
  */
 int server_set_maintenance(GV_Server *server, size_t interval_sec);
@@ -234,11 +206,7 @@ int server_set_backup_dir(GV_Server *server, const char *dir);
 int server_set_admin_key(GV_Server *server, const char *key);
 
 /**
- * @brief Start the HTTP server.
- *
- * Begins accepting connections on the configured port. This function
- * returns immediately; the server runs in background threads.
- *
+ * @brief Start serving from background threads; returns immediately.
  * @param server Server instance.
  * @return GV_SERVER_OK on success, error code on failure.
  */
@@ -297,21 +265,7 @@ uint16_t server_get_port(const GV_Server *server);
 const char *server_error_string(int error);
 
 /**
- * @brief Initialize a server configuration with default values.
- *
- * Default values:
- * - port: 6969
- * - bind_address: "0.0.0.0"
- * - thread_pool_size: 4
- * - max_connections: 100
- * - request_timeout_ms: 30000
- * - max_request_body_bytes: 10485760 (10MB)
- * - enable_cors: 0
- * - cors_origins: "*"
- * - enable_logging: 1
- * - api_key: NULL
- * - per_ip_connection_limit: 32
- *
+ * @brief Fill @p config with the defaults listed in GV_ServerConfig.
  * @param config Configuration structure to initialize.
  */
 void server_config_init(GV_ServerConfig *config);
@@ -320,4 +274,4 @@ void server_config_init(GV_ServerConfig *config);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_SERVER_H */
+#endif

@@ -11,10 +11,7 @@ extern "C" {
 
 /**
  * @file tracing.h
- * @brief Query tracing for GigaVector.
- *
- * Provides lightweight instrumentation for tracing query execution paths,
- * measuring span durations, and serializing trace data to JSON.
+ * @brief Query tracing: timed spans serialized to JSON.
  */
 
 /**
@@ -50,11 +47,7 @@ typedef struct {
 GV_QueryTrace *trace_begin(void);
 
 /**
- * @brief Finalize a trace and compute total_duration_us.
- *
- * Sets total_duration_us based on the elapsed time since the first span started.
- * Marks the trace as inactive.
- *
+ * @brief Mark a trace inactive and set total_duration_us, counted from its first span.
  * @param trace Trace to finalize.
  */
 void trace_end(GV_QueryTrace *trace);
@@ -67,11 +60,7 @@ void trace_end(GV_QueryTrace *trace);
 void trace_destroy(GV_QueryTrace *trace);
 
 /**
- * @brief Start a new named span within a trace.
- *
- * Records the current time as the span start. The span remains open until
- * trace_span_end() is called.
- *
+ * @brief Open a named span; trace_span_end() closes it.
  * @param trace Active trace.
  * @param name Span name (will be strdup'd).
  */
@@ -132,4 +121,4 @@ uint64_t trace_get_time_us(void);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_TRACING_H */
+#endif

@@ -298,7 +298,7 @@ static int stream_process_kafka_batch(GV_StreamConsumer *consumer) {
     if (ctx.auto_commit && any_done) stream_commit(consumer);
     return backoff;
 }
-#endif /* HAVE_RDKAFKA */
+#endif
 
 /** @brief Sleep up to batch_timeout_ms, waking early on pause or stop. */
 static void stream_idle(GV_StreamConsumer *consumer) {

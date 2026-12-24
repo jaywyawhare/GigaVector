@@ -4,12 +4,6 @@
 /**
  * @file sso.c
  * @brief Enterprise SSO / OIDC / SAML authentication implementation.
- *
- * Provides OIDC discovery, JWT validation against JWKS endpoints,
- * SAML assertion parsing, and group-based authorization.
- *
- * HTTP calls use libcurl when HAVE_CURL is defined; otherwise the
- * network-dependent functions return an error.
  */
 
 #include "admin/sso.h"
@@ -117,14 +111,8 @@ static int http_post_form(const char *url, const char *post_fields,
                           int verify_ssl, char **response, size_t *response_len);
 
 /**
- * Percent-encode @p src into @p dst for use in an
- * application/x-www-form-urlencoded body.  Every byte that is not an RFC 3986
- * unreserved character (A-Za-z0-9 - _ . ~) is emitted as %XX.  This prevents a
- * client-supplied value (auth code, refresh token, ...) from injecting or
- * overriding additional form parameters via characters such as '&' or '='.
- *
- * Writes at most @p dst_size bytes including the NUL terminator.  Returns 0 on
- * success, -1 if the encoded output (worst case 3x the input) would not fit.
+ * Percent-encode @p src for a form body, so a client-supplied value cannot add or override parameters.
+ * @return 0, or -1 when the result and its NUL do not fit @p dst_size.
  */
 static int url_encode(const char *src, char *dst, size_t dst_size) {
     static const char hex[] = "0123456789ABCDEF";
@@ -601,9 +589,8 @@ static int jwt_header_parse(const char *jwt, const char *dot1,
 }
 
 /**
- * Verify the HMAC-SHA256 (HS256) signature of a JWT.
- * The signed input is header.payload (everything before the second dot).
- * Returns 0 on success, -1 on verification failure.
+ * Verify the HS256 signature of the first @p signed_len bytes of a JWT ("header.payload").
+ * @return 0 when valid, -1 otherwise.
  */
 static int verify_jwt_signature_hs256(const char *jwt, size_t signed_len,
                                        const unsigned char *decoded_sig,
@@ -759,7 +746,7 @@ static EVP_PKEY *jwks_resolve(GV_SSOManager *mgr, const char *kid) {
     pthread_mutex_unlock(&mgr->mutex);
     return pkey;
 }
-#endif /* HAVE_CURL */
+#endif
 
 /** Verify an RS256 JWT signature with the configured PEM key or the JWKS key for @p kid; 0 if valid. */
 static int verify_jwt_signature_rs256(const GV_SSOManager *mgr,
@@ -788,21 +775,12 @@ static int verify_jwt_signature_rs256(const GV_SSOManager *mgr,
 
     return result;
 }
-#endif /* GV_HAVE_OPENSSL */
+#endif
 
 /**
- * Verify a JWT signature over header.payload.
- *
- * Pins the header "alg" to exactly HS256 or RS256 (rejecting "none", "ES256",
- * and any other value) BEFORE doing signature work, preserving the existing
- * alg-confusion / downgrade protection.  Then:
- *   - HS256: HMAC-SHA256 with the shared client_secret (unchanged behaviour).
- *   - RS256: RSA-SHA256 via OpenSSL, key from configured PEM and/or JWKS.
- *
- * When built WITHOUT OpenSSL (GV_HAVE_OPENSSL undefined), RS256 fails closed
- * (returns -1), mirroring the GCM fail-closed pattern in src/security/crypto.c.
- *
- * Returns 0 on success, -1 on verification failure.
+ * Verify a JWT signature. The header's "alg" must be exactly HS256 (client_secret) or RS256
+ * (configured PEM or JWKS); it is checked before any signature work. RS256 fails closed without OpenSSL.
+ * @return 0 when valid, -1 otherwise.
  */
 static int verify_jwt_signature(const GV_SSOManager *mgr, const char *jwt) {
     if (!mgr || !jwt) return -1;
@@ -1421,7 +1399,7 @@ static void saml_keep_signed_text(char *doc, const SamlSignedExtent *ext) {
     doc[head + tail] = '\0';
 }
 
-#endif /* GV_HAVE_OPENSSL */
+#endif
 
 static GV_SSOToken *parse_saml_assertion(const GV_SSOConfig *config,
                                          const char *b64_assertion) {

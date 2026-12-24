@@ -10,11 +10,7 @@ extern "C" {
 
 /**
  * @file replication.h
- * @brief Replication and high availability for GigaVector.
- *
- * Leader-side WAL progress is advanced with replication_leader_append_wal()
- * after durable writes. Registered followers are coordinated in-process (no TCP
- * yet); sync_commit(), lag, and read routing use that model consistently.
+ * @brief Leader/follower replication: WAL shipping, synchronous commit, elections and read routing.
  */
 
 struct GV_Database;
@@ -274,27 +270,16 @@ int replication_set_read_policy(GV_ReplicationManager *mgr, GV_ReadPolicy policy
 GV_ReadPolicy replication_get_read_policy(GV_ReplicationManager *mgr);
 
 /**
- * @brief Route a read query to the appropriate replica.
- *
- * LEADER_ONLY always returns the leader database; other policies may return a
- * follower database that was registered.
- *
- * A returned follower is pinned: pair every non-NULL return with exactly one
- * replication_release_read(), or replication_remove_follower() for that node
- * blocks forever. Releasing the leader database or NULL is a no-op.
- *
+ * @brief Pick the database for a read: the leader's under LEADER_ONLY, else possibly a follower's.
+ * Pair every non-NULL return with exactly one replication_release_read(), or
+ * replication_remove_follower() for that node blocks forever.
  * @param mgr Replication manager.
  * @return Database instance for reading, or NULL if no suitable replica found.
  */
 GV_Database *replication_route_read(GV_ReplicationManager *mgr);
 
 /**
- * @brief Release a database handle previously returned by replication_route_read().
- *
- * Decrements the in-flight pin taken by replication_route_read() for the follower
- * backing @p db, waking any replication_remove_follower() that is waiting for the
- * slot to drain. Passing the leader database or NULL is a no-op that returns 0.
- *
+ * @brief Release a handle from replication_route_read(); a no-op for the leader's database or NULL.
  * @param mgr Replication manager.
  * @param db  Handle returned by replication_route_read().
  * @return 0 on success (including no-op leader/NULL releases), -1 if @p mgr is
@@ -303,11 +288,7 @@ GV_Database *replication_route_read(GV_ReplicationManager *mgr);
 int replication_release_read(GV_ReplicationManager *mgr, GV_Database *db);
 
 /**
- * @brief Set the maximum acceptable lag for read replicas.
- *
- * Replicas with lag exceeding this value will not receive read queries
- * (except under LEADER_ONLY policy where this is ignored).
- *
+ * @brief Set the lag past which a replica gets no reads; LEADER_ONLY ignores it.
  * @param mgr Replication manager.
  * @param max_lag Maximum acceptable lag in WAL entries.
  * @return 0 on success, -1 on error.
@@ -315,11 +296,7 @@ int replication_release_read(GV_ReplicationManager *mgr, GV_Database *db);
 int replication_set_max_read_lag(GV_ReplicationManager *mgr, uint64_t max_lag);
 
 /**
- * @brief Register a follower's database instance for read routing.
- *
- * When a follower connects, its local database instance can be registered
- * so that read queries can be routed to it.
- *
+ * @brief Register a follower's database for read routing.
  * @param mgr Replication manager.
  * @param node_id Follower node ID.
  * @param db Follower's database instance.
@@ -329,11 +306,7 @@ int replication_register_follower_db(GV_ReplicationManager *mgr,
                                          const char *node_id, GV_Database *db);
 
 /**
- * @brief Register a follower's memory layer for read routing.
- *
- * Pair with replication_register_follower_db() so memory reranking can use the
- * same replica selected by replication_route_read().
- *
+ * @brief Register a follower's memory layer, so reranking can use the replica that served the read.
  * @param mgr Replication manager.
  * @param node_id Follower node ID.
  * @param layer Follower's memory layer instance.
@@ -344,23 +317,15 @@ int replication_register_follower_memory(GV_ReplicationManager *mgr,
                                              GV_MemoryLayer *layer);
 
 /**
- * @brief Route a memory rerank query to the same replica as vector reads.
- *
- * Returns NULL when reads are routed to the leader or the selected follower has
- * no registered memory layer (caller should use the leader memory layer).
- *
+ * @brief Route a memory rerank to the same replica as vector reads.
  * @param mgr Replication manager.
  * @return Memory layer for reading, or NULL for leader/fallback.
  */
 GV_MemoryLayer *replication_route_read_memory(GV_ReplicationManager *mgr);
 
 /**
- * @brief Advance the leader WAL cursor after durable local writes.
- *
- * Call after appending to the leader WAL (or equivalent committed entries).
- * In the embedded coordinator, connected followers are updated to the new
- * head immediately so sync_commit(), lag, and read routing stay coherent.
- *
+ * @brief Advance the leader's WAL cursor after a durable local write.
+ * Connected followers registered in this process move to the new head at once.
  * @param mgr Replication manager.
  * @param entry_delta Number of WAL entries (or logical positions) to add.
  * @param byte_delta Optional byte volume to add to replication stats (may be 0).
@@ -378,19 +343,18 @@ int replication_set_dst_simulation_mode(GV_ReplicationManager *mgr, int enabled)
 int replication_get_dst_simulation_mode(const GV_ReplicationManager *mgr);
 
 /**
- * @brief 1 when this follower stopped because a checkpoint on the leader dropped entries it still needs.
- *
- * Nothing was skipped: the follower keeps serving the state it had. To continue, replace its database with a copy of
- * the leader's, create a new manager on it and call replication_follower_set_position().
+ * @brief 1 when this follower stopped because a leader checkpoint dropped entries it still needs.
+ * It keeps serving the state it had. To continue, replace its database with a copy of the leader's, create a
+ * new manager on it and call replication_follower_set_position().
+ * @param first_available Optional; the oldest position the leader could still send.
  * @param first_available Optional; the oldest position the leader could still send.
  */
 int replication_needs_reseed(const GV_ReplicationManager *mgr, uint64_t *first_available);
 
 /**
- * @brief Tell a follower whose database is a copy of the leader's that it already holds every entry before @p position.
- *
- * Call it before replication_start(). @p position is what replication_get_positions() reported on the leader when the
- * copy was taken, with no write in between.
+ * @brief Tell a follower whose database is a copy of the leader's that it holds every entry before @p position.
+ * Call it before replication_start(). @p position is what replication_get_positions() reported on the leader
+ * when the copy was taken, with no write in between.
  * @return 0, or -1 on error or when this node leads.
  */
 int replication_follower_set_position(GV_ReplicationManager *mgr, uint64_t position);
@@ -471,4 +435,4 @@ int replication_raft_submit(GV_ReplicationManager *mgr, const void *data, size_t
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_REPLICATION_H */
+#endif

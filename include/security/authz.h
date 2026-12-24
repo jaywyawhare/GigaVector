@@ -12,9 +12,7 @@ extern "C" {
 
 /**
  * @file authz.h
- * @brief Authorization (RBAC) for GigaVector.
- *
- * Provides role-based access control for namespace and operation permissions.
+ * @brief Role-based access control for namespaces and operations.
  */
 
 typedef enum {
@@ -48,9 +46,7 @@ typedef struct {
 typedef struct {
     int allowed;                    /**< 1 if allowed, 0 if denied. */
     const char *denied_reason;      /**< Reason for denial (static string). */
-    char matched_role[64];          /**< Role that granted access (owned copy; a
-                                     *   borrowed pointer into RoleEntry.name would
-                                     *   dangle if the role were removed/redefined). */
+    char matched_role[64];          /**< Role that granted access (a copy: the role itself may be removed). */
 } GV_AuthzResult;
 
 typedef struct GV_AuthzManager GV_AuthzManager;
@@ -261,4 +257,4 @@ GV_Permission authz_scope_permissions(GV_AuthScope scope);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_AUTHZ_H */
+#endif

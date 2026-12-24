@@ -53,10 +53,7 @@ typedef struct {
     size_t max_message_bytes;       /**< Max message size (default: 16MB) */
     size_t thread_pool_size;        /**< Worker threads (default: 4) */
     int enable_compression;         /**< Enable message compression */
-    const char *auth_token;         /**< Optional shared-secret token (default: NULL).
-                                     * When set, clients must send a GV_MSG_AUTH
-                                     * handshake with this token before any other
-                                     * message type is accepted. */
+    const char *auth_token;         /**< Shared secret a client must send in GV_MSG_AUTH before any other message (default: NULL). */
     const char *data_dir;           /**< Base dir that SAVE output is confined to
                                      * (default: GV_GRPC_DEFAULT_DATA_DIR). */
     uint32_t idle_timeout_ms;       /**< Idle connection timeout (default: 60000) */

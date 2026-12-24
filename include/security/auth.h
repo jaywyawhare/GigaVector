@@ -10,9 +10,7 @@ extern "C" {
 
 /**
  * @file auth.h
- * @brief Authentication for GigaVector.
- *
- * Provides API key and JWT-based authentication.
+ * @brief API key and JWT authentication.
  */
 
 typedef enum {
@@ -106,12 +104,7 @@ void auth_destroy(GV_AuthManager *auth);
 int auth_generate_api_key(GV_AuthManager *auth, const char *description,
                               uint64_t expires_at, char *key_out, char *key_id_out);
 
-/**
- * @brief Generate a new API key with an explicit authorization scope.
- *
- * Like auth_generate_api_key but grants @p scope (e.g. GV_SCOPE_READ_ONLY for
- * a key that may read/search but not mutate).
- */
+/** @brief Generate an API key that grants @p scope, e.g. GV_SCOPE_READ_ONLY. */
 int auth_generate_api_key_scoped(GV_AuthManager *auth, const char *description,
                                      uint64_t expires_at, GV_AuthScope scope,
                                      char *key_out, char *key_id_out);
@@ -188,11 +181,8 @@ GV_AuthResult auth_verify_jwt(GV_AuthManager *auth, const char *token,
                                   GV_Identity *identity);
 
 /**
- * @brief Authenticate with any credential.
- *
- * Validates an API key when the type is GV_AUTH_API_KEY, a JWT when it is GV_AUTH_JWT;
- * the other kind is rejected with GV_AUTH_INVALID_FORMAT.
- *
+ * @brief Validate the credential kind this manager is configured for, API key or JWT.
+ * The other kind is rejected with GV_AUTH_INVALID_FORMAT.
  * @param auth Auth manager.
  * @param credential Credential string (API key or JWT).
  * @param identity Output identity on success.
@@ -309,4 +299,4 @@ GV_AuthResult auth_authenticate_scope(GV_AuthManager *auth, const char *credenti
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_AUTH_H */
+#endif

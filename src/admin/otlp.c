@@ -3,9 +3,6 @@
 /**
  * @file otlp.c
  * @brief OpenTelemetry Protocol (OTLP) / HTTP JSON exporter.
- *
- * Posts GV_QueryTrace spans and GV_Database metrics; without libcurl the
- * functions return -1.
  */
 
 #include "core/numfmt.h"

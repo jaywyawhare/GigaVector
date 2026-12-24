@@ -10,9 +10,7 @@ extern "C" {
 
 /**
  * @file streaming.h
- * @brief Streaming data ingestion for GigaVector.
- *
- * Provides integration with message queues like Kafka for real-time vector ingestion.
+ * @brief Vector ingestion from message queues such as Kafka.
  */
 
 struct GV_Database;
@@ -266,4 +264,4 @@ int stream_seek_end(GV_StreamConsumer *consumer);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_STREAMING_H */
+#endif

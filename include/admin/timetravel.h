@@ -10,12 +10,7 @@ extern "C" {
 
 /**
  * @file timetravel.h
- * @brief Time-Travel / Auto-Versioning for GigaVector.
- *
- * Every mutation automatically creates a new version. Users can query any
- * historical snapshot without explicit snapshot management. Change records
- * are stored in an append-only log; point-in-time reconstruction replays
- * changes backwards from the current state.
+ * @brief Time travel: every mutation appends a change record, and past states are rebuilt by undoing them.
  */
 
 /**
@@ -44,14 +39,7 @@ typedef struct {
 } GV_VersionEntry;
 
 /**
- * @brief Initialize a TimeTravelConfig with default values.
- *
- * Default values:
- * - max_versions: 1000
- * - max_storage_mb: 512
- * - auto_gc: 1
- * - gc_keep_count: 100
- *
+ * @brief Fill @p config with the defaults listed in GV_TimeTravelConfig.
  * @param config Configuration structure to initialize.
  */
 void tt_config_init(GV_TimeTravelConfig *config);
@@ -110,11 +98,7 @@ uint64_t tt_record_delete(GV_TimeTravelManager *mgr, size_t index,
                               const float *vector, size_t dimension);
 
 /**
- * @brief Retrieve the state of a vector at a specific version.
- *
- * Reconstructs the vector by starting from the most recent state and
- * undoing changes with version > the requested version.
- *
+ * @brief Rebuild a vector as it was at a version, undoing every later change.
  * @param mgr        Manager instance.
  * @param version_id Target version.
  * @param index      Vector index to query.
@@ -126,11 +110,7 @@ int tt_query_at_version(const GV_TimeTravelManager *mgr, uint64_t version_id,
                             size_t index, float *output, size_t dimension);
 
 /**
- * @brief Retrieve the state of a vector at a specific timestamp.
- *
- * Finds the latest version whose timestamp <= the given timestamp, then
- * delegates to tt_query_at_version.
- *
+ * @brief Rebuild a vector as it was at the latest version not after a timestamp.
  * @param mgr       Manager instance.
  * @param timestamp  Target timestamp in microseconds since epoch.
  * @param index      Vector index to query.
@@ -172,12 +152,7 @@ int tt_list_versions(const GV_TimeTravelManager *mgr, GV_VersionEntry *out,
                          size_t max_count);
 
 /**
- * @brief Run garbage collection on the change log.
- *
- * Removes the oldest change records when version count exceeds max_versions
- * or storage exceeds max_storage_mb. Always keeps at least gc_keep_count
- * recent versions.
- *
+ * @brief Drop the oldest change records past max_versions or max_storage_mb, keeping gc_keep_count.
  * @param mgr Manager instance.
  * @return Number of versions removed, or -1 on error.
  */
@@ -206,4 +181,4 @@ GV_TimeTravelManager *tt_load(const char *path);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_TIMETRAVEL_H */
+#endif

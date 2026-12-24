@@ -12,13 +12,9 @@ extern "C" {
 
 /**
  * @file raft_log.h
- * @brief Crash-safe on-disk persistence for a Raft node's log + vote.
- *
- * Raft requires currentTerm, votedFor and the log to survive a restart (else a
- * node can double-vote or lose committed entries). This is an append-only file
- * of CRC32-protected META / ENTRY / TRUNC / COMMIT / SNAP records, fsync'd before
- * any write is acknowledged, that backs the raft_create() durability callbacks.
- * On open it replays the records, then rewrites the file in compacted form.
+ * @brief Append-only file holding a Raft node's log and vote, for the raft_create() durability callbacks.
+ * Its META / ENTRY / TRUNC / COMMIT / SNAP records carry a CRC32 and are fsync'd before a write is
+ * acknowledged. Opening replays them, then rewrites the file in compacted form.
  */
 
 typedef struct GV_RaftLog GV_RaftLog;
@@ -72,4 +68,4 @@ void raft_log_release_entries(GV_RaftLog *log);
 }
 #endif
 
-#endif /* GIGAVECTOR_RAFT_LOG_H */
+#endif

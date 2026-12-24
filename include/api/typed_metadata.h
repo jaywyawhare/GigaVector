@@ -12,9 +12,6 @@ extern "C" {
 /**
  * @file typed_metadata.h
  * @brief Typed metadata support for GigaVector.
- *
- * This module provides typed metadata values beyond simple string key-value pairs.
- * Supported types include: null, string, int64, float64, bool, arrays, and objects.
  */
 
 /**
@@ -338,4 +335,4 @@ const char *typed_type_name(GV_MetaType type);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_TYPED_METADATA_H */
+#endif

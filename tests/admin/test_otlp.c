@@ -1,13 +1,6 @@
 /**
  * @file test_otlp.c
- * @brief Tests for the OTLP exporter.
- *
- * Verifies that the JSON payload builders produce well-formed OTLP JSON
- * containing the required fields (resourceSpans, scopeSpans, traceId for
- * traces; resourceMetrics, scopeMetrics for metrics).
- *
- * HTTP delivery is exercised but expected to fail (no live collector) so
- * we only check that the function returns a defined code and does not crash.
+ * @brief Tests for the OTLP exporter; delivery is expected to fail, as no collector runs.
  */
 
 #include <stdio.h>

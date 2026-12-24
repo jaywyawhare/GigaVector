@@ -10,11 +10,9 @@ extern "C" {
 
 /**
  * @file raft.h
- * @brief Raft consensus core: elections with PreVote, log replication, chunked InstallSnapshot.
- *
- * Transport-agnostic: driven by raft_tick() (clock) and raft_step() (an
- * incoming message), it emits messages through the caller's send callback.
- * Log indices are 1-based; index 0 is the empty sentinel.
+ * @brief Raft core: elections with PreVote, log replication, chunked InstallSnapshot.
+ * Transport-agnostic: driven by raft_tick() and raft_step(), it sends through a callback.
+ * Log indices are 1-based; 0 means none.
  */
 
 typedef enum {
@@ -42,10 +40,8 @@ typedef struct {
 } GV_RaftEntry;
 
 /**
- * A Raft RPC message. AppendEntries carries a (possibly empty) run of entries
- * and InstallSnapshot carries one snapshot chunk; the pointer is
- * borrowed for the duration of the send/step call - a transport that queues the
- * message must deep-copy the entries of both message types.
+ * A Raft RPC message: AppendEntries carries a possibly empty run of entries, InstallSnapshot one chunk.
+ * The entries are borrowed for the send/step call; a transport that queues a message must deep-copy them.
  */
 typedef struct {
     GV_RaftMsgType type;
@@ -68,21 +64,13 @@ typedef struct {
 } GV_RaftMsg;
 
 /**
- * Callbacks into the host environment.
- * - send:        deliver @p msg to node @p to (transport owns copying if it queues).
- * - apply:       a committed entry at @p index is ready to apply to the state machine.
- * - persist:     currentTerm/votedFor changed and should be made durable (may be NULL).
- * - persist_log: a log entry was appended at 1-based @p index and must be made
- *                durable BEFORE the append is acknowledged (may be NULL). Return
- *                0 on success, non-zero on a durable-write failure: the append is
- *                then rolled back and NOT acknowledged/committed, so a committed
- *                entry is never lost. On startup, replay the durable log via
- *                raft_restore() before the first tick.
- * - truncate_log:conflicting tail entries after 1-based @p keep_upto must be
- *                deleted from the durable store (may be NULL). Return 0 on
- *                success, non-zero on failure (the AppendEntries is then rejected).
- *
- * With persist_log/truncate_log NULL the log lives in memory only.
+ * Callbacks into the host; any but send may be NULL, and without persist_log/truncate_log the log is in memory only.
+ * - send:         deliver @p msg to node @p to; copy it to queue it.
+ * - apply:        the entry at @p index is committed.
+ * - persist:      make currentTerm/votedFor durable.
+ * - persist_log:  make the entry at 1-based @p index durable BEFORE the append is acknowledged. Non-zero
+ *                 rolls the append back, unacknowledged.
+ * - truncate_log: durably delete the entries after 1-based @p keep_upto. Non-zero rejects the AppendEntries.
  * ctx must stay right after persist for positional initializers.
  */
 typedef struct {
@@ -129,19 +117,10 @@ GV_Raft *raft_create(int id, const int *peers, size_t n_peers,
                      const GV_RaftConfig *cfg, const GV_RaftCallbacks *cb);
 
 /**
- * @brief Restore durable state into a freshly-created node on startup.
- *
- * Reloads the persisted currentTerm/votedFor and replays the durable log
- * (entries in ascending index order). Call this once, after raft_create() and
- * before the first raft_tick()/raft_step(). Replayed entries are NOT re-emitted
- * to persist_log (they are already durable).
- *
- * @p commit_index is the last index the host knows was committed (0 if unknown).
- * Entries up to it are re-applied through the apply callback. On a multi-node
- * restart pass 0 or the persisted commit index: the log may carry an
- * uncommitted tail, and the leader re-advances commitment.
- *
- * Returns 0 on success, -1 on error.
+ * @brief Reload term, vote and the durable log; call once, after raft_create() and before any tick or step.
+ * The entries are in ascending order and are not passed to persist_log again. Entries up to @p commit_index
+ * are applied again; pass 0 when unknown, since the log may end in an uncommitted tail.
+ * @return 0 on success, -1 on error.
  */
 int raft_restore(GV_Raft *r, uint64_t current_term, int voted_for,
                  uint64_t commit_index, const GV_RaftEntry *entries,
@@ -206,4 +185,4 @@ void raft_destroy(GV_Raft *r);
 }
 #endif
 
-#endif /* GIGAVECTOR_RAFT_H */
+#endif

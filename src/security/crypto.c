@@ -406,7 +406,7 @@ done:
     EVP_CIPHER_CTX_free(c);
     return rc;
 }
-#endif /* GV_HAVE_OPENSSL */
+#endif
 
 /** @brief Encrypt-then-MAC tag of @p len bytes of IV and ciphertext. */
 static void cbc_mac(const GV_CryptoKey *key, const unsigned char *data, size_t len,

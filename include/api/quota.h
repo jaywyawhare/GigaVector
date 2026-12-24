@@ -81,11 +81,8 @@ int gv_quota_get(const GV_QuotaManager *mgr, const char *tenant_id, GV_QuotaConf
 int gv_quota_remove(GV_QuotaManager *mgr, const char *tenant_id);
 
 /**
- * @brief Advisory capacity check: counts outstanding reservations but reserves nothing.
- *
- * Two concurrent callers can both be admitted; use gv_quota_reserve_insert()
- * when the answer must be binding.
- *
+ * @brief Advisory capacity check that reserves nothing: two callers can both be admitted.
+ * Use gv_quota_reserve_insert() when the answer must be binding.
  * @param mgr Quota manager; must be non-NULL.
  * @param tenant_id Tenant identifier; must be non-NULL.
  * @param vector_count Number of vectors to insert.
@@ -94,16 +91,8 @@ int gv_quota_remove(GV_QuotaManager *mgr, const char *tenant_id);
 GV_QuotaResult gv_quota_check_insert(GV_QuotaManager *mgr, const char *tenant_id, size_t vector_count);
 
 /**
- * @brief Atomically check AND reserve capacity for @p vector_count vectors.
- *
- * This is the enforcing path. The check and the reservation happen under one
- * acquisition of the manager lock, so concurrent callers cannot both be
- * admitted against the same usage snapshot.
- *
- * Every successful reservation must be matched by exactly one
- * gv_quota_commit_insert() (the insert landed) or gv_quota_release_insert()
- * (it did not), or the reserved capacity leaks for the tenant's lifetime.
- *
+ * @brief Atomically check and reserve capacity for @p vector_count vectors.
+ * Match every success with exactly one gv_quota_commit_insert() or gv_quota_release_insert(), or the capacity leaks.
  * @return GV_QUOTA_OK when reserved, GV_QUOTA_EXCEEDED / GV_QUOTA_THROTTLED
  *         when refused (nothing is reserved in that case).
  */

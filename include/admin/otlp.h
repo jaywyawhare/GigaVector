@@ -12,21 +12,12 @@ extern "C" {
 
 /**
  * @file otlp.h
- * @brief OpenTelemetry Protocol (OTLP) export for GigaVector.
- *
- * Provides lightweight OTLP/HTTP JSON export for traces and metrics.
- * HTTP delivery requires libcurl (compiled in when HAVE_CURL is defined).
+ * @brief OTLP/HTTP JSON export of traces and metrics; delivery needs libcurl (HAVE_CURL).
  */
 
 struct GV_Database;
 
-/**
- * @brief OTLP exporter configuration.
- *
- * Embed this in GV_Database (or pass directly to the export functions).
- * @p endpoint is the OTLP/HTTP endpoint accepting JSON payloads
- * (e.g., "http://localhost:4318/v1/traces").
- */
+/** @brief OTLP exporter configuration; @p endpoint is e.g. "http://localhost:4318/v1/traces". */
 typedef struct {
     char endpoint[256]; /**< OTLP traces endpoint URL. */
     char metrics_endpoint[256]; /**< OTLP metrics endpoint URL. */
@@ -34,23 +25,14 @@ typedef struct {
 } GV_OtlpConfig;
 
 /**
- * @brief Build an OTLP/HTTP JSON payload from a completed query trace.
- *
- * Produces a JSON string conforming to the OTLP protobuf-JSON mapping for
- * ExportTraceServiceRequest.  The caller is responsible for freeing the
- * returned string with gv_free().
- *
+ * @brief Build the JSON form of ExportTraceServiceRequest from a completed trace.
  * @param trace Completed trace (trace_end() must have been called).
  * @return Heap-allocated JSON string, or NULL on allocation failure.
  */
 char *otlp_build_trace_json(const GV_QueryTrace *trace);
 
 /**
- * @brief Build an OTLP/HTTP JSON payload for database metrics.
- *
- * Produces a JSON string conforming to the OTLP protobuf-JSON mapping for
- * ExportMetricsServiceRequest, containing counters and latency histograms.
- *
+ * @brief Build the JSON form of ExportMetricsServiceRequest: counters and latency histograms.
  * @param db Database to sample metrics from.
  * @return Heap-allocated JSON string (caller frees with gv_free()), or NULL on allocation failure.
  */
@@ -79,11 +61,7 @@ int otlp_export_trace(const GV_OtlpConfig *config, const GV_QueryTrace *trace);
 int otlp_export_metrics(const GV_OtlpConfig *config, const struct GV_Database *db);
 
 /**
- * @brief Configure the OTLP traces endpoint on a database.
- *
- * Sets config.endpoint and config.enabled = 1 when @p endpoint is non-NULL
- * and non-empty; sets config.enabled = 0 when @p endpoint is NULL or empty.
- *
+ * @brief Set the OTLP traces endpoint and enable the export, or disable it with NULL or "".
  * @param db       Database to configure.
  * @param endpoint OTLP traces endpoint URL, or NULL/empty to disable.
  */
@@ -101,4 +79,4 @@ int gv_db_otlp_flush(struct GV_Database *db);
 }
 #endif
 
-#endif /* GIGAVECTOR_GV_OTLP_H */
+#endif

@@ -278,9 +278,7 @@ static int rest_range_run(const GV_Database *db, const RestKnn *q, float radius,
 
 /**
  * @brief Run one k-NN (@p radius NULL) or range search and answer with its hits.
- *
- * Ids are looked up after the search; when a compaction renumbered the rows in
- * between, the search runs again rather than answer with another row's id.
+ * Runs again when a compaction renumbered the rows before their ids were read.
  */
 static GV_HttpResponse *rest_search_answer(const GV_HandlerContext *ctx, const RestKnn *q, const float *radius,
                                            double autocut) {
