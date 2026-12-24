@@ -1,38 +1,32 @@
 /**
  * @file grpc.c
- * @brief High-performance binary protocol server (gRPC-style) for GigaVector.
+ * @brief Binary RPC server and client over POSIX sockets.
  *
- * Pure C socket implementation using POSIX sockets and pthreads.
  * Wire format: [4-byte big-endian length][1-byte type][4-byte request_id][payload]
- * No external gRPC dependency required.
  */
 
 #include "api/grpc.h"
+#include "admin/tracing.h"
 #include "api/server.h"
 #include "core/memory.h"
 #include "core/utils.h"
 #include "storage/database.h"
 #include "storage/db_index_ops.h"
+#include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
+#define GV_GRPC_DEFAULT_REQUEST_TIMEOUT_MS 30000u
+#define GV_GRPC_DEFAULT_PREAUTH_BYTES      4096u
+
+/** @brief @p base + @p n * @p elem, or SIZE_MAX on overflow. */
 static inline size_t gv_wire_span(size_t base, size_t n, size_t elem) {
     size_t prod, total;
     if (__builtin_mul_overflow(n, elem, &prod)) return SIZE_MAX;
     if (__builtin_add_overflow(base, prod, &total)) return SIZE_MAX;
     return total;
 }
-
-#ifdef _WIN32
-#include <math.h>
-#include <stdlib.h>
-#include <string.h>
-
-struct GV_GrpcServer {
-    GV_Database *db;
-    GV_GrpcConfig config;
-    int running;
-    GV_GrpcStats stats;
-};
 
 static const GV_GrpcConfig DEFAULT_GRPC_CONFIG = {
     .port = 50051,
@@ -46,8 +40,8 @@ static const GV_GrpcConfig DEFAULT_GRPC_CONFIG = {
     .idle_timeout_ms = 60000,
     .auth_timeout_ms = 10000,
     .read_only = 0,
-    .request_timeout_ms = 30000,
-    .max_preauth_message_bytes = 4096
+    .request_timeout_ms = GV_GRPC_DEFAULT_REQUEST_TIMEOUT_MS,
+    .max_preauth_message_bytes = GV_GRPC_DEFAULT_PREAUTH_BYTES
 };
 
 static void write_float_be(uint8_t *buf, float val) {
@@ -63,10 +57,134 @@ static float read_float_be(const uint8_t *buf) {
     return val;
 }
 
+/** @brief Decode @p n big-endian floats; -1 if any is NaN or infinite. */
+static int grpc_read_floats(const uint8_t *src, size_t n, float *dst) {
+    for (size_t i = 0; i < n; i++) {
+        float f = read_float_be(src + i * 4);
+        if (!isfinite(f)) return -1;
+        dst[i] = f;
+    }
+    return 0;
+}
+
 void grpc_config_init(GV_GrpcConfig *config) {
     if (!config) return;
     *config = DEFAULT_GRPC_CONFIG;
 }
+
+const char *grpc_error_string(int error) {
+    switch (error) {
+        case GV_GRPC_OK:            return "Success";
+        case GV_GRPC_ERROR_NULL:    return "Null pointer argument";
+        case GV_GRPC_ERROR_CONFIG:  return "Invalid configuration";
+        case GV_GRPC_ERROR_RUNNING: return "Server is already running";
+        case GV_GRPC_ERROR_NOT_RUNNING: return "Server is not running";
+        case GV_GRPC_ERROR_START:   return "Failed to start server";
+        case GV_GRPC_ERROR_MEMORY:  return "Memory allocation failed";
+        case GV_GRPC_ERROR_BIND:    return "Failed to bind to address/port";
+        default:                    return "Unknown error";
+    }
+}
+
+int grpc_encode_search_request(const float *query, size_t dimension, size_t k,
+                                   int distance_type, uint8_t *buf, size_t buf_size,
+                                   size_t *out_len) {
+    if (!query || !buf || !out_len) return GV_GRPC_ERROR_NULL;
+    if (dimension > UINT32_MAX || k > UINT32_MAX) return GV_GRPC_ERROR_CONFIG;
+
+    size_t needed = gv_wire_span(12, dimension, sizeof(float));
+    if (needed == SIZE_MAX || buf_size < needed) return GV_GRPC_ERROR_CONFIG;
+
+    gv_put_u32_be(buf, (uint32_t)dimension);
+    gv_put_u32_be(buf + 4, (uint32_t)k);
+    gv_put_u32_be(buf + 8, (uint32_t)distance_type);
+
+    for (size_t i = 0; i < dimension; i++) {
+        write_float_be(buf + 12 + i * 4, query[i]);
+    }
+
+    *out_len = needed;
+    return GV_GRPC_OK;
+}
+
+int grpc_decode_search_request(const uint8_t *buf, size_t len,
+                                   float **query, size_t *dimension,
+                                   size_t *k, int *distance_type) {
+    if (!buf || !query || !dimension || !k || !distance_type) return GV_GRPC_ERROR_NULL;
+
+    if (len < 12) return GV_GRPC_ERROR_CONFIG;
+
+    *dimension = (size_t)gv_get_u32_be(buf);
+    *k = (size_t)gv_get_u32_be(buf + 4);
+    *distance_type = (int)gv_get_u32_be(buf + 8);
+
+    size_t expected = gv_wire_span(12, *dimension, sizeof(float));
+    if (*dimension == 0 || len < expected) return GV_GRPC_ERROR_CONFIG;
+
+    *query = gv_alloc((*dimension) * sizeof(float));
+    if (!*query) return GV_GRPC_ERROR_MEMORY;
+
+    if (grpc_read_floats(buf + 12, *dimension, *query) != 0) {
+        gv_free(*query);
+        *query = NULL;
+        return GV_GRPC_ERROR_CONFIG;
+    }
+
+    return GV_GRPC_OK;
+}
+
+int grpc_encode_add_request(const float *data, size_t dimension,
+                                uint8_t *buf, size_t buf_size, size_t *out_len) {
+    if (!data || !buf || !out_len) return GV_GRPC_ERROR_NULL;
+    if (dimension > UINT32_MAX) return GV_GRPC_ERROR_CONFIG;
+
+    size_t needed = gv_wire_span(4, dimension, sizeof(float));
+    if (needed == SIZE_MAX || buf_size < needed) return GV_GRPC_ERROR_CONFIG;
+
+    gv_put_u32_be(buf, (uint32_t)dimension);
+    for (size_t i = 0; i < dimension; i++) {
+        write_float_be(buf + 4 + i * 4, data[i]);
+    }
+
+    *out_len = needed;
+    return GV_GRPC_OK;
+}
+
+int grpc_encode_ivfdisk_train_request(const float *data, size_t count, size_t dimension,
+                                      uint8_t *buf, size_t buf_size, size_t *out_len) {
+    if (!data || !buf || !out_len || count == 0 || dimension == 0) return GV_GRPC_ERROR_NULL;
+    if (count > UINT32_MAX || dimension > UINT32_MAX) return GV_GRPC_ERROR_CONFIG;
+
+    size_t total;
+    if (__builtin_mul_overflow(count, dimension, &total)) return GV_GRPC_ERROR_CONFIG;
+    size_t needed = gv_wire_span(8, total, sizeof(float));
+    if (needed == SIZE_MAX || buf_size < needed) return GV_GRPC_ERROR_CONFIG;
+
+    gv_put_u32_be(buf, (uint32_t)count);
+    gv_put_u32_be(buf + 4, (uint32_t)dimension);
+    for (size_t i = 0; i < total; i++) {
+        write_float_be(buf + 8 + i * 4, data[i]);
+    }
+    *out_len = needed;
+    return GV_GRPC_OK;
+}
+
+void grpc_search_response_free(GV_GrpcSearchResponse *resp) {
+    if (!resp) return;
+    gv_free(resp->indices);
+    gv_free(resp->distances);
+    resp->indices = NULL;
+    resp->distances = NULL;
+    resp->count = 0;
+}
+
+#ifdef _WIN32
+struct GV_GrpcServer {
+    GV_Database *db;
+    GV_GrpcConfig config;
+    int running;
+    GV_GrpcStats stats;
+};
 
 GV_GrpcServer *grpc_create(GV_Database *db, const GV_GrpcConfig *config) {
     GV_GrpcServer *server;
@@ -82,6 +200,11 @@ GV_GrpcServer *grpc_create(GV_Database *db, const GV_GrpcConfig *config) {
     if (server->config.thread_pool_size == 0) server->config.thread_pool_size = 4;
     if (!server->config.data_dir) server->config.data_dir = GV_GRPC_DEFAULT_DATA_DIR;
     return server;
+}
+
+int grpc_set_admin_key(GV_GrpcServer *server, const char *key) {
+    (void)key;
+    return server ? 0 : -1;
 }
 
 int grpc_start(GV_GrpcServer *server) {
@@ -110,90 +233,6 @@ int grpc_is_running(const GV_GrpcServer *server) {
 int grpc_get_stats(const GV_GrpcServer *server, GV_GrpcStats *stats) {
     if (!server || !stats) return GV_GRPC_ERROR_NULL;
     *stats = server->stats;
-    return GV_GRPC_OK;
-}
-
-const char *grpc_error_string(int error) {
-    switch (error) {
-        case GV_GRPC_OK:            return "Success";
-        case GV_GRPC_ERROR_NULL:    return "Null pointer argument";
-        case GV_GRPC_ERROR_CONFIG:  return "Invalid configuration";
-        case GV_GRPC_ERROR_RUNNING: return "Server is already running";
-        case GV_GRPC_ERROR_NOT_RUNNING: return "Server is not running";
-        case GV_GRPC_ERROR_START:   return "Failed to start server";
-        case GV_GRPC_ERROR_MEMORY:  return "Memory allocation failed";
-        case GV_GRPC_ERROR_BIND:    return "Failed to bind to address/port";
-        default:                    return "Unknown error";
-    }
-}
-
-int grpc_encode_search_request(const float *query, size_t dimension, size_t k,
-                               int distance_type, uint8_t *buf, size_t buf_size, size_t *out_len) {
-    size_t needed;
-    if (!query || !buf || !out_len) return GV_GRPC_ERROR_NULL;
-    needed = gv_wire_span(12, dimension, sizeof(float));
-    if (dimension > UINT32_MAX || k > UINT32_MAX || needed == SIZE_MAX || buf_size < needed) {
-        return GV_GRPC_ERROR_CONFIG;
-    }
-    gv_put_u32_be(buf, (uint32_t)dimension);
-    gv_put_u32_be(buf + 4, (uint32_t)k);
-    gv_put_u32_be(buf + 8, (uint32_t)distance_type);
-    for (size_t i = 0; i < dimension; i++) write_float_be(buf + 12 + i * 4, query[i]);
-    *out_len = needed;
-    return GV_GRPC_OK;
-}
-
-int grpc_decode_search_request(const uint8_t *buf, size_t len,
-                               float **query, size_t *dimension, size_t *k, int *distance_type) {
-    if (!buf || !query || !dimension || !k || !distance_type) return GV_GRPC_ERROR_NULL;
-    if (len < 12) return GV_GRPC_ERROR_CONFIG;
-    *dimension = (size_t)gv_get_u32_be(buf);
-    *k = (size_t)gv_get_u32_be(buf + 4);
-    *distance_type = (int)gv_get_u32_be(buf + 8);
-    if (*dimension == 0 || len < gv_wire_span(12, *dimension, sizeof(float))) return GV_GRPC_ERROR_CONFIG;
-    *query = gv_alloc((*dimension) * sizeof(float));
-    if (!*query) return GV_GRPC_ERROR_MEMORY;
-    for (size_t i = 0; i < *dimension; i++) {
-        (*query)[i] = read_float_be(buf + 12 + i * 4);
-        if (!isfinite((*query)[i])) {
-            gv_free(*query);
-            *query = NULL;
-            return GV_GRPC_ERROR_CONFIG;
-        }
-    }
-    return GV_GRPC_OK;
-}
-
-int grpc_encode_add_request(const float *data, size_t dimension,
-                            uint8_t *buf, size_t buf_size, size_t *out_len) {
-    size_t needed;
-    if (!data || !buf || !out_len) return GV_GRPC_ERROR_NULL;
-    needed = gv_wire_span(4, dimension, sizeof(float));
-    if (dimension > UINT32_MAX || needed == SIZE_MAX || buf_size < needed) return GV_GRPC_ERROR_CONFIG;
-    gv_put_u32_be(buf, (uint32_t)dimension);
-    for (size_t i = 0; i < dimension; i++) write_float_be(buf + 4 + i * 4, data[i]);
-    *out_len = needed;
-    return GV_GRPC_OK;
-}
-
-int grpc_encode_ivfdisk_train_request(const float *data, size_t count, size_t dimension,
-                                      uint8_t *buf, size_t buf_size, size_t *out_len) {
-    if (!data || !buf || !out_len || count == 0 || dimension == 0) return GV_GRPC_ERROR_NULL;
-
-    size_t total;
-    if (count > UINT32_MAX || dimension > UINT32_MAX ||
-        __builtin_mul_overflow(count, dimension, &total)) {
-        return GV_GRPC_ERROR_CONFIG;
-    }
-    size_t needed = gv_wire_span(8, total, sizeof(float));
-    if (needed == SIZE_MAX || buf_size < needed) return GV_GRPC_ERROR_CONFIG;
-
-    gv_put_u32_be(buf, (uint32_t)count);
-    gv_put_u32_be(buf + 4, (uint32_t)dimension);
-    for (size_t i = 0; i < total; i++) {
-        write_float_be(buf + 8 + i * 4, data[i]);
-    }
-    *out_len = needed;
     return GV_GRPC_OK;
 }
 
@@ -230,15 +269,6 @@ int grpc_client_search(const char *host, uint16_t port,
     (void)out;
     (void)timeout_ms;
     return -1;
-}
-
-void grpc_search_response_free(GV_GrpcSearchResponse *resp) {
-    if (!resp) return;
-    gv_free(resp->indices);
-    gv_free(resp->distances);
-    resp->indices = NULL;
-    resp->distances = NULL;
-    resp->count = 0;
 }
 
 int grpc_decode_frame(const uint8_t *data, size_t len, size_t max_bytes, GV_GrpcMessage *msg) {
@@ -279,8 +309,6 @@ int grpc_fuzz_dispatch_message(GV_GrpcServer *server, int response_fd,
 
 #else  /* POSIX implementation below */
 
-#include <stdlib.h>
-#include <string.h>
 #include <stdio.h>
 #include <errno.h>
 #include <unistd.h>
@@ -302,7 +330,6 @@ int grpc_fuzz_dispatch_message(GV_GrpcServer *server, int response_fd,
 #include "api/api_policy.h"
 #include <poll.h>
 #include <fcntl.h>
-#include <math.h>
 
 #define GV_GRPC_ARENA_SEED_BYTES 256u
 
@@ -310,50 +337,12 @@ static _Thread_local int gv_grpc_payload_on_heap;
 
 static void grpc_wire_message_release(GV_GrpcMessage *msg);
 
-#if defined(__STDC_NO_ATOMICS__)
-#  if defined(__GNUC__) || defined(__clang__)
-#    define GV_ATOMIC_INC(ptr)   do { __sync_fetch_and_add((ptr), 1); } while (0)
-#    define GV_ATOMIC_DEC(ptr)   do { __sync_fetch_and_sub((ptr), 1); } while (0)
-#    define GV_ATOMIC_ADD(ptr,v) do { __sync_fetch_and_add((ptr), (v)); } while (0)
-#    define GV_ATOMIC_LOAD(ptr)  __sync_fetch_and_add((ptr), 0)
-#  elif defined(_MSC_VER)
-#    include <intrin.h>
-#    define GV_ATOMIC_INC(ptr)   _InterlockedIncrement64((__int64 volatile *)(ptr))
-#    define GV_ATOMIC_DEC(ptr)   _InterlockedDecrement64((__int64 volatile *)(ptr))
-#    define GV_ATOMIC_ADD(ptr,v) _InterlockedExchangeAdd64((__int64 volatile *)(ptr), (v))
-#    define GV_ATOMIC_LOAD(ptr)  _InterlockedExchangeAdd64((__int64 volatile *)(ptr), 0)
-#  else
-#    error "No 64-bit atomic operations available for this compiler"
-#  endif
-#else
 #include <stdatomic.h>
 #define GV_ATOMIC_INC(ptr)   atomic_fetch_add((_Atomic uint64_t *)(ptr), 1)
 #define GV_ATOMIC_DEC(ptr)   atomic_fetch_sub((_Atomic uint64_t *)(ptr), 1)
 #define GV_ATOMIC_ADD(ptr,v) atomic_fetch_add((_Atomic uint64_t *)(ptr), (v))
 #define GV_ATOMIC_LOAD(ptr)  atomic_load((_Atomic uint64_t *)(ptr))
-#endif
 
-static uint64_t grpc_now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
-}
-
-static void write_float_be(uint8_t *buf, float val) {
-    uint32_t bits;
-    memcpy(&bits, &val, sizeof(bits));
-    gv_put_u32_be(buf, bits);
-}
-
-static float read_float_be(const uint8_t *buf) {
-    uint32_t bits = gv_get_u32_be(buf);
-    float val;
-    memcpy(&val, &bits, sizeof(val));
-    return val;
-}
-
-#define GV_GRPC_DEFAULT_REQUEST_TIMEOUT_MS 30000u
-#define GV_GRPC_DEFAULT_PREAUTH_BYTES      4096u
 #define GV_GRPC_POLL_MAX_MS                1000
 #define GV_GRPC_WRITE_SLICE_MS             100
 
@@ -427,7 +416,6 @@ struct GV_GrpcServer {
     uint64_t errors;
     uint64_t total_latency_us;
     uint64_t latency_samples;
-    pthread_mutex_t stats_mutex;
 };
 
 #define GV_GRPC_MAX_SEARCH_K 65536u
@@ -460,57 +448,8 @@ static int grpc_validate_batch_result_count(uint32_t qcount, uint32_t k, size_t 
     return 0;
 }
 
-static const GV_GrpcConfig DEFAULT_GRPC_CONFIG = {
-    .port = 50051,
-    .bind_address = "0.0.0.0",
-    .max_connections = 256,
-    .max_message_bytes = 16777216,
-    .thread_pool_size = 4,
-    .enable_compression = 0,
-    .auth_token = NULL,
-    .data_dir = GV_GRPC_DEFAULT_DATA_DIR,
-    .idle_timeout_ms = 60000,
-    .auth_timeout_ms = 10000,
-    .read_only = 0,
-    .request_timeout_ms = GV_GRPC_DEFAULT_REQUEST_TIMEOUT_MS,
-    .max_preauth_message_bytes = GV_GRPC_DEFAULT_PREAUTH_BYTES
-};
-
 #define GV_GRPC_MAX_BATCH_COUNT     16777216u
 #define GV_GRPC_MAX_DIMENSION       65536u
-
-void grpc_config_init(GV_GrpcConfig *config) {
-    if (!config) return;
-    *config = DEFAULT_GRPC_CONFIG;
-}
-
-const char *grpc_error_string(int error) {
-    switch (error) {
-        case GV_GRPC_OK:            return "Success";
-        case GV_GRPC_ERROR_NULL:    return "Null pointer argument";
-        case GV_GRPC_ERROR_CONFIG:  return "Invalid configuration";
-        case GV_GRPC_ERROR_RUNNING: return "Server is already running";
-        case GV_GRPC_ERROR_NOT_RUNNING: return "Server is not running";
-        case GV_GRPC_ERROR_START:   return "Failed to start server";
-        case GV_GRPC_ERROR_MEMORY:  return "Memory allocation failed";
-        case GV_GRPC_ERROR_BIND:    return "Failed to bind to address/port";
-        default:                    return "Unknown error";
-    }
-}
-
-/**
- * @brief Read exactly @p len bytes from a blocking @p fd (client side).
- * @return 0 on success, -1 on error or EOF.
- */
-static int recv_exact(int fd, uint8_t *buf, size_t len) {
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = recv(fd, buf + total, len - total, 0);
-        if (n <= 0) return -1;
-        total += (size_t)n;
-    }
-    return 0;
-}
 
 /**
  * @brief Read a complete framed message from a blocking client socket.
@@ -521,14 +460,14 @@ static int recv_exact(int fd, uint8_t *buf, size_t len) {
 static int recv_message(int fd, GV_GrpcMessage *msg, size_t max_bytes) {
     gv_grpc_payload_on_heap = 0;
     uint8_t header[4];
-    if (recv_exact(fd, header, 4) != 0) return -1;
+    if (gv_net_read_all(fd, header, 4) != 0) return -1;
 
     msg->length = gv_get_u32_be(header);
     if (msg->length < 5) return -1;
     if (msg->length > max_bytes) return -1;
 
     uint8_t meta[5];
-    if (recv_exact(fd, meta, 5) != 0) return -1;
+    if (gv_net_read_all(fd, meta, 5) != 0) return -1;
 
     msg->msg_type = meta[0];
     msg->request_id = gv_get_u32_be(meta + 1);
@@ -538,7 +477,7 @@ static int recv_message(int fd, GV_GrpcMessage *msg, size_t max_bytes) {
         msg->payload = (uint8_t *)gv_tls_alloc_or_heap(
             msg->payload_len, 1, &gv_grpc_payload_on_heap);
         if (!msg->payload) return -1;
-        if (recv_exact(fd, msg->payload, msg->payload_len) != 0) {
+        if (gv_net_read_all(fd, msg->payload, msg->payload_len) != 0) {
             grpc_wire_message_release(msg);
             return -1;
         }
@@ -589,7 +528,7 @@ static int io_write_all(GV_GrpcIo *io, const uint8_t *buf, size_t len) {
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            uint64_t now = grpc_now_us();
+            uint64_t now = trace_get_time_us();
             if (io->deadline_us && now >= io->deadline_us) return -1;
             if (io->server && io->server->stop_requested) return -1;
             int slice = GV_GRPC_WRITE_SLICE_MS;
@@ -651,16 +590,6 @@ static void grpc_send_status(GV_GrpcIo *io, uint32_t request_id, int rc) {
     gv_put_u32_be(resp, (uint32_t)rc);
     send_message(io, GV_MSG_RESPONSE, request_id, resp, 4);
     if (rc != 0 && io->server) GV_ATOMIC_INC(&io->server->errors);
-}
-
-/** @brief Decode @p n big-endian floats; -1 if any is NaN or infinite. */
-static int grpc_read_floats(const uint8_t *src, size_t n, float *dst) {
-    for (size_t i = 0; i < n; i++) {
-        float f = read_float_be(src + i * 4);
-        if (!isfinite(f)) return -1;
-        dst[i] = f;
-    }
-    return 0;
 }
 
 /** @brief Width of a vector id on the wire for this request. */
@@ -755,12 +684,13 @@ static void handle_add_vector(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
 }
 
 /**
- * @brief Handle GV_MSG_SEARCH.
+ * @brief Handle GV_MSG_SEARCH, or GV_MSG_RANGE_SEARCH when @p range.
  *
  * Request payload: [4-byte dimension][4-byte k][4-byte distance_type][dimension * 4-byte floats]
+ *                  and for a range search [4-byte float radius]
  * Response payload: [4-byte count][for each: id (u32, or u64 with GV_MSG_FLAG_WIDE_IDS), 4-byte float distance]
  */
-static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
+static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg, int range) {
     GV_GrpcServer *server = io->server;
     if (msg->payload_len < 12) {
         grpc_fail(io, msg->request_id, "payload too short");
@@ -781,10 +711,10 @@ static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     }
     size_t search_k;
     if (grpc_validate_search_k(k, &search_k) != 0) {
-        grpc_fail(io, msg->request_id, "invalid k");
+        grpc_fail(io, msg->request_id, range ? "invalid max_results" : "invalid k");
         return;
     }
-    size_t expected = gv_wire_span(12, (size_t)dimension, sizeof(float));
+    size_t expected = gv_wire_span(range ? 12 + sizeof(float) : 12, (size_t)dimension, sizeof(float));
     if (msg->payload_len < expected) {
         grpc_fail(io, msg->request_id, "incomplete query data");
         return;
@@ -808,14 +738,19 @@ static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
             grpc_fail(io, msg->request_id, "out of memory");
             return;
         }
-        if (grpc_read_floats(msg->payload + 12, dimension, query) != 0) {
-            grpc_fail(io, msg->request_id, "query values must be finite");
+        float radius = range ? read_float_be(msg->payload + 12 + (size_t)dimension * 4) : 0.0f;
+        if (grpc_read_floats(msg->payload + 12, dimension, query) != 0 || !isfinite(radius) ||
+            radius < 0.0f) {
+            grpc_fail(io, msg->request_id, range ? "query and radius must be finite (radius >= 0)"
+                                                 : "query values must be finite");
             return;
         }
 
-        int found = db_search_ids(server->db, query, search_k, results, distance_type);
+        int found = range ? db_range_search_ids(server->db, query, radius, results, search_k,
+                                                distance_type)
+                          : db_search_ids(server->db, query, search_k, results, distance_type);
         if (found < 0) {
-            grpc_fail(io, msg->request_id, "search failed");
+            grpc_fail(io, msg->request_id, range ? "range search failed" : "search failed");
             return;
         }
         if (grpc_encode_hits(io, resp, results, (size_t)found) != 0) {
@@ -1129,78 +1064,6 @@ static void handle_compact(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
 }
 
 /**
- * @brief Handle GV_MSG_RANGE_SEARCH - radius search.
- * Request payload: [dim u32][max_results u32][distance u32][dim floats][radius float].
- * Response payload: same layout as SEARCH.
- */
-static void handle_range_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
-    GV_GrpcServer *server = io->server;
-    if (msg->payload_len < 12) {
-        grpc_fail(io, msg->request_id, "payload too short");
-        return;
-    }
-    uint32_t dimension = gv_get_u32_be(msg->payload);
-    uint32_t max_results = gv_get_u32_be(msg->payload + 4);
-    GV_DistanceType distance_type;
-    if (grpc_distance((int32_t)gv_get_u32_be(msg->payload + 8), &distance_type) != 0) {
-        grpc_fail(io, msg->request_id, "invalid distance type");
-        return;
-    }
-
-    if (!grpc_dimension_matches(server, dimension)) {
-        grpc_fail(io, msg->request_id, "dimension mismatch");
-        return;
-    }
-    size_t cap;
-    if (grpc_validate_search_k(max_results, &cap) != 0) {
-        grpc_fail(io, msg->request_id, "invalid max_results");
-        return;
-    }
-    size_t expected = gv_wire_span(12 + sizeof(float), (size_t)dimension, sizeof(float));
-    if (msg->payload_len < expected) {
-        grpc_fail(io, msg->request_id, "incomplete query data");
-        return;
-    }
-    if (api_policy_quota_query(server->policy, grpc_principal(io)) != GV_API_ALLOW) {
-        grpc_fail(io, msg->request_id, "quota exceeded");
-        return;
-    }
-
-    GV_WITH_ARENA(scratch, GV_GRPC_ARENA_SEED_BYTES) {
-        size_t resp_cap = 4 + cap * (grpc_id_width(io) + 4);
-        gv_arena_reserve(&scratch,
-                         (size_t)dimension * sizeof(float) +
-                         cap * sizeof(GV_SearchResult) + resp_cap + 128);
-        float *query = (float *)gv_arena_alloc(&scratch, (size_t)dimension * sizeof(float), sizeof(float));
-        GV_SearchResult *results = query ? (GV_SearchResult *)gv_arena_calloc(
-            &scratch, cap, sizeof(GV_SearchResult)) : NULL;
-        uint8_t *resp = results ? (uint8_t *)gv_arena_alloc(&scratch, resp_cap, 4) : NULL;
-        if (!resp) {
-            grpc_fail(io, msg->request_id, "out of memory");
-            return;
-        }
-        float radius = read_float_be(msg->payload + 12 + (size_t)dimension * 4);
-        if (grpc_read_floats(msg->payload + 12, dimension, query) != 0 || !isfinite(radius) ||
-            radius < 0.0f) {
-            grpc_fail(io, msg->request_id, "query and radius must be finite (radius >= 0)");
-            return;
-        }
-
-        int found = db_range_search_ids(server->db, query, radius, results, cap, distance_type);
-        if (found < 0) {
-            grpc_fail(io, msg->request_id, "range search failed");
-            return;
-        }
-        if (grpc_encode_hits(io, resp, results, (size_t)found) != 0) {
-            grpc_fail(io, msg->request_id, "vector id exceeds 32-bit wire range; use GV_MSG_FLAG_WIDE_IDS");
-            return;
-        }
-        send_message(io, GV_MSG_RESPONSE, msg->request_id, resp,
-                     4 + (size_t)found * (grpc_id_width(io) + 4));
-    }
-}
-
-/**
  * @brief Handle GV_MSG_SAVE.
  *
  * Request payload: (empty, or N-byte filepath string, confined to data_dir)
@@ -1329,7 +1192,7 @@ static void dispatch_message(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
             grpc_send_status(io, msg->request_id, 0);
             break;
         case GV_MSG_ADD_VECTOR:   handle_add_vector(io, msg); break;
-        case GV_MSG_SEARCH:       handle_search(io, msg); break;
+        case GV_MSG_SEARCH:       handle_search(io, msg, 0); break;
         case GV_MSG_DELETE:       handle_delete(io, msg); break;
         case GV_MSG_UPDATE:       handle_update(io, msg); break;
         case GV_MSG_GET:          handle_get(io, msg); break;
@@ -1339,7 +1202,7 @@ static void dispatch_message(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         case GV_MSG_HEALTH:       handle_health(io, msg); break;
         case GV_MSG_SAVE:         handle_save(io, msg); break;
         case GV_MSG_COMPACT:      handle_compact(io, msg); break;
-        case GV_MSG_RANGE_SEARCH: handle_range_search(io, msg); break;
+        case GV_MSG_RANGE_SEARCH: handle_search(io, msg, 1); break;
         case GV_MSG_IVFDISK_TRAIN: handle_ivfdisk_train(io, msg); break;
         default:
             grpc_fail(io, msg->request_id, "unknown message type");
@@ -1366,7 +1229,7 @@ static void conn_reset_frame(GV_GrpcServer *server, GV_GrpcConn *c) {
     c->msg_deadline_us = 0;
     uint32_t idle_ms = server->config.idle_timeout_ms ? server->config.idle_timeout_ms : 60000;
     uint32_t auth_ms = server->config.auth_timeout_ms ? server->config.auth_timeout_ms : 10000;
-    c->idle_deadline_us = grpc_now_us() + 1000ULL * (c->authenticated ? idle_ms : auth_ms);
+    c->idle_deadline_us = trace_get_time_us() + 1000ULL * (c->authenticated ? idle_ms : auth_ms);
 }
 
 static void wake_loop(GV_GrpcServer *server) {
@@ -1416,9 +1279,9 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
 
     uint32_t timeout_ms = server->config.request_timeout_ms ? server->config.request_timeout_ms
                                                             : GV_GRPC_DEFAULT_REQUEST_TIMEOUT_MS;
-    GV_GrpcIo io = {server, c->fd, c->tls, grpc_now_us() + 1000ULL * timeout_ms,
+    GV_GrpcIo io = {server, c->fd, c->tls, trace_get_time_us() + 1000ULL * timeout_ms,
                     c->authenticated ? &c->principal : NULL, 0};
-    uint64_t start_us = grpc_now_us();
+    uint64_t start_us = trace_get_time_us();
     GV_ATOMIC_INC(&server->total_requests);
     GV_ATOMIC_ADD(&server->bytes_received, 4 + msg.length);
 
@@ -1458,7 +1321,7 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
         dispatch_message(&io, &msg);
     }
 
-    GV_ATOMIC_ADD(&server->total_latency_us, grpc_now_us() - start_us);
+    GV_ATOMIC_ADD(&server->total_latency_us, trace_get_time_us() - start_us);
     GV_ATOMIC_INC(&server->latency_samples);
     conn_reset_frame(server, c);
     gv_tls_arena_reset();
@@ -1523,7 +1386,7 @@ static int conn_read_step(GV_GrpcServer *server, GV_GrpcConn *c) {
         if (c->msg_deadline_us == 0) {
             uint32_t t = server->config.request_timeout_ms ? server->config.request_timeout_ms
                                                            : GV_GRPC_DEFAULT_REQUEST_TIMEOUT_MS;
-            c->msg_deadline_us = grpc_now_us() + 1000ULL * t;
+            c->msg_deadline_us = trace_get_time_us() + 1000ULL * t;
         }
 
         if (c->hdr_got < 9) {
@@ -1623,7 +1486,7 @@ static void *loop_main(void *arg) {
             ret = next;
         }
 
-        uint64_t now = grpc_now_us();
+        uint64_t now = trace_get_time_us();
         int64_t timeout_ms = GV_GRPC_POLL_MAX_MS;
         size_t np = 0;
         pfds[np].fd = server->wake_pipe[0];
@@ -1768,11 +1631,6 @@ GV_GrpcServer *grpc_create(GV_Database *db, const GV_GrpcConfig *config) {
         gv_free(server);
         return NULL;
     }
-    if (pthread_mutex_init(&server->stats_mutex, NULL) != 0) {
-        api_policy_destroy(server->policy);
-        gv_free(server);
-        return NULL;
-    }
     return server;
 }
 
@@ -1851,6 +1709,12 @@ static void grpc_teardown(GV_GrpcServer *server) {
         tls_destroy(server->tls_ctx);
         server->tls_ctx = NULL;
     }
+}
+
+int grpc_set_admin_key(GV_GrpcServer *server, const char *key) {
+    if (!server) return -1;
+    api_policy_set_admin_key(server->policy, key);
+    return 0;
 }
 
 int grpc_start(GV_GrpcServer *server) {
@@ -1951,7 +1815,6 @@ void grpc_destroy(GV_GrpcServer *server) {
         grpc_stop(server);
     }
 
-    pthread_mutex_destroy(&server->stats_mutex);
     api_policy_destroy(server->policy);
     gv_free(server);
 }
@@ -1978,90 +1841,6 @@ int grpc_get_stats(const GV_GrpcServer *server, GV_GrpcStats *stats) {
         stats->avg_latency_us = 0.0;
     }
 
-    return GV_GRPC_OK;
-}
-
-
-int grpc_encode_search_request(const float *query, size_t dimension, size_t k,
-                                   int distance_type, uint8_t *buf, size_t buf_size,
-                                   size_t *out_len) {
-    if (!query || !buf || !out_len) return GV_GRPC_ERROR_NULL;
-    if (dimension > UINT32_MAX || k > UINT32_MAX) return GV_GRPC_ERROR_CONFIG;
-
-    size_t needed = gv_wire_span(12, dimension, sizeof(float));
-    if (needed == SIZE_MAX || buf_size < needed) return GV_GRPC_ERROR_CONFIG;
-
-    gv_put_u32_be(buf, (uint32_t)dimension);
-    gv_put_u32_be(buf + 4, (uint32_t)k);
-    gv_put_u32_be(buf + 8, (uint32_t)distance_type);
-
-    for (size_t i = 0; i < dimension; i++) {
-        write_float_be(buf + 12 + i * 4, query[i]);
-    }
-
-    *out_len = needed;
-    return GV_GRPC_OK;
-}
-
-int grpc_decode_search_request(const uint8_t *buf, size_t len,
-                                   float **query, size_t *dimension,
-                                   size_t *k, int *distance_type) {
-    if (!buf || !query || !dimension || !k || !distance_type) return GV_GRPC_ERROR_NULL;
-
-    if (len < 12) return GV_GRPC_ERROR_CONFIG;
-
-    *dimension = (size_t)gv_get_u32_be(buf);
-    *k = (size_t)gv_get_u32_be(buf + 4);
-    *distance_type = (int)gv_get_u32_be(buf + 8);
-
-    size_t expected = gv_wire_span(12, *dimension, sizeof(float));
-    if (*dimension == 0 || len < expected) return GV_GRPC_ERROR_CONFIG;
-
-    *query = gv_alloc((*dimension) * sizeof(float));
-    if (!*query) return GV_GRPC_ERROR_MEMORY;
-
-    if (grpc_read_floats(buf + 12, *dimension, *query) != 0) {
-        gv_free(*query);
-        *query = NULL;
-        return GV_GRPC_ERROR_CONFIG;
-    }
-
-    return GV_GRPC_OK;
-}
-
-int grpc_encode_add_request(const float *data, size_t dimension,
-                                uint8_t *buf, size_t buf_size, size_t *out_len) {
-    if (!data || !buf || !out_len) return GV_GRPC_ERROR_NULL;
-    if (dimension > UINT32_MAX) return GV_GRPC_ERROR_CONFIG;
-
-    size_t needed = gv_wire_span(4, dimension, sizeof(float));
-    if (needed == SIZE_MAX || buf_size < needed) return GV_GRPC_ERROR_CONFIG;
-
-    gv_put_u32_be(buf, (uint32_t)dimension);
-    for (size_t i = 0; i < dimension; i++) {
-        write_float_be(buf + 4 + i * 4, data[i]);
-    }
-
-    *out_len = needed;
-    return GV_GRPC_OK;
-}
-
-int grpc_encode_ivfdisk_train_request(const float *data, size_t count, size_t dimension,
-                                      uint8_t *buf, size_t buf_size, size_t *out_len) {
-    if (!data || !buf || !out_len || count == 0 || dimension == 0) return GV_GRPC_ERROR_NULL;
-    if (count > UINT32_MAX || dimension > UINT32_MAX) return GV_GRPC_ERROR_CONFIG;
-
-    size_t total;
-    if (__builtin_mul_overflow(count, dimension, &total)) return GV_GRPC_ERROR_CONFIG;
-    size_t needed = gv_wire_span(8, total, sizeof(float));
-    if (needed == SIZE_MAX || buf_size < needed) return GV_GRPC_ERROR_CONFIG;
-
-    gv_put_u32_be(buf, (uint32_t)count);
-    gv_put_u32_be(buf + 4, (uint32_t)dimension);
-    for (size_t i = 0; i < total; i++) {
-        write_float_be(buf + 8 + i * 4, data[i]);
-    }
-    *out_len = needed;
     return GV_GRPC_OK;
 }
 
@@ -2194,15 +1973,6 @@ int grpc_client_search(const char *host, uint16_t port,
                          uint32_t timeout_ms) {
     return grpc_client_search_auth(host, port, NULL, query, dimension, k, distance_type,
                                    out, timeout_ms);
-}
-
-void grpc_search_response_free(GV_GrpcSearchResponse *resp) {
-    if (!resp) return;
-    gv_free(resp->indices);
-    gv_free(resp->distances);
-    resp->indices = NULL;
-    resp->distances = NULL;
-    resp->count = 0;
 }
 
 int grpc_decode_frame(const uint8_t *data, size_t len, size_t max_bytes, GV_GrpcMessage *msg) {

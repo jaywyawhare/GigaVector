@@ -140,6 +140,9 @@ typedef struct {
     const char *content_type;          /**< Content-Type header. */
     const char *authorization;         /**< Authorization header. */
     const char *principal;             /**< Authenticated principal, NULL if none. */
+    const struct GV_ApiPrincipal *identity; /**< Authenticated credential, NULL if none. */
+    const char *param;                 /**< Decoded path parameter, set by the router. */
+    int url_is_path;                   /**< url is a decoded path: a '?' in it is not a query. */
 } GV_HttpRequest;
 
 /**
@@ -192,6 +195,37 @@ struct GV_GraphDB;
  */
 int server_set_graphs(GV_Server *server, struct GV_KnowledgeGraph *kg,
                       struct GV_GraphDB *graph);
+
+/**
+ * @brief Compact and checkpoint the served databases from a background thread.
+ *
+ * Every pass runs db_compact(), which works only past the database's deleted-row
+ * and log-size thresholds. Must be called before server_start().
+ *
+ * @param interval_sec Seconds between passes; 0 (the default) starts no thread.
+ */
+int server_set_maintenance(GV_Server *server, size_t interval_sec);
+
+/** Where a server keeps its collections, and how it maintains them. */
+typedef struct {
+    const char *dir;            /**< Directory of the collection files (copied, created when missing). */
+    size_t max_open;            /**< Collections open at once (0 -> 64). */
+    size_t wal_bytes;           /**< Log size that triggers a checkpoint (0 = the database's default). */
+    double deleted_ratio;       /**< Deleted share of rows that triggers a compaction (0 = the database's default). */
+} GV_ServerCollections;
+
+/** @brief Serve collections under /collections. Call before server_start(); 0 or -1. */
+int server_set_collections(GV_Server *server, const GV_ServerCollections *config);
+
+/** @brief Index metadata @p field of the main database for text search. 
+ *  The database keeps the setting. Call before server_start(); 0 or -1. */
+int server_set_text_field(GV_Server *server, const char *field);
+
+/** @brief Let POST /backup write to @p dir (borrowed). Call before server_start(); 0 or -1. */
+int server_set_backup_dir(GV_Server *server, const char *dir);
+
+/** @brief Accept @p key (borrowed) with every permission next to config.auth_manager. Call before server_start(); 0 or -1. */
+int server_set_admin_key(GV_Server *server, const char *key);
 
 /**
  * @brief Start the HTTP server.

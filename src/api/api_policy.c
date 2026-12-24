@@ -42,6 +42,7 @@ typedef struct {
 
 struct GV_ApiPolicy {
     GV_ApiPolicyConfig config;
+    const char *admin_key;
     GV_RateBucket *buckets;
     double max_tokens;
     double refill_rate;
@@ -154,8 +155,26 @@ void api_policy_destroy(GV_ApiPolicy *policy) {
     gv_free(policy);
 }
 
+void api_policy_set_admin_key(GV_ApiPolicy *policy, const char *key) {
+    if (policy) policy->admin_key = key && key[0] ? key : NULL;
+}
+
+/** @brief Admit @p credential as the shared secret @p key, compared in constant time. */
+static GV_ApiDecision policy_shared_key(const char *key, const char *credential, GV_ApiPrincipal *out) {
+    if (!credential) return GV_API_UNAUTHENTICATED;
+    size_t key_len = strlen(key);
+    if (strlen(credential) != key_len ||
+        crypto_constant_time_compare((const unsigned char *)credential, (const unsigned char *)key, key_len) != 0) {
+        return GV_API_UNAUTHENTICATED;
+    }
+    snprintf(out->subject, sizeof(out->subject), "api_key");
+    out->permissions = GV_API_PERM_ALL;
+    out->kind = GV_API_PRINCIPAL_SHARED_KEY;
+    return GV_API_ALLOW;
+}
+
 int api_policy_has_credentials(const GV_ApiPolicy *policy) {
-    return policy && (policy->config.auth_manager != NULL ||
+    return policy && (policy->config.auth_manager != NULL || policy->admin_key != NULL ||
                       (policy->config.api_key != NULL && policy->config.api_key[0] != '\0'));
 }
 
@@ -165,6 +184,9 @@ GV_ApiDecision api_policy_authenticate(const GV_ApiPolicy *policy, const char *c
     memset(out, 0, sizeof(*out));
     const GV_ApiPolicyConfig *c = &policy->config;
 
+    if (policy->admin_key && policy_shared_key(policy->admin_key, credential, out) == GV_API_ALLOW) {
+        return GV_API_ALLOW;
+    }
     if (c->auth_manager) {
         if (!credential || credential[0] == '\0') return GV_API_UNAUTHENTICATED;
         GV_Identity id;
@@ -178,20 +200,9 @@ GV_ApiDecision api_policy_authenticate(const GV_ApiPolicy *policy, const char *c
         return GV_API_ALLOW;
     }
 
-    if (c->api_key && c->api_key[0] != '\0') {
-        if (!credential) return GV_API_UNAUTHENTICATED;
-        size_t key_len = strlen(c->api_key);
-        if (strlen(credential) != key_len ||
-            crypto_constant_time_compare((const unsigned char *)credential,
-                                         (const unsigned char *)c->api_key, key_len) != 0) {
-            return GV_API_UNAUTHENTICATED;
-        }
-        snprintf(out->subject, sizeof(out->subject), "api_key");
-        out->permissions = GV_API_PERM_ALL;
-        out->kind = GV_API_PRINCIPAL_SHARED_KEY;
-        return GV_API_ALLOW;
-    }
+    if (c->api_key && c->api_key[0] != '\0') return policy_shared_key(c->api_key, credential, out);
 
+    if (policy->admin_key) return GV_API_UNAUTHENTICATED;
     if (c->allow_unauthenticated) {
         snprintf(out->subject, sizeof(out->subject), "anonymous");
         out->permissions = GV_API_PERM_ALL;

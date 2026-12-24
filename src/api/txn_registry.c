@@ -3,7 +3,9 @@
  * @brief Thread-safe registry mapping opaque tokens to live GV_DBTxn handles.
  */
 #include "api/txn_registry.h"
+#include "admin/tracing.h"
 #include "core/memory.h"
+#include "security/auth.h"
 #include "security/crypto.h"
 #include "core/utils.h"
 
@@ -27,6 +29,9 @@ typedef struct TxnEntry {
     uint64_t        last_used_ms;
     size_t          staged_inserts;
     size_t          staged_deletes;
+    const GV_Database *db;
+    void           *owner;
+    void          (*release)(void *);
 } TxnEntry;
 
 struct GV_TxnRegistry {
@@ -45,18 +50,7 @@ struct GV_TxnRegistry {
 };
 
 static uint64_t txn_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
-}
-
-static void to_hex(const unsigned char *in, size_t n, char *out) {
-    static const char h[] = "0123456789abcdef";
-    for (size_t i = 0; i < n; i++) {
-        out[i * 2]     = h[(in[i] >> 4) & 0xF];
-        out[i * 2 + 1] = h[in[i] & 0xF];
-    }
-    out[n * 2] = '\0';
+    return trace_get_time_us() / 1000u;
 }
 
 /** @brief Slot position holding @p token, or -1. Caller holds the mutex. */
@@ -116,6 +110,7 @@ static void unlink_locked(GV_TxnRegistry *reg, TxnEntry *e) {
 
 static void entry_free(TxnEntry *e) {
     pthread_mutex_destroy(&e->op);
+    if (e->release) e->release(e->owner);
     gv_free(e);
 }
 
@@ -245,25 +240,48 @@ void txn_registry_destroy(GV_TxnRegistry *reg) {
 
 int txn_registry_begin(GV_TxnRegistry *reg, GV_Database *db,
                        char *token_out, size_t token_size) {
-    if (!reg || !db || !token_out || token_size < GV_TXN_TOKEN_SIZE) return -1;
+    return txn_registry_begin_owned(reg, db, NULL, NULL, token_out, token_size);
+}
+
+int txn_registry_serves(GV_TxnRegistry *reg, const char *token, const GV_Database *db) {
+    if (!reg || !token) return 0;
+    pthread_mutex_lock(&reg->mutex);
+    const TxnEntry *e = find_locked(reg, token);
+    int serves = e != NULL && e->db == db;
+    pthread_mutex_unlock(&reg->mutex);
+    return serves;
+}
+
+/** @brief Give @p owner back after a failed begin. */
+static int txn_begin_refused(void *owner, void (*release)(void *)) {
+    if (release) release(owner);
+    return -1;
+}
+
+int txn_registry_begin_owned(GV_TxnRegistry *reg, GV_Database *db, void *owner,
+                             void (*release)(void *), char *token_out, size_t token_size) {
+    if (!reg || !db || !token_out || token_size < GV_TXN_TOKEN_SIZE) return txn_begin_refused(owner, release);
 
     pthread_mutex_lock(&reg->mutex);
     int full = (reg->count >= TXN_REGISTRY_MAX);
     pthread_mutex_unlock(&reg->mutex);
-    if (full) return -1;
+    if (full) return txn_begin_refused(owner, release);
 
     TxnEntry *e = (TxnEntry *)gv_calloc(1, sizeof(*e));
-    if (!e) return -1;
+    if (!e) return txn_begin_refused(owner, release);
     if (pthread_mutex_init(&e->op, NULL) != 0) {
         gv_free(e);
-        return -1;
+        return txn_begin_refused(owner, release);
     }
+    e->db = db;
+    e->owner = owner;
+    e->release = release;
     unsigned char raw[16];
     if (gv_secure_random_bytes(raw, sizeof(raw)) != 0) {
         entry_free(e);
         return -1;
     }
-    to_hex(raw, sizeof(raw), e->token);
+    auth_to_hex(raw, sizeof(raw), e->token);
 
     e->txn = db_begin(db);
     if (!e->txn) {
@@ -307,16 +325,6 @@ GV_DBTxn *txn_registry_get(GV_TxnRegistry *reg, const char *token) {
     return e ? e->txn : NULL;
 }
 
-void txn_registry_put(GV_TxnRegistry *reg, const char *token) {
-    if (!reg || !token) return;
-    pthread_mutex_lock(&reg->mutex);
-    TxnEntry *e = find_locked(reg, token);
-    pthread_mutex_unlock(&reg->mutex);
-    if (!e) return;
-    pthread_mutex_unlock(&e->op);
-    entry_release(reg, e);
-}
-
 /** @brief Entry for a handle the caller already holds via txn_registry_get(), or NULL. */
 static TxnEntry *entry_held(GV_TxnRegistry *reg, const char *token) {
     if (!reg || !token) return NULL;
@@ -324,6 +332,13 @@ static TxnEntry *entry_held(GV_TxnRegistry *reg, const char *token) {
     TxnEntry *e = find_locked(reg, token);
     pthread_mutex_unlock(&reg->mutex);
     return e;
+}
+
+void txn_registry_put(GV_TxnRegistry *reg, const char *token) {
+    TxnEntry *e = entry_held(reg, token);
+    if (!e) return;
+    pthread_mutex_unlock(&e->op);
+    entry_release(reg, e);
 }
 
 void txn_registry_add_staged(GV_TxnRegistry *reg, const char *token, size_t inserts,
@@ -358,8 +373,13 @@ static int txn_entry_finish(GV_TxnRegistry *reg, TxnEntry *e, int (*finish)(GV_D
 static int txn_registry_finish(GV_TxnRegistry *reg, const char *token, int (*finish)(GV_DBTxn *)) {
     if (!reg || !token) return -1;
     TxnEntry *e = entry_acquire(reg, token);
-    if (!e) return -2;
-    return txn_entry_finish(reg, e, finish);
+    return e ? txn_entry_finish(reg, e, finish) : -2;
+}
+
+/** @brief Finish the transaction the caller already holds for @p token. */
+static int txn_registry_finish_held(GV_TxnRegistry *reg, const char *token, int (*finish)(GV_DBTxn *)) {
+    TxnEntry *e = entry_held(reg, token);
+    return e ? txn_entry_finish(reg, e, finish) : -2;
 }
 
 int txn_registry_commit(GV_TxnRegistry *reg, const char *token) {
@@ -367,15 +387,11 @@ int txn_registry_commit(GV_TxnRegistry *reg, const char *token) {
 }
 
 int txn_registry_commit_held(GV_TxnRegistry *reg, const char *token) {
-    TxnEntry *e = entry_held(reg, token);
-    if (!e) return -2;
-    return txn_entry_finish(reg, e, db_commit);
+    return txn_registry_finish_held(reg, token, db_commit);
 }
 
 int txn_registry_rollback_held(GV_TxnRegistry *reg, const char *token) {
-    TxnEntry *e = entry_held(reg, token);
-    if (!e) return -2;
-    return txn_entry_finish(reg, e, db_rollback);
+    return txn_registry_finish_held(reg, token, db_rollback);
 }
 
 int txn_registry_rollback(GV_TxnRegistry *reg, const char *token) {

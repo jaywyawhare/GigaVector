@@ -67,6 +67,13 @@ int txn_registry_begin(GV_TxnRegistry *reg, GV_Database *db,
  */
 GV_DBTxn *txn_registry_get(GV_TxnRegistry *reg, const char *token);
 
+/** @brief txn_registry_begin keeping @p owner until the transaction ends; @p release then gets it (also on failure). */
+int txn_registry_begin_owned(GV_TxnRegistry *reg, GV_Database *db, void *owner,
+                             void (*release)(void *), char *token_out, size_t token_size);
+
+/** @brief 1 when @p token names an open transaction of @p db. */
+int txn_registry_serves(GV_TxnRegistry *reg, const char *token, const GV_Database *db);
+
 /** @brief Release a handle obtained with txn_registry_get() and refresh its idle timer. */
 void txn_registry_put(GV_TxnRegistry *reg, const char *token);
 

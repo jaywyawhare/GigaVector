@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "storage/database.h"
+#include "storage/wal.h"
 #include "api/server.h"
 #include "api/rest_handlers.h"
 #include "api/txn_registry.h"
@@ -712,6 +713,87 @@ static int test_route_method_mismatch(void) {
     return 0;
 }
 
+/** @brief Route a request with a JSON body and return the response. */
+static GV_HttpResponse *call_json(const GV_HandlerContext *ctx, GV_HttpMethod method,
+                                  const char *url, const char *body) {
+    GV_HttpRequest r;
+    memset(&r, 0, sizeof(r));
+    r.method = method;
+    r.url = url;
+    r.body = body;
+    r.body_length = body ? strlen(body) : 0;
+    return rest_route(ctx, &r);
+}
+
+/** @brief 1 when the request answers @p status and, when @p want is given, the body holds it. */
+static int answers(const GV_HandlerContext *ctx, GV_HttpMethod method, const char *url,
+                   const char *body, int status, const char *want) {
+    GV_HttpResponse *r = call_json(ctx, method, url, body);
+    int ok = r && (int)r->status == status && (!want || (r->body && strstr(r->body, want)));
+    if (!ok) fprintf(stderr, "%s -> %d %s\n", url, r ? (int)r->status : -1, r && r->body ? r->body : "");
+    rest_response_free(r);
+    return ok;
+}
+
+static int test_put_metadata(void) {
+    GV_Database *db = db_open(NULL, TEST_DIM, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "database creation");
+    GV_ServerConfig scfg;
+    GV_HandlerContext ctx = create_test_ctx(db, &scfg);
+    ASSERT(answers(&ctx, GV_HTTP_POST, "/vectors", "{\"data\":[1,0,0,0],\"metadata\":{\"a\":\"1\"}}", 201, NULL),
+           "insert");
+    ASSERT(answers(&ctx, GV_HTTP_PUT, "/vectors/0", "{\"data\":[0,1,0,0],\"metadata\":{\"b\":\"2\"}}", 200, NULL),
+           "put vector and metadata");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/vectors/0", NULL, 200, "\"b\":\"2\""), "metadata stored");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/vectors/0", NULL, 200, "\"a\":\"1\""), "other keys kept");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/vectors/0", NULL, 200, "[0,1,0,0]"), "vector stored");
+    ASSERT(answers(&ctx, GV_HTTP_PUT, "/vectors/0", "{\"metadata\":{\"a\":\"9\",\"n\":3}}", 200, NULL),
+           "put metadata only");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/vectors/0", NULL, 200, "\"a\":\"9\""), "metadata only update stored");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/vectors/0", NULL, 200, "\"n\":\"3\""), "numbers stored as text");
+    ASSERT(answers(&ctx, GV_HTTP_PUT, "/vectors/0", "{}", 400, NULL), "nothing to update is a 400");
+    ASSERT(answers(&ctx, GV_HTTP_PUT, "/vectors/0", "{\"data\":\"x\"}", 400, NULL), "data must be an array");
+    ASSERT(answers(&ctx, GV_HTTP_PUT, "/vectors/0", "{\"data\":[5,5,5,5],\"metadata\":\"x\"}", 400, NULL),
+           "metadata must be an object");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/vectors/0", NULL, 200, "[0,1,0,0]"), "a rejected put changes nothing");
+    ASSERT(answers(&ctx, GV_HTTP_DELETE, "/vectors/0", NULL, 200, NULL), "delete");
+    ASSERT(answers(&ctx, GV_HTTP_PUT, "/vectors/0", "{\"metadata\":{\"a\":\"1\"}}", 404, NULL),
+           "put on a deleted row is a 404");
+    db_close(db);
+    return 0;
+}
+
+static int test_health_with_many_deletes(void) {
+    GV_Database *db = db_open(NULL, TEST_DIM, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "database creation");
+    GV_ServerConfig scfg;
+    GV_HandlerContext ctx = create_test_ctx(db, &scfg);
+    float v[TEST_DIM] = {1, 0, 0, 0};
+    for (int i = 0; i < 10; i++) ASSERT(db_add_vector(db, v, TEST_DIM) == 0, "insert");
+    for (int i = 0; i < 8; i++) ASSERT(db_delete_vector_by_index(db, (size_t)i) == 0, "delete");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/health", NULL, 200, "degraded"), "deleted rows do not fail /health");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/health/details", NULL, 200, "degraded"), "nor /health/details");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/readyz", NULL, 200, "\"ready\""), "nor /readyz");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/livez", NULL, 200, "alive"), "nor /livez");
+    db_close(db);
+    return 0;
+}
+
+static int test_health_with_failed_wal(void) {
+    gv_test_remove_db(TEST_DB);
+    GV_Database *db = db_open(TEST_DB, TEST_DIM, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL && db->wal != NULL, "database creation");
+    GV_ServerConfig scfg;
+    GV_HandlerContext ctx = create_test_ctx(db, &scfg);
+    wal_poison(db->wal);
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/health", NULL, 503, "unhealthy"), "a failed log fails /health");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/readyz", NULL, 503, "not_ready"), "and /readyz");
+    ASSERT(answers(&ctx, GV_HTTP_GET, "/livez", NULL, 200, "alive"), "but not /livez");
+    db_close(db);
+    gv_test_remove_db(TEST_DB);
+    return 0;
+}
+
 int main(void) {
     if (init_test_db_path() != 0) {
         fprintf(stderr, "FAIL: temp db path\n");
@@ -746,6 +828,9 @@ int main(void) {
         {"test_health_minimal_and_search_shape", test_health_minimal_and_search_shape},
         {"test_query_param_decoding",      test_query_param_decoding},
         {"test_batch_search_and_distance", test_batch_search_and_distance},
+        {"test_put_metadata",              test_put_metadata},
+        {"test_health_with_many_deletes",  test_health_with_many_deletes},
+        {"test_health_with_failed_wal",    test_health_with_failed_wal},
     };
 
     int num_tests = (int)(sizeof(tests) / sizeof(tests[0]));

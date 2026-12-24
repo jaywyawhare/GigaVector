@@ -106,6 +106,9 @@ typedef struct GV_GrpcServer GV_GrpcServer;
  */
 void grpc_config_init(GV_GrpcConfig *config);
 GV_GrpcServer *grpc_create(GV_Database *db, const GV_GrpcConfig *config);
+/** @brief Accept @p key (borrowed) with every permission next to config.auth_manager. Call before grpc_start(); 0 or -1. */
+int grpc_set_admin_key(GV_GrpcServer *server, const char *key);
+
 /**
  * @brief Start the service.
  *

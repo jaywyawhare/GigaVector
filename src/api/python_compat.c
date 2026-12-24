@@ -122,11 +122,11 @@ double gv_db_evaluate_recall(const GV_Database *db, const float *queries, size_t
   return rep.recall;
 }
 int gv_db_import_csv(GV_Database *db, const char *path, char delimiter,
-                     int has_header, int id_column) {
-  return db_import_csv(db, path, delimiter, has_header, id_column, NULL);
+                     int has_header, int id_column, GV_ImportReport *out) {
+  return db_import_csv(db, path, delimiter, has_header, id_column, out);
 }
-int gv_db_import_jsonl(GV_Database *db, const char *path) {
-  return db_import_jsonl(db, path, NULL);
+int gv_db_import_jsonl(GV_Database *db, const char *path, GV_ImportReport *out) {
+  return db_import_jsonl(db, path, out);
 }
 
 int gv_db_search(const GV_Database *db, const float *query_data, size_t k,
@@ -1838,8 +1838,8 @@ GV_Pipeline *gv_pipeline_create(const void *db) { return pipeline_create(db); }
 
 void gv_pipeline_destroy(GV_Pipeline *pipe) { pipeline_destroy(pipe); }
 
-int gv_pipeline_add_phase(GV_Pipeline *pipe, const void *config) {
-  return pipeline_add_phase(pipe, (const GV_PhaseConfig *)config);
+int gv_pipeline_add_phase(GV_Pipeline *pipe, const GV_PhaseConfig *config) {
+  return pipeline_add_phase(pipe, config);
 }
 
 void gv_pipeline_clear_phases(GV_Pipeline *pipe) {
@@ -1936,6 +1936,15 @@ int gv_graph_set_node_prop(GV_GraphDB *g, uint64_t node_id, const char *key,
   return graph_set_node_prop(g, node_id, key, value);
 }
 
+char *gv_graph_copy_node_label(const GV_GraphDB *g, uint64_t node_id) {
+  return graph_copy_node_label(g, node_id);
+}
+
+char *gv_graph_copy_node_prop(const GV_GraphDB *g, uint64_t node_id,
+                              const char *key) {
+  return graph_copy_node_prop(g, node_id, key);
+}
+
 const char *gv_graph_get_node_prop(const GV_GraphDB *g, uint64_t node_id,
                                    const char *key) {
   return graph_get_node_prop(g, node_id, key);
@@ -1962,6 +1971,16 @@ const GV_GraphEdge *gv_graph_get_edge(const GV_GraphDB *g, uint64_t edge_id) {
 int gv_graph_set_edge_prop(GV_GraphDB *g, uint64_t edge_id, const char *key,
                            const char *value) {
   return graph_set_edge_prop(g, edge_id, key, value);
+}
+
+int gv_graph_copy_edge(const GV_GraphDB *g, uint64_t edge_id, uint64_t *source,
+                       uint64_t *target, float *weight, char **label) {
+  return graph_copy_edge(g, edge_id, source, target, weight, label);
+}
+
+char *gv_graph_copy_edge_prop(const GV_GraphDB *g, uint64_t edge_id,
+                              const char *key) {
+  return graph_copy_edge_prop(g, edge_id, key);
 }
 
 const char *gv_graph_get_edge_prop(const GV_GraphDB *g, uint64_t edge_id,
@@ -2581,3 +2600,24 @@ GV_MediaStore * gv_media_load_index(const char *index_path, const char *storage_
 int gv_media_get_path(const GV_MediaStore *store, size_t vector_index, char *path, size_t path_size){ return media_get_path(store, vector_index, path, path_size); }
 size_t gv_threshold_filter(GV_ThresholdResult *results, size_t count, float threshold, int distance_type){ return threshold_filter(results, count, threshold, distance_type); }
 int gv_threshold_passes(float distance, float threshold, int distance_type){ return threshold_passes(distance, threshold, distance_type); }
+
+/** @brief Space-separated optional features compiled into this library. */
+const char *gv_build_features(void) {
+  return ""
+#ifdef HAVE_CURL
+         "curl "
+#endif
+#ifdef GV_HAVE_OPENSSL
+         "openssl "
+#endif
+#ifdef GV_HAVE_ZLIB
+         "zlib "
+#endif
+#ifdef HAVE_MICROHTTPD
+         "microhttpd "
+#endif
+#ifdef HAVE_RDKAFKA
+         "rdkafka "
+#endif
+      ;
+}

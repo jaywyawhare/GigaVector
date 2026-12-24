@@ -9,12 +9,16 @@
 #include "features/knowledge_graph.h"
 #include "features/graph_db.h"
 #include "core/memory.h"
-#include "api/rest_handlers.h"
+#include "admin/collections.h"
+#include "api/rest_internal.h"
 #include "api/txn_registry.h"
 #include "security/crypto.h"
 #include "security/auth.h"
 #include "api/api_policy.h"
 #include "api/admin_jobs.h"
+#include "api/maintenance.h"
+#include "core/log.h"
+#include "storage/database.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +36,6 @@
 #endif
 #endif
 
-#define GV_PRINCIPAL_MAX 128
 
 /**
  * @brief Connection info for POST data accumulation.
@@ -45,7 +48,8 @@ typedef struct {
     int body_too_large;
     int rejected;
     int discard_body;     /**< Probe/OPTIONS routes: never buffer an upload. */
-    char principal[GV_PRINCIPAL_MAX];
+    int identified;
+    GV_ApiPrincipal identity;
 } GV_ConnectionInfo;
 
 /**
@@ -75,6 +79,9 @@ struct GV_Server {
 
     GV_ApiPolicy *policy;
     GV_AdminJobs *jobs;
+    GV_Maintenance *maintenance;
+    size_t maintenance_sec;
+    GV_ServerCollections collections;
 };
 
 static const GV_ServerConfig DEFAULT_CONFIG = {
@@ -208,6 +215,26 @@ static void request_completed_callback(void *cls,
     *con_cls = NULL;
 }
 
+/** @brief Percent-decode @p s in place; %00 becomes 0x01, so it cannot cut a path or an id short. */
+static size_t unescape_callback(void *cls, struct MHD_Connection *connection, char *s) {
+    (void)cls;
+    (void)connection;
+    size_t w = 0;
+    for (const char *r = s; *r; r++) {
+        int hi = *r == '%' ? rest_hex_digit(r[1]) : -1;
+        int lo = hi >= 0 ? rest_hex_digit(r[2]) : -1;
+        if (lo < 0) {
+            s[w++] = *r;
+            continue;
+        }
+        int v = hi << 4 | lo;
+        s[w++] = v ? (char)v : '\x01';
+        r += 2;
+    }
+    s[w] = '\0';
+    return w;
+}
+
 /** @brief Track open TCP connections for server_get_stats(). */
 static void connection_notify_callback(void *cls, struct MHD_Connection *connection,
                                        void **socket_context,
@@ -326,7 +353,10 @@ static enum MHD_Result admit_request(GV_Server *server, struct MHD_Connection *c
                                      GV_ConnectionInfo *con_info, int *rejected) {
     *rejected = 1;
     GV_HttpMethod m = parse_method(method);
-    uint32_t required = rest_required_permission(url, m);
+    GV_RestMatch match;
+    rest_match(url, m, &match);
+    uint32_t required = rest_match_permission(&match, m);
+    int any = match.route && (match.route->flags & GV_ROUTE_ANY);
     int probe = required == 0;
 
     if (!probe) {
@@ -340,14 +370,14 @@ static enum MHD_Result admit_request(GV_Server *server, struct MHD_Connection *c
                                   "{\"error\":\"rate limit exceeded\"}");
         }
 
-        GV_ApiPrincipal principal;
-        if (api_policy_authenticate(server->policy, extract_credential(connection), &principal) !=
+        if (api_policy_authenticate(server->policy, extract_credential(connection), &con_info->identity) !=
             GV_API_ALLOW) {
             return reject_request(server, connection, MHD_HTTP_UNAUTHORIZED,
                                   "{\"error\":\"Unauthorized\",\"message\":\"Invalid or missing API key\"}");
         }
-        GV_ApiDecision d = api_policy_authorize_ns(server->policy, &principal, required,
-                                                   server->config.rbac_namespace);
+        const char *resource = match.resource[0] ? match.resource : server->config.rbac_namespace;
+        GV_ApiDecision d = any ? GV_API_ALLOW
+                               : api_policy_authorize_ns(server->policy, &con_info->identity, required, resource);
         if (d == GV_API_READ_ONLY) {
             return reject_request(server, connection, GV_HTTP_403_FORBIDDEN,
                                   "{\"error\":\"read_only\",\"message\":\"Server is in read-only mode\"}");
@@ -356,7 +386,7 @@ static enum MHD_Result admit_request(GV_Server *server, struct MHD_Connection *c
             return reject_request(server, connection, GV_HTTP_403_FORBIDDEN,
                                   "{\"error\":\"Forbidden\",\"message\":\"Credential lacks the required scope\"}");
         }
-        snprintf(con_info->principal, sizeof(con_info->principal), "%s", principal.subject);
+        con_info->identified = 1;
     }
 
     const char *cl = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Content-Length");
@@ -534,7 +564,9 @@ static enum MHD_Result answer_to_connection(void *cls,
         .body_length = con_info->size,
         .content_type = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Content-Type"),
         .authorization = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Authorization"),
-        .principal = con_info->principal[0] ? con_info->principal : NULL
+        .principal = con_info->identified ? con_info->identity.subject : NULL,
+        .identity = con_info->identified ? &con_info->identity : NULL,
+        .url_is_path = 1
     };
 
     {
@@ -563,10 +595,6 @@ static enum MHD_Result answer_to_connection(void *cls,
     pthread_mutex_unlock(&server->stats_mutex);
 
     if (server->config.enable_logging) {
-        struct timespec req_end;
-        clock_gettime(CLOCK_MONOTONIC, &req_end);
-        double latency_ms = (double)(req_end.tv_sec - req_start.tv_sec) * 1000.0 +
-                            (double)(req_end.tv_nsec - req_start.tv_nsec) / 1e6;
         int log_status = http_response ? (int)http_response->status : 500;
         size_t log_bytes = (http_response && http_response->body) ? http_response->body_length : 0;
         char esc_url[1024];
@@ -575,7 +603,7 @@ static enum MHD_Result answer_to_connection(void *cls,
                 "{\"ts\":%lld,\"method\":\"%s\",\"path\":\"%s\",\"status\":%d,"
                 "\"latency_ms\":%.3f,\"bytes\":%zu}\n",
                 (long long)time(NULL), method ? method : "", esc_url, log_status,
-                latency_ms, log_bytes);
+                rest_elapsed_ms(&req_start), log_bytes);
     }
 
     struct MHD_Response *mhd_response = NULL;
@@ -618,6 +646,46 @@ int server_set_graphs(GV_Server *server, struct GV_KnowledgeGraph *kg,
     if (!server) return -1;
     server->handler_ctx.kg = kg;
     server->handler_ctx.graph = graph;
+    return 0;
+}
+
+/** @brief Prepare a collection's database after it opened; 0 or -1. */
+static int server_attach_collection(GV_Database *db, const GV_CollectionSpec *spec, void *ctx) {
+    const GV_Server *server = (const GV_Server *)ctx;
+    if (server->collections.wal_bytes) db_set_wal_compaction_threshold(db, server->collections.wal_bytes);
+    if (server->collections.deleted_ratio > 0) db_set_deleted_ratio_threshold(db, server->collections.deleted_ratio);
+    return spec->text_field[0] ? rest_text_enable(db, spec->text_field) : 0;
+}
+
+int server_set_collections(GV_Server *server, const GV_ServerCollections *config) {
+    if (!server || server->running || !config || !config->dir || server->handler_ctx.collections) return -1;
+    server->collections = *config;
+    server->collections.dir = NULL;
+    GV_CollectionsConfig cc = {config->max_open, server_attach_collection, server};
+    server->handler_ctx.collections = collections_create(config->dir, &cc);
+    return server->handler_ctx.collections ? 0 : -1;
+}
+
+int server_set_text_field(GV_Server *server, const char *field) {
+    if (!server || server->running || !field || !field[0]) return -1;
+    return rest_text_enable(server->db, field);
+}
+
+int server_set_backup_dir(GV_Server *server, const char *dir) {
+    if (!server || server->running) return -1;
+    server->handler_ctx.backup_dir = dir;
+    return 0;
+}
+
+int server_set_admin_key(GV_Server *server, const char *key) {
+    if (!server || server->running) return -1;
+    api_policy_set_admin_key(server->policy, key);
+    return 0;
+}
+
+int server_set_maintenance(GV_Server *server, size_t interval_sec) {
+    if (!server || server->running) return -1;
+    server->maintenance_sec = interval_sec;
     return 0;
 }
 
@@ -679,6 +747,20 @@ GV_Server *server_create(GV_Database *db, const GV_ServerConfig *config) {
 }
 
 #ifdef HAVE_MICROHTTPD
+static void server_maintain_collection(GV_Collection *col, void *ctx) {
+    (void)ctx;
+    if (db_compact(collection_db(col)) != 0) {
+        GV_LOG_ERROR("maintenance: compaction of collection %s failed", collection_spec(col)->name);
+    }
+}
+
+/** @brief One maintenance pass over the served databases. */
+static void server_maintain(void *ctx) {
+    GV_Server *server = (GV_Server *)ctx;
+    if (db_compact(server->db) != 0) GV_LOG_ERROR("maintenance: compaction failed");
+    collections_each_open(server->handler_ctx.collections, server_maintain_collection, NULL);
+}
+
 /**
  * @brief Resolve config.bind_address (numeric IPv4/IPv6) into @p out.
  * @return 1 for a specific address, 0 for all interfaces, -1 when invalid.
@@ -763,6 +845,7 @@ int server_start(GV_Server *server) {
         &answer_to_connection, server,
         MHD_OPTION_NOTIFY_COMPLETED, request_completed_callback, NULL,
         MHD_OPTION_NOTIFY_CONNECTION, connection_notify_callback, server,
+        MHD_OPTION_UNESCAPE_CALLBACK, unescape_callback, NULL,
         MHD_OPTION_CONNECTION_TIMEOUT, timeout_s,
         MHD_OPTION_CONNECTION_LIMIT, (unsigned int)server->config.max_connections,
         MHD_OPTION_PER_IP_CONNECTION_LIMIT, per_ip,
@@ -782,6 +865,11 @@ int server_start(GV_Server *server) {
     if (!api_policy_has_credentials(server->policy) && !server->config.allow_unauthenticated) {
         fprintf(stderr, "[GV_Server] WARNING: no api_key/auth_manager configured - only "
                         "/health, /livez and /readyz are reachable (fail closed).\n");
+    }
+
+    if (server->maintenance_sec > 0) {
+        server->maintenance = maintenance_start(server->maintenance_sec, server_maintain, server);
+        if (!server->maintenance) GV_LOG_ERROR("maintenance thread did not start; deleted rows are not reclaimed");
     }
 
     server->running = 1;
@@ -817,6 +905,8 @@ int server_stop(GV_Server *server) {
 #endif
 
     server->running = 0;
+    maintenance_stop(server->maintenance);
+    server->maintenance = NULL;
     server->handler_ctx.jobs = NULL;
     admin_jobs_destroy(server->jobs);
     server->jobs = NULL;
@@ -838,6 +928,7 @@ void server_destroy(GV_Server *server) {
     }
 
     txn_registry_destroy(server->handler_ctx.txn_registry);
+    collections_destroy(server->handler_ctx.collections);
     api_policy_destroy(server->policy);
 
     pthread_mutex_destroy(&server->stats_mutex);

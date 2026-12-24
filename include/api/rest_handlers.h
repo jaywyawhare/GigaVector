@@ -28,6 +28,10 @@ typedef struct {
     struct GV_TxnRegistry *txn_registry; /**< Optional client-transaction registry (may be NULL). */
     struct GV_ApiPolicy *policy;       /**< Optional shared auth/quota policy (may be NULL). */
     struct GV_AdminJobs *jobs;         /**< Optional admin job runner (may be NULL). */
+    const char *backup_dir;            /**< Directory /backup writes to (NULL = disabled). */
+    struct GV_Collections *collections; /**< Optional collections (may be NULL). */
+    struct GV_Collection *held;        /**< Collection behind db, NULL for the main database. */
+    const char *collection;            /**< Name of that collection, NULL for the main database. */
 } GV_HandlerContext;
 
 /**
@@ -133,8 +137,9 @@ GV_HttpResponse *rest_handle_readyz(const GV_HandlerContext *ctx, const GV_HttpR
  *   "total_vectors": <count>,
  *   "total_inserts": <count>,
  *   "total_queries": <count>,
+ *   "total_range_queries": <count>,
  *   "memory_bytes": <bytes>,
- *   "queries_per_second": <qps>
+ *   "dimension": <dim>
  * }
  */
 GV_HttpResponse *rest_handle_stats(const GV_HandlerContext *ctx,
@@ -358,9 +363,8 @@ GV_HttpResponse *rest_route(const GV_HandlerContext *ctx,
 /**
  * @brief Classify a request as a mutation (write/admin) vs a read.
  *
- * Mutations: any PUT/DELETE, and any POST that is not one of the search
- * endpoints (/search, /search/range, /search/batch). GET/OPTIONS are reads.
- * Used to enforce read-only server mode.
+ * GET, HEAD and OPTIONS are reads; any other method is a mutation when
+ * rest_required_permission() asks for write, delete or admin rights.
  *
  * @param url Request path (query string already stripped).
  * @param method HTTP method.
@@ -382,18 +386,11 @@ GV_HttpResponse *rest_handle_ivfdisk_train(const GV_HandlerContext *ctx,
 GV_HttpResponse *rest_handle_job_status(const GV_HandlerContext *ctx,
                                         const GV_HttpRequest *request, uint64_t job_id);
 
-#ifdef __cplusplus
-}
-#endif
-
-#endif /* GIGAVECTOR_GV_REST_HANDLERS_H */
-
-
 /** GET /graph/stats - node/edge counts and mutation version. */
 GV_HttpResponse *rest_handle_graph_stats(const GV_HandlerContext *ctx,
                                          const GV_HttpRequest *request);
 
-/** POST /kg/expand  body: {"seeds": [id, ...], "radius": N} -> triples. */
+/** GET /kg/expand?seed=ID&seed=ID&radius=N - triples within @c radius hops of the seeds. */
 GV_HttpResponse *rest_handle_kg_expand(const GV_HandlerContext *ctx,
                                        const GV_HttpRequest *request);
 
@@ -408,3 +405,9 @@ GV_HttpResponse *rest_handle_graph_wal_checkpoint(const GV_HandlerContext *ctx,
                                                   const GV_HttpRequest *request);
 GV_HttpResponse *rest_handle_kg_wal_checkpoint(const GV_HandlerContext *ctx,
                                                const GV_HttpRequest *request);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GIGAVECTOR_GV_REST_HANDLERS_H */

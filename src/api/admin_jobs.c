@@ -12,12 +12,14 @@
 #define GV_JOB_HISTORY 128u
 #define GV_JOB_MSG_MAX 256u
 #define GV_JOB_KIND_MAX 32u
+#define GV_JOB_SCOPE_MAX 64u
 
 typedef struct {
     uint64_t id;
     GV_JobState state;
     char kind[GV_JOB_KIND_MAX];
     char msg[GV_JOB_MSG_MAX];
+    char scope[GV_JOB_SCOPE_MAX];
     GV_JobFn fn;
     void *arg;
     GV_JobFreeFn free_fn;
@@ -122,7 +124,21 @@ void admin_jobs_destroy(GV_AdminJobs *jobs) {
 
 int admin_jobs_submit(GV_AdminJobs *jobs, const char *kind, GV_JobFn fn, void *arg,
                       GV_JobFreeFn free_fn, uint64_t *id_out) {
-    if (!jobs || !fn) return -1;
+    return admin_jobs_submit_scoped(jobs, NULL, kind, fn, arg, free_fn, id_out);
+}
+
+int admin_jobs_in_scope(GV_AdminJobs *jobs, uint64_t id, const char *scope) {
+    if (!jobs || id == 0) return 0;
+    pthread_mutex_lock(&jobs->mutex);
+    GV_Job *job = job_slot(jobs, id);
+    int in = job->id == id && strcmp(job->scope, scope ? scope : "") == 0;
+    pthread_mutex_unlock(&jobs->mutex);
+    return in;
+}
+
+int admin_jobs_submit_scoped(GV_AdminJobs *jobs, const char *scope, const char *kind, GV_JobFn fn,
+                             void *arg, GV_JobFreeFn free_fn, uint64_t *id_out) {
+    if (!jobs || !fn || (scope && strlen(scope) >= GV_JOB_SCOPE_MAX)) return -1;
     pthread_mutex_lock(&jobs->mutex);
     if (jobs->stop || jobs->pending >= jobs->max_pending) {
         pthread_mutex_unlock(&jobs->mutex);
@@ -134,6 +150,7 @@ int admin_jobs_submit(GV_AdminJobs *jobs, const char *kind, GV_JobFn fn, void *a
     job->id = id;
     job->state = GV_JOB_QUEUED;
     snprintf(job->kind, sizeof(job->kind), "%s", kind ? kind : "job");
+    snprintf(job->scope, sizeof(job->scope), "%s", scope ? scope : "");
     job->fn = fn;
     job->arg = arg;
     job->free_fn = free_fn;

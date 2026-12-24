@@ -1,0 +1,4569 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "GigaVector",
+  "version": "1",
+  "description": "Vector, text and graph search over HTTP. A path below /collections/{collection} works on that collection, the same path without it on the main database."
+ },
+ "servers": [
+  {
+   "url": "http://localhost:8080"
+  }
+ ],
+ "security": [
+  {
+   "ApiKey": []
+  },
+  {
+   "Bearer": []
+  }
+ ],
+ "paths": {
+  "/health": {
+   "get": {
+    "operationId": "health",
+    "summary": "Whether the server can answer",
+    "x-permission": "none",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Unavailable",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     }
+    },
+    "security": []
+   }
+  },
+  "/livez": {
+   "get": {
+    "operationId": "livez",
+    "summary": "Whether the process runs",
+    "x-permission": "none",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     }
+    },
+    "security": []
+   }
+  },
+  "/readyz": {
+   "get": {
+    "operationId": "readyz",
+    "summary": "Whether requests can be served",
+    "x-permission": "none",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Unavailable",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     }
+    },
+    "security": []
+   }
+  },
+  "/health/details": {
+   "get": {
+    "operationId": "healthDetails",
+    "summary": "Health with counters",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Unavailable",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/stats": {
+   "get": {
+    "operationId": "stats",
+    "summary": "Row counts and request counters",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/metrics": {
+   "get": {
+    "operationId": "metrics",
+    "summary": "Prometheus metrics",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/vectors": {
+   "get": {
+    "operationId": "listVectors",
+    "summary": "List rows page by page",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Page"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "limit",
+      "in": "query",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 100
+      }
+     },
+     {
+      "name": "cursor",
+      "in": "query",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "filter",
+      "in": "query",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "include_vectors",
+      "in": "query",
+      "schema": {
+       "type": "boolean"
+      }
+     },
+     {
+      "name": "include_metadata",
+      "in": "query",
+      "schema": {
+       "type": "boolean"
+      }
+     }
+    ]
+   },
+   "post": {
+    "operationId": "insertVectors",
+    "summary": "Insert one row or many",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Written"
+        }
+       }
+      }
+     },
+     "201": {
+      "description": "Created",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Written"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Conflict",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Write"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/vectors/upsert": {
+   "post": {
+    "operationId": "upsertVectors",
+    "summary": "Insert rows or replace those with the same ids",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Written"
+        }
+       }
+      }
+     },
+     "201": {
+      "description": "Created",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Written"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Write"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/vectors/list": {
+   "post": {
+    "operationId": "listVectorsPost",
+    "summary": "List rows page by page",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Page"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/List"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/vectors/get": {
+   "post": {
+    "operationId": "fetchVectors",
+    "summary": "Read rows by id",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Fetched"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Fetch"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/vectors/delete": {
+   "post": {
+    "operationId": "deleteVectors",
+    "summary": "Delete rows by id or by filter",
+    "x-permission": "delete",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Removed"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Remove"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/vectors/id/{id}": {
+   "get": {
+    "operationId": "getById",
+    "summary": "Read a row by id",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Row"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "$ref": "#/components/schemas/Id"
+      }
+     }
+    ]
+   },
+   "put": {
+    "operationId": "updateById",
+    "summary": "Change a row's vector or metadata",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Update"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "$ref": "#/components/schemas/Id"
+      }
+     }
+    ]
+   },
+   "delete": {
+    "operationId": "deleteById",
+    "summary": "Delete a row by id",
+    "x-permission": "delete",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "$ref": "#/components/schemas/Id"
+      }
+     }
+    ]
+   }
+  },
+  "/vectors/{index}": {
+   "get": {
+    "operationId": "getByIndex",
+    "summary": "Read a row by number",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Row"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "index",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   },
+   "put": {
+    "operationId": "updateByIndex",
+    "summary": "Change a row by number",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Update"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "index",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   },
+   "delete": {
+    "operationId": "deleteByIndex",
+    "summary": "Delete a row by number",
+    "x-permission": "delete",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "index",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   }
+  },
+  "/search": {
+   "post": {
+    "operationId": "search",
+    "summary": "The k nearest rows",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Hits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Search"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/search/range": {
+   "post": {
+    "operationId": "searchRange",
+    "summary": "Rows within a distance",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Hits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RangeSearch"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/search/batch": {
+   "post": {
+    "operationId": "searchBatch",
+    "summary": "Many searches at once",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BatchHits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BatchSearch"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/search/text": {
+   "post": {
+    "operationId": "searchText",
+    "summary": "BM25 search over the text field",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScoredHits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TextSearch"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/search/hybrid": {
+   "post": {
+    "operationId": "searchHybrid",
+    "summary": "Vector and text search fused",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScoredHits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/HybridSearch"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/sql": {
+   "post": {
+    "operationId": "sql",
+    "summary": "Run one SQL statement",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SqlResult"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Sql"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/txn/begin": {
+   "post": {
+    "operationId": "txnBegin",
+    "summary": "Start a transaction",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Transaction"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/txn/commit": {
+   "post": {
+    "operationId": "txnCommit",
+    "summary": "Apply a transaction",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Conflict",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Transaction"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/txn/rollback": {
+   "post": {
+    "operationId": "txnRollback",
+    "summary": "Drop a transaction",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Transaction"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/txn/vectors": {
+   "post": {
+    "operationId": "txnVectors",
+    "summary": "Stage inserts",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TransactionWrite"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/txn/delete": {
+   "post": {
+    "operationId": "txnDelete",
+    "summary": "Stage a delete by number",
+    "x-permission": "delete",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "txn_id": {
+          "type": "string"
+         },
+         "index": {
+          "type": "integer",
+          "minimum": 0
+         }
+        },
+        "required": [
+         "txn_id",
+         "index"
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "/txn/search": {
+   "post": {
+    "operationId": "txnSearch",
+    "summary": "Search including staged rows",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "txn_id": {
+          "type": "string"
+         },
+         "query": {
+          "$ref": "#/components/schemas/Vector"
+         },
+         "k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "default": 10
+         },
+         "distance": {
+          "$ref": "#/components/schemas/Distance"
+         }
+        },
+        "required": [
+         "txn_id",
+         "query"
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "/train": {
+   "post": {
+    "operationId": "train",
+    "summary": "Train the index",
+    "x-permission": "admin",
+    "responses": {
+     "202": {
+      "description": "Queued",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Train"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/ivfdisk/train": {
+   "post": {
+    "operationId": "trainIvfdisk",
+    "summary": "Train an ivfdisk index",
+    "x-permission": "admin",
+    "responses": {
+     "202": {
+      "description": "Queued",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Train"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/compact": {
+   "post": {
+    "operationId": "compact",
+    "summary": "Reclaim deleted rows",
+    "x-permission": "admin",
+    "responses": {
+     "202": {
+      "description": "Queued",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/backup": {
+   "post": {
+    "operationId": "backup",
+    "summary": "Write a backup into the server's backup directory",
+    "x-permission": "admin",
+    "responses": {
+     "202": {
+      "description": "Queued",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Conflict",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]([A-Za-z0-9._-]*[A-Za-z0-9_-])?$",
+          "maxLength": 128
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/save": {
+   "post": {
+    "operationId": "save",
+    "summary": "Write a snapshot below the data directory",
+    "x-permission": "admin",
+    "responses": {
+     "202": {
+      "description": "Queued",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "filepath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filepath"
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "/jobs/{job}": {
+   "get": {
+    "operationId": "job",
+    "summary": "State of a queued job",
+    "x-permission": "admin",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "job",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   }
+  },
+  "/collections": {
+   "get": {
+    "operationId": "listCollections",
+    "summary": "The collections this key may read",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Collections"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/collections/{name}": {
+   "get": {
+    "operationId": "getCollection",
+    "summary": "Describe a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Collection"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   },
+   "put": {
+    "operationId": "createCollection",
+    "summary": "Create a collection",
+    "x-permission": "admin",
+    "responses": {
+     "201": {
+      "description": "Created",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Collection"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Conflict",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CollectionSpec"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   },
+   "delete": {
+    "operationId": "dropCollection",
+    "summary": "Delete a collection and its rows",
+    "x-permission": "admin",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/graph/stats": {
+   "get": {
+    "operationId": "graphStats",
+    "summary": "Size of the graph",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/kg/expand": {
+   "get": {
+    "operationId": "kgExpand",
+    "summary": "Triples around seed entities",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "seed",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "array",
+       "items": {
+        "type": "integer",
+        "minimum": 0
+       }
+      }
+     },
+     {
+      "name": "radius",
+      "in": "query",
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   }
+  },
+  "/graph/wal/attach": {
+   "post": {
+    "operationId": "graphWalAttach",
+    "summary": "Log graph writes to a file",
+    "x-permission": "admin",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Object"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/graph/wal/checkpoint": {
+   "post": {
+    "operationId": "graphWalCheckpoint",
+    "summary": "Snapshot the graph",
+    "x-permission": "admin",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Object"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/kg/wal/attach": {
+   "post": {
+    "operationId": "kgWalAttach",
+    "summary": "Log knowledge graph writes to a file",
+    "x-permission": "admin",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Object"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/kg/wal/checkpoint": {
+   "post": {
+    "operationId": "kgWalCheckpoint",
+    "summary": "Snapshot the knowledge graph",
+    "x-permission": "admin",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Object"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/collections/{collection}/health/details": {
+   "get": {
+    "operationId": "healthDetailsInCollection",
+    "summary": "Health with counters, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Unavailable",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/stats": {
+   "get": {
+    "operationId": "statsInCollection",
+    "summary": "Row counts and request counters, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/metrics": {
+   "get": {
+    "operationId": "metricsInCollection",
+    "summary": "Prometheus metrics, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/vectors": {
+   "get": {
+    "operationId": "listVectorsInCollection",
+    "summary": "List rows page by page, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Page"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 100
+      }
+     },
+     {
+      "name": "cursor",
+      "in": "query",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "filter",
+      "in": "query",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "include_vectors",
+      "in": "query",
+      "schema": {
+       "type": "boolean"
+      }
+     },
+     {
+      "name": "include_metadata",
+      "in": "query",
+      "schema": {
+       "type": "boolean"
+      }
+     }
+    ]
+   },
+   "post": {
+    "operationId": "insertVectorsInCollection",
+    "summary": "Insert one row or many, in a collection",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Written"
+        }
+       }
+      }
+     },
+     "201": {
+      "description": "Created",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Written"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Conflict",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Write"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/vectors/upsert": {
+   "post": {
+    "operationId": "upsertVectorsInCollection",
+    "summary": "Insert rows or replace those with the same ids, in a collection",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Written"
+        }
+       }
+      }
+     },
+     "201": {
+      "description": "Created",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Written"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Write"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/vectors/list": {
+   "post": {
+    "operationId": "listVectorsPostInCollection",
+    "summary": "List rows page by page, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Page"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/List"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/vectors/get": {
+   "post": {
+    "operationId": "fetchVectorsInCollection",
+    "summary": "Read rows by id, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Fetched"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Fetch"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/vectors/delete": {
+   "post": {
+    "operationId": "deleteVectorsInCollection",
+    "summary": "Delete rows by id or by filter, in a collection",
+    "x-permission": "delete",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Removed"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Remove"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/vectors/id/{id}": {
+   "get": {
+    "operationId": "getByIdInCollection",
+    "summary": "Read a row by id, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Row"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     },
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "$ref": "#/components/schemas/Id"
+      }
+     }
+    ]
+   },
+   "put": {
+    "operationId": "updateByIdInCollection",
+    "summary": "Change a row's vector or metadata, in a collection",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Update"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     },
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "$ref": "#/components/schemas/Id"
+      }
+     }
+    ]
+   },
+   "delete": {
+    "operationId": "deleteByIdInCollection",
+    "summary": "Delete a row by id, in a collection",
+    "x-permission": "delete",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     },
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "$ref": "#/components/schemas/Id"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/vectors/{index}": {
+   "get": {
+    "operationId": "getByIndexInCollection",
+    "summary": "Read a row by number, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Row"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     },
+     {
+      "name": "index",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   },
+   "put": {
+    "operationId": "updateByIndexInCollection",
+    "summary": "Change a row by number, in a collection",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Update"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     },
+     {
+      "name": "index",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   },
+   "delete": {
+    "operationId": "deleteByIndexInCollection",
+    "summary": "Delete a row by number, in a collection",
+    "x-permission": "delete",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     },
+     {
+      "name": "index",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/search": {
+   "post": {
+    "operationId": "searchInCollection",
+    "summary": "The k nearest rows, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Hits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Search"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/search/range": {
+   "post": {
+    "operationId": "searchRangeInCollection",
+    "summary": "Rows within a distance, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Hits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RangeSearch"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/search/batch": {
+   "post": {
+    "operationId": "searchBatchInCollection",
+    "summary": "Many searches at once, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BatchHits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BatchSearch"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/search/text": {
+   "post": {
+    "operationId": "searchTextInCollection",
+    "summary": "BM25 search over the text field, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScoredHits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TextSearch"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/search/hybrid": {
+   "post": {
+    "operationId": "searchHybridInCollection",
+    "summary": "Vector and text search fused, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScoredHits"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/HybridSearch"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/sql": {
+   "post": {
+    "operationId": "sqlInCollection",
+    "summary": "Run one SQL statement, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SqlResult"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Sql"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/txn/begin": {
+   "post": {
+    "operationId": "txnBeginInCollection",
+    "summary": "Start a transaction, in a collection",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Transaction"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/txn/commit": {
+   "post": {
+    "operationId": "txnCommitInCollection",
+    "summary": "Apply a transaction, in a collection",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Conflict",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Transaction"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/txn/rollback": {
+   "post": {
+    "operationId": "txnRollbackInCollection",
+    "summary": "Drop a transaction, in a collection",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Transaction"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/txn/vectors": {
+   "post": {
+    "operationId": "txnVectorsInCollection",
+    "summary": "Stage inserts, in a collection",
+    "x-permission": "write",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TransactionWrite"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/txn/delete": {
+   "post": {
+    "operationId": "txnDeleteInCollection",
+    "summary": "Stage a delete by number, in a collection",
+    "x-permission": "delete",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "txn_id": {
+          "type": "string"
+         },
+         "index": {
+          "type": "integer",
+          "minimum": 0
+         }
+        },
+        "required": [
+         "txn_id",
+         "index"
+        ]
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/txn/search": {
+   "post": {
+    "operationId": "txnSearchInCollection",
+    "summary": "Search including staged rows, in a collection",
+    "x-permission": "read",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "txn_id": {
+          "type": "string"
+         },
+         "query": {
+          "$ref": "#/components/schemas/Vector"
+         },
+         "k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "default": 10
+         },
+         "distance": {
+          "$ref": "#/components/schemas/Distance"
+         }
+        },
+        "required": [
+         "txn_id",
+         "query"
+        ]
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/train": {
+   "post": {
+    "operationId": "trainInCollection",
+    "summary": "Train the index, in a collection",
+    "x-permission": "admin",
+    "responses": {
+     "202": {
+      "description": "Queued",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Train"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/ivfdisk/train": {
+   "post": {
+    "operationId": "trainIvfdiskInCollection",
+    "summary": "Train an ivfdisk index, in a collection",
+    "x-permission": "admin",
+    "responses": {
+     "202": {
+      "description": "Queued",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Train"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/compact": {
+   "post": {
+    "operationId": "compactInCollection",
+    "summary": "Reclaim deleted rows, in a collection",
+    "x-permission": "admin",
+    "responses": {
+     "202": {
+      "description": "Queued",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/backup": {
+   "post": {
+    "operationId": "backupInCollection",
+    "summary": "Write a backup into the server's backup directory, in a collection",
+    "x-permission": "admin",
+    "responses": {
+     "202": {
+      "description": "Queued",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Conflict",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]([A-Za-z0-9._-]*[A-Za-z0-9_-])?$",
+          "maxLength": 128
+         }
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     }
+    ]
+   }
+  },
+  "/collections/{collection}/jobs/{job}": {
+   "get": {
+    "operationId": "jobInCollection",
+    "summary": "State of a queued job, in a collection",
+    "x-permission": "admin",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "collection",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_-]{1,63}$"
+      }
+     },
+     {
+      "name": "job",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "ApiKey": {
+    "type": "apiKey",
+    "in": "header",
+    "name": "X-API-Key"
+   },
+   "Bearer": {
+    "type": "http",
+    "scheme": "bearer"
+   }
+  },
+  "responses": {
+   "Error": {
+    "description": "400 bad request, 401 no valid key, 403 not permitted, 404 not found, 413 body too large, 429 over the rate limit or quota, 503 busy",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   }
+  },
+  "schemas": {
+   "Id": {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 255,
+    "description": "A row's stable id: 1 to 255 bytes without control characters. It survives compaction; the number of a row does not."
+   },
+   "Vector": {
+    "type": "array",
+    "items": {
+     "type": "number"
+    },
+    "description": "As many finite numbers as the database has dimensions"
+   },
+   "Metadata": {
+    "type": "object",
+    "additionalProperties": {
+     "type": [
+      "string",
+      "number",
+      "boolean"
+     ]
+    },
+    "description": "Stored as strings; the key chunk_id is reserved"
+   },
+   "Filter": {
+    "oneOf": [
+     {
+      "type": "string",
+      "description": "An expression, for example: color == \"red\" AND price < 10"
+     },
+     {
+      "type": "object",
+      "additionalProperties": {
+       "type": [
+        "string",
+        "number",
+        "boolean"
+       ]
+      },
+      "description": "Every field must equal its value"
+     }
+    ]
+   },
+   "Distance": {
+    "type": "string",
+    "enum": [
+     "euclidean",
+     "cosine",
+     "dot_product",
+     "manhattan",
+     "hamming"
+    ],
+    "default": "euclidean"
+   },
+   "Error": {
+    "type": "object",
+    "properties": {
+     "error": {
+      "type": "string"
+     },
+     "message": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "error"
+    ]
+   },
+   "Item": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "data": {
+      "$ref": "#/components/schemas/Vector"
+     },
+     "metadata": {
+      "$ref": "#/components/schemas/Metadata"
+     }
+    },
+    "required": [
+     "data"
+    ]
+   },
+   "Write": {
+    "oneOf": [
+     {
+      "$ref": "#/components/schemas/Item"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "vectors": {
+        "type": "array",
+        "items": {
+         "$ref": "#/components/schemas/Item"
+        }
+       }
+      },
+      "required": [
+       "vectors"
+      ]
+     }
+    ]
+   },
+   "Written": {
+    "type": "object",
+    "properties": {
+     "success": {
+      "type": "boolean"
+     },
+     "inserted": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "upserted": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "created": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "failed": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "indices": {
+      "type": "array",
+      "items": {
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "errors": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "item": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "id": {
+         "$ref": "#/components/schemas/Id"
+        },
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    },
+    "required": [
+     "success",
+     "failed",
+     "indices",
+     "errors"
+    ]
+   },
+   "Update": {
+    "type": "object",
+    "properties": {
+     "data": {
+      "$ref": "#/components/schemas/Vector"
+     },
+     "metadata": {
+      "$ref": "#/components/schemas/Metadata"
+     }
+    },
+    "minProperties": 1,
+    "description": "Fields left out keep their value; metadata keys are merged"
+   },
+   "Row": {
+    "type": "object",
+    "properties": {
+     "index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Row number; changes at compaction"
+     },
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "data": {
+      "$ref": "#/components/schemas/Vector"
+     },
+     "metadata": {
+      "$ref": "#/components/schemas/Metadata"
+     }
+    },
+    "required": [
+     "index"
+    ]
+   },
+   "Hit": {
+    "type": "object",
+    "properties": {
+     "index": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "distance": {
+      "type": "number"
+     },
+     "data": {
+      "$ref": "#/components/schemas/Vector"
+     },
+     "metadata": {
+      "$ref": "#/components/schemas/Metadata"
+     }
+    },
+    "required": [
+     "index",
+     "distance"
+    ]
+   },
+   "ScoredHit": {
+    "type": "object",
+    "properties": {
+     "index": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "score": {
+      "type": "number"
+     },
+     "distance": {
+      "type": "number"
+     },
+     "text_score": {
+      "type": "number"
+     },
+     "highlight": {
+      "type": "string"
+     },
+     "data": {
+      "$ref": "#/components/schemas/Vector"
+     },
+     "metadata": {
+      "$ref": "#/components/schemas/Metadata"
+     }
+    },
+    "required": [
+     "index",
+     "score"
+    ]
+   },
+   "Hits": {
+    "type": "object",
+    "properties": {
+     "results": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Hit"
+      }
+     },
+     "count": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "latency_ms": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "results",
+     "count"
+    ]
+   },
+   "ScoredHits": {
+    "type": "object",
+    "properties": {
+     "results": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/ScoredHit"
+      }
+     },
+     "count": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "latency_ms": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "results",
+     "count"
+    ]
+   },
+   "Search": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "$ref": "#/components/schemas/Vector"
+     },
+     "k": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "default": 10
+     },
+     "distance": {
+      "$ref": "#/components/schemas/Distance"
+     },
+     "filter": {
+      "$ref": "#/components/schemas/Filter"
+     },
+     "ef_search": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "HNSW candidates for this query"
+     },
+     "nprobe": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "Inverted lists probed for this query"
+     },
+     "include_vectors": {
+      "type": "boolean",
+      "default": false
+     },
+     "include_metadata": {
+      "type": "boolean"
+     },
+     "autocut": {
+      "type": "number",
+      "description": "Stop at this many jumps in distance"
+     }
+    },
+    "required": [
+     "query"
+    ]
+   },
+   "RangeSearch": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "$ref": "#/components/schemas/Vector"
+     },
+     "radius": {
+      "type": "number",
+      "minimum": 0,
+      "default": 1
+     },
+     "max_results": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "default": 100
+     },
+     "distance": {
+      "$ref": "#/components/schemas/Distance"
+     },
+     "filter": {
+      "$ref": "#/components/schemas/Filter"
+     },
+     "ef_search": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "HNSW candidates for this query"
+     },
+     "nprobe": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "Inverted lists probed for this query"
+     },
+     "include_vectors": {
+      "type": "boolean",
+      "default": false
+     },
+     "include_metadata": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "query"
+    ]
+   },
+   "BatchSearch": {
+    "type": "object",
+    "properties": {
+     "queries": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Vector"
+      },
+      "minItems": 1,
+      "maxItems": 10000
+     },
+     "k": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "default": 10
+     },
+     "distance": {
+      "$ref": "#/components/schemas/Distance"
+     },
+     "filter": {
+      "$ref": "#/components/schemas/Filter"
+     },
+     "ef_search": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "HNSW candidates for this query"
+     },
+     "nprobe": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "Inverted lists probed for this query"
+     },
+     "include_vectors": {
+      "type": "boolean",
+      "default": false
+     },
+     "include_metadata": {
+      "type": "boolean"
+     }
+    },
+    "description": "queries times k may not exceed 65536",
+    "required": [
+     "queries"
+    ]
+   },
+   "BatchHits": {
+    "type": "object",
+    "properties": {
+     "results": {
+      "type": "array",
+      "items": {
+       "type": "array",
+       "items": {
+        "$ref": "#/components/schemas/Hit"
+       }
+      }
+     },
+     "query_count": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "latency_ms": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "results",
+     "query_count"
+    ]
+   },
+   "TextSearch": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string"
+     },
+     "k": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "default": 10
+     },
+     "filter": {
+      "$ref": "#/components/schemas/Filter"
+     },
+     "prefix": {
+      "type": "string",
+      "enum": [
+       "off",
+       "last",
+       "star"
+      ],
+      "default": "off",
+      "description": "last: the last word may be unfinished; star: words ending in * are prefixes"
+     },
+     "fuzzy": {
+      "enum": [
+       0,
+       1,
+       2,
+       "auto"
+      ],
+      "default": 0,
+      "description": "Typing errors allowed per word"
+     },
+     "highlight": {
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "object",
+        "properties": {
+         "pre_tag": {
+          "type": "string",
+          "default": "<em>"
+         },
+         "post_tag": {
+          "type": "string",
+          "default": "</em>"
+         },
+         "max_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "default": 160
+         },
+         "escape_html": {
+          "type": "boolean",
+          "default": false
+         }
+        }
+       }
+      ]
+     },
+     "phrase": {
+      "type": "boolean",
+      "default": false,
+      "description": "Only rows with the words in this order"
+     },
+     "include_vectors": {
+      "type": "boolean"
+     },
+     "include_metadata": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "query"
+    ]
+   },
+   "HybridSearch": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "$ref": "#/components/schemas/Vector"
+     },
+     "text": {
+      "type": "string"
+     },
+     "k": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "default": 10
+     },
+     "distance": {
+      "$ref": "#/components/schemas/Distance"
+     },
+     "filter": {
+      "$ref": "#/components/schemas/Filter"
+     },
+     "ef_search": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "HNSW candidates for this query"
+     },
+     "nprobe": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "Inverted lists probed for this query"
+     },
+     "include_vectors": {
+      "type": "boolean",
+      "default": false
+     },
+     "include_metadata": {
+      "type": "boolean"
+     },
+     "prefix": {
+      "type": "string",
+      "enum": [
+       "off",
+       "last",
+       "star"
+      ],
+      "default": "off",
+      "description": "last: the last word may be unfinished; star: words ending in * are prefixes"
+     },
+     "fuzzy": {
+      "enum": [
+       0,
+       1,
+       2,
+       "auto"
+      ],
+      "default": 0,
+      "description": "Typing errors allowed per word"
+     },
+     "highlight": {
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "object",
+        "properties": {
+         "pre_tag": {
+          "type": "string",
+          "default": "<em>"
+         },
+         "post_tag": {
+          "type": "string",
+          "default": "</em>"
+         },
+         "max_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "default": 160
+         },
+         "escape_html": {
+          "type": "boolean",
+          "default": false
+         }
+        }
+       }
+      ]
+     },
+     "fusion": {
+      "type": "string",
+      "enum": [
+       "rrf",
+       "linear",
+       "dbsf"
+      ],
+      "default": "rrf"
+     },
+     "vector_weight": {
+      "type": "number",
+      "minimum": 0
+     },
+     "text_weight": {
+      "type": "number",
+      "minimum": 0
+     },
+     "rrf_k": {
+      "type": "number",
+      "exclusiveMinimum": 0
+     },
+     "candidates": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536
+     }
+    },
+    "required": [
+     "query",
+     "text"
+    ]
+   },
+   "List": {
+    "type": "object",
+    "properties": {
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "default": 100
+     },
+     "cursor": {
+      "type": "string"
+     },
+     "filter": {
+      "$ref": "#/components/schemas/Filter"
+     },
+     "include_vectors": {
+      "type": "boolean"
+     },
+     "include_metadata": {
+      "type": "boolean"
+     }
+    }
+   },
+   "Page": {
+    "type": "object",
+    "properties": {
+     "vectors": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Row"
+      }
+     },
+     "count": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "next_cursor": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "null after the last row"
+     }
+    },
+    "required": [
+     "vectors",
+     "count",
+     "next_cursor"
+    ]
+   },
+   "Fetch": {
+    "type": "object",
+    "properties": {
+     "ids": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Id"
+      },
+      "minItems": 1,
+      "maxItems": 10000
+     },
+     "include_vectors": {
+      "type": "boolean"
+     },
+     "include_metadata": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "ids"
+    ]
+   },
+   "Fetched": {
+    "type": "object",
+    "properties": {
+     "vectors": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Row"
+      }
+     },
+     "missing": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Id"
+      }
+     }
+    },
+    "required": [
+     "vectors",
+     "missing"
+    ]
+   },
+   "Remove": {
+    "oneOf": [
+     {
+      "type": "object",
+      "properties": {
+       "ids": {
+        "type": "array",
+        "items": {
+         "$ref": "#/components/schemas/Id"
+        },
+        "minItems": 1,
+        "maxItems": 10000
+       }
+      },
+      "required": [
+       "ids"
+      ]
+     },
+     {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "$ref": "#/components/schemas/Filter"
+       }
+      },
+      "required": [
+       "filter"
+      ]
+     }
+    ]
+   },
+   "Removed": {
+    "type": "object",
+    "properties": {
+     "deleted": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "missing": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Id"
+      }
+     }
+    },
+    "required": [
+     "deleted",
+     "missing"
+    ]
+   },
+   "Sql": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string",
+      "description": "One statement; UPDATE, INSERT and DELETE need those permissions"
+     }
+    },
+    "required": [
+     "query"
+    ]
+   },
+   "SqlResult": {
+    "oneOf": [
+     {
+      "type": "object",
+      "properties": {
+       "columns": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "row_count": {
+        "type": "integer",
+        "minimum": 0
+       },
+       "rows": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "index": {
+           "type": "integer",
+           "minimum": 0
+          },
+          "id": {
+           "$ref": "#/components/schemas/Id"
+          },
+          "distance": {
+           "type": "number"
+          },
+          "values": {
+           "type": "array",
+           "items": {
+            "type": [
+             "string",
+             "null"
+            ]
+           }
+          },
+          "metadata": {
+           "$ref": "#/components/schemas/Metadata"
+          }
+         }
+        }
+       }
+      },
+      "required": [
+       "columns",
+       "rows",
+       "row_count"
+      ]
+     },
+     {
+      "type": "object",
+      "properties": {
+       "affected": {
+        "type": "integer",
+        "minimum": 0
+       }
+      },
+      "required": [
+       "affected"
+      ]
+     }
+    ]
+   },
+   "Train": {
+    "type": "object",
+    "properties": {
+     "vectors": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Vector"
+      },
+      "minItems": 1
+     }
+    },
+    "required": [
+     "vectors"
+    ]
+   },
+   "Job": {
+    "type": "object",
+    "properties": {
+     "job_id": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "kind": {
+      "type": "string"
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "queued",
+       "running",
+       "succeeded",
+       "failed"
+      ]
+     },
+     "status_url": {
+      "type": "string"
+     },
+     "message": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "job_id",
+     "kind",
+     "status"
+    ]
+   },
+   "CollectionSpec": {
+    "type": "object",
+    "properties": {
+     "dimension": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536
+     },
+     "index": {
+      "type": "string",
+      "default": "hnsw",
+      "enum": [
+       "kdtree",
+       "hnsw",
+       "ivfpq",
+       "flat",
+       "ivfflat",
+       "pq",
+       "lsh",
+       "ivfsq8",
+       "diskann",
+       "ivfturboquant",
+       "ivfdisk",
+       "rabitq"
+      ]
+     },
+     "text_field": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "Metadata key searched by text"
+     },
+     "max_vectors": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "max_memory_bytes": {
+      "type": "integer",
+      "minimum": 0
+     }
+    },
+    "required": [
+     "dimension"
+    ]
+   },
+   "Collection": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/CollectionSpec"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "created_at": {
+        "type": "integer",
+        "minimum": 0
+       },
+       "vector_count": {
+        "type": "integer",
+        "minimum": 0
+       },
+       "memory_bytes": {
+        "type": "integer",
+        "minimum": 0
+       }
+      },
+      "required": [
+       "name"
+      ]
+     }
+    ]
+   },
+   "Collections": {
+    "type": "object",
+    "properties": {
+     "count": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "collections": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Collection"
+      }
+     }
+    },
+    "required": [
+     "count",
+     "collections"
+    ]
+   },
+   "Transaction": {
+    "type": "object",
+    "properties": {
+     "txn_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "txn_id"
+    ]
+   },
+   "TransactionWrite": {
+    "oneOf": [
+     {
+      "type": "object",
+      "properties": {
+       "txn_id": {
+        "type": "string"
+       },
+       "data": {
+        "$ref": "#/components/schemas/Vector"
+       }
+      },
+      "required": [
+       "txn_id",
+       "data"
+      ]
+     },
+     {
+      "type": "object",
+      "properties": {
+       "txn_id": {
+        "type": "string"
+       },
+       "vectors": {
+        "type": "array",
+        "items": {
+         "$ref": "#/components/schemas/Vector"
+        }
+       }
+      },
+      "required": [
+       "txn_id",
+       "vectors"
+      ]
+     }
+    ]
+   },
+   "Object": {
+    "type": "object"
+   }
+  }
+ }
+}

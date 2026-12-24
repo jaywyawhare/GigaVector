@@ -42,7 +42,7 @@ typedef enum {
     GV_API_PRINCIPAL_AUTH_MANAGER = 2
 } GV_ApiPrincipalKind;
 
-typedef struct {
+typedef struct GV_ApiPrincipal {
     char subject[128];                   /**< Principal id. */
     uint32_t permissions;                /**< GV_API_PERM_* granted by the credential. */
     GV_ApiPrincipalKind kind;
@@ -65,6 +65,9 @@ GV_ApiPolicy *api_policy_create(const GV_ApiPolicyConfig *config);
 
 /** @brief Destroy a policy (NULL-safe). */
 void api_policy_destroy(GV_ApiPolicy *policy);
+
+/** @brief Also accept @p key (borrowed, NULL = none) as a credential with every permission, next to an auth_manager. */
+void api_policy_set_admin_key(GV_ApiPolicy *policy, const char *key);
 
 /** @brief 1 when some credential source (api_key or auth_manager) is configured. */
 int api_policy_has_credentials(const GV_ApiPolicy *policy);

@@ -81,23 +81,15 @@ int gv_quota_get(const GV_QuotaManager *mgr, const char *tenant_id, GV_QuotaConf
 int gv_quota_remove(GV_QuotaManager *mgr, const char *tenant_id);
 
 /**
- * @brief Check whether an insert operation should be allowed/throttled for a tenant.
+ * @brief Advisory capacity check: counts outstanding reservations but reserves nothing.
+ *
+ * Two concurrent callers can both be admitted; use gv_quota_reserve_insert()
+ * when the answer must be binding.
  *
  * @param mgr Quota manager; must be non-NULL.
  * @param tenant_id Tenant identifier; must be non-NULL.
  * @param vector_count Number of vectors to insert.
  * @return Quota decision.
- */
-/**
- * @brief Advisory capacity check. Does NOT reserve.
- *
- * Because it reserves nothing, two concurrent callers can both be admitted
- * against the same pre-insert usage and then both record, pushing usage past
- * the cap. Use gv_quota_reserve_insert() when the answer must be binding;
- * this call is only safe for reporting and for single-threaded callers.
- *
- * It does account for outstanding reservations, so it will not admit work that
- * already-reserved requests have claimed.
  */
 GV_QuotaResult gv_quota_check_insert(GV_QuotaManager *mgr, const char *tenant_id, size_t vector_count);
 

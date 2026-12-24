@@ -38,6 +38,13 @@ void admin_jobs_destroy(GV_AdminJobs *jobs);
 int admin_jobs_submit(GV_AdminJobs *jobs, const char *kind, GV_JobFn fn, void *arg,
                       GV_JobFreeFn free_fn, uint64_t *id_out);
 
+/** @brief admin_jobs_submit for a job that belongs to @p scope (NULL = none), copied. */
+int admin_jobs_submit_scoped(GV_AdminJobs *jobs, const char *scope, const char *kind, GV_JobFn fn,
+                             void *arg, GV_JobFreeFn free_fn, uint64_t *id_out);
+
+/** @brief 1 when job @p id was submitted under @p scope (NULL = none). */
+int admin_jobs_in_scope(GV_AdminJobs *jobs, uint64_t id, const char *scope);
+
 /**
  * @brief Look up a recent job by id.
  * @return 0 when found, -1 when unknown or already evicted.

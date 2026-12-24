@@ -81,11 +81,6 @@ typedef struct GV_TieredManager GV_TieredManager;
  *
  * @param config Configuration to initialize.
  */
-/**
- * @brief Initialize a configuration structure with default values.
- *
- * @param config Configuration to apply/output.
- */
 void tiered_config_init(GV_TieredTenantConfig *config);
 
 /**
