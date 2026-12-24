@@ -39,6 +39,28 @@ static void round_trip(GV_IndexType type, int sidecar, const float *a, const flo
     gv_test_remove_db(path);
 }
 
+/** @brief Deleting a document works for ids of any length and leaves documents whose id only starts the same. */
+static void long_doc_id(const float *v) {
+    const size_t D = 4;
+    char doc[301], id[320];
+    memset(doc, 'd', sizeof(doc) - 1);
+    doc[sizeof(doc) - 1] = '\0';
+    GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open for long ids");
+    for (int i = 0; i < 2; ++i) {
+        snprintf(id, sizeof(id), "%s:%04d", doc, i);
+        ASSERT(db_add_vector_with_id(db, id, v, D) == 0, "add a chunk of the long document");
+    }
+    snprintf(id, sizeof(id), "%sx:0000", doc);
+    ASSERT(db_add_vector_with_id(db, id, v, D) == 0, "add a chunk of its neighbour");
+    ASSERT(db_delete_by_doc(db, doc) == 2, "delete_by_doc removes both chunks of a 300 byte id");
+    size_t at;
+    ASSERT(db_get_index_by_id(db, id, &at) == 0, "the neighbour stays");
+    doc[70] = '\0';
+    ASSERT(db_delete_by_doc(db, doc) == 0, "a prefix of the id is another document");
+    db_close(db);
+}
+
 int main(void) {
     const size_t D = 4;
     float a[4], b[4], c[4];
@@ -67,6 +89,8 @@ int main(void) {
 
     round_trip(GV_INDEX_TYPE_FLAT, 1, a, b);
     round_trip(GV_INDEX_TYPE_HNSW, 0, a, b);
+
+    long_doc_id(a);
 
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL IDENTITY-SEAM TESTS PASSED\n", failures);
     return failures ? 1 : 0;

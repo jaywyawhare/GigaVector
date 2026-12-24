@@ -624,8 +624,8 @@ int db_delete_by_id(GV_Database *db, const char *string_id) {
 }
 
 typedef struct {
-    const char *prefix;
-    size_t prefix_len;
+    const char *doc_id;
+    size_t doc_len;
     char **ids;
     size_t count;
     size_t cap;
@@ -634,7 +634,7 @@ typedef struct {
 static int db_doc_scan_cb(const char *id, size_t index, void *ctx) {
     (void)index;
     DbDocScanCtx *c = (DbDocScanCtx *)ctx;
-    if (strncmp(id, c->prefix, c->prefix_len) != 0) {
+    if (strncmp(id, c->doc_id, c->doc_len) != 0 || id[c->doc_len] != ':') {
         return 0;
     }
     if (c->count == c->cap) {
@@ -658,12 +658,7 @@ int db_delete_by_doc(GV_Database *db, const char *doc_id) {
     if (db == NULL || doc_id == NULL) {
         return -1;
     }
-    char prefix[64];
-    int pn = snprintf(prefix, sizeof(prefix), "%s:", doc_id);
-    if (pn < 0 || (size_t)pn >= (int)sizeof(prefix)) {
-        return -1;
-    }
-    DbDocScanCtx ctx = { prefix, (size_t)pn, NULL, 0, 0 };
+    DbDocScanCtx ctx = { doc_id, strlen(doc_id), NULL, 0, 0 };
     pthread_rwlock_rdlock(&db->rwlock);
     point_id_iterate(db->id_map, db_doc_scan_cb, &ctx);
     pthread_rwlock_unlock(&db->rwlock);
