@@ -1,5 +1,5 @@
 # Local single-node GigaVector server.
-#   docker compose up --build
+#   GV_API_KEY=$(openssl rand -hex 32) docker compose up --build
 #   curl http://localhost:8080/health
 services:
   gigavector:
@@ -11,10 +11,10 @@ services:
       GV_PORT: "8080"
       GV_DIMENSION: "128"
       GV_INDEX: "hnsw"
-      # Set an API key to require authentication for mutating/admin endpoints.
-      # GV_API_KEY: "change-me"
-      # Or, for local dev only, allow unauthenticated writes:
-      GV_ALLOW_UNAUTH: "1"
+      # Clients send this as X-API-Key. Compose refuses to start without it.
+      GV_API_KEY: "${GV_API_KEY:?set GV_API_KEY to a long random string}"
+      # Metadata field indexed for text and hybrid search; empty is off.
+      GV_TEXT_FIELD: "${GV_TEXT_FIELD:-}"
     volumes:
       - gigavector-data:/data
     restart: unless-stopped

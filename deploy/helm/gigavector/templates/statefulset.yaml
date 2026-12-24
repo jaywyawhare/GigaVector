@@ -35,8 +35,10 @@ spec:
               value: {{ .Values.server.dimension | quote }}
             - name: GV_INDEX
               value: {{ .Values.server.index | quote }}
+            {{- if .Values.server.threads }}
             - name: GV_THREADS
               value: {{ .Values.server.threads | quote }}
+            {{- end }}
             {{- if .Values.server.apiKey }}
             - name: GV_API_KEY
               valueFrom:
@@ -47,23 +49,48 @@ spec:
             - name: GV_ALLOW_UNAUTH
               value: "1"
             {{- end }}
+            {{- if .Values.server.keysSecret }}
+            - name: GV_KEYS_FILE
+              value: /etc/gigavector/keys.json
+            {{- end }}
+            {{- if .Values.server.textField }}
+            - name: GV_TEXT_FIELD
+              value: {{ .Values.server.textField | quote }}
+            {{- end }}
+            {{- if .Values.server.backupDir }}
+            - name: GV_BACKUP_DIR
+              value: {{ .Values.server.backupDir | quote }}
+            {{- end }}
+            - name: GV_MAX_OPEN_COLLECTIONS
+              value: {{ .Values.server.maxOpenCollections | quote }}
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 5
+            failureThreshold: {{ .Values.server.startupFailureThreshold }}
           livenessProbe:
             httpGet:
-              path: /health
+              path: /livez
               port: http
-            initialDelaySeconds: 5
             periodSeconds: 15
+            timeoutSeconds: 5
           readinessProbe:
             httpGet:
-              path: /health
+              path: /readyz
               port: http
-            initialDelaySeconds: 3
             periodSeconds: 10
+            timeoutSeconds: 5
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - name: data
               mountPath: /data
+            {{- if .Values.server.keysSecret }}
+            - name: keys
+              mountPath: /etc/gigavector
+              readOnly: true
+            {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -76,10 +103,17 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if not .Values.persistence.enabled }}
+      {{- if or .Values.server.keysSecret (not .Values.persistence.enabled) }}
       volumes:
+        {{- if not .Values.persistence.enabled }}
         - name: data
           emptyDir: {}
+        {{- end }}
+        {{- with .Values.server.keysSecret }}
+        - name: keys
+          secret:
+            secretName: {{ . }}
+        {{- end }}
       {{- end }}
   {{- if .Values.persistence.enabled }}
   volumeClaimTemplates:

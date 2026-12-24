@@ -9,11 +9,22 @@ server:
   port: 8080
   dimension: 128
   index: hnsw        # kdtree | hnsw | ivfpq | flat
-  threads: 4
+  # Worker threads; empty means one per CPU the pod may use (4 to 64).
+  threads: ""
   # API key for authenticating mutating/admin endpoints. When empty and
   # allowUnauthenticated is false, the server runs read-only for writers.
   apiKey: ""
   allowUnauthenticated: false
+  # Name of an existing Secret whose key "keys.json" lists API keys with
+  # permissions per collection and quotas ("gvserver new-key" makes one).
+  keysSecret: ""
+  # Metadata field of the main database to index for text search.
+  textField: ""
+  # Directory POST /backup writes to, on the data volume or an extra one.
+  backupDir: ""
+  maxOpenCollections: 64
+  # Opening a large database replays its log first; 5 s per attempt.
+  startupFailureThreshold: 120
 
 persistence:
   enabled: true
