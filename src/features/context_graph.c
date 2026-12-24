@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include <stdlib.h>
 #include "core/memory.h"
 #include <string.h>
@@ -269,6 +270,34 @@ static int parse_relationships_json(const char *json_response, GV_GraphRelations
     return 0;
 }
 
+/** @brief printf into a new string; the caller frees it, NULL on failure. */
+__attribute__((format(printf, 1, 2))) static char *cg_format(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int len = vsnprintf(NULL, 0, fmt, args);
+    va_end(args);
+    char *out = len >= 0 ? (char *)gv_alloc((size_t)len + 1) : NULL;
+    if (out != NULL) {
+        va_start(args, fmt);
+        vsnprintf(out, (size_t)len + 1, fmt, args);
+        va_end(args);
+    }
+    return out;
+}
+
+/** @brief Names of @p entities joined by ", "; the caller frees it, NULL without memory. */
+static char *cg_entity_names(const GV_GraphEntity *entities, size_t count) {
+    size_t size = 1, pos = 0;
+    for (size_t i = 0; i < count; i++) size += strlen(entities[i].name) + 2;
+    char *names = (char *)gv_alloc(size);
+    if (names == NULL) return NULL;
+    names[0] = '\0';
+    for (size_t i = 0; i < count; i++) {
+        pos += (size_t)snprintf(names + pos, size - pos, "%s%s", i > 0 ? ", " : "", entities[i].name);
+    }
+    return names;
+}
+
 /** @brief JSON reply of @p llm to @p prompt under the system message @p system; the caller frees it, NULL on failure. */
 static char *ask_llm(GV_LLM *llm, char *system, char *prompt) {
     GV_LLMMessage messages[2];
@@ -286,8 +315,7 @@ static int extract_entities_llm(GV_LLM *llm, const char *text, const char *user_
         return -1;
     }
     
-    char prompt[8192];
-    snprintf(prompt, sizeof(prompt),
+    char *prompt = cg_format(
         "You are an expert at extracting entities from text. Extract all entities mentioned in the following text.\n\n"
         "If the text contains self-references like 'I', 'me', 'my', use '%s' as the entity name.\n\n"
         "For each entity, provide:\n"
@@ -297,8 +325,10 @@ static int extract_entities_llm(GV_LLM *llm, const char *text, const char *user_
         "Return a JSON object in this format:\n"
         "{\"entities\": [{\"entity\": \"name\", \"entity_type\": \"type\"}, ...]}",
         user_id ? user_id : "user", text);
-    
+    if (prompt == NULL) return -1;
+
     char *reply = ask_llm(llm, "You are an expert at extracting entities from text. Return only valid JSON.", prompt);
+    gv_free(prompt);
     if (reply == NULL) return -1;
     int rc = parse_entities_json(reply, entities, entity_count);
     gv_free(reply);
@@ -312,16 +342,10 @@ static int extract_relationships_llm(GV_LLM *llm, const char *text, const char *
         return -1;
     }
     
-    char entity_list[4096] = "";
-    for (size_t i = 0; i < entity_count && i < 50; i++) {
-        if (i > 0) {
-            strncat(entity_list, ", ", sizeof(entity_list) - strlen(entity_list) - 1);
-        }
-        strncat(entity_list, entities[i].name, sizeof(entity_list) - strlen(entity_list) - 1);
-    }
-    
-    char prompt[8192];
-    snprintf(prompt, sizeof(prompt),
+    char *entity_list = cg_entity_names(entities, entity_count);
+    if (entity_list == NULL) return -1;
+
+    char *prompt = cg_format(
         "You are an expert at extracting relationships between entities from text.\n\n"
         "If the text contains self-references like 'I', 'me', 'my', use '%s' as the source entity.\n\n"
         "Entities mentioned: %s\n\n"
@@ -330,8 +354,11 @@ static int extract_relationships_llm(GV_LLM *llm, const char *text, const char *
         "{\"relationships\": [{\"source\": \"entity1\", \"relationship\": \"relationship_type\", \"destination\": \"entity2\"}, ...]}\n\n"
         "Relationship types should be concise and timeless (e.g., 'knows', 'works_with', 'located_in').",
         user_id ? user_id : "user", entity_list, text);
-    
+    gv_free(entity_list);
+    if (prompt == NULL) return -1;
+
     char *reply = ask_llm(llm, "You are an expert at extracting relationships from text. Return only valid JSON.", prompt);
+    gv_free(prompt);
     if (reply == NULL) return -1;
     int rc = parse_relationships_json(reply, relationships, relationship_count);
     gv_free(reply);

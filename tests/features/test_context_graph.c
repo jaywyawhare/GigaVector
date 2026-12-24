@@ -9,6 +9,29 @@
 #include "features/context_graph.h"
 #include "features/knowledge_graph.h"
 #include "multimodal/llm.h"
+#include "../../src/features/context_graph.c"
+
+static char *g_prompts[2];
+static int g_prompt_count;
+
+/** @brief Stands in for the LLM of the context graph compiled above: keeps the prompt and names 60 long entities. */
+int llm_generate_response(GV_LLM *llm, const GV_LLMMessage *messages, size_t message_count,
+                          const char *response_format, GV_LLMResponse *response) {
+    (void)llm;
+    (void)response_format;
+    assert(message_count == 2 && g_prompt_count < 2);
+    g_prompts[g_prompt_count++] = gv_dup_cstr(messages[1].content);
+    memset(response, 0, sizeof(*response));
+    char *reply = (char *)gv_alloc(16384);
+    assert(reply != NULL);
+    size_t n = (size_t)snprintf(reply, 16384, "{\"entities\": [");
+    for (int i = 0; i < 60; i++) {
+        n += (size_t)snprintf(reply + n, 16384 - n, "%s{\"entity\": \"%0150d\"}", i ? ", " : "", i);
+    }
+    snprintf(reply + n, 16384 - n, "]}");
+    response->content = reply;
+    return 0;
+}
 
 static void test_context_graph_create_destroy(void) {
     GV_ContextGraphConfig config = context_graph_config_default();
@@ -236,6 +259,42 @@ static void test_context_graph_dedup_traversal_delete(void) {
     context_graph_destroy(graph);
 }
 
+static void test_context_graph_prompt_full_length(void) {
+    GV_ContextGraphConfig config = context_graph_config_default();
+    int llm;
+    config.llm = &llm;
+    GV_ContextGraph *graph = context_graph_create(&config);
+    assert(graph != NULL);
+
+    size_t len = 20000;
+    char *text = (char *)gv_alloc(len + 1);
+    assert(text != NULL);
+    memset(text, 'w', len);
+    memcpy(text + len - 8, "THE_TAIL", 9);
+
+    GV_GraphEntity *entities;
+    GV_GraphRelationship *relationships;
+    size_t entity_count, relationship_count;
+    assert(context_graph_extract(graph, text, "u1", NULL, NULL, &entities, &entity_count, &relationships,
+                                 &relationship_count) == 0);
+    assert(g_prompt_count == 2 && entity_count == 60 && relationship_count == 0);
+    for (int i = 0; i < 2; i++) {
+        assert(strstr(g_prompts[i], text) != NULL);
+        assert(strstr(g_prompts[i], "use 'u1' as") != NULL);
+    }
+    assert(strstr(g_prompts[0], "Return a JSON object in this format:") != NULL);
+    assert(strstr(g_prompts[1], "Relationship types should be concise") != NULL);
+    for (size_t i = 0; i < entity_count; i++) {
+        assert(strstr(g_prompts[1], entities[i].name) != NULL);
+        graph_entity_free(&entities[i]);
+    }
+    gv_free(entities);
+    gv_free(g_prompts[0]);
+    gv_free(g_prompts[1]);
+    gv_free(text);
+    context_graph_destroy(graph);
+}
+
 static void test_json_parsing(void) {
 }
 
@@ -245,6 +304,7 @@ int main(void) {
     test_context_graph_add_relationships();
     test_context_graph_search();
     test_context_graph_dedup_traversal_delete();
+    test_context_graph_prompt_full_length();
     test_json_parsing();
     return 0;
 }
