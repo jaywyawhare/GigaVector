@@ -416,14 +416,20 @@ static void send_ae_reply(GV_Raft *r, int to, int success, uint64_t match) {
     r->cb.send(r->cb.ctx, to, &reply);
 }
 
-static void handle_append_entries(GV_Raft *r, const GV_RaftMsg *msg) {
+/** @brief Accept the sender as leader of its term; -1 when the message is stale (answered) or was not taken. */
+static int follow_leader(GV_Raft *r, const GV_RaftMsg *msg) {
     if (msg->term < r->current_term) {
         send_ae_reply(r, msg->from, 0, 0);
-        return;
+        return -1;
     }
-    if (become_follower(r, msg->term) != 0) return;
+    if (become_follower(r, msg->term) != 0) return -1;
     r->leader_id = msg->from;
     reset_election_timer(r);
+    return 0;
+}
+
+static void handle_append_entries(GV_Raft *r, const GV_RaftMsg *msg) {
+    if (follow_leader(r, msg) != 0) return;
 
     uint64_t prev = msg->prev_log_index;
     uint64_t prev_term = msg->prev_log_term;
@@ -509,13 +515,7 @@ static void send_snapshot_reply(GV_Raft *r, int to, uint64_t snap_index, int suc
 }
 
 static void handle_install_snapshot(GV_Raft *r, const GV_RaftMsg *msg) {
-    if (msg->term < r->current_term) {
-        send_ae_reply(r, msg->from, 0, 0);
-        return;
-    }
-    if (become_follower(r, msg->term) != 0) return;
-    r->leader_id = msg->from;
-    reset_election_timer(r);
+    if (follow_leader(r, msg) != 0) return;
 
     uint64_t si = msg->last_log_index;
     uint64_t st = msg->last_log_term;
