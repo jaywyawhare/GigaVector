@@ -30,6 +30,8 @@ tiers:
       why: "all-or-nothing batch, partial-failure visibility"
       files:
         - storage/bulk_import.c
+        - storage/db_ids.c
+        - storage/arrow_import.c
         - storage/document_ingest.c
     - ref: "cache.qnt"
       why: "cache coherence, no stale-after-invalidate"
@@ -67,9 +69,11 @@ tiers:
         - storage/db_resource.c
         - storage/db_stats.c
         - storage/db_io.c
+        - storage/db_text.c
         - storage/db_search.c
         - storage/db_write.c
         - storage/db_maintenance.c
+        - storage/soa_watch.c
     - ref: "memory_layer.qnt"
       why: "memory tier promotion/consolidation, no loss"
       files:
@@ -84,6 +88,7 @@ tiers:
     - ref: "namespace.qnt"
       why: "namespace/alias resolution, no dangling alias"
       files:
+        - admin/collections.c
         - admin/namespace.c
         - api/alias.c
     - ref: "quota.qnt"
@@ -200,6 +205,10 @@ tiers:
       why: "harness exists but does not discharge (INTRACTABLE) -- doc frequency never exceeds corpus size (negative IDF corrupts every score), scores never NaN, results best-first"
       files:
         - multimodal/bm25.c
+        - multimodal/text_index.c
+        - multimodal/text_query.c
+        - multimodal/post_list.c
+        - multimodal/maxscore.c
         - multimodal/tokenizer.c
     - ref: "harness_compression.c"
       why: "harness exists but does not discharge (INTRACTABLE) -- compress/decompress is the identity, compress_bound really bounds, decompressing arbitrary bytes is memory-safe"
@@ -251,21 +260,40 @@ tiers:
         - core/tcalloc.c
         - features/cypher_vector.c
         - storage/object_store.c
+        - storage/object_store_s3.c
+        - storage/sigv4.c
+        - index/cold_aux.c
+        - index/cold_build.c
+        - index/cold_cache.c
+        - index/cold_docs.c
+        - index/cold_fetch.c
+        - index/cold_format.c
+        - index/cold_gc.c
+        - index/cold_index.c
+        - index/cold_query.c
+        - storage/page_file.c
         - storage/document_extract.c
         - api/txn_registry.c
         - features/graph_distributed.c
         - features/graph_prop_index.c
         - features/graph_rpc.c
         - features/graph_schema.c
+        - index/hnsw_bulk.c
+        - index/hnsw_bulk_kernel.c
         - index/hnsw_filtered.c
+        - index/hnsw_links.c
+        - index/hnsw_sketch.c
         - search/cross_encoder_rerank.c
         - search/sparse_dense_fusion.c
         - api/admin_jobs.c
+        - api/maintenance.c
+        - api/api_keys.c
         - api/api_policy.c
         - core/numfmt.c
         - multimodal/provider_http.c
         - search/fusion.c
         - storage/db_index_ops.c
+        - storage/db_linker.c
         - storage/db_memory.c
         - storage/repl_log.c
     - ref: "tests + harness_ann_index.c"
@@ -273,6 +301,7 @@ tiers:
       files:
         - index/diskann.c
         - index/ivf_base.c
+        - index/ivf_parallel.c
         - index/ivfdisk.c
         - index/ivfflat.c
         - index/ivfpq.c
@@ -280,6 +309,7 @@ tiers:
         - index/ivfturboquant.c
         - index/lsh.c
         - index/rabitq.c
+        - index/rabitq_code.c
     - ref: "tests + harness_arena.c"
       why: "shares its contract with the representative verified in harness_arena.c, but is NOT itself symbolically executed -- covered by unit/differential tests only"
       files:
@@ -316,18 +346,28 @@ tiers:
       files:
         - features/context_graph.c
         - features/graph_classify.c
+        - features/graph_db_paged.c
         - features/graph_db_persist.c
         - features/graph_db_traverse.c
+        - features/graph_interval.c
         - features/graph_linkpred.c
+        - features/graph_reach.c
         - features/knowledge_graph.c
         - features/knowledge_graph_persist.c
         - features/knowledge_graph_query.c
+        - features/knowledge_graph_vector.c
         - features/recommend.c
     - ref: "tests + harness_grpc_frame.c"
       why: "shares its contract with the representative verified in harness_grpc_frame.c, but is NOT itself symbolically executed -- covered by unit/differential tests only"
       files:
         - api/python_compat.c
+        - api/rest_admin.c
+        - api/rest_collections.c
         - api/rest_handlers.c
+        - api/rest_points.c
+        - api/rest_routes.c
+        - api/rest_search.c
+        - api/rest_text.c
         - api/server.c
     - ref: "tests + harness_metadata.c"
       why: "shares its contract with the representative verified in harness_metadata.c, but is NOT itself symbolically executed -- covered by unit/differential tests only"
@@ -341,6 +381,9 @@ tiers:
       files:
         - features/cypher.c
         - features/cypher_frontend.c
+        - features/cypher_match.c
+        - features/cypher_nearest.c
+        - features/cypher_project.c
         - features/json_index.c
         - features/sql.c
         - features/sql_lexer.c
@@ -386,6 +429,8 @@ tiers:
         - multimodal/embedding.c
         - multimodal/multimodal.c
         - multimodal/multivec.c
+        - multimodal/text_store.c
+        - multimodal/text_highlight.c
         - specialized/agent.c
         - specialized/optimizer.c
         - storage/document_search.c
