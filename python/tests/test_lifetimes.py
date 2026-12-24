@@ -111,5 +111,62 @@ class TestStructStrings(LifetimeCase):
         self.assertEqual(seen, [("http://host/one", "0123456789abcde")])
 
 
+class TestTransactions(LifetimeCase):
+    def test_mvcc_manager_outlives_transaction(self) -> None:
+        self.survive("""
+            txn = gv.MVCCManager(3).begin()
+            gc.collect()
+            slot = txn.add_vector([1.0, 2.0, 3.0])
+            assert txn.get_vector(slot, 3) == [1.0, 2.0, 3.0]
+            txn.commit()
+        """)
+
+    def test_mvcc_manager_closed(self) -> None:
+        self.survive("""
+            mgr = gv.MVCCManager(3)
+            txn = mgr.begin()
+            mgr.close()
+            refused(txn.add_vector, [1.0, 2.0, 3.0])
+            refused(txn.commit)
+            assert txn.count == 0 and txn.status == gv.TxnStatus.ABORTED
+        """)
+
+    def test_mvcc_after_commit(self) -> None:
+        self.survive("""
+            mgr = gv.MVCCManager(3)
+            for end, status in ("commit", gv.TxnStatus.COMMITTED), ("rollback", gv.TxnStatus.ABORTED):
+                with mgr.begin() as txn:
+                    number = txn.id
+                    getattr(txn, end)()
+                junk = [bytes(120) for _ in range(1000)]
+                assert txn.status == status and txn.id == number
+                refused(txn.add_vector, [1.0, 2.0, 3.0])
+                refused(txn.commit)
+                assert txn.count == 0
+        """)
+
+    def test_database_closed(self) -> None:
+        self.survive("""
+            db = database()
+            txn, other = db.begin(), db.begin()
+            txn.add_vector([1.0, 2.0, 3.0])
+            db.close()
+            refused(txn.search, [1.0, 0.0, 0.0], 1)
+            refused(txn.commit)
+            other.rollback()
+        """)
+
+    def test_database_after_commit(self) -> None:
+        self.survive("""
+            db = database()
+            for end in "commit", "rollback":
+                txn = db.begin()
+                getattr(txn, end)()
+                refused(txn.add_vector, [1.0, 2.0, 3.0])
+                refused(txn.search, [1.0, 0.0, 0.0], 1)
+                refused(txn.delete, 0)
+        """)
+
+
 if __name__ == "__main__":
     unittest.main()

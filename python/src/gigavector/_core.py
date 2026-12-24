@@ -109,6 +109,20 @@ class _AutoClose:
         self.close()
 
 
+def _depend(child: Any, slot: Any, parent: Any) -> None:
+    """Keep ``parent`` alive in ``slot`` of ``child``, and close ``child`` before ``parent`` closes."""
+    child.__dict__.setdefault("_parents", {})[slot] = parent
+    if parent is not None:
+        parent.__dict__.setdefault("_dependents", weakref.WeakSet()).add(child)
+
+
+def _close_dependents(parent: Any) -> None:
+    """Close what still uses the C object of ``parent``."""
+    for child in list(parent.__dict__.get("_dependents", ())):
+        if any(held is parent for held in child._parents.values()):
+            child.close()
+
+
 def _pairs(metadata: Any, keepalive: list) -> tuple[CData, CData, int]:
     """Metadata as parallel C key and value arrays."""
     if not metadata:
@@ -601,7 +615,6 @@ class Database(_Closeable):
         self._owned = owned
         self._use_cv = threading.Condition()
         self._in_flight = 0
-        self._dependents: weakref.WeakSet[Any] = weakref.WeakSet()
         self._tls = threading.local()
         self._retry_policy = retry_policy if retry_policy is not None else VECTOR_RETRY
 
@@ -742,8 +755,7 @@ class Database(_Closeable):
             self._closed = True
             while self._in_flight > own:
                 cv.wait()
-            for dependent in list(self._dependents):
-                dependent.close()
+            _close_dependents(self)
             handle, self._db = self._db, ffi.NULL
         if self._owned and handle is not None and handle != ffi.NULL:
             lib.gv_db_close(handle)
@@ -5390,6 +5402,12 @@ class DBTransaction:
         self._db = db
         self._txn = handle
         self._done = False
+        _depend(self, "db", db)
+
+    def close(self) -> None:
+        """Drop the staged writes; a later commit fails."""
+        handle, self._txn = self._txn, ffi.NULL
+        lib.gv_db_rollback(handle)
 
     def add_vector(self, vector: Sequence[float]) -> None:
         buf = ffi.new("float[]", [float(x) for x in vector])
@@ -5419,7 +5437,8 @@ class DBTransaction:
         """Apply the transaction. Raises ``TransactionConflict`` on a write-write conflict."""
         if self._done:
             return
-        rc = lib.gv_db_commit(self._txn)
+        handle, self._txn = self._txn, ffi.NULL
+        rc = lib.gv_db_commit(handle)
         self._done = True
         if rc == 1:
             raise TransactionConflict("transaction aborted: write-write conflict")
@@ -5428,7 +5447,7 @@ class DBTransaction:
 
     def rollback(self) -> None:
         if not self._done:
-            lib.gv_db_rollback(self._txn)
+            self.close()
             self._done = True
 
     def __enter__(self) -> "DBTransaction":
@@ -5446,17 +5465,25 @@ class TransactionConflict(RuntimeError):
 
 
 class Transaction:
-    def __init__(self, txn, dimension: int):
+    def __init__(self, txn, dimension: int, manager: "MVCCManager | None" = None):
         self._txn = txn
         self._dimension = dimension
+        self._id = lib.gv_txn_id(txn)
+        self._status = TxnStatus.ACTIVE
+        _depend(self, "manager", manager)
+
+    def close(self) -> None:
+        """Roll back unless the transaction has ended."""
+        if self._status == TxnStatus.ACTIVE:
+            self.rollback()
 
     @property
     def id(self) -> int:
-        return lib.gv_txn_id(self._txn)
+        return self._id
 
     @property
     def status(self) -> TxnStatus:
-        return TxnStatus(lib.gv_txn_status(self._txn))
+        return self._status
 
     def add_vector(self, data: list[float]) -> int:
         arr = _float_rows([data], self._dimension)
@@ -5484,10 +5511,12 @@ class Transaction:
     def commit(self) -> None:
         if lib.gv_txn_commit(self._txn) != 0:
             raise RuntimeError("Transaction commit failed")
+        self._txn, self._status = ffi.NULL, TxnStatus.COMMITTED
 
     def rollback(self) -> None:
         if lib.gv_txn_rollback(self._txn) != 0:
             raise RuntimeError("Transaction rollback failed")
+        self._txn, self._status = ffi.NULL, TxnStatus.ABORTED
 
     def __enter__(self):
         return self
@@ -5510,6 +5539,7 @@ class MVCCManager(_AutoClose):
 
     def close(self) -> None:
         if self._mgr != ffi.NULL:
+            _close_dependents(self)
             lib.gv_mvcc_destroy(self._mgr)
             self._mgr = ffi.NULL
 
@@ -5517,7 +5547,7 @@ class MVCCManager(_AutoClose):
         txn = lib.gv_txn_begin(self._mgr)
         if txn == ffi.NULL:
             raise RuntimeError("Failed to begin transaction")
-        return Transaction(txn, self._dimension)
+        return Transaction(txn, self._dimension, self)
 
     def gc(self) -> int:
         return lib.gv_mvcc_gc(self._mgr)
@@ -8708,7 +8738,7 @@ class Pipeline(_Closeable):
         self._pipe = lib.gv_pipeline_create(self._db._db)
         if self._pipe == ffi.NULL:
             raise RuntimeError("Failed to create pipeline")
-        self._db._dependents.add(self)
+        _depend(self, "db", self._db)
 
     def close(self) -> None:
         if self._pipe != ffi.NULL:
