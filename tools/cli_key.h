@@ -1,6 +1,6 @@
 /**
  * @file cli_key.h
- * @brief Shared backup/restore CLI helper for reading the encryption password off argv.
+ * @brief What the backup and restore tools share: the password, progress and the result report.
  */
 #ifndef GIGAVECTOR_TOOLS_CLI_KEY_H
 #define GIGAVECTOR_TOOLS_CLI_KEY_H
@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "storage/backup.h"
 
 #define GV_CLI_KEY_MAX 1024
 
@@ -51,6 +53,37 @@ static int cli_resolve_key(const char *argv_key, const char *key_file, char *buf
 static void cli_wipe_key(char *buf, size_t n) {
     volatile char *p = buf;
     for (size_t i = 0; i < n; i++) p[i] = 0;
+}
+
+/** @brief Progress callback printing one self-overwriting line. */
+static void cli_progress(size_t current, size_t total, void *user_data) {
+    (void)user_data;
+    if (total == 0) return;
+    printf("\rProgress: %d%% (%zu / %zu vectors)", (int)((current * 100) / total), current, total);
+    fflush(stdout);
+    if (current == total) printf("\n");
+}
+
+/** @brief Print the outcome of @p action ("Backup"), free @p result and return the exit code. */
+static int cli_finish(GV_BackupResult *result, const char *action, const char *done,
+                      const char *dest, int verbose) {
+    if (!result) {
+        fprintf(stderr, "Error: %s failed (unknown error)\n", action);
+        return 1;
+    }
+    int ok = result->success;
+    if (!ok) {
+        fprintf(stderr, "Error: %s\n", result->error_message ? result->error_message : "Unknown error");
+    } else if (verbose) {
+        printf("\n%s completed successfully!\n", action);
+        printf("  Vectors: %llu\n", (unsigned long long)result->vectors_processed);
+        printf("  Bytes: %llu\n", (unsigned long long)result->bytes_processed);
+        printf("  Time: %.2f seconds\n", result->elapsed_seconds);
+    } else {
+        printf("%s: %s\n", done, dest);
+    }
+    backup_result_free(result);
+    return ok ? 0 : 1;
 }
 
 #endif

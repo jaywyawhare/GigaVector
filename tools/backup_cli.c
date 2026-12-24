@@ -32,18 +32,6 @@ static void print_usage(const char *program) {
     printf("  %s -s db.gvdb -d backup.gvb --compress --key-file /run/secrets/gv_key\n", program);
 }
 
-static void progress_callback(size_t current, size_t total, void *user_data) {
-    int verbose = *(int *)user_data;
-    if (verbose && total > 0) {
-        int percent = (int)((current * 100) / total);
-        printf("\rProgress: %d%% (%zu / %zu vectors)", percent, current, total);
-        fflush(stdout);
-        if (current == total) {
-            printf("\n");
-        }
-    }
-}
-
 int main(int argc, char *argv[]) {
     const char *source = NULL;
     const char *dest = NULL;
@@ -111,31 +99,9 @@ int main(int argc, char *argv[]) {
 
     GV_BackupResult *result = backup_create_from_file(
         source, dest, &options,
-        verbose ? progress_callback : NULL,
-        &verbose
+        verbose ? cli_progress : NULL, NULL
     );
 
     cli_wipe_key(key_buf, sizeof(key_buf));
-    if (!result) {
-        fprintf(stderr, "Error: Backup failed (unknown error)\n");
-        return 1;
-    }
-
-    if (!result->success) {
-        fprintf(stderr, "Error: %s\n", result->error_message ? result->error_message : "Unknown error");
-        backup_result_free(result);
-        return 1;
-    }
-
-    if (verbose) {
-        printf("\nBackup completed successfully!\n");
-        printf("  Vectors: %llu\n", (unsigned long long)result->vectors_processed);
-        printf("  Bytes: %llu\n", (unsigned long long)result->bytes_processed);
-        printf("  Time: %.2f seconds\n", result->elapsed_seconds);
-    } else {
-        printf("Backup created: %s\n", dest);
-    }
-
-    backup_result_free(result);
-    return 0;
+    return cli_finish(result, "Backup", "Backup created", dest, verbose);
 }
