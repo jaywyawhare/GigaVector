@@ -256,7 +256,7 @@ jobs:
       - name: Build and run tests under ThreadSanitizer
         timeout-minutes: 20
         env:
-          TSAN_OPTIONS: halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=1:die_after_fork=0
         # AVX2-only (not -march=native): ccache restores objects across runners
         # with different CPUs, and native would emit AVX-512 that SIGILLs on
         # runners lacking it.
