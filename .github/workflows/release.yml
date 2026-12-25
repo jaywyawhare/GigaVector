@@ -5,6 +5,9 @@ on:
     types: [created]
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build-wheels:
     name: wheels (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -89,7 +92,7 @@ jobs:
   publish:
     name: publish to PyPI
     runs-on: ubuntu-26.04
-    needs: [build-wheels]
+    needs: [checks, build-wheels]
     permissions:
       contents: read
       id-token: write

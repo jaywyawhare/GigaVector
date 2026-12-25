@@ -11,6 +11,10 @@ on:
         options: ["true", "false"]
 
 jobs:
+  checks:
+    if: inputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+
   build-wheels:
     name: wheels (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -96,7 +100,7 @@ jobs:
     name: publish to PyPI
     if: inputs.publish == 'true'
     runs-on: ubuntu-26.04
-    needs: [build-wheels]
+    needs: [checks, build-wheels]
     permissions:
       contents: read
       id-token: write
