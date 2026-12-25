@@ -1287,6 +1287,38 @@ static int test_diskann_load_rejects_bad_neighbor(void) {
     return 0;
 }
 
+/** @brief A saved index whose data path claims 4 GB is rejected. */
+static int test_diskann_load_rejects_bad_path_length(void) {
+    char path[512], data_path[512];
+    gv_test_make_temp_path(path, sizeof(path), "gv_diskann_badpath", ".idx");
+    gv_test_make_temp_path(data_path, sizeof(data_path), "gv_diskann_badpath", ".bin");
+    GV_DiskANNConfig config;
+    diskann_config_init(&config);
+    config.data_path = data_path;
+    GV_DiskANNIndex *idx = diskann_create(DIM, &config);
+    ASSERT(idx != NULL, "create failed");
+    float data[BUILD_COUNT * DIM];
+    generate_batch(data, BUILD_COUNT, DIM);
+    ASSERT(diskann_build(idx, data, BUILD_COUNT, DIM) == 0, "build failed");
+    ASSERT(diskann_save(idx, path) == 0, "save failed");
+    diskann_destroy(idx);
+
+    FILE *f = fopen(path, "r+b");
+    ASSERT(f != NULL, "reopen");
+    long at = -(long)(strlen(data_path) + sizeof(uint32_t));
+    uint32_t len = 0;
+    ASSERT(fseek(f, at, SEEK_END) == 0 && fread(&len, sizeof(len), 1, f) == 1, "read path length");
+    ASSERT(len == strlen(data_path), "the path ends the file");
+    len = UINT32_MAX;
+    ASSERT(fseek(f, at, SEEK_END) == 0 && fwrite(&len, sizeof(len), 1, f) == 1, "corrupt path length");
+    fclose(f);
+
+    ASSERT(diskann_load(path, &config) == NULL, "path length rejected");
+    remove(path);
+    remove(data_path);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -1323,6 +1355,7 @@ int main(void) {
         {"Testing diskann clustered recall...",         test_diskann_clustered_recall},
         {"Testing diskann recall after inserts and moves...", test_diskann_insert_recall},
         {"Testing diskann load rejects bad neighbour...", test_diskann_load_rejects_bad_neighbor},
+        {"Testing diskann load rejects path length...", test_diskann_load_rejects_bad_path_length},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

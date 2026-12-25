@@ -174,6 +174,7 @@ commit-level history before it, see `git log`.
 
 ### Security
 
+- `diskann_load` refuses a data path of 64 KiB or more. A length of 4 GB overflowed the heap.
 - `rbac_load` reads its file with the JSON parser and refuses malformed roles and users. A user role that was not a string
   made it hang, and permissions above 2^31 were lost.
 - Arch-review round 2 (2026-12-17):

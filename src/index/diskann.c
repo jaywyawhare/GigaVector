@@ -2543,6 +2543,7 @@ static int diskann_read_index(FILE *f, DiskANN_File *in) {
     uint32_t path_len = 0;
     if (read_u32(f, &path_len) != 0) return -1;
     if (path_len == 0) return 0;
+    if (path_len > UINT16_MAX) return -1;
     in->data_path = (char *)gv_alloc(path_len + 1);
     if (!in->data_path || fread(in->data_path, 1, path_len, f) != path_len) return -1;
     in->data_path[path_len] = '\0';
