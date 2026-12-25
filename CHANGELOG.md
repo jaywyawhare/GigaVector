@@ -174,6 +174,8 @@ commit-level history before it, see `git log`.
 
 ### Security
 
+- `allowed_groups` of the SSO configuration is enforced: a token with none of these groups is refused, admins included. It
+  was stored and ignored before.
 - `diskann_load` refuses a data path of 64 KiB or more. A length of 4 GB overflowed the heap.
 - `rbac_load` reads its file with the JSON parser and refuses malformed roles and users. A user role that was not a string
   made it hang, and permissions above 2^31 were lost.

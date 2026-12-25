@@ -37,7 +37,7 @@ typedef struct {
                                      * <X509Certificate> counts only if it equals this one. NULL or empty rejects every assertion. */
     int disable_tls_verify;         /**< Non-zero DISABLES TLS certificate verification; insecure, for local testing only (default: 0). */
     size_t token_ttl;               /**< Token time-to-live in seconds (default: 3600). */
-    const char *allowed_groups;     /**< Comma-separated list of allowed groups. */
+    const char *allowed_groups;     /**< Comma-separated groups that may log in, admins included: a token with none of them is refused. NULL or empty allows everyone. */
     const char *admin_groups;       /**< Comma-separated list of admin groups. */
 } GV_SSOConfig;
 

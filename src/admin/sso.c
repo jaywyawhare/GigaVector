@@ -77,7 +77,7 @@ struct GV_SSOManager {
 };
 
 static int check_group_in_list(const char *csv_list, const char *group);
-static void populate_admin_flag(GV_SSOToken *token, const char *admin_groups);
+static GV_SSOToken *sso_admit(const GV_SSOConfig *config, GV_SSOToken *token);
 
 static const char *json_string(const GV_JsonValue *obj, const char *key);
 static int json_copy_string(const GV_JsonValue *obj, const char *key, char *out, size_t out_size);
@@ -334,9 +334,7 @@ static GV_SSOToken *sso_request_token(GV_SSOManager *mgr, const char *post_field
     gv_json_free(doc);
     if (!token) return NULL;
 
-    populate_admin_flag(token, mgr->config.admin_groups);
-
-    return token;
+    return sso_admit(&mgr->config, token);
 }
 
 GV_SSOToken *sso_exchange_code(GV_SSOManager *mgr, const char *auth_code) {
@@ -404,9 +402,7 @@ GV_SSOToken *sso_validate_token_nonce(GV_SSOManager *mgr, const char *token_stri
         return NULL;
     }
 
-    populate_admin_flag(token, mgr->config.admin_groups);
-
-    return token;
+    return sso_admit(&mgr->config, token);
 }
 
 GV_SSOToken *sso_refresh_token(GV_SSOManager *mgr, const char *refresh_token) {
@@ -484,20 +480,22 @@ static int check_group_in_list(const char *csv_list, const char *group) {
     }
 }
 
-/**
- * Set the is_admin flag on a token by checking its groups against
- * the admin_groups CSV list.
- */
-static void populate_admin_flag(GV_SSOToken *token, const char *admin_groups) {
-    if (!token || !admin_groups) return;
-
-    token->is_admin = 0;
+/** @brief 1 when a group of @p token is an entry of the comma-separated @p csv_list. */
+static int token_in_groups(const GV_SSOToken *token, const char *csv_list) {
     for (size_t i = 0; i < token->group_count; i++) {
-        if (check_group_in_list(admin_groups, token->groups[i])) {
-            token->is_admin = 1;
-            return;
-        }
+        if (check_group_in_list(csv_list, token->groups[i])) return 1;
     }
+    return 0;
+}
+
+/** @brief Set is_admin and return @p token, or free it and return NULL when none of its groups is allowed. */
+static GV_SSOToken *sso_admit(const GV_SSOConfig *config, GV_SSOToken *token) {
+    if (config->allowed_groups && config->allowed_groups[0] && !token_in_groups(token, config->allowed_groups)) {
+        sso_free_token(token);
+        return NULL;
+    }
+    token->is_admin = token_in_groups(token, config->admin_groups);
+    return token;
 }
 
 /** @brief The string member @p key of @p obj, NULL when absent or of another type. */

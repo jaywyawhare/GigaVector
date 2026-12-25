@@ -329,6 +329,34 @@ static int test_oidc_binding_and_config_copy(void) {
     return 0;
 }
 
+static int test_oidc_allowed_groups(void) {
+    static const struct { const char *allowed, *groups; int accepted, admin; } cases[] = {
+        {"users, editors", "[\"editors\"]", 1, 0},
+        {"users, editors", "[\"guests\",\"users\",\"admins\"]", 1, 1},
+        {"users, editors", "[\"guests\"]", 0, 0},
+        {"users, editors", "[\"user\"]", 0, 0},
+        {"users, editors", "[\"admins\"]", 0, 0},
+        {"users, editors", "[]", 0, 0},
+        {"", "[\"guests\"]", 1, 0},
+        {NULL, "[]", 1, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        GV_SSOConfig cfg = {.provider = GV_SSO_OIDC, .issuer_url = "https://idp.example.com", .client_id = "my-client",
+                            .client_secret = "oidc-secret", .allowed_groups = cases[i].allowed, .admin_groups = "admins"};
+        GV_SSOManager *mgr = sso_create(&cfg);
+        ASSERT(mgr != NULL, "create");
+        char claims[256];
+        snprintf(claims, sizeof(claims), "{\"iss\":\"https://idp.example.com\",\"aud\":\"my-client\",\"sub\":\"u\","
+                 "\"exp\":%%llu,\"groups\":%s}", cases[i].groups);
+        GV_SSOToken *t = validate_claims(mgr, claims, NULL);
+        ASSERT((t != NULL) == cases[i].accepted, "only allowed groups log in");
+        ASSERT(t == NULL || t->is_admin == cases[i].admin, "admin flag");
+        sso_free_token(t);
+        sso_destroy(mgr);
+    }
+    return 0;
+}
+
 static int test_oidc_nonce(void) {
     GV_SSOConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -723,6 +751,7 @@ int main(void) {
         {"Testing exchange_code_invalid...",  test_exchange_code_invalid},
         {"Testing refresh_token_invalid...",  test_refresh_token_invalid},
         {"Testing oidc_binding_config_copy...", test_oidc_binding_and_config_copy},
+        {"Testing oidc_allowed_groups...", test_oidc_allowed_groups},
         {"Testing oidc_nonce...",             test_oidc_nonce},
 #ifdef GV_HAVE_OPENSSL
         {"Testing saml_signature_wrapping...", test_saml_signature_wrapping},
