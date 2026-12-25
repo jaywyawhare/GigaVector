@@ -580,6 +580,8 @@ commit-level history before it, see `git log`.
 
 ### Fixed
 
+- `memory_search` and `memory_search_advanced` return 0 on a database without rows instead of -1, and no longer stop at
+  100 results.
 - TTL entries follow their rows through compaction (row fingerprints).
 - Hybrid search refuses a BM25 index made stale by compaction instead of returning
   wrong rows; rebuild it and call `hybrid_set_bm25`.

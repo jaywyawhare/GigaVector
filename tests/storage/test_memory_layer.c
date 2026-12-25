@@ -148,6 +148,33 @@ static int test_memory_search_foreign_rows(void) {
     return 0;
 }
 
+static int test_memory_search_counts(void) {
+    enum { ROWS = 150 };
+    static GV_MemoryResult results[ROWS + 50];
+    const float query[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
+    GV_MemoryLayer *layer = memory_layer_create(db, NULL);
+    ASSERT(layer != NULL, "create memory layer");
+    ASSERT(memory_search(layer, query, 5, results, GV_DISTANCE_EUCLIDEAN) == 0, "no memories, no results");
+    ASSERT(memory_search_advanced(layer, query, 5, results, GV_DISTANCE_EUCLIDEAN, NULL) == 0,
+           "no memories, no results from the advanced search");
+    for (int i = 0; i < ROWS; i++) {
+        const float v[4] = {1.0f, (float)i, 0.0f, 0.0f};
+        char *id = memory_add(layer, "note", v, NULL, NULL);
+        ASSERT(id != NULL, "add memory");
+        gv_free(id);
+    }
+    for (int advanced = 0; advanced < 2; advanced++) {
+        int n = advanced ? memory_search_advanced(layer, query, ROWS + 50, results, GV_DISTANCE_EUCLIDEAN, NULL)
+                         : memory_search(layer, query, ROWS + 50, results, GV_DISTANCE_EUCLIDEAN);
+        ASSERT(n == ROWS, "every memory is found");
+        for (int i = 0; i < n; i++) memory_result_free(&results[i]);
+    }
+    memory_layer_destroy(layer);
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"memory_layer_config_default", test_memory_layer_config_default},
@@ -158,6 +185,7 @@ int main(void) {
         {"memory_extract_embeddings_zeroed", test_memory_extract_embeddings_zeroed},
         {"memory_source_filter", test_memory_source_filter},
         {"memory_search_foreign_rows", test_memory_search_foreign_rows},
+        {"memory_search_counts", test_memory_search_counts},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

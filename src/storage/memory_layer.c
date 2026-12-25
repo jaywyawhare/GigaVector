@@ -804,10 +804,13 @@ char *memory_add_opts(GV_MemoryLayer *layer, const char *content,
     return memory_id;
 }
 
-/** @brief Rows to fetch for a top-@p k that is ranked again afterwards. */
-static size_t memory_fetch_count(size_t k) {
-    size_t n = k * 3;
-    return n < 10 ? 10 : n > 100 ? 100 : n;
+/** @brief Rows to fetch for a top-@p k that is ranked again afterwards: up to 100, or as many of @p k as there are. */
+static size_t memory_fetch_count(const GV_MemoryLayer *layer, size_t k) {
+    size_t extra = k < 4 ? 10 : k > 33 ? 100 : k * 3;
+    if (k <= extra) return extra;
+    size_t rows = database_count(layer->db);
+    size_t want = k < rows ? k : rows;
+    return want > extra ? want : extra;
 }
 
 /** @brief Similarity in [0, 1] of a row at @p distance. */
@@ -823,7 +826,7 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
         return -1;
     }
 
-    size_t fetch_k = memory_fetch_count(k);
+    size_t fetch_k = memory_fetch_count(layer, k);
 
     GV_SearchResult *search_results = (GV_SearchResult *)gv_alloc(fetch_k * sizeof(GV_SearchResult));
     if (search_results == NULL) {
@@ -831,9 +834,9 @@ int memory_search(GV_MemoryLayer *layer, const float *query_embedding,
     }
 
     int count = db_search(layer->db, query_embedding, fetch_k, search_results, distance_type);
-    if (count < 0) {
+    if (count <= 0) {
         gv_free(search_results);
-        return -1;
+        return count < 0 ? -1 : 0;
     }
 
     GV_ImportanceContext *contexts = (GV_ImportanceContext *)gv_calloc(count, sizeof(GV_ImportanceContext));
@@ -1303,7 +1306,7 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
 
     GV_MemorySearchOptions opts = options != NULL ? *options : memory_search_options_default();
 
-    size_t fetch_k = memory_fetch_count(k);
+    size_t fetch_k = memory_fetch_count(layer, k);
 
     GV_SearchResult *search_results = (GV_SearchResult *)gv_alloc(fetch_k * sizeof(GV_SearchResult));
     if (search_results == NULL) {
@@ -1312,9 +1315,9 @@ int memory_search_advanced(GV_MemoryLayer *layer, const float *query_embedding,
 
     int count = memory_search_rows(layer, query_embedding, fetch_k, search_results, distance_type,
                                    opts.memory_type, opts.source);
-    if (count < 0) {
+    if (count <= 0) {
         gv_free(search_results);
-        return -1;
+        return count < 0 ? -1 : 0;
     }
 
     GV_ImportanceContext *contexts = (GV_ImportanceContext *)gv_calloc(count, sizeof(GV_ImportanceContext));
