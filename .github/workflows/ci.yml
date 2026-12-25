@@ -8,16 +8,6 @@ on:
   schedule:
     - cron: "0 5 * * 0"
 
-# Portable SIMD baseline for every Make build in CI. The Makefile defaults to
-# -march=native (correct locally: build host == run host), but ccache restores
-# objects across GitHub's heterogeneous x86 runners, so a native build can emit
-# AVX-512 that SIGILLs when a later job on a different CPU reuses the cached
-# object (seen as "Illegal instruction" / "signal arrived during cgo execution"
-# in the Go, formal/CBMC, and *-test jobs). AVX2 is baseline on all runners and
-# the fast kernels stay behind the in-code cpu_has_feature(AVX2) runtime gate,
-# so this is both safe and deterministic. make reads this via SIMD_FLAGS ?= ...;
-# a step may still override on the command line (macOS passes -march=native as
-# it is a single arm64 model where -mavx2 is invalid; valgrind passes empty).
 env:
   SIMD_FLAGS: -mavx2 -mfma
   MAKEFLAGS: -j4
@@ -27,8 +17,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # ── Which of the slow, narrow checks this change needs ─────────────────
-  # Weekly and manual runs, and changes that cannot be listed, get all of them.
   changes:
     name: changed areas
     runs-on: ubuntu-26.04
@@ -62,11 +50,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-26.04, macos-26, windows-2025-vs2026]
-        # x86 Linux runners have heterogeneous CPUs, and ccache restores objects
-        # across them. -march=native lets GCC emit AVX-512 that SIGILLs on a
-        # runner lacking it, so pin the AVX2-only baseline (runtime-gated in-code,
-        # matching the CMake build). macOS runners are a single arm64 model where
-        # -mavx2 is invalid, so keep -march=native there.
         include:
           - os: ubuntu-26.04
             simd_flags: -mavx2 -mfma
@@ -77,7 +60,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4.2.2
 
-      # ── Linux ──────────────────────────────────────────────────────────────
       - name: Install system dependencies (Linux)
         if: matrix.os == 'ubuntu-26.04'
         timeout-minutes: 10
@@ -89,16 +71,12 @@ jobs:
             libssl-dev \
             libmicrohttpd-dev
 
-      # ── macOS ──────────────────────────────────────────────────────────────
       - name: Install system dependencies (macOS)
         if: matrix.os == 'macos-26'
         timeout-minutes: 10
         run: |
           brew install cmake curl openssl libmicrohttpd
 
-      # Compiler cache (incremental builds across CI runs). ccache is
-      # content-addressed and flag-aware, so Make and CMake share cache and the
-      # sanitizer jobs keep their own entries. Windows (ucrt64) has a cache step of its own.
       - name: Set up ccache (Linux/macOS)
         if: matrix.os != 'windows-2025-vs2026'
         uses: hendrikmuhs/ccache-action@v1.2
@@ -106,7 +84,6 @@ jobs:
           key: ${{ matrix.os }}-build-and-test
           max-size: 500M
 
-      # ── Windows (ucrt64 via pre-installed MSYS2) ──────────────────────────
       - name: Set up ucrt64 (Windows)
         if: matrix.os == 'windows-2025-vs2026'
         timeout-minutes: 10
@@ -131,7 +108,6 @@ jobs:
           key: ccache-windows-${{ github.run_id }}
           restore-keys: ccache-windows-
 
-      # ── Build (Makefile - Linux/macOS only) ───────────────────────────────
       - name: Build library with Make
         if: matrix.os != 'windows-2025-vs2026'
         timeout-minutes: 10
@@ -147,7 +123,6 @@ jobs:
         timeout-minutes: 20
         run: make c-test CC="ccache gcc" SIMD_FLAGS="${{ matrix.simd_flags }}"
 
-      # ── Build (CMake - all platforms) ─────────────────────────────────────
       - name: Configure CMake build (Linux/macOS)
         if: matrix.os != 'windows-2025-vs2026'
         timeout-minutes: 10
@@ -167,7 +142,6 @@ jobs:
         timeout-minutes: 10
         run: ctest --test-dir build-cmake --output-on-failure --parallel --timeout 120
 
-      # ── Python wheel ───────────────────────────────────────────────────────
       - name: Set up Python
         uses: actions/setup-python@v5.6.0
         with:
@@ -199,18 +173,10 @@ jobs:
           PYTHONUNBUFFERED: "1"
           PYTHONFAULTHANDLER: "1"
         run: |
-          # Stream output live (Tee-Object) and arm a faulthandler watchdog so a
-          # hang dumps the stuck test's stack instead of an opaque CI timeout.
-          # pwsh is used (not bash) so the setup-python interpreter is first on
-          # PATH on Windows. Pass/fail is decided by the unittest verdict text,
-          # not the interpreter exit code: CPython can return a spurious non-zero
-          # code at shutdown on Windows even when every test passed.
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
           python python/tests/_run_suite.py 2>&1 | Tee-Object -Variable out
           $text = $out -join "`n"
-          # Case-sensitive: the unittest summary is uppercase "OK" / "FAILED";
-          # per-test "ok"/"...error" lines are lowercase and must not match.
           if ($text -cmatch 'FAILED' -or -not ($text -cmatch 'OK')) { exit 1 }
           exit 0
 
@@ -222,7 +188,6 @@ jobs:
           ruff check python/src/gigavector/async_api.py python/src/gigavector/pool.py python/src/gigavector/benchmark.py
           mypy python/src/gigavector/async_api.py python/src/gigavector/pool.py python/src/gigavector/benchmark.py --ignore-missing-imports --follow-imports=silent
 
-  # ── Sanitizer build (ASAN + UBSAN, Linux only) ──────────────────────────
   sanitizers:
     name: sanitizers (ASAN + UBSAN)
     needs: changes
@@ -271,7 +236,6 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build-san --output-on-failure --parallel --timeout 120
 
-  # ── ThreadSanitizer build (TSAN, Linux only) ────────────────────────────
   tsan:
     name: sanitizers (TSAN)
     runs-on: ubuntu-26.04
@@ -300,17 +264,8 @@ jobs:
         timeout-minutes: 20
         env:
           TSAN_OPTIONS: halt_on_error=1:die_after_fork=0
-        # AVX2-only (not -march=native): ccache restores objects across runners
-        # with different CPUs, and native would emit AVX-512 that SIGILLs on
-        # runners lacking it.
         run: make test-tsan CC="ccache gcc" SIMD_FLAGS="-mavx2 -mfma"
 
-  # ── Custom allocator (gv_tcalloc) ─────────────────────────────────────
-  # gv_tcalloc is the default allocator, but ASan/TSan/valgrind all fall back
-  # to libc forwarders, so no other job exercises its own slab/registry/free-list
-  # bookkeeping. This job runs the whole suite through it with GV_TC_CHECK=1
-  # (poison-on-free + verify-on-reuse), then re-runs with GV_ALLOC=libc to keep
-  # the opt-out path from rotting.
   allocator:
     name: custom allocator (gv_tcalloc)
     runs-on: ubuntu-26.04
@@ -347,7 +302,6 @@ jobs:
           GV_ALLOC: libc
         run: make c-test CC="ccache gcc" SIMD_FLAGS="-mavx2 -mfma"
 
-  # ── libFuzzer + DST (clang, Linux only) ───────────────────────────────
   fuzz:
     name: libFuzzer + DST
     runs-on: ubuntu-26.04
@@ -378,13 +332,10 @@ jobs:
         timeout-minutes: 10
         run: make lib
 
-      # Feed corrupted WAL + snapshot bytes to the loaders and require a defined
-      # error (no crash / no silent-accept). A real exit code fails the build.
       - name: Corrupt-input resilience (WAL + snapshot)
         timeout-minutes: 10
         run: make test-corrupt-resilience
 
-      # dst-test globs tests/dst/*.c so new DST oracles can't drift out of CI.
       - name: Run DST oracles
         timeout-minutes: 10
         run: make dst-test
@@ -395,8 +346,6 @@ jobs:
           make fuzz-corpus
           make fuzz-run
 
-      # Persist whatever the run added; the mutable cache entry is rewritten
-      # by the save step below (keyed on this run_id).
       - name: Save accumulated fuzz corpus
         if: always()
         uses: actions/cache/save@v4
@@ -404,9 +353,6 @@ jobs:
           path: .fuzz-corpus
           key: fuzz-corpus-${{ github.run_id }}
 
-      # Crash / leak / OOM reproducers land in build/fuzz/crashes via
-      # -artifact_prefix. Upload them so the failing input is attached to the
-      # run instead of lost with the ephemeral workspace.
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4
@@ -415,20 +361,12 @@ jobs:
           path: build/fuzz/crashes/
           if-no-files-found: ignore
 
-  # ── Formal verification: Quint specs, CBMC harnesses ───────────────────
-  #
-  # See docs/formal_verification_plan.md.
   formal:
     name: formal (Quint + CBMC)
     needs: changes
     if: needs.changes.outputs.formal == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    # The Quint CLI fetches its evaluator backend from GitHub releases at
-    # runtime; unauthenticated that shares the 60-req/hr/IP limit across all
-    # jobs on the runner and intermittently fails with "rate limit exceeded"
-    # (seen flaking `quint test`). The auto-provisioned GITHUB_TOKEN raises the
-    # limit to 5000/hr, which the fetcher honors - no extra secret needed.
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -475,32 +413,23 @@ jobs:
       - name: Build library
         run: make lib CC="ccache gcc"
 
-      # Globs specs/quint/*.qnt so a new spec cannot drift out of CI.
       - name: Typecheck all Quint specs
         run: make quint-typecheck
 
-      # Scenario runs and regression witnesses, including the counterexample
-      # that motivated the raft.c distinct-voter fix.
       - name: Quint scenario tests
         run: make quint-test
 
-      # Compile + concretely run the CBMC harnesses. Cheap gate that keeps them
-      # from bit-rotting even when cbmc itself is not installed.
-      # Vacuity gate: every spec must still be able to reach a named
-      # interesting state. A dead model passes every invariant trivially.
       - name: Quint vacuity check
         run: make quint-witness
 
       - name: CBMC harness smoke
         run: make cbmc-smoke
 
-      # Replay Quint-generated ITF traces against the real C implementation.
       - name: ITF trace replay vs. C
         run: |
           pip install cffi==2.1.1
           make quint-replay
 
-  # ── Valgrind memcheck (curated, Linux only) ─────────────────────────────
   valgrind:
     name: valgrind (curated memcheck)
     runs-on: ubuntu-26.04
@@ -525,20 +454,10 @@ jobs:
           key: valgrind
           max-size: 500M
 
-      # Runs valgrind with --error-exitcode=1 --leak-check=full over a curated
-      # set of memory-sensitive binaries. Any leak/error fails the build (unlike
-      # the legacy `test-valgrind`, which ran a single binary and was swallowed).
-      # SIMD_FLAGS is emptied so the binaries are built for generic x86-64 (SSE2)
-      # rather than -march=native: valgrind cannot decode the AVX-512 instructions
-      # GCC emits under -march=native on the runner (e.g. the inlined memset in
-      # soa_storage_create), which aborts the process mid-run and shows up as a
-      # spurious "definitely lost". The SIMD kernels are runtime-gated, so the
-      # scalar fallback keeps behaviour identical for memory checking.
       - name: Curated valgrind memcheck
         timeout-minutes: 20
         run: make test-valgrind-core SIMD_FLAGS= CC="ccache gcc"
 
-  # ── Static analysis (cppcheck, Linux only) ──────────────────────────────
   static-analysis:
     name: static analysis (cppcheck)
     runs-on: ubuntu-26.04
@@ -566,7 +485,6 @@ jobs:
           name: cppcheck-report
           path: cppcheck-report.txt
 
-  # ── Source rules (no build) ─────────────────────────────────────────────
   source-rules:
     name: source rules (lock order, allocator, manifests)
     runs-on: ubuntu-26.04
@@ -575,19 +493,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4.2.2
 
-      # No toolchain needed: parses docs/lock_ordering.md and checks every lock
-      # acquisition in src/ against it. Includes a self-test, so a broken
-      # checker fails loudly instead of passing vacuously.
       - name: Lock-order static check
         run: make formal-lint
 
       - name: Source rules (allocator, shared statics, reentrancy)
         run: make src-lint
 
-      # Every .c file under src/ must carry a verification classification, and
-      # every classification must resolve to an artifact that exists. New code
-      # cannot merge unverified-and-unclassified, and the manifest cannot
-      # over-claim coverage it does not have.
       - name: Verification coverage manifest
         run: |
           pip install pyyaml==6.0.3
@@ -596,7 +507,6 @@ jobs:
       - name: CI dependency pins
         run: make ci-lint
 
-  # ── Strict-warnings build (-Werror, Linux only) ─────────────────────────
   strict-warnings:
     name: strict warnings (-Werror)
     runs-on: ubuntu-26.04
@@ -621,13 +531,10 @@ jobs:
           key: strict-warnings
           max-size: 500M
 
-      # Builds the library with -Werror on top of -Wall -Wextra so any NEW
-      # warning fails CI. Opt-in target; not part of the default build.
       - name: Build library with -Werror
         timeout-minutes: 10
         run: make strict CC="ccache gcc"
 
-  # ── Coverage gate (Linux only) ──────────────────────────────────────────
   coverage-gate:
     name: coverage gate
     runs-on: ubuntu-26.04
@@ -647,8 +554,6 @@ jobs:
             libmicrohttpd-dev \
             lcov
 
-      # Fails the job when line coverage drops below COVERAGE_MIN_LINES.
-      # Ratchet this up as coverage improves; do not lower it.
       - name: Run tests with coverage and enforce threshold
         timeout-minutes: 50
         env:
@@ -657,7 +562,6 @@ jobs:
           make test-coverage
           lcov --summary build/coverage.info --fail-under-lines "$COVERAGE_MIN_LINES"
 
-  # ── clang-tidy (Linux only, report-only) ────────────────────────────────
   clang-tidy:
     name: static analysis (clang-tidy)
     runs-on: ubuntu-26.04
@@ -691,7 +595,6 @@ jobs:
           name: clang-tidy-report
           path: clang-tidy-report.txt
 
-  # ── Go client (cgo, embedded; Linux only) ─────────────────────────────
   go-client:
     name: Go client (cgo)
     runs-on: ubuntu-26.04
@@ -732,7 +635,6 @@ jobs:
           go vet ./...
           go test -v ./...
 
-  # ── REST clients (JS + Rust) against a live gvserver ─────────────────
   rest-clients:
     name: REST clients (JS + Rust, live server)
     runs-on: ubuntu-26.04
