@@ -224,6 +224,61 @@ static int test_replace_rules_atomic(void) {
     return 0;
 }
 
+/** @brief Load @p text as a saved file. */
+static GV_RBACManager *load_text(const char *text) {
+    char path[512];
+    if (gv_test_make_temp_path(path, sizeof(path), "gv_test_rbac_text", ".json") != 0) return NULL;
+    FILE *f = fopen(path, "wb");
+    if (!f) return NULL;
+    fputs(text, f);
+    fclose(f);
+    GV_RBACManager *mgr = rbac_load(path);
+    unlink(path);
+    return mgr;
+}
+
+static int test_load_malformed(void) {
+    static const char *const bad[] = {
+        "{\"roles\": [{\"name\": \"r\", \"rules\": []}], \"users\": [{\"user_id\": \"u\", \"roles\": [1]}]}",
+        "{\"users\": [{\"user_id\": \"u\", \"roles\": [{}]}]}",
+        "{\"users\": [{\"user_id\": \"u\", \"roles\": [",
+        "{\"users\": [{\"user_id\": 5, \"roles\": []}]}",
+        "{\"roles\": [{\"name\": true}]}",
+        "{\"roles\": [{\"name\": \"r\", \"rules\": [{\"resource\": 1, \"permissions\": 1}]}]}",
+        "{\"roles\": [{\"name\": \"r\", \"rules\": [{\"resource\": \"*\", \"permissions\": -1}]}]}",
+        "{\"roles\": {}}", "{\"users\": {}}", "{\"roles\": [{\"name\": \"r\", \"rules\": 1}]}",
+        "{\"users\": [{\"user_id\": \"u\", \"roles\": \"r\"}]}", "[]", "x",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT(load_text(bad[i]) == NULL, "malformed file refused");
+    }
+    GV_RBACManager *mgr = load_text(
+        "{\"version\": {\"n\": 1}, \"roles\": [{\"name\": \"c\", \"inherits\": \"p\", \"rules\": []},"
+        "{\"name\": \"p\", \"inherits\": \"none\", \"rules\": [{\"resource\": \"*\", \"permissions\": 1}]}],"
+        "\"users\": [{\"user_id\": \"u\", \"roles\": [\"gone\", \"c\"]}]}");
+    ASSERT(mgr != NULL, "unknown members and roles are skipped");
+    ASSERT(rbac_check(mgr, "u", "x", GV_PERM_READ) == 1, "a parent may follow its child");
+    rbac_destroy(mgr);
+    return 0;
+}
+
+static int test_save_round_trip(void) {
+    static const char name[] = "a \"b\"\\\n\t\x01\xc3\xa9";
+    char path[512];
+    GV_RBACManager *mgr = rbac_create();
+    ASSERT(rbac_create_role(mgr, name) == 0 && rbac_add_rule(mgr, name, name, UINT32_MAX) == 0, "role");
+    ASSERT(rbac_assign_role(mgr, name, name) == 0, "user");
+    ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_test_rbac_trip", ".json") == 0, "temp path");
+    ASSERT(rbac_save(mgr, path) == 0, "save");
+    rbac_destroy(mgr);
+    mgr = rbac_load(path);
+    unlink(path);
+    ASSERT(mgr != NULL, "load");
+    ASSERT(rbac_check(mgr, name, name, (GV_Permission)0x80000000u) == 1, "names and permissions survive");
+    rbac_destroy(mgr);
+    return 0;
+}
+
 typedef int (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } TestCase;
 
@@ -240,6 +295,8 @@ int main(void) {
         {"Testing delete role revokes users...", test_delete_role_revokes_users},
         {"Testing namespace-scoped rules...",   test_namespace_scoped_rules},
         {"Testing replace rules atomically...", test_replace_rules_atomic},
+        {"Testing load of malformed files...", test_load_malformed},
+        {"Testing save round trip...", test_save_round_trip},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

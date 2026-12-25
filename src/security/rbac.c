@@ -1,13 +1,14 @@
 /**
  * @file rbac.c
  * @brief Fine-grained RBAC: collection-level and field-level permissions,
- *        custom roles with inheritance, save/load to JSON-like text format.
+ *        custom roles with inheritance, save/load as JSON.
  */
 
 #include "security/rbac.h"
 #include "core/memory.h"
 #include "core/utils.h"
 #include "core/atomic_file.h"
+#include "features/json.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -155,141 +156,11 @@ static int role_grants(const GV_RBACManager *mgr, int role_idx,
 static void write_json_string(FILE *fp, const char *s) {
     fputc('"', fp);
     for (const char *p = s; *p; p++) {
-        switch (*p) {
-            case '"':  fputs("\\\"", fp); break;
-            case '\\': fputs("\\\\", fp); break;
-            case '\n': fputs("\\n", fp);  break;
-            case '\r': fputs("\\r", fp);  break;
-            case '\t': fputs("\\t", fp);  break;
-            default:   fputc(*p, fp);     break;
-        }
+        if (*p == '"' || *p == '\\') fputc('\\', fp);
+        if ((unsigned char)*p < 0x20) fprintf(fp, "\\u%04x", (unsigned)*p);
+        else fputc(*p, fp);
     }
     fputc('"', fp);
-}
-
-/**
- * @brief Skip whitespace characters.
- */
-static void skip_ws(const char **pp) {
-    while (**pp == ' ' || **pp == '\t' || **pp == '\n' || **pp == '\r') {
-        (*pp)++;
-    }
-}
-
-/**
- * @brief Expect and consume a specific character; return 0 on success.
- */
-static int expect_char(const char **pp, char c) {
-    skip_ws(pp);
-    if (**pp != c) return -1;
-    (*pp)++;
-    return 0;
-}
-
-/**
- * @brief Parse a JSON string value. Caller must gv_free the result.
- *        Returns NULL on failure.
- */
-static char *parse_string(const char **pp) {
-    skip_ws(pp);
-    if (**pp != '"') return NULL;
-    (*pp)++;
-
-    size_t cap = 128;
-    size_t len = 0;
-    char *buf = gv_alloc(cap);
-    if (!buf) return NULL;
-
-    while (**pp && **pp != '"') {
-        char c = **pp;
-        if (c == '\\') {
-            (*pp)++;
-            if (**pp == '\0') { gv_free(buf); return NULL; }
-            switch (**pp) {
-                case '"':  c = '"';  break;
-                case '\\': c = '\\'; break;
-                case 'n':  c = '\n'; break;
-                case 'r':  c = '\r'; break;
-                case 't':  c = '\t'; break;
-                default:   c = **pp; break;
-            }
-        }
-        if (len + 1 >= cap) {
-            cap *= 2;
-            char *tmp = gv_realloc(buf, cap);
-            if (!tmp) { gv_free(buf); return NULL; }
-            buf = tmp;
-        }
-        buf[len++] = c;
-        (*pp)++;
-    }
-
-    if (**pp != '"') { gv_free(buf); return NULL; }
-    (*pp)++;
-
-    buf[len] = '\0';
-    return buf;
-}
-
-/**
- * @brief Parse a non-negative integer. Returns -1 on failure.
- */
-static int parse_int(const char **pp) {
-    skip_ws(pp);
-    if (**pp == '-') {
-        (*pp)++;
-        if (**pp >= '0' && **pp <= '9') {
-            int val = 0;
-            while (**pp >= '0' && **pp <= '9') {
-                val = val * 10 + (**pp - '0');
-                (*pp)++;
-            }
-            return -val;
-        }
-        return -1;
-    }
-    if (**pp < '0' || **pp > '9') return -1;
-    int val = 0;
-    while (**pp >= '0' && **pp <= '9') {
-        val = val * 10 + (**pp - '0');
-        (*pp)++;
-    }
-    return val;
-}
-
-/**
- * @brief Expect a JSON key string followed by ':'. Returns the key or NULL.
- *        Caller must gv_free.
- */
-static char *parse_key(const char **pp) {
-    char *key = parse_string(pp);
-    if (!key) return NULL;
-    skip_ws(pp);
-    if (**pp != ':') { gv_free(key); return NULL; }
-    (*pp)++;
-    return key;
-}
-
-/** @brief Step over commas to the next element; 0 past @p close or at the end of the text. */
-static int next_item(const char **pp, char close) {
-    while (**pp) {
-        skip_ws(pp);
-        if (**pp == close) { (*pp)++; return 0; }
-        if (**pp != ',') return 1;
-        (*pp)++;
-    }
-    return 0;
-}
-
-/** @brief Step over a value opened by @p open at @p *pp, up to its matching @p close. */
-static void skip_nested(const char **pp, char open, char close) {
-    int depth = 1;
-    (*pp)++;
-    while (**pp && depth > 0) {
-        if (**pp == open) depth++;
-        else if (**pp == close) depth--;
-        (*pp)++;
-    }
 }
 
 static void free_strings(char **list, size_t count) {
@@ -728,6 +599,38 @@ int rbac_save(const GV_RBACManager *mgr, const char *filepath) {
     return rc;
 }
 
+/** @brief 1 when @p value is an array or absent. */
+static int is_list(const GV_JsonValue *value) {
+    return value == NULL || gv_json_is_array(value);
+}
+
+/** @brief Add a saved role and its rules; 0, or -1 when the entry is malformed. */
+static int load_role(GV_RBACManager *mgr, const GV_JsonValue *role) {
+    const char *name = gv_json_get_string_path(role, "name");
+    const GV_JsonValue *rules = gv_json_object_get(role, "rules");
+    if (!is_list(rules) || rbac_create_role(mgr, name) != 0) return -1;
+    for (size_t i = 0; i < gv_json_array_length(rules); i++) {
+        const GV_JsonValue *rule = gv_json_array_get(rules, i);
+        double permissions = 0;
+        if (gv_json_get_number(gv_json_object_get(rule, "permissions"), &permissions) != GV_JSON_OK ||
+            !(permissions >= 0 && permissions <= UINT32_MAX) ||
+            rbac_add_rule(mgr, name, gv_json_get_string_path(rule, "resource"), (uint32_t)permissions) != 0) return -1;
+    }
+    return 0;
+}
+
+/** @brief Assign a saved user the roles that exist; 0, or -1 when the entry is malformed. */
+static int load_user(GV_RBACManager *mgr, const GV_JsonValue *user) {
+    const char *user_id = gv_json_get_string_path(user, "user_id");
+    const GV_JsonValue *roles = gv_json_object_get(user, "roles");
+    if (!user_id || !is_list(roles)) return -1;
+    for (size_t i = 0; i < gv_json_array_length(roles); i++) {
+        const char *role = gv_json_get_string(gv_json_array_get(roles, i));
+        if (!role || (find_role_index(mgr, role) >= 0 && rbac_assign_role(mgr, user_id, role) != 0)) return -1;
+    }
+    return 0;
+}
+
 GV_RBACManager *rbac_load(const char *filepath) {
     if (!filepath) return NULL;
 
@@ -746,240 +649,24 @@ GV_RBACManager *rbac_load(const char *filepath) {
     fclose(fp);
     data[nread] = '\0';
 
-    GV_RBACManager *mgr = rbac_create();
-    if (!mgr) { gv_free(data); return NULL; }
-
-    const char *p = data;
-
-    char *inherit_names[MAX_ROLES];
-    memset(inherit_names, 0, sizeof(inherit_names));
-
-    if (expect_char(&p, '{') != 0) goto fail;
-
-    while (next_item(&p, '}')) {
-        char *key = parse_key(&p);
-        if (!key) goto fail;
-
-        if (strcmp(key, "roles") == 0) {
-            gv_free(key);
-
-            if (expect_char(&p, '[') != 0) goto fail;
-
-            while (next_item(&p, ']')) {
-                if (expect_char(&p, '{') != 0) goto fail;
-
-                char *role_name = NULL;
-                char *inherits = NULL;
-
-                char *rule_resources[MAX_RULES_PER_ROLE];
-                uint32_t rule_permissions[MAX_RULES_PER_ROLE];
-                size_t rule_count = 0;
-
-                while (next_item(&p, '}')) {
-                    char *rkey = parse_key(&p);
-                    if (!rkey) {
-                        gv_free(role_name);
-                        gv_free(inherits);
-                        free_strings(rule_resources, rule_count);
-                        goto fail;
-                    }
-
-                    if (strcmp(rkey, "name") == 0) {
-                        gv_free(rkey);
-                        gv_free(role_name);
-                        role_name = parse_string(&p);
-                    } else if (strcmp(rkey, "inherits") == 0) {
-                        gv_free(rkey);
-                        gv_free(inherits);
-                        inherits = parse_string(&p);
-                    } else if (strcmp(rkey, "rules") == 0) {
-                        gv_free(rkey);
-
-                        if (expect_char(&p, '[') != 0) {
-                            gv_free(role_name);
-                            gv_free(inherits);
-                            goto fail;
-                        }
-
-                        while (next_item(&p, ']')) {
-                            if (expect_char(&p, '{') != 0) {
-                                gv_free(role_name);
-                                gv_free(inherits);
-                                free_strings(rule_resources, rule_count);
-                                goto fail;
-                            }
-
-                            char *res = NULL;
-                            uint32_t perms = 0;
-
-                            while (next_item(&p, '}')) {
-                                char *rrkey = parse_key(&p);
-                                if (!rrkey) {
-                                    gv_free(res);
-                                    gv_free(role_name);
-                                    gv_free(inherits);
-                                    free_strings(rule_resources, rule_count);
-                                    goto fail;
-                                }
-
-                                if (strcmp(rrkey, "resource") == 0) {
-                                    gv_free(rrkey);
-                                    gv_free(res);
-                                    res = parse_string(&p);
-                                } else if (strcmp(rrkey, "permissions") == 0) {
-                                    gv_free(rrkey);
-                                    int v = parse_int(&p);
-                                    perms = (v >= 0) ? (uint32_t)v : 0;
-                                } else {
-                                    gv_free(rrkey);
-                                    gv_free(parse_string(&p));
-                                }
-                            }
-
-                            if (res && rule_count < MAX_RULES_PER_ROLE) {
-                                rule_resources[rule_count] = res;
-                                rule_permissions[rule_count] = perms;
-                                rule_count++;
-                            } else {
-                                gv_free(res);
-                            }
-                        }
-                    } else {
-                        gv_free(rkey);
-                        skip_ws(&p);
-                        if (*p == '"') {
-                            gv_free(parse_string(&p));
-                        } else if (*p == '[') {
-                            skip_nested(&p, '[', ']');
-                        } else {
-                            parse_int(&p);
-                        }
-                    }
-                }
-
-                if (role_name && mgr->role_count < MAX_ROLES) {
-                    size_t ri = mgr->role_count;
-                    mgr->roles[ri].name = role_name;
-                    mgr->roles[ri].rule_count = 0;
-                    mgr->roles[ri].parent_index = -1;
-
-                    for (size_t rr = 0; rr < rule_count; rr++) {
-                        mgr->roles[ri].rules[rr].resource = rule_resources[rr];
-                        mgr->roles[ri].rules[rr].permissions = rule_permissions[rr];
-                    }
-                    mgr->roles[ri].rule_count = rule_count;
-
-                    if (inherits && strcmp(inherits, "none") != 0) {
-                        inherit_names[ri] = inherits;
-                    } else {
-                        gv_free(inherits);
-                    }
-
-                    mgr->role_count++;
-                } else {
-                    gv_free(role_name);
-                    gv_free(inherits);
-                    free_strings(rule_resources, rule_count);
-                }
-            }
-        } else if (strcmp(key, "users") == 0) {
-            gv_free(key);
-
-            if (expect_char(&p, '[') != 0) goto fail;
-
-            while (next_item(&p, ']')) {
-                if (expect_char(&p, '{') != 0) goto fail;
-
-                char *uid = NULL;
-                char *parsed_roles[MAX_ROLES_PER_USER];
-                size_t prole_count = 0;
-
-                while (next_item(&p, '}')) {
-                    char *ukey = parse_key(&p);
-                    if (!ukey) {
-                        gv_free(uid);
-                        free_strings(parsed_roles, prole_count);
-                        goto fail;
-                    }
-
-                    if (strcmp(ukey, "user_id") == 0) {
-                        gv_free(ukey);
-                        uid = parse_string(&p);
-                    } else if (strcmp(ukey, "roles") == 0) {
-                        gv_free(ukey);
-
-                        if (expect_char(&p, '[') != 0) {
-                            gv_free(uid);
-                            free_strings(parsed_roles, prole_count);
-                            goto fail;
-                        }
-
-                        while (next_item(&p, ']')) {
-                            char *rn = parse_string(&p);
-                            if (rn && prole_count < MAX_ROLES_PER_USER) {
-                                parsed_roles[prole_count++] = rn;
-                            } else {
-                                gv_free(rn);
-                            }
-                        }
-                    } else {
-                        gv_free(ukey);
-                        skip_ws(&p);
-                        if (*p == '"') {
-                            gv_free(parse_string(&p));
-                        } else {
-                            parse_int(&p);
-                        }
-                    }
-                }
-
-                if (uid && mgr->user_count < MAX_USERS) {
-                    size_t ui = mgr->user_count;
-                    mgr->users[ui].user_id = uid;
-                    mgr->users[ui].role_count = 0;
-
-                    for (size_t rr = 0; rr < prole_count; rr++) {
-                        mgr->users[ui].role_names[rr] = parsed_roles[rr];
-                    }
-                    mgr->users[ui].role_count = prole_count;
-
-                    index_user(mgr, ui);
-                    mgr->user_count++;
-                } else {
-                    gv_free(uid);
-                    free_strings(parsed_roles, prole_count);
-                }
-            }
-        } else {
-            gv_free(key);
-            skip_ws(&p);
-            if (*p == '"') {
-                gv_free(parse_string(&p));
-            } else if (*p == '[') {
-                skip_nested(&p, '[', ']');
-            } else if (*p == '{') {
-                skip_nested(&p, '{', '}');
-            } else {
-                parse_int(&p);
-            }
-        }
-    }
-
-    for (size_t i = 0; i < mgr->role_count; i++) {
-        if (inherit_names[i]) {
-            int pidx = find_role_index(mgr, inherit_names[i]);
-            mgr->roles[i].parent_index = pidx;
-            gv_free(inherit_names[i]);
-            inherit_names[i] = NULL;
-        }
-    }
-
+    GV_JsonValue *doc = gv_json_parse(data, NULL);
     gv_free(data);
-    return mgr;
+    const GV_JsonValue *roles = gv_json_object_get(doc, "roles"), *users = gv_json_object_get(doc, "users");
+    GV_RBACManager *mgr = gv_json_is_object(doc) && is_list(roles) && is_list(users) ? rbac_create() : NULL;
 
-fail:
-    free_strings(inherit_names, MAX_ROLES);
-    gv_free(data);
+    int rc = mgr ? 0 : -1;
+    for (size_t i = 0; rc == 0 && i < gv_json_array_length(roles); i++) {
+        rc = load_role(mgr, gv_json_array_get(roles, i));
+    }
+    for (size_t i = 0; rc == 0 && i < gv_json_array_length(roles); i++) {
+        const char *parent = gv_json_get_string_path(gv_json_array_get(roles, i), "inherits");
+        if (parent && strcmp(parent, "none") != 0) (void)rbac_set_inheritance(mgr, mgr->roles[i].name, parent);
+    }
+    for (size_t i = 0; rc == 0 && i < gv_json_array_length(users); i++) {
+        rc = load_user(mgr, gv_json_array_get(users, i));
+    }
+    gv_json_free(doc);
+    if (rc == 0) return mgr;
     rbac_destroy(mgr);
     return NULL;
 }
