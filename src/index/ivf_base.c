@@ -352,12 +352,12 @@ size_t ivf_select_probes(const float *query, const float *centroids, size_t nlis
 
 size_t ivf_assign_list(const float *vec, const float *centroids, size_t nlist, size_t dim,
                        int use_cosine) {
-    if (!use_cosine) return ivf_nearest_centroid(vec, centroids, nlist, dim);
     float stack_buf[256];
-    float *scratch = dim <= 256 ? stack_buf : (float *)gv_alloc(dim * sizeof(float));
+    float *scratch = !use_cosine || dim <= 256 ? stack_buf : (float *)gv_alloc(dim * sizeof(float));
     if (!scratch) return ivf_nearest_centroid(vec, centroids, nlist, dim);
-    const float *cq = ivf_coarse_query(vec, dim, 1, scratch);
-    size_t best = ivf_nearest_centroid(cq, centroids, nlist, dim);
+    const float *cq = ivf_coarse_query(vec, dim, use_cosine, scratch);
+    size_t best;
+    if (!ivf_batch_list(cq, centroids, nlist, dim, use_cosine, &best)) best = ivf_nearest_centroid(cq, centroids, nlist, dim);
     if (scratch != stack_buf) gv_free(scratch);
     return best;
 }

@@ -36,6 +36,7 @@
 #include "index/sparse_index.h"
 #include "index/flat.h"
 #include "index/ivf_base.h"
+#include "index/ivf_parallel.h"
 #include "index/ivfflat.h"
 #include "index/ivfdisk.h"
 #include "index/diskann.h"
@@ -408,6 +409,8 @@ static void db_maybe_retrain(GV_Database *db) {
 }
 
 #define GV_BATCH_LOCK_CHUNK 256
+/** Fewest rows of a chunk an IVF index assigns in parallel. */
+#define GV_IVF_BATCH_MIN 32
 
 /** @brief Pre-lock validation of one insert item; returns a GV_BatchStatus. */
 static int db_batch_validate(const GV_Database *db, const GV_BatchItem *it) {
@@ -540,6 +543,32 @@ static void db_id_settle_locked(GV_Database *db, DbIdChunk *c, size_t n, const i
     }
 }
 
+/** @brief Announce the rows of a chunk to an IVF index, which then finds their lists on the worker pool. */
+static void db_ivf_batch_begin(const GV_Database *db, const GV_BatchItem *items, size_t n, const int *status,
+                               GV_IVFBatch *batch) {
+    if (n < GV_IVF_BATCH_MIN) return;
+    switch (db->index_type) {
+        case GV_INDEX_TYPE_IVFPQ:
+        case GV_INDEX_TYPE_IVFFLAT:
+        case GV_INDEX_TYPE_IVFSQ8:
+        case GV_INDEX_TYPE_IVFTURBOQUANT:
+        case GV_INDEX_TYPE_RABITQ: break;
+        default: return;
+    }
+    size_t dim = db->dimension;
+    batch->rows = (float *)gv_alloc(n * (dim * sizeof(float) + sizeof(int)));
+    if (batch->rows == NULL) return;
+    batch->lists = (int *)(void *)(batch->rows + n * dim);
+    batch->dim = dim;
+    for (size_t i = 0; i < n; i++) {
+        if (status[i] != GV_BATCH_OK) continue;
+        float *row = batch->rows + batch->count++ * dim;
+        memcpy(row, items[i].data, dim * sizeof(float));
+        if (db->cosine_normalized) ivf_normalize(row, dim);
+    }
+    ivf_set_batch(batch);
+}
+
 /**
  * @brief Insert validated @p items[0..n) under one write-lock hold, then link HNSW nodes.
  * @param ids Point ids to map to the new rows, or NULL.
@@ -565,6 +594,8 @@ static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t
     int prev_defer = db_set_hnsw_defer_link(defer);
     int prev_disk = g_ivfdisk_defer;
     g_ivfdisk_defer = disk_batch;
+    GV_IVFBatch batch = {0};
+    db_ivf_batch_begin(db, items, n, status, &batch);
     for (size_t i = 0; i < n; i++) {
         if (ids != NULL) {
             slots[i] = SIZE_MAX;
@@ -585,6 +616,8 @@ static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t
         if (defer && applied) link[nlink++] = slots[i];
     }
     g_ivfdisk_defer = prev_disk;
+    ivf_set_batch(NULL);
+    gv_free(batch.rows);
     if (disk_batch) db_ivfdisk_flush_locked(db, staged, nstaged, status, slots, &ok, mark);
     if (ids != NULL) db_id_settle_locked(db, ids, n, status, slots);
     (void)db_set_hnsw_defer_link(prev_defer);

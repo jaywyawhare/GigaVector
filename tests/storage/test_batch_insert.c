@@ -149,6 +149,50 @@ static void rndvec(float *v, size_t dim, unsigned *seed) {
     }
 }
 
+/** @brief A batch puts its rows in the lists that adding them one by one would, around refused and repeated rows. */
+static void test_ivf_batch_lists(void) {
+    enum { D = 16, ROWS = 300, TRAIN = 1024 };
+    static const struct {
+        GV_IndexType type;
+        int (*train)(GV_Database *, const float *, size_t, size_t);
+    } kinds[] = {
+        { GV_INDEX_TYPE_IVFFLAT, db_ivfflat_train },
+        { GV_INDEX_TYPE_IVFSQ8, db_ivfsq8_train },
+        { GV_INDEX_TYPE_IVFTURBOQUANT, db_ivfturboquant_train },
+        { GV_INDEX_TYPE_IVFPQ, db_ivfpq_train },
+    };
+    static float data[TRAIN][D];
+    static GV_BatchItem items[ROWS];
+    unsigned seed = 7;
+    for (int i = 0; i < TRAIN; i++) rndvec(data[i], D, &seed);
+    memcpy(data[41], data[40], sizeof(data[40]));
+    for (int i = 0; i < ROWS; i++) items[i] = (GV_BatchItem){ data[i], i % 50 == 3 ? D - 1 : D, NULL, NULL, 0 };
+
+    for (size_t t = 0; t < 2 * sizeof(kinds) / sizeof(kinds[0]); t++) {
+        GV_Database *db[2];
+        for (int b = 0; b < 2; b++) {
+            db[b] = db_open(NULL, D, kinds[t / 2].type);
+            if (t % 2) db_set_cosine_normalized(db[b], 1);
+            CHECK(kinds[t / 2].train(db[b], data[0], TRAIN, D) == 0, "train");
+        }
+        CHECK(db_add_vectors_ex(db[0], items, ROWS, NULL, NULL) == ROWS - ROWS / 50, "batch");
+        for (int i = 0; i < ROWS; i++) {
+            if (items[i].dimension == D) CHECK(db_add_vector(db[1], items[i].data, D) == 0, "single");
+        }
+        for (int q = 0; q < ROWS; q++) {
+            GV_SearchResult r[2][5];
+            int n[2];
+            for (int b = 0; b < 2; b++) n[b] = db_search(db[b], data[q], 5, r[b], GV_DISTANCE_EUCLIDEAN);
+            int same = n[0] == n[1] && n[0] > 0;
+            for (int i = 0; same && i < n[0]; i++) same = r[0][i].id == r[1][i].id && r[0][i].distance == r[1][i].distance;
+            CHECK(same, "batch and single inserts find the same rows");
+            for (int b = 0; b < 2; b++) if (n[b] > 0) gv_search_results_free(r[b], (size_t)n[b]);
+        }
+        db_close(db[0]);
+        db_close(db[1]);
+    }
+}
+
 static void test_async_indexing(void) {
     enum { N = 4000, D = 32 };
     float *data = (float *)malloc(sizeof(float) * N * D);
@@ -188,6 +232,7 @@ int main(void) {
     test_limit_per_item();
     test_multi_chunk_hnsw();
     test_wrappers();
+    test_ivf_batch_lists();
     test_async_indexing();
     if (failures == 0) printf("test_batch_insert: all passed\n");
     return failures ? 1 : 0;

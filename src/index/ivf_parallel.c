@@ -14,6 +14,7 @@
 
 #define IVF_PAR_MIN_NLIST 128u
 #define IVF_PAR_BLOCK     1024u
+#define IVF_PAR_SMALL_BLOCK 16u
 #define IVF_PAR_SUB_ITERS 6u
 
 typedef struct {
@@ -23,20 +24,44 @@ typedef struct {
     const float *centroids;
     size_t nlist;
     int *assign;
+    size_t block;
 } AssignJob;
 
 static void assign_task(void *ctx, size_t t)
 {
     const AssignJob *j = (const AssignJob *)ctx;
-    size_t lo = t * IVF_PAR_BLOCK, n = j->count - lo < IVF_PAR_BLOCK ? j->count - lo : IVF_PAR_BLOCK;
+    size_t lo = t * j->block, n = j->count - lo < j->block ? j->count - lo : j->block;
     ivf_assign_to_list(j->data + lo * j->dim, n, j->dim, j->centroids, j->nlist, j->assign + lo);
 }
 
 void ivf_assign_parallel(const float *data, size_t count, size_t dim, const float *centroids, size_t nlist,
                          int *assign)
 {
-    AssignJob job = { data, count, dim, centroids, nlist, assign };
-    gv_search_pool_run((count + IVF_PAR_BLOCK - 1) / IVF_PAR_BLOCK, assign_task, &job);
+    AssignJob job = { data, count, dim, centroids, nlist, assign, count < IVF_PAR_BLOCK ? IVF_PAR_SMALL_BLOCK : IVF_PAR_BLOCK };
+    gv_search_pool_run((count + job.block - 1) / job.block, assign_task, &job);
+}
+
+static _Thread_local GV_IVFBatch *t_batch = NULL;
+
+void ivf_set_batch(GV_IVFBatch *batch) { t_batch = batch; }
+
+int ivf_batch_list(const float *vec, const float *centroids, size_t nlist, size_t dim, int use_cosine, size_t *list)
+{
+    GV_IVFBatch *b = t_batch;
+    if (b == NULL || b->dim != dim || nlist == 0) return 0;
+    if (b->centroids == NULL) {
+        for (size_t i = 0; use_cosine && i < b->count; ++i) ivf_normalize(b->rows + i * dim, dim);
+        ivf_assign_parallel(b->rows, b->count, dim, centroids, nlist, b->lists);
+        b->centroids = centroids;
+    }
+    if (b->centroids != centroids) return 0;
+    for (size_t i = b->next; i < b->count; ++i) {
+        if (memcmp(b->rows + i * dim, vec, dim * sizeof(float)) != 0) continue;
+        *list = (size_t)b->lists[i];
+        b->next = i + 1;
+        return 1;
+    }
+    return 0;
 }
 
 /** @brief Counting sort of the row numbers by list; start gets nlist + 1 offsets into order. */

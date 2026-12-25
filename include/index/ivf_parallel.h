@@ -18,4 +18,20 @@ int ivf_train_centroids_parallel(const float *data, size_t count, size_t dim, si
 void ivf_assign_parallel(const float *data, size_t count, size_t dim, const float *centroids, size_t nlist,
                          int *assign);
 
+/** Rows one thread is about to insert, in that order. */
+typedef struct {
+    float *rows;
+    int *lists;               /**< Room for a list per row. */
+    size_t count;
+    size_t dim;
+    size_t next;
+    const float *centroids;   /**< Centroids the lists belong to; NULL before the first row. */
+} GV_IVFBatch;
+
+/** @brief Let ivf_assign_list on this thread assign all of @p batch at its first row; NULL ends that. */
+void ivf_set_batch(GV_IVFBatch *batch);
+
+/** @brief Store the list of @p vec in *list and return 1 when it is a row of this thread's batch, else return 0. */
+int ivf_batch_list(const float *vec, const float *centroids, size_t nlist, size_t dim, int use_cosine, size_t *list);
+
 #endif
