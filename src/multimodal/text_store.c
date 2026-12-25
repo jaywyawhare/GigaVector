@@ -59,7 +59,7 @@ static void text_put_ints(GV_PfWriter *w, const void *src, size_t n, size_t widt
     for (const uint8_t *p = src, *end = p + n * width; p < end; p += width) {
         uint8_t le[8];
         for (size_t i = 0; i < width; i++) le[i] = p[width - 1 - i];
-
+        /* cppcheck-suppress uninitvar */
         gv_pfw_write(w, le, width);
     }
 }

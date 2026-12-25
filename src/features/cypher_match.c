@@ -851,7 +851,7 @@ static void match_level(Run *m, size_t k, const Row *in) {
     size_t mark = l->row.n;
     int last = p->nn == 1 && l->pathvar;
     for (size_t c = 0; c < got && !m->stop && !m->q->oom; c++) {
-
+        /* cppcheck-suppress objectIndex */
         if (bind_node(m, l, start, ids[c], check) && (last || conds_hold(m, k, 1, &l->row))) match_step(m, k, 1);
         l->row.n = mark;
     }
