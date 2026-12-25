@@ -118,13 +118,6 @@ static int ivfflat_add(GV_IVFFlatIndex *idx, size_t li, const float *data, size_
     return 0;
 }
 
-/** List whose centroid is nearest @p vec, normalising first when the index is cosine. */
-static size_t ivfflat_assign(const GV_IVFFlatIndex *idx, const float *centroids,
-                             const float *vec, float *scratch) {
-    const float *cq = ivf_coarse_query(vec, idx->dimension, idx->config.use_cosine, scratch);
-    return ivf_nearest_centroid(cq, centroids, idx->config.nlist, idx->dimension);
-}
-
 /** Locate entry @p id; returns 0 and sets the list and position, or -1 when absent. */
 static int ivfflat_find(const GV_IVFFlatIndex *idx, size_t id, size_t *list, size_t *pos) {
     size_t li, p;
@@ -190,11 +183,7 @@ int ivfflat_insert(void *index, GV_Vector *vector) {
     GV_IVFFlatIndex *idx = (GV_IVFFlatIndex *)index;
     if (!idx->trained || vector->dimension != idx->dimension) return -1;
 
-    float *scratch = (float *)gv_alloc(idx->dimension * sizeof(float));
-    if (!scratch) return -1;
-    size_t best = ivfflat_assign(idx, idx->centroids, vector->data, scratch);
-    gv_free(scratch);
-
+    size_t best = ivf_assign_list(vector->data, idx->centroids, idx->config.nlist, idx->dimension, idx->config.use_cosine);
     if (ivfflat_add(idx, best, vector->data, idx->next_id, vector->metadata, 0) != 0) return -1;
     vector->metadata = NULL;
     vector_destroy(vector);
@@ -350,10 +339,7 @@ int ivfflat_update(void *index, size_t entry_index, const float *new_data, size_
 
     size_t target = li;
     if (idx->trained) {
-        float *scratch = (float *)gv_alloc(dimension * sizeof(float));
-        if (!scratch) return -1;
-        target = ivfflat_assign(idx, idx->centroids, new_data, scratch);
-        gv_free(scratch);
+        target = ivf_assign_list(new_data, idx->centroids, idx->config.nlist, dimension, idx->config.use_cosine);
     }
     if (target == li) {
         memcpy(l->data + pos * dimension, new_data, dimension * sizeof(float));
@@ -534,8 +520,7 @@ int ivfflat_apply_centroids(void *index, const float *centroids, size_t nlist) {
     const size_t dim = idx->dimension;
 
     GV_IVFFlatList *nl = (GV_IVFFlatList *)gv_calloc(nlist, sizeof(GV_IVFFlatList));
-    float *scratch = (float *)gv_alloc(dim * sizeof(float));
-    if (!nl || !scratch) { gv_free(nl); gv_free(scratch); return -1; }
+    if (!nl) return -1;
 
     size_t live = 0;
     for (size_t c = 0; c < nlist; c++) {
@@ -543,19 +528,17 @@ int ivfflat_apply_centroids(void *index, const float *centroids, size_t nlist) {
         for (size_t p = 0; p < l->size; ++p) {
             if (l->deleted[p]) continue;
             const float *v = l->data + p * dim;
-            size_t t = ivfflat_assign(idx, centroids, v, scratch);
+            size_t t = ivf_assign_list(v, centroids, nlist, dim, idx->config.use_cosine);
             if (ivfflat_list_append(&nl[t], dim, v, l->ids[p], l->meta[p], 0) != 0) {
                 for (size_t j = 0; j < nlist; ++j) {
                     gv_free(nl[j].data); gv_free(nl[j].ids); gv_free(nl[j].meta); gv_free(nl[j].deleted);
                 }
                 gv_free(nl);
-                gv_free(scratch);
                 return -1;
             }
             live++;
         }
     }
-    gv_free(scratch);
 
     for (size_t c = 0; c < nlist; c++) {
         GV_IVFFlatList *l = &idx->lists[c];

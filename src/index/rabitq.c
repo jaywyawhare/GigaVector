@@ -73,7 +73,7 @@ static size_t next_pow2_ge64(size_t n) {
 
 /** @brief List whose centroid is nearest @p v. */
 static size_t rbq_assign(const GV_RaBitQIndex *idx, const float *v) {
-    return idx->nlist <= 1 ? 0 : ivf_nearest_centroid(v, idx->centroids, idx->nlist, idx->dim);
+    return idx->nlist <= 1 ? 0 : ivf_assign_list(v, idx->centroids, idx->nlist, idx->dim, 0);
 }
 
 /** @brief Encode @p v against list @p l; @p rot is scratch for bits floats. */

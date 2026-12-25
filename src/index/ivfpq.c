@@ -414,10 +414,10 @@ int gv_ivfpq_insert(void *index_ptr, GV_Vector *vector) {
         return -1;
     }
     pthread_rwlock_wrlock(&idx->rwlock);
+    size_t list_id = ivf_assign_list(vector->data, idx->coarse, idx->nlist, idx->dimension, idx->use_cosine);
     if (idx->use_cosine) ivf_normalize(vector->data, idx->dimension);
     GV_IVFPQEntry ent = {.vector = vector, .deleted = 0, .vector_index = idx->count};
     ent.codes = (uint8_t *)gv_alloc(idx->m);
-    size_t list_id = ivf_nearest_centroid(vector->data, idx->coarse, idx->nlist, idx->dimension);
     if (!ent.codes || ivfpq_encode_in_list(idx, vector->data, list_id, ent.codes) != 0) {
         gv_free(ent.codes);
         pthread_rwlock_unlock(&idx->rwlock);
