@@ -729,6 +729,8 @@ static int test_concurrent(void) {
             }
             int rc = 0;
             for (int i = 0; rc == 0 && i < 8; ++i) rc = i % 2 ? db_save(db, NULL) : db_compact_now(db);
+            for (int i = 0; i < 10000 && !(__atomic_load_n(&g_run.reads, __ATOMIC_RELAXED) > 0 &&
+                                           __atomic_load_n(&g_run.writes, __ATOMIC_RELAXED) > 0); ++i) usleep(1000);
             __atomic_store_n(&g_run.stop, 1, __ATOMIC_RELEASE);
             for (int i = 0; i < 2 + WRITERS; ++i) pthread_join(th[i], NULL);
             ASSERT(rc == 0, "maintenance succeeds");
