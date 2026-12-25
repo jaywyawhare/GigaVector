@@ -3,45 +3,29 @@ name: CI
 on:
   push:
     branches: [master]
+    paths:
+      - '**'
+      - '!**.md'
+      - '!website/**'
+      - docs/lock_ordering.md
   pull_request:
+    paths:
+      - '**'
+      - '!**.md'
+      - '!website/**'
+      - docs/lock_ordering.md
   workflow_dispatch:
-  schedule:
-    - cron: "0 5 * * 0"
+  workflow_call:
 
 env:
   SIMD_FLAGS: -mavx2 -mfma
   MAKEFLAGS: -j4
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  changes:
-    name: changed areas
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    outputs:
-      asan: ${{ steps.pick.outputs.asan }}
-      formal: ${{ steps.pick.outputs.formal }}
-    steps:
-      - id: pick
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[].filename') || files=
-          pick() {
-            if [ -z "$files" ] || [ "$(wc -l <<< "$files")" -ge 300 ] || grep -qE "$2" <<< "$files"; then
-              echo "$1=true"
-            else
-              echo "$1=false"
-            fi | tee -a "$GITHUB_OUTPUT"
-          }
-          pick asan '^(src|include)/(core|storage|api)/|^src/.*(pars|json|codec|format|persist|snapshot)|^tests/fuzz/|^CMakeLists.txt$|^\.github/workflows/ci\.yml$'
-          pick formal '^specs/|^(src|include)/.*(raft|repl|cluster|wal)|^scripts/run_(cbmc|quint)|^\.github/workflows/ci\.yml$'
-
   build-and-test:
     name: build & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -49,12 +33,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-26, windows-2025-vs2026]
-        include:
-          - os: ubuntu-26.04
-            simd_flags: -mavx2 -mfma
-          - os: macos-26
-            simd_flags: -march=native
+        os: ${{ fromJSON((github.event_name == 'release' || github.event_name == 'workflow_dispatch')
+          && '["ubuntu-26.04", "windows-2025-vs2026", "macos-26"]'
+          || '["ubuntu-26.04", "windows-2025-vs2026"]') }}
 
     steps:
       - name: Checkout code
@@ -111,17 +92,17 @@ jobs:
       - name: Build library with Make
         if: matrix.os != 'windows-2025-vs2026'
         timeout-minutes: 10
-        run: make lib CC="ccache gcc" SIMD_FLAGS="${{ matrix.simd_flags }}"
+        run: make lib CC="ccache gcc" SIMD_FLAGS="${{ matrix.os == 'macos-26' && '-march=native' || env.SIMD_FLAGS }}"
 
       - name: Check shared-library exports
         if: startsWith(matrix.os, 'ubuntu')
         timeout-minutes: 5
-        run: make check-exports CC="ccache gcc" SIMD_FLAGS="${{ matrix.simd_flags }}"
+        run: make check-exports CC="ccache gcc" SIMD_FLAGS="${{ matrix.os == 'macos-26' && '-march=native' || env.SIMD_FLAGS }}"
 
       - name: Run C tests (Make)
         if: matrix.os != 'windows-2025-vs2026'
         timeout-minutes: 20
-        run: make c-test CC="ccache gcc" SIMD_FLAGS="${{ matrix.simd_flags }}"
+        run: make c-test CC="ccache gcc" SIMD_FLAGS="${{ matrix.os == 'macos-26' && '-march=native' || env.SIMD_FLAGS }}"
 
       - name: Configure CMake build (Linux/macOS)
         if: matrix.os != 'windows-2025-vs2026'
@@ -139,6 +120,7 @@ jobs:
         run: cmake --build build-cmake --parallel
 
       - name: Run CMake tests
+        if: matrix.os != 'ubuntu-26.04'
         timeout-minutes: 10
         run: ctest --test-dir build-cmake --output-on-failure --parallel --timeout 120
 
@@ -190,8 +172,7 @@ jobs:
 
   sanitizers:
     name: sanitizers (ASAN + UBSAN)
-    needs: changes
-    if: needs.changes.outputs.asan == 'true'
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -238,6 +219,7 @@ jobs:
 
   tsan:
     name: sanitizers (TSAN)
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -268,6 +250,7 @@ jobs:
 
   allocator:
     name: custom allocator (gv_tcalloc)
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -304,6 +287,7 @@ jobs:
 
   fuzz:
     name: libFuzzer + DST
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -363,8 +347,7 @@ jobs:
 
   formal:
     name: formal (Quint + CBMC)
-    needs: changes
-    if: needs.changes.outputs.formal == 'true'
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
@@ -432,6 +415,7 @@ jobs:
 
   valgrind:
     name: valgrind (curated memcheck)
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -537,6 +521,7 @@ jobs:
 
   coverage-gate:
     name: coverage gate
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:

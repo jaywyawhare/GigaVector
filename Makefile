@@ -737,9 +737,6 @@ server-test: gvserver
 clients-test: gvserver
 	@bash scripts/run_client_tests.sh $(BIN_DIR)/gvserver
 
-# What push CI always runs and this machine can run, one step at a time. `make formal` and
-# `make test-asan` are separate: CI runs those only when related files change.
-# macOS and Windows jobs stay CI-only. Missing optional tools fail the step.
 CI_LOCAL_STEPS := lib check-exports c-test python-test dst-test test-corrupt-resilience \
 	src-lint formal-lint formal-coverage ci-lint \
 	fuzz-corpus cppcheck clang-tidy clients-test strict

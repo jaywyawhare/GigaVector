@@ -276,12 +276,13 @@ Without `GV_URL` set, the clients' own test suites skip the live tests.
 make ci-local
 ```
 
-Runs the steps every push gets in CI and this machine can run, one at a time, and stops
+Runs the steps of CI this machine can run, one at a time, and stops
 at the first failure: library build, export check, C and Python tests, DST, corruption
 tests, source lints, fuzz corpus, `make cppcheck`, `make clang-tidy`, `make clients-test`
 and the `-Werror` build. Each step is also a target of its own; `cppcheck` and
 `clang-tidy` take `CPPCHECK_JOBS` / `CLANG_TIDY_JOBS` (default 2). `make test-asan` and
-`make formal` (Quint, CBMC) are separate: CI runs them when related files change and weekly.
+`make formal` (Quint, CBMC) are separate. CI runs those,
+TSAN, valgrind, fuzzing, coverage and macOS for a release, or with `gh workflow run ci.yml --ref <branch>`.
 
 The C test targets run several programs at once; `TEST_JOBS=2 make c-test` limits that.
 

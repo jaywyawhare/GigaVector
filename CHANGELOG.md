@@ -360,6 +360,8 @@ commit-level history before it, see `git log`.
 
 ### Changed
 
+- CI runs Linux, Windows, the analyzers and the clients on a push. macOS, sanitizers, valgrind, fuzzing, coverage and the
+  formal checks run for a release, which is published only when they pass.
 - Faster open (old files still load, new ones are not readable by older builds):
   - Snapshot v9 for HNSW databases, BM25 v3 and graph snapshots are mapped at open and
     loaded on first use, with a checksum per 4 KiB page that is verified before the page
