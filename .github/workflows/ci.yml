@@ -83,7 +83,7 @@ jobs:
 
       - name: Restore compiler cache (Windows)
         if: matrix.os == 'windows-2025-vs2026'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-windows-${{ github.run_id }}
@@ -118,6 +118,13 @@ jobs:
       - name: Build with CMake
         timeout-minutes: 10
         run: cmake --build build-cmake --parallel
+
+      - name: Save compiler cache (Windows)
+        if: always() && matrix.os == 'windows-2025-vs2026'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-windows-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Run CMake tests
         if: matrix.os != 'ubuntu-26.04'
