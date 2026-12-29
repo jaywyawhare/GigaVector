@@ -97,12 +97,20 @@ jobs:
       - name: Check shared-library exports
         if: startsWith(matrix.os, 'ubuntu')
         timeout-minutes: 5
-        run: make check-exports CC="ccache gcc" SIMD_FLAGS="${{ matrix.os == 'macos-26' && '-march=native' || env.SIMD_FLAGS }}"
+        run: make check-exports CC="ccache gcc"
 
-      - name: Run C tests (Make)
-        if: matrix.os != 'windows-2025-vs2026'
+      - name: Run C tests (Make, Linux)
+        if: matrix.os == 'ubuntu-26.04'
+        background: true
         timeout-minutes: 20
-        run: make c-test CC="ccache gcc" SIMD_FLAGS="${{ matrix.os == 'macos-26' && '-march=native' || env.SIMD_FLAGS }}"
+        env:
+          TMPDIR: /dev/shm
+        run: make c-test CC="ccache gcc"
+
+      - name: Run C tests (Make, macOS)
+        if: matrix.os == 'macos-26'
+        timeout-minutes: 20
+        run: make c-test CC="ccache gcc" SIMD_FLAGS=-march=native
 
       - name: Configure CMake build (Linux/macOS)
         if: matrix.os != 'windows-2025-vs2026'
