@@ -64,12 +64,13 @@ ifeq ($(origin MHD_LIBS),undefined)
   MHD_LIBS := $(if $(MHD_FLAGS),$(or $(shell pkg-config --libs libmicrohttpd 2>/dev/null),-lmicrohttpd),)
 endif
 EXTRA_CFLAGS ?=
+STRICT_CFLAGS := $(if $(STRICT),-Werror -Wno-error=maybe-uninitialized,)
 ALLOC_FLAGS ?= -DGV_TCALLOC_DEFAULT_ON
 ifeq ($(origin URING_CFLAGS),undefined)
   URING_CFLAGS := $(shell pkg-config --exists liburing 2>/dev/null && echo -DGV_HAVE_LIBURING)
 endif
 URING_LIBS  := $(if $(URING_CFLAGS),-luring,)
-CFLAGS  := $(BASE_CFLAGS) $(SIMD_FLAGS) $(HARDENING_FLAGS) $(CURL_FLAGS) $(OPENSSL_FLAGS) $(MHD_FLAGS) $(ZLIB_FLAGS) $(RDKAFKA_FLAGS) $(ONNX_FLAGS) $(ALLOC_FLAGS) $(URING_CFLAGS) $(EXTRA_CFLAGS)
+CFLAGS  := $(BASE_CFLAGS) $(SIMD_FLAGS) $(HARDENING_FLAGS) $(CURL_FLAGS) $(OPENSSL_FLAGS) $(MHD_FLAGS) $(ZLIB_FLAGS) $(RDKAFKA_FLAGS) $(ONNX_FLAGS) $(ALLOC_FLAGS) $(URING_CFLAGS) $(EXTRA_CFLAGS) $(STRICT_CFLAGS)
 LDFLAGS := $(HARDENING_LDFLAGS) -lm -pthread $(CURL_LIBS) $(OPENSSL_LIBS) $(MHD_LIBS) $(ZLIB_LIBS) $(RDKAFKA_LIBS)
 
 BUILD_DIR   := build
@@ -189,10 +190,9 @@ $(BIN_DIR)/gvserver: tools/gvserver.c $(STATIC_LIB)
 lib: $(STATIC_LIB) $(SHARED_LIB) $(INTERNAL_LIB)
 
 .PHONY: strict
-strict: CFLAGS += -Werror -Wno-error=maybe-uninitialized
 strict:
 	@$(MAKE) clean
-	@$(MAKE) CFLAGS="$(CFLAGS)" lib
+	@$(MAKE) STRICT=1 lib
 	@echo "Strict-warnings build passed (-Werror -Wall -Wextra)"
 
 $(STATIC_LIB): $(LIB_OBJS)
