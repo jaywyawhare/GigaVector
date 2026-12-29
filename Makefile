@@ -302,7 +302,9 @@ test-corrupt-resilience: lib $(BUILD_DIR)/storage/test_corrupt_resilience$(EXE_E
 bench-ivfpq-suite: $(BENCH_DIR)/benchmark_ivfpq $(BENCH_DIR)/benchmark_ivfpq_recall
 	@BIN_DIR=$(BENCH_DIR) bash $(TEST_DIR)/ivfpq_suite.sh
 
-TEST_SRCS := $(shell find $(TEST_DIR) -name "test_*.c" 2>/dev/null)
+SLOW_TESTS := $(patsubst %,$(TEST_DIR)/%.c,storage/test_ivfdisk_recovery index/test_cold_safety storage/test_online_maintenance \
+              index/test_hnsw_bulk admin/test_cluster_membership index/test_ivfdisk storage/test_page_snapshot index/test_hnsw_filtered)
+TEST_SRCS := $(SLOW_TESTS) $(filter-out $(SLOW_TESTS),$(shell find $(TEST_DIR) -name "test_*.c" 2>/dev/null))
 ifeq ($(OS),Windows_NT)
 EXE_EXT := .exe
 else ifneq (,$(findstring mingw,$(CC)))
