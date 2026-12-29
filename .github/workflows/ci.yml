@@ -148,7 +148,7 @@ jobs:
         timeout-minutes: 10
         shell: bash
         env:
-          CMAKE_GENERATOR: "MinGW Makefiles"
+          GV_PREBUILT_LIB: ${{ github.workspace }}/build-cmake/libGigaVector.dll
         run: |
           python -m pip install delvewheel==1.13.2 build==1.6.1
           python -m build --wheel ./python --outdir /tmp/wheels
