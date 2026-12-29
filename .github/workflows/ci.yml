@@ -65,8 +65,16 @@ jobs:
           key: ${{ matrix.os }}-build-and-test
           max-size: 500M
 
-      - name: Set up ucrt64 (Windows)
+      - name: Cache ucrt64 (Windows)
+        id: ucrt64
         if: matrix.os == 'windows-2025-vs2026'
+        uses: actions/cache@v4
+        with:
+          path: C:/msys64/ucrt64
+          key: ucrt64-${{ hashFiles('.github/workflows/ci.yml') }}
+
+      - name: Install ucrt64 (Windows)
+        if: matrix.os == 'windows-2025-vs2026' && steps.ucrt64.outputs.cache-hit != 'true'
         timeout-minutes: 10
         shell: bash
         run: |
@@ -77,6 +85,11 @@ jobs:
             mingw-w64-ucrt-x86_64-curl \
             mingw-w64-ucrt-x86_64-openssl \
             mingw-w64-ucrt-x86_64-ccache
+
+      - name: Set up ucrt64 (Windows)
+        if: matrix.os == 'windows-2025-vs2026'
+        shell: bash
+        run: |
           echo "C:/msys64/ucrt64/bin" >> "$GITHUB_PATH"
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
