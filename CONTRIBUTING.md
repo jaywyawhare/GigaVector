@@ -439,10 +439,10 @@ alone run nothing. Every push gets:
 
 - **build & test**: builds with Make and CMake on Linux and Windows, runs the C test
   suite and the Python tests, and lints Python with `ruff`/`mypy`.
-- **strict warnings**: `make strict` (`-Werror`) must compile clean.
 - **static analysis (cppcheck)** and **static analysis (clang-tidy)**.
 - **source rules**: lock order, allocator rules, verification manifest, CI pins.
-- **Go client** and **REST clients**: build, lint, and test the language clients.
+- **strict warnings + clients**: builds with `-Werror` (`make strict` here), then lints and tests the Go, JS and
+  Rust clients against that build.
 
 A release also gets these, and is published only when all pass. Start them by hand with
 `gh workflow run ci.yml --ref <branch>`:

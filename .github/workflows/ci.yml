@@ -491,34 +491,6 @@ jobs:
       - name: CI dependency pins
         run: make ci-lint
 
-  strict-warnings:
-    name: strict warnings (-Werror)
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4.2.2
-
-      - name: Install dependencies
-        timeout-minutes: 10
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            libcurl4-openssl-dev \
-            libssl-dev \
-            libmicrohttpd-dev
-
-      - name: Set up ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: strict-warnings
-          max-size: 500M
-
-      - name: Build library with -Werror
-        timeout-minutes: 10
-        run: make strict CC="ccache gcc"
-
   coverage-gate:
     name: coverage gate
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
@@ -580,10 +552,12 @@ jobs:
           name: clang-tidy-report
           path: clang-tidy-report.txt
 
-  go-client:
-    name: Go client (cgo)
+  clients:
+    name: strict warnings + clients (Go, JS, Rust)
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      STRICT: "1"
     steps:
       - name: Checkout code
         uses: actions/checkout@v4.2.2
@@ -603,37 +577,6 @@ jobs:
         with:
           go-version: "1.21"
 
-      - name: Set up ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: go-client
-          max-size: 500M
-
-      - name: Build C library
-        run: make lib CC="ccache gcc"
-
-      - name: Build and test Go client
-        working-directory: clients/go
-        env:
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/lib
-        run: |
-          go vet ./...
-          go test -v ./...
-
-  rest-clients:
-    name: REST clients (JS + Rust, live server)
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4.2.2
-
-      - name: Install dependencies
-        timeout-minutes: 10
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libcurl4-openssl-dev libssl-dev libmicrohttpd-dev
-
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
@@ -652,8 +595,20 @@ jobs:
       - name: Set up ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: rest-clients
+          key: clients
           max-size: 500M
 
-      - name: Live client tests
+      - name: Build library and server with -Werror
+        timeout-minutes: 10
+        run: make lib gvserver CC="ccache gcc"
+
+      - name: Test Go client
+        working-directory: clients/go
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/lib
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Test JS and Rust clients on a live server
         run: make clients-test CC="ccache gcc"
