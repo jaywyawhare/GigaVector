@@ -332,7 +332,6 @@ int main(int argc, char **argv) {
 }
 EOF
 
-# ── graph WAL seed corpus: valid frames + torn/junk tails ──────────────────
 mkdir -p "$ROOT/tests/fuzz/corpus/graph_wal"
 python3 - "$ROOT/tests/fuzz/corpus/graph_wal" << 'PYEOF'
 import struct, sys, os
@@ -349,11 +348,9 @@ open(os.path.join(out, "f_junk"), "wb").write(bytes(range(64)))
 print("graph WAL corpus written")
 PYEOF
 
-# ── REST seed corpus: method byte + URL, optional '\n' + JSON body ─────────
 python3 - "$ROOT/tests/fuzz/corpus/rest" << 'PYEOF'
 import sys, os
 out = sys.argv[1]
-# byte 0 = method index mod 6 (GET=0, POST=1); then URL, then '\n' + body.
 open(os.path.join(out, "a_health"), "wb").write(b"\x00/health")
 open(os.path.join(out, "b_stats"), "wb").write(b"\x00/stats")
 open(os.path.join(out, "c_search"), "wb").write(b"\x01/search\n" + b'{"vector":[0,0,0,0],"k":1}')

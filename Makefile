@@ -64,8 +64,6 @@ ifeq ($(origin MHD_LIBS),undefined)
   MHD_LIBS := $(if $(MHD_FLAGS),$(or $(shell pkg-config --libs libmicrohttpd 2>/dev/null),-lmicrohttpd),)
 endif
 EXTRA_CFLAGS ?=
-# Memory allocator: the custom slab allocator (gv_tcalloc) is the default. Build
-# with ALLOC_FLAGS= to ship libc instead, or override at runtime with GV_ALLOC=libc.
 ALLOC_FLAGS ?= -DGV_TCALLOC_DEFAULT_ON
 ifeq ($(origin URING_CFLAGS),undefined)
   URING_CFLAGS := $(shell pkg-config --exists liburing 2>/dev/null && echo -DGV_HAVE_LIBURING)
@@ -190,13 +188,7 @@ $(BIN_DIR)/gvserver: tools/gvserver.c $(STATIC_LIB)
 .PHONY: lib
 lib: $(STATIC_LIB) $(SHARED_LIB) $(INTERNAL_LIB)
 
-# Strict-warnings build: compile the library with -Werror on top of the existing
-# -Wall -Wextra so any NEW warning fails the build. Opt-in only (NOT the default
-# build), since pre-existing warnings elsewhere would otherwise break `make`.
-# Wired into CI as its own job.
 .PHONY: strict
-# -Wmaybe-uninitialized is excluded from -Werror: it is a well-known false-positive
-# source under -O2/-O3 (e.g. cypher.c run() where `no` is provably initialized to 0).
 strict: CFLAGS += -Werror -Wno-error=maybe-uninitialized
 strict:
 	@$(MAKE) clean
@@ -259,9 +251,6 @@ $(BENCH_DIR)/profile_e2e: benchmarks/profile_e2e.c $(STATIC_LIB)
 	$(CC) $(CFLAGS) $< $(STATIC_LIB) $(LDFLAGS) $(URING_LIBS) -o $@
 	@echo "Built profiler: $@"
 
-# Granular e2e profiler. Rebuilds the allocator TU with -DGV_PROFILE_ALLOC so
-# the per-scope alloc/net-bytes columns are populated (other TUs are unaffected),
-# using the portable AVX2 SIMD level. PROF_ARGS passes workload sizes through.
 .PHONY: profile-e2e
 profile-e2e:
 	@rm -f $(OBJ_DIR)/core/memory.o $(OBJ_DIR)/api/server.o $(OBJ_DIR)/api/rest_handlers.o $(STATIC_LIB) $(SHARED_LIB)
@@ -270,10 +259,6 @@ profile-e2e:
 	@echo "=== e2e profiler ==="
 	@LD_LIBRARY_PATH=$(LIB_DIR) $(BENCH_DIR)/profile_e2e $(PROF_ARGS)
 
-# Symbol-level hot path via callgrind (no instrumentation needed). Smaller
-# default workload since callgrind is ~50x slower.
-# As profile-e2e but forces the embedded REST server on so the "12.server"
-# phase runs end-to-end HTTP requests. Needs libmicrohttpd-dev installed.
 .PHONY: profile-e2e-server
 profile-e2e-server:
 	@rm -f $(OBJ_DIR)/core/memory.o $(OBJ_DIR)/api/server.o $(OBJ_DIR)/api/rest_handlers.o $(STATIC_LIB) $(SHARED_LIB)
@@ -308,9 +293,6 @@ test-corrupt-wal: $(BIN_DIR)/main
 test-corrupt-snapshot: $(BIN_DIR)/main
 	@bash $(TEST_DIR)/corrupt_snapshot.sh $(DATA_DIR)/database.bin || true
 
-# Corrupt-input resilience: feed corrupted WAL + snapshot bytes to the loaders
-# and assert they return a defined error (no crash). Real exit code - a crash or
-# silent-accept fails the build (unlike the descriptive scripts above).
 .PHONY: test-corrupt-resilience
 test-corrupt-resilience: lib $(BUILD_DIR)/storage/test_corrupt_resilience$(EXE_EXT)
 	@echo "Running corrupt-WAL / corrupt-snapshot resilience check..."
@@ -330,11 +312,6 @@ EXE_EXT :=
 endif
 TEST_BINS := $(patsubst $(TEST_DIR)/%.c,$(BUILD_DIR)/%$(EXE_EXT),$(TEST_SRCS))
 
-# TCP socket integration tests hang on the macOS CI runner: BSD shutdown() does
-# not unblock a thread blocked in accept(), so a server stop-path join never
-# returns (on Linux shutdown() does wake accept()). They are fully covered on
-# Linux and already skipped on Windows (stubbed sockets); skip on macOS too.
-# Matched by basename in scripts/run_tests.sh.
 ifeq ($(UNAME_S),Darwin)
 CTEST_SKIP := test_repl_tcp test_repl_tcp_fault test_repl_checkpoint test_shard_rpc test_graph_rpc \
               test_cluster_membership test_repl_raft test_graph_distributed test_grpc
@@ -342,8 +319,6 @@ else
 CTEST_SKIP :=
 endif
 
-# Deterministic simulation tests (DST). Globbed so new tests/dst/*.c can't drift
-# out of CI: `make dst-test` builds and runs every one.
 DST_SRCS := $(sort $(wildcard $(TEST_DIR)/dst/test_*.c))
 DST_BINS := $(patsubst $(TEST_DIR)/%.c,$(BUILD_DIR)/%$(EXE_EXT),$(DST_SRCS))
 
@@ -450,21 +425,6 @@ test-valgrind: lib $(BUILD_DIR)/storage/test_db
 		echo "Valgrind not found, skipping..."; \
 	fi
 
-# Curated valgrind run over memory-sensitive binaries. Unlike `test-valgrind`
-# (which runs a single binary and whose failure is swallowed by `test-all`),
-# this uses --error-exitcode=1 --leak-check=full so any leak/error fails the
-# build, and it is wired into CI as its own step. Kept to a reasonable set to
-# bound runtime.
-# Curated to binaries that are valgrind-clean today so the gate is meaningful
-# and green: any NEW leak fails CI.
-#   test_flat / test_corrupt_resilience are clean and gated:
-#     - test_flat: tests free their owned search results (gv_search_results_free).
-#     - test_corrupt_resilience: the db_open_from_memory corrupt/truncated-input
-#       error paths now fully tear down the partially-built db.
-#   test_db / test_hnsw are now gated too: the former db_add_vector HNSW-family
-#   GV_Vector-shell leak (data copied into soa_storage but the shell never freed
-#   on success for the HNSW/IVFPQ/IVFFLAT/IVFSQ8/IVFTURBOQUANT index families) is
-#   FIXED, and the whole suite is valgrind-clean.
 VALGRIND_CORE_TESTS := \
 	index/test_flat \
 	storage/test_corrupt_resilience \
@@ -509,10 +469,6 @@ test-valgrind-core: lib $(VALGRIND_CORE_BINS)
 	done
 	@echo "All curated valgrind checks passed"
 
-# test-all is a superset of everything CI runs: the C/Python suites, all three
-# sanitizers, the DST oracles, corrupt-input resilience, and the curated
-# valgrind gate. A failure in any of these fails the target (valgrind is no
-# longer swallowed).
 .PHONY: test-all
 test-all: c-test python-test-comprehensive test-asan test-tsan test-ubsan \
           dst-test test-corrupt-resilience test-valgrind-core
@@ -570,7 +526,6 @@ test-coverage-html: test-coverage
 
 -include $(DEPS)
 
-# --- libFuzzer targets (clang + -fsanitize=fuzzer) ---
 FUZZ_DIR := $(BUILD_DIR)/fuzz
 FUZZ_CC  := $(shell command -v clang 2>/dev/null)
 FUZZ_CFLAGS := -O1 -g -Wall -Wextra -Iinclude -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
@@ -604,8 +559,6 @@ endif
 	$(FUZZ_CC) $(FUZZ_CFLAGS) tests/fuzz/fuzz_cold_aux.c $(FUZZ_LDFLAGS) -o $(FUZZ_DIR)/fuzz_cold_aux
 	@echo "Built fuzzers in $(FUZZ_DIR)"
 
-# Crash / leak / oom / timeout reproducers land under build/ (via
-# -artifact_prefix) instead of polluting the repo root.
 FUZZ_CRASH_DIR := $(FUZZ_DIR)/crashes
 FUZZ_ARTIFACT_PREFIX := -artifact_prefix=$(FUZZ_CRASH_DIR)/
 
@@ -648,25 +601,9 @@ fuzz-run-%: fuzz
 fuzz-corpus: lib
 	@bash tests/fuzz/gen_corpus.sh
 
-# --- Formal verification: Quint specs, CBMC harnesses, structural checks -----
-#
-# Specs live in specs/quint/*.qnt and are globbed, so a new spec cannot drift
-# out of CI. See docs/formal_verification_plan.md.
-#
-# Cost tiers, cheapest first:
-#   formal-lint      lock-order static check            -- no toolchain, ~1s
-#   quint-typecheck  type + effect check, every spec    -- seconds
-#   quint-test       run scenarios / regression witness -- seconds
-#   cbmc-smoke       compile+run harnesses concretely   -- seconds
-#   quint-replay     ITF traces vs. the real C          -- seconds
-#   quint-verify     Apalache symbolic model checking   -- ~10 min (manual)
-#   quint-induct     unbounded inductive proofs         -- ~4 min  (manual)
-#   cbmc-gate        re-check recorded CBMC proofs      -- ~5 min  (manual)
-#   cbmc             record every CBMC harness outcome  -- ~1 hour (manual)
 QUINT       ?= quint
 QUINT_SPECS := $(sort $(wildcard specs/quint/*.qnt))
 
-# Every module that declares a `run`. "file:module".
 QUINT_TEST_MODULES := \
   specs/quint/raft.qnt:raft3 \
   specs/quint/raft.qnt:raft5_prefix \
@@ -753,10 +690,6 @@ ci-local:
 formal-lint:
 	@python3 scripts/check_lock_order.py
 
-# Every .c file under src/ must carry a verification classification, and every
-# classification must point at an artifact that exists. This is what stops new
-# code from silently escaping verification, and stops the manifest from
-# over-claiming coverage it does not have.
 .PHONY: formal-coverage
 formal-coverage:
 	@python3 scripts/check_coverage.py
@@ -788,11 +721,6 @@ quint-test:
 	done
 	@echo "All Quint scenario tests pass."
 
-# Vacuity gate. A spec whose `step` can never fire passes every invariant
-# trivially -- the worst failure mode for a spec suite, because it looks green.
-# Each entry names a state the model MUST be able to reach; if it becomes
-# unreachable the spec has died and this fails.
-# "file:module:witness-expression".
 QUINT_WITNESSES := \
   'specs/quint/raft.qnt:raft3:role.get(0) == "Leader"' \
   'specs/quint/mvcc.qnt:mvcc:versions.size() > 1' \
@@ -838,16 +766,6 @@ quint-witness:
 	done
 	@echo "All specs reach their witness states (no vacuous passes)."
 
-# UNBOUNDED proofs. `quint-verify` is bounded (--max-steps): a clean run means
-# no counterexample within the bound. An inductive invariant is stronger --
-# it holds in every initial state, is preserved by every step, and implies the
-# target, so the result holds for ALL reachable states with no bound at all.
-#
-# Each entry needs a hand-written `typeOk` (domain constraints via `.in(<set>)`,
-# because the checker enumerates candidate states from the predicate) plus
-# whatever strengthening makes the conjunction closed under `step`. That is real
-# work per spec, which is why this list is shorter than the bounded list in
-# scripts/run_quint_verify.py.
 QUINT_INDUCTIVE := \
   specs/quint/auth.qnt:auth \
   specs/quint/lock_order.qnt:lock_order \
@@ -871,10 +789,6 @@ quint-induct:
 	done
 	@echo "Inductive invariants established -- these hold for ALL reachable states."
 
-# BOUNDED model checking via Apalache. scripts/run_quint_verify.py tunes
-# --max-steps per spec (state size varies enormously) and applies a per-check
-# timeout, so a check that cannot finish is reported INTRACTABLE rather than
-# hanging while the summary still reads green.
 QUINT_VERIFY_TIMEOUT ?= 600
 
 .PHONY: quint-verify
@@ -882,13 +796,6 @@ quint-verify:
 	@python3 -u scripts/run_quint_verify.py --quint $(QUINT) \
 	  --timeout $(QUINT_VERIFY_TIMEOUT)
 
-# Replay Quint-generated ITF traces against the real C implementation.
-# Traces under specs/quint/traces/ whose name contains "conformance" must match
-# exactly; the *-violation / *-double-count witnesses are expected to diverge
-# (they were generated from the PRE-FIX model and are kept as regressions).
-# Dispatch by filename prefix: raft* traces drive src/admin/raft.c via
-# replay_raft.py; wal-recovery* traces drive src/storage/wal.c (crash +
-# recovery against a real file) via replay_wal.py.
 .PHONY: quint-replay
 quint-replay: lib
 	@for t in specs/quint/traces/*conformance*.itf.json; do \
@@ -912,11 +819,6 @@ cbmc-smoke: lib
 	done
 	@echo "CBMC harnesses compile and pass concretely."
 
-# Real bounded proof over the C. Distinct from cbmc-smoke, which only compiles
-# and concretely runs each harness once -- a single execution is not
-# verification. scripts/run_cbmc.py reads each harness's CBMC-SOURCES /
-# CBMC-UNWIND directives and reports PROVED / FAILED / INTRACTABLE / CRASH
-# honestly; only PROVED is a proof and the coverage manifest says so.
 CBMC ?= cbmc
 CBMC_TIMEOUT ?= 300
 CBMC_MEMORY_MB ?= 4096

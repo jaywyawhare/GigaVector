@@ -1,14 +1,11 @@
 cmake_minimum_required(VERSION 3.15)
 project(GigaVector VERSION 0.8.25 LANGUAGES C)
 
-# Install directory conventions
 include(GNUInstallDirs)
 
-# Set C standard
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-# Build options
 option(BUILD_SHARED_LIBS "Build shared library" ON)
 option(BUILD_TESTS "Build test executables" ON)
 option(BUILD_BENCHMARKS "Build benchmark executables" ON)
@@ -26,26 +23,20 @@ if(GV_NO_DISK_FLUSH)
     add_compile_definitions(GV_NO_DISK_FLUSH)
 endif()
 
-# Build optimised unless told otherwise
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# Compiler flags
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wimplicit-fallthrough -Wformat-truncation -g")
 elseif(MSVC)
-    # Keep warnings high on MSVC, but do not inject GCC/Clang flags.
     add_compile_options(/W4)
 endif()
-# MSVC already has sensible per-config defaults (/O2 /Od /Zi); only set
-# GCC/Clang style flags for those compilers.
 if(NOT MSVC)
     set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG")
     set(CMAKE_C_FLAGS_DEBUG "-O0 -g")
 endif()
 
-# Ensure objects do not request an executable stack on ELF targets only.
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT WIN32 AND NOT APPLE)
     add_compile_options(-Wa,--noexecstack)
     add_link_options(-Wl,-z,noexecstack)
@@ -92,34 +83,24 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     endif()
 endif()
 
-# Custom slab allocator is on by default, matching the Makefile build.
 if(ENABLE_TCALLOC)
     add_compile_definitions(GV_TCALLOC_DEFAULT_ON)
 endif()
 
-# Position Independent Code for shared libraries
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# Export all symbols from the DLL on MSVC (mirrors MinGW --export-all-symbols
-# default so callers don't need per-symbol __declspec(dllexport) annotations).
 if(WIN32 AND BUILD_SHARED_LIBS)
     set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
 endif()
 
 if(MINGW)
-    # Use MinGW's ANSI stdio so %zu/%z... format specifiers are recognised by
-    # both the CRT and gcc's -Wformat (avoids "unknown conversion type 'z'").
     add_compile_definitions(__USE_MINGW_ANSI_STDIO=1)
-    # Static-link libgcc (no transitive deps) and pthread.
-    # curl, ssl, crypto etc. remain dynamic so delvewheel can bundle them all
-    # (including their transitive deps: zlib, brotli, etc.) into the wheel.
     set(CMAKE_SHARED_LINKER_FLAGS
         "${CMAKE_SHARED_LINKER_FLAGS} -static-libgcc -Wl,-Bstatic -lpthread -Wl,-Bdynamic")
     set(CMAKE_EXE_LINKER_FLAGS
         "${CMAKE_EXE_LINKER_FLAGS} -static-libgcc")
 endif()
 
-# Source files
 file(GLOB_RECURSE GV_SOURCE_FILES CONFIGURE_DEPENDS 
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c"
 )
@@ -152,7 +133,6 @@ foreach(gv_lib GigaVector GigaVector_internal)
     )
 endforeach()
 
-# Check for libcurl (required for LLM support, webhook delivery, SSO, embeddings)
 find_package(CURL)
 if(CURL_FOUND)
     target_compile_definitions(gv_build_deps INTERFACE HAVE_CURL)
@@ -163,7 +143,6 @@ else()
     message(WARNING "Install libcurl-dev/libcurl-devel to enable LLM, webhook delivery, SSO and embedding providers")
 endif()
 
-# Check for libmicrohttpd (required for HTTP REST server)
 find_library(MICROHTTPD_LIBRARY NAMES microhttpd)
 find_path(MICROHTTPD_INCLUDE_DIR NAMES microhttpd.h)
 if(MICROHTTPD_LIBRARY AND MICROHTTPD_INCLUDE_DIR)
@@ -176,7 +155,6 @@ else()
     message(WARNING "Install libmicrohttpd-dev to enable the HTTP REST server")
 endif()
 
-# Check for OpenSSL (required for TLS support)
 find_package(OpenSSL)
 if(OPENSSL_FOUND)
     target_compile_definitions(gv_build_deps INTERFACE GV_HAVE_OPENSSL)
@@ -188,7 +166,6 @@ else()
     message(WARNING "Install libssl-dev/openssl-devel to enable TLS support")
 endif()
 
-# Check for ONNX Runtime (optional, for model serving)
 find_library(ONNXRUNTIME_LIBRARY NAMES onnxruntime)
 find_path(ONNXRUNTIME_INCLUDE_DIR NAMES onnxruntime_c_api.h
     PATH_SUFFIXES onnxruntime)
@@ -202,7 +179,6 @@ else()
     message(WARNING "Install onnxruntime to enable ONNX model serving")
 endif()
 
-# Check for librdkafka (optional, for real Kafka streaming ingestion)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(RDKAFKA QUIET rdkafka)
@@ -245,7 +221,6 @@ else()
     message(STATUS "  io_uring batched reads: Disabled (pread fallback)")
 endif()
 
-# Check for CUDA (optional, for GPU acceleration)
 include(CheckLanguage)
 check_language(CUDA)
 if(CMAKE_CUDA_COMPILER)
@@ -271,15 +246,12 @@ else()
     message(STATUS "  GPU Acceleration: Disabled (CUDA not found)")
 endif()
 
-# Link libraries - m and pthread are separate on POSIX; on Windows they are
-# in the CRT / provided by MinGW's built-in runtime.
 if(NOT WIN32)
     target_link_libraries(gv_build_deps INTERFACE m pthread)
 else()
     target_link_libraries(gv_build_deps INTERFACE bcrypt ws2_32)
 endif()
 
-# Set library properties
 set_target_properties(GigaVector PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}
@@ -317,7 +289,6 @@ else()
     message(STATUS "  Export list: all symbols (no Python3 / not a shared ELF/Mach-O build)")
 endif()
 
-# Install library
 install(TARGETS GigaVector
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -330,16 +301,13 @@ install(DIRECTORY include/
     PATTERN "*_internal.h" EXCLUDE
 )
 
-# Main executable
 add_executable(gigavector_main main.c)
 target_link_libraries(gigavector_main PRIVATE GigaVector)
 
-# Install main executable
 install(TARGETS gigavector_main
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
-# CLI Tools
 add_executable(gvbackup tools/backup_cli.c)
 target_link_libraries(gvbackup PRIVATE GigaVector)
 
@@ -352,17 +320,12 @@ target_link_libraries(gvinspect PRIVATE GigaVector)
 add_executable(gvserver tools/gvserver.c)
 target_link_libraries(gvserver PRIVATE GigaVector_internal)
 
-# Install CLI tools
 install(TARGETS gvbackup gvrestore gvinspect
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
-# Sanitizers - ASAN and TSAN are mutually exclusive; ENABLE_SANITIZERS uses ASAN+UBSAN.
-# Use ENABLE_TSAN for a separate thread-sanitizer build.
 option(ENABLE_TSAN "Enable ThreadSanitizer (incompatible with ASAN)" OFF)
 
-# Collect sanitizer/coverage flags into an INTERFACE target so they are applied
-# per-target via transitive linkage rather than polluting global flag variables.
 add_library(gv_instrumentation_flags INTERFACE)
 
 if(ENABLE_TSAN)
@@ -382,7 +345,6 @@ target_link_libraries(gv_build_deps INTERFACE gv_instrumentation_flags)
 target_link_libraries(GigaVector PUBLIC gv_instrumentation_flags)
 target_link_libraries(GigaVector_internal PUBLIC gv_instrumentation_flags)
 
-# Tests
 if(BUILD_TESTS)
     enable_testing()
 
@@ -392,28 +354,20 @@ if(BUILD_TESTS)
     foreach(TEST_SRC ${TEST_SOURCES})
         get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
         string(REPLACE "test_" "" TEST_NAME ${TEST_NAME})
-        # Same basename in two dirs (e.g. api/test_auth.c and security/test_auth.c)
-        # would collide; disambiguate the later one with its parent directory.
         if(TARGET test_${TEST_NAME})
             get_filename_component(TEST_DIR ${TEST_SRC} DIRECTORY)
             get_filename_component(TEST_DIR ${TEST_DIR} NAME)
             set(TEST_NAME "${TEST_DIR}_${TEST_NAME}")
         endif()
-        # TCP server/RPC tests: in-process stubs on Windows (no POSIX sockets),
-        # and on macOS their server stop-path hangs because BSD shutdown() does
-        # not unblock a blocked accept(). Covered on Linux; skip on both.
         if((WIN32 OR APPLE) AND (TEST_NAME STREQUAL "repl_tcp" OR TEST_NAME STREQUAL "repl_tcp_fault" OR TEST_NAME STREQUAL "repl_checkpoint"
                       OR TEST_NAME STREQUAL "shard_rpc" OR TEST_NAME STREQUAL "graph_rpc"
                       OR TEST_NAME STREQUAL "cluster_membership" OR TEST_NAME STREQUAL "repl_raft"
                       OR TEST_NAME STREQUAL "graph_distributed" OR TEST_NAME STREQUAL "grpc"))
             continue()
         endif()
-        # backup_sink drives a POSIX shell command (cp); skip on Windows only.
         if(WIN32 AND TEST_NAME STREQUAL "backup_sink")
             continue()
         endif()
-        # gap_closure's graph community-detection pass hangs under MinGW winpthreads
-        # (not reproducible on Linux/macOS, where it passes); skip on Windows.
         if(WIN32 AND TEST_NAME STREQUAL "gap_closure")
             continue()
         endif()
@@ -427,7 +381,6 @@ if(BUILD_TESTS)
             target_compile_options(test_${TEST_NAME} PRIVATE -UNDEBUG)
         endif()
         add_test(NAME ${TEST_NAME} COMMAND test_${TEST_NAME})
-        # Instrumented builds and the heaviest tests need headroom on small CI machines.
         if(ENABLE_SANITIZERS OR ENABLE_TSAN OR TEST_NAME MATCHES "^(ivfdisk|diskann|cold_safety|hnsw_bulk)$")
             set_tests_properties(${TEST_NAME} PROPERTIES TIMEOUT 300)
         else()
@@ -435,8 +388,6 @@ if(BUILD_TESTS)
         endif()
     endforeach()
 
-    # repl_tcp/repl_tcp_fault are excluded on WIN32 and APPLE (see socket-test
-    # skip above), so only reference them for the resource lock where they exist.
     if(NOT WIN32 AND NOT APPLE)
         set_tests_properties(repl_tcp repl_tcp_fault repl_checkpoint PROPERTIES RESOURCE_LOCK gv_tcp_repl)
     endif()
@@ -444,7 +395,6 @@ if(BUILD_TESTS)
         set_tests_properties(cluster PROPERTIES RESOURCE_LOCK gv_cluster_ports)
     endif()
 
-    # Shell-based tests (skip gracefully when prerequisites are absent)
     find_program(BASH_EXECUTABLE bash)
     if(BASH_EXECUTABLE AND NOT WIN32)
         add_test(NAME corrupt_wal
@@ -457,7 +407,6 @@ if(BUILD_TESTS)
     endif()
 endif()
 
-# Benchmarks
 if(BUILD_BENCHMARKS)
     set(BENCHMARK_SOURCES
         benchmarks/benchmark_simd.c
@@ -477,16 +426,12 @@ if(BUILD_BENCHMARKS)
     endforeach()
 endif()
 
-# Python bindings (optional, requires Python development headers)
 if(BUILD_PYTHON_BINDINGS)
     find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
     
-    # Note: Python bindings are typically built via setup.py
-    # This section can be extended to build Python extensions directly
     message(STATUS "Python bindings should be built using: cd python && pip install .")
 endif()
 
-# Print configuration summary
 message(STATUS "")
 message(STATUS "GigaVector Configuration:")
 message(STATUS "  Version: ${PROJECT_VERSION}")
