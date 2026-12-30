@@ -718,6 +718,56 @@ static int write_n_middle_tags(const char *path, int n, int middle_base) {
     return 0;
 }
 
+/** @brief Write @p n dim-32 inserts with @p meta_len metadata bytes, optionally splitting record 1. */
+static int write_n_dim32_meta(const char *path, int n, int meta_len, int split_record1) {
+    GV_WAL *wal;
+    float v[32];
+    char *meta, *half;
+    int i, j;
+
+    remove(path);
+    meta = (char *)malloc((size_t)meta_len + 1);
+    half = (char *)malloc(26);
+    if (meta == NULL || half == NULL) {
+        free(meta);
+        free(half);
+        return -1;
+    }
+    memset(meta, 'm', (size_t)meta_len);
+    meta[meta_len] = '\0';
+    memset(half, 's', 25);
+    half[25] = '\0';
+    wal = wal_open(path, 32, GV_INDEX_TYPE_KDTREE);
+    if (wal == NULL) {
+        free(meta);
+        free(half);
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        for (j = 0; j < 32; j++) v[j] = (float)(i * 3 + j);
+        if (split_record1 && i == 1) {
+            if (wal_append_insert(wal, v, 32, "k", half) != 0 ||
+                wal_append_insert(wal, v, 32, "k", half) != 0) {
+                wal_close(wal);
+                free(meta);
+                free(half);
+                return -1;
+            }
+            continue;
+        }
+        if (wal_append_insert(wal, v, 32, "k", meta) != 0) {
+            wal_close(wal);
+            free(meta);
+            free(half);
+            return -1;
+        }
+    }
+    wal_close(wal);
+    free(meta);
+    free(half);
+    return 0;
+}
+
 /** @brief Write four inserts whose middle metadata lengths are @p a and @p b. */
 static int write_middle_meta(const char *path, const char *a, const char *b) {
     GV_WAL *wal;
@@ -903,6 +953,46 @@ static int test_wal_closed_middle_length_rewrite(void) {
     remove(other);
     return 0;
 }
+
+/** @brief Closed-WAL cache rebuilds after an unsampled record is split and later offsets stay put. */
+static int test_wal_closed_unsampled_split(void) {
+    char p[256], other[280];
+    struct stat before, after;
+    uint8_t type = 0, *rec = NULL, *want20 = NULL, *want40 = NULL;
+    size_t len = 0, want20_len = 0, want40_len = 0;
+
+    if (gv_test_make_temp_path(p, sizeof(p), "gv_wal_split", ".wal") != 0) return 0;
+    snprintf(other, sizeof(other), "%s.41", p);
+    ASSERT(write_n_dim32_meta(other, 40, 200, 1) == 0, "write the 41-record split replacement");
+    ASSERT(wal_count_entries(other) == 41, "replacement log has 41 records");
+    ASSERT(wal_read_entry_at(other, 20, &type, &want20, &want20_len) == 0, "save replacement entry 20");
+    ASSERT(wal_read_entry_at(other, 40, &type, &want40, &want40_len) == 0, "save replacement entry 40");
+
+    ASSERT(write_n_dim32_meta(p, 40, 200, 0) == 0, "write a closed 40-record log");
+    ASSERT(stat(p, &before) == 0, "stat the 40-record log");
+    ASSERT(wal_count_entries(p) == 40, "count the 40-record log");
+    ASSERT(wal_read_entry_at(p, 0, &type, &rec, &len) == 0, "read entry 0 to prime the closed cache");
+    gv_free(rec);
+    rec = NULL;
+
+    ASSERT(overwrite_inplace(p, other) == 0, "overwrite the 40-record path in place");
+    ASSERT(restore_mtime(p, &before) == 0, "restore the original mtime");
+    ASSERT(stat(p, &after) == 0, "stat the rewritten log");
+    ASSERT(before.st_ino == after.st_ino && before.st_size == after.st_size, "inode and size stay the same");
+    ASSERT(wal_count_entries(p) == 41, "count follows the split replacement");
+    ASSERT(wal_read_entry_at(p, 20, &type, &rec, &len) == 0, "entry 20 reads before the split record");
+    ASSERT(len == want20_len && memcmp(rec, want20, len) == 0, "entry 20 matches the replacement");
+    gv_free(rec);
+    rec = NULL;
+    ASSERT(wal_read_entry_at(p, 40, &type, &rec, &len) == 0, "entry 40 reads after the split");
+    ASSERT(len == want40_len && memcmp(rec, want40, len) == 0, "entry 40 matches the replacement");
+    gv_free(rec);
+    gv_free(want20);
+    gv_free(want40);
+    remove(p);
+    remove(other);
+    return 0;
+}
 #endif
 
 int main(void) {
@@ -932,6 +1022,7 @@ int main(void) {
     rc |= test_wal_closed_overwrite_mtime();
     rc |= test_wal_closed_middle_rewrite();
     rc |= test_wal_closed_middle_length_rewrite();
+    rc |= test_wal_closed_unsampled_split();
 #endif
     return rc;
 }

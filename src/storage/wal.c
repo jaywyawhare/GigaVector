@@ -2097,6 +2097,7 @@ typedef struct {
     uint64_t size;
     uint64_t ino;
     int64_t mtime_ns;
+    int64_t ctime_ns;
     FILE *f;
     uint64_t *offsets;
     size_t count;
@@ -2135,7 +2136,8 @@ static void wal_closed_arm(void) {
 }
 
 /** @brief File identity of a sealed log versus a replaced file at the same path. */
-static int wal_file_id(const char *path, uint64_t *size, uint64_t *ino, int64_t *mtime_ns) {
+static int wal_file_id(const char *path, uint64_t *size, uint64_t *ino, int64_t *mtime_ns,
+                       int64_t *ctime_ns) {
     struct stat st;
     if (stat(path, &st) != 0) return -1;
     *size = (uint64_t)st.st_size;
@@ -2143,10 +2145,14 @@ static int wal_file_id(const char *path, uint64_t *size, uint64_t *ino, int64_t 
 #if defined(__APPLE__)
     *mtime_ns =
         (int64_t)st.st_mtimespec.tv_sec * 1000000000ll + (int64_t)st.st_mtimespec.tv_nsec;
+    *ctime_ns =
+        (int64_t)st.st_ctimespec.tv_sec * 1000000000ll + (int64_t)st.st_ctimespec.tv_nsec;
 #elif defined(_WIN32)
     *mtime_ns = (int64_t)st.st_mtime * 1000000000ll;
+    *ctime_ns = (int64_t)st.st_ctime * 1000000000ll;
 #else
     *mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000ll + (int64_t)st.st_mtim.tv_nsec;
+    *ctime_ns = (int64_t)st.st_ctim.tv_sec * 1000000000ll + (int64_t)st.st_ctim.tv_nsec;
 #endif
     return 0;
 }
@@ -2229,23 +2235,31 @@ static int wal_closed_push(WalClosedLog *c, uint64_t offset) {
     return 0;
 }
 
+#ifdef _WIN32
+static int wal_closed_index_ok(void);
+#endif
+
 /** @brief Build this thread's offset index of the closed WAL at @p path; 0 or -1. */
 static int wal_closed_ensure(const char *path) {
     uint64_t size = 0, ino = 0;
-    int64_t mtime_ns = 0;
+    int64_t mtime_ns = 0, ctime_ns = 0;
     wal_closed_arm();
-    if (wal_file_id(path, &size, &ino, &mtime_ns) != 0) {
+    if (wal_file_id(path, &size, &ino, &mtime_ns, &ctime_ns) != 0) {
         wal_closed_drop();
         return -1;
     }
     if (tls_wal_closed.ready && tls_wal_closed.f != NULL && tls_wal_closed.path != NULL &&
         strcmp(tls_wal_closed.path, path) == 0 && tls_wal_closed.size == size &&
-        tls_wal_closed.ino == ino && tls_wal_closed.mtime_ns == mtime_ns) {
+        tls_wal_closed.ino == ino && tls_wal_closed.mtime_ns == mtime_ns &&
+        tls_wal_closed.ctime_ns == ctime_ns) {
         uint32_t stamp = 0;
-        if (wal_closed_stamp(tls_wal_closed.f, size, tls_wal_closed.good_end, tls_wal_closed.offsets,
-                             tls_wal_closed.count, &stamp) == 0 &&
-            stamp == tls_wal_closed.stamp)
-            return 0;
+        int keep = wal_closed_stamp(tls_wal_closed.f, size, tls_wal_closed.good_end,
+                                    tls_wal_closed.offsets, tls_wal_closed.count, &stamp) == 0 &&
+                   stamp == tls_wal_closed.stamp;
+#ifdef _WIN32
+        if (keep) keep = wal_closed_index_ok();
+#endif
+        if (keep) return 0;
     }
     wal_closed_drop();
     wal_closed_arm();
@@ -2263,6 +2277,7 @@ static int wal_closed_ensure(const char *path) {
     tls_wal_closed.size = size;
     tls_wal_closed.ino = ino;
     tls_wal_closed.mtime_ns = mtime_ns;
+    tls_wal_closed.ctime_ns = ctime_ns;
     tls_wal_closed.has_crc = has_crc;
     while (pos < end) {
         uint64_t len = 0;
@@ -2310,6 +2325,51 @@ static int wal_closed_span_ok(uint64_t entry_index) {
     gv_free(w.buf);
     return ok;
 }
+
+#ifdef _WIN32
+/** @brief 1 when every cached closed-WAL span still matches the file, including the tail. */
+static int wal_closed_index_ok(void) {
+    WalWindow w;
+    uint64_t pos, len = 0;
+    size_t i;
+    int ok = 1;
+
+    if (!tls_wal_closed.ready || tls_wal_closed.f == NULL) return 0;
+    memset(&w, 0, sizeof(w));
+    w.f = tls_wal_closed.f;
+    w.end = tls_wal_closed.size;
+    w.pread = 1;
+    if (tls_wal_closed.count == 0) {
+        pos = tls_wal_closed.good_end;
+        if (pos < w.end && wal_record_extent(&w, pos, 0, tls_wal_closed.has_crc, &len) == 0) ok = 0;
+        gv_free(w.buf);
+        return ok;
+    }
+    if (tls_wal_closed.offsets == NULL) return 0;
+    pos = tls_wal_closed.offsets[0];
+    for (i = 0; ok && i < tls_wal_closed.count; i++) {
+        uint64_t next = wal_closed_end(tls_wal_closed.offsets, tls_wal_closed.count,
+                                       tls_wal_closed.good_end, i);
+        if (tls_wal_closed.offsets[i] != pos || next <= pos) {
+            ok = 0;
+            break;
+        }
+        len = 0;
+        if (wal_record_extent(&w, pos, 0, tls_wal_closed.has_crc, &len) != 0 || len != next - pos) {
+            ok = 0;
+            break;
+        }
+        pos += len;
+    }
+    if (ok && pos != tls_wal_closed.good_end) ok = 0;
+    if (ok && pos < w.end) {
+        len = 0;
+        if (wal_record_extent(&w, pos, 0, tls_wal_closed.has_crc, &len) == 0) ok = 0;
+    }
+    gv_free(w.buf);
+    return ok;
+}
+#endif
 
 /** @brief Copy closed-WAL entry @p entry_index into a gv_alloc'd buffer; 0 or -1. */
 static int wal_closed_read(const char *path, uint64_t entry_index, uint8_t *out_type, uint8_t **out_buf,
