@@ -519,6 +519,8 @@ GV_CollectionStatus collections_make(GV_Collections *c, const GV_CollectionSpec 
     rc = coll_build(col);
     pthread_mutex_lock(&c->mutex);
     if (rc != GV_COLLECTION_OK) {
+        coll_cache_drop(c, col->name);
+        c->spec_gen++;
         coll_forget(c, col);
     } else {
         col->state = COLL_READY;
@@ -678,7 +680,7 @@ GV_CollectionStatus collections_describe(GV_Collections *c, const char *name, GV
             pthread_mutex_unlock(&c->mutex);
             return GV_COLLECTION_NOT_FOUND;
         }
-        coll_cache_put(c, name, out);
+        if (!open || open->state == COLL_READY) coll_cache_put(c, name, out);
         pthread_mutex_unlock(&c->mutex);
         return GV_COLLECTION_OK;
     }

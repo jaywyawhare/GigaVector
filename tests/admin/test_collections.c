@@ -440,6 +440,67 @@ static void test_spec_cache_stale_race(void) {
     }
 }
 
+static int g_fail_attach;
+
+static int attach_maybe_fail(GV_Database *db, const GV_CollectionSpec *s, void *ctx) {
+    if (__atomic_load_n(&g_fail_attach, __ATOMIC_RELAXED)) {
+        usleep(1000);
+        return -1;
+    }
+    return attach_text(db, s, ctx);
+}
+
+typedef struct {
+    GV_Collections *c;
+    int stop;
+} GhostDescribe;
+
+static void *ghost_describe(void *arg) {
+    GhostDescribe *g = (GhostDescribe *)arg;
+    GV_CollectionSpec spec;
+    while (!__atomic_load_n(&g->stop, __ATOMIC_RELAXED)) (void)collections_describe(g->c, "ghost", &spec);
+    return NULL;
+}
+
+/** @brief A failed create must not leave describe returning a cached spec. */
+static void test_spec_cache_failed_create(void) {
+    CHECK(gv_test_make_temp_path(g_dir, sizeof(g_dir), "gv_coll", "") == 0);
+    rmdir(g_dir);
+    GV_CollectionsConfig cfg = {4, attach_maybe_fail, NULL};
+    GV_Collections *c = collections_create(g_dir, &cfg);
+    CHECK(c != NULL);
+    GV_CollectionSpec spec;
+    GV_Collection *col = NULL;
+    char **names = NULL;
+    size_t n = 0;
+
+    __atomic_store_n(&g_fail_attach, 1, __ATOMIC_RELAXED);
+    CHECK(make_dim(c, "ghost", 4) == GV_COLLECTION_ERROR);
+    CHECK(collections_describe(c, "ghost", &spec) == GV_COLLECTION_NOT_FOUND);
+    CHECK(collections_acquire(c, "ghost", &col) == GV_COLLECTION_NOT_FOUND);
+    CHECK(collections_list(c, &names, &n) == 0 && n == 0);
+    gv_free(names);
+
+    for (int round = 0; round < 10; round++) {
+        GhostDescribe race = {c, 0};
+        pthread_t th[4];
+        for (int i = 0; i < 4; i++) CHECK(pthread_create(&th[i], NULL, ghost_describe, &race) == 0);
+        CHECK(make_dim(c, "ghost", 4) == GV_COLLECTION_ERROR);
+        __atomic_store_n(&race.stop, 1, __ATOMIC_RELAXED);
+        for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+        CHECK(collections_describe(c, "ghost", &spec) == GV_COLLECTION_NOT_FOUND);
+        CHECK(collections_acquire(c, "ghost", &col) == GV_COLLECTION_NOT_FOUND);
+        CHECK(collections_list(c, &names, &n) == 0 && n == 0);
+        gv_free(names);
+        CHECK(collections_describe(c, "ghost", &spec) == GV_COLLECTION_NOT_FOUND);
+    }
+
+    __atomic_store_n(&g_fail_attach, 0, __ATOMIC_RELAXED);
+    CHECK(make_dim(c, "ghost", 8) == GV_COLLECTION_OK);
+    CHECK(collections_describe(c, "ghost", &spec) == GV_COLLECTION_OK && spec.dimension == 8);
+    drop_all(c);
+}
+
 int main(void) {
     RUN(test_names);
     RUN(test_open_limit);
@@ -450,6 +511,7 @@ int main(void) {
     RUN(test_concurrent_churn);
     RUN(test_spec_cache_drop_churn);
     RUN(test_spec_cache_stale_race);
+    RUN(test_spec_cache_failed_create);
     RUN(test_routes);
     return g_failed ? 1 : 0;
 }
