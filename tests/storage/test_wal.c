@@ -4,6 +4,9 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 
 #include "gigavector.h"
 #include "../test_tmp.h"
@@ -679,6 +682,93 @@ static int test_wal_replay_large(void) {
     return 0;
 }
 
+#ifndef _WIN32
+/** @brief Write @p n synced inserts and close the log. */
+static int write_n_inserts(const char *path, int n) {
+    GV_WAL *wal;
+    remove(path);
+    wal = wal_open(path, 2, GV_INDEX_TYPE_KDTREE);
+    if (wal == NULL) return -1;
+    for (int i = 0; i < n; i++) {
+        float v[2] = {(float)i, (float)(i + 1)};
+        if (wal_append_insert(wal, v, 2, NULL, NULL) != 0) {
+            wal_close(wal);
+            return -1;
+        }
+    }
+    wal_close(wal);
+    return 0;
+}
+
+/** @brief Replace the bytes of @p dst with those of @p src without changing the inode. */
+static int overwrite_inplace(const char *dst, const char *src) {
+    FILE *in = fopen(src, "rb");
+    int fd;
+    uint8_t buf[65536];
+    size_t n, total = 0;
+    if (in == NULL) return -1;
+    fd = open(dst, O_WRONLY);
+    if (fd < 0) {
+        fclose(in);
+        return -1;
+    }
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        size_t at = 0;
+        while (at < n) {
+            ssize_t w = write(fd, buf + at, n - at);
+            if (w <= 0) {
+                close(fd);
+                fclose(in);
+                return -1;
+            }
+            at += (size_t)w;
+        }
+        total += n;
+    }
+    close(fd);
+    fclose(in);
+    return total > 0 ? 0 : -1;
+}
+
+/** @brief Closed-WAL cache rebuilds after an in-place rewrite that keeps size, inode and mtime. */
+static int test_wal_closed_overwrite_mtime(void) {
+    char p[256], other[280];
+    struct stat before, after;
+    struct timespec ts[2];
+    uint8_t type = 0, *rec = NULL;
+    size_t len = 0;
+
+    if (gv_test_make_temp_path(p, sizeof(p), "gv_wal_closed", ".wal") != 0) return 0;
+    snprintf(other, sizeof(other), "%s.40", p);
+    ASSERT(write_n_inserts(p, 5) == 0, "write a closed 5-record log");
+    ASSERT(stat(p, &before) == 0, "stat the 5-record log");
+    ASSERT(wal_count_entries(p) == 5, "count the 5-record log");
+    ASSERT(wal_read_entry_at(p, 0, &type, &rec, &len) == 0, "read entry 0 to build the closed cache");
+    gv_free(rec);
+
+    ASSERT(write_n_inserts(other, 40) == 0, "write a 40-record log");
+    ASSERT(overwrite_inplace(p, other) == 0, "overwrite the 5-record path in place");
+#if defined(__APPLE__)
+    ts[0] = before.st_atimespec;
+    ts[1] = before.st_mtimespec;
+#else
+    ts[0] = before.st_atim;
+    ts[1] = before.st_mtim;
+#endif
+    ASSERT(utimensat(AT_FDCWD, p, ts, 0) == 0, "restore the original mtime");
+    ASSERT(stat(p, &after) == 0, "stat the rewritten log");
+    ASSERT(before.st_ino == after.st_ino && before.st_size == after.st_size, "inode and size stay the same");
+    ASSERT(wal_count_entries(p) == 40, "count follows the replacement log");
+    rec = NULL;
+    len = 0;
+    ASSERT(wal_read_entry_at(p, 5, &type, &rec, &len) == 0, "entry 5 of the replacement log reads");
+    gv_free(rec);
+    remove(p);
+    remove(other);
+    return 0;
+}
+#endif
+
 int main(void) {
     int rc = 0;
     rc |= test_wal_replay_large();
@@ -703,6 +793,7 @@ int main(void) {
     rc |= test_db_wal_sync_period();
 #ifndef _WIN32
     rc |= test_wal_prealloc_recovery();
+    rc |= test_wal_closed_overwrite_mtime();
 #endif
     return rc;
 }

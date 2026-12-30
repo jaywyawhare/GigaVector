@@ -2067,7 +2067,7 @@ typedef struct {
     size_t count;
     size_t cap;
     uint64_t good_end;
-    int has_crc;
+    uint32_t stamp;
     int ready;
 } WalClosedLog;
 
@@ -2115,11 +2115,77 @@ static int wal_file_id(const char *path, uint64_t *size, uint64_t *ino, int64_t 
     return 0;
 }
 
-/** @brief 1 when @p rec is whole and, if @p has_crc, matches its trailing CRC. */
-static int wal_bytes_crc_ok(const uint8_t *rec, size_t len, int has_crc) {
-    if (!has_crc) return rec != NULL && len > 0;
-    if (rec == NULL || len < 5) return 0;
-    return gv_crc32(rec, len - 4) == gv_get_u32(rec + len - 4);
+/** @brief Read exactly @p n bytes at @p off from @p f without disturbing a kept stream. */
+static int wal_pread_full(FILE *f, void *buf, size_t n, uint64_t off) {
+    unsigned char *p = (unsigned char *)buf;
+    while (n > 0) {
+#ifdef _WIN32
+        HANDLE h = (HANDLE)_get_osfhandle(_fileno(f));
+        if (h == INVALID_HANDLE_VALUE) return -1;
+        OVERLAPPED ov = {0};
+        ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD)(off >> 32);
+        DWORD chunk = n > 0x40000000u ? 0x40000000u : (DWORD)n;
+        DWORD moved = 0;
+        if (!ReadFile(h, p, chunk, &moved, &ov) || moved == 0) return -1;
+        size_t got = (size_t)moved;
+#else
+        ssize_t r = pread(fileno(f), p, n, (off_t)off);
+        if (r <= 0) return -1;
+        size_t got = (size_t)r;
+#endif
+        p += got;
+        n -= got;
+        off += (uint64_t)got;
+    }
+    return 0;
+}
+
+/** @brief Hash one cached record prefix so a same-length rewrite still misses. */
+static int wal_closed_stamp_record(FILE *f, uint64_t start, uint64_t end, uint32_t *crc) {
+    uint8_t buf[64];
+    uint8_t meta[16];
+    size_t n;
+    if (end <= start) return -1;
+    n = end - start < sizeof(buf) ? (size_t)(end - start) : sizeof(buf);
+    if (wal_pread_full(f, buf, n, start) != 0) return -1;
+    gv_put_u64(meta, start);
+    gv_put_u64(meta + 8, end - start);
+    *crc = gv_crc32_update(*crc, meta, sizeof(meta));
+    *crc = gv_crc32_update(*crc, buf, n);
+    return 0;
+}
+
+/** @brief Fingerprint header generation fields, edge records, and the tail after the last record. */
+static int wal_closed_stamp(FILE *f, uint64_t size, uint64_t good_end, const uint64_t *offsets,
+                            size_t count, uint32_t *stamp) {
+    uint8_t hdr[GV_WAL_HEADER_MAX];
+    uint8_t tail[GV_WAL_HEADER_MAX];
+    uint8_t meta[16];
+    uint32_t crc = gv_crc32_init();
+    size_t peek, ntail = 0;
+    if (f == NULL || stamp == NULL || size < 12 || good_end > size) return -1;
+    peek = size < sizeof(hdr) ? (size_t)size : sizeof(hdr);
+    if (wal_pread_full(f, hdr, peek, 0) != 0) return -1;
+    if (good_end < size) {
+        ntail = size - good_end < sizeof(tail) ? (size_t)(size - good_end) : sizeof(tail);
+        if (wal_pread_full(f, tail, ntail, good_end) != 0) return -1;
+    }
+    gv_put_u64(meta, size);
+    gv_put_u64(meta + 8, good_end);
+    crc = gv_crc32_update(crc, hdr, peek);
+    crc = gv_crc32_update(crc, meta, sizeof(meta));
+    if (ntail) crc = gv_crc32_update(crc, tail, ntail);
+    if (count > 0) {
+        uint64_t first_end, last;
+        if (offsets == NULL) return -1;
+        first_end = count > 1 ? offsets[1] : good_end;
+        last = offsets[count - 1];
+        if (wal_closed_stamp_record(f, offsets[0], first_end, &crc) != 0) return -1;
+        if (count > 1 && wal_closed_stamp_record(f, last, good_end, &crc) != 0) return -1;
+    }
+    *stamp = gv_crc32_finish(crc);
+    return 0;
 }
 
 /** @brief Record the start of one closed-WAL entry; 0 or -1. */
@@ -2146,8 +2212,13 @@ static int wal_closed_ensure(const char *path) {
     }
     if (tls_wal_closed.ready && tls_wal_closed.f != NULL && tls_wal_closed.path != NULL &&
         strcmp(tls_wal_closed.path, path) == 0 && tls_wal_closed.size == size &&
-        tls_wal_closed.ino == ino && tls_wal_closed.mtime_ns == mtime_ns)
-        return 0;
+        tls_wal_closed.ino == ino && tls_wal_closed.mtime_ns == mtime_ns) {
+        uint32_t stamp = 0;
+        if (wal_closed_stamp(tls_wal_closed.f, size, tls_wal_closed.good_end, tls_wal_closed.offsets,
+                             tls_wal_closed.count, &stamp) == 0 &&
+            stamp == tls_wal_closed.stamp)
+            return 0;
+    }
     wal_closed_drop();
     wal_closed_arm();
     int has_crc = 0;
@@ -2161,7 +2232,6 @@ static int wal_closed_ensure(const char *path) {
     }
     WalWindow w = { .f = f, .end = end };
     tls_wal_closed.f = f;
-    tls_wal_closed.has_crc = has_crc;
     tls_wal_closed.size = size;
     tls_wal_closed.ino = ino;
     tls_wal_closed.mtime_ns = mtime_ns;
@@ -2182,6 +2252,11 @@ static int wal_closed_ensure(const char *path) {
         return -1;
     }
     tls_wal_closed.good_end = pos;
+    if (wal_closed_stamp(f, size, pos, tls_wal_closed.offsets, tls_wal_closed.count,
+                         &tls_wal_closed.stamp) != 0) {
+        wal_closed_drop();
+        return -1;
+    }
     tls_wal_closed.ready = 1;
     return 0;
 }
@@ -2198,8 +2273,7 @@ static int wal_closed_read(const char *path, uint64_t entry_index, uint8_t *out_
     clearerr(tls_wal_closed.f);
     if (wal_fseek(tls_wal_closed.f, (long long)offset, SEEK_SET) != 0) return -1;
     uint8_t *buf = (uint8_t *)gv_alloc(len);
-    if (buf == NULL || fread(buf, 1, len, tls_wal_closed.f) != len ||
-        !wal_bytes_crc_ok(buf, len, tls_wal_closed.has_crc)) {
+    if (buf == NULL || fread(buf, 1, len, tls_wal_closed.f) != len) {
         gv_free(buf);
         return -1;
     }
@@ -2236,6 +2310,7 @@ int wal_read_entry_at(const char *path, uint64_t entry_index, uint8_t *out_type,
     int has_crc = 0;
     uint64_t pos = 0, end = 0;
     FILE *f = wal_open_records(path, &has_crc, &pos, &end);
+    (void)has_crc;
     if (!f) return -1;
     if (len == 0 || wal_fseek(f, (long long)offset, SEEK_SET) != 0) {
         fclose(f);
@@ -2247,7 +2322,7 @@ int wal_read_entry_at(const char *path, uint64_t entry_index, uint8_t *out_type,
         fclose(f);
         return -1;
     }
-    if (fread(buf, 1, len, f) != len || !wal_bytes_crc_ok(buf, len, has_crc)) {
+    if (fread(buf, 1, len, f) != len) {
         gv_free(buf);
         fclose(f);
         return -1;

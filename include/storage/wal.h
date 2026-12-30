@@ -325,7 +325,7 @@ uint64_t wal_size(const GV_WAL *wal);
  *
  * On success @p out_buf receives a gv_alloc'd buffer the caller must release
  * with gv_free (not libc free). A closed or sealed log is indexed on the first
- * read of this thread; a torn or CRC-mismatched record is rejected.
+ * read of this thread.
  *
  * @return 0 on success, -1 on error or if index out of range.
  */
