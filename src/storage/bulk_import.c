@@ -5,12 +5,15 @@
 #include "core/memory.h"
 #include "core/compat.h"
 #include "core/numfmt.h"
+#include "core/utils.h"
 
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define GV_IMPORT_CHUNK 1024
 
 /** @brief Read the next line without its line end; 0 at the end of the file. */
 static int import_next_line(FILE *fp, char **line, size_t *cap, ssize_t *len) {
@@ -26,9 +29,27 @@ static int import_finish(FILE *fp, char *line, float *vec, const GV_ImportReport
     gv_libc_free(line);
     gv_free(vec);
     fclose(fp);
+    db_link_release();
     if (db_wal_batch_end() != 0) rc = -1;
     if (out) *out = *rep;
     return rc;
+}
+
+/** @brief Insert @p n parsed rows, counting successes and refusals into @p rep. */
+static void import_flush(GV_Database *db, GV_BatchItem *items, const char **ids, int *status, size_t n,
+                         GV_ImportReport *rep) {
+    if (n == 0) return;
+    int any_id = 0;
+    for (size_t i = 0; i < n; i++) {
+        status[i] = -1;
+        if (ids != NULL && ids[i] != NULL) any_id = 1;
+    }
+    if (any_id) (void)db_add_vectors_by_id(db, items, ids, GV_ID_UPSERT, n, NULL, status);
+    else (void)db_add_vectors_ex(db, items, n, NULL, status);
+    for (size_t i = 0; i < n; i++) {
+        if (status[i] == GV_BATCH_OK) rep->imported++;
+        else rep->errors++;
+    }
 }
 
 int db_import_csv(GV_Database *db, const char *path, char delimiter,
@@ -42,11 +63,22 @@ int db_import_csv(GV_Database *db, const char *path, char delimiter,
     if (!fp) return -1;
 
     float *vec = (float *)gv_alloc(dim * sizeof(float));
-    if (!vec) { fclose(fp); return -1; }
+    float *chunk = (float *)gv_alloc(GV_IMPORT_CHUNK * dim * sizeof(float));
+    GV_BatchItem *items = (GV_BatchItem *)gv_alloc(GV_IMPORT_CHUNK * sizeof(*items));
+    const char **ids = (const char **)gv_calloc(GV_IMPORT_CHUNK, sizeof(char *));
+    char **owned = (char **)gv_calloc(GV_IMPORT_CHUNK, sizeof(char *));
+    int *status = (int *)gv_alloc(GV_IMPORT_CHUNK * sizeof(int));
+    if (!vec || !chunk || !items || !ids || !owned || !status) {
+        gv_free(vec); gv_free(chunk); gv_free(items); gv_free((void *)ids); gv_free(owned); gv_free(status);
+        fclose(fp);
+        return -1;
+    }
 
     char *line = NULL; size_t cap = 0; ssize_t len;
     int first = 1;
+    size_t n = 0;
     db_wal_batch_begin();
+    db_link_hold();
     while (import_next_line(fp, &line, &cap, &len)) {
         if (first && has_header) { first = 0; continue; }
         first = 0;
@@ -73,10 +105,31 @@ int db_import_csv(GV_Database *db, const char *path, char delimiter,
         }
         if (!ok || vi != dim) { rep.errors++; continue; }
 
-        int rc = (id_column >= 0 && id) ? db_upsert_by_id(db, id, vec, dim, NULL, NULL, 0)
-                                        : db_add_vector(db, vec, dim);
-        if (rc == 0) rep.imported++; else rep.errors++;
+        memcpy(chunk + n * dim, vec, dim * sizeof(float));
+        items[n].data = chunk + n * dim;
+        items[n].dimension = dim;
+        items[n].keys = NULL;
+        items[n].values = NULL;
+        items[n].n_meta = 0;
+        gv_free(owned[n]);
+        owned[n] = (id_column >= 0 && id) ? gv_dup_cstr(id) : NULL;
+        ids[n] = owned[n];
+        if (id_column >= 0 && id && owned[n] == NULL) {
+            rep.errors++;
+            continue;
+        }
+        if (++n == GV_IMPORT_CHUNK) {
+            import_flush(db, items, id_column >= 0 ? ids : NULL, status, n, &rep);
+            n = 0;
+        }
     }
+    import_flush(db, items, id_column >= 0 ? ids : NULL, status, n, &rep);
+    for (size_t i = 0; i < GV_IMPORT_CHUNK; i++) gv_free(owned[i]);
+    gv_free(chunk);
+    gv_free(items);
+    gv_free((void *)ids);
+    gv_free(owned);
+    gv_free(status);
     return import_finish(fp, line, vec, &rep, out);
 }
 
@@ -148,27 +201,37 @@ static int jsonl_row_id(const GV_JsonValue *root, const JsonlMeta *m, char num[3
     return 0;
 }
 
-/** @brief Add one parsed JSONL row. @return 0, or -1 when the row is malformed or refused. */
-static int jsonl_add_row(GV_Database *db, const GV_JsonValue *root, float *vec) {
+/** One parsed JSONL row held until its chunk is inserted. */
+typedef struct {
+    GV_JsonValue *root;
+    JsonlMeta meta;
+    char id_num[32];
+    const char *id;
+} JsonlHold;
+
+/** @brief Parse one JSONL object into @p hold and @p vec. @return 0, or -1 when the row is malformed. */
+static int jsonl_parse_row(GV_Database *db, GV_JsonValue *root, float *vec, JsonlHold *hold) {
     size_t dim = db->dimension;
     const GV_JsonValue *arr = gv_json_object_get(root, "vector");
-    if (!gv_json_is_array(arr) || gv_json_array_length(arr) != dim) return -1;
+    if (!gv_json_is_object(root) || !gv_json_is_array(arr) || gv_json_array_length(arr) != dim) return -1;
     for (size_t i = 0; i < dim; i++) {
         double d = 0.0;
         if (gv_json_get_number(gv_json_array_get(arr, i), &d) != GV_JSON_OK) return -1;
         vec[i] = (float)d;
     }
-    JsonlMeta m;
-    char num[32];
-    const char *id = NULL;
-    int rc = jsonl_meta_read(gv_json_object_get(root, "metadata"), &m);
-    if (rc == 0) rc = jsonl_row_id(root, &m, num, &id);
-    if (rc == 0) {
-        rc = id != NULL ? db_upsert_by_id(db, id, vec, dim, m.keys, m.vals, m.n)
-                        : db_add_vector_with_rich_metadata(db, vec, dim, m.keys, m.vals, m.n);
+    memset(hold, 0, sizeof(*hold));
+    hold->root = root;
+    if (jsonl_meta_read(gv_json_object_get(root, "metadata"), &hold->meta) != 0) return -1;
+    return jsonl_row_id(root, &hold->meta, hold->id_num, &hold->id);
+}
+
+/** @brief Drop the parsed rows of a JSONL chunk. */
+static void jsonl_hold_clear(JsonlHold *hold, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        jsonl_meta_free(&hold[i].meta);
+        gv_json_free(hold[i].root);
+        memset(&hold[i], 0, sizeof(hold[i]));
     }
-    jsonl_meta_free(&m);
-    return rc;
 }
 
 int db_import_jsonl(GV_Database *db, const char *path, GV_ImportReport *out) {
@@ -177,17 +240,51 @@ int db_import_jsonl(GV_Database *db, const char *path, GV_ImportReport *out) {
     FILE *fp = fopen(path, "r");
     if (!fp) return -1;
     float *vec = (float *)gv_alloc(db->dimension * sizeof(float));
-    if (!vec) { fclose(fp); return -1; }
+    float *chunk = (float *)gv_alloc(GV_IMPORT_CHUNK * db->dimension * sizeof(float));
+    GV_BatchItem *items = (GV_BatchItem *)gv_alloc(GV_IMPORT_CHUNK * sizeof(*items));
+    const char **ids = (const char **)gv_calloc(GV_IMPORT_CHUNK, sizeof(char *));
+    int *status = (int *)gv_alloc(GV_IMPORT_CHUNK * sizeof(int));
+    JsonlHold *hold = (JsonlHold *)gv_calloc(GV_IMPORT_CHUNK, sizeof(*hold));
+    if (!vec || !chunk || !items || !ids || !status || !hold) {
+        gv_free(vec); gv_free(chunk); gv_free(items); gv_free((void *)ids); gv_free(status); gv_free(hold);
+        fclose(fp);
+        return -1;
+    }
 
     char *line = NULL; size_t cap = 0; ssize_t len;
+    size_t n = 0;
     db_wal_batch_begin();
+    db_link_hold();
     while (import_next_line(fp, &line, &cap, &len)) {
         if (len == 0) { rep.skipped++; continue; }
         GV_JsonValue *root = gv_json_parse(line, NULL);
-        if (gv_json_is_object(root) && jsonl_add_row(db, root, vec) == 0) rep.imported++;
-        else rep.errors++;
-        gv_json_free(root);
+        if (jsonl_parse_row(db, root, vec, &hold[n]) != 0) {
+            jsonl_meta_free(&hold[n].meta);
+            gv_json_free(root);
+            memset(&hold[n], 0, sizeof(hold[n]));
+            rep.errors++;
+            continue;
+        }
+        memcpy(chunk + n * db->dimension, vec, db->dimension * sizeof(float));
+        items[n].data = chunk + n * db->dimension;
+        items[n].dimension = db->dimension;
+        items[n].keys = hold[n].meta.keys;
+        items[n].values = hold[n].meta.vals;
+        items[n].n_meta = hold[n].meta.n;
+        ids[n] = hold[n].id;
+        if (++n == GV_IMPORT_CHUNK) {
+            import_flush(db, items, ids, status, n, &rep);
+            jsonl_hold_clear(hold, n);
+            n = 0;
+        }
     }
+    import_flush(db, items, ids, status, n, &rep);
+    jsonl_hold_clear(hold, n);
+    gv_free(chunk);
+    gv_free(items);
+    gv_free((void *)ids);
+    gv_free(status);
+    gv_free(hold);
     return import_finish(fp, line, vec, &rep, out);
 }
 

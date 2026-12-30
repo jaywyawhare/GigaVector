@@ -143,6 +143,22 @@ static void db_save_leave(void *ctx) { pthread_rwlock_unlock(&((DbSave *)ctx)->d
 static int db_save_take_pending(DbSave *s, const GV_SoAStorage *rows) {
     size_t cap = 0;
     if (rows == NULL || __atomic_load_n(&s->db->commit_version, __ATOMIC_ACQUIRE) == 0) return 0;
+    if (!s->db->txn_pending_scan && s->db->txn_pending_n == rows->version_deleted) {
+        for (size_t i = 0; i < s->db->txn_pending_n; i++) {
+            size_t slot = s->db->txn_pending_slots[i];
+            if (slot >= rows->count || soa_storage_is_deleted(rows, slot) != 0 ||
+                soa_storage_delete_version(rows, slot) == 0)
+                continue;
+            if (s->n_pending == cap) {
+                cap = cap ? cap * 2 : 64;
+                uint64_t *grown = (uint64_t *)gv_realloc(s->pending, cap * sizeof(uint64_t));
+                if (grown == NULL) return -1;
+                s->pending = grown;
+            }
+            s->pending[s->n_pending++] = slot;
+        }
+        return 0;
+    }
     for (size_t i = 0; i < rows->count; i++) {
         if (soa_storage_is_deleted(rows, i) != 0 || soa_storage_delete_version(rows, i) == 0) continue;
         if (s->n_pending == cap) {

@@ -244,6 +244,7 @@ int db_commit(GV_DBTxn *t) {
         return txn_abort_locked(t, -1, 1);
     }
 
+    for (size_t i = 0; i < del_n; i++) db_txn_pending_add_locked(db, (size_t)dels[i]);
     __atomic_store_n(&db->commit_version, cv, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&db->total_inserts, t->ins_n, __ATOMIC_RELAXED);
     db->generation += 1;
@@ -304,6 +305,64 @@ size_t db_txn_gc_auto(GV_Database *db) {
     return db_txn_gc(db, safe_below);
 }
 
+/** @brief Rebuild the pending-delete list from the rows; write lock held. 0 or -1. */
+static int db_txn_pending_rebuild_locked(GV_Database *db, GV_SoAStorage *rows) {
+    db->txn_pending_n = 0;
+    db->txn_pending_scan = 0;
+    if (rows == NULL) return 0;
+    for (size_t i = 0; i < rows->count; i++) {
+        if (soa_storage_is_deleted(rows, i) != 0 || soa_storage_delete_version(rows, i) == 0) continue;
+        db_txn_pending_add_locked(db, i);
+        if (db->txn_pending_scan) return -1;
+    }
+    return 0;
+}
+
+void db_txn_pending_add_locked(GV_Database *db, size_t slot) {
+    if (db == NULL || db->txn_pending_scan) return;
+    if (db->txn_pending_n == db->txn_pending_cap) {
+        size_t nc = db->txn_pending_cap ? db->txn_pending_cap * 2 : 64;
+        size_t *grown = (size_t *)gv_realloc(db->txn_pending_slots, nc * sizeof(size_t));
+        if (grown == NULL) {
+            db->txn_pending_scan = 1;
+            return;
+        }
+        db->txn_pending_slots = grown;
+        db->txn_pending_cap = nc;
+    }
+    db->txn_pending_slots[db->txn_pending_n++] = slot;
+}
+
+void db_txn_pending_remap_locked(GV_Database *db, const size_t *to, const uint8_t *drop, size_t rows) {
+    if (db == NULL || db->txn_pending_scan || to == NULL) return;
+    size_t keep = 0;
+    for (size_t i = 0; i < db->txn_pending_n; i++) {
+        size_t slot = db->txn_pending_slots[i];
+        if (slot >= rows || (drop != NULL && drop[slot])) continue;
+        db->txn_pending_slots[keep++] = to[slot];
+    }
+    db->txn_pending_n = keep;
+}
+
+/** @brief Reclaim one pending tombstone into @p ids / @p seqs; write lock held. 0 grew, -1 on OOM. */
+static int db_txn_gc_one(GV_Database *db, size_t i, size_t **ids, uint64_t **seqs, size_t *reclaimed, size_t *cap) {
+    if (*reclaimed == *cap) {
+        size_t nc = *cap ? *cap * 2 : 64;
+        size_t *gi = (size_t *)gv_realloc(*ids, nc * sizeof(size_t));
+        if (gi == NULL) return -1;
+        *ids = gi;
+        uint64_t *gs = (uint64_t *)gv_realloc(*seqs, nc * sizeof(uint64_t));
+        if (gs == NULL) return -1;
+        *seqs = gs;
+        *cap = nc;
+    }
+    if (db_delete_vector_by_index_locked(db, i) != 0) return 0;
+    (*ids)[*reclaimed] = i;
+    (*seqs)[*reclaimed] = db_cdc_reserve_locked(db);
+    (*reclaimed)++;
+    return 0;
+}
+
 size_t db_txn_gc(GV_Database *db, uint64_t safe_below) {
     if (!db) return 0;
     size_t reclaimed = 0, cap = 0;
@@ -313,23 +372,34 @@ size_t db_txn_gc(GV_Database *db, uint64_t safe_below) {
     pthread_rwlock_wrlock(&db->rwlock);
     GV_SoAStorage *rows = db_row_store(db);
     size_t n = rows ? rows->count : 0;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t dv = soa_storage_delete_version(rows, i);
-        if (dv == 0 || dv >= safe_below || soa_storage_is_deleted(rows, i) != 0) continue;
-        if (reclaimed == cap) {
-            size_t nc = cap ? cap * 2 : 64;
-            size_t *gi = (size_t *)gv_realloc(ids, nc * sizeof(size_t));
-            if (gi == NULL) break;
-            ids = gi;
-            uint64_t *gs = (uint64_t *)gv_realloc(seqs, nc * sizeof(uint64_t));
-            if (gs == NULL) break;
-            seqs = gs;
-            cap = nc;
+    if (rows != NULL && (db->txn_pending_scan || db->txn_pending_n != rows->version_deleted))
+        (void)db_txn_pending_rebuild_locked(db, rows);
+    if (rows != NULL && !db->txn_pending_scan) {
+        size_t keep = 0;
+        for (size_t j = 0; j < db->txn_pending_n; j++) {
+            size_t i = db->txn_pending_slots[j];
+            if (i >= n) continue;
+            uint64_t dv = soa_storage_delete_version(rows, i);
+            if (dv == 0 || soa_storage_is_deleted(rows, i) != 0) continue;
+            if (dv >= safe_below) {
+                db->txn_pending_slots[keep++] = i;
+                continue;
+            }
+            if (db_txn_gc_one(db, i, &ids, &seqs, &reclaimed, &cap) != 0) {
+                db->txn_pending_slots[keep++] = i;
+                for (size_t k = j + 1; k < db->txn_pending_n; k++)
+                    db->txn_pending_slots[keep++] = db->txn_pending_slots[k];
+                break;
+            }
+            if (soa_storage_is_deleted(rows, i) == 0) db->txn_pending_slots[keep++] = i;
         }
-        if (db_delete_vector_by_index_locked(db, i) != 0) continue;
-        ids[reclaimed] = i;
-        seqs[reclaimed] = db_cdc_reserve_locked(db);
-        reclaimed++;
+        db->txn_pending_n = keep;
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            uint64_t dv = soa_storage_delete_version(rows, i);
+            if (dv == 0 || dv >= safe_below || soa_storage_is_deleted(rows, i) != 0) continue;
+            if (db_txn_gc_one(db, i, &ids, &seqs, &reclaimed, &cap) != 0) break;
+        }
     }
     pthread_rwlock_unlock(&db->rwlock);
     int durable = db_wal_batch_end() == 0;

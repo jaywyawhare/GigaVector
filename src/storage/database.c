@@ -813,6 +813,7 @@ int db_delete_by_doc(GV_Database *db, const char *doc_id) {
     point_id_iterate(db->id_map, db_doc_scan_cb, &ctx);
     pthread_rwlock_unlock(&db->rwlock);
     int deleted = 0;
+    db_wal_batch_begin();
     for (size_t i = 0; i < ctx.count; ++i) {
         if (db_delete_by_id(db, ctx.ids[i]) == 0) {
             deleted++;
@@ -820,7 +821,7 @@ int db_delete_by_doc(GV_Database *db, const char *doc_id) {
         gv_free(ctx.ids[i]);
     }
     gv_free(ctx.ids);
-    return deleted;
+    return db_wal_batch_end() == 0 ? deleted : -1;
 }
 
 int db_write_header(FILE *out, uint32_t dimension, uint64_t count, uint32_t version,
@@ -979,6 +980,7 @@ static void db_free(GV_Database *db) {
     pthread_cond_destroy(&db->link_cond);
     pthread_mutex_destroy(&db->resource_mutex);
     gv_free(db->txn_active_versions);
+    gv_free(db->txn_pending_slots);
     pthread_mutex_destroy(&db->txn_mutex);
     pthread_mutex_destroy(&db->save_mutex);
     pthread_mutex_destroy(&db->maint_mutex);

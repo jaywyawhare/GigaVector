@@ -323,8 +323,20 @@ static int db_index_delete(GV_Database *db, size_t vector_index) {
 }
 
 int db_delete_slot_locked(GV_Database *db, size_t vector_index) {
-    int status = db_index_delete(db, vector_index);
     GV_SoAStorage *rows = db_row_store(db);
+    GV_Metadata *old_meta = NULL;
+    int sparse_meta = 0;
+    if (db->metadata_index != NULL && rows == NULL && db->index_type == GV_INDEX_TYPE_SPARSE &&
+        db->sparse_index != NULL) {
+        GV_Metadata *src = sparse_index_get_metadata(db->sparse_index, vector_index);
+        if (src != NULL) {
+            old_meta = metadata_copy(src);
+            sparse_meta = old_meta != NULL;
+        } else {
+            sparse_meta = 1;
+        }
+    }
+    int status = db_index_delete(db, vector_index);
     if (status != 0 && rows != NULL && vector_index < rows->count) {
         status = soa_storage_mark_deleted(rows, vector_index);
     }
@@ -334,6 +346,8 @@ int db_delete_slot_locked(GV_Database *db, size_t vector_index) {
             if (rows != NULL && vector_index < rows->count) {
                 metadata_index_update(db->metadata_index, vector_index,
                                       soa_storage_get_metadata(rows, vector_index), NULL);
+            } else if (sparse_meta) {
+                metadata_index_update(db->metadata_index, vector_index, old_meta, NULL);
             } else {
                 metadata_index_remove_vector(db->metadata_index, vector_index);
             }
@@ -342,6 +356,7 @@ int db_delete_slot_locked(GV_Database *db, size_t vector_index) {
         if (id != NULL) (void)point_id_remove(db->id_map, id);
         db->generation += 1;
     }
+    metadata_free(old_meta);
     return status;
 }
 
@@ -1339,8 +1354,13 @@ int db_scroll(const GV_Database *db, size_t offset, size_t limit,
         size_t found = 0;
         size_t skipped = 0;
         size_t total = rows->count;
+        size_t i = 0;
+        if (rows->deleted_count == 0 && rows->version_deleted == 0) {
+            i = offset < total ? offset : total;
+            skipped = offset;
+        }
 
-        for (size_t i = 0; i < total && found < limit; i++) {
+        for (; i < total && found < limit; i++) {
             if (!db_row_live_locked(db, rows, i)) {
                 continue;
             }

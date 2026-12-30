@@ -137,6 +137,10 @@ void db_note_accesses(const GV_Database *db, const GV_SearchResult *r, int n);
 int soa_storage_copy_metadata(const GV_SoAStorage *storage, size_t index, GV_Metadata **out);
 /** 1 if row @p id is live: not deleted and visible at the latest committed version (lock held). */
 int db_row_live_locked(const GV_Database *db, const GV_SoAStorage *rows, size_t id);
+/** Record a slot whose MVCC delete is waiting for GC; write lock held. */
+void db_txn_pending_add_locked(GV_Database *db, size_t slot);
+/** Remap pending-delete slots after a compaction that kept @p rows slots; write lock held. */
+void db_txn_pending_remap_locked(GV_Database *db, const size_t *to, const uint8_t *drop, size_t rows);
 
 /** Resolves a row under the held write lock; 0 with *slot set, -1 if absent. */
 typedef int (*GV_DbSlotResolver)(GV_Database *db, void *ctx, size_t *slot);
