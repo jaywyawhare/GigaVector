@@ -2995,27 +2995,8 @@ int gv_hnsw_range_search(void *index_ptr, const GV_Vector *query, float radius,
     if (isnan(radius) || (radius < 0.0f && distance_type != GV_DISTANCE_DOT_PRODUCT)) return -1;
     if (max_results == 0 || index->count == 0 || gv_hnsw_ep_load(index) == SIZE_MAX) return 0;
 
-    const char *fval = filter_key ? filter_value : NULL;
-    size_t beam = hnsw_beam(index, 0);
-    size_t today = beam < max_results ? max_results : beam;
-    size_t k = beam < max_results ? beam : max_results;
-    if (k == 0) k = 1;
-
-    for (;;) {
-        size_t used = beam < k ? k : beam;
-        int mode = used >= today ? GV_HNSW_OUT_VECTOR_META : GV_HNSW_OUT_IDS;
-        int n = gv_hnsw_knn_internal(index, query->data, k, 0, distance_type, NULL,
-                                     filter_key, fval, mode, results);
-        if (n < 0) return -1;
-        int kept = 0;
-        while (kept < n && results[kept].distance <= radius) kept++;
-        int done = kept < n || (size_t)n < k || k >= max_results;
-        if (done && used >= today) return gv_hnsw_cut_radius(results, n, radius);
-        if (done) {
-            n = gv_hnsw_knn_internal(index, query->data, max_results, 0, distance_type, NULL,
-                                     filter_key, fval, GV_HNSW_OUT_VECTOR_META, results);
-            return gv_hnsw_cut_radius(results, n, radius);
-        }
-        k = max_results;
-    }
+    int n = gv_hnsw_knn_internal(index, query->data, max_results, 0, distance_type, NULL,
+                                 filter_key, filter_key ? filter_value : NULL,
+                                 GV_HNSW_OUT_VECTOR_META, results);
+    return gv_hnsw_cut_radius(results, n, radius);
 }
