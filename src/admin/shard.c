@@ -41,6 +41,7 @@ struct GV_ShardManager {
 
     VirtualNode *ring;
     size_t ring_size;
+    size_t ring_cap;
 
     int rebalancing;
     double rebalance_progress;
@@ -80,12 +81,14 @@ static void rebuild_ring(GV_ShardManager *mgr) {
     gv_free(mgr->ring);
     mgr->ring = NULL;
     mgr->ring_size = 0;
+    mgr->ring_cap = 0;
 
     if (mgr->shard_count == 0) return;
 
     size_t total_vnodes = mgr->shard_count * mgr->config.virtual_nodes;
     mgr->ring = gv_alloc(total_vnodes * sizeof(VirtualNode));
     if (!mgr->ring) return;
+    mgr->ring_cap = total_vnodes;
 
     size_t idx = 0;
     for (size_t i = 0; i < mgr->shard_count; i++) {
@@ -100,6 +103,46 @@ static void rebuild_ring(GV_ShardManager *mgr) {
 
     mgr->ring_size = idx;
     qsort(mgr->ring, mgr->ring_size, sizeof(VirtualNode), compare_vnodes);
+}
+
+/** @brief Grow the vnode ring to hold @p need entries; 0, or -1 on allocation failure. */
+static int ring_reserve(GV_ShardManager *mgr, size_t need) {
+    if (need <= mgr->ring_cap) return 0;
+    size_t cap = mgr->ring_cap ? mgr->ring_cap : 16;
+    while (cap < need) cap *= 2;
+    VirtualNode *grown = (VirtualNode *)gv_realloc(mgr->ring, cap * sizeof(VirtualNode));
+    if (!grown) return -1;
+    mgr->ring = grown;
+    mgr->ring_cap = cap;
+    return 0;
+}
+
+/** @brief Insert shard @p shard_id's virtual nodes into the sorted ring; 0, or -1 on allocation failure. */
+static int ring_insert_shard(GV_ShardManager *mgr, uint32_t shard_id) {
+    uint32_t n = mgr->config.virtual_nodes;
+    if (n == 0) return 0;
+    VirtualNode *add = (VirtualNode *)gv_alloc((size_t)n * sizeof(VirtualNode));
+    if (!add) return -1;
+    for (uint32_t v = 0; v < n; v++) {
+        add[v].hash = hash_shard_vnode(shard_id, v);
+        add[v].shard_id = shard_id;
+    }
+    qsort(add, n, sizeof(VirtualNode), compare_vnodes);
+    if (ring_reserve(mgr, mgr->ring_size + n) != 0) {
+        gv_free(add);
+        return -1;
+    }
+    size_t i = mgr->ring_size, j = n, k = mgr->ring_size + n;
+    while (j > 0) {
+        if (i > 0 && compare_vnodes(&mgr->ring[i - 1], &add[j - 1]) > 0) {
+            mgr->ring[--k] = mgr->ring[--i];
+        } else {
+            mgr->ring[--k] = add[--j];
+        }
+    }
+    mgr->ring_size += n;
+    gv_free(add);
+    return 0;
 }
 
 static uint32_t find_shard_in_ring(GV_ShardManager *mgr, uint32_t hash) {
@@ -206,7 +249,7 @@ int shard_add(GV_ShardManager *mgr, uint32_t shard_id, const char *node_address)
 
     mgr->shard_count++;
 
-    rebuild_ring(mgr);
+    if (ring_insert_shard(mgr, shard_id) != 0) rebuild_ring(mgr);
 
     pthread_rwlock_unlock(&mgr->rwlock);
     return 0;

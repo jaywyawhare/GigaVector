@@ -48,6 +48,12 @@ struct GV_Collection {
     uint64_t used;
 };
 
+typedef struct {
+    char name[GV_COLLECTION_NAME_MAX + 1];
+    GV_CollectionSpec spec;
+    int used;
+} CollSpecSlot;
+
 struct GV_Collections {
     char *dir;
     GV_CollectionsConfig cfg;
@@ -57,6 +63,9 @@ struct GV_Collections {
     size_t count;
     size_t cap;
     uint64_t clock;
+    CollSpecSlot *specs;
+    size_t spec_cap;
+    size_t spec_count;
 };
 
 int collection_name_valid(const char *name) {
@@ -219,6 +228,65 @@ static GV_CollectionStatus coll_read_manifest(const GV_Collections *c, const cha
     return rc;
 }
 
+/** @brief Slot of @p name in a power-of-two spec cache of @p cap slots. */
+static size_t coll_spec_home(const char *name, size_t cap) {
+    return (size_t)hash_str(name) & (cap - 1);
+}
+
+/** @brief Cached spec of @p name, or NULL; caller holds the mutex. */
+static const GV_CollectionSpec *coll_cache_get(const GV_Collections *c, const char *name) {
+    if (!c->spec_cap) return NULL;
+    size_t mask = c->spec_cap - 1;
+    for (size_t i = coll_spec_home(name, c->spec_cap); c->specs[i].used; i = (i + 1) & mask) {
+        if (c->specs[i].used == 1 && strcmp(c->specs[i].name, name) == 0) return &c->specs[i].spec;
+    }
+    return NULL;
+}
+
+/** @brief Grow the spec cache; 0, or -1 on allocation failure. Caller holds the mutex. */
+static int coll_cache_grow(GV_Collections *c) {
+    size_t ncap = c->spec_cap ? c->spec_cap * 2 : 32;
+    CollSpecSlot *ns = (CollSpecSlot *)gv_calloc(ncap, sizeof(CollSpecSlot));
+    if (!ns) return -1;
+    for (size_t i = 0; i < c->spec_cap; i++) {
+        if (c->specs[i].used != 1) continue;
+        size_t j = coll_spec_home(c->specs[i].name, ncap);
+        while (ns[j].used) j = (j + 1) & (ncap - 1);
+        ns[j] = c->specs[i];
+    }
+    gv_free(c->specs);
+    c->specs = ns;
+    c->spec_cap = ncap;
+    return 0;
+}
+
+/** @brief Store @p spec under @p name; caller holds the mutex. */
+static void coll_cache_put(GV_Collections *c, const char *name, const GV_CollectionSpec *spec) {
+    if ((c->spec_count + 1) * 4 > c->spec_cap * 3 && coll_cache_grow(c) != 0) return;
+    size_t mask = c->spec_cap - 1;
+    size_t i = coll_spec_home(name, c->spec_cap);
+    while (c->specs[i].used == 1 && strcmp(c->specs[i].name, name) != 0) i = (i + 1) & mask;
+    if (c->specs[i].used != 1) c->spec_count++;
+    snprintf(c->specs[i].name, sizeof(c->specs[i].name), "%s", name);
+    c->specs[i].spec = *spec;
+    c->specs[i].used = 1;
+}
+
+/** @brief Drop the cached spec of @p name; caller holds the mutex. */
+static void coll_cache_drop(GV_Collections *c, const char *name) {
+    if (!c->spec_cap) return;
+    size_t mask = c->spec_cap - 1;
+    size_t i = coll_spec_home(name, c->spec_cap);
+    while (c->specs[i].used) {
+        if (c->specs[i].used == 1 && strcmp(c->specs[i].name, name) == 0) {
+            c->specs[i].used = 2;
+            c->spec_count--;
+            return;
+        }
+        i = (i + 1) & mask;
+    }
+}
+
 /** @brief The table entry of @p name that is not being dropped, or NULL. */
 static GV_Collection *coll_find(const GV_Collections *c, const char *name) {
     for (size_t i = 0; i < c->count; i++) {
@@ -358,6 +426,7 @@ GV_CollectionStatus collections_acquire(GV_Collections *c, const char *name, GV_
             coll_forget(c, col);
         } else {
             col->state = COLL_READY;
+            coll_cache_put(c, col->name, &col->spec);
             pthread_cond_broadcast(&c->changed);
         }
     } else if (rc == GV_COLLECTION_OK) {
@@ -433,6 +502,7 @@ GV_CollectionStatus collections_make(GV_Collections *c, const GV_CollectionSpec 
         col->state = COLL_READY;
         col->refs--;
         col->used = ++c->clock;
+        coll_cache_put(c, col->name, &col->spec);
         pthread_cond_broadcast(&c->changed);
     }
     pthread_mutex_unlock(&c->mutex);
@@ -485,6 +555,7 @@ GV_CollectionStatus collections_drop(GV_Collections *c, const char *name) {
         return GV_COLLECTION_ERROR;
     }
     col->dropped = 1;
+    coll_cache_drop(c, name);
     if (reserved) col->refs = 0;
     int now = col->refs == 0;
     if (now) col->state = COLL_BUSY;
@@ -545,7 +616,35 @@ int collections_list(GV_Collections *c, char ***names, size_t *count) {
 GV_CollectionStatus collections_describe(GV_Collections *c, const char *name, GV_CollectionSpec *out) {
     if (!c || !out) return GV_COLLECTION_INVALID;
     if (!collection_name_valid(name)) return GV_COLLECTION_NOT_FOUND;
-    return coll_read_manifest(c, name, out);
+    pthread_mutex_lock(&c->mutex);
+    GV_Collection *open = coll_find(c, name);
+    if (open && open->dropped) {
+        pthread_mutex_unlock(&c->mutex);
+        return GV_COLLECTION_NOT_FOUND;
+    }
+    const GV_CollectionSpec *hit = (open && open->state == COLL_READY) ? &open->spec : coll_cache_get(c, name);
+    if (hit) {
+        *out = *hit;
+        pthread_mutex_unlock(&c->mutex);
+        return GV_COLLECTION_OK;
+    }
+    pthread_mutex_unlock(&c->mutex);
+    GV_CollectionStatus rc = coll_read_manifest(c, name, out);
+    if (rc != GV_COLLECTION_OK) return rc;
+    pthread_mutex_lock(&c->mutex);
+    open = coll_find(c, name);
+    if (open && open->dropped) {
+        pthread_mutex_unlock(&c->mutex);
+        return GV_COLLECTION_NOT_FOUND;
+    }
+    char path[COLL_PATH_MAX];
+    if (coll_path(c, name, COLL_MANIFEST, path) != 0 || !coll_exists(path)) {
+        pthread_mutex_unlock(&c->mutex);
+        return GV_COLLECTION_NOT_FOUND;
+    }
+    coll_cache_put(c, name, out);
+    pthread_mutex_unlock(&c->mutex);
+    return GV_COLLECTION_OK;
 }
 
 void collections_each_open(GV_Collections *c, void (*fn)(GV_Collection *col, void *ctx), void *ctx) {
@@ -633,6 +732,7 @@ void collections_destroy(GV_Collections *c) {
         gv_free(c->open[i]);
     }
     gv_free(c->open);
+    gv_free(c->specs);
     pthread_cond_destroy(&c->changed);
     pthread_mutex_destroy(&c->mutex);
     gv_free(c->dir);

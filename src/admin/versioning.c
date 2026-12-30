@@ -34,7 +34,7 @@ static GV_VersionEntry *find_entry(const GV_VersionManager *mgr, uint64_t versio
 {
     if (!mgr) return NULL;
     for (size_t i = 0; i < mgr->entry_count; i++) {
-        if (mgr->entries[i].active && mgr->entries[i].version_id == version_id) {
+        if (mgr->entries[i].version_id == version_id) {
             return &mgr->entries[i];
         }
     }
@@ -43,11 +43,7 @@ static GV_VersionEntry *find_entry(const GV_VersionManager *mgr, uint64_t versio
 
 static int active_count(const GV_VersionManager *mgr)
 {
-    int n = 0;
-    for (size_t i = 0; i < mgr->entry_count; i++) {
-        if (mgr->entries[i].active) n++;
-    }
-    return n;
+    return mgr ? (int)mgr->entry_count : 0;
 }
 
 static void fill_info(const GV_VersionEntry *e, GV_VersionInfo *info)
@@ -133,10 +129,8 @@ int version_list(const GV_VersionManager *mgr, GV_VersionInfo *infos, size_t max
 
     int written = 0;
     for (size_t i = 0; i < mgr->entry_count && (size_t)written < max_infos; i++) {
-        if (mgr->entries[i].active) {
-            fill_info(&mgr->entries[i], &infos[written]);
-            written++;
-        }
+        fill_info(&mgr->entries[i], &infos[written]);
+        written++;
     }
     return written;
 }
@@ -184,8 +178,13 @@ int version_delete(GV_VersionManager *mgr, uint64_t version_id)
     if (!e) return -1;
 
     gv_free(e->data);
-    e->data   = NULL;
-    e->active = 0;
+    size_t idx = (size_t)(e - mgr->entries);
+    size_t rest = mgr->entry_count - idx - 1;
+    if (rest > 0) {
+        memmove(&mgr->entries[idx], &mgr->entries[idx + 1], rest * sizeof(GV_VersionEntry));
+    }
+    mgr->entry_count--;
+    memset(&mgr->entries[mgr->entry_count], 0, sizeof(GV_VersionEntry));
     return 0;
 }
 
@@ -237,7 +236,6 @@ int version_save(const GV_VersionManager *mgr, FILE *out)
 
     for (size_t i = 0; i < mgr->entry_count; i++) {
         const GV_VersionEntry *e = &mgr->entries[i];
-        if (!e->active) continue;
 
         if (write_u64(out, e->version_id)    != 0) return -1;
         if (write_u64(out, e->timestamp_us)  != 0) return -1;

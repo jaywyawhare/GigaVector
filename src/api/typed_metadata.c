@@ -13,6 +13,55 @@
 #include <stdio.h>
 #include <math.h>
 
+#define TYPED_OBJECT_HASH_MIN 8u
+
+typedef struct {
+    const char *key;
+    size_t idx;
+} TypedKeySlot;
+
+/** @brief First index of @p key in object @p object, or SIZE_MAX. */
+static size_t typed_object_find(const GV_TypedValue *object, const char *key) {
+    for (size_t i = 0; i < object->data.object_val.count; i++) {
+        if (strcmp(object->data.object_val.keys[i], key) == 0) return i;
+    }
+    return SIZE_MAX;
+}
+
+/** @brief Fill @p slots with the first index of each key of @p object; 0, or -1 on allocation failure. */
+static int typed_object_index(const GV_TypedValue *object, TypedKeySlot **slots, size_t *mask, TypedKeySlot *stack, size_t stack_cap) {
+    size_t n = object->data.object_val.count, cap = 16;
+    while (cap < n * 2) cap <<= 1;
+    TypedKeySlot *t = cap <= stack_cap ? stack : (TypedKeySlot *)gv_calloc(cap, sizeof(TypedKeySlot));
+    if (!t) return -1;
+    if (t == stack) memset(t, 0, cap * sizeof(TypedKeySlot));
+    size_t m = cap - 1;
+    for (size_t i = 0; i < n; i++) {
+        const char *key = object->data.object_val.keys[i];
+        size_t s = hash_str(key) & m;
+        while (t[s].key) {
+            if (strcmp(t[s].key, key) == 0) goto next;
+            s = (s + 1) & m;
+        }
+        t[s].key = key;
+        t[s].idx = i;
+    next:;
+    }
+    *slots = t;
+    *mask = m;
+    return 0;
+}
+
+/** @brief Index of @p key in a table built by typed_object_index; SIZE_MAX when absent. */
+static size_t typed_object_index_get(const TypedKeySlot *slots, size_t mask, const char *key) {
+    size_t s = hash_str(key) & mask;
+    while (slots[s].key) {
+        if (strcmp(slots[s].key, key) == 0) return slots[s].idx;
+        s = (s + 1) & mask;
+    }
+    return SIZE_MAX;
+}
+
 GV_TypedValue typed_null(void) {
     GV_TypedValue val;
     memset(&val, 0, sizeof(val));
@@ -284,12 +333,20 @@ bool typed_equals(const GV_TypedValue *a, const GV_TypedValue *b) {
         }
         case GV_META_TYPE_OBJECT: {
             if (a->data.object_val.count != b->data.object_val.count) return false;
+            TypedKeySlot stack[256];
+            TypedKeySlot *slots = NULL;
+            size_t mask = 0;
+            int hashed = a->data.object_val.count >= TYPED_OBJECT_HASH_MIN &&
+                         typed_object_index(b, &slots, &mask, stack, 256) == 0;
             for (size_t i = 0; i < a->data.object_val.count; i++) {
-                GV_TypedValue *bval = typed_object_get(b, a->data.object_val.keys[i]);
-                if (!bval || !typed_equals(&a->data.object_val.values[i], bval)) {
+                size_t at = hashed ? typed_object_index_get(slots, mask, a->data.object_val.keys[i])
+                                   : typed_object_find(b, a->data.object_val.keys[i]);
+                if (at == SIZE_MAX || !typed_equals(&a->data.object_val.values[i], &b->data.object_val.values[at])) {
+                    if (slots != stack) gv_free(slots);
                     return false;
                 }
             }
+            if (slots != stack) gv_free(slots);
             return true;
         }
         default:
