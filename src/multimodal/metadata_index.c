@@ -69,6 +69,14 @@ typedef struct {
     size_t left;
 } GV_MetadataBase;
 
+/** Posting entries that currently hold one vector id. */
+typedef struct GV_MetadataRev {
+    size_t id;
+    GV_MetadataKVEntry **ents;
+    size_t n, cap;
+    struct GV_MetadataRev *next;
+} GV_MetadataRev;
+
 struct GV_MetadataIndex {
     GV_MetadataKVEntry **buckets;
     size_t bucket_count;
@@ -78,6 +86,10 @@ struct GV_MetadataIndex {
     size_t total_keys;
     pthread_mutex_t mu;    /**< Serialises readers that build entries from base. */
     GV_MetadataBase *base;
+    GV_MetadataRev **rev_buckets;
+    size_t rev_bucket_count;
+    size_t rev_count;
+    int rev_ok;            /**< 0 once a reverse-map update ran out of memory. */
 };
 
 /** @brief Hash of a key=value pair. */
@@ -92,12 +104,16 @@ GV_MetadataIndex *metadata_index_create(void) {
     }
     index->bucket_count = GV_METADATA_INDEX_HASH_SIZE;
     index->key_bucket_count = GV_METADATA_INDEX_HASH_SIZE;
+    index->rev_bucket_count = GV_METADATA_INDEX_HASH_SIZE;
+    index->rev_ok = 1;
     index->buckets = (GV_MetadataKVEntry **)gv_calloc(index->bucket_count, sizeof(*index->buckets));
     index->key_buckets =
         (GV_MetadataKeyGroup **)gv_calloc(index->key_bucket_count, sizeof(*index->key_buckets));
-    if (index->buckets == NULL || index->key_buckets == NULL) {
+    index->rev_buckets = (GV_MetadataRev **)gv_calloc(index->rev_bucket_count, sizeof(*index->rev_buckets));
+    if (index->buckets == NULL || index->key_buckets == NULL || index->rev_buckets == NULL) {
         gv_free(index->buckets);
         gv_free(index->key_buckets);
+        gv_free(index->rev_buckets);
         gv_free(index);
         return NULL;
     }
@@ -129,6 +145,16 @@ void metadata_index_destroy(GV_MetadataIndex *index) {
     }
     gv_free(index->key_buckets);
     gv_free(index->buckets);
+    for (size_t i = 0; index->rev_buckets != NULL && i < index->rev_bucket_count; ++i) {
+        GV_MetadataRev *r = index->rev_buckets[i];
+        while (r != NULL) {
+            GV_MetadataRev *next = r->next;
+            gv_free(r->ents);
+            gv_free(r);
+            r = next;
+        }
+    }
+    gv_free(index->rev_buckets);
     if (index->base != NULL) {
         gv_pf_unref(index->base->pf);
         gv_free(index->base->key_left);
@@ -182,6 +208,97 @@ static int metadata_index_grow_keys(GV_MetadataIndex *index) {
     gv_free(index->key_buckets);
     index->key_buckets = nb;
     index->key_bucket_count = ncount;
+    return 0;
+}
+
+/** @brief Double the reverse-id hash table; returns 0, or -1 on OOM (table stays valid). */
+static int metadata_index_grow_rev(GV_MetadataIndex *index) {
+    size_t ncount = index->rev_bucket_count * 2;
+    GV_MetadataRev **nb = (GV_MetadataRev **)gv_calloc(ncount, sizeof(*nb));
+    if (nb == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < index->rev_bucket_count; ++i) {
+        GV_MetadataRev *r = index->rev_buckets[i];
+        while (r != NULL) {
+            GV_MetadataRev *next = r->next;
+            size_t b = hash_u64(r->id, ncount);
+            r->next = nb[b];
+            nb[b] = r;
+            r = next;
+        }
+    }
+    gv_free(index->rev_buckets);
+    index->rev_buckets = nb;
+    index->rev_bucket_count = ncount;
+    return 0;
+}
+
+/** @brief Reverse-map node of @p id, creating it when @p create is set. */
+static GV_MetadataRev *metadata_rev_node(GV_MetadataIndex *index, size_t id, int create) {
+    size_t b = hash_u64(id, index->rev_bucket_count);
+    for (GV_MetadataRev *r = index->rev_buckets[b]; r != NULL; r = r->next) {
+        if (r->id == id) return r;
+    }
+    if (!create) return NULL;
+    if ((index->rev_count + 1) * 4 > index->rev_bucket_count * 3) {
+        (void)metadata_index_grow_rev(index);
+        b = hash_u64(id, index->rev_bucket_count);
+    }
+    GV_MetadataRev *r = (GV_MetadataRev *)gv_calloc(1, sizeof(*r));
+    if (r == NULL) {
+        index->rev_ok = 0;
+        return NULL;
+    }
+    r->id = id;
+    r->next = index->rev_buckets[b];
+    index->rev_buckets[b] = r;
+    index->rev_count++;
+    return r;
+}
+
+/** @brief Record that @p entry holds @p id. */
+static void metadata_rev_add(GV_MetadataIndex *index, size_t id, GV_MetadataKVEntry *entry) {
+    if (!index->rev_ok) return;
+    GV_MetadataRev *r = metadata_rev_node(index, id, 1);
+    if (r == NULL) return;
+    for (size_t i = 0; i < r->n; i++)
+        if (r->ents[i] == entry) return;
+    if (r->n == r->cap) {
+        size_t cap = r->cap ? r->cap * 2 : 4;
+        GV_MetadataKVEntry **n = (GV_MetadataKVEntry **)gv_realloc(r->ents, cap * sizeof(*n));
+        if (n == NULL) {
+            index->rev_ok = 0;
+            return;
+        }
+        r->ents = n;
+        r->cap = cap;
+    }
+    r->ents[r->n++] = entry;
+}
+
+/** @brief Drop @p entry from the reverse map of @p id. */
+static void metadata_rev_del(GV_MetadataIndex *index, size_t id, GV_MetadataKVEntry *entry) {
+    GV_MetadataRev *r = metadata_rev_node(index, id, 0);
+    if (r == NULL) return;
+    for (size_t i = 0; i < r->n; i++) {
+        if (r->ents[i] != entry) continue;
+        r->ents[i] = r->ents[--r->n];
+        break;
+    }
+    if (r->n != 0) return;
+    GV_MetadataRev **pp = &index->rev_buckets[hash_u64(id, index->rev_bucket_count)];
+    while (*pp != NULL && *pp != r) pp = &(*pp)->next;
+    if (*pp == r) *pp = r->next;
+    index->rev_count--;
+    gv_free(r->ents);
+    gv_free(r);
+}
+
+/** @brief Bitmap iterator that records @p entry under each id. */
+static int metadata_rev_add_id(uint64_t id, void *ctx) {
+    GV_MetadataKVEntry *entry = ((void **)ctx)[0];
+    metadata_rev_add(((void **)ctx)[1], (size_t)id, entry);
     return 0;
 }
 
@@ -415,6 +532,8 @@ static GV_MetadataKVEntry *metadata_index_insert(GV_MetadataIndex *index, const 
     g->rows += (size_t)gv_id_bitmap_cardinality(ids);
     index->total_entries++;
     metadata_num_append(entry);
+    void *ctx[2] = { entry, index };
+    if (index->rev_ok) (void)gv_id_bitmap_iterate(ids, metadata_rev_add_id, ctx);
     return entry;
 }
 
@@ -539,14 +658,17 @@ int metadata_index_add(GV_MetadataIndex *index, const char *key, const char *val
     }
     entry->group->rows++;
     metadata_num_refresh(entry);
+    metadata_rev_add(index, vector_index, entry);
     return 0;
 }
 
 /** @brief Drop @p vector_index from @p entry, and the entry when it was its last id. */
 static void metadata_index_entry_remove(GV_MetadataIndex *index, GV_MetadataKVEntry *entry, size_t vector_index) {
     if (gv_id_bitmap_contains(entry->ids, (uint64_t)vector_index) &&
-        gv_id_bitmap_remove(entry->ids, (uint64_t)vector_index) == 0)
+        gv_id_bitmap_remove(entry->ids, (uint64_t)vector_index) == 0) {
         entry->group->rows--;
+        if (index->rev_ok) metadata_rev_del(index, vector_index, entry);
+    }
     if (gv_id_bitmap_cardinality(entry->ids) == 0) {
         metadata_index_drop_entry(index, entry);
     } else {
@@ -605,9 +727,37 @@ size_t metadata_index_count(const GV_MetadataIndex *index, const char *key, cons
     return entry ? (size_t)gv_id_bitmap_cardinality(entry->ids) : 0;
 }
 
+/** @brief Fill the reverse map from every built entry; 0 or -1. */
+static int metadata_rev_build(GV_MetadataIndex *index) {
+    index->rev_ok = 1;
+    for (size_t i = 0; i < index->key_bucket_count; ++i) {
+        for (GV_MetadataKeyGroup *g = index->key_buckets[i]; g != NULL; g = g->next) {
+            for (GV_MetadataKVEntry *e = g->head; e != NULL; e = e->key_next) {
+                void *ctx[2] = { e, index };
+                if (gv_id_bitmap_iterate(e->ids, metadata_rev_add_id, ctx) != 0 || !index->rev_ok) {
+                    index->rev_ok = 0;
+                    return 0;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int metadata_index_remove_vector(GV_MetadataIndex *index, size_t vector_index) {
     if (index == NULL || metadata_index_build_all(index) != 0) {
         return -1;
+    }
+    if (!index->rev_ok) (void)metadata_rev_build(index);
+    if (index->rev_ok) {
+        GV_MetadataRev *r = metadata_rev_node(index, vector_index, 0);
+        size_t n = r ? r->n : 0;
+        GV_MetadataKVEntry **ents = n ? (GV_MetadataKVEntry **)gv_alloc(n * sizeof(*ents)) : NULL;
+        if (n && ents == NULL) return -1;
+        if (n) memcpy(ents, r->ents, n * sizeof(*ents));
+        for (size_t i = 0; i < n; i++) metadata_index_entry_remove(index, ents[i], vector_index);
+        gv_free(ents);
+        return 0;
     }
     for (size_t i = 0; i < index->key_bucket_count; ++i) {
         GV_MetadataKeyGroup *g = index->key_buckets[i];
@@ -704,9 +854,10 @@ static int metadata_num_collect(const GV_MetadataNum *n, int full_only, GV_IdBit
 /** @brief Group of @p key with its sorted array ready and the sorted records of the interval in [*@p from, *@p to); NULL when absent, *@p rc -1 on OOM. */
 static const GV_MetadataKeyGroup *metadata_num_span(const GV_MetadataIndex *index, const char *key, double lo, double hi,
                                                     int open, size_t *from, size_t *to, int *rc) {
-    GV_MetadataKeyGroup *g = metadata_index_full_group(index, key);
     *rc = 0;
-    if (g == NULL || lo != lo || hi != hi) return NULL;
+    if (lo != lo || hi != hi) return NULL;
+    GV_MetadataKeyGroup *g = metadata_index_full_group(index, key);
+    if (g == NULL) return NULL;
     GV_MetadataIndex *mut = (GV_MetadataIndex *)(uintptr_t)index;
     pthread_mutex_lock(&mut->mu);
     *rc = metadata_nums_ready(g);
@@ -717,9 +868,28 @@ static const GV_MetadataKeyGroup *metadata_num_span(const GV_MetadataIndex *inde
     return g;
 }
 
+/** @brief Add ids of values of @p key whose number is @p x; 0 or -1. */
+static int metadata_num_point(const GV_MetadataIndex *index, const char *key, double x, int open, GV_IdBits *out) {
+    GV_MetadataKeyGroup *g = metadata_index_full_group(index, key);
+    int rc = 0;
+    for (GV_MetadataKVEntry *e = g ? g->head : NULL; e != NULL && rc == 0; e = e->key_next) {
+        if (!e->has_num || e->num != x || ((open & 4) && !e->full_num)) continue;
+        uint64_t only = UINT64_MAX;
+        if (gv_id_bitmap_cardinality(e->ids) == 1) (void)gv_id_bitmap_iterate(e->ids, metadata_only_id, &only);
+        rc = only != UINT64_MAX ? gv_id_bits_add(out, only) : gv_id_bits_or(out, e->ids);
+    }
+    return rc;
+}
+
 int metadata_index_range(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open,
                          GV_IdBits *out) {
     if (index == NULL || key == NULL || out == NULL) return -1;
+    if (lo != lo || hi != hi) return 0;
+    if (lo == hi && open == 0) {
+        GV_MetadataKeyGroup *g = metadata_index_full_group(index, key);
+        if (g == NULL) return 0;
+        if (g->nums == NULL) return metadata_num_point(index, key, lo, open, out);
+    }
     size_t from, to;
     int rc;
     const GV_MetadataKeyGroup *g = metadata_num_span(index, key, lo, hi, open, &from, &to, &rc);
@@ -734,7 +904,16 @@ int metadata_index_range(const GV_MetadataIndex *index, const char *key, double 
 }
 
 size_t metadata_index_range_values(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open) {
-    if (index == NULL || key == NULL) return 0;
+    if (index == NULL || key == NULL || lo != lo || hi != hi) return 0;
+    if (lo == hi && open == 0) {
+        GV_MetadataKeyGroup *g = metadata_index_full_group(index, key);
+        size_t n = 0;
+        if (g != NULL && g->nums == NULL) {
+            for (GV_MetadataKVEntry *e = g->head; e != NULL; e = e->key_next)
+                n += e->has_num && e->num == lo && (!(open & 4) || e->full_num);
+            return n;
+        }
+    }
     size_t from, to;
     int rc;
     const GV_MetadataKeyGroup *g = metadata_num_span(index, key, lo, hi, open, &from, &to, &rc);
@@ -911,6 +1090,7 @@ GV_MetadataIndex *metadata_index_map(GV_PageFile *pf, uint32_t first_id) {
         return NULL;
     }
     index->base = base;
+    index->rev_ok = 0;
     base->pf = gv_pf_ref(pf);
     base->blob = sec[0];
     base->keys = sec[1];
