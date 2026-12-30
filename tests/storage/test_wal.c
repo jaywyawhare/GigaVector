@@ -700,6 +700,42 @@ static int write_n_inserts(const char *path, int n) {
     return 0;
 }
 
+/** @brief Write @p n inserts whose first and last records stay put and whose middle records use @p middle_base. */
+static int write_n_middle_tags(const char *path, int n, int middle_base) {
+    GV_WAL *wal;
+    remove(path);
+    wal = wal_open(path, 2, GV_INDEX_TYPE_KDTREE);
+    if (wal == NULL) return -1;
+    for (int i = 0; i < n; i++) {
+        int tag = (i == 0 || i == n - 1) ? i : middle_base + i;
+        float v[2] = {(float)tag, (float)i};
+        if (wal_append_insert(wal, v, 2, NULL, NULL) != 0) {
+            wal_close(wal);
+            return -1;
+        }
+    }
+    wal_close(wal);
+    return 0;
+}
+
+/** @brief Write four inserts whose middle metadata lengths are @p a and @p b. */
+static int write_middle_meta(const char *path, const char *a, const char *b) {
+    GV_WAL *wal;
+    float v[2] = {1.0f, 2.0f};
+    remove(path);
+    wal = wal_open(path, 2, GV_INDEX_TYPE_KDTREE);
+    if (wal == NULL) return -1;
+    if (wal_append_insert(wal, v, 2, NULL, NULL) != 0 ||
+        wal_append_insert(wal, v, 2, "k", a) != 0 ||
+        wal_append_insert(wal, v, 2, "k", b) != 0 ||
+        wal_append_insert(wal, v, 2, NULL, NULL) != 0) {
+        wal_close(wal);
+        return -1;
+    }
+    wal_close(wal);
+    return 0;
+}
+
 /** @brief Replace the bytes of @p dst with those of @p src without changing the inode. */
 static int overwrite_inplace(const char *dst, const char *src) {
     FILE *in = fopen(src, "rb");
@@ -767,6 +803,106 @@ static int test_wal_closed_overwrite_mtime(void) {
     remove(other);
     return 0;
 }
+
+/** @brief Restore @p before's timestamps on @p path after an in-place rewrite. */
+static int restore_mtime(const char *path, const struct stat *before) {
+    struct timespec ts[2];
+#if defined(__APPLE__)
+    ts[0] = before->st_atimespec;
+    ts[1] = before->st_mtimespec;
+#else
+    ts[0] = before->st_atim;
+    ts[1] = before->st_mtim;
+#endif
+    return utimensat(AT_FDCWD, path, ts, 0);
+}
+
+/** @brief Closed-WAL cache follows a same-count middle rewrite that keeps size, inode and mtime. */
+static int test_wal_closed_middle_rewrite(void) {
+    char p[256], other[280];
+    struct stat before, after;
+    uint8_t type = 0, *rec = NULL, *want = NULL;
+    size_t len = 0, want_len = 0;
+
+    if (gv_test_make_temp_path(p, sizeof(p), "gv_wal_middle", ".wal") != 0) return 0;
+    snprintf(other, sizeof(other), "%s.b", p);
+    ASSERT(write_n_middle_tags(other, 8, 80) == 0, "write the replacement 8-record log");
+    ASSERT(wal_read_entry_at(other, 3, &type, &want, &want_len) == 0, "save replacement entry 3");
+
+    ASSERT(write_n_middle_tags(p, 8, 10) == 0, "write a closed 8-record log");
+    ASSERT(stat(p, &before) == 0, "stat the 8-record log");
+    ASSERT(wal_count_entries(p) == 8, "count the 8-record log");
+    ASSERT(wal_read_entry_at(p, 0, &type, &rec, &len) == 0, "read entry 0 to prime the closed cache");
+    gv_free(rec);
+    rec = NULL;
+    ASSERT(wal_read_entry_at(p, 3, &type, &rec, &len) == 0, "read entry 3 to prime the closed cache");
+    ASSERT(len != want_len || memcmp(rec, want, len) != 0, "primed middle record differs from the replacement");
+    gv_free(rec);
+    rec = NULL;
+    ASSERT(wal_read_entry_at(p, 7, &type, &rec, &len) == 0, "read entry 7 to prime the closed cache");
+    gv_free(rec);
+
+    ASSERT(overwrite_inplace(p, other) == 0, "overwrite the 8-record path in place");
+    ASSERT(restore_mtime(p, &before) == 0, "restore the original mtime");
+    ASSERT(stat(p, &after) == 0, "stat the rewritten log");
+    ASSERT(before.st_ino == after.st_ino && before.st_size == after.st_size, "inode and size stay the same");
+    ASSERT(wal_count_entries(p) == 8, "count stays 8 after the middle rewrite");
+    rec = NULL;
+    len = 0;
+    ASSERT(wal_read_entry_at(p, 3, &type, &rec, &len) == 0, "entry 3 of the rewritten log reads");
+    ASSERT(len == want_len && memcmp(rec, want, len) == 0, "entry 3 matches the replacement middle record");
+    gv_free(rec);
+    gv_free(want);
+    remove(p);
+    remove(other);
+    return 0;
+}
+
+/** @brief Closed-WAL cache rebuilds when middle lengths change but first, last and last offset stay put. */
+static int test_wal_closed_middle_length_rewrite(void) {
+    char p[256], other[280];
+    struct stat before, after;
+    uint8_t type = 0, *rec = NULL, *want = NULL, *first = NULL, *last = NULL;
+    size_t len = 0, want_len = 0, first_len = 0, last_len = 0;
+
+    if (gv_test_make_temp_path(p, sizeof(p), "gv_wal_midlen", ".wal") != 0) return 0;
+    snprintf(other, sizeof(other), "%s.b", p);
+    ASSERT(write_middle_meta(other, "aaaaaaaa", "bb") == 0, "write the length-changed replacement log");
+    ASSERT(wal_read_entry_at(other, 1, &type, &want, &want_len) == 0, "save replacement entry 1");
+
+    ASSERT(write_middle_meta(p, "aa", "bbbbbbbb") == 0, "write a closed log with swapped middle lengths");
+    ASSERT(stat(p, &before) == 0, "stat the original log");
+    ASSERT(wal_read_entry_at(p, 0, &type, &first, &first_len) == 0, "read first record");
+    ASSERT(wal_read_entry_at(p, 1, &type, &rec, &len) == 0, "read middle record");
+    gv_free(rec);
+    rec = NULL;
+    ASSERT(wal_read_entry_at(p, 3, &type, &last, &last_len) == 0, "read last record");
+
+    ASSERT(overwrite_inplace(p, other) == 0, "overwrite the path in place");
+    ASSERT(restore_mtime(p, &before) == 0, "restore the original mtime");
+    ASSERT(stat(p, &after) == 0, "stat the rewritten log");
+    ASSERT(before.st_ino == after.st_ino && before.st_size == after.st_size, "inode and size stay the same");
+    ASSERT(wal_count_entries(p) == 4, "count stays 4 after the length rewrite");
+    rec = NULL;
+    len = 0;
+    ASSERT(wal_read_entry_at(p, 0, &type, &rec, &len) == 0, "first record still reads");
+    ASSERT(len == first_len && memcmp(rec, first, len) == 0, "first record is unchanged");
+    gv_free(rec);
+    rec = NULL;
+    ASSERT(wal_read_entry_at(p, 1, &type, &rec, &len) == 0, "middle record reads after the length rewrite");
+    ASSERT(len == want_len && memcmp(rec, want, len) == 0, "middle record matches the replacement");
+    gv_free(rec);
+    rec = NULL;
+    ASSERT(wal_read_entry_at(p, 3, &type, &rec, &len) == 0, "last record still reads");
+    ASSERT(len == last_len && memcmp(rec, last, len) == 0, "last record is unchanged");
+    gv_free(rec);
+    gv_free(want);
+    gv_free(first);
+    gv_free(last);
+    remove(p);
+    remove(other);
+    return 0;
+}
 #endif
 
 int main(void) {
@@ -794,6 +930,8 @@ int main(void) {
 #ifndef _WIN32
     rc |= test_wal_prealloc_recovery();
     rc |= test_wal_closed_overwrite_mtime();
+    rc |= test_wal_closed_middle_rewrite();
+    rc |= test_wal_closed_middle_length_rewrite();
 #endif
     return rc;
 }
