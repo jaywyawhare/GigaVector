@@ -805,6 +805,34 @@ static int cg_scope_ids(const GV_KnowledgeGraph *kg, const char *user_id, const 
     return 0;
 }
 
+/** @brief Whether scoring the scoped set beats the global top-k path. */
+static int cg_scope_fast(const GV_KnowledgeGraph *kg, const char *user_id, const char *agent_id,
+                         const char *run_id) {
+    const char *vals[3] = { user_id, agent_id, run_id };
+    const char *keys[3] = { CG_PROP_USER, CG_PROP_AGENT, CG_PROP_RUN };
+    long best = -1;
+    kg_lock_read(kg);
+    size_t nemb = kg->embedding_count;
+    for (int i = 0; i < 3; i++) {
+        if (vals[i] == NULL) continue;
+        long c = kg_prop_index_count_locked(kg, keys[i], vals[i]);
+        if (c < 0) {
+            kg_unlock_read(kg);
+            return 0;
+        }
+        if (best < 0 || c < best) best = c;
+    }
+    kg_unlock_read(kg);
+    return best >= 0 && (best <= 256 || (nemb > 0 && (size_t)best * 8 <= nemb));
+}
+
+/** @brief Nonzero when two ranked scoped scores are equal, so tie order must follow the global ranker. */
+static int cg_scores_tied(const CG_Scored *scored, size_t n) {
+    for (size_t i = 1; i < n; i++)
+        if (scored[i].similarity == scored[i - 1].similarity) return 1;
+    return 0;
+}
+
 /** @brief Rank scoped entities by cosine similarity to @p query; 0, or -1 on error or a missing index. */
 static int cg_rank_scoped(const GV_KnowledgeGraph *kg, const float *query, size_t dim,
                           const char *user_id, const char *agent_id, const char *run_id,
@@ -905,12 +933,14 @@ int context_graph_search(GV_ContextGraph *graph,
     size_t count = 0;
     int rc = 0;
     int scoped = 0;
-    if (user_id != NULL || agent_id != NULL || run_id != NULL) {
+    if ((user_id != NULL || agent_id != NULL || run_id != NULL) &&
+        cg_scope_fast(graph->kg, user_id, agent_id, run_id)) {
         CG_Scored *ranked = NULL;
         size_t ranked_count = 0;
         int more = 0;
         if (cg_rank_scoped(graph->kg, query_embedding, embedding_dim, user_id, agent_id, run_id,
-                           &ranked, &ranked_count) == 0) {
+                           &ranked, &ranked_count) == 0 &&
+            !cg_scores_tied(ranked, ranked_count)) {
             count = cg_emit_ranked(graph, ranked, ranked_count, user_id, agent_id, run_id,
                                    results, max_results, &hops, &more);
             (void)more;

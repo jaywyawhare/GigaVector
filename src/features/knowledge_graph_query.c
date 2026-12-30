@@ -326,21 +326,65 @@ static int kg_filter_ids(const GV_KnowledgeGraph *kg, const KG_HitFilter *f, uin
     return 0;
 }
 
-/** @brief Score embeddings of @p ids that pass @p f; caller holds the KG read lock. */
-static int kg_score_ids(const GV_KnowledgeGraph *kg, const float *query, size_t dim, size_t k,
-                        const uint64_t *ids, size_t n, const KG_HitFilter *f, GV_KGSearchResult *results) {
-    KG_ScorePair *pairs = n ? (KG_ScorePair *)gv_alloc(n * sizeof(KG_ScorePair)) : NULL;
-    if (n && !pairs) return -1;
-    size_t kept = 0;
+typedef struct {
+    uint64_t id;
+    size_t   slot;
+} KG_EmbId;
+
+static int kg_emb_id_cmp(const void *a, const void *b) {
+    size_t x = ((const KG_EmbId *)a)->slot, y = ((const KG_EmbId *)b)->slot;
+    return (x > y) - (x < y);
+}
+
+static int kg_score_cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+/** @brief Reorder @p ids into embedding-slot order so filtered ties match a full scan. */
+static int kg_sort_ids_emb(const GV_KnowledgeGraph *kg, uint64_t *ids, size_t n) {
+    if (n < 2) return 0;
+    KG_EmbId *tmp = (KG_EmbId *)gv_alloc(n * sizeof(*tmp));
+    if (!tmp) return -1;
+    for (size_t i = 0; i < n; i++) {
+        const KG_EntityExt *x = kg_entity_ext(kg, ids[i]);
+        tmp[i].id = ids[i];
+        tmp[i].slot = x && x->emb_slot_plus1 ? x->emb_slot_plus1 - 1 : SIZE_MAX;
+    }
+    qsort(tmp, n, sizeof(*tmp), kg_emb_id_cmp);
+    for (size_t i = 0; i < n; i++) ids[i] = tmp[i].id;
+    gv_free(tmp);
+    return 0;
+}
+
+/** @brief Nonzero when two of @p pairs share a score. */
+static int kg_pairs_tied(const KG_ScorePair *pairs, size_t n) {
+    if (n < 2) return 0;
+    float *scores = (float *)gv_alloc(n * sizeof(float));
+    if (!scores) return 1;
+    for (size_t i = 0; i < n; i++) scores[i] = pairs[i].score;
+    qsort(scores, n, sizeof(float), kg_score_cmp_float);
+    int tied = 0;
+    for (size_t i = 1; i < n && !tied; i++) tied = scores[i] == scores[i - 1];
+    gv_free(scores);
+    return tied;
+}
+
+/** @brief Score embeddings of @p ids that pass @p f into *@p pairs; caller holds the KG read lock and frees *@p pairs. */
+static int kg_score_ids(const GV_KnowledgeGraph *kg, const float *query, size_t dim,
+                        const uint64_t *ids, size_t n, const KG_HitFilter *f,
+                        KG_ScorePair **pairs, size_t *kept) {
+    *pairs = n ? (KG_ScorePair *)gv_alloc(n * sizeof(KG_ScorePair)) : NULL;
+    *kept = 0;
+    if (n && !*pairs) return -1;
     for (size_t i = 0; i < n; i++) {
         const KG_EntityExt *x = kg_entity_ext(kg, ids[i]);
         if (!x || !x->emb_slot_plus1 || !kg_hit_filter_ok(kg, x, f)) continue;
-        pairs[kept].id = x->view.entity_id;
-        pairs[kept++].score = cosine_similarity(query, x->view.embedding, dim);
+        (*pairs)[*kept].id = x->view.entity_id;
+        (*pairs)[*kept].score = cosine_similarity(query, x->view.embedding, dim);
+        (*kept)++;
     }
-    int rc = kg_emit_results(kg, pairs, kept, k, results);
-    gv_free(pairs);
-    return rc;
+    return 0;
 }
 
 /** @brief Top-@p k entities by cosine similarity among those passing @p f (NULL for all). */
@@ -361,7 +405,13 @@ static int kg_search_embedded(const GV_KnowledgeGraph *kg, const float *query_em
         int got = try ? kg_filter_ids(kg, f, &ids, &n) : -1;
         int scan = got == 0 && (vdb ? kg_filter_scan_wins(n, kg->embedding_count, k)
                                     : (n * 2 <= kg->embedding_count || n <= KG_FILTER_SCAN));
-        int rc = scan ? kg_score_ids(kg, query_embedding, dimension, k, ids, n, f, results) : 1;
+        KG_ScorePair *pairs = NULL;
+        size_t kept = 0;
+        if (scan && kg_sort_ids_emb(kg, ids, n) != 0) scan = 0;
+        if (scan && kg_score_ids(kg, query_embedding, dimension, ids, n, f, &pairs, &kept) != 0) scan = 0;
+        if (scan && vdb && kg_pairs_tied(pairs, kept)) scan = 0;
+        int rc = scan ? kg_emit_results(kg, pairs, kept, k, results) : 1;
+        gv_free(pairs);
         KG_RDUNLOCK(kg);
         gv_free(ids);
         if (scan) return rc;
@@ -460,6 +510,7 @@ uint64_t kg_resolve_entity_id(GV_KnowledgeGraph *kg, const char *name,
         dimension == kg->config.embedding_dimension) {
         float best_sim = 0.0f;
         uint64_t best_id = 0;
+        size_t best_slot = SIZE_MAX;
         size_t typed = kg_type_count_locked(kg, type);
         uint64_t *ids = typed && typed <= kg->embedding_count ? (uint64_t *)gv_alloc(typed * sizeof(uint64_t)) : NULL;
         if (ids) {
@@ -468,9 +519,11 @@ uint64_t kg_resolve_entity_id(GV_KnowledgeGraph *kg, const char *name,
                 KG_EntityExt *x = kg_entity_ext(kg, ids[i]);
                 if (!x || !x->emb_slot_plus1) continue;
                 float sim = cosine_similarity(embedding, x->view.embedding, dimension);
-                if (sim > best_sim) {
+                size_t slot = x->emb_slot_plus1 - 1;
+                if (sim > best_sim || (sim == best_sim && slot < best_slot)) {
                     best_sim = sim;
                     best_id = x->view.entity_id;
+                    best_slot = slot;
                 }
             }
             gv_free(ids);
