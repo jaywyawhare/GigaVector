@@ -540,22 +540,75 @@ static int chunk_or_into(GV_IdChunk *dst, const GV_IdChunk *src)
     return 0;
 }
 
+/** @brief Free src-only copies in @p out[0..filled) after a failed merge; dst chunks stay owned by @p dst. */
+static void or_merge_discard(GV_IdChunk *out, size_t filled,
+                             const GV_IdBitmap *dst, const GV_IdBitmap *src)
+{
+    size_t i = 0, j = 0;
+    for (size_t k = 0; k < filled; k++) {
+        int take_dst = i < dst->nchunks && (j == src->nchunks || dst->chunks[i].key <= src->chunks[j].key);
+        int take_src = j < src->nchunks && (i == dst->nchunks || src->chunks[j].key <= dst->chunks[i].key);
+        if (take_dst && take_src) {
+            i++;
+            j++;
+        } else if (take_dst) {
+            i++;
+        } else {
+            chunk_fini(&out[k]);
+            j++;
+        }
+    }
+}
+
 int gv_id_bitmap_or_into(GV_IdBitmap *dst, const GV_IdBitmap *src)
 {
     if (!dst) return -1;
     if (!src || src->nchunks == 0) return 0;
-    for (size_t i = 0; i < src->nchunks; i++) {
-        const GV_IdChunk *s = &src->chunks[i];
-        int found = 0;
-        size_t idx = chunk_search(dst, s->key, &found);
-        if (!found) {
-            if (chunk_insert_empty(dst, idx, s->key) != 0) return -1;
-        }
-        if (chunk_or_into(&dst->chunks[idx], s) != 0) {
-            if (!found && dst->chunks[idx].card == 0) chunk_remove_at(dst, idx);
-            return -1;
+
+    size_t cap = dst->nchunks + src->nchunks;
+    GV_IdChunk *out = (GV_IdChunk *)gv_alloc(cap * sizeof(*out));
+    if (!out) return -1;
+
+    size_t i = 0, j = 0, k = 0;
+    while (i < dst->nchunks && j < src->nchunks) {
+        uint64_t kd = dst->chunks[i].key, ks = src->chunks[j].key;
+        if (kd < ks) {
+            out[k++] = dst->chunks[i++];
+        } else if (ks < kd) {
+            if (chunk_copy(&out[k], &src->chunks[j]) != 0) {
+                chunk_fini(&out[k]);
+                or_merge_discard(out, k, dst, src);
+                gv_free(out);
+                return -1;
+            }
+            k++;
+            j++;
+        } else {
+            if (chunk_or_into(&dst->chunks[i], &src->chunks[j]) != 0) {
+                or_merge_discard(out, k, dst, src);
+                gv_free(out);
+                return -1;
+            }
+            out[k++] = dst->chunks[i++];
+            j++;
         }
     }
+    while (i < dst->nchunks) out[k++] = dst->chunks[i++];
+    while (j < src->nchunks) {
+        if (chunk_copy(&out[k], &src->chunks[j]) != 0) {
+            chunk_fini(&out[k]);
+            or_merge_discard(out, k, dst, src);
+            gv_free(out);
+            return -1;
+        }
+        k++;
+        j++;
+    }
+
+    gv_free(dst->chunks);
+    dst->chunks = out;
+    dst->nchunks = k;
+    dst->cap = cap;
     return 0;
 }
 

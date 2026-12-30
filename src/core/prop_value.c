@@ -8,6 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const char gv_hex_chars[] = "0123456789abcdef";
+
+static const uint8_t gv_hex_lut[256] = {
+    ['0'] = 1, ['1'] = 2, ['2'] = 3, ['3'] = 4, ['4'] = 5,
+    ['5'] = 6, ['6'] = 7, ['7'] = 8, ['8'] = 9, ['9'] = 10,
+    ['a'] = 11, ['b'] = 12, ['c'] = 13, ['d'] = 14, ['e'] = 15, ['f'] = 16,
+    ['A'] = 11, ['B'] = 12, ['C'] = 13, ['D'] = 14, ['E'] = 15, ['F'] = 16,
+};
+
 GV_PropValue gv_prop_string(const char *s)
 {
     GV_PropValue v;
@@ -161,8 +170,11 @@ char *gv_prop_to_string(GV_PropValue v)
         char *hex = (char *)gv_alloc(hex_len);
         if (!hex) return NULL;
         for (size_t i = 0; i < v.as.blob.len; i++) {
-            snprintf(hex + i * 2, 3, "%02x", v.as.blob.data[i]);
+            uint8_t b = v.as.blob.data[i];
+            hex[i * 2] = gv_hex_chars[b >> 4];
+            hex[i * 2 + 1] = gv_hex_chars[b & 0x0f];
         }
+        hex[v.as.blob.len * 2] = '\0';
         return hex;
     }
     default:
@@ -207,16 +219,18 @@ GV_PropValue gv_prop_parse(const char *raw, GV_PropType hint)
         uint8_t *data = (uint8_t *)gv_alloc(byte_count);
         if (!data) return gv_prop_null();
         for (size_t i = 0; i < byte_count; i++) {
-            unsigned int byte_val = 0;
-            /* NOLINTNEXTLINE(cert-err34-c): return value is validated (!= 1). */
-            if (sscanf(raw + i * 2, "%2x", &byte_val) != 1) {
+            uint8_t hi = gv_hex_lut[(unsigned char)raw[i * 2]];
+            uint8_t lo = gv_hex_lut[(unsigned char)raw[i * 2 + 1]];
+            if (hi == 0 || lo == 0) {
                 gv_free(data);
                 return gv_prop_null();
             }
-            data[i] = (uint8_t)byte_val;
+            data[i] = (uint8_t)(((hi - 1) << 4) | (lo - 1));
         }
-        GV_PropValue pv = gv_prop_blob(data, byte_count);
-        gv_free(data);
+        GV_PropValue pv;
+        pv.type = GV_PROP_BLOB;
+        pv.as.blob.data = data;
+        pv.as.blob.len = byte_count;
         return pv;
     }
     case GV_PROP_NULL:
