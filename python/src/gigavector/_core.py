@@ -1462,14 +1462,10 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
             for i in range(n)
         ]
 
-    def get(self, key: str | int) -> Record | None:
-        """Read one row by string id or slot; None when there is no such live row.
-
-        Raises:
-            GigaVectorError: If the index type keeps no rows to read back (IVFPQ, IVFFLAT, IVFSQ8,
-                IVFTURBOQUANT, PQ and SPARSE).
-        """
-        out = ffi.new("float[]", self.dimension)
+    def _copy_row(self, key: str | int, out: CData | None = None) -> tuple[CData, dict[str, str], int] | None:
+        """Copy one live row into ``out`` (allocated when omitted); None when the row is absent."""
+        if out is None:
+            out = ffi.new("float[]", self.dimension)
         meta = ffi.new("GV_Metadata **")
         slot = ffi.new("size_t *", key if isinstance(key, int) else 0)
         if isinstance(key, int):
@@ -1489,8 +1485,21 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
             metadata = _metadata_to_dict(meta[0])
         finally:
             lib.metadata_free(meta[0])
+        return out, metadata, int(slot[0])
+
+    def get(self, key: str | int) -> Record | None:
+        """Read one row by string id or slot; None when there is no such live row.
+
+        Raises:
+            GigaVectorError: If the index type keeps no rows to read back (IVFPQ, IVFFLAT, IVFSQ8,
+                IVFTURBOQUANT, PQ and SPARSE).
+        """
+        row = self._copy_row(key)
+        if row is None:
+            return None
+        out, metadata, index = row
         return Record(id=metadata.get(_ID_KEY), vector=ffi.unpack(out, self.dimension), metadata=metadata,
-                      index=int(slot[0]))
+                      index=index)
 
     def replace_rows(self, source: Database) -> int:
         """Replace every row with the live rows of ``source``: vectors, ids and metadata.
@@ -1650,12 +1659,19 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
     def _text_hits(self, search: Callable[[], list[tuple]]) -> list[TextHit]:
         """Run ``search`` and read its rows, again when a compaction renumbered them in between."""
         lib.gv_last_error_clear()
+        out = ffi.new("float[]", self.dimension)
+        rows: list[tuple] = []
         for _ in range(8):
             epoch = lib.db_compaction_epoch(self._db)
-            rows = [(self.get(hit[0]), hit) for hit in search()]
+            rows = []
+            for hit in search():
+                copied = self._copy_row(hit[0], out)
+                if copied is not None:
+                    rows.append((copied[1], hit))
             if lib.db_compaction_epoch(self._db) == epoch:
                 break
-        return [TextHit(hit[0], row.id, hit[1], row.metadata, hit[2], hit[3]) for row, hit in rows if row is not None]
+        return [TextHit(hit[0], metadata.get(_ID_KEY), hit[1], metadata, hit[2], hit[3])
+                for metadata, hit in rows]
 
     def highlight(self, key: str | int, query: str, *, pre_tag: str = "<em>", post_tag: str = "</em>",
                   max_length: int = 160, escape_html: bool = False, prefix: str = "off",
@@ -2937,7 +2953,7 @@ class MemoryLayer(_Closeable, handle="_layer", free="gv_memory_layer_destroy"):
                     f"Embedding dimension {len(embedding)} does not match "
                     f"database dimension {self._db.dimension}"
                 )
-            c_embedding = ffi.new("float[]", list(embedding))
+            c_embedding = _as_float_buffer(embedding)
         keep: list = []
         c_meta = _create_c_metadata(metadata, keep) if metadata else ffi.NULL
         result = lib.gv_memory_update(
@@ -4549,7 +4565,7 @@ class Namespace(_Closeable, handle="_ns", free="gv_namespace_release"):
     def add_vector(self, data: Sequence[float], metadata: dict[str, str] | None = None) -> None:
         if len(data) != self._dimension:
             raise ValueError(f"Expected dimension {self._dimension}, got {len(data)}")
-        vec_buf = ffi.new("float[]", list(data))
+        vec_buf = _as_float_buffer(data)
         if metadata:
             _ka: list = []
             n = len(metadata)
@@ -6295,7 +6311,7 @@ class RemoteShardClient:
             raise ValueError(
                 f"query dimension {len(query_embedding)} != shard dimension {self.dimension}",
             )
-        c_query = ffi.new("float[]", list(query_embedding))
+        c_query = _as_float_buffer(query_embedding)
         resp = ffi.new("GV_GrpcSearchResponse *")
         rc = lib.gv_grpc_client_search(
             self.host.encode(),
@@ -7168,7 +7184,7 @@ def mmr_rerank(
     q = _as_float_buffer(query)
     cands = _float_rows(candidates, dim)
     c_idx = ffi.new("size_t[]", list(candidate_indices))
-    c_dist = ffi.new("float[]", list(candidate_distances))
+    c_dist = _as_float_buffer(candidate_distances)
     c_cfg = ffi.new("GV_MMRConfig *")
     lib.gv_mmr_config_init(c_cfg)
     if config:
@@ -7268,7 +7284,7 @@ class QuantCodebook(_Closeable, handle="_cb", free="gv_quant_codebook_destroy"):
 
     def encode(self, vector: Sequence[float]) -> bytes:
         dim = len(vector)
-        c_vec = ffi.new("float[]", list(vector))
+        c_vec = _as_float_buffer(vector)
         code_sz = lib.gv_quant_code_size(self._cb, dim)
         codes = ffi.new("uint8_t[]", code_sz)
         if lib.gv_quant_encode(self._cb, c_vec, dim, codes) != 0:
@@ -8107,7 +8123,7 @@ class CondManager(_Closeable, handle="_mgr", free="gv_cond_destroy"):
                 raise RuntimeError("Failed to create conditional manager")
 
     def update_vector(self, index: int, new_data: Sequence[float], conditions: Sequence[Condition]) -> ConditionalResult:
-        c_data = ffi.new("float[]", list(new_data))
+        c_data = _as_float_buffer(new_data)
         keep: list = []
         c_conds = _conditions(conditions, keep)
         return ConditionalResult(lib.gv_cond_update_vector(self._mgr, index, c_data, len(new_data), c_conds, len(conditions)))
@@ -8126,7 +8142,7 @@ class CondManager(_Closeable, handle="_mgr", free="gv_cond_destroy"):
         return lib.gv_cond_get_version(self._mgr, index)
 
     def migrate_embedding(self, index: int, new_embedding: Sequence[float], expected_version: int) -> ConditionalResult:
-        c_data = ffi.new("float[]", list(new_embedding))
+        c_data = _as_float_buffer(new_embedding)
         return ConditionalResult(lib.gv_cond_migrate_embedding(self._mgr, index, c_data, len(new_embedding), expected_version))
 
 
@@ -8160,17 +8176,17 @@ class TimeTravelManager(_Closeable, handle="_mgr", free="gv_tt_destroy"):
             raise RuntimeError("Failed to create time-travel manager")
 
     def record_insert(self, index: int, vector: Sequence[float]) -> int:
-        c_vec = ffi.new("float[]", list(vector))
+        c_vec = _as_float_buffer(vector)
         return lib.gv_tt_record_insert(self._mgr, index, c_vec, len(vector))
 
     def record_update(self, index: int, old_vector: Sequence[float], new_vector: Sequence[float]) -> int:
         _check_dim(new_vector, len(old_vector))
-        c_old = ffi.new("float[]", list(old_vector))
-        c_new = ffi.new("float[]", list(new_vector))
+        c_old = _as_float_buffer(old_vector)
+        c_new = _as_float_buffer(new_vector)
         return lib.gv_tt_record_update(self._mgr, index, c_old, c_new, len(old_vector))
 
     def record_delete(self, index: int, vector: Sequence[float]) -> int:
-        c_vec = ffi.new("float[]", list(vector))
+        c_vec = _as_float_buffer(vector)
         return lib.gv_tt_record_delete(self._mgr, index, c_vec, len(vector))
 
     def query_at_version(self, version_id: int, index: int, dimension: int) -> list[float] | None:
@@ -9998,6 +10014,9 @@ class MemoryStore:
         self._bm25 = bm25
         self._config = config or MemoryStoreConfig()
         self._context_vectors: dict[int, list[float]] = {}
+        self._context_ids: list[int] = []
+        self._context_rows: list[list[float]] = []
+        self._context_norms: list[float] = []
         self._metadata: dict[int, dict[str, str]] = {}
         self._next_id = 0
 
@@ -10021,7 +10040,12 @@ class MemoryStore:
         meta["_memory_id"] = str(record_id)
         self._db.add_vector(list(content_vector), metadata=meta)
         if context_vector is not None:
-            self._context_vectors[record_id] = list(context_vector)
+            import math
+            row = list(context_vector)
+            self._context_vectors[record_id] = row
+            self._context_ids.append(record_id)
+            self._context_rows.append(row)
+            self._context_norms.append(math.sqrt(sum(x * x for x in row)) or 1.0)
         if sparse_text and self._bm25:
             self._bm25.add_document(record_id, sparse_text)
         self._metadata[record_id] = meta
@@ -10049,13 +10073,12 @@ class MemoryStore:
 
         context_ranks: dict[int, int] = {}
         context_scores: dict[int, float] = {}
-        if self._context_vectors:
+        if self._context_rows:
             import math
             q = list(query_vector)
             q_norm = math.sqrt(sum(x * x for x in q)) or 1.0
-            scored = []
-            for mid, cvec in self._context_vectors.items():
-                c_norm = math.sqrt(sum(x * x for x in cvec)) or 1.0
+            scored: list[tuple[int, float]] = []
+            for mid, cvec, c_norm in zip(self._context_ids, self._context_rows, self._context_norms):
                 sim = sum(a * b for a, b in zip(q, cvec)) / (q_norm * c_norm)
                 scored.append((mid, 1.0 - sim))
             scored.sort(key=lambda x: x[1])
@@ -10311,7 +10334,7 @@ class PostingCatalog(_Closeable, handle="_cat", free="gv_posting_catalog_close")
     ) -> None:
         _ka: list = []
         dim = len(data)
-        arr = ffi.new("float[]", list(data))
+        arr = _as_float_buffer(data)
         _ka.append(arr)
         entry = ffi.new("GV_PostingWriteEntry *")
         entry.vector_id = vector_id
@@ -10345,7 +10368,7 @@ class PostingCatalog(_Closeable, handle="_cat", free="gv_posting_catalog_close")
         if payload_type == PostingPayloadType.PQ:
             if not pq_codebook or pq_m <= 0:
                 raise ValueError("PQ append requires pq_m and pq_codebook")
-            cb = ffi.new("float[]", list(pq_codebook))
+            cb = _as_float_buffer(pq_codebook)
             _ka.append(cb)
             params.pq_codebook = cb
             if codes is None:

@@ -8,6 +8,7 @@
 #include "multimodal/multivec.h"
 #include "search/distance.h"
 #include "core/heap.h"
+#include "core/id_map.h"
 #include "core/utils.h"
 
 /**
@@ -30,6 +31,7 @@ typedef struct {
     size_t             doc_count;
     size_t             doc_capacity;
     size_t             total_chunks;
+    GV_IdMap           ids;
 } GV_MultiVecIndex;
 
 typedef struct {
@@ -78,6 +80,7 @@ void multivec_destroy(void *index) {
         gv_free(idx->docs[i].chunks);
     }
     gv_free(idx->docs);
+    gv_id_map_free(&idx->ids);
     gv_free(idx);
 }
 
@@ -91,11 +94,7 @@ int multivec_add_document(void *index, uint64_t doc_id,
     if (dimension != idx->dimension) return -1;
     if (num_chunks > idx->config.max_chunks_per_doc) return -1;
 
-    for (size_t i = 0; i < idx->doc_count; i++) {
-        if (!idx->docs[i].deleted && idx->docs[i].doc_id == doc_id) {
-            return -1;
-        }
-    }
+    if (gv_id_map_get(&idx->ids, doc_id) != GV_ID_MAP_NONE) return -1;
 
     if (idx->doc_count >= idx->doc_capacity) {
         size_t new_cap = idx->doc_capacity * 2;
@@ -117,6 +116,12 @@ int multivec_add_document(void *index, uint64_t doc_id,
     entry->num_chunks = num_chunks;
     entry->deleted    = 0;
 
+    if (gv_id_map_put(&idx->ids, doc_id, idx->doc_count) != 0) {
+        gv_free(chunk_copy);
+        entry->chunks = NULL;
+        return -1;
+    }
+
     idx->doc_count++;
     idx->total_chunks += num_chunks;
 
@@ -134,6 +139,7 @@ int multivec_delete_document(void *index, uint64_t doc_id) {
             gv_free(idx->docs[i].chunks);
             idx->docs[i].chunks = NULL;
             idx->docs[i].num_chunks = 0;
+            gv_id_map_remove(&idx->ids, doc_id);
             return 0;
         }
     }
