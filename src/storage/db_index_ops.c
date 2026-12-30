@@ -442,6 +442,16 @@ static void db_scan_task(void *ctx, size_t t) {
     if (nb > 0) db_scan_block(sc, t, rows, row_ids, nb);
 }
 
+/** @brief Pool lanes for an exact scan whose heaps hold @p depth hits. */
+static size_t db_scan_lanes(size_t depth) {
+    size_t heaps = GV_SCAN_HEAP_BYTES / sizeof(DbScanItem) / (depth ? depth : 1);
+    long ncpu = gv_get_cpu_count();
+    size_t lanes = ncpu > 0 ? (size_t)ncpu * 4 : 4;
+    if (heaps == 0) heaps = 1;
+    if (lanes > heaps) lanes = heaps;
+    return lanes ? lanes : 1;
+}
+
 /** @brief Merge the task heaps of query @p i and write its hits to @p out, nearest first; returns their count. */
 static int db_scan_emit(const DbScan *sc, size_t ntasks, size_t i, GV_SearchResult *out) {
     DbScanItem *heap = sc->heaps + i * sc->cap;
@@ -615,7 +625,7 @@ static int db_exec_locked(const GV_Database *db, const float *query, size_t cap,
     }
     int n = 0;
     if (!db_plan_brute(&p, cap)) n = db_ann_collect(&p, query, cap, range, radius, out);
-    else if (db_exact_scan(&p, query, 1, cap, range, radius, 1, out, &n) != 0) n = -1;
+    else if (db_exact_scan(&p, query, 1, cap, range, radius, db_scan_lanes(cap), out, &n) != 0) n = -1;
     if (n > 0) n = db_materialize(&p, out, n);
     db_plan_free(&p);
     if (n >= 0 && gv_pf_damaged(db->snapshot)) {
@@ -640,9 +650,9 @@ int db_search_scan_locked(const GV_Database *db, const float *queries, size_t nq
         return 1;
     }
     size_t depth = k < p.soa->count ? k : p.soa->count + 1;
-    size_t heaps = GV_SCAN_HEAP_BYTES / sizeof(DbScanItem) / depth, lanes = (size_t)gv_get_cpu_count() * 4;
+    size_t heaps = GV_SCAN_HEAP_BYTES / sizeof(DbScanItem) / depth;
+    size_t lanes = db_scan_lanes(depth);
     if (heaps == 0) heaps = 1;
-    if (lanes > heaps) lanes = heaps;
     size_t group = heaps / lanes < GV_SCAN_GROUP ? heaps / lanes : GV_SCAN_GROUP;
     for (size_t at = 0, n; at < nq && rc == 0; at += n) {
         n = nq - at < group ? nq - at : group;
