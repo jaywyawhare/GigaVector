@@ -285,6 +285,24 @@ static int test_compaction_remaps_ttl(void) {
     return 0;
 }
 
+static int test_inplace_update_refreshes_before_expire(void) {
+    GV_Database *db = open_db_with(1);
+    ASSERT(db != NULL, "open db");
+    GV_TTLManager *mgr = ttl_create(NULL);
+    ASSERT(mgr != NULL, "create mgr");
+    ASSERT(ttl_bind_database(mgr, db) == 0, "bind");
+
+    ASSERT(ttl_set_absolute(mgr, 0, 1) == 0, "expired ttl on slot 0");
+    const float updated[4] = {8.0f, 8.0f, 8.0f, 8.5f};
+    ASSERT(db_update_vector(db, 0, updated, 4) == 0, "in-place update");
+    ASSERT(ttl_cleanup_expired(mgr, db) == 1, "sync refreshes identity, then the expired row is deleted");
+    ASSERT(database_live_count(db) == 0, "updated expired row is gone");
+
+    ttl_destroy(mgr);
+    db_close(db);
+    return 0;
+}
+
 static int test_stale_entry_never_deletes_other_row(void) {
     GV_Database *db = open_db_with(4);
     ASSERT(db != NULL, "open db");
@@ -440,6 +458,7 @@ int main(void) {
         {"Testing heap_order_tracks_updates...",  test_heap_order_tracks_updates},
         {"Testing user_delete_drops_ttl...",      test_user_delete_drops_ttl},
         {"Testing compaction_remaps_ttl...",      test_compaction_remaps_ttl},
+        {"Testing inplace_update_refreshes_before_expire...", test_inplace_update_refreshes_before_expire},
         {"Testing stale_entry_never_deletes_other_row...", test_stale_entry_never_deletes_other_row},
         {"Testing bound_set_rejects_dead_slot...", test_bound_set_rejects_dead_slot},
         {"Testing default_ttl_applies_to_new_rows...", test_default_ttl_applies_to_new_rows},

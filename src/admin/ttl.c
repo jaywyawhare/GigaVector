@@ -340,7 +340,7 @@ static int db_slot_fingerprint(GV_Database *db, size_t slot, uint64_t *fp, uint6
     return -2;
 }
 
-enum { SYNC_DROP = 0, SYNC_REFRESH = 1, SYNC_REMAP = 2, SYNC_KEEP = 3 };
+enum { SYNC_DROP = 0, SYNC_REFRESH = 1, SYNC_REMAP = 2 };
 
 typedef struct {
     size_t slot;
@@ -443,8 +443,6 @@ static int ttl_sync(GV_TTLManager *mgr, GV_Database *db) {
         TTLSyncRec *r = &recs[i];
         if (r->has_fp && r->epoch != e1) {
             r->action = fp_table_take(table, mask, r->fp, &r->new_slot) == 0 ? SYNC_REMAP : SYNC_DROP;
-        } else if (r->has_fp && r->epoch == e1) {
-            r->action = soa_storage_is_deleted(rows, r->slot) == 0 ? SYNC_KEEP : SYNC_DROP;
         } else {
             r->action = row_fingerprint(rows, r->slot, &r->fp) == 0 ? SYNC_REFRESH : SYNC_DROP;
         }
@@ -480,8 +478,6 @@ unlock:
         } else if (r->action == SYNC_REFRESH) {
             e->fp = r->fp;
             e->has_fp = 1;
-            e->epoch = e1;
-        } else if (r->action == SYNC_KEEP) {
             e->epoch = e1;
         } else if (r->new_slot == e->vector_index) {
             e->epoch = e1;
@@ -648,21 +644,6 @@ static int delete_if_unchanged(GV_Database *db, size_t slot, uint64_t fp, int ha
     return status;
 }
 
-/** @brief Refresh fingerprint and epoch of the TTL entry at @p slot after a failed identity check. */
-static void ttl_refresh_claim(GV_TTLManager *mgr, GV_Database *db, size_t slot) {
-    uint64_t fp = 0, epoch = 0;
-    if (db_slot_fingerprint(db, slot, &fp, &epoch) != 0) return;
-    pthread_mutex_lock(&mgr->mutex);
-    GV_TTLEntry *entry = find_entry(mgr, slot);
-    if (entry) {
-        entry->fp = fp;
-        entry->epoch = epoch;
-        entry->has_fp = 1;
-        entry->gen = ++mgr->next_gen;
-    }
-    pthread_mutex_unlock(&mgr->mutex);
-}
-
 typedef struct {
     size_t slot;
     uint64_t fp;
@@ -711,15 +692,6 @@ int ttl_cleanup_expired(GV_TTLManager *mgr, GV_Database *db) {
         int status = row_backed
             ? delete_if_unchanged(db, claims[i].slot, claims[i].fp, claims[i].has_fp)
             : (db_delete_vector_by_index(db, claims[i].slot) == 0 ? 0 : -1);
-        if (status == -2 && row_backed) {
-            ttl_refresh_claim(mgr, db, claims[i].slot);
-            pthread_mutex_lock(&mgr->mutex);
-            GV_TTLEntry *fresh = find_entry(mgr, claims[i].slot);
-            uint64_t fp = fresh ? fresh->fp : 0;
-            int has_fp = fresh ? fresh->has_fp : 0;
-            pthread_mutex_unlock(&mgr->mutex);
-            if (has_fp) status = delete_if_unchanged(db, claims[i].slot, fp, has_fp);
-        }
         pthread_mutex_lock(&mgr->mutex);
         GV_TTLEntry *entry = find_entry(mgr, claims[i].slot);
         if (status == 0) {

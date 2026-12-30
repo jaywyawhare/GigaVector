@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +67,7 @@ struct GV_Collections {
     CollSpecSlot *specs;
     size_t spec_cap;
     size_t spec_count;
+    size_t spec_tombs;
 };
 
 int collection_name_valid(const char *name) {
@@ -233,14 +235,33 @@ static size_t coll_spec_home(const char *name, size_t cap) {
     return (size_t)hash_str(name) & (cap - 1);
 }
 
+/** @brief Live slot of @p name, or SIZE_MAX; *@p at is the insert slot when missing. Caller holds the mutex. */
+static size_t coll_cache_find(const GV_Collections *c, const char *name, size_t *at) {
+    if (at) *at = SIZE_MAX;
+    if (!c->spec_cap) return SIZE_MAX;
+    size_t mask = c->spec_cap - 1;
+    size_t i = coll_spec_home(name, c->spec_cap);
+    size_t first_free = SIZE_MAX;
+    for (size_t n = 0; n < c->spec_cap; n++, i = (i + 1) & mask) {
+        if (c->specs[i].used == 0) {
+            if (at) *at = first_free != SIZE_MAX ? first_free : i;
+            return SIZE_MAX;
+        }
+        if (c->specs[i].used == 2) {
+            if (first_free == SIZE_MAX) first_free = i;
+        } else if (strcmp(c->specs[i].name, name) == 0) {
+            if (at) *at = i;
+            return i;
+        }
+    }
+    if (at) *at = first_free;
+    return SIZE_MAX;
+}
+
 /** @brief Cached spec of @p name, or NULL; caller holds the mutex. */
 static const GV_CollectionSpec *coll_cache_get(const GV_Collections *c, const char *name) {
-    if (!c->spec_cap) return NULL;
-    size_t mask = c->spec_cap - 1;
-    for (size_t i = coll_spec_home(name, c->spec_cap); c->specs[i].used; i = (i + 1) & mask) {
-        if (c->specs[i].used == 1 && strcmp(c->specs[i].name, name) == 0) return &c->specs[i].spec;
-    }
-    return NULL;
+    size_t found = coll_cache_find(c, name, NULL);
+    return found == SIZE_MAX ? NULL : &c->specs[found].spec;
 }
 
 /** @brief Grow the spec cache; 0, or -1 on allocation failure. Caller holds the mutex. */
@@ -257,34 +278,34 @@ static int coll_cache_grow(GV_Collections *c) {
     gv_free(c->specs);
     c->specs = ns;
     c->spec_cap = ncap;
+    c->spec_tombs = 0;
     return 0;
 }
 
 /** @brief Store @p spec under @p name; caller holds the mutex. */
 static void coll_cache_put(GV_Collections *c, const char *name, const GV_CollectionSpec *spec) {
-    if ((c->spec_count + 1) * 4 > c->spec_cap * 3 && coll_cache_grow(c) != 0) return;
-    size_t mask = c->spec_cap - 1;
-    size_t i = coll_spec_home(name, c->spec_cap);
-    while (c->specs[i].used == 1 && strcmp(c->specs[i].name, name) != 0) i = (i + 1) & mask;
-    if (c->specs[i].used != 1) c->spec_count++;
-    snprintf(c->specs[i].name, sizeof(c->specs[i].name), "%s", name);
-    c->specs[i].spec = *spec;
-    c->specs[i].used = 1;
+    if ((c->spec_count + c->spec_tombs + 1) * 4 > c->spec_cap * 3 && coll_cache_grow(c) != 0) return;
+    size_t at = SIZE_MAX;
+    size_t found = coll_cache_find(c, name, &at);
+    if (found != SIZE_MAX) {
+        c->specs[found].spec = *spec;
+        return;
+    }
+    if (at == SIZE_MAX) return;
+    if (c->specs[at].used == 2 && c->spec_tombs) c->spec_tombs--;
+    snprintf(c->specs[at].name, sizeof(c->specs[at].name), "%s", name);
+    c->specs[at].spec = *spec;
+    c->specs[at].used = 1;
+    c->spec_count++;
 }
 
 /** @brief Drop the cached spec of @p name; caller holds the mutex. */
 static void coll_cache_drop(GV_Collections *c, const char *name) {
-    if (!c->spec_cap) return;
-    size_t mask = c->spec_cap - 1;
-    size_t i = coll_spec_home(name, c->spec_cap);
-    while (c->specs[i].used) {
-        if (c->specs[i].used == 1 && strcmp(c->specs[i].name, name) == 0) {
-            c->specs[i].used = 2;
-            c->spec_count--;
-            return;
-        }
-        i = (i + 1) & mask;
-    }
+    size_t found = coll_cache_find(c, name, NULL);
+    if (found == SIZE_MAX) return;
+    c->specs[found].used = 2;
+    c->spec_count--;
+    c->spec_tombs++;
 }
 
 /** @brief The table entry of @p name that is not being dropped, or NULL. */

@@ -321,6 +321,35 @@ static void test_drop_sealed_log(void) {
     CHECK(gv_test_rmrf(logs) == 0);
 }
 
+/** @brief Drop/recreate churn must not leave describe spinning on a missing name. */
+static void test_spec_cache_drop_churn(void) {
+    GV_Collections *c = fresh(64);
+    GV_CollectionSpec spec;
+    char name[32];
+    for (int r = 0; r < 8; r++) {
+        for (int i = 0; i < 24; i++) {
+            snprintf(name, sizeof(name), "r%dc%d", r, i);
+            CHECK(make(c, name) == GV_COLLECTION_OK);
+            CHECK(collections_describe(c, name, &spec) == GV_COLLECTION_OK);
+            CHECK(strcmp(spec.name, name) == 0);
+        }
+        for (int i = 0; i < 24; i++) {
+            snprintf(name, sizeof(name), "r%dc%d", r, i);
+            CHECK(collections_drop(c, name) == GV_COLLECTION_OK);
+            CHECK(collections_describe(c, name, &spec) == GV_COLLECTION_NOT_FOUND);
+        }
+        CHECK(collections_describe(c, "definitely-missing", &spec) == GV_COLLECTION_NOT_FOUND);
+    }
+    CHECK(make(c, "keep") == GV_COLLECTION_OK);
+    CHECK(collections_describe(c, "keep", &spec) == GV_COLLECTION_OK);
+    CHECK(collections_drop(c, "keep") == GV_COLLECTION_OK);
+    CHECK(collections_describe(c, "keep", &spec) == GV_COLLECTION_NOT_FOUND);
+    CHECK(make(c, "keep") == GV_COLLECTION_OK);
+    CHECK(collections_describe(c, "keep", &spec) == GV_COLLECTION_OK);
+    CHECK(strcmp(spec.name, "keep") == 0 && spec.dimension == 2);
+    drop_all(c);
+}
+
 int main(void) {
     RUN(test_names);
     RUN(test_open_limit);
@@ -329,6 +358,7 @@ int main(void) {
     RUN(test_drop_sealed_log);
     RUN(test_bad_files);
     RUN(test_concurrent_churn);
+    RUN(test_spec_cache_drop_churn);
     RUN(test_routes);
     return g_failed ? 1 : 0;
 }
