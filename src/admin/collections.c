@@ -68,6 +68,7 @@ struct GV_Collections {
     size_t spec_cap;
     size_t spec_count;
     size_t spec_tombs;
+    uint64_t spec_gen;
 };
 
 int collection_name_valid(const char *name) {
@@ -524,6 +525,7 @@ GV_CollectionStatus collections_make(GV_Collections *c, const GV_CollectionSpec 
         col->refs--;
         col->used = ++c->clock;
         coll_cache_put(c, col->name, &col->spec);
+        c->spec_gen++;
         pthread_cond_broadcast(&c->changed);
     }
     pthread_mutex_unlock(&c->mutex);
@@ -577,6 +579,7 @@ GV_CollectionStatus collections_drop(GV_Collections *c, const char *name) {
     }
     col->dropped = 1;
     coll_cache_drop(c, name);
+    c->spec_gen++;
     if (reserved) col->refs = 0;
     int now = col->refs == 0;
     if (now) col->state = COLL_BUSY;
@@ -637,35 +640,48 @@ int collections_list(GV_Collections *c, char ***names, size_t *count) {
 GV_CollectionStatus collections_describe(GV_Collections *c, const char *name, GV_CollectionSpec *out) {
     if (!c || !out) return GV_COLLECTION_INVALID;
     if (!collection_name_valid(name)) return GV_COLLECTION_NOT_FOUND;
-    pthread_mutex_lock(&c->mutex);
-    GV_Collection *open = coll_find(c, name);
-    if (open && open->dropped) {
+    for (;;) {
+        pthread_mutex_lock(&c->mutex);
+        GV_Collection *open = coll_find(c, name);
+        if (open && open->dropped) {
+            pthread_mutex_unlock(&c->mutex);
+            return GV_COLLECTION_NOT_FOUND;
+        }
+        const GV_CollectionSpec *hit = (open && open->state == COLL_READY) ? &open->spec : coll_cache_get(c, name);
+        if (hit) {
+            *out = *hit;
+            pthread_mutex_unlock(&c->mutex);
+            return GV_COLLECTION_OK;
+        }
+        uint64_t gen = c->spec_gen;
         pthread_mutex_unlock(&c->mutex);
-        return GV_COLLECTION_NOT_FOUND;
-    }
-    const GV_CollectionSpec *hit = (open && open->state == COLL_READY) ? &open->spec : coll_cache_get(c, name);
-    if (hit) {
-        *out = *hit;
+        GV_CollectionStatus rc = coll_read_manifest(c, name, out);
+        if (rc != GV_COLLECTION_OK) return rc;
+        pthread_mutex_lock(&c->mutex);
+        open = coll_find(c, name);
+        if (open && open->dropped) {
+            pthread_mutex_unlock(&c->mutex);
+            return GV_COLLECTION_NOT_FOUND;
+        }
+        hit = (open && open->state == COLL_READY) ? &open->spec : coll_cache_get(c, name);
+        if (hit) {
+            *out = *hit;
+            pthread_mutex_unlock(&c->mutex);
+            return GV_COLLECTION_OK;
+        }
+        if (c->spec_gen != gen) {
+            pthread_mutex_unlock(&c->mutex);
+            continue;
+        }
+        char path[COLL_PATH_MAX];
+        if (coll_path(c, name, COLL_MANIFEST, path) != 0 || !coll_exists(path)) {
+            pthread_mutex_unlock(&c->mutex);
+            return GV_COLLECTION_NOT_FOUND;
+        }
+        coll_cache_put(c, name, out);
         pthread_mutex_unlock(&c->mutex);
         return GV_COLLECTION_OK;
     }
-    pthread_mutex_unlock(&c->mutex);
-    GV_CollectionStatus rc = coll_read_manifest(c, name, out);
-    if (rc != GV_COLLECTION_OK) return rc;
-    pthread_mutex_lock(&c->mutex);
-    open = coll_find(c, name);
-    if (open && open->dropped) {
-        pthread_mutex_unlock(&c->mutex);
-        return GV_COLLECTION_NOT_FOUND;
-    }
-    char path[COLL_PATH_MAX];
-    if (coll_path(c, name, COLL_MANIFEST, path) != 0 || !coll_exists(path)) {
-        pthread_mutex_unlock(&c->mutex);
-        return GV_COLLECTION_NOT_FOUND;
-    }
-    coll_cache_put(c, name, out);
-    pthread_mutex_unlock(&c->mutex);
-    return GV_COLLECTION_OK;
 }
 
 void collections_each_open(GV_Collections *c, void (*fn)(GV_Collection *col, void *ctx), void *ctx) {

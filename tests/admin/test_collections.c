@@ -46,6 +46,15 @@ static GV_CollectionStatus make(GV_Collections *c, const char *name) {
     return collections_make(c, &s);
 }
 
+static GV_CollectionStatus make_dim(GV_Collections *c, const char *name, size_t dim) {
+    GV_CollectionSpec s;
+    memset(&s, 0, sizeof(s));
+    snprintf(s.name, sizeof(s.name), "%s", name);
+    s.dimension = dim;
+    s.index_type = GV_INDEX_TYPE_FLAT;
+    return collections_make(c, &s);
+}
+
 static int file_there(const char *name) {
     char path[700];
     struct stat st;
@@ -350,6 +359,87 @@ static void test_spec_cache_drop_churn(void) {
     drop_all(c);
 }
 
+typedef struct {
+    GV_Collections *c;
+    int stop;
+    int stale;
+} SpecRace;
+
+static int race_manifest_dim(size_t *dim) {
+    char path[700], buf[4096];
+    snprintf(path, sizeof(path), "%s/race.manifest.json", g_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    const char *p = strstr(buf, "\"dimension\"");
+    if (!p) return -1;
+    p = strchr(p, ':');
+    if (!p) return -1;
+    *dim = (size_t)strtoul(p + 1, NULL, 10);
+    return *dim ? 0 : -1;
+}
+
+static void *spec_race_describe(void *arg) {
+    SpecRace *r = (SpecRace *)arg;
+    GV_CollectionSpec a, b;
+    while (!__atomic_load_n(&r->stop, __ATOMIC_RELAXED)) {
+        size_t before = 0, after = 0;
+        int have_before = race_manifest_dim(&before) == 0;
+        GV_CollectionStatus ra = collections_describe(r->c, "race", &a);
+        GV_CollectionStatus rb = collections_describe(r->c, "race", &b);
+        int have_after = race_manifest_dim(&after) == 0;
+        if (have_before && have_after && before == after && ra == GV_COLLECTION_OK && rb == GV_COLLECTION_OK &&
+            a.dimension == b.dimension && a.dimension != after) {
+            __atomic_add_fetch(&r->stale, 1, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+
+/** @brief Concurrent drop/recreate must not leave describe returning a stale cached spec. */
+static void test_spec_cache_stale_race(void) {
+    GV_CollectionSpec spec;
+    GV_Collections *c = fresh(1);
+    CHECK(make_dim(c, "race", 4) == GV_COLLECTION_OK);
+    CHECK(collections_describe(c, "race", &spec) == GV_COLLECTION_OK && spec.dimension == 4);
+    CHECK(collections_drop(c, "race") == GV_COLLECTION_OK);
+    CHECK(make_dim(c, "race", 8) == GV_COLLECTION_OK);
+    CHECK(collections_describe(c, "race", &spec) == GV_COLLECTION_OK && spec.dimension == 8);
+    CHECK(collections_drop(c, "race") == GV_COLLECTION_OK);
+    drop_all(c);
+
+    for (int round = 0; round < 3; round++) {
+        c = fresh(1);
+        CHECK(make_dim(c, "race", 4) == GV_COLLECTION_OK);
+        CHECK(make_dim(c, "pad", 4) == GV_COLLECTION_OK);
+        collections_destroy(c);
+        c = reopen(1);
+        SpecRace race = {c, 0, 0};
+        pthread_t th[8];
+        for (int i = 0; i < 8; i++) CHECK(pthread_create(&th[i], NULL, spec_race_describe, &race) == 0);
+        for (int i = 0; i < 2000; i++) {
+            CHECK(collections_drop(c, "race") == GV_COLLECTION_OK);
+            CHECK(make_dim(c, "race", (i % 2) ? 8 : 4) == GV_COLLECTION_OK);
+        }
+        CHECK(collections_drop(c, "race") == GV_COLLECTION_OK);
+        CHECK(make_dim(c, "race", 8) == GV_COLLECTION_OK);
+        GV_Collection *pad = NULL;
+        CHECK(collections_acquire(c, "pad", &pad) == GV_COLLECTION_OK);
+        CHECK(collections_describe(c, "race", &spec) == GV_COLLECTION_OK && spec.dimension == 8);
+        __atomic_store_n(&race.stop, 1, __ATOMIC_RELAXED);
+        for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);
+        CHECK(collections_describe(c, "race", &spec) == GV_COLLECTION_OK && spec.dimension == 8);
+        CHECK(__atomic_load_n(&race.stale, __ATOMIC_RELAXED) == 0);
+        collection_release(pad);
+        collections_destroy(c);
+        c = reopen(1);
+        CHECK(collections_describe(c, "race", &spec) == GV_COLLECTION_OK && spec.dimension == 8);
+        drop_all(c);
+    }
+}
+
 int main(void) {
     RUN(test_names);
     RUN(test_open_limit);
@@ -359,6 +449,7 @@ int main(void) {
     RUN(test_bad_files);
     RUN(test_concurrent_churn);
     RUN(test_spec_cache_drop_churn);
+    RUN(test_spec_cache_stale_race);
     RUN(test_routes);
     return g_failed ? 1 : 0;
 }
