@@ -173,15 +173,27 @@ static int sql_filter_ident_ok(const char *field)
     return 1;
 }
 
-/** @brief Append @p v as a filter NUMBER token; 0 when it has no exact plain-decimal spelling. */
+/** @brief Append @p v as a filter NUMBER token; 0 when it has no exact spelling. */
 static int sql_filter_put_num(SqlStr *b, double v)
 {
     char nb[64];
     int n = gv_snprintf_c(nb, sizeof(nb), "%.17g", v);
+    int i = 0, digits = 0;
     if (n <= 0 || (size_t)n >= sizeof(nb)) return 0;
-    for (int i = 0; i < n; i++)
-        if (!(isdigit((unsigned char)nb[i]) || nb[i] == '.' || (i == 0 && nb[i] == '-')))
-            return 0;
+    if (nb[0] == '-') i++;
+    while (i < n && isdigit((unsigned char)nb[i])) { i++; digits++; }
+    if (i < n && nb[i] == '.') {
+        i++;
+        while (i < n && isdigit((unsigned char)nb[i])) { i++; digits++; }
+    }
+    if (!digits) return 0;
+    if (i < n && (nb[i] == 'e' || nb[i] == 'E')) {
+        i++;
+        if (i < n && (nb[i] == '+' || nb[i] == '-')) i++;
+        if (i >= n || !isdigit((unsigned char)nb[i])) return 0;
+        while (i < n && isdigit((unsigned char)nb[i])) i++;
+    }
+    if (i != n) return 0;
     if (gv_strtod_c(nb, NULL) != v) return 0;
     sql_str_put(b, nb, (size_t)n);
     return 1;
@@ -431,17 +443,11 @@ static int sql_collect_matches(GV_Database *db, const GV_SQLWhere *w, size_t sto
 /** @brief Live members of @p rows; *@p first is the lowest. */
 static size_t sql_live_rows(const GV_SoAStorage *soa, const GV_IdBitmap *rows, size_t *first)
 {
-    size_t n = 0;
     uint64_t id = gv_id_bitmap_next(rows, 0);
-    if (soa->deleted_count == 0) {
-        *first = (size_t)id;
-        return (size_t)gv_id_bitmap_cardinality(rows);
-    }
-    for (; id < soa->count; id = gv_id_bitmap_next(rows, id + 1)) {
-        if (soa_storage_is_deleted(soa, (size_t)id) != 0) continue;
-        if (n++ == 0) *first = (size_t)id;
-    }
-    return n;
+    while (id < soa->count && soa_storage_is_deleted(soa, (size_t)id) != 0)
+        id = gv_id_bitmap_next(rows, id + 1);
+    *first = (size_t)id;
+    return (size_t)gv_id_bitmap_cardinality(rows);
 }
 
 /** @brief Exactly the rows, deleted ones included, that match @p w, or NULL when the index cannot tell. Caller holds db->rwlock. */
@@ -1099,6 +1105,64 @@ static int sql_index_groups(GV_Database *db, const GV_SQLWhere *w, const char *f
     return 1;
 }
 
+/** @brief Ids that hold metadata key @p field, for the caller to free. */
+static GV_IdBitmap *sql_key_ids(const GV_Database *db, const char *field)
+{
+    GV_IdBits bits = {0};
+    if (!db->metadata_index || metadata_index_foreach_key(db->metadata_index, field, sql_value_union, &bits) != 0) {
+        gv_id_bits_finish(&bits, 0);
+        return NULL;
+    }
+    return gv_id_bits_finish(&bits, 1);
+}
+
+/** @brief Collect up to @p stop live match rows that lack @p field. @return 0, or -1 on OOM. */
+static int sql_collect_missing(GV_Database *db, const GV_IdBitmap *rows, const char *field, size_t stop, SqlIdSet *out)
+{
+    const GV_SoAStorage *soa = db->soa_storage;
+    GV_IdBitmap *have = sql_key_ids(db, field);
+    uint64_t id = rows ? gv_id_bitmap_next(rows, 0) : 0;
+    memset(out, 0, sizeof(*out));
+    if (!have) return -1;
+    for (; id < soa->count && out->n < stop; id = rows ? gv_id_bitmap_next(rows, id + 1) : id + 1) {
+        if (soa_storage_is_deleted(soa, (size_t)id) != 0 || gv_id_bitmap_contains(have, id)) continue;
+        if (rows && !gv_id_bitmap_contains(rows, id)) continue;
+        if (sql_idset_push(out, (size_t)id) != 0) {
+            gv_id_bitmap_free(have);
+            gv_free(out->ids);
+            memset(out, 0, sizeof(*out));
+            return -1;
+        }
+    }
+    gv_id_bitmap_free(have);
+    return 0;
+}
+
+/** @brief Push live members of @p ids into @p out; 0, or -1 on OOM. */
+static int sql_idset_live(const GV_SoAStorage *soa, const GV_IdBitmap *ids, SqlIdSet *out)
+{
+    for (uint64_t id = ids ? gv_id_bitmap_next(ids, 0) : UINT64_MAX; id < soa->count; id = gv_id_bitmap_next(ids, id + 1))
+        if (soa_storage_is_deleted(soa, (size_t)id) == 0 && sql_idset_push(out, (size_t)id) != 0) return -1;
+    return 0;
+}
+
+/** @brief Stop foreach when @p value is not a number. */
+static int sql_key_text_visit(const GV_MetadataIndexValue *value, const GV_IdBitmap *ids, void *ctx)
+{
+    (void)ids;
+    if (!value->has_num) { *(int *)ctx = 1; return 1; }
+    return 0;
+}
+
+/** @brief 0 when every indexed value of @p field is a number, 1 when some value is not, -1 on error. */
+static int sql_key_has_text(const GV_Database *db, const char *field)
+{
+    int text = 0;
+    if (!db->metadata_index) return -1;
+    if (metadata_index_foreach_key_parsed(db->metadata_index, field, sql_key_text_visit, &text) != 0) return -1;
+    return text;
+}
+
 /**
  * @brief Collect rows that include the first @p k matches in the order of the numbers under metadata key @p field.
  * @param every Whether a row without @p field would count as a match.
@@ -1108,10 +1172,15 @@ static int sql_index_top(GV_Database *db, const GV_SQLWhere *w, const char *fiel
                          SqlIdSet *out)
 {
     const GV_SoAStorage *soa = db->soa_storage;
-    size_t budget = soa->count / GV_FILTER_VALUES_PER_ROW, keyed = 0;
+    size_t budget = soa->count / GV_FILTER_VALUES_PER_ROW, keyed = 0, need = k;
     if (!db->metadata_index || !sql_field_is_key(field) || sql_kw_match(field, strlen(field), "distance") || k == 0 ||
         k > budget) return 0;
+    if (every) {
+        int text = sql_key_has_text(db, field);
+        if (text != 0) return text < 0 ? -1 : 0;
+    }
     GV_IdBitmap *rows = NULL;
+    SqlIdSet missing = {0};
     if (w) {
         rows = sql_exact_rows(db, w);
         if (!rows || gv_id_bitmap_cardinality(rows) < k) {
@@ -1121,16 +1190,128 @@ static int sql_index_top(GV_Database *db, const GV_SQLWhere *w, const char *fiel
         size_t few = (size_t)gv_id_bitmap_cardinality(rows);
         if (few < budget) budget = few;
     }
+    if (every && sql_collect_missing(db, rows, field, k, &missing) != 0) {
+        gv_id_bitmap_free(rows);
+        return -1;
+    }
+    if (every && missing.n >= k) {
+        gv_id_bitmap_free(rows);
+        *out = missing;
+        return 1;
+    }
+    if (every) need = k - missing.n;
     GV_IdBits bits = {0};
-    int found = metadata_index_extreme(db->metadata_index, field, desc, k, rows, budget, &bits, &keyed);
+    int found = metadata_index_extreme(db->metadata_index, field, desc, need, rows, budget, &bits, &keyed);
+    (void)keyed;
     gv_id_bitmap_free(rows);
-    if (found > 0 && every && keyed != soa->count - soa->deleted_count) found = 0;
     GV_IdBitmap *top = gv_id_bits_finish(&bits, found > 0);
     if (found > 0 && !top) found = -1;
-    for (uint64_t id = top ? gv_id_bitmap_next(top, 0) : UINT64_MAX; id < soa->count && found > 0; id = gv_id_bitmap_next(top, id + 1))
-        if (soa_storage_is_deleted(soa, (size_t)id) == 0 && sql_idset_push(out, (size_t)id) != 0) found = -1;
+    if (found > 0 && every)
+        for (size_t i = 0; i < missing.n && found > 0; i++)
+            if (sql_idset_push(out, missing.ids[i]) != 0) found = -1;
+    if (found > 0 && sql_idset_live(soa, top, out) != 0) found = -1;
     gv_id_bitmap_free(top);
+    gv_free(missing.ids);
+    if (found <= 0) {
+        gv_free(out->ids);
+        memset(out, 0, sizeof(*out));
+    }
     return found;
+}
+
+typedef struct {
+    GV_Database *db;
+    const GV_IdBitmap *match;
+    const GV_IdBitmap *keyed;
+    const char *field;
+    int desc;
+    SqlIdSet *out;
+    int oom;
+} SqlDistinctOrder;
+
+/** @brief Keep the row of @p ids that ORDER BY would emit first for this distinct value. */
+static int sql_distinct_order_value(const char *value, const GV_IdBitmap *ids, void *ctx)
+{
+    SqlDistinctOrder *d = (SqlDistinctOrder *)ctx;
+    const GV_SoAStorage *soa = d->db->soa_storage;
+    GV_IdBitmap *own = d->match ? gv_id_bitmap_and(ids, d->match) : gv_id_bitmap_clone(ids);
+    size_t first = 0, live, rep = SIZE_MAX;
+    (void)value;
+    if (!own) { d->oom = 1; return 1; }
+    live = sql_live_rows(soa, own, &first);
+    if (live == 0) { gv_id_bitmap_free(own); return 0; }
+    if (!d->desc) {
+        for (uint64_t id = gv_id_bitmap_next(own, 0); id < soa->count; id = gv_id_bitmap_next(own, id + 1))
+            if (soa_storage_is_deleted(soa, (size_t)id) == 0 && !gv_id_bitmap_contains(d->keyed, id)) {
+                rep = (size_t)id;
+                break;
+            }
+    }
+    if (rep == SIZE_MAX) {
+        GV_IdBits bits = {0};
+        size_t keyed = 0;
+        int found = metadata_index_extreme(d->db->metadata_index, d->field, d->desc, 1, own, soa->count, &bits, &keyed);
+        GV_IdBitmap *top = gv_id_bits_finish(&bits, found > 0);
+        if (found < 0 || (found > 0 && !top)) d->oom = 1;
+        else if (found > 0) {
+            for (uint64_t id = gv_id_bitmap_next(top, 0); id < soa->count; id = gv_id_bitmap_next(top, id + 1))
+                if (soa_storage_is_deleted(soa, (size_t)id) == 0) { rep = (size_t)id; break; }
+        } else {
+            rep = first;
+        }
+        gv_id_bitmap_free(top);
+    }
+    gv_id_bitmap_free(own);
+    if (d->oom) return 1;
+    if (rep != SIZE_MAX && sql_idset_push(d->out, rep) != 0) { d->oom = 1; return 1; }
+    return 0;
+}
+
+/**
+ * @brief DISTINCT of one metadata key ordered by another, one representative row per value.
+ * @return 1 when done, 0 when the rows have to be read, -1 on OOM
+ */
+static int sql_index_distinct_order(GV_Database *db, const GV_SQLStmt *stmt, const char *only, SqlIdSet *out)
+{
+    SqlGroup *groups = NULL;
+    size_t n = 0;
+    int grouped = sql_index_groups(db, stmt->where, only, &groups, &n);
+    SqlDistinctOrder d;
+    SqlIdSet missing = {0};
+    GV_IdBitmap *keyed = NULL, *match = NULL, *miss = NULL;
+    int text;
+    gv_free(groups);
+    if (grouped <= 0) return grouped;
+    if (!sql_field_is_key(stmt->order_field) || sql_kw_match(stmt->order_field, strlen(stmt->order_field), "distance"))
+        return 0;
+    text = sql_key_has_text(db, stmt->order_field);
+    if (text != 0) return text < 0 ? -1 : 0;
+    match = stmt->where ? sql_exact_rows(db, stmt->where) : NULL;
+    if (stmt->where && !match) return 0;
+    keyed = sql_key_ids(db, stmt->order_field);
+    if (!keyed) { gv_id_bitmap_free(match); return -1; }
+    d = (SqlDistinctOrder){ db, match, keyed, stmt->order_field, stmt->order_desc, out, 0 };
+    if (metadata_index_foreach_key(db->metadata_index, only, sql_distinct_order_value, &d) != 0 || d.oom ||
+        sql_collect_missing(db, match, only, SIZE_MAX, &missing) != 0) {
+        gv_free(missing.ids);
+        gv_id_bitmap_free(match);
+        gv_id_bitmap_free(keyed);
+        return -1;
+    }
+    if (missing.n) {
+        GV_IdBits bits = {0};
+        int rc = 0;
+        for (size_t i = 0; i < missing.n && rc == 0; i++) rc = gv_id_bits_add(&bits, missing.ids[i]);
+        miss = gv_id_bits_finish(&bits, rc == 0);
+        if (!miss || sql_distinct_order_value("", miss, &d) != 0) d.oom = 1;
+    }
+    gv_free(missing.ids);
+    gv_id_bitmap_free(miss);
+    gv_id_bitmap_free(match);
+    gv_id_bitmap_free(keyed);
+    if (d.oom) return -1;
+    if (out->n > 1) qsort(out->ids, out->n, sizeof(*out->ids), gv_size_cmp);
+    return out->n ? 1 : 0;
 }
 
 static int sql_exec_where_scan(SqlCtx *eng, const GV_SQLStmt *stmt,
@@ -1157,6 +1338,9 @@ static int sql_exec_where_scan(SqlCtx *eng, const GV_SQLStmt *stmt,
     }
     if (stmt->order_field && !stmt->distinct && !sql_order_distance_ann(stmt))
         found = sql_index_top(db, stmt->where, stmt->order_field, stmt->order_desc, !stmt->order_desc, need, &m);
+    if (found == 0 && only && stmt->order_field && strcmp(stmt->order_field, only) != 0 &&
+        !sql_order_distance_ann(stmt))
+        found = sql_index_distinct_order(db, stmt, only, &m);
     if (found < 0 || (found == 0 && sql_collect_matches(db, stmt->where, stmt->order_field ? SIZE_MAX : need, &m) != 0)) {
         gv_free(m.ids);
         sql_set_error(eng, "Out of memory");
@@ -1279,6 +1463,34 @@ static int sql_index_extreme(GV_Database *db, const GV_SQLWhere *w, const GV_SQL
     return found > 0 && agg->have;
 }
 
+typedef struct {
+    const GV_SoAStorage *soa;
+    SqlAgg *agg;
+} SqlNumFold;
+
+/** @brief Add one numeric index value once per live row. */
+static int sql_num_fold_visit(const GV_MetadataIndexValue *value, const GV_IdBitmap *ids, void *ctx)
+{
+    SqlNumFold *f = (SqlNumFold *)ctx;
+    size_t first = 0, live;
+    if (!value->has_num) return 0;
+    live = sql_live_rows(f->soa, ids, &first);
+    for (size_t i = 0; i < live; i++) {
+        f->agg->numn++;
+        f->agg->acc += value->num;
+    }
+    return 0;
+}
+
+/** @brief Fold SUM or AVG of @p item from the numeric index; 1 when done, else 0. */
+static int sql_index_sum(GV_Database *db, const GV_SQLWhere *w, const GV_SQLProjItem *item, SqlAgg *agg)
+{
+    SqlNumFold f = { db->soa_storage, agg };
+    if ((item->agg != GV_SQL_AGG_SUM && item->agg != GV_SQL_AGG_AVG) || !item->column || w ||
+        !db->metadata_index || !sql_field_is_key(item->column)) return 0;
+    return metadata_index_foreach_key_parsed(db->metadata_index, item->column, sql_num_fold_visit, &f) == 0;
+}
+
 /** @brief One row of aggregates over every match. */
 static int sql_exec_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt, const GV_SQLProjItem *proj, size_t pc,
                               GV_SQLResult *result)
@@ -1290,7 +1502,9 @@ static int sql_exec_aggregate(SqlCtx *eng, const GV_SQLStmt *stmt, const GV_SQLP
     SqlAgg *aggs = (SqlAgg *)gv_calloc(pc, sizeof(SqlAgg));
     int counted = 1;
     for (size_t p = 0; aggs && p < pc; p++)
-        counted &= proj[p].agg == GV_SQL_AGG_COUNT || sql_index_extreme(db, stmt->where, &proj[p], &aggs[p]);
+        counted &= proj[p].agg == GV_SQL_AGG_COUNT || sql_index_extreme(db, stmt->where, &proj[p], &aggs[p]) ||
+                   sql_index_sum(db, stmt->where, &proj[p], &aggs[p]);
+    if (aggs && !counted) memset(aggs, 0, pc * sizeof(*aggs));
     if (!aggs || (counted ? sql_count_matches(db, stmt->where, &ms.n)
                           : sql_collect_matches(db, stmt->where, SIZE_MAX, &ms)) != 0) {
         gv_free(aggs);
