@@ -7,9 +7,11 @@
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #define wal_fseek(f, off, whence) fseeko((f), (off_t)(off), (whence))
 #define wal_ftell(f) ((long long)ftello(f))
 #else
+#include <sys/stat.h>
 #define wal_fseek(f, off, whence) _fseeki64((f), (long long)(off), (whence))
 #define wal_ftell(f) ((long long)_ftelli64(f))
 #endif
@@ -2054,6 +2056,159 @@ static int wal_index_lookup(const char *path, uint64_t entry_index, uint64_t *ou
     return open_here;
 }
 
+/** Offset index of a WAL that is not open in this process. */
+typedef struct {
+    char *path;
+    uint64_t size;
+    uint64_t ino;
+    int64_t mtime_ns;
+    FILE *f;
+    uint64_t *offsets;
+    size_t count;
+    size_t cap;
+    uint64_t good_end;
+    int has_crc;
+    int ready;
+} WalClosedLog;
+
+static _Thread_local WalClosedLog tls_wal_closed;
+static _Thread_local int tls_wal_closed_armed;
+
+/** @brief Release this thread's closed-WAL index. */
+static void wal_closed_release(void *unused) {
+    (void)unused;
+    if (tls_wal_closed.f != NULL) fclose(tls_wal_closed.f);
+    gv_free(tls_wal_closed.offsets);
+    gv_free(tls_wal_closed.path);
+    memset(&tls_wal_closed, 0, sizeof(tls_wal_closed));
+}
+
+GV_TLS_KEY_DEFINE(wal_closed_key, wal_closed_once, wal_closed_key_make, wal_closed_release)
+
+/** @brief Drop the cached closed-WAL index so the next lookup rebuilds it. */
+static void wal_closed_drop(void) {
+    wal_closed_release(NULL);
+}
+
+/** @brief Remember to free the closed-WAL cache when this thread exits. */
+static void wal_closed_arm(void) {
+    if (tls_wal_closed_armed) return;
+    GV_TLS_KEY_ENSURE(wal_closed_once, wal_closed_key_make);
+    pthread_setspecific(wal_closed_key, (void *)1);
+    tls_wal_closed_armed = 1;
+}
+
+/** @brief File identity of a sealed log versus a replaced file at the same path. */
+static int wal_file_id(const char *path, uint64_t *size, uint64_t *ino, int64_t *mtime_ns) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    *size = (uint64_t)st.st_size;
+    *ino = (uint64_t)st.st_ino;
+#if defined(__APPLE__)
+    *mtime_ns =
+        (int64_t)st.st_mtimespec.tv_sec * 1000000000ll + (int64_t)st.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+    *mtime_ns = (int64_t)st.st_mtime * 1000000000ll;
+#else
+    *mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000ll + (int64_t)st.st_mtim.tv_nsec;
+#endif
+    return 0;
+}
+
+/** @brief 1 when @p rec is whole and, if @p has_crc, matches its trailing CRC. */
+static int wal_bytes_crc_ok(const uint8_t *rec, size_t len, int has_crc) {
+    if (!has_crc) return rec != NULL && len > 0;
+    if (rec == NULL || len < 5) return 0;
+    return gv_crc32(rec, len - 4) == gv_get_u32(rec + len - 4);
+}
+
+/** @brief Record the start of one closed-WAL entry; 0 or -1. */
+static int wal_closed_push(WalClosedLog *c, uint64_t offset) {
+    if (c->count == c->cap) {
+        size_t cap = c->cap ? c->cap * 2 : 1024;
+        uint64_t *grown = (uint64_t *)gv_realloc(c->offsets, cap * sizeof(uint64_t));
+        if (grown == NULL) return -1;
+        c->offsets = grown;
+        c->cap = cap;
+    }
+    c->offsets[c->count++] = offset;
+    return 0;
+}
+
+/** @brief Build this thread's offset index of the closed WAL at @p path; 0 or -1. */
+static int wal_closed_ensure(const char *path) {
+    uint64_t size = 0, ino = 0;
+    int64_t mtime_ns = 0;
+    wal_closed_arm();
+    if (wal_file_id(path, &size, &ino, &mtime_ns) != 0) {
+        wal_closed_drop();
+        return -1;
+    }
+    if (tls_wal_closed.ready && tls_wal_closed.f != NULL && tls_wal_closed.path != NULL &&
+        strcmp(tls_wal_closed.path, path) == 0 && tls_wal_closed.size == size &&
+        tls_wal_closed.ino == ino && tls_wal_closed.mtime_ns == mtime_ns)
+        return 0;
+    wal_closed_drop();
+    wal_closed_arm();
+    int has_crc = 0;
+    uint64_t pos = 0, end = 0;
+    FILE *f = wal_open_records(path, &has_crc, &pos, &end);
+    if (f == NULL) return -1;
+    tls_wal_closed.path = gv_strdup(path);
+    if (tls_wal_closed.path == NULL) {
+        fclose(f);
+        return -1;
+    }
+    WalWindow w = { .f = f, .end = end };
+    tls_wal_closed.f = f;
+    tls_wal_closed.has_crc = has_crc;
+    tls_wal_closed.size = size;
+    tls_wal_closed.ino = ino;
+    tls_wal_closed.mtime_ns = mtime_ns;
+    while (pos < end) {
+        uint64_t len = 0;
+        if (wal_record_extent(&w, pos, 0, has_crc, &len) != 0) break;
+        if (wal_closed_push(&tls_wal_closed, pos) != 0) {
+            gv_free(w.buf);
+            wal_closed_drop();
+            return -1;
+        }
+        pos += len;
+    }
+    int failed = w.failed;
+    gv_free(w.buf);
+    if (failed) {
+        wal_closed_drop();
+        return -1;
+    }
+    tls_wal_closed.good_end = pos;
+    tls_wal_closed.ready = 1;
+    return 0;
+}
+
+/** @brief Copy closed-WAL entry @p entry_index into a gv_alloc'd buffer; 0 or -1. */
+static int wal_closed_read(const char *path, uint64_t entry_index, uint8_t *out_type, uint8_t **out_buf,
+                           size_t *out_len) {
+    if (wal_closed_ensure(path) != 0 || entry_index >= tls_wal_closed.count) return -1;
+    uint64_t offset = tls_wal_closed.offsets[entry_index];
+    uint64_t next = entry_index + 1 < tls_wal_closed.count ? tls_wal_closed.offsets[entry_index + 1]
+                                                           : tls_wal_closed.good_end;
+    if (next <= offset) return -1;
+    size_t len = (size_t)(next - offset);
+    clearerr(tls_wal_closed.f);
+    if (wal_fseek(tls_wal_closed.f, (long long)offset, SEEK_SET) != 0) return -1;
+    uint8_t *buf = (uint8_t *)gv_alloc(len);
+    if (buf == NULL || fread(buf, 1, len, tls_wal_closed.f) != len ||
+        !wal_bytes_crc_ok(buf, len, tls_wal_closed.has_crc)) {
+        gv_free(buf);
+        return -1;
+    }
+    *out_buf = buf;
+    *out_len = len;
+    if (out_type) *out_type = buf[0];
+    return 0;
+}
+
 uint64_t wal_count_entries(const char *path) {
     if (!path) return 0;
 
@@ -2061,14 +2216,7 @@ uint64_t wal_count_entries(const char *path) {
     size_t len = 0;
     int found = 0;
     if (wal_index_lookup(path, UINT64_MAX, &count, &offset, &len, &found)) return count;
-
-    int has_crc = 0;
-    uint64_t pos = 0, end = 0;
-    FILE *f = wal_open_records(path, &has_crc, &pos, &end);
-    if (!f) return 0;
-    count = wal_count_records(f, &pos, end, has_crc);
-    fclose(f);
-    return count;
+    return wal_closed_ensure(path) == 0 ? tls_wal_closed.count : 0;
 }
 
 int wal_read_entry_at(const char *path, uint64_t entry_index, uint8_t *out_type,
@@ -2083,26 +2231,12 @@ int wal_read_entry_at(const char *path, uint64_t entry_index, uint8_t *out_type,
     int found = 0;
     int indexed = wal_index_lookup(path, entry_index, &count, &offset, &len, &found);
     if (indexed && !found) return -1;
+    if (!indexed) return wal_closed_read(path, entry_index, out_type, out_buf, out_len);
 
     int has_crc = 0;
     uint64_t pos = 0, end = 0;
     FILE *f = wal_open_records(path, &has_crc, &pos, &end);
     if (!f) return -1;
-
-    if (!indexed) {
-        WalWindow w = { .f = f, .end = end };
-        uint64_t rlen = 0;
-        for (uint64_t idx = 0; idx <= entry_index; idx++) {
-            offset = pos;
-            if (pos >= end || wal_record_extent(&w, pos, 0, has_crc, &rlen) != 0) {
-                rlen = 0;
-                break;
-            }
-            pos += rlen;
-        }
-        gv_free(w.buf);
-        len = (size_t)rlen;
-    }
     if (len == 0 || wal_fseek(f, (long long)offset, SEEK_SET) != 0) {
         fclose(f);
         return -1;
@@ -2113,7 +2247,7 @@ int wal_read_entry_at(const char *path, uint64_t entry_index, uint8_t *out_type,
         fclose(f);
         return -1;
     }
-    if (fread(buf, 1, len, f) != len) {
+    if (fread(buf, 1, len, f) != len || !wal_bytes_crc_ok(buf, len, has_crc)) {
         gv_free(buf);
         fclose(f);
         return -1;
