@@ -993,6 +993,58 @@ static int test_wal_closed_unsampled_split(void) {
     remove(other);
     return 0;
 }
+
+/** @brief 1 when @p after kept @p before's mtime. */
+static int mtime_held(const struct stat *before, const struct stat *after) {
+#if defined(__APPLE__)
+    return before->st_mtimespec.tv_sec == after->st_mtimespec.tv_sec &&
+           before->st_mtimespec.tv_nsec == after->st_mtimespec.tv_nsec;
+#else
+    return before->st_mtim.tv_sec == after->st_mtim.tv_sec &&
+           before->st_mtim.tv_nsec == after->st_mtim.tv_nsec;
+#endif
+}
+
+/** @brief Closed-WAL cache rebuilds after an unsampled split even when size, inode and mtime stay put. */
+static int test_wal_closed_identity_held_split(void) {
+    char p[256], other[280];
+    struct stat before, after;
+    uint8_t type = 0, *rec = NULL, *want20 = NULL, *want40 = NULL;
+    size_t len = 0, want20_len = 0, want40_len = 0;
+
+    if (gv_test_make_temp_path(p, sizeof(p), "gv_wal_held", ".wal") != 0) return 0;
+    snprintf(other, sizeof(other), "%s.41", p);
+    ASSERT(write_n_dim32_meta(other, 40, 200, 1) == 0, "write the 41-record split replacement");
+    ASSERT(wal_count_entries(other) == 41, "replacement log has 41 records");
+    ASSERT(wal_read_entry_at(other, 20, &type, &want20, &want20_len) == 0, "save replacement entry 20");
+    ASSERT(wal_read_entry_at(other, 40, &type, &want40, &want40_len) == 0, "save replacement entry 40");
+
+    ASSERT(write_n_dim32_meta(p, 40, 200, 0) == 0, "write a closed 40-record log");
+    ASSERT(stat(p, &before) == 0, "stat the 40-record log");
+    ASSERT(wal_count_entries(p) == 40, "count the 40-record log");
+    ASSERT(wal_read_entry_at(p, 0, &type, &rec, &len) == 0, "read entry 0 to prime the closed cache");
+    gv_free(rec);
+    rec = NULL;
+
+    ASSERT(overwrite_inplace(p, other) == 0, "overwrite the 40-record path in place");
+    ASSERT(restore_mtime(p, &before) == 0, "restore the original mtime");
+    ASSERT(stat(p, &after) == 0, "stat the rewritten log");
+    ASSERT(before.st_ino == after.st_ino && before.st_size == after.st_size, "inode and size stay the same");
+    ASSERT(mtime_held(&before, &after), "mtime stays the same so the cached identity is held");
+    ASSERT(wal_count_entries(p) == 41, "count follows the split replacement");
+    ASSERT(wal_read_entry_at(p, 20, &type, &rec, &len) == 0, "entry 20 reads before the split record");
+    ASSERT(len == want20_len && memcmp(rec, want20, len) == 0, "entry 20 matches the replacement");
+    gv_free(rec);
+    rec = NULL;
+    ASSERT(wal_read_entry_at(p, 40, &type, &rec, &len) == 0, "entry 40 reads after the split");
+    ASSERT(len == want40_len && memcmp(rec, want40, len) == 0, "entry 40 matches the replacement");
+    gv_free(rec);
+    gv_free(want20);
+    gv_free(want40);
+    remove(p);
+    remove(other);
+    return 0;
+}
 #endif
 
 int main(void) {
@@ -1023,6 +1075,7 @@ int main(void) {
     rc |= test_wal_closed_middle_rewrite();
     rc |= test_wal_closed_middle_length_rewrite();
     rc |= test_wal_closed_unsampled_split();
+    rc |= test_wal_closed_identity_held_split();
 #endif
     return rc;
 }
