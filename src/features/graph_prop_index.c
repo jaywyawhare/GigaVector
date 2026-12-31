@@ -1,4 +1,5 @@
 #include "features/graph_db_internal.h"
+#include "core/id_map.h"
 #include "core/memory.h"
 #include "core/utils.h"
 
@@ -16,9 +17,11 @@ typedef struct {
     uint64_t     *node_ids;
     size_t        node_count;
     size_t        node_cap;
+    GV_IdMap      node_at;
     uint64_t     *edge_ids;
     size_t        edge_count;
     size_t        edge_cap;
+    GV_IdMap      edge_at;
     uint32_t      hash;
     int           occupied;
 } PropEntry;
@@ -78,10 +81,12 @@ static void prop_entry_free(PropEntry *e)
     e->node_ids = NULL;
     e->node_count = 0;
     e->node_cap = 0;
+    gv_id_map_free(&e->node_at);
     gv_free(e->edge_ids);
     e->edge_ids = NULL;
     e->edge_count = 0;
     e->edge_cap = 0;
+    gv_id_map_free(&e->edge_at);
     e->hash = 0;
     e->occupied = 0;
 }
@@ -142,15 +147,39 @@ static PropEntry *find_existing(const GV_GraphPropIndex *idx, uint32_t hash,
     return e && e->occupied ? e : NULL;
 }
 
-static int remove_id(uint64_t *ids, size_t *count, uint64_t id)
+/** @brief Remember that @p id sits at @p slot; 0, or -1 on OOM. */
+static int map_put_id(GV_IdMap *at, uint64_t id, size_t slot)
 {
-    for (size_t i = 0; i < *count; i++) {
-        if (ids[i] == id) {
-            ids[i] = ids[--(*count)];
-            return 0;
-        }
+    if (gv_id_map_get(at, id) != GV_ID_MAP_NONE) return 0;
+    return gv_id_map_put(at, id, slot);
+}
+
+/** @brief Fill @p at from @p ids; 0, or -1 on OOM. */
+static int map_fill(GV_IdMap *at, const uint64_t *ids, size_t count)
+{
+    gv_id_map_free(at);
+    if (count && gv_id_map_reserve(at, count) != 0) return -1;
+    for (size_t i = 0; i < count; i++)
+        if (map_put_id(at, ids[i], i) != 0) return -1;
+    return 0;
+}
+
+/** @brief Swap-remove @p id from @p ids, using @p at when it is filled; 0, or -1 when absent. */
+static int remove_id(uint64_t *ids, size_t *count, GV_IdMap *at, uint64_t id)
+{
+    size_t i = at->cap ? gv_id_map_get(at, id) : GV_ID_MAP_NONE;
+    if (i == GV_ID_MAP_NONE || i >= *count || ids[i] != id) {
+        i = 0;
+        while (i < *count && ids[i] != id) i++;
+        if (i == *count) return -1;
     }
-    return -1;
+    uint64_t moved = ids[--(*count)];
+    ids[i] = moved;
+    if (at->cap) {
+        gv_id_map_remove(at, id);
+        if (i < *count && moved != id) (void)gv_id_map_put(at, moved, i);
+    }
+    return 0;
 }
 
 GV_GraphPropIndex *graph_prop_index_create(void)
@@ -199,8 +228,11 @@ static int add_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue value
 
     uint64_t **ids = is_edge ? &e->edge_ids : &e->node_ids;
     size_t *count = is_edge ? &e->edge_count : &e->node_count;
+    GV_IdMap *at = is_edge ? &e->edge_at : &e->node_at;
     if (gv_array_reserve(ids, sizeof(**ids), *count, is_edge ? &e->edge_cap : &e->node_cap) != 0) return -1;
-    (*ids)[(*count)++] = id;
+    (*ids)[*count] = id;
+    (void)map_put_id(at, id, *count);
+    (*count)++;
     return 0;
 }
 
@@ -225,7 +257,8 @@ static int remove_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue va
     PropEntry *e = find_existing(idx, h, key, value);
     if (!e) return -1;
 
-    int rc = is_edge ? remove_id(e->edge_ids, &e->edge_count, id) : remove_id(e->node_ids, &e->node_count, id);
+    int rc = is_edge ? remove_id(e->edge_ids, &e->edge_count, &e->edge_at, id)
+                     : remove_id(e->node_ids, &e->node_count, &e->node_at, id);
     if (rc != 0) return rc;
 
     if (e->node_count == 0 && e->edge_count == 0) {
@@ -368,6 +401,22 @@ int graph_prop_index_find_edges_range(const GV_GraphPropIndex *idx, const char *
                                       uint64_t *out_ids, size_t max_count)
 {
     return find_range_impl(idx, key, min_val, max_val, out_ids, max_count, 1);
+}
+
+int graph_prop_index_visit_nodes(const GV_GraphPropIndex *idx, const char *key,
+                                 int (*fn)(void *ctx, GV_PropValue value, uint64_t node_id),
+                                 void *ctx)
+{
+    if (!idx || !key || !fn || idx->capacity == 0) return 0;
+    for (size_t i = 0; i < idx->capacity; i++) {
+        const PropEntry *e = &idx->entries[i];
+        if (!e->occupied || strcmp(e->key, key) != 0) continue;
+        for (size_t j = 0; j < e->node_count; j++) {
+            int rc = fn(ctx, e->value, e->node_ids[j]);
+            if (rc) return rc;
+        }
+    }
+    return 0;
 }
 
 static size_t count_ids(const GV_GraphPropIndex *idx, int is_edge)
@@ -566,6 +615,8 @@ int graph_prop_index_load(GV_GraphPropIndex **out, FILE *in)
 
         tmp.hash = compute_hash(tmp.key, tmp.value);
         tmp.occupied = 1;
+        if (map_fill(&tmp.node_at, tmp.node_ids, tmp.node_count) != 0) goto fail;
+        if (map_fill(&tmp.edge_at, tmp.edge_ids, tmp.edge_count) != 0) goto fail;
         size_t pos = tmp.hash % idx->capacity;
         while (idx->entries[pos].occupied) {
             PropEntry *e = &idx->entries[pos];

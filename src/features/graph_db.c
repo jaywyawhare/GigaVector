@@ -243,6 +243,13 @@ EdgeEntry *gdb_find_edge_entry(const GV_GraphDB *g, uint64_t edge_id)
     return e || !g->base ? e : gdb_base_edge((GV_GraphDB *)(uintptr_t)g, edge_id);
 }
 
+typedef struct {
+    LabelEntry pub;
+    GV_IdMap at;
+} LabelIndex;
+
+static LabelIndex *label_slot(LabelEntry *e) { return (LabelIndex *)e; }
+
 static LabelEntry *find_label_entry(const GV_GraphDB *g, const char *label)
 {
     size_t idx = hash_str(label) % g->label_bucket_count;
@@ -254,16 +261,30 @@ static LabelEntry *find_label_entry(const GV_GraphDB *g, const char *label)
     return NULL;
 }
 
+/** @brief Remember id slots of @p e; 0, or -1 on OOM. */
+static int label_index_fill(LabelEntry *e)
+{
+    LabelIndex *x = label_slot(e);
+    gv_id_map_free(&x->at);
+    if (e->count && gv_id_map_reserve(&x->at, e->count) != 0) return -1;
+    for (size_t i = 0; i < e->count; i++)
+        if (gv_id_map_get(&x->at, e->ids[i]) == GV_ID_MAP_NONE &&
+            gv_id_map_put(&x->at, e->ids[i], i) != 0)
+            return -1;
+    return 0;
+}
+
 /** @brief Index entry of @p label, created empty when absent; NULL on allocation failure. */
 static LabelEntry *obtain_label_entry(GV_GraphDB *g, const char *label)
 {
     LabelEntry *e = find_label_entry(g, label);
     if (e) return e;
-    e = (LabelEntry *)gv_calloc(1, sizeof(LabelEntry));
-    if (!e) return NULL;
+    LabelIndex *x = (LabelIndex *)gv_calloc(1, sizeof(LabelIndex));
+    if (!x) return NULL;
+    e = &x->pub;
     e->label = gv_dup_cstr(label);
     if (!e->label) {
-        gv_free(e);
+        gv_free(x);
         return NULL;
     }
     size_t idx = hash_str(label) % g->label_bucket_count;
@@ -278,6 +299,7 @@ int gdb_label_index_borrow(GV_GraphDB *g, const char *label, uint64_t *ids, size
     if (!e || e->count > 0) return -1;
     e->ids = ids;
     e->count = count;
+    (void)label_index_fill(e);
     return 0;
 }
 
@@ -285,7 +307,10 @@ int gdb_label_index_add(GV_GraphDB *g, const char *label, uint64_t node_id)
 {
     LabelEntry *e = obtain_label_entry(g, label);
     if (!e || gv_array_reserve(&e->ids, sizeof(*e->ids), e->count, &e->cap) != 0) return -1;
-    e->ids[e->count++] = node_id;
+    e->ids[e->count] = node_id;
+    if (gv_id_map_get(&label_slot(e)->at, node_id) == GV_ID_MAP_NONE)
+        (void)gv_id_map_put(&label_slot(e)->at, node_id, e->count);
+    e->count++;
     return 0;
 }
 
@@ -293,12 +318,18 @@ static void label_index_remove(GV_GraphDB *g, const char *label, uint64_t node_i
 {
     LabelEntry *e = find_label_entry(g, label);
     if (!e) return;
-    for (size_t i = 0; i < e->count; i++) {
-        if (e->ids[i] == node_id) {
-            e->ids[i] = e->ids[e->count - 1];
-            e->count--;
-            break;
-        }
+    LabelIndex *x = label_slot(e);
+    size_t i = x->at.cap ? gv_id_map_get(&x->at, node_id) : GV_ID_MAP_NONE;
+    if (i == GV_ID_MAP_NONE || i >= e->count || e->ids[i] != node_id) {
+        i = 0;
+        while (i < e->count && e->ids[i] != node_id) i++;
+        if (i == e->count) return;
+    }
+    uint64_t moved = e->ids[--e->count];
+    e->ids[i] = moved;
+    if (x->at.cap) {
+        gv_id_map_remove(&x->at, node_id);
+        if (i < e->count && moved != node_id) (void)gv_id_map_put(&x->at, moved, i);
     }
 }
 
@@ -1320,10 +1351,13 @@ struct GV_GraphWriteTxn {
     size_t   cap_staged;
     uint64_t first_edge;    /**< Edges from this id on were added inside this txn. */
     GV_GdbSeen removed[2];  /**< Ids of the nodes and of the edges removed inside this txn. */
+    GV_IdMap staged_at;     /**< Staged node id -> its slot in staged_nodes. */
 };
 
 static int gtxn_has_staged_node(const GV_GraphWriteTxn *t, uint64_t id)
 {
+    if (t->staged_at.cap && gv_id_map_get(&t->staged_at, id) != GV_ID_MAP_NONE) return 1;
+    if (t->staged_at.count == t->n_staged) return 0;
     for (size_t i = 0; i < t->n_staged; i++)
         if (t->staged_nodes[i] == id) return 1;
     return 0;
@@ -1346,9 +1380,13 @@ static int gtxn_schema_check(const GV_GraphWriteTxn *t, int is_edge, uint64_t id
         if (ne) {
             rc = schema_check_prop(g, 0, id, ne->node.labels, ne->node.label_count, key, &v);
         } else {
-            for (size_t i = 0; i < t->n_staged; i++)
-                if (t->staged_nodes[i] == id)
-                    rc = schema_check_prop(g, 0, id, &t->staged_labels[i], 1, key, &v);
+            size_t slot = t->staged_at.cap ? gv_id_map_get(&t->staged_at, id) : GV_ID_MAP_NONE;
+            if (slot != GV_ID_MAP_NONE)
+                rc = schema_check_prop(g, 0, id, &t->staged_labels[slot], 1, key, &v);
+            else
+                for (size_t i = 0; i < t->n_staged; i++)
+                    if (t->staged_nodes[i] == id)
+                        rc = schema_check_prop(g, 0, id, &t->staged_labels[i], 1, key, &v);
         }
     }
     gv_prop_free(&v);
@@ -1415,6 +1453,7 @@ static void gtxn_finish(GV_GraphWriteTxn *t)
     for (size_t i = 0; i < t->n_staged; i++) gv_free(t->staged_labels[i]);
     gv_free(t->staged_labels);
     gv_free(t->staged_nodes);
+    gv_id_map_free(&t->staged_at);
     gdb_seen_free(&t->removed[0]);
     gdb_seen_free(&t->removed[1]);
     gv_free(t);
@@ -1444,7 +1483,9 @@ uint64_t graph_write_txn_add_node(GV_GraphWriteTxn *t, const char *label)
         return 0;
     }
     t->staged_nodes[t->n_staged] = id;
-    t->staged_labels[t->n_staged++] = lbl;
+    t->staged_labels[t->n_staged] = lbl;
+    (void)gv_id_map_put(&t->staged_at, id, t->n_staged);
+    t->n_staged++;
     return id;
 }
 
@@ -1701,6 +1742,7 @@ void graph_destroy(GV_GraphDB *g)
             LabelEntry *next = e->next;
             gv_free(e->label);
             if (e->cap) gv_free(e->ids);
+            gv_id_map_free(&label_slot(e)->at);
             gv_free(e);
             e = next;
         }
@@ -2264,8 +2306,10 @@ int graph_find_nodes_by_prop(const GV_GraphDB *g, const char *key,
     graph_read_lock(g);
     int count = 0;
     if (min_val.type != GV_PROP_NULL && min_val.type == max_val.type && pidx_has_key(g, key)) {
-        count = graph_prop_index_find_range(g->prop_index, key, min_val, max_val,
-                                            out_ids, max_count);
+        count = gv_prop_compare(min_val, max_val) == 0
+                    ? graph_prop_index_find_exact(g->prop_index, key, min_val, out_ids, max_count)
+                    : graph_prop_index_find_range(g->prop_index, key, min_val, max_val,
+                                                  out_ids, max_count);
         graph_read_unlock(g);
         return count;
     }

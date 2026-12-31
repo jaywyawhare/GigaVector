@@ -6,6 +6,7 @@
 #include "features/knowledge_graph_internal.h"
 #include "core/id_map.h"
 #include "core/memory.h"
+#include "core/numfmt.h"
 #include "core/utils.h"
 
 #include <stdio.h>
@@ -43,7 +44,8 @@ typedef struct {
     size_t vend[CY_MAXNODE];
     Hops hops[CY_MAXNODE];
     Reach reach[CY_MAXNODE];
-    const char *seed_key[CY_MAXNODE], *seed_val[CY_MAXNODE];
+    const char *seed_key[CY_MAXNODE][CY_MAXCOND], *seed_val[CY_MAXNODE][CY_MAXCOND];
+    unsigned char nseed[CY_MAXNODE];
     Ids seed[CY_MAXNODE];
     char *list[CY_MAXNODE], *path;
 } Level;
@@ -120,10 +122,85 @@ static int expr_bound(const Expr *e, const Row *row) {
 
 /** @brief The one text under @p prop that equals the number @p d, or NULL when the index may hold several, as 1 and 1.0. */
 static const char *number_text(const Run *m, const char *prop, double d) {
-    char buf[24];
-    if (!(d > -1e15 && d < 1e15) || d != (double)(long long)d || !kg_prop_index_plain_locked(m->kg, prop)) return NULL;
-    snprintf(buf, sizeof(buf), "%lld", (long long)d);
+    char buf[48];
+    if (!(d > -1e15 && d < 1e15) || !kg_prop_index_plain_locked(m->kg, prop)) return NULL;
+    if (d == (double)(long long)d) snprintf(buf, sizeof(buf), "%lld", (long long)d);
+    else gv_fmt_double_short(buf, sizeof(buf), d);
     return cy_intern(buf);
+}
+
+/** @brief Text of @p prop on entity @p id, including the name; NULL when missing. */
+static const char *entity_text(const GV_KnowledgeGraph *kg, uint64_t id, const char *prop) {
+    if (strcmp(prop, KG_NAME_KEY) == 0) {
+        const GV_KGEntity *e = kg_get_entity_locked(kg, id);
+        return e ? e->name : NULL;
+    }
+    return kg_get_entity_prop_locked(kg, id, prop);
+}
+
+/** @brief Keep a smaller candidate list on pattern node @p i of @p l. */
+static void seed_keep(Level *l, size_t i, const Ids *ids) {
+    Ids *s = &l->seed[i];
+    if (!ids->known || (s->known && s->n <= ids->n)) return;
+    uint64_t *v = (uint64_t *)gv_realloc(s->v, (ids->n + 1) * sizeof(uint64_t));
+    if (!v) return;
+    if (ids->n) memcpy(v, ids->v, ids->n * sizeof(uint64_t));
+    *s = (Ids){v, ids->n, 1};
+}
+
+typedef struct {
+    Ids *out;
+    const char *want;
+    Cmp op;
+} PredHit;
+
+/** @brief Keep @p id when its stored text @p value matches the predicate in @p ctx. */
+static int pred_hit(void *ctx, GV_PropValue value, uint64_t id) {
+    PredHit *h = (PredHit *)ctx;
+    const char *have = value.type == GV_PROP_STRING ? value.as.s : NULL;
+    if (!have) return 0;
+    CyVal a = {.t = CT_STR, .s = have}, b = {.t = CT_STR, .s = h->want};
+    int keep = 0;
+    if (h->op == C_EQ) keep = cy_val_cmp(&a, &b) == 0;
+    else {
+        size_t n = strlen(have), m = strlen(h->want);
+        keep = n >= m && memcmp(have, h->want, m) == 0;
+    }
+    if (!keep) return 0;
+    uint64_t *v = (uint64_t *)gv_realloc(h->out->v, (h->out->n + 2) * sizeof(uint64_t));
+    if (!v) return 1;
+    h->out->v = v;
+    h->out->v[h->out->n++] = id;
+    return 0;
+}
+
+/** @brief Collect entities whose indexed @p prop matches @p op @p want; 0 when no index covers @p prop. */
+static int index_pred(const Run *m, const char *prop, Cmp op, const char *want, Ids *out) {
+    out->n = 0;
+    out->known = 0;
+    if (!want) return 0;
+    if (strcmp(prop, KG_NAME_KEY) == 0) {
+        if (op == C_EQ) return 0;
+        PredHit hit = {out, want, op};
+        for (size_t b = 0; b < m->kg->name_bucket_count; b++) {
+            for (KG_IndexEntry *e = m->kg->name_index[b]; e; e = e->next) {
+                for (size_t i = 0; i < e->list.count; i++) {
+                    uint64_t id = e->list.ids[i];
+                    const char *name = entity_text(m->kg, id, KG_NAME_KEY);
+                    GV_PropValue v = {.type = GV_PROP_STRING, .as.s = (char *)(name ? name : "")};
+                    if (name && pred_hit(&hit, v, id)) return 0;
+                }
+            }
+        }
+        out->known = 1;
+        return 1;
+    }
+    if (kg_prop_index_count_locked(m->kg, prop, want) < 0 && op == C_EQ) return 0;
+    if (kg_prop_index_count_locked(m->kg, prop, "") < 0) return 0;
+    PredHit hit = {out, want, op};
+    if (graph_prop_index_visit_nodes(m->kg->prop_index, prop, pred_hit, &hit)) return 0;
+    out->known = 1;
+    return 1;
 }
 
 /** @brief Note `var.prop = constant` conditions as index probes. */
@@ -137,15 +214,22 @@ static void find_seeds(Run *m) {
             const char *text = v->k == OPD_PARAM ? cy_param_lookup(v->var) : v->k == OPD_LIT && v->littype < 3 ? v->lit : NULL;
             double d;
             if (!text || !text[0]) continue;
-            if (cy_is_num(text, &d) && !(text = number_text(m, p->prop, d))) continue;
+            int numeric = cy_is_num(text, &d);
+            const char *probe = numeric ? number_text(m, p->prop, d) : text;
             if (strcmp(p->prop, KG_NAME_KEY) != 0 && kg_prop_index_count_locked(m->kg, p->prop, text) < 0) continue;
             for (size_t k = 0; k < m->req->npat; k++) {
                 Level *l = &m->lv[k];
-                for (size_t i = 0; i < l->p->nn; i++)
-                    if (l->nvar[i] && !l->seed_key[i] && strcmp(l->nvar[i], p->var) == 0) {
-                        l->seed_key[i] = p->prop;
-                        l->seed_val[i] = text;
+                for (size_t i = 0; i < l->p->nn; i++) {
+                    if (!l->nvar[i] || strcmp(l->nvar[i], p->var) != 0) continue;
+                    if (probe && l->nseed[i] < CY_MAXCOND) {
+                        l->seed_key[i][l->nseed[i]] = p->prop;
+                        l->seed_val[i][l->nseed[i]++] = probe;
+                    } else if (numeric) {
+                        Ids ids = {0};
+                        if (index_pred(m, p->prop, C_EQ, text, &ids)) seed_keep(l, i, &ids);
+                        gv_free(ids.v);
                     }
+                }
             }
         }
     }
@@ -175,7 +259,23 @@ static int seed_add(const Run *m, const char *prop, const char *text, Ids *out) 
     if (!prop && (!num || d < 0 || d >= 9e15 || d != (double)(uint64_t)d)) return 1;
     if (prop) {
         Source s;
-        if (num) text = number_text(m, prop, d);
+        if (num) {
+            const char *probe = number_text(m, prop, d);
+            if (probe) text = probe;
+            else {
+                Ids ids = {0};
+                int ok = index_pred(m, prop, C_EQ, text, &ids);
+                if (!ok) { gv_free(ids.v); return 0; }
+                n = ids.n;
+                uint64_t *v = (uint64_t *)gv_realloc(out->v, (out->n + n + 1) * sizeof(uint64_t));
+                if (!v) { gv_free(ids.v); return 0; }
+                out->v = v;
+                if (n) memcpy(out->v + out->n, ids.v, n * sizeof(uint64_t));
+                out->n += n;
+                gv_free(ids.v);
+                return 1;
+            }
+        }
         if (!text || !text[0]) return 0;
         n = probe_count(m->kg, prop, text, &s);
         if (n > kg_entity_count_locked(m->kg)) return 0;
@@ -249,14 +349,8 @@ static void find_seed_ids(Run *m) {
         }
         for (size_t k = 0; k < m->req->npat && ids.known; k++) {
             Level *l = &m->lv[k];
-            for (size_t i = 0; i < l->p->nn; i++) {
-                Ids *s = &l->seed[i];
-                if (!l->nvar[i] || strcmp(l->nvar[i], var) != 0 || (s->known && s->n <= ids.n)) continue;
-                uint64_t *v = (uint64_t *)gv_realloc(s->v, (ids.n + 1) * sizeof(uint64_t));
-                if (!v) continue;
-                if (ids.n) memcpy(v, ids.v, ids.n * sizeof(uint64_t));
-                *s = (Ids){v, ids.n, 1};
-            }
+            for (size_t i = 0; i < l->p->nn; i++)
+                if (l->nvar[i] && strcmp(l->nvar[i], var) == 0) seed_keep(l, i, &ids);
         }
         gv_free(ids.v);
     }
@@ -276,8 +370,9 @@ static size_t node_plan(const Run *m, const Level *l, size_t i, const Row *in, S
         *src = CS_IDS;
         best = l->seed[i].n;
     }
-    for (size_t j = 0; j <= n->props.np; j++) {
-        const char *k = j < n->props.np ? n->props.pk[j] : l->seed_key[i], *v = j < n->props.np ? n->props.pv[j] : l->seed_val[i];
+    for (size_t j = 0; j < n->props.np + l->nseed[i]; j++) {
+        const char *k = j < n->props.np ? n->props.pk[j] : l->seed_key[i][j - n->props.np];
+        const char *v = j < n->props.np ? n->props.pv[j] : l->seed_val[i][j - n->props.np];
         if (!k) continue;
         Source s;
         size_t c = v ? probe_count(m->kg, k, v, &s) : 0;
@@ -288,7 +383,58 @@ static size_t node_plan(const Run *m, const Level *l, size_t i, const Row *in, S
         *key = k;
         *val = v;
     }
+    for (size_t c = 0; c < m->ncond; c++) {
+        const Expr *e = m->cond[c];
+        if (e->k != EX_CMP || e->op != C_EQ) continue;
+        for (int side = 0; side < 2; side++) {
+            const Opd *p = side ? &e->b : &e->a, *o = side ? &e->a : &e->b;
+            if (p->k != OPD_PROP || !p->prop || !l->nvar[i] || strcmp(p->var, l->nvar[i]) != 0) continue;
+            if (o->k != OPD_PROP || !o->prop || cy_opd_bound(o, in) != 1) continue;
+            const Bind *b = cy_row_find(in, o->var);
+            if (!b || b->is_rel || b->is_val) continue;
+            const char *text = entity_text(m->kg, b->id, o->prop);
+            double d;
+            if (!text || !text[0]) return 0;
+            if (cy_is_num(text, &d) && !(text = number_text(m, p->prop, d))) continue;
+            if (strcmp(p->prop, KG_NAME_KEY) != 0 && kg_prop_index_count_locked(m->kg, p->prop, text) < 0) continue;
+            Source s;
+            size_t nprobe = probe_count(m->kg, p->prop, text, &s);
+            if (nprobe > best || nprobe == SIZE_MAX) continue;
+            best = nprobe;
+            *src = s;
+            *key = p->prop;
+            *val = text;
+        }
+    }
     return best;
+}
+
+/** @brief Seed a selective `prop STARTS WITH prefix` from the name or property index. */
+static void find_seed_pred(Run *m) {
+    for (size_t c = 0; c < m->ncond; c++) {
+        const Expr *e = m->cond[c];
+        if (e->k != EX_CMP || e->op != C_STARTS || e->a.k != OPD_PROP || !e->a.prop) continue;
+        const Opd *p = &e->a, *v = &e->b;
+        const char *text = v->k == OPD_PARAM ? cy_param_lookup(v->var) : v->k == OPD_LIT && v->littype < 3 ? v->lit : NULL;
+        if (!text) continue;
+        Ids ids = {0};
+        if (!index_pred(m, p->prop, C_STARTS, text, &ids) || cy_failed() || ids.n * 4 >= kg_entity_count_locked(m->kg)) {
+            gv_free(ids.v);
+            continue;
+        }
+        if (ids.n > 1) {
+            size_t n = 1;
+            qsort(ids.v, ids.n, sizeof(*ids.v), gdb_u64_cmp);
+            for (size_t i = 1; i < ids.n; i++) if (ids.v[i] != ids.v[n - 1]) ids.v[n++] = ids.v[i];
+            ids.n = n;
+        }
+        for (size_t k = 0; k < m->req->npat; k++) {
+            Level *l = &m->lv[k];
+            for (size_t i = 0; i < l->p->nn; i++)
+                if (l->nvar[i] && strcmp(l->nvar[i], p->var) == 0) seed_keep(l, i, &ids);
+        }
+        gv_free(ids.v);
+    }
 }
 
 /** @brief Note after which step of level @p k each open condition has all its variables. */
@@ -888,6 +1034,7 @@ int cy_match(const CyMatch *req, const Row *rows, size_t n) {
     memset(m.cond_level, CY_LATER, sizeof(m.cond_level));
     find_seeds(&m);
     find_seed_ids(&m);
+    find_seed_pred(&m);
     for (size_t r = 0; r < n && !m.stop && !cy_failed(); r++) {
         m.found = 0;
         match_level(&m, 0, &rows[r]);

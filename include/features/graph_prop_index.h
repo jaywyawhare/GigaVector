@@ -28,6 +28,14 @@ int graph_prop_index_find_range(const GV_GraphPropIndex *idx, const char *key,
                                 GV_PropValue min_val, GV_PropValue max_val,
                                 uint64_t *out_ids, size_t max_count);
 
+/**
+ * @brief Call @p fn for every node stored under @p key until it returns nonzero.
+ * @return 0, or the nonzero value @p fn returned.
+ */
+int graph_prop_index_visit_nodes(const GV_GraphPropIndex *idx, const char *key,
+                                 int (*fn)(void *ctx, GV_PropValue value, uint64_t node_id),
+                                 void *ctx);
+
 int graph_prop_index_add_edge(GV_GraphPropIndex *idx, const char *key,
                               GV_PropValue value, uint64_t edge_id);
 int graph_prop_index_remove_edge(GV_GraphPropIndex *idx, const char *key,
