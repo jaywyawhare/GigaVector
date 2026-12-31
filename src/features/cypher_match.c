@@ -45,7 +45,7 @@ typedef struct {
     Hops hops[CY_MAXNODE];
     Reach reach[CY_MAXNODE];
     const char *seed_key[CY_MAXNODE][CY_MAXCOND], *seed_val[CY_MAXNODE][CY_MAXCOND];
-    unsigned char nseed[CY_MAXNODE];
+    unsigned char nseed[CY_MAXNODE], predseed[CY_MAXNODE];
     Ids seed[CY_MAXNODE];
     char *list[CY_MAXNODE], *path;
 } Level;
@@ -152,21 +152,38 @@ typedef struct {
     Ids *out;
     const char *want;
     Cmp op;
+    size_t cap, scanned;
 } PredHit;
+
+/** @brief 2 when a capped probe's scanned prefix already looks too broad to seed. */
+static int pred_scan_broad(PredHit *h) {
+    h->scanned++;
+    if (!h->cap || h->scanned < 64 || h->out->n * 5 < h->scanned * 3) return 0;
+    h->out->n = h->cap;
+    return 2;
+}
 
 /** @brief Keep @p id when its stored text @p value matches the predicate in @p ctx. */
 static int pred_hit(void *ctx, GV_PropValue value, uint64_t id) {
     PredHit *h = (PredHit *)ctx;
     const char *have = value.type == GV_PROP_STRING ? value.as.s : NULL;
-    if (!have) return 0;
-    CyVal a = {.t = CT_STR, .s = have}, b = {.t = CT_STR, .s = h->want};
     int keep = 0;
-    if (h->op == C_EQ) keep = cy_val_cmp(&a, &b) == 0;
-    else {
+    if (!have) return pred_scan_broad(h);
+    if (h->op == C_EQ) {
+        CyVal a = {.t = CT_STR, .s = have}, b = {.t = CT_STR, .s = h->want};
+        keep = cy_val_cmp(&a, &b) == 0;
+    } else {
         size_t n = strlen(have), m = strlen(h->want);
         keep = n >= m && memcmp(have, h->want, m) == 0;
     }
-    if (!keep) return 0;
+    if (!keep) return pred_scan_broad(h);
+    if (h->cap) {
+        if (h->out->n >= h->cap) return 2;
+        h->out->v[h->out->n++] = id;
+        if (h->out->n >= h->cap) return 2;
+        return pred_scan_broad(h);
+    }
+    h->scanned++;
     uint64_t *v = (uint64_t *)gv_realloc(h->out->v, (h->out->n + 2) * sizeof(uint64_t));
     if (!v) return 1;
     h->out->v = v;
@@ -174,21 +191,40 @@ static int pred_hit(void *ctx, GV_PropValue value, uint64_t id) {
     return 0;
 }
 
-/** @brief Collect entities whose indexed @p prop matches @p op @p want; 0 when no index covers @p prop. */
-static int index_pred(const Run *m, const char *prop, Cmp op, const char *want, Ids *out) {
+/** @brief Collect entities whose indexed @p prop matches @p op @p want, limited to @p label; 0 when no index covers @p prop. */
+static int index_pred(const Run *m, const char *prop, Cmp op, const char *want, const char *label, size_t cap, Ids *out) {
     out->n = 0;
     out->known = 0;
     if (!want) return 0;
+    if (cap) {
+        gv_free(out->v);
+        out->v = (uint64_t *)gv_alloc((cap + 1) * sizeof(uint64_t));
+        if (!out->v) return 0;
+    }
     if (strcmp(prop, KG_NAME_KEY) == 0) {
         if (op == C_EQ) return 0;
-        PredHit hit = {out, want, op};
-        for (size_t b = 0; b < m->kg->name_bucket_count; b++) {
-            for (KG_IndexEntry *e = m->kg->name_index[b]; e; e = e->next) {
-                for (size_t i = 0; i < e->list.count; i++) {
-                    uint64_t id = e->list.ids[i];
-                    const char *name = entity_text(m->kg, id, KG_NAME_KEY);
-                    GV_PropValue v = {.type = GV_PROP_STRING, .as.s = (char *)(name ? name : "")};
-                    if (name && pred_hit(&hit, v, id)) return 0;
+        PredHit hit = {out, want, op, cap, 0};
+        size_t nlabel = 0;
+        const uint64_t *lids = label ? gdb_label_ids(m->kg->g, label, &nlabel) : NULL;
+        if (label) {
+            for (size_t i = 0; i < nlabel; i++) {
+                const char *name = entity_text(m->kg, lids[i], KG_NAME_KEY);
+                GV_PropValue v = {.type = GV_PROP_STRING, .as.s = (char *)(name ? name : "")};
+                int rc = name ? pred_hit(&hit, v, lids[i]) : pred_scan_broad(&hit);
+                if (rc == 1) return 0;
+                if (rc == 2) { out->known = 1; return 1; }
+            }
+        } else {
+            for (size_t b = 0; b < m->kg->name_bucket_count; b++) {
+                for (KG_IndexEntry *e = m->kg->name_index[b]; e; e = e->next) {
+                    for (size_t i = 0; i < e->list.count; i++) {
+                        uint64_t id = e->list.ids[i];
+                        const char *name = entity_text(m->kg, id, KG_NAME_KEY);
+                        GV_PropValue v = {.type = GV_PROP_STRING, .as.s = (char *)(name ? name : "")};
+                        int rc = name ? pred_hit(&hit, v, id) : pred_scan_broad(&hit);
+                        if (rc == 1) return 0;
+                        if (rc == 2) { out->known = 1; return 1; }
+                    }
                 }
             }
         }
@@ -197,8 +233,21 @@ static int index_pred(const Run *m, const char *prop, Cmp op, const char *want, 
     }
     if (kg_prop_index_count_locked(m->kg, prop, want) < 0 && op == C_EQ) return 0;
     if (kg_prop_index_count_locked(m->kg, prop, "") < 0) return 0;
-    PredHit hit = {out, want, op};
-    if (graph_prop_index_visit_nodes(m->kg->prop_index, prop, pred_hit, &hit)) return 0;
+    PredHit hit = {out, want, op, cap, 0};
+    if (label) {
+        size_t nlabel = 0;
+        const uint64_t *lids = gdb_label_ids(m->kg->g, label, &nlabel);
+        for (size_t i = 0; i < nlabel; i++) {
+            const char *have = entity_text(m->kg, lids[i], prop);
+            GV_PropValue v = {.type = GV_PROP_STRING, .as.s = (char *)(have ? have : "")};
+            int rc = have ? pred_hit(&hit, v, lids[i]) : pred_scan_broad(&hit);
+            if (rc == 1) return 0;
+            if (rc == 2) { out->known = 1; return 1; }
+        }
+    } else {
+        int rc = graph_prop_index_visit_nodes(m->kg->prop_index, prop, pred_hit, &hit);
+        if (rc == 1) return 0;
+    }
     out->known = 1;
     return 1;
 }
@@ -226,7 +275,7 @@ static void find_seeds(Run *m) {
                         l->seed_val[i][l->nseed[i]++] = probe;
                     } else if (numeric) {
                         Ids ids = {0};
-                        if (index_pred(m, p->prop, C_EQ, text, &ids)) seed_keep(l, i, &ids);
+                        if (index_pred(m, p->prop, C_EQ, text, NULL, 0, &ids)) seed_keep(l, i, &ids);
                         gv_free(ids.v);
                     }
                 }
@@ -264,7 +313,7 @@ static int seed_add(const Run *m, const char *prop, const char *text, Ids *out) 
             if (probe) text = probe;
             else {
                 Ids ids = {0};
-                int ok = index_pred(m, prop, C_EQ, text, &ids);
+                int ok = index_pred(m, prop, C_EQ, text, NULL, 0, &ids);
                 if (!ok) { gv_free(ids.v); return 0; }
                 n = ids.n;
                 uint64_t *v = (uint64_t *)gv_realloc(out->v, (out->n + n + 1) * sizeof(uint64_t));
@@ -409,31 +458,137 @@ static size_t node_plan(const Run *m, const Level *l, size_t i, const Row *in, S
     return best;
 }
 
+/** @brief Entity id at sample slot @p at; @p lids is NULL when every entity is in scope. */
+static uint64_t pred_slot_id(const Run *m, const uint64_t *lids, size_t at) {
+    uint64_t id, last, step;
+    if (lids) return lids[at];
+    last = m->kg->g->next_node_id;
+    id = (uint64_t)at + 1;
+    if (id < last && kg_get_entity_locked(m->kg, id)) return id;
+    for (step = 1; step < last; step++) {
+        uint64_t cand = id + step;
+        if (cand >= last) cand -= last - 1;
+        if (cand && cand < last && kg_get_entity_locked(m->kg, cand)) return cand;
+    }
+    return 0;
+}
+
+/** @brief Count prefix hits in @p sample slots starting at stride offset @p off. */
+static size_t pred_sample_hits(const Run *m, const char *prop, const char *want, const uint64_t *lids,
+                               size_t n, size_t sample, size_t off, size_t *lead, char *stem, size_t *stemlen,
+                               size_t stemcap) {
+    size_t hits = 0, heads = 0, mlen = strlen(want);
+    for (size_t s = 0; s < sample; s++) {
+        size_t at = (s * n / sample + off) % n;
+        const char *have = entity_text(m->kg, pred_slot_id(m, lids, at), prop);
+        size_t len = have ? strlen(have) : 0;
+        if (lead && have && mlen && have[0] == want[0]) heads++;
+        if (stem && stemlen && have) {
+            size_t i = 0;
+            if (!*stemlen) {
+                while (have[i] && i < stemcap) {
+                    stem[i] = have[i];
+                    i++;
+                }
+                *stemlen = i;
+            } else {
+                while (i < *stemlen && have[i] && stem[i] == have[i]) i++;
+                *stemlen = i;
+            }
+        }
+        if (have && len >= mlen && memcmp(have, want, mlen) == 0 && ++hits * 4 >= sample) {
+            if (lead) *lead = heads;
+            return hits;
+        }
+    }
+    if (lead) *lead = heads;
+    return hits;
+}
+
+/** @brief 1 when samples look too broad to seed @p want, -1 when a sample is inconclusive. */
+static int pred_broad(const Run *m, const char *prop, const char *want, const char *label, size_t scope) {
+    size_t n = 0, sample = 32, hits, first, off, first_lead = 0, lead = 0, mlen, stemlen = 0, stemcap, cmp;
+    const uint64_t *lids = NULL;
+    char stem[64];
+    int stem_on;
+    if (!want || scope < sample) return 0;
+    if (label) {
+        lids = gdb_label_ids(m->kg->g, label, &n);
+        if (!n) return 1;
+    } else {
+        n = kg_entity_count_locked(m->kg);
+        if (!n) return 1;
+    }
+    mlen = strlen(want);
+    stem_on = mlen > 2;
+    stemcap = mlen < sizeof stem ? mlen : sizeof stem;
+    first = pred_sample_hits(m, prop, want, lids, n, sample, 0, stem_on ? &first_lead : NULL,
+                             stem_on ? stem : NULL, stem_on ? &stemlen : NULL, stemcap);
+    if (first * 4 >= sample) return 1;
+    if (mlen <= 1) return 1;
+    if (!first && mlen == 2) return 1;
+    if (mlen > 2 && !first && stemlen >= 2) {
+        cmp = stemlen < mlen ? stemlen : mlen;
+        if (cmp && memcmp(stem, want, cmp) != 0) return 1;
+    }
+    off = n / (sample * 2);
+    if (!off) off = n > 1 ? 1 : 0;
+    if (!off) return first ? -1 : 0;
+    hits = pred_sample_hits(m, prop, want, lids, n, sample, off, stem_on ? &lead : NULL,
+                            stem_on ? stem : NULL, stem_on ? &stemlen : NULL, stemcap);
+    if (hits * 4 >= sample) return 1;
+    if (mlen > 2 && !first && !hits && !first_lead && !lead) return 1;
+    if (mlen > 2 && !first && !hits && stemlen >= 2) {
+        cmp = stemlen < mlen ? stemlen : mlen;
+        if (cmp && memcmp(stem, want, cmp) != 0) return 1;
+    }
+    return -1;
+}
+
 /** @brief Seed a selective `prop STARTS WITH prefix` from the name or property index. */
 static void find_seed_pred(Run *m) {
     for (size_t c = 0; c < m->ncond; c++) {
         const Expr *e = m->cond[c];
         if (e->k != EX_CMP || e->op != C_STARTS || e->a.k != OPD_PROP || !e->a.prop) continue;
         const Opd *p = &e->a, *v = &e->b;
-        const char *text = v->k == OPD_PARAM ? cy_param_lookup(v->var) : v->k == OPD_LIT && v->littype < 3 ? v->lit : NULL;
+        if (v->k != OPD_LIT && v->k != OPD_PARAM) continue;
+        const Row none = {0};
+        CyVal val = cy_eval_val(v, &none);
+        char *text = val.t == CT_NULL ? NULL : cy_val_render(&val);
+        cy_val_free(&val);
         if (!text) continue;
-        Ids ids = {0};
-        if (!index_pred(m, p->prop, C_STARTS, text, &ids) || cy_failed() || ids.n * 4 >= kg_entity_count_locked(m->kg)) {
-            gv_free(ids.v);
-            continue;
-        }
-        if (ids.n > 1) {
-            size_t n = 1;
-            qsort(ids.v, ids.n, sizeof(*ids.v), gdb_u64_cmp);
-            for (size_t i = 1; i < ids.n; i++) if (ids.v[i] != ids.v[n - 1]) ids.v[n++] = ids.v[i];
-            ids.n = n;
-        }
         for (size_t k = 0; k < m->req->npat; k++) {
             Level *l = &m->lv[k];
-            for (size_t i = 0; i < l->p->nn; i++)
-                if (l->nvar[i] && strcmp(l->nvar[i], p->var) == 0) seed_keep(l, i, &ids);
+            for (size_t i = 0; i < l->p->nn; i++) {
+                const char *label;
+                Ids ids = {0};
+                size_t scope, was, cap = 0;
+                int had, broad;
+                if (!l->nvar[i] || strcmp(l->nvar[i], p->var) != 0) continue;
+                label = l->p->node[i].label;
+                scope = label ? kg_type_count_locked(m->kg, label) : kg_entity_count_locked(m->kg);
+                broad = pred_broad(m, p->prop, text, label, scope);
+                if (broad > 0) continue;
+                if (broad < 0) cap = (scope + 3) / 4;
+                if (!index_pred(m, p->prop, C_STARTS, text, label, cap, &ids) || cy_failed() ||
+                    (cap && ids.n >= cap) || ids.n * 4 >= scope) {
+                    gv_free(ids.v);
+                    continue;
+                }
+                if (ids.n > 1) {
+                    size_t n = 1;
+                    qsort(ids.v, ids.n, sizeof(*ids.v), gdb_u64_cmp);
+                    for (size_t j = 1; j < ids.n; j++) if (ids.v[j] != ids.v[n - 1]) ids.v[n++] = ids.v[j];
+                    ids.n = n;
+                }
+                had = l->seed[i].known;
+                was = l->seed[i].n;
+                seed_keep(l, i, &ids);
+                if (l->seed[i].known && l->seed[i].n == ids.n && (!had || ids.n < was)) l->predseed[i] = 1;
+                gv_free(ids.v);
+            }
         }
-        gv_free(ids.v);
+        gv_free(text);
     }
 }
 
@@ -994,6 +1149,7 @@ static void match_level(Run *m, size_t k, const Row *in) {
     }
     int check = src == CS_ALL ? 0 : src != CS_TYPE || n->props.np > 0 || n->nlabels > 1;
     if (n->props.np > 0) check = 1;
+    if (src == CS_IDS && l->predseed[start] && n->props.np == 0 && n->nlabels <= 1) check = 0;
     size_t mark = l->row.n;
     int last = p->nn == 1 && l->pathvar;
     for (size_t c = 0; c < got && !m->stop && !m->q->oom; c++) {

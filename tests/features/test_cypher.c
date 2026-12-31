@@ -82,6 +82,597 @@ static void test_planner(void) {
     kg_destroy(kg);
 }
 
+static void test_starts_render(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char qs[160];
+    const char *names[] = {"1abc", "1.0zz", "1.5xx", "2abc", "2.0aa", "1.00yy", "0zero", "-1neg"};
+    for (int i = 0; i < 20; i++) {
+        snprintf(qs, sizeof(qs), "CREATE (:Fill {name:'f%d'})", i);
+        ASSERT(q(cy, qs, &r) == 0, "starts filler CREATE");
+        cypher_free_result(&r);
+    }
+    for (int i = 0; i < 8; i++) {
+        snprintf(qs, sizeof(qs), "CREATE (:P {name:'%s'})", names[i]);
+        ASSERT(q(cy, qs, &r) == 0, "starts name CREATE");
+        cypher_free_result(&r);
+    }
+    ASSERT(q(cy, "CREATE (:Person {name:'Alice', age:'1'})", &r) == 0, "starts Alice CREATE");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "CREATE (:Person {name:'Bob', age:'1.0'})", &r) == 0, "starts Bob CREATE");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "CREATE (:Person {name:'Cara', age:'10'})", &r) == 0, "starts Cara CREATE");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "CREATE INDEX FOR (p:Person) ON (p.age)", &r) == 0, "starts CREATE INDEX age");
+    cypher_free_result(&r);
+
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH 1.0 RETURN p.name ORDER BY p.name", &r) == 0
+           && r.row_count == 4 && strcmp(cell(&r,0,0),"1.00yy")==0 && strcmp(cell(&r,1,0),"1.0zz")==0
+           && strcmp(cell(&r,2,0),"1.5xx")==0 && strcmp(cell(&r,3,0),"1abc")==0,
+           "STARTS WITH 1.0 uses rendered prefix 1");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH 1.50 RETURN p.name ORDER BY p.name", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"1.5xx")==0, "STARTS WITH 1.50 uses rendered prefix 1.5");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH 2.0 RETURN p.name ORDER BY p.name", &r) == 0
+           && r.row_count == 2 && strcmp(cell(&r,0,0),"2.0aa")==0 && strcmp(cell(&r,1,0),"2abc")==0,
+           "STARTS WITH 2.0 uses rendered prefix 2");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH '1.0' RETURN p.name ORDER BY p.name", &r) == 0
+           && r.row_count == 2 && strcmp(cell(&r,0,0),"1.00yy")==0 && strcmp(cell(&r,1,0),"1.0zz")==0,
+           "STARTS WITH '1.0' keeps the string prefix");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:Person) WHERE p.age STARTS WITH 1.0 RETURN p.name, p.age ORDER BY p.name", &r) == 0
+           && r.row_count == 3 && strcmp(cell(&r,0,0),"Alice")==0 && strcmp(cell(&r,0,1),"1")==0
+           && strcmp(cell(&r,1,0),"Bob")==0 && strcmp(cell(&r,1,1),"1.0")==0
+           && strcmp(cell(&r,2,0),"Cara")==0 && strcmp(cell(&r,2,1),"10")==0,
+           "indexed age STARTS WITH 1.0 matches 1, 1.0 and 10");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH '1' RETURN p.name ORDER BY p.name", &r) == 0
+           && r.row_count == 4, "string STARTS WITH '1'");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH 1.00 RETURN p.name ORDER BY p.name", &r) == 0
+           && r.row_count == 4 && strcmp(cell(&r,0,0),"1.00yy")==0 && strcmp(cell(&r,3,0),"1abc")==0,
+           "STARTS WITH 1.00 uses rendered prefix 1");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH '1.00' RETURN p.name", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"1.00yy")==0, "STARTS WITH '1.00' keeps the string prefix");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH 0.0 RETURN p.name", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"0zero")==0, "STARTS WITH 0.0 uses rendered prefix 0");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH -1.0 RETURN p.name", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"-1neg")==0, "STARTS WITH -1.0 uses rendered prefix -1");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH 1.0 AND p.name CONTAINS 'z' RETURN p.name", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"1.0zz")==0, "AND keeps rendered STARTS WITH");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (a:Person), (b:P) WHERE a.age STARTS WITH 1.0 AND b.name = '1.0zz' RETURN a.name ORDER BY a.name", &r) == 0
+           && r.row_count == 3 && strcmp(cell(&r,0,0),"Alice")==0 && strcmp(cell(&r,2,0),"Cara")==0,
+           "join keeps rendered STARTS WITH");
+    cypher_free_result(&r);
+    cypher_set_parameter(cy, "pre", "1.0");
+    ASSERT(q(cy, "MATCH (p:P) WHERE p.name STARTS WITH $pre RETURN p.name ORDER BY p.name", &r) == 0
+           && r.row_count == 2 && strcmp(cell(&r,0,0),"1.00yy")==0 && strcmp(cell(&r,1,0),"1.0zz")==0,
+           "STARTS WITH $pre keeps param text 1.0");
+    cypher_free_result(&r);
+
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_label(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char qs[160];
+    for (int i = 0; i < 200; i++) {
+        snprintf(qs, sizeof(qs), "CREATE (:P {name:'%dabc'})", i);
+        ASSERT(q(cy, qs, &r) == 0, "starts labeled P CREATE");
+        cypher_free_result(&r);
+    }
+    for (int i = 0; i < 20; i++) {
+        snprintf(qs, sizeof(qs), "CREATE (:T {name:'%dxyz'})", i);
+        ASSERT(q(cy, qs, &r) == 0, "starts labeled T CREATE");
+        cypher_free_result(&r);
+    }
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH '1' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"11")==0, "labeled name STARTS WITH '1' counts T only");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 1.0 RETURN t.name ORDER BY t.name", &r) == 0
+           && r.row_count == 11 && strcmp(cell(&r,0,0),"10xyz")==0 && strcmp(cell(&r,10,0),"1xyz")==0,
+           "labeled name STARTS WITH 1.0 uses rendered prefix 1");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_extra_label(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    GV_GraphDB *g;
+    uint64_t extra, moved;
+    char qs[160];
+    for (int i = 0; i < 80; i++) {
+        snprintf(qs, sizeof(qs), "CREATE (:Fill {name:'f%d'})", i);
+        ASSERT(q(cy, qs, &r) == 0, "starts extra-label filler CREATE");
+        cypher_free_result(&r);
+    }
+    ASSERT(q(cy, "CREATE (:T {name:'1keep'})", &r) == 0, "starts extra-label keep CREATE");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "CREATE (:T {name:'1extra'})", &r) == 0, "starts extra-label extra CREATE");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "CREATE (:P {name:'1pmove'})", &r) == 0, "starts extra-label pmove CREATE");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "CREATE (:Hub {name:'hub'})", &r) == 0, "starts extra-label hub CREATE");
+    cypher_free_result(&r);
+    extra = moved = 0;
+    ASSERT(q(cy, "MATCH (t:T {name:'1extra'}) RETURN id(t)", &r) == 0 && r.row_count == 1, "starts extra-label extra id");
+    if (r.row_count == 1) extra = (uint64_t)strtoull(cell(&r, 0, 0), NULL, 10);
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (p:P {name:'1pmove'}) RETURN id(p)", &r) == 0 && r.row_count == 1, "starts extra-label pmove id");
+    if (r.row_count == 1) moved = (uint64_t)strtoull(cell(&r, 0, 0), NULL, 10);
+    cypher_free_result(&r);
+    g = (GV_GraphDB *)kg_graph(kg);
+    ASSERT(extra && graph_node_add_label(g, extra, "X") == 0, "starts extra-label add X");
+    ASSERT(extra && graph_node_add_label(g, extra, "Y") == 0, "starts extra-label add Y");
+    ASSERT(moved && graph_node_add_label(g, moved, "T") == 0, "starts extra-label add T");
+    ASSERT(q(cy, "MATCH (t:T {name:'1extra'}) SET t.age = '1.0'", &r) == 0, "starts extra-label SET age");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "CREATE INDEX FOR (t:T) ON (t.age)", &r) == 0, "starts extra-label CREATE INDEX age");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (h:Hub {name:'hub'}), (t {name:'1extra'}) CREATE (h)-[:R]->(t)", &r) == 0,
+           "starts extra-label hub relation");
+    cypher_free_result(&r);
+
+    ASSERT(q(cy, "MATCH (t:X) RETURN t.name", &r) == 0 && r.row_count == 1 && strcmp(cell(&r,0,0),"1extra")==0,
+           "MATCH extra label X");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:X {name:'1extra'}) RETURN t.name", &r) == 0 && r.row_count == 0,
+           "checked extra-label inline name drops");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:X) WHERE t.name = '1extra' RETURN t.name", &r) == 0 && r.row_count == 0,
+           "checked extra-label equality drops");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:T:X) RETURN t.name", &r) == 0 && r.row_count == 0, "checked T:X drops extra label");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:X:Y) RETURN t.name", &r) == 0 && r.row_count == 0, "checked X:Y drops extra labels");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (:Hub)-[:R]->(t:X) RETURN t.name", &r) == 0 && r.row_count == 0,
+           "checked hop onto extra label drops");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (h:Hub) WHERE EXISTS { MATCH (h)-[:R]->(t:X) } RETURN h.name", &r) == 0 && r.row_count == 0,
+           "EXISTS hop onto extra label drops");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t {name:'1extra'}) WITH t MATCH (t:X) RETURN t.name", &r) == 0 && r.row_count == 0,
+           "WITH then checked extra label drops");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:X) WHERE t.name STARTS WITH '1' RETURN t.name", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"1extra")==0, "extra-label name STARTS WITH");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "OPTIONAL MATCH (t:X) WHERE t.name STARTS WITH '1' RETURN t.name", &r) == 0
+           && r.row_count == 1 && cell(&r,0,0) && strcmp(cell(&r,0,0),"1extra")==0,
+           "OPTIONAL MATCH extra-label name STARTS WITH");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH '1' RETURN t.name ORDER BY t.name", &r) == 0
+           && r.row_count == 3 && strcmp(cell(&r,0,0),"1extra")==0 && strcmp(cell(&r,1,0),"1keep")==0
+           && strcmp(cell(&r,2,0),"1pmove")==0, "added-label name STARTS WITH keeps pmove");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:X) WHERE t.age STARTS WITH '1' RETURN t.name", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"1extra")==0, "extra-label age STARTS WITH '1'");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:X) WHERE t.age STARTS WITH 1.0 RETURN t.name", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"1extra")==0, "extra-label age STARTS WITH 1.0");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_label_nonsel(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char qs[160];
+    for (int i = 0; i < 40; i++) {
+        snprintf(qs, sizeof(qs), "CREATE (:P {name:'p%d'})", i);
+        ASSERT(q(cy, qs, &r) == 0, "starts nonsel P CREATE");
+        cypher_free_result(&r);
+    }
+    for (int i = 0; i < 30; i++) {
+        snprintf(qs, sizeof(qs), "CREATE (:T {name:'t%d'})", i);
+        ASSERT(q(cy, qs, &r) == 0, "starts nonsel T CREATE");
+        cypher_free_result(&r);
+    }
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"30")==0, "non-selective labeled STARTS WITH 't'");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't1' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"11")==0, "selective labeled STARTS WITH 't1'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_stride_miss(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char sample[1000];
+    memset(sample, 0, sizeof sample);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int s = 0; s < 32; s++) sample[s * 1000 / 32] = 1;
+    for (int i = 0; i < 1000; i++) {
+        snprintf(name, sizeof(name), sample[i] ? "z%d" : "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+    }
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"968")==0, "stride-miss labeled STARTS WITH 't'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_dual32_miss(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[1000];
+    int kept = 0, off = 1000 / 64;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int s = 0; s < 32; s++) hide[s * 1000 / 32] = 1;
+    for (int s = 0; s < 32; s++) hide[(s * 1000 / 32 + off) % 1000] = 1;
+    for (int i = 0; i < 1000; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "z%d" : "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "dual 32-slot miss labeled STARTS WITH 't'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_fewhits_broad(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[1000];
+    int kept = 0, keep_hits = 6, seen = 0;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int s = 0; s < 32; s++) {
+        int at = s * 1000 / 32;
+        if (seen++ >= keep_hits) hide[at] = 1;
+    }
+    for (int i = 0; i < 1000; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "z%d" : "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "few-hit broad labeled STARTS WITH 't'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_secondfew_broad(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[2000];
+    int kept = 0, keep_hits = 6, off = 2000 / 64, nT = 2000;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int s = 0; s < 32; s++) hide[s * nT / 32] = 1;
+    for (int s = keep_hits; s < 32; s++) hide[(s * nT / 32 + off) % nT] = 1;
+    for (int i = 0; i < nT; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "z%d" : "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "second-sample few-hit broad labeled STARTS WITH 't'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_seqhidden_broad(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[2000];
+    int kept = 0, keep_hits = 6, off = 2000 / 64, nT = 2000;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int s = 0; s < 32; s++) hide[s * nT / 32] = 1;
+    for (int i = 0; i < 32; i++) hide[i] = 1;
+    for (int s = keep_hits; s < 32; s++) hide[(s * nT / 32 + off) % nT] = 1;
+    for (int i = 0; i < nT; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "z%d" : "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "sequential-hidden broad labeled STARTS WITH 't'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_seqhidden64_broad(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[2000];
+    int kept = 0, keep_hits = 6, off = 2000 / 64, nT = 2000;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int s = 0; s < 32; s++) hide[s * nT / 32] = 1;
+    for (int i = 0; i < 64; i++) hide[i] = 1;
+    for (int s = keep_hits; s < 32; s++) hide[(s * nT / 32 + off) % nT] = 1;
+    for (int i = 0; i < nT; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "z%d" : "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "64-slot sequential-hidden broad labeled STARTS WITH 't'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static int starts_slot_of(int i, int n, int sample, int off) {
+    for (int s = 0; s < sample; s++)
+        if (i == (s * n / sample + off) % n) return s;
+    return -1;
+}
+
+static void test_starts_hideall_broad(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[2000];
+    int kept = 0, keep_second = 6, nT = 2000;
+    int off32 = nT / 64, off96 = nT / 192;
+    if (!off32) off32 = 1;
+    if (!off96) off96 = 1;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int i = 0; i < nT; i++) {
+        int first = starts_slot_of(i, nT, 32, 0);
+        int second = starts_slot_of(i, nT, 32, off32);
+        int wide = starts_slot_of(i, nT, 96, off96);
+        if (i < 64 || first >= 0 || wide >= 0 || (second >= 0 && second >= keep_second))
+            hide[i] = 1;
+    }
+    for (int i = 0; i < nT; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "z%d" : "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "hide-all sampled broad labeled STARTS WITH 't'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_twochar_broad(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[2000];
+    int kept = 0, keep_second = 6, nT = 2000;
+    int off = nT / 64;
+    if (!off) off = 1;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int i = 0; i < nT; i++) {
+        int first = starts_slot_of(i, nT, 32, 0);
+        int second = starts_slot_of(i, nT, 32, off);
+        if (first >= 0 || (second >= 0 && second >= keep_second))
+            hide[i] = 1;
+    }
+    for (int i = 0; i < nT; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "za%d" : "ta%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 'ta' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "two-character broad labeled STARTS WITH 'ta'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_threechar_broad(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[2000];
+    int kept = 0, nT = 2000;
+    int off = nT / 64;
+    if (!off) off = 1;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int i = 0; i < nT; i++) {
+        int first = starts_slot_of(i, nT, 32, 0);
+        int second = starts_slot_of(i, nT, 32, off);
+        if (first >= 0 || second >= 0)
+            hide[i] = 1;
+    }
+    for (int i = 0; i < nT; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "ztaa%d" : "taa%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 'taa' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "three-character broad labeled STARTS WITH 'taa'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_taa_head(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[2000];
+    int kept = 0, nT = 2000;
+    int off = nT / 64;
+    if (!off) off = 1;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int i = 0; i < nT; i++) {
+        int first = starts_slot_of(i, nT, 32, 0);
+        int second = starts_slot_of(i, nT, 32, off);
+        if (first >= 0 || second >= 0)
+            hide[i] = 1;
+    }
+    for (int i = 0; i < nT; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "tzz%d" : "taa%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 'taa' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "taa-head broad labeled STARTS WITH 'taa'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_t99(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int i = 0; i < 1000; i++) {
+        snprintf(name, sizeof(name), "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+    }
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't99' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"11")==0, "selective labeled STARTS WITH 't99'");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't1' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"111")==0, "selective labeled STARTS WITH 't1'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_dual_miss(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    unsigned char hide[1000];
+    int kept = 0, off = 1000 / 64;
+    memset(hide, 0, sizeof hide);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int s = 0; s < 32; s++) hide[s * 1000 / 32] = 1;
+    for (int s = 0; s < 8; s++) hide[(s * 1000 / 8 + off) % 1000] = 1;
+    for (int i = 0; i < 1000; i++) {
+        snprintf(name, sizeof(name), hide[i] ? "z%d" : "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+        if (!hide[i]) kept++;
+    }
+    snprintf(name, sizeof(name), "%d", kept);
+    ASSERT(q(cy, "MATCH (t:T) WHERE t.name STARTS WITH 't' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0), name)==0, "dual-sample miss labeled STARTS WITH 't'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+static void test_starts_unlabeled(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_CypherResult r;
+    char name[32];
+    for (int i = 0; i < 20000; i++) {
+        snprintf(name, sizeof(name), "p%d", i);
+        kg_add_entity(kg, name, "P", NULL, 0);
+    }
+    for (int i = 0; i < 1000; i++) {
+        snprintf(name, sizeof(name), "t%d", i);
+        kg_add_entity(kg, name, "T", NULL, 0);
+    }
+    ASSERT(q(cy, "MATCH (n) WHERE n.name STARTS WITH 'p' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"20000")==0, "unlabeled STARTS WITH 'p'");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (n) WHERE n.name STARTS WITH '' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"21000")==0, "unlabeled STARTS WITH ''");
+    cypher_free_result(&r);
+    ASSERT(q(cy, "MATCH (n:P) WHERE n.name STARTS WITH 'p' RETURN count(*)", &r) == 0
+           && r.row_count == 1 && strcmp(cell(&r,0,0),"20000")==0, "labeled STARTS WITH 'p'");
+    cypher_free_result(&r);
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
 int main(void) {
     GV_KnowledgeGraph *kg = kg_create(NULL);
     GV_CypherEngine *cy = cypher_create(kg);
@@ -578,6 +1169,23 @@ int main(void) {
     cypher_destroy(cy);
     kg_destroy(kg);
     test_planner();
+    test_starts_render();
+    test_starts_label();
+    test_starts_extra_label();
+    test_starts_label_nonsel();
+    test_starts_stride_miss();
+    test_starts_dual_miss();
+    test_starts_dual32_miss();
+    test_starts_fewhits_broad();
+    test_starts_secondfew_broad();
+    test_starts_seqhidden_broad();
+    test_starts_seqhidden64_broad();
+    test_starts_hideall_broad();
+    test_starts_twochar_broad();
+    test_starts_threechar_broad();
+    test_starts_taa_head();
+    test_starts_t99();
+    test_starts_unlabeled();
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL CYPHER TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }
