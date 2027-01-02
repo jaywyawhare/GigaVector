@@ -207,28 +207,29 @@ GV_HttpResponse *rest_route(const GV_HandlerContext *ctx, const GV_HttpRequest *
     if (!ctx || !request || !request->url) {
         return rest_response_error(GV_HTTP_500_INTERNAL_ERROR, "internal_error", "Invalid request");
     }
-    char path[1024];
-    size_t len = request->url_is_path ? strlen(request->url) : strcspn(request->url, "?");
-    if (len >= sizeof(path)) {
-        return rest_not_found("Endpoint not found");
+    GV_RestMatch found;
+    const GV_RestMatch *match = request->match;
+    if (!match) {
+        char path[1024];
+        size_t len = request->url_is_path ? strlen(request->url) : strcspn(request->url, "?");
+        if (len >= sizeof(path)) return rest_not_found("Endpoint not found");
+        memcpy(path, request->url, len);
+        path[len] = '\0';
+        rest_match(path, request->method, &found);
+        match = &found;
     }
-    memcpy(path, request->url, len);
-    path[len] = '\0';
-
-    GV_RestMatch match;
-    rest_match(path, request->method, &match);
-    uint32_t need = rest_match_permission(&match, request->method);
+    uint32_t need = rest_match_permission(match, request->method);
     if (ctx->config && ctx->config->read_only && (need & ~GV_API_PERM_READ)) {
         return rest_response_error(GV_HTTP_403_FORBIDDEN, "read_only", "Server is in read-only mode");
     }
-    if (request->method == GV_HTTP_UNKNOWN || (!match.route && match.path_known)) {
+    if (request->method == GV_HTTP_UNKNOWN || (!match->route && match->path_known)) {
         return rest_response_error(GV_HTTP_405_METHOD_NOT_ALLOWED, "method_not_allowed",
                                    "Method not allowed for this endpoint");
     }
-    if (!match.route) return rest_not_found("Endpoint not found");
+    if (!match->route) return rest_not_found("Endpoint not found");
     GV_HttpRequest routed = *request;
-    routed.param = match.param;
-    if (match.collection[0]) return rest_with_collection(ctx, &routed, match.collection, match.route->fn);
+    routed.param = match->param;
+    if (match->collection[0]) return rest_with_collection(ctx, &routed, match->collection, match->route->fn);
     /* cppcheck-suppress returnDanglingLifetime */
-    return match.route->fn(ctx, &routed);
+    return match->route->fn(ctx, &routed);
 }

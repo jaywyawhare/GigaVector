@@ -129,6 +129,7 @@ typedef struct {
     const char *principal;             /**< Authenticated principal, NULL if none. */
     const struct GV_ApiPrincipal *identity; /**< Authenticated credential, NULL if none. */
     const char *param;                 /**< Decoded path parameter, set by the router. */
+    const struct GV_RestMatch *match;  /**< What url resolved to for method, or NULL to resolve it when routed. */
     int url_is_path;                   /**< url is a decoded path: a '?' in it is not a query. */
 } GV_HttpRequest;
 

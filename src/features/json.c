@@ -483,10 +483,18 @@ static int parse_hex4(const char *str, unsigned int *out) {
     return 0;
 }
 
-/** @brief Whether @p text is well-formed UTF-8: no overlong forms, surrogates or values past U+10FFFF. */
-static bool utf8_valid(const char *text) {
-    const unsigned char *s = (const unsigned char *)text;
-    while (*s) {
+/** @brief Whether the @p n bytes of @p text, which a NUL ends, are well-formed UTF-8: no overlong forms, surrogates or values past U+10FFFF. */
+static bool utf8_valid(const char *text, size_t n) {
+    const unsigned char *s = (const unsigned char *)text, *end = s + n;
+    while (s < end) {
+        uint64_t x;
+        if ((size_t)(end - s) >= sizeof(x)) {
+            memcpy(&x, s, sizeof(x));
+            if (!(x & UINT64_C(0x8080808080808080))) {
+                s += sizeof(x);
+                continue;
+            }
+        }
         unsigned char c = *s++;
         if (c < 0x80) continue;
         int more = c >= 0xC2 && c <= 0xDF ? 1 : (c & 0xF0) == 0xE0 ? 2 : c >= 0xF0 && c <= 0xF4 ? 3 : 0;
@@ -623,7 +631,7 @@ static char *parse_string_content(ParserState *state) {
     state->pos++;
 
     buffer[length] = '\0';
-    if (state->strict && !utf8_valid(buffer)) {
+    if (state->strict && !utf8_valid(buffer, length)) {
         gv_free(buffer);
         state->error = GV_JSON_ERROR_INVALID_STRING;
         return NULL;

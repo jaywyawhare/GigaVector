@@ -49,6 +49,7 @@ typedef struct {
     int discard_body;     /**< Probe/OPTIONS routes: never buffer an upload. */
     int identified;
     GV_ApiPrincipal identity;
+    GV_RestMatch match;
 } GV_ConnectionInfo;
 
 /**
@@ -72,7 +73,6 @@ struct GV_Server {
     uint64_t total_bytes_sent;
     uint64_t total_bytes_received;
     uint64_t error_count;
-    pthread_mutex_t stats_mutex;
 
     GV_HandlerContext handler_ctx;
 
@@ -238,13 +238,8 @@ static void connection_notify_callback(void *cls, struct MHD_Connection *connect
     (void)connection;
     (void)socket_context;
     GV_Server *server = (GV_Server *)cls;
-    pthread_mutex_lock(&server->stats_mutex);
-    if (toe == MHD_CONNECTION_NOTIFY_STARTED) {
-        server->active_connections++;
-    } else if (server->active_connections > 0) {
-        server->active_connections--;
-    }
-    pthread_mutex_unlock(&server->stats_mutex);
+    if (toe == MHD_CONNECTION_NOTIFY_STARTED) __atomic_add_fetch(&server->active_connections, 1, __ATOMIC_RELAXED);
+    else __atomic_sub_fetch(&server->active_connections, 1, __ATOMIC_RELAXED);
 }
 
 /** @brief 1 when @p origin appears in the comma-separated @p list. */
@@ -308,13 +303,16 @@ static enum MHD_Result queue_static_json(const GV_Server *server, struct MHD_Con
     return ret;
 }
 
+/** @brief Count one answered request. */
+static void count_request(GV_Server *server, int failed) {
+    __atomic_add_fetch(&server->total_requests, 1, __ATOMIC_RELAXED);
+    if (failed) __atomic_add_fetch(&server->error_count, 1, __ATOMIC_RELAXED);
+}
+
 /** @brief Count a request rejected before routing and queue its static error. */
 static enum MHD_Result reject_request(GV_Server *server, struct MHD_Connection *connection,
                                       unsigned int code, const char *json) {
-    pthread_mutex_lock(&server->stats_mutex);
-    server->total_requests++;
-    server->error_count++;
-    pthread_mutex_unlock(&server->stats_mutex);
+    count_request(server, 1);
     return queue_static_json(server, connection, code, json);
 }
 
@@ -327,10 +325,10 @@ static enum MHD_Result admit_request(GV_Server *server, struct MHD_Connection *c
                                      GV_ConnectionInfo *con_info, int *rejected) {
     *rejected = 1;
     GV_HttpMethod m = parse_method(method);
-    GV_RestMatch match;
-    rest_match(url, m, &match);
-    uint32_t required = rest_match_permission(&match, m);
-    int any = match.route && (match.route->flags & GV_ROUTE_ANY);
+    const GV_RestMatch *match = &con_info->match;
+    rest_match(url, m, &con_info->match);
+    uint32_t required = rest_match_permission(match, m);
+    int any = match->route && (match->route->flags & GV_ROUTE_ANY);
     int probe = required == 0;
 
     if (!probe) {
@@ -349,7 +347,7 @@ static enum MHD_Result admit_request(GV_Server *server, struct MHD_Connection *c
             return reject_request(server, connection, MHD_HTTP_UNAUTHORIZED,
                                   "{\"error\":\"Unauthorized\",\"message\":\"Invalid or missing API key\"}");
         }
-        const char *resource = match.resource[0] ? match.resource : server->config.rbac_namespace;
+        const char *resource = match->resource[0] ? match->resource : server->config.rbac_namespace;
         GV_ApiDecision d = any ? GV_API_ALLOW
                                : api_policy_authorize_ns(server->policy, &con_info->identity, required, resource);
         if (d == GV_API_READ_ONLY) {
@@ -508,9 +506,7 @@ static enum MHD_Result answer_to_connection(void *cls,
         con_info->size = new_size;
         con_info->data[con_info->size] = '\0';
 
-        pthread_mutex_lock(&server->stats_mutex);
-        server->total_bytes_received += *upload_data_size;
-        pthread_mutex_unlock(&server->stats_mutex);
+        __atomic_add_fetch(&server->total_bytes_received, *upload_data_size, __ATOMIC_RELAXED);
 
         *upload_data_size = 0;
         return MHD_YES;
@@ -542,6 +538,7 @@ static enum MHD_Result answer_to_connection(void *cls,
         .authorization = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Authorization"),
         .principal = con_info->identified ? con_info->identity.subject : NULL,
         .identity = con_info->identified ? &con_info->identity : NULL,
+        .match = &con_info->match,
         .url_is_path = 1
     };
 
@@ -570,12 +567,7 @@ static enum MHD_Result answer_to_connection(void *cls,
 
     GV_HttpResponse *http_response = rest_route(&server->handler_ctx, &request);
 
-    pthread_mutex_lock(&server->stats_mutex);
-    server->total_requests++;
-    if (!http_response || http_response->status >= 400) {
-        server->error_count++;
-    }
-    pthread_mutex_unlock(&server->stats_mutex);
+    count_request(server, !http_response || http_response->status >= 400);
 
     if (server->config.enable_logging) {
         int log_status = http_response ? (int)http_response->status : 500;
@@ -597,9 +589,7 @@ static enum MHD_Result answer_to_connection(void *cls,
         mhd_response = response_from_handler_body(http_response);
         if (mhd_response) {
             status_code = http_response->status;
-            pthread_mutex_lock(&server->stats_mutex);
-            server->total_bytes_sent += sent;
-            pthread_mutex_unlock(&server->stats_mutex);
+            __atomic_add_fetch(&server->total_bytes_sent, sent, __ATOMIC_RELAXED);
         }
     }
     if (!mhd_response) {
@@ -705,16 +695,10 @@ GV_Server *server_create(GV_Database *db, const GV_ServerConfig *config) {
         server->config.max_request_body_bytes = DEFAULT_CONFIG.max_request_body_bytes;
     }
 
-    if (pthread_mutex_init(&server->stats_mutex, NULL) != 0) {
-        gv_free(server);
-        return NULL;
-    }
-
     GV_ApiPolicyConfig pc;
     server_policy_config(&server->config, &pc);
     server->policy = api_policy_create(&pc);
     if (!server->policy) {
-        pthread_mutex_destroy(&server->stats_mutex);
         gv_free(server);
         return NULL;
     }
@@ -915,7 +899,6 @@ void server_destroy(GV_Server *server) {
     collections_destroy(server->handler_ctx.collections);
     api_policy_destroy(server->policy);
 
-    pthread_mutex_destroy(&server->stats_mutex);
     gv_free(server);
 }
 
@@ -931,26 +914,22 @@ int server_get_stats(const GV_Server *server, GV_ServerStats *stats) {
         return GV_SERVER_ERROR_NULL_POINTER;
     }
 
-    pthread_mutex_lock((pthread_mutex_t *)&server->stats_mutex);
-
-    stats->total_requests = server->total_requests;
-    stats->active_connections = server->active_connections;
-    stats->total_bytes_sent = server->total_bytes_sent;
-    stats->total_bytes_received = server->total_bytes_received;
-    stats->error_count = server->error_count;
+    stats->total_requests = __atomic_load_n(&server->total_requests, __ATOMIC_RELAXED);
+    stats->active_connections = __atomic_load_n(&server->active_connections, __ATOMIC_RELAXED);
+    stats->total_bytes_sent = __atomic_load_n(&server->total_bytes_sent, __ATOMIC_RELAXED);
+    stats->total_bytes_received = __atomic_load_n(&server->total_bytes_received, __ATOMIC_RELAXED);
+    stats->error_count = __atomic_load_n(&server->error_count, __ATOMIC_RELAXED);
 
     if (server->running && server->start_time > 0) {
         time_t uptime = time(NULL) - server->start_time;
         if (uptime > 0) {
-            stats->requests_per_second = server->total_requests / uptime;
+            stats->requests_per_second = stats->total_requests / uptime;
         } else {
             stats->requests_per_second = 0;
         }
     } else {
         stats->requests_per_second = 0;
     }
-
-    pthread_mutex_unlock((pthread_mutex_t *)&server->stats_mutex);
 
     return GV_SERVER_OK;
 }
