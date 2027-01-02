@@ -9,6 +9,7 @@ export const Distance = Object.freeze({
   DotProduct: "dot_product",
   Manhattan: "manhattan",
   Hamming: "hamming",
+  Jaccard: "jaccard",
 });
 
 /** Error thrown for non-2xx responses. */
@@ -137,14 +138,14 @@ export class GigaVector {
     } while (cursor);
   }
 
-  /** k-NN search; `options` holds filter, ef_search, nprobe, include_vectors, include_metadata, autocut. */
-  async search(query, k, distance = Distance.Euclidean, options = {}) {
+  /** k-NN search by `distance`, or the metric of the collection when left out; `options` holds filter, ef_search, nprobe, include_vectors, include_metadata, autocut. */
+  async search(query, k, distance = undefined, options = {}) {
     const res = await this._data("POST", "/search", { ...options, query, k, distance });
     return res.results ?? [];
   }
 
   /** One list of hits per query. */
-  async searchBatch(queries, k, distance = Distance.Euclidean, options = {}) {
+  async searchBatch(queries, k, distance = undefined, options = {}) {
     return (await this._data("POST", "/search/batch", { ...options, queries, k, distance })).results;
   }
 

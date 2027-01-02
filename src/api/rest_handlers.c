@@ -14,6 +14,7 @@
 #include "api/api_policy.h"
 #include "admin/collections.h"
 #include "storage/database.h"
+#include "storage/db_index_ops.h"
 #include "storage/db_internal.h"
 
 #include <stdint.h>
@@ -509,27 +510,39 @@ GV_JsonValue *rest_parse_body(const GV_HttpRequest *request, GV_JsonError *error
     return gv_json_parse_strict(request->body, error);
 }
 
-/** @brief Read the optional "distance" name from @p body (default euclidean); -1 when present but unknown. */
-int parse_distance_type(const GV_JsonValue *body, GV_DistanceType *out) {
-    *out = GV_DISTANCE_EUCLIDEAN;
-    const GV_JsonValue *v = gv_json_object_get(body, "distance");
-    if (!v) return 0;
-    const char *str = gv_json_is_string(v) ? gv_json_get_string(v) : NULL;
-    if (!str) return -1;
-    if (strcmp(str, "euclidean") == 0) *out = GV_DISTANCE_EUCLIDEAN;
-    else if (strcmp(str, "cosine") == 0) *out = GV_DISTANCE_COSINE;
-    else if (strcmp(str, "dot_product") == 0) *out = GV_DISTANCE_DOT_PRODUCT;
-    else if (strcmp(str, "manhattan") == 0) *out = GV_DISTANCE_MANHATTAN;
-    else if (strcmp(str, "hamming") == 0) *out = GV_DISTANCE_HAMMING;
-    else if (strcmp(str, "jaccard") == 0 || strcmp(str, "tanimoto") == 0) *out = GV_DISTANCE_JACCARD;
-    else return -1;
-    return 0;
+static const struct { const char *name; GV_DistanceType metric; } METRIC_NAMES[] = {
+    {"euclidean", GV_DISTANCE_EUCLIDEAN}, {"cosine", GV_DISTANCE_COSINE},   {"dot_product", GV_DISTANCE_DOT_PRODUCT},
+    {"manhattan", GV_DISTANCE_MANHATTAN}, {"hamming", GV_DISTANCE_HAMMING}, {"jaccard", GV_DISTANCE_JACCARD},
+    {"tanimoto", GV_DISTANCE_JACCARD},
+};
+#define METRIC_COUNT (sizeof(METRIC_NAMES) / sizeof(METRIC_NAMES[0]))
+
+int rest_metric_type(const char *name, GV_DistanceType *out) {
+    for (size_t i = 0; i < METRIC_COUNT; i++) {
+        if (strcmp(name, METRIC_NAMES[i].name) != 0) continue;
+        *out = METRIC_NAMES[i].metric;
+        return 0;
+    }
+    return -1;
 }
 
-/** @brief 400 response for an unknown distance name. */
-GV_HttpResponse *rest_distance_error(void) {
-    return rest_bad_request("invalid_distance",
-                            "'distance' must be one of euclidean, cosine, dot_product, manhattan, hamming, jaccard");
+const char *rest_metric_name(GV_DistanceType metric) {
+    for (size_t i = 0; i < METRIC_COUNT; i++) if (METRIC_NAMES[i].metric == metric) return METRIC_NAMES[i].name;
+    return "unknown";
+}
+
+int rest_json_metric(const GV_JsonValue *body, const char *key, GV_DistanceType *out) {
+    const GV_JsonValue *v = gv_json_object_get(body, key);
+    if (!v) return 0;
+    const char *name = gv_json_get_string(v);
+    return name ? rest_metric_type(name, out) : -1;
+}
+
+/** @brief 400 response for an unknown metric name under @p key. */
+GV_HttpResponse *rest_distance_error(const char *key) {
+    char why[128];
+    snprintf(why, sizeof(why), "'%s' must be one of euclidean, cosine, dot_product, manhattan, hamming, jaccard", key);
+    return rest_bad_request("invalid_distance", why);
 }
 
 int rest_is_vector(const GV_JsonValue *v) {
@@ -973,9 +986,9 @@ GV_HttpResponse *rest_handle_txn_search(const GV_HandlerContext *ctx,
     } else if (!resp && rest_parse_vector(gv_json_object_get(body, "query"), dim, query) != 0) {
         resp = rest_bad_request("invalid_vector", "'query' must hold 'dimension' finite numbers");
     }
-    GV_DistanceType distance = GV_DISTANCE_EUCLIDEAN;
-    if (!resp && parse_distance_type(body, &distance) != 0) {
-        resp = rest_distance_error();
+    GV_DistanceType distance = db_default_metric(ctx->db);
+    if (!resp && rest_json_metric(body, "distance", &distance) != 0) {
+        resp = rest_distance_error("distance");
     } else if (!resp) {
         resp = rest_charge_queries(ctx, request, 1);
     }

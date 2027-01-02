@@ -62,14 +62,19 @@ type SearchResult struct {
 // ErrClosed is returned when operating on a closed database.
 var ErrClosed = errors.New("gigavector: database is closed")
 
-// Open opens (or creates) a database. Pass path == "" for an in-memory database.
+// Open opens (or creates) a database for Euclidean searches. Pass path == "" for an in-memory database.
 func Open(path string, dimension int, index IndexType) (*DB, error) {
+	return OpenWithMetric(path, dimension, index, Euclidean)
+}
+
+// OpenWithMetric is Open for searches that mostly rank by metric: a new index is built for it.
+func OpenWithMetric(path string, dimension int, index IndexType, metric Distance) (*DB, error) {
 	var cpath *C.char
 	if path != "" {
 		cpath = C.CString(path)
 		defer C.free(unsafe.Pointer(cpath))
 	}
-	ptr := C.db_open(cpath, C.size_t(dimension), C.GV_IndexType(index))
+	ptr := C.db_open_with_metric(cpath, C.size_t(dimension), C.GV_IndexType(index), C.GV_DistanceType(metric))
 	if ptr == nil {
 		return nil, errors.New("gigavector: db_open failed")
 	}

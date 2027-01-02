@@ -93,9 +93,13 @@ int rest_index_type(const char *name, GV_IndexType *out);
 /** @brief Name of index type @p type, or "unknown". */
 const char *rest_index_name(GV_IndexType type);
 
+/** @brief Distance metric called @p name; 0, or -1 when unknown. */
+int rest_metric_type(const char *name, GV_DistanceType *out);
+const char *rest_metric_name(GV_DistanceType metric);
+
 /** @brief Value of a hex digit, or -1. */
 int rest_hex_digit(char c);
-GV_HttpResponse *rest_distance_error(void);
+GV_HttpResponse *rest_distance_error(const char *key);
 
 /** @brief Parse the request body as a JSON object; NULL with *@p err set to the response on failure. */
 GV_JsonValue *rest_body_object(const GV_HttpRequest *request, GV_HttpResponse **err);
@@ -106,7 +110,8 @@ int rest_json_size(const GV_JsonValue *body, const char *key, size_t min, size_t
 /** @brief Read finite number @p key into @p out, keeping @p out when absent; -1 when present but invalid. */
 int rest_json_double(const GV_JsonValue *body, const char *key, double *out);
 
-int parse_distance_type(const GV_JsonValue *body, GV_DistanceType *out);
+/** @brief Read the metric named by @p key into @p out, keeping @p out when absent; -1 when present but unknown. */
+int rest_json_metric(const GV_JsonValue *body, const char *key, GV_DistanceType *out);
 /** @brief Whether @p v is a vector: an array of numbers, or a string of base64 little-endian float32 values. */
 int rest_is_vector(const GV_JsonValue *v);
 
@@ -212,7 +217,7 @@ typedef struct {
 } RestKnn;
 
 /** @brief Parse k, distance, ef_search, nprobe, filter and result shape; NULL when valid. */
-GV_HttpResponse *rest_knn_parse(const GV_JsonValue *body, size_t dim, RestResultShape defaults, RestKnn *out);
+GV_HttpResponse *rest_knn_parse(const GV_JsonValue *body, const GV_Database *db, RestResultShape defaults, RestKnn *out);
 void rest_knn_free(RestKnn *q);
 /** @brief Parse the "query" vector of @p body; NULL with *@p err set on failure. Caller frees. */
 float *rest_query_vector(const GV_JsonValue *body, size_t dim, GV_HttpResponse **err);
@@ -238,7 +243,7 @@ typedef struct {
     unsigned flags;
 } GV_RestRoute;
 
-typedef struct {
+typedef struct GV_RestMatch {
     const GV_RestRoute *route;              /**< NULL when nothing matches. */
     int path_known;                         /**< The path exists under another method. */
     char collection[64];                    /**< Collection prefix, or "". */

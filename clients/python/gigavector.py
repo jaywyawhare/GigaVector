@@ -38,6 +38,7 @@ class Distance:
     DOT_PRODUCT = "dot_product"
     MANHATTAN = "manhattan"
     HAMMING = "hamming"
+    JACCARD = "jaccard"
 
 
 class GigaVectorError(Exception):
@@ -222,7 +223,7 @@ class GigaVector:
         return scoped
 
     def create_collection(self, name: str, dimension: int, **options: Any) -> dict:
-        """Create a collection; options: index, text_field, max_vectors, max_memory_bytes."""
+        """Create a collection; options: index, metric, text_field, max_vectors, max_memory_bytes."""
         return self._request("PUT", _collection_path(name), {"dimension": dimension, **options})
 
     def list_collections(self) -> list:
@@ -292,12 +293,12 @@ class GigaVector:
             if not cursor:
                 return
 
-    def search(self, query, k: int, distance: str = Distance.EUCLIDEAN, **options: Any) -> list:
-        """Nearest rows; options: filter, ef_search, nprobe, include_vectors, include_metadata, autocut."""
+    def search(self, query, k: int, distance: str | None = None, **options: Any) -> list:
+        """Nearest rows by ``distance``, or the collection's metric; options: filter, ef_search, nprobe, include_vectors, include_metadata, autocut."""
         res = self._data("POST", "/search", _given(query=self._vector(query), k=k, distance=distance, **options))
         return (res or {}).get("results", [])
 
-    def search_batch(self, queries, k: int, distance: str = Distance.EUCLIDEAN, **options: Any) -> list:
+    def search_batch(self, queries, k: int, distance: str | None = None, **options: Any) -> list:
         """One list of hits per query."""
         return self._data("POST", "/search/batch", _given(queries=[self._vector(q) for q in queries], k=k,
                                                           distance=distance, **options))["results"]

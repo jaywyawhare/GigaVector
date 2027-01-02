@@ -243,6 +243,11 @@ class ErrorTests(unittest.TestCase):
         with Database.open(None, 2, IndexType.HNSW, HNSWConfig(), retry_policy=policy) as db:
             self.assertIs(db._retry_policy, policy)
 
+    def test_open_with_metric(self):
+        with Database.open(None, 2, IndexType.HNSW, metric=DistanceType.COSINE) as db:
+            db.add_vectors([[9, 9], [1, 0]])
+            self.assertEqual(db.search([1, 1], 1, DistanceType.COSINE)[0].id, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

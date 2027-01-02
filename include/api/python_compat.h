@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 GV_Database *gv_db_open(const char *filepath, size_t dimension, GV_IndexType index_type);
+GV_Database *gv_db_open_with_metric(const char *filepath, size_t dimension, GV_IndexType index_type, GV_DistanceType metric);
 void gv_db_close(GV_Database *db);
 
 int gv_db_add_vector(GV_Database *db, const float *data, size_t dimension);

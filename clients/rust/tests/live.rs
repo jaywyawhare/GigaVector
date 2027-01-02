@@ -30,7 +30,10 @@ fn live_add_search_stats() {
 #[test]
 fn live_ids_and_collections() {
     let Some(c) = client() else { return };
-    c.create_collection("rs", 4, &[("text_field", Json::Str("body".into()))]).unwrap();
+    let made = c
+        .create_collection("rs", 4, &[("text_field", Json::Str("body".into())), ("metric", Json::Str("cosine".into()))])
+        .unwrap();
+    assert_eq!(made.get("metric").and_then(|m| m.as_str()), Some("cosine"));
     let docs = c.collection("rs");
     let odd = "a/b?c d#%e";
     let items = [

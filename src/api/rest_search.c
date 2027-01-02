@@ -139,9 +139,10 @@ static void rest_knn_spec(const GV_Database *db, const RestKnn *q, int materiali
     }
 }
 
-GV_HttpResponse *rest_knn_parse(const GV_JsonValue *body, size_t dim, RestResultShape defaults, RestKnn *out) {
+GV_HttpResponse *rest_knn_parse(const GV_JsonValue *body, const GV_Database *db, RestResultShape defaults, RestKnn *out) {
     memset(out, 0, sizeof(*out));
     out->k = 10;
+    out->metric = db_default_metric(db);
     if (rest_json_size(body, "k", 1, GV_REST_MAX_K, &out->k) != 0) {
         return rest_bad_request("invalid_request", "'k' must be between 1 and 65536");
     }
@@ -149,9 +150,9 @@ GV_HttpResponse *rest_knn_parse(const GV_JsonValue *body, size_t dim, RestResult
         rest_json_size(body, "nprobe", 1, GV_REST_MAX_EF, &out->nprobe) != 0) {
         return rest_bad_request("invalid_request", "'ef_search' and 'nprobe' must be between 1 and 65536");
     }
-    if (parse_distance_type(body, &out->metric) != 0) return rest_distance_error();
+    if (rest_json_metric(body, "distance", &out->metric) != 0) return rest_distance_error("distance");
     out->shape = rest_result_shape(body, defaults);
-    if (out->shape.include_vectors && out->k > rest_max_vectors(dim)) {
+    if (out->shape.include_vectors && out->k > rest_max_vectors(database_dimension(db))) {
         return rest_bad_request("too_large", "Response too large; lower 'k' or leave include_vectors out");
     }
     return rest_filter_parse(body, &out->filter);
@@ -177,14 +178,19 @@ int rest_knn_run(const GV_Database *db, const RestKnn *q, const float *query, si
     return found;
 }
 
+/** @brief What the results of a search have to hold to be rendered as @p shape. */
+static int rest_result_copies(RestResultShape shape) {
+    return shape.include_vectors ? GV_RESULT_ROWS : shape.include_metadata ? GV_RESULT_METADATA : GV_RESULT_IDS;
+}
+
 /** @brief Look up the string id of every hit into @p ids (count * GV_REST_RESULT_ID_MAX bytes). */
 static void rest_result_ids(const GV_Database *db, const GV_SearchResult *r, size_t n, char *ids) {
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&db->rwlock);
     for (size_t i = 0; i < n; i++) {
         char *id = ids + i * GV_REST_RESULT_ID_MAX;
-        id[0] = '\0';
-        if (r[i].vector) rest_row_id_from_metadata(db, r[i].vector->metadata, id, GV_REST_RESULT_ID_MAX);
-        else if (db_get_id_by_index_copy(db, r[i].id, id, GV_REST_RESULT_ID_MAX) != 0) id[0] = '\0';
+        if (point_id_reverse_lookup_copy(db->id_map, r[i].id, id, GV_REST_RESULT_ID_MAX) != 0) id[0] = '\0';
     }
+    pthread_rwlock_unlock((pthread_rwlock_t *)&db->rwlock);
 }
 
 /** @brief Append a JSON array of hits. */
@@ -285,7 +291,7 @@ static GV_HttpResponse *rest_search_answer(const GV_HandlerContext *ctx, const R
     size_t dim = database_dimension(ctx->db);
     GV_SearchResult *results = (GV_SearchResult *)gv_calloc(q->k, sizeof(GV_SearchResult));
     if (!results) return rest_memory_error();
-    int materialize = q->shape.include_vectors || q->shape.include_metadata;
+    int materialize = rest_result_copies(q->shape);
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     GV_HttpResponse *resp = NULL;
@@ -313,7 +319,7 @@ GV_HttpResponse *rest_handle_search(const GV_HandlerContext *ctx, const GV_HttpR
     size_t dim = database_dimension(ctx->db);
     double autocut = 0.0;
     RestKnn q;
-    resp = rest_knn_parse(body, dim, (RestResultShape){0, 1}, &q);
+    resp = rest_knn_parse(body, ctx->db, (RestResultShape){0, 1}, &q);
     if (!resp) q.query = rest_query_vector(body, dim, &resp);
     if (!resp && rest_json_double(body, "autocut", &autocut) != 0) {
         resp = rest_bad_request("invalid_request", "'autocut' must be a number");
@@ -334,7 +340,7 @@ GV_HttpResponse *rest_handle_search_range(const GV_HandlerContext *ctx, const GV
     double radius = 1.0;
     size_t max_results = 100;
     RestKnn q;
-    resp = rest_knn_parse(body, dim, (RestResultShape){0, 1}, &q);
+    resp = rest_knn_parse(body, ctx->db, (RestResultShape){0, 1}, &q);
     if (!resp && rest_json_size(body, "max_results", 1, GV_REST_MAX_K, &max_results) != 0) {
         resp = rest_bad_request("invalid_request", "'max_results' must be between 1 and 65536");
     }
@@ -457,12 +463,12 @@ GV_HttpResponse *rest_handle_search_batch(const GV_HandlerContext *ctx, const GV
     size_t dim = database_dimension(ctx->db), qcount = 0;
     RestKnn q;
     RestBatch b = {.db = ctx->db, .q = &q, .dim = dim};
-    resp = rest_knn_parse(body, dim, (RestResultShape){0, 0}, &q);
+    resp = rest_knn_parse(body, ctx->db, (RestResultShape){0, 0}, &q);
     if (!resp) q.query = rest_batch_queries(body, &q, dim, &qcount, &resp);
     if (!resp) resp = rest_charge_queries(ctx, request, qcount);
     if (!resp) {
         b.queries = q.query;
-        b.materialize = q.shape.include_vectors || q.shape.include_metadata;
+        b.materialize = rest_result_copies(q.shape);
         b.results = (GV_SearchResult *)gv_calloc(qcount * q.k, sizeof(GV_SearchResult));
         b.found = (int *)gv_calloc(qcount, sizeof(int));
         if (!b.results || !b.found) resp = rest_memory_error();

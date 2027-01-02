@@ -144,6 +144,7 @@ static int coll_write_manifest(const GV_Collections *c, const GV_CollectionSpec 
     gv_json_object_set(obj, "name", gv_json_string(s->name));
     gv_json_object_set(obj, "dimension", gv_json_number((double)s->dimension));
     gv_json_object_set(obj, "index_type", gv_json_number((double)s->index_type));
+    gv_json_object_set(obj, "metric", gv_json_number((double)s->metric));
     gv_json_object_set(obj, "max_vectors", gv_json_number((double)s->max_vectors));
     gv_json_object_set(obj, "max_memory_bytes", gv_json_number((double)s->max_memory_bytes));
     gv_json_object_set(obj, "created_at", gv_json_number((double)s->created_at));
@@ -195,12 +196,13 @@ static GV_CollectionStatus coll_read_manifest(const GV_Collections *c, const cha
     if (!obj) return absent ? GV_COLLECTION_NOT_FOUND : GV_COLLECTION_ERROR;
     const char *stored = gv_json_get_string(gv_json_object_get(obj, "name"));
     const char *field = gv_json_get_string(gv_json_object_get(obj, "text_field"));
-    double dim = 0, type = (double)GV_INDEX_TYPE_HNSW, vectors = 0, bytes = 0, created = 0;
+    double dim = 0, type = (double)GV_INDEX_TYPE_HNSW, metric = 0, vectors = 0, bytes = 0, created = 0;
     GV_CollectionStatus rc = GV_COLLECTION_OK;
     if (stored && strcmp(stored, name) != 0) {
         rc = GV_COLLECTION_NOT_FOUND;
     } else if (coll_manifest_num(obj, "dimension", GV_COLLECTION_DIMENSION_MAX, &dim) != 0 || dim < 1 ||
                coll_manifest_num(obj, "index_type", (double)GV_INDEX_TYPE_RABITQ, &type) != 0 ||
+               coll_manifest_num(obj, "metric", (double)GV_DISTANCE_JACCARD, &metric) != 0 ||
                coll_manifest_num(obj, "max_vectors", 9007199254740991.0, &vectors) != 0 ||
                coll_manifest_num(obj, "max_memory_bytes", 9007199254740991.0, &bytes) != 0 ||
                coll_manifest_num(obj, "created_at", 9007199254740991.0, &created) != 0 ||
@@ -211,6 +213,7 @@ static GV_CollectionStatus coll_read_manifest(const GV_Collections *c, const cha
         snprintf(s->text_field, sizeof(s->text_field), "%s", field ? field : "");
         s->dimension = (size_t)dim;
         s->index_type = (GV_IndexType)(int)type;
+        s->metric = (GV_DistanceType)(int)metric;
         s->max_vectors = (size_t)vectors;
         s->max_memory_bytes = (size_t)bytes;
         s->created_at = (uint64_t)created;
@@ -266,7 +269,7 @@ static int coll_open_db(GV_Collection *col) {
     GV_Collections *c = col->owner;
     char path[COLL_PATH_MAX];
     if (coll_path(c, col->name, ".gvdb", path) != 0) return -1;
-    col->db = db_open(path, col->spec.dimension, col->spec.index_type);
+    col->db = db_open_with_metric(path, col->spec.dimension, col->spec.index_type, col->spec.metric);
     if (!col->db) return -1;
     GV_ResourceLimits limits;
     memset(&limits, 0, sizeof(limits));
@@ -403,6 +406,7 @@ GV_CollectionStatus collections_make(GV_Collections *c, const GV_CollectionSpec 
     if (!c || !spec || !collection_name_valid(spec->name) || spec->dimension == 0 ||
         spec->dimension > GV_COLLECTION_DIMENSION_MAX || (int)spec->index_type < 0 ||
         spec->index_type > GV_INDEX_TYPE_RABITQ || spec->index_type == GV_INDEX_TYPE_SPARSE ||
+        (unsigned)spec->metric > (unsigned)GV_DISTANCE_JACCARD ||
         !memchr(spec->text_field, '\0', sizeof(spec->text_field))) {
         return GV_COLLECTION_INVALID;
     }

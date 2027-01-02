@@ -10,7 +10,7 @@ import unittest
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from gigavector import _pack, GigaVector, GigaVectorError
+from gigavector import _pack, Distance, GigaVector, GigaVectorError
 
 
 @unittest.skipUnless(os.environ.get("GV_URL"), "GV_URL not set")
@@ -24,6 +24,14 @@ class ClientTest(unittest.TestCase):
             {"id": "a/b?c d#%e", "data": [1, 0, 0, 0], "metadata": {"body": "red fox", "n": 1}},
             {"id": "b", "data": [0, 1, 0, 0], "metadata": {"body": "blue whale", "n": 2}},
             {"id": "c", "data": [0, 0, 1, 0], "metadata": {"body": "red whale", "n": 3}}])
+
+    def test_collection_metric(self):
+        made = self.main.create_collection("pym", 4, metric=Distance.COSINE)
+        self.addCleanup(self.main.drop_collection, "pym")
+        self.assertEqual(made["metric"], Distance.COSINE)
+        docs = self.main.collection("pym")
+        docs.upsert([{"id": "far", "data": [9, 9, 0, 0]}, {"id": "near", "data": [1, 0, 0, 0]}])
+        self.assertEqual(docs.search([1, 1, 0, 0], 1)[0]["id"], "far")
 
     def test_rows_by_id(self):
         odd = "a/b?c d#%e"

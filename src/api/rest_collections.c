@@ -51,6 +51,7 @@ static GV_JsonValue *collection_json(const GV_CollectionSpec *s) {
     gv_json_object_set(obj, "name", gv_json_string(s->name));
     gv_json_object_set(obj, "dimension", gv_json_number((double)s->dimension));
     gv_json_object_set(obj, "index", gv_json_string(rest_index_name(s->index_type)));
+    gv_json_object_set(obj, "metric", gv_json_string(rest_metric_name(s->metric)));
     gv_json_object_set(obj, "max_vectors", gv_json_number((double)s->max_vectors));
     gv_json_object_set(obj, "max_memory_bytes", gv_json_number((double)s->max_memory_bytes));
     gv_json_object_set(obj, "text_field", s->text_field[0] ? gv_json_string(s->text_field) : gv_json_null());
@@ -94,6 +95,7 @@ static GV_HttpResponse *collection_parse(const GV_JsonValue *body, const char *n
     if (collection_index(body, &spec->index_type) != 0) {
         return rest_bad_request("invalid_request", "Unknown 'index'");
     }
+    if (rest_json_metric(body, "metric", &spec->metric) != 0) return rest_distance_error("metric");
     if (rest_json_size(body, "max_vectors", 0, (size_t)1 << 48, &spec->max_vectors) != 0 ||
         rest_json_size(body, "max_memory_bytes", 0, (size_t)1 << 48, &spec->max_memory_bytes) != 0) {
         return rest_bad_request("invalid_request", "Limits must be non-negative whole numbers");

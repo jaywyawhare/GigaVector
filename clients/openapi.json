@@ -3542,7 +3542,8 @@
      "cosine",
      "dot_product",
      "manhattan",
-     "hamming"
+     "hamming",
+     "jaccard"
     ],
     "default": "euclidean"
    },
@@ -4455,6 +4456,9 @@
        "ivfdisk",
        "rabitq"
       ]
+     },
+     "metric": {
+      "$ref": "#/components/schemas/Distance"
      },
      "text_field": {
       "type": [

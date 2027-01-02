@@ -89,6 +89,7 @@ gigavector` on any Debian, Ubuntu, Fedora or Alpine base for x86-64 is enough.
 | `GV_DB_PATH` | `$GV_DATA_DIR/gigavector.db` | Database file |
 | `GV_DIMENSION` | `128` | Vector dimension |
 | `GV_INDEX` | `hnsw` | One of `kdtree`, `hnsw`, `ivfpq`, `sparse`, `flat`, `ivfflat`, `pq`, `lsh`, `ivfsq8`, `ivfturboquant`, `diskann`, `ivfdisk`, `rabitq`; an unknown name is an error |
+| `GV_METRIC` | `euclidean` | Distance a new index is built for, and that of searches which name none: `euclidean`, `cosine`, `dot_product`, `manhattan`, `hamming` or `jaccard`. See [Distance Metric](performance.md#distance-metric) |
 | `GV_API_KEY` | none | API key; enables authentication |
 | `GV_ALLOW_UNAUTH` | `0` | `1` allows unauthenticated requests when no key is set |
 | `GV_READ_ONLY` | `0` | `1` rejects writes and admin calls (read replica) |

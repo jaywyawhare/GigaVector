@@ -53,6 +53,26 @@ func TestAddVectorWithMetadata(t *testing.T) {
 	}
 }
 
+func TestOpenWithMetric(t *testing.T) {
+	db, err := OpenWithMetric("", 2, IndexHNSW, Cosine)
+	if err != nil {
+		t.Fatalf("OpenWithMetric: %v", err)
+	}
+	defer db.Close()
+	for _, v := range [][]float32{{9, 9}, {1, 0}} {
+		if err := db.AddVector(v); err != nil {
+			t.Fatalf("AddVector: %v", err)
+		}
+	}
+	hits, err := db.Search([]float32{1, 1}, 1, Cosine)
+	if err != nil || len(hits) != 1 || hits[0].ID != 0 {
+		t.Fatalf("Search: %v %v", hits, err)
+	}
+	if _, err := OpenWithMetric("", 2, IndexHNSW, Distance(42)); err == nil {
+		t.Error("expected an error for an unknown metric")
+	}
+}
+
 func TestDimensionMismatch(t *testing.T) {
 	db, err := Open("", 3, IndexFlat)
 	if err != nil {

@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 
 #include "admin/collections.h"
+#include "storage/db_index_ops.h"
 #include "api/api_policy.h"
 #include "api/rest_internal.h"
 #include "api/txn_registry.h"
@@ -127,6 +128,28 @@ static void test_drop_while_used(void) {
     CHECK(make(c, "a") == GV_COLLECTION_OK);
     CHECK(collections_acquire(c, "a", &col) == GV_COLLECTION_OK);
     CHECK(database_live_count(collection_db(col)) == 0);
+    collection_release(col);
+    drop_all(c);
+}
+
+static void test_metric_kept(void) {
+    GV_Collections *c = fresh(4);
+    GV_CollectionSpec s;
+    GV_Collection *col;
+    memset(&s, 0, sizeof(s));
+    snprintf(s.name, sizeof(s.name), "m");
+    s.dimension = 2;
+    s.index_type = GV_INDEX_TYPE_HNSW;
+    s.metric = (GV_DistanceType)99;
+    CHECK(collections_make(c, &s) == GV_COLLECTION_INVALID);
+    s.metric = GV_DISTANCE_COSINE;
+    CHECK(collections_make(c, &s) == GV_COLLECTION_OK);
+    collections_destroy(c);
+    c = reopen(4);
+    CHECK(collections_describe(c, "m", &s) == GV_COLLECTION_OK && s.metric == GV_DISTANCE_COSINE);
+    CHECK(collections_acquire(c, "m", &col) == GV_COLLECTION_OK);
+    CHECK(gv_hnsw_metric(collection_db(col)->hnsw_index) == GV_DISTANCE_COSINE);
+    CHECK(db_default_metric(collection_db(col)) == GV_DISTANCE_COSINE);
     collection_release(col);
     drop_all(c);
 }
@@ -343,6 +366,7 @@ int main(void) {
     RUN(test_names);
     RUN(test_open_limit);
     RUN(test_drop_while_used);
+    RUN(test_metric_kept);
     RUN(test_crash_during_drop);
     RUN(test_drop_sealed_log);
     RUN(test_bad_files);

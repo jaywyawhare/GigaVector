@@ -56,6 +56,11 @@ GV_Database *gv_db_open(const char *filepath, size_t dimension,
   return db_open(filepath, dimension, index_type);
 }
 
+GV_Database *gv_db_open_with_metric(const char *filepath, size_t dimension, GV_IndexType index_type,
+                                    GV_DistanceType metric) {
+  return db_open_with_metric(filepath, dimension, index_type, metric);
+}
+
 GV_Database *gv_db_open_with_hnsw_config(const char *filepath, size_t dimension,
                                          GV_IndexType index_type,
                                          const GV_HNSWConfig *hnsw_config) {
@@ -1277,6 +1282,12 @@ int gv_grpc_client_search(const char *host, uint16_t port, const float *query,
                           GV_GrpcSearchResponse *out, uint32_t timeout_ms) {
   return grpc_client_search(host, port, query, dimension, k, distance_type, out,
                             timeout_ms);
+}
+
+int gv_grpc_client_search_ef(const char *host, uint16_t port, const char *credential, const float *query,
+                             size_t dimension, size_t k, int distance_type, size_t ef,
+                             GV_GrpcSearchResponse *out, uint32_t timeout_ms) {
+  return grpc_client_search_ef(host, port, credential, query, dimension, k, distance_type, ef, out, timeout_ms);
 }
 
 void gv_grpc_search_response_free(GV_GrpcSearchResponse *resp) {

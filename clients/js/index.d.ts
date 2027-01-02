@@ -3,7 +3,8 @@ export type DistanceMetric =
   | "cosine"
   | "dot_product"
   | "manhattan"
-  | "hamming";
+  | "hamming"
+  | "jaccard";
 
 export const Distance: {
   Euclidean: "euclidean";
@@ -11,6 +12,7 @@ export const Distance: {
   DotProduct: "dot_product";
   Manhattan: "manhattan";
   Hamming: "hamming";
+  Jaccard: "jaccard";
 };
 
 export interface Health {
@@ -84,6 +86,8 @@ export interface HybridOptions extends SearchOptions, MatchOptions {
 export interface CollectionSpec {
   dimension: number;
   index?: string;
+  /** What the index is built for and searches without a distance use; default "euclidean". */
+  metric?: DistanceMetric;
   text_field?: string | null;
   max_vectors?: number;
   max_memory_bytes?: number;

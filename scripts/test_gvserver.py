@@ -189,6 +189,26 @@ def collections_survive_a_crash(binary):
 
 
 @test
+def metric_is_the_default_of_searches(binary):
+    rows = {"vectors": [{"id": "far", "data": [9, 9, 0, 0]}, {"id": "near", "data": [1, 0, 0, 0]}]}
+    first = lambda path, **more: s.ok("POST", path + "/search", {"query": [1, 1, 0, 0], "k": 1, **more})["results"][0]
+    with Server(binary, GV_INDEX="hnsw", GV_METRIC="cosine") as s:
+        s.ok("POST", "/vectors", rows, 201)
+        assert first("")["id"] == "far" and first("", distance="euclidean")["id"] == "near"
+        made = s.ok("PUT", "/collections/dot", {"dimension": 4, "metric": "dot_product"}, 201)
+        assert made["metric"] == "dot_product", made
+        assert s.ok("PUT", "/collections/l2", {"dimension": 4}, 201)["metric"] == "euclidean"
+        s.ok("PUT", "/collections/bad", {"dimension": 4, "metric": "cos"}, 400)
+        for name in ("dot", "l2"):
+            s.ok("POST", f"/collections/{name}/vectors", rows, 201)
+        s.stop(signal.SIGKILL)
+        s.start()
+        assert s.ok("GET", "/collections/dot")["metric"] == "dot_product"
+        assert first("/collections/dot")["distance"] == -18
+        assert first("/collections/l2")["id"] == "near"
+
+
+@test
 def keys_file_limits_each_key(binary):
     def new_key():
         out = subprocess.run([binary, "new-key"], capture_output=True, text=True, check=True).stdout.split()

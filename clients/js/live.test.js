@@ -33,6 +33,20 @@ test("live: bad request surfaces as GigaVectorError", opts, async () => {
   await assert.rejects(client().search([1, 2], 1), GigaVectorError);
 });
 
+test("live: a collection searches by its metric", opts, async () => {
+  const c = client();
+  const made = await c.createCollection("jsm", { dimension: 4, metric: Distance.Cosine });
+  try {
+    assert.equal(made.metric, Distance.Cosine);
+    const docs = c.collection("jsm");
+    await docs.addVector([9, 9, 0, 0]);
+    await docs.addVector([1, 0, 0, 0]);
+    assert.ok((await docs.search([1, 1, 0, 0], 1))[0].distance < 1e-5);
+  } finally {
+    await c.dropCollection("jsm");
+  }
+});
+
 test("live: ids, collections, filters, text and listing", opts, async () => {
   const c = client();
   await c.createCollection("js", { dimension: 4, index: "flat", text_field: "body" });

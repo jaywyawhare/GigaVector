@@ -858,7 +858,8 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
              ivfsq8_config: IVFSQ8Config | None = None,
              ivfturboquant_config: IVFTurboQuantConfig | None = None,
              pq_config: PQConfig | None = None, lsh_config: LSHConfig | None = None,
-             retry_policy: Optional[RetryPolicy] = None) -> Database:
+             retry_policy: Optional[RetryPolicy] = None,
+             metric: DistanceType = DistanceType.EUCLIDEAN) -> Database:
         """
         Open a database instance.
 
@@ -874,6 +875,7 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
             pq_config: Optional PQ configuration. Only used when index is PQ.
             lsh_config: Optional LSH configuration. Only used when index is LSH.
             retry_policy: Retries for inserts that fail for a passing reason. Defaults to two.
+            metric: Distance a new index is built for, when no config for it is given.
 
         Returns:
             Database instance
@@ -901,8 +903,6 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
             data_dir = ffi.new("char[]", (path + ".ivfdisk").encode("utf-8"))
             config = _struct("GV_IVFDiskConfig *", ivfdisk_config, data_dir=data_dir)
             db = lib.gv_db_open_with_ivfdisk_config(c_path, dimension, int(index), config)
-        elif index == IndexType.IVFDISK and path is not None:
-            db = lib.gv_db_open(c_path, dimension, int(index))
         elif ivfsq8_config is not None and index == IndexType.IVFSQ8:
             config = _struct("GV_IVFSQ8Config *", ivfsq8_config)
             db = lib.gv_db_open_with_ivfsq8_config(c_path, dimension, int(index), config)
@@ -919,8 +919,8 @@ class Database(_Closeable, handle="_db", free="gv_db_close"):
             config = _struct("GV_LSHConfig *", lsh_config)
             db = lib.gv_db_open_with_lsh_config(c_path, dimension, int(index), config)
         else:
-            db = lib.gv_db_open(c_path, dimension, int(index))
-        
+            db = lib.gv_db_open_with_metric(c_path, dimension, int(index), int(metric))
+
         if db == ffi.NULL:
             raise DatabaseOpenError(_reason(f"cannot open {path or 'an in-memory database'}"))
         self = cls(db, int(lib.gv_database_dimension(db)) or dimension, retry_policy)
@@ -6307,6 +6307,7 @@ class RemoteShardClient:
         query_embedding: Sequence[float],
         k: int,
         distance: Optional[DistanceType] = None,
+        ef_search: int = 0,
     ) -> list[tuple[int, float]]:
         if len(query_embedding) != self.dimension:
             raise ValueError(
@@ -6314,13 +6315,15 @@ class RemoteShardClient:
             )
         c_query = _as_float_buffer(query_embedding)
         resp = ffi.new("GV_GrpcSearchResponse *")
-        rc = lib.gv_grpc_client_search(
+        rc = lib.gv_grpc_client_search_ef(
             self.host.encode(),
             self.port,
+            ffi.NULL,
             c_query,
             self.dimension,
             k,
             int(distance if distance is not None else self.distance),
+            int(ef_search),
             resp,
             self.timeout_ms,
         )

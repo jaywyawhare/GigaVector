@@ -58,7 +58,7 @@ SCHEMAS = {
     "Filter": {"oneOf": [{**STR, "description": "An expression, for example: color == \"red\" AND price < 10"},
                          {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]},
                           "description": "Every field must equal its value"}]},
-    "Distance": {"type": "string", "enum": ["euclidean", "cosine", "dot_product", "manhattan", "hamming"],
+    "Distance": {"type": "string", "enum": ["euclidean", "cosine", "dot_product", "manhattan", "hamming", "jaccard"],
                  "default": "euclidean"},
     "Error": obj({"error": STR, "message": STR}, ["error"]),
     "Item": obj({"id": ID, "data": VECTOR_IN, "metadata": META}, ["data"]),
@@ -116,7 +116,7 @@ SCHEMAS = {
                ["job_id", "kind", "status"]),
     "CollectionSpec": obj({"dimension": whole(1, 65536), "index": {"type": "string", "default": "hnsw", "enum": [
         "kdtree", "hnsw", "ivfpq", "flat", "ivfflat", "pq", "lsh", "ivfsq8", "diskann", "ivfturboquant", "ivfdisk",
-        "rabitq"]}, "text_field": {"type": ["string", "null"], "description": "Metadata key searched by text"},
+        "rabitq"]}, "metric": ref("Distance"), "text_field": {"type": ["string", "null"], "description": "Metadata key searched by text"},
         "max_vectors": whole(), "max_memory_bytes": whole()}, ["dimension"]),
     "Collection": {"allOf": [ref("CollectionSpec"), obj({"name": STR, "created_at": whole(),
                                                          "vector_count": whole(), "memory_bytes": whole()},

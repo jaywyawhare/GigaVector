@@ -120,6 +120,30 @@ GigaVector supports multiple index types, each optimized for different scenarios
   - Potentially lower recall
 - **Recommendation:** Set to 2-4x your typical `k` value. For k=10, use efSearch=20-40
 
+#### Distance Metric
+
+Every search may name any metric and gets exact distances of it. What the index was built for decides the speed:
+an HNSW graph of 64 or more dimensions is walked on 8-bit codes, which takes about half the time of a walk on
+full vectors.
+
+- **All vectors have the same length** (normalised embeddings): Euclidean, cosine and dot product rank them alike, so
+  all three use the codes whatever the index was built for. Nothing has to be set.
+- **Lengths differ:** build for the metric you search with. Any other metric walks the full vectors over links chosen
+  for the built one, which is slower and can miss neighbours. The log says so once per open database. Dot product
+  over vectors of different lengths has no codes.
+
+| Where | Setting |
+|-------|---------|
+| `gvserver` | `GV_METRIC=cosine` for the main database |
+| REST | `"metric": "cosine"` in `PUT /collections/{name}` |
+| HTTP clients (Python, JS, Rust) | the `metric` option when a collection is created |
+| C, Go, Python package | `db_open_with_metric()`, `OpenWithMetric()`, `Database.open(..., metric=DistanceType.COSINE)` |
+| C and Python, with other HNSW settings | `distance_type` in the HNSW configuration |
+
+On the server it is also the metric of searches that leave `distance` out. For IVF-Flat, IVF-SQ8 and IVF-TurboQuant
+`cosine` clusters by angle; the other index types have nothing to choose. A stored index keeps the metric it was
+built for: to change it, create a collection with the new metric and copy the rows.
+
 #### Binary Quantization
 - **`use_binary_quant`:** Enable for 2-3x faster search with minimal recall loss
 - **`quant_rerank`:** Number of candidates to rerank with exact distance

@@ -176,6 +176,7 @@ typedef struct {
 } GV_SearchResult;
 
 GV_Database *gv_db_open(const char *filepath, size_t dimension, GV_IndexType index_type);
+GV_Database *gv_db_open_with_metric(const char *filepath, size_t dimension, GV_IndexType index_type, GV_DistanceType metric);
 GV_Database *gv_db_open_with_hnsw_config(const char *filepath, size_t dimension, GV_IndexType index_type, const GV_HNSWConfig *hnsw_config);
 GV_Database *gv_db_open_with_ivfpq_config(const char *filepath, size_t dimension, GV_IndexType index_type, const GV_IVFPQConfig *ivfpq_config);
 GV_Database *gv_db_open_with_ivfflat_config(const char *filepath, size_t dimension, GV_IndexType index_type, const GV_IVFFlatConfig *config);
@@ -1824,6 +1825,10 @@ int gv_grpc_client_search(const char *host, uint16_t port,
                           const float *query, size_t dimension, size_t k,
                           int distance_type, GV_GrpcSearchResponse *out,
                           uint32_t timeout_ms);
+int gv_grpc_client_search_ef(const char *host, uint16_t port, const char *credential,
+                             const float *query, size_t dimension, size_t k,
+                             int distance_type, size_t ef, GV_GrpcSearchResponse *out,
+                             uint32_t timeout_ms);
 void gv_grpc_search_response_free(GV_GrpcSearchResponse *resp);
 
 int gv_db_apply_wal_record(GV_Database *db, const uint8_t *record, size_t len);

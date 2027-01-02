@@ -36,6 +36,7 @@ typedef struct {
     char name[GV_COLLECTION_NAME_MAX + 1];
     size_t dimension;
     GV_IndexType index_type;
+    GV_DistanceType metric;                     /**< What db_open_with_metric() takes; EUCLIDEAN when zeroed. */
     size_t max_vectors;                         /**< 0 = unlimited. */
     size_t max_memory_bytes;                    /**< 0 = unlimited. */
     char text_field[GV_COLLECTION_FIELD_MAX];   /**< Metadata field for text search, "" = none. */

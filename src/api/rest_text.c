@@ -211,7 +211,7 @@ GV_HttpResponse *rest_handle_search_text(const GV_HandlerContext *ctx, const GV_
     RestKnn q;
     RestTextQuery t = {0};
     bool phrase = false;
-    resp = rest_knn_parse(body, database_dimension(ctx->db), (RestResultShape){0, 1}, &q);
+    resp = rest_knn_parse(body, ctx->db, (RestResultShape){0, 1}, &q);
     if (!resp) resp = text_query_parse(ctx->db, body, "query", &t);
     const GV_JsonValue *whole = gv_json_object_get(body, "phrase");
     if (!resp && whole && !gv_json_is_bool(whole)) resp = rest_bad_request("invalid_request", "'phrase' must be a boolean");
@@ -285,7 +285,7 @@ GV_HttpResponse *rest_handle_search_hybrid(const GV_HandlerContext *ctx, const G
     RestTextQuery t = {0};
     GV_HybridConfig f;
     RestHybrid h = {0};
-    resp = rest_knn_parse(body, dim, (RestResultShape){0, 1}, &q);
+    resp = rest_knn_parse(body, ctx->db, (RestResultShape){0, 1}, &q);
     if (!resp) resp = hybrid_parse(body, &q, &f);
     if (!resp) resp = text_query_parse(ctx->db, body, "text", &t);
     if (!resp) q.query = rest_query_vector(body, dim, &resp);

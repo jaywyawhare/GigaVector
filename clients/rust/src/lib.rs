@@ -62,7 +62,7 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Distance metric for searches. Serialized to the wire string the server expects.
+/// Distance metric for searches and collections. Serialized to the wire string the server expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Distance {
     Euclidean,
@@ -234,7 +234,8 @@ impl Client {
         Client { scope: collection_path(name), ..self.clone() }
     }
 
-    /// `PUT /collections/{name}`; `options` such as `("text_field", Json::Str("body".into()))`.
+    /// `PUT /collections/{name}`; `options` such as `("text_field", Json::Str("body".into()))` or
+    /// `("metric", Json::Str("cosine".into()))`, the distance the index is built for.
     pub fn create_collection(&self, name: &str, dimension: usize, options: &[(&str, Json)]) -> Result<Json, Error> {
         let body = object(&[("dimension", Json::Num(dimension as f64))], options);
         self.request("PUT", &collection_path(name), Some(body))

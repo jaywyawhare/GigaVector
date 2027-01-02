@@ -14,6 +14,8 @@
  *   GV_DIMENSION        vector dimension            (default 128)
  *   GV_INDEX            kdtree|hnsw|ivfpq|sparse|flat|ivfflat|pq|lsh|ivfsq8|
  *                       ivfturboquant|diskann|ivfdisk|rabitq (default hnsw)
+ *   GV_METRIC           euclidean|cosine|dot_product|manhattan|hamming|jaccard: what a new index is built for and
+ *                       what searches that name no distance use (default euclidean)
  *   GV_API_KEY          API key (enables auth)      (default none)
  *   GV_ALLOW_UNAUTH     "1" to allow unauthenticated mutations (default 0)
  *   GV_THREADS          worker threads              (default: one per CPU, 4 to 64)
@@ -154,12 +156,20 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
     gv_log_set_hook(log_to_stderr, NULL);
+    if (!env_or("GV_LOG_LEVEL", NULL)) gv_log_set_level(GV_LOG_WARN);
     const char *data_dir = env_or("GV_DATA_DIR", "/data");
     const char *index_s  = env_or("GV_INDEX", "hnsw");
     size_t dim = (size_t)env_uint("GV_DIMENSION", 128, 1, 1u << 20);
     GV_IndexType index_type;
     if (rest_index_type(index_s, &index_type) != 0) {
         fprintf(stderr, "gvserver: unknown GV_INDEX '%s'\n", index_s);
+        return EXIT_FAILURE;
+    }
+
+    const char *metric_s = env_or("GV_METRIC", "euclidean");
+    GV_DistanceType metric;
+    if (rest_metric_type(metric_s, &metric) != 0) {
+        fprintf(stderr, "gvserver: unknown GV_METRIC '%s'\n", metric_s);
         return EXIT_FAILURE;
     }
 
@@ -243,7 +253,7 @@ int main(int argc, char **argv) {
         cfg.tls_key_pem  = tls_key;
     }
 
-    GV_Database *db = db_open(db_path, dim, index_type);
+    GV_Database *db = db_open_with_metric(db_path, dim, index_type, metric);
     if (!db) {
         fprintf(stderr, "gvserver: failed to open database at %s (dim=%zu, index=%s)\n",
                 db_path, dim, index_s);
@@ -326,9 +336,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("gvserver: listening on %s://%s:%u (db=%s dim=%zu index=%s auth=%s%s)",
+    printf("gvserver: listening on %s://%s:%u (db=%s dim=%zu index=%s metric=%s auth=%s%s)",
            cfg.tls_cert_pem ? "https" : "http",
-           cfg.bind_address, cfg.port, db_path, dim, index_s,
+           cfg.bind_address, cfg.port, db_path, dim, index_s, metric_s,
            cfg.api_key || keys_file ? "on" : (cfg.allow_unauthenticated ? "off(insecure)" : "read-only"),
            cfg.read_only ? " read-only" : "");
     if (grpc) printf(" grpc=%u", grpc_port);
