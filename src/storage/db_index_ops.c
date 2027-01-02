@@ -25,6 +25,8 @@
 #define GV_EXACT_SCAN_SELECTIVITY_DIV 50u
 /** Floats an exact scan reads in the 0.2 ms an index probe takes. */
 #define GV_EXACT_SCAN_QUICK_FLOATS 1500000u
+/** Rows an exact scan reads in the time a graph walk passes one node. */
+#define GV_EXACT_SCAN_WALK_COST 4.0
 #define GV_SCAN_BLOCK 64u
 #define GV_SCAN_BLOCK_FLOATS 12288u
 #define GV_SCAN_AHEAD 512
@@ -286,10 +288,20 @@ static void db_plan_free(DbPlan *p) {
     p->allow_owned = NULL;
 }
 
+/** @brief 1 when so few rows are left among the deleted ones that reading them beats a graph walk, which passes about ef * rows / live nodes. */
+static int db_mostly_deleted(const DbPlan *p, size_t k) {
+    size_t gone = p->soa->deleted_count, live = p->soa->count - gone;
+    if (p->ops->type != GV_INDEX_TYPE_HNSW || gone <= live) return 0;
+    size_t ef = gv_search_override_ef();
+    if (ef == 0) ef = gv_hnsw_get_ef_search(p->db->hnsw_index);
+    if (ef < k) ef = k;
+    return (double)live * (double)live <= GV_EXACT_SCAN_WALK_COST * (double)ef * (double)p->soa->count;
+}
+
 static int db_plan_brute(const DbPlan *p, size_t k) {
     if (p->soa == NULL) return 0;
     if (p->exhaustive) return 1;
-    if (p->allow == NULL) return 0;
+    if (p->allow == NULL) return db_mostly_deleted(p, k);
     if (p->ops->type == GV_INDEX_TYPE_FLAT || p->ops->type == GV_INDEX_TYPE_KDTREE) return 1;
     if (p->ops->type == GV_INDEX_TYPE_HNSW) return gv_hnsw_scan_wins(p->db->hnsw_index, k, p->allow_card);
     uint64_t limit = GV_EXACT_SCAN_POSTING_MIN;
@@ -432,7 +444,13 @@ static void db_scan_task(void *ctx, size_t t) {
         if (r.id >= s->count) continue;
         size_t off;
         const GV_SoASegment *g = soa_storage_cursor(s, &cur, r.id, &off);
-        if (g->deleted[off]) continue;
+        if (g->deleted[off]) {
+            if (sc->ids) continue;
+            size_t left = (cur.hi < end ? cur.hi : end) - c;
+            const uint8_t *live = (const uint8_t *)memchr(g->deleted + off, 0, left);
+            c += (live ? (size_t)(live - (g->deleted + off)) : left) - 1;
+            continue;
+        }
         if (!db_plan_accept(sc->p, &r, 1)) continue;
         rows[nb] = soa_storage_row(s, r.id);
         row_ids[nb] = r.id;
