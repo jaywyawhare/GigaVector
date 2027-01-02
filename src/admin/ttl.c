@@ -33,6 +33,7 @@ typedef struct GV_TTLEntry {
 
 #define TTL_NOT_IN_HEAP ((size_t)-1)
 #define TTL_INITIAL_BUCKETS 1024
+#define TTL_DELETE_BATCH 256u
 
 #define TTL_EPOCH_UNKNOWN UINT64_MAX
 
@@ -619,42 +620,44 @@ int ttl_get_remaining(const GV_TTLManager *mgr, size_t vector_index, uint64_t *r
     return 0;
 }
 
-/**
- * @brief Delete @p slot only if it is live and (when @p has_fp) still has fingerprint @p fp.
- * @return 0 deleted, -2 row changed or gone (entry needs a sync), -1 delete failed.
- */
-static int delete_if_unchanged(GV_Database *db, size_t slot, uint64_t fp, int has_fp) {
-    db_wal_batch_begin();
-    pthread_rwlock_wrlock(&db->rwlock);
-    uint64_t cur = 0;
-    uint64_t seq = 0;
-    int status;
-    if (row_fingerprint(db_row_store(db), slot, &cur) != 0 || (has_fp && cur != fp)) {
-        status = -2;
-    } else {
-        status = db_delete_vector_by_index_locked(db, slot);
-        if (status == 0) seq = db_cdc_reserve_locked(db);
-    }
-    pthread_rwlock_unlock(&db->rwlock);
-    if (db_wal_batch_end() != 0) {
-        db_cdc_cancel(db, seq);
-        return -1;
-    }
-    if (status == 0) db_emit_change_seq(db, seq, GV_CDC_DELETE, GV_EVENT_DELETE, slot, NULL, 0);
-    return status;
-}
-
 typedef struct {
     size_t slot;
     uint64_t fp;
+    uint64_t seq;
     int has_fp;
+    int deleted;
 } TTLClaim;
+
+/** @brief Delete the @p n claimed rows that are unchanged under one write lock and one log sync; 0, or -1 when the sync failed. */
+static int delete_claims(GV_Database *db, TTLClaim *claims, size_t n) {
+    db_wal_batch_begin();
+    db_write_lock(db);
+    const GV_SoAStorage *rows = db_row_store(db);
+    for (size_t i = 0; i < n; i++) {
+        TTLClaim *c = &claims[i];
+        uint64_t cur = 0;
+        int same = rows == NULL || (row_fingerprint(rows, c->slot, &cur) == 0 && (!c->has_fp || cur == c->fp));
+        c->deleted = same && db_delete_vector_by_index_locked(db, c->slot) == 0;
+        c->seq = c->deleted ? db_cdc_reserve_locked(db) : 0;
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    int durable = db_wal_batch_end() == 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!claims[i].deleted) continue;
+        if (durable) {
+            db_emit_change_seq(db, claims[i].seq, GV_CDC_DELETE, GV_EVENT_DELETE, claims[i].slot, NULL, 0);
+        } else {
+            db_cdc_cancel(db, claims[i].seq);
+            claims[i].deleted = 0;
+        }
+    }
+    return durable ? 0 : -1;
+}
 
 int ttl_cleanup_expired(GV_TTLManager *mgr, GV_Database *db) {
     if (!mgr || !db) return -1;
 
-    int row_backed = db_row_store(db) != NULL;
-    if (row_backed && ttl_sync(mgr, db) < 0) return -1;
+    if (db_row_store(db) != NULL && ttl_sync(mgr, db) < 0) return -1;
 
     pthread_mutex_lock(&mgr->mutex);
 
@@ -687,22 +690,25 @@ int ttl_cleanup_expired(GV_TTLManager *mgr, GV_Database *db) {
     pthread_mutex_unlock(&mgr->mutex);
 
     int deleted_count = 0;
-    for (size_t i = 0; i < expired_count; i++) {
-        int status = row_backed
-            ? delete_if_unchanged(db, claims[i].slot, claims[i].fp, claims[i].has_fp)
-            : (db_delete_vector_by_index(db, claims[i].slot) == 0 ? 0 : -1);
+    int failed = 0;
+    for (size_t at = 0; at < expired_count; at += TTL_DELETE_BATCH) {
+        size_t n = expired_count - at < TTL_DELETE_BATCH ? expired_count - at : TTL_DELETE_BATCH;
+        if (delete_claims(db, claims + at, n) != 0) failed = 1;
         pthread_mutex_lock(&mgr->mutex);
-        GV_TTLEntry *entry = find_entry(mgr, claims[i].slot);
-        if (status == 0) {
-            if (entry) drop_entry(mgr, entry);
-            mgr->total_expired++;
-            deleted_count++;
-        } else if (entry) {
-            entry->expiring = 0;
-            if (heap_push(mgr, entry) != 0) drop_entry(mgr, entry);
+        for (size_t i = at; i < at + n; i++) {
+            GV_TTLEntry *entry = find_entry(mgr, claims[i].slot);
+            if (claims[i].deleted) {
+                if (entry) drop_entry(mgr, entry);
+                mgr->total_expired++;
+                deleted_count++;
+            } else if (entry) {
+                entry->expiring = 0;
+                if (heap_push(mgr, entry) != 0) drop_entry(mgr, entry);
+            }
         }
         pthread_mutex_unlock(&mgr->mutex);
     }
+    if (failed) deleted_count = -1;
 
     gv_free(claims);
 

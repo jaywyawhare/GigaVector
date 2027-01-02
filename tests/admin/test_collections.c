@@ -321,6 +321,24 @@ static void test_drop_sealed_log(void) {
     CHECK(gv_test_rmrf(logs) == 0);
 }
 
+/** @brief A registry sees what another one over the same directory dropped and made again. */
+static void test_two_registries(void) {
+    GV_Collections *a = fresh(4), *b = reopen(4);
+    GV_CollectionSpec s;
+    CHECK(make(b, "x") == GV_COLLECTION_OK);
+    CHECK(collections_describe(a, "x", &s) == GV_COLLECTION_OK && s.dimension == 2);
+    CHECK(collections_drop(b, "x") == GV_COLLECTION_OK);
+    CHECK(collections_describe(a, "x", &s) == GV_COLLECTION_NOT_FOUND);
+    memset(&s, 0, sizeof(s));
+    snprintf(s.name, sizeof(s.name), "x");
+    s.dimension = 7;
+    s.index_type = GV_INDEX_TYPE_FLAT;
+    CHECK(collections_make(b, &s) == GV_COLLECTION_OK);
+    CHECK(collections_describe(a, "x", &s) == GV_COLLECTION_OK && s.dimension == 7);
+    collections_destroy(a);
+    drop_all(b);
+}
+
 int main(void) {
     RUN(test_names);
     RUN(test_open_limit);
@@ -328,6 +346,7 @@ int main(void) {
     RUN(test_crash_during_drop);
     RUN(test_drop_sealed_log);
     RUN(test_bad_files);
+    RUN(test_two_registries);
     RUN(test_concurrent_churn);
     RUN(test_routes);
     return g_failed ? 1 : 0;
