@@ -47,6 +47,10 @@ GV_IdBitmap *filter_build_bitmap(const GV_Filter *filter, const struct GV_Metada
 GV_IdBitmap *gv_filter_build_bitmap_rows(const GV_Filter *filter, const struct GV_MetadataIndex *index,
                                          const GV_SoAStorage *rows, int *exact);
 
+/** @brief gv_filter_build_bitmap_rows() for a vector search: NULL or inexact when a negative condition keeps so many rows that checking hits is quicker. */
+GV_IdBitmap *gv_filter_build_bitmap_search(const GV_Filter *filter, const struct GV_MetadataIndex *index,
+                                           const GV_SoAStorage *rows, int *exact);
+
 /** Index values that take as long to read as one row takes to evaluate. */
 #define GV_FILTER_VALUES_PER_ROW 8u
 

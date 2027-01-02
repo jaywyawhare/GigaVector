@@ -266,7 +266,8 @@ static int db_plan_init(DbPlan *p, const GV_Database *db, const GV_DbSearchSpec 
             if (p->allow == NULL) return 1;
         } else if (spec->filter) {
             int exact = 0;
-            p->allow_owned = gv_filter_build_bitmap_rows(spec->filter, db->metadata_index, p->soa, &exact);
+            p->allow_owned = (p->exhaustive ? gv_filter_build_bitmap_rows : gv_filter_build_bitmap_search)(
+                spec->filter, db->metadata_index, p->soa, &exact);
             p->allow = p->allow_owned;
             if (p->allow && exact) p->residual = NULL;
         }

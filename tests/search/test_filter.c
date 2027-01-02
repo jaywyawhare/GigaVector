@@ -6,6 +6,7 @@
 #include "core/id_bitmap.h"
 #include "multimodal/metadata_index.h"
 #include "search/filter.h"
+#include "storage/db_index_ops.h"
 
 #define ASSERT(cond, msg)         \
     do {                          \
@@ -386,10 +387,57 @@ static int test_and_chains_match_rows(void) {
     return 0;
 }
 
+/** Negative, IS NULL and numeric conditions give the rows that a row by row evaluation gives, to finds and to searches. */
+static int test_negative_filters_match_rows(void) {
+    enum { ROWS = 3000 };
+    static const char *const exprs[] = {
+        "opt IS NULL", "opt IS NOT NULL", "none IS NULL", "NOT (none IS NULL)", "NOT cat == \"c5\"", "cat != \"c5\"", "v != 7",
+        "NOT v == 7", "NOT v != 7", "NOT v < 2990", "v == 7.0", "v IN [7, 9, \"abc\"]", "NOT v IN [7, 9]", "NOT NOT v < 9",
+        "cat == \"c5\" AND opt IS NULL", "opt IS NULL AND NOT cat == \"c5\"", "opt IS NULL OR v == 7",
+        "NOT (cat == \"c5\" OR v < 2900)", "NOT (opt == \"x\" AND v >= 20)", "cat == \"c5\" AND NOT v BETWEEN 5 AND 2900"
+    };
+    static GV_SearchResult hits[ROWS];
+    static size_t got[ROWS];
+    GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "open");
+    for (int i = 0; i < ROWS; i++) {
+        char cat[16], v[16];
+        const char *keys[] = { "cat", "v", "opt" }, *values[] = { cat, v, i % 200 == 1 ? "" : "x" };
+        snprintf(cat, sizeof(cat), "c%d", i % 50);
+        snprintf(v, sizeof(v), i % 90 == 4 ? "%dabc" : "%d", i);
+        float x[2] = { (float)i, 1.0f };
+        ASSERT(db_add_vector_with_rich_metadata(db, x, 2, keys, values, i % 100 == 0 ? 2 : 3) == 0, "add");
+    }
+    for (size_t i = 0; i < ROWS; i += 7) ASSERT(db_delete_vector_by_index(db, i) == 0, "delete");
+    for (size_t e = 0; e < sizeof(exprs) / sizeof(exprs[0]); e++) {
+        GV_Filter *f = filter_parse(exprs[e]);
+        ASSERT(f != NULL, "parse");
+        float q[2] = { 0.0f, 1.0f };
+        int n = db_find_by_filter(db, exprs[e], got, ROWS), at = 0;
+        int k = db_search_ids_with_filter_expr(db, q, ROWS, hits, GV_DISTANCE_EUCLIDEAN, exprs[e]);
+        if (n != k) fprintf(stderr, "%s finds %d rows, searches %d\n", exprs[e], n, k);
+        ASSERT(n == k && db_count_by_filter(db, exprs[e]) == n, "same number of rows");
+        for (size_t i = 0; i < ROWS; i++) {
+            float x[2];
+            GV_Metadata *m = NULL;
+            int want = db_get_vector_copy(db, i, x, 2, &m) == 0 && filter_eval_metadata(f, m) == 1;
+            metadata_free(m);
+            if (!want) continue;
+            ASSERT(at < n && got[at] == i && hits[at].id == i, "same rows");
+            at++;
+        }
+        ASSERT(at == n, "no other rows");
+        filter_destroy(f);
+    }
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_numeric_bitmap_matches_rows();
     rc |= test_and_chains_match_rows();
+    rc |= test_negative_filters_match_rows();
     rc |= test_filter_number_lexing();
     rc |= test_filter_parse_simple();
     rc |= test_filter_parse_and();
