@@ -9,6 +9,7 @@
 
 #include "storage/database.h"
 #include "storage/scroll_cursor.h"
+#include "storage/transaction.h"
 #include "core/types.h"
 
 #define ASSERT(cond, msg) \
@@ -194,6 +195,39 @@ static int test_generation_counter(void) {
     return 0;
 }
 
+/** @brief Pages by offset list every live row once around deleted blocks and waiting transaction deletes. */
+static int test_scroll_offsets_with_deletes(void) {
+    GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_FLAT);
+    ASSERT(db != NULL, "db_open");
+    float vec[DIM];
+    const size_t n = 5000;
+    for (size_t i = 0; i < n; i++) {
+        make_vec(vec, i);
+        ASSERT(db_add_vector(db, vec, DIM) == 0, "insert");
+    }
+    for (size_t i = 0; i < n; i++)
+        if ((i >= 900 && i < 3200) || i % 7 == 0) ASSERT(db_delete_vector_by_index(db, i) == 0, "delete");
+    GV_ScrollResult page[300];
+    GV_DBTxn *reader = NULL;
+    for (int round = 0; round < 2; round++) {
+        size_t want = 0, offset = 0;
+        for (int got; (got = db_scroll(db, offset, 300, page)) > 0; offset += (size_t)got) {
+            for (int i = 0; i < got; i++, want++) {
+                while ((want >= 900 && want < 3200) || want % 7 == 0 || (round && want == 4001)) want++;
+                ASSERT(page[i].index == want, "next live row");
+            }
+        }
+        ASSERT(offset + (size_t)round == database_live_count(db) && db_scroll(db, n, 300, page) == 0, "every live row once");
+        if (round) break;
+        reader = db_begin(db);
+        GV_DBTxn *t = db_begin(db);
+        ASSERT(db_txn_delete(t, 4001) == 0 && db_commit(t) == GV_TXN_OK, "delete in a transaction");
+    }
+    db_rollback(reader);
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     int failed = 0;
 
@@ -214,6 +248,7 @@ int main(void) {
     RUN(test_invalid_args);
     RUN(test_empty_db);
     RUN(test_generation_counter);
+    RUN(test_scroll_offsets_with_deletes);
 
     if (failed == 0) {
         printf("All tests passed.\n");

@@ -229,11 +229,28 @@ static int test_sparse_wal_replay(void) {
     return 0;
 }
 
+/** @brief Replaced metadata leaves no index entry behind once the row is deleted. */
+static int test_sparse_metadata_delete(void) {
+    GV_Database *db = db_open(NULL, 100, GV_INDEX_TYPE_SPARSE);
+    ASSERT(db != NULL, "open");
+    uint32_t ix[2] = {1, 2};
+    float v[2] = {1.0f, 1.0f};
+    for (int i = 0; i < 3; i++) ASSERT(db_add_sparse_vector(db, ix, v, 2, 100, "color", "red") == 0, "insert");
+    const char *key = "color", *blue = "blue";
+    ASSERT(db_update_vector_metadata(db, 0, &key, &blue, 1) == 0, "update metadata");
+    ASSERT(db_delete_vector_by_index(db, 0) == 0, "delete");
+    ASSERT(metadata_index_count(db->metadata_index, "color", "red") == 2, "only live rows stay under the old value");
+    ASSERT(metadata_index_count(db->metadata_index, "color", "blue") == 0, "the new value is gone with its row");
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_sparse_basic_insert_search();
     rc |= test_sparse_cosine_distance();
     rc |= test_sparse_metadata();
+    rc |= test_sparse_metadata_delete();
     rc |= test_sparse_large_dataset();
     rc |= test_sparse_empty_query();
     rc |= test_sparse_persistence();

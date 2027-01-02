@@ -1326,6 +1326,8 @@ int db_delete_vectors(GV_Database *db, const size_t *indices, size_t count) {
     return db_wal_batch_end() == 0 ? deleted : -1;
 }
 
+#define GV_SCROLL_BLOCK 1024u  /**< Rows whose tombstones db_scroll counts at a time to skip to its offset. */
+
 int db_scroll(const GV_Database *db, size_t offset, size_t limit,
               GV_ScrollResult *results) {
     if (db == NULL || results == NULL || limit == 0) {
@@ -1339,8 +1341,20 @@ int db_scroll(const GV_Database *db, size_t offset, size_t limit,
         size_t found = 0;
         size_t skipped = 0;
         size_t total = rows->count;
+        size_t i = 0;
+        for (size_t n; rows->version_deleted == 0 && i < total; i += n) {
+            size_t off, seg = soa_storage_locate(rows, i, &off);
+            const uint8_t *dead = rows->segs[seg].deleted + off;
+            n = soa_storage_segment_rows(rows, seg) - off;
+            if (n > total - i) n = total - i;
+            if (n > GV_SCROLL_BLOCK) n = GV_SCROLL_BLOCK;
+            size_t live = n;
+            for (size_t r = 0; r < n; r++) live -= dead[r];
+            if (skipped + live > offset) break;
+            skipped += live;
+        }
 
-        for (size_t i = 0; i < total && found < limit; i++) {
+        for (; i < total && found < limit; i++) {
             if (!db_row_live_locked(db, rows, i)) {
                 continue;
             }
