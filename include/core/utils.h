@@ -10,6 +10,7 @@
 
 #include "core/types.h"
 #include "core/memory.h"
+#include "core/crc32.h"
 
 /**
  * @brief Duplicate a C string using heap allocation.
@@ -495,6 +496,11 @@ static inline uint32_t gv_crc32_finish(uint32_t crc) { return crc ^ 0xFFFFFFFFu;
 
 /** One-shot CRC-32 of @p len bytes. */
 static inline uint32_t gv_crc32(const void *data, size_t len) {
+#ifndef __CPROVER__
+    if (len >= 64) {
+        return gv_crc32_finish(gv_crc32_update_bulk(gv_crc32_init(), data, len));
+    }
+#endif
     return gv_crc32_finish(gv_crc32_update(gv_crc32_init(), data, len));
 }
 
