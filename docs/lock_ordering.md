@@ -14,7 +14,8 @@ Level 0 (outermost)
 
   db->txn_mutex        (pthread_mutex_t) - serializes MVCC commits (commit_version
                        assignment + write-write conflict check); a commit holds it
-                       across the Level-1 rwlock and Level-3 wal_mutex it then takes
+                       across the Level-1 rwlock and Level-3 wal_mutex it then takes, and
+                       drops all three before it waits for the disk
 
   db->save_mutex       (pthread_mutex_t) - held while a stream-format snapshot serializes under
                        db->rwlock; writers pass through it first (db_write_lock) so that

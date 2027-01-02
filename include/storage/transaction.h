@@ -53,6 +53,9 @@ int db_txn_search(GV_DBTxn *txn, const float *query, size_t k,
  * @return GV_TXN_OK on success, GV_TXN_CONFLICT if a staged delete conflicts with
  *         a concurrent commit (transaction is aborted), -1 on error. The handle
  *         is freed on any terminal outcome.
+ *
+ * Readers may see the writes while the commit still waits for the disk. When that fails the writes are taken back, but
+ * a restart before the next checkpoint can find them in the log.
  */
 int db_commit(GV_DBTxn *txn);
 

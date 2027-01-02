@@ -198,7 +198,9 @@ static void txn_undo(const TxnCommit *c) {
     GV_SoAStorage *rows = db_row_store(db);
     if (db_compaction_epoch(db) == c->epoch) {
         for (size_t i = 0; i < c->ins_n; i++) {
-            if (db_delete_vector_by_index_locked(db, (size_t)c->slots[i]) != 0) (void)db_delete_slot_locked(db, (size_t)c->slots[i]);
+            size_t slot = (size_t)c->slots[i];
+            if (db_validate_slot_locked(db, slot) == 0 && db_delete_vector_by_index_locked(db, slot) != 0)
+                (void)db_delete_slot_locked(db, slot);
         }
         for (size_t i = 0; i < c->del_n; i++) soa_storage_set_delete_version(rows, (size_t)c->slots[c->ins_n + i], 0);
         db->generation += 1;
