@@ -7,11 +7,35 @@
 #include <errno.h>
 
 #include "api/schema.h"
+#include "core/id_map.h"
 #include "core/utils.h"
 
 #define GV_SCHEMA_MAGIC "GVSC"
 #define GV_SCHEMA_MAGIC_LEN 4
 #define GV_SCHEMA_INITIAL_CAPACITY 8
+#define GV_SCHEMA_INDEX_MIN 16
+
+typedef struct {
+    GV_Schema schema;
+    GV_TermMap names;
+} SchemaBox;
+
+/** @brief Index the fields from @p from on by name, or all of them when earlier ones are missing; without an index lookups scan. */
+static void schema_index(GV_Schema *schema, size_t from) {
+    GV_TermMap *names = &((SchemaBox *)schema)->names;
+    if (from == 0 || names->count != from) {
+        gv_term_map_free(names);
+        from = 0;
+    }
+    if (schema->field_count < GV_SCHEMA_INDEX_MIN) return;
+    for (size_t i = from; i < schema->field_count; i++) {
+        const char *name = schema->fields[i].name;
+        if (gv_term_map_insert(names, name, hash_str(name), (void *)(uintptr_t)(i + 1)) != 0) {
+            gv_term_map_free(names);
+            return;
+        }
+    }
+}
 
 static const char *schema_type_to_string(GV_SchemaFieldType type) {
     switch (type) {
@@ -25,6 +49,11 @@ static const char *schema_type_to_string(GV_SchemaFieldType type) {
 
 static int schema_find_field_index(const GV_Schema *schema, const char *name) {
     if (!schema || !name) return -1;
+    const GV_TermMap *names = &((const SchemaBox *)schema)->names;
+    if (names->cap) {
+        void *hit = gv_term_map_get(names, name, hash_str(name));
+        return hit ? (int)((uintptr_t)hit - 1) : -1;
+    }
     for (size_t i = 0; i < schema->field_count; i++) {
         if (strcmp(schema->fields[i].name, name) == 0) {
             return (int)i;
@@ -76,7 +105,7 @@ static int buf_append_json_string(char **buf, size_t *len, size_t *cap, const ch
 }
 
 GV_Schema *schema_create(uint32_t version) {
-    GV_Schema *schema = (GV_Schema *)gv_calloc(1, sizeof(GV_Schema));
+    GV_Schema *schema = (GV_Schema *)gv_calloc(1, sizeof(SchemaBox));
     if (!schema) return NULL;
 
     schema->version = version;
@@ -92,6 +121,7 @@ GV_Schema *schema_create(uint32_t version) {
 
 void schema_destroy(GV_Schema *schema) {
     if (!schema) return;
+    gv_term_map_free(&((SchemaBox *)schema)->names);
     gv_free(schema->fields);
     gv_free(schema);
 }
@@ -99,7 +129,7 @@ void schema_destroy(GV_Schema *schema) {
 GV_Schema *schema_copy(const GV_Schema *schema) {
     if (!schema) return NULL;
 
-    GV_Schema *copy = (GV_Schema *)gv_calloc(1, sizeof(GV_Schema));
+    GV_Schema *copy = (GV_Schema *)gv_calloc(1, sizeof(SchemaBox));
     if (!copy) return NULL;
 
     copy->version = schema->version;
@@ -111,6 +141,7 @@ GV_Schema *schema_copy(const GV_Schema *schema) {
         return NULL;
     }
     memcpy(copy->fields, schema->fields, schema->field_count * sizeof(GV_SchemaField));
+    schema_index(copy, 0);
     return copy;
 }
 
@@ -120,6 +151,7 @@ int schema_add_field(GV_Schema *schema, const char *name, GV_SchemaFieldType typ
 
     if (schema_find_field_index(schema, name) >= 0) return -1;
 
+    size_t unindexed = schema->field_count;
     if (schema->field_count >= schema->field_capacity) {
         size_t new_cap = schema->field_capacity * 2;
         GV_SchemaField *tmp = (GV_SchemaField *)gv_realloc(
@@ -127,6 +159,7 @@ int schema_add_field(GV_Schema *schema, const char *name, GV_SchemaFieldType typ
         if (!tmp) return -1;
         schema->fields = tmp;
         schema->field_capacity = new_cap;
+        unindexed = 0;
     }
 
     GV_SchemaField *f = &schema->fields[schema->field_count];
@@ -141,6 +174,7 @@ int schema_add_field(GV_Schema *schema, const char *name, GV_SchemaFieldType typ
     }
 
     schema->field_count++;
+    schema_index(schema, unindexed);
     return 0;
 }
 
@@ -156,6 +190,7 @@ int schema_remove_field(GV_Schema *schema, const char *name) {
                 remaining * sizeof(GV_SchemaField));
     }
     schema->field_count--;
+    schema_index(schema, 0);
     return 0;
 }
 
@@ -219,35 +254,31 @@ int schema_validate(const GV_Schema *schema, const char *const *keys,
                         const char *const *values, size_t count) {
     if (!schema) return -1;
 
-    for (size_t i = 0; i < schema->field_count; i++) {
-        if (!schema->fields[i].required) continue;
-
-        int found = 0;
-        for (size_t k = 0; k < count; k++) {
-            if (keys[k] && strcmp(keys[k], schema->fields[i].name) == 0) {
-                found = 1;
-                break;
-            }
-        }
-        if (!found) {
-            return -1;
-        }
-    }
+    unsigned char stack_seen[256];
+    unsigned char *seen = schema->field_count <= sizeof(stack_seen) ? stack_seen
+                        : (unsigned char *)gv_calloc(schema->field_count, 1);
+    if (schema->field_count && !seen) return -1;
+    if (seen == stack_seen) memset(seen, 0, schema->field_count);
 
     for (size_t k = 0; k < count; k++) {
         if (!keys[k]) continue;
-
-        const GV_SchemaField *field = schema_get_field(schema, keys[k]);
-        if (!field) {
-            continue;
-        }
-
+        int idx = schema_find_field_index(schema, keys[k]);
+        if (idx < 0) continue;
+        seen[idx] = 1;
         const char *val = values ? values[k] : NULL;
-        if (val && !schema_validate_value(field->type, val)) {
+        if (val && !schema_validate_value(schema->fields[idx].type, val)) {
+            if (seen != stack_seen) gv_free(seen);
             return -1;
         }
     }
 
+    for (size_t i = 0; i < schema->field_count; i++) {
+        if (schema->fields[i].required && !seen[i]) {
+            if (seen != stack_seen) gv_free(seen);
+            return -1;
+        }
+    }
+    if (seen != stack_seen) gv_free(seen);
     return 0;
 }
 

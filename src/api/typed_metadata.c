@@ -3,6 +3,7 @@
  * @brief Typed metadata implementation.
  */
 
+#include "core/id_map.h"
 #include "core/numfmt.h"
 #include "api/typed_metadata.h"
 #include "core/memory.h"
@@ -12,6 +13,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+
+#define TYPED_OBJECT_HASH_MIN 32u
 
 GV_TypedValue typed_null(void) {
     GV_TypedValue val;
@@ -253,6 +256,20 @@ int typed_compare(const GV_TypedValue *a, const GV_TypedValue *b) {
     }
 }
 
+/** @brief Map each key of @p object to its first value; 0, or -1 with an empty map when memory runs out. */
+static int typed_object_index(const GV_TypedValue *object, GV_TermMap *index) {
+    for (size_t i = 0; i < object->data.object_val.count; i++) {
+        const char *key = object->data.object_val.keys[i];
+        uint32_t hash = hash_str(key);
+        if (gv_term_map_get(index, key, hash)) continue;
+        if (gv_term_map_insert(index, key, hash, &object->data.object_val.values[i]) != 0) {
+            gv_term_map_free(index);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 bool typed_equals(const GV_TypedValue *a, const GV_TypedValue *b) {
     if (!a || !b) return false;
 
@@ -284,13 +301,16 @@ bool typed_equals(const GV_TypedValue *a, const GV_TypedValue *b) {
         }
         case GV_META_TYPE_OBJECT: {
             if (a->data.object_val.count != b->data.object_val.count) return false;
-            for (size_t i = 0; i < a->data.object_val.count; i++) {
-                GV_TypedValue *bval = typed_object_get(b, a->data.object_val.keys[i]);
-                if (!bval || !typed_equals(&a->data.object_val.values[i], bval)) {
-                    return false;
-                }
+            GV_TermMap index = {0};
+            bool same = true;
+            bool hashed = b->data.object_val.count >= TYPED_OBJECT_HASH_MIN && typed_object_index(b, &index) == 0;
+            for (size_t i = 0; same && i < a->data.object_val.count; i++) {
+                const char *key = a->data.object_val.keys[i];
+                const GV_TypedValue *bval = hashed ? gv_term_map_get(&index, key, hash_str(key)) : typed_object_get(b, key);
+                same = bval && typed_equals(&a->data.object_val.values[i], bval);
             }
-            return true;
+            gv_term_map_free(&index);
+            return same;
         }
         default:
             return false;

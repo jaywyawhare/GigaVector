@@ -86,6 +86,31 @@ static int test_schema_remove_field(void) {
     return 0;
 }
 
+static int test_schema_many_fields(void) {
+    GV_Schema *schema = schema_create(1);
+    ASSERT(schema != NULL, "schema creation");
+    char name[16];
+    for (int i = 0; i < 100; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        ASSERT(schema_add_field(schema, name, GV_SCHEMA_INT, 0, "") == 0, "add field");
+        ASSERT(schema_add_field(schema, name, GV_SCHEMA_INT, 0, "") == -1, "a name is taken once");
+    }
+    for (int i = 0; i < 100; i += 3) {
+        snprintf(name, sizeof(name), "f%d", i);
+        ASSERT(schema_remove_field(schema, name) == 0, "remove field");
+    }
+    GV_Schema *copy = schema_copy(schema);
+    ASSERT(copy != NULL, "copy");
+    schema_destroy(schema);
+    for (int i = 0; i < 100; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        const GV_SchemaField *f = schema_get_field(copy, name);
+        ASSERT(i % 3 == 0 ? f == NULL : f != NULL && strcmp(f->name, name) == 0, "lookup finds the field of that name");
+    }
+    schema_destroy(copy);
+    return 0;
+}
+
 static int test_schema_validate(void) {
     GV_Schema *schema = schema_create(1);
     ASSERT(schema != NULL, "schema creation");
@@ -210,6 +235,7 @@ int main(void) {
         {"Testing schema add field...", test_schema_add_field},
         {"Testing schema get and has field...", test_schema_get_and_has_field},
         {"Testing schema remove field...", test_schema_remove_field},
+        {"Testing schema many fields...", test_schema_many_fields},
         {"Testing schema validate...", test_schema_validate},
         {"Testing schema copy...", test_schema_copy},
         {"Testing schema diff...", test_schema_diff},

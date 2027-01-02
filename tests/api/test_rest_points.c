@@ -254,6 +254,39 @@ static void test_long_listing(void) {
     done(&c);
 }
 
+typedef struct {
+    GV_Database *db;
+    int stop;
+} RowFlip;
+
+static void *flip_rows(void *arg) {
+    RowFlip *f = (RowFlip *)arg;
+    const char *key = "a", *values[] = {"x", "y"};
+    for (int i = 0; !__atomic_load_n(&f->stop, __ATOMIC_RELAXED); i++) {
+        for (size_t slot = 0; slot < 400; slot += 7) (void)db_update_vector_metadata(f->db, slot, &key, &values[i % 2], 1);
+    }
+    return NULL;
+}
+
+/** @brief A filtered page holds only rows that match, even while other writers change them. */
+static void test_listing_during_updates(void) {
+    GV_HandlerContext c = fresh(GV_INDEX_TYPE_FLAT);
+    const char *key = "a", *value = "x";
+    float x[2] = {1, 2};
+    for (int i = 0; i < 400; i++) CHECK(db_add_vector_with_rich_metadata(c.db, x, 2, &key, &value, 1) == 0);
+    RowFlip f = {c.db, 0};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, flip_rows, &f) == 0);
+    for (int i = 0; i < 500; i++) {
+        GV_HttpResponse *r = rest_send(&c, "POST /vectors/list", "{\"limit\":1000,\"filter\":\"a == \\\"x\\\"\"}");
+        CHECK(r && r->status == 200 && strstr(r->body, "\"a\":\"y\"") == NULL);
+        rest_response_free(r);
+    }
+    __atomic_store_n(&f.stop, 1, __ATOMIC_RELAXED);
+    pthread_join(th, NULL);
+    done(&c);
+}
+
 static void test_listing(void) {
     GV_HandlerContext c = fresh(GV_INDEX_TYPE_HNSW);
     char body[900], cursor[700] = "", first[700];
@@ -512,6 +545,7 @@ int main(void) {
     RUN(test_ids_survive_compaction);
     RUN(test_listing);
     RUN(test_long_listing);
+    RUN(test_listing_during_updates);
     RUN(test_filters_everywhere);
     RUN(test_search_tuning);
     RUN(test_text_and_hybrid);
