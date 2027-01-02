@@ -16,6 +16,7 @@
 #define CY_LATER 255
 #define CY_TRAIL_EXTRA 8
 #define CY_TRAIL_STEPS 20000000u
+#define CY_MANY_HOPS 64 /**< relationships of a node above which the other end of a hop is looked at first */
 
 typedef struct { uint64_t id, rel; const char *pred; } Hop;
 typedef struct { Hop *v; size_t n, cap; } Hops;
@@ -314,6 +315,28 @@ static size_t node_plan(const Run *m, const Level *l, size_t i, const Row *in, S
     return best;
 }
 
+/** @brief Up to @p max candidates of pattern node @p i from the index @p src that node_plan() chose; how many. */
+static size_t source_ids(const Run *m, const Level *l, size_t i, Source src, const char *key, const char *val, uint64_t *ids, size_t max) {
+    if (src == CS_NAME) return kg_find_entities_by_name_locked(m->kg, val, ids, max);
+    if (src == CS_PROP) return kg_find_entities_by_prop_locked(m->kg, key, val, ids, max);
+    if (src == CS_TYPE) return kg_find_entities_by_type_locked(m->kg, l->p->node[i].label, ids, max);
+    return kg_all_entity_ids_locked(m->kg, ids, max);
+}
+
+/** @brief Whether the row or an index leaves a single entity for pattern node @p i, which goes to @p id. */
+static int only_candidate(const Run *m, const Level *l, size_t i, uint64_t *id) {
+    Source src;
+    const char *key = NULL, *val = NULL;
+    if (node_plan(m, l, i, &l->row, &src, &key, &val) != 1) return 0;
+    if (src == CS_BOUND) {
+        const Bind *b = cy_row_find(&l->row, l->nvar[i]);
+        *id = b->id;
+        return !b->is_rel && !b->is_val;
+    }
+    if (src == CS_IDS) { *id = l->seed[i].v[0]; return 1; }
+    return source_ids(m, l, i, src, key, val, id, 1) == 1;
+}
+
 /** @brief Note after which step of level @p k each open condition has all its variables. */
 static void plan_conds(Run *m, size_t k) {
     Level *l = &m->lv[k];
@@ -408,6 +431,27 @@ static int collect_hop(const GV_KGHop *h, void *ctx) {
 static void expand(const Run *m, const Rel *r, int dir, uint64_t id, Hops *out) {
     out->n = 0;
     kg_for_each_hop_locked(m->kg, id, dir, r->ntypes == 1 ? r->type : NULL, collect_hop, &(HopsOf){out, dir == 0 ? id : 0});
+}
+
+/** @brief Number of relationships of @p id in direction @p dir, of any type. */
+static size_t hop_count(const Run *m, int dir, uint64_t id) {
+    GV_GdbAdj a;
+    if (gdb_node_adj(m->kg->g, id, &a) != 0) return 0;
+    return (dir >= 0 ? a.out_count : 0) + (dir <= 0 ? a.in_count : 0);
+}
+
+/** @brief expand() from @p from to pattern node @p i, read from the other end when that is one entity with fewer relationships. */
+static void expand_to(const Run *m, const Level *l, size_t i, const Rel *r, int dir, uint64_t from, Hops *out) {
+    uint64_t end;
+    size_t many = hop_count(m, dir, from), n = 0;
+    if (many > CY_MANY_HOPS && only_candidate(m, l, i, &end) && end != from && hop_count(m, -dir, end) < many) {
+        expand(m, r, -dir, end, out);
+        for (size_t j = 0; j < out->n; j++)
+            if (out->v[j].id == from) out->v[n++] = (Hop){end, out->v[j].rel, out->v[j].pred};
+        out->n = n;
+        if (n <= 1) return;
+    }
+    expand(m, r, dir, from, out);
 }
 
 /** @brief Append an entry to @p r; its slot, or SIZE_MAX on OOM. */
@@ -639,6 +683,73 @@ static void reach_detour(Run *m, size_t k, const Rel *r, int dir, uint64_t start
     }
 }
 
+/** @brief Add the next level, @p depth, to side @p a; the slot of its first node that @p stop (may be NULL) holds, else SIZE_MAX. */
+static size_t side_level(Run *m, size_t k, const Rel *r, Side *a, size_t depth, const Side *stop, Hops *hops) {
+    size_t hi = a->r.n;
+    for (size_t i = a->lo; i < hi; i++) {
+        expand(m, r, a->dir, a->r.step[i].id, hops);
+        for (size_t j = 0; j < hops->n; j++) {
+            const Hop *h = &hops->v[j];
+            if (gv_id_map_get(&a->at, h->id) != GV_ID_MAP_NONE || !rel_ok(m->kg, r, h->rel, h->pred) || rel_used(m, k, h->rel)) continue;
+            size_t at = reach_add(&a->r, h->id, h->rel, h->pred, i);
+            if (at == SIZE_MAX || gv_id_map_put(&a->at, h->id, depth) != 0) { m->q->oom = 1; return SIZE_MAX; }
+            if (stop && gv_id_map_get(&stop->at, h->id) != GV_ID_MAP_NONE) return at;
+        }
+    }
+    a->lo = hi;
+    return SIZE_MAX;
+}
+
+/** @brief Relationships to read for the next level of side @p a. */
+static size_t side_cost(const Run *m, const Side *a) {
+    size_t n = 0;
+    for (size_t i = a->lo; i < a->r.n; i++) n += hop_count(m, a->dir, a->r.step[i].id);
+    return n;
+}
+
+/**
+ * @brief Fill @p out with the trail reach_run() finds from @p start to another node @p end, searching whole levels from
+ * both ends, the cheaper one first. That trail takes the earliest relationship at every node that still leads to the end
+ * in time: up to the meeting point it is the first search's own, from there it follows the distances of the second.
+ */
+static void reach_between(Run *m, size_t k, const Rel *r, int dir, uint64_t start, uint64_t end, Hops *hops, Reach *out) {
+    Side side[2] = {{.dir = dir}, {.dir = -dir}};
+    size_t cost[2], far = 0, meet = SIZE_MAX;
+    out->n = out->nend = 0;
+    for (int s = 0; s < 2; s++) {
+        if (reach_add(&side[s].r, s ? end : start, 0, "", 0) != 0 || gv_id_map_put(&side[s].at, s ? end : start, 0) != 0) m->q->oom = 1;
+        cost[s] = side_cost(m, &side[s]);
+    }
+    for (size_t depth = 1; meet == SIZE_MAX && depth <= (size_t)r->maxh && cost[0] && cost[1] && !m->q->oom; depth++) {
+        int s = cost[1] < cost[0];
+        if (s) far++;
+        meet = side_level(m, k, r, &side[s], s ? far : depth - far, s ? NULL : &side[1], hops);
+        int met = 0;
+        for (size_t i = side[1].lo; s && i < side[1].r.n && !met; i++) met = gv_id_map_get(&side[0].at, side[1].r.step[i].id) != GV_ID_MAP_NONE;
+        for (size_t i = side[0].lo; met && i < side[0].r.n && meet == SIZE_MAX; i++)
+            if (gv_id_map_get(&side[1].at, side[0].r.step[i].id) != GV_ID_MAP_NONE) meet = i;
+        if (meet == SIZE_MAX) cost[s] = side_cost(m, &side[s]);
+    }
+    if (meet != SIZE_MAX && !m->q->oom && reach_add(out, start, 0, "", 0) == 0) {
+        Reach *x = &side[0].r;
+        size_t at = 0;
+        for (size_t v = meet; v != 0; v = x->step[v].parent) reach_end(x, v);
+        for (size_t d = x->nend; d-- > 0 && at != SIZE_MAX;) at = reach_add(out, x->step[x->end[d]].id, x->step[x->end[d]].rel, x->step[x->end[d]].pred, at);
+        for (; far > 0 && at != SIZE_MAX; far--) {
+            size_t j = 0;
+            expand(m, r, dir, out->step[at].id, hops);
+            while (j < hops->n && (gv_id_map_get(&side[1].at, hops->v[j].id) != far - 1 ||
+                                   !rel_ok(m->kg, r, hops->v[j].rel, hops->v[j].pred) || rel_used(m, k, hops->v[j].rel))) j++;
+            at = j < hops->n ? reach_add(out, hops->v[j].id, hops->v[j].rel, hops->v[j].pred, at) : SIZE_MAX;
+        }
+        reach_end(out, at);
+    }
+    for (int s = 0; s < 2; s++) {
+        reach_free(&side[s].r);
+        gv_id_map_free(&side[s].at);
+    }
+}
+
 /** @brief Append a copy of @p name, "" for NULL. */
 static void names_add(CyTexts *t, const char *name) { (void)cy_texts_add(t, gv_dup_cstr(name ? name : "")); }
 
@@ -756,7 +867,9 @@ static void match_step(Run *m, size_t k, size_t s) {
         Reach *e = &l->reach[ri];
         l->vend[ri] = 0;
         const Bind *goal = l->nvar[i] ? cy_row_find(&l->row, l->nvar[i]) : NULL;
-        reach_run(m, k, r, dir, l->nid[from], goal ? &goal->id : NULL, &l->hops[ri], e);
+        uint64_t end;
+        if (r->minh <= 1 && only_candidate(m, l, i, &end) && end != l->nid[from]) reach_between(m, k, r, dir, l->nid[from], end, &l->hops[ri], e);
+        else reach_run(m, k, r, dir, l->nid[from], goal ? &goal->id : NULL, &l->hops[ri], e);
         for (size_t j = 0; j < e->nend && !m->stop; j++) {
             l->vend[ri] = e->end[j];
             if (l->rvar[ri]) {
@@ -778,7 +891,7 @@ static void match_step(Run *m, size_t k, size_t s) {
     const Bind *same = l->rvar[ri] ? cy_row_find(&l->row, l->rvar[ri]) : NULL;
     uint64_t want = same ? same->id : 0;
     int fixed = same != NULL, usable = !same || same->is_rel;
-    expand(m, r, dir, l->nid[from], h);
+    expand_to(m, l, i, r, dir, l->nid[from], h);
     for (size_t j = 0; j < h->n && usable && !m->stop; j++) {
         const Hop *hop = &h->v[j];
         if ((fixed && hop->rel != want) || !rel_ok(m->kg, r, hop->rel, hop->pred)) continue;
@@ -865,10 +978,7 @@ static void match_level(Run *m, size_t k, const Row *in) {
     } else {
         ids = (uint64_t *)gv_alloc(best * sizeof(uint64_t));
         if (!ids) { m->q->oom = 1; return; }
-        if (src == CS_NAME) got = kg_find_entities_by_name_locked(m->kg, val, ids, best);
-        else if (src == CS_PROP) got = kg_find_entities_by_prop_locked(m->kg, key, val, ids, best);
-        else if (src == CS_TYPE) got = kg_find_entities_by_type_locked(m->kg, n->label, ids, best);
-        else got = kg_all_entity_ids_locked(m->kg, ids, best);
+        got = source_ids(m, l, start, src, key, val, ids, best);
     }
     int check = src == CS_ALL ? 0 : src != CS_TYPE || n->props.np > 0 || n->nlabels > 1;
     if (n->props.np > 0) check = 1;

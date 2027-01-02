@@ -544,8 +544,47 @@ static int test_lookup_matches_scan(void) {
     return 0;
 }
 
+/** @brief Paths and hops between two named nodes, one of them with many relationships, give the rows, in order, that a scan gives. */
+static int test_both_ends(void) {
+    static const char *const forms[] = {
+        "p = shortestPath((a)-[:X*..6]->(b))", "p = shortestPath((a)<-[*]-(b))", "p = shortestPath((a)-[:X*0..4]-(b))",
+        "p = (a)-[r*1..3]-(b)", "p = (a)-[*2..3]->(b)", "p = (a)-[:X|Y*1..5 {w:'1'}]->(b)", "p = (a)-[r:X]->(b)", "p = (a)<-[r]-(b)", "p = (a)-[r]-(b)",
+        "(a)-[r]->(c), p = (a)-[*1..4]->(b)", "p = (a)-[*1..3]->(b)-[s:Y]->(c)"};
+    enum { N = 40 };
+    char q[512], name[16], w[16];
+    for (int round = 0; round < 4; round++) {
+        GV_KnowledgeGraph *kg = kg_create(NULL);
+        GV_CypherEngine *cy = cypher_create(kg);
+        uint64_t rel[300];
+        for (int i = 0; i < N; i++) {
+            snprintf(name, sizeof(name), "n%d", i);
+            ASSERT(kg_add_entity(kg, name, LABELS[i % 2], NULL, 0) == (uint64_t)i + 1, "node");
+        }
+        for (int e = 0; e < 300; e++) {
+            int hub = e < 180, a = hub ? 0 : rnd(N), b = rnd(N);
+            snprintf(w, sizeof(w), "%d", rnd(3));
+            rel[e] = kg_add_relation(kg, (uint64_t)(e % 2 ? a : b) + 1, TYPES[rnd(2)], (uint64_t)(e % 2 ? b : a) + 1, 1.0f);
+            ASSERT(rel[e] && kg_set_relation_prop(kg, rel[e], "w", w) == 0, "relationship");
+        }
+        for (int e = 0; round % 2 && e < 300; e += 1 + rnd(8)) ASSERT(kg_remove_relation(kg, rel[e]) == 0, "remove");
+        for (size_t f = 0; f < sizeof(forms) / sizeof(*forms); f++)
+            for (int i = 0; i < 24; i++) {
+                int a = i % 3 ? rnd(N) : 0, b = i % 3 == 1 ? 0 : rnd(N);
+                snprintf(q, sizeof(q), "MATCH %s WHERE (a.name = 'n%d' OR 1 = 2) AND a.name = 'n%d' AND (b.name = 'n%d' OR 1 = 2) RETURN nodes(p), relationships(p), a.name, b.name",
+                         forms[f], a, a, b);
+                ASSERT(want_answer(cy, q) == 0, "scan");
+                snprintf(q, sizeof(q), "MATCH %s WHERE a.name = 'n%d' AND b.name = 'n%d' RETURN nodes(p), relationships(p), a.name, b.name", forms[f], a, b);
+                ASSERT(check(cy, q, 1) == 0, "both ends named");
+            }
+        cypher_destroy(cy);
+        kg_destroy(kg);
+    }
+    return 0;
+}
+
 int main(void) {
     static const struct { const char *name; int (*fn)(void); } tests[] = {
+        {"test_both_ends", test_both_ends},
         {"test_clauses", test_clauses},
         {"test_dense_varlen", test_dense_varlen},
         {"test_lookup_matches_scan", test_lookup_matches_scan},
