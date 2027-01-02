@@ -365,6 +365,49 @@ static void test_context_graph_prompt_bounded(void) {
     context_graph_destroy(graph);
 }
 
+static void test_context_graph_scoped_search(void) {
+    enum { USERS = 40, PER = 10, N = USERS * PER };
+    GV_ContextGraphConfig config = context_graph_config_default();
+    config.embedding_dimension = 2;
+    config.similarity_threshold = -1.0;
+    GV_ContextGraph *graph = context_graph_create(&config);
+    assert(graph != NULL);
+    char name[16], user[16], ref[24];
+    const float query[2] = { 1.0f, 0.0f };
+    for (int i = 0; i < N; i++) {
+        int rank = i % PER;
+        float v[2] = { 1.0f, rank >= 8 ? 8.0f : (float)rank };
+        GV_GraphEntity e = { 0 };
+        snprintf(name, sizeof(name), "n%d", i);
+        snprintf(user, sizeof(user), "u%d", i / PER);
+        e.name = name;
+        e.user_id = user;
+        e.embedding = v;
+        e.embedding_dim = 2;
+        assert(context_graph_add_entities(graph, &e, 1) == 0);
+        GV_GraphRelationship r = { 0 };
+        snprintf(ref, sizeof(ref), "name:n%d", i);
+        r.source_entity_id = ref;
+        r.destination_entity_id = "name:n0";
+        r.relationship_type = "k";
+        assert(context_graph_add_relationships(graph, &r, 1) == 0);
+    }
+    GV_GraphQueryResult all[N], got[PER];
+    int n_all = context_graph_search(graph, query, 2, NULL, NULL, NULL, all, N);
+    assert(n_all == N);
+    for (int max = 1; max <= PER; max++) {
+        int n = context_graph_search(graph, query, 2, "u7", NULL, NULL, got, (size_t)max), at = 0;
+        assert(n == max);
+        for (int i = 0; i < n; i++) {
+            while (at < n_all && atoi(all[at].source_name + 1) / PER != 7) at++;
+            assert(at < n_all && strcmp(got[i].source_name, all[at++].source_name) == 0);
+            graph_query_result_free(&got[i]);
+        }
+    }
+    for (int i = 0; i < n_all; i++) graph_query_result_free(&all[i]);
+    context_graph_destroy(graph);
+}
+
 static void test_json_parsing(void) {
 }
 
@@ -376,6 +419,7 @@ int main(void) {
     test_context_graph_dedup_traversal_delete();
     test_context_graph_prompt_full_length();
     test_context_graph_prompt_bounded();
+    test_context_graph_scoped_search();
     test_json_parsing();
     return 0;
 }

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdatomic.h>
 
 #include "features/context_graph.h"
@@ -699,6 +700,15 @@ static int cg_scored_desc(const void *a, const void *b) {
     return (x < y) - (x > y);
 }
 
+/** @brief Append entity @p id to @p scored when it has an embedding of @p dim; caller holds the KG read lock. */
+static void cg_score(const GV_KnowledgeGraph *kg, uint64_t id, const float *query, size_t dim,
+                     CG_Scored *scored, size_t *count) {
+    const GV_KGEntity *e = kg_get_entity_locked(kg, id);
+    if (e == NULL || e->embedding == NULL || e->dimension != dim) return;
+    scored[*count].id = id;
+    scored[(*count)++].similarity = cosine_similarity(query, e->embedding, dim);
+}
+
 /** @brief Best @p k entities by cosine similarity to @p query, best first; *exhausted is set when no further entity could follow. */
 static int cg_rank(const GV_KnowledgeGraph *kg, const float *query, size_t dim, size_t k,
                    CG_Scored **out, size_t *out_count, int *exhausted) {
@@ -740,14 +750,7 @@ static int cg_rank(const GV_KnowledgeGraph *kg, const float *query, size_t dim, 
         return -1;
     }
     size_t n = total ? kg_all_entity_ids_locked(kg, ids, total) : 0, count = 0;
-    for (size_t i = 0; i < n; i++) {
-        const GV_KGEntity *e = kg_get_entity_locked(kg, ids[i]);
-        if (e != NULL && e->embedding != NULL && e->dimension == dim) {
-            scored[count].id = ids[i];
-            scored[count].similarity = cosine_similarity(query, e->embedding, dim);
-            count++;
-        }
-    }
+    for (size_t i = 0; i < n; i++) cg_score(kg, ids[i], query, dim, scored, &count);
     kg_unlock_read(kg);
     gv_free(ids);
     if (count > 1) qsort(scored, count, sizeof(CG_Scored), cg_scored_desc);
@@ -763,6 +766,55 @@ static int cg_prop_is(const GV_KnowledgeGraph *kg, uint64_t id, const char *key,
     return have != NULL && strcmp(have, want) == 0;
 }
 
+/** @brief Index scope property @p key when a search first filters on it; without an index the search ranks all entities. */
+static void cg_index_scope(GV_KnowledgeGraph *kg, const char *key, const char *value) {
+    if (value == NULL) return;
+    kg_lock_read(kg);
+    int indexed = kg_prop_index_count_locked(kg, key, value) >= 0;
+    kg_unlock_read(kg);
+    if (!indexed) (void)kg_create_prop_index(kg, key);
+}
+
+/** @brief Rank the entities of the rarest given scope value by cosine similarity to @p query; -1 when ranking all entities is better, or on OOM. */
+static int cg_rank_scoped(GV_KnowledgeGraph *kg, const float *query, size_t dim,
+                          const char *user_id, const char *agent_id, const char *run_id,
+                          CG_Scored **out, size_t *out_count) {
+    const char *keys[3] = { CG_PROP_USER, CG_PROP_AGENT, CG_PROP_RUN };
+    const char *vals[3] = { user_id, agent_id, run_id };
+    size_t n = SIZE_MAX, count = 0;
+    int pick = 0;
+    *out = NULL;
+    *out_count = 0;
+    for (int i = 0; i < 3; i++) cg_index_scope(kg, keys[i], vals[i]);
+    kg_lock_read(kg);
+    for (int i = 0; i < 3; i++) {
+        long c = vals[i] != NULL ? kg_prop_index_count_locked(kg, keys[i], vals[i]) : -1;
+        if (c >= 0 && (size_t)c < n) {
+            n = (size_t)c;
+            pick = i;
+        }
+    }
+    if (n > kg->embedding_count / 4) {
+        kg_unlock_read(kg);
+        return -1;
+    }
+    uint64_t *ids = n ? (uint64_t *)gv_alloc(n * sizeof(uint64_t)) : NULL;
+    CG_Scored *scored = n ? (CG_Scored *)gv_alloc(n * sizeof(CG_Scored)) : NULL;
+    int rc = n && (ids == NULL || scored == NULL) ? -1 : 0;
+    if (rc == 0 && n) n = kg_find_entities_by_prop_locked(kg, keys[pick], vals[pick], ids, n);
+    for (size_t i = 0; rc == 0 && i < n; i++) cg_score(kg, ids[i], query, dim, scored, &count);
+    kg_unlock_read(kg);
+    gv_free(ids);
+    if (rc != 0) {
+        gv_free(scored);
+        return -1;
+    }
+    if (count > 1) qsort(scored, count, sizeof(CG_Scored), cg_scored_desc);
+    *out = scored;
+    *out_count = count;
+    return 0;
+}
+
 /** @brief Fill @p r with an owned copy of one (source, type, destination) triple. */
 static void cg_emit(GV_GraphQueryResult *r, const char *source, const char *type,
                     const char *destination, float similarity) {
@@ -772,16 +824,18 @@ static void cg_emit(GV_GraphQueryResult *r, const char *source, const char *type
     r->similarity = similarity;
 }
 
-/** @brief Emit triples of the ranked entities that pass the scope filter; *more is set when ranking deeper could add results. */
+/** @brief Emit triples of the ranked entities that pass the scope filter; *more is set when ranking deeper could add results, *tied (may be NULL) when equal scores leave the result open. */
 static size_t cg_emit_ranked(const GV_ContextGraph *graph, const CG_Scored *ranked, size_t ranked_count,
                              const char *user_id, const char *agent_id, const char *run_id,
                              GV_GraphQueryResult *results, size_t max_results, CG_Hops *hops,
-                             int *more) {
+                             int *more, int *tied) {
     const GV_KnowledgeGraph *kg = graph->kg;
     size_t count = 0;
+    float last = INFINITY;
     *more = 1;
     kg_lock_read(kg);
-    for (size_t i = 0; i < ranked_count && count < max_results; i++) {
+    for (size_t i = 0; i < ranked_count; i++) {
+        if (count >= max_results && (tied == NULL || ranked[i].similarity < last)) break;
         if ((double)ranked[i].similarity < graph->config.similarity_threshold) {
             *more = 0;
             break;
@@ -792,9 +846,14 @@ static size_t cg_emit_ranked(const GV_ContextGraph *graph, const CG_Scored *rank
             continue;
         }
         const GV_KGEntity *source = kg_get_entity_locked(kg, id);
-        if (source == NULL || cg_hops(kg, id, 1, hops) != 0) {
+        if (source == NULL || cg_hops(kg, id, 1, hops) != 0 || hops->count == 0) {
             continue;
         }
+        if (tied != NULL && !(ranked[i].similarity < last)) {
+            *tied = 1;
+            break;
+        }
+        last = ranked[i].similarity;
         for (size_t j = 0; j < hops->count && count < max_results; j++) {
             const GV_KGEntity *dest = kg_get_entity_locked(kg, hops->hops[j].neighbor_id);
             if (dest != NULL) {
@@ -827,23 +886,28 @@ int context_graph_search(GV_ContextGraph *graph,
     if (want < 32) want = 32;
     CG_Hops hops = { 0 };
     size_t count = 0;
-    int rc = 0;
+    int rc = 0, scoped = user_id != NULL || agent_id != NULL || run_id != NULL;
     for (;;) {
         CG_Scored *ranked = NULL;
         size_t ranked_count = 0;
-        int exhausted = 1, more = 0;
-        if (cg_rank(graph->kg, query_embedding, embedding_dim, want, &ranked, &ranked_count,
-                    &exhausted) != 0) {
+        int exhausted = 1, more = 0, tied = 0;
+        if (scoped && cg_rank_scoped(graph->kg, query_embedding, embedding_dim, user_id, agent_id, run_id,
+                                     &ranked, &ranked_count) != 0) {
+            scoped = 0;
+        }
+        if (!scoped && cg_rank(graph->kg, query_embedding, embedding_dim, want, &ranked, &ranked_count,
+                               &exhausted) != 0) {
             rc = -1;
             break;
         }
         count = cg_emit_ranked(graph, ranked, ranked_count, user_id, agent_id, run_id,
-                               results, max_results, &hops, &more);
+                               results, max_results, &hops, &more, scoped ? &tied : NULL);
         gv_free(ranked);
-        if (!more || exhausted || want > SIZE_MAX / 4) break;
+        if (!tied && (!more || exhausted || want > SIZE_MAX / 4)) break;
         for (size_t i = 0; i < count; i++) graph_query_result_free(&results[i]);
         count = 0;
-        want *= 4;
+        if (!scoped) want *= 4;
+        scoped = 0;
     }
     gv_free(hops.hops);
     pthread_rwlock_unlock(&graph->lock);
