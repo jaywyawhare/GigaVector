@@ -30,6 +30,14 @@ static GV_KDNode *kdtree_create_node(size_t vector_index, size_t axis) {
     return node;
 }
 
+/** @brief 1 when (@p a, @p ida) sorts before (@p b, @p idb): by value, NaN last, then by row, so equal values still split. */
+static inline int kd_less(float a, size_t ida, float b, size_t idb) {
+    if (a < b) return 1;
+    if (b < a) return 0;
+    int na = isnan(a) != 0, nb = isnan(b) != 0;
+    return na != nb ? nb : ida < idb;
+}
+
 typedef struct {
     const GV_KDNode *node;
     float bound; /**< Least squared distance of the subtree; -1 to always visit it. */
@@ -66,10 +74,158 @@ static int kd_push_children(GV_KDStack *st, const GV_KDNode *node, const float *
     if (row != NULL) {
         float diff = query[node->axis] - row[node->axis];
         left = query[node->axis] < row[node->axis];
-        bound = diff * diff;
+        bound = isnan(diff) ? -1.0f : diff * diff;
     }
     return kd_push(st, left ? node->right : node->left, bound) != 0 ||
            kd_push(st, left ? node->left : node->right, -1.0f) != 0 ? -1 : 0;
+}
+
+typedef struct {
+    float v;
+    size_t id;
+} GV_KDKey;
+
+/** @brief Partition @p k[0..n) around its @p mid-th key: smaller ones before it, larger ones after. */
+static void kd_select(GV_KDKey *k, size_t n, size_t mid) {
+    size_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        GV_KDKey pivot = k[lo + (hi - lo) / 2];
+        size_t i = lo, j = hi;
+        for (;;) {
+            while (kd_less(k[i].v, k[i].id, pivot.v, pivot.id)) i++;
+            while (kd_less(pivot.v, pivot.id, k[j].v, k[j].id)) j--;
+            if (i >= j) break;
+            GV_KDKey t = k[i];
+            k[i++] = k[j];
+            k[j--] = t;
+        }
+        if (mid <= j) hi = j;
+        else lo = j + 1;
+    }
+}
+
+typedef struct {
+    size_t lo, hi, depth;
+    GV_KDNode **slot;
+} GV_KDBuildFrame;
+
+/** @brief Build a balanced tree over @p ids (permuted in place) whose root sits at @p depth. */
+static int kdtree_build_balanced(GV_KDNode **root, const GV_SoAStorage *storage, size_t *ids, size_t n, size_t depth) {
+    *root = NULL;
+    if (n == 0) return 0;
+    GV_KDKey *keys = (GV_KDKey *)gv_alloc(n * sizeof(GV_KDKey));
+    if (keys == NULL) return -1;
+    GV_KDBuildFrame st[8 * sizeof(size_t) + 1]; /* halving keeps at most one pending sibling per level */
+    size_t top = 0;
+    st[top++] = (GV_KDBuildFrame){ 0, n, depth, root };
+    int rc = 0;
+    while (top > 0) {
+        GV_KDBuildFrame f = st[--top];
+        size_t m = f.hi - f.lo, mid = m / 2;
+        size_t axis = f.depth % storage->dimension;
+        for (size_t i = 0; i < m; i++) {
+            keys[i].id = ids[f.lo + i];
+            keys[i].v = soa_storage_row(storage, keys[i].id)[axis];
+        }
+        kd_select(keys, m, mid);
+        for (size_t i = 0; i < m; i++) ids[f.lo + i] = keys[i].id;
+
+        GV_KDNode *node = kdtree_create_node(keys[mid].id, axis);
+        if (node == NULL) {
+            rc = -1;
+            break;
+        }
+        *f.slot = node;
+        size_t p = f.lo + mid;
+        if (p + 1 < f.hi) st[top++] = (GV_KDBuildFrame){ p + 1, f.hi, f.depth + 1, &node->right };
+        if (p > f.lo) st[top++] = (GV_KDBuildFrame){ f.lo, p, f.depth + 1, &node->left };
+    }
+    gv_free(keys);
+    if (rc != 0) {
+        kdtree_destroy_recursive(*root);
+        *root = NULL;
+    }
+    return rc;
+}
+
+/** @brief Depth a tree of @p n rows may reach before an insert rebuilds part of it: twice the depth of a balanced one. */
+static size_t kd_depth_limit(size_t n) {
+    size_t bits = 0;
+    while (n > 0) {
+        n >>= 1;
+        bits++;
+    }
+    return 2 * bits + 2;
+}
+
+typedef struct {
+    size_t *v;
+    size_t n, cap;
+} GV_KDIds;
+
+/** @brief Append the rows of the subtree @p node to @p out; -1 on OOM. */
+static int kd_collect(const GV_KDNode *node, GV_KDIds *out) {
+    GV_KDStack st = { NULL, 0, 0 };
+    int rc = kd_push(&st, node, -1.0f);
+    while (rc == 0 && st.n > 0) {
+        const GV_KDNode *cur = st.items[--st.n].node;
+        if (out->n == out->cap) {
+            size_t nc = out->cap ? out->cap * 2 : 64;
+            size_t *grown = (size_t *)gv_realloc(out->v, nc * sizeof(size_t));
+            if (grown == NULL) {
+                rc = -1;
+                break;
+            }
+            out->v = grown;
+            out->cap = nc;
+        }
+        out->v[out->n++] = cur->vector_index;
+        rc = kd_push_children(&st, cur, NULL, NULL);
+    }
+    gv_free(st.items);
+    return rc;
+}
+
+/**
+ * @brief Rebuild the lowest lopsided subtree above the new leaf @p leaf, which sits @p depth links below @p root.
+ *
+ * Going up from the leaf, the first node with more than 2/3 of its rows on one side is rebuilt. That costs its size
+ * times its depth, and a share of that many inserts went into it since it was last even: O(log^2 n) per insert over time.
+ * Without memory the tree stays as it is, which is valid.
+ */
+static void kd_rebalance(GV_KDNode **root, const GV_SoAStorage *storage, const GV_KDNode *leaf, size_t depth) {
+    GV_KDNode ***path = (GV_KDNode ***)gv_alloc((depth + 1) * sizeof(*path));
+    if (path == NULL) return;
+    const float *row = soa_storage_row(storage, leaf->vector_index);
+    GV_KDNode **slot = root;
+    for (size_t i = 0; i < depth; i++) {
+        GV_KDNode *cur = *slot;
+        path[i] = slot;
+        slot = kd_less(row[cur->axis], leaf->vector_index, soa_storage_row(storage, cur->vector_index)[cur->axis],
+                       cur->vector_index) ? &cur->left : &cur->right;
+    }
+    path[depth] = slot;
+
+    GV_KDIds ids = { NULL, 0, 0 };
+    int rc = kd_collect(leaf, &ids);
+    for (size_t at = depth; rc == 0 && at-- > 0;) {
+        GV_KDNode *node = *path[at];
+        size_t below = ids.n, mark;
+        rc = kd_collect(path[at + 1] == &node->left ? node->right : node->left, &ids);
+        mark = ids.n;
+        GV_KDNode self = { .vector_index = node->vector_index };
+        if (rc == 0) rc = kd_collect(&self, &ids);
+        size_t other = mark - below, big = below > other ? below : other;
+        if (rc != 0 || (at > 0 && big * 3 <= ids.n * 2)) continue;
+        GV_KDNode *fresh = NULL;
+        if (kdtree_build_balanced(&fresh, storage, ids.v, ids.n, at) == 0) {
+            kdtree_destroy_recursive(node);
+            *path[at] = fresh;
+        }
+        break;
+    }
+    gv_free(ids.v);
+    gv_free(path);
 }
 
 /** @brief Link the detached @p node (row already in @p storage) into the tree, setting its axis. */
@@ -87,13 +243,15 @@ static int kdtree_link_node(GV_KDNode **root, const GV_SoAStorage *storage, GV_K
             return -1;
         }
         size_t axis = current->axis;
-        slot = (point_data[axis] < current_data[axis]) ? &current->left : &current->right;
+        slot = kd_less(point_data[axis], node->vector_index, current_data[axis], current->vector_index)
+                   ? &current->left : &current->right;
         depth++;
     }
     node->axis = depth % storage->dimension;
     node->left = NULL;
     node->right = NULL;
     *slot = node;
+    if (depth > kd_depth_limit(storage->count)) kd_rebalance(root, storage, node, depth);
     return 0;
 }
 
@@ -111,71 +269,6 @@ int kdtree_insert(GV_KDNode **root, GV_SoAStorage *storage, size_t vector_index,
         return -1;
     }
     return 0;
-}
-
-typedef struct {
-    float v;
-    size_t id;
-} GV_KDKey;
-
-/** @brief Ascending order with NaN last, matching the insert rule (NaN never goes left). */
-static int kd_key_cmp(const void *a, const void *b) {
-    float x = ((const GV_KDKey *)a)->v, y = ((const GV_KDKey *)b)->v;
-    if (x < y) return -1;
-    if (y < x) return 1;
-    return (int)isnan(x) - (int)isnan(y);
-}
-
-typedef struct {
-    size_t lo, hi, depth;
-    GV_KDNode **slot;
-} GV_KDBuildFrame;
-
-/** @brief Build a balanced tree over @p ids (permuted in place); left subtrees hold strictly smaller keys. */
-static int kdtree_build_balanced(GV_KDNode **root, const GV_SoAStorage *storage, size_t *ids, size_t n) {
-    *root = NULL;
-    if (n == 0) return 0;
-    GV_KDKey *keys = (GV_KDKey *)gv_alloc(n * sizeof(GV_KDKey));
-    GV_KDBuildFrame *st = (GV_KDBuildFrame *)gv_alloc(n * sizeof(GV_KDBuildFrame));
-    if (keys == NULL || st == NULL) {
-        gv_free(keys);
-        gv_free(st);
-        return -1;
-    }
-    size_t top = 0;
-    st[top++] = (GV_KDBuildFrame){ 0, n, 0, root };
-    int rc = 0;
-    while (top > 0 && rc == 0) {
-        GV_KDBuildFrame f = st[--top];
-        size_t m = f.hi - f.lo;
-        size_t axis = f.depth % storage->dimension;
-        for (size_t i = 0; i < m; i++) {
-            keys[i].id = ids[f.lo + i];
-            keys[i].v = soa_storage_row(storage, keys[i].id)[axis];
-        }
-        qsort(keys, m, sizeof(GV_KDKey), kd_key_cmp);
-        size_t mid = m / 2;
-        if (isnan(keys[mid].v)) mid = 0;
-        while (mid > 0 && keys[mid - 1].v == keys[mid].v) mid--;
-        for (size_t i = 0; i < m; i++) ids[f.lo + i] = keys[i].id;
-
-        GV_KDNode *node = kdtree_create_node(keys[mid].id, axis);
-        if (node == NULL) {
-            rc = -1;
-            break;
-        }
-        *f.slot = node;
-        size_t p = f.lo + mid;
-        if (p + 1 < f.hi) st[top++] = (GV_KDBuildFrame){ p + 1, f.hi, f.depth + 1, &node->right };
-        if (p > f.lo) st[top++] = (GV_KDBuildFrame){ f.lo, p, f.depth + 1, &node->left };
-    }
-    gv_free(st);
-    gv_free(keys);
-    if (rc != 0) {
-        kdtree_destroy_recursive(*root);
-        *root = NULL;
-    }
-    return rc;
 }
 
 int kdtree_save_recursive(const GV_KDNode *node, const GV_SoAStorage *storage, FILE *out, uint32_t version) {
@@ -206,7 +299,7 @@ static int kdtree_load_soa(GV_KDNode **root, GV_SoAStorage *storage, FILE *in, u
     for (size_t i = 0; i < n; i++) {
         if (soa_storage_is_deleted(storage, i) != 1) ids[live++] = i;
     }
-    int rc = kdtree_build_balanced(root, storage, ids, live);
+    int rc = kdtree_build_balanced(root, storage, ids, live, 0);
     gv_free(ids);
     return rc;
 }
@@ -588,7 +681,7 @@ static GV_KDNode *kdtree_find_min(GV_KDNode *node, size_t target_axis, const GV_
         }
         if (cur->axis != target_axis && kd_push_children(&st, cur, NULL, NULL) != 0) break;
         const float *d = soa_storage_get_data(storage, cur->vector_index);
-        if (d != NULL && (best == NULL || d[target_axis] < best_value)) {
+        if (d != NULL && (best == NULL || kd_less(d[target_axis], cur->vector_index, best_value, best->vector_index))) {
             best = cur;
             best_value = d[target_axis];
         }
@@ -615,7 +708,7 @@ static int kdtree_unlink(GV_KDNode **slot, size_t vector_index, const GV_SoAStor
             if (node_data == NULL || target_data == NULL) {
                 return moved ? -1 : 0;
             }
-            slot = (target_data[axis] < node_data[axis]) ? &node->left : &node->right;
+            slot = kd_less(target_data[axis], vector_index, node_data[axis], node->vector_index) ? &node->left : &node->right;
             depth++;
             continue;
         }
