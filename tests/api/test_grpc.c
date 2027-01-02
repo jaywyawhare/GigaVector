@@ -408,6 +408,51 @@ static int test_grpc_msg_type_values(void) {
     return 0;
 }
 
+static int test_grpc_search_ef(void) {
+#ifndef _WIN32
+    enum { N = 3000, DIM = 24, NQ = 30 };
+    static float rows[(N + NQ) * DIM];
+    uint64_t seed = 7;
+    for (size_t i = 0; i < (N + NQ) * DIM; i++) rows[i] = (float)(gv_test_xorshift64(&seed) % 1000) / 1000.0f;
+    GV_Database *db = db_open(NULL, DIM, GV_INDEX_TYPE_HNSW);
+    ASSERT(db != NULL && db_add_vectors(db, rows, N, DIM) == 0 && db_wait_indexed(db) == 0, "create graph");
+    GV_GrpcConfig config;
+    grpc_config_init(&config);
+    config.port = 50183;
+    config.bind_address = "127.0.0.1";
+    config.allow_unauthenticated = 1;
+    GV_GrpcServer *server = grpc_create(db, &config);
+    ASSERT(server != NULL, "grpc_create should succeed");
+    if (grpc_start(server) != 0) {
+        printf("(SKIPPED - port binding may be restricted in this environment)\n");
+        grpc_destroy(server);
+        db_close(db);
+        return 0;
+    }
+    const size_t efs[2] = {1, 2000};
+    int hits[2] = {0, 0};
+    for (size_t q = 0; q < NQ; q++) {
+        const float *query = rows + (N + q) * DIM;
+        float d;
+        size_t best = 0;
+        gv_test_nearest_l2(rows, N, DIM, query, 1, &d, &best);
+        for (int e = 0; e < 2; e++) {
+            GV_GrpcSearchResponse resp;
+            ASSERT(grpc_client_search_ef("127.0.0.1", 50183, NULL, query, DIM, 1, 0, efs[e], &resp, 5000) == 1, "search with ef");
+            hits[e] += resp.indices[0] == best;
+            grpc_search_response_free(&resp);
+        }
+    }
+    ASSERT(hits[1] == NQ && hits[0] < NQ, "a wide beam finds what a narrow one misses");
+    GV_GrpcSearchResponse resp;
+    ASSERT(grpc_client_search_ef("127.0.0.1", 50183, NULL, rows, DIM, 1, 0, 65537, &resp, 5000) == -1, "ef over the limit");
+    grpc_stop(server);
+    grpc_destroy(server);
+    db_close(db);
+#endif
+    return 0;
+}
+
 static int test_grpc_client_search(void) {
 #ifndef _WIN32
     GV_Database *db = db_open(NULL, 4, GV_INDEX_TYPE_FLAT);
@@ -821,6 +866,7 @@ int main(void) {
         {"Testing grpc_stop_null...", test_grpc_stop_null},
         {"Testing grpc_msg_type_values...", test_grpc_msg_type_values},
         {"Testing grpc_client_search...", test_grpc_client_search},
+        {"Testing grpc_client_search_ef...", test_grpc_search_ef},
         {"Testing grpc_client_ivfdisk_train...", test_grpc_client_ivfdisk_train},
         {"Testing grpc_decode_rejects_nan...", test_grpc_decode_rejects_nan},
 #ifndef _WIN32

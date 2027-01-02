@@ -24,7 +24,7 @@ typedef enum {
 /** Message types for the binary protocol. */
 typedef enum {
     GV_MSG_ADD_VECTOR = 1,
-    GV_MSG_SEARCH = 2,
+    GV_MSG_SEARCH = 2,         /**< [4B dimension][4B k][4B distance][floats], then optionally [4B ef_search]; older servers ignore it. */
     GV_MSG_DELETE = 3,
     GV_MSG_UPDATE = 4,
     GV_MSG_GET = 5,
@@ -36,7 +36,7 @@ typedef enum {
     GV_MSG_IVFDISK_TRAIN = 11,
     GV_MSG_AUTH = 12,   /**< Auth handshake. Payload = raw shared-secret token bytes. */
     GV_MSG_COMPACT = 13,       /**< Compact SoA storage; empty payload, response = [4B status]. */
-    GV_MSG_RANGE_SEARCH = 14,  /**< Radius search; SEARCH payload with a trailing 4B float radius. */
+    GV_MSG_RANGE_SEARCH = 14,  /**< Radius search; SEARCH payload with a 4B float radius after the floats. */
     GV_MSG_RESPONSE = 128
 } GV_GrpcMsgType;
 
@@ -201,6 +201,12 @@ int grpc_client_search_auth(const char *host, uint16_t port, const char *credent
                             const float *query, size_t dimension, size_t k,
                             int distance_type, GV_GrpcSearchResponse *out,
                             uint32_t timeout_ms);
+
+/** @brief grpc_client_search_auth with beam width @p ef (at most 65536, 0 = the server's ef_search). */
+int grpc_client_search_ef(const char *host, uint16_t port, const char *credential,
+                          const float *query, size_t dimension, size_t k,
+                          int distance_type, size_t ef, GV_GrpcSearchResponse *out,
+                          uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

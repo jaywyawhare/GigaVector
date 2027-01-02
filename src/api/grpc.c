@@ -248,10 +248,10 @@ int grpc_client_ivfdisk_train(const char *host, uint16_t port,
     return -1;
 }
 
-int grpc_client_search_auth(const char *host, uint16_t port, const char *credential,
-                            const float *query, size_t dimension, size_t k,
-                            int distance_type, GV_GrpcSearchResponse *out,
-                            uint32_t timeout_ms) {
+int grpc_client_search_ef(const char *host, uint16_t port, const char *credential,
+                          const float *query, size_t dimension, size_t k,
+                          int distance_type, size_t ef, GV_GrpcSearchResponse *out,
+                          uint32_t timeout_ms) {
     (void)host;
     (void)port;
     (void)credential;
@@ -259,6 +259,7 @@ int grpc_client_search_auth(const char *host, uint16_t port, const char *credent
     (void)dimension;
     (void)k;
     (void)distance_type;
+    (void)ef;
     (void)out;
     (void)timeout_ms;
     return -1;
@@ -413,6 +414,8 @@ struct GV_GrpcServer {
 };
 
 #define GV_GRPC_MAX_SEARCH_K 65536u
+#define GV_GRPC_MAX_EF 65536u
+#define GV_GRPC_JOIN_BYTES 2048u  /**< Largest answer copied behind its header to go out in one write. */
 
 static int grpc_dimension_matches(const GV_GrpcServer *server, uint32_t dimension) {
     return server && server->db && dimension == (uint32_t)database_dimension(server->db);
@@ -546,15 +549,15 @@ static int send_message(GV_GrpcIo *io, uint8_t msg_type, uint32_t request_id,
     if (payload_len > UINT32_MAX - 5) return -1;
     if (io->server) io->deadline_us = trace_get_time_us() + 1000ULL * io->server->config.request_timeout_ms;
     uint32_t length = (uint32_t)(5 + payload_len);
-    uint8_t header[9];
-    gv_put_u32_be(header, length);
-    header[4] = msg_type;
-    gv_put_u32_be(header + 5, request_id);
+    uint8_t frame[9 + GV_GRPC_JOIN_BYTES];
+    size_t join = payload && payload_len <= GV_GRPC_JOIN_BYTES ? payload_len : 0;
+    gv_put_u32_be(frame, length);
+    frame[4] = msg_type;
+    gv_put_u32_be(frame + 5, request_id);
+    if (join > 0) memcpy(frame + 9, payload, join);
 
-    if (io_write_all(io, header, 9) != 0) return -1;
-    if (payload_len > 0 && payload) {
-        if (io_write_all(io, payload, payload_len) != 0) return -1;
-    }
+    if (io_write_all(io, frame, 9 + join) != 0) return -1;
+    if (payload && join < payload_len && io_write_all(io, payload, payload_len) != 0) return -1;
     io->broken = 0;
     return 0;
 }
@@ -618,6 +621,12 @@ static int grpc_distance(int32_t raw, GV_DistanceType *out) {
     return 0;
 }
 
+/** @brief Read the u32 ef_search that may follow the first @p at bytes of a search payload; 0 when left out, -1 when too large. */
+static int grpc_trailing_ef(const GV_GrpcMessage *msg, size_t at, size_t *ef) {
+    *ef = msg->payload_len == at + 4 ? gv_get_u32_be(msg->payload + at) : 0;
+    return *ef > GV_GRPC_MAX_EF ? -1 : 0;
+}
+
 /** @brief Principal subject for quota accounting (NULL when none). */
 static const char *grpc_principal(const GV_GrpcIo *io) {
     return io->principal && io->principal->subject[0] ? io->principal->subject : NULL;
@@ -676,7 +685,8 @@ static void handle_add_vector(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
 
 /**
  * @brief GV_MSG_SEARCH, or GV_MSG_RANGE_SEARCH when @p range:
- * [u32 dimension][u32 k][u32 distance_type][floats], then [float radius] for a range -> [u32 count]{[id][float distance]}.
+ * [u32 dimension][u32 k][u32 distance_type][floats], then [float radius] for a range, then optionally [u32 ef_search]
+ * -> [u32 count]{[id][float distance]}.
  */
 static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg, int range) {
     GV_GrpcServer *server = io->server;
@@ -707,6 +717,11 @@ static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg, int range) {
         grpc_fail(io, msg->request_id, "incomplete query data");
         return;
     }
+    size_t ef;
+    if (grpc_trailing_ef(msg, expected, &ef) != 0) {
+        grpc_fail(io, msg->request_id, "invalid ef_search");
+        return;
+    }
     if (api_policy_quota_query(server->policy, grpc_principal(io)) != GV_API_ALLOW) {
         grpc_fail(io, msg->request_id, "quota exceeded");
         return;
@@ -734,9 +749,11 @@ static void handle_search(GV_GrpcIo *io, const GV_GrpcMessage *msg, int range) {
             return;
         }
 
+        GV_SearchOverride prev = gv_search_override_set((GV_SearchOverride){.ef_search = ef});
         int found = range ? db_range_search_ids(server->db, query, radius, results, search_k,
                                                 distance_type)
                           : db_search_ids(server->db, query, search_k, results, distance_type);
+        gv_search_override_restore(prev);
         if (found < 0) {
             grpc_fail(io, msg->request_id, range ? "range search failed" : "search failed");
             return;
@@ -892,7 +909,7 @@ static void handle_batch_add(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
 
 /**
  * @brief GV_MSG_BATCH_SEARCH, through the database's parallel batch search:
- * [u32 qcount][u32 dimension][u32 k][u32 distance_type][floats] -> [u32 qcount]{[u32 found]{[id][float distance]}}.
+ * [u32 qcount][u32 dimension][u32 k][u32 distance_type][floats], then optionally [u32 ef_search] -> [u32 qcount]{[u32 found]{[id][float distance]}}.
  */
 static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
     GV_GrpcServer *server = io->server;
@@ -929,6 +946,11 @@ static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         grpc_fail(io, msg->request_id, "incomplete batch query data");
         return;
     }
+    size_t ef;
+    if (grpc_trailing_ef(msg, expected, &ef) != 0) {
+        grpc_fail(io, msg->request_id, "invalid ef_search");
+        return;
+    }
     if (api_policy_quota_queries(server->policy, grpc_principal(io), qcount) != GV_API_ALLOW) {
         grpc_fail(io, msg->request_id, "quota exceeded");
         return;
@@ -953,10 +975,12 @@ static void handle_batch_search(GV_GrpcIo *io, const GV_GrpcMessage *msg) {
         err = "query values must be finite";
     }
     size_t resp_len = 4;
+    GV_SearchOverride prev = gv_search_override_set((GV_SearchOverride){.ef_search = ef});
     if (!err && db_search_batch_ids(server->db, queries, qcount, k, results, distance_type,
                                     counts) < 0) {
         err = "batch search failed";
     }
+    gv_search_override_restore(prev);
     if (!err) {
         gv_put_u32_be(resp, qcount);
         for (uint32_t q = 0; q < qcount && !err; q++) {
@@ -1277,10 +1301,11 @@ static void *worker_main(void *arg) {
             break;
         }
         GV_GrpcConn *c = server->queue[server->queue_head];
+        int was_full = server->queue_len == server->queue_cap;
         server->queue_head = (server->queue_head + 1) % server->queue_cap;
         server->queue_len--;
         pthread_mutex_unlock(&server->queue_mutex);
-        wake_loop(server);
+        if (was_full) wake_loop(server);
 
         worker_process(server, c);
         conn_return(server, c);
@@ -1851,18 +1876,22 @@ int grpc_client_ivfdisk_train(const char *host, uint16_t port,
     return status == 0 ? 0 : -1;
 }
 
-int grpc_client_search_auth(const char *host, uint16_t port, const char *credential,
-                            const float *query, size_t dimension, size_t k,
-                            int distance_type, GV_GrpcSearchResponse *out,
-                            uint32_t timeout_ms) {
-    if (!host || !query || !out || dimension == 0 || k == 0) return -1;
+int grpc_client_search_ef(const char *host, uint16_t port, const char *credential,
+                          const float *query, size_t dimension, size_t k,
+                          int distance_type, size_t ef, GV_GrpcSearchResponse *out,
+                          uint32_t timeout_ms) {
+    if (!host || !query || !out || dimension == 0 || k == 0 || ef > GV_GRPC_MAX_EF) return -1;
     memset(out, 0, sizeof(*out));
 
     uint8_t payload[65536];
     size_t payload_len = 0;
     if (grpc_encode_search_request(query, dimension, k, distance_type,
-                                   payload, sizeof(payload), &payload_len) != 0) {
+                                   payload, sizeof(payload) - 4, &payload_len) != 0) {
         return -1;
+    }
+    if (ef > 0) {
+        gv_put_u32_be(payload + payload_len, (uint32_t)ef);
+        payload_len += 4;
     }
     int fd = client_connect(host, port, credential, timeout_ms);
     if (fd < 0) return -1;
@@ -1944,6 +1973,13 @@ int grpc_fuzz_dispatch_message(GV_GrpcServer *server, int response_fd,
 }
 
 #endif
+
+int grpc_client_search_auth(const char *host, uint16_t port, const char *credential,
+                            const float *query, size_t dimension, size_t k,
+                            int distance_type, GV_GrpcSearchResponse *out,
+                            uint32_t timeout_ms) {
+    return grpc_client_search_ef(host, port, credential, query, dimension, k, distance_type, 0, out, timeout_ms);
+}
 
 int grpc_client_search(const char *host, uint16_t port,
                          const float *query, size_t dimension, size_t k,
