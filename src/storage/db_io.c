@@ -12,6 +12,7 @@
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#include <sys/stat.h>
 
 #include "core/types.h"
 #include "core/memory.h"
@@ -90,6 +91,87 @@ int db_ids_path(const char *filepath, uint64_t gen, char *out, size_t size) {
     return n > 0 && (size_t)n < size ? 0 : -1;
 }
 
+#define DB_SAVED_FILES 3
+
+/** Identity of a file on disk; all zero when it does not exist. */
+typedef struct {
+    uint64_t dev, ino, size, sec, nsec;
+} DbFileId;
+
+/** The last snapshot of a database's own file: the state it describes and the files it consists of. */
+struct GV_DbSaved {
+    uint64_t generation, unlogged;
+    DbFileId files[DB_SAVED_FILES];
+};
+
+void db_mark_unlogged(GV_Database *db) { __atomic_add_fetch(&db->unlogged, 1, __ATOMIC_SEQ_CST); }
+
+/** @brief Identify the snapshot at @p path and its id and text files; 0, or -1 when that is not possible. */
+static int db_saved_files(const char *path, DbFileId out[DB_SAVED_FILES]) {
+#ifdef _WIN32
+    (void)path;
+    (void)out;
+    return -1;
+#else
+    static const char *const suffix[DB_SAVED_FILES] = {"", ".ids", ".text"};
+    memset(out, 0, DB_SAVED_FILES * sizeof(*out));
+    for (size_t i = 0; i < DB_SAVED_FILES; i++) {
+        char p[1100];
+        struct stat st;
+        if (snprintf(p, sizeof(p), "%s%s", path, suffix[i]) >= (int)sizeof(p)) return -1;
+        if (stat(p, &st) != 0) {
+            if (i == 0 || errno != ENOENT) return -1;
+            continue;
+        }
+#ifdef __APPLE__
+        const struct timespec at = st.st_mtimespec;
+#else
+        const struct timespec at = st.st_mtim;
+#endif
+        out[i] = (DbFileId){(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size, (uint64_t)at.tv_sec,
+                            (uint64_t)at.tv_nsec};
+    }
+    return 0;
+#endif
+}
+
+/** @brief 1 when the live log starts at the last snapshot and holds no record. */
+static int db_log_is_empty(GV_Database *db) {
+    pthread_mutex_lock(&db->wal_mutex);
+    int empty = db->wal != NULL && !wal_is_failed(db->wal) && !wal_has_records(db->wal) &&
+                wal_generation(db->wal) == __atomic_load_n(&db->checkpoint_gen, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&db->wal_mutex);
+    return empty;
+}
+
+/** @brief Remember that the files of @p db describe the state at @p generation and @p unlogged, or forget on failure. */
+static void db_saved_note(GV_Database *db, uint64_t generation, uint64_t unlogged) {
+    struct GV_DbSaved now = {.generation = generation, .unlogged = unlogged};
+    int ok = db->index_type != GV_INDEX_TYPE_IVFDISK && db->filepath != NULL && db_saved_files(db->filepath, now.files) == 0;
+    if (ok && db->saved == NULL) db->saved = (struct GV_DbSaved *)gv_alloc(sizeof(now));
+    if (ok && db->saved != NULL) {
+        *db->saved = now;
+        return;
+    }
+    gv_free(db->saved);
+    db->saved = NULL;
+}
+
+void db_saved_opened(GV_Database *db) {
+    if (db->snapshot != NULL && db->generation == 0 && db->unlogged == 0 && db_log_is_empty(db)) db_saved_note(db, 0, 0);
+}
+
+/** @brief 1 when the snapshot on disk already holds everything in @p db; caller holds maint_mutex. */
+static int db_saved_current(GV_Database *db) {
+    DbFileId files[DB_SAVED_FILES];
+    if (db->saved == NULL) return 0;
+    db_maint_read_lock(db);
+    int same = db->generation == db->saved->generation &&
+               __atomic_load_n(&db->unlogged, __ATOMIC_SEQ_CST) == db->saved->unlogged && db_log_is_empty(db);
+    pthread_rwlock_unlock(&db->rwlock);
+    return same && db_saved_files(db->filepath, files) == 0 && memcmp(files, db->saved->files, sizeof(files)) == 0;
+}
+
 /** One running snapshot. */
 typedef struct {
     GV_Database *db;
@@ -99,6 +181,8 @@ typedef struct {
     int paged;
     int checkpoint;          /**< The target is the database's own file, so the log restarts with it. */
     uint64_t gen;
+    uint64_t generation;     /**< db->generation when the snapshot was taken. */
+    uint64_t unlogged;       /**< db->unlogged when the snapshot was taken. */
     int truncate;            /**< The log latched a write failure: restart it after publishing instead of sealing it now. */
     GV_PfWriter w;
     uint64_t synced;         /**< Bytes of the page file already forced to disk. */
@@ -172,6 +256,8 @@ static int db_save_deleted_room(DbSave *s, size_t rows) {
 static int db_save_seal_log(DbSave *s) {
     GV_Database *db = s->db;
     uint64_t last = __atomic_load_n(&db->checkpoint_gen, __ATOMIC_ACQUIRE);
+    s->generation = db->generation;
+    s->unlogged = __atomic_load_n(&db->unlogged, __ATOMIC_SEQ_CST);
     if (!s->checkpoint) return 0;
     if (db->wal == NULL) {
         s->gen = (last > db->log_gen ? last : db->log_gen) + 1;
@@ -455,6 +541,7 @@ int db_save_held(GV_Database *db, const char *filepath) {
     if (s.path == NULL || db->dimension == 0 || db->dimension > UINT32_MAX) return -1;
     s.checkpoint = db->filepath != NULL && db_same_file(s.path, db->filepath);
     s.truncate = db->wal != NULL && wal_is_failed(db->wal);
+    if (s.checkpoint && !s.truncate && db_saved_current(db)) return gv_pf_verify_all(db->snapshot);
     s.paged = GV_LITTLE_ENDIAN && db->soa_storage != NULL && db->metadata_index != NULL &&
               (db->index_type == GV_INDEX_TYPE_HNSW ||
                (db->index_type == GV_INDEX_TYPE_IVFDISK && db->hnsw_index != NULL));
@@ -477,6 +564,13 @@ int db_save_held(GV_Database *db, const char *filepath) {
     if (rc == 0) rc = db_save_publish(&s);
     if (rc == 0) rc = gv_db_text_snapshot_write(&s.text, s.path);
     db_maint_step("text-saved");
+    if (s.checkpoint) {
+        db_maint_read_lock(db);
+        if (rc != 0 || (db->index_type == GV_INDEX_TYPE_HNSW && gv_hnsw_link_floor(db->hnsw_index) < s.hnsw.nodes))
+            db_mark_unlogged(db);
+        pthread_rwlock_unlock(&db->rwlock);
+        db_saved_note(db, s.generation, s.unlogged);
+    }
     gv_db_text_snapshot_free(&s.text);
     if (s.temp[0] != '\0') unlink(s.temp);
     if (s.graph.fp != NULL) gv_atomic_abort(&s.graph);
