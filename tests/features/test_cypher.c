@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "features/knowledge_graph.h"
+#include "features/graph_db.h"
 #include "features/cypher.h"
 
 static int failures = 0;
@@ -78,6 +79,47 @@ static void test_planner(void) {
            && r.row_count == 3, "DISTINCT is not capped by LIMIT");
     cypher_free_result(&r);
 
+    cypher_destroy(cy);
+    kg_destroy(kg);
+}
+
+/** @brief Run @p s and check that it gives @p rows rows. */
+static void expect_rows(GV_CypherEngine *cy, const char *s, size_t rows) {
+    GV_CypherResult r;
+    ASSERT(q(cy, s, &r) == 0 && r.row_count == rows, s);
+    cypher_free_result(&r);
+}
+
+/** An index on a property finds the nodes that a scan finds: by any label and for every spelling of a number. */
+static void test_index_finds_all(void) {
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    const char *names[] = {"1", "1.0", "01", "2", "x"};
+    char name[32];
+    kg_create_prop_index(kg, "v");
+    kg_create_prop_index(kg, "name");
+    for (int i = 0; i < 5; i++) kg_add_entity(kg, names[i], "N", NULL, 0);
+    for (int i = 0; i < 400; i++) {
+        snprintf(name, sizeof(name), "n%d", i);
+        uint64_t id = kg_add_entity(kg, name, i < 300 ? "P" : "T", NULL, 0);
+        kg_set_entity_prop(kg, id, "v", i % 100 == 0 ? "1.5" : "2");
+        if (i == 200) graph_node_add_label((GV_GraphDB *)kg_graph(kg), id, "T");
+    }
+    expect_rows(cy, "MATCH (a:T) WHERE a.v = 1.5 RETURN a.name", 2);
+    expect_rows(cy, "MATCH (a:T {v:'1.5'}) RETURN a.name", 2);
+    expect_rows(cy, "MATCH (a:P), (b:T) WHERE a.name = 'n200' AND a.name = b.name RETURN b.name", 1);
+    expect_rows(cy, "MATCH (a:N) WHERE a.name = 1 RETURN a.name", 3);
+    expect_rows(cy, "MATCH (a:N) WHERE a.name IN [1, 1.5] RETURN a.name", 3);
+    expect_rows(cy, "MATCH (a:N), (b:N) WHERE a.name = '1' AND b.name = a.name RETURN b.name", 9);
+    for (int i = 289; i >= 10; i--) {
+        if (i == 50) kg_set_entity_prop(kg, kg_add_entity(kg, "late", "P", NULL, 0), "v", "2");
+        snprintf(name, sizeof(name), "n%d", i);
+        kg_remove_entity(kg, kg_resolve_entity(kg, name, "P", NULL, 0));
+    }
+    expect_rows(cy, "MATCH (a:P) RETURN a.name", 21);
+    expect_rows(cy, "MATCH (a {v:'2'}) RETURN a.name", 119);
+    expect_rows(cy, "MATCH (a:P {name:'late'}) DETACH DELETE a", 0);
+    expect_rows(cy, "MATCH (a:P {v:'2'}) RETURN a.name", 19);
     cypher_destroy(cy);
     kg_destroy(kg);
 }
@@ -578,6 +620,7 @@ int main(void) {
     cypher_destroy(cy);
     kg_destroy(kg);
     test_planner();
+    test_index_finds_all();
     printf(failures ? "\nSOME TESTS FAILED (%d)\n" : "\nALL CYPHER TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

@@ -121,12 +121,21 @@ static int expr_bound(const Expr *e, const Row *row) {
 /** @brief The one text under @p prop that equals the number @p d, or NULL when the index may hold several, as 1 and 1.0. */
 static const char *number_text(const Run *m, const char *prop, double d) {
     char buf[24];
-    if (!(d > -1e15 && d < 1e15) || d != (double)(long long)d || !kg_prop_index_plain_locked(m->kg, prop)) return NULL;
+    if (!(d > -1e15 && d < 1e15) || d != (double)(long long)d || strcmp(prop, KG_NAME_KEY) == 0 ||
+        !kg_prop_index_plain_locked(m->kg, prop)) return NULL;
     snprintf(buf, sizeof(buf), "%lld", (long long)d);
     return cy_intern(buf);
 }
 
-/** @brief Note `var.prop = constant` conditions as index probes. */
+/** @brief Candidates for `key = value`, or SIZE_MAX when no index covers @p key. */
+static size_t probe_count(const GV_KnowledgeGraph *kg, const char *key, const char *value, Source *src) {
+    if (strcmp(key, KG_NAME_KEY) == 0) { *src = CS_NAME; return kg_name_count_locked(kg, value); }
+    long c = kg_prop_index_count_locked(kg, key, value);
+    *src = CS_PROP;
+    return c < 0 ? SIZE_MAX : (size_t)c;
+}
+
+/** @brief Note the most selective `var.prop = constant` condition of each pattern node as an index probe. */
 static void find_seeds(Run *m) {
     for (size_t c = 0; c < m->ncond; c++) {
         const Expr *e = m->cond[c];
@@ -138,25 +147,20 @@ static void find_seeds(Run *m) {
             double d;
             if (!text || !text[0]) continue;
             if (cy_is_num(text, &d) && !(text = number_text(m, p->prop, d))) continue;
-            if (strcmp(p->prop, KG_NAME_KEY) != 0 && kg_prop_index_count_locked(m->kg, p->prop, text) < 0) continue;
+            Source s;
+            size_t n = probe_count(m->kg, p->prop, text, &s);
+            if (n == SIZE_MAX) continue;
             for (size_t k = 0; k < m->req->npat; k++) {
                 Level *l = &m->lv[k];
                 for (size_t i = 0; i < l->p->nn; i++)
-                    if (l->nvar[i] && !l->seed_key[i] && strcmp(l->nvar[i], p->var) == 0) {
+                    if (l->nvar[i] && strcmp(l->nvar[i], p->var) == 0 &&
+                        (!l->seed_key[i] || n < probe_count(m->kg, l->seed_key[i], l->seed_val[i], &s))) {
                         l->seed_key[i] = p->prop;
                         l->seed_val[i] = text;
                     }
             }
         }
     }
-}
-
-/** @brief Candidates for `key = value`, or SIZE_MAX when no index covers @p key. */
-static size_t probe_count(const GV_KnowledgeGraph *kg, const char *key, const char *value, Source *src) {
-    if (strcmp(key, KG_NAME_KEY) == 0) { *src = CS_NAME; return kg_name_count_locked(kg, value); }
-    long c = kg_prop_index_count_locked(kg, key, value);
-    *src = CS_PROP;
-    return c < 0 ? SIZE_MAX : (size_t)c;
 }
 
 /** @brief Variable of `id(var)` or `var.prop`, with the property in @p prop, NULL for an id; NULL for anything else. */
@@ -288,6 +292,25 @@ static size_t node_plan(const Run *m, const Level *l, size_t i, const Row *in, S
         *key = k;
         *val = v;
     }
+    for (size_t c = 0; c < 2 * m->ncond && l->nvar[i]; c++) {
+        const Expr *e = m->cond[c / 2];
+        const Opd *p = c % 2 ? &e->b : &e->a, *o = c % 2 ? &e->a : &e->b;
+        if (e->k != EX_CMP || e->op != C_EQ || p->k != OPD_PROP || !p->prop || strcmp(p->var, l->nvar[i]) != 0 ||
+            o->k != OPD_PROP || !o->prop || !cy_row_find(in, o->var)) continue;
+        int found;
+        const char *text = cy_ref(o, in, &found);
+        double d;
+        if (!found) continue;
+        if (!text[0]) return 0;
+        if (cy_is_num(text, &d) && !(text = number_text(m, p->prop, d))) continue;
+        Source s;
+        size_t n_ids = probe_count(m->kg, p->prop, text, &s);
+        if (n_ids > best || n_ids == SIZE_MAX) continue;
+        best = n_ids;
+        *src = s;
+        *key = p->prop;
+        *val = text;
+    }
     return best;
 }
 
@@ -326,13 +349,14 @@ static int conds_hold(const Run *m, size_t k, size_t s, const Row *row) {
 
 /** @brief Whether entity @p id satisfies the label and inline properties of @p n. */
 static int node_ok(const GV_KnowledgeGraph *kg, const Node *n, uint64_t id) {
-    const GV_KGEntity *e = kg_get_entity_locked(kg, id);
-    if (!e) return 0;
+    const NodeEntry *e = gdb_find_node_entry(kg->g, id);
+    const KG_EntityExt *x = e ? (const KG_EntityExt *)e->ext : NULL;
+    if (!x) return 0;
     for (size_t i = 0; i < n->nlabels; i++)
-        if (!e->type || strcmp(e->type, n->labels[i]) != 0) return 0;
+        if (!graph_node_has_label(&e->node, n->labels[i])) return 0;
     for (size_t i = 0; i < n->props.np; i++) {
         const char *key = n->props.pk[i];
-        const char *have = strcmp(key, KG_NAME_KEY) == 0 ? e->name : kg_get_entity_prop_locked(kg, id, key);
+        const char *have = strcmp(key, KG_NAME_KEY) == 0 ? x->view.name : kg_get_entity_prop_locked(kg, id, key);
         if (!have || !n->props.pv[i] || strcmp(have, n->props.pv[i]) != 0) return 0;
     }
     return 1;
