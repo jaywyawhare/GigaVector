@@ -62,7 +62,7 @@ struct GV_CDCStream {
     size_t head;
     uint64_t next_sequence;         /**< Next sequence to become visible. */
     uint64_t next_reserve;          /**< Next sequence handed out by cdc_reserve. */
-    CDCEventList pending;           /**< Reserved events waiting for earlier sequences, sorted. */
+    CDCEventList pending;           /**< Reserved events waiting for earlier sequences, min-heap by seq. */
     CDCEventList outbox;            /**< Visible events awaiting persistence and callbacks. */
     int delivering;                 /**< 1 while one thread drains the outbox. */
 
@@ -247,6 +247,51 @@ static int cdc_list_insert(CDCEventList *l, size_t at, const CDCOwnedEvent *e) {
     return 0;
 }
 
+/** @brief Restore the min-heap order of @p l by sequence below node @p i. */
+static void cdc_pending_sift_down(CDCEventList *l, size_t i) {
+    CDCOwnedEvent e = l->items[i];
+    for (;;) {
+        size_t left = 2 * i + 1, right = left + 1, m = i;
+        uint64_t best = e.seq;
+        if (left < l->count && l->items[left].seq < best) { m = left; best = l->items[left].seq; }
+        if (right < l->count && l->items[right].seq < best) m = right;
+        if (m == i) break;
+        l->items[i] = l->items[m];
+        i = m;
+    }
+    l->items[i] = e;
+}
+
+/** @brief Push @p e onto the pending min-heap; 0, or -1 on allocation failure. */
+static int cdc_pending_push(CDCEventList *l, const CDCOwnedEvent *e) {
+    if (l->count == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 16;
+        CDCOwnedEvent *grown = (CDCOwnedEvent *)gv_realloc(l->items, nc * sizeof(CDCOwnedEvent));
+        if (!grown) return -1;
+        l->items = grown;
+        l->cap = nc;
+    }
+    size_t i = l->count++;
+    l->items[i] = *e;
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+        if (l->items[parent].seq <= l->items[i].seq) break;
+        CDCOwnedEvent t = l->items[parent];
+        l->items[parent] = l->items[i];
+        l->items[i] = t;
+        i = parent;
+    }
+    return 0;
+}
+
+/** @brief Pop the lowest-sequence event from the pending min-heap. */
+static CDCOwnedEvent cdc_pending_pop(CDCEventList *l) {
+    CDCOwnedEvent head = l->items[0];
+    l->items[0] = l->items[--l->count];
+    if (l->count) cdc_pending_sift_down(l, 0);
+    return head;
+}
+
 /** @brief 1 when a subscriber wants @p type or events are persisted; caller holds the mutex. */
 static int cdc_wanted_locked(const GV_CDCStream *stream, GV_CDCEventType type) {
     if (stream->persist_to_file && stream->log_fp) return 1;
@@ -319,25 +364,18 @@ int cdc_publish_reserved(GV_CDCStream *stream, uint64_t seq, const GV_CDCEvent *
     }
     if (seq == stream->next_sequence) {
         if (cdc_commit_locked(stream, &e) != 0) rc = -1;
-    } else {
-        size_t at = stream->pending.count;
-        while (at > 0 && stream->pending.items[at - 1].seq > seq) at--;
-        if (cdc_list_insert(&stream->pending, at, &e) != 0) {
-            cdc_owned_free(&e);
-            e.skip = 1;
-            while (cdc_list_insert(&stream->pending, at, &e) != 0) {
-                pthread_mutex_unlock(&stream->mutex);
-                sched_yield();
-                pthread_mutex_lock(&stream->mutex);
-            }
-            rc = -1;
+    } else if (cdc_pending_push(&stream->pending, &e) != 0) {
+        cdc_owned_free(&e);
+        e.skip = 1;
+        while (cdc_pending_push(&stream->pending, &e) != 0) {
+            pthread_mutex_unlock(&stream->mutex);
+            sched_yield();
+            pthread_mutex_lock(&stream->mutex);
         }
+        rc = -1;
     }
     while (stream->pending.count > 0 && stream->pending.items[0].seq == stream->next_sequence) {
-        CDCOwnedEvent head = stream->pending.items[0];
-        memmove(&stream->pending.items[0], &stream->pending.items[1],
-                (stream->pending.count - 1) * sizeof(CDCOwnedEvent));
-        stream->pending.count--;
+        CDCOwnedEvent head = cdc_pending_pop(&stream->pending);
         (void)cdc_commit_locked(stream, &head);
     }
     cdc_drain_locked(stream);

@@ -62,6 +62,7 @@ struct GV_TieredManager {
     GV_TieredTenantConfig config;
     TenantEntry          *buckets[HASH_BUCKETS];
     size_t                tenant_count;
+    size_t                shared_count;
     pthread_rwlock_t      rwlock;
 };
 
@@ -211,17 +212,9 @@ int tiered_add_tenant(GV_TieredManager *mgr, const char *tenant_id,
         return -1;
     }
 
-    if (initial_tier == GV_TIER_SHARED) {
-        size_t shared_count = 0;
-        for (size_t i = 0; i < HASH_BUCKETS; i++) {
-            for (TenantEntry *e = mgr->buckets[i]; e; e = e->next) {
-                if (e->active && e->tier == GV_TIER_SHARED) shared_count++;
-            }
-        }
-        if (shared_count >= mgr->config.max_shared_tenants) {
-            pthread_rwlock_unlock(&mgr->rwlock);
-            return -1;
-        }
+    if (initial_tier == GV_TIER_SHARED && mgr->shared_count >= mgr->config.max_shared_tenants) {
+        pthread_rwlock_unlock(&mgr->rwlock);
+        return -1;
     }
 
     if (find_tenant(mgr, tenant_id)) {
@@ -247,6 +240,7 @@ int tiered_add_tenant(GV_TieredManager *mgr, const char *tenant_id,
     entry->next = mgr->buckets[idx];
     mgr->buckets[idx] = entry;
     mgr->tenant_count++;
+    if (initial_tier == GV_TIER_SHARED) mgr->shared_count++;
 
     pthread_rwlock_unlock(&mgr->rwlock);
     return 0;
@@ -268,6 +262,7 @@ int tiered_remove_tenant(GV_TieredManager *mgr, const char *tenant_id) {
             } else {
                 mgr->buckets[idx] = e->next;
             }
+            if (e->tier == GV_TIER_SHARED) mgr->shared_count--;
             gv_free(e);
             mgr->tenant_count--;
             pthread_rwlock_unlock(&mgr->rwlock);
@@ -293,6 +288,8 @@ int tiered_promote(GV_TieredManager *mgr, const char *tenant_id,
         return -1;
     }
 
+    if (entry->tier == GV_TIER_SHARED && new_tier != GV_TIER_SHARED) mgr->shared_count--;
+    if (entry->tier != GV_TIER_SHARED && new_tier == GV_TIER_SHARED) mgr->shared_count++;
     entry->tier        = new_tier;
     entry->last_active = now_seconds();
 
@@ -367,6 +364,7 @@ int tiered_check_promote(GV_TieredManager *mgr) {
                     if (e->vector_count > th->shared_max_vectors ||
                         e->memory_bytes > shared_max_mem_bytes) {
                         e->tier = GV_TIER_DEDICATED;
+                        mgr->shared_count--;
                         e->last_active = now;
                         promoted++;
                         continue;
@@ -395,6 +393,7 @@ int tiered_check_promote(GV_TieredManager *mgr) {
                         e->memory_bytes < mem_thresh &&
                         inactive_duration >= DEMOTE_SECONDS) {
                         e->tier = GV_TIER_SHARED;
+                        mgr->shared_count++;
                         e->last_active = now;
                         promoted++;
                     }
@@ -615,6 +614,7 @@ GV_TieredManager *tiered_load(const char *path) {
         entry->next = mgr->buckets[idx];
         mgr->buckets[idx] = entry;
         mgr->tenant_count++;
+        if (entry->tier == GV_TIER_SHARED) mgr->shared_count++;
     }
 
     fclose(fp);
