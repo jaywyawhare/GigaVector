@@ -123,15 +123,21 @@ typedef struct {
     size_t len;
 } RlEntry;
 
-/** @brief Drop entries whose index is >= @p from (from_tail) or < @p from (!from_tail). */
-static void rl_drop(RlEntry *e, size_t *n, uint64_t from, int from_tail) {
-    size_t w = 0;
-    for (size_t i = 0; i < *n; i++) {
-        int drop = from_tail ? e[i].index >= from : e[i].index < from;
-        if (drop) gv_free(e[i].rec);
-        else e[w++] = e[i];
+/** @brief Drop the prefix of entries whose index is < @p from. */
+static void rl_drop_head(RlEntry *e, size_t *head, size_t *n, uint64_t from) {
+    while (*n > 0 && e[*head].index < from) {
+        gv_free(e[*head].rec);
+        (*head)++;
+        (*n)--;
     }
-    *n = w;
+}
+
+/** @brief Drop the suffix of entries whose index is >= @p from. */
+static void rl_drop_tail(RlEntry *e, size_t head, size_t *n, uint64_t from) {
+    while (*n > 0 && e[head + *n - 1].index >= from) {
+        (*n)--;
+        gv_free(e[head + *n].rec);
+    }
 }
 
 int repl_log_load(GV_ReplLog *log, uint64_t *applied_out, GV_ReplLogEntryFn fn, void *ctx) {
@@ -139,7 +145,7 @@ int repl_log_load(GV_ReplLog *log, uint64_t *applied_out, GV_ReplLogEntryFn fn, 
     pthread_mutex_lock(&log->lock);
     uint64_t applied = 0;
     RlEntry *e = NULL;
-    size_t n = 0, cap = 0;
+    size_t n = 0, cap = 0, head = 0;
     int rc = 0;
     long good = 0;
     if (log->f == NULL || fseek(log->f, 0, SEEK_SET) != 0) rc = -1;
@@ -161,23 +167,28 @@ int repl_log_load(GV_ReplLog *log, uint64_t *applied_out, GV_ReplLogEntryFn fn, 
             applied = index;
             log->mark_at = index;
             log->mark_rows = gv_get_u64(hdr + 13);
-            rl_drop(e, &n, index, 0);
+            rl_drop_head(e, &head, &n, index);
         } else if (type == REPL_FRAME_TRUNCATE) {
-            rl_drop(e, &n, index, 1);
+            rl_drop_tail(e, head, &n, index);
         } else if (type == REPL_FRAME_ENTRY) {
-            rl_drop(e, &n, index, 1);
+            rl_drop_tail(e, head, &n, index);
             if (index != applied + n) { gv_free(rec); continue; }
-            if (n == cap) {
-                size_t nc = cap ? cap * 2 : 64;
-                RlEntry *ne = (RlEntry *)gv_realloc(e, nc * sizeof(RlEntry));
-                if (ne == NULL) { gv_free(rec); rc = -1; break; }
-                e = ne;
-                cap = nc;
+            if (head + n == cap) {
+                if (cap > 0 && head >= cap / 2) {
+                    memmove(e, e + head, n * sizeof(*e));
+                    head = 0;
+                } else {
+                    size_t nc = cap ? cap * 2 : 64;
+                    RlEntry *ne = (RlEntry *)gv_realloc(e, nc * sizeof(RlEntry));
+                    if (ne == NULL) { gv_free(rec); rc = -1; break; }
+                    e = ne;
+                    cap = nc;
+                }
             }
-            e[n].index = index;
-            e[n].term = gv_get_u64(hdr + 13);
-            e[n].rec = rec;
-            e[n].len = len;
+            e[head + n].index = index;
+            e[head + n].term = gv_get_u64(hdr + 13);
+            e[head + n].rec = rec;
+            e[head + n].len = len;
             n++;
             continue;
         }
@@ -189,8 +200,10 @@ int repl_log_load(GV_ReplLog *log, uint64_t *applied_out, GV_ReplLogEntryFn fn, 
     }
     pthread_mutex_unlock(&log->lock);
     for (size_t i = 0; i < n; i++) {
-        if (rc == 0 && fn != NULL && fn(ctx, e[i].index, e[i].term, e[i].rec, e[i].len) != 0) rc = -1;
-        gv_free(e[i].rec);
+        RlEntry *ent = &e[head + i];
+        if (rc == 0 && fn != NULL && fn(ctx, ent->index, ent->term, ent->rec, ent->len) != 0)
+            rc = -1;
+        gv_free(ent->rec);
     }
     gv_free(e);
     if (rc == 0) *applied_out = applied;
