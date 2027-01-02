@@ -16,9 +16,11 @@ typedef struct {
     uint64_t     *node_ids;
     size_t        node_count;
     size_t        node_cap;
+    GV_GdbIdSlots *node_at;
     uint64_t     *edge_ids;
     size_t        edge_count;
     size_t        edge_cap;
+    GV_GdbIdSlots *edge_at;
     uint32_t      hash;
     int           occupied;
 } PropEntry;
@@ -78,10 +80,12 @@ static void prop_entry_free(PropEntry *e)
     e->node_ids = NULL;
     e->node_count = 0;
     e->node_cap = 0;
+    gdb_ids_slots_free(&e->node_at);
     gv_free(e->edge_ids);
     e->edge_ids = NULL;
     e->edge_count = 0;
     e->edge_cap = 0;
+    gdb_ids_slots_free(&e->edge_at);
     e->hash = 0;
     e->occupied = 0;
 }
@@ -142,17 +146,6 @@ static PropEntry *find_existing(const GV_GraphPropIndex *idx, uint32_t hash,
     return e && e->occupied ? e : NULL;
 }
 
-static int remove_id(uint64_t *ids, size_t *count, uint64_t id)
-{
-    for (size_t i = 0; i < *count; i++) {
-        if (ids[i] == id) {
-            ids[i] = ids[--(*count)];
-            return 0;
-        }
-    }
-    return -1;
-}
-
 GV_GraphPropIndex *graph_prop_index_create(void)
 {
     GV_GraphPropIndex *idx = (GV_GraphPropIndex *)gv_calloc(1, sizeof(GV_GraphPropIndex));
@@ -200,6 +193,7 @@ static int add_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue value
     uint64_t **ids = is_edge ? &e->edge_ids : &e->node_ids;
     size_t *count = is_edge ? &e->edge_count : &e->node_count;
     if (gv_array_reserve(ids, sizeof(**ids), *count, is_edge ? &e->edge_cap : &e->node_cap) != 0) return -1;
+    gdb_ids_added(is_edge ? e->edge_at : e->node_at, id, *count);
     (*ids)[(*count)++] = id;
     return 0;
 }
@@ -225,7 +219,8 @@ static int remove_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue va
     PropEntry *e = find_existing(idx, h, key, value);
     if (!e) return -1;
 
-    int rc = is_edge ? remove_id(e->edge_ids, &e->edge_count, id) : remove_id(e->node_ids, &e->node_count, id);
+    int rc = is_edge ? gdb_ids_remove(e->edge_ids, &e->edge_count, &e->edge_at, id)
+                     : gdb_ids_remove(e->node_ids, &e->node_count, &e->node_at, id);
     if (rc != 0) return rc;
 
     if (e->node_count == 0 && e->edge_count == 0) {

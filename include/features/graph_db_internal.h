@@ -49,13 +49,26 @@ struct GV_GraphReadTxn {
     uint64_t    version_at_begin;
 };
 
+/** Slots of a long id list, filled once the scans for removed ids have cost as much as filling it. */
+typedef struct {
+    GV_IdMap map;
+    size_t scanned;
+} GV_GdbIdSlots;
+
 typedef struct LabelEntry {
     char *label;
     uint64_t *ids;
     size_t count;
     size_t cap;
+    GV_GdbIdSlots *at;            /**< Slots of ids, NULL until one is removed from a long list. */
     struct LabelEntry *next;
 } LabelEntry;
+
+/** Swap-remove @p id from the @p count ids at @p ids, whose slots are kept in @p at; 0, or -1 when absent. */
+int gdb_ids_remove(uint64_t *ids, size_t *count, GV_GdbIdSlots **at, uint64_t id);
+/** Note that @p id was put at @p slot of the list of @p at. */
+void gdb_ids_added(GV_GdbIdSlots *at, uint64_t id, size_t slot);
+void gdb_ids_slots_free(GV_GdbIdSlots **at);
 
 struct GV_GdbBase;
 
