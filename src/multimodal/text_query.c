@@ -370,6 +370,12 @@ static int text_allow(const GV_BM25Index *ix, const GV_IdBitmap *allow, GV_IdBit
     *own = NULL;
     *out = allow;
     if (!allow || !ix->ids) return 0;
+    if (gv_id_bitmap_cardinality(allow) > ix->live_docs) {
+        int same = 1;
+        for (uint32_t d = 0; same && d < ix->n_docs; d++)
+            if (ix->len[d] != GV_TEXT_ABSENT && ix->ids[d] != d) same = 0;
+        if (same) return 0;
+    }
     TextAllow a = {ix, gv_id_bitmap_create()};
     int rc = a.docs ? 0 : -1;
     if (rc == 0 && gv_id_bitmap_cardinality(allow) <= ix->live_docs) {
