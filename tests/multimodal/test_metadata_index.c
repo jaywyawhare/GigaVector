@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "multimodal/metadata_index.h"
+#include "core/id_bitmap.h"
 #include "core/types.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while (0)
@@ -220,6 +221,58 @@ static int test_many_keys_grow(void) {
     return 0;
 }
 
+#define RANGE_ROWS 6000
+
+/** @brief Value text @p v of the range test: numbers, and dates that all read as the number 2024. */
+static void range_value(char *out, size_t size, unsigned v) {
+    if (v % 3 == 0) snprintf(out, size, "2024-%05u", v);
+    else snprintf(out, size, "%u", v);
+}
+
+/** @brief 1 when a range over @p idx finds exactly the rows whose value in @p held lies in [lo, hi]. */
+static int range_matches(const GV_MetadataIndex *idx, const unsigned *held, double lo, double hi) {
+    GV_IdBits bits = { 0 };
+    if (metadata_index_range(idx, "ts", lo, hi, 0, &bits) != 0) return 0;
+    GV_IdBitmap *got = gv_id_bits_finish(&bits, 1);
+    int ok = got != NULL;
+    for (size_t i = 0; ok && i < RANGE_ROWS; i++) {
+        double num = held[i] % 3 == 0 ? 2024 : held[i];
+        int want = held[i] != 0 && num >= lo && num <= hi;
+        ok = gv_id_bitmap_contains(got, i) == want;
+    }
+    gv_id_bitmap_free(got);
+    return ok;
+}
+
+static int test_range_follows_writes(void) {
+    static unsigned held[RANGE_ROWS];
+    GV_MetadataIndex *idx = metadata_index_create();
+    ASSERT(idx != NULL, "create");
+    unsigned seed = 1;
+    char text[32];
+    for (size_t step = 0; step < 40000; step++) {
+        seed = seed * 1103515245u + 12345u;
+        size_t row = (seed >> 8) % RANGE_ROWS;
+        if (held[row] != 0) {
+            range_value(text, sizeof(text), held[row]);
+            ASSERT(metadata_index_remove(idx, "ts", text, row) == 0, "remove");
+        }
+        seed = seed * 1103515245u + 12345u;
+        held[row] = (seed >> 8) % 4 == 0 ? 0 : 1 + (seed >> 10) % 9000;
+        if (held[row] != 0) {
+            range_value(text, sizeof(text), held[row]);
+            ASSERT(metadata_index_add(idx, "ts", text, row) == 0, "add");
+        }
+        if (step % 997 == 0) {
+            ASSERT(range_matches(idx, held, 1000, 3000), "range with the shared number");
+            ASSERT(range_matches(idx, held, 2024, 2024), "range of the shared number");
+            ASSERT(range_matches(idx, held, 5000, 9000), "range without it");
+        }
+    }
+    metadata_index_destroy(idx);
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
     struct { const char *name; int (*fn)(void); } tests[] = {
@@ -232,6 +285,7 @@ int main(void) {
         {"many_keys_grow", test_many_keys_grow},
         {"query_max_limit", test_query_max_limit},
         {"nonexistent_query", test_nonexistent_query},
+        {"range_follows_writes", test_range_follows_writes},
     };
     size_t n = sizeof(tests) / sizeof(tests[0]);
     for (size_t i = 0; i < n; i++) {
