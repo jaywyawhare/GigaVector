@@ -22,16 +22,6 @@
 #include <limits.h>
 #include "features/knowledge_graph_internal.h"
 
-static void kg_idlist_remove(KG_IdList *list, uint64_t id) {
-    for (size_t i = 0; i < list->count; i++) {
-        if (list->ids[i] == id) {
-            list->ids[i] = list->ids[list->count - 1];
-            list->count--;
-            return;
-        }
-    }
-}
-
 uint64_t kg_hash_string(const char *str) {
     return gv_hash_bytes(str, strlen(str));
 }
@@ -92,13 +82,14 @@ static void kg_index_add(KG_IndexEntry **table, size_t buckets, uint64_t key, ui
         e->next = table[idx];
         table[idx] = e;
     }
-    if (gv_array_reserve(&e->list.ids, sizeof(uint64_t), e->list.count, &e->list.capacity) == 0)
-        e->list.ids[e->list.count++] = id;
+    if (gv_array_reserve(&e->list.ids, sizeof(uint64_t), e->list.count, &e->list.capacity) != 0) return;
+    gdb_ids_added(e->list.at, id, e->list.count);
+    e->list.ids[e->list.count++] = id;
 }
 
 static void kg_index_remove(KG_IndexEntry **table, size_t buckets, uint64_t key, uint64_t id) {
     KG_IndexEntry *e = kg_index_find(table, buckets, key);
-    if (e) kg_idlist_remove(&e->list, id);
+    if (e) (void)gdb_ids_remove(e->list.ids, &e->list.count, &e->list.at, id);
 }
 
 /** @brief Free every entry of @p table, leaving the (zeroed) bucket array. */
@@ -109,6 +100,7 @@ static void kg_index_clear(KG_IndexEntry **table, size_t buckets) {
         while (e) {
             KG_IndexEntry *next = e->next;
             gv_free(e->list.ids);
+            gdb_ids_slots_free(&e->list.at);
             gv_free(e);
             e = next;
         }

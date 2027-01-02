@@ -684,6 +684,54 @@ static int test_resolve_zero_threshold(void) {
     return 0;
 }
 
+/** @brief Relations listed by predicate and by chunk stay what a plain list with the same additions and removals holds. */
+static int test_relation_lists_follow_removals(void) {
+    enum { ENTS = 300, MOST = 6000, CHUNKS = 3 };
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    static uint64_t want[1 + CHUNKS][MOST], ents[ENTS];
+    static GV_KGTriple got[MOST];
+    size_t n[1 + CHUNKS] = {0};
+    uint64_t rng = 77;
+    char name[32];
+    for (int i = 0; i < ENTS; i++) {
+        snprintf(name, sizeof(name), "e%d", i);
+        ents[i] = kg_add_entity(kg, name, "T", NULL, 0);
+    }
+    for (int round = 0; round < 9000; round++) {
+        uint64_t r = gv_test_xorshift64(&rng) >> 8;
+        int grow = round < 4000 || r % 5 == 0, chunk = (int)(r / 7 % CHUNKS);
+        if (grow && n[0] < MOST) {
+            snprintf(name, sizeof(name), "c%d", chunk);
+            uint64_t id = kg_add_relation_with_chunk(kg, ents[r / 11 % ENTS], "rel", ents[r / 5003 % ENTS], 1.0f, name);
+            ASSERT(id != 0, "add relation");
+            want[0][n[0]++] = id;
+            want[1 + chunk][n[1 + chunk]++] = id;
+        } else if (n[0] > 0) {
+            uint64_t id = want[0][r / 13 % n[0]];
+            ASSERT(kg_remove_relation(kg, id) == 0, "remove relation");
+            for (int l = 0; l <= CHUNKS; l++)
+                for (size_t i = 0; i < n[l]; i++)
+                    if (want[l][i] == id) { want[l][i] = want[l][--n[l]]; break; }
+        }
+        if (round % 1000 != 999) continue;
+        for (int l = 0; l <= CHUNKS; l++) {
+            snprintf(name, sizeof(name), "c%d", l - 1);
+            int c = l ? kg_query_triples_by_chunk(kg, name, got, MOST) : kg_query_triples(kg, NULL, "rel", NULL, got, MOST);
+            ASSERT(c == (int)n[l], "relations listed");
+            for (int i = 0; i < c; i++) {
+                const GV_KGRelation *e = kg_get_relation(kg, want[l][i]);
+                ASSERT(e && e->subject_id == got[i].subject_id && e->object_id == got[i].object_id, "same relations in the same order");
+            }
+            kg_free_triples(got, (size_t)c);
+        }
+    }
+    ASSERT(kg_remove_relations_by_chunk(kg, "c1") == (int)n[2], "remove a chunk");
+    for (int i = 0; i < ENTS; i++) ASSERT(kg_remove_entity(kg, ents[i]) == 0, "remove entity");
+    ASSERT(kg_query_triples(kg, NULL, "rel", NULL, got, MOST) == 0 && kg_query_triples_by_chunk(kg, "c0", got, MOST) == 0, "nothing left");
+    kg_destroy(kg);
+    return 0;
+}
+
 int main(void) {
     TestEntry tests[] = {
         {"create/destroy",          test_create_destroy},
@@ -693,6 +741,7 @@ int main(void) {
         {"remove entity (cascade)", test_remove_entity},
         {"relations",               test_relations},
         {"relation with props",     test_relation_with_props},
+        {"relation lists",          test_relation_lists_follow_removals},
         {"triple queries (SPO)",    test_triple_queries},
         {"semantic search",         test_semantic_search},
         {"hybrid search",           test_hybrid_search},

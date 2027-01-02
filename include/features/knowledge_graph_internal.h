@@ -24,6 +24,7 @@ typedef struct {
     uint64_t *ids;
     size_t    count;
     size_t    capacity;
+    GV_GdbIdSlots *at;   /**< Slots of ids, NULL until one is removed from a long list. */
 } KG_IdList;
 
 typedef struct KG_EntityExt {
