@@ -256,6 +256,9 @@ float vector[128];
 rc = db_add_vector(db, vector, 128);
 ```
 
+Training a database that has a file also saves it, because the log does not hold the training. When that save fails,
+training fails and the index takes no rows until it is trained again.
+
 ## Advanced Usage
 
 ### Configuration Structures

@@ -195,6 +195,7 @@ typedef struct GV_Database {
     int log_keep;                      /**< Keep the last sealed log after a checkpoint, for followers still reading it. */
     uint64_t log_compactions;          /**< Durable COMPACT records this process wrote; the leader announces them. */
     struct GV_DbText *text;            /**< Full-text index over one metadata field, or NULL (see db_text.h). */
+    int training_unsaved;              /**< The index was trained but not saved yet, so it takes no rows. Guarded by rwlock. */
 } GV_Database;
 
 typedef struct {

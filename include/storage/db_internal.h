@@ -127,6 +127,8 @@ int db_vector_is_finite(const float *data, size_t n);
 int db_insert_locked(GV_Database *db, const float *data, size_t dimension,
                      const char *const *keys, const char *const *values, size_t count,
                      size_t *out_slot);
+/** Train the empty index of @p db on @p data without saving it; write lock held, or recovering. 0 or -1. */
+int db_train_dispatch_locked(GV_Database *db, const float *data, size_t count);
 /** Delete @p vector_index from the index and metadata index without logging; write lock held. */
 int db_delete_slot_locked(GV_Database *db, size_t vector_index);
 /** Give @p vector_index a new vector in the index without logging; write lock held. */

@@ -595,6 +595,10 @@ commit-level history before it, see `git log`.
 
 ### Fixed
 
+- A database with an IVF-Flat, IVF-PQ, IVF-SQ8, IVF-TurboQuant or PQ index that was trained and filled but never saved
+  could not be opened again. Training now saves the database before it returns. Databases already in this state open
+  again: the index is trained on the rows in the log, and every row is kept. The first training data is gone, so a PQ
+  or IVF-PQ index recovered from few rows searches poorly; copy its rows into a newly trained database.
 - `memory_search` and `memory_search_advanced` return 0 on a database without rows instead of -1, and no longer stop at
   100 results.
 - TTL entries follow their rows through compaction (row fingerprints).
