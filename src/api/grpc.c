@@ -1240,8 +1240,8 @@ static void worker_finish(GV_GrpcServer *server, GV_GrpcConn *c) {
         if (io.broken) c->close_after = 1;
         gv_free(c->reply);
         c->reply = NULL;
-        c->lost = 0;
     }
+    c->lost = 0;
     GV_ATOMIC_ADD(&server->total_latency_us, trace_get_time_us() - c->start_us);
     GV_ATOMIC_INC(&server->latency_samples);
     conn_reset_frame(server, c);
@@ -1265,7 +1265,7 @@ static void conn_settled(void *arg, int rc) {
 
 /**
  * @brief Run one complete frame on a worker: auth handshake, rate limit, dispatch. A reply to a write waits for the log
- *        without the worker, which is free for the next request meanwhile.
+ *        without the worker, which is free for the next request meanwhile, unless no other client is connected.
  */
 static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
     GV_GrpcMessage msg;
@@ -1318,7 +1318,7 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
         dispatch_message(&io, &msg);
     }
     if (io.broken) c->close_after = 1;
-    if (c->reply) {
+    if (c->reply && GV_ATOMIC_LOAD(&server->active_connections) > 1) {
         pthread_mutex_lock(&server->queue_mutex);
         server->unsettled++;
         pthread_mutex_unlock(&server->queue_mutex);
@@ -1330,7 +1330,7 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
         pthread_mutex_unlock(&server->queue_mutex);
         c->lost = rc != 0;
     } else {
-        (void)db_wal_batch_end();
+        c->lost = db_wal_batch_end() != 0;
     }
     worker_finish(server, c);
 }

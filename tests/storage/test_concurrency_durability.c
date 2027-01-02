@@ -488,21 +488,23 @@ static int test_servers_do_not_block_on_the_log(void) {
     for (int rest = 0; rest <= has_http; rest++) {
         int fd[CLIENTS];
         size_t rows = database_count(db);
-        for (int refuse = 0; refuse < 2; refuse++) {
-            for (int i = 0; i < CLIENTS; i++) ASSERT((fd[i] = dial(rest ? sc.port : gc.port)) >= 0, "connect");
+        for (int turn = 0; turn < 4; turn++) {
+            int refuse = turn % 2;
+            size_t clients = turn < 2 ? CLIENTS : 1;
+            for (size_t i = 0; i < clients; i++) ASSERT((fd[i] = dial(rest ? sc.port : gc.port)) >= 0, "connect");
             disk_set(1, refuse, 0);
-            for (int i = 0; i < CLIENTS; i++) ASSERT(ask_insert(fd[i], rest), "send");
-            for (int i = 0; i < 2000 && database_count(db) < rows + CLIENTS; i++) nap_ms(5);
-            ASSERT(database_count(db) == rows + CLIENTS, "one worker takes every write while the disk is busy");
+            for (size_t i = 0; i < clients; i++) ASSERT(ask_insert(fd[i], rest), "send");
+            for (int i = 0; i < 2000 && database_count(db) < rows + clients; i++) nap_ms(5);
+            ASSERT(database_count(db) == rows + clients, "one worker takes every write while the disk is busy");
             unsigned char b[1];
-            for (int i = 0; i < CLIENTS; i++)
+            for (size_t i = 0; i < clients; i++)
                 ASSERT(recv(fd[i], b, 1, MSG_DONTWAIT) < 0, "nothing is acknowledged before the flush");
             disk_set(0, refuse, 0);
-            for (int i = 0; i < CLIENTS; i++) {
+            for (size_t i = 0; i < clients; i++) {
                 ASSERT(hear_answer(fd[i], rest) == !refuse, "the answer tells whether the row is durable");
                 close(fd[i]);
             }
-            rows += CLIENTS;
+            rows += clients;
             disk_set(0, 0, 0);
             if (refuse) ASSERT(db_save(db, NULL) == 0, "heal the log");
         }

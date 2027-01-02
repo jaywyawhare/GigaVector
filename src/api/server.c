@@ -511,10 +511,10 @@ static enum MHD_Result answer_routed(GV_Server *server, struct MHD_Connection *c
     return ret;
 }
 
-/** @brief Count a request about to be suspended; 0 when the server stops and it has to wait itself. */
+/** @brief Count a request about to be suspended; 0 when it has to wait itself: the server stops, or serves nobody else. */
 static int server_expect_settled(GV_Server *server) {
     pthread_mutex_lock(&server->stats_mutex);
-    int ok = !server->stopping;
+    int ok = !server->stopping && server->active_connections > 1;
     if (ok) server->unsettled++;
     pthread_mutex_unlock(&server->stats_mutex);
     return ok;
