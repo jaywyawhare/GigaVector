@@ -6,6 +6,7 @@
 
 #include "gigavector.h"
 #include "index/hnsw.h"
+#include "index/hnsw_filtered.h"
 #include "index/hnsw_links.h"
 #include "storage/db_index_ops.h"
 #include "storage/db_internal.h"
