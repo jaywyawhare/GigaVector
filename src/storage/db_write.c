@@ -193,7 +193,7 @@ static int db_index_insert_vector(GV_Database *db, GV_Vector *v) {
 int db_insert_locked(GV_Database *db, const float *data, size_t dimension,
                      const char *const *keys, const char *const *values, size_t count,
                      size_t *out_slot) {
-    if (db->index_type == GV_INDEX_TYPE_SPARSE) return -1;
+    if (db->index_type == GV_INDEX_TYPE_SPARSE || db->training_unsaved) return -1;
     if (db->index_type != GV_INDEX_TYPE_KDTREE && db->hnsw_index == NULL) return -1;
     size_t slot = db_slot_count(db);
 
@@ -768,8 +768,7 @@ int db_add_sparse_vector(GV_Database *db, const uint32_t *indices, const float *
     return 0;
 }
 
-/** @brief Train the empty index of @p db on @p data; caller holds the write lock. */
-static int db_train_dispatch_locked(GV_Database *db, const float *data, size_t count) {
+int db_train_dispatch_locked(GV_Database *db, const float *data, size_t count) {
     switch (db->index_type) {
         case GV_INDEX_TYPE_IVFPQ:         return gv_ivfpq_train(db->hnsw_index, data, count);
         case GV_INDEX_TYPE_IVFFLAT:       return ivfflat_train(db->hnsw_index, data, count);
@@ -781,7 +780,12 @@ static int db_train_dispatch_locked(GV_Database *db, const float *data, size_t c
     }
 }
 
-/** @brief Shared body of the db_*_train entry points; a populated index is retrained from its rows or rejected. */
+/**
+ * @brief Shared body of the db_*_train entry points; a populated index is retrained from its rows or rejected.
+ *
+ * The log does not hold the training, so rows logged before a snapshot has it could not be replayed. IVFDISK finds
+ * it in its own directory; the other types take no rows until it is saved.
+ */
 static int db_train(GV_Database *db, GV_IndexType type, const float *data, size_t count,
                     size_t dimension) {
     if (db == NULL || data == NULL || count == 0 || dimension == 0 || dimension != db->dimension ||
@@ -795,13 +799,19 @@ static int db_train(GV_Database *db, GV_IndexType type, const float *data, size_
     }
     if (db_slot_count(db) == 0 && db->count == 0) {
         int rc = db_train_dispatch_locked(db, data, count);
+        int save = rc == 0 && db->filepath != NULL;
         if (rc == 0) db->generation += 1;
+        if (save) db->training_unsaved = type != GV_INDEX_TYPE_IVFDISK;
         pthread_rwlock_unlock(&db->rwlock);
-        if (rc == 0 && type == GV_INDEX_TYPE_IVFDISK && db->filepath != NULL && db_save(db, NULL) != 0) {
-            GV_LOG_ERROR("db_train: could not save the trained heads to '%s'", db->filepath);
-            rc = -1;
+        if (!save) return rc;
+        if (db_save(db, NULL) != 0) {
+            GV_LOG_ERROR("db_train: could not save the training to '%s' - train again before adding rows", db->filepath);
+            return -1;
         }
-        return rc;
+        pthread_rwlock_wrlock(&db->rwlock);
+        db->training_unsaved = 0;
+        pthread_rwlock_unlock(&db->rwlock);
+        return 0;
     }
     pthread_rwlock_unlock(&db->rwlock);
     if (!db_retrain_supported(type)) {

@@ -73,6 +73,7 @@ char *db_build_wal_path(const char *filepath) {
 
 typedef struct {
     GV_Database *db;
+    const GV_WALReplayOps *ops; /**< What db_replay_chain() does with each record. */
     int          idempotent;
     size_t      *changed;
     size_t       changed_n;
@@ -423,7 +424,7 @@ int db_ivfdisk_reconcile(GV_Database *db, const size_t *changed, size_t n) {
 /** @brief Replay the log file at @p path, reporting where its intact records end; 0 or -1. */
 static int db_replay_file(DbReplayCtx *rc, const char *path, uint64_t *end) {
     GV_Database *db = rc->db;
-    if (wal_replay_segment(path, db->dimension, &db_replay_ops, rc, (uint32_t)db->index_type, end) == 0) return 0;
+    if (wal_replay_segment(path, db->dimension, rc->ops, rc, (uint32_t)db->index_type, end) == 0) return 0;
     GV_LOG_ERROR("db_open: replay of '%s' failed - recovery incomplete", path);
     return -1;
 }
@@ -470,6 +471,69 @@ static int db_replay_chain(DbReplayCtx *rc) {
         }
     }
     return access(db->wal_path, F_OK) == 0 ? db_replay_file(rc, db->wal_path, NULL) : 0;
+}
+
+/** The inserted vectors of the logs; the replay context comes first because the callbacks get a pointer to it. */
+typedef struct {
+    DbReplayCtx rc;
+    float *rows;
+    size_t n, cap;
+} DbLogRows;
+
+#define DB_TRAIN_ROWS_MAX ((size_t)1 << 20)
+
+/** @brief Make room for @p n rows; 0 or -1. */
+static int db_log_rows_room(DbLogRows *r, size_t n) {
+    size_t dim = r->rc.db->dimension, cap = r->cap ? r->cap : 1024;
+    while (cap < n) cap *= 2;
+    if (cap == r->cap) return 0;
+    if (cap > SIZE_MAX / sizeof(float) / dim) return -1;
+    float *grown = (float *)gv_realloc(r->rows, cap * dim * sizeof(float));
+    if (grown == NULL) return -1;
+    r->rows = grown;
+    r->cap = cap;
+    return 0;
+}
+
+static int db_log_rows_add(void *ctx, uint64_t slot, const float *data, size_t dimension,
+                           const char *const *keys, const char *const *values, size_t count) {
+    DbLogRows *r = (DbLogRows *)ctx;
+    (void)slot;
+    (void)keys;
+    (void)values;
+    (void)count;
+    if (!db_vector_is_finite(data, dimension) || db_log_rows_room(r, r->n + 1) != 0) return -1;
+    memcpy(r->rows + r->n++ * dimension, data, dimension * sizeof(float));
+    return 0;
+}
+
+/**
+ * @brief Train an untrained index on the rows in its logs; 0, also when there are none, or -1.
+ *
+ * Training is saved before the index takes rows now, but older versions logged rows without saving it. Too few rows
+ * for the configured lists are repeated until there are enough.
+ */
+static int db_train_from_log(GV_Database *db) {
+    static const GV_WALReplayOps ops = { .on_insert = db_log_rows_add };
+    if (db->index_type == GV_INDEX_TYPE_IVFDISK || db_replay_index_ready(db)) return 0;
+    DbLogRows r = { .rc = { .db = db, .ops = &ops } };
+    int rc = db_replay_chain(&r.rc);
+    size_t logged = r.n;
+    if (rc == 0 && logged > 0) {
+        while ((rc = db_train_dispatch_locked(db, r.rows, r.n)) != 0 && r.n < DB_TRAIN_ROWS_MAX &&
+               db_log_rows_room(&r, 2 * r.n) == 0) {
+            memcpy(r.rows + r.n * db->dimension, r.rows, r.n * db->dimension * sizeof(float));
+            r.n *= 2;
+        }
+        if (rc != 0)
+            GV_LOG_ERROR("db_open: the log of '%s' holds %zu row(s), but the training of their index was never saved and "
+                         "could not be repeated from them", db->filepath, logged);
+        else
+            GV_LOG_WARN("db_open: the training of '%s' was never saved - trained again on the %zu row(s) in its log; "
+                        "save the database to keep it", db->filepath, logged);
+    }
+    gv_free(r.rows);
+    return rc;
 }
 
 /** @brief Discard or refuse a live log that does not start at the loaded snapshot: 0 replay it, 1 nothing to replay, -1. */
@@ -539,7 +603,8 @@ int db_recover_log(GV_Database *db) {
     int live = db_check_live_log(db);
     if (live != 0) return live < 0 ? -1 : db_ivfdisk_reconcile(db, NULL, 0);
 
-    DbReplayCtx rc = { .db = db };
+    if (db_train_from_log(db) != 0) return -1;
+    DbReplayCtx rc = { .db = db, .ops = &db_replay_ops };
     int hnsw = db->index_type == GV_INDEX_TYPE_HNSW && db->hnsw_index != NULL;
     int prev_defer = db_set_hnsw_defer_link(hnsw);
     size_t had = db_slot_count(db);
