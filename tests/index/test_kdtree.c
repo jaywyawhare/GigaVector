@@ -166,6 +166,45 @@ static int test_kdtree_degenerate_chain_no_recursion(void) {
     return 0;
 }
 
+/** @brief Links on the longest path below @p node, which the caller expects to be short. */
+static size_t tree_depth(const GV_KDNode *node) {
+    if (node == NULL) return 0;
+    size_t l = tree_depth(node->left), r = tree_depth(node->right);
+    return 1 + (l > r ? l : r);
+}
+
+/** Sorted, equal and half-constant rows keep a shallow tree, also after a load, and every row can be deleted. */
+static int test_kdtree_stays_shallow(void) {
+    enum { N = 20000 };
+    for (int shape = 0; shape < 3; shape++) {
+        GV_SoAStorage *storage = soa_storage_create(2, 0);
+        ASSERT(storage != NULL, "storage");
+        GV_KDNode *root = NULL;
+        for (size_t i = 0; i < N; i++) {
+            float v[2] = { shape == 1 ? 1.0f : (float)i, shape == 0 ? (float)i : 1.0f };
+            ASSERT(soa_storage_add(storage, v, NULL) == i, "add");
+            ASSERT(kdtree_insert(&root, storage, i, 0) == 0, "insert");
+        }
+        ASSERT(tree_depth(root) <= 40, "tree grown by inserts is shallow");
+
+        FILE *f = tmpfile();
+        GV_SoAStorage *again = soa_storage_create(2, 0);
+        GV_KDNode *loaded = NULL;
+        ASSERT(f != NULL && again != NULL && kdtree_save_recursive(root, storage, f, 2) == 0, "save");
+        rewind(f);
+        ASSERT(kdtree_load_recursive(&loaded, again, f, 2, 2) == 0, "load");
+        ASSERT(tree_depth(loaded) <= 20, "loaded tree is balanced");
+        fclose(f);
+        kdtree_destroy_recursive(loaded);
+        soa_storage_destroy(again);
+
+        for (size_t i = 0; i < N; i++) ASSERT(kdtree_delete(&root, storage, (i * 7919) % N) == 0, "delete");
+        ASSERT(root == NULL, "every node was found and unlinked");
+        soa_storage_destroy(storage);
+    }
+    return 0;
+}
+
 /** Update relinks the node without tombstoning the row: the row stays live at its new position. */
 static int test_kdtree_update_keeps_vector(void) {
     GV_SoAStorage *storage = soa_storage_create(2, 0);
@@ -325,6 +364,7 @@ int main(void) {
         {"kdtree_range_below_deleted_root", test_kdtree_range_below_deleted_root},
         {"kdtree_load_rejects_bad_axis", test_kdtree_load_rejects_bad_axis},
         {"kdtree_degenerate_chain_no_recursion", test_kdtree_degenerate_chain_no_recursion},
+        {"kdtree_stays_shallow", test_kdtree_stays_shallow},
         {"kdtree_update_keeps_vector", test_kdtree_update_keeps_vector},
         {"kdtree_save_load_keeps_ids", test_kdtree_save_load_keeps_ids},
         {"kdtree_knn_matches_brute_force", test_kdtree_knn_matches_brute_force},
