@@ -891,6 +891,9 @@ static int test_index_plans_match_scan(void) {
         "SELECT opt FROM v ORDER BY opt DESC LIMIT 40", "SELECT u FROM v ORDER BY u DESC LIMIT 5 OFFSET 2", "SELECT u FROM v ORDER BY u LIMIT 5",
         "SELECT mixed FROM v ORDER BY mixed DESC LIMIT 5", "SELECT u FROM v WHERE tag = 't3' ORDER BY u DESC LIMIT 5",
         "SELECT u FROM v WHERE n < 100 ORDER BY u LIMIT 5", "SELECT MAX(u) FROM v", "SELECT MIN(u), MAX(n), COUNT(*) FROM v", "SELECT MAX(mixed) FROM v",
+        "SELECT DISTINCT tag FROM v ORDER BY u DESC LIMIT 3", "SELECT DISTINCT tag FROM v ORDER BY u LIMIT 3",
+        "SELECT SUM(n), AVG(n) FROM v", "SELECT SUM(u) FROM v", "SELECT SUM(mixed), AVG(opt) FROM v", "SELECT SUM(distance) FROM v",
+        "SELECT COUNT(*) FROM v WHERE u < 2e5", "SELECT u FROM v WHERE n < 1e2 ORDER BY opt LIMIT 9",
         "SELECT MAX(opt), SUM(n) FROM v", "SELECT MIN(none) FROM v", "SELECT MAX(u) FROM v WHERE tag = 't3'"
     };
     enum { ROWS = 2000 };
@@ -931,6 +934,31 @@ static int test_index_plans_match_scan(void) {
         sql_destroy(eng[d]);
         db_close(db[d]);
     }
+    return 0;
+}
+
+/** DISTINCT ordered by another key keeps the group of the row that comes first, also when that row was added last. */
+static int test_distinct_order_by_other_key(void) {
+    GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+    GV_SQLEngine *eng = sql_create(db);
+    const char *keys[] = { "c", "m" }, *rows[][2] = { { "a", "10" }, { "b", "20" }, { "a", "30" }, { "b", "5" } };
+    const char *queries[] = { "SELECT DISTINCT c FROM v ORDER BY m DESC LIMIT 1", "SELECT DISTINCT c FROM v ORDER BY m LIMIT 1" };
+    float x[2] = { 1.0f, 2.0f };
+    GV_SQLResult r;
+    for (int i = 0; i < 102; i++) {
+        if (i == 100) {
+            ASSERT(sql_execute(eng, queries[0], &r) == 0, "read before the last rows");
+            sql_free_result(&r);
+        }
+        ASSERT(db_add_vector_with_rich_metadata(db, x, 2, keys, rows[i < 100 ? i % 2 : i - 98], 2) == 0, "add");
+    }
+    for (int i = 0; i < 2; i++) {
+        ASSERT(sql_execute(eng, queries[i], &r) == 0 && r.row_count == 1, "one group");
+        ASSERT(strcmp(r.column_values[0], i ? "b" : "a") == 0, "group of the first row");
+        sql_free_result(&r);
+    }
+    sql_destroy(eng);
+    db_close(db);
     return 0;
 }
 
@@ -1017,6 +1045,7 @@ int main(void) {
         {"Testing sql ANN + WHERE returns k...", test_ann_where_returns_k},
         {"Testing sql WHERE metadata-index pushdown...", test_where_index_pushdown},
         {"Testing sql index plans against a scan...", test_index_plans_match_scan},
+        {"Testing sql DISTINCT ORDER BY another key...", test_distinct_order_by_other_key},
         {"Testing sql DELETE/UPDATE counts...", test_delete_counts},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
