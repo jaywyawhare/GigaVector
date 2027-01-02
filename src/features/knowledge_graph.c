@@ -132,18 +132,19 @@ static void kg_index_relink(KG_IndexEntry **old, size_t old_count,
     gv_free(old);
 }
 
-/** @brief Double the KG index tables once their load factor exceeds one. */
+/** @brief Double the KG index tables until their load factor is at most one. */
 static void kg_maybe_grow(GV_KnowledgeGraph *kg) {
-    if (kg->g->node_count > kg->name_bucket_count) {
+    while (kg->g->node_count > kg->name_bucket_count) {
+        if (kg->name_bucket_count > SIZE_MAX / 2) break;
         size_t nc = kg->name_bucket_count * 2;
         KG_IndexEntry **ni = (KG_IndexEntry **)gv_calloc(nc, sizeof(KG_IndexEntry *));
-        if (ni) {
-            kg_index_relink(kg->name_index, kg->name_bucket_count, ni, nc);
-            kg->name_index = ni;
-            kg->name_bucket_count = nc;
-        }
+        if (!ni) break;
+        kg_index_relink(kg->name_index, kg->name_bucket_count, ni, nc);
+        kg->name_index = ni;
+        kg->name_bucket_count = nc;
     }
-    if (kg->g->edge_count > kg->rel_bucket_count) {
+    while (kg->g->edge_count > kg->rel_bucket_count) {
+        if (kg->rel_bucket_count > SIZE_MAX / 2) break;
         size_t nc = kg->rel_bucket_count * 2;
         KG_IndexEntry **pi = (KG_IndexEntry **)gv_calloc(nc, sizeof(KG_IndexEntry *));
         KG_IndexEntry **ci = (KG_IndexEntry **)gv_calloc(nc, sizeof(KG_IndexEntry *));
@@ -156,6 +157,7 @@ static void kg_maybe_grow(GV_KnowledgeGraph *kg) {
         } else {
             gv_free(pi);
             gv_free(ci);
+            break;
         }
     }
 }

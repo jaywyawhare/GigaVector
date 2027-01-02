@@ -663,6 +663,27 @@ static int test_duplicates_match_all_pairs(void) {
     return 0;
 }
 
+static int test_resolve_zero_threshold(void) {
+    GV_KGConfig cfg;
+    kg_config_init(&cfg);
+    cfg.embedding_dimension = 2;
+    cfg.similarity_threshold = 0.0f;
+    GV_KnowledgeGraph *kg = kg_create(&cfg);
+    ASSERT(kg != NULL, "create");
+    const float x[2] = {1.0f, 0.0f}, y[2] = {0.0f, 1.0f};
+    char name[16];
+    for (int i = 0; i < 16; i++) {
+        snprintf(name, sizeof(name), "o%d", i);
+        ASSERT(kg_add_entity(kg, name, "Other", x, 2) != 0, "other");
+    }
+    uint64_t alice = kg_add_entity(kg, "alice", "Person", x, 2);
+    uint64_t bob = kg_resolve_entity_id(kg, "bob", "Person", y, 2);
+    ASSERT(alice != 0 && bob != 0 && bob != alice, "orthogonal entity is a new one");
+    ASSERT(kg_resolve_entity_id(kg, "al", "Person", x, 2) == alice, "same direction is merged");
+    kg_destroy(kg);
+    return 0;
+}
+
 int main(void) {
     TestEntry tests[] = {
         {"create/destroy",          test_create_destroy},
@@ -676,6 +697,7 @@ int main(void) {
         {"semantic search",         test_semantic_search},
         {"hybrid search",           test_hybrid_search},
         {"entity resolution",       test_entity_resolution},
+        {"resolve, threshold 0",    test_resolve_zero_threshold},
         {"merge entities",          test_merge_entities},
         {"link prediction",         test_link_prediction},
         {"traversal",               test_traversal},
