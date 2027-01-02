@@ -326,6 +326,48 @@ static int test_concurrent_filters(void) {
     return 0;
 }
 
+/** @brief The @p k live rows nearest to @p q, by a plain scan; rows with i % 100 != 0 are deleted. */
+static void nearest_left(const float *q, size_t k, size_t *out) {
+    float best[K];
+    size_t n = 0;
+    for (size_t i = 0; i < N; i += 100) {
+        float d = gv_distance_raw(q, g_rows + i * DIM, DIM, GV_DISTANCE_EUCLIDEAN);
+        size_t at = n < k ? n++ : k;
+        while (at > 0 && best[at - 1] > d) {
+            if (at < k) { best[at] = best[at - 1]; out[at] = out[at - 1]; }
+            at--;
+        }
+        if (at < k) { best[at] = d; out[at] = i; }
+    }
+}
+
+/** @brief Once most rows are deleted a search finds exactly the nearest ones left, without measuring the deleted ones. */
+static int test_mostly_deleted(void) {
+    g_name = "mostly deleted";
+    GV_Database *db = open_type(GV_INDEX_TYPE_HNSW, NULL);
+    ASSERT(db != NULL && load_rows(db) == 0 && db_wait_indexed(db) == 0, "open");
+    for (size_t i = 0; i < N; i++)
+        if (i % 100 != 0) ASSERT(db_delete_vector_by_index(db, i) == 0, "delete");
+    size_t want[K];
+    GV_SearchResult r[2 * K];
+    for (size_t q = 0; q < 20; q++) {
+        nearest_left(g_rows + q * DIM, K, want);
+        (void)gv_search_work_take();
+        ASSERT(db_search(db, g_rows + q * DIM, K, r, GV_DISTANCE_EUCLIDEAN) == K, "k rows");
+        ASSERT(gv_search_work_take().exact <= N / 100, "only live rows are measured");
+        for (size_t i = 0; i < K; i++) ASSERT(r[i].id == want[i], "nearest live rows in order");
+        gv_search_results_free(r, K);
+        ASSERT(db_range_search(db, g_rows + q * DIM, 1e6f, r, K, GV_DISTANCE_EUCLIDEAN) == K, "range");
+        for (size_t i = 0; i < K; i++) ASSERT(r[i].id == want[i], "range returns the same rows");
+        gv_search_results_free(r, K);
+    }
+    ASSERT(db_search_batch(db, g_rows, 2, K, r, GV_DISTANCE_EUCLIDEAN) == 2 * K, "batch");
+    for (size_t i = 0; i < K; i++) ASSERT(r[K + i].id % 100 == 0, "batch returns live rows");
+    gv_search_results_free(r, 2 * K);
+    db_close(db);
+    return 0;
+}
+
 int main(void) {
     make_rows();
     int rc = 0;
@@ -342,6 +384,7 @@ int main(void) {
     rc |= test_type("kdtree", GV_INDEX_TYPE_KDTREE, 1.0);
     rc |= test_commit_keeps_search_cheap();
     rc |= test_concurrent_filters();
+    rc |= test_mostly_deleted();
     if (rc == 0) printf("All filtered search tests passed.\n");
     return rc != 0;
 }
