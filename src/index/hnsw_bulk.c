@@ -89,6 +89,8 @@ struct GV_HNSWBulk {
     uint8_t *lead_codes;
     BkView lead;
     uint16_t *nearby;     /**< fan0 leaders of each point. */
+    uint32_t *hub;        /**< Members spread over the level that every pick may bridge to. */
+    size_t hubs;
     size_t *cluster;    /**< clusters + 1 offsets into cluster_of. */
     size_t clusters;
     uint32_t *cluster_of;
@@ -432,11 +434,14 @@ static void bk_run_free(GV_HNSWBulk *b) {
     gv_free(b->lead_codes);
     gv_free(b->lead.base);
     gv_free(b->nearby);
+    gv_free(b->hub);
     gv_free(b->cluster);
     gv_free(b->cluster_of);
     b->lead_coder.lo = b->lead.base = NULL;
     b->lead_codes = NULL;
     b->nearby = NULL;
+    b->hub = NULL;
+    b->hubs = 0;
     b->cluster = NULL;
     b->cluster_of = NULL;
 }
@@ -619,6 +624,8 @@ static void bk_prep(GV_HNSWBulk *b, size_t unit) {
     }
 }
 
+#define BK_HUBS_MAX 128u
+#define BK_BRIDGES 16u
 #define BK_FLAT_ROWS 4096u
 #define BK_FLAT_ASK 63u
 #define BK_FLAT_RATIO 0.75f
@@ -676,28 +683,35 @@ static int bk_widen(GV_HNSWBulk *b) {
     return b->nearby ? 0 : -1;
 }
 
-/** @brief Pick the leaders of this level and encode them. */
+/** @brief Pick the leaders of this level, encode them and keep up to BK_HUBS_MAX of them, or of its members, as hubs. */
 static int bk_leaders(GV_HNSWBulk *b) {
     size_t n = b->leaders, rows = (n + BK_BLOCK - 1) / BK_BLOCK * BK_BLOCK;
-    if (n < 2) return 0;
-    if (b->run_level == 0 && bk_widen(b) != 0) return -1;
-    uint32_t seed = 0x1f83d9abu, *pick = (uint32_t *)gv_alloc(n * sizeof(uint32_t));
-    b->lead_coder.lo = (float *)gv_alloc(2 * b->dim * sizeof(float));
-    b->lead_codes = (uint8_t *)gv_calloc(rows, b->stride);
-    b->lead.base = (float *)gv_alloc(rows * sizeof(float));
-    if (!pick || !b->lead_coder.lo || !b->lead_codes || !b->lead.base) {
-        gv_free(pick);
+    if (n < 2) {
+        n = b->n / 32 < 16 ? 16 : b->n / 32;
+        if (n > b->n) n = b->n;
+        if (n > BK_HUBS_MAX) n = BK_HUBS_MAX;
+    } else if (b->run_level == 0 && bk_widen(b) != 0) {
         return -1;
     }
-    for (size_t i = 0; i < rows; ++i) b->lead.base[i] = INFINITY;
+    uint32_t seed = 0x1f83d9abu, *pick = b->hub = (uint32_t *)gv_alloc(n * sizeof(uint32_t));
+    if (!pick) return -1;
     for (size_t i = 0; i < n; ++i) {
         size_t from = b->n * i / n, span = b->n * (i + 1) / n - from;
         pick[i] = (uint32_t)(from + gv_xorshift32(&seed) % span);
     }
-    int rc = bk_coder_fit(b, &b->lead_coder, pick, n);
-    for (size_t i = 0; i < n && rc == 0; ++i)
-        b->lead.base[i] = bk_encode(b, &b->lead_coder, b->set[pick[i]], b->lead_codes + i * b->stride);
-    gv_free(pick);
+    int rc = 0;
+    if (b->leaders > 1) {
+        b->lead_coder.lo = (float *)gv_alloc(2 * b->dim * sizeof(float));
+        b->lead_codes = (uint8_t *)gv_calloc(rows, b->stride);
+        b->lead.base = (float *)gv_alloc(rows * sizeof(float));
+        if (!b->lead_coder.lo || !b->lead_codes || !b->lead.base) return -1;
+        for (size_t i = 0; i < rows; ++i) b->lead.base[i] = INFINITY;
+        rc = bk_coder_fit(b, &b->lead_coder, pick, n);
+        for (size_t i = 0; i < n && rc == 0; ++i)
+            b->lead.base[i] = bk_encode(b, &b->lead_coder, b->set[pick[i]], b->lead_codes + i * b->stride);
+    }
+    b->hubs = n < BK_HUBS_MAX ? n : BK_HUBS_MAX;
+    for (size_t i = 0; i < b->hubs; ++i) pick[i] = b->set[pick[n * i / b->hubs]];
     return rc;
 }
 
@@ -1043,15 +1057,44 @@ static void bk_fill(const GV_HNSWBulk *b, size_t i, const size_t *cand) {
         gv_hnsw_fill_link(b->ix, b->node[b->set[i]], cand[order[j]], b->run_level, gv_hnsw_max_nb(b->ix, b->run_level) / 4);
 }
 
-/** @brief Choose the links of 32 members from their pools. */
+/** @brief Offer the hubs nearest to member @p self after its @p n pool candidates, so links to other clusters can win; returns the new length. */
+static size_t bk_bridges(const GV_HNSWBulk *b, size_t self, size_t *cand, size_t n) {
+    const float *rows[BK_HUBS_MAX];
+    float dist[BK_HUBS_MAX], best[BK_BRIDGES];
+    uint32_t hub[BK_BRIDGES];
+    size_t got = 0, pool = n;
+    if (b->hubs == 0) return n;
+    for (size_t h = 0; h < b->hubs; ++h) rows[h] = bk_vec(b, b->hub[h]);
+    gv_distance_gather(bk_vec(b, self), rows, b->hubs, b->dim, b->metric, dist);
+    for (size_t h = 0; h < b->hubs; ++h) {
+        float d = dist[h];
+        if (b->hub[h] == self || (got == BK_BRIDGES && !(d < best[got - 1]))) continue;
+        size_t at = got < BK_BRIDGES ? got++ : got - 1;
+        for (; at > 0 && best[at - 1] > d; --at) {
+            best[at] = best[at - 1];
+            hub[at] = hub[at - 1];
+        }
+        best[at] = d;
+        hub[at] = b->hub[h];
+    }
+    for (size_t i = 0; i < got; ++i) {
+        size_t node = b->node[hub[i]], j = 0;
+        while (j < pool && cand[j] != node) ++j;
+        if (j == pool) cand[n++] = node;
+    }
+    return n;
+}
+
+/** @brief Choose the links of 32 members from their pools and from bridges to other clusters. */
 static void bk_pick(GV_HNSWBulk *b, size_t unit) {
-    size_t cand[256];
+    size_t cand[256 + BK_BRIDGES];
     size_t to = (unit + 1) * 32 < b->n ? (unit + 1) * 32 : b->n;
     for (size_t i = unit * 32; i < to; ++i) {
         const BkPool *p = bk_pool(b, i);
         const uint32_t *ids = (const uint32_t *)(const void *)((const float *)(p + 1) + b->slots);
         for (size_t j = 0; j < p->n; ++j) cand[j] = b->node[ids[j]];
-        gv_hnsw_offer_links(b->ix, b->node[b->set[i]], b->run_level, cand, p->n);
+        size_t n = bk_bridges(b, b->set[i], cand, p->n);
+        gv_hnsw_offer_links(b->ix, b->node[b->set[i]], b->run_level, cand, n);
         if (b->metric == GV_DISTANCE_DOT_PRODUCT) bk_fill(b, i, cand);
     }
 }
