@@ -69,6 +69,12 @@ typedef struct {
     size_t left;
 } GV_MetadataBase;
 
+/** One posting that holds a row id, and the next one of the same id (0 for none). */
+typedef struct {
+    GV_MetadataKVEntry *entry;
+    uint32_t next;
+} GV_MetadataRev;
+
 struct GV_MetadataIndex {
     GV_MetadataKVEntry **buckets;
     size_t bucket_count;
@@ -78,6 +84,10 @@ struct GV_MetadataIndex {
     size_t total_keys;
     pthread_mutex_t mu;    /**< Serialises readers that build entries from base. */
     GV_MetadataBase *base;
+    GV_MetadataRev *rev;   /**< Postings by row id, slot 0 unused; NULL until a vector is removed by id alone. */
+    uint32_t *rev_head;    /**< First rev slot of each id below rev_ids. */
+    size_t rev_ids, rev_used, rev_cap;
+    uint32_t rev_free;
 };
 
 /** @brief Hash of a key=value pair. */
@@ -105,6 +115,16 @@ GV_MetadataIndex *metadata_index_create(void) {
     return index;
 }
 
+/** @brief Forget the postings by row id; the next removal by id builds them again. */
+static void metadata_rev_drop(GV_MetadataIndex *index) {
+    gv_free(index->rev);
+    gv_free(index->rev_head);
+    index->rev = NULL;
+    index->rev_head = NULL;
+    index->rev_ids = index->rev_used = index->rev_cap = 0;
+    index->rev_free = 0;
+}
+
 void metadata_index_destroy(GV_MetadataIndex *index) {
     if (index == NULL) {
         return;
@@ -129,6 +149,7 @@ void metadata_index_destroy(GV_MetadataIndex *index) {
     }
     gv_free(index->key_buckets);
     gv_free(index->buckets);
+    metadata_rev_drop(index);
     if (index->base != NULL) {
         gv_pf_unref(index->base->pf);
         gv_free(index->base->key_left);
@@ -183,6 +204,44 @@ static int metadata_index_grow_keys(GV_MetadataIndex *index) {
     index->key_buckets = nb;
     index->key_bucket_count = ncount;
     return 0;
+}
+
+/** @brief Record that @p entry holds @p id; 0, or -1 on OOM. */
+static int metadata_rev_add(GV_MetadataIndex *index, size_t id, GV_MetadataKVEntry *entry) {
+    if (id >= index->rev_ids) {
+        size_t n = id < index->rev_ids * 2 ? index->rev_ids * 2 : id + 1;
+        uint32_t *head = n <= SIZE_MAX / sizeof(*head) ? (uint32_t *)gv_realloc(index->rev_head, n * sizeof(*head)) : NULL;
+        if (head == NULL) return -1;
+        memset(head + index->rev_ids, 0, (n - index->rev_ids) * sizeof(*head));
+        index->rev_head = head;
+        index->rev_ids = n;
+    }
+    uint32_t at = index->rev_free;
+    if (at != 0) {
+        index->rev_free = index->rev[at].next;
+    } else {
+        if (index->rev_used + 1 >= index->rev_cap) {
+            size_t cap = index->rev_cap * 2 + 64;
+            GV_MetadataRev *rev = cap <= UINT32_MAX ? (GV_MetadataRev *)gv_realloc(index->rev, cap * sizeof(*rev)) : NULL;
+            if (rev == NULL) return -1;
+            index->rev = rev;
+            index->rev_cap = cap;
+        }
+        at = (uint32_t)++index->rev_used;
+    }
+    index->rev[at] = (GV_MetadataRev){ entry, index->rev_head[id] };
+    index->rev_head[id] = at;
+    return 0;
+}
+
+/** @brief Forget that @p entry holds @p id. */
+static void metadata_rev_del(GV_MetadataIndex *index, size_t id, const GV_MetadataKVEntry *entry) {
+    uint32_t *link = &index->rev_head[id], at;
+    while ((at = *link) != 0 && index->rev[at].entry != entry) link = &index->rev[at].next;
+    if (at == 0) return;
+    *link = index->rev[at].next;
+    index->rev[at].next = index->rev_free;
+    index->rev_free = at;
 }
 
 /** @brief Find the group for @p key, creating it when @p create is set. */
@@ -539,14 +598,17 @@ int metadata_index_add(GV_MetadataIndex *index, const char *key, const char *val
     }
     entry->group->rows++;
     metadata_num_refresh(entry);
+    if (index->rev != NULL && metadata_rev_add(index, vector_index, entry) != 0) metadata_rev_drop(index);
     return 0;
 }
 
 /** @brief Drop @p vector_index from @p entry, and the entry when it was its last id. */
 static void metadata_index_entry_remove(GV_MetadataIndex *index, GV_MetadataKVEntry *entry, size_t vector_index) {
     if (gv_id_bitmap_contains(entry->ids, (uint64_t)vector_index) &&
-        gv_id_bitmap_remove(entry->ids, (uint64_t)vector_index) == 0)
+        gv_id_bitmap_remove(entry->ids, (uint64_t)vector_index) == 0) {
         entry->group->rows--;
+        if (index->rev != NULL) metadata_rev_del(index, vector_index, entry);
+    }
     if (gv_id_bitmap_cardinality(entry->ids) == 0) {
         metadata_index_drop_entry(index, entry);
     } else {
@@ -605,9 +667,40 @@ size_t metadata_index_count(const GV_MetadataIndex *index, const char *key, cons
     return entry ? (size_t)gv_id_bitmap_cardinality(entry->ids) : 0;
 }
 
+typedef struct {
+    GV_MetadataIndex *index;
+    GV_MetadataKVEntry *entry;
+} GV_MetadataRevBuild;
+
+/** @brief Bitmap iterator that records one id of an entry. */
+static int metadata_rev_add_id(uint64_t id, void *ctx) {
+    GV_MetadataRevBuild *b = (GV_MetadataRevBuild *)ctx;
+    return metadata_rev_add(b->index, (size_t)id, b->entry);
+}
+
+/** @brief Gather the postings by row id, every entry being built; on OOM there are none. */
+static void metadata_rev_build(GV_MetadataIndex *index) {
+    int rc = 0;
+    for (size_t i = 0; i < index->key_bucket_count; ++i) {
+        for (GV_MetadataKeyGroup *g = index->key_buckets[i]; g != NULL; g = g->next) {
+            for (GV_MetadataKVEntry *e = g->head; rc == 0 && e != NULL; e = e->key_next) {
+                GV_MetadataRevBuild b = { index, e };
+                rc = gv_id_bitmap_iterate(e->ids, metadata_rev_add_id, &b);
+            }
+        }
+    }
+    if (rc != 0) metadata_rev_drop(index);
+}
+
 int metadata_index_remove_vector(GV_MetadataIndex *index, size_t vector_index) {
     if (index == NULL || metadata_index_build_all(index) != 0) {
         return -1;
+    }
+    if (index->rev == NULL) metadata_rev_build(index);
+    if (index->rev != NULL) {
+        while (vector_index < index->rev_ids && index->rev_head[vector_index] != 0)
+            metadata_index_entry_remove(index, index->rev[index->rev_head[vector_index]].entry, vector_index);
+        return 0;
     }
     for (size_t i = 0; i < index->key_bucket_count; ++i) {
         GV_MetadataKeyGroup *g = index->key_buckets[i];
@@ -704,9 +797,9 @@ static int metadata_num_collect(const GV_MetadataNum *n, int full_only, GV_IdBit
 /** @brief Group of @p key with its sorted array ready and the sorted records of the interval in [*@p from, *@p to); NULL when absent, *@p rc -1 on OOM. */
 static const GV_MetadataKeyGroup *metadata_num_span(const GV_MetadataIndex *index, const char *key, double lo, double hi,
                                                     int open, size_t *from, size_t *to, int *rc) {
-    GV_MetadataKeyGroup *g = metadata_index_full_group(index, key);
     *rc = 0;
-    if (g == NULL || lo != lo || hi != hi) return NULL;
+    GV_MetadataKeyGroup *g = lo != lo || hi != hi ? NULL : metadata_index_full_group(index, key);
+    if (g == NULL) return NULL;
     GV_MetadataIndex *mut = (GV_MetadataIndex *)(uintptr_t)index;
     pthread_mutex_lock(&mut->mu);
     *rc = metadata_nums_ready(g);

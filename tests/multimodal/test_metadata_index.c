@@ -77,6 +77,48 @@ static int test_remove_vector(void) {
     return 0;
 }
 
+/** Removal by id alone stays right while pairs are added and removed around it. */
+static int test_remove_vector_interleaved(void) {
+    enum { ROWS = 500, KEYS = 4 };
+    static int held[ROWS][KEYS];
+    GV_MetadataIndex *idx = metadata_index_create();
+    char key[8], val[16];
+    unsigned rng = 1;
+    for (int step = 0; step < 20000; step++) {
+        rng = rng * 1664525u + 1013904223u;
+        size_t row = (rng >> 8) % ROWS;
+        int k = (int)(rng >> 20) % KEYS;
+        if (step > 4000 && step % 5 == 0) {
+            ASSERT(metadata_index_remove_vector(idx, row) == 0, "remove vector");
+            for (int j = 0; j < KEYS; j++) held[row][j] = 0;
+            continue;
+        }
+        snprintf(key, sizeof(key), "k%d", k);
+        if (held[row][k]) {
+            snprintf(val, sizeof(val), "%d", held[row][k]);
+            ASSERT(metadata_index_remove(idx, key, val, row) == 0, "remove pair");
+            held[row][k] = 0;
+        } else {
+            held[row][k] = 1 + step % 40;
+            snprintf(val, sizeof(val), "%d", held[row][k]);
+            ASSERT(metadata_index_add(idx, key, val, row) == 0, "add pair");
+        }
+    }
+    for (int k = 0; k < KEYS; k++) {
+        snprintf(key, sizeof(key), "k%d", k);
+        for (int v = 1; v <= 40; v++) {
+            snprintf(val, sizeof(val), "%d", v);
+            const GV_IdBitmap *ids = metadata_index_query_bitmap(idx, key, val);
+            for (size_t row = 0; row < ROWS; row++)
+                ASSERT(gv_id_bitmap_contains(ids, row) == (held[row][k] == v), "posting matches the rows");
+        }
+    }
+    for (size_t row = 0; row < ROWS; row++) ASSERT(metadata_index_remove_vector(idx, row) == 0, "remove the rest");
+    ASSERT(metadata_index_entry_count(idx) == 0, "nothing left");
+    metadata_index_destroy(idx);
+    return 0;
+}
+
 static int test_query_max_limit(void) {
     GV_MetadataIndex *idx = metadata_index_create();
     for (size_t i = 0; i < 20; i++) {
@@ -185,6 +227,7 @@ int main(void) {
         {"add_and_query", test_add_and_query},
         {"remove_specific", test_remove_specific},
         {"remove_vector", test_remove_vector},
+        {"remove_vector_interleaved", test_remove_vector_interleaved},
         {"update_frees_empty_entries", test_update_frees_empty_entries},
         {"many_keys_grow", test_many_keys_grow},
         {"query_max_limit", test_query_max_limit},
