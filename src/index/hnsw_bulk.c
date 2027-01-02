@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "hnsw_bulk.h"
+#include "hnsw_bulk_space.h"
 #include "hnsw_internal.h"
 #include "core/compat.h"
 #include "core/config.h"
@@ -13,13 +14,34 @@
 #include "core/simd_target.h"
 #include "core/utils.h"
 
+#ifdef BK_PROF
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+double bkT[32]; unsigned long long bkC[8];
+static double bkt(void){struct timespec t;clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);return t.tv_sec*1e6+t.tv_nsec/1e3;}
+static void bka(int i,double d){double o,n;__atomic_load(&bkT[i],&o,0);do{n=o+d;}while(!__atomic_compare_exchange(&bkT[i],&o,&n,0,0,0));}
+static const char*bknm[]={"fit-sample","prep","lead","assign-fetch","cluster-fetch","pick","back","dups","reach","flip","floor","end","","","","","cluster-crunch","assign-crunch","fit/advance","","  leaf copy","  leaf pairs","  leaf offers","  split cross","  pick hubs","  pick select","  pick sift"};
+__attribute__((destructor)) static void bkdump(void){for(int i=0;i<32;i++)if(bkT[i]>0)fprintf(stderr,"%-24s %8.3f s\n",bknm[i],bkT[i]/1e6);}
+#define T0(v) double v=bkt()
+#define TA(i,v) bka(i,bkt()-v)
+#else
+#define T0(v)
+#define TA(i,v)
+#endif
 #define BK_MIN_NODES 8192u
 #define BK_MAX_DIM 65536u
 #define BK_MAX_EFC 512u
 #define BK_BITS 12u
 #define BK_SPARE 24u
 #define BK_BLOCK 24u
+#ifdef BK_PROF
+static size_t kleaf=1024,kf0,kf1,klk;
+__attribute__((constructor)) static void kinit2(void){if(getenv("BKLEAF"))kleaf=(size_t)atoi(getenv("BKLEAF"));if(getenv("BKF0"))kf0=(size_t)atoi(getenv("BKF0"));if(getenv("BKF1"))kf1=(size_t)atoi(getenv("BKF1"));if(getenv("BKLK"))klk=(size_t)atoi(getenv("BKLK"));}
+#define BK_LEAF_MAX kleaf
+#else
 #define BK_LEAF_MAX 1024u
+#endif
 #define BK_LEAF_AIM (BK_LEAF_MAX / 2)
 #define BK_LEAF_MIN (BK_LEAF_MAX / 4)
 #define BK_CLUSTER_AIM 4096u
@@ -32,7 +54,7 @@
 #define BK_WALK 1024u
 #define BK_LATELY 64u
 
-enum { BK_PREP, BK_LEAD, BK_ASSIGN, BK_CLUSTER, BK_PICK, BK_BACK, BK_DUPS, BK_REACH, BK_FLIP, BK_FLOOR, BK_END };
+enum { BK_FIT, BK_PREP, BK_LEAD, BK_ASSIGN, BK_CLUSTER, BK_PICK, BK_BACK, BK_DUPS, BK_REACH, BK_FLIP, BK_FLOOR, BK_END };
 
 /** Bounded candidate list of one point: at most one candidate per direction hash, the nearest ones when full. */
 typedef struct {
@@ -59,6 +81,9 @@ struct GV_HNSWBulk {
     size_t dim, stride, count, m;
     size_t fan0, fan1, leaf_k;
     GV_BulkDots dots;
+    GV_BulkSpace *space; /**< Short codes candidates are found with, NULL when each cluster makes its own from whole rows. */
+    uint8_t *codes;      /**< Code of each member in that space. */
+    float *base;         /**< What each member adds to a distance there. */
     uint32_t *node;     /**< Node of each member. */
     float *proj;        /**< BK_BITS projections of each member. */
     uint64_t *hash;     /**< Hash of each member's vector. */
@@ -91,6 +116,8 @@ struct GV_HNSWBulk {
     uint16_t *nearby;     /**< fan0 leaders of each point. */
     uint32_t *hub;        /**< Members spread over the level that every pick may bridge to. */
     size_t hubs;
+    uint8_t *hub_codes;   /**< Codes of the hubs in the space, and what each adds to a distance. */
+    float *hub_base;
     size_t *cluster;    /**< clusters + 1 offsets into cluster_of. */
     size_t clusters;
     uint32_t *cluster_of;
@@ -106,6 +133,7 @@ struct GV_HNSWBulkLane {
     uint32_t *ids;       /**< Position in the set of each row. */
     float *base, *len;
     BkCoder coder;
+    float *room;         /**< One row, for the space. */
     uint8_t *leaf, *lead;
     float *pair_d;
     uint32_t *pair_i;
@@ -166,15 +194,37 @@ BK_INLINE void bk_near_push(float *nd, uint32_t *ni, size_t k, float *lim, float
     *lim = nd[k - 1];
 }
 
-/** @brief Distances of one row to a block of columns; returns nonzero when one is below a limit. */
-BK_INLINE int bk_block(const int32_t *dot, float step2, float base, float len, const float *cbase, const float *clen,
-                       float lim, const float *clim, float *ds) {
-    int any = 0;
-    for (size_t j = 0; j < BK_BLOCK; ++j) {
-        ds[j] = (base + cbase[j] - 2.0f * step2 * (float)dot[j]) * (len * clen[j]);
-        any |= (ds[j] < lim) | (ds[j] < clim[j]);
+typedef float BkVec __attribute__((vector_size(32)));
+typedef int32_t BkInts __attribute__((vector_size(32)));
+
+/** @brief One bit per column set in the lanes of the three masks at @p m. */
+BK_INLINE uint32_t bk_bits(const BkInts *m) {
+    const BkInts bit = {1, 2, 4, 8, 16, 32, 64, 128};
+    BkInts all = (m[0] & bit) | (m[1] & (bit << 8)) | (m[2] & (bit << 16));
+    uint64_t w[4];
+    memcpy(w, &all, sizeof(w));
+    w[0] |= w[1] | w[2] | w[3];
+    return (uint32_t)(w[0] | w[0] >> 32);
+}
+
+/** @brief Distances of one row to a block of columns; returns the columns nearer than @p lim and in @p back those nearer than their own limit. */
+BK_INLINE uint32_t bk_block(const int32_t *dot, float step2, float base, float len, const float *cbase, const float *clen,
+                            float lim, const float *clim, float *ds, uint32_t *back) {
+    BkInts to[3], from[3];
+    for (size_t v = 0; v < 3; ++v) {
+        BkVec d, cb, cl, own;
+        BkInts n;
+        memcpy(&n, dot + 8 * v, sizeof(n));
+        memcpy(&cb, cbase + 8 * v, sizeof(cb));
+        memcpy(&cl, clen + 8 * v, sizeof(cl));
+        memcpy(&own, clim + 8 * v, sizeof(own));
+        d = (cb + base - __builtin_convertvector(n, BkVec) * (2.0f * step2)) * (cl * len);
+        to[v] = (BkInts)(d < lim);
+        from[v] = (BkInts)(d < own);
+        memcpy(ds + 8 * v, &d, sizeof(d));
     }
-    return any;
+    *back = bk_bits(from);
+    return bk_bits(to);
 }
 
 /** @brief The @p k nearest rows of the lane's leaf to each of its @p n rows, from every pair once. */
@@ -188,13 +238,16 @@ BK_INLINE void bk_pairs_body(GV_HNSWBulkLane *l, size_t n, size_t k, GV_BulkDots
             for (size_t r = 0; r < GV_BULK_TILE_A; ++r) a[r] = l->leaf + (i + r) * stride;
             dots(a, cols, BK_BLOCK, stride, out);
             for (size_t x = i; x < i + GV_BULK_TILE_A && x < n; ++x) {
-                if (!bk_block(out + (x - i) * BK_BLOCK, l->coder.step2, l->leaf_base[x], l->leaf_len[x], l->leaf_base + jb,
-                              l->leaf_len + jb, l->lim[x], l->lim + jb, ds)) continue;
-                for (size_t j = 0; j < BK_BLOCK; ++j) {
-                    size_t y = jb + j;
-                    if (y <= x) continue;
-                    if (ds[j] < l->lim[x]) bk_near_push(l->pair_d + x * k, l->pair_i + x * k, k, &l->lim[x], ds[j], (uint32_t)y);
-                    if (ds[j] < l->lim[y]) bk_near_push(l->pair_d + y * k, l->pair_i + y * k, k, &l->lim[y], ds[j], (uint32_t)x);
+                uint32_t back, to = bk_block(out + (x - i) * BK_BLOCK, l->coder.step2, l->leaf_base[x], l->leaf_len[x],
+                                             l->leaf_base + jb, l->leaf_len + jb, l->lim[x], l->lim + jb, ds, &back);
+                uint32_t later = x < jb ? UINT32_MAX : x - jb >= BK_BLOCK - 1 ? 0 : UINT32_MAX << (x - jb + 1);
+                for (to &= later; to; to &= to - 1) {
+                    size_t j = (size_t)__builtin_ctz(to);
+                    if (ds[j] < l->lim[x]) bk_near_push(l->pair_d + x * k, l->pair_i + x * k, k, &l->lim[x], ds[j], (uint32_t)(jb + j));
+                }
+                for (back &= later; back; back &= back - 1) {
+                    size_t j = (size_t)__builtin_ctz(back), y = jb + j;
+                    bk_near_push(l->pair_d + y * k, l->pair_i + y * k, k, &l->lim[y], ds[j], (uint32_t)x);
                 }
             }
         }
@@ -217,9 +270,9 @@ BK_INLINE void bk_cross_body(GV_HNSWBulkLane *l, const BkView *v, size_t n, cons
             for (size_t r = 0; r < GV_BULK_TILE_A; ++r) a[r] = v->row[i + r < n ? i + r : i];
             dots(a, cols + jb * stride, BK_BLOCK, stride, out);
             for (size_t x = i; x < i + GV_BULK_TILE_A && x < n; ++x) {
-                if (!bk_block(out + (x - i) * BK_BLOCK, step2, v->base[x], 1.0f, c->base + jb, one, l->lim[x],
-                              none, ds)) continue;
-                for (size_t j = 0; j < BK_BLOCK; ++j)
+                uint32_t back, to = bk_block(out + (x - i) * BK_BLOCK, step2, v->base[x], 1.0f, c->base + jb, one, l->lim[x],
+                                             none, ds, &back);
+                for (size_t j; to && (j = (size_t)__builtin_ctz(to), 1); to &= to - 1)
                     if (ds[j] < l->lim[x])
                         bk_near_push(l->pair_d + x * k, l->pair_i + x * k, k, &l->lim[x], ds[j], (uint32_t)(jb + j));
             }
@@ -270,6 +323,7 @@ BK_INLINE void bk_offers_body(const GV_HNSWBulk *b, const GV_HNSWBulkLane *l, Bk
         float d;
         memcpy(&d, &e[2 * i + 1], sizeof(d));
         uint32_t id = b->set[cand];
+        if (d >= p->farthest) continue;
         bk_offer_body(p, b->slots, id, d, bk_hash(own, b->proj + (size_t)id * BK_BITS));
     }
 }
@@ -332,6 +386,9 @@ static int bk_effort(GV_HNSWBulk *b, size_t efc) {
         b->fan0 = table[i].fan0;
         b->fan1 = table[i].fan1;
         b->leaf_k = table[i].k;
+#ifdef BK_PROF
+        if(kf0)b->fan0=kf0; if(kf1)b->fan1=kf1; if(klk)b->leaf_k=klk;
+#endif
         return 0;
     }
     return -1;
@@ -373,6 +430,7 @@ static int bk_members(GV_HNSWBulk *b) {
 static size_t bk_units(const GV_HNSWBulk *b, int phase) {
     switch (phase) {
         case BK_PREP: return (b->m + 255) / 256;
+        case BK_FIT:
         case BK_LEAD:
         case BK_REACH:
         case BK_FLOOR: return 1;
@@ -415,7 +473,8 @@ GV_HNSWBulk *gv_hnsw_bulk_plan(void *index) {
     b->slots = 4 * ix->M < 32 ? 32 : 4 * ix->M > 256 ? 256 : 4 * ix->M;
     b->pool_bytes = bk_pool_bytes(b->slots);
     b->dots = gv_bulk_dots();
-    b->phase = BK_PREP;
+    b->space = gv_bulk_space_new(b->dim);
+    b->phase = b->space ? BK_FIT : BK_PREP;
     pthread_mutex_init(&b->mu, NULL);
     size_t need = b->m * (b->pool_bytes + 168), have = gv_mem_available();
     if (b->m < BK_MIN_NODES || bk_effort(b, __atomic_load_n(&ix->efConstruction, __ATOMIC_RELAXED)) != 0 ||
@@ -424,7 +483,7 @@ GV_HNSWBulk *gv_hnsw_bulk_plan(void *index) {
         gv_hnsw_bulk_free(b);
         return NULL;
     }
-    b->units = bk_units(b, BK_PREP);
+    b->units = bk_units(b, b->phase);
     return b;
 }
 
@@ -435,12 +494,16 @@ static void bk_run_free(GV_HNSWBulk *b) {
     gv_free(b->lead.base);
     gv_free(b->nearby);
     gv_free(b->hub);
+    gv_free(b->hub_codes);
+    gv_free(b->hub_base);
     gv_free(b->cluster);
     gv_free(b->cluster_of);
     b->lead_coder.lo = b->lead.base = NULL;
     b->lead_codes = NULL;
     b->nearby = NULL;
     b->hub = NULL;
+    b->hub_codes = NULL;
+    b->hub_base = NULL;
     b->hubs = 0;
     b->cluster = NULL;
     b->cluster_of = NULL;
@@ -449,6 +512,9 @@ static void bk_run_free(GV_HNSWBulk *b) {
 void gv_hnsw_bulk_free(GV_HNSWBulk *b) {
     if (!b) return;
     bk_run_free(b);
+    gv_bulk_space_free(b->space);
+    gv_free(b->codes);
+    gv_free(b->base);
     gv_free(b->node);
     gv_free(b->proj);
     gv_free(b->hash);
@@ -479,7 +545,8 @@ GV_HNSWBulkLane *gv_hnsw_bulk_open(GV_HNSWBulk *b) {
     l->edges = (uint32_t *)gv_alloc(BK_LEAF_MAX * BK_NEAR_MAX * 4 * sizeof(uint32_t));
     l->edge_at = (uint32_t *)gv_alloc((rows + 1) * sizeof(uint32_t));
     l->coder.lo = (float *)gv_alloc(b->dim * 2 * sizeof(float));
-    if (l->leaf && l->lead && l->leaf_base && l->leaf_len && l->edges && l->edge_at && l->coder.lo) return l;
+    if (b->space) l->room = (float *)gv_calloc(GV_BULK_SPACE_RUN * b->space->wide, sizeof(float));
+    if ((l->room || !b->space) && l->leaf && l->lead && l->leaf_base && l->leaf_len && l->edges && l->edge_at && l->coder.lo) return l;
     gv_hnsw_bulk_close(l);
     return NULL;
 }
@@ -515,6 +582,7 @@ void gv_hnsw_bulk_close(GV_HNSWBulkLane *l) {
     gv_free(l->edges);
     gv_free(l->edge_at);
     gv_free(l->coder.lo);
+    gv_free(l->room);
     gv_free(l);
 }
 
@@ -548,6 +616,10 @@ static inline const float *bk_vec(const GV_HNSWBulk *b, size_t g) {
 /** @brief Fit @p co to at most BK_ROWS / 8 of the @p n members named by @p ids; returns 0, or -1 when their distances overflow. */
 static int bk_coder_fit(const GV_HNSWBulk *b, BkCoder *co, const uint32_t *ids, size_t n) {
     float *lo = co->lo, *hi = co->lo + b->dim, widest = 0.0f;
+    if (b->space) {
+        co->step2 = b->space->step2;
+        return 0;
+    }
     size_t step = n > BK_ROWS / 8 ? n / (BK_ROWS / 8) : 1;
     for (size_t j = 0; j < b->dim; ++j) {
         lo[j] = INFINITY;
@@ -575,6 +647,10 @@ static int bk_coder_fit(const GV_HNSWBulk *b, BkCoder *co, const uint32_t *ids, 
 
 /** @brief Encode member @p g with @p co into row @p c; returns its squared length in that space. */
 static float bk_encode(const GV_HNSWBulk *b, const BkCoder *co, size_t g, uint8_t *c) {
+    if (b->space) {
+        memcpy(c, b->codes + g * b->stride, b->stride);
+        return b->base[g];
+    }
     float sq = bk_ops()->encode(co, bk_vec(b, g), b->scale[g], b->dim, c);
     memset(c + b->dim, 0, b->stride - b->dim);
     return co->step2 * sq;
@@ -604,20 +680,61 @@ static int bk_zero(const float *x, size_t dim) {
     return j == dim;
 }
 
+/** @brief Factor codes scale a row of squared length @p len2 by. */
+static float bk_scale(const GV_HNSWBulk *b, float len2) {
+    if (b->metric == GV_DISTANCE_EUCLIDEAN) return 1.0f;
+    return len2 > 0.0f ? 1.0f / sqrtf(len2) : 0.0f;
+}
+
+/** @brief Copy the rows the space is fitted to: a few spread over the members to check it with, then the rest. */
+static void bk_sample(GV_HNSWBulk *b) {
+    float p[BK_BITS];
+    size_t most = b->m / 2 < GV_BULK_SPACE_SAMPLE ? b->m / 2 : GV_BULK_SPACE_SAMPLE;
+    for (size_t i = 0; i < most; ++i) {
+        size_t rest = most - GV_BULK_SPACE_ASKS, at = i < GV_BULK_SPACE_ASKS ? b->m * i / GV_BULK_SPACE_ASKS
+                                                                             : b->m * (2 * (i - GV_BULK_SPACE_ASKS) + 1) / (2 * rest);
+        const float *x = bk_vec(b, at);
+        float s = bk_scale(b, bk_ops()->project(x, b->origin, b->planes, b->dim, p));
+        if (isfinite(s)) gv_bulk_space_add(b->space, x, s);
+    }
+}
+
+/** @brief Fit the space, or drop it when it ranks neighbours badly. */
+static void bk_fit(GV_HNSWBulk *b) {
+    size_t stride = 0;
+    if (gv_bulk_space_fit(b->space)) {
+        stride = b->space->k;
+        b->codes = (uint8_t *)gv_alloc(b->m * stride);
+        b->base = (float *)gv_alloc(b->m * sizeof(float));
+    }
+    if (b->codes && b->base) {
+        b->stride = stride;
+        return;
+    }
+    gv_bulk_space_free(b->space);
+    b->space = NULL;
+}
+
 /** @brief Norms, hashes and projections of 256 members; rows whose squared length no float holds well are left out. */
-static void bk_prep(GV_HNSWBulk *b, size_t unit) {
+static void bk_prep(GV_HNSWBulkLane *l, size_t unit) {
+    GV_HNSWBulk *b = l->b;
     size_t to = (unit + 1) * 256 < b->m ? (unit + 1) * 256 : b->m;
     int l2 = b->metric == GV_DISTANCE_EUCLIDEAN;
     float least = l2 ? 1e-28f : FLT_MIN * 4.0f * (float)b->dim, most = l2 ? FLT_MAX / (16.0f * (float)b->dim) : FLT_MAX;
     for (size_t g = unit * 256; g < to; ++g) {
         const float *x = bk_vec(b, g);
         float *p = b->proj + g * BK_BITS;
-        float len2 = bk_ops()->project(x, b->origin, b->planes, b->dim, p), s = 1.0f;
-        if (!l2) s = len2 > 0.0f ? 1.0f / sqrtf(len2) : 0.0f;
+        float len2 = bk_ops()->project(x, b->origin, b->planes, b->dim, p), s = bk_scale(b, len2);
         for (size_t j = 0; j < BK_BITS && b->metric == GV_DISTANCE_COSINE; ++j) p[j] *= s;
         b->len[g] = b->metric == GV_DISTANCE_DOT_PRODUCT ? sqrtf(len2) : 1.0f;
         b->hash[g] = bk_row_hash(x, b->dim);
         b->scale[g] = s;
+        if (b->space) {
+            size_t at = g % GV_BULK_SPACE_RUN;
+            gv_bulk_space_row(b->space, x, s, l->room, at);
+            if (at + 1 == GV_BULK_SPACE_RUN || g + 1 == to)
+                gv_bulk_space_encode(b->space, l->room, at + 1, b->codes + (g - at) * b->stride, b->base + (g - at));
+        }
         if ((len2 >= least && len2 <= most) || (len2 < least && bk_zero(x, b->dim))) continue;
         b->scale[g] = -1.0f;
         __atomic_store_n(&b->ix->nodes[b->node[g]].moved, GV_HNSW_LEFT_OUT, __ATOMIC_RELAXED);
@@ -712,7 +829,12 @@ static int bk_leaders(GV_HNSWBulk *b) {
     }
     b->hubs = n < BK_HUBS_MAX ? n : BK_HUBS_MAX;
     for (size_t i = 0; i < b->hubs; ++i) pick[i] = b->set[pick[n * i / b->hubs]];
-    return rc;
+    if (!b->space || rc != 0) return rc;
+    b->hub_codes = (uint8_t *)gv_calloc(b->hubs + 3, b->stride);
+    b->hub_base = (float *)gv_alloc(b->hubs * sizeof(float));
+    if (!b->hub_codes || !b->hub_base) return -1;
+    for (size_t i = 0; i < b->hubs; ++i) b->hub_base[i] = bk_encode(b, &b->lead_coder, pick[i], b->hub_codes + i * b->stride);
+    return 0;
 }
 
 /** @brief Read up to BK_ROWS more rows of the lane's unit into codes. */
@@ -742,6 +864,7 @@ static void bk_leaf(GV_HNSWBulkLane *l, const uint32_t *idx, size_t n) {
     GV_HNSWBulk *b = l->b;
     size_t k = b->leaf_k < n - 1 ? b->leaf_k : n - 1;
     if (n < 2) return;
+    T0(t0);
     for (size_t i = 0; i < n; ++i) {
         memcpy(l->leaf + i * b->stride, l->codes + (size_t)idx[i] * b->stride, b->stride);
         l->leaf_base[i] = l->base[idx[i]];
@@ -754,7 +877,14 @@ static void bk_leaf(GV_HNSWBulkLane *l, const uint32_t *idx, size_t n) {
         l->leaf_len[i] = 1.0f;
     }
     bk_near_reset(l, n, k);
+#ifdef BK_PROF
+    if (!getenv("BKNOLIM"))
+#endif
+    for (size_t i = 0; i < n; ++i) l->lim[i] = bk_pool(b, l->ids[idx[i]])->farthest;
+    for (size_t i = 0; i < n * k; ++i) l->pair_d[i] = l->lim[i / k];
+    TA(20, t0);T0(t1);
     bk_ops()->pairs(l, n, k, b->dots, b->stride);
+    TA(21, t1);T0(t2);
 
     uint32_t *at = l->edge_at;
     memset(at, 0, (n + 1) * sizeof(*at));
@@ -782,11 +912,13 @@ static void bk_leaf(GV_HNSWBulkLane *l, const uint32_t *idx, size_t n) {
     for (size_t i = 0, from = 0; i < n; from = at[i++]) {
         uint32_t pos = l->ids[idx[i]];
         BkPool *p = bk_pool(b, pos);
-        if (i + 2 < n) __builtin_prefetch(bk_pool(b, l->ids[idx[i + 2]]), 1);
+        for (size_t at2 = 0; i + 2 < n && at2 < b->pool_bytes; at2 += 64)
+            __builtin_prefetch((const char *)bk_pool(b, l->ids[idx[i + 2]]) + at2, 1);
         while (__atomic_exchange_n(&p->lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
         bk_ops()->offers(b, l, p, b->set[pos], l->edges + 2 * from, at[i] - from);
         __atomic_store_n(&p->lock, 0, __ATOMIC_RELEASE);
     }
+    TA(22, t2);
 }
 
 /** @brief Turn per-point leader lists into member lists; @p off gets @p leaders + 1 offsets. */
@@ -846,7 +978,9 @@ static int bk_split(GV_HNSWBulkLane *l, uint32_t *idx, size_t n, size_t depth) {
         c.base[i] = i < leaders ? v.base[pick] : INFINITY;
     }
     bk_near_reset(l, n, fan);
+    T0(t0);
     bk_ops()->cross(l, &v, n, l->lead, &c, leaders, fan, l->coder.step2, b->dots, b->stride);
+    TA(23, t0);
     bk_invert(l->pair_i, n, fan, leaders, idx, off, out);
     gv_free(v.base);
     int rc = 0;
@@ -877,8 +1011,23 @@ static int bk_clusters(GV_HNSWBulk *b) {
     for (size_t i = 0; i < total; ++i)
         if (b->nearby[i] < b->leaders) off[b->nearby[i] + 2]++;
     for (size_t c = 2; c < b->leaders + 2; ++c) off[c] += off[c - 1];
+    uint32_t *moved = (uint32_t *)gv_alloc(2 * b->n * sizeof(uint32_t));
+    size_t *first = (size_t *)gv_calloc(b->leaders + 2, sizeof(size_t));
+    if (moved && first) {
+        uint32_t *was = moved + b->n;
+        memcpy(was, b->set, b->n * sizeof(uint32_t));
+        for (size_t i = 0; i < b->n; ++i) first[(b->nearby[i * b->fan0] < b->leaders ? b->nearby[i * b->fan0] : b->leaders) + 1]++;
+        for (size_t c = 1; c < b->leaders + 2; ++c) first[c] += first[c - 1];
+        for (size_t i = 0; i < b->n; ++i) {
+            moved[i] = (uint32_t)first[b->nearby[i * b->fan0] < b->leaders ? b->nearby[i * b->fan0] : b->leaders]++;
+            b->set[moved[i]] = was[i];
+        }
+    }
     for (size_t i = 0; i < total; ++i)
-        if (b->nearby[i] < b->leaders) b->cluster_of[off[b->nearby[i] + 1]++] = (uint32_t)(i / b->fan0);
+        if (b->nearby[i] < b->leaders)
+            b->cluster_of[off[b->nearby[i] + 1]++] = moved && first ? moved[i / b->fan0] : (uint32_t)(i / b->fan0);
+    gv_free(moved);
+    gv_free(first);
     gv_free(b->nearby);
     b->nearby = NULL;
     size_t *cut = (size_t *)gv_alloc((b->leaders + total / BK_CLUSTER_MAX + 2) * sizeof(size_t)), n = 0;
@@ -1058,14 +1207,23 @@ static void bk_fill(const GV_HNSWBulk *b, size_t i, const size_t *cand) {
 }
 
 /** @brief Offer the hubs nearest to member @p self after its @p n pool candidates, so links to other clusters can win; returns the new length. */
-static size_t bk_bridges(const GV_HNSWBulk *b, size_t self, size_t *cand, size_t n) {
+static size_t bk_bridges(const GV_HNSWBulk *b, size_t self, uint32_t *cand, float *ds, size_t n) {
     const float *rows[BK_HUBS_MAX];
     float dist[BK_HUBS_MAX], best[BK_BRIDGES];
     uint32_t hub[BK_BRIDGES];
     size_t got = 0, pool = n;
     if (b->hubs == 0) return n;
-    for (size_t h = 0; h < b->hubs; ++h) rows[h] = bk_vec(b, b->hub[h]);
-    gv_distance_gather(bk_vec(b, self), rows, b->hubs, b->dim, b->metric, dist);
+    if (b->space) {
+        int32_t dots[GV_BULK_TILE_A * (BK_HUBS_MAX + 4)];
+        const uint8_t *own = b->codes + self * b->stride, *ask[GV_BULK_TILE_A] = {own, own, own};
+        float less = b->metric == GV_DISTANCE_DOT_PRODUCT ? 2.0f : 0.0f;
+        b->dots(ask, b->hub_codes, (b->hubs + 3) / 4 * 4, b->stride, dots);
+        for (size_t h = 0; h < b->hubs; ++h)
+            dist[h] = (b->base[self] + b->hub_base[h] - less - 2.0f * b->space->step2 * (float)dots[h]) * b->len[self] * b->len[b->hub[h]];
+    } else {
+        for (size_t h = 0; h < b->hubs; ++h) rows[h] = bk_vec(b, b->hub[h]);
+        gv_distance_gather(bk_vec(b, self), rows, b->hubs, b->dim, b->metric, dist);
+    }
     for (size_t h = 0; h < b->hubs; ++h) {
         float d = dist[h];
         if (b->hub[h] == self || (got == BK_BRIDGES && !(d < best[got - 1]))) continue;
@@ -1078,24 +1236,93 @@ static size_t bk_bridges(const GV_HNSWBulk *b, size_t self, size_t *cand, size_t
         hub[at] = b->hub[h];
     }
     for (size_t i = 0; i < got; ++i) {
-        size_t node = b->node[hub[i]], j = 0;
-        while (j < pool && cand[j] != node) ++j;
-        if (j == pool) cand[n++] = node;
+        size_t j = 0;
+        while (j < pool && cand[j] != hub[i]) ++j;
+        if (j < pool) continue;
+        ds[n] = best[i];
+        cand[n++] = hub[i];
     }
     return n;
 }
 
+#define BK_SIFT_MAX 48u
+#define BK_SIFT_SLACK 0.9f
+#ifdef BK_PROF
+static float kslack=BK_SIFT_SLACK; static size_t kmax=BK_SIFT_MAX; static unsigned long long ksum,kn;
+__attribute__((constructor)) static void kinit(void){if(getenv("BKR"))kslack=(float)atof(getenv("BKR"));if(getenv("BKC"))kmax=(size_t)atoi(getenv("BKC"));}
+__attribute__((destructor)) static void kfin(void){fprintf(stderr,"sifted avg %.1f\n",kn?(double)ksum/(double)kn:0);}
+#undef BK_SIFT_MAX
+#undef BK_SIFT_SLACK
+#define BK_SIFT_MAX kmax
+#define BK_SIFT_SLACK kslack
+#endif
+
+/** @brief Drop from the @p n candidates @p cand at distances @p ds those clearly nearer to a nearer one by their codes; returns how many stay. */
+static size_t bk_sift(GV_HNSWBulkLane *l, uint32_t *cand, const float *ds, size_t n) {
+    const GV_HNSWBulk *b = l->b;
+    const float twice = 2.0f * b->space->step2;
+    int32_t dots[GV_BULK_TILE_A * (256 + 8)];
+    uint16_t order[256 + BK_BRIDGES];
+    uint32_t stay[256 + BK_BRIDGES];
+    size_t kept = 0;
+    for (size_t j = 0; j < n; ++j) {
+        size_t at = j;
+        for (; at > 0 && ds[order[at - 1]] > ds[j]; --at) order[at] = order[at - 1];
+        order[at] = (uint16_t)j;
+        for (size_t i = 0; i < b->stride; i += 64) __builtin_prefetch(b->codes + (size_t)cand[j] * b->stride + i);
+    }
+    for (size_t i = 0; i < n && kept < BK_SIFT_MAX; i += GV_BULK_TILE_A) {
+        size_t m = n - i < GV_BULK_TILE_A ? n - i : GV_BULK_TILE_A, rows = (kept + GV_BULK_TILE_A + 3) / 4 * 4, was = kept;
+        const uint8_t *ask[GV_BULK_TILE_A];
+        size_t fresh[GV_BULK_TILE_A];
+        for (size_t t = 0; t < GV_BULK_TILE_A; ++t) {
+            ask[t] = b->codes + (size_t)cand[order[t < m ? i + t : i]] * b->stride;
+            memcpy(l->leaf + (was + t) * b->stride, ask[t], b->stride);
+        }
+        b->dots(ask, l->leaf, rows, b->stride, dots);
+        for (size_t t = 0; t < m; ++t) {
+            size_t at = order[i + t];
+            const int32_t *dot = dots + t * rows;
+            float own = b->base[cand[at]], most = BK_SIFT_SLACK * ds[at];
+            int covered = 0;
+            for (size_t j = 0; j < was; ++j) covered |= own + l->leaf_base[j] - twice * (float)dot[j] < most;
+            for (size_t j = was; j < kept; ++j) covered |= own + l->leaf_base[j] - twice * (float)dot[was + fresh[j - was]] < most;
+            if (covered) continue;
+            fresh[kept - was] = t;
+            l->leaf_base[kept] = own;
+            stay[kept++] = cand[at];
+        }
+        for (size_t j = was; j < kept; ++j)
+            if (fresh[j - was] != j - was) memcpy(l->leaf + j * b->stride, ask[fresh[j - was]], b->stride);
+    }
+    memcpy(cand, stay, kept * sizeof(*cand));
+    return kept;
+}
+
 /** @brief Choose the links of 32 members from their pools and from bridges to other clusters. */
-static void bk_pick(GV_HNSWBulk *b, size_t unit) {
-    size_t cand[256 + BK_BRIDGES];
+static void bk_pick(GV_HNSWBulkLane *l, size_t unit) {
+    GV_HNSWBulk *b = l->b;
+    uint32_t cand[256 + BK_BRIDGES];
+    float ds[256 + BK_BRIDGES];
+    size_t node[256 + BK_BRIDGES];
     size_t to = (unit + 1) * 32 < b->n ? (unit + 1) * 32 : b->n;
     for (size_t i = unit * 32; i < to; ++i) {
         const BkPool *p = bk_pool(b, i);
-        const uint32_t *ids = (const uint32_t *)(const void *)((const float *)(p + 1) + b->slots);
-        for (size_t j = 0; j < p->n; ++j) cand[j] = b->node[ids[j]];
-        size_t n = bk_bridges(b, b->set[i], cand, p->n);
-        gv_hnsw_offer_links(b->ix, b->node[b->set[i]], b->run_level, cand, n);
-        if (b->metric == GV_DISTANCE_DOT_PRODUCT) bk_fill(b, i, cand);
+        const float *pd = (const float *)(p + 1);
+        memcpy(cand, pd + b->slots, p->n * sizeof(*cand));
+        memcpy(ds, pd, p->n * sizeof(*ds));
+        T0(t0);
+        size_t n = bk_bridges(b, b->set[i], cand, ds, p->n);
+        TA(24, t0);T0(t1);
+        if (b->space && b->metric != GV_DISTANCE_DOT_PRODUCT) n = bk_sift(l, cand, ds, n);
+        TA(26, t1);T0(t2);
+#ifdef BK_PROF
+        ksum+=n;kn++;
+#endif
+        for (size_t j = 0; j < n; ++j) node[j] = b->node[cand[j]];
+        gv_hnsw_offer_links(b->ix, b->node[b->set[i]], b->run_level, node, n);
+        TA(25, t2);
+        if (b->metric == GV_DISTANCE_DOT_PRODUCT) bk_fill(b, i, node);
     }
 }
 
@@ -1228,9 +1455,10 @@ static int bk_walk(GV_HNSWBulk *b) {
 static void bk_direct(GV_HNSWBulkLane *l) {
     GV_HNSWBulk *b = l->b;
     switch (l->phase) {
-        case BK_PREP: bk_prep(b, l->unit); break;
+        case BK_FIT: bk_sample(b); break;
+        case BK_PREP: bk_prep(l, l->unit); break;
         case BK_LEAD: if (bk_leaders(b) != 0) bk_fail(b); break;
-        case BK_PICK: bk_pick(b, l->unit); break;
+        case BK_PICK: bk_pick(l, l->unit); break;
         case BK_BACK: bk_back(b, l->unit); break;
         case BK_DUPS: bk_dups(b, l->unit); break;
         case BK_FLOOR: gv_hnsw_floor_settle(b->ix); break;
@@ -1240,7 +1468,7 @@ static void bk_direct(GV_HNSWBulkLane *l) {
     }
 }
 
-int gv_hnsw_bulk_fetch(GV_HNSWBulkLane *l) {
+static int bkf(GV_HNSWBulkLane *l) {
     if (!l->busy) {
         int rc = bk_claim(l);
         if (rc != GV_BULK_WORK) return rc;
@@ -1264,9 +1492,13 @@ int gv_hnsw_bulk_fetch(GV_HNSWBulkLane *l) {
     return GV_BULK_WORK;
 }
 
-int gv_hnsw_bulk_crunch(GV_HNSWBulkLane *l) {
+static int bkcr(GV_HNSWBulkLane *l);
+int gv_hnsw_bulk_fetch(GV_HNSWBulkLane *l){T0(t);int rc=bkf(l);TA(l->phase,t);return rc;}
+int gv_hnsw_bulk_crunch(GV_HNSWBulkLane *l){T0(t);int ph=l->phase;(void)ph;int rc=bkcr(l);TA(ph==BK_CLUSTER?16:ph==BK_ASSIGN?17:18,t);return rc;}
+static int bkcr(GV_HNSWBulkLane *l) {
     GV_HNSWBulk *b = l->b;
     if (!l->busy || !l->ready) return 0;
+    if (l->phase == BK_FIT) bk_fit(b);
     if (l->phase == BK_ASSIGN) {
         BkView v = {l->rows, l->base};
         for (size_t i = 0; i < l->n; ++i) l->rows[i] = l->codes + i * b->stride;
