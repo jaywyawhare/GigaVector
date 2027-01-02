@@ -160,6 +160,20 @@ static inline int gv_rename_replace(const char *src, const char *dst) {
 #include <unistd.h>
 #endif
 
+#ifdef __APPLE__
+#include <errno.h>
+/** Sources that define _POSIX_C_SOURCE do not get this from <fcntl.h>. */
+#ifndef F_FULLFSYNC
+#define F_FULLFSYNC 51
+#endif
+
+/** fsync and flush the drive's cache, which fsync alone leaves out on macOS; plain fsync where the file system cannot. */
+static inline int gv_full_fsync_fd(int fd) {
+    if (fcntl(fd, F_FULLFSYNC) != -1) return 0;
+    return errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOTTY ? fsync(fd) : -1;
+}
+#endif
+
 /** Force what was written to @p fd to stable storage; 0 on success. GV_NO_DISK_FLUSH builds, for tests only, skip it. */
 static inline int gv_fsync_fd(int fd) {
 #ifdef GV_NO_DISK_FLUSH
@@ -167,6 +181,8 @@ static inline int gv_fsync_fd(int fd) {
     return 0;
 #elif defined(_WIN32)
     return _commit(fd);
+#elif defined(__APPLE__)
+    return gv_full_fsync_fd(fd);
 #else
     return fsync(fd);
 #endif
