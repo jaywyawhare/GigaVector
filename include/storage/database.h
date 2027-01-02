@@ -182,6 +182,9 @@ typedef struct GV_Database {
     uint64_t *txn_active_versions;     /**< read_version of each live transaction (for GC safe-point). Guarded by txn_mutex. */
     size_t txn_active_count;           /**< Number of live transactions. */
     size_t txn_active_cap;             /**< Capacity of txn_active_versions. */
+    size_t *txn_pending_slots;         /**< Slots committed transactions deleted, for GC to visit; GC checks each and scans when some are missing. Guarded by rwlock. */
+    size_t txn_pending_n;              /**< Number of slots in txn_pending_slots. */
+    size_t txn_pending_cap;            /**< Capacity of txn_pending_slots. */
     int file_lock_held;                /**< 1 when file_lock_fd holds the "<filepath>.lock" lock. */
     int file_lock_fd;                  /**< Descriptor carrying the file lock. */
     char *file_lock_path;              /**< Path of the lock file. */

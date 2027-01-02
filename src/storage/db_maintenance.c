@@ -970,6 +970,7 @@ static void db_compact_swap(DbCompact *c) {
     db->snapshot = NULL;
     gv_db_text_swap(db, side);
     db_compact_tiers(c);
+    db->txn_pending_n = 0;
     db->generation += 1;
     __atomic_add_fetch(&db->compaction_epoch, 1, __ATOMIC_SEQ_CST);
     db_refresh_count(db);

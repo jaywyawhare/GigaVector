@@ -979,6 +979,7 @@ static void db_free(GV_Database *db) {
     pthread_cond_destroy(&db->link_cond);
     pthread_mutex_destroy(&db->resource_mutex);
     gv_free(db->txn_active_versions);
+    gv_free(db->txn_pending_slots);
     pthread_mutex_destroy(&db->txn_mutex);
     pthread_mutex_destroy(&db->save_mutex);
     pthread_mutex_destroy(&db->maint_mutex);

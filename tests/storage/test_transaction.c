@@ -16,7 +16,31 @@ static void freeres(GV_SearchResult *r, int n) {
     for (int i = 0; i < n; i++) if (r[i].vector) gv_search_results_free(&r[i], 1);
 }
 
+/** @brief Deletes a reader held back are reclaimed after a compaction renumbered their rows. */
+static void test_gc_after_compaction(void) {
+    GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+    for (int i = 0; i < 40; i++) {
+        float v[2] = {(float)i, 1.0f};
+        if (db_add_vector(db, v, 2) != 0) failures++;
+    }
+    GV_DBTxn *reader = db_begin(db);
+    for (size_t i = 20; i < 24; i++) {
+        GV_DBTxn *t = db_begin(db);
+        ASSERT(db_txn_delete(t, i) == 0 && db_commit(t) == GV_TXN_OK, "delete behind a reader");
+    }
+    ASSERT(db->soa_storage->version_deleted == 4, "the reader holds the rows back");
+    for (size_t i = 0; i < 10; i++) if (db_delete_vector_by_index(db, i) != 0) failures++;
+    ASSERT(db_compact(db) == 0, "compact");
+    db_rollback(reader);
+    (void)db_txn_gc_auto(db);
+    ASSERT(db->soa_storage->version_deleted == 0, "every held-back row reclaimed");
+    GV_ScrollResult live[40];
+    ASSERT(db_scroll(db, 0, 40, live) == 26, "no other row was touched");
+    db_close(db);
+}
+
 int main(void) {
+    test_gc_after_compaction();
     const size_t D = 4;
     GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_FLAT);
     float v0[] = {1, 0, 0, 0}, v1[] = {0, 1, 0, 0}, v2[] = {0, 0, 1, 0}, v3[] = {0, 0, 0, 1};

@@ -161,6 +161,18 @@ static int txn_abort_locked(GV_DBTxn *t, int rc, int holds_wrlock) {
     return rc;
 }
 
+/** @brief Remember that @p slot waits for GC; write lock held. Without memory GC finds it by a scan. */
+static void txn_pending_add(GV_Database *db, size_t slot) {
+    if (db->txn_pending_n == db->txn_pending_cap) {
+        size_t cap = db->txn_pending_cap ? db->txn_pending_cap * 2 : 64;
+        size_t *grown = (size_t *)gv_realloc(db->txn_pending_slots, cap * sizeof(size_t));
+        if (grown == NULL) return;
+        db->txn_pending_slots = grown;
+        db->txn_pending_cap = cap;
+    }
+    db->txn_pending_slots[db->txn_pending_n++] = slot;
+}
+
 int db_commit(GV_DBTxn *t) {
     if (!t) return -1;
     if (t->state != GV_TXN_ACTIVE) return -1;
@@ -244,6 +256,7 @@ int db_commit(GV_DBTxn *t) {
         return txn_abort_locked(t, -1, 1);
     }
 
+    for (size_t i = 0; i < del_n; i++) txn_pending_add(db, (size_t)dels[i]);
     __atomic_store_n(&db->commit_version, cv, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&db->total_inserts, t->ins_n, __ATOMIC_RELAXED);
     db->generation += 1;
@@ -304,43 +317,61 @@ size_t db_txn_gc_auto(GV_Database *db) {
     return db_txn_gc(db, safe_below);
 }
 
+typedef struct {
+    uint64_t safe_below;
+    size_t *ids;
+    uint64_t *seqs;
+    size_t n, cap;
+} TxnReclaim;
+
+/** @brief Tombstone row @p i when no reader needs it; 1 while its delete still waits for GC. Write lock held. */
+static int txn_gc_row(GV_Database *db, const GV_SoAStorage *rows, size_t i, TxnReclaim *r) {
+    uint64_t dv = soa_storage_delete_version(rows, i);
+    if (dv == 0 || soa_storage_is_deleted(rows, i) != 0) return 0;
+    if (dv >= r->safe_below) return 1;
+    if (r->n == r->cap) {
+        size_t nc = r->cap ? r->cap * 2 : 64;
+        size_t *gi = (size_t *)gv_realloc(r->ids, nc * sizeof(size_t));
+        if (gi == NULL) return 1;
+        r->ids = gi;
+        uint64_t *gs = (uint64_t *)gv_realloc(r->seqs, nc * sizeof(uint64_t));
+        if (gs == NULL) return 1;
+        r->seqs = gs;
+        r->cap = nc;
+    }
+    if (db_delete_vector_by_index_locked(db, i) != 0) return soa_storage_is_deleted(rows, i) == 0;
+    r->ids[r->n] = i;
+    r->seqs[r->n++] = db_cdc_reserve_locked(db);
+    return 0;
+}
+
 size_t db_txn_gc(GV_Database *db, uint64_t safe_below) {
     if (!db) return 0;
-    size_t reclaimed = 0, cap = 0;
-    size_t *ids = NULL;
-    uint64_t *seqs = NULL;
+    TxnReclaim r = { .safe_below = safe_below };
     db_wal_batch_begin();
     pthread_rwlock_wrlock(&db->rwlock);
     GV_SoAStorage *rows = db_row_store(db);
-    size_t n = rows ? rows->count : 0;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t dv = soa_storage_delete_version(rows, i);
-        if (dv == 0 || dv >= safe_below || soa_storage_is_deleted(rows, i) != 0) continue;
-        if (reclaimed == cap) {
-            size_t nc = cap ? cap * 2 : 64;
-            size_t *gi = (size_t *)gv_realloc(ids, nc * sizeof(size_t));
-            if (gi == NULL) break;
-            ids = gi;
-            uint64_t *gs = (uint64_t *)gv_realloc(seqs, nc * sizeof(uint64_t));
-            if (gs == NULL) break;
-            seqs = gs;
-            cap = nc;
-        }
-        if (db_delete_vector_by_index_locked(db, i) != 0) continue;
-        ids[reclaimed] = i;
-        seqs[reclaimed] = db_cdc_reserve_locked(db);
-        reclaimed++;
+    size_t keep = 0;
+    for (size_t j = 0; rows != NULL && j < db->txn_pending_n; j++) {
+        size_t slot = db->txn_pending_slots[j];
+        if (txn_gc_row(db, rows, slot, &r)) db->txn_pending_slots[keep++] = slot;
+    }
+    db->txn_pending_n = keep;
+    if (rows != NULL && keep != rows->version_deleted) {
+        db->txn_pending_n = 0;
+        for (size_t i = 0; i < rows->count; i++)
+            if (txn_gc_row(db, rows, i, &r)) txn_pending_add(db, i);
     }
     pthread_rwlock_unlock(&db->rwlock);
     int durable = db_wal_batch_end() == 0;
-    for (size_t k = 0; k < reclaimed; k++) {
+    for (size_t k = 0; k < r.n; k++) {
         if (durable) {
-            db_emit_change_seq(db, seqs[k], GV_CDC_DELETE, GV_EVENT_DELETE, ids[k], NULL, 0);
+            db_emit_change_seq(db, r.seqs[k], GV_CDC_DELETE, GV_EVENT_DELETE, r.ids[k], NULL, 0);
         } else {
-            db_cdc_cancel(db, seqs[k]);
+            db_cdc_cancel(db, r.seqs[k]);
         }
     }
-    gv_free(ids);
-    gv_free(seqs);
-    return durable ? reclaimed : 0;
+    gv_free(r.ids);
+    gv_free(r.seqs);
+    return durable ? r.n : 0;
 }
