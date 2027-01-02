@@ -3,6 +3,7 @@
  * @brief Cypher matching, grouping and ordering against nested loops over a plain edge list, and clause semantics.
  */
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 
 #include "core/numfmt.h"
 #include "features/cypher.h"
+#include "features/graph_db.h"
 #include "features/knowledge_graph.h"
 #include "../test_tmp.h"
 
@@ -582,12 +584,121 @@ static int test_both_ends(void) {
     return 0;
 }
 
+static const char *const ODD_VALUES[] = {"nan", "inf", "1e999", "-1e999", "05", " 5", "5.0", "-0", "", "abc", "true", "9007199254740993", "9007199254740992"};
+
+/** @brief A value for the property v: mostly numbers close together, some text and odd numbers. */
+static const char *range_value(char *buf, size_t size) {
+    int k = rnd(10);
+    if (k == 0) return ODD_VALUES[rnd(13)];
+    snprintf(buf, size, k < 7 ? "%d" : k < 9 ? "%d.5" : "t%04d", rnd(900) - 100);
+    return buf;
+}
+
+/** @brief Ranges on an indexed property give the rows, in order, that a scan gives, while nodes and values come and go. */
+static int test_ranges_follow_writes(void) {
+    static const char *const heads[] = {"MATCH (p:P)", "MATCH (p)", "MATCH (p:Q)", "MATCH (p:P)-[r]-(x)"};
+    static const char *const conds[] = {"p.v >= %s AND p.v <= %s", "p.v > %s AND %s > p.v", "%s < p.v AND p.v < %s AND p.name <> 'n3'"};
+    static const char *const ends[] = {"RETURN p.name, p.v", "RETURN p.name, p.v LIMIT 3", "RETURN count(*)", "RETURN p.v, p.name ORDER BY p.v LIMIT 4"};
+    char name[32], v[32], lo[48], hi[48], where[200], q[512];
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    GV_CypherEngine *cy = cypher_create(kg);
+    GV_GraphDB *g = (GV_GraphDB *)(uintptr_t)kg_graph(kg);
+    uint64_t top = 0;
+    ASSERT(kg_create_prop_index(kg, "v") == 0, "index");
+    for (int step = 0; step < 6000; step++) {
+        uint64_t id = (uint64_t)rnd((int)top + 1) + 1;
+        int k = step < 1500 ? 0 : rnd(10);
+        if (k < 3) {
+            snprintf(name, sizeof(name), "n%d", step);
+            top = kg_add_entity(kg, name, LABELS[rnd(5) == 0], NULL, 0);
+            if (rnd(8)) ASSERT(kg_set_entity_prop(kg, top, "v", range_value(v, sizeof(v))) == 0, "value");
+            if (top > 1 && rnd(2)) ASSERT(kg_add_relation(kg, top, "X", top - 1, 1.0f) || !kg_get_entity(kg, top - 1), "relationship");
+        } else if (k < 6) {
+            const char *value = range_value(v, sizeof(v));
+            for (int i = 0; i < 3; i++) (void)kg_set_entity_prop(kg, id, "v", i == 1 ? "77" : value);
+        }
+        else if (k == 6) (void)kg_remove_entity_prop(kg, id, "v");
+        else if (k == 7) (void)kg_remove_entity(kg, id);
+        else if (k == 8) (void)(rnd(2) ? graph_node_add_label(g, id, LABELS[rnd(2)]) : graph_node_remove_label(g, id, LABELS[rnd(2)]));
+        else (void)(rnd(2) ? kg_merge_entities(kg, id, (uint64_t)rnd((int)top) + 1) : kg_set_entity_prop_int64(kg, id, "v", rnd(900)));
+        if (step % 5) continue;
+        int from = rnd(900) - 100;
+        snprintf(lo, sizeof(lo), rnd(4) ? "%d" : "'t%04d'", from);
+        snprintf(hi, sizeof(hi), rnd(4) ? "%d" : "'t%04d'", from + rnd(40));
+        if (rnd(12) == 0) snprintf(lo, sizeof(lo), "'%s'", ODD_VALUES[rnd(13)]);
+        snprintf(where, sizeof(where), conds[rnd(3)], lo, hi);
+        const char *head = heads[rnd(4)], *end = ends[rnd(4)];
+        snprintf(q, sizeof(q), "%s WHERE (%s) OR 1 = 2 %s", head, where, end);
+        ASSERT(want_answer(cy, q) == 0, "scan");
+        snprintf(q, sizeof(q), "%s WHERE %s %s", head, where, end);
+        ASSERT(check(cy, q, 1) == 0, "range");
+    }
+    cypher_destroy(cy);
+    kg_destroy(kg);
+    return 0;
+}
+
+typedef struct { GV_KnowledgeGraph *kg; int id, bad; } Reader;
+
+/** @brief Ask for ranges until the writer is done; every row has to lie in its range. */
+static void *read_ranges(void *arg) {
+    Reader *r = (Reader *)arg;
+    GV_CypherEngine *cy = cypher_create(r->kg);
+    char q[160];
+    for (int i = 0; i < 400 && !r->bad; i++) {
+        GV_CypherResult res;
+        int from = (i * 37 + r->id * 101) % 900;
+        snprintf(q, sizeof(q), "MATCH (p%s) WHERE p.v >= %d AND p.v < %d RETURN p.v", i % 3 ? ":P" : "", from, from + 20);
+        if (cypher_execute(cy, q, &res) != 0) { r->bad = 1; break; }
+        for (size_t k = 0; k < res.row_count; k++) {
+            int v = atoi(res.column_values[k]);
+            r->bad |= v < from || v >= from + 20;
+        }
+        cypher_free_result(&res);
+    }
+    cypher_destroy(cy);
+    return NULL;
+}
+
+/** @brief Ranges read by several threads while another adds, changes and removes nodes. */
+static int test_ranges_beside_writes(void) {
+    enum { READERS = 3, NODES = 1500 };
+    GV_KnowledgeGraph *kg = kg_create(NULL);
+    pthread_t thread[READERS];
+    Reader reader[READERS];
+    char text[32];
+    ASSERT(kg_create_prop_index(kg, "v") == 0, "index");
+    for (int i = 0; i < NODES; i++) {
+        snprintf(text, sizeof(text), "%d", rnd(900));
+        uint64_t id = kg_add_entity(kg, text, "P", NULL, 0);
+        ASSERT(id && kg_set_entity_prop(kg, id, "v", text) == 0, "node");
+    }
+    for (int i = 0; i < READERS; i++) {
+        reader[i] = (Reader){kg, i, 0};
+        ASSERT(pthread_create(&thread[i], NULL, read_ranges, &reader[i]) == 0, "thread");
+    }
+    for (int i = 0; i < 4000; i++) {
+        snprintf(text, sizeof(text), "%d", rnd(900));
+        uint64_t id = (uint64_t)rnd(NODES) + 1;
+        if (i % 4 == 0) (void)kg_remove_entity(kg, id);
+        else if (i % 4 == 1) id = kg_add_entity(kg, text, "P", NULL, 0);
+        (void)kg_set_entity_prop(kg, id, "v", text);
+    }
+    int bad = 0;
+    for (int i = 0; i < READERS; i++) { pthread_join(thread[i], NULL); bad |= reader[i].bad; }
+    ASSERT(!bad, "every row lies in its range");
+    kg_destroy(kg);
+    return 0;
+}
+
 int main(void) {
     static const struct { const char *name; int (*fn)(void); } tests[] = {
         {"test_both_ends", test_both_ends},
         {"test_clauses", test_clauses},
         {"test_dense_varlen", test_dense_varlen},
         {"test_lookup_matches_scan", test_lookup_matches_scan},
+        {"test_ranges_beside_writes", test_ranges_beside_writes},
+        {"test_ranges_follow_writes", test_ranges_follow_writes},
         {"test_reference", test_reference},
     };
     size_t passed = 0, n = sizeof(tests) / sizeof(tests[0]);

@@ -75,7 +75,7 @@ struct GV_KnowledgeGraph {
 
     GV_GraphPropIndex *prop_index;
     char             **prop_index_keys;
-    unsigned char     *prop_index_odd;    /**< per key: a number was indexed that is no plain whole one */
+    unsigned char     *prop_index_odd;    /**< per key: a number was indexed that is no plain whole one; 2 when a value is missing */
     size_t             prop_index_nkeys;
     KG_VecIndex       *vec_index;
 
@@ -173,6 +173,12 @@ size_t kg_find_entities_by_type_locked(const GV_KnowledgeGraph *kg, const char *
                                        uint64_t *out_ids, size_t max_count);
 size_t kg_find_entities_by_prop_locked(const GV_KnowledgeGraph *kg, const char *key,
                                        const char *value, uint64_t *out_ids, size_t max_count);
+/**
+ * Entities whose indexed property @p key may lie in [@p lo, @p hi] as Cypher orders values, a NULL bound being open: how
+ * many, storing up to @p max_count, or -1 when no index tells. Without @p out_ids counting may stop above @p max_count.
+ */
+long kg_prop_range_locked(const GV_KnowledgeGraph *kg, const char *key, const char *lo, const char *hi,
+                          uint64_t *out_ids, size_t max_count);
 size_t kg_all_entity_ids_locked(const GV_KnowledgeGraph *kg, uint64_t *out_ids, size_t max_count);
 int kg_get_entity_types_locked(const GV_KnowledgeGraph *kg, char **out_types, size_t max_count);
 int kg_get_predicates_locked(const GV_KnowledgeGraph *kg, char **out_predicates, size_t max_count);

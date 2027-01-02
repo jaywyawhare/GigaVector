@@ -2,6 +2,7 @@
 #include "core/memory.h"
 #include "core/utils.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,8 @@
 #define INITIAL_CAPACITY 64
 #define LOAD_FACTOR_NUM  7
 #define LOAD_FACTOR_DEN 10
+#define ORD_ITEMS 256        /**< values per block of an order */
+#define ORD_SCAN_SHARE 16    /**< a range of more than this part of the table is read from the table */
 
 typedef struct {
     char         *key;
@@ -25,10 +28,40 @@ typedef struct {
     int           occupied;
 } PropEntry;
 
+/** A value of an order; its heap members belong to the entry. num sorts like the value as far as it goes. */
+typedef struct {
+    GV_PropValue v;
+    double       num;
+    uint32_t     hash;
+    uint32_t     number : 1, ids : 31;
+} OrdItem;
+
+/** Values in ascending order, never empty; cls and num are those of the first. */
+typedef struct {
+    OrdItem *it;
+    size_t   ids;
+    double   num;
+    uint32_t n, cls;
+} OrdBlock;
+
+/** The values that hold ids under one key. */
+typedef struct {
+    char     *key;
+    OrdBlock *b;
+    size_t    n, cap;
+} PropOrder;
+
+typedef struct { size_t b, i; } OrdPos;
+typedef enum { ORD_BELOW, ORD_UPTO, ORD_EXACT } OrdHow;
+
 struct GV_GraphPropIndex {
     PropEntry *entries;
     size_t     capacity;
     size_t     count;
+    PropOrder *orders;
+    size_t     n_orders, cap_orders;
+    int        lost;             /**< the orders missed a change and are gone for good */
+    GV_PropNumberFn number;
 };
 
 static uint32_t hash_prop_value(GV_PropValue v)
@@ -68,6 +101,202 @@ static uint32_t compute_hash(const char *key, GV_PropValue value)
     uint32_t h = gv_fnv1a(key, strlen(key));
     h ^= hash_prop_value(value) * 0x01000193u;
     return h;
+}
+
+static uint32_t ord_class(const OrdItem *it)
+{
+    return (uint32_t)it->v.type * 2 + it->number;
+}
+
+static OrdItem ord_item(const GV_GraphPropIndex *idx, GV_PropValue v, uint32_t hash)
+{
+    OrdItem it = {.v = v, .hash = hash};
+    if (v.type == GV_PROP_INT64) it.num = (double)v.as.i;
+    else if (v.type == GV_PROP_FLOAT64) it.num = isnan(v.as.f) ? INFINITY : v.as.f;
+    else if (v.type == GV_PROP_BOOL) it.num = v.as.b;
+    else if (v.type == GV_PROP_STRING && v.as.s) {
+        const unsigned char *s = (const unsigned char *)v.as.s;
+        it.number = idx->number && idx->number(v.as.s, &it.num);
+        if (!it.number) it.num = 0;
+        for (int i = 0; !it.number && i < 6; i++) it.num = it.num * 256 + (*s ? *s++ : 0);
+    }
+    return it;
+}
+
+/** @brief Order of two values; numbers held as text compare as numbers. */
+static int ord_value_cmp(const OrdItem *a, const OrdItem *b)
+{
+    uint32_t x = ord_class(a), y = ord_class(b);
+    if (x != y) return x < y ? -1 : 1;
+    if (a->num != b->num) return a->num < b->num ? -1 : 1;
+    return a->number ? 0 : gv_prop_compare(a->v, b->v);
+}
+
+/** @brief Whether @p a sorts before @p x: by value, by value or equal to it, or by everything that tells two entries apart. */
+static int ord_before(const OrdItem *a, const OrdItem *x, OrdHow how)
+{
+    int c = ord_value_cmp(a, x);
+    if (how == ORD_UPTO) return c <= 0;
+    if (c == 0 && how == ORD_EXACT) c = gv_prop_compare(a->v, x->v);
+    if (c == 0 && how == ORD_EXACT) return a->hash < x->hash;
+    return c < 0;
+}
+
+/** @brief First value of @p o that does not sort before @p x. */
+static OrdPos ord_find(const PropOrder *o, const OrdItem *x, OrdHow how)
+{
+    uint32_t cls = ord_class(x);
+    size_t lo = 0, hi = o->n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const OrdBlock *b = &o->b[mid];
+        int before = b->cls != cls ? b->cls < cls : b->num != x->num ? b->num < x->num : ord_before(&b->it[0], x, how);
+        if (before) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return (OrdPos){0, 0};
+    const OrdBlock *b = &o->b[lo - 1];
+    size_t from = 1, to = b->n;
+    while (from < to) {
+        size_t mid = from + (to - from) / 2;
+        if (ord_before(&b->it[mid], x, how)) from = mid + 1;
+        else to = mid;
+    }
+    return from == b->n ? (OrdPos){lo, 0} : (OrdPos){lo - 1, from};
+}
+
+static void ord_first(OrdBlock *b)
+{
+    b->num = b->it[0].num;
+    b->cls = ord_class(&b->it[0]);
+}
+
+/** @brief Drop all orders: ranges are read from the table from now on. */
+static void ord_lose(GV_GraphPropIndex *idx)
+{
+    for (size_t i = 0; i < idx->n_orders; i++) {
+        for (size_t b = 0; b < idx->orders[i].n; b++) gv_free(idx->orders[i].b[b].it);
+        gv_free(idx->orders[i].b);
+        gv_free(idx->orders[i].key);
+    }
+    gv_free(idx->orders);
+    idx->orders = NULL;
+    idx->n_orders = idx->cap_orders = 0;
+    idx->lost = 1;
+}
+
+/** @brief Make room for block @p at; 0 or -1. */
+static int ord_block_add(PropOrder *o, size_t at)
+{
+    OrdItem *it = (OrdItem *)gv_alloc(ORD_ITEMS * sizeof(OrdItem));
+    if (!it || gv_array_reserve(&o->b, sizeof(*o->b), o->n, &o->cap) != 0) {
+        gv_free(it);
+        return -1;
+    }
+    memmove(&o->b[at + 1], &o->b[at], (o->n - at) * sizeof(*o->b));
+    o->b[at] = (OrdBlock){.it = it};
+    o->n++;
+    return 0;
+}
+
+/** @brief Put @p x at @p p, where ord_find() says it belongs; 0 or -1. */
+static int ord_insert(PropOrder *o, OrdPos p, const OrdItem *x)
+{
+    if (o->n == 0 && ord_block_add(o, 0) != 0) return -1;
+    if (p.i == 0 && p.b > 0) p = (OrdPos){p.b - 1, o->b[p.b - 1].n};
+    if (o->b[p.b].n == ORD_ITEMS) {
+        size_t keep = p.b + 1 == o->n && p.i == ORD_ITEMS ? ORD_ITEMS : ORD_ITEMS / 2;
+        if (ord_block_add(o, p.b + 1) != 0) return -1;
+        OrdBlock *b = &o->b[p.b], *next = b + 1;
+        next->n = ORD_ITEMS - (uint32_t)keep;
+        memcpy(next->it, b->it + keep, next->n * sizeof(*b->it));
+        for (uint32_t i = 0; i < next->n; i++) next->ids += next->it[i].ids;
+        b->n = (uint32_t)keep;
+        b->ids -= next->ids;
+        if (next->n) ord_first(next);
+        if (p.i > keep || keep == ORD_ITEMS) p = (OrdPos){p.b + 1, p.i - keep};
+    }
+    OrdBlock *b = &o->b[p.b];
+    memmove(&b->it[p.i + 1], &b->it[p.i], (b->n - p.i) * sizeof(*b->it));
+    b->it[p.i] = *x;
+    b->ids += x->ids;
+    b->n++;
+    ord_first(b);
+    return 0;
+}
+
+static void ord_remove(PropOrder *o, OrdPos p)
+{
+    OrdBlock *b = &o->b[p.b];
+    memmove(&b->it[p.i], &b->it[p.i + 1], (b->n - p.i - 1) * sizeof(*b->it));
+    b->n--;
+    size_t gone = b->n == 0 ? p.b : o->n;
+    if (b->n) ord_first(b);
+    for (size_t l = p.b ? p.b - 1 : 0; l <= p.b && l + 1 < o->n && gone == o->n; l++) {
+        OrdBlock *x = &o->b[l], *y = x + 1;
+        if (x->n + y->n > ORD_ITEMS / 2) continue;
+        memcpy(x->it + x->n, y->it, y->n * sizeof(*y->it));
+        x->n += y->n;
+        x->ids += y->ids;
+        gone = l + 1;
+    }
+    if (gone == o->n) return;
+    gv_free(o->b[gone].it);
+    memmove(&o->b[gone], &o->b[gone + 1], (o->n - gone - 1) * sizeof(*o->b));
+    o->n--;
+}
+
+static PropOrder *ord_of(const GV_GraphPropIndex *idx, const char *key)
+{
+    for (size_t i = 0; i < idx->n_orders; i++)
+        if (strcmp(idx->orders[i].key, key) == 0) return &idx->orders[i];
+    return NULL;
+}
+
+/** @brief Note that @p delta ids were added to, or with a negative number taken from, the entry @p e. */
+static void ord_change(GV_GraphPropIndex *idx, const PropEntry *e, long delta)
+{
+    if (idx->lost || delta == 0) return;
+    PropOrder *o = ord_of(idx, e->key);
+    if (!o) {
+        char *key = gv_dup_cstr(e->key);
+        if (!key || gv_array_reserve(&idx->orders, sizeof(*o), idx->n_orders, &idx->cap_orders) != 0) {
+            gv_free(key);
+            ord_lose(idx);
+            return;
+        }
+        o = &idx->orders[idx->n_orders++];
+        *o = (PropOrder){.key = key};
+    }
+    OrdItem x = ord_item(idx, e->value, e->hash);
+    OrdPos p = ord_find(o, &x, ORD_EXACT);
+    OrdItem *at = p.b < o->n ? &o->b[p.b].it[p.i] : NULL;
+    if (at && !ord_before(&x, at, ORD_EXACT)) {
+        at->ids = (uint32_t)(at->ids + delta) & 0x7FFFFFFFu;
+        o->b[p.b].ids += (size_t)delta;
+        if (at->ids == 0) ord_remove(o, p);
+        return;
+    }
+    x.ids = (uint32_t)delta & 0x7FFFFFFFu;
+    if (delta < 0 || ord_insert(o, p, &x) != 0) ord_lose(idx);
+}
+
+/** @brief Ends of the range [@p min, @p max] of @p o, a null bound being open. */
+static void ord_range(const GV_GraphPropIndex *idx, const PropOrder *o, GV_PropValue min, GV_PropValue max, OrdPos *from, OrdPos *to)
+{
+    OrdItem lo = ord_item(idx, min, 0), hi = ord_item(idx, max, 0);
+    *from = min.type == GV_PROP_NULL ? (OrdPos){0, 0} : ord_find(o, &lo, ORD_BELOW);
+    *to = max.type == GV_PROP_NULL ? (OrdPos){o->n, 0} : ord_find(o, &hi, ORD_UPTO);
+}
+
+static int ord_reached(OrdPos p, OrdPos end)
+{
+    return p.b > end.b || (p.b == end.b && p.i >= end.i);
+}
+
+static OrdPos ord_next(const PropOrder *o, OrdPos p)
+{
+    return p.i + 1 < o->b[p.b].n ? (OrdPos){p.b, p.i + 1} : (OrdPos){p.b + 1, 0};
 }
 
 static void prop_entry_free(PropEntry *e)
@@ -163,14 +392,14 @@ void graph_prop_index_destroy(GV_GraphPropIndex *idx)
         }
         gv_free(idx->entries);
     }
+    ord_lose(idx);
     gv_free(idx);
 }
 
-static int add_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue value,
-                     uint64_t id, int is_edge)
+/** @brief Entry that holds the new id, or NULL. */
+static PropEntry *add_id(GV_GraphPropIndex *idx, const char *key, GV_PropValue value,
+                         uint64_t id, int is_edge)
 {
-    if (!idx || !key) return -1;
-
     if (idx->capacity == 0 ||
         idx->count >= idx->capacity * LOAD_FACTOR_NUM / LOAD_FACTOR_DEN) {
         grow(idx);
@@ -179,12 +408,16 @@ static int add_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue value
     uint32_t h = compute_hash(key, value);
     PropEntry *e = find_slot(idx, h, key, value);
 
-    if (!e) return -1;
+    if (!e) return NULL;
 
     if (!e->occupied) {
         e->key = gv_strdup(key);
-        if (!e->key) return -1;
+        if (!e->key) return NULL;
         e->value = gv_prop_clone(value);
+        if (gv_prop_compare(e->value, value) != 0) {
+            prop_entry_free(e);
+            return NULL;
+        }
         e->hash = h;
         e->occupied = 1;
         idx->count++;
@@ -192,10 +425,20 @@ static int add_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue value
 
     uint64_t **ids = is_edge ? &e->edge_ids : &e->node_ids;
     size_t *count = is_edge ? &e->edge_count : &e->node_count;
-    if (gv_array_reserve(ids, sizeof(**ids), *count, is_edge ? &e->edge_cap : &e->node_cap) != 0) return -1;
+    if (gv_array_reserve(ids, sizeof(**ids), *count, is_edge ? &e->edge_cap : &e->node_cap) != 0) return NULL;
     gdb_ids_added(is_edge ? e->edge_at : e->node_at, id, *count);
     (*ids)[(*count)++] = id;
-    return 0;
+    return e;
+}
+
+static int add_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue value,
+                     uint64_t id, int is_edge)
+{
+    if (!idx || !key) return -1;
+    const PropEntry *e = add_id(idx, key, value, id, is_edge);
+    if (e) ord_change(idx, e, 1);
+    else ord_lose(idx);
+    return e ? 0 : -1;
 }
 
 int graph_prop_index_add_node(GV_GraphPropIndex *idx, const char *key,
@@ -222,6 +465,7 @@ static int remove_entry(GV_GraphPropIndex *idx, const char *key, GV_PropValue va
     int rc = is_edge ? gdb_ids_remove(e->edge_ids, &e->edge_count, &e->edge_at, id)
                      : gdb_ids_remove(e->node_ids, &e->node_count, &e->node_at, id);
     if (rc != 0) return rc;
+    ord_change(idx, e, -1);
 
     if (e->node_count == 0 && e->edge_count == 0) {
         size_t cap = idx->capacity;
@@ -297,6 +541,56 @@ static int range_entry_cmp(const void *a, const void *b)
     return gv_prop_compare(ra->value, rb->value);
 }
 
+static int entry_place_cmp(const void *a, const void *b)
+{
+    uintptr_t x = (uintptr_t)*(PropEntry *const *)a, y = (uintptr_t)*(PropEntry *const *)b;
+    return (x > y) - (x < y);
+}
+
+/** @brief Entry of the value at @p p. */
+static PropEntry *ord_entry(const GV_GraphPropIndex *idx, const PropOrder *o, OrdPos p)
+{
+    const OrdItem *it = &o->b[p.b].it[p.i];
+    return find_existing(idx, it->hash, o->key, it->v);
+}
+
+/**
+ * @brief Entries of a range in the order they have in the table, for the caller to free, when they are few; else NULL.
+ * With ids that differ and no more of them than asked for, those go to @p out_ids right away and *@p done is how many.
+ */
+static PropEntry **range_entries(const GV_GraphPropIndex *idx, const char *key, GV_PropValue min_val, GV_PropValue max_val,
+                                 uint64_t *out_ids, size_t max_count, int is_edge, size_t *n, int *done)
+{
+    const PropOrder *o = idx->lost ? NULL : ord_of(idx, key);
+    OrdPos from, to, p;
+    size_t got = 0;
+    *done = idx->lost ? -1 : 0;
+    *n = 0;
+    if (!o || max_count == 0) return NULL;
+    ord_range(idx, o, min_val, max_val, &from, &to);
+    for (p = from; !ord_reached(p, to) && got < max_count; p = ord_next(o, p)) {
+        const PropEntry *e = ord_entry(idx, o, p);
+        size_t count = !e ? 0 : is_edge ? e->edge_count : e->node_count;
+        OrdPos q = ord_next(o, p);
+        if (count == 0) continue;
+        if (count > 1 || (!ord_reached(q, to) && ord_value_cmp(&o->b[p.b].it[p.i], &o->b[q.b].it[q.i]) == 0)) break;
+        if (out_ids) out_ids[got] = is_edge ? e->edge_ids[0] : e->node_ids[0];
+        got++;
+    }
+    *done = (int)got;
+    if (ord_reached(p, to) || got == max_count) return NULL;
+    *done = -1;
+    size_t most = idx->capacity / ORD_SCAN_SHARE;
+    for (p = from; !ord_reached(p, to) && *n <= most; p = ord_next(o, p)) ++*n;
+    PropEntry **list = *n <= most ? (PropEntry **)gv_alloc(*n * sizeof(*list)) : NULL;
+    if (!list) return NULL;
+    *n = 0;
+    for (p = from; !ord_reached(p, to); p = ord_next(o, p))
+        if ((list[*n] = ord_entry(idx, o, p)) != NULL) ++*n;
+    qsort(list, *n, sizeof(*list), entry_place_cmp);
+    return list;
+}
+
 static int find_range_impl(const GV_GraphPropIndex *idx, const char *key,
                            GV_PropValue min_val, GV_PropValue max_val,
                            uint64_t *out_ids, size_t max_count, int is_edge)
@@ -307,13 +601,18 @@ static int find_range_impl(const GV_GraphPropIndex *idx, const char *key,
     int has_max = (max_val.type != GV_PROP_NULL);
     if (!has_min && !has_max) return 0;
 
+    size_t few;
+    int done;
+    PropEntry **list = range_entries(idx, key, min_val, max_val, out_ids, max_count, is_edge, &few, &done);
+    if (done >= 0) return done;
+
     size_t collect_cap = 64;
     RangeEntry *collected = (RangeEntry *)gv_alloc(collect_cap * sizeof(RangeEntry));
-    if (!collected) return 0;
+    if (!collected) { gv_free(list); return 0; }
     size_t collected_count = 0;
 
-    for (size_t i = 0; i < idx->capacity; i++) {
-        const PropEntry *e = &idx->entries[i];
+    for (size_t i = 0; i < (list ? few : idx->capacity); i++) {
+        const PropEntry *e = list ? list[i] : &idx->entries[i];
         if (!e->occupied) continue;
         if (strcmp(e->key, key) != 0) continue;
 
@@ -329,7 +628,7 @@ static int find_range_impl(const GV_GraphPropIndex *idx, const char *key,
             collect_cap = (collected_count + count) * 2;
             RangeEntry *tmp = (RangeEntry *)gv_realloc(
                 collected, collect_cap * sizeof(RangeEntry));
-            if (!tmp) { gv_free(collected); return 0; }
+            if (!tmp) { gv_free(collected); gv_free(list); return 0; }
             collected = tmp;
         }
 
@@ -340,6 +639,7 @@ static int find_range_impl(const GV_GraphPropIndex *idx, const char *key,
         }
     }
 
+    gv_free(list);
     qsort(collected, collected_count, sizeof(RangeEntry), range_entry_cmp);
 
     size_t n = collected_count < max_count ? collected_count : max_count;
@@ -363,6 +663,35 @@ int graph_prop_index_find_edges_range(const GV_GraphPropIndex *idx, const char *
                                       uint64_t *out_ids, size_t max_count)
 {
     return find_range_impl(idx, key, min_val, max_val, out_ids, max_count, 1);
+}
+
+void graph_prop_index_order_numbers(GV_GraphPropIndex *idx, GV_PropNumberFn number)
+{
+    if (idx && idx->count == 0) idx->number = number;
+}
+
+long graph_prop_index_range_nodes(const GV_GraphPropIndex *idx, const char *key, GV_PropValue min, GV_PropValue max,
+                                  uint64_t *out_ids, size_t max_count)
+{
+    if (!idx || !key || idx->lost) return -1;
+    const PropOrder *o = ord_of(idx, key);
+    OrdPos p, to;
+    size_t n = 0;
+    if (!o) return 0;
+    ord_range(idx, o, min, max, &p, &to);
+    while (!ord_reached(p, to) && n <= max_count) {
+        const OrdBlock *b = &o->b[p.b];
+        if (!out_ids) {
+            int whole = p.i == 0 && p.b < to.b;
+            n += whole ? b->ids : b->it[p.i].ids;
+            p = whole ? (OrdPos){p.b + 1, 0} : ord_next(o, p);
+            continue;
+        }
+        const PropEntry *e = ord_entry(idx, o, p);
+        for (size_t i = 0; e && i < e->node_count; i++, n++) if (n < max_count) out_ids[n] = e->node_ids[i];
+        p = ord_next(o, p);
+    }
+    return (long)n;
 }
 
 static size_t count_ids(const GV_GraphPropIndex *idx, int is_edge)
@@ -570,6 +899,7 @@ int graph_prop_index_load(GV_GraphPropIndex **out, FILE *in)
             pos = (pos + 1) % idx->capacity;
         }
         idx->entries[pos] = tmp;
+        ord_change(idx, &tmp, (long)(tmp.node_count + tmp.edge_count));
         memset(&tmp, 0, sizeof(tmp));
         idx->count++;
     }

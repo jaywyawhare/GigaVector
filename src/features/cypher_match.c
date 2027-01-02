@@ -8,6 +8,7 @@
 #include "core/memory.h"
 #include "core/utils.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,8 @@
 #define CY_LATER 255
 #define CY_TRAIL_EXTRA 8
 #define CY_TRAIL_STEPS 20000000u
+#define CY_MAXSPAN 4
+#define CY_SPAN_SHARE 16 /**< a range is looked up when it holds at most this part of the candidates */
 #define CY_MANY_HOPS 64 /**< relationships of a node above which the other end of a hop is looked at first */
 
 typedef struct { uint64_t id, rel; const char *pred; } Hop;
@@ -32,6 +35,9 @@ typedef struct {
 
 /** Candidate entities, ascending; @c known is 0 when nothing narrows them. */
 typedef struct { uint64_t *v; size_t n; int known; } Ids;
+
+/** The bounds that conditions set on a property of a variable, NULL for an open one. */
+typedef struct { const char *var, *prop, *lo, *hi; } Span;
 
 /** One pattern of the clause being matched. */
 typedef struct {
@@ -56,7 +62,8 @@ typedef struct {
     Level *lv;
     const Expr *cond[CY_MAXCOND];
     unsigned char cond_level[CY_MAXCOND], cond_step[CY_MAXCOND];
-    size_t ncond, trail_steps;
+    Span span[CY_MAXSPAN];
+    size_t ncond, nspan, trail_steps;
     uint64_t ban;                /**< relationship that the trail being looked for must avoid; 0 for none */
     int found, stop;
 } Run;
@@ -265,6 +272,91 @@ static void find_seed_ids(Run *m) {
         }
         gv_free(ids.v);
     }
+}
+
+/** @brief Whether evaluating @p o can neither stop the query nor start another match. */
+static int opd_plain(const Opd *o) {
+    return o->k == OPD_LIT || o->k == OPD_PARAM || o->k == OPD_PROP || o->k == OPD_VAR || o->k == OPD_TYPE ||
+           (o->k == OPD_NEG && o->l->k == OPD_LIT);
+}
+
+static int expr_plain(const Expr *e) {
+    if (e->k == EX_EXISTS) return 0;
+    if (e->k != EX_CMP) return expr_plain(e->l) && (!e->r || expr_plain(e->r));
+    return opd_plain(&e->a) && (e->op == C_ISNULL || e->op == C_ISNOTNULL || e->op == C_TRUTHY || opd_plain(&e->b));
+}
+
+/** @brief Text with the place of the constant @p o among property values, or NULL when it has none. */
+static const char *span_bound(const Run *m, const Opd *o) {
+    if (o->k != OPD_LIT && o->k != OPD_PARAM && !(o->k == OPD_NEG && o->l->k == OPD_LIT)) return NULL;
+    const Row none = {0};
+    CyVal v = cy_eval_val(o, &none);
+    int placed = v.t == CT_INT || v.t == CT_STR || (v.t == CT_FLOAT && isfinite(v.f));
+    char *text = placed ? cy_val_render(&v) : NULL;
+    const char *kept = text ? gv_arena_strdup(&m->q->mem, text) : NULL;
+    if (text && !kept) m->q->oom = 1;
+    gv_free(text);
+    cy_val_free(&v);
+    return kept;
+}
+
+/** @brief Note the constant bounds on properties, up to the first condition that might fail on an entity outside them. */
+static void find_spans(Run *m) {
+    for (size_t c = 0; c < m->ncond && expr_plain(m->cond[c]); c++) {
+        const Expr *e = m->cond[c];
+        if (e->k != EX_CMP || (e->op != C_LT && e->op != C_LE && e->op != C_GT && e->op != C_GE)) continue;
+        int flip = e->a.k != OPD_PROP;
+        const Opd *p = flip ? &e->b : &e->a;
+        const char *text = p->k == OPD_PROP && p->prop ? span_bound(m, flip ? &e->a : &e->b) : NULL;
+        if (!text) continue;
+        size_t i = 0;
+        while (i < m->nspan && (strcmp(m->span[i].var, p->var) != 0 || strcmp(m->span[i].prop, p->prop) != 0)) i++;
+        if (i == CY_MAXSPAN) continue;
+        if (i == m->nspan) m->span[m->nspan++] = (Span){.var = p->var, .prop = p->prop};
+        const char **side = (e->op == C_GT || e->op == C_GE) != flip ? &m->span[i].lo : &m->span[i].hi;
+        if (!*side) *side = text;
+    }
+}
+
+/** @brief The bounds on pattern node @p i that leave the fewest of @p best candidates, with their number in @p hits; NULL when a scan is as good. */
+static const Span *pick_span(const Run *m, const Level *l, size_t i, size_t best, size_t *hits) {
+    const Span *pick = NULL;
+    *hits = best / CY_SPAN_SHARE;
+    for (size_t s = 0; s < m->nspan && l->nvar[i]; s++) {
+        const Span *x = &m->span[s];
+        long n = strcmp(x->var, l->nvar[i]) == 0 ? kg_prop_range_locked(m->kg, x->prop, x->lo, x->hi, NULL, *hits) : -1;
+        if (n < 0 || (size_t)n > *hits) continue;
+        *hits = (size_t)n;
+        pick = x;
+    }
+    return pick;
+}
+
+/** An entity and where the scan that it is found without would meet it. */
+typedef struct { uint64_t place, id; } Placed;
+
+static int placed_cmp(const void *a, const void *b) { return gdb_u64_cmp(&((const Placed *)a)->place, &((const Placed *)b)->place); }
+
+/**
+ * @brief The at most @p hits entities within @p x that a scan of @p label, or of everything for NULL, meets after entity
+ * @p last, in its order; the caller frees *@p out. How many, or SIZE_MAX without memory.
+ */
+static size_t span_ids(const Run *m, const Span *x, size_t hits, const char *label, uint64_t last, uint64_t **out) {
+    uint64_t *ids = (uint64_t *)gv_alloc((hits + 1) * 2 * sizeof(uint64_t)), *places = ids ? ids + hits + 1 : NULL;
+    Placed *v = (Placed *)gv_alloc((hits + 1) * sizeof(Placed));
+    long n = ids && v ? kg_prop_range_locked(m->kg, x->prop, x->lo, x->hi, ids, hits) : -1;
+    size_t kept = SIZE_MAX;
+    if (n >= 0 && (size_t)n <= hits) {
+        ids[n] = last;
+        if (gdb_places(m->kg->g, label, ids, (size_t)n + 1, places) == 0) kept = 0;
+    }
+    for (long i = 0; kept != SIZE_MAX && i < n; i++)
+        if (places[i] != UINT64_MAX && places[i] > places[n]) v[kept++] = (Placed){places[i], ids[i]};
+    if (kept != SIZE_MAX && kept > 1) qsort(v, kept, sizeof(*v), placed_cmp);
+    for (size_t i = 0; kept != SIZE_MAX && i < kept; i++) ids[i] = v[i].id;
+    gv_free(v);
+    *out = ids;
+    return kept;
 }
 
 /** @brief Cheapest source of candidates for pattern node @p i given @p in, with an upper bound on their number. */
@@ -927,6 +1019,17 @@ static int pattern_count(const Run *m, size_t k, const Row *in, size_t *n) {
     return 1;
 }
 
+/** @brief Match pattern @p k with its first node bound to each of the @p n entities @p ids in turn. */
+static void match_from(Run *m, size_t k, const uint64_t *ids, size_t n, int check) {
+    Level *l = &m->lv[k];
+    size_t mark = l->row.n;
+    int last = l->p->nn == 1 && l->pathvar;
+    for (size_t c = 0; c < n && !m->stop && !m->q->oom; c++) {
+        if (bind_node(m, l, l->start, ids[c], check) && (last || conds_hold(m, k, 1, &l->row))) match_step(m, k, 1);
+        l->row.n = mark;
+    }
+}
+
 /** @brief Match pattern @p k and those after it for the row @p in. */
 static void match_level(Run *m, size_t k, const Row *in) {
     if (k == m->req->npat) { match_done(m, in); return; }
@@ -967,7 +1070,10 @@ static void match_level(Run *m, size_t k, const Row *in) {
 
     const Node *n = &p->node[start];
     uint64_t one, *ids = &one;
-    size_t got = 1;
+    size_t got = 1, most = best;
+    const Span *span = src == CS_TYPE || src == CS_ALL ? pick_span(m, l, start, best, &most) : NULL;
+    if (!span) most = best;
+    if (most == 0) return;
     if (src == CS_BOUND) {
         const Bind *b = cy_row_find(in, l->nvar[start]);
         if (b->is_rel || b->is_val) return;
@@ -976,18 +1082,19 @@ static void match_level(Run *m, size_t k, const Row *in) {
         ids = l->seed[start].v;
         got = best;
     } else {
-        ids = (uint64_t *)gv_alloc(best * sizeof(uint64_t));
+        ids = (uint64_t *)gv_alloc(most * sizeof(uint64_t));
         if (!ids) { m->q->oom = 1; return; }
-        got = source_ids(m, l, start, src, key, val, ids, best);
+        got = source_ids(m, l, start, src, key, val, ids, most);
     }
     int check = src == CS_ALL ? 0 : src != CS_TYPE || n->props.np > 0 || n->nlabels > 1;
     if (n->props.np > 0) check = 1;
-    size_t mark = l->row.n;
-    int last = p->nn == 1 && l->pathvar;
-    for (size_t c = 0; c < got && !m->stop && !m->q->oom; c++) {
-        /* cppcheck-suppress objectIndex */
-        if (bind_node(m, l, start, ids[c], check) && (last || conds_hold(m, k, 1, &l->row))) match_step(m, k, 1);
-        l->row.n = mark;
+    match_from(m, k, ids, got, check);
+    if (span && got == most && !m->stop && !cy_failed()) {
+        uint64_t *rest = NULL;
+        size_t n_rest = span_ids(m, span, most, src == CS_TYPE ? n->label : NULL, ids[got - 1], &rest);
+        if (n_rest == SIZE_MAX) m->q->oom = 1;
+        else match_from(m, k, rest, n_rest, 1);
+        gv_free(rest);
     }
     if (ids != &one && src != CS_IDS) gv_free(ids);
 }
@@ -1022,6 +1129,7 @@ int cy_match(const CyMatch *req, const Row *rows, size_t n) {
     memset(m.cond_level, CY_LATER, sizeof(m.cond_level));
     find_seeds(&m);
     find_seed_ids(&m);
+    if (q->kg->prop_index) find_spans(&m);
     for (size_t r = 0; r < n && !m.stop && !cy_failed(); r++) {
         m.found = 0;
         match_level(&m, 0, &rows[r]);

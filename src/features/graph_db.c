@@ -281,6 +281,7 @@ int gdb_label_index_borrow(GV_GraphDB *g, const char *label, uint64_t *ids, size
     if (!e || e->count > 0) return -1;
     e->ids = ids;
     e->count = count;
+    e->scattered = 1;
     return 0;
 }
 
@@ -289,6 +290,7 @@ int gdb_label_index_add(GV_GraphDB *g, const char *label, uint64_t node_id)
     LabelEntry *e = obtain_label_entry(g, label);
     if (!e || gv_array_reserve(&e->ids, sizeof(*e->ids), e->count, &e->cap) != 0) return -1;
     gdb_ids_added(e->at, node_id, e->count);
+    e->scattered |= e->count > 0 && e->ids[e->count - 1] > node_id;
     e->ids[e->count++] = node_id;
     return 0;
 }
@@ -305,12 +307,19 @@ void gdb_ids_slots_free(GV_GdbIdSlots **at)
     *at = NULL;
 }
 
+/** @brief Fill the slots of the @p count ids at @p ids; 0 or -1. */
+static int ids_slots_fill(GV_GdbIdSlots *s, const uint64_t *ids, size_t count)
+{
+    if (gv_id_map_reserve(&s->map, count) != 0) return -1;
+    for (size_t i = count; i-- > 0;) (void)gv_id_map_put(&s->map, ids[i], i);
+    return 0;
+}
+
 int gdb_ids_remove(uint64_t *ids, size_t *count, GV_GdbIdSlots **at, uint64_t id)
 {
     if (!*at && *count > IDS_SCAN_MAX) *at = (GV_GdbIdSlots *)gv_calloc(1, sizeof(**at));
     GV_GdbIdSlots *s = *at;
-    if (s && !s->map.cap && s->scanned / IDS_FILL_COST > *count && gv_id_map_reserve(&s->map, *count) == 0)
-        for (size_t i = *count; i-- > 0;) (void)gv_id_map_put(&s->map, ids[i], i);
+    if (s && !s->map.cap && s->scanned / IDS_FILL_COST > *count) (void)ids_slots_fill(s, ids, *count);
     size_t i = s ? gv_id_map_get(&s->map, id) : GV_ID_MAP_NONE;
     if (i >= *count || ids[i] != id) {
         for (i = 0; i < *count && ids[i] != id;) i++;
@@ -327,8 +336,38 @@ int gdb_ids_remove(uint64_t *ids, size_t *count, GV_GdbIdSlots **at, uint64_t id
 static void label_index_remove(GV_GraphDB *g, const char *label, uint64_t node_id)
 {
     LabelEntry *e = find_label_entry(g, label);
-    if (!e) return;
+    if (!e || e->count == 0) return;
+    e->scattered |= e->ids[e->count - 1] != node_id;
     (void)gdb_ids_remove(e->ids, &e->count, &e->at, node_id);
+}
+
+/** @brief Place of node @p id among all nodes: its bucket, then its turn there. */
+static uint64_t bucket_place(const GV_GraphDB *g, uint64_t id)
+{
+    size_t b = hash_u64(id, g->node_bucket_count);
+    uint64_t turn = 0;
+    const NodeEntry *e = g->node_buckets[b];
+    for (; e && e->node.node_id != id; e = e->next) turn++;
+    return e ? (uint64_t)b << 24 | turn : UINT64_MAX;
+}
+
+int gdb_places(const GV_GraphDB *g, const char *label, const uint64_t *ids, size_t n, uint64_t *places)
+{
+    LabelEntry *e = label ? find_label_entry(g, label) : NULL;
+    if (label && e && e->scattered) {
+        pthread_mutex_t *mu = (pthread_mutex_t *)(uintptr_t)&g->pr_mu;
+        pthread_mutex_lock(mu);
+        if (!e->at) e->at = (GV_GdbIdSlots *)gv_calloc(1, sizeof(*e->at));
+        int rc = e->at && (e->at->map.cap || ids_slots_fill(e->at, e->ids, e->count) == 0) ? 0 : -1;
+        pthread_mutex_unlock(mu);
+        if (rc != 0) return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!label) places[i] = bucket_place(g, ids[i]);
+        else if (!e) places[i] = UINT64_MAX;
+        else places[i] = e->scattered ? (uint64_t)gv_id_map_get(&e->at->map, ids[i]) : ids[i];
+    }
+    return 0;
 }
 
 const uint64_t *gdb_label_ids(const GV_GraphDB *g, const char *label, size_t *count)

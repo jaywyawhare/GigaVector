@@ -60,7 +60,8 @@ typedef struct LabelEntry {
     uint64_t *ids;
     size_t count;
     size_t cap;
-    GV_GdbIdSlots *at;            /**< Slots of ids, NULL until one is removed from a long list. */
+    GV_GdbIdSlots *at;            /**< Slots of ids, NULL until one is removed from a long list or its place is asked for. */
+    int scattered;                /**< ids may be out of ascending order. */
     struct LabelEntry *next;
 } LabelEntry;
 
@@ -69,6 +70,12 @@ int gdb_ids_remove(uint64_t *ids, size_t *count, GV_GdbIdSlots **at, uint64_t id
 /** Note that @p id was put at @p slot of the list of @p at. */
 void gdb_ids_added(GV_GdbIdSlots *at, uint64_t id, size_t slot);
 void gdb_ids_slots_free(GV_GdbIdSlots **at);
+
+/**
+ * Numbers that sort the @p n nodes @p ids as they are listed under @p label, or for NULL among all nodes, into @p places;
+ * UINT64_MAX for one not listed. 0, or -1 without memory. The read lock held; not for a graph over a mapped base.
+ */
+int gdb_places(const GV_GraphDB *g, const char *label, const uint64_t *ids, size_t n, uint64_t *places);
 
 struct GV_GdbBase;
 
@@ -141,7 +148,7 @@ struct GV_GraphDB {
     char  **prop_index_keys;
     size_t  prop_index_nkeys;
 
-    pthread_mutex_t pr_mu;          /**< Guards the PageRank cache below. */
+    pthread_mutex_t pr_mu;          /**< Guards the PageRank cache below, and label slots filled by a reader. */
     uint64_t  pr_version;           /**< mutation_count the cached scores were computed at. */
     size_t    pr_iterations;
     float     pr_damping;

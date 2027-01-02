@@ -509,6 +509,80 @@ static int test_remove_keeps_probe_chains(void)
     return 0;
 }
 
+/** @brief Values of every type, many of them equal, with the odd ends of numbers. */
+static GV_PropValue any_value(uint64_t r)
+{
+    static const double odd[] = {NAN, INFINITY, -INFINITY, 0.0, -0.0, 1e300, 5e-324, 0.5};
+    static const int64_t far[] = {INT64_MIN, INT64_MAX, INT64_MAX - 1, (1LL << 53) + 1, 1LL << 53, 0};
+    char text[32];
+    switch (r % 9) {
+    case 0: return gv_prop_float64(odd[r / 9 % 8]);
+    case 1: return gv_prop_int64(far[r / 9 % 6]);
+    case 2: return gv_prop_bool((int)(r / 9 % 2));
+    case 3: return gv_prop_float64((double)(r / 9 % 900) / 4 - 50);
+    case 4: case 5:
+        snprintf(text, sizeof(text), r % 9 == 4 ? "%d" : "same start %d", (int)(r / 9 % 400));
+        return gv_prop_string(text);
+    default: return gv_prop_int64((int64_t)(r / 9 % 1200) - 300);
+    }
+}
+
+/** @brief Ranges hold what a look at every live value finds, in value order, through additions, removals, save and load. */
+static int test_range_follows_changes(void)
+{
+    enum { MOST = 4000 };
+    static GV_PropValue have[MOST];
+    static unsigned char live[MOST];
+    static uint64_t out[MOST], want_sum;
+    GV_GraphPropIndex *idx = graph_prop_index_create();
+    uint64_t rng = 5;
+    for (int step = 0; step < 12000; step++) {
+        uint64_t r = gv_test_xorshift64(&rng) >> 8, at = r % MOST;
+        int shrink = step / 3000 % 2;
+        if (live[at] && (shrink || r / MOST % 3 == 0)) {
+            ASSERT(graph_prop_index_remove_node(idx, "k", have[at], at + 1) == 0, "remove");
+            gv_prop_free(&have[at]);
+            live[at] = 0;
+        } else if (!live[at] && (!shrink || r / MOST % 5 == 0)) {
+            have[at] = any_value(r / MOST);
+            ASSERT(graph_prop_index_add_node(idx, "k", have[at], at + 1) == 0, "add");
+            live[at] = 1;
+        }
+        if (step % 4000 == 3999) {
+            FILE *f = tmpfile();
+            GV_GraphPropIndex *copy = NULL;
+            ASSERT(f && graph_prop_index_save(idx, f) == 0 && fseek(f, 0, SEEK_SET) == 0 && graph_prop_index_load(&copy, f) == 0, "save and load");
+            fclose(f);
+            graph_prop_index_destroy(idx);
+            idx = copy;
+        }
+        if (step % 20) continue;
+        GV_PropValue lo = any_value(r / 7), hi = step % 40 ? any_value(r / 11) : gv_prop_null();
+        size_t want = 0;
+        want_sum = 0;
+        for (int i = 0; i < MOST; i++)
+            if (live[i] && gv_prop_compare(have[i], lo) >= 0 && (hi.type == GV_PROP_NULL || gv_prop_compare(have[i], hi) <= 0)) {
+                want++;
+                want_sum += (uint64_t)i + 1;
+            }
+        int n = graph_prop_index_find_range(idx, "k", lo, hi, out, MOST);
+        ASSERT(n == (int)want && graph_prop_index_range_nodes(idx, "k", lo, hi, NULL, MOST) == (long)want, "range size");
+        for (int i = 0; i < n; i++) {
+            want_sum -= out[i];
+            ASSERT(live[out[i] - 1] && (i == 0 || gv_prop_compare(have[out[i - 1] - 1], have[out[i] - 1]) <= 0), "value order");
+        }
+        ASSERT(want_sum == 0, "range members");
+        uint64_t few[3];
+        int cut = graph_prop_index_find_range(idx, "k", lo, hi, few, 3);
+        ASSERT(cut == (n < 3 ? n : 3) && memcmp(few, out, (size_t)cut * sizeof(*few)) == 0, "start of a range");
+        gv_prop_free(&lo);
+        gv_prop_free(&hi);
+    }
+    for (int i = 0; i < MOST; i++) if (live[i]) gv_prop_free(&have[i]);
+    graph_prop_index_destroy(idx);
+    return 0;
+}
+
 int main(void)
 {
     TestEntry tests[] = {
@@ -525,6 +599,7 @@ int main(void)
         {"edge index",         test_edge_index},
         {"persistence",        test_persistence},
         {"stress",             test_stress},
+        {"range follows changes", test_range_follows_changes},
         {"load hardening",     test_load_hardening},
         {"remove keeps chains", test_remove_keeps_probe_chains},
     };

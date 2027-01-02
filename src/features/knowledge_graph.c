@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include <limits.h>
 #include "features/knowledge_graph_internal.h"
+#include "features/cypher_internal.h"
 
 uint64_t kg_hash_string(const char *str) {
     return gv_hash_bytes(str, strlen(str));
@@ -317,10 +318,10 @@ static void kg_pidx_update(GV_KnowledgeGraph *kg, uint64_t id, const char *key,
     if (!slot) return;
     char *str = gv_prop_to_string(val);
     if (!str) {
-        kg->prop_index_odd[slot - 1] = 1;
+        kg->prop_index_odd[slot - 1] = 2;
         return;
     }
-    if (add && kg_number_is_odd(str)) kg->prop_index_odd[slot - 1] = 1;
+    if (add && kg_number_is_odd(str)) kg->prop_index_odd[slot - 1] |= 1;
     if (add) graph_prop_index_add_node(kg->prop_index, key, kg_pidx_view(str), id);
     else graph_prop_index_remove_node(kg->prop_index, key, kg_pidx_view(str), id);
     gv_free(str);
@@ -336,7 +337,10 @@ static void kg_pidx_entity(GV_KnowledgeGraph *kg, const GV_GraphNode *n, int add
 int kg_create_prop_index_locked(GV_KnowledgeGraph *kg, const char *key) {
     if (!kg || !key || !*key) return -1;
     if (kg_pidx_key_indexed(kg, key)) return 0;
-    if (!kg->prop_index && !(kg->prop_index = graph_prop_index_create())) return -1;
+    if (!kg->prop_index) {
+        if (!(kg->prop_index = graph_prop_index_create())) return -1;
+        graph_prop_index_order_numbers(kg->prop_index, cy_is_num);
+    }
     char **nk = (char **)gv_realloc(kg->prop_index_keys,
                                     (kg->prop_index_nkeys + 1) * sizeof(char *));
     if (!nk) return -1;
@@ -408,6 +412,14 @@ size_t kg_find_entities_by_prop_locked(const GV_KnowledgeGraph *kg, const char *
     int n = graph_prop_index_find_exact(kg->prop_index, key, kg_pidx_view(value),
                                         out_ids, max_count);
     return n < 0 ? 0 : (size_t)n;
+}
+
+long kg_prop_range_locked(const GV_KnowledgeGraph *kg, const char *key, const char *lo, const char *hi,
+                          uint64_t *out_ids, size_t max_count) {
+    size_t slot = kg && strcmp(key, KG_NAME_KEY) != 0 ? kg_pidx_key_indexed(kg, key) : 0;
+    if (!slot || (kg->prop_index_odd[slot - 1] & 2)) return -1;
+    return graph_prop_index_range_nodes(kg->prop_index, key, lo ? kg_pidx_view(lo) : gv_prop_null(),
+                                        hi ? kg_pidx_view(hi) : gv_prop_null(), out_ids, max_count);
 }
 
 void kg_on_node_free(void *ctx, GV_GraphNode *node, void *ext) {
