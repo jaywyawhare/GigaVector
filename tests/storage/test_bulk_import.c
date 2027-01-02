@@ -62,8 +62,35 @@ static void test_jsonl_values(void) {
     remove(out);
 }
 
+/** @brief Rows, refusals and repeated ids count the same when a file spans several insert chunks. */
+static void test_long_files(void) {
+    char path[2][512];
+    gv_test_make_temp_path(path[0], sizeof(path[0]), "gv_imp_long", ".csv");
+    gv_test_make_temp_path(path[1], sizeof(path[1]), "gv_imp_long", ".jsonl");
+    for (int json = 0; json < 2; json++) {
+        FILE *f = fopen(path[json], "w");
+        for (int i = 0; i < 1000; i++) {
+            if (i % 100 == 50) fputs(json ? "{\"vector\":[1]}\n" : "bad,1\n", f);
+            else fprintf(f, json ? "{\"id\":\"r%d\",\"vector\":[%d,1],\"metadata\":{\"n\":%d}}\n" : "r%d,%d,1\n", i % 300, i, i);
+        }
+        fclose(f);
+        GV_Database *db = db_open(NULL, 2, GV_INDEX_TYPE_HNSW);
+        GV_ImportReport r = {0, 0, 0};
+        int rc = json ? db_import_jsonl(db, path[json], &r) : db_import_csv(db, path[json], ',', 0, 0, &r);
+        ASSERT(rc == 0 && r.imported == 990 && r.errors == 10, "counts across chunks");
+        ASSERT(database_live_count(db) == 297, "one live row per id");
+        float v[2];
+        size_t at = 0;
+        ASSERT(db_get_by_id(db, "r7", v, 2, NULL, &at) == 0 && v[0] == 907.0f, "the last row of an id wins");
+        if (json) ASSERT(meta_is(db, at, "n", "907"), "with its metadata");
+        db_close(db);
+        remove(path[json]);
+    }
+}
+
 int main(void) {
     test_jsonl_values();
+    test_long_files();
     const size_t D = 4;
     GV_Database *db = db_open(NULL, D, GV_INDEX_TYPE_HNSW);
     ASSERT(db != NULL, "open db");
