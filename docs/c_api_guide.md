@@ -209,6 +209,9 @@ db_set_wal_sync_period_ms(db, 0);  /* back to per-write durability (the default)
 At 1M x 768 on a laptop NVMe, a durable single insert takes about 2.8 ms; with a 5 ms period it
 takes about 0.01 ms.
 
+On macOS each of these syncs uses `F_FULLFSYNC`, because `fsync` there leaves the data in the cache of the
+drive. It takes a few milliseconds. File systems without `F_FULLFSYNC`, such as some network shares, get `fsync`.
+
 ### Updating and Deleting
 
 ```c

@@ -9,6 +9,13 @@ commit-level history before it, see `git log`.
 
 ## [Unreleased]
 
+### Durability on macOS
+
+- Every sync of logs, snapshots, postings and directories now uses `F_FULLFSYNC` on macOS, so acknowledged writes
+  survive a power loss there too. `fsync` left them in the cache of the drive. Synced writes take longer on macOS:
+  batch rows, write from several threads or set `db_set_wal_sync_period_ms` where that matters. File systems that do
+  not support `F_FULLFSYNC` still get `fsync`.
+
 ### Speed
 
 - The IVF indexes choose their number of lists at training when `nlist` is 0, which is now the default: 4 * sqrt(training
