@@ -602,8 +602,8 @@ int db_set_wal(GV_Database *db, const char *wal_path) {
     }
     pthread_mutex_unlock(&db->wal_mutex);
     pthread_rwlock_unlock(&db->rwlock);
-    wal_close(old);
     pthread_mutex_unlock(&db->maint_mutex);
+    wal_close(old);
     return rc;
 }
 

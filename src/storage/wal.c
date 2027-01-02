@@ -63,7 +63,7 @@ typedef struct WalAck {
 } WalAck;
 
 struct GV_WAL {
-    size_t users;           /**< Open handle plus the GV_WalOwed that name this log; atomic. */
+    size_t users;           /**< Open handle, flusher and each GV_WalOwed that names this log; atomic. */
     FILE *file;
     char *path;
     size_t dimension;
@@ -112,6 +112,8 @@ struct GV_WAL {
 };
 
 static int wal_put_header_u64(FILE *f, uint32_t version, uint64_t at, uint64_t v);
+static void wal_index_drop_locked(GV_WAL *wal);
+static void wal_sealed_drop_locked(GV_WAL *wal);
 
 static pthread_mutex_t g_wal_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static GV_WAL *g_wal_registry = NULL;
@@ -147,6 +149,21 @@ static uint64_t wal_seq(GV_WAL *wal) {
     uint64_t s = wal->wseq;
     pthread_mutex_unlock(&wal->index_lock);
     return s;
+}
+
+/** @brief Drop one use of @p wal; the last one frees it. */
+static void wal_release(GV_WAL *wal) {
+    if (__atomic_sub_fetch(&wal->users, 1, __ATOMIC_ACQ_REL) != 0) return;
+    pthread_cond_destroy(&wal->flush_cond);
+    pthread_cond_destroy(&wal->gc_cond[0]);
+    pthread_cond_destroy(&wal->gc_cond[1]);
+    pthread_mutex_destroy(&wal->gc_lock);
+    pthread_rwlock_destroy(&wal->sync_lock);
+    wal_index_drop_locked(wal);
+    wal_sealed_drop_locked(wal);
+    pthread_mutex_destroy(&wal->index_lock);
+    gv_free(wal->path);
+    gv_free(wal);
 }
 
 /** @brief Wake every thread waiting for durability; gc_lock held. */
@@ -296,24 +313,35 @@ static void *wal_flusher_run(void *arg) {
         pthread_mutex_lock(&wal->gc_lock);
     }
     pthread_mutex_unlock(&wal->gc_lock);
+    wal_release(wal);
     return NULL;
 }
 
 /** @brief Start the flusher unless it runs; gc_lock held. 0 or -1. */
 static int wal_flusher_start(GV_WAL *wal) {
     if (wal->flusher_on) return 0;
-    if (wal->closed || pthread_create(&wal->flusher, NULL, wal_flusher_run, wal) != 0) return -1;
+    if (wal->closed) return -1;
+    __atomic_add_fetch(&wal->users, 1, __ATOMIC_RELAXED);
+    if (pthread_create(&wal->flusher, NULL, wal_flusher_run, wal) != 0) {
+        __atomic_sub_fetch(&wal->users, 1, __ATOMIC_RELAXED);
+        return -1;
+    }
     wal->flusher_on = 1;
     return 0;
 }
 
-/** @brief Stop and join the flusher, if running, after it told every waiting caller. */
+/** @brief Stop and join the flusher, if running, after it told every waiting caller; called from it, it ends by itself. */
 static void wal_flusher_stop(GV_WAL *wal) {
     pthread_mutex_lock(&wal->gc_lock);
     int on = wal->flusher_on;
     wal->flusher_stop = 1;
     pthread_cond_broadcast(&wal->flush_cond);
+    int self = on && pthread_equal(wal->flusher, pthread_self());
     pthread_mutex_unlock(&wal->gc_lock);
+    if (self) {
+        pthread_detach(wal->flusher);
+        return;
+    }
     if (on) pthread_join(wal->flusher, NULL);
     pthread_mutex_lock(&wal->gc_lock);
     wal->flusher_on = 0;
@@ -922,21 +950,6 @@ int wal_append_sparse_meta_deferred(GV_WAL *wal, uint64_t slot, const char *cons
 int wal_fsync_deferred(GV_WAL *wal) {
     if (wal == NULL) return -1;
     return wal_sync_upto(wal, wal_seq(wal));
-}
-
-/** @brief Drop one use of @p wal; the last one frees it. */
-static void wal_release(GV_WAL *wal) {
-    if (__atomic_sub_fetch(&wal->users, 1, __ATOMIC_ACQ_REL) != 0) return;
-    pthread_cond_destroy(&wal->flush_cond);
-    pthread_cond_destroy(&wal->gc_cond[0]);
-    pthread_cond_destroy(&wal->gc_cond[1]);
-    pthread_mutex_destroy(&wal->gc_lock);
-    pthread_rwlock_destroy(&wal->sync_lock);
-    wal_index_drop_locked(wal);
-    wal_sealed_drop_locked(wal);
-    pthread_mutex_destroy(&wal->index_lock);
-    gv_free(wal->path);
-    gv_free(wal);
 }
 
 void wal_owe(GV_WalOwed *owed, GV_WAL *wal) {

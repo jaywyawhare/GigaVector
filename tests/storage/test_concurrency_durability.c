@@ -523,6 +523,51 @@ static int test_servers_do_not_block_on_the_log(void) {
     return 0;
 }
 
+static int say(int fd, const char *line, const char *body) {
+    char m[512];
+    int n = snprintf(m, sizeof(m), "%s HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n%s", line, strlen(body), body);
+    return send(fd, m, (size_t)n, 0) == n;
+}
+
+/** @brief A collection dropped while its write waits for the disk stays open until that write is answered. */
+static int test_dropped_collection_outlives_its_writes(void) {
+    char dir[256], path[256];
+    ASSERT(gv_test_make_temp_path(dir, sizeof(dir), "gv_coll", "") == 0, "path");
+    GV_Database *db = open_logged(path, sizeof(path), GV_INDEX_TYPE_FLAT);
+    GV_ServerConfig sc;
+    server_config_init(&sc);
+    sc.port = (uint16_t)(20002 + getpid() % 20000);
+    sc.bind_address = "127.0.0.1";
+    sc.thread_pool_size = 1;
+    sc.allow_unauthenticated = 1;
+    sc.enable_logging = 0;
+    GV_Server *http = server_create(db, &sc);
+    GV_ServerCollections cc = {.dir = dir, .max_open = 2};
+    ASSERT(db != NULL && http != NULL && server_set_collections(http, &cc) == 0, "create");
+    if (server_start(http) == GV_SERVER_OK) {
+        for (int round = 0; round < 3; round++) {
+            int w = dial(sc.port), d = dial(sc.port);
+            ASSERT(w >= 0 && d >= 0 && say(d, "PUT /collections/c", "{\"dimension\":4,\"index\":\"flat\"}") &&
+                   hear_answer(d, 1) == 1, "make the collection");
+            disk_set(1, round == 2, 0);
+            ASSERT(say(w, "POST /collections/c/vectors", "{\"data\":[1,2,3,4]}"), "send");
+            disk_wait_held();
+            ASSERT(say(d, "DELETE /collections/c", "") && hear_answer(d, 1) == 1, "drop it meanwhile");
+            disk_set(0, round == 2, 0);
+            ASSERT(hear_answer(w, 1) == (round != 2), "the write is still answered");
+            disk_set(0, 0, 0);
+            close(w);
+            close(d);
+            nap_ms(50);
+        }
+        ASSERT(server_stop(http) == GV_SERVER_OK, "stop");
+    }
+    server_destroy(http);
+    close_logged(db, path);
+    rmdir(dir);
+    return 0;
+}
+
 #define CRASH_THREADS 8
 #define CRASH_ROWS 4000
 
@@ -597,7 +642,8 @@ int main(void) {
     if (test_log_switched_under_writers() != 0) return 1;
 #ifdef __linux__
     if (test_log_outlives_its_flush() != 0 || test_commits_share_flushes() != 0 || test_refused_flush() != 0 ||
-        test_servers_do_not_block_on_the_log() != 0 || test_killed_writers_lose_nothing() != 0) return 1;
+        test_servers_do_not_block_on_the_log() != 0 ||
+        test_dropped_collection_outlives_its_writes() != 0 || test_killed_writers_lose_nothing() != 0) return 1;
 #endif
     if (test_concurrent_durability() != 0) {
         printf("\nCONCURRENCY/DURABILITY TEST FAILED\n");

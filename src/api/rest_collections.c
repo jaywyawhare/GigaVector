@@ -10,6 +10,7 @@
 #include "api/api_policy.h"
 #include "core/log.h"
 #include "core/memory.h"
+#include "storage/db_internal.h"
 
 /** @brief Read the optional "index" name; -1 when unknown or sparse. */
 static int collection_index(const GV_JsonValue *body, GV_IndexType *out) {
@@ -156,13 +157,31 @@ GV_HttpResponse *rest_handle_collection_drop(const GV_HandlerContext *ctx, const
     return rest_success_with("dropped", gv_json_string(request->param));
 }
 
+/** Keeps a collection open until the log batch of the request is settled. */
+typedef struct {
+    DbOnSettled on;
+    GV_Collection *col;
+} HeldCollection;
+
+static void held_collection_release(DbOnSettled *self, int durable) {
+    (void)durable;
+    collection_release(((HeldCollection *)self)->col);
+    gv_free(self);
+}
+
 GV_HttpResponse *rest_with_collection(const GV_HandlerContext *ctx, const GV_HttpRequest *request,
                                       const char *name, GV_RestFn fn) {
     if (!ctx->collections) return collections_off();
     GV_Collection *col = NULL;
+    HeldCollection *held = NULL;
+    if (db_wal_batch_active() && (held = (HeldCollection *)gv_alloc(sizeof(*held))) == NULL)
+        return rest_response_error(GV_HTTP_500_INTERNAL_ERROR, "out_of_memory", "Memory allocation failed");
     gv_last_error_clear();
     GV_CollectionStatus rc = collections_acquire(ctx->collections, name, &col);
-    if (rc != GV_COLLECTION_OK) return collection_failed(ctx, request, name, rc);
+    if (rc != GV_COLLECTION_OK) {
+        gv_free(held);
+        return collection_failed(ctx, request, name, rc);
+    }
     GV_HandlerContext inner = *ctx;
     inner.db = collection_db(col);
     inner.held = col;
@@ -170,7 +189,12 @@ GV_HttpResponse *rest_with_collection(const GV_HandlerContext *ctx, const GV_Htt
     inner.kg = NULL;
     inner.graph = NULL;
     GV_HttpResponse *resp = fn(&inner, request);
-    collection_release(col);
+    if (held == NULL) {
+        collection_release(col);
+    } else {
+        *held = (HeldCollection){ { NULL, held_collection_release }, col };
+        db_on_settled(&held->on);
+    }
     /* cppcheck-suppress returnDanglingLifetime */
     return resp;
 }

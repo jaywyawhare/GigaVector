@@ -257,3 +257,133 @@ module wal_group_commit {
       .then(replay)
       .expect(replayed.length() == 0 and acked.size() == 3)
 }
+
+/// Shared flushes: `wal_sync_upto` in wal.c. One fdatasync runs at a time. A
+/// writer it covers sleeps on the condition of this round, any other writer on
+/// that of the next one, of which a single sleeper is woken to lead.
+module wal_shared_flush {
+  val WRITERS: Set[int] = Set(1, 2, 3)
+  val MAX_APPENDS: int = 5
+  val OPEN: int = 1000
+
+  var appended: int             // wal->wseq
+  var durable: int              // wal->dseq
+  var onDisk: int               // what fdatasync has really made durable
+  var busy: bool                // wal->gc_busy
+  var covers: int               // wal->covers; OPEN until the leader has read wseq
+  var round: int                // wal->round
+  var failed: bool              // wal->failed
+  // "idle", "run" (awake, about to look), "sleep", "lead", "flush", "acked", "lost"
+  var pc: int -> str
+  var target: int -> int
+  var cond: int -> int          // parity of the condition a sleeper waits on
+
+  action init = all {
+    appended' = 0, durable' = 0, onDisk' = 0, busy' = false, covers' = 0,
+    round' = 0, failed' = false,
+    pc' = WRITERS.mapBy(_ => "idle"),
+    target' = WRITERS.mapBy(_ => 0),
+    cond' = WRITERS.mapBy(_ => 0),
+  }
+
+  /// A writer appends under the database lock and keeps its sequence number.
+  action logRecord(w: int): bool = all {
+    Set("idle", "acked").contains(pc.get(w)), not(failed), appended < MAX_APPENDS,
+    appended' = appended + 1,
+    target' = target.set(w, appended + 1),
+    pc' = pc.set(w, "run"),
+    durable' = durable, onDisk' = onDisk, busy' = busy, covers' = covers,
+    round' = round, failed' = failed, cond' = cond,
+  }
+
+  /// One turn of the loop under gc_lock: done, lost, sleep or lead.
+  action look(w: int): bool = all {
+    pc.get(w) == "run",
+    val turn = if (durable >= target.get(w)) "acked"
+               else if (failed) "lost"
+               else if (busy) "sleep"
+               else "lead"
+    all {
+      pc' = pc.set(w, turn),
+      busy' = (busy or turn == "lead"),
+      covers' = if (turn == "lead") OPEN else covers,
+      cond' = if (turn == "sleep")
+                cond.set(w, (round + (if (target.get(w) > covers) 1 else 0)) % 2)
+              else cond,
+    },
+    appended' = appended, durable' = durable, onDisk' = onDisk, round' = round,
+    failed' = failed, target' = target,
+  }
+
+  /// The leader reads how far the log reaches, then calls fdatasync.
+  action startFlush(w: int): bool = all {
+    pc.get(w) == "lead",
+    covers' = appended,
+    pc' = pc.set(w, "flush"),
+    appended' = appended, durable' = durable, onDisk' = onDisk, busy' = busy,
+    round' = round, failed' = failed, target' = target, cond' = cond,
+  }
+
+  /// fdatasync returned: wake its group and one writer of the next, or everyone
+  /// after an error.
+  action endFlush(w: int, ok: bool): bool = {
+    val nextGroup = WRITERS.filter(x => pc.get(x) == "sleep" and cond.get(x) != round % 2)
+    nondet lead = (if (nextGroup == Set()) Set(0) else nextGroup).oneOf()
+    all {
+      pc.get(w) == "flush",
+      durable' = if (ok) covers else durable,
+      onDisk' = if (ok) covers else onDisk,
+      failed' = not(ok),
+      busy' = false,
+      round' = round + 1,
+      pc' = WRITERS.mapBy(x =>
+        if (x == w) "run"
+        else if (pc.get(x) == "sleep" and
+                 (not(ok) or cond.get(x) == round % 2 or x == lead)) "run"
+        else pc.get(x)),
+      appended' = appended, covers' = covers, target' = target, cond' = cond,
+    }
+  }
+
+  /// Nothing is left to do.
+  action finished = all {
+    WRITERS.forall(w => Set("idle", "acked", "lost").contains(pc.get(w))),
+    appended' = appended, durable' = durable, onDisk' = onDisk, busy' = busy,
+    covers' = covers, round' = round, failed' = failed, pc' = pc,
+    target' = target, cond' = cond,
+  }
+
+  action step = {
+    nondet w = WRITERS.oneOf()
+    nondet ok = Set(true, true, true, false).oneOf()
+    any { logRecord(w), look(w), startFlush(w), endFlush(w, ok), finished }
+  }
+
+  /// A writer hears success only when its record is on disk.
+  val ackedIsDurable: bool =
+    WRITERS.forall(w => pc.get(w) == "acked" implies target.get(w) <= onDisk)
+
+  /// One flush at a time.
+  val oneLeader: bool =
+    WRITERS.filter(w => Set("lead", "flush").contains(pc.get(w))).size() == (if (busy) 1 else 0)
+
+  /// No writer sleeps unless another is flushing or is awake and will look.
+  val noLostWakeup: bool =
+    WRITERS.exists(w => pc.get(w) == "sleep") implies
+      WRITERS.exists(w => Set("run", "lead", "flush").contains(pc.get(w)))
+
+  /// Whoever sleeps through a flush that covers it is woken by its end.
+  val coveredWakesNow: bool =
+    WRITERS.forall(w =>
+      (pc.get(w) == "sleep" and durable >= target.get(w)) implies false)
+
+  val safety: bool = and { ackedIsDurable, oneLeader, noLostWakeup, coveredWakesNow }
+
+  /// Writers 2 and 3 append during the flush of writer 1 and share the next one.
+  run nextGroupSharesOneFlushTest =
+    init
+      .then(logRecord(1)).then(look(1)).then(startFlush(1))
+      .then(logRecord(2)).then(look(2)).then(logRecord(3)).then(look(3))
+      .then(endFlush(1, true))
+      .expect(WRITERS.filter(w => pc.get(w) == "run").size() == 2)
+}

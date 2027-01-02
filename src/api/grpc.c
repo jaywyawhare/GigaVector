@@ -1326,6 +1326,7 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
         if (rc == 1) return;
         pthread_mutex_lock(&server->queue_mutex);
         server->unsettled--;
+        if (server->workers_stop) pthread_cond_broadcast(&server->queue_cond);
         pthread_mutex_unlock(&server->queue_mutex);
         c->lost = rc != 0;
     } else {

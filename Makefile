@@ -613,6 +613,7 @@ QUINT_TEST_MODULES := \
   specs/quint/consistency.qnt:consistency \
   specs/quint/wal_recovery.qnt:wal_recovery \
   specs/quint/wal_recovery.qnt:wal_group_commit \
+  specs/quint/wal_recovery.qnt:wal_shared_flush \
   specs/quint/vlog_gc.qnt:vlog_gc \
   specs/quint/quota.qnt:quota \
   specs/quint/ttl.qnt:ttl \
@@ -728,6 +729,7 @@ QUINT_WITNESSES := \
   'specs/quint/mvcc.qnt:mvcc:versions.size() > 1' \
   'specs/quint/consistency.qnt:consistency:leaderPos > 1' \
   'specs/quint/wal_recovery.qnt:wal_recovery:durable.length() > 1' \
+  'specs/quint/wal_recovery.qnt:wal_shared_flush:round > 1' \
   'specs/quint/vlog_gc.qnt:vlog_gc:log.length() > 1' \
   'specs/quint/quota.qnt:quota:currentVectors > 0' \
   'specs/quint/ttl.qnt:ttl:pendingDelete.size() > 0' \
