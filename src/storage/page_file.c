@@ -597,13 +597,19 @@ void gv_pf_schedule(GV_PageFile *pf, uint32_t id, const GV_PfRegion *rg, int pin
 
 #if PF_HAVE_MMAP
 /** @brief Fault in part of scheduled work @p w while its region is still mapped. */
-static void pf_populate(PfBackground *bg, PfWork *w, uint64_t at, uint64_t n) {
+static void pf_populate(const GV_PageFile *pf, PfBackground *bg, const PfWork *w, uint64_t at, uint64_t n) {
     pthread_mutex_lock(&bg->mu);
 #if defined(MADV_POPULATE_WRITE) && defined(MADV_POPULATE_READ)
     if (w->addr != NULL) (void)madvise(w->addr + at, (size_t)n, w->pin ? MADV_POPULATE_WRITE : MADV_POPULATE_READ);
+#elif defined(__APPLE__)
+    /* MADV_WILLNEED copies a writable private mapping into private memory here, so only pinned work may use it. */
+    struct radvisory ra = {.ra_offset = (off_t)(w->off + at), .ra_count = (int)n};
+    if (w->addr != NULL && w->pin) (void)madvise(w->addr + at, (size_t)n, MADV_WILLNEED);
+    else if (w->addr != NULL) (void)fcntl(pf->fd, F_RDADVISE, &ra);
 #else
     if (w->addr != NULL) (void)madvise(w->addr + at, (size_t)n, MADV_WILLNEED);
 #endif
+    (void)pf;
     pthread_mutex_unlock(&bg->mu);
 }
 
@@ -620,7 +626,7 @@ static void *pf_bg_run(void *arg) {
             uint64_t n = w->len - at < PF_CHUNK ? w->len - at : PF_CHUNK;
             size_t from = (size_t)((w->off + at) / GV_PF_PAGE), to = (size_t)((w->off + at + n - 1) / GV_PF_PAGE) + 1;
             rc = pf_verify_pages(pf, from, to, buf, PF_CHUNK / GV_PF_PAGE, &pf->stop);
-            if (rc == 0) pf_populate(bg, w, at, n);
+            if (rc == 0) pf_populate(pf, bg, w, at, n);
         }
     }
     if (rc == 0) rc = pf_verify_pages(pf, 0, pf->pages, buf, PF_CHUNK / GV_PF_PAGE, &pf->stop);
