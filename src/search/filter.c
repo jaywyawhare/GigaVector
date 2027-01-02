@@ -734,6 +734,21 @@ static int filter_node_list(const GV_FilterNode *node, const GV_MetadataIndex *m
     return 1;
 }
 
+/** @brief Gather the rows whose value is not the one @p node names, or not empty; 1 when done, 0 when @p node asks for something else or every value has to be read, -1 on OOM. */
+static int filter_node_others(const GV_FilterNode *node, const GV_MetadataIndex *mi, GV_IdBits *out) {
+    if (node->op == GV_FILTER_OP_NE && node->is_numeric) {
+        if (metadata_index_nan_values(mi, node->key) > 0) return 0;
+        return metadata_index_range(mi, node->key, -INFINITY, node->numeric_value, 2, out) != 0 ||
+               metadata_index_range(mi, node->key, node->numeric_value, INFINITY, 1, out) != 0 ? -1 : 1;
+    }
+    if (node->op != GV_FILTER_OP_ISNOTNULL && (node->op != GV_FILTER_OP_NE || !node->value)) return 0;
+    const GV_IdBits *present = metadata_index_present(mi, node->key);
+    if (!present) return 0;
+    if (gv_id_bits_or_diff(out, present, NULL) != 0) return -1;
+    gv_id_bits_clear(out, metadata_index_query_bitmap(mi, node->key, node->op == GV_FILTER_OP_NE ? node->value : ""));
+    return 1;
+}
+
 static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_FilterSource *src, int *exact);
 
 /** @brief Rows in the interval of @p c. */
@@ -748,7 +763,7 @@ static size_t filter_node_work(const GV_FilterNode *node, const GV_FilterSource 
     const GV_MetadataIndex *mi = src->mi;
     GV_FilterConj c;
     if (node->type == GV_FILTER_NODE_NOT || (node->type == GV_FILTER_NODE_COMPARISON && node->op == GV_FILTER_OP_ISNULL)) {
-        size_t w = !src->rows ? SIZE_MAX : node->child ? filter_node_work(node->child, src) : metadata_index_key_values(mi, node->key);
+        size_t w = !src->rows ? SIZE_MAX : node->child ? filter_node_work(node->child, src) : metadata_index_present_values(mi, node->key);
         return w == SIZE_MAX ? w : w + src->rows->count / GV_FILTER_LIVE_ROWS_PER_VALUE;
     }
     if (node->type != GV_FILTER_NODE_COMPARISON) {
@@ -759,6 +774,11 @@ static size_t filter_node_work(const GV_FilterNode *node, const GV_FilterSource 
     if (filter_node_interval(node, &c)) return metadata_index_range_values(mi, node->key, c.lo, c.hi, c.open);
     if (node->op == GV_FILTER_OP_IN) return node->n_values;
     if (node->op == GV_FILTER_OP_EQ) return metadata_index_count(mi, node->key, node->value) / 64;
+    if (node->op == GV_FILTER_OP_NE && node->is_numeric && metadata_index_nan_values(mi, node->key) == 0)
+        return metadata_index_range_values(mi, node->key, -INFINITY, node->numeric_value, 2) +
+               metadata_index_range_values(mi, node->key, node->numeric_value, INFINITY, 1);
+    if (node->op == GV_FILTER_OP_ISNOTNULL || (node->op == GV_FILTER_OP_NE && !node->is_numeric))
+        return metadata_index_present_values(mi, node->key);
     return metadata_index_key_values(mi, node->key);
 }
 
@@ -905,6 +925,7 @@ static GV_IdBitmap *filter_node_bitmap(const GV_FilterNode *node, const GV_Filte
         if (filter_node_interval(node, &c)) return filter_conj_range(&c, src);
         GV_IdBits listed = { 0 };
         int in = filter_node_list(node, mi, &listed);
+        if (in == 0) in = filter_node_others(node, mi, &listed);
         if (in != 0) return gv_id_bits_finish(&listed, in > 0);
         GV_FilterBitmapScan scan = { .node = node };
         int rc = metadata_index_foreach_key_parsed(mi, node->key, filter_bitmap_visit, &scan);
