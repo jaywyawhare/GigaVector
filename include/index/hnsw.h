@@ -292,6 +292,7 @@ typedef struct {
     size_t nodes;        /**< Nodes that existed; later ones are left out. */
     size_t entry_point;
     int codes;           /**< Nonzero when every node had an 8-bit code. */
+    size_t sketches;     /**< Nonzero when walks went by sketches: the node count their centre was chosen at. */
     GV_SoANorms norms;   /**< What was known of the row lengths. */
     float norm2;
     uint32_t zero_rows;

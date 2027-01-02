@@ -234,6 +234,7 @@ static size_t lk_install(LkAdopt *a, size_t ep) {
     size_t floor = 0;
     while (floor < ix->count && a->keep[floor]) ++floor;
     ix->link_floor = floor;
+    gv_hnsw_retag(ix);
     gv_hnsw_ep_store(ix, ep);
     return linked;
 }

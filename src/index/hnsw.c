@@ -123,6 +123,7 @@ static void hnsw_scratch_free(GV_HNSWScratch *s) {
     gv_free(s->aux);
     gv_free(s->sqq);
     gv_free(s->pass);
+    gv_free(s->pool);
     memset(s, 0, sizeof(*s));
 }
 
@@ -156,6 +157,16 @@ static int hnsw_scratch_reserve(GV_HNSWScratch *s, size_t nodes, size_t ef) {
         s->cand = nc;
         s->cand_cap = want;
     }
+    return 0;
+}
+
+/** @brief Room in @p s for @p cap candidates of a walk on sketches; 0 or -1. */
+static int hnsw_pool_reserve(GV_HNSWScratch *s, size_t cap) {
+    if (cap <= s->pool_cap) return 0;
+    GV_HNSWSlot *np = (GV_HNSWSlot *)gv_realloc(s->pool, cap * sizeof(GV_HNSWSlot));
+    if (!np) return -1;
+    s->pool = np;
+    s->pool_cap = cap;
     return 0;
 }
 
@@ -547,6 +558,200 @@ static int hnsw_search_layer(const HQuery *hq, GV_HNSWScratch *s, size_t lc,
     }
     *out_n = rn;
     return 0;
+}
+
+#define HNSW_WALK_SLACK 0.75f
+#define HNSW_REFINE_SLACK 2.0f
+#define HNSW_REFINE_STEP 16u
+#define HNSW_AHEAD 2u
+
+/** Candidates of a walk on sketches, nearest estimate first; the first @c ef results among them set the limit. */
+typedef struct {
+    GV_HNSWSlot *slot;
+    size_t n, cap;
+    size_t at;       /**< No unopened candidate lies before this one. */
+    size_t ef, rn;   /**< Results wanted, and held in the scratch heap. */
+    float limit;     /**< Farther candidates are dropped. */
+    float slack;     /**< How far past the last result a candidate is still worth opening. */
+    int cut;         /**< 1 once candidates were dropped for lack of room. */
+} HPool;
+
+/** Nodes waiting for their estimates, whose sketches are on their way to the cache. */
+typedef struct {
+    size_t ids[2 * GV_HNSW_MAX_M];
+    size_t n;
+} HBatch;
+
+/** @brief Sketch of @p node, or NULL when it has none or its snapshot page is damaged. */
+static inline const uint8_t *hnsw_sketch_of(const GV_HNSWIndex *ix, size_t covered, size_t node) {
+    const GV_HNSWSketch *sk = ix->tail;
+    if (node >= covered) return NULL;
+    if (gv_pf_pending(ix->pf) && node < ix->pf_sk_nodes &&
+        gv_pf_touch_slow(ix->pf, ix->pf_sk_off + (uint64_t)node * sk->stride, sk->stride) != 0) return NULL;
+    return gv_hnsw_sketch_code(sk, node);
+}
+
+/** @brief Start of @p node's links, read from its sketch, which is in the cache by then, when it has one. */
+static inline const int32_t *hnsw_links_of(const GV_HNSWIndex *ix, size_t covered, size_t node) {
+    const uint8_t *code = hnsw_sketch_of(ix, covered, node);
+    if (!code) return nb_begin(ix, node, 0);
+    size_t at = (size_t)(gv_hnsw_sketch_terms(ix->tail, code)->tag & ~GV_HNSW_TAG_DELETED);
+    return at <= ix->neighbors_size - 2 * ix->M ? ix->neighbors + at : nb_begin(ix, node, 0);
+}
+
+/** @brief 1 when @p node may be a result; only filters look beyond its sketch @p code. */
+static inline int hq_wanted(const HQuery *hq, size_t node, const uint8_t *code) {
+    if (!code || hq->pass) return hq_eligible(hq, node);
+    return !(gv_hnsw_sketch_terms(hq->index->tail, code)->tag & GV_HNSW_TAG_DELETED) && node != hq->exclude;
+}
+
+/** @brief Put @p node at distance @p d in its place among the candidates and tighten the limit. */
+static void hnsw_pool_add(HPool *p, GV_HNSWPair *res, size_t node, float d, int wanted) {
+    size_t lo = 0, len = p->n;
+    while (len > 0) {
+        size_t half = (len + 1) / 2;
+        lo = p->slot[lo + half - 1].d <= d ? lo + half : lo;
+        len -= half;
+    }
+    if (p->n == p->cap) p->n--;
+    memmove(p->slot + lo + 1, p->slot + lo, (p->n - lo) * sizeof(*p->slot));
+    p->slot[lo] = (GV_HNSWSlot){d, (uint32_t)node};
+    p->n++;
+    if (lo < p->at) p->at = lo;
+    if (wanted) res_push(res, &p->rn, p->ef, node, d);
+    if (p->rn == p->ef) p->limit = res[0].d + p->slack;
+    if (p->n == p->cap && p->slot[p->n - 1].d < p->limit) {
+        p->limit = p->slot[p->n - 1].d;
+        p->cut = 1;
+    }
+    while (p->n > 0 && p->slot[p->n - 1].d > p->limit) p->n--;
+}
+
+/** @brief Estimate the distances of @p b and add the nodes within the limit to the candidates. */
+static void hnsw_pool_take(const HQuery *hq, const GV_HNSWSketchQuery *sq, size_t covered, GV_HNSWPair *res, HPool *p,
+                           const HBatch *b) {
+    const GV_HNSWIndex *ix = hq->index;
+    const uint8_t *code[2 * GV_HNSW_MAX_M], *known[2 * GV_HNSW_MAX_M];
+    float ds[2 * GV_HNSW_MAX_M], own;
+    size_t m = 0;
+    for (size_t i = 0; i < b->n; ++i) {
+        code[i] = hnsw_sketch_of(ix, covered, b->ids[i]);
+        if (code[i]) known[m++] = code[i];
+    }
+    gv_hnsw_sketch_estimates(sq, known, m, ds);
+    *hq->work += m;
+    for (size_t i = 0, j = 0; i < b->n; ++i) {
+        own = code[i] ? ds[j++] : hq_dist(hq, b->ids[i]);
+        if (own < p->limit) hnsw_pool_add(p, res, b->ids[i], own, hq_wanted(hq, b->ids[i], code[i]));
+    }
+}
+
+/** @brief First unopened candidate from slot @p i on, or the pool's length. */
+static inline size_t hnsw_pool_next(const HPool *p, size_t i) {
+    while (i < p->n && (p->slot[i].id & GV_HNSW_OPENED)) ++i;
+    return i;
+}
+
+/** @brief Collect the layer-0 neighbours of @p node that this walk has not seen. */
+static void hnsw_gather_new(const GV_HNSWIndex *ix, GV_HNSWScratch *s, const int32_t *nbs, HBatch *b) {
+    const size_t mx = max_nb_at_level(ix, 0);
+    uint16_t *seen = s->visited;
+    const uint16_t epoch = s->epoch;
+    size_t n = 0;
+    for (size_t i = 0; i < mx; ++i) {
+        int32_t nb = gv_hnsw_nb_load(&nbs[i]);
+        if (nb < 0) break;
+        if ((size_t)nb >= ix->count) continue;
+        b->ids[n] = (size_t)nb;
+        n += seen[nb] != epoch;
+        seen[nb] = epoch;
+    }
+    b->n = n;
+}
+
+/** @brief Start loading the sketches of @p b, and the links of the next candidates to open. */
+static void hnsw_walk_prefetch(const GV_HNSWIndex *ix, size_t covered, const HBatch *b, const HPool *p) {
+    const GV_HNSWSketch *sk = ix->tail;
+    for (size_t i = 0; i < b->n; ++i) {
+        const char *code = (const char *)gv_hnsw_sketch_code(sk, b->ids[i]);
+        for (size_t o = 0; b->ids[i] < covered && o < sk->stride && o < 512; o += 64) __builtin_prefetch(code + o);
+    }
+    for (size_t i = hnsw_pool_next(p, p->at), k = 0; i < p->n && k < HNSW_AHEAD; i = hnsw_pool_next(p, i + 1), ++k) {
+        const char *nbs = (const char *)hnsw_links_of(ix, covered, p->slot[i].id);
+        for (size_t o = 0; o < max_nb_at_level(ix, 0) * sizeof(int32_t); o += 64) __builtin_prefetch(nbs + o);
+    }
+}
+
+/** @brief Measure the candidates on 8-bit codes, nearest estimate first, until no later one can be among the @p keep nearest; leaves those in s->res. */
+static size_t hnsw_refine(const HQuery *hq, GV_HNSWScratch *s, size_t covered, const HPool *p, float slack, size_t keep) {
+    size_t ids[HNSW_REFINE_STEP], rn = 0;
+    float ds[HNSW_REFINE_STEP];
+    for (size_t i = 0; i < p->n && !(rn == keep && p->slot[i].d - slack > s->res[0].d);) {
+        size_t m = 0;
+        for (; i < p->n && m < HNSW_REFINE_STEP; ++i) {
+            size_t node = p->slot[i].id & ~GV_HNSW_OPENED;
+            if (!hq_wanted(hq, node, hnsw_sketch_of(hq->index, covered, node))) continue;
+            hq_prefetch(hq, node);
+            ids[m++] = node;
+        }
+        hq_dist_many(hq, ids, m, ds);
+        for (size_t j = 0; j < m; ++j) res_push(s->res, &rn, keep, ids[j], ds[j]);
+    }
+    return rn;
+}
+
+/**
+ * @brief Best-first search of layer 0 by sketch estimates, leaving the @p keep nearest by 8-bit codes in s->res.
+ *
+ * One node is opened ahead: its neighbours' sketches load while those of the node before are measured.
+ * @return 0, 1 when sketches do not serve this query or too few of the candidates are eligible, -1 on OOM.
+ */
+static int hnsw_search_sketched(const HQuery *hq, GV_HNSWScratch *s, const GV_HNSWPair *seeds, size_t nseeds, size_t ef,
+                                size_t keep, size_t *out_n) {
+    const GV_HNSWIndex *ix = hq->index;
+    if (!hq->sqq || hq->qbin || hq->fkey || (hq->allowed && !hq->pass) || !__atomic_load_n(&ix->tail_all, __ATOMIC_ACQUIRE)) return 1;
+    const size_t covered = __atomic_load_n(&ix->tail->n, __ATOMIC_ACQUIRE);
+    if (covered < ix->count / 2) return 1;
+    size_t cap = (hq->pass ? 8 : 4) * ef + nseeds + 64;
+    if (hnsw_pool_reserve(s, cap) != 0) return -1;
+    GV_HNSWSketchQuery sq;
+    if (gv_hnsw_sketch_query(&sq, ix->tail, hq->q, hq->dt) != 0) return 1;
+    HPool p = {.slot = s->pool, .cap = cap, .ef = ef, .limit = INFINITY, .slack = HNSW_WALK_SLACK * sq.spread};
+    HBatch batch[2];
+    batch[0].n = batch[1].n = 0;
+    hnsw_scratch_next_epoch(s);
+    for (size_t i = 0; i < nseeds; ++i) {
+        if (s->visited[seeds[i].id] == s->epoch) continue;
+        s->visited[seeds[i].id] = s->epoch;
+        hnsw_pool_add(&p, s->res, seeds[i].id, seeds[i].d, hq_eligible(hq, seeds[i].id));
+    }
+    for (unsigned t = 0;; ++t) {
+        HBatch *fresh = &batch[t & 1], *due = &batch[~t & 1];
+        fresh->n = 0;
+        p.at = hnsw_pool_next(&p, p.at);
+        if (p.at < p.n) {
+            size_t node = p.slot[p.at].id;
+            p.slot[p.at].id |= GV_HNSW_OPENED;
+            hnsw_gather_new(ix, s, hnsw_links_of(ix, covered, node), fresh);
+        } else if (due->n == 0) {
+            break;
+        }
+        hnsw_walk_prefetch(ix, covered, fresh, &p);
+        hnsw_pool_take(hq, &sq, covered, s->res, &p, due);
+        due->n = 0;
+    }
+    gv_hnsw_sketch_query_free(&sq);
+    if (p.cut && p.rn < ef) return 1;
+    *out_n = hnsw_refine(hq, s, covered, &p, HNSW_REFINE_SLACK * sq.spread, keep);
+    return 0;
+}
+
+/** @brief Search layer 0 from @p seed for the nearest @p ef eligible nodes, or enough of them for @p k results; 0 or -1. */
+static int hnsw_search_base(const HQuery *hq, GV_HNSWScratch *s, const GV_HNSWPair *seed, size_t k, size_t ef, size_t *rn) {
+    size_t zeros = hq->index->soa_storage->zero_rows, keep = k + k / 2 + 4 + (zeros < HNSW_ZERO_ROWS_MAX ? zeros : HNSW_ZERO_ROWS_MAX);
+    if (keep > ef) keep = ef;
+    int rc = hnsw_search_sketched(hq, s, seed, 1, ef, keep, rn);
+    return rc > 0 ? hnsw_search_layer(hq, s, 0, seed, 1, ef, rn) : rc;
 }
 
 /** Nodes gathered around one expanded node. */
@@ -941,7 +1146,8 @@ static int hnsw_connect(GV_HNSWIndex *ix, size_t node, size_t ep) {
     ts_scratch_register();
     GV_HNSWScratch *s = &ts_scratch;
     if (hnsw_scratch_reserve(s, ix->count, efc) != 0) return -1;
-    HQuery hq = {.index = ix, .q = nv, .dt = ix->distance_type, .exclude = node};
+    size_t work = 0;
+    HQuery hq = {.index = ix, .q = nv, .dt = ix->distance_type, .exclude = node, .work = &work};
     hnsw_use_codes(&hq, s);
     size_t cur = (ep_level > level) ? hnsw_greedy(&hq, ep, level) : ep;
     size_t top = level < ep_level ? level : ep_level;
@@ -955,7 +1161,8 @@ static int hnsw_connect(GV_HNSWIndex *ix, size_t node, size_t ep) {
     size_t nseeds = 1;
     for (size_t lc = top + 1; rc == 0 && lc-- > 0; ) {
         size_t rn = 0, *sel = own + lc * (sizeof(few) / sizeof(few[0]));
-        rc = hnsw_search_layer(&hq, s, lc, seeds, nseeds, efc, &rn);
+        rc = lc == 0 ? hnsw_search_sketched(&hq, s, seeds, nseeds, efc, efc, &rn) : 1;
+        if (rc > 0) rc = hnsw_search_layer(&hq, s, lc, seeds, nseeds, efc, &rn);
         if (rc != 0 || rn == 0) continue;
         memcpy(seeds, s->res, rn * sizeof(GV_HNSWPair));
         nseeds = rn;
@@ -1370,41 +1577,123 @@ void gv_hnsw_floor_settle(GV_HNSWIndex *ix) {
 /** @brief Sketch node @p node, which the tail already has room for. */
 static void hnsw_tail_set(GV_HNSWIndex *ix, size_t node) {
     GV_HNSWSketch *sk = ix->tail;
-    if (gv_hnsw_sketch_set(sk, node - sk->base, hnsw_vec(ix, node)) != 0)
-        sk->rows[node - sk->base].err = INFINITY;
+    GV_HNSWSketchRow *r = gv_hnsw_sketch_terms(sk, gv_hnsw_sketch_code(sk, node - sk->base));
+    if (gv_hnsw_sketch_set(sk, node - sk->base, hnsw_vec(ix, node)) != 0) *r = (GV_HNSWSketchRow){.err = INFINITY};
+    r->tag = gv_hnsw_tag(ix, node);
 }
 
 void gv_hnsw_tail_release(void *index_ptr) {
     GV_HNSWIndex *ix = (GV_HNSWIndex *)index_ptr;
-    if (!ix) return;
+    if (!ix || ix->tail_all) return;
     gv_hnsw_sketch_free(ix->tail);
     ix->tail = NULL;
 }
 
 int gv_hnsw_tail_idle(const void *index_ptr) {
     const GV_HNSWIndex *ix = (const GV_HNSWIndex *)index_ptr;
-    return ix && ix->tail && ix->tail->cap > GV_HNSW_TAIL_KEEP &&
+    return ix && ix->tail && !__atomic_load_n(&ix->tail_all, __ATOMIC_ACQUIRE) && ix->tail->cap > GV_HNSW_TAIL_KEEP &&
            __atomic_load_n(&ix->n_unlinked, __ATOMIC_ACQUIRE) == 0;
 }
 
-/** @brief Give every node from the link watermark on room for a sketch, centred on the mean of a sample of them. */
-static void hnsw_tail_start(GV_HNSWIndex *ix) {
-    size_t floor = __atomic_load_n(&ix->link_floor, __ATOMIC_ACQUIRE), n = ix->count - floor, dim = ix->dimension;
+/** @brief Empty sketches with room for every node from @p from on, centred on the mean of a sample of them; NULL on failure. */
+static GV_HNSWSketch *hnsw_tail_create(const GV_HNSWIndex *ix, size_t from) {
+    size_t n = ix->count - from, dim = ix->dimension;
     float *mean = (float *)gv_calloc(dim, sizeof(float));
-    if (!mean) return;
+    if (!mean) return NULL;
     size_t step = n > GV_HNSW_TAIL_MIN ? n / GV_HNSW_TAIL_MIN : 1, seen = 0;
-    for (size_t i = floor; i < ix->count; i += step, ++seen)
-        for (size_t j = 0; j < dim; ++j) mean[j] += hnsw_vec(ix, i)[j];
-    for (size_t j = 0; j < dim; ++j) mean[j] /= (float)seen;
-    ix->tail = gv_hnsw_sketch_create(dim, mean, floor);
+    for (size_t i = from; i < ix->count; i += step) {
+        const float *v = hnsw_vec(ix, i);
+        int ok = 1;
+        for (size_t j = 0; j < dim && ok; ++j) ok = isfinite(v[j]);
+        for (size_t j = 0; j < dim && ok; ++j) mean[j] += v[j];
+        seen += (size_t)ok;
+    }
+    for (size_t j = 0; j < dim && seen > 0; ++j) mean[j] /= (float)seen;
+    GV_HNSWSketch *sk = gv_hnsw_sketch_create(dim, mean, from);
     gv_free(mean);
-    if (!ix->tail) return;
-    if (gv_hnsw_sketch_reserve(ix->tail, n) != 0) gv_hnsw_tail_release(ix);
+    if (sk && gv_hnsw_sketch_reserve(sk, n) != 0) {
+        gv_hnsw_sketch_free(sk);
+        return NULL;
+    }
+    return sk;
+}
+
+/** @brief Give every node from the link watermark on room for a sketch. */
+static void hnsw_tail_start(GV_HNSWIndex *ix) {
+    ix->tail = hnsw_tail_create(ix, __atomic_load_n(&ix->link_floor, __ATOMIC_ACQUIRE));
+}
+
+#define GV_HNSW_SKETCH_MIN_DIM 128u
+#define GV_HNSW_SKETCH_PROBES 64u
+#define GV_HNSW_SKETCH_REGROW 8u
+
+/** @brief 1 when walks of @p ix should go by sketches of all its nodes. */
+static int hnsw_sketch_wanted(const GV_HNSWIndex *ix) {
+    return __atomic_load_n(&ix->sq_ready, __ATOMIC_ACQUIRE) && !ix->use_binary_quant && ix->dimension >= GV_HNSW_SKETCH_MIN_DIM;
+}
+
+/** @brief Learn from some nodes how far estimates of @p sk are off; 0 or -1. */
+static int hnsw_sketch_probe(const GV_HNSWIndex *ix, GV_HNSWSketch *sk) {
+    size_t step = ix->count > GV_HNSW_SKETCH_PROBES ? ix->count / GV_HNSW_SKETCH_PROBES : 1, seen = 0;
+    double err = 0.0, rel = 0.0;
+    for (size_t i = 0; i < ix->count; i += step) {
+        if (gv_hnsw_sketch_set(sk, 0, hnsw_vec(ix, i)) != 0) return -1;
+        const GV_HNSWSketchRow *r = gv_hnsw_sketch_terms(sk, sk->rows);
+        if (!isfinite(r->err) || !(r->len > 0.0f)) continue;
+        err += r->err;
+        rel += r->err / r->len;
+        seen++;
+    }
+    if (seen == 0) return -1;
+    sk->err = (float)(err / (double)seen);
+    sk->err_len = (float)(rel / (double)seen);
+    return 0;
+}
+
+/** @brief Publish empty sketches for all nodes unless another thread did; shared access suffices while there are none. */
+static void hnsw_sketch_start(GV_HNSWIndex *ix) {
+    if (__atomic_exchange_n(&ix->tail_busy, 1, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&ix->tail_all, __ATOMIC_RELAXED) && !ix->tail) {
+        GV_HNSWSketch *sk = hnsw_tail_create(ix, 0);
+        int ok = sk && hnsw_sketch_probe(ix, sk) == 0;
+        __atomic_store_n(&ix->tail_at, ix->count, __ATOMIC_RELEASE);
+        if (ok) {
+            __atomic_store_n(&ix->tail, sk, __ATOMIC_RELEASE);
+            __atomic_store_n(&ix->tail_all, 1, __ATOMIC_RELEASE);
+        } else {
+            gv_hnsw_sketch_free(sk);
+        }
+    }
+    __atomic_store_n(&ix->tail_busy, 0, __ATOMIC_RELEASE);
+}
+
+/** @brief Start sketching all nodes when walks should use that, anew once the index has outgrown the centre; exclusive access. */
+static void hnsw_sketch_renew(GV_HNSWIndex *ix) {
+    if (!hnsw_sketch_wanted(ix) || ix->count / GV_HNSW_SKETCH_REGROW < ix->tail_at || gv_pf_pending(ix->pf)) return;
+    gv_hnsw_sketch_free(ix->tail);
+    ix->tail = NULL;
+    ix->tail_all = 0;
+    ix->pf_sk_nodes = 0;
+    hnsw_sketch_start(ix);
+}
+
+/** @brief Sketch every node that has none, on several threads; exclusive access. */
+static void hnsw_sketch_rest(GV_HNSWIndex *ix) {
+    hnsw_sketch_renew(ix);
+    if (!ix->tail_all) return;
+    if (gv_hnsw_sketch_reserve(ix->tail, ix->count) != 0) return;
+    hnsw_for_nodes(ix, ix->tail->n, ix->count, hnsw_tail_set);
+    ix->tail->n = ix->count;
 }
 
 /** @brief Make room to sketch the newest node; gv_hnsw_tail_extend fills it in later. */
 static void hnsw_tail_add(GV_HNSWIndex *ix) {
     if (ix->use_binary_quant) return;
+    hnsw_sketch_renew(ix);
+    if (ix->tail_all) {
+        (void)gv_hnsw_sketch_reserve(ix->tail, ix->count);
+        return;
+    }
     GV_HNSWSketch *sk = ix->tail;
     size_t floor = __atomic_load_n(&ix->link_floor, __ATOMIC_ACQUIRE);
     if (sk && (floor + 1 >= ix->count || floor < sk->base)) {
@@ -1425,19 +1714,31 @@ static void hnsw_tail_add(GV_HNSWIndex *ix) {
 }
 
 #define GV_HNSW_TAIL_RUN 128u
+#define GV_HNSW_QUERY_RUN 32u
 
-void gv_hnsw_tail_extend(void *index_ptr) {
-    GV_HNSWIndex *ix = (GV_HNSWIndex *)index_ptr;
-    GV_HNSWSketch *sk = ix ? ix->tail : NULL;
+/** @brief gv_hnsw_tail_extend for at most @p run nodes. */
+static void hnsw_tail_more(GV_HNSWIndex *ix, size_t run) {
+    GV_HNSWSketch *sk = __atomic_load_n(&ix->tail, __ATOMIC_ACQUIRE);
     if (!sk) return;
     size_t from = sk->base + __atomic_load_n(&sk->n, __ATOMIC_RELAXED), to = sk->base + sk->cap;
     if (to > ix->count) to = ix->count;
     if (to < from + 64 || __atomic_exchange_n(&ix->tail_busy, 1, __ATOMIC_ACQUIRE)) return;
     from = sk->base + __atomic_load_n(&sk->n, __ATOMIC_RELAXED);
-    if (to > from + GV_HNSW_TAIL_RUN) to = from + GV_HNSW_TAIL_RUN;
+    if (to > from + run) to = from + run;
     for (size_t i = from; i < to; ++i) hnsw_tail_set(ix, i);
     if (to > from) __atomic_store_n(&sk->n, to - sk->base, __ATOMIC_RELEASE);
     __atomic_store_n(&ix->tail_busy, 0, __ATOMIC_RELEASE);
+}
+
+void gv_hnsw_tail_extend(void *index_ptr) {
+    if (index_ptr) hnsw_tail_more((GV_HNSWIndex *)index_ptr, GV_HNSW_TAIL_RUN);
+}
+
+/** @brief Let a query sketch a few nodes of an index that came without sketches, once its file is verified. */
+static void hnsw_sketch_catch_up(GV_HNSWIndex *ix) {
+    if (!hnsw_sketch_wanted(ix) || ix->count < GV_HNSW_SQ_TRAIN || gv_pf_pending(ix->pf)) return;
+    if (!__atomic_load_n(&ix->tail_at, __ATOMIC_ACQUIRE) && !__atomic_load_n(&ix->tail, __ATOMIC_ACQUIRE)) hnsw_sketch_start(ix);
+    if (__atomic_load_n(&ix->tail_all, __ATOMIC_ACQUIRE)) hnsw_tail_more(ix, GV_HNSW_QUERY_RUN);
 }
 
 /** Allocate an unlinked node for storage row @p vector_index; the first node becomes the entry point. */
@@ -1480,8 +1781,9 @@ void gv_hnsw_bulk_end(void *index_ptr) {
     index->bulk = 0;
     if (index->sq_ready) hnsw_for_nodes(index, index->bulk_from, index->count, hnsw_sq_encode);
     else if (index->count >= GV_HNSW_SQ_TRAIN) (void)hnsw_sq_train(index);
+    hnsw_sketch_rest(index);
     size_t floor = __atomic_load_n(&index->link_floor, __ATOMIC_ACQUIRE);
-    if (index->use_binary_quant || index->count - floor < GV_HNSW_TAIL_MIN) return;
+    if (index->use_binary_quant || index->tail_all || index->count - floor < GV_HNSW_TAIL_MIN) return;
     hnsw_tail_start(index);
     if (!index->tail) return;
     hnsw_for_nodes(index, floor, index->count, hnsw_tail_set);
@@ -1600,9 +1902,10 @@ static int hnsw_insert_impl(GV_HNSWIndex *index, size_t vector_index) {
     if (hnsw_reserve_node(index, vector_index, &node) != 0) return -1;
     if (hnsw_link_node(index, node, 0) == 0) {
         gv_hnsw_floor_settle(index);
+        gv_hnsw_tail_extend(index);
         return 0;
     }
-    index->nodes[node].deleted = 1;
+    (void)gv_hnsw_delete(index, node);
     index->nodes[node].link_state = GV_HNSW_LINKED;
     __atomic_sub_fetch(&index->n_unlinked, 1, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&index->n_link_failed, 1, __ATOMIC_RELAXED);
@@ -1794,7 +2097,7 @@ static void hnsw_push_many(const HQuery *hq, TailHeaps *h, const size_t *ids, si
 /** @brief Scan every node at or above the link watermark, skipping rows whose sketch proves them too far. */
 static void hnsw_scan_unlinked(const HQuery *hq, GV_HNSWScratch *s, size_t from, size_t k, size_t ef, size_t *rn) {
     const GV_HNSWIndex *ix = hq->index;
-    const GV_HNSWSketch *sk = hq->qbin ? NULL : ix->tail;
+    const GV_HNSWSketch *sk = hq->qbin ? NULL : __atomic_load_n(&ix->tail, __ATOMIC_ACQUIRE);
     size_t ids[64], m = 0;
     float low[64];
     TailHeaps h = {.res = s->res, .nearby = s->aux, .rn = rn, .ef = ef, .near_cap = k + k / 2 + 4 < ef ? k + k / 2 + 4 : ef};
@@ -2070,6 +2373,7 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
         hnsw_scan_unlinked(&hq, s, floor, k, ef, &rn);
     } else {
         hnsw_use_codes(&hq, s);
+        if (hq.sqq) hnsw_sketch_catch_up(index);
         size_t cur = hnsw_greedy(&hq, entry, 0);
         if (hq.sqq) exact = 0;
         if (index->use_binary_quant) {
@@ -2087,13 +2391,13 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
             double share = (double)gv_id_bitmap_cardinality(allowed) / (double)index->count;
             double local = hnsw_local_rate(&hq, cur);
             if (local >= HNSW_ONE_HOP_RATE || share >= HNSW_PLAIN_SHARE) {
-                rc = hnsw_search_layer(&hq, s, 0, seeds, 1, ef, &rn);
+                rc = hnsw_search_base(&hq, s, seeds, k, ef, &rn);
                 if (rc == 0 && rn < k) rc = 1;
             } else {
                 rc = hnsw_search_selective(&hq, s, seeds, k, ef, share, local, &rn);
             }
         } else {
-            rc = hnsw_search_layer(&hq, s, 0, seeds, 1, ef, &rn);
+            rc = hnsw_search_base(&hq, s, seeds, k, ef, &rn);
         }
         if (rc < 0) {
             if (qbin) binary_vector_destroy(qbin);
@@ -2191,6 +2495,7 @@ int gv_hnsw_build_parallel(void *index_ptr, size_t num_threads) {
     __atomic_store_n(&index->n_unlinked, N - 1, __ATOMIC_RELEASE);
     hnsw_floor_lower(index, 1);
     if (N >= GV_HNSW_SQ_TRAIN) (void)hnsw_sq_train(index);
+    hnsw_sketch_rest(index);
 
     GV_HNSWBulk *job = gv_hnsw_bulk_plan(index);
     if (job && gv_hnsw_bulk_run(job, num_threads) != 0) GV_LOG_WARN("hnsw: bulk linking stopped - linking the rest one by one");
@@ -2247,6 +2552,8 @@ int gv_hnsw_delete(void *index_ptr, size_t node_index) {
     if (node_index >= index->count) return -1;
     if (index->nodes[node_index].deleted) return -1;
     index->nodes[node_index].deleted = 1;
+    if (index->tail_all && node_index < index->tail->n)
+        gv_hnsw_sketch_terms(index->tail, gv_hnsw_sketch_code(index->tail, node_index))->tag |= GV_HNSW_TAG_DELETED;
     return 0;
 }
 
@@ -2747,6 +3054,7 @@ finish:
     }
     gv_hnsw_floor_settle(hnsw);
     if (!hnsw->sq_ready && hnsw->count >= GV_HNSW_SQ_TRAIN) (void)hnsw_sq_train(hnsw);
+    hnsw_sketch_rest(hnsw);
     *index_ptr = idx;
     return 0;
 
@@ -2767,7 +3075,9 @@ enum {
     HNSW_SEC_VECTORS,
     HNSW_SEC_CODES,
     HNSW_SEC_META_OFF,
-    HNSW_SEC_META
+    HNSW_SEC_META,
+    HNSW_SEC_SKETCHES,
+    HNSW_SEC_SKETCH_HEAD
 };
 
 #define HNSW_HEAD_WORDS 20u
@@ -2799,6 +3109,7 @@ int gv_hnsw_snapshot_take(const void *index_ptr, GV_HNSWSnapshot *s) {
     s->nodes = ix->count;
     s->entry_point = gv_hnsw_ep_load(ix);
     s->codes = hnsw_sq_state(ix);
+    if (s->codes && __atomic_load_n(&ix->tail_all, __ATOMIC_ACQUIRE) && ix->tail->n >= ix->count / 2) s->sketches = ix->tail_at;
     s->norms = soa_storage_norms(ix->soa_storage);
     s->norm2 = s->norms == GV_SOA_NORMS_SHARED ? ix->soa_storage->norm2 : 0.0f;
     s->zero_rows = s->norms == GV_SOA_NORMS_SHARED ? ix->soa_storage->zero_rows : 0;
@@ -2856,6 +3167,56 @@ static int hnsw_snap_codes(const GV_HNSWSnapshot *s, const GV_SoAWatch *watch, c
     return rc;
 }
 
+#define HNSW_SNAP_SKETCHES 256u
+
+/**
+ * @brief Write the sketches of the snapshot's nodes, making the missing and changed ones from their vectors; 0 or -1.
+ *
+ * The head comes last and only when the centre stayed the same throughout; rows without a head are ignored.
+ */
+static int hnsw_snap_sketches(const GV_HNSWSnapshot *s, const GV_SoAWatch *watch, const GV_ReadGate *gate, const uint8_t *lev,
+                              const uint8_t *row, const uint8_t *deleted, GV_PfWriter *w) {
+    GV_HNSWIndex *ix = (GV_HNSWIndex *)(uintptr_t)s->index;
+    size_t stride = gv_hnsw_sketch_stride(ix->dimension), head_n = ix->dimension + 2, links = 0;
+    uint8_t *buf = (uint8_t *)gv_calloc(HNSW_SNAP_SKETCHES, stride);
+    float *head = (float *)gv_alloc(head_n * sizeof(float));
+    int rc = buf && head ? 0 : -1, same = 1;
+    gv_pfw_begin(w, HNSW_SEC_SKETCHES, GV_PF_MAP_ALIGN);
+    for (size_t i = 0; rc == 0 && same && i < s->nodes; i += HNSW_SNAP_SKETCHES) {
+        size_t n = s->nodes - i < HNSW_SNAP_SKETCHES ? s->nodes - i : HNSW_SNAP_SKETCHES;
+        gate->enter(gate->ctx);
+        same = ix->tail_all && ix->tail_at == s->sketches;
+        const GV_HNSWSketch *sk = ix->tail;
+        size_t covered = same ? __atomic_load_n(&sk->n, __ATOMIC_ACQUIRE) : 0;
+        for (size_t k = 0; same && rc == 0 && k < n; ++k) {
+            uint8_t *to = buf + k * stride;
+            uint32_t vi = gv_get_u32(row + 4 * (i + k));
+            const float *old = soa_watch_old_vector(watch, vi);
+            const uint8_t *have = old ? NULL : hnsw_sketch_of(ix, covered, i + k);
+            if (have) memcpy(to, have, stride);
+            else rc = gv_hnsw_sketch_encode(sk, old ? old : hnsw_vec(ix, i + k), to);
+            gv_hnsw_sketch_terms(sk, to)->tag = (uint64_t)links | (deleted[vi] ? GV_HNSW_TAG_DELETED : 0);
+            links += nb_slots_for_level(ix, lev[i + k]);
+        }
+        if (same && i == 0 && head) {
+            memcpy(head, sk->center, ix->dimension * sizeof(float));
+            head[ix->dimension] = sk->err;
+            head[ix->dimension + 1] = sk->err_len;
+        }
+        if (watch->failed || gv_pf_damaged(ix->pf)) rc = -1;
+        gate->leave(gate->ctx);
+        if (rc == 0 && same) gv_pfw_write(w, buf, n * stride);
+    }
+    if (rc == 0 && same && s->nodes > 0) {
+        gv_pfw_begin(w, HNSW_SEC_SKETCH_HEAD, 64);
+        gv_pfw_u32(w, (uint32_t)s->sketches);
+        gv_pfw_write(w, head, head_n * sizeof(float));
+    }
+    gv_free(buf);
+    gv_free(head);
+    return rc;
+}
+
 int gv_hnsw_snapshot_write(const GV_HNSWSnapshot *s, const GV_SoAWatch *watch, const uint8_t *deleted,
                            const GV_ReadGate *gate, GV_PfWriter *w,
                            int (*on_meta)(void *ctx, size_t row, const uint8_t *p, size_t len), void *ctx) {
@@ -2889,6 +3250,7 @@ int gv_hnsw_snapshot_write(const GV_HNSWSnapshot *s, const GV_SoAWatch *watch, c
         gv_pfw_write(w, row, 4 * n);
         hnsw_snap_links(s, gate, lev, buf, cap, w);
         if (s->codes) rc = hnsw_snap_codes(s, watch, gate, buf, cap, w);
+        if (rc == 0 && s->sketches) rc = hnsw_snap_sketches(s, watch, gate, lev, row, deleted, w);
     }
     gv_free(lev);
     gv_free(row);
@@ -2958,6 +3320,42 @@ static int hnsw_links_valid(const GV_HNSWIndex *h, const uint8_t *lev) {
     return 1;
 }
 
+/** @brief Map the sketches of the @p n nodes of @p h when the file has them; 0 or -1. */
+static int hnsw_map_sketches(GV_HNSWIndex *h, GV_PageFile *pf, size_t n) {
+    uint64_t len;
+    const size_t dim = h->dimension, head_len = 4 + (dim + 2) * sizeof(float);
+    const void *head;
+    if (!hnsw_sketch_wanted(h) || gv_pf_section(pf, HNSW_SEC_SKETCH_HEAD, &len, NULL, 0) == NULL) return 0;
+    if (gv_pf_load(pf, HNSW_SEC_SKETCH_HEAD, head_len, &head) != 0) return -1;
+    const uint8_t *at = (const uint8_t *)head;
+    float *v = (float *)gv_alloc((dim + 2) * sizeof(float));
+    if (!v) return -1;
+    memcpy(v, at + 4, (dim + 2) * sizeof(float));
+    int ok = gv_get_u32(at) > 0;
+    for (size_t j = 0; j < dim + 2; ++j) ok = ok && isfinite(v[j]);
+    GV_HNSWSketch *sk = ok ? gv_hnsw_sketch_create(dim, v, 0) : NULL;
+    if (sk) {
+        sk->err = v[dim];
+        sk->err_len = v[dim + 1];
+        sk->pf = pf;
+    }
+    gv_free(v);
+    if (!sk || gv_pf_section(pf, HNSW_SEC_SKETCHES, &len, &h->pf_sk_off, 0) == NULL || len != (uint64_t)n * sk->stride ||
+        gv_pf_region(pf, HNSW_SEC_SKETCHES, h->nodes_capacity * sk->stride, &sk->region) != 0) {
+        gv_hnsw_sketch_free(sk);
+        return -1;
+    }
+    sk->rows = (uint8_t *)sk->region.addr;
+    sk->n = n;
+    sk->cap = h->nodes_capacity;
+    gv_pf_schedule(pf, HNSW_SEC_SKETCHES, &sk->region, 1);
+    h->pf_sk_nodes = n;
+    h->tail = sk;
+    h->tail_at = gv_get_u32(at);
+    h->tail_all = 1;
+    return 0;
+}
+
 /** @brief Map links, codes and vectors of @p h and build its node table; 0 or -1. */
 static int hnsw_map_sections(GV_HNSWIndex *h, GV_PageFile *pf, const uint8_t *head, size_t n, size_t rows) {
     size_t dim = h->dimension;
@@ -3003,6 +3401,7 @@ static int hnsw_map_sections(GV_HNSWIndex *h, GV_PageFile *pf, const uint8_t *he
         h->pf_sq_nodes = n;
         gv_pf_schedule(pf, HNSW_SEC_CODES, &h->sq_region, 1);
         __atomic_store_n(&h->sq_ready, 1, __ATOMIC_RELEASE);
+        if (hnsw_map_sketches(h, pf, n) != 0) return -1;
     }
     gv_pf_schedule(pf, HNSW_SEC_VECTORS, &h->soa_storage->pf_region, !h->sq_ready);
     for (size_t i = 0; h->use_binary_quant && i < n; ++i)

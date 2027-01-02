@@ -44,6 +44,14 @@ typedef struct {
     size_t id;
 } GV_HNSWPair;
 
+/** A candidate of a walk on sketches: estimated distance and node id, the top bit of which is ::GV_HNSW_OPENED. */
+typedef struct {
+    float d;
+    uint32_t id;
+} GV_HNSWSlot;
+
+#define GV_HNSW_OPENED 0x80000000u
+
 typedef struct {
     uint16_t *visited;
     size_t vcap;
@@ -58,6 +66,8 @@ typedef struct {
     size_t sqq_cap;
     uint64_t *pass;      /**< Bit per storage row a filtered query allows. */
     size_t pass_cap;
+    GV_HNSWSlot *pool;
+    size_t pool_cap;
 } GV_HNSWScratch;
 
 typedef struct {
@@ -107,7 +117,9 @@ typedef struct {
     float sq_step2;        /**< Squared code step shared by every dimension; 0 when steps differ. */
     float sq_noise;        /**< Squared distances below this are too short for codes to order. */
     GV_SQ8IntKernel sq_int; /**< Code-to-code kernel used when sq_step2 is set. */
-    GV_HNSWSketch *tail;   /**< One-bit sketches of the unlinked tail; NULL while the tail is short. */
+    GV_HNSWSketch *tail;   /**< One-bit sketches of the unlinked tail, or of every node; NULL while there are none. */
+    int tail_all;          /**< 1 when @c tail covers the index from node 0 on and walks may use it; read with acquire. */
+    size_t tail_at;        /**< Node count when the centre of such sketches was chosen. */
     int tail_busy;         /**< Set while a thread extends the sketches of @c tail. */
     int bulk;              /**< Set between gv_hnsw_bulk_begin and _end: codes and sketches are left for the end. */
     size_t bulk_from;      /**< Node count when the bulk began. */
@@ -116,6 +128,8 @@ typedef struct {
     GV_PfRegion sq_region; /**< Mapping sq points at, or empty. */
     size_t pf_sq_nodes;    /**< Nodes whose codes came from pf and are verified on first use. */
     uint64_t pf_sq_off;    /**< File offset of node 0's code in pf. */
+    size_t pf_sk_nodes;    /**< Nodes whose sketches came from pf and are verified on first use. */
+    uint64_t pf_sk_off;    /**< File offset of node 0's sketch in pf. */
 } GV_HNSWIndex;
 
 /** @brief Make @p nb, holding @p slots links, the link array of @p ix and release the old one, mapped or not. */
@@ -154,6 +168,19 @@ static inline int32_t gv_hnsw_nb_load(const int32_t *slot) {
 /** @brief Atomically write a neighbour slot. */
 static inline void gv_hnsw_nb_store(int32_t *slot, int32_t v) {
     __atomic_store_n(slot, v, __ATOMIC_RELAXED);
+}
+
+#define GV_HNSW_TAG_DELETED ((uint64_t)1 << 63)
+
+/** @brief Tag of @p node's sketch: where its links start, and whether it is deleted. */
+static inline uint64_t gv_hnsw_tag(const GV_HNSWIndex *index, size_t node) {
+    return (uint64_t)index->offsets[node] | (index->nodes[node].deleted ? GV_HNSW_TAG_DELETED : 0);
+}
+
+/** @brief Bring the tags of all sketches up to date after links moved; exclusive access. */
+static inline void gv_hnsw_retag(GV_HNSWIndex *index) {
+    for (size_t i = 0; index->tail_all && i < index->tail->n; ++i)
+        gv_hnsw_sketch_terms(index->tail, gv_hnsw_sketch_code(index->tail, i))->tag = gv_hnsw_tag(index, i);
 }
 
 static inline size_t gv_hnsw_ep_load(const GV_HNSWIndex *index) {
