@@ -2,7 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "admin/cdc.h"
+#include "core/memory.h"
 #include "storage/database.h"
+#include "storage/wal.h"
+#include "../test_tmp.h"
 
 #define ASSERT(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return -1; } } while(0)
 
@@ -216,6 +219,45 @@ static int test_db_metadata_update_events(void) {
     return 0;
 }
 
+/** @brief A follower reports the same updates as its leader, also when the vector did not change. */
+static int test_follower_update_events(void) {
+    char path[512];
+    gv_test_make_temp_path(path, sizeof(path), "gv_cdc_follow", ".db");
+    GV_Database *leader = db_open(path, 2, GV_INDEX_TYPE_FLAT), *follower = db_open(NULL, 2, GV_INDEX_TYPE_FLAT);
+    GV_CDCStream *stream = cdc_create(NULL);
+    ASSERT(leader != NULL && follower != NULL && stream != NULL, "open");
+    db_set_cdc_stream(follower, stream);
+    GV_CDCCursor cursor = cdc_get_cursor(stream);
+
+    float v[2] = {3.0f, 4.0f};
+    const char *key = "k", *val = "a";
+    ASSERT(db_add_vector(leader, v, 2) == 0 && db_update_vector(leader, 0, v, 2) == 0 &&
+           db_update_vector_metadata(leader, 0, &key, &val, 1) == 0, "leader writes");
+    uint64_t n = wal_count_entries(db_wal_path(leader));
+    ASSERT(n == 3, "three records");
+    for (uint64_t i = 0; i < n; i++) {
+        uint8_t type, *record = NULL;
+        size_t len = 0;
+        ASSERT(wal_read_entry_at(db_wal_path(leader), i, &type, &record, &len) == 0, "read record");
+        ASSERT(db_apply_wal_record(follower, record, len) == 0, "apply record");
+        gv_free(record);
+    }
+    GV_CDCEvent ev[8];
+    memset(ev, 0, sizeof(ev));
+    int got = cdc_poll(stream, &cursor, ev, 8);
+    ASSERT(got == 2, "one event per update");
+    ASSERT(ev[0].type == GV_CDC_UPDATE && ev[0].dimension == 2, "identical vector update carries the vector");
+    ASSERT(ev[1].type == GV_CDC_UPDATE && ev[1].dimension == 0, "metadata update");
+    ASSERT(strcmp(db_get_metadata_value(follower, 0, "k"), "a") == 0, "metadata applied");
+    cdc_free_events(ev, (size_t)got);
+    db_set_cdc_stream(follower, NULL);
+    db_close(follower);
+    db_close(leader);
+    cdc_destroy(stream);
+    gv_test_remove_db(path);
+    return 0;
+}
+
 int main(void) {
     TestCase tests[] = {
         {"Testing config_init...",           test_config_init},
@@ -226,6 +268,7 @@ int main(void) {
         {"Testing pending_count...",         test_pending_count},
         {"Testing multiple_event_types...",  test_multiple_event_types},
         {"Testing db_metadata_update_events.", test_db_metadata_update_events},
+        {"Testing follower_update_events...", test_follower_update_events},
     };
     int n = sizeof(tests) / sizeof(tests[0]);
     int passed = 0;

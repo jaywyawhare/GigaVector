@@ -239,17 +239,34 @@ static int db_wal_apply_compact(void *ctx, uint64_t rows, const uint8_t *runs, s
     return -1;
 }
 
+/** @brief 1 when live row @p vector_index already holds @p data bit for bit. */
+static int db_wal_vector_unchanged(GV_Database *db, size_t vector_index, const float *data, size_t dimension) {
+    int same = 0;
+    pthread_rwlock_rdlock(&db->rwlock);
+    GV_SoAStorage *rows = db_row_store(db);
+    if (rows != NULL && vector_index < rows->count && soa_storage_is_deleted(rows, vector_index) == 0) {
+        float *cur = (float *)gv_alloc(dimension * sizeof(float));
+        if (cur != NULL && soa_storage_read_rows(rows, vector_index, 1, cur) == 0)
+            same = memcmp(cur, data, dimension * sizeof(float)) == 0;
+        gv_free(cur);
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    return same;
+}
+
 static int db_wal_apply_update(void *ctx, size_t vector_index, const float *data,
                                size_t dimension, const char *const *keys,
                                const char *const *values, size_t count) {
     DbReplayCtx *rc = (DbReplayCtx *)ctx;
     GV_Database *db = rc->db;
     if (data == NULL || dimension != db->dimension) return -1;
-    if (db_update_vector(db, vector_index, data, dimension) != 0) {
-        GV_LOG_WARN("WAL replay: update of slot %zu skipped (absent or deleted)", vector_index);
-        return 0;
+    if (count == 0 || !db_wal_vector_unchanged(db, vector_index, data, dimension)) {
+        if (db_update_vector(db, vector_index, data, dimension) != 0) {
+            GV_LOG_WARN("WAL replay: update of slot %zu skipped (absent or deleted)", vector_index);
+            return 0;
+        }
+        db_replay_note_change(rc, vector_index);
     }
-    db_replay_note_change(rc, vector_index);
     if (count > 0 && db_update_vector_metadata(db, vector_index, keys, values, count) != 0) {
         GV_LOG_WARN("WAL replay: metadata update of slot %zu skipped", vector_index);
     }
