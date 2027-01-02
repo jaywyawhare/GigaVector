@@ -34,6 +34,8 @@ commit-level history before it, see `git log`.
 - A DiskANN database keeps its graph in `<file>.diskann.index` and opens with it. The graph is built again when the file
   is missing, damaged or of other rows, and once more than a quarter of its rows were added or rewritten since the last
   build.
+- `db_set_batch_clusters`, or `GV_BATCH_CLUSTERS=1` for `gvserver`, lets large batch searches of an HNSW index scan
+  clusters of short codes, which costs less than a graph walk per query. Off by default.
 
 ### Maintenance beside traffic
 

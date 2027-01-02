@@ -26,6 +26,7 @@
  *   GV_CORS_ORIGINS     allowed CORS origins (enables CORS when set)
  *   GV_MAX_BODY_BYTES   max request body size       (default 10 MiB)
  *   GV_RBAC_NAMESPACE   RBAC resource name of the served database (default "*")
+ *   GV_BATCH_CLUSTERS            1 to let batch searches scan clusters of short codes (default 0)
  *   GV_MAINTENANCE_INTERVAL      seconds between background compaction and checkpoint passes
  *                                (default 60, 0 = off)
  *   GV_MAINTENANCE_WAL_BYTES     log size that triggers a checkpoint (default 64 MiB)
@@ -254,6 +255,7 @@ int main(int argc, char **argv) {
 
     db_set_wal_compaction_threshold(db, wal_bytes);
     db_set_deleted_ratio_threshold(db, deleted_ratio);
+    db_set_batch_clusters(db, env_on("GV_BATCH_CLUSTERS"));
 
 #ifndef _WIN32
     sigset_t stop_set, orig_mask;

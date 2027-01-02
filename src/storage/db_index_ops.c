@@ -656,6 +656,22 @@ int db_search_scan_locked(const GV_Database *db, const float *queries, size_t nq
     return rc != 0 || gv_pf_damaged(db->snapshot) ? -1 : 0;
 }
 
+int db_search_group_locked(const GV_Database *db, const float *queries, size_t nq, size_t k,
+                           GV_SearchResult *out, const GV_DbSearchSpec *spec, int *counts) {
+    DbPlan p;
+    if (!db->batch_clusters || db->index_type != GV_INDEX_TYPE_HNSW || spec->filter || spec->filter_key || spec->allow) return 1;
+    if (db_plan_init(&p, db, spec) != 0 || p.soa == NULL || p.mvcc || p.exhaustive) {
+        db_plan_free(&p);
+        return 1;
+    }
+    int rc = gv_hnsw_search_batch_ids(db->hnsw_index, queries, nq, k, 0, spec->metric, out, counts);
+    for (size_t i = 0; i < nq && rc == 0; i++) {
+        if (db_materialize(&p, out + i * k, counts[i]) < 0) rc = -1;
+    }
+    db_plan_free(&p);
+    return rc == 0 && gv_pf_damaged(db->snapshot) ? -1 : rc;
+}
+
 int db_range_exec_locked(const GV_Database *db, const float *query, float radius,
                          GV_SearchResult *out, size_t max_results, const GV_DbSearchSpec *spec) {
     return isnan(radius) ? -1 : db_exec_locked(db, query, max_results, 1, radius, out, spec);

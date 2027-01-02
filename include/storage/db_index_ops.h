@@ -80,6 +80,13 @@ int db_search_exec_locked(const GV_Database *db, const float *query, size_t k,
 int db_search_scan_locked(const GV_Database *db, const float *queries, size_t nq, size_t k,
                           GV_SearchResult *out, const GV_DbSearchSpec *spec, int *counts);
 
+/**
+ * @brief db_search_exec_locked for @p nq unfiltered queries that share the reading of rows, at the recall of separate ones.
+ * @return 0, -1 on error, or 1 with nothing done when separate searches should answer.
+ */
+int db_search_group_locked(const GV_Database *db, const float *queries, size_t nq, size_t k,
+                           GV_SearchResult *out, const GV_DbSearchSpec *spec, int *counts);
+
 /** @brief Range search counterpart of db_search_exec_locked; caller holds db->rwlock (read). */
 int db_range_exec_locked(const GV_Database *db, const float *query, float radius,
                          GV_SearchResult *out, size_t max_results, const GV_DbSearchSpec *spec);

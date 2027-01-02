@@ -132,6 +132,7 @@ static int db_search_batch_run(const GV_Database *db, const float *queries, size
     int *hits_of = counts != NULL ? counts : (int *)gv_calloc(qcount, sizeof(int));
     uint64_t t0 = db_get_time_us();
     int scan = hits_of ? db_search_scan_locked(db, queries, qcount, k, results, &job.spec, hits_of) : -1;
+    if (scan > 0) scan = db_search_group_locked(db, queries, qcount, k, results, &job.spec, hits_of);
     if (counts == NULL) gv_free(hits_of);
     for (size_t i = 0; scan == 0 && i < qcount; i++) job.latency_us[i] = (db_get_time_us() - t0) / qcount;
     if (scan < 0) job.error = 1;
@@ -250,6 +251,13 @@ void db_set_force_exact_search(GV_Database *db, int enabled) {
         return;
     }
     db->force_exact_search = enabled ? 1 : 0;
+}
+
+void db_set_batch_clusters(GV_Database *db, int enabled) {
+    if (db == NULL) return;
+    db_write_lock(db);
+    db->batch_clusters = enabled ? 1 : 0;
+    pthread_rwlock_unlock(&db->rwlock);
 }
 
 int db_search_sparse(const GV_Database *db, const uint32_t *indices, const float *values,

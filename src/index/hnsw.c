@@ -362,6 +362,17 @@ static void hnsw_exact(const GV_HNSWIndex *ix, const float *q, GV_HNSWPair *p, s
     for (; i < n; ++i) p[i].d = hnsw_cmp(ix, q, hnsw_vec(ix, p[i].id), ix->distance_type);
 }
 
+const uint8_t *gv_hnsw_node_code(const GV_HNSWIndex *ix, size_t node) { return hnsw_code(ix, node); }
+
+void gv_hnsw_query_code(const GV_HNSWIndex *ix, const float *q, uint8_t *code) { hnsw_sq_round(ix, q, code); }
+
+void gv_hnsw_rescore(const GV_HNSWIndex *ix, const float *q, GV_HNSWPair *p, size_t n) {
+    hnsw_exact(ix, q, p, n);
+    qsort(p, n, sizeof(GV_HNSWPair), pair_cmp);
+}
+
+float gv_hnsw_reported(const GV_HNSWIndex *ix, float d) { return hnsw_report(ix->distance_type, d); }
+
 static inline float hq_dist(const HQuery *hq, size_t node) {
     const GV_HNSWIndex *ix = hq->index;
     if (hq->work) ++*hq->work;
@@ -1234,6 +1245,7 @@ static int hnsw_sq_apply(GV_HNSWIndex *ix, float *lo, int one) {
         if (!isfinite(lo[j]) || !isfinite(inv[j]) || inv[j] < 0.0f) lo[j] = inv[j] = 0.0f;
         one = one && inv[j] == inv[0] && inv[j] > 0.0f;
     }
+    gv_hnsw_cells_free(ix);
     hnsw_release(ix, &ix->sq_region, ix->sq);
     gv_free(ix->sq_lo);
     ix->pf_sq_nodes = 0;
@@ -1410,6 +1422,7 @@ static int hnsw_reserve_node(GV_HNSWIndex *index, size_t vector_index, size_t *o
     size_t level = calculate_level(index);
     size_t node_idx = index->count;
 
+    gv_hnsw_cells_trim(index);
     if (hnsw_grow_nodes(index, node_idx + 1) != 0 ||
         hnsw_init_node(index, node_idx, vector_index, level) != 0) {
         soa_storage_mark_deleted(index->soa_storage, vector_index);
@@ -2183,6 +2196,7 @@ void gv_hnsw_destroy(void *index_ptr) {
     hnsw_release(index, &index->sq_region, index->sq);
     gv_free(index->sq_lo);
     gv_hnsw_sketch_free(index->tail);
+    gv_hnsw_cells_free(index);
     gv_pf_unref(index->pf);
     gv_free(index);
 }
@@ -2237,6 +2251,7 @@ int gv_hnsw_update(void *index_ptr, size_t node_index, const float *new_data, si
         index->nodes[node_index].binary_vector = nbv;
     }
     if (index->sq_ready) hnsw_sq_encode(index, node_index);
+    gv_hnsw_cells_moved(index, node_index);
     if (index->tail && node_index >= index->tail->base && node_index < index->tail->base + index->tail->n)
         hnsw_tail_set(index, node_index);
     if (index->nodes[node_index].link_state == GV_HNSW_PENDING) index->nodes[node_index].moved = 1;

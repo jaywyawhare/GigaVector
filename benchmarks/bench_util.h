@@ -3,6 +3,9 @@
 
 #include <stdint.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 
 /** @brief Monotonic seconds. */
 static inline double now_s(void) {
@@ -29,6 +32,19 @@ static inline uint64_t bench_xorshift64(uint64_t *s) {
     *s ^= *s >> 7;
     *s ^= *s << 17;
     return *s;
+}
+
+/** @brief Cycles and instructions process @p pid has used; zeros where the system does not say. */
+static inline void process_work(int pid, double *cycles, double *instr) {
+    *cycles = *instr = 0.0;
+#ifdef __APPLE__
+    struct rusage_info_v4 r;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&r) != 0) return;
+    *cycles = (double)r.ri_cycles;
+    *instr = (double)r.ri_instructions;
+#else
+    (void)pid;
+#endif
 }
 
 #endif

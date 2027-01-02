@@ -116,7 +116,32 @@ typedef struct {
     GV_PfRegion sq_region; /**< Mapping sq points at, or empty. */
     size_t pf_sq_nodes;    /**< Nodes whose codes came from pf and are verified on first use. */
     uint64_t pf_sq_off;    /**< File offset of node 0's code in pf. */
+    struct GV_HNSWCells *cells; /**< Clusters that batches scan, or NULL; read with acquire. */
+    int cells_busy;        /**< Set while a thread builds the clusters. */
+    struct GV_HNSWSeen *cells_seen; /**< Sample of the queries of batches, or NULL. */
+    size_t cells_credit;   /**< Distances that batches have spent walking, until a cluster build has paid off. */
 } GV_HNSWIndex;
+
+/** @brief 8-bit code of @p node, its snapshot page verified. */
+const uint8_t *gv_hnsw_node_code(const GV_HNSWIndex *ix, size_t node);
+
+/** @brief Round @p q to a code of @p ix, which must have codes with one shared step. */
+void gv_hnsw_query_code(const GV_HNSWIndex *ix, const float *q, uint8_t *code);
+
+/** @brief Give the @p n pairs of @p p exact distances from @p q and sort them, nearest first. */
+void gv_hnsw_rescore(const GV_HNSWIndex *ix, const float *q, GV_HNSWPair *p, size_t n);
+
+/** @brief Reported distance for a distance from ::gv_hnsw_rescore. */
+float gv_hnsw_reported(const GV_HNSWIndex *ix, float d);
+
+/** @brief Note that @p node got a new vector; exclusive access. */
+void gv_hnsw_cells_moved(GV_HNSWIndex *ix, size_t node);
+
+/** @brief Free clusters that were replaced; exclusive access, so no search still reads them. */
+void gv_hnsw_cells_trim(GV_HNSWIndex *ix);
+
+/** @brief Free the clusters of @p ix; exclusive access. */
+void gv_hnsw_cells_free(GV_HNSWIndex *ix);
 
 /** @brief Make @p nb, holding @p slots links, the link array of @p ix and release the old one, mapped or not. */
 void gv_hnsw_replace_neighbors(GV_HNSWIndex *ix, int32_t *nb, size_t slots);

@@ -1819,6 +1819,20 @@ void db_set_force_exact_search(GV_Database *db, int enabled);
 
 When enabled (non-zero), all searches use brute-force exact scan regardless of collection size.
 
+### Batch Clusters
+
+#### `db_set_batch_clusters`
+
+```c
+void db_set_batch_clusters(GV_Database *db, int enabled);
+```
+
+When enabled, unfiltered batch searches of an HNSW index with a Euclidean or cosine metric may scan clusters of short
+codes instead of walking the graph once per query. Batches of about 64 queries and more gain most; small ones keep
+walking. The clusters are built inside a batch search after enough batches have run, and measured on their queries to
+match the recall the graph gives for the same `ef`. Writers wait for that build, and it takes about 200 bytes a row.
+Off by default; `gvserver` reads `GV_BATCH_CLUSTERS=1`.
+
 ### IVF-PQ Per-Query Tuning
 
 #### `db_search_ivfpq_opts`

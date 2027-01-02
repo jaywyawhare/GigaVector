@@ -195,6 +195,7 @@ typedef struct GV_Database {
     int log_keep;                      /**< Keep the last sealed log after a checkpoint, for followers still reading it. */
     uint64_t log_compactions;          /**< Durable COMPACT records this process wrote; the leader announces them. */
     struct GV_DbText *text;            /**< Full-text index over one metadata field, or NULL (see db_text.h). */
+    int batch_clusters;            /**< If non-zero, batch searches of an HNSW index may scan clusters of short codes. */
 } GV_Database;
 
 typedef struct {
@@ -1039,6 +1040,17 @@ void db_set_exact_search_threshold(GV_Database *db, size_t threshold);
  * @param enabled Non-zero to force exact search, zero to use automatic logic.
  */
 void db_set_force_exact_search(GV_Database *db, int enabled);
+
+/**
+ * @brief Let unfiltered batch searches of an HNSW index scan clusters of short codes when that beats walking the graph.
+ *
+ * Off by default. The clusters take about 200 bytes a row (280 above 1024 dimensions) and are built, and built again
+ * after many inserts, inside a batch search once batches have cost as much as a build. That batch takes longer, and
+ * writers wait for it.
+ * @param db Database handle; must be non-NULL.
+ * @param enabled Non-zero to allow it.
+ */
+void db_set_batch_clusters(GV_Database *db, int enabled);
 
 /**
  * @brief Choose whether HNSW inserts return before a background thread links them (default on).

@@ -38,6 +38,18 @@ int gv_hnsw_search_ids(void *index, const float *query, size_t dimension, size_t
                        size_t ef, GV_DistanceType distance_type, const GV_IdBitmap *allowed,
                        GV_SearchResult *results);
 
+/**
+ * @brief Unfiltered k-NN for @p nq queries at once, sharing the reading of rows between them.
+ *
+ * Scans clusters of rows instead of walking the graph, over as many rows as it takes to match the recall of a
+ * walk with @p ef. Needs shared access; runs on the search worker pool.
+ * @param results nq * k zeroed entries; query i's hits start at i * k, ids and distances only.
+ * @param counts Hits of each query.
+ * @return 0 when answered, 1 when separate searches are the better choice, -1 on error.
+ */
+int gv_hnsw_search_batch_ids(void *index, const float *queries, size_t nq, size_t k, size_t ef,
+                             GV_DistanceType distance_type, GV_SearchResult *results, int *counts);
+
 #ifdef __cplusplus
 }
 #endif
