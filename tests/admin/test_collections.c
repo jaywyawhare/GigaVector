@@ -197,6 +197,38 @@ static void test_bad_files(void) {
     drop_all(c);
 }
 
+/** @brief Closing an idle collection with a long log leaves a snapshot and a short log, and loses no row. */
+static void test_evict_folds_log(void) {
+    enum { ROWS = 40000 };
+    GV_Collections *c = fresh(1);
+    GV_Collection *col;
+    float *rows = (float *)malloc(ROWS * 2 * sizeof(float));
+    CHECK(rows != NULL);
+    for (size_t i = 0; i < ROWS * 2; i++) rows[i] = (float)(i % 977);
+    CHECK(make(c, "small") == GV_COLLECTION_OK && make(c, "big") == GV_COLLECTION_OK);
+    CHECK(!file_there("small.gvdb"));
+    CHECK(collections_acquire(c, "big", &col) == GV_COLLECTION_OK);
+    CHECK(db_add_vectors(collection_db(col), rows, ROWS, 2) == 0);
+    CHECK(db_delete_vector_by_index(collection_db(col), 7) == 0);
+    CHECK(wal_size(collection_db(col)->wal) > 1u << 20);
+    collection_release(col);
+    for (int round = 0; round < 2; round++) {
+        CHECK(collections_acquire(c, "small", &col) == GV_COLLECTION_OK);
+        collection_release(col);
+        CHECK(file_there("big.gvdb") && !file_there("small.gvdb"));
+        CHECK(collections_acquire(c, "big", &col) == GV_COLLECTION_OK);
+        GV_Database *db = collection_db(col);
+        float v[2];
+        CHECK(wal_size(db->wal) < 1u << 20 && db->checkpoint_gen == 1);
+        CHECK(database_live_count(db) == ROWS - 1);
+        CHECK(db_get_vector_copy(db, 7, v, 2, NULL) != 0);
+        CHECK(db_get_vector_copy(db, ROWS - 1, v, 2, NULL) == 0 && v[0] == rows[ROWS * 2 - 2] && v[1] == rows[ROWS * 2 - 1]);
+        collection_release(col);
+    }
+    free(rows);
+    drop_all(c);
+}
+
 typedef struct {
     GV_Collections *c;
     int seed;
@@ -342,6 +374,7 @@ static void test_two_registries(void) {
 int main(void) {
     RUN(test_names);
     RUN(test_open_limit);
+    RUN(test_evict_folds_log);
     RUN(test_drop_while_used);
     RUN(test_crash_during_drop);
     RUN(test_drop_sealed_log);

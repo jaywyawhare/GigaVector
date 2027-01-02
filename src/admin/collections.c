@@ -27,6 +27,7 @@
 #include "storage/db_internal.h"
 
 #define COLL_DEFAULT_OPEN 64u
+#define COLL_EVICT_LOG_BYTES ((size_t)1 << 20)   /**< A longer log is folded into a snapshot before an idle close. */
 #define COLL_MANIFEST_MAX 65536
 #define COLL_PATH_MAX 1024u
 #define COLL_TREE_DEPTH 8
@@ -292,6 +293,9 @@ static int coll_evict(GV_Collections *c) {
     }
     victim->state = COLL_BUSY;
     pthread_mutex_unlock(&c->mutex);
+    if (db_wal_checkpoint_if_needed(victim->db, COLL_EVICT_LOG_BYTES) < 0) {
+        GV_LOG_WARN("collection %s: closing without a snapshot, its log is kept", victim->name);
+    }
     coll_close_db(victim);
     pthread_mutex_lock(&c->mutex);
     coll_forget(c, victim);
