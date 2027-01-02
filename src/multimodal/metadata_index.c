@@ -27,6 +27,7 @@ typedef struct GV_MetadataKVEntry {
     double num;
     unsigned char has_num;
     unsigned char full_num;
+    size_t num_at;             /**< Slot in the group's sorted array while there is one. */
     struct GV_MetadataKVEntry *next;
     struct GV_MetadataKeyGroup *group;
     struct GV_MetadataKVEntry *key_prev;
@@ -326,11 +327,7 @@ static void metadata_nums_drop(GV_MetadataKeyGroup *g) {
 static GV_MetadataNum *metadata_num_find(const GV_MetadataKVEntry *e) {
     GV_MetadataKeyGroup *g = e->group;
     if (g->nums == NULL || !e->has_num || e->num != e->num) return NULL;
-    for (size_t i = metadata_num_bound(g->nums, g->nsorted, e->num, 0); i < g->nsorted && g->nums[i].num == e->num; ++i)
-        if (g->nums[i].entry == e) return &g->nums[i];
-    for (size_t i = g->nsorted; i < g->nnums; ++i)
-        if (g->nums[i].entry == e) return &g->nums[i];
-    return NULL;
+    return &g->nums[e->num_at];
 }
 
 /** @brief Bring the sorted array up to date after the ids of @p e changed. */
@@ -353,6 +350,7 @@ static void metadata_num_append(GV_MetadataKVEntry *e) {
         g->nums = n;
         g->num_cap = cap;
     }
+    e->num_at = g->nnums;
     g->nums[g->nnums++] = metadata_num_of(e);
 }
 
@@ -377,6 +375,7 @@ static int metadata_nums_ready(GV_MetadataKeyGroup *g) {
     for (size_t i = 0; i < g->nnums; ++i)
         if (g->nums[i].entry != NULL) g->nums[n++] = g->nums[i];
     qsort(g->nums, n, sizeof(*g->nums), metadata_num_cmp);
+    for (size_t i = 0; i < n; ++i) g->nums[i].entry->num_at = i;
     g->nnums = g->nsorted = n;
     g->num_gone = 0;
     return 0;
