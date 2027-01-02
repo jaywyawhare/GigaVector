@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from array import array
 from unittest import mock
 
 try:
@@ -184,6 +185,12 @@ class TestAPI(unittest.TestCase):
                     db.search_batch(bad, 5)
             with self.assertRaises(ValueError):
                 db.train_ivfflat(rows[:, :7])
+
+    def test_vector_inputs(self):
+        codebook = gigavector.QuantCodebook.train([[float(i * j % 7) for j in range(4)] for i in range(50)])
+        want = codebook.encode([1.0, 2.0, 3.0, 4.0])
+        for vector in (b"\x01\x02\x03\x04", {i: float(i + 1) for i in range(4)}.values(), range(1, 5), array("f", [1, 2, 3, 4])):
+            self.assertEqual(codebook.encode(vector), want)
 
     def test_index_type_smoke(self):
         dim = 8
