@@ -57,7 +57,7 @@ static _Thread_local int g_txn_wal_suppress = 0;
 void db_set_wal_suppress(int on) { g_txn_wal_suppress = on; }
 
 static _Thread_local int g_wal_batch_depth = 0;
-static _Thread_local GV_WAL *g_wal_batch_owed = NULL;
+static _Thread_local GV_WalOwed g_wal_batch_owed;
 
 static _Thread_local int g_hnsw_defer_link = 0;
 static _Thread_local int g_ivfdisk_defer = 0;
@@ -85,13 +85,14 @@ void db_wal_batch_begin(void) { g_wal_batch_depth++; }
 
 int db_wal_batch_active(void) { return g_wal_batch_depth > 0; }
 
+/** @brief Run what this thread held back until its batch settled. */
+static void db_batch_settled(int durable) { db_on_settled_run(db_on_settled_swap(NULL), durable); }
+
 /** @brief Close a WAL batch; the outermost end performs the owed fsync and publishes or cancels deferred events. */
 int db_wal_batch_end(void) {
     if (g_wal_batch_depth > 0 && --g_wal_batch_depth > 0) return 0;
-    GV_WAL *owed = g_wal_batch_owed;
-    g_wal_batch_owed = NULL;
-    int durable = owed == NULL || wal_fsync_deferred(owed) == 0;
-    db_emit_flush_deferred(durable);
+    int durable = wal_settle(&g_wal_batch_owed) == 0;
+    db_batch_settled(durable);
     if (!durable) {
         GV_LOG_ERROR("db_wal_batch_end: WAL fsync failed - batch not durable");
         return -1;
@@ -99,13 +100,46 @@ int db_wal_batch_end(void) {
     return 0;
 }
 
-int db_wal_settle(GV_WAL *wal) {
-    if (wal == NULL) return 0;
-    if (g_wal_batch_depth > 0) {
-        g_wal_batch_owed = wal;
-        return 0;
+int db_wal_batch_owes(void) { return g_wal_batch_owed.wal != NULL || g_wal_batch_owed.lost; }
+
+void db_wal_batch_drop(void) {
+    if (g_wal_batch_depth > 0 && --g_wal_batch_depth > 0) return;
+    wal_forget(&g_wal_batch_owed);
+    db_batch_settled(1);
+}
+
+/** A batch whose end was left to the log's own thread. */
+typedef struct {
+    DbOnSettled *list;
+    GV_WalDone done;
+    void *arg;
+} DbAck;
+
+static void db_ack_settled(void *arg, int rc) {
+    DbAck *ack = (DbAck *)arg;
+    db_on_settled_run(ack->list, rc == 0);
+    ack->done(ack->arg, rc);
+    gv_free(ack);
+}
+
+int db_wal_batch_end_later(GV_WalDone done, void *arg) {
+    DbAck *ack = g_wal_batch_depth == 1 && db_wal_batch_owes() ? (DbAck *)gv_alloc(sizeof(*ack)) : NULL;
+    if (ack == NULL) return db_wal_batch_end();
+    *ack = (DbAck){ .list = db_on_settled_swap(NULL), .done = done, .arg = arg };
+    DbOnSettled *list = ack->list;
+    if (wal_settle_later(&g_wal_batch_owed, db_ack_settled, ack) == 0) {
+        g_wal_batch_depth = 0;
+        return 1;
     }
-    return wal_fsync_deferred(wal);
+    (void)db_on_settled_swap(list);
+    gv_free(ack);
+    return db_wal_batch_end();
+}
+
+int db_wal_settle(GV_WalOwed *owed) {
+    if (g_wal_batch_depth == 0) return wal_settle(owed);
+    wal_owed_join(&g_wal_batch_owed, owed);
+    return 0;
 }
 
 int db_vector_is_finite(const float *data, size_t n) {
@@ -366,9 +400,9 @@ static int db_log_begin(GV_Database *db, uint64_t *mark) {
 }
 
 /** @brief Account a WAL append result, recording the deferred-fsync owner in @p owed, and drop wal_mutex; 0 or -1. */
-static int db_log_end(GV_Database *db, int rc_from_append, GV_WAL **owed) {
+int db_log_end(GV_Database *db, int rc_from_append, GV_WalOwed *owed) {
     if (rc_from_append >= 0) __atomic_add_fetch(&db->total_wal_records, 1, __ATOMIC_RELAXED);
-    if (rc_from_append > 0) *owed = db->wal;
+    if (rc_from_append > 0) wal_owe(owed, db->wal);
     pthread_mutex_unlock(&db->wal_mutex);
     return rc_from_append < 0 ? -1 : 0;
 }
@@ -379,7 +413,8 @@ static int db_retrain_supported(GV_IndexType type) {
            type == GV_INDEX_TYPE_IVFTURBOQUANT;
 }
 
-void db_wal_undo_locked(GV_Database *db, uint64_t mark) {
+void db_wal_undo_locked(GV_Database *db, uint64_t mark, GV_WalOwed *owed) {
+    if (owed != NULL) wal_forget(owed);
     if (db->wal == NULL) return;
     pthread_mutex_lock(&db->wal_mutex);
     if (wal_rollback(db->wal, mark) != 0) {
@@ -427,7 +462,7 @@ static int db_batch_validate(const GV_Database *db, const GV_BatchItem *it) {
  * @return A GV_BatchStatus.
  */
 static int db_insert_item_locked(GV_Database *db, const GV_BatchItem *it, size_t replaces, uint64_t start_us,
-                                 GV_WAL **owed, size_t *out_slot, uint64_t *out_seq, int *applied) {
+                                 GV_WalOwed *owed, size_t *out_slot, uint64_t *out_seq, int *applied) {
     *applied = 0;
     *out_seq = 0;
     if (db_check_capacity_locked(db, 1) != 0) return GV_BATCH_ELIMIT;
@@ -469,7 +504,7 @@ static int db_insert_item_locked(GV_Database *db, const GV_BatchItem *it, size_t
 
 /** @brief Index the IVFDisk rows staged by a deferred batch, one posting segment per head; failures become GV_BATCH_EINSERT. */
 static void db_ivfdisk_flush_locked(GV_Database *db, const size_t *idx, size_t m, int *status,
-                                    const size_t *slots, size_t *ok, uint64_t mark) {
+                                    const size_t *slots, size_t *ok, uint64_t mark, GV_WalOwed *owed) {
     if (m == 0) return;
     size_t dim = db->dimension;
     GV_IVFDiskIndex *disk = (GV_IVFDiskIndex *)db->hnsw_index;
@@ -483,7 +518,7 @@ static void db_ivfdisk_flush_locked(GV_Database *db, const size_t *idx, size_t m
     if (rc == 0) rc = ivfdisk_insert_batch(disk, buf, m, dim, ids);
     if (rc != 0) {
         GV_LOG_ERROR("db_insert: IVFDisk batch insert of %zu row(s) failed - rows rolled back", m);
-        db_wal_undo_locked(db, mark);
+        db_wal_undo_locked(db, mark, owed);
         for (size_t j = 0; j < m; j++) {
             (void)db_delete_slot_locked(db, slots[idx[j]]);
             status[idx[j]] = GV_BATCH_EINSERT;
@@ -577,7 +612,7 @@ static void db_ivf_batch_begin(const GV_Database *db, const GV_BatchItem *items,
  */
 static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t n,
                               uint64_t start_us, int *status, size_t *slots, uint64_t *seqs,
-                              GV_WAL **owed, DbIdChunk *ids, size_t want) {
+                              GV_WalOwed *owed, DbIdChunk *ids, size_t want) {
     size_t link[GV_BATCH_LOCK_CHUNK];
     size_t staged[GV_BATCH_LOCK_CHUNK];
     size_t nlink = 0, nstaged = 0, ok = 0;
@@ -618,7 +653,7 @@ static size_t db_insert_items(GV_Database *db, const GV_BatchItem *items, size_t
     g_ivfdisk_defer = prev_disk;
     ivf_set_batch(NULL);
     gv_free(batch.rows);
-    if (disk_batch) db_ivfdisk_flush_locked(db, staged, nstaged, status, slots, &ok, mark);
+    if (disk_batch) db_ivfdisk_flush_locked(db, staged, nstaged, status, slots, &ok, mark, owed);
     if (ids != NULL) db_id_settle_locked(db, ids, n, status, slots);
     (void)db_set_hnsw_defer_link(prev_defer);
     pthread_rwlock_unlock(&db->rwlock);
@@ -646,14 +681,14 @@ static int db_insert_common(GV_Database *db, const float *data, size_t dimension
     uint64_t start_us = db_get_time_us();
     size_t slot = 0;
     uint64_t seq = 0;
-    GV_WAL *owed = NULL;
+    GV_WalOwed owed = { 0 };
     DbIdChunk ids;
     ids.ids = &point_id;
     ids.mode = GV_ID_ANY;
     int rc = db_insert_items(db, &it, 1, start_us, &status, &slot, &seq, &owed,
                              point_id != NULL && db->id_map != NULL ? &ids : NULL, want) == 1 ? 0 : -1;
 
-    if (rc == 0 && db_wal_settle(owed) != 0) {
+    if (rc == 0 && db_wal_settle(&owed) != 0) {
         GV_LOG_ERROR("db_add_vector: deferred WAL fsync failed - insert not durable");
         db_cdc_cancel(db, seq);
         rc = -1;
@@ -702,7 +737,7 @@ int db_add_vector_with_rich_metadata(GV_Database *db, const float *data, size_t 
 
 int db_sparse_insert_locked(GV_Database *db, const uint32_t *indices, const float *values,
                             size_t nnz, const char *const *keys, const char *const *vals,
-                            size_t count, size_t *out_slot) {
+                            size_t count, size_t *out_slot, GV_WalOwed *owed) {
     GV_SparseVector *sv = sparse_vector_create(db->dimension, indices, values, nnz);
     if (sv == NULL) return -1;
     GV_Vector holder = { 0, NULL, NULL };
@@ -719,11 +754,9 @@ int db_sparse_insert_locked(GV_Database *db, const uint32_t *indices, const floa
     db->count += 1;
     if (db->wal != NULL && !db->wal_replaying) {
         pthread_mutex_lock(&db->wal_mutex);
-        int r = wal_append_sparse_insert_at(db->wal, (uint64_t)slot, indices, values, nnz,
-                                            keys, vals, count);
-        if (r >= 0) __atomic_add_fetch(&db->total_wal_records, 1, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&db->wal_mutex);
-        if (r < 0) {
+        int r = wal_append_sparse_insert_at_deferred(db->wal, (uint64_t)slot, indices, values, nnz,
+                                                     keys, vals, count);
+        if (db_log_end(db, r, owed) != 0) {
             GV_LOG_ERROR("db_add_sparse_vector: WAL append failed - insert at slot %zu rolled back", slot);
             (void)sparse_index_delete(db->sparse_index, slot);
             return -1;
@@ -753,9 +786,10 @@ int db_add_sparse_vector(GV_Database *db, const uint32_t *indices, const float *
 
     db_write_lock(db);
     size_t slot = 0;
+    GV_WalOwed owed = { 0 };
     if (db->sparse_index == NULL ||
         db_sparse_insert_locked(db, indices, values, nnz, &metadata_key, &metadata_value, n_meta,
-                                &slot) != 0) {
+                                &slot, &owed) != 0) {
         pthread_rwlock_unlock(&db->rwlock);
         return -1;
     }
@@ -764,6 +798,11 @@ int db_add_sparse_vector(GV_Database *db, const uint32_t *indices, const float *
     uint64_t seq = db_cdc_reserve_locked(db);
     pthread_rwlock_unlock(&db->rwlock);
 
+    if (db_wal_settle(&owed) != 0) {
+        GV_LOG_ERROR("db_add_sparse_vector: deferred WAL fsync failed - insert not durable");
+        db_cdc_cancel(db, seq);
+        return -1;
+    }
     db_emit_change_seq(db, seq, GV_CDC_INSERT, GV_EVENT_INSERT, slot, NULL, 0);
     return 0;
 }
@@ -869,11 +908,11 @@ int db_insert_batch(GV_Database *db, const GV_BatchItem *items, const char *cons
         uint64_t start_us = db_get_time_us();
         size_t ok = 0;
         if (valid > 0) {
-            GV_WAL *owed = NULL;
+            GV_WalOwed owed = { 0 };
             idc.ids = ids != NULL ? ids + base : NULL;
             ok = db_insert_items(db, chunk, n, start_us, status, slots, seqs, &owed,
                                  ids != NULL ? &idc : NULL, SIZE_MAX);
-            (void)db_wal_settle(owed);
+            (void)db_wal_settle(&owed);
         }
 
         uint64_t end_us = db_get_time_us();
@@ -1001,7 +1040,7 @@ int db_delete_vector_by_index_locked(GV_Database *db, size_t vector_index) {
         return -1;
     }
 
-    GV_WAL *owed = NULL;
+    GV_WalOwed owed = { 0 };
     uint64_t mark = 0;
     int logged = db_log_begin(db, &mark);
     if (logged && db_log_end(db, wal_append_delete_deferred(db->wal, vector_index), &owed) != 0) {
@@ -1012,10 +1051,10 @@ int db_delete_vector_by_index_locked(GV_Database *db, size_t vector_index) {
 
     int status = db_delete_slot_locked(db, vector_index);
     if (status != 0) {
-        if (logged) db_wal_undo_locked(db, mark);
+        if (logged) db_wal_undo_locked(db, mark, &owed);
         return status;
     }
-    if (db_wal_settle(owed) != 0) {
+    if (db_wal_settle(&owed) != 0) {
         GV_LOG_ERROR("db_delete_vector_by_index: deferred WAL fsync failed - delete not durable");
         return -1;
     }
@@ -1091,7 +1130,7 @@ int db_update_vector_locked(GV_Database *db, size_t vector_index, const float *n
         return -1;
     }
 
-    GV_WAL *owed = NULL;
+    GV_WalOwed owed = { 0 };
     uint64_t mark = 0;
     int logged = db_log_begin(db, &mark);
     if (logged && db_log_end(db, wal_append_update_deferred(db->wal, vector_index, new_data, dimension,
@@ -1106,14 +1145,14 @@ int db_update_vector_locked(GV_Database *db, size_t vector_index, const float *n
             GV_LOG_ERROR("db_update_vector: WAL fsync failed - update not applied");
             return -1;
         }
-        owed = NULL;
+        wal_forget(&owed);
     }
     int on_heap = 0;
     float *nd = db_prepare_raw(db, new_data, dimension, &on_heap);
     int status = nd != NULL ? db_index_update(db, vector_index, nd, dimension) : -1;
     if (nd != NULL) gv_tls_free_or_heap(nd, on_heap);
     if (status != 0) {
-        if (logged) db_wal_undo_locked(db, mark);
+        if (logged) db_wal_undo_locked(db, mark, &owed);
         return -1;
     }
     GV_SoAStorage *rows = db_row_store(db);
@@ -1121,7 +1160,7 @@ int db_update_vector_locked(GV_Database *db, size_t vector_index, const float *n
         soa_storage_set_timestamp(rows, vector_index, gv_time_now_ms());
     }
     db->generation += 1;
-    if (db_wal_settle(owed) != 0) {
+    if (db_wal_settle(&owed) != 0) {
         GV_LOG_ERROR("db_update_vector: deferred WAL fsync failed - update not durable");
         return -1;
     }
@@ -1185,15 +1224,14 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
     }
 
     int status = -1;
+    GV_WalOwed owed = { 0 };
     if (db->index_type == GV_INDEX_TYPE_SPARSE) {
         if (db->sparse_index != NULL && vector_index < sparse_index_slot_count(db->sparse_index) &&
             db->wal != NULL && !db->wal_replaying) {
             pthread_mutex_lock(&db->wal_mutex);
-            int r = wal_append_sparse_meta(db->wal, (uint64_t)vector_index, metadata_keys,
-                                           metadata_values, metadata_count);
-            if (r >= 0) __atomic_add_fetch(&db->total_wal_records, 1, __ATOMIC_RELAXED);
-            pthread_mutex_unlock(&db->wal_mutex);
-            if (r < 0) return -1;
+            int r = wal_append_sparse_meta_deferred(db->wal, (uint64_t)vector_index, metadata_keys,
+                                                    metadata_values, metadata_count);
+            if (db_log_end(db, r, &owed) != 0) return -1;
         }
         if (db->sparse_index != NULL) {
             status = 0;
@@ -1207,7 +1245,7 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
                 }
             }
         }
-        return status;
+        return db_wal_settle(&owed) == 0 ? status : -1;
     }
 
     GV_SoAStorage *rows = db_row_store(db);
@@ -1221,7 +1259,6 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
         return -1;
     }
 
-    GV_WAL *owed = NULL;
     uint64_t mark = 0;
     const float *vector_data = db->wal != NULL ? soa_storage_get_data(rows, vector_index) : NULL;
     int logged = db_log_begin(db, &mark);
@@ -1239,7 +1276,7 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
     status = soa_storage_update_metadata(rows, vector_index, merged);
     if (status != 0) {
         metadata_free(merged);
-        if (logged) db_wal_undo_locked(db, mark);
+        if (logged) db_wal_undo_locked(db, mark, &owed);
     }
     if (db->metadata_index != NULL) {
         metadata_index_update(db->metadata_index, vector_index, NULL,
@@ -1250,7 +1287,7 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
         db->generation += 1;
     }
 
-    if (status == 0 && db_wal_settle(owed) != 0) {
+    if (status == 0 && db_wal_settle(&owed) != 0) {
         GV_LOG_ERROR("db_update_vector_metadata: deferred WAL fsync failed - update not durable");
         return -1;
     }

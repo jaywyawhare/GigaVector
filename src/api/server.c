@@ -18,6 +18,7 @@
 #include "api/maintenance.h"
 #include "core/log.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,12 @@ typedef struct {
     int discard_body;     /**< Probe/OPTIONS routes: never buffer an upload. */
     int identified;
     GV_ApiPrincipal identity;
+    GV_Server *server;
+    struct MHD_Connection *connection;
+    struct timespec start;
+    int routed;           /**< The request ran; only its answer is left. */
+    int lost;             /**< Its writes could not be made durable. */
+    GV_HttpResponse *response;
 } GV_ConnectionInfo;
 
 /**
@@ -73,6 +80,9 @@ struct GV_Server {
     uint64_t total_bytes_received;
     uint64_t error_count;
     pthread_mutex_t stats_mutex;
+    pthread_cond_t settled_cond;
+    size_t unsettled;     /**< Suspended requests whose writes the log still has to sync; guarded by stats_mutex. */
+    int stopping;         /**< Suspend no more requests; guarded by stats_mutex. */
 
     GV_HandlerContext handler_ctx;
 
@@ -206,6 +216,7 @@ static void request_completed_callback(void *cls,
     if (con_info) {
         gv_free(con_info->data);
         gv_free(con_info->query_string);
+        rest_response_free(con_info->response);
         gv_free(con_info);
     }
     *con_cls = NULL;
@@ -441,6 +452,85 @@ static struct MHD_Response *response_from_handler_body(GV_HttpResponse *http_res
 #endif
 }
 
+/** @brief Count, log and queue the answer of a request that ran and whose writes are settled. */
+static enum MHD_Result answer_routed(GV_Server *server, struct MHD_Connection *connection, const char *url,
+                                     const char *method, GV_ConnectionInfo *con_info) {
+    if (con_info->lost) {
+        rest_response_free(con_info->response);
+        con_info->response = rest_response_error(GV_HTTP_500_INTERNAL_ERROR, "not_durable",
+                                                 "The write could not be made durable");
+    }
+    GV_HttpResponse *http_response = con_info->response;
+    pthread_mutex_lock(&server->stats_mutex);
+    server->total_requests++;
+    if (!http_response || http_response->status >= 400) {
+        server->error_count++;
+    }
+    pthread_mutex_unlock(&server->stats_mutex);
+
+    if (server->config.enable_logging) {
+        int log_status = http_response ? (int)http_response->status : 500;
+        size_t log_bytes = (http_response && http_response->body) ? http_response->body_length : 0;
+        char esc_url[1024];
+        gv_json_escape(esc_url, sizeof(esc_url), url);
+        fprintf(stderr,
+                "{\"ts\":%lld,\"method\":\"%s\",\"path\":\"%s\",\"status\":%d,"
+                "\"latency_ms\":%.3f,\"bytes\":%zu}\n",
+                (long long)time(NULL), method ? method : "", esc_url, log_status,
+                rest_elapsed_ms(&con_info->start), log_bytes);
+    }
+
+    struct MHD_Response *mhd_response = NULL;
+    unsigned int status_code = GV_HTTP_500_INTERNAL_ERROR;
+
+    if (http_response && http_response->body) {
+        size_t sent = http_response->body_length;
+        mhd_response = response_from_handler_body(http_response);
+        if (mhd_response) {
+            status_code = http_response->status;
+            pthread_mutex_lock(&server->stats_mutex);
+            server->total_bytes_sent += sent;
+            pthread_mutex_unlock(&server->stats_mutex);
+        }
+    }
+    if (!mhd_response) {
+        static const char error[] = "{\"error\":\"Internal server error\"}";
+        status_code = GV_HTTP_500_INTERNAL_ERROR;
+        mhd_response = MHD_create_response_from_buffer(
+            sizeof(error) - 1, (void *)error, MHD_RESPMEM_PERSISTENT);
+    }
+
+    MHD_add_response_header(mhd_response, "Content-Type",
+                            http_response && http_response->content_type ?
+                            http_response->content_type : "application/json");
+    add_cors_headers(mhd_response, server, connection);
+
+    enum MHD_Result ret = MHD_queue_response(connection, status_code, mhd_response);
+    MHD_destroy_response(mhd_response);
+
+    return ret;
+}
+
+/** @brief Count a request about to be suspended; 0 when the server stops and it has to wait itself. */
+static int server_expect_settled(GV_Server *server) {
+    pthread_mutex_lock(&server->stats_mutex);
+    int ok = !server->stopping;
+    if (ok) server->unsettled++;
+    pthread_mutex_unlock(&server->stats_mutex);
+    return ok;
+}
+
+/** @brief The log settled the writes of @p arg, a suspended request: let it be answered. */
+static void request_settled(void *arg, int rc) {
+    GV_ConnectionInfo *con_info = (GV_ConnectionInfo *)arg;
+    GV_Server *server = con_info->server;
+    con_info->lost = rc != 0;
+    MHD_resume_connection(con_info->connection);
+    pthread_mutex_lock(&server->stats_mutex);
+    if (--server->unsettled == 0) pthread_cond_signal(&server->settled_cond);
+    pthread_mutex_unlock(&server->stats_mutex);
+}
+
 static enum MHD_Result answer_to_connection(void *cls,
                                              struct MHD_Connection *connection,
                                              const char *url,
@@ -471,6 +561,7 @@ static enum MHD_Result answer_to_connection(void *cls,
     }
 
     con_info = *con_cls;
+    if (con_info->routed) return answer_routed(server, connection, url, method, con_info);
     if (con_info->rejected) {
         *upload_data_size = 0;
         return MHD_YES;
@@ -565,61 +656,20 @@ static enum MHD_Result answer_to_connection(void *cls,
         }
     }
 
-    struct timespec req_start;
-    clock_gettime(CLOCK_MONOTONIC, &req_start);
-
-    GV_HttpResponse *http_response = rest_route(&server->handler_ctx, &request);
-
-    pthread_mutex_lock(&server->stats_mutex);
-    server->total_requests++;
-    if (!http_response || http_response->status >= 400) {
-        server->error_count++;
+    clock_gettime(CLOCK_MONOTONIC, &con_info->start);
+    db_wal_batch_begin();
+    con_info->response = rest_route(&server->handler_ctx, &request);
+    con_info->routed = 1;
+    con_info->server = server;
+    con_info->connection = connection;
+    if (db_wal_batch_owes() && server_expect_settled(server)) {
+        MHD_suspend_connection(connection);
+        int rc = db_wal_batch_end_later(request_settled, con_info);
+        if (rc != 1) request_settled(con_info, rc);
+        return MHD_YES;
     }
-    pthread_mutex_unlock(&server->stats_mutex);
-
-    if (server->config.enable_logging) {
-        int log_status = http_response ? (int)http_response->status : 500;
-        size_t log_bytes = (http_response && http_response->body) ? http_response->body_length : 0;
-        char esc_url[1024];
-        gv_json_escape(esc_url, sizeof(esc_url), url);
-        fprintf(stderr,
-                "{\"ts\":%lld,\"method\":\"%s\",\"path\":\"%s\",\"status\":%d,"
-                "\"latency_ms\":%.3f,\"bytes\":%zu}\n",
-                (long long)time(NULL), method ? method : "", esc_url, log_status,
-                rest_elapsed_ms(&req_start), log_bytes);
-    }
-
-    struct MHD_Response *mhd_response = NULL;
-    unsigned int status_code = GV_HTTP_500_INTERNAL_ERROR;
-
-    if (http_response && http_response->body) {
-        size_t sent = http_response->body_length;
-        mhd_response = response_from_handler_body(http_response);
-        if (mhd_response) {
-            status_code = http_response->status;
-            pthread_mutex_lock(&server->stats_mutex);
-            server->total_bytes_sent += sent;
-            pthread_mutex_unlock(&server->stats_mutex);
-        }
-    }
-    if (!mhd_response) {
-        static const char error[] = "{\"error\":\"Internal server error\"}";
-        status_code = GV_HTTP_500_INTERNAL_ERROR;
-        mhd_response = MHD_create_response_from_buffer(
-            sizeof(error) - 1, (void *)error, MHD_RESPMEM_PERSISTENT);
-    }
-
-    MHD_add_response_header(mhd_response, "Content-Type",
-                            http_response && http_response->content_type ?
-                            http_response->content_type : "application/json");
-    add_cors_headers(mhd_response, server, connection);
-
-    enum MHD_Result ret = MHD_queue_response(connection, status_code, mhd_response);
-    MHD_destroy_response(mhd_response);
-
-    rest_response_free(http_response);
-
-    return ret;
+    con_info->lost = db_wal_batch_end() != 0;
+    return answer_routed(server, connection, url, method, con_info);
 }
 
 #endif
@@ -709,11 +759,13 @@ GV_Server *server_create(GV_Database *db, const GV_ServerConfig *config) {
         gv_free(server);
         return NULL;
     }
+    pthread_cond_init(&server->settled_cond, NULL);
 
     GV_ApiPolicyConfig pc;
     server_policy_config(&server->config, &pc);
     server->policy = api_policy_create(&pc);
     if (!server->policy) {
+        pthread_cond_destroy(&server->settled_cond);
         pthread_mutex_destroy(&server->stats_mutex);
         gv_free(server);
         return NULL;
@@ -786,7 +838,7 @@ int server_start(GV_Server *server) {
 #ifndef MHD_USE_TLS
 #define MHD_USE_TLS MHD_USE_SSL
 #endif
-    unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
+    unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD | MHD_ALLOW_SUSPEND_RESUME;
     if (MHD_is_feature_supported(MHD_FEATURE_EPOLL) == MHD_YES) flags |= MHD_USE_EPOLL;
 
     if ((server->config.tls_cert_pem != NULL) != (server->config.tls_key_pem != NULL)) {
@@ -883,7 +935,12 @@ int server_stop(GV_Server *server) {
 
 #ifdef HAVE_MICROHTTPD
     if (server->daemon) {
+        pthread_mutex_lock(&server->stats_mutex);
+        server->stopping = 1;
+        while (server->unsettled > 0) pthread_cond_wait(&server->settled_cond, &server->stats_mutex);
+        pthread_mutex_unlock(&server->stats_mutex);
         MHD_stop_daemon(server->daemon);
+        server->stopping = 0;
         server->daemon = NULL;
     }
 #endif
@@ -915,6 +972,7 @@ void server_destroy(GV_Server *server) {
     collections_destroy(server->handler_ctx.collections);
     api_policy_destroy(server->policy);
 
+    pthread_cond_destroy(&server->settled_cond);
     pthread_mutex_destroy(&server->stats_mutex);
     gv_free(server);
 }

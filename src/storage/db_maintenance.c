@@ -143,7 +143,7 @@ static int db_wal_apply_insert(void *ctx, uint64_t slot, const float *data, size
     pthread_rwlock_wrlock(&db->rwlock);
     int saved_replaying = db->wal_replaying;
     db->wal_replaying = !rc->idempotent;
-    GV_WAL *owed = NULL;
+    GV_WalOwed owed = { 0 };
     int status = 0;
     size_t cur = db_slot_count(db);
     if (slot != GV_WAL_SLOT_NONE && slot < (uint64_t)cur) {
@@ -178,7 +178,7 @@ static int db_wal_apply_insert(void *ctx, uint64_t slot, const float *data, size
             status = -1;
         } else {
             db->total_wal_records += 1;
-            if (r > 0) owed = db->wal;
+            if (r > 0) wal_owe(&owed, db->wal);
         }
     }
     if (status == 0) {
@@ -190,7 +190,7 @@ static int db_wal_apply_insert(void *ctx, uint64_t slot, const float *data, size
     }
     db->wal_replaying = saved_replaying;
     pthread_rwlock_unlock(&db->rwlock);
-    if (status == 0 && db_wal_settle(owed) != 0) status = -1;
+    if (status == 0 && db_wal_settle(&owed) != 0) status = -1;
     return status;
 }
 
@@ -309,16 +309,17 @@ static int db_wal_apply_sparse_insert(void *ctx, uint64_t slot, const uint32_t *
     db->wal_replaying = 1;
     while (status == 0 && cur < slot) {
         size_t placed = 0;
-        status = db_sparse_insert_locked(db, NULL, NULL, 0, NULL, NULL, 0, &placed);
+        status = db_sparse_insert_locked(db, NULL, NULL, 0, NULL, NULL, 0, &placed, NULL);
         if (status == 0) status = sparse_index_delete(db->sparse_index, placed);
         cur = sparse_index_slot_count(db->sparse_index);
     }
     db->wal_replaying = pad_replaying;
-    if (status == 0) status = db_sparse_insert_locked(db, indices, values, nnz, keys, vals, count, NULL);
+    GV_WalOwed owed = { 0 };
+    if (status == 0) status = db_sparse_insert_locked(db, indices, values, nnz, keys, vals, count, NULL, &owed);
     if (status == 0) db->generation += 1;
     db->wal_replaying = saved_replaying;
     pthread_rwlock_unlock(&db->rwlock);
-    return status;
+    return db_wal_settle(&owed) == 0 ? status : -1;
 }
 
 static int db_wal_apply_sparse_meta(void *ctx, uint64_t slot, const char *const *keys,
@@ -584,10 +585,9 @@ int db_set_wal(GV_Database *db, const char *wal_path) {
     pthread_mutex_lock(&db->maint_mutex);
     pthread_rwlock_wrlock(&db->rwlock);
     pthread_mutex_lock(&db->wal_mutex);
-    if (db->wal) {
-        wal_close(db->wal);
-        db->wal = NULL;
-    }
+    GV_WAL *old = db->wal;
+    db->wal = NULL;
+    if (old != NULL) wal_retire(old);
     gv_free(db->wal_path);
     db->wal_path = new_path;
     int rc = 0;
@@ -602,6 +602,7 @@ int db_set_wal(GV_Database *db, const char *wal_path) {
     }
     pthread_mutex_unlock(&db->wal_mutex);
     pthread_rwlock_unlock(&db->rwlock);
+    wal_close(old);
     pthread_mutex_unlock(&db->maint_mutex);
     return rc;
 }
@@ -659,7 +660,11 @@ int db_compact_prepare(GV_Database *db, const uint8_t *record, size_t len, size_
         if (rc == 0) rc = db_delete_vector_by_index(db, at);
     }
     gv_free(blank);
-    return rc == 0 ? db_wal_settle(db->wal) : -1;
+    GV_WalOwed owed = { 0 };
+    pthread_rwlock_rdlock(&db->rwlock);
+    wal_owe(&owed, db->wal);
+    pthread_rwlock_unlock(&db->rwlock);
+    return db_wal_settle(&owed) == 0 ? rc : -1;
 }
 
 int db_compact_repeated(GV_Database *db, const uint8_t *record, size_t len, size_t before) {
@@ -940,17 +945,14 @@ static int db_compact_round(DbCompact *c, size_t *done) {
 }
 
 /** @brief Log the renumbering; write lock held. 0 or -1 with the log unchanged. */
-static int db_compact_log(DbCompact *c, GV_WAL **owed, uint64_t *mark) {
+static int db_compact_log(DbCompact *c, GV_WalOwed *owed, uint64_t *mark) {
     GV_Database *db = c->db;
     if (db->wal == NULL || db->wal_replaying) return 0;
     int deferred = 0;
     pthread_mutex_lock(&db->wal_mutex);
     *mark = wal_mark(db->wal);
     int rc = wal_append_compact(db->wal, c->drop, c->rows, &deferred);
-    if (rc == 0) __atomic_add_fetch(&db->total_wal_records, 1, __ATOMIC_RELAXED);
-    pthread_mutex_unlock(&db->wal_mutex);
-    if (rc == 0 && deferred) *owed = db->wal;
-    return rc;
+    return db_log_end(db, rc == 0 && deferred ? 1 : rc, owed);
 }
 
 /** @brief Carry the tier history over to the new numbering; write lock held. */
@@ -994,7 +996,7 @@ static void db_compact_swap(DbCompact *c) {
 }
 
 /** @brief Apply the last changes, log the renumbering and swap, all under the write lock; 0 or -1 with nothing changed. */
-static int db_compact_commit(DbCompact *c, GV_WAL **owed) {
+static int db_compact_commit(DbCompact *c, GV_WalOwed *owed) {
     GV_Database *db = c->db;
     size_t done;
     uint64_t mark = 0;
@@ -1005,8 +1007,7 @@ static int db_compact_commit(DbCompact *c, GV_WAL **owed) {
     if (rc == 0) rc = db_compact_log(c, owed, &mark);
     if (rc == 0 && point_id_remap(db->id_map, c->drop, c->to, c->rows) != 0) {
         rc = -1;
-        if (!db->wal_replaying) db_wal_undo_locked(db, mark);
-        *owed = NULL;
+        if (!db->wal_replaying) db_wal_undo_locked(db, mark, owed);
     }
     if (rc == 0) db_compact_swap(c);
     else soa_watch_end(c->old, &c->watch);
@@ -1060,7 +1061,7 @@ static int db_compact_bury(DbCompact *c) {
 int db_compact_rows(GV_Database *db, const uint8_t *drop) {
     if (!db_compact_supported(db)) return -1;
     DbCompact c = {.db = db, .type = db->index_type};
-    GV_WAL *owed = NULL;
+    GV_WalOwed owed = { 0 };
     c.side = (GV_Database *)gv_calloc(1, sizeof(*c.side));
     int rc = c.side != NULL ? db_compact_begin(&c, drop) : -1;
     db_maint_step("compact-begun");
@@ -1094,7 +1095,7 @@ int db_compact_rows(GV_Database *db, const uint8_t *drop) {
     db_maint_step("compact-swapped");
     if (rc == 0) {
         if (db->wal_replaying && c.type == GV_INDEX_TYPE_HNSW) gv_hnsw_bulk_begin(db->hnsw_index);
-        if (db_wal_settle(owed) != 0) {
+        if (db_wal_settle(&owed) != 0) {
             GV_LOG_ERROR("db_compact: WAL fsync failed - the log rejects writes until the next save");
             rc = -1;
         } else if (db->wal != NULL && !db->wal_replaying) {

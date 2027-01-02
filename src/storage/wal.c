@@ -54,7 +54,16 @@
 #define GV_WAL_WINDOW ((size_t)1 << 20)
 #define GV_WAL_WINDOW_AHEAD ((size_t)1 << 16)
 
+/** A caller to tell once a record is durable. */
+typedef struct WalAck {
+    struct WalAck *next;
+    uint64_t seq;
+    GV_WalDone done;
+    void *arg;
+} WalAck;
+
 struct GV_WAL {
+    size_t users;           /**< Open handle plus the GV_WalOwed that name this log; atomic. */
     FILE *file;
     char *path;
     size_t dimension;
@@ -78,9 +87,14 @@ struct GV_WAL {
     uint64_t wseq;          /**< Records appended so far; guarded by index_lock. */
     uint64_t dseq;          /**< Records known durable; guarded by gc_lock. */
     pthread_mutex_t gc_lock;
-    pthread_cond_t gc_cond;
+    pthread_cond_t gc_cond[2]; /**< Waiters of the running fdatasync at index round & 1, those of the next one at the other. */
     pthread_cond_t flush_cond;
+    unsigned round;         /**< Finished fdatasyncs; guarded by gc_lock. */
+    uint64_t covers;        /**< Last record the running fdatasync makes durable; guarded by gc_lock. */
     int gc_busy;            /**< A leader is inside fdatasync. */
+    int closed;             /**< wal_retire() ran: the files are gone; guarded by gc_lock. */
+    WalAck *acks;           /**< Callers the flusher has to tell, oldest first; guarded by gc_lock. */
+    WalAck **acks_end;
     unsigned period_ms;     /**< When nonzero, appends return unsynced and a flusher syncs this often. */
     int flusher_on;
     int flusher_stop;
@@ -135,6 +149,12 @@ static uint64_t wal_seq(GV_WAL *wal) {
     return s;
 }
 
+/** @brief Wake every thread waiting for durability; gc_lock held. */
+static void wal_wake_all(GV_WAL *wal) {
+    pthread_cond_broadcast(&wal->gc_cond[0]);
+    pthread_cond_broadcast(&wal->gc_cond[1]);
+}
+
 /** @brief Mark every record appended so far as durable after an external full sync. */
 static void wal_mark_durable(GV_WAL *wal) {
     pthread_mutex_lock(&wal->index_lock);
@@ -143,7 +163,7 @@ static void wal_mark_durable(GV_WAL *wal) {
     pthread_mutex_lock(&wal->gc_lock);
     if (s > wal->dseq && wal->sealed == NULL) wal->dseq = s;
     wal->dbytes = b;
-    pthread_cond_broadcast(&wal->gc_cond);
+    wal_wake_all(wal);
     pthread_mutex_unlock(&wal->gc_lock);
 }
 
@@ -155,26 +175,32 @@ static int wal_settle_sealed(const GV_WAL *wal, FILE *f, uint64_t end) {
     return gv_fsync_parent_dir(wal->path);
 }
 
-/** @brief Make records up to @p target and any sealed log durable; concurrent callers share one fdatasync. */
+/**
+ * @brief Make records up to @p target and any sealed log durable; concurrent callers share one fdatasync.
+ *
+ * One fdatasync runs at a time. Callers it covers wait for it; the others form the next group, of which one is woken to lead.
+ */
 static int wal_sync_upto(GV_WAL *wal, uint64_t target) {
     int rc = 0;
     pthread_mutex_lock(&wal->gc_lock);
     while (wal->dseq < target || wal->sealed != NULL) {
-        if (wal_writes_blocked(wal)) {
+        if (wal_writes_blocked(wal) || wal->closed) {
             rc = -1;
             break;
         }
         if (wal->gc_busy) {
-            pthread_cond_wait(&wal->gc_cond, &wal->gc_lock);
+            pthread_cond_wait(&wal->gc_cond[(wal->round + (target > wal->covers)) & 1], &wal->gc_lock);
             continue;
         }
         wal->gc_busy = 1;
+        wal->covers = UINT64_MAX;
         pthread_mutex_unlock(&wal->gc_lock);
         pthread_rwlock_rdlock(&wal->sync_lock);
         pthread_mutex_lock(&wal->gc_lock);
         pthread_mutex_lock(&wal->index_lock);
         uint64_t covered = wal->wseq, covered_bytes = wal->bytes;
         pthread_mutex_unlock(&wal->index_lock);
+        wal->covers = covered;
         uint64_t prev = wal->dbytes, rotations = wal->rotations, sealed_end = wal->sealed_end;
         FILE *f = wal->file, *sealed = wal->sealed;
         uint32_t version = wal->version;
@@ -192,41 +218,96 @@ static int wal_sync_upto(GV_WAL *wal, uint64_t target) {
             fclose(sealed);
             wal->sealed = NULL;
         }
-        pthread_cond_broadcast(&wal->gc_cond);
+        pthread_cond_broadcast(&wal->gc_cond[wal->round++ & 1]);
         if (r != 0) {
+            wal_wake_all(wal);
             rc = -1;
             break;
         }
+        pthread_cond_signal(&wal->gc_cond[wal->round & 1]);
     }
     pthread_mutex_unlock(&wal->gc_lock);
     return rc;
 }
 
-/** @brief Background loop that syncs the log every period_ms while appends skip fsync. */
+/** @brief Call and free every ack of @p list. */
+static void wal_acks_tell(WalAck *list, int rc) {
+    while (list != NULL) {
+        WalAck *a = list;
+        list = a->next;
+        a->done(a->arg, rc);
+        gv_free(a);
+    }
+}
+
+/** @brief Take the acks that are settled off the list, all of them once the log failed; gc_lock held. */
+static WalAck *wal_acks_take(GV_WAL *wal, int failed) {
+    WalAck *out = NULL, **end = &out, **at = &wal->acks;
+    while (*at != NULL) {
+        WalAck *a = *at;
+        if (!failed && a->seq > wal->dseq) {
+            at = &a->next;
+            continue;
+        }
+        *at = a->next;
+        a->next = NULL;
+        *end = a;
+        end = &a->next;
+    }
+    wal->acks_end = at;
+    return out;
+}
+
+/** @brief Wait on flush_cond, at most period_ms when that is set; gc_lock held. */
+static void wal_flusher_wait(GV_WAL *wal) {
+    unsigned ms = wal->period_ms;
+    if (ms == 0) {
+        pthread_cond_wait(&wal->flush_cond, &wal->gc_lock);
+        return;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(ms / 1000);
+    ts.tv_nsec += (long)((ms % 1000) * 1000000L);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&wal->flush_cond, &wal->gc_lock, &ts);
+}
+
+/** @brief Background loop that syncs the log every period_ms and whenever callers wait for an ack. */
 static void *wal_flusher_run(void *arg) {
     GV_WAL *wal = (GV_WAL *)arg;
     pthread_mutex_lock(&wal->gc_lock);
-    while (!wal->flusher_stop) {
-        unsigned ms = wal->period_ms;
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += (time_t)(ms / 1000);
-        ts.tv_nsec += (long)((ms % 1000) * 1000000L);
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
-        }
-        pthread_cond_timedwait(&wal->flush_cond, &wal->gc_lock, &ts);
-        if (wal->flusher_stop) break;
+    for (;;) {
+        if (wal->acks == NULL && !wal->flusher_stop) wal_flusher_wait(wal);
+        if (wal->acks == NULL && wal->flusher_stop) break;
+        if (wal->acks == NULL && wal->period_ms == 0) continue;
+        uint64_t target = wal->acks != NULL ? wal->acks->seq : UINT64_MAX;
         pthread_mutex_unlock(&wal->gc_lock);
-        (void)wal_sync_upto(wal, wal_seq(wal));
+        int rc = wal_sync_upto(wal, target != UINT64_MAX ? target : wal_seq(wal));
+        pthread_mutex_lock(&wal->gc_lock);
+        WalAck *settled = wal_acks_take(wal, 0);
+        WalAck *lost = rc != 0 ? wal_acks_take(wal, 1) : NULL;
+        pthread_mutex_unlock(&wal->gc_lock);
+        wal_acks_tell(settled, 0);
+        wal_acks_tell(lost, -1);
         pthread_mutex_lock(&wal->gc_lock);
     }
     pthread_mutex_unlock(&wal->gc_lock);
     return NULL;
 }
 
-/** @brief Stop and join the periodic flusher, if running. */
+/** @brief Start the flusher unless it runs; gc_lock held. 0 or -1. */
+static int wal_flusher_start(GV_WAL *wal) {
+    if (wal->flusher_on) return 0;
+    if (wal->closed || pthread_create(&wal->flusher, NULL, wal_flusher_run, wal) != 0) return -1;
+    wal->flusher_on = 1;
+    return 0;
+}
+
+/** @brief Stop and join the flusher, if running, after it told every waiting caller. */
 static void wal_flusher_stop(GV_WAL *wal) {
     pthread_mutex_lock(&wal->gc_lock);
     int on = wal->flusher_on;
@@ -248,12 +329,11 @@ int wal_set_sync_period_ms(GV_WAL *wal, unsigned ms) {
     if (ms == 0) return rc;
     pthread_mutex_lock(&wal->gc_lock);
     __atomic_store_n(&wal->period_ms, ms, __ATOMIC_SEQ_CST);
-    if (pthread_create(&wal->flusher, NULL, wal_flusher_run, wal) == 0) {
-        wal->flusher_on = 1;
-    } else {
+    if (wal_flusher_start(wal) != 0) {
         __atomic_store_n(&wal->period_ms, 0u, __ATOMIC_SEQ_CST);
         rc = -1;
     }
+    pthread_cond_signal(&wal->flush_cond);
     pthread_mutex_unlock(&wal->gc_lock);
     return rc;
 }
@@ -700,6 +780,8 @@ GV_WAL *wal_open_gen(const char *path, size_t dimension, uint32_t index_type, ui
     wal->gen = file_gen;
     wal->first_entry = lineage.first_entry;
     wal->sync_interval = 1;
+    wal->users = 1;
+    wal->acks_end = &wal->acks;
     if (pthread_rwlock_init(&wal->sync_lock, NULL) != 0) goto fail;
     if (pthread_mutex_init(&wal->index_lock, NULL) != 0) {
         pthread_rwlock_destroy(&wal->sync_lock);
@@ -710,7 +792,8 @@ GV_WAL *wal_open_gen(const char *path, size_t dimension, uint32_t index_type, ui
         pthread_rwlock_destroy(&wal->sync_lock);
         goto fail;
     }
-    pthread_cond_init(&wal->gc_cond, NULL);
+    pthread_cond_init(&wal->gc_cond[0], NULL);
+    pthread_cond_init(&wal->gc_cond[1], NULL);
     pthread_cond_init(&wal->flush_cond, NULL);
     long long end = wal_ftell(f);
     wal->bytes = end > 0 ? (uint64_t)end : 0;
@@ -805,10 +888,10 @@ int wal_append_insert_at(GV_WAL *wal, uint64_t slot, const float *data, size_t d
                           metadata_values, metadata_count, 0);
 }
 
-int wal_append_sparse_insert_at(GV_WAL *wal, uint64_t slot, const uint32_t *indices,
-                                const float *values, size_t nnz,
-                                const char *const *metadata_keys,
-                                const char *const *metadata_values, size_t metadata_count) {
+int wal_append_sparse_insert_at_deferred(GV_WAL *wal, uint64_t slot, const uint32_t *indices,
+                                         const float *values, size_t nnz,
+                                         const char *const *metadata_keys,
+                                         const char *const *metadata_values, size_t metadata_count) {
     if (wal == NULL || nnz > wal->dimension || (nnz > 0 && (indices == NULL || values == NULL)))
         return -1;
     WalBuf b;
@@ -819,19 +902,19 @@ int wal_append_sparse_insert_at(GV_WAL *wal, uint64_t slot, const uint32_t *indi
     wb_u32(&b, (uint32_t)nnz);
     for (size_t i = 0; i < nnz; i++) wb_u32(&b, indices[i]);
     wb_floats(&b, values, nnz);
-    int rc = wb_meta(&b, metadata_keys, metadata_values, metadata_count) == 0 ? wal_emit(wal, &b, 0) : -1;
+    int rc = wb_meta(&b, metadata_keys, metadata_values, metadata_count) == 0 ? wal_emit(wal, &b, 1) : -1;
     wb_free(&b);
     return rc;
 }
 
-int wal_append_sparse_meta(GV_WAL *wal, uint64_t slot, const char *const *metadata_keys,
-                           const char *const *metadata_values, size_t metadata_count) {
+int wal_append_sparse_meta_deferred(GV_WAL *wal, uint64_t slot, const char *const *metadata_keys,
+                                    const char *const *metadata_values, size_t metadata_count) {
     if (wal == NULL) return -1;
     WalBuf b;
     wb_init(&b);
     wb_u8(&b, GV_WAL_TYPE_SPARSE_META);
     wb_u64(&b, slot);
-    int rc = wb_meta(&b, metadata_keys, metadata_values, metadata_count) == 0 ? wal_emit(wal, &b, 0) : -1;
+    int rc = wb_meta(&b, metadata_keys, metadata_values, metadata_count) == 0 ? wal_emit(wal, &b, 1) : -1;
     wb_free(&b);
     return rc;
 }
@@ -839,6 +922,76 @@ int wal_append_sparse_meta(GV_WAL *wal, uint64_t slot, const char *const *metada
 int wal_fsync_deferred(GV_WAL *wal) {
     if (wal == NULL) return -1;
     return wal_sync_upto(wal, wal_seq(wal));
+}
+
+/** @brief Drop one use of @p wal; the last one frees it. */
+static void wal_release(GV_WAL *wal) {
+    if (__atomic_sub_fetch(&wal->users, 1, __ATOMIC_ACQ_REL) != 0) return;
+    pthread_cond_destroy(&wal->flush_cond);
+    pthread_cond_destroy(&wal->gc_cond[0]);
+    pthread_cond_destroy(&wal->gc_cond[1]);
+    pthread_mutex_destroy(&wal->gc_lock);
+    pthread_rwlock_destroy(&wal->sync_lock);
+    wal_index_drop_locked(wal);
+    wal_sealed_drop_locked(wal);
+    pthread_mutex_destroy(&wal->index_lock);
+    gv_free(wal->path);
+    gv_free(wal);
+}
+
+void wal_owe(GV_WalOwed *owed, GV_WAL *wal) {
+    if (wal == NULL) return;
+    if (owed->wal != wal) {
+        int lost = wal_settle(owed) != 0;
+        __atomic_add_fetch(&wal->users, 1, __ATOMIC_RELAXED);
+        *owed = (GV_WalOwed){ .wal = wal, .lost = lost };
+    }
+    owed->seq = wal_seq(wal);
+}
+
+void wal_owed_join(GV_WalOwed *into, GV_WalOwed *from) {
+    if (from->wal != NULL && from->wal == into->wal) {
+        if (from->seq > into->seq) into->seq = from->seq;
+        into->lost |= from->lost;
+        wal_forget(from);
+    } else if (from->wal != NULL || from->lost) {
+        if (wal_settle(into) != 0) from->lost = 1;
+        *into = *from;
+        *from = (GV_WalOwed){ 0 };
+    }
+}
+
+void wal_forget(GV_WalOwed *owed) {
+    if (owed->wal != NULL) wal_release(owed->wal);
+    *owed = (GV_WalOwed){ 0 };
+}
+
+int wal_settle(GV_WalOwed *owed) {
+    int rc = owed->wal != NULL && wal_sync_upto(owed->wal, owed->seq) != 0 ? -1 : 0;
+    if (owed->lost) rc = -1;
+    wal_forget(owed);
+    return rc;
+}
+
+int wal_settle_later(GV_WalOwed *owed, GV_WalDone done, void *arg) {
+    GV_WAL *wal = owed->wal;
+    WalAck *a = wal != NULL && !owed->lost ? (WalAck *)gv_alloc(sizeof(*a)) : NULL;
+    if (a == NULL) return -1;
+    *a = (WalAck){ .seq = owed->seq, .done = done, .arg = arg };
+    pthread_mutex_lock(&wal->gc_lock);
+    int queued = !wal->flusher_stop && wal_flusher_start(wal) == 0;
+    if (queued) {
+        if (wal->acks == NULL) pthread_cond_signal(&wal->flush_cond);
+        *wal->acks_end = a;
+        wal->acks_end = &a->next;
+    }
+    pthread_mutex_unlock(&wal->gc_lock);
+    if (!queued) {
+        gv_free(a);
+        return -1;
+    }
+    wal_forget(owed);
+    return 0;
 }
 
 /** @brief Build and append a DELETE record. */
@@ -901,9 +1054,9 @@ int wal_append_ivfdisk_append_deferred(GV_WAL *wal, uint64_t head_id, uint64_t v
     return wal_append_ivfdisk_impl(wal, head_id, vector_id, data, dimension, 1);
 }
 
-int wal_append_txn_at(GV_WAL *wal, const float *const *inserts, const uint64_t *slots,
-                      size_t dimension, size_t n_inserts,
-                      const uint64_t *delete_indices, size_t n_deletes) {
+int wal_append_txn_at_deferred(GV_WAL *wal, const float *const *inserts, const uint64_t *slots,
+                               size_t dimension, size_t n_inserts,
+                               const uint64_t *delete_indices, size_t n_deletes) {
     if (!wal) return -1;
     if (n_inserts > 0 && (inserts == NULL || dimension != wal->dimension || dimension == 0)) return -1;
     if (n_deletes > 0 && delete_indices == NULL) return -1;
@@ -925,14 +1078,15 @@ int wal_append_txn_at(GV_WAL *wal, const float *const *inserts, const uint64_t *
     }
     wb_u32(&b, (uint32_t)n_deletes);
     for (size_t i = 0; i < n_deletes; i++) wb_u64(&b, delete_indices[i]);
-    if (rc == 0) rc = wal_emit(wal, &b, 0);
+    if (rc == 0) rc = wal_emit(wal, &b, 1);
     wb_free(&b);
     return rc;
 }
 
 int wal_append_txn(GV_WAL *wal, const float *const *inserts, size_t dimension,
                    size_t n_inserts, const uint64_t *delete_indices, size_t n_deletes) {
-    return wal_append_txn_at(wal, inserts, NULL, dimension, n_inserts, delete_indices, n_deletes);
+    int rc = wal_append_txn_at_deferred(wal, inserts, NULL, dimension, n_inserts, delete_indices, n_deletes);
+    return rc > 0 ? wal_fsync_deferred(wal) : rc;
 }
 
 int wal_has_records(const GV_WAL *wal) {
@@ -1683,10 +1837,8 @@ int wal_dump(const char *path, size_t expected_dimension, uint32_t expected_inde
     return wal_replay_ops(path, expected_dimension, &ops, &d, expected_index_type);
 }
 
-void wal_close(GV_WAL *wal) {
-    if (wal == NULL) {
-        return;
-    }
+/** @brief Take @p wal off the list of open logs. */
+static void wal_unregister(const GV_WAL *wal) {
     pthread_mutex_lock(&g_wal_registry_lock);
     GV_WAL *head = __atomic_load_n(&g_wal_registry, __ATOMIC_ACQUIRE);
     if (head == wal) {
@@ -1700,22 +1852,33 @@ void wal_close(GV_WAL *wal) {
         }
     }
     pthread_mutex_unlock(&g_wal_registry_lock);
-    wal_flusher_stop(wal);
-    (void)wal_settle_rotation(wal);
-    if (wal->sealed) fclose(wal->sealed);
-    if (wal->file) {
-        wal_sync(wal->file);
-        fclose(wal->file);
+}
+
+void wal_retire(GV_WAL *wal) {
+    wal_unregister(wal);
+    (void)wal_sync_upto(wal, wal_seq(wal));
+    pthread_mutex_lock(&wal->gc_lock);
+    while (wal->gc_busy) pthread_cond_wait(&wal->gc_cond[wal->round & 1], &wal->gc_lock);
+    if (!wal->closed) {
+        wal->closed = 1;
+        if (wal->sealed) fclose(wal->sealed);
+        if (wal->file) {
+            wal_sync(wal->file);
+            fclose(wal->file);
+        }
+        wal->sealed = wal->file = NULL;
+        wal_wake_all(wal);
     }
-    pthread_cond_destroy(&wal->flush_cond);
-    pthread_cond_destroy(&wal->gc_cond);
-    pthread_mutex_destroy(&wal->gc_lock);
-    pthread_rwlock_destroy(&wal->sync_lock);
-    wal_index_drop_locked(wal);
-    wal_sealed_drop_locked(wal);
-    pthread_mutex_destroy(&wal->index_lock);
-    gv_free(wal->path);
-    gv_free(wal);
+    pthread_mutex_unlock(&wal->gc_lock);
+}
+
+void wal_close(GV_WAL *wal) {
+    if (wal == NULL) {
+        return;
+    }
+    wal_retire(wal);
+    wal_flusher_stop(wal);
+    wal_release(wal);
 }
 
 #define WAL_CKPT_GEN_MAGIC 0x434B5047u
@@ -2198,6 +2361,26 @@ static int wal_sealed_before(const char *path, char *seg, size_t size, uint64_t 
                ? wal_segment_info(seg, NULL, NULL, NULL, first) : -1;
 }
 
+/** @brief Of the first @p n entries of the live log at @p path, those a power cut leaves; syncs unless that is put off on purpose. */
+static uint64_t wal_durable_entries(const char *path, uint64_t n) {
+    GV_WalOwed owed = { 0 };
+    pthread_mutex_lock(&g_wal_registry_lock);
+    GV_WAL *w = wal_find_open_locked(path);
+    if (w != NULL && w->sync_interval <= 1 && wal_get_sync_period_ms(w) == 0) wal_owe(&owed, w);
+    pthread_mutex_unlock(&g_wal_registry_lock);
+    if (owed.wal == NULL) return n;
+    if (wal_sync_upto(w, owed.seq) != 0) {
+        pthread_mutex_lock(&w->gc_lock);
+        pthread_mutex_lock(&w->index_lock);
+        if (n > w->offset_count) n = w->offset_count;
+        while (n > 0 && (w->sealed != NULL || w->offsets[n - 1] >= w->dbytes)) n--;
+        pthread_mutex_unlock(&w->index_lock);
+        pthread_mutex_unlock(&w->gc_lock);
+    }
+    wal_forget(&owed);
+    return n;
+}
+
 void wal_positions(const char *path, uint64_t *first, uint64_t *end) {
     char seg[4200];
     uint64_t from = 0, n = 0;
@@ -2208,7 +2391,7 @@ void wal_positions(const char *path, uint64_t *first, uint64_t *end) {
         } while (from != wal_first_entry(path));
     }
     if (first != NULL && (path == NULL || wal_sealed_before(path, seg, sizeof(seg), first) != 0)) *first = from;
-    if (end != NULL) *end = from + n;
+    if (end != NULL) *end = from + (path != NULL ? wal_durable_entries(path, n) : 0);
 }
 
 /** @brief Read entry @p pos from the log sealed just before the live one; 0, or 1 when that log is not kept. */

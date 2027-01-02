@@ -118,6 +118,34 @@ int wal_append_update_deferred(GV_WAL *wal, size_t vector_index, const float *da
  */
 int wal_fsync_deferred(GV_WAL *wal);
 
+/** The records a writer still has to see durable before it reports success; keeps the log alive. Zeroed: none. */
+typedef struct {
+    GV_WAL *wal;
+    uint64_t seq;  /**< Last record of the writer. */
+    int lost;      /**< Records of another log that were owed before could not be made durable. */
+} GV_WalOwed;
+
+/** Told once whether records are durable: @p rc is 0 or -1. */
+typedef void (*GV_WalDone)(void *arg, int rc);
+
+/** @brief Note that the newest record of @p wal is owed too; the caller holds a lock that keeps @p wal open. */
+void wal_owe(GV_WalOwed *owed, GV_WAL *wal);
+
+/** @brief Move what @p from owes to @p into. */
+void wal_owed_join(GV_WalOwed *into, GV_WalOwed *from);
+
+/** @brief Owe nothing any more, without waiting. */
+void wal_forget(GV_WalOwed *owed);
+
+/** @brief Wait until the owed records are durable and owe nothing; 0 or -1. Call it without holding a database lock. */
+int wal_settle(GV_WalOwed *owed);
+
+/**
+ * @brief Have the log's own thread call @p done once the owed records are durable or lost, and owe nothing.
+ * @return 0, or -1 with nothing changed: the caller has to wait itself.
+ */
+int wal_settle_later(GV_WalOwed *owed, GV_WalDone done, void *arg);
+
 /**
  * @brief Whether a flush/fsync has failed on @p wal; a failed WAL rejects further appends.
  * @param wal WAL handle (NULL reports 0).
@@ -203,6 +231,12 @@ int wal_dump(const char *path, size_t expected_dimension, uint32_t expected_inde
  * @param wal WAL handle.
  */
 void wal_close(GV_WAL *wal);
+
+/**
+ * @brief First half of wal_close(): sync and close the files, so the path can be opened again while others still hold
+ *        what they owe to @p wal. Caller excludes appends; wal_close() must follow.
+ */
+void wal_retire(GV_WAL *wal);
 
 /**
  * @brief Set the fsync interval in records (group commit), after flushing what is pending.
@@ -393,15 +427,15 @@ typedef struct {
     int (*on_compact)(void *ctx, uint64_t rows, const uint8_t *runs, size_t runs_len);
 } GV_WALReplayOps;
 
-/** @brief Durable sparse row insert at @p slot (indices must be < the WAL dimension). */
-int wal_append_sparse_insert_at(GV_WAL *wal, uint64_t slot, const uint32_t *indices,
-                                const float *values, size_t nnz,
-                                const char *const *metadata_keys,
-                                const char *const *metadata_values, size_t metadata_count);
+/** @brief Deferred-fsync sparse row insert at @p slot (indices must be < the WAL dimension). */
+int wal_append_sparse_insert_at_deferred(GV_WAL *wal, uint64_t slot, const uint32_t *indices,
+                                         const float *values, size_t nnz,
+                                         const char *const *metadata_keys,
+                                         const char *const *metadata_values, size_t metadata_count);
 
-/** @brief Durable merge of metadata pairs into the sparse row at @p slot. */
-int wal_append_sparse_meta(GV_WAL *wal, uint64_t slot, const char *const *metadata_keys,
-                           const char *const *metadata_values, size_t metadata_count);
+/** @brief Deferred-fsync merge of metadata pairs into the sparse row at @p slot. */
+int wal_append_sparse_meta_deferred(GV_WAL *wal, uint64_t slot, const char *const *metadata_keys,
+                                    const char *const *metadata_values, size_t metadata_count);
 
 /** @brief wal_append_insert_at_deferred() that also deletes the row at @p old_slot: recovery sees both changes or neither. */
 int wal_append_replace_at_deferred(GV_WAL *wal, uint64_t slot, uint64_t old_slot, const float *data,
@@ -421,11 +455,11 @@ int wal_append_insert_at(GV_WAL *wal, uint64_t slot, const float *data, size_t d
 /**
  * @brief Append a whole transaction as one atomic record, with the slot of every insert.
  * @param slots Slot per insert, or NULL for a slot-less TXN record.
- * @return 0 on success (durable), -1 on error.
+ * @return As wal_append_insert_deferred().
  */
-int wal_append_txn_at(GV_WAL *wal, const float *const *inserts, const uint64_t *slots,
-                      size_t dimension, size_t n_inserts,
-                      const uint64_t *delete_indices, size_t n_deletes);
+int wal_append_txn_at_deferred(GV_WAL *wal, const float *const *inserts, const uint64_t *slots,
+                               size_t dimension, size_t n_inserts,
+                               const uint64_t *delete_indices, size_t n_deletes);
 
 /** @brief Deferred-fsync variant of wal_append_ivfdisk_append (see wal_append_insert_deferred). */
 int wal_append_ivfdisk_append_deferred(GV_WAL *wal, uint64_t head_id, uint64_t vector_id,

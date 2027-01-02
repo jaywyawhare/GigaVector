@@ -83,12 +83,11 @@ static int txn_is_deleted_locally(const GV_DBTxn *t, size_t idx) {
     return 0;
 }
 
-static void txn_deregister(GV_DBTxn *t) {
-    GV_Database *db = t->db;
-    if (!db) return;
+/** @brief Forget a transaction that read @p version. */
+static void txn_deregister(GV_Database *db, uint64_t version) {
     pthread_mutex_lock(&db->txn_mutex);
     for (size_t i = 0; i < db->txn_active_count; i++) {
-        if (db->txn_active_versions[i] == t->read_version) {
+        if (db->txn_active_versions[i] == version) {
             db->txn_active_versions[i] = db->txn_active_versions[db->txn_active_count - 1];
             db->txn_active_count--;
             break;
@@ -98,7 +97,7 @@ static void txn_deregister(GV_DBTxn *t) {
 }
 
 static void txn_free(GV_DBTxn *t) {
-    txn_deregister(t);
+    if (t->db != NULL) txn_deregister(t->db, t->read_version);
     for (size_t i = 0; i < t->ins_n; i++) gv_free(t->ins_data[i]);
     gv_free(t->ins_data);
     gv_free(t->del_idx);
@@ -151,16 +150,6 @@ int db_txn_search(GV_DBTxn *t, const float *query, size_t k,
     return (int)out;
 }
 
-/** @brief Abort @p t with @p rc after releasing the commit locks the caller holds. */
-static int txn_abort_locked(GV_DBTxn *t, int rc, int holds_wrlock) {
-    GV_Database *db = t->db;
-    if (holds_wrlock) pthread_rwlock_unlock(&db->rwlock);
-    pthread_mutex_unlock(&db->txn_mutex);
-    t->state = GV_TXN_ABORTED;
-    txn_free(t);
-    return rc;
-}
-
 /** @brief Remember that @p slot waits for GC; write lock held. Without memory GC finds it by a scan. */
 static void txn_pending_add(GV_Database *db, size_t slot) {
     if (db->txn_pending_n == db->txn_pending_cap) {
@@ -173,44 +162,82 @@ static void txn_pending_add(GV_Database *db, size_t slot) {
     db->txn_pending_slots[db->txn_pending_n++] = slot;
 }
 
-int db_commit(GV_DBTxn *t) {
-    if (!t) return -1;
-    if (t->state != GV_TXN_ACTIVE) return -1;
-    GV_Database *db = t->db;
+/** @brief Oldest version an open transaction reads, or @p none without one; caller holds txn_mutex. */
+static uint64_t txn_min_active_locked(const GV_Database *db, uint64_t none) {
+    if (db->txn_active_count == 0) return none;
+    uint64_t min = db->txn_active_versions[0];
+    for (size_t i = 1; i < db->txn_active_count; i++) {
+        if (db->txn_active_versions[i] < min) min = db->txn_active_versions[i];
+    }
+    return min;
+}
 
+/** @brief Version below which no reader needs deleted rows and every commit is durable. */
+static uint64_t txn_safe_below(GV_Database *db) {
+    pthread_mutex_lock(&db->txn_mutex);
+    uint64_t v = txn_min_active_locked(db, __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST)) + 1;
+    pthread_mutex_unlock(&db->txn_mutex);
+    return v;
+}
+
+/** What a commit leaves to do once its log record is durable or lost. Until then its read version stays registered. */
+typedef struct {
+    DbOnSettled on;
+    GV_Database *db;
+    uint64_t read_version;
+    uint64_t version;   /**< Commit version; 0 when the transaction was not applied. */
+    uint64_t epoch;     /**< Slot numbering of the slots below. */
+    size_t ins_n, del_n;
+    uint64_t slots[];   /**< Inserted rows, then deleted ones. */
+} TxnCommit;
+
+/** @brief Take back a commit that could not be made durable. */
+static void txn_undo(const TxnCommit *c) {
+    GV_Database *db = c->db;
+    pthread_rwlock_wrlock(&db->rwlock);
+    GV_SoAStorage *rows = db_row_store(db);
+    if (db_compaction_epoch(db) == c->epoch) {
+        for (size_t i = 0; i < c->ins_n; i++) (void)db_delete_slot_locked(db, (size_t)c->slots[i]);
+        for (size_t i = 0; i < c->del_n; i++) soa_storage_set_delete_version(rows, (size_t)c->slots[c->ins_n + i], 0);
+        db->generation += 1;
+    } else {
+        GV_LOG_ERROR("db_commit: a compaction renumbered the rows of a commit that is not durable; they stay visible");
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+}
+
+static size_t txn_gc(GV_Database *db, uint64_t safe_below, int wait);
+
+static void txn_settled(DbOnSettled *self, int durable) {
+    TxnCommit *c = (TxnCommit *)self;
+    if (c->version != 0 && !durable) txn_undo(c);
+    txn_deregister(c->db, c->read_version);
+    if (c->version != 0 && durable && c->del_n > 0) (void)txn_gc(c->db, txn_safe_below(c->db), 0);
+    gv_free(c);
+}
+
+/** @brief Check, apply and log @p t under the commit locks, filling in @p c; the log batch is the caller's. A GV_TxnResult or -1. */
+static int txn_apply(GV_DBTxn *t, TxnCommit *c) {
+    GV_Database *db = t->db;
     pthread_mutex_lock(&db->txn_mutex);
     pthread_rwlock_wrlock(&db->rwlock);
     GV_SoAStorage *rows = db_row_store(db);
-
-    if (t->del_n > 0 && db_compaction_epoch(db) != t->compaction_epoch) {
-        return txn_abort_locked(t, GV_TXN_CONFLICT, 1);
-    }
-    for (size_t i = 0; i < t->del_n; i++) {
+    int rc = t->del_n > 0 && rows == NULL ? -1 : GV_TXN_OK;
+    if (t->del_n > 0 && db_compaction_epoch(db) != t->compaction_epoch) rc = GV_TXN_CONFLICT;
+    for (size_t i = 0; rc == GV_TXN_OK && i < t->del_n; i++) {
         uint64_t dv = soa_storage_delete_version(rows, t->del_idx[i]);
-        if (dv != 0 && dv > t->read_version) return txn_abort_locked(t, GV_TXN_CONFLICT, 1);
+        if (dv != 0 && dv > t->read_version) rc = GV_TXN_CONFLICT;
     }
-    if (t->ins_n == 0 && t->del_n == 0) {
+    if (rc == GV_TXN_OK && t->ins_n > 0 && db_check_capacity_locked(db, t->ins_n) != 0) rc = -1;
+    if (rc != GV_TXN_OK || (t->ins_n == 0 && t->del_n == 0)) {
         pthread_rwlock_unlock(&db->rwlock);
         pthread_mutex_unlock(&db->txn_mutex);
-        t->state = GV_TXN_COMMITTED;
-        txn_free(t);
-        return GV_TXN_OK;
-    }
-    if (t->del_n > 0 && rows == NULL) return txn_abort_locked(t, -1, 1);
-    if (t->ins_n > 0 && db_check_capacity_locked(db, t->ins_n) != 0) {
-        return txn_abort_locked(t, -1, 1);
-    }
-
-    uint64_t *slots = t->ins_n ? (uint64_t *)gv_alloc(t->ins_n * sizeof(uint64_t)) : NULL;
-    uint64_t *dels = t->del_n ? (uint64_t *)gv_alloc(t->del_n * sizeof(uint64_t)) : NULL;
-    if ((t->ins_n && !slots) || (t->del_n && !dels)) {
-        gv_free(slots);
-        gv_free(dels);
-        return txn_abort_locked(t, -1, 1);
+        return rc;
     }
 
     uint64_t cv = __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST) + 1;
     uint64_t mark = db->wal != NULL ? wal_mark(db->wal) : 0;
+    uint64_t *slots = c->slots, *dels = slots + t->ins_n;
     size_t applied = 0, del_n = 0;
     int ok = 1;
     for (; applied < t->ins_n; applied++) {
@@ -234,28 +261,29 @@ int db_commit(GV_DBTxn *t) {
         soa_storage_set_delete_version(rows, idx, cv);
         dels[del_n++] = (uint64_t)idx;
     }
+    GV_WalOwed owed = { 0 };
     if (ok && db->wal != NULL) {
         pthread_mutex_lock(&db->wal_mutex);
-        if (wal_append_txn_at(db->wal, (const float *const *)t->ins_data, slots, t->dimension,
-                              t->ins_n, dels, del_n) != 0) {
+        int r = wal_append_txn_at_deferred(db->wal, (const float *const *)t->ins_data, slots, t->dimension,
+                                           t->ins_n, dels, del_n);
+        if (db_log_end(db, r, &owed) != 0) {
             GV_LOG_ERROR("db_commit: WAL append failed - transaction rolled back (not durable)");
             ok = 0;
         }
-        pthread_mutex_unlock(&db->wal_mutex);
     }
     if (!ok) {
         for (size_t i = 0; i < applied; i++) (void)db_delete_slot_locked(db, (size_t)slots[i]);
         for (size_t i = 0; i < del_n; i++) soa_storage_set_delete_version(rows, (size_t)dels[i], 0);
-        if (db->wal != NULL) {
-            pthread_mutex_lock(&db->wal_mutex);
-            (void)wal_rollback(db->wal, mark);
-            pthread_mutex_unlock(&db->wal_mutex);
-        }
-        gv_free(slots);
-        gv_free(dels);
-        return txn_abort_locked(t, -1, 1);
+        db_wal_undo_locked(db, mark, &owed);
+        pthread_rwlock_unlock(&db->rwlock);
+        pthread_mutex_unlock(&db->txn_mutex);
+        return -1;
     }
 
+    c->version = cv;
+    c->epoch = db_compaction_epoch(db);
+    c->ins_n = t->ins_n;
+    c->del_n = del_n;
     for (size_t i = 0; i < del_n; i++) txn_pending_add(db, (size_t)dels[i]);
     __atomic_store_n(&db->commit_version, cv, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&db->total_inserts, t->ins_n, __ATOMIC_RELAXED);
@@ -266,6 +294,7 @@ int db_commit(GV_DBTxn *t) {
     for (size_t i = 0; seqs && i < n_ev; i++) seqs[i] = db_cdc_reserve_locked(db);
     pthread_rwlock_unlock(&db->rwlock);
     pthread_mutex_unlock(&db->txn_mutex);
+    (void)db_wal_settle(&owed);
     for (size_t i = 0; seqs && i < t->ins_n; i++) {
         db_emit_change_seq(db, seqs[i], GV_CDC_INSERT, GV_EVENT_INSERT, (size_t)slots[i],
                            t->ins_data[i], t->dimension);
@@ -275,13 +304,26 @@ int db_commit(GV_DBTxn *t) {
                            (size_t)dels[i], NULL, 0);
     }
     gv_free(seqs);
-    gv_free(slots);
-    gv_free(dels);
-
-    t->state = GV_TXN_COMMITTED;
-    txn_free(t);
-    if (del_n > 0) (void)db_txn_gc_auto(db);
     return GV_TXN_OK;
+}
+
+int db_commit(GV_DBTxn *t) {
+    if (!t) return -1;
+    if (t->state != GV_TXN_ACTIVE) return -1;
+    int rc = -1;
+    TxnCommit *c = (TxnCommit *)gv_calloc(1, sizeof(*c) + (t->ins_n + t->del_n) * sizeof(uint64_t));
+    if (c != NULL) {
+        c->on.run = txn_settled;
+        c->db = t->db;
+        c->read_version = t->read_version;
+        db_wal_batch_begin();
+        rc = txn_apply(t, c);
+        t->db = NULL;
+        db_on_settled(&c->on);
+        if (db_wal_batch_end() != 0 && rc == GV_TXN_OK) rc = -1;
+    }
+    txn_free(t);
+    return rc;
 }
 
 int db_rollback(GV_DBTxn *t) {
@@ -289,16 +331,6 @@ int db_rollback(GV_DBTxn *t) {
     t->state = GV_TXN_ABORTED;
     txn_free(t);
     return 0;
-}
-
-/** @brief Oldest version an open transaction reads, or @p none without one; caller holds txn_mutex. */
-static uint64_t txn_min_active_locked(const GV_Database *db, uint64_t none) {
-    if (db->txn_active_count == 0) return none;
-    uint64_t min = db->txn_active_versions[0];
-    for (size_t i = 1; i < db->txn_active_count; i++) {
-        if (db->txn_active_versions[i] < min) min = db->txn_active_versions[i];
-    }
-    return min;
 }
 
 uint64_t db_txn_min_active_version(GV_Database *db) {
@@ -311,10 +343,7 @@ uint64_t db_txn_min_active_version(GV_Database *db) {
 
 size_t db_txn_gc_auto(GV_Database *db) {
     if (!db || !db_row_store(db)) return 0;
-    pthread_mutex_lock(&db->txn_mutex);
-    uint64_t safe_below = txn_min_active_locked(db, __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST)) + 1;
-    pthread_mutex_unlock(&db->txn_mutex);
-    return db_txn_gc(db, safe_below);
+    return txn_gc(db, txn_safe_below(db), 1);
 }
 
 typedef struct {
@@ -345,8 +374,8 @@ static int txn_gc_row(GV_Database *db, const GV_SoAStorage *rows, size_t i, TxnR
     return 0;
 }
 
-size_t db_txn_gc(GV_Database *db, uint64_t safe_below) {
-    if (!db) return 0;
+/** @brief Tombstone the rows deleted below @p safe_below. Without @p wait the records stay unsynced: the commits already are durable. */
+static size_t txn_gc(GV_Database *db, uint64_t safe_below, int wait) {
     TxnReclaim r = { .safe_below = safe_below };
     db_wal_batch_begin();
     pthread_rwlock_wrlock(&db->rwlock);
@@ -363,7 +392,9 @@ size_t db_txn_gc(GV_Database *db, uint64_t safe_below) {
             if (txn_gc_row(db, rows, i, &r)) txn_pending_add(db, i);
     }
     pthread_rwlock_unlock(&db->rwlock);
-    int durable = db_wal_batch_end() == 0;
+    int durable = 1;
+    if (wait) durable = db_wal_batch_end() == 0;
+    else db_wal_batch_drop();
     for (size_t k = 0; k < r.n; k++) {
         if (durable) {
             db_emit_change_seq(db, r.seqs[k], GV_CDC_DELETE, GV_EVENT_DELETE, r.ids[k], NULL, 0);
@@ -374,4 +405,8 @@ size_t db_txn_gc(GV_Database *db, uint64_t safe_below) {
     gv_free(r.ids);
     gv_free(r.seqs);
     return durable ? r.n : 0;
+}
+
+size_t db_txn_gc(GV_Database *db, uint64_t safe_below) {
+    return db != NULL ? txn_gc(db, safe_below, 1) : 0;
 }

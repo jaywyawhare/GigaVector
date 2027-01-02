@@ -36,7 +36,7 @@ static void test_slot_gap_replay(void) {
     const float *ins[1] = { c };
     uint64_t slots[1] = { 3 };
     uint64_t dels[1] = { 0 };
-    CHECK(wal_append_txn_at(w, ins, slots, DIM, 1, dels, 1) == 0, "log txn (slot 3, delete 0)");
+    CHECK(wal_append_txn_at_deferred(w, ins, slots, DIM, 1, dels, 1) == 1 && wal_fsync_deferred(w) == 0, "log txn (slot 3, delete 0)");
     wal_close(w);
 
     GV_Database *db = db_open(db_path, DIM, GV_INDEX_TYPE_FLAT);

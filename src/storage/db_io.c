@@ -499,20 +499,23 @@ int db_save(const GV_Database *db, const char *filepath) {
 }
 
 int db_wal_checkpoint(GV_Database *db) {
-    if (db == NULL || db->wal == NULL || db->filepath == NULL) {
-        return -1;
-    }
+    if (db == NULL || db->filepath == NULL) return -1;
+    pthread_mutex_lock(&db->wal_mutex);
+    int logged = db->wal != NULL;
+    pthread_mutex_unlock(&db->wal_mutex);
+    if (!logged) return -1;
     return db_save(db, db->filepath);
 }
 
 int db_wal_checkpoint_if_needed(GV_Database *db, size_t threshold_bytes) {
-    if (db == NULL || db->wal == NULL || db->filepath == NULL) {
+    if (db == NULL || db->filepath == NULL) {
         return 0;
     }
     pthread_mutex_lock(&db->wal_mutex);
+    int logged = db->wal != NULL;
     uint64_t sz = wal_size(db->wal);
     pthread_mutex_unlock(&db->wal_mutex);
-    if (sz < (uint64_t)threshold_bytes) {
+    if (!logged || sz < (uint64_t)threshold_bytes) {
         return 0;
     }
     return (db_wal_checkpoint(db) == 0) ? 1 : -1;

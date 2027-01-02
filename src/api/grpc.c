@@ -12,6 +12,7 @@
 #include "core/utils.h"
 #include "storage/database.h"
 #include "storage/db_index_ops.h"
+#include "storage/db_internal.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -363,6 +364,11 @@ typedef struct GV_GrpcConn {
     uint64_t client_key;
     GV_ApiPrincipal principal;
     struct GV_GrpcConn *next;
+    struct GV_GrpcServer *server;
+    uint8_t *reply;          /**< Frame to send once the request's writes are durable. */
+    size_t reply_len;
+    int lost;                /**< They could not be made durable. */
+    uint64_t start_us;
 } GV_GrpcConn;
 
 typedef struct {
@@ -373,6 +379,7 @@ typedef struct {
     const GV_ApiPrincipal *principal;
     int wide;
     int broken;             /**< A frame was not written whole, so the stream has lost its framing. */
+    GV_GrpcConn *hold;      /**< Keeps the reply while the thread's log batch is not durable; NULL to send at once. */
 } GV_GrpcIo;
 
 struct GV_GrpcServer {
@@ -398,6 +405,8 @@ struct GV_GrpcServer {
     int workers_stop;
     pthread_t *workers;
     size_t worker_count;
+    GV_GrpcConn *settled;    /**< Connections whose held reply can go out; guarded by queue_mutex. */
+    size_t unsettled;        /**< Connections waiting for the log; guarded by queue_mutex. */
 
     pthread_mutex_t ret_mutex;
     GV_GrpcConn *returned;
@@ -551,6 +560,16 @@ static int send_message(GV_GrpcIo *io, uint8_t msg_type, uint32_t request_id,
     header[4] = msg_type;
     gv_put_u32_be(header + 5, request_id);
 
+    if (io->hold && !io->hold->reply && db_wal_batch_owes()) {
+        uint8_t *reply = (uint8_t *)gv_alloc(9 + payload_len);
+        if (!reply) return -1;
+        memcpy(reply, header, 9);
+        if (payload_len > 0 && payload) memcpy(reply + 9, payload, payload_len);
+        io->hold->reply = reply;
+        io->hold->reply_len = 9 + payload_len;
+        io->broken = 0;
+        return 0;
+    }
     if (io_write_all(io, header, 9) != 0) return -1;
     if (payload_len > 0 && payload) {
         if (io_write_all(io, payload, payload_len) != 0) return -1;
@@ -1155,6 +1174,7 @@ static void conn_close(GV_GrpcServer *server, GV_GrpcConn *c) {
     if (c->tls) tls_close_conn(c->tls);
     if (c->fd >= 0) close(c->fd);
     gv_free(c->payload);
+    gv_free(c->reply);
     gv_free(c);
     GV_ATOMIC_DEC(&server->active_connections);
 }
@@ -1207,7 +1227,46 @@ static int queue_push(GV_GrpcServer *server, GV_GrpcConn *c) {
     return 1;
 }
 
-/** @brief Run one complete frame on a worker: auth handshake, rate limit, dispatch. */
+/** @brief Send the reply held for @p c, if any, and give the connection back to the loop. */
+static void worker_finish(GV_GrpcServer *server, GV_GrpcConn *c) {
+    if (c->reply) {
+        GV_GrpcIo io = {.server = server, .fd = c->fd, .tls = c->tls};
+        if (c->lost) {
+            grpc_fail(&io, gv_get_u32_be(c->hdr + 5), "the write could not be made durable");
+        } else {
+            io.deadline_us = trace_get_time_us() + 1000ULL * server->config.request_timeout_ms;
+            io.broken = io_write_all(&io, c->reply, c->reply_len) != 0;
+        }
+        if (io.broken) c->close_after = 1;
+        gv_free(c->reply);
+        c->reply = NULL;
+        c->lost = 0;
+    }
+    GV_ATOMIC_ADD(&server->total_latency_us, trace_get_time_us() - c->start_us);
+    GV_ATOMIC_INC(&server->latency_samples);
+    conn_reset_frame(server, c);
+    gv_tls_arena_reset();
+    conn_return(server, c);
+}
+
+/** @brief The log settled the writes of @p arg, a connection: let a worker answer it. */
+static void conn_settled(void *arg, int rc) {
+    GV_GrpcConn *c = (GV_GrpcConn *)arg;
+    GV_GrpcServer *server = c->server;
+    pthread_mutex_lock(&server->queue_mutex);
+    c->lost = rc != 0;
+    c->next = server->settled;
+    server->settled = c;
+    server->unsettled--;
+    if (server->workers_stop) pthread_cond_broadcast(&server->queue_cond);
+    else pthread_cond_signal(&server->queue_cond);
+    pthread_mutex_unlock(&server->queue_mutex);
+}
+
+/**
+ * @brief Run one complete frame on a worker: auth handshake, rate limit, dispatch. A reply to a write waits for the log
+ *        without the worker, which is free for the next request meanwhile.
+ */
 static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
     GV_GrpcMessage msg;
     memset(&msg, 0, sizeof(msg));
@@ -1217,8 +1276,9 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
     msg.payload = c->payload;
     msg.payload_len = c->payload_len;
 
-    GV_GrpcIo io = {server, c->fd, c->tls, 0, c->authenticated ? &c->principal : NULL, 0, 0};
-    uint64_t start_us = trace_get_time_us();
+    GV_GrpcIo io = {server, c->fd, c->tls, 0, c->authenticated ? &c->principal : NULL, 0, 0, c};
+    c->start_us = trace_get_time_us();
+    db_wal_batch_begin();
     GV_ATOMIC_INC(&server->total_requests);
     GV_ATOMIC_ADD(&server->bytes_received, 4 + msg.length);
 
@@ -1258,19 +1318,36 @@ static void worker_process(GV_GrpcServer *server, GV_GrpcConn *c) {
         dispatch_message(&io, &msg);
     }
     if (io.broken) c->close_after = 1;
-
-    GV_ATOMIC_ADD(&server->total_latency_us, trace_get_time_us() - start_us);
-    GV_ATOMIC_INC(&server->latency_samples);
-    conn_reset_frame(server, c);
-    gv_tls_arena_reset();
+    if (c->reply) {
+        pthread_mutex_lock(&server->queue_mutex);
+        server->unsettled++;
+        pthread_mutex_unlock(&server->queue_mutex);
+        int rc = db_wal_batch_end_later(conn_settled, c);
+        if (rc == 1) return;
+        pthread_mutex_lock(&server->queue_mutex);
+        server->unsettled--;
+        pthread_mutex_unlock(&server->queue_mutex);
+        c->lost = rc != 0;
+    } else {
+        (void)db_wal_batch_end();
+    }
+    worker_finish(server, c);
 }
 
 static void *worker_main(void *arg) {
     GV_GrpcServer *server = (GV_GrpcServer *)arg;
     for (;;) {
         pthread_mutex_lock(&server->queue_mutex);
-        while (!server->workers_stop && server->queue_len == 0) {
+        while (!server->settled && (server->workers_stop ? server->unsettled > 0 : server->queue_len == 0)) {
             pthread_cond_wait(&server->queue_cond, &server->queue_mutex);
+        }
+        if (server->settled) {
+            GV_GrpcConn *done = server->settled;
+            server->settled = done->next;
+            done->next = NULL;
+            pthread_mutex_unlock(&server->queue_mutex);
+            worker_finish(server, done);
+            continue;
         }
         if (server->workers_stop) {
             pthread_mutex_unlock(&server->queue_mutex);
@@ -1283,7 +1360,6 @@ static void *worker_main(void *arg) {
         wake_loop(server);
 
         worker_process(server, c);
-        conn_return(server, c);
     }
     return NULL;
 }
@@ -1379,6 +1455,7 @@ static void loop_accept(GV_GrpcServer *server, GV_GrpcConn **conns, size_t *ncon
             continue;
         }
         c->fd = fd;
+        c->server = server;
         GV_ATOMIC_INC(&server->active_connections);
         c->client_key = api_policy_client_key(server->policy, (struct sockaddr *)&peer, NULL);
         if (!api_policy_has_credentials(server->policy) && server->config.allow_unauthenticated) {
@@ -1789,7 +1866,7 @@ int grpc_get_stats(const GV_GrpcServer *server, GV_GrpcStats *stats) {
 static int client_roundtrip(int fd, uint8_t type, uint32_t request_id,
                             const uint8_t *payload, size_t len, GV_GrpcMessage *msg) {
     memset(msg, 0, sizeof(*msg));
-    GV_GrpcIo io = {NULL, fd, NULL, 0, NULL, 0, 0};
+    GV_GrpcIo io = {.fd = fd};
     if (send_message(&io, type, request_id, payload, len) != 0) return -1;
     if (recv_message(fd, msg, 16 * 1024 * 1024) != 0) return -1;
     if (msg->msg_type != GV_MSG_RESPONSE || !msg->payload || msg->payload_len < 4) {
@@ -1938,7 +2015,7 @@ int grpc_fuzz_dispatch_message(GV_GrpcServer *server, int response_fd,
 
     GV_ATOMIC_INC(&server->total_requests);
     GV_ATOMIC_ADD(&server->bytes_received, 4 + msg->length);
-    GV_GrpcIo io = {server, response_fd, NULL, 0, NULL, 0, 0};
+    GV_GrpcIo io = {.server = server, .fd = response_fd};
     dispatch_message(&io, msg);
     return GV_GRPC_OK;
 }

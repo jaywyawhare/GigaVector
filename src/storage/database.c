@@ -429,39 +429,56 @@ void db_cdc_cancel(GV_Database *db, uint64_t seq) {
     }
 }
 
+static _Thread_local DbOnSettled *g_on_settled = NULL;
+static _Thread_local DbOnSettled **g_on_settled_end = NULL;
+
+void db_on_settled(DbOnSettled *s) {
+    if (g_on_settled == NULL) g_on_settled_end = &g_on_settled;
+    s->next = NULL;
+    *g_on_settled_end = s;
+    g_on_settled_end = &s->next;
+}
+
+DbOnSettled *db_on_settled_swap(DbOnSettled *list) {
+    DbOnSettled *old = g_on_settled;
+    g_on_settled = list;
+    g_on_settled_end = &g_on_settled;
+    while (*g_on_settled_end != NULL) g_on_settled_end = &(*g_on_settled_end)->next;
+    return old;
+}
+
+void db_on_settled_run(DbOnSettled *list, int durable) {
+    while (list != NULL) {
+        DbOnSettled *s = list;
+        list = s->next;
+        s->run(s, durable);
+    }
+}
+
 /** One change event held back until the enclosing WAL batch is durable. */
 typedef struct {
+    DbOnSettled on;
     GV_Database *db;
     uint64_t seq;
     GV_CDCEventType cdc_type;
     GV_EventType wh_type;
     size_t vector_index;
-    float *data;
     size_t dimension;
+    float data[];
 } DbDeferredEmit;
-
-static _Thread_local DbDeferredEmit *g_emit_q = NULL;
-static _Thread_local size_t g_emit_n = 0, g_emit_cap = 0;
 
 static void db_emit_now(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
                         GV_EventType wh_type, size_t vector_index,
                         const float *vector_data, size_t dimension);
 
-void db_emit_flush_deferred(int durable) {
-    DbDeferredEmit *q = g_emit_q;
-    size_t n = g_emit_n;
-    g_emit_q = NULL;
-    g_emit_n = g_emit_cap = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (durable) {
-            db_emit_now(q[i].db, q[i].seq, q[i].cdc_type, q[i].wh_type, q[i].vector_index,
-                        q[i].data, q[i].dimension);
-        } else {
-            db_cdc_cancel(q[i].db, q[i].seq);
-        }
-        gv_free(q[i].data);
+static void db_emit_settled(DbOnSettled *self, int durable) {
+    DbDeferredEmit *e = (DbDeferredEmit *)self;
+    if (durable) {
+        db_emit_now(e->db, e->seq, e->cdc_type, e->wh_type, e->vector_index, e->dimension > 0 ? e->data : NULL, e->dimension);
+    } else {
+        db_cdc_cancel(e->db, e->seq);
     }
-    gv_free(q);
+    gv_free(e);
 }
 
 void db_emit_change_seq(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
@@ -470,23 +487,15 @@ void db_emit_change_seq(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
     if (db->wal_replaying) return;
     if (db->cdc_stream == NULL && db->webhook_mgr == NULL) return;
     if (db_wal_batch_active()) {
-        if (g_emit_n == g_emit_cap) {
-            size_t cap = g_emit_cap ? g_emit_cap * 2 : 16;
-            DbDeferredEmit *q = (DbDeferredEmit *)gv_realloc(g_emit_q, cap * sizeof(*q));
-            if (q == NULL) {
-                db_cdc_cancel(db, seq);
-                return;
-            }
-            g_emit_q = q;
-            g_emit_cap = cap;
+        size_t n = vector_data != NULL ? dimension : 0;
+        DbDeferredEmit *e = (DbDeferredEmit *)gv_alloc(sizeof(*e) + n * sizeof(float));
+        if (e == NULL) {
+            db_cdc_cancel(db, seq);
+            return;
         }
-        float *copy = NULL;
-        if (vector_data != NULL && dimension > 0) {
-            copy = (float *)gv_alloc(dimension * sizeof(float));
-            if (copy != NULL) memcpy(copy, vector_data, dimension * sizeof(float));
-        }
-        g_emit_q[g_emit_n++] = (DbDeferredEmit){ db, seq, cdc_type, wh_type, vector_index, copy,
-                                                 copy ? dimension : 0 };
+        *e = (DbDeferredEmit){ { NULL, db_emit_settled }, db, seq, cdc_type, wh_type, vector_index, n };
+        if (n > 0) memcpy(e->data, vector_data, n * sizeof(float));
+        db_on_settled(&e->on);
         return;
     }
     db_emit_now(db, seq, cdc_type, wh_type, vector_index, vector_data, dimension);
@@ -596,7 +605,7 @@ int db_add_vectors_parallel(GV_Database *db, const float *data, size_t count,
         db->generation += 1;
         db_update_memory_usage(db);
     } else {
-        if (mark != 0) db_wal_undo_locked(db, mark);
+        if (mark != 0) db_wal_undo_locked(db, mark, NULL);
         db_soa_truncate(db->soa_storage, 0);
     }
     int notify = rc == 0 && (db->cdc_stream != NULL || db->webhook_mgr != NULL);
@@ -613,14 +622,22 @@ int db_add_vectors_parallel(GV_Database *db, const float *data, size_t count,
 }
 
 void db_set_bulk_load(GV_Database *db, int on) {
-    if (db == NULL || db->wal == NULL) return;
-    wal_set_sync_interval(db->wal, on ? 8192 : 1);
+    if (db == NULL) return;
+    pthread_mutex_lock(&db->wal_mutex);
+    if (db->wal != NULL) wal_set_sync_interval(db->wal, on ? 8192 : 1);
+    pthread_mutex_unlock(&db->wal_mutex);
 }
 
 int db_set_wal_sync_period_ms(GV_Database *db, unsigned ms) {
     if (db == NULL) return -1;
+    GV_WalOwed owed = { 0 };
+    pthread_mutex_lock(&db->wal_mutex);
     db->wal_sync_period_ms = ms;
-    return db->wal != NULL ? wal_set_sync_period_ms(db->wal, ms) : 0;
+    wal_owe(&owed, db->wal);
+    pthread_mutex_unlock(&db->wal_mutex);
+    int rc = owed.wal != NULL ? wal_set_sync_period_ms(owed.wal, ms) : 0;
+    wal_forget(&owed);
+    return rc;
 }
 
 GV_WAL *db_wal_open(GV_Database *db) {
@@ -969,7 +986,11 @@ void db_free_rows(GV_Database *db) {
 /** @brief Stop the linker, close the log and free @p db with everything it owns. */
 static void db_free(GV_Database *db) {
     db_linker_stop(db);
-    wal_close(db->wal);
+    pthread_rwlock_wrlock(&db->rwlock);
+    GV_WAL *wal = db->wal;
+    db->wal = NULL;
+    pthread_rwlock_unlock(&db->rwlock);
+    wal_close(wal);
     point_id_destroy(db->id_map);
     db_free_rows(db);
     pthread_rwlock_destroy(&db->rwlock);

@@ -7,6 +7,7 @@
 #include "admin/webhook.h"
 #include "core/atomic_file.h"
 #include "core/id_bitmap.h"
+#include "storage/wal.h"
 
 /** Metadata key that stores a row's string id. */
 #define GV_ID_META_KEY "chunk_id"
@@ -107,8 +108,27 @@ void db_wal_batch_begin(void);
 int db_wal_batch_end(void);
 /** 1 while the calling thread is inside a WAL batch. */
 int db_wal_batch_active(void);
-/** Publish (@p durable) or cancel the change events this thread deferred during its batch. */
-void db_emit_flush_deferred(int durable);
+/** 1 when the calling thread's batch has records that are not known durable. */
+int db_wal_batch_owes(void);
+/**
+ * Close a WAL batch without waiting: 1 when @p done will be called, from another thread, once the batch is durable or
+ * lost; 0 or -1 when it is settled already, as from db_wal_batch_end().
+ */
+int db_wal_batch_end_later(GV_WalDone done, void *arg);
+/** Close a WAL batch whose records repeat what the log already holds durably: nobody waits for them. */
+void db_wal_batch_drop(void);
+
+/** Something to do once a batch is durable (1) or lost (0). */
+typedef struct DbOnSettled {
+    struct DbOnSettled *next;
+    void (*run)(struct DbOnSettled *self, int durable);  /**< Frees @p self. */
+} DbOnSettled;
+/** Run @p s when the calling thread's batch settles, after those added before it. */
+void db_on_settled(DbOnSettled *s);
+/** Replace what the calling thread's batch will run with @p list and return it. */
+DbOnSettled *db_on_settled_swap(DbOnSettled *list);
+/** Run @p list. */
+void db_on_settled_run(DbOnSettled *list, int durable);
 int db_add_vector_with_rich_metadata_at(GV_Database *db, const float *data, size_t dimension,
                                         const char *const *metadata_keys,
                                         const char *const *metadata_values,
@@ -158,17 +178,19 @@ int db_insert_batch(GV_Database *db, const GV_BatchItem *items, const char *cons
 /** Insert a sparse row (write lock held), logging it unless replaying; *out_slot gets its slot. */
 int db_sparse_insert_locked(GV_Database *db, const uint32_t *indices, const float *values,
                             size_t nnz, const char *const *keys, const char *const *vals,
-                            size_t count, size_t *out_slot);
-/** Drop the WAL records appended after @p mark, whose operation was not applied; write lock held. */
-void db_wal_undo_locked(GV_Database *db, uint64_t mark);
+                            size_t count, size_t *out_slot, GV_WalOwed *owed);
+/** Account the result of an append, note in @p owed what has to be synced, and drop wal_mutex; 0 or -1. */
+int db_log_end(GV_Database *db, int rc_from_append, GV_WalOwed *owed);
+/** Drop the WAL records appended after @p mark, whose operation was not applied, and @p owed unless NULL; write lock held. */
+void db_wal_undo_locked(GV_Database *db, uint64_t mark, GV_WalOwed *owed);
 /** 0 when @p vector_index names a live row (bounds + tombstone); write lock held. */
 int db_validate_slot_locked(const GV_Database *db, size_t vector_index);
 /** Take the write lock, first waiting out a running snapshot so a queued writer never holds up queries. */
 void db_write_lock(GV_Database *db);
 /** @brief Take the read lock ahead of writers that have not queued yet, so nonstop writers cannot starve maintenance. */
 void db_maint_read_lock(GV_Database *db);
-/** fsync a deferred WAL write now, or defer it to the enclosing WAL batch. */
-int db_wal_settle(GV_WAL *wal);
+/** Wait until @p owed is durable, or leave it to the enclosing WAL batch; 0 or -1. */
+int db_wal_settle(GV_WalOwed *owed);
 /** Toggle thread-local deferred HNSW linking in db_insert_locked; returns the previous value. */
 int db_set_hnsw_defer_link(int on);
 /** Link deferred HNSW rows under the read lock; caller holds no db lock. */
