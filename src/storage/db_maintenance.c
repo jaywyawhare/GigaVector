@@ -1071,6 +1071,7 @@ int db_compact_rows(GV_Database *db, const uint8_t *drop) {
         side->index_type = db->index_type;
         side->soa_storage = soa_storage_create(c.old->dimension, kept + kept / 64 + 256);
         if (side->soa_storage != NULL) soa_storage_bind_database(side->soa_storage, db);
+        gv_db_rows_to_file(db, side->soa_storage);
         rc = side->soa_storage != NULL && side->soa_storage->owner_db != NULL &&
              gv_pf_verify_all(c.old->pf) == 0 ? db_compact_copy_rows(&c, c.rows) : -1;
         db_maint_step("compact-copied");

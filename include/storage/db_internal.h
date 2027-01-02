@@ -113,6 +113,11 @@ int db_add_vector_with_rich_metadata_at(GV_Database *db, const float *data, size
                                         const char *const *metadata_keys,
                                         const char *const *metadata_values,
                                         size_t metadata_count, size_t *out_index);
+/**
+ * With GV_ROW_FILE=1, keep the vectors of the empty store @p rows of an HNSW or RaBitQ database in an unlinked file beside
+ * @p db, where the kernel can reclaim their pages; otherwise, or when that fails, they stay on the heap.
+ */
+void gv_db_rows_to_file(const GV_Database *db, GV_SoAStorage *rows);
 /** SoA storage that holds the active index's rows. */
 GV_SoAStorage *db_row_store(const GV_Database *db);
 /** Copy one live row and optionally its metadata (any lock held); same codes as db_get_vector_copy(). */

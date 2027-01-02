@@ -1272,6 +1272,18 @@ static GV_Database *db_open_without_snapshot(GV_Database *db, const char *filepa
     return db;
 }
 
+void gv_db_rows_to_file(const GV_Database *db, GV_SoAStorage *rows) {
+    const char *on = getenv("GV_ROW_FILE");
+    int codes = db->index_type == GV_INDEX_TYPE_HNSW || db->index_type == GV_INDEX_TYPE_RABITQ;
+    if (on == NULL || on[0] != '1' || !codes || db->filepath == NULL || rows == NULL) return;
+    char dir[1024];
+    const char *slash = strrchr(db->filepath, '/');
+    int n = slash == NULL ? 1 : slash == db->filepath ? 1 : (int)(slash - db->filepath);
+    if (snprintf(dir, sizeof(dir), "%.*s", n, slash == NULL ? "." : db->filepath) >= (int)sizeof(dir) ||
+        soa_storage_use_file(rows, dir) != 0)
+        GV_LOG_WARN("GV_ROW_FILE: no row file beside '%s' - vectors of new rows stay on the heap", db->filepath);
+}
+
 static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_IndexType index_type,
                                  const DbIndexConfig *cfg);
 
@@ -1659,6 +1671,7 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
         db_free(db);
         return NULL;
     }
+    gv_db_rows_to_file(db, db->soa_storage);
 
     FILE *in = fopen(filepath, "rb");
     if (in == NULL) {
