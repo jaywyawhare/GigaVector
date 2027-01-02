@@ -12,7 +12,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/random.h>
 #elif defined(_WIN32)
 #include <windows.h>
@@ -223,6 +223,16 @@ int gv_secure_random_bytes(unsigned char *buf, size_t len) {
 #elif defined(__linux__)
     ssize_t r = getrandom(buf, len, 0);
     if (r >= 0 && (size_t)r == len) return 0;
+#elif defined(__APPLE__)
+    if (len == 0) return 0;
+    size_t off = 0;
+    int got = 1;
+    while (off < len) {
+        size_t chunk = len - off > 256u ? 256u : len - off;
+        if (getentropy(buf + off, chunk) != 0) { got = 0; break; }
+        off += chunk;
+    }
+    if (got) return 0;
 #endif
 #if !defined(_WIN32)
     FILE *fp = fopen("/dev/urandom", "rb");
@@ -231,6 +241,10 @@ int gv_secure_random_bytes(unsigned char *buf, size_t len) {
         fclose(fp);
         if (n == len) return 0;
     }
+#endif
+#if defined(__APPLE__)
+    arc4random_buf(buf, len);
+    return 0;
 #endif
     fprintf(stderr, "GigaVector: FATAL: could not obtain cryptographic randomness\n");
     return -1;
