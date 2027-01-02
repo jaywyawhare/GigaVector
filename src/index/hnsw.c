@@ -563,7 +563,9 @@ static int hnsw_search_layer(const HQuery *hq, GV_HNSWScratch *s, size_t lc,
 #define HNSW_WALK_SLACK 0.75f
 #define HNSW_REFINE_SLACK 2.0f
 #define HNSW_REFINE_STEP 16u
+#define HNSW_BLUR_MAX 0.25f
 #define HNSW_AHEAD 2u
+#define HNSW_SORTED_BEAM 1024u
 
 /** Candidates of a walk on sketches, nearest estimate first; the first @c ef results among them set the limit. */
 typedef struct {
@@ -704,12 +706,13 @@ static size_t hnsw_refine(const HQuery *hq, GV_HNSWScratch *s, size_t covered, c
  * @brief Best-first search of layer 0 by sketch estimates, leaving the @p keep nearest by 8-bit codes in s->res.
  *
  * One node is opened ahead: its neighbours' sketches load while those of the node before are measured.
- * @return 0, 1 when sketches do not serve this query or too few of the candidates are eligible, -1 on OOM.
+ * @return 0, -1 on OOM, or 1 when another walk should answer: sketches do not serve this query, too few candidates are
+ * eligible, or the neighbours lie closer together than sketches can tell apart.
  */
 static int hnsw_search_sketched(const HQuery *hq, GV_HNSWScratch *s, const GV_HNSWPair *seeds, size_t nseeds, size_t ef,
                                 size_t keep, size_t *out_n) {
     const GV_HNSWIndex *ix = hq->index;
-    if (!hq->sqq || hq->qbin || hq->fkey || (hq->allowed && !hq->pass) || !__atomic_load_n(&ix->tail_all, __ATOMIC_ACQUIRE)) return 1;
+    if (!hq->sqq || hq->qbin || hq->fkey || ef > HNSW_SORTED_BEAM || (hq->allowed && !hq->pass) || !__atomic_load_n(&ix->tail_all, __ATOMIC_ACQUIRE)) return 1;
     const size_t covered = __atomic_load_n(&ix->tail->n, __ATOMIC_ACQUIRE);
     if (covered < ix->count / 2) return 1;
     size_t cap = (hq->pass ? 8 : 4) * ef + nseeds + 64;
@@ -742,7 +745,10 @@ static int hnsw_search_sketched(const HQuery *hq, GV_HNSWScratch *s, const GV_HN
     }
     gv_hnsw_sketch_query_free(&sq);
     if (p.cut && p.rn < ef) return 1;
-    *out_n = hnsw_refine(hq, s, covered, &p, HNSW_REFINE_SLACK * sq.spread, keep);
+    const float slack = HNSW_REFINE_SLACK * sq.spread;
+    *out_n = hnsw_refine(hq, s, covered, &p, slack, keep);
+    if (*out_n == keep && sq.spread > HNSW_BLUR_MAX * s->res[0].d) return 1;
+    if (*out_n == keep && keep < ef && s->res[0].d < ix->sq_noise) *out_n = hnsw_refine(hq, s, covered, &p, slack, ef);
     return 0;
 }
 
@@ -1623,7 +1629,7 @@ static void hnsw_tail_start(GV_HNSWIndex *ix) {
     ix->tail = hnsw_tail_create(ix, __atomic_load_n(&ix->link_floor, __ATOMIC_ACQUIRE));
 }
 
-#define GV_HNSW_SKETCH_MIN_DIM 128u
+#define GV_HNSW_SKETCH_MIN_DIM 192u
 #define GV_HNSW_SKETCH_PROBES 64u
 #define GV_HNSW_SKETCH_REGROW 8u
 
@@ -3109,7 +3115,8 @@ int gv_hnsw_snapshot_take(const void *index_ptr, GV_HNSWSnapshot *s) {
     s->nodes = ix->count;
     s->entry_point = gv_hnsw_ep_load(ix);
     s->codes = hnsw_sq_state(ix);
-    if (s->codes && __atomic_load_n(&ix->tail_all, __ATOMIC_ACQUIRE) && ix->tail->n >= ix->count / 2) s->sketches = ix->tail_at;
+    if (s->codes && __atomic_load_n(&ix->tail_all, __ATOMIC_ACQUIRE) && __atomic_load_n(&ix->tail->n, __ATOMIC_ACQUIRE) >= ix->count / 2)
+        s->sketches = __atomic_load_n(&ix->tail_at, __ATOMIC_ACQUIRE);
     s->norms = soa_storage_norms(ix->soa_storage);
     s->norm2 = s->norms == GV_SOA_NORMS_SHARED ? ix->soa_storage->norm2 : 0.0f;
     s->zero_rows = s->norms == GV_SOA_NORMS_SHARED ? ix->soa_storage->zero_rows : 0;

@@ -68,13 +68,18 @@ static int test_sketch_bounds(void) {
             CHECK(sk && gv_hnsw_sketch_reserve(sk, N) == 0, "sketch: create");
             for (size_t i = 0; i < N; ++i) CHECK(gv_hnsw_sketch_set(sk, i, v + i * dim) == 0, "sketch: set");
             sk->n = N;
-            int bad = 0, sharp = 0;
+            int bad = 0, sharp = 0, under = 0;
             for (int q = 0; q < NQ; ++q) {
                 float *qv = v + (size_t)(q * 17 + 1) * dim, low[N];
                 for (size_t m = 0; m < 3; ++m) {
                     GV_HNSWSketchQuery sq;
                     CHECK(gv_hnsw_sketch_query(&sq, sk, qv, metrics[m]) == 0, "sketch: query");
                     gv_hnsw_sketch_bounds(&sq, 0, N, low);
+                    const uint8_t *codes[N];
+                    float est[N];
+                    for (size_t i = 0; i < N; ++i) codes[i] = gv_hnsw_sketch_code(sk, i);
+                    gv_hnsw_sketch_estimates(&sq, codes, N, est);
+                    for (size_t i = 0; i < N; ++i) under += est[i] + 1e-4f * (1.0f + fabsf(est[i])) < low[i];
                     gv_hnsw_sketch_query_free(&sq);
                     for (size_t i = 0; i < N; ++i) {
                         float t = ref_dist(qv, v + i * dim, dim, metrics[m]);
@@ -85,6 +90,7 @@ static int test_sketch_bounds(void) {
             }
             if (bad > 3 * N * NQ / 200) fprintf(stderr, "dim %zu kind %d: %d of %d above\n", dim, kind, bad, 3 * N * NQ);
             CHECK(bad <= 3 * N * NQ / 200, "sketch: bounds stay below the distance");
+            CHECK(under == 0, "sketch: estimates are not below the bounds");
             CHECK(dim < 768 || sharp > N * NQ / 2, "sketch: bounds are useful at 768 dimensions");
             gv_hnsw_sketch_drop(sk, 10);
             CHECK(sk->n == N - 10 && sk->base == 10, "sketch: drop moves the base");
@@ -375,10 +381,156 @@ static int test_reopen_from_log(void) {
     return 0;
 }
 
+enum { WIDE = 256, WIDE_ROWS = 5000, WIDE_QUERIES = 40 };
+
+/** @brief Rows in clusters of @p per around centres one unit apart a dimension, @p spread wide. */
+static float *wide_rows(size_t per, float spread) {
+    float *v = malloc(sizeof(float) * WIDE_ROWS * WIDE), c[WIDE];
+    for (size_t i = 0; v && i < WIDE_ROWS; ++i) {
+        if (i % per == 0) fill(c, WIDE, 0);
+        for (size_t j = 0; j < WIDE; ++j) v[i * WIDE + j] = c[j] + spread * rnd();
+    }
+    return v;
+}
+
+/** @brief Recall@K of @p ix over the live ones of @p rows by @p metric; -1 when a deleted row comes back. */
+static double wide_recall(void *ix, const float *rows, const uint8_t *dead, size_t ef, GV_DistanceType metric) {
+    int hit = 0;
+    for (size_t q = 0; q < WIDE_QUERIES; ++q) {
+        const float *x = rows + q * 113 % WIDE_ROWS * WIDE;
+        float best[K];
+        for (int k = 0; k < K; ++k) best[k] = INFINITY;
+        for (size_t i = 0; i < WIDE_ROWS; ++i) {
+            float d = dead && dead[i] ? INFINITY : gv_distance_raw(x, rows + i * WIDE, WIDE, metric);
+            for (int k = 0; k < K; ++k)
+                if (d < best[k]) { float u = best[k]; best[k] = d; d = u; }
+        }
+        GV_SearchResult r[K];
+        int n = gv_hnsw_search_ids(ix, x, WIDE, K, ef, metric, NULL, r);
+        for (int i = 0; i < n; ++i) {
+            if (dead && dead[r[i].id]) return -1.0;
+            hit += r[i].distance <= best[K - 1] + 1e-4f * (1.0f + fabsf(best[K - 1]));
+        }
+    }
+    return hit / (double)(WIDE_QUERIES * K);
+}
+
+static void *wide_index(const float *rows, GV_DistanceType metric, int sq8) {
+    GV_HNSWConfig cfg = {.M = 16, .efConstruction = 100, .efSearch = 50, .distance_type = metric, .sq8 = sq8};
+    void *ix = gv_hnsw_create(WIDE, &cfg, NULL);
+    for (size_t i = 0; ix && i < WIDE_ROWS; ++i)
+        if (gv_hnsw_insert_raw(ix, rows + i * WIDE, WIDE) != 0) return NULL;
+    return ix;
+}
+
+/** @brief 1 when every sketch of @p h is the one its vector, links and deleted flag call for. */
+static int sketches_true(const GV_HNSWIndex *h) {
+    size_t stride = h->tail->stride, code = h->tail->bits / 8;
+    uint8_t *want = calloc(1, stride);
+    int ok = want != NULL;
+    for (size_t i = 0; ok && i < h->tail->n; ++i) {
+        const uint8_t *have = gv_hnsw_sketch_code(h->tail, i);
+        ok = gv_hnsw_sketch_encode(h->tail, soa_storage_row(h->soa_storage, h->nodes[i].vector_index), want) == 0 &&
+             memcmp(have, want, code) == 0 && gv_hnsw_sketch_terms(h->tail, have)->tag == gv_hnsw_tag(h, i) &&
+             gv_hnsw_sketch_terms(h->tail, have)->norm2 == gv_hnsw_sketch_terms(h->tail, want)->norm2;
+    }
+    free(want);
+    return ok;
+}
+
+/** @brief Save @p ix as sections and map it again into @p st; NULL on failure. */
+static void *remap(void *ix, GV_SoAStorage *st) {
+    char path[256];
+    void *back = NULL;
+    GV_PfWriter w;
+    gv_test_make_temp_path(path, sizeof(path), "sketches", ".bin");
+    FILE *f = fopen(path, "wb");
+    if (!f || gv_pfw_open(&w, f) != 0 || gv_hnsw_save_sections(ix, &w) != 0 || gv_pfw_finish(&w) != 0 || fclose(f) != 0) return NULL;
+    f = fopen(path, "rb");
+    GV_PageFile *pf = f ? gv_pf_open(f, path) : NULL;
+    if (pf && gv_hnsw_load_sections(&back, pf, WIDE, st) != 0) back = NULL;
+    if (pf) {
+        gv_pf_opened(pf, 0);
+        gv_pf_unref(pf);
+    }
+    if (f) fclose(f);
+    remove(path);
+    return back;
+}
+
+/** @brief Walks on sketches keep their recall and their rows right through deletes, updates, snapshots and old files. */
+static int test_sketch_walk(void) {
+    const GV_DistanceType metrics[] = {GV_DISTANCE_EUCLIDEAN, GV_DISTANCE_COSINE};
+    float *rows = wide_rows(50, 1.0f);
+    CHECK(rows, "sketch walk: rows");
+    for (int m = 0; m < 2; ++m) {
+        static uint8_t dead[WIDE_ROWS];
+        memset(dead, 0, sizeof(dead));
+        void *ix = wide_index(rows, metrics[m], 0);
+        GV_HNSWIndex *h = (GV_HNSWIndex *)ix;
+        CHECK(ix && h->tail_all && h->tail->n + 64 > WIDE_ROWS, "sketch walk: inserts leave sketches behind");
+        CHECK(sketches_true(h), "sketch walk: sketches match rows");
+        CHECK(wide_recall(ix, rows, NULL, 50, metrics[m]) >= 0.95, "sketch walk: recall");
+        for (size_t i = 0; i < WIDE_ROWS; i += 3) {
+            CHECK(gv_hnsw_delete_by_vector_index(ix, i) == 0, "sketch walk: delete");
+            dead[i] = 1;
+        }
+        CHECK(wide_recall(ix, rows, dead, 50, metrics[m]) >= 0.95, "sketch walk: recall without the deleted rows");
+        float keep[WIDE];
+        memcpy(keep, rows + 7 * WIDE, sizeof(keep));
+        for (size_t j = 0; j < WIDE; ++j) rows[7 * WIDE + j] = rows[4001 * WIDE + j] + 0.01f * rnd();
+        CHECK(gv_hnsw_update_by_vector_index(ix, 7, rows + 7 * WIDE, WIDE) == 0, "sketch walk: update");
+        GV_SearchResult r[1];
+        CHECK(gv_hnsw_search_ids(ix, rows + 7 * WIDE, WIDE, 1, 50, metrics[m], NULL, r) == 1 && r[0].id == 7,
+              "sketch walk: updated row is found at its new place");
+        CHECK(sketches_true(h), "sketch walk: sketches follow deletes and updates");
+
+        for (int old = 0; old < 2; ++old) {
+            h->tail_all = !old;
+            GV_SoAStorage *st = soa_storage_create(WIDE, 0);
+            void *back = remap(ix, st);
+            h->tail_all = 1;
+            GV_HNSWIndex *b = (GV_HNSWIndex *)back;
+            CHECK(back && b->tail_all == !old, "sketch walk: a file has sketches when its index had");
+            CHECK(old || (b->tail->n == WIDE_ROWS && sketches_true(b)), "sketch walk: mapped sketches are complete");
+            CHECK(wide_recall(back, rows, dead, 50, metrics[m]) >= 0.95, "sketch walk: recall after reopening");
+            for (int i = 0; i < 200; ++i) (void)wide_recall(back, rows, dead, 10, metrics[m]);
+            CHECK(b->tail_all && b->tail->n + 64 > WIDE_ROWS && sketches_true(b), "sketch walk: queries sketch an old file");
+            for (size_t i = 0; i < 200; ++i) CHECK(gv_hnsw_insert_raw(back, rows + i * WIDE, WIDE) == 0, "sketch walk: insert after reopening");
+            CHECK(b->tail->n + 64 > b->count && sketches_true(b), "sketch walk: new rows are sketched too");
+            gv_hnsw_destroy(back);
+            soa_storage_destroy(st);
+        }
+        gv_hnsw_destroy(ix);
+        memcpy(rows + 7 * WIDE, keep, sizeof(keep));
+    }
+    free(rows);
+    return 0;
+}
+
+/** @brief Rows crowded closer together than sketches or codes can tell apart are found as well as on floats. */
+static int test_sketch_crowds(void) {
+    const float spread[] = {0.05f, 0.001f};
+    for (int c = 0; c < 2; ++c) {
+        float *rows = wide_rows(60, spread[c]);
+        void *ix = rows ? wide_index(rows, GV_DISTANCE_EUCLIDEAN, 0) : NULL, *floats = rows ? wide_index(rows, GV_DISTANCE_EUCLIDEAN, -1) : NULL;
+        CHECK(ix && floats && ((GV_HNSWIndex *)ix)->tail_all, "crowds: index");
+        double got = wide_recall(ix, rows, NULL, 100, GV_DISTANCE_EUCLIDEAN), want = wide_recall(floats, rows, NULL, 100, GV_DISTANCE_EUCLIDEAN);
+        printf("crowds %g: recall %.3f, on floats %.3f\n", (double)spread[c], got, want);
+        CHECK(got >= want - 0.03, "crowds: recall holds against the float graph");
+        gv_hnsw_destroy(ix);
+        gv_hnsw_destroy(floats);
+        free(rows);
+    }
+    return 0;
+}
+
 int main(void) {
     make_rows();
     int failed = 0;
     failed |= test_sketch_bounds();
+    failed |= test_sketch_walk();
+    failed |= test_sketch_crowds();
     failed |= test_tail_scan();
     failed |= test_tail_overtaken();
     failed |= test_links_stay_visible();
