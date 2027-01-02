@@ -374,6 +374,36 @@ int gv_id_bits_or(GV_IdBits *s, const GV_IdBitmap *b)
     return 0;
 }
 
+int gv_id_bits_or_diff(GV_IdBits *s, const GV_IdBits *plus, const GV_IdBits *minus)
+{
+    if (plus->words > 0 && id_bits_cover(s, (uint64_t)plus->words * 64 - 1) != 0) return -1;
+    size_t both = !minus ? 0 : minus->words < plus->words ? minus->words : plus->words;
+    for (size_t w = 0; w < both; w++) s->bits[w] |= plus->bits[w] & ~minus->bits[w];
+    for (size_t w = both; w < plus->words; w++) s->bits[w] |= plus->bits[w];
+    return 0;
+}
+
+void gv_id_bits_clear(GV_IdBits *s, const GV_IdBitmap *b)
+{
+    for (size_t i = 0; b && i < b->nchunks; i++) {
+        const GV_IdChunk *ch = &b->chunks[i];
+        if (ch->key >= s->words / GV_IDBM_BITMAP_WORDS) break;
+        uint64_t *to = s->bits + (size_t)ch->key * GV_IDBM_BITMAP_WORDS;
+        if (ch->type == GV_IDBM_CONT_BITMAP) {
+            for (size_t w = 0; w < GV_IDBM_BITMAP_WORDS; w++) to[w] &= ~ch->c.bits[w];
+        } else {
+            for (uint32_t j = 0; j < ch->card; j++) bitmap_clear_bit(to, ch->c.arr[j]);
+        }
+    }
+}
+
+size_t gv_id_bits_count(const GV_IdBits *s)
+{
+    size_t n = 0;
+    for (size_t w = 0; w < s->words; w++) n += (size_t)gv_popcount64(s->bits[w]);
+    return n;
+}
+
 GV_IdBitmap *gv_id_bits_finish(GV_IdBits *s, int keep)
 {
     GV_IdBitmap *out = keep ? gv_id_bitmap_create() : NULL;

@@ -1,5 +1,7 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "multimodal/metadata_index.h"
 #include "core/types.h"
 
@@ -220,6 +222,92 @@ static int test_many_keys_grow(void) {
     return 0;
 }
 
+enum { RANGE_ROWS = 20000 };
+
+/** Value of a row: whole numbers over @p span, some with text after them, now and then a word or NaN. */
+static void range_value(unsigned r, unsigned span, char *out, size_t cap) {
+    if (r % 211 == 0) snprintf(out, cap, "%s", r % 2 ? "word" : "nan");
+    else snprintf(out, cap, r % 17 == 0 ? "%dkg" : "%d", (int)(r / 251 % span) - (int)span / 4);
+}
+
+static int range_matches(const char *val, double lo, double hi, int open) {
+    char *end;
+    double x = strtod(val, &end);
+    if (end == val || ((open & 4) && *end)) return 0;
+    return (open & 1 ? x > lo : x >= lo) && (open & 2 ? x < hi : x <= hi);
+}
+
+/** Ranges stay equal to a scan of the rows over inserts, updates and removals, for few and many values. */
+static int range_check(unsigned span, int twice) {
+    static char held[RANGE_ROWS][16];
+    GV_MetadataIndex *idx = metadata_index_create();
+    unsigned rng = span;
+    memset(held, 0, sizeof(held));
+    for (int step = 0; step < 60; step++) {
+        for (int i = 0; i < (step ? 300 : RANGE_ROWS); i++) {
+            rng = rng * 1664525u + 1013904223u;
+            size_t row = step ? (rng >> 7) % RANGE_ROWS : (size_t)i;
+            if (held[row][0]) ASSERT(metadata_index_remove(idx, "n", held[row], row) == 0, "remove");
+            held[row][0] = 0;
+            if (rng >> 29 == 0) continue;
+            range_value((rng >> 3) + (unsigned)step * 7919u, span, held[row], sizeof(held[row]));
+            ASSERT(metadata_index_add(idx, "n", held[row], row) == 0, "add");
+        }
+        if (twice && step == 30) ASSERT(metadata_index_add(idx, "n", "1e9", 3) == 0 && held[3][0], "second value of a row");
+        rng = rng * 1664525u + 1013904223u;
+        double lo = (double)((rng >> 5) % span) - span / 4.0, hi = lo + (double)((rng >> 11) % span);
+        if (step % 5 == 0) lo = -INFINITY;
+        if (step % 7 == 0) hi = INFINITY;
+        int open = step % 8;
+        GV_IdBits got = {0};
+        ASSERT(metadata_index_range(idx, "n", lo, hi, open, &got) == 0, "range");
+        for (size_t row = 0; row < RANGE_ROWS; row++) {
+            int want = held[row][0] && range_matches(held[row], lo, hi, open);
+            if (twice && step >= 30 && row == 3 && range_matches("1e9", lo, hi, open)) want = 1;
+            ASSERT(gv_id_bits_has(&got, row) == want, "range equals the rows");
+        }
+        gv_id_bitmap_free(gv_id_bits_finish(&got, 0));
+        const GV_IdBits *present = metadata_index_present(idx, "n");
+        ASSERT((present == NULL) == (twice && step >= 30), "a row with two values has no row set");
+        for (size_t row = 0; present && row < RANGE_ROWS; row++)
+            ASSERT(gv_id_bits_has(present, row) == (held[row][0] != 0), "present equals the rows");
+    }
+    metadata_index_destroy(idx);
+    return 0;
+}
+
+static int test_ranges_match_rows(void) {
+    ASSERT(range_check(100000, 0) == 0, "many values");
+    ASSERT(range_check(3000, 0) == 0, "values around the listing limit");
+    ASSERT(range_check(5, 0) == 0, "few values");
+    ASSERT(range_check(100000, 1) == 0, "a row with two values");
+    return 0;
+}
+
+static int test_extreme_rows(void) {
+    GV_MetadataIndex *idx = metadata_index_create();
+    char val[16];
+    for (size_t i = 0; i < 5000; i++) {
+        snprintf(val, sizeof(val), "%zu", i * 7919 % 5000 / 2);
+        ASSERT(metadata_index_add(idx, "n", val, i) == 0, "add");
+    }
+    for (int greatest = 0; greatest < 2; greatest++) {
+        GV_IdBits got = {0};
+        size_t rows = 0, n = 0;
+        ASSERT(metadata_index_extreme(idx, "n", greatest, 5, NULL, 100, &got, &rows) == 1 && rows == 5000, "extreme");
+        for (size_t i = 0; i < 5000; i++) {
+            size_t v = i * 7919 % 5000 / 2;
+            ASSERT(gv_id_bits_has(&got, i) == (greatest ? v >= 2497 : v <= 2), "nearest the end, ties included");
+            n += (size_t)gv_id_bits_has(&got, i);
+        }
+        ASSERT(n == 6, "six rows over three values");
+        ASSERT(metadata_index_extreme(idx, "n", greatest, 50, NULL, 10, &got, &rows) == 0, "budget used up");
+        gv_id_bitmap_free(gv_id_bits_finish(&got, 0));
+    }
+    metadata_index_destroy(idx);
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
     struct { const char *name; int (*fn)(void); } tests[] = {
@@ -232,6 +320,8 @@ int main(void) {
         {"many_keys_grow", test_many_keys_grow},
         {"query_max_limit", test_query_max_limit},
         {"nonexistent_query", test_nonexistent_query},
+        {"ranges_match_rows", test_ranges_match_rows},
+        {"extreme_rows", test_extreme_rows},
     };
     size_t n = sizeof(tests) / sizeof(tests[0]);
     for (size_t i = 0; i < n; i++) {

@@ -138,15 +138,15 @@ int metadata_index_foreach_key_parsed(const GV_MetadataIndex *index, const char 
                                       void *ctx);
 
 /**
- * @brief Add to @p out the ids whose value of @p key parses to a number in [@p lo, @p hi], through a sorted
- *        array of the values that is built on the first call for the key and kept up to date afterwards.
+ * @brief Add to @p out the ids whose value of @p key parses to a number in [@p lo, @p hi], through an
+ *        order of the rows by number that is built on the first call for the key and kept up to date afterwards.
  * @param open Bit 0 excludes @p lo, bit 1 excludes @p hi, bit 2 skips values with text after the number.
  * @return 0, or -1 on OOM or invalid arguments.
  */
 int metadata_index_range(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open,
                          GV_IdBits *out);
 
-/** @brief Number of values metadata_index_range() reads for the same interval. */
+/** @brief Number of values that take as long to visit as metadata_index_range() takes for the same interval. */
 size_t metadata_index_range_values(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open);
 
 /**
@@ -158,6 +158,15 @@ size_t metadata_index_range_values(const GV_MetadataIndex *index, const char *ke
  */
 int metadata_index_extreme(const GV_MetadataIndex *index, const char *key, int greatest, size_t k, const GV_IdBitmap *in,
                            size_t budget, GV_IdBits *out, size_t *rows);
+
+/** @brief Number of distinct values of @p key that parse to NaN, which no range holds. */
+size_t metadata_index_nan_values(const GV_MetadataIndex *index, const char *key);
+
+/** @brief Rows that have @p key, valid until the index changes; NULL on OOM or when a row was seen with two values of it. */
+const GV_IdBits *metadata_index_present(const GV_MetadataIndex *index, const char *key);
+
+/** @brief Number of values that take as long to visit as metadata_index_present() takes for @p key. */
+size_t metadata_index_present_values(const GV_MetadataIndex *index, const char *key);
 
 /** @brief Number of distinct values of @p key. */
 size_t metadata_index_key_values(const GV_MetadataIndex *index, const char *key);

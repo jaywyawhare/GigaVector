@@ -73,6 +73,20 @@ typedef struct {
 int gv_id_bits_add(GV_IdBits *s, uint64_t id);
 /** @brief Add every member of @p b; 0, or -1 on OOM. */
 int gv_id_bits_or(GV_IdBits *s, const GV_IdBitmap *b);
+/** @brief Add every member of @p plus that is not in @p minus, which may be NULL; 0, or -1 on OOM. */
+int gv_id_bits_or_diff(GV_IdBits *s, const GV_IdBits *plus, const GV_IdBits *minus);
+/** @brief Remove every member of @p b. */
+void gv_id_bits_clear(GV_IdBits *s, const GV_IdBitmap *b);
+/** @brief Number of ids in @p s. */
+size_t gv_id_bits_count(const GV_IdBits *s);
+/** @brief Test membership. */
+static inline int gv_id_bits_has(const GV_IdBits *s, uint64_t id) {
+    return id >> 6 < s->words && (s->bits[id >> 6] >> (id & 63) & 1);
+}
+/** @brief Remove @p id if present. */
+static inline void gv_id_bits_remove(GV_IdBits *s, uint64_t id) {
+    if (id >> 6 < s->words) s->bits[id >> 6] &= ~((uint64_t)1 << (id & 63));
+}
 /** @brief Release @p s and return its ids as a bitmap, NULL on OOM or when @p keep is 0. */
 GV_IdBitmap *gv_id_bits_finish(GV_IdBits *s, int keep);
 

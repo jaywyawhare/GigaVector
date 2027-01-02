@@ -27,29 +27,54 @@ typedef struct GV_MetadataKVEntry {
     double num;
     unsigned char has_num;
     unsigned char full_num;
+    unsigned char whole;       /**< One record stands for all its ids in the group's numeric order. */
     struct GV_MetadataKVEntry *next;
     struct GV_MetadataKeyGroup *group;
     struct GV_MetadataKVEntry *key_prev;
     struct GV_MetadataKVEntry *key_next;
 } GV_MetadataKVEntry;
 
-/** A numeric value in a group's sorted array; entry is NULL once the value is gone. */
+#define MIDX_BLOCK 256u                       /**< Records in a full block. */
+#define MIDX_LISTED 16u                       /**< Most ids of a value that get a record each. */
+#define MIDX_CUTS 32u
+#define MIDX_CUT_ROWS 2048u                   /**< Fewest rows between two cuts. */
+#define MIDX_PARTIAL ((uint64_t)1 << 63)      /**< Record of a value with text after the number. */
+#define MIDX_WHOLE ((uint64_t)1 << 62)        /**< Record that points to an entry. */
+
+/** A number and a row that holds it, or the entry of a value that many rows hold; ordered by both. */
 typedef struct {
     double num;
-    GV_MetadataKVEntry *entry;
-    uint64_t only;             /**< The entry's id when it holds exactly one, else UINT64_MAX. */
+    uint64_t ref;
 } GV_MetadataNum;
 
-#define MIDX_NUM_TAIL 1024u
+/** A run of the numeric order; @c low is at or below its records and above those of the run before. */
+typedef struct {
+    GV_MetadataNum low;
+    GV_MetadataNum *v;
+    size_t n;
+} GV_MetadataBlock;
+
+/** Rows of a key by number, with the rows below some numbers as ready sets. */
+typedef struct {
+    GV_MetadataBlock *blocks;
+    size_t nblocks, cap;
+    size_t records;
+    size_t ncuts;
+    double cut[MIDX_CUTS + 1]; /**< Ascending; the last is infinity. */
+    GV_IdBits below[MIDX_CUTS + 1];
+    size_t changes, settled;   /**< Ids added or removed since the cuts were chosen, and how many may be. */
+} GV_MetadataOrder;
 
 typedef struct GV_MetadataKeyGroup {
     char *key;
     uint32_t hash;
     size_t count;
     size_t rows;               /**< Ids over all built entries. */
+    size_t unordered, nans;    /**< Entries that are no number, and those among them that parse to NaN. */
     GV_MetadataKVEntry *head;
-    GV_MetadataNum *nums;      /**< NULL until a range asks for the key; sorted below nsorted, newest last. */
-    size_t nnums, nsorted, num_cap, num_gone;
+    GV_MetadataOrder *order;   /**< NULL until a range asks for the key. */
+    GV_IdBits *present;        /**< Rows that have the key; NULL until asked for, or when @c multi. */
+    int multi;                 /**< Some row was seen with two values, so row sets cannot be subtracted. */
     struct GV_MetadataKeyGroup *next;
 } GV_MetadataKeyGroup;
 
@@ -115,6 +140,30 @@ GV_MetadataIndex *metadata_index_create(void) {
     return index;
 }
 
+/** @brief Free the cuts of @p o. */
+static void metadata_cuts_drop(GV_MetadataOrder *o) {
+    for (size_t i = 0; i < o->ncuts; ++i) gv_free(o->below[i].bits);
+    memset(o->below, 0, sizeof(o->below));
+    o->ncuts = 0;
+}
+
+/** @brief Drop the numeric order of @p g; the next range builds it again. */
+static void metadata_order_drop(GV_MetadataKeyGroup *g) {
+    if (g->order == NULL) return;
+    metadata_cuts_drop(g->order);
+    for (size_t i = 0; i < g->order->nblocks; ++i) gv_free(g->order->blocks[i].v);
+    gv_free(g->order->blocks);
+    gv_free(g->order);
+    g->order = NULL;
+}
+
+/** @brief Drop the set of rows that have the key of @p g. */
+static void metadata_present_drop(GV_MetadataKeyGroup *g) {
+    if (g->present != NULL) gv_free(g->present->bits);
+    gv_free(g->present);
+    g->present = NULL;
+}
+
 /** @brief Forget the postings by row id; the next removal by id builds them again. */
 static void metadata_rev_drop(GV_MetadataIndex *index) {
     gv_free(index->rev);
@@ -142,7 +191,8 @@ void metadata_index_destroy(GV_MetadataIndex *index) {
                 e = enext;
             }
             gv_free(g->key);
-            gv_free(g->nums);
+            metadata_order_drop(g);
+            metadata_present_drop(g);
             gv_free(g);
             g = gnext;
         }
@@ -288,7 +338,8 @@ static void metadata_index_drop_group(GV_MetadataIndex *index, GV_MetadataKeyGro
     }
     index->total_keys--;
     gv_free(g->key);
-    gv_free(g->nums);
+    metadata_order_drop(g);
+    metadata_present_drop(g);
     gv_free(g);
 }
 
@@ -297,88 +348,263 @@ static int metadata_only_id(uint64_t id, void *ctx) {
     return 1;
 }
 
-/** @brief Sorted-array record of @p e. */
-static GV_MetadataNum metadata_num_of(GV_MetadataKVEntry *e) {
-    GV_MetadataNum n = { e->num, e, UINT64_MAX };
-    if (gv_id_bitmap_cardinality(e->ids) == 1) (void)gv_id_bitmap_iterate(e->ids, metadata_only_id, &n.only);
-    return n;
+/** @brief 1 when @p e has a place in the numeric order of its key. */
+static int metadata_ordered(const GV_MetadataKVEntry *e) { return e->has_num && e->num == e->num; }
+
+/** @brief 1 when @p a comes before @p b. */
+static int metadata_num_less(GV_MetadataNum a, GV_MetadataNum b) {
+    return a.num < b.num || (a.num == b.num && a.ref < b.ref);
 }
 
-/** @brief First of the @p n records of @p v at or above @p x, or above it with @p after. */
-static size_t metadata_num_bound(const GV_MetadataNum *v, size_t n, double x, int after) {
-    size_t lo = 0;
-    while (lo < n) {
-        size_t mid = lo + (n - lo) / 2;
-        if (v[mid].num < x || (after && v[mid].num == x)) lo = mid + 1;
+/** @brief qsort order of records. */
+static int metadata_num_cmp(const void *a, const void *b) {
+    const GV_MetadataNum *x = (const GV_MetadataNum *)a, *y = (const GV_MetadataNum *)b;
+    return x->num != y->num ? (x->num > y->num ? 1 : -1) : (x->ref > y->ref) - (x->ref < y->ref);
+}
+
+/** @brief Record of @p e itself. */
+static GV_MetadataNum metadata_whole_num(GV_MetadataKVEntry *e) {
+    return (GV_MetadataNum){ e->num, (uint64_t)(uintptr_t)e | MIDX_WHOLE | (e->full_num ? 0 : MIDX_PARTIAL) };
+}
+
+/** @brief Record of row @p id under @p e. */
+static GV_MetadataNum metadata_row_num(const GV_MetadataKVEntry *e, uint64_t id) {
+    return (GV_MetadataNum){ e->num, id | (e->full_num ? 0 : MIDX_PARTIAL) };
+}
+
+/** @brief Entry that record @p r stands for, NULL when it is a row. */
+static const GV_MetadataKVEntry *metadata_num_entry(const GV_MetadataNum *r) {
+    return r->ref & MIDX_WHOLE ? (const GV_MetadataKVEntry *)(uintptr_t)(r->ref & ~(MIDX_WHOLE | MIDX_PARTIAL)) : NULL;
+}
+
+/** Position in a numeric order; the end is the last block's end. */
+typedef struct {
+    size_t block, at;
+} GV_MetadataPos;
+
+/** @brief Position of the first record that is not before @p x. */
+static GV_MetadataPos metadata_order_find(const GV_MetadataOrder *o, GV_MetadataNum x) {
+    size_t lo = 0, hi = o->nblocks;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (metadata_num_less(o->blocks[mid].low, x)) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return (GV_MetadataPos){ 0, 0 };
+    const GV_MetadataBlock *b = &o->blocks[lo - 1];
+    size_t at = 0, n = b->n;
+    while (at < n) {
+        size_t mid = at + (n - at) / 2;
+        if (metadata_num_less(b->v[mid], x)) at = mid + 1;
         else n = mid;
     }
-    return lo;
+    return (GV_MetadataPos){ lo - 1, at };
 }
 
-/** @brief Drop the sorted array of @p g; the next range rebuilds it. */
-static void metadata_nums_drop(GV_MetadataKeyGroup *g) {
-    gv_free(g->nums);
-    g->nums = NULL;
-    g->nnums = g->nsorted = g->num_cap = g->num_gone = 0;
+/** @brief Position of the first record at or above @p x, or above it with @p after. */
+static GV_MetadataPos metadata_order_bound(const GV_MetadataOrder *o, double x, int after) {
+    return metadata_order_find(o, (GV_MetadataNum){ x, after ? UINT64_MAX : 0 });
 }
 
-/** @brief Record of @p e in its group's array, or NULL. */
-static GV_MetadataNum *metadata_num_find(const GV_MetadataKVEntry *e) {
-    GV_MetadataKeyGroup *g = e->group;
-    if (g->nums == NULL || !e->has_num || e->num != e->num) return NULL;
-    for (size_t i = metadata_num_bound(g->nums, g->nsorted, e->num, 0); i < g->nsorted && g->nums[i].num == e->num; ++i)
-        if (g->nums[i].entry == e) return &g->nums[i];
-    for (size_t i = g->nsorted; i < g->nnums; ++i)
-        if (g->nums[i].entry == e) return &g->nums[i];
-    return NULL;
-}
-
-/** @brief Bring the sorted array up to date after the ids of @p e changed. */
-static void metadata_num_refresh(GV_MetadataKVEntry *e) {
-    GV_MetadataNum *n = metadata_num_find(e);
-    if (n != NULL) *n = metadata_num_of(e);
-}
-
-/** @brief Append @p e to its group's array when there is one; on failure the array is dropped. */
-static void metadata_num_append(GV_MetadataKVEntry *e) {
-    GV_MetadataKeyGroup *g = e->group;
-    if (g->nums == NULL || !e->has_num || e->num != e->num) return;
-    if (g->nnums == g->num_cap) {
-        size_t cap = g->num_cap + g->num_cap / 2 + 64;
-        GV_MetadataNum *n = (GV_MetadataNum *)gv_realloc(g->nums, cap * sizeof(*n));
-        if (n == NULL) {
-            metadata_nums_drop(g);
-            return;
-        }
-        g->nums = n;
-        g->num_cap = cap;
+/** @brief Insert block @p b before block @p at; 0 or -1. */
+static int metadata_order_block(GV_MetadataOrder *o, size_t at, GV_MetadataBlock b) {
+    if (o->nblocks == o->cap) {
+        size_t cap = o->cap * 2 + 4;
+        GV_MetadataBlock *nb = (GV_MetadataBlock *)gv_realloc(o->blocks, cap * sizeof(*nb));
+        if (nb == NULL) return -1;
+        o->blocks = nb;
+        o->cap = cap;
     }
-    g->nums[g->nnums++] = metadata_num_of(e);
+    memmove(&o->blocks[at + 1], &o->blocks[at], (o->nblocks - at) * sizeof(b));
+    o->blocks[at] = b;
+    o->nblocks++;
+    return 0;
 }
 
-/** @brief Order records by number. */
-static int metadata_num_cmp(const void *a, const void *b) {
-    double x = ((const GV_MetadataNum *)a)->num, y = ((const GV_MetadataNum *)b)->num;
-    return (x > y) - (x < y);
+/** @brief Add record @p r; 0 or -1. */
+static int metadata_order_put(GV_MetadataOrder *o, GV_MetadataNum r) {
+    GV_MetadataPos p = metadata_order_find(o, r);
+    if (o->nblocks == 0 || o->blocks[p.block].n == MIDX_BLOCK) {
+        GV_MetadataBlock b = { r, (GV_MetadataNum *)gv_alloc(MIDX_BLOCK * sizeof(r)), 0 };
+        size_t keep = p.block + 1 == o->nblocks && p.at == MIDX_BLOCK ? MIDX_BLOCK : MIDX_BLOCK / 2;
+        if (b.v == NULL || metadata_order_block(o, o->nblocks ? p.block + 1 : 0, b) != 0) {
+            gv_free(b.v);
+            return -1;
+        }
+        GV_MetadataBlock *full = &o->blocks[p.block], *fresh = full + 1;
+        if (o->nblocks > 1) {
+            fresh->n = MIDX_BLOCK - keep;
+            full->n = keep;
+            memcpy(fresh->v, full->v + keep, fresh->n * sizeof(r));
+            if (fresh->n > 0) fresh->low = fresh->v[0];
+            if (p.at > keep || fresh->n == 0) p = (GV_MetadataPos){ p.block + 1, p.at - keep };
+        }
+    }
+    GV_MetadataBlock *b = &o->blocks[p.block];
+    memmove(&b->v[p.at + 1], &b->v[p.at], (b->n - p.at) * sizeof(r));
+    b->v[p.at] = r;
+    b->n++;
+    if (p.at == 0 && metadata_num_less(r, b->low)) b->low = r;
+    o->records++;
+    return 0;
 }
 
-/** @brief Build the sorted array of @p g, or fold a long tail and many gaps into it; index->mu held. */
-static int metadata_nums_ready(GV_MetadataKeyGroup *g) {
-    if (g->nums == NULL) {
-        g->nums = (GV_MetadataNum *)gv_alloc(g->count * sizeof(*g->nums));
-        if (g->nums == NULL) return -1;
-        g->num_cap = g->count;
-        for (GV_MetadataKVEntry *e = g->head; e != NULL; e = e->key_next)
-            if (e->has_num && e->num == e->num) g->nums[g->nnums++] = metadata_num_of(e);
-    } else if (g->nnums - g->nsorted <= MIDX_NUM_TAIL + g->nsorted / 64 && g->num_gone <= g->nnums / 2) {
+/** @brief Remove record @p r. */
+static void metadata_order_take(GV_MetadataOrder *o, GV_MetadataNum r) {
+    GV_MetadataPos p = metadata_order_find(o, r);
+    if (p.block < o->nblocks && p.at == o->blocks[p.block].n) p = (GV_MetadataPos){ p.block + 1, 0 };
+    if (p.block >= o->nblocks) return;
+    GV_MetadataBlock *b = &o->blocks[p.block];
+    if (p.at >= b->n || b->v[p.at].num != r.num || b->v[p.at].ref != r.ref) return;
+    memmove(&b->v[p.at], &b->v[p.at + 1], (--b->n - p.at) * sizeof(r));
+    o->records--;
+    if (b->n > 0) return;
+    gv_free(b->v);
+    memmove(b, b + 1, (--o->nblocks - p.block) * sizeof(*b));
+}
+
+typedef struct {
+    GV_MetadataOrder *order;
+    GV_MetadataNum *out;       /**< Where to append records, NULL to change the order itself. */
+    GV_MetadataKVEntry *entry;
+    size_t n;
+    int add;
+} GV_MetadataRecords;
+
+/** @brief Add or remove the record of one row of an entry. */
+static int metadata_record_row(uint64_t id, void *ctx) {
+    GV_MetadataRecords *c = (GV_MetadataRecords *)ctx;
+    GV_MetadataNum r = metadata_row_num(c->entry, id);
+    if (id >= MIDX_WHOLE) return -1;
+    if (c->out != NULL) c->out[c->n++] = r;
+    else if (!c->add) metadata_order_take(c->order, r);
+    else return metadata_order_put(c->order, r);
+    return 0;
+}
+
+/** @brief Bring the row sets of the group of @p e up to date after it gained (@p add) or lost row @p id. */
+static void metadata_group_track(GV_MetadataKVEntry *e, uint64_t id, int add) {
+    GV_MetadataKeyGroup *g = e->group;
+    if (g->present != NULL) {
+        if (add && gv_id_bits_has(g->present, id)) g->multi = 1;
+        if (!add) gv_id_bits_remove(g->present, id);
+        else if (gv_id_bits_add(g->present, id) != 0) metadata_present_drop(g);
+        if (g->multi) metadata_present_drop(g);
+    }
+    GV_MetadataOrder *o = g->order;
+    if (o == NULL || !metadata_ordered(e)) return;
+    if (g->present == NULL && o->ncuts > 0) metadata_cuts_drop(o);
+    o->changes++;
+    int rc = 0;
+    for (size_t i = 0; rc == 0 && i < o->ncuts; ++i) {
+        if (!(e->num < o->cut[i])) continue;
+        if (add) rc = gv_id_bits_add(&o->below[i], id);
+        else gv_id_bits_remove(&o->below[i], id);
+    }
+    uint64_t card = gv_id_bitmap_cardinality(e->ids);
+    GV_MetadataRecords c = { o, NULL, e, 0, add };
+    if (rc == 0 && !e->whole && card <= MIDX_LISTED) {
+        rc = metadata_record_row(id, &c);
+    } else if (rc == 0 && !e->whole) {
+        c.add = 0;
+        (void)gv_id_bitmap_iterate(e->ids, metadata_record_row, &c);
+        e->whole = 1;
+        rc = metadata_order_put(o, metadata_whole_num(e));
+    } else if (rc == 0 && card <= MIDX_LISTED / 2) {
+        c.add = 1;
+        metadata_order_take(o, metadata_whole_num(e));
+        e->whole = 0;
+        rc = gv_id_bitmap_iterate(e->ids, metadata_record_row, &c);
+    }
+    if (rc != 0) metadata_order_drop(g);
+}
+
+/** @brief Find the rows that have the key of @p g, and whether one of them has two values; index->mu held. */
+static void metadata_present_ready(GV_MetadataKeyGroup *g) {
+    if (g->present != NULL || g->multi) return;
+    g->present = (GV_IdBits *)gv_calloc(1, sizeof(*g->present));
+    int rc = g->present ? 0 : -1;
+    for (const GV_MetadataKVEntry *e = g->head; rc == 0 && e != NULL; e = e->key_next) rc = gv_id_bits_or(g->present, e->ids);
+    if (rc == 0 && gv_id_bits_count(g->present) != g->rows) g->multi = 1;
+    if (rc != 0 || g->multi) metadata_present_drop(g);
+}
+
+/** @brief Add the rows of record @p r to @p out; 0 or -1. */
+static int metadata_num_collect(const GV_MetadataNum *r, GV_IdBits *out) {
+    const GV_MetadataKVEntry *e = metadata_num_entry(r);
+    return e ? gv_id_bits_or(out, e->ids) : gv_id_bits_add(out, r->ref & ~MIDX_PARTIAL);
+}
+
+/** @brief Choose numbers that split the rows of @p g evenly and gather the rows below each; no cuts on OOM. */
+static void metadata_cuts_ready(GV_MetadataKeyGroup *g) {
+    GV_MetadataOrder *o = g->order;
+    if (o->settled > 0 && o->changes <= o->settled) return;
+    metadata_cuts_drop(o);
+    o->changes = 0;
+    o->settled = g->rows / 4 + MIDX_CUT_ROWS;
+    metadata_present_ready(g);
+    size_t want = g->rows / MIDX_CUT_ROWS < MIDX_CUTS ? g->rows / MIDX_CUT_ROWS : MIDX_CUTS, seen = 0;
+    if (g->present == NULL || want < 2 || o->records < 2 * want) return;
+    GV_IdBits run = { 0 };
+    double last = -INFINITY;
+    int rc = 0;
+    for (size_t i = 0; rc == 0 && i < o->nblocks; ++i) {
+        const GV_MetadataBlock *b = &o->blocks[i];
+        for (size_t j = 0; rc == 0 && j < b->n && b->v[j].num < INFINITY; ++j) {
+            if (o->ncuts < want && seen >= (o->ncuts + 1) * (g->rows / (want + 1)) && b->v[j].num > last) {
+                rc = gv_id_bits_or_diff(&o->below[o->ncuts], &run, NULL);
+                o->cut[o->ncuts++] = b->v[j].num;
+            }
+            last = b->v[j].num;
+            const GV_MetadataKVEntry *e = metadata_num_entry(&b->v[j]);
+            seen += e ? (size_t)gv_id_bitmap_cardinality(e->ids) : 1;
+            if (rc == 0) rc = metadata_num_collect(&b->v[j], &run);
+        }
+    }
+    if (rc == 0) rc = gv_id_bits_or_diff(&o->below[o->ncuts], &run, NULL);
+    o->cut[o->ncuts++] = INFINITY;
+    gv_free(run.bits);
+    if (rc != 0) metadata_cuts_drop(o);
+}
+
+/** @brief Build the numeric order of @p g unless there is one; index->mu held; 0 or -1. */
+static int metadata_order_ready(GV_MetadataKeyGroup *g) {
+    if (g->order != NULL) {
+        metadata_cuts_ready(g);
         return 0;
     }
-    size_t n = 0;
-    for (size_t i = 0; i < g->nnums; ++i)
-        if (g->nums[i].entry != NULL) g->nums[n++] = g->nums[i];
-    qsort(g->nums, n, sizeof(*g->nums), metadata_num_cmp);
-    g->nnums = g->nsorted = n;
-    g->num_gone = 0;
+    size_t records = 0;
+    for (GV_MetadataKVEntry *e = g->head; e != NULL; e = e->key_next) {
+        uint64_t card = gv_id_bitmap_cardinality(e->ids);
+        e->whole = card > MIDX_LISTED;
+        if (metadata_ordered(e)) records += e->whole ? 1 : (size_t)card;
+    }
+    GV_MetadataOrder *o = (GV_MetadataOrder *)gv_calloc(1, sizeof(*o));
+    GV_MetadataNum *all = (GV_MetadataNum *)gv_alloc((records ? records : 1) * sizeof(*all));
+    GV_MetadataRecords c = { o, all, NULL, 0, 1 };
+    int rc = o && all ? 0 : -1;
+    for (GV_MetadataKVEntry *e = g->head; rc == 0 && e != NULL; e = e->key_next) {
+        if (!metadata_ordered(e)) continue;
+        c.entry = e;
+        if (e->whole) all[c.n++] = metadata_whole_num(e);
+        else rc = gv_id_bitmap_iterate(e->ids, metadata_record_row, &c);
+    }
+    if (rc == 0) qsort(all, c.n, sizeof(*all), metadata_num_cmp);
+    const size_t fill = MIDX_BLOCK - MIDX_BLOCK / 4;
+    for (size_t at = 0; rc == 0 && at < c.n; at += fill) {
+        GV_MetadataBlock b = { all[at], (GV_MetadataNum *)gv_alloc(MIDX_BLOCK * sizeof(*all)), c.n - at < fill ? c.n - at : fill };
+        rc = b.v ? metadata_order_block(o, o->nblocks, b) : -1;
+        if (rc != 0) gv_free(b.v);
+        else memcpy(b.v, all + at, b.n * sizeof(*all));
+    }
+    gv_free(all);
+    g->order = o;
+    if (rc != 0) {
+        metadata_order_drop(g);
+        return -1;
+    }
+    o->records = c.n;
+    metadata_cuts_ready(g);
     return 0;
 }
 
@@ -392,11 +618,6 @@ static void metadata_index_drop_entry(GV_MetadataIndex *index, GV_MetadataKVEntr
         *pp = entry->next;
     }
     GV_MetadataKeyGroup *g = entry->group;
-    GV_MetadataNum *num = metadata_num_find(entry);
-    if (num != NULL) {
-        num->entry = NULL;
-        g->num_gone++;
-    }
     if (entry->key_prev != NULL) {
         entry->key_prev->key_next = entry->key_next;
     } else {
@@ -406,6 +627,8 @@ static void metadata_index_drop_entry(GV_MetadataIndex *index, GV_MetadataKVEntr
         entry->key_next->key_prev = entry->key_prev;
     }
     g->count--;
+    g->unordered -= !metadata_ordered(entry);
+    g->nans -= entry->has_num && entry->num != entry->num;
     index->total_entries--;
     gv_free(entry->value);
     gv_id_bitmap_free(entry->ids);
@@ -472,8 +695,9 @@ static GV_MetadataKVEntry *metadata_index_insert(GV_MetadataIndex *index, const 
     g->head = entry;
     g->count++;
     g->rows += (size_t)gv_id_bitmap_cardinality(ids);
+    g->unordered += !metadata_ordered(entry);
+    g->nans += entry->has_num && entry->num != entry->num;
     index->total_entries++;
-    metadata_num_append(entry);
     return entry;
 }
 
@@ -597,7 +821,7 @@ int metadata_index_add(GV_MetadataIndex *index, const char *key, const char *val
         return -1;
     }
     entry->group->rows++;
-    metadata_num_refresh(entry);
+    metadata_group_track(entry, (uint64_t)vector_index, 1);
     if (index->rev != NULL && metadata_rev_add(index, vector_index, entry) != 0) metadata_rev_drop(index);
     return 0;
 }
@@ -607,12 +831,11 @@ static void metadata_index_entry_remove(GV_MetadataIndex *index, GV_MetadataKVEn
     if (gv_id_bitmap_contains(entry->ids, (uint64_t)vector_index) &&
         gv_id_bitmap_remove(entry->ids, (uint64_t)vector_index) == 0) {
         entry->group->rows--;
+        metadata_group_track(entry, (uint64_t)vector_index, 0);
         if (index->rev != NULL) metadata_rev_del(index, vector_index, entry);
     }
     if (gv_id_bitmap_cardinality(entry->ids) == 0) {
         metadata_index_drop_entry(index, entry);
-    } else {
-        metadata_num_refresh(entry);
     }
 }
 
@@ -788,50 +1011,144 @@ int metadata_index_foreach_key_parsed(const GV_MetadataIndex *index, const char 
     return 0;
 }
 
-/** @brief Add the ids of record @p n to @p out. */
-static int metadata_num_collect(const GV_MetadataNum *n, int full_only, GV_IdBits *out) {
-    if (n->entry == NULL || (full_only && !n->entry->full_num)) return 0;
-    return n->only != UINT64_MAX ? gv_id_bits_add(out, n->only) : gv_id_bits_or(out, n->entry->ids);
+/** An end of a range and the nearest cut; cut 0 is the start of the order, with no rows below it. */
+typedef struct {
+    GV_MetadataPos at, near;
+    size_t cut, between;       /**< Records between the two. */
+} GV_MetadataEdge;
+
+/** What a range reads: the records between its ends, or the rows between two cuts and the records up to the ends. */
+typedef struct {
+    const GV_MetadataOrder *o;
+    GV_MetadataEdge lo, hi;
+    int cuts;
+    size_t work;
+} GV_MetadataSpan;
+
+/** @brief 1 when @p a comes before @p b. */
+static int metadata_pos_less(GV_MetadataPos a, GV_MetadataPos b) {
+    return a.block < b.block || (a.block == b.block && a.at < b.at);
 }
 
-/** @brief Group of @p key with its sorted array ready and the sorted records of the interval in [*@p from, *@p to); NULL when absent, *@p rc -1 on OOM. */
-static const GV_MetadataKeyGroup *metadata_num_span(const GV_MetadataIndex *index, const char *key, double lo, double hi,
-                                                    int open, size_t *from, size_t *to, int *rc) {
-    *rc = 0;
-    GV_MetadataKeyGroup *g = lo != lo || hi != hi ? NULL : metadata_index_full_group(index, key);
-    if (g == NULL) return NULL;
+/** @brief Records between @p a and @p b, taking every block between them as equally full. */
+static size_t metadata_records_between(const GV_MetadataOrder *o, GV_MetadataPos a, GV_MetadataPos b) {
+    if (metadata_pos_less(b, a)) return metadata_records_between(o, b, a);
+    if (a.block == b.block) return b.at - a.at;
+    return o->blocks[a.block].n - a.at + (b.block - a.block - 1) * (o->records / o->nblocks) + b.at;
+}
+
+/** @brief The end at number @p x, past the records that hold it with @p after. */
+static GV_MetadataEdge metadata_edge(const GV_MetadataOrder *o, double x, int after) {
+    GV_MetadataEdge e = { .at = metadata_order_bound(o, x, after) };
+    while (e.cut < o->ncuts && o->cut[e.cut] <= x) e.cut++;
+    if (e.cut > 0) e.near = metadata_order_bound(o, o->cut[e.cut - 1], 0);
+    e.between = metadata_records_between(o, e.near, e.at);
+    if (e.cut == o->ncuts) return e;
+    GV_MetadataPos above = metadata_order_bound(o, o->cut[e.cut], 0);
+    size_t between = metadata_records_between(o, e.at, above);
+    return between < e.between ? (GV_MetadataEdge){ e.at, above, e.cut + 1, between } : e;
+}
+
+/** @brief Find the numeric order of @p key and the part of it in the interval; 1, 0 when there is none, -1 on OOM. */
+static int metadata_span_find(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open,
+                              GV_MetadataSpan *s) {
+    GV_MetadataKeyGroup *g = lo <= hi ? metadata_index_full_group(index, key) : NULL;
+    if (g == NULL) return 0;
     GV_MetadataIndex *mut = (GV_MetadataIndex *)(uintptr_t)index;
     pthread_mutex_lock(&mut->mu);
-    *rc = metadata_nums_ready(g);
+    int rc = metadata_order_ready(g);
     pthread_mutex_unlock(&mut->mu);
-    if (*rc != 0) return NULL;
-    *from = metadata_num_bound(g->nums, g->nsorted, lo, open & 1);
-    *to = metadata_num_bound(g->nums, g->nsorted, hi, !(open & 2));
-    return g;
+    if (rc != 0) return -1;
+    const GV_MetadataOrder *o = g->order;
+    if (o->nblocks == 0) return 0;
+    *s = (GV_MetadataSpan){ .o = o, .lo = metadata_edge(o, lo, open & 1), .hi = metadata_edge(o, hi, !(open & 2)) };
+    if (metadata_pos_less(s->hi.at, s->lo.at)) s->hi.at = s->lo.at;
+    size_t each = g->rows / o->records, dense = g->rows / 64, words = o->ncuts ? o->below[o->ncuts - 1].words : 0;
+    size_t weight = 1 + (each < dense ? each : dense);
+    size_t all = metadata_records_between(o, s->lo.at, s->hi.at) * weight;
+    size_t ends = (s->lo.between + s->hi.between) * weight + words / 4;
+    s->cuts = !(open & 4) && s->lo.cut < s->hi.cut && ends < all && !metadata_pos_less(s->hi.at, s->lo.near);
+    s->work = (s->cuts ? ends : all) / MIDX_LISTED + 1;
+    return 1;
+}
+
+/** @brief Add the rows of the records in [@p from, @p to) to @p out, or remove them; 0 or -1. */
+static int metadata_records_apply(const GV_MetadataOrder *o, GV_MetadataPos from, GV_MetadataPos to, int add, int full_only,
+                                  GV_IdBits *out) {
+    for (; from.block < o->nblocks && from.block <= to.block; from = (GV_MetadataPos){ from.block + 1, 0 }) {
+        const GV_MetadataBlock *b = &o->blocks[from.block];
+        size_t end = from.block == to.block ? to.at : b->n;
+        for (size_t i = from.at; i < end; ++i) {
+            const GV_MetadataNum *r = &b->v[i];
+            if (full_only && (r->ref & MIDX_PARTIAL)) continue;
+            if (add) {
+                if (metadata_num_collect(r, out) != 0) return -1;
+            } else if (r->ref & MIDX_WHOLE) {
+                gv_id_bits_clear(out, metadata_num_entry(r)->ids);
+            } else {
+                gv_id_bits_remove(out, r->ref & ~MIDX_PARTIAL);
+            }
+        }
+    }
+    return 0;
+}
+
+/** @brief Correct @p out, which ends (@p add) or starts at the cut of @p e, to do so at @p e itself; 0 or -1. */
+static int metadata_edge_apply(const GV_MetadataOrder *o, const GV_MetadataEdge *e, int add, GV_IdBits *out) {
+    if (metadata_pos_less(e->near, e->at)) return metadata_records_apply(o, e->near, e->at, add, 0, out);
+    return metadata_records_apply(o, e->at, e->near, !add, 0, out);
 }
 
 int metadata_index_range(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open,
                          GV_IdBits *out) {
     if (index == NULL || key == NULL || out == NULL) return -1;
-    size_t from, to;
-    int rc;
-    const GV_MetadataKeyGroup *g = metadata_num_span(index, key, lo, hi, open, &from, &to, &rc);
-    if (g == NULL) return rc;
-    for (size_t i = from; i < to && rc == 0; ++i) rc = metadata_num_collect(&g->nums[i], open & 4, out);
-    for (size_t i = g->nsorted; i < g->nnums && rc == 0; ++i) {
-        double x = g->nums[i].num;
-        if ((open & 1 ? x > lo : x >= lo) && (open & 2 ? x < hi : x <= hi))
-            rc = metadata_num_collect(&g->nums[i], open & 4, out);
+    GV_MetadataSpan s;
+    int found = metadata_span_find(index, key, lo, hi, open, &s);
+    if (found <= 0) return found;
+    if (!s.cuts) return metadata_records_apply(s.o, s.lo.at, s.hi.at, 1, open & 4, out);
+    GV_IdBits rows = { 0 };
+    int rc = gv_id_bits_or_diff(&rows, &s.o->below[s.hi.cut - 1], s.lo.cut ? &s.o->below[s.lo.cut - 1] : NULL);
+    if (rc == 0) rc = metadata_edge_apply(s.o, &s.hi, 1, &rows);
+    if (rc == 0) rc = metadata_edge_apply(s.o, &s.lo, 0, &rows);
+    if (rc == 0 && out->words == 0) {
+        *out = rows;
+        return 0;
     }
+    if (rc == 0) rc = gv_id_bits_or_diff(out, &rows, NULL);
+    gv_free(rows.bits);
     return rc;
 }
 
 size_t metadata_index_range_values(const GV_MetadataIndex *index, const char *key, double lo, double hi, int open) {
-    if (index == NULL || key == NULL) return 0;
-    size_t from, to;
-    int rc;
-    const GV_MetadataKeyGroup *g = metadata_num_span(index, key, lo, hi, open, &from, &to, &rc);
-    return g == NULL ? 0 : (to > from ? to - from : 0) + (g->nnums - g->nsorted);
+    GV_MetadataSpan s;
+    return index && key && metadata_span_find(index, key, lo, hi, open, &s) > 0 ? s.work : 0;
+}
+
+size_t metadata_index_nan_values(const GV_MetadataIndex *index, const char *key) {
+    const GV_MetadataKeyGroup *g = index && key ? metadata_index_full_group(index, key) : NULL;
+    return g ? g->nans : 0;
+}
+
+size_t metadata_index_present_values(const GV_MetadataIndex *index, const char *key) {
+    const GV_MetadataKeyGroup *g = index && key ? metadata_index_full_group(index, key) : NULL;
+    if (g == NULL) return 0;
+    GV_MetadataIndex *mut = (GV_MetadataIndex *)(uintptr_t)index;
+    pthread_mutex_lock(&mut->mu);
+    size_t n = g->present ? g->present->words / 64 + 1 : g->count;
+    pthread_mutex_unlock(&mut->mu);
+    return n;
+}
+
+const GV_IdBits *metadata_index_present(const GV_MetadataIndex *index, const char *key) {
+    static const GV_IdBits none = { 0 };
+    GV_MetadataKeyGroup *g = index && key ? metadata_index_full_group(index, key) : NULL;
+    if (g == NULL) return &none;
+    GV_MetadataIndex *mut = (GV_MetadataIndex *)(uintptr_t)index;
+    pthread_mutex_lock(&mut->mu);
+    metadata_present_ready(g);
+    const GV_IdBits *present = g->present;
+    pthread_mutex_unlock(&mut->mu);
+    return present;
 }
 
 typedef struct {
@@ -850,33 +1167,34 @@ static int metadata_pick_id(uint64_t id, void *ctx) {
 
 /** @brief Take the wanted ids of record @p n; 0 or -1. */
 static int metadata_pick_num(const GV_MetadataNum *n, GV_MetadataPick *p) {
-    if (n->entry == NULL) return 0;
-    return n->only != UINT64_MAX ? metadata_pick_id(n->only, p) : gv_id_bitmap_iterate(n->entry->ids, metadata_pick_id, p);
+    const GV_MetadataKVEntry *e = metadata_num_entry(n);
+    return e ? gv_id_bitmap_iterate(e->ids, metadata_pick_id, p) : metadata_pick_id(n->ref & ~MIDX_PARTIAL, p);
 }
 
 int metadata_index_extreme(const GV_MetadataIndex *index, const char *key, int greatest, size_t k, const GV_IdBitmap *in,
                            size_t budget, GV_IdBits *out, size_t *rows) {
     if (index == NULL || key == NULL || out == NULL || k == 0) return -1;
-    size_t from, to;
-    int rc;
-    const GV_MetadataKeyGroup *g = metadata_num_span(index, key, -INFINITY, INFINITY, 0, &from, &to, &rc);
-    if (g == NULL) return rc;
-    if (g->nnums - g->num_gone != g->count) return 0;
+    GV_MetadataSpan s;
+    int found = metadata_span_find(index, key, -INFINITY, INFINITY, 0, &s);
+    if (found <= 0) return found;
+    const GV_MetadataKeyGroup *g = metadata_index_full_group(index, key);
+    if (g->unordered > 0) return 0;
     *rows = g->rows;
     GV_MetadataPick p = { in, out, 0 };
-    double last = greatest ? -INFINITY : INFINITY;
-    size_t left = to - from;
-    for (; left > 0 && rc == 0; --left, --budget) {
-        const GV_MetadataNum *n = &g->nums[greatest ? from + left - 1 : to - left];
-        if (p.n >= k && n->num != last) break;
-        if (budget == 0) return 0;
-        last = n->num;
-        rc = metadata_pick_num(n, &p);
+    double last = NAN;
+    for (size_t i = 0; i < s.o->nblocks; ++i) {
+        const GV_MetadataBlock *b = &s.o->blocks[greatest ? s.o->nblocks - 1 - i : i];
+        for (size_t j = 0; j < b->n; ++j) {
+            const GV_MetadataNum *n = &b->v[greatest ? b->n - 1 - j : j];
+            if (n->num != last) {
+                if (p.n >= k) return 1;
+                if (budget-- == 0) return 0;
+                last = n->num;
+            }
+            if (metadata_pick_num(n, &p) != 0) return -1;
+        }
     }
-    if (p.n < k) last = greatest ? -INFINITY : INFINITY;
-    for (size_t i = g->nsorted; i < g->nnums && rc == 0; ++i)
-        if (greatest ? g->nums[i].num >= last : g->nums[i].num <= last) rc = metadata_pick_num(&g->nums[i], &p);
-    return rc != 0 ? -1 : p.n >= k;
+    return p.n >= k;
 }
 
 size_t metadata_index_key_values(const GV_MetadataIndex *index, const char *key) {
