@@ -10015,6 +10015,9 @@ class MemoryStore:
         self._bm25 = bm25
         self._config = config or MemoryStoreConfig()
         self._contexts: list[tuple[int, list[float], float]] = []
+        self._context_index: Optional[Database] = None
+        self._context_indexable = True
+        self._context_lock = threading.Lock()
         self._metadata: dict[int, dict[str, str]] = {}
         self._next_id = 0
 
@@ -10050,6 +10053,50 @@ class MemoryStore:
         self._next_id += 1
         return record_id
 
+    def _indexed_contexts(self, dimension: int) -> Optional[Database]:
+        """Index of the contexts scaled to length one, slot by position; None when one cannot be indexed."""
+        import math
+        with self._context_lock:
+            if self._context_index is None and self._context_indexable:
+                self._context_index = Database.open(None, len(self._contexts[0][1]) or 1, IndexType.FLAT)
+            index = self._context_index
+            if index is None or index.dimension != dimension:
+                return None
+            while index.count < len(self._contexts):
+                rows = self._contexts[index.count:index.count + 1024]
+                try:
+                    if not all(len(row) == dimension and math.isfinite(norm) for _, row, norm in rows):
+                        raise ValueError("a context does not fit the index")
+                    index.add_vectors([array("f", [x / norm for x in row]) for _, row, norm in rows])
+                except (GigaVectorError, ValueError, TypeError, OverflowError):
+                    self._context_index, self._context_indexable = None, False
+                    return None
+            return index
+
+    def _nearest_contexts(self, q: list[float], limit: int) -> list[tuple[int, float]]:
+        """Record ids and cosine distances of the ``limit`` contexts nearest to ``q``, in insertion order on ties.
+
+        The index only picks candidates: they are scored again in full precision, and more are asked for until
+        the rounding of a float32 product cannot hide a nearer row.
+        """
+        import math
+        q_norm = math.sqrt(sum(x * x for x in q)) or 1.0
+
+        def nearest(rows: Iterable[tuple[int, list[float], float]]) -> list[tuple[int, float]]:
+            scored = [(mid, 1.0 - sum(a * b for a, b in zip(q, row)) / (q_norm * norm)) for mid, row, norm in rows]
+            scored.sort(key=lambda x: x[1])
+            return scored[:limit]
+
+        want, slack = limit + 32, (len(q) + 8) * 2.0 ** -22
+        index = self._indexed_contexts(len(q)) if math.isfinite(q_norm) and want * 4 < len(self._contexts) else None
+        while index is not None and want * 4 < index.count:
+            hits = index.search([x / q_norm for x in q], want, DistanceType.DOT_PRODUCT)
+            best = nearest(self._contexts[i] for i in sorted(hit.id for hit in hits))
+            if len(hits) == want and best[-1][1] - 1.0 + slack < hits[-1].distance:
+                return best
+            want *= 4
+        return nearest(self._contexts)
+
     def search(
         self,
         query_vector: Sequence[float],
@@ -10072,15 +10119,7 @@ class MemoryStore:
         context_ranks: dict[int, int] = {}
         context_scores: dict[int, float] = {}
         if self._contexts:
-            import math
-            q = list(query_vector)
-            q_norm = math.sqrt(sum(x * x for x in q)) or 1.0
-            scored: list[tuple[int, float]] = []
-            for mid, cvec, c_norm in self._contexts:
-                sim = sum(a * b for a, b in zip(q, cvec)) / (q_norm * c_norm)
-                scored.append((mid, 1.0 - sim))
-            scored.sort(key=lambda x: x[1])
-            for rank, (mid, dist) in enumerate(scored[:k * 3]):
+            for rank, (mid, dist) in enumerate(self._nearest_contexts(list(query_vector), k * 3)):
                 context_ranks[mid] = rank + 1
                 context_scores[mid] = dist
 
