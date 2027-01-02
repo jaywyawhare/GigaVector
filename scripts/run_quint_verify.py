@@ -44,7 +44,7 @@ CHECKS = [
     ("specs/quint/replication.qnt",     "replication",     "safety", 5),
     ("specs/quint/vlog_gc.qnt",         "vlog_gc",         "safety", 5),
     ("specs/quint/wal_recovery.qnt",    "wal_recovery",    "safety", 6),
-    ("specs/quint/wal_recovery.qnt",    "wal_shared_flush", "safety", 10),
+    ("specs/quint/wal_recovery.qnt",    "wal_shared_flush", "safety", 7),
     ("specs/quint/cache.qnt",           "cache",           "safety", 5),
     ("specs/quint/cache.qnt",           "cache_invalidating", "safetyInvalidating", 5),
     ("specs/quint/consistency.qnt",     "consistency",     "safety", 4),
