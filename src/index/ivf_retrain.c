@@ -9,6 +9,7 @@
 #include "index/ivfsq8.h"
 #include "index/ivfturboquant.h"
 #include "storage/database.h"
+#include "storage/db_internal.h"
 
 #include "index/ivf_base.h"
 #include "core/memory.h"
@@ -73,6 +74,7 @@ static int db_do_ivf_retrain(GV_Database *db) {
         pthread_rwlock_wrlock(&db->rwlock);
         if (db->hnsw_index == index && db->index_type == type && ops->nlist(index) == nlist) {
             rc = ops->apply(index, centroids, nlist);
+            db_mark_unlogged(db);
             if (rc == 0) {
                 float new_inertia = ops->inertia(index);
                 pthread_mutex_lock(&db->retrain_mutex);

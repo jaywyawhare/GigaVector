@@ -196,6 +196,8 @@ typedef struct GV_Database {
     uint64_t log_compactions;          /**< Durable COMPACT records this process wrote; the leader announces them. */
     struct GV_DbText *text;            /**< Full-text index over one metadata field, or NULL (see db_text.h). */
     int training_unsaved;              /**< The index was trained but not saved yet, so it takes no rows. Guarded by rwlock. */
+    uint64_t unlogged;                 /**< Bumped by changes a snapshot holds but neither the log nor generation shows. */
+    struct GV_DbSaved *saved;          /**< What the last snapshot of filepath covered, or NULL. Guarded by maint_mutex. */
 } GV_Database;
 
 typedef struct {
@@ -740,6 +742,7 @@ int db_update_vector_metadata_locked(GV_Database *db, size_t vector_index,
  * @brief Save the database (tree and vectors) to a binary file.
  *
  * Saving to the database's own file also resets the WAL.
+ * When nothing changed since that file was last written or opened, and it is still the same file, nothing is written.
  *
  * @param db Database to persist; must be non-NULL.
  * @param filepath Output file path; if NULL, uses db->filepath.

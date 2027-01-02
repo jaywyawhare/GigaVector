@@ -39,6 +39,10 @@ void db_index_free(GV_IndexType type, void *index);
 void db_free_rows(GV_Database *db);
 /** db_save() for a caller that holds maint_mutex and no other lock of @p db. */
 int  db_save_held(GV_Database *db, const char *filepath);
+/** Note a change that a snapshot holds but neither the log nor db->generation shows, so the next save writes it. */
+void db_mark_unlogged(GV_Database *db);
+/** After an open: remember that the snapshot just loaded is current, when nothing was added to it. */
+void db_saved_opened(GV_Database *db);
 /** Called by tests to learn how far a snapshot or compaction got; NULL otherwise. */
 extern void (*db_maint_step_hook)(const char *step);
 void db_maint_step(const char *step);

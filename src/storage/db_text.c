@@ -143,6 +143,7 @@ static int dbt_rebuild(GV_Database *db) {
     }
     ft_destroy(db->text->ft);
     db->text->ft = ft;
+    db_mark_unlogged(db);
     return 0;
 }
 
@@ -173,6 +174,7 @@ int db_text_enable(GV_Database *db, const char *field, const GV_FTConfig *config
         db->text = t;
         t = old;
     }
+    db_mark_unlogged(db);
     pthread_rwlock_unlock(&db->rwlock);
     pthread_mutex_unlock(&db->maint_mutex);
     dbt_free(t);
@@ -191,6 +193,7 @@ int db_text_disable(GV_Database *db) {
             rc = -1;
     }
     if (rc == 0) gv_db_text_close(db);
+    db_mark_unlogged(db);
     pthread_rwlock_unlock(&db->rwlock);
     pthread_mutex_unlock(&db->maint_mutex);
     return rc;
