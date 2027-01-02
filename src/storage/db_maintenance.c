@@ -588,6 +588,7 @@ int db_set_wal(GV_Database *db, const char *wal_path) {
         wal_close(db->wal);
         db->wal = NULL;
     }
+    db_mark_unlogged(db);
     gv_free(db->wal_path);
     db->wal_path = new_path;
     int rc = 0;
@@ -1202,6 +1203,7 @@ int db_compact(GV_Database *db) {
     if (db->index_type == GV_INDEX_TYPE_DISKANN && db->hnsw_index != NULL) {
         db_write_lock(db);
         diskann_consolidate((GV_DiskANNIndex *)db->hnsw_index);
+        db_mark_unlogged(db);
         pthread_rwlock_unlock(&db->rwlock);
     }
 

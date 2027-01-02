@@ -526,11 +526,13 @@ static void db_emit_now(GV_Database *db, uint64_t seq, GV_CDCEventType cdc_type,
 int db_set_ef_construction(GV_Database *db, size_t ef) {
     if (db == NULL || db->index_type != GV_INDEX_TYPE_HNSW || db->hnsw_index == NULL) return -1;
     gv_hnsw_set_ef_construction(db->hnsw_index, ef);
+    db_mark_unlogged(db);
     return 0;
 }
 
 int db_hnsw_build_parallel(GV_Database *db, size_t num_threads) {
     if (db == NULL || db->index_type != GV_INDEX_TYPE_HNSW || db->hnsw_index == NULL) return -1;
+    db_mark_unlogged(db);
     return gv_hnsw_build_parallel(db->hnsw_index, num_threads);
 }
 
@@ -994,6 +996,7 @@ static void db_free(GV_Database *db) {
     if (db->file_lock_held) db_file_lock_release(db->file_lock_fd, db->file_lock_path);
     gv_free(db->filepath);
     gv_free(db->wal_path);
+    gv_free(db->saved);
     gv_free(db);
 }
 
@@ -1699,6 +1702,7 @@ static GV_Database *db_open_impl(const char *filepath, size_t dimension, GV_Inde
         db_free(db);
         return NULL;
     }
+    db_saved_opened(db);
     return db;
 }
 
