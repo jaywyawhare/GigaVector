@@ -679,9 +679,67 @@ static int test_wal_replay_large(void) {
     return 0;
 }
 
+/** @brief Append inserts numbered @p from up to @p to, each with a different record length. */
+static int append_numbered(GV_WAL *wal, int from, int to) {
+    char text[32];
+    for (int i = from; i < to; i++) {
+        float v[2] = {(float)i, 0.5f};
+        snprintf(text, sizeof(text), "%.*s", i % 29, "abcdefghijklmnopqrstuvwxyzabcd");
+        if (wal_append_insert(wal, v, 2, "k", text) != 0) return -1;
+    }
+    return 0;
+}
+
+/** @brief Count the positions in [@p from, @p to) that read back as the insert of that number. */
+static int count_numbered(const char *path, int from, int to) {
+    int good = 0;
+    for (int i = from; i < to; i++) {
+        uint8_t type = 0, *rec = NULL;
+        size_t len = 0;
+        float got = -1.0f;
+        if (wal_read_position(path, (uint64_t)i, &type, &rec, &len) != 0) continue;
+        if (len > 9) memcpy(&got, rec + 5, sizeof(got));
+        good += got == (float)i && len == (size_t)(30 + i % 29);
+        gv_free(rec);
+    }
+    return good;
+}
+
+/** @brief Every entry reads back across rotations, a reopen, a dropped segment and a truncate. */
+static int test_wal_read_across_rotation(void) {
+    char p[256], seg[300];
+    if (gv_test_make_temp_path(p, sizeof(p), "gv_wal_rotate", ".wal") != 0) return 0;
+    GV_WAL *wal = wal_open(p, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(wal != NULL, "open");
+    wal_set_sync_interval(wal, 1000);
+    ASSERT(append_numbered(wal, 0, 100) == 0 && count_numbered(p, 0, 100) == 100, "live log reads");
+    ASSERT(wal_rotate_prepare(wal) == 0 && wal_rotate(wal) == 0, "rotate");
+    ASSERT(append_numbered(wal, 100, 150) == 0 && count_numbered(p, 0, 150) == 150, "sealed and live logs read");
+    ASSERT(wal_rotate_prepare(wal) == 0 && wal_rotate(wal) == 0, "rotate again");
+    ASSERT(append_numbered(wal, 150, 170) == 0 && count_numbered(p, 100, 170) == 70, "the newer sealed log reads");
+    ASSERT(wal_segment_path(p, 0, seg, sizeof(seg)) == 0 && wal_count_entries(seg) == 100, "the older one is counted");
+    wal_close(wal);
+
+    wal = wal_open(p, 2, GV_INDEX_TYPE_FLAT);
+    ASSERT(wal != NULL && count_numbered(p, 100, 170) == 70, "both logs read after a reopen");
+    wal_drop_segments(p, 1);
+    ASSERT(wal_count_entries(seg) == 0 && count_numbered(p, 100, 170) == 70, "dropping the older log keeps the newer");
+    wal_drop_segments(p, 2);
+    ASSERT(wal_segment_path(p, 1, seg, sizeof(seg)) == 0 && wal_count_entries(seg) == 0, "a dropped log has no entries");
+    ASSERT(count_numbered(p, 100, 170) == 20, "only the live log is left");
+    ASSERT(wal_rotate_prepare(wal) == 0 && wal_rotate(wal) == 0 && count_numbered(p, 150, 170) == 20, "sealed log reads");
+    ASSERT(wal_truncate_gen(wal, 9) == 0 && wal_count_entries(p) == 0, "truncate");
+    ASSERT(append_numbered(wal, 170, 180) == 0 && count_numbered(p, 170, 180) == 10, "reads after a truncate");
+    wal_close(wal);
+    wal_drop_segments(p, 3);
+    remove(p);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_wal_replay_large();
+    rc |= test_wal_read_across_rotation();
     rc |= test_wal_open_close();
     rc |= test_wal_append_insert();
     rc |= test_wal_append_insert_rich();

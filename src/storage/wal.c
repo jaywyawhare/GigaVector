@@ -70,6 +70,9 @@ struct GV_WAL {
     size_t offset_count;
     size_t offset_cap;
     int index_built;
+    uint64_t *sealed_offsets; /**< Entry starts of the log sealed just before this one, NULL until read; guarded by index_lock. */
+    size_t sealed_count;
+    uint64_t sealed_stop;   /**< End of the last entry in sealed_offsets. */
     int failed;
     GV_WAL *next_open;
     uint64_t wseq;          /**< Records appended so far; guarded by index_lock. */
@@ -312,6 +315,13 @@ static void wal_index_drop_locked(GV_WAL *wal) {
     wal->offset_count = 0;
     wal->offset_cap = 0;
     wal->index_built = 0;
+}
+
+/** @brief Forget the entry starts of the log sealed before the live one. */
+static void wal_sealed_drop_locked(GV_WAL *wal) {
+    gv_free(wal->sealed_offsets);
+    wal->sealed_offsets = NULL;
+    wal->sealed_count = 0;
 }
 
 /** @brief Record the start offset of a newly appended record in the offset index. */
@@ -1702,6 +1712,7 @@ void wal_close(GV_WAL *wal) {
     pthread_mutex_destroy(&wal->gc_lock);
     pthread_rwlock_destroy(&wal->sync_lock);
     wal_index_drop_locked(wal);
+    wal_sealed_drop_locked(wal);
     pthread_mutex_destroy(&wal->index_lock);
     gv_free(wal->path);
     gv_free(wal);
@@ -1812,14 +1823,15 @@ static int wal_truncate_locked(GV_WAL *wal, uint64_t gen) {
         return -1;
     }
     wal->version = GV_WAL_VERSION;
-    wal->gen = gen;
     wal->since_sync = 0;
     __atomic_store_n(&wal->failed, 0, __ATOMIC_SEQ_CST);
     (void)wal_fseek(wal->file, 0, SEEK_END);
     long long end = wal_ftell(wal->file);
     pthread_mutex_lock(&wal->index_lock);
+    wal->gen = gen;
     wal->bytes = end > 0 ? (uint64_t)end : 0;
     wal->offset_count = 0;
+    wal_sealed_drop_locked(wal);
     wal->first_entry = from.first_entry;
     wal->counted = wal->counted_to = 0;
     pthread_mutex_unlock(&wal->index_lock);
@@ -1867,12 +1879,28 @@ int wal_segment_exists(const char *path, uint64_t gen) {
     return wal_segment_path(path, gen, seg, sizeof(seg)) == 0 && access(seg, F_OK) == 0;
 }
 
+/** @brief The WAL open in this process at @p path, or NULL; caller holds g_wal_registry_lock. */
+static GV_WAL *wal_find_open_locked(const char *path) {
+    GV_WAL *w = __atomic_load_n(&g_wal_registry, __ATOMIC_ACQUIRE);
+    while (w != NULL && strcmp(w->path, path) != 0) w = w->next_open;
+    return w;
+}
+
 void wal_drop_segments(const char *path, uint64_t gen) {
     char seg[4200];
     uint64_t from = gen;
     while (from > 0 && wal_segment_exists(path, from - 1)) from--;
     for (; from < gen; from++)
         if (wal_segment_path(path, from, seg, sizeof(seg)) == 0) (void)remove(seg);
+    if (path == NULL) return;
+    pthread_mutex_lock(&g_wal_registry_lock);
+    GV_WAL *w = wal_find_open_locked(path);
+    if (w != NULL) {
+        pthread_mutex_lock(&w->index_lock);
+        if (w->gen <= gen) wal_sealed_drop_locked(w);
+        pthread_mutex_unlock(&w->index_lock);
+    }
+    pthread_mutex_unlock(&g_wal_registry_lock);
 }
 
 int wal_segment_info(const char *path, uint64_t *gen, uint64_t *prev_end, uint64_t *durable, uint64_t *first_entry) {
@@ -1979,7 +2007,12 @@ int wal_rotate(GV_WAL *wal) {
     wal->rotations += 1;
     wal->since_sync = 0;
     wal->bytes = wal->alloc_end = wal->dbytes = wal_header_size(GV_WAL_VERSION);
-    wal->offset_count = 0;
+    wal_sealed_drop_locked(wal);
+    wal->sealed_offsets = wal->offsets;
+    wal->sealed_count = wal->offset_count;
+    wal->sealed_stop = end;
+    wal->offsets = NULL;
+    wal->offset_count = wal->offset_cap = 0;
     wal->first_entry = from.first_entry;
     wal->counted = wal->counted_to = 0;
     pthread_mutex_unlock(&wal->index_lock);
@@ -1998,12 +2031,12 @@ uint64_t wal_size(const GV_WAL *wal) {
     return wal_mark(wal);
 }
 
-/** @brief Build the record-offset index of an open WAL by scanning its file once. */
-static void wal_index_build_locked(GV_WAL *wal) {
+/** @brief Build the record-offset index of an open WAL by scanning its file once; none when the file cannot be read. */
+static uint64_t wal_index_build_locked(GV_WAL *wal) {
     int has_crc = 0;
     uint64_t pos = 0, end = 0;
     FILE *f = wal_open_records(wal->path, &has_crc, &pos, &end);
-    if (!f) return;
+    if (!f) return 0;
     if (end > wal->bytes) end = wal->bytes;
     wal->index_built = 1;
     WalWindow w = { .f = f, .end = end };
@@ -2013,45 +2046,63 @@ static void wal_index_build_locked(GV_WAL *wal) {
         wal_index_push_locked(wal, pos);
         pos += len;
     }
+    if (w.failed) wal_index_drop_locked(wal);
     gv_free(w.buf);
     fclose(f);
+    return pos;
 }
 
-/** @brief The WAL open in this process at @p path, or NULL; caller holds g_wal_registry_lock. */
-static GV_WAL *wal_find_open_locked(const char *path) {
-    GV_WAL *w = __atomic_load_n(&g_wal_registry, __ATOMIC_ACQUIRE);
-    while (w != NULL && strcmp(w->path, path) != 0) w = w->next_open;
-    return w;
+/** @brief Build the entry starts of the log at @p seg, which @p wal sealed last. */
+static void wal_sealed_build_locked(GV_WAL *wal, char *seg) {
+    GV_WAL log = {.path = seg, .bytes = UINT64_MAX};
+    wal->sealed_stop = wal_index_build_locked(&log);
+    wal->sealed_offsets = log.offsets;
+    wal->sealed_count = log.offset_count;
 }
 
 /**
- * @brief Resolve entry @p entry_index of the in-process WAL open at @p path via its offset index.
- * @return 1 when the WAL is open here (with *out_found set), 0 when it is not open in-process.
+ * @brief Resolve entry @p entry_index of the log at @p path, which a WAL open in this process writes or sealed last.
+ * @return 1 when its offsets are known (with *out_found set), 0 when the file must be scanned.
  */
 static int wal_index_lookup(const char *path, uint64_t entry_index, uint64_t *out_count,
                             uint64_t *out_offset, size_t *out_len, int *out_found) {
-    int open_here = 0;
+    char seg[4200];
+    int known = 0;
     *out_found = 0;
     pthread_mutex_lock(&g_wal_registry_lock);
     GV_WAL *w = wal_find_open_locked(path);
+    int live = w != NULL;
+    const char *dot = live ? NULL : strrchr(path, '.');
+    if (dot != NULL && (size_t)(dot - path) < sizeof(seg)) {
+        memcpy(seg, path, (size_t)(dot - path));
+        seg[dot - path] = '\0';
+        w = wal_find_open_locked(seg);
+    }
     if (w != NULL) {
         pthread_mutex_lock(&w->index_lock);
-        if (!w->index_built) wal_index_build_locked(w);
-        if (w->index_built) {
-            open_here = 1;
-            *out_count = w->offset_count;
-            if (entry_index < w->offset_count) {
-                uint64_t end = entry_index + 1 < w->offset_count ? w->offsets[entry_index + 1]
-                                                                 : w->bytes;
-                *out_offset = w->offsets[entry_index];
-                *out_len = (size_t)(end - w->offsets[entry_index]);
+        if (live) {
+            if (!w->index_built) (void)wal_index_build_locked(w);
+            known = w->index_built;
+        } else if (w->gen > 0 && wal_segment_path(w->path, w->gen - 1, seg, sizeof(seg)) == 0 && strcmp(seg, path) == 0) {
+            if (w->sealed_offsets == NULL) wal_sealed_build_locked(w, seg);
+            known = w->sealed_offsets != NULL;
+        }
+        if (known) {
+            const uint64_t *at = live ? w->offsets : w->sealed_offsets;
+            uint64_t count = live ? w->offset_count : w->sealed_count;
+            *out_count = count;
+            if (entry_index < count) {
+                uint64_t end = live ? w->bytes : w->sealed_stop;
+                if (entry_index + 1 < count) end = at[entry_index + 1];
+                *out_offset = at[entry_index];
+                *out_len = (size_t)(end - at[entry_index]);
                 *out_found = 1;
             }
         }
         pthread_mutex_unlock(&w->index_lock);
     }
     pthread_mutex_unlock(&g_wal_registry_lock);
-    return open_here;
+    return known;
 }
 
 uint64_t wal_count_entries(const char *path) {
