@@ -177,6 +177,25 @@ static int test_union_intersect(void)
     return 0;
 }
 
+/** @brief A union places chunks the target lacks before, between and after its own. */
+static int test_union_new_chunks(void)
+{
+    GV_IdBitmap *a = gv_id_bitmap_create();
+    GV_IdBitmap *b = gv_id_bitmap_create();
+    ASSERT(a && b, "create a,b");
+    for (uint64_t c = 3; c < 30; c += 3) ASSERT(gv_id_bitmap_add(a, c * 65536 + 1) == 0, "add a");
+    for (uint64_t c = 0; c < 40; c += 2) ASSERT(gv_id_bitmap_add(b, c * 65536 + 2) == 0, "add b");
+    ASSERT(gv_id_bitmap_or_into(a, b) == 0 && gv_id_bitmap_or_into(a, b) == 0, "union twice");
+    ASSERT(gv_id_bitmap_cardinality(a) == 29, "9 + 20 ids");
+    for (uint64_t c = 0; c < 42; c++) {
+        ASSERT(gv_id_bitmap_contains(a, c * 65536 + 1) == (c >= 3 && c < 30 && c % 3 == 0), "own ids kept");
+        ASSERT(gv_id_bitmap_contains(a, c * 65536 + 2) == (c < 40 && c % 2 == 0), "new ids added");
+    }
+    gv_id_bitmap_free(a);
+    gv_id_bitmap_free(b);
+    return 0;
+}
+
 static int test_iterate_ascending(void)
 {
     GV_IdBitmap *b = gv_id_bitmap_create();
@@ -364,6 +383,7 @@ int main(void)
         {"Testing id_bitmap array->bitmap promotion...",  test_array_to_bitmap_promotion},
         {"Testing id_bitmap remove...",                   test_remove},
         {"Testing id_bitmap union/intersect...",          test_union_intersect},
+        {"Testing id_bitmap union of new chunks...",       test_union_new_chunks},
         {"Testing id_bitmap iterate ascending...",        test_iterate_ascending},
         {"Testing id_bitmap serialize round-trip...",     test_serialize_roundtrip},
         {"Testing id_bitmap clone independence...",       test_clone_independence},

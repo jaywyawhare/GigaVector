@@ -98,10 +98,12 @@ static void chunk_fini(GV_IdChunk *ch)
     ch->card = 0;
 }
 
-static int bitmap_reserve_chunk(GV_IdBitmap *b)
+/** @brief Make room for @p more chunks; 0 or -1. */
+static int bitmap_reserve(GV_IdBitmap *b, size_t more)
 {
-    if (b->nchunks < b->cap) return 0;
+    if (b->cap - b->nchunks >= more) return 0;
     size_t ncap = b->cap ? b->cap * 2 : 8;
+    if (ncap < b->nchunks + more) ncap = b->nchunks + more;
     GV_IdChunk *nc = (GV_IdChunk *)gv_realloc(b->chunks, ncap * sizeof(*nc));
     if (!nc) return -1;
     b->chunks = nc;
@@ -111,7 +113,7 @@ static int bitmap_reserve_chunk(GV_IdBitmap *b)
 
 static int chunk_insert_empty(GV_IdBitmap *b, size_t at, uint64_t key)
 {
-    if (bitmap_reserve_chunk(b) != 0) return -1;
+    if (bitmap_reserve(b, 1) != 0) return -1;
     memmove(&b->chunks[at + 1], &b->chunks[at],
             (b->nchunks - at) * sizeof(b->chunks[0]));
     GV_IdChunk *ch = &b->chunks[at];
@@ -382,7 +384,7 @@ GV_IdBitmap *gv_id_bits_finish(GV_IdBits *s, int keep)
         if (card == 0) continue;
         int dense = card > GV_IDBM_ARRAY_MAX;
         void *mem = gv_alloc(dense ? GV_IDBM_BITMAP_BYTES : card * sizeof(uint16_t));
-        if (!mem || bitmap_reserve_chunk(out) != 0) {
+        if (!mem || bitmap_reserve(out, 1) != 0) {
             gv_free(mem);
             gv_id_bitmap_free(out);
             out = NULL;
@@ -544,15 +546,28 @@ int gv_id_bitmap_or_into(GV_IdBitmap *dst, const GV_IdBitmap *src)
 {
     if (!dst) return -1;
     if (!src || src->nchunks == 0) return 0;
+    size_t missing = 0;
     for (size_t i = 0; i < src->nchunks; i++) {
-        const GV_IdChunk *s = &src->chunks[i];
         int found = 0;
-        size_t idx = chunk_search(dst, s->key, &found);
-        if (!found) {
-            if (chunk_insert_empty(dst, idx, s->key) != 0) return -1;
-        }
-        if (chunk_or_into(&dst->chunks[idx], s) != 0) {
-            if (!found && dst->chunks[idx].card == 0) chunk_remove_at(dst, idx);
+        size_t idx = chunk_search(dst, src->chunks[i].key, &found);
+        if (!found) missing++;
+        else if (chunk_or_into(&dst->chunks[idx], &src->chunks[i]) != 0) return -1;
+    }
+    if (missing == 0 || bitmap_reserve(dst, missing) != 0) return missing == 0 ? 0 : -1;
+
+    GV_IdChunk *ch = dst->chunks;
+    size_t i = dst->nchunks, j = src->nchunks, k = i + missing;
+    dst->nchunks = k;
+    while (k > i) {
+        if (i > 0 && ch[i - 1].key >= src->chunks[j - 1].key) {
+            j -= ch[i - 1].key == src->chunks[j - 1].key;
+            ch[--k] = ch[--i];
+        } else if (chunk_copy(&ch[k - 1], &src->chunks[j - 1]) == 0) {
+            k--;
+            j--;
+        } else {
+            memmove(ch + i, ch + k, (dst->nchunks - k) * sizeof(*ch));
+            dst->nchunks -= k - i;
             return -1;
         }
     }
@@ -759,7 +774,7 @@ GV_IdBitmap *gv_id_bitmap_deserialize(const uint8_t *data, size_t len)
             size_t need = (size_t)card * 2u;
             if (pos + need > body) goto fail;
 
-            if (bitmap_reserve_chunk(b) != 0) goto fail;
+            if (bitmap_reserve(b, 1) != 0) goto fail;
             GV_IdChunk *ch = &b->chunks[b->nchunks];
             ch->key = key;
             ch->type = GV_IDBM_CONT_ARRAY;
@@ -784,7 +799,7 @@ GV_IdBitmap *gv_id_bitmap_deserialize(const uint8_t *data, size_t len)
         } else if (type == GV_IDBM_CONT_BITMAP) {
             if (pos + GV_IDBM_BITMAP_BYTES > body) goto fail;
 
-            if (bitmap_reserve_chunk(b) != 0) goto fail;
+            if (bitmap_reserve(b, 1) != 0) goto fail;
             GV_IdChunk *ch = &b->chunks[b->nchunks];
             ch->key = key;
             ch->type = GV_IDBM_CONT_BITMAP;
