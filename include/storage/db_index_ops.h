@@ -50,13 +50,20 @@ typedef struct {
 /** @brief Adapter for the database's index type, or NULL when it has none (e.g. SPARSE). */
 const GV_IndexOps *db_index_ops(const GV_Database *db);
 
+/** What a search copies into its results besides id and distance. */
+enum {
+    GV_RESULT_IDS = 0,
+    GV_RESULT_ROWS = 1,         /**< The vector and its metadata. */
+    GV_RESULT_METADATA = 2      /**< The metadata; the vector data may stay NULL. */
+};
+
 typedef struct {
     GV_DistanceType metric;
     const char *filter_key;     /**< Optional key == value equality filter. */
     const char *filter_value;
     const GV_Filter *filter;    /**< Optional compiled filter expression. */
     uint64_t snapshot;          /**< MVCC read version (see db_search_spec_init). */
-    int materialize;            /**< 1: results own a vector + metadata copy; 0: id + distance only. */
+    int materialize;            /**< GV_RESULT_*: what each result owns a copy of. */
     int exhaustive;             /**< Force exact search regardless of db settings. */
     size_t nprobe;              /**< IVF overrides (0 = default). */
     size_t rerank;
@@ -97,7 +104,7 @@ int db_search_ids_with_filter_expr(const GV_Database *db, const float *query, si
 int db_search_spec(const GV_Database *db, const float *query, size_t k,
                    GV_SearchResult *out, const GV_DbSearchSpec *spec);
 
-/** @brief Metric the database was built for: COSINE when vectors are pre-normalised, else EUCLIDEAN. */
+/** @brief Metric of searches that name none: COSINE when vectors are pre-normalised, else the one db_open_with_metric() took. */
 GV_DistanceType db_default_metric(const GV_Database *db);
 
 /** @brief Current vector count, under the read lock. */

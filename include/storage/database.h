@@ -121,6 +121,8 @@ typedef struct GV_Database {
     uint64_t total_range_queries;  /**< Total range-search calls. */
     uint64_t total_wal_records;    /**< Total WAL records appended. */
     int cosine_normalized;         /**< If non-zero, stored dense vectors are L2-normalized. */
+    GV_DistanceType metric;        /**< Metric db_open_with_metric() asked for; searches that name none use it. */
+    int metric_warned;             /**< Set once a search metric the index serves only slowly was logged. */
     GV_MetadataIndex *metadata_index; /**< Inverted index for fast metadata filtering. */
     int async_indexing;            /**< Non-zero: inserts return before HNSW linking; a background linker catches up. */
     unsigned wal_sync_period_ms;   /**< Nonzero: the WAL syncs on this timer instead of per write; reapplied on reopen. */
@@ -232,6 +234,16 @@ typedef struct {
  * @return Allocated database instance or NULL on invalid arguments or failure.
  */
 GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_type);
+
+/**
+ * @brief db_open() for searches that mostly rank by @p metric.
+ *
+ * A new HNSW graph is built for it, and new IVF-Flat, IVF-SQ8 and IVF-TurboQuant lists cluster by angle for
+ * GV_DISTANCE_COSINE; the other index types have nothing to choose. A stored index keeps the metric it was built for.
+ * Every metric stays available to every search with exact distances; the choice decides speed and recall.
+ */
+GV_Database *db_open_with_metric(const char *filepath, size_t dimension, GV_IndexType index_type,
+                                 GV_DistanceType metric);
 
 /**
  * @brief Open an in-memory database with HNSW configuration.

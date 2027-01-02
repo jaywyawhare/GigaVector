@@ -2,7 +2,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <math.h>
+
 #include "gigavector.h"
+#include "core/scope.h"
+#include "storage/db_index_ops.h"
 #include "../test_tmp.h"
 
 #define ASSERT(cond, msg)         \
@@ -385,8 +389,114 @@ static int test_exact_search_threshold(void) {
     return 0;
 }
 
+enum { MT_DIM = 64, MT_N = 5000, MT_Q = 20, MT_K = 10 };
+enum { MT_SAME, MT_ZEROS, MT_MIXED };
+
+static int mt_cmp(const void *a, const void *b) {
+    const GV_SearchResult *x = a, *y = b;
+    return x->distance != y->distance ? (x->distance > y->distance) - (x->distance < y->distance) : (x->id > y->id) - (x->id < y->id);
+}
+
+/** @brief Fill @p rows with clustered vectors of one length, with a few zero rows, or of five lengths. */
+static void mt_rows(float *rows, int kind) {
+    srand(5);
+    for (size_t i = 0; i < MT_N + MT_Q; i++) {
+        float *v = rows + i * MT_DIM, len2 = 0.0f;
+        for (size_t j = 0; j < MT_DIM; j++) {
+            v[j] = sinf((float)((i % 25 + 1) * (j + 3))) + 0.9f * ((float)rand() / (float)RAND_MAX - 0.5f);
+            len2 += v[j] * v[j];
+        }
+        float scale = 3.0f / sqrtf(len2);
+        if (kind == MT_MIXED) scale *= (float)(1 + i % 5);
+        if (kind == MT_ZEROS && i % 1500 == 7 && i < MT_N) scale = 0.0f;
+        for (size_t j = 0; j < MT_DIM; j++) v[j] *= scale;
+    }
+}
+
+/** @brief Search @p db by @p metric and by radius, check every distance and the recall, and report whether codes were used. */
+static int mt_check(const GV_Database *db, const float *rows, GV_DistanceType metric, int *coded) {
+    static GV_SearchResult all[MT_N];
+    size_t hits = 0;
+    (void)gv_search_work_take();
+    for (size_t q = 0; q < MT_Q; q++) {
+        const float *query = rows + (MT_N + q) * MT_DIM;
+        for (size_t i = 0; i < MT_N; i++) {
+            all[i].id = i;
+            all[i].distance = gv_distance_raw(query, rows + i * MT_DIM, MT_DIM, metric);
+        }
+        qsort(all, MT_N, sizeof(all[0]), mt_cmp);
+        GV_SearchResult r[2 * MT_K];
+        GV_SearchOverride prev = gv_search_override_set((GV_SearchOverride){.ef_search = 100});
+        int n = db_search_ids(db, query, MT_K, r, metric);
+        float radius = all[MT_K / 2].distance;
+        int near_n = db_range_search_ids(db, query, radius, r + MT_K, MT_K, metric);
+        gv_search_override_restore(prev);
+        ASSERT(n == MT_K && near_n > 0, "metric: result count");
+        for (int i = 0; i < n; i++) {
+            float want = gv_distance_raw(query, rows + r[i].id * MT_DIM, MT_DIM, metric);
+            ASSERT(fabsf(r[i].distance - want) <= 1e-4f * (1.0f + fabsf(want)), "metric: reported distance is exact");
+            ASSERT(i == 0 || mt_cmp(&r[i - 1], &r[i]) < 0, "metric: results in order");
+            for (int j = 0; j < MT_K; j++) hits += r[i].id == all[j].id;
+        }
+        for (int i = 0; i < near_n; i++) ASSERT(r[MT_K + i].distance <= radius, "metric: radius holds");
+    }
+    *coded = gv_search_work_take().coded > 0;
+    if ((double)hits < 0.9 * MT_K * MT_Q) fprintf(stderr, "metric %d: %zu hits\n", (int)metric, hits);
+    ASSERT((double)hits >= 0.9 * MT_K * MT_Q, "metric: recall");
+    return 0;
+}
+
+/** @brief Every search metric on an index built for every metric, before and after a reopen and a row of another length. */
+static int test_build_metric(void) {
+    static const GV_DistanceType M[] = {GV_DISTANCE_EUCLIDEAN, GV_DISTANCE_COSINE, GV_DISTANCE_DOT_PRODUCT};
+    float *rows = malloc(sizeof(float) * (MT_N + MT_Q) * MT_DIM);
+    ASSERT(rows != NULL, "metric: alloc");
+    ASSERT(db_open_with_metric(NULL, 4, GV_INDEX_TYPE_HNSW, (GV_DistanceType)17) == NULL, "metric: unknown one refused");
+    for (int kind = MT_SAME; kind <= MT_MIXED; kind++) {
+        mt_rows(rows, kind);
+        for (int b = 0; b < 3; b++) {
+            char path[256];
+            ASSERT(gv_test_make_temp_path(path, sizeof(path), "gv_metric", ".db") == 0, "metric: path");
+            GV_Database *db = db_open_with_metric(path, MT_DIM, GV_INDEX_TYPE_HNSW, M[b]);
+            ASSERT(db != NULL && db_add_vectors(db, rows, MT_N, MT_DIM) == 0 && db_wait_indexed(db) == 0, "metric: build");
+            for (int opened = 0; opened < 2; opened++) {
+                GV_HNSWConfig cfg;
+                ASSERT(gv_hnsw_get_config(db->hnsw_index, &cfg) == 0 && cfg.distance_type == M[b], "metric: index keeps it");
+                for (int m = 0; m < 3; m++) {
+                    int coded, want = kind == MT_SAME || (M[m] == M[b] && M[b] != GV_DISTANCE_DOT_PRODUCT) ||
+                                      (kind == MT_ZEROS && M[m] != GV_DISTANCE_EUCLIDEAN);
+                    if (kind == MT_MIXED && b != m) continue;
+                    ASSERT(mt_check(db, rows, M[m], &coded) == 0, "metric: search");
+                    if (coded != want) fprintf(stderr, "kind %d build %d search %d reopened %d\n", kind, b, m, opened);
+                    ASSERT(coded == want, "metric: 8-bit walk used exactly when it ranks alike");
+                }
+                if (opened) break;
+                ASSERT(db_wal_checkpoint(db) == 0, "metric: save");
+                db_close(db);
+                db = db_open(path, MT_DIM, GV_INDEX_TYPE_HNSW);
+                ASSERT(db != NULL, "metric: reopen");
+            }
+            if (kind == MT_SAME) {
+                float keep[MT_DIM];
+                memcpy(keep, rows + 9 * MT_DIM, sizeof(keep));
+                for (size_t j = 0; j < MT_DIM; j++) rows[9 * MT_DIM + j] *= 4.0f;
+                ASSERT(db_update_vector(db, 9, rows + 9 * MT_DIM, MT_DIM) == 0, "metric: update");
+                int coded;
+                int other = (b + 1) % 3;
+                ASSERT(mt_check(db, rows, M[other], &coded) == 0 && !coded, "metric: another length ends the shortcut");
+                memcpy(rows + 9 * MT_DIM, keep, sizeof(keep));
+            }
+            db_close(db);
+            gv_test_remove_db(path);
+        }
+    }
+    free(rows);
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
+    rc |= test_build_metric();
     rc |= test_open_close();
     rc |= test_add_and_search();
     rc |= test_save_load_and_wal();

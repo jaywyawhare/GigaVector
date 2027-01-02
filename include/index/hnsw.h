@@ -28,7 +28,7 @@ typedef struct {
     int use_acorn;         /**< Filtered search also expands through filtered-out neighbours (default: 0) */
     size_t acorn_hops;     /**< ACORN ef multiplier is acorn_hops + 1 (1-2; default: 1) */
     GV_DistanceType distance_type; /**< Distance metric for construction (default: EUCLIDEAN) */
-    int sq8;               /**< Walk the graph on 8-bit codes and rerank exactly: 0 auto (Euclidean or cosine, dim >= 64), 1 on, -1 off */
+    int sq8;               /**< Walk the graph on 8-bit codes and rerank exactly: 0 auto (dim >= 64; Euclidean, cosine, or dot product over rows of one length), 1 on, -1 off */
 } GV_HNSWConfig;
 
 /**
@@ -74,6 +74,17 @@ size_t gv_hnsw_get_ef_search(const void *index);
 
 /** @brief Current efConstruction (0 if index is NULL). */
 size_t gv_hnsw_get_ef_construction(const void *index);
+
+/**
+ * @brief 0 when searches by @p metric miss the 8-bit codes that searches by the metric of @p index use.
+ *
+ * Euclidean, cosine and dot product rank rows of one length alike, so any of them fits an index built for another
+ * as long as all rows have the same length.
+ */
+int gv_hnsw_fits_metric(const void *index, GV_DistanceType metric);
+
+/** @brief Metric @p index was built for (EUCLIDEAN if index is NULL). */
+GV_DistanceType gv_hnsw_metric(const void *index);
 
 /** @brief Copy the effective index configuration into @p out. Returns 0 or -1. */
 int gv_hnsw_get_config(const void *index, GV_HNSWConfig *out);
@@ -281,6 +292,9 @@ typedef struct {
     size_t nodes;        /**< Nodes that existed; later ones are left out. */
     size_t entry_point;
     int codes;           /**< Nonzero when every node had an 8-bit code. */
+    GV_SoANorms norms;   /**< What was known of the row lengths. */
+    float norm2;
+    uint32_t zero_rows;
 } GV_HNSWSnapshot;
 
 /** @brief Start a snapshot of @p index while writers are excluded; its storage must be watched from the same moment. 0 or -1. */

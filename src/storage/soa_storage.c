@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#include <math.h>
 #include <errno.h>
 #ifndef _WIN32
 #include <fcntl.h>
@@ -24,6 +25,7 @@
 #include "core/log.h"
 #include "core/memory.h"
 #include "core/utils.h"
+#include "search/distance.h"
 #include "storage/db_internal.h"
 #include "core/sim_time.h"
 
@@ -588,6 +590,7 @@ static int soa_adopt_all(GV_SoAStorage *storage, float *src, size_t rows) {
         start += n;
         storage->count = start;
     }
+    storage->norm_todo = rows;
     return 0;
 }
 
@@ -763,6 +766,48 @@ void soa_storage_pin(GV_SoAStorage *storage) {
     if (storage != NULL && storage->map_len > 0 && storage->pinner == NULL) soa_pin_start(storage);
 }
 
+#define SOA_NORM_SLACK 1e-3f
+#define SOA_NORM_RUN_FLOATS ((size_t)1 << 20)
+
+/** @brief Fold the length of the row @p v into what @p st knows of its rows. */
+static void soa_note_norm(GV_SoAStorage *st, const float *v) {
+    if (st->norm_mixed) return;
+    float n2 = -gv_distance_raw(v, v, st->dimension, GV_DISTANCE_DOT_PRODUCT);
+    if (n2 == 0.0f) {
+        if (st->zero_rows < UINT32_MAX) st->zero_rows++;
+    } else if (!isfinite(n2) || (st->norm2 > 0.0f && !(fabsf(n2 - st->norm2) <= SOA_NORM_SLACK * st->norm2))) {
+        __atomic_store_n(&st->norm_mixed, 1, __ATOMIC_RELEASE);
+    } else if (st->norm2 == 0.0f) {
+        st->norm2 = n2;
+    }
+}
+
+void soa_storage_learn_norms(GV_SoAStorage *s) {
+    if (soa_storage_norms(s) != GV_SOA_NORMS_UNKNOWN || gv_pf_pending(s->pf) ||
+        __atomic_exchange_n(&s->norm_busy, 1, __ATOMIC_ACQUIRE)) return;
+    size_t i = s->norm_seen, run = SOA_NORM_RUN_FLOATS / s->dimension + 1;
+    size_t end = s->norm_todo > i + run ? i + run : s->norm_todo;
+    for (; i < end && !s->norm_mixed; ++i)
+        if (i < s->count && soa_storage_is_deleted(s, i) == 0) soa_note_norm(s, soa_storage_row(s, i));
+    __atomic_store_n(&s->norm_seen, i, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->norm_busy, 0, __ATOMIC_RELEASE);
+}
+
+void soa_storage_set_norms(GV_SoAStorage *s, GV_SoANorms norms, float norm2, uint32_t zero_rows) {
+    if (norms == GV_SOA_NORMS_UNKNOWN || !isfinite(norm2) || norm2 < 0.0f) return;
+    s->norm2 = norm2;
+    s->zero_rows = zero_rows;
+    s->norm_mixed = norms != GV_SOA_NORMS_SHARED;
+    s->norm_seen = s->norm_todo;
+}
+
+/** @brief 1 when every value of row @p v is zero. */
+static int soa_row_is_zero(const float *v, size_t dim) {
+    for (size_t j = 0; j < dim; ++j)
+        if (v[j] != 0.0f) return 0;
+    return 1;
+}
+
 size_t soa_storage_add(GV_SoAStorage *storage, const float *data, GV_Metadata *metadata) {
     if (storage == NULL || data == NULL) {
         return (size_t)-1;
@@ -784,6 +829,7 @@ size_t soa_storage_add(GV_SoAStorage *storage, const float *data, GV_Metadata *m
     g->create_version[off] = 0;
     g->delete_version[off] = 0;
     storage->count++;
+    soa_note_norm(storage, data);
 
     return index;
 }
@@ -841,6 +887,8 @@ int soa_storage_mark_deleted(GV_SoAStorage *storage, size_t index) {
     if (g->deleted[off] == 0) {
         storage->deleted_count++;
         if (g->delete_version[off] != 0) storage->version_deleted--;
+        if (storage->zero_rows > 0 && index >= storage->norm_todo &&
+            soa_row_is_zero(soa_storage_row(storage, index), storage->dimension)) storage->zero_rows--;
     }
     g->deleted[off] = 1;
     return 0;
@@ -895,7 +943,9 @@ int soa_storage_update_data(GV_SoAStorage *storage, size_t index, const float *d
         return -1;
     }
     if (storage->watch != NULL) soa_watch_note(storage, index, GV_SOA_CHANGED_VECTOR);
-    return soa_put_vector(storage, g, off, index, data);
+    if (soa_put_vector(storage, g, off, index, data) != 0) return -1;
+    soa_note_norm(storage, data);
+    return 0;
 }
 
 int soa_storage_update_metadata(GV_SoAStorage *storage, size_t index, GV_Metadata *metadata) {
@@ -973,6 +1023,11 @@ int soa_storage_load(GV_SoAStorage *storage, FILE *in, uint32_t version)
 
     storage->count = 0;
     storage->deleted_count = 0;
+    storage->norm2 = 0.0f;
+    storage->zero_rows = 0;
+    storage->norm_mixed = 0;
+    storage->norm_seen = 0;
+    storage->norm_todo = (size_t)count;
     float *row = storage->row_file != NULL ? (float *)gv_alloc(d * sizeof(float)) : NULL;
     if (storage->row_file != NULL && row == NULL) return -1;
     int rc = 0;

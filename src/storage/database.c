@@ -559,20 +559,20 @@ int db_add_vectors_parallel(GV_Database *db, const float *data, size_t count,
         pthread_rwlock_unlock(&db->rwlock);
         return -1;
     }
-    for (size_t i = 0; i < count; ++i) {
-        if (soa_storage_add(db->soa_storage, data + i * dimension, NULL) == (size_t)-1) {
-            db_soa_truncate(db->soa_storage, 0);
-            pthread_rwlock_unlock(&db->rwlock);
-            return -1;
-        }
+    float *unit = db->cosine_normalized ? (float *)gv_alloc(dimension * sizeof(float)) : NULL;
+    int rc = db->cosine_normalized && unit == NULL ? -1 : 0;
+    for (size_t i = 0; i < count && rc == 0; ++i) {
+        const float *row = ivf_coarse_query(data + i * dimension, dimension, unit != NULL, unit);
+        if (soa_storage_add(db->soa_storage, row, NULL) == (size_t)-1) rc = -1;
     }
-    if (db->cosine_normalized) {
-        for (size_t i = 0; i < count; ++i) {
-            ivf_normalize((float *)soa_storage_get_data(db->soa_storage, i), dimension);
-        }
+    gv_free(unit);
+    if (rc != 0) {
+        db_soa_truncate(db->soa_storage, 0);
+        pthread_rwlock_unlock(&db->rwlock);
+        return -1;
     }
 
-    int rc = 0;
+
     uint64_t mark = 0;
     if (db->wal != NULL) {
         pthread_mutex_lock(&db->wal_mutex);
@@ -1173,6 +1173,7 @@ static void db_file_lock_release(int fd, char *canonical) {
 }
 
 typedef struct {
+    GV_DistanceType               metric; /**< For the defaults below when one is NULL. */
     const GV_HNSWConfig          *hnsw;
     const GV_IVFPQConfig         *ivfpq;
     const GV_IVFFlatConfig       *ivfflat;
@@ -1191,9 +1192,11 @@ static int db_create_fresh_index(GV_Database *db, const char *filepath, const Db
     switch (db->index_type) {
         case GV_INDEX_TYPE_KDTREE:
             return 0;
-        case GV_INDEX_TYPE_HNSW:
-            db->hnsw_index = gv_hnsw_create(dim, cfg->hnsw, db->soa_storage);
+        case GV_INDEX_TYPE_HNSW: {
+            GV_HNSWConfig d = {.distance_type = cfg->metric};
+            db->hnsw_index = gv_hnsw_create(dim, cfg->hnsw ? cfg->hnsw : &d, db->soa_storage);
             break;
+        }
         case GV_INDEX_TYPE_IVFPQ: {
             GV_IVFPQConfig d = {.m = 8, .nbits = 8, .train_iters = 15};
             db->hnsw_index = gv_ivfpq_create(dim, cfg->ivfpq ? cfg->ivfpq : &d);
@@ -1206,13 +1209,13 @@ static int db_create_fresh_index(GV_Database *db, const char *filepath, const Db
             db->hnsw_index = flat_create(dim, NULL, db->soa_storage);
             break;
         case GV_INDEX_TYPE_IVFFLAT: {
-            GV_IVFFlatConfig d = {.train_iters = 15, .use_cosine = 0};
+            GV_IVFFlatConfig d = {.train_iters = 15, .use_cosine = cfg->metric == GV_DISTANCE_COSINE};
             db->hnsw_index = ivfflat_create(dim, cfg->ivfflat ? cfg->ivfflat : &d);
             break;
         }
         case GV_INDEX_TYPE_IVFSQ8: {
             GV_IVFSQ8Config d = {
-                .train_iters = 15, .use_cosine = 0,
+                .train_iters = 15, .use_cosine = cfg->metric == GV_DISTANCE_COSINE,
                 .per_dimension = 0, .default_rerank = 200
             };
             db->hnsw_index = ivfsq8_create(dim, cfg->ivfsq8 ? cfg->ivfsq8 : &d);
@@ -1220,7 +1223,7 @@ static int db_create_fresh_index(GV_Database *db, const char *filepath, const Db
         }
         case GV_INDEX_TYPE_IVFTURBOQUANT: {
             GV_IVFTurboQuantConfig d = {
-                .train_iters = 15, .use_cosine = 0,
+                .train_iters = 15, .use_cosine = cfg->metric == GV_DISTANCE_COSINE,
                 .default_rerank = 200,
                 .turbo = {.bits = 8, .projections = dim / 4 ? dim / 4 : 2, .seed = 42,
                           .use_qjl = 1, .rotation = GV_TURBOQUANT_ROTATION_AUTO}
@@ -1342,6 +1345,7 @@ static GV_Database *db_open_locked(const char *filepath, size_t dimension, GV_In
     if (db == NULL && gv_last_error()[0] == '\0') {
         GV_LOG_ERROR("db_open: '%s' could not be opened (damaged file or out of memory)", filepath ? filepath : "(in-memory)");
     }
+    if (db != NULL && cfg != NULL) db->metric = cfg->metric;
     if (lock_fd >= 0) {
         if (db == NULL) {
             db_file_lock_release(lock_fd, lock_path);
@@ -1356,6 +1360,15 @@ static GV_Database *db_open_locked(const char *filepath, size_t dimension, GV_In
 
 GV_Database *db_open(const char *filepath, size_t dimension, GV_IndexType index_type) {
     return db_open_locked(filepath, dimension, index_type, NULL);
+}
+
+GV_Database *db_open_with_metric(const char *filepath, size_t dimension, GV_IndexType index_type,
+                                 GV_DistanceType metric) {
+    if ((unsigned)metric > (unsigned)GV_DISTANCE_JACCARD) {
+        GV_LOG_ERROR("db_open: unknown distance metric %d", (int)metric);
+        return NULL;
+    }
+    return db_open_locked(filepath, dimension, index_type, &(DbIndexConfig){ .metric = metric });
 }
 
 /** @brief CRC of the first @p len bytes of @p in through a read-only mapping: 1 when done, 0 when it cannot be mapped. */

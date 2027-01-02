@@ -71,7 +71,32 @@ typedef struct {
     uint64_t pf_meta_len;          /**< Bytes in pf_meta. */
     void *row_file;                /**< Unlinked scratch file that new and changed vectors live in, or NULL. */
     struct GV_SoAWatch *watch;     /**< Told about every change to existing rows (soa_watch.h), or NULL. */
+    float norm2;                   /**< Squared length of the first nonzero row seen, 0 before it. */
+    uint32_t zero_rows;            /**< Live all-zero rows seen, at most; saturates. */
+    int norm_mixed;                /**< Set once a row had another length than norm2. */
+    int norm_busy;                 /**< Set while a thread measures adopted rows. */
+    size_t norm_seen;              /**< Adopted rows measured so far. */
+    size_t norm_todo;              /**< Rows that were adopted from a file without a record of their lengths. */
 } GV_SoAStorage;
+
+/** What is known of the lengths of the rows of a storage. */
+typedef enum {
+    GV_SOA_NORMS_UNKNOWN = 0,
+    GV_SOA_NORMS_SHARED = 1,       /**< Every nonzero row has the length norm2, or there is none. */
+    GV_SOA_NORMS_MIXED = 2
+} GV_SoANorms;
+
+/** @brief What is known of the row lengths, without reading a row. */
+static inline GV_SoANorms soa_storage_norms(const GV_SoAStorage *s) {
+    if (__atomic_load_n(&s->norm_mixed, __ATOMIC_ACQUIRE)) return GV_SOA_NORMS_MIXED;
+    return __atomic_load_n(&s->norm_seen, __ATOMIC_ACQUIRE) >= s->norm_todo ? GV_SOA_NORMS_SHARED : GV_SOA_NORMS_UNKNOWN;
+}
+
+/** @brief Measure the next run of adopted rows unless they are unread or another thread is at it; shared access. */
+void soa_storage_learn_norms(GV_SoAStorage *s);
+
+/** @brief Take the row lengths a snapshot recorded; for a storage whose rows were just adopted. */
+void soa_storage_set_norms(GV_SoAStorage *s, GV_SoANorms norms, float norm2, uint32_t zero_rows);
 
 /** Marks a row whose metadata is still only in the snapshot. */
 #define GV_SOA_META_LAZY ((GV_Metadata *)(uintptr_t)1)

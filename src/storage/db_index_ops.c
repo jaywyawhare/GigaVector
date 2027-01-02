@@ -12,6 +12,7 @@
 #include "storage/db_internal.h"
 #include "core/compat.h"
 #include "core/heap.h"
+#include "core/log.h"
 #include "core/memory.h"
 #include "core/scope.h"
 #include "schema/metadata.h"
@@ -183,12 +184,23 @@ void db_search_spec_init(GV_DbSearchSpec *spec, const GV_Database *db, GV_Distan
     if (spec == NULL) return;
     memset(spec, 0, sizeof(*spec));
     spec->metric = metric;
-    spec->materialize = 1;
+    spec->materialize = GV_RESULT_ROWS;
     spec->snapshot = db ? __atomic_load_n(&db->commit_version, __ATOMIC_SEQ_CST) : 0;
 }
 
 GV_DistanceType db_default_metric(const GV_Database *db) {
-    return (db && db->cosine_normalized) ? GV_DISTANCE_COSINE : GV_DISTANCE_EUCLIDEAN;
+    if (db == NULL) return GV_DISTANCE_EUCLIDEAN;
+    return db->cosine_normalized ? GV_DISTANCE_COSINE : db->metric;
+}
+
+/** @brief Log the first search by @p metric that the HNSW index of @p db can only answer on full vectors. */
+static void db_check_metric(const GV_Database *db, GV_DistanceType metric) {
+    if (db->index_type != GV_INDEX_TYPE_HNSW || gv_hnsw_fits_metric(db->hnsw_index, metric)) return;
+    int *warned = &((GV_Database *)db)->metric_warned;
+    if (__atomic_load_n(warned, __ATOMIC_RELAXED) || __atomic_exchange_n(warned, 1, __ATOMIC_RELAXED)) return;
+    GV_LOG_WARN("searches by distance metric %d are slow and may miss neighbours: the index was built for metric %d and "
+                "the vectors differ in length; build the database for the metric it is searched with", (int)metric,
+                (int)gv_hnsw_metric(db->hnsw_index));
 }
 
 typedef struct {
@@ -322,7 +334,7 @@ static void db_free_result_vectors(GV_SearchResult *r, size_t n) {
     }
 }
 
-/** @brief Give each result an owned vector and metadata copy, unless only ids are wanted. */
+/** @brief Give each result the copies the spec asks for. */
 static int db_materialize(const DbPlan *p, GV_SearchResult *r, int n) {
     if (!p->spec->materialize) {
         db_free_result_vectors(r, (size_t)n);
@@ -334,8 +346,10 @@ static int db_materialize(const DbPlan *p, GV_SearchResult *r, int n) {
         if (soa_storage_get_vector_view(p->soa, r[i].id, &view) != 0 || view.data == NULL) continue;
         GV_Vector *v = (GV_Vector *)r[i].vector;
         if (v == NULL) {
-            v = vector_create_from_data(view.dimension, view.data);
+            v = p->spec->materialize == GV_RESULT_METADATA ? (GV_Vector *)gv_calloc(1, sizeof(*v))
+                                                           : vector_create_from_data(view.dimension, view.data);
             if (v == NULL) return -1;
+            v->dimension = view.dimension;
             r[i].vector = v;
         }
         if (v->metadata == NULL && view.metadata != NULL) vector_copy_metadata(v, &view);
@@ -526,8 +540,8 @@ static void db_plan_query(const DbPlan *p, const GV_Vector *qv, int range, GV_In
         iq->filter_value = p->spec->filter_value;
         *native_allow = p->allow != NULL;
     }
-    int metadata_from_copy = p->soa == NULL && (p->kv_post || p->residual);
-    iq->ids_only = !p->spec->materialize && !metadata_from_copy && (caps & GV_IXCAP_IDS_ONLY) && !iq->filter_key;
+    int from_index = p->soa == NULL && (p->spec->materialize || p->kv_post || p->residual);
+    iq->ids_only = !from_index && (caps & GV_IXCAP_IDS_ONLY) && !iq->filter_key;
     iq->filter = p->residual && !p->soa && (caps & GV_IXCAP_EXPR) ? p->residual : NULL;
     *needs_post = p->mvcc || (p->residual && !iq->filter) || p->kv_post || (p->allow && !*native_allow);
 }
@@ -596,6 +610,7 @@ static int db_ann_collect_query(const DbPlan *p, const float *query, size_t want
 /** @brief db_ann_collect_query with @p query normalised for the db. */
 static int db_ann_collect(const DbPlan *p, const float *query, size_t want, int range, float radius,
                           GV_SearchResult *out) {
+    db_check_metric(p->db, p->spec->metric);
     float *unit = (float *)gv_alloc(p->db->dimension * sizeof(float));
     if (db_unit_query(p, query, p->db->dimension, unit)) query = unit;
     int rc = db_ann_collect_query(p, query, want, range, radius, out);

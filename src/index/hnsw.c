@@ -327,6 +327,40 @@ static const void *hnsw_sq_query(const GV_HNSWIndex *ix, GV_HNSWScratch *s, cons
     return s->sqq;
 }
 
+#define HNSW_ZERO_ROWS_MAX 16u
+
+/**
+ * @brief 1 when codes order the rows for metric @p dt as exact distances do: they measure it, or every row has one length.
+ * All-zero rows then look nearer than they are to an angle or a dot product, so a few of them only widen the beam.
+ */
+static int hnsw_codes_serve(const GV_HNSWIndex *ix, GV_DistanceType dt) {
+    if (dt == ix->distance_type && dt != GV_DISTANCE_DOT_PRODUCT) return 1;
+    if (dt != GV_DISTANCE_EUCLIDEAN && dt != GV_DISTANCE_COSINE && dt != GV_DISTANCE_DOT_PRODUCT) return 0;
+    const GV_SoAStorage *st = ix->soa_storage;
+    return soa_storage_norms(st) == GV_SOA_NORMS_SHARED && st->zero_rows <= (dt == GV_DISTANCE_EUCLIDEAN ? 0 : HNSW_ZERO_ROWS_MAX);
+}
+
+/** @brief Turn @p hq into a query of the metric the codes measure and bring it into code space, when they serve its metric. */
+static void hnsw_use_codes(HQuery *hq, GV_HNSWScratch *s) {
+    const GV_HNSWIndex *ix = hq->index;
+    if (!hnsw_codes_serve(ix, hq->dt)) return;
+    GV_DistanceType walk = ix->distance_type == GV_DISTANCE_COSINE ? GV_DISTANCE_COSINE : GV_DISTANCE_EUCLIDEAN;
+    const float *q = hq->q;
+    if (hq->dt != walk && walk == GV_DISTANCE_EUCLIDEAN) {
+        float dot, len2, same;
+        gv_dot_norms(q, q, ix->dimension, &dot, &len2, &same);
+        float scale = sqrtf(ix->soa_storage->norm2 / len2);
+        if (!isfinite(scale) || !(scale > 0.0f) || hnsw_sq_room(ix, s) != 0) return;
+        float *scaled = s->sqq + ix->dimension;
+        for (size_t j = 0; j < ix->dimension; ++j) scaled[j] = q[j] * scale;
+        q = scaled;
+    }
+    hq->sqq = hnsw_sq_query(ix, s, q);
+    if (!hq->sqq) return;
+    hq->q = q;
+    hq->dt = walk;
+}
+
 /** @brief Start reading node @p node's vector, or its code with @p code, when the snapshot page is still unread. */
 static void hnsw_readahead(const GV_HNSWIndex *ix, size_t node, int code) {
     if (!code) soa_storage_readahead(ix->soa_storage, ix->nodes[node].vector_index);
@@ -350,16 +384,16 @@ static inline void hnsw_sq_dists(const GV_HNSWIndex *ix, const void *sqq, const 
     else ix->sq_kernel((const float *)sqq, ix->sq_w, codes, n, ix->dimension, out);
 }
 
-/** @brief Replace the distances of @p n pairs with exact ones from @p q. */
-static void hnsw_exact(const GV_HNSWIndex *ix, const float *q, GV_HNSWPair *p, size_t n) {
+/** @brief Replace the distances of @p n pairs with exact ones of metric @p dt from @p q. */
+static void hnsw_exact(const GV_HNSWIndex *ix, const float *q, GV_DistanceType dt, GV_HNSWPair *p, size_t n) {
     size_t i = 0;
     for (size_t j = 0; j < n && gv_pf_pending(ix->pf); ++j) hnsw_readahead(ix, p[j].id, 0);
     for (; i + 4 <= n; i += 4) {
         gv_distance_batch4_sq(q, hnsw_vec(ix, p[i].id), hnsw_vec(ix, p[i + 1].id), hnsw_vec(ix, p[i + 2].id),
-                              hnsw_vec(ix, p[i + 3].id), ix->dimension, ix->distance_type,
+                              hnsw_vec(ix, p[i + 3].id), ix->dimension, dt,
                               &p[i].d, &p[i + 1].d, &p[i + 2].d, &p[i + 3].d);
     }
-    for (; i < n; ++i) p[i].d = hnsw_cmp(ix, q, hnsw_vec(ix, p[i].id), ix->distance_type);
+    for (; i < n; ++i) p[i].d = hnsw_cmp(ix, q, hnsw_vec(ix, p[i].id), dt);
 }
 
 static inline float hq_dist(const HQuery *hq, size_t node) {
@@ -650,7 +684,7 @@ static GV_HNSWScratch *hnsw_sort_near(const GV_HNSWIndex *ix, GV_HNSWScratch *s,
     float nearby = INFINITY;
     for (size_t i = 0; s && i < n; ++i) nearby = p[i].d < nearby ? p[i].d : nearby;
     if (s && nearby < ix->sq_noise) {
-        hnsw_exact(ix, q, p, n);
+        hnsw_exact(ix, q, ix->distance_type, p, n);
         s = NULL;
     }
     qsort(p, n, sizeof(GV_HNSWPair), pair_cmp);
@@ -760,7 +794,8 @@ static void hnsw_reselect(GV_HNSWIndex *ix, size_t from, size_t level,
     HQuery hq = {.index = ix, .q = hnsw_vec(ix, from), .dt = ix->distance_type, .exclude = SIZE_MAX};
     ts_scratch_register();
     GV_HNSWScratch *s = &ts_scratch;
-    if (!__atomic_load_n(&ix->sq_ready, __ATOMIC_ACQUIRE) || hnsw_sq_room(ix, s) != 0) s = NULL;
+    if (!__atomic_load_n(&ix->sq_ready, __ATOMIC_ACQUIRE) || !hnsw_codes_serve(ix, ix->distance_type) ||
+        hnsw_sq_room(ix, s) != 0) s = NULL;
     if (s) hq.sqq = hnsw_sq_node(ix, s, from);
     hq_dist_many(&hq, ids, n, ds);
     for (size_t i = 0; i < n; ++i) { c[i].id = ids[i]; c[i].d = ds[i]; }
@@ -907,7 +942,7 @@ static int hnsw_connect(GV_HNSWIndex *ix, size_t node, size_t ep) {
     GV_HNSWScratch *s = &ts_scratch;
     if (hnsw_scratch_reserve(s, ix->count, efc) != 0) return -1;
     HQuery hq = {.index = ix, .q = nv, .dt = ix->distance_type, .exclude = node};
-    hq.sqq = hnsw_sq_query(ix, s, nv);
+    hnsw_use_codes(&hq, s);
     size_t cur = (ep_level > level) ? hnsw_greedy(&hq, ep, level) : ep;
     size_t top = level < ep_level ? level : ep_level;
     size_t few[2 * GV_HNSW_MAX_M], *own = top == 0 ? few : (size_t *)gv_alloc((top + 1) * sizeof(few));
@@ -1167,8 +1202,8 @@ static int hnsw_map_vec(GV_HNSWIndex *index, size_t vi, size_t node) {
 
 /** @brief 1 when @p ix should walk its graph on 8-bit codes. */
 static int hnsw_sq_wanted(const GV_HNSWIndex *ix) {
-    if (ix->sq_mode < 0 || ix->use_binary_quant ||
-        (ix->distance_type != GV_DISTANCE_EUCLIDEAN && ix->distance_type != GV_DISTANCE_COSINE)) return 0;
+    if (ix->sq_mode < 0 || ix->use_binary_quant || !hnsw_codes_serve(ix, ix->distance_type) ||
+        ix->distance_type > GV_DISTANCE_DOT_PRODUCT) return 0;
     return ix->sq_mode > 0 || ix->dimension >= GV_HNSW_SQ_MIN_DIM;
 }
 
@@ -1787,6 +1822,16 @@ static void hnsw_scan_unlinked(const HQuery *hq, GV_HNSWScratch *s, size_t from,
     if (sk) gv_hnsw_sketch_query_free(&sq);
 }
 
+int gv_hnsw_fits_metric(const void *index_ptr, GV_DistanceType metric) {
+    const GV_HNSWIndex *ix = (const GV_HNSWIndex *)index_ptr;
+    return !ix || metric == ix->distance_type || !__atomic_load_n(&ix->sq_ready, __ATOMIC_ACQUIRE) ||
+           soa_storage_norms(ix->soa_storage) == GV_SOA_NORMS_UNKNOWN || hnsw_codes_serve(ix, metric);
+}
+
+GV_DistanceType gv_hnsw_metric(const void *index_ptr) {
+    return index_ptr ? ((const GV_HNSWIndex *)index_ptr)->distance_type : GV_DISTANCE_EUCLIDEAN;
+}
+
 size_t gv_hnsw_unlinked_count(const void *index_ptr) {
     if (!index_ptr) return 0;
     return __atomic_load_n(&((const GV_HNSWIndex *)index_ptr)->n_unlinked, __ATOMIC_ACQUIRE);
@@ -2002,6 +2047,10 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
         if (ef <= GV_HNSW_MAX_EF / factor) ef *= factor;
     }
     if (ef < k) ef = k;
+    if (distance_type != index->distance_type || distance_type == GV_DISTANCE_DOT_PRODUCT) {
+        soa_storage_learn_norms(index->soa_storage);
+        if (hnsw_codes_serve(index, distance_type)) ef += index->soa_storage->zero_rows;
+    }
 
     ts_scratch_register();
     GV_HNSWScratch *s = &ts_scratch;
@@ -2020,7 +2069,7 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
         hnsw_scratch_next_epoch(s);
         hnsw_scan_unlinked(&hq, s, floor, k, ef, &rn);
     } else {
-        if (distance_type == index->distance_type) hq.sqq = hnsw_sq_query(index, s, query);
+        hnsw_use_codes(&hq, s);
         size_t cur = hnsw_greedy(&hq, entry, 0);
         if (hq.sqq) exact = 0;
         if (index->use_binary_quant) {
@@ -2062,7 +2111,7 @@ int gv_hnsw_knn_internal(GV_HNSWIndex *index, const float *query, size_t k, size
     size_t found = rn;
     memcpy(sorted, s->res, rn * sizeof(GV_HNSWPair));
     if (hq.sqq) {
-        hnsw_exact(index, query, sorted, rn);
+        hnsw_exact(index, query, distance_type, sorted, rn);
         exact = 1;
     }
     qsort(sorted, rn, sizeof(GV_HNSWPair), pair_cmp);
@@ -2750,6 +2799,9 @@ int gv_hnsw_snapshot_take(const void *index_ptr, GV_HNSWSnapshot *s) {
     s->nodes = ix->count;
     s->entry_point = gv_hnsw_ep_load(ix);
     s->codes = hnsw_sq_state(ix);
+    s->norms = soa_storage_norms(ix->soa_storage);
+    s->norm2 = s->norms == GV_SOA_NORMS_SHARED ? ix->soa_storage->norm2 : 0.0f;
+    s->zero_rows = s->norms == GV_SOA_NORMS_SHARED ? ix->soa_storage->zero_rows : 0;
     return 0;
 }
 
@@ -2823,7 +2875,9 @@ int gv_hnsw_snapshot_write(const GV_HNSWSnapshot *s, const GV_SoAWatch *watch, c
             (uint32_t)rows, n > 0 ? (uint32_t)(s->entry_point == SIZE_MAX ? 0 : s->entry_point) : UINT32_MAX,
             (uint32_t)ix->use_binary_quant, (uint32_t)ix->use_acorn, (uint32_t)ix->acorn_hops,
             (uint32_t)ix->distance_type, (uint32_t)(ix->quant_rerank > UINT32_MAX ? UINT32_MAX : ix->quant_rerank),
-            (uint32_t)ix->sq_mode, (uint32_t)s->codes, (uint32_t)((uint64_t)slots >> 32), (uint32_t)slots};
+            (uint32_t)ix->sq_mode, (uint32_t)s->codes, (uint32_t)((uint64_t)slots >> 32), (uint32_t)slots,
+            (uint32_t)s->norms, 0, s->zero_rows};
+        memcpy(&head[18], &s->norm2, sizeof(s->norm2));
         gv_pfw_begin(w, HNSW_SEC_HEAD, 64);
         for (size_t i = 0; i < HNSW_HEAD_WORDS; ++i) gv_pfw_u32(w, head[i]);
         if (s->codes) gv_pfw_write(w, ix->sq_lo, 2 * dim * sizeof(float));
@@ -2929,6 +2983,10 @@ static int hnsw_map_sections(GV_HNSWIndex *h, GV_PageFile *pf, const uint8_t *he
         return -1;
     gv_pf_schedule(pf, HNSW_SEC_LINKS, &h->nb_region, 1);
 
+    uint32_t norms = gv_get_u32(head + 68), norm_bits = gv_get_u32(head + 72);
+    float norm2;
+    memcpy(&norm2, &norm_bits, sizeof(norm2));
+    if (norms <= GV_SOA_NORMS_MIXED) soa_storage_set_norms(h->soa_storage, (GV_SoANorms)norms, norm2, gv_get_u32(head + 76));
     if (ready && hnsw_sq_wanted(h)) {
         float *lo = (float *)gv_alloc(3 * dim * sizeof(float));
         if (!lo) return -1;
