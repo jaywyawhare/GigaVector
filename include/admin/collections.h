@@ -43,7 +43,7 @@ typedef struct {
 } GV_CollectionSpec;
 
 typedef struct {
-    size_t max_open;                            /**< Databases open at once (0 -> 64). */
+    size_t max_open;                            /**< Databases open at once (0 -> 64); see collections_set_saver(). */
     int (*attach)(GV_Database *db, const GV_CollectionSpec *spec, void *ctx); /**< Optional, runs after each open; not 0 fails it. */
     void *ctx;
 } GV_CollectionsConfig;
@@ -80,6 +80,17 @@ GV_CollectionStatus collections_describe(GV_Collections *c, const char *name, GV
 
 /** @brief Call @p fn on every collection that is open now, holding a reference meanwhile. */
 void collections_each_open(GV_Collections *c, void (*fn)(GV_Collection *col, void *ctx), void *ctx);
+
+/**
+ * @brief Snapshot collections with a long log in the background when they have to close.
+ * @p wake(ctx) asks another thread to call collections_save_parked(); it runs under a lock and must not call back.
+ * One collection at a time stays open and usable for this, beyond max_open. With @p wake NULL, and while that
+ * place is taken, collections close with the log they have. Stop that thread before setting NULL.
+ */
+void collections_set_saver(GV_Collections *c, void (*wake)(void *ctx), void *ctx);
+
+/** @brief Snapshot the collection waiting for it, if any, then close the longest idle one when one is open too many. */
+void collections_save_parked(GV_Collections *c);
 
 /** @brief Number of databases open now. */
 size_t collections_open_count(GV_Collections *c);

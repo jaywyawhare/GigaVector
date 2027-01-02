@@ -25,9 +25,11 @@
 #include "core/utils.h"
 #include "features/json.h"
 #include "storage/db_internal.h"
+#include "storage/wal.h"
 
 #define COLL_DEFAULT_OPEN 64u
-#define COLL_EVICT_LOG_BYTES ((size_t)1 << 20)   /**< A longer log is folded into a snapshot before an idle close. */
+#define COLL_LONG_LOG_BYTES ((uint64_t)1 << 20)  /**< Worth a snapshot, which opens faster, when the collection closes. */
+#define COLL_SAVE_RETRY_SEC 60                  /**< No snapshot is tried for this long after one failed. */
 #define COLL_MANIFEST_MAX 65536
 #define COLL_PATH_MAX 1024u
 #define COLL_TREE_DEPTH 8
@@ -58,6 +60,10 @@ struct GV_Collections {
     size_t count;
     size_t cap;
     uint64_t clock;
+    GV_Collection *parked;      /**< Waits for its snapshot, which holds one reference; not counted in max_open. */
+    void (*wake)(void *ctx);
+    void *wake_ctx;
+    time_t save_after;
 };
 
 int collection_name_valid(const char *name) {
@@ -277,7 +283,25 @@ static int coll_open_db(GV_Collection *col) {
     return c->cfg.attach && c->cfg.attach(col->db, &col->spec, c->cfg.ctx) != 0 ? -1 : 0;
 }
 
-/** @brief Close the longest idle collection to make room; the lock is dropped meanwhile. 0, or -1 when all are in use. */
+/** @brief Keep the idle @p col open for a background snapshot of its long log; 0, or -1 when it has to close now. */
+static int coll_park(GV_Collections *c, GV_Collection *col) {
+    if (!c->wake || c->parked || time(NULL) < c->save_after || !col->db->wal) return -1;
+    pthread_mutex_lock(&col->db->wal_mutex);
+    uint64_t log = wal_size(col->db->wal);
+    pthread_mutex_unlock(&col->db->wal_mutex);
+    if (log < COLL_LONG_LOG_BYTES) return -1;
+    col->refs++;
+    c->parked = col;
+    c->wake(c->wake_ctx);
+    return 0;
+}
+
+/** @brief 1 when another collection may be opened beside the parked one. */
+static int coll_has_room(const GV_Collections *c) {
+    return c->count - (c->parked != NULL) < c->cfg.max_open;
+}
+
+/** @brief Park or close the longest idle collection to make room; the lock is dropped meanwhile. 0, or -1 when all are in use. */
 static int coll_evict(GV_Collections *c) {
     GV_Collection *victim = NULL;
     int closing = 0;
@@ -291,11 +315,9 @@ static int coll_evict(GV_Collections *c) {
         pthread_cond_wait(&c->changed, &c->mutex);
         return 0;
     }
+    if (coll_park(c, victim) == 0) return 0;
     victim->state = COLL_BUSY;
     pthread_mutex_unlock(&c->mutex);
-    if (db_wal_checkpoint_if_needed(victim->db, COLL_EVICT_LOG_BYTES) < 0) {
-        GV_LOG_WARN("collection %s: closing without a snapshot, its log is kept", victim->name);
-    }
     coll_close_db(victim);
     pthread_mutex_lock(&c->mutex);
     coll_forget(c, victim);
@@ -326,7 +348,7 @@ static GV_CollectionStatus coll_claim(GV_Collections *c, const char *name, GV_Co
             pthread_cond_wait(&c->changed, &c->mutex);
             continue;
         }
-        if (c->count < c->cfg.max_open) break;
+        if (coll_has_room(c)) break;
         if (coll_evict(c) != 0) return GV_COLLECTION_BUSY;
     }
     *col = coll_reserve(c, name);
@@ -584,6 +606,36 @@ GV_Database *collection_db(const GV_Collection *col) {
 
 const GV_CollectionSpec *collection_spec(const GV_Collection *col) {
     return col ? &col->spec : NULL;
+}
+
+void collections_set_saver(GV_Collections *c, void (*wake)(void *ctx), void *ctx) {
+    if (!c) return;
+    pthread_mutex_lock(&c->mutex);
+    c->wake = wake;
+    c->wake_ctx = ctx;
+    GV_Collection *left = wake ? NULL : c->parked;
+    if (left) c->parked = NULL;
+    pthread_mutex_unlock(&c->mutex);
+    collection_release(left);
+}
+
+void collections_save_parked(GV_Collections *c) {
+    if (!c) return;
+    pthread_mutex_lock(&c->mutex);
+    GV_Collection *col = c->parked;
+    int wanted = col && !col->dropped;
+    pthread_mutex_unlock(&c->mutex);
+    if (!col) return;
+    int rc = wanted ? db_wal_checkpoint(col->db) : 0;
+    if (rc != 0) GV_LOG_ERROR("collection %s: no snapshot could be written, its log is kept", col->name);
+    pthread_mutex_lock(&c->mutex);
+    c->parked = NULL;
+    if (rc != 0) c->save_after = time(NULL) + COLL_SAVE_RETRY_SEC;
+    pthread_mutex_unlock(&c->mutex);
+    collection_release(col);
+    pthread_mutex_lock(&c->mutex);
+    if (c->count > c->cfg.max_open) (void)coll_evict(c);
+    pthread_mutex_unlock(&c->mutex);
 }
 
 /** @brief Remove what a crash left of dropped collections. */

@@ -744,6 +744,15 @@ static void server_maintain(void *ctx) {
     collections_each_open(server->handler_ctx.collections, server_maintain_collection, NULL);
 }
 
+static void server_save_parked(void *ctx) {
+    collections_save_parked(((GV_Server *)ctx)->handler_ctx.collections);
+}
+
+/** @brief Ask the maintenance thread for the snapshot of a collection that has to close. */
+static void server_wake_saver(void *ctx) {
+    maintenance_run_soon(((GV_Server *)ctx)->maintenance, server_save_parked);
+}
+
 /**
  * @brief Resolve config.bind_address (numeric IPv4/IPv6) into @p out.
  * @return 1 for a specific address, 0 for all interfaces, -1 when invalid.
@@ -854,6 +863,7 @@ int server_start(GV_Server *server) {
     if (server->maintenance_sec > 0) {
         server->maintenance = maintenance_start(server->maintenance_sec, server_maintain, server);
         if (!server->maintenance) GV_LOG_ERROR("maintenance thread did not start; deleted rows are not reclaimed");
+        else collections_set_saver(server->handler_ctx.collections, server_wake_saver, server);
     }
 
     server->running = 1;
@@ -890,6 +900,7 @@ int server_stop(GV_Server *server) {
 
     server->running = 0;
     maintenance_stop(server->maintenance);
+    collections_set_saver(server->handler_ctx.collections, NULL, NULL);
     server->maintenance = NULL;
     server->handler_ctx.jobs = NULL;
     admin_jobs_destroy(server->jobs);

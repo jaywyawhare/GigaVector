@@ -33,7 +33,8 @@
  *   GV_KEYS_FILE        JSON file of API keys with permissions per collection and quotas
  *                       (see api/api_keys.h); GV_API_KEY then stays a key with every permission
  *   GV_COLLECTIONS      "0" to serve only the main database (default 1)
- *   GV_MAX_OPEN_COLLECTIONS  collections open at once, idle ones are closed (default 64)
+ *   GV_MAX_OPEN_COLLECTIONS  collections open at once, idle ones are closed (default 64); one more stays open
+ *                       while the maintenance thread writes its snapshot
  *   GV_TEXT_FIELD       metadata field of the main database to index for text search (default: the one stored with it)
  *   GV_BACKUP_DIR       directory POST /backup writes to (default none: disabled)
  *   GV_MAX_CONNECTIONS         connections served at once (default 1024)

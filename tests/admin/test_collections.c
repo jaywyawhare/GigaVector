@@ -10,6 +10,7 @@
 #include "api/rest_internal.h"
 #include "api/txn_registry.h"
 #include "core/compat.h"
+#include "core/sim_time.h"
 #include "storage/db_internal.h"
 #include "storage/wal.h"
 #include "../api/rest_step.h"
@@ -197,35 +198,240 @@ static void test_bad_files(void) {
     drop_all(c);
 }
 
-/** @brief Closing an idle collection with a long log leaves a snapshot and a short log, and loses no row. */
-static void test_evict_folds_log(void) {
-    enum { ROWS = 40000 };
+enum { LONG_ROWS = 40000 };
+
+static void count_wake(void *ctx) {
+    ++*(int *)ctx;
+}
+
+/** @brief Registry with room for one, holding "small" and "big", whose log is long enough for a snapshot. */
+static GV_Collections *with_long_log(int *wakes) {
     GV_Collections *c = fresh(1);
     GV_Collection *col;
-    float *rows = (float *)malloc(ROWS * 2 * sizeof(float));
+    float *rows = (float *)malloc(LONG_ROWS * 2 * sizeof(float));
     CHECK(rows != NULL);
-    for (size_t i = 0; i < ROWS * 2; i++) rows[i] = (float)(i % 977);
+    for (size_t i = 0; i < LONG_ROWS * 2; i++) rows[i] = (float)(i % 977);
+    if (wakes) collections_set_saver(c, count_wake, wakes);
     CHECK(make(c, "small") == GV_COLLECTION_OK && make(c, "big") == GV_COLLECTION_OK);
-    CHECK(!file_there("small.gvdb"));
     CHECK(collections_acquire(c, "big", &col) == GV_COLLECTION_OK);
-    CHECK(db_add_vectors(collection_db(col), rows, ROWS, 2) == 0);
+    CHECK(db_add_vectors(collection_db(col), rows, LONG_ROWS, 2) == 0);
     CHECK(db_delete_vector_by_index(collection_db(col), 7) == 0);
-    CHECK(wal_size(collection_db(col)->wal) > 1u << 20);
     collection_release(col);
-    for (int round = 0; round < 2; round++) {
-        CHECK(collections_acquire(c, "small", &col) == GV_COLLECTION_OK);
-        collection_release(col);
-        CHECK(file_there("big.gvdb") && !file_there("small.gvdb"));
-        CHECK(collections_acquire(c, "big", &col) == GV_COLLECTION_OK);
+    free(rows);
+    return c;
+}
+
+/** @brief Open and close @p name, checking its live rows. */
+static void visit(GV_Collections *c, const char *name, size_t rows) {
+    GV_Collection *col;
+    CHECK(collections_acquire(c, name, &col) == GV_COLLECTION_OK);
+    CHECK(database_live_count(collection_db(col)) == rows);
+    collection_release(col);
+}
+
+/** @brief A collection with a long log stays usable, beyond the limit, until its background snapshot is done. */
+static void test_park(void) {
+    int wakes = 0;
+    const float v[2] = {3, 4};
+    GV_Collection *col;
+    GV_Collections *c = with_long_log(&wakes);
+    visit(c, "small", 0);
+    CHECK(wakes == 1 && collections_open_count(c) == 2 && !file_there("big.gvdb"));
+    CHECK(collections_acquire(c, "big", &col) == GV_COLLECTION_OK);
+    CHECK(db_add_vector(collection_db(col), v, 2) == 0);
+    collection_release(col);
+    CHECK(make(c, "third") == GV_COLLECTION_OK && collections_open_count(c) == 2 && wakes == 1);
+    collections_save_parked(c);
+    CHECK(collections_open_count(c) == 1 && file_there("big.gvdb"));
+    visit(c, "small", 0);
+    visit(c, "big", LONG_ROWS);
+    visit(c, "small", 0);
+    CHECK(wakes == 1 && collections_open_count(c) == 1);
+    collections_save_parked(c);
+    drop_all(c);
+}
+
+/** @brief Without a saver, and after it is taken away, collections close with their log and lose nothing. */
+static void test_close_without_snapshot(void) {
+    int wakes = 0;
+    GV_Collections *c = with_long_log(NULL);
+    visit(c, "small", 0);
+    CHECK(collections_open_count(c) == 1 && !file_there("big.gvdb"));
+    visit(c, "big", LONG_ROWS - 1);
+    collections_set_saver(c, count_wake, &wakes);
+    visit(c, "small", 0);
+    CHECK(wakes == 1 && collections_open_count(c) == 2);
+    collections_set_saver(c, NULL, NULL);
+    visit(c, "small", 0);
+    visit(c, "big", LONG_ROWS - 1);
+    CHECK(!file_there("big.gvdb"));
+    collections_destroy(c);
+    c = reopen(1);
+    visit(c, "big", LONG_ROWS - 1);
+    collections_set_saver(c, count_wake, &wakes);
+    visit(c, "small", 0);
+    collections_destroy(c);
+    c = reopen(1);
+    visit(c, "big", LONG_ROWS - 1);
+    drop_all(c);
+}
+
+/** @brief A parked collection can be dropped; its files go once the saver gives it back. */
+static void test_drop_parked(void) {
+    int wakes = 0;
+    GV_Collection *col;
+    GV_Collections *c = with_long_log(&wakes);
+    visit(c, "small", 0);
+    CHECK(wakes == 1 && collections_drop(c, "big") == GV_COLLECTION_OK);
+    CHECK(collections_acquire(c, "big", &col) == GV_COLLECTION_NOT_FOUND && make(c, "big") == GV_COLLECTION_BUSY);
+    collections_save_parked(c);
+    CHECK(!file_there("big.gvdb") && !file_there("big.gvdb.wal") && !file_there("big.dropped"));
+    CHECK(make(c, "big") == GV_COLLECTION_OK);
+    visit(c, "big", 0);
+    drop_all(c);
+}
+
+#ifndef _WIN32
+/** @brief A snapshot that cannot be written keeps the log and is not tried again at once. */
+static void test_snapshot_fails(void) {
+    int wakes = 0;
+    GV_Collections *c = with_long_log(&wakes);
+    if (geteuid() == 0) {
+        drop_all(c);
+        return;
+    }
+    visit(c, "small", 0);
+    CHECK(chmod(g_dir, 0500) == 0);
+    collections_save_parked(c);
+    CHECK(chmod(g_dir, 0700) == 0);
+    CHECK(collections_open_count(c) == 1 && !file_there("big.gvdb"));
+    visit(c, "big", LONG_ROWS - 1);
+    visit(c, "small", 0);
+    CHECK(wakes == 1 && collections_open_count(c) == 1);
+    drop_all(c);
+}
+#endif
+
+enum { SAVED = 4, WRITERS = 4, BATCHES = 60, BATCH = 300 };
+
+typedef struct {
+    GV_Collections *c;
+    int asked, stop;
+    size_t saves;
+} Saver;
+
+static void ask_save(void *ctx) {
+    __atomic_store_n(&((Saver *)ctx)->asked, 1, __ATOMIC_RELEASE);
+}
+
+static void *saver_main(void *arg) {
+    Saver *s = (Saver *)arg;
+    while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+        if (__atomic_exchange_n(&s->asked, 0, __ATOMIC_ACQ_REL)) {
+            collections_save_parked(s->c);
+            s->saves++;
+        } else {
+            gv_time_sleep_ms(1);
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    GV_Collections *c;
+    int id;
+    int wrote[SAVED];
+} SavedWriter;
+
+/** @brief Write batches of uniquely named rows, read one back and search, over more collections than may be open. */
+static void *write_saved(void *arg) {
+    SavedWriter *w = (SavedWriter *)arg;
+    float v[BATCH * 32];
+    for (int b = 0; b < BATCHES; b++) {
+        int n = (w->id + b) % SAVED;
+        char name[16], ids[BATCH][24];
+        GV_Collection *col = NULL;
+        snprintf(name, sizeof(name), "s%d", n);
+        GV_CollectionStatus rc;
+        while ((rc = collections_acquire(w->c, name, &col)) == GV_COLLECTION_BUSY) gv_time_sleep_ms(1);
+        if (rc != GV_COLLECTION_OK) {
+            __atomic_add_fetch(&g_failed, 1, __ATOMIC_RELAXED);
+            break;
+        }
+        GV_BatchItem items[BATCH];
+        const char *id[BATCH];
+        memset(items, 0, sizeof(items));
+        for (int i = 0; i < BATCH; i++) {
+            for (int d = 0; d < 32; d++) v[i * 32 + d] = (float)((w->id * 31 + b * 7 + i * 13 + d * d) % 101);
+            snprintf(ids[i], sizeof(ids[i]), "%d-%d-%d", w->id, b, i);
+            id[i] = ids[i];
+            items[i].data = v + i * 32;
+            items[i].dimension = 32;
+        }
         GV_Database *db = collection_db(col);
-        float v[2];
-        CHECK(wal_size(db->wal) < 1u << 20 && db->checkpoint_gen == 1);
-        CHECK(database_live_count(db) == ROWS - 1);
-        CHECK(db_get_vector_copy(db, 7, v, 2, NULL) != 0);
-        CHECK(db_get_vector_copy(db, ROWS - 1, v, 2, NULL) == 0 && v[0] == rows[ROWS * 2 - 2] && v[1] == rows[ROWS * 2 - 1]);
+        GV_SearchResult hit[3];
+        memset(hit, 0, sizeof(hit));
+        size_t slot;
+        int bad = db_add_vectors_by_id(db, items, id, GV_ID_INSERT, BATCH, NULL, NULL) != BATCH ||
+                  db_get_index_by_id(db, ids[5], &slot) != 0 || db_search(db, v, 3, hit, GV_DISTANCE_EUCLIDEAN) != 3;
+        gv_search_results_free(hit, 3);
+        if (bad) __atomic_add_fetch(&g_failed, 1, __ATOMIC_RELAXED);
+        w->wrote[n]++;
+        if (collections_open_count(w->c) > 3) __atomic_add_fetch(&g_failed, 1, __ATOMIC_RELAXED);
         collection_release(col);
     }
-    free(rows);
+    return NULL;
+}
+
+/** @brief Nothing is lost or doubled while writes, searches, evictions and drops run beside background snapshots. */
+static void test_writes_beside_snapshots(void) {
+    GV_Collections *c = fresh(2);
+    for (int n = 0; n < SAVED; n++) {
+        GV_CollectionSpec s = {.dimension = 32, .index_type = n % 2 ? GV_INDEX_TYPE_FLAT : GV_INDEX_TYPE_HNSW};
+        snprintf(s.name, sizeof(s.name), "s%d", n);
+        CHECK(collections_make(c, &s) == GV_COLLECTION_OK);
+    }
+    Saver saver = {.c = c};
+    pthread_t st, t[WRITERS];
+    SavedWriter w[WRITERS];
+    collections_set_saver(c, ask_save, &saver);
+    CHECK(pthread_create(&st, NULL, saver_main, &saver) == 0);
+    for (int i = 0; i < WRITERS; i++) {
+        w[i] = (SavedWriter){.c = c, .id = i};
+        CHECK(pthread_create(&t[i], NULL, write_saved, &w[i]) == 0);
+    }
+    for (int i = 0; i < 20; i++) {
+        GV_CollectionStatus rc = make(c, "gone");
+        CHECK(rc == GV_COLLECTION_OK || rc == GV_COLLECTION_BUSY || rc == GV_COLLECTION_EXISTS);
+        (void)collections_drop(c, "gone");
+        gv_time_sleep_ms(5);
+    }
+    for (int i = 0; i < WRITERS; i++) pthread_join(t[i], NULL);
+    __atomic_store_n(&saver.stop, 1, __ATOMIC_RELEASE);
+    pthread_join(st, NULL);
+    collections_set_saver(c, NULL, NULL);
+    CHECK(saver.saves > 0);
+    collections_destroy(c);
+    c = reopen(2);
+    for (int n = 0; n < SAVED; n++) {
+        char name[16], id[24];
+        GV_Collection *col;
+        size_t want = 0, slot;
+        for (int i = 0; i < WRITERS; i++) want += (size_t)w[i].wrote[n] * BATCH;
+        snprintf(name, sizeof(name), "s%d", n);
+        CHECK(collections_acquire(c, name, &col) == GV_COLLECTION_OK);
+        CHECK(database_live_count(collection_db(col)) == want);
+        for (int i = 0; i < WRITERS; i++) {
+            for (int b = 0; b < BATCHES; b++) {
+                if ((i + b) % SAVED != n) continue;
+                for (int r = 0; r < BATCH; r++) {
+                    snprintf(id, sizeof(id), "%d-%d-%d", i, b, r);
+                    CHECK(db_get_index_by_id(collection_db(col), id, &slot) == 0);
+                }
+            }
+        }
+        collection_release(col);
+    }
     drop_all(c);
 }
 
@@ -374,7 +580,13 @@ static void test_two_registries(void) {
 int main(void) {
     RUN(test_names);
     RUN(test_open_limit);
-    RUN(test_evict_folds_log);
+    RUN(test_park);
+    RUN(test_close_without_snapshot);
+    RUN(test_drop_parked);
+#ifndef _WIN32
+    RUN(test_snapshot_fails);
+#endif
+    RUN(test_writes_beside_snapshots);
     RUN(test_drop_while_used);
     RUN(test_crash_during_drop);
     RUN(test_drop_sealed_log);

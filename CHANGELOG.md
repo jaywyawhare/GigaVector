@@ -11,6 +11,9 @@ commit-level history before it, see `git log`.
 
 ### Speed
 
+- A server that rotates through more collections than it may keep open writes a snapshot of those with a long log in the
+  background, so they open again quickly. One collection beyond `GV_MAX_OPEN_COLLECTIONS` stays open meanwhile. Needs
+  `GV_MAINTENANCE_INTERVAL` above 0, the default.
 - The IVF indexes choose their number of lists at training when `nlist` is 0, which is now the default: 4 * sqrt(training
   rows), between 64 and 1024. It was always 64. `nprobe` 0 now means sqrt(nlist) / 2 instead of 4. Searches over large
   databases get faster and find more; training and inserts take longer. Set `nlist` and `nprobe` to keep the old values.

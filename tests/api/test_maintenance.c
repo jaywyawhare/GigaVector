@@ -10,6 +10,12 @@
 #endif
 
 static int g_passes;
+static int g_tasks;
+
+static void count_task(void *ctx) {
+    (void)ctx;
+    __atomic_add_fetch(&g_tasks, 1, __ATOMIC_RELAXED);
+}
 
 static void count_pass(void *ctx) {
     __atomic_add_fetch((int *)ctx, 1, __ATOMIC_RELAXED);
@@ -26,6 +32,16 @@ int main(void) {
     maintenance_stop(idle);
     if (idle == NULL || g_passes != 0) {
         fprintf(stderr, "FAIL: stopping early runs no pass\n");
+        return 1;
+    }
+
+    GV_Maintenance *hourly = maintenance_start(3600, count_pass, &g_passes);
+    maintenance_run_soon(NULL, count_task);
+    maintenance_run_soon(hourly, count_task);
+    for (int i = 0; i < 200 && __atomic_load_n(&g_tasks, __ATOMIC_RELAXED) < 1; i++) nap();
+    maintenance_stop(hourly);
+    if (g_tasks != 1 || g_passes != 0) {
+        fprintf(stderr, "FAIL: a task runs once and brings no pass forward\n");
         return 1;
     }
 
